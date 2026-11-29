@@ -77,6 +77,11 @@ type claudeState struct {
 	// previous turn's reading. Touched only by readStdout (BusFramesNative and
 	// ResetState), like model/provider/api -- never by the supervise goroutine.
 	lastCallUsage *claudeUsage
+	// authFailed is raised by a main-thread synthetic assistant frame whose
+	// `error` is authentication_failed and consumed by the turn's result frame,
+	// which is where the Error event is published. Same goroutine discipline as
+	// lastCallUsage.
+	authFailed bool
 }
 
 // newClaudeProvider constructs a fresh per-child claude translator.
@@ -109,6 +114,7 @@ func (p *claudeProvider) ResetState() {
 	p.st.turnActive = false
 	p.st.nativeTurnActive = false
 	p.st.lastCallUsage = nil
+	p.st.authFailed = false
 }
 
 // snapshotMessages returns a copy of the accumulated messages under the lock,
@@ -209,6 +215,11 @@ type claudeStreamFrame struct {
 	// the result frame is a source for TurnEnd.
 	StopReason string `json:"stop_reason,omitempty"`
 	IsError    bool   `json:"is_error,omitempty"`
+	// Error is the machine-readable cause on an assistant frame that is Claude
+	// Code's own synthetic reply (model "<synthetic>"), e.g.
+	// "authentication_failed". No API call was made, so the proxy never sees
+	// anything for it: this stdout frame is the only trace.
+	Error string `json:"error,omitempty"`
 	// ParentToolUseID is set on assistant/user frames produced by a sub-agent
 	// (the Task tool); it names the spawning tool call so the activity can be
 	// attributed and indented downstream.
@@ -754,6 +765,9 @@ func (p *claudeProvider) BusFramesNative(line []byte, ts int64) []*rafikiv1.Even
 			// usage must never become the turn's reading: see lastCallUsage.
 			return nil
 		}
+		if f.Error == claudeErrAuthenticationFailed {
+			p.st.authFailed = true
+		}
 		// Claude Code's synthetic API-error reply is not an API call at all, so
 		// its counts are no reading of anything; GatedMessageID excludes it for
 		// the same reason.
@@ -877,7 +891,21 @@ func (p *claudeProvider) nativeResult(f claudeStreamFrame, ts int64) []*rafikiv1
 	if f.IsError {
 		stop = rafikiv1.StopReason_STOP_REASON_ERROR
 	}
-	return []*rafikiv1.Event{{
+	var out []*rafikiv1.Event
+	authFailed := p.st.authFailed
+	p.st.authFailed = false
+	if f.IsError && (authFailed || strings.Contains(f.Result, claudeNotLoggedInText)) {
+		out = append(out, &rafikiv1.Event{
+			Ts: timestamppb.New(time.UnixMilli(ts)),
+			Payload: &rafikiv1.Event_Error{Error: &rafikiv1.ErrorEvent{
+				Code: ClaudeNotLoggedInCode,
+				Message: "claude is not logged in (" + strings.TrimSpace(f.Result) + "). " +
+					"Run `claude` and /login on the machine hosting this child, then resend: " +
+					"messages sent while logged out were not answered.",
+			}},
+		})
+	}
+	return append(out, &rafikiv1.Event{
 		Ts: timestamppb.New(time.UnixMilli(ts)),
 		Payload: &rafikiv1.Event_TurnEnd{
 			TurnEnd: &rafikiv1.TurnEnd{
@@ -886,8 +914,21 @@ func (p *claudeProvider) nativeResult(f claudeStreamFrame, ts int64) []*rafikiv1
 				StopReason: stop,
 			},
 		},
-	}}
+	})
 }
+
+const (
+	// claudeErrAuthenticationFailed is the `error` Claude Code sets on the
+	// synthetic assistant frame it emits, without any API call, when it holds no
+	// usable login.
+	claudeErrAuthenticationFailed = "authentication_failed"
+	// claudeNotLoggedInText is the text of that frame and of the result frame
+	// that follows it.
+	claudeNotLoggedInText = "Not logged in"
+	// ClaudeNotLoggedInCode is the ErrorEvent code published when a claude child
+	// turn ends because the login is missing.
+	ClaudeNotLoggedInCode = "claude_not_logged_in"
+)
 
 // protoUsage renders one API call's claude usage as the wire type, nil when the
 // turn reported none.

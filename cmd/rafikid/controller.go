@@ -1165,6 +1165,12 @@ func (c *Controller) childHooks(childID string) (func(*rafikiv1.Event), func(chi
 		if ev.GetChildId() == "" {
 			ev.ChildId = childID
 		}
+		// A logged-out claude consumes what it is sent without answering, so
+		// the error carries those messages: the input pane was cleared when
+		// they were sent and this is the only copy left on screen.
+		if e := ev.GetError(); e != nil && e.GetCode() == child.ClaudeNotLoggedInCode {
+			e.Message = withHeldMessages(e.GetMessage(), c.claudeDeliveries.heldTexts(childID))
+		}
 		c.publishEvent(childID, ev)
 	}
 	onMeta := func(md child.SnifferMetadata) {

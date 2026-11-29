@@ -281,6 +281,44 @@ func (r *claudeDeliveryRegistry) bind(childID string, gen uint64, responseID str
 	return logs
 }
 
+// heldTexts returns the text of every delivery claude accepted for childID that
+// no response has claimed, oldest first. When claude has no usable login those
+// are exactly the messages it consumed and will never answer.
+func (r *claudeDeliveryRegistry) heldTexts(childID string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, a := range r.accepted[childID] {
+		if a.responseID == "" && strings.TrimSpace(a.text) != "" {
+			out = append(out, a.text)
+		}
+	}
+	return out
+}
+
+// claudeHeldTextCap bounds what an Error event quotes per message, so one huge
+// paste cannot turn a notice into a megabyte frame.
+const claudeHeldTextCap = 16 << 10
+
+// withHeldMessages appends the text of the messages claude accepted but never
+// answered to msg, so they survive in the transcript for the user to resend.
+func withHeldMessages(msg string, held []string) string {
+	if len(held) == 0 {
+		return msg
+	}
+	var b strings.Builder
+	b.WriteString(msg)
+	b.WriteString("\n\nNot answered, copy and resend:")
+	for _, h := range held {
+		if len(h) > claudeHeldTextCap {
+			h = h[:claudeHeldTextCap] + "…"
+		}
+		b.WriteString("\n---\n")
+		b.WriteString(h)
+	}
+	return b.String()
+}
+
 // setAcceptedLocked stores childID's queue, deleting the entry when it is empty.
 func (r *claudeDeliveryRegistry) setAcceptedLocked(childID string, q []acceptedDelivery) {
 	if len(q) == 0 {

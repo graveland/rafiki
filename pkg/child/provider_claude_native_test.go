@@ -33,6 +33,8 @@ func nativeTypeNames(evs []*rafikiv1.Event) []string {
 			out = append(out, "tool_execution_end")
 		case *rafikiv1.Event_CompactionBoundary:
 			out = append(out, "compaction_boundary")
+		case *rafikiv1.Event_Error:
+			out = append(out, "error")
 		default:
 			out = append(out, "unknown")
 		}
@@ -526,6 +528,34 @@ func TestNativeToolEventsStillEmitted(t *testing.T) {
 	end := evs[0].GetToolExecutionEnd()
 	c.Eq("tu_1", end.GetToolUseId(), "tool_use_id")
 	c.True(end.GetIsError(), "is_error")
+}
+
+// A logged-out claude makes no API call: its only trace is a synthetic
+// authentication_failed assistant frame and an errored result. The operator must
+// get an Error event ahead of the TurnEnd.
+func TestNativeNotLoggedInPublishesAnErrorBeforeTurnEnd(t *testing.T) {
+	c := assert.NewAborting(t)
+	p := newClaudeProvider()
+
+	p.BusFramesNative([]byte(`{"type":"assistant","error":"authentication_failed","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Not logged in · Please run /login"}]}}`), 1000)
+	evs := p.BusFramesNative([]byte(`{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","result":"Not logged in · Please run /login"}`), 1001)
+
+	assertTypes(t, nativeTypeNames(evs), []string{"error", "turn_end"})
+	c.Eq(ClaudeNotLoggedInCode, evs[0].GetError().GetCode(), "code")
+	c.StrContains(evs[0].GetError().GetMessage(), "/login", "message names the fix")
+}
+
+// The flag is per turn, and an ordinary errored result is not a login failure.
+func TestNativeNotLoggedInDoesNotLeakIntoOtherTurns(t *testing.T) {
+	c := assert.NewAborting(t)
+	p := newClaudeProvider()
+
+	p.BusFramesNative([]byte(`{"type":"assistant","error":"authentication_failed","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Not logged in"}]}}`), 1000)
+	p.BusFramesNative([]byte(`{"type":"result","subtype":"success","is_error":true,"result":"Not logged in"}`), 1001)
+
+	evs := p.BusFramesNative([]byte(`{"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom"}`), 1002)
+	assertTypes(t, nativeTypeNames(evs), []string{"turn_end"})
+	c.Eq(rafikiv1.StopReason_STOP_REASON_ERROR, evs[0].GetTurnEnd().GetStopReason(), "still an error turn")
 }
 
 func turnEndStopReason(t *testing.T, frames ...string) rafikiv1.StopReason {
