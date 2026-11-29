@@ -1054,7 +1054,7 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 		// it would be answered into a form that still has no machine chosen.
 		if ask := c.compactAskFor(p); ask != nil {
 			c.compactAsk = ask
-			c.setNotice(compactAskPrompt(ask))
+			c.notice = ""
 			return c, nil
 		}
 		f.busy, f.err = true, ""
@@ -1242,7 +1242,7 @@ func (c *Cockpit) switchTailCmd(m spawnedMsg) tea.Cmd {
 // notice that stays on screen, and a warning it overwrote is one nobody read.
 func (c *Cockpit) applySwitched(m switchedMsg) {
 	if m.err != nil {
-		c.setNotice(withWarnings(fmt.Sprintf("switch incomplete: %v — both %s and %s exist", m.err, m.source, m.newID), m.warnings))
+		c.setAlert(withWarnings(fmt.Sprintf("switch incomplete: %v — both %s and %s exist", m.err, m.source, m.newID), m.warnings))
 		return
 	}
 	if m.name != "" {

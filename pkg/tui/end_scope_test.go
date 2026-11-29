@@ -70,10 +70,10 @@ func pressKey(c *Cockpit, key string) tea.Cmd {
 	return cmd
 }
 
-// askEnd drives x twice, leaving the end question pending.
+// askEnd drives x once: an agent with subagents poses its scope question
+// straight away.
 func askEnd(t *testing.T, c *Cockpit) {
 	t.Helper()
-	pressX(c)
 	pressX(c)
 	assert.NewAborting(t).True(c.endAsk != nil, "the end question is pending")
 }
@@ -105,8 +105,8 @@ func TestEndAskCloseOffersExitedOnlyWhenThereAreExitedSubagents(t *testing.T) {
 		childOf("c_c", "charlie", "c_a"))
 	askEnd(t, c)
 	ck.Eq(1, c.endAsk.exitedKids, "one exited subagent counted")
-	ck.StrContains(c.notice, "e = close only its exited ones", "prompt offers it")
-	ck.StrContains(c.notice, "k = only its subagents", "prompt offers kids-only")
+	ck.StrContains(c.askPrompt(), "e = close only its exited ones", "prompt offers it")
+	ck.StrContains(c.askPrompt(), "k = only its subagents", "prompt offers kids-only")
 
 	live, _ := endScopeCockpit(t, summaryFor("c_a", "alpha", 0), childOf("c_b", "bravo", "c_a"))
 	askEnd(t, live)

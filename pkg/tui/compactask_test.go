@@ -207,7 +207,7 @@ func TestCompactAskOpensWhenOverWindow(t *testing.T) {
 	ck.False(c.compactAsk.switchMode, "a plain fork is not a switch")
 	ck.Require().NotNil(c.form, "the form must stay open behind the question")
 	ck.False(c.form.busy, "the form is not busy while the question is pending")
-	ck.StrContains(c.notice, "y = compact on "+compactSourceModel, "the prompt names where the compaction runs")
+	ck.StrContains(c.askPrompt(), "y = compact on "+compactSourceModel, "the prompt names where the compaction runs")
 }
 
 // The affirmative runs the composition, and the cockpit's EXISTING spawn

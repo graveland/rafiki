@@ -2081,9 +2081,8 @@ func TestNilSentinelThroughTheRealRailChannelRequestsAReSeed(t *testing.T) {
 
 // ── interaction ──────────────────────────────────────────────────────────────
 
-// A single stray ^C must not throw away an attached session. The key arms, the
-// repeat quits — and anything in between disarms, so a ^C now and a ^C a minute
-// later are two intentions rather than a quit.
+// ^C/^D must not throw away an attached session: the first press asks, the
+// repeat quits, and any other key cancels. The question has no timer.
 func TestQuitTakesTwoPresses(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	for _, k := range []tea.KeyPressMsg{
@@ -2094,17 +2093,17 @@ func TestQuitTakesTwoPresses(t *testing.T) {
 		c.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 
 		if _, cmd := c.Update(k); cmd != nil {
-			t.Fatalf("%v: one press quit; it must arm and wait for the repeat", k)
+			t.Fatalf("%v: one press quit; it must ask and wait for the repeat", k)
 		}
 		ck.Require().False(c.quitting, "%v: one press set quitting", k)
-		ck.NotEq("", c.notice, "%v: an armed quit must say so on screen", k)
+		ck.NotEq("", c.askPrompt(), "%v: a pending quit must say so on screen", k)
 		_, cmd := c.Update(k)
 		ck.Require().NotNil(cmd, "%v: the repeat must quit", k)
 		ck.True(c.quitting, "%v: the repeat must set quitting", k)
 	}
 }
 
-func TestAnotherKeyDisarmsTheQuit(t *testing.T) {
+func TestAnotherKeyCancelsTheQuit(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := newTestCockpit("c_1")
 	c.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
@@ -2112,8 +2111,8 @@ func TestAnotherKeyDisarmsTheQuit(t *testing.T) {
 	c.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
 	c.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
 	_, cmd := c.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
-	ck.Require().Nil(cmd, "a keystroke between the two presses must disarm the quit")
-	ck.False(c.quitting, "a disarmed quit still quit")
+	ck.Require().Nil(cmd, "a keystroke between the two presses must cancel the quit")
+	ck.False(c.quitting, "a cancelled quit still quit")
 }
 
 // A transcript shorter than the pane is bottom-anchored, so the newest line
@@ -2616,7 +2615,7 @@ func TestQuitConfirmationNamesBothKeys(t *testing.T) {
 		c.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 		c.Update(k)
 		for _, want := range []string{"^C", "^D"} {
-			assert.NewCollecting(t).StrContains(c.notice, want, "after %v the notice is %q, want it to name", k, c.notice)
+			assert.NewCollecting(t).StrContains(c.askPrompt(), want, "after %v the question is %q, want it to name", k, c.askPrompt())
 		}
 	}
 }
@@ -2970,8 +2969,8 @@ func pressX(c *Cockpit) tea.Cmd {
 	return cmd
 }
 
-// x on an agent with subagents asks before acting: the second x poses the
-// question instead of ending anything, and only a/o answer it.
+// x on an agent with subagents asks before acting: the first x poses the
+// scope question instead of ending anything, and only its answer keys act.
 func TestEndAgentWithSubagentsAsksFirst(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := newTestCockpit("c_a")
@@ -2982,9 +2981,7 @@ func TestEndAgentWithSubagentsAsksFirst(t *testing.T) {
 	c.focus = focusRail
 	c.selected = "c_a"
 
-	ck.Nil(pressX(c), "first x only arms")
-	ck.Nil(c.endAsk, "no question yet")
-	ck.Nil(pressX(c), "second x on a parent asks instead of acting")
+	ck.Nil(pressX(c), "x on a parent asks instead of acting")
 	ck.Require().NotNil(c.endAsk, "the question is pending")
 	ck.Eq(2, c.endAsk.kids, "both live descendants counted")
 
@@ -2992,7 +2989,6 @@ func TestEndAgentWithSubagentsAsksFirst(t *testing.T) {
 	ck.Nil(cmd, "an unrelated key cancels without acting")
 	ck.Nil(c.endAsk, "cancelled")
 
-	pressX(c)
 	pressX(c)
 	ck.Require().NotNil(c.endAsk, "asked again")
 	_, cmd = c.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})

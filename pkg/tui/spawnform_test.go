@@ -276,7 +276,7 @@ func TestCtrlCCancelsTheFormWithoutArmingQuit(t *testing.T) {
 	c.handleKey(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
 
 	ck.Nil(c.form, "^C did not close the form")
-	ck.True(c.quitArmed.IsZero(), "^C armed quit from inside a modal")
+	ck.Nil(c.confirmAsk, "^C asked to quit from inside a modal")
 }
 
 // ^A/^E are line-start/line-end in EVERY text surface, and a modal's rows are

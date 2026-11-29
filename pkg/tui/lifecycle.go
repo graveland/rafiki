@@ -198,7 +198,7 @@ func (c *Cockpit) setBudgetCmd(origin *budgetForm, childID, name string, maxCost
 // displayed cap and dismisses the originating modal.
 func (c *Cockpit) applyBudgetSet(m budgetSetMsg) {
 	if m.err != nil {
-		c.setNotice("could not set budget for " + m.name + ": " + trimRPCError(m.err))
+		c.setAlert("could not set budget for " + m.name + ": " + trimRPCError(m.err))
 		if m.origin != nil {
 			m.origin.busy = false
 			m.origin.err = trimRPCError(m.err)
@@ -610,7 +610,7 @@ func (c *Cockpit) askToResume(msg sendFailedMsg) bool {
 		childID: msg.childID, name: name,
 		mode: msg.mode, text: msg.text, images: msg.images,
 	}
-	c.setNotice(name + " has exited — " + resumeAskKey + " = resume and send, any other key keeps your message as a draft")
+	c.notice = ""
 	return true
 }
 
@@ -661,7 +661,7 @@ func (c *Cockpit) resumeSelected() tea.Cmd {
 // the child's own agent_status event; the re-seed covers a missed one.
 func (c *Cockpit) applyResumed(m resumedMsg) tea.Cmd {
 	if m.err != nil {
-		c.setNotice("could not resume " + m.name + ": " + trimRPCError(m.err))
+		c.setAlert("could not resume " + m.name + ": " + trimRPCError(m.err))
 		if m.resend != nil {
 			c.restoreDraft(m.resend)
 		}
@@ -715,7 +715,7 @@ func (c *Cockpit) closeCmd(childID, name string, scope rafikiv1.DescendantScope)
 }
 
 // endSelected implements `x` on the agents pane: one key, three outcomes,
-// each confirmed by a repeat.
+// each confirmed by a standing question.
 //
 // The outcome is chosen from the row's own state rather than from a mode the
 // user has to hold in their head:
@@ -724,9 +724,8 @@ func (c *Cockpit) closeCmd(childID, name string, scope rafikiv1.DescendantScope)
 //   - shutting_down     -> kill, forced (it was already asked politely)
 //   - anything else     -> kill, graceful (the daemon escalates on its own)
 //
-// The arm is per-CHILD. Arming on one row and moving the cursor before the
-// repeat re-arms on the new row instead of ending it, so the agent that gets
-// ended is always the one the confirmation named.
+// The question captures the row's id, so the agent that gets ended is always
+// the one the question named.
 func (c *Cockpit) endSelected() tea.Cmd {
 	id := c.selected
 	if id == "" {
@@ -741,10 +740,6 @@ func (c *Cockpit) endSelected() tea.Cmd {
 		name = id
 	}
 
-	armed := c.endArmedID == id &&
-		!c.endArmed.IsZero() &&
-		time.Since(c.endArmed) < quitConfirmWindow
-
 	verb := "stop"
 	switch {
 	case node.Exited:
@@ -752,16 +747,13 @@ func (c *Cockpit) endSelected() tea.Cmd {
 	case node.Status == statusShuttingDown:
 		verb = "force kill"
 	}
+	return c.askEnd(id, name, verb)
+}
 
-	if !armed {
-		c.endArmed = time.Now()
-		c.endArmedID = id
-		c.setNotice("press " + c.keys.EndAgent.Help().Key + " again to " + verb + " " + name)
-		return nil
-	}
-	c.endArmed = time.Time{}
-	c.endArmedID = ""
-
+// askEnd poses the question for ending id. An agent with subagents gets the
+// scope question straight away (it is itself the confirmation); anything else
+// gets a plain yes/no. Both stay on screen until answered.
+func (c *Cockpit) askEnd(id, name, verb string) tea.Cmd {
 	if kids := len(c.subagentIDs(id, verb != "close")); kids > 0 {
 		ask := &endAsk{id: id, name: name, verb: verb, kids: kids}
 		if verb == "close" {
@@ -772,10 +764,18 @@ func (c *Cockpit) endSelected() tea.Cmd {
 			}
 		}
 		c.endAsk = ask
-		c.setNotice(endAskPrompt(ask))
+		c.notice = ""
 		return nil
 	}
-	return c.dispatchEnd(id, name, verb, rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY)
+	c.confirmAsk = &confirmAsk{
+		prompt:  verb + " " + name + "?",
+		confirm: c.keys.EndAgent,
+		run: func() tea.Cmd {
+			return c.dispatchEnd(id, name, verb, rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY)
+		},
+	}
+	c.notice = ""
+	return nil
 }
 
 const (
@@ -929,7 +929,7 @@ func (c *Cockpit) subagentIDs(id string, onlyLive bool) []string {
 // still in progress.
 func (c *Cockpit) applyKilled(m killedMsg) {
 	if m.err != nil {
-		c.setNotice("could not stop " + m.name + ": " + trimRPCError(m.err))
+		c.setAlert("could not stop " + m.name + ": " + trimRPCError(m.err))
 		return
 	}
 	verb := "stopped "
@@ -958,7 +958,7 @@ func (c *Cockpit) applyKilled(m killedMsg) {
 // has to go here or it stays until the next reseed.
 func (c *Cockpit) applyClosed(m closedMsg) tea.Cmd {
 	if m.err != nil {
-		c.setNotice("could not close " + m.name + ": " + trimRPCError(m.err))
+		c.setAlert("could not close " + m.name + ": " + trimRPCError(m.err))
 		return nil
 	}
 	var cmds []tea.Cmd

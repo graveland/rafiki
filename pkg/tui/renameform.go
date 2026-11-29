@@ -71,7 +71,7 @@ func (c *Cockpit) renameCmd(origin *renameForm, childID, name string) tea.Cmd {
 // displayed name and dismisses the originating modal.
 func (c *Cockpit) applyRenamed(m renamedMsg) {
 	if m.err != nil {
-		c.setNotice("could not rename " + m.childID + ": " + trimRPCError(m.err))
+		c.setAlert("could not rename " + m.childID + ": " + trimRPCError(m.err))
 		if m.origin != nil {
 			m.origin.busy = false
 			m.origin.err = trimRPCError(m.err)

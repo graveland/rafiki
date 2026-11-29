@@ -52,46 +52,76 @@ func press(c *Cockpit, key string) tea.Cmd {
 
 // x must never end an agent on the first press. This is the whole safety
 // property: the rail's keys are bare letters, so a mistyped key lands here.
-func TestEndAgentArmsBeforeItActs(t *testing.T) {
+func TestEndAgentAsksBeforeItActs(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := railWith(t, "c_1", "c_2")
 
-	ck.Require().Nil(c.endSelected(), "first x returned a command; it must only arm")
-	ck.Eq("c_1", c.endArmedID, "endArmedID")
-	ck.StrContains(c.notice, "again", "notice")
-	ck.NotNil(c.endSelected(), "second x returned no command; the confirmed press must act")
+	ck.Require().Nil(c.endSelected(), "first x returned a command; it must only ask")
+	ck.Require().NotNil(c.confirmAsk, "no question was raised")
+	ck.StrContains(c.askPrompt(), "c_1", "the question names the agent")
+	ck.NotNil(c.answerConfirmAsk(tea.KeyPressMsg{Code: 'x', Text: "x"}), "the confirming key must act")
+	ck.Nil(c.confirmAsk, "answering closes the question")
 }
 
-// Arming on one agent and moving the cursor must NOT let the repeat end the
-// agent now under the cursor -- the confirmation named a different one.
-func TestEndAgentArmIsPerChild(t *testing.T) {
-	ck := assert.NewCollecting(t)
+// The question captures its target: moving the cursor cannot redirect it.
+func TestEndAgentQuestionIsBoundToItsChild(t *testing.T) {
 	c := railWith(t, "c_1", "c_2")
 
-	c.endSelected() // arms c_1
+	c.endSelected()
 	c.selected = "c_2"
 
-	ck.Require().Nil(c.endSelected(), "x on a different agent acted on the arm meant for the first")
-	ck.Eq("c_2", c.endArmedID, "endArmedID")
+	assert.NewCollecting(t).StrContains(c.askPrompt(), "c_1", "the question still names the first agent")
 }
 
-func TestEndAgentArmExpires(t *testing.T) {
+// There is no timer: the question stays until it is answered.
+func TestEndAgentQuestionHasNoExpiry(t *testing.T) {
+	ck := assert.NewCollecting(t)
 	c := railWith(t, "c_1")
 	c.endSelected()
-	c.endArmed = time.Now().Add(-2 * quitConfirmWindow)
+	c.noticeUntil = time.Now().Add(-time.Hour)
+	c.Update(tickMsg{})
 
-	assert.NewCollecting(t).Nil(c.endSelected(), "a stale arm still acted; it must re-arm instead")
+	ck.NotNil(c.confirmAsk, "the question expired")
+	ck.NotEq("", c.askPrompt(), "the question is no longer drawn")
 }
 
-// Any other key disarms, so an x left armed minutes ago cannot be completed by
-// an unrelated keystroke later.
-func TestUnrelatedKeyDisarmsEndAgent(t *testing.T) {
+// Any other key cancels, and nothing is ended.
+func TestUnrelatedKeyCancelsEndAgent(t *testing.T) {
+	ck := assert.NewCollecting(t)
 	c := railWith(t, "c_1")
 	c.endSelected()
+
+	ck.Nil(press(c, "j"), "a declining key must not issue a command")
+	ck.Nil(c.confirmAsk, "the question is closed")
+}
+
+func TestQuitAsksAndAnyOtherKeyCancels(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := railWith(t, "c_1")
+
+	ck.Nil(c.confirmQuit(), "quit must only ask")
+	ck.Require().NotNil(c.confirmAsk, "no question was raised")
+	ck.StrContains(c.askPrompt(), "agents keep running", "the question says nothing is killed")
+	ck.False(c.quitting, "asked, not quitting")
 
 	press(c, "j")
+	ck.Nil(c.confirmAsk, "the question is closed")
+	ck.False(c.quitting, "a declining key still quit")
+}
 
-	assert.NewCollecting(t).Eq("", c.endArmedID, "endArmedID")
+// An error is red and outlives an informational notice.
+func TestAlertOutlivesANotice(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := railWith(t, "c_1")
+
+	c.setNotice("closed c_1")
+	notice := time.Until(c.noticeUntil)
+	c.setAlert("could not close c_1: nope")
+
+	ck.True(c.noticeAlert, "the alert is marked")
+	ck.True(time.Until(c.noticeUntil) > notice, "the alert is held longer than a notice")
+	c.setNotice("closed c_2")
+	ck.False(c.noticeAlert, "a later notice replaces the alert's styling")
 }
 
 // ── the three outcomes ───────────────────────────────────────────────────────
@@ -115,7 +145,7 @@ func TestEndAgentVerbFollowsTheRowsState(t *testing.T) {
 			c := railWith(t, "c_1")
 			tt.setup(c)
 			c.endSelected()
-			assert.NewCollecting(t).StrContains(c.notice, tt.verb, "notice")
+			assert.NewCollecting(t).StrContains(c.askPrompt(), tt.verb, "question")
 		})
 	}
 }
@@ -469,10 +499,10 @@ func TestSendToExitedAgentAsksToResume(t *testing.T) {
 	ck.Require().NotNil(c.resumeAsk, "an exited-agent send failure must open the resume question")
 	ck.Eq("hello", c.resumeAsk.text, "draft held by the question")
 	ck.EqDeep([]string(nil), pendingTexts(c), "the pending marker must clear")
-	ck.StrContains(c.notice, "resume", "notice")
+	ck.StrContains(c.askPrompt(), "resume it and send", "the standing question")
 }
 
-func TestSendFailureForOtherReasonsStaysAStatusLine(t *testing.T) {
+func TestSendFailureForOtherReasonsReturnsTheDraft(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := railWith(t, "c_1")
 
@@ -480,6 +510,35 @@ func TestSendFailureForOtherReasonsStaysAStatusLine(t *testing.T) {
 
 	ck.Nil(c.resumeAsk, "only child_exited may open the resume question")
 	ck.StrContains(c.status, "send failed", "status")
+	ck.Eq("hello", c.ta.Value(), "the input was cleared before the RPC; a failure must hand the message back")
+}
+
+func TestAbortFailureReturnsNoDraft(t *testing.T) {
+	c := railWith(t, "c_1")
+
+	c.Update(sendFailedMsg{err: errors.New("boom"), childID: "c_1", mode: rafikiv1.SendMode_SEND_MODE_ABORT})
+
+	assert.NewCollecting(t).Eq("", c.ta.Value(), "an abort carries no message")
+}
+
+// The questions that own the next key must stay on screen until answered. They
+// used to ride the status line's 2s notice, so the question outlived its text.
+func TestPendingQuestionOutlivesTheNoticeWindow(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := railWith(t, "c_1")
+	c.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	exitChild(c, "c_1")
+	c.Update(exitedSendFailure("c_1", "hello"))
+	c.noticeUntil = time.Now().Add(-time.Hour)
+	c.Update(tickMsg{})
+
+	ck.Require().NotNil(c.resumeAsk, "the question is still armed")
+	banner := strings.Join(c.askBannerLines(), "\n")
+	ck.StrContains(ansi.Strip(banner), "held, not sent", "the banner says the message is safe")
+	ck.StrContains(ansi.Strip(c.View().Content), "resume it and send", "the question is drawn")
+
+	press(c, "n")
+	ck.Empty(c.askBannerLines(), "answering clears the banner")
 }
 
 func TestAbortToExitedAgentDoesNotAskToResume(t *testing.T) {

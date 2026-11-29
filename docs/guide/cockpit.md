@@ -87,7 +87,7 @@ Two focus targets — the input box and the agent rail — toggled with `⇥`.
 | `^O` | Cycle the level of detail: collapsed, then tool arguments in full, then the messages the daemon and the harness injected in full as well (see below) |
 | `^Y` | Toggle image thumbnails (Kitty-graphics terminals only) |
 | `^T` | Cycle the transcript's timing: periodic dividers and turn durations (default), a time on every message, none (see below) |
-| `^C`/`^D` | Quit — press the same one twice within two seconds. Children keep running; reattach any time |
+| `^C`/`^D` | Quit — asks first; the question stays until you answer (the same key or `y` confirms, any other key cancels). Children keep running; reattach any time |
 
 **Input pane**
 

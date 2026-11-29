@@ -39,10 +39,11 @@ import (
 	"go.graveland.dev/rafiki/pkg/tui/streams"
 )
 
-// quitConfirmWindow is how long a first ^C/^D stays armed. Long enough to be a
-// deliberate double-tap, short enough that a ^C now and a ^C a minute later are
-// two separate intentions rather than a quit.
-const quitConfirmWindow = 2 * time.Second
+// noticeWindow is how long an informational notice replaces the status line.
+const noticeWindow = 6 * time.Second
+
+// alertWindow is how long a failure stays on screen.
+const alertWindow = 30 * time.Second
 
 // A paste is folded into a token once it passes EITHER bound.
 //
@@ -454,9 +455,6 @@ type Cockpit struct {
 	// lifetime as pastes and cleared with them: a token you deleted took its
 	// payload with it.
 	attachments []stagedAttachment
-	// quitArmed is when the first ^C/^D landed. A single stray one must not
-	// throw away an attached session, so the key arms and the repeat quits.
-	quitArmed time.Time
 	// quota is the last polled Anthropic subscription rate-limit snapshot, or
 	// nil before the first poll returns (or on a daemon too old to serve the
 	// RPC, or when this user has no passthrough usage). quotaReadout() gates
@@ -467,6 +465,9 @@ type Cockpit struct {
 	// needs to see once (the quit confirmation) rather than a standing state.
 	notice      string
 	noticeUntil time.Time
+	// noticeAlert marks the notice as a failure: drawn in the error colour and
+	// held for alertWindow instead of noticeWindow.
+	noticeAlert bool
 	// frame is the animation tick for the rail and transcript spinners,
 	// advanced once per tickMsg (250ms). It free-runs regardless of whether
 	// anything is actually working -- AnimatedGlyph and the transcript tail
@@ -585,12 +586,9 @@ type Cockpit struct {
 	// than either view: the typeahead and the full browser are two windows
 	// onto one question, and sorting in one must hold in the other.
 	modelView modelView
-	// endArmed is when `x` was first pressed, and endArmedID is WHICH row it
-	// was pressed on. The id is not optional bookkeeping: arming on one agent
-	// and then moving the cursor before the repeat would otherwise end a
-	// different agent than the one the confirmation named.
-	endArmed   time.Time
-	endArmedID string
+	// confirmAsk is the pending yes/no question raised by `x` and by quit, nil
+	// when none. It owns the next key like endAsk and stays drawn until answered.
+	confirmAsk *confirmAsk
 	// endAsk is the pending "include subagents?" question, nil when none.
 	endAsk *endAsk
 	// resumeAsk is the pending "resume and send?" question after a message
@@ -835,7 +833,17 @@ func (c *Cockpit) viewing() string {
 // existing 250ms tick rather than on a timer of its own.
 func (c *Cockpit) setNotice(s string) {
 	c.notice = s
-	c.noticeUntil = time.Now().Add(quitConfirmWindow)
+	c.noticeAlert = false
+	c.noticeUntil = time.Now().Add(noticeWindow)
+}
+
+// setAlert shows a failure the user must not miss: red, and held long enough to
+// be found after looking away. Use it for anything the user would otherwise have
+// to guess at (a refused close, a failed resume, a half-finished switch).
+func (c *Cockpit) setAlert(s string) {
+	c.notice = s
+	c.noticeAlert = true
+	c.noticeUntil = time.Now().Add(alertWindow)
 }
 
 // Init seeds the rail from ListChildren and starts the event pump.
@@ -1382,7 +1390,13 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if c.askToResume(msg) {
 			return c, nil
 		}
-		c.status = "send failed: " + msg.err.Error()
+		// The input was cleared before the RPC, so a failure must hand the
+		// message back or it is gone. An abort carries nothing to return.
+		if msg.mode != rafikiv1.SendMode_SEND_MODE_ABORT {
+			c.restoreDraft(&resumeAsk{text: msg.text, images: msg.images})
+		}
+		c.status = "send failed: " + msg.err.Error() + " (your message is back in the input)"
+		c.setAlert(c.status)
 		return c, nil
 
 	case sendAcceptedMsg:
@@ -1432,6 +1446,7 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		if c.notice != "" && time.Now().After(c.noticeUntil) {
 			c.notice = ""
+			c.noticeAlert = false
 		}
 		c.frame++
 		// Buffered delivery receipts expire on the frame the cockpit already
@@ -1832,6 +1847,9 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if c.resumeAsk != nil {
 		return c, c.answerResumeAsk(msg.String())
 	}
+	if c.confirmAsk != nil {
+		return c, c.answerConfirmAsk(msg)
+	}
 
 	// The help page is taller than a short terminal, so while it is up the
 	// transcript scroll keys scroll it instead: the transcript is hidden
@@ -1853,22 +1871,7 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// Any keystroke that is not the repeat disarms the end confirmation, for
-	// the same reason the quit confirmation disarms: a live destructive
-	// trigger must not survive an unrelated key.
-	if !key.Matches(msg, k.EndAgent) {
-		c.endArmed = time.Time{}
-		c.endArmedID = ""
-	}
-
 	// ── globals: live from every pane ───────────────────────────────────
-	// Any keystroke that is not the repeat disarms, so ^C followed by typing
-	// does not leave a live trigger behind for minutes.
-	armed := !c.quitArmed.IsZero() && time.Since(c.quitArmed) < quitConfirmWindow
-	if !key.Matches(msg, k.Quit) {
-		c.quitArmed = time.Time{}
-	}
-
 	// ── the search rail ─────────────────────────────────────────────────
 	// While it is open and holds focus it owns the keys before the globals:
 	// tab is the sort cycle here, and esc leaves search rather than aborting
@@ -1884,13 +1887,13 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m, cmd, claimed := handle(msg); claimed {
 			return m, cmd
 		}
-		if m, cmd, claimed := c.handleGlobalKey(msg, armed); claimed {
+		if m, cmd, claimed := c.handleGlobalKey(msg); claimed {
 			return m, cmd
 		}
 		return c, nil
 	}
 
-	if m, cmd, claimed := c.handleGlobalKey(msg, armed); claimed {
+	if m, cmd, claimed := c.handleGlobalKey(msg); claimed {
 		return m, cmd
 	}
 
@@ -2051,11 +2054,11 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 // It reports whether it claimed the key. The search rail asks it after its
 // own keys, because ^C must quit from there too while the search rail owns
 // tab and esc before the globals get a turn.
-func (c *Cockpit) handleGlobalKey(msg tea.KeyPressMsg, armed bool) (tea.Model, tea.Cmd, bool) {
+func (c *Cockpit) handleGlobalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
 	k := c.keys
 	switch {
 	case key.Matches(msg, k.Quit):
-		return c, c.confirmQuit(armed), true
+		return c, c.confirmQuit(), true
 	case key.Matches(msg, k.NextPane):
 		return c, c.cyclePane(+1), true
 	case key.Matches(msg, k.PrevPane):
@@ -2156,19 +2159,20 @@ func (c *Cockpit) handleGlobalKey(msg tea.KeyPressMsg, armed bool) (tea.Model, t
 	return c, nil, false
 }
 
-// confirmQuit is the quit binding's arm-and-confirm: a single stray ^C/^D
-// must not throw away an attached session, so the first press arms and the
-// repeat quits. armed says the repeat window is still open, which the caller
-// computed before the search rail got its turn at the key.
-func (c *Cockpit) confirmQuit(armed bool) tea.Cmd {
-	if !armed {
-		c.quitArmed = time.Now()
-		c.setNotice("press " + c.keys.Quit.Help().Key + " again to quit; children keep running")
-		return nil
+// confirmQuit is the quit binding: a single stray ^C/^D must not throw away an
+// attached session, so it raises a standing question rather than a timed arm.
+func (c *Cockpit) confirmQuit() tea.Cmd {
+	c.confirmAsk = &confirmAsk{
+		prompt:  "quit the cockpit? your agents keep running",
+		confirm: c.keys.Quit,
+		run: func() tea.Cmd {
+			c.quitting = true
+			c.shutdown()
+			return tea.Quit
+		},
 	}
-	c.quitting = true
-	c.shutdown()
-	return tea.Quit
+	c.notice = ""
+	return nil
 }
 
 // ── the search rail ─────────────────────────────────────────────────────
@@ -3460,7 +3464,7 @@ func taskBoxRows(box []string) int {
 }
 
 func (c *Cockpit) bodyHeight() int {
-	h := c.height - c.ta.Height() - 3
+	h := c.height - c.ta.Height() - 3 - len(c.askBannerLines())
 	if h < 1 {
 		return 1
 	}
@@ -3909,7 +3913,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.ToggleTime, "Cycle the timing shown in the transcript: a divider at least five minutes after the last divider plus each turn's duration, then a time on every message in place of the dividers, then none."},
 		entry{k.ToggleImages, "Show or hide image thumbnails. Needs a terminal with Kitty graphics."},
 		entry{k.Redraw, "Repaint the screen. Try it when the display or the cursor looks wrong."},
-		entry{k.Quit, "Quit; press twice within two seconds to confirm. Your agents keep running."},
+		entry{k.Quit, "Quit; asks first, and the question stays until you answer. Your agents keep running."},
 	)
 	right := group("input",
 		entry{k.Send, "Send your message. Mid-turn, it joins the running turn instead of waiting for it to end — the daemon decides which, so there is nothing for the rail to get wrong."},
@@ -3927,7 +3931,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.FoldRight, "Unfold the row's subagents."},
 		entry{k.Commit, "Open the agent and return to the input."},
 		entry{k.NewAgent, "Create an agent."},
-		entry{k.EndAgent, "Stop the agent; on an exited one, close it (the transcript is kept). Press twice to confirm."},
+		entry{k.EndAgent, "Stop the agent; on an exited one, close it (the transcript is kept). It asks first, and the question stays until you answer."},
 		entry{k.Resume, "Resume an exited agent."},
 		entry{k.EditBudget, "Set the agent's cost budget."},
 		entry{k.Rename, "Rename the agent."},
@@ -4175,8 +4179,12 @@ func (c *Cockpit) View() tea.View {
 
 	out := joinColumns(railText, conv, railCols, convWidth, bodyHeight,
 		c.focus == focusRail)
-	out += "\n" + styleDivider + "\n" + c.ta.View() + "\n" +
-		styleMeta.Render(statusLine) + "\n" + styleMeta.Render(footer)
+	out += "\n" + styleDivider
+	if banner := c.askBannerLines(); len(banner) > 0 {
+		out += "\n" + strings.Join(banner, "\n")
+	}
+	out += "\n" + c.ta.View() + "\n" +
+		c.statusStyle().Render(statusLine) + "\n" + styleMeta.Render(footer)
 
 	v := tea.NewView(out)
 	v.AltScreen = true

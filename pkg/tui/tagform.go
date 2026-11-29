@@ -80,7 +80,7 @@ func (c *Cockpit) tagCmd(origin *tagForm, childID, name string) tea.Cmd {
 // applyTagged reports the outcome and dismisses the originating modal.
 func (c *Cockpit) applyTagged(m taggedMsg) {
 	if m.err != nil {
-		c.setNotice("could not tag " + m.childID + ": " + trimRPCError(m.err))
+		c.setAlert("could not tag " + m.childID + ": " + trimRPCError(m.err))
 		if m.origin != nil {
 			m.origin.busy = false
 			m.origin.err = trimRPCError(m.err)
