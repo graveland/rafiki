@@ -358,3 +358,91 @@ func TestTreeBrowserDropsStaleEditorAndSaveResults(t *testing.T) {
 	ck.Require().NotNil(c.treeDraft.edit, "no stale success may clear current draft")
 	ck.Eq("current", c.treeDraft.edit.body, "no stale editor may replace current draft")
 }
+
+func TestTreeBrowserEventFeedCloseKeepsDraft(t *testing.T) {
+	for _, rail := range []bool{false, true} {
+		ck := assert.NewCollecting(t)
+		c, _, base := treeEditFixture(t, false)
+		c.treeDraft.edit = &treeEdit{base: base, body: "unsaved"}
+		ch, wait := c.focusCh, waitForEvent
+		if rail {
+			ch, wait = c.railCh, waitForRailEvent
+		}
+		close(ch)
+		msg := wait(ch)()
+		closed, ok := msg.(eventFeedClosedMsg)
+		ck.Require().True(ok, "waiter returns no Bubble Tea QuitMsg")
+		ck.Eq(rail, closed.rail, "closed feed named correctly")
+		_, next := c.Update(msg)
+		ck.Nil(next, "closed channel is not rearmed")
+		ck.False(c.quitting, "no cockpit shutdown")
+		ck.Require().NotNil(c.treeDraft.edit, "draft retained")
+		ck.Eq("unsaved", c.treeDraft.edit.body, "no draft bytes lost")
+		ck.StrContains(c.View().Content, "event feed closed", "feed notice visible")
+	}
+}
+
+func TestTreeBrowserRecoversDraftOnProgramReturn(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	c, _, base := treeEditFixture(t, false)
+	c.treeDraft.edit = &treeEdit{base: base, body: "retain exact bytes\n\n"}
+	treeKey(c, tea.KeyEscape)
+	path, err := c.RecoverMemoryDraft()
+	ck.Require().NoError(err, "persist a draft after the browser is closed")
+	data, err := os.ReadFile(path)
+	ck.NoError(err, "read the recovery file")
+	ck.Eq("retain exact bytes\n\n", string(data), "byte-exact draft")
+	file, err := os.Stat(path)
+	ck.Require().NoError(err, "stat file")
+	ck.Eq(os.FileMode(0600), file.Mode().Perm(), "private file")
+	dir, err := os.Stat(filepath.Dir(path))
+	ck.Require().NoError(err, "stat directory")
+	ck.Eq(os.FileMode(0700), dir.Mode().Perm(), "private directory")
+	ck.NotNil(c.treeDraft.edit, "copy does not discard retained draft")
+}
+
+func TestTreeBrowserUnreadableEditorBodyKeepsRecoveryDirectory(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	writeTreeEditorScript(t, `printf 'unread body\n' > "$1.recovery"; rm "$1"`)
+	c, s, base := treeEditFixture(t, false)
+	c.treeDraft.edit = &treeEdit{base: base, body: "previous draft"}
+	launch := treeKey(c, 'e')().(treeEditorLaunch)
+	file := launch.cmd.Args[len(launch.cmd.Args)-1]
+	dir := filepath.Dir(file)
+	t.Cleanup(func() { ck.NoError(os.RemoveAll(dir), "remove test recovery directory") })
+	_, redraw := c.Update(launch.done(launch.cmd.Run()))
+	ck.NotNil(redraw, "failed recovery still redraws")
+	contents, err := os.ReadFile(file + ".recovery")
+	ck.NoError(err, "private editor directory was kept for recovery")
+	ck.Eq("unread body\n", string(contents), "editor bytes still recoverable")
+	ck.StrContains(c.notice, dir, "notice names recovery directory")
+	ck.Eq(0, len(s.put), "read error did not submit a save")
+	ck.False(c.treeDraft.busy, "released editor busy state")
+	assertTreeDraftReopens(t, c, "previous draft", 4)
+}
+
+func TestTreeBrowserEditAgainIgnoresOneAddedNewline(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	writeTreeEditorScript(t, `printf '\n' >> "$1"`)
+	c, s, base := treeEditFixture(t, true)
+	s.fresh = &rafikiv1.MemoryRow{Id: "a", Path: "work", Name: "a", Version: 5, Body: "newer"}
+	c.Update(c.saveTreeEdit(treeEdit{base: base, body: "draft"})())
+	_, cmd := c.Update(completeTestTreeEditor(t, treeKey(c, 'e')().(treeEditorLaunch)))
+	batch, ok := cmd().(tea.BatchMsg)
+	ck.Require().True(ok, "draft still differs from the new server base")
+	c.Update(batch[1]())
+	ck.Require().Eq(2, len(s.put), "one retry after the explicit edit-again choice")
+	ck.Eq("draft", s.put[1].GetBody(), "ignore exactly the newline added to the editor input")
+	ck.Eq(int64(5), s.put[1].GetExpectVersion(), "fresh base guard")
+}
+
+func TestTreeBrowserDraftFooterKeepsRegularKeyHints(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c, _, base := treeEditFixture(t, false)
+	c.treeDraft.edit = &treeEdit{base: base, body: "draft"}
+	view := c.View().Content
+	for _, hint := range []string{"e reopen / q discard", "work/a", "Enter open", "d delete", "D subtree", "X delete marked", "f filter"} {
+		ck.StrContains(view, hint, "initial view names the available controls")
+	}
+}

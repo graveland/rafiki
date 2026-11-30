@@ -15,6 +15,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"connectrpc.com/connect"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/paths"
 )
 
 type treeEdit struct {
@@ -36,6 +37,35 @@ type treeDraftState struct {
 func (d *treeDraftState) clear() {
 	d.edit, d.fresh, d.failure = nil, nil, ""
 	d.discardAsk = false
+}
+
+// RecoverMemoryDraft copies a retained draft out of the model after the
+// terminal program returns. An explicit cockpit quit cannot have a draft.
+// The caller reports the recovery path outside the alternate screen.
+func (c *Cockpit) RecoverMemoryDraft() (string, error) {
+	edit := c.treeDraft.edit
+	if edit == nil {
+		return "", nil
+	}
+	state := paths.StateDir()
+	if err := os.MkdirAll(state, 0700); err == nil {
+		if path, err := writeDraftRecovery(state, edit.body); err == nil {
+			return path, nil
+		}
+	}
+	return writeDraftRecovery("", edit.body)
+}
+
+func writeDraftRecovery(parent, body string) (string, error) {
+	dir, err := os.MkdirTemp(parent, "rafiki-memory-recovery-*")
+	if err != nil {
+		return "", err
+	}
+	file := filepath.Join(dir, "memory.txt")
+	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+		return "", errors.Join(err, os.RemoveAll(dir))
+	}
+	return file, nil
 }
 
 type treeEditorLaunch struct {

@@ -190,6 +190,7 @@ type eventMsg struct{ evs []*rafikiv1.Event }
 // events misrouted into eventMsg's handler, which re-arms only the focus
 // waiter.
 type railEventMsg struct{ evs []*rafikiv1.Event }
+type eventFeedClosedMsg struct{ rail bool }
 type tickMsg time.Time
 
 // quotaTickMsg drives the periodic quota poll, separate from tickMsg's 250ms
@@ -1251,6 +1252,17 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		c.reseedInFlight = true
 		return c, c.seedCmdFor(msg.membershipOnly)
+
+	case eventFeedClosedMsg:
+		// Only the cockpit owns these channels. Transport failures reconnect
+		// without closing them. An unexpected local close stops this waiter,
+		// not the cockpit or its unsaved work.
+		feed := "focus"
+		if msg.rail {
+			feed = "rail"
+		}
+		c.setNotice(feed + " event feed closed; cockpit remains open")
+		return c, nil
 
 	case railEventMsg:
 		// Rail-stream events update the rail ONLY. The session is fed by the
@@ -2431,6 +2443,9 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 		b.move(1)
 	case "enter", "right", "l":
 		req = b.open(false)
+		if line.node != nil && b.mode != treeAll {
+			return c.treeReadCmds(b.syncFilter(now))
+		}
 	case "left", "h":
 		b.fold()
 	case "pgup":
@@ -2516,7 +2531,7 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 	if req != nil {
 		return c.treeReadCmd(*req)
 	}
-	return c.treeReadCmds(b.syncFilter(now))
+	return nil
 }
 
 func (c *Cockpit) mutateTreeSelection(line treeLine, verb string) tea.Cmd {
@@ -2556,7 +2571,12 @@ func (c *Cockpit) handleTreePrompt(msg tea.KeyPressMsg) tea.Cmd {
 		if p.kind == "filter" {
 			c.tree.query = strings.ToLower(strings.TrimSpace(p.input.Value()))
 			c.tree.rebuild()
-			return c.treeReadCmds(c.tree.syncFilter(time.Now()))
+			if f := c.tree.filtered; f != nil && !slices.ContainsFunc(c.tree.rows, func(line treeLine) bool {
+				return line.node != nil && line.path == f.path
+			}) {
+				c.tree.clearFiltered()
+			}
+			return nil
 		}
 		return c.submitTreeKey(p)
 	default:
@@ -4715,7 +4735,7 @@ func waitForEvents(ch <-chan *rafikiv1.Event, isRail bool) tea.Cmd {
 	return func() tea.Msg {
 		ev, ok := <-ch
 		if !ok {
-			return tea.Quit()
+			return eventFeedClosedMsg{rail: isRail}
 		}
 		evs := []*rafikiv1.Event{ev}
 	drain:

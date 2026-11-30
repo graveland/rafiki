@@ -204,8 +204,8 @@ that supports memory pagination and guarded moves.
 query the selected path's entire subtree, including folded descendants:
 **expired** (at or past the validity deadline), **unverified** (last verified,
 or last updated if never verified, more than 30 days ago), and **unread**
-(never read or more than 90 days ago). Select another path to change scope;
-opening a matching memory does not change scope. A listing follows all pages
+(never read or more than 90 days ago). Open a path to change scope; moving
+the cursor or opening a matching memory does not change scope. A listing follows all pages
 before showing results, using the same time cutoff throughout. Press `r` to
 start a fresh listing of live data. The `/` path substring narrows the path
 rows and keeps their ancestors for navigation; the time filter still covers
@@ -229,7 +229,9 @@ Use `q` then `y` to discard it without saving.
 You can close the browser while it is busy without canceling an in-flight
 operation. Drafts survive closing and reopening the browser in the same
 cockpit. `^C` and `^D` close the browser rather than quitting. Save or discard a
-pending draft before quitting the cockpit.
+pending draft before quitting the cockpit. If the terminal program returns
+unexpectedly, the CLI reports the path to a private recovery copy of the
+retained draft. Recover it manually and remove the file when finished.
 
 Only `y` confirms a bulk delete; any other key cancels. A marked deletion
 includes folded or filtered rows, and the prompt counts how many are not

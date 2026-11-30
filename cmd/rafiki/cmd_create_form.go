@@ -139,7 +139,7 @@ func runCreateForm(cmd *cobra.Command, req protocol.SpawnRequest, noLocalExecuto
 	if runErr != nil {
 		ring.Dump()
 	}
-	if err := releaseTUIImages(m, runErr); err != nil {
+	if err := finishCockpit(m, runErr); err != nil {
 		return err
 	}
 	// The child set changed if anything was created, so a cached TAB answer is

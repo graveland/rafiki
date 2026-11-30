@@ -62,35 +62,37 @@ func (c *Cockpit) treeView() string {
 }
 
 func (c *Cockpit) treeFooter() []string {
-	var status string
-	if c.notice != "" {
-		status = styleMeta.Render(sanitizeControlChars(c.notice))
-	} else if c.treeDraft.failure != "" {
-		status = styleMeta.Render(sanitizeControlChars(c.treeDraft.failure))
+	status := c.notice
+	if status == "" {
+		status = c.treeDraft.failure
 	}
+	var lines []string
 	switch {
 	case c.treeDraft.discardAsk:
-		return []string{styleWarn.Render("Discard the unsaved memory draft? y/n"), status}
+		lines = []string{styleWarn.Render("Discard the unsaved memory draft? y/n")}
 	case c.treeDraft.fresh != nil:
-		return []string{styleWarn.Render("Memory changed: o overwrite / r reload / e edit again / esc keep draft"), status}
+		lines = []string{styleWarn.Render("Memory changed: o overwrite / r reload / e edit again / esc keep draft")}
 	case c.treeAsk != nil:
-		return []string{styleWarn.Render(sanitizeControlChars(c.treeAsk.prompt())), status}
+		lines = []string{styleWarn.Render(sanitizeControlChars(c.treeAsk.prompt()))}
 	case c.treePrompt != nil:
 		c.treePrompt.input.SetWidth(max(1, c.width-2))
-		return []string{c.treePrompt.input.View(), status}
+		lines = []string{c.treePrompt.input.View()}
 	case c.treeBusy || c.treeDraft.busy:
-		return []string{styleMeta.Render("Working on memory…  Esc closes the browser"), status}
-	case c.treeDraft.edit != nil:
-		base := c.treeDraft.edit.base
-		return []string{styleWarn.Render("Unsaved draft: e reopen / q discard"),
-			sanitizeControlChars(base.GetPath() + "/" + base.GetName()), status}
+		lines = []string{styleMeta.Render("Working on memory…  Esc closes the browser")}
 	default:
-		return []string{
+		if edit := c.treeDraft.edit; edit != nil {
+			lines = append(lines, styleWarn.Render(sanitizeControlChars("Unsaved draft: e reopen / q discard | "+edit.base.GetPath()+"/"+edit.base.GetName())))
+		}
+		lines = append(lines,
 			"Enter open  ← fold  e edit  n new  m move  v verify  d delete  D subtree",
-			"Space mark  X delete marked  f filter  / path  PgUp/PgDn read  r refresh  esc/" + c.keys.TreeToggle.Help().Key + " close",
-			status,
+			"Space mark  X delete marked  f filter  / path  PgUp/PgDn read  r refresh  esc/"+c.keys.TreeToggle.Help().Key+" close")
+	}
+	for _, text := range strings.Split(sanitizeControlChars(status), "\n") {
+		for _, row := range foldToWidth(text, max(1, c.width)) {
+			lines = append(lines, styleMeta.Render(row))
 		}
 	}
+	return lines
 }
 
 func (b *treeBrowser) rowText(line treeLine) string {

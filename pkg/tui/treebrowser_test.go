@@ -526,8 +526,12 @@ func TestTreeBrowserFilterTransitionsDropSupersededPages(t *testing.T) {
 	_, aNext := c.Update(treeKey(c, 'f')())
 	ck.Require().NotNil(aNext, "a has a second page")
 	aFailure := aNext()
-	expiredZ := treeKey(c, 'j')
-	ck.Require().NotNil(expiredZ, "selecting another path starts a new walk")
+	ck.Nil(treeKey(c, 'j'), "moving to z does not query")
+	ck.Nil(treeKey(c, 'k'), "moving back to a does not query")
+	ck.Nil(treeKey(c, 'j'), "repeated cursor motion does not query")
+	ck.Eq(2, len(s.outlines), "only the original two pages were requested")
+	expiredZ := treeKey(c, tea.KeyEnter)
+	ck.Require().NotNil(expiredZ, "explicitly opening z starts a new walk")
 	oldMode := expiredZ()
 	_, next := c.Update(aFailure)
 	ck.Nil(next, "stale path error cannot continue or replace z")
@@ -549,8 +553,9 @@ func TestTreeBrowserFilterTransitionsDropSupersededPages(t *testing.T) {
 	refreshReply := afterRefresh()
 	treeKey(c, '/')
 	c.Update(tea.PasteMsg{Content: "a"})
+	ck.Nil(treeKey(c, tea.KeyEnter), "path substring only updates navigation")
 	newPath := treeKey(c, tea.KeyEnter)
-	ck.Require().NotNil(newPath, "path filter moving selection reloads subtree")
+	ck.Require().NotNil(newPath, "explicitly opening the new path queries its subtree")
 	_, next = c.Update(refreshReply)
 	ck.Nil(next, "old refresh result discarded after path filter changed")
 	c.Update(newPath())
@@ -627,4 +632,23 @@ func TestTreeBrowserFailedFilterWalkIsNotACompleteListing(t *testing.T) {
 	c.Update(fresh())
 	ck.Require().Eq(3, len(s.outlines), "only explicit refresh sends a third request")
 	ck.Eq("", s.outlines[2].GetPageToken(), "refresh discards failed walk's cursor")
+}
+
+func TestTreeBrowserRepeatedPageTokenStops(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	s := &treeTestControl{
+		paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 2}},
+		page: func(*rafikiv1.MemoryTreeRequest) (*rafikiv1.MemoryTreeResponse, error) {
+			return &rafikiv1.MemoryTreeResponse{Memories: []*rafikiv1.MemoryRow{{Id: "partial", Path: "work"}}, NextPageToken: "cycle"}, nil
+		},
+	}
+	c := openTreeTestCockpit(t, s)
+	_, more := c.Update(treeKey(c, tea.KeyEnter)())
+	ck.Require().NotNil(more, "first token can be followed")
+	_, next := c.Update(more())
+	ck.Nil(next, "a repeated token does not dispatch further")
+	ck.Eq(2, len(s.outlines), "two requests only")
+	ck.False(c.tree.current().node.expanded, "failed exact-path walk can be re-opened")
+	ck.Eq(0, len(treeMemoryIDs(c.tree)), "incomplete listing is not shown as complete")
+	ck.StrContains(c.notice, "repeated a page token", "operator sees why pagination stopped")
 }

@@ -187,26 +187,22 @@ func imagesFlag(cmd *cobra.Command) (string, error) {
 	}
 }
 
-// releaseTUIImages frees every Kitty image the cockpit transmitted, clears its
-// OSC 7501 records, and folds
-// any failure into runErr, the TUI's own outcome: the sequences are terminal
-// state that outlives the alt screen, so a TUI that failed must still release
-// what it sent, and a release that failed must not be silent either way.
-func releaseTUIImages(m *tui.Cockpit, runErr error) error {
+// finishCockpit releases terminal state and reports a recoverable copy of
+// any draft left when the program stops without the cockpit's quit action.
+func finishCockpit(m *tui.Cockpit, runErr error) error {
 	var out error
 	if runErr != nil {
 		out = fmt.Errorf("tui: %w", runErr)
 	}
-	cleanup := m.ImageCleanup() + m.OSCCleanup()
-	if cleanup == "" {
-		return out
+	if path, err := m.RecoverMemoryDraft(); err != nil {
+		out = errors.Join(out, fmt.Errorf("tui: could not recover unsaved memory draft: %w", err))
+	} else if path != "" {
+		out = errors.Join(out, fmt.Errorf("tui: unsaved memory draft recovered to %q", path))
 	}
-	if _, err := fmt.Fprint(os.Stdout, cleanup); err != nil {
-		rel := fmt.Errorf("tui: release terminal images: %w", err)
-		if out == nil {
-			return rel
+	if cleanup := m.ImageCleanup() + m.OSCCleanup(); cleanup != "" {
+		if _, err := fmt.Fprint(os.Stdout, cleanup); err != nil {
+			out = errors.Join(out, fmt.Errorf("tui: release terminal images: %w", err))
 		}
-		return errors.Join(out, rel)
 	}
 	return out
 }
@@ -246,5 +242,5 @@ func runTUIForChild(cmd *cobra.Command, ep connectEndpoint, childID string) erro
 		// logged nowhere is worse than a corrupted screen.
 		ring.Dump()
 	}
-	return releaseTUIImages(m, runErr)
+	return finishCockpit(m, runErr)
 }
