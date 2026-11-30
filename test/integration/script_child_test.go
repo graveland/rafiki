@@ -345,7 +345,7 @@ def call(method, body):
                      body=json.dumps(body).encode(),
                      headers={"Content-Type": "application/json",
                               "Connect-Protocol-Version": "1",
-                              "Rafiki-Protocol": "5"})
+                              "Rafiki-Protocol": "4"})
         resp = conn.getresponse()
         data = resp.read()
         if resp.status != 200:
@@ -416,7 +416,7 @@ def run_driver():
                  body=b"\x00" + len(req_payload).to_bytes(4, "big") + req_payload,
                  headers={"Content-Type": "application/connect+json",
                           "Connect-Protocol-Version": "1",
-                          "Rafiki-Protocol": "5"})
+                          "Rafiki-Protocol": "4"})
     resp = conn.getresponse()
     if resp.status != 200:
         with open(probe, "a") as f:

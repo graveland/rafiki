@@ -3017,6 +3017,12 @@ pub struct MemoryRow {
     pub updated_by_conversation_id: ::prost::alloc::string::String,
     #[prost(int32, tag = "16")]
     pub size: i32,
+    /// A paged tree row could not fit in full.
+    #[prost(bool, tag = "17")]
+    pub truncated: bool,
+    /// How to retrieve the full row.
+    #[prost(string, tag = "18")]
+    pub truncation_hint: ::prost::alloc::string::String,
 }
 /// GetMemory inspects a live memory without changing read_at.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -3039,7 +3045,7 @@ pub struct MemoryTreeRequest {
     pub depth: i32,
     #[prost(bool, tag = "3")]
     pub omit_body: bool,
-    /// 0 uses 200; explicit limits are 1 through 200.
+    /// 1 through 200 opts into paging. 0 defaults to 200 with a filter or token; otherwise unpaged.
     #[prost(int32, tag = "4")]
     pub limit: i32,
     /// The previous page's opaque token for the same query.

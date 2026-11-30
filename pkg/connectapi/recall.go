@@ -254,7 +254,8 @@ func (s *Server) MemoryTree(
 		return nil, err
 	}
 	page, err := m.MemoryTree(ctx, req.Msg.GetPath(), recall.TreeOpts{
-		Depth: int(req.Msg.GetDepth()), OmitBody: req.Msg.GetOmitBody(),
+		LegacyUnpaged: req.Msg.GetLimit() == 0 && req.Msg.GetPageToken() == "" && !req.Msg.GetExpiredOnly() && unverified == nil && unread == nil,
+		Depth:         int(req.Msg.GetDepth()), OmitBody: req.Msg.GetOmitBody(),
 		Limit: int(req.Msg.GetLimit()), PageToken: req.Msg.GetPageToken(),
 		ExpiredOnly: req.Msg.GetExpiredOnly(), UnverifiedSince: unverified, UnreadSince: unread,
 	})
@@ -406,7 +407,12 @@ func memoryRow(m recall.Memory) *rafikiv1.MemoryRow {
 	if len(meta) == 0 {
 		meta = json.RawMessage("{}")
 	}
+	hint := ""
+	if m.Truncated {
+		hint = "Open this memory with GetMemory for the full row."
+	}
 	return &rafikiv1.MemoryRow{
+		Truncated: m.Truncated, TruncationHint: hint,
 		Version: m.Version, VerifiedAt: recallTimestamp(m.VerifiedAt), ValidUntil: recallTimestamp(m.ValidUntil),
 		ReadAt: recallTimestamp(m.ReadAt), UpdatedByChildId: m.UpdatedByChildID,
 		UpdatedByConversationId: m.UpdatedByConversationID, Size: int32(m.Size),

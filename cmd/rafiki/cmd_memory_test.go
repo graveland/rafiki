@@ -81,6 +81,11 @@ func TestMemoryCLIFlags(t *testing.T) {
 		var row pb.MemoryRow
 		ck.NoError(protojson.Unmarshal(memoryList[i], &row))
 		ck.Eq(name, row.GetName())
+		if i == 0 {
+			ck.True(row.GetTruncated())
+			ck.Eq(int32(3200011), row.GetSize())
+			ck.StrContains(row.GetTruncationHint(), "GetMemory")
+		}
 	}
 	_, err = run("edit", "child.legacy", "note", "--old", "delete this", "--new=", "-j")
 	ck.NoError(err)
@@ -158,7 +163,11 @@ func (s *memoryCLIStub) MemoryTree(_ context.Context, req *connect.Request[pb.Me
 		if req.Msg.GetPageToken() != "" {
 			name, next = "second", ""
 		}
-		return connect.NewResponse(&pb.MemoryTreeResponse{Memories: []*pb.MemoryRow{{Name: name}}, NextPageToken: next}), nil
+		row := &pb.MemoryRow{Name: name}
+		if next != "" {
+			row.Body, row.Truncated, row.Size, row.TruncationHint = "first line", true, 3200011, "Open with GetMemory"
+		}
+		return connect.NewResponse(&pb.MemoryTreeResponse{Memories: []*pb.MemoryRow{row}, NextPageToken: next}), nil
 	}
 	return connect.NewResponse(&pb.MemoryTreeResponse{}), nil
 }

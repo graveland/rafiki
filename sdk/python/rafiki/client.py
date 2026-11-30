@@ -879,8 +879,8 @@ class Client:
 
     def recall_context(self, hit_id: str, *, before: int = 0, after: int = 0, max_chars: int = 0) -> str:
         """Expand one ``recall`` hit id (``m:``/``s:``/``w:`` prefixed) to its
-        text. 0 for ``max_chars`` is uncapped. Expanding a memory here does
-        not refresh its stored read timestamp."""
+        text. 0 for ``max_chars`` is uncapped. Only a child credential can
+        refresh a stale memory read timestamp."""
         req = _gen.control_pb.RecallContextRequest(id=hit_id, before=before, after=after, max_chars=max_chars)
         return self._call("RecallContext", req, _gen.control_pb.RecallContextResponse).text
 
@@ -914,7 +914,7 @@ class Client:
         Each page sees current rows, not a snapshot of the first page.
         """
         req = _gen.control_pb.MemoryTreeRequest(
-            path=path, depth=depth, omit_body=omit_body, limit=limit,
+            path=path, depth=depth, omit_body=omit_body, limit=200 if limit == 0 else limit,
             page_token=page_token, expired_only=expired_only,
             unverified_since=unverified_since, unread_since=unread_since,
         )
@@ -1008,7 +1008,7 @@ class Client:
     def memory_delete_tree(self, path: str, *, expect_count: int) -> _gen.control_pb.DeleteMemoryTreeResponse:
         """Tombstone a subtree after confirming its live count (including zero).
 
-        List the subtree first. If ``actual_count`` is not ``None``, the count
+        Use ``memory_paths`` for the live subtree count. If ``actual_count`` is not ``None``, the count
         mismatched and nothing was deleted. Otherwise ``deleted`` is the count
         removed (including zero for an empty subtree).
         """

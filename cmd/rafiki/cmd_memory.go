@@ -18,6 +18,7 @@ import (
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/table"
 )
 
@@ -50,6 +51,9 @@ func newMemoryTreeCmd() *cobra.Command {
 			depth, _ := cmd.Flags().GetInt32("depth")
 			omitBody, _ := cmd.Flags().GetBool("omit-body")
 			limit, _ := cmd.Flags().GetInt32("page-size")
+			if limit == 0 {
+				limit = recall.TreePageLimit
+			}
 			expired, _ := cmd.Flags().GetBool("expired-only")
 			unverified, err := memoryTimeFlag(cmd, "unverified-since")
 			if err != nil {
@@ -361,7 +365,11 @@ func emitMemoryRows(w io.Writer, rows []*rafikiv1.MemoryRow, mode outputMode, us
 		tb := table.New(w, table.Options{Color: useColor})
 		tb.Header(dimHeader(useColor, "PATH", "NAME", "UPDATED", "BODY")...)
 		for _, r := range rows {
-			tb.Row(r.GetPath(), r.GetName(), formatSavedAt(r.GetUpdatedAt()), firstLineOf(r.GetBody(), 80))
+			preview := firstLineOf(r.GetBody(), 80)
+			if r.GetTruncated() {
+				preview = fmt.Sprintf("%s [truncated, %d bytes; use rafiki memory get]", preview, r.GetSize())
+			}
+			tb.Row(r.GetPath(), r.GetName(), formatSavedAt(r.GetUpdatedAt()), preview)
 		}
 		return tb.Render()
 	}

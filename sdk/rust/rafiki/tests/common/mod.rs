@@ -64,7 +64,7 @@ pub fn end_of_stream(json: &str) -> Bytes {
 pub fn with_epoch(mut response: Response<TestBody>) -> Response<TestBody> {
     response
         .headers_mut()
-        .insert("rafiki-protocol", HeaderValue::from_static(rafiki::EPOCH));
+        .insert("rafiki-protocol", HeaderValue::from_static("4"));
     response
 }
 

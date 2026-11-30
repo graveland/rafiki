@@ -184,3 +184,30 @@ func TestMemoryMoveExpectSourceIDDuringReplacement(t *testing.T) {
 	_, err = st.InspectMemory(ctx, owner, "p", "target")
 	c.ErrorIs(err, recall.ErrNotFound)
 }
+
+func TestMemoryTreeOutlineSQLLimitOwnerDepthAndPreview(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	foreign := insertUser(t, st.pool, "outline-foreign")
+	ctx := t.Context()
+	preview := strings.Repeat("界", 120)
+	for _, scope := range []struct {
+		owner, path string
+		n           int
+	}{{owner, "p.child", 2100}, {owner, "p.child.deep", 7}, {foreign, "p.child", 19}} {
+		_, err := st.pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id,path,name,body) SELECT $1::uuid,$2::ltree,to_char(n,'FM0000'),$3 FROM generate_series(1,$4) n`, scope.owner, scope.path, preview+"more\nhidden", scope.n)
+		c.NoError(err)
+	}
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "root"}, recall.PutOpts{})
+	rows, total, err := st.MemoryTreeOutline(ctx, owner, "p", 1)
+	c.NoError(err)
+	c.Len(rows, recall.TreeMaxChars/10+1)
+	c.Eq(2101, total)
+	c.Eq("p", rows[0].Path)
+	c.Eq("root", rows[0].Name)
+	c.Eq("p.child", rows[1].Path)
+	c.Eq("0001", rows[1].Name)
+	c.Eq("2000", rows[len(rows)-1].Name)
+	c.Eq(preview, rows[1].Body)
+	c.Eq(len(preview+"more\nhidden"), rows[1].Size)
+}

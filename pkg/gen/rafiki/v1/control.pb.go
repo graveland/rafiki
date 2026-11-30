@@ -11266,6 +11266,8 @@ type MemoryRow struct {
 	UpdatedByChildId        string                 `protobuf:"bytes,14,opt,name=updated_by_child_id,json=updatedByChildId,proto3" json:"updated_by_child_id,omitempty"`
 	UpdatedByConversationId string                 `protobuf:"bytes,15,opt,name=updated_by_conversation_id,json=updatedByConversationId,proto3" json:"updated_by_conversation_id,omitempty"`
 	Size                    int32                  `protobuf:"varint,16,opt,name=size,proto3" json:"size,omitempty"`
+	Truncated               bool                   `protobuf:"varint,17,opt,name=truncated,proto3" json:"truncated,omitempty"`                                // A paged tree row could not fit in full.
+	TruncationHint          string                 `protobuf:"bytes,18,opt,name=truncation_hint,json=truncationHint,proto3" json:"truncation_hint,omitempty"` // How to retrieve the full row.
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -11398,6 +11400,20 @@ func (x *MemoryRow) GetSize() int32 {
 	return 0
 }
 
+func (x *MemoryRow) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
+func (x *MemoryRow) GetTruncationHint() string {
+	if x != nil {
+		return x.TruncationHint
+	}
+	return ""
+}
+
 // GetMemory inspects a live memory without changing read_at.
 type GetMemoryRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -11500,7 +11516,7 @@ type MemoryTreeRequest struct {
 	Path            string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
 	Depth           int32                  `protobuf:"varint,2,opt,name=depth,proto3" json:"depth,omitempty"`
 	OmitBody        bool                   `protobuf:"varint,3,opt,name=omit_body,json=omitBody,proto3" json:"omit_body,omitempty"`
-	Limit           int32                  `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`                         // 0 uses 200; explicit limits are 1 through 200.
+	Limit           int32                  `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`                         // 1 through 200 opts into paging. 0 defaults to 200 with a filter or token; otherwise unpaged.
 	PageToken       string                 `protobuf:"bytes,5,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"` // The previous page's opaque token for the same query.
 	ExpiredOnly     bool                   `protobuf:"varint,6,opt,name=expired_only,json=expiredOnly,proto3" json:"expired_only,omitempty"`
 	UnverifiedSince *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=unverified_since,json=unverifiedSince,proto3" json:"unverified_since,omitempty"` // Effective verification strictly before this time.
@@ -20261,7 +20277,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x05after\x18\x03 \x01(\x05R\x05after\x12\x1b\n" +
 	"\tmax_chars\x18\x04 \x01(\x05R\bmaxChars\"+\n" +
 	"\x15RecallContextResponse\x12\x12\n" +
-	"\x04text\x18\x01 \x01(\tR\x04text\"\xbf\x04\n" +
+	"\x04text\x18\x01 \x01(\tR\x04text\"\x86\x05\n" +
 	"\tMemoryRow\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x12\n" +
@@ -20281,7 +20297,9 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\aread_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\x06readAt\x12-\n" +
 	"\x13updated_by_child_id\x18\x0e \x01(\tR\x10updatedByChildId\x12;\n" +
 	"\x1aupdated_by_conversation_id\x18\x0f \x01(\tR\x17updatedByConversationId\x12\x12\n" +
-	"\x04size\x18\x10 \x01(\x05R\x04sizeJ\x04\b\x06\x10\aJ\x04\b\a\x10\b\":\n" +
+	"\x04size\x18\x10 \x01(\x05R\x04size\x12\x1c\n" +
+	"\ttruncated\x18\x11 \x01(\bR\ttruncated\x12'\n" +
+	"\x0ftruncation_hint\x18\x12 \x01(\tR\x0etruncationHintJ\x04\b\x06\x10\aJ\x04\b\a\x10\b\":\n" +
 	"\x10GetMemoryRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\"A\n" +

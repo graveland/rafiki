@@ -11,7 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -27,6 +29,9 @@ const (
 
 // MemoryTree returns a bounded keyset page over the owner's live subtree.
 func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.TreeOpts) (recall.TreePage, error) {
+	if o.LegacyUnpaged {
+		return s.memoryTreeUnpaged(ctx, owner, path, o)
+	}
 	b, err := treeSubtree(owner, path, o.Depth)
 	if err != nil {
 		return recall.TreePage{}, err
@@ -85,11 +90,19 @@ func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.Tre
 		}
 		// A JSON string byte can need up to six bytes after escaping. The
 		// fixed allowance covers field names, identifiers and timestamps.
-		size := 512 + 6*(len(m.Path)+len(m.Name)+len(m.Body)+len(m.Meta)+len(m.UpdatedByChildID))
-		if size > remaining {
-			if len(page.Rows) == 0 {
-				return recall.TreePage{}, fmt.Errorf("%w: memory exceeds the page byte budget; use omit_body or GetMemory", recall.ErrTreePage)
+		size := treeRowBytes(m)
+		if size > treePageBytes-512 {
+			m.Truncated = true
+			m.Body, _, _ = strings.Cut(m.Body, "\n")
+			if len(m.Body) > 480 {
+				m.Body = cutUTF8(m.Body, 480)
 			}
+			if treeRowBytes(m) > treePageBytes-512 {
+				m.Meta = nil // GetMemory still returns the complete metadata.
+			}
+			size = treeRowBytes(m)
+		}
+		if size > remaining {
 			page.NextPageToken = encodeTreeCursor(scope, asOf, page.Rows[len(page.Rows)-1].ID)
 			break
 		}
@@ -100,6 +113,46 @@ func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.Tre
 		return recall.TreePage{}, err
 	}
 	return page, nil
+}
+
+func treeRowBytes(m recall.Memory) int {
+	return 512 + 6*(len(m.Path)+len(m.Name)+len(m.Body)+len(m.Meta)+len(m.UpdatedByChildID))
+}
+
+func cutUTF8(s string, limit int) string {
+	for limit < len(s) && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit]
+}
+
+func (s *Store) memoryTreeUnpaged(ctx context.Context, owner, path string, o recall.TreeOpts) (recall.TreePage, error) {
+	if owner == "" {
+		return recall.TreePage{}, recall.ErrNoOwner
+	}
+	if err := recall.ValidPath(path); err != nil {
+		return recall.TreePage{}, err
+	}
+	columns := memoryColumns
+	if o.OmitBody {
+		columns = memoryPreviewColumns
+	}
+	b := memorySubtree(owner, path, o.Depth)
+	// Preserve the text-path ordering of the original unpaged response.
+	rows, err := s.pool.Query(ctx, `SELECT `+columns+` FROM conversations.memory WHERE `+b.String()+` ORDER BY path, name`, b.args...)
+	if err != nil {
+		return recall.TreePage{}, err
+	}
+	defer rows.Close()
+	var page recall.TreePage
+	for rows.Next() {
+		m, err := scanMemory(rows)
+		if err != nil {
+			return recall.TreePage{}, err
+		}
+		page.Rows = append(page.Rows, m)
+	}
+	return page, rows.Err()
 }
 
 // ceilMicrosecond preserves a strict-before comparison with microsecond-precision Postgres values.

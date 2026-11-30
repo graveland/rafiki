@@ -5325,6 +5325,8 @@ class MemoryRow:
     updated_by_child_id: str = ""
     updated_by_conversation_id: str = ""
     size: int = 0
+    truncated: bool = False
+    truncation_hint: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -5356,6 +5358,10 @@ class MemoryRow:
             out["updatedByConversationId"] = self.updated_by_conversation_id
         if self.size != 0:
             out["size"] = self.size
+        if self.truncated != False:
+            out["truncated"] = self.truncated
+        if self.truncation_hint != "":
+            out["truncationHint"] = self.truncation_hint
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryRow":
@@ -5402,6 +5408,12 @@ class MemoryRow:
         _v = _d.get("size")
         if _v is not None:
             obj.size = _int_in(_v)
+        _v = _d.get("truncated")
+        if _v is not None:
+            obj.truncated = _v
+        _v = _d.get("truncationHint")
+        if _v is not None:
+            obj.truncation_hint = _v
         return obj
 
 @dataclasses.dataclass

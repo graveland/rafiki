@@ -104,7 +104,8 @@ func (m connectRecall) RecallContext(ctx context.Context, id string, before, aft
 	if b == nil {
 		return "", errRecallUnwired
 	}
-	return b.expandContext(ctx, id, before, after, maxChars, true)
+	caller := server.IdentityFromContext(ctx)
+	return b.expandContext(ctx, id, before, after, maxChars, caller == nil || caller.Via != server.ProvenanceChildToken)
 }
 
 // GetMemory inspects one of the caller's memories. The owner is resolved from

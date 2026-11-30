@@ -59,7 +59,7 @@ the URL. For `http://` it is plain TCP to `addr`. A unix-socket endpoint is
 ## The token is attached in the transport
 
 Every request — unary and streaming alike — carries `Connect-Protocol-Version:
-1`, `Rafiki-Protocol: 5` and, when a token was given, `Authorization: Bearer
+1`, `Rafiki-Protocol: 4` and, when a token was given, `Authorization: Bearer
 <token>`. That happens in ONE place, the request builder both codecs go
 through, and never at an individual call site: a token attached per call is a
 token some call forgets, and the stream the cockpit holds would be the one
@@ -354,9 +354,9 @@ it (`Send` has no idempotency key; a resend can queue the message twice).
 
 A daemon speaking another wire epoch is refused on EVERY response, unary or
 stream (the stream's response headers included): a different
-`Rafiki-Protocol` is `failed_precondition` with reason `protocol_mismatch`.
-The message identifies both epochs and asks the user to upgrade the older
-side. A missing header is a
+`Rafiki-Protocol` is `failed_precondition` with reason `protocol_mismatch` —
+"daemon speaks rafiki protocol N; this client speaks 4 — upgrade the daemon",
+or "— upgrade this client" when N is the newer one. A MISSING header is a
 mismatch only when a Connect server answered (a 200, or an error body naming a
 Connect code: a daemon from before the epoch). A non-200 that is neither came
 from something in front of the daemon — a reverse proxy's 502 while rafikid
@@ -593,10 +593,14 @@ to point to a larger document. Puts under `child` require `child.c_<id>`,
 while reads, tree listings, and deletes still accept bare `child` and legacy
 child paths. A put updates the live row in place, clears any expiry, and
 refreshes verification. An identical put leaves the update timestamp unchanged.
-Control inspections, tree listings and searches do not refresh `read_at`.
+`GetMemory`, operator `RecallContext`, tree listings and searches do not
+refresh `read_at`. Child credentials can refresh it with `RecallContext`.
 `MemoryTreeRequest` supports `expired_only`, `unverified_since` and
-`unread_since` filters across the subtree. `limit: 0` defaults to 200 (the
-maximum); large rows can shorten pages. Pass `next_page_token` as `page_token`
+`unread_since` filters across the subtree. Set `limit: 200` (the maximum) or a
+smaller positive value to request pages. Zero without a filter or page token
+preserves the unpaged listing. Large rows can shorten pages; an oversized
+row marked `truncated` retains its full byte `size` and carries a
+`truncation_hint` pointing to `GetMemory`. Pass `next_page_token` as `page_token`
 on the same query until the response token is empty. Pages are live, not a
 snapshot. Use `MoveMemoryRequest.expect_source_id: Some(id)` to refuse a
 missing or replaced source with `failed_precondition`.

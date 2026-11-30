@@ -1271,7 +1271,11 @@ agent database every verb reports `recall backend not yet wired`.
 rafiki recall <query...> [--source memory|summary|window]... [--under PATH]
                          [--repo NAME] [--since 7d|36h|RFC3339] [--limit N]
 rafiki recall context <hit-id> [--before N] [--after N] [--max-chars N]
-rafiki memory tree <path> [--depth N]
+rafiki memory tree <path> [--depth N] [--omit-body] [--page-size N]
+                          [--expired-only] [--unverified-since RFC3339] [--unread-since RFC3339]
+rafiki memory paths [prefix] [--depth N]
+rafiki memory mv <from-path> <from-name> <to-path> <to-name> [--expect-source-id UUID]
+rafiki memory cp <from-path> <from-name> <to-path> <to-name>
 rafiki memory get <path> <name>
 rafiki memory put <path> <name> [--body TEXT | --file PATH | stdin] [--meta JSON]
 rafiki memory delete <path> <name>

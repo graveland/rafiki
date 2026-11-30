@@ -3,9 +3,12 @@
 package integration_test
 
 import (
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
@@ -97,7 +100,19 @@ func TestMemoryRPCPagedInspectionAndAdmission(t *testing.T) {
 	ck.Nil(readAt(second.GetId()), "Control MemoryTree wrote nothing")
 	_, err = client.RecallContext(ctx, authorize(owner, connect.NewRequest(&pb.RecallContextRequest{Id: "m:" + first.GetId()})))
 	ck.NoError(err)
-	ck.Nil(readAt(first.GetId()), "Control RecallContext is also inspection")
+	ck.Nil(readAt(first.GetId()), "user RecallContext is inspection")
+	_, err = client.GetMemory(ctx, connect.NewRequest(&pb.GetMemoryRequest{Path: "paged", Name: "first"}))
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "anonymous unix caller has no memory owner")
+	_, err = client.RecallContext(ctx, connect.NewRequest(&pb.RecallContextRequest{Id: "m:" + first.GetId()}))
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	ck.Nil(readAt(first.GetId()), "anonymous unix inspection never wrote")
+	_, err = client.RecallContext(ctx, authorize(childToken, connect.NewRequest(&pb.RecallContextRequest{Id: "m:" + first.GetId()})))
+	ck.NoError(err)
+	childRead := readAt(first.GetId())
+	ck.NotNil(childRead, "child credential over the mounted socket bumps")
+	_, err = client.RecallContext(ctx, authorize(childToken, connect.NewRequest(&pb.RecallContextRequest{Id: "m:" + first.GetId()})))
+	ck.NoError(err)
+	ck.EqDeep(childRead, readAt(first.GetId()), "throttled on the mounted route")
 	mcp := mcpConnect(t, d.proxyURL, childToken)
 	for _, tool := range []string{"memory_get", "memory_read", "recall_context"} {
 		_, err := pool.Exec(ctx, `UPDATE conversations.memory SET read_at=$1 WHERE id=$2::uuid`, stale, first.GetId())
@@ -171,4 +186,106 @@ func TestMemoryPaginationProtoRoundTrip(t *testing.T) {
 		ck.NoError(protojson.Unmarshal(wireJSON, got))
 		ck.True(proto.Equal(m, got), "JSON: want %v, got %v", m, got)
 	}
+}
+
+// seedOversizedMemory installs a pre-cap fixture without leaving its trigger disabled.
+func seedOversizedMemory(t *testing.T, exemplarID, path, name string) int {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	defer pool.Close()
+	tx, err := pool.Begin(ctx)
+	ck.NoError(err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, `ALTER TABLE conversations.memory DISABLE TRIGGER memory_body_cap`)
+	ck.NoError(err)
+	body := "first line\n" + strings.Repeat("é", 1600000)
+	tag, err := tx.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id,path,name,body) SELECT owner_user_id,$2::ltree,$3,$4 FROM conversations.memory WHERE id=$1::uuid`, exemplarID, path, name, body)
+	ck.NoError(err)
+	ck.Eq(int64(1), tag.RowsAffected())
+	_, err = tx.Exec(ctx, `ALTER TABLE conversations.memory ENABLE TRIGGER memory_body_cap`)
+	ck.NoError(err)
+	ck.NoError(tx.Commit(ctx))
+	return len(body)
+}
+
+func TestMemoryRPCLegacyCallerAndOversizedPage(t *testing.T) {
+	ck := assert.NewAborting(t)
+	d, _ := bootMCPChildDaemon(t)
+	token := d.createMCPUser(t)
+	ctx := t.Context()
+	c := d.connectClient()
+	seed, err := c.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{Path: "legacy_page", Name: "a", Body: "small"})))
+	ck.NoError(err)
+	size := seedOversizedMemory(t, seed.Msg.GetMemory().GetId(), "legacy_page", "b")
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	defer pool.Close()
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id,path,name,body) SELECT owner_user_id,'legacy_page',to_char(n,'FM000'),'tail' FROM conversations.memory CROSS JOIN generate_series(1,201) n WHERE id=$1::uuid`, seed.Msg.GetMemory().GetId())
+	ck.NoError(err)
+	call := func(req *pb.MemoryTreeRequest) *pb.MemoryTreeResponse {
+		res, err := c.MemoryTree(ctx, authorize(token, connect.NewRequest(req)))
+		ck.NoError(err)
+		return res.Msg
+	}
+	old := call(&pb.MemoryTreeRequest{Path: "legacy_page"})
+	ck.Len(old.GetMemories(), 203)
+	ck.Eq("", old.GetNextPageToken())
+	ck.Eq(size, len(old.GetMemories()[202].GetBody()))
+	ck.False(old.GetMemories()[202].GetTruncated())
+	// Move a tail row after the legacy row so the marked page has a continuation.
+	_, err = c.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{Path: "legacy_page", Name: "c", Body: "after"})))
+	ck.NoError(err)
+	req := &pb.MemoryTreeRequest{Path: "legacy_page", Limit: 200}
+	page := call(req)
+	ck.Len(page.GetMemories(), 200)
+	req.PageToken = page.GetNextPageToken()
+	req.Limit = 3
+	page = call(req)
+	ck.Len(page.GetMemories(), 3)
+	big := page.GetMemories()[2]
+	ck.Eq("b", big.GetName())
+	ck.True(big.GetTruncated())
+	ck.Eq(int32(size), big.GetSize())
+	ck.Eq("first line", big.GetBody())
+	ck.StrContains(big.GetTruncationHint(), "GetMemory")
+	ck.NotEq("", page.GetNextPageToken())
+	req.PageToken = page.GetNextPageToken()
+	page = call(req)
+	ck.Len(page.GetMemories(), 1)
+	ck.Eq("c", page.GetMemories()[0].GetName())
+	ck.Eq("", page.GetNextPageToken())
+	full, err := c.GetMemory(ctx, authorize(token, connect.NewRequest(&pb.GetMemoryRequest{Path: "legacy_page", Name: "b"})))
+	ck.NoError(err)
+	ck.Eq(size, len(full.Msg.GetMemory().GetBody()))
+	ck.False(full.Msg.GetMemory().GetTruncated())
+}
+
+func TestMemoryMCPOutlineSQLCountOwnerAndDepth(t *testing.T) {
+	ck := assert.NewAborting(t)
+	d, dumps := bootMCPChildDaemon(t)
+	token, foreign := d.createMCPUser(t), d.createMCPUser(t)
+	child := mcpSpawnClaudeChild(t, mcpConnect(t, d.proxyURL, token), "outline-sql")
+	sess := mcpConnect(t, d.proxyURL, waitClaudeDump(t, d, dumps, child).envValue("RAFIKI_MCP_TOKEN"))
+	ctx := t.Context()
+	c := d.connectClient()
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	defer pool.Close()
+	for _, who := range []string{token, foreign} {
+		seed, err := c.PutMemory(ctx, authorize(who, connect.NewRequest(&pb.PutMemoryRequest{Path: "outline", Name: "anchor", Body: "start"})))
+		ck.NoError(err)
+		path, n := "outline.child", 2100
+		if who == foreign {
+			n = 13
+		}
+		_, err = pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id,path,name,body) SELECT owner_user_id,$2::ltree,to_char(n,'FM0000'),$3 FROM conversations.memory CROSS JOIN generate_series(1,$4) n WHERE id=$1::uuid`, seed.Msg.GetMemory().GetId(), path, strings.Repeat("界", 130)+"\nHIDDEN", n)
+		ck.NoError(err)
+	}
+	putRecallMemory(t, c, ctx, token, "outline.child.deep", "excluded", "deep")
+	text := mcpOK(t, sess, "memory_tree", map[string]any{"path": "outline", "depth": 1})
+	kept := strings.Count(text, "\n")
+	ck.True(utf8.RuneCountInString(text) <= 20000)
+	ck.StrContains(text, "outline/anchor")
+	ck.StrContains(text, "outline.child/0001 (397 bytes, v1): "+strings.Repeat("界", 120)+"\n")
+	ck.True(strings.HasSuffix(text, fmt.Sprintf("(%d more memories under outline; call memory_tree on a narrower path or use memory_paths)", 2101-kept)))
 }

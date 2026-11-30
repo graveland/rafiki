@@ -202,22 +202,22 @@ the credential, and it reverse-proxies the daemon's whole proxy face.
 
 The wire carries a version so a stale peer fails loudly instead of silently
 exchanging fields the two sides no longer agree on. `protocol.Epoch` is the
-value is **5** today, and a peer that sends no header is an epoch-1 peer
+value — **4** today, and a peer that sends no header is an epoch-1 peer
 (`pkg/protocol/epoch.go`; the constant is bumped on every wire-breaking
 change). It rides the HTTP header **`Rafiki-Protocol`** (`protocol.EpochHeader`).
 
-**Connect (control plane).** Every client request carries `Rafiki-Protocol: 5`
+**Connect (control plane).** Every client request carries `Rafiki-Protocol: 4`
 — the Go client transport sets it in `bearerTransport` (`cmd/rafiki/connectclient.go`),
 unconditionally, token or not, and `rafiki-py` sets it in its own transport.
 The daemon gates every `/rafiki.v1.` request with `pkg/server.RequireEpoch`,
 applied at the OUTERMOST layer of BOTH mounts (before authentication, so the
 authentication-exempt `Login` service is gated too — the `Login` route carries
 no interceptors but still speaks the current wire). The gate sets
-`Rafiki-Protocol: 5` on the response unconditionally (refusals included, so a
+`Rafiki-Protocol: 4` on the response unconditionally (refusals included, so a
 client can always read the daemon's epoch) and passes a request through only
 when its header is exactly the daemon's epoch. A missing or different value is
 a Connect error — code `failed_precondition` (HTTP 400), `ErrorInfo` reason
-`protocol_mismatch`, message "this daemon speaks rafiki protocol 5; upgrade
+`protocol_mismatch`, message "this daemon speaks rafiki protocol 4; upgrade
 your rafiki client (peer sent none)". A stream is refused with the SAME code,
 message and reason, but in the form the caller's protocol expects: a Connect
 streaming request (`Content-Type: application/connect+`) gets the enveloped
@@ -225,13 +225,13 @@ HTTP-200 end-of-stream error, so a connect-go streaming client surfaces the
 `failed_precondition` and the message instead of a bare `internal: HTTP status
 400 Bad Request` (its streaming client ignores the body of a non-200 response);
 a unary request keeps the HTTP-400 JSON form. Every refusal — stream or unary —
-still carries `Rafiki-Protocol: 5`.
+still carries `Rafiki-Protocol: 4`.
 
 **Connect (client side).** The Go transport (`checkDaemonEpoch`) and the
 Python SDK both check the response's `Rafiki-Protocol`: a response without it
 (an old daemon) or with another value fails with a **terminal**
 `failed_precondition` (reason `protocol_mismatch`) — "daemon speaks rafiki
-protocol N; this client speaks 5; upgrade the daemon". It is never surfaced as
+protocol N; this client speaks 4 — upgrade the daemon". It is never surfaced as
 `unavailable`, which would read as "is rafikid running?" and make an
 Unavailable-retrying caller (the cockpit's stream loop included) retry an old
 daemon forever. The daemon's own `protocol_mismatch` refusal is never masked —
@@ -240,7 +240,7 @@ the client surfaces that more specific message as-is.
 **Executor and daraja upgrade links.** The dialing side sets the header on the
 HTTP Upgrade request (`upgradeconn.Dial`); `upgradeconn.Handler` refuses a
 mismatch with a **plain 400** and a body naming both epochs ("rafiki protocol
-mismatch: this side speaks 5, peer sent none"). It runs BEFORE `authorize`:
+mismatch: this side speaks 4, peer sent none"). It runs BEFORE `authorize`:
 pure, no side effects, and a plain status that never hijacks — so a peer never
 spends a one-shot ticket or enroll token on an exchange the far side cannot
 finish. The 400 is terminal for the client (the existing 400/401/403-terminal
@@ -909,9 +909,9 @@ call at all — and is described under "Owner isolation between users" below.
 | `PutPreset` | unary · childScoped | exempt — presets resolve against the connection's owner | Save a new version of a preset — insert-only, never an overwrite. The name must be `<name>` or `<group>:<role>` and the spec must validate (kind, thinking level off|low|medium|high|xhigh, budgets >= 0, known tool names, label keys mirroring the spawn path's rules — `[A-Za-z0-9_./-]` only, never `owner` or a `rafiki/`/`fundi/` key); a user credential, or the per-child secret of a TOP-LEVEL child (stamped as the writer); a parented child is refused `CodePermissionDenied` (`connectPresets.authoringChild`) and every other child shape by the provenance gate ("Who may call what") |
 | `DeletePreset` | unary · childScoped | exempt — presets resolve against the connection's owner | Stamp `deleted_at` on every live version of one preset's name — the only mutation a preset row ever undergoes; the history keeps the rows. Admitted like `PutPreset` |
 | `Recall` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Hybrid search (BM25 + vector, RRF-fused) over memories, conversation summaries and windows. `meta_json` accepts a JSON object for memory metadata containment; empty or JSON null means no metadata filter, arrays and scalars are `CodeInvalidArgument`. `query` is required (`CodeInvalidArgument` otherwise); `sources` filters to some of `memory`/`summary`/`window` (empty = all three, an unknown name `CodeInvalidArgument`); `under` is an ltree path prefix for memories, `repo` a basename filter for conversation sources; `since`/`until` are `Timestamp`s bounding hit activity (**unset or the epoch = unbounded**); `limit` 0 means the default (10), clamped to 50. Hits carry `id` (`m:`/`s:`/`w:`-prefixed: the key `RecallContext` expands), `source`, `snippet`, `when` (a `Timestamp`), conversation identity/repo/kind, ordinal span, memory path/name, summary title and the fused `score`. **A database without `pg_textsearch` cannot search**: it answers `CodeUnavailable` (`recall.ErrSearchUnavailable`, "recall search needs the pg_textsearch extension, which this database does not have") before the store is reached, the same way the in-process `recall` tool does |
-| `RecallContext` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Expand one hit id: a window (`w:`) renders its message span plus `before`/`after` neighbouring messages (the wire takes 0 as "the window's own span"; the 3-each default is the fundi `recall_context` tool's substitution, not this verb's); a summary (`s:`) renders title + summary with its conversation header; a memory (`m:`) renders its full body without refreshing its read timestamp. `max_chars` caps the text with **0 = uncapped** (the 8000 default is likewise the tool's substitution). An empty `id` is `CodeInvalidArgument`; a well-formed but unknown id is `CodeNotFound`; a malformed one (no `m:`/`s:`/`w:` prefix) falls through to `CodeInternal`. Not gated on the recall extension, unlike `Recall`: it expands an id the caller already holds, so it answers normally where search is off |
+| `RecallContext` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Expand one hit id: a window (`w:`) renders its message span plus `before`/`after` neighbouring messages (the wire takes 0 as "the window's own span"; the 3-each default is the fundi `recall_context` tool's substitution, not this verb's); a summary (`s:`) renders title + summary with its conversation header; a memory (`m:`) renders its full body. Only a child credential refreshes its read timestamp when unset or older than an hour. `max_chars` caps the text with **0 = uncapped** (the 8000 default is likewise the tool's substitution). An empty `id` is `CodeInvalidArgument`; a well-formed but unknown id is `CodeNotFound`; a malformed one (no `m:`/`s:`/`w:` prefix) falls through to `CodeInternal`. Not gated on the recall extension, unlike `Recall`: it expands an id the caller already holds, so it answers normally where search is off |
 | `GetMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | One of the CALLER'S own memories by `(path, name)`, body and meta included. Does not refresh the stored read timestamp. Bare `child` and legacy child paths are accepted. Memories are always owner-scoped to the caller's own user id; an admin gets no one else's |
-| `MemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | An owner-scoped page under `path` (empty = owner root), to `depth` (0 = unlimited), ordered by ltree path then name. Does not refresh read timestamps. See [Memory tree pages](#memory-tree-pages). `omit_body` returns at most the first 120 characters of the first line, with `size` still reporting full body bytes. Bare `child` and legacy child paths are accepted as prefixes; the agent tool always uses previews and caps its outline at 20,000 characters, retaining whole lines and reporting the exact omitted count |
+| `MemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Owner-scoped memories under `path`, to `depth` (0 = unlimited). Opt in to bounded paging with `limit`; requests without paging or filters retain the full listing. Does not refresh read timestamps. See [Memory tree pages](#memory-tree-pages). `omit_body` returns at most the first 120 characters of the first line, with `size` still reporting full body bytes. Bare `child` and legacy child paths are accepted as prefixes; the agent tool always uses previews and caps its outline at 20,000 characters, retaining whole lines and reporting the exact omitted count |
 | `WatchTree` | server stream · ownerScoped | exempt: streams only the caller's owner's own tree | Live `TreeChange` messages for `prefix` and its descendants, or the whole owner tree if empty. Requires an owner; accepts syntactically valid legacy prefixes including bare `child`. A slow subscriber that fills its 256-event buffer is dropped with `ResourceExhausted`. No replay. |
 | `PutMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Save or replace a memory at `(path, name)` under the caller's own user id, even for an admin. `path` must be dot-separated labels matching `[A-Za-z0-9_-]{1,256}`; when the first label is `child`, the second must match `c_[A-Za-z0-9]+`. Invalid paths answer `CodeInvalidArgument`. `meta_json` must be a JSON object (empty or JSON null means `{}`; arrays and scalars are `CodeInvalidArgument`) and an empty owner is `CodeInvalidArgument` (`recall.ErrNoOwner`). Bodies over 16,384 bytes answer `CodeInvalidArgument` (`recall.ErrBodyTooLarge`); use `meta.ref` to point to a larger document. A put replaces the live row in place, sets `valid_until` (omission clears it), and refreshes verification. Omit `expect_version` for unconditional put; `0` requires absence (`CodeAlreadyExists` if live); a positive version must match (`CodeFailedPrecondition` otherwise). An identical put does not change the version or update timestamp |
 | `DeleteMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Tombstone (`deleted_at`) one of the caller's memories at `(path, name)`; bare `child` and legacy child paths are accepted. An unknown name is `CodeNotFound`. Never a hard delete |
@@ -984,12 +984,18 @@ call at all — and is described under "Owner isolation between users" below.
 
 ### Memory tree pages
 
-`MemoryTreeRequest.limit` defaults to 200 when zero; explicit sizes are 1 to
-200. A conservative 16 MiB wire budget can shorten a page. If even its first
-row cannot fit, the RPC returns `CodeInvalidArgument`; use `omit_body` or inspect
-that row through `GetMemory`. Empty `path` starts at the owner root. A
-positive `depth` includes the requested path and that many levels below it.
-The next page starts strictly after the last emitted `(path, name)` key.
+Set `MemoryTreeRequest.limit` to 1 through 200 to opt in to paging. Zero with a
+filter or continuation token uses 200. Zero without filters or a token keeps
+the original unpaged listing for clients that cannot continue a page. The CLI
+and Python SDK send an explicit size (default 200). An empty `path` selects the
+owner root in paged mode. Positive `depth` includes the requested path and
+that many levels below it. Paged results sort by ltree path, then name. The
+next page starts strictly after the last emitted `(path, name)` key.
+
+A conservative 16 MiB wire budget can shorten a page. A row too large to fit
+alone stays in the walk with `truncated: true`, the full `size` in bytes, a
+bounded first-line preview, and a `truncation_hint` directing the caller to
+`GetMemory`. Oversized metadata may also be omitted from that preview.
 Continue with `next_page_token` as `page_token` until empty, even if the page
 is shorter than requested. A token is opaque and bound to the owner, prefix,
 depth, filters and body projection; only the page size can change. Invalid tokens,
@@ -3700,7 +3706,7 @@ transport error, and never a successful result carrying the text.
 | `memory_move` | Move a memory to an unoccupied path/name, tombstoning its source |
 | `memory_copy` | Copy a memory to an unoccupied path/name, keeping its source |
 | `memory_delete` | Tombstone one memory and remove it from recall results |
-| `memory_delete_tree` | List first with `memory_paths` or `memory_tree`, then supply the live `expect_count` explicitly. Mismatch reports the actual count and tombstones nothing |
+| `memory_delete_tree` | List first with `memory_paths`, then supply the live `expect_count` explicitly. Mismatch reports the actual count and tombstones nothing |
 
 The time filters on `conversation_search`, `conversation_query` and `recall`
 are **RFC3339 strings** (`since`/`until`) — the fundi agent tools bind the same

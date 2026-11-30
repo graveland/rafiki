@@ -64,7 +64,7 @@ async fn unary_success() {
     let (path, content_type, epoch, child_id) = &seen[0];
     assert_eq!(path, "/rafiki.v1.Control/GetHistory");
     assert_eq!(content_type, "application/proto");
-    assert_eq!(epoch, rafiki::EPOCH);
+    assert_eq!(epoch, "4");
     assert_eq!(child_id, "c_1", "the request message encodes");
 }
 
@@ -145,7 +145,7 @@ async fn unary_without_the_epoch_header_is_a_protocol_mismatch() {
         .expect_err("a stale daemon");
     assert!(err.is_protocol_mismatch(), "{err}");
     assert!(
-        err.message.contains("this client speaks 5"),
+        err.message.contains("this client speaks 4"),
         "our own message, not the daemon's: {}",
         err.message
     );
@@ -155,7 +155,7 @@ async fn unary_without_the_epoch_header_is_a_protocol_mismatch() {
 #[tokio::test]
 async fn the_daemons_own_protocol_mismatch_is_not_masked() {
     let daemon_message =
-        "this daemon speaks rafiki protocol 5; upgrade your rafiki client (peer sent none)";
+        "this daemon speaks rafiki protocol 4; upgrade your rafiki client (peer sent none)";
     let stub: Stub = Arc::new(move |_req: Request<Incoming>| {
         Box::pin(async move {
             // ErrorInfo{reason: "protocol_mismatch"} as a Connect error body.
@@ -536,7 +536,7 @@ async fn a_connect_error_without_the_epoch_header_is_a_protocol_mismatch() {
 /// the one behind.
 #[tokio::test]
 async fn a_newer_daemon_says_upgrade_this_client() {
-    let url = serve(fixed(200, "", Some("6"))).await;
+    let url = serve(fixed(200, "", Some("5"))).await;
     let client = Client::new(&url, None).expect("a client");
     let err = client
         .get_history(&pb::GetHistoryRequest::default())
@@ -548,7 +548,7 @@ async fn a_newer_daemon_says_upgrade_this_client() {
         "{}",
         err.message
     );
-    assert!(err.message.contains("protocol 6"), "{}", err.message);
+    assert!(err.message.contains("protocol 5"), "{}", err.message);
 }
 
 /// A unary timeout leaves the call's outcome unknown, so it is

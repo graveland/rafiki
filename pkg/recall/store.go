@@ -108,6 +108,7 @@ type PutOpts struct {
 // TreeOpts controls a subtree listing. OmitBody replaces Body with its first
 // line (at most 120 runes); Size is always the full body's byte length.
 type TreeOpts struct {
+	LegacyUnpaged   bool // Preserve full responses for Control requests without paging or filters.
 	Depth           int
 	OmitBody        bool
 	Limit           int
@@ -137,6 +138,7 @@ type MemoryKey struct{ Path, Name string }
 
 // Memory is one curated memory document.
 type Memory struct {
+	Truncated               bool // A paged tree row reduced to fit the page budget.
 	ID                      string
 	OwnerUserID             string
 	Path                    string

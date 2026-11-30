@@ -1992,6 +1992,8 @@ message MemoryRow {
   string updated_by_child_id = 14;
   string updated_by_conversation_id = 15;
   int32 size = 16;
+  bool truncated = 17; // A paged tree row could not fit in full.
+  string truncation_hint = 18; // How to retrieve the full row.
 
   reserved 6, 7;
 }
@@ -2005,7 +2007,7 @@ message MemoryTreeRequest {
   string path = 1;
   int32 depth = 2;
   bool omit_body = 3;
-  int32 limit = 4; // 0 uses 200; explicit limits are 1 through 200.
+  int32 limit = 4; // 1 through 200 opts into paging. 0 defaults to 200 with a filter or token; otherwise unpaged.
   string page_token = 5; // The previous page's opaque token for the same query.
   bool expired_only = 6;
   google.protobuf.Timestamp unverified_since = 7; // Effective verification strictly before this time.

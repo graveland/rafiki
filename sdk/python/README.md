@@ -304,10 +304,12 @@ appends to existing rows, verification, and move/copy sources accept legacy path
 positive version must match. `valid_until` takes an aware `datetime`; omitting
 it clears expiration on a put. A put refreshes verification. An identical
 put leaves the update timestamp and version unchanged.
-Control inspections, tree listings and searches do not refresh `read_at`.
+`memory_get`, operator `recall_context`, tree listings and searches do not
+refresh `read_at`. Child credentials can refresh it with `recall_context`.
 The tree defaults to 200 rows per page, also the maximum, and large rows can
 shorten pages. `memory_tree` collects the pages; `memory_tree_page` returns
-one response and its continuation. Pass the same query with the returned
+one response and its continuation. A row marked `truncated` retains its
+full byte `size` and includes `truncation_hint`; open it using `memory_get`. Pass the same query with the returned
 `next_page_token` until empty. The optional `expired_only`, `unverified_since`
 and `unread_since` filters combine across the requested subtree. Pages are
 live, not a snapshot. A move with `expect_source_id` fails with

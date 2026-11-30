@@ -216,7 +216,7 @@ class H(BaseHTTPRequestHandler):
         # Every response carries the protocol epoch, as the real daemon's
         # RequireEpoch gate does; the SDK now refuses a response without it.
         super().send_response(*a, **k)
-        self.send_header("Rafiki-Protocol", "5")
+        self.send_header("Rafiki-Protocol", "4")
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -628,7 +628,7 @@ class H(BaseHTTPRequestHandler):
 
     def send_response(self, *a, **k):
         super().send_response(*a, **k)
-        self.send_header("Rafiki-Protocol", "5")
+        self.send_header("Rafiki-Protocol", "4")
 
     def _json(self, obj, status=200):
         body = json.dumps(obj).encode()
@@ -703,7 +703,7 @@ def run():
         path, headers, body = STATE["requests"][-1]
         assert path == "/rafiki.v1.Control/BeginMcpLogin", path
         assert headers.get("Connect-Protocol-Version") == "1", headers
-        assert headers.get("Rafiki-Protocol") == "5", headers
+        assert headers.get("Rafiki-Protocol") == "4", headers
         assert body == {
             "configPath": "/srv/app/.mcp.json",
             "server": "linear",
@@ -1145,7 +1145,11 @@ func TestPythonSDK_ClaudeChildExportModelsAndCapacity(t *testing.T) {
 func TestPythonSDKMemoryRoundTrip(t *testing.T) {
 	py := sdkPython(t)
 	d, _ := bootMCPChildDaemon(t)
-	env := append(sdkDriverEnv(t, "", ""), "MEMORY_TEST_URL="+d.proxyURL, "MEMORY_TEST_TOKEN="+d.createMCPUser(t))
+	token := d.createMCPUser(t)
+	seed, err := d.connectClient().PutMemory(t.Context(), authorize(token, connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "sdk_legacy", Name: "after", Body: "small"})))
+	assert.NewAborting(t).NoError(err)
+	size := seedOversizedMemory(t, seed.Msg.GetMemory().GetId(), "sdk_legacy", "aaa")
+	env := append(sdkDriverEnv(t, "", ""), "MEMORY_TEST_URL="+d.proxyURL, "MEMORY_TEST_TOKEN="+token, fmt.Sprintf("MEMORY_TEST_SIZE=%d", size))
 	runSDKScript(t, py, strings.ReplaceAll(`
 import os, sys
 sys.path.insert(0, "%SDKDIR%")
@@ -1185,6 +1189,14 @@ else:
     raise AssertionError("SDK dropped the source guard")
 moved = c.memory_move("sdk", "note", "sdk.archive", "moved", expect_source_id=row.id)
 assert moved.body == "sdkmemoryrevised\ntail", moved
+moved = c.memory_move("sdk.archive", "moved", "sdk.archive", "renamed")
+assert moved.name == "renamed", moved
+legacy = c.memory_tree("sdk_legacy", limit=1)
+assert [m.name for m in legacy] == ["aaa", "after"], legacy
+assert legacy[0].truncated and legacy[0].size == int(os.environ["MEMORY_TEST_SIZE"]), legacy
+assert legacy[0].body == "first line" and "GetMemory" in legacy[0].truncation_hint
+assert not legacy[1].truncated
+assert len(c.memory_get("sdk_legacy", "aaa").body.encode()) == legacy[0].size
 assert c.memory_delete_ids([copy.id]) == 1
 try:
     c.memory_delete_tree("sdk")

@@ -58,12 +58,13 @@ rafiki memory status
 rows per request (default and maximum 200), not a total cap. `--expired-only`,
 `--unverified-since` and `--unread-since` combine across the requested subtree;
 the `--*-since` options take RFC3339 cutoffs and exclude rows at the cutoff.
-Paging is live, not a snapshot. To move only the displayed row, pass its UUID
+Paging is live, not a snapshot. A row too large to fit in full is marked
+truncated; use `rafiki memory get` to open it. To move only the displayed row, pass its UUID
 as `rafiki memory mv --expect-source-id UUID`; a replacement at the same key
 is not moved.
 
-Before removing a subtree, use the unfiltered live count from `memory paths`
-or an unfiltered CLI `memory tree` (agent tool: `memory_paths`). Count all live entries at and below
+Before removing a subtree, use only the unfiltered live count from
+`memory paths` (agent tool: `memory_paths`). Count all live entries at and below
 the requested path. `--expect-count` (tool: `expect_count`) is mandatory,
 including when the expected count is zero. The daemon locks and counts the live
 rows, then tombstones exactly those rows in one transaction. Concurrent inserts
@@ -137,8 +138,9 @@ the tree after an interrupted stream.
   targets set `verified_at` to the write time. Explicit verification updates
   only `verified_at`.
   Agent `memory_get`, `memory_read` and `recall_context` refresh `read_at`
-  only if it is unset or older than an hour. Control inspections (including the
-  CLI and cockpit), listings and search do not count as reads.
+  only if it is unset or older than an hour. Control `RecallContext` applies
+  the same rule for child credentials only. Control `GetMemory`, operator
+  context expansion, listings and search do not count as reads.
 - Memory hit lines show the update age, the verification age when available,
   and an expired marker when the expiry has passed. The search store can filter
   memory hits by JSON metadata containment, minimum verification time, or

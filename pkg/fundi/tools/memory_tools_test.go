@@ -116,7 +116,7 @@ func TestMemoryToolDescriptions(t *testing.T) {
 		"memory_verify":      "Record that a memory is still true without changing it. Re-verify entries before relying on old ones.",
 		"memory_paths":       "List the paths under a prefix with how many memories each holds, without bodies. Look here before choosing a path for a new memory, so facts land where others already keep them.",
 		"memory_tree":        "List the memories under a path: first line, size and version of each, never full bodies. Use memory_read for a body.",
-		"memory_delete_tree": "Tombstone every live memory at or below a path. List first with memory_paths or memory_tree, then pass expect_count. A mismatch deletes nothing and returns the actual live count.",
+		"memory_delete_tree": "Tombstone every live memory at or below a path. List first with memory_paths, then pass expect_count. A mismatch deletes nothing and returns the actual live count.",
 	}
 	for _, tool := range MemoryBlueprints() {
 		desc := tool.Description()
