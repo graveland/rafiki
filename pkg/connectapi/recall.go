@@ -18,16 +18,24 @@ import (
 
 // RecallManager serves recall and memories for the calling identity; the
 // adapter resolves scope/owner from the request context. SearchQuery arrives
-// with Scope and MemoryOwner unset for exactly that reason — filling them is
+// with Scope and MemoryOwner unset for exactly that reason - filling them is
 // the implementation's job, and its failure to do so reads back as
 // ErrInvalidScope / ErrNoOwner, not as a handler bug.
 type RecallManager interface {
 	Recall(ctx context.Context, q recall.SearchQuery, limit int) ([]recall.Hit, error)
 	RecallContext(ctx context.Context, id string, before, after, maxChars int) (string, error)
 	GetMemory(ctx context.Context, path, name string) (recall.Memory, error)
-	MemoryTree(ctx context.Context, path string, depth int) ([]recall.Memory, error)
-	PutMemory(ctx context.Context, m recall.Memory) (recall.Memory, error)
+	MemoryTree(ctx context.Context, path string, opts recall.TreeOpts) ([]recall.Memory, error)
+	PutMemory(ctx context.Context, m recall.Memory, expectVersion *int64) (recall.Memory, error)
 	DeleteMemory(ctx context.Context, path, name string) error
+	EditMemory(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error)
+	AppendMemory(ctx context.Context, path, name, text string) (recall.Memory, error)
+	VerifyMemory(ctx context.Context, path, name string) (recall.Memory, error)
+	MemoryPaths(ctx context.Context, prefix string, depth int) ([]recall.PathCount, error)
+	MoveMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
+	CopyMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
+	DeleteMemoryTree(ctx context.Context, path string) (int, error)
+	DeleteMemories(ctx context.Context, ids []string) (int, error)
 	Backfill(ctx context.Context, since time.Time, maxCostUSD float64) error
 	Status(ctx context.Context) (RecallStatus, error)
 }
@@ -60,9 +68,9 @@ func (s *Server) recallManager() (RecallManager, error) {
 }
 
 // ErrNoBackfillBudget is a Backfill refused because max_cost_usd is not
-// positive. The wire field's zero default must never read as "unlimited" — a
+// positive. The wire field's zero default must never read as "unlimited" - a
 // wire RecallBackfillRequest{} carries BOTH fields zero, and a budgetless
-// all-history backfill is exactly the spend footgun this refusal prevents —
+// all-history backfill is exactly the spend footgun this refusal prevents -
 // so only an explicitly positive budget arms a backfill. recallError maps it
 // to CodeInvalidArgument.
 var ErrNoBackfillBudget = errors.New("recall backfill: a positive max_cost_usd is required")
@@ -71,13 +79,19 @@ var ErrNoBackfillBudget = errors.New("recall backfill: a positive max_cost_usd i
 // CodeNotFound, a bad memory path, oversized body or missing owner is the caller's fault
 // (CodeInvalidArgument), a scope that admits nothing is CodePermissionDenied,
 // a database without the pg_textsearch extension is CodeUnavailable (the
-// deployment's gap, not the caller's), and everything else — a store failure —
+// deployment's gap, not the caller's), and everything else - a store failure -
 // is CodeInternal rather than something that reads as the caller's fault.
 func recallError(err error) error {
 	switch {
 	case errors.Is(err, recall.ErrNotFound):
 		return connect.NewError(connect.CodeNotFound, err)
-	case errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrNoOwner), errors.Is(err, recall.ErrBodyTooLarge):
+	case errors.Is(err, recall.ErrVersionMismatch):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
+	case errors.Is(err, recall.ErrExists):
+		return connect.NewError(connect.CodeAlreadyExists, err)
+	case errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrNoOwner), errors.Is(err, recall.ErrBodyTooLarge),
+		errors.Is(err, recall.ErrEditNoMatch), errors.Is(err, recall.ErrEditAmbiguous),
+		errors.Is(err, recall.ErrEditNoop), errors.Is(err, recall.ErrEditEmptyMatch):
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	case errors.Is(err, recall.ErrInvalidScope):
 		return connect.NewError(connect.CodePermissionDenied, err)
@@ -111,7 +125,16 @@ func (s *Server) Recall(
 	if err != nil {
 		return nil, err
 	}
+	verifiedSince, err := optionalRecallTime(req.Msg.GetVerifiedSince(), "verified_since")
+	if err != nil {
+		return nil, err
+	}
+	meta := json.RawMessage(req.Msg.GetMetaJson())
+	if len(meta) != 0 && !json.Valid(meta) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("meta_json is not valid JSON"))
+	}
 	q := recall.SearchQuery{
+		Meta: meta, VerifiedSince: verifiedSince, ExcludeExpired: req.Msg.GetExcludeExpired(),
 		Text:    req.Msg.GetQuery(),
 		Sources: sources,
 		Under:   req.Msg.GetUnder(),
@@ -165,15 +188,19 @@ func clampRecallLimit(limit int) int {
 // recallBound converts a recall time bound: unset OR the epoch is unbounded
 // (the old unix field's 0), and an out-of-range timestamp is refused.
 func recallBound(ts *timestamppb.Timestamp, field string) (*time.Time, error) {
+	if ts != nil && ts.Seconds == 0 && ts.Nanos == 0 {
+		return nil, nil
+	}
+	return optionalRecallTime(ts, field)
+}
+
+func optionalRecallTime(ts *timestamppb.Timestamp, field string) (*time.Time, error) {
 	if ts == nil {
 		return nil, nil
 	}
 	if err := ts.CheckValid(); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			fmt.Errorf("%s: %w", field, err))
-	}
-	if ts.Seconds == 0 && ts.Nanos == 0 {
-		return nil, nil
 	}
 	t := ts.AsTime()
 	return &t, nil
@@ -218,7 +245,7 @@ func (s *Server) MemoryTree(
 	if err != nil {
 		return nil, err
 	}
-	rows, err := m.MemoryTree(ctx, req.Msg.GetPath(), int(req.Msg.GetDepth()))
+	rows, err := m.MemoryTree(ctx, req.Msg.GetPath(), recall.TreeOpts{Depth: int(req.Msg.GetDepth()), OmitBody: req.Msg.GetOmitBody()})
 	if err != nil {
 		return nil, recallError(err)
 	}
@@ -243,12 +270,16 @@ func (s *Server) PutMemory(
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("meta_json is not valid JSON"))
 	}
+	validUntil, err := optionalRecallTime(req.Msg.GetValidUntil(), "valid_until")
+	if err != nil {
+		return nil, err
+	}
 	mem, err := m.PutMemory(ctx, recall.Memory{
 		Path: req.Msg.GetPath(),
 		Name: req.Msg.GetName(),
 		Body: req.Msg.GetBody(),
-		Meta: json.RawMessage(meta),
-	})
+		Meta: json.RawMessage(meta), ValidUntil: validUntil,
+	}, req.Msg.ExpectVersion)
 	if err != nil {
 		return nil, recallError(err)
 	}
@@ -333,7 +364,12 @@ func (s *Server) RecallStatus(
 
 // recallHit converts one fused hit for the wire.
 func recallHit(h recall.Hit) *rafikiv1.RecallHit {
+	var updatedAt *timestamppb.Timestamp
+	if !h.UpdatedAt.IsZero() {
+		updatedAt = timestamppb.New(h.UpdatedAt)
+	}
 	return &rafikiv1.RecallHit{
+		UpdatedAt: updatedAt, VerifiedAt: recallTimestamp(h.VerifiedAt), ValidUntil: recallTimestamp(h.ValidUntil),
 		Id:               h.ID,
 		Source:           string(h.Source),
 		Snippet:          h.Snippet,
@@ -359,6 +395,9 @@ func memoryRow(m recall.Memory) *rafikiv1.MemoryRow {
 		meta = json.RawMessage("{}")
 	}
 	return &rafikiv1.MemoryRow{
+		Version: m.Version, VerifiedAt: recallTimestamp(m.VerifiedAt), ValidUntil: recallTimestamp(m.ValidUntil),
+		ReadAt: recallTimestamp(m.ReadAt), UpdatedByChildId: m.UpdatedByChildID,
+		UpdatedByConversationId: m.UpdatedByConversationID, Size: int32(m.Size),
 		Id:        m.ID,
 		Path:      m.Path,
 		Name:      m.Name,
@@ -367,4 +406,115 @@ func memoryRow(m recall.Memory) *rafikiv1.MemoryRow {
 		CreatedAt: timestamppb.New(m.CreatedAt),
 		UpdatedAt: timestamppb.New(m.UpdatedAt),
 	}
+}
+
+func (s *Server) EditMemory(ctx context.Context, req *connect.Request[rafikiv1.EditMemoryRequest]) (*connect.Response[rafikiv1.EditMemoryResponse], error) {
+	m, err := s.recallManager()
+	if err != nil {
+		return nil, err
+	}
+	result, err := m.EditMemory(ctx, req.Msg.GetPath(), req.Msg.GetName(), req.Msg.GetOldString(), req.Msg.GetNewString())
+	if err != nil {
+		return nil, recallError(err)
+	}
+	return connect.NewResponse(&rafikiv1.EditMemoryResponse{Memory: memoryRow(result)}), nil
+}
+
+func (s *Server) AppendMemory(ctx context.Context, req *connect.Request[rafikiv1.AppendMemoryRequest]) (*connect.Response[rafikiv1.AppendMemoryResponse], error) {
+	m, err := s.recallManager()
+	if err != nil {
+		return nil, err
+	}
+	result, err := m.AppendMemory(ctx, req.Msg.GetPath(), req.Msg.GetName(), req.Msg.GetText())
+	if err != nil {
+		return nil, recallError(err)
+	}
+	return connect.NewResponse(&rafikiv1.AppendMemoryResponse{Memory: memoryRow(result)}), nil
+}
+
+func (s *Server) VerifyMemory(ctx context.Context, req *connect.Request[rafikiv1.VerifyMemoryRequest]) (*connect.Response[rafikiv1.VerifyMemoryResponse], error) {
+	m, err := s.recallManager()
+	if err != nil {
+		return nil, err
+	}
+	result, err := m.VerifyMemory(ctx, req.Msg.GetPath(), req.Msg.GetName())
+	if err != nil {
+		return nil, recallError(err)
+	}
+	return connect.NewResponse(&rafikiv1.VerifyMemoryResponse{Memory: memoryRow(result)}), nil
+}
+
+func (s *Server) MemoryPaths(ctx context.Context, req *connect.Request[rafikiv1.MemoryPathsRequest]) (*connect.Response[rafikiv1.MemoryPathsResponse], error) {
+	m, err := s.recallManager()
+	if err != nil {
+		return nil, err
+	}
+	result, err := m.MemoryPaths(ctx, req.Msg.GetPrefix(), int(req.Msg.GetDepth()))
+	if err != nil {
+		return nil, recallError(err)
+	}
+	return connect.NewResponse(&rafikiv1.MemoryPathsResponse{Paths: memoryPathRows(result)}), nil
+}
+
+func (s *Server) MoveMemory(ctx context.Context, req *connect.Request[rafikiv1.MoveMemoryRequest]) (*connect.Response[rafikiv1.MoveMemoryResponse], error) {
+	m, err := s.recallManager()
+	if err != nil {
+		return nil, err
+	}
+	result, err := m.MoveMemory(ctx, req.Msg.GetFromPath(), req.Msg.GetFromName(), req.Msg.GetToPath(), req.Msg.GetToName())
+	if err != nil {
+		return nil, recallError(err)
+	}
+	return connect.NewResponse(&rafikiv1.MoveMemoryResponse{Memory: memoryRow(result)}), nil
+}
+
+func (s *Server) CopyMemory(ctx context.Context, req *connect.Request[rafikiv1.CopyMemoryRequest]) (*connect.Response[rafikiv1.CopyMemoryResponse], error) {
+	m, err := s.recallManager()
+	if err != nil {
+		return nil, err
+	}
+	result, err := m.CopyMemory(ctx, req.Msg.GetFromPath(), req.Msg.GetFromName(), req.Msg.GetToPath(), req.Msg.GetToName())
+	if err != nil {
+		return nil, recallError(err)
+	}
+	return connect.NewResponse(&rafikiv1.CopyMemoryResponse{Memory: memoryRow(result)}), nil
+}
+
+func (s *Server) DeleteMemoryTree(ctx context.Context, req *connect.Request[rafikiv1.DeleteMemoryTreeRequest]) (*connect.Response[rafikiv1.DeleteMemoryTreeResponse], error) {
+	m, err := s.recallManager()
+	if err != nil {
+		return nil, err
+	}
+	result, err := m.DeleteMemoryTree(ctx, req.Msg.GetPath())
+	if err != nil {
+		return nil, recallError(err)
+	}
+	return connect.NewResponse(&rafikiv1.DeleteMemoryTreeResponse{Deleted: int32(result)}), nil
+}
+
+func (s *Server) DeleteMemories(ctx context.Context, req *connect.Request[rafikiv1.DeleteMemoriesRequest]) (*connect.Response[rafikiv1.DeleteMemoriesResponse], error) {
+	m, err := s.recallManager()
+	if err != nil {
+		return nil, err
+	}
+	result, err := m.DeleteMemories(ctx, req.Msg.GetIds())
+	if err != nil {
+		return nil, recallError(err)
+	}
+	return connect.NewResponse(&rafikiv1.DeleteMemoriesResponse{Deleted: int32(result)}), nil
+}
+
+func recallTimestamp(t *time.Time) *timestamppb.Timestamp {
+	if t == nil {
+		return nil
+	}
+	return timestamppb.New(*t)
+}
+
+func memoryPathRows(paths []recall.PathCount) []*rafikiv1.MemoryPath {
+	out := make([]*rafikiv1.MemoryPath, 0, len(paths))
+	for _, p := range paths {
+		out = append(out, &rafikiv1.MemoryPath{Path: p.Path, Memories: int32(p.Memories), Tasks: int32(p.Tasks), UpdatedAt: timestamppb.New(p.UpdatedAt)})
+	}
+	return out
 }

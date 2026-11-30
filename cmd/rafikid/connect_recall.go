@@ -118,23 +118,21 @@ func (m connectRecall) GetMemory(ctx context.Context, path, name string) (recall
 }
 
 // MemoryTree lists the caller's memories under a path.
-func (m connectRecall) MemoryTree(ctx context.Context, path string, depth int) ([]recall.Memory, error) {
+func (m connectRecall) MemoryTree(ctx context.Context, path string, opts recall.TreeOpts) ([]recall.Memory, error) {
 	rt, err := m.runtime()
 	if err != nil {
 		return nil, err
 	}
-	return rt.st.MemoryTree(ctx, recallIdentity(ctx).UserID, path, recall.TreeOpts{Depth: depth})
+	return rt.st.MemoryTree(ctx, recallIdentity(ctx).UserID, path, opts)
 }
 
 // PutMemory saves a memory owned by the caller.
-func (m connectRecall) PutMemory(ctx context.Context, mem recall.Memory) (recall.Memory, error) {
+func (m connectRecall) PutMemory(ctx context.Context, mem recall.Memory, expectVersion *int64) (recall.Memory, error) {
 	rt, err := m.runtime()
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	return rt.st.PutMemory(ctx, recallIdentity(ctx).UserID, mem, recall.PutOpts{Writer: recall.Writer{
-		ChildID: recallWriterChildID(ctx), ConversationID: tools.ConversationIDFromContext(ctx),
-	}})
+	return rt.st.PutMemory(ctx, recallIdentity(ctx).UserID, mem, recall.PutOpts{ExpectVersion: expectVersion, Writer: memoryWriter(ctx)})
 }
 
 // DeleteMemory tombstones the caller's memory at (path, name).
@@ -211,4 +209,72 @@ func (m connectRecall) Status(ctx context.Context) (connectapi.RecallStatus, err
 		out.EmbeddingModel = rt.emb.Model()
 	}
 	return out, nil
+}
+
+func memoryWriter(ctx context.Context) recall.Writer {
+	return recall.Writer{ChildID: recallWriterChildID(ctx), ConversationID: tools.ConversationIDFromContext(ctx)}
+}
+
+func (m connectRecall) EditMemory(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error) {
+	rt, err := m.runtime()
+	if err != nil {
+		return recall.Memory{}, err
+	}
+	return rt.st.EditMemory(ctx, recallIdentity(ctx).UserID, path, name, oldString, newString, memoryWriter(ctx))
+}
+
+func (m connectRecall) AppendMemory(ctx context.Context, path, name, text string) (recall.Memory, error) {
+	rt, err := m.runtime()
+	if err != nil {
+		return recall.Memory{}, err
+	}
+	return rt.st.AppendMemory(ctx, recallIdentity(ctx).UserID, path, name, text, memoryWriter(ctx))
+}
+
+func (m connectRecall) VerifyMemory(ctx context.Context, path, name string) (recall.Memory, error) {
+	rt, err := m.runtime()
+	if err != nil {
+		return recall.Memory{}, err
+	}
+	return rt.st.VerifyMemory(ctx, recallIdentity(ctx).UserID, path, name)
+}
+
+func (m connectRecall) MemoryPaths(ctx context.Context, prefix string, depth int) ([]recall.PathCount, error) {
+	rt, err := m.runtime()
+	if err != nil {
+		return nil, err
+	}
+	return rt.st.MemoryPaths(ctx, recallIdentity(ctx).UserID, prefix, depth)
+}
+
+func (m connectRecall) MoveMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
+	rt, err := m.runtime()
+	if err != nil {
+		return recall.Memory{}, err
+	}
+	return rt.st.MoveMemory(ctx, recallIdentity(ctx).UserID, fromPath, fromName, toPath, toName, memoryWriter(ctx))
+}
+
+func (m connectRecall) CopyMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
+	rt, err := m.runtime()
+	if err != nil {
+		return recall.Memory{}, err
+	}
+	return rt.st.CopyMemory(ctx, recallIdentity(ctx).UserID, fromPath, fromName, toPath, toName, memoryWriter(ctx))
+}
+
+func (m connectRecall) DeleteMemoryTree(ctx context.Context, path string) (int, error) {
+	rt, err := m.runtime()
+	if err != nil {
+		return 0, err
+	}
+	return rt.st.DeleteMemoryTree(ctx, recallIdentity(ctx).UserID, path)
+}
+
+func (m connectRecall) DeleteMemories(ctx context.Context, ids []string) (int, error) {
+	rt, err := m.runtime()
+	if err != nil {
+		return 0, err
+	}
+	return rt.st.DeleteMemoriesByID(ctx, recallIdentity(ctx).UserID, ids)
 }

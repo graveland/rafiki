@@ -2929,6 +2929,12 @@ pub struct RecallHit {
     pub title: ::prost::alloc::string::String,
     #[prost(double, tag = "14")]
     pub score: f64,
+    #[prost(message, optional, tag = "16")]
+    pub updated_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(message, optional, tag = "17")]
+    pub verified_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(message, optional, tag = "18")]
+    pub valid_until: ::core::option::Option<::prost_types::Timestamp>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RecallRequest {
@@ -2952,6 +2958,12 @@ pub struct RecallRequest {
     /// 0 = default (10), clamped to 50
     #[prost(int32, tag = "7")]
     pub limit: i32,
+    #[prost(string, tag = "10")]
+    pub meta_json: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "11")]
+    pub verified_since: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(bool, tag = "12")]
+    pub exclude_expired: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RecallResponse {
@@ -2991,6 +3003,20 @@ pub struct MemoryRow {
     pub created_at: ::core::option::Option<::prost_types::Timestamp>,
     #[prost(message, optional, tag = "9")]
     pub updated_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(int64, tag = "10")]
+    pub version: i64,
+    #[prost(message, optional, tag = "11")]
+    pub verified_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(message, optional, tag = "12")]
+    pub valid_until: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(message, optional, tag = "13")]
+    pub read_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(string, tag = "14")]
+    pub updated_by_child_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "15")]
+    pub updated_by_conversation_id: ::prost::alloc::string::String,
+    #[prost(int32, tag = "16")]
+    pub size: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetMemoryRequest {
@@ -3010,6 +3036,8 @@ pub struct MemoryTreeRequest {
     pub path: ::prost::alloc::string::String,
     #[prost(int32, tag = "2")]
     pub depth: i32,
+    #[prost(bool, tag = "3")]
+    pub omit_body: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryTreeResponse {
@@ -3027,6 +3055,12 @@ pub struct PutMemoryRequest {
     /// must be valid JSON; empty means "{}"
     #[prost(string, tag = "4")]
     pub meta_json: ::prost::alloc::string::String,
+    /// absent = unconditional; 0 = must not exist
+    #[prost(int64, optional, tag = "5")]
+    pub expect_version: ::core::option::Option<i64>,
+    /// absent clears expiration
+    #[prost(message, optional, tag = "6")]
+    pub valid_until: ::core::option::Option<::prost_types::Timestamp>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PutMemoryResponse {
@@ -3042,6 +3076,123 @@ pub struct DeleteMemoryRequest {
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DeleteMemoryResponse {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EditMemoryRequest {
+    #[prost(string, tag = "1")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub old_string: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub new_string: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EditMemoryResponse {
+    #[prost(message, optional, tag = "1")]
+    pub memory: ::core::option::Option<MemoryRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AppendMemoryRequest {
+    #[prost(string, tag = "1")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub text: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AppendMemoryResponse {
+    #[prost(message, optional, tag = "1")]
+    pub memory: ::core::option::Option<MemoryRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct VerifyMemoryRequest {
+    #[prost(string, tag = "1")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct VerifyMemoryResponse {
+    #[prost(message, optional, tag = "1")]
+    pub memory: ::core::option::Option<MemoryRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MemoryPathsRequest {
+    #[prost(string, tag = "1")]
+    pub prefix: ::prost::alloc::string::String,
+    #[prost(int32, tag = "2")]
+    pub depth: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MemoryPathsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub paths: ::prost::alloc::vec::Vec<MemoryPath>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MoveMemoryRequest {
+    #[prost(string, tag = "1")]
+    pub from_path: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub from_name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub to_path: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub to_name: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MoveMemoryResponse {
+    #[prost(message, optional, tag = "1")]
+    pub memory: ::core::option::Option<MemoryRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CopyMemoryRequest {
+    #[prost(string, tag = "1")]
+    pub from_path: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub from_name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub to_path: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub to_name: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CopyMemoryResponse {
+    #[prost(message, optional, tag = "1")]
+    pub memory: ::core::option::Option<MemoryRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DeleteMemoryTreeRequest {
+    #[prost(string, tag = "1")]
+    pub path: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct DeleteMemoryTreeResponse {
+    #[prost(int32, tag = "1")]
+    pub deleted: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DeleteMemoriesRequest {
+    #[prost(string, repeated, tag = "1")]
+    pub ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct DeleteMemoriesResponse {
+    #[prost(int32, tag = "1")]
+    pub deleted: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MemoryPath {
+    #[prost(string, tag = "1")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(int32, tag = "2")]
+    pub memories: i32,
+    #[prost(int32, tag = "3")]
+    pub tasks: i32,
+    #[prost(message, optional, tag = "4")]
+    pub updated_at: ::core::option::Option<::prost_types::Timestamp>,
+}
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct RecallBackfillRequest {
     /// since unset means "from the beginning": a backfill with no lower bound

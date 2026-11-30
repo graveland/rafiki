@@ -177,12 +177,20 @@ var controlPolicyTable = map[string]controlPolicy{
 
 	// owner-scoped recall and memory: a child reads and writes its OWNER's
 	// rows, never admin — the fundi recall tools' surface.
-	"Recall":        policyOwnerScoped,
-	"RecallContext": policyOwnerScoped,
-	"GetMemory":     policyOwnerScoped,
-	"MemoryTree":    policyOwnerScoped,
-	"PutMemory":     policyOwnerScoped,
-	"DeleteMemory":  policyOwnerScoped,
+	"Recall":           policyOwnerScoped,
+	"RecallContext":    policyOwnerScoped,
+	"GetMemory":        policyOwnerScoped,
+	"MemoryTree":       policyOwnerScoped,
+	"PutMemory":        policyOwnerScoped,
+	"DeleteMemory":     policyOwnerScoped,
+	"DeleteMemories":   policyOwnerScoped,
+	"DeleteMemoryTree": policyOwnerScoped,
+	"CopyMemory":       policyOwnerScoped,
+	"MoveMemory":       policyOwnerScoped,
+	"MemoryPaths":      policyOwnerScoped,
+	"VerifyMemory":     policyOwnerScoped,
+	"AppendMemory":     policyOwnerScoped,
+	"EditMemory":       policyOwnerScoped,
 
 	// anyCaller: the read-only, non-scoped verbs — see the classification
 	// rule above for all eight.

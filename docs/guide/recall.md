@@ -24,13 +24,20 @@ ordinal the indexer has read, not by where the last window ends.
 Agents use six tools: `recall` (hybrid BM25 + vector search, RRF-fused over
 memory/summary/window), `recall_context` (expand one hit id), and the memory
 CRUD four — `memory_put`, `memory_get`, `memory_tree`, `memory_delete`. The
-same surface is on the CLI:
+CLI also exposes conditional puts, path listings and atomic memory mutations:
 
 ```bash
 rafiki recall "payment retry logic" --repo rafiki --limit 20
 rafiki recall context w:9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d --before 5
-rafiki memory tree projects
-rafiki memory put projects.rafiki auth "tokens ride the transport"
+rafiki memory paths projects --depth 2
+rafiki memory tree projects --omit-body
+rafiki memory put projects.rafiki auth --body "tokens ride the transport" --expect-version 0
+rafiki memory edit projects.rafiki auth --old "the transport" --new "Connect"
+rafiki memory append projects.rafiki auth "Use the profile token."
+rafiki memory verify projects.rafiki auth
+rafiki memory cp projects.rafiki auth projects.archive auth
+rafiki memory mv projects.archive auth projects.archive control
+rafiki memory rm -r projects.archive
 rafiki memory get projects.rafiki auth
 rafiki memory delete projects.rafiki auth
 rafiki memory status

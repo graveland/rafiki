@@ -119,6 +119,23 @@ const (
 	ControlPutMemoryProcedure = "/rafiki.v1.Control/PutMemory"
 	// ControlDeleteMemoryProcedure is the fully-qualified name of the Control's DeleteMemory RPC.
 	ControlDeleteMemoryProcedure = "/rafiki.v1.Control/DeleteMemory"
+	// ControlEditMemoryProcedure is the fully-qualified name of the Control's EditMemory RPC.
+	ControlEditMemoryProcedure = "/rafiki.v1.Control/EditMemory"
+	// ControlAppendMemoryProcedure is the fully-qualified name of the Control's AppendMemory RPC.
+	ControlAppendMemoryProcedure = "/rafiki.v1.Control/AppendMemory"
+	// ControlVerifyMemoryProcedure is the fully-qualified name of the Control's VerifyMemory RPC.
+	ControlVerifyMemoryProcedure = "/rafiki.v1.Control/VerifyMemory"
+	// ControlMemoryPathsProcedure is the fully-qualified name of the Control's MemoryPaths RPC.
+	ControlMemoryPathsProcedure = "/rafiki.v1.Control/MemoryPaths"
+	// ControlMoveMemoryProcedure is the fully-qualified name of the Control's MoveMemory RPC.
+	ControlMoveMemoryProcedure = "/rafiki.v1.Control/MoveMemory"
+	// ControlCopyMemoryProcedure is the fully-qualified name of the Control's CopyMemory RPC.
+	ControlCopyMemoryProcedure = "/rafiki.v1.Control/CopyMemory"
+	// ControlDeleteMemoryTreeProcedure is the fully-qualified name of the Control's DeleteMemoryTree
+	// RPC.
+	ControlDeleteMemoryTreeProcedure = "/rafiki.v1.Control/DeleteMemoryTree"
+	// ControlDeleteMemoriesProcedure is the fully-qualified name of the Control's DeleteMemories RPC.
+	ControlDeleteMemoriesProcedure = "/rafiki.v1.Control/DeleteMemories"
 	// ControlRecallBackfillProcedure is the fully-qualified name of the Control's RecallBackfill RPC.
 	ControlRecallBackfillProcedure = "/rafiki.v1.Control/RecallBackfill"
 	// ControlRecallStatusProcedure is the fully-qualified name of the Control's RecallStatus RPC.
@@ -313,6 +330,14 @@ type ControlClient interface {
 	MemoryTree(context.Context, *connect.Request[v1.MemoryTreeRequest]) (*connect.Response[v1.MemoryTreeResponse], error)
 	PutMemory(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
 	DeleteMemory(context.Context, *connect.Request[v1.DeleteMemoryRequest]) (*connect.Response[v1.DeleteMemoryResponse], error)
+	EditMemory(context.Context, *connect.Request[v1.EditMemoryRequest]) (*connect.Response[v1.EditMemoryResponse], error)
+	AppendMemory(context.Context, *connect.Request[v1.AppendMemoryRequest]) (*connect.Response[v1.AppendMemoryResponse], error)
+	VerifyMemory(context.Context, *connect.Request[v1.VerifyMemoryRequest]) (*connect.Response[v1.VerifyMemoryResponse], error)
+	MemoryPaths(context.Context, *connect.Request[v1.MemoryPathsRequest]) (*connect.Response[v1.MemoryPathsResponse], error)
+	MoveMemory(context.Context, *connect.Request[v1.MoveMemoryRequest]) (*connect.Response[v1.MoveMemoryResponse], error)
+	CopyMemory(context.Context, *connect.Request[v1.CopyMemoryRequest]) (*connect.Response[v1.CopyMemoryResponse], error)
+	DeleteMemoryTree(context.Context, *connect.Request[v1.DeleteMemoryTreeRequest]) (*connect.Response[v1.DeleteMemoryTreeResponse], error)
+	DeleteMemories(context.Context, *connect.Request[v1.DeleteMemoriesRequest]) (*connect.Response[v1.DeleteMemoriesResponse], error)
 	RecallBackfill(context.Context, *connect.Request[v1.RecallBackfillRequest]) (*connect.Response[v1.RecallBackfillResponse], error)
 	RecallStatus(context.Context, *connect.Request[v1.RecallStatusRequest]) (*connect.Response[v1.RecallStatusResponse], error)
 	ConversationSearch(context.Context, *connect.Request[v1.ConversationSearchRequest]) (*connect.Response[v1.ConversationSearchResponse], error)
@@ -659,6 +684,54 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			httpClient,
 			baseURL+ControlDeleteMemoryProcedure,
 			connect.WithSchema(controlMethods.ByName("DeleteMemory")),
+			connect.WithClientOptions(opts...),
+		),
+		editMemory: connect.NewClient[v1.EditMemoryRequest, v1.EditMemoryResponse](
+			httpClient,
+			baseURL+ControlEditMemoryProcedure,
+			connect.WithSchema(controlMethods.ByName("EditMemory")),
+			connect.WithClientOptions(opts...),
+		),
+		appendMemory: connect.NewClient[v1.AppendMemoryRequest, v1.AppendMemoryResponse](
+			httpClient,
+			baseURL+ControlAppendMemoryProcedure,
+			connect.WithSchema(controlMethods.ByName("AppendMemory")),
+			connect.WithClientOptions(opts...),
+		),
+		verifyMemory: connect.NewClient[v1.VerifyMemoryRequest, v1.VerifyMemoryResponse](
+			httpClient,
+			baseURL+ControlVerifyMemoryProcedure,
+			connect.WithSchema(controlMethods.ByName("VerifyMemory")),
+			connect.WithClientOptions(opts...),
+		),
+		memoryPaths: connect.NewClient[v1.MemoryPathsRequest, v1.MemoryPathsResponse](
+			httpClient,
+			baseURL+ControlMemoryPathsProcedure,
+			connect.WithSchema(controlMethods.ByName("MemoryPaths")),
+			connect.WithClientOptions(opts...),
+		),
+		moveMemory: connect.NewClient[v1.MoveMemoryRequest, v1.MoveMemoryResponse](
+			httpClient,
+			baseURL+ControlMoveMemoryProcedure,
+			connect.WithSchema(controlMethods.ByName("MoveMemory")),
+			connect.WithClientOptions(opts...),
+		),
+		copyMemory: connect.NewClient[v1.CopyMemoryRequest, v1.CopyMemoryResponse](
+			httpClient,
+			baseURL+ControlCopyMemoryProcedure,
+			connect.WithSchema(controlMethods.ByName("CopyMemory")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteMemoryTree: connect.NewClient[v1.DeleteMemoryTreeRequest, v1.DeleteMemoryTreeResponse](
+			httpClient,
+			baseURL+ControlDeleteMemoryTreeProcedure,
+			connect.WithSchema(controlMethods.ByName("DeleteMemoryTree")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteMemories: connect.NewClient[v1.DeleteMemoriesRequest, v1.DeleteMemoriesResponse](
+			httpClient,
+			baseURL+ControlDeleteMemoriesProcedure,
+			connect.WithSchema(controlMethods.ByName("DeleteMemories")),
 			connect.WithClientOptions(opts...),
 		),
 		recallBackfill: connect.NewClient[v1.RecallBackfillRequest, v1.RecallBackfillResponse](
@@ -1089,6 +1162,14 @@ type controlClient struct {
 	memoryTree               *connect.Client[v1.MemoryTreeRequest, v1.MemoryTreeResponse]
 	putMemory                *connect.Client[v1.PutMemoryRequest, v1.PutMemoryResponse]
 	deleteMemory             *connect.Client[v1.DeleteMemoryRequest, v1.DeleteMemoryResponse]
+	editMemory               *connect.Client[v1.EditMemoryRequest, v1.EditMemoryResponse]
+	appendMemory             *connect.Client[v1.AppendMemoryRequest, v1.AppendMemoryResponse]
+	verifyMemory             *connect.Client[v1.VerifyMemoryRequest, v1.VerifyMemoryResponse]
+	memoryPaths              *connect.Client[v1.MemoryPathsRequest, v1.MemoryPathsResponse]
+	moveMemory               *connect.Client[v1.MoveMemoryRequest, v1.MoveMemoryResponse]
+	copyMemory               *connect.Client[v1.CopyMemoryRequest, v1.CopyMemoryResponse]
+	deleteMemoryTree         *connect.Client[v1.DeleteMemoryTreeRequest, v1.DeleteMemoryTreeResponse]
+	deleteMemories           *connect.Client[v1.DeleteMemoriesRequest, v1.DeleteMemoriesResponse]
 	recallBackfill           *connect.Client[v1.RecallBackfillRequest, v1.RecallBackfillResponse]
 	recallStatus             *connect.Client[v1.RecallStatusRequest, v1.RecallStatusResponse]
 	conversationSearch       *connect.Client[v1.ConversationSearchRequest, v1.ConversationSearchResponse]
@@ -1348,6 +1429,46 @@ func (c *controlClient) PutMemory(ctx context.Context, req *connect.Request[v1.P
 // DeleteMemory calls rafiki.v1.Control.DeleteMemory.
 func (c *controlClient) DeleteMemory(ctx context.Context, req *connect.Request[v1.DeleteMemoryRequest]) (*connect.Response[v1.DeleteMemoryResponse], error) {
 	return c.deleteMemory.CallUnary(ctx, req)
+}
+
+// EditMemory calls rafiki.v1.Control.EditMemory.
+func (c *controlClient) EditMemory(ctx context.Context, req *connect.Request[v1.EditMemoryRequest]) (*connect.Response[v1.EditMemoryResponse], error) {
+	return c.editMemory.CallUnary(ctx, req)
+}
+
+// AppendMemory calls rafiki.v1.Control.AppendMemory.
+func (c *controlClient) AppendMemory(ctx context.Context, req *connect.Request[v1.AppendMemoryRequest]) (*connect.Response[v1.AppendMemoryResponse], error) {
+	return c.appendMemory.CallUnary(ctx, req)
+}
+
+// VerifyMemory calls rafiki.v1.Control.VerifyMemory.
+func (c *controlClient) VerifyMemory(ctx context.Context, req *connect.Request[v1.VerifyMemoryRequest]) (*connect.Response[v1.VerifyMemoryResponse], error) {
+	return c.verifyMemory.CallUnary(ctx, req)
+}
+
+// MemoryPaths calls rafiki.v1.Control.MemoryPaths.
+func (c *controlClient) MemoryPaths(ctx context.Context, req *connect.Request[v1.MemoryPathsRequest]) (*connect.Response[v1.MemoryPathsResponse], error) {
+	return c.memoryPaths.CallUnary(ctx, req)
+}
+
+// MoveMemory calls rafiki.v1.Control.MoveMemory.
+func (c *controlClient) MoveMemory(ctx context.Context, req *connect.Request[v1.MoveMemoryRequest]) (*connect.Response[v1.MoveMemoryResponse], error) {
+	return c.moveMemory.CallUnary(ctx, req)
+}
+
+// CopyMemory calls rafiki.v1.Control.CopyMemory.
+func (c *controlClient) CopyMemory(ctx context.Context, req *connect.Request[v1.CopyMemoryRequest]) (*connect.Response[v1.CopyMemoryResponse], error) {
+	return c.copyMemory.CallUnary(ctx, req)
+}
+
+// DeleteMemoryTree calls rafiki.v1.Control.DeleteMemoryTree.
+func (c *controlClient) DeleteMemoryTree(ctx context.Context, req *connect.Request[v1.DeleteMemoryTreeRequest]) (*connect.Response[v1.DeleteMemoryTreeResponse], error) {
+	return c.deleteMemoryTree.CallUnary(ctx, req)
+}
+
+// DeleteMemories calls rafiki.v1.Control.DeleteMemories.
+func (c *controlClient) DeleteMemories(ctx context.Context, req *connect.Request[v1.DeleteMemoriesRequest]) (*connect.Response[v1.DeleteMemoriesResponse], error) {
+	return c.deleteMemories.CallUnary(ctx, req)
 }
 
 // RecallBackfill calls rafiki.v1.Control.RecallBackfill.
@@ -1714,6 +1835,14 @@ type ControlHandler interface {
 	MemoryTree(context.Context, *connect.Request[v1.MemoryTreeRequest]) (*connect.Response[v1.MemoryTreeResponse], error)
 	PutMemory(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
 	DeleteMemory(context.Context, *connect.Request[v1.DeleteMemoryRequest]) (*connect.Response[v1.DeleteMemoryResponse], error)
+	EditMemory(context.Context, *connect.Request[v1.EditMemoryRequest]) (*connect.Response[v1.EditMemoryResponse], error)
+	AppendMemory(context.Context, *connect.Request[v1.AppendMemoryRequest]) (*connect.Response[v1.AppendMemoryResponse], error)
+	VerifyMemory(context.Context, *connect.Request[v1.VerifyMemoryRequest]) (*connect.Response[v1.VerifyMemoryResponse], error)
+	MemoryPaths(context.Context, *connect.Request[v1.MemoryPathsRequest]) (*connect.Response[v1.MemoryPathsResponse], error)
+	MoveMemory(context.Context, *connect.Request[v1.MoveMemoryRequest]) (*connect.Response[v1.MoveMemoryResponse], error)
+	CopyMemory(context.Context, *connect.Request[v1.CopyMemoryRequest]) (*connect.Response[v1.CopyMemoryResponse], error)
+	DeleteMemoryTree(context.Context, *connect.Request[v1.DeleteMemoryTreeRequest]) (*connect.Response[v1.DeleteMemoryTreeResponse], error)
+	DeleteMemories(context.Context, *connect.Request[v1.DeleteMemoriesRequest]) (*connect.Response[v1.DeleteMemoriesResponse], error)
 	RecallBackfill(context.Context, *connect.Request[v1.RecallBackfillRequest]) (*connect.Response[v1.RecallBackfillResponse], error)
 	RecallStatus(context.Context, *connect.Request[v1.RecallStatusRequest]) (*connect.Response[v1.RecallStatusResponse], error)
 	ConversationSearch(context.Context, *connect.Request[v1.ConversationSearchRequest]) (*connect.Response[v1.ConversationSearchResponse], error)
@@ -2056,6 +2185,54 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		ControlDeleteMemoryProcedure,
 		svc.DeleteMemory,
 		connect.WithSchema(controlMethods.ByName("DeleteMemory")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlEditMemoryHandler := connect.NewUnaryHandler(
+		ControlEditMemoryProcedure,
+		svc.EditMemory,
+		connect.WithSchema(controlMethods.ByName("EditMemory")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlAppendMemoryHandler := connect.NewUnaryHandler(
+		ControlAppendMemoryProcedure,
+		svc.AppendMemory,
+		connect.WithSchema(controlMethods.ByName("AppendMemory")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlVerifyMemoryHandler := connect.NewUnaryHandler(
+		ControlVerifyMemoryProcedure,
+		svc.VerifyMemory,
+		connect.WithSchema(controlMethods.ByName("VerifyMemory")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlMemoryPathsHandler := connect.NewUnaryHandler(
+		ControlMemoryPathsProcedure,
+		svc.MemoryPaths,
+		connect.WithSchema(controlMethods.ByName("MemoryPaths")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlMoveMemoryHandler := connect.NewUnaryHandler(
+		ControlMoveMemoryProcedure,
+		svc.MoveMemory,
+		connect.WithSchema(controlMethods.ByName("MoveMemory")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlCopyMemoryHandler := connect.NewUnaryHandler(
+		ControlCopyMemoryProcedure,
+		svc.CopyMemory,
+		connect.WithSchema(controlMethods.ByName("CopyMemory")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlDeleteMemoryTreeHandler := connect.NewUnaryHandler(
+		ControlDeleteMemoryTreeProcedure,
+		svc.DeleteMemoryTree,
+		connect.WithSchema(controlMethods.ByName("DeleteMemoryTree")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlDeleteMemoriesHandler := connect.NewUnaryHandler(
+		ControlDeleteMemoriesProcedure,
+		svc.DeleteMemories,
+		connect.WithSchema(controlMethods.ByName("DeleteMemories")),
 		connect.WithHandlerOptions(opts...),
 	)
 	controlRecallBackfillHandler := connect.NewUnaryHandler(
@@ -2522,6 +2699,22 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlPutMemoryHandler.ServeHTTP(w, r)
 		case ControlDeleteMemoryProcedure:
 			controlDeleteMemoryHandler.ServeHTTP(w, r)
+		case ControlEditMemoryProcedure:
+			controlEditMemoryHandler.ServeHTTP(w, r)
+		case ControlAppendMemoryProcedure:
+			controlAppendMemoryHandler.ServeHTTP(w, r)
+		case ControlVerifyMemoryProcedure:
+			controlVerifyMemoryHandler.ServeHTTP(w, r)
+		case ControlMemoryPathsProcedure:
+			controlMemoryPathsHandler.ServeHTTP(w, r)
+		case ControlMoveMemoryProcedure:
+			controlMoveMemoryHandler.ServeHTTP(w, r)
+		case ControlCopyMemoryProcedure:
+			controlCopyMemoryHandler.ServeHTTP(w, r)
+		case ControlDeleteMemoryTreeProcedure:
+			controlDeleteMemoryTreeHandler.ServeHTTP(w, r)
+		case ControlDeleteMemoriesProcedure:
+			controlDeleteMemoriesHandler.ServeHTTP(w, r)
 		case ControlRecallBackfillProcedure:
 			controlRecallBackfillHandler.ServeHTTP(w, r)
 		case ControlRecallStatusProcedure:
@@ -2813,6 +3006,38 @@ func (UnimplementedControlHandler) PutMemory(context.Context, *connect.Request[v
 
 func (UnimplementedControlHandler) DeleteMemory(context.Context, *connect.Request[v1.DeleteMemoryRequest]) (*connect.Response[v1.DeleteMemoryResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.DeleteMemory is not implemented"))
+}
+
+func (UnimplementedControlHandler) EditMemory(context.Context, *connect.Request[v1.EditMemoryRequest]) (*connect.Response[v1.EditMemoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.EditMemory is not implemented"))
+}
+
+func (UnimplementedControlHandler) AppendMemory(context.Context, *connect.Request[v1.AppendMemoryRequest]) (*connect.Response[v1.AppendMemoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.AppendMemory is not implemented"))
+}
+
+func (UnimplementedControlHandler) VerifyMemory(context.Context, *connect.Request[v1.VerifyMemoryRequest]) (*connect.Response[v1.VerifyMemoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.VerifyMemory is not implemented"))
+}
+
+func (UnimplementedControlHandler) MemoryPaths(context.Context, *connect.Request[v1.MemoryPathsRequest]) (*connect.Response[v1.MemoryPathsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.MemoryPaths is not implemented"))
+}
+
+func (UnimplementedControlHandler) MoveMemory(context.Context, *connect.Request[v1.MoveMemoryRequest]) (*connect.Response[v1.MoveMemoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.MoveMemory is not implemented"))
+}
+
+func (UnimplementedControlHandler) CopyMemory(context.Context, *connect.Request[v1.CopyMemoryRequest]) (*connect.Response[v1.CopyMemoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.CopyMemory is not implemented"))
+}
+
+func (UnimplementedControlHandler) DeleteMemoryTree(context.Context, *connect.Request[v1.DeleteMemoryTreeRequest]) (*connect.Response[v1.DeleteMemoryTreeResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.DeleteMemoryTree is not implemented"))
+}
+
+func (UnimplementedControlHandler) DeleteMemories(context.Context, *connect.Request[v1.DeleteMemoriesRequest]) (*connect.Response[v1.DeleteMemoriesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.DeleteMemories is not implemented"))
 }
 
 func (UnimplementedControlHandler) RecallBackfill(context.Context, *connect.Request[v1.RecallBackfillRequest]) (*connect.Response[v1.RecallBackfillResponse], error) {

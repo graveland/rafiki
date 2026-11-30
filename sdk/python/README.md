@@ -154,9 +154,17 @@ hits = c.recall("what did we decide", sources=["memory", "summary"])  # owner's 
 hits = c.recall("when did we ship", since=dt, until=dt)  # datetime bounds; None = unbounded
 text = c.recall_context(hits[0].id)       # expand a "m:"/"s:"/"w:" hit id
 mem  = c.memory_get("infra", "notes")     # not_found raises ConnectError
-rows = c.memory_tree("infra", depth=2)    # memories under a path, 0 = unlimited
-row  = c.memory_put("infra", "notes", "body", meta={"tag": "x"})  # save/replace
-c.memory_delete("infra", "notes")         # tombstone, never a hard delete
+rows = c.memory_tree("infra", depth=2, omit_body=True)  # previews, 0 = unlimited depth
+paths = c.memory_paths("infra", depth=2)  # live counts by path
+row = c.memory_put("infra", "notes", "body", meta={"tag": "x"}, expect_version=0, valid_until=dt)
+row = c.memory_edit("infra", "notes", "body", "new text")  # exact, unique match
+row = c.memory_append("infra", "notes", "a second line")
+row = c.memory_verify("infra", "notes")  # refresh verification only
+copy = c.memory_copy("infra", "notes", "infra.archive", "copy")
+row = c.memory_move("infra", "notes", "infra.archive", "notes")
+count = c.memory_delete_ids([copy.id])
+count = c.memory_delete_tree("infra.archive")
+hits = c.recall("retry", sources=["memory"], meta={"tag": "x"}, verified_since=dt, exclude_expired=True)
 
 # Routing-policy rows (any caller may read; a user or the local socket may
 # write). A row's line is a "-" prefix family: it matches model ids equal to
@@ -275,10 +283,13 @@ for msg in c.receive():                        # the inbox, streamed
 ```
 
 A put with a body over 16,384 bytes returns `InvalidArgument`; use `meta.ref`
-to point to a larger document. Puts under `child` require `child.c_<id>`,
-while reads, tree listings, and deletes still accept bare `child` and legacy
-child paths. A put updates the live row in place, clears any expiry, and
-refreshes verification. An identical put leaves the update timestamp unchanged.
+to point to a larger document. Put, move/copy destinations, and append
+creation under `child` require `child.c_<id>`. Reads, listings, deletes, edits,
+appends to existing rows, verification, and move/copy sources accept legacy paths.
+`expect_version=None` is unconditional, `0` requires an unused key, and a
+positive version must match. `valid_until` takes an aware `datetime`; omitting
+it clears expiration on a put. A put refreshes verification. An identical
+put leaves the update timestamp and version unchanged.
 Getting a memory or expanding a memory hit refreshes its stored read timestamp
 only if unset or older than an hour. Listing or searching does not refresh it.
 

@@ -222,12 +222,12 @@ func TestConnectPutMemoryRecordsWriter(t *testing.T) {
 	m := connectRecallWith(fs)
 	mem := recall.Memory{Path: "proj", Name: "note", Body: "body"}
 	childCtx := server.WithIdentity(t.Context(), &server.Identity{UserID: "u-owner", Via: server.ProvenanceChildToken, ChildID: "c_Writer"})
-	_, err := m.PutMemory(context.WithValue(childCtx, tools.ConversationIDKey{}, "conv-id"), mem)
+	_, err := m.PutMemory(context.WithValue(childCtx, tools.ConversationIDKey{}, "conv-id"), mem, nil)
 	c.NoError(err, "child put")
 	c.Eq("u-owner", fs.putOwner, "owner of child write")
 	c.Eq(recall.Writer{ChildID: "c_Writer", ConversationID: "conv-id"}, fs.putWriter, "child writer")
 	userCtx := server.WithIdentity(t.Context(), &server.Identity{UserID: "u-owner", Via: server.ProvenanceUser})
-	_, err = m.PutMemory(userCtx, mem)
+	_, err = m.PutMemory(userCtx, mem, nil)
 	c.NoError(err, "user put")
 	c.Eq(recall.Writer{}, fs.putWriter, "user writer")
 }

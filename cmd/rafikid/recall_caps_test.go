@@ -172,14 +172,14 @@ func TestRecallSearchOffMemoryToolsStillWork(t *testing.T) {
 	m := connectRecall{c: &Controller{recall: rt}}
 
 	// The Connect face.
-	mem, err := m.PutMemory(ctx, recall.Memory{Path: "proj", Name: "note", Body: "b"})
+	mem, err := m.PutMemory(ctx, recall.Memory{Path: "proj", Name: "note", Body: "b"}, nil)
 	c.NoError(err, "PutMemory with search off")
 	c.Eq("u-bob", fs.putOwner, "PutMemory owner")
 	c.Eq("m-id", mem.ID, "PutMemory result")
 	got, err := m.GetMemory(ctx, "proj", "note")
 	c.NoError(err, "GetMemory with search off")
 	c.Eq("note", got.Name, "GetMemory result")
-	tree, err := m.MemoryTree(ctx, "proj", 2)
+	tree, err := m.MemoryTree(ctx, "proj", recall.TreeOpts{Depth: 2})
 	c.NoError(err, "MemoryTree with search off")
 	c.Len(tree, 1, "MemoryTree rows")
 	c.NoError(m.DeleteMemory(ctx, "proj", "note"), "DeleteMemory with search off")

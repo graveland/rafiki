@@ -595,3 +595,8 @@ child paths. A put updates the live row in place, clears any expiry, and
 refreshes verification. An identical put leaves the update timestamp unchanged.
 Getting a memory or expanding a memory hit refreshes its stored read timestamp
 only if unset or older than an hour. Listing or searching does not refresh it.
+
+The generated Control client includes the memory edit, append, verify, path
+listing, move, copy, and bulk or subtree tombstone RPCs. Its request and
+response types include conditional puts (`expect_version: Option<i64>`),
+expiry, tree previews, and memory-only recall filters.

@@ -1560,6 +1560,14 @@ service Control {
   rpc MemoryTree(MemoryTreeRequest) returns (MemoryTreeResponse);
   rpc PutMemory(PutMemoryRequest) returns (PutMemoryResponse);
   rpc DeleteMemory(DeleteMemoryRequest) returns (DeleteMemoryResponse);
+  rpc EditMemory(EditMemoryRequest) returns (EditMemoryResponse);
+  rpc AppendMemory(AppendMemoryRequest) returns (AppendMemoryResponse);
+  rpc VerifyMemory(VerifyMemoryRequest) returns (VerifyMemoryResponse);
+  rpc MemoryPaths(MemoryPathsRequest) returns (MemoryPathsResponse);
+  rpc MoveMemory(MoveMemoryRequest) returns (MoveMemoryResponse);
+  rpc CopyMemory(CopyMemoryRequest) returns (CopyMemoryResponse);
+  rpc DeleteMemoryTree(DeleteMemoryTreeRequest) returns (DeleteMemoryTreeResponse);
+  rpc DeleteMemories(DeleteMemoriesRequest) returns (DeleteMemoriesResponse);
   rpc RecallBackfill(RecallBackfillRequest) returns (RecallBackfillResponse);
   rpc RecallStatus(RecallStatusRequest) returns (RecallStatusResponse);
   rpc ConversationSearch(ConversationSearchRequest) returns (ConversationSearchResponse);
@@ -1931,6 +1939,10 @@ message RecallHit {
   string path = 11; string name = 12;
   string title = 13; double score = 14;
 
+  google.protobuf.Timestamp updated_at = 16;
+  google.protobuf.Timestamp verified_at = 17;
+  google.protobuf.Timestamp valid_until = 18;
+
   reserved 4;
 }
 
@@ -1945,6 +1957,10 @@ message RecallRequest {
   google.protobuf.Timestamp since = 8;
   google.protobuf.Timestamp until = 9;
   int32 limit = 7;    // 0 = default (10), clamped to 50
+
+  string meta_json = 10;
+  google.protobuf.Timestamp verified_since = 11;
+  bool exclude_expired = 12;
 
   reserved 5, 6;
   reserved "since_unix", "until_unix";
@@ -1967,6 +1983,13 @@ message MemoryRow {
   string meta_json = 5;
   google.protobuf.Timestamp created_at = 8;
   google.protobuf.Timestamp updated_at = 9;
+  int64 version = 10;
+  google.protobuf.Timestamp verified_at = 11;
+  google.protobuf.Timestamp valid_until = 12;
+  google.protobuf.Timestamp read_at = 13;
+  string updated_by_child_id = 14;
+  string updated_by_conversation_id = 15;
+  int32 size = 16;
 
   reserved 6, 7;
 }
@@ -1978,6 +2001,7 @@ message GetMemoryResponse { MemoryRow memory = 1; }
 message MemoryTreeRequest {
   string path = 1;
   int32 depth = 2;
+  bool omit_body = 3;
 }
 message MemoryTreeResponse { repeated MemoryRow memories = 1; }
 message PutMemoryRequest {
@@ -1985,6 +2009,8 @@ message PutMemoryRequest {
   string name = 2;
   string body = 3;
   string meta_json = 4; // must be valid JSON; empty means "{}"
+  optional int64 expect_version = 5; // absent = unconditional; 0 = must not exist
+  google.protobuf.Timestamp valid_until = 6; // absent clears expiration
 }
 message PutMemoryResponse { MemoryRow memory = 1; }
 message DeleteMemoryRequest {
@@ -1992,6 +2018,58 @@ message DeleteMemoryRequest {
   string name = 2;
 }
 message DeleteMemoryResponse {}
+
+message EditMemoryRequest {
+  string path = 1;
+  string name = 2;
+  string old_string = 3;
+  string new_string = 4;
+}
+message EditMemoryResponse { MemoryRow memory = 1; }
+message AppendMemoryRequest {
+  string path = 1;
+  string name = 2;
+  string text = 3;
+}
+message AppendMemoryResponse { MemoryRow memory = 1; }
+message VerifyMemoryRequest {
+  string path = 1;
+  string name = 2;
+}
+message VerifyMemoryResponse { MemoryRow memory = 1; }
+message MemoryPathsRequest {
+  string prefix = 1;
+  int32 depth = 2;
+}
+message MemoryPathsResponse { repeated MemoryPath paths = 1; }
+message MoveMemoryRequest {
+  string from_path = 1;
+  string from_name = 2;
+  string to_path = 3;
+  string to_name = 4;
+}
+message MoveMemoryResponse { MemoryRow memory = 1; }
+message CopyMemoryRequest {
+  string from_path = 1;
+  string from_name = 2;
+  string to_path = 3;
+  string to_name = 4;
+}
+message CopyMemoryResponse { MemoryRow memory = 1; }
+message DeleteMemoryTreeRequest {
+  string path = 1;
+}
+message DeleteMemoryTreeResponse { int32 deleted = 1; }
+message DeleteMemoriesRequest {
+  repeated string ids = 1;
+}
+message DeleteMemoriesResponse { int32 deleted = 1; }
+message MemoryPath {
+  string path = 1;
+  int32 memories = 2;
+  int32 tasks = 3;
+  google.protobuf.Timestamp updated_at = 4;
+}
 
 message RecallBackfillRequest {
   // since unset means "from the beginning": a backfill with no lower bound

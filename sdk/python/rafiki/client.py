@@ -850,6 +850,9 @@ class Client:
         since: "datetime.datetime | None" = None,
         until: "datetime.datetime | None" = None,
         limit: int = 0,
+        meta=None,
+        verified_since: "datetime.datetime | None" = None,
+        exclude_expired: bool = False,
     ) -> "list":
         """Hybrid search over the caller's memories and its owner's captured
         conversations. ``sources`` narrows to some of ``"memory"``,
@@ -865,6 +868,9 @@ class Client:
             since=since,
             until=until,
             limit=limit,
+            meta_json="" if meta is None else json.dumps(meta),
+            verified_since=verified_since,
+            exclude_expired=exclude_expired,
         )
         return self._call("Recall", req, _gen.control_pb.RecallResponse).hits
 
@@ -882,22 +888,27 @@ class Client:
         req = _gen.control_pb.GetMemoryRequest(path=path, name=name)
         return self._call("GetMemory", req, _gen.control_pb.GetMemoryResponse).memory
 
-    def memory_tree(self, path: str = "", *, depth: int = 0) -> "list":
+    def memory_tree(self, path: str = "", *, depth: int = 0, omit_body: bool = False) -> "list":
         """The caller's memories under ``path`` (dot-separated labels), to
         ``depth`` levels; 0 is unlimited. Does not refresh read timestamps."""
-        req = _gen.control_pb.MemoryTreeRequest(path=path, depth=depth)
+        req = _gen.control_pb.MemoryTreeRequest(path=path, depth=depth, omit_body=omit_body)
         return self._call("MemoryTree", req, _gen.control_pb.MemoryTreeResponse).memories
 
-    def memory_put(self, path: str, name: str, body: str, meta=None) -> _gen.control_pb.MemoryRow:
+    def memory_put(
+        self, path: str, name: str, body: str, meta=None, *,
+        expect_version: "int | None" = None,
+        valid_until: "datetime.datetime | None" = None,
+    ) -> _gen.control_pb.MemoryRow:
         """Save or replace a memory at ``(path, name)`` under the caller's
         owner. ``meta`` is any JSON-serialisable object (default ``{}``).
         A body over 16,384 bytes returns InvalidArgument. Use ``meta["ref"]``
         to point to a larger document. Puts under ``child`` require
         ``child.c_<id>``; reads, listings, and deletes accept legacy paths.
-        A put replaces the live row in place, clears any expiry, and refreshes
+        A put replaces the live row in place, sets expiry (None clears it), and refreshes
         verification. An identical put leaves the update timestamp unchanged."""
         req = _gen.control_pb.PutMemoryRequest(
-            path=path, name=name, body=body, meta_json="" if meta is None else json.dumps(meta)
+            path=path, name=name, body=body, meta_json="" if meta is None else json.dumps(meta),
+            expect_version=expect_version, valid_until=valid_until
         )
         return self._call("PutMemory", req, _gen.control_pb.PutMemoryResponse).memory
 
@@ -905,6 +916,46 @@ class Client:
         """Tombstone one of the caller's memories."""
         req = _gen.control_pb.DeleteMemoryRequest(path=path, name=name)
         self._call("DeleteMemory", req, _gen.control_pb.DeleteMemoryResponse)
+
+    def memory_edit(self, path: str, name: str, old_string: str, new_string: str) -> _gen.control_pb.MemoryRow:
+        """Replace one exact, unique substring atomically."""
+        req = _gen.control_pb.EditMemoryRequest(path=path, name=name, old_string=old_string, new_string=new_string)
+        return self._call("EditMemory", req, _gen.control_pb.EditMemoryResponse).memory
+
+    def memory_append(self, path: str, name: str, text: str) -> _gen.control_pb.MemoryRow:
+        """Append text atomically, creating the memory if absent."""
+        req = _gen.control_pb.AppendMemoryRequest(path=path, name=name, text=text)
+        return self._call("AppendMemory", req, _gen.control_pb.AppendMemoryResponse).memory
+
+    def memory_verify(self, path: str, name: str) -> _gen.control_pb.MemoryRow:
+        """Refresh verification without changing the body or version."""
+        req = _gen.control_pb.VerifyMemoryRequest(path=path, name=name)
+        return self._call("VerifyMemory", req, _gen.control_pb.VerifyMemoryResponse).memory
+
+    def memory_paths(self, prefix: str = "", *, depth: int = 0) -> "list[_gen.control_pb.MemoryPath]":
+        """List paths and their live counts below a prefix."""
+        req = _gen.control_pb.MemoryPathsRequest(prefix=prefix, depth=depth)
+        return self._call("MemoryPaths", req, _gen.control_pb.MemoryPathsResponse).paths
+
+    def memory_move(self, from_path: str, from_name: str, to_path: str, to_name: str) -> _gen.control_pb.MemoryRow:
+        """Move a memory to an unused destination."""
+        req = _gen.control_pb.MoveMemoryRequest(from_path=from_path, from_name=from_name, to_path=to_path, to_name=to_name)
+        return self._call("MoveMemory", req, _gen.control_pb.MoveMemoryResponse).memory
+
+    def memory_copy(self, from_path: str, from_name: str, to_path: str, to_name: str) -> _gen.control_pb.MemoryRow:
+        """Copy a memory to an unused destination."""
+        req = _gen.control_pb.CopyMemoryRequest(from_path=from_path, from_name=from_name, to_path=to_path, to_name=to_name)
+        return self._call("CopyMemory", req, _gen.control_pb.CopyMemoryResponse).memory
+
+    def memory_delete_tree(self, path: str) -> int:
+        """Tombstone a subtree and return the number removed."""
+        req = _gen.control_pb.DeleteMemoryTreeRequest(path=path)
+        return self._call("DeleteMemoryTree", req, _gen.control_pb.DeleteMemoryTreeResponse).deleted
+
+    def memory_delete_ids(self, ids: "Iterable[str]") -> int:
+        """Tombstone owned memories by ID and return the number removed."""
+        req = _gen.control_pb.DeleteMemoriesRequest(ids=list(ids))
+        return self._call("DeleteMemories", req, _gen.control_pb.DeleteMemoriesResponse).deleted
 
     # ── model catalog ────────────────────────────────────────────────────────
 

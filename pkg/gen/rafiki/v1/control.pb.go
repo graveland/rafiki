@@ -10819,6 +10819,9 @@ type RecallHit struct {
 	Name             string                 `protobuf:"bytes,12,opt,name=name,proto3" json:"name,omitempty"`
 	Title            string                 `protobuf:"bytes,13,opt,name=title,proto3" json:"title,omitempty"`
 	Score            float64                `protobuf:"fixed64,14,opt,name=score,proto3" json:"score,omitempty"`
+	UpdatedAt        *timestamppb.Timestamp `protobuf:"bytes,16,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	VerifiedAt       *timestamppb.Timestamp `protobuf:"bytes,17,opt,name=verified_at,json=verifiedAt,proto3" json:"verified_at,omitempty"`
+	ValidUntil       *timestamppb.Timestamp `protobuf:"bytes,18,opt,name=valid_until,json=validUntil,proto3" json:"valid_until,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -10951,6 +10954,27 @@ func (x *RecallHit) GetScore() float64 {
 	return 0
 }
 
+func (x *RecallHit) GetUpdatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.UpdatedAt
+	}
+	return nil
+}
+
+func (x *RecallHit) GetVerifiedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.VerifiedAt
+	}
+	return nil
+}
+
+func (x *RecallHit) GetValidUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ValidUntil
+	}
+	return nil
+}
+
 type RecallRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Query string                 `protobuf:"bytes,1,opt,name=query,proto3" json:"query,omitempty"`
@@ -10960,11 +10984,14 @@ type RecallRequest struct {
 	Under   string   `protobuf:"bytes,3,opt,name=under,proto3" json:"under,omitempty"` // ltree path prefix for memories; "" = all
 	Repo    string   `protobuf:"bytes,4,opt,name=repo,proto3" json:"repo,omitempty"`   // basename match for conversation sources; "" = all
 	// since/until are unset (or the epoch) for unbounded.
-	Since         *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=since,proto3" json:"since,omitempty"`
-	Until         *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=until,proto3" json:"until,omitempty"`
-	Limit         int32                  `protobuf:"varint,7,opt,name=limit,proto3" json:"limit,omitempty"` // 0 = default (10), clamped to 50
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Since          *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=since,proto3" json:"since,omitempty"`
+	Until          *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=until,proto3" json:"until,omitempty"`
+	Limit          int32                  `protobuf:"varint,7,opt,name=limit,proto3" json:"limit,omitempty"` // 0 = default (10), clamped to 50
+	MetaJson       string                 `protobuf:"bytes,10,opt,name=meta_json,json=metaJson,proto3" json:"meta_json,omitempty"`
+	VerifiedSince  *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=verified_since,json=verifiedSince,proto3" json:"verified_since,omitempty"`
+	ExcludeExpired bool                   `protobuf:"varint,12,opt,name=exclude_expired,json=excludeExpired,proto3" json:"exclude_expired,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RecallRequest) Reset() {
@@ -11044,6 +11071,27 @@ func (x *RecallRequest) GetLimit() int32 {
 		return x.Limit
 	}
 	return 0
+}
+
+func (x *RecallRequest) GetMetaJson() string {
+	if x != nil {
+		return x.MetaJson
+	}
+	return ""
+}
+
+func (x *RecallRequest) GetVerifiedSince() *timestamppb.Timestamp {
+	if x != nil {
+		return x.VerifiedSince
+	}
+	return nil
+}
+
+func (x *RecallRequest) GetExcludeExpired() bool {
+	if x != nil {
+		return x.ExcludeExpired
+	}
+	return false
 }
 
 type RecallResponse struct {
@@ -11203,16 +11251,23 @@ func (x *RecallContextResponse) GetText() string {
 }
 
 type MemoryRow struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
-	Name          string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
-	Body          string                 `protobuf:"bytes,4,opt,name=body,proto3" json:"body,omitempty"`
-	MetaJson      string                 `protobuf:"bytes,5,opt,name=meta_json,json=metaJson,proto3" json:"meta_json,omitempty"`
-	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state                   protoimpl.MessageState `protogen:"open.v1"`
+	Id                      string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Path                    string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	Name                    string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	Body                    string                 `protobuf:"bytes,4,opt,name=body,proto3" json:"body,omitempty"`
+	MetaJson                string                 `protobuf:"bytes,5,opt,name=meta_json,json=metaJson,proto3" json:"meta_json,omitempty"`
+	CreatedAt               *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	UpdatedAt               *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	Version                 int64                  `protobuf:"varint,10,opt,name=version,proto3" json:"version,omitempty"`
+	VerifiedAt              *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=verified_at,json=verifiedAt,proto3" json:"verified_at,omitempty"`
+	ValidUntil              *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=valid_until,json=validUntil,proto3" json:"valid_until,omitempty"`
+	ReadAt                  *timestamppb.Timestamp `protobuf:"bytes,13,opt,name=read_at,json=readAt,proto3" json:"read_at,omitempty"`
+	UpdatedByChildId        string                 `protobuf:"bytes,14,opt,name=updated_by_child_id,json=updatedByChildId,proto3" json:"updated_by_child_id,omitempty"`
+	UpdatedByConversationId string                 `protobuf:"bytes,15,opt,name=updated_by_conversation_id,json=updatedByConversationId,proto3" json:"updated_by_conversation_id,omitempty"`
+	Size                    int32                  `protobuf:"varint,16,opt,name=size,proto3" json:"size,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *MemoryRow) Reset() {
@@ -11292,6 +11347,55 @@ func (x *MemoryRow) GetUpdatedAt() *timestamppb.Timestamp {
 		return x.UpdatedAt
 	}
 	return nil
+}
+
+func (x *MemoryRow) GetVersion() int64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+func (x *MemoryRow) GetVerifiedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.VerifiedAt
+	}
+	return nil
+}
+
+func (x *MemoryRow) GetValidUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ValidUntil
+	}
+	return nil
+}
+
+func (x *MemoryRow) GetReadAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ReadAt
+	}
+	return nil
+}
+
+func (x *MemoryRow) GetUpdatedByChildId() string {
+	if x != nil {
+		return x.UpdatedByChildId
+	}
+	return ""
+}
+
+func (x *MemoryRow) GetUpdatedByConversationId() string {
+	if x != nil {
+		return x.UpdatedByConversationId
+	}
+	return ""
+}
+
+func (x *MemoryRow) GetSize() int32 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
 }
 
 type GetMemoryRequest struct {
@@ -11394,6 +11498,7 @@ type MemoryTreeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
 	Depth         int32                  `protobuf:"varint,2,opt,name=depth,proto3" json:"depth,omitempty"`
+	OmitBody      bool                   `protobuf:"varint,3,opt,name=omit_body,json=omitBody,proto3" json:"omit_body,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -11440,6 +11545,13 @@ func (x *MemoryTreeRequest) GetDepth() int32 {
 		return x.Depth
 	}
 	return 0
+}
+
+func (x *MemoryTreeRequest) GetOmitBody() bool {
+	if x != nil {
+		return x.OmitBody
+	}
+	return false
 }
 
 type MemoryTreeResponse struct {
@@ -11491,7 +11603,9 @@ type PutMemoryRequest struct {
 	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
 	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	Body          string                 `protobuf:"bytes,3,opt,name=body,proto3" json:"body,omitempty"`
-	MetaJson      string                 `protobuf:"bytes,4,opt,name=meta_json,json=metaJson,proto3" json:"meta_json,omitempty"` // must be valid JSON; empty means "{}"
+	MetaJson      string                 `protobuf:"bytes,4,opt,name=meta_json,json=metaJson,proto3" json:"meta_json,omitempty"`                       // must be valid JSON; empty means "{}"
+	ExpectVersion *int64                 `protobuf:"varint,5,opt,name=expect_version,json=expectVersion,proto3,oneof" json:"expect_version,omitempty"` // absent = unconditional; 0 = must not exist
+	ValidUntil    *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=valid_until,json=validUntil,proto3" json:"valid_until,omitempty"`                 // absent clears expiration
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -11552,6 +11666,20 @@ func (x *PutMemoryRequest) GetMetaJson() string {
 		return x.MetaJson
 	}
 	return ""
+}
+
+func (x *PutMemoryRequest) GetExpectVersion() int64 {
+	if x != nil && x.ExpectVersion != nil {
+		return *x.ExpectVersion
+	}
+	return 0
+}
+
+func (x *PutMemoryRequest) GetValidUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ValidUntil
+	}
+	return nil
 }
 
 type PutMemoryResponse struct {
@@ -11686,6 +11814,882 @@ func (*DeleteMemoryResponse) Descriptor() ([]byte, []int) {
 	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{152}
 }
 
+type EditMemoryRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	OldString     string                 `protobuf:"bytes,3,opt,name=old_string,json=oldString,proto3" json:"old_string,omitempty"`
+	NewString     string                 `protobuf:"bytes,4,opt,name=new_string,json=newString,proto3" json:"new_string,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EditMemoryRequest) Reset() {
+	*x = EditMemoryRequest{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[153]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EditMemoryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EditMemoryRequest) ProtoMessage() {}
+
+func (x *EditMemoryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[153]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EditMemoryRequest.ProtoReflect.Descriptor instead.
+func (*EditMemoryRequest) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{153}
+}
+
+func (x *EditMemoryRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *EditMemoryRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *EditMemoryRequest) GetOldString() string {
+	if x != nil {
+		return x.OldString
+	}
+	return ""
+}
+
+func (x *EditMemoryRequest) GetNewString() string {
+	if x != nil {
+		return x.NewString
+	}
+	return ""
+}
+
+type EditMemoryResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Memory        *MemoryRow             `protobuf:"bytes,1,opt,name=memory,proto3" json:"memory,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EditMemoryResponse) Reset() {
+	*x = EditMemoryResponse{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[154]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EditMemoryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EditMemoryResponse) ProtoMessage() {}
+
+func (x *EditMemoryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[154]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EditMemoryResponse.ProtoReflect.Descriptor instead.
+func (*EditMemoryResponse) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{154}
+}
+
+func (x *EditMemoryResponse) GetMemory() *MemoryRow {
+	if x != nil {
+		return x.Memory
+	}
+	return nil
+}
+
+type AppendMemoryRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Text          string                 `protobuf:"bytes,3,opt,name=text,proto3" json:"text,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AppendMemoryRequest) Reset() {
+	*x = AppendMemoryRequest{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[155]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AppendMemoryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AppendMemoryRequest) ProtoMessage() {}
+
+func (x *AppendMemoryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[155]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AppendMemoryRequest.ProtoReflect.Descriptor instead.
+func (*AppendMemoryRequest) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{155}
+}
+
+func (x *AppendMemoryRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *AppendMemoryRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *AppendMemoryRequest) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
+type AppendMemoryResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Memory        *MemoryRow             `protobuf:"bytes,1,opt,name=memory,proto3" json:"memory,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AppendMemoryResponse) Reset() {
+	*x = AppendMemoryResponse{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[156]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AppendMemoryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AppendMemoryResponse) ProtoMessage() {}
+
+func (x *AppendMemoryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[156]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AppendMemoryResponse.ProtoReflect.Descriptor instead.
+func (*AppendMemoryResponse) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{156}
+}
+
+func (x *AppendMemoryResponse) GetMemory() *MemoryRow {
+	if x != nil {
+		return x.Memory
+	}
+	return nil
+}
+
+type VerifyMemoryRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VerifyMemoryRequest) Reset() {
+	*x = VerifyMemoryRequest{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[157]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VerifyMemoryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VerifyMemoryRequest) ProtoMessage() {}
+
+func (x *VerifyMemoryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[157]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VerifyMemoryRequest.ProtoReflect.Descriptor instead.
+func (*VerifyMemoryRequest) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{157}
+}
+
+func (x *VerifyMemoryRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *VerifyMemoryRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+type VerifyMemoryResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Memory        *MemoryRow             `protobuf:"bytes,1,opt,name=memory,proto3" json:"memory,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VerifyMemoryResponse) Reset() {
+	*x = VerifyMemoryResponse{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[158]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VerifyMemoryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VerifyMemoryResponse) ProtoMessage() {}
+
+func (x *VerifyMemoryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[158]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VerifyMemoryResponse.ProtoReflect.Descriptor instead.
+func (*VerifyMemoryResponse) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{158}
+}
+
+func (x *VerifyMemoryResponse) GetMemory() *MemoryRow {
+	if x != nil {
+		return x.Memory
+	}
+	return nil
+}
+
+type MemoryPathsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Prefix        string                 `protobuf:"bytes,1,opt,name=prefix,proto3" json:"prefix,omitempty"`
+	Depth         int32                  `protobuf:"varint,2,opt,name=depth,proto3" json:"depth,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MemoryPathsRequest) Reset() {
+	*x = MemoryPathsRequest{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[159]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MemoryPathsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MemoryPathsRequest) ProtoMessage() {}
+
+func (x *MemoryPathsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[159]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MemoryPathsRequest.ProtoReflect.Descriptor instead.
+func (*MemoryPathsRequest) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{159}
+}
+
+func (x *MemoryPathsRequest) GetPrefix() string {
+	if x != nil {
+		return x.Prefix
+	}
+	return ""
+}
+
+func (x *MemoryPathsRequest) GetDepth() int32 {
+	if x != nil {
+		return x.Depth
+	}
+	return 0
+}
+
+type MemoryPathsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Paths         []*MemoryPath          `protobuf:"bytes,1,rep,name=paths,proto3" json:"paths,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MemoryPathsResponse) Reset() {
+	*x = MemoryPathsResponse{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[160]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MemoryPathsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MemoryPathsResponse) ProtoMessage() {}
+
+func (x *MemoryPathsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[160]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MemoryPathsResponse.ProtoReflect.Descriptor instead.
+func (*MemoryPathsResponse) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{160}
+}
+
+func (x *MemoryPathsResponse) GetPaths() []*MemoryPath {
+	if x != nil {
+		return x.Paths
+	}
+	return nil
+}
+
+type MoveMemoryRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	FromPath      string                 `protobuf:"bytes,1,opt,name=from_path,json=fromPath,proto3" json:"from_path,omitempty"`
+	FromName      string                 `protobuf:"bytes,2,opt,name=from_name,json=fromName,proto3" json:"from_name,omitempty"`
+	ToPath        string                 `protobuf:"bytes,3,opt,name=to_path,json=toPath,proto3" json:"to_path,omitempty"`
+	ToName        string                 `protobuf:"bytes,4,opt,name=to_name,json=toName,proto3" json:"to_name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MoveMemoryRequest) Reset() {
+	*x = MoveMemoryRequest{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[161]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MoveMemoryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MoveMemoryRequest) ProtoMessage() {}
+
+func (x *MoveMemoryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[161]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MoveMemoryRequest.ProtoReflect.Descriptor instead.
+func (*MoveMemoryRequest) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{161}
+}
+
+func (x *MoveMemoryRequest) GetFromPath() string {
+	if x != nil {
+		return x.FromPath
+	}
+	return ""
+}
+
+func (x *MoveMemoryRequest) GetFromName() string {
+	if x != nil {
+		return x.FromName
+	}
+	return ""
+}
+
+func (x *MoveMemoryRequest) GetToPath() string {
+	if x != nil {
+		return x.ToPath
+	}
+	return ""
+}
+
+func (x *MoveMemoryRequest) GetToName() string {
+	if x != nil {
+		return x.ToName
+	}
+	return ""
+}
+
+type MoveMemoryResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Memory        *MemoryRow             `protobuf:"bytes,1,opt,name=memory,proto3" json:"memory,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MoveMemoryResponse) Reset() {
+	*x = MoveMemoryResponse{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[162]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MoveMemoryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MoveMemoryResponse) ProtoMessage() {}
+
+func (x *MoveMemoryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[162]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MoveMemoryResponse.ProtoReflect.Descriptor instead.
+func (*MoveMemoryResponse) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{162}
+}
+
+func (x *MoveMemoryResponse) GetMemory() *MemoryRow {
+	if x != nil {
+		return x.Memory
+	}
+	return nil
+}
+
+type CopyMemoryRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	FromPath      string                 `protobuf:"bytes,1,opt,name=from_path,json=fromPath,proto3" json:"from_path,omitempty"`
+	FromName      string                 `protobuf:"bytes,2,opt,name=from_name,json=fromName,proto3" json:"from_name,omitempty"`
+	ToPath        string                 `protobuf:"bytes,3,opt,name=to_path,json=toPath,proto3" json:"to_path,omitempty"`
+	ToName        string                 `protobuf:"bytes,4,opt,name=to_name,json=toName,proto3" json:"to_name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CopyMemoryRequest) Reset() {
+	*x = CopyMemoryRequest{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[163]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CopyMemoryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CopyMemoryRequest) ProtoMessage() {}
+
+func (x *CopyMemoryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[163]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CopyMemoryRequest.ProtoReflect.Descriptor instead.
+func (*CopyMemoryRequest) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{163}
+}
+
+func (x *CopyMemoryRequest) GetFromPath() string {
+	if x != nil {
+		return x.FromPath
+	}
+	return ""
+}
+
+func (x *CopyMemoryRequest) GetFromName() string {
+	if x != nil {
+		return x.FromName
+	}
+	return ""
+}
+
+func (x *CopyMemoryRequest) GetToPath() string {
+	if x != nil {
+		return x.ToPath
+	}
+	return ""
+}
+
+func (x *CopyMemoryRequest) GetToName() string {
+	if x != nil {
+		return x.ToName
+	}
+	return ""
+}
+
+type CopyMemoryResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Memory        *MemoryRow             `protobuf:"bytes,1,opt,name=memory,proto3" json:"memory,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CopyMemoryResponse) Reset() {
+	*x = CopyMemoryResponse{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[164]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CopyMemoryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CopyMemoryResponse) ProtoMessage() {}
+
+func (x *CopyMemoryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[164]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CopyMemoryResponse.ProtoReflect.Descriptor instead.
+func (*CopyMemoryResponse) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{164}
+}
+
+func (x *CopyMemoryResponse) GetMemory() *MemoryRow {
+	if x != nil {
+		return x.Memory
+	}
+	return nil
+}
+
+type DeleteMemoryTreeRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteMemoryTreeRequest) Reset() {
+	*x = DeleteMemoryTreeRequest{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[165]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteMemoryTreeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteMemoryTreeRequest) ProtoMessage() {}
+
+func (x *DeleteMemoryTreeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[165]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteMemoryTreeRequest.ProtoReflect.Descriptor instead.
+func (*DeleteMemoryTreeRequest) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{165}
+}
+
+func (x *DeleteMemoryTreeRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+type DeleteMemoryTreeResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Deleted       int32                  `protobuf:"varint,1,opt,name=deleted,proto3" json:"deleted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteMemoryTreeResponse) Reset() {
+	*x = DeleteMemoryTreeResponse{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[166]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteMemoryTreeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteMemoryTreeResponse) ProtoMessage() {}
+
+func (x *DeleteMemoryTreeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[166]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteMemoryTreeResponse.ProtoReflect.Descriptor instead.
+func (*DeleteMemoryTreeResponse) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{166}
+}
+
+func (x *DeleteMemoryTreeResponse) GetDeleted() int32 {
+	if x != nil {
+		return x.Deleted
+	}
+	return 0
+}
+
+type DeleteMemoriesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Ids           []string               `protobuf:"bytes,1,rep,name=ids,proto3" json:"ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteMemoriesRequest) Reset() {
+	*x = DeleteMemoriesRequest{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[167]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteMemoriesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteMemoriesRequest) ProtoMessage() {}
+
+func (x *DeleteMemoriesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[167]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteMemoriesRequest.ProtoReflect.Descriptor instead.
+func (*DeleteMemoriesRequest) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{167}
+}
+
+func (x *DeleteMemoriesRequest) GetIds() []string {
+	if x != nil {
+		return x.Ids
+	}
+	return nil
+}
+
+type DeleteMemoriesResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Deleted       int32                  `protobuf:"varint,1,opt,name=deleted,proto3" json:"deleted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteMemoriesResponse) Reset() {
+	*x = DeleteMemoriesResponse{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[168]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteMemoriesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteMemoriesResponse) ProtoMessage() {}
+
+func (x *DeleteMemoriesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[168]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteMemoriesResponse.ProtoReflect.Descriptor instead.
+func (*DeleteMemoriesResponse) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{168}
+}
+
+func (x *DeleteMemoriesResponse) GetDeleted() int32 {
+	if x != nil {
+		return x.Deleted
+	}
+	return 0
+}
+
+type MemoryPath struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Memories      int32                  `protobuf:"varint,2,opt,name=memories,proto3" json:"memories,omitempty"`
+	Tasks         int32                  `protobuf:"varint,3,opt,name=tasks,proto3" json:"tasks,omitempty"`
+	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MemoryPath) Reset() {
+	*x = MemoryPath{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[169]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MemoryPath) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MemoryPath) ProtoMessage() {}
+
+func (x *MemoryPath) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[169]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MemoryPath.ProtoReflect.Descriptor instead.
+func (*MemoryPath) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{169}
+}
+
+func (x *MemoryPath) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *MemoryPath) GetMemories() int32 {
+	if x != nil {
+		return x.Memories
+	}
+	return 0
+}
+
+func (x *MemoryPath) GetTasks() int32 {
+	if x != nil {
+		return x.Tasks
+	}
+	return 0
+}
+
+func (x *MemoryPath) GetUpdatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.UpdatedAt
+	}
+	return nil
+}
+
 type RecallBackfillRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// since unset means "from the beginning": a backfill with no lower bound
@@ -11698,7 +12702,7 @@ type RecallBackfillRequest struct {
 
 func (x *RecallBackfillRequest) Reset() {
 	*x = RecallBackfillRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[153]
+	mi := &file_rafiki_v1_control_proto_msgTypes[170]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11710,7 +12714,7 @@ func (x *RecallBackfillRequest) String() string {
 func (*RecallBackfillRequest) ProtoMessage() {}
 
 func (x *RecallBackfillRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[153]
+	mi := &file_rafiki_v1_control_proto_msgTypes[170]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11723,7 +12727,7 @@ func (x *RecallBackfillRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecallBackfillRequest.ProtoReflect.Descriptor instead.
 func (*RecallBackfillRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{153}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{170}
 }
 
 func (x *RecallBackfillRequest) GetSince() *timestamppb.Timestamp {
@@ -11748,7 +12752,7 @@ type RecallBackfillResponse struct {
 
 func (x *RecallBackfillResponse) Reset() {
 	*x = RecallBackfillResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[154]
+	mi := &file_rafiki_v1_control_proto_msgTypes[171]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11760,7 +12764,7 @@ func (x *RecallBackfillResponse) String() string {
 func (*RecallBackfillResponse) ProtoMessage() {}
 
 func (x *RecallBackfillResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[154]
+	mi := &file_rafiki_v1_control_proto_msgTypes[171]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11773,7 +12777,7 @@ func (x *RecallBackfillResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecallBackfillResponse.ProtoReflect.Descriptor instead.
 func (*RecallBackfillResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{154}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{171}
 }
 
 type RecallStatusRequest struct {
@@ -11784,7 +12788,7 @@ type RecallStatusRequest struct {
 
 func (x *RecallStatusRequest) Reset() {
 	*x = RecallStatusRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[155]
+	mi := &file_rafiki_v1_control_proto_msgTypes[172]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11796,7 +12800,7 @@ func (x *RecallStatusRequest) String() string {
 func (*RecallStatusRequest) ProtoMessage() {}
 
 func (x *RecallStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[155]
+	mi := &file_rafiki_v1_control_proto_msgTypes[172]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11809,7 +12813,7 @@ func (x *RecallStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecallStatusRequest.ProtoReflect.Descriptor instead.
 func (*RecallStatusRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{155}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{172}
 }
 
 type RecallStatusResponse struct {
@@ -11833,7 +12837,7 @@ type RecallStatusResponse struct {
 
 func (x *RecallStatusResponse) Reset() {
 	*x = RecallStatusResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[156]
+	mi := &file_rafiki_v1_control_proto_msgTypes[173]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11845,7 +12849,7 @@ func (x *RecallStatusResponse) String() string {
 func (*RecallStatusResponse) ProtoMessage() {}
 
 func (x *RecallStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[156]
+	mi := &file_rafiki_v1_control_proto_msgTypes[173]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11858,7 +12862,7 @@ func (x *RecallStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecallStatusResponse.ProtoReflect.Descriptor instead.
 func (*RecallStatusResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{156}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{173}
 }
 
 func (x *RecallStatusResponse) GetConversations() int64 {
@@ -11964,7 +12968,7 @@ type ProviderBan struct {
 
 func (x *ProviderBan) Reset() {
 	*x = ProviderBan{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[157]
+	mi := &file_rafiki_v1_control_proto_msgTypes[174]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11976,7 +12980,7 @@ func (x *ProviderBan) String() string {
 func (*ProviderBan) ProtoMessage() {}
 
 func (x *ProviderBan) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[157]
+	mi := &file_rafiki_v1_control_proto_msgTypes[174]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11989,7 +12993,7 @@ func (x *ProviderBan) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProviderBan.ProtoReflect.Descriptor instead.
 func (*ProviderBan) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{157}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{174}
 }
 
 func (x *ProviderBan) GetProvider() string {
@@ -12042,7 +13046,7 @@ type ListProviderBansRequest struct {
 
 func (x *ListProviderBansRequest) Reset() {
 	*x = ListProviderBansRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[158]
+	mi := &file_rafiki_v1_control_proto_msgTypes[175]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12054,7 +13058,7 @@ func (x *ListProviderBansRequest) String() string {
 func (*ListProviderBansRequest) ProtoMessage() {}
 
 func (x *ListProviderBansRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[158]
+	mi := &file_rafiki_v1_control_proto_msgTypes[175]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12067,7 +13071,7 @@ func (x *ListProviderBansRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListProviderBansRequest.ProtoReflect.Descriptor instead.
 func (*ListProviderBansRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{158}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{175}
 }
 
 type ListProviderBansResponse struct {
@@ -12082,7 +13086,7 @@ type ListProviderBansResponse struct {
 
 func (x *ListProviderBansResponse) Reset() {
 	*x = ListProviderBansResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[159]
+	mi := &file_rafiki_v1_control_proto_msgTypes[176]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12094,7 +13098,7 @@ func (x *ListProviderBansResponse) String() string {
 func (*ListProviderBansResponse) ProtoMessage() {}
 
 func (x *ListProviderBansResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[159]
+	mi := &file_rafiki_v1_control_proto_msgTypes[176]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12107,7 +13111,7 @@ func (x *ListProviderBansResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListProviderBansResponse.ProtoReflect.Descriptor instead.
 func (*ListProviderBansResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{159}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{176}
 }
 
 func (x *ListProviderBansResponse) GetBans() []*ProviderBan {
@@ -12139,7 +13143,7 @@ type BanProviderRequest struct {
 
 func (x *BanProviderRequest) Reset() {
 	*x = BanProviderRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[160]
+	mi := &file_rafiki_v1_control_proto_msgTypes[177]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12151,7 +13155,7 @@ func (x *BanProviderRequest) String() string {
 func (*BanProviderRequest) ProtoMessage() {}
 
 func (x *BanProviderRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[160]
+	mi := &file_rafiki_v1_control_proto_msgTypes[177]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12164,7 +13168,7 @@ func (x *BanProviderRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BanProviderRequest.ProtoReflect.Descriptor instead.
 func (*BanProviderRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{160}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{177}
 }
 
 func (x *BanProviderRequest) GetProvider() string {
@@ -12198,7 +13202,7 @@ type BanProviderResponse struct {
 
 func (x *BanProviderResponse) Reset() {
 	*x = BanProviderResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[161]
+	mi := &file_rafiki_v1_control_proto_msgTypes[178]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12210,7 +13214,7 @@ func (x *BanProviderResponse) String() string {
 func (*BanProviderResponse) ProtoMessage() {}
 
 func (x *BanProviderResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[161]
+	mi := &file_rafiki_v1_control_proto_msgTypes[178]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12223,7 +13227,7 @@ func (x *BanProviderResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BanProviderResponse.ProtoReflect.Descriptor instead.
 func (*BanProviderResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{161}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{178}
 }
 
 func (x *BanProviderResponse) GetBan() *ProviderBan {
@@ -12252,7 +13256,7 @@ type UnbanProviderRequest struct {
 
 func (x *UnbanProviderRequest) Reset() {
 	*x = UnbanProviderRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[162]
+	mi := &file_rafiki_v1_control_proto_msgTypes[179]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12264,7 +13268,7 @@ func (x *UnbanProviderRequest) String() string {
 func (*UnbanProviderRequest) ProtoMessage() {}
 
 func (x *UnbanProviderRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[162]
+	mi := &file_rafiki_v1_control_proto_msgTypes[179]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12277,7 +13281,7 @@ func (x *UnbanProviderRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnbanProviderRequest.ProtoReflect.Descriptor instead.
 func (*UnbanProviderRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{162}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{179}
 }
 
 func (x *UnbanProviderRequest) GetProvider() string {
@@ -12295,7 +13299,7 @@ type UnbanProviderResponse struct {
 
 func (x *UnbanProviderResponse) Reset() {
 	*x = UnbanProviderResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[163]
+	mi := &file_rafiki_v1_control_proto_msgTypes[180]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12307,7 +13311,7 @@ func (x *UnbanProviderResponse) String() string {
 func (*UnbanProviderResponse) ProtoMessage() {}
 
 func (x *UnbanProviderResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[163]
+	mi := &file_rafiki_v1_control_proto_msgTypes[180]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12320,7 +13324,7 @@ func (x *UnbanProviderResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnbanProviderResponse.ProtoReflect.Descriptor instead.
 func (*UnbanProviderResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{163}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{180}
 }
 
 // RouteRow is one live routing-policy row: the model line it governs and the
@@ -12337,7 +13341,7 @@ type RouteRow struct {
 
 func (x *RouteRow) Reset() {
 	*x = RouteRow{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[164]
+	mi := &file_rafiki_v1_control_proto_msgTypes[181]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12349,7 +13353,7 @@ func (x *RouteRow) String() string {
 func (*RouteRow) ProtoMessage() {}
 
 func (x *RouteRow) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[164]
+	mi := &file_rafiki_v1_control_proto_msgTypes[181]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12362,7 +13366,7 @@ func (x *RouteRow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteRow.ProtoReflect.Descriptor instead.
 func (*RouteRow) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{164}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{181}
 }
 
 func (x *RouteRow) GetModelLine() string {
@@ -12394,7 +13398,7 @@ type ListRoutesRequest struct {
 
 func (x *ListRoutesRequest) Reset() {
 	*x = ListRoutesRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[165]
+	mi := &file_rafiki_v1_control_proto_msgTypes[182]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12406,7 +13410,7 @@ func (x *ListRoutesRequest) String() string {
 func (*ListRoutesRequest) ProtoMessage() {}
 
 func (x *ListRoutesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[165]
+	mi := &file_rafiki_v1_control_proto_msgTypes[182]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12419,7 +13423,7 @@ func (x *ListRoutesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListRoutesRequest.ProtoReflect.Descriptor instead.
 func (*ListRoutesRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{165}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{182}
 }
 
 type ListRoutesResponse struct {
@@ -12431,7 +13435,7 @@ type ListRoutesResponse struct {
 
 func (x *ListRoutesResponse) Reset() {
 	*x = ListRoutesResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[166]
+	mi := &file_rafiki_v1_control_proto_msgTypes[183]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12443,7 +13447,7 @@ func (x *ListRoutesResponse) String() string {
 func (*ListRoutesResponse) ProtoMessage() {}
 
 func (x *ListRoutesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[166]
+	mi := &file_rafiki_v1_control_proto_msgTypes[183]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12456,7 +13460,7 @@ func (x *ListRoutesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListRoutesResponse.ProtoReflect.Descriptor instead.
 func (*ListRoutesResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{166}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{183}
 }
 
 func (x *ListRoutesResponse) GetRows() []*RouteRow {
@@ -12478,7 +13482,7 @@ type SetRouteRequest struct {
 
 func (x *SetRouteRequest) Reset() {
 	*x = SetRouteRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[167]
+	mi := &file_rafiki_v1_control_proto_msgTypes[184]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12490,7 +13494,7 @@ func (x *SetRouteRequest) String() string {
 func (*SetRouteRequest) ProtoMessage() {}
 
 func (x *SetRouteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[167]
+	mi := &file_rafiki_v1_control_proto_msgTypes[184]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12503,7 +13507,7 @@ func (x *SetRouteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetRouteRequest.ProtoReflect.Descriptor instead.
 func (*SetRouteRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{167}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{184}
 }
 
 func (x *SetRouteRequest) GetModelLine() string {
@@ -12529,7 +13533,7 @@ type SetRouteResponse struct {
 
 func (x *SetRouteResponse) Reset() {
 	*x = SetRouteResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[168]
+	mi := &file_rafiki_v1_control_proto_msgTypes[185]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12541,7 +13545,7 @@ func (x *SetRouteResponse) String() string {
 func (*SetRouteResponse) ProtoMessage() {}
 
 func (x *SetRouteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[168]
+	mi := &file_rafiki_v1_control_proto_msgTypes[185]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12554,7 +13558,7 @@ func (x *SetRouteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetRouteResponse.ProtoReflect.Descriptor instead.
 func (*SetRouteResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{168}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{185}
 }
 
 func (x *SetRouteResponse) GetRow() *RouteRow {
@@ -12575,7 +13579,7 @@ type DeleteRouteRequest struct {
 
 func (x *DeleteRouteRequest) Reset() {
 	*x = DeleteRouteRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[169]
+	mi := &file_rafiki_v1_control_proto_msgTypes[186]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12587,7 +13591,7 @@ func (x *DeleteRouteRequest) String() string {
 func (*DeleteRouteRequest) ProtoMessage() {}
 
 func (x *DeleteRouteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[169]
+	mi := &file_rafiki_v1_control_proto_msgTypes[186]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12600,7 +13604,7 @@ func (x *DeleteRouteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRouteRequest.ProtoReflect.Descriptor instead.
 func (*DeleteRouteRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{169}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{186}
 }
 
 func (x *DeleteRouteRequest) GetModelLine() string {
@@ -12618,7 +13622,7 @@ type DeleteRouteResponse struct {
 
 func (x *DeleteRouteResponse) Reset() {
 	*x = DeleteRouteResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[170]
+	mi := &file_rafiki_v1_control_proto_msgTypes[187]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12630,7 +13634,7 @@ func (x *DeleteRouteResponse) String() string {
 func (*DeleteRouteResponse) ProtoMessage() {}
 
 func (x *DeleteRouteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[170]
+	mi := &file_rafiki_v1_control_proto_msgTypes[187]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12643,7 +13647,7 @@ func (x *DeleteRouteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRouteResponse.ProtoReflect.Descriptor instead.
 func (*DeleteRouteResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{170}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{187}
 }
 
 // ModelAliasRow is one alias of the connection's owner.
@@ -12659,7 +13663,7 @@ type ModelAliasRow struct {
 
 func (x *ModelAliasRow) Reset() {
 	*x = ModelAliasRow{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[171]
+	mi := &file_rafiki_v1_control_proto_msgTypes[188]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12671,7 +13675,7 @@ func (x *ModelAliasRow) String() string {
 func (*ModelAliasRow) ProtoMessage() {}
 
 func (x *ModelAliasRow) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[171]
+	mi := &file_rafiki_v1_control_proto_msgTypes[188]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12684,7 +13688,7 @@ func (x *ModelAliasRow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelAliasRow.ProtoReflect.Descriptor instead.
 func (*ModelAliasRow) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{171}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{188}
 }
 
 func (x *ModelAliasRow) GetName() string {
@@ -12723,7 +13727,7 @@ type ListModelAliasesRequest struct {
 
 func (x *ListModelAliasesRequest) Reset() {
 	*x = ListModelAliasesRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[172]
+	mi := &file_rafiki_v1_control_proto_msgTypes[189]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12735,7 +13739,7 @@ func (x *ListModelAliasesRequest) String() string {
 func (*ListModelAliasesRequest) ProtoMessage() {}
 
 func (x *ListModelAliasesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[172]
+	mi := &file_rafiki_v1_control_proto_msgTypes[189]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12748,7 +13752,7 @@ func (x *ListModelAliasesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListModelAliasesRequest.ProtoReflect.Descriptor instead.
 func (*ListModelAliasesRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{172}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{189}
 }
 
 type ListModelAliasesResponse struct {
@@ -12760,7 +13764,7 @@ type ListModelAliasesResponse struct {
 
 func (x *ListModelAliasesResponse) Reset() {
 	*x = ListModelAliasesResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[173]
+	mi := &file_rafiki_v1_control_proto_msgTypes[190]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12772,7 +13776,7 @@ func (x *ListModelAliasesResponse) String() string {
 func (*ListModelAliasesResponse) ProtoMessage() {}
 
 func (x *ListModelAliasesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[173]
+	mi := &file_rafiki_v1_control_proto_msgTypes[190]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12785,7 +13789,7 @@ func (x *ListModelAliasesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListModelAliasesResponse.ProtoReflect.Descriptor instead.
 func (*ListModelAliasesResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{173}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{190}
 }
 
 func (x *ListModelAliasesResponse) GetRows() []*ModelAliasRow {
@@ -12805,7 +13809,7 @@ type PutModelAliasRequest struct {
 
 func (x *PutModelAliasRequest) Reset() {
 	*x = PutModelAliasRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[174]
+	mi := &file_rafiki_v1_control_proto_msgTypes[191]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12817,7 +13821,7 @@ func (x *PutModelAliasRequest) String() string {
 func (*PutModelAliasRequest) ProtoMessage() {}
 
 func (x *PutModelAliasRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[174]
+	mi := &file_rafiki_v1_control_proto_msgTypes[191]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12830,7 +13834,7 @@ func (x *PutModelAliasRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutModelAliasRequest.ProtoReflect.Descriptor instead.
 func (*PutModelAliasRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{174}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{191}
 }
 
 func (x *PutModelAliasRequest) GetName() string {
@@ -12856,7 +13860,7 @@ type PutModelAliasResponse struct {
 
 func (x *PutModelAliasResponse) Reset() {
 	*x = PutModelAliasResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[175]
+	mi := &file_rafiki_v1_control_proto_msgTypes[192]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12868,7 +13872,7 @@ func (x *PutModelAliasResponse) String() string {
 func (*PutModelAliasResponse) ProtoMessage() {}
 
 func (x *PutModelAliasResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[175]
+	mi := &file_rafiki_v1_control_proto_msgTypes[192]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12881,7 +13885,7 @@ func (x *PutModelAliasResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutModelAliasResponse.ProtoReflect.Descriptor instead.
 func (*PutModelAliasResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{175}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{192}
 }
 
 func (x *PutModelAliasResponse) GetRow() *ModelAliasRow {
@@ -12900,7 +13904,7 @@ type DeleteModelAliasRequest struct {
 
 func (x *DeleteModelAliasRequest) Reset() {
 	*x = DeleteModelAliasRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[176]
+	mi := &file_rafiki_v1_control_proto_msgTypes[193]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12912,7 +13916,7 @@ func (x *DeleteModelAliasRequest) String() string {
 func (*DeleteModelAliasRequest) ProtoMessage() {}
 
 func (x *DeleteModelAliasRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[176]
+	mi := &file_rafiki_v1_control_proto_msgTypes[193]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12925,7 +13929,7 @@ func (x *DeleteModelAliasRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteModelAliasRequest.ProtoReflect.Descriptor instead.
 func (*DeleteModelAliasRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{176}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{193}
 }
 
 func (x *DeleteModelAliasRequest) GetName() string {
@@ -12943,7 +13947,7 @@ type DeleteModelAliasResponse struct {
 
 func (x *DeleteModelAliasResponse) Reset() {
 	*x = DeleteModelAliasResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[177]
+	mi := &file_rafiki_v1_control_proto_msgTypes[194]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12955,7 +13959,7 @@ func (x *DeleteModelAliasResponse) String() string {
 func (*DeleteModelAliasResponse) ProtoMessage() {}
 
 func (x *DeleteModelAliasResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[177]
+	mi := &file_rafiki_v1_control_proto_msgTypes[194]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12968,7 +13972,7 @@ func (x *DeleteModelAliasResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteModelAliasResponse.ProtoReflect.Descriptor instead.
 func (*DeleteModelAliasResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{177}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{194}
 }
 
 // ResumeRequest mirrors protocol.ResumeRequest: re-spawn an exited child
@@ -12984,7 +13988,7 @@ type ResumeRequest struct {
 
 func (x *ResumeRequest) Reset() {
 	*x = ResumeRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[178]
+	mi := &file_rafiki_v1_control_proto_msgTypes[195]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12996,7 +14000,7 @@ func (x *ResumeRequest) String() string {
 func (*ResumeRequest) ProtoMessage() {}
 
 func (x *ResumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[178]
+	mi := &file_rafiki_v1_control_proto_msgTypes[195]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13009,7 +14013,7 @@ func (x *ResumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeRequest.ProtoReflect.Descriptor instead.
 func (*ResumeRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{178}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{195}
 }
 
 func (x *ResumeRequest) GetChildId() string {
@@ -13035,7 +14039,7 @@ type ResumeResponse struct {
 
 func (x *ResumeResponse) Reset() {
 	*x = ResumeResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[179]
+	mi := &file_rafiki_v1_control_proto_msgTypes[196]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13047,7 +14051,7 @@ func (x *ResumeResponse) String() string {
 func (*ResumeResponse) ProtoMessage() {}
 
 func (x *ResumeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[179]
+	mi := &file_rafiki_v1_control_proto_msgTypes[196]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13060,7 +14064,7 @@ func (x *ResumeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeResponse.ProtoReflect.Descriptor instead.
 func (*ResumeResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{179}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{196}
 }
 
 func (x *ResumeResponse) GetChildId() string {
@@ -13082,7 +14086,7 @@ type CloseAllExitedRequest struct {
 
 func (x *CloseAllExitedRequest) Reset() {
 	*x = CloseAllExitedRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[180]
+	mi := &file_rafiki_v1_control_proto_msgTypes[197]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13094,7 +14098,7 @@ func (x *CloseAllExitedRequest) String() string {
 func (*CloseAllExitedRequest) ProtoMessage() {}
 
 func (x *CloseAllExitedRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[180]
+	mi := &file_rafiki_v1_control_proto_msgTypes[197]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13107,7 +14111,7 @@ func (x *CloseAllExitedRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseAllExitedRequest.ProtoReflect.Descriptor instead.
 func (*CloseAllExitedRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{180}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{197}
 }
 
 func (x *CloseAllExitedRequest) GetOlderThan() *durationpb.Duration {
@@ -13128,7 +14132,7 @@ type CloseAllExitedResponse struct {
 
 func (x *CloseAllExitedResponse) Reset() {
 	*x = CloseAllExitedResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[181]
+	mi := &file_rafiki_v1_control_proto_msgTypes[198]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13140,7 +14144,7 @@ func (x *CloseAllExitedResponse) String() string {
 func (*CloseAllExitedResponse) ProtoMessage() {}
 
 func (x *CloseAllExitedResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[181]
+	mi := &file_rafiki_v1_control_proto_msgTypes[198]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13153,7 +14157,7 @@ func (x *CloseAllExitedResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseAllExitedResponse.ProtoReflect.Descriptor instead.
 func (*CloseAllExitedResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{181}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{198}
 }
 
 func (x *CloseAllExitedResponse) GetChildIds() []string {
@@ -13177,7 +14181,7 @@ type SetLabelsRequest struct {
 
 func (x *SetLabelsRequest) Reset() {
 	*x = SetLabelsRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[182]
+	mi := &file_rafiki_v1_control_proto_msgTypes[199]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13189,7 +14193,7 @@ func (x *SetLabelsRequest) String() string {
 func (*SetLabelsRequest) ProtoMessage() {}
 
 func (x *SetLabelsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[182]
+	mi := &file_rafiki_v1_control_proto_msgTypes[199]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13202,7 +14206,7 @@ func (x *SetLabelsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetLabelsRequest.ProtoReflect.Descriptor instead.
 func (*SetLabelsRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{182}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{199}
 }
 
 func (x *SetLabelsRequest) GetChildId() string {
@@ -13236,7 +14240,7 @@ type SetLabelsResponse struct {
 
 func (x *SetLabelsResponse) Reset() {
 	*x = SetLabelsResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[183]
+	mi := &file_rafiki_v1_control_proto_msgTypes[200]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13248,7 +14252,7 @@ func (x *SetLabelsResponse) String() string {
 func (*SetLabelsResponse) ProtoMessage() {}
 
 func (x *SetLabelsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[183]
+	mi := &file_rafiki_v1_control_proto_msgTypes[200]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13261,7 +14265,7 @@ func (x *SetLabelsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetLabelsResponse.ProtoReflect.Descriptor instead.
 func (*SetLabelsResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{183}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{200}
 }
 
 func (x *SetLabelsResponse) GetLabels() map[string]string {
@@ -13279,7 +14283,7 @@ type StatusRequest struct {
 
 func (x *StatusRequest) Reset() {
 	*x = StatusRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[184]
+	mi := &file_rafiki_v1_control_proto_msgTypes[201]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13291,7 +14295,7 @@ func (x *StatusRequest) String() string {
 func (*StatusRequest) ProtoMessage() {}
 
 func (x *StatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[184]
+	mi := &file_rafiki_v1_control_proto_msgTypes[201]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13304,7 +14308,7 @@ func (x *StatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusRequest.ProtoReflect.Descriptor instead.
 func (*StatusRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{184}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{201}
 }
 
 // StatusResponse mirrors protocol.StatusResponseData.
@@ -13324,7 +14328,7 @@ type StatusResponse struct {
 
 func (x *StatusResponse) Reset() {
 	*x = StatusResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[185]
+	mi := &file_rafiki_v1_control_proto_msgTypes[202]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13336,7 +14340,7 @@ func (x *StatusResponse) String() string {
 func (*StatusResponse) ProtoMessage() {}
 
 func (x *StatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[185]
+	mi := &file_rafiki_v1_control_proto_msgTypes[202]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13349,7 +14353,7 @@ func (x *StatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusResponse.ProtoReflect.Descriptor instead.
 func (*StatusResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{185}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{202}
 }
 
 func (x *StatusResponse) GetVersion() string {
@@ -13411,7 +14415,7 @@ type SearchRequest struct {
 
 func (x *SearchRequest) Reset() {
 	*x = SearchRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[186]
+	mi := &file_rafiki_v1_control_proto_msgTypes[203]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13423,7 +14427,7 @@ func (x *SearchRequest) String() string {
 func (*SearchRequest) ProtoMessage() {}
 
 func (x *SearchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[186]
+	mi := &file_rafiki_v1_control_proto_msgTypes[203]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13436,7 +14440,7 @@ func (x *SearchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchRequest.ProtoReflect.Descriptor instead.
 func (*SearchRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{186}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{203}
 }
 
 func (x *SearchRequest) GetQuery() string {
@@ -13488,7 +14492,7 @@ type SearchResponse struct {
 
 func (x *SearchResponse) Reset() {
 	*x = SearchResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[187]
+	mi := &file_rafiki_v1_control_proto_msgTypes[204]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13500,7 +14504,7 @@ func (x *SearchResponse) String() string {
 func (*SearchResponse) ProtoMessage() {}
 
 func (x *SearchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[187]
+	mi := &file_rafiki_v1_control_proto_msgTypes[204]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13513,7 +14517,7 @@ func (x *SearchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchResponse.ProtoReflect.Descriptor instead.
 func (*SearchResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{187}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{204}
 }
 
 func (x *SearchResponse) GetHits() []*SearchResponse_SearchHit {
@@ -13552,7 +14556,7 @@ type ShutdownDaemonRequest struct {
 
 func (x *ShutdownDaemonRequest) Reset() {
 	*x = ShutdownDaemonRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[188]
+	mi := &file_rafiki_v1_control_proto_msgTypes[205]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13564,7 +14568,7 @@ func (x *ShutdownDaemonRequest) String() string {
 func (*ShutdownDaemonRequest) ProtoMessage() {}
 
 func (x *ShutdownDaemonRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[188]
+	mi := &file_rafiki_v1_control_proto_msgTypes[205]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13577,7 +14581,7 @@ func (x *ShutdownDaemonRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownDaemonRequest.ProtoReflect.Descriptor instead.
 func (*ShutdownDaemonRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{188}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{205}
 }
 
 type ShutdownDaemonResponse struct {
@@ -13588,7 +14592,7 @@ type ShutdownDaemonResponse struct {
 
 func (x *ShutdownDaemonResponse) Reset() {
 	*x = ShutdownDaemonResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[189]
+	mi := &file_rafiki_v1_control_proto_msgTypes[206]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13600,7 +14604,7 @@ func (x *ShutdownDaemonResponse) String() string {
 func (*ShutdownDaemonResponse) ProtoMessage() {}
 
 func (x *ShutdownDaemonResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[189]
+	mi := &file_rafiki_v1_control_proto_msgTypes[206]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13613,7 +14617,7 @@ func (x *ShutdownDaemonResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownDaemonResponse.ProtoReflect.Descriptor instead.
 func (*ShutdownDaemonResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{189}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{206}
 }
 
 // ModelInfoRequest asks the daemon what it knows about one model, so the
@@ -13627,7 +14631,7 @@ type ModelInfoRequest struct {
 
 func (x *ModelInfoRequest) Reset() {
 	*x = ModelInfoRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[190]
+	mi := &file_rafiki_v1_control_proto_msgTypes[207]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13639,7 +14643,7 @@ func (x *ModelInfoRequest) String() string {
 func (*ModelInfoRequest) ProtoMessage() {}
 
 func (x *ModelInfoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[190]
+	mi := &file_rafiki_v1_control_proto_msgTypes[207]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13652,7 +14656,7 @@ func (x *ModelInfoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelInfoRequest.ProtoReflect.Descriptor instead.
 func (*ModelInfoRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{190}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{207}
 }
 
 func (x *ModelInfoRequest) GetModel() string {
@@ -13679,7 +14683,7 @@ type ModelInfoResponse struct {
 
 func (x *ModelInfoResponse) Reset() {
 	*x = ModelInfoResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[191]
+	mi := &file_rafiki_v1_control_proto_msgTypes[208]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13691,7 +14695,7 @@ func (x *ModelInfoResponse) String() string {
 func (*ModelInfoResponse) ProtoMessage() {}
 
 func (x *ModelInfoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[191]
+	mi := &file_rafiki_v1_control_proto_msgTypes[208]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13704,7 +14708,7 @@ func (x *ModelInfoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelInfoResponse.ProtoReflect.Descriptor instead.
 func (*ModelInfoResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{191}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{208}
 }
 
 func (x *ModelInfoResponse) GetModel() string {
@@ -13764,7 +14768,7 @@ type ModelRoutesRequest struct {
 
 func (x *ModelRoutesRequest) Reset() {
 	*x = ModelRoutesRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[192]
+	mi := &file_rafiki_v1_control_proto_msgTypes[209]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13776,7 +14780,7 @@ func (x *ModelRoutesRequest) String() string {
 func (*ModelRoutesRequest) ProtoMessage() {}
 
 func (x *ModelRoutesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[192]
+	mi := &file_rafiki_v1_control_proto_msgTypes[209]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13789,7 +14793,7 @@ func (x *ModelRoutesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelRoutesRequest.ProtoReflect.Descriptor instead.
 func (*ModelRoutesRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{192}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{209}
 }
 
 func (x *ModelRoutesRequest) GetModel() string {
@@ -13825,7 +14829,7 @@ type RouteEndpoint struct {
 
 func (x *RouteEndpoint) Reset() {
 	*x = RouteEndpoint{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[193]
+	mi := &file_rafiki_v1_control_proto_msgTypes[210]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13837,7 +14841,7 @@ func (x *RouteEndpoint) String() string {
 func (*RouteEndpoint) ProtoMessage() {}
 
 func (x *RouteEndpoint) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[193]
+	mi := &file_rafiki_v1_control_proto_msgTypes[210]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -13850,7 +14854,7 @@ func (x *RouteEndpoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteEndpoint.ProtoReflect.Descriptor instead.
 func (*RouteEndpoint) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{193}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{210}
 }
 
 func (x *RouteEndpoint) GetProvider() string {
@@ -13985,7 +14989,7 @@ type ModelRoutesResponse struct {
 
 func (x *ModelRoutesResponse) Reset() {
 	*x = ModelRoutesResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[194]
+	mi := &file_rafiki_v1_control_proto_msgTypes[211]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -13997,7 +15001,7 @@ func (x *ModelRoutesResponse) String() string {
 func (*ModelRoutesResponse) ProtoMessage() {}
 
 func (x *ModelRoutesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[194]
+	mi := &file_rafiki_v1_control_proto_msgTypes[211]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14010,7 +15014,7 @@ func (x *ModelRoutesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelRoutesResponse.ProtoReflect.Descriptor instead.
 func (*ModelRoutesResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{194}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{211}
 }
 
 func (x *ModelRoutesResponse) GetModel() string {
@@ -14069,7 +15073,7 @@ type ConversationStatsRequest struct {
 
 func (x *ConversationStatsRequest) Reset() {
 	*x = ConversationStatsRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[195]
+	mi := &file_rafiki_v1_control_proto_msgTypes[212]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14081,7 +15085,7 @@ func (x *ConversationStatsRequest) String() string {
 func (*ConversationStatsRequest) ProtoMessage() {}
 
 func (x *ConversationStatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[195]
+	mi := &file_rafiki_v1_control_proto_msgTypes[212]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14094,7 +15098,7 @@ func (x *ConversationStatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConversationStatsRequest.ProtoReflect.Descriptor instead.
 func (*ConversationStatsRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{195}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{212}
 }
 
 func (x *ConversationStatsRequest) GetConversationId() string {
@@ -14164,7 +15168,7 @@ type ConversationStatsResponse struct {
 
 func (x *ConversationStatsResponse) Reset() {
 	*x = ConversationStatsResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[196]
+	mi := &file_rafiki_v1_control_proto_msgTypes[213]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14176,7 +15180,7 @@ func (x *ConversationStatsResponse) String() string {
 func (*ConversationStatsResponse) ProtoMessage() {}
 
 func (x *ConversationStatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[196]
+	mi := &file_rafiki_v1_control_proto_msgTypes[213]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14189,7 +15193,7 @@ func (x *ConversationStatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConversationStatsResponse.ProtoReflect.Descriptor instead.
 func (*ConversationStatsResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{196}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{213}
 }
 
 func (x *ConversationStatsResponse) GetStatsJson() string {
@@ -14225,7 +15229,7 @@ type EnrollExecutorRequest struct {
 
 func (x *EnrollExecutorRequest) Reset() {
 	*x = EnrollExecutorRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[197]
+	mi := &file_rafiki_v1_control_proto_msgTypes[214]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14237,7 +15241,7 @@ func (x *EnrollExecutorRequest) String() string {
 func (*EnrollExecutorRequest) ProtoMessage() {}
 
 func (x *EnrollExecutorRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[197]
+	mi := &file_rafiki_v1_control_proto_msgTypes[214]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14250,7 +15254,7 @@ func (x *EnrollExecutorRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollExecutorRequest.ProtoReflect.Descriptor instead.
 func (*EnrollExecutorRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{197}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{214}
 }
 
 func (x *EnrollExecutorRequest) GetName() string {
@@ -14312,7 +15316,7 @@ type EnrollExecutorResponse struct {
 
 func (x *EnrollExecutorResponse) Reset() {
 	*x = EnrollExecutorResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[198]
+	mi := &file_rafiki_v1_control_proto_msgTypes[215]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14324,7 +15328,7 @@ func (x *EnrollExecutorResponse) String() string {
 func (*EnrollExecutorResponse) ProtoMessage() {}
 
 func (x *EnrollExecutorResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[198]
+	mi := &file_rafiki_v1_control_proto_msgTypes[215]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14337,7 +15341,7 @@ func (x *EnrollExecutorResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollExecutorResponse.ProtoReflect.Descriptor instead.
 func (*EnrollExecutorResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{198}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{215}
 }
 
 func (x *EnrollExecutorResponse) GetToken() string {
@@ -14364,7 +15368,7 @@ type CreateExecutorRequest struct {
 
 func (x *CreateExecutorRequest) Reset() {
 	*x = CreateExecutorRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[199]
+	mi := &file_rafiki_v1_control_proto_msgTypes[216]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14376,7 +15380,7 @@ func (x *CreateExecutorRequest) String() string {
 func (*CreateExecutorRequest) ProtoMessage() {}
 
 func (x *CreateExecutorRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[199]
+	mi := &file_rafiki_v1_control_proto_msgTypes[216]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14389,7 +15393,7 @@ func (x *CreateExecutorRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateExecutorRequest.ProtoReflect.Descriptor instead.
 func (*CreateExecutorRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{199}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{216}
 }
 
 func (x *CreateExecutorRequest) GetName() string {
@@ -14446,7 +15450,7 @@ type CreateExecutorResponse struct {
 
 func (x *CreateExecutorResponse) Reset() {
 	*x = CreateExecutorResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[200]
+	mi := &file_rafiki_v1_control_proto_msgTypes[217]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14458,7 +15462,7 @@ func (x *CreateExecutorResponse) String() string {
 func (*CreateExecutorResponse) ProtoMessage() {}
 
 func (x *CreateExecutorResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[200]
+	mi := &file_rafiki_v1_control_proto_msgTypes[217]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14471,7 +15475,7 @@ func (x *CreateExecutorResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateExecutorResponse.ProtoReflect.Descriptor instead.
 func (*CreateExecutorResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{200}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{217}
 }
 
 func (x *CreateExecutorResponse) GetExecutorId() string {
@@ -14501,7 +15505,7 @@ type LabelExecutorRequest struct {
 
 func (x *LabelExecutorRequest) Reset() {
 	*x = LabelExecutorRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[201]
+	mi := &file_rafiki_v1_control_proto_msgTypes[218]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14513,7 +15517,7 @@ func (x *LabelExecutorRequest) String() string {
 func (*LabelExecutorRequest) ProtoMessage() {}
 
 func (x *LabelExecutorRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[201]
+	mi := &file_rafiki_v1_control_proto_msgTypes[218]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14526,7 +15530,7 @@ func (x *LabelExecutorRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LabelExecutorRequest.ProtoReflect.Descriptor instead.
 func (*LabelExecutorRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{201}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{218}
 }
 
 func (x *LabelExecutorRequest) GetExecutorId() string {
@@ -14559,7 +15563,7 @@ type LabelExecutorResponse struct {
 
 func (x *LabelExecutorResponse) Reset() {
 	*x = LabelExecutorResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[202]
+	mi := &file_rafiki_v1_control_proto_msgTypes[219]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14571,7 +15575,7 @@ func (x *LabelExecutorResponse) String() string {
 func (*LabelExecutorResponse) ProtoMessage() {}
 
 func (x *LabelExecutorResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[202]
+	mi := &file_rafiki_v1_control_proto_msgTypes[219]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14584,7 +15588,7 @@ func (x *LabelExecutorResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LabelExecutorResponse.ProtoReflect.Descriptor instead.
 func (*LabelExecutorResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{202}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{219}
 }
 
 func (x *LabelExecutorResponse) GetExecutor() *ExecutorRow {
@@ -14604,7 +15608,7 @@ type DisableExecutorRequest struct {
 
 func (x *DisableExecutorRequest) Reset() {
 	*x = DisableExecutorRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[203]
+	mi := &file_rafiki_v1_control_proto_msgTypes[220]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14616,7 +15620,7 @@ func (x *DisableExecutorRequest) String() string {
 func (*DisableExecutorRequest) ProtoMessage() {}
 
 func (x *DisableExecutorRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[203]
+	mi := &file_rafiki_v1_control_proto_msgTypes[220]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14629,7 +15633,7 @@ func (x *DisableExecutorRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisableExecutorRequest.ProtoReflect.Descriptor instead.
 func (*DisableExecutorRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{203}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{220}
 }
 
 func (x *DisableExecutorRequest) GetExecutorId() string {
@@ -14647,7 +15651,7 @@ type DisableExecutorResponse struct {
 
 func (x *DisableExecutorResponse) Reset() {
 	*x = DisableExecutorResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[204]
+	mi := &file_rafiki_v1_control_proto_msgTypes[221]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14659,7 +15663,7 @@ func (x *DisableExecutorResponse) String() string {
 func (*DisableExecutorResponse) ProtoMessage() {}
 
 func (x *DisableExecutorResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[204]
+	mi := &file_rafiki_v1_control_proto_msgTypes[221]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14672,7 +15676,7 @@ func (x *DisableExecutorResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisableExecutorResponse.ProtoReflect.Descriptor instead.
 func (*DisableExecutorResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{204}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{221}
 }
 
 // EnableExecutorRequest re-enables a disabled executor.
@@ -14685,7 +15689,7 @@ type EnableExecutorRequest struct {
 
 func (x *EnableExecutorRequest) Reset() {
 	*x = EnableExecutorRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[205]
+	mi := &file_rafiki_v1_control_proto_msgTypes[222]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14697,7 +15701,7 @@ func (x *EnableExecutorRequest) String() string {
 func (*EnableExecutorRequest) ProtoMessage() {}
 
 func (x *EnableExecutorRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[205]
+	mi := &file_rafiki_v1_control_proto_msgTypes[222]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14710,7 +15714,7 @@ func (x *EnableExecutorRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnableExecutorRequest.ProtoReflect.Descriptor instead.
 func (*EnableExecutorRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{205}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{222}
 }
 
 func (x *EnableExecutorRequest) GetExecutorId() string {
@@ -14728,7 +15732,7 @@ type EnableExecutorResponse struct {
 
 func (x *EnableExecutorResponse) Reset() {
 	*x = EnableExecutorResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[206]
+	mi := &file_rafiki_v1_control_proto_msgTypes[223]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14740,7 +15744,7 @@ func (x *EnableExecutorResponse) String() string {
 func (*EnableExecutorResponse) ProtoMessage() {}
 
 func (x *EnableExecutorResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[206]
+	mi := &file_rafiki_v1_control_proto_msgTypes[223]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14753,7 +15757,7 @@ func (x *EnableExecutorResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnableExecutorResponse.ProtoReflect.Descriptor instead.
 func (*EnableExecutorResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{206}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{223}
 }
 
 // DeleteExecutorRequest permanently removes an executor row. Unlike disable,
@@ -14767,7 +15771,7 @@ type DeleteExecutorRequest struct {
 
 func (x *DeleteExecutorRequest) Reset() {
 	*x = DeleteExecutorRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[207]
+	mi := &file_rafiki_v1_control_proto_msgTypes[224]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14779,7 +15783,7 @@ func (x *DeleteExecutorRequest) String() string {
 func (*DeleteExecutorRequest) ProtoMessage() {}
 
 func (x *DeleteExecutorRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[207]
+	mi := &file_rafiki_v1_control_proto_msgTypes[224]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14792,7 +15796,7 @@ func (x *DeleteExecutorRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteExecutorRequest.ProtoReflect.Descriptor instead.
 func (*DeleteExecutorRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{207}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{224}
 }
 
 func (x *DeleteExecutorRequest) GetExecutorId() string {
@@ -14810,7 +15814,7 @@ type DeleteExecutorResponse struct {
 
 func (x *DeleteExecutorResponse) Reset() {
 	*x = DeleteExecutorResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[208]
+	mi := &file_rafiki_v1_control_proto_msgTypes[225]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14822,7 +15826,7 @@ func (x *DeleteExecutorResponse) String() string {
 func (*DeleteExecutorResponse) ProtoMessage() {}
 
 func (x *DeleteExecutorResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[208]
+	mi := &file_rafiki_v1_control_proto_msgTypes[225]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14835,7 +15839,7 @@ func (x *DeleteExecutorResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteExecutorResponse.ProtoReflect.Descriptor instead.
 func (*DeleteExecutorResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{208}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{225}
 }
 
 // ExecutorSessionRequest mirrors protocol.ExecutorSessionRequest: ask the
@@ -14859,7 +15863,7 @@ type ExecutorSessionRequest struct {
 
 func (x *ExecutorSessionRequest) Reset() {
 	*x = ExecutorSessionRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[209]
+	mi := &file_rafiki_v1_control_proto_msgTypes[226]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14871,7 +15875,7 @@ func (x *ExecutorSessionRequest) String() string {
 func (*ExecutorSessionRequest) ProtoMessage() {}
 
 func (x *ExecutorSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[209]
+	mi := &file_rafiki_v1_control_proto_msgTypes[226]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14884,7 +15888,7 @@ func (x *ExecutorSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecutorSessionRequest.ProtoReflect.Descriptor instead.
 func (*ExecutorSessionRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{209}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{226}
 }
 
 func (x *ExecutorSessionRequest) GetName() string {
@@ -14915,7 +15919,7 @@ type ExecutorSessionEvent struct {
 
 func (x *ExecutorSessionEvent) Reset() {
 	*x = ExecutorSessionEvent{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[210]
+	mi := &file_rafiki_v1_control_proto_msgTypes[227]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14927,7 +15931,7 @@ func (x *ExecutorSessionEvent) String() string {
 func (*ExecutorSessionEvent) ProtoMessage() {}
 
 func (x *ExecutorSessionEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[210]
+	mi := &file_rafiki_v1_control_proto_msgTypes[227]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14940,7 +15944,7 @@ func (x *ExecutorSessionEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecutorSessionEvent.ProtoReflect.Descriptor instead.
 func (*ExecutorSessionEvent) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{210}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{227}
 }
 
 func (x *ExecutorSessionEvent) GetEvent() isExecutorSessionEvent_Event {
@@ -15001,7 +16005,7 @@ type ExecutorSessionReady struct {
 
 func (x *ExecutorSessionReady) Reset() {
 	*x = ExecutorSessionReady{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[211]
+	mi := &file_rafiki_v1_control_proto_msgTypes[228]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15013,7 +16017,7 @@ func (x *ExecutorSessionReady) String() string {
 func (*ExecutorSessionReady) ProtoMessage() {}
 
 func (x *ExecutorSessionReady) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[211]
+	mi := &file_rafiki_v1_control_proto_msgTypes[228]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15026,7 +16030,7 @@ func (x *ExecutorSessionReady) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecutorSessionReady.ProtoReflect.Descriptor instead.
 func (*ExecutorSessionReady) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{211}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{228}
 }
 
 func (x *ExecutorSessionReady) GetExecutorId() string {
@@ -15073,7 +16077,7 @@ type CreateUserRequest struct {
 
 func (x *CreateUserRequest) Reset() {
 	*x = CreateUserRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[212]
+	mi := &file_rafiki_v1_control_proto_msgTypes[229]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15085,7 +16089,7 @@ func (x *CreateUserRequest) String() string {
 func (*CreateUserRequest) ProtoMessage() {}
 
 func (x *CreateUserRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[212]
+	mi := &file_rafiki_v1_control_proto_msgTypes[229]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15098,7 +16102,7 @@ func (x *CreateUserRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateUserRequest.ProtoReflect.Descriptor instead.
 func (*CreateUserRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{212}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{229}
 }
 
 func (x *CreateUserRequest) GetUsername() string {
@@ -15146,7 +16150,7 @@ type CreateUserResponse struct {
 
 func (x *CreateUserResponse) Reset() {
 	*x = CreateUserResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[213]
+	mi := &file_rafiki_v1_control_proto_msgTypes[230]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15158,7 +16162,7 @@ func (x *CreateUserResponse) String() string {
 func (*CreateUserResponse) ProtoMessage() {}
 
 func (x *CreateUserResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[213]
+	mi := &file_rafiki_v1_control_proto_msgTypes[230]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15171,7 +16175,7 @@ func (x *CreateUserResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateUserResponse.ProtoReflect.Descriptor instead.
 func (*CreateUserResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{213}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{230}
 }
 
 func (x *CreateUserResponse) GetId() string {
@@ -15228,7 +16232,7 @@ type ListUsersRequest struct {
 
 func (x *ListUsersRequest) Reset() {
 	*x = ListUsersRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[214]
+	mi := &file_rafiki_v1_control_proto_msgTypes[231]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15240,7 +16244,7 @@ func (x *ListUsersRequest) String() string {
 func (*ListUsersRequest) ProtoMessage() {}
 
 func (x *ListUsersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[214]
+	mi := &file_rafiki_v1_control_proto_msgTypes[231]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15253,7 +16257,7 @@ func (x *ListUsersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListUsersRequest.ProtoReflect.Descriptor instead.
 func (*ListUsersRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{214}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{231}
 }
 
 func (x *ListUsersRequest) GetIncludeDeleted() bool {
@@ -15279,7 +16283,7 @@ type ListUsersResponse struct {
 
 func (x *ListUsersResponse) Reset() {
 	*x = ListUsersResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[215]
+	mi := &file_rafiki_v1_control_proto_msgTypes[232]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15291,7 +16295,7 @@ func (x *ListUsersResponse) String() string {
 func (*ListUsersResponse) ProtoMessage() {}
 
 func (x *ListUsersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[215]
+	mi := &file_rafiki_v1_control_proto_msgTypes[232]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15304,7 +16308,7 @@ func (x *ListUsersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListUsersResponse.ProtoReflect.Descriptor instead.
 func (*ListUsersResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{215}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{232}
 }
 
 func (x *ListUsersResponse) GetUsers() []*UserRow {
@@ -15335,7 +16339,7 @@ type UserRow struct {
 
 func (x *UserRow) Reset() {
 	*x = UserRow{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[216]
+	mi := &file_rafiki_v1_control_proto_msgTypes[233]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15347,7 +16351,7 @@ func (x *UserRow) String() string {
 func (*UserRow) ProtoMessage() {}
 
 func (x *UserRow) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[216]
+	mi := &file_rafiki_v1_control_proto_msgTypes[233]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15360,7 +16364,7 @@ func (x *UserRow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserRow.ProtoReflect.Descriptor instead.
 func (*UserRow) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{216}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{233}
 }
 
 func (x *UserRow) GetId() string {
@@ -15416,7 +16420,7 @@ type RemoveUserRequest struct {
 
 func (x *RemoveUserRequest) Reset() {
 	*x = RemoveUserRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[217]
+	mi := &file_rafiki_v1_control_proto_msgTypes[234]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15428,7 +16432,7 @@ func (x *RemoveUserRequest) String() string {
 func (*RemoveUserRequest) ProtoMessage() {}
 
 func (x *RemoveUserRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[217]
+	mi := &file_rafiki_v1_control_proto_msgTypes[234]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15441,7 +16445,7 @@ func (x *RemoveUserRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveUserRequest.ProtoReflect.Descriptor instead.
 func (*RemoveUserRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{217}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{234}
 }
 
 func (x *RemoveUserRequest) GetUsername() string {
@@ -15459,7 +16463,7 @@ type RemoveUserResponse struct {
 
 func (x *RemoveUserResponse) Reset() {
 	*x = RemoveUserResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[218]
+	mi := &file_rafiki_v1_control_proto_msgTypes[235]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15471,7 +16475,7 @@ func (x *RemoveUserResponse) String() string {
 func (*RemoveUserResponse) ProtoMessage() {}
 
 func (x *RemoveUserResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[218]
+	mi := &file_rafiki_v1_control_proto_msgTypes[235]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15484,7 +16488,7 @@ func (x *RemoveUserResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveUserResponse.ProtoReflect.Descriptor instead.
 func (*RemoveUserResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{218}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{235}
 }
 
 // UpdateUserRequest edits a user. Admin authority. The admin bit is NOT
@@ -15499,7 +16503,7 @@ type UpdateUserRequest struct {
 
 func (x *UpdateUserRequest) Reset() {
 	*x = UpdateUserRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[219]
+	mi := &file_rafiki_v1_control_proto_msgTypes[236]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15511,7 +16515,7 @@ func (x *UpdateUserRequest) String() string {
 func (*UpdateUserRequest) ProtoMessage() {}
 
 func (x *UpdateUserRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[219]
+	mi := &file_rafiki_v1_control_proto_msgTypes[236]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15524,7 +16528,7 @@ func (x *UpdateUserRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateUserRequest.ProtoReflect.Descriptor instead.
 func (*UpdateUserRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{219}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{236}
 }
 
 func (x *UpdateUserRequest) GetUsername() string {
@@ -15550,7 +16554,7 @@ type UpdateUserResponse struct {
 
 func (x *UpdateUserResponse) Reset() {
 	*x = UpdateUserResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[220]
+	mi := &file_rafiki_v1_control_proto_msgTypes[237]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15562,7 +16566,7 @@ func (x *UpdateUserResponse) String() string {
 func (*UpdateUserResponse) ProtoMessage() {}
 
 func (x *UpdateUserResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[220]
+	mi := &file_rafiki_v1_control_proto_msgTypes[237]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15575,7 +16579,7 @@ func (x *UpdateUserResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateUserResponse.ProtoReflect.Descriptor instead.
 func (*UpdateUserResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{220}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{237}
 }
 
 func (x *UpdateUserResponse) GetUser() *UserRow {
@@ -15602,7 +16606,7 @@ type TokenRow struct {
 
 func (x *TokenRow) Reset() {
 	*x = TokenRow{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[221]
+	mi := &file_rafiki_v1_control_proto_msgTypes[238]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15614,7 +16618,7 @@ func (x *TokenRow) String() string {
 func (*TokenRow) ProtoMessage() {}
 
 func (x *TokenRow) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[221]
+	mi := &file_rafiki_v1_control_proto_msgTypes[238]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15627,7 +16631,7 @@ func (x *TokenRow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TokenRow.ProtoReflect.Descriptor instead.
 func (*TokenRow) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{221}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{238}
 }
 
 func (x *TokenRow) GetId() string {
@@ -15692,7 +16696,7 @@ type MintTokenRequest struct {
 
 func (x *MintTokenRequest) Reset() {
 	*x = MintTokenRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[222]
+	mi := &file_rafiki_v1_control_proto_msgTypes[239]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15704,7 +16708,7 @@ func (x *MintTokenRequest) String() string {
 func (*MintTokenRequest) ProtoMessage() {}
 
 func (x *MintTokenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[222]
+	mi := &file_rafiki_v1_control_proto_msgTypes[239]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15717,7 +16721,7 @@ func (x *MintTokenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MintTokenRequest.ProtoReflect.Descriptor instead.
 func (*MintTokenRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{222}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{239}
 }
 
 func (x *MintTokenRequest) GetName() string {
@@ -15751,7 +16755,7 @@ type MintTokenResponse struct {
 
 func (x *MintTokenResponse) Reset() {
 	*x = MintTokenResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[223]
+	mi := &file_rafiki_v1_control_proto_msgTypes[240]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15763,7 +16767,7 @@ func (x *MintTokenResponse) String() string {
 func (*MintTokenResponse) ProtoMessage() {}
 
 func (x *MintTokenResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[223]
+	mi := &file_rafiki_v1_control_proto_msgTypes[240]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15776,7 +16780,7 @@ func (x *MintTokenResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MintTokenResponse.ProtoReflect.Descriptor instead.
 func (*MintTokenResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{223}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{240}
 }
 
 func (x *MintTokenResponse) GetInfo() *TokenRow {
@@ -15805,7 +16809,7 @@ type ListTokensRequest struct {
 
 func (x *ListTokensRequest) Reset() {
 	*x = ListTokensRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[224]
+	mi := &file_rafiki_v1_control_proto_msgTypes[241]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15817,7 +16821,7 @@ func (x *ListTokensRequest) String() string {
 func (*ListTokensRequest) ProtoMessage() {}
 
 func (x *ListTokensRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[224]
+	mi := &file_rafiki_v1_control_proto_msgTypes[241]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15830,7 +16834,7 @@ func (x *ListTokensRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTokensRequest.ProtoReflect.Descriptor instead.
 func (*ListTokensRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{224}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{241}
 }
 
 func (x *ListTokensRequest) GetUsername() string {
@@ -15863,7 +16867,7 @@ type ListTokensResponse struct {
 
 func (x *ListTokensResponse) Reset() {
 	*x = ListTokensResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[225]
+	mi := &file_rafiki_v1_control_proto_msgTypes[242]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15875,7 +16879,7 @@ func (x *ListTokensResponse) String() string {
 func (*ListTokensResponse) ProtoMessage() {}
 
 func (x *ListTokensResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[225]
+	mi := &file_rafiki_v1_control_proto_msgTypes[242]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15888,7 +16892,7 @@ func (x *ListTokensResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTokensResponse.ProtoReflect.Descriptor instead.
 func (*ListTokensResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{225}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{242}
 }
 
 func (x *ListTokensResponse) GetTokens() []*TokenRow {
@@ -15907,7 +16911,7 @@ type RevokeTokenRequest struct {
 
 func (x *RevokeTokenRequest) Reset() {
 	*x = RevokeTokenRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[226]
+	mi := &file_rafiki_v1_control_proto_msgTypes[243]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15919,7 +16923,7 @@ func (x *RevokeTokenRequest) String() string {
 func (*RevokeTokenRequest) ProtoMessage() {}
 
 func (x *RevokeTokenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[226]
+	mi := &file_rafiki_v1_control_proto_msgTypes[243]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15932,7 +16936,7 @@ func (x *RevokeTokenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeTokenRequest.ProtoReflect.Descriptor instead.
 func (*RevokeTokenRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{226}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{243}
 }
 
 func (x *RevokeTokenRequest) GetId() string {
@@ -15951,7 +16955,7 @@ type RevokeTokenResponse struct {
 
 func (x *RevokeTokenResponse) Reset() {
 	*x = RevokeTokenResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[227]
+	mi := &file_rafiki_v1_control_proto_msgTypes[244]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -15963,7 +16967,7 @@ func (x *RevokeTokenResponse) String() string {
 func (*RevokeTokenResponse) ProtoMessage() {}
 
 func (x *RevokeTokenResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[227]
+	mi := &file_rafiki_v1_control_proto_msgTypes[244]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -15976,7 +16980,7 @@ func (x *RevokeTokenResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeTokenResponse.ProtoReflect.Descriptor instead.
 func (*RevokeTokenResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{227}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{244}
 }
 
 func (x *RevokeTokenResponse) GetInfo() *TokenRow {
@@ -15999,7 +17003,7 @@ type BeginProviderLoginRequest struct {
 
 func (x *BeginProviderLoginRequest) Reset() {
 	*x = BeginProviderLoginRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[228]
+	mi := &file_rafiki_v1_control_proto_msgTypes[245]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16011,7 +17015,7 @@ func (x *BeginProviderLoginRequest) String() string {
 func (*BeginProviderLoginRequest) ProtoMessage() {}
 
 func (x *BeginProviderLoginRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[228]
+	mi := &file_rafiki_v1_control_proto_msgTypes[245]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16024,7 +17028,7 @@ func (x *BeginProviderLoginRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginProviderLoginRequest.ProtoReflect.Descriptor instead.
 func (*BeginProviderLoginRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{228}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{245}
 }
 
 func (x *BeginProviderLoginRequest) GetProvider() string {
@@ -16050,7 +17054,7 @@ type BeginProviderLoginResponse struct {
 
 func (x *BeginProviderLoginResponse) Reset() {
 	*x = BeginProviderLoginResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[229]
+	mi := &file_rafiki_v1_control_proto_msgTypes[246]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16062,7 +17066,7 @@ func (x *BeginProviderLoginResponse) String() string {
 func (*BeginProviderLoginResponse) ProtoMessage() {}
 
 func (x *BeginProviderLoginResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[229]
+	mi := &file_rafiki_v1_control_proto_msgTypes[246]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16075,7 +17079,7 @@ func (x *BeginProviderLoginResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginProviderLoginResponse.ProtoReflect.Descriptor instead.
 func (*BeginProviderLoginResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{229}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{246}
 }
 
 func (x *BeginProviderLoginResponse) GetLoginId() string {
@@ -16123,7 +17127,7 @@ type CompleteProviderLoginRequest struct {
 
 func (x *CompleteProviderLoginRequest) Reset() {
 	*x = CompleteProviderLoginRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[230]
+	mi := &file_rafiki_v1_control_proto_msgTypes[247]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16135,7 +17139,7 @@ func (x *CompleteProviderLoginRequest) String() string {
 func (*CompleteProviderLoginRequest) ProtoMessage() {}
 
 func (x *CompleteProviderLoginRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[230]
+	mi := &file_rafiki_v1_control_proto_msgTypes[247]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16148,7 +17152,7 @@ func (x *CompleteProviderLoginRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteProviderLoginRequest.ProtoReflect.Descriptor instead.
 func (*CompleteProviderLoginRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{230}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{247}
 }
 
 func (x *CompleteProviderLoginRequest) GetLoginId() string {
@@ -16175,7 +17179,7 @@ type CompleteProviderLoginResponse struct {
 
 func (x *CompleteProviderLoginResponse) Reset() {
 	*x = CompleteProviderLoginResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[231]
+	mi := &file_rafiki_v1_control_proto_msgTypes[248]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16187,7 +17191,7 @@ func (x *CompleteProviderLoginResponse) String() string {
 func (*CompleteProviderLoginResponse) ProtoMessage() {}
 
 func (x *CompleteProviderLoginResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[231]
+	mi := &file_rafiki_v1_control_proto_msgTypes[248]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16200,7 +17204,7 @@ func (x *CompleteProviderLoginResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteProviderLoginResponse.ProtoReflect.Descriptor instead.
 func (*CompleteProviderLoginResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{231}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{248}
 }
 
 func (x *CompleteProviderLoginResponse) GetProvider() string {
@@ -16226,7 +17230,7 @@ type DeleteProviderCredentialRequest struct {
 
 func (x *DeleteProviderCredentialRequest) Reset() {
 	*x = DeleteProviderCredentialRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[232]
+	mi := &file_rafiki_v1_control_proto_msgTypes[249]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16238,7 +17242,7 @@ func (x *DeleteProviderCredentialRequest) String() string {
 func (*DeleteProviderCredentialRequest) ProtoMessage() {}
 
 func (x *DeleteProviderCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[232]
+	mi := &file_rafiki_v1_control_proto_msgTypes[249]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16251,7 +17255,7 @@ func (x *DeleteProviderCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteProviderCredentialRequest.ProtoReflect.Descriptor instead.
 func (*DeleteProviderCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{232}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{249}
 }
 
 func (x *DeleteProviderCredentialRequest) GetProvider() string {
@@ -16269,7 +17273,7 @@ type DeleteProviderCredentialResponse struct {
 
 func (x *DeleteProviderCredentialResponse) Reset() {
 	*x = DeleteProviderCredentialResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[233]
+	mi := &file_rafiki_v1_control_proto_msgTypes[250]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16281,7 +17285,7 @@ func (x *DeleteProviderCredentialResponse) String() string {
 func (*DeleteProviderCredentialResponse) ProtoMessage() {}
 
 func (x *DeleteProviderCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[233]
+	mi := &file_rafiki_v1_control_proto_msgTypes[250]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16294,7 +17298,7 @@ func (x *DeleteProviderCredentialResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteProviderCredentialResponse.ProtoReflect.Descriptor instead.
 func (*DeleteProviderCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{233}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{250}
 }
 
 // ─── MCP OAuth login (per-user credentials for remote MCP servers) ───────
@@ -16328,7 +17332,7 @@ type BeginMcpLoginRequest struct {
 
 func (x *BeginMcpLoginRequest) Reset() {
 	*x = BeginMcpLoginRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[234]
+	mi := &file_rafiki_v1_control_proto_msgTypes[251]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16340,7 +17344,7 @@ func (x *BeginMcpLoginRequest) String() string {
 func (*BeginMcpLoginRequest) ProtoMessage() {}
 
 func (x *BeginMcpLoginRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[234]
+	mi := &file_rafiki_v1_control_proto_msgTypes[251]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16353,7 +17357,7 @@ func (x *BeginMcpLoginRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginMcpLoginRequest.ProtoReflect.Descriptor instead.
 func (*BeginMcpLoginRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{234}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{251}
 }
 
 func (x *BeginMcpLoginRequest) GetConfigPath() string {
@@ -16392,7 +17396,7 @@ type BeginMcpLoginResponse struct {
 
 func (x *BeginMcpLoginResponse) Reset() {
 	*x = BeginMcpLoginResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[235]
+	mi := &file_rafiki_v1_control_proto_msgTypes[252]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16404,7 +17408,7 @@ func (x *BeginMcpLoginResponse) String() string {
 func (*BeginMcpLoginResponse) ProtoMessage() {}
 
 func (x *BeginMcpLoginResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[235]
+	mi := &file_rafiki_v1_control_proto_msgTypes[252]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16417,7 +17421,7 @@ func (x *BeginMcpLoginResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginMcpLoginResponse.ProtoReflect.Descriptor instead.
 func (*BeginMcpLoginResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{235}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{252}
 }
 
 func (x *BeginMcpLoginResponse) GetLoginId() string {
@@ -16465,7 +17469,7 @@ type CompleteMcpLoginRequest struct {
 
 func (x *CompleteMcpLoginRequest) Reset() {
 	*x = CompleteMcpLoginRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[236]
+	mi := &file_rafiki_v1_control_proto_msgTypes[253]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16477,7 +17481,7 @@ func (x *CompleteMcpLoginRequest) String() string {
 func (*CompleteMcpLoginRequest) ProtoMessage() {}
 
 func (x *CompleteMcpLoginRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[236]
+	mi := &file_rafiki_v1_control_proto_msgTypes[253]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16490,7 +17494,7 @@ func (x *CompleteMcpLoginRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteMcpLoginRequest.ProtoReflect.Descriptor instead.
 func (*CompleteMcpLoginRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{236}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{253}
 }
 
 func (x *CompleteMcpLoginRequest) GetLoginId() string {
@@ -16524,7 +17528,7 @@ type CompleteMcpLoginResponse struct {
 
 func (x *CompleteMcpLoginResponse) Reset() {
 	*x = CompleteMcpLoginResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[237]
+	mi := &file_rafiki_v1_control_proto_msgTypes[254]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16536,7 +17540,7 @@ func (x *CompleteMcpLoginResponse) String() string {
 func (*CompleteMcpLoginResponse) ProtoMessage() {}
 
 func (x *CompleteMcpLoginResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[237]
+	mi := &file_rafiki_v1_control_proto_msgTypes[254]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16549,7 +17553,7 @@ func (x *CompleteMcpLoginResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteMcpLoginResponse.ProtoReflect.Descriptor instead.
 func (*CompleteMcpLoginResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{237}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{254}
 }
 
 func (x *CompleteMcpLoginResponse) GetServer() string {
@@ -16601,7 +17605,7 @@ type DeleteMcpCredentialRequest struct {
 
 func (x *DeleteMcpCredentialRequest) Reset() {
 	*x = DeleteMcpCredentialRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[238]
+	mi := &file_rafiki_v1_control_proto_msgTypes[255]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16613,7 +17617,7 @@ func (x *DeleteMcpCredentialRequest) String() string {
 func (*DeleteMcpCredentialRequest) ProtoMessage() {}
 
 func (x *DeleteMcpCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[238]
+	mi := &file_rafiki_v1_control_proto_msgTypes[255]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16626,7 +17630,7 @@ func (x *DeleteMcpCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteMcpCredentialRequest.ProtoReflect.Descriptor instead.
 func (*DeleteMcpCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{238}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{255}
 }
 
 func (x *DeleteMcpCredentialRequest) GetConfigPath() string {
@@ -16658,7 +17662,7 @@ type DeleteMcpCredentialResponse struct {
 
 func (x *DeleteMcpCredentialResponse) Reset() {
 	*x = DeleteMcpCredentialResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[239]
+	mi := &file_rafiki_v1_control_proto_msgTypes[256]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16670,7 +17674,7 @@ func (x *DeleteMcpCredentialResponse) String() string {
 func (*DeleteMcpCredentialResponse) ProtoMessage() {}
 
 func (x *DeleteMcpCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[239]
+	mi := &file_rafiki_v1_control_proto_msgTypes[256]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16683,7 +17687,7 @@ func (x *DeleteMcpCredentialResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteMcpCredentialResponse.ProtoReflect.Descriptor instead.
 func (*DeleteMcpCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{239}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{256}
 }
 
 // redirect_port: the loopback port the client bound. client_host names the
@@ -16698,7 +17702,7 @@ type BeginLoginRequest struct {
 
 func (x *BeginLoginRequest) Reset() {
 	*x = BeginLoginRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[240]
+	mi := &file_rafiki_v1_control_proto_msgTypes[257]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16710,7 +17714,7 @@ func (x *BeginLoginRequest) String() string {
 func (*BeginLoginRequest) ProtoMessage() {}
 
 func (x *BeginLoginRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[240]
+	mi := &file_rafiki_v1_control_proto_msgTypes[257]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16723,7 +17727,7 @@ func (x *BeginLoginRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginLoginRequest.ProtoReflect.Descriptor instead.
 func (*BeginLoginRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{240}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{257}
 }
 
 func (x *BeginLoginRequest) GetRedirectPort() uint32 {
@@ -16753,7 +17757,7 @@ type BeginLoginResponse struct {
 
 func (x *BeginLoginResponse) Reset() {
 	*x = BeginLoginResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[241]
+	mi := &file_rafiki_v1_control_proto_msgTypes[258]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16765,7 +17769,7 @@ func (x *BeginLoginResponse) String() string {
 func (*BeginLoginResponse) ProtoMessage() {}
 
 func (x *BeginLoginResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[241]
+	mi := &file_rafiki_v1_control_proto_msgTypes[258]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16778,7 +17782,7 @@ func (x *BeginLoginResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginLoginResponse.ProtoReflect.Descriptor instead.
 func (*BeginLoginResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{241}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{258}
 }
 
 func (x *BeginLoginResponse) GetLoginId() string {
@@ -16813,7 +17817,7 @@ type CompleteLoginRequest struct {
 
 func (x *CompleteLoginRequest) Reset() {
 	*x = CompleteLoginRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[242]
+	mi := &file_rafiki_v1_control_proto_msgTypes[259]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16825,7 +17829,7 @@ func (x *CompleteLoginRequest) String() string {
 func (*CompleteLoginRequest) ProtoMessage() {}
 
 func (x *CompleteLoginRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[242]
+	mi := &file_rafiki_v1_control_proto_msgTypes[259]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16838,7 +17842,7 @@ func (x *CompleteLoginRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteLoginRequest.ProtoReflect.Descriptor instead.
 func (*CompleteLoginRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{242}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{259}
 }
 
 func (x *CompleteLoginRequest) GetLoginId() string {
@@ -16867,7 +17871,7 @@ type CompleteLoginResponse struct {
 
 func (x *CompleteLoginResponse) Reset() {
 	*x = CompleteLoginResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[243]
+	mi := &file_rafiki_v1_control_proto_msgTypes[260]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16879,7 +17883,7 @@ func (x *CompleteLoginResponse) String() string {
 func (*CompleteLoginResponse) ProtoMessage() {}
 
 func (x *CompleteLoginResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[243]
+	mi := &file_rafiki_v1_control_proto_msgTypes[260]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16892,7 +17896,7 @@ func (x *CompleteLoginResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteLoginResponse.ProtoReflect.Descriptor instead.
 func (*CompleteLoginResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{243}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{260}
 }
 
 func (x *CompleteLoginResponse) GetToken() string {
@@ -16928,7 +17932,7 @@ type GetStreamsRequest struct {
 
 func (x *GetStreamsRequest) Reset() {
 	*x = GetStreamsRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[244]
+	mi := &file_rafiki_v1_control_proto_msgTypes[261]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -16940,7 +17944,7 @@ func (x *GetStreamsRequest) String() string {
 func (*GetStreamsRequest) ProtoMessage() {}
 
 func (x *GetStreamsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[244]
+	mi := &file_rafiki_v1_control_proto_msgTypes[261]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -16953,7 +17957,7 @@ func (x *GetStreamsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetStreamsRequest.ProtoReflect.Descriptor instead.
 func (*GetStreamsRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{244}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{261}
 }
 
 func (x *GetStreamsRequest) GetChildId() string {
@@ -16988,7 +17992,7 @@ type GetStreamsResponse struct {
 
 func (x *GetStreamsResponse) Reset() {
 	*x = GetStreamsResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[245]
+	mi := &file_rafiki_v1_control_proto_msgTypes[262]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17000,7 +18004,7 @@ func (x *GetStreamsResponse) String() string {
 func (*GetStreamsResponse) ProtoMessage() {}
 
 func (x *GetStreamsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[245]
+	mi := &file_rafiki_v1_control_proto_msgTypes[262]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17013,7 +18017,7 @@ func (x *GetStreamsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetStreamsResponse.ProtoReflect.Descriptor instead.
 func (*GetStreamsResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{245}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{262}
 }
 
 func (x *GetStreamsResponse) GetAlive() bool {
@@ -17050,7 +18054,7 @@ type SendFrameRequest struct {
 
 func (x *SendFrameRequest) Reset() {
 	*x = SendFrameRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[246]
+	mi := &file_rafiki_v1_control_proto_msgTypes[263]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17062,7 +18066,7 @@ func (x *SendFrameRequest) String() string {
 func (*SendFrameRequest) ProtoMessage() {}
 
 func (x *SendFrameRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[246]
+	mi := &file_rafiki_v1_control_proto_msgTypes[263]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17075,7 +18079,7 @@ func (x *SendFrameRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendFrameRequest.ProtoReflect.Descriptor instead.
 func (*SendFrameRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{246}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{263}
 }
 
 func (x *SendFrameRequest) GetChildId() string {
@@ -17100,7 +18104,7 @@ type SendFrameResponse struct {
 
 func (x *SendFrameResponse) Reset() {
 	*x = SendFrameResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[247]
+	mi := &file_rafiki_v1_control_proto_msgTypes[264]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17112,7 +18116,7 @@ func (x *SendFrameResponse) String() string {
 func (*SendFrameResponse) ProtoMessage() {}
 
 func (x *SendFrameResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[247]
+	mi := &file_rafiki_v1_control_proto_msgTypes[264]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17125,7 +18129,7 @@ func (x *SendFrameResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendFrameResponse.ProtoReflect.Descriptor instead.
 func (*SendFrameResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{247}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{264}
 }
 
 // TagRow is one version of one named tag: a move supersedes the current row
@@ -17153,7 +18157,7 @@ type TagRow struct {
 
 func (x *TagRow) Reset() {
 	*x = TagRow{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[248]
+	mi := &file_rafiki_v1_control_proto_msgTypes[265]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17165,7 +18169,7 @@ func (x *TagRow) String() string {
 func (*TagRow) ProtoMessage() {}
 
 func (x *TagRow) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[248]
+	mi := &file_rafiki_v1_control_proto_msgTypes[265]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17178,7 +18182,7 @@ func (x *TagRow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TagRow.ProtoReflect.Descriptor instead.
 func (*TagRow) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{248}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{265}
 }
 
 func (x *TagRow) GetTagId() string {
@@ -17298,7 +18302,7 @@ type TagRequest struct {
 
 func (x *TagRequest) Reset() {
 	*x = TagRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[249]
+	mi := &file_rafiki_v1_control_proto_msgTypes[266]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17310,7 +18314,7 @@ func (x *TagRequest) String() string {
 func (*TagRequest) ProtoMessage() {}
 
 func (x *TagRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[249]
+	mi := &file_rafiki_v1_control_proto_msgTypes[266]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17323,7 +18327,7 @@ func (x *TagRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TagRequest.ProtoReflect.Descriptor instead.
 func (*TagRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{249}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{266}
 }
 
 func (x *TagRequest) GetName() string {
@@ -17391,7 +18395,7 @@ type TagResponse struct {
 
 func (x *TagResponse) Reset() {
 	*x = TagResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[250]
+	mi := &file_rafiki_v1_control_proto_msgTypes[267]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17403,7 +18407,7 @@ func (x *TagResponse) String() string {
 func (*TagResponse) ProtoMessage() {}
 
 func (x *TagResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[250]
+	mi := &file_rafiki_v1_control_proto_msgTypes[267]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17416,7 +18420,7 @@ func (x *TagResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TagResponse.ProtoReflect.Descriptor instead.
 func (*TagResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{250}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{267}
 }
 
 func (x *TagResponse) GetTag() *TagRow {
@@ -17435,7 +18439,7 @@ type UntagRequest struct {
 
 func (x *UntagRequest) Reset() {
 	*x = UntagRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[251]
+	mi := &file_rafiki_v1_control_proto_msgTypes[268]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17447,7 +18451,7 @@ func (x *UntagRequest) String() string {
 func (*UntagRequest) ProtoMessage() {}
 
 func (x *UntagRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[251]
+	mi := &file_rafiki_v1_control_proto_msgTypes[268]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17460,7 +18464,7 @@ func (x *UntagRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UntagRequest.ProtoReflect.Descriptor instead.
 func (*UntagRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{251}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{268}
 }
 
 func (x *UntagRequest) GetTagId() string {
@@ -17478,7 +18482,7 @@ type UntagResponse struct {
 
 func (x *UntagResponse) Reset() {
 	*x = UntagResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[252]
+	mi := &file_rafiki_v1_control_proto_msgTypes[269]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17490,7 +18494,7 @@ func (x *UntagResponse) String() string {
 func (*UntagResponse) ProtoMessage() {}
 
 func (x *UntagResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[252]
+	mi := &file_rafiki_v1_control_proto_msgTypes[269]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17503,7 +18507,7 @@ func (x *UntagResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UntagResponse.ProtoReflect.Descriptor instead.
 func (*UntagResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{252}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{269}
 }
 
 // tag_id set: that tag's whole history, oldest first. Otherwise live tags
@@ -17519,7 +18523,7 @@ type ListTagsRequest struct {
 
 func (x *ListTagsRequest) Reset() {
 	*x = ListTagsRequest{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[253]
+	mi := &file_rafiki_v1_control_proto_msgTypes[270]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17531,7 +18535,7 @@ func (x *ListTagsRequest) String() string {
 func (*ListTagsRequest) ProtoMessage() {}
 
 func (x *ListTagsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[253]
+	mi := &file_rafiki_v1_control_proto_msgTypes[270]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17544,7 +18548,7 @@ func (x *ListTagsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTagsRequest.ProtoReflect.Descriptor instead.
 func (*ListTagsRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{253}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{270}
 }
 
 func (x *ListTagsRequest) GetNamePrefix() string {
@@ -17577,7 +18581,7 @@ type ListTagsResponse struct {
 
 func (x *ListTagsResponse) Reset() {
 	*x = ListTagsResponse{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[254]
+	mi := &file_rafiki_v1_control_proto_msgTypes[271]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17589,7 +18593,7 @@ func (x *ListTagsResponse) String() string {
 func (*ListTagsResponse) ProtoMessage() {}
 
 func (x *ListTagsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[254]
+	mi := &file_rafiki_v1_control_proto_msgTypes[271]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17602,7 +18606,7 @@ func (x *ListTagsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTagsResponse.ProtoReflect.Descriptor instead.
 func (*ListTagsResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{254}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{271}
 }
 
 func (x *ListTagsResponse) GetRows() []*TagRow {
@@ -17634,7 +18638,7 @@ type ScriptMessage_Text struct {
 
 func (x *ScriptMessage_Text) Reset() {
 	*x = ScriptMessage_Text{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[256]
+	mi := &file_rafiki_v1_control_proto_msgTypes[273]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17646,7 +18650,7 @@ func (x *ScriptMessage_Text) String() string {
 func (*ScriptMessage_Text) ProtoMessage() {}
 
 func (x *ScriptMessage_Text) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[256]
+	mi := &file_rafiki_v1_control_proto_msgTypes[273]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17707,7 +18711,7 @@ type ScriptMessage_Stop struct {
 
 func (x *ScriptMessage_Stop) Reset() {
 	*x = ScriptMessage_Stop{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[257]
+	mi := &file_rafiki_v1_control_proto_msgTypes[274]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17719,7 +18723,7 @@ func (x *ScriptMessage_Stop) String() string {
 func (*ScriptMessage_Stop) ProtoMessage() {}
 
 func (x *ScriptMessage_Stop) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[257]
+	mi := &file_rafiki_v1_control_proto_msgTypes[274]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17758,7 +18762,7 @@ type SpawnRequest_ScriptSpec struct {
 
 func (x *SpawnRequest_ScriptSpec) Reset() {
 	*x = SpawnRequest_ScriptSpec{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[261]
+	mi := &file_rafiki_v1_control_proto_msgTypes[278]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17770,7 +18774,7 @@ func (x *SpawnRequest_ScriptSpec) String() string {
 func (*SpawnRequest_ScriptSpec) ProtoMessage() {}
 
 func (x *SpawnRequest_ScriptSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[261]
+	mi := &file_rafiki_v1_control_proto_msgTypes[278]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17830,7 +18834,7 @@ type SpawnRequest_ForkFrom struct {
 
 func (x *SpawnRequest_ForkFrom) Reset() {
 	*x = SpawnRequest_ForkFrom{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[263]
+	mi := &file_rafiki_v1_control_proto_msgTypes[280]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17842,7 +18846,7 @@ func (x *SpawnRequest_ForkFrom) String() string {
 func (*SpawnRequest_ForkFrom) ProtoMessage() {}
 
 func (x *SpawnRequest_ForkFrom) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[263]
+	mi := &file_rafiki_v1_control_proto_msgTypes[280]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17884,7 +18888,7 @@ type StatusResponse_ChildCounts struct {
 
 func (x *StatusResponse_ChildCounts) Reset() {
 	*x = StatusResponse_ChildCounts{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[274]
+	mi := &file_rafiki_v1_control_proto_msgTypes[291]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17896,7 +18900,7 @@ func (x *StatusResponse_ChildCounts) String() string {
 func (*StatusResponse_ChildCounts) ProtoMessage() {}
 
 func (x *StatusResponse_ChildCounts) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[274]
+	mi := &file_rafiki_v1_control_proto_msgTypes[291]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17909,7 +18913,7 @@ func (x *StatusResponse_ChildCounts) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusResponse_ChildCounts.ProtoReflect.Descriptor instead.
 func (*StatusResponse_ChildCounts) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{185, 0}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{202, 0}
 }
 
 func (x *StatusResponse_ChildCounts) GetLive() int32 {
@@ -17944,7 +18948,7 @@ type SearchRequest_SearchSessionFilter struct {
 
 func (x *SearchRequest_SearchSessionFilter) Reset() {
 	*x = SearchRequest_SearchSessionFilter{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[275]
+	mi := &file_rafiki_v1_control_proto_msgTypes[292]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -17956,7 +18960,7 @@ func (x *SearchRequest_SearchSessionFilter) String() string {
 func (*SearchRequest_SearchSessionFilter) ProtoMessage() {}
 
 func (x *SearchRequest_SearchSessionFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[275]
+	mi := &file_rafiki_v1_control_proto_msgTypes[292]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -17969,7 +18973,7 @@ func (x *SearchRequest_SearchSessionFilter) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use SearchRequest_SearchSessionFilter.ProtoReflect.Descriptor instead.
 func (*SearchRequest_SearchSessionFilter) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{186, 0}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{203, 0}
 }
 
 func (x *SearchRequest_SearchSessionFilter) GetCwdContains() string {
@@ -18027,7 +19031,7 @@ type SearchResponse_SearchHit struct {
 
 func (x *SearchResponse_SearchHit) Reset() {
 	*x = SearchResponse_SearchHit{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[277]
+	mi := &file_rafiki_v1_control_proto_msgTypes[294]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -18039,7 +19043,7 @@ func (x *SearchResponse_SearchHit) String() string {
 func (*SearchResponse_SearchHit) ProtoMessage() {}
 
 func (x *SearchResponse_SearchHit) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[277]
+	mi := &file_rafiki_v1_control_proto_msgTypes[294]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -18052,7 +19056,7 @@ func (x *SearchResponse_SearchHit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchResponse_SearchHit.ProtoReflect.Descriptor instead.
 func (*SearchResponse_SearchHit) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{187, 0}
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{204, 0}
 }
 
 func (x *SearchResponse_SearchHit) GetChildId() string {
@@ -19002,7 +20006,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x06preset\x18\x01 \x01(\v2\x14.rafiki.v1.PresetRowR\x06preset\")\n" +
 	"\x13DeletePresetRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\"\x16\n" +
-	"\x14DeletePresetResponse\"\x97\x03\n" +
+	"\x14DeletePresetResponse\"\xcc\x04\n" +
 	"\tRecallHit\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
 	"\x06source\x18\x02 \x01(\tR\x06source\x12\x18\n" +
@@ -19019,7 +20023,13 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x04path\x18\v \x01(\tR\x04path\x12\x12\n" +
 	"\x04name\x18\f \x01(\tR\x04name\x12\x14\n" +
 	"\x05title\x18\r \x01(\tR\x05title\x12\x14\n" +
-	"\x05score\x18\x0e \x01(\x01R\x05scoreJ\x04\b\x04\x10\x05\"\x87\x02\n" +
+	"\x05score\x18\x0e \x01(\x01R\x05score\x129\n" +
+	"\n" +
+	"updated_at\x18\x10 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12;\n" +
+	"\vverified_at\x18\x11 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"verifiedAt\x12;\n" +
+	"\vvalid_until\x18\x12 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"validUntilJ\x04\b\x04\x10\x05\"\x90\x03\n" +
 	"\rRecallRequest\x12\x14\n" +
 	"\x05query\x18\x01 \x01(\tR\x05query\x12\x18\n" +
 	"\asources\x18\x02 \x03(\tR\asources\x12\x14\n" +
@@ -19027,7 +20037,11 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x04repo\x18\x04 \x01(\tR\x04repo\x120\n" +
 	"\x05since\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\x05since\x120\n" +
 	"\x05until\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\x05until\x12\x14\n" +
-	"\x05limit\x18\a \x01(\x05R\x05limitJ\x04\b\x05\x10\x06J\x04\b\x06\x10\aR\n" +
+	"\x05limit\x18\a \x01(\x05R\x05limit\x12\x1b\n" +
+	"\tmeta_json\x18\n" +
+	" \x01(\tR\bmetaJson\x12A\n" +
+	"\x0everified_since\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\rverifiedSince\x12'\n" +
+	"\x0fexclude_expired\x18\f \x01(\bR\x0eexcludeExpiredJ\x04\b\x05\x10\x06J\x04\b\x06\x10\aR\n" +
 	"since_unixR\n" +
 	"until_unix\":\n" +
 	"\x0eRecallResponse\x12(\n" +
@@ -19038,7 +20052,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x05after\x18\x03 \x01(\x05R\x05after\x12\x1b\n" +
 	"\tmax_chars\x18\x04 \x01(\x05R\bmaxChars\"+\n" +
 	"\x15RecallContextResponse\x12\x12\n" +
-	"\x04text\x18\x01 \x01(\tR\x04text\"\xf6\x01\n" +
+	"\x04text\x18\x01 \x01(\tR\x04text\"\xbf\x04\n" +
 	"\tMemoryRow\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x12\n" +
@@ -19048,28 +20062,97 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
-	"updated_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAtJ\x04\b\x06\x10\aJ\x04\b\a\x10\b\":\n" +
+	"updated_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12\x18\n" +
+	"\aversion\x18\n" +
+	" \x01(\x03R\aversion\x12;\n" +
+	"\vverified_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"verifiedAt\x12;\n" +
+	"\vvalid_until\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"validUntil\x123\n" +
+	"\aread_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\x06readAt\x12-\n" +
+	"\x13updated_by_child_id\x18\x0e \x01(\tR\x10updatedByChildId\x12;\n" +
+	"\x1aupdated_by_conversation_id\x18\x0f \x01(\tR\x17updatedByConversationId\x12\x12\n" +
+	"\x04size\x18\x10 \x01(\x05R\x04sizeJ\x04\b\x06\x10\aJ\x04\b\a\x10\b\":\n" +
 	"\x10GetMemoryRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\"A\n" +
 	"\x11GetMemoryResponse\x12,\n" +
-	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"=\n" +
+	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"Z\n" +
 	"\x11MemoryTreeRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x14\n" +
-	"\x05depth\x18\x02 \x01(\x05R\x05depth\"F\n" +
+	"\x05depth\x18\x02 \x01(\x05R\x05depth\x12\x1b\n" +
+	"\tomit_body\x18\x03 \x01(\bR\bomitBody\"F\n" +
 	"\x12MemoryTreeResponse\x120\n" +
-	"\bmemories\x18\x01 \x03(\v2\x14.rafiki.v1.MemoryRowR\bmemories\"k\n" +
+	"\bmemories\x18\x01 \x03(\v2\x14.rafiki.v1.MemoryRowR\bmemories\"\xe7\x01\n" +
 	"\x10PutMemoryRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
 	"\x04body\x18\x03 \x01(\tR\x04body\x12\x1b\n" +
-	"\tmeta_json\x18\x04 \x01(\tR\bmetaJson\"A\n" +
+	"\tmeta_json\x18\x04 \x01(\tR\bmetaJson\x12*\n" +
+	"\x0eexpect_version\x18\x05 \x01(\x03H\x00R\rexpectVersion\x88\x01\x01\x12;\n" +
+	"\vvalid_until\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"validUntilB\x11\n" +
+	"\x0f_expect_version\"A\n" +
 	"\x11PutMemoryResponse\x12,\n" +
 	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"=\n" +
 	"\x13DeleteMemoryRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\"\x16\n" +
-	"\x14DeleteMemoryResponse\"}\n" +
+	"\x14DeleteMemoryResponse\"y\n" +
+	"\x11EditMemoryRequest\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
+	"\n" +
+	"old_string\x18\x03 \x01(\tR\toldString\x12\x1d\n" +
+	"\n" +
+	"new_string\x18\x04 \x01(\tR\tnewString\"B\n" +
+	"\x12EditMemoryResponse\x12,\n" +
+	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"Q\n" +
+	"\x13AppendMemoryRequest\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
+	"\x04text\x18\x03 \x01(\tR\x04text\"D\n" +
+	"\x14AppendMemoryResponse\x12,\n" +
+	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"=\n" +
+	"\x13VerifyMemoryRequest\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"D\n" +
+	"\x14VerifyMemoryResponse\x12,\n" +
+	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"B\n" +
+	"\x12MemoryPathsRequest\x12\x16\n" +
+	"\x06prefix\x18\x01 \x01(\tR\x06prefix\x12\x14\n" +
+	"\x05depth\x18\x02 \x01(\x05R\x05depth\"B\n" +
+	"\x13MemoryPathsResponse\x12+\n" +
+	"\x05paths\x18\x01 \x03(\v2\x15.rafiki.v1.MemoryPathR\x05paths\"\x7f\n" +
+	"\x11MoveMemoryRequest\x12\x1b\n" +
+	"\tfrom_path\x18\x01 \x01(\tR\bfromPath\x12\x1b\n" +
+	"\tfrom_name\x18\x02 \x01(\tR\bfromName\x12\x17\n" +
+	"\ato_path\x18\x03 \x01(\tR\x06toPath\x12\x17\n" +
+	"\ato_name\x18\x04 \x01(\tR\x06toName\"B\n" +
+	"\x12MoveMemoryResponse\x12,\n" +
+	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"\x7f\n" +
+	"\x11CopyMemoryRequest\x12\x1b\n" +
+	"\tfrom_path\x18\x01 \x01(\tR\bfromPath\x12\x1b\n" +
+	"\tfrom_name\x18\x02 \x01(\tR\bfromName\x12\x17\n" +
+	"\ato_path\x18\x03 \x01(\tR\x06toPath\x12\x17\n" +
+	"\ato_name\x18\x04 \x01(\tR\x06toName\"B\n" +
+	"\x12CopyMemoryResponse\x12,\n" +
+	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"-\n" +
+	"\x17DeleteMemoryTreeRequest\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\"4\n" +
+	"\x18DeleteMemoryTreeResponse\x12\x18\n" +
+	"\adeleted\x18\x01 \x01(\x05R\adeleted\")\n" +
+	"\x15DeleteMemoriesRequest\x12\x10\n" +
+	"\x03ids\x18\x01 \x03(\tR\x03ids\"2\n" +
+	"\x16DeleteMemoriesResponse\x12\x18\n" +
+	"\adeleted\x18\x01 \x01(\x05R\adeleted\"\x8d\x01\n" +
+	"\n" +
+	"MemoryPath\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1a\n" +
+	"\bmemories\x18\x02 \x01(\x05R\bmemories\x12\x14\n" +
+	"\x05tasks\x18\x03 \x01(\x05R\x05tasks\x129\n" +
+	"\n" +
+	"updated_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"}\n" +
 	"\x15RecallBackfillRequest\x120\n" +
 	"\x05since\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x05since\x12 \n" +
 	"\fmax_cost_usd\x18\x02 \x01(\x01R\n" +
@@ -19578,7 +20661,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x15TAG_SCOPE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11TAG_SCOPE_LINEAGE\x10\x01\x12\x12\n" +
 	"\x0eTAG_SCOPE_TREE\x10\x02\x12\x13\n" +
-	"\x0fTAG_SCOPE_OWNER\x10\x032\xda?\n" +
+	"\x0fTAG_SCOPE_OWNER\x10\x032\xdfD\n" +
 	"\aControl\x12I\n" +
 	"\n" +
 	"GetHistory\x12\x1c.rafiki.v1.GetHistoryRequest\x1a\x1d.rafiki.v1.GetHistoryResponse\x12B\n" +
@@ -19624,7 +20707,18 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\n" +
 	"MemoryTree\x12\x1c.rafiki.v1.MemoryTreeRequest\x1a\x1d.rafiki.v1.MemoryTreeResponse\x12F\n" +
 	"\tPutMemory\x12\x1b.rafiki.v1.PutMemoryRequest\x1a\x1c.rafiki.v1.PutMemoryResponse\x12O\n" +
-	"\fDeleteMemory\x12\x1e.rafiki.v1.DeleteMemoryRequest\x1a\x1f.rafiki.v1.DeleteMemoryResponse\x12U\n" +
+	"\fDeleteMemory\x12\x1e.rafiki.v1.DeleteMemoryRequest\x1a\x1f.rafiki.v1.DeleteMemoryResponse\x12I\n" +
+	"\n" +
+	"EditMemory\x12\x1c.rafiki.v1.EditMemoryRequest\x1a\x1d.rafiki.v1.EditMemoryResponse\x12O\n" +
+	"\fAppendMemory\x12\x1e.rafiki.v1.AppendMemoryRequest\x1a\x1f.rafiki.v1.AppendMemoryResponse\x12O\n" +
+	"\fVerifyMemory\x12\x1e.rafiki.v1.VerifyMemoryRequest\x1a\x1f.rafiki.v1.VerifyMemoryResponse\x12L\n" +
+	"\vMemoryPaths\x12\x1d.rafiki.v1.MemoryPathsRequest\x1a\x1e.rafiki.v1.MemoryPathsResponse\x12I\n" +
+	"\n" +
+	"MoveMemory\x12\x1c.rafiki.v1.MoveMemoryRequest\x1a\x1d.rafiki.v1.MoveMemoryResponse\x12I\n" +
+	"\n" +
+	"CopyMemory\x12\x1c.rafiki.v1.CopyMemoryRequest\x1a\x1d.rafiki.v1.CopyMemoryResponse\x12[\n" +
+	"\x10DeleteMemoryTree\x12\".rafiki.v1.DeleteMemoryTreeRequest\x1a#.rafiki.v1.DeleteMemoryTreeResponse\x12U\n" +
+	"\x0eDeleteMemories\x12 .rafiki.v1.DeleteMemoriesRequest\x1a!.rafiki.v1.DeleteMemoriesResponse\x12U\n" +
 	"\x0eRecallBackfill\x12 .rafiki.v1.RecallBackfillRequest\x1a!.rafiki.v1.RecallBackfillResponse\x12O\n" +
 	"\fRecallStatus\x12\x1e.rafiki.v1.RecallStatusRequest\x1a\x1f.rafiki.v1.RecallStatusResponse\x12a\n" +
 	"\x12ConversationSearch\x12$.rafiki.v1.ConversationSearchRequest\x1a%.rafiki.v1.ConversationSearchResponse\x12^\n" +
@@ -19714,7 +20808,7 @@ func file_rafiki_v1_control_proto_rawDescGZIP() []byte {
 }
 
 var file_rafiki_v1_control_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
-var file_rafiki_v1_control_proto_msgTypes = make([]protoimpl.MessageInfo, 281)
+var file_rafiki_v1_control_proto_msgTypes = make([]protoimpl.MessageInfo, 298)
 var file_rafiki_v1_control_proto_goTypes = []any{
 	(EventTier)(0),                            // 0: rafiki.v1.EventTier
 	(SendMode)(0),                             // 1: rafiki.v1.SendMode
@@ -19879,234 +20973,251 @@ var file_rafiki_v1_control_proto_goTypes = []any{
 	(*PutMemoryResponse)(nil),                 // 160: rafiki.v1.PutMemoryResponse
 	(*DeleteMemoryRequest)(nil),               // 161: rafiki.v1.DeleteMemoryRequest
 	(*DeleteMemoryResponse)(nil),              // 162: rafiki.v1.DeleteMemoryResponse
-	(*RecallBackfillRequest)(nil),             // 163: rafiki.v1.RecallBackfillRequest
-	(*RecallBackfillResponse)(nil),            // 164: rafiki.v1.RecallBackfillResponse
-	(*RecallStatusRequest)(nil),               // 165: rafiki.v1.RecallStatusRequest
-	(*RecallStatusResponse)(nil),              // 166: rafiki.v1.RecallStatusResponse
-	(*ProviderBan)(nil),                       // 167: rafiki.v1.ProviderBan
-	(*ListProviderBansRequest)(nil),           // 168: rafiki.v1.ListProviderBansRequest
-	(*ListProviderBansResponse)(nil),          // 169: rafiki.v1.ListProviderBansResponse
-	(*BanProviderRequest)(nil),                // 170: rafiki.v1.BanProviderRequest
-	(*BanProviderResponse)(nil),               // 171: rafiki.v1.BanProviderResponse
-	(*UnbanProviderRequest)(nil),              // 172: rafiki.v1.UnbanProviderRequest
-	(*UnbanProviderResponse)(nil),             // 173: rafiki.v1.UnbanProviderResponse
-	(*RouteRow)(nil),                          // 174: rafiki.v1.RouteRow
-	(*ListRoutesRequest)(nil),                 // 175: rafiki.v1.ListRoutesRequest
-	(*ListRoutesResponse)(nil),                // 176: rafiki.v1.ListRoutesResponse
-	(*SetRouteRequest)(nil),                   // 177: rafiki.v1.SetRouteRequest
-	(*SetRouteResponse)(nil),                  // 178: rafiki.v1.SetRouteResponse
-	(*DeleteRouteRequest)(nil),                // 179: rafiki.v1.DeleteRouteRequest
-	(*DeleteRouteResponse)(nil),               // 180: rafiki.v1.DeleteRouteResponse
-	(*ModelAliasRow)(nil),                     // 181: rafiki.v1.ModelAliasRow
-	(*ListModelAliasesRequest)(nil),           // 182: rafiki.v1.ListModelAliasesRequest
-	(*ListModelAliasesResponse)(nil),          // 183: rafiki.v1.ListModelAliasesResponse
-	(*PutModelAliasRequest)(nil),              // 184: rafiki.v1.PutModelAliasRequest
-	(*PutModelAliasResponse)(nil),             // 185: rafiki.v1.PutModelAliasResponse
-	(*DeleteModelAliasRequest)(nil),           // 186: rafiki.v1.DeleteModelAliasRequest
-	(*DeleteModelAliasResponse)(nil),          // 187: rafiki.v1.DeleteModelAliasResponse
-	(*ResumeRequest)(nil),                     // 188: rafiki.v1.ResumeRequest
-	(*ResumeResponse)(nil),                    // 189: rafiki.v1.ResumeResponse
-	(*CloseAllExitedRequest)(nil),             // 190: rafiki.v1.CloseAllExitedRequest
-	(*CloseAllExitedResponse)(nil),            // 191: rafiki.v1.CloseAllExitedResponse
-	(*SetLabelsRequest)(nil),                  // 192: rafiki.v1.SetLabelsRequest
-	(*SetLabelsResponse)(nil),                 // 193: rafiki.v1.SetLabelsResponse
-	(*StatusRequest)(nil),                     // 194: rafiki.v1.StatusRequest
-	(*StatusResponse)(nil),                    // 195: rafiki.v1.StatusResponse
-	(*SearchRequest)(nil),                     // 196: rafiki.v1.SearchRequest
-	(*SearchResponse)(nil),                    // 197: rafiki.v1.SearchResponse
-	(*ShutdownDaemonRequest)(nil),             // 198: rafiki.v1.ShutdownDaemonRequest
-	(*ShutdownDaemonResponse)(nil),            // 199: rafiki.v1.ShutdownDaemonResponse
-	(*ModelInfoRequest)(nil),                  // 200: rafiki.v1.ModelInfoRequest
-	(*ModelInfoResponse)(nil),                 // 201: rafiki.v1.ModelInfoResponse
-	(*ModelRoutesRequest)(nil),                // 202: rafiki.v1.ModelRoutesRequest
-	(*RouteEndpoint)(nil),                     // 203: rafiki.v1.RouteEndpoint
-	(*ModelRoutesResponse)(nil),               // 204: rafiki.v1.ModelRoutesResponse
-	(*ConversationStatsRequest)(nil),          // 205: rafiki.v1.ConversationStatsRequest
-	(*ConversationStatsResponse)(nil),         // 206: rafiki.v1.ConversationStatsResponse
-	(*EnrollExecutorRequest)(nil),             // 207: rafiki.v1.EnrollExecutorRequest
-	(*EnrollExecutorResponse)(nil),            // 208: rafiki.v1.EnrollExecutorResponse
-	(*CreateExecutorRequest)(nil),             // 209: rafiki.v1.CreateExecutorRequest
-	(*CreateExecutorResponse)(nil),            // 210: rafiki.v1.CreateExecutorResponse
-	(*LabelExecutorRequest)(nil),              // 211: rafiki.v1.LabelExecutorRequest
-	(*LabelExecutorResponse)(nil),             // 212: rafiki.v1.LabelExecutorResponse
-	(*DisableExecutorRequest)(nil),            // 213: rafiki.v1.DisableExecutorRequest
-	(*DisableExecutorResponse)(nil),           // 214: rafiki.v1.DisableExecutorResponse
-	(*EnableExecutorRequest)(nil),             // 215: rafiki.v1.EnableExecutorRequest
-	(*EnableExecutorResponse)(nil),            // 216: rafiki.v1.EnableExecutorResponse
-	(*DeleteExecutorRequest)(nil),             // 217: rafiki.v1.DeleteExecutorRequest
-	(*DeleteExecutorResponse)(nil),            // 218: rafiki.v1.DeleteExecutorResponse
-	(*ExecutorSessionRequest)(nil),            // 219: rafiki.v1.ExecutorSessionRequest
-	(*ExecutorSessionEvent)(nil),              // 220: rafiki.v1.ExecutorSessionEvent
-	(*ExecutorSessionReady)(nil),              // 221: rafiki.v1.ExecutorSessionReady
-	(*CreateUserRequest)(nil),                 // 222: rafiki.v1.CreateUserRequest
-	(*CreateUserResponse)(nil),                // 223: rafiki.v1.CreateUserResponse
-	(*ListUsersRequest)(nil),                  // 224: rafiki.v1.ListUsersRequest
-	(*ListUsersResponse)(nil),                 // 225: rafiki.v1.ListUsersResponse
-	(*UserRow)(nil),                           // 226: rafiki.v1.UserRow
-	(*RemoveUserRequest)(nil),                 // 227: rafiki.v1.RemoveUserRequest
-	(*RemoveUserResponse)(nil),                // 228: rafiki.v1.RemoveUserResponse
-	(*UpdateUserRequest)(nil),                 // 229: rafiki.v1.UpdateUserRequest
-	(*UpdateUserResponse)(nil),                // 230: rafiki.v1.UpdateUserResponse
-	(*TokenRow)(nil),                          // 231: rafiki.v1.TokenRow
-	(*MintTokenRequest)(nil),                  // 232: rafiki.v1.MintTokenRequest
-	(*MintTokenResponse)(nil),                 // 233: rafiki.v1.MintTokenResponse
-	(*ListTokensRequest)(nil),                 // 234: rafiki.v1.ListTokensRequest
-	(*ListTokensResponse)(nil),                // 235: rafiki.v1.ListTokensResponse
-	(*RevokeTokenRequest)(nil),                // 236: rafiki.v1.RevokeTokenRequest
-	(*RevokeTokenResponse)(nil),               // 237: rafiki.v1.RevokeTokenResponse
-	(*BeginProviderLoginRequest)(nil),         // 238: rafiki.v1.BeginProviderLoginRequest
-	(*BeginProviderLoginResponse)(nil),        // 239: rafiki.v1.BeginProviderLoginResponse
-	(*CompleteProviderLoginRequest)(nil),      // 240: rafiki.v1.CompleteProviderLoginRequest
-	(*CompleteProviderLoginResponse)(nil),     // 241: rafiki.v1.CompleteProviderLoginResponse
-	(*DeleteProviderCredentialRequest)(nil),   // 242: rafiki.v1.DeleteProviderCredentialRequest
-	(*DeleteProviderCredentialResponse)(nil),  // 243: rafiki.v1.DeleteProviderCredentialResponse
-	(*BeginMcpLoginRequest)(nil),              // 244: rafiki.v1.BeginMcpLoginRequest
-	(*BeginMcpLoginResponse)(nil),             // 245: rafiki.v1.BeginMcpLoginResponse
-	(*CompleteMcpLoginRequest)(nil),           // 246: rafiki.v1.CompleteMcpLoginRequest
-	(*CompleteMcpLoginResponse)(nil),          // 247: rafiki.v1.CompleteMcpLoginResponse
-	(*DeleteMcpCredentialRequest)(nil),        // 248: rafiki.v1.DeleteMcpCredentialRequest
-	(*DeleteMcpCredentialResponse)(nil),       // 249: rafiki.v1.DeleteMcpCredentialResponse
-	(*BeginLoginRequest)(nil),                 // 250: rafiki.v1.BeginLoginRequest
-	(*BeginLoginResponse)(nil),                // 251: rafiki.v1.BeginLoginResponse
-	(*CompleteLoginRequest)(nil),              // 252: rafiki.v1.CompleteLoginRequest
-	(*CompleteLoginResponse)(nil),             // 253: rafiki.v1.CompleteLoginResponse
-	(*GetStreamsRequest)(nil),                 // 254: rafiki.v1.GetStreamsRequest
-	(*GetStreamsResponse)(nil),                // 255: rafiki.v1.GetStreamsResponse
-	(*SendFrameRequest)(nil),                  // 256: rafiki.v1.SendFrameRequest
-	(*SendFrameResponse)(nil),                 // 257: rafiki.v1.SendFrameResponse
-	(*TagRow)(nil),                            // 258: rafiki.v1.TagRow
-	(*TagRequest)(nil),                        // 259: rafiki.v1.TagRequest
-	(*TagResponse)(nil),                       // 260: rafiki.v1.TagResponse
-	(*UntagRequest)(nil),                      // 261: rafiki.v1.UntagRequest
-	(*UntagResponse)(nil),                     // 262: rafiki.v1.UntagResponse
-	(*ListTagsRequest)(nil),                   // 263: rafiki.v1.ListTagsRequest
-	(*ListTagsResponse)(nil),                  // 264: rafiki.v1.ListTagsResponse
-	nil,                                       // 265: rafiki.v1.EventCursor.OrdinalsEntry
-	(*ScriptMessage_Text)(nil),                // 266: rafiki.v1.ScriptMessage.Text
-	(*ScriptMessage_Stop)(nil),                // 267: rafiki.v1.ScriptMessage.Stop
-	nil,                                       // 268: rafiki.v1.ChildSummary.LabelsEntry
-	nil,                                       // 269: rafiki.v1.ListChildrenRequest.LabelsEntry
-	nil,                                       // 270: rafiki.v1.SpawnRequest.LabelsEntry
-	(*SpawnRequest_ScriptSpec)(nil),           // 271: rafiki.v1.SpawnRequest.ScriptSpec
-	nil,                                       // 272: rafiki.v1.SpawnRequest.EnvEntry
-	(*SpawnRequest_ForkFrom)(nil),             // 273: rafiki.v1.SpawnRequest.ForkFrom
-	nil,                                       // 274: rafiki.v1.NotifyRequest.FieldsEntry
-	nil,                                       // 275: rafiki.v1.ListConversationsRequest.LabelsEntry
-	nil,                                       // 276: rafiki.v1.ExecutorRow.LabelsEntry
-	nil,                                       // 277: rafiki.v1.InstallExecutorRequest.LabelsEntry
-	nil,                                       // 278: rafiki.v1.SandboxSpec.EnvEntry
-	nil,                                       // 279: rafiki.v1.SandboxSpec.LabelsEntry
-	nil,                                       // 280: rafiki.v1.SandboxInfo.LabelsEntry
-	nil,                                       // 281: rafiki.v1.PresetRow.LabelsEntry
-	nil,                                       // 282: rafiki.v1.SetLabelsRequest.SetEntry
-	nil,                                       // 283: rafiki.v1.SetLabelsResponse.LabelsEntry
-	(*StatusResponse_ChildCounts)(nil),        // 284: rafiki.v1.StatusResponse.ChildCounts
-	(*SearchRequest_SearchSessionFilter)(nil), // 285: rafiki.v1.SearchRequest.SearchSessionFilter
-	nil,                              // 286: rafiki.v1.SearchRequest.SearchSessionFilter.LabelsEntry
-	(*SearchResponse_SearchHit)(nil), // 287: rafiki.v1.SearchResponse.SearchHit
-	nil,                              // 288: rafiki.v1.EnrollExecutorRequest.LabelsEntry
-	nil,                              // 289: rafiki.v1.CreateExecutorRequest.LabelsEntry
-	nil,                              // 290: rafiki.v1.LabelExecutorRequest.SetEntry
-	(*timestamppb.Timestamp)(nil),    // 291: google.protobuf.Timestamp
-	(*Event)(nil),                    // 292: rafiki.v1.Event
-	(*durationpb.Duration)(nil),      // 293: google.protobuf.Duration
-	(*ContentBlock)(nil),             // 294: rafiki.v1.ContentBlock
-	(*darajapb.ChildSpec)(nil),       // 295: rafiki.daraja.v1.ChildSpec
-	(*ImageBlock)(nil),               // 296: rafiki.v1.ImageBlock
+	(*EditMemoryRequest)(nil),                 // 163: rafiki.v1.EditMemoryRequest
+	(*EditMemoryResponse)(nil),                // 164: rafiki.v1.EditMemoryResponse
+	(*AppendMemoryRequest)(nil),               // 165: rafiki.v1.AppendMemoryRequest
+	(*AppendMemoryResponse)(nil),              // 166: rafiki.v1.AppendMemoryResponse
+	(*VerifyMemoryRequest)(nil),               // 167: rafiki.v1.VerifyMemoryRequest
+	(*VerifyMemoryResponse)(nil),              // 168: rafiki.v1.VerifyMemoryResponse
+	(*MemoryPathsRequest)(nil),                // 169: rafiki.v1.MemoryPathsRequest
+	(*MemoryPathsResponse)(nil),               // 170: rafiki.v1.MemoryPathsResponse
+	(*MoveMemoryRequest)(nil),                 // 171: rafiki.v1.MoveMemoryRequest
+	(*MoveMemoryResponse)(nil),                // 172: rafiki.v1.MoveMemoryResponse
+	(*CopyMemoryRequest)(nil),                 // 173: rafiki.v1.CopyMemoryRequest
+	(*CopyMemoryResponse)(nil),                // 174: rafiki.v1.CopyMemoryResponse
+	(*DeleteMemoryTreeRequest)(nil),           // 175: rafiki.v1.DeleteMemoryTreeRequest
+	(*DeleteMemoryTreeResponse)(nil),          // 176: rafiki.v1.DeleteMemoryTreeResponse
+	(*DeleteMemoriesRequest)(nil),             // 177: rafiki.v1.DeleteMemoriesRequest
+	(*DeleteMemoriesResponse)(nil),            // 178: rafiki.v1.DeleteMemoriesResponse
+	(*MemoryPath)(nil),                        // 179: rafiki.v1.MemoryPath
+	(*RecallBackfillRequest)(nil),             // 180: rafiki.v1.RecallBackfillRequest
+	(*RecallBackfillResponse)(nil),            // 181: rafiki.v1.RecallBackfillResponse
+	(*RecallStatusRequest)(nil),               // 182: rafiki.v1.RecallStatusRequest
+	(*RecallStatusResponse)(nil),              // 183: rafiki.v1.RecallStatusResponse
+	(*ProviderBan)(nil),                       // 184: rafiki.v1.ProviderBan
+	(*ListProviderBansRequest)(nil),           // 185: rafiki.v1.ListProviderBansRequest
+	(*ListProviderBansResponse)(nil),          // 186: rafiki.v1.ListProviderBansResponse
+	(*BanProviderRequest)(nil),                // 187: rafiki.v1.BanProviderRequest
+	(*BanProviderResponse)(nil),               // 188: rafiki.v1.BanProviderResponse
+	(*UnbanProviderRequest)(nil),              // 189: rafiki.v1.UnbanProviderRequest
+	(*UnbanProviderResponse)(nil),             // 190: rafiki.v1.UnbanProviderResponse
+	(*RouteRow)(nil),                          // 191: rafiki.v1.RouteRow
+	(*ListRoutesRequest)(nil),                 // 192: rafiki.v1.ListRoutesRequest
+	(*ListRoutesResponse)(nil),                // 193: rafiki.v1.ListRoutesResponse
+	(*SetRouteRequest)(nil),                   // 194: rafiki.v1.SetRouteRequest
+	(*SetRouteResponse)(nil),                  // 195: rafiki.v1.SetRouteResponse
+	(*DeleteRouteRequest)(nil),                // 196: rafiki.v1.DeleteRouteRequest
+	(*DeleteRouteResponse)(nil),               // 197: rafiki.v1.DeleteRouteResponse
+	(*ModelAliasRow)(nil),                     // 198: rafiki.v1.ModelAliasRow
+	(*ListModelAliasesRequest)(nil),           // 199: rafiki.v1.ListModelAliasesRequest
+	(*ListModelAliasesResponse)(nil),          // 200: rafiki.v1.ListModelAliasesResponse
+	(*PutModelAliasRequest)(nil),              // 201: rafiki.v1.PutModelAliasRequest
+	(*PutModelAliasResponse)(nil),             // 202: rafiki.v1.PutModelAliasResponse
+	(*DeleteModelAliasRequest)(nil),           // 203: rafiki.v1.DeleteModelAliasRequest
+	(*DeleteModelAliasResponse)(nil),          // 204: rafiki.v1.DeleteModelAliasResponse
+	(*ResumeRequest)(nil),                     // 205: rafiki.v1.ResumeRequest
+	(*ResumeResponse)(nil),                    // 206: rafiki.v1.ResumeResponse
+	(*CloseAllExitedRequest)(nil),             // 207: rafiki.v1.CloseAllExitedRequest
+	(*CloseAllExitedResponse)(nil),            // 208: rafiki.v1.CloseAllExitedResponse
+	(*SetLabelsRequest)(nil),                  // 209: rafiki.v1.SetLabelsRequest
+	(*SetLabelsResponse)(nil),                 // 210: rafiki.v1.SetLabelsResponse
+	(*StatusRequest)(nil),                     // 211: rafiki.v1.StatusRequest
+	(*StatusResponse)(nil),                    // 212: rafiki.v1.StatusResponse
+	(*SearchRequest)(nil),                     // 213: rafiki.v1.SearchRequest
+	(*SearchResponse)(nil),                    // 214: rafiki.v1.SearchResponse
+	(*ShutdownDaemonRequest)(nil),             // 215: rafiki.v1.ShutdownDaemonRequest
+	(*ShutdownDaemonResponse)(nil),            // 216: rafiki.v1.ShutdownDaemonResponse
+	(*ModelInfoRequest)(nil),                  // 217: rafiki.v1.ModelInfoRequest
+	(*ModelInfoResponse)(nil),                 // 218: rafiki.v1.ModelInfoResponse
+	(*ModelRoutesRequest)(nil),                // 219: rafiki.v1.ModelRoutesRequest
+	(*RouteEndpoint)(nil),                     // 220: rafiki.v1.RouteEndpoint
+	(*ModelRoutesResponse)(nil),               // 221: rafiki.v1.ModelRoutesResponse
+	(*ConversationStatsRequest)(nil),          // 222: rafiki.v1.ConversationStatsRequest
+	(*ConversationStatsResponse)(nil),         // 223: rafiki.v1.ConversationStatsResponse
+	(*EnrollExecutorRequest)(nil),             // 224: rafiki.v1.EnrollExecutorRequest
+	(*EnrollExecutorResponse)(nil),            // 225: rafiki.v1.EnrollExecutorResponse
+	(*CreateExecutorRequest)(nil),             // 226: rafiki.v1.CreateExecutorRequest
+	(*CreateExecutorResponse)(nil),            // 227: rafiki.v1.CreateExecutorResponse
+	(*LabelExecutorRequest)(nil),              // 228: rafiki.v1.LabelExecutorRequest
+	(*LabelExecutorResponse)(nil),             // 229: rafiki.v1.LabelExecutorResponse
+	(*DisableExecutorRequest)(nil),            // 230: rafiki.v1.DisableExecutorRequest
+	(*DisableExecutorResponse)(nil),           // 231: rafiki.v1.DisableExecutorResponse
+	(*EnableExecutorRequest)(nil),             // 232: rafiki.v1.EnableExecutorRequest
+	(*EnableExecutorResponse)(nil),            // 233: rafiki.v1.EnableExecutorResponse
+	(*DeleteExecutorRequest)(nil),             // 234: rafiki.v1.DeleteExecutorRequest
+	(*DeleteExecutorResponse)(nil),            // 235: rafiki.v1.DeleteExecutorResponse
+	(*ExecutorSessionRequest)(nil),            // 236: rafiki.v1.ExecutorSessionRequest
+	(*ExecutorSessionEvent)(nil),              // 237: rafiki.v1.ExecutorSessionEvent
+	(*ExecutorSessionReady)(nil),              // 238: rafiki.v1.ExecutorSessionReady
+	(*CreateUserRequest)(nil),                 // 239: rafiki.v1.CreateUserRequest
+	(*CreateUserResponse)(nil),                // 240: rafiki.v1.CreateUserResponse
+	(*ListUsersRequest)(nil),                  // 241: rafiki.v1.ListUsersRequest
+	(*ListUsersResponse)(nil),                 // 242: rafiki.v1.ListUsersResponse
+	(*UserRow)(nil),                           // 243: rafiki.v1.UserRow
+	(*RemoveUserRequest)(nil),                 // 244: rafiki.v1.RemoveUserRequest
+	(*RemoveUserResponse)(nil),                // 245: rafiki.v1.RemoveUserResponse
+	(*UpdateUserRequest)(nil),                 // 246: rafiki.v1.UpdateUserRequest
+	(*UpdateUserResponse)(nil),                // 247: rafiki.v1.UpdateUserResponse
+	(*TokenRow)(nil),                          // 248: rafiki.v1.TokenRow
+	(*MintTokenRequest)(nil),                  // 249: rafiki.v1.MintTokenRequest
+	(*MintTokenResponse)(nil),                 // 250: rafiki.v1.MintTokenResponse
+	(*ListTokensRequest)(nil),                 // 251: rafiki.v1.ListTokensRequest
+	(*ListTokensResponse)(nil),                // 252: rafiki.v1.ListTokensResponse
+	(*RevokeTokenRequest)(nil),                // 253: rafiki.v1.RevokeTokenRequest
+	(*RevokeTokenResponse)(nil),               // 254: rafiki.v1.RevokeTokenResponse
+	(*BeginProviderLoginRequest)(nil),         // 255: rafiki.v1.BeginProviderLoginRequest
+	(*BeginProviderLoginResponse)(nil),        // 256: rafiki.v1.BeginProviderLoginResponse
+	(*CompleteProviderLoginRequest)(nil),      // 257: rafiki.v1.CompleteProviderLoginRequest
+	(*CompleteProviderLoginResponse)(nil),     // 258: rafiki.v1.CompleteProviderLoginResponse
+	(*DeleteProviderCredentialRequest)(nil),   // 259: rafiki.v1.DeleteProviderCredentialRequest
+	(*DeleteProviderCredentialResponse)(nil),  // 260: rafiki.v1.DeleteProviderCredentialResponse
+	(*BeginMcpLoginRequest)(nil),              // 261: rafiki.v1.BeginMcpLoginRequest
+	(*BeginMcpLoginResponse)(nil),             // 262: rafiki.v1.BeginMcpLoginResponse
+	(*CompleteMcpLoginRequest)(nil),           // 263: rafiki.v1.CompleteMcpLoginRequest
+	(*CompleteMcpLoginResponse)(nil),          // 264: rafiki.v1.CompleteMcpLoginResponse
+	(*DeleteMcpCredentialRequest)(nil),        // 265: rafiki.v1.DeleteMcpCredentialRequest
+	(*DeleteMcpCredentialResponse)(nil),       // 266: rafiki.v1.DeleteMcpCredentialResponse
+	(*BeginLoginRequest)(nil),                 // 267: rafiki.v1.BeginLoginRequest
+	(*BeginLoginResponse)(nil),                // 268: rafiki.v1.BeginLoginResponse
+	(*CompleteLoginRequest)(nil),              // 269: rafiki.v1.CompleteLoginRequest
+	(*CompleteLoginResponse)(nil),             // 270: rafiki.v1.CompleteLoginResponse
+	(*GetStreamsRequest)(nil),                 // 271: rafiki.v1.GetStreamsRequest
+	(*GetStreamsResponse)(nil),                // 272: rafiki.v1.GetStreamsResponse
+	(*SendFrameRequest)(nil),                  // 273: rafiki.v1.SendFrameRequest
+	(*SendFrameResponse)(nil),                 // 274: rafiki.v1.SendFrameResponse
+	(*TagRow)(nil),                            // 275: rafiki.v1.TagRow
+	(*TagRequest)(nil),                        // 276: rafiki.v1.TagRequest
+	(*TagResponse)(nil),                       // 277: rafiki.v1.TagResponse
+	(*UntagRequest)(nil),                      // 278: rafiki.v1.UntagRequest
+	(*UntagResponse)(nil),                     // 279: rafiki.v1.UntagResponse
+	(*ListTagsRequest)(nil),                   // 280: rafiki.v1.ListTagsRequest
+	(*ListTagsResponse)(nil),                  // 281: rafiki.v1.ListTagsResponse
+	nil,                                       // 282: rafiki.v1.EventCursor.OrdinalsEntry
+	(*ScriptMessage_Text)(nil),                // 283: rafiki.v1.ScriptMessage.Text
+	(*ScriptMessage_Stop)(nil),                // 284: rafiki.v1.ScriptMessage.Stop
+	nil,                                       // 285: rafiki.v1.ChildSummary.LabelsEntry
+	nil,                                       // 286: rafiki.v1.ListChildrenRequest.LabelsEntry
+	nil,                                       // 287: rafiki.v1.SpawnRequest.LabelsEntry
+	(*SpawnRequest_ScriptSpec)(nil),           // 288: rafiki.v1.SpawnRequest.ScriptSpec
+	nil,                                       // 289: rafiki.v1.SpawnRequest.EnvEntry
+	(*SpawnRequest_ForkFrom)(nil),             // 290: rafiki.v1.SpawnRequest.ForkFrom
+	nil,                                       // 291: rafiki.v1.NotifyRequest.FieldsEntry
+	nil,                                       // 292: rafiki.v1.ListConversationsRequest.LabelsEntry
+	nil,                                       // 293: rafiki.v1.ExecutorRow.LabelsEntry
+	nil,                                       // 294: rafiki.v1.InstallExecutorRequest.LabelsEntry
+	nil,                                       // 295: rafiki.v1.SandboxSpec.EnvEntry
+	nil,                                       // 296: rafiki.v1.SandboxSpec.LabelsEntry
+	nil,                                       // 297: rafiki.v1.SandboxInfo.LabelsEntry
+	nil,                                       // 298: rafiki.v1.PresetRow.LabelsEntry
+	nil,                                       // 299: rafiki.v1.SetLabelsRequest.SetEntry
+	nil,                                       // 300: rafiki.v1.SetLabelsResponse.LabelsEntry
+	(*StatusResponse_ChildCounts)(nil),        // 301: rafiki.v1.StatusResponse.ChildCounts
+	(*SearchRequest_SearchSessionFilter)(nil), // 302: rafiki.v1.SearchRequest.SearchSessionFilter
+	nil,                              // 303: rafiki.v1.SearchRequest.SearchSessionFilter.LabelsEntry
+	(*SearchResponse_SearchHit)(nil), // 304: rafiki.v1.SearchResponse.SearchHit
+	nil,                              // 305: rafiki.v1.EnrollExecutorRequest.LabelsEntry
+	nil,                              // 306: rafiki.v1.CreateExecutorRequest.LabelsEntry
+	nil,                              // 307: rafiki.v1.LabelExecutorRequest.SetEntry
+	(*timestamppb.Timestamp)(nil),    // 308: google.protobuf.Timestamp
+	(*Event)(nil),                    // 309: rafiki.v1.Event
+	(*durationpb.Duration)(nil),      // 310: google.protobuf.Duration
+	(*ContentBlock)(nil),             // 311: rafiki.v1.ContentBlock
+	(*darajapb.ChildSpec)(nil),       // 312: rafiki.daraja.v1.ChildSpec
+	(*ImageBlock)(nil),               // 313: rafiki.v1.ImageBlock
 }
 var file_rafiki_v1_control_proto_depIdxs = []int32{
-	291, // 0: rafiki.v1.GetHistoryRequest.before:type_name -> google.protobuf.Timestamp
-	292, // 1: rafiki.v1.GetHistoryResponse.events:type_name -> rafiki.v1.Event
-	265, // 2: rafiki.v1.EventCursor.ordinals:type_name -> rafiki.v1.EventCursor.OrdinalsEntry
-	291, // 3: rafiki.v1.EventCursor.floor:type_name -> google.protobuf.Timestamp
+	308, // 0: rafiki.v1.GetHistoryRequest.before:type_name -> google.protobuf.Timestamp
+	309, // 1: rafiki.v1.GetHistoryResponse.events:type_name -> rafiki.v1.Event
+	282, // 2: rafiki.v1.EventCursor.ordinals:type_name -> rafiki.v1.EventCursor.OrdinalsEntry
+	308, // 3: rafiki.v1.EventCursor.floor:type_name -> google.protobuf.Timestamp
 	12,  // 4: rafiki.v1.StreamEventsRequest.subject:type_name -> rafiki.v1.EventSubject
 	0,   // 5: rafiki.v1.StreamEventsRequest.tier:type_name -> rafiki.v1.EventTier
 	13,  // 6: rafiki.v1.StreamEventsRequest.cursor:type_name -> rafiki.v1.EventCursor
-	293, // 7: rafiki.v1.BashStep.timeout:type_name -> google.protobuf.Duration
+	310, // 7: rafiki.v1.BashStep.timeout:type_name -> google.protobuf.Duration
 	3,   // 8: rafiki.v1.SendStep.where:type_name -> rafiki.v1.StepSite
 	15,  // 9: rafiki.v1.SendStep.read:type_name -> rafiki.v1.ReadStep
 	16,  // 10: rafiki.v1.SendStep.bash:type_name -> rafiki.v1.BashStep
 	17,  // 11: rafiki.v1.SendStep.pymodule_run:type_name -> rafiki.v1.PymoduleRunStep
 	3,   // 12: rafiki.v1.StepSummary.where:type_name -> rafiki.v1.StepSite
 	1,   // 13: rafiki.v1.SendRequest.mode:type_name -> rafiki.v1.SendMode
-	294, // 14: rafiki.v1.SendRequest.blocks:type_name -> rafiki.v1.ContentBlock
+	311, // 14: rafiki.v1.SendRequest.blocks:type_name -> rafiki.v1.ContentBlock
 	18,  // 15: rafiki.v1.SendRequest.steps:type_name -> rafiki.v1.SendStep
 	19,  // 16: rafiki.v1.SendResponse.steps:type_name -> rafiki.v1.StepSummary
-	266, // 17: rafiki.v1.ScriptMessage.text:type_name -> rafiki.v1.ScriptMessage.Text
-	267, // 18: rafiki.v1.ScriptMessage.stop:type_name -> rafiki.v1.ScriptMessage.Stop
-	291, // 19: rafiki.v1.ChildSummary.started_at:type_name -> google.protobuf.Timestamp
-	291, // 20: rafiki.v1.ChildSummary.last_activity:type_name -> google.protobuf.Timestamp
-	268, // 21: rafiki.v1.ChildSummary.labels:type_name -> rafiki.v1.ChildSummary.LabelsEntry
-	291, // 22: rafiki.v1.ListChildrenRequest.since:type_name -> google.protobuf.Timestamp
-	269, // 23: rafiki.v1.ListChildrenRequest.labels:type_name -> rafiki.v1.ListChildrenRequest.LabelsEntry
+	283, // 17: rafiki.v1.ScriptMessage.text:type_name -> rafiki.v1.ScriptMessage.Text
+	284, // 18: rafiki.v1.ScriptMessage.stop:type_name -> rafiki.v1.ScriptMessage.Stop
+	308, // 19: rafiki.v1.ChildSummary.started_at:type_name -> google.protobuf.Timestamp
+	308, // 20: rafiki.v1.ChildSummary.last_activity:type_name -> google.protobuf.Timestamp
+	285, // 21: rafiki.v1.ChildSummary.labels:type_name -> rafiki.v1.ChildSummary.LabelsEntry
+	308, // 22: rafiki.v1.ListChildrenRequest.since:type_name -> google.protobuf.Timestamp
+	286, // 23: rafiki.v1.ListChildrenRequest.labels:type_name -> rafiki.v1.ListChildrenRequest.LabelsEntry
 	4,   // 24: rafiki.v1.ListChildrenRequest.scope:type_name -> rafiki.v1.ListScope
 	28,  // 25: rafiki.v1.ListChildrenResponse.children:type_name -> rafiki.v1.ChildSummary
 	28,  // 26: rafiki.v1.GetChildResponse.child:type_name -> rafiki.v1.ChildSummary
-	270, // 27: rafiki.v1.SpawnRequest.labels:type_name -> rafiki.v1.SpawnRequest.LabelsEntry
+	287, // 27: rafiki.v1.SpawnRequest.labels:type_name -> rafiki.v1.SpawnRequest.LabelsEntry
 	33,  // 28: rafiki.v1.SpawnRequest.prefill:type_name -> rafiki.v1.PrefillRead
-	271, // 29: rafiki.v1.SpawnRequest.script:type_name -> rafiki.v1.SpawnRequest.ScriptSpec
-	272, // 30: rafiki.v1.SpawnRequest.env:type_name -> rafiki.v1.SpawnRequest.EnvEntry
+	288, // 29: rafiki.v1.SpawnRequest.script:type_name -> rafiki.v1.SpawnRequest.ScriptSpec
+	289, // 30: rafiki.v1.SpawnRequest.env:type_name -> rafiki.v1.SpawnRequest.EnvEntry
 	94,  // 31: rafiki.v1.SpawnRequest.sandbox:type_name -> rafiki.v1.SandboxSpec
-	273, // 32: rafiki.v1.SpawnRequest.fork_from:type_name -> rafiki.v1.SpawnRequest.ForkFrom
-	293, // 33: rafiki.v1.KillRequest.shutdown_timeout:type_name -> google.protobuf.Duration
-	293, // 34: rafiki.v1.KillRequest.kill_timeout:type_name -> google.protobuf.Duration
+	290, // 32: rafiki.v1.SpawnRequest.fork_from:type_name -> rafiki.v1.SpawnRequest.ForkFrom
+	310, // 33: rafiki.v1.KillRequest.shutdown_timeout:type_name -> google.protobuf.Duration
+	310, // 34: rafiki.v1.KillRequest.kill_timeout:type_name -> google.protobuf.Duration
 	2,   // 35: rafiki.v1.KillRequest.scope:type_name -> rafiki.v1.DescendantScope
-	293, // 36: rafiki.v1.KillResponse.duration:type_name -> google.protobuf.Duration
+	310, // 36: rafiki.v1.KillResponse.duration:type_name -> google.protobuf.Duration
 	2,   // 37: rafiki.v1.CloseRequest.scope:type_name -> rafiki.v1.DescendantScope
-	274, // 38: rafiki.v1.NotifyRequest.fields:type_name -> rafiki.v1.NotifyRequest.FieldsEntry
+	291, // 38: rafiki.v1.NotifyRequest.fields:type_name -> rafiki.v1.NotifyRequest.FieldsEntry
 	48,  // 39: rafiki.v1.ListTasksResponse.tasks:type_name -> rafiki.v1.TaskRow
-	291, // 40: rafiki.v1.ModelRow.created:type_name -> google.protobuf.Timestamp
-	291, // 41: rafiki.v1.ModelRow.expires_at:type_name -> google.protobuf.Timestamp
+	308, // 40: rafiki.v1.ModelRow.created:type_name -> google.protobuf.Timestamp
+	308, // 41: rafiki.v1.ModelRow.expires_at:type_name -> google.protobuf.Timestamp
 	51,  // 42: rafiki.v1.ListModelsResponse.models:type_name -> rafiki.v1.ModelRow
-	291, // 43: rafiki.v1.ConversationSearchRequest.since:type_name -> google.protobuf.Timestamp
-	291, // 44: rafiki.v1.ConversationSearchRequest.until:type_name -> google.protobuf.Timestamp
-	291, // 45: rafiki.v1.ConversationSummary.created_at:type_name -> google.protobuf.Timestamp
-	291, // 46: rafiki.v1.ConversationSummary.closed_at:type_name -> google.protobuf.Timestamp
+	308, // 43: rafiki.v1.ConversationSearchRequest.since:type_name -> google.protobuf.Timestamp
+	308, // 44: rafiki.v1.ConversationSearchRequest.until:type_name -> google.protobuf.Timestamp
+	308, // 45: rafiki.v1.ConversationSummary.created_at:type_name -> google.protobuf.Timestamp
+	308, // 46: rafiki.v1.ConversationSummary.closed_at:type_name -> google.protobuf.Timestamp
 	55,  // 47: rafiki.v1.ConversationSearchResponse.rows:type_name -> rafiki.v1.ConversationSummary
 	5,   // 48: rafiki.v1.ListConversationsRequest.sort:type_name -> rafiki.v1.ConversationSort
 	6,   // 49: rafiki.v1.ListConversationsRequest.states:type_name -> rafiki.v1.ConversationState
-	275, // 50: rafiki.v1.ListConversationsRequest.labels:type_name -> rafiki.v1.ListConversationsRequest.LabelsEntry
-	291, // 51: rafiki.v1.ListConversationsRequest.since:type_name -> google.protobuf.Timestamp
-	291, // 52: rafiki.v1.ListConversationsRequest.until:type_name -> google.protobuf.Timestamp
-	291, // 53: rafiki.v1.ConversationListing.created_at:type_name -> google.protobuf.Timestamp
-	291, // 54: rafiki.v1.ConversationListing.last_activity:type_name -> google.protobuf.Timestamp
-	291, // 55: rafiki.v1.ConversationListing.closed_at:type_name -> google.protobuf.Timestamp
+	292, // 50: rafiki.v1.ListConversationsRequest.labels:type_name -> rafiki.v1.ListConversationsRequest.LabelsEntry
+	308, // 51: rafiki.v1.ListConversationsRequest.since:type_name -> google.protobuf.Timestamp
+	308, // 52: rafiki.v1.ListConversationsRequest.until:type_name -> google.protobuf.Timestamp
+	308, // 53: rafiki.v1.ConversationListing.created_at:type_name -> google.protobuf.Timestamp
+	308, // 54: rafiki.v1.ConversationListing.last_activity:type_name -> google.protobuf.Timestamp
+	308, // 55: rafiki.v1.ConversationListing.closed_at:type_name -> google.protobuf.Timestamp
 	6,   // 56: rafiki.v1.ConversationListing.state:type_name -> rafiki.v1.ConversationState
 	58,  // 57: rafiki.v1.ListConversationsResponse.rows:type_name -> rafiki.v1.ConversationListing
-	293, // 58: rafiki.v1.TranscriptTurn.latency:type_name -> google.protobuf.Duration
+	310, // 58: rafiki.v1.TranscriptTurn.latency:type_name -> google.protobuf.Duration
 	61,  // 59: rafiki.v1.ConversationExportResponse.turns:type_name -> rafiki.v1.TranscriptTurn
-	291, // 60: rafiki.v1.ConversationQueryRequest.since:type_name -> google.protobuf.Timestamp
-	291, // 61: rafiki.v1.ConversationQueryRequest.until:type_name -> google.protobuf.Timestamp
+	308, // 60: rafiki.v1.ConversationQueryRequest.since:type_name -> google.protobuf.Timestamp
+	308, // 61: rafiki.v1.ConversationQueryRequest.until:type_name -> google.protobuf.Timestamp
 	65,  // 62: rafiki.v1.QueryRow.cells:type_name -> rafiki.v1.QueryValue
 	64,  // 63: rafiki.v1.ConversationQueryResponse.columns:type_name -> rafiki.v1.QueryColumn
 	66,  // 64: rafiki.v1.ConversationQueryResponse.rows:type_name -> rafiki.v1.QueryRow
 	7,   // 65: rafiki.v1.ConversationReviewRequest.stage:type_name -> rafiki.v1.ReviewStage
 	8,   // 66: rafiki.v1.ConversationReviewAccept.status:type_name -> rafiki.v1.ReviewAcceptStatus
 	69,  // 67: rafiki.v1.ConversationReviewResponse.accepted:type_name -> rafiki.v1.ConversationReviewAccept
-	291, // 68: rafiki.v1.ReviewAnalysis.created_at:type_name -> google.protobuf.Timestamp
+	308, // 68: rafiki.v1.ReviewAnalysis.created_at:type_name -> google.protobuf.Timestamp
 	72,  // 69: rafiki.v1.ConversationFindingsResponse.findings:type_name -> rafiki.v1.ReviewFinding
 	73,  // 70: rafiki.v1.ConversationFindingsResponse.analyses:type_name -> rafiki.v1.ReviewAnalysis
-	276, // 71: rafiki.v1.ExecutorRow.labels:type_name -> rafiki.v1.ExecutorRow.LabelsEntry
-	291, // 72: rafiki.v1.ExecutorRow.connected_at:type_name -> google.protobuf.Timestamp
-	291, // 73: rafiki.v1.ExecutorRow.last_seen:type_name -> google.protobuf.Timestamp
-	277, // 74: rafiki.v1.InstallExecutorRequest.labels:type_name -> rafiki.v1.InstallExecutorRequest.LabelsEntry
+	293, // 71: rafiki.v1.ExecutorRow.labels:type_name -> rafiki.v1.ExecutorRow.LabelsEntry
+	308, // 72: rafiki.v1.ExecutorRow.connected_at:type_name -> google.protobuf.Timestamp
+	308, // 73: rafiki.v1.ExecutorRow.last_seen:type_name -> google.protobuf.Timestamp
+	294, // 74: rafiki.v1.InstallExecutorRequest.labels:type_name -> rafiki.v1.InstallExecutorRequest.LabelsEntry
 	75,  // 75: rafiki.v1.InstallExecutorResponse.executor:type_name -> rafiki.v1.ExecutorRow
 	75,  // 76: rafiki.v1.ListExecutorsResponse.rows:type_name -> rafiki.v1.ExecutorRow
-	295, // 77: rafiki.v1.DarajaLaunchRequest.spec:type_name -> rafiki.daraja.v1.ChildSpec
-	291, // 78: rafiki.v1.DarajaLaunchResponse.connected_at:type_name -> google.protobuf.Timestamp
+	312, // 77: rafiki.v1.DarajaLaunchRequest.spec:type_name -> rafiki.daraja.v1.ChildSpec
+	308, // 78: rafiki.v1.DarajaLaunchResponse.connected_at:type_name -> google.protobuf.Timestamp
 	88,  // 79: rafiki.v1.DarajaWatchResponse.restarted:type_name -> rafiki.v1.DarajaProcessRestarted
 	89,  // 80: rafiki.v1.DarajaWatchResponse.exited:type_name -> rafiki.v1.DarajaProcessExited
-	291, // 81: rafiki.v1.RateLimitWindow.reset_at:type_name -> google.protobuf.Timestamp
+	308, // 81: rafiki.v1.RateLimitWindow.reset_at:type_name -> google.protobuf.Timestamp
 	90,  // 82: rafiki.v1.GetRateLimitStatusResponse.five_h:type_name -> rafiki.v1.RateLimitWindow
 	90,  // 83: rafiki.v1.GetRateLimitStatusResponse.seven_d:type_name -> rafiki.v1.RateLimitWindow
-	291, // 84: rafiki.v1.GetRateLimitStatusResponse.updated_at:type_name -> google.protobuf.Timestamp
+	308, // 84: rafiki.v1.GetRateLimitStatusResponse.updated_at:type_name -> google.protobuf.Timestamp
 	93,  // 85: rafiki.v1.SandboxSpec.mounts:type_name -> rafiki.v1.SandboxMount
-	278, // 86: rafiki.v1.SandboxSpec.env:type_name -> rafiki.v1.SandboxSpec.EnvEntry
-	279, // 87: rafiki.v1.SandboxSpec.labels:type_name -> rafiki.v1.SandboxSpec.LabelsEntry
-	293, // 88: rafiki.v1.SandboxSpec.ttl:type_name -> google.protobuf.Duration
-	280, // 89: rafiki.v1.SandboxInfo.labels:type_name -> rafiki.v1.SandboxInfo.LabelsEntry
-	291, // 90: rafiki.v1.SandboxInfo.created_at:type_name -> google.protobuf.Timestamp
-	291, // 91: rafiki.v1.SandboxInfo.expires_at:type_name -> google.protobuf.Timestamp
+	295, // 86: rafiki.v1.SandboxSpec.env:type_name -> rafiki.v1.SandboxSpec.EnvEntry
+	296, // 87: rafiki.v1.SandboxSpec.labels:type_name -> rafiki.v1.SandboxSpec.LabelsEntry
+	310, // 88: rafiki.v1.SandboxSpec.ttl:type_name -> google.protobuf.Duration
+	297, // 89: rafiki.v1.SandboxInfo.labels:type_name -> rafiki.v1.SandboxInfo.LabelsEntry
+	308, // 90: rafiki.v1.SandboxInfo.created_at:type_name -> google.protobuf.Timestamp
+	308, // 91: rafiki.v1.SandboxInfo.expires_at:type_name -> google.protobuf.Timestamp
 	94,  // 92: rafiki.v1.CreateSandboxRequest.spec:type_name -> rafiki.v1.SandboxSpec
 	95,  // 93: rafiki.v1.CreateSandboxResponse.sandbox:type_name -> rafiki.v1.SandboxInfo
 	95,  // 94: rafiki.v1.ListSandboxesResponse.sandboxes:type_name -> rafiki.v1.SandboxInfo
@@ -20114,315 +21225,346 @@ var file_rafiki_v1_control_proto_depIdxs = []int32{
 	102, // 96: rafiki.v1.SyncPathRequest.dst:type_name -> rafiki.v1.SyncEndpoint
 	102, // 97: rafiki.v1.SyncRepoRequest.src:type_name -> rafiki.v1.SyncEndpoint
 	102, // 98: rafiki.v1.SyncRepoRequest.dst:type_name -> rafiki.v1.SyncEndpoint
-	291, // 99: rafiki.v1.SkillRow.updated_at:type_name -> google.protobuf.Timestamp
+	308, // 99: rafiki.v1.SkillRow.updated_at:type_name -> google.protobuf.Timestamp
 	107, // 100: rafiki.v1.SkillRow.files:type_name -> rafiki.v1.SkillFileInfo
 	108, // 101: rafiki.v1.ListSkillsResponse.rows:type_name -> rafiki.v1.SkillRow
 	108, // 102: rafiki.v1.GetSkillResponse.row:type_name -> rafiki.v1.SkillRow
-	291, // 103: rafiki.v1.PymoduleRow.created_at:type_name -> google.protobuf.Timestamp
+	308, // 103: rafiki.v1.PymoduleRow.created_at:type_name -> google.protobuf.Timestamp
 	117, // 104: rafiki.v1.ListPymodulesResponse.rows:type_name -> rafiki.v1.PymoduleRow
 	117, // 105: rafiki.v1.GetPymoduleResponse.row:type_name -> rafiki.v1.PymoduleRow
 	117, // 106: rafiki.v1.PutPymoduleResponse.row:type_name -> rafiki.v1.PymoduleRow
-	293, // 107: rafiki.v1.RepoRow.refresh_interval:type_name -> google.protobuf.Duration
-	291, // 108: rafiki.v1.RepoRow.resolved_at:type_name -> google.protobuf.Timestamp
-	293, // 109: rafiki.v1.AddRepoRequest.refresh_interval:type_name -> google.protobuf.Duration
+	310, // 107: rafiki.v1.RepoRow.refresh_interval:type_name -> google.protobuf.Duration
+	308, // 108: rafiki.v1.RepoRow.resolved_at:type_name -> google.protobuf.Timestamp
+	310, // 109: rafiki.v1.AddRepoRequest.refresh_interval:type_name -> google.protobuf.Duration
 	126, // 110: rafiki.v1.AddRepoResponse.row:type_name -> rafiki.v1.RepoRow
 	126, // 111: rafiki.v1.ListReposResponse.rows:type_name -> rafiki.v1.RepoRow
-	293, // 112: rafiki.v1.SetRepoRequest.refresh_interval:type_name -> google.protobuf.Duration
+	310, // 112: rafiki.v1.SetRepoRequest.refresh_interval:type_name -> google.protobuf.Duration
 	126, // 113: rafiki.v1.SetRepoResponse.row:type_name -> rafiki.v1.RepoRow
 	134, // 114: rafiki.v1.RefreshRepoResponse.scripts:type_name -> rafiki.v1.RepoScript
 	135, // 115: rafiki.v1.RefreshRepoResponse.packages:type_name -> rafiki.v1.RepoPackage
-	281, // 116: rafiki.v1.PresetRow.labels:type_name -> rafiki.v1.PresetRow.LabelsEntry
+	298, // 116: rafiki.v1.PresetRow.labels:type_name -> rafiki.v1.PresetRow.LabelsEntry
 	139, // 117: rafiki.v1.PresetRow.tools:type_name -> rafiki.v1.StringList
 	139, // 118: rafiki.v1.PresetRow.skills:type_name -> rafiki.v1.StringList
 	139, // 119: rafiki.v1.PresetRow.mcp_servers:type_name -> rafiki.v1.StringList
-	291, // 120: rafiki.v1.PresetRow.created_at:type_name -> google.protobuf.Timestamp
-	291, // 121: rafiki.v1.PresetRow.deleted_at:type_name -> google.protobuf.Timestamp
+	308, // 120: rafiki.v1.PresetRow.created_at:type_name -> google.protobuf.Timestamp
+	308, // 121: rafiki.v1.PresetRow.deleted_at:type_name -> google.protobuf.Timestamp
 	140, // 122: rafiki.v1.ListPresetsResponse.rows:type_name -> rafiki.v1.PresetRow
 	140, // 123: rafiki.v1.GetPresetResponse.rows:type_name -> rafiki.v1.PresetRow
 	140, // 124: rafiki.v1.PutPresetRequest.preset:type_name -> rafiki.v1.PresetRow
 	140, // 125: rafiki.v1.PutPresetResponse.preset:type_name -> rafiki.v1.PresetRow
-	291, // 126: rafiki.v1.RecallHit.when:type_name -> google.protobuf.Timestamp
-	291, // 127: rafiki.v1.RecallRequest.since:type_name -> google.protobuf.Timestamp
-	291, // 128: rafiki.v1.RecallRequest.until:type_name -> google.protobuf.Timestamp
-	149, // 129: rafiki.v1.RecallResponse.hits:type_name -> rafiki.v1.RecallHit
-	291, // 130: rafiki.v1.MemoryRow.created_at:type_name -> google.protobuf.Timestamp
-	291, // 131: rafiki.v1.MemoryRow.updated_at:type_name -> google.protobuf.Timestamp
-	154, // 132: rafiki.v1.GetMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
-	154, // 133: rafiki.v1.MemoryTreeResponse.memories:type_name -> rafiki.v1.MemoryRow
-	154, // 134: rafiki.v1.PutMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
-	291, // 135: rafiki.v1.RecallBackfillRequest.since:type_name -> google.protobuf.Timestamp
-	291, // 136: rafiki.v1.RecallStatusResponse.backfill_since:type_name -> google.protobuf.Timestamp
-	291, // 137: rafiki.v1.ProviderBan.created_at:type_name -> google.protobuf.Timestamp
-	291, // 138: rafiki.v1.ProviderBan.expires_at:type_name -> google.protobuf.Timestamp
-	167, // 139: rafiki.v1.ListProviderBansResponse.bans:type_name -> rafiki.v1.ProviderBan
-	293, // 140: rafiki.v1.BanProviderRequest.duration:type_name -> google.protobuf.Duration
-	167, // 141: rafiki.v1.BanProviderResponse.ban:type_name -> rafiki.v1.ProviderBan
-	291, // 142: rafiki.v1.RouteRow.created_at:type_name -> google.protobuf.Timestamp
-	174, // 143: rafiki.v1.ListRoutesResponse.rows:type_name -> rafiki.v1.RouteRow
-	174, // 144: rafiki.v1.SetRouteResponse.row:type_name -> rafiki.v1.RouteRow
-	291, // 145: rafiki.v1.ModelAliasRow.created_at:type_name -> google.protobuf.Timestamp
-	291, // 146: rafiki.v1.ModelAliasRow.updated_at:type_name -> google.protobuf.Timestamp
-	181, // 147: rafiki.v1.ListModelAliasesResponse.rows:type_name -> rafiki.v1.ModelAliasRow
-	181, // 148: rafiki.v1.PutModelAliasResponse.row:type_name -> rafiki.v1.ModelAliasRow
-	293, // 149: rafiki.v1.CloseAllExitedRequest.older_than:type_name -> google.protobuf.Duration
-	282, // 150: rafiki.v1.SetLabelsRequest.set:type_name -> rafiki.v1.SetLabelsRequest.SetEntry
-	283, // 151: rafiki.v1.SetLabelsResponse.labels:type_name -> rafiki.v1.SetLabelsResponse.LabelsEntry
-	291, // 152: rafiki.v1.StatusResponse.started_at:type_name -> google.protobuf.Timestamp
-	284, // 153: rafiki.v1.StatusResponse.children:type_name -> rafiki.v1.StatusResponse.ChildCounts
-	285, // 154: rafiki.v1.SearchRequest.session_filter:type_name -> rafiki.v1.SearchRequest.SearchSessionFilter
-	287, // 155: rafiki.v1.SearchResponse.hits:type_name -> rafiki.v1.SearchResponse.SearchHit
-	293, // 156: rafiki.v1.SearchResponse.elapsed:type_name -> google.protobuf.Duration
-	293, // 157: rafiki.v1.RouteEndpoint.p50_latency:type_name -> google.protobuf.Duration
-	203, // 158: rafiki.v1.ModelRoutesResponse.endpoints:type_name -> rafiki.v1.RouteEndpoint
-	291, // 159: rafiki.v1.ConversationStatsRequest.since:type_name -> google.protobuf.Timestamp
-	291, // 160: rafiki.v1.ConversationStatsRequest.until:type_name -> google.protobuf.Timestamp
-	288, // 161: rafiki.v1.EnrollExecutorRequest.labels:type_name -> rafiki.v1.EnrollExecutorRequest.LabelsEntry
-	293, // 162: rafiki.v1.EnrollExecutorRequest.ttl:type_name -> google.protobuf.Duration
-	289, // 163: rafiki.v1.CreateExecutorRequest.labels:type_name -> rafiki.v1.CreateExecutorRequest.LabelsEntry
-	290, // 164: rafiki.v1.LabelExecutorRequest.set:type_name -> rafiki.v1.LabelExecutorRequest.SetEntry
-	75,  // 165: rafiki.v1.LabelExecutorResponse.executor:type_name -> rafiki.v1.ExecutorRow
-	221, // 166: rafiki.v1.ExecutorSessionEvent.ready:type_name -> rafiki.v1.ExecutorSessionReady
-	291, // 167: rafiki.v1.CreateUserResponse.created_at:type_name -> google.protobuf.Timestamp
-	226, // 168: rafiki.v1.ListUsersResponse.users:type_name -> rafiki.v1.UserRow
-	291, // 169: rafiki.v1.UserRow.created_at:type_name -> google.protobuf.Timestamp
-	291, // 170: rafiki.v1.UserRow.deleted_at:type_name -> google.protobuf.Timestamp
-	226, // 171: rafiki.v1.UpdateUserResponse.user:type_name -> rafiki.v1.UserRow
-	291, // 172: rafiki.v1.TokenRow.created_at:type_name -> google.protobuf.Timestamp
-	291, // 173: rafiki.v1.TokenRow.expires_at:type_name -> google.protobuf.Timestamp
-	291, // 174: rafiki.v1.TokenRow.revoked_at:type_name -> google.protobuf.Timestamp
-	293, // 175: rafiki.v1.MintTokenRequest.ttl:type_name -> google.protobuf.Duration
-	231, // 176: rafiki.v1.MintTokenResponse.info:type_name -> rafiki.v1.TokenRow
-	231, // 177: rafiki.v1.ListTokensResponse.tokens:type_name -> rafiki.v1.TokenRow
-	231, // 178: rafiki.v1.RevokeTokenResponse.info:type_name -> rafiki.v1.TokenRow
-	245, // 179: rafiki.v1.CompleteMcpLoginResponse.continuation:type_name -> rafiki.v1.BeginMcpLoginResponse
-	291, // 180: rafiki.v1.CompleteLoginResponse.expires_at:type_name -> google.protobuf.Timestamp
-	9,   // 181: rafiki.v1.TagRow.scope:type_name -> rafiki.v1.TagScope
-	291, // 182: rafiki.v1.TagRow.created_at:type_name -> google.protobuf.Timestamp
-	291, // 183: rafiki.v1.TagRow.superseded_at:type_name -> google.protobuf.Timestamp
-	291, // 184: rafiki.v1.TagRow.deleted_at:type_name -> google.protobuf.Timestamp
-	9,   // 185: rafiki.v1.TagRequest.scope:type_name -> rafiki.v1.TagScope
-	258, // 186: rafiki.v1.TagResponse.tag:type_name -> rafiki.v1.TagRow
-	258, // 187: rafiki.v1.ListTagsResponse.rows:type_name -> rafiki.v1.TagRow
-	1,   // 188: rafiki.v1.ScriptMessage.Text.mode:type_name -> rafiki.v1.SendMode
-	296, // 189: rafiki.v1.ScriptMessage.Text.attachments:type_name -> rafiki.v1.ImageBlock
-	291, // 190: rafiki.v1.SearchRequest.SearchSessionFilter.since:type_name -> google.protobuf.Timestamp
-	286, // 191: rafiki.v1.SearchRequest.SearchSessionFilter.labels:type_name -> rafiki.v1.SearchRequest.SearchSessionFilter.LabelsEntry
-	291, // 192: rafiki.v1.SearchResponse.SearchHit.timestamp:type_name -> google.protobuf.Timestamp
-	10,  // 193: rafiki.v1.Control.GetHistory:input_type -> rafiki.v1.GetHistoryRequest
-	14,  // 194: rafiki.v1.Control.StreamEvents:input_type -> rafiki.v1.StreamEventsRequest
-	20,  // 195: rafiki.v1.Control.Send:input_type -> rafiki.v1.SendRequest
-	29,  // 196: rafiki.v1.Control.ListChildren:input_type -> rafiki.v1.ListChildrenRequest
-	31,  // 197: rafiki.v1.Control.GetChild:input_type -> rafiki.v1.GetChildRequest
-	34,  // 198: rafiki.v1.Control.Spawn:input_type -> rafiki.v1.SpawnRequest
-	36,  // 199: rafiki.v1.Control.Kill:input_type -> rafiki.v1.KillRequest
-	38,  // 200: rafiki.v1.Control.Close:input_type -> rafiki.v1.CloseRequest
-	40,  // 201: rafiki.v1.Control.SetBudget:input_type -> rafiki.v1.SetBudgetRequest
-	42,  // 202: rafiki.v1.Control.Rename:input_type -> rafiki.v1.RenameRequest
-	44,  // 203: rafiki.v1.Control.Notify:input_type -> rafiki.v1.NotifyRequest
-	46,  // 204: rafiki.v1.Control.SetRouting:input_type -> rafiki.v1.SetRoutingRequest
-	49,  // 205: rafiki.v1.Control.ListTasks:input_type -> rafiki.v1.ListTasksRequest
-	52,  // 206: rafiki.v1.Control.ListModels:input_type -> rafiki.v1.ListModelsRequest
-	80,  // 207: rafiki.v1.Control.ListExecutors:input_type -> rafiki.v1.ListExecutorsRequest
-	91,  // 208: rafiki.v1.Control.GetRateLimitStatus:input_type -> rafiki.v1.GetRateLimitStatusRequest
-	109, // 209: rafiki.v1.Control.ListSkills:input_type -> rafiki.v1.ListSkillsRequest
-	111, // 210: rafiki.v1.Control.GetSkill:input_type -> rafiki.v1.GetSkillRequest
-	113, // 211: rafiki.v1.Control.DeleteSkill:input_type -> rafiki.v1.DeleteSkillRequest
-	115, // 212: rafiki.v1.Control.SetSkillEnabled:input_type -> rafiki.v1.SetSkillEnabledRequest
-	118, // 213: rafiki.v1.Control.ListPymodules:input_type -> rafiki.v1.ListPymodulesRequest
-	120, // 214: rafiki.v1.Control.GetPymodule:input_type -> rafiki.v1.GetPymoduleRequest
-	122, // 215: rafiki.v1.Control.PutPymodule:input_type -> rafiki.v1.PutPymoduleRequest
-	124, // 216: rafiki.v1.Control.DeletePymodule:input_type -> rafiki.v1.DeletePymoduleRequest
-	127, // 217: rafiki.v1.Control.AddRepo:input_type -> rafiki.v1.AddRepoRequest
-	129, // 218: rafiki.v1.Control.ListRepos:input_type -> rafiki.v1.ListReposRequest
-	131, // 219: rafiki.v1.Control.RefreshRepo:input_type -> rafiki.v1.RefreshRepoRequest
-	132, // 220: rafiki.v1.Control.SetRepo:input_type -> rafiki.v1.SetRepoRequest
-	137, // 221: rafiki.v1.Control.RemoveRepo:input_type -> rafiki.v1.RemoveRepoRequest
-	141, // 222: rafiki.v1.Control.ListPresets:input_type -> rafiki.v1.ListPresetsRequest
-	143, // 223: rafiki.v1.Control.GetPreset:input_type -> rafiki.v1.GetPresetRequest
-	145, // 224: rafiki.v1.Control.PutPreset:input_type -> rafiki.v1.PutPresetRequest
-	147, // 225: rafiki.v1.Control.DeletePreset:input_type -> rafiki.v1.DeletePresetRequest
-	150, // 226: rafiki.v1.Control.Recall:input_type -> rafiki.v1.RecallRequest
-	152, // 227: rafiki.v1.Control.RecallContext:input_type -> rafiki.v1.RecallContextRequest
-	155, // 228: rafiki.v1.Control.GetMemory:input_type -> rafiki.v1.GetMemoryRequest
-	157, // 229: rafiki.v1.Control.MemoryTree:input_type -> rafiki.v1.MemoryTreeRequest
-	159, // 230: rafiki.v1.Control.PutMemory:input_type -> rafiki.v1.PutMemoryRequest
-	161, // 231: rafiki.v1.Control.DeleteMemory:input_type -> rafiki.v1.DeleteMemoryRequest
-	163, // 232: rafiki.v1.Control.RecallBackfill:input_type -> rafiki.v1.RecallBackfillRequest
-	165, // 233: rafiki.v1.Control.RecallStatus:input_type -> rafiki.v1.RecallStatusRequest
-	54,  // 234: rafiki.v1.Control.ConversationSearch:input_type -> rafiki.v1.ConversationSearchRequest
-	57,  // 235: rafiki.v1.Control.ListConversations:input_type -> rafiki.v1.ListConversationsRequest
-	60,  // 236: rafiki.v1.Control.ConversationExport:input_type -> rafiki.v1.ConversationExportRequest
-	63,  // 237: rafiki.v1.Control.ConversationQuery:input_type -> rafiki.v1.ConversationQueryRequest
-	68,  // 238: rafiki.v1.Control.ConversationReview:input_type -> rafiki.v1.ConversationReviewRequest
-	71,  // 239: rafiki.v1.Control.ConversationFindings:input_type -> rafiki.v1.ConversationFindingsRequest
-	82,  // 240: rafiki.v1.Control.DarajaLaunch:input_type -> rafiki.v1.DarajaLaunchRequest
-	84,  // 241: rafiki.v1.Control.DarajaSend:input_type -> rafiki.v1.DarajaSendRequest
-	86,  // 242: rafiki.v1.Control.DarajaWatch:input_type -> rafiki.v1.DarajaWatchRequest
-	168, // 243: rafiki.v1.Control.ListProviderBans:input_type -> rafiki.v1.ListProviderBansRequest
-	170, // 244: rafiki.v1.Control.BanProvider:input_type -> rafiki.v1.BanProviderRequest
-	172, // 245: rafiki.v1.Control.UnbanProvider:input_type -> rafiki.v1.UnbanProviderRequest
-	175, // 246: rafiki.v1.Control.ListRoutes:input_type -> rafiki.v1.ListRoutesRequest
-	177, // 247: rafiki.v1.Control.SetRoute:input_type -> rafiki.v1.SetRouteRequest
-	179, // 248: rafiki.v1.Control.DeleteRoute:input_type -> rafiki.v1.DeleteRouteRequest
-	182, // 249: rafiki.v1.Control.ListModelAliases:input_type -> rafiki.v1.ListModelAliasesRequest
-	184, // 250: rafiki.v1.Control.PutModelAlias:input_type -> rafiki.v1.PutModelAliasRequest
-	186, // 251: rafiki.v1.Control.DeleteModelAlias:input_type -> rafiki.v1.DeleteModelAliasRequest
-	22,  // 252: rafiki.v1.Control.Report:input_type -> rafiki.v1.ReportRequest
-	24,  // 253: rafiki.v1.Control.Receive:input_type -> rafiki.v1.ReceiveRequest
-	26,  // 254: rafiki.v1.Control.SetResult:input_type -> rafiki.v1.SetResultRequest
-	188, // 255: rafiki.v1.Control.Resume:input_type -> rafiki.v1.ResumeRequest
-	190, // 256: rafiki.v1.Control.CloseAllExited:input_type -> rafiki.v1.CloseAllExitedRequest
-	192, // 257: rafiki.v1.Control.SetLabels:input_type -> rafiki.v1.SetLabelsRequest
-	194, // 258: rafiki.v1.Control.Status:input_type -> rafiki.v1.StatusRequest
-	196, // 259: rafiki.v1.Control.Search:input_type -> rafiki.v1.SearchRequest
-	198, // 260: rafiki.v1.Control.ShutdownDaemon:input_type -> rafiki.v1.ShutdownDaemonRequest
-	200, // 261: rafiki.v1.Control.ModelInfo:input_type -> rafiki.v1.ModelInfoRequest
-	96,  // 262: rafiki.v1.Control.CreateSandbox:input_type -> rafiki.v1.CreateSandboxRequest
-	103, // 263: rafiki.v1.Control.SyncPath:input_type -> rafiki.v1.SyncPathRequest
-	105, // 264: rafiki.v1.Control.SyncRepo:input_type -> rafiki.v1.SyncRepoRequest
-	98,  // 265: rafiki.v1.Control.ListSandboxes:input_type -> rafiki.v1.ListSandboxesRequest
-	100, // 266: rafiki.v1.Control.RemoveSandbox:input_type -> rafiki.v1.RemoveSandboxRequest
-	202, // 267: rafiki.v1.Control.ModelRoutes:input_type -> rafiki.v1.ModelRoutesRequest
-	205, // 268: rafiki.v1.Control.ConversationStats:input_type -> rafiki.v1.ConversationStatsRequest
-	207, // 269: rafiki.v1.Control.EnrollExecutor:input_type -> rafiki.v1.EnrollExecutorRequest
-	209, // 270: rafiki.v1.Control.CreateExecutor:input_type -> rafiki.v1.CreateExecutorRequest
-	211, // 271: rafiki.v1.Control.LabelExecutor:input_type -> rafiki.v1.LabelExecutorRequest
-	213, // 272: rafiki.v1.Control.DisableExecutor:input_type -> rafiki.v1.DisableExecutorRequest
-	215, // 273: rafiki.v1.Control.EnableExecutor:input_type -> rafiki.v1.EnableExecutorRequest
-	217, // 274: rafiki.v1.Control.DeleteExecutor:input_type -> rafiki.v1.DeleteExecutorRequest
-	219, // 275: rafiki.v1.Control.ExecutorSession:input_type -> rafiki.v1.ExecutorSessionRequest
-	222, // 276: rafiki.v1.Control.CreateUser:input_type -> rafiki.v1.CreateUserRequest
-	224, // 277: rafiki.v1.Control.ListUsers:input_type -> rafiki.v1.ListUsersRequest
-	227, // 278: rafiki.v1.Control.RemoveUser:input_type -> rafiki.v1.RemoveUserRequest
-	229, // 279: rafiki.v1.Control.UpdateUser:input_type -> rafiki.v1.UpdateUserRequest
-	232, // 280: rafiki.v1.Control.MintToken:input_type -> rafiki.v1.MintTokenRequest
-	234, // 281: rafiki.v1.Control.ListTokens:input_type -> rafiki.v1.ListTokensRequest
-	236, // 282: rafiki.v1.Control.RevokeToken:input_type -> rafiki.v1.RevokeTokenRequest
-	238, // 283: rafiki.v1.Control.BeginProviderLogin:input_type -> rafiki.v1.BeginProviderLoginRequest
-	240, // 284: rafiki.v1.Control.CompleteProviderLogin:input_type -> rafiki.v1.CompleteProviderLoginRequest
-	242, // 285: rafiki.v1.Control.DeleteProviderCredential:input_type -> rafiki.v1.DeleteProviderCredentialRequest
-	244, // 286: rafiki.v1.Control.BeginMcpLogin:input_type -> rafiki.v1.BeginMcpLoginRequest
-	246, // 287: rafiki.v1.Control.CompleteMcpLogin:input_type -> rafiki.v1.CompleteMcpLoginRequest
-	248, // 288: rafiki.v1.Control.DeleteMcpCredential:input_type -> rafiki.v1.DeleteMcpCredentialRequest
-	254, // 289: rafiki.v1.Control.GetStreams:input_type -> rafiki.v1.GetStreamsRequest
-	256, // 290: rafiki.v1.Control.SendFrame:input_type -> rafiki.v1.SendFrameRequest
-	259, // 291: rafiki.v1.Control.Tag:input_type -> rafiki.v1.TagRequest
-	261, // 292: rafiki.v1.Control.Untag:input_type -> rafiki.v1.UntagRequest
-	263, // 293: rafiki.v1.Control.ListTags:input_type -> rafiki.v1.ListTagsRequest
-	76,  // 294: rafiki.v1.Control.InstallExecutor:input_type -> rafiki.v1.InstallExecutorRequest
-	78,  // 295: rafiki.v1.Control.UninstallExecutor:input_type -> rafiki.v1.UninstallExecutorRequest
-	250, // 296: rafiki.v1.Login.BeginLogin:input_type -> rafiki.v1.BeginLoginRequest
-	252, // 297: rafiki.v1.Login.CompleteLogin:input_type -> rafiki.v1.CompleteLoginRequest
-	11,  // 298: rafiki.v1.Control.GetHistory:output_type -> rafiki.v1.GetHistoryResponse
-	292, // 299: rafiki.v1.Control.StreamEvents:output_type -> rafiki.v1.Event
-	21,  // 300: rafiki.v1.Control.Send:output_type -> rafiki.v1.SendResponse
-	30,  // 301: rafiki.v1.Control.ListChildren:output_type -> rafiki.v1.ListChildrenResponse
-	32,  // 302: rafiki.v1.Control.GetChild:output_type -> rafiki.v1.GetChildResponse
-	35,  // 303: rafiki.v1.Control.Spawn:output_type -> rafiki.v1.SpawnResponse
-	37,  // 304: rafiki.v1.Control.Kill:output_type -> rafiki.v1.KillResponse
-	39,  // 305: rafiki.v1.Control.Close:output_type -> rafiki.v1.CloseResponse
-	41,  // 306: rafiki.v1.Control.SetBudget:output_type -> rafiki.v1.SetBudgetResponse
-	43,  // 307: rafiki.v1.Control.Rename:output_type -> rafiki.v1.RenameResponse
-	45,  // 308: rafiki.v1.Control.Notify:output_type -> rafiki.v1.NotifyResponse
-	47,  // 309: rafiki.v1.Control.SetRouting:output_type -> rafiki.v1.SetRoutingResponse
-	50,  // 310: rafiki.v1.Control.ListTasks:output_type -> rafiki.v1.ListTasksResponse
-	53,  // 311: rafiki.v1.Control.ListModels:output_type -> rafiki.v1.ListModelsResponse
-	81,  // 312: rafiki.v1.Control.ListExecutors:output_type -> rafiki.v1.ListExecutorsResponse
-	92,  // 313: rafiki.v1.Control.GetRateLimitStatus:output_type -> rafiki.v1.GetRateLimitStatusResponse
-	110, // 314: rafiki.v1.Control.ListSkills:output_type -> rafiki.v1.ListSkillsResponse
-	112, // 315: rafiki.v1.Control.GetSkill:output_type -> rafiki.v1.GetSkillResponse
-	114, // 316: rafiki.v1.Control.DeleteSkill:output_type -> rafiki.v1.DeleteSkillResponse
-	116, // 317: rafiki.v1.Control.SetSkillEnabled:output_type -> rafiki.v1.SetSkillEnabledResponse
-	119, // 318: rafiki.v1.Control.ListPymodules:output_type -> rafiki.v1.ListPymodulesResponse
-	121, // 319: rafiki.v1.Control.GetPymodule:output_type -> rafiki.v1.GetPymoduleResponse
-	123, // 320: rafiki.v1.Control.PutPymodule:output_type -> rafiki.v1.PutPymoduleResponse
-	125, // 321: rafiki.v1.Control.DeletePymodule:output_type -> rafiki.v1.DeletePymoduleResponse
-	128, // 322: rafiki.v1.Control.AddRepo:output_type -> rafiki.v1.AddRepoResponse
-	130, // 323: rafiki.v1.Control.ListRepos:output_type -> rafiki.v1.ListReposResponse
-	136, // 324: rafiki.v1.Control.RefreshRepo:output_type -> rafiki.v1.RefreshRepoResponse
-	133, // 325: rafiki.v1.Control.SetRepo:output_type -> rafiki.v1.SetRepoResponse
-	138, // 326: rafiki.v1.Control.RemoveRepo:output_type -> rafiki.v1.RemoveRepoResponse
-	142, // 327: rafiki.v1.Control.ListPresets:output_type -> rafiki.v1.ListPresetsResponse
-	144, // 328: rafiki.v1.Control.GetPreset:output_type -> rafiki.v1.GetPresetResponse
-	146, // 329: rafiki.v1.Control.PutPreset:output_type -> rafiki.v1.PutPresetResponse
-	148, // 330: rafiki.v1.Control.DeletePreset:output_type -> rafiki.v1.DeletePresetResponse
-	151, // 331: rafiki.v1.Control.Recall:output_type -> rafiki.v1.RecallResponse
-	153, // 332: rafiki.v1.Control.RecallContext:output_type -> rafiki.v1.RecallContextResponse
-	156, // 333: rafiki.v1.Control.GetMemory:output_type -> rafiki.v1.GetMemoryResponse
-	158, // 334: rafiki.v1.Control.MemoryTree:output_type -> rafiki.v1.MemoryTreeResponse
-	160, // 335: rafiki.v1.Control.PutMemory:output_type -> rafiki.v1.PutMemoryResponse
-	162, // 336: rafiki.v1.Control.DeleteMemory:output_type -> rafiki.v1.DeleteMemoryResponse
-	164, // 337: rafiki.v1.Control.RecallBackfill:output_type -> rafiki.v1.RecallBackfillResponse
-	166, // 338: rafiki.v1.Control.RecallStatus:output_type -> rafiki.v1.RecallStatusResponse
-	56,  // 339: rafiki.v1.Control.ConversationSearch:output_type -> rafiki.v1.ConversationSearchResponse
-	59,  // 340: rafiki.v1.Control.ListConversations:output_type -> rafiki.v1.ListConversationsResponse
-	62,  // 341: rafiki.v1.Control.ConversationExport:output_type -> rafiki.v1.ConversationExportResponse
-	67,  // 342: rafiki.v1.Control.ConversationQuery:output_type -> rafiki.v1.ConversationQueryResponse
-	70,  // 343: rafiki.v1.Control.ConversationReview:output_type -> rafiki.v1.ConversationReviewResponse
-	74,  // 344: rafiki.v1.Control.ConversationFindings:output_type -> rafiki.v1.ConversationFindingsResponse
-	83,  // 345: rafiki.v1.Control.DarajaLaunch:output_type -> rafiki.v1.DarajaLaunchResponse
-	85,  // 346: rafiki.v1.Control.DarajaSend:output_type -> rafiki.v1.DarajaSendResponse
-	87,  // 347: rafiki.v1.Control.DarajaWatch:output_type -> rafiki.v1.DarajaWatchResponse
-	169, // 348: rafiki.v1.Control.ListProviderBans:output_type -> rafiki.v1.ListProviderBansResponse
-	171, // 349: rafiki.v1.Control.BanProvider:output_type -> rafiki.v1.BanProviderResponse
-	173, // 350: rafiki.v1.Control.UnbanProvider:output_type -> rafiki.v1.UnbanProviderResponse
-	176, // 351: rafiki.v1.Control.ListRoutes:output_type -> rafiki.v1.ListRoutesResponse
-	178, // 352: rafiki.v1.Control.SetRoute:output_type -> rafiki.v1.SetRouteResponse
-	180, // 353: rafiki.v1.Control.DeleteRoute:output_type -> rafiki.v1.DeleteRouteResponse
-	183, // 354: rafiki.v1.Control.ListModelAliases:output_type -> rafiki.v1.ListModelAliasesResponse
-	185, // 355: rafiki.v1.Control.PutModelAlias:output_type -> rafiki.v1.PutModelAliasResponse
-	187, // 356: rafiki.v1.Control.DeleteModelAlias:output_type -> rafiki.v1.DeleteModelAliasResponse
-	23,  // 357: rafiki.v1.Control.Report:output_type -> rafiki.v1.ReportResponse
-	25,  // 358: rafiki.v1.Control.Receive:output_type -> rafiki.v1.ScriptMessage
-	27,  // 359: rafiki.v1.Control.SetResult:output_type -> rafiki.v1.SetResultResponse
-	189, // 360: rafiki.v1.Control.Resume:output_type -> rafiki.v1.ResumeResponse
-	191, // 361: rafiki.v1.Control.CloseAllExited:output_type -> rafiki.v1.CloseAllExitedResponse
-	193, // 362: rafiki.v1.Control.SetLabels:output_type -> rafiki.v1.SetLabelsResponse
-	195, // 363: rafiki.v1.Control.Status:output_type -> rafiki.v1.StatusResponse
-	197, // 364: rafiki.v1.Control.Search:output_type -> rafiki.v1.SearchResponse
-	199, // 365: rafiki.v1.Control.ShutdownDaemon:output_type -> rafiki.v1.ShutdownDaemonResponse
-	201, // 366: rafiki.v1.Control.ModelInfo:output_type -> rafiki.v1.ModelInfoResponse
-	97,  // 367: rafiki.v1.Control.CreateSandbox:output_type -> rafiki.v1.CreateSandboxResponse
-	104, // 368: rafiki.v1.Control.SyncPath:output_type -> rafiki.v1.SyncPathResponse
-	106, // 369: rafiki.v1.Control.SyncRepo:output_type -> rafiki.v1.SyncRepoResponse
-	99,  // 370: rafiki.v1.Control.ListSandboxes:output_type -> rafiki.v1.ListSandboxesResponse
-	101, // 371: rafiki.v1.Control.RemoveSandbox:output_type -> rafiki.v1.RemoveSandboxResponse
-	204, // 372: rafiki.v1.Control.ModelRoutes:output_type -> rafiki.v1.ModelRoutesResponse
-	206, // 373: rafiki.v1.Control.ConversationStats:output_type -> rafiki.v1.ConversationStatsResponse
-	208, // 374: rafiki.v1.Control.EnrollExecutor:output_type -> rafiki.v1.EnrollExecutorResponse
-	210, // 375: rafiki.v1.Control.CreateExecutor:output_type -> rafiki.v1.CreateExecutorResponse
-	212, // 376: rafiki.v1.Control.LabelExecutor:output_type -> rafiki.v1.LabelExecutorResponse
-	214, // 377: rafiki.v1.Control.DisableExecutor:output_type -> rafiki.v1.DisableExecutorResponse
-	216, // 378: rafiki.v1.Control.EnableExecutor:output_type -> rafiki.v1.EnableExecutorResponse
-	218, // 379: rafiki.v1.Control.DeleteExecutor:output_type -> rafiki.v1.DeleteExecutorResponse
-	220, // 380: rafiki.v1.Control.ExecutorSession:output_type -> rafiki.v1.ExecutorSessionEvent
-	223, // 381: rafiki.v1.Control.CreateUser:output_type -> rafiki.v1.CreateUserResponse
-	225, // 382: rafiki.v1.Control.ListUsers:output_type -> rafiki.v1.ListUsersResponse
-	228, // 383: rafiki.v1.Control.RemoveUser:output_type -> rafiki.v1.RemoveUserResponse
-	230, // 384: rafiki.v1.Control.UpdateUser:output_type -> rafiki.v1.UpdateUserResponse
-	233, // 385: rafiki.v1.Control.MintToken:output_type -> rafiki.v1.MintTokenResponse
-	235, // 386: rafiki.v1.Control.ListTokens:output_type -> rafiki.v1.ListTokensResponse
-	237, // 387: rafiki.v1.Control.RevokeToken:output_type -> rafiki.v1.RevokeTokenResponse
-	239, // 388: rafiki.v1.Control.BeginProviderLogin:output_type -> rafiki.v1.BeginProviderLoginResponse
-	241, // 389: rafiki.v1.Control.CompleteProviderLogin:output_type -> rafiki.v1.CompleteProviderLoginResponse
-	243, // 390: rafiki.v1.Control.DeleteProviderCredential:output_type -> rafiki.v1.DeleteProviderCredentialResponse
-	245, // 391: rafiki.v1.Control.BeginMcpLogin:output_type -> rafiki.v1.BeginMcpLoginResponse
-	247, // 392: rafiki.v1.Control.CompleteMcpLogin:output_type -> rafiki.v1.CompleteMcpLoginResponse
-	249, // 393: rafiki.v1.Control.DeleteMcpCredential:output_type -> rafiki.v1.DeleteMcpCredentialResponse
-	255, // 394: rafiki.v1.Control.GetStreams:output_type -> rafiki.v1.GetStreamsResponse
-	257, // 395: rafiki.v1.Control.SendFrame:output_type -> rafiki.v1.SendFrameResponse
-	260, // 396: rafiki.v1.Control.Tag:output_type -> rafiki.v1.TagResponse
-	262, // 397: rafiki.v1.Control.Untag:output_type -> rafiki.v1.UntagResponse
-	264, // 398: rafiki.v1.Control.ListTags:output_type -> rafiki.v1.ListTagsResponse
-	77,  // 399: rafiki.v1.Control.InstallExecutor:output_type -> rafiki.v1.InstallExecutorResponse
-	79,  // 400: rafiki.v1.Control.UninstallExecutor:output_type -> rafiki.v1.UninstallExecutorResponse
-	251, // 401: rafiki.v1.Login.BeginLogin:output_type -> rafiki.v1.BeginLoginResponse
-	253, // 402: rafiki.v1.Login.CompleteLogin:output_type -> rafiki.v1.CompleteLoginResponse
-	298, // [298:403] is the sub-list for method output_type
-	193, // [193:298] is the sub-list for method input_type
-	193, // [193:193] is the sub-list for extension type_name
-	193, // [193:193] is the sub-list for extension extendee
-	0,   // [0:193] is the sub-list for field type_name
+	308, // 126: rafiki.v1.RecallHit.when:type_name -> google.protobuf.Timestamp
+	308, // 127: rafiki.v1.RecallHit.updated_at:type_name -> google.protobuf.Timestamp
+	308, // 128: rafiki.v1.RecallHit.verified_at:type_name -> google.protobuf.Timestamp
+	308, // 129: rafiki.v1.RecallHit.valid_until:type_name -> google.protobuf.Timestamp
+	308, // 130: rafiki.v1.RecallRequest.since:type_name -> google.protobuf.Timestamp
+	308, // 131: rafiki.v1.RecallRequest.until:type_name -> google.protobuf.Timestamp
+	308, // 132: rafiki.v1.RecallRequest.verified_since:type_name -> google.protobuf.Timestamp
+	149, // 133: rafiki.v1.RecallResponse.hits:type_name -> rafiki.v1.RecallHit
+	308, // 134: rafiki.v1.MemoryRow.created_at:type_name -> google.protobuf.Timestamp
+	308, // 135: rafiki.v1.MemoryRow.updated_at:type_name -> google.protobuf.Timestamp
+	308, // 136: rafiki.v1.MemoryRow.verified_at:type_name -> google.protobuf.Timestamp
+	308, // 137: rafiki.v1.MemoryRow.valid_until:type_name -> google.protobuf.Timestamp
+	308, // 138: rafiki.v1.MemoryRow.read_at:type_name -> google.protobuf.Timestamp
+	154, // 139: rafiki.v1.GetMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
+	154, // 140: rafiki.v1.MemoryTreeResponse.memories:type_name -> rafiki.v1.MemoryRow
+	308, // 141: rafiki.v1.PutMemoryRequest.valid_until:type_name -> google.protobuf.Timestamp
+	154, // 142: rafiki.v1.PutMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
+	154, // 143: rafiki.v1.EditMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
+	154, // 144: rafiki.v1.AppendMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
+	154, // 145: rafiki.v1.VerifyMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
+	179, // 146: rafiki.v1.MemoryPathsResponse.paths:type_name -> rafiki.v1.MemoryPath
+	154, // 147: rafiki.v1.MoveMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
+	154, // 148: rafiki.v1.CopyMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
+	308, // 149: rafiki.v1.MemoryPath.updated_at:type_name -> google.protobuf.Timestamp
+	308, // 150: rafiki.v1.RecallBackfillRequest.since:type_name -> google.protobuf.Timestamp
+	308, // 151: rafiki.v1.RecallStatusResponse.backfill_since:type_name -> google.protobuf.Timestamp
+	308, // 152: rafiki.v1.ProviderBan.created_at:type_name -> google.protobuf.Timestamp
+	308, // 153: rafiki.v1.ProviderBan.expires_at:type_name -> google.protobuf.Timestamp
+	184, // 154: rafiki.v1.ListProviderBansResponse.bans:type_name -> rafiki.v1.ProviderBan
+	310, // 155: rafiki.v1.BanProviderRequest.duration:type_name -> google.protobuf.Duration
+	184, // 156: rafiki.v1.BanProviderResponse.ban:type_name -> rafiki.v1.ProviderBan
+	308, // 157: rafiki.v1.RouteRow.created_at:type_name -> google.protobuf.Timestamp
+	191, // 158: rafiki.v1.ListRoutesResponse.rows:type_name -> rafiki.v1.RouteRow
+	191, // 159: rafiki.v1.SetRouteResponse.row:type_name -> rafiki.v1.RouteRow
+	308, // 160: rafiki.v1.ModelAliasRow.created_at:type_name -> google.protobuf.Timestamp
+	308, // 161: rafiki.v1.ModelAliasRow.updated_at:type_name -> google.protobuf.Timestamp
+	198, // 162: rafiki.v1.ListModelAliasesResponse.rows:type_name -> rafiki.v1.ModelAliasRow
+	198, // 163: rafiki.v1.PutModelAliasResponse.row:type_name -> rafiki.v1.ModelAliasRow
+	310, // 164: rafiki.v1.CloseAllExitedRequest.older_than:type_name -> google.protobuf.Duration
+	299, // 165: rafiki.v1.SetLabelsRequest.set:type_name -> rafiki.v1.SetLabelsRequest.SetEntry
+	300, // 166: rafiki.v1.SetLabelsResponse.labels:type_name -> rafiki.v1.SetLabelsResponse.LabelsEntry
+	308, // 167: rafiki.v1.StatusResponse.started_at:type_name -> google.protobuf.Timestamp
+	301, // 168: rafiki.v1.StatusResponse.children:type_name -> rafiki.v1.StatusResponse.ChildCounts
+	302, // 169: rafiki.v1.SearchRequest.session_filter:type_name -> rafiki.v1.SearchRequest.SearchSessionFilter
+	304, // 170: rafiki.v1.SearchResponse.hits:type_name -> rafiki.v1.SearchResponse.SearchHit
+	310, // 171: rafiki.v1.SearchResponse.elapsed:type_name -> google.protobuf.Duration
+	310, // 172: rafiki.v1.RouteEndpoint.p50_latency:type_name -> google.protobuf.Duration
+	220, // 173: rafiki.v1.ModelRoutesResponse.endpoints:type_name -> rafiki.v1.RouteEndpoint
+	308, // 174: rafiki.v1.ConversationStatsRequest.since:type_name -> google.protobuf.Timestamp
+	308, // 175: rafiki.v1.ConversationStatsRequest.until:type_name -> google.protobuf.Timestamp
+	305, // 176: rafiki.v1.EnrollExecutorRequest.labels:type_name -> rafiki.v1.EnrollExecutorRequest.LabelsEntry
+	310, // 177: rafiki.v1.EnrollExecutorRequest.ttl:type_name -> google.protobuf.Duration
+	306, // 178: rafiki.v1.CreateExecutorRequest.labels:type_name -> rafiki.v1.CreateExecutorRequest.LabelsEntry
+	307, // 179: rafiki.v1.LabelExecutorRequest.set:type_name -> rafiki.v1.LabelExecutorRequest.SetEntry
+	75,  // 180: rafiki.v1.LabelExecutorResponse.executor:type_name -> rafiki.v1.ExecutorRow
+	238, // 181: rafiki.v1.ExecutorSessionEvent.ready:type_name -> rafiki.v1.ExecutorSessionReady
+	308, // 182: rafiki.v1.CreateUserResponse.created_at:type_name -> google.protobuf.Timestamp
+	243, // 183: rafiki.v1.ListUsersResponse.users:type_name -> rafiki.v1.UserRow
+	308, // 184: rafiki.v1.UserRow.created_at:type_name -> google.protobuf.Timestamp
+	308, // 185: rafiki.v1.UserRow.deleted_at:type_name -> google.protobuf.Timestamp
+	243, // 186: rafiki.v1.UpdateUserResponse.user:type_name -> rafiki.v1.UserRow
+	308, // 187: rafiki.v1.TokenRow.created_at:type_name -> google.protobuf.Timestamp
+	308, // 188: rafiki.v1.TokenRow.expires_at:type_name -> google.protobuf.Timestamp
+	308, // 189: rafiki.v1.TokenRow.revoked_at:type_name -> google.protobuf.Timestamp
+	310, // 190: rafiki.v1.MintTokenRequest.ttl:type_name -> google.protobuf.Duration
+	248, // 191: rafiki.v1.MintTokenResponse.info:type_name -> rafiki.v1.TokenRow
+	248, // 192: rafiki.v1.ListTokensResponse.tokens:type_name -> rafiki.v1.TokenRow
+	248, // 193: rafiki.v1.RevokeTokenResponse.info:type_name -> rafiki.v1.TokenRow
+	262, // 194: rafiki.v1.CompleteMcpLoginResponse.continuation:type_name -> rafiki.v1.BeginMcpLoginResponse
+	308, // 195: rafiki.v1.CompleteLoginResponse.expires_at:type_name -> google.protobuf.Timestamp
+	9,   // 196: rafiki.v1.TagRow.scope:type_name -> rafiki.v1.TagScope
+	308, // 197: rafiki.v1.TagRow.created_at:type_name -> google.protobuf.Timestamp
+	308, // 198: rafiki.v1.TagRow.superseded_at:type_name -> google.protobuf.Timestamp
+	308, // 199: rafiki.v1.TagRow.deleted_at:type_name -> google.protobuf.Timestamp
+	9,   // 200: rafiki.v1.TagRequest.scope:type_name -> rafiki.v1.TagScope
+	275, // 201: rafiki.v1.TagResponse.tag:type_name -> rafiki.v1.TagRow
+	275, // 202: rafiki.v1.ListTagsResponse.rows:type_name -> rafiki.v1.TagRow
+	1,   // 203: rafiki.v1.ScriptMessage.Text.mode:type_name -> rafiki.v1.SendMode
+	313, // 204: rafiki.v1.ScriptMessage.Text.attachments:type_name -> rafiki.v1.ImageBlock
+	308, // 205: rafiki.v1.SearchRequest.SearchSessionFilter.since:type_name -> google.protobuf.Timestamp
+	303, // 206: rafiki.v1.SearchRequest.SearchSessionFilter.labels:type_name -> rafiki.v1.SearchRequest.SearchSessionFilter.LabelsEntry
+	308, // 207: rafiki.v1.SearchResponse.SearchHit.timestamp:type_name -> google.protobuf.Timestamp
+	10,  // 208: rafiki.v1.Control.GetHistory:input_type -> rafiki.v1.GetHistoryRequest
+	14,  // 209: rafiki.v1.Control.StreamEvents:input_type -> rafiki.v1.StreamEventsRequest
+	20,  // 210: rafiki.v1.Control.Send:input_type -> rafiki.v1.SendRequest
+	29,  // 211: rafiki.v1.Control.ListChildren:input_type -> rafiki.v1.ListChildrenRequest
+	31,  // 212: rafiki.v1.Control.GetChild:input_type -> rafiki.v1.GetChildRequest
+	34,  // 213: rafiki.v1.Control.Spawn:input_type -> rafiki.v1.SpawnRequest
+	36,  // 214: rafiki.v1.Control.Kill:input_type -> rafiki.v1.KillRequest
+	38,  // 215: rafiki.v1.Control.Close:input_type -> rafiki.v1.CloseRequest
+	40,  // 216: rafiki.v1.Control.SetBudget:input_type -> rafiki.v1.SetBudgetRequest
+	42,  // 217: rafiki.v1.Control.Rename:input_type -> rafiki.v1.RenameRequest
+	44,  // 218: rafiki.v1.Control.Notify:input_type -> rafiki.v1.NotifyRequest
+	46,  // 219: rafiki.v1.Control.SetRouting:input_type -> rafiki.v1.SetRoutingRequest
+	49,  // 220: rafiki.v1.Control.ListTasks:input_type -> rafiki.v1.ListTasksRequest
+	52,  // 221: rafiki.v1.Control.ListModels:input_type -> rafiki.v1.ListModelsRequest
+	80,  // 222: rafiki.v1.Control.ListExecutors:input_type -> rafiki.v1.ListExecutorsRequest
+	91,  // 223: rafiki.v1.Control.GetRateLimitStatus:input_type -> rafiki.v1.GetRateLimitStatusRequest
+	109, // 224: rafiki.v1.Control.ListSkills:input_type -> rafiki.v1.ListSkillsRequest
+	111, // 225: rafiki.v1.Control.GetSkill:input_type -> rafiki.v1.GetSkillRequest
+	113, // 226: rafiki.v1.Control.DeleteSkill:input_type -> rafiki.v1.DeleteSkillRequest
+	115, // 227: rafiki.v1.Control.SetSkillEnabled:input_type -> rafiki.v1.SetSkillEnabledRequest
+	118, // 228: rafiki.v1.Control.ListPymodules:input_type -> rafiki.v1.ListPymodulesRequest
+	120, // 229: rafiki.v1.Control.GetPymodule:input_type -> rafiki.v1.GetPymoduleRequest
+	122, // 230: rafiki.v1.Control.PutPymodule:input_type -> rafiki.v1.PutPymoduleRequest
+	124, // 231: rafiki.v1.Control.DeletePymodule:input_type -> rafiki.v1.DeletePymoduleRequest
+	127, // 232: rafiki.v1.Control.AddRepo:input_type -> rafiki.v1.AddRepoRequest
+	129, // 233: rafiki.v1.Control.ListRepos:input_type -> rafiki.v1.ListReposRequest
+	131, // 234: rafiki.v1.Control.RefreshRepo:input_type -> rafiki.v1.RefreshRepoRequest
+	132, // 235: rafiki.v1.Control.SetRepo:input_type -> rafiki.v1.SetRepoRequest
+	137, // 236: rafiki.v1.Control.RemoveRepo:input_type -> rafiki.v1.RemoveRepoRequest
+	141, // 237: rafiki.v1.Control.ListPresets:input_type -> rafiki.v1.ListPresetsRequest
+	143, // 238: rafiki.v1.Control.GetPreset:input_type -> rafiki.v1.GetPresetRequest
+	145, // 239: rafiki.v1.Control.PutPreset:input_type -> rafiki.v1.PutPresetRequest
+	147, // 240: rafiki.v1.Control.DeletePreset:input_type -> rafiki.v1.DeletePresetRequest
+	150, // 241: rafiki.v1.Control.Recall:input_type -> rafiki.v1.RecallRequest
+	152, // 242: rafiki.v1.Control.RecallContext:input_type -> rafiki.v1.RecallContextRequest
+	155, // 243: rafiki.v1.Control.GetMemory:input_type -> rafiki.v1.GetMemoryRequest
+	157, // 244: rafiki.v1.Control.MemoryTree:input_type -> rafiki.v1.MemoryTreeRequest
+	159, // 245: rafiki.v1.Control.PutMemory:input_type -> rafiki.v1.PutMemoryRequest
+	161, // 246: rafiki.v1.Control.DeleteMemory:input_type -> rafiki.v1.DeleteMemoryRequest
+	163, // 247: rafiki.v1.Control.EditMemory:input_type -> rafiki.v1.EditMemoryRequest
+	165, // 248: rafiki.v1.Control.AppendMemory:input_type -> rafiki.v1.AppendMemoryRequest
+	167, // 249: rafiki.v1.Control.VerifyMemory:input_type -> rafiki.v1.VerifyMemoryRequest
+	169, // 250: rafiki.v1.Control.MemoryPaths:input_type -> rafiki.v1.MemoryPathsRequest
+	171, // 251: rafiki.v1.Control.MoveMemory:input_type -> rafiki.v1.MoveMemoryRequest
+	173, // 252: rafiki.v1.Control.CopyMemory:input_type -> rafiki.v1.CopyMemoryRequest
+	175, // 253: rafiki.v1.Control.DeleteMemoryTree:input_type -> rafiki.v1.DeleteMemoryTreeRequest
+	177, // 254: rafiki.v1.Control.DeleteMemories:input_type -> rafiki.v1.DeleteMemoriesRequest
+	180, // 255: rafiki.v1.Control.RecallBackfill:input_type -> rafiki.v1.RecallBackfillRequest
+	182, // 256: rafiki.v1.Control.RecallStatus:input_type -> rafiki.v1.RecallStatusRequest
+	54,  // 257: rafiki.v1.Control.ConversationSearch:input_type -> rafiki.v1.ConversationSearchRequest
+	57,  // 258: rafiki.v1.Control.ListConversations:input_type -> rafiki.v1.ListConversationsRequest
+	60,  // 259: rafiki.v1.Control.ConversationExport:input_type -> rafiki.v1.ConversationExportRequest
+	63,  // 260: rafiki.v1.Control.ConversationQuery:input_type -> rafiki.v1.ConversationQueryRequest
+	68,  // 261: rafiki.v1.Control.ConversationReview:input_type -> rafiki.v1.ConversationReviewRequest
+	71,  // 262: rafiki.v1.Control.ConversationFindings:input_type -> rafiki.v1.ConversationFindingsRequest
+	82,  // 263: rafiki.v1.Control.DarajaLaunch:input_type -> rafiki.v1.DarajaLaunchRequest
+	84,  // 264: rafiki.v1.Control.DarajaSend:input_type -> rafiki.v1.DarajaSendRequest
+	86,  // 265: rafiki.v1.Control.DarajaWatch:input_type -> rafiki.v1.DarajaWatchRequest
+	185, // 266: rafiki.v1.Control.ListProviderBans:input_type -> rafiki.v1.ListProviderBansRequest
+	187, // 267: rafiki.v1.Control.BanProvider:input_type -> rafiki.v1.BanProviderRequest
+	189, // 268: rafiki.v1.Control.UnbanProvider:input_type -> rafiki.v1.UnbanProviderRequest
+	192, // 269: rafiki.v1.Control.ListRoutes:input_type -> rafiki.v1.ListRoutesRequest
+	194, // 270: rafiki.v1.Control.SetRoute:input_type -> rafiki.v1.SetRouteRequest
+	196, // 271: rafiki.v1.Control.DeleteRoute:input_type -> rafiki.v1.DeleteRouteRequest
+	199, // 272: rafiki.v1.Control.ListModelAliases:input_type -> rafiki.v1.ListModelAliasesRequest
+	201, // 273: rafiki.v1.Control.PutModelAlias:input_type -> rafiki.v1.PutModelAliasRequest
+	203, // 274: rafiki.v1.Control.DeleteModelAlias:input_type -> rafiki.v1.DeleteModelAliasRequest
+	22,  // 275: rafiki.v1.Control.Report:input_type -> rafiki.v1.ReportRequest
+	24,  // 276: rafiki.v1.Control.Receive:input_type -> rafiki.v1.ReceiveRequest
+	26,  // 277: rafiki.v1.Control.SetResult:input_type -> rafiki.v1.SetResultRequest
+	205, // 278: rafiki.v1.Control.Resume:input_type -> rafiki.v1.ResumeRequest
+	207, // 279: rafiki.v1.Control.CloseAllExited:input_type -> rafiki.v1.CloseAllExitedRequest
+	209, // 280: rafiki.v1.Control.SetLabels:input_type -> rafiki.v1.SetLabelsRequest
+	211, // 281: rafiki.v1.Control.Status:input_type -> rafiki.v1.StatusRequest
+	213, // 282: rafiki.v1.Control.Search:input_type -> rafiki.v1.SearchRequest
+	215, // 283: rafiki.v1.Control.ShutdownDaemon:input_type -> rafiki.v1.ShutdownDaemonRequest
+	217, // 284: rafiki.v1.Control.ModelInfo:input_type -> rafiki.v1.ModelInfoRequest
+	96,  // 285: rafiki.v1.Control.CreateSandbox:input_type -> rafiki.v1.CreateSandboxRequest
+	103, // 286: rafiki.v1.Control.SyncPath:input_type -> rafiki.v1.SyncPathRequest
+	105, // 287: rafiki.v1.Control.SyncRepo:input_type -> rafiki.v1.SyncRepoRequest
+	98,  // 288: rafiki.v1.Control.ListSandboxes:input_type -> rafiki.v1.ListSandboxesRequest
+	100, // 289: rafiki.v1.Control.RemoveSandbox:input_type -> rafiki.v1.RemoveSandboxRequest
+	219, // 290: rafiki.v1.Control.ModelRoutes:input_type -> rafiki.v1.ModelRoutesRequest
+	222, // 291: rafiki.v1.Control.ConversationStats:input_type -> rafiki.v1.ConversationStatsRequest
+	224, // 292: rafiki.v1.Control.EnrollExecutor:input_type -> rafiki.v1.EnrollExecutorRequest
+	226, // 293: rafiki.v1.Control.CreateExecutor:input_type -> rafiki.v1.CreateExecutorRequest
+	228, // 294: rafiki.v1.Control.LabelExecutor:input_type -> rafiki.v1.LabelExecutorRequest
+	230, // 295: rafiki.v1.Control.DisableExecutor:input_type -> rafiki.v1.DisableExecutorRequest
+	232, // 296: rafiki.v1.Control.EnableExecutor:input_type -> rafiki.v1.EnableExecutorRequest
+	234, // 297: rafiki.v1.Control.DeleteExecutor:input_type -> rafiki.v1.DeleteExecutorRequest
+	236, // 298: rafiki.v1.Control.ExecutorSession:input_type -> rafiki.v1.ExecutorSessionRequest
+	239, // 299: rafiki.v1.Control.CreateUser:input_type -> rafiki.v1.CreateUserRequest
+	241, // 300: rafiki.v1.Control.ListUsers:input_type -> rafiki.v1.ListUsersRequest
+	244, // 301: rafiki.v1.Control.RemoveUser:input_type -> rafiki.v1.RemoveUserRequest
+	246, // 302: rafiki.v1.Control.UpdateUser:input_type -> rafiki.v1.UpdateUserRequest
+	249, // 303: rafiki.v1.Control.MintToken:input_type -> rafiki.v1.MintTokenRequest
+	251, // 304: rafiki.v1.Control.ListTokens:input_type -> rafiki.v1.ListTokensRequest
+	253, // 305: rafiki.v1.Control.RevokeToken:input_type -> rafiki.v1.RevokeTokenRequest
+	255, // 306: rafiki.v1.Control.BeginProviderLogin:input_type -> rafiki.v1.BeginProviderLoginRequest
+	257, // 307: rafiki.v1.Control.CompleteProviderLogin:input_type -> rafiki.v1.CompleteProviderLoginRequest
+	259, // 308: rafiki.v1.Control.DeleteProviderCredential:input_type -> rafiki.v1.DeleteProviderCredentialRequest
+	261, // 309: rafiki.v1.Control.BeginMcpLogin:input_type -> rafiki.v1.BeginMcpLoginRequest
+	263, // 310: rafiki.v1.Control.CompleteMcpLogin:input_type -> rafiki.v1.CompleteMcpLoginRequest
+	265, // 311: rafiki.v1.Control.DeleteMcpCredential:input_type -> rafiki.v1.DeleteMcpCredentialRequest
+	271, // 312: rafiki.v1.Control.GetStreams:input_type -> rafiki.v1.GetStreamsRequest
+	273, // 313: rafiki.v1.Control.SendFrame:input_type -> rafiki.v1.SendFrameRequest
+	276, // 314: rafiki.v1.Control.Tag:input_type -> rafiki.v1.TagRequest
+	278, // 315: rafiki.v1.Control.Untag:input_type -> rafiki.v1.UntagRequest
+	280, // 316: rafiki.v1.Control.ListTags:input_type -> rafiki.v1.ListTagsRequest
+	76,  // 317: rafiki.v1.Control.InstallExecutor:input_type -> rafiki.v1.InstallExecutorRequest
+	78,  // 318: rafiki.v1.Control.UninstallExecutor:input_type -> rafiki.v1.UninstallExecutorRequest
+	267, // 319: rafiki.v1.Login.BeginLogin:input_type -> rafiki.v1.BeginLoginRequest
+	269, // 320: rafiki.v1.Login.CompleteLogin:input_type -> rafiki.v1.CompleteLoginRequest
+	11,  // 321: rafiki.v1.Control.GetHistory:output_type -> rafiki.v1.GetHistoryResponse
+	309, // 322: rafiki.v1.Control.StreamEvents:output_type -> rafiki.v1.Event
+	21,  // 323: rafiki.v1.Control.Send:output_type -> rafiki.v1.SendResponse
+	30,  // 324: rafiki.v1.Control.ListChildren:output_type -> rafiki.v1.ListChildrenResponse
+	32,  // 325: rafiki.v1.Control.GetChild:output_type -> rafiki.v1.GetChildResponse
+	35,  // 326: rafiki.v1.Control.Spawn:output_type -> rafiki.v1.SpawnResponse
+	37,  // 327: rafiki.v1.Control.Kill:output_type -> rafiki.v1.KillResponse
+	39,  // 328: rafiki.v1.Control.Close:output_type -> rafiki.v1.CloseResponse
+	41,  // 329: rafiki.v1.Control.SetBudget:output_type -> rafiki.v1.SetBudgetResponse
+	43,  // 330: rafiki.v1.Control.Rename:output_type -> rafiki.v1.RenameResponse
+	45,  // 331: rafiki.v1.Control.Notify:output_type -> rafiki.v1.NotifyResponse
+	47,  // 332: rafiki.v1.Control.SetRouting:output_type -> rafiki.v1.SetRoutingResponse
+	50,  // 333: rafiki.v1.Control.ListTasks:output_type -> rafiki.v1.ListTasksResponse
+	53,  // 334: rafiki.v1.Control.ListModels:output_type -> rafiki.v1.ListModelsResponse
+	81,  // 335: rafiki.v1.Control.ListExecutors:output_type -> rafiki.v1.ListExecutorsResponse
+	92,  // 336: rafiki.v1.Control.GetRateLimitStatus:output_type -> rafiki.v1.GetRateLimitStatusResponse
+	110, // 337: rafiki.v1.Control.ListSkills:output_type -> rafiki.v1.ListSkillsResponse
+	112, // 338: rafiki.v1.Control.GetSkill:output_type -> rafiki.v1.GetSkillResponse
+	114, // 339: rafiki.v1.Control.DeleteSkill:output_type -> rafiki.v1.DeleteSkillResponse
+	116, // 340: rafiki.v1.Control.SetSkillEnabled:output_type -> rafiki.v1.SetSkillEnabledResponse
+	119, // 341: rafiki.v1.Control.ListPymodules:output_type -> rafiki.v1.ListPymodulesResponse
+	121, // 342: rafiki.v1.Control.GetPymodule:output_type -> rafiki.v1.GetPymoduleResponse
+	123, // 343: rafiki.v1.Control.PutPymodule:output_type -> rafiki.v1.PutPymoduleResponse
+	125, // 344: rafiki.v1.Control.DeletePymodule:output_type -> rafiki.v1.DeletePymoduleResponse
+	128, // 345: rafiki.v1.Control.AddRepo:output_type -> rafiki.v1.AddRepoResponse
+	130, // 346: rafiki.v1.Control.ListRepos:output_type -> rafiki.v1.ListReposResponse
+	136, // 347: rafiki.v1.Control.RefreshRepo:output_type -> rafiki.v1.RefreshRepoResponse
+	133, // 348: rafiki.v1.Control.SetRepo:output_type -> rafiki.v1.SetRepoResponse
+	138, // 349: rafiki.v1.Control.RemoveRepo:output_type -> rafiki.v1.RemoveRepoResponse
+	142, // 350: rafiki.v1.Control.ListPresets:output_type -> rafiki.v1.ListPresetsResponse
+	144, // 351: rafiki.v1.Control.GetPreset:output_type -> rafiki.v1.GetPresetResponse
+	146, // 352: rafiki.v1.Control.PutPreset:output_type -> rafiki.v1.PutPresetResponse
+	148, // 353: rafiki.v1.Control.DeletePreset:output_type -> rafiki.v1.DeletePresetResponse
+	151, // 354: rafiki.v1.Control.Recall:output_type -> rafiki.v1.RecallResponse
+	153, // 355: rafiki.v1.Control.RecallContext:output_type -> rafiki.v1.RecallContextResponse
+	156, // 356: rafiki.v1.Control.GetMemory:output_type -> rafiki.v1.GetMemoryResponse
+	158, // 357: rafiki.v1.Control.MemoryTree:output_type -> rafiki.v1.MemoryTreeResponse
+	160, // 358: rafiki.v1.Control.PutMemory:output_type -> rafiki.v1.PutMemoryResponse
+	162, // 359: rafiki.v1.Control.DeleteMemory:output_type -> rafiki.v1.DeleteMemoryResponse
+	164, // 360: rafiki.v1.Control.EditMemory:output_type -> rafiki.v1.EditMemoryResponse
+	166, // 361: rafiki.v1.Control.AppendMemory:output_type -> rafiki.v1.AppendMemoryResponse
+	168, // 362: rafiki.v1.Control.VerifyMemory:output_type -> rafiki.v1.VerifyMemoryResponse
+	170, // 363: rafiki.v1.Control.MemoryPaths:output_type -> rafiki.v1.MemoryPathsResponse
+	172, // 364: rafiki.v1.Control.MoveMemory:output_type -> rafiki.v1.MoveMemoryResponse
+	174, // 365: rafiki.v1.Control.CopyMemory:output_type -> rafiki.v1.CopyMemoryResponse
+	176, // 366: rafiki.v1.Control.DeleteMemoryTree:output_type -> rafiki.v1.DeleteMemoryTreeResponse
+	178, // 367: rafiki.v1.Control.DeleteMemories:output_type -> rafiki.v1.DeleteMemoriesResponse
+	181, // 368: rafiki.v1.Control.RecallBackfill:output_type -> rafiki.v1.RecallBackfillResponse
+	183, // 369: rafiki.v1.Control.RecallStatus:output_type -> rafiki.v1.RecallStatusResponse
+	56,  // 370: rafiki.v1.Control.ConversationSearch:output_type -> rafiki.v1.ConversationSearchResponse
+	59,  // 371: rafiki.v1.Control.ListConversations:output_type -> rafiki.v1.ListConversationsResponse
+	62,  // 372: rafiki.v1.Control.ConversationExport:output_type -> rafiki.v1.ConversationExportResponse
+	67,  // 373: rafiki.v1.Control.ConversationQuery:output_type -> rafiki.v1.ConversationQueryResponse
+	70,  // 374: rafiki.v1.Control.ConversationReview:output_type -> rafiki.v1.ConversationReviewResponse
+	74,  // 375: rafiki.v1.Control.ConversationFindings:output_type -> rafiki.v1.ConversationFindingsResponse
+	83,  // 376: rafiki.v1.Control.DarajaLaunch:output_type -> rafiki.v1.DarajaLaunchResponse
+	85,  // 377: rafiki.v1.Control.DarajaSend:output_type -> rafiki.v1.DarajaSendResponse
+	87,  // 378: rafiki.v1.Control.DarajaWatch:output_type -> rafiki.v1.DarajaWatchResponse
+	186, // 379: rafiki.v1.Control.ListProviderBans:output_type -> rafiki.v1.ListProviderBansResponse
+	188, // 380: rafiki.v1.Control.BanProvider:output_type -> rafiki.v1.BanProviderResponse
+	190, // 381: rafiki.v1.Control.UnbanProvider:output_type -> rafiki.v1.UnbanProviderResponse
+	193, // 382: rafiki.v1.Control.ListRoutes:output_type -> rafiki.v1.ListRoutesResponse
+	195, // 383: rafiki.v1.Control.SetRoute:output_type -> rafiki.v1.SetRouteResponse
+	197, // 384: rafiki.v1.Control.DeleteRoute:output_type -> rafiki.v1.DeleteRouteResponse
+	200, // 385: rafiki.v1.Control.ListModelAliases:output_type -> rafiki.v1.ListModelAliasesResponse
+	202, // 386: rafiki.v1.Control.PutModelAlias:output_type -> rafiki.v1.PutModelAliasResponse
+	204, // 387: rafiki.v1.Control.DeleteModelAlias:output_type -> rafiki.v1.DeleteModelAliasResponse
+	23,  // 388: rafiki.v1.Control.Report:output_type -> rafiki.v1.ReportResponse
+	25,  // 389: rafiki.v1.Control.Receive:output_type -> rafiki.v1.ScriptMessage
+	27,  // 390: rafiki.v1.Control.SetResult:output_type -> rafiki.v1.SetResultResponse
+	206, // 391: rafiki.v1.Control.Resume:output_type -> rafiki.v1.ResumeResponse
+	208, // 392: rafiki.v1.Control.CloseAllExited:output_type -> rafiki.v1.CloseAllExitedResponse
+	210, // 393: rafiki.v1.Control.SetLabels:output_type -> rafiki.v1.SetLabelsResponse
+	212, // 394: rafiki.v1.Control.Status:output_type -> rafiki.v1.StatusResponse
+	214, // 395: rafiki.v1.Control.Search:output_type -> rafiki.v1.SearchResponse
+	216, // 396: rafiki.v1.Control.ShutdownDaemon:output_type -> rafiki.v1.ShutdownDaemonResponse
+	218, // 397: rafiki.v1.Control.ModelInfo:output_type -> rafiki.v1.ModelInfoResponse
+	97,  // 398: rafiki.v1.Control.CreateSandbox:output_type -> rafiki.v1.CreateSandboxResponse
+	104, // 399: rafiki.v1.Control.SyncPath:output_type -> rafiki.v1.SyncPathResponse
+	106, // 400: rafiki.v1.Control.SyncRepo:output_type -> rafiki.v1.SyncRepoResponse
+	99,  // 401: rafiki.v1.Control.ListSandboxes:output_type -> rafiki.v1.ListSandboxesResponse
+	101, // 402: rafiki.v1.Control.RemoveSandbox:output_type -> rafiki.v1.RemoveSandboxResponse
+	221, // 403: rafiki.v1.Control.ModelRoutes:output_type -> rafiki.v1.ModelRoutesResponse
+	223, // 404: rafiki.v1.Control.ConversationStats:output_type -> rafiki.v1.ConversationStatsResponse
+	225, // 405: rafiki.v1.Control.EnrollExecutor:output_type -> rafiki.v1.EnrollExecutorResponse
+	227, // 406: rafiki.v1.Control.CreateExecutor:output_type -> rafiki.v1.CreateExecutorResponse
+	229, // 407: rafiki.v1.Control.LabelExecutor:output_type -> rafiki.v1.LabelExecutorResponse
+	231, // 408: rafiki.v1.Control.DisableExecutor:output_type -> rafiki.v1.DisableExecutorResponse
+	233, // 409: rafiki.v1.Control.EnableExecutor:output_type -> rafiki.v1.EnableExecutorResponse
+	235, // 410: rafiki.v1.Control.DeleteExecutor:output_type -> rafiki.v1.DeleteExecutorResponse
+	237, // 411: rafiki.v1.Control.ExecutorSession:output_type -> rafiki.v1.ExecutorSessionEvent
+	240, // 412: rafiki.v1.Control.CreateUser:output_type -> rafiki.v1.CreateUserResponse
+	242, // 413: rafiki.v1.Control.ListUsers:output_type -> rafiki.v1.ListUsersResponse
+	245, // 414: rafiki.v1.Control.RemoveUser:output_type -> rafiki.v1.RemoveUserResponse
+	247, // 415: rafiki.v1.Control.UpdateUser:output_type -> rafiki.v1.UpdateUserResponse
+	250, // 416: rafiki.v1.Control.MintToken:output_type -> rafiki.v1.MintTokenResponse
+	252, // 417: rafiki.v1.Control.ListTokens:output_type -> rafiki.v1.ListTokensResponse
+	254, // 418: rafiki.v1.Control.RevokeToken:output_type -> rafiki.v1.RevokeTokenResponse
+	256, // 419: rafiki.v1.Control.BeginProviderLogin:output_type -> rafiki.v1.BeginProviderLoginResponse
+	258, // 420: rafiki.v1.Control.CompleteProviderLogin:output_type -> rafiki.v1.CompleteProviderLoginResponse
+	260, // 421: rafiki.v1.Control.DeleteProviderCredential:output_type -> rafiki.v1.DeleteProviderCredentialResponse
+	262, // 422: rafiki.v1.Control.BeginMcpLogin:output_type -> rafiki.v1.BeginMcpLoginResponse
+	264, // 423: rafiki.v1.Control.CompleteMcpLogin:output_type -> rafiki.v1.CompleteMcpLoginResponse
+	266, // 424: rafiki.v1.Control.DeleteMcpCredential:output_type -> rafiki.v1.DeleteMcpCredentialResponse
+	272, // 425: rafiki.v1.Control.GetStreams:output_type -> rafiki.v1.GetStreamsResponse
+	274, // 426: rafiki.v1.Control.SendFrame:output_type -> rafiki.v1.SendFrameResponse
+	277, // 427: rafiki.v1.Control.Tag:output_type -> rafiki.v1.TagResponse
+	279, // 428: rafiki.v1.Control.Untag:output_type -> rafiki.v1.UntagResponse
+	281, // 429: rafiki.v1.Control.ListTags:output_type -> rafiki.v1.ListTagsResponse
+	77,  // 430: rafiki.v1.Control.InstallExecutor:output_type -> rafiki.v1.InstallExecutorResponse
+	79,  // 431: rafiki.v1.Control.UninstallExecutor:output_type -> rafiki.v1.UninstallExecutorResponse
+	268, // 432: rafiki.v1.Login.BeginLogin:output_type -> rafiki.v1.BeginLoginResponse
+	270, // 433: rafiki.v1.Login.CompleteLogin:output_type -> rafiki.v1.CompleteLoginResponse
+	321, // [321:434] is the sub-list for method output_type
+	208, // [208:321] is the sub-list for method input_type
+	208, // [208:208] is the sub-list for extension type_name
+	208, // [208:208] is the sub-list for extension extendee
+	0,   // [0:208] is the sub-list for field type_name
 }
 
 func init() { file_rafiki_v1_control_proto_init() }
@@ -20469,19 +21611,20 @@ func file_rafiki_v1_control_proto_init() {
 	file_rafiki_v1_control_proto_msgTypes[117].OneofWrappers = []any{}
 	file_rafiki_v1_control_proto_msgTypes[122].OneofWrappers = []any{}
 	file_rafiki_v1_control_proto_msgTypes[130].OneofWrappers = []any{}
-	file_rafiki_v1_control_proto_msgTypes[193].OneofWrappers = []any{}
-	file_rafiki_v1_control_proto_msgTypes[210].OneofWrappers = []any{
+	file_rafiki_v1_control_proto_msgTypes[149].OneofWrappers = []any{}
+	file_rafiki_v1_control_proto_msgTypes[210].OneofWrappers = []any{}
+	file_rafiki_v1_control_proto_msgTypes[227].OneofWrappers = []any{
 		(*ExecutorSessionEvent_Ready)(nil),
 	}
-	file_rafiki_v1_control_proto_msgTypes[212].OneofWrappers = []any{}
-	file_rafiki_v1_control_proto_msgTypes[219].OneofWrappers = []any{}
+	file_rafiki_v1_control_proto_msgTypes[229].OneofWrappers = []any{}
+	file_rafiki_v1_control_proto_msgTypes[236].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_rafiki_v1_control_proto_rawDesc), len(file_rafiki_v1_control_proto_rawDesc)),
 			NumEnums:      10,
-			NumMessages:   281,
+			NumMessages:   298,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

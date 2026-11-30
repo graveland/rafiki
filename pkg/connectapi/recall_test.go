@@ -20,11 +20,13 @@ import (
 )
 
 type fakeRecall struct {
-	hits   []recall.Hit
-	text   string
-	mem    recall.Memory
-	tree   []recall.Memory
-	status RecallStatus
+	RecallManager    // Unused operations fail if called unexpectedly.
+	gotExpectVersion *int64
+	hits             []recall.Hit
+	text             string
+	mem              recall.Memory
+	tree             []recall.Memory
+	status           RecallStatus
 
 	recallErr   error
 	getErr      error
@@ -63,14 +65,15 @@ func (f *fakeRecall) GetMemory(_ context.Context, _, _ string) (recall.Memory, e
 	return f.mem, nil
 }
 
-func (f *fakeRecall) MemoryTree(_ context.Context, _ string, _ int) ([]recall.Memory, error) {
+func (f *fakeRecall) MemoryTree(_ context.Context, _ string, _ recall.TreeOpts) ([]recall.Memory, error) {
 	if f.treeErr != nil {
 		return nil, f.treeErr
 	}
 	return f.tree, nil
 }
 
-func (f *fakeRecall) PutMemory(_ context.Context, m recall.Memory) (recall.Memory, error) {
+func (f *fakeRecall) PutMemory(_ context.Context, m recall.Memory, expectVersion *int64) (recall.Memory, error) {
+	f.gotExpectVersion = expectVersion
 	f.puts++
 	f.gotPut = m
 	if f.putErr != nil {
@@ -495,4 +498,58 @@ func TestRecallStatusMapsFields(t *testing.T) {
 	resp, err = s.RecallStatus(context.Background(), connect.NewRequest(&rafikiv1.RecallStatusRequest{}))
 	c.Require().NoError(err, "status without backfill")
 	c.Nil(resp.Msg.GetBackfillSince(), "backfill_since with no backfill")
+}
+
+func TestRecallErrorMapsMemoryErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code connect.Code
+	}{
+		{recall.ErrVersionMismatch, connect.CodeFailedPrecondition},
+		{recall.ErrExists, connect.CodeAlreadyExists},
+		{recall.ErrBodyTooLarge, connect.CodeInvalidArgument},
+		{recall.ErrEditNoMatch, connect.CodeInvalidArgument},
+		{recall.ErrEditAmbiguous, connect.CodeInvalidArgument},
+		{recall.ErrEditNoop, connect.CodeInvalidArgument},
+		{recall.ErrEditEmptyMatch, connect.CodeInvalidArgument},
+	} {
+		t.Run(tc.err.Error(), func(t *testing.T) {
+			assert.NewAborting(t).Eq(tc.code, connect.CodeOf(recallError(fmt.Errorf("wrapped: %w", tc.err))))
+		})
+	}
+}
+
+func TestPutMemoryExpectVersionPresence(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := &Server{}
+	f := &fakeRecall{}
+	s.SetRecallManager(f)
+	ctx := context.Background()
+	_, err := s.PutMemory(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{}))
+	ck.NoError(err)
+	ck.Eq((*int64)(nil), f.gotExpectVersion)
+	zero := int64(0)
+	_, err = s.PutMemory(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{ExpectVersion: &zero}))
+	ck.NoError(err)
+	ck.NotNil(f.gotExpectVersion)
+	ck.Eq(int64(0), *f.gotExpectVersion)
+}
+
+func TestMemoryRecallFilters(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := &Server{}
+	f := &fakeRecall{}
+	s.SetRecallManager(f)
+	epoch := time.Unix(0, 0).UTC()
+	f.hits = []recall.Hit{{When: epoch, UpdatedAt: epoch, VerifiedAt: &epoch, ValidUntil: &epoch}}
+	req := &rafikiv1.RecallRequest{Query: "test", Under: "child.legacy", MetaJson: `{"tag":"x"}`, VerifiedSince: timestamppb.New(epoch), ExcludeExpired: true}
+	resp, err := s.Recall(context.Background(), connect.NewRequest(req))
+	ck.NoError(err)
+	ck.Eq(req.GetUnder(), f.gotQuery.Under)
+	ck.Eq(req.GetMetaJson(), string(f.gotQuery.Meta))
+	ck.Eq(epoch, *f.gotQuery.VerifiedSince)
+	ck.Eq(true, f.gotQuery.ExcludeExpired)
+	ck.Eq(epoch, resp.Msg.GetHits()[0].GetUpdatedAt().AsTime())
+	ck.Eq(epoch, resp.Msg.GetHits()[0].GetVerifiedAt().AsTime())
+	ck.Eq(epoch, resp.Msg.GetHits()[0].GetValidUntil().AsTime())
 }
