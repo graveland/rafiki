@@ -217,9 +217,10 @@ descendants: **expired** (at or past the validity deadline), **unverified**
 moving the cursor or opening a matching memory does not change scope. Move
 near the end of the shown matches to fetch the next page. Each page uses the
 same time cutoff. Navigating path rows in time modes fetches only paths, not
-hidden direct previews. The first such request for an unfinished level starts
-its own path cursor; already loaded paths do not appear twice. Press `r` in a
-time mode to restart the selected subtree
+hidden direct previews. Switching between All and a time mode on a long level
+may retrieve pages of paths you have already seen before new paths appear.
+Each qualifying navigation key fetches at most one page, and rows never appear
+twice. Press `r` in a time mode to restart the selected subtree
 query. The `/` path substring narrows already loaded paths and keeps their
 ancestors for navigation; clear it to browse unlisted branches. It does not
 limit which descendants the server checks for the time filter. If there is

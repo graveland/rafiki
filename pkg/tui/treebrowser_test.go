@@ -905,6 +905,54 @@ func TestTreeBrowserTimeModesPagePathsWithoutHiddenPreviews(t *testing.T) {
 	ck.Eq(5, len(s.pathCalls), "no direct phase or redundant paths-only query")
 }
 
+func TestTreeBrowserPathsOnlyFailureStaysVisibleWithLoadedRows(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	const token = "more-paths-only"
+	s := &treeTestControl{
+		pathErrors: map[string]error{token: connect.NewError(connect.CodeUnavailable, errors.New("child paths unavailable"))},
+		pathPage: func(q *rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse {
+			if q.GetPrefix() == "" {
+				return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work"}}}
+			}
+			return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work.a"}}, NextPageToken: "composite-next"}
+		},
+		pathsOnly: func(*rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse {
+			return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work.a"}, {Path: "work.b"}}, NextPageToken: token}
+		},
+	}
+	c := openTreeTestCockpit(t, s)
+	c.Update(treeKey(c, 'l')())
+	c.Update(treeKey(c, 'f')())
+	first := treeKey(c, 'j')
+	ck.Require().NotNil(first, "time mode can page visible child paths")
+	_, after := c.Update(first())
+	ck.Nil(after, "paths-only first page does not chain")
+	more := treeKey(c, 'j')
+	ck.Require().NotNil(more, "move to newly loaded path requests one continuation")
+	ck.Eq("work.b", c.tree.current().path, "paths-only page contributed an accepted row")
+	_, after = c.Update(more())
+	ck.Nil(after, "failed paths-only continuation does not auto-retry")
+	ck.StrContains(c.notice, "child paths unavailable", "real continuation error surfaces")
+	ck.Require().Eq(4, len(s.pathCalls), "root, composite child, paths-only first and failed continuation")
+	q := s.pathCalls[3]
+	ck.False(q.GetIncludeMemories(), "continuation excludes direct previews")
+	ck.Eq("work", q.GetPrefix(), "owning child level")
+	ck.Eq(token, q.GetPageToken(), "paths-only continuation token")
+
+	c.noticeUntil = time.Now().Add(-time.Minute)
+	c.Update(tickMsg{})
+	ck.Eq("", c.notice, "transient notice expired")
+	ck.Eq(treeExpired, c.tree.mode, "still in a time mode")
+	view := c.View().Content
+	ck.StrContains(view, "!- work", "owning path remains marked incomplete")
+	ck.Eq("work.b", c.tree.current().path, "accepted paths-only row keeps its cursor")
+	ck.StrContains(view, "+ b", "accepted paths-only row remains visible")
+	ck.Nil(treeKey(c, 'j'), "qualifying edge key cannot retry the failed token")
+	ck.Eq(4, len(s.pathCalls), "no retry on response, tick, or later movement")
+	ck.Nil(treeKey(c, 'h'), "return to owning path without fetching")
+	ck.StrContains(c.View().Content, "Memory listing incomplete; refresh in All mode", "owning path explains how to refresh")
+}
+
 func TestTreeBrowserPrefetchUsesOnlyCursorLevelSiblings(t *testing.T) {
 	for _, childToken := range []string{"", "child-next"} {
 		t.Run("child-token="+childToken, func(t *testing.T) {
