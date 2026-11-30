@@ -12449,6 +12449,7 @@ func (x *CopyMemoryResponse) GetMemory() *MemoryRow {
 type DeleteMemoryTreeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	ExpectCount   *int32                 `protobuf:"varint,2,opt,name=expect_count,json=expectCount,proto3,oneof" json:"expect_count,omitempty"` // Required, including when confirming zero.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -12490,9 +12491,17 @@ func (x *DeleteMemoryTreeRequest) GetPath() string {
 	return ""
 }
 
+func (x *DeleteMemoryTreeRequest) GetExpectCount() int32 {
+	if x != nil && x.ExpectCount != nil {
+		return *x.ExpectCount
+	}
+	return 0
+}
+
 type DeleteMemoryTreeResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Deleted       int32                  `protobuf:"varint,1,opt,name=deleted,proto3" json:"deleted,omitempty"`
+	ActualCount   *int64                 `protobuf:"varint,2,opt,name=actual_count,json=actualCount,proto3,oneof" json:"actual_count,omitempty"` // Present only on mismatch, including zero. Nothing was deleted.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -12530,6 +12539,13 @@ func (*DeleteMemoryTreeResponse) Descriptor() ([]byte, []int) {
 func (x *DeleteMemoryTreeResponse) GetDeleted() int32 {
 	if x != nil {
 		return x.Deleted
+	}
+	return 0
+}
+
+func (x *DeleteMemoryTreeResponse) GetActualCount() int64 {
+	if x != nil && x.ActualCount != nil {
+		return *x.ActualCount
 	}
 	return 0
 }
@@ -20137,11 +20153,15 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\ato_path\x18\x03 \x01(\tR\x06toPath\x12\x17\n" +
 	"\ato_name\x18\x04 \x01(\tR\x06toName\"B\n" +
 	"\x12CopyMemoryResponse\x12,\n" +
-	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"-\n" +
+	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"f\n" +
 	"\x17DeleteMemoryTreeRequest\x12\x12\n" +
-	"\x04path\x18\x01 \x01(\tR\x04path\"4\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12&\n" +
+	"\fexpect_count\x18\x02 \x01(\x05H\x00R\vexpectCount\x88\x01\x01B\x0f\n" +
+	"\r_expect_count\"m\n" +
 	"\x18DeleteMemoryTreeResponse\x12\x18\n" +
-	"\adeleted\x18\x01 \x01(\x05R\adeleted\")\n" +
+	"\adeleted\x18\x01 \x01(\x05R\adeleted\x12&\n" +
+	"\factual_count\x18\x02 \x01(\x03H\x00R\vactualCount\x88\x01\x01B\x0f\n" +
+	"\r_actual_count\")\n" +
 	"\x15DeleteMemoriesRequest\x12\x10\n" +
 	"\x03ids\x18\x01 \x03(\tR\x03ids\"2\n" +
 	"\x16DeleteMemoriesResponse\x12\x18\n" +
@@ -21612,6 +21632,8 @@ func file_rafiki_v1_control_proto_init() {
 	file_rafiki_v1_control_proto_msgTypes[122].OneofWrappers = []any{}
 	file_rafiki_v1_control_proto_msgTypes[130].OneofWrappers = []any{}
 	file_rafiki_v1_control_proto_msgTypes[149].OneofWrappers = []any{}
+	file_rafiki_v1_control_proto_msgTypes[165].OneofWrappers = []any{}
+	file_rafiki_v1_control_proto_msgTypes[166].OneofWrappers = []any{}
 	file_rafiki_v1_control_proto_msgTypes[210].OneofWrappers = []any{}
 	file_rafiki_v1_control_proto_msgTypes[227].OneofWrappers = []any{
 		(*ExecutorSessionEvent_Ready)(nil),

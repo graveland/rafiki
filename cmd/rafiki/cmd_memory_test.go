@@ -13,6 +13,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
@@ -71,9 +72,48 @@ func TestMemoryCLIFlags(t *testing.T) {
 	_, err = run("rm", "child")
 	ck.Error(err)
 	ck.Len(stub.requests, 0)
-	_, err = run("rm", "-r", "child", "-J")
+	for _, args := range [][]string{{"rm", "-r", "child"}, {"rm", "-r", "child", "--expect-count=-1"}} {
+		_, err = run(args...)
+		ck.Error(err)
+		ck.Len(stub.requests, 0)
+	}
+	out, err = run("rm", "-r", "child", "--expect-count=0", "-J")
 	ck.NoError(err)
-	ck.Eq("child", (<-stub.requests).(*pb.DeleteMemoryTreeRequest).GetPath())
+	deletion := (<-stub.requests).(*pb.DeleteMemoryTreeRequest)
+	ck.Eq("child", deletion.GetPath())
+	ck.NotNil(deletion.ExpectCount)
+	ck.Eq(int32(0), deletion.GetExpectCount())
+	var report pb.DeleteMemoryTreeResponse
+	ck.NoError(protojson.Unmarshal([]byte(out), &report))
+	ck.Nil(report.ActualCount)
+	ck.Eq(int32(0), report.GetDeleted())
+	out, err = run("rm", "-r", "child", "--expect-count=1", "-J")
+	ck.NoError(err)
+	<-stub.requests
+	ck.NoError(protojson.Unmarshal([]byte(out), &report))
+	ck.NotNil(report.ActualCount)
+	ck.Eq(int64(0), report.GetActualCount())
+	_, err = run("rm", "-r", "child", "--expect-count=1")
+	ck.Error(err)
+	<-stub.requests
+	ck.StrContains(err.Error(), "actual 0 live memories; nothing deleted")
+
+	for _, tc := range []struct {
+		argv     []string
+		expected proto.Message
+	}{
+		{[]string{"mv", "from.path", "from-name", "to.path", "to-name"}, &pb.MoveMemoryRequest{FromPath: "from.path", FromName: "from-name", ToPath: "to.path", ToName: "to-name"}},
+		{[]string{"cp", "other.path", "other-name", "copy.path", "copy-name"}, &pb.CopyMemoryRequest{FromPath: "other.path", FromName: "other-name", ToPath: "copy.path", ToName: "copy-name"}},
+		{[]string{"append", "path", "name", "body"}, &pb.AppendMemoryRequest{Path: "path", Name: "name", Text: "body"}},
+		{[]string{"verify", "verify.path", "verify-name"}, &pb.VerifyMemoryRequest{Path: "verify.path", Name: "verify-name"}},
+		{[]string{"paths", "my.prefix", "--depth=2"}, &pb.MemoryPathsRequest{Prefix: "my.prefix", Depth: 2}},
+	} {
+		out, err := run(tc.argv...)
+		ck.NoError(err, "%s", out)
+		got := (<-stub.requests).(proto.Message)
+		ck.True(proto.Equal(tc.expected, got), "want %v, got %v", tc.expected, got)
+	}
+
 }
 
 type memoryCLIStub struct {
@@ -98,5 +138,34 @@ func (s *memoryCLIStub) EditMemory(_ context.Context, req *connect.Request[pb.Ed
 
 func (s *memoryCLIStub) DeleteMemoryTree(_ context.Context, req *connect.Request[pb.DeleteMemoryTreeRequest]) (*connect.Response[pb.DeleteMemoryTreeResponse], error) {
 	s.requests <- req.Msg
-	return connect.NewResponse(&pb.DeleteMemoryTreeResponse{Deleted: 1}), nil
+	response := &pb.DeleteMemoryTreeResponse{}
+	if req.Msg.GetExpectCount() != 0 {
+		response.ActualCount = new(int64(0))
+	}
+	return connect.NewResponse(response), nil
+}
+
+func (s *memoryCLIStub) MoveMemory(_ context.Context, req *connect.Request[pb.MoveMemoryRequest]) (*connect.Response[pb.MoveMemoryResponse], error) {
+	s.requests <- req.Msg
+	return connect.NewResponse(&pb.MoveMemoryResponse{Memory: &pb.MemoryRow{}}), nil
+}
+
+func (s *memoryCLIStub) CopyMemory(_ context.Context, req *connect.Request[pb.CopyMemoryRequest]) (*connect.Response[pb.CopyMemoryResponse], error) {
+	s.requests <- req.Msg
+	return connect.NewResponse(&pb.CopyMemoryResponse{Memory: &pb.MemoryRow{}}), nil
+}
+
+func (s *memoryCLIStub) AppendMemory(_ context.Context, req *connect.Request[pb.AppendMemoryRequest]) (*connect.Response[pb.AppendMemoryResponse], error) {
+	s.requests <- req.Msg
+	return connect.NewResponse(&pb.AppendMemoryResponse{Memory: &pb.MemoryRow{}}), nil
+}
+
+func (s *memoryCLIStub) VerifyMemory(_ context.Context, req *connect.Request[pb.VerifyMemoryRequest]) (*connect.Response[pb.VerifyMemoryResponse], error) {
+	s.requests <- req.Msg
+	return connect.NewResponse(&pb.VerifyMemoryResponse{Memory: &pb.MemoryRow{}}), nil
+}
+
+func (s *memoryCLIStub) MemoryPaths(_ context.Context, req *connect.Request[pb.MemoryPathsRequest]) (*connect.Response[pb.MemoryPathsResponse], error) {
+	s.requests <- req.Msg
+	return connect.NewResponse(&pb.MemoryPathsResponse{}), nil
 }

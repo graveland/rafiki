@@ -4,11 +4,13 @@ package integration_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/google/uuid"
 	"github.com/multigres/testkit/assert"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -36,12 +38,56 @@ func TestMemoryRPCAdmission(t *testing.T) {
 	}
 	_, err := c.ListModels(ctx, authorize(bootToken, connect.NewRequest(&pb.ListModelsRequest{})))
 	ck.NoError(err, "per-boot token resolves on an anyCaller RPC")
-	_, err = edit(bootToken)
-	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
-	result, err := edit(childToken)
-	ck.NoError(err)
-	ck.Eq("edited", result.Msg.GetMemory().GetBody())
-	ck.Eq(child, result.Msg.GetMemory().GetUpdatedByChildId())
+	var childEdit *pb.MemoryRow
+	calls := []struct {
+		name string
+		call func(string) error
+	}{
+		{"EditMemory", func(tok string) error {
+			result, err := edit(tok)
+			if err == nil {
+				childEdit = result.Msg.GetMemory()
+			}
+			return err
+		}},
+		{"AppendMemory", func(tok string) error {
+			_, err := c.AppendMemory(ctx, authorize(tok, connect.NewRequest(&pb.AppendMemoryRequest{Path: "rpc", Name: "note", Text: "tail"})))
+			return err
+		}},
+		{"VerifyMemory", func(tok string) error {
+			_, err := c.VerifyMemory(ctx, authorize(tok, connect.NewRequest(&pb.VerifyMemoryRequest{Path: "rpc", Name: "note"})))
+			return err
+		}},
+		{"MemoryPaths", func(tok string) error {
+			_, err := c.MemoryPaths(ctx, authorize(tok, connect.NewRequest(&pb.MemoryPathsRequest{Prefix: "rpc"})))
+			return err
+		}},
+		{"CopyMemory", func(tok string) error {
+			_, err := c.CopyMemory(ctx, authorize(tok, connect.NewRequest(&pb.CopyMemoryRequest{FromPath: "rpc", FromName: "note", ToPath: "rpc", ToName: "copy"})))
+			return err
+		}},
+		{"MoveMemory", func(tok string) error {
+			_, err := c.MoveMemory(ctx, authorize(tok, connect.NewRequest(&pb.MoveMemoryRequest{FromPath: "rpc", FromName: "copy", ToPath: "rpc", ToName: "moved"})))
+			return err
+		}},
+		{"DeleteMemoryTree", func(tok string) error {
+			_, err := c.DeleteMemoryTree(ctx, authorize(tok, connect.NewRequest(&pb.DeleteMemoryTreeRequest{Path: "rpc", ExpectCount: new(int32(2))})))
+			return err
+		}},
+		{"DeleteMemories", func(tok string) error {
+			_, err := c.DeleteMemories(ctx, authorize(tok, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: []string{"ignored"}})))
+			return err
+		}},
+	}
+	for _, tc := range calls {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ck.Eq(connect.CodePermissionDenied, connect.CodeOf(tc.call(bootToken)), "per-boot refused before handler")
+			ck.NoError(tc.call(childToken), "per-child secret admitted")
+		})
+	}
+	ck.Eq("edited", childEdit.GetBody())
+	ck.Eq(child, childEdit.GetUpdatedByChildId())
 	got, err := c.GetMemory(ctx, authorize(other, connect.NewRequest(&pb.GetMemoryRequest{Path: "rpc", Name: "note"})))
 	ck.NoError(err)
 	ck.Eq("theirs", got.Msg.GetMemory().GetBody())
@@ -113,9 +159,31 @@ func TestMemoryRPCRoundTrip(t *testing.T) {
 	deleted, err := c.DeleteMemories(ctx, authorize(token, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: []string{copied.Msg.GetMemory().GetId()}})))
 	ck.NoError(err)
 	ck.Eq(int32(1), deleted.Msg.GetDeleted())
-	deletedTree, err := c.DeleteMemoryTree(ctx, authorize(token, connect.NewRequest(&pb.DeleteMemoryTreeRequest{Path: "rpc"})))
+	deleteTree := func(expect *int32) (*connect.Response[pb.DeleteMemoryTreeResponse], error) {
+		return c.DeleteMemoryTree(ctx, authorize(token, connect.NewRequest(&pb.DeleteMemoryTreeRequest{Path: "rpc", ExpectCount: expect})))
+	}
+	for _, bad := range []*int32{nil, new(int32(-1))} {
+		_, err = deleteTree(bad)
+		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	}
+	mismatch, err := deleteTree(new(int32(0)))
+	ck.NoError(err)
+	ck.Eq(int32(0), mismatch.Msg.GetDeleted())
+	ck.NotNil(mismatch.Msg.ActualCount)
+	ck.Eq(int64(1), mismatch.Msg.GetActualCount())
+	deletedTree, err := deleteTree(new(int32(1)))
 	ck.NoError(err)
 	ck.Eq(int32(1), deletedTree.Msg.GetDeleted())
+	ck.Nil(deletedTree.Msg.ActualCount)
+	mismatch, err = deleteTree(new(int32(1)))
+	ck.NoError(err)
+	ck.NotNil(mismatch.Msg.ActualCount)
+	ck.Eq(int64(0), mismatch.Msg.GetActualCount())
+	confirmed, err := deleteTree(new(int32(0)))
+	ck.NoError(err)
+	ck.Eq(int32(0), confirmed.Msg.GetDeleted())
+	ck.Nil(confirmed.Msg.ActualCount)
+
 }
 
 func TestMemoryRPCLegacyPaths(t *testing.T) {
@@ -168,9 +236,99 @@ func TestMemoryRPCLegacyPaths(t *testing.T) {
 			moved, err := c.MoveMemory(ctx, authorize(token, connect.NewRequest(&pb.MoveMemoryRequest{FromPath: path, FromName: "move", ToPath: "fixture", ToName: "moved"})))
 			ck.NoError(err)
 			ck.Eq("old", moved.Msg.GetMemory().GetBody())
-			deleted, err := c.DeleteMemoryTree(ctx, authorize(token, connect.NewRequest(&pb.DeleteMemoryTreeRequest{Path: path})))
+			deleted, err := c.DeleteMemoryTree(ctx, authorize(token, connect.NewRequest(&pb.DeleteMemoryTreeRequest{Path: path, ExpectCount: new(int32(2))})))
 			ck.NoError(err)
 			ck.Eq(int32(2), deleted.Msg.GetDeleted())
 		})
 	}
+}
+
+func TestMemoryRPCMetaObjects(t *testing.T) {
+	ck := assert.NewAborting(t)
+	d, _ := bootMCPChildDaemon(t)
+	tok := d.createMCPUser(t)
+	c := d.connectClient()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	term := "fixture" + uuid.NewString()[:8]
+	for _, meta := range []string{`[]`, `42`, `"text"`, `false`, `{bad`} {
+		_, err := c.PutMemory(ctx, authorize(tok, connect.NewRequest(&pb.PutMemoryRequest{Path: "rpc", Name: "note", Body: term, MetaJson: meta})))
+		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "put meta %s", meta)
+		_, err = c.Recall(ctx, authorize(tok, connect.NewRequest(&pb.RecallRequest{Query: term, MetaJson: meta})))
+		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "recall meta %s", meta)
+	}
+	for _, tc := range []struct{ meta, stored string }{{"", `{}`}, {" null ", `{}`}, {`{"key":true}`, `{"key": true}`}} {
+		got, err := c.PutMemory(ctx, authorize(tok, connect.NewRequest(&pb.PutMemoryRequest{Path: "rpc", Name: "note", Body: term, MetaJson: tc.meta})))
+		ck.NoError(err)
+		ck.Eq(tc.stored, got.Msg.GetMemory().GetMetaJson())
+		res, err := c.Recall(ctx, authorize(tok, connect.NewRequest(&pb.RecallRequest{Query: term, MetaJson: tc.meta, Sources: []string{"memory"}})))
+		ck.NoError(err)
+		ck.Len(res.Msg.GetHits(), 1, "matches with meta %s", tc.meta)
+	}
+}
+
+func TestMemoryMCPTools(t *testing.T) {
+	ck := assert.NewAborting(t)
+	d, dumps := bootMCPChildDaemon(t)
+	tok, other := d.createMCPUser(t), d.createMCPUser(t)
+	user := mcpConnect(t, d.proxyURL, tok)
+	child := mcpSpawnClaudeChild(t, user, "memory-mcp")
+	sess := mcpConnect(t, d.proxyURL, waitClaudeDump(t, d, dumps, child).envValue("RAFIKI_MCP_TOKEN"))
+	term := "fixture" + uuid.NewString()[:8]
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	c := d.connectClient()
+	// Foreign rows share keys and would change the path count/deletion if any
+	// tool lost owner scoping. The owner creates the first row without a writer.
+	putRecallMemory(t, c, ctx, other, "mcp", "note", "foreign")
+	putRecallMemory(t, c, ctx, other, "mcp", "copy", "foreign copy")
+	checkRow := func(token, name string) *pb.MemoryRow {
+		row, err := c.GetMemory(ctx, authorize(token, connect.NewRequest(&pb.GetMemoryRequest{Path: "mcp", Name: name})))
+		ck.NoError(err)
+		return row.Msg.GetMemory()
+	}
+	for _, bad := range []any{[]string{"bad"}, 42, "text", false} {
+		res, text := mcpCallTool(t, sess, "memory_put", map[string]any{"path": "mcp", "name": "note", "body": "first", "meta": bad})
+		ck.True(res.IsError, "put accepted meta %v: %s", bad, text)
+		res, text = mcpCallTool(t, sess, "recall", map[string]any{"query": term, "meta": bad})
+		ck.True(res.IsError, "recall accepted meta %v: %s", bad, text)
+	}
+	ck.Eq("saved memory mcp/note (version 1)", mcpOK(t, user, "memory_put", map[string]any{"path": "mcp", "name": "note", "body": term + "\nsecond", "meta": nil}))
+	ck.Eq("{}", checkRow(tok, "note").GetMetaJson())
+	ck.Eq("", checkRow(tok, "note").GetUpdatedByChildId())
+	ck.StrContains(mcpOK(t, sess, "recall", map[string]any{"query": term, "sources": []string{"memory"}, "meta": nil}), term)
+	ck.Eq("     2\tsecond\n(lines 2-2 of 2)", mcpOK(t, sess, "memory_read", map[string]any{"path": "mcp", "name": "note", "offset": 2}))
+	ck.Eq("edited memory mcp/note (version 2)", mcpOK(t, sess, "memory_edit", map[string]any{"path": "mcp", "name": "note", "old_string": "second", "new_string": "edited"}))
+	ck.Eq(child, checkRow(tok, "note").GetUpdatedByChildId())
+	// A user write clears the previous writer, so append and verify cannot pass
+	// just because the preceding edit already stamped this child.
+	putRecallMemory(t, c, ctx, tok, "mcp", "note", term+"\nedited as user")
+	ck.Eq("verified memory mcp/note (version 3)", mcpOK(t, sess, "memory_verify", map[string]any{"path": "mcp", "name": "note"}))
+	ck.Eq("", checkRow(tok, "note").GetUpdatedByChildId())
+	ck.Eq("appended to memory mcp/note (version 4)", mcpOK(t, sess, "memory_append", map[string]any{"path": "mcp", "name": "note", "text": "tail"}))
+	ck.Eq(child, checkRow(tok, "note").GetUpdatedByChildId())
+	ck.Eq("copied memory mcp/copy (version 1)", mcpOK(t, sess, "memory_copy", map[string]any{"from_path": "mcp", "from_name": "note", "to_path": "mcp", "to_name": "copy"}))
+	ck.Eq(child, checkRow(tok, "copy").GetUpdatedByChildId())
+	putRecallMemory(t, c, ctx, tok, "mcp", "copy", term+"\nedited as user\ntail\ncopy update")
+	ck.Eq("", checkRow(tok, "copy").GetUpdatedByChildId())
+	ck.Eq("moved memory mcp/moved (version 3)", mcpOK(t, sess, "memory_move", map[string]any{"from_path": "mcp", "from_name": "copy", "to_path": "mcp", "to_name": "moved"}))
+	moved := checkRow(tok, "moved")
+	ck.Eq(child, moved.GetUpdatedByChildId())
+	ck.Eq(term+"\nedited as user\ntail\ncopy update", moved.GetBody())
+	ck.Eq(fmt.Sprintf("mcp  2 memories  updated %s", moved.GetUpdatedAt().AsTime().UTC().Format(time.RFC3339)), mcpOK(t, sess, "memory_paths", map[string]any{"prefix": "mcp"}))
+	ck.Eq("(no paths under missing)", mcpOK(t, sess, "memory_paths", map[string]any{"prefix": "missing"}))
+	for _, bad := range []map[string]any{{"path": "mcp"}, {"path": "mcp", "expect_count": nil}, {"path": "mcp", "expect_count": -1}} {
+		res, text := mcpCallTool(t, sess, "memory_delete_tree", bad)
+		ck.True(res.IsError, "invalid confirmation accepted: %s", text)
+	}
+	deleteTree := func(n int) string {
+		return mcpOK(t, sess, "memory_delete_tree", map[string]any{"path": "mcp", "expect_count": n})
+	}
+	ck.Eq("count mismatch under mcp: expected 0, actual 2 live memories; nothing deleted", deleteTree(0))
+	ck.Eq("deleted 2 memories under mcp", deleteTree(2))
+	ck.Eq("count mismatch under mcp: expected 1, actual 0 live memories; nothing deleted", deleteTree(1))
+	ck.Eq("deleted 0 memories under mcp", deleteTree(0))
+	ck.Eq("no memories under mcp", mcpOK(t, sess, "memory_tree", map[string]any{"path": "mcp"}))
+	ck.Eq("foreign", checkRow(other, "note").GetBody())
+	ck.Eq("foreign copy", checkRow(other, "copy").GetBody())
 }

@@ -11,10 +11,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/insights"
@@ -319,6 +321,9 @@ func TestMemoryReadLineRange(t *testing.T) {
 	read, err = b.MemoryRead(t.Context(), "child.old", "note", 0, 0)
 	c.NoError(err, "read defaults")
 	c.Eq("     1\tone\n     2\ttwo\n     3\t\n     4\tfour", read, "whole body with real lines only")
+	read, err = b.MemoryRead(t.Context(), "child.old", "note", 5, 2)
+	c.NoError(err)
+	c.Eq("(line offset 5 out of range; 4 lines total)", read)
 	fs.memory.Body = strings.Repeat("line\n", 201)
 	read, err = b.MemoryRead(t.Context(), "child.old", "note", 0, 0)
 	c.NoError(err, "read default limit")
@@ -558,4 +563,41 @@ func TestLLMCompleterPricesResponsesModelByCatalogID(t *testing.T) {
 	unknown, ok := newSummaryCompleter(client, prov, "oa/no-such-model").ContextWindow()
 	c.False(ok, "ContextWindow claimed a window for a model the catalog does not know")
 	c.Eq(0, unknown, "ContextWindow for an unknown model")
+}
+
+func TestMemoryOutlineBudget(t *testing.T) {
+	c := assert.NewAborting(t)
+	const base = "p/n (0 bytes, v0): "
+	const tail = "; call memory_tree on a narrower path or use memory_paths)"
+	footer := func(n int, path string) string { return fmt.Sprintf("(%d more memories under %s%s", n, path, tail) }
+	longPrefix := strings.Repeat("abcdefghij.", 1000) + "p"
+	row := recall.Memory{Path: "p", Name: "n"}
+	row.Body = strings.Repeat("界", recall.TreeMaxChars-len(base))
+	c.Eq(base+row.Body, memoryOutline([]recall.Memory{row}, "p"), "exact character boundary needs no footer")
+	row.Body += "界"
+	c.Eq(footer(1, "p"), memoryOutline([]recall.Memory{row}, "p"), "oversized line never sliced")
+	// Make the combined result exceed the cap; the first line plus the exact
+	// two-row footer fits on the boundary, even with a long prefix.
+	row.Path = longPrefix
+	baseLong := longPrefix + "/n (0 bytes, v0): "
+	f := footer(2, longPrefix)
+	// This case needs a prefix long enough to matter without making even one
+	// whole line plus its footer impossible.
+	c.Eq(footer(3, longPrefix), memoryOutline([]recall.Memory{row, row, row}, longPrefix))
+	longPrefix = longPrefix[:9001]
+	row.Path = longPrefix
+	baseLong = longPrefix + "/n (0 bytes, v0): "
+	f = footer(2, longPrefix)
+	row.Body = strings.Repeat("界", recall.TreeMaxChars-len(baseLong)-1-len(f))
+	rows := []recall.Memory{row, row, row}
+	got := memoryOutline(rows, longPrefix)
+	c.Eq(recall.TreeMaxChars, utf8.RuneCountInString(got))
+	c.Eq(baseLong+row.Body+"\n"+f, got)
+	rows[0].Body += "界"
+	c.Eq(footer(3, longPrefix), memoryOutline(rows, longPrefix), "one over budget drops the whole line")
+	huge := strings.Repeat("a.", recall.TreeMaxChars/2) + "p"
+	got = memoryOutline([]recall.Memory{row, row, row}, huge)
+	c.Eq(recall.TreeMaxChars, len(got))
+	c.True(strings.HasPrefix(got, "(3 more memories under a."))
+	c.True(strings.HasSuffix(got, "..."+tail))
 }

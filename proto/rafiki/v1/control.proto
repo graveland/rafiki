@@ -2058,8 +2058,12 @@ message CopyMemoryRequest {
 message CopyMemoryResponse { MemoryRow memory = 1; }
 message DeleteMemoryTreeRequest {
   string path = 1;
+  optional int32 expect_count = 2; // Required, including when confirming zero.
 }
-message DeleteMemoryTreeResponse { int32 deleted = 1; }
+message DeleteMemoryTreeResponse {
+  int32 deleted = 1;
+  optional int64 actual_count = 2; // Present only on mismatch, including zero. Nothing was deleted.
+}
 message DeleteMemoriesRequest {
   repeated string ids = 1;
 }

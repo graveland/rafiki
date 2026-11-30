@@ -12,7 +12,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
-const memoryPutDescription = `Save or replace one memory at path/name. A memory holds one idea, ideally 2 to 4 KiB and at most 16 KiB: large documents belong in a repo or URL, so store a short description of the document (what it is, what it decides, the words someone would search for) and point at it with meta.ref, e.g. {"ref": {"kind": "file", "repo": "rafiki", "path": "docs/plans/x.md", "commit": "<hash>"}}. Search before writing; name by subject (postgres-version), not by event, so a repeat write updates the same entry. Pass expect_version (the version you read) to refuse if someone else changed it; an identical body only marks the memory verified. This is a whole replacement: omitting valid_until clears any expiry.`
+const memoryPutDescription = `Save or replace one memory at path/name. A memory holds one idea, ideally 2 to 4 KiB and at most 16 KiB: large documents belong in a repo or URL, so store a short description of the document (what it is, what it decides, the words someone would search for) and point at it with meta.ref, e.g. {"ref": {"kind": "file", "repo": "rafiki", "path": "docs/plans/x.md", "commit": "<hash>"}}. Search before writing; name by subject (postgres-version), not by event, so a repeat write updates the same entry. Pass expect_version (the version you read) to refuse if someone else changed it; an identical body, meta and valid_until only marks the memory verified. This is a whole replacement: omitting valid_until clears any expiry.`
 
 const memoryGetDescription = "Fetch one memory you saved: its full body, metadata " +
 	"and timestamps. Errors if no memory lives at that path and name."
@@ -159,7 +159,11 @@ func (t *memoryPutTool) Execute(ctx context.Context, input ToolInput) (ToolResul
 	if err := ctx.Err(); err != nil {
 		return ToolResult{}, err
 	}
-	m, err := t.recall.MemoryPutOpts(ctx, in.Path, in.Name, in.Body, in.Meta, in.ValidUntil.Time, in.ExpectVersion)
+	meta, err := recall.OptionalMeta(in.Meta)
+	if err != nil {
+		return ToolResult{}, fmt.Errorf("memory_put: %w", err)
+	}
+	m, err := t.recall.MemoryPutOpts(ctx, in.Path, in.Name, in.Body, meta, in.ValidUntil.Time, in.ExpectVersion)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("memory_put: %w", err)
 	}
@@ -556,22 +560,30 @@ func memoryTransferBlueprint(move bool) Tool {
 func memoryDeleteTreeBlueprint() Tool {
 	const name = "memory_delete_tree"
 	type args struct {
-		Path string `json:"path"`
+		Path        string `json:"path"`
+		ExpectCount *int32 `json:"expect_count"`
 	}
 	return memoryBlueprint[args]{name: name,
-		description: "Tombstone every memory at or below a path, removing them from recall results.",
+		description: "Tombstone every live memory at or below a path. List first with memory_paths or memory_tree, then pass expect_count. A mismatch deletes nothing and returns the actual live count.",
 		schema: Schema{Type: "object", Properties: []SchemaProperty{
 			{Name: "path", Type: "string", Description: "Path of the subtree to delete."},
-		}, Required: []string{"path"}},
+			{Name: "expect_count", Type: "integer", Description: "Expected live memory count, explicitly including zero."},
+		}, Required: []string{"path", "expect_count"}},
 		run: func(ctx context.Context, b RecallBinding, in args) (ToolResult, error) {
 			if in.Path == "" {
 				return ToolResult{}, errors.New("memory_delete_tree: path is required")
 			}
-			n, err := b.MemoryDeleteTree(ctx, in.Path)
+			if in.ExpectCount == nil || *in.ExpectCount < 0 {
+				return ToolResult{}, fmt.Errorf("memory_delete_tree: %w", recall.ErrExpectedCount)
+			}
+			result, err := b.MemoryDeleteTree(ctx, in.Path, in.ExpectCount)
 			if err != nil {
 				return memoryToolStoreError(name, in.Path, "", err)
 			}
-			return NewTextResult(fmt.Sprintf("deleted %d memories under %s", n, in.Path)), nil
+			if result.ActualCount != nil {
+				return NewTextResult(fmt.Sprintf("count mismatch under %s: expected %d, actual %d live memories; nothing deleted", in.Path, *in.ExpectCount, *result.ActualCount)), nil
+			}
+			return NewTextResult(fmt.Sprintf("deleted %d memories under %s", result.Deleted, in.Path)), nil
 		},
 	}
 }

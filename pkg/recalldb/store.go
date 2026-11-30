@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/recall"
@@ -534,17 +535,51 @@ func (s *Store) DeleteMemory(ctx context.Context, owner, path, name string) erro
 	return err
 }
 
-// DeleteMemoryTree tombstones all live memories at or below path.
-func (s *Store) DeleteMemoryTree(ctx context.Context, owner, path string) (int, error) {
+// DeleteMemoryTree counts and tombstones the same live, owner-scoped subtree.
+func (s *Store) DeleteMemoryTree(ctx context.Context, owner, path string, expectCount *int32) (recall.DeleteTreeResult, error) {
+	if expectCount == nil || *expectCount < 0 {
+		return recall.DeleteTreeResult{}, recall.ErrExpectedCount
+	}
 	if owner == "" {
-		return 0, recall.ErrNoOwner
+		return recall.DeleteTreeResult{}, recall.ErrNoOwner
 	}
 	if err := recall.ValidPath(path); err != nil {
-		return 0, err
+		return recall.DeleteTreeResult{}, err
 	}
+	// Lock and count exact IDs. A later insert is outside the confirmation and
+	// must not be picked up by a fresh subtree predicate during the update.
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return recall.DeleteTreeResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	b := memorySubtree(owner, path, 0)
-	tag, err := s.pool.Exec(ctx, `UPDATE conversations.memory SET deleted_at = now() WHERE `+b.String(), b.args...)
-	return int(tag.RowsAffected()), err
+	rows, err := tx.Query(ctx, `SELECT id FROM conversations.memory WHERE `+b.String()+` ORDER BY id FOR UPDATE`, b.args...)
+	if err != nil {
+		return recall.DeleteTreeResult{}, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[pgtype.UUID])
+	if err != nil {
+		return recall.DeleteTreeResult{}, err
+	}
+	count := int64(len(ids))
+	if count != int64(*expectCount) {
+		return recall.DeleteTreeResult{ActualCount: &count}, nil
+	}
+	if count > 0 {
+		tag, err := tx.Exec(ctx, `UPDATE conversations.memory SET deleted_at = now()
+ WHERE owner_user_id = $1::uuid AND deleted_at IS NULL AND id = ANY($2::uuid[])`, owner, ids)
+		if err != nil {
+			return recall.DeleteTreeResult{}, err
+		}
+		if tag.RowsAffected() != count {
+			return recall.DeleteTreeResult{}, fmt.Errorf("subtree delete matched %d locked rows but updated %d", count, tag.RowsAffected())
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return recall.DeleteTreeResult{}, err
+	}
+	return recall.DeleteTreeResult{Deleted: int32(count)}, nil
 }
 
 // DeleteMemoriesByID tombstones only the owner's live rows among ids.

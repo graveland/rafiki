@@ -3166,11 +3166,17 @@ pub struct CopyMemoryResponse {
 pub struct DeleteMemoryTreeRequest {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,
+    /// Required, including when confirming zero.
+    #[prost(int32, optional, tag = "2")]
+    pub expect_count: ::core::option::Option<i32>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DeleteMemoryTreeResponse {
     #[prost(int32, tag = "1")]
     pub deleted: i32,
+    /// Present only on mismatch, including zero. Nothing was deleted.
+    #[prost(int64, optional, tag = "2")]
+    pub actual_count: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteMemoriesRequest {

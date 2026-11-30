@@ -492,15 +492,34 @@ func TestMemoryDeleteTreeTombstones(t *testing.T) {
 	writeTestMemory(t, st, owner, recall.Memory{Path: "p.a", Name: "child"}, recall.PutOpts{})
 	writeTestMemory(t, st, owner, recall.Memory{Path: "pp", Name: "not-descendant"}, recall.PutOpts{})
 	writeTestMemory(t, st, other, recall.Memory{Path: "p", Name: "root"}, recall.PutOpts{})
-	n, err := st.DeleteMemoryTree(t.Context(), owner, "p")
+	ctx := t.Context()
+	zero, one, two, negative := int32(0), int32(1), int32(2), int32(-1)
+	for _, expected := range []*int32{nil, &negative} {
+		_, err := st.DeleteMemoryTree(ctx, owner, "p", expected)
+		c.ErrorIs(err, recall.ErrExpectedCount)
+	}
+	n, err := st.DeleteMemoryTree(ctx, owner, "p", &zero)
+	c.NoError(err)
+	c.Eq(int32(0), n.Deleted)
+	c.NotNil(n.ActualCount)
+	c.Eq(int64(2), *n.ActualCount)
+	readTestMemory(t, st, owner, "p", "root")
+	readTestMemory(t, st, owner, "p.a", "child")
+	n, err = st.DeleteMemoryTree(ctx, owner, "p", &two)
 	c.NoError(err, "delete subtree")
-	c.Eq(2, n, "root and child only")
+	c.Eq(int32(2), n.Deleted, "root and child only")
+	c.Nil(n.ActualCount)
 	var tombstoned bool
 	c.NoError(st.pool.QueryRow(t.Context(), `SELECT deleted_at IS NOT NULL FROM conversations.memory WHERE id = $1::uuid`, root.ID).Scan(&tombstoned), "old row retained")
 	c.True(tombstoned, "old row tombstoned")
-	n, err = st.DeleteMemoryTree(t.Context(), owner, "p")
+	n, err = st.DeleteMemoryTree(ctx, owner, "p", &one)
+	c.NoError(err)
+	c.NotNil(n.ActualCount)
+	c.Eq(int64(0), *n.ActualCount)
+	n, err = st.DeleteMemoryTree(ctx, owner, "p", &zero)
 	c.NoError(err, "repeat delete")
-	c.Eq(0, n, "no live rows left")
+	c.Eq(int32(0), n.Deleted, "no live rows left")
+	c.Nil(n.ActualCount)
 	readTestMemory(t, st, other, "p", "root")
 	readTestMemory(t, st, owner, "pp", "not-descendant")
 }
@@ -692,9 +711,9 @@ func TestMemoryLegacyOversizedBody(t *testing.T) {
 	c.Eq(int64(2), repaired.Version, "repair advances version")
 
 	c.NoError(st.DeleteMemory(ctx, owner, "legacy", "single"), "tombstone oversized row")
-	count, err := st.DeleteMemoryTree(ctx, owner, "legacy")
+	count, err := st.DeleteMemoryTree(ctx, owner, "legacy", new(int32(1)))
 	c.NoError(err, "tombstone oversized descendant")
-	c.Eq(1, count, "only the remaining descendant was live")
+	c.Eq(int32(1), count.Deleted, "only the remaining descendant was live")
 	for _, m := range initial {
 		var tombstoned bool
 		c.NoError(st.pool.QueryRow(ctx, `SELECT deleted_at IS NOT NULL FROM conversations.memory WHERE id = $1::uuid`, m.ID).Scan(&tombstoned), "legacy row retained")
@@ -747,9 +766,9 @@ func TestMemoryLegacyChildPaths(t *testing.T) {
 	_, err = st.MoveMemory(ctx, owner, root.Path, root.Name, valid.Path, "moved", recall.Writer{})
 	c.NoError(err, "move legacy source to valid destination")
 	c.NoError(st.DeleteMemory(ctx, owner, legacy.Path, legacy.Name), "delete legacy entry by key")
-	n, err := st.DeleteMemoryTree(ctx, owner, "child")
+	n, err := st.DeleteMemoryTree(ctx, owner, "child", new(int32(3)))
 	c.NoError(err, "bare child deletion prefix")
-	c.Eq(3, n, "tombstoned remaining child entries")
+	c.Eq(int32(3), n.Deleted, "tombstoned remaining child entries")
 }
 
 func TestMemoryExpiryReplacementAndPreservation(t *testing.T) {
@@ -783,4 +802,57 @@ func TestMemoryExpiryReplacementAndPreservation(t *testing.T) {
 	c.Nil(cleared.ValidUntil, "omitting expiry clears it")
 	c.Eq(verified.Version+1, cleared.Version, "expiry-only change advances version")
 	c.True(cleared.VerifiedAt != nil && cleared.VerifiedAt.After(*old), "expiry-only put confirms")
+}
+
+func TestMemoryDeleteTreePreservesConcurrentInsert(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	original := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "original"}, recall.PutOpts{})
+	writer, err := st.pool.Begin(ctx)
+	c.NoError(err)
+	defer func() { _ = writer.Rollback(context.Background()) }()
+	_, err = writer.Exec(ctx, `SELECT id FROM conversations.memory WHERE id = $1::uuid FOR UPDATE`, original.ID)
+	c.NoError(err)
+	type outcome struct {
+		recall.DeleteTreeResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := st.DeleteMemoryTree(ctx, owner, "p", new(int32(1)))
+		done <- outcome{res, err}
+	}()
+	// Wait for DeleteMemoryTree to take its SELECT snapshot and block on the
+	// original row. Insert before releasing that lock, so the new row is
+	// visible to an UPDATE that incorrectly re-scans the subtree.
+	for {
+		var waiting bool
+		err := writer.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks
+      WHERE locktype = 'transactionid' AND NOT granted
+        AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`).Scan(&waiting)
+		c.NoError(err)
+		if waiting {
+			break
+		}
+		select {
+		case got := <-done:
+			c.True(false, "delete did not wait for the selected row lock: %+v", got)
+		case <-time.After(10 * time.Millisecond):
+		case <-ctx.Done():
+			c.NoError(ctx.Err(), "waiting for Postgres lock")
+		}
+	}
+	_, err = writer.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
+   VALUES ($1::uuid, 'p.child', 'concurrent', 'new')`, owner)
+	c.NoError(err)
+	c.NoError(writer.Commit(ctx))
+	got := <-done
+	c.NoError(got.err)
+	c.Eq(int32(1), got.Deleted)
+	c.Nil(got.ActualCount)
+	_, err = st.GetMemory(ctx, owner, "p", "original")
+	c.ErrorIs(err, recall.ErrNotFound)
+	readTestMemory(t, st, owner, "p.child", "concurrent")
 }

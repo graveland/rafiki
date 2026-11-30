@@ -5874,11 +5874,14 @@ class CopyMemoryResponse:
 @dataclasses.dataclass
 class DeleteMemoryTreeRequest:
     path: str = ""
+    expect_count: Optional[int] = None
 
     def to_dict(self) -> dict:
         out = {}
         if self.path != "":
             out["path"] = self.path
+        if self.expect_count is not None:
+            out["expectCount"] = self.expect_count
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "DeleteMemoryTreeRequest":
@@ -5886,16 +5889,22 @@ class DeleteMemoryTreeRequest:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
+        _v = _d.get("expectCount")
+        if _v is not None:
+            obj.expect_count = _int_in(_v)
         return obj
 
 @dataclasses.dataclass
 class DeleteMemoryTreeResponse:
     deleted: int = 0
+    actual_count: Optional[int] = None
 
     def to_dict(self) -> dict:
         out = {}
         if self.deleted != 0:
             out["deleted"] = self.deleted
+        if self.actual_count is not None:
+            out["actualCount"] = str(self.actual_count)
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "DeleteMemoryTreeResponse":
@@ -5903,6 +5912,9 @@ class DeleteMemoryTreeResponse:
         _v = _d.get("deleted")
         if _v is not None:
             obj.deleted = _int_in(_v)
+        _v = _d.get("actualCount")
+        if _v is not None:
+            obj.actual_count = _int_in(_v)
         return obj
 
 @dataclasses.dataclass

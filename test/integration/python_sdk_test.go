@@ -1141,3 +1141,55 @@ func TestPythonSDK_ClaudeChildExportModelsAndCapacity(t *testing.T) {
 		sdkDriverEnv(t, configDir, sdkBinDir(t)),
 		"--claude-child", claude, "--model", "fakellm/mini")
 }
+
+func TestPythonSDKMemoryRoundTrip(t *testing.T) {
+	py := sdkPython(t)
+	d, _ := bootMCPChildDaemon(t)
+	env := append(sdkDriverEnv(t, "", ""), "MEMORY_TEST_URL="+d.proxyURL, "MEMORY_TEST_TOKEN="+d.createMCPUser(t))
+	runSDKScript(t, py, strings.ReplaceAll(`
+import os, sys
+sys.path.insert(0, "%SDKDIR%")
+from rafiki import Client, ConnectError
+from rafiki._gen.control_pb import DeleteMemoryTreeRequest, DeleteMemoryTreeResponse
+
+c = Client(os.environ["MEMORY_TEST_URL"], token=os.environ["MEMORY_TEST_TOKEN"])
+row = c.memory_put("sdk", "note", "sdkmemoryfixture", meta={"test": True}, expect_version=0)
+assert row.version == 1, row
+try:
+    c.memory_put("sdk", "note", "duplicate", expect_version=0)
+except ConnectError as exc:
+    assert exc.code == "already_exists", exc
+else:
+    raise AssertionError("explicit expect_version=0 was not enforced")
+assert c.memory_get("sdk", "note").id == row.id
+assert c.memory_edit("sdk", "note", "fixture", "revised").version == 2
+assert c.memory_append("sdk", "note", "tail").version == 3
+assert c.memory_verify("sdk", "note").version == 3
+assert c.memory_paths("sdk")[0].memories == 1
+assert c.memory_tree("sdk", omit_body=True)[0].body == "sdkmemoryrevised"
+copy = c.memory_copy("sdk", "note", "sdk.archive", "copy")
+moved = c.memory_move("sdk", "note", "sdk.archive", "moved")
+assert moved.body == "sdkmemoryrevised\ntail", moved
+assert c.memory_delete_ids([copy.id]) == 1
+try:
+    c.memory_delete_tree("sdk")
+except TypeError:
+    pass
+else:
+    raise AssertionError("SDK accepted omitted count")
+try:
+    c._call("DeleteMemoryTree", DeleteMemoryTreeRequest(path="sdk"), DeleteMemoryTreeResponse)
+except ConnectError as exc:
+    assert exc.code == "invalid_argument", exc
+else:
+    raise AssertionError("RPC accepted omitted count")
+status = c.memory_delete_tree("sdk", expect_count=0)
+assert status.deleted == 0 and status.actual_count == 1, status
+status = c.memory_delete_tree("sdk", expect_count=1)
+assert status.deleted == 1 and status.actual_count is None, status
+status = c.memory_delete_tree("sdk", expect_count=1)
+assert status.deleted == 0 and status.actual_count == 0, status
+status = c.memory_delete_tree("sdk", expect_count=0)
+assert status.deleted == 0 and status.actual_count is None, status
+`, "%SDKDIR%", filepath.Join(repoRoot, "sdk", "python")), env)
+}

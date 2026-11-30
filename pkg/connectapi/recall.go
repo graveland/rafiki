@@ -34,7 +34,7 @@ type RecallManager interface {
 	MemoryPaths(ctx context.Context, prefix string, depth int) ([]recall.PathCount, error)
 	MoveMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
 	CopyMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
-	DeleteMemoryTree(ctx context.Context, path string) (int, error)
+	DeleteMemoryTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error)
 	DeleteMemories(ctx context.Context, ids []string) (int, error)
 	Backfill(ctx context.Context, since time.Time, maxCostUSD float64) error
 	Status(ctx context.Context) (RecallStatus, error)
@@ -89,7 +89,7 @@ func recallError(err error) error {
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, recall.ErrExists):
 		return connect.NewError(connect.CodeAlreadyExists, err)
-	case errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrNoOwner), errors.Is(err, recall.ErrBodyTooLarge),
+	case errors.Is(err, recall.ErrExpectedCount), errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrNoOwner), errors.Is(err, recall.ErrBodyTooLarge),
 		errors.Is(err, recall.ErrEditNoMatch), errors.Is(err, recall.ErrEditAmbiguous),
 		errors.Is(err, recall.ErrEditNoop), errors.Is(err, recall.ErrEditEmptyMatch):
 		return connect.NewError(connect.CodeInvalidArgument, err)
@@ -129,9 +129,9 @@ func (s *Server) Recall(
 	if err != nil {
 		return nil, err
 	}
-	meta := json.RawMessage(req.Msg.GetMetaJson())
-	if len(meta) != 0 && !json.Valid(meta) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("meta_json is not valid JSON"))
+	meta, err := recall.OptionalMeta(json.RawMessage(req.Msg.GetMetaJson()))
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	q := recall.SearchQuery{
 		Meta: meta, VerifiedSince: verifiedSince, ExcludeExpired: req.Msg.GetExcludeExpired(),
@@ -263,12 +263,12 @@ func (s *Server) PutMemory(
 	if err != nil {
 		return nil, err
 	}
-	meta := req.Msg.GetMetaJson()
-	if meta == "" {
-		meta = "{}"
-	} else if !json.Valid([]byte(meta)) {
-		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("meta_json is not valid JSON"))
+	meta, err := recall.OptionalMeta(json.RawMessage(req.Msg.GetMetaJson()))
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if meta == nil {
+		meta = json.RawMessage("{}")
 	}
 	validUntil, err := optionalRecallTime(req.Msg.GetValidUntil(), "valid_until")
 	if err != nil {
@@ -278,7 +278,7 @@ func (s *Server) PutMemory(
 		Path: req.Msg.GetPath(),
 		Name: req.Msg.GetName(),
 		Body: req.Msg.GetBody(),
-		Meta: json.RawMessage(meta), ValidUntil: validUntil,
+		Meta: meta, ValidUntil: validUntil,
 	}, req.Msg.ExpectVersion)
 	if err != nil {
 		return nil, recallError(err)
@@ -485,11 +485,14 @@ func (s *Server) DeleteMemoryTree(ctx context.Context, req *connect.Request[rafi
 	if err != nil {
 		return nil, err
 	}
-	result, err := m.DeleteMemoryTree(ctx, req.Msg.GetPath())
+	if req.Msg.ExpectCount == nil || *req.Msg.ExpectCount < 0 {
+		return nil, recallError(recall.ErrExpectedCount)
+	}
+	result, err := m.DeleteMemoryTree(ctx, req.Msg.GetPath(), req.Msg.ExpectCount)
 	if err != nil {
 		return nil, recallError(err)
 	}
-	return connect.NewResponse(&rafikiv1.DeleteMemoryTreeResponse{Deleted: int32(result)}), nil
+	return connect.NewResponse(&rafikiv1.DeleteMemoryTreeResponse{Deleted: result.Deleted, ActualCount: result.ActualCount}), nil
 }
 
 func (s *Server) DeleteMemories(ctx context.Context, req *connect.Request[rafikiv1.DeleteMemoriesRequest]) (*connect.Response[rafikiv1.DeleteMemoriesResponse], error) {

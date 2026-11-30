@@ -465,7 +465,8 @@ func newMemoryCopyCmd() *cobra.Command {
 
 func newMemoryRemoveCmd() *cobra.Command {
 	var recursive bool
-	cmd := &cobra.Command{Use: "rm -r <path>", Short: "Tombstone a memory subtree", Args: cobra.ExactArgs(1),
+	var expectCount int32
+	cmd := &cobra.Command{Use: "rm -r <path> --expect-count N", Short: "Tombstone a memory subtree", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			mode, _, err := outputOpts(cmd)
 			if err != nil {
@@ -475,7 +476,7 @@ func newMemoryRemoveCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := ep.control().DeleteMemoryTree(cmdCtx(cmd), connect.NewRequest(&rafikiv1.DeleteMemoryTreeRequest{Path: args[0]}))
+			resp, err := ep.control().DeleteMemoryTree(cmdCtx(cmd), connect.NewRequest(&rafikiv1.DeleteMemoryTreeRequest{Path: args[0], ExpectCount: &expectCount}))
 			if err != nil {
 				return diagnoseConnectError(err, ep.describe)
 			}
@@ -483,14 +484,21 @@ func newMemoryRemoveCmd() *cobra.Command {
 			if mode == outputJSON || mode == outputJSONL {
 				return emitProto(w, resp.Msg, mode)
 			}
+			if resp.Msg.ActualCount != nil {
+				return fmt.Errorf("count mismatch: expected %d, actual %d live memories; nothing deleted", expectCount, *resp.Msg.ActualCount)
+			}
 			_, err = fmt.Fprintf(w, "deleted %d memories\n", resp.Msg.GetDeleted())
 			return err
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "remove all memories at or below the path")
-	cmd.PreRunE = func(_ *cobra.Command, _ []string) error {
+	cmd.Flags().Int32Var(&expectCount, "expect-count", 0, "required live memory count; list first with memory paths or memory tree")
+	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
 		if !recursive {
 			return fmt.Errorf("rm requires -r to remove a subtree; use delete for one memory")
+		}
+		if !cmd.Flags().Changed("expect-count") || expectCount < 0 {
+			return fmt.Errorf("--expect-count is required and must be nonnegative")
 		}
 		return nil
 	}

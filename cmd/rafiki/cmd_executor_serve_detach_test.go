@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -280,13 +281,11 @@ func TestDetachHelperProcess(t *testing.T) {
 	envOut := filepath.Join(dir, "child-env.txt")
 	ticketOut := filepath.Join(dir, "child-ticket.txt")
 	script := filepath.Join(dir, "sleeper.sh")
-	body := fmt.Sprintf(`#!/bin/sh
-IFS= read -r ticket <&3
-printf '%%s' "$ticket" > %s
-printf '%%s\n' "$@" > %s
-env > %s
-exec sleep 60
-`, shellQuoteForTest(ticketOut), shellQuoteForTest(argvOut), shellQuoteForTest(envOut))
+	body := "#!/bin/sh\nset -e\nIFS= read -r ticket <&3\n" +
+		atomicCaptureForTest(argvOut, `printf '%s\n' "$@"`) +
+		atomicCaptureForTest(envOut, "env") +
+		atomicCaptureForTest(ticketOut, `printf '%s' "$ticket"`) +
+		"exec sleep 60\n"
 	c.Require().NoError(os.WriteFile(script, []byte(body), 0o700), "write the helper child")
 
 	const ticket = "ticket-sentinel-4d1f"
@@ -334,6 +333,48 @@ exec sleep 60
 		Stdout:     &out,
 	}), "a second launch over a held lock is not an error")
 	c.Eq(fmt.Sprintf("running pid=%d\n", pid), out.String(), "the second launch must report the same executor")
+}
+
+// atomicCaptureForTest publishes the complete output, not a file still being written.
+func atomicCaptureForTest(path, command string) string {
+	tmp := shellQuoteForTest(path + ".tmp")
+	return fmt.Sprintf("{ %s; } > %s && mv %s %s\n", command, tmp, tmp, shellQuoteForTest(path))
+}
+
+func TestDetachHelperCaptureIsAtomic(t *testing.T) {
+	c := assert.NewAborting(t)
+	path := filepath.Join(t.TempDir(), "capture")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", atomicCaptureForTest(path,
+		`printf prefix; printf R >&2; read -r go; printf suffix`))
+	ready, err := cmd.StderrPipe()
+	c.NoError(err)
+	resume, err := cmd.StdinPipe()
+	c.NoError(err)
+	c.NoError(cmd.Start())
+	exited := false
+	defer func() {
+		if !exited {
+			cancel()
+			_ = cmd.Wait()
+		}
+	}()
+	marker := make([]byte, 1)
+	_, err = io.ReadFull(ready, marker)
+	c.NoError(err)
+	c.Eq("R", string(marker))
+	_, err = os.ReadFile(path)
+	c.True(os.IsNotExist(err), "capture was visible before its final write: %v", err)
+	_, err = io.WriteString(resume, "continue\n")
+	c.NoError(err)
+	c.NoError(resume.Close())
+	err = cmd.Wait()
+	exited = true
+	c.NoError(err)
+	data, err := os.ReadFile(path)
+	c.NoError(err)
+	c.Eq("prefixsuffix", string(data))
 }
 
 // waitForFile polls for a file the detached child writes, because the parent

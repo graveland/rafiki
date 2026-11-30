@@ -163,7 +163,9 @@ row = c.memory_verify("infra", "notes")  # refresh verification only
 copy = c.memory_copy("infra", "notes", "infra.archive", "copy")
 row = c.memory_move("infra", "notes", "infra.archive", "notes")
 count = c.memory_delete_ids([copy.id])
-count = c.memory_delete_tree("infra.archive")
+outcome = c.memory_delete_tree("infra.archive", expect_count=1)  # list first
+# actual_count is None on success, otherwise it is the live count (even 0).
+# A mismatch leaves all rows untouched. On success, use outcome.deleted.
 hits = c.recall("retry", sources=["memory"], meta={"tag": "x"}, verified_since=dt, exclude_expired=True)
 
 # Routing-policy rows (any caller may read; a user or the local socket may

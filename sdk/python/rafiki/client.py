@@ -858,7 +858,10 @@ class Client:
         conversations. ``sources`` narrows to some of ``"memory"``,
         ``"summary"``, ``"window"``; ``since``/``until`` bound activity by an
         aware ``datetime`` (``None`` = unbounded) and 0 for ``limit`` is the
-        daemon default. A child credential searches its OWNER's own rows, never
+        daemon default. For memory hits, ``meta`` filters by JSON object
+        containment, ``verified_since`` bounds verification time, and
+        ``exclude_expired`` excludes expired memories. A child credential
+        searches its OWNER's own rows, never
         other users'. Each hit's ``id`` is the key ``recall_context`` expands."""
         req = _gen.control_pb.RecallRequest(
             query=query,
@@ -947,10 +950,17 @@ class Client:
         req = _gen.control_pb.CopyMemoryRequest(from_path=from_path, from_name=from_name, to_path=to_path, to_name=to_name)
         return self._call("CopyMemory", req, _gen.control_pb.CopyMemoryResponse).memory
 
-    def memory_delete_tree(self, path: str) -> int:
-        """Tombstone a subtree and return the number removed."""
-        req = _gen.control_pb.DeleteMemoryTreeRequest(path=path)
-        return self._call("DeleteMemoryTree", req, _gen.control_pb.DeleteMemoryTreeResponse).deleted
+    def memory_delete_tree(self, path: str, *, expect_count: int) -> _gen.control_pb.DeleteMemoryTreeResponse:
+        """Tombstone a subtree after confirming its live count (including zero).
+
+        List the subtree first. If ``actual_count`` is not ``None``, the count
+        mismatched and nothing was deleted. Otherwise ``deleted`` is the count
+        removed (including zero for an empty subtree).
+        """
+        if expect_count is None or expect_count < 0:
+            raise ValueError("expect_count is required and must be nonnegative")
+        req = _gen.control_pb.DeleteMemoryTreeRequest(path=path, expect_count=expect_count)
+        return self._call("DeleteMemoryTree", req, _gen.control_pb.DeleteMemoryTreeResponse)
 
     def memory_delete_ids(self, ids: "Iterable[str]") -> int:
         """Tombstone owned memories by ID and return the number removed."""

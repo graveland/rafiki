@@ -24,7 +24,9 @@ ordinal the indexer has read, not by where the last window ends.
 Agents use `recall` for hybrid BM25 and vector search and `recall_context`
 to expand one hit. Use `memory_paths` to find where facts are kept and
 `memory_tree` to see a first-line outline with the size and version of each
-entry. `memory_read` reads numbered lines; `memory_get` returns the whole body
+entry. The tool returns at most 20,000 characters, with whole lines and an
+exact omitted count when truncated. A prefix too long for the footer itself
+is abbreviated there. `memory_read` reads numbered lines; `memory_get` returns the whole body
 and metadata, including version, size and any recorded expiry, verification,
 read time or writer child ID.
 
@@ -46,11 +48,29 @@ rafiki memory append projects.rafiki auth "Use the profile token."
 rafiki memory verify projects.rafiki auth
 rafiki memory cp projects.rafiki auth projects.archive auth
 rafiki memory mv projects.archive auth projects.archive control
-rafiki memory rm -r projects.archive
+rafiki memory rm -r projects.archive --expect-count 2
 rafiki memory get projects.rafiki auth
 rafiki memory delete projects.rafiki auth
 rafiki memory status
 ```
+
+Before removing a subtree, list it with `memory paths` or `memory tree` (agent
+tools: `memory_paths` or `memory_tree`). Count all live entries at and below
+the requested path. `--expect-count` (tool: `expect_count`) is mandatory,
+including when the expected count is zero. The daemon locks and counts the live rows, then tombstones exactly those rows
+in one transaction. Concurrent inserts not counted by the selection survive.
+A mismatch reports the actual count and removes nothing.
+Re-list and confirm before retrying. Tombstones are retained; there is no
+undelete tool. Count confirmation is not a snapshot token: a same-count change
+committed before deletion cannot be detected.
+
+The CLI's `-j` and `-J` use protobuf JSON. `memory get` returns an object with a
+`memory` field, `memory tree` encodes rows in protobuf JSON, and `memory put`
+returns the saved row under `memory` instead of a status line. In JSON mode
+`memory rm` returns the RPC outcome: the presence of `actualCount` signals
+mismatch, including the string `"0"`. On success it is absent, and `deleted`
+can be omitted for zero. In text mode a mismatch exits with an error.
+
 
 Conversation-derived hits follow the credential — an admin's `rafiki recall`
 sees every user's conversations, a user's only their own — while memories

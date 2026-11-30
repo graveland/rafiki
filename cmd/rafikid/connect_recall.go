@@ -263,12 +263,12 @@ func (m connectRecall) CopyMemory(ctx context.Context, fromPath, fromName, toPat
 	return rt.st.CopyMemory(ctx, recallIdentity(ctx).UserID, fromPath, fromName, toPath, toName, memoryWriter(ctx))
 }
 
-func (m connectRecall) DeleteMemoryTree(ctx context.Context, path string) (int, error) {
+func (m connectRecall) DeleteMemoryTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error) {
 	rt, err := m.runtime()
 	if err != nil {
-		return 0, err
+		return recall.DeleteTreeResult{}, err
 	}
-	return rt.st.DeleteMemoryTree(ctx, recallIdentity(ctx).UserID, path)
+	return rt.st.DeleteMemoryTree(ctx, recallIdentity(ctx).UserID, path, expectCount)
 }
 
 func (m connectRecall) DeleteMemories(ctx context.Context, ids []string) (int, error) {

@@ -7,6 +7,14 @@ import (
 	"time"
 )
 
+// DeleteTreeResult reports either the deletion or the live count on mismatch.
+type DeleteTreeResult struct {
+	Deleted     int32
+	ActualCount *int64 // Non-nil on mismatch, including zero.
+}
+
+var ErrExpectedCount = errors.New("expect_count is required and must be nonnegative")
+
 // Message is one captured conversation message, as stored for recall.
 type Message struct {
 	ConversationID string
@@ -179,7 +187,7 @@ type Store interface {
 	MemoryPaths(ctx context.Context, ownerUserID, prefix string, depth int) ([]PathCount, error)
 	MoveMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer) (Memory, error)
 	CopyMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer) (Memory, error)
-	DeleteMemoryTree(ctx context.Context, ownerUserID, path string) (int, error)
+	DeleteMemoryTree(ctx context.Context, ownerUserID, path string, expectCount *int32) (DeleteTreeResult, error)
 	DeleteMemoriesByID(ctx context.Context, ownerUserID string, ids []string) (int, error)
 
 	// search: one ranked list per source; fusion happens in recall.Search

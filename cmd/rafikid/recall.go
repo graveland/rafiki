@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -349,7 +350,10 @@ func (b *recallBinding) MemoryRead(ctx context.Context, path, name string, offse
 		last = total
 		fmt.Fprintf(&out, "%6d\t%s\n", total, strings.TrimSuffix(line, "\n"))
 	}
-	if total > 0 && (first != 1 || last != total) {
+	if first == 0 {
+		return fmt.Sprintf("(line offset %d out of range; %d lines total)", offset, total), nil
+	}
+	if first != 1 || last != total {
 		fmt.Fprintf(&out, "(lines %d-%d of %d)\n", first, last, total)
 	}
 	return strings.TrimSuffix(out.String(), "\n"), nil
@@ -393,11 +397,42 @@ func (b *recallBinding) MemoryTree(ctx context.Context, path string, depth int) 
 	if len(ms) == 0 {
 		return "no memories under " + path, nil
 	}
-	var outline strings.Builder
-	for _, m := range ms {
-		fmt.Fprintf(&outline, "%s/%s (%d bytes, v%d): %s\n", m.Path, m.Name, m.Size, m.Version, m.Body)
+	return memoryOutline(ms, path), nil
+}
+
+func memoryOutline(ms []recall.Memory, path string) string {
+	const tail = "; call memory_tree on a narrower path or use memory_paths)"
+	footer := func(omitted int) string {
+		head := fmt.Sprintf("(%d more memories under ", omitted)
+		display := path // Valid memory paths contain only ASCII.
+		if maxPath := recall.TreeMaxChars - len(head) - len(tail); len(display) > maxPath {
+			display = display[:maxPath-3] + "..."
+		}
+		return head + display + tail
 	}
-	return strings.TrimSuffix(outline.String(), "\n"), nil
+	var outline strings.Builder
+	var chars, keptBytes, kept int
+	for i, m := range ms {
+		line := fmt.Sprintf("%s/%s (%d bytes, v%d): %s", m.Path, m.Name, m.Size, m.Version, strings.ReplaceAll(m.Body, "\r", `\r`))
+		if i > 0 {
+			line = "\n" + line
+		}
+		chars += utf8.RuneCountInString(line)
+		if chars > recall.TreeMaxChars {
+			break
+		}
+		outline.WriteString(line)
+		if i+1 == len(ms) {
+			return outline.String()
+		}
+		if chars+1+len(footer(len(ms)-i-1)) <= recall.TreeMaxChars {
+			keptBytes, kept = outline.Len(), i+1
+		}
+	}
+	if kept == 0 {
+		return footer(len(ms))
+	}
+	return outline.String()[:keptBytes] + "\n" + footer(len(ms)-kept)
 }
 
 func (b *recallBinding) MemoryMove(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
@@ -412,8 +447,8 @@ func (b *recallBinding) MemoryDelete(ctx context.Context, path, name string) err
 	return b.st.DeleteMemory(ctx, b.owner, path, name)
 }
 
-func (b *recallBinding) MemoryDeleteTree(ctx context.Context, path string) (int, error) {
-	return b.st.DeleteMemoryTree(ctx, b.owner, path)
+func (b *recallBinding) MemoryDeleteTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error) {
+	return b.st.DeleteMemoryTree(ctx, b.owner, path, expectCount)
 }
 
 // recallRuntime is the daemon's wired recall subsystem. Nil on a DB-less

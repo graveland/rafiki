@@ -29,7 +29,7 @@ type RecallBinding interface {
 	MemoryPaths(ctx context.Context, prefix string, depth int) (string, error)
 	MemoryMove(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
 	MemoryCopy(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
-	MemoryDeleteTree(ctx context.Context, path string) (int, error)
+	MemoryDeleteTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error)
 }
 
 // RecallQuery is one recall search. The daemon maps it onto recall.SearchQuery:
@@ -145,6 +145,10 @@ func (t *recallTool) Execute(ctx context.Context, input ToolInput) (ToolResult, 
 	case limit > recall.RecallMaxLimit:
 		limit = recall.RecallMaxLimit
 	}
+	meta, err := recall.OptionalMeta(in.Meta)
+	if err != nil {
+		return ToolResult{}, fmt.Errorf("recall: %w", err)
+	}
 	text, err := t.recall.Recall(ctx, RecallQuery{
 		Query:          in.Query,
 		Sources:        in.Sources,
@@ -153,7 +157,7 @@ func (t *recallTool) Execute(ctx context.Context, input ToolInput) (ToolResult, 
 		Since:          in.Since.Time,
 		Until:          in.Until.Time,
 		Limit:          limit,
-		Meta:           in.Meta,
+		Meta:           meta,
 		VerifiedSince:  in.VerifiedSince.Time,
 		ExcludeExpired: in.ExcludeExpired,
 	})

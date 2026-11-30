@@ -599,4 +599,8 @@ only if unset or older than an hour. Listing or searching does not refresh it.
 The generated Control client includes the memory edit, append, verify, path
 listing, move, copy, and bulk or subtree tombstone RPCs. Its request and
 response types include conditional puts (`expect_version: Option<i64>`),
-expiry, tree previews, and memory-only recall filters.
+expiry, tree previews, and memory-only recall filters. `DeleteMemoryTreeRequest`
+requires `expect_count: Some(n)` with a nonnegative count from a prior listing
+(`Some(0)` is explicit; `None` is refused). On mismatch the response has
+`actual_count: Some(live_count)` and deletes nothing. On success `actual_count`
+is `None` and `deleted` reports the number tombstoned.

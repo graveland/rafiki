@@ -106,3 +106,29 @@ func TestMemoryReadToolPassesLineRange(t *testing.T) {
 	c.Eq(3, fake.limit, "limit")
 	c.Eq("numbered lines", out.Text, "result text")
 }
+
+func TestMemoryToolDescriptions(t *testing.T) {
+	c := assert.NewAborting(t)
+	want := map[string]string{
+		"memory_read":        "Read lines of one memory's body, like reading a file.",
+		"memory_edit":        "Replace old_string with new_string inside one memory's body, atomically on the server. Fails if old_string is missing or appears more than once; include more context to make it unique. Prefer this over memory_put for changing part of an existing memory.",
+		"memory_append":      "Append text to a memory, creating it if absent. Use for logs and running lists; it never conflicts with other writers.",
+		"memory_verify":      "Record that a memory is still true without changing it. Re-verify entries before relying on old ones.",
+		"memory_paths":       "List the paths under a prefix with how many memories each holds, without bodies. Look here before choosing a path for a new memory, so facts land where others already keep them.",
+		"memory_tree":        "List the memories under a path: first line, size and version of each, never full bodies. Use memory_read for a body.",
+		"memory_delete_tree": "Tombstone every live memory at or below a path. List first with memory_paths or memory_tree, then pass expect_count. A mismatch deletes nothing and returns the actual live count.",
+	}
+	for _, tool := range MemoryBlueprints() {
+		desc := tool.Description()
+		if tool.Name() == "memory_put" {
+			for _, phrase := range []string{"at most 16 KiB", "meta.ref", "expect_version", "an identical body, meta and valid_until only marks the memory verified", "omitting valid_until clears any expiry"} {
+				c.StrContains(desc, phrase)
+			}
+		}
+		if expected, ok := want[tool.Name()]; ok {
+			c.Eq(expected, desc, tool.Name())
+			delete(want, tool.Name())
+		}
+	}
+	c.Len(want, 0)
+}
