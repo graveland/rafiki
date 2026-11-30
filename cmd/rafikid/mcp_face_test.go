@@ -382,7 +382,7 @@ func TestMCPFaceMaterializesTheFullSetWhenAQuotaSourceExists(t *testing.T) {
 		Quota:         mcpStubQuota{},
 		Conversations: newMCPConversationReader(face.controller(), users.Identity{UserID: "u-alice"}),
 	}
-	if rb := newRecallBinding(face.controller(), users.Identity{UserID: "u-alice"}); rb != nil {
+	if rb := newRecallBinding(face.controller(), users.Identity{UserID: "u-alice"}, ""); rb != nil {
 		opts.Recall = rb
 	}
 	var names []string
@@ -914,7 +914,7 @@ func TestChildTokenGetsTheUserToolSet(t *testing.T) {
 		Quota:         mcpStubQuota{},
 		Conversations: newMCPConversationReader(face.controller(), users.Identity{UserID: "u-owner"}),
 	}
-	if rb := newRecallBinding(face.controller(), users.Identity{UserID: "u-owner"}); rb != nil {
+	if rb := newRecallBinding(face.controller(), users.Identity{UserID: "u-owner"}, ""); rb != nil {
 		opts.Recall = rb
 	}
 	var names []string

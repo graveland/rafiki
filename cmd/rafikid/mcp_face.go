@@ -592,7 +592,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	// is not wired; the guard lives here because newRecallBinding's decline is a
 	// nil INTERFACE (a typed-nil assignment would defeat the blueprints'
 	// decline).
-	if rb := newRecallBinding(ctrl, recallOwner(id)); rb != nil {
+	if rb := newRecallBinding(ctrl, recallOwner(id), id.ChildID); rb != nil {
 		opts.Recall = rb
 	}
 	// The pymodule tools decline together, daemon-wide, when this daemon has

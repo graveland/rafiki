@@ -2,14 +2,21 @@ package recall
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
+
+var childPathID = regexp.MustCompile(`^c_[A-Za-z0-9]+$`)
 
 // ValidPath checks a memory path: one or more dot-separated labels, each
 // 1..256 characters of [A-Za-z0-9_-]. It returns ErrInvalidPath wrapped with
 // the offending label.
 func ValidPath(p string) error {
-	for _, label := range strings.Split(p, ".") {
+	labels := strings.Split(p, ".")
+	if labels[0] == "child" && (len(labels) < 2 || !childPathID.MatchString(labels[1])) {
+		return fmt.Errorf("%w: under child the second label must be a child id (c_...)", ErrInvalidPath)
+	}
+	for _, label := range labels {
 		if !validLabel(label) {
 			return fmt.Errorf("%w: label %q", ErrInvalidPath, label)
 		}

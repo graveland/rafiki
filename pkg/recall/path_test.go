@@ -1,6 +1,7 @@
 package recall
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -28,5 +29,16 @@ func TestValidName(t *testing.T) {
 	}
 	for _, n := range []string{"", strings.Repeat("n", 257), "two\nlines"} {
 		c.Error(ValidName(n), "ValidName(%q) accepted", n)
+	}
+}
+
+func TestValidPathConversationRoot(t *testing.T) {
+	c := assert.NewAborting(t)
+	for _, path := range []string{"child.c_01ABC", "child.c_1.notes", "project.child.notes"} {
+		c.NoError(ValidPath(path), "valid path %q", path)
+	}
+	for _, path := range []string{"child", "child.notes", "child.c_", "child.c_not-valid", "child.c_with_underscore"} {
+		err := ValidPath(path)
+		c.True(errors.Is(err, ErrInvalidPath) && strings.Contains(err.Error(), "under child the second label must be a child id (c_...)"), "invalid child root %q: %v", path, err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/users"
@@ -43,6 +44,13 @@ func recallIdentity(ctx context.Context) users.Identity {
 		return users.Identity{}
 	}
 	return recallOwner(id)
+}
+
+func recallWriterChildID(ctx context.Context) string {
+	if id := server.IdentityFromContext(ctx); id != nil && id.Via == server.ProvenanceChildToken {
+		return id.ChildID
+	}
+	return ""
 }
 
 // recallScopeFor is newRecallBinding's rule: admin → everything, a named user
@@ -92,7 +100,7 @@ func (m connectRecall) RecallContext(ctx context.Context, id string, before, aft
 	if _, err := m.runtime(); err != nil {
 		return "", err
 	}
-	b := newRecallBinding(m.c, recallIdentity(ctx))
+	b := newRecallBinding(m.c, recallIdentity(ctx), recallWriterChildID(ctx))
 	if b == nil {
 		return "", errRecallUnwired
 	}
@@ -115,7 +123,7 @@ func (m connectRecall) MemoryTree(ctx context.Context, path string, depth int) (
 	if err != nil {
 		return nil, err
 	}
-	return rt.st.MemoryTree(ctx, recallIdentity(ctx).UserID, path, depth)
+	return rt.st.MemoryTree(ctx, recallIdentity(ctx).UserID, path, recall.TreeOpts{Depth: depth})
 }
 
 // PutMemory saves a memory owned by the caller.
@@ -124,7 +132,9 @@ func (m connectRecall) PutMemory(ctx context.Context, mem recall.Memory) (recall
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	return rt.st.PutMemory(ctx, recallIdentity(ctx).UserID, mem)
+	return rt.st.PutMemory(ctx, recallIdentity(ctx).UserID, mem, recall.PutOpts{Writer: recall.Writer{
+		ChildID: recallWriterChildID(ctx), ConversationID: tools.ConversationIDFromContext(ctx),
+	}})
 }
 
 // DeleteMemory tombstones the caller's memory at (path, name).

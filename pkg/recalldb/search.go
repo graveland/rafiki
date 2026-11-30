@@ -44,7 +44,7 @@ func convFilters(b *sqlb, q recall.SearchQuery, whenCol string) {
 	}
 }
 
-// memoryFilters appends the memory-source filters (under path, since, until).
+// memoryFilters appends filters that apply only to memory hits.
 func memoryFilters(b *sqlb, q recall.SearchQuery) {
 	if q.Under != "" {
 		b.WriteString(` AND m.path <@ ` + b.arg(q.Under) + `::ltree`)
@@ -54,6 +54,15 @@ func memoryFilters(b *sqlb, q recall.SearchQuery) {
 	}
 	if q.Until != nil {
 		b.WriteString(` AND m.updated_at <= ` + b.arg(*q.Until))
+	}
+	if len(q.Meta) != 0 {
+		b.WriteString(` AND m.meta @> ` + b.arg(q.Meta) + `::jsonb`)
+	}
+	if q.VerifiedSince != nil {
+		b.WriteString(` AND coalesce(m.verified_at, m.updated_at) >= ` + b.arg(*q.VerifiedSince))
+	}
+	if q.ExcludeExpired {
+		b.WriteString(` AND (m.valid_until IS NULL OR m.valid_until > now())`)
 	}
 }
 
@@ -133,7 +142,7 @@ func (s *Store) searchBM25Memory(ctx context.Context, q recall.SearchQuery, limi
 	}
 	var b sqlb
 	queryExpr := "m.body <@> to_bm25query(" + b.arg(q.Text) + ", '" + bm25IndexMemory + "')"
-	b.WriteString(`SELECT m.id::text, m.path::text, m.name, m.updated_at, m.body
+	b.WriteString(`SELECT m.id::text, m.path::text, m.name, m.updated_at, m.verified_at, m.valid_until, m.body
 		FROM conversations.memory m
 		WHERE m.owner_user_id = ` + b.arg(q.MemoryOwner) + `::uuid AND m.deleted_at IS NULL
 		  AND ` + queryExpr + ` < 0`)
@@ -233,7 +242,7 @@ func (s *Store) searchVectorMemory(ctx context.Context, q recall.SearchQuery, mo
 	}
 	var b sqlb
 	dims := strconv.Itoa(len(vec))
-	b.WriteString(`SELECT m.id::text, m.path::text, m.name, m.updated_at, m.body
+	b.WriteString(`SELECT m.id::text, m.path::text, m.name, m.updated_at, m.verified_at, m.valid_until, m.body
 		FROM conversations.memory m
 		WHERE m.embedding_model = ` + quoteLiteral(model) + `
 		  AND m.embedding IS NOT NULL
@@ -297,10 +306,11 @@ func scanMemoryHits(rows pgxRows, text string) ([]recall.Hit, error) {
 	for i := 0; rows.Next(); i++ {
 		var h recall.Hit
 		var id, path, name, body string
-		if err := rows.Scan(&id, &path, &name, &h.When, &body); err != nil {
+		if err := rows.Scan(&id, &path, &name, &h.UpdatedAt, &h.VerifiedAt, &h.ValidUntil, &body); err != nil {
 			return nil, err
 		}
 		h.Source = recall.SourceMemory
+		h.When = h.UpdatedAt
 		h.ID = recall.HitID(recall.SourceMemory, id)
 		h.Path = path
 		h.Name = name

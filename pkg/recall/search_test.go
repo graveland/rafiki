@@ -226,9 +226,28 @@ func TestFormatHitLines(t *testing.T) {
 	c := assert.NewAborting(t)
 	when := utcDate(2026, 1, 2)
 	memory := formatHit(Hit{ID: "m:1", Source: SourceMemory, Path: "project", Name: "api", Snippet: "the api", When: when})
-	c.Eq("m:1  memory   project/api  2026-01-02  \"the api\"", memory, "memory line")
+	c.Eq("m:1  memory   project/api  2026-01-02  \"the api\" · updated unknown", memory, "memory line")
 	summary := formatHit(Hit{ID: "s:2", Source: SourceSummary, Repo: "rafiki", Title: "fix", Snippet: "did it", When: when})
 	c.Eq("s:2  summary  rafiki · 2026-01-02 · \"fix\"  \"did it\"", summary, "summary line")
 	window := formatHit(Hit{ID: "w:3", Source: SourceWindow, ConversationID: "conv12345678", OrdinalFrom: 5, OrdinalTo: 9, Snippet: "the text", When: when})
 	c.Eq("w:3  window   - · 2026-01-02 · conv conv1234…#5-9  \"the text\"", window, "window line")
+}
+
+// Keep the formatting assertion in the same targeted run as memory search.
+func TestSearchMemoryFormatting(t *testing.T) {
+	t.Run("staleness", TestFormatHitsMemoryStaleness)
+}
+
+func TestFormatHitsMemoryStaleness(t *testing.T) {
+	c := assert.NewAborting(t)
+	now := time.Now()
+	updated, verified, expiry := now.Add(-49*time.Hour), now.Add(-3*time.Hour-10*time.Minute), now.Add(-time.Minute)
+	hit := Hit{Source: SourceMemory, When: updated, UpdatedAt: updated, VerifiedAt: &verified, ValidUntil: &expiry}
+	c.True(strings.HasSuffix(FormatHits([]Hit{hit}), " · updated 2d ago · verified 3h ago · expired"), "staleness: %s", FormatHits([]Hit{hit}))
+	hit.VerifiedAt = nil
+	future := now.Add(time.Hour)
+	hit.ValidUntil = &future
+	c.True(strings.HasSuffix(FormatHits([]Hit{hit}), " · updated 2d ago"), "only updated age: %s", FormatHits([]Hit{hit}))
+	hit.Source = SourceSummary
+	c.False(strings.Contains(FormatHits([]Hit{hit}), " · updated "), "no staleness for summary")
 }

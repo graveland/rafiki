@@ -164,10 +164,11 @@ type recallCaps struct{ textsearch, vector bool }
 // the caller's conversation scope and own owner id are the constructor's
 // inputs, never method arguments, so a tool argument can never widen them.
 type recallBinding struct {
-	st    recall.Store
-	emb   recall.Embedder // nil = BM25-only search
-	scope recall.Scope
-	owner string
+	st      recall.Store
+	emb     recall.Embedder // nil = BM25-only search
+	scope   recall.Scope
+	owner   string
+	childID string
 	// searchOff is the database's lack of pg_textsearch, copied from the
 	// runtime: search is refused before the store is touched.
 	searchOff bool
@@ -193,7 +194,7 @@ func recallOwner(id *server.Identity) users.Identity {
 // nil when the daemon's recall subsystem is not wired: the caller must assign
 // the result to the interface-typed option only when non-nil (a typed-nil in
 // the interface would defeat the blueprints' nil-decline).
-func newRecallBinding(c *Controller, owner users.Identity) tools.RecallBinding {
+func newRecallBinding(c *Controller, owner users.Identity, writerChildID string) tools.RecallBinding {
 	if c.recall == nil {
 		return nil
 	}
@@ -206,7 +207,7 @@ func newRecallBinding(c *Controller, owner users.Identity) tools.RecallBinding {
 	default:
 		scope = recall.Scope{}
 	}
-	return &recallBinding{st: c.recall.st, emb: c.recall.emb, scope: scope, owner: owner.UserID, searchOff: c.recall.searchOff}
+	return &recallBinding{st: c.recall.st, emb: c.recall.emb, scope: scope, owner: owner.UserID, childID: writerChildID, searchOff: c.recall.searchOff}
 }
 
 func (b *recallBinding) Recall(ctx context.Context, q tools.RecallQuery) (string, error) {
@@ -310,7 +311,7 @@ func (b *recallBinding) MemoryPut(ctx context.Context, path, name, body string, 
 	return b.st.PutMemory(ctx, b.owner, recall.Memory{
 		Path: path, Name: name, Body: body,
 		Meta: meta,
-	})
+	}, recall.PutOpts{Writer: recall.Writer{ChildID: b.childID, ConversationID: tools.ConversationIDFromContext(ctx)}})
 }
 
 func (b *recallBinding) MemoryGet(ctx context.Context, path, name string) (recall.Memory, error) {
@@ -318,7 +319,7 @@ func (b *recallBinding) MemoryGet(ctx context.Context, path, name string) (recal
 }
 
 func (b *recallBinding) MemoryTree(ctx context.Context, path string, depth int) (string, error) {
-	ms, err := b.st.MemoryTree(ctx, b.owner, path, depth)
+	ms, err := b.st.MemoryTree(ctx, b.owner, path, recall.TreeOpts{Depth: depth})
 	if err != nil {
 		return "", err
 	}

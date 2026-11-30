@@ -65,16 +65,66 @@ type Summary struct {
 	CreatedAt      time.Time
 }
 
+// MemoryBodyMaxBytes is the hard cap on one memory's body.
+const MemoryBodyMaxBytes = 16384
+
+var (
+	ErrBodyTooLarge    = errors.New("recall: memory body too large")
+	ErrVersionMismatch = errors.New("recall: memory version mismatch")
+	ErrExists          = errors.New("recall: memory already exists")
+	ErrEditNoMatch     = errors.New("recall: old_string not found in memory body")
+	ErrEditAmbiguous   = errors.New("recall: old_string matches more than once")
+	ErrEditNoop        = errors.New("recall: old_string and new_string are identical")
+)
+
+// Writer identifies who changed a memory. Both fields are empty for a user
+// writing over the CLI or Control plane.
+type Writer struct {
+	ChildID        string
+	ConversationID string
+}
+
+// PutOpts controls a whole-body write.
+type PutOpts struct {
+	// ExpectVersion nil: unconditional upsert. Pointer to 0: the memory must
+	// not exist (ErrExists otherwise). Pointer to n > 0: the live row must be
+	// at version n (ErrVersionMismatch otherwise, also when no live row).
+	ExpectVersion *int64
+	Writer        Writer
+}
+
+// TreeOpts controls a subtree listing. OmitBody replaces Body with its first
+// line (at most 120 runes); Size is always the full body's byte length.
+type TreeOpts struct {
+	Depth    int
+	OmitBody bool
+}
+
+// PathCount is one distinct path under a prefix.
+type PathCount struct {
+	Path      string
+	Memories  int
+	Tasks     int // 0 until task ledgers share the namespace
+	UpdatedAt time.Time
+}
+
 // Memory is one curated memory document.
 type Memory struct {
-	ID          string
-	OwnerUserID string
-	Path        string
-	Name        string
-	Body        string
-	Meta        json.RawMessage // "{}" when absent
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID                      string
+	OwnerUserID             string
+	Path                    string
+	Name                    string
+	Body                    string
+	Meta                    json.RawMessage // "{}" when absent
+	CreatedAt               time.Time
+	UpdatedAt               time.Time
+	Version                 int64
+	VerifiedAt              *time.Time
+	ValidUntil              *time.Time
+	ReadAt                  *time.Time
+	UpdatedByChildID        string
+	UpdatedByConversationID string
+	Size                    int
 }
 
 // EmbedItem is one row awaiting an embedding vector.
@@ -118,10 +168,18 @@ type Status struct {
 // shared state. Implementations enforce Scope/owner checks before any SQL.
 type Store interface {
 	// memories (owner-scoped; tombstones never returned)
-	PutMemory(ctx context.Context, ownerUserID string, m Memory) (Memory, error)
+	PutMemory(ctx context.Context, ownerUserID string, m Memory, o PutOpts) (Memory, error)
 	GetMemory(ctx context.Context, ownerUserID, path, name string) (Memory, error)
-	MemoryTree(ctx context.Context, ownerUserID, path string, depth int) ([]Memory, error)
+	MemoryTree(ctx context.Context, ownerUserID, path string, o TreeOpts) ([]Memory, error)
 	DeleteMemory(ctx context.Context, ownerUserID, path, name string) error
+	EditMemory(ctx context.Context, ownerUserID, path, name, oldString, newString string, w Writer) (Memory, error)
+	AppendMemory(ctx context.Context, ownerUserID, path, name, text string, w Writer) (Memory, error)
+	VerifyMemory(ctx context.Context, ownerUserID, path, name string) (Memory, error)
+	MemoryPaths(ctx context.Context, ownerUserID, prefix string, depth int) ([]PathCount, error)
+	MoveMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer) (Memory, error)
+	CopyMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer) (Memory, error)
+	DeleteMemoryTree(ctx context.Context, ownerUserID, path string) (int, error)
+	DeleteMemoriesByID(ctx context.Context, ownerUserID string, ids []string) (int, error)
 
 	// search: one ranked list per source; fusion happens in recall.Search
 	SearchBM25(ctx context.Context, q SearchQuery, src Source) ([]Hit, error)

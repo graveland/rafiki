@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -237,7 +238,16 @@ func formatHit(h Hit) string {
 	date := h.When.UTC().Format("2006-01-02")
 	switch h.Source {
 	case SourceMemory:
-		return fmt.Sprintf("%s  %-7s  %s/%s  %s  %q", h.ID, h.Source, h.Path, h.Name, date, h.Snippet)
+		line := fmt.Sprintf("%s  %-7s  %s/%s  %s  %q", h.ID, h.Source, h.Path, h.Name, date, h.Snippet)
+		now := time.Now()
+		line += " · updated " + memoryAge(now, h.UpdatedAt)
+		if h.VerifiedAt != nil {
+			line += " · verified " + memoryAge(now, *h.VerifiedAt)
+		}
+		if h.ValidUntil != nil && !h.ValidUntil.After(now) {
+			line += " · expired"
+		}
+		return line
 	case SourceSummary:
 		return fmt.Sprintf("%s  %-7s  %s · %s · %q  %q", h.ID, h.Source, repoOr(h.Repo), date, h.Title, h.Snippet)
 	case SourceWindow:
@@ -245,6 +255,23 @@ func formatHit(h Hit) string {
 			h.ID, h.Source, repoOr(h.Repo), date, convPrefix(h.ConversationID), h.OrdinalFrom, h.OrdinalTo, h.Snippet)
 	}
 	return fmt.Sprintf("%s  %-7s  %q", h.ID, h.Source, h.Snippet)
+}
+
+func memoryAge(now, at time.Time) string {
+	if at.IsZero() {
+		return "unknown"
+	}
+	age := now.Sub(at)
+	switch {
+	case age < time.Minute:
+		return "just now"
+	case age < time.Hour:
+		return fmt.Sprintf("%dm ago", age/time.Minute)
+	case age < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", age/time.Hour)
+	default:
+		return fmt.Sprintf("%dd ago", age/(24*time.Hour))
+	}
 }
 
 // convPrefix shortens a conversation id to its first 8 characters.

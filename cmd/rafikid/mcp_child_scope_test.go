@@ -147,7 +147,7 @@ func TestChildRecallIdentityNeverAdmin(t *testing.T) {
 	ck.Eq("u-owner", owner.UserID, "child resolves to its owner's user id")
 
 	c := &Controller{recall: &recallRuntime{st: &fakeRecallStore{}}}
-	b := newRecallBinding(c, recallOwner(child)).(*recallBinding)
+	b := newRecallBinding(c, recallOwner(child), child.ChildID).(*recallBinding)
 	ck.EqDeep(recall.Scope{OwnerUserID: "u-owner"}, b.scope, "child binding scope must be owner-scoped, never All")
 	ck.Eq("u-owner", b.owner, "child binding memory owner")
 }

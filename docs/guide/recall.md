@@ -40,6 +40,42 @@ Conversation-derived hits follow the credential — an admin's `rafiki recall`
 sees every user's conversations, a user's only their own — while memories
 are always the caller's own, admin included.
 
+## Memory storage semantics
+
+- A memory body is limited to 16 KiB (16,384 bytes, not characters). Keep a
+  short description in the body and put a pointer to the full document in
+  `meta.ref`.
+- A path starting with `child` must include a child ID next, for example
+  `child.c_01ABC.notes`. The ID label is `c_` followed by one or more ASCII
+  letters or digits. The bare `child` path is not a memory location.
+- A live entry starts at version 1. Changing its body, metadata, or expiry
+  advances the version and update time. Only a body change invalidates the
+  embedding. An identical put confirms the entry without changing the version,
+  update time, or writer. Memory deletions keep a tombstone rather than removing
+  the stored row.
+- The store supports conditional puts (omit the expected version for an
+  unconditional put; `0` requires absence; a positive version must match the
+  live entry). The store can also edit one exact, unique substring or append
+  text under a row lock without a caller-supplied version. Append creates a
+  missing entry, or adds a newline separator if the existing body does not end
+  in one. The cap applies to the resulting body in both cases.
+- Verification records `verified_at` without changing the entry or its version.
+  Direct reads (including expanding a memory hit) refresh `read_at` only if it
+  is unset or older than an hour. Listing paths or trees and searching do not
+  count as reads.
+- Memory hit lines show the update age, the verification age when available,
+  and an expired marker when the expiry has passed. The search store can filter
+  memory hits by JSON metadata containment, a minimum verification time (using
+  update time when never verified), or exclusion of expired entries. These
+  filters do not apply to conversation hits.
+
+The conditional write, edit, append, verification, and filter options described
+here are store capabilities, not additional CLI flags or tool arguments.
+
+Oversized legacy memories remain readable, including their read timestamp
+refresh, and can be verified or deleted. Put, edit, and append must produce a
+body within the cap; move and copy also enforce it because they insert a row.
+
 Two optional tables in `providers.toml` configure the LLM-backed halves:
 
 ```toml

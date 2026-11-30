@@ -585,3 +585,12 @@ client cannot be provoked live; the stub tests cover it.
 `cargo tree -i aws-lc-rs` must keep reporting nothing: the crate builds TLS
 with rustls + ring only, so it can be a dependency of a consumer that forbids
 aws-lc-rs and native-tls.
+
+## Control memory requests
+
+The daemon limits memory bodies to 16,384 bytes; use `meta.ref` to point to a
+larger document. A path under `child` must start with `child.c_<id>`. A put
+updates the live row in place, and an identical put confirms it without
+changing its update timestamp. Getting a memory or expanding a memory hit
+refreshes its stored read timestamp only if unset or older than an hour.
+Listing or searching does not refresh it.

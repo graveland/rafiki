@@ -151,7 +151,7 @@ func (f *summarizerFakeStore) unused(method string) {
 	panic(method + ": unexpected call from summarizer test")
 }
 
-func (f *summarizerFakeStore) PutMemory(context.Context, string, Memory) (Memory, error) {
+func (f *summarizerFakeStore) PutMemory(context.Context, string, Memory, PutOpts) (Memory, error) {
 	f.unused("PutMemory")
 	return Memory{}, nil
 }
@@ -161,7 +161,7 @@ func (f *summarizerFakeStore) GetMemory(context.Context, string, string, string)
 	return Memory{}, nil
 }
 
-func (f *summarizerFakeStore) MemoryTree(context.Context, string, string, int) ([]Memory, error) {
+func (f *summarizerFakeStore) MemoryTree(context.Context, string, string, TreeOpts) ([]Memory, error) {
 	f.unused("MemoryTree")
 	return nil, nil
 }
@@ -169,6 +169,46 @@ func (f *summarizerFakeStore) MemoryTree(context.Context, string, string, int) (
 func (f *summarizerFakeStore) DeleteMemory(context.Context, string, string, string) error {
 	f.unused("DeleteMemory")
 	return nil
+}
+
+func (f *summarizerFakeStore) EditMemory(context.Context, string, string, string, string, string, Writer) (Memory, error) {
+	f.unused("EditMemory")
+	return Memory{}, nil
+}
+
+func (f *summarizerFakeStore) AppendMemory(context.Context, string, string, string, string, Writer) (Memory, error) {
+	f.unused("AppendMemory")
+	return Memory{}, nil
+}
+
+func (f *summarizerFakeStore) VerifyMemory(context.Context, string, string, string) (Memory, error) {
+	f.unused("VerifyMemory")
+	return Memory{}, nil
+}
+
+func (f *summarizerFakeStore) MemoryPaths(context.Context, string, string, int) ([]PathCount, error) {
+	f.unused("MemoryPaths")
+	return nil, nil
+}
+
+func (f *summarizerFakeStore) MoveMemory(context.Context, string, string, string, string, string, Writer) (Memory, error) {
+	f.unused("MoveMemory")
+	return Memory{}, nil
+}
+
+func (f *summarizerFakeStore) CopyMemory(context.Context, string, string, string, string, string, Writer) (Memory, error) {
+	f.unused("CopyMemory")
+	return Memory{}, nil
+}
+
+func (f *summarizerFakeStore) DeleteMemoryTree(context.Context, string, string) (int, error) {
+	f.unused("DeleteMemoryTree")
+	return 0, nil
+}
+
+func (f *summarizerFakeStore) DeleteMemoriesByID(context.Context, string, []string) (int, error) {
+	f.unused("DeleteMemoriesByID")
+	return 0, nil
 }
 
 func (f *summarizerFakeStore) SearchBM25(context.Context, SearchQuery, Source) ([]Hit, error) {

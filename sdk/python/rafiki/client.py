@@ -870,26 +870,31 @@ class Client:
 
     def recall_context(self, hit_id: str, *, before: int = 0, after: int = 0, max_chars: int = 0) -> str:
         """Expand one ``recall`` hit id (``m:``/``s:``/``w:`` prefixed) to its
-        text. 0 for ``max_chars`` is uncapped."""
+        text. 0 for ``max_chars`` is uncapped. Expanding a memory can refresh
+        its stored read timestamp."""
         req = _gen.control_pb.RecallContextRequest(id=hit_id, before=before, after=after, max_chars=max_chars)
         return self._call("RecallContext", req, _gen.control_pb.RecallContextResponse).text
 
     def memory_get(self, path: str, name: str) -> _gen.control_pb.MemoryRow:
         """One of the caller's saved memories; an unknown path/name raises
-        ConnectError not_found."""
+        ConnectError not_found. Refreshes its stored read timestamp if unset
+        or older than an hour."""
         req = _gen.control_pb.GetMemoryRequest(path=path, name=name)
         return self._call("GetMemory", req, _gen.control_pb.GetMemoryResponse).memory
 
     def memory_tree(self, path: str = "", *, depth: int = 0) -> "list":
         """The caller's memories under ``path`` (dot-separated labels), to
-        ``depth`` levels; 0 is unlimited."""
+        ``depth`` levels; 0 is unlimited. Does not refresh read timestamps."""
         req = _gen.control_pb.MemoryTreeRequest(path=path, depth=depth)
         return self._call("MemoryTree", req, _gen.control_pb.MemoryTreeResponse).memories
 
     def memory_put(self, path: str, name: str, body: str, meta=None) -> _gen.control_pb.MemoryRow:
         """Save or replace a memory at ``(path, name)`` under the caller's
         owner. ``meta`` is any JSON-serialisable object (default ``{}``).
-        Replacing tombstones the old row; nothing is deleted."""
+        The daemon caps ``body`` at 16,384 bytes. Use ``meta["ref"]`` to
+        point to a larger document. Paths under ``child`` must begin with
+        ``child.c_<id>``. A replacement updates the live row in place; an
+        identical put confirms it without changing its update timestamp."""
         req = _gen.control_pb.PutMemoryRequest(
             path=path, name=name, body=body, meta_json="" if meta is None else json.dumps(meta)
         )

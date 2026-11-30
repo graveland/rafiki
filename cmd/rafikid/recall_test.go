@@ -64,8 +64,9 @@ type fakeRecallStore struct {
 	msgFrom  int
 	msgTo    int
 
-	memories []recall.Memory
-	putOwner string
+	memories  []recall.Memory
+	putOwner  string
+	putWriter recall.Writer
 }
 
 func (f *fakeRecallStore) SearchBM25(ctx context.Context, q recall.SearchQuery, src recall.Source) ([]recall.Hit, error) {
@@ -79,8 +80,8 @@ func (f *fakeRecallStore) SearchBM25(ctx context.Context, q recall.SearchQuery, 
 	return f.searchHits, nil
 }
 
-func (f *fakeRecallStore) PutMemory(ctx context.Context, ownerUserID string, m recall.Memory) (recall.Memory, error) {
-	f.putOwner = ownerUserID
+func (f *fakeRecallStore) PutMemory(ctx context.Context, ownerUserID string, m recall.Memory, o recall.PutOpts) (recall.Memory, error) {
+	f.putOwner, f.putWriter = ownerUserID, o.Writer
 	m.ID = "m-id"
 	return m, nil
 }
@@ -95,7 +96,7 @@ func (f *fakeRecallStore) Messages(ctx context.Context, scope recall.Scope, conv
 	return f.messages, nil
 }
 
-func (f *fakeRecallStore) MemoryTree(ctx context.Context, ownerUserID, path string, depth int) ([]recall.Memory, error) {
+func (f *fakeRecallStore) MemoryTree(ctx context.Context, ownerUserID, path string, _ recall.TreeOpts) ([]recall.Memory, error) {
 	return f.memories, nil
 }
 
@@ -103,7 +104,7 @@ func (f *fakeRecallStore) MemoryTree(ctx context.Context, ownerUserID, path stri
 // shape startRecall leaves behind on a daemon with a database.
 func bindingWith(st recall.Store, owner users.Identity) *recallBinding {
 	c := &Controller{recall: &recallRuntime{st: st}}
-	return newRecallBinding(c, owner).(*recallBinding)
+	return newRecallBinding(c, owner, "").(*recallBinding)
 }
 
 func TestRecallBindingScopeFromIdentity(t *testing.T) {
@@ -142,9 +143,20 @@ func TestRecallBindingMemoryOwnerAlwaysCaller(t *testing.T) {
 	c.Eq("u-admin", fs.putOwner, "PutMemory owner")
 }
 
+func TestRecallBindingRecordsMemoryWriter(t *testing.T) {
+	c := assert.NewAborting(t)
+	fs := &fakeRecallStore{}
+	ctrl := &Controller{recall: &recallRuntime{st: fs}}
+	b := newRecallBinding(ctrl, users.Identity{UserID: "u-owner"}, "c_Writer")
+	ctx := context.WithValue(t.Context(), tools.ConversationIDKey{}, "conv-id")
+	_, err := b.MemoryPut(ctx, "proj", "note", "body", nil)
+	c.NoError(err, "put")
+	c.Eq(recall.Writer{ChildID: "c_Writer", ConversationID: "conv-id"}, fs.putWriter, "writer from binding and context")
+}
+
 func TestRecallBindingNilWhenDisabled(t *testing.T) {
 	c := &Controller{} // a DB-less daemon: startRecall never ran
-	rb := newRecallBinding(c, users.Identity{UserID: "u-alice"})
+	rb := newRecallBinding(c, users.Identity{UserID: "u-alice"}, "")
 	// The interface itself must be nil — a typed-nil *recallBinding here would
 	// defeat every recall blueprint's decline.
 	assert.NewAborting(t).Nil(rb, "newRecallBinding on a nil recall runtime")

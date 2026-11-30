@@ -206,7 +206,7 @@ func TestStoreScopeZeroValueRefused(t *testing.T) {
 
 func mustPut(t *testing.T, st *Store, owner, path, name string) string {
 	t.Helper()
-	m, err := st.PutMemory(context.Background(), owner, recall.Memory{Path: path, Name: name, Body: name + " body"})
+	m, err := st.PutMemory(context.Background(), owner, recall.Memory{Path: path, Name: name, Body: name + " body"}, recall.PutOpts{})
 	assert.NewAborting(t).NoError(err, "put %s/%s", path, name)
 	return m.ID
 }
@@ -223,7 +223,7 @@ func TestStoreMemoryOwnerIsolation(t *testing.T) {
 	if _, err := st.GetMemory(ctx, b, "proj.alpha", "notes"); !errors.Is(err, recall.ErrNotFound) {
 		t.Errorf("b get a's memory = %v, want ErrNotFound", err)
 	}
-	tree, err := st.MemoryTree(ctx, b, "proj", 0)
+	tree, err := st.MemoryTree(ctx, b, "proj", recall.TreeOpts{})
 	c.Require().NoError(err, "b tree")
 	c.Empty(tree, "b tree")
 	hits, err := st.SearchBM25(ctx, recall.SearchQuery{Text: "notes", MemoryOwner: b}, recall.SourceMemory)
@@ -248,22 +248,22 @@ func TestStoreMemoryRequiresOwnerAndValidPath(t *testing.T) {
 		call func() error
 	}{
 		{"put", recall.ErrNoOwner, func() error {
-			_, err := st.PutMemory(ctx, "", recall.Memory{Path: "a", Name: "n", Body: "b"})
+			_, err := st.PutMemory(ctx, "", recall.Memory{Path: "a", Name: "n", Body: "b"}, recall.PutOpts{})
 			return err
 		}},
 		{"get", recall.ErrNoOwner, func() error { _, err := st.GetMemory(ctx, "", "a", "n"); return err }},
-		{"tree", recall.ErrNoOwner, func() error { _, err := st.MemoryTree(ctx, "", "a", 0); return err }},
+		{"tree", recall.ErrNoOwner, func() error { _, err := st.MemoryTree(ctx, "", "a", recall.TreeOpts{}); return err }},
 		{"delete", recall.ErrNoOwner, func() error { return st.DeleteMemory(ctx, "", "a", "n") }},
 		{"byid", recall.ErrNoOwner, func() error { _, err := st.MemoryByID(ctx, "", "00000000-0000-0000-0000-000000000000"); return err }},
 		{"put", recall.ErrInvalidPath, func() error {
-			_, err := st.PutMemory(ctx, owner, recall.Memory{Path: "a..b", Name: "n", Body: "b"})
+			_, err := st.PutMemory(ctx, owner, recall.Memory{Path: "a..b", Name: "n", Body: "b"}, recall.PutOpts{})
 			return err
 		}},
 		{"get", recall.ErrInvalidPath, func() error { _, err := st.GetMemory(ctx, owner, "a..b", "n"); return err }},
-		{"tree", recall.ErrInvalidPath, func() error { _, err := st.MemoryTree(ctx, owner, "a..b", 0); return err }},
+		{"tree", recall.ErrInvalidPath, func() error { _, err := st.MemoryTree(ctx, owner, "a..b", recall.TreeOpts{}); return err }},
 		{"delete", recall.ErrInvalidPath, func() error { return st.DeleteMemory(ctx, owner, "a..b", "n") }},
 		{"put", recall.ErrInvalidPath, func() error {
-			_, err := st.PutMemory(ctx, owner, recall.Memory{Path: "a", Name: "", Body: "b"})
+			_, err := st.PutMemory(ctx, owner, recall.Memory{Path: "a", Name: "", Body: "b"}, recall.PutOpts{})
 			return err
 		}},
 		{"get", recall.ErrInvalidPath, func() error { _, err := st.GetMemory(ctx, owner, "a", ""); return err }},
@@ -286,11 +286,11 @@ func TestStoreMemoryPutUpsertsAndClearsEmbedding(t *testing.T) {
 	ctx := context.Background()
 	owner := insertUser(t, pool, "mem-upsert")
 
-	first, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "goal", Body: "v1"})
+	first, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "goal", Body: "v1"}, recall.PutOpts{})
 	c.NoError(err, "put v1")
 	setEmbedding(t, pool, "conversations.memory", first.ID, "mx", "[1,2,3]")
 
-	second, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "goal", Body: "v2", Meta: json.RawMessage(`{"k":1}`)})
+	second, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "goal", Body: "v2", Meta: json.RawMessage(`{"k":1}`)}, recall.PutOpts{})
 	c.NoError(err, "put v2")
 	c.Eq(first.ID, second.ID, "upsert returned id")
 
@@ -308,7 +308,7 @@ func TestStoreMemoryPutUpsertsAndClearsEmbedding(t *testing.T) {
 	c.False(meta["k"] != 1 || got.OwnerUserID != owner, "get = %+v, want meta k=1 and owner set", got)
 
 	// Meta nil means {}.
-	if _, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "nometadata", Body: "x"}); err != nil {
+	if _, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "nometadata", Body: "x"}, recall.PutOpts{}); err != nil {
 		t.Fatalf("put nometadata: %v", err)
 	}
 	m, err := st.GetMemory(ctx, owner, "proj", "nometadata")
@@ -321,7 +321,7 @@ func TestStoreMemoryDeleteTombstones(t *testing.T) {
 	ctx := context.Background()
 	owner := insertUser(t, pool, "mem-tombstone")
 
-	m, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "goal", Body: "v1"})
+	m, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "goal", Body: "v1"}, recall.PutOpts{})
 	c.Require().NoError(err, "put")
 	c.Require().NoError(st.DeleteMemory(ctx, owner, "proj", "goal"), "delete")
 	var tombstoned int
@@ -332,7 +332,7 @@ func TestStoreMemoryDeleteTombstones(t *testing.T) {
 		t.Errorf("get after delete = %v, want ErrNotFound", err)
 	}
 	c.ErrorIs(st.DeleteMemory(ctx, owner, "proj", "goal"), recall.ErrNotFound, "second delete")
-	if _, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "goal", Body: "v2"}); err != nil {
+	if _, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "goal", Body: "v2"}, recall.PutOpts{}); err != nil {
 		t.Fatalf("put after tombstone: %v", err)
 	}
 	got, err := st.GetMemory(ctx, owner, "proj", "goal")
@@ -351,13 +351,13 @@ func TestStoreMemoryTreeDepth(t *testing.T) {
 		{Path: "a.b.c", Name: "grand"},
 		{Path: "a.d", Name: "other"},
 	} {
-		_, err := st.PutMemory(ctx, owner, m)
+		_, err := st.PutMemory(ctx, owner, m, recall.PutOpts{})
 		c.Require().NoError(err, "put %s/%s", m.Path, m.Name)
 	}
 
 	paths := func(path string, depth int) []string {
 		t.Helper()
-		ms, err := st.MemoryTree(ctx, owner, path, depth)
+		ms, err := st.MemoryTree(ctx, owner, path, recall.TreeOpts{Depth: depth})
 		c.Require().NoError(err, "tree %s depth %d", path, depth)
 		out := make([]string, 0, len(ms))
 		for _, m := range ms {
@@ -393,10 +393,10 @@ func TestStoreSearchBM25FindsWindowSummaryMemory(t *testing.T) {
 	insertWindow(t, pool, conv, owner, 1, 1, 1, "unrelated weather chatter", true)
 	sWant := insertSummary(t, pool, conv, owner, "conversation", 0, 0, 1, "Quartermaster logistics", "the quartermaster kept the ledgers", "1")
 	insertSummary(t, pool, conv, owner, "segment", 0, 0, 0, "Weather report", "clouds gathered all afternoon", "1")
-	mPut, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "notes", Body: "quartermaster notes for the proj"})
+	mPut, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "notes", Body: "quartermaster notes for the proj"}, recall.PutOpts{})
 	c.NoError(err, "put memory")
 	_ = mPut.ID
-	if _, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "weather", Body: "clouds and rain"}); err != nil {
+	if _, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "weather", Body: "clouds and rain"}, recall.PutOpts{}); err != nil {
 		t.Fatalf("put decoy memory: %v", err)
 	}
 
@@ -441,9 +441,9 @@ func TestStoreSearchVectorUsesModel(t *testing.T) {
 	insertMessage(t, pool, conv, 0, "user", "vector fixture body", nil)
 	wx := insertWindow(t, pool, conv, owner, 0, 0, 0, "window under model x", true)
 	wy := insertWindow(t, pool, conv, owner, 1, 1, 1, "window under model y", true)
-	mxPut, err := st.PutMemory(ctx, owner, recall.Memory{Path: "v", Name: "x", Body: "memory under model x"})
+	mxPut, err := st.PutMemory(ctx, owner, recall.Memory{Path: "v", Name: "x", Body: "memory under model x"}, recall.PutOpts{})
 	c.NoError(err, "put mx")
-	myPut, err := st.PutMemory(ctx, owner, recall.Memory{Path: "v", Name: "y", Body: "memory under model y"})
+	myPut, err := st.PutMemory(ctx, owner, recall.Memory{Path: "v", Name: "y", Body: "memory under model y"}, recall.PutOpts{})
 	c.NoError(err, "put my")
 	setEmbedding(t, pool, "conversations.conversation_window", wx, "model-x", "[1,0,0]")
 	setEmbedding(t, pool, "conversations.conversation_window", wy, "model-y", "[0,1,0]")

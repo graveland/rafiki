@@ -1,0 +1,593 @@
+package recalldb
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/recall"
+)
+
+func memoryFixture(t *testing.T) (*Store, string) {
+	t.Helper()
+	st, pool := testStore(t)
+	return st, insertUser(t, pool, "memory-tree-owner")
+}
+
+func writeTestMemory(t *testing.T, st *Store, owner string, m recall.Memory, opts recall.PutOpts) recall.Memory {
+	t.Helper()
+	out, err := st.PutMemory(t.Context(), owner, m, opts)
+	assert.NewAborting(t).NoError(err, "put %s/%s", m.Path, m.Name)
+	return out
+}
+
+func readTestMemory(t *testing.T, st *Store, owner, path, name string) recall.Memory {
+	t.Helper()
+	out, err := st.GetMemory(t.Context(), owner, path, name)
+	assert.NewAborting(t).NoError(err, "get %s/%s", path, name)
+	return out
+}
+
+func TestMemoryBodyCapRefusesEveryWritePath(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	ctx := t.Context()
+	body := strings.Repeat("é", recall.MemoryBodyMaxBytes/2-1) + " !"
+	mem := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n", Body: body}, recall.PutOpts{})
+	c.Eq(recall.MemoryBodyMaxBytes, mem.Size, "exact cap accepted")
+	for _, tc := range []struct {
+		name  string
+		write func() error
+	}{
+		{"put", func() error {
+			_, err := st.PutMemory(ctx, owner, recall.Memory{Path: "p", Name: "n", Body: body + "x"}, recall.PutOpts{})
+			return err
+		}},
+		{"edit", func() error { _, err := st.EditMemory(ctx, owner, "p", "n", "!", "é", recall.Writer{}); return err }},
+		{"append", func() error { _, err := st.AppendMemory(ctx, owner, "p", "n", "x", recall.Writer{}); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			err := tc.write()
+			c.True(errors.Is(err, recall.ErrBodyTooLarge), "size error: %v", err)
+			c.True(strings.Contains(err.Error(), "meta.ref"), "pointer guidance: %v", err)
+			out := readTestMemory(t, st, owner, "p", "n")
+			c.Eq(mem.Body, out.Body, "body unchanged")
+			c.Eq(mem.Version, out.Version, "version unchanged")
+			c.True(mem.UpdatedAt.Equal(out.UpdatedAt), "update time unchanged")
+		})
+	}
+}
+
+func TestMemoryPutIdenticalBodyVerifiesWithoutNewVersion(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	m := recall.Memory{Path: "p", Name: "n", Body: "body", Meta: json.RawMessage(`{"a": 1, "b": 2}`)}
+	first := writeTestMemory(t, st, owner, m, recall.PutOpts{Writer: recall.Writer{ChildID: "c_First"}})
+	c.Nil(first.VerifiedAt, "initial confirmation unset")
+	m.Meta = json.RawMessage(`{"b":2,"a":1}`)
+	out := writeTestMemory(t, st, owner, m, recall.PutOpts{Writer: recall.Writer{ChildID: "c_Other"}})
+	c.Eq(first.ID, out.ID, "same row")
+	c.Eq(first.Version, out.Version, "same version")
+	c.True(first.UpdatedAt.Equal(out.UpdatedAt), "same updated_at")
+	c.Eq(first.UpdatedByChildID, out.UpdatedByChildID, "unchanged writer")
+	c.NotNil(out.VerifiedAt, "confirmed")
+}
+
+func TestMemoryPutMetaChangeKeepsEmbedding(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	m := recall.Memory{Path: "p", Name: "n", Body: "body"}
+	first := writeTestMemory(t, st, owner, m, recall.PutOpts{})
+	setEmbedding(t, st.pool, "conversations.memory", first.ID, "mx", "[1,2,3]")
+	m.Meta = json.RawMessage(`{"ref": "notes.md"}`)
+	out := writeTestMemory(t, st, owner, m, recall.PutOpts{})
+	c.Eq(first.Version+1, out.Version, "metadata advances version")
+	c.True(out.UpdatedAt.After(first.UpdatedAt), "metadata advances updated_at")
+	m.ValidUntil = ago(-time.Hour)
+	withExpiry := writeTestMemory(t, st, owner, m, recall.PutOpts{})
+	c.Eq(out.Version+1, withExpiry.Version, "expiry advances version")
+	var embedding, model string
+	c.NoError(st.pool.QueryRow(t.Context(), `SELECT embedding::text, embedding_model FROM conversations.memory WHERE id = $1::uuid`, first.ID).Scan(&embedding, &model), "select embedding")
+	c.Eq("[1,2,3]", embedding, "embedding retained")
+	c.Eq("mx", model, "model retained")
+}
+
+func TestMemoryPutCASRefusesStaleVersion(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	m := recall.Memory{Path: "p", Name: "n", Body: "one"}
+	first := writeTestMemory(t, st, owner, m, recall.PutOpts{})
+	m.Body = "two"
+	writeTestMemory(t, st, owner, m, recall.PutOpts{ExpectVersion: &first.Version})
+	m.Body = "stale"
+	_, err := st.PutMemory(t.Context(), owner, m, recall.PutOpts{ExpectVersion: &first.Version})
+	c.True(errors.Is(err, recall.ErrVersionMismatch) && strings.Contains(err.Error(), "have 2, want 1"), "stale: %v", err)
+	c.Eq("two", readTestMemory(t, st, owner, "p", "n").Body, "CAS failure preserves body")
+	m.Name = "missing"
+	_, err = st.PutMemory(t.Context(), owner, m, recall.PutOpts{ExpectVersion: &first.Version})
+	c.True(errors.Is(err, recall.ErrVersionMismatch) && strings.Contains(err.Error(), "have 0, want 1"), "missing: %v", err)
+}
+
+func TestMemoryPutExpectZeroRefusesExisting(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	m := recall.Memory{Path: "p", Name: "n", Body: "first"}
+	zero := int64(0)
+	out := writeTestMemory(t, st, owner, m, recall.PutOpts{ExpectVersion: &zero})
+	c.Eq(int64(1), out.Version, "initial version")
+	_, err := st.PutMemory(t.Context(), owner, m, recall.PutOpts{ExpectVersion: &zero})
+	c.True(errors.Is(err, recall.ErrExists), "duplicate: %v", err)
+}
+
+// concurrentMemoryWrites releases writers together and collects results on the test goroutine.
+func concurrentMemoryWrites(writes ...func() error) []error {
+	start := make(chan struct{})
+	done := make(chan error, len(writes))
+	for _, w := range writes {
+		go func() { <-start; done <- w() }()
+	}
+	close(start)
+	out := make([]error, len(writes))
+	for i := range out {
+		out[i] = <-done
+	}
+	return out
+}
+
+func TestMemoryPutCASConcurrentWritersOneWins(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		existing bool
+		wantErr  error
+	}{{"same-version", true, recall.ErrVersionMismatch}, {"first-insert", false, recall.ErrExists}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			st, owner := memoryFixture(t)
+			var version int64
+			if tc.existing {
+				version = writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n"}, recall.PutOpts{}).Version
+			}
+			put := func(body string) func() error {
+				return func() error {
+					_, err := st.PutMemory(t.Context(), owner, recall.Memory{Path: "p", Name: "n", Body: body}, recall.PutOpts{ExpectVersion: &version})
+					return err
+				}
+			}
+			wins := 0
+			for _, err := range concurrentMemoryWrites(put("left"), put("right")) {
+				if err == nil {
+					wins++
+				} else {
+					c.True(errors.Is(err, tc.wantErr), "loser error: %v", err)
+				}
+			}
+			c.Eq(1, wins, "one winner")
+			out := readTestMemory(t, st, owner, "p", "n")
+			c.Eq(version+1, out.Version, "one version advance")
+			c.True(out.Body == "left" || out.Body == "right", "winner body: %q", out.Body)
+		})
+	}
+}
+
+func TestMemoryEditReplacesUniqueMatch(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n", Body: "a Needle z"}, recall.PutOpts{})
+	setEmbedding(t, st.pool, "conversations.memory", m.ID, "mx", "[1,2,3]")
+	out, err := st.EditMemory(t.Context(), owner, "p", "n", "Needle", "replacement", recall.Writer{ChildID: "c_Editor"})
+	c.NoError(err, "edit")
+	c.Eq("a replacement z", out.Body, "exact replacement")
+	c.Eq(m.Version+1, out.Version, "version")
+	c.Eq("c_Editor", out.UpdatedByChildID, "writer")
+	var cleared bool
+	c.NoError(st.pool.QueryRow(t.Context(), `SELECT embedding IS NULL AND embedding_model IS NULL FROM conversations.memory WHERE id = $1::uuid`, out.ID).Scan(&cleared), "embedding state")
+	c.True(cleared, "clears both embedding columns")
+}
+
+func TestMemoryEditRefusesMissingAndAmbiguous(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n", Body: "one two two"}, recall.PutOpts{})
+	for _, tc := range []struct {
+		name, old, new string
+		want           error
+	}{
+		{"missing-row", "one", "new", recall.ErrNotFound}, {"n", "absent", "new", recall.ErrEditNoMatch}, {"n", "two", "new", recall.ErrEditAmbiguous}, {"n", "one", "one", recall.ErrEditNoop},
+	} {
+		_, err := st.EditMemory(t.Context(), owner, "p", tc.name, tc.old, tc.new, recall.Writer{})
+		c.True(errors.Is(err, tc.want), "edit %s %q: %v", tc.name, tc.old, err)
+	}
+	out := readTestMemory(t, st, owner, "p", "n")
+	c.Eq(m.Body, out.Body, "unchanged body")
+	c.Eq(m.Version, out.Version, "unchanged version")
+}
+
+func TestMemoryEditConcurrentDisjointEditsBothLand(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n", Body: "one two"}, recall.PutOpts{})
+	edit := func(old, new string) func() error {
+		return func() error {
+			_, err := st.EditMemory(t.Context(), owner, "p", "n", old, new, recall.Writer{})
+			return err
+		}
+	}
+	for _, err := range concurrentMemoryWrites(edit("one", "first"), edit("two", "second")) {
+		c.NoError(err, "both edits succeed")
+	}
+	out := readTestMemory(t, st, owner, "p", "n")
+	c.Eq("first second", out.Body, "both edits landed")
+	c.Eq(m.Version+2, out.Version, "both advance version")
+}
+
+func TestMemoryAppendCreatesAndAppends(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	w := recall.Writer{ChildID: "c_Appender"}
+	for i, tc := range []struct{ text, body string }{{"first", "first"}, {"second\n", "first\nsecond\n"}, {"third", "first\nsecond\nthird"}} {
+		m, err := st.AppendMemory(t.Context(), owner, "p", "n", tc.text, w)
+		c.NoError(err, "append %d", i)
+		c.Eq(tc.body, m.Body, "body")
+		c.Eq(int64(i+1), m.Version, "version")
+		c.Eq("{}", string(m.Meta), "metadata")
+		c.Eq(w.ChildID, m.UpdatedByChildID, "writer")
+	}
+	appendText := func(text string) func() error {
+		return func() error { _, err := st.AppendMemory(t.Context(), owner, "p", "concurrent", text, w); return err }
+	}
+	for _, err := range concurrentMemoryWrites(appendText("one"), appendText("two")) {
+		c.NoError(err, "concurrent append")
+	}
+	got := readTestMemory(t, st, owner, "p", "concurrent")
+	c.True(got.Body == "one\ntwo" || got.Body == "two\none", "both first appends land: %q", got.Body)
+	c.Eq(int64(2), got.Version, "create then append")
+}
+
+func TestMemoryVerifyTouchesOnlyVerifiedAt(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	first := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n", Body: "body", ValidUntil: ago(-time.Hour)}, recall.PutOpts{Writer: recall.Writer{ChildID: "c_Writer"}})
+	setEmbedding(t, st.pool, "conversations.memory", first.ID, "mx", "[1,2,3]")
+	first = readTestMemory(t, st, owner, "p", "n")
+	out, err := st.VerifyMemory(t.Context(), owner, "p", "n")
+	c.NoError(err, "verify")
+	c.NotNil(out.VerifiedAt, "verified_at set")
+	out.VerifiedAt = nil
+	c.EqDeep(first, out, "all other fields unchanged")
+	var model string
+	c.NoError(st.pool.QueryRow(t.Context(), `SELECT embedding_model FROM conversations.memory WHERE id = $1::uuid AND embedding IS NOT NULL`, first.ID).Scan(&model), "embedding preserved")
+	c.Eq("mx", model, "model preserved")
+	_, err = st.VerifyMemory(t.Context(), owner, "p", "missing")
+	c.True(errors.Is(err, recall.ErrNotFound), "missing row: %v", err)
+}
+
+func TestMemoryReadAtThrottled(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	ctx := t.Context()
+	first := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n"}, recall.PutOpts{})
+	c.Nil(first.ReadAt, "unset on put")
+	a := readTestMemory(t, st, owner, "p", "n")
+	c.NotNil(a.ReadAt, "first read refreshes timestamp")
+	b := readTestMemory(t, st, owner, "p", "n")
+	c.True(a.ReadAt.Equal(*b.ReadAt), "immediate read throttled")
+	for _, byID := range []bool{false, true} {
+		var old time.Time
+		c.NoError(st.pool.QueryRow(ctx, `UPDATE conversations.memory SET read_at = now() - interval '2 hours' WHERE id = $1::uuid RETURNING read_at`, first.ID).Scan(&old), "age timestamp")
+		rows, err := st.MemoryTree(ctx, owner, "p", recall.TreeOpts{})
+		c.NoError(err, "tree")
+		c.Eq(1, len(rows), "one row")
+		c.True(old.Equal(*rows[0].ReadAt), "tree does not refresh")
+		if byID {
+			b, err = st.MemoryByID(ctx, owner, first.ID)
+			c.NoError(err, "by ID")
+		} else {
+			b = readTestMemory(t, st, owner, "p", "n")
+		}
+		c.True(b.ReadAt.After(old), "aged read refreshes (byID=%t)", byID)
+		c.Eq(first.Version, b.Version, "reads do not advance version")
+		c.True(first.UpdatedAt.Equal(b.UpdatedAt), "reads do not change updated_at")
+	}
+}
+
+func TestMemoryTreeOmitBody(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	line := strings.Repeat("日", 121)
+	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "long", Body: line + "\nsecondary"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "short", Body: "first\nsecond"}, recall.PutOpts{})
+	for _, omit := range []bool{false, true} {
+		rows, err := st.MemoryTree(t.Context(), owner, "p", recall.TreeOpts{OmitBody: omit})
+		c.NoError(err, "tree")
+		c.Eq(2, len(rows), "two rows")
+		c.Eq(len(m.Body), rows[0].Size, "full size, including bytes past preview")
+		if omit {
+			c.Eq(strings.Repeat("日", 120), rows[0].Body, "120-rune cap")
+			c.Eq("first", rows[1].Body, "stops at newline")
+		} else {
+			c.Eq(m.Body, rows[0].Body, "full body")
+		}
+	}
+}
+
+func TestMemoryPathsCounts(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	other := insertUser(t, st.pool, "other")
+	for _, path := range []string{"p", "p.a", "p.a.b", "q"} {
+		writeTestMemory(t, st, owner, recall.Memory{Path: path, Name: "first"}, recall.PutOpts{})
+	}
+	latest := writeTestMemory(t, st, owner, recall.Memory{Path: "p.a", Name: "second"}, recall.PutOpts{})
+	writeTestMemory(t, st, other, recall.Memory{Path: "p.a", Name: "other"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.a", Name: "gone"}, recall.PutOpts{})
+	c.NoError(st.DeleteMemory(t.Context(), owner, "p.a", "gone"), "tombstone")
+	rows, err := st.MemoryPaths(t.Context(), owner, "p", 1)
+	c.NoError(err, "paths")
+	c.Eq(2, len(rows), "excludes grandchild and other roots")
+	c.Eq("p", rows[0].Path, "root first")
+	c.Eq("p.a", rows[1].Path, "child second")
+	c.Eq(2, rows[1].Memories, "counts only own live rows")
+	c.Eq(0, rows[1].Tasks, "no shared task ledger")
+	c.True(latest.UpdatedAt.Equal(rows[1].UpdatedAt), "max live update time")
+	all, err := st.MemoryPaths(t.Context(), owner, "", 0)
+	c.NoError(err, "empty prefix")
+	c.Eq(4, len(all), "all paths")
+}
+
+func TestMemoryMoveRefusesLiveTarget(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	src := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "source"}, recall.PutOpts{})
+	dst := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "target"}, recall.PutOpts{})
+	for _, transfer := range []func() (recall.Memory, error){
+		func() (recall.Memory, error) {
+			return st.MoveMemory(t.Context(), owner, "p", "source", "p", "target", recall.Writer{})
+		},
+		func() (recall.Memory, error) {
+			return st.CopyMemory(t.Context(), owner, "p", "source", "p", "target", recall.Writer{})
+		},
+		func() (recall.Memory, error) {
+			return st.MoveMemory(t.Context(), owner, "p", "source", "p", "source", recall.Writer{})
+		},
+	} {
+		_, err := transfer()
+		c.True(errors.Is(err, recall.ErrExists), "collision: %v", err)
+	}
+	c.Eq(src.ID, readTestMemory(t, st, owner, "p", "source").ID, "source stays live")
+	c.Eq(dst.ID, readTestMemory(t, st, owner, "p", "target").ID, "target unchanged")
+}
+
+func TestMemoryMoveAndCopy(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	ctx := t.Context()
+	m := recall.Memory{Path: "p", Name: "source", Body: "first", Meta: json.RawMessage(`{"label":"saved"}`), ValidUntil: ago(-time.Hour)}
+	writeTestMemory(t, st, owner, m, recall.PutOpts{})
+	m.Body = "updated"
+	writeTestMemory(t, st, owner, m, recall.PutOpts{})
+	src, err := st.VerifyMemory(ctx, owner, "p", "source")
+	c.NoError(err, "verify source")
+	w := recall.Writer{ChildID: "c_Transfer", ConversationID: uuid.NewString()}
+	copied, err := st.CopyMemory(ctx, owner, "p", "source", "q", "copied", w)
+	c.NoError(err, "copy")
+	c.Eq(src.ID, readTestMemory(t, st, owner, "p", "source").ID, "source still live after copy")
+	c.Eq(int64(1), copied.Version, "copy starts at version 1")
+	moved, err := st.MoveMemory(ctx, owner, "p", "source", "q", "moved", w)
+	c.NoError(err, "move")
+	c.Eq(src.Version+1, moved.Version, "move advances source version")
+	_, err = st.MemoryByID(ctx, owner, src.ID)
+	c.True(errors.Is(err, recall.ErrNotFound), "source tombstoned: %v", err)
+	for _, dst := range []recall.Memory{copied, moved} {
+		c.True(src.ID != dst.ID, "new row")
+		c.Eq(src.Body, dst.Body, "body")
+		c.Eq(string(src.Meta), string(dst.Meta), "metadata")
+		c.True(src.VerifiedAt.Equal(*dst.VerifiedAt), "verification")
+		c.True(src.ValidUntil.Equal(*dst.ValidUntil), "expiry")
+		c.Nil(dst.ReadAt, "new row unread")
+		c.Eq(w.ChildID, dst.UpdatedByChildID, "writer child")
+		c.Eq(w.ConversationID, dst.UpdatedByConversationID, "writer conversation")
+	}
+}
+
+func TestMemoryDeleteTreeTombstones(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	other := insertUser(t, st.pool, "other")
+	root := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "root"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.a", Name: "child"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "pp", Name: "not-descendant"}, recall.PutOpts{})
+	writeTestMemory(t, st, other, recall.Memory{Path: "p", Name: "root"}, recall.PutOpts{})
+	n, err := st.DeleteMemoryTree(t.Context(), owner, "p")
+	c.NoError(err, "delete subtree")
+	c.Eq(2, n, "root and child only")
+	var tombstoned bool
+	c.NoError(st.pool.QueryRow(t.Context(), `SELECT deleted_at IS NOT NULL FROM conversations.memory WHERE id = $1::uuid`, root.ID).Scan(&tombstoned), "old row retained")
+	c.True(tombstoned, "old row tombstoned")
+	n, err = st.DeleteMemoryTree(t.Context(), owner, "p")
+	c.NoError(err, "repeat delete")
+	c.Eq(0, n, "no live rows left")
+	readTestMemory(t, st, other, "p", "root")
+	readTestMemory(t, st, owner, "pp", "not-descendant")
+}
+
+func TestMemoryDeleteByIDOwnerScoped(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	other := insertUser(t, st.pool, "other")
+	m := recall.Memory{Path: "p", Name: "n"}
+	own := writeTestMemory(t, st, owner, m, recall.PutOpts{})
+	foreign := writeTestMemory(t, st, other, m, recall.PutOpts{})
+	n, err := st.DeleteMemoriesByID(t.Context(), owner, []string{foreign.ID, own.ID, own.ID, uuid.NewString()})
+	c.NoError(err, "delete by ID")
+	c.Eq(1, n, "only own live row")
+	c.Eq(foreign.ID, readTestMemory(t, st, other, "p", "n").ID, "other owner still live")
+	_, err = st.MemoryByID(t.Context(), owner, own.ID)
+	c.True(errors.Is(err, recall.ErrNotFound), "own row gone: %v", err)
+}
+
+func TestMemoryWriterRecorded(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	w := recall.Writer{ChildID: "c_Writer", ConversationID: uuid.NewString()}
+	m := recall.Memory{Path: "p", Name: "n", Body: "first"}
+	first := writeTestMemory(t, st, owner, m, recall.PutOpts{Writer: w})
+	c.Eq(w.ChildID, first.UpdatedByChildID, "child writer")
+	c.Eq(w.ConversationID, first.UpdatedByConversationID, "conversation writer")
+	m.Body = "user edit"
+	out := writeTestMemory(t, st, owner, m, recall.PutOpts{})
+	var absent bool
+	c.NoError(st.pool.QueryRow(t.Context(), `SELECT updated_by_child_id IS NULL AND updated_by_conversation_id IS NULL FROM conversations.memory WHERE id = $1::uuid`, out.ID).Scan(&absent), "writer columns")
+	c.True(absent, "user write clears writer columns to SQL NULL")
+}
+
+func assertMemorySearch(t *testing.T, st *Store, q recall.SearchQuery, want ...recall.Memory) {
+	t.Helper()
+	for _, mode := range []string{"BM25", "vector"} {
+		t.Run(mode, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			var hits []recall.Hit
+			var err error
+			if mode == "BM25" {
+				hits, err = st.SearchBM25(t.Context(), q, recall.SourceMemory)
+			} else {
+				hits, err = st.SearchVector(t.Context(), q, recall.SourceMemory, "mx", []float32{1, 2, 3})
+			}
+			c.NoError(err, "search")
+			c.Eq(len(want), len(hits), "matching hit count")
+			byID := make(map[string]recall.Hit, len(hits))
+			for _, h := range hits {
+				byID[h.ID] = h
+			}
+			for _, m := range want {
+				hit, ok := byID[recall.HitID(recall.SourceMemory, m.ID)]
+				c.True(ok, "expected %s", m.Name)
+				c.True(m.UpdatedAt.Equal(hit.UpdatedAt) && hit.When.Equal(hit.UpdatedAt), "updated_at on %s", m.Name)
+				c.EqDeep(m.VerifiedAt, hit.VerifiedAt, "verified_at on %s", m.Name)
+				c.EqDeep(m.ValidUntil, hit.ValidUntil, "valid_until on %s", m.Name)
+			}
+			rows, err := st.MemoryTree(t.Context(), q.MemoryOwner, "p", recall.TreeOpts{})
+			c.NoError(err, "inspect read timestamps")
+			for _, row := range rows {
+				c.Nil(row.ReadAt, "search must not refresh read_at")
+			}
+		})
+	}
+}
+
+func searchTestMemory(t *testing.T, st *Store, owner, name, meta string, expiry *time.Time) recall.Memory {
+	t.Helper()
+	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: name, Body: "quartermaster notes", Meta: json.RawMessage(meta), ValidUntil: expiry}, recall.PutOpts{})
+	setEmbedding(t, st.pool, "conversations.memory", m.ID, "mx", "[1,2,3]")
+	return m
+}
+
+func TestSearchMemoryMetaContainment(t *testing.T) {
+	st, owner := memoryFixture(t)
+	match := searchTestMemory(t, st, owner, "match", `{"nested":{"team":"red","zone":1}}`, nil)
+	searchTestMemory(t, st, owner, "miss", `{"nested":{"team":"blue"}}`, nil)
+	assertMemorySearch(t, st, recall.SearchQuery{MemoryOwner: owner, Text: "quartermaster", Meta: json.RawMessage(`{"nested":{"team":"red"}}`)}, match)
+}
+
+func TestSearchMemoryExcludeExpired(t *testing.T) {
+	st, owner := memoryFixture(t)
+	expired := searchTestMemory(t, st, owner, "expired", "{}", ago(time.Hour))
+	future := searchTestMemory(t, st, owner, "future", "{}", ago(-time.Hour))
+	unset := searchTestMemory(t, st, owner, "unset", "{}", nil)
+	q := recall.SearchQuery{MemoryOwner: owner, Text: "quartermaster"}
+	assertMemorySearch(t, st, q, expired, future, unset)
+	q.ExcludeExpired = true
+	assertMemorySearch(t, st, q, future, unset)
+}
+
+func TestSearchMemoryVerifiedSince(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	ctx := t.Context()
+	confirmed := searchTestMemory(t, st, owner, "confirmed", "{}", nil)
+	fallback := searchTestMemory(t, st, owner, "recent-unverified", "{}", nil)
+	stale := searchTestMemory(t, st, owner, "stale", "{}", nil)
+	staleVerification := searchTestMemory(t, st, owner, "stale-verification", "{}", nil)
+	old := ago(2 * time.Hour)
+	_, err := st.pool.Exec(ctx, `UPDATE conversations.memory SET updated_at = $1 WHERE id = ANY($2::text[]::uuid[])`, old, []string{stale.ID, confirmed.ID})
+	c.NoError(err, "age update timestamps")
+	_, err = st.pool.Exec(ctx, `UPDATE conversations.memory SET verified_at = $1 WHERE id = $2::uuid`, old, staleVerification.ID)
+	c.NoError(err, "age verification while keeping update recent")
+	confirmed, err = st.VerifyMemory(ctx, owner, "p", confirmed.Name)
+	c.NoError(err, "confirm old memory")
+	assertMemorySearch(t, st, recall.SearchQuery{MemoryOwner: owner, Text: "quartermaster", VerifiedSince: ago(time.Hour)}, confirmed, fallback)
+}
+
+func TestMemoryLegacyOversizedBody(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	ctx := t.Context()
+	body := strings.Repeat("x", recall.MemoryBodyMaxBytes+1)
+
+	// Simulate two pre-cap rows in this isolated test database. Install them
+	// and re-enable enforcement in the same transaction, before exercising
+	// any store operation.
+	tx, err := st.pool.Begin(ctx)
+	c.NoError(err, "begin legacy fixture")
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, `ALTER TABLE conversations.memory DISABLE TRIGGER memory_body_cap`)
+	c.NoError(err, "temporarily bypass cap for legacy fixture")
+	_, err = tx.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
+  VALUES ($1::uuid, 'legacy'::ltree, 'single', $2), ($1::uuid, 'legacy.sub'::ltree, 'tree', $2)`, owner, body)
+	c.NoError(err, "write legacy rows")
+	_, err = tx.Exec(ctx, `ALTER TABLE conversations.memory ENABLE TRIGGER memory_body_cap`)
+	c.NoError(err, "restore cap enforcement")
+	c.NoError(tx.Commit(ctx), "commit legacy fixture")
+
+	_, err = st.pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
+  VALUES ($1::uuid, 'legacy'::ltree, 'oversized-new', $2)`, owner, body)
+	var pgErr *pgconn.PgError
+	c.True(errors.As(err, &pgErr) && pgErr.Code == "23514", "database refuses new oversized body: %v", err)
+
+	initial, err := st.MemoryTree(ctx, owner, "legacy", recall.TreeOpts{})
+	c.NoError(err, "list legacy rows")
+	c.Eq(2, len(initial), "both legacy rows present")
+	c.Nil(initial[0].ReadAt, "legacy row was unread")
+	read := readTestMemory(t, st, owner, "legacy", "single")
+	c.Eq(body, read.Body, "legacy body remains readable")
+	c.NotNil(read.ReadAt, "direct read refreshed read_at")
+	byID, err := st.MemoryByID(ctx, owner, initial[1].ID)
+	c.NoError(err, "read second legacy memory by ID")
+	c.Eq(body, byID.Body, "legacy body readable by ID")
+	c.NotNil(byID.ReadAt, "ID read refreshed read_at")
+	verified, err := st.VerifyMemory(ctx, owner, "legacy", "single")
+	c.NoError(err, "verify legacy empty timestamp")
+	c.NotNil(verified.VerifiedAt, "legacy row confirmed")
+	c.Eq(read.Version, verified.Version, "verify leaves version alone")
+
+	w := recall.Writer{}
+	_, err = st.PutMemory(ctx, owner, verified, recall.PutOpts{})
+	c.True(errors.Is(err, recall.ErrBodyTooLarge), "identical oversized put refused: %v", err)
+	_, err = st.EditMemory(ctx, owner, "legacy", "single", body, "y"+body[1:], w)
+	c.True(errors.Is(err, recall.ErrBodyTooLarge), "oversized edit refused: %v", err)
+	_, err = st.AppendMemory(ctx, owner, "legacy", "single", "extra", w)
+	c.True(errors.Is(err, recall.ErrBodyTooLarge), "oversized append refused: %v", err)
+	_, err = st.MoveMemory(ctx, owner, "legacy", "single", "destination", "moved", w)
+	c.True(errors.Is(err, recall.ErrBodyTooLarge), "oversized move refused: %v", err)
+	_, err = st.CopyMemory(ctx, owner, "legacy", "single", "destination", "copied", w)
+	c.True(errors.Is(err, recall.ErrBodyTooLarge), "oversized copy refused: %v", err)
+	c.EqDeep(verified, readTestMemory(t, st, owner, "legacy", "single"), "refusals leave source unchanged")
+	dest, err := st.MemoryTree(ctx, owner, "destination", recall.TreeOpts{})
+	c.NoError(err, "inspect refused destinations")
+	c.Eq(0, len(dest), "no destination ever inserted")
+
+	c.NoError(st.DeleteMemory(ctx, owner, "legacy", "single"), "tombstone oversized row")
+	count, err := st.DeleteMemoryTree(ctx, owner, "legacy")
+	c.NoError(err, "tombstone oversized descendant")
+	c.Eq(1, count, "only the remaining descendant was live")
+	for _, m := range initial {
+		var tombstoned bool
+		c.NoError(st.pool.QueryRow(ctx, `SELECT deleted_at IS NOT NULL FROM conversations.memory WHERE id = $1::uuid`, m.ID).Scan(&tombstoned), "legacy row retained")
+		c.True(tombstoned, "legacy row tombstoned")
+	}
+}

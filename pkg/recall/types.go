@@ -3,6 +3,7 @@
 package recall
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -35,6 +36,9 @@ type Hit struct {
 	Source           Source
 	Snippet          string
 	When             time.Time
+	UpdatedAt        time.Time  // memory only
+	VerifiedAt       *time.Time // memory only
+	ValidUntil       *time.Time // memory only
 	ConversationID   string
 	ConversationName string
 	Repo             string
@@ -51,15 +55,18 @@ type Hit struct {
 // SearchQuery carries one recall search: conversation-derived sources read
 // under Scope, memories under MemoryOwner.
 type SearchQuery struct {
-	Scope       Scope  // conversation-derived sources
-	MemoryOwner string // memory source; "" skips memories
-	Text        string
-	Sources     []Source // empty = all three
-	Under       string   // ltree path prefix for memories; "" = all
-	Repo        string   // basename match for conversation sources; "" = all
-	Since       *time.Time
-	Until       *time.Time
-	Limit       int // per-source fetch size
+	Scope          Scope  // conversation-derived sources
+	MemoryOwner    string // memory source; "" skips memories
+	Text           string
+	Sources        []Source // empty = all three
+	Under          string   // ltree path prefix for memories; "" = all
+	Repo           string   // basename match for conversation sources; "" = all
+	Since          *time.Time
+	Until          *time.Time
+	Limit          int             // per-source fetch size
+	Meta           json.RawMessage // memory JSONB containment; empty = no filter
+	VerifiedSince  *time.Time      // memory verification time, falling back to update time
+	ExcludeExpired bool            // memory only
 }
 
 // HitID renders a source row id as a hit id: "m:"+id, "s:"+id or "w:"+id.

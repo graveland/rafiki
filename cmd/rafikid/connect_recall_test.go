@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/server"
@@ -38,10 +39,11 @@ type fakeConnectRecallStore struct {
 
 	// The memory verbs, so a test can prove they keep working on a runtime
 	// whose search is off (they never read searchOff and use only the store).
-	putOwner string
-	putMem   recall.Memory
-	memories []recall.Memory
-	deleted  string
+	putOwner  string
+	putWriter recall.Writer
+	putMem    recall.Memory
+	memories  []recall.Memory
+	deleted   string
 }
 
 func (f *fakeConnectRecallStore) SearchBM25(_ context.Context, q recall.SearchQuery, _ recall.Source) ([]recall.Hit, error) {
@@ -64,8 +66,8 @@ func (f *fakeConnectRecallStore) Status(_ context.Context) (recall.Status, error
 	return recall.Status{}, nil
 }
 
-func (f *fakeConnectRecallStore) PutMemory(_ context.Context, ownerUserID string, m recall.Memory) (recall.Memory, error) {
-	f.putOwner, f.putMem = ownerUserID, m
+func (f *fakeConnectRecallStore) PutMemory(_ context.Context, ownerUserID string, m recall.Memory, o recall.PutOpts) (recall.Memory, error) {
+	f.putOwner, f.putMem, f.putWriter = ownerUserID, m, o.Writer
 	m.ID = "m-id"
 	return m, nil
 }
@@ -74,7 +76,7 @@ func (f *fakeConnectRecallStore) GetMemory(_ context.Context, _, path, name stri
 	return recall.Memory{ID: "m-id", Path: path, Name: name, Body: "body"}, nil
 }
 
-func (f *fakeConnectRecallStore) MemoryTree(_ context.Context, _, _ string, _ int) ([]recall.Memory, error) {
+func (f *fakeConnectRecallStore) MemoryTree(_ context.Context, _, _ string, _ recall.TreeOpts) ([]recall.Memory, error) {
 	return f.memories, nil
 }
 
@@ -212,4 +214,20 @@ func TestConnectRecallChildResolvesOwnerNonAdmin(t *testing.T) {
 	owner := recallIdentity(ctx)
 	ck.False(owner.IsAdmin, "a child credential must never resolve to admin")
 	ck.Eq("u-owner", owner.UserID, "child resolves to its owner's user id")
+}
+
+func TestConnectPutMemoryRecordsWriter(t *testing.T) {
+	c := assert.NewAborting(t)
+	fs := &fakeConnectRecallStore{}
+	m := connectRecallWith(fs)
+	mem := recall.Memory{Path: "proj", Name: "note", Body: "body"}
+	childCtx := server.WithIdentity(t.Context(), &server.Identity{UserID: "u-owner", Via: server.ProvenanceChildToken, ChildID: "c_Writer"})
+	_, err := m.PutMemory(context.WithValue(childCtx, tools.ConversationIDKey{}, "conv-id"), mem)
+	c.NoError(err, "child put")
+	c.Eq("u-owner", fs.putOwner, "owner of child write")
+	c.Eq(recall.Writer{ChildID: "c_Writer", ConversationID: "conv-id"}, fs.putWriter, "child writer")
+	userCtx := server.WithIdentity(t.Context(), &server.Identity{UserID: "u-owner", Via: server.ProvenanceUser})
+	_, err = m.PutMemory(userCtx, mem)
+	c.NoError(err, "user put")
+	c.Eq(recall.Writer{}, fs.putWriter, "user writer")
 }
