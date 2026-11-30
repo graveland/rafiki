@@ -3331,6 +3331,22 @@ func TestHelpShowsDetailLevelKey(t *testing.T) {
 		"the help overlay does not describe the detail key:\n")
 }
 
+func TestTreeBrowserHelpVisibleOnFirstPage(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := newTestCockpit("c_1")
+	c.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	c.Update(tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl})
+
+	// Match the shortcut and action on the same row, not the shortcut in the footer.
+	help := ansi.Strip(c.View().Content)
+	var rows []string
+	for _, row := range strings.Split(help, "\n") {
+		rows = append(rows, strings.Join(strings.Fields(row), " "))
+	}
+	ck.StrContains(strings.Join(rows, "\n"), c.keys.TreeToggle.Help().Key+" Open the memory tree browser",
+		"the initial help viewport names the memory shortcut and its action")
+}
+
 // An injected-only transcript is CONTENT, not an empty conversation: it is
 // drawn, and "No messages yet" would be a lie. Only a transcript with no blocks
 // at all keeps the empty copy.
