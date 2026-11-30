@@ -368,7 +368,8 @@ func TestMemoryReadAtThrottled(t *testing.T) {
 	for _, byID := range []bool{false, true} {
 		var old time.Time
 		c.NoError(st.pool.QueryRow(ctx, `UPDATE conversations.memory SET read_at = now() - interval '2 hours' WHERE id = $1::uuid RETURNING read_at`, first.ID).Scan(&old), "age timestamp")
-		rows, err := st.MemoryTree(ctx, owner, "p", recall.TreeOpts{})
+		rowsPage, err := st.MemoryTree(ctx, owner, "p", recall.TreeOpts{})
+		rows := rowsPage.Rows
 		c.NoError(err, "tree")
 		c.Eq(1, len(rows), "one row")
 		c.True(old.Equal(*rows[0].ReadAt), "tree does not refresh")
@@ -391,7 +392,8 @@ func TestMemoryTreeOmitBody(t *testing.T) {
 	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "long", Body: line + "\nsecondary"}, recall.PutOpts{})
 	writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "short", Body: "first\nsecond"}, recall.PutOpts{})
 	for _, omit := range []bool{false, true} {
-		rows, err := st.MemoryTree(t.Context(), owner, "p", recall.TreeOpts{OmitBody: omit})
+		rowsPage, err := st.MemoryTree(t.Context(), owner, "p", recall.TreeOpts{OmitBody: omit})
+		rows := rowsPage.Rows
 		c.NoError(err, "tree")
 		c.Eq(2, len(rows), "two rows")
 		c.Eq(len(m.Body), rows[0].Size, "full size, including bytes past preview")
@@ -435,13 +437,13 @@ func TestMemoryMoveRefusesLiveTarget(t *testing.T) {
 	dst := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "target"}, recall.PutOpts{})
 	for _, transfer := range []func() (recall.Memory, error){
 		func() (recall.Memory, error) {
-			return st.MoveMemory(t.Context(), owner, "p", "source", "p", "target", recall.Writer{})
+			return st.MoveMemory(t.Context(), owner, "p", "source", "p", "target", recall.Writer{}, nil)
 		},
 		func() (recall.Memory, error) {
 			return st.CopyMemory(t.Context(), owner, "p", "source", "p", "target", recall.Writer{})
 		},
 		func() (recall.Memory, error) {
-			return st.MoveMemory(t.Context(), owner, "p", "source", "p", "source", recall.Writer{})
+			return st.MoveMemory(t.Context(), owner, "p", "source", "p", "source", recall.Writer{}, nil)
 		},
 	} {
 		_, err := transfer()
@@ -467,7 +469,7 @@ func TestMemoryMoveAndCopy(t *testing.T) {
 	c.NoError(err, "copy")
 	c.Eq(src.ID, readTestMemory(t, st, owner, "p", "source").ID, "source still live after copy")
 	c.Eq(int64(1), copied.Version, "copy starts at version 1")
-	moved, err := st.MoveMemory(ctx, owner, "p", "source", "q", "moved", w)
+	moved, err := st.MoveMemory(ctx, owner, "p", "source", "q", "moved", w, nil)
 	c.NoError(err, "move")
 	c.Eq(src.Version+1, moved.Version, "move advances source version")
 	_, err = st.MemoryByID(ctx, owner, src.ID)
@@ -579,7 +581,8 @@ func assertMemorySearch(t *testing.T, st *Store, q recall.SearchQuery, want ...r
 				c.EqDeep(m.VerifiedAt, hit.VerifiedAt, "verified_at on %s", m.Name)
 				c.EqDeep(m.ValidUntil, hit.ValidUntil, "valid_until on %s", m.Name)
 			}
-			rows, err := st.MemoryTree(t.Context(), q.MemoryOwner, "p", recall.TreeOpts{})
+			rowsPage, err := st.MemoryTree(t.Context(), q.MemoryOwner, "p", recall.TreeOpts{})
+			rows := rowsPage.Rows
 			c.NoError(err, "inspect read timestamps")
 			for _, row := range rows {
 				c.Nil(row.ReadAt, "search must not refresh read_at")
@@ -669,7 +672,9 @@ func TestMemoryLegacyOversizedBody(t *testing.T) {
 	_, err = st.pool.Exec(ctx, `UPDATE conversations.memory SET body = body || 'x' WHERE owner_user_id = $1::uuid AND name = 'single'`, owner)
 	c.True(errors.As(err, &pgErr) && pgErr.Code == "23514", "database refuses changed oversized body: %v", err)
 
-	initial, err := st.MemoryTree(ctx, owner, "legacy", recall.TreeOpts{})
+	initialPage, err := st.MemoryTree(ctx, owner, "legacy", recall.TreeOpts{})
+
+	initial := initialPage.Rows
 	c.NoError(err, "list legacy rows")
 	c.Eq(2, len(initial), "both legacy rows present")
 	c.Nil(initial[0].ReadAt, "legacy row was unread")
@@ -693,7 +698,7 @@ func TestMemoryLegacyOversizedBody(t *testing.T) {
 	_, err = st.AppendMemory(ctx, owner, "legacy", "single", "extra", w)
 	c.True(errors.Is(err, recall.ErrBodyTooLarge), "oversized append refused: %v", err)
 	t.Run("move", func(t *testing.T) {
-		_, err := st.MoveMemory(ctx, owner, "legacy", "single", "destination", "moved", w)
+		_, err := st.MoveMemory(ctx, owner, "legacy", "single", "destination", "moved", w, nil)
 		assert.NewAborting(t).ErrorIs(err, recall.ErrBodyTooLarge, "oversized move refused before SQL")
 	})
 	t.Run("copy", func(t *testing.T) {
@@ -701,7 +706,8 @@ func TestMemoryLegacyOversizedBody(t *testing.T) {
 		assert.NewAborting(t).ErrorIs(err, recall.ErrBodyTooLarge, "oversized copy refused before SQL")
 	})
 	c.EqDeep(verified, readTestMemory(t, st, owner, "legacy", "single"), "refusals leave source unchanged")
-	dest, err := st.MemoryTree(ctx, owner, "destination", recall.TreeOpts{})
+	destPage, err := st.MemoryTree(ctx, owner, "destination", recall.TreeOpts{})
+	dest := destPage.Rows
 	c.NoError(err, "inspect refused destinations")
 	c.Eq(0, len(dest), "no destination ever inserted")
 
@@ -737,11 +743,12 @@ func TestMemoryLegacyChildPaths(t *testing.T) {
 		c.ErrorIs(err, recall.ErrInvalidPath, "append cannot create there")
 		_, err = st.CopyMemory(ctx, owner, m.Path, m.Name, m.Path, "copied", recall.Writer{})
 		c.ErrorIs(err, recall.ErrInvalidPath, "copy refuses legacy destination")
-		_, err = st.MoveMemory(ctx, owner, m.Path, m.Name, m.Path, "moved", recall.Writer{})
+		_, err = st.MoveMemory(ctx, owner, m.Path, m.Name, m.Path, "moved", recall.Writer{}, nil)
 		c.ErrorIs(err, recall.ErrInvalidPath, "move refuses legacy destination")
 	}
 	valid := writeTestMemory(t, st, owner, recall.Memory{Path: "child.c_Valid", Name: "new", Body: "quartermaster"}, recall.PutOpts{})
-	rows, err := st.MemoryTree(ctx, owner, "child", recall.TreeOpts{})
+	rowsPage, err := st.MemoryTree(ctx, owner, "child", recall.TreeOpts{})
+	rows := rowsPage.Rows
 	c.NoError(err, "bare child tree prefix")
 	c.Eq(3, len(rows), "lists both legacy entries and the new child")
 	paths, err := st.MemoryPaths(ctx, owner, "child", 0)
@@ -763,7 +770,7 @@ func TestMemoryLegacyChildPaths(t *testing.T) {
 	c.NoError(err, "verify legacy entry")
 	_, err = st.CopyMemory(ctx, owner, legacy.Path, legacy.Name, valid.Path, "copied", recall.Writer{})
 	c.NoError(err, "copy legacy source to valid destination")
-	_, err = st.MoveMemory(ctx, owner, root.Path, root.Name, valid.Path, "moved", recall.Writer{})
+	_, err = st.MoveMemory(ctx, owner, root.Path, root.Name, valid.Path, "moved", recall.Writer{}, nil)
 	c.NoError(err, "move legacy source to valid destination")
 	c.NoError(st.DeleteMemory(ctx, owner, legacy.Path, legacy.Name), "delete legacy entry by key")
 	n, err := st.DeleteMemoryTree(ctx, owner, "child", new(int32(3)))

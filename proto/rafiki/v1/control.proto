@@ -1995,6 +1995,7 @@ message MemoryRow {
 
   reserved 6, 7;
 }
+// GetMemory inspects a live memory without changing read_at.
 message GetMemoryRequest {
   string path = 1;
   string name = 2;
@@ -2004,8 +2005,16 @@ message MemoryTreeRequest {
   string path = 1;
   int32 depth = 2;
   bool omit_body = 3;
+  int32 limit = 4; // 0 uses 200; explicit limits are 1 through 200.
+  string page_token = 5; // The previous page's opaque token for the same query.
+  bool expired_only = 6;
+  google.protobuf.Timestamp unverified_since = 7; // Effective verification strictly before this time.
+  google.protobuf.Timestamp unread_since = 8; // No read timestamp, or strictly before this time.
 }
-message MemoryTreeResponse { repeated MemoryRow memories = 1; }
+message MemoryTreeResponse {
+  repeated MemoryRow memories = 1;
+  string next_page_token = 2; // Empty when no more rows match.
+}
 
 message WatchTreeRequest {
   string prefix = 1; // Path and descendants. Empty watches the whole owner tree.
@@ -2063,6 +2072,7 @@ message MoveMemoryRequest {
   string from_name = 2;
   string to_path = 3;
   string to_name = 4;
+  optional string expect_source_id = 5; // Refuse if the live source is not this memory ID.
 }
 message MoveMemoryResponse { MemoryRow memory = 1; }
 message CopyMemoryRequest {

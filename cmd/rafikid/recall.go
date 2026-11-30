@@ -197,7 +197,7 @@ func recallOwner(id *server.Identity) users.Identity {
 // nil when the daemon's recall subsystem is not wired: the caller must assign
 // the result to the interface-typed option only when non-nil (a typed-nil in
 // the interface would defeat the blueprints' nil-decline).
-func newRecallBinding(c *Controller, owner users.Identity, writerChildID string) tools.RecallBinding {
+func newRecallBinding(c *Controller, owner users.Identity, writerChildID string) *recallBinding {
 	if c.recall == nil {
 		return nil
 	}
@@ -264,6 +264,10 @@ func recallSourceFromName(name string) (recall.Source, error) {
 }
 
 func (b *recallBinding) Context(ctx context.Context, hitID string, before, after, maxChars int) (string, error) {
+	return b.expandContext(ctx, hitID, before, after, maxChars, false)
+}
+
+func (b *recallBinding) expandContext(ctx context.Context, hitID string, before, after, maxChars int, inspect bool) (string, error) {
 	src, id, err := recall.ParseHitID(hitID)
 	if err != nil {
 		return "", err
@@ -291,7 +295,11 @@ func (b *recallBinding) Context(ctx context.Context, hitID string, before, after
 		return fmt.Sprintf("conversation %s · %s · ordinals %d-%d\n\n%s\n\n%s",
 			s.ConversationID, conv.Name, s.OrdinalFrom, s.OrdinalTo, s.Title, s.Summary), nil
 	case recall.SourceMemory:
-		m, err := b.st.MemoryByID(ctx, b.owner, id)
+		read := b.st.MemoryByID
+		if inspect {
+			read = b.st.InspectMemoryByID
+		}
+		m, err := read(ctx, b.owner, id)
 		if err != nil {
 			return "", err
 		}
@@ -394,25 +402,29 @@ func (b *recallBinding) MemoryPaths(ctx context.Context, prefix string, depth in
 }
 
 func (b *recallBinding) MemoryTree(ctx context.Context, path string, depth int) (string, error) {
-	ms, err := b.st.MemoryTree(ctx, b.owner, path, recall.TreeOpts{Depth: depth, OmitBody: true})
+	ms, total, err := b.st.MemoryTreeOutline(ctx, b.owner, path, depth)
 	if err != nil {
 		return "", err
 	}
 	if len(ms) == 0 {
-		return "no memories under " + path, nil
+		const prefix = "no memories under "
+		return prefix + abbreviateMemoryPath(path, recall.TreeMaxChars-len(prefix)), nil
 	}
-	return memoryOutline(ms, path), nil
+	return memoryOutline(ms, path, total), nil
 }
 
-func memoryOutline(ms []recall.Memory, path string) string {
+func abbreviateMemoryPath(path string, maxChars int) string {
+	if len(path) <= maxChars {
+		return path
+	}
+	return path[:maxChars-3] + "..."
+}
+
+func memoryOutline(ms []recall.Memory, path string, total int) string {
 	const tail = "; call memory_tree on a narrower path or use memory_paths)"
 	footer := func(omitted int) string {
 		head := fmt.Sprintf("(%d more memories under ", omitted)
-		display := path // Valid memory paths contain only ASCII.
-		if maxPath := recall.TreeMaxChars - len(head) - len(tail); len(display) > maxPath {
-			display = display[:maxPath-3] + "..."
-		}
-		return head + display + tail
+		return head + abbreviateMemoryPath(path, recall.TreeMaxChars-len(head)-len(tail)) + tail
 	}
 	var outline strings.Builder
 	var chars, keptBytes, kept int
@@ -426,21 +438,21 @@ func memoryOutline(ms []recall.Memory, path string) string {
 			break
 		}
 		outline.WriteString(line)
-		if i+1 == len(ms) {
+		if i+1 == total {
 			return outline.String()
 		}
-		if chars+1+len(footer(len(ms)-i-1)) <= recall.TreeMaxChars {
+		if chars+1+len(footer(total-i-1)) <= recall.TreeMaxChars {
 			keptBytes, kept = outline.Len(), i+1
 		}
 	}
 	if kept == 0 {
-		return footer(len(ms))
+		return footer(total)
 	}
-	return outline.String()[:keptBytes] + "\n" + footer(len(ms)-kept)
+	return outline.String()[:keptBytes] + "\n" + footer(total-kept)
 }
 
 func (b *recallBinding) MemoryMove(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
-	return b.st.MoveMemory(ctx, b.owner, fromPath, fromName, toPath, toName, b.memoryWriter(ctx))
+	return b.st.MoveMemory(ctx, b.owner, fromPath, fromName, toPath, toName, b.memoryWriter(ctx), nil)
 }
 
 func (b *recallBinding) MemoryCopy(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {

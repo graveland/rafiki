@@ -49,21 +49,65 @@ func newMemoryTreeCmd() *cobra.Command {
 			}
 			depth, _ := cmd.Flags().GetInt32("depth")
 			omitBody, _ := cmd.Flags().GetBool("omit-body")
-			resp, err := ep.control().MemoryTree(cmdCtx(cmd),
-				connect.NewRequest(&rafikiv1.MemoryTreeRequest{Path: args[0], Depth: depth, OmitBody: omitBody}))
+			limit, _ := cmd.Flags().GetInt32("page-size")
+			expired, _ := cmd.Flags().GetBool("expired-only")
+			unverified, err := memoryTimeFlag(cmd, "unverified-since")
 			if err != nil {
-				return diagnoseConnectError(err, ep.describe)
+				return err
+			}
+			unread, err := memoryTimeFlag(cmd, "unread-since")
+			if err != nil {
+				return err
 			}
 			mode, useColor, err := outputOpts(cmd)
 			if err != nil {
 				return err
 			}
-			return emitMemoryRows(cmd.OutOrStdout(), resp.Msg.GetMemories(), mode, useColor)
+			req := &rafikiv1.MemoryTreeRequest{Path: args[0], Depth: depth, OmitBody: omitBody,
+				Limit: limit, ExpiredOnly: expired, UnverifiedSince: unverified, UnreadSince: unread}
+			client := ep.control()
+			var rows []*rafikiv1.MemoryRow
+			for {
+				resp, err := client.MemoryTree(cmdCtx(cmd), connect.NewRequest(req))
+				if err != nil {
+					return diagnoseConnectError(err, ep.describe)
+				}
+				rows = append(rows, resp.Msg.GetMemories()...)
+				next := resp.Msg.GetNextPageToken()
+				if next == "" {
+					break
+				}
+				if next == req.PageToken {
+					return fmt.Errorf("memory tree: daemon repeated a page token")
+				}
+				req.PageToken = next
+			}
+			return emitMemoryRows(cmd.OutOrStdout(), rows, mode, useColor)
 		},
 	}
 	cmd.Flags().Int32("depth", 0, "levels below <path> (0 = the whole subtree)")
 	cmd.Flags().Bool("omit-body", false, "show only a first-line preview of each body")
+	cmd.Flags().Int32("page-size", 0, "rows per request, not a total cap (0 = default 200; maximum 200)")
+	cmd.Flags().Bool("expired-only", false, "only memories whose expiry has passed")
+	cmd.Flags().String("unverified-since", "", "only memories verified before this RFC3339 timestamp")
+	cmd.Flags().String("unread-since", "", "only memories never read or last read before this RFC3339 timestamp")
 	return cmd
+}
+
+func memoryTimeFlag(cmd *cobra.Command, flag string) (*timestamppb.Timestamp, error) {
+	if !cmd.Flags().Changed(flag) {
+		return nil, nil
+	}
+	value, _ := cmd.Flags().GetString(flag)
+	t, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return nil, fmt.Errorf("--%s must be an RFC3339 timestamp: %w", flag, err)
+	}
+	ts := timestamppb.New(t)
+	if err := ts.CheckValid(); err != nil {
+		return nil, fmt.Errorf("--%s: %w", flag, err)
+	}
+	return ts, nil
 }
 
 func newMemoryGetCmd() *cobra.Command {
@@ -448,11 +492,24 @@ func newMemoryVerifyCmd() *cobra.Command {
 }
 
 func newMemoryMoveCmd() *cobra.Command {
-	return memoryMutationCmd("mv <from-path> <from-name> <to-path> <to-name>", "Move a memory to an unused key", "moved to", 4,
+	var sourceID string
+	cmd := memoryMutationCmd("mv <from-path> <from-name> <to-path> <to-name>", "Move a memory to an unused key", "moved to", 4,
 		func(args []string) *rafikiv1.MoveMemoryRequest {
-			return &rafikiv1.MoveMemoryRequest{FromPath: args[0], FromName: args[1], ToPath: args[2], ToName: args[3]}
+			req := &rafikiv1.MoveMemoryRequest{FromPath: args[0], FromName: args[1], ToPath: args[2], ToName: args[3]}
+			if sourceID != "" {
+				req.ExpectSourceId = &sourceID
+			}
+			return req
 		},
 		rafikiv1connect.ControlClient.MoveMemory)
+	cmd.Flags().StringVar(&sourceID, "expect-source-id", "", "only move the displayed source memory UUID")
+	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
+		if cmd.Flags().Changed("expect-source-id") && sourceID == "" {
+			return fmt.Errorf("--expect-source-id must not be empty when supplied")
+		}
+		return nil
+	}
+	return cmd
 }
 
 func newMemoryCopyCmd() *cobra.Command {

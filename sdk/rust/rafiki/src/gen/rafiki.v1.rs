@@ -3018,6 +3018,7 @@ pub struct MemoryRow {
     #[prost(int32, tag = "16")]
     pub size: i32,
 }
+/// GetMemory inspects a live memory without changing read_at.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetMemoryRequest {
     #[prost(string, tag = "1")]
@@ -3038,11 +3039,28 @@ pub struct MemoryTreeRequest {
     pub depth: i32,
     #[prost(bool, tag = "3")]
     pub omit_body: bool,
+    /// 0 uses 200; explicit limits are 1 through 200.
+    #[prost(int32, tag = "4")]
+    pub limit: i32,
+    /// The previous page's opaque token for the same query.
+    #[prost(string, tag = "5")]
+    pub page_token: ::prost::alloc::string::String,
+    #[prost(bool, tag = "6")]
+    pub expired_only: bool,
+    /// Effective verification strictly before this time.
+    #[prost(message, optional, tag = "7")]
+    pub unverified_since: ::core::option::Option<::prost_types::Timestamp>,
+    /// No read timestamp, or strictly before this time.
+    #[prost(message, optional, tag = "8")]
+    pub unread_since: ::core::option::Option<::prost_types::Timestamp>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryTreeResponse {
     #[prost(message, repeated, tag = "1")]
     pub memories: ::prost::alloc::vec::Vec<MemoryRow>,
+    /// Empty when no more rows match.
+    #[prost(string, tag = "2")]
+    pub next_page_token: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WatchTreeRequest {
@@ -3163,6 +3181,9 @@ pub struct MoveMemoryRequest {
     pub to_path: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]
     pub to_name: ::prost::alloc::string::String,
+    /// Refuse if the live source is not this memory ID.
+    #[prost(string, optional, tag = "5")]
+    pub expect_source_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MoveMemoryResponse {

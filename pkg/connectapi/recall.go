@@ -25,14 +25,14 @@ type RecallManager interface {
 	Recall(ctx context.Context, q recall.SearchQuery, limit int) ([]recall.Hit, error)
 	RecallContext(ctx context.Context, id string, before, after, maxChars int) (string, error)
 	GetMemory(ctx context.Context, path, name string) (recall.Memory, error)
-	MemoryTree(ctx context.Context, path string, opts recall.TreeOpts) ([]recall.Memory, error)
+	MemoryTree(ctx context.Context, path string, opts recall.TreeOpts) (recall.TreePage, error)
 	PutMemory(ctx context.Context, m recall.Memory, expectVersion *int64) (recall.Memory, error)
 	DeleteMemory(ctx context.Context, path, name string) error
 	EditMemory(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error)
 	AppendMemory(ctx context.Context, path, name, text string) (recall.Memory, error)
 	VerifyMemory(ctx context.Context, path, name string) (recall.Memory, error)
 	MemoryPaths(ctx context.Context, prefix string, depth int) ([]recall.PathCount, error)
-	MoveMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
+	MoveMemory(ctx context.Context, fromPath, fromName, toPath, toName string, expectSourceID *string) (recall.Memory, error)
 	CopyMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
 	DeleteMemoryTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error)
 	DeleteMemories(ctx context.Context, ids []string) (int, error)
@@ -85,11 +85,11 @@ func recallError(err error) error {
 	switch {
 	case errors.Is(err, recall.ErrNotFound):
 		return connect.NewError(connect.CodeNotFound, err)
-	case errors.Is(err, recall.ErrVersionMismatch):
+	case errors.Is(err, recall.ErrVersionMismatch), errors.Is(err, recall.ErrSourceMismatch):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, recall.ErrExists):
 		return connect.NewError(connect.CodeAlreadyExists, err)
-	case errors.Is(err, recall.ErrExpectedCount), errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrNoOwner), errors.Is(err, recall.ErrBodyTooLarge),
+	case errors.Is(err, recall.ErrTreePage), errors.Is(err, recall.ErrSourceID), errors.Is(err, recall.ErrExpectedCount), errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrNoOwner), errors.Is(err, recall.ErrBodyTooLarge),
 		errors.Is(err, recall.ErrEditNoMatch), errors.Is(err, recall.ErrEditAmbiguous),
 		errors.Is(err, recall.ErrEditNoop), errors.Is(err, recall.ErrEditEmptyMatch):
 		return connect.NewError(connect.CodeInvalidArgument, err)
@@ -245,15 +245,27 @@ func (s *Server) MemoryTree(
 	if err != nil {
 		return nil, err
 	}
-	rows, err := m.MemoryTree(ctx, req.Msg.GetPath(), recall.TreeOpts{Depth: int(req.Msg.GetDepth()), OmitBody: req.Msg.GetOmitBody()})
+	unverified, err := optionalRecallTime(req.Msg.GetUnverifiedSince(), "unverified_since")
+	if err != nil {
+		return nil, err
+	}
+	unread, err := optionalRecallTime(req.Msg.GetUnreadSince(), "unread_since")
+	if err != nil {
+		return nil, err
+	}
+	page, err := m.MemoryTree(ctx, req.Msg.GetPath(), recall.TreeOpts{
+		Depth: int(req.Msg.GetDepth()), OmitBody: req.Msg.GetOmitBody(),
+		Limit: int(req.Msg.GetLimit()), PageToken: req.Msg.GetPageToken(),
+		ExpiredOnly: req.Msg.GetExpiredOnly(), UnverifiedSince: unverified, UnreadSince: unread,
+	})
 	if err != nil {
 		return nil, recallError(err)
 	}
-	out := make([]*rafikiv1.MemoryRow, 0, len(rows))
-	for _, r := range rows {
+	out := make([]*rafikiv1.MemoryRow, 0, len(page.Rows))
+	for _, r := range page.Rows {
 		out = append(out, memoryRow(r))
 	}
-	return connect.NewResponse(&rafikiv1.MemoryTreeResponse{Memories: out}), nil
+	return connect.NewResponse(&rafikiv1.MemoryTreeResponse{Memories: out, NextPageToken: page.NextPageToken}), nil
 }
 
 func (s *Server) PutMemory(
@@ -461,7 +473,7 @@ func (s *Server) MoveMemory(ctx context.Context, req *connect.Request[rafikiv1.M
 	if err != nil {
 		return nil, err
 	}
-	result, err := m.MoveMemory(ctx, req.Msg.GetFromPath(), req.Msg.GetFromName(), req.Msg.GetToPath(), req.Msg.GetToName())
+	result, err := m.MoveMemory(ctx, req.Msg.GetFromPath(), req.Msg.GetFromName(), req.Msg.GetToPath(), req.Msg.GetToName(), req.Msg.ExpectSourceId)
 	if err != nil {
 		return nil, recallError(err)
 	}

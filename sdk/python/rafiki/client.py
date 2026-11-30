@@ -879,15 +879,14 @@ class Client:
 
     def recall_context(self, hit_id: str, *, before: int = 0, after: int = 0, max_chars: int = 0) -> str:
         """Expand one ``recall`` hit id (``m:``/``s:``/``w:`` prefixed) to its
-        text. 0 for ``max_chars`` is uncapped. Expanding a memory can refresh
-        its stored read timestamp."""
+        text. 0 for ``max_chars`` is uncapped. Expanding a memory here does
+        not refresh its stored read timestamp."""
         req = _gen.control_pb.RecallContextRequest(id=hit_id, before=before, after=after, max_chars=max_chars)
         return self._call("RecallContext", req, _gen.control_pb.RecallContextResponse).text
 
     def memory_get(self, path: str, name: str) -> _gen.control_pb.MemoryRow:
         """One of the caller's saved memories; an unknown path/name raises
-        ConnectError not_found. Refreshes its stored read timestamp if unset
-        or older than an hour."""
+        ConnectError not_found. Does not refresh its stored read timestamp."""
         req = _gen.control_pb.GetMemoryRequest(path=path, name=name)
         return self._call("GetMemory", req, _gen.control_pb.GetMemoryResponse).memory
 
@@ -902,11 +901,50 @@ class Client:
         for payload in self._conn.stream("WatchTree", req.to_dict(), read_timeout=0.0):
             yield _gen.control_pb.TreeChange.from_dict(payload)
 
-    def memory_tree(self, path: str = "", *, depth: int = 0, omit_body: bool = False) -> "list":
-        """The caller's memories under ``path`` (dot-separated labels), to
-        ``depth`` levels; 0 is unlimited. Does not refresh read timestamps."""
-        req = _gen.control_pb.MemoryTreeRequest(path=path, depth=depth, omit_body=omit_body)
-        return self._call("MemoryTree", req, _gen.control_pb.MemoryTreeResponse).memories
+    def memory_tree_page(
+        self, path: str = "", *, depth: int = 0, omit_body: bool = False,
+        limit: int = 0, page_token: str = "", expired_only: bool = False,
+        unverified_since: "datetime.datetime | None" = None,
+        unread_since: "datetime.datetime | None" = None,
+    ) -> _gen.control_pb.MemoryTreeResponse:
+        """Read one page without refreshing read timestamps.
+
+        Reuse the query with ``next_page_token`` until it is empty. The limit
+        is 200 by default and at most 200, and large rows can shorten pages.
+        Each page sees current rows, not a snapshot of the first page.
+        """
+        req = _gen.control_pb.MemoryTreeRequest(
+            path=path, depth=depth, omit_body=omit_body, limit=limit,
+            page_token=page_token, expired_only=expired_only,
+            unverified_since=unverified_since, unread_since=unread_since,
+        )
+        return self._call("MemoryTree", req, _gen.control_pb.MemoryTreeResponse)
+
+    def memory_tree(
+        self, path: str = "", *, depth: int = 0, omit_body: bool = False,
+        limit: int = 0, expired_only: bool = False,
+        unverified_since: "datetime.datetime | None" = None,
+        unread_since: "datetime.datetime | None" = None,
+    ) -> "list[_gen.control_pb.MemoryRow]":
+        """Collect every page under ``path`` (empty means the owner root).
+
+        ``depth=0`` is unlimited; ``limit`` is a page size, not a total cap.
+        Filters combine with AND. Read timestamps are not refreshed.
+        """
+        rows = []
+        token = ""
+        while True:
+            page = self.memory_tree_page(
+                path, depth=depth, omit_body=omit_body, limit=limit, page_token=token,
+                expired_only=expired_only, unverified_since=unverified_since,
+                unread_since=unread_since,
+            )
+            rows.extend(page.memories)
+            if not page.next_page_token:
+                return rows
+            if page.next_page_token == token:
+                raise RuntimeError("MemoryTree repeated a page token")
+            token = page.next_page_token
 
     def memory_put(
         self, path: str, name: str, body: str, meta=None, *,
@@ -951,9 +989,15 @@ class Client:
         req = _gen.control_pb.MemoryPathsRequest(prefix=prefix, depth=depth)
         return self._call("MemoryPaths", req, _gen.control_pb.MemoryPathsResponse).paths
 
-    def memory_move(self, from_path: str, from_name: str, to_path: str, to_name: str) -> _gen.control_pb.MemoryRow:
-        """Move a memory to an unused destination."""
-        req = _gen.control_pb.MoveMemoryRequest(from_path=from_path, from_name=from_name, to_path=to_path, to_name=to_name)
+    def memory_move(
+        self, from_path: str, from_name: str, to_path: str, to_name: str,
+        *, expect_source_id: "str | None" = None,
+    ) -> _gen.control_pb.MemoryRow:
+        """Move a memory to an unused destination, optionally guarding its source UUID."""
+        req = _gen.control_pb.MoveMemoryRequest(
+            from_path=from_path, from_name=from_name, to_path=to_path, to_name=to_name,
+            expect_source_id=expect_source_id,
+        )
         return self._call("MoveMemory", req, _gen.control_pb.MoveMemoryResponse).memory
 
     def memory_copy(self, from_path: str, from_name: str, to_path: str, to_name: str) -> _gen.control_pb.MemoryRow:

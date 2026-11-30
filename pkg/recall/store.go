@@ -78,6 +78,9 @@ const MemoryBodyMaxBytes = 16384
 
 var (
 	ErrBodyTooLarge    = errors.New("recall: memory body too large")
+	ErrSourceMismatch  = errors.New("recall: memory source changed")
+	ErrSourceID        = errors.New("recall: expect_source_id must be a UUID")
+	ErrTreePage        = errors.New("recall: invalid memory tree page")
 	ErrVersionMismatch = errors.New("recall: memory version mismatch")
 	ErrExists          = errors.New("recall: memory already exists")
 	ErrEditEmptyMatch  = errors.New("recall: old_string must not be empty")
@@ -105,8 +108,20 @@ type PutOpts struct {
 // TreeOpts controls a subtree listing. OmitBody replaces Body with its first
 // line (at most 120 runes); Size is always the full body's byte length.
 type TreeOpts struct {
-	Depth    int
-	OmitBody bool
+	Depth           int
+	OmitBody        bool
+	Limit           int
+	PageToken       string
+	ExpiredOnly     bool
+	UnverifiedSince *time.Time
+	UnreadSince     *time.Time
+}
+
+const TreePageLimit = 200
+
+type TreePage struct {
+	Rows          []Memory
+	NextPageToken string
 }
 
 // PathCount is one distinct path under a prefix.
@@ -183,13 +198,15 @@ type Store interface {
 	// memories (owner-scoped; tombstones never returned)
 	PutMemory(ctx context.Context, ownerUserID string, m Memory, o PutOpts) (Memory, error)
 	GetMemory(ctx context.Context, ownerUserID, path, name string) (Memory, error)
-	MemoryTree(ctx context.Context, ownerUserID, path string, o TreeOpts) ([]Memory, error)
+	InspectMemory(ctx context.Context, ownerUserID, path, name string) (Memory, error)
+	MemoryTree(ctx context.Context, ownerUserID, path string, o TreeOpts) (TreePage, error)
+	MemoryTreeOutline(ctx context.Context, ownerUserID, path string, depth int) ([]Memory, int, error)
 	DeleteMemory(ctx context.Context, ownerUserID, path, name string) error
 	EditMemory(ctx context.Context, ownerUserID, path, name, oldString, newString string, w Writer) (Memory, error)
 	AppendMemory(ctx context.Context, ownerUserID, path, name, text string, w Writer) (Memory, error)
 	VerifyMemory(ctx context.Context, ownerUserID, path, name string) (Memory, error)
 	MemoryPaths(ctx context.Context, ownerUserID, prefix string, depth int) ([]PathCount, error)
-	MoveMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer) (Memory, error)
+	MoveMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer, expectSourceID *string) (Memory, error)
 	CopyMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer) (Memory, error)
 	DeleteMemoryTree(ctx context.Context, ownerUserID, path string, expectCount *int32) (DeleteTreeResult, error)
 	DeleteMemoriesByID(ctx context.Context, ownerUserID string, ids []string) ([]MemoryKey, error)
@@ -204,6 +221,7 @@ type Store interface {
 	Window(ctx context.Context, scope Scope, id string) (Window, error)
 	Summary(ctx context.Context, scope Scope, id string) (Summary, error)
 	MemoryByID(ctx context.Context, ownerUserID, id string) (Memory, error)
+	InspectMemoryByID(ctx context.Context, ownerUserID, id string) (Memory, error)
 
 	// indexer (daemon trust level; no Scope)
 	ExtractCursors(ctx context.Context, excluded []string, limit int) ([]ExtractCursor, error)

@@ -376,14 +376,32 @@ func (s *Store) VerifyMemory(ctx context.Context, owner, path, name string) (rec
 
 // GetMemory reads a live memory and refreshes its read timestamp if stale.
 func (s *Store) GetMemory(ctx context.Context, owner, path, name string) (recall.Memory, error) {
+	return s.memoryAtKey(ctx, true, owner, path, name)
+}
+
+// InspectMemory reads a live memory without updating it.
+func (s *Store) InspectMemory(ctx context.Context, owner, path, name string) (recall.Memory, error) {
+	return s.memoryAtKey(ctx, false, owner, path, name)
+}
+
+func (s *Store) memoryAtKey(ctx context.Context, bump bool, owner, path, name string) (recall.Memory, error) {
 	if err := validMemoryKey(owner, path, name); err != nil {
 		return recall.Memory{}, err
 	}
-	return s.readMemory(ctx, memoryKey, owner, path, name)
+	return s.readMemory(ctx, bump, memoryKey, owner, path, name)
 }
 
 // MemoryByID reads a live memory by ID and refreshes its read timestamp if stale.
 func (s *Store) MemoryByID(ctx context.Context, owner, id string) (recall.Memory, error) {
+	return s.memoryAtID(ctx, true, owner, id)
+}
+
+// InspectMemoryByID reads a live memory by ID without updating it.
+func (s *Store) InspectMemoryByID(ctx context.Context, owner, id string) (recall.Memory, error) {
+	return s.memoryAtID(ctx, false, owner, id)
+}
+
+func (s *Store) memoryAtID(ctx context.Context, bump bool, owner, id string) (recall.Memory, error) {
 	if owner == "" {
 		return recall.Memory{}, recall.ErrNoOwner
 	}
@@ -391,10 +409,13 @@ func (s *Store) MemoryByID(ctx context.Context, owner, id string) (recall.Memory
 	if !ok {
 		return recall.Memory{}, recall.ErrNotFound
 	}
-	return s.readMemory(ctx, `owner_user_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL`, owner, uid)
+	return s.readMemory(ctx, bump, `owner_user_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL`, owner, uid)
 }
 
-func (s *Store) readMemory(ctx context.Context, where string, args ...any) (recall.Memory, error) {
+func (s *Store) readMemory(ctx context.Context, bump bool, where string, args ...any) (recall.Memory, error) {
+	if !bump {
+		return scanMemory(s.pool.QueryRow(ctx, `SELECT `+memoryColumns+` FROM conversations.memory WHERE `+where, args...))
+	}
 	// The SELECT sees the statement snapshot. Use RETURNING, not that snapshot,
 	// for any row whose read_at was changed by this statement.
 	return scanMemory(s.pool.QueryRow(ctx, `WITH bumped AS (
@@ -403,36 +424,6 @@ func (s *Store) readMemory(ctx context.Context, where string, args ...any) (reca
  ) SELECT `+memoryColumns+` FROM bumped
  UNION ALL SELECT `+memoryColumns+` FROM conversations.memory WHERE `+where+`
  AND NOT EXISTS (SELECT 1 FROM bumped)`, args...))
-}
-
-// MemoryTree lists live memories under path; positive depth bounds how many
-// levels below path are included.
-func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.TreeOpts) ([]recall.Memory, error) {
-	if owner == "" {
-		return nil, recall.ErrNoOwner
-	}
-	if err := recall.ValidPath(path); err != nil {
-		return nil, err
-	}
-	columns := memoryColumns
-	if o.OmitBody {
-		columns = memoryColumnsBeforeBody + `left(split_part(body, chr(10), 1), 120)` + memoryColumnsAfterBody
-	}
-	b := memorySubtree(owner, path, o.Depth)
-	rows, err := s.pool.Query(ctx, `SELECT `+columns+` FROM conversations.memory WHERE `+b.String()+` ORDER BY path, name`, b.args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []recall.Memory
-	for rows.Next() {
-		m, err := scanMemory(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
 }
 
 func memorySubtree(owner, prefix string, depth int) *sqlb {
@@ -479,16 +470,16 @@ func (s *Store) MemoryPaths(ctx context.Context, owner, prefix string, depth int
 }
 
 // MoveMemory tombstones the source and inserts a new live row atomically.
-func (s *Store) MoveMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w recall.Writer) (recall.Memory, error) {
-	return s.transferMemory(ctx, owner, fromPath, fromName, toPath, toName, w, true)
+func (s *Store) MoveMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w recall.Writer, expectSourceID *string) (recall.Memory, error) {
+	return s.transferMemory(ctx, owner, fromPath, fromName, toPath, toName, w, true, expectSourceID)
 }
 
 // CopyMemory inserts a new live row without changing the source.
 func (s *Store) CopyMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w recall.Writer) (recall.Memory, error) {
-	return s.transferMemory(ctx, owner, fromPath, fromName, toPath, toName, w, false)
+	return s.transferMemory(ctx, owner, fromPath, fromName, toPath, toName, w, false, nil)
 }
 
-func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w recall.Writer, move bool) (recall.Memory, error) {
+func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w recall.Writer, move bool, expectSourceID *string) (recall.Memory, error) {
 	if err := validMemoryKey(owner, fromPath, fromName); err != nil {
 		return recall.Memory{}, err
 	}
@@ -498,8 +489,19 @@ func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, t
 	if err := recall.ValidWritePath(toPath); err != nil {
 		return recall.Memory{}, err
 	}
+	var expected uuid.UUID
+	if expectSourceID != nil {
+		var err error
+		expected, err = uuid.Parse(*expectSourceID)
+		if err != nil {
+			return recall.Memory{}, recall.ErrSourceID
+		}
+	}
 	return s.memoryTx(ctx, func(tx pgx.Tx) (recall.Memory, error) {
 		src, err := lockMemory(ctx, tx, owner, fromPath, fromName)
+		if expectSourceID != nil && (errors.Is(err, recall.ErrNotFound) || (err == nil && src.ID != expected.String())) {
+			return recall.Memory{}, recall.ErrSourceMismatch
+		}
 		if err != nil {
 			return recall.Memory{}, err
 		}

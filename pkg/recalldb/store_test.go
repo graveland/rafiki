@@ -223,7 +223,8 @@ func TestStoreMemoryOwnerIsolation(t *testing.T) {
 	if _, err := st.GetMemory(ctx, b, "proj.alpha", "notes"); !errors.Is(err, recall.ErrNotFound) {
 		t.Errorf("b get a's memory = %v, want ErrNotFound", err)
 	}
-	tree, err := st.MemoryTree(ctx, b, "proj", recall.TreeOpts{})
+	treePage, err := st.MemoryTree(ctx, b, "proj", recall.TreeOpts{})
+	tree := treePage.Rows
 	c.Require().NoError(err, "b tree")
 	c.Empty(tree, "b tree")
 	hits, err := st.SearchBM25(ctx, recall.SearchQuery{Text: "notes", MemoryOwner: b}, recall.SourceMemory)
@@ -357,7 +358,8 @@ func TestStoreMemoryTreeDepth(t *testing.T) {
 
 	paths := func(path string, depth int) []string {
 		t.Helper()
-		ms, err := st.MemoryTree(ctx, owner, path, recall.TreeOpts{Depth: depth})
+		msPage, err := st.MemoryTree(ctx, owner, path, recall.TreeOpts{Depth: depth})
+		ms := msPage.Rows
 		c.Require().NoError(err, "tree %s depth %d", path, depth)
 		out := make([]string, 0, len(ms))
 		for _, m := range ms {

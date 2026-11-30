@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -27,7 +28,7 @@ func TestMemoryCLIFlags(t *testing.T) {
 	ck.NoError(err)
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "controller.sock")
-	stub := &memoryCLIStub{requests: make(chan any, 1)}
+	stub := &memoryCLIStub{requests: make(chan any, 2)}
 	route, handler := rafikiv1connect.NewControlHandler(stub)
 	serveConnectOnUnixSocket(t, sock, route, handler)
 	writeTokenedProfile(t, sock, "rfk_tok")
@@ -56,12 +57,31 @@ func TestMemoryCLIFlags(t *testing.T) {
 	put = (<-stub.requests).(*pb.PutMemoryRequest)
 	ck.Eq((*int64)(nil), put.ExpectVersion)
 	ck.Eq(false, put.GetValidUntil().IsValid())
-	_, err = run("tree", "child", "--depth", "3", "--omit-body", "-j")
+	out, err = run("tree", "child", "--depth", "3", "--omit-body", "--page-size=1", "--expired-only", "--unverified-since=2026-01-01T00:00:00Z", "--unread-since=2026-01-02T00:00:00Z", "-j")
 	ck.NoError(err)
 	tree := (<-stub.requests).(*pb.MemoryTreeRequest)
 	ck.Eq("child", tree.GetPath())
 	ck.Eq(int32(3), tree.GetDepth())
 	ck.Eq(true, tree.GetOmitBody())
+	ck.Eq(int32(1), tree.GetLimit())
+	ck.True(tree.GetExpiredOnly())
+	ck.Eq(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), tree.GetUnverifiedSince().AsTime())
+	ck.Eq(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), tree.GetUnreadSince().AsTime())
+	next := (<-stub.requests).(*pb.MemoryTreeRequest)
+	ck.Eq("opaque", next.GetPageToken())
+	next.PageToken = ""
+	ck.True(proto.Equal(tree, next), "all other selection fields remain the same")
+	var envelope struct {
+		Rows []json.RawMessage `json:"rows"`
+	}
+	ck.NoError(json.Unmarshal([]byte(out), &envelope))
+	memoryList := envelope.Rows
+	ck.Len(memoryList, 2)
+	for i, name := range []string{"first", "second"} {
+		var row pb.MemoryRow
+		ck.NoError(protojson.Unmarshal(memoryList[i], &row))
+		ck.Eq(name, row.GetName())
+	}
 	_, err = run("edit", "child.legacy", "note", "--old", "delete this", "--new=", "-j")
 	ck.NoError(err)
 	edit := (<-stub.requests).(*pb.EditMemoryRequest)
@@ -107,6 +127,7 @@ func TestMemoryCLIFlags(t *testing.T) {
 		expected proto.Message
 	}{
 		{[]string{"mv", "from.path", "from-name", "to.path", "to-name"}, &pb.MoveMemoryRequest{FromPath: "from.path", FromName: "from-name", ToPath: "to.path", ToName: "to-name"}},
+		{[]string{"mv", "from.path", "from-name", "to.path", "to-name", "--expect-source-id=01234567-89ab-cdef-0123-456789abcdef"}, &pb.MoveMemoryRequest{FromPath: "from.path", FromName: "from-name", ToPath: "to.path", ToName: "to-name", ExpectSourceId: new("01234567-89ab-cdef-0123-456789abcdef")}},
 		{[]string{"cp", "other.path", "other-name", "copy.path", "copy-name"}, &pb.CopyMemoryRequest{FromPath: "other.path", FromName: "other-name", ToPath: "copy.path", ToName: "copy-name"}},
 		{[]string{"append", "path", "name", "body"}, &pb.AppendMemoryRequest{Path: "path", Name: "name", Text: "body"}},
 		{[]string{"verify", "verify.path", "verify-name"}, &pb.VerifyMemoryRequest{Path: "verify.path", Name: "verify-name"}},
@@ -132,6 +153,13 @@ func (s *memoryCLIStub) PutMemory(_ context.Context, req *connect.Request[pb.Put
 
 func (s *memoryCLIStub) MemoryTree(_ context.Context, req *connect.Request[pb.MemoryTreeRequest]) (*connect.Response[pb.MemoryTreeResponse], error) {
 	s.requests <- req.Msg
+	if req.Msg.GetLimit() == 1 {
+		name, next := "first", "opaque"
+		if req.Msg.GetPageToken() != "" {
+			name, next = "second", ""
+		}
+		return connect.NewResponse(&pb.MemoryTreeResponse{Memories: []*pb.MemoryRow{{Name: name}}, NextPageToken: next}), nil
+	}
 	return connect.NewResponse(&pb.MemoryTreeResponse{}), nil
 }
 

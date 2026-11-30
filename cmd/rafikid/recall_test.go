@@ -113,22 +113,20 @@ func (f *fakeRecallStore) GetMemory(_ context.Context, owner, path, name string)
 	return f.memory, nil
 }
 
-func (f *fakeRecallStore) MemoryTree(_ context.Context, _, _ string, opts recall.TreeOpts) ([]recall.Memory, error) {
-	f.treeOpts = opts
+func (f *fakeRecallStore) MemoryTreeOutline(_ context.Context, _, _ string, depth int) ([]recall.Memory, int, error) {
+	f.treeOpts = recall.TreeOpts{Depth: depth, OmitBody: true}
 	out := append([]recall.Memory(nil), f.memories...)
-	if opts.OmitBody {
-		for i := range out {
-			out[i].Body, _, _ = strings.Cut(out[i].Body, "\n")
-		}
+	for i := range out {
+		out[i].Body, _, _ = strings.Cut(out[i].Body, "\n")
 	}
-	return out, nil
+	return out, len(out), nil
 }
 
 // bindingWith wires a controller whose recall runtime is backed by st — the
 // shape startRecall leaves behind on a daemon with a database.
 func bindingWith(st recall.Store, owner users.Identity) *recallBinding {
 	c := &Controller{recall: &recallRuntime{st: st}}
-	return newRecallBinding(c, owner, "").(*recallBinding)
+	return newRecallBinding(c, owner, "")
 }
 
 func TestRecallBindingScopeFromIdentity(t *testing.T) {
@@ -306,7 +304,7 @@ func TestMemoryTreeToolNeverReturnsBodies(t *testing.T) {
 	c.NoError(err, "materialize")
 	out, err := tool.Execute(t.Context(), tools.ToolInput(`{"path":"child","depth":2}`))
 	c.NoError(err, "execute")
-	c.Eq(recall.TreeOpts{Depth: 2, OmitBody: true}, fs.treeOpts, "outline requested from store")
+	c.EqDeep(recall.TreeOpts{Depth: 2, OmitBody: true}, fs.treeOpts, "outline requested from store")
 	c.Eq("child.old/note (12 bytes, v2): first", out.Text, "only the first line is shown")
 }
 
@@ -577,12 +575,12 @@ func TestMemoryOutlineBudget(t *testing.T) {
 	longPrefix := strings.Repeat("abcdefghij.", 1000) + "p"
 	row := recall.Memory{Path: "p", Name: "n"}
 	row.Body = strings.Repeat("界", recall.TreeMaxChars-len(base))
-	c.Eq(base+row.Body, memoryOutline([]recall.Memory{row}, "p"), "exact character boundary needs no footer")
+	c.Eq(base+row.Body, memoryOutline([]recall.Memory{row}, "p", 1), "exact character boundary needs no footer")
 	row.Body += "界"
-	c.Eq(footer(1, "p"), memoryOutline([]recall.Memory{row}, "p"), "oversized line never sliced")
+	c.Eq(footer(1, "p"), memoryOutline([]recall.Memory{row}, "p", 1), "oversized line never sliced")
 	// Every line overflows; return only the footer with the full omitted count.
 	row.Path = longPrefix
-	c.Eq(footer(3, longPrefix), memoryOutline([]recall.Memory{row, row, row}, longPrefix))
+	c.Eq(footer(3, longPrefix), memoryOutline([]recall.Memory{row, row, row}, longPrefix, 3))
 	// With a shorter prefix, the first line plus the footer exactly fits.
 	longPrefix = longPrefix[:9001]
 	row.Path = longPrefix
@@ -590,13 +588,13 @@ func TestMemoryOutlineBudget(t *testing.T) {
 	f := footer(2, longPrefix)
 	row.Body = strings.Repeat("界", recall.TreeMaxChars-len(baseLong)-1-len(f))
 	rows := []recall.Memory{row, row, row}
-	got := memoryOutline(rows, longPrefix)
+	got := memoryOutline(rows, longPrefix, len(rows))
 	c.Eq(recall.TreeMaxChars, utf8.RuneCountInString(got))
 	c.Eq(baseLong+row.Body+"\n"+f, got)
 	rows[0].Body += "界"
-	c.Eq(footer(3, longPrefix), memoryOutline(rows, longPrefix), "one over budget drops the whole line")
+	c.Eq(footer(3, longPrefix), memoryOutline(rows, longPrefix, len(rows)), "one over budget drops the whole line")
 	huge := strings.Repeat("a.", recall.TreeMaxChars/2) + "p"
-	got = memoryOutline([]recall.Memory{row, row, row}, huge)
+	got = memoryOutline([]recall.Memory{row, row, row}, huge, 3)
 	c.Eq(recall.TreeMaxChars, len(got))
 	c.True(strings.HasPrefix(got, "(3 more memories under a."))
 	c.True(strings.HasSuffix(got, "..."+tail))
@@ -618,5 +616,5 @@ func TestMemoryOutlineBudgetKeepsMultipleLines(t *testing.T) {
 	const footer = "(14 more memories under p; call memory_tree on a narrower path or use memory_paths)"
 	c.True(len(strings.Join(lines[:kept+1], "\n")) <= recall.TreeMaxChars, "next line alone would fit")
 	c.True(len(strings.Join(lines[:kept+1], "\n"))+1+len(footer) > recall.TreeMaxChars, "next line plus footer would overflow")
-	c.Eq(strings.Join(lines[:kept], "\n")+"\n"+footer, memoryOutline(memories, "p"))
+	c.Eq(strings.Join(lines[:kept], "\n")+"\n"+footer, memoryOutline(memories[:201], "p", len(memories)), "count includes rows beyond fetched previews")
 }

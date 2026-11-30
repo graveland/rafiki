@@ -154,7 +154,10 @@ hits = c.recall("what did we decide", sources=["memory", "summary"])  # owner's 
 hits = c.recall("when did we ship", since=dt, until=dt)  # datetime bounds; None = unbounded
 text = c.recall_context(hits[0].id)       # expand a "m:"/"s:"/"w:" hit id
 mem  = c.memory_get("infra", "notes")     # not_found raises ConnectError
-rows = c.memory_tree("infra", depth=2, omit_body=True)  # previews, 0 = unlimited depth
+rows = c.memory_tree("infra", depth=2, omit_body=True)  # collects all pages
+page = c.memory_tree_page("infra", limit=200, expired_only=True)
+if page.next_page_token:
+    page = c.memory_tree_page("infra", limit=200, expired_only=True, page_token=page.next_page_token)
 paths = c.memory_paths("infra", depth=2)  # live counts by path
 
 # Watch live changes in the caller's owner tree. Omit the prefix to watch all paths.
@@ -170,7 +173,7 @@ row = c.memory_edit("infra", "notes", "body", "new text")  # exact, unique match
 row = c.memory_append("infra", "notes", "a second line")
 row = c.memory_verify("infra", "notes")  # refresh verification only
 copy = c.memory_copy("infra", "notes", "infra.archive", "copy")
-row = c.memory_move("infra", "notes", "infra.archive", "notes")
+row = c.memory_move("infra", "notes", "infra.archive", "notes", expect_source_id=row.id)
 count = c.memory_delete_ids([copy.id])
 outcome = c.memory_delete_tree("infra.archive", expect_count=1)  # list first
 # actual_count is None on success, otherwise it is the live count (even 0).
@@ -301,8 +304,14 @@ appends to existing rows, verification, and move/copy sources accept legacy path
 positive version must match. `valid_until` takes an aware `datetime`; omitting
 it clears expiration on a put. A put refreshes verification. An identical
 put leaves the update timestamp and version unchanged.
-Getting a memory or expanding a memory hit refreshes its stored read timestamp
-only if unset or older than an hour. Listing or searching does not refresh it.
+Control inspections, tree listings and searches do not refresh `read_at`.
+The tree defaults to 200 rows per page, also the maximum, and large rows can
+shorten pages. `memory_tree` collects the pages; `memory_tree_page` returns
+one response and its continuation. Pass the same query with the returned
+`next_page_token` until empty. The optional `expired_only`, `unverified_since`
+and `unread_since` filters combine across the requested subtree. Pages are
+live, not a snapshot. A move with `expect_source_id` fails with
+`failed_precondition` rather than moving a replacement row.
 
 ## Time and the protocol epoch
 

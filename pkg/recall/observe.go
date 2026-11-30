@@ -83,8 +83,8 @@ func (s *observingStore) AppendMemory(ctx context.Context, owner, path, name, te
 	return s.write(owner, "append", w, m, err)
 }
 
-func (s *observingStore) MoveMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w Writer) (Memory, error) {
-	m, err := s.Store.MoveMemory(ctx, owner, fromPath, fromName, toPath, toName, w)
+func (s *observingStore) MoveMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w Writer, expectSourceID *string) (Memory, error) {
+	m, err := s.Store.MoveMemory(ctx, owner, fromPath, fromName, toPath, toName, w, expectSourceID)
 	if err == nil {
 		at := time.Now()
 		s.report(owner, fromPath, fromName, "delete", w.ChildID, "", at)

@@ -74,6 +74,7 @@ type summarizerFailureCall struct {
 // summarizerFakeStore records the summary-related Store calls; interface
 // methods the Pass never touches panic.
 type summarizerFakeStore struct {
+	Store
 	state     map[string]string
 	eligible  []ConversationMeta
 	summaries map[string][]Summary
@@ -161,9 +162,9 @@ func (f *summarizerFakeStore) GetMemory(context.Context, string, string, string)
 	return Memory{}, nil
 }
 
-func (f *summarizerFakeStore) MemoryTree(context.Context, string, string, TreeOpts) ([]Memory, error) {
+func (f *summarizerFakeStore) MemoryTree(context.Context, string, string, TreeOpts) (TreePage, error) {
 	f.unused("MemoryTree")
-	return nil, nil
+	return TreePage{}, nil
 }
 
 func (f *summarizerFakeStore) DeleteMemory(context.Context, string, string, string) error {
@@ -191,7 +192,7 @@ func (f *summarizerFakeStore) MemoryPaths(context.Context, string, string, int) 
 	return nil, nil
 }
 
-func (f *summarizerFakeStore) MoveMemory(context.Context, string, string, string, string, string, Writer) (Memory, error) {
+func (f *summarizerFakeStore) MoveMemory(context.Context, string, string, string, string, string, Writer, *string) (Memory, error) {
 	f.unused("MoveMemory")
 	return Memory{}, nil
 }

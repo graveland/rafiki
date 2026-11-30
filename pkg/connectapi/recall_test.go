@@ -65,11 +65,11 @@ func (f *fakeRecall) GetMemory(_ context.Context, _, _ string) (recall.Memory, e
 	return f.mem, nil
 }
 
-func (f *fakeRecall) MemoryTree(_ context.Context, _ string, _ recall.TreeOpts) ([]recall.Memory, error) {
+func (f *fakeRecall) MemoryTree(_ context.Context, _ string, _ recall.TreeOpts) (recall.TreePage, error) {
 	if f.treeErr != nil {
-		return nil, f.treeErr
+		return recall.TreePage{}, f.treeErr
 	}
-	return f.tree, nil
+	return recall.TreePage{Rows: f.tree}, nil
 }
 
 func (f *fakeRecall) PutMemory(_ context.Context, m recall.Memory, expectVersion *int64) (recall.Memory, error) {

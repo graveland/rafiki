@@ -181,7 +181,7 @@ func TestRecallSearchOffMemoryToolsStillWork(t *testing.T) {
 	c.Eq("note", got.Name, "GetMemory result")
 	tree, err := m.MemoryTree(ctx, "proj", recall.TreeOpts{Depth: 2})
 	c.NoError(err, "MemoryTree with search off")
-	c.Len(tree, 1, "MemoryTree rows")
+	c.Len(tree.Rows, 1, "MemoryTree rows")
 	c.NoError(m.DeleteMemory(ctx, "proj", "note"), "DeleteMemory with search off")
 	c.Eq("proj/note", fs.deleted, "DeleteMemory reached the store")
 

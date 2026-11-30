@@ -216,7 +216,7 @@ class H(BaseHTTPRequestHandler):
         # Every response carries the protocol epoch, as the real daemon's
         # RequireEpoch gate does; the SDK now refuses a response without it.
         super().send_response(*a, **k)
-        self.send_header("Rafiki-Protocol", "4")
+        self.send_header("Rafiki-Protocol", "5")
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -628,7 +628,7 @@ class H(BaseHTTPRequestHandler):
 
     def send_response(self, *a, **k):
         super().send_response(*a, **k)
-        self.send_header("Rafiki-Protocol", "4")
+        self.send_header("Rafiki-Protocol", "5")
 
     def _json(self, obj, status=200):
         body = json.dumps(obj).encode()
@@ -703,7 +703,7 @@ def run():
         path, headers, body = STATE["requests"][-1]
         assert path == "/rafiki.v1.Control/BeginMcpLogin", path
         assert headers.get("Connect-Protocol-Version") == "1", headers
-        assert headers.get("Rafiki-Protocol") == "4", headers
+        assert headers.get("Rafiki-Protocol") == "5", headers
         assert body == {
             "configPath": "/srv/app/.mcp.json",
             "server": "linear",
@@ -1151,6 +1151,7 @@ import os, sys
 sys.path.insert(0, "%SDKDIR%")
 from rafiki import Client, ConnectError
 from rafiki._gen.control_pb import DeleteMemoryTreeRequest, DeleteMemoryTreeResponse
+from datetime import datetime, timezone
 
 c = Client(os.environ["MEMORY_TEST_URL"], token=os.environ["MEMORY_TEST_TOKEN"])
 row = c.memory_put("sdk", "note", "sdkmemoryfixture", meta={"test": True}, expect_version=0)
@@ -1162,13 +1163,27 @@ except ConnectError as exc:
 else:
     raise AssertionError("explicit expect_version=0 was not enforced")
 assert c.memory_get("sdk", "note").id == row.id
+assert c.memory_get("sdk", "note").read_at is None
 assert c.memory_edit("sdk", "note", "fixture", "revised").version == 2
 assert c.memory_append("sdk", "note", "tail").version == 3
 assert c.memory_verify("sdk", "note").version == 3
 assert c.memory_paths("sdk")[0].memories == 1
 assert c.memory_tree("sdk", omit_body=True)[0].body == "sdkmemoryrevised"
 copy = c.memory_copy("sdk", "note", "sdk.archive", "copy")
-moved = c.memory_move("sdk", "note", "sdk.archive", "moved")
+cutoff = datetime(2099, 1, 1, tzinfo=timezone.utc)
+page = c.memory_tree_page("sdk", limit=1, unverified_since=cutoff, unread_since=cutoff)
+assert [m.id for m in page.memories] == [row.id] and page.next_page_token, page
+last = c.memory_tree_page("sdk", limit=1, page_token=page.next_page_token, unverified_since=cutoff, unread_since=cutoff)
+assert [m.id for m in last.memories] == [copy.id] and not last.next_page_token, last
+assert [m.id for m in c.memory_tree("sdk", limit=1, unverified_since=cutoff, unread_since=cutoff)] == [row.id, copy.id]
+assert not c.memory_tree("sdk", expired_only=True)
+try:
+    c.memory_move("sdk", "note", "sdk.archive", "moved", expect_source_id=copy.id)
+except ConnectError as exc:
+    assert exc.code == "failed_precondition", exc
+else:
+    raise AssertionError("SDK dropped the source guard")
+moved = c.memory_move("sdk", "note", "sdk.archive", "moved", expect_source_id=row.id)
 assert moved.body == "sdkmemoryrevised\ntail", moved
 assert c.memory_delete_ids([copy.id]) == 1
 try:

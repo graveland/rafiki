@@ -5449,6 +5449,11 @@ class MemoryTreeRequest:
     path: str = ""
     depth: int = 0
     omit_body: bool = False
+    limit: int = 0
+    page_token: str = ""
+    expired_only: bool = False
+    unverified_since: Optional[datetime.datetime] = None
+    unread_since: Optional[datetime.datetime] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -5458,6 +5463,16 @@ class MemoryTreeRequest:
             out["depth"] = self.depth
         if self.omit_body != False:
             out["omitBody"] = self.omit_body
+        if self.limit != 0:
+            out["limit"] = self.limit
+        if self.page_token != "":
+            out["pageToken"] = self.page_token
+        if self.expired_only != False:
+            out["expiredOnly"] = self.expired_only
+        if self.unverified_since is not None:
+            out["unverifiedSince"] = _ts_out(self.unverified_since)
+        if self.unread_since is not None:
+            out["unreadSince"] = _ts_out(self.unread_since)
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryTreeRequest":
@@ -5471,16 +5486,34 @@ class MemoryTreeRequest:
         _v = _d.get("omitBody")
         if _v is not None:
             obj.omit_body = _v
+        _v = _d.get("limit")
+        if _v is not None:
+            obj.limit = _int_in(_v)
+        _v = _d.get("pageToken")
+        if _v is not None:
+            obj.page_token = _v
+        _v = _d.get("expiredOnly")
+        if _v is not None:
+            obj.expired_only = _v
+        _v = _d.get("unverifiedSince")
+        if _v is not None:
+            obj.unverified_since = _ts_in(_v, "unverifiedSince")
+        _v = _d.get("unreadSince")
+        if _v is not None:
+            obj.unread_since = _ts_in(_v, "unreadSince")
         return obj
 
 @dataclasses.dataclass
 class MemoryTreeResponse:
     memories: list[MemoryRow] = dataclasses.field(default_factory=list)
+    next_page_token: str = ""
 
     def to_dict(self) -> dict:
         out = {}
         if self.memories:
             out["memories"] = [x.to_dict() for x in self.memories]
+        if self.next_page_token != "":
+            out["nextPageToken"] = self.next_page_token
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryTreeResponse":
@@ -5488,6 +5521,9 @@ class MemoryTreeResponse:
         _v = _d.get("memories")
         if _v is not None:
             obj.memories = [MemoryRow.from_dict(x) for x in _v]
+        _v = _d.get("nextPageToken")
+        if _v is not None:
+            obj.next_page_token = _v
         return obj
 
 @dataclasses.dataclass
@@ -5843,6 +5879,7 @@ class MoveMemoryRequest:
     from_name: str = ""
     to_path: str = ""
     to_name: str = ""
+    expect_source_id: Optional[str] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -5854,6 +5891,8 @@ class MoveMemoryRequest:
             out["toPath"] = self.to_path
         if self.to_name != "":
             out["toName"] = self.to_name
+        if self.expect_source_id is not None:
+            out["expectSourceId"] = self.expect_source_id
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MoveMemoryRequest":
@@ -5870,6 +5909,9 @@ class MoveMemoryRequest:
         _v = _d.get("toName")
         if _v is not None:
             obj.to_name = _v
+        _v = _d.get("expectSourceId")
+        if _v is not None:
+            obj.expect_source_id = _v
         return obj
 
 @dataclasses.dataclass

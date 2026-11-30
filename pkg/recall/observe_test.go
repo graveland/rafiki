@@ -28,7 +28,7 @@ func (f *observingFixture) AppendMemory(context.Context, string, string, string,
 func (f *observingFixture) VerifyMemory(context.Context, string, string, string) (Memory, error) {
 	return f.out, f.err
 }
-func (f *observingFixture) MoveMemory(context.Context, string, string, string, string, string, Writer) (Memory, error) {
+func (f *observingFixture) MoveMemory(context.Context, string, string, string, string, string, Writer, *string) (Memory, error) {
 	return f.out, f.err
 }
 func (f *observingFixture) CopyMemory(context.Context, string, string, string, string, string, Writer) (Memory, error) {
@@ -56,7 +56,7 @@ func TestObservingReportsEveryContentWrite(t *testing.T) {
 	ck.NoError(err)
 	_, err = st.AppendMemory(ctx, "owner", "p", "n", "text", writer)
 	ck.NoError(err)
-	_, err = st.MoveMemory(ctx, "owner", "source", "old", "p", "n", writer)
+	_, err = st.MoveMemory(ctx, "owner", "source", "old", "p", "n", writer, nil)
 	ck.NoError(err)
 	_, err = st.CopyMemory(ctx, "owner", "source", "old", "p", "n", writer)
 	ck.NoError(err)
@@ -97,7 +97,7 @@ func TestObservingSkipsVerifyAndFailures(t *testing.T) {
 	ck.NotNil(result.ActualCount)
 	ck.Eq(int64(2), *result.ActualCount)
 	f.err = errors.New("failed")
-	_, err = st.MoveMemory(ctx, "owner", "p", "n", "q", "n", Writer{})
+	_, err = st.MoveMemory(ctx, "owner", "p", "n", "q", "n", Writer{}, nil)
 	ck.ErrorIs(err, f.err)
 	ck.ErrorIs(st.DeleteMemory(ctx, "owner", "p", "n"), f.err)
 	ck.Eq(0, n)

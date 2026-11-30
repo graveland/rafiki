@@ -54,8 +54,16 @@ rafiki memory delete projects.rafiki auth
 rafiki memory status
 ```
 
-Before removing a subtree, list it with `memory paths` or `memory tree` (agent
-tools: `memory_paths` or `memory_tree`). Count all live entries at and below
+`rafiki memory tree` follows every page before printing. `--page-size` sets
+rows per request (default and maximum 200), not a total cap. `--expired-only`,
+`--unverified-since` and `--unread-since` combine across the requested subtree;
+the `--*-since` options take RFC3339 cutoffs and exclude rows at the cutoff.
+Paging is live, not a snapshot. To move only the displayed row, pass its UUID
+as `rafiki memory mv --expect-source-id UUID`; a replacement at the same key
+is not moved.
+
+Before removing a subtree, use the unfiltered live count from `memory paths`
+or an unfiltered CLI `memory tree` (agent tool: `memory_paths`). Count all live entries at and below
 the requested path. `--expect-count` (tool: `expect_count`) is mandatory,
 including when the expected count is zero. The daemon locks and counts the live
 rows, then tombstones exactly those rows in one transaction. Concurrent inserts
@@ -128,9 +136,9 @@ the tree after an interrupted stream.
 - Puts, content-changing edits and appends, and newly inserted move or copy
   targets set `verified_at` to the write time. Explicit verification updates
   only `verified_at`.
-  Direct reads (including expanding a memory hit) refresh `read_at` only if it
-  is unset or older than an hour. Listing paths or trees and searching do not
-  count as reads.
+  Agent `memory_get`, `memory_read` and `recall_context` refresh `read_at`
+  only if it is unset or older than an hour. Control inspections (including the
+  CLI and cockpit), listings and search do not count as reads.
 - Memory hit lines show the update age, the verification age when available,
   and an expired marker when the expiry has passed. The search store can filter
   memory hits by JSON metadata containment, minimum verification time, or

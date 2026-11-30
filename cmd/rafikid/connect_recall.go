@@ -104,24 +104,24 @@ func (m connectRecall) RecallContext(ctx context.Context, id string, before, aft
 	if b == nil {
 		return "", errRecallUnwired
 	}
-	return b.Context(ctx, id, before, after, maxChars)
+	return b.expandContext(ctx, id, before, after, maxChars, true)
 }
 
-// GetMemory returns one of the CALLER's memories — the owner is resolved from
+// GetMemory inspects one of the caller's memories. The owner is resolved from
 // ctx, never a request field, so an admin's get reaches only their own rows.
 func (m connectRecall) GetMemory(ctx context.Context, path, name string) (recall.Memory, error) {
 	rt, err := m.runtime()
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	return rt.st.GetMemory(ctx, recallIdentity(ctx).UserID, path, name)
+	return rt.st.InspectMemory(ctx, recallIdentity(ctx).UserID, path, name)
 }
 
 // MemoryTree lists the caller's memories under a path.
-func (m connectRecall) MemoryTree(ctx context.Context, path string, opts recall.TreeOpts) ([]recall.Memory, error) {
+func (m connectRecall) MemoryTree(ctx context.Context, path string, opts recall.TreeOpts) (recall.TreePage, error) {
 	rt, err := m.runtime()
 	if err != nil {
-		return nil, err
+		return recall.TreePage{}, err
 	}
 	return rt.st.MemoryTree(ctx, recallIdentity(ctx).UserID, path, opts)
 }
@@ -247,12 +247,12 @@ func (m connectRecall) MemoryPaths(ctx context.Context, prefix string, depth int
 	return rt.st.MemoryPaths(ctx, recallIdentity(ctx).UserID, prefix, depth)
 }
 
-func (m connectRecall) MoveMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
+func (m connectRecall) MoveMemory(ctx context.Context, fromPath, fromName, toPath, toName string, expectSourceID *string) (recall.Memory, error) {
 	rt, err := m.runtime()
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	return rt.st.MoveMemory(ctx, recallIdentity(ctx).UserID, fromPath, fromName, toPath, toName, memoryWriter(ctx))
+	return rt.st.MoveMemory(ctx, recallIdentity(ctx).UserID, fromPath, fromName, toPath, toName, memoryWriter(ctx), expectSourceID)
 }
 
 func (m connectRecall) CopyMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {

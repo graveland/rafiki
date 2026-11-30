@@ -72,12 +72,12 @@ func (f *fakeConnectRecallStore) PutMemory(_ context.Context, ownerUserID string
 	return m, nil
 }
 
-func (f *fakeConnectRecallStore) GetMemory(_ context.Context, _, path, name string) (recall.Memory, error) {
+func (f *fakeConnectRecallStore) InspectMemory(_ context.Context, _, path, name string) (recall.Memory, error) {
 	return recall.Memory{ID: "m-id", Path: path, Name: name, Body: "body"}, nil
 }
 
-func (f *fakeConnectRecallStore) MemoryTree(_ context.Context, _, _ string, _ recall.TreeOpts) ([]recall.Memory, error) {
-	return f.memories, nil
+func (f *fakeConnectRecallStore) MemoryTree(_ context.Context, _, _ string, _ recall.TreeOpts) (recall.TreePage, error) {
+	return recall.TreePage{Rows: f.memories}, nil
 }
 
 func (f *fakeConnectRecallStore) DeleteMemory(_ context.Context, _, path, name string) error {
