@@ -409,7 +409,9 @@ func emitMemoryMutation(cmd *cobra.Command, resp memoryMutationResponse, verb st
 }
 
 func newMemoryPathsCmd() *cobra.Command {
-	var depth int32
+	var depth, limit int32
+	var children bool
+	var token string
 	cmd := &cobra.Command{
 		Use: "paths [prefix]", Short: "List memory paths and live counts", Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -421,7 +423,8 @@ func newMemoryPathsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			req := &rafikiv1.MemoryPathsRequest{Depth: depth}
+			req := &rafikiv1.MemoryPathsRequest{Depth: depth, Children: children, Limit: limit, PageToken: token}
+			paged := children || limit != 0 || token != ""
 			if len(args) != 0 {
 				req.Prefix = args[0]
 			}
@@ -431,6 +434,9 @@ func newMemoryPathsCmd() *cobra.Command {
 			}
 			w := cmd.OutOrStdout()
 			if mode == outputJSON || mode == outputJSONL {
+				if paged {
+					return emitProto(w, resp.Msg, mode)
+				}
 				return emitProtoRows(w, resp.Msg.GetPaths(), mode)
 			}
 			tb := table.New(w, table.Options{Color: color})
@@ -438,10 +444,20 @@ func newMemoryPathsCmd() *cobra.Command {
 			for _, p := range resp.Msg.GetPaths() {
 				tb.Row(p.GetPath(), strconv.Itoa(int(p.GetMemories())), strconv.Itoa(int(p.GetTasks())), formatSavedAt(p.GetUpdatedAt()))
 			}
-			return tb.Render()
+			if err := tb.Render(); err != nil {
+				return err
+			}
+			if next := resp.Msg.GetNextPageToken(); next != "" {
+				_, err := fmt.Fprintf(w, "%d more; repeat with --page-token %s\n", resp.Msg.GetRemainingCount(), next)
+				return err
+			}
+			return nil
 		},
 	}
 	cmd.Flags().Int32Var(&depth, "depth", 0, "levels below the prefix (0 = unlimited)")
+	cmd.Flags().BoolVar(&children, "children", false, "show immediate child paths with whole-subtree counts")
+	cmd.Flags().Int32Var(&limit, "page-size", 0, "return one page of up to this many paths (default 200 in children mode)")
+	cmd.Flags().StringVar(&token, "page-token", "", "return the next page for the same query")
 	return cmd
 }
 

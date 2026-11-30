@@ -187,7 +187,8 @@ const memoryKey = `owner_user_id = $1::uuid AND path = $2::ltree AND name = $3 A
 const memoryColumns = memoryColumnsBeforeBody + `body` + memoryColumnsAfterBody
 
 const memoryColumnsBeforeBody = `id::text, owner_user_id::text, path::text, name, `
-const memoryColumnsAfterBody = `, meta, created_at, updated_at, version, verified_at, valid_until, read_at,
+const memoryColumnsAfterBody = `, meta` + memoryColumnsAfterMeta
+const memoryColumnsAfterMeta = `, created_at, updated_at, version, verified_at, valid_until, read_at,
  coalesce(updated_by_child_id, ''), coalesce(updated_by_conversation_id::text, ''), octet_length(body)`
 
 const memoryInsert = `INSERT INTO conversations.memory AS m

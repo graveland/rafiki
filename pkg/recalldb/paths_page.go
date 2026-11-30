@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package recalldb
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"go.graveland.dev/rafiki/pkg/recall"
+)
+
+const treePageTimeout = 5 * time.Second
+
+func withTreePageSnapshot(ctx context.Context, pool *pgxpool.Pool, read func(pgx.Tx) error) error {
+	return pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', $1, true), set_config('work_mem', '4MB', true)`, treePageTimeout.String()); err != nil {
+			return err
+		}
+		return read(tx)
+	})
+}
+
+// MemoryPathsPage returns an index page, optionally followed by direct memory
+// previews in the same snapshot and within the same row and byte budgets.
+func (s *Store) MemoryPathsPage(ctx context.Context, owner, prefix string, o recall.PathsOpts) (recall.PathsPage, error) {
+	if o.Limit < 0 || o.Limit > recall.TreePageLimit {
+		return recall.PathsPage{}, fmt.Errorf("%w: limit must be between 0 and %d", recall.ErrTreePage, recall.TreePageLimit)
+	}
+	if o.Children && o.Depth != 0 || o.IncludeMemories && !o.Children {
+		return recall.PathsPage{}, fmt.Errorf("%w: children requires zero depth; include_memories requires children", recall.ErrTreePage)
+	}
+	b, err := treeSubtree(owner, prefix, o.Depth)
+	if err != nil {
+		return recall.PathsPage{}, err
+	}
+	limit, token := o.Limit, o.PageToken
+	if limit == 0 {
+		limit = recall.TreePageLimit
+	}
+	o.Limit, o.PageToken = 0, ""
+	query, err := json.Marshal(struct {
+		Owner, Prefix string
+		Options       recall.PathsOpts
+	}{owner, prefix, o})
+	if err != nil {
+		return recall.PathsPage{}, err
+	}
+	scope := sha256.Sum256(query)
+	var cursor pathsCursor
+	if token != "" {
+		cursor, err = decodePathsCursor(token, scope, o.IncludeMemories)
+		if err != nil {
+			return recall.PathsPage{}, err
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, treePageTimeout)
+	defer cancel()
+	var page recall.PathsPage
+	err = withTreePageSnapshot(ctx, s.pool, func(tx pgx.Tx) error {
+		var last pathsCursor
+		budget := treePageBytes - 512
+		if !cursor.direct {
+			last, err = readPathGroups(ctx, tx, owner, prefix, o.Children, b, cursor.id, limit, &budget, &page)
+			if err != nil {
+				return err
+			}
+		}
+		if o.IncludeMemories {
+			// Do not enter the memory section while path groups remain. Count
+			// its rows anyway so the label counts both sections accurately.
+			slots := limit - len(page.Paths)
+			if page.RemainingCount > 0 {
+				slots = 0
+			}
+			directLast, err := readDirectPreviews(ctx, tx, owner, prefix, cursor.id, cursor.direct, slots, &budget, &page)
+			if err != nil {
+				return err
+			}
+			if directLast != uuid.Nil {
+				last = pathsCursor{direct: true, id: directLast}
+			}
+		}
+		if page.RemainingCount > 0 {
+			page.NextPageToken = encodePathsCursor(last, scope)
+		}
+		return nil
+	})
+	if err != nil {
+		return recall.PathsPage{}, err
+	}
+	return page, nil
+}
+
+func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, children bool, b *sqlb, anchor uuid.UUID, limit int, budget *int, page *recall.PathsPage) (pathsCursor, error) {
+	key := "memory.path"
+	if children {
+		level := `nlevel(` + b.arg(prefix) + `::ltree)`
+		b.WriteString(` AND nlevel(path) > ` + level)
+		key = `CASE WHEN nlevel(path) > ` + level + ` THEN subpath(path, 0, ` + level + ` + 1) END`
+	}
+	where := b.String()
+	if anchor != uuid.Nil {
+		// An immutable tombstone can still stand for its original path group.
+		var orderKey string
+		keySQL := "path"
+		if children {
+			keySQL = `subpath(path, 0, nlevel($3::ltree) + 1)`
+		}
+		args := []any{owner, anchor}
+		if children {
+			args = append(args, prefix)
+		}
+		if err := tx.QueryRow(ctx, `SELECT `+keySQL+`::text FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid`, args...).Scan(&orderKey); err != nil {
+			return pathsCursor{}, pathsAnchorError(err)
+		}
+		where += ` AND ` + key + ` > ` + b.arg(orderKey) + `::ltree`
+	}
+	// Count after the keyset predicate and before LIMIT. Only bounded index
+	// rows reach Go; no body or metadata participates in grouping.
+	rows, err := tx.Query(ctx, `SELECT (`+key+`)::text, count(*), max(updated_at), min(id::text)::uuid, count(*) OVER ()
+		FROM conversations.memory WHERE `+where+` GROUP BY `+key+` ORDER BY `+key+` LIMIT `+b.arg(limit), b.args...)
+	if err != nil {
+		return pathsCursor{}, err
+	}
+	defer rows.Close()
+	var last pathsCursor
+	for rows.Next() {
+		var p recall.PathCount
+		var id uuid.UUID
+		var count int64
+		if err := rows.Scan(&p.Path, &p.Memories, &p.UpdatedAt, &id, &count); err != nil {
+			return pathsCursor{}, err
+		}
+		page.RemainingCount = count - int64(len(page.Paths))
+		size := 128 + 6*len(p.Path)
+		if size > *budget {
+			if len(page.Paths) == 0 {
+				return pathsCursor{}, fmt.Errorf("%w: path row exceeds the page byte budget", recall.ErrTreePage)
+			}
+			break
+		}
+		*budget -= size
+		page.Paths = append(page.Paths, p)
+		page.RemainingCount--
+		last.id = id
+	}
+	return last, rows.Err()
+}
+
+func readDirectPreviews(ctx context.Context, tx pgx.Tx, owner, prefix string, anchor uuid.UUID, direct bool, slots int, budget *int, page *recall.PathsPage) (uuid.UUID, error) {
+	b := memorySubtree(owner, "", 0)
+	b.WriteString(` AND path = ` + b.arg(prefix) + `::ltree`)
+	if direct {
+		var name string
+		if err := tx.QueryRow(ctx, `SELECT name FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid AND path = $3::ltree`, owner, anchor, prefix).Scan(&name); err != nil {
+			return uuid.Nil, pathsAnchorError(err)
+		}
+		b.WriteString(` AND name > ` + b.arg(name))
+	}
+	var total int64
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE `+b.String(), b.args...).Scan(&total); err != nil {
+		return uuid.Nil, err
+	}
+	page.RemainingCount += total
+	if total == 0 || slots == 0 {
+		return uuid.Nil, nil
+	}
+	// Only project bounded metadata; GetMemory returns the full row.
+	columns := memoryPreviewColumnsBounded
+	rows, err := tx.Query(ctx, `SELECT `+columns+` FROM conversations.memory WHERE `+b.String()+` ORDER BY memory.name LIMIT `+b.arg(slots), b.args...)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	defer rows.Close()
+	var last uuid.UUID
+	for rows.Next() {
+		m, err := scanMemory(rows)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		m.Truncated = m.Meta == nil
+		size := treeRowBytes(m)
+		if size > *budget {
+			if len(page.Paths)+len(page.Memories) == 0 {
+				return uuid.Nil, fmt.Errorf("%w: memory preview exceeds the page byte budget", recall.ErrTreePage)
+			}
+			break
+		}
+		*budget -= size
+		page.Memories = append(page.Memories, m)
+		page.RemainingCount--
+		last = uuid.MustParse(m.ID) // Selected from a UUID column.
+	}
+	return last, rows.Err()
+}
+
+var errPathsCursor = fmt.Errorf("%w: invalid page_token for this query", recall.ErrTreePage)
+
+func pathsAnchorError(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errPathsCursor
+	}
+	return err
+}
+
+// The cursor stores only the phase, a representative immutable row ID and a
+// MAC. It allocates no server-side pagination state and is local to this daemon.
+type pathsCursor struct {
+	direct bool
+	id     uuid.UUID
+}
+
+var pathsCursorKey = rand.Text()
+
+const pathsCursorBytes = 1 + 16 + sha256.Size
+
+func pathsCursorMAC(scope [sha256.Size]byte, data []byte) []byte {
+	mac := hmac.New(sha256.New, []byte(pathsCursorKey))
+	mac.Write(scope[:])
+	mac.Write(data)
+	return mac.Sum(nil)
+}
+
+func encodePathsCursor(cursor pathsCursor, scope [sha256.Size]byte) string {
+	var data [pathsCursorBytes]byte
+	if cursor.direct {
+		data[0] = 1
+	}
+	copy(data[1:17], cursor.id[:])
+	copy(data[17:], pathsCursorMAC(scope, data[:17]))
+	return base64.RawURLEncoding.EncodeToString(data[:])
+}
+
+func decodePathsCursor(token string, scope [sha256.Size]byte, includeMemories bool) (pathsCursor, error) {
+	if len(token) != base64.RawURLEncoding.EncodedLen(pathsCursorBytes) {
+		return pathsCursor{}, errPathsCursor
+	}
+	data, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	if err != nil || len(data) != pathsCursorBytes || data[0] > 1 || data[0] == 1 && !includeMemories || !hmac.Equal(data[17:], pathsCursorMAC(scope, data[:17])) {
+		return pathsCursor{}, errPathsCursor
+	}
+	return pathsCursor{direct: data[0] == 1, id: uuid.UUID(data[1:17])}, nil
+}

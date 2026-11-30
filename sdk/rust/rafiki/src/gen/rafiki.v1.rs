@@ -3067,6 +3067,9 @@ pub struct MemoryTreeResponse {
     /// Empty when no more rows match.
     #[prost(string, tag = "2")]
     pub next_page_token: ::prost::alloc::string::String,
+    /// Rows after this page in its snapshot (paged requests only).
+    #[prost(int64, tag = "3")]
+    pub remaining_count: i64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WatchTreeRequest {
@@ -3169,13 +3172,34 @@ pub struct VerifyMemoryResponse {
 pub struct MemoryPathsRequest {
     #[prost(string, tag = "1")]
     pub prefix: ::prost::alloc::string::String,
+    /// Legacy depth (0 = unlimited). Must be 0 in children mode.
     #[prost(int32, tag = "2")]
     pub depth: i32,
+    /// Distinct immediate paths with whole-subtree counts.
+    #[prost(bool, tag = "3")]
+    pub children: bool,
+    /// 1 through 200 opts into paging; default 200 with children or a token.
+    #[prost(int32, tag = "4")]
+    pub limit: i32,
+    /// Opaque continuation for the same query.
+    #[prost(string, tag = "5")]
+    pub page_token: ::prost::alloc::string::String,
+    /// Children mode only: also return previews directly at prefix.
+    #[prost(bool, tag = "6")]
+    pub include_memories: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryPathsResponse {
     #[prost(message, repeated, tag = "1")]
     pub paths: ::prost::alloc::vec::Vec<MemoryPath>,
+    /// Direct previews; paths precede these in the combined page.
+    #[prost(message, repeated, tag = "2")]
+    pub memories: ::prost::alloc::vec::Vec<MemoryRow>,
+    #[prost(string, tag = "3")]
+    pub next_page_token: ::prost::alloc::string::String,
+    /// Exact remaining visible rows in this page's snapshot.
+    #[prost(int64, tag = "4")]
+    pub remaining_count: i64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MoveMemoryRequest {

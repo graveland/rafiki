@@ -42,6 +42,26 @@ impl Client {
         self.unary("ListConversations", req).await
     }
 
+    /// Read one path-index page without following its continuation. Set
+    /// `children` for subtree aggregates and `include_memories` for direct
+    /// previews in the same page. Otherwise set a positive `limit` to opt
+    /// in to paging the original stored-path index.
+    pub async fn memory_paths_page(
+        &self,
+        req: &pb::MemoryPathsRequest,
+    ) -> Result<pb::MemoryPathsResponse, Error> {
+        self.unary("MemoryPaths", req).await
+    }
+
+    /// Read one memory listing. Set a positive `limit` for a bounded page
+    /// with its exact remaining count, without following its continuation.
+    pub async fn memory_tree_page(
+        &self,
+        req: &pb::MemoryTreeRequest,
+    ) -> Result<pb::MemoryTreeResponse, Error> {
+        self.unary("MemoryTree", req).await
+    }
+
     /// One open of the daemon's event feed. A quiet stream ends with
     /// [`Error::is_idle`] and nothing re-opens it; [`Client::follow_events`]
     /// is the feed that resumes itself.

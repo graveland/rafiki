@@ -240,12 +240,17 @@ func (m connectRecall) VerifyMemory(ctx context.Context, path, name string) (rec
 	return rt.st.VerifyMemory(ctx, recallIdentity(ctx).UserID, path, name)
 }
 
-func (m connectRecall) MemoryPaths(ctx context.Context, prefix string, depth int) ([]recall.PathCount, error) {
+func (m connectRecall) MemoryPaths(ctx context.Context, prefix string, opts recall.PathsOpts) (recall.PathsPage, error) {
 	rt, err := m.runtime()
 	if err != nil {
-		return nil, err
+		return recall.PathsPage{}, err
 	}
-	return rt.st.MemoryPaths(ctx, recallIdentity(ctx).UserID, prefix, depth)
+	owner := recallIdentity(ctx).UserID
+	if opts.Paged() {
+		return rt.st.MemoryPathsPage(ctx, owner, prefix, opts)
+	}
+	paths, err := rt.st.MemoryPaths(ctx, owner, prefix, opts.Depth)
+	return recall.PathsPage{Paths: paths}, err
 }
 
 func (m connectRecall) MoveMemory(ctx context.Context, fromPath, fromName, toPath, toName string, expectSourceID *string) (recall.Memory, error) {

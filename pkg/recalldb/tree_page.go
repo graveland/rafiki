@@ -22,9 +22,12 @@ import (
 )
 
 const (
-	memoryPreviewColumns = memoryColumnsBeforeBody + `left(split_part(body, chr(10), 1), 120)` + memoryColumnsAfterBody
-	memoryTreeOrder      = ` ORDER BY memory.path, memory.name`
-	treePageBytes        = 16 << 20
+	memoryPreviewColumns        = memoryColumnsBeforeBody + `left(split_part(body, chr(10), 1), 120)` + memoryColumnsAfterBody
+	memoryPreviewColumnsBounded = memoryColumnsBeforeBody + `left(split_part(body, chr(10), 1), 120)` +
+		memoryMetaBound + memoryColumnsAfterMeta
+	memoryMetaBound = `, CASE WHEN octet_length(meta::text) <= 8192 THEN meta END`
+	memoryTreeOrder = ` ORDER BY memory.path, memory.name`
+	treePageBytes   = 16 << 20
 )
 
 // MemoryTree returns a bounded keyset page over the owner's live subtree.
@@ -52,8 +55,20 @@ func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.Tre
 	}
 	scope := sha256.Sum256(key)
 	asOf := time.Now().UTC().Truncate(time.Microsecond)
+	ctx, cancel := context.WithTimeout(ctx, treePageTimeout)
+	defer cancel()
+	var page recall.TreePage
+	err = withTreePageSnapshot(ctx, s.pool, func(tx pgx.Tx) error {
+		var err error
+		page, err = readTreePage(ctx, tx, owner, o, token, limit, scope, asOf, b)
+		return err
+	})
+	return page, err
+}
+
+func readTreePage(ctx context.Context, tx pgx.Tx, owner string, o recall.TreeOpts, token string, limit int, scope [sha256.Size]byte, asOf time.Time, b *sqlb) (recall.TreePage, error) {
 	if token != "" {
-		cursor, err := s.treeCursor(ctx, owner, token, scope, b)
+		cursor, err := treeCursor(ctx, tx, owner, token, scope, b)
 		if err != nil {
 			return recall.TreePage{}, err
 		}
@@ -72,7 +87,8 @@ func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.Tre
 	if o.OmitBody {
 		columns = memoryPreviewColumns
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+columns+` FROM conversations.memory WHERE `+b.String()+memoryTreeOrder+` LIMIT `+b.arg(limit+1), b.args...)
+	where, countArgs := b.String(), b.args
+	rows, err := tx.Query(ctx, `SELECT `+columns+` FROM conversations.memory WHERE `+where+memoryTreeOrder+` LIMIT `+b.arg(limit+1), b.args...)
 	if err != nil {
 		return recall.TreePage{}, err
 	}
@@ -103,6 +119,9 @@ func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.Tre
 			size = treeRowBytes(m)
 		}
 		if size > remaining {
+			if len(page.Rows) == 0 {
+				return recall.TreePage{}, fmt.Errorf("%w: memory row exceeds the page byte budget", recall.ErrTreePage)
+			}
 			page.NextPageToken = encodeTreeCursor(scope, asOf, page.Rows[len(page.Rows)-1].ID)
 			break
 		}
@@ -111,6 +130,17 @@ func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.Tre
 	}
 	if err := rows.Err(); err != nil {
 		return recall.TreePage{}, err
+	}
+	if page.NextPageToken != "" {
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return recall.TreePage{}, err
+		}
+		var count int64
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE `+where, countArgs...).Scan(&count); err != nil {
+			return recall.TreePage{}, err
+		}
+		page.RemainingCount = count - int64(len(page.Rows))
 	}
 	return page, nil
 }
@@ -182,7 +212,7 @@ func encodeTreeCursor(scope [sha256.Size]byte, asOf time.Time, id string) string
 	return base64.RawURLEncoding.EncodeToString(data[:])
 }
 
-func (s *Store) treeCursor(ctx context.Context, owner, token string, scope [sha256.Size]byte, b *sqlb) (time.Time, error) {
+func treeCursor(ctx context.Context, tx pgx.Tx, owner, token string, scope [sha256.Size]byte, b *sqlb) (time.Time, error) {
 	badToken := fmt.Errorf("%w: invalid page_token for this query", recall.ErrTreePage)
 	if len(token) != base64.RawURLEncoding.EncodedLen(treeCursorBytes) {
 		return time.Time{}, badToken
@@ -204,7 +234,7 @@ func (s *Store) treeCursor(ctx context.Context, owner, token string, scope [sha2
 	// A move inserts a new ID, and deletes leave a tombstone. The owner-scoped
 	// anchor still provides its original ordering key after either mutation.
 	var path, name string
-	err = s.pool.QueryRow(ctx, `SELECT path::text, name FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid`, owner, uuid.UUID(data[41:treeCursorPayload]).String()).Scan(&path, &name)
+	err = tx.QueryRow(ctx, `SELECT path::text, name FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid`, owner, uuid.UUID(data[41:treeCursorPayload]).String()).Scan(&path, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return time.Time{}, badToken
 	}

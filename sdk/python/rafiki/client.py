@@ -912,6 +912,7 @@ class Client:
         Reuse the query with ``next_page_token`` until it is empty. The limit
         is 200 by default and at most 200, and large rows can shorten pages.
         Each page sees current rows, not a snapshot of the first page.
+        ``remaining_count`` is exact in that page's snapshot.
         """
         req = _gen.control_pb.MemoryTreeRequest(
             path=path, depth=depth, omit_body=omit_body, limit=200 if limit == 0 else limit,
@@ -985,9 +986,27 @@ class Client:
         return self._call("VerifyMemory", req, _gen.control_pb.VerifyMemoryResponse).memory
 
     def memory_paths(self, prefix: str = "", *, depth: int = 0) -> "list[_gen.control_pb.MemoryPath]":
-        """List paths and their live counts below a prefix."""
+        """List all stored paths and unfiltered live counts under ``prefix``."""
         req = _gen.control_pb.MemoryPathsRequest(prefix=prefix, depth=depth)
         return self._call("MemoryPaths", req, _gen.control_pb.MemoryPathsResponse).paths
+
+    def memory_paths_page(
+        self, prefix: str = "", *, depth: int = 0, children: bool = False,
+        include_memories: bool = False, limit: int = 200, page_token: str = "",
+    ) -> _gen.control_pb.MemoryPathsResponse:
+        """Fetch one page, never automatically following the token.
+
+        ``children=True`` groups immediate child paths and counts all live
+        memories below each. With ``include_memories=True``, direct memory
+        previews follow the paths in the same page. Pass ``next_page_token``
+        to fetch another page. ``remaining_count`` counts rows, not memories
+        below those rows, and is exact for the page's live snapshot.
+        """
+        req = _gen.control_pb.MemoryPathsRequest(
+            prefix=prefix, depth=depth, children=children, include_memories=include_memories,
+            limit=200 if limit == 0 else limit, page_token=page_token,
+        )
+        return self._call("MemoryPaths", req, _gen.control_pb.MemoryPathsResponse)
 
     def memory_move(
         self, from_path: str, from_name: str, to_path: str, to_name: str,

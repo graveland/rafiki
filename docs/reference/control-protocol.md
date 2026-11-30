@@ -918,7 +918,7 @@ call at all — and is described under "Owner isolation between users" below.
 | `EditMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Atomically replace one non-empty, unique exact substring at an existing key (`CodeNotFound` if absent). Empty match, missing match, ambiguous match, no-op and oversized results answer `CodeInvalidArgument`. |
 | `AppendMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Append text, separating it with a newline when the existing body does not end in one, or create the entry if absent. Child destination validation applies only on creation. |
 | `VerifyMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Refresh `verified_at` without changing version, update time or writer (`CodeNotFound` if absent). |
-| `MemoryPaths` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | List paths with live memory counts, last update times and a reserved `tasks` count (currently always 0) under `prefix` (empty = all), to `depth` (0 = unlimited). |
+| `MemoryPaths` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | List stored paths under `prefix` (empty = owner root), to `depth` (0 = unlimited). Opt in to paging or immediate child aggregates, optionally mixed with direct previews. See [Memory path pages](#memory-path-pages). |
 | `MoveMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Atomically copy the source to an unused destination and tombstone it. Optional `expect_source_id` is a UUID checked against the locked live source; a different or missing source returns `CodeFailedPrecondition` without moving anything. A malformed or empty supplied ID and invalid destinations return `CodeInvalidArgument`. Without the guard, a missing source returns `CodeNotFound`. An occupied destination returns `CodeAlreadyExists`. |
 | `CopyMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Copy the source to an unused destination, leaving the source intact. A missing source is `CodeNotFound`, an invalid destination is `CodeInvalidArgument`, and an occupied destination is `CodeAlreadyExists`. |
 | `DeleteMemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Requires a non-empty valid `path` and explicit nonnegative `expect_count` (zero allowed); otherwise `CodeInvalidArgument`. In one transaction, select and lock the caller's live (not tombstoned) rows at or below the path. On a count match, tombstone exactly those rows by ID and return `deleted`. Concurrent inserts outside the selection are not counted or removed. On mismatch, `deleted` is zero and `actual_count` is present, even when zero; this is a normal RPC response. Successful zero deletion has no `actual_count`. The mismatch count is `int64` to represent live counts above the `int32` confirmation range. Overlapping operations by the same owner can deadlock; PostgreSQL rolls back one whole transaction and the caller receives an error. The count is not a revision token: it cannot detect a same-count change committed before the operation. |
@@ -990,7 +990,9 @@ the original unpaged listing for clients that cannot continue a page. The CLI
 and Python SDK send an explicit size (default 200). An empty `path` selects the
 owner root in paged mode. Positive `depth` includes the requested path and
 that many levels below it. Paged results sort by ltree path, then name. The
-next page starts strictly after the last emitted `(path, name)` key.
+next page starts strictly after the last emitted `(path, name)` key. On a
+paged response `remaining_count` counts matching rows after the emitted page
+in the same read snapshot, including any deferred by the byte budget.
 
 A conservative 16 MiB wire budget can shorten a page. A row too large to fit
 alone stays in the walk with `truncated: true`, the full `size` in bytes, a
@@ -1013,12 +1015,50 @@ or moves to a key at or before the cursor are not revisited. A tombstoned
 cursor row still anchors the next page. Refresh from the beginning to see a
 changed tree.
 
-`MemoryPaths` still reports unfiltered live counts, including for a subtree
-confirmation. `MemoryTree` page lengths and filtered totals are not a safe
-`DeleteMemoryTree.expect_count`. The agent `memory_tree` outline takes its
-omitted count from the same SQL snapshot as its previews, not from a Control
-page.
+For a subtree deletion confirmation, sum the unfiltered live counts from
+legacy `MemoryPaths` with no depth limit. `MemoryTree` page lengths and
+filtered totals are not a safe `DeleteMemoryTree.expect_count`. The agent
+`memory_tree` outline takes its omitted count from the same SQL snapshot as
+its previews, not from a Control page.
 
+### Memory path pages
+
+`MemoryPathsRequest` with only `prefix` and `depth` retains the complete
+stored-path index. Each row counts only the live memories stored at that path.
+A positive `limit` opts into paging the stored-path index. Set `children`
+with `depth=0` instead to group live memories by immediate child of `prefix`.
+For example, `prefix=work` returns `work.infra` if the only matching memory
+is at `work.infra.postgres`. Each child reports its full dot path, its whole
+subtree's live memory count and latest `updated_at`, and `tasks=0`.
+The empty prefix lists the owner's top-level groups.
+
+For a node expansion or root open, send **one** `MemoryPaths` request with
+`children=true`, `include_memories=true`, `limit=200`, and no `page_token`.
+Paths sort first in ltree order. Direct memories at the selected prefix
+follow in name order, with first-line `body` previews of up to 120 characters
+and `size` reporting full body bytes. Oversized metadata (more than 8 KiB in
+its stored JSON text form) is omitted with `truncated` and a hint to use
+`GetMemory`. Combine `paths` and `memories` in that order, without additional
+reads. The combined page is at most `limit` rows and is subject to the 16 MiB
+wire budget. Children or a non-empty token defaults a zero limit to 200; limits
+outside 0 through 200, `include_memories` without `children`, and nonzero
+`depth` in children mode are invalid.
+
+A non-empty `next_page_token` means display `remaining_count` more rows.
+A user-initiated load-more sends **one** request with the same query and the
+token, then appends the response. `remaining_count` is an `int64` (a string
+in protobuf JSON), counts visible rows rather than the memories represented by
+path aggregates, and is exact for the current page's read snapshot. Never
+auto-drain. Pages after the first see current data; changes before the cursor
+are not revisited. Tokens are opaque, owner- and query-bound (prefix, depth,
+mode and whether previews are included), independent of page size, and valid
+on the issuing daemon process. On token refusal after restart or failover,
+refresh the node from the beginning. No snapshot is kept between requests.
+
+The path index is not filtered by staleness. Use paged `MemoryTree` for a
+filtered listing of the entire selected subtree. For destructive preflight,
+use the legacy, unfiltered, unpaged `MemoryPaths` counts, not child counts,
+preview row counts, or `remaining_count`.
 
 `TreeChange` carries `kind` (`memory`), `path`, `name`, `op`,
 `writer_child_id` (empty for a user), `first_line` (at most 120 runes, empty

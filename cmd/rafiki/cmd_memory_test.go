@@ -87,6 +87,18 @@ func TestMemoryCLIFlags(t *testing.T) {
 			ck.StrContains(row.GetTruncationHint(), "GetMemory")
 		}
 	}
+	out, err = run("paths", "project", "--children", "--page-size=1", "--page-token=visible", "-J")
+	ck.NoError(err)
+	paths := (<-stub.requests).(*pb.MemoryPathsRequest)
+	ck.True(paths.GetChildren())
+	ck.Eq("project", paths.GetPrefix())
+	ck.Eq(int32(1), paths.GetLimit())
+	ck.Eq("visible", paths.GetPageToken())
+	ck.Len(stub.requests, 0, "does not auto-drain")
+	var pathPage pb.MemoryPathsResponse
+	ck.NoError(protojson.Unmarshal([]byte(out), &pathPage))
+	ck.Eq("next", pathPage.GetNextPageToken())
+	ck.Eq(int64(42), pathPage.GetRemainingCount())
 	_, err = run("edit", "child.legacy", "note", "--old", "delete this", "--new=", "-j")
 	ck.NoError(err)
 	edit := (<-stub.requests).(*pb.EditMemoryRequest)
@@ -208,5 +220,10 @@ func (s *memoryCLIStub) VerifyMemory(_ context.Context, req *connect.Request[pb.
 
 func (s *memoryCLIStub) MemoryPaths(_ context.Context, req *connect.Request[pb.MemoryPathsRequest]) (*connect.Response[pb.MemoryPathsResponse], error) {
 	s.requests <- req.Msg
-	return connect.NewResponse(&pb.MemoryPathsResponse{}), nil
+	page := &pb.MemoryPathsResponse{}
+	if req.Msg.GetChildren() && req.Msg.GetPageToken() == "visible" {
+		page.NextPageToken = "next"
+		page.RemainingCount = 42
+	}
+	return connect.NewResponse(page), nil
 }

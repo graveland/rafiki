@@ -65,6 +65,7 @@ func TestMemoryRPCPagedInspectionAndAdmission(t *testing.T) {
 	ck.Eq(first.GetId(), page.GetMemories()[0].GetId())
 	ck.Eq("first", page.GetMemories()[0].GetBody())
 	ck.NotEq("", page.GetNextPageToken())
+	ck.Eq(int64(1), page.GetRemainingCount())
 	req.PageToken = page.GetNextPageToken()
 	_, err = call(foreign, req)
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "other owner cannot continue this page")
@@ -73,6 +74,7 @@ func TestMemoryRPCPagedInspectionAndAdmission(t *testing.T) {
 	ck.Len(page.GetMemories(), 1)
 	ck.Eq(second.GetId(), page.GetMemories()[0].GetId())
 	ck.Eq("", page.GetNextPageToken())
+	ck.Eq(int64(0), page.GetRemainingCount())
 	ck.Nil(page.GetMemories()[0].GetReadAt())
 	for _, bad := range []*pb.MemoryTreeRequest{
 		{Path: "paged", PageToken: "bad"}, {Path: "paged", Limit: 201},
@@ -288,4 +290,100 @@ func TestMemoryMCPOutlineSQLCountOwnerAndDepth(t *testing.T) {
 	ck.StrContains(text, "outline/anchor")
 	ck.StrContains(text, "outline.child/0001 (397 bytes, v1): "+strings.Repeat("界", 120)+"\n")
 	ck.True(strings.HasSuffix(text, fmt.Sprintf("(%d more memories under outline; call memory_tree on a narrower path or use memory_paths)", 2101-kept)))
+}
+
+func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
+	ck := assert.NewAborting(t)
+	d, dumps := bootMCPChildDaemon(t)
+	owner, foreign := d.createMCPUser(t), d.createMCPUser(t)
+	child := mcpSpawnClaudeChild(t, mcpConnect(t, d.proxyURL, owner), "memory-paged-children")
+	env := waitClaudeDump(t, d, dumps, child)
+	client := d.connectClient()
+	ctx := t.Context()
+	put := func(token, path, name string) *pb.MemoryRow {
+		res, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{
+			Path: path, Name: name, Body: "preview\nfull",
+		})))
+		ck.NoError(err)
+		return res.Msg.GetMemory()
+	}
+	put(owner, "p.a.deep", "first")
+	deep := put(owner, "p.a.deep.deeper", "second")
+	put(owner, "p.b.only", "third")
+	direct := put(owner, "p", "a")
+	last := put(owner, "p", "b")
+	put(foreign, "p.a.foreign", "private")
+	put(foreign, "foreign.only", "private root")
+	call := func(token string, req *pb.MemoryPathsRequest) (*pb.MemoryPathsResponse, error) {
+		resp, err := client.MemoryPaths(ctx, authorize(token, connect.NewRequest(req)))
+		if err != nil {
+			return nil, err
+		}
+		return resp.Msg, nil
+	}
+	childToken, bootToken := env.envValue("RAFIKI_MCP_TOKEN"), env.envValue("ANTHROPIC_AUTH_TOKEN")
+	ck.NotEq("", childToken)
+	ck.NotEq("", bootToken)
+	req := &pb.MemoryPathsRequest{Children: true, IncludeMemories: true, Limit: 1}
+	_, err := call(bootToken, req)
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+	_, err = client.MemoryPaths(ctx, connect.NewRequest(req))
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	root, err := call(childToken, req)
+	ck.NoError(err)
+	ck.Len(root.GetPaths(), 1)
+	ck.Eq("p", root.GetPaths()[0].GetPath())
+	ck.Eq(int32(5), root.GetPaths()[0].GetMemories())
+	ck.Eq(int64(0), root.GetRemainingCount())
+	ck.Eq("", root.GetNextPageToken())
+
+	req.Prefix = "p"
+	first, err := call(childToken, req)
+	ck.NoError(err)
+	ck.Len(first.GetPaths(), 1)
+	ck.Empty(first.GetMemories())
+	branch := first.GetPaths()[0]
+	ck.Eq("p.a", branch.GetPath())
+	ck.Eq(int32(2), branch.GetMemories())
+	ck.Eq(int32(0), branch.GetTasks())
+	ck.Eq(deep.GetUpdatedAt().AsTime(), branch.GetUpdatedAt().AsTime())
+	ck.Eq(int64(3), first.GetRemainingCount())
+	ck.NotEq("", first.GetNextPageToken())
+	req.PageToken = first.GetNextPageToken()
+	_, err = call(foreign, req)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	req.Limit = 2
+	second, err := call(owner, req)
+	ck.NoError(err)
+	ck.Len(second.GetPaths(), 1)
+	ck.Eq("p.b", second.GetPaths()[0].GetPath())
+	ck.Len(second.GetMemories(), 1)
+	ck.Eq(direct.GetId(), second.GetMemories()[0].GetId())
+	ck.Eq("preview", second.GetMemories()[0].GetBody())
+	ck.Eq(int64(1), second.GetRemainingCount())
+	ck.NotEq("", second.GetNextPageToken())
+	req.PageToken = second.GetNextPageToken()
+	end, err := call(owner, req)
+	ck.NoError(err)
+	ck.Empty(end.GetPaths())
+	ck.Len(end.GetMemories(), 1)
+	ck.Eq(last.GetId(), end.GetMemories()[0].GetId())
+	ck.Eq(int64(0), end.GetRemainingCount())
+	ck.Eq("", end.GetNextPageToken())
+
+	legacy, err := call(owner, &pb.MemoryPathsRequest{Prefix: "p"})
+	ck.NoError(err)
+	ck.Len(legacy.GetPaths(), 4)
+	ck.Eq("p", legacy.GetPaths()[0].GetPath())
+	ck.Eq(int32(2), legacy.GetPaths()[0].GetMemories())
+	ck.Eq(int64(0), legacy.GetRemainingCount())
+	ck.Eq("", legacy.GetNextPageToken())
+	ck.Empty(legacy.GetMemories())
+	mismatch, err := client.DeleteMemoryTree(ctx, authorize(owner, connect.NewRequest(&pb.DeleteMemoryTreeRequest{
+		Path: "p", ExpectCount: new(int32(len(first.GetPaths()))),
+	})))
+	ck.NoError(err)
+	ck.NotNil(mismatch.Msg.ActualCount)
+	ck.Eq(int64(5), mismatch.Msg.GetActualCount())
+	ck.Eq(int32(0), mismatch.Msg.GetDeleted())
 }

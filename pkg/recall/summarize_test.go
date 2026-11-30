@@ -187,6 +187,10 @@ func (f *summarizerFakeStore) VerifyMemory(context.Context, string, string, stri
 	return Memory{}, nil
 }
 
+func (f *summarizerFakeStore) MemoryPathsPage(context.Context, string, string, PathsOpts) (PathsPage, error) {
+	return PathsPage{}, nil
+}
+
 func (f *summarizerFakeStore) MemoryPaths(context.Context, string, string, int) ([]PathCount, error) {
 	f.unused("MemoryPaths")
 	return nil, nil

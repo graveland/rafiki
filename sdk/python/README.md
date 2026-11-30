@@ -315,6 +315,13 @@ and `unread_since` filters combine across the requested subtree. Pages are
 live, not a snapshot. A move with `expect_source_id` fails with
 `failed_precondition` rather than moving a replacement row.
 
+Use `memory_paths_page(prefix, children=True, include_memories=True)` for
+one node expansion. Append `page.paths` first, then direct previews in
+`page.memories`, up to 200 combined. Use `page.remaining_count` for the number
+of additional rows and pass `page.next_page_token` only for a requested next
+page. Both `memory_paths_page` and `memory_tree_page` report counts from their
+own page snapshot. Keep `memory_paths` without paging for deletion counts.
+
 ## Time and the protocol epoch
 
 Every time field on the wire is a `google.protobuf.Timestamp` (a point) or a

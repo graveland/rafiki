@@ -2016,6 +2016,7 @@ message MemoryTreeRequest {
 message MemoryTreeResponse {
   repeated MemoryRow memories = 1;
   string next_page_token = 2; // Empty when no more rows match.
+  int64 remaining_count = 3; // Rows after this page in its snapshot (paged requests only).
 }
 
 message WatchTreeRequest {
@@ -2066,9 +2067,18 @@ message VerifyMemoryRequest {
 message VerifyMemoryResponse { MemoryRow memory = 1; }
 message MemoryPathsRequest {
   string prefix = 1;
-  int32 depth = 2;
+  int32 depth = 2; // Legacy depth (0 = unlimited). Must be 0 in children mode.
+  bool children = 3; // Distinct immediate paths with whole-subtree counts.
+  int32 limit = 4; // 1 through 200 opts into paging; default 200 with children or a token.
+  string page_token = 5; // Opaque continuation for the same query.
+  bool include_memories = 6; // Children mode only: also return previews directly at prefix.
 }
-message MemoryPathsResponse { repeated MemoryPath paths = 1; }
+message MemoryPathsResponse {
+  repeated MemoryPath paths = 1;
+  repeated MemoryRow memories = 2; // Direct previews; paths precede these in the combined page.
+  string next_page_token = 3;
+  int64 remaining_count = 4; // Exact remaining visible rows in this page's snapshot.
+}
 message MoveMemoryRequest {
   string from_path = 1;
   string from_name = 2;

@@ -41,6 +41,7 @@ also exposes conditional puts, path listings and atomic memory mutations:
 rafiki recall "payment retry logic" --repo rafiki --limit 20
 rafiki recall context w:9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d --before 5
 rafiki memory paths projects --depth 2
+rafiki memory paths projects --children --page-size 20
 rafiki memory tree projects --omit-body
 rafiki memory put projects.rafiki auth --body "tokens ride the transport" --expect-version 0
 rafiki memory edit projects.rafiki auth --old "the transport" --new "Connect"
@@ -58,13 +59,20 @@ rafiki memory status
 rows per request (default and maximum 200), not a total cap. `--expired-only`,
 `--unverified-since` and `--unread-since` combine across the requested subtree;
 the `--*-since` options take RFC3339 cutoffs and exclude rows at the cutoff.
-Paging is live, not a snapshot. A row too large to fit in full is marked
+Each page sees current rows, not a snapshot shared across pages. A row too large to fit in full is marked
 truncated; use `rafiki memory get` to open it. To move only the displayed row, pass its UUID
 as `rafiki memory mv --expect-source-id UUID`; a replacement at the same key
 is not moved.
 
-Before removing a subtree, use only the unfiltered live count from
-`memory paths` (agent tool: `memory_paths`). Count all live entries at and below
+`rafiki memory paths --children` lists immediate child paths, including paths
+that have memories only deeper down. Each row counts all live memories below
+that child. `--children`, a positive `--page-size`, or `--page-token` requests
+one page, not an automatic walk. Re-run the same query with the displayed
+`--page-token` to load the next page. In paged mode, `-j` and `-J` return the
+whole page with its continuation and remaining count.
+
+Before removing a subtree, use only the unfiltered, unpaged live count from
+`memory paths` with no depth limit (agent tool: `memory_paths`). Count all live entries at and below
 the requested path. `--expect-count` (tool: `expect_count`) is mandatory,
 including when the expected count is zero. The daemon locks and counts the live
 rows, then tombstones exactly those rows in one transaction. Concurrent inserts

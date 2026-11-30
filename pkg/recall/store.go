@@ -121,8 +121,29 @@ type TreeOpts struct {
 const TreePageLimit = 200
 
 type TreePage struct {
-	Rows          []Memory
-	NextPageToken string
+	Rows           []Memory
+	NextPageToken  string
+	RemainingCount int64
+}
+
+// PathsOpts controls a path index page. The zero value keeps the legacy listing.
+type PathsOpts struct {
+	Depth           int
+	Children        bool
+	IncludeMemories bool
+	Limit           int
+	PageToken       string
+}
+
+func (o PathsOpts) Paged() bool {
+	return o.Children || o.IncludeMemories || o.Limit != 0 || o.PageToken != ""
+}
+
+type PathsPage struct {
+	Paths          []PathCount
+	Memories       []Memory
+	NextPageToken  string
+	RemainingCount int64
 }
 
 // PathCount is one distinct path under a prefix.
@@ -208,6 +229,7 @@ type Store interface {
 	AppendMemory(ctx context.Context, ownerUserID, path, name, text string, w Writer) (Memory, error)
 	VerifyMemory(ctx context.Context, ownerUserID, path, name string) (Memory, error)
 	MemoryPaths(ctx context.Context, ownerUserID, prefix string, depth int) ([]PathCount, error)
+	MemoryPathsPage(ctx context.Context, ownerUserID, prefix string, opts PathsOpts) (PathsPage, error)
 	MoveMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer, expectSourceID *string) (Memory, error)
 	CopyMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer) (Memory, error)
 	DeleteMemoryTree(ctx context.Context, ownerUserID, path string, expectCount *int32) (DeleteTreeResult, error)

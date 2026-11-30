@@ -128,6 +128,53 @@ async fn list_conversations_round_trips_the_page() {
 }
 
 #[tokio::test]
+async fn memory_paths_page_round_trips_one_composite_page() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let stub: Stub = Arc::new(move |req: Request<Incoming>| {
+        let recorded = recorded.clone();
+        Box::pin(async move {
+            assert_eq!(req.uri().path(), "/rafiki.v1.Control/MemoryPaths");
+            let body = req.into_body().collect().await.expect("request").to_bytes();
+            let request = pb::MemoryPathsRequest::decode(body).expect("request protobuf");
+            recorded.lock().expect("lock").push(request);
+            let reply = pb::MemoryPathsResponse {
+                paths: vec![pb::MemoryPath {
+                    path: "p.a".to_string(),
+                    memories: 3,
+                    ..Default::default()
+                }],
+                memories: vec![pb::MemoryRow {
+                    path: "p".to_string(),
+                    name: "note".to_string(),
+                    ..Default::default()
+                }],
+                next_page_token: "next".to_string(),
+                remaining_count: 42,
+            };
+            Ok(with_epoch(Response::new(full(reply.encode_to_vec()))))
+        })
+    });
+    let url = serve(stub).await;
+    let client = Client::new(&url, None).expect("client");
+    let request = pb::MemoryPathsRequest {
+        prefix: "p".to_string(),
+        children: true,
+        include_memories: true,
+        limit: 2,
+        page_token: "previous".to_string(),
+        ..Default::default()
+    };
+    let page = client.memory_paths_page(&request).await.expect("page");
+    assert_eq!(page.paths[0].path, "p.a");
+    assert_eq!(page.paths[0].memories, 3);
+    assert_eq!(page.memories[0].name, "note");
+    assert_eq!(page.next_page_token, "next");
+    assert_eq!(page.remaining_count, 42);
+    assert_eq!(*seen.lock().expect("lock"), vec![request]);
+}
+
+#[tokio::test]
 async fn unary_without_the_epoch_header_is_a_protocol_mismatch() {
     // A 200 with a valid body: only the missing epoch marks the daemon stale.
     let stub: Stub = Arc::new(|_req: Request<Incoming>| {

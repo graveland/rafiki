@@ -84,6 +84,7 @@ func TestMemoryTreePageDefaultLimitAndByteBudget(t *testing.T) {
 			for _, m := range page.Rows {
 				names = append(names, m.Name)
 			}
+			c.Eq(int64(401-len(names)), page.RemainingCount, "includes rows deferred by the byte budget")
 			if page.NextPageToken == "" {
 				break
 			}

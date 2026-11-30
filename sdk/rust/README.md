@@ -605,6 +605,13 @@ on the same query until the response token is empty. Pages are live, not a
 snapshot. Use `MoveMemoryRequest.expect_source_id: Some(id)` to refuse a
 missing or replaced source with `failed_precondition`.
 
+`Client::memory_paths_page` sends one `MemoryPathsRequest`. With `children`
+and `include_memories` set, it returns up to 200 child paths and direct
+memory previews combined, paths first. Repeat the query with `page_token`
+from `next_page_token` to fetch one more page. Both this method and
+`Client::memory_tree_page` return `remaining_count` for the page snapshot.
+Keep the unpaged, unfiltered path listing for deletion counts.
+
 The generated Control client includes the memory edit, append, verify, path
 listing, move, copy, and bulk or subtree tombstone RPCs. Its request and
 response types include conditional puts (`expect_version: Option<i64>`),

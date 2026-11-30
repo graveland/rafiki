@@ -31,7 +31,7 @@ type RecallManager interface {
 	EditMemory(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error)
 	AppendMemory(ctx context.Context, path, name, text string) (recall.Memory, error)
 	VerifyMemory(ctx context.Context, path, name string) (recall.Memory, error)
-	MemoryPaths(ctx context.Context, prefix string, depth int) ([]recall.PathCount, error)
+	MemoryPaths(ctx context.Context, prefix string, opts recall.PathsOpts) (recall.PathsPage, error)
 	MoveMemory(ctx context.Context, fromPath, fromName, toPath, toName string, expectSourceID *string) (recall.Memory, error)
 	CopyMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
 	DeleteMemoryTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error)
@@ -266,7 +266,7 @@ func (s *Server) MemoryTree(
 	for _, r := range page.Rows {
 		out = append(out, memoryRow(r))
 	}
-	return connect.NewResponse(&rafikiv1.MemoryTreeResponse{Memories: out, NextPageToken: page.NextPageToken}), nil
+	return connect.NewResponse(&rafikiv1.MemoryTreeResponse{Memories: out, NextPageToken: page.NextPageToken, RemainingCount: page.RemainingCount}), nil
 }
 
 func (s *Server) PutMemory(
@@ -467,11 +467,21 @@ func (s *Server) MemoryPaths(ctx context.Context, req *connect.Request[rafikiv1.
 	if err != nil {
 		return nil, err
 	}
-	result, err := m.MemoryPaths(ctx, req.Msg.GetPrefix(), int(req.Msg.GetDepth()))
+	page, err := m.MemoryPaths(ctx, req.Msg.GetPrefix(), recall.PathsOpts{
+		Depth: int(req.Msg.GetDepth()), Children: req.Msg.GetChildren(), IncludeMemories: req.Msg.GetIncludeMemories(),
+		Limit: int(req.Msg.GetLimit()), PageToken: req.Msg.GetPageToken(),
+	})
 	if err != nil {
 		return nil, recallError(err)
 	}
-	return connect.NewResponse(&rafikiv1.MemoryPathsResponse{Paths: memoryPathRows(result)}), nil
+	memories := make([]*rafikiv1.MemoryRow, 0, len(page.Memories))
+	for _, row := range page.Memories {
+		memories = append(memories, memoryRow(row))
+	}
+	return connect.NewResponse(&rafikiv1.MemoryPathsResponse{
+		Paths: memoryPathRows(page.Paths), Memories: memories,
+		NextPageToken: page.NextPageToken, RemainingCount: page.RemainingCount,
+	}), nil
 }
 
 func (s *Server) MoveMemory(ctx context.Context, req *connect.Request[rafikiv1.MoveMemoryRequest]) (*connect.Response[rafikiv1.MoveMemoryResponse], error) {
