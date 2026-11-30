@@ -3,6 +3,7 @@
 package tui
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -25,25 +26,56 @@ func (f treeFilter) String() string {
 	return [...]string{"all", "expired", "unverified", "unread"}[f]
 }
 
-func (f treeFilter) includes(m *rafikiv1.MemoryRow, now time.Time) bool {
-	switch f {
-	case treeExpired:
-		return m.GetValidUntil() != nil && !m.GetValidUntil().AsTime().After(now)
-	case treeUnverified:
-		return m.GetVerifiedAt() == nil || m.GetVerifiedAt().AsTime().Before(now.AddDate(0, 0, -30))
-	case treeUnread:
-		return m.GetReadAt() == nil || m.GetReadAt().AsTime().Before(now.AddDate(0, 0, -90))
-	default:
-		return true
+const memoryTreePageSize = 200
+
+type treeWalk struct {
+	rows  []*rafikiv1.MemoryRow
+	token string
+	seen  map[string]bool
+}
+
+// advance follows only the opaque token, even when a page contributes no
+// displayable rows. No partial listing is published on a failed walk.
+func (w *treeWalk) advance(r *treeReadResult, exact bool) []treeRead {
+	if r.err != nil {
+		return nil
 	}
+	for _, row := range r.leaves {
+		if !exact || row.GetPath() == r.request.path {
+			w.rows = append(w.rows, row)
+		}
+	}
+	if r.next == "" {
+		return nil
+	}
+	if w.seen[r.next] {
+		r.err = errors.New("memory listing repeated a page token; press r to refresh")
+		return nil
+	}
+	if w.seen == nil {
+		w.seen = make(map[string]bool)
+	}
+	w.seen[r.next] = true
+	w.token = r.next
+	q := r.request
+	q.token = w.token
+	return []treeRead{q}
 }
 
 type treeNode struct {
-	children                  []string
-	direct, total             int64
-	updated                   *timestamppb.Timestamp
-	expanded, loaded, loading bool
-	leaves                    []*rafikiv1.MemoryRow
+	children         []string
+	direct, total    int64
+	updated          *timestamppb.Timestamp
+	expanded, loaded bool
+	walk             *treeWalk
+	leaves           []*rafikiv1.MemoryRow
+}
+
+type treeFilterView struct {
+	path     string
+	walk     *treeWalk
+	rows     []*rafikiv1.MemoryRow
+	complete bool
 }
 
 type treeSelection struct{ path, id string }
@@ -59,6 +91,7 @@ type treeReadKind int
 const (
 	treePaths treeReadKind = iota
 	treeLeaves
+	treeFiltered
 	treeDetail
 )
 
@@ -67,12 +100,16 @@ type treeRead struct {
 	gen, seq       uint64
 	path, name, id string
 	edit           bool
+	mode           treeFilter
+	cutoff         time.Time
+	token          string
 }
 
 type treeReadResult struct {
 	request treeRead
 	paths   []*rafikiv1.MemoryPath
 	leaves  []*rafikiv1.MemoryRow
+	next    string
 	memory  *rafikiv1.MemoryRow
 	err     error
 }
@@ -85,18 +122,19 @@ type treeAsk struct {
 }
 
 type treeBrowser struct {
-	gen, detailSeq         uint64
-	nodes                  map[string]*treeNode
-	rows                   []treeLine
-	cursor, top, detailTop int
-	mode                   treeFilter
-	query                  string
-	marked                 map[string]treeSelection
-	armed                  string
-	armedUntil             time.Time
-	loading                bool
-	opened                 *rafikiv1.MemoryRow
-	reading                bool
+	gen, detailSeq, filterSeq uint64
+	filtered                  *treeFilterView
+	nodes                     map[string]*treeNode
+	rows                      []treeLine
+	cursor, top, detailTop    int
+	mode                      treeFilter
+	query                     string
+	marked                    map[string]treeSelection
+	armed                     string
+	armedUntil                time.Time
+	loading                   bool
+	opened                    *rafikiv1.MemoryRow
+	reading                   bool
 }
 
 func newTreeBrowser() *treeBrowser {
@@ -107,6 +145,10 @@ func (b *treeBrowser) refresh() treeRead {
 	b.gen++
 	b.loading = true
 	b.clearDetail()
+	b.clearFiltered()
+	for _, node := range b.nodes {
+		node.walk = nil
+	}
 	return treeRead{kind: treePaths, gen: b.gen}
 }
 
@@ -153,7 +195,14 @@ func (b *treeBrowser) applyPaths(paths []*rafikiv1.MemoryPath, now time.Time) []
 			delete(b.marked, id)
 		}
 	}
-	b.rebuild(now)
+	b.rebuild()
+	return b.loadListings(now)
+}
+
+func (b *treeBrowser) loadListings(now time.Time) []treeRead {
+	if b.mode != treeAll {
+		return b.syncFilter(now)
+	}
 	var requests []treeRead
 	for path, node := range b.nodes {
 		if path != "" && node.expanded {
@@ -165,7 +214,7 @@ func (b *treeBrowser) applyPaths(paths []*rafikiv1.MemoryPath, now time.Time) []
 	return requests
 }
 
-func (b *treeBrowser) applyRead(r treeReadResult, now time.Time) ([]treeRead, bool) {
+func (b *treeBrowser) applyRead(r *treeReadResult, now time.Time) ([]treeRead, bool) {
 	q := r.request
 	if q.gen != b.gen {
 		return nil, false
@@ -176,35 +225,36 @@ func (b *treeBrowser) applyRead(r treeReadResult, now time.Time) ([]treeRead, bo
 		if r.err == nil {
 			return b.applyPaths(r.paths, now), true
 		}
-		// A refresh supersedes previous leaf requests even if the refresh fails.
-		for _, n := range b.nodes {
-			n.loading = false
-		}
 	case treeLeaves:
 		n := b.nodes[q.path]
-		if n == nil || !n.loading {
+		if b.mode != treeAll || n == nil || n.walk == nil || n.walk.token != q.token {
 			return nil, false
 		}
-		n.loading = false
+		if next := n.walk.advance(r, true); next != nil {
+			return next, true
+		}
 		if r.err != nil {
 			n.expanded = false
 		} else {
 			n.loaded = true
-			live := make(map[string]bool)
-			for _, m := range r.leaves {
-				if m.GetPath() == q.path {
-					n.leaves = append(n.leaves, m)
-					live[m.GetId()] = true
-				}
-			}
-			for id, mark := range b.marked {
-				if mark.path == q.path && !live[id] {
-					delete(b.marked, id)
-				}
-			}
-			slices.SortFunc(n.leaves, func(a, b *rafikiv1.MemoryRow) int { return strings.Compare(a.GetName(), b.GetName()) })
+			n.leaves = n.walk.rows
+			b.pruneExactMarks(q.path, n.leaves)
 		}
-		b.rebuild(now)
+		n.walk = nil
+		b.rebuild()
+	case treeFiltered:
+		f := b.filtered
+		if f == nil || q.seq != b.filterSeq || f.walk == nil || f.walk.token != q.token {
+			return nil, false
+		}
+		if next := f.walk.advance(r, false); next != nil {
+			return next, true
+		}
+		if r.err == nil {
+			f.rows, f.complete = f.walk.rows, true
+		}
+		f.walk = nil
+		b.rebuild()
 	case treeDetail:
 		if q.seq != b.detailSeq {
 			return nil, false
@@ -212,17 +262,82 @@ func (b *treeBrowser) applyRead(r treeReadResult, now time.Time) ([]treeRead, bo
 		b.reading = false
 		if r.err == nil {
 			b.opened = r.memory
-			if n := b.nodes[q.path]; n != nil {
-				for i, m := range n.leaves {
-					if m.GetId() == q.id {
-						n.leaves[i] = r.memory
-						break
-					}
-				}
-			}
 		}
 	}
 	return nil, true
+}
+
+func (b *treeBrowser) pruneExactMarks(path string, rows []*rafikiv1.MemoryRow) {
+	if len(b.marked) == 0 {
+		return
+	}
+	live := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		live[row.GetId()] = true
+	}
+	for id, mark := range b.marked {
+		if mark.path == path && !live[id] {
+			delete(b.marked, id)
+		}
+	}
+}
+
+// clearFiltered returns a selected result to its scope row before removing
+// it. Navigation to a different path keeps the newly selected path instead.
+func (b *treeBrowser) clearFiltered() {
+	if b.filtered == nil {
+		return
+	}
+	if b.current().memory != nil {
+		b.selectLine(treeSelection{path: b.filtered.path})
+	}
+	b.filtered = nil
+	b.rebuild()
+}
+
+func (b *treeBrowser) cycleFilter(now time.Time) []treeRead {
+	if b.mode == treeAll {
+		if line := b.current(); line.memory != nil {
+			b.selectLine(treeSelection{path: line.path})
+		}
+		for _, node := range b.nodes {
+			node.walk = nil
+		}
+		// Reject an exact-path page even if that path starts loading again
+		// after cycling back to all before the old reply arrives.
+		if !b.loading {
+			b.gen++
+		}
+	}
+	b.clearFiltered()
+	b.clearDetail()
+	b.mode = (b.mode + 1) % treeFilterCount
+	b.rebuild()
+	return b.loadListings(now)
+}
+
+func (b *treeBrowser) syncFilter(now time.Time) []treeRead {
+	if b.mode == treeAll || b.loading {
+		return nil
+	}
+	line := b.current()
+	if line.memory != nil || (b.filtered != nil && b.filtered.path == line.path && line.node != nil) {
+		return nil
+	}
+	b.clearFiltered()
+	if line.node == nil {
+		return nil
+	}
+	b.filterSeq++
+	b.filtered = &treeFilterView{path: line.path, walk: &treeWalk{}}
+	var cutoff time.Time
+	switch b.mode {
+	case treeUnverified:
+		cutoff = now.UTC().AddDate(0, 0, -30)
+	case treeUnread:
+		cutoff = now.UTC().AddDate(0, 0, -90)
+	}
+	return []treeRead{{kind: treeFiltered, gen: b.gen, seq: b.filterSeq, path: line.path, mode: b.mode, cutoff: cutoff}}
 }
 
 func (b *treeBrowser) current() treeLine {
@@ -249,7 +364,7 @@ func (b *treeBrowser) selectLine(sel treeSelection) bool {
 	return false
 }
 
-func (b *treeBrowser) rebuild(now time.Time) {
+func (b *treeBrowser) rebuild() {
 	selected := b.current().treeSelection
 	b.rows = b.rows[:0]
 	matching := make(map[string]bool)
@@ -269,14 +384,17 @@ func (b *treeBrowser) rebuild(now time.Time) {
 		}
 		n := b.nodes[path]
 		b.rows = append(b.rows, treeLine{treeSelection: treeSelection{path: path}, node: n})
+		if b.filtered != nil && b.filtered.path == path {
+			for _, m := range b.filtered.rows {
+				b.rows = append(b.rows, treeLine{treeSelection: treeSelection{m.GetPath(), m.GetId()}, memory: m})
+			}
+		}
 		if !n.expanded {
 			return
 		}
-		if b.query == "" || strings.Contains(strings.ToLower(path), b.query) {
+		if b.mode == treeAll && (b.query == "" || strings.Contains(strings.ToLower(path), b.query)) {
 			for _, m := range n.leaves {
-				if b.mode.includes(m, now) {
-					b.rows = append(b.rows, treeLine{treeSelection: treeSelection{path, m.GetId()}, memory: m})
-				}
+				b.rows = append(b.rows, treeLine{treeSelection: treeSelection{path, m.GetId()}, memory: m})
 			}
 		}
 		for _, child := range n.children {
@@ -303,18 +421,18 @@ func (b *treeBrowser) rebuild(now time.Time) {
 
 func (b *treeBrowser) loadLeaves(path string) *treeRead {
 	n := b.nodes[path]
-	if n.direct == 0 || n.loaded || n.loading || b.loading {
+	if b.mode != treeAll || n.direct == 0 || n.loaded || n.walk != nil || b.loading {
 		return nil
 	}
-	n.loading = true
+	n.walk = &treeWalk{}
 	return &treeRead{kind: treeLeaves, gen: b.gen, path: path}
 }
 
-func (b *treeBrowser) open(edit bool, now time.Time) *treeRead {
+func (b *treeBrowser) open(edit bool) *treeRead {
 	line := b.current()
 	if line.node != nil && !edit {
 		line.node.expanded = true
-		b.rebuild(now)
+		b.rebuild()
 		return b.loadLeaves(line.path)
 	}
 	if line.memory == nil {
@@ -325,16 +443,18 @@ func (b *treeBrowser) open(edit bool, now time.Time) *treeRead {
 	return &treeRead{kind: treeDetail, gen: b.gen, seq: b.detailSeq, path: line.path, name: line.memory.GetName(), id: line.id, edit: edit}
 }
 
-func (b *treeBrowser) fold(now time.Time) {
+func (b *treeBrowser) fold() {
 	line := b.current()
 	if line.node != nil && line.node.expanded {
 		line.node.expanded = false
-		b.rebuild(now)
+		b.rebuild()
 		return
 	}
 	parent := line.path
 	if line.memory == nil {
 		parent = treeParent(parent)
+	} else if b.filtered != nil {
+		parent = b.filtered.path
 	}
 	if parent != "" && b.selectLine(treeSelection{path: parent}) {
 		b.clearDetail()

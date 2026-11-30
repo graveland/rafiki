@@ -34,6 +34,9 @@ func (c *Cockpit) treeView() string {
 	width, height := max(1, c.width), max(1, c.height)
 	b := c.tree
 	header := "Memory tree | filter: " + b.mode.String()
+	if b.filtered != nil {
+		header += " | under " + b.filtered.path
+	}
 	if b.query != "" {
 		header += " | path: " + b.query
 	}
@@ -97,7 +100,14 @@ func (b *treeBrowser) rowText(line treeLine) string {
 		if _, marked := b.marked[line.id]; marked {
 			mark = "*"
 		}
-		return indent + "  " + mark + " " + sanitizeControlChars(line.memory.GetName())
+		name := line.memory.GetName()
+		if b.filtered != nil {
+			indent = strings.Repeat("  ", strings.Count(b.filtered.path, "."))
+			if line.path != b.filtered.path {
+				name = strings.TrimPrefix(line.path, b.filtered.path+".") + "/" + name
+			}
+		}
+		return indent + "  " + mark + " " + sanitizeControlChars(name)
 	}
 	label := line.path[strings.LastIndexByte(line.path, '.')+1:]
 	fold := "+"
@@ -178,7 +188,9 @@ func (b *treeBrowser) detailView(width, height int) string {
 			writer = "-"
 		}
 		body := m.GetBody()
-		if b.opened == nil {
+		if m.GetTruncated() {
+			body = "Truncated preview (Enter to read full body)\n" + body
+		} else if b.opened == nil {
 			body = "Outline preview (Enter to read full body)\n" + body
 		}
 		text = fmt.Sprintf("%s/%s\nVersion: %d | Size: %d bytes\nCreated: %s\nUpdated: %s\nVerified: %s\nValid until: %s\nRead: %s\nLast writer: %s\nMeta:\n%s\n\n%s",
@@ -187,8 +199,18 @@ func (b *treeBrowser) detailView(width, height int) string {
 			treeTimestamp(m.GetReadAt()), writer, meta, body)
 	case line.node != nil:
 		text = fmt.Sprintf("%s\n%d here | %d in subtree\nLast update: %s", line.path, line.node.direct, line.node.total, treeTimestamp(line.node.updated))
-		if line.node.loading {
+		if line.node.walk != nil {
 			text += "\nLoading memories…"
+		}
+		if f := b.filtered; f != nil && f.path == line.path {
+			switch {
+			case f.walk != nil:
+				text += "\nLoading subtree matches…"
+			case f.complete:
+				text += fmt.Sprintf("\n%d matching memories in subtree", len(f.rows))
+			default:
+				text += "\nSubtree listing incomplete; press r to refresh"
+			}
 		}
 	default:
 		text = "Select a path or memory. Press n to create a memory."

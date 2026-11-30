@@ -29,6 +29,7 @@ import (
 	"connectrpc.com/connect"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.graveland.dev/rafiki/pkg/clientstate"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -2230,15 +2231,27 @@ func (c *Cockpit) treeReadCmd(q treeRead) tea.Cmd {
 			if err == nil {
 				r.paths = resp.Msg.GetPaths()
 			}
-		case treeLeaves:
-			// Depth 1 is the smallest bounded subtree. The model keeps only
-			// exact-path rows, not its children from this response.
-			resp, err := client.MemoryTree(ctx, connect.NewRequest(&rafikiv1.MemoryTreeRequest{
-				Path: q.path, Depth: 1, OmitBody: true,
-			}))
+		case treeLeaves, treeFiltered:
+			// Exact-path walks consume depth-one pages and retain only the
+			// requested path. Filtered walks use the full selected subtree.
+			wire := &rafikiv1.MemoryTreeRequest{
+				Path: q.path, OmitBody: true, Limit: memoryTreePageSize, PageToken: q.token,
+			}
+			if q.kind == treeLeaves {
+				wire.Depth = 1
+			}
+			switch q.mode {
+			case treeExpired:
+				wire.ExpiredOnly = true // The daemon fixes expiry time in the continuation token.
+			case treeUnverified:
+				wire.UnverifiedSince = timestamppb.New(q.cutoff)
+			case treeUnread:
+				wire.UnreadSince = timestamppb.New(q.cutoff)
+			}
+			resp, err := client.MemoryTree(ctx, connect.NewRequest(wire))
 			r.err = err
 			if err == nil {
-				r.leaves = resp.Msg.GetMemories()
+				r.leaves, r.next = resp.Msg.GetMemories(), resp.Msg.GetNextPageToken()
 			}
 		case treeDetail:
 			resp, err := client.GetMemory(ctx, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: q.path, Name: q.name}))
@@ -2258,7 +2271,7 @@ func (c *Cockpit) applyTreeRead(msg treeReadMsg) tea.Cmd {
 	if c.tree == nil || c.tree != msg.browser {
 		return nil
 	}
-	requests, ok := c.tree.applyRead(msg.result, time.Now())
+	requests, ok := c.tree.applyRead(&msg.result, time.Now())
 	if !ok {
 		return nil
 	}
@@ -2270,6 +2283,10 @@ func (c *Cockpit) applyTreeRead(msg treeReadMsg) tea.Cmd {
 		row := msg.result.memory
 		return c.startTreeEditor(treeEdit{base: row, body: row.GetBody()})
 	}
+	return c.treeReadCmds(requests)
+}
+
+func (c *Cockpit) treeReadCmds(requests []treeRead) tea.Cmd {
 	cmds := make([]tea.Cmd, 0, len(requests))
 	for _, q := range requests {
 		cmds = append(cmds, c.treeReadCmd(q))
@@ -2413,9 +2430,9 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "down", "j":
 		b.move(1)
 	case "enter", "right", "l":
-		req = b.open(false, now)
+		req = b.open(false)
 	case "left", "h":
-		b.fold(now)
+		b.fold()
 	case "pgup":
 		b.detailTop -= max(1, c.height-6)
 	case "pgdown":
@@ -2433,7 +2450,7 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 		if line.memory != nil && b.opened.GetId() == line.id {
 			return c.startTreeEditor(treeEdit{base: b.opened, body: b.opened.GetBody()})
 		}
-		req = b.open(true, now)
+		req = b.open(true)
 	case "n":
 		if c.treeDraft.edit != nil {
 			c.setNotice("save or discard the retained memory draft first")
@@ -2488,8 +2505,7 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			c.treeAsk = &treeAsk{ids: ids, hidden: len(ids) - visible}
 		}
 	case "f":
-		b.mode = (b.mode + 1) % treeFilterCount
-		b.rebuild(now)
+		return c.treeReadCmds(b.cycleFilter(now))
 	case "/":
 		return c.promptTree("filter", "Path contains: ", b.query)
 	case "r":
@@ -2500,7 +2516,7 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 	if req != nil {
 		return c.treeReadCmd(*req)
 	}
-	return nil
+	return c.treeReadCmds(b.syncFilter(now))
 }
 
 func (c *Cockpit) mutateTreeSelection(line treeLine, verb string) tea.Cmd {
@@ -2539,8 +2555,8 @@ func (c *Cockpit) handleTreePrompt(msg tea.KeyPressMsg) tea.Cmd {
 		c.treePrompt = nil
 		if p.kind == "filter" {
 			c.tree.query = strings.ToLower(strings.TrimSpace(p.input.Value()))
-			c.tree.rebuild(time.Now())
-			return nil
+			c.tree.rebuild()
+			return c.treeReadCmds(c.tree.syncFilter(time.Now()))
 		}
 		return c.submitTreeKey(p)
 	default:
@@ -2572,7 +2588,11 @@ func (c *Cockpit) submitTreeKey(p *treePrompt) tea.Cmd {
 	return c.treeMutation(func(ctx context.Context) treeMutationResult {
 		_, err := client.MoveMemory(ctx, connect.NewRequest(&rafikiv1.MoveMemoryRequest{
 			FromPath: line.path, FromName: line.memory.GetName(), ToPath: path, ToName: name,
+			ExpectSourceId: &line.id,
 		}))
+		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
+			return treeMutationResult{err: fmt.Errorf("memory move source changed; press r to refresh")}
+		}
 		return treeMutationResult{err: err, retire: []string{line.id}, notice: "memory moved"}
 	})
 }

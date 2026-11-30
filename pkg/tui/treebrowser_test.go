@@ -5,8 +5,10 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +32,9 @@ type treeTestControl struct {
 	bulk        [][]string
 	bulkMissing bool
 	moves       []*rafikiv1.MoveMemoryRequest
+	moveSource  string
+	moved       int
+	page        func(*rafikiv1.MemoryTreeRequest) (*rafikiv1.MemoryTreeResponse, error)
 	verifies    []*rafikiv1.VerifyMemoryRequest
 	outlines    []*rafikiv1.MemoryTreeRequest
 	put         []*rafikiv1.PutMemoryRequest
@@ -49,6 +54,13 @@ func (s *treeTestControl) MemoryPaths(context.Context, *connect.Request[rafikiv1
 
 func (s *treeTestControl) MemoryTree(_ context.Context, req *connect.Request[rafikiv1.MemoryTreeRequest]) (*connect.Response[rafikiv1.MemoryTreeResponse], error) {
 	s.outlines = append(s.outlines, req.Msg)
+	if s.page != nil {
+		page, err := s.page(req.Msg)
+		if err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(page), nil
+	}
 	return connect.NewResponse(&rafikiv1.MemoryTreeResponse{Memories: s.rows}), nil
 }
 
@@ -133,42 +145,6 @@ func TestTreeBrowserIgnoresStaleReplies(t *testing.T) {
 	ck.Eq("", c.notice, "older error is ignored too")
 }
 
-func TestTreeBrowserFilterModes(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	stamp := func(d int) *timestamppb.Timestamp { return timestamppb.New(now.AddDate(0, 0, d)) }
-	b := newTreeBrowser()
-	b.applyPaths([]*rafikiv1.MemoryPath{{Path: "work.api", Memories: 3}, {Path: "other", Memories: 1}}, now)
-	b.nodes["work"].expanded = true
-	b.nodes["work.api"].expanded = true
-	b.nodes["work.api"].leaves = []*rafikiv1.MemoryRow{
-		{Id: "expired", ValidUntil: stamp(-1), VerifiedAt: stamp(-31), ReadAt: stamp(-1)},
-		{Id: "fresh", ValidUntil: stamp(1), VerifiedAt: stamp(-30), ReadAt: stamp(-90)},
-		{Id: "unset"}, {Id: "read-old", VerifiedAt: stamp(-2), ReadAt: stamp(-91)},
-	}
-	for _, tt := range []struct {
-		mode treeFilter
-		want []string
-	}{
-		{treeAll, []string{"expired", "fresh", "unset", "read-old"}},
-		{treeExpired, []string{"expired"}}, {treeUnverified, []string{"expired", "unset"}}, {treeUnread, []string{"unset", "read-old"}},
-	} {
-		b.mode = tt.mode
-		b.rebuild(now)
-		var ids []string
-		for _, row := range b.rows {
-			if row.id != "" {
-				ids = append(ids, row.id)
-			}
-		}
-		ck.EqDeep(tt.want, ids, tt.mode.String())
-	}
-	b.query = "api"
-	b.rebuild(now)
-	ck.Eq("work", b.rows[0].path, "matching path keeps ancestors")
-	ck.False(slices.ContainsFunc(b.rows, func(row treeLine) bool { return row.path == "other" }), "unmatched path hidden")
-}
-
 func TestTreeBrowserDeleteSubtreeAsksWithCount(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	s := &treeTestControl{paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 1}, {Path: "work.api", Memories: 2}}, actual: 3}
@@ -248,6 +224,10 @@ func TestTreeBrowserShowsOwnerError(t *testing.T) {
 
 func (s *treeTestControl) MoveMemory(_ context.Context, req *connect.Request[rafikiv1.MoveMemoryRequest]) (*connect.Response[rafikiv1.MoveMemoryResponse], error) {
 	s.moves = append(s.moves, req.Msg)
+	if req.Msg.ExpectSourceId != nil && req.Msg.GetExpectSourceId() != s.moveSource {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("source replaced"))
+	}
+	s.moved++
 	return connect.NewResponse(&rafikiv1.MoveMemoryResponse{}), nil
 }
 
@@ -319,7 +299,7 @@ func TestTreeBrowserDropsStaleLeafAndDetail(t *testing.T) {
 	fresh := c.tree.refresh()
 	_, currentLeaves := c.Update(treeReadMsg{c.tree, treeReadResult{request: fresh, paths: s.paths}})
 	c.Update(oldLeaves)
-	ck.True(c.tree.nodes["work"].loading, "old failure cannot cancel replacement load")
+	ck.True(c.tree.nodes["work"].walk != nil, "old failure cannot cancel replacement load")
 	ck.Eq("", c.notice, "stale error not displayed")
 	c.Update(currentLeaves())
 	ck.True(c.tree.nodes["work"].loaded, "current reply loads leaves")
@@ -353,6 +333,7 @@ func TestTreeBrowserBusyDropsEditReadAndCloseDropsMutationReply(t *testing.T) {
 func TestTreeBrowserMoveFilterAndCloseKeys(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c, s, _ := treeEditFixture(t, false)
+	s.moveSource = "a"
 	treeKey(c, 'm')
 	ck.Require().NotNil(c.treePrompt, "move asks for destination")
 	c.treePrompt.input.SetValue("archive/item")
@@ -365,10 +346,13 @@ func TestTreeBrowserMoveFilterAndCloseKeys(t *testing.T) {
 	ck.Eq("a", move.GetFromName(), "selected source name")
 	ck.Eq("archive", move.GetToPath(), "typed destination path")
 	ck.Eq("item", move.GetToName(), "typed destination name")
+	ck.Require().NotNil(move.ExpectSourceId, "move guard explicitly present")
+	ck.Eq("a", move.GetExpectSourceId(), "move guard from selected memory")
+	ck.Eq(1, s.moved, "guarded move succeeds when identity matches")
 
 	treeKey(c, 'f')
 	ck.Eq(treeExpired, c.tree.mode, "f cycles through modes")
-	ck.Require().Eq(1, len(c.tree.rows), "filter hides nonexpired leaf loaded through Connect")
+	ck.Require().Eq(1, len(c.tree.rows), "client does not display cached unfiltered leaves while lookup runs")
 	treeKey(c, '/')
 	c.Update(tea.PasteMsg{Content: "Other"})
 	treeKey(c, tea.KeyEnter)
@@ -390,4 +374,257 @@ func TestTreeBrowserMoveFilterAndCloseKeys(t *testing.T) {
 		ck.Nil(c.tree, "close key leaves browser")
 		ck.Eq(focusRail, c.focus, "previous focus remains selected")
 	}
+}
+
+func treeMemoryIDs(b *treeBrowser) []string {
+	var ids []string
+	for _, row := range b.rows {
+		if row.memory != nil {
+			ids = append(ids, row.id)
+		}
+	}
+	return ids
+}
+
+func TestTreeBrowserExactPathFollowsEveryPageToken(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	const first, second = "opaque:short/+=", "opaque:empty/#="
+	fullPage := make([]*rafikiv1.MemoryRow, memoryTreePageSize)
+	for i := range fullPage {
+		id := fmt.Sprintf("%03d", i)
+		fullPage[i] = &rafikiv1.MemoryRow{Id: id, Path: "work", Name: id}
+	}
+	s := &treeTestControl{
+		paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 201}, {Path: "work.branch", Memories: 1}},
+		page: func(q *rafikiv1.MemoryTreeRequest) (*rafikiv1.MemoryTreeResponse, error) {
+			switch q.GetPageToken() {
+			case "":
+				return &rafikiv1.MemoryTreeResponse{Memories: []*rafikiv1.MemoryRow{{Id: "first", Path: "work", Name: "first"}}, NextPageToken: first}, nil
+			case first:
+				return &rafikiv1.MemoryTreeResponse{Memories: []*rafikiv1.MemoryRow{{Id: "exclude", Path: "work.branch"}}, NextPageToken: second}, nil
+			case second:
+				return &rafikiv1.MemoryTreeResponse{Memories: fullPage}, nil
+			default:
+				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("unexpected token"))
+			}
+		},
+	}
+	c := openTreeTestCockpit(t, s)
+	cmd := treeKey(c, 'l')
+	for i := range 3 {
+		ck.Require().NotNil(cmd, "continuation for page %d", i)
+		_, cmd = c.Update(cmd())
+		if i < 2 {
+			ck.Eq(0, len(treeMemoryIDs(c.tree)), "no incomplete outline published")
+		}
+	}
+	ck.Nil(cmd, "empty token ends the walk even on a full page")
+	ck.Require().Eq(3, len(s.outlines), "three bounded requests")
+	for i, q := range s.outlines {
+		ck.Eq([]string{"", first, second}[i], q.GetPageToken(), "opaque token unchanged")
+		ck.Eq(int32(200), q.GetLimit(), "limit explicitly set on every page")
+		ck.Eq("work", q.GetPath(), "unchanged prefix")
+		ck.Eq(int32(1), q.GetDepth(), "exact-path projection uses depth one")
+		ck.True(q.GetOmitBody(), "walk requests previews only")
+	}
+	ids := treeMemoryIDs(c.tree)
+	ck.Require().Eq(201, len(ids), "exact path includes every matching row")
+	ck.Eq("first", ids[0], "short first page retained")
+	ck.Eq("199", ids[len(ids)-1], "last exact-path row retained")
+	ck.False(slices.Contains(ids, "exclude"), "descendant excluded without stopping its continuation")
+}
+
+func TestTreeBrowserFilterModes(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	// The fake daemon selects each mode's rows without client timestamp hints.
+	// A client-side age predicate would wrongly drop these matching rows.
+	s := &treeTestControl{
+		paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 2}, {Path: "work.folded.deep", Memories: 3}},
+		page: func(q *rafikiv1.MemoryTreeRequest) (*rafikiv1.MemoryTreeResponse, error) {
+			var mode string
+			switch {
+			case q.GetExpiredOnly():
+				mode = "expired"
+			case q.GetUnverifiedSince() != nil:
+				mode = "unverified"
+			case q.GetUnreadSince() != nil:
+				mode = "unread"
+			default:
+				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("filter missing"))
+			}
+			if q.GetPageToken() == "" {
+				return &rafikiv1.MemoryTreeResponse{Memories: []*rafikiv1.MemoryRow{{Id: mode, Path: "work", Name: mode}}, NextPageToken: "next:" + mode}, nil
+			}
+			if q.GetPageToken() != "next:"+mode {
+				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("wrong continuation"))
+			}
+			return &rafikiv1.MemoryTreeResponse{Memories: []*rafikiv1.MemoryRow{{Id: mode + "-deep", Path: "work.folded.deep", Name: mode + "-deep", VerifiedAt: timestamppb.Now(), ReadAt: timestamppb.Now()}}}, nil
+		},
+	}
+	c := openTreeTestCockpit(t, s)
+	for i, mode := range []treeFilter{treeExpired, treeUnverified, treeUnread} {
+		before := time.Now()
+		cmd := treeKey(c, 'f')
+		after := time.Now()
+		ck.Eq(mode, c.tree.mode, "filter mode cycles")
+		ck.Require().NotNil(cmd, "filter queries server")
+		_, next := c.Update(cmd())
+		ck.Require().NotNil(next, "short first page has continuation")
+		ck.Eq(0, len(treeMemoryIDs(c.tree)), "no partial filter results")
+		_, done := c.Update(next())
+		ck.Nil(done, "no extra call at terminal page")
+		ck.EqDeep([]string{mode.String(), mode.String() + "-deep"}, treeMemoryIDs(c.tree), "includes folded deep descendant")
+		ck.False(c.tree.nodes["work"].expanded, "filter does not expand path")
+		for _, q := range s.outlines[2*i : 2*i+2] {
+			ck.Eq("work", q.GetPath(), "selected subtree")
+			ck.Eq(int32(0), q.GetDepth(), "entire subtree, not depth one")
+			ck.Eq(int32(200), q.GetLimit(), "each filter page explicitly bounded")
+			ck.True(q.GetOmitBody(), "filters return previews")
+			ck.Eq(mode == treeExpired, q.GetExpiredOnly(), "expiry predicate")
+			ck.Eq(mode == treeUnverified, q.GetUnverifiedSince() != nil, "verification predicate")
+			ck.Eq(mode == treeUnread, q.GetUnreadSince() != nil, "read predicate")
+		}
+		first, nextPage := s.outlines[2*i], s.outlines[2*i+1]
+		ck.Eq("", first.GetPageToken(), "new mode starts without a token")
+		ck.Eq("next:"+mode.String(), nextPage.GetPageToken(), "opaque page token used verbatim")
+		for _, cutoff := range []struct {
+			days     int
+			one, two *timestamppb.Timestamp
+		}{{30, first.GetUnverifiedSince(), nextPage.GetUnverifiedSince()}, {90, first.GetUnreadSince(), nextPage.GetUnreadSince()}} {
+			if cutoff.one != nil {
+				stamp := cutoff.one.AsTime()
+				ck.Eq(stamp, cutoff.two.AsTime(), "fixed cutoff across pages")
+				ck.True(!stamp.Before(before.UTC().AddDate(0, 0, -cutoff.days)) && !stamp.After(after.UTC().AddDate(0, 0, -cutoff.days)), "correct cutoff")
+			}
+		}
+	}
+	ck.Nil(treeKey(c, 'D'), "filtered delete still asks first")
+	ck.StrContains(c.View().Content, "delete 5 memories under work? y/n", "destructive count comes from unfiltered MemoryPaths")
+	ck.Nil(treeKey(c, 'n'), "decline does not send a command")
+	ck.Nil(treeKey(c, 'y'), "cannot accept a canceled prompt")
+	ck.Eq(0, len(s.expected), "loading and navigating never delete anything")
+	ck.Nil(treeKey(c, 'f'), "return to all does not load folded paths")
+	ck.Eq(treeAll, c.tree.mode, "filter cycles back to all")
+	ck.Eq(0, len(treeMemoryIDs(c.tree)), "old matches are cleared")
+}
+
+func TestTreeBrowserFilterTransitionsDropSupersededPages(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	s := &treeTestControl{
+		paths: []*rafikiv1.MemoryPath{{Path: "a", Memories: 1}, {Path: "z", Memories: 1}},
+		page: func(q *rafikiv1.MemoryTreeRequest) (*rafikiv1.MemoryTreeResponse, error) {
+			if q.GetPath() == "a" && q.GetPageToken() != "" {
+				return nil, connect.NewError(connect.CodeUnavailable, errors.New("old page failed"))
+			}
+			if q.GetExpiredOnly() {
+				return &rafikiv1.MemoryTreeResponse{NextPageToken: "old-" + q.GetPath()}, nil
+			}
+			return &rafikiv1.MemoryTreeResponse{Memories: []*rafikiv1.MemoryRow{{Id: q.GetPath() + "-result", Path: q.GetPath() + ".folded", Name: "match"}}}, nil
+		},
+	}
+	c := openTreeTestCockpit(t, s)
+	_, aNext := c.Update(treeKey(c, 'f')())
+	ck.Require().NotNil(aNext, "a has a second page")
+	aFailure := aNext()
+	expiredZ := treeKey(c, 'j')
+	ck.Require().NotNil(expiredZ, "selecting another path starts a new walk")
+	oldMode := expiredZ()
+	_, next := c.Update(aFailure)
+	ck.Nil(next, "stale path error cannot continue or replace z")
+	ck.Eq("", c.notice, "stale path error ignored")
+
+	unverifiedZ := treeKey(c, 'f')
+	ck.Require().NotNil(unverifiedZ, "new mode starts a clean walk")
+	_, next = c.Update(oldMode)
+	ck.Nil(next, "stale mode success cannot enqueue its token")
+	c.Update(unverifiedZ())
+	ck.EqDeep([]string{"z-result"}, treeMemoryIDs(c.tree), "only active mode and path displayed")
+	ck.Nil(treeKey(c, 'j'), "selecting a matching leaf does not retarget the filter")
+	ck.Eq("z-result", c.tree.current().id, "filtered match selectable")
+	ck.Nil(treeKey(c, 'h'), "left returns to filter scope without a new request")
+	ck.Eq("z", c.tree.current().path, "back to selected subtree")
+
+	_, afterRefresh := c.Update(treeKey(c, 'r')())
+	ck.Require().NotNil(afterRefresh, "refresh reloads active subtree")
+	refreshReply := afterRefresh()
+	treeKey(c, '/')
+	c.Update(tea.PasteMsg{Content: "a"})
+	newPath := treeKey(c, tea.KeyEnter)
+	ck.Require().NotNil(newPath, "path filter moving selection reloads subtree")
+	_, next = c.Update(refreshReply)
+	ck.Nil(next, "old refresh result discarded after path filter changed")
+	c.Update(newPath())
+	ck.EqDeep([]string{"a-result"}, treeMemoryIDs(c.tree), "newly selected prefix owns results")
+	last := s.outlines[len(s.outlines)-1]
+	ck.Eq("a", last.GetPath(), "wire uses newly selected path")
+	ck.Eq("", last.GetPageToken(), "selection and refresh start at first page")
+	ck.Eq(0, len(s.expected)+len(s.bulk)+len(s.moves), "no read navigation issues mutations")
+}
+
+func TestTreeBrowserTruncatedPreviewFetchesFullDetailSeparately(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	body := "actual complete legacy body\n" + strings.Repeat("x", 20000)
+	s := &treeTestControl{
+		paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 1}},
+		rows:  []*rafikiv1.MemoryRow{{Id: "a", Path: "work", Name: "legacy", Body: "preview only", Truncated: true, Size: int32(len(body))}},
+		fresh: &rafikiv1.MemoryRow{Id: "a", Path: "work", Name: "legacy", Body: body, Size: int32(len(body))},
+	}
+	c := openTreeTestCockpit(t, s)
+	c.Update(treeKey(c, 'l')())
+	treeKey(c, 'j')
+	ck.StrContains(c.View().Content, "Truncated preview", "legacy outline labeled as truncated")
+	ck.StrContains(c.View().Content, fmt.Sprintf("Size: %d bytes", len(body)), "reports full byte size")
+	ck.Eq(0, s.gets, "selection alone does not fetch detail")
+	c.Update(treeKey(c, tea.KeyEnter)())
+	ck.Eq(1, s.gets, "explicit open uses GetMemory")
+	ck.Eq(body, c.tree.opened.GetBody(), "full detail installed")
+	ck.False(strings.Contains(c.View().Content, "Truncated preview"), "full detail uses no preview label")
+	ck.True(c.tree.current().memory.GetTruncated(), "full body never replaces cached outline")
+}
+
+func TestTreeBrowserMoveRejectsReplacementWithoutRetry(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c, s, _ := treeEditFixture(t, false)
+	s.moveSource = "a"
+	treeKey(c, 'm')
+	ck.Require().NotNil(c.treePrompt, "move captures selected row")
+	c.treePrompt.input.SetValue("archive/item")
+	s.moveSource = "replacement"
+	cmd := treeKey(c, tea.KeyEnter)
+	ck.Require().NotNil(cmd, "submit move")
+	_, next := c.Update(cmd())
+	ck.Nil(next, "failed precondition never retries unguarded")
+	ck.Require().Eq(1, len(s.moves), "only one attempt")
+	ck.Require().NotNil(s.moves[0].ExpectSourceId, "source ID explicitly present")
+	ck.Eq("a", s.moves[0].GetExpectSourceId(), "guard is the captured ID, not the replacement")
+	ck.Eq(1, s.gets, "no fresh lookup for a different move source")
+	ck.Eq(0, s.moved, "replacement preserved")
+	ck.StrContains(c.View().Content, "source changed; press r", "stale source notice")
+}
+
+func TestTreeBrowserFailedFilterWalkIsNotACompleteListing(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	s := &treeTestControl{
+		paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 2}},
+		page: func(q *rafikiv1.MemoryTreeRequest) (*rafikiv1.MemoryTreeResponse, error) {
+			if q.GetPageToken() == "" {
+				return &rafikiv1.MemoryTreeResponse{Memories: []*rafikiv1.MemoryRow{{Id: "partial", Path: "work"}}, NextPageToken: "continue"}, nil
+			}
+			return nil, connect.NewError(connect.CodeUnavailable, errors.New("page unavailable"))
+		},
+	}
+	c := openTreeTestCockpit(t, s)
+	_, more := c.Update(treeKey(c, 'f')())
+	ck.Require().NotNil(more, "continuation exists")
+	_, cmd := c.Update(more())
+	ck.Nil(cmd, "failed listing does not retry automatically")
+	ck.Eq(0, len(treeMemoryIDs(c.tree)), "no misleading partial results")
+	ck.StrContains(c.View().Content, "Subtree listing incomplete", "failure distinct from zero matches")
+	ck.StrContains(c.notice, "page unavailable", "RPC error shown")
+	ck.Eq(0, len(s.expected)+len(s.bulk), "failure triggers no deletion")
+	_, fresh := c.Update(treeKey(c, 'r')())
+	ck.Require().NotNil(fresh, "explicit refresh starts a new filter walk")
+	c.Update(fresh())
+	ck.Require().Eq(3, len(s.outlines), "only explicit refresh sends a third request")
+	ck.Eq("", s.outlines[2].GetPageToken(), "refresh discards failed walk's cursor")
 }

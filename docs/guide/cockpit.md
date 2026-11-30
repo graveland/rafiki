@@ -179,9 +179,10 @@ side is `ListConversations` in the [control protocol](../reference/control-proto
 
 Press `^Z` to open your profile's memory tree. The left column lists dotted
 paths and their subtree counts. The right column shows path details or the
-selected memory's metadata and outline. Open a memory to read its full body;
-opening it can update its last-read time and affect the unread filter on
-refresh. Use a profile with an owner to browse and edit memories.
+selected memory's metadata and outline. Open a memory to read its full body
+without updating its last-read time. A truncated legacy preview is labeled
+as such and shows the full byte size. Use a profile with an owner and a daemon
+that supports memory pagination and guarded moves.
 
 | Key | Action |
 |---|---|
@@ -199,11 +200,19 @@ refresh. Use a profile with an owner to browse and edit memories.
 | `r`, `^L` | Refresh the snapshot, or redraw the screen |
 | `Esc`, `^Z`, `^C` / `^D` | Close the browser (Esc cancels an open prompt) |
 
-Memory filters apply to the leaves of expanded paths: **all**, **expired**
-(past its validity deadline), **unverified** (never verified or more than 30
-days ago), and **unread** (never read or more than 90 days ago). Path filtering
-keeps ancestors of matches so you can expand down to them. If there is no
-selected path, `n` asks for `path/name`.
+**All** shows memories directly under each expanded path. The other modes
+query the selected path's entire subtree, including folded descendants:
+**expired** (at or past the validity deadline), **unverified** (last verified,
+or last updated if never verified, more than 30 days ago), and **unread**
+(never read or more than 90 days ago). Select another path to change scope;
+opening a matching memory does not change scope. A listing follows all pages
+before showing results, using the same time cutoff throughout. Press `r` to
+start a fresh listing of live data. The `/` path substring narrows the path
+rows and keeps their ancestors for navigation; the time filter still covers
+the selected subtree. If there is no selected path, `n` asks for `path/name`.
+
+A move applies only to the row selected when `m` opened the prompt. If that
+row has been replaced, refresh and select the intended source again.
 
 The editor is `$VISUAL`, then `$EDITOR`, then `vi`. Adding just one final
 newline is treated as no change. The cockpit edits a private temporary file;
@@ -224,10 +233,10 @@ pending draft before quitting the cockpit.
 
 Only `y` confirms a bulk delete; any other key cancels. A marked deletion
 includes folded or filtered rows, and the prompt counts how many are not
-shown. If the subtree count changed, nothing is
-deleted. The browser shows the current count and waits for a new `y`, even if
-the new count is zero. The count is not a snapshot of which memories are in
-the subtree.
+shown. Subtree deletion counts all memories in the path, not just filtered
+matches. If the count changed, nothing is deleted. The browser shows the
+current count and waits for a new `y`, even if the new count is zero. The count
+is not a snapshot of which memories are in the subtree.
 
 ## Reading the transcript
 
