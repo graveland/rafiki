@@ -985,7 +985,11 @@ class Client:
         return self._call("VerifyMemory", req, _gen.control_pb.VerifyMemoryResponse).memory
 
     def memory_paths(self, prefix: str = "", *, depth: int = 0) -> "list[_gen.control_pb.MemoryPath]":
-        """List all stored paths and unfiltered live counts under ``prefix``."""
+        """List all stored paths and unfiltered live counts under ``prefix``.
+
+        An expired caller deadline returns ``deadline_exceeded`` without a
+        page timeout message.
+        """
         req = _gen.control_pb.MemoryPathsRequest(prefix=prefix, depth=depth)
         return self._call("MemoryPaths", req, _gen.control_pb.MemoryPathsResponse).paths
 
@@ -1000,7 +1004,7 @@ class Client:
         previews follow the paths in the same page. Pass ``next_page_token``
         to fetch another page. An empty token means there is no next page.
         A page read that times out raises ``ConnectError`` with code
-        ``deadline_exceeded``.
+        ``deadline_exceeded`` and message ``memory path page timed out``.
         """
         req = _gen.control_pb.MemoryPathsRequest(
             prefix=prefix, depth=depth, children=children, include_memories=include_memories,

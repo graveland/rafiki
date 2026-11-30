@@ -320,7 +320,9 @@ one node expansion. Append `page.paths` first, then direct previews in
 `page.memories`, up to 200 combined. Pass `page.next_page_token` only to
 request the next page; an empty token ends the walk. For subtree deletion, use the target child row's `memories` as the expected
 count, not the number of loaded rows. A mismatch requires fresh user confirmation.
-A paged path read that times out raises `ConnectError` with code `deadline_exceeded`.
+A timed-out page raises `ConnectError` with code `deadline_exceeded` and
+message `memory path page timed out`. An expired caller deadline on unpaged
+`memory_paths` has the same code without the page timeout message.
 
 ## Time and the protocol epoch
 

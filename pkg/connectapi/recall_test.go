@@ -554,43 +554,51 @@ func TestMemoryRecallFilters(t *testing.T) {
 	ck.Eq(epoch, resp.Msg.GetHits()[0].GetValidUntil().AsTime())
 }
 
-// pathPageFailure returns the error produced by a path page read.
-type pathPageFailure struct {
+// memoryPathsFailure returns the error produced by a path read.
+type memoryPathsFailure struct {
 	RecallManager
 	err error
 }
 
-func (f pathPageFailure) MemoryPaths(context.Context, string, recall.PathsOpts) (recall.PathsPage, error) {
+func (f memoryPathsFailure) MemoryPaths(context.Context, string, recall.PathsOpts) (recall.PathsPage, error) {
 	return recall.PathsPage{}, f.err
 }
 
-func TestMemoryPathsPageDeadlineAndCancellationCodes(t *testing.T) {
+func TestMemoryPathsDeadlineAndCancellationCodes(t *testing.T) {
 	for _, tt := range []struct {
-		name   string
-		err    error
-		cancel bool
-		code   connect.Code
+		name      string
+		paged     bool
+		err       error
+		callerErr error
+		code      connect.Code
+		message   string
 	}{
-		{"page timeout", recall.ErrPathsPageTimeout, false, connect.CodeDeadlineExceeded},
-		{"context deadline", context.DeadlineExceeded, false, connect.CodeDeadlineExceeded},
-		{"caller canceled", context.Canceled, false, connect.CodeCanceled},
-		{"caller canceled during timeout", recall.ErrPathsPageTimeout, true, connect.CodeCanceled},
+		{"page timeout", true, recall.ErrPathsPageTimeout, nil, connect.CodeDeadlineExceeded, "memory path page timed out"},
+		{"paged caller deadline", true, context.DeadlineExceeded, context.DeadlineExceeded, connect.CodeDeadlineExceeded, "memory path page timed out"},
+		{"legacy caller deadline", false, context.DeadlineExceeded, context.DeadlineExceeded, connect.CodeDeadlineExceeded, "context deadline exceeded"},
+		{"paged cancellation", true, context.Canceled, nil, connect.CodeCanceled, "context canceled"},
+		{"legacy cancellation", false, context.Canceled, context.Canceled, connect.CodeCanceled, "context canceled"},
+		{"caller canceled during page timeout", true, recall.ErrPathsPageTimeout, context.Canceled, connect.CodeCanceled, "context canceled"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ck := assert.NewAborting(t)
 			s := new(Server)
-			s.SetRecallManager(pathPageFailure{err: tt.err})
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			if tt.cancel {
+			s.SetRecallManager(memoryPathsFailure{err: fmt.Errorf("read memory paths: %w", tt.err)})
+			ctx := t.Context()
+			switch tt.callerErr {
+			case context.Canceled:
+				canceled, cancel := context.WithCancel(ctx)
 				cancel()
+				ctx = canceled
+			case context.DeadlineExceeded:
+				expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+				ctx = expired
 			}
-			res, err := s.MemoryPaths(ctx, connect.NewRequest(&rafikiv1.MemoryPathsRequest{Children: true}))
+			res, err := s.MemoryPaths(ctx, connect.NewRequest(&rafikiv1.MemoryPathsRequest{Children: tt.paged}))
 			ck.Nil(res)
 			ck.Eq(tt.code, connect.CodeOf(err))
-			if tt.code == connect.CodeDeadlineExceeded {
-				ck.StrContains(err.Error(), "memory path page timed out")
-			}
+			ck.Eq(tt.message, ck.ErrorAs[*connect.Error](err).Message())
 		})
 	}
 }

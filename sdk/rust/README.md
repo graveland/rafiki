@@ -611,7 +611,9 @@ memory previews combined, paths first. Repeat the query with `page_token`
 from `next_page_token` to fetch one more page. An empty token ends the walk.
 For subtree deletion, the target child row's `memories` is the expected count,
 not the number of loaded rows. A mismatch requires fresh user confirmation.
-A timed-out paged path read returns Connect `deadline_exceeded`.
+A timed-out page returns Connect `deadline_exceeded` with message
+`memory path page timed out`. An expired caller deadline on an unpaged
+`MemoryPathsRequest` has the same code without the page timeout message.
 
 The generated Control client includes the memory edit, append, verify, path
 listing, move, copy, and bulk or subtree tombstone RPCs. Its request and

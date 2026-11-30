@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/multigres/testkit/assert"
 
@@ -269,6 +270,30 @@ func TestMemoryPathsPageStatementTimeout(t *testing.T) {
 	callerCtx, cancelCaller := context.WithCancel(ctx)
 	cancelCaller()
 	ck.ErrorIs(pathsPageError(callerCtx, dbErr), context.Canceled, "caller cancellation wins if both signals occur")
+}
+
+func TestMemoryPathsPageBoundsPoolWait(t *testing.T) {
+	ck := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	cfg := st.pool.Config()
+	cfg.MaxConns, cfg.MinConns, cfg.MinIdleConns = 1, 0, 0
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	ck.NoError(err)
+	t.Cleanup(pool.Close)
+	conn, err := pool.Acquire(t.Context())
+	ck.NoError(err)
+	defer conn.Release()
+
+	// Exhaust the pool so the request waits before any SQL runs. PostgreSQL's
+	// statement timeout cannot mask a missing Go timeout on this path.
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = New(pool).MemoryPathsPage(ctx, owner, "", recall.PathsOpts{Children: true})
+	elapsed := time.Since(start)
+	ck.ErrorIs(err, recall.ErrPathsPageTimeout)
+	ck.NoError(ctx.Err(), "the page must time out before its caller")
+	ck.True(elapsed >= 5*time.Second && elapsed < 6*time.Second, "expected a five-second pool wait, got %v", elapsed)
 }
 
 func TestMemoryPathsPageContextDeadline(t *testing.T) {

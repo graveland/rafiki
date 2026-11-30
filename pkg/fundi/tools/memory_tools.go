@@ -564,7 +564,7 @@ func memoryDeleteTreeBlueprint() Tool {
 		ExpectCount *int32 `json:"expect_count"`
 	}
 	return memoryBlueprint[args]{name: name,
-		description: "Tombstone every live memory at or below a path. List first with memory_paths, then pass expect_count. A mismatch deletes nothing and returns the actual live count.",
+		description: "Tombstone every live memory at or below a path. Call memory_paths with prefix set to the target path and omit depth. It returns counts per stored path, so sum all counts at and below the target and pass the total as expect_count. A mismatch deletes nothing and returns the actual live count.",
 		schema: Schema{Type: "object", Properties: []SchemaProperty{
 			{Name: "path", Type: "string", Description: "Path of the subtree to delete."},
 			{Name: "expect_count", Type: "integer", Description: "Expected live memory count, explicitly including zero."},

@@ -467,16 +467,20 @@ func (s *Server) MemoryPaths(ctx context.Context, req *connect.Request[rafikiv1.
 	if err != nil {
 		return nil, err
 	}
-	page, err := m.MemoryPaths(ctx, req.Msg.GetPrefix(), recall.PathsOpts{
+	opts := recall.PathsOpts{
 		Depth: int(req.Msg.GetDepth()), Children: req.Msg.GetChildren(), IncludeMemories: req.Msg.GetIncludeMemories(),
 		Limit: int(req.Msg.GetLimit()), PageToken: req.Msg.GetPageToken(),
-	})
+	}
+	page, err := m.MemoryPaths(ctx, req.Msg.GetPrefix(), opts)
 	if err != nil {
 		switch {
 		case errors.Is(ctx.Err(), context.Canceled), errors.Is(err, context.Canceled):
 			return nil, connect.NewError(connect.CodeCanceled, context.Canceled)
 		case errors.Is(err, recall.ErrPathsPageTimeout), errors.Is(err, context.DeadlineExceeded):
-			return nil, connect.NewError(connect.CodeDeadlineExceeded, recall.ErrPathsPageTimeout)
+			if opts.Paged() {
+				return nil, connect.NewError(connect.CodeDeadlineExceeded, recall.ErrPathsPageTimeout)
+			}
+			return nil, connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded)
 		default:
 			return nil, recallError(err)
 		}

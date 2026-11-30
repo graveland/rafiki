@@ -1039,8 +1039,9 @@ reads. The combined page is at most `limit` rows and is subject to the 16 MiB
 wire budget. A row too large to fit alone is refused rather than skipped.
 A paged read that exceeds its five-second deadline or PostgreSQL statement
 timeout returns `CodeDeadlineExceeded` with `memory path page timed out`.
-Caller cancellation is not a page timeout. Children or a non-empty token
-defaults a zero limit to 200; limits
+An unpaged read whose caller deadline expires returns `CodeDeadlineExceeded`
+with `context deadline exceeded`. Caller cancellation returns `CodeCanceled`
+in either mode. Children or a non-empty token defaults a zero limit to 200; limits
 outside 0 through 200, `include_memories` without `children`, and nonzero
 `depth` in children mode are invalid.
 
