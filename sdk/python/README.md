@@ -274,13 +274,13 @@ for msg in c.receive():                        # the inbox, streamed
     print(msg.text.text, msg.text.message_ids)
 ```
 
-The daemon limits memory bodies to 16,384 bytes; use `meta.ref` to point to a
-larger document. A path under `child` must start with `child.c_<id>`. A put
-updates the live row in place, and an identical put confirms it without
-changing its update timestamp. Getting a memory or expanding a memory hit
+A put with a body over 16,384 bytes returns `InvalidArgument`; use `meta.ref`
+to point to a larger document. Puts under `child` require `child.c_<id>`,
+while reads, tree listings, and deletes still accept bare `child` and legacy
+child paths. A put updates the live row in place, clears any expiry, and
+refreshes verification without changing the update timestamp on identical puts. Getting a memory or expanding a memory hit
 refreshes its stored read timestamp only if unset or older than an hour.
 Listing or searching does not refresh it.
-
 
 ## Time and the protocol epoch
 

@@ -151,7 +151,7 @@ func TestRecallUnavailableWhenUnwired(t *testing.T) {
 	}
 }
 
-// TestRecallErrorMapping pins recallError over the store's four sentinels
+// TestRecallErrorMapping pins recallError over the store's sentinels
 // (wrapped, so errors.Is is what carries the mapping) plus the fallback: an
 // unknown error is a store failure, CodeInternal.
 func TestRecallErrorMapping(t *testing.T) {
@@ -183,6 +183,18 @@ func TestRecallErrorMapping(t *testing.T) {
 				f.putErr = mgrErr
 				_, err := s.PutMemory(context.Background(),
 					connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "bad path", Name: "b"}))
+				return err
+			},
+		},
+		{
+			name:    "oversized body",
+			err:     fmt.Errorf("put: %w; use meta.ref", recall.ErrBodyTooLarge),
+			want:    connect.CodeInvalidArgument,
+			wantErr: recall.ErrBodyTooLarge,
+			fn: func(s *Server, f *fakeRecall, mgrErr error) error {
+				f.putErr = mgrErr
+				_, err := s.PutMemory(context.Background(),
+					connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a", Name: "b"}))
 				return err
 			},
 		},

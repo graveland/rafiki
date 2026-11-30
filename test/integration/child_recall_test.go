@@ -272,6 +272,12 @@ func TestChildRecallWritesAreTheOwners(t *testing.T) {
 	const path, name, body = "child-writes", "written-by-child", "the child wrote this"
 	putRecallMemory(t, client, ctx, mcpToken, path, name, body)
 
+	_, err := client.PutMemory(ctx, authorize(mcpToken, connect.NewRequest(&rafikiv1.PutMemoryRequest{
+		Path: path, Name: name, Body: strings.Repeat("x", recall.MemoryBodyMaxBytes+1),
+	})))
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "oversized PutMemory is a caller fault")
+	ck.True(strings.Contains(err.Error(), "meta.ref"), "oversized PutMemory suggests a reference: %v", err)
+
 	// The OWNER's credential reads the child's memory back.
 	ownerResp, err := client.GetMemory(ctx, authorize(tokenA, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: path, Name: name})))
 	ck.NoError(err, "owner GetMemory of the child's memory")

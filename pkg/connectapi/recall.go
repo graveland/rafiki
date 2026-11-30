@@ -68,7 +68,7 @@ func (s *Server) recallManager() (RecallManager, error) {
 var ErrNoBackfillBudget = errors.New("recall backfill: a positive max_cost_usd is required")
 
 // recallError maps a manager failure onto a Connect code: an unknown row is
-// CodeNotFound, a bad memory path or a missing owner is the caller's fault
+// CodeNotFound, a bad memory path, oversized body or missing owner is the caller's fault
 // (CodeInvalidArgument), a scope that admits nothing is CodePermissionDenied,
 // a database without the pg_textsearch extension is CodeUnavailable (the
 // deployment's gap, not the caller's), and everything else — a store failure —
@@ -77,7 +77,7 @@ func recallError(err error) error {
 	switch {
 	case errors.Is(err, recall.ErrNotFound):
 		return connect.NewError(connect.CodeNotFound, err)
-	case errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrNoOwner):
+	case errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrNoOwner), errors.Is(err, recall.ErrBodyTooLarge):
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	case errors.Is(err, recall.ErrInvalidScope):
 		return connect.NewError(connect.CodePermissionDenied, err)

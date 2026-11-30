@@ -2,8 +2,8 @@
 
 // Package recalldb is the Postgres implementation of recall.Store: memory
 // CRUD, per-source BM25 and vector search, context expansion, the background
-// indexer's working set, summaries, and shared state. Schema comes from
-// migration 0036.
+// indexer's working set, summaries, and shared state. Migration 0036 defines
+// the base schema; 0078 adds memory versioning, staleness, and the body cap.
 package recalldb
 
 import (
@@ -192,7 +192,7 @@ const memoryColumnsAfterBody = `, meta, created_at, updated_at, version, verifie
 const memoryInsert = `INSERT INTO conversations.memory AS m
  (owner_user_id, path, name, body, meta, valid_until, verified_at, version,
   updated_by_child_id, updated_by_conversation_id)
- VALUES ($1::uuid, $2::ltree, $3, $4, $5::jsonb, $6, $7, $8, nullif($9, ''), nullif($10, '')::uuid)`
+ VALUES ($1::uuid, $2::ltree, $3, $4, $5::jsonb, $6, now(), $7, nullif($8, ''), nullif($9, '')::uuid)`
 
 const memoryConflict = ` ON CONFLICT (owner_user_id, path, name) WHERE deleted_at IS NULL`
 
@@ -203,7 +203,7 @@ const memoryUpsert = memoryInsert + memoryConflict + ` DO UPDATE SET
  body = excluded.body, meta = excluded.meta, valid_until = excluded.valid_until,
  version = CASE WHEN ` + memoryChanged + ` THEN m.version + 1 ELSE m.version END,
  updated_at = CASE WHEN ` + memoryChanged + ` THEN now() ELSE m.updated_at END,
- verified_at = CASE WHEN ` + memoryChanged + ` THEN m.verified_at ELSE now() END,
+ verified_at = excluded.verified_at,
  updated_by_child_id = CASE WHEN ` + memoryChanged + ` THEN excluded.updated_by_child_id ELSE m.updated_by_child_id END,
  updated_by_conversation_id = CASE WHEN ` + memoryChanged + ` THEN excluded.updated_by_conversation_id ELSE m.updated_by_conversation_id END,
  embedding = CASE WHEN m.body IS DISTINCT FROM excluded.body THEN NULL ELSE m.embedding END,
@@ -221,9 +221,13 @@ func validMemoryKey(owner, path, name string) error {
 
 func checkMemorySize(n int) error {
 	if n > recall.MemoryBodyMaxBytes {
-		return fmt.Errorf("%w: %d bytes exceeds %d; store a short description and point at the full document with meta.ref", recall.ErrBodyTooLarge, n, recall.MemoryBodyMaxBytes)
+		return memorySizeError(n)
 	}
 	return nil
+}
+
+func memorySizeError(n int) error {
+	return fmt.Errorf("%w: %d bytes exceeds %d; store a short description and point at the full document with meta.ref", recall.ErrBodyTooLarge, n, recall.MemoryBodyMaxBytes)
 }
 
 type memoryQuerier interface {
@@ -238,10 +242,15 @@ func writeMemory(ctx context.Context, db memoryQuerier, query, owner string, m r
 		m.Meta = []byte("{}")
 	}
 	out, err := scanMemory(db.QueryRow(ctx, query+` RETURNING `+memoryColumns,
-		owner, m.Path, m.Name, m.Body, m.Meta, m.ValidUntil, m.VerifiedAt, m.Version, w.ChildID, w.ConversationID))
+		owner, m.Path, m.Name, m.Body, m.Meta, m.ValidUntil, m.Version, w.ChildID, w.ConversationID))
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "memory_live_key" {
-		return recall.Memory{}, recall.ErrExists
+	if errors.As(err, &pgErr) {
+		switch {
+		case pgErr.Code == "23505" && pgErr.ConstraintName == "memory_live_key":
+			return recall.Memory{}, recall.ErrExists
+		case pgErr.Code == "23514" && pgErr.Message == "memory body exceeds 16384 bytes":
+			return recall.Memory{}, memorySizeError(len(m.Body))
+		}
 	}
 	return out, err
 }
@@ -271,7 +280,10 @@ func (s *Store) PutMemory(ctx context.Context, owner string, m recall.Memory, o 
 	if err := checkMemorySize(len(m.Body)); err != nil {
 		return recall.Memory{}, err
 	}
-	m.Version, m.VerifiedAt = 1, nil
+	if err := recall.ValidWritePath(m.Path); err != nil {
+		return recall.Memory{}, err
+	}
+	m.Version = 1
 	if o.ExpectVersion == nil {
 		return writeMemory(ctx, s.pool, memoryUpsert, owner, m, o.Writer)
 	}
@@ -305,6 +317,9 @@ func (s *Store) EditMemory(ctx context.Context, owner, path, name, oldString, ne
 		if err != nil {
 			return recall.Memory{}, err
 		}
+		if oldString == "" {
+			return recall.Memory{}, recall.ErrEditEmptyMatch
+		}
 		switch strings.Count(m.Body, oldString) {
 		case 0:
 			return recall.Memory{}, recall.ErrEditNoMatch
@@ -332,6 +347,9 @@ func (s *Store) AppendMemory(ctx context.Context, owner, path, name, text string
 		for {
 			m, err := lockMemory(ctx, tx, owner, path, name)
 			if errors.Is(err, recall.ErrNotFound) {
+				if err := recall.ValidWritePath(path); err != nil {
+					return recall.Memory{}, err
+				}
 				m = recall.Memory{Path: path, Name: name, Body: text, Version: 1}
 				out, err := writeMemory(ctx, tx, memoryInsert+memoryConflict+` DO NOTHING`, owner, m, w)
 				if errors.Is(err, recall.ErrNotFound) {
@@ -485,6 +503,9 @@ func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, t
 	if err := validMemoryKey(owner, toPath, toName); err != nil {
 		return recall.Memory{}, err
 	}
+	if err := recall.ValidWritePath(toPath); err != nil {
+		return recall.Memory{}, err
+	}
 	return s.memoryTx(ctx, func(tx pgx.Tx) (recall.Memory, error) {
 		src, err := lockMemory(ctx, tx, owner, fromPath, fromName)
 		if err != nil {
@@ -536,15 +557,22 @@ func (s *Store) DeleteMemoryTree(ctx context.Context, owner, path string) (int, 
 }
 
 // DeleteMemoriesByID tombstones only the owner's live rows among ids.
+// Malformed and unknown IDs are ignored.
 func (s *Store) DeleteMemoriesByID(ctx context.Context, owner string, ids []string) (int, error) {
 	if owner == "" {
 		return 0, recall.ErrNoOwner
 	}
-	if len(ids) == 0 {
+	valid := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if parsed, err := uuid.Parse(id); err == nil {
+			valid = append(valid, parsed.String())
+		}
+	}
+	if len(valid) == 0 {
 		return 0, nil
 	}
 	tag, err := s.pool.Exec(ctx, `UPDATE conversations.memory SET deleted_at = now()
- WHERE owner_user_id = $1::uuid AND deleted_at IS NULL AND id = ANY($2::text[]::uuid[])`, owner, ids)
+ WHERE owner_user_id = $1::uuid AND deleted_at IS NULL AND id = ANY($2::text[]::uuid[])`, owner, valid)
 	return int(tag.RowsAffected()), err
 }
 

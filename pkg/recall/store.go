@@ -72,6 +72,7 @@ var (
 	ErrBodyTooLarge    = errors.New("recall: memory body too large")
 	ErrVersionMismatch = errors.New("recall: memory version mismatch")
 	ErrExists          = errors.New("recall: memory already exists")
+	ErrEditEmptyMatch  = errors.New("recall: old_string must not be empty")
 	ErrEditNoMatch     = errors.New("recall: old_string not found in memory body")
 	ErrEditAmbiguous   = errors.New("recall: old_string matches more than once")
 	ErrEditNoop        = errors.New("recall: old_string and new_string are identical")

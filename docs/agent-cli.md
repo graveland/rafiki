@@ -1292,7 +1292,12 @@ rafiki memory status
 - **`memory put`** resolves the body from `--body`, else `--file` (`-` reads
   stdin), else piped stdin; `--meta` must be valid JSON (an object is
   conventional, but any valid JSON is accepted). A path is 1+
-  dot-separated labels (`[A-Za-z0-9_-]`); the daemon tombstones deletes.
+  dot-separated labels (`[A-Za-z0-9_-]`, 1 to 256 characters each). Puts
+  starting with `child` require `c_` plus ASCII letters or digits as the
+  second label; reads, trees, and deletes still accept bare `child` and
+  legacy child paths. The daemon rejects bodies larger than 16,384 bytes
+  with `InvalidArgument`; store a short description and point to the full
+  document with `--meta '{"ref":"..."}'`. Deletes leave tombstones.
 - **`memory status`** reads the index: conversation/window/summary/memory
   counts, unembedded windows, pending summaries, the running total of
   summary spend, and the embedding and summarizer models (empty when

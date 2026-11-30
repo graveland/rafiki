@@ -891,10 +891,11 @@ class Client:
     def memory_put(self, path: str, name: str, body: str, meta=None) -> _gen.control_pb.MemoryRow:
         """Save or replace a memory at ``(path, name)`` under the caller's
         owner. ``meta`` is any JSON-serialisable object (default ``{}``).
-        The daemon caps ``body`` at 16,384 bytes. Use ``meta["ref"]`` to
-        point to a larger document. Paths under ``child`` must begin with
-        ``child.c_<id>``. A replacement updates the live row in place; an
-        identical put confirms it without changing its update timestamp."""
+        A body over 16,384 bytes returns InvalidArgument. Use ``meta["ref"]``
+        to point to a larger document. Puts under ``child`` require
+        ``child.c_<id>``; reads, listings, and deletes accept legacy paths.
+        A put replaces the live row in place, clears any expiry, and refreshes
+        verification without changing the update timestamp on identical puts."""
         req = _gen.control_pb.PutMemoryRequest(
             path=path, name=name, body=body, meta_json="" if meta is None else json.dumps(meta)
         )

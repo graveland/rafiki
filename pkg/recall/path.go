@@ -13,13 +13,22 @@ var childPathID = regexp.MustCompile(`^c_[A-Za-z0-9]+$`)
 // the offending label.
 func ValidPath(p string) error {
 	labels := strings.Split(p, ".")
-	if labels[0] == "child" && (len(labels) < 2 || !childPathID.MatchString(labels[1])) {
-		return fmt.Errorf("%w: under child the second label must be a child id (c_...)", ErrInvalidPath)
-	}
 	for _, label := range labels {
 		if !validLabel(label) {
 			return fmt.Errorf("%w: label %q", ErrInvalidPath, label)
 		}
+	}
+	return nil
+}
+
+// ValidWritePath checks a new memory destination, including the child root rule.
+func ValidWritePath(p string) error {
+	if err := ValidPath(p); err != nil {
+		return err
+	}
+	labels := strings.SplitN(p, ".", 3)
+	if labels[0] == "child" && (len(labels) < 2 || !childPathID.MatchString(labels[1])) {
+		return fmt.Errorf("%w: under child the second label must be a child id (c_...)", ErrInvalidPath)
 	}
 	return nil
 }
