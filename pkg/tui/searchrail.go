@@ -322,29 +322,29 @@ func (s *searchRail) move(delta int) *searchPage {
 	}
 	s.cursor = min(max(s.cursor+delta, 0), len(s.rows)-1)
 	parent := s.rows[s.cursor].l.GetParentConversationId()
-	cur, more := s.next[parent]
-	if !more || cur == "" || s.loading[parent] {
-		return nil
-	}
-	if s.levelEnd(s.cursor)-s.cursor > searchPrefetch {
+	cur := s.next[parent]
+	if !prefetchLevel(cur, s.loading[parent], s.cursor, len(s.rows), func(i int) bool {
+		return s.rows[i].l.GetParentConversationId() == parent
+	}) {
 		return nil
 	}
 	s.loading[parent] = true
 	return &searchPage{parent: parent, cursor: cur}
 }
 
-// levelEnd is the row index of the cursor level's last loaded row: the last
-// visible row sharing the cursor row's parent. The cursor row is itself one
-// of them, so the answer is never before the cursor.
-func (s *searchRail) levelEnd(from int) int {
-	parent := s.rows[from].l.GetParentConversationId()
-	end := from
-	for i := from; i < len(s.rows); i++ {
-		if s.rows[i].l.GetParentConversationId() == parent {
-			end = i
+// prefetchLevel measures visible row distance to the last sibling of the
+// cursor, including intervening expanded rows in that distance. Callers
+// reserve the level before returning a command and own reply freshness.
+func prefetchLevel(token string, loading bool, cursor, rows int, sameLevel func(int) bool) bool {
+	if token == "" || loading {
+		return false
+	}
+	for i := cursor + searchPrefetch + 1; i < rows; i++ {
+		if sameLevel(i) {
+			return false
 		}
 	}
-	return end
+	return true
 }
 
 // cursorRow is the row the cursor rests on, or nil when nothing is loaded.

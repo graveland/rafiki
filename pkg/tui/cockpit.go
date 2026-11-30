@@ -2238,19 +2238,16 @@ func (c *Cockpit) treeReadCmd(q treeRead) tea.Cmd {
 		r := treeReadResult{request: q}
 		switch q.kind {
 		case treePaths:
-			resp, err := client.MemoryPaths(ctx, connect.NewRequest(&rafikiv1.MemoryPathsRequest{}))
+			resp, err := client.MemoryPaths(ctx, connect.NewRequest(&rafikiv1.MemoryPathsRequest{
+				Prefix: q.path, Children: true, IncludeMemories: true, Limit: memoryTreePageSize, PageToken: q.token,
+			}))
 			r.err = err
 			if err == nil {
-				r.paths = resp.Msg.GetPaths()
+				r.paths, r.leaves, r.next = resp.Msg.GetPaths(), resp.Msg.GetMemories(), resp.Msg.GetNextPageToken()
 			}
-		case treeLeaves, treeFiltered:
-			// Exact-path walks consume depth-one pages and retain only the
-			// requested path. Filtered walks use the full selected subtree.
+		case treeFiltered:
 			wire := &rafikiv1.MemoryTreeRequest{
 				Path: q.path, OmitBody: true, Limit: memoryTreePageSize, PageToken: q.token,
-			}
-			if q.kind == treeLeaves {
-				wire.Depth = 1
 			}
 			switch q.mode {
 			case treeExpired:
@@ -2283,8 +2280,7 @@ func (c *Cockpit) applyTreeRead(msg treeReadMsg) tea.Cmd {
 	if c.tree == nil || c.tree != msg.browser {
 		return nil
 	}
-	requests, ok := c.tree.applyRead(&msg.result, time.Now())
-	if !ok {
+	if !c.tree.applyRead(&msg.result) {
 		return nil
 	}
 	if msg.result.err != nil {
@@ -2295,15 +2291,7 @@ func (c *Cockpit) applyTreeRead(msg treeReadMsg) tea.Cmd {
 		row := msg.result.memory
 		return c.startTreeEditor(treeEdit{base: row, body: row.GetBody()})
 	}
-	return c.treeReadCmds(requests)
-}
-
-func (c *Cockpit) treeReadCmds(requests []treeRead) tea.Cmd {
-	cmds := make([]tea.Cmd, 0, len(requests))
-	for _, q := range requests {
-		cmds = append(cmds, c.treeReadCmd(q))
-	}
-	return tea.Batch(cmds...)
+	return nil
 }
 
 type treeMutationResult struct {
@@ -2438,13 +2426,13 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "esc":
 		return c.closeTree()
 	case "up", "k":
-		b.move(-1)
+		req = b.move(-1)
 	case "down", "j":
-		b.move(1)
+		req = b.move(1)
 	case "enter", "right", "l":
 		req = b.open(false)
 		if line.node != nil && b.mode != treeAll {
-			return c.treeReadCmds(b.syncFilter(now))
+			req = b.openFilter(now, false)
 		}
 	case "left", "h":
 		b.fold()
@@ -2493,8 +2481,8 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			c.setNotice("press d again to delete " + line.path + "/" + line.memory.GetName())
 		}
 	case "D":
-		if node := b.nodes[line.path]; line.path != "" && node != nil {
-			c.treeAsk = &treeAsk{path: line.path, count: node.total}
+		if line.node != nil && line.path != "" {
+			c.treeAsk = &treeAsk{path: line.path, count: line.node.total}
 		}
 	case "space":
 		if line.memory != nil {
@@ -2520,11 +2508,16 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			c.treeAsk = &treeAsk{ids: ids, hidden: len(ids) - visible}
 		}
 	case "f":
-		return c.treeReadCmds(b.cycleFilter(now))
+		req = b.cycleFilter(now)
 	case "/":
 		return c.promptTree("filter", "Path contains: ", b.query)
 	case "r":
-		return c.treeReadCmd(b.refresh())
+		if line.filtered {
+			b.selectLine(treeSelection{path: b.filtered.query.path})
+		}
+		if req = b.openFilter(now, true); req == nil {
+			return c.treeReadCmd(b.refresh())
+		}
 	case "ctrl+l":
 		return c.redrawScreen()
 	}
@@ -2572,7 +2565,7 @@ func (c *Cockpit) handleTreePrompt(msg tea.KeyPressMsg) tea.Cmd {
 			c.tree.query = strings.ToLower(strings.TrimSpace(p.input.Value()))
 			c.tree.rebuild()
 			if f := c.tree.filtered; f != nil && !slices.ContainsFunc(c.tree.rows, func(line treeLine) bool {
-				return line.node != nil && line.path == f.path
+				return line.node != nil && line.path == f.query.path
 			}) {
 				c.tree.clearFiltered()
 			}

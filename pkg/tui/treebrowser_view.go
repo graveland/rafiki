@@ -35,7 +35,7 @@ func (c *Cockpit) treeView() string {
 	b := c.tree
 	header := "Memory tree | filter: " + b.mode.String()
 	if b.filtered != nil {
-		header += " | under " + b.filtered.path
+		header += " | under " + b.filtered.query.path
 	}
 	if b.query != "" {
 		header += " | path: " + b.query
@@ -103,10 +103,10 @@ func (b *treeBrowser) rowText(line treeLine) string {
 			mark = "*"
 		}
 		name := line.memory.GetName()
-		if b.filtered != nil {
-			indent = strings.Repeat("  ", strings.Count(b.filtered.path, "."))
-			if line.path != b.filtered.path {
-				name = strings.TrimPrefix(line.path, b.filtered.path+".") + "/" + name
+		if line.filtered {
+			indent = strings.Repeat("  ", strings.Count(b.filtered.query.path, "."))
+			if line.path != b.filtered.query.path {
+				name = strings.TrimPrefix(line.path, b.filtered.query.path+".") + "/" + name
 			}
 		}
 		return indent + "  " + mark + " " + sanitizeControlChars(name)
@@ -133,8 +133,10 @@ func (b *treeBrowser) width(width int) int {
 func (b *treeBrowser) railView(width, height int) string {
 	if len(b.rows) == 0 {
 		switch {
-		case b.loading:
-			return "Loading paths…"
+		case b.nodes[""].level.pending != 0:
+			return "Loading memories…"
+		case b.nodes[""].level.failed:
+			return "Memory listing incomplete; press r to refresh"
 		case b.query != "":
 			return "No matching paths"
 		default:
@@ -146,7 +148,7 @@ func (b *treeBrowser) railView(width, height int) string {
 	var rows []string
 	markers := visible < len(b.rows) && height >= 3
 	if markers {
-		rows = append(rows, strings.TrimSuffix(railMarker("↑", top), "\n"))
+		rows = append(rows, treeScrollMarker("↑", top))
 	}
 	for i, line := range b.rows[top : top+visible] {
 		label := b.rowText(line)
@@ -157,9 +159,16 @@ func (b *treeBrowser) railView(width, height int) string {
 		}
 	}
 	if markers {
-		rows = append(rows, strings.TrimSuffix(railMarker("↓", len(b.rows)-top-visible), "\n"))
+		rows = append(rows, treeScrollMarker("↓", len(b.rows)-top-visible))
 	}
 	return strings.Join(rows, "\n")
+}
+
+func treeScrollMarker(arrow string, hidden int) string {
+	if hidden == 0 {
+		return ""
+	}
+	return styleMeta.Render(arrow)
 }
 
 func treeTimestamp(ts *timestamppb.Timestamp) string {
@@ -200,18 +209,18 @@ func (b *treeBrowser) detailView(width, height int) string {
 			treeTimestamp(m.GetUpdatedAt()), treeTimestamp(m.GetVerifiedAt()), treeTimestamp(m.GetValidUntil()),
 			treeTimestamp(m.GetReadAt()), writer, meta, body)
 	case line.node != nil:
-		text = fmt.Sprintf("%s\n%d here | %d in subtree\nLast update: %s", line.path, line.node.direct, line.node.total, treeTimestamp(line.node.updated))
-		if line.node.walk != nil {
+		text = fmt.Sprintf("%s\n%d in subtree\nLast update: %s", line.path, line.node.total, treeTimestamp(line.node.updated))
+		if line.node.level.pending != 0 {
 			text += "\nLoading memories…"
 		}
-		if f := b.filtered; f != nil && f.path == line.path {
+		if f := b.filtered; f != nil && f.query.path == line.path {
 			switch {
-			case f.walk != nil:
+			case f.level.pending != 0:
 				text += "\nLoading subtree matches…"
-			case f.complete:
-				text += fmt.Sprintf("\n%d matching memories in subtree", len(f.rows))
-			default:
+			case f.level.failed:
 				text += "\nSubtree listing incomplete; press r to refresh"
+			case f.level.loaded && f.level.next == "":
+				text += fmt.Sprintf("\n%d matching memories in subtree", len(f.level.leaves))
 			}
 		}
 	default:

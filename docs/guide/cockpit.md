@@ -200,16 +200,25 @@ that supports memory pagination and guarded moves.
 | `r`, `^L` | Refresh the snapshot, or redraw the screen |
 | `Esc`, `^Z`, `^C` / `^D` | Close the browser (Esc cancels an open prompt) |
 
-**All** shows memories directly under each expanded path. The other modes
-query the selected path's entire subtree, including folded descendants:
-**expired** (at or past the validity deadline), **unverified** (last verified,
-or last updated if never verified, more than 30 days ago), and **unread**
-(never read or more than 90 days ago). Open a path to change scope; moving
-the cursor or opening a matching memory does not change scope. A listing follows all pages
-before showing results, using the same time cutoff throughout. Press `r` to
-start a fresh listing of live data. The `/` path substring narrows the path
-rows and keeps their ancestors for navigation; the time filter still covers
-the selected subtree. If there is no selected path, `n` asks for `path/name`.
+**All** starts with the owner root. Opening the browser or expanding an
+unloaded path fetches one page of up to 200 entries: child paths first, then
+memories stored directly at that level. Folded levels keep pages already
+loaded. Moving the cursor within ten visible rows of the last loaded row at
+its own level fetches one more page if one is available. Other levels do not
+advance, and a page arriving never fetches the next one. There is no load-more
+row. Press `r` in All to start again from a fresh root page.
+
+The time modes query the selected path's entire subtree, including folded
+descendants: **expired** (at or past the validity deadline), **unverified**
+(last verified, or last updated if never verified, more than 30 days ago), and
+**unread** (never read or more than 90 days ago). Open a path to change scope;
+moving the cursor or opening a matching memory does not change scope. Move
+near the end of the shown matches to fetch the next page. Each page uses the
+same time cutoff. Press `r` in a time mode to restart the selected subtree
+query. The `/` path substring narrows already loaded paths and keeps their
+ancestors for navigation; clear it to browse unlisted branches. It does not
+limit which descendants the server checks for the time filter. If there is
+no selected path, `n` asks for `path/name`.
 
 A move applies only to the row selected when `m` opened the prompt. If that
 row has been replaced, refresh and select the intended source again.
@@ -235,8 +244,9 @@ retained draft. Recover it manually and remove the file when finished.
 
 Only `y` confirms a bulk delete; any other key cancels. A marked deletion
 includes folded or filtered rows, and the prompt counts how many are not
-shown. Subtree deletion counts all memories in the path, not just filtered
-matches. If the count changed, nothing is deleted. The browser shows the
+shown. Subtree deletion takes the selected path row's server-supplied count
+for the entire subtree, not just loaded or filtered matches. The owner root
+is not deletable. If the count changed, nothing is deleted. The browser shows the
 current count and waits for a new `y`, even if the new count is zero. The count
 is not a snapshot of which memories are in the subtree.
 
