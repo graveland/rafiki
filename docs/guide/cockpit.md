@@ -87,6 +87,7 @@ Two focus targets — the input box and the agent rail — toggled with `⇥`.
 | `^O` | Cycle the level of detail: collapsed, then tool arguments in full, then the messages the daemon and the harness injected in full as well (see below) |
 | `^Y` | Toggle image thumbnails (Kitty-graphics terminals only) |
 | `^T` | Cycle the transcript's timing: periodic dividers and turn durations (default), a time on every message, none (see below) |
+| `^Z` | Open the memory tree browser |
 | `^C`/`^D` | Quit — asks first; the question stays until you answer (the same key or `y` confirms, any other key cancels). Children keep running; reattach any time |
 
 **Input pane**
@@ -173,6 +174,43 @@ agent rail is back exactly as you left it.
 The attention-hop keys do nothing while search is up, since the pane is showing
 a conversation rather than the agent under the agent rail's cursor. The wire
 side is `ListConversations` in the [control protocol](../reference/control-protocol.md#browsing-conversations-listconversations).
+
+## Browsing memories
+
+Press `^Z` to open your profile's memory tree. The left column lists dotted
+paths and their subtree counts. The right column shows path details or the
+selected memory's metadata and outline. Open a memory to read its full body.
+Use a profile with an owner to browse and edit memories.
+
+| Key | Action |
+|---|---|
+| `↑` / `↓`, `k` / `j` | Move the tree cursor |
+| `Enter`, `→`, `l` | Expand a path or open a memory |
+| `←`, `h` | Fold a path or go to its parent |
+| `PgUp` / `PgDn`, `Home` / `End` | Scroll the details |
+| `e`, `n` | Edit the selected memory, or name a new memory under the selected path |
+| `m`, `v` | Move the selected memory to `path/name`, or verify it |
+| `d` | Delete one memory: press twice within two seconds |
+| `D` | Ask to delete the selected path's entire subtree, including hidden rows |
+| `Space`, `X` | Mark or unmark a memory; ask to delete all marked memories in one request |
+| `f`, `/` | Cycle the memory filter; enter a case-insensitive path substring (empty clears it) |
+| `r`, `Esc` / `^Z` | Refresh the snapshot; close the browser |
+
+Memory filters apply to the leaves of expanded paths: **all**, **expired**
+(past its validity deadline), **unverified** (never verified or more than 30
+days ago), and **unread** (never read or more than 90 days ago). Path filtering
+keeps ancestors of matches so you can expand down to them. If there is no
+selected path, `n` asks for `path/name`.
+
+The editor is `$VISUAL`, then `$EDITOR`, then `vi`. An unchanged file does not
+save. If the memory changed while you were editing, choose `o` to overwrite
+against the freshly read version, `r` to discard your edit and show the fresh
+row, or `e` to edit your draft again against that version.
+
+Bulk delete asks for `y` or `n`. If the subtree count changed, nothing is
+deleted. The browser shows the current count and waits for a new `y`, even if
+the new count is zero. The count is not a snapshot of which memories are in
+the subtree.
 
 ## Reading the transcript
 

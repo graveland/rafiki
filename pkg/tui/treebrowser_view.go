@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package tui
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"charm.land/bubbles/v2/textinput"
+	"github.com/charmbracelet/x/ansi"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+type treePrompt struct {
+	kind   string
+	input  textinput.Model
+	target treeLine
+}
+
+func (a *treeAsk) prompt() string {
+	if a.ids != nil {
+		return fmt.Sprintf("delete %d marked memories? y/n", len(a.ids))
+	}
+	return fmt.Sprintf("delete %d memories under %s? y/n", a.count, a.path)
+}
+
+func (c *Cockpit) treeView() string {
+	width, height := max(1, c.width), max(1, c.height)
+	b := c.tree
+	header := "Memory tree | filter: " + b.mode.String()
+	if b.query != "" {
+		header += " | path: " + b.query
+	}
+	if len(b.marked) != 0 {
+		header += fmt.Sprintf(" | %d marked", len(b.marked))
+	}
+	footer := c.treeFooter()
+	bodyHeight := max(0, height-1-len(footer))
+	lines := []string{styleFocusBadge.Render(clip(sanitizeControlChars(header), width))}
+	if bodyHeight != 0 {
+		railWidth := b.width(width)
+		detail := b.detailView(max(1, width-railWidth-1), bodyHeight)
+		left := b.railView(railWidth, bodyHeight)
+		if railWidth == 0 {
+			detail = left
+		}
+		lines = append(lines, joinColumns(left, detail, railWidth, max(1, width-railWidth-1), bodyHeight, true))
+	}
+	for _, line := range footer[:min(len(footer), height-1)] {
+		lines = append(lines, clip(line, width))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (c *Cockpit) treeFooter() []string {
+	var status string
+	if c.notice != "" {
+		status = styleMeta.Render(sanitizeControlChars(c.notice))
+	}
+	switch {
+	case c.treeConflict != nil:
+		return []string{styleWarn.Render("Memory changed: o overwrite / r reload / e edit again"), status}
+	case c.treeAsk != nil:
+		return []string{styleWarn.Render(sanitizeControlChars(c.treeAsk.prompt())), status}
+	case c.treePrompt != nil:
+		c.treePrompt.input.SetWidth(max(1, c.width-2))
+		return []string{c.treePrompt.input.View(), status}
+	case c.treeBusy:
+		return []string{styleMeta.Render("Working on memory…"), status}
+	default:
+		return []string{
+			"Enter open  ← fold  e edit  n new  m move  v verify  d delete  D subtree",
+			"Space mark  X delete marked  f filter  / path  PgUp/PgDn read  r refresh  esc/" + c.keys.TreeToggle.Help().Key + " close",
+			status,
+		}
+	}
+}
+
+func (b *treeBrowser) rowText(line treeLine) string {
+	indent := strings.Repeat("  ", strings.Count(line.path, "."))
+	if line.memory != nil {
+		mark := " "
+		if _, marked := b.marked[line.id]; marked {
+			mark = "*"
+		}
+		return indent + "  " + mark + " " + sanitizeControlChars(line.memory.GetName())
+	}
+	label := line.path[strings.LastIndexByte(line.path, '.')+1:]
+	fold := "+"
+	if line.node.expanded {
+		fold = "-"
+	}
+	return fmt.Sprintf("%s%s %s (%d)", indent, fold, label, line.node.total)
+}
+
+func (b *treeBrowser) width(width int) int {
+	if width < 5 {
+		return 0
+	}
+	longest := railMin
+	for _, line := range b.rows {
+		longest = max(longest, 2+ansi.StringWidth(b.rowText(line)))
+	}
+	return min(longest, max(1, width*railMaxPct/100), width-2)
+}
+
+func (b *treeBrowser) railView(width, height int) string {
+	if len(b.rows) == 0 {
+		switch {
+		case b.loading:
+			return "Loading paths…"
+		case b.query != "":
+			return "No matching paths"
+		default:
+			return "No memory paths"
+		}
+	}
+	top, visible := railWindow(len(b.rows), b.cursor, b.top, height)
+	b.top = top
+	var rows []string
+	markers := visible < len(b.rows) && height >= 3
+	if markers {
+		rows = append(rows, strings.TrimSuffix(railMarker("↑", top), "\n"))
+	}
+	for i, line := range b.rows[top : top+visible] {
+		label := b.rowText(line)
+		if top+i == b.cursor {
+			rows = append(rows, styleFocusBadge.Render(clip("> "+label, max(1, width))))
+		} else {
+			rows = append(rows, clip("  "+label, max(1, width)))
+		}
+	}
+	if markers {
+		rows = append(rows, strings.TrimSuffix(railMarker("↓", len(b.rows)-top-visible), "\n"))
+	}
+	return strings.Join(rows, "\n")
+}
+
+func treeTimestamp(ts *timestamppb.Timestamp) string {
+	if ts == nil {
+		return "-"
+	}
+	return ts.AsTime().Format(time.RFC3339)
+}
+
+func (b *treeBrowser) detailView(width, height int) string {
+	line := b.current()
+	m := b.opened
+	if m == nil {
+		m = line.memory
+	}
+	var text string
+	switch {
+	case b.reading:
+		text = "Loading memory…"
+	case m != nil:
+		meta := m.GetMetaJson()
+		var pretty bytes.Buffer
+		if json.Indent(&pretty, []byte(meta), "", "  ") == nil {
+			meta = pretty.String()
+		}
+		writer := strings.TrimSpace(strings.Join([]string{m.GetUpdatedByChildId(), m.GetUpdatedByConversationId()}, " "))
+		if writer == "" {
+			writer = "-"
+		}
+		body := m.GetBody()
+		if b.opened == nil {
+			body = "Outline preview (Enter to read full body)\n" + body
+		}
+		text = fmt.Sprintf("%s/%s\nVersion: %d | Size: %d bytes\nCreated: %s\nUpdated: %s\nVerified: %s\nValid until: %s\nRead: %s\nLast writer: %s\nMeta:\n%s\n\n%s",
+			m.GetPath(), m.GetName(), m.GetVersion(), m.GetSize(), treeTimestamp(m.GetCreatedAt()),
+			treeTimestamp(m.GetUpdatedAt()), treeTimestamp(m.GetVerifiedAt()), treeTimestamp(m.GetValidUntil()),
+			treeTimestamp(m.GetReadAt()), writer, meta, body)
+	case line.node != nil:
+		text = fmt.Sprintf("%s\n%d here | %d in subtree\nLast update: %s", line.path, line.node.direct, line.node.total, treeTimestamp(line.node.updated))
+		if line.node.loading {
+			text += "\nLoading memories…"
+		}
+	default:
+		text = "Select a path or memory. Press n to create a memory."
+	}
+	var rows []string
+	for _, raw := range strings.Split(sanitizeControlChars(text), "\n") {
+		if raw == "" {
+			rows = append(rows, "")
+		} else {
+			rows = append(rows, foldToWidth(raw, width)...)
+		}
+	}
+	b.detailTop = max(0, min(b.detailTop, len(rows)-height))
+	rows = rows[b.detailTop:min(b.detailTop+height, len(rows))]
+	rows = append(rows, make([]string, height-len(rows))...)
+	return strings.Join(rows, "\n")
+}

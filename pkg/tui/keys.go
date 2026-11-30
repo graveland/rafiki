@@ -61,6 +61,7 @@ type keyMap struct {
 	// their own filter panels own every key while they are up, so the two
 	// never meet, the same coexistence ^R already has with the form.
 	SearchToggle key.Binding
+	TreeToggle   key.Binding
 
 	// Input pane.
 	Send           key.Binding
@@ -151,6 +152,7 @@ func defaultKeyMap() keyMap {
 		// would be one more character you can no longer type, which is the
 		// trade the grandfathered keys already made and not one to repeat.
 		SearchToggle: key.NewBinding(key.WithKeys("ctrl+s"), key.WithHelp("^S", "search")),
+		TreeToggle:   key.NewBinding(key.WithKeys("ctrl+z"), key.WithHelp("^Z", "memory")),
 
 		// ⏎ is a STEER, always: the daemon injects it into a turn that is
 		// running and enqueues it as the next turn when none is
@@ -329,6 +331,7 @@ func (k keyMap) globalConflicts() []string {
 		"ExpandArgs": k.ExpandArgs, "ToggleImages": k.ToggleImages,
 		"ToggleTime":   k.ToggleTime,
 		"SearchToggle": k.SearchToggle,
+		"TreeToggle":   k.TreeToggle,
 		"Redraw":       k.Redraw, "Abort": k.Abort,
 	}
 	var out []string

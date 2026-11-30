@@ -150,6 +150,7 @@ func TestLifecycleKeysStayRailLocal(t *testing.T) {
 		"ToggleRail": k.ToggleRail, "Help": k.Help,
 		"ExpandArgs": k.ExpandArgs, "ToggleImages": k.ToggleImages,
 		"SearchToggle": k.SearchToggle,
+		"TreeToggle":   k.TreeToggle,
 		"Redraw":       k.Redraw, "Abort": k.Abort,
 	}
 	rail := map[string]bool{}
@@ -164,4 +165,14 @@ func TestLifecycleKeysStayRailLocal(t *testing.T) {
 			assert.NewCollecting(t).False(rail[s], "global %s binds %q, which is a rail lifecycle key", name, s)
 		}
 	}
+}
+
+func TestTreeBrowserKeys(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	k := defaultKeyMap()
+	ck.EqDeep([]string{"ctrl+z"}, k.TreeToggle.Keys(), "memory toggle uses a free chord")
+	ck.EqDeep([]string{"ctrl+t"}, k.ToggleTime.Keys(), "transcript timing keeps its chord")
+	ck.Eq(0, len(k.globalConflicts()), "global bindings do not steal textarea keys")
+	c := newTestCockpit("")
+	ck.StrContains(strings.Join(c.helpLines(120), "\n"), "Open the memory tree browser", "help advertises the browser")
 }

@@ -11,11 +11,13 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +35,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/quotafmt"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/slashcmd"
 	"go.graveland.dev/rafiki/pkg/tui/rail"
 	"go.graveland.dev/rafiki/pkg/tui/session"
@@ -491,6 +494,13 @@ type Cockpit struct {
 	// drawn when the tree is taller than the pane (see railWindow).
 	collapsed map[string]bool
 	railTop   int
+	// The memory browser covers both panes without changing their focus.
+	tree         *treeBrowser
+	treePrompt   *treePrompt
+	treeAsk      *treeAsk
+	treeConflict *treeConflict
+	treeBusy     bool
+
 	// search is the conversation-search model (searchrail.go), and searchOpen
 	// says the rail column is showing it instead of the agent list. The agent
 	// rail's own state (cursor, folds, scroll) is never touched while search
@@ -815,12 +825,12 @@ func (c *Cockpit) OSCCleanup() string { return c.osc7501.cleanup() }
 // focus), which is the whole point of browsing without committing: reading one
 // agent and talking to another never collide.
 //
-// Search mode answers "none" because it draws a BROWSED CONVERSATION, not an
+// Search and memory mode answer "none" because they do not draw an
 // agent: the rail cursor is then just a leftover, and anything that reads
 // viewing() on the event side -- the badge a landed fetch clears, the stream it
 // opens, the ledger it fetches -- would act on an agent nobody is looking at.
 func (c *Cockpit) viewing() string {
-	if c.searchOpen {
+	if c.tree != nil || c.searchOpen {
 		return ""
 	}
 	if c.focus == focusRail && c.selected != "" {
@@ -1594,6 +1604,15 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		c.quota = msg.resp
 		return c, nil
 
+	case treeReadMsg:
+		return c, c.applyTreeRead(msg)
+	case treeMutationResult:
+		return c, c.applyTreeMutation(msg)
+	case treeEditorLaunch:
+		return c, tea.ExecProcess(msg.cmd, msg.done)
+	case treeEditorResult:
+		return c, c.applyTreeEditor(msg)
+
 	case tea.PasteMsg:
 		if cmd, owned := c.pasteToModal(msg.Content); owned {
 			return c, cmd
@@ -1803,6 +1822,9 @@ func (c *Cockpit) applyEvent(ev *rafikiv1.Event) {
 // into one of them.
 func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	k := c.keys
+	if c.tree != nil {
+		return c, c.handleTreeKey(msg)
+	}
 
 	// A modal owns EVERY key, checked before the globals rather than after.
 	// The globals list holds ⇥, esc, ^R and the arrow keys, all of which the
@@ -2105,6 +2127,9 @@ func (c *Cockpit) handleGlobalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool
 		c.railPeek = false
 		// Never leave focus on a pane that just became invisible.
 		return c, c.cyclePane(0), true
+	case key.Matches(msg, k.TreeToggle):
+		c.tree = newTreeBrowser()
+		return c, c.treeReadCmd(c.tree.refresh()), true
 	case key.Matches(msg, k.SearchToggle):
 		// The rail column's second face. Pressed again (or esc, or ^R) while
 		// search is up, it hands the rail back to the agent list exactly as
@@ -2148,15 +2173,21 @@ func (c *Cockpit) handleGlobalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool
 		}
 		return c, nil, true
 	case key.Matches(msg, k.Redraw):
-		c.invalidatePanes()
-		// Re-transmit what the screen just lost: ^L is also the manual recovery
-		// for a terminal that discarded its images.
-		if rt := c.retransmitCmd(); rt != nil {
-			return c, tea.Sequence(tea.ClearScreen, rt), true
-		}
-		return c, tea.ClearScreen, true
+		return c, c.redrawScreen(), true
 	}
 	return c, nil, false
+}
+
+// quitConfirmWindow is how long the tree browser's d waits for its repeat.
+const quitConfirmWindow = 2 * time.Second
+
+func (c *Cockpit) redrawScreen() tea.Cmd {
+	c.invalidatePanes()
+	// Re-transmit what the screen just lost, including any discarded images.
+	if rt := c.retransmitCmd(); rt != nil {
+		return tea.Sequence(tea.ClearScreen, rt)
+	}
+	return tea.ClearScreen
 }
 
 // confirmQuit is the quit binding: a single stray ^C/^D must not throw away an
@@ -2173,6 +2204,338 @@ func (c *Cockpit) confirmQuit() tea.Cmd {
 	}
 	c.notice = ""
 	return nil
+}
+
+type treeReadMsg struct {
+	browser *treeBrowser
+	result  treeReadResult
+}
+
+func (c *Cockpit) treeReadCmd(q treeRead) tea.Cmd {
+	browser, client := c.tree, c.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		r := treeReadResult{request: q}
+		switch q.kind {
+		case treePaths:
+			resp, err := client.MemoryPaths(ctx, connect.NewRequest(&rafikiv1.MemoryPathsRequest{}))
+			r.err = err
+			if err == nil {
+				r.paths = resp.Msg.GetPaths()
+			}
+		case treeLeaves:
+			// Depth 1 is the smallest bounded subtree. The model keeps only
+			// exact-path rows, not its children from this response.
+			resp, err := client.MemoryTree(ctx, connect.NewRequest(&rafikiv1.MemoryTreeRequest{
+				Path: q.path, Depth: 1, OmitBody: true,
+			}))
+			r.err = err
+			if err == nil {
+				r.leaves = resp.Msg.GetMemories()
+			}
+		case treeDetail:
+			resp, err := client.GetMemory(ctx, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: q.path, Name: q.name}))
+			r.err = err
+			if err == nil {
+				r.memory = resp.Msg.GetMemory()
+				if r.memory.GetId() != q.id {
+					r.err = fmt.Errorf("memory was replaced; press r to refresh")
+				}
+			}
+		}
+		return treeReadMsg{browser, r}
+	}
+}
+
+func (c *Cockpit) applyTreeRead(msg treeReadMsg) tea.Cmd {
+	if c.tree == nil || c.tree != msg.browser {
+		return nil
+	}
+	requests, ok := c.tree.applyRead(msg.result, time.Now())
+	if !ok {
+		return nil
+	}
+	if msg.result.err != nil {
+		c.setNotice(trimRPCError(msg.result.err))
+		return nil
+	}
+	if msg.result.request.edit && !c.treeBusy && c.treePrompt == nil && c.treeAsk == nil && c.treeConflict == nil {
+		row := msg.result.memory
+		return c.startTreeEditor(treeEdit{base: row, body: row.GetBody()})
+	}
+	cmds := make([]tea.Cmd, 0, len(requests))
+	for _, q := range requests {
+		cmds = append(cmds, c.treeReadCmd(q))
+	}
+	return tea.Batch(cmds...)
+}
+
+type treeMutationResult struct {
+	browser  *treeBrowser
+	ask      *treeAsk
+	conflict *treeConflict
+	retire   []string
+	notice   string
+	err      error
+}
+
+func (c *Cockpit) treeMutation(run func(context.Context) treeMutationResult) tea.Cmd {
+	b := c.tree
+	b.clearDetail()
+	c.treeBusy = true
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		r := run(ctx)
+		r.browser = b
+		return r
+	}
+}
+
+func (c *Cockpit) applyTreeMutation(msg treeMutationResult) tea.Cmd {
+	if c.tree == nil || c.tree != msg.browser {
+		return nil
+	}
+	c.treeBusy = false
+	switch {
+	case msg.err != nil:
+		c.setNotice(trimRPCError(msg.err))
+	case msg.ask != nil:
+		c.setNotice("subtree count changed; nothing deleted")
+		c.treeAsk = msg.ask
+	case msg.conflict != nil:
+		c.treeConflict = msg.conflict
+	default:
+		for _, id := range msg.retire {
+			delete(c.tree.marked, id)
+		}
+		c.setNotice(msg.notice)
+		return c.treeReadCmd(c.tree.refresh())
+	}
+	return nil
+}
+
+func (c *Cockpit) answerTreeAsk(answer string) tea.Cmd {
+	a := c.treeAsk
+	c.treeAsk = nil
+	if answer != "y" {
+		return nil
+	}
+	client := c.client
+	if a.ids != nil {
+		return c.treeMutation(func(ctx context.Context) treeMutationResult {
+			resp, err := client.DeleteMemories(ctx, connect.NewRequest(&rafikiv1.DeleteMemoriesRequest{Ids: a.ids}))
+			if err != nil {
+				return treeMutationResult{err: err}
+			}
+			return treeMutationResult{retire: a.ids, notice: fmt.Sprintf("deleted %d memories", resp.Msg.GetDeleted())}
+		})
+	}
+	if a.count < 0 || a.count > math.MaxInt32 {
+		c.setNotice("subtree count is outside the supported range")
+		return nil
+	}
+	count := int32(a.count)
+	var retire []string
+	for id, marked := range c.tree.marked {
+		if marked.path == a.path || strings.HasPrefix(marked.path, a.path+".") {
+			retire = append(retire, id)
+		}
+	}
+	return c.treeMutation(func(ctx context.Context) treeMutationResult {
+		resp, err := client.DeleteMemoryTree(ctx, connect.NewRequest(&rafikiv1.DeleteMemoryTreeRequest{
+			Path: a.path, ExpectCount: &count,
+		}))
+		if err != nil {
+			return treeMutationResult{err: err}
+		}
+		if actual := resp.Msg.ActualCount; actual != nil {
+			return treeMutationResult{ask: &treeAsk{path: a.path, count: *actual}}
+		}
+		return treeMutationResult{retire: retire, notice: fmt.Sprintf("deleted %d memories", resp.Msg.GetDeleted())}
+	})
+}
+
+func (c *Cockpit) closeTree() tea.Cmd {
+	c.tree, c.treePrompt, c.treeAsk, c.treeConflict = nil, nil, nil, nil
+	if id := c.viewing(); id != "" {
+		return c.openFocus(id)
+	}
+	return nil
+}
+
+func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
+	b := c.tree
+	k := msg.String()
+	if k != "d" {
+		b.armed = ""
+	}
+	if c.treeBusy {
+		return nil
+	}
+	if key.Matches(msg, c.keys.TreeToggle) {
+		return c.closeTree()
+	}
+	switch {
+	case c.treeAsk != nil:
+		return c.answerTreeAsk(k)
+	case c.treeConflict != nil:
+		return c.answerTreeConflict(k)
+	case c.treePrompt != nil:
+		return c.handleTreePrompt(msg)
+	}
+	now, line := time.Now(), b.current()
+	var req *treeRead
+	switch k {
+	case "esc":
+		return c.closeTree()
+	case "up", "k":
+		b.move(-1)
+	case "down", "j":
+		b.move(1)
+	case "enter", "right", "l":
+		req = b.open(false, now)
+	case "left", "h":
+		b.fold(now)
+	case "pgup":
+		b.detailTop -= max(1, c.height-6)
+	case "pgdown":
+		b.detailTop += max(1, c.height-6)
+	case "home":
+		b.detailTop = 0
+	case "end":
+		b.detailTop = math.MaxInt32
+	case "e":
+		if line.memory != nil && b.opened.GetId() == line.id {
+			return c.startTreeEditor(treeEdit{base: b.opened, body: b.opened.GetBody()})
+		}
+		req = b.open(true, now)
+	case "n":
+		if line.path == "" {
+			return c.promptTree("new key", "New memory (path/name): ", "")
+		}
+		return c.promptTree("new name", "Memory name: ", "")
+	case "m":
+		if line.memory != nil {
+			return c.promptTree("move", "Move to path/name: ", line.path+"/"+line.memory.GetName())
+		}
+	case "v":
+		if line.memory != nil {
+			return c.mutateTreeSelection(line, "verify")
+		}
+	case "d":
+		if line.memory != nil {
+			if b.armed == line.id && now.Before(b.armedUntil) {
+				b.armed = ""
+				return c.mutateTreeSelection(line, "delete")
+			}
+			b.armed, b.armedUntil = line.id, now.Add(quitConfirmWindow)
+			c.setNotice("press d again to delete " + line.path + "/" + line.memory.GetName())
+		}
+	case "D":
+		if node := b.nodes[line.path]; line.path != "" && node != nil {
+			c.treeAsk = &treeAsk{path: line.path, count: node.total}
+		}
+	case "space":
+		if line.memory != nil {
+			if _, marked := b.marked[line.id]; marked {
+				delete(b.marked, line.id)
+			} else {
+				b.marked[line.id] = line.treeSelection
+			}
+		}
+	case "X":
+		if len(b.marked) != 0 {
+			ids := make([]string, 0, len(b.marked))
+			for id := range b.marked {
+				ids = append(ids, id)
+			}
+			slices.Sort(ids)
+			c.treeAsk = &treeAsk{ids: ids}
+		}
+	case "f":
+		b.mode = (b.mode + 1) % treeFilterCount
+		b.rebuild(now)
+	case "/":
+		return c.promptTree("filter", "Path contains: ", b.query)
+	case "r":
+		return c.treeReadCmd(b.refresh())
+	case "ctrl+l":
+		return c.redrawScreen()
+	}
+	if req != nil {
+		return c.treeReadCmd(*req)
+	}
+	return nil
+}
+
+func (c *Cockpit) mutateTreeSelection(line treeLine, verb string) tea.Cmd {
+	client := c.client
+	name := line.memory.GetName()
+	return c.treeMutation(func(ctx context.Context) treeMutationResult {
+		if verb == "verify" {
+			_, err := client.VerifyMemory(ctx, connect.NewRequest(&rafikiv1.VerifyMemoryRequest{Path: line.path, Name: name}))
+			return treeMutationResult{err: err, notice: "memory verified"}
+		}
+		_, err := client.DeleteMemory(ctx, connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: line.path, Name: name}))
+		return treeMutationResult{err: err, retire: []string{line.id}, notice: "memory deleted"}
+	})
+}
+
+func (c *Cockpit) promptTree(kind, label, value string) tea.Cmd {
+	input := textinput.New()
+	input.Prompt = label
+	input.SetValue(value)
+	c.treePrompt = &treePrompt{kind: kind, input: input, target: c.tree.current()}
+	return c.treePrompt.input.Focus()
+}
+
+func (c *Cockpit) handleTreePrompt(msg tea.KeyPressMsg) tea.Cmd {
+	p := c.treePrompt
+	switch msg.String() {
+	case "esc":
+		c.treePrompt = nil
+	case "enter":
+		c.treePrompt = nil
+		if p.kind == "filter" {
+			c.tree.query = strings.ToLower(strings.TrimSpace(p.input.Value()))
+			c.tree.rebuild(time.Now())
+			return nil
+		}
+		return c.submitTreeKey(p)
+	default:
+		var cmd tea.Cmd
+		p.input, cmd = p.input.Update(msg)
+		return cmd
+	}
+	return nil
+}
+
+func (c *Cockpit) submitTreeKey(p *treePrompt) tea.Cmd {
+	line := p.target
+	path, name := line.path, p.input.Value()
+	if p.kind != "new name" {
+		path, name, _ = strings.Cut(name, "/")
+	}
+	if err := recall.ValidWritePath(path); err != nil {
+		c.setNotice(err.Error())
+		return nil
+	}
+	if err := recall.ValidName(name); err != nil {
+		c.setNotice(err.Error())
+		return nil
+	}
+	if p.kind != "move" {
+		return c.startTreeEditor(treeEdit{base: &rafikiv1.MemoryRow{Path: path, Name: name}})
+	}
+	client := c.client
+	return c.treeMutation(func(ctx context.Context) treeMutationResult {
+		_, err := client.MoveMemory(ctx, connect.NewRequest(&rafikiv1.MoveMemoryRequest{
+			FromPath: line.path, FromName: line.memory.GetName(), ToPath: path, ToName: name,
+		}))
+		return treeMutationResult{err: err, retire: []string{line.id}, notice: "memory moved"}
+	})
 }
 
 // ── the search rail ─────────────────────────────────────────────────────
@@ -2685,6 +3048,14 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 		return nil, false
 	}
 	switch {
+	case c.tree != nil:
+		if c.treePrompt != nil {
+			var cmd tea.Cmd
+			c.treePrompt.input, cmd = c.treePrompt.input.Update(tea.PasteMsg{Content: content})
+			return cmd, true
+		}
+		c.tree.armed = ""
+		return nil, true
 	case c.query != nil, c.execPicker != nil:
 		return nil, true
 	case c.picker != nil:
@@ -3498,7 +3869,7 @@ func (c *Cockpit) transcriptHeight() int {
 // wins over both, and no peek can outlive the last row: a zero-row rail is an
 // empty column costing the transcript width for nothing.
 func (c *Cockpit) railCols() int {
-	if c.form != nil || c.picker != nil || c.execPicker != nil || c.budgetForm != nil || c.renameForm != nil ||
+	if c.tree != nil || c.form != nil || c.picker != nil || c.execPicker != nil || c.budgetForm != nil || c.renameForm != nil ||
 		c.tagForm != nil {
 		return 0
 	}
@@ -3852,6 +4223,7 @@ func (c *Cockpit) footerHints() string {
 		c.keys.NextPane.Help().Key+" pane",
 		c.keys.ToggleRail.Help().Key+" rail",
 		c.keys.SearchToggle.Help().Key+" search",
+		c.keys.TreeToggle.Help().Key+" memory",
 		c.keys.Help.Help().Key+" help",
 		// The two expansion keys sit together: a collapsed injected message
 		// says "[+N lines]" and a folded tool call says "[omitted N lines]",
@@ -3907,6 +4279,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.HopPrev, "Switch to the agent above in the rail, without leaving the input."},
 		entry{k.HopNext, "Switch to the agent below."},
 		entry{k.ToggleRail, "Show or hide the rail (^B does the same). Hiding it leaves your agents running."},
+		entry{k.TreeToggle, "Open the memory tree browser. Browse paths, open memories, and edit or manage them; esc or ^Z goes back."},
 		entry{k.SearchToggle, "Switch the rail between the agent list and the conversation search. Type to search, move as in the agent rail, ⏎ to switch to the conversation (a closed one opens read-only), tab to cycle the sort; esc or ^S again goes back."},
 		entry{k.Help, "Show or hide this page."},
 		entry{k.ExpandArgs, "Cycle the level of detail: collapsed, then tool-call arguments and results in full, then the notices the daemon and the agent's harness inject in full as well."},
@@ -3995,6 +4368,12 @@ func (c *Cockpit) View() tea.View {
 	}
 	if c.quitting {
 		v := tea.NewView("Goodbye.\n")
+		v.AltScreen = true
+		return v
+	}
+
+	if c.tree != nil {
+		v := tea.NewView(c.treeView())
 		v.AltScreen = true
 		return v
 	}
