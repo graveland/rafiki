@@ -22,6 +22,7 @@ import (
 // RecallQuery fields, the required-field refusals, and the sentinel wrapping
 // at the error boundary.
 type fakeRecallBinding struct {
+	RecallBinding
 	recallQ   RecallQuery
 	recallOut string
 	recallErr error
@@ -34,6 +35,8 @@ type fakeRecallBinding struct {
 
 	putPath, putName, putBody string
 	putMeta                   json.RawMessage
+	putExpiry                 *time.Time
+	putVersion                *int64
 	putRec                    recall.Memory
 	putErr                    error
 
@@ -68,8 +71,9 @@ func (f *fakeRecallBinding) Context(_ context.Context, hitID string, before, aft
 	return f.ctxOut, nil
 }
 
-func (f *fakeRecallBinding) MemoryPut(_ context.Context, path, name, body string, meta json.RawMessage) (recall.Memory, error) {
+func (f *fakeRecallBinding) MemoryPutOpts(_ context.Context, path, name, body string, meta json.RawMessage, expiry *time.Time, version *int64) (recall.Memory, error) {
 	f.putPath, f.putName, f.putBody, f.putMeta = path, name, body, meta
+	f.putExpiry, f.putVersion = expiry, version
 	if f.putErr != nil {
 		return recall.Memory{}, f.putErr
 	}
@@ -290,7 +294,7 @@ func TestMemoryToolPutForwardsAndReports(t *testing.T) {
 		t.Errorf("put forwarded = %q/%q/%q, want path, name and body intact", fake.putPath, fake.putName, fake.putBody)
 	}
 	c.Eq(`{"k":"v"}`, string(fake.putMeta), "meta forwarded = %s, want the raw object", fake.putMeta)
-	c.Eq("saved memory projects.rafiki/dial-timeout", res.Text, "result")
+	c.Eq("saved memory projects.rafiki/dial-timeout (version 0)", res.Text, "result")
 
 	get, err := MemoryGetBlueprint{}.Materialize(ToolOpts{Recall: fake})
 	c.Require().False(err != nil || get == nil, "Materialize(get): tool=%v err=%v", get, err)

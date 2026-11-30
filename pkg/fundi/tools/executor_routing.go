@@ -165,12 +165,20 @@ var tierByTool = map[string]Tier{
 
 	// Daemon — recall reads the daemon's captured conversations and the
 	// caller's own memories; nothing in the workspace is touched.
-	"recall":         TierDaemon,
-	"recall_context": TierDaemon,
-	"memory_put":     TierDaemon,
-	"memory_get":     TierDaemon,
-	"memory_tree":    TierDaemon,
-	"memory_delete":  TierDaemon,
+	"recall":             TierDaemon,
+	"recall_context":     TierDaemon,
+	"memory_put":         TierDaemon,
+	"memory_get":         TierDaemon,
+	"memory_read":        TierDaemon,
+	"memory_edit":        TierDaemon,
+	"memory_append":      TierDaemon,
+	"memory_verify":      TierDaemon,
+	"memory_paths":       TierDaemon,
+	"memory_move":        TierDaemon,
+	"memory_copy":        TierDaemon,
+	"memory_delete_tree": TierDaemon,
+	"memory_tree":        TierDaemon,
+	"memory_delete":      TierDaemon,
 
 	// Daemon — the schedule verbs create and read rows in the daemon's
 	// schedule table through the per-child ScheduleManager; nothing in the

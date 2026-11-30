@@ -774,7 +774,7 @@ func (f *mcpFace) taskStoreFor(ctrl *Controller) tasks.Store {
 // store, and its recall + memory surfaces. Each blueprint is a
 // Tool that implements Materializer; the nil-check in getServer covers the
 // decline.
-var mcpBlueprints = []tools.Tool{
+var mcpBlueprints = append([]tools.Tool{
 	&tools.AgentSpawnBlueprint{},
 	&tools.AgentListBlueprint{},
 	&tools.AgentViewBlueprint{},
@@ -818,10 +818,6 @@ var mcpBlueprints = []tools.Tool{
 	&tools.PresetDeleteBlueprint{},
 	&tools.RecallBlueprint{},
 	&tools.RecallContextBlueprint{},
-	&tools.MemoryPutBlueprint{},
-	&tools.MemoryGetBlueprint{},
-	&tools.MemoryTreeBlueprint{},
-	&tools.MemoryDeleteBlueprint{},
 	// The ssh pair: a claude child's native tools run on the host it launched
 	// on, while executor-routed tools reach an installed executor, so installing
 	// a machine is how a claude child gains one to address. Both decline when the daemon has no
@@ -834,7 +830,7 @@ var mcpBlueprints = []tools.Tool{
 	// store (getServer's execStore guard), which is a SEPARATE guard from the
 	// recipe table above — a machine's health is not an ability to install one.
 	&tools.ExecutorListBlueprint{},
-}
+}, tools.MemoryBlueprints()...)
 
 // mcpWorkspaceBlueprints is the workspace tier a rafiki-mode claude child works
 // through this face: Claude Code's own four spellings, the native spellings

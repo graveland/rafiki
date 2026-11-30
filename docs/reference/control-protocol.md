@@ -3638,12 +3638,20 @@ transport error, and never a successful result carrying the text.
 | `preset_get` | Read one preset — version stamp and full spec (kind, model, tools, prompts, budget) as JSON; `history` returns every past version, deleted ones included. What a spawn with that preset will get |
 | `preset_put` | Create a preset or save a new version of one — each save is a new version, nothing already saved is ever overwritten. The spec's fields fix what `agent_spawn`'s `preset` gives a spawned worker. Only the operator authors presets: a user credential or a TOP-LEVEL child (stamped as the writer); a parented child is refused, since it would shadow — latest-live-wins — what the operator's next spawn resolves |
 | `preset_delete` | Delete one preset by name — every live version is stamped deleted and the history is kept; a later `preset_put` under the same name starts a new version line |
-| `recall` | Search your past conversations AND your saved memories by keyword and meaning — one line per hit (`m:` memory, `s:` summary, `w:` window), never full text. Conversation results cover what your credential can see (an admin reads the whole daemon); memories are always your own. Declined, with the five below, when the daemon has no recall store. A child caller gets the same six tools bound to its OWNER's non-admin identity (`recallOwner`): conversation results cover the owner's rows, never daemon-wide even for an admin owner, and memories are the owner's |
+| `recall` | Search past conversations and saved memories by keyword and meaning. Returns one line per hit (`m:` memory, `s:` summary, `w:` window). `meta`, `verified_since` (RFC3339), and `exclude_expired` filter only memory hits. Conversation results cover what the credential can see; memories are always the caller's own. Child callers use the owner's non-admin identity for this tool group. The whole group declines when there is no recall store |
 | `recall_context` | Expand one recall hit: a window returns the surrounding messages (tool results collapsed to size markers), a summary its full text and conversation id, a memory its full body |
-| `memory_put` | Save or replace one of YOUR memories at `path/name` — tombstone-replace, one live version |
-| `memory_get` | Fetch one of your saved memories — full body, metadata, timestamps; a missing path/name is a tool error |
-| `memory_tree` | Fetch every memory under a path, full bodies; when the subtree exceeds the output budget it degrades to paths plus first lines and asks you to narrow |
-| `memory_delete` | Remove one of your memories from recall results — tombstoned, not destroyed |
+| `memory_put` | Replace a memory at `path/name` and return its version. Omit `expect_version` for an unconditional put; `0` requires absence and a positive value must match the current version. Omitting `valid_until` clears any expiry |
+| `memory_get` | Read one memory's full body, metadata, version, size, and timestamps; a missing path/name is a tool error |
+| `memory_read` | Read numbered lines of one memory, starting at 1 and returning up to 200 lines by default |
+| `memory_edit` | Replace one unique, non-empty exact match under a row lock |
+| `memory_append` | Append text, creating the memory if it is absent |
+| `memory_verify` | Record that a memory is still true without changing its body or version |
+| `memory_paths` | List paths and memory counts under an optional prefix, without bodies |
+| `memory_tree` | Outline a subtree with first lines, sizes and versions; never fetch full bodies |
+| `memory_move` | Move a memory to an unoccupied path/name, tombstoning its source |
+| `memory_copy` | Copy a memory to an unoccupied path/name, keeping its source |
+| `memory_delete` | Tombstone one memory and remove it from recall results |
+| `memory_delete_tree` | Tombstone the memories at or below a path and return the count |
 
 The time filters on `conversation_search`, `conversation_query` and `recall`
 are **RFC3339 strings** (`since`/`until`) — the fundi agent tools bind the same

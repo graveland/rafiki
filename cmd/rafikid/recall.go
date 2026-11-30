@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -218,14 +219,17 @@ func (b *recallBinding) Recall(ctx context.Context, q tools.RecallQuery) (string
 		return "", recall.ErrSearchUnavailable
 	}
 	sq := recall.SearchQuery{
-		Scope:       b.scope,
-		MemoryOwner: b.owner,
-		Text:        q.Query,
-		Under:       q.Under,
-		Repo:        q.Repo,
-		Since:       q.Since,
-		Until:       q.Until,
-		Limit:       q.Limit,
+		Scope:          b.scope,
+		MemoryOwner:    b.owner,
+		Text:           q.Query,
+		Under:          q.Under,
+		Repo:           q.Repo,
+		Since:          q.Since,
+		Until:          q.Until,
+		Limit:          q.Limit,
+		Meta:           q.Meta,
+		VerifiedSince:  q.VerifiedSince,
+		ExcludeExpired: q.ExcludeExpired,
 	}
 	// Sources arrive as NAMES and the tool layer does not validate them: an
 	// unknown one is an error here, never a silently-dropped filter.
@@ -304,59 +308,112 @@ func truncateContext(text string, maxChars int) string {
 	return string(runes[:maxChars]) + "\n… (truncated; narrow before/after or use conversation_export)"
 }
 
-func (b *recallBinding) MemoryPut(ctx context.Context, path, name, body string, meta json.RawMessage) (recall.Memory, error) {
+func (b *recallBinding) memoryWriter(ctx context.Context) recall.Writer {
+	return recall.Writer{ChildID: b.childID, ConversationID: tools.ConversationIDFromContext(ctx)}
+}
+
+func (b *recallBinding) MemoryPutOpts(ctx context.Context, path, name, body string, meta json.RawMessage, validUntil *time.Time, expectVersion *int64) (recall.Memory, error) {
 	if len(meta) == 0 {
-		meta = json.RawMessage("{}") // the store documents "{}" when absent
+		meta = json.RawMessage("{}")
 	}
 	return b.st.PutMemory(ctx, b.owner, recall.Memory{
-		Path: path, Name: name, Body: body,
-		Meta: meta,
-	}, recall.PutOpts{Writer: recall.Writer{ChildID: b.childID, ConversationID: tools.ConversationIDFromContext(ctx)}})
+		Path: path, Name: name, Body: body, Meta: meta, ValidUntil: validUntil,
+	}, recall.PutOpts{ExpectVersion: expectVersion, Writer: b.memoryWriter(ctx)})
 }
 
 func (b *recallBinding) MemoryGet(ctx context.Context, path, name string) (recall.Memory, error) {
 	return b.st.GetMemory(ctx, b.owner, path, name)
 }
 
+func (b *recallBinding) MemoryRead(ctx context.Context, path, name string, offset, limit int) (string, error) {
+	m, err := b.MemoryGet(ctx, path, name)
+	if err != nil {
+		return "", err
+	}
+	if offset <= 0 {
+		offset = 1
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	var out strings.Builder
+	var total, first, last int
+	for line := range strings.Lines(m.Body) {
+		total++
+		if total < offset || total-offset >= limit {
+			continue
+		}
+		if first == 0 {
+			first = total
+		}
+		last = total
+		fmt.Fprintf(&out, "%6d\t%s\n", total, strings.TrimSuffix(line, "\n"))
+	}
+	if total > 0 && (first != 1 || last != total) {
+		fmt.Fprintf(&out, "(lines %d-%d of %d)\n", first, last, total)
+	}
+	return strings.TrimSuffix(out.String(), "\n"), nil
+}
+
+func (b *recallBinding) MemoryEdit(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error) {
+	return b.st.EditMemory(ctx, b.owner, path, name, oldString, newString, b.memoryWriter(ctx))
+}
+
+func (b *recallBinding) MemoryAppend(ctx context.Context, path, name, text string) (recall.Memory, error) {
+	return b.st.AppendMemory(ctx, b.owner, path, name, text, b.memoryWriter(ctx))
+}
+
+func (b *recallBinding) MemoryVerify(ctx context.Context, path, name string) (recall.Memory, error) {
+	return b.st.VerifyMemory(ctx, b.owner, path, name)
+}
+
+func (b *recallBinding) MemoryPaths(ctx context.Context, prefix string, depth int) (string, error) {
+	paths, err := b.st.MemoryPaths(ctx, b.owner, prefix, depth)
+	if err != nil {
+		return "", err
+	}
+	if len(paths) == 0 {
+		if prefix == "" {
+			prefix = "root"
+		}
+		return fmt.Sprintf("(no paths under %s)", prefix), nil
+	}
+	var out strings.Builder
+	for _, p := range paths {
+		fmt.Fprintf(&out, "%s  %d memories  updated %s\n", p.Path, p.Memories, p.UpdatedAt.UTC().Format(time.RFC3339))
+	}
+	return strings.TrimSuffix(out.String(), "\n"), nil
+}
+
 func (b *recallBinding) MemoryTree(ctx context.Context, path string, depth int) (string, error) {
-	ms, err := b.st.MemoryTree(ctx, b.owner, path, recall.TreeOpts{Depth: depth})
+	ms, err := b.st.MemoryTree(ctx, b.owner, path, recall.TreeOpts{Depth: depth, OmitBody: true})
 	if err != nil {
 		return "", err
 	}
 	if len(ms) == 0 {
 		return "no memories under " + path, nil
 	}
-	var full strings.Builder
-	for _, m := range ms {
-		fmt.Fprintf(&full, "## %s/%s\n%s\n\n", m.Path, m.Name, m.Body)
-	}
-	if full.Len() <= recall.TreeMaxChars {
-		return strings.TrimRight(full.String(), "\n"), nil
-	}
-	// Subtree too large for full bodies: one line per memory plus the ask to
-	// narrow, so the model keeps orientation instead of receiving a wall.
 	var outline strings.Builder
 	for _, m := range ms {
-		fmt.Fprintf(&outline, "%s/%s: %s\n", m.Path, m.Name, firstLine(m.Body, 120))
+		fmt.Fprintf(&outline, "%s/%s (%d bytes, v%d): %s\n", m.Path, m.Name, m.Size, m.Version, m.Body)
 	}
-	outline.WriteString("(subtree too large for full bodies; call memory_tree on a narrower path)")
-	return outline.String(), nil
+	return strings.TrimSuffix(outline.String(), "\n"), nil
+}
+
+func (b *recallBinding) MemoryMove(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
+	return b.st.MoveMemory(ctx, b.owner, fromPath, fromName, toPath, toName, b.memoryWriter(ctx))
+}
+
+func (b *recallBinding) MemoryCopy(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
+	return b.st.CopyMemory(ctx, b.owner, fromPath, fromName, toPath, toName, b.memoryWriter(ctx))
 }
 
 func (b *recallBinding) MemoryDelete(ctx context.Context, path, name string) error {
 	return b.st.DeleteMemory(ctx, b.owner, path, name)
 }
 
-// firstLine returns s's first line, truncated to max runes.
-func firstLine(s string, max int) string {
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		s = s[:i]
-	}
-	runes := []rune(s)
-	if len(runes) > max {
-		return string(runes[:max])
-	}
-	return s
+func (b *recallBinding) MemoryDeleteTree(ctx context.Context, path string) (int, error) {
+	return b.st.DeleteMemoryTree(ctx, b.owner, path)
 }
 
 // recallRuntime is the daemon's wired recall subsystem. Nil on a DB-less

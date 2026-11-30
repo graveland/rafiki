@@ -82,12 +82,20 @@ var mcpToolNames = []string{
 	"memory_get",
 	"memory_tree",
 	"memory_delete",
+	"memory_read",
+	"memory_edit",
+	"memory_append",
+	"memory_verify",
+	"memory_paths",
+	"memory_move",
+	"memory_copy",
+	"memory_delete_tree",
 }
 
 // mcpChildToolNames is what a per-child credential's session lists: exactly
 // mcpToolNames PLUS the child-only verbs. The child surface equals the
-// operator surface — recall and memory included — because a child's recall
-// identity is its OWNER's non-admin identity on every face: the six
+// operator surface for recall and memory because a child's recall
+// identity is its OWNER's non-admin identity on every face: the
 // recall/memory tools bind to the owner's own rows (see newRecallBinding /
 // recallOwner), never to a per-child namespace. The extra verbs are the
 // child's alone: agent_report and agent_result report to the child's own

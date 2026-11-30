@@ -18,10 +18,18 @@ import (
 type RecallBinding interface {
 	Recall(ctx context.Context, q RecallQuery) (string, error) // formatted one-line hits
 	Context(ctx context.Context, hitID string, before, after, maxChars int) (string, error)
-	MemoryPut(ctx context.Context, path, name, body string, meta json.RawMessage) (recall.Memory, error)
+	MemoryPutOpts(ctx context.Context, path, name, body string, meta json.RawMessage, validUntil *time.Time, expectVersion *int64) (recall.Memory, error)
 	MemoryGet(ctx context.Context, path, name string) (recall.Memory, error)
-	MemoryTree(ctx context.Context, path string, depth int) (string, error) // formatted, budgeted
+	MemoryTree(ctx context.Context, path string, depth int) (string, error) // formatted outline
 	MemoryDelete(ctx context.Context, path, name string) error
+	MemoryRead(ctx context.Context, path, name string, offset, limit int) (string, error)
+	MemoryEdit(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error)
+	MemoryAppend(ctx context.Context, path, name, text string) (recall.Memory, error)
+	MemoryVerify(ctx context.Context, path, name string) (recall.Memory, error)
+	MemoryPaths(ctx context.Context, prefix string, depth int) (string, error)
+	MemoryMove(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
+	MemoryCopy(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
+	MemoryDeleteTree(ctx context.Context, path string) (int, error)
 }
 
 // RecallQuery is one recall search. The daemon maps it onto recall.SearchQuery:
@@ -29,17 +37,20 @@ type RecallBinding interface {
 // caller's own owner id. Sources are source names, not recall.Source values.
 // Since/Until are RFC3339-time bounds; nil means unbounded.
 type RecallQuery struct {
-	Query   string
-	Sources []string
-	Under   string
-	Repo    string
-	Since   *time.Time
-	Until   *time.Time
-	Limit   int
+	Query          string
+	Sources        []string
+	Under          string
+	Repo           string
+	Since          *time.Time
+	Until          *time.Time
+	Limit          int
+	Meta           json.RawMessage
+	VerifiedSince  *time.Time
+	ExcludeExpired bool
 }
 
 const recallDescription = "Search your past conversations and saved memories by keyword " +
-	"and meaning. Returns one line per hit — never full text — each with an id (m:/s:/w:). " +
+	"and meaning. Returns one line per hit, never full text, each with an id (m:/s:/w:). " +
 	"Summaries (s:) describe a whole past conversation; windows (w:) are an exact passage; " +
 	"memories (m:) are facts saved with memory_put. Expand a hit with recall_context. " +
 	"Conversation results cover what your credential can see; memories are always your own."
@@ -66,6 +77,9 @@ func (RecallBlueprint) InputSchema() Schema {
 				Description: "RFC3339 time; only hits with activity at or after this time."},
 			{Name: "until", Type: "string",
 				Description: "RFC3339 time; only hits with activity before this time."},
+			{Name: "meta", Type: "object", Description: "Only memory hits whose metadata contains this JSON object."},
+			{Name: "verified_since", Type: "string", Description: "RFC3339 time; only memory hits verified at or after this time. Uses update time for entries never verified."},
+			{Name: "exclude_expired", Type: "boolean", Description: "Exclude expired memories from the results."},
 			{Name: "limit", Type: "integer",
 				Description: "Max hits per source (default 10, max 50)."},
 		},
@@ -88,13 +102,16 @@ type recallTool struct {
 }
 
 type recallInput struct {
-	Query   string      `json:"query"`
-	Sources []string    `json:"sources"`
-	Under   string      `json:"under"`
-	Repo    string      `json:"repo"`
-	Since   rfc3339Time `json:"since"`
-	Until   rfc3339Time `json:"until"`
-	Limit   int         `json:"limit"`
+	Query          string          `json:"query"`
+	Sources        []string        `json:"sources"`
+	Under          string          `json:"under"`
+	Repo           string          `json:"repo"`
+	Since          rfc3339Time     `json:"since"`
+	Until          rfc3339Time     `json:"until"`
+	Limit          int             `json:"limit"`
+	Meta           json.RawMessage `json:"meta"`
+	VerifiedSince  rfc3339Time     `json:"verified_since"`
+	ExcludeExpired bool            `json:"exclude_expired"`
 }
 
 func (t *recallTool) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
@@ -129,13 +146,16 @@ func (t *recallTool) Execute(ctx context.Context, input ToolInput) (ToolResult, 
 		limit = recall.RecallMaxLimit
 	}
 	text, err := t.recall.Recall(ctx, RecallQuery{
-		Query:   in.Query,
-		Sources: in.Sources,
-		Under:   in.Under,
-		Repo:    in.Repo,
-		Since:   in.Since.Time,
-		Until:   in.Until.Time,
-		Limit:   limit,
+		Query:          in.Query,
+		Sources:        in.Sources,
+		Under:          in.Under,
+		Repo:           in.Repo,
+		Since:          in.Since.Time,
+		Until:          in.Until.Time,
+		Limit:          limit,
+		Meta:           in.Meta,
+		VerifiedSince:  in.VerifiedSince.Time,
+		ExcludeExpired: in.ExcludeExpired,
 	})
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("recall: %w", err)

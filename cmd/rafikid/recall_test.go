@@ -10,9 +10,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/insights"
@@ -58,18 +60,25 @@ type fakeRecallStore struct {
 	searchScope recall.Scope
 	searchOwner string
 	searchHits  []recall.Hit
+	searchQuery recall.SearchQuery
 
 	window   recall.Window
 	messages []recall.Message
 	msgFrom  int
 	msgTo    int
 
-	memories  []recall.Memory
-	putOwner  string
-	putWriter recall.Writer
+	memories                   []recall.Memory
+	memory                     recall.Memory
+	getOwner, getPath, getName string
+	treeOpts                   recall.TreeOpts
+	putOpts                    recall.PutOpts
+	putMemory                  recall.Memory
+	putOwner                   string
+	putWriter                  recall.Writer
 }
 
 func (f *fakeRecallStore) SearchBM25(ctx context.Context, q recall.SearchQuery, src recall.Source) ([]recall.Hit, error) {
+	f.searchQuery = q
 	f.searchScope = q.Scope
 	f.searchOwner = q.MemoryOwner
 	// The same fail-closed contract recalldb implements: an invalid scope
@@ -82,6 +91,7 @@ func (f *fakeRecallStore) SearchBM25(ctx context.Context, q recall.SearchQuery, 
 
 func (f *fakeRecallStore) PutMemory(ctx context.Context, ownerUserID string, m recall.Memory, o recall.PutOpts) (recall.Memory, error) {
 	f.putOwner, f.putWriter = ownerUserID, o.Writer
+	f.putOpts, f.putMemory = o, m
 	m.ID = "m-id"
 	return m, nil
 }
@@ -96,8 +106,20 @@ func (f *fakeRecallStore) Messages(ctx context.Context, scope recall.Scope, conv
 	return f.messages, nil
 }
 
-func (f *fakeRecallStore) MemoryTree(ctx context.Context, ownerUserID, path string, _ recall.TreeOpts) ([]recall.Memory, error) {
-	return f.memories, nil
+func (f *fakeRecallStore) GetMemory(_ context.Context, owner, path, name string) (recall.Memory, error) {
+	f.getOwner, f.getPath, f.getName = owner, path, name
+	return f.memory, nil
+}
+
+func (f *fakeRecallStore) MemoryTree(_ context.Context, _, _ string, opts recall.TreeOpts) ([]recall.Memory, error) {
+	f.treeOpts = opts
+	out := append([]recall.Memory(nil), f.memories...)
+	if opts.OmitBody {
+		for i := range out {
+			out[i].Body, _, _ = strings.Cut(out[i].Body, "\n")
+		}
+	}
+	return out, nil
 }
 
 // bindingWith wires a controller whose recall runtime is backed by st — the
@@ -138,7 +160,7 @@ func TestRecallBindingMemoryOwnerAlwaysCaller(t *testing.T) {
 		t.Fatalf("Recall: %v", err)
 	}
 	c.Eq("u-admin", fs.searchOwner, "search MemoryOwner")
-	_, err := b.MemoryPut(t.Context(), "proj.r", "note", "body", nil)
+	_, err := b.MemoryPutOpts(t.Context(), "proj.r", "note", "body", nil, nil, nil)
 	c.NoError(err, "MemoryPut")
 	c.Eq("u-admin", fs.putOwner, "PutMemory owner")
 }
@@ -149,7 +171,7 @@ func TestRecallBindingRecordsMemoryWriter(t *testing.T) {
 	ctrl := &Controller{recall: &recallRuntime{st: fs}}
 	b := newRecallBinding(ctrl, users.Identity{UserID: "u-owner"}, "c_Writer")
 	ctx := context.WithValue(t.Context(), tools.ConversationIDKey{}, "conv-id")
-	_, err := b.MemoryPut(ctx, "proj", "note", "body", nil)
+	_, err := b.MemoryPutOpts(ctx, "proj", "note", "body", nil, nil, nil)
 	c.NoError(err, "put")
 	c.Eq(recall.Writer{ChildID: "c_Writer", ConversationID: "conv-id"}, fs.putWriter, "writer from binding and context")
 }
@@ -273,40 +295,83 @@ func (f *fakeRecallStoreWithConversation) Conversation(ctx context.Context, scop
 	return recall.ConversationMeta{ID: conversationID, Name: "A conversation"}, nil
 }
 
-func TestRecallMemoryTreeFallsBackWhenLarge(t *testing.T) {
-	c := assert.NewCollecting(t)
-	big := strings.Repeat("x", recall.TreeMaxChars/2) // two of these bust the budget
-	fs := &fakeRecallStore{memories: []recall.Memory{
-		{ID: "1", Path: "proj", Name: "one", Body: big},
-		{ID: "2", Path: "proj", Name: "two", Body: big},
-	}}
+func TestMemoryTreeToolNeverReturnsBodies(t *testing.T) {
+	c := assert.NewAborting(t)
+	b := bindingWith(&fakeRecallStore{}, users.Identity{UserID: "u-bob"})
+	fs := b.st.(*fakeRecallStore)
+	fs.memories = []recall.Memory{{Path: "child.old", Name: "note", Body: "first\nsecond", Size: 12, Version: 2}}
+	tool, err := tools.MemoryTreeBlueprint{}.Materialize(tools.ToolOpts{Recall: b})
+	c.NoError(err, "materialize")
+	out, err := tool.Execute(t.Context(), tools.ToolInput(`{"path":"child","depth":2}`))
+	c.NoError(err, "execute")
+	c.Eq(recall.TreeOpts{Depth: 2, OmitBody: true}, fs.treeOpts, "outline requested from store")
+	c.Eq("child.old/note (12 bytes, v2): first", out.Text, "only the first line is shown")
+}
+
+func TestMemoryReadLineRange(t *testing.T) {
+	c := assert.NewAborting(t)
+	fs := &fakeRecallStore{memory: recall.Memory{Body: "one\ntwo\n\nfour\n"}}
 	b := bindingWith(fs, users.Identity{UserID: "u-bob"})
+	read, err := b.MemoryRead(t.Context(), "child.old", "note", 2, 2)
+	c.NoError(err, "read range")
+	c.Eq("     2\ttwo\n     3\t\n(lines 2-3 of 4)", read, "numbered range with trailer")
+	c.Eq([3]string{"u-bob", "child.old", "note"}, [3]string{fs.getOwner, fs.getPath, fs.getName}, "owner and legacy key reach GetMemory")
+	read, err = b.MemoryRead(t.Context(), "child.old", "note", 0, 0)
+	c.NoError(err, "read defaults")
+	c.Eq("     1\tone\n     2\ttwo\n     3\t\n     4\tfour", read, "whole body with real lines only")
+	fs.memory.Body = strings.Repeat("line\n", 201)
+	read, err = b.MemoryRead(t.Context(), "child.old", "note", 0, 0)
+	c.NoError(err, "read default limit")
+	c.StrContains(read, "   200\tline\n(lines 1-200 of 201)", "default limit trailer")
+}
 
-	out, err := b.MemoryTree(t.Context(), "proj", 0)
-	c.Require().NoError(err, "MemoryTree")
-	c.False(!strings.Contains(out, "proj/one: ") || !strings.Contains(out, "proj/two: "), "degraded tree missing the path lines:\n%.200s", out)
-	c.StrContains(out, "(subtree too large for full bodies; call memory_tree on a narrower path)", "degraded tree missing the narrowing ask:\n")
-	c.NotStrContains(out, big, "degraded tree leaked a full body")
-	for _, line := range strings.Split(out, "\n") {
-		if !strings.HasPrefix(line, "proj/") {
-			continue
-		}
-		_, first, ok := strings.Cut(line, ": ")
-		c.Require().True(ok, "degraded line %q has no first-line separator", line)
-		c.LessOrEqual(120, len([]rune(first)), "first line longer than 120 chars: %q", first)
+func TestRecallMemoryBindingOptions(t *testing.T) {
+	c := assert.NewAborting(t)
+	fs := &fakeRecallStore{}
+	b := bindingWith(fs, users.Identity{UserID: "u-bob"})
+	b.childID = "c_Writer"
+	when := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	var createOnly int64
+	_, err := b.MemoryPutOpts(t.Context(), "proj", "note", "body", nil, &when, &createOnly)
+	c.NoError(err, "put options")
+	c.Eq(&createOnly, fs.putOpts.ExpectVersion, "version passed to store")
+	c.Eq(&when, fs.putMemory.ValidUntil, "expiry passed to store")
+	c.Eq(recall.Writer{ChildID: "c_Writer"}, fs.putOpts.Writer, "writer with no conversation")
+	_, err = b.Recall(t.Context(), tools.RecallQuery{
+		Query: "note", Sources: []string{"memory"}, Under: "child.old",
+		Meta: json.RawMessage(`{"k":"v"}`), VerifiedSince: &when, ExcludeExpired: true,
+	})
+	c.NoError(err, "recall options")
+	c.Eq("child.old", fs.searchQuery.Under, "legacy prefix reaches search")
+	c.Eq(`{"k":"v"}`, string(fs.searchQuery.Meta), "metadata reaches search")
+	c.Eq(&when, fs.searchQuery.VerifiedSince, "verification time reaches search")
+	c.True(fs.searchQuery.ExcludeExpired, "expiry filter reaches search")
+}
+
+var memoryMCPToolNames = []string{
+	"memory_append",
+	"memory_copy",
+	"memory_delete",
+	"memory_delete_tree",
+	"memory_edit",
+	"memory_get",
+	"memory_move",
+	"memory_paths",
+	"memory_put",
+	"memory_read",
+	"memory_tree",
+	"memory_verify",
+}
+
+func TestMemoryToolsRegisteredOnMCPFace(t *testing.T) {
+	c := assert.NewAborting(t)
+	var names []string
+	for _, bp := range mcpBlueprints {
+		names = append(names, bp.Name())
 	}
-
-	// Under budget: full bodies.
-	fs = &fakeRecallStore{memories: []recall.Memory{{ID: "1", Path: "proj", Name: "one", Body: "small body"}}}
-	out, err = bindingWith(fs, users.Identity{UserID: "u-bob"}).MemoryTree(t.Context(), "proj", 0)
-	c.Require().NoError(err, "MemoryTree small")
-	c.Require().Eq("## proj/one\nsmall body", out, "small tree")
-
-	// Empty: the explicit nothing answer, never an empty string.
-	fs = &fakeRecallStore{}
-	out, err = bindingWith(fs, users.Identity{UserID: "u-bob"}).MemoryTree(t.Context(), "proj", 0)
-	c.Require().NoError(err, "MemoryTree empty")
-	c.Require().Eq("no memories under proj", out, "empty tree =")
+	for _, name := range memoryMCPToolNames {
+		c.Contains(names, name, "MCP face is missing")
+	}
 }
 
 // TestRecallUnknownSourceNameErrors pins the addendum's strictness: the tool

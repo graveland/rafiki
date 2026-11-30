@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/multigres/testkit/assert"
+
+	"go.graveland.dev/rafiki/pkg/recall"
+)
+
+func TestMemoryPutToolPassesExpectVersion(t *testing.T) {
+	c := assert.NewAborting(t)
+	fake := &fakeRecallBinding{putRec: recall.Memory{Version: 1}}
+	tool, err := MemoryPutBlueprint{}.Materialize(ToolOpts{Recall: fake})
+	c.NoError(err, "materialize")
+	c.StrContains(tool.Description(), "omitting valid_until clears any expiry", "whole replacement description")
+	_, err = tool.Execute(t.Context(), ToolInput(`{"path":"proj","name":"fact","body":"text"}`))
+	c.NoError(err, "unconditional put")
+	c.Nil(fake.putVersion, "omitted version")
+	c.Nil(fake.putExpiry, "omitted expiry")
+	result, err := tool.Execute(t.Context(), ToolInput(`{"path":"proj","name":"fact","body":"text","expect_version":0,"valid_until":"2026-12-01T12:00:00Z"}`))
+	c.NoError(err, "create-only put")
+	c.NotNil(fake.putVersion, "explicit version")
+	c.Eq(int64(0), *fake.putVersion, "explicit zero")
+	c.NotNil(fake.putExpiry, "explicit expiry")
+	c.Eq("2026-12-01T12:00:00Z", fake.putExpiry.Format(time.RFC3339), "parsed expiry")
+	c.Eq("saved memory proj/fact (version 1)", result.Text, "result includes stored version")
+}
+
+func TestRecallToolPassesStalenessFilters(t *testing.T) {
+	c := assert.NewAborting(t)
+	fake := &fakeRecallBinding{}
+	tool, err := RecallBlueprint{}.Materialize(ToolOpts{Recall: fake})
+	c.NoError(err, "materialize")
+	_, err = tool.Execute(t.Context(), ToolInput(`{"query":"fact","under":"child.old","meta":{"tag":"fact"},"verified_since":"2026-12-01T12:00:00Z","exclude_expired":true}`))
+	c.NoError(err, "search with filters")
+	c.Eq("child.old", fake.recallQ.Under, "legacy prefix")
+	c.Eq(`{"tag":"fact"}`, string(fake.recallQ.Meta), "metadata filter")
+	c.NotNil(fake.recallQ.VerifiedSince, "verification filter")
+	c.Eq("2026-12-01T12:00:00Z", fake.recallQ.VerifiedSince.Format(time.RFC3339), "parsed verification bound")
+	c.True(fake.recallQ.ExcludeExpired, "expiry filter")
+}
+
+func TestMemoryGetToolIncludesCurrentFields(t *testing.T) {
+	c := assert.NewAborting(t)
+	when := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	fake := &fakeRecallBinding{getRec: recall.Memory{
+		Version: 3, Size: 4, VerifiedAt: &when, ValidUntil: &when, ReadAt: &when, UpdatedByChildID: "c_Writer",
+	}}
+	tool, err := MemoryGetBlueprint{}.Materialize(ToolOpts{Recall: fake})
+	c.NoError(err, "materialize")
+	in := ToolInput(`{"path":"child.old","name":"fact"}`)
+	result, err := tool.Execute(t.Context(), in)
+	c.NoError(err, "get legacy entry")
+	var fields map[string]any
+	c.NoError(json.Unmarshal([]byte(result.Text), &fields), "get result JSON")
+	c.Eq(any(float64(3)), fields["version"], "version")
+	c.Eq(any(float64(4)), fields["size"], "size")
+	c.Eq(any("c_Writer"), fields["updated_by_child_id"], "child attribution")
+	for _, key := range []string{"verified_at", "valid_until", "read_at"} {
+		c.Eq(any(when.Format(time.RFC3339)), fields[key], key)
+	}
+	fake.getRec = recall.Memory{Version: 1}
+	result, err = tool.Execute(t.Context(), in)
+	c.NoError(err, "get entry with no optional fields")
+	for _, key := range []string{"verified_at", "valid_until", "read_at", "updated_by_child_id"} {
+		c.NotStrContains(result.Text, key, "omit unset field")
+	}
+}
+
+func TestMemoryEditToolHandlesEmptyMatch(t *testing.T) {
+	c := assert.NewAborting(t)
+	tool, err := memoryEditBlueprint().(Materializer).Materialize(ToolOpts{Recall: &fakeRecallBinding{}})
+	c.NoError(err, "materialize")
+	_, err = tool.Execute(t.Context(), ToolInput(`{"path":"child.old","name":"fact","old_string":"","new_string":"replacement"}`))
+	c.ErrorIs(err, recall.ErrEditEmptyMatch, "empty old_string is refused before the binding")
+	c.StrContains(err.Error(), "old_string must not be empty", "error names the field")
+}
+
+type memoryReadRecorder struct {
+	RecallBinding
+	path, name    string
+	offset, limit int
+}
+
+func (m *memoryReadRecorder) MemoryRead(_ context.Context, path, name string, offset, limit int) (string, error) {
+	m.path, m.name, m.offset, m.limit = path, name, offset, limit
+	return "numbered lines", nil
+}
+
+func TestMemoryReadToolPassesLineRange(t *testing.T) {
+	c := assert.NewAborting(t)
+	fake := &memoryReadRecorder{}
+	tool, err := memoryReadBlueprint().(Materializer).Materialize(ToolOpts{Recall: fake})
+	c.NoError(err, "materialize")
+	out, err := tool.Execute(t.Context(), ToolInput(`{"path":"child.old","name":"fact","offset":2,"limit":3}`))
+	c.NoError(err, "read range")
+	c.Eq("child.old", fake.path, "path")
+	c.Eq("fact", fake.name, "name")
+	c.Eq(2, fake.offset, "offset")
+	c.Eq(3, fake.limit, "limit")
+	c.Eq("numbered lines", out.Text, "result text")
+}

@@ -2,7 +2,6 @@ package fundi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -19,7 +18,6 @@ import (
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
-	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/skills"
 
 	"github.com/multigres/testkit/assert"
@@ -624,29 +622,7 @@ func TestBuildRuntimeLeavesProcessEnvUntouched(t *testing.T) {
 // fakeRecallBinding is a do-nothing tools.RecallBinding. BuildRuntime only
 // needs a non-nil binding to register the recall and memory tools; this test
 // never calls them.
-type fakeRecallBinding struct{}
-
-func (fakeRecallBinding) Recall(context.Context, tools.RecallQuery) (string, error) {
-	return "", nil
-}
-
-func (fakeRecallBinding) Context(context.Context, string, int, int, int) (string, error) {
-	return "", nil
-}
-
-func (fakeRecallBinding) MemoryPut(context.Context, string, string, string, json.RawMessage) (recall.Memory, error) {
-	return recall.Memory{}, nil
-}
-
-func (fakeRecallBinding) MemoryGet(context.Context, string, string) (recall.Memory, error) {
-	return recall.Memory{}, nil
-}
-
-func (fakeRecallBinding) MemoryTree(context.Context, string, int) (string, error) {
-	return "", nil
-}
-
-func (fakeRecallBinding) MemoryDelete(context.Context, string, string) error { return nil }
+type fakeRecallBinding struct{ tools.RecallBinding }
 
 // TestRecallSectionFromRuntimeOptions pins the RuntimeOptions -> Config ->
 // SysPromptConfig hop end to end: a non-nil Recall binding puts the recall

@@ -188,7 +188,7 @@ func TestRecallSearchOffMemoryToolsStillWork(t *testing.T) {
 	// The in-process tool face (the fundi child's binding), same runtime shape.
 	b := bindingWith(fs, users.Identity{UserID: "u-bob"})
 	b.searchOff = true
-	_, err = b.MemoryPut(ctx, "proj", "note2", "body", nil)
+	_, err = b.MemoryPutOpts(ctx, "proj", "note2", "body", nil, nil, nil)
 	c.NoError(err, "binding MemoryPut with search off")
 	c.Eq("u-bob", fs.putOwner, "binding MemoryPut owner")
 	c.NoError(b.MemoryDelete(ctx, "proj", "note2"), "binding MemoryDelete with search off")

@@ -406,10 +406,18 @@ func TestMCPFaceMaterializesTheFullSetWhenAQuotaSourceExists(t *testing.T) {
 		"conversation_list",
 		"conversation_query",
 		"conversation_search",
+		"memory_append",
+		"memory_copy",
 		"memory_delete",
+		"memory_delete_tree",
+		"memory_edit",
 		"memory_get",
+		"memory_move",
+		"memory_paths",
 		"memory_put",
+		"memory_read",
 		"memory_tree",
+		"memory_verify",
 		"quota_status",
 		"recall",
 		"recall_context",
@@ -605,7 +613,7 @@ func TestMCPFacePresetToolsAbsentWithoutStore(t *testing.T) {
 }
 
 // TestMCPFaceRecallToolsFollowRecallRuntime pins the recall block's gate: the
-// six decline on a daemon whose recall subsystem is not wired (nil
+// tools decline on a daemon whose recall subsystem is not wired (nil
 // ctrl.recall — the DB-less posture), and materialize once it is — for a user
 // caller and a per-child caller alike. A per-child caller resolves to its
 // OWNER's non-admin identity (recallOwner), so a child gets the owner's own
@@ -613,7 +621,7 @@ func TestMCPFacePresetToolsAbsentWithoutStore(t *testing.T) {
 func TestMCPFaceRecallToolsFollowRecallRuntime(t *testing.T) {
 	c := assert.NewCollecting(t)
 	face, _ := mcpFaceFixture(t)
-	recallTools := []string{"recall", "recall_context", "memory_put", "memory_get", "memory_tree", "memory_delete"}
+	recallTools := append([]string{"recall", "recall_context"}, memoryMCPToolNames...)
 
 	names := mcpToolNames(t, mcpConnect(t, face.getServer(mcpRequestFor("u-alice"))))
 	for _, name := range recallTools {
@@ -938,10 +946,18 @@ func TestChildTokenGetsTheUserToolSet(t *testing.T) {
 		"conversation_list",
 		"conversation_query",
 		"conversation_search",
+		"memory_append",
+		"memory_copy",
 		"memory_delete",
+		"memory_delete_tree",
+		"memory_edit",
 		"memory_get",
+		"memory_move",
+		"memory_paths",
 		"memory_put",
+		"memory_read",
 		"memory_tree",
+		"memory_verify",
 		"quota_status",
 		"recall",
 		"recall_context",

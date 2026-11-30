@@ -21,10 +21,19 @@ backfill, and rebuilds after an extractor upgrade. Which conversations are
 pending is decided by `conversation.extracted_ordinal`, the highest message
 ordinal the indexer has read, not by where the last window ends.
 
-Agents use six tools: `recall` (hybrid BM25 + vector search, RRF-fused over
-memory/summary/window), `recall_context` (expand one hit id), and the memory
-CRUD four — `memory_put`, `memory_get`, `memory_tree`, `memory_delete`. The
-CLI also exposes conditional puts, path listings and atomic memory mutations:
+Agents use `recall` for hybrid BM25 and vector search and `recall_context`
+to expand one hit. Use `memory_paths` to find where facts are kept and
+`memory_tree` to see a first-line outline with the size and version of each
+entry. `memory_read` reads numbered lines; `memory_get` returns the whole body
+and metadata, including version, size and any recorded expiry, verification,
+read time or writer child ID.
+
+Use `memory_put` for whole replacements, `memory_edit` for exact replacements
+within an entry, and `memory_append` for running notes. Use `memory_verify`
+to confirm an entry is still true, `memory_move` and `memory_copy` to organize
+entries, and `memory_delete` or `memory_delete_tree` to tombstone one entry or
+a subtree. These tools are shared by fundi and the agent MCP face. The CLI
+also exposes conditional puts, path listings and atomic memory mutations:
 
 ```bash
 rafiki recall "payment retry logic" --repo rafiki --limit 20
@@ -81,8 +90,9 @@ are always the caller's own, admin included.
   expiry. The verification filter uses update time only when no verification
   timestamp is stored. These filters do not apply to conversation hits.
 
-The conditional write, edit, append, verification, and filter options described
-here are store capabilities, not additional CLI flags or tool arguments.
+On the agent tools, `memory_put` accepts `expect_version` and `valid_until`.
+`recall` accepts the memory-only `meta`, `verified_since` and `exclude_expired`
+filters. The timestamp arguments use RFC3339.
 
 Oversized legacy memories remain readable, including their read timestamp
 refresh, and can be verified or deleted. Put, edit, and append must produce a

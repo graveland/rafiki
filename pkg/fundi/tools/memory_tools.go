@@ -12,25 +12,30 @@ import (
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
-const memoryPutDescription = "Save or replace a memory at path/name. Organize by " +
-	"category with the path so a whole category can be fetched with memory_tree. " +
-	"Replacing keeps one live version."
+const memoryPutDescription = `Save or replace one memory at path/name. A memory holds one idea, ideally 2 to 4 KiB and at most 16 KiB: large documents belong in a repo or URL, so store a short description of the document (what it is, what it decides, the words someone would search for) and point at it with meta.ref, e.g. {"ref": {"kind": "file", "repo": "rafiki", "path": "docs/plans/x.md", "commit": "<hash>"}}. Search before writing; name by subject (postgres-version), not by event, so a repeat write updates the same entry. Pass expect_version (the version you read) to refuse if someone else changed it; an identical body only marks the memory verified. This is a whole replacement: omitting valid_until clears any expiry.`
 
 const memoryGetDescription = "Fetch one memory you saved: its full body, metadata " +
 	"and timestamps. Errors if no memory lives at that path and name."
 
-const memoryTreeDescription = "Fetch every memory under a path, full bodies. If the " +
-	"subtree is too large, returns paths and first lines and asks you to narrow the path."
+const memoryTreeDescription = "List the memories under a path: first line, size and version of each, never full bodies. Use memory_read for a body."
 
 const memoryDeleteDescription = "Remove a memory from your recall results: it stops " +
 	"appearing in recall, memory_get and memory_tree. The memory is tombstoned, " +
 	"not destroyed."
 
 func init() {
-	DefaultBlueprint.Register(&MemoryPutBlueprint{})
-	DefaultBlueprint.Register(&MemoryGetBlueprint{})
-	DefaultBlueprint.Register(&MemoryTreeBlueprint{})
-	DefaultBlueprint.Register(&MemoryDeleteBlueprint{})
+	for _, bp := range MemoryBlueprints() {
+		DefaultBlueprint.Register(bp)
+	}
+}
+
+// MemoryBlueprints is the memory tool set shared by fundi and the MCP face.
+func MemoryBlueprints() []Tool {
+	return []Tool{
+		MemoryPutBlueprint{}, MemoryGetBlueprint{}, MemoryTreeBlueprint{}, MemoryDeleteBlueprint{},
+		memoryReadBlueprint(), memoryEditBlueprint(), memoryAppendBlueprint(), memoryVerifyBlueprint(),
+		memoryPathsBlueprint(), memoryTransferBlueprint(true), memoryTransferBlueprint(false), memoryDeleteTreeBlueprint(),
+	}
 }
 
 // memoryNotFoundError reports a missing memory with the tool-facing sentence
@@ -48,17 +53,23 @@ func (e *memoryNotFoundError) Error() string {
 func (e *memoryNotFoundError) Unwrap() error { return recall.ErrNotFound }
 
 // memoryJSON is one memory as memory_get returns it. meta is always present
-// JSON — the store normalizes an absent meta to "{}" (omitempty only guards
+// JSON. The store normalizes an absent meta to "{}" (omitempty only guards
 // a zero value no store path produces); timestamps are RFC3339 UTC, as
 // preset_get renders its own.
 type memoryJSON struct {
-	ID        string          `json:"id"`
-	Path      string          `json:"path"`
-	Name      string          `json:"name"`
-	Body      string          `json:"body"`
-	Meta      json.RawMessage `json:"meta,omitempty"`
-	CreatedAt string          `json:"created_at"`
-	UpdatedAt string          `json:"updated_at"`
+	ID               string          `json:"id"`
+	Path             string          `json:"path"`
+	Name             string          `json:"name"`
+	Body             string          `json:"body"`
+	Meta             json.RawMessage `json:"meta,omitempty"`
+	CreatedAt        string          `json:"created_at"`
+	UpdatedAt        string          `json:"updated_at"`
+	Version          int64           `json:"version"`
+	Size             int             `json:"size"`
+	VerifiedAt       string          `json:"verified_at,omitempty"`
+	ValidUntil       string          `json:"valid_until,omitempty"`
+	ReadAt           string          `json:"read_at,omitempty"`
+	UpdatedByChildID string          `json:"updated_by_child_id,omitempty"`
 }
 
 func memoryJSONOf(m recall.Memory) memoryJSON {
@@ -70,7 +81,19 @@ func memoryJSONOf(m recall.Memory) memoryJSON {
 		Meta:      m.Meta,
 		CreatedAt: m.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt: m.UpdatedAt.UTC().Format(time.RFC3339),
+		Version:   m.Version, Size: m.Size,
+		VerifiedAt:       optionalMemoryTime(m.VerifiedAt),
+		ValidUntil:       optionalMemoryTime(m.ValidUntil),
+		ReadAt:           optionalMemoryTime(m.ReadAt),
+		UpdatedByChildID: m.UpdatedByChildID,
 	}
+}
+
+func optionalMemoryTime(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 type MemoryPutBlueprint struct{}
@@ -89,6 +112,8 @@ func (MemoryPutBlueprint) InputSchema() Schema {
 				Description: "The memory's text."},
 			{Name: "meta", Type: "object",
 				Description: "Optional JSON object with arbitrary metadata for the memory."},
+			{Name: "expect_version", Type: "integer", Description: "Optional expected version; 0 requires that the memory does not exist."},
+			{Name: "valid_until", Type: "string", Description: "Optional expiry as an RFC3339 timestamp."},
 		},
 		Required: []string{"path", "name", "body"},
 	}
@@ -109,10 +134,12 @@ type memoryPutTool struct {
 }
 
 type memoryPutInput struct {
-	Path string          `json:"path"`
-	Name string          `json:"name"`
-	Body string          `json:"body"`
-	Meta json.RawMessage `json:"meta"`
+	Path          string          `json:"path"`
+	Name          string          `json:"name"`
+	Body          string          `json:"body"`
+	Meta          json.RawMessage `json:"meta"`
+	ExpectVersion *int64          `json:"expect_version"`
+	ValidUntil    rfc3339Time     `json:"valid_until"`
 }
 
 func (t *memoryPutTool) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
@@ -132,10 +159,11 @@ func (t *memoryPutTool) Execute(ctx context.Context, input ToolInput) (ToolResul
 	if err := ctx.Err(); err != nil {
 		return ToolResult{}, err
 	}
-	if _, err := t.recall.MemoryPut(ctx, in.Path, in.Name, in.Body, in.Meta); err != nil {
+	m, err := t.recall.MemoryPutOpts(ctx, in.Path, in.Name, in.Body, in.Meta, in.ValidUntil.Time, in.ExpectVersion)
+	if err != nil {
 		return ToolResult{}, fmt.Errorf("memory_put: %w", err)
 	}
-	return NewTextResult(fmt.Sprintf("saved memory %s/%s", in.Path, in.Name)), nil
+	return NewTextResult(fmt.Sprintf("saved memory %s/%s (version %d)", in.Path, in.Name, m.Version)), nil
 }
 
 type MemoryGetBlueprint struct{}
@@ -307,12 +335,250 @@ func (t *memoryDeleteTool) Execute(ctx context.Context, input ToolInput) (ToolRe
 
 // memoryToolStoreError wraps a memory store error for the model: a missing
 // memory reads as the tool's own sentence while keeping the recall.ErrNotFound
-// sentinel errors.Is-able; every other error — recall.ErrInvalidPath among
-// them, whose message names the offending label — passes through under the
+// sentinel errors.Is-able; every other error, including recall.ErrInvalidPath, passes through under the
 // tool's prefix.
 func memoryToolStoreError(tool, path, name string, err error) (ToolResult, error) {
+	if errors.Is(err, recall.ErrEditEmptyMatch) {
+		return ToolResult{}, fmt.Errorf("%s: supply non-empty text to match: %w", tool, err)
+	}
 	if errors.Is(err, recall.ErrNotFound) {
 		return ToolResult{}, &memoryNotFoundError{tool: tool, path: path, name: name}
 	}
 	return ToolResult{}, fmt.Errorf("%s: %w", tool, err)
+}
+
+// memoryBlueprint binds a typed operation to the caller's recall binding.
+type memoryBlueprint[I any] struct {
+	name, description string
+	schema            Schema
+	run               func(context.Context, RecallBinding, I) (ToolResult, error)
+	recall            RecallBinding
+}
+
+func (b memoryBlueprint[I]) Name() string        { return b.name }
+func (b memoryBlueprint[I]) Description() string { return b.description }
+func (b memoryBlueprint[I]) InputSchema() Schema { return b.schema }
+func (b memoryBlueprint[I]) Materialize(opts ToolOpts) (Tool, error) {
+	if opts.Recall == nil {
+		return nil, nil
+	}
+	b.recall = opts.Recall
+	return b, nil
+}
+func (b memoryBlueprint[I]) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
+	if b.recall == nil {
+		panic("blueprint: call Materialize first")
+	}
+	var in I
+	if err := input.Unmarshal(&in); err != nil {
+		return ToolResult{}, fmt.Errorf("%s: invalid input: %w", b.name, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return ToolResult{}, err
+	}
+	return b.run(ctx, b.recall, in)
+}
+
+func memoryKeySchema(extra []SchemaProperty, required ...string) Schema {
+	return Schema{Type: "object", Properties: append([]SchemaProperty{
+		{Name: "path", Type: "string", Description: "The memory's path."},
+		{Name: "name", Type: "string", Description: "The memory's name."},
+	}, extra...), Required: append([]string{"path", "name"}, required...)}
+}
+
+func requireMemoryKey(tool string, key memoryGetInput) error {
+	if key.Path == "" {
+		return fmt.Errorf("%s: path is required", tool)
+	}
+	if key.Name == "" {
+		return fmt.Errorf("%s: name is required", tool)
+	}
+	return nil
+}
+
+type memoryReadInput struct {
+	memoryGetInput
+	Offset int `json:"offset"`
+	Limit  int `json:"limit"`
+}
+
+func memoryReadBlueprint() Tool {
+	const name = "memory_read"
+	return memoryBlueprint[memoryReadInput]{name: name,
+		description: "Read lines of one memory's body, like reading a file.",
+		schema: memoryKeySchema([]SchemaProperty{
+			{Name: "offset", Type: "integer", Description: "First line to read (1-based, default 1)."},
+			{Name: "limit", Type: "integer", Description: "Maximum lines to read (default 200)."},
+		}),
+		run: func(ctx context.Context, b RecallBinding, in memoryReadInput) (ToolResult, error) {
+			if err := requireMemoryKey(name, in.memoryGetInput); err != nil {
+				return ToolResult{}, err
+			}
+			text, err := b.MemoryRead(ctx, in.Path, in.Name, in.Offset, in.Limit)
+			if err != nil {
+				return memoryToolStoreError(name, in.Path, in.Name, err)
+			}
+			return NewTextResult(text), nil
+		},
+	}
+}
+
+type memoryEditInput struct {
+	memoryGetInput
+	OldString string  `json:"old_string"`
+	NewString *string `json:"new_string"`
+}
+
+func memoryEditBlueprint() Tool {
+	const name = "memory_edit"
+	return memoryBlueprint[memoryEditInput]{name: name,
+		description: "Replace old_string with new_string inside one memory's body, atomically on the server. Fails if old_string is missing or appears more than once; include more context to make it unique. Prefer this over memory_put for changing part of an existing memory.",
+		schema: memoryKeySchema([]SchemaProperty{
+			{Name: "old_string", Type: "string", Description: "The exact, non-empty text to replace."},
+			{Name: "new_string", Type: "string", Description: "The replacement text; empty removes the match."},
+		}, "old_string", "new_string"),
+		run: func(ctx context.Context, b RecallBinding, in memoryEditInput) (ToolResult, error) {
+			if err := requireMemoryKey(name, in.memoryGetInput); err != nil {
+				return ToolResult{}, err
+			}
+			if in.OldString == "" {
+				return memoryToolStoreError(name, in.Path, in.Name, recall.ErrEditEmptyMatch)
+			}
+			if in.NewString == nil {
+				return ToolResult{}, errors.New("memory_edit: new_string is required (use an empty string to remove the match)")
+			}
+			m, err := b.MemoryEdit(ctx, in.Path, in.Name, in.OldString, *in.NewString)
+			return memoryChangeResult(name, "edited", in.Path, in.Name, m, err)
+		},
+	}
+}
+
+type memoryAppendInput struct {
+	memoryGetInput
+	Text string `json:"text"`
+}
+
+func memoryAppendBlueprint() Tool {
+	const name = "memory_append"
+	return memoryBlueprint[memoryAppendInput]{name: name,
+		description: "Append text to a memory, creating it if absent. Use for logs and running lists; it never conflicts with other writers.",
+		schema:      memoryKeySchema([]SchemaProperty{{Name: "text", Type: "string", Description: "The text to append."}}, "text"),
+		run: func(ctx context.Context, b RecallBinding, in memoryAppendInput) (ToolResult, error) {
+			if err := requireMemoryKey(name, in.memoryGetInput); err != nil {
+				return ToolResult{}, err
+			}
+			if in.Text == "" {
+				return ToolResult{}, errors.New("memory_append: text is required")
+			}
+			m, err := b.MemoryAppend(ctx, in.Path, in.Name, in.Text)
+			return memoryChangeResult(name, "appended to", in.Path, in.Name, m, err)
+		},
+	}
+}
+
+func memoryVerifyBlueprint() Tool {
+	const name = "memory_verify"
+	return memoryBlueprint[memoryGetInput]{name: name,
+		description: "Record that a memory is still true without changing it. Re-verify entries before relying on old ones.",
+		schema:      memoryKeySchema(nil),
+		run: func(ctx context.Context, b RecallBinding, in memoryGetInput) (ToolResult, error) {
+			if err := requireMemoryKey(name, in); err != nil {
+				return ToolResult{}, err
+			}
+			m, err := b.MemoryVerify(ctx, in.Path, in.Name)
+			return memoryChangeResult(name, "verified", in.Path, in.Name, m, err)
+		},
+	}
+}
+
+type memoryPathsInput struct {
+	Prefix string `json:"prefix"`
+	Depth  int    `json:"depth"`
+}
+
+func memoryPathsBlueprint() Tool {
+	return memoryBlueprint[memoryPathsInput]{name: "memory_paths",
+		description: "List the paths under a prefix with how many memories each holds, without bodies. Look here before choosing a path for a new memory, so facts land where others already keep them.",
+		schema: Schema{Type: "object", Properties: []SchemaProperty{
+			{Name: "prefix", Type: "string", Description: "Path prefix to list; omit for all paths."},
+			{Name: "depth", Type: "integer", Description: "How deep under the prefix to list; 0 = unlimited."},
+		}},
+		run: func(ctx context.Context, b RecallBinding, in memoryPathsInput) (ToolResult, error) {
+			text, err := b.MemoryPaths(ctx, in.Prefix, in.Depth)
+			if err != nil {
+				return memoryToolStoreError("memory_paths", in.Prefix, "", err)
+			}
+			return NewTextResult(text), nil
+		},
+	}
+}
+
+type memoryTransferInput struct {
+	FromPath string `json:"from_path"`
+	FromName string `json:"from_name"`
+	ToPath   string `json:"to_path"`
+	ToName   string `json:"to_name"`
+}
+
+func memoryTransferBlueprint(move bool) Tool {
+	name, action, description := "memory_copy", "copied", "Copy a memory to a new path/name, keeping the source. Fails if the destination exists."
+	if move {
+		name, action, description = "memory_move", "moved", "Move a memory to a new path/name, tombstoning the source. Fails if the destination exists."
+	}
+	return memoryBlueprint[memoryTransferInput]{name: name, description: description,
+		schema: Schema{Type: "object", Properties: []SchemaProperty{
+			{Name: "from_path", Type: "string", Description: "Source memory path."},
+			{Name: "from_name", Type: "string", Description: "Source memory name."},
+			{Name: "to_path", Type: "string", Description: "Destination memory path."},
+			{Name: "to_name", Type: "string", Description: "Destination memory name."},
+		}, Required: []string{"from_path", "from_name", "to_path", "to_name"}},
+		run: func(ctx context.Context, b RecallBinding, in memoryTransferInput) (ToolResult, error) {
+			for _, field := range []struct{ key, value string }{
+				{"from_path", in.FromPath}, {"from_name", in.FromName}, {"to_path", in.ToPath}, {"to_name", in.ToName},
+			} {
+				if field.value == "" {
+					return ToolResult{}, fmt.Errorf("%s: %s is required", name, field.key)
+				}
+			}
+			transfer := b.MemoryCopy
+			if move {
+				transfer = b.MemoryMove
+			}
+			m, err := transfer(ctx, in.FromPath, in.FromName, in.ToPath, in.ToName)
+			if err != nil {
+				return memoryToolStoreError(name, in.FromPath, in.FromName, err)
+			}
+			return memoryChangeResult(name, action, in.ToPath, in.ToName, m, nil)
+		},
+	}
+}
+
+func memoryDeleteTreeBlueprint() Tool {
+	const name = "memory_delete_tree"
+	type args struct {
+		Path string `json:"path"`
+	}
+	return memoryBlueprint[args]{name: name,
+		description: "Tombstone every memory at or below a path, removing them from recall results.",
+		schema: Schema{Type: "object", Properties: []SchemaProperty{
+			{Name: "path", Type: "string", Description: "Path of the subtree to delete."},
+		}, Required: []string{"path"}},
+		run: func(ctx context.Context, b RecallBinding, in args) (ToolResult, error) {
+			if in.Path == "" {
+				return ToolResult{}, errors.New("memory_delete_tree: path is required")
+			}
+			n, err := b.MemoryDeleteTree(ctx, in.Path)
+			if err != nil {
+				return memoryToolStoreError(name, in.Path, "", err)
+			}
+			return NewTextResult(fmt.Sprintf("deleted %d memories under %s", n, in.Path)), nil
+		},
+	}
+}
+
+func memoryChangeResult(tool, action, path, name string, m recall.Memory, err error) (ToolResult, error) {
+	if err != nil {
+		return memoryToolStoreError(tool, path, name, err)
+	}
+	return NewTextResult(fmt.Sprintf("%s memory %s/%s (version %d)", action, path, name, m.Version)), nil
 }
