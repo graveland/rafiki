@@ -895,7 +895,7 @@ class Client:
         to point to a larger document. Puts under ``child`` require
         ``child.c_<id>``; reads, listings, and deletes accept legacy paths.
         A put replaces the live row in place, clears any expiry, and refreshes
-        verification without changing the update timestamp on identical puts."""
+        verification. An identical put leaves the update timestamp unchanged."""
         req = _gen.control_pb.PutMemoryRequest(
             path=path, name=name, body=body, meta_json="" if meta is None else json.dumps(meta)
         )

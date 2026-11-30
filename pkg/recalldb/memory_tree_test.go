@@ -65,7 +65,7 @@ func TestMemoryBodyCapRefusesEveryWritePath(t *testing.T) {
 		})
 	}
 	_, err := st.AppendMemory(ctx, owner, "p", "missing", body+"x", recall.Writer{})
-	c.ErrorIs(err, recall.ErrBodyTooLarge, "oversized first append")
+	c.ErrorIs(err, recall.ErrBodyTooLarge, "oversized first append refused before SQL")
 	c.True(strings.Contains(err.Error(), "meta.ref"), "pointer guidance: %v", err)
 	_, err = st.GetMemory(ctx, owner, "p", "missing")
 	c.ErrorIs(err, recall.ErrNotFound, "oversized first append created no row")
@@ -673,10 +673,14 @@ func TestMemoryLegacyOversizedBody(t *testing.T) {
 	c.True(errors.Is(err, recall.ErrBodyTooLarge), "oversized edit refused: %v", err)
 	_, err = st.AppendMemory(ctx, owner, "legacy", "single", "extra", w)
 	c.True(errors.Is(err, recall.ErrBodyTooLarge), "oversized append refused: %v", err)
-	_, err = st.MoveMemory(ctx, owner, "legacy", "single", "destination", "moved", w)
-	c.True(errors.Is(err, recall.ErrBodyTooLarge), "oversized move refused: %v", err)
-	_, err = st.CopyMemory(ctx, owner, "legacy", "single", "destination", "copied", w)
-	c.True(errors.Is(err, recall.ErrBodyTooLarge), "oversized copy refused: %v", err)
+	t.Run("move", func(t *testing.T) {
+		_, err := st.MoveMemory(ctx, owner, "legacy", "single", "destination", "moved", w)
+		assert.NewAborting(t).ErrorIs(err, recall.ErrBodyTooLarge, "oversized move refused before SQL")
+	})
+	t.Run("copy", func(t *testing.T) {
+		_, err := st.CopyMemory(ctx, owner, "legacy", "single", "destination", "copied", w)
+		assert.NewAborting(t).ErrorIs(err, recall.ErrBodyTooLarge, "oversized copy refused before SQL")
+	})
 	c.EqDeep(verified, readTestMemory(t, st, owner, "legacy", "single"), "refusals leave source unchanged")
 	dest, err := st.MemoryTree(ctx, owner, "destination", recall.TreeOpts{})
 	c.NoError(err, "inspect refused destinations")

@@ -221,13 +221,9 @@ func validMemoryKey(owner, path, name string) error {
 
 func checkMemorySize(n int) error {
 	if n > recall.MemoryBodyMaxBytes {
-		return memorySizeError(n)
+		return fmt.Errorf("%w: %d bytes exceeds %d; store a short description and point at the full document with meta.ref", recall.ErrBodyTooLarge, n, recall.MemoryBodyMaxBytes)
 	}
 	return nil
-}
-
-func memorySizeError(n int) error {
-	return fmt.Errorf("%w: %d bytes exceeds %d; store a short description and point at the full document with meta.ref", recall.ErrBodyTooLarge, n, recall.MemoryBodyMaxBytes)
 }
 
 type memoryQuerier interface {
@@ -244,13 +240,8 @@ func writeMemory(ctx context.Context, db memoryQuerier, query, owner string, m r
 	out, err := scanMemory(db.QueryRow(ctx, query+` RETURNING `+memoryColumns,
 		owner, m.Path, m.Name, m.Body, m.Meta, m.ValidUntil, m.Version, w.ChildID, w.ConversationID))
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		switch {
-		case pgErr.Code == "23505" && pgErr.ConstraintName == "memory_live_key":
-			return recall.Memory{}, recall.ErrExists
-		case pgErr.Code == "23514" && pgErr.Message == "memory body exceeds 16384 bytes":
-			return recall.Memory{}, memorySizeError(len(m.Body))
-		}
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "memory_live_key" {
+		return recall.Memory{}, recall.ErrExists
 	}
 	return out, err
 }

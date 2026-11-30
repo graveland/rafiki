@@ -375,3 +375,47 @@ func TestScriptChildCallsRecall(t *testing.T) {
 	ck.NoError(err, "Recall through the script child's socket")
 	ck.Contains(recallHitNames(resp.Msg.GetHits()), "s-mem", "the script child's Recall must reach its owner's memory; hits = %v", recallHitNames(resp.Msg.GetHits()))
 }
+
+func TestMemoryLegacyChildPathsOnControl(t *testing.T) {
+	ck := assert.NewAborting(t)
+	dsn := os.Getenv("RAFIKI_TEST_DSN")
+	if dsn == "" {
+		t.Skip("RAFIKI_TEST_DSN not set")
+	}
+	// Seed the legacy row in a private database. The harness and daemon
+	// must point at the same database, so this test cannot run in parallel.
+	_, dsn = scratchDatabase(t, openPool(t, dsn), dsn, "rafiki_child_paths", "")
+	t.Setenv("RAFIKI_TEST_DSN", dsn)
+	d := bootDaemonDB(t, nextDaemonID())
+	defer os.RemoveAll(d.homeDir)
+	pool := openPool(t, dsn)
+	owner, token := createRecallUser(t, pool, "legacy-owner", false)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	const legacyPath, name, body = "child.notes", "legacy", "still readable"
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
+ VALUES ($1::uuid, $2::ltree, $3, $4)`, owner, legacyPath, name, body)
+	ck.NoError(err, "seed legacy key")
+
+	client := d.connectClient()
+	get := func(path, name string) (*connect.Response[rafikiv1.GetMemoryResponse], error) {
+		return client.GetMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: path, Name: name})))
+	}
+	for _, path := range []string{"child", legacyPath} {
+		_, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: path, Name: "new", Body: "invalid destination"})))
+		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "new put at %q: %v", path, err)
+		_, err = get(path, "new")
+		ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "refused put created no row at %q: %v", path, err)
+	}
+	got, err := get(legacyPath, name)
+	ck.NoError(err, "get legacy key")
+	ck.Eq(body, got.Msg.GetMemory().GetBody(), "legacy body")
+	tree, err := client.MemoryTree(ctx, authorize(token, connect.NewRequest(&rafikiv1.MemoryTreeRequest{Path: "child"})))
+	ck.NoError(err, "list bare child prefix")
+	ck.Eq(1, len(tree.Msg.GetMemories()), "one legacy entry in tree")
+	ck.Eq(got.Msg.GetMemory().GetId(), tree.Msg.GetMemories()[0].GetId(), "tree includes the legacy key")
+	_, err = client.DeleteMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: legacyPath, Name: name})))
+	ck.NoError(err, "delete legacy key")
+	_, err = get(legacyPath, name)
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "legacy entry tombstoned: %v", err)
+}

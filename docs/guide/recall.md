@@ -53,15 +53,15 @@ are always the caller's own, admin included.
 - A live entry starts at version 1. Changing its body, metadata, or expiry
   advances the version and update time. A put is a whole replacement:
   omitting `valid_until` clears any expiry. Edit, append, and verify preserve
-  expiry. Only a body change invalidates the embedding. An identical put confirms the entry without changing the version,
-  update time, or writer. Memory deletions keep a tombstone rather than removing
-  the stored row.
+  expiry. Only a body change invalidates the embedding. An identical put
+  confirms the entry without changing the version, update time, or writer.
+  Deletion keeps a tombstone rather than removing the stored row.
 - The store supports conditional puts (omit the expected version for an
   unconditional put; `0` requires absence; a positive version must match the
   live entry). The store can also edit one exact, non-empty, unique substring
-  or append text under a row lock without a caller-supplied version. Append creates a
-  missing entry, or adds a newline separator if the existing body does not end
-  in one. The cap applies to the resulting body in both cases.
+  or append text under a row lock without a caller-supplied version. Append
+  creates a missing entry, or adds a newline separator if the existing body
+  does not end in one. The cap applies to the resulting body in both cases.
 - Puts, content-changing edits and appends, and newly inserted move or copy
   targets set `verified_at` to the write time. Explicit verification updates
   only `verified_at`.
@@ -70,9 +70,9 @@ are always the caller's own, admin included.
   count as reads.
 - Memory hit lines show the update age, the verification age when available,
   and an expired marker when the expiry has passed. The search store can filter
-  memory hits by JSON metadata containment, a minimum verification time (using
-  update time only for rows with no stored verification timestamp), or exclusion of expired entries. These
-  filters do not apply to conversation hits.
+  memory hits by JSON metadata containment, minimum verification time, or
+  expiry. The verification filter uses update time only when no verification
+  timestamp is stored. These filters do not apply to conversation hits.
 
 The conditional write, edit, append, verification, and filter options described
 here are store capabilities, not additional CLI flags or tool arguments.

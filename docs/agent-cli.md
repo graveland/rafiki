@@ -1297,7 +1297,8 @@ rafiki memory status
   second label; reads, trees, and deletes still accept bare `child` and
   legacy child paths. The daemon rejects bodies larger than 16,384 bytes
   with `InvalidArgument`; store a short description and point to the full
-  document with `--meta '{"ref":"..."}'`. Deletes leave tombstones.
+  document with `--meta '{"ref":"..."}'`. A CLI put clears any existing expiry.
+  Deletes leave tombstones.
 - **`memory status`** reads the index: conversation/window/summary/memory
   counts, unembedded windows, pending summaries, the running total of
   summary spend, and the embedding and summarizer models (empty when
