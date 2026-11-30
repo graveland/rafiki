@@ -3,15 +3,19 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
 	"github.com/multigres/testkit/assert"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -280,6 +284,9 @@ func TestMemoryMCPTools(t *testing.T) {
 	c := d.connectClient()
 	// Foreign rows share keys and would change the path count/deletion if any
 	// tool lost owner scoping. The owner creates the first row without a writer.
+	_, err := c.PutMemory(ctx, authorize(tok, connect.NewRequest(&pb.PutMemoryRequest{Path: "empty", Name: "note", Body: ""})))
+	ck.NoError(err, "Control accepts an empty body")
+	ck.Eq("(empty memory)", mcpOK(t, sess, "memory_read", map[string]any{"path": "empty", "name": "note"}))
 	putRecallMemory(t, c, ctx, other, "mcp", "note", "foreign")
 	putRecallMemory(t, c, ctx, other, "mcp", "copy", "foreign copy")
 	checkRow := func(token, name string) *pb.MemoryRow {
@@ -331,4 +338,28 @@ func TestMemoryMCPTools(t *testing.T) {
 	ck.Eq("no memories under mcp", mcpOK(t, sess, "memory_tree", map[string]any{"path": "mcp"}))
 	ck.Eq("foreign", checkRow(other, "note").GetBody())
 	ck.Eq("foreign copy", checkRow(other, "copy").GetBody())
+}
+
+func TestMemoryCLIMismatchExit(t *testing.T) {
+	d, _ := bootMCPChildDaemon(t)
+	dir := t.TempDir()
+	writeProfileToken(t, dir, d.createMCPUser(t))
+	for _, flag := range []string{"-j", "-J"} {
+		t.Run(flag, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			cmd := cliCmdIn(t, d, dir, "memory", "rm", "-r", "empty", "--expect-count=1", flag)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			stdout, err := cmd.Output()
+			var exit *exec.ExitError
+			ck.True(errors.As(err, &exit), "want exit status, got %v (stderr: %s)", err, stderr.String())
+			ck.Eq(1, exit.ExitCode())
+			ck.StrContains(stderr.String(), "actual 0 live memories; nothing deleted")
+			var reply pb.DeleteMemoryTreeResponse
+			ck.NoError(protojson.Unmarshal(stdout, &reply))
+			ck.NotNil(reply.ActualCount)
+			ck.Eq(int64(0), reply.GetActualCount())
+			ck.Eq(int32(0), reply.GetDeleted())
+		})
+	}
 }

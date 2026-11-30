@@ -331,6 +331,9 @@ func (b *recallBinding) MemoryRead(ctx context.Context, path, name string, offse
 	if err != nil {
 		return "", err
 	}
+	if m.Body == "" {
+		return "(empty memory)", nil
+	}
 	if offset <= 0 {
 		offset = 1
 	}

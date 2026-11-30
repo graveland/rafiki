@@ -481,11 +481,17 @@ func newMemoryRemoveCmd() *cobra.Command {
 				return diagnoseConnectError(err, ep.describe)
 			}
 			w := cmd.OutOrStdout()
-			if mode == outputJSON || mode == outputJSONL {
-				return emitProto(w, resp.Msg, mode)
+			jsonOutput := mode == outputJSON || mode == outputJSONL
+			if jsonOutput {
+				if err := emitProto(w, resp.Msg, mode); err != nil {
+					return err
+				}
 			}
 			if resp.Msg.ActualCount != nil {
 				return fmt.Errorf("count mismatch: expected %d, actual %d live memories; nothing deleted", expectCount, *resp.Msg.ActualCount)
+			}
+			if jsonOutput {
+				return nil
 			}
 			_, err = fmt.Fprintf(w, "deleted %d memories\n", resp.Msg.GetDeleted())
 			return err

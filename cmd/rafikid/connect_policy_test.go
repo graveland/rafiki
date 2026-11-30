@@ -448,9 +448,9 @@ func TestControlPolicyOwnerScopedVerbs(t *testing.T) {
 }
 
 // TestOwnerScopedAdmitsOnlyPerChildSecret proves the ownerScoped gate: a
-// per-child secret passes each of the six owner-scoped recall/memory verbs,
-// while the other two child credentials — which name no owner — are refused
-// with PermissionDenied. It also pins the fail-closed default: policyUserOnly
+// per-child secret passes the owner-scoped recall and memory verbs, while
+// a per-boot token with or without session attribution is refused with
+// PermissionDenied. It also pins the fail-closed default: policyUserOnly
 // must stay the zero value, or a table miss would silently classify some other
 // policy.
 func TestOwnerScopedAdmitsOnlyPerChildSecret(t *testing.T) {

@@ -77,13 +77,10 @@ const (
 	// with authority and stay refused here.
 	policyChildScoped
 
-	// policyOwnerScoped marks the verbs that answer from the caller's OWNER's
-	// data — Recall, RecallContext, GetMemory, MemoryTree, PutMemory,
-	// DeleteMemory, ListSandboxes. The gate admits a ProvenanceChildToken caller only (the
-	// other two child credentials name no owner and stay refused); the handler
-	// resolves the owner's NON-admin identity through recallOwner, so a child
-	// of an admin never reads daemon-wide. No subtree check: the surface is the
-	// owner's, exactly as the fundi recall tools give a fundi child.
+	// policyOwnerScoped covers recall, memory and sandbox listing. Of the
+	// child credentials only ProvenanceChildToken passes this gate. The
+	// handlers use the owner's non-admin scope, not the child's subtree;
+	// a child of an admin never reads daemon-wide.
 	policyOwnerScoped
 )
 

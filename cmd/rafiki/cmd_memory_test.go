@@ -87,12 +87,16 @@ func TestMemoryCLIFlags(t *testing.T) {
 	ck.NoError(protojson.Unmarshal([]byte(out), &report))
 	ck.Nil(report.ActualCount)
 	ck.Eq(int32(0), report.GetDeleted())
-	out, err = run("rm", "-r", "child", "--expect-count=1", "-J")
-	ck.NoError(err)
-	<-stub.requests
-	ck.NoError(protojson.Unmarshal([]byte(out), &report))
-	ck.NotNil(report.ActualCount)
-	ck.Eq(int64(0), report.GetActualCount())
+	for _, flag := range []string{"-j", "-J"} {
+		out, err := run("rm", "-r", "child", "--expect-count=1", flag)
+		ck.Error(err, "%s must exit nonzero on a mismatch", flag)
+		<-stub.requests
+		var mismatch pb.DeleteMemoryTreeResponse
+		ck.NoError(protojson.Unmarshal([]byte(out), &mismatch))
+		ck.NotNil(mismatch.ActualCount)
+		ck.Eq(int64(0), mismatch.GetActualCount())
+		ck.Eq(int32(0), mismatch.GetDeleted())
+	}
 	_, err = run("rm", "-r", "child", "--expect-count=1")
 	ck.Error(err)
 	<-stub.requests

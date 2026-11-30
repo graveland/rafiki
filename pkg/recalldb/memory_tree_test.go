@@ -815,18 +815,69 @@ func TestMemoryDeleteTreePreservesConcurrentInsert(t *testing.T) {
 	defer func() { _ = writer.Rollback(context.Background()) }()
 	_, err = writer.Exec(ctx, `SELECT id FROM conversations.memory WHERE id = $1::uuid FOR UPDATE`, original.ID)
 	c.NoError(err)
-	type outcome struct {
-		recall.DeleteTreeResult
-		err error
+	// The insert must commit after the SELECT snapshot, but before an
+	// incorrect second scan of the subtree would run.
+	done := waitForMemoryTreeDeleteLock(t, ctx, st, writer, owner, 1)
+	_, err = writer.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
+   VALUES ($1::uuid, 'p.child', 'concurrent', 'new')`, owner)
+	c.NoError(err)
+	c.NoError(writer.Commit(ctx))
+	got := <-done
+	c.NoError(got.err)
+	c.Eq(int32(1), got.Deleted)
+	c.Nil(got.ActualCount)
+	_, err = st.GetMemory(ctx, owner, "p", "original")
+	c.ErrorIs(err, recall.ErrNotFound)
+	readTestMemory(t, st, owner, "p.child", "concurrent")
+}
+
+func TestMemoryDeleteTreeRejectsConcurrentRemoval(t *testing.T) {
+	for _, tc := range []struct{ name, update string }{
+		{"tombstone", `UPDATE conversations.memory SET deleted_at = now() WHERE id = $1::uuid`},
+		{"move out", `UPDATE conversations.memory SET path = 'outside'::ltree WHERE id = $1::uuid`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			st, owner := memoryFixture(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			removed := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "selected"}, recall.PutOpts{})
+			sibling := writeTestMemory(t, st, owner, recall.Memory{Path: "p.child", Name: "sibling"}, recall.PutOpts{})
+			writer, err := st.pool.Begin(ctx)
+			c.NoError(err)
+			defer func() { _ = writer.Rollback(context.Background()) }()
+			_, err = writer.Exec(ctx, `SELECT id FROM conversations.memory WHERE id = $1::uuid FOR UPDATE`, removed.ID)
+			c.NoError(err)
+			done := waitForMemoryTreeDeleteLock(t, ctx, st, writer, owner, 2)
+			_, err = writer.Exec(ctx, tc.update, removed.ID)
+			c.NoError(err)
+			c.NoError(writer.Commit(ctx))
+			got := <-done
+			c.NoError(got.err)
+			c.NotNil(got.ActualCount, "the sibling alone remains after the locked row stops matching")
+			c.Eq(int64(1), *got.ActualCount)
+			c.Eq(int32(0), got.Deleted)
+			c.Eq(sibling.ID, readTestMemory(t, st, owner, sibling.Path, sibling.Name).ID)
+		})
 	}
-	done := make(chan outcome, 1)
+}
+
+type memoryTreeDeleteOutcome struct {
+	recall.DeleteTreeResult
+	err error
+}
+
+// waitForMemoryTreeDeleteLock starts deletion and returns once Postgres
+// reports it waiting on the writer transaction. The probe checks the blocker,
+// not the SQL text, so the tests must discriminate the behavior after release.
+func waitForMemoryTreeDeleteLock(t *testing.T, ctx context.Context, st *Store, writer pgx.Tx, owner string, expected int32) <-chan memoryTreeDeleteOutcome {
+	t.Helper()
+	c := assert.NewAborting(t)
+	done := make(chan memoryTreeDeleteOutcome, 1)
 	go func() {
-		res, err := st.DeleteMemoryTree(ctx, owner, "p", new(int32(1)))
-		done <- outcome{res, err}
+		res, err := st.DeleteMemoryTree(ctx, owner, "p", &expected)
+		done <- memoryTreeDeleteOutcome{res, err}
 	}()
-	// Wait for DeleteMemoryTree to take its SELECT snapshot and block on the
-	// original row. Insert before releasing that lock, so the new row is
-	// visible to an UPDATE that incorrectly re-scans the subtree.
 	for {
 		var waiting bool
 		err := writer.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks
@@ -844,15 +895,5 @@ func TestMemoryDeleteTreePreservesConcurrentInsert(t *testing.T) {
 			c.NoError(ctx.Err(), "waiting for Postgres lock")
 		}
 	}
-	_, err = writer.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
-   VALUES ($1::uuid, 'p.child', 'concurrent', 'new')`, owner)
-	c.NoError(err)
-	c.NoError(writer.Commit(ctx))
-	got := <-done
-	c.NoError(got.err)
-	c.Eq(int32(1), got.Deleted)
-	c.Nil(got.ActualCount)
-	_, err = st.GetMemory(ctx, owner, "p", "original")
-	c.ErrorIs(err, recall.ErrNotFound)
-	readTestMemory(t, st, owner, "p.child", "concurrent")
+	return done
 }

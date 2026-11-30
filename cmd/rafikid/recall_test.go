@@ -328,6 +328,10 @@ func TestMemoryReadLineRange(t *testing.T) {
 	read, err = b.MemoryRead(t.Context(), "child.old", "note", 0, 0)
 	c.NoError(err, "read default limit")
 	c.StrContains(read, "   200\tline\n(lines 1-200 of 201)", "default limit trailer")
+	fs.memory.Body = ""
+	read, err = b.MemoryRead(t.Context(), "child.old", "note", 0, 0)
+	c.NoError(err, "read empty body")
+	c.Eq("(empty memory)", read)
 }
 
 func TestRecallMemoryBindingOptions(t *testing.T) {
@@ -576,18 +580,14 @@ func TestMemoryOutlineBudget(t *testing.T) {
 	c.Eq(base+row.Body, memoryOutline([]recall.Memory{row}, "p"), "exact character boundary needs no footer")
 	row.Body += "界"
 	c.Eq(footer(1, "p"), memoryOutline([]recall.Memory{row}, "p"), "oversized line never sliced")
-	// Make the combined result exceed the cap; the first line plus the exact
-	// two-row footer fits on the boundary, even with a long prefix.
+	// Every line overflows; return only the footer with the full omitted count.
+	row.Path = longPrefix
+	c.Eq(footer(3, longPrefix), memoryOutline([]recall.Memory{row, row, row}, longPrefix))
+	// With a shorter prefix, the first line plus the footer exactly fits.
+	longPrefix = longPrefix[:9001]
 	row.Path = longPrefix
 	baseLong := longPrefix + "/n (0 bytes, v0): "
 	f := footer(2, longPrefix)
-	// This case needs a prefix long enough to matter without making even one
-	// whole line plus its footer impossible.
-	c.Eq(footer(3, longPrefix), memoryOutline([]recall.Memory{row, row, row}, longPrefix))
-	longPrefix = longPrefix[:9001]
-	row.Path = longPrefix
-	baseLong = longPrefix + "/n (0 bytes, v0): "
-	f = footer(2, longPrefix)
 	row.Body = strings.Repeat("界", recall.TreeMaxChars-len(baseLong)-1-len(f))
 	rows := []recall.Memory{row, row, row}
 	got := memoryOutline(rows, longPrefix)
@@ -600,4 +600,23 @@ func TestMemoryOutlineBudget(t *testing.T) {
 	c.Eq(recall.TreeMaxChars, len(got))
 	c.True(strings.HasPrefix(got, "(3 more memories under a."))
 	c.True(strings.HasSuffix(got, "..."+tail))
+}
+
+func TestMemoryOutlineBudgetKeepsMultipleLines(t *testing.T) {
+	c := assert.NewAborting(t)
+	// Each line costs 100 characters including its newline. Line 200 fits
+	// alone, but would leave just one character for the omitted-count footer.
+	memories := make([]recall.Memory, 213)
+	lines := make([]string, len(memories))
+	for i := range memories {
+		name := fmt.Sprintf("%03d", i)
+		body := strings.Repeat("x", 99-len("p/000 (0 bytes, v0): "))
+		memories[i] = recall.Memory{Path: "p", Name: name, Body: body}
+		lines[i] = "p/" + name + " (0 bytes, v0): " + body
+	}
+	const kept = 199
+	const footer = "(14 more memories under p; call memory_tree on a narrower path or use memory_paths)"
+	c.True(len(strings.Join(lines[:kept+1], "\n")) <= recall.TreeMaxChars, "next line alone would fit")
+	c.True(len(strings.Join(lines[:kept+1], "\n"))+1+len(footer) > recall.TreeMaxChars, "next line plus footer would overflow")
+	c.Eq(strings.Join(lines[:kept], "\n")+"\n"+footer, memoryOutline(memories, "p"))
 }

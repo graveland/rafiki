@@ -57,20 +57,19 @@ rafiki memory status
 Before removing a subtree, list it with `memory paths` or `memory tree` (agent
 tools: `memory_paths` or `memory_tree`). Count all live entries at and below
 the requested path. `--expect-count` (tool: `expect_count`) is mandatory,
-including when the expected count is zero. The daemon locks and counts the live rows, then tombstones exactly those rows
-in one transaction. Concurrent inserts not counted by the selection survive.
-A mismatch reports the actual count and removes nothing.
-Re-list and confirm before retrying. Tombstones are retained; there is no
+including when the expected count is zero. The daemon locks and counts the live
+rows, then tombstones exactly those rows in one transaction. Concurrent inserts
+not counted by the selection survive. A mismatch reports the actual count and
+removes nothing. Re-list and confirm before retrying. Tombstones are retained; there is no
 undelete tool. Count confirmation is not a snapshot token: a same-count change
 committed before deletion cannot be detected.
 
 The CLI's `-j` and `-J` use protobuf JSON. `memory get` returns an object with a
 `memory` field, `memory tree` encodes rows in protobuf JSON, and `memory put`
-returns the saved row under `memory` instead of a status line. In JSON mode
-`memory rm` returns the RPC outcome: the presence of `actualCount` signals
-mismatch, including the string `"0"`. On success it is absent, and `deleted`
-can be omitted for zero. In text mode a mismatch exits with an error.
-
+returns the saved row under `memory` instead of a status line. A `memory rm`
+count mismatch exits nonzero in every output mode. With `-j` or `-J` it also
+emits the RPC outcome on stdout: `actualCount` is a string, including `"0"`.
+On success `actualCount` is absent, and `deleted` can be omitted for zero.
 
 Conversation-derived hits follow the credential — an admin's `rafiki recall`
 sees every user's conversations, a user's only their own — while memories
