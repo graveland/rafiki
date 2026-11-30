@@ -553,3 +553,44 @@ func TestMemoryRecallFilters(t *testing.T) {
 	ck.Eq(epoch, resp.Msg.GetHits()[0].GetVerifiedAt().AsTime())
 	ck.Eq(epoch, resp.Msg.GetHits()[0].GetValidUntil().AsTime())
 }
+
+// pathPageFailure returns the error produced by a path page read.
+type pathPageFailure struct {
+	RecallManager
+	err error
+}
+
+func (f pathPageFailure) MemoryPaths(context.Context, string, recall.PathsOpts) (recall.PathsPage, error) {
+	return recall.PathsPage{}, f.err
+}
+
+func TestMemoryPathsPageDeadlineAndCancellationCodes(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		err    error
+		cancel bool
+		code   connect.Code
+	}{
+		{"page timeout", recall.ErrPathsPageTimeout, false, connect.CodeDeadlineExceeded},
+		{"context deadline", context.DeadlineExceeded, false, connect.CodeDeadlineExceeded},
+		{"caller canceled", context.Canceled, false, connect.CodeCanceled},
+		{"caller canceled during timeout", recall.ErrPathsPageTimeout, true, connect.CodeCanceled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			s := new(Server)
+			s.SetRecallManager(pathPageFailure{err: tt.err})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.cancel {
+				cancel()
+			}
+			res, err := s.MemoryPaths(ctx, connect.NewRequest(&rafikiv1.MemoryPathsRequest{Children: true}))
+			ck.Nil(res)
+			ck.Eq(tt.code, connect.CodeOf(err))
+			if tt.code == connect.CodeDeadlineExceeded {
+				ck.StrContains(err.Error(), "memory path page timed out")
+			}
+		})
+	}
+}

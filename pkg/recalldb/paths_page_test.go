@@ -3,9 +3,14 @@
 package recalldb
 
 import (
+	"context"
 	"encoding/base64"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/multigres/testkit/assert"
 
@@ -170,4 +175,111 @@ func TestMemoryPathsPageStoredPathsWithDepth(t *testing.T) {
 	}
 	ck.Eq("", opts.PageToken)
 	ck.EqDeep(legacy, all)
+}
+
+func TestMemoryPathsPageByteBudget(t *testing.T) {
+	ck := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	ctx := t.Context()
+	prefix := strings.Repeat(strings.Repeat("p", 192)+".", 5) + "project"
+	a := prefix + "." + strings.Repeat("a", 192)
+	b := prefix + "." + strings.Repeat("b", 192)
+	for _, path := range []string{a + ".deep", b + ".deep"} {
+		writeTestMemory(t, st, owner, recall.Memory{Path: path, Name: "note"}, recall.PutOpts{})
+	}
+	for _, name := range []string{"first", "other"} {
+		writeTestMemory(t, st, owner, recall.Memory{Path: a, Name: name, Body: "preview\nbody"}, recall.PutOpts{})
+	}
+	// The fixture paths are valid and long without depending on a specific
+	// PostgreSQL build's ltree index limits. Use the production paging path
+	// with a smaller byte budget so a few rows can hit its limits.
+	pathBytes := 128 + 6*len(a)
+	whole, err := st.MemoryPathsPage(ctx, owner, prefix, recall.PathsOpts{Children: true})
+	ck.NoError(err)
+	ck.Len(whole.Paths, 2)
+	opts := recall.PathsOpts{Children: true, Limit: 10}
+	first, err := st.memoryPathsPage(ctx, owner, prefix, opts, pathBytes)
+	ck.NoError(err)
+	ck.Len(first.Paths, 1)
+	ck.Eq(a, first.Paths[0].Path)
+	ck.NotEq("", first.NextPageToken)
+	opts.PageToken = first.NextPageToken
+	end, err := st.memoryPathsPage(ctx, owner, prefix, opts, pathBytes)
+	ck.NoError(err)
+	ck.Len(end.Paths, 1)
+	ck.Eq(b, end.Paths[0].Path)
+	ck.Eq("", end.NextPageToken)
+	opts.PageToken = ""
+	refused, err := st.memoryPathsPage(ctx, owner, prefix, opts, pathBytes-1)
+	ck.ErrorIs(err, recall.ErrTreePage)
+	ck.StrContains(err.Error(), "path row exceeds the page byte budget")
+	ck.EqDeep(recall.PathsPage{}, refused)
+
+	// An expansion can stop after the path phase because its next preview
+	// will not fit. Its token still resumes at the first direct preview.
+	opts.IncludeMemories = true
+	previewBytes := 512 + 6*(len(a)+len("first")+len("preview")+len("{}"))
+	childBytes := 128 + 6*len(a+".deep")
+	first, err = st.memoryPathsPage(ctx, owner, a, opts, childBytes)
+	ck.NoError(err)
+	ck.Len(first.Paths, 1)
+	ck.Eq(a+".deep", first.Paths[0].Path)
+	ck.Empty(first.Memories)
+	ck.NotEq("", first.NextPageToken)
+	opts.PageToken = first.NextPageToken
+	refused, err = st.memoryPathsPage(ctx, owner, a, opts, previewBytes-1)
+	ck.ErrorIs(err, recall.ErrTreePage)
+	ck.StrContains(err.Error(), "memory preview exceeds the page byte budget")
+	ck.EqDeep(recall.PathsPage{}, refused)
+	mid, err := st.memoryPathsPage(ctx, owner, a, opts, previewBytes)
+	ck.NoError(err)
+	ck.Empty(mid.Paths)
+	ck.Len(mid.Memories, 1)
+	ck.Eq("first", mid.Memories[0].Name)
+	ck.Eq(previewBytes, treeRowBytes(mid.Memories[0]))
+	ck.NotEq("", mid.NextPageToken)
+	ck.NotEq(first.NextPageToken, mid.NextPageToken)
+	opts.PageToken = mid.NextPageToken
+	end, err = st.memoryPathsPage(ctx, owner, a, opts, previewBytes)
+	ck.NoError(err)
+	ck.Empty(end.Paths)
+	ck.Len(end.Memories, 1)
+	ck.Eq("other", end.Memories[0].Name)
+	ck.Eq(previewBytes, treeRowBytes(end.Memories[0]))
+	ck.Eq("", end.NextPageToken)
+}
+
+func TestMemoryPathsPageStatementTimeout(t *testing.T) {
+	ck := assert.NewAborting(t)
+	st, _ := memoryFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var dbErr error
+	err := withTreePageSnapshot(ctx, st.pool, 25*time.Millisecond, func(tx pgx.Tx) error {
+		_, dbErr = tx.Exec(ctx, `SELECT pg_sleep(30)`)
+		return dbErr
+	})
+	pgErr := ck.ErrorAs[*pgconn.PgError](dbErr, "the statement deadline came from PostgreSQL, not the client watchdog")
+	ck.Eq("57014", pgErr.Code)
+	ck.NoError(ctx.Err())
+	ck.ErrorIs(err, recall.ErrPathsPageTimeout)
+	// SQLSTATE 57014 on its own is not evidence of a statement timeout.
+	other := &pgconn.PgError{Code: "57014", Message: "canceling statement due to user request"}
+	ck.Eq(error(other), pathsPageError(ctx, other))
+	callerCtx, cancelCaller := context.WithCancel(ctx)
+	cancelCaller()
+	ck.ErrorIs(pathsPageError(callerCtx, dbErr), context.Canceled, "caller cancellation wins if both signals occur")
+}
+
+func TestMemoryPathsPageContextDeadline(t *testing.T) {
+	ck := assert.NewAborting(t)
+	st, _ := memoryFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	err := withTreePageSnapshot(ctx, st.pool, treePageTimeout, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `SELECT pg_sleep(30)`)
+		return err
+	})
+	ck.ErrorIs(ctx.Err(), context.DeadlineExceeded)
+	ck.ErrorIs(err, recall.ErrPathsPageTimeout)
 }

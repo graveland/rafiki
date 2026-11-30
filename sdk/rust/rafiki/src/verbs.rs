@@ -45,7 +45,8 @@ impl Client {
     /// Read one path-index page without following its continuation. Set
     /// `children` for subtree aggregates and `include_memories` for direct
     /// previews in the same page. Otherwise set a positive `limit` to opt
-    /// in to paging the original stored-path index.
+    /// in to paging the original stored-path index. A timed-out page read
+    /// returns a Connect `deadline_exceeded` error.
     pub async fn memory_paths_page(
         &self,
         req: &pb::MemoryPathsRequest,

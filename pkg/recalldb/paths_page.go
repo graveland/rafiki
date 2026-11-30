@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/recall"
@@ -26,18 +27,43 @@ const (
 		CASE WHEN octet_length(meta::text) <= 8192 THEN meta END` + memoryColumnsAfterMeta
 )
 
-func withTreePageSnapshot(ctx context.Context, pool *pgxpool.Pool, read func(pgx.Tx) error) error {
-	return pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', $1, true), set_config('work_mem', '4MB', true)`, treePageTimeout.String()); err != nil {
+func withTreePageSnapshot(ctx context.Context, pool *pgxpool.Pool, statementTimeout time.Duration, read func(pgx.Tx) error) error {
+	err := pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', $1, true), set_config('work_mem', '4MB', true)`, statementTimeout.String()); err != nil {
 			return err
 		}
 		return read(tx)
 	})
+	return pathsPageError(ctx, err)
+}
+
+func pathsPageError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	// A canceled caller takes precedence over any concurrent database error.
+	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return recall.ErrPathsPageTimeout
+	}
+	// SQLSTATE 57014 also covers explicit query cancellation. PostgreSQL's
+	// message distinguishes statement_timeout from those other cancellations.
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "57014" && pgErr.Message == "canceling statement due to statement timeout" {
+		return recall.ErrPathsPageTimeout
+	}
+	return err
 }
 
 // MemoryPathsPage returns an index page, optionally followed by direct memory
 // previews in the same snapshot and within the same row and byte budgets.
 func (s *Store) MemoryPathsPage(ctx context.Context, owner, prefix string, o recall.PathsOpts) (recall.PathsPage, error) {
+	return s.memoryPathsPage(ctx, owner, prefix, o, treePageBytes-512)
+}
+
+func (s *Store) memoryPathsPage(ctx context.Context, owner, prefix string, o recall.PathsOpts, budget int) (recall.PathsPage, error) {
 	if o.Limit < 0 || o.Limit > recall.TreePageLimit {
 		return recall.PathsPage{}, fmt.Errorf("%w: limit must be between 0 and %d", recall.ErrTreePage, recall.TreePageLimit)
 	}
@@ -71,10 +97,9 @@ func (s *Store) MemoryPathsPage(ctx context.Context, owner, prefix string, o rec
 	ctx, cancel := context.WithTimeout(ctx, treePageTimeout)
 	defer cancel()
 	var page recall.PathsPage
-	err = withTreePageSnapshot(ctx, s.pool, func(tx pgx.Tx) error {
+	err = withTreePageSnapshot(ctx, s.pool, treePageTimeout, func(tx pgx.Tx) error {
 		var last pathsCursor
 		var more bool
-		budget := treePageBytes - 512
 		if !cursor.direct {
 			var err error
 			last, more, err = readPathGroups(ctx, tx, owner, prefix, o.Children, b, cursor.id, limit, &budget, &page)

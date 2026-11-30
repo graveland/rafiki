@@ -472,7 +472,14 @@ func (s *Server) MemoryPaths(ctx context.Context, req *connect.Request[rafikiv1.
 		Limit: int(req.Msg.GetLimit()), PageToken: req.Msg.GetPageToken(),
 	})
 	if err != nil {
-		return nil, recallError(err)
+		switch {
+		case errors.Is(ctx.Err(), context.Canceled), errors.Is(err, context.Canceled):
+			return nil, connect.NewError(connect.CodeCanceled, context.Canceled)
+		case errors.Is(err, recall.ErrPathsPageTimeout), errors.Is(err, context.DeadlineExceeded):
+			return nil, connect.NewError(connect.CodeDeadlineExceeded, recall.ErrPathsPageTimeout)
+		default:
+			return nil, recallError(err)
+		}
 	}
 	memories := make([]*rafikiv1.MemoryRow, 0, len(page.Memories))
 	for _, row := range page.Memories {

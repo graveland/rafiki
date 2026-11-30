@@ -999,6 +999,8 @@ class Client:
         memories below each. With ``include_memories=True``, direct memory
         previews follow the paths in the same page. Pass ``next_page_token``
         to fetch another page. An empty token means there is no next page.
+        A page read that times out raises ``ConnectError`` with code
+        ``deadline_exceeded``.
         """
         req = _gen.control_pb.MemoryPathsRequest(
             prefix=prefix, depth=depth, children=children, include_memories=include_memories,

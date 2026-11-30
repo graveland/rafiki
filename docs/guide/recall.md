@@ -74,7 +74,11 @@ whole page with its continuation token when there is a next page.
 To remove a subtree, use the selected row's aggregate from `memory paths
 --children` on its parent. It includes every live entry at and below the
 selected path, even if entries exist only deeper down. The browser uses the
-same aggregate without an extra listing. `--expect-count` (tool: `expect_count`) is mandatory,
+same aggregate without an extra listing. For agents, call `memory_paths` with
+`prefix` set to the target and no depth limit, then sum the live counts for
+all returned stored paths at and below that target. The agent tool reports
+per-stored-path counts, not child aggregates. `--expect-count` (tool:
+`expect_count`) is mandatory,
 including when the expected count is zero. The daemon locks and counts the live
 rows, then tombstones exactly those rows in one transaction. Concurrent inserts
 not counted by the selection survive. A mismatch reports the actual count and

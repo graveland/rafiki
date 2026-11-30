@@ -77,16 +77,17 @@ type Summary struct {
 const MemoryBodyMaxBytes = 16384
 
 var (
-	ErrBodyTooLarge    = errors.New("recall: memory body too large")
-	ErrSourceMismatch  = errors.New("recall: memory source changed")
-	ErrSourceID        = errors.New("recall: expect_source_id must be a UUID")
-	ErrTreePage        = errors.New("recall: invalid memory tree page")
-	ErrVersionMismatch = errors.New("recall: memory version mismatch")
-	ErrExists          = errors.New("recall: memory already exists")
-	ErrEditEmptyMatch  = errors.New("recall: old_string must not be empty")
-	ErrEditNoMatch     = errors.New("recall: old_string not found in memory body")
-	ErrEditAmbiguous   = errors.New("recall: old_string matches more than once")
-	ErrEditNoop        = errors.New("recall: old_string and new_string are identical")
+	ErrBodyTooLarge     = errors.New("recall: memory body too large")
+	ErrSourceMismatch   = errors.New("recall: memory source changed")
+	ErrSourceID         = errors.New("recall: expect_source_id must be a UUID")
+	ErrTreePage         = errors.New("recall: invalid memory tree page")
+	ErrPathsPageTimeout = errors.New("memory path page timed out")
+	ErrVersionMismatch  = errors.New("recall: memory version mismatch")
+	ErrExists           = errors.New("recall: memory already exists")
+	ErrEditEmptyMatch   = errors.New("recall: old_string must not be empty")
+	ErrEditNoMatch      = errors.New("recall: old_string not found in memory body")
+	ErrEditAmbiguous    = errors.New("recall: old_string matches more than once")
+	ErrEditNoop         = errors.New("recall: old_string and new_string are identical")
 )
 
 // Writer identifies who changed a memory. Both fields are empty for a user
