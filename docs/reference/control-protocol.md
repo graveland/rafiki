@@ -1042,15 +1042,20 @@ wire budget. Children or a non-empty token defaults a zero limit to 200; limits
 outside 0 through 200, `include_memories` without `children`, and nonzero
 `depth` in children mode are invalid.
 
-A non-empty `next_page_token` is the signal that more results are available.
-For the browser, store that token per expanded level. Cursor movement near
-its end may prefetch **one** page with the same options and the stored token.
-Append the result without triggering another request on completion. The same
-pattern applies to paged `MemoryTree`. Pages after the first see current
-data; changes before the cursor are not revisited. Tokens are opaque, owner- and query-bound (prefix, depth,
-mode and whether previews are included), independent of page size, and valid
-on the issuing daemon process. On token refusal after restart or failover,
-refresh the node from the beginning. No snapshot is kept between requests.
+A non-empty `next_page_token` is the only signal that more results are
+available. The browser stores it per level. As in the conversation search
+rail, cursor movement within `searchPrefetch` rows of that level's end can
+send at most one next-page request, using the same options and the stored
+token. While a request is in flight, movement cannot queue another. Append
+the result without triggering another request on completion. This applies
+to child paths and memory leaves, including paged `MemoryTree` views. There
+is no pagination footer.
+
+Pages after the first see current data; changes before the cursor are not
+revisited. Tokens are opaque, owner- and query-bound (prefix, depth, mode and
+whether previews are included), independent of page size, and valid on the
+issuing daemon process. On token refusal after restart or failover, refresh
+the node from the beginning. No snapshot is kept between requests.
 
 The path index is not filtered by staleness. Use paged `MemoryTree` for a
 filtered listing of the entire selected subtree. For destructive preflight,

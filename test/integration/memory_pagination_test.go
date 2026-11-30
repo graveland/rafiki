@@ -365,6 +365,23 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.Eq(last.GetId(), end.GetMemories()[0].GetId())
 	ck.Eq("", end.GetNextPageToken())
 
+	// One tokenless expansion can return paths and leaves together. The
+	// token continues from the last leaf, not the last path in that page.
+	req.Limit, req.PageToken = 3, ""
+	mixed, err := call(owner, req)
+	ck.NoError(err)
+	ck.Len(mixed.GetPaths(), 2)
+	ck.Len(mixed.GetMemories(), 1)
+	ck.Eq(direct.GetId(), mixed.GetMemories()[0].GetId())
+	ck.NotEq("", mixed.GetNextPageToken())
+	req.PageToken = mixed.GetNextPageToken()
+	leafPage, err := call(owner, req)
+	ck.NoError(err)
+	ck.Empty(leafPage.GetPaths())
+	ck.Len(leafPage.GetMemories(), 1)
+	ck.Eq(last.GetId(), leafPage.GetMemories()[0].GetId())
+	ck.Eq("", leafPage.GetNextPageToken())
+
 	legacy, err := call(owner, &pb.MemoryPathsRequest{Prefix: "p"})
 	ck.NoError(err)
 	ck.Len(legacy.GetPaths(), 4)
