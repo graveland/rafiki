@@ -389,6 +389,24 @@ func (c *Controller) resolveFork(ctx context.Context, req protocol.SpawnRequest,
 	return tag.NodeID, tag.SourceChildID, nil
 }
 
+// inheritForkAppendPrompt fills a fork_from spawn's empty AppendSystemPrompt
+// from the source child's, so a fork (and a model switch, which is one)
+// continues under the instructions the source ran with. An explicit request
+// value always wins, and a tag fork inherits nothing: the tag's node may come
+// from a child the caller has no relationship with, whose persona is not the
+// caller's to adopt. Runs after resolveFork has authorised the read.
+func (c *Controller) inheritForkAppendPrompt(ctx context.Context, req protocol.SpawnRequest) (protocol.SpawnRequest, error) {
+	if req.ForkFrom == nil || req.AppendSystemPrompt != "" {
+		return req, nil
+	}
+	src, err := c.forkSource(ctx, req.ForkFrom.ChildID)
+	if err != nil {
+		return req, err
+	}
+	req.AppendSystemPrompt = src.AppendSystemPrompt
+	return req, nil
+}
+
 // resolveTagFork picks the nearest tag named name that the caller may fork
 // from: lineage before tree before owner, and nearest root first within
 // lineage. A name that resolves to nothing — foreign, out of scope or

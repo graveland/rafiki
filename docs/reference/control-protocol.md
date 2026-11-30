@@ -2271,6 +2271,9 @@ The rules, in order:
 - a user may fork anything they own; a user who names `parent_child_id` forks
   with that parent's authority;
 - only `kind=fundi` can be forked to;
+- a `fork_from` spawn that sets no `append_system_prompt` inherits the source's
+  (`Controller.inheritForkAppendPrompt`); an explicit value wins, and a `from_tag`
+  fork inherits nothing;
 - the default cursor is the last node on the working path that is a completed
   turn — an assistant message with NO `tool_use` block at all, so a message
   whose tool call was already answered is skipped too — or a

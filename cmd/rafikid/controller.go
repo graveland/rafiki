@@ -2435,6 +2435,10 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	if err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
+	req, err = c.inheritForkAppendPrompt(ctx, req)
+	if err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
 
 	// A name a live SIBLING already holds is refused here (suffixed, for the
 	// daemon's tool spawners) — after the preset and routing resolution that

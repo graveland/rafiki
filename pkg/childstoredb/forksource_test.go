@@ -183,3 +183,28 @@ func TestForkSourceLabelsShapeIsEnforcedAtTheWrite(t *testing.T) {
 		c.Eq("child_labels_lineage_shape", pgErr.ConstraintName, "the refusal must name the shape constraint")
 	}
 }
+
+func TestForkSourceAppendSystemPrompt(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := scratchPool(t)
+	s := New(pool)
+	ctx := context.Background()
+
+	withID := forkChildID("persona")
+	upsertForkChild(t, s, childstore.ChildRecord{
+		ChildID: withID,
+		Kind:    protocol.KindFundi,
+		Config:  childstore.ChildConfig{AppendSystemPrompt: "You are Zoe."},
+	})
+	withoutID := forkChildID("plain")
+	upsertForkChild(t, s, childstore.ChildRecord{ChildID: withoutID, Kind: protocol.KindFundi})
+
+	got, ok, err := s.ForkSource(ctx, withID)
+	c.NoError(err, "fork source")
+	c.True(ok, "known child")
+	c.Eq("You are Zoe.", got.AppendSystemPrompt, "the persisted prompt is read back")
+
+	got, _, err = s.ForkSource(ctx, withoutID)
+	c.NoError(err, "fork source without a prompt")
+	c.Eq("", got.AppendSystemPrompt, "no prompt reads as empty")
+}

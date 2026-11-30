@@ -17,4 +17,7 @@ type ForkSource struct {
 	ParentID string
 	RootID   string
 	Closed   bool
+	// AppendSystemPrompt is the source's appended system prompt, which a fork
+	// inherits when its own request sets none.
+	AppendSystemPrompt string
 }

@@ -736,3 +736,46 @@ func TestSpawnForkStampsForkedFromLabel(t *testing.T) {
 	ck.Eq(src.ChildID, mustSnapshot(t, f.ctrl, forked.ChildID).Labels["rafiki/forked-from"],
 		"resume must keep the original spawn's rafiki/forked-from")
 }
+
+// seedAppendPrompt sets the source child's durable appended system prompt,
+// the value a fork inherits.
+func seedAppendPrompt(t *testing.T, f *forkFixture, childID, prompt string) {
+	t.Helper()
+	recs, err := f.store.List(context.Background())
+	assert.NewAborting(t).NoError(err, "list children")
+	for _, rec := range recs {
+		if rec.ChildID != childID {
+			continue
+		}
+		rec.Config.AppendSystemPrompt = prompt
+		assert.NewAborting(t).NoError(f.store.Upsert(context.Background(), rec), "set append prompt")
+		return
+	}
+	t.Fatalf("child %s not found", childID)
+}
+
+func TestForkInheritsSourceAppendSystemPrompt(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := newForkFixture(t)
+	ctx := t.Context()
+
+	src := uniqueForkName("persona")
+	f.forkableChild(t, src, "", src, f.owner, 1)
+	seedAppendPrompt(t, f, src, "You are Zoe. Reply in haiku.")
+
+	spawn := func(appendPrompt string) string {
+		res, err := f.ctrl.Spawn(ctx, protocol.SpawnRequest{
+			Kind:               protocol.KindFundi,
+			Cwd:                t.TempDir(),
+			Model:              forkTestModel,
+			ForkFrom:           &protocol.ForkFrom{ChildID: src},
+			AppendSystemPrompt: appendPrompt,
+			Name:               uniqueForkName("fork"),
+		}, users.Identity{UserID: f.owner})
+		ck.Require().NoError(err, "spawn the fork")
+		return mustSnapshot(t, f.ctrl, res.ChildID).AppendSystemPrompt
+	}
+
+	ck.Eq("You are Zoe. Reply in haiku.", spawn(""), "a fork with no prompt of its own inherits the source's")
+	ck.Eq("Be terse.", spawn("Be terse."), "an explicit prompt wins over the inherited one")
+}

@@ -36,7 +36,8 @@ SELECT c.child_id,
                   LIMIT 1), ''),
        COALESCE(c.parent_id, ''),
        COALESCE(c.root_id, ''),
-       c.closed_at IS NOT NULL
+       c.closed_at IS NOT NULL,
+       COALESCE(c.config->>'appendSystemPrompt', '')
   FROM conversations.child c
  WHERE c.child_id = $1`
 
@@ -46,7 +47,7 @@ func (s *Store) ForkSource(ctx context.Context, childID string) (childstore.Fork
 	var src childstore.ForkSource
 	err := s.pool.QueryRow(ctx, forkSourceSQL, childID).Scan(
 		&src.ChildID, &src.OwnerUserID, &src.Kind, &src.ConversationID,
-		&src.ParentID, &src.RootID, &src.Closed)
+		&src.ParentID, &src.RootID, &src.Closed, &src.AppendSystemPrompt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return childstore.ForkSource{}, false, nil
 	}
