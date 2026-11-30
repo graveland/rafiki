@@ -138,7 +138,7 @@ func (s *Store) memoryTreeUnpaged(ctx context.Context, owner, path string, o rec
 		columns = memoryPreviewColumns
 	}
 	b := memorySubtree(owner, path, o.Depth)
-	// Preserve the text-path ordering of the original unpaged response.
+	// The unqualified ORDER BY uses the projected path::text, then name.
 	rows, err := s.pool.Query(ctx, `SELECT `+columns+` FROM conversations.memory WHERE `+b.String()+` ORDER BY path, name`, b.args...)
 	if err != nil {
 		return recall.TreePage{}, err
