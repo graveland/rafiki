@@ -78,9 +78,10 @@ type treeReadResult struct {
 }
 
 type treeAsk struct {
-	path  string
-	count int64
-	ids   []string
+	path   string
+	count  int64
+	ids    []string
+	hidden int
 }
 
 type treeBrowser struct {

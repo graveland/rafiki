@@ -179,8 +179,9 @@ side is `ListConversations` in the [control protocol](../reference/control-proto
 
 Press `^Z` to open your profile's memory tree. The left column lists dotted
 paths and their subtree counts. The right column shows path details or the
-selected memory's metadata and outline. Open a memory to read its full body.
-Use a profile with an owner to browse and edit memories.
+selected memory's metadata and outline. Open a memory to read its full body;
+opening it can update its last-read time and affect the unread filter on
+refresh. Use a profile with an owner to browse and edit memories.
 
 | Key | Action |
 |---|---|
@@ -188,13 +189,15 @@ Use a profile with an owner to browse and edit memories.
 | `Enter`, `→`, `l` | Expand a path or open a memory |
 | `←`, `h` | Fold a path or go to its parent |
 | `PgUp` / `PgDn`, `Home` / `End` | Scroll the details |
-| `e`, `n` | Edit the selected memory, or name a new memory under the selected path |
+| `e`, `n` | Reopen a retained draft or edit the selected memory; name a new memory under the selected path |
+| `q` | Ask to discard a retained draft |
 | `m`, `v` | Move the selected memory to `path/name`, or verify it |
-| `d` | Delete one memory: press twice within two seconds |
+| `d` | Delete the selected memory by ID: press twice within two seconds |
 | `D` | Ask to delete the selected path's entire subtree, including hidden rows |
 | `Space`, `X` | Mark or unmark a memory; ask to delete all marked memories in one request |
 | `f`, `/` | Cycle the memory filter; enter a case-insensitive path substring (empty clears it) |
-| `r`, `Esc` / `^Z` | Refresh the snapshot; close the browser |
+| `r`, `^L` | Refresh the snapshot, or redraw the screen |
+| `Esc`, `^Z`, `^C` / `^D` | Close the browser (Esc cancels an open prompt) |
 
 Memory filters apply to the leaves of expanded paths: **all**, **expired**
 (past its validity deadline), **unverified** (never verified or more than 30
@@ -202,12 +205,26 @@ days ago), and **unread** (never read or more than 90 days ago). Path filtering
 keeps ancestors of matches so you can expand down to them. If there is no
 selected path, `n` asks for `path/name`.
 
-The editor is `$VISUAL`, then `$EDITOR`, then `vi`. An unchanged file does not
-save. If the memory changed while you were editing, choose `o` to overwrite
-against the freshly read version, `r` to discard your edit and show the fresh
-row, or `e` to edit your draft again against that version.
+The editor is `$VISUAL`, then `$EDITOR`, then `vi`. Adding just one final
+newline is treated as no change. The cockpit edits a private temporary file;
+your editor may leave swap, backup, or undo files outside that directory. Use
+an editor configuration that disables those copies for sensitive memories.
 
-Bulk delete asks for `y` or `n`. If the subtree count changed, nothing is
+If the memory changed while you were editing, choose `o` to overwrite against
+the freshly read version, `r` to explicitly discard the draft and show the
+fresh row, or `e` to edit your draft again against that version. `Esc` dismisses
+the conflict without discarding the draft. If saving fails, or the editor
+exits with an error after writing the file, `e` reopens the retained draft.
+Use `q` then `y` to discard it without saving.
+
+You can close the browser while it is busy without canceling an in-flight
+operation. Drafts survive closing and reopening the browser in the same
+cockpit. `^C` and `^D` close the browser rather than quitting. Save or discard a
+pending draft before quitting the cockpit.
+
+Only `y` confirms a bulk delete; any other key cancels. A marked deletion
+includes folded or filtered rows, and the prompt counts how many are not
+shown. If the subtree count changed, nothing is
 deleted. The browser shows the current count and waits for a new `y`, even if
 the new count is zero. The count is not a snapshot of which memories are in
 the subtree.

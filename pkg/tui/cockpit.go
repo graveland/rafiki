@@ -495,11 +495,11 @@ type Cockpit struct {
 	collapsed map[string]bool
 	railTop   int
 	// The memory browser covers both panes without changing their focus.
-	tree         *treeBrowser
-	treePrompt   *treePrompt
-	treeAsk      *treeAsk
-	treeConflict *treeConflict
-	treeBusy     bool
+	tree       *treeBrowser
+	treePrompt *treePrompt
+	treeAsk    *treeAsk
+	treeDraft  treeDraftState
+	treeBusy   bool
 
 	// search is the conversation-search model (searchrail.go), and searchOpen
 	// says the rail column is showing it instead of the agent list. The agent
@@ -1608,6 +1608,8 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return c, c.applyTreeRead(msg)
 	case treeMutationResult:
 		return c, c.applyTreeMutation(msg)
+	case treeSaveResult:
+		return c, c.applyTreeSave(msg)
 	case treeEditorLaunch:
 		return c, tea.ExecProcess(msg.cmd, msg.done)
 	case treeEditorResult:
@@ -2193,6 +2195,10 @@ func (c *Cockpit) redrawScreen() tea.Cmd {
 // confirmQuit is the quit binding: a single stray ^C/^D must not throw away an
 // attached session, so it raises a standing question rather than a timed arm.
 func (c *Cockpit) confirmQuit() tea.Cmd {
+	if c.treeDraft.edit != nil || c.treeDraft.busy {
+		c.setNotice("memory edit pending; reopen with " + c.keys.TreeToggle.Help().Key + " to save or discard")
+		return nil
+	}
 	c.confirmAsk = &confirmAsk{
 		prompt:  "quit the cockpit? your agents keep running",
 		confirm: c.keys.Quit,
@@ -2260,7 +2266,7 @@ func (c *Cockpit) applyTreeRead(msg treeReadMsg) tea.Cmd {
 		c.setNotice(trimRPCError(msg.result.err))
 		return nil
 	}
-	if msg.result.request.edit && !c.treeBusy && c.treePrompt == nil && c.treeAsk == nil && c.treeConflict == nil {
+	if msg.result.request.edit && !c.treeBusy && !c.treeDraft.busy && c.treeDraft.edit == nil && c.treePrompt == nil && c.treeAsk == nil {
 		row := msg.result.memory
 		return c.startTreeEditor(treeEdit{base: row, body: row.GetBody()})
 	}
@@ -2272,12 +2278,11 @@ func (c *Cockpit) applyTreeRead(msg treeReadMsg) tea.Cmd {
 }
 
 type treeMutationResult struct {
-	browser  *treeBrowser
-	ask      *treeAsk
-	conflict *treeConflict
-	retire   []string
-	notice   string
-	err      error
+	browser *treeBrowser
+	ask     *treeAsk
+	retire  []string
+	notice  string
+	err     error
 }
 
 func (c *Cockpit) treeMutation(run func(context.Context) treeMutationResult) tea.Cmd {
@@ -2304,8 +2309,6 @@ func (c *Cockpit) applyTreeMutation(msg treeMutationResult) tea.Cmd {
 	case msg.ask != nil:
 		c.setNotice("subtree count changed; nothing deleted")
 		c.treeAsk = msg.ask
-	case msg.conflict != nil:
-		c.treeConflict = msg.conflict
 	default:
 		for _, id := range msg.retire {
 			delete(c.tree.marked, id)
@@ -2358,7 +2361,12 @@ func (c *Cockpit) answerTreeAsk(answer string) tea.Cmd {
 }
 
 func (c *Cockpit) closeTree() tea.Cmd {
-	c.tree, c.treePrompt, c.treeAsk, c.treeConflict = nil, nil, nil, nil
+	c.tree, c.treePrompt, c.treeAsk = nil, nil, nil
+	c.treeBusy = false
+	c.treeDraft.discardAsk = false
+	if c.treeDraft.edit != nil || c.treeDraft.busy {
+		c.setNotice("memory edit retained; reopen with " + c.keys.TreeToggle.Help().Key)
+	}
 	if id := c.viewing(); id != "" {
 		return c.openFocus(id)
 	}
@@ -2371,16 +2379,26 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 	if k != "d" {
 		b.armed = ""
 	}
-	if c.treeBusy {
-		return nil
-	}
-	if key.Matches(msg, c.keys.TreeToggle) {
+	if key.Matches(msg, c.keys.TreeToggle, c.keys.Quit) {
 		return c.closeTree()
 	}
+	if c.treeBusy || c.treeDraft.busy {
+		if k == "esc" {
+			return c.closeTree()
+		}
+		return nil
+	}
 	switch {
+	case c.treeDraft.discardAsk:
+		c.treeDraft.discardAsk = false
+		if k == "y" {
+			c.treeDraft.clear()
+			c.setNotice("memory draft discarded")
+		}
+		return nil
 	case c.treeAsk != nil:
 		return c.answerTreeAsk(k)
-	case c.treeConflict != nil:
+	case c.treeDraft.fresh != nil:
 		return c.answerTreeConflict(k)
 	case c.treePrompt != nil:
 		return c.handleTreePrompt(msg)
@@ -2406,12 +2424,21 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 		b.detailTop = 0
 	case "end":
 		b.detailTop = math.MaxInt32
+	case "q":
+		c.treeDraft.discardAsk = c.treeDraft.edit != nil
 	case "e":
+		if c.treeDraft.edit != nil {
+			return c.startTreeEditor(*c.treeDraft.edit)
+		}
 		if line.memory != nil && b.opened.GetId() == line.id {
 			return c.startTreeEditor(treeEdit{base: b.opened, body: b.opened.GetBody()})
 		}
 		req = b.open(true, now)
 	case "n":
+		if c.treeDraft.edit != nil {
+			c.setNotice("save or discard the retained memory draft first")
+			return nil
+		}
 		if line.path == "" {
 			return c.promptTree("new key", "New memory (path/name): ", "")
 		}
@@ -2452,7 +2479,13 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 				ids = append(ids, id)
 			}
 			slices.Sort(ids)
-			c.treeAsk = &treeAsk{ids: ids}
+			visible := 0
+			for _, row := range b.rows {
+				if _, marked := b.marked[row.id]; marked {
+					visible++
+				}
+			}
+			c.treeAsk = &treeAsk{ids: ids, hidden: len(ids) - visible}
 		}
 	case "f":
 		b.mode = (b.mode + 1) % treeFilterCount
@@ -2478,8 +2511,14 @@ func (c *Cockpit) mutateTreeSelection(line treeLine, verb string) tea.Cmd {
 			_, err := client.VerifyMemory(ctx, connect.NewRequest(&rafikiv1.VerifyMemoryRequest{Path: line.path, Name: name}))
 			return treeMutationResult{err: err, notice: "memory verified"}
 		}
-		_, err := client.DeleteMemory(ctx, connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: line.path, Name: name}))
-		return treeMutationResult{err: err, retire: []string{line.id}, notice: "memory deleted"}
+		resp, err := client.DeleteMemories(ctx, connect.NewRequest(&rafikiv1.DeleteMemoriesRequest{Ids: []string{line.id}}))
+		if err != nil {
+			return treeMutationResult{err: err}
+		}
+		if resp.Msg.GetDeleted() == 0 {
+			return treeMutationResult{err: fmt.Errorf("memory changed; press r to refresh")}
+		}
+		return treeMutationResult{retire: []string{line.id}, notice: "memory deleted"}
 	})
 }
 

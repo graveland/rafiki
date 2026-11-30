@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"connectrpc.com/connect"
@@ -21,24 +22,42 @@ type treeEdit struct {
 	body string
 }
 
+// The draft and its in-flight operation belong to the cockpit, not a browser
+// instance. Closing the overlay must not lose a result or its recovery text.
+type treeDraftState struct {
+	edit       *treeEdit
+	fresh      *rafikiv1.MemoryRow
+	failure    string
+	attempt    uint64
+	busy       bool
+	discardAsk bool
+}
+
+func (d *treeDraftState) clear() {
+	d.edit, d.fresh, d.failure = nil, nil, ""
+	d.discardAsk = false
+}
+
 type treeEditorLaunch struct {
 	cmd  *exec.Cmd
 	done tea.ExecCallback
 }
 
 type treeEditorResult struct {
-	browser *treeBrowser
+	attempt uint64
 	edit    treeEdit
 	changed bool
 	err     error
 }
 
-type treeConflict struct {
-	edit treeEdit
+type treeSaveResult struct {
+	attempt uint64
+	fresh   *rafikiv1.MemoryRow
+	failure string
 }
 
 // prepareTreeEditor owns the file until the editor's completion callback.
-func prepareTreeEditor(b *treeBrowser, edit treeEdit) (*exec.Cmd, tea.ExecCallback, error) {
+func prepareTreeEditor(attempt uint64, edit treeEdit) (*exec.Cmd, tea.ExecCallback, error) {
 	dir, err := os.MkdirTemp("", "rafiki-memory-*")
 	if err != nil {
 		return nil, nil, err
@@ -60,84 +79,142 @@ func prepareTreeEditor(b *treeBrowser, edit treeEdit) (*exec.Cmd, tea.ExecCallba
 	}
 	cmd := exec.Command(argv[0], append(argv[1:], file)...)
 	return cmd, func(runErr error) tea.Msg {
-		result := treeEditorResult{browser: b, edit: edit, err: runErr}
-		if runErr == nil {
-			var body []byte
-			body, result.err = os.ReadFile(file)
-			if result.err == nil {
-				result.edit.body = string(body)
-				result.changed = result.edit.body != edit.body
+		result := treeEditorResult{attempt: attempt, edit: edit, err: runErr}
+		body, readErr := os.ReadFile(file)
+		if readErr != nil {
+			// Without a readable copy in memory, leave the directory for recovery.
+			result.err = errors.Join(runErr, fmt.Errorf("could not read edited body; recover files in %s: %w", dir, readErr))
+		} else {
+			// Some editors append one final newline even without an edit. Do
+			// not normalize any other bytes, including a second added newline.
+			if text := string(body); text != edit.body+"\n" {
+				result.edit.body = text
 			}
+			result.err = errors.Join(runErr, os.RemoveAll(dir))
 		}
-		result.err = errors.Join(result.err, os.RemoveAll(dir))
+		// Compare to the saved base, not the text handed to the editor: an
+		// unchanged recovered draft can still be a change to the server row.
+		result.changed = result.edit.body != edit.base.GetBody()
 		return result
 	}, nil
 }
 
 func (c *Cockpit) startTreeEditor(edit treeEdit) tea.Cmd {
-	cmd, callback, err := prepareTreeEditor(c.tree, edit)
+	d := &c.treeDraft
+	attempt := d.attempt + 1
+	cmd, callback, err := prepareTreeEditor(attempt, edit)
 	if err != nil {
-		c.setNotice("memory editor: " + err.Error())
+		c.failTreeEdit("memory editor: " + err.Error())
 		return nil
 	}
-	c.treeBusy = true
+	d.attempt, d.busy = attempt, true
 	return func() tea.Msg { return treeEditorLaunch{cmd: cmd, done: callback} }
 }
 
-func (c *Cockpit) applyTreeEditor(msg treeEditorResult) tea.Cmd {
-	redraw := c.redrawScreen()
-	if c.tree != msg.browser {
-		return redraw
+func (c *Cockpit) failTreeEdit(message string) {
+	c.setNotice(message)
+	if c.treeDraft.edit != nil {
+		c.treeDraft.failure = message
 	}
-	c.treeBusy = false
+}
+
+func (c *Cockpit) applyTreeEditor(msg treeEditorResult) tea.Cmd {
+	d := &c.treeDraft
+	if !d.busy || d.attempt != msg.attempt {
+		return nil
+	}
+	d.busy = false
+	redraw := c.redrawScreen()
+	if msg.changed || d.edit != nil {
+		d.edit = &msg.edit
+	}
 	if msg.err != nil {
-		c.setNotice("memory editor: " + msg.err.Error())
+		c.failTreeEdit("memory editor: " + msg.err.Error())
 		return redraw
 	}
 	if !msg.changed {
+		if d.edit != nil {
+			c.failTreeEdit("body matches the saved version; draft retained")
+		}
 		return redraw
 	}
 	return tea.Batch(redraw, c.saveTreeEdit(msg.edit))
 }
 
 func (c *Cockpit) saveTreeEdit(edit treeEdit) tea.Cmd {
+	d := &c.treeDraft
+	d.edit, d.fresh, d.failure = &edit, nil, ""
+	d.attempt++
+	d.busy = true
+	attempt := d.attempt
+	if c.tree != nil {
+		c.tree.clearDetail()
+	}
 	base := edit.base
 	version := base.GetVersion()
 	client := c.client
-	return c.treeMutation(func(ctx context.Context) treeMutationResult {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		r := treeSaveResult{attempt: attempt}
 		_, err := client.PutMemory(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{
 			Path: base.GetPath(), Name: base.GetName(), Body: edit.body,
 			MetaJson: base.GetMetaJson(), ValidUntil: base.GetValidUntil(), ExpectVersion: &version,
 		}))
+		if err == nil {
+			return r
+		}
+		r.failure = trimRPCError(err)
 		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
 			fresh, readErr := client.GetMemory(ctx, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: base.GetPath(), Name: base.GetName()}))
 			if readErr != nil {
-				return treeMutationResult{err: fmt.Errorf("%s; reload failed: %s", trimRPCError(err), trimRPCError(readErr))}
+				r.failure += "; reload failed: " + trimRPCError(readErr)
+			} else if r.fresh = fresh.Msg.GetMemory(); r.fresh == nil {
+				r.failure += "; reload returned no memory"
 			}
-			return treeMutationResult{conflict: &treeConflict{edit: treeEdit{base: fresh.Msg.GetMemory(), body: edit.body}}}
 		}
-		return treeMutationResult{err: err, notice: "memory saved"}
-	})
+		return r
+	}
+}
+
+func (c *Cockpit) applyTreeSave(msg treeSaveResult) tea.Cmd {
+	d := &c.treeDraft
+	if !d.busy || d.attempt != msg.attempt {
+		return nil
+	}
+	d.busy = false
+	if msg.failure != "" {
+		d.fresh = msg.fresh
+		c.failTreeEdit(msg.failure)
+		return nil
+	}
+	d.clear()
+	c.setNotice("memory saved")
+	if c.tree != nil {
+		return c.treeReadCmd(c.tree.refresh())
+	}
+	return nil
 }
 
 func (c *Cockpit) answerTreeConflict(answer string) tea.Cmd {
-	conflict := c.treeConflict
+	d := &c.treeDraft
+	fresh := d.fresh
 	switch answer {
-	case "o", "r", "e", "esc":
-		c.treeConflict = nil
-	default:
-		return nil
-	}
-
-	switch answer {
-	case "o":
-		return c.saveTreeEdit(conflict.edit)
-	case "e":
-		return c.startTreeEditor(conflict.edit)
-	default:
-		// Show the freshly loaded row without another write or a second Get.
-		c.tree.opened = conflict.edit.base
+	case "o", "e":
+		edit := treeEdit{base: fresh, body: d.edit.body}
+		d.edit, d.fresh = &edit, nil
+		if answer == "o" {
+			return c.saveTreeEdit(edit)
+		}
+		return c.startTreeEditor(edit)
+	case "r":
+		d.clear()
+		// Show the already loaded row without another write or GetMemory.
+		c.tree.opened = fresh
 		c.tree.detailTop = 0
-		return nil
+	case "esc":
+		d.fresh = nil
+		c.setNotice("conflict dismissed; draft retained")
 	}
+	return nil
 }

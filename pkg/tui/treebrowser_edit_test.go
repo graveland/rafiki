@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,9 @@ import (
 
 func (s *treeTestControl) PutMemory(_ context.Context, req *connect.Request[rafikiv1.PutMemoryRequest]) (*connect.Response[rafikiv1.PutMemoryResponse], error) {
 	s.put = append(s.put, req.Msg)
+	if s.putErr != nil {
+		return nil, s.putErr
+	}
 	if s.conflict && len(s.put) == 1 {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("version changed"))
 	}
@@ -27,21 +31,30 @@ func (s *treeTestControl) PutMemory(_ context.Context, req *connect.Request[rafi
 }
 
 func (s *treeTestControl) GetMemory(context.Context, *connect.Request[rafikiv1.GetMemoryRequest]) (*connect.Response[rafikiv1.GetMemoryResponse], error) {
+	s.gets++
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
 	return connect.NewResponse(&rafikiv1.GetMemoryResponse{Memory: s.fresh}), nil
 }
 
 func treeEditorScript(t *testing.T) {
 	t.Helper()
+	writeTreeEditorScript(t, `printf 'edited\n' > "$1"`)
+}
+
+func writeTreeEditorScript(t *testing.T, script string) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "editor")
-	assert.NewAborting(t).NoError(os.WriteFile(path, []byte("#!/bin/sh\nprintf 'edited\\n' > \"$1\"\n"), 0700), "write editor")
+	assert.NewAborting(t).NoError(os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0700), "write editor")
 	t.Setenv("VISUAL", "")
 	t.Setenv("EDITOR", path)
 }
 
-func runTestTreeEditor(t *testing.T, b *treeBrowser, base *rafikiv1.MemoryRow, body string) treeEditorResult {
+func runTestTreeEditor(t *testing.T, base *rafikiv1.MemoryRow, body string) treeEditorResult {
 	t.Helper()
 	ck := assert.NewAborting(t)
-	cmd, callback, err := prepareTreeEditor(b, treeEdit{base: base, body: body})
+	cmd, callback, err := prepareTreeEditor(1, treeEdit{base: base, body: body})
 	ck.NoError(err, "prepare local editor")
 	return completeTestTreeEditor(t, treeEditorLaunch{cmd: cmd, done: callback})
 }
@@ -55,9 +68,6 @@ func completeTestTreeEditor(t *testing.T, launch treeEditorLaunch) treeEditorRes
 	ck.NoError(err, "body file exists before editing")
 	ck.Eq(os.FileMode(0600), info.Mode().Perm(), "private body file")
 	result := launch.done(cmd.Run()).(treeEditorResult)
-	ck.NoError(result.err, "edit callback")
-	ck.True(result.changed, "callback detected edited body")
-	ck.Eq("edited\n", result.edit.body, "callback returned file contents")
 	_, err = os.Stat(filepath.Dir(file))
 	ck.True(os.IsNotExist(err), "temporary directory removed by callback")
 	return result
@@ -65,7 +75,10 @@ func completeTestTreeEditor(t *testing.T, launch treeEditorLaunch) treeEditorRes
 
 func TestTreeBrowserEditorTempFileRemoved(t *testing.T) {
 	treeEditorScript(t)
-	runTestTreeEditor(t, newTreeBrowser(), &rafikiv1.MemoryRow{}, "old")
+	result := runTestTreeEditor(t, &rafikiv1.MemoryRow{}, "old")
+	ck := assert.NewCollecting(t)
+	ck.NoError(result.err, "editor callback")
+	ck.Eq("edited\n", result.edit.body, "callback returned file contents")
 }
 
 func treeEditFixture(t *testing.T, conflict bool) (*Cockpit, *treeTestControl, *rafikiv1.MemoryRow) {
@@ -86,7 +99,7 @@ func TestTreeBrowserEditSendsExpectVersion(t *testing.T) {
 	ck.StrContains(c.View().Content, "Version: 4", "version was displayed before editing")
 	launch := treeKey(c, 'e')
 	ck.Require().NotNil(launch, "editor command starts")
-	ck.True(c.treeBusy, "editor owns the screen until its callback")
+	ck.True(c.treeDraft.busy, "editor owns the screen until its callback")
 	completed := completeTestTreeEditor(t, launch().(treeEditorLaunch))
 	_, cmd := c.Update(completed)
 	batch, ok := cmd().(tea.BatchMsg)
@@ -107,7 +120,7 @@ func TestTreeBrowserEditConflictOffersChoices(t *testing.T) {
 	for _, answer := range []rune{'o', 'r', 'e'} {
 		t.Run(string(answer), func(t *testing.T) {
 			ck := assert.NewCollecting(t)
-			treeEditorScript(t)
+			writeTreeEditorScript(t, "exit 0")
 			c, s, row := treeEditFixture(t, true)
 			s.fresh = &rafikiv1.MemoryRow{Id: "a", Path: "work", Name: "a", Version: 5, Body: "newer", MetaJson: `{"new":true}`}
 			c.Update(c.saveTreeEdit(treeEdit{base: row, body: "draft"})())
@@ -126,9 +139,11 @@ func TestTreeBrowserEditConflictOffersChoices(t *testing.T) {
 				ck.Nil(cmd, "reload writes nothing")
 				ck.StrContains(c.View().Content, "newer", "fresh body displayed")
 				ck.Eq(1, len(s.put), "no write after reload")
+				ck.Eq(2, s.gets, "one open and one conflict read; reload does not read again")
+				ck.Nil(c.treeDraft.edit, "reload explicitly discards the draft")
 			case 'e':
 				ck.Require().NotNil(cmd, "edit again opens editor")
-				ck.True(c.treeBusy, "editor takes ownership")
+				ck.True(c.treeDraft.busy, "editor takes ownership")
 				ck.Eq(1, len(s.put), "no write before editing again")
 				launch := cmd().(treeEditorLaunch)
 				contents, err := os.ReadFile(launch.cmd.Args[len(launch.cmd.Args)-1])
@@ -136,6 +151,14 @@ func TestTreeBrowserEditConflictOffersChoices(t *testing.T) {
 				ck.Eq("draft", string(contents), "editor reopens on the unsaved draft")
 				completed := completeTestTreeEditor(t, launch)
 				ck.Eq(int64(5), completed.edit.base.GetVersion(), "edit again uses fresh version")
+				_, cmd := c.Update(completed)
+				batch, ok := cmd().(tea.BatchMsg)
+				ck.Require().True(ok, "unchanged editor buffer still differs from server body")
+				c.Update(batch[1]())
+				ck.Require().Eq(2, len(s.put), "unchanged draft is saved")
+				ck.Eq(int64(5), s.put[1].GetExpectVersion(), "edit-again save carries fresh guard")
+				ck.Eq("draft", s.put[1].GetBody(), "original draft sent")
+				ck.Nil(c.treeDraft.edit, "success clears the draft")
 			}
 		})
 	}
@@ -160,4 +183,178 @@ func TestTreeBrowserNewSendsExplicitZeroVersion(t *testing.T) {
 	ck.Eq("work", s.put[0].GetPath(), "selected path")
 	ck.Eq("new-name", s.put[0].GetName(), "name from modal paste")
 	ck.Eq("", c.ta.Value(), "modal paste never reaches agent input")
+}
+
+func assertTreeDraftReopens(t *testing.T, c *Cockpit, body string, version int64) treeEditorResult {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	writeTreeEditorScript(t, "exit 0")
+	cmd := treeKey(c, 'e')
+	ck.NotNil(cmd, "e reopens the retained draft")
+	launch := cmd().(treeEditorLaunch)
+	text, err := os.ReadFile(launch.cmd.Args[len(launch.cmd.Args)-1])
+	ck.NoError(err, "read editor buffer")
+	ck.Eq(body, string(text), "original typed bytes in the editor")
+	result := completeTestTreeEditor(t, launch)
+	ck.Eq(version, result.edit.base.GetVersion(), "draft keeps its CAS base")
+	return result
+}
+
+func TestTreeBrowserSaveFailuresRetainDraft(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		code            connect.Code
+		message         string
+		create, deleted bool
+	}{
+		{"name already exists", connect.CodeAlreadyExists, "memory already exists", true, false},
+		{"body too large", connect.CodeInvalidArgument, "memory body exceeds 16 KiB", false, false},
+		{"invalid write path", connect.CodeInvalidArgument, "invalid write path", false, false},
+		{"timeout", connect.CodeDeadlineExceeded, "deadline exceeded", false, false},
+		{"daemon unavailable", connect.CodeUnavailable, "daemon unavailable", false, false},
+		{"deleted since edit", connect.CodeFailedPrecondition, "version changed", false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ck := assert.NewCollecting(t)
+			c, s, base := treeEditFixture(t, false)
+			body := "user's unsaved text\n"
+			if tt.message == "memory body exceeds 16 KiB" {
+				body = strings.Repeat("x", 16385)
+			}
+			if tt.create {
+				base = &rafikiv1.MemoryRow{Path: "work", Name: "a"}
+			}
+			s.putErr = connect.NewError(tt.code, errors.New(tt.message))
+			if tt.deleted {
+				s.getErr = connect.NewError(connect.CodeNotFound, errors.New("memory missing"))
+			}
+			_, next := c.Update(c.saveTreeEdit(treeEdit{base: base, body: body})())
+			ck.Nil(next, "no automatic save retry")
+			ck.False(c.treeDraft.busy, "save error releases busy state")
+			ck.StrContains(c.View().Content, tt.message, "server error shown")
+			if tt.deleted {
+				ck.StrContains(c.View().Content, "reload failed: memory missing", "conflict read error shown")
+			}
+			ck.StrContains(c.View().Content, "Unsaved draft: e reopen", "recovery offered")
+			ck.Nil(treeKey(c, 'n'), "cannot replace a retained draft with a new edit")
+			assertTreeDraftReopens(t, c, body, base.GetVersion())
+			ck.Eq(1, len(s.put), "no write before handling the second editor result")
+		})
+	}
+}
+
+func TestTreeBrowserEscapeConflictKeepsDraft(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c, s, base := treeEditFixture(t, true)
+	s.fresh = &rafikiv1.MemoryRow{Id: "a", Path: "work", Name: "a", Version: 5, Body: "newer"}
+	c.Update(c.saveTreeEdit(treeEdit{base: base, body: "draft"})())
+	ck.Nil(treeKey(c, tea.KeyEscape), "esc dismisses conflict without saving")
+	ck.NotNil(c.tree, "esc stays in browser while dismissing conflict")
+	ck.Nil(c.treeDraft.fresh, "conflict ask dismissed")
+	ck.Eq(1, len(s.put), "no overwrite without consent")
+	assertTreeDraftReopens(t, c, "draft", 4)
+}
+
+func TestTreeBrowserEditorFailuresKeepDraftAndCleanUp(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		name := "nonzero after writing"
+		if missing {
+			name = "missing executable"
+		}
+		t.Run(name, func(t *testing.T) {
+			ck := assert.NewCollecting(t)
+			c, s, base := treeEditFixture(t, false)
+			body := "edited before error\n"
+			if missing {
+				t.Setenv("VISUAL", "")
+				t.Setenv("EDITOR", filepath.Join(t.TempDir(), "missing"))
+				c.treeDraft.edit = &treeEdit{base: base, body: body}
+			} else {
+				writeTreeEditorScript(t, `printf 'edited before error\n' > "$1"; exit 7`)
+			}
+			launch := treeKey(c, 'e')().(treeEditorLaunch)
+			result := completeTestTreeEditor(t, launch)
+			ck.NotNil(result.err, "editor error delivered to callback")
+			_, redraw := c.Update(result)
+			ck.EqDeep(tea.ClearScreen(), redraw(), "redraw even on editor error")
+			ck.StrContains(c.View().Content, "memory editor:", "editor error shown")
+			ck.False(c.treeDraft.busy, "failure releases busy state")
+			ck.Eq(0, len(s.put), "failed editor never writes to server")
+			assertTreeDraftReopens(t, c, body, 4)
+		})
+	}
+}
+
+func TestTreeBrowserExactTrailingNewline(t *testing.T) {
+	for _, tt := range []struct {
+		label, suffix string
+		wantWrites    int
+	}{
+		{"one", `\n`, 0}, {"two", `\n\n`, 1}, {"text and newline", `more\n`, 1},
+	} {
+		t.Run(tt.label, func(t *testing.T) {
+			ck := assert.NewCollecting(t)
+			writeTreeEditorScript(t, `printf '`+tt.suffix+`' >> "$1"`)
+			c, s, _ := treeEditFixture(t, false)
+			_, cmd := c.Update(completeTestTreeEditor(t, treeKey(c, 'e')().(treeEditorLaunch)))
+			if batch, ok := cmd().(tea.BatchMsg); ok {
+				c.Update(batch[1]())
+			}
+			ck.Eq(tt.wantWrites, len(s.put), "only one added newline is unchanged")
+			if tt.wantWrites != 0 {
+				ck.Require().Eq(1, len(s.put), "one write")
+				ck.Eq("old"+strings.ReplaceAll(tt.suffix, `\n`, "\n"), s.put[0].GetBody(), "other edits are byte-exact")
+			}
+		})
+	}
+}
+
+func TestTreeBrowserCloseDuringEditAndFailedSaveRetainsDraft(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	treeEditorScript(t)
+	c, s, _ := treeEditFixture(t, false)
+	launch := treeKey(c, 'e')().(treeEditorLaunch)
+	treeKey(c, tea.KeyEscape)
+	ck.Nil(c.tree, "can close while editor is starting")
+	_, cmd := c.Update(completeTestTreeEditor(t, launch))
+	batch, ok := cmd().(tea.BatchMsg)
+	ck.Require().True(ok, "editor result survives close and schedules one save")
+	s.putErr = connect.NewError(connect.CodeUnavailable, errors.New("offline"))
+	c.Update(batch[1]())
+	ck.Nil(c.tree, "failure does not reopen the browser")
+	ck.Require().NotNil(c.treeDraft.edit, "draft retained while closed")
+	ck.Eq("edited\n", c.treeDraft.edit.body, "closed browser retains typed bytes")
+	for range 2 {
+		_, cmd := c.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+		ck.Nil(cmd, "quit cannot drop a draft")
+	}
+	ck.False(c.quitting, "quit blocked while a draft is retained")
+	_, open := c.Update(tea.KeyPressMsg{Code: 'z', Mod: tea.ModCtrl})
+	c.Update(open())
+	ck.StrContains(c.View().Content, "Unsaved draft: e reopen", "reopen shows how to recover")
+	result := assertTreeDraftReopens(t, c, "edited\n", 4)
+	_, cmd = c.Update(result)
+	batch = cmd().(tea.BatchMsg)
+	c.Update(batch[1]()) // Fail again, then explicitly discard.
+	treeKey(c, 'q')
+	ck.StrContains(c.View().Content, "Discard the unsaved memory draft? y/n", "discard asks")
+	treeKey(c, 'n')
+	ck.NotNil(c.treeDraft.edit, "declining discard keeps the draft")
+	treeKey(c, 'q')
+	treeKey(c, 'y')
+	ck.Nil(c.treeDraft.edit, "confirmed discard drops draft")
+}
+
+func TestTreeBrowserDropsStaleEditorAndSaveResults(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c, _, base := treeEditFixture(t, false)
+	_ = c.saveTreeEdit(treeEdit{base: base, body: "current"})
+	stale := c.treeDraft.attempt - 1
+	_, cmd := c.Update(treeEditorResult{attempt: stale, edit: treeEdit{base: base, body: "stale"}, changed: true})
+	ck.Nil(cmd, "stale editor cannot schedule a write")
+	_, cmd = c.Update(treeSaveResult{attempt: stale})
+	ck.Nil(cmd, "stale success cannot schedule a refresh")
+	ck.True(c.treeDraft.busy, "stale replies cannot release the active attempt")
+	ck.Require().NotNil(c.treeDraft.edit, "no stale success may clear current draft")
+	ck.Eq("current", c.treeDraft.edit.body, "no stale editor may replace current draft")
 }

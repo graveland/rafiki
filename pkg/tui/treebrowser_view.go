@@ -22,6 +22,9 @@ type treePrompt struct {
 
 func (a *treeAsk) prompt() string {
 	if a.ids != nil {
+		if a.hidden != 0 {
+			return fmt.Sprintf("delete %d marked memories (%d not shown)? y/n", len(a.ids), a.hidden)
+		}
 		return fmt.Sprintf("delete %d marked memories? y/n", len(a.ids))
 	}
 	return fmt.Sprintf("delete %d memories under %s? y/n", a.count, a.path)
@@ -59,17 +62,25 @@ func (c *Cockpit) treeFooter() []string {
 	var status string
 	if c.notice != "" {
 		status = styleMeta.Render(sanitizeControlChars(c.notice))
+	} else if c.treeDraft.failure != "" {
+		status = styleMeta.Render(sanitizeControlChars(c.treeDraft.failure))
 	}
 	switch {
-	case c.treeConflict != nil:
-		return []string{styleWarn.Render("Memory changed: o overwrite / r reload / e edit again"), status}
+	case c.treeDraft.discardAsk:
+		return []string{styleWarn.Render("Discard the unsaved memory draft? y/n"), status}
+	case c.treeDraft.fresh != nil:
+		return []string{styleWarn.Render("Memory changed: o overwrite / r reload / e edit again / esc keep draft"), status}
 	case c.treeAsk != nil:
 		return []string{styleWarn.Render(sanitizeControlChars(c.treeAsk.prompt())), status}
 	case c.treePrompt != nil:
 		c.treePrompt.input.SetWidth(max(1, c.width-2))
 		return []string{c.treePrompt.input.View(), status}
-	case c.treeBusy:
-		return []string{styleMeta.Render("Working on memory…"), status}
+	case c.treeBusy || c.treeDraft.busy:
+		return []string{styleMeta.Render("Working on memory…  Esc closes the browser"), status}
+	case c.treeDraft.edit != nil:
+		base := c.treeDraft.edit.base
+		return []string{styleWarn.Render("Unsaved draft: e reopen / q discard"),
+			sanitizeControlChars(base.GetPath() + "/" + base.GetName()), status}
 	default:
 		return []string{
 			"Enter open  ← fold  e edit  n new  m move  v verify  d delete  D subtree",
