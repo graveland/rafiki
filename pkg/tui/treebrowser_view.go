@@ -33,7 +33,11 @@ func (a *treeAsk) prompt() string {
 func (c *Cockpit) treeView() string {
 	width, height := max(1, c.width), max(1, c.height)
 	b := c.tree
-	header := "Memory tree | filter: " + b.mode.String()
+	header := "Memory tree"
+	if b.nodes[""].level.incomplete(b.mode) {
+		header += " | Root listing incomplete"
+	}
+	header += " | filter: " + b.mode.String()
 	if b.filtered != nil {
 		header += " | under " + b.filtered.query.path
 	}
@@ -116,6 +120,9 @@ func (b *treeBrowser) rowText(line treeLine) string {
 	if line.node.expanded {
 		fold = "-"
 	}
+	if line.node.level.incomplete(b.mode) {
+		fold = "!" + fold
+	}
 	return fmt.Sprintf("%s%s %s (%d)", indent, fold, label, line.node.total)
 }
 
@@ -135,7 +142,7 @@ func (b *treeBrowser) railView(width, height int) string {
 		switch {
 		case b.nodes[""].level.pending != 0:
 			return "Loading memories…"
-		case b.nodes[""].level.failed:
+		case b.nodes[""].level.incomplete(b.mode):
 			return "Memory listing incomplete; press r to refresh"
 		case b.query != "":
 			return "No matching paths"
@@ -210,8 +217,11 @@ func (b *treeBrowser) detailView(width, height int) string {
 			treeTimestamp(m.GetReadAt()), writer, meta, body)
 	case line.node != nil:
 		text = fmt.Sprintf("%s\n%d in subtree\nLast update: %s", line.path, line.node.total, treeTimestamp(line.node.updated))
-		if line.node.level.pending != 0 {
+		switch {
+		case line.node.level.pending != 0 || line.node.level.pathsOnly.pending != 0:
 			text += "\nLoading memories…"
+		case line.node.level.incomplete(b.mode):
+			text += "\nMemory listing incomplete; refresh in All mode"
 		}
 		if f := b.filtered; f != nil && f.query.path == line.path {
 			switch {

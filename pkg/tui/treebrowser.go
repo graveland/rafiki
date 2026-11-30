@@ -27,16 +27,33 @@ func (f treeFilter) String() string {
 
 const memoryTreePageSize = 200
 
-// treeLevel owns one token walk. pending identifies the exact outstanding
+// treePage owns one token walk. pending identifies the exact outstanding
 // request, even if a collapsed level is reopened with the same token.
+type treePage struct {
+	next    string
+	seen    map[string]bool
+	pending uint64
+	loaded  bool
+	failed  bool
+}
+
 type treeLevel struct {
-	children []string
-	leaves   []*rafikiv1.MemoryRow
-	next     string
-	seen     map[string]bool
-	pending  uint64
-	loaded   bool
-	failed   bool
+	treePage
+	children      []string
+	leaves        []*rafikiv1.MemoryRow
+	pathsOnly     treePage
+	pathsComplete bool
+}
+
+func (l *treeLevel) retirePending() {
+	l.pending, l.pathsOnly.pending = 0, 0
+}
+
+func (l *treeLevel) incomplete(mode treeFilter) bool {
+	if mode == treeAll {
+		return l.failed
+	}
+	return !l.pathsComplete && (l.pathsOnly.failed || l.failed)
 }
 
 type treeNode struct {
@@ -70,13 +87,13 @@ const (
 )
 
 type treeRead struct {
-	kind           treeReadKind
-	gen, seq       uint64
-	path, name, id string
-	edit           bool
-	mode           treeFilter
-	cutoff         time.Time
-	token          string
+	kind            treeReadKind
+	gen, seq        uint64
+	path, name, id  string
+	edit, pathsOnly bool
+	mode            treeFilter
+	cutoff          time.Time
+	token           string
 }
 
 type treeReadResult struct {
@@ -122,7 +139,7 @@ func (b *treeBrowser) refresh() treeRead {
 	b.nodes = map[string]*treeNode{"": root}
 	b.rows = nil
 	b.cursor, b.top = 0, 0
-	return b.requestPage(&root.level, treeRead{kind: treePaths})
+	return b.requestPage(&root.level.treePage, treeRead{kind: treePaths})
 }
 
 func treeParent(path string) string {
@@ -132,10 +149,10 @@ func treeParent(path string) string {
 	return ""
 }
 
-func (b *treeBrowser) requestPage(level *treeLevel, q treeRead) treeRead {
+func (b *treeBrowser) requestPage(page *treePage, q treeRead) treeRead {
 	b.pageSeq++
-	level.pending = b.pageSeq
-	q.gen, q.seq, q.token = b.gen, level.pending, level.next
+	page.pending = b.pageSeq
+	q.gen, q.seq, q.token = b.gen, page.pending, page.next
 	return q
 }
 
@@ -162,15 +179,22 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 	} else if n := b.nodes[q.path]; n != nil && n.expanded {
 		level = &n.level
 	}
-	if level == nil || level.pending == 0 || level.pending != q.seq {
+	if level == nil {
 		return false
 	}
-	level.pending = 0
-	if r.err == nil && r.next != "" && level.seen[r.next] {
+	page := &level.treePage
+	if q.pathsOnly {
+		page = &level.pathsOnly
+	}
+	if page.pending == 0 || page.pending != q.seq {
+		return false
+	}
+	page.pending = 0
+	if r.err == nil && r.next != "" && page.seen[r.next] {
 		r.err = errors.New("memory listing repeated a page token; press r to refresh")
 	}
 	if r.err != nil {
-		level.next, level.failed = "", true
+		page.next, page.failed = "", true
 		if q.kind == treePaths && q.path != "" && !level.loaded {
 			b.nodes[q.path].expanded = false
 		}
@@ -178,12 +202,15 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 		return true
 	}
 	if r.next != "" {
-		if level.seen == nil {
-			level.seen = make(map[string]bool)
+		if page.seen == nil {
+			page.seen = make(map[string]bool)
 		}
-		level.seen[r.next] = true
+		page.seen[r.next] = true
 	}
-	level.loaded, level.failed, level.next = true, false, r.next
+	page.loaded, page.failed, page.next = true, false, r.next
+	if q.kind == treePaths && (r.next == "" || (!q.pathsOnly && len(r.leaves) != 0)) {
+		level.pathsComplete = true
+	}
 	for _, p := range r.paths {
 		path := p.GetPath()
 		if path == "" || treeParent(path) != q.path || b.nodes[path] != nil {
@@ -193,7 +220,7 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 		level.children = append(level.children, path)
 	}
 	for _, m := range r.leaves {
-		if m.GetId() != "" && (m.GetPath() == q.path || (q.kind == treeFiltered && strings.HasPrefix(m.GetPath(), q.path+"."))) {
+		if !q.pathsOnly && m.GetId() != "" && (m.GetPath() == q.path || (q.kind == treeFiltered && strings.HasPrefix(m.GetPath(), q.path+"."))) {
 			level.leaves = append(level.leaves, m)
 		}
 	}
@@ -221,7 +248,7 @@ func (b *treeBrowser) cycleFilter(now time.Time) *treeRead {
 		if path == "" && !n.level.loaded {
 			continue
 		}
-		n.level.pending = 0
+		n.level.retirePending()
 		if path != "" && !n.level.loaded {
 			n.expanded = false
 		}
@@ -252,7 +279,7 @@ func (b *treeBrowser) openFilter(now time.Time, refresh bool) *treeRead {
 		q.cutoff = now.UTC().AddDate(0, 0, -90)
 	}
 	b.filtered = &treeFilterView{query: q}
-	q = b.requestPage(&b.filtered.level, q)
+	q = b.requestPage(&b.filtered.level.treePage, q)
 	return &q
 }
 
@@ -344,7 +371,7 @@ func (b *treeBrowser) open(edit bool) *treeRead {
 		n.expanded = true
 		b.rebuild()
 		if !n.level.loaded {
-			q := b.requestPage(&n.level, treeRead{kind: treePaths, path: line.path})
+			q := b.requestPage(&n.level.treePage, treeRead{kind: treePaths, path: line.path})
 			return &q
 		}
 		return nil
@@ -370,7 +397,7 @@ func (b *treeBrowser) fold() {
 			line.node.expanded = false
 			for path, n := range b.nodes {
 				if path == line.path || strings.HasPrefix(path, line.path+".") {
-					n.level.pending = 0
+					n.level.retirePending()
 					if !n.level.loaded {
 						n.expanded = false
 					}
@@ -399,17 +426,35 @@ func (b *treeBrowser) move(delta int) *treeRead {
 	}
 	line := b.current()
 	level := line.level
-	if level == nil || !prefetchLevel(level.next, level.pending != 0, b.cursor, len(b.rows), func(i int) bool {
-		return b.rows[i].level == level
-	}) {
+	if level == nil {
 		return nil
 	}
 	q := treeRead{kind: treePaths, path: line.path}
+	page := &level.treePage
+	available := page.next
 	if line.filtered {
 		q = b.filtered.query
 	} else if line.node != nil {
 		q.path = treeParent(line.path)
+		if b.mode != treeAll {
+			if level.pathsComplete {
+				return nil
+			}
+			// Composite tokens are opaque and bound to include_memories. A
+			// full path page can hide the transition to previews, so use a
+			// separate paths-only cursor and deduplicate the shared prefix.
+			q.pathsOnly = true
+			page = &level.pathsOnly
+			if page.loaded || page.failed {
+				available = page.next
+			}
+		}
 	}
-	q = b.requestPage(level, q)
+	if !prefetchLevel(available, page.pending != 0, b.cursor, len(b.rows), func(i int) bool {
+		return b.rows[i].level == level
+	}) {
+		return nil
+	}
+	q = b.requestPage(page, q)
 	return &q
 }

@@ -204,9 +204,11 @@ that supports memory pagination and guarded moves.
 unloaded path fetches one page of up to 200 entries: child paths first, then
 memories stored directly at that level. Folded levels keep pages already
 loaded. Moving the cursor within ten visible rows of the last loaded row at
-its own level fetches one more page if one is available. Other levels do not
-advance, and a page arriving never fetches the next one. There is no load-more
-row. Press `r` in All to start again from a fresh root page.
+its own level fetches one more page if one is available. A navigation key at
+the edge can qualify too. Other levels do not advance, and a page arriving
+never fetches the next one. There is no load-more row. If a page fails, loaded
+rows remain and the root header or owning path stays marked incomplete. Press
+`r` in All to start again from a fresh root page.
 
 The time modes query the selected path's entire subtree, including folded
 descendants: **expired** (at or past the validity deadline), **unverified**
@@ -214,7 +216,10 @@ descendants: **expired** (at or past the validity deadline), **unverified**
 **unread** (never read or more than 90 days ago). Open a path to change scope;
 moving the cursor or opening a matching memory does not change scope. Move
 near the end of the shown matches to fetch the next page. Each page uses the
-same time cutoff. Press `r` in a time mode to restart the selected subtree
+same time cutoff. Navigating path rows in time modes fetches only paths, not
+hidden direct previews. The first such request for an unfinished level starts
+its own path cursor; already loaded paths do not appear twice. Press `r` in a
+time mode to restart the selected subtree
 query. The `/` path substring narrows already loaded paths and keeps their
 ancestors for navigation; clear it to browse unlisted branches. It does not
 limit which descendants the server checks for the time filter. If there is

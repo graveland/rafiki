@@ -2239,7 +2239,7 @@ func (c *Cockpit) treeReadCmd(q treeRead) tea.Cmd {
 		switch q.kind {
 		case treePaths:
 			resp, err := client.MemoryPaths(ctx, connect.NewRequest(&rafikiv1.MemoryPathsRequest{
-				Prefix: q.path, Children: true, IncludeMemories: true, Limit: memoryTreePageSize, PageToken: q.token,
+				Prefix: q.path, Children: true, IncludeMemories: !q.pathsOnly, Limit: memoryTreePageSize, PageToken: q.token,
 			}))
 			r.err = err
 			if err == nil {
