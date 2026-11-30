@@ -158,6 +158,7 @@ rows = c.memory_tree("infra", depth=2, omit_body=True)  # previews, 0 = unlimite
 paths = c.memory_paths("infra", depth=2)  # live counts by path
 
 # Watch live changes in the caller's owner tree. Omit the prefix to watch all paths.
+# Subtree deletions also reach prefixes below the deleted root.
 from contextlib import closing
 
 with closing(c.watch_tree("infra")) as changes:

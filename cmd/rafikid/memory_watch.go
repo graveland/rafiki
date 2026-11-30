@@ -55,11 +55,18 @@ func (b *treeSubscriptions) removeLocked(owner string, s *treeSubscriber) {
 	}
 }
 
+// treePathContains mirrors ltree ancestor-or-equal matching for in-process
+// subscriptions. An empty prefix is the WatchTree wildcard.
+func treePathContains(prefix, path string) bool {
+	return prefix == "" || path == prefix || strings.HasPrefix(path, prefix+".")
+}
+
 func (b *treeSubscriptions) publish(ch recall.Change) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for s := range b.byOwner[ch.OwnerUserID] {
-		if s.prefix != "" && ch.Path != s.prefix && !strings.HasPrefix(ch.Path, s.prefix+".") {
+		if !treePathContains(s.prefix, ch.Path) &&
+			(ch.Op != recall.OpDeleteTree || !treePathContains(ch.Path, s.prefix)) {
 			continue
 		}
 		select {
@@ -104,7 +111,11 @@ func (c *Controller) deliverMemoryWatch(lifetime context.Context, ch recall.Chan
 	}
 	ctx, cancel := context.WithTimeout(lifetime, 10*time.Second)
 	defer cancel()
-	children, err := c.watches.Match(ctx, ch.OwnerUserID, ch.Path)
+	match := c.watches.Match
+	if ch.Op == recall.OpDeleteTree {
+		match = c.watches.MatchSubtree
+	}
+	children, err := match(ctx, ch.OwnerUserID, ch.Path)
 	if err != nil {
 		slog.Warn("match memory watches", "owner", ch.OwnerUserID, "path", ch.Path, "error", err)
 		return

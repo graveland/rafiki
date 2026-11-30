@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -146,4 +147,31 @@ func TestMemoryWatchLegacyPrefixes(t *testing.T) {
 		ck.NoError(err)
 		ck.Len(got, 0)
 	}
+}
+
+func TestWatchMatchSubtreeRespectsOwnerAndLabelBoundaries(t *testing.T) {
+	ck := assert.NewAborting(t)
+	st, owner, other := watchFixture(t)
+	ctx := t.Context()
+	for _, tc := range []struct{ owner, child, prefix string }{
+		{owner, "ancestor", "child"},
+		{owner, "equal", "child.legacy-name"},
+		{owner, "equal", "child.legacy-name.dedup"},
+		{owner, "descendant", "child.legacy-name.notes"},
+		{owner, "left-boundary", "child.legacy"},
+		{owner, "right-boundary", "child.legacy-namex.notes"},
+		{other, "foreign-ancestor", "child"},
+		{other, "foreign-descendant", "child.legacy-name.notes"},
+	} {
+		_, err := st.Add(ctx, tc.owner, tc.child, tc.prefix)
+		ck.NoError(err)
+	}
+	got, err := st.MatchSubtree(ctx, owner, "child.legacy-name")
+	ck.NoError(err)
+	slices.Sort(got)
+	ck.EqDiff([]string{"ancestor", "descendant", "equal"}, got)
+	got, err = st.Match(ctx, owner, "child.legacy-name")
+	ck.NoError(err)
+	slices.Sort(got)
+	ck.EqDiff([]string{"ancestor", "equal"}, got, "ordinary writes don't match descendant prefixes")
 }

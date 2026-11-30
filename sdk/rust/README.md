@@ -607,5 +607,5 @@ is `None` and `deleted` reports the number tombstoned.
 
 The generated Control types include `WatchTreeRequest` and `TreeChange` for
 the live owner-scoped `WatchTree` stream. Pass a path prefix or omit it to
-watch the entire tree. Refresh the tree after reconnecting; changes are not
-replayed.
+watch the entire tree. Subtree deletions also reach prefixes below the deleted
+root. Refresh the tree after reconnecting; changes are not replayed.

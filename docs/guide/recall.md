@@ -87,9 +87,21 @@ an inbox turn. Repeated pending writes to the same memory coalesce to the
 latest change. Your own writes and verification-only writes do not notify you.
 Exited agents receive no changes while stopped, but their subscriptions survive
 until they are closed. Delivery does not replay changes missed while stopped.
+If the daemon's 1024-change delivery queue fills, new changes are dropped from
+agent delivery and the daemon logs a warning. Committed writes are unaffected.
+
+A subtree deletion sends one `delete_tree` change at the deleted root. Within
+the same owner, it reaches watches above, at, or below that root, even if an
+individual watched branch contained no memories.
+
+A notification is information, not a request. Do not write under a path you
+watch just because it changed. If two watchers respond to each other with
+writes, they can keep waking each other and spending until their budgets halt
+them.
 
 Clients can subscribe to live changes through the Control `WatchTree` stream.
-It has no replay cursor. Re-read the tree after an interrupted stream.
+It matches subtree deletions the same way. It has no replay cursor. Re-read
+the tree after an interrupted stream.
 
 ## Memory storage semantics
 

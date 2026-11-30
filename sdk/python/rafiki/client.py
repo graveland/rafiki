@@ -894,6 +894,7 @@ class Client:
     def watch_tree(self, prefix: str = "") -> "Iterator[_gen.control_pb.TreeChange]":
         """Yield live changes in your owner's tree, optionally under a path prefix.
 
+        Subtree deletions include prefixes above, at, or below the deleted root.
         There is no replay cursor. Re-read the tree after a disconnect or
         resource_exhausted before opening another stream.
         """

@@ -6,7 +6,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -36,24 +35,18 @@ func watchClient(t *testing.T, s *Server) rafikiv1connect.ControlClient {
 	return rafikiv1connect.NewControlClient(ts.Client(), ts.URL)
 }
 
-func TestWatchTreeFiltersPrefixAndOwner(t *testing.T) {
+func TestWatchTreeMapsChangeAndCancelsSubscription(t *testing.T) {
 	ck := assert.NewAborting(t)
 	s := NewServer(nil)
 	at := time.Unix(1234, 5678)
-	events := []recall.Change{
-		{OwnerUserID: "other", Path: "p.q"},
-		{OwnerUserID: "owner", Path: "pp.q"},
-		{OwnerUserID: "owner", Path: "p.q", Kind: "memory", Name: "n", Op: "put", WriterChildID: "c_w", FirstLine: "hello", At: at},
-	}
 	canceled := make(chan struct{})
+	type call struct{ owner, prefix string }
+	opened := make(chan call, 1)
 	s.SetTreeWatcher(testTreeWatcher(func(ctx context.Context, prefix string) (TreeSubscription, error) {
 		owner, _ := ctx.Value(watchOwnerKey{}).(string)
-		ch := make(chan recall.Change, len(events))
-		for _, change := range events {
-			if change.OwnerUserID == owner && (change.Path == prefix || strings.HasPrefix(change.Path, prefix+".")) {
-				ch <- change
-			}
-		}
+		opened <- call{owner, prefix}
+		ch := make(chan recall.Change, 1)
+		ch <- recall.Change{OwnerUserID: "owner", Path: "p.q", Kind: "memory", Name: "n", Op: "put", WriterChildID: "c_w", FirstLine: "hello", At: at}
 		return TreeSubscription{Changes: ch, Cancel: func() { close(canceled) }}, nil
 	}))
 	s.SetTreeWatcher(nil) // A nil setter never replaces the installed watcher.
@@ -65,6 +58,7 @@ func TestWatchTreeFiltersPrefixAndOwner(t *testing.T) {
 	ck.NoError(err)
 	defer func() { _ = stream.Close() }()
 	ck.True(stream.Receive(), "%v", stream.Err())
+	ck.Eq(call{"owner", "p"}, <-opened, "passes request context and prefix")
 	m := stream.Msg()
 	ck.Eq("p.q", m.GetPath())
 	ck.Eq("memory", m.GetKind())

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -168,8 +169,8 @@ func TestRecallRuntimeStoreIsObserved(t *testing.T) {
 	ck.Eq("c_writer", second.WriterChildID)
 }
 
-func TestWatchTreeLegacyPrefixes(t *testing.T) {
-	c := &Controller{}
+func mountedWatchTreeClient(t *testing.T, c *Controller) rafikiv1connect.ControlClient {
+	t.Helper()
 	srv := connectapi.NewServer(nil)
 	srv.SetTreeWatcher(connectTree{c})
 	auth := server.NewUserTokenAuth(fakeUserStore{token: proxyUserToken, id: users.Identity{UserID: "u2"}}, proxyBootToken, server.DefaultAuthCacheTTL)
@@ -182,7 +183,12 @@ func TestWatchTreeLegacyPrefixes(t *testing.T) {
 	h.Mount(mux, auth.Middleware)
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
-	client := rafikiv1connect.NewControlClient(epochClient(ts.Client()), ts.URL)
+	return rafikiv1connect.NewControlClient(epochClient(ts.Client()), ts.URL)
+}
+
+func TestWatchTreeLegacyPrefixes(t *testing.T) {
+	c := &Controller{}
+	client := mountedWatchTreeClient(t, c)
 	for _, prefix := range []string{"child", "child.legacy-name", ""} {
 		t.Run(prefix+"/child credential", func(t *testing.T) {
 			ck := assert.NewAborting(t)
@@ -225,4 +231,121 @@ func TestWatchTreeLegacyPrefixes(t *testing.T) {
 			ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%v", err)
 		})
 	}
+}
+
+func TestWatchTreeMountedSubtreeRecipients(t *testing.T) {
+	c := &Controller{}
+	client := mountedWatchTreeClient(t, c)
+	for _, prefix := range []string{"child", "child.legacy-name", "child.legacy-name.notes"} {
+		t.Run(prefix, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req := connect.NewRequest(&rafikiv1.WatchTreeRequest{Prefix: prefix})
+			req.Header().Set("Authorization", "Bearer "+proxyChildToken)
+			stream, err := client.WatchTree(ctx, req)
+			ck.NoError(err)
+			defer func() { _ = stream.Close() }()
+			_ = stream.ResponseHeader()
+
+			ch := fixtureChange()
+			ch.Op, ch.Path, ch.Name, ch.OwnerUserID = recall.OpDeleteTree, "child.legacy-name", "", "u2"
+			c.publishTreeChange(ch) // Foreign owner, same root.
+			ch.OwnerUserID = "u1"
+			ch.Path = prefix + "x" // Adjacent label, not a subtree overlap.
+			c.publishTreeChange(ch)
+			if prefix == "child.legacy-name.notes" {
+				ch.Path = "child.legacy" // Partial label in the reverse direction.
+				c.publishTreeChange(ch)
+				ch.Path, ch.Op = "child.legacy-name", "put"
+				c.publishTreeChange(ch) // Normal ancestor writes don't reach descendants.
+			}
+			ch.Path, ch.Op, ch.FirstLine = "child.legacy-name", recall.OpDeleteTree, ""
+			c.publishTreeChange(ch)
+			ck.True(stream.Receive(), "missing subtree event: %v", stream.Err())
+			ck.Eq(ch.Path, stream.Msg().GetPath())
+			ck.Eq(recall.OpDeleteTree, stream.Msg().GetOp())
+			ck.Eq("", stream.Msg().GetFirstLine(), "foreign owner must not be delivered")
+			ck.Eq("", stream.Msg().GetName())
+		})
+	}
+}
+
+func TestWatchObservedWritesReachWorkerAndInbox(t *testing.T) {
+	ck := assert.NewAborting(t)
+	pool := scratchPool(t)
+	var owner string
+	ck.NoError(pool.QueryRow(t.Context(), `INSERT INTO conversations.users (username, token_sha256) VALUES ('worker-watch', 'worker-watch') RETURNING id::text`).Scan(&owner))
+	c, clk, capture := settleFixture(t)
+	pushed := make(chan string, 12)
+	c.evbuf.SetOnChange(func(childID string) {
+		// Only the push arms a pending batch. Ignore the callback after a flush.
+		if c.evbuf.Pending(childID) {
+			pushed <- childID
+		}
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	startRecall(ctx, c, pool, nil, nil, discardLogger())
+	defer func() { cancel(); c.recallWg.Wait(); c.watchWg.Wait() }()
+	caller := server.WithIdentity(ctx, &server.Identity{UserID: owner, Via: server.ProvenanceUser})
+	adapter := connectRecall{c: c}
+	const root = "project"
+	const watched = root + ".notes"
+
+	// Register the real watch tools with the production owner/child binding.
+	binding := c.memoryWatchesFor(owner, "c_w2")
+	ck.NotNil(binding)
+	verbs := make(map[string]tools.Tool)
+	for _, bp := range tools.MemoryWatchBlueprints() {
+		tool, err := bp.(tools.Materializer).Materialize(tools.ToolOpts{Watches: binding})
+		ck.NoError(err)
+		ck.NotNil(tool)
+		verbs[bp.Name()] = tool
+	}
+	call := func(name, input string) string {
+		t.Helper()
+		result, err := verbs[name].Execute(ctx, tools.ToolInput(input))
+		ck.NoError(err, "%s", name)
+		return result.Text
+	}
+	const input = `{"prefix":"project.notes"}`
+	call("memory_watch", input)
+	var prefixes []string
+	ck.NoError(json.Unmarshal([]byte(call("memory_watches", `{}`)), &prefixes))
+	ck.EqDiff([]string{watched}, prefixes)
+	matches, err := c.watches.Match(ctx, owner, watched+".leaf")
+	ck.NoError(err)
+	ck.EqDiff([]string{"c_w2"}, matches)
+
+	awaitPush := func() {
+		t.Helper()
+		select {
+		case id := <-pushed:
+			ck.Eq("c_w2", id)
+		case <-time.After(5 * time.Second):
+			ck.True(false, "observed write never reached the event buffer")
+		}
+		clk.Advance(6 * time.Second)
+	}
+	for _, name := range []string{"first", "second"} {
+		_, err := adapter.PutMemory(caller, recall.Memory{Path: watched, Name: name, Body: name}, nil)
+		ck.NoError(err)
+		awaitPush()
+	}
+	result, err := adapter.DeleteMemoryTree(caller, root, new(int32(2)))
+	ck.NoError(err)
+	ck.Eq(int32(2), result.Deleted)
+	awaitPush()
+	batches := capture.batches()
+	ck.Len(batches, 3, "two puts and one subtree deletion")
+	ck.Eq("memory", batches[0].source)
+	ck.EqDiff([]string{"memory put project.notes/first by user: first"}, batches[0].fragments)
+	ck.Eq("memory", batches[2].source)
+	ck.EqDiff([]string{"memory delete_tree project/ by user: "}, batches[2].fragments)
+
+	call("memory_unwatch", input)
+	ck.Eq(`[]`, call("memory_watches", `{}`))
+	matches, err = c.watches.MatchSubtree(ctx, owner, root)
+	ck.NoError(err)
+	ck.Len(matches, 0)
 }

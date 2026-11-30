@@ -6,6 +6,9 @@ import (
 	"time"
 )
 
+// OpDeleteTree identifies one deletion event at the root of a removed subtree.
+const OpDeleteTree = "delete_tree"
+
 // Change reports one committed change to an owner's tree.
 type Change struct {
 	Kind          string
@@ -106,7 +109,7 @@ func (s *observingStore) DeleteMemory(ctx context.Context, owner, path, name str
 func (s *observingStore) DeleteMemoryTree(ctx context.Context, owner, path string, expectCount *int32) (DeleteTreeResult, error) {
 	result, err := s.Store.DeleteMemoryTree(ctx, owner, path, expectCount)
 	if err == nil && result.Deleted > 0 {
-		s.report(owner, path, "", "delete_tree", writerChildFrom(ctx), "", time.Now())
+		s.report(owner, path, "", OpDeleteTree, writerChildFrom(ctx), "", time.Now())
 	}
 	return result, err
 }

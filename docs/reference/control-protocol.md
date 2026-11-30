@@ -987,10 +987,16 @@ call at all — and is described under "Owner isolation between users" below.
 for deletions) and `at` (a protobuf timestamp). The operations are `put`,
 `edit`, `append`, `delete`, `move`, `copy` and `delete_tree`. A move sends a
 source deletion and a destination change. A subtree deletion uses the subtree
-path and an empty name. Reads and verification-only writes send nothing.
+root path and an empty name. Within the same owner, that one change reaches
+prefixes above, at, or below the deleted root, regardless of which memories
+existed. Reads and verification-only writes send nothing.
 The stream sees changes on the serving daemon only; refresh the tree on
-reconnect. Persistent child subscriptions put the same changes into the
-child's debounced inbox as `memory` events, excluding the writer.
+reconnect. Like `StreamEvents`, an established child-token stream continues
+when the child closes, still scoped to its owner's tree. Persistent child
+subscriptions put changes into the debounced inbox as `memory` events,
+excluding the writer. If the agent delivery queue fills (1024 changes), the
+daemon logs a warning and drops new changes from that queue without affecting
+writes or stream fan-out.
 
 #### Owner isolation between users
 

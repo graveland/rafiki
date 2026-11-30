@@ -1193,3 +1193,56 @@ status = c.memory_delete_tree("sdk", expect_count=0)
 assert status.deleted == 0 and status.actual_count is None, status
 `, "%SDKDIR%", filepath.Join(repoRoot, "sdk", "python")), env)
 }
+
+func TestPythonSDKWatchTree(t *testing.T) {
+	py := sdkPython(t)
+	d, _ := bootMCPChildDaemon(t)
+	env := append(sdkDriverEnv(t, "", ""), "MEMORY_TEST_URL="+d.proxyURL, "MEMORY_TEST_TOKEN="+d.createMCPUser(t))
+	runSDKScript(t, py, strings.ReplaceAll(`
+import os, signal, sys
+from contextlib import closing
+sys.path.insert(0, "%SDKDIR%")
+from rafiki import Client
+from rafiki._gen.control_pb import TreeChange
+
+url, token = os.environ["MEMORY_TEST_URL"], os.environ["MEMORY_TEST_TOKEN"]
+reader, writer = Client(url, token=token), Client(url, token=token)
+root = "sdk.watch"
+leaf = root + ".notes"
+writer.memory_put(leaf, "first", "before", expect_version=0)
+writer.memory_put(leaf, "second", "before", expect_version=0)
+
+# WatchTree flushes headers after registering the subscription. Use that
+# readiness boundary rather than sleeping or racing the first write.
+send = reader._conn._http.send
+def after_headers(request, **kwargs):
+    response = send(request, **kwargs)
+    try:
+        assert request.url.path.endswith("/WatchTree"), request.url.path
+        assert response.status_code == 200, response.status_code
+        mismatch = writer.memory_delete_tree(root, expect_count=1)
+        assert mismatch.deleted == 0 and mismatch.actual_count == 2, mismatch
+        deleted = writer.memory_delete_tree(root, expect_count=2)
+        assert deleted.deleted == 2, deleted
+        writer.memory_put(leaf, "after", "first line\nsecond line", expect_version=0)
+    except BaseException:
+        response.close()
+        raise
+    return response
+
+reader._conn._http.send = after_headers
+# The SDK watch has no idle read timeout; bound this fixture if delivery fails.
+signal.alarm(15)
+with closing(reader.watch_tree(leaf)) as changes:
+    removed = next(changes)
+    assert isinstance(removed, TreeChange), removed
+    assert (removed.kind, removed.op, removed.path, removed.name, removed.first_line) == (
+        "memory", "delete_tree", root, "", ""
+    ), removed
+    restored = next(changes)
+    assert (restored.op, restored.path, restored.name, restored.first_line) == (
+        "put", leaf, "after", "first line"
+    ), restored
+    assert removed.at is not None and restored.at is not None
+`, "%SDKDIR%", filepath.Join(repoRoot, "sdk", "python")), env)
+}

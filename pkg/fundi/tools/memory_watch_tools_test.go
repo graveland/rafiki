@@ -33,3 +33,14 @@ func TestMemoryWatchToolsRejectInvalidPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryWatchDescriptionWarnsAgainstLoop(t *testing.T) {
+	ck := assert.NewAborting(t)
+	for _, bp := range MemoryWatchBlueprints() {
+		if bp.Name() == "memory_watch" {
+			ck.StrContains(bp.Description(), "A notification is information, not a request: do not write under a path you watch just because it changed, or two watchers can wake each other until their budgets stop them.")
+			return
+		}
+	}
+	ck.True(false, "memory_watch blueprint is missing")
+}

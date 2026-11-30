@@ -55,9 +55,19 @@ WHERE child_id = $1 AND closed_at IS NULL ORDER BY prefix`, childID)
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[memwatch.Watch])
 }
 
+const matchOwner = `SELECT DISTINCT child_id FROM conversations.memory_watch
+WHERE owner_user_id = $1::uuid AND closed_at IS NULL AND `
+
 func (s *Store) Match(ctx context.Context, owner, path string) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT DISTINCT child_id FROM conversations.memory_watch
-WHERE owner_user_id = $1::uuid AND prefix @> $2::ltree AND closed_at IS NULL`, owner, path)
+	return s.match(ctx, owner, path, matchOwner+`prefix @> $2::ltree`)
+}
+
+func (s *Store) MatchSubtree(ctx context.Context, owner, root string) ([]string, error) {
+	return s.match(ctx, owner, root, matchOwner+`(prefix @> $2::ltree OR prefix <@ $2::ltree)`)
+}
+
+func (s *Store) match(ctx context.Context, owner, path, query string) ([]string, error) {
+	rows, err := s.pool.Query(ctx, query, owner, path)
 	if err != nil {
 		return nil, err
 	}

@@ -90,6 +90,12 @@ func TestObservingSkipsVerifyAndFailures(t *testing.T) {
 	ck.NoError(err)
 	_, err = st.DeleteMemoryTree(ctx, "owner", "p", new(int32(0)))
 	ck.NoError(err)
+	f.tree = DeleteTreeResult{ActualCount: new(int64(2))}
+	result, err := st.DeleteMemoryTree(ctx, "owner", "p", new(int32(1)))
+	ck.NoError(err)
+	ck.Eq(int32(0), result.Deleted)
+	ck.NotNil(result.ActualCount)
+	ck.Eq(int64(2), *result.ActualCount)
 	f.err = errors.New("failed")
 	_, err = st.MoveMemory(ctx, "owner", "p", "n", "q", "n", Writer{})
 	ck.ErrorIs(err, f.err)

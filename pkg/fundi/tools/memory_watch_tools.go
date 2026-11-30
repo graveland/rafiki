@@ -26,7 +26,7 @@ func init() {
 // MemoryWatchBlueprints is shared by the fundi and MCP toolsets.
 func MemoryWatchBlueprints() []Tool {
 	return []Tool{
-		memoryWatchTool{name: "memory_watch", description: "Get notified when anything under a memory path changes. A change by another agent or the user arrives as a memory event in your next turn; your own writes do not notify you. Watches end when you close."},
+		memoryWatchTool{name: "memory_watch", description: "Get notified when anything under a memory path changes. A change by another agent or the user arrives as a memory event in your next turn; your own writes do not notify you. Watches end when you close. A notification is information, not a request: do not write under a path you watch just because it changed, or two watchers can wake each other until their budgets stop them."},
 		memoryWatchTool{name: "memory_unwatch", description: "Stop watching a memory path prefix."},
 		memoryWatchTool{name: "memory_watches", description: "List the memory path prefixes you are watching."},
 	}
