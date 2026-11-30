@@ -75,6 +75,22 @@ Conversation-derived hits follow the credential — an admin's `rafiki recall`
 sees every user's conversations, a user's only their own — while memories
 are always the caller's own, admin included.
 
+## Watch memory changes
+
+An agent can call `memory_watch(prefix)` to subscribe to its owner's memory
+path and descendants. Use `memory_watches()` to list current prefixes and
+`memory_unwatch(prefix)` to remove one. Prefixes match whole path labels and
+can include bare `child` or a legacy path such as `child.notes`.
+
+A content change by another agent or the user arrives as a `memory` event in
+an inbox turn. Repeated pending writes to the same memory coalesce to the
+latest change. Your own writes and verification-only writes do not notify you.
+Exited agents receive no changes while stopped, but their subscriptions survive
+until they are closed. Delivery does not replay changes missed while stopped.
+
+Clients can subscribe to live changes through the Control `WatchTree` stream.
+It has no replay cursor. Re-read the tree after an interrupted stream.
+
 ## Memory storage semantics
 
 - A memory body is limited to 16 KiB (16,384 bytes, not characters). Keep a

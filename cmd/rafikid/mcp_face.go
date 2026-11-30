@@ -595,6 +595,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	if rb := newRecallBinding(ctrl, recallOwner(id), recallWriterChildID(r.Context())); rb != nil {
 		opts.Recall = rb
 	}
+	opts.Watches = ctrl.memoryWatchesFor(recallOwner(id).UserID, recallWriterChildID(r.Context()))
 	// The pymodule tools decline together, daemon-wide, when this daemon has
 	// no executor pool at all: no claude child can ever run one here, so
 	// put/get/delete/list would be a toolbox nobody can open. Unlike Quota
@@ -774,7 +775,7 @@ func (f *mcpFace) taskStoreFor(ctrl *Controller) tasks.Store {
 // store, and its recall + memory surfaces. Each blueprint is a
 // Tool that implements Materializer; the nil-check in getServer covers the
 // decline.
-var mcpBlueprints = append([]tools.Tool{
+var mcpBlueprints = append(append([]tools.Tool{
 	&tools.AgentSpawnBlueprint{},
 	&tools.AgentListBlueprint{},
 	&tools.AgentViewBlueprint{},
@@ -830,7 +831,7 @@ var mcpBlueprints = append([]tools.Tool{
 	// store (getServer's execStore guard), which is a SEPARATE guard from the
 	// recipe table above — a machine's health is not an ability to install one.
 	&tools.ExecutorListBlueprint{},
-}, tools.MemoryBlueprints()...)
+}, tools.MemoryBlueprints()...), tools.MemoryWatchBlueprints()...)
 
 // mcpWorkspaceBlueprints is the workspace tier a rafiki-mode claude child works
 // through this face: Claude Code's own four spellings, the native spellings

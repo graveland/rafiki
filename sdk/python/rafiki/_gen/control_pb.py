@@ -5491,6 +5491,76 @@ class MemoryTreeResponse:
         return obj
 
 @dataclasses.dataclass
+class WatchTreeRequest:
+    prefix: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.prefix != "":
+            out["prefix"] = self.prefix
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "WatchTreeRequest":
+        obj = cls()
+        _v = _d.get("prefix")
+        if _v is not None:
+            obj.prefix = _v
+        return obj
+
+@dataclasses.dataclass
+class TreeChange:
+    kind: str = ""
+    path: str = ""
+    name: str = ""
+    op: str = ""
+    writer_child_id: str = ""
+    first_line: str = ""
+    at: Optional[datetime.datetime] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.kind != "":
+            out["kind"] = self.kind
+        if self.path != "":
+            out["path"] = self.path
+        if self.name != "":
+            out["name"] = self.name
+        if self.op != "":
+            out["op"] = self.op
+        if self.writer_child_id != "":
+            out["writerChildId"] = self.writer_child_id
+        if self.first_line != "":
+            out["firstLine"] = self.first_line
+        if self.at is not None:
+            out["at"] = _ts_out(self.at)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "TreeChange":
+        obj = cls()
+        _v = _d.get("kind")
+        if _v is not None:
+            obj.kind = _v
+        _v = _d.get("path")
+        if _v is not None:
+            obj.path = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("op")
+        if _v is not None:
+            obj.op = _v
+        _v = _d.get("writerChildId")
+        if _v is not None:
+            obj.writer_child_id = _v
+        _v = _d.get("firstLine")
+        if _v is not None:
+            obj.first_line = _v
+        _v = _d.get("at")
+        if _v is not None:
+            obj.at = _ts_in(_v, "at")
+        return obj
+
+@dataclasses.dataclass
 class PutMemoryRequest:
     path: str = ""
     name: str = ""

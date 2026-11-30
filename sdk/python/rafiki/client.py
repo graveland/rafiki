@@ -891,6 +891,16 @@ class Client:
         req = _gen.control_pb.GetMemoryRequest(path=path, name=name)
         return self._call("GetMemory", req, _gen.control_pb.GetMemoryResponse).memory
 
+    def watch_tree(self, prefix: str = "") -> "Iterator[_gen.control_pb.TreeChange]":
+        """Yield live changes in your owner's tree, optionally under a path prefix.
+
+        There is no replay cursor. Re-read the tree after a disconnect or
+        resource_exhausted before opening another stream.
+        """
+        req = _gen.control_pb.WatchTreeRequest(prefix=prefix)
+        for payload in self._conn.stream("WatchTree", req.to_dict(), read_timeout=0.0):
+            yield _gen.control_pb.TreeChange.from_dict(payload)
+
     def memory_tree(self, path: str = "", *, depth: int = 0, omit_body: bool = False) -> "list":
         """The caller's memories under ``path`` (dot-separated labels), to
         ``depth`` levels; 0 is unlimited. Does not refresh read timestamps."""

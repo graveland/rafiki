@@ -206,9 +206,9 @@ func (f *summarizerFakeStore) DeleteMemoryTree(context.Context, string, string, 
 	return DeleteTreeResult{}, nil
 }
 
-func (f *summarizerFakeStore) DeleteMemoriesByID(context.Context, string, []string) (int, error) {
+func (f *summarizerFakeStore) DeleteMemoriesByID(context.Context, string, []string) ([]MemoryKey, error) {
 	f.unused("DeleteMemoriesByID")
-	return 0, nil
+	return nil, nil
 }
 
 func (f *summarizerFakeStore) SearchBM25(context.Context, SearchQuery, Source) ([]Hit, error) {

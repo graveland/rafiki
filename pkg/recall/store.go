@@ -117,6 +117,9 @@ type PathCount struct {
 	UpdatedAt time.Time
 }
 
+// MemoryKey identifies a memory within one owner's tree.
+type MemoryKey struct{ Path, Name string }
+
 // Memory is one curated memory document.
 type Memory struct {
 	ID                      string
@@ -134,6 +137,7 @@ type Memory struct {
 	UpdatedByChildID        string
 	UpdatedByConversationID string
 	Size                    int
+	Unchanged               bool // Write result: only verification changed.
 }
 
 // EmbedItem is one row awaiting an embedding vector.
@@ -188,7 +192,7 @@ type Store interface {
 	MoveMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer) (Memory, error)
 	CopyMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer) (Memory, error)
 	DeleteMemoryTree(ctx context.Context, ownerUserID, path string, expectCount *int32) (DeleteTreeResult, error)
-	DeleteMemoriesByID(ctx context.Context, ownerUserID string, ids []string) (int, error)
+	DeleteMemoriesByID(ctx context.Context, ownerUserID string, ids []string) ([]MemoryKey, error)
 
 	// search: one ranked list per source; fusion happens in recall.Search
 	SearchBM25(ctx context.Context, q SearchQuery, src Source) ([]Hit, error)

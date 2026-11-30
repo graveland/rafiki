@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package connectapi
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/multigres/testkit/assert"
+
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/recall"
+)
+
+type testTreeWatcher func(context.Context, string) (TreeSubscription, error)
+
+func (f testTreeWatcher) WatchTree(ctx context.Context, prefix string) (TreeSubscription, error) {
+	return f(ctx, prefix)
+}
+
+type watchOwnerKey struct{}
+
+func watchClient(t *testing.T, s *Server) rafikiv1connect.ControlClient {
+	t.Helper()
+	_, handler := s.Routes()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), watchOwnerKey{}, r.Header.Get("Owner"))))
+	}))
+	t.Cleanup(ts.Close)
+	return rafikiv1connect.NewControlClient(ts.Client(), ts.URL)
+}
+
+func TestWatchTreeFiltersPrefixAndOwner(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := NewServer(nil)
+	at := time.Unix(1234, 5678)
+	events := []recall.Change{
+		{OwnerUserID: "other", Path: "p.q"},
+		{OwnerUserID: "owner", Path: "pp.q"},
+		{OwnerUserID: "owner", Path: "p.q", Kind: "memory", Name: "n", Op: "put", WriterChildID: "c_w", FirstLine: "hello", At: at},
+	}
+	canceled := make(chan struct{})
+	s.SetTreeWatcher(testTreeWatcher(func(ctx context.Context, prefix string) (TreeSubscription, error) {
+		owner, _ := ctx.Value(watchOwnerKey{}).(string)
+		ch := make(chan recall.Change, len(events))
+		for _, change := range events {
+			if change.OwnerUserID == owner && (change.Path == prefix || strings.HasPrefix(change.Path, prefix+".")) {
+				ch <- change
+			}
+		}
+		return TreeSubscription{Changes: ch, Cancel: func() { close(canceled) }}, nil
+	}))
+	s.SetTreeWatcher(nil) // A nil setter never replaces the installed watcher.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	r := connect.NewRequest(&rafikiv1.WatchTreeRequest{Prefix: "p"})
+	r.Header().Set("Owner", "owner")
+	stream, err := watchClient(t, s).WatchTree(ctx, r)
+	ck.NoError(err)
+	defer func() { _ = stream.Close() }()
+	ck.True(stream.Receive(), "%v", stream.Err())
+	m := stream.Msg()
+	ck.Eq("p.q", m.GetPath())
+	ck.Eq("memory", m.GetKind())
+	ck.Eq("n", m.GetName())
+	ck.Eq("put", m.GetOp())
+	ck.Eq("c_w", m.GetWriterChildId())
+	ck.Eq("hello", m.GetFirstLine())
+	ck.True(at.Equal(m.GetAt().AsTime()))
+	cancel()
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		ck.True(false, "client disconnect did not remove subscription")
+	}
+}
+
+func TestWatchTreeReturnsResourceExhaustedOnDrop(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := NewServer(nil)
+	dropped := make(chan struct{})
+	close(dropped)
+	s.SetTreeWatcher(testTreeWatcher(func(context.Context, string) (TreeSubscription, error) {
+		return TreeSubscription{Dropped: dropped, Cancel: func() {}}, nil
+	}))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stream, err := watchClient(t, s).WatchTree(ctx, connect.NewRequest(&rafikiv1.WatchTreeRequest{}))
+	ck.NoError(err)
+	defer func() { _ = stream.Close() }()
+	ck.False(stream.Receive())
+	ck.Eq(connect.CodeResourceExhausted, connect.CodeOf(stream.Err()))
+}

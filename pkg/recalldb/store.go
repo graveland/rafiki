@@ -238,8 +238,8 @@ func writeMemory(ctx context.Context, db memoryQuerier, query, owner string, m r
 	if len(m.Meta) == 0 {
 		m.Meta = []byte("{}")
 	}
-	out, err := scanMemory(db.QueryRow(ctx, query+` RETURNING `+memoryColumns,
-		owner, m.Path, m.Name, m.Body, m.Meta, m.ValidUntil, m.Version, w.ChildID, w.ConversationID))
+	out, err := scanMemory(db.QueryRow(ctx, query+` RETURNING `+memoryColumns+`, coalesce(old.version = new.version, false)`,
+		owner, m.Path, m.Name, m.Body, m.Meta, m.ValidUntil, m.Version, w.ChildID, w.ConversationID), true)
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "memory_live_key" {
 		return recall.Memory{}, recall.ErrExists
@@ -584,9 +584,9 @@ func (s *Store) DeleteMemoryTree(ctx context.Context, owner, path string, expect
 
 // DeleteMemoriesByID tombstones only the owner's live rows among ids.
 // Malformed and unknown IDs are ignored.
-func (s *Store) DeleteMemoriesByID(ctx context.Context, owner string, ids []string) (int, error) {
+func (s *Store) DeleteMemoriesByID(ctx context.Context, owner string, ids []string) ([]recall.MemoryKey, error) {
 	if owner == "" {
-		return 0, recall.ErrNoOwner
+		return nil, recall.ErrNoOwner
 	}
 	valid := make([]string, 0, len(ids))
 	for _, id := range ids {
@@ -595,17 +595,25 @@ func (s *Store) DeleteMemoriesByID(ctx context.Context, owner string, ids []stri
 		}
 	}
 	if len(valid) == 0 {
-		return 0, nil
+		return nil, nil
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE conversations.memory SET deleted_at = now()
- WHERE owner_user_id = $1::uuid AND deleted_at IS NULL AND id = ANY($2::text[]::uuid[])`, owner, valid)
-	return int(tag.RowsAffected()), err
+	rows, err := s.pool.Query(ctx, `UPDATE conversations.memory SET deleted_at = now()
+ WHERE owner_user_id = $1::uuid AND deleted_at IS NULL AND id = ANY($2::text[]::uuid[])
+ RETURNING path::text, name`, owner, valid)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[recall.MemoryKey])
 }
 
-func scanMemory(row pgxRow) (recall.Memory, error) {
+func scanMemory(row pgxRow, write ...bool) (recall.Memory, error) {
 	var m recall.Memory
-	if err := row.Scan(&m.ID, &m.OwnerUserID, &m.Path, &m.Name, &m.Body, &m.Meta, &m.CreatedAt, &m.UpdatedAt,
-		&m.Version, &m.VerifiedAt, &m.ValidUntil, &m.ReadAt, &m.UpdatedByChildID, &m.UpdatedByConversationID, &m.Size); err != nil {
+	dest := []any{&m.ID, &m.OwnerUserID, &m.Path, &m.Name, &m.Body, &m.Meta, &m.CreatedAt, &m.UpdatedAt,
+		&m.Version, &m.VerifiedAt, &m.ValidUntil, &m.ReadAt, &m.UpdatedByChildID, &m.UpdatedByConversationID, &m.Size}
+	if len(write) != 0 && write[0] {
+		dest = append(dest, &m.Unchanged)
+	}
+	if err := row.Scan(dest...); err != nil {
 		return recall.Memory{}, errNoRows(err)
 	}
 	return m, nil

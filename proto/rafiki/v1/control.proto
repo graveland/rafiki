@@ -1558,6 +1558,8 @@ service Control {
   rpc RecallContext(RecallContextRequest) returns (RecallContextResponse);
   rpc GetMemory(GetMemoryRequest) returns (GetMemoryResponse);
   rpc MemoryTree(MemoryTreeRequest) returns (MemoryTreeResponse);
+  // WatchTree streams live changes in the caller's owner tree.
+  rpc WatchTree(WatchTreeRequest) returns (stream TreeChange);
   rpc PutMemory(PutMemoryRequest) returns (PutMemoryResponse);
   rpc DeleteMemory(DeleteMemoryRequest) returns (DeleteMemoryResponse);
   rpc EditMemory(EditMemoryRequest) returns (EditMemoryResponse);
@@ -2004,6 +2006,20 @@ message MemoryTreeRequest {
   bool omit_body = 3;
 }
 message MemoryTreeResponse { repeated MemoryRow memories = 1; }
+
+message WatchTreeRequest {
+  string prefix = 1; // Path and descendants. Empty watches the whole owner tree.
+}
+
+message TreeChange {
+  string kind = 1;
+  string path = 2;
+  string name = 3;
+  string op = 4;
+  string writer_child_id = 5;
+  string first_line = 6;
+  google.protobuf.Timestamp at = 7;
+}
 message PutMemoryRequest {
   string path = 1;
   string name = 2;

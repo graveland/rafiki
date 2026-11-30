@@ -387,6 +387,9 @@ type RuntimeOptions struct {
 	// daemon) or for the standalone `rafikid fundi` process.
 	Recall tools.RecallBinding
 
+	// Watches binds memory subscriptions to this child.
+	Watches tools.WatchBinding
+
 	// Executor, when non-nil, runs the filesystem and shell tools in a
 	// separate process. nil means no workspace tier at all: the workspace
 	// tools are not registered, so the child reasons over the daemon tier
@@ -824,6 +827,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		PyModulesInventory: opts.PyModulesInventory,
 		Presets:            opts.Presets,
 		Recall:             opts.Recall,
+		Watches:            opts.Watches,
 		Executor:           opts.Executor,
 		ExecutorTools:      tools.ServedSet(opts.ExecutorTools),
 		RemoteSkillBody:    opts.RemoteSkillBody,

@@ -50,6 +50,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/insights"
 	"go.graveland.dev/rafiki/pkg/llm"
+	"go.graveland.dev/rafiki/pkg/memwatch"
 	"go.graveland.dev/rafiki/pkg/modelalias"
 	"go.graveland.dev/rafiki/pkg/nativebus"
 	"go.graveland.dev/rafiki/pkg/paths"
@@ -61,6 +62,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/proxyenv"
 	"go.graveland.dev/rafiki/pkg/pymodules"
 	"go.graveland.dev/rafiki/pkg/rawtrace"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/repos"
 	"go.graveland.dev/rafiki/pkg/ring"
 	"go.graveland.dev/rafiki/pkg/routepolicy"
@@ -471,6 +473,11 @@ type Controller struct {
 	// schedules is the durable schedule table. Nil on a DB-less daemon: the
 	// schedule tools decline and no fire timer is ever armed. See schedules.go.
 	schedules schedules.Store
+
+	watches           memwatch.Store
+	watchQueue        chan recall.Change
+	watchWg           sync.WaitGroup
+	treeSubscriptions treeSubscriptions
 	// daemonZone is the daemon's own IANA zone, resolved once at startup
 	// (SetScheduleStore). It is the fallback for a job whose owner has no
 	// timezone; "" means neither resolved and CronCreate refuses.
@@ -1067,7 +1074,8 @@ func eventLogStore(pool *pgxpool.Pool) eventlog.Store {
 }
 
 // Stop waits for background goroutines to exit: the lease-renewal and sandbox
-// sweeper loops (sweeperWg) and the recall indexer (recallWg). The caller is
+// sweeper loops (sweeperWg), recall indexer (recallWg), and memory watch worker
+// (watchWg). The caller is
 // responsible for cancelling the context passed to startLeaseRenewal,
 // startSandboxSweeper and startRecall before calling Stop. The two periodic
 // reconciliations (startPeriodicSweeps) are scheduler jobs, not goroutines:
@@ -1087,6 +1095,7 @@ func (c *Controller) Stop() {
 	}
 	c.sweeperWg.Wait()
 	c.recallWg.Wait()
+	c.watchWg.Wait()
 }
 
 // ─── Control-plane queries and lifecycle ─────────────────────────────────────
@@ -4350,6 +4359,7 @@ func (c *Controller) Close(childID string) error {
 				slog.Warn("close schedules", "childId", childID, "error", err)
 			}
 		}
+		c.closeMemoryWatches(ctx, childID)
 		if err := c.stampConversationsClosed(ctx, childID); err != nil {
 			slog.Warn("stamp conversation closed", "childId", childID, "error", err)
 		}
@@ -4550,6 +4560,7 @@ func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID s
 					slog.Warn("close schedules", "childId", s.ChildID, "error", err)
 				}
 			}
+			c.closeMemoryWatches(ctx, s.ChildID)
 			cancel()
 		}
 		if err := c.deleteLogDump(s.ChildID); err != nil {

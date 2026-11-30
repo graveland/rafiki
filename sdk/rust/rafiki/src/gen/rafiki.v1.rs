@@ -3045,6 +3045,29 @@ pub struct MemoryTreeResponse {
     pub memories: ::prost::alloc::vec::Vec<MemoryRow>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WatchTreeRequest {
+    /// Path and descendants. Empty watches the whole owner tree.
+    #[prost(string, tag = "1")]
+    pub prefix: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TreeChange {
+    #[prost(string, tag = "1")]
+    pub kind: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub op: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub writer_child_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub first_line: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "7")]
+    pub at: ::core::option::Option<::prost_types::Timestamp>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PutMemoryRequest {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,

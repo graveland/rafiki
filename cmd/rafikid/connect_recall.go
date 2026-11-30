@@ -141,7 +141,7 @@ func (m connectRecall) DeleteMemory(ctx context.Context, path, name string) erro
 	if err != nil {
 		return err
 	}
-	return rt.st.DeleteMemory(ctx, recallIdentity(ctx).UserID, path, name)
+	return rt.st.DeleteMemory(recall.WithWriterChild(ctx, recallWriterChildID(ctx)), recallIdentity(ctx).UserID, path, name)
 }
 
 // Backfill arms the summary backfill. Admin-only: any other caller reads as
@@ -268,7 +268,7 @@ func (m connectRecall) DeleteMemoryTree(ctx context.Context, path string, expect
 	if err != nil {
 		return recall.DeleteTreeResult{}, err
 	}
-	return rt.st.DeleteMemoryTree(ctx, recallIdentity(ctx).UserID, path, expectCount)
+	return rt.st.DeleteMemoryTree(recall.WithWriterChild(ctx, recallWriterChildID(ctx)), recallIdentity(ctx).UserID, path, expectCount)
 }
 
 func (m connectRecall) DeleteMemories(ctx context.Context, ids []string) (int, error) {
@@ -276,5 +276,6 @@ func (m connectRecall) DeleteMemories(ctx context.Context, ids []string) (int, e
 	if err != nil {
 		return 0, err
 	}
-	return rt.st.DeleteMemoriesByID(ctx, recallIdentity(ctx).UserID, ids)
+	keys, err := rt.st.DeleteMemoriesByID(recall.WithWriterChild(ctx, recallWriterChildID(ctx)), recallIdentity(ctx).UserID, ids)
+	return len(keys), err
 }

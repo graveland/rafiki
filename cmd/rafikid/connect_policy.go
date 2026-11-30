@@ -178,6 +178,7 @@ var controlPolicyTable = map[string]controlPolicy{
 	"RecallContext":    policyOwnerScoped,
 	"GetMemory":        policyOwnerScoped,
 	"MemoryTree":       policyOwnerScoped,
+	"WatchTree":        policyOwnerScoped,
 	"PutMemory":        policyOwnerScoped,
 	"DeleteMemory":     policyOwnerScoped,
 	"DeleteMemories":   policyOwnerScoped,

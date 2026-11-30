@@ -69,6 +69,7 @@ type Server struct {
 	presets        atomic.Pointer[PresetManager]
 	modelAliases   atomic.Pointer[ModelAliasManager]
 	recall         atomic.Pointer[RecallManager]
+	treeWatcher    atomic.Pointer[TreeWatcher]
 	repos          atomic.Pointer[RepoManager]
 	quota          atomic.Pointer[QuotaReader]
 	providerBans   atomic.Pointer[ProviderBanManager]

@@ -1119,6 +1119,7 @@ func runDaemon(opts runDaemonOpts) error {
 			}
 			if ctrl.recall != nil {
 				face.Control.SetRecallManager(connectRecall{c: ctrl})
+				face.Control.SetTreeWatcher(connectTree{c: ctrl})
 			}
 			if ctrl.repoStore != nil {
 				face.Control.SetRepoManager(connectRepos{c: ctrl, sched: repoSched})

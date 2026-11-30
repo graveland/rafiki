@@ -480,6 +480,9 @@ type ToolOpts struct {
 	// rule as Presets. Bound to ONE caller at construction (conversation scope
 	// plus memory owner), so no tool argument can ever name a different owner.
 	Recall RecallBinding
+
+	// Watches binds memory watch tools to this child. Nil omits the tools.
+	Watches WatchBinding
 }
 
 // ConversationIDKey is the context key for the conversation ID injected by the

@@ -177,6 +177,9 @@ var tierByTool = map[string]Tier{
 	"memory_move":        TierDaemon,
 	"memory_copy":        TierDaemon,
 	"memory_delete_tree": TierDaemon,
+	"memory_watch":       TierDaemon,
+	"memory_unwatch":     TierDaemon,
+	"memory_watches":     TierDaemon,
 	"memory_tree":        TierDaemon,
 	"memory_delete":      TierDaemon,
 

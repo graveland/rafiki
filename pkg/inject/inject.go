@@ -43,6 +43,9 @@ const (
 	KindHeartbeat Kind = "subagents-heartbeat"
 	// KindJob reports a background bash job's exit.
 	KindJob Kind = "jobs"
+	// KindMemory reports a watched memory change.
+	KindMemory Kind = "memory"
+
 	// KindSchedule is a schedule fire the operator configured.
 	KindSchedule Kind = "schedule"
 	// KindExecutor reports an executor-side condition (workspace loss, a
@@ -219,6 +222,8 @@ func Label(k Kind) string {
 		return "heartbeat"
 	case KindJob:
 		return "job"
+	case KindMemory:
+		return "memory"
 	case KindSchedule:
 		return "schedule"
 	case KindExecutor:

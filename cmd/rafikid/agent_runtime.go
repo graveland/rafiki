@@ -770,6 +770,7 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	if rb := newRecallBinding(c, users.Identity{UserID: ownerUserID}, childID); rb != nil {
 		ro.Recall = rb
 	}
+	ro.Watches = c.memoryWatchesFor(ownerUserID, childID)
 	// A child on a daemon with an executor pool gets a boundExecutor, ALWAYS
 	// non-nil — selector or not. The selector (possibly empty) narrows where
 	// the child may bind, never WHETHER it binds: an empty selector is the

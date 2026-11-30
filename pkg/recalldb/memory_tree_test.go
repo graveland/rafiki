@@ -531,9 +531,9 @@ func TestMemoryDeleteByIDOwnerScoped(t *testing.T) {
 	m := recall.Memory{Path: "p", Name: "n"}
 	own := writeTestMemory(t, st, owner, m, recall.PutOpts{})
 	foreign := writeTestMemory(t, st, other, m, recall.PutOpts{})
-	n, err := st.DeleteMemoriesByID(t.Context(), owner, []string{foreign.ID, "malformed", strings.ReplaceAll(own.ID, "-", ""), own.ID, uuid.NewString()})
+	keys, err := st.DeleteMemoriesByID(t.Context(), owner, []string{foreign.ID, "malformed", strings.ReplaceAll(own.ID, "-", ""), own.ID, uuid.NewString()})
 	c.NoError(err, "delete by ID")
-	c.Eq(1, n, "only own live row")
+	c.EqDiff([]recall.MemoryKey{{Path: "p", Name: "n"}}, keys, "only own live row")
 	c.Eq(foreign.ID, readTestMemory(t, st, other, "p", "n").ID, "other owner still live")
 	_, err = st.MemoryByID(t.Context(), owner, own.ID)
 	c.True(errors.Is(err, recall.ErrNotFound), "own row gone: %v", err)

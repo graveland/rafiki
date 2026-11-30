@@ -115,6 +115,8 @@ const (
 	ControlGetMemoryProcedure = "/rafiki.v1.Control/GetMemory"
 	// ControlMemoryTreeProcedure is the fully-qualified name of the Control's MemoryTree RPC.
 	ControlMemoryTreeProcedure = "/rafiki.v1.Control/MemoryTree"
+	// ControlWatchTreeProcedure is the fully-qualified name of the Control's WatchTree RPC.
+	ControlWatchTreeProcedure = "/rafiki.v1.Control/WatchTree"
 	// ControlPutMemoryProcedure is the fully-qualified name of the Control's PutMemory RPC.
 	ControlPutMemoryProcedure = "/rafiki.v1.Control/PutMemory"
 	// ControlDeleteMemoryProcedure is the fully-qualified name of the Control's DeleteMemory RPC.
@@ -328,6 +330,8 @@ type ControlClient interface {
 	RecallContext(context.Context, *connect.Request[v1.RecallContextRequest]) (*connect.Response[v1.RecallContextResponse], error)
 	GetMemory(context.Context, *connect.Request[v1.GetMemoryRequest]) (*connect.Response[v1.GetMemoryResponse], error)
 	MemoryTree(context.Context, *connect.Request[v1.MemoryTreeRequest]) (*connect.Response[v1.MemoryTreeResponse], error)
+	// WatchTree streams live changes in the caller's owner tree.
+	WatchTree(context.Context, *connect.Request[v1.WatchTreeRequest]) (*connect.ServerStreamForClient[v1.TreeChange], error)
 	PutMemory(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
 	DeleteMemory(context.Context, *connect.Request[v1.DeleteMemoryRequest]) (*connect.Response[v1.DeleteMemoryResponse], error)
 	EditMemory(context.Context, *connect.Request[v1.EditMemoryRequest]) (*connect.Response[v1.EditMemoryResponse], error)
@@ -672,6 +676,12 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			httpClient,
 			baseURL+ControlMemoryTreeProcedure,
 			connect.WithSchema(controlMethods.ByName("MemoryTree")),
+			connect.WithClientOptions(opts...),
+		),
+		watchTree: connect.NewClient[v1.WatchTreeRequest, v1.TreeChange](
+			httpClient,
+			baseURL+ControlWatchTreeProcedure,
+			connect.WithSchema(controlMethods.ByName("WatchTree")),
 			connect.WithClientOptions(opts...),
 		),
 		putMemory: connect.NewClient[v1.PutMemoryRequest, v1.PutMemoryResponse](
@@ -1160,6 +1170,7 @@ type controlClient struct {
 	recallContext            *connect.Client[v1.RecallContextRequest, v1.RecallContextResponse]
 	getMemory                *connect.Client[v1.GetMemoryRequest, v1.GetMemoryResponse]
 	memoryTree               *connect.Client[v1.MemoryTreeRequest, v1.MemoryTreeResponse]
+	watchTree                *connect.Client[v1.WatchTreeRequest, v1.TreeChange]
 	putMemory                *connect.Client[v1.PutMemoryRequest, v1.PutMemoryResponse]
 	deleteMemory             *connect.Client[v1.DeleteMemoryRequest, v1.DeleteMemoryResponse]
 	editMemory               *connect.Client[v1.EditMemoryRequest, v1.EditMemoryResponse]
@@ -1419,6 +1430,11 @@ func (c *controlClient) GetMemory(ctx context.Context, req *connect.Request[v1.G
 // MemoryTree calls rafiki.v1.Control.MemoryTree.
 func (c *controlClient) MemoryTree(ctx context.Context, req *connect.Request[v1.MemoryTreeRequest]) (*connect.Response[v1.MemoryTreeResponse], error) {
 	return c.memoryTree.CallUnary(ctx, req)
+}
+
+// WatchTree calls rafiki.v1.Control.WatchTree.
+func (c *controlClient) WatchTree(ctx context.Context, req *connect.Request[v1.WatchTreeRequest]) (*connect.ServerStreamForClient[v1.TreeChange], error) {
+	return c.watchTree.CallServerStream(ctx, req)
 }
 
 // PutMemory calls rafiki.v1.Control.PutMemory.
@@ -1833,6 +1849,8 @@ type ControlHandler interface {
 	RecallContext(context.Context, *connect.Request[v1.RecallContextRequest]) (*connect.Response[v1.RecallContextResponse], error)
 	GetMemory(context.Context, *connect.Request[v1.GetMemoryRequest]) (*connect.Response[v1.GetMemoryResponse], error)
 	MemoryTree(context.Context, *connect.Request[v1.MemoryTreeRequest]) (*connect.Response[v1.MemoryTreeResponse], error)
+	// WatchTree streams live changes in the caller's owner tree.
+	WatchTree(context.Context, *connect.Request[v1.WatchTreeRequest], *connect.ServerStream[v1.TreeChange]) error
 	PutMemory(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
 	DeleteMemory(context.Context, *connect.Request[v1.DeleteMemoryRequest]) (*connect.Response[v1.DeleteMemoryResponse], error)
 	EditMemory(context.Context, *connect.Request[v1.EditMemoryRequest]) (*connect.Response[v1.EditMemoryResponse], error)
@@ -2173,6 +2191,12 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		ControlMemoryTreeProcedure,
 		svc.MemoryTree,
 		connect.WithSchema(controlMethods.ByName("MemoryTree")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlWatchTreeHandler := connect.NewServerStreamHandler(
+		ControlWatchTreeProcedure,
+		svc.WatchTree,
+		connect.WithSchema(controlMethods.ByName("WatchTree")),
 		connect.WithHandlerOptions(opts...),
 	)
 	controlPutMemoryHandler := connect.NewUnaryHandler(
@@ -2695,6 +2719,8 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlGetMemoryHandler.ServeHTTP(w, r)
 		case ControlMemoryTreeProcedure:
 			controlMemoryTreeHandler.ServeHTTP(w, r)
+		case ControlWatchTreeProcedure:
+			controlWatchTreeHandler.ServeHTTP(w, r)
 		case ControlPutMemoryProcedure:
 			controlPutMemoryHandler.ServeHTTP(w, r)
 		case ControlDeleteMemoryProcedure:
@@ -2998,6 +3024,10 @@ func (UnimplementedControlHandler) GetMemory(context.Context, *connect.Request[v
 
 func (UnimplementedControlHandler) MemoryTree(context.Context, *connect.Request[v1.MemoryTreeRequest]) (*connect.Response[v1.MemoryTreeResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.MemoryTree is not implemented"))
+}
+
+func (UnimplementedControlHandler) WatchTree(context.Context, *connect.Request[v1.WatchTreeRequest], *connect.ServerStream[v1.TreeChange]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.WatchTree is not implemented"))
 }
 
 func (UnimplementedControlHandler) PutMemory(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error) {

@@ -50,6 +50,7 @@ var daemonOnlyPackages = []string{
 	"go.graveland.dev/rafiki/pkg/childstoredb",
 	"go.graveland.dev/rafiki/pkg/usersdb",
 	"go.graveland.dev/rafiki/pkg/recalldb",
+	"go.graveland.dev/rafiki/pkg/memwatchdb",
 	"go.graveland.dev/rafiki/pkg/store",
 	"go.graveland.dev/rafiki/pkg/execpool",
 	"go.graveland.dev/rafiki/pkg/server",

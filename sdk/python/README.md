@@ -156,6 +156,14 @@ text = c.recall_context(hits[0].id)       # expand a "m:"/"s:"/"w:" hit id
 mem  = c.memory_get("infra", "notes")     # not_found raises ConnectError
 rows = c.memory_tree("infra", depth=2, omit_body=True)  # previews, 0 = unlimited depth
 paths = c.memory_paths("infra", depth=2)  # live counts by path
+
+# Watch live changes in the caller's owner tree. Omit the prefix to watch all paths.
+from contextlib import closing
+
+with closing(c.watch_tree("infra")) as changes:
+    for change in changes:
+        print(change.op, change.path, change.name)
+        break  # closing the generator cancels the stream
 row = c.memory_put("infra", "notes", "body", meta={"tag": "x"}, expect_version=0, valid_until=dt)
 row = c.memory_edit("infra", "notes", "body", "new text")  # exact, unique match
 row = c.memory_append("infra", "notes", "a second line")

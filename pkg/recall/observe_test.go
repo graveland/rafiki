@@ -1,0 +1,98 @@
+package recall
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/multigres/testkit/assert"
+)
+
+type observingFixture struct {
+	Store
+	out  Memory
+	err  error
+	tree DeleteTreeResult
+}
+
+func (f *observingFixture) PutMemory(context.Context, string, Memory, PutOpts) (Memory, error) {
+	return f.out, f.err
+}
+func (f *observingFixture) EditMemory(context.Context, string, string, string, string, string, Writer) (Memory, error) {
+	return f.out, f.err
+}
+func (f *observingFixture) AppendMemory(context.Context, string, string, string, string, Writer) (Memory, error) {
+	return f.out, f.err
+}
+func (f *observingFixture) VerifyMemory(context.Context, string, string, string) (Memory, error) {
+	return f.out, f.err
+}
+func (f *observingFixture) MoveMemory(context.Context, string, string, string, string, string, Writer) (Memory, error) {
+	return f.out, f.err
+}
+func (f *observingFixture) CopyMemory(context.Context, string, string, string, string, string, Writer) (Memory, error) {
+	return f.out, f.err
+}
+func (f *observingFixture) DeleteMemory(context.Context, string, string, string) error { return f.err }
+func (f *observingFixture) DeleteMemoryTree(context.Context, string, string, *int32) (DeleteTreeResult, error) {
+	return f.tree, f.err
+}
+func (f *observingFixture) DeleteMemoriesByID(context.Context, string, []string) ([]MemoryKey, error) {
+	return []MemoryKey{{Path: "p", Name: "n"}}, f.err
+}
+
+func TestObservingReportsEveryContentWrite(t *testing.T) {
+	ck := assert.NewAborting(t)
+	preview := strings.Repeat("λ", 120)
+	f := &observingFixture{out: Memory{Path: "p", Name: "n", Body: preview + "overflow\nsecond line"}, tree: DeleteTreeResult{Deleted: 1}}
+	var got []Change
+	st := Observing(f, func(ch Change) { got = append(got, ch) })
+	ctx := WithWriterChild(t.Context(), "c_writer")
+	writer := Writer{ChildID: "c_writer"}
+	_, err := st.PutMemory(ctx, "owner", f.out, PutOpts{Writer: writer})
+	ck.NoError(err)
+	_, err = st.EditMemory(ctx, "owner", "p", "n", "old", "new", writer)
+	ck.NoError(err)
+	_, err = st.AppendMemory(ctx, "owner", "p", "n", "text", writer)
+	ck.NoError(err)
+	_, err = st.MoveMemory(ctx, "owner", "source", "old", "p", "n", writer)
+	ck.NoError(err)
+	_, err = st.CopyMemory(ctx, "owner", "source", "old", "p", "n", writer)
+	ck.NoError(err)
+	ck.NoError(st.DeleteMemory(ctx, "owner", "p", "n"))
+	_, err = st.DeleteMemoryTree(ctx, "owner", "p", new(int32(1)))
+	ck.NoError(err)
+	_, err = st.DeleteMemoriesByID(ctx, "owner", []string{"id"})
+	ck.NoError(err)
+	want := []struct{ op, path, name, line string }{
+		{"put", "p", "n", preview}, {"edit", "p", "n", preview}, {"append", "p", "n", preview},
+		{"delete", "source", "old", ""}, {"move", "p", "n", preview}, {"copy", "p", "n", preview},
+		{"delete", "p", "n", ""}, {"delete_tree", "p", "", ""}, {"delete", "p", "n", ""},
+	}
+	ck.Len(got, len(want))
+	for i, w := range want {
+		ch := got[i]
+		ck.False(ch.At.IsZero())
+		ck.Eq(Change{Kind: "memory", OwnerUserID: "owner", Path: w.path, Name: w.name, Op: w.op, WriterChildID: "c_writer", FirstLine: w.line, At: ch.At}, ch)
+	}
+}
+
+func TestObservingSkipsVerifyAndFailures(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := &observingFixture{out: Memory{Unchanged: true}}
+	n := 0
+	st := Observing(f, func(Change) { n++ })
+	ctx := t.Context()
+	_, err := st.VerifyMemory(ctx, "owner", "p", "n")
+	ck.NoError(err)
+	_, err = st.PutMemory(ctx, "owner", Memory{}, PutOpts{})
+	ck.NoError(err)
+	_, err = st.DeleteMemoryTree(ctx, "owner", "p", new(int32(0)))
+	ck.NoError(err)
+	f.err = errors.New("failed")
+	_, err = st.MoveMemory(ctx, "owner", "p", "n", "q", "n", Writer{})
+	ck.ErrorIs(err, f.err)
+	ck.ErrorIs(st.DeleteMemory(ctx, "owner", "p", "n"), f.err)
+	ck.Eq(0, n)
+}

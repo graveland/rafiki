@@ -1,0 +1,123 @@
+package recall
+
+import (
+	"context"
+	"strings"
+	"time"
+)
+
+// Change reports one committed change to an owner's tree.
+type Change struct {
+	Kind          string
+	OwnerUserID   string
+	Path          string
+	Name          string
+	Op            string
+	WriterChildID string
+	FirstLine     string
+	At            time.Time
+}
+
+type writerChildKey struct{}
+
+// WithWriterChild attaches the writer to deletes, which have no Writer argument.
+func WithWriterChild(ctx context.Context, childID string) context.Context {
+	return context.WithValue(ctx, writerChildKey{}, childID)
+}
+
+func writerChildFrom(ctx context.Context) string {
+	id, _ := ctx.Value(writerChildKey{}).(string)
+	return id
+}
+
+type observingStore struct {
+	Store
+	fn func(Change)
+}
+
+// Observing calls fn after successful content changes, never inside the store's
+// transaction. Reads and verification do not notify. A move emits two changes.
+func Observing(st Store, fn func(Change)) Store {
+	return &observingStore{Store: st, fn: fn}
+}
+
+func firstLine(body string) string {
+	line, _, _ := strings.Cut(body, "\n")
+	line = strings.TrimSuffix(line, "\r")
+	n := 0
+	for i := range line {
+		if n == 120 {
+			return line[:i]
+		}
+		n++
+	}
+	return line
+}
+
+func (s *observingStore) report(owner, path, name, op, child, body string, at time.Time) {
+	s.fn(Change{Kind: "memory", OwnerUserID: owner, Path: path, Name: name, Op: op, WriterChildID: child, FirstLine: firstLine(body), At: at})
+}
+
+func (s *observingStore) write(owner, op string, w Writer, m Memory, err error) (Memory, error) {
+	if err == nil && !m.Unchanged {
+		s.report(owner, m.Path, m.Name, op, w.ChildID, m.Body, time.Now())
+	}
+	return m, err
+}
+
+func (s *observingStore) PutMemory(ctx context.Context, owner string, m Memory, o PutOpts) (Memory, error) {
+	out, err := s.Store.PutMemory(ctx, owner, m, o)
+	return s.write(owner, "put", o.Writer, out, err)
+}
+
+func (s *observingStore) EditMemory(ctx context.Context, owner, path, name, oldString, newString string, w Writer) (Memory, error) {
+	m, err := s.Store.EditMemory(ctx, owner, path, name, oldString, newString, w)
+	return s.write(owner, "edit", w, m, err)
+}
+
+func (s *observingStore) AppendMemory(ctx context.Context, owner, path, name, text string, w Writer) (Memory, error) {
+	m, err := s.Store.AppendMemory(ctx, owner, path, name, text, w)
+	return s.write(owner, "append", w, m, err)
+}
+
+func (s *observingStore) MoveMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w Writer) (Memory, error) {
+	m, err := s.Store.MoveMemory(ctx, owner, fromPath, fromName, toPath, toName, w)
+	if err == nil {
+		at := time.Now()
+		s.report(owner, fromPath, fromName, "delete", w.ChildID, "", at)
+		s.report(owner, m.Path, m.Name, "move", w.ChildID, m.Body, at)
+	}
+	return m, err
+}
+
+func (s *observingStore) CopyMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w Writer) (Memory, error) {
+	m, err := s.Store.CopyMemory(ctx, owner, fromPath, fromName, toPath, toName, w)
+	return s.write(owner, "copy", w, m, err)
+}
+
+func (s *observingStore) DeleteMemory(ctx context.Context, owner, path, name string) error {
+	err := s.Store.DeleteMemory(ctx, owner, path, name)
+	if err == nil {
+		s.report(owner, path, name, "delete", writerChildFrom(ctx), "", time.Now())
+	}
+	return err
+}
+
+func (s *observingStore) DeleteMemoryTree(ctx context.Context, owner, path string, expectCount *int32) (DeleteTreeResult, error) {
+	result, err := s.Store.DeleteMemoryTree(ctx, owner, path, expectCount)
+	if err == nil && result.Deleted > 0 {
+		s.report(owner, path, "", "delete_tree", writerChildFrom(ctx), "", time.Now())
+	}
+	return result, err
+}
+
+func (s *observingStore) DeleteMemoriesByID(ctx context.Context, owner string, ids []string) ([]MemoryKey, error) {
+	keys, err := s.Store.DeleteMemoriesByID(ctx, owner, ids)
+	if err == nil {
+		at := time.Now()
+		for _, key := range keys {
+			s.report(owner, key.Path, key.Name, "delete", writerChildFrom(ctx), "", at)
+		}
+	}
+	return keys, err
+}

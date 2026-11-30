@@ -17,6 +17,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/insights"
 	"go.graveland.dev/rafiki/pkg/llm"
+	"go.graveland.dev/rafiki/pkg/memwatchdb"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/recall"
@@ -447,11 +448,11 @@ func (b *recallBinding) MemoryCopy(ctx context.Context, fromPath, fromName, toPa
 }
 
 func (b *recallBinding) MemoryDelete(ctx context.Context, path, name string) error {
-	return b.st.DeleteMemory(ctx, b.owner, path, name)
+	return b.st.DeleteMemory(recall.WithWriterChild(ctx, b.childID), b.owner, path, name)
 }
 
 func (b *recallBinding) MemoryDeleteTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error) {
-	return b.st.DeleteMemoryTree(ctx, b.owner, path, expectCount)
+	return b.st.DeleteMemoryTree(recall.WithWriterChild(ctx, b.childID), b.owner, path, expectCount)
 }
 
 // recallRuntime is the daemon's wired recall subsystem. Nil on a DB-less
@@ -547,6 +548,8 @@ func startRecall(ctx context.Context, c *Controller, pool *pgxpool.Pool, prov *p
 	}
 	// The store is assigned in EVERY case: memories are plain SQL and keep
 	// working on a database that can search nothing.
+	c.startMemoryWatches(ctx, memwatchdb.New(pool))
+	rt.st = recall.Observing(rt.st, c.publishTreeChange)
 	c.recall = rt
 	if rt.searchOff {
 		logger.Info("recall search disabled: the pg_textsearch extension is not installed; memory tools still work")

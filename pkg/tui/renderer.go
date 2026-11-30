@@ -809,6 +809,8 @@ func decorationFor(kind string) injectedDecoration {
 		return injectedDecoration{"⚑", "subagent", styleInjectedKind}
 	case inject.KindHeartbeat:
 		return injectedDecoration{"♥", "heartbeat", styleInjectedKind}
+	case inject.KindMemory:
+		return injectedDecoration{"▤", "memory", styleInjectedKind}
 	case inject.KindSchedule:
 		return injectedDecoration{"◷", "schedule", styleInjectedKind}
 	case inject.KindExecutor:

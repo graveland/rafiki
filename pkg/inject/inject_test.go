@@ -26,7 +26,7 @@ func TestClassifyRoundTripsEveryKind(t *testing.T) {
 	c := assert.NewAborting(t)
 	for _, k := range []inject.Kind{
 		inject.KindSubagent, inject.KindHeartbeat, inject.KindJob,
-		inject.KindSchedule, inject.KindExecutor, inject.KindScript,
+		inject.KindMemory, inject.KindSchedule, inject.KindExecutor, inject.KindScript,
 		inject.KindNotification, inject.KindDaemonRestart,
 		inject.KindRateLimit, inject.KindBudget, inject.KindContext,
 	} {

@@ -604,3 +604,8 @@ requires `expect_count: Some(n)` with a nonnegative count from a prior listing
 (`Some(0)` is explicit; `None` is refused). On mismatch the response has
 `actual_count: Some(live_count)` and deletes nothing. On success `actual_count`
 is `None` and `deleted` reports the number tombstoned.
+
+The generated Control types include `WatchTreeRequest` and `TreeChange` for
+the live owner-scoped `WatchTree` stream. Pass a path prefix or omit it to
+watch the entire tree. Refresh the tree after reconnecting; changes are not
+replayed.
