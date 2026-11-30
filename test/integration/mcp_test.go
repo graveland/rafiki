@@ -40,7 +40,7 @@ import (
 // agent-control blueprints (cmd/rafikid/mcp_face.go's mcpBlueprints), no more
 // and no fewer. ListTools must agree with this list exactly. The daemon under
 // test is DB-backed, so recall is wired (startRecall runs unconditionally on
-// a pool) and the six recall/memory tools materialize — with no
+// a pool) and the shared recall/memory tools materialize. With no
 // [embeddings]/[summaries] config they answer BM25-only, which still makes
 // them real tools. The same DB is why the five sandbox tools materialize: the
 // sandbox verbs need only the sandbox table (cmd/rafikid's sandboxStore), and
@@ -94,19 +94,13 @@ var mcpToolNames = []string{
 
 // mcpChildToolNames is what a per-child credential's session lists: exactly
 // mcpToolNames PLUS the child-only verbs. The child surface equals the
-// operator surface for recall and memory because a child's recall
-// identity is its OWNER's non-admin identity on every face: the
-// recall/memory tools bind to the owner's own rows (see newRecallBinding /
-// recallOwner), never to a per-child namespace. The extra verbs are the
-// child's alone: agent_report and agent_result report to the child's own
-// parent, and the four schedule tools (CronCreate/CronDelete/CronList/
-// ScheduleWakeup) are bound to THIS child by mcp_face, which sets
-// ToolOpts.Schedules only when isChild — an operator session has no parent to
-// report to and no position in the tree to schedule from. Listed in
-// mcpBlueprints registration order (after AgentResult, before SandboxCreate).
+// operator surface for recall and memory reads and writes, which bind to the
+// owner's rows. Reporting goes to the child's parent, and schedules and memory
+// watches bind to the child itself. A user session has no child for those tools.
 var mcpChildToolNames = append(slices.Clone(mcpToolNames),
 	"agent_report", "agent_result",
-	"CronCreate", "CronDelete", "CronList", "ScheduleWakeup")
+	"CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
+	"memory_watch", "memory_unwatch", "memory_watches")
 
 // ─── harness: daemon with a known proxy port ─────────────────────────────────
 
@@ -247,6 +241,19 @@ func TestMCPSurfaceEndToEnd(t *testing.T) {
 	want := slices.Clone(mcpToolNames)
 	slices.Sort(want)
 	ck.EqDiff(want, got, "ListTools")
+
+	// An operator session cannot invoke child-only watch tools by name either.
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	for _, name := range []string{"memory_watch", "memory_unwatch", "memory_watches"} {
+		args := map[string]any{}
+		if name != "memory_watches" {
+			args["prefix"] = "projects"
+		}
+		_, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		ck.True(err != nil, "user token unexpectedly reached %s", name)
+		ck.StrContains(err.Error(), fmt.Sprintf("unknown tool %q", name))
+	}
 
 	// 4. agent_spawn with an explicit absolute cwd. The model is the rest of
 	// this suite's throwaway string: the daemon requires a resolvable provider
