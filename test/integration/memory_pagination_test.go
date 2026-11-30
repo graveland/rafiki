@@ -389,11 +389,41 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.Eq(int32(2), legacy.GetPaths()[0].GetMemories())
 	ck.Eq("", legacy.GetNextPageToken())
 	ck.Empty(legacy.GetMemories())
-	mismatch, err := client.DeleteMemoryTree(ctx, authorize(owner, connect.NewRequest(&pb.DeleteMemoryTreeRequest{
-		Path: "p", ExpectCount: new(int32(len(first.GetPaths()))),
-	})))
-	ck.NoError(err)
-	ck.NotNil(mismatch.Msg.ActualCount)
-	ck.Eq(int64(5), mismatch.Msg.GetActualCount())
-	ck.Eq(int32(0), mismatch.Msg.GetDeleted())
+	remove := func(path string, confirmed int32) *pb.DeleteMemoryTreeResponse {
+		res, err := client.DeleteMemoryTree(ctx, authorize(owner, connect.NewRequest(&pb.DeleteMemoryTreeRequest{
+			Path: path, ExpectCount: &confirmed,
+		})))
+		ck.NoError(err)
+		return res.Msg
+	}
+	get := func(token, path, name string) error {
+		_, err := client.GetMemory(ctx, authorize(token, connect.NewRequest(&pb.GetMemoryRequest{Path: path, Name: name})))
+		return err
+	}
+
+	// The selected child row gives a valid count even with no direct memories.
+	deepOnly := second.GetPaths()[0]
+	ck.Eq(int32(1), deepOnly.GetMemories())
+	deleted := remove(deepOnly.GetPath(), deepOnly.GetMemories())
+	ck.Nil(deleted.ActualCount)
+	ck.Eq(deepOnly.GetMemories(), deleted.GetDeleted())
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(get(owner, "p.b.only", "third")))
+
+	// The live count changed after the listing. A mismatch removes nothing.
+	put(owner, "p.a.deep.new", "added after browsing")
+	mismatch := remove(branch.GetPath(), branch.GetMemories())
+	ck.NotNil(mismatch.ActualCount)
+	ck.Eq(int64(3), mismatch.GetActualCount())
+	ck.Eq(int32(0), mismatch.GetDeleted())
+	ck.NoError(get(owner, "p.a.deep", "first"))
+	ck.NoError(get(owner, "p.a.deep.deeper", "second"))
+	ck.NoError(get(owner, "p.a.deep.new", "added after browsing"))
+
+	// Only a new, explicitly confirmed request uses the returned count.
+	deleted = remove(branch.GetPath(), int32(mismatch.GetActualCount()))
+	ck.Nil(deleted.ActualCount)
+	ck.Eq(int32(3), deleted.GetDeleted())
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(get(owner, "p.a.deep.new", "added after browsing")))
+	ck.NoError(get(foreign, "p.a.foreign", "private"))
+	ck.NoError(get(owner, "p", "a"))
 }

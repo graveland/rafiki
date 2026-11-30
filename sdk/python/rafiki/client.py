@@ -1025,7 +1025,7 @@ class Client:
     def memory_delete_tree(self, path: str, *, expect_count: int) -> _gen.control_pb.DeleteMemoryTreeResponse:
         """Tombstone a subtree after confirming its live count (including zero).
 
-        Use ``memory_paths`` for the live subtree count. If ``actual_count`` is not ``None``, the count
+        Use the target child row's aggregate from ``memory_paths_page(children=True)``. If ``actual_count`` is not ``None``, the count
         mismatched and nothing was deleted. Otherwise ``deleted`` is the count
         removed (including zero for an empty subtree).
         """

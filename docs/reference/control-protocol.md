@@ -1013,11 +1013,9 @@ or moves to a key at or before the cursor are not revisited. A tombstoned
 cursor row still anchors the next page. Refresh from the beginning to see a
 changed tree.
 
-For a subtree deletion confirmation, sum the unfiltered live counts from
-legacy `MemoryPaths` with no depth limit. `MemoryTree` page lengths and
-filtered totals are not a safe `DeleteMemoryTree.expect_count`. The agent
-`memory_tree` outline takes its omitted count from the same SQL snapshot as
-its previews, not from a Control page.
+`MemoryTree` page lengths and filtered totals are not subtree counts. The
+agent `memory_tree` outline takes its omitted count from the same SQL snapshot
+as its previews, not from a Control page.
 
 ### Memory path pages
 
@@ -1058,9 +1056,15 @@ issuing daemon process. On token refusal after restart or failover, refresh
 the node from the beginning. No snapshot is kept between requests.
 
 The path index is not filtered by staleness. Use paged `MemoryTree` for a
-filtered listing of the entire selected subtree. For destructive preflight,
-use the legacy, unfiltered, unpaged `MemoryPaths` counts, not child counts,
-or preview row counts.
+filtered listing of the entire selected subtree. For confirmation of a subtree
+deletion, show the selected children-mode `MemoryPath.memories` and, once the
+user confirms, send it as `DeleteMemoryTree.expect_count` with that row's
+`path`. The aggregate covers the whole child subtree, even if it has no
+memories directly at that path. No extra listing is needed. Loaded path or
+preview row counts are not substitutes. The empty owner root is not a deletion
+target. If the response contains `actual_count`, nothing was deleted. Show the
+new count and require fresh explicit confirmation before retrying; do not retry
+automatically. A same-count change is not detected.
 
 `TreeChange` carries `kind` (`memory`), `path`, `name`, `op`,
 `writer_child_id` (empty for a user), `first_line` (at most 120 runes, empty

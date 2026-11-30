@@ -609,7 +609,8 @@ missing or replaced source with `failed_precondition`.
 and `include_memories` set, it returns up to 200 child paths and direct
 memory previews combined, paths first. Repeat the query with `page_token`
 from `next_page_token` to fetch one more page. An empty token ends the walk.
-Keep the unpaged, unfiltered path listing for deletion counts.
+For subtree deletion, the target child row's `memories` is the expected count,
+not the number of loaded rows. A mismatch requires fresh user confirmation.
 
 The generated Control client includes the memory edit, append, verify, path
 listing, move, copy, and bulk or subtree tombstone RPCs. Its request and

@@ -71,13 +71,14 @@ one page, not an automatic walk. Re-run the same query with the displayed
 `--page-token` to load the next page. In paged mode, `-j` and `-J` return the
 whole page with its continuation token when there is a next page.
 
-Before removing a subtree, use only the unfiltered, unpaged live count from
-`memory paths` with no depth limit (agent tool: `memory_paths`). Count all live entries at and below
-the requested path. `--expect-count` (tool: `expect_count`) is mandatory,
+To remove a subtree, use the selected row's aggregate from `memory paths
+--children` on its parent. It includes every live entry at and below the
+selected path, even if entries exist only deeper down. The browser uses the
+same aggregate without an extra listing. `--expect-count` (tool: `expect_count`) is mandatory,
 including when the expected count is zero. The daemon locks and counts the live
 rows, then tombstones exactly those rows in one transaction. Concurrent inserts
 not counted by the selection survive. A mismatch reports the actual count and
-removes nothing. Re-list and confirm before retrying. Tombstones are retained; there is no
+removes nothing. Confirm the new count explicitly before retrying. Tombstones are retained; there is no
 undelete tool. Count confirmation is not a snapshot token: a same-count change
 committed before deletion cannot be detected.
 

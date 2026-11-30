@@ -318,8 +318,8 @@ live, not a snapshot. A move with `expect_source_id` fails with
 Use `memory_paths_page(prefix, children=True, include_memories=True)` for
 one node expansion. Append `page.paths` first, then direct previews in
 `page.memories`, up to 200 combined. Pass `page.next_page_token` only to
-request the next page; an empty token ends the walk. Keep `memory_paths`
-without paging for deletion counts.
+request the next page; an empty token ends the walk. For subtree deletion, use the target child row's `memories` as the expected
+count, not the number of loaded rows. A mismatch requires fresh user confirmation.
 
 ## Time and the protocol epoch
 
