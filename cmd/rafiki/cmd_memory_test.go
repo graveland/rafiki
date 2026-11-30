@@ -98,7 +98,6 @@ func TestMemoryCLIFlags(t *testing.T) {
 	var pathPage pb.MemoryPathsResponse
 	ck.NoError(protojson.Unmarshal([]byte(out), &pathPage))
 	ck.Eq("next", pathPage.GetNextPageToken())
-	ck.Eq(int64(42), pathPage.GetRemainingCount())
 	_, err = run("edit", "child.legacy", "note", "--old", "delete this", "--new=", "-j")
 	ck.NoError(err)
 	edit := (<-stub.requests).(*pb.EditMemoryRequest)
@@ -223,7 +222,6 @@ func (s *memoryCLIStub) MemoryPaths(_ context.Context, req *connect.Request[pb.M
 	page := &pb.MemoryPathsResponse{}
 	if req.Msg.GetChildren() && req.Msg.GetPageToken() == "visible" {
 		page.NextPageToken = "next"
-		page.RemainingCount = 42
 	}
 	return connect.NewResponse(page), nil
 }

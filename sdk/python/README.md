@@ -317,10 +317,9 @@ live, not a snapshot. A move with `expect_source_id` fails with
 
 Use `memory_paths_page(prefix, children=True, include_memories=True)` for
 one node expansion. Append `page.paths` first, then direct previews in
-`page.memories`, up to 200 combined. Use `page.remaining_count` for the number
-of additional rows and pass `page.next_page_token` only for a requested next
-page. Both `memory_paths_page` and `memory_tree_page` report counts from their
-own page snapshot. Keep `memory_paths` without paging for deletion counts.
+`page.memories`, up to 200 combined. Pass `page.next_page_token` only to
+request the next page; an empty token ends the walk. Keep `memory_paths`
+without paging for deletion counts.
 
 ## Time and the protocol epoch
 

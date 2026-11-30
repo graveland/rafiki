@@ -69,7 +69,7 @@ that have memories only deeper down. Each row counts all live memories below
 that child. `--children`, a positive `--page-size`, or `--page-token` requests
 one page, not an automatic walk. Re-run the same query with the displayed
 `--page-token` to load the next page. In paged mode, `-j` and `-J` return the
-whole page with its continuation and remaining count.
+whole page with its continuation token when there is a next page.
 
 Before removing a subtree, use only the unfiltered, unpaged live count from
 `memory paths` with no depth limit (agent tool: `memory_paths`). Count all live entries at and below

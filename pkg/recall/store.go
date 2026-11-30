@@ -121,9 +121,8 @@ type TreeOpts struct {
 const TreePageLimit = 200
 
 type TreePage struct {
-	Rows           []Memory
-	NextPageToken  string
-	RemainingCount int64
+	Rows          []Memory
+	NextPageToken string
 }
 
 // PathsOpts controls a path index page. The zero value keeps the legacy listing.
@@ -140,10 +139,9 @@ func (o PathsOpts) Paged() bool {
 }
 
 type PathsPage struct {
-	Paths          []PathCount
-	Memories       []Memory
-	NextPageToken  string
-	RemainingCount int64
+	Paths         []PathCount
+	Memories      []Memory
+	NextPageToken string
 }
 
 // PathCount is one distinct path under a prefix.

@@ -20,7 +20,11 @@ import (
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
-const treePageTimeout = 5 * time.Second
+const (
+	treePageTimeout             = 5 * time.Second
+	memoryPreviewColumnsBounded = memoryColumnsBeforeBody + `left(split_part(body, chr(10), 1), 120),
+		CASE WHEN octet_length(meta::text) <= 8192 THEN meta END` + memoryColumnsAfterMeta
+)
 
 func withTreePageSnapshot(ctx context.Context, pool *pgxpool.Pool, read func(pgx.Tx) error) error {
 	return pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
@@ -69,29 +73,28 @@ func (s *Store) MemoryPathsPage(ctx context.Context, owner, prefix string, o rec
 	var page recall.PathsPage
 	err = withTreePageSnapshot(ctx, s.pool, func(tx pgx.Tx) error {
 		var last pathsCursor
+		var more bool
 		budget := treePageBytes - 512
 		if !cursor.direct {
-			last, err = readPathGroups(ctx, tx, owner, prefix, o.Children, b, cursor.id, limit, &budget, &page)
+			var err error
+			last, more, err = readPathGroups(ctx, tx, owner, prefix, o.Children, b, cursor.id, limit, &budget, &page)
 			if err != nil {
 				return err
 			}
 		}
-		if o.IncludeMemories {
-			// Do not enter the memory section while path groups remain. Count
-			// its rows anyway so the label counts both sections accurately.
-			slots := limit - len(page.Paths)
-			if page.RemainingCount > 0 {
-				slots = 0
-			}
-			directLast, err := readDirectPreviews(ctx, tx, owner, prefix, cursor.id, cursor.direct, slots, &budget, &page)
+		// Direct memories follow all paths. If paths fill this page, only
+		// test whether there is a direct row to continue to.
+		if !more && o.IncludeMemories {
+			directLast, directMore, err := readDirectPreviews(ctx, tx, owner, prefix, cursor.id, cursor.direct, limit-len(page.Paths), &budget, &page)
 			if err != nil {
 				return err
 			}
+			more = directMore
 			if directLast != uuid.Nil {
 				last = pathsCursor{direct: true, id: directLast}
 			}
 		}
-		if page.RemainingCount > 0 {
+		if more {
 			page.NextPageToken = encodePathsCursor(last, scope)
 		}
 		return nil
@@ -102,7 +105,7 @@ func (s *Store) MemoryPathsPage(ctx context.Context, owner, prefix string, o rec
 	return page, nil
 }
 
-func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, children bool, b *sqlb, anchor uuid.UUID, limit int, budget *int, page *recall.PathsPage) (pathsCursor, error) {
+func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, children bool, b *sqlb, anchor uuid.UUID, limit int, budget *int, page *recall.PathsPage) (pathsCursor, bool, error) {
 	key := "memory.path"
 	if children {
 		level := `nlevel(` + b.arg(prefix) + `::ltree)`
@@ -122,87 +125,90 @@ func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, childr
 			args = append(args, prefix)
 		}
 		if err := tx.QueryRow(ctx, `SELECT `+keySQL+`::text FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid`, args...).Scan(&orderKey); err != nil {
-			return pathsCursor{}, pathsAnchorError(err)
+			return pathsCursor{}, false, pathsAnchorError(err)
 		}
 		where += ` AND ` + key + ` > ` + b.arg(orderKey) + `::ltree`
 	}
-	// Count after the keyset predicate and before LIMIT. Only bounded index
-	// rows reach Go; no body or metadata participates in grouping.
-	rows, err := tx.Query(ctx, `SELECT (`+key+`)::text, count(*), max(updated_at), min(id::text)::uuid, count(*) OVER ()
-		FROM conversations.memory WHERE `+where+` GROUP BY `+key+` ORDER BY `+key+` LIMIT `+b.arg(limit), b.args...)
+	// Read one extra group to distinguish a full final page from a continuation.
+	// No body or metadata participates in grouping.
+	rows, err := tx.Query(ctx, `SELECT (`+key+`)::text, count(*), max(updated_at), min(id::text)::uuid
+		FROM conversations.memory WHERE `+where+` GROUP BY `+key+` ORDER BY `+key+` LIMIT `+b.arg(limit+1), b.args...)
 	if err != nil {
-		return pathsCursor{}, err
+		return pathsCursor{}, false, err
 	}
 	defer rows.Close()
 	var last pathsCursor
 	for rows.Next() {
+		if len(page.Paths) == limit {
+			rows.Close()
+			return last, true, rows.Err()
+		}
 		var p recall.PathCount
 		var id uuid.UUID
-		var count int64
-		if err := rows.Scan(&p.Path, &p.Memories, &p.UpdatedAt, &id, &count); err != nil {
-			return pathsCursor{}, err
+		if err := rows.Scan(&p.Path, &p.Memories, &p.UpdatedAt, &id); err != nil {
+			return pathsCursor{}, false, err
 		}
-		page.RemainingCount = count - int64(len(page.Paths))
 		size := 128 + 6*len(p.Path)
 		if size > *budget {
 			if len(page.Paths) == 0 {
-				return pathsCursor{}, fmt.Errorf("%w: path row exceeds the page byte budget", recall.ErrTreePage)
+				return pathsCursor{}, false, fmt.Errorf("%w: path row exceeds the page byte budget", recall.ErrTreePage)
 			}
-			break
+			rows.Close()
+			return last, true, rows.Err()
 		}
 		*budget -= size
 		page.Paths = append(page.Paths, p)
-		page.RemainingCount--
 		last.id = id
 	}
-	return last, rows.Err()
+	return last, false, rows.Err()
 }
 
-func readDirectPreviews(ctx context.Context, tx pgx.Tx, owner, prefix string, anchor uuid.UUID, direct bool, slots int, budget *int, page *recall.PathsPage) (uuid.UUID, error) {
+func readDirectPreviews(ctx context.Context, tx pgx.Tx, owner, prefix string, anchor uuid.UUID, direct bool, slots int, budget *int, page *recall.PathsPage) (uuid.UUID, bool, error) {
 	b := memorySubtree(owner, "", 0)
 	b.WriteString(` AND path = ` + b.arg(prefix) + `::ltree`)
 	if direct {
 		var name string
 		if err := tx.QueryRow(ctx, `SELECT name FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid AND path = $3::ltree`, owner, anchor, prefix).Scan(&name); err != nil {
-			return uuid.Nil, pathsAnchorError(err)
+			return uuid.Nil, false, pathsAnchorError(err)
 		}
 		b.WriteString(` AND name > ` + b.arg(name))
 	}
-	var total int64
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE `+b.String(), b.args...).Scan(&total); err != nil {
-		return uuid.Nil, err
-	}
-	page.RemainingCount += total
-	if total == 0 || slots == 0 {
-		return uuid.Nil, nil
+	if slots == 0 {
+		var more bool
+		err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conversations.memory WHERE `+b.String()+`)`, b.args...).Scan(&more)
+		return uuid.Nil, more, err
 	}
 	// Only project bounded metadata; GetMemory returns the full row.
 	columns := memoryPreviewColumnsBounded
-	rows, err := tx.Query(ctx, `SELECT `+columns+` FROM conversations.memory WHERE `+b.String()+` ORDER BY memory.name LIMIT `+b.arg(slots), b.args...)
+	rows, err := tx.Query(ctx, `SELECT `+columns+` FROM conversations.memory WHERE `+b.String()+` ORDER BY memory.name LIMIT `+b.arg(slots+1), b.args...)
 	if err != nil {
-		return uuid.Nil, err
+		return uuid.Nil, false, err
 	}
 	defer rows.Close()
 	var last uuid.UUID
 	for rows.Next() {
+		if len(page.Memories) == slots {
+			rows.Close()
+			return last, true, rows.Err()
+		}
 		m, err := scanMemory(rows)
 		if err != nil {
-			return uuid.Nil, err
+			return uuid.Nil, false, err
 		}
 		m.Truncated = m.Meta == nil
 		size := treeRowBytes(m)
 		if size > *budget {
 			if len(page.Paths)+len(page.Memories) == 0 {
-				return uuid.Nil, fmt.Errorf("%w: memory preview exceeds the page byte budget", recall.ErrTreePage)
+				return uuid.Nil, false, fmt.Errorf("%w: memory preview exceeds the page byte budget", recall.ErrTreePage)
 			}
-			break
+			rows.Close()
+			return last, true, rows.Err()
 		}
 		*budget -= size
 		page.Memories = append(page.Memories, m)
-		page.RemainingCount--
 		last = uuid.MustParse(m.ID) // Selected from a UUID column.
 	}
-	return last, rows.Err()
+	return last, false, rows.Err()
 }
 
 var errPathsCursor = fmt.Errorf("%w: invalid page_token for this query", recall.ErrTreePage)

@@ -11612,12 +11612,11 @@ func (x *MemoryTreeRequest) GetUnreadSince() *timestamppb.Timestamp {
 }
 
 type MemoryTreeResponse struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	Memories       []*MemoryRow           `protobuf:"bytes,1,rep,name=memories,proto3" json:"memories,omitempty"`
-	NextPageToken  string                 `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`   // Empty when no more rows match.
-	RemainingCount int64                  `protobuf:"varint,3,opt,name=remaining_count,json=remainingCount,proto3" json:"remaining_count,omitempty"` // Rows after this page in its snapshot (paged requests only).
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Memories      []*MemoryRow           `protobuf:"bytes,1,rep,name=memories,proto3" json:"memories,omitempty"`
+	NextPageToken string                 `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"` // Empty when no more rows match.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *MemoryTreeResponse) Reset() {
@@ -11662,13 +11661,6 @@ func (x *MemoryTreeResponse) GetNextPageToken() string {
 		return x.NextPageToken
 	}
 	return ""
-}
-
-func (x *MemoryTreeResponse) GetRemainingCount() int64 {
-	if x != nil {
-		return x.RemainingCount
-	}
-	return 0
 }
 
 type WatchTreeRequest struct {
@@ -12420,13 +12412,12 @@ func (x *MemoryPathsRequest) GetIncludeMemories() bool {
 }
 
 type MemoryPathsResponse struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	Paths          []*MemoryPath          `protobuf:"bytes,1,rep,name=paths,proto3" json:"paths,omitempty"`
-	Memories       []*MemoryRow           `protobuf:"bytes,2,rep,name=memories,proto3" json:"memories,omitempty"` // Direct previews; paths precede these in the combined page.
-	NextPageToken  string                 `protobuf:"bytes,3,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
-	RemainingCount int64                  `protobuf:"varint,4,opt,name=remaining_count,json=remainingCount,proto3" json:"remaining_count,omitempty"` // Exact remaining visible rows in this page's snapshot.
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Paths         []*MemoryPath          `protobuf:"bytes,1,rep,name=paths,proto3" json:"paths,omitempty"`
+	Memories      []*MemoryRow           `protobuf:"bytes,2,rep,name=memories,proto3" json:"memories,omitempty"` // Direct previews; paths precede these in the combined page.
+	NextPageToken string                 `protobuf:"bytes,3,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *MemoryPathsResponse) Reset() {
@@ -12478,13 +12469,6 @@ func (x *MemoryPathsResponse) GetNextPageToken() string {
 		return x.NextPageToken
 	}
 	return ""
-}
-
-func (x *MemoryPathsResponse) GetRemainingCount() int64 {
-	if x != nil {
-		return x.RemainingCount
-	}
-	return 0
 }
 
 type MoveMemoryRequest struct {
@@ -20378,11 +20362,10 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"page_token\x18\x05 \x01(\tR\tpageToken\x12!\n" +
 	"\fexpired_only\x18\x06 \x01(\bR\vexpiredOnly\x12E\n" +
 	"\x10unverified_since\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\x0funverifiedSince\x12=\n" +
-	"\funread_since\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\vunreadSince\"\x97\x01\n" +
+	"\funread_since\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\vunreadSince\"\x85\x01\n" +
 	"\x12MemoryTreeResponse\x120\n" +
 	"\bmemories\x18\x01 \x03(\v2\x14.rafiki.v1.MemoryRowR\bmemories\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12'\n" +
-	"\x0fremaining_count\x18\x03 \x01(\x03R\x0eremainingCount\"*\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageTokenJ\x04\b\x03\x10\x04R\x0fremaining_count\"*\n" +
 	"\x10WatchTreeRequest\x12\x16\n" +
 	"\x06prefix\x18\x01 \x01(\tR\x06prefix\"\xcb\x01\n" +
 	"\n" +
@@ -20437,12 +20420,11 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x05limit\x18\x04 \x01(\x05R\x05limit\x12\x1d\n" +
 	"\n" +
 	"page_token\x18\x05 \x01(\tR\tpageToken\x12)\n" +
-	"\x10include_memories\x18\x06 \x01(\bR\x0fincludeMemories\"\xc5\x01\n" +
+	"\x10include_memories\x18\x06 \x01(\bR\x0fincludeMemories\"\xb3\x01\n" +
 	"\x13MemoryPathsResponse\x12+\n" +
 	"\x05paths\x18\x01 \x03(\v2\x15.rafiki.v1.MemoryPathR\x05paths\x120\n" +
 	"\bmemories\x18\x02 \x03(\v2\x14.rafiki.v1.MemoryRowR\bmemories\x12&\n" +
-	"\x0fnext_page_token\x18\x03 \x01(\tR\rnextPageToken\x12'\n" +
-	"\x0fremaining_count\x18\x04 \x01(\x03R\x0eremainingCount\"\xc3\x01\n" +
+	"\x0fnext_page_token\x18\x03 \x01(\tR\rnextPageTokenJ\x04\b\x04\x10\x05R\x0fremaining_count\"\xc3\x01\n" +
 	"\x11MoveMemoryRequest\x12\x1b\n" +
 	"\tfrom_path\x18\x01 \x01(\tR\bfromPath\x12\x1b\n" +
 	"\tfrom_name\x18\x02 \x01(\tR\bfromName\x12\x17\n" +

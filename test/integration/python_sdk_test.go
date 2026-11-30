@@ -1176,10 +1176,10 @@ assert c.memory_tree("sdk", omit_body=True)[0].body == "sdkmemoryrevised"
 copy = c.memory_copy("sdk", "note", "sdk.archive", "copy")
 paths = c.memory_paths_page("sdk", children=True, include_memories=True, limit=1)
 assert [(p.path, p.memories) for p in paths.paths] == [("sdk.archive", 1)], paths
-assert not paths.memories and paths.next_page_token and paths.remaining_count == 1, paths
+assert not paths.memories and paths.next_page_token, paths
 last_paths = c.memory_paths_page("sdk", children=True, include_memories=True, page_token=paths.next_page_token)
 assert not last_paths.paths and [m.id for m in last_paths.memories] == [row.id], last_paths
-assert not last_paths.next_page_token and last_paths.remaining_count == 0, last_paths
+assert not last_paths.next_page_token, last_paths
 cutoff = datetime(2099, 1, 1, tzinfo=timezone.utc)
 page = c.memory_tree_page("sdk", limit=1, unverified_since=cutoff, unread_since=cutoff)
 assert [m.id for m in page.memories] == [row.id] and page.next_page_token, page

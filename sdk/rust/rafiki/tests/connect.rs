@@ -150,7 +150,6 @@ async fn memory_paths_page_round_trips_one_composite_page() {
                     ..Default::default()
                 }],
                 next_page_token: "next".to_string(),
-                remaining_count: 42,
             };
             Ok(with_epoch(Response::new(full(reply.encode_to_vec()))))
         })
@@ -170,7 +169,6 @@ async fn memory_paths_page_round_trips_one_composite_page() {
     assert_eq!(page.paths[0].memories, 3);
     assert_eq!(page.memories[0].name, "note");
     assert_eq!(page.next_page_token, "next");
-    assert_eq!(page.remaining_count, 42);
     assert_eq!(*seen.lock().expect("lock"), vec![request]);
 }
 

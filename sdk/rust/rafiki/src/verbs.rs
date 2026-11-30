@@ -54,7 +54,7 @@ impl Client {
     }
 
     /// Read one memory listing. Set a positive `limit` for a bounded page
-    /// with its exact remaining count, without following its continuation.
+    /// without following its continuation.
     pub async fn memory_tree_page(
         &self,
         req: &pb::MemoryTreeRequest,

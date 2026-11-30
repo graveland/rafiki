@@ -3067,9 +3067,6 @@ pub struct MemoryTreeResponse {
     /// Empty when no more rows match.
     #[prost(string, tag = "2")]
     pub next_page_token: ::prost::alloc::string::String,
-    /// Rows after this page in its snapshot (paged requests only).
-    #[prost(int64, tag = "3")]
-    pub remaining_count: i64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WatchTreeRequest {
@@ -3197,9 +3194,6 @@ pub struct MemoryPathsResponse {
     pub memories: ::prost::alloc::vec::Vec<MemoryRow>,
     #[prost(string, tag = "3")]
     pub next_page_token: ::prost::alloc::string::String,
-    /// Exact remaining visible rows in this page's snapshot.
-    #[prost(int64, tag = "4")]
-    pub remaining_count: i64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MoveMemoryRequest {

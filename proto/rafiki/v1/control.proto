@@ -2016,7 +2016,8 @@ message MemoryTreeRequest {
 message MemoryTreeResponse {
   repeated MemoryRow memories = 1;
   string next_page_token = 2; // Empty when no more rows match.
-  int64 remaining_count = 3; // Rows after this page in its snapshot (paged requests only).
+  reserved 3;
+  reserved "remaining_count";
 }
 
 message WatchTreeRequest {
@@ -2077,7 +2078,8 @@ message MemoryPathsResponse {
   repeated MemoryPath paths = 1;
   repeated MemoryRow memories = 2; // Direct previews; paths precede these in the combined page.
   string next_page_token = 3;
-  int64 remaining_count = 4; // Exact remaining visible rows in this page's snapshot.
+  reserved 4;
+  reserved "remaining_count";
 }
 message MoveMemoryRequest {
   string from_path = 1;

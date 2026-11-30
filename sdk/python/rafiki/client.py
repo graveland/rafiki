@@ -912,7 +912,6 @@ class Client:
         Reuse the query with ``next_page_token`` until it is empty. The limit
         is 200 by default and at most 200, and large rows can shorten pages.
         Each page sees current rows, not a snapshot of the first page.
-        ``remaining_count`` is exact in that page's snapshot.
         """
         req = _gen.control_pb.MemoryTreeRequest(
             path=path, depth=depth, omit_body=omit_body, limit=200 if limit == 0 else limit,
@@ -999,8 +998,7 @@ class Client:
         ``children=True`` groups immediate child paths and counts all live
         memories below each. With ``include_memories=True``, direct memory
         previews follow the paths in the same page. Pass ``next_page_token``
-        to fetch another page. ``remaining_count`` counts rows, not memories
-        below those rows, and is exact for the page's live snapshot.
+        to fetch another page. An empty token means there is no next page.
         """
         req = _gen.control_pb.MemoryPathsRequest(
             prefix=prefix, depth=depth, children=children, include_memories=include_memories,

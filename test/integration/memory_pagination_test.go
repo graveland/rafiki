@@ -65,7 +65,6 @@ func TestMemoryRPCPagedInspectionAndAdmission(t *testing.T) {
 	ck.Eq(first.GetId(), page.GetMemories()[0].GetId())
 	ck.Eq("first", page.GetMemories()[0].GetBody())
 	ck.NotEq("", page.GetNextPageToken())
-	ck.Eq(int64(1), page.GetRemainingCount())
 	req.PageToken = page.GetNextPageToken()
 	_, err = call(foreign, req)
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "other owner cannot continue this page")
@@ -74,7 +73,6 @@ func TestMemoryRPCPagedInspectionAndAdmission(t *testing.T) {
 	ck.Len(page.GetMemories(), 1)
 	ck.Eq(second.GetId(), page.GetMemories()[0].GetId())
 	ck.Eq("", page.GetNextPageToken())
-	ck.Eq(int64(0), page.GetRemainingCount())
 	ck.Nil(page.GetMemories()[0].GetReadAt())
 	for _, bad := range []*pb.MemoryTreeRequest{
 		{Path: "paged", PageToken: "bad"}, {Path: "paged", Limit: 201},
@@ -334,7 +332,6 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.Len(root.GetPaths(), 1)
 	ck.Eq("p", root.GetPaths()[0].GetPath())
 	ck.Eq(int32(5), root.GetPaths()[0].GetMemories())
-	ck.Eq(int64(0), root.GetRemainingCount())
 	ck.Eq("", root.GetNextPageToken())
 
 	req.Prefix = "p"
@@ -347,7 +344,6 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.Eq(int32(2), branch.GetMemories())
 	ck.Eq(int32(0), branch.GetTasks())
 	ck.Eq(deep.GetUpdatedAt().AsTime(), branch.GetUpdatedAt().AsTime())
-	ck.Eq(int64(3), first.GetRemainingCount())
 	ck.NotEq("", first.GetNextPageToken())
 	req.PageToken = first.GetNextPageToken()
 	_, err = call(foreign, req)
@@ -360,7 +356,6 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.Len(second.GetMemories(), 1)
 	ck.Eq(direct.GetId(), second.GetMemories()[0].GetId())
 	ck.Eq("preview", second.GetMemories()[0].GetBody())
-	ck.Eq(int64(1), second.GetRemainingCount())
 	ck.NotEq("", second.GetNextPageToken())
 	req.PageToken = second.GetNextPageToken()
 	end, err := call(owner, req)
@@ -368,7 +363,6 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.Empty(end.GetPaths())
 	ck.Len(end.GetMemories(), 1)
 	ck.Eq(last.GetId(), end.GetMemories()[0].GetId())
-	ck.Eq(int64(0), end.GetRemainingCount())
 	ck.Eq("", end.GetNextPageToken())
 
 	legacy, err := call(owner, &pb.MemoryPathsRequest{Prefix: "p"})
@@ -376,7 +370,6 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.Len(legacy.GetPaths(), 4)
 	ck.Eq("p", legacy.GetPaths()[0].GetPath())
 	ck.Eq(int32(2), legacy.GetPaths()[0].GetMemories())
-	ck.Eq(int64(0), legacy.GetRemainingCount())
 	ck.Eq("", legacy.GetNextPageToken())
 	ck.Empty(legacy.GetMemories())
 	mismatch, err := client.DeleteMemoryTree(ctx, authorize(owner, connect.NewRequest(&pb.DeleteMemoryTreeRequest{

@@ -40,7 +40,6 @@ func TestMemoryPathsPageChildrenAndLiveCursor(t *testing.T) {
 	ck.Empty(root.Memories)
 	pathsOnly, err := st.MemoryPathsPage(ctx, owner, "p", recall.PathsOpts{Children: true, Limit: 1})
 	ck.NoError(err)
-	ck.Eq(int64(1), pathsOnly.RemainingCount)
 	ck.Empty(pathsOnly.Memories)
 
 	opts := recall.PathsOpts{Children: true, IncludeMemories: true, Limit: 1}
@@ -51,7 +50,6 @@ func TestMemoryPathsPageChildrenAndLiveCursor(t *testing.T) {
 	ck.Eq(2, first.Paths[0].Memories)
 	ck.Eq(0, first.Paths[0].Tasks)
 	ck.Eq(deep.UpdatedAt, first.Paths[0].UpdatedAt)
-	ck.Eq(int64(3), first.RemainingCount)
 	ck.NotEq("", first.NextPageToken)
 	opts.PageToken = first.NextPageToken
 	corrupt, err := base64.RawURLEncoding.DecodeString(opts.PageToken)
@@ -88,7 +86,6 @@ func TestMemoryPathsPageChildrenAndLiveCursor(t *testing.T) {
 	ck.Eq("first", second.Memories[0].Name)
 	ck.Eq("preview", second.Memories[0].Body)
 	ck.Eq(len("preview\nfull body"), second.Memories[0].Size)
-	ck.Eq(int64(1), second.RemainingCount)
 	ck.NoError(st.DeleteMemory(ctx, owner, "p", "first"))
 	put(owner, "p", "first")
 	put(owner, "p", "second")
@@ -99,7 +96,6 @@ func TestMemoryPathsPageChildrenAndLiveCursor(t *testing.T) {
 	ck.Len(last.Memories, 2)
 	ck.Eq("last", last.Memories[0].Name)
 	ck.Eq("second", last.Memories[1].Name)
-	ck.Eq(int64(0), last.RemainingCount)
 	ck.Eq("", last.NextPageToken)
 }
 
@@ -118,7 +114,6 @@ func TestMemoryPathsPageCombinedCapAndMetadata(t *testing.T) {
 	ck.NoError(err)
 	ck.Len(first.Paths, 199)
 	ck.Len(first.Memories, 1)
-	ck.Eq(int64(2), first.RemainingCount)
 	ck.True(first.Memories[0].Truncated)
 	ck.Empty(first.Memories[0].Meta)
 	opts.PageToken = first.NextPageToken
@@ -126,8 +121,33 @@ func TestMemoryPathsPageCombinedCapAndMetadata(t *testing.T) {
 	ck.NoError(err)
 	ck.Empty(last.Paths)
 	ck.Len(last.Memories, 2)
-	ck.Eq(int64(0), last.RemainingCount)
 	ck.Eq("", last.NextPageToken)
+}
+
+func TestMemoryPathsPageContinuationAtSectionBoundary(t *testing.T) {
+	ck := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	ctx := t.Context()
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.child.deep", Name: "note"}, recall.PutOpts{})
+	opts := recall.PathsOpts{Children: true, IncludeMemories: true, Limit: 1}
+	full, err := st.MemoryPathsPage(ctx, owner, "p", opts)
+	ck.NoError(err)
+	ck.Len(full.Paths, 1)
+	ck.Empty(full.Memories)
+	ck.Eq("", full.NextPageToken, "a full page alone does not imply a next page")
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "direct"}, recall.PutOpts{})
+	full, err = st.MemoryPathsPage(ctx, owner, "p", opts)
+	ck.NoError(err)
+	ck.Len(full.Paths, 1)
+	ck.Empty(full.Memories)
+	ck.NotEq("", full.NextPageToken, "a direct row remains even though child paths ended")
+	opts.PageToken = full.NextPageToken
+	next, err := st.MemoryPathsPage(ctx, owner, "p", opts)
+	ck.NoError(err)
+	ck.Empty(next.Paths)
+	ck.Len(next.Memories, 1)
+	ck.Eq("direct", next.Memories[0].Name)
+	ck.Eq("", next.NextPageToken)
 }
 
 func TestMemoryPathsPageStoredPathsWithDepth(t *testing.T) {
@@ -141,11 +161,10 @@ func TestMemoryPathsPageStoredPathsWithDepth(t *testing.T) {
 	ck.NoError(err)
 	var all []recall.PathCount
 	opts := recall.PathsOpts{Depth: 2, Limit: 1}
-	for i := range legacy {
+	for range legacy {
 		page, err := st.MemoryPathsPage(ctx, owner, "p", opts)
 		ck.NoError(err)
 		ck.Len(page.Paths, 1)
-		ck.Eq(int64(len(legacy)-i-1), page.RemainingCount)
 		all = append(all, page.Paths...)
 		opts.PageToken = page.NextPageToken
 	}

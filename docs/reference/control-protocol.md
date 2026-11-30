@@ -990,9 +990,7 @@ the original unpaged listing for clients that cannot continue a page. The CLI
 and Python SDK send an explicit size (default 200). An empty `path` selects the
 owner root in paged mode. Positive `depth` includes the requested path and
 that many levels below it. Paged results sort by ltree path, then name. The
-next page starts strictly after the last emitted `(path, name)` key. On a
-paged response `remaining_count` counts matching rows after the emitted page
-in the same read snapshot, including any deferred by the byte budget.
+next page starts strictly after the last emitted `(path, name)` key.
 
 A conservative 16 MiB wire budget can shorten a page. A row too large to fit
 alone stays in the walk with `truncated: true`, the full `size` in bytes, a
@@ -1044,13 +1042,12 @@ wire budget. Children or a non-empty token defaults a zero limit to 200; limits
 outside 0 through 200, `include_memories` without `children`, and nonzero
 `depth` in children mode are invalid.
 
-A non-empty `next_page_token` means display `remaining_count` more rows.
-A user-initiated load-more sends **one** request with the same query and the
-token, then appends the response. `remaining_count` is an `int64` (a string
-in protobuf JSON), counts visible rows rather than the memories represented by
-path aggregates, and is exact for the current page's read snapshot. Never
-auto-drain. Pages after the first see current data; changes before the cursor
-are not revisited. Tokens are opaque, owner- and query-bound (prefix, depth,
+A non-empty `next_page_token` is the signal that more results are available.
+For the browser, store that token per expanded level. Cursor movement near
+its end may prefetch **one** page with the same options and the stored token.
+Append the result without triggering another request on completion. The same
+pattern applies to paged `MemoryTree`. Pages after the first see current
+data; changes before the cursor are not revisited. Tokens are opaque, owner- and query-bound (prefix, depth,
 mode and whether previews are included), independent of page size, and valid
 on the issuing daemon process. On token refusal after restart or failover,
 refresh the node from the beginning. No snapshot is kept between requests.
@@ -1058,7 +1055,7 @@ refresh the node from the beginning. No snapshot is kept between requests.
 The path index is not filtered by staleness. Use paged `MemoryTree` for a
 filtered listing of the entire selected subtree. For destructive preflight,
 use the legacy, unfiltered, unpaged `MemoryPaths` counts, not child counts,
-preview row counts, or `remaining_count`.
+or preview row counts.
 
 `TreeChange` carries `kind` (`memory`), `path`, `name`, `op`,
 `writer_child_id` (empty for a user), `first_line` (at most 120 runes, empty

@@ -5519,7 +5519,6 @@ class MemoryTreeRequest:
 class MemoryTreeResponse:
     memories: list[MemoryRow] = dataclasses.field(default_factory=list)
     next_page_token: str = ""
-    remaining_count: int = 0
 
     def to_dict(self) -> dict:
         out = {}
@@ -5527,8 +5526,6 @@ class MemoryTreeResponse:
             out["memories"] = [x.to_dict() for x in self.memories]
         if self.next_page_token != "":
             out["nextPageToken"] = self.next_page_token
-        if self.remaining_count != 0:
-            out["remainingCount"] = str(self.remaining_count)
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryTreeResponse":
@@ -5539,9 +5536,6 @@ class MemoryTreeResponse:
         _v = _d.get("nextPageToken")
         if _v is not None:
             obj.next_page_token = _v
-        _v = _d.get("remainingCount")
-        if _v is not None:
-            obj.remaining_count = _int_in(_v)
         return obj
 
 @dataclasses.dataclass
@@ -5903,7 +5897,6 @@ class MemoryPathsResponse:
     paths: list[MemoryPath] = dataclasses.field(default_factory=list)
     memories: list[MemoryRow] = dataclasses.field(default_factory=list)
     next_page_token: str = ""
-    remaining_count: int = 0
 
     def to_dict(self) -> dict:
         out = {}
@@ -5913,8 +5906,6 @@ class MemoryPathsResponse:
             out["memories"] = [x.to_dict() for x in self.memories]
         if self.next_page_token != "":
             out["nextPageToken"] = self.next_page_token
-        if self.remaining_count != 0:
-            out["remainingCount"] = str(self.remaining_count)
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryPathsResponse":
@@ -5928,9 +5919,6 @@ class MemoryPathsResponse:
         _v = _d.get("nextPageToken")
         if _v is not None:
             obj.next_page_token = _v
-        _v = _d.get("remainingCount")
-        if _v is not None:
-            obj.remaining_count = _int_in(_v)
         return obj
 
 @dataclasses.dataclass

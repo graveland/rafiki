@@ -448,7 +448,7 @@ func newMemoryPathsCmd() *cobra.Command {
 				return err
 			}
 			if next := resp.Msg.GetNextPageToken(); next != "" {
-				_, err := fmt.Fprintf(w, "%d more; repeat with --page-token %s\n", resp.Msg.GetRemainingCount(), next)
+				_, err := fmt.Fprintf(w, "Next page: repeat with --page-token %s\n", next)
 				return err
 			}
 			return nil

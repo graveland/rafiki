@@ -266,7 +266,7 @@ func (s *Server) MemoryTree(
 	for _, r := range page.Rows {
 		out = append(out, memoryRow(r))
 	}
-	return connect.NewResponse(&rafikiv1.MemoryTreeResponse{Memories: out, NextPageToken: page.NextPageToken, RemainingCount: page.RemainingCount}), nil
+	return connect.NewResponse(&rafikiv1.MemoryTreeResponse{Memories: out, NextPageToken: page.NextPageToken}), nil
 }
 
 func (s *Server) PutMemory(
@@ -480,7 +480,7 @@ func (s *Server) MemoryPaths(ctx context.Context, req *connect.Request[rafikiv1.
 	}
 	return connect.NewResponse(&rafikiv1.MemoryPathsResponse{
 		Paths: memoryPathRows(page.Paths), Memories: memories,
-		NextPageToken: page.NextPageToken, RemainingCount: page.RemainingCount,
+		NextPageToken: page.NextPageToken,
 	}), nil
 }
 
