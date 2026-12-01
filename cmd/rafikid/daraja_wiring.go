@@ -1,9 +1,15 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"time"
 
+	"connectrpc.com/connect"
+
+	"go.graveland.dev/rafiki/pkg/adminpb"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/darajapool"
 )
@@ -81,5 +87,23 @@ func (c *Controller) onDarajaDisconnect(childID string) {
 		// The child may have been deleted concurrently by Close. Best-effort.
 		slog.Warn("daraja: could not mark child unreachable",
 			"childId", childID, "error", err)
+	}
+}
+
+// reapUnwrappedDaraja stops a known successful launch when no child.Child
+// exists to shut it down. The executor resolves the group from its launch
+// table by child ID; never signal a potentially recycled PGID from a label.
+func (c *Controller) reapUnwrappedDaraja(childID, executorID string) {
+	if c.darajaPool != nil {
+		defer c.darajaPool.Evict(childID)
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.controlContext()), 8*time.Second)
+	defer cancel()
+	admin, err := c.execPoolConn.AdminClientFor(executorID)
+	if err == nil {
+		_, err = admin.Reap(ctx, connect.NewRequest(&adminpb.ReapRequest{ChildId: childID}))
+	}
+	if err != nil {
+		slog.Warn("abort spawn: could not reap executor daraja", "childId", childID, "executor", executorID, "errorType", fmt.Sprintf("%T", err))
 	}
 }

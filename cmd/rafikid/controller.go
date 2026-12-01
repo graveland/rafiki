@@ -4232,11 +4232,14 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 		be.ReleaseOthers(c.controlContext(), "", "")
 	}
 	c.forgetBoundExecutor(childID)
-	c.takeWorkspaceLabels(childID)
+	binding, _ := c.takeWorkspaceLabels(childID)
 	if c.darajaReg != nil {
 		c.darajaReg.Forget(childID)
 	}
-	if c.darajaPool != nil {
+	if ch == nil && binding.pgid > 0 {
+		// Launch succeeded, but child.Spawn rejected the wrapper before Start.
+		c.reapUnwrappedDaraja(childID, binding.executorID)
+	} else if c.darajaPool != nil {
 		c.darajaPool.DropReplay(childID)
 	}
 	c.dropInboxForForgotten(childID, "spawn aborted")

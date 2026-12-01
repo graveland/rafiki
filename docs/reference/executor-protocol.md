@@ -689,6 +689,10 @@ same way as `Provision`; invalid paths return `InvalidArgument`. A handle adds
 no protection because the same caller can provision any such directory.
 
 The lookup has a five-second handler deadline and does not log gathered values.
+Four executor-local slots cover both filesystem validation and facts collection,
+regardless of which selector was used. With all slots occupied, the handler
+returns `ResourceExhausted` without queueing work. Cancellation ends the RPC
+but cannot interrupt a stuck filesystem call; its slot is held until it returns.
 At spawn, the daemon allows three seconds before opening the memory snapshot.
 Daraja-hosted Claude children send their cwd to their launch executor without
 allocating a workspace. If an older executor rejects or ignores `workdir`, an
@@ -1463,7 +1467,10 @@ Ends one launched daraja and its child: SIGTERM to the process group, wait out
 daraja's own `stopLocked` rather than inventing a second escalation policy),
 then SIGKILL the group. An unknown `childId` returns `reaped=false`, NOT an
 error — reaping something already gone is the normal case, so Reap is
-idempotent.
+idempotent. If a new spawn launches its daraja but cannot start its daemon-side
+wrapper, the daemon revokes the credential, requests a bounded `Reap` on the
+launch executor, and evicts the relay. If the executor is unreachable,
+termination cannot be confirmed and the daemon logs a warning.
 
 ### Status
 

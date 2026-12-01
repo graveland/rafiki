@@ -16,6 +16,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
+	"go.graveland.dev/rafiki/pkg/projectctx"
 )
 
 func TestProjectFactsReadsWorkdir(t *testing.T) {
@@ -175,4 +176,77 @@ func TestProjectFactsRejectsInvalidWorkdirRequests(t *testing.T) {
 	server.Close()
 	c.NotStrContains(logs.String(), "private-missing-dir")
 	c.NotStrContains(logs.String(), "private-test-file")
+}
+
+// Canceling a handler stuck in filesystem work must return the RPC, but must
+// not make that worker's slot available until its call really returns.
+func TestProjectFactsHungWorkSaturatesBothRoutes(t *testing.T) {
+	t.Run("validation", func(t *testing.T) { testHungProjectFacts(t, true) })
+	t.Run("load", func(t *testing.T) { testHungProjectFacts(t, false) })
+}
+
+func testHungProjectFacts(t *testing.T, validation bool) {
+	c := assert.NewAborting(t)
+	root := t.TempDir()
+	s := NewServer(Options{Root: root, NoLSP: true})
+	t.Cleanup(func() { _ = s.Close() })
+	prov, err := s.Provision(t.Context(), connect.NewRequest(&executorpb.ProvisionRequest{ChildId: "c_test"}))
+	c.NoError(err)
+	entered := make(chan struct{}, projectFactsConcurrency)
+	release := make(chan struct{})
+	defer close(release)
+	hang := func() {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+	}
+	blockedReq := &executorpb.ProjectFactsRequest{WorkspaceId: prov.Msg.GetWorkspaceId()}
+	if validation {
+		blockedReq = &executorpb.ProjectFactsRequest{Workdir: root}
+		s.projectFactsResolve = func(requested, root string) (string, error) {
+			hang()
+			return resolveWorkdir(requested, root)
+		}
+	} else {
+		s.projectFactsLoad = func(ctx context.Context, dir string) (projectctx.Facts, error) {
+			hang()
+			return projectctx.LoadFacts(ctx, dir)
+		}
+	}
+	for range projectFactsConcurrency {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.ProjectFacts(ctx, connect.NewRequest(blockedReq))
+			done <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			cancel()
+			t.Fatal("work did not start")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			c.Eq(connect.CodeCanceled, connect.CodeOf(err))
+		case <-time.After(time.Second):
+			t.Fatal("cancellation did not return while filesystem work was hung")
+		}
+	}
+	for range 12 {
+		for _, req := range []*executorpb.ProjectFactsRequest{{Workdir: root}, {WorkspaceId: prov.Msg.GetWorkspaceId()}} {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			_, err := s.ProjectFacts(ctx, connect.NewRequest(req))
+			cancel()
+			c.Eq(connect.CodeResourceExhausted, connect.CodeOf(err))
+		}
+	}
+	select {
+	case <-entered:
+		t.Fatal("saturated request started filesystem work")
+	default:
+	}
 }

@@ -26,6 +26,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/fundi/lsp"
 	"go.graveland.dev/rafiki/pkg/fundi/lspadapter"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/toolmeta"
 )
 
@@ -157,6 +158,10 @@ type Server struct {
 	wsReg   *workspaceRegistry
 	lsp     *lsp.Manager
 
+	projectFactsSlots   chan struct{} // separate from Execute; only held by actual facts workers
+	projectFactsResolve func(string, string) (string, error)
+	projectFactsLoad    func(context.Context, string) (projectctx.Facts, error)
+
 	// proxyMu guards proxyClients, which caches one HTTP client per declared
 	// proxy name that points at a unix socket. Built lazily; never held across
 	// a request (the pool/cache lock must not be held while dialing).
@@ -196,13 +201,16 @@ func NewServer(opts Options) *Server {
 		labels: map[string]string{
 			"rafiki/executor-version": opts.Version,
 		},
-		reg:        reg,
-		tracker:    tracker,
-		jobs:       jobs,
-		sem:        make(chan struct{}, opts.Concurrency),
-		wsReg:      newWorkspaceRegistry(),
-		lsp:        lspMgr,
-		mcpBudgets: map[string]*mcpBudget{},
+		projectFactsResolve: resolveWorkdir,
+		projectFactsLoad:    projectctx.LoadFacts,
+		projectFactsSlots:   make(chan struct{}, projectFactsConcurrency),
+		reg:                 reg,
+		tracker:             tracker,
+		jobs:                jobs,
+		sem:                 make(chan struct{}, opts.Concurrency),
+		wsReg:               newWorkspaceRegistry(),
+		lsp:                 lspMgr,
+		mcpBudgets:          map[string]*mcpBudget{},
 	}
 }
 
