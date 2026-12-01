@@ -1278,7 +1278,7 @@ rafiki memory mv <from-path> <from-name> <to-path> <to-name> [--expect-source-id
 rafiki memory cp <from-path> <from-name> <to-path> <to-name>
 rafiki memory get <path> <name>
 rafiki memory put <path> <name> [--body TEXT | --file PATH | stdin] [--meta JSON_OBJECT]
-                               [--expect-version N] [--valid-until RFC3339]
+                               [--expect-version N] [--expect-memory-id UUID] [--valid-until RFC3339]
 rafiki memory edit <path> <name> --old TEXT --new TEXT
 rafiki memory append <path> <name> <text>
 rafiki memory verify <path> <name>
@@ -1306,9 +1306,11 @@ rafiki memory status
   legacy child paths. The daemon rejects bodies larger than 16,384 bytes
   with `InvalidArgument`; store a short description and point to the full
   document with `--meta '{"ref":"..."}'`. `--valid-until` sets the expiry;
-  omitting it clears any existing expiry. `--expect-version 0` is create-only;
-  a positive version must match the current row, and omitting the flag makes
-  the put unconditional.
+  omitting it clears any existing expiry. `--expect-version 0` is create-only.
+  To update a fetched row, pass `--expect-memory-id UUID` and its positive
+  `--expect-version N`. These two guarded forms use distinct RPCs that fail
+  without writing on older daemons. A version-only put uses the legacy route;
+  omitting both guards is unconditional.
 - **`memory edit`** replaces one exact, unique match; **`memory append`** adds
   text to the body; **`memory verify`** refreshes the verification timestamp
   without rewriting the body.

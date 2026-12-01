@@ -2781,7 +2781,7 @@ func (c *Cockpit) submitTreeKey(p *treePrompt) tea.Cmd {
 		return nil
 	}
 	if p.kind != "move" {
-		return c.startTreeEditor(treeEdit{base: &rafikiv1.MemoryRow{Path: path, Name: name}})
+		return c.startTreeEditor(treeEdit{base: &rafikiv1.MemoryRow{Path: path, Name: name}, create: true})
 	}
 	client := c.client
 	return c.treeMutation(func(ctx context.Context) treeMutationResult {

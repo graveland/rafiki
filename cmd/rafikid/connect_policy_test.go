@@ -457,7 +457,7 @@ func TestOwnerScopedAdmitsOnlyPerChildSecret(t *testing.T) {
 	c := assert.NewCollecting(t)
 	c.Eq(controlPolicy(0), policyUserOnly, "policyUserOnly must stay the zero value (the fail-closed default)")
 
-	ownerScoped := []string{"Recall", "RecallContext", "GetMemory", "MemoryTree", "PutMemory", "DeleteMemory", "EditMemory", "AppendMemory", "VerifyMemory", "MemoryPaths", "MoveMemory", "CopyMemory", "DeleteMemoryTree", "DeleteMemories"}
+	ownerScoped := []string{"Recall", "RecallContext", "GetMemory", "MemoryTree", "PutMemory", "PutMemoryGuarded", "CreateMemory", "DeleteMemory", "EditMemory", "AppendMemory", "VerifyMemory", "MemoryPaths", "MoveMemory", "CopyMemory", "DeleteMemoryTree", "DeleteMemories"}
 	cases := []struct {
 		name      string
 		id        *server.Identity

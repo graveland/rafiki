@@ -1163,6 +1163,8 @@ changed = c.set_task_content("sdk_project.tasks", task.handle, "after\nsecond li
 assert changed.content == "after\nsecond line" and changed.name == task.name, changed
 row = c.memory_put("sdk", "note", "sdkmemoryfixture", meta={"test": True}, expect_version=0)
 assert row.version == 1, row
+assert c.memory_put("sdk", "note", "sdkmemoryfixture", meta={"test": True},
+                    expect_memory_id=row.id, expect_version=row.version).id == row.id
 try:
     c.memory_put("sdk", "note", "duplicate", expect_version=0)
 except ConnectError as exc:

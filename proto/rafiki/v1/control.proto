@@ -1793,6 +1793,10 @@ service Control {
   // UninstallExecutor removes an installed executor.
   rpc UninstallExecutor(UninstallExecutorRequest) returns (UninstallExecutorResponse);
   rpc SetTaskContent(SetTaskContentRequest) returns (SetTaskContentResponse);
+  // Requires a positive expect_version and a nonempty expect_memory_id.
+  rpc PutMemoryGuarded(PutMemoryRequest) returns (PutMemoryResponse);
+  // Requires explicit expect_version = 0 and no expect_memory_id.
+  rpc CreateMemory(PutMemoryRequest) returns (PutMemoryResponse);
 }
 
 // SkillFileInfo describes one supporting file of a skill without carrying it:

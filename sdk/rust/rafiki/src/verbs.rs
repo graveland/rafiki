@@ -67,6 +67,25 @@ impl Client {
         self.unary("MemoryTree", req).await
     }
 
+    /// Replace an existing memory only if both `expect_memory_id` and the
+    /// positive `expect_version` match. An older daemon can refuse this RPC;
+    /// do not retry against the legacy unconditional-write route.
+    pub async fn put_memory_guarded(
+        &self,
+        req: &pb::PutMemoryRequest,
+    ) -> Result<pb::PutMemoryResponse, Error> {
+        self.unary("PutMemoryGuarded", req).await
+    }
+
+    /// Create a memory only if its key is unused. Set explicit
+    /// `expect_version: Some(0)` and omit `expect_memory_id`.
+    pub async fn create_memory(
+        &self,
+        req: &pb::PutMemoryRequest,
+    ) -> Result<pb::PutMemoryResponse, Error> {
+        self.unary("CreateMemory", req).await
+    }
+
     /// One open of the daemon's event feed. A quiet stream ends with
     /// [`Error::is_idle`] and nothing re-opens it; [`Client::follow_events`]
     /// is the feed that resumes itself.

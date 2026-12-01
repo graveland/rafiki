@@ -435,7 +435,11 @@ func TestMemoryRPCPutExpectMemoryID(t *testing.T) {
 	ctx := t.Context()
 	client := d.connectClient()
 	put := func(body, meta string, id *string, version *int64, expiry *timestamppb.Timestamp) (*pb.PutMemoryResponse, error) {
-		res, err := client.PutMemory(ctx, authorize(owner, connect.NewRequest(&pb.PutMemoryRequest{
+		write := client.PutMemory
+		if id != nil && version != nil {
+			write = client.PutMemoryGuarded
+		}
+		res, err := write(ctx, authorize(owner, connect.NewRequest(&pb.PutMemoryRequest{
 			Path: "draft", Name: "note", Body: body, MetaJson: meta,
 			ExpectMemoryId: id, ExpectVersion: version, ValidUntil: expiry,
 		})))

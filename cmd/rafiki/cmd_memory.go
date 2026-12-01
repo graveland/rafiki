@@ -163,7 +163,19 @@ func newMemoryPutCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := ep.control().PutMemory(cmdCtx(cmd), connect.NewRequest(req))
+			client := ep.control()
+			put := client.PutMemory
+			guarded := req.ExpectMemoryId != nil || (req.ExpectVersion != nil && req.GetExpectVersion() == 0)
+			switch {
+			case req.ExpectMemoryId != nil:
+				put = client.PutMemoryGuarded
+			case guarded:
+				put = client.CreateMemory
+			}
+			resp, err := put(cmdCtx(cmd), connect.NewRequest(req))
+			if guarded && connect.CodeOf(err) == connect.CodeUnimplemented {
+				return fmt.Errorf("upgrade the daemon for guarded memory writes: %w", err)
+			}
 			if err != nil {
 				return diagnoseConnectError(err, ep.describe)
 			}
@@ -174,7 +186,7 @@ func newMemoryPutCmd() *cobra.Command {
 	cmd.Flags().StringVar(&file, "file", "", "read the body from a file (- reads stdin)")
 	cmd.Flags().StringVar(&meta, "meta", "", "metadata as a JSON object")
 	cmd.Flags().Int64("expect-version", 0, "require this version (0 = must not exist)")
-	cmd.Flags().String("expect-memory-id", "", "require this live memory UUID, even if the version matches")
+	cmd.Flags().String("expect-memory-id", "", "require this live memory UUID and a matching positive --expect-version")
 	cmd.Flags().String("valid-until", "", "expiration in RFC3339 (omit to clear)")
 	return cmd
 }

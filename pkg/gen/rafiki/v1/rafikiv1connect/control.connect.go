@@ -303,6 +303,11 @@ const (
 	ControlUninstallExecutorProcedure = "/rafiki.v1.Control/UninstallExecutor"
 	// ControlSetTaskContentProcedure is the fully-qualified name of the Control's SetTaskContent RPC.
 	ControlSetTaskContentProcedure = "/rafiki.v1.Control/SetTaskContent"
+	// ControlPutMemoryGuardedProcedure is the fully-qualified name of the Control's PutMemoryGuarded
+	// RPC.
+	ControlPutMemoryGuardedProcedure = "/rafiki.v1.Control/PutMemoryGuarded"
+	// ControlCreateMemoryProcedure is the fully-qualified name of the Control's CreateMemory RPC.
+	ControlCreateMemoryProcedure = "/rafiki.v1.Control/CreateMemory"
 	// LoginBeginLoginProcedure is the fully-qualified name of the Login's BeginLogin RPC.
 	LoginBeginLoginProcedure = "/rafiki.v1.Login/BeginLogin"
 	// LoginCompleteLoginProcedure is the fully-qualified name of the Login's CompleteLogin RPC.
@@ -474,6 +479,10 @@ type ControlClient interface {
 	// UninstallExecutor removes an installed executor.
 	UninstallExecutor(context.Context, *connect.Request[v1.UninstallExecutorRequest]) (*connect.Response[v1.UninstallExecutorResponse], error)
 	SetTaskContent(context.Context, *connect.Request[v1.SetTaskContentRequest]) (*connect.Response[v1.SetTaskContentResponse], error)
+	// Requires a positive expect_version and a nonempty expect_memory_id.
+	PutMemoryGuarded(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
+	// Requires explicit expect_version = 0 and no expect_memory_id.
+	CreateMemory(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
 }
 
 // NewControlClient constructs a client for the rafiki.v1.Control service. By default, it uses the
@@ -1219,6 +1228,18 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			connect.WithSchema(controlMethods.ByName("SetTaskContent")),
 			connect.WithClientOptions(opts...),
 		),
+		putMemoryGuarded: connect.NewClient[v1.PutMemoryRequest, v1.PutMemoryResponse](
+			httpClient,
+			baseURL+ControlPutMemoryGuardedProcedure,
+			connect.WithSchema(controlMethods.ByName("PutMemoryGuarded")),
+			connect.WithClientOptions(opts...),
+		),
+		createMemory: connect.NewClient[v1.PutMemoryRequest, v1.PutMemoryResponse](
+			httpClient,
+			baseURL+ControlCreateMemoryProcedure,
+			connect.WithSchema(controlMethods.ByName("CreateMemory")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -1346,6 +1367,8 @@ type controlClient struct {
 	installExecutor          *connect.Client[v1.InstallExecutorRequest, v1.InstallExecutorResponse]
 	uninstallExecutor        *connect.Client[v1.UninstallExecutorRequest, v1.UninstallExecutorResponse]
 	setTaskContent           *connect.Client[v1.SetTaskContentRequest, v1.SetTaskContentResponse]
+	putMemoryGuarded         *connect.Client[v1.PutMemoryRequest, v1.PutMemoryResponse]
+	createMemory             *connect.Client[v1.PutMemoryRequest, v1.PutMemoryResponse]
 }
 
 // GetHistory calls rafiki.v1.Control.GetHistory.
@@ -1958,6 +1981,16 @@ func (c *controlClient) SetTaskContent(ctx context.Context, req *connect.Request
 	return c.setTaskContent.CallUnary(ctx, req)
 }
 
+// PutMemoryGuarded calls rafiki.v1.Control.PutMemoryGuarded.
+func (c *controlClient) PutMemoryGuarded(ctx context.Context, req *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error) {
+	return c.putMemoryGuarded.CallUnary(ctx, req)
+}
+
+// CreateMemory calls rafiki.v1.Control.CreateMemory.
+func (c *controlClient) CreateMemory(ctx context.Context, req *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error) {
+	return c.createMemory.CallUnary(ctx, req)
+}
+
 // ControlHandler is an implementation of the rafiki.v1.Control service.
 type ControlHandler interface {
 	GetHistory(context.Context, *connect.Request[v1.GetHistoryRequest]) (*connect.Response[v1.GetHistoryResponse], error)
@@ -2123,6 +2156,10 @@ type ControlHandler interface {
 	// UninstallExecutor removes an installed executor.
 	UninstallExecutor(context.Context, *connect.Request[v1.UninstallExecutorRequest]) (*connect.Response[v1.UninstallExecutorResponse], error)
 	SetTaskContent(context.Context, *connect.Request[v1.SetTaskContentRequest]) (*connect.Response[v1.SetTaskContentResponse], error)
+	// Requires a positive expect_version and a nonempty expect_memory_id.
+	PutMemoryGuarded(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
+	// Requires explicit expect_version = 0 and no expect_memory_id.
+	CreateMemory(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
 }
 
 // NewControlHandler builds an HTTP handler from the service implementation. It returns the path on
@@ -2864,6 +2901,18 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		connect.WithSchema(controlMethods.ByName("SetTaskContent")),
 		connect.WithHandlerOptions(opts...),
 	)
+	controlPutMemoryGuardedHandler := connect.NewUnaryHandler(
+		ControlPutMemoryGuardedProcedure,
+		svc.PutMemoryGuarded,
+		connect.WithSchema(controlMethods.ByName("PutMemoryGuarded")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlCreateMemoryHandler := connect.NewUnaryHandler(
+		ControlCreateMemoryProcedure,
+		svc.CreateMemory,
+		connect.WithSchema(controlMethods.ByName("CreateMemory")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/rafiki.v1.Control/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case ControlGetHistoryProcedure:
@@ -3110,6 +3159,10 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlUninstallExecutorHandler.ServeHTTP(w, r)
 		case ControlSetTaskContentProcedure:
 			controlSetTaskContentHandler.ServeHTTP(w, r)
+		case ControlPutMemoryGuardedProcedure:
+			controlPutMemoryGuardedHandler.ServeHTTP(w, r)
+		case ControlCreateMemoryProcedure:
+			controlCreateMemoryHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -3605,6 +3658,14 @@ func (UnimplementedControlHandler) UninstallExecutor(context.Context, *connect.R
 
 func (UnimplementedControlHandler) SetTaskContent(context.Context, *connect.Request[v1.SetTaskContentRequest]) (*connect.Response[v1.SetTaskContentResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.SetTaskContent is not implemented"))
+}
+
+func (UnimplementedControlHandler) PutMemoryGuarded(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.PutMemoryGuarded is not implemented"))
+}
+
+func (UnimplementedControlHandler) CreateMemory(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.CreateMemory is not implemented"))
 }
 
 // LoginClient is a client for the rafiki.v1.Login service.

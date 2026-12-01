@@ -593,9 +593,13 @@ to point to a larger document. Puts under `child` require `child.c_<id>`,
 while reads, tree listings, and deletes still accept bare `child` and legacy
 child paths. A put updates the live row in place, clears any expiry, and
 refreshes verification. An identical put leaves the update timestamp unchanged.
-In `PutMemoryRequest`, set `expect_memory_id: Some(row.id)` alongside
-`expect_version: Some(row.version)` to reject a missing or replaced row
-with `failed_precondition` even when the version matches.
+For `Client::put_memory_guarded` (`PutMemoryGuarded`), set
+`expect_memory_id: Some(row.id)` and `expect_version: Some(row.version)` in the
+`PutMemoryRequest`. A missing or replaced row returns `failed_precondition`
+even if the version matches. `Client::create_memory` (`CreateMemory`) requires
+`expect_version: Some(0)` and no ID. Both use separate RPCs so older daemons
+return `unimplemented` without writing. Never fall back to `PutMemory`, whose
+optional guard fields may be ignored by older daemons.
 `GetMemory`, operator `RecallContext`, tree listings and searches do not
 refresh `read_at`. Child credentials can refresh it with `RecallContext`.
 `MemoryTreeRequest` supports `expired_only`, `unverified_since` and

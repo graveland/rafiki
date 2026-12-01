@@ -308,7 +308,11 @@ appends to existing rows, verification, and move/copy sources accept legacy path
 Omitting both preconditions is unconditional. `expect_version=0` requires an
 unused key, and a positive version must match. Pass `expect_memory_id=row.id`
 with `expect_version=row.version` when saving a fetched row. A missing or
-recreated row returns `failed_precondition` even if the version could match. `valid_until` takes an aware `datetime`; omitting
+recreated row returns `failed_precondition` even if the version could match.
+The SDK uses `PutMemoryGuarded` with an ID and `CreateMemory` for explicit
+version zero without an ID. Older daemons return `unimplemented` before
+writing; the SDK never falls back to legacy `PutMemory`. Version-only positive
+puts retain the legacy route. `valid_until` takes an aware `datetime`; omitting
 it clears expiration on a put. A put refreshes verification. An identical
 put leaves the update timestamp and version unchanged.
 `memory_get`, operator `recall_context`, tree listings and searches do not

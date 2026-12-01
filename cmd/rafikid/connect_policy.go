@@ -193,6 +193,8 @@ var controlPolicyTable = map[string]controlPolicy{
 	"MemoryTree":       policyOwnerScoped,
 	"WatchTree":        policyOwnerScoped,
 	"PutMemory":        policyOwnerScoped,
+	"PutMemoryGuarded": policyOwnerScoped,
+	"CreateMemory":     policyOwnerScoped,
 	"DeleteMemory":     policyOwnerScoped,
 	"DeleteMemories":   policyOwnerScoped,
 	"DeleteMemoryTree": policyOwnerScoped,

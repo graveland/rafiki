@@ -41,18 +41,25 @@ func TestMemoryCLIFlags(t *testing.T) {
 		err := root.Execute()
 		return out.String(), err
 	}
-	out, err := run("put", "project", "note", "--body", "body", "--meta", `{"x":1}`, "--expect-version", "0", "--expect-memory-id", "test-id", "--valid-until", "2027-01-02T03:04:05Z", "-J")
+	out, err := run("put", "project", "note", "--body", "body", "--meta", `{"x":1}`, "--expect-version", "1", "--expect-memory-id", "test-id", "--valid-until", "2027-01-02T03:04:05Z", "-J")
 	ck.NoError(err, "%s", out)
-	put, ok := (<-stub.requests).(*pb.PutMemoryRequest)
-	ck.Eq(true, ok)
+	guard := (<-stub.requests).(memoryCLIWrite)
+	ck.Eq("PutMemoryGuarded", guard.method)
+	put := guard.req
 	ck.NotNil(put.ExpectVersion)
-	ck.Eq(int64(0), put.GetExpectVersion())
+	ck.Eq(int64(1), put.GetExpectVersion())
 	ck.Eq("test-id", put.GetExpectMemoryId())
 	ck.Eq(time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC), put.GetValidUntil().AsTime())
 	ck.Eq(`{"x":1}`, put.GetMetaJson())
 	var saved pb.PutMemoryResponse
 	ck.NoError(protojson.Unmarshal([]byte(out), &saved))
 	ck.Eq(int64(7), saved.GetMemory().GetVersion())
+	_, err = run("put", "project", "note", "--body", "body", "--expect-version", "0")
+	ck.NoError(err)
+	create := (<-stub.requests).(memoryCLIWrite)
+	ck.Eq("CreateMemory", create.method)
+	ck.NotNil(create.req.ExpectVersion)
+	ck.Eq(int64(0), create.req.GetExpectVersion())
 	_, err = run("put", "project", "note", "--body", "body")
 	ck.NoError(err)
 	put = (<-stub.requests).(*pb.PutMemoryRequest)
@@ -164,9 +171,28 @@ type memoryCLIStub struct {
 	requests chan any
 }
 
+type memoryCLIWrite struct {
+	method string
+	req    *pb.PutMemoryRequest
+}
+
+func (s *memoryCLIStub) PutMemoryGuarded(_ context.Context, req *connect.Request[pb.PutMemoryRequest]) (*connect.Response[pb.PutMemoryResponse], error) {
+	s.requests <- memoryCLIWrite{"PutMemoryGuarded", req.Msg}
+	return memoryCLIResponse(req.Msg), nil
+}
+
+func (s *memoryCLIStub) CreateMemory(_ context.Context, req *connect.Request[pb.PutMemoryRequest]) (*connect.Response[pb.PutMemoryResponse], error) {
+	s.requests <- memoryCLIWrite{"CreateMemory", req.Msg}
+	return memoryCLIResponse(req.Msg), nil
+}
+
 func (s *memoryCLIStub) PutMemory(_ context.Context, req *connect.Request[pb.PutMemoryRequest]) (*connect.Response[pb.PutMemoryResponse], error) {
 	s.requests <- req.Msg
-	return connect.NewResponse(&pb.PutMemoryResponse{Memory: &pb.MemoryRow{Path: req.Msg.GetPath(), Name: req.Msg.GetName(), Version: 7}}), nil
+	return memoryCLIResponse(req.Msg), nil
+}
+
+func memoryCLIResponse(req *pb.PutMemoryRequest) *connect.Response[pb.PutMemoryResponse] {
+	return connect.NewResponse(&pb.PutMemoryResponse{Memory: &pb.MemoryRow{Path: req.GetPath(), Name: req.GetName(), Version: 7}})
 }
 
 func (s *memoryCLIStub) MemoryTree(_ context.Context, req *connect.Request[pb.MemoryTreeRequest]) (*connect.Response[pb.MemoryTreeResponse], error) {

@@ -5,6 +5,8 @@ package tui
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -12,7 +14,9 @@ import (
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func submitBrowserTestPrompt(c *Cockpit, text string) tea.Cmd {
@@ -232,4 +236,51 @@ func TestTreeBrowserEditTaskContent(t *testing.T) {
 	ck.Eq("project", s.editTasks[0].GetLedger())
 	ck.Eq("1.2", s.editTasks[0].GetRef())
 	ck.Eq("after\nnext", s.editTasks[0].GetContent())
+}
+
+// This server registers only the legacy write URL and treats the new fields
+// as unknown. The original route would successfully overwrite a live row.
+type legacyTreeMemoryServer struct {
+	rafikiv1connect.UnimplementedControlHandler
+	writes int
+	live   *pb.MemoryRow
+}
+
+func (s *legacyTreeMemoryServer) PutMemory(_ context.Context, req *connect.Request[pb.PutMemoryRequest]) (*connect.Response[pb.PutMemoryResponse], error) {
+	s.writes++
+	s.live.Body = req.Msg.GetBody()
+	s.live.ValidUntil = req.Msg.GetValidUntil()
+	return connect.NewResponse(&pb.PutMemoryResponse{Memory: s.live}), nil
+}
+
+func TestTreeBrowserGuardedWritesRefuseLegacyDaemon(t *testing.T) {
+	for _, kind := range []string{"body", "expiry", "create"} {
+		t.Run(kind, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			base := &pb.MemoryRow{Id: "original", Version: 1, Path: "work", Name: "note", Body: "original"}
+			s := &legacyTreeMemoryServer{live: &pb.MemoryRow{Id: "replacement", Version: 1, Body: "replacement"}}
+			_, handler := rafikiv1connect.NewControlHandler(s)
+			mux := http.NewServeMux()
+			mux.Handle(rafikiv1connect.ControlPutMemoryProcedure, handler)
+			server := httptest.NewServer(mux)
+			t.Cleanup(server.Close)
+			c := NewCockpit(Options{BaseURL: server.URL})
+			edit := treeEdit{base: base, body: "unsaved"}
+			switch kind {
+			case "expiry":
+				edit.body = base.GetBody()
+				edit.expiry = &treeExpiry{value: timestamppb.New(time.Unix(2000000000, 0))}
+			case "create":
+				edit.base = &pb.MemoryRow{Path: base.Path, Name: base.Name}
+				edit.create = true
+			}
+			c.Update(c.saveTreeEdit(edit)())
+			ck.Eq(0, s.writes, "no unsafe legacy mutation or fallback")
+			ck.Eq("replacement", s.live.GetBody())
+			ck.StrContains(c.notice, "upgrade the daemon")
+			ck.NotNil(c.treeDraft.edit, "draft remains recoverable")
+			ck.Eq(edit.body, c.treeDraft.edit.body)
+			ck.Eq(edit.expiry, c.treeDraft.edit.expiry, "expiry intent is retained")
+		})
+	}
 }

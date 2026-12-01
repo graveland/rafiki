@@ -19,13 +19,21 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 )
 
-func (s *treeTestControl) PutMemory(_ context.Context, req *connect.Request[rafikiv1.PutMemoryRequest]) (*connect.Response[rafikiv1.PutMemoryResponse], error) {
-	s.put = append(s.put, req.Msg)
+func (s *treeTestControl) PutMemoryGuarded(_ context.Context, req *connect.Request[rafikiv1.PutMemoryRequest]) (*connect.Response[rafikiv1.PutMemoryResponse], error) {
+	return s.saveMemory(req.Msg)
+}
+
+func (s *treeTestControl) CreateMemory(_ context.Context, req *connect.Request[rafikiv1.PutMemoryRequest]) (*connect.Response[rafikiv1.PutMemoryResponse], error) {
+	return s.saveMemory(req.Msg)
+}
+
+func (s *treeTestControl) saveMemory(req *rafikiv1.PutMemoryRequest) (*connect.Response[rafikiv1.PutMemoryResponse], error) {
+	s.put = append(s.put, req)
 	if s.cas && s.fresh != nil {
-		if req.Msg.GetExpectVersion() != s.fresh.GetVersion() || (req.Msg.ExpectMemoryId != nil && req.Msg.GetExpectMemoryId() != s.fresh.GetId()) {
+		if req.GetExpectVersion() != s.fresh.GetVersion() || (req.ExpectMemoryId != nil && req.GetExpectMemoryId() != s.fresh.GetId()) {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("memory changed"))
 		}
-		s.fresh.Body, s.fresh.MetaJson, s.fresh.ValidUntil = req.Msg.GetBody(), req.Msg.GetMetaJson(), req.Msg.GetValidUntil()
+		s.fresh.Body, s.fresh.MetaJson, s.fresh.ValidUntil = req.GetBody(), req.GetMetaJson(), req.GetValidUntil()
 	}
 	if s.putErr != nil {
 		return nil, s.putErr
@@ -235,7 +243,7 @@ func TestTreeBrowserSaveFailuresRetainDraft(t *testing.T) {
 			if tt.deleted {
 				s.getErr = connect.NewError(connect.CodeNotFound, errors.New("memory missing"))
 			}
-			_, next := c.Update(c.saveTreeEdit(treeEdit{base: base, body: body})())
+			_, next := c.Update(c.saveTreeEdit(treeEdit{base: base, body: body, create: tt.create})())
 			ck.Nil(next, "no automatic save retry")
 			ck.False(c.treeDraft.busy, "save error releases busy state")
 			ck.StrContains(c.View().Content, tt.message, "server error shown")

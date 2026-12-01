@@ -23,6 +23,7 @@ type treeEdit struct {
 	base   *rafikiv1.MemoryRow
 	body   string
 	expiry *treeExpiry
+	create bool
 }
 
 // A nil value inside an expiry edit explicitly clears the timestamp.
@@ -203,7 +204,7 @@ func (c *Cockpit) saveTreeEdit(edit treeEdit) tea.Cmd {
 	base := edit.base
 	version := base.GetVersion()
 	var id *string
-	if version != 0 {
+	if !edit.create {
 		baseID := base.GetId()
 		id = &baseID
 	}
@@ -216,11 +217,19 @@ func (c *Cockpit) saveTreeEdit(edit treeEdit) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		r := treeSaveResult{attempt: attempt}
-		_, err := client.PutMemory(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{
+		put := client.PutMemoryGuarded
+		if edit.create {
+			put = client.CreateMemory
+		}
+		_, err := put(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{
 			Path: base.GetPath(), Name: base.GetName(), Body: edit.body,
 			MetaJson: base.GetMetaJson(), ValidUntil: validUntil, ExpectVersion: &version, ExpectMemoryId: id,
 		}))
 		if err == nil {
+			return r
+		}
+		if connect.CodeOf(err) == connect.CodeUnimplemented {
+			r.failure = "upgrade the daemon to save this memory safely; draft retained"
 			return r
 		}
 		r.failure = trimRPCError(err)

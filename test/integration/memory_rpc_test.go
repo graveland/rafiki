@@ -38,10 +38,53 @@ func TestMemoryRPCAdmission(t *testing.T) {
 	putRecallMemory(t, c, ctx, token, "rpc", "note", "mine")
 	putRecallMemory(t, c, ctx, other, "rpc", "note", "theirs")
 	edit := func(tok string) (*connect.Response[pb.EditMemoryResponse], error) {
-		return c.EditMemory(ctx, authorize(tok, connect.NewRequest(&pb.EditMemoryRequest{Path: "rpc", Name: "note", OldString: "mine", NewString: "edited"})))
+		return c.EditMemory(ctx, authorize(tok, connect.NewRequest(&pb.EditMemoryRequest{Path: "rpc", Name: "note", OldString: "mine guarded", NewString: "edited"})))
 	}
 	_, err := c.ListModels(ctx, authorize(bootToken, connect.NewRequest(&pb.ListModelsRequest{})))
 	ck.NoError(err, "per-boot token resolves on an anyCaller RPC")
+	mine, err := c.GetMemory(ctx, authorize(token, connect.NewRequest(&pb.GetMemoryRequest{Path: "rpc", Name: "note"})))
+	ck.NoError(err)
+	theirs, err := c.GetMemory(ctx, authorize(other, connect.NewRequest(&pb.GetMemoryRequest{Path: "rpc", Name: "note"})))
+	ck.NoError(err)
+	update := func(tok string, id *string, version *int64, body string) (*connect.Response[pb.PutMemoryResponse], error) {
+		return c.PutMemoryGuarded(ctx, authorize(tok, connect.NewRequest(&pb.PutMemoryRequest{Path: "rpc", Name: "note", Body: body, ExpectMemoryId: id, ExpectVersion: version})))
+	}
+	create := func(tok string, version *int64, id *string) error {
+		_, err := c.CreateMemory(ctx, authorize(tok, connect.NewRequest(&pb.PutMemoryRequest{Path: "rpc", Name: "create-guard", Body: "first", ExpectVersion: version, ExpectMemoryId: id})))
+		return err
+	}
+	t.Run("PutMemoryGuarded", func(t *testing.T) {
+		a := assert.NewAborting(t)
+		base, foreign := mine.Msg.GetMemory(), theirs.Msg.GetMemory()
+		_, err := update(bootToken, &base.Id, &base.Version, "forbidden")
+		a.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+		for _, invalid := range []struct {
+			id      *string
+			version *int64
+		}{
+			{nil, &base.Version}, {new(string), &base.Version}, {&base.Id, nil}, {&base.Id, new(int64)},
+		} {
+			_, err = update(childToken, invalid.id, invalid.version, "forbidden")
+			a.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+		}
+		_, err = update(childToken, &foreign.Id, &foreign.Version, "forbidden")
+		a.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "another owner's row ID cannot authorize this key")
+		_, err = update(childToken, &base.Id, new(base.Version+1), "forbidden")
+		a.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "a matching ID still requires a matching version")
+		saved, err := update(childToken, &base.Id, &base.Version, "mine guarded")
+		a.NoError(err)
+		a.Eq(base.GetId(), saved.Msg.GetMemory().GetId())
+		a.Eq("mine guarded", saved.Msg.GetMemory().GetBody())
+		a.Eq(child, saved.Msg.GetMemory().GetUpdatedByChildId())
+	})
+	t.Run("CreateMemory", func(t *testing.T) {
+		a := assert.NewAborting(t)
+		a.Eq(connect.CodePermissionDenied, connect.CodeOf(create(bootToken, new(int64), nil)))
+		a.Eq(connect.CodeInvalidArgument, connect.CodeOf(create(childToken, nil, nil)))
+		a.Eq(connect.CodeInvalidArgument, connect.CodeOf(create(childToken, new(int64), &mine.Msg.GetMemory().Id)))
+		a.NoError(create(childToken, new(int64), nil))
+		a.Eq(connect.CodeAlreadyExists, connect.CodeOf(create(childToken, new(int64), nil)))
+	})
 	var childEdit *pb.MemoryRow
 	calls := []struct {
 		name string
