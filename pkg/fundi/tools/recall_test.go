@@ -37,6 +37,7 @@ type fakeRecallBinding struct {
 	putMeta                   json.RawMessage
 	putExpiry                 *time.Time
 	putVersion                *int64
+	putMemoryID               *string
 	putRec                    recall.Memory
 	putErr                    error
 
@@ -71,9 +72,9 @@ func (f *fakeRecallBinding) Context(_ context.Context, hitID string, before, aft
 	return f.ctxOut, nil
 }
 
-func (f *fakeRecallBinding) MemoryPutOpts(_ context.Context, path, name, body string, meta json.RawMessage, expiry *time.Time, version *int64) (recall.Memory, error) {
+func (f *fakeRecallBinding) MemoryPutOpts(_ context.Context, path, name, body string, meta json.RawMessage, expiry *time.Time, opts recall.PutOpts) (recall.Memory, error) {
 	f.putPath, f.putName, f.putBody, f.putMeta = path, name, body, meta
-	f.putExpiry, f.putVersion = expiry, version
+	f.putExpiry, f.putVersion, f.putMemoryID = expiry, opts.ExpectVersion, opts.ExpectMemoryID
 	if f.putErr != nil {
 		return recall.Memory{}, f.putErr
 	}

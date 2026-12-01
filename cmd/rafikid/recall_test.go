@@ -160,7 +160,7 @@ func TestRecallBindingMemoryOwnerAlwaysCaller(t *testing.T) {
 		t.Fatalf("Recall: %v", err)
 	}
 	c.Eq("u-admin", fs.searchOwner, "search MemoryOwner")
-	_, err := b.MemoryPutOpts(t.Context(), "proj.r", "note", "body", nil, nil, nil)
+	_, err := b.MemoryPutOpts(t.Context(), "proj.r", "note", "body", nil, nil, recall.PutOpts{})
 	c.NoError(err, "MemoryPut")
 	c.Eq("u-admin", fs.putOwner, "PutMemory owner")
 }
@@ -171,7 +171,7 @@ func TestRecallBindingRecordsMemoryWriter(t *testing.T) {
 	ctrl := &Controller{recall: &recallRuntime{st: fs}}
 	b := newRecallBinding(ctrl, users.Identity{UserID: "u-owner"}, "c_Writer")
 	ctx := context.WithValue(t.Context(), tools.ConversationIDKey{}, "conv-id")
-	_, err := b.MemoryPutOpts(ctx, "proj", "note", "body", nil, nil, nil)
+	_, err := b.MemoryPutOpts(ctx, "proj", "note", "body", nil, nil, recall.PutOpts{})
 	c.NoError(err, "put")
 	c.Eq(recall.Writer{ChildID: "c_Writer", ConversationID: "conv-id"}, fs.putWriter, "writer from binding and context")
 }
@@ -339,7 +339,7 @@ func TestRecallMemoryBindingOptions(t *testing.T) {
 	b.childID = "c_Writer"
 	when := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	var createOnly int64
-	_, err := b.MemoryPutOpts(t.Context(), "proj", "note", "body", nil, &when, &createOnly)
+	_, err := b.MemoryPutOpts(t.Context(), "proj", "note", "body", nil, &when, recall.PutOpts{ExpectVersion: &createOnly})
 	c.NoError(err, "put options")
 	c.Eq(&createOnly, fs.putOpts.ExpectVersion, "version passed to store")
 	c.Eq(&when, fs.putMemory.ValidUntil, "expiry passed to store")

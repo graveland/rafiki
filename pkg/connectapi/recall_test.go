@@ -72,8 +72,8 @@ func (f *fakeRecall) MemoryTree(_ context.Context, _ string, _ recall.TreeOpts) 
 	return recall.TreePage{Rows: f.tree}, nil
 }
 
-func (f *fakeRecall) PutMemory(_ context.Context, m recall.Memory, expectVersion *int64) (recall.Memory, error) {
-	f.gotExpectVersion = expectVersion
+func (f *fakeRecall) PutMemory(_ context.Context, m recall.Memory, opts recall.PutOpts) (recall.Memory, error) {
+	f.gotExpectVersion = opts.ExpectVersion
 	f.puts++
 	f.gotPut = m
 	if f.putErr != nil {

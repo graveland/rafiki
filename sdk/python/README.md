@@ -305,8 +305,10 @@ A put with a body over 16,384 bytes returns `InvalidArgument`; use `meta.ref`
 to point to a larger document. Put, move/copy destinations, and append
 creation under `child` require `child.c_<id>`. Reads, listings, deletes, edits,
 appends to existing rows, verification, and move/copy sources accept legacy paths.
-`expect_version=None` is unconditional, `0` requires an unused key, and a
-positive version must match. `valid_until` takes an aware `datetime`; omitting
+Omitting both preconditions is unconditional. `expect_version=0` requires an
+unused key, and a positive version must match. Pass `expect_memory_id=row.id`
+with `expect_version=row.version` when saving a fetched row. A missing or
+recreated row returns `failed_precondition` even if the version could match. `valid_until` takes an aware `datetime`; omitting
 it clears expiration on a put. A put refreshes verification. An identical
 put leaves the update timestamp and version unchanged.
 `memory_get`, operator `recall_context`, tree listings and searches do not
@@ -315,8 +317,9 @@ The tree defaults to 200 rows per page, also the maximum, and large rows can
 shorten pages. `memory_tree` collects the pages; `memory_tree_page` returns
 one response and its continuation. A row marked `truncated` retains its
 full byte `size` and includes `truncation_hint`; open it using `memory_get`. Pass the same query with the returned
-`next_page_token` until empty. The optional `expired_only`, `unverified_since`
-and `unread_since` filters combine across the requested subtree. Pages are
+`next_page_token` until empty. The optional `expired_only`, `unverified_since`,
+`unread_since` and `meta` filters combine across the requested subtree. `meta`
+is a JSON object containment predicate, for example `meta={"tag": "prune"}`. Pages are
 live, not a snapshot. A move with `expect_source_id` fails with
 `failed_precondition` rather than moving a replacement row.
 

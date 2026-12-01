@@ -267,12 +267,12 @@ func TestMemoryEditReplacesUniqueMatch(t *testing.T) {
 func TestMemoryEditRefusesMissingAndAmbiguous(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n", Body: "one two two"}, recall.PutOpts{})
+	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n", Body: "one two two aaa"}, recall.PutOpts{})
 	for _, tc := range []struct {
 		name, old, new string
 		want           error
 	}{
-		{"missing-row", "one", "new", recall.ErrNotFound}, {"n", "absent", "new", recall.ErrEditNoMatch}, {"n", "two", "new", recall.ErrEditAmbiguous}, {"n", "one", "one", recall.ErrEditNoop},
+		{"missing-row", "one", "new", recall.ErrNotFound}, {"n", "absent", "new", recall.ErrEditNoMatch}, {"n", "two", "new", recall.ErrEditAmbiguous}, {"n", "one", "one", recall.ErrEditNoop}, {"n", "aa", "new", recall.ErrEditAmbiguous},
 	} {
 		_, err := st.EditMemory(t.Context(), owner, "p", tc.name, tc.old, tc.new, recall.Writer{})
 		c.True(errors.Is(err, tc.want), "edit %s %q: %v", tc.name, tc.old, err)

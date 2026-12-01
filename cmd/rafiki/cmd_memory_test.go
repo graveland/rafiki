@@ -41,12 +41,13 @@ func TestMemoryCLIFlags(t *testing.T) {
 		err := root.Execute()
 		return out.String(), err
 	}
-	out, err := run("put", "project", "note", "--body", "body", "--meta", `{"x":1}`, "--expect-version", "0", "--valid-until", "2027-01-02T03:04:05Z", "-J")
+	out, err := run("put", "project", "note", "--body", "body", "--meta", `{"x":1}`, "--expect-version", "0", "--expect-memory-id", "test-id", "--valid-until", "2027-01-02T03:04:05Z", "-J")
 	ck.NoError(err, "%s", out)
 	put, ok := (<-stub.requests).(*pb.PutMemoryRequest)
 	ck.Eq(true, ok)
 	ck.NotNil(put.ExpectVersion)
 	ck.Eq(int64(0), put.GetExpectVersion())
+	ck.Eq("test-id", put.GetExpectMemoryId())
 	ck.Eq(time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC), put.GetValidUntil().AsTime())
 	ck.Eq(`{"x":1}`, put.GetMetaJson())
 	var saved pb.PutMemoryResponse
@@ -56,6 +57,7 @@ func TestMemoryCLIFlags(t *testing.T) {
 	ck.NoError(err)
 	put = (<-stub.requests).(*pb.PutMemoryRequest)
 	ck.Eq((*int64)(nil), put.ExpectVersion)
+	ck.Eq((*string)(nil), put.ExpectMemoryId)
 	ck.Eq(false, put.GetValidUntil().IsValid())
 	out, err = run("tree", "child", "--depth", "3", "--omit-body", "--page-size=1", "--expired-only", "--unverified-since=2026-01-01T00:00:00Z", "--unread-since=2026-01-02T00:00:00Z", "-j")
 	ck.NoError(err)

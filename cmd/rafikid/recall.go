@@ -322,13 +322,14 @@ func (b *recallBinding) memoryWriter(ctx context.Context) recall.Writer {
 	return recall.Writer{ChildID: b.childID, ConversationID: tools.ConversationIDFromContext(ctx)}
 }
 
-func (b *recallBinding) MemoryPutOpts(ctx context.Context, path, name, body string, meta json.RawMessage, validUntil *time.Time, expectVersion *int64) (recall.Memory, error) {
+func (b *recallBinding) MemoryPutOpts(ctx context.Context, path, name, body string, meta json.RawMessage, validUntil *time.Time, opts recall.PutOpts) (recall.Memory, error) {
 	if len(meta) == 0 {
 		meta = json.RawMessage("{}")
 	}
+	opts.Writer = b.memoryWriter(ctx)
 	return b.st.PutMemory(ctx, b.owner, recall.Memory{
 		Path: path, Name: name, Body: body, Meta: meta, ValidUntil: validUntil,
-	}, recall.PutOpts{ExpectVersion: expectVersion, Writer: b.memoryWriter(ctx)})
+	}, opts)
 }
 
 func (b *recallBinding) MemoryGet(ctx context.Context, path, name string) (recall.Memory, error) {

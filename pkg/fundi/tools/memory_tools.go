@@ -12,7 +12,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
-const memoryPutDescription = `Save or replace one memory at path/name. A memory holds one idea, ideally 2 to 4 KiB and at most 16 KiB: large documents belong in a repo or URL, so store a short description of the document (what it is, what it decides, the words someone would search for) and point at it with meta.ref, e.g. {"ref": {"kind": "file", "repo": "rafiki", "path": "docs/plans/x.md", "commit": "<hash>"}}. Search before writing; name by subject (postgres-version), not by event, so a repeat write updates the same entry. Pass expect_version (the version you read) to refuse if someone else changed it; an identical body, meta and valid_until only marks the memory verified. This is a whole replacement: omitting valid_until clears any expiry.`
+const memoryPutDescription = `Save or replace one memory at path/name. A memory holds one idea, ideally 2 to 4 KiB and at most 16 KiB: large documents belong in a repo or URL, so store a short description of the document (what it is, what it decides, the words someone would search for) and point at it with meta.ref, e.g. {"ref": {"kind": "file", "repo": "rafiki", "path": "docs/plans/x.md", "commit": "<hash>"}}. Search before writing; name by subject (postgres-version), not by event, so a repeat write updates the same entry. Pass expect_version (the version you read) to refuse if someone else changed it. Pass expect_memory_id (the id from memory_get) to refuse a missing or recreated row; an identical body, meta and valid_until only marks the memory verified. This is a whole replacement: omitting valid_until clears any expiry.`
 
 const memoryGetDescription = "Fetch one memory you saved: its full body, metadata " +
 	"and timestamps. Errors if no memory lives at that path and name."
@@ -113,6 +113,7 @@ func (MemoryPutBlueprint) InputSchema() Schema {
 			{Name: "meta", Type: "object",
 				Description: "Optional JSON object with arbitrary metadata for the memory."},
 			{Name: "expect_version", Type: "integer", Description: "Optional expected version; 0 requires that the memory does not exist."},
+			{Name: "expect_memory_id", Type: "string", Description: "Optional live memory UUID from memory_get. Use with expect_version when saving an existing row."},
 			{Name: "valid_until", Type: "string", Description: "Optional expiry as an RFC3339 timestamp."},
 		},
 		Required: []string{"path", "name", "body"},
@@ -134,12 +135,13 @@ type memoryPutTool struct {
 }
 
 type memoryPutInput struct {
-	Path          string          `json:"path"`
-	Name          string          `json:"name"`
-	Body          string          `json:"body"`
-	Meta          json.RawMessage `json:"meta"`
-	ExpectVersion *int64          `json:"expect_version"`
-	ValidUntil    rfc3339Time     `json:"valid_until"`
+	Path           string          `json:"path"`
+	Name           string          `json:"name"`
+	Body           string          `json:"body"`
+	Meta           json.RawMessage `json:"meta"`
+	ExpectVersion  *int64          `json:"expect_version"`
+	ExpectMemoryID *string         `json:"expect_memory_id"`
+	ValidUntil     rfc3339Time     `json:"valid_until"`
 }
 
 func (t *memoryPutTool) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
@@ -163,7 +165,7 @@ func (t *memoryPutTool) Execute(ctx context.Context, input ToolInput) (ToolResul
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("memory_put: %w", err)
 	}
-	m, err := t.recall.MemoryPutOpts(ctx, in.Path, in.Name, in.Body, meta, in.ValidUntil.Time, in.ExpectVersion)
+	m, err := t.recall.MemoryPutOpts(ctx, in.Path, in.Name, in.Body, meta, in.ValidUntil.Time, recall.PutOpts{ExpectVersion: in.ExpectVersion, ExpectMemoryID: in.ExpectMemoryID})
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("memory_put: %w", err)
 	}
@@ -502,7 +504,7 @@ type memoryPathsInput struct {
 
 func memoryPathsBlueprint() Tool {
 	return memoryBlueprint[memoryPathsInput]{name: "memory_paths",
-		description: "List the paths under a prefix with how many memories each holds, without bodies. Look here before choosing a path for a new memory, so facts land where others already keep them.",
+		description: "List the paths under a prefix with how many memories each holds, without bodies. Includes task ledgers; set a prefix or depth to shorten a root listing. Look here before choosing a path for a new memory, so facts land where others already keep them.",
 		schema: Schema{Type: "object", Properties: []SchemaProperty{
 			{Name: "prefix", Type: "string", Description: "Path prefix to list; omit for all paths."},
 			{Name: "depth", Type: "integer", Description: "How deep under the prefix to list; 0 = unlimited."},

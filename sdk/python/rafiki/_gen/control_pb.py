@@ -5979,6 +5979,7 @@ class MemoryTreeRequest:
     expired_only: bool = False
     unverified_since: Optional[datetime.datetime] = None
     unread_since: Optional[datetime.datetime] = None
+    meta_json: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -5998,6 +5999,8 @@ class MemoryTreeRequest:
             out["unverifiedSince"] = _ts_out(self.unverified_since)
         if self.unread_since is not None:
             out["unreadSince"] = _ts_out(self.unread_since)
+        if self.meta_json != "":
+            out["metaJson"] = self.meta_json
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryTreeRequest":
@@ -6026,6 +6029,9 @@ class MemoryTreeRequest:
         _v = _d.get("unreadSince")
         if _v is not None:
             obj.unread_since = _ts_in(_v, "unreadSince")
+        _v = _d.get("metaJson")
+        if _v is not None:
+            obj.meta_json = _v
         return obj
 
 @dataclasses.dataclass
@@ -6129,6 +6135,7 @@ class PutMemoryRequest:
     meta_json: str = ""
     expect_version: Optional[int] = None
     valid_until: Optional[datetime.datetime] = None
+    expect_memory_id: Optional[str] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -6144,6 +6151,8 @@ class PutMemoryRequest:
             out["expectVersion"] = str(self.expect_version)
         if self.valid_until is not None:
             out["validUntil"] = _ts_out(self.valid_until)
+        if self.expect_memory_id is not None:
+            out["expectMemoryId"] = self.expect_memory_id
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "PutMemoryRequest":
@@ -6166,6 +6175,9 @@ class PutMemoryRequest:
         _v = _d.get("validUntil")
         if _v is not None:
             obj.valid_until = _ts_in(_v, "validUntil")
+        _v = _d.get("expectMemoryId")
+        if _v is not None:
+            obj.expect_memory_id = _v
         return obj
 
 @dataclasses.dataclass

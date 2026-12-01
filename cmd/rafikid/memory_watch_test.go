@@ -152,9 +152,9 @@ func TestRecallRuntimeStoreIsObserved(t *testing.T) {
 	caller := server.WithIdentity(ctx, &server.Identity{UserID: owner, Via: server.ProvenanceUser})
 	adapter := connectRecall{c: c}
 	m := recall.Memory{Path: "project", Name: "n", Body: "user write"}
-	_, err := adapter.PutMemory(caller, m, nil)
+	_, err := adapter.PutMemory(caller, m, recall.PutOpts{})
 	ck.NoError(err)
-	_, err = adapter.PutMemory(caller, m, nil)
+	_, err = adapter.PutMemory(caller, m, recall.PutOpts{})
 	ck.NoError(err)
 	binding := newRecallBinding(c, users.Identity{UserID: owner}, "c_writer")
 	tool, err := (tools.MemoryPutBlueprint{}).Materialize(tools.ToolOpts{Recall: binding})
@@ -328,7 +328,7 @@ func TestWatchObservedWritesReachWorkerAndInbox(t *testing.T) {
 		clk.Advance(6 * time.Second)
 	}
 	for _, name := range []string{"first", "second"} {
-		_, err := adapter.PutMemory(caller, recall.Memory{Path: watched, Name: name, Body: name}, nil)
+		_, err := adapter.PutMemory(caller, recall.Memory{Path: watched, Name: name, Body: name}, recall.PutOpts{})
 		ck.NoError(err)
 		awaitPush()
 	}

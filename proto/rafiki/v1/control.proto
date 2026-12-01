@@ -2133,6 +2133,7 @@ message MemoryTreeRequest {
   bool expired_only = 6;
   google.protobuf.Timestamp unverified_since = 7; // Effective verification strictly before this time.
   google.protobuf.Timestamp unread_since = 8; // No read timestamp, or strictly before this time.
+  string meta_json = 9; // JSON object containment filter; empty means no filter.
 }
 message MemoryTreeResponse {
   repeated MemoryRow memories = 1;
@@ -2159,8 +2160,9 @@ message PutMemoryRequest {
   string name = 2;
   string body = 3;
   string meta_json = 4; // must be valid JSON; empty means "{}"
-  optional int64 expect_version = 5; // absent = unconditional; 0 = must not exist
+  optional int64 expect_version = 5; // absent = no version check; 0 = must not exist
   google.protobuf.Timestamp valid_until = 6; // absent clears expiration
+  optional string expect_memory_id = 7; // Live memory UUID; checked together with expect_version.
 }
 message PutMemoryResponse { MemoryRow memory = 1; }
 message DeleteMemoryRequest {

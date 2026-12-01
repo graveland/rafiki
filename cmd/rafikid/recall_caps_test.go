@@ -172,7 +172,7 @@ func TestRecallSearchOffMemoryToolsStillWork(t *testing.T) {
 	m := connectRecall{c: &Controller{recall: rt}}
 
 	// The Connect face.
-	mem, err := m.PutMemory(ctx, recall.Memory{Path: "proj", Name: "note", Body: "b"}, nil)
+	mem, err := m.PutMemory(ctx, recall.Memory{Path: "proj", Name: "note", Body: "b"}, recall.PutOpts{})
 	c.NoError(err, "PutMemory with search off")
 	c.Eq("u-bob", fs.putOwner, "PutMemory owner")
 	c.Eq("m-id", mem.ID, "PutMemory result")
@@ -188,7 +188,7 @@ func TestRecallSearchOffMemoryToolsStillWork(t *testing.T) {
 	// The in-process tool face (the fundi child's binding), same runtime shape.
 	b := bindingWith(fs, users.Identity{UserID: "u-bob"})
 	b.searchOff = true
-	_, err = b.MemoryPutOpts(ctx, "proj", "note2", "body", nil, nil, nil)
+	_, err = b.MemoryPutOpts(ctx, "proj", "note2", "body", nil, nil, recall.PutOpts{})
 	c.NoError(err, "binding MemoryPut with search off")
 	c.Eq("u-bob", fs.putOwner, "binding MemoryPut owner")
 	c.NoError(b.MemoryDelete(ctx, "proj", "note2"), "binding MemoryDelete with search off")

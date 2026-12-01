@@ -427,3 +427,95 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.NoError(get(foreign, "p.a.foreign", "private"))
 	ck.NoError(get(owner, "p", "a"))
 }
+
+func TestMemoryRPCPutExpectMemoryID(t *testing.T) {
+	ck := assert.NewAborting(t)
+	d, _ := bootMCPChildDaemon(t)
+	owner := d.createMCPUser(t)
+	ctx := t.Context()
+	client := d.connectClient()
+	put := func(body, meta string, id *string, version *int64, expiry *timestamppb.Timestamp) (*pb.PutMemoryResponse, error) {
+		res, err := client.PutMemory(ctx, authorize(owner, connect.NewRequest(&pb.PutMemoryRequest{
+			Path: "draft", Name: "note", Body: body, MetaJson: meta,
+			ExpectMemoryId: id, ExpectVersion: version, ValidUntil: expiry,
+		})))
+		if err != nil {
+			return nil, err
+		}
+		return res.Msg, nil
+	}
+	base, err := put("original", `{"source":"old"}`, nil, nil, nil)
+	ck.NoError(err)
+	_, err = client.DeleteMemory(ctx, authorize(owner, connect.NewRequest(&pb.DeleteMemoryRequest{Path: "draft", Name: "note"})))
+	ck.NoError(err)
+	expiry := timestamppb.New(time.Unix(1800000000, 0))
+	replacement, err := put("replacement", `{"source":"new"}`, nil, nil, expiry)
+	ck.NoError(err)
+	old, current := base.GetMemory(), replacement.GetMemory()
+	ck.Eq(old.GetVersion(), current.GetVersion())
+	ck.NotEq(old.GetId(), current.GetId())
+	_, err = put("stale draft", old.GetMetaJson(), &old.Id, &old.Version, nil)
+	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "a same-version replacement must reject a stale draft")
+	_, err = put("wrong version", "", &current.Id, new(current.Version+1), nil)
+	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "a matching ID still requires the version to match")
+	got, err := client.GetMemory(ctx, authorize(owner, connect.NewRequest(&pb.GetMemoryRequest{Path: "draft", Name: "note"})))
+	ck.NoError(err)
+	ck.True(proto.Equal(current, got.Msg.GetMemory()), "the replacement and its metadata must stay intact")
+	_, err = put("stale draft", "", new(string), nil, nil)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "an explicit empty ID is not omission")
+}
+
+func TestMemoryRPCMetaTreeFilter(t *testing.T) {
+	ck := assert.NewAborting(t)
+	d, _ := bootMCPChildDaemon(t)
+	owner, foreign := d.createMCPUser(t), d.createMCPUser(t)
+	ctx := t.Context()
+	client := d.connectClient()
+	put := func(token, path, meta string) {
+		_, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{Path: path, Name: "n", Body: "body", MetaJson: meta})))
+		ck.NoError(err)
+	}
+	const filter = `{"tag":{"prune":true}}`
+	put(owner, "branch.a", `{"tag":{"prune":true},"keep":"extra"}`)
+	put(owner, "branch.b", `{"tag":{"prune":false}}`)
+	put(owner, "branch.z.deep", filter)
+	put(owner, "other", filter)
+	put(foreign, "branch.foreign", filter)
+	call := func(meta, token string, limit int32) (*pb.MemoryTreeResponse, error) {
+		res, err := client.MemoryTree(ctx, authorize(owner, connect.NewRequest(&pb.MemoryTreeRequest{
+			Path: "branch", MetaJson: meta, PageToken: token, Limit: limit,
+		})))
+		if err != nil {
+			return nil, err
+		}
+		return res.Msg, nil
+	}
+	t.Run("subtree", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		page, err := call(filter, "", 1)
+		ck.NoError(err)
+		ck.Len(page.GetMemories(), 1)
+		ck.Eq("branch.a", page.GetMemories()[0].GetPath())
+		ck.NotEq("", page.GetNextPageToken())
+		page, err = call(filter, page.GetNextPageToken(), 1)
+		ck.NoError(err)
+		ck.Len(page.GetMemories(), 1)
+		ck.Eq("branch.z.deep", page.GetMemories()[0].GetPath())
+		ck.Eq("", page.GetNextPageToken())
+	})
+	t.Run("invalid", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		for _, meta := range []string{`{"tag":`, `[]`, `null`} {
+			_, err := call(meta, "", 0)
+			ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "invalid meta_json: %s", meta)
+		}
+	})
+	t.Run("cursor", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		first, err := call(filter, "", 1)
+		ck.NoError(err)
+		ck.NotEq("", first.GetNextPageToken())
+		_, err = call(`{"tag":{"prune":false}}`, first.GetNextPageToken(), 1)
+		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "a different predicate must invalidate the token")
+	})
+}

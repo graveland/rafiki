@@ -82,6 +82,8 @@ var (
 	ErrSourceID         = errors.New("recall: expect_source_id must be a UUID")
 	ErrTreePage         = errors.New("recall: invalid memory tree page")
 	ErrPathsPageTimeout = errors.New("memory path page timed out")
+	ErrMemoryID         = errors.New("recall: expect_memory_id must be a UUID")
+	ErrMemoryIDMismatch = errors.New("recall: memory incarnation changed")
 	ErrVersionMismatch  = errors.New("recall: memory version mismatch")
 	ErrExists           = errors.New("recall: memory already exists")
 	ErrEditEmptyMatch   = errors.New("recall: old_string must not be empty")
@@ -99,11 +101,13 @@ type Writer struct {
 
 // PutOpts controls a whole-body write.
 type PutOpts struct {
-	// ExpectVersion nil: unconditional upsert. Pointer to 0: the memory must
+	// ExpectVersion nil: no version check. Pointer to 0: the memory must
 	// not exist (ErrExists otherwise). Pointer to n > 0: the live row must be
 	// at version n (ErrVersionMismatch otherwise, also when no live row).
 	ExpectVersion *int64
-	Writer        Writer
+	// ExpectMemoryID requires the locked live row to have this UUID.
+	ExpectMemoryID *string
+	Writer         Writer
 }
 
 // TreeOpts controls a subtree listing. OmitBody replaces Body with its first
@@ -117,6 +121,7 @@ type TreeOpts struct {
 	ExpiredOnly     bool
 	UnverifiedSince *time.Time
 	UnreadSince     *time.Time
+	MetaJSON        string `json:",omitempty"` // JSON object containment; empty means no filter.
 }
 
 const TreePageLimit = 200

@@ -1167,6 +1167,12 @@ except ConnectError as exc:
 else:
     raise AssertionError("explicit expect_version=0 was not enforced")
 assert c.memory_get("sdk", "note").id == row.id
+try:
+    c.memory_put("sdk", "note", "unconditional?", expect_memory_id="")
+except ConnectError as exc:
+    assert exc.code == "invalid_argument", exc
+else:
+    raise AssertionError("explicit empty expect_memory_id was treated as omission")
 assert c.memory_get("sdk", "note").read_at is None
 assert c.memory_edit("sdk", "note", "fixture", "revised").version == 2
 assert c.memory_append("sdk", "note", "tail").version == 3
@@ -1185,7 +1191,8 @@ page = c.memory_tree_page("sdk", limit=1, unverified_since=cutoff, unread_since=
 assert [m.id for m in page.memories] == [row.id] and page.next_page_token, page
 last = c.memory_tree_page("sdk", limit=1, page_token=page.next_page_token, unverified_since=cutoff, unread_since=cutoff)
 assert [m.id for m in last.memories] == [copy.id] and not last.next_page_token, last
-assert [m.id for m in c.memory_tree("sdk", limit=1, unverified_since=cutoff, unread_since=cutoff)] == [row.id, copy.id]
+assert [m.id for m in c.memory_tree("sdk", limit=1, unverified_since=cutoff, unread_since=cutoff, meta={"test": True})] == [row.id, copy.id]
+assert not c.memory_tree("sdk", meta={"test": False})
 assert not c.memory_tree("sdk", expired_only=True)
 try:
     c.memory_move("sdk", "note", "sdk.archive", "moved", expect_source_id=copy.id)

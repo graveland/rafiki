@@ -62,7 +62,10 @@ the `--*-since` options take RFC3339 cutoffs and exclude rows at the cutoff.
 Each page sees current rows, not a snapshot shared across pages. A row too large to fit in full is marked
 truncated; use `rafiki memory get` to open it. To move only the displayed row, pass its UUID
 as `rafiki memory mv --expect-source-id UUID`; a replacement at the same key
-is not moved.
+is not moved. When saving a fetched memory, pass `rafiki memory put
+--expect-memory-id UUID --expect-version N` so a deleted and recreated row
+is not overwritten, even if the version matches. Use `memory_get`'s `id` and
+`version` for the analogous `memory_put` tool arguments.
 
 `rafiki memory paths --children` lists immediate child paths, including paths
 that have memories or task ledgers only deeper down. Each row reports separate

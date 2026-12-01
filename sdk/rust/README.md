@@ -593,10 +593,14 @@ to point to a larger document. Puts under `child` require `child.c_<id>`,
 while reads, tree listings, and deletes still accept bare `child` and legacy
 child paths. A put updates the live row in place, clears any expiry, and
 refreshes verification. An identical put leaves the update timestamp unchanged.
+In `PutMemoryRequest`, set `expect_memory_id: Some(row.id)` alongside
+`expect_version: Some(row.version)` to reject a missing or replaced row
+with `failed_precondition` even when the version matches.
 `GetMemory`, operator `RecallContext`, tree listings and searches do not
 refresh `read_at`. Child credentials can refresh it with `RecallContext`.
 `MemoryTreeRequest` supports `expired_only`, `unverified_since` and
-`unread_since` filters across the subtree. Set `limit: 200` (the maximum) or a
+`unread_since` filters across the subtree, plus a `meta_json` JSON object
+containment filter (empty string means no metadata filter). Set `limit: 200` (the maximum) or a
 smaller positive value to request pages. Zero without a filter or page token
 preserves the unpaged listing. Large rows can shorten pages; an oversized
 row marked `truncated` retains its full byte `size` and carries a

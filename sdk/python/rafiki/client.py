@@ -980,17 +980,20 @@ class Client:
         limit: int = 0, page_token: str = "", expired_only: bool = False,
         unverified_since: "datetime.datetime | None" = None,
         unread_since: "datetime.datetime | None" = None,
+        meta: "dict | None" = None,
     ) -> _gen.control_pb.MemoryTreeResponse:
         """Read one page without refreshing read timestamps.
 
         Reuse the query with ``next_page_token`` until it is empty. The limit
         is 200 by default and at most 200, and large rows can shorten pages.
-        Each page sees current rows, not a snapshot of the first page.
+        ``meta`` filters by JSON object containment. Each page sees current
+        rows, not a snapshot of the first page.
         """
         req = _gen.control_pb.MemoryTreeRequest(
             path=path, depth=depth, omit_body=omit_body, limit=200 if limit == 0 else limit,
             page_token=page_token, expired_only=expired_only,
             unverified_since=unverified_since, unread_since=unread_since,
+            meta_json="" if meta is None else json.dumps(meta),
         )
         return self._call("MemoryTree", req, _gen.control_pb.MemoryTreeResponse)
 
@@ -999,6 +1002,7 @@ class Client:
         limit: int = 0, expired_only: bool = False,
         unverified_since: "datetime.datetime | None" = None,
         unread_since: "datetime.datetime | None" = None,
+        meta: "dict | None" = None,
     ) -> "list[_gen.control_pb.MemoryRow]":
         """Collect every page under ``path`` (empty means the owner root).
 
@@ -1011,7 +1015,7 @@ class Client:
             page = self.memory_tree_page(
                 path, depth=depth, omit_body=omit_body, limit=limit, page_token=token,
                 expired_only=expired_only, unverified_since=unverified_since,
-                unread_since=unread_since,
+                unread_since=unread_since, meta=meta,
             )
             rows.extend(page.memories)
             if not page.next_page_token:
@@ -1023,6 +1027,7 @@ class Client:
     def memory_put(
         self, path: str, name: str, body: str, meta=None, *,
         expect_version: "int | None" = None,
+        expect_memory_id: "str | None" = None,
         valid_until: "datetime.datetime | None" = None,
     ) -> _gen.control_pb.MemoryRow:
         """Save or replace a memory at ``(path, name)`` under the caller's
@@ -1031,10 +1036,12 @@ class Client:
         to point to a larger document. Puts under ``child`` require
         ``child.c_<id>``; reads, listings, and deletes accept legacy paths.
         A put replaces the live row in place, sets expiry (None clears it), and refreshes
-        verification. An identical put leaves the update timestamp unchanged."""
+        verification. An identical put leaves the update timestamp unchanged.
+        Pass ``expect_memory_id`` with the read version to refuse a missing or
+        recreated row, even if its version matches."""
         req = _gen.control_pb.PutMemoryRequest(
             path=path, name=name, body=body, meta_json="" if meta is None else json.dumps(meta),
-            expect_version=expect_version, valid_until=valid_until
+            expect_version=expect_version, expect_memory_id=expect_memory_id, valid_until=valid_until,
         )
         return self._call("PutMemory", req, _gen.control_pb.PutMemoryResponse).memory
 

@@ -874,3 +874,22 @@ async fn install_executor_carries_the_mode_and_decodes_the_install_facts() {
         .expect("an InstallExecutorRequest");
     assert_eq!(decoded, request, "mode encodes verbatim");
 }
+
+#[test]
+fn memory_preconditions_and_filter_round_trip() {
+    for expect_memory_id in [None, Some(String::new()), Some("row".into())] {
+        let put = pb::PutMemoryRequest {
+            expect_version: Some(0),
+            expect_memory_id,
+            ..Default::default()
+        };
+        let decoded = pb::PutMemoryRequest::decode(put.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, put);
+    }
+    let tree = pb::MemoryTreeRequest {
+        meta_json: r#"{"tag":"prune"}"#.into(),
+        ..Default::default()
+    };
+    let decoded = pb::MemoryTreeRequest::decode(tree.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded, tree);
+}

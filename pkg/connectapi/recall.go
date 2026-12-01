@@ -26,7 +26,7 @@ type RecallManager interface {
 	RecallContext(ctx context.Context, id string, before, after, maxChars int) (string, error)
 	GetMemory(ctx context.Context, path, name string) (recall.Memory, error)
 	MemoryTree(ctx context.Context, path string, opts recall.TreeOpts) (recall.TreePage, error)
-	PutMemory(ctx context.Context, m recall.Memory, expectVersion *int64) (recall.Memory, error)
+	PutMemory(ctx context.Context, m recall.Memory, opts recall.PutOpts) (recall.Memory, error)
 	DeleteMemory(ctx context.Context, path, name string) error
 	EditMemory(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error)
 	AppendMemory(ctx context.Context, path, name, text string) (recall.Memory, error)
@@ -85,11 +85,11 @@ func recallError(err error) error {
 	switch {
 	case errors.Is(err, recall.ErrNotFound):
 		return connect.NewError(connect.CodeNotFound, err)
-	case errors.Is(err, recall.ErrVersionMismatch), errors.Is(err, recall.ErrSourceMismatch):
+	case errors.Is(err, recall.ErrVersionMismatch), errors.Is(err, recall.ErrSourceMismatch), errors.Is(err, recall.ErrMemoryIDMismatch):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, recall.ErrExists):
 		return connect.NewError(connect.CodeAlreadyExists, err)
-	case errors.Is(err, recall.ErrTreePage), errors.Is(err, recall.ErrSourceID), errors.Is(err, recall.ErrExpectedCount), errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrNoOwner), errors.Is(err, recall.ErrBodyTooLarge),
+	case errors.Is(err, recall.ErrTreePage), errors.Is(err, recall.ErrSourceID), errors.Is(err, recall.ErrMemoryID), errors.Is(err, recall.ErrExpectedCount), errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrNoOwner), errors.Is(err, recall.ErrBodyTooLarge),
 		errors.Is(err, recall.ErrEditNoMatch), errors.Is(err, recall.ErrEditAmbiguous),
 		errors.Is(err, recall.ErrEditNoop), errors.Is(err, recall.ErrEditEmptyMatch):
 		return connect.NewError(connect.CodeInvalidArgument, err)
@@ -254,10 +254,10 @@ func (s *Server) MemoryTree(
 		return nil, err
 	}
 	page, err := m.MemoryTree(ctx, req.Msg.GetPath(), recall.TreeOpts{
-		LegacyUnpaged: req.Msg.GetLimit() == 0 && req.Msg.GetPageToken() == "" && !req.Msg.GetExpiredOnly() && unverified == nil && unread == nil,
+		LegacyUnpaged: req.Msg.GetLimit() == 0 && req.Msg.GetPageToken() == "" && !req.Msg.GetExpiredOnly() && unverified == nil && unread == nil && req.Msg.GetMetaJson() == "",
 		Depth:         int(req.Msg.GetDepth()), OmitBody: req.Msg.GetOmitBody(),
 		Limit: int(req.Msg.GetLimit()), PageToken: req.Msg.GetPageToken(),
-		ExpiredOnly: req.Msg.GetExpiredOnly(), UnverifiedSince: unverified, UnreadSince: unread,
+		ExpiredOnly: req.Msg.GetExpiredOnly(), UnverifiedSince: unverified, UnreadSince: unread, MetaJSON: req.Msg.GetMetaJson(),
 	})
 	if err != nil {
 		return nil, recallError(err)
@@ -292,7 +292,7 @@ func (s *Server) PutMemory(
 		Name: req.Msg.GetName(),
 		Body: req.Msg.GetBody(),
 		Meta: meta, ValidUntil: validUntil,
-	}, req.Msg.ExpectVersion)
+	}, recall.PutOpts{ExpectVersion: req.Msg.ExpectVersion, ExpectMemoryID: req.Msg.ExpectMemoryId})
 	if err != nil {
 		return nil, recallError(err)
 	}

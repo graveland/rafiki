@@ -173,7 +173,8 @@ func newMemoryPutCmd() *cobra.Command {
 	cmd.Flags().StringVar(&body, "body", "", "memory body text")
 	cmd.Flags().StringVar(&file, "file", "", "read the body from a file (- reads stdin)")
 	cmd.Flags().StringVar(&meta, "meta", "", "metadata as a JSON object")
-	cmd.Flags().Int64("expect-version", 0, "require this version (0 = must not exist; omit for unconditional put)")
+	cmd.Flags().Int64("expect-version", 0, "require this version (0 = must not exist)")
+	cmd.Flags().String("expect-memory-id", "", "require this live memory UUID, even if the version matches")
 	cmd.Flags().String("valid-until", "", "expiration in RFC3339 (omit to clear)")
 	return cmd
 }
@@ -219,6 +220,10 @@ func memoryPutRequest(cmd *cobra.Command, path, name, body, file, meta string) (
 			return nil, err
 		}
 		req.ExpectVersion = &version
+	}
+	if cmd.Flags().Changed("expect-memory-id") {
+		id, _ := cmd.Flags().GetString("expect-memory-id")
+		req.ExpectMemoryId = &id
 	}
 	if cmd.Flags().Changed("valid-until") {
 		raw, _ := cmd.Flags().GetString("valid-until")

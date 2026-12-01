@@ -29,12 +29,15 @@ const (
 
 // MemoryTree returns a bounded keyset page over the owner's live subtree.
 func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.TreeOpts) (recall.TreePage, error) {
-	if o.LegacyUnpaged {
+	if o.LegacyUnpaged && o.MetaJSON == "" {
 		return s.memoryTreeUnpaged(ctx, owner, path, o)
 	}
 	b, err := treeSubtree(owner, path, o.Depth)
 	if err != nil {
 		return recall.TreePage{}, err
+	}
+	if o.MetaJSON != "" && (!strings.HasPrefix(strings.TrimSpace(o.MetaJSON), "{") || !json.Valid([]byte(o.MetaJSON))) {
+		return recall.TreePage{}, fmt.Errorf("%w: meta_json must be a JSON object", recall.ErrTreePage)
 	}
 	limit := o.Limit
 	if limit < 0 || limit > recall.TreePageLimit {
@@ -58,6 +61,9 @@ func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.Tre
 			return recall.TreePage{}, err
 		}
 		asOf = cursor
+	}
+	if o.MetaJSON != "" {
+		b.WriteString(` AND meta @> ` + b.arg(o.MetaJSON) + `::jsonb`)
 	}
 	if o.ExpiredOnly {
 		b.WriteString(` AND valid_until <= ` + b.arg(asOf))

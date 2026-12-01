@@ -3227,6 +3227,9 @@ pub struct MemoryTreeRequest {
     /// No read timestamp, or strictly before this time.
     #[prost(message, optional, tag = "8")]
     pub unread_since: ::core::option::Option<::prost_types::Timestamp>,
+    /// JSON object containment filter; empty means no filter.
+    #[prost(string, tag = "9")]
+    pub meta_json: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryTreeResponse {
@@ -3270,12 +3273,15 @@ pub struct PutMemoryRequest {
     /// must be valid JSON; empty means "{}"
     #[prost(string, tag = "4")]
     pub meta_json: ::prost::alloc::string::String,
-    /// absent = unconditional; 0 = must not exist
+    /// absent = no version check; 0 = must not exist
     #[prost(int64, optional, tag = "5")]
     pub expect_version: ::core::option::Option<i64>,
     /// absent clears expiration
     #[prost(message, optional, tag = "6")]
     pub valid_until: ::core::option::Option<::prost_types::Timestamp>,
+    /// Live memory UUID; checked together with expect_version.
+    #[prost(string, optional, tag = "7")]
+    pub expect_memory_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PutMemoryResponse {

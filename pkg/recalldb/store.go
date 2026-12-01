@@ -265,7 +265,7 @@ func (s *Store) memoryTx(ctx context.Context, fn func(pgx.Tx) (recall.Memory, er
 	return out, nil
 }
 
-// PutMemory writes on the live key, optionally comparing the locked row's version.
+// PutMemory writes on the live key, optionally checking the locked row's ID and version.
 func (s *Store) PutMemory(ctx context.Context, owner string, m recall.Memory, o recall.PutOpts) (recall.Memory, error) {
 	if err := validMemoryKey(owner, m.Path, m.Name); err != nil {
 		return recall.Memory{}, err
@@ -276,8 +276,16 @@ func (s *Store) PutMemory(ctx context.Context, owner string, m recall.Memory, o 
 	if err := recall.ValidWritePath(m.Path); err != nil {
 		return recall.Memory{}, err
 	}
+	var expected uuid.UUID
+	if o.ExpectMemoryID != nil {
+		var err error
+		expected, err = uuid.Parse(*o.ExpectMemoryID)
+		if err != nil {
+			return recall.Memory{}, recall.ErrMemoryID
+		}
+	}
 	m.Version = 1
-	if o.ExpectVersion == nil {
+	if o.ExpectVersion == nil && o.ExpectMemoryID == nil {
 		return writeMemory(ctx, s.pool, memoryUpsert, owner, m, o.Writer)
 	}
 	return s.memoryTx(ctx, func(tx pgx.Tx) (recall.Memory, error) {
@@ -285,6 +293,12 @@ func (s *Store) PutMemory(ctx context.Context, owner string, m recall.Memory, o 
 		missing := errors.Is(err, recall.ErrNotFound)
 		if err != nil && !missing {
 			return recall.Memory{}, err
+		}
+		if o.ExpectMemoryID != nil && (missing || current.ID != expected.String()) {
+			return recall.Memory{}, recall.ErrMemoryIDMismatch
+		}
+		if o.ExpectVersion == nil {
+			return writeMemory(ctx, tx, memoryUpsert, owner, m, o.Writer)
 		}
 		want := *o.ExpectVersion
 		if want == 0 {
@@ -313,11 +327,11 @@ func (s *Store) EditMemory(ctx context.Context, owner, path, name, oldString, ne
 		if oldString == "" {
 			return recall.Memory{}, recall.ErrEditEmptyMatch
 		}
-		switch strings.Count(m.Body, oldString) {
-		case 0:
+		first := strings.Index(m.Body, oldString)
+		if first < 0 {
 			return recall.Memory{}, recall.ErrEditNoMatch
-		case 1:
-		default:
+		}
+		if strings.Contains(m.Body[first+1:], oldString) {
 			return recall.Memory{}, recall.ErrEditAmbiguous
 		}
 		if oldString == newString {
@@ -326,7 +340,7 @@ func (s *Store) EditMemory(ctx context.Context, owner, path, name, oldString, ne
 		if err := checkMemorySize(len(m.Body) - len(oldString) + len(newString)); err != nil {
 			return recall.Memory{}, err
 		}
-		m.Body = strings.Replace(m.Body, oldString, newString, 1)
+		m.Body = m.Body[:first] + newString + m.Body[first+len(oldString):]
 		return writeMemory(ctx, tx, memoryUpsert, owner, m, w)
 	})
 }

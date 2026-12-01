@@ -128,12 +128,13 @@ func (m connectRecall) MemoryTree(ctx context.Context, path string, opts recall.
 }
 
 // PutMemory saves a memory owned by the caller.
-func (m connectRecall) PutMemory(ctx context.Context, mem recall.Memory, expectVersion *int64) (recall.Memory, error) {
+func (m connectRecall) PutMemory(ctx context.Context, mem recall.Memory, opts recall.PutOpts) (recall.Memory, error) {
 	rt, err := m.runtime()
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	return rt.st.PutMemory(ctx, recallIdentity(ctx).UserID, mem, recall.PutOpts{ExpectVersion: expectVersion, Writer: memoryWriter(ctx)})
+	opts.Writer = memoryWriter(ctx)
+	return rt.st.PutMemory(ctx, recallIdentity(ctx).UserID, mem, opts)
 }
 
 // DeleteMemory tombstones the caller's memory at (path, name).

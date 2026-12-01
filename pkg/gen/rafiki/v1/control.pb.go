@@ -12655,6 +12655,7 @@ type MemoryTreeRequest struct {
 	ExpiredOnly     bool                   `protobuf:"varint,6,opt,name=expired_only,json=expiredOnly,proto3" json:"expired_only,omitempty"`
 	UnverifiedSince *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=unverified_since,json=unverifiedSince,proto3" json:"unverified_since,omitempty"` // Effective verification strictly before this time.
 	UnreadSince     *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=unread_since,json=unreadSince,proto3" json:"unread_since,omitempty"`             // No read timestamp, or strictly before this time.
+	MetaJson        string                 `protobuf:"bytes,9,opt,name=meta_json,json=metaJson,proto3" json:"meta_json,omitempty"`                      // JSON object containment filter; empty means no filter.
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -12743,6 +12744,13 @@ func (x *MemoryTreeRequest) GetUnreadSince() *timestamppb.Timestamp {
 		return x.UnreadSince
 	}
 	return nil
+}
+
+func (x *MemoryTreeRequest) GetMetaJson() string {
+	if x != nil {
+		return x.MetaJson
+	}
+	return ""
 }
 
 type MemoryTreeResponse struct {
@@ -12934,15 +12942,16 @@ func (x *TreeChange) GetAt() *timestamppb.Timestamp {
 }
 
 type PutMemoryRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	Body          string                 `protobuf:"bytes,3,opt,name=body,proto3" json:"body,omitempty"`
-	MetaJson      string                 `protobuf:"bytes,4,opt,name=meta_json,json=metaJson,proto3" json:"meta_json,omitempty"`                       // must be valid JSON; empty means "{}"
-	ExpectVersion *int64                 `protobuf:"varint,5,opt,name=expect_version,json=expectVersion,proto3,oneof" json:"expect_version,omitempty"` // absent = unconditional; 0 = must not exist
-	ValidUntil    *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=valid_until,json=validUntil,proto3" json:"valid_until,omitempty"`                 // absent clears expiration
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Path           string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Name           string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Body           string                 `protobuf:"bytes,3,opt,name=body,proto3" json:"body,omitempty"`
+	MetaJson       string                 `protobuf:"bytes,4,opt,name=meta_json,json=metaJson,proto3" json:"meta_json,omitempty"`                           // must be valid JSON; empty means "{}"
+	ExpectVersion  *int64                 `protobuf:"varint,5,opt,name=expect_version,json=expectVersion,proto3,oneof" json:"expect_version,omitempty"`     // absent = no version check; 0 = must not exist
+	ValidUntil     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=valid_until,json=validUntil,proto3" json:"valid_until,omitempty"`                     // absent clears expiration
+	ExpectMemoryId *string                `protobuf:"bytes,7,opt,name=expect_memory_id,json=expectMemoryId,proto3,oneof" json:"expect_memory_id,omitempty"` // Live memory UUID; checked together with expect_version.
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PutMemoryRequest) Reset() {
@@ -13015,6 +13024,13 @@ func (x *PutMemoryRequest) GetValidUntil() *timestamppb.Timestamp {
 		return x.ValidUntil
 	}
 	return nil
+}
+
+func (x *PutMemoryRequest) GetExpectMemoryId() string {
+	if x != nil && x.ExpectMemoryId != nil {
+		return *x.ExpectMemoryId
+	}
+	return ""
 }
 
 type PutMemoryResponse struct {
@@ -21572,7 +21588,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\"A\n" +
 	"\x11GetMemoryResponse\x12,\n" +
-	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"\xb8\x02\n" +
+	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"\xd5\x02\n" +
 	"\x11MemoryTreeRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x14\n" +
 	"\x05depth\x18\x02 \x01(\x05R\x05depth\x12\x1b\n" +
@@ -21582,7 +21598,8 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"page_token\x18\x05 \x01(\tR\tpageToken\x12!\n" +
 	"\fexpired_only\x18\x06 \x01(\bR\vexpiredOnly\x12E\n" +
 	"\x10unverified_since\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\x0funverifiedSince\x12=\n" +
-	"\funread_since\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\vunreadSince\"\x85\x01\n" +
+	"\funread_since\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\vunreadSince\x12\x1b\n" +
+	"\tmeta_json\x18\t \x01(\tR\bmetaJson\"\x85\x01\n" +
 	"\x12MemoryTreeResponse\x120\n" +
 	"\bmemories\x18\x01 \x03(\v2\x14.rafiki.v1.MemoryRowR\bmemories\x12&\n" +
 	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageTokenJ\x04\b\x03\x10\x04R\x0fremaining_count\"*\n" +
@@ -21597,7 +21614,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x0fwriter_child_id\x18\x05 \x01(\tR\rwriterChildId\x12\x1d\n" +
 	"\n" +
 	"first_line\x18\x06 \x01(\tR\tfirstLine\x12*\n" +
-	"\x02at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\x02at\"\xe7\x01\n" +
+	"\x02at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\x02at\"\xab\x02\n" +
 	"\x10PutMemoryRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -21605,8 +21622,10 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\tmeta_json\x18\x04 \x01(\tR\bmetaJson\x12*\n" +
 	"\x0eexpect_version\x18\x05 \x01(\x03H\x00R\rexpectVersion\x88\x01\x01\x12;\n" +
 	"\vvalid_until\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"validUntilB\x11\n" +
-	"\x0f_expect_version\"A\n" +
+	"validUntil\x12-\n" +
+	"\x10expect_memory_id\x18\a \x01(\tH\x01R\x0eexpectMemoryId\x88\x01\x01B\x11\n" +
+	"\x0f_expect_versionB\x13\n" +
+	"\x11_expect_memory_id\"A\n" +
 	"\x11PutMemoryResponse\x12,\n" +
 	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"=\n" +
 	"\x13DeleteMemoryRequest\x12\x12\n" +
