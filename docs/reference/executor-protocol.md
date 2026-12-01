@@ -1485,7 +1485,10 @@ relay authorization and leaves the exited child row and inbox intact.
 If a launch reply was lost, this same conditional request is safe. A missed
 or still-in-flight launch, an older executor without `ReapLaunch`, or a lost
 executor connection may leave termination unconfirmed. The daemon warns and
-never falls back to an unconditional reap as part of cleanup.
+never falls back to an unconditional reap as part of cleanup. A later
+explicit retry still uses the existing stale-host recovery path. This is an
+additive executor-admin RPC; ordinary launches and the existing RPCs keep
+their wire contract on both executor versions.
 
 
 ### Status

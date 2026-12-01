@@ -104,7 +104,7 @@ func (a *cancelAfterDarajaLaunch) Launch(ctx context.Context, req *connect.Reque
 }
 
 func TestDarajaRelaunchCancellationReapsLaunchedProcess(t *testing.T) {
-	for _, mode := range []string{"resume", "respawn", "lost-ack"} {
+	for _, mode := range []string{"resume", "respawn", "lost-ack", "older-executor"} {
 		t.Run(mode, func(t *testing.T) { testDarajaRelaunchCleanup(t, mode) })
 	}
 }
@@ -131,7 +131,14 @@ func testDarajaRelaunchCleanup(t *testing.T, mode string) {
 	defer relay.wg.Wait()
 	defer relay.conns.Range(func(k, _ any) bool { _ = k.(net.Conn).Close(); return true })
 	mux := http.NewServeMux()
-	mux.Handle(adminpbconnect.NewAdminServiceHandler(relay))
+	adminPath, adminHandler := adminpbconnect.NewAdminServiceHandler(relay)
+	mux.Handle(adminPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if mode == "older-executor" && r.URL.Path == adminpbconnect.AdminServiceReapLaunchProcedure {
+			http.NotFound(w, r)
+			return
+		}
+		adminHandler.ServeHTTP(w, r)
+	}))
 	mux.Handle(executorpbconnect.NewExecutorServiceHandler(execServer))
 	pool := execpool.New(nil)
 	ctrl.execPool, ctrl.execPoolConn = pool, pool
@@ -169,7 +176,13 @@ func testDarajaRelaunchCleanup(t *testing.T, mode string) {
 	status, err := admin.Status(t.Context(), connect.NewRequest(&adminpb.StatusRequest{ChildId: id}))
 	ck.NoError(err)
 	ck.True(status.Msg.GetKnown(), "must have reached real Admin.Launch")
-	ck.False(status.Msg.GetRunning(), "canceled relaunch leaked the executor process")
+	if mode == "older-executor" {
+		// This fake host cannot exit on relay revocation. A still-running
+		// process proves cleanup did not fall back to legacy Reap by ID.
+		ck.True(status.Msg.GetRunning(), "legacy executor got an unconditional reap during cleanup")
+	} else {
+		ck.False(status.Msg.GetRunning(), "canceled relaunch leaked the executor process")
+	}
 	_, err = remote.ClientFor(id)
 	ck.True(err != nil, "failed launch still has a live relay")
 	snap, ok := ctrl.st.Get(id)
