@@ -101,7 +101,7 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 	p.BaseURL, p.APIKeyEnv, p.Fallback = srv.URL, "", nil
 	f.ctrl.providers.Providers["anthropic"] = p
 
-	checkPrompt := func(id, want string, legacyRecall ...bool) {
+	checkPrompt := func(id, want string, legacyRecall bool) {
 		t.Helper()
 		ck.NoError(f.ctrl.Send(id, json.RawMessage(`{"type":"prompt","message":"test prompt"}`)))
 		select {
@@ -113,7 +113,7 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 			} else {
 				ck.NotStrContains(system, "# Memory\n")
 				ck.StrContains(system, "caller appendix")
-				ck.Eq(len(legacyRecall) > 0, strings.Contains(system, "## Recall\n"))
+				ck.Eq(legacyRecall, strings.Contains(system, "## Recall\n"))
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("no model request")
@@ -133,12 +133,12 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 	ck.Eq(recall.RuleGitConfig, block.Rule)
 	ck.StrContains(block.Body, "old demo hook")
 	ck.StrContains(block.Body, "child."+res.ChildID)
-	checkPrompt(res.ChildID, block.Body)
+	checkPrompt(res.ChildID, block.Body, false)
 	kill(res.ChildID)
 	putSpawnMemory(t, f, "projects.demo", "new demo hook")
 	_, err = f.ctrl.Resume(ctx, res.ChildID, "")
 	ck.NoError(err)
-	checkPrompt(res.ChildID, block.Body)
+	checkPrompt(res.ChildID, block.Body, false)
 	ck.Eq(block.Body, readSpawnMemoryBlock(t, f, res.ChildID).Body)
 	kill(res.ChildID)
 
@@ -146,7 +146,9 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 		name, tools string
 		owner       users.Identity
 	}{
-		{"no memory tools", "recall,task_list", owner}, {"ownerless", "", users.Identity{}},
+		{"without memory_put", "memory_get,recall,recall_context,task_list", owner},
+		{"without memory_get", "memory_put,recall,recall_context,task_list", owner},
+		{"ownerless", "", users.Identity{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := req
@@ -156,7 +158,7 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 			b := readSpawnMemoryBlock(t, f, result.ChildID)
 			ck.False(b.Eligible)
 			ck.Eq("", b.Body)
-			checkPrompt(result.ChildID, "")
+			checkPrompt(result.ChildID, "", false)
 			kill(result.ChildID)
 		})
 	}
@@ -165,7 +167,7 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 	f.ctrl.recall = nil
 	legacy, err := f.ctrl.Spawn(ctx, req, owner)
 	ck.NoError(err)
-	checkPrompt(legacy.ChildID, "")
+	checkPrompt(legacy.ChildID, "", false)
 	kill(legacy.ChildID)
 	f.ctrl.recall = runtime
 	_, found, err := runtime.render.MemoryBlock(ctx, legacy.ChildID)

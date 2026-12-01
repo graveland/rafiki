@@ -19,14 +19,25 @@ func envKeys(env []string) map[string]string {
 	return out
 }
 
-// No proxy configured must mean no behaviour change at all. This is what makes
-// the feature safe to ship: an install that has not opted in is untouched.
-func TestProxyChildEnv_NothingWhenNoFaceAndNoOverride(t *testing.T) {
+// Managed Claude disables native auto memory independently of proxy routing.
+func TestProxyChildEnv_NoFaceAndNoOverride(t *testing.T) {
 	t.Setenv(paths.URL, "")
-	ctl := &Controller{} // no face started
-	for _, kind := range []string{protocol.KindClaude, protocol.KindFundi} {
-		env, vals := ctl.proxyChildEnv(protocol.SpawnRequest{Kind: kind}, "c_1")
-		assert.NewCollecting(t).False(env != nil || vals.MCPConfig != "" || vals.ModelArgs != nil, "kind %q with no proxy configured: got env %v / vals %+v, want neither", kind, env, vals)
+	ctl := &Controller{}
+	for _, tc := range []struct {
+		kind    string
+		wantEnv []string
+	}{
+		{protocol.KindClaude, []string{"CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"}},
+		{protocol.KindFundi, nil},
+		{protocol.KindScript, nil},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			c := assert.NewCollecting(t)
+			env, vals := ctl.proxyChildEnv(protocol.SpawnRequest{Kind: tc.kind}, "c_1")
+			c.EqDeep(tc.wantEnv, env, "environment additions with no proxy")
+			c.Eq("", vals.MCPConfig, "no proxy MCP config")
+			c.Nil(vals.ModelArgs, "no proxy model override")
+		})
 	}
 }
 

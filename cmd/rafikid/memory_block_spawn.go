@@ -137,8 +137,11 @@ func (c *Controller) fundiSpawnMemoryBlock(ctx context.Context, req protocol.Spa
 	} else if c.execPool == nil {
 		lookup = localProjectFacts(req.Cwd)
 	}
-	return c.spawnMemoryBlock(ctx, req, childID, owner,
-		opts.Recall != nil && opts.AllowsBuiltin((tools.MemoryPutBlueprint{}).Name()),
+	// The rendered directions name both tools: one saves the memory and
+	// the other reads the indexed body before the child relies on it.
+	memoryTools := opts.Recall != nil && opts.AllowsBuiltin((tools.MemoryPutBlueprint{}).Name()) &&
+		opts.AllowsBuiltin((tools.MemoryGetBlueprint{}).Name())
+	return c.spawnMemoryBlock(ctx, req, childID, owner, memoryTools,
 		opts.AllowsBuiltin((tools.TaskListBlueprint{}).Name()), sandbox, lookup)
 }
 

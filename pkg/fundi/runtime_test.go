@@ -625,18 +625,18 @@ func TestBuildRuntimeLeavesProcessEnvUntouched(t *testing.T) {
 type fakeRecallBinding struct{ tools.RecallBinding }
 
 // TestRecallSectionFromRuntimeOptions pins the RuntimeOptions -> Config ->
-// SysPromptConfig hop end to end: a non-nil Recall binding puts the recall
-// section in the request the model actually receives, and a nil one leaves it
-// out. The assembled prompt has no direct accessor, so this reads it off the
-// request captured by a sender injected for the child's provider.
+// SysPromptConfig hop end to end: only an owned child with a wired binding
+// gets recall guidance. Inspect the actual model request via the child's
+// injected provider sender.
 func TestRecallSectionFromRuntimeOptions(t *testing.T) {
 	c := assert.NewAborting(t)
 	silenceSlog(t)
 
-	systemText := func(binding tools.RecallBinding) string {
+	systemText := func(owner string, binding tools.RecallBinding) string {
 		sender := newCapturingSender(t, sampleEndTurn)
 		opts := fakeRuntimeOptions(t, t.TempDir())
 		opts.FakeTurns = ""
+		opts.OwnerUserID = owner
 		opts.Recall = binding
 		opts.ProviderSenders = map[string]llm.Sender{"anthropic": sender}
 
@@ -656,11 +656,9 @@ func TestRecallSectionFromRuntimeOptions(t *testing.T) {
 		return sb.String()
 	}
 
-	withRecall := systemText(fakeRecallBinding{})
-	withoutRecall := systemText(nil)
-
-	c.StrContains(withRecall, "## Recall", "a non-nil Recall binding must produce the recall section; got")
-	c.NotStrContains(withoutRecall, "## Recall", "a nil Recall binding must not produce the recall section; got")
+	c.StrContains(systemText("owner", fakeRecallBinding{}), "## Recall", "an owned child with a wired binding gets recall guidance")
+	c.NotStrContains(systemText("owner", nil), "## Recall", "an unwired child gets no recall guidance")
+	c.NotStrContains(systemText("", fakeRecallBinding{}), "## Recall", "an ownerless child gets no recall guidance")
 }
 
 // TestRecallSectionGatedOnFilteredToolSet pins that the recall nudge follows the
@@ -672,11 +670,13 @@ func TestRecallSectionGatedOnFilteredToolSet(t *testing.T) {
 	c := assert.NewAborting(t)
 	silenceSlog(t)
 
-	systemText := func(toolAllowlist string) string {
+	systemText := func(toolAllowlist string, noBuiltinTools bool) string {
 		sender := newCapturingSender(t, sampleEndTurn)
 		opts := fakeRuntimeOptions(t, t.TempDir())
 		opts.FakeTurns = ""
+		opts.OwnerUserID = "owner"
 		opts.Recall = fakeRecallBinding{}
+		opts.NoBuiltinTools = noBuiltinTools
 		opts.Tools = toolAllowlist
 		opts.ProviderSenders = map[string]llm.Sender{"anthropic": sender}
 
@@ -696,11 +696,14 @@ func TestRecallSectionGatedOnFilteredToolSet(t *testing.T) {
 		return sb.String()
 	}
 
-	allowed := systemText("")
-	stripped := systemText("read")
-
-	c.StrContains(allowed, "## Recall", "a non-nil binding with no allowlist must keep the recall section; got")
-	c.NotStrContains(stripped, "## Recall", "an allowlist that strips recall must silence the section; got")
+	c.StrContains(systemText("", false), "## Recall", "no allowlist keeps recall guidance")
+	c.NotStrContains(systemText("read", false), "## Recall", "stripping recall and memory tools silences guidance")
+	c.NotStrContains(systemText("memory_get,recall,recall_context", false), "## Recall", "retaining recall without memory_put is insufficient")
+	c.NotStrContains(systemText("memory_get,memory_put,recall_context", false), "## Recall", "retaining memory_put without recall is insufficient")
+	c.NotStrContains(systemText("memory_get,memory_put,recall", false), "## Recall", "retaining recall without recall_context is insufficient")
+	c.NotStrContains(systemText("memory_put,recall,recall_context", false), "## Recall", "retaining memory_put without memory_get is insufficient")
+	c.StrContains(systemText("memory_get,memory_put,recall,recall_context", false), "## Recall", "retaining memory and recall tools keeps legacy guidance")
+	c.NotStrContains(systemText("", true), "## Recall", "disabling built-ins silences recall guidance")
 }
 
 // TestWaitSectionFollowsFilteredToolSet pins that the waiting rule is gated on

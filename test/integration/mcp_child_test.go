@@ -52,6 +52,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"go.graveland.dev/rafiki/pkg/claudeargv"
@@ -540,58 +541,83 @@ func TestMCPChildSessionNotShared(t *testing.T) {
 // surface.
 func TestMCPChildArgvFlagsSurviveDaraja(t *testing.T) {
 	t.Parallel()
-	c := assert.NewCollecting(t)
 	d, dumps := bootMCPChildDaemon(t)
+	pool, err := pgxpool.New(t.Context(), os.Getenv("RAFIKI_TEST_DSN"))
+	assert.NewAborting(t).NoError(err)
+	t.Cleanup(pool.Close)
+	_, token := createRecallUser(t, pool, "mcp-argv-"+uniqueSuffix(), false)
 
-	const wantPrompt = "integration-test system prompt appendix"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	resp, err := d.control(t).Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{
-		Cwd:                "/tmp",
-		NoSession:          true,
-		Kind:               "claude",
-		Model:              "anthropic/sonnet-latest",
-		AppendSystemPrompt: wantPrompt,
-		ExtraArgs:          []string{"--foo", "bar"},
-	}))
-	c.Require().NoError(err, "spawn (claude, argv flags) failed")
-	childID := resp.Msg.GetChildId()
-	c.Require().NotEq("", childID, "spawn returned empty childId")
+	for _, tc := range []struct{ name, token string }{
+		{name: "ownerless"}, {name: "eligible", token: token},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewCollecting(t)
+			const wantPrompt = "integration-test system prompt appendix"
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			resp, err := d.control(t).Spawn(ctx, authorize(tc.token, connect.NewRequest(&rafikiv1.SpawnRequest{
+				Cwd:                "/tmp",
+				NoSession:          true,
+				Kind:               "claude",
+				Model:              "anthropic/sonnet-latest",
+				AppendSystemPrompt: wantPrompt,
+				ExtraArgs:          []string{"--foo", "bar"},
+			})))
+			c.Require().NoError(err, "spawn (claude, argv flags) failed")
+			childID := resp.Msg.GetChildId()
+			c.Require().NotEq("", childID, "spawn returned empty childId")
 
-	dump := waitClaudeDump(t, d, dumps, childID)
-	for _, want := range []string{"--append-system-prompt-file", "--foo", "bar"} {
-		c.Contains(dump.argv, want, "claude argv")
+			dump := waitClaudeDump(t, d, dumps, childID)
+			for _, want := range []string{"--append-system-prompt-file", "--foo", "bar"} {
+				c.Contains(dump.argv, want, "claude argv")
+			}
+			c.NotContains(dump.argv, "--append-system-prompt", "claude argv: the appendix must ride --append-system-prompt-file, not the inline flag")
+			// The caller's appendix and the daemon's coordination prompt ride ONE
+			// staged FILE (--append-system-prompt is last-wins, so the merge must be one
+			// text; a second element would silently drop one of the two), which keeps
+			// the text off argv where `ps` shows it. The coordination prompt rides
+			// because this daemon serves the proxy face, so the child carries the MCP
+			// agent-control surface the prompt names.
+			appendPath := argvValue(dump.argv, "--append-system-prompt-file")
+			c.Require().NotEq("", appendPath, "claude argv has no --append-system-prompt-file value")
+			appendContent, err := os.ReadFile(appendPath)
+			c.Require().NoError(err, "read staged appendix %s", appendPath)
+			appendFlags := 0
+			for _, arg := range dump.argv {
+				if arg == "--append-system-prompt-file" {
+					appendFlags++
+				}
+			}
+			c.Eq(1, appendFlags, "staged appendix flag count")
+			c.Eq(1, strings.Count(string(appendContent), wantPrompt), "caller appendix count")
+			if tc.token != "" {
+				c.True(strings.HasPrefix(string(appendContent), claudeargv.CoordinationPrompt+"\n\n"+wantPrompt+"\n\n# Memory\n"), "eligible launch must carry full coordination, then caller appendix, then memory")
+			} else {
+				before, rest, found := strings.Cut(claudeargv.CoordinationPrompt, " If recall tools")
+				c.Require().True(found, "missing opening boundary of the recall nudge")
+				_, after, found := strings.Cut(rest, " For work due at a TIME")
+				c.Require().True(found, "missing closing boundary of the recall nudge")
+				c.Eq(before+" For work due at a TIME"+after+"\n\n"+wantPrompt, string(appendContent), "ownerless launch must omit only memory guidance")
+			}
+
+			// The same dump pins the security invariant on the real launch: the
+			// per-child secret travels by ENVIRONMENT only. It must appear in the env
+			// half and never in the argv half, whose --mcp-config points at a staged
+			// file carrying only the ${RAFIKI_MCP_TOKEN} placeholder (ps renders argv
+			// world-readable).
+			tok := dump.envValue("RAFIKI_MCP_TOKEN")
+			c.Require().NotEq("", tok, "the child's environment carries no RAFIKI_MCP_TOKEN")
+			c.NotContains(dump.argv, tok, "the per-child MCP secret appears in the child's argv")
+			var mcpPath string
+			for _, a := range dump.argv {
+				if v, ok := strings.CutPrefix(a, "--mcp-config="); ok {
+					mcpPath = v
+				}
+			}
+			c.Require().NotEq("", mcpPath, "claude argv has no --mcp-config= element")
+			mcpContent, err := os.ReadFile(mcpPath)
+			c.Require().NoError(err, "read staged MCP config %s", mcpPath)
+			c.StrContains(string(mcpContent), "${RAFIKI_MCP_TOKEN}", "staged MCP config")
+		})
 	}
-	c.NotContains(dump.argv, "--append-system-prompt", "claude argv: the appendix must ride --append-system-prompt-file, not the inline flag")
-	// The caller's appendix and the daemon's coordination prompt ride ONE
-	// staged FILE (--append-system-prompt is last-wins, so the merge must be one
-	// text; a second element would silently drop one of the two), which keeps
-	// the text off argv where `ps` shows it. The coordination prompt rides
-	// because this daemon serves the proxy face, so the child carries the MCP
-	// agent-control surface the prompt names.
-	appendPath := argvValue(dump.argv, "--append-system-prompt-file")
-	c.Require().NotEq("", appendPath, "claude argv has no --append-system-prompt-file value")
-	appendContent, err := os.ReadFile(appendPath)
-	c.Require().NoError(err, "read staged appendix %s", appendPath)
-	c.StrContains(string(appendContent), wantPrompt, "staged appendix")
-	c.StrContains(string(appendContent), claudeargv.CoordinationPrompt, "staged appendix")
-
-	// The same dump pins the security invariant on the real launch: the
-	// per-child secret travels by ENVIRONMENT only. It must appear in the env
-	// half and never in the argv half, whose --mcp-config points at a staged
-	// file carrying only the ${RAFIKI_MCP_TOKEN} placeholder (ps renders argv
-	// world-readable).
-	tok := dump.envValue("RAFIKI_MCP_TOKEN")
-	c.Require().NotEq("", tok, "the child's environment carries no RAFIKI_MCP_TOKEN")
-	c.NotContains(dump.argv, tok, "the per-child MCP secret appears in the child's argv")
-	var mcpPath string
-	for _, a := range dump.argv {
-		if v, ok := strings.CutPrefix(a, "--mcp-config="); ok {
-			mcpPath = v
-		}
-	}
-	c.Require().NotEq("", mcpPath, "claude argv has no --mcp-config= element")
-	mcpContent, err := os.ReadFile(mcpPath)
-	c.Require().NoError(err, "read staged MCP config %s", mcpPath)
-	c.StrContains(string(mcpContent), "${RAFIKI_MCP_TOKEN}", "staged MCP config")
 }

@@ -920,6 +920,10 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		}
 	}
 
+	// Only offer the legacy nudge to memory-capable children that can also search and expand hits.
+	recallGuidance := opts.OwnerUserID != "" && registry.Retains((tools.MemoryGetBlueprint{}).Name()) &&
+		registry.Retains((tools.MemoryPutBlueprint{}).Name()) && registry.Retains((tools.RecallBlueprint{}).Name()) &&
+		registry.Retains((tools.RecallContextBlueprint{}).Name())
 	cfg := Config{
 		Model:                  opts.Model,
 		ThinkingBudget:         opts.ThinkingBudget,
@@ -932,7 +936,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		PrefillTools:           prefillTools,
 		ContextFiles:           contextFiles,
 		SkillsInventory:        skills.SkillsInventory(discovered),
-		Recall:                 opts.OwnerUserID != "" && registry.Retains((tools.MemoryPutBlueprint{}).Name()) && registry.Retains((tools.RecallBlueprint{}).Name()),
+		Recall:                 recallGuidance,
 		Wait:                   canWait(registry),
 		Outcome:                canReport(registry),
 		Cwd:                    opts.Cwd,
