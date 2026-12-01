@@ -2460,6 +2460,8 @@ message ResumeRequest {
 
 message ResumeResponse {
   string child_id = 1;
+  // Non-fatal diagnostics for a successful relaunch.
+  repeated string warnings = 2;
 }
 
 // CloseAllExitedRequest mirrors protocol.ForgetAllExitedRequest.

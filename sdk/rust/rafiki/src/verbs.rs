@@ -195,6 +195,7 @@ impl Client {
         self.unary("Close", req).await
     }
 
+    /// Resume an exited child. Check `response.warnings` for non-fatal diagnostics.
     pub async fn resume(&self, req: &pb::ResumeRequest) -> Result<pb::ResumeResponse, Error> {
         self.unary("Resume", req).await
     }

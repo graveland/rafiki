@@ -272,6 +272,8 @@ func TypeName(ev *rafikiv1.Event) string {
 		return "child_closed"
 	case *rafikiv1.Event_MessageDelivered:
 		return "message_delivered"
+	case *rafikiv1.Event_Warning:
+		return "warning"
 	case *rafikiv1.Event_Error:
 		return "error"
 	case *rafikiv1.Event_Retry:

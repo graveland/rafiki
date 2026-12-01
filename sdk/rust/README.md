@@ -71,6 +71,10 @@ normal token for a local daemon.
 
 ## Verbs
 
+`resume` returns the existing child ID plus `ResumeResponse.warnings` for
+non-fatal relaunch diagnostics. A follow stream can also receive `Warning`
+events for internal restarts and aborts.
+
 Typed wrappers over `Client::unary` and `Client::server_stream`, taking and
 returning the generated `pb::` types: `get_history`, `list_conversations`, `stream_events(req,
 idle)`, `follow_events(req, policy)` (see below), `send`, `note(child_id, text)`, `spawn`, `get_child`, `list_children`, `kill`, `close`,

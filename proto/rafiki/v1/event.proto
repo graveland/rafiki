@@ -213,6 +213,11 @@ message TasksChanged {
   repeated TaskChange tasks = 2;
 }
 
+// WarningEvent is an operator diagnostic, not conversation input or a turn failure.
+message WarningEvent {
+  string message = 1;
+}
+
 message ErrorEvent {
   string code = 1;
   string message = 2;
@@ -445,5 +450,6 @@ message Event {
     ChildClosed child_closed = 29;
     SystemMessage system_message = 30;
     MessageDelivered message_delivered = 31;
+    WarningEvent warning = 32;
   }
 }

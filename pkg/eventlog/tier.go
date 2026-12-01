@@ -44,6 +44,7 @@ var durableTypes = map[string]bool{
 	"tool_execution_start": true,
 	"tool_execution_end":   true,
 	"error":                true,
+	"warning":              true,
 	"retry":                true,
 	"compaction_boundary":  true,
 	"script_report":        true,

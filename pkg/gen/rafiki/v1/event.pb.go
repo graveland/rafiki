@@ -1300,6 +1300,51 @@ func (x *TasksChanged) GetTasks() []*TaskChange {
 	return nil
 }
 
+// WarningEvent is an operator diagnostic, not conversation input or a turn failure.
+type WarningEvent struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Message       string                 `protobuf:"bytes,1,opt,name=message,proto3" json:"message,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WarningEvent) Reset() {
+	*x = WarningEvent{}
+	mi := &file_rafiki_v1_event_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WarningEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WarningEvent) ProtoMessage() {}
+
+func (x *WarningEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_event_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WarningEvent.ProtoReflect.Descriptor instead.
+func (*WarningEvent) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *WarningEvent) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
 type ErrorEvent struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Code          string                 `protobuf:"bytes,1,opt,name=code,proto3" json:"code,omitempty"`
@@ -1310,7 +1355,7 @@ type ErrorEvent struct {
 
 func (x *ErrorEvent) Reset() {
 	*x = ErrorEvent{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[17]
+	mi := &file_rafiki_v1_event_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1322,7 +1367,7 @@ func (x *ErrorEvent) String() string {
 func (*ErrorEvent) ProtoMessage() {}
 
 func (x *ErrorEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[17]
+	mi := &file_rafiki_v1_event_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1335,7 +1380,7 @@ func (x *ErrorEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ErrorEvent.ProtoReflect.Descriptor instead.
 func (*ErrorEvent) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{17}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ErrorEvent) GetCode() string {
@@ -1374,7 +1419,7 @@ type ToolExecutionStart struct {
 
 func (x *ToolExecutionStart) Reset() {
 	*x = ToolExecutionStart{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[18]
+	mi := &file_rafiki_v1_event_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1386,7 +1431,7 @@ func (x *ToolExecutionStart) String() string {
 func (*ToolExecutionStart) ProtoMessage() {}
 
 func (x *ToolExecutionStart) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[18]
+	mi := &file_rafiki_v1_event_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1399,7 +1444,7 @@ func (x *ToolExecutionStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ToolExecutionStart.ProtoReflect.Descriptor instead.
 func (*ToolExecutionStart) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{18}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ToolExecutionStart) GetToolUseId() string {
@@ -1436,7 +1481,7 @@ type ToolExecutionEnd struct {
 
 func (x *ToolExecutionEnd) Reset() {
 	*x = ToolExecutionEnd{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[19]
+	mi := &file_rafiki_v1_event_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1448,7 +1493,7 @@ func (x *ToolExecutionEnd) String() string {
 func (*ToolExecutionEnd) ProtoMessage() {}
 
 func (x *ToolExecutionEnd) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[19]
+	mi := &file_rafiki_v1_event_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1461,7 +1506,7 @@ func (x *ToolExecutionEnd) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ToolExecutionEnd.ProtoReflect.Descriptor instead.
 func (*ToolExecutionEnd) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{19}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ToolExecutionEnd) GetToolUseId() string {
@@ -1511,7 +1556,7 @@ type Retry struct {
 
 func (x *Retry) Reset() {
 	*x = Retry{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[20]
+	mi := &file_rafiki_v1_event_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1523,7 +1568,7 @@ func (x *Retry) String() string {
 func (*Retry) ProtoMessage() {}
 
 func (x *Retry) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[20]
+	mi := &file_rafiki_v1_event_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1536,7 +1581,7 @@ func (x *Retry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Retry.ProtoReflect.Descriptor instead.
 func (*Retry) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{20}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *Retry) GetAttempt() int32 {
@@ -1598,7 +1643,7 @@ type ChildSpawned struct {
 
 func (x *ChildSpawned) Reset() {
 	*x = ChildSpawned{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[21]
+	mi := &file_rafiki_v1_event_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1610,7 +1655,7 @@ func (x *ChildSpawned) String() string {
 func (*ChildSpawned) ProtoMessage() {}
 
 func (x *ChildSpawned) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[21]
+	mi := &file_rafiki_v1_event_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1623,7 +1668,7 @@ func (x *ChildSpawned) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChildSpawned.ProtoReflect.Descriptor instead.
 func (*ChildSpawned) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{21}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *ChildSpawned) GetChildId() string {
@@ -1667,7 +1712,7 @@ type ChildExited struct {
 
 func (x *ChildExited) Reset() {
 	*x = ChildExited{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[22]
+	mi := &file_rafiki_v1_event_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1679,7 +1724,7 @@ func (x *ChildExited) String() string {
 func (*ChildExited) ProtoMessage() {}
 
 func (x *ChildExited) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[22]
+	mi := &file_rafiki_v1_event_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1692,7 +1737,7 @@ func (x *ChildExited) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChildExited.ProtoReflect.Descriptor instead.
 func (*ChildExited) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{22}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *ChildExited) GetChildId() string {
@@ -1740,7 +1785,7 @@ type ChildClosed struct {
 
 func (x *ChildClosed) Reset() {
 	*x = ChildClosed{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[23]
+	mi := &file_rafiki_v1_event_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1752,7 +1797,7 @@ func (x *ChildClosed) String() string {
 func (*ChildClosed) ProtoMessage() {}
 
 func (x *ChildClosed) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[23]
+	mi := &file_rafiki_v1_event_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1765,7 +1810,7 @@ func (x *ChildClosed) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChildClosed.ProtoReflect.Descriptor instead.
 func (*ChildClosed) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{23}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ChildClosed) GetAncestors() []string {
@@ -1803,7 +1848,7 @@ type CompactionBoundary struct {
 
 func (x *CompactionBoundary) Reset() {
 	*x = CompactionBoundary{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[24]
+	mi := &file_rafiki_v1_event_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1815,7 +1860,7 @@ func (x *CompactionBoundary) String() string {
 func (*CompactionBoundary) ProtoMessage() {}
 
 func (x *CompactionBoundary) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[24]
+	mi := &file_rafiki_v1_event_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1828,7 +1873,7 @@ func (x *CompactionBoundary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompactionBoundary.ProtoReflect.Descriptor instead.
 func (*CompactionBoundary) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{24}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *CompactionBoundary) GetTrigger() string {
@@ -1868,7 +1913,7 @@ type ScriptReport struct {
 
 func (x *ScriptReport) Reset() {
 	*x = ScriptReport{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[25]
+	mi := &file_rafiki_v1_event_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1880,7 +1925,7 @@ func (x *ScriptReport) String() string {
 func (*ScriptReport) ProtoMessage() {}
 
 func (x *ScriptReport) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[25]
+	mi := &file_rafiki_v1_event_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1893,7 +1938,7 @@ func (x *ScriptReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScriptReport.ProtoReflect.Descriptor instead.
 func (*ScriptReport) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{25}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ScriptReport) GetKind() string {
@@ -1926,7 +1971,7 @@ type ScriptOutput struct {
 
 func (x *ScriptOutput) Reset() {
 	*x = ScriptOutput{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[26]
+	mi := &file_rafiki_v1_event_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1938,7 +1983,7 @@ func (x *ScriptOutput) String() string {
 func (*ScriptOutput) ProtoMessage() {}
 
 func (x *ScriptOutput) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[26]
+	mi := &file_rafiki_v1_event_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1951,7 +1996,7 @@ func (x *ScriptOutput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScriptOutput.ProtoReflect.Descriptor instead.
 func (*ScriptOutput) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{26}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ScriptOutput) GetStream() string {
@@ -1992,7 +2037,7 @@ type OperatorState struct {
 
 func (x *OperatorState) Reset() {
 	*x = OperatorState{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[27]
+	mi := &file_rafiki_v1_event_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2004,7 +2049,7 @@ func (x *OperatorState) String() string {
 func (*OperatorState) ProtoMessage() {}
 
 func (x *OperatorState) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[27]
+	mi := &file_rafiki_v1_event_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2017,7 +2062,7 @@ func (x *OperatorState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperatorState.ProtoReflect.Descriptor instead.
 func (*OperatorState) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{27}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *OperatorState) GetDisplayState() string {
@@ -2064,7 +2109,7 @@ type MessageDelivered struct {
 
 func (x *MessageDelivered) Reset() {
 	*x = MessageDelivered{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[28]
+	mi := &file_rafiki_v1_event_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2076,7 +2121,7 @@ func (x *MessageDelivered) String() string {
 func (*MessageDelivered) ProtoMessage() {}
 
 func (x *MessageDelivered) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[28]
+	mi := &file_rafiki_v1_event_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2089,7 +2134,7 @@ func (x *MessageDelivered) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessageDelivered.ProtoReflect.Descriptor instead.
 func (*MessageDelivered) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{28}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *MessageDelivered) GetMessageId() string {
@@ -2150,6 +2195,7 @@ type Event struct {
 	//	*Event_ChildClosed
 	//	*Event_SystemMessage
 	//	*Event_MessageDelivered
+	//	*Event_Warning
 	Payload       isEvent_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2157,7 +2203,7 @@ type Event struct {
 
 func (x *Event) Reset() {
 	*x = Event{}
-	mi := &file_rafiki_v1_event_proto_msgTypes[29]
+	mi := &file_rafiki_v1_event_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2169,7 +2215,7 @@ func (x *Event) String() string {
 func (*Event) ProtoMessage() {}
 
 func (x *Event) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_event_proto_msgTypes[29]
+	mi := &file_rafiki_v1_event_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2182,7 +2228,7 @@ func (x *Event) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Event.ProtoReflect.Descriptor instead.
 func (*Event) Descriptor() ([]byte, []int) {
-	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{29}
+	return file_rafiki_v1_event_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *Event) GetChildId() string {
@@ -2402,6 +2448,15 @@ func (x *Event) GetMessageDelivered() *MessageDelivered {
 	return nil
 }
 
+func (x *Event) GetWarning() *WarningEvent {
+	if x != nil {
+		if x, ok := x.Payload.(*Event_Warning); ok {
+			return x.Warning
+		}
+	}
+	return nil
+}
+
 type isEvent_Payload interface {
 	isEvent_Payload()
 }
@@ -2490,6 +2545,10 @@ type Event_MessageDelivered struct {
 	MessageDelivered *MessageDelivered `protobuf:"bytes,31,opt,name=message_delivered,json=messageDelivered,proto3,oneof"`
 }
 
+type Event_Warning struct {
+	Warning *WarningEvent `protobuf:"bytes,32,opt,name=warning,proto3,oneof"`
+}
+
 func (*Event_UserMessage) isEvent_Payload() {}
 
 func (*Event_AssistantMessage) isEvent_Payload() {}
@@ -2531,6 +2590,8 @@ func (*Event_ChildClosed) isEvent_Payload() {}
 func (*Event_SystemMessage) isEvent_Payload() {}
 
 func (*Event_MessageDelivered) isEvent_Payload() {}
+
+func (*Event_Warning) isEvent_Payload() {}
 
 var File_rafiki_v1_event_proto protoreflect.FileDescriptor
 
@@ -2626,7 +2687,9 @@ const file_rafiki_v1_event_proto_rawDesc = "" +
 	"dropReason\"O\n" +
 	"\fTasksChanged\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12+\n" +
-	"\x05tasks\x18\x02 \x03(\v2\x15.rafiki.v1.TaskChangeR\x05tasks\":\n" +
+	"\x05tasks\x18\x02 \x03(\v2\x15.rafiki.v1.TaskChangeR\x05tasks\"(\n" +
+	"\fWarningEvent\x12\x18\n" +
+	"\amessage\x18\x01 \x01(\tR\amessage\":\n" +
 	"\n" +
 	"ErrorEvent\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x18\n" +
@@ -2684,7 +2747,7 @@ const file_rafiki_v1_event_proto_rawDesc = "" +
 	"\x03msg\x18\x03 \x01(\tR\x03msg\"1\n" +
 	"\x10MessageDelivered\x12\x1d\n" +
 	"\n" +
-	"message_id\x18\x01 \x01(\tR\tmessageId\"\xeb\v\n" +
+	"message_id\x18\x01 \x01(\tR\tmessageId\"\xa0\f\n" +
 	"\x05Event\x12\x19\n" +
 	"\bchild_id\x18\x01 \x01(\tR\achildId\x12\x1d\n" +
 	"\aordinal\x18\x02 \x01(\x05H\x01R\aordinal\x88\x01\x01\x12*\n" +
@@ -2711,7 +2774,8 @@ const file_rafiki_v1_event_proto_rawDesc = "" +
 	"\rtasks_changed\x18\x1c \x01(\v2\x17.rafiki.v1.TasksChangedH\x00R\ftasksChanged\x12;\n" +
 	"\fchild_closed\x18\x1d \x01(\v2\x16.rafiki.v1.ChildClosedH\x00R\vchildClosed\x12A\n" +
 	"\x0esystem_message\x18\x1e \x01(\v2\x18.rafiki.v1.SystemMessageH\x00R\rsystemMessage\x12J\n" +
-	"\x11message_delivered\x18\x1f \x01(\v2\x1b.rafiki.v1.MessageDeliveredH\x00R\x10messageDeliveredB\t\n" +
+	"\x11message_delivered\x18\x1f \x01(\v2\x1b.rafiki.v1.MessageDeliveredH\x00R\x10messageDelivered\x123\n" +
+	"\awarning\x18  \x01(\v2\x17.rafiki.v1.WarningEventH\x00R\awarningB\t\n" +
 	"\apayloadB\n" +
 	"\n" +
 	"\b_ordinalJ\x04\b\x03\x10\x04R\n" +
@@ -2739,7 +2803,7 @@ func file_rafiki_v1_event_proto_rawDescGZIP() []byte {
 }
 
 var file_rafiki_v1_event_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_rafiki_v1_event_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
+var file_rafiki_v1_event_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
 var file_rafiki_v1_event_proto_goTypes = []any{
 	(StopReason)(0),               // 0: rafiki.v1.StopReason
 	(*Usage)(nil),                 // 1: rafiki.v1.Usage
@@ -2759,22 +2823,23 @@ var file_rafiki_v1_event_proto_goTypes = []any{
 	(*ChildRenamed)(nil),          // 15: rafiki.v1.ChildRenamed
 	(*TaskChange)(nil),            // 16: rafiki.v1.TaskChange
 	(*TasksChanged)(nil),          // 17: rafiki.v1.TasksChanged
-	(*ErrorEvent)(nil),            // 18: rafiki.v1.ErrorEvent
-	(*ToolExecutionStart)(nil),    // 19: rafiki.v1.ToolExecutionStart
-	(*ToolExecutionEnd)(nil),      // 20: rafiki.v1.ToolExecutionEnd
-	(*Retry)(nil),                 // 21: rafiki.v1.Retry
-	(*ChildSpawned)(nil),          // 22: rafiki.v1.ChildSpawned
-	(*ChildExited)(nil),           // 23: rafiki.v1.ChildExited
-	(*ChildClosed)(nil),           // 24: rafiki.v1.ChildClosed
-	(*CompactionBoundary)(nil),    // 25: rafiki.v1.CompactionBoundary
-	(*ScriptReport)(nil),          // 26: rafiki.v1.ScriptReport
-	(*ScriptOutput)(nil),          // 27: rafiki.v1.ScriptOutput
-	(*OperatorState)(nil),         // 28: rafiki.v1.OperatorState
-	(*MessageDelivered)(nil),      // 29: rafiki.v1.MessageDelivered
-	(*Event)(nil),                 // 30: rafiki.v1.Event
-	nil,                           // 31: rafiki.v1.ChildClosed.LabelsEntry
-	(*durationpb.Duration)(nil),   // 32: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil), // 33: google.protobuf.Timestamp
+	(*WarningEvent)(nil),          // 18: rafiki.v1.WarningEvent
+	(*ErrorEvent)(nil),            // 19: rafiki.v1.ErrorEvent
+	(*ToolExecutionStart)(nil),    // 20: rafiki.v1.ToolExecutionStart
+	(*ToolExecutionEnd)(nil),      // 21: rafiki.v1.ToolExecutionEnd
+	(*Retry)(nil),                 // 22: rafiki.v1.Retry
+	(*ChildSpawned)(nil),          // 23: rafiki.v1.ChildSpawned
+	(*ChildExited)(nil),           // 24: rafiki.v1.ChildExited
+	(*ChildClosed)(nil),           // 25: rafiki.v1.ChildClosed
+	(*CompactionBoundary)(nil),    // 26: rafiki.v1.CompactionBoundary
+	(*ScriptReport)(nil),          // 27: rafiki.v1.ScriptReport
+	(*ScriptOutput)(nil),          // 28: rafiki.v1.ScriptOutput
+	(*OperatorState)(nil),         // 29: rafiki.v1.OperatorState
+	(*MessageDelivered)(nil),      // 30: rafiki.v1.MessageDelivered
+	(*Event)(nil),                 // 31: rafiki.v1.Event
+	nil,                           // 32: rafiki.v1.ChildClosed.LabelsEntry
+	(*durationpb.Duration)(nil),   // 33: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil), // 34: google.protobuf.Timestamp
 }
 var file_rafiki_v1_event_proto_depIdxs = []int32{
 	7,  // 0: rafiki.v1.ToolResultBlock.content:type_name -> rafiki.v1.ContentBlock
@@ -2791,36 +2856,37 @@ var file_rafiki_v1_event_proto_depIdxs = []int32{
 	0,  // 11: rafiki.v1.TurnEnd.stop_reason:type_name -> rafiki.v1.StopReason
 	1,  // 12: rafiki.v1.TurnEnd.usage:type_name -> rafiki.v1.Usage
 	16, // 13: rafiki.v1.TasksChanged.tasks:type_name -> rafiki.v1.TaskChange
-	32, // 14: rafiki.v1.ToolExecutionEnd.duration:type_name -> google.protobuf.Duration
-	33, // 15: rafiki.v1.Retry.resume_at:type_name -> google.protobuf.Timestamp
-	31, // 16: rafiki.v1.ChildClosed.labels:type_name -> rafiki.v1.ChildClosed.LabelsEntry
-	33, // 17: rafiki.v1.Event.ts:type_name -> google.protobuf.Timestamp
+	33, // 14: rafiki.v1.ToolExecutionEnd.duration:type_name -> google.protobuf.Duration
+	34, // 15: rafiki.v1.Retry.resume_at:type_name -> google.protobuf.Timestamp
+	32, // 16: rafiki.v1.ChildClosed.labels:type_name -> rafiki.v1.ChildClosed.LabelsEntry
+	34, // 17: rafiki.v1.Event.ts:type_name -> google.protobuf.Timestamp
 	8,  // 18: rafiki.v1.Event.user_message:type_name -> rafiki.v1.UserMessage
 	10, // 19: rafiki.v1.Event.assistant_message:type_name -> rafiki.v1.AssistantMessage
 	11, // 20: rafiki.v1.Event.turn_start:type_name -> rafiki.v1.TurnStart
 	13, // 21: rafiki.v1.Event.content_block_delta:type_name -> rafiki.v1.ContentBlockDelta
 	12, // 22: rafiki.v1.Event.turn_end:type_name -> rafiki.v1.TurnEnd
 	14, // 23: rafiki.v1.Event.agent_status:type_name -> rafiki.v1.AgentStatus
-	18, // 24: rafiki.v1.Event.error:type_name -> rafiki.v1.ErrorEvent
-	19, // 25: rafiki.v1.Event.tool_execution_start:type_name -> rafiki.v1.ToolExecutionStart
-	20, // 26: rafiki.v1.Event.tool_execution_end:type_name -> rafiki.v1.ToolExecutionEnd
-	21, // 27: rafiki.v1.Event.retry:type_name -> rafiki.v1.Retry
-	22, // 28: rafiki.v1.Event.child_spawned:type_name -> rafiki.v1.ChildSpawned
-	23, // 29: rafiki.v1.Event.child_exited:type_name -> rafiki.v1.ChildExited
-	25, // 30: rafiki.v1.Event.compaction_boundary:type_name -> rafiki.v1.CompactionBoundary
-	26, // 31: rafiki.v1.Event.script_report:type_name -> rafiki.v1.ScriptReport
-	27, // 32: rafiki.v1.Event.script_output:type_name -> rafiki.v1.ScriptOutput
-	28, // 33: rafiki.v1.Event.operator_state:type_name -> rafiki.v1.OperatorState
+	19, // 24: rafiki.v1.Event.error:type_name -> rafiki.v1.ErrorEvent
+	20, // 25: rafiki.v1.Event.tool_execution_start:type_name -> rafiki.v1.ToolExecutionStart
+	21, // 26: rafiki.v1.Event.tool_execution_end:type_name -> rafiki.v1.ToolExecutionEnd
+	22, // 27: rafiki.v1.Event.retry:type_name -> rafiki.v1.Retry
+	23, // 28: rafiki.v1.Event.child_spawned:type_name -> rafiki.v1.ChildSpawned
+	24, // 29: rafiki.v1.Event.child_exited:type_name -> rafiki.v1.ChildExited
+	26, // 30: rafiki.v1.Event.compaction_boundary:type_name -> rafiki.v1.CompactionBoundary
+	27, // 31: rafiki.v1.Event.script_report:type_name -> rafiki.v1.ScriptReport
+	28, // 32: rafiki.v1.Event.script_output:type_name -> rafiki.v1.ScriptOutput
+	29, // 33: rafiki.v1.Event.operator_state:type_name -> rafiki.v1.OperatorState
 	15, // 34: rafiki.v1.Event.child_renamed:type_name -> rafiki.v1.ChildRenamed
 	17, // 35: rafiki.v1.Event.tasks_changed:type_name -> rafiki.v1.TasksChanged
-	24, // 36: rafiki.v1.Event.child_closed:type_name -> rafiki.v1.ChildClosed
+	25, // 36: rafiki.v1.Event.child_closed:type_name -> rafiki.v1.ChildClosed
 	9,  // 37: rafiki.v1.Event.system_message:type_name -> rafiki.v1.SystemMessage
-	29, // 38: rafiki.v1.Event.message_delivered:type_name -> rafiki.v1.MessageDelivered
-	39, // [39:39] is the sub-list for method output_type
-	39, // [39:39] is the sub-list for method input_type
-	39, // [39:39] is the sub-list for extension type_name
-	39, // [39:39] is the sub-list for extension extendee
-	0,  // [0:39] is the sub-list for field type_name
+	30, // 38: rafiki.v1.Event.message_delivered:type_name -> rafiki.v1.MessageDelivered
+	18, // 39: rafiki.v1.Event.warning:type_name -> rafiki.v1.WarningEvent
+	40, // [40:40] is the sub-list for method output_type
+	40, // [40:40] is the sub-list for method input_type
+	40, // [40:40] is the sub-list for extension type_name
+	40, // [40:40] is the sub-list for extension extendee
+	0,  // [0:40] is the sub-list for field type_name
 }
 
 func init() { file_rafiki_v1_event_proto_init() }
@@ -2843,9 +2909,9 @@ func file_rafiki_v1_event_proto_init() {
 		(*ContentBlockDelta_Thinking)(nil),
 		(*ContentBlockDelta_InputJson)(nil),
 	}
-	file_rafiki_v1_event_proto_msgTypes[22].OneofWrappers = []any{}
-	file_rafiki_v1_event_proto_msgTypes[24].OneofWrappers = []any{}
-	file_rafiki_v1_event_proto_msgTypes[29].OneofWrappers = []any{
+	file_rafiki_v1_event_proto_msgTypes[23].OneofWrappers = []any{}
+	file_rafiki_v1_event_proto_msgTypes[25].OneofWrappers = []any{}
+	file_rafiki_v1_event_proto_msgTypes[30].OneofWrappers = []any{
 		(*Event_UserMessage)(nil),
 		(*Event_AssistantMessage)(nil),
 		(*Event_TurnStart)(nil),
@@ -2867,6 +2933,7 @@ func file_rafiki_v1_event_proto_init() {
 		(*Event_ChildClosed)(nil),
 		(*Event_SystemMessage)(nil),
 		(*Event_MessageDelivered)(nil),
+		(*Event_Warning)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -2874,7 +2941,7 @@ func file_rafiki_v1_event_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_rafiki_v1_event_proto_rawDesc), len(file_rafiki_v1_event_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   31,
+			NumMessages:   32,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

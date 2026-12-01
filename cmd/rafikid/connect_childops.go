@@ -32,15 +32,10 @@ import (
 // same promise mapErr honors on the framed plane.
 type connectChildOps struct{ c *Controller }
 
-// Resume re-spawns an exited child. The framed handler answered with the
-// SpawnResult it got from Controller.Resume; the proto response carries only
-// the child id, which is all ResumeResponse has.
-func (a connectChildOps) Resume(ctx context.Context, childID, apiKey string) (string, error) {
+// Resume forwards the successful relaunch diagnostics to Control.
+func (a connectChildOps) Resume(ctx context.Context, childID, apiKey string) (connectapi.ResumeResult, error) {
 	res, err := a.c.Resume(ctx, childID, apiKey)
-	if err != nil {
-		return "", err
-	}
-	return res.ChildID, nil
+	return connectapi.ResumeResult{ChildID: res.ChildID, Warnings: res.Warnings}, err
 }
 
 // CloseAllExited closes every exited child older than olderThan. It takes

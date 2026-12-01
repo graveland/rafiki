@@ -535,6 +535,23 @@ class TasksChanged:
         return obj
 
 @dataclasses.dataclass
+class WarningEvent:
+    message: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.message != "":
+            out["message"] = self.message
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "WarningEvent":
+        obj = cls()
+        _v = _d.get("message")
+        if _v is not None:
+            obj.message = _v
+        return obj
+
+@dataclasses.dataclass
 class ErrorEvent:
     code: str = ""
     message: str = ""
@@ -890,6 +907,7 @@ class Event:
     child_closed: Optional[ChildClosed] = None
     system_message: Optional[SystemMessage] = None
     message_delivered: Optional[MessageDelivered] = None
+    warning: Optional[WarningEvent] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -899,7 +917,7 @@ class Event:
             out["ordinal"] = self.ordinal
         if self.ts is not None:
             out["ts"] = _ts_out(self.ts)
-        _set_payload = [x for x in (self.user_message, self.assistant_message, self.turn_start, self.content_block_delta, self.turn_end, self.agent_status, self.error, self.tool_execution_start, self.tool_execution_end, self.retry, self.child_spawned, self.child_exited, self.compaction_boundary, self.script_report, self.script_output, self.operator_state, self.child_renamed, self.tasks_changed, self.child_closed, self.system_message, self.message_delivered) if x is not None]
+        _set_payload = [x for x in (self.user_message, self.assistant_message, self.turn_start, self.content_block_delta, self.turn_end, self.agent_status, self.error, self.tool_execution_start, self.tool_execution_end, self.retry, self.child_spawned, self.child_exited, self.compaction_boundary, self.script_report, self.script_output, self.operator_state, self.child_renamed, self.tasks_changed, self.child_closed, self.system_message, self.message_delivered, self.warning) if x is not None]
         if len(_set_payload) > 1:
             raise ValueError("Event: at most one arm of oneof 'payload' may be set")
         if self.user_message is not None:
@@ -944,6 +962,8 @@ class Event:
             out["systemMessage"] = self.system_message.to_dict()
         if self.message_delivered is not None:
             out["messageDelivered"] = self.message_delivered.to_dict()
+        if self.warning is not None:
+            out["warning"] = self.warning.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "Event":
@@ -1020,6 +1040,9 @@ class Event:
         _v = _d.get("messageDelivered")
         if _v is not None:
             obj.message_delivered = MessageDelivered.from_dict(_v)
+        _v = _d.get("warning")
+        if _v is not None:
+            obj.warning = WarningEvent.from_dict(_v)
         return obj
 
 

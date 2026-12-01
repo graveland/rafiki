@@ -16007,8 +16007,10 @@ func (x *ResumeRequest) GetApiKey() string {
 }
 
 type ResumeResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ChildId       string                 `protobuf:"bytes,1,opt,name=child_id,json=childId,proto3" json:"child_id,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	ChildId string                 `protobuf:"bytes,1,opt,name=child_id,json=childId,proto3" json:"child_id,omitempty"`
+	// Non-fatal diagnostics for a successful relaunch.
+	Warnings      []string `protobuf:"bytes,2,rep,name=warnings,proto3" json:"warnings,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -16048,6 +16050,13 @@ func (x *ResumeResponse) GetChildId() string {
 		return x.ChildId
 	}
 	return ""
+}
+
+func (x *ResumeResponse) GetWarnings() []string {
+	if x != nil {
+		return x.Warnings
+	}
+	return nil
 }
 
 // CloseAllExitedRequest mirrors protocol.ForgetAllExitedRequest.
@@ -22487,9 +22496,10 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x18DeleteModelAliasResponse\"C\n" +
 	"\rResumeRequest\x12\x19\n" +
 	"\bchild_id\x18\x01 \x01(\tR\achildId\x12\x17\n" +
-	"\aapi_key\x18\x02 \x01(\tR\x06apiKey\"+\n" +
+	"\aapi_key\x18\x02 \x01(\tR\x06apiKey\"G\n" +
 	"\x0eResumeResponse\x12\x19\n" +
-	"\bchild_id\x18\x01 \x01(\tR\achildId\"f\n" +
+	"\bchild_id\x18\x01 \x01(\tR\achildId\x12\x1a\n" +
+	"\bwarnings\x18\x02 \x03(\tR\bwarnings\"f\n" +
 	"\x15CloseAllExitedRequest\x128\n" +
 	"\n" +
 	"older_than\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\tolderThanJ\x04\b\x01\x10\x02R\rolder_than_ms\"5\n" +

@@ -12,11 +12,16 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/daraja"
 	"go.graveland.dev/rafiki/pkg/darajapool"
+	"go.graveland.dev/rafiki/pkg/eventlog"
+	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
@@ -59,6 +64,8 @@ func memoryWitnessText(t *testing.T, path, needle string) string {
 	return ""
 }
 
+const launchWarning = "memory block omitted on relaunch: memory tools are not available in the launch configuration"
+
 func TestMemoryBlockClaudeRelaunchLossAndRestore(t *testing.T) {
 	f := memoryBlockFixture(t)
 	c := f.ctrl
@@ -67,6 +74,18 @@ func TestMemoryBlockClaudeRelaunchLossAndRestore(t *testing.T) {
 	binary, prompt, input := memoryClaudeWitness(t)
 	c.inboxStore = inbox.NewMemory()
 	c.inbox = c.newInboxQueue(c.inboxStore)
+	c.evlog = eventlog.NewMemory()
+	srv := connectapi.NewServer(nil)
+	srv.SetChildOps(connectChildOps{c: c})
+	srv.SetInbox(c.connectInbox())
+	srv.SetEventSource(c.nativeEventSource())
+	srv.SetEventLog(c.evlog)
+	srv.SetLineage(c)
+	sock := filepath.Join(shortTempDir(t), "warn.sock")
+	ln, err := serveConnectUDS(t.Context(), srv, nil, newStreamRegistry(), nil, sock)
+	ck.NoError(err)
+	defer ln.Close()
+	client := rafikiv1connect.NewControlClient(udsHTTPClient(sock), "http://connect.rafiki.invalid")
 	res, err := c.Spawn(t.Context(), protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: binary, NoSession: true, AppendSystemPrompt: "operator appendix"}, users.Identity{UserID: f.owner})
 	ck.NoError(err)
 	id := res.ChildID
@@ -89,7 +108,18 @@ func TestMemoryBlockClaudeRelaunchLossAndRestore(t *testing.T) {
 	_, registered := c.claudeDeliveries.register(id, "queued-message-uuid", "", "queued work survives capability loss", nil)
 	ck.True(registered)
 	t.Setenv("RAFIKI_PROXY_KINDS", "none")
-	ck.NoError(c.Send(id, []byte(`{"type":"abort"}`)), "capability loss must not refuse a relaunch")
+	_, err = client.Send(t.Context(), connect.NewRequest(&pb.SendRequest{ChildId: id, Mode: pb.SendMode_SEND_MODE_ABORT}))
+	ck.NoError(err, "capability loss must not refuse a relaunch")
+	streamCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	stream, err := client.StreamEvents(streamCtx, connect.NewRequest(&pb.StreamEventsRequest{
+		Subject: &pb.EventSubject{Scope: &pb.EventSubject_Child{Child: id}},
+		Types:   []string{"warning"}, Cursor: &pb.EventCursor{Ordinals: map[string]int32{id: -1}},
+	}))
+	defer cancel()
+	ck.NoError(err)
+	defer stream.Close()
+	ck.True(stream.Receive(), "mounted stream did not replay abort diagnostic: %v", stream.Err())
+	ck.Eq(launchWarning, stream.Msg().GetWarning().GetMessage())
 	lost := memoryWitnessText(t, prompt, "mcp=no")
 	ck.NotStrContains(lost, "# Memory")
 	ck.NotStrContains(lost, "If recall tools")
@@ -99,7 +129,13 @@ func TestMemoryBlockClaudeRelaunchLossAndRestore(t *testing.T) {
 	ck.NoError(err)
 	response, err := c.RespawnChild(t.Context(), id, "memory-witness")
 	ck.NoError(err)
-	ck.EqDeep([]string{"memory block omitted on relaunch: memory tools are not available in the launch configuration"}, response.Warnings)
+	ck.EqDeep([]string{launchWarning}, response.Warnings)
+	_, err = c.Kill(t.Context(), id, time.Second, time.Second)
+	ck.NoError(err)
+	mounted, err := client.Resume(t.Context(), connect.NewRequest(&pb.ResumeRequest{ChildId: id}))
+	ck.NoError(err)
+	ck.Eq(id, mounted.Msg.GetChildId())
+	ck.EqDeep([]string{launchWarning}, mounted.Msg.GetWarnings())
 	_, err = c.Kill(t.Context(), id, time.Second, time.Second)
 	ck.NoError(err)
 	t.Setenv("RAFIKI_PROXY_KINDS", "claude")
@@ -163,6 +199,7 @@ func TestMemoryBlockDarajaAbortUsesLaunchConfiguration(t *testing.T) {
 			memoryWitnessText(t, prompt, "initial host appendix")
 			reg := darajapool.NewRegistry()
 			c.darajaPool = darajapool.New(reg)
+			c.evlog = eventlog.NewMemory()
 			ticket, err := reg.MintTicket(id)
 			ck.NoError(err)
 			socket := filepath.Join(testSocketDir(t), "da.sock")
@@ -209,6 +246,12 @@ func TestMemoryBlockDarajaAbortUsesLaunchConfiguration(t *testing.T) {
 				ck.NoError(err)
 			}
 			ck.NoError(c.handleDarajaClaudeAbort(id, ch, snap))
+			if !tc.launchMCP {
+				records, err := c.evlog.Read(t.Context(), id, -1, 8)
+				ck.NoError(err)
+				ck.Eq(1, len(records))
+				ck.Eq("warning", records[0].Type)
+			}
 			got := memoryWitnessText(t, prompt, "operator appendix")
 			ck.Eq(tc.launchMCP, strings.Contains(got, "mcp=yes"))
 			ck.Eq(tc.launchMCP, strings.Contains(got, "mcp__rafiki__agent_spawn"))

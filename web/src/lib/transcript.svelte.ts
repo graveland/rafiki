@@ -446,6 +446,13 @@ export class Conversation {
         ]
         break
       }
+      case 'warning': {
+        this.blocks = [...this.blocks, {
+          kind: 'system', content: [], text: `Warning: ${event.payload.value.message}`,
+          thinking: '', toolCalls: [], inFlight: false,
+        }]
+        break
+      }
       case 'contentBlockDelta': {
         const delta = event.payload.value.delta
         // An input_json delta belongs to a tool_use fragment, not the assistant

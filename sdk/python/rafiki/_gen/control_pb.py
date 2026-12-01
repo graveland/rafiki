@@ -7525,11 +7525,14 @@ class ResumeRequest:
 @dataclasses.dataclass
 class ResumeResponse:
     child_id: str = ""
+    warnings: list[str] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
         if self.child_id != "":
             out["childId"] = self.child_id
+        if self.warnings:
+            out["warnings"] = [x for x in self.warnings]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ResumeResponse":
@@ -7537,6 +7540,9 @@ class ResumeResponse:
         _v = _d.get("childId")
         if _v is not None:
             obj.child_id = _v
+        _v = _d.get("warnings")
+        if _v is not None:
+            obj.warnings = [x for x in _v]
         return obj
 
 @dataclasses.dataclass

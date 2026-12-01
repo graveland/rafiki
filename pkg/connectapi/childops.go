@@ -22,7 +22,7 @@ import (
 // that owns this Server, so it attaches post-construction, and because
 // depending on the interface keeps the handler testable without a database.
 type ChildOps interface {
-	Resume(ctx context.Context, childID, apiKey string) (string, error)
+	Resume(ctx context.Context, childID, apiKey string) (ResumeResult, error)
 	// CloseAllExited closes every exited child older than olderThan. owns is
 	// nil for full authority; non-nil it drops any child id the caller may not
 	// act on (the owner guard's predicate form).
@@ -33,6 +33,12 @@ type ChildOps interface {
 	ShutdownDaemon(ctx context.Context) error
 	ModelInfo(ctx context.Context, model string) (*rafikiv1.ModelInfoResponse, error)
 	ConversationStats(ctx context.Context, req *rafikiv1.ConversationStatsRequest) (string, error) // JSON
+}
+
+// ResumeResult carries the non-fatal diagnostics of a successful relaunch.
+type ResumeResult struct {
+	ChildID  string
+	Warnings []string
 }
 
 // SetChildOps attaches the child-operator backend. Post-construction setter
@@ -109,11 +115,11 @@ func (s *Server) Resume(
 	if err != nil {
 		return nil, err
 	}
-	id, err := o.Resume(ctx, childID, req.Msg.GetApiKey())
+	result, err := o.Resume(ctx, childID, req.Msg.GetApiKey())
 	if err != nil {
 		return nil, mapChildOpsErr(err, "connect: resume failed", "child_id", childID)
 	}
-	return connect.NewResponse(&rafikiv1.ResumeResponse{ChildId: id}), nil
+	return connect.NewResponse(&rafikiv1.ResumeResponse{ChildId: result.ChildID, Warnings: result.Warnings}), nil
 }
 
 // CloseAllExited serves the CloseAllExited RPC

@@ -432,6 +432,9 @@ func (s *Session) applyPayload(ev *rafikiv1.Event) {
 		s.applyToolEnd(p.ToolExecutionEnd)
 	case *rafikiv1.Event_AgentStatus:
 		s.Status = p.AgentStatus.GetState()
+	case *rafikiv1.Event_Warning:
+		s.Blocks = append(s.Blocks, Block{Kind: KindSystem, At: s.stamp(), Text: "Warning: " + p.Warning.GetMessage(), Final: true})
+		s.recomputeFinalized()
 	case *rafikiv1.Event_Error:
 		s.Blocks = append(s.Blocks, Block{
 			Kind:  KindSystem,

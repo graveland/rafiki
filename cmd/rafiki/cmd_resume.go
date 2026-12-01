@@ -86,11 +86,14 @@ func runResume(cmd *cobra.Command, args []string) error {
 
 		_ = setActive(p.Name, childID)
 
-		// The Resume response carries the child id only; text mode fetches a
+		// Text mode shows diagnostics on stderr and fetches a
 		// name with a best-effort get. A JSON/JSONL consumer does not need it
 		// and pays no extra round trip.
 		name := ""
 		if mode == outputTable {
+			for _, warning := range resp.Msg.GetWarnings() {
+				fmt.Fprintf(os.Stderr, "warning: resume %s: %s\n", childID, warning)
+			}
 			name = resumeChildName(ctx, ctrl, childID)
 		}
 		results = append(results, resumeResult{ChildID: childID, Name: name, Resp: resp.Msg})

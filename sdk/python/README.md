@@ -40,6 +40,10 @@ honor `-o json` on `profile show`; the error says so when it isn't.
 
 ## The verbs
 
+`client.resume(child_id, api_key=None)` returns the resumed child ID and
+emits `RafikiResumeWarning` for non-fatal relaunch diagnostics. Clients
+following `StreamEvents` can also receive child-scoped `warning` events.
+
 Every method maps to one Connect RPC of `rafiki.v1.Control` — see
 `docs/reference/control-protocol.md` for the wire contract each one rides.
 

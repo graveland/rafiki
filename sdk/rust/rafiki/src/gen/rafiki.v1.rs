@@ -257,6 +257,12 @@ pub struct TasksChanged {
     #[prost(message, repeated, tag = "2")]
     pub tasks: ::prost::alloc::vec::Vec<TaskChange>,
 }
+/// WarningEvent is an operator diagnostic, not conversation input or a turn failure.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WarningEvent {
+    #[prost(string, tag = "1")]
+    pub message: ::prost::alloc::string::String,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ErrorEvent {
     #[prost(string, tag = "1")]
@@ -498,7 +504,7 @@ pub struct Event {
     pub ts: ::core::option::Option<::prost_types::Timestamp>,
     #[prost(
         oneof = "event::Payload",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32"
     )]
     pub payload: ::core::option::Option<event::Payload>,
 }
@@ -548,6 +554,8 @@ pub mod event {
         SystemMessage(super::SystemMessage),
         #[prost(message, tag = "31")]
         MessageDelivered(super::MessageDelivered),
+        #[prost(message, tag = "32")]
+        Warning(super::WarningEvent),
     }
 }
 /// StopReason normalizes how a turn ended across providers. The provider's own
@@ -3742,6 +3750,9 @@ pub struct ResumeRequest {
 pub struct ResumeResponse {
     #[prost(string, tag = "1")]
     pub child_id: ::prost::alloc::string::String,
+    /// Non-fatal diagnostics for a successful relaunch.
+    #[prost(string, repeated, tag = "2")]
+    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// CloseAllExitedRequest mirrors protocol.ForgetAllExitedRequest.
 /// older_than filters by age; unset or zero means all exited entries, exactly

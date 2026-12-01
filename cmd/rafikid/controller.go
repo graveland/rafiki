@@ -3714,9 +3714,8 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	// the Labels["owner"] username resolved through the users store — which
 	// is what attributes the resumed conversation and feeds quota_status.
 	// resumeWarnings collects the same NON-FATAL home-resolution diagnostics a
-	// fresh spawn surfaces on SpawnResponseData.Warnings. Keep them in the
-	// result and log them because background recovery and the Resume RPC do
-	// not expose this internal result.
+	// fresh spawn surfaces on SpawnResponseData.Warnings. Return them and
+	// publish them for background recovery and response-less relaunches.
 	runner, err := c.agentRunner(req, childID, autoResume, snap.Labels["owner"], ownerUserID, &snap, &resumeWarnings)
 	if err != nil {
 		return protocol.SpawnResponseData{}, agentRunnerError(err)
@@ -3769,9 +3768,7 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		return res, err
 	}
 	res.Warnings = append(res.Warnings, resumeWarnings...)
-	for _, w := range resumeWarnings {
-		slog.Warn("resume warning", "child", childID, "warning", w)
-	}
+	c.publishRelaunchWarnings(childID, resumeWarnings)
 	return res, nil
 }
 
@@ -3934,9 +3931,7 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 		return res, err
 	}
 	res.Warnings = append(res.Warnings, respawnWarnings...)
-	for _, w := range respawnWarnings {
-		slog.Warn("respawn warning", "child", childID, "warning", w)
-	}
+	c.publishRelaunchWarnings(childID, respawnWarnings)
 	return res, nil
 }
 
@@ -5037,7 +5032,8 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	spec := buildDarajaAbortSpec(snap, sessionID)
 	req := resumeRequestFromSnapshot(snap, "")
 	mcp := ch.RelaunchMCPConfigured()
-	req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, block, c.resumeOwnerUserID(c.controlContext(), childID, snap), mcp)
+	var warnings []string
+	req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, block, c.resumeOwnerUserID(c.controlContext(), childID, snap), mcp, &warnings)
 	spec.Claude.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcp)
 	// No exit teardown runs here (the Child and its launch generation survive
 	// the restart), so the undelivered messages are taken now. A failed restart
@@ -5049,7 +5045,20 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	if err != nil {
 		return fmt.Errorf("claude abort restart: %w", err)
 	}
+	c.publishRelaunchWarnings(childID, warnings)
 	return nil
+}
+
+// Background relaunches and aborts have no Resume response. Publish the same
+// diagnostics as operator events, not model messages or turn failures.
+func (c *Controller) publishRelaunchWarnings(childID string, warnings []string) {
+	for _, warning := range warnings {
+		slog.Warn("resume warning", "childId", childID, "warning", warning)
+		c.publishEvent(childID, &rafikiv1.Event{
+			ChildId: childID, Ts: timestamppb.Now(),
+			Payload: &rafikiv1.Event_Warning{Warning: &rafikiv1.WarningEvent{Message: warning}},
+		})
+	}
 }
 
 // buildDarajaAbortSpec builds the ChildSpec a daraja-routed claude abort

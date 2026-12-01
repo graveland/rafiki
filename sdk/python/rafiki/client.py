@@ -222,6 +222,10 @@ class RafikiSpawnWarning(UserWarning):
     :meth:`Client.spawn` emits one of these per warning the daemon reports."""
 
 
+class RafikiResumeWarning(UserWarning):
+    """A non-fatal relaunch diagnostic from ``ResumeResponse.warnings``."""
+
+
 class Client:
     """A Connect client for rafiki's control plane. See the module docstring
     for the three constructors."""
@@ -460,6 +464,14 @@ class Client:
         if prompt:
             self.send(child_id, prompt)
         return child_id
+
+    def resume(self, child_id: str, *, api_key: "str | None" = None) -> str:
+        """Resume an exited child and return its id, emitting non-fatal warnings."""
+        req = _gen.control_pb.ResumeRequest(child_id=child_id, api_key=api_key or "")
+        resp = self._call("Resume", req, _gen.control_pb.ResumeResponse)
+        for warning in resp.warnings:
+            warnings.warn(warning, RafikiResumeWarning, stacklevel=2)
+        return resp.child_id
 
     def get(self, child_id: str) -> _gen.control_pb.ChildSummary:
         """One child's summary: status, cost, labels, latest_ordinal, and —

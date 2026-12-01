@@ -38,28 +38,29 @@ type fakeChildOps struct {
 	shutdownCalled bool
 
 	// Injected answers.
-	resumeID  string
-	resumeErr error
-	exitedIDs []string
-	exitedErr error
-	labelsOut map[string]string
-	labelsErr error
-	statusOut *rafikiv1.StatusResponse
-	statusErr error
-	searchOut *rafikiv1.SearchResponse
-	searchErr error
-	modelOut  *rafikiv1.ModelInfoResponse
-	modelErr  error
-	statsJSON string
-	statsErr  error
+	resumeID       string
+	resumeWarnings []string
+	resumeErr      error
+	exitedIDs      []string
+	exitedErr      error
+	labelsOut      map[string]string
+	labelsErr      error
+	statusOut      *rafikiv1.StatusResponse
+	statusErr      error
+	searchOut      *rafikiv1.SearchResponse
+	searchErr      error
+	modelOut       *rafikiv1.ModelInfoResponse
+	modelErr       error
+	statsJSON      string
+	statsErr       error
 }
 
-func (f *fakeChildOps) Resume(_ context.Context, childID, apiKey string) (string, error) {
+func (f *fakeChildOps) Resume(_ context.Context, childID, apiKey string) (connectapi.ResumeResult, error) {
 	f.resumeChildID, f.resumeAPIKey = childID, apiKey
 	if f.resumeErr != nil {
-		return "", f.resumeErr
+		return connectapi.ResumeResult{}, f.resumeErr
 	}
-	return f.resumeID, nil
+	return connectapi.ResumeResult{ChildID: f.resumeID, Warnings: f.resumeWarnings}, nil
 }
 
 func (f *fakeChildOps) CloseAllExited(_ context.Context, olderThan time.Duration, owns func(string) bool) ([]string, error) {
@@ -130,7 +131,7 @@ func newChildOpsServer(o *fakeChildOps) *connectapi.Server {
 
 func TestChildOpsResumePassesChildAndKeyThrough(t *testing.T) {
 	c := assert.NewCollecting(t)
-	f := &fakeChildOps{resumeID: "c_resumed"}
+	f := &fakeChildOps{resumeID: "c_resumed", resumeWarnings: []string{"warning from relaunch"}}
 	resp, err := newChildOpsServer(f).Resume(context.Background(),
 		connect.NewRequest(&rafikiv1.ResumeRequest{ChildId: "c_exit", ApiKey: "sk-key"}))
 	c.Require().NoError(err, "Resume")
@@ -138,6 +139,7 @@ func TestChildOpsResumePassesChildAndKeyThrough(t *testing.T) {
 		t.Errorf("seam got childID=%q apiKey=%q, want c_exit/sk-key", f.resumeChildID, f.resumeAPIKey)
 	}
 	c.Eq("c_resumed", resp.Msg.GetChildId(), "resp child_id")
+	c.EqDeep(f.resumeWarnings, resp.Msg.GetWarnings())
 }
 
 func TestChildOpsCloseAllExitedPassesOlderThanThrough(t *testing.T) {
