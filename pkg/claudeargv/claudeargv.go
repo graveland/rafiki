@@ -395,8 +395,8 @@ func Stage(p Params, dir string) (Params, error) {
 
 // LaunchAppendix merges the caller text with the daemon's launch-only sections.
 func LaunchAppendix(req protocol.SpawnRequest, mcpAgentControl bool) string {
-	appendix := withCoordinationPrompt(mcpAgentControl, req.WorkspaceTools, req.AppendSystemPrompt, req.SuppressRecallNudge)
-	if req.MemoryBlock != "" {
+	appendix := withCoordinationPrompt(mcpAgentControl, req.WorkspaceTools, req.AppendSystemPrompt, req.SuppressRecallNudge || req.MemoryBlock != "")
+	if mcpAgentControl && req.MemoryBlock != "" {
 		appendix += "\n\n" + req.MemoryBlock
 	}
 	return appendix

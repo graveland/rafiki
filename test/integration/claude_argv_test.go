@@ -115,9 +115,7 @@ func TestClaudeArgvIdenticalAcrossPaths(t *testing.T) {
 						req := baseReq
 						req.WorkspaceTools = wm.value
 						req.ResumeSession = phase.session
-						if tc.vals.MCPConfig != "" {
-							req.MemoryBlock = artifact
-						}
+						req.MemoryBlock = artifact
 						c := assert.NewCollecting(t)
 						// One shared stage dir: promptfile names a file by the SHA-256 of its
 						// content, so both paths staging the SAME bytes land on the SAME path —
@@ -187,14 +185,15 @@ func TestClaudeArgvIdenticalAcrossPaths(t *testing.T) {
 							c.Eq(spawnAppendix, appendix, "resume stages exactly the bytes used at spawn")
 						}
 						c.Eq(1, strings.Count(appendix, baseReq.AppendSystemPrompt), "caller appendix must appear exactly once")
-						if req.MemoryBlock != "" {
+						if tc.vals.MCPConfig != "" {
 							c.Eq(1, strings.Count(appendix, artifact), "memory artifact must appear exactly once")
 							c.True(strings.HasSuffix(appendix, baseReq.AppendSystemPrompt+"\n\n"+artifact), "artifact follows the caller appendix byte for byte")
 						} else {
 							c.Eq(0, strings.Count(appendix, artifact), "unproxied child has no memory block")
 						}
 						if tc.vals.MCPConfig != "" {
-							c.StrContains(appendix, claudeargv.CoordinationPrompt, "proxied staged appendix carries no coordination prompt")
+							c.StrContains(appendix, "mcp__rafiki__agent_spawn", "proxied staged appendix carries coordination")
+							c.NotStrContains(appendix, "If recall tools", "artifact replaces the legacy nudge")
 						} else {
 							c.NotStrContains(appendix, claudeargv.CoordinationPrompt, "unproxied staged appendix carries the coordination prompt")
 						}

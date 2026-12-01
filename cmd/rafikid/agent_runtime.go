@@ -16,6 +16,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/claudeargv"
 	"go.graveland.dev/rafiki/pkg/daraja"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapool"
@@ -131,31 +132,30 @@ func (c *Controller) agentRunner(req protocol.SpawnRequest, childID string, auto
 	if snap != nil {
 		forkFromNodeID = snap.ForkFromNodeID
 	}
-	return c.agentRunnerFor(c.controlContext(), req, childID, autoResume, ownerName, ownerUserID, snap, forkFromNodeID, warnOut...)
+	return c.agentRunnerFor(c.controlContext(), req, childID, autoResume, ownerName, ownerUserID, snap, forkFromNodeID, nil, warnOut...)
 }
 
 // agentRunnerFor is agentRunner with the fork node passed in explicitly, for
 // the spawn path — where there is no stored snapshot yet to carry it. A resume
 // reads it back off the snapshot (agentRunner above), which is what makes the
 // node resolve ONCE: the record is the only source after spawn.
-func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnRequest, childID string, autoResume bool, ownerName, ownerUserID string, snap *childstore.Snapshot, forkFromNodeID string, warnOut ...*[]string) (child.Runner, error) {
+func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnRequest, childID string, autoResume bool, ownerName, ownerUserID string, snap *childstore.Snapshot, forkFromNodeID string, attempt *spawnMemoryAttempt, warnOut ...*[]string) (child.Runner, error) {
 	switch req.Kind {
 	case protocol.KindFundi:
 		ro, err := c.agentRuntimeOptionsFor(req, childID, autoResume, ownerName, ownerUserID, credentialOwnerUserID(ownerUserID, snap), forkFromNodeID, warnOut...)
 		if err != nil {
 			return nil, err
 		}
-		ro.MemoryBlock = req.MemoryBlock
+		ro.SuppressRecallNudge = c.suppressRecallNudge(ownerUserID)
 		if snap == nil {
-			ro.MemoryBlock, err = c.fundiSpawnMemoryBlock(ctx, req, childID, ownerUserID, ro)
+			ro.MemoryBlock, err = c.fundiSpawnMemoryBlock(ctx, req, childID, ownerUserID, ro, attempt)
 			if err != nil {
-				if be := c.boundExecutorFor(childID); be != nil {
-					be.ReleaseOthers(ctx, "", "")
-					c.forgetBoundExecutor(childID)
-					c.takeWorkspaceLabels(childID)
-				}
 				return nil, err
 			}
+		} else {
+			var suppress bool
+			ro.MemoryBlock, suppress = c.relaunchMemory(childID, req.MemoryBlock, ownerUserID, fundiMemoryTools(ro), warnOut...)
+			ro.SuppressRecallNudge = suppress
 		}
 		return inproc.New(inproc.Options{
 			ChildID: childID,
@@ -163,10 +163,10 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 			Runtime: ro,
 		}), nil
 	case protocol.KindClaude:
-		return c.claudeRunnerWithContext(ctx, req, childID, ownerName, ownerUserID, snap)
+		return c.claudeRunnerWithContext(ctx, req, childID, ownerName, ownerUserID, snap, attempt, warnOut...)
 	case protocol.KindScript:
 		if snap == nil {
-			if _, err := c.spawnMemoryBlock(ctx, req, childID, ownerUserID, false, false, false, nil); err != nil {
+			if _, err := c.spawnMemoryBlock(ctx, req, childID, ownerUserID, false, false, false, nil, attempt); err != nil {
 				return nil, err
 			}
 		}
@@ -199,10 +199,10 @@ func (c *Controller) claudeExecutorRouted() bool {
 // for kind claude. The refusal is made HERE, at the fork, so a resume or a
 // future caller is covered too.
 func (c *Controller) claudeRunner(req protocol.SpawnRequest, childID, ownerName, ownerUserID string, snap *childstore.Snapshot) (child.Runner, error) {
-	return c.claudeRunnerWithContext(c.controlContext(), req, childID, ownerName, ownerUserID, snap)
+	return c.claudeRunnerWithContext(c.controlContext(), req, childID, ownerName, ownerUserID, snap, nil)
 }
 
-func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.SpawnRequest, childID, ownerName, ownerUserID string, snap *childstore.Snapshot) (child.Runner, error) {
+func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.SpawnRequest, childID, ownerName, ownerUserID string, snap *childstore.Snapshot, attempt *spawnMemoryAttempt, warnOut ...*[]string) (child.Runner, error) {
 	if !c.claudeExecutorRouted() {
 		if err := c.localForkRefused(c.baseCtx, protocol.KindClaude, childID, req.ParentChildID, ownerUserID, req.Executors); err != nil {
 			return nil, err
@@ -213,17 +213,18 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	if err != nil {
 		return nil, err
 	}
+	params := c.darajaClaudeParams(req, childID)
+	mcp := params.ProxyUrl != ""
 	if snap == nil {
-		mcp := c.claudeMCPEnabled(req.Kind)
-		req.MemoryBlock, err = c.spawnMemoryBlock(ctx, req, childID, ownerUserID, mcp, mcp, exec.Isolation == "container", c.darajaProjectFacts(req, exec.ID))
+		req.MemoryBlock, err = c.spawnMemoryBlock(ctx, req, childID, ownerUserID, mcp, mcp, exec.Isolation == "container", c.darajaProjectFacts(req, exec.ID), attempt)
 		if err != nil {
 			return nil, err
 		}
+	} else {
+		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, req.MemoryBlock, ownerUserID, mcp, warnOut...)
 	}
-	spec := &darajapb.ChildSpec{
-		Kind:   darajapb.Kind_KIND_CLAUDE,
-		Claude: c.darajaClaudeParams(req, childID),
-	}
+	params.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcp)
+	spec := &darajapb.ChildSpec{Kind: darajapb.Kind_KIND_CLAUDE, Claude: params}
 	result, err := darajapool.Launch(c.baseCtx, darajapool.LaunchParams{
 		ExecPool:   c.execPoolConn,
 		Pool:       c.darajaPool,
@@ -245,8 +246,16 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	// process and no row, so nothing would ever release it.
 	c.bindClaudeWorkspaceTools(req, childID, exec, executorOwner{Name: ownerName, UserID: ownerUserID})
 	c.stashDarajaBinding(childID, exec.ID, result.Pgid)
-	return darajapool.NewRunner(c.darajaPool, childID), nil
+	return &darajaClaudeRunner{Runner: darajapool.NewRunner(c.darajaPool, childID), mcpConfigured: spec.Claude.ProxyUrl != ""}, nil
 }
+
+// The relay rebuilds argv on restart but retains the MCP config from its host launch.
+type darajaClaudeRunner struct {
+	*darajapool.Runner
+	mcpConfigured bool
+}
+
+func (r *darajaClaudeRunner) RelaunchMCPConfigured() bool { return r.mcpConfigured }
 
 // bindClaudeWorkspaceTools gives a rafiki-mode claude child the boundExecutor
 // its MCP workspace tools run on, homed on the executor its daraja was launched

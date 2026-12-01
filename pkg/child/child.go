@@ -1413,3 +1413,10 @@ func (c *Child) RenderRecent(q ring.Query) []ring.Event { return nil }
 
 // RenderStats returns (0, 0); the render-ring was removed in B4.
 func (c *Child) RenderStats() (events int, oldestTimestamp int64) { return 0, 0 }
+
+// RelaunchMCPConfigured reports the fixed MCP configuration of a runner that
+// can restart its process without rebuilding the launch environment.
+func (c *Child) RelaunchMCPConfigured() bool {
+	r, ok := c.runner.(interface{ RelaunchMCPConfigured() bool })
+	return ok && r.RelaunchMCPConfigured()
+}

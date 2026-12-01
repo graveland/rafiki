@@ -1099,6 +1099,25 @@ none; `rule`; `problems`) and statistics for the full block. The budgets are
 49,152 bytes for the block and 12,288 for the index; the token count is an
 estimate, not tokenized usage. The call does not update read timestamps.
 
+#### Managed child launch and resume
+
+The daemon persists a new child's memory block before launch. On resume or
+restart it reuses that artifact byte for byte only if memory is wired, the
+child has an owner, and the launch configuration supplies the memory tools.
+Otherwise it omits memory guidance and logs a resume warning naming the child
+and missing capability. That does not consume queued work or change the saved
+artifact; if eligibility returns on a later launch, the same saved block is
+used. An artifact read error on a wired daemon refuses the launch rather than
+silently overriding the artifact. An eligible legacy child without an artifact
+can still receive the generic recall nudge.
+
+A daraja abort restarts with the MCP configuration fixed when its host was
+launched, not the daemon's current proxy settings. Claude's operator-only
+`extra_args` can narrow or override tools outside the daemon's managed MCP
+configuration; the eligibility check is prompt guidance, not an access-control
+guarantee. Existing workspace hosting and workspace-tool requirements still
+apply independently of memory eligibility.
+
 ### Memory tree pages
 
 Set `MemoryTreeRequest.limit` to 1 through 200 to opt in to paging. Zero with a

@@ -557,5 +557,5 @@ func TestMemoryBlockAfterCoordination(t *testing.T) {
 	req.MemoryBlock = ""
 	without := ParamsFromSpawnRequest(req, vals)
 	ck.Eq(WithCoordinationPrompt(true, "", req.AppendSystemPrompt), without.AppendSystemPrompt)
-	ck.Eq(without.AppendSystemPrompt+"\n\n"+body, got.AppendSystemPrompt)
+	ck.Eq(strings.Replace(without.AppendSystemPrompt, coordinationRecall, "", 1)+"\n\n"+body, got.AppendSystemPrompt)
 }

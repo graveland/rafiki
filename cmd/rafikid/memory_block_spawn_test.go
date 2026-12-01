@@ -20,7 +20,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 
-	"go.graveland.dev/rafiki/pkg/claudeargv"
+	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executorpb"
@@ -136,6 +136,17 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 	checkPrompt(res.ChildID, block.Body, false)
 	kill(res.ChildID)
 	putSpawnMemory(t, f, "projects.demo", "new demo hook")
+	ck.NoError(f.ctrl.st.Update(res.ChildID, func(s *childstore.Session) {
+		s.Tools = []string{"memory_get", "recall", "recall_context"}
+	}))
+	skipped, err := f.ctrl.Resume(ctx, res.ChildID, "")
+	ck.NoError(err)
+	ck.Eq(1, len(skipped.Warnings))
+	ck.StrContains(skipped.Warnings[0], "memory tools are not available")
+	checkPrompt(res.ChildID, "", false)
+	kill(res.ChildID)
+	ck.NoError(f.ctrl.st.Update(res.ChildID, func(s *childstore.Session) { s.Tools = nil }))
+
 	_, err = f.ctrl.Resume(ctx, res.ChildID, "")
 	ck.NoError(err)
 	checkPrompt(res.ChildID, block.Body, false)
@@ -203,13 +214,19 @@ func TestMemoryBlockForkReevaluatesMemory(t *testing.T) {
 func TestMemoryBlockReadFailureRefusesSpawn(t *testing.T) {
 	f := memoryBlockFixture(t)
 	ck := assert.NewAborting(t)
+	exec := &fakeExec{id: "memory-read-failure"}
+	binder := newFakeBinder(exec)
+	f.ctrl.binderForOverride = func(protocol.SpawnRequest, executorOwner) executorBinder { return binder }
+	f.ctrl.execPool = &fakePool{live: []execpool.LiveExecutor{{Executor: executors.Executor{ID: exec.id, Enabled: true, OwnerUserID: f.owner}}}}
 	_, err := f.pool.Exec(t.Context(), `ALTER TABLE conversations.memory RENAME TO unavailable_memory`)
 	ck.NoError(err)
 	_, err = f.ctrl.Spawn(t.Context(), protocol.SpawnRequest{Kind: protocol.KindFundi, Cwd: memoryBlockRepo(t), Model: forkTestModel}, users.Identity{UserID: f.owner})
 	ce, ok := err.(*connectapi.ControllerError)
 	ck.True(ok, "expected controller error, got %v", err)
 	ck.Eq(protocol.ErrSpawnFailed, ce.Code)
-	ck.True(strings.HasPrefix(ce.Message, "memory block: "))
+	ck.Eq("memory block: could not render", ce.Message)
+	ck.Eq(1, len(binder.releasedWorkspaces()), "the provisioned workspace was actually released")
+	assertMemoryArtifactCount(t, f, 0)
 	ck.Eq(0, len(f.ctrl.cm.LiveIDs()))
 	ck.Eq(0, len(f.ctrl.st.List()))
 }
@@ -337,11 +354,9 @@ cat >/dev/null
 				if err == nil && strings.Contains(string(body), "caller appendix") {
 					prompt := string(body)
 					ck.Eq(tc.proxy, strings.Contains(prompt, "mcp__rafiki__agent_spawn"))
-					ck.Eq(tc.eligible, strings.Contains(prompt, "If recall tools"))
+					ck.NotStrContains(prompt, "If recall tools")
 					ck.Eq(tc.eligible, strings.Contains(prompt, "# Memory\n"))
-					if tc.eligible {
-						ck.StrContains(prompt, claudeargv.CoordinationPrompt)
-					}
+					ck.Eq(1, strings.Count(prompt, "caller appendix"))
 					_, err = f.ctrl.Kill(t.Context(), res.ChildID, 2*time.Second, time.Second)
 					ck.NoError(err)
 					return

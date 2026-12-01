@@ -6,6 +6,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/recalldb"
 )
 
 const spawnProjectFactsTimeout = 3 * time.Second
@@ -34,7 +37,7 @@ func fetchProjectFacts(ctx context.Context, client any) (projectctx.Facts, error
 	return projectctx.Facts{}, errNoProjectExecutor
 }
 
-func (c *Controller) spawnMemoryBlock(ctx context.Context, req protocol.SpawnRequest, childID, owner string, memoryTools, taskTools, sandbox bool, lookup projectFactsLookup) (string, error) {
+func (c *Controller) spawnMemoryBlock(ctx context.Context, req protocol.SpawnRequest, childID, owner string, memoryTools, taskTools, sandbox bool, lookup projectFactsLookup, attempt ...*spawnMemoryAttempt) (string, error) {
 	if c.recall == nil || c.recall.render == nil {
 		return "", nil
 	}
@@ -75,7 +78,17 @@ func (c *Controller) spawnMemoryBlock(ctx context.Context, req protocol.SpawnReq
 	}
 	digest := sha256.Sum256([]byte(block.Body))
 	block.Digest = digest[:]
-	if err := store.PutMemoryBlock(ctx, block); err != nil {
+	if err := ctx.Err(); err != nil {
+		return "", memoryBlockError("could not persist artifact", err)
+	}
+	// Do not race request cancellation against a short database commit.
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	insertion, err := store.InsertMemoryBlock(writeCtx, block)
+	if insertion != "" && len(attempt) != 0 && attempt[0] != nil {
+		*attempt[0] = spawnMemoryAttempt{store: store, childID: childID, insertion: insertion}
+	}
+	if err != nil {
 		return "", memoryBlockError("could not persist artifact", err)
 	}
 	return block.Body, nil
@@ -120,11 +133,32 @@ func (c *Controller) loadMemoryBlock(ctx context.Context, childID string) (strin
 	return block.Body, nil
 }
 
+type memoryBlockFailure struct{ cause error }
+
+func (e *memoryBlockFailure) Error() string { return e.cause.Error() }
+func (e *memoryBlockFailure) Unwrap() error { return e.cause }
+
 func memoryBlockError(reason string, err error) *connectapi.ControllerError {
-	return &connectapi.ControllerError{Code: protocol.ErrSpawnFailed, Message: "memory block: " + reason, Err: err}
+	return &connectapi.ControllerError{Code: protocol.ErrSpawnFailed, Message: "memory block: " + reason, Err: &memoryBlockFailure{cause: err}}
 }
 
-func (c *Controller) fundiSpawnMemoryBlock(ctx context.Context, req protocol.SpawnRequest, childID, owner string, opts fundi.RuntimeOptions) (string, error) {
+type spawnMemoryAttempt struct {
+	store              *recalldb.Store
+	childID, insertion string
+}
+
+func (a spawnMemoryAttempt) discard(ctx context.Context) {
+	if a.store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := a.store.DiscardMemoryBlock(ctx, a.childID, a.insertion); err != nil {
+		slog.Warn("failed to discard refused spawn's memory artifact", "childId", a.childID, "errorType", fmt.Sprintf("%T", err))
+	}
+}
+
+func (c *Controller) fundiSpawnMemoryBlock(ctx context.Context, req protocol.SpawnRequest, childID, owner string, opts fundi.RuntimeOptions, attempt *spawnMemoryAttempt) (string, error) {
 	var lookup projectFactsLookup
 	var sandbox bool
 	if be, ok := opts.Executor.(*boundExecutor); ok {
@@ -139,10 +173,13 @@ func (c *Controller) fundiSpawnMemoryBlock(ctx context.Context, req protocol.Spa
 	}
 	// The rendered directions name both tools: one saves the memory and
 	// the other reads the indexed body before the child relies on it.
-	memoryTools := opts.Recall != nil && opts.AllowsBuiltin((tools.MemoryPutBlueprint{}).Name()) &&
-		opts.AllowsBuiltin((tools.MemoryGetBlueprint{}).Name())
+	memoryTools := fundiMemoryTools(opts)
 	return c.spawnMemoryBlock(ctx, req, childID, owner, memoryTools,
-		opts.AllowsBuiltin((tools.TaskListBlueprint{}).Name()), sandbox, lookup)
+		opts.AllowsBuiltin((tools.TaskListBlueprint{}).Name()), sandbox, lookup, attempt)
+}
+
+func fundiMemoryTools(opts fundi.RuntimeOptions) bool {
+	return opts.Recall != nil && opts.AllowsBuiltin((tools.MemoryPutBlueprint{}).Name()) && opts.AllowsBuiltin((tools.MemoryGetBlueprint{}).Name())
 }
 
 func (c *Controller) claudeMCPEnabled(kind string) bool {
@@ -174,4 +211,27 @@ func (c *Controller) releaseDarajaFactsWorkspace(executorID, workspaceID string)
 
 func (c *Controller) suppressRecallNudge(owner string) bool {
 	return owner == "" || c.recall == nil || c.recall.render == nil
+}
+
+// A relaunch never changes the stored artifact. Eligibility controls only this
+// launch, including the legacy nudge if no artifact exists.
+func (c *Controller) relaunchMemory(childID, block, owner string, memoryTools bool, warnOut ...*[]string) (string, bool) {
+	var missing string
+	switch {
+	case c.recall == nil || c.recall.render == nil:
+		missing = "memory is not wired"
+	case owner == "":
+		missing = "child has no owner"
+	case !memoryTools:
+		missing = "memory tools are not available in the launch configuration"
+	default:
+		return block, false
+	}
+	warning := "memory block omitted on relaunch: " + missing
+	if len(warnOut) != 0 && warnOut[0] != nil {
+		*warnOut[0] = append(*warnOut[0], warning)
+	} else {
+		slog.Warn("resume warning", "childId", childID, "warning", warning)
+	}
+	return "", true
 }

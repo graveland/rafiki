@@ -42,6 +42,7 @@ type RuntimeOptions struct {
 	SystemPromptOverride string
 	AppendSystemPrompt   string
 	MemoryBlock          string
+	SuppressRecallNudge  bool
 	// ContextWindow, when > 0, is the model's context window as the serving
 	// provider reports it (the owner's ChatGPT /models entry). It outranks
 	// the catalog. 0 = ask the catalog.
@@ -921,7 +922,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 	}
 
 	// Only offer the legacy nudge to memory-capable children that can also search and expand hits.
-	recallGuidance := opts.OwnerUserID != "" && registry.Retains((tools.MemoryGetBlueprint{}).Name()) &&
+	recallGuidance := !opts.SuppressRecallNudge && opts.OwnerUserID != "" && registry.Retains((tools.MemoryGetBlueprint{}).Name()) &&
 		registry.Retains((tools.MemoryPutBlueprint{}).Name()) && registry.Retains((tools.RecallBlueprint{}).Name()) &&
 		registry.Retains((tools.RecallContextBlueprint{}).Name())
 	cfg := Config{
