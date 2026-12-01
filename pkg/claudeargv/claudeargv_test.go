@@ -545,3 +545,17 @@ func TestCoordinationPromptRafikiWorkspaceParagraph(t *testing.T) {
 	c.Eq(protocol.WorkspaceToolsRafiki, p.WorkspaceTools, "ParamsFromSpawnRequest: WorkspaceTools")
 	c.StrContains(p.AppendSystemPrompt, RafikiWorkspacePrompt, "ParamsFromSpawnRequest: AppendSystemPrompt")
 }
+
+func TestMemoryBlockAfterCoordination(t *testing.T) {
+	ck := assert.NewAborting(t)
+	req := protocol.SpawnRequest{AppendSystemPrompt: "caller appendix", MemoryBlock: "# Memory\nbyte-exact artifact\n"}
+	vals := proxyenv.Values{MCPConfig: "{}"}
+	got := ParamsFromSpawnRequest(req, vals)
+	ck.EqDeep(got, ParamsFromSpawnRequest(req, vals))
+	ck.Eq(1, strings.Count(got.AppendSystemPrompt, req.MemoryBlock))
+	body := req.MemoryBlock
+	req.MemoryBlock = ""
+	without := ParamsFromSpawnRequest(req, vals)
+	ck.Eq(WithCoordinationPrompt(true, "", req.AppendSystemPrompt), without.AppendSystemPrompt)
+	ck.Eq(without.AppendSystemPrompt+"\n\n"+body, got.AppendSystemPrompt)
+}

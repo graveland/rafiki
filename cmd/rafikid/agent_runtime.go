@@ -16,6 +16,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/claudeargv"
 	"go.graveland.dev/rafiki/pkg/daraja"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapool"
@@ -131,19 +132,31 @@ func (c *Controller) agentRunner(req protocol.SpawnRequest, childID string, auto
 	if snap != nil {
 		forkFromNodeID = snap.ForkFromNodeID
 	}
-	return c.agentRunnerFor(req, childID, autoResume, ownerName, ownerUserID, snap, forkFromNodeID, warnOut...)
+	return c.agentRunnerFor(c.controlContext(), req, childID, autoResume, ownerName, ownerUserID, snap, forkFromNodeID, warnOut...)
 }
 
 // agentRunnerFor is agentRunner with the fork node passed in explicitly, for
 // the spawn path — where there is no stored snapshot yet to carry it. A resume
 // reads it back off the snapshot (agentRunner above), which is what makes the
 // node resolve ONCE: the record is the only source after spawn.
-func (c *Controller) agentRunnerFor(req protocol.SpawnRequest, childID string, autoResume bool, ownerName, ownerUserID string, snap *childstore.Snapshot, forkFromNodeID string, warnOut ...*[]string) (child.Runner, error) {
+func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnRequest, childID string, autoResume bool, ownerName, ownerUserID string, snap *childstore.Snapshot, forkFromNodeID string, warnOut ...*[]string) (child.Runner, error) {
 	switch req.Kind {
 	case protocol.KindFundi:
 		ro, err := c.agentRuntimeOptionsFor(req, childID, autoResume, ownerName, ownerUserID, credentialOwnerUserID(ownerUserID, snap), forkFromNodeID, warnOut...)
 		if err != nil {
 			return nil, err
+		}
+		ro.MemoryBlock = req.MemoryBlock
+		if snap == nil {
+			ro.MemoryBlock, err = c.fundiSpawnMemoryBlock(ctx, req, childID, ownerUserID, ro)
+			if err != nil {
+				if be := c.boundExecutorFor(childID); be != nil {
+					be.ReleaseOthers(ctx, "", "")
+					c.forgetBoundExecutor(childID)
+					c.takeWorkspaceLabels(childID)
+				}
+				return nil, err
+			}
 		}
 		return inproc.New(inproc.Options{
 			ChildID: childID,
@@ -151,8 +164,13 @@ func (c *Controller) agentRunnerFor(req protocol.SpawnRequest, childID string, a
 			Runtime: ro,
 		}), nil
 	case protocol.KindClaude:
-		return c.claudeRunner(req, childID, ownerName, ownerUserID, snap)
+		return c.claudeRunnerWithContext(ctx, req, childID, ownerName, ownerUserID, snap)
 	case protocol.KindScript:
+		if snap == nil {
+			if _, err := c.spawnMemoryBlock(ctx, req, childID, ownerUserID, false, false, false, nil); err != nil {
+				return nil, err
+			}
+		}
 		return c.scriptRunner(req, childID, ownerName, ownerUserID)
 	default:
 		return nil, nil
@@ -182,6 +200,10 @@ func (c *Controller) claudeExecutorRouted() bool {
 // for kind claude. The refusal is made HERE, at the fork, so a resume or a
 // future caller is covered too.
 func (c *Controller) claudeRunner(req protocol.SpawnRequest, childID, ownerName, ownerUserID string, snap *childstore.Snapshot) (child.Runner, error) {
+	return c.claudeRunnerWithContext(c.controlContext(), req, childID, ownerName, ownerUserID, snap)
+}
+
+func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.SpawnRequest, childID, ownerName, ownerUserID string, snap *childstore.Snapshot) (child.Runner, error) {
 	if !c.claudeExecutorRouted() {
 		if err := c.localForkRefused(c.baseCtx, protocol.KindClaude, childID, req.ParentChildID, ownerUserID, req.Executors); err != nil {
 			return nil, err
@@ -191,6 +213,13 @@ func (c *Controller) claudeRunner(req protocol.SpawnRequest, childID, ownerName,
 	exec, err := c.darajaLaunchExecutor(req, executorOwner{Name: ownerName, UserID: ownerUserID}, snap)
 	if err != nil {
 		return nil, err
+	}
+	if snap == nil {
+		mcp := c.claudeMCPEnabled(req.Kind)
+		req.MemoryBlock, err = c.spawnMemoryBlock(ctx, req, childID, ownerUserID, mcp, mcp, exec.Isolation == "container", c.darajaProjectFacts(req, exec.ID))
+		if err != nil {
+			return nil, err
+		}
 	}
 	spec := &darajapb.ChildSpec{
 		Kind:   darajapb.Kind_KIND_CLAUDE,
@@ -260,8 +289,9 @@ func (c *Controller) darajaClaudeParams(req protocol.SpawnRequest, childID strin
 	// surface, which is what decides whether the coordination prompt joins
 	// the system prompt. Both paths must answer it identically — that is what
 	// TestClaudeArgvIdenticalAcrossPaths drives.
-	mcpAgentControl := url != "" && proxyRoutesKind(req.Kind)
+	mcpAgentControl := c.claudeMCPEnabled(req.Kind)
 	p := daraja.ClaudeParamsForRequest(req, mcpAgentControl)
+	p.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcpAgentControl)
 
 	if !mcpAgentControl {
 		// No proxy configured (or claude not in RAFIKI_PROXY_KINDS): daraja

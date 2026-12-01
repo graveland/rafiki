@@ -382,6 +382,8 @@ type SpawnRequest struct {
 	// System prompt.
 	SystemPrompt       string `json:"systemPrompt,omitempty"`
 	AppendSystemPrompt string `json:"appendSystemPrompt,omitempty"`
+	// MemoryBlock is daemon launch data, never caller input or snapshot state.
+	MemoryBlock string `json:"-"`
 
 	// Verbosity.
 	Verbose bool `json:"verbose,omitempty"`

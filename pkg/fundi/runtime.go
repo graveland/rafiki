@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -40,6 +41,7 @@ type RuntimeOptions struct {
 	MaxOutputTokens      int // 0 = default (4096); per-turn output cap sent to upstream
 	SystemPromptOverride string
 	AppendSystemPrompt   string
+	MemoryBlock          string
 	// ContextWindow, when > 0, is the model's context window as the serving
 	// provider reports it (the owner's ChatGPT /models entry). It outranks
 	// the catalog. 0 = ask the catalog.
@@ -600,6 +602,12 @@ func filterMCPServers(cfg map[string]tools.MCPServerConfig, allowlist string) ma
 	return tools.FilterMCPServers(cfg, allowlist)
 }
 
+// AllowsBuiltin reports whether the built-in allowlist retains an available tool.
+// Materialization may still decline tools whose capabilities were not wired.
+func (opts RuntimeOptions) AllowsBuiltin(name string) bool {
+	return !opts.NoBuiltinTools && (opts.Tools == "" || slices.Contains(splitToolList(opts.Tools), name))
+}
+
 // splitToolList splits a comma-separated tool list into names, trimming
 // spaces and dropping empties, so "read, bash," behaves the same as the tight
 // form. Any input that names no tools returns nil, and at the BuildRuntime
@@ -917,13 +925,13 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		ThinkingBudget:         opts.ThinkingBudget,
 		MaxOutputTokens:        opts.MaxOutputTokens,
 		SystemPromptOverride:   opts.SystemPromptOverride,
-		AppendSystemPrompt:     opts.AppendSystemPrompt,
+		AppendSystemPrompt:     systemAppendix(opts.AppendSystemPrompt, opts.MemoryBlock),
 		ContextWindow:          opts.ContextWindow,
 		Prefill:                opts.Prefill,
 		PrefillTools:           prefillTools,
 		ContextFiles:           contextFiles,
 		SkillsInventory:        skills.SkillsInventory(discovered),
-		Recall:                 registry.Retains((tools.RecallBlueprint{}).Name()),
+		Recall:                 opts.MemoryBlock == "" && registry.Retains((tools.RecallBlueprint{}).Name()),
 		Wait:                   canWait(registry),
 		Outcome:                canReport(registry),
 		Cwd:                    opts.Cwd,

@@ -143,9 +143,11 @@ func RestartModel(model string) (string, bool) {
 
 // ClaudeOptions describes one proxied Claude Code session.
 type ClaudeOptions struct {
+	// ManagedChild disables native auto-memory for supervised Claude launches.
+	ManagedChild bool
 	// URL is the rafiki base URL. Empty means "not proxied": Claude sets
-	// nothing and strips nothing, so the caller gets the unmodified
-	// environment back and talks to Anthropic directly.
+	// no proxy settings, so the caller talks to Anthropic directly. Managed
+	// children still disable native auto-memory.
 	URL string
 	// Token is the proxy's bearer. Claude Code requires a non-empty auth token
 	// to send anything to a custom base URL at all, so an empty one is
@@ -251,8 +253,15 @@ type Values struct {
 // stripping is half the job and you cannot un-set a variable by appending to a
 // list.
 func ClaudeEnv(environ []string, o ClaudeOptions) ([]string, Values) {
+	// The daraja host supplies the child correlation headers even when
+	// unproxied. Interactive and scripted human launches use other sources.
+	if o.ManagedChild || o.Headers["X-Rafiki-Source"] == "claude" {
+		const key = "CLAUDE_CODE_DISABLE_AUTO_MEMORY="
+		environ = slices.DeleteFunc(slices.Clone(environ), func(e string) bool { return strings.HasPrefix(e, key) })
+		environ = append(environ, key+"1")
+	}
 	if o.URL == "" {
-		return slices.Clone(environ), Values{} // not proxied: leave everything alone
+		return slices.Clone(environ), Values{} // no proxy settings
 	}
 
 	env := make([]string, 0, len(environ)+8)

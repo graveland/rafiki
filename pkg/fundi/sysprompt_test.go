@@ -191,3 +191,10 @@ func TestOutcomeSectionPrecedesTheEnvironmentBlock(t *testing.T) {
 	c.Less(strings.Index(got, "FILES_MARKER"), outcomeIdx, "the reporting section must come before the context files; got %q", got)
 	c.Less(strings.Index(got, "/work/proj"), outcomeIdx, "the environment block must stay last; got %q", got)
 }
+
+func TestSysPromptMemoryBlockReplacesRecall(t *testing.T) {
+	ck := assert.NewAborting(t)
+	got := BuildSystemPrompt(SysPromptConfig{Base: "base", Append: "caller", Recall: true, MemoryBlock: "# Memory\nbody"})
+	ck.StrContains(got, "base\n\ncaller\n\n# Memory\nbody")
+	ck.NotStrContains(got, recallSection)
+}

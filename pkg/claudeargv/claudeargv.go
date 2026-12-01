@@ -350,7 +350,7 @@ func ParamsFromSpawnRequest(req protocol.SpawnRequest, vals proxyenv.Values) Par
 		Model:              req.Model,
 		ResumeSession:      req.ResumeSession,
 		PermissionMode:     PermissionModeBypass,
-		AppendSystemPrompt: WithCoordinationPrompt(vals.MCPConfig != "", req.WorkspaceTools, req.AppendSystemPrompt),
+		AppendSystemPrompt: LaunchAppendix(req, vals.MCPConfig != ""),
 		ExtraArgs:          req.ExtraArgs,
 		MCPConfig:          vals.MCPConfig,
 		ModelArgs:          vals.ModelArgs,
@@ -384,4 +384,13 @@ func Stage(p Params, dir string) (Params, error) {
 		p.MCPConfigFile, p.MCPConfig = path, ""
 	}
 	return p, nil
+}
+
+// LaunchAppendix merges the caller text with the daemon's launch-only sections.
+func LaunchAppendix(req protocol.SpawnRequest, mcpAgentControl bool) string {
+	appendix := WithCoordinationPrompt(mcpAgentControl, req.WorkspaceTools, req.AppendSystemPrompt)
+	if req.MemoryBlock != "" {
+		appendix += "\n\n" + req.MemoryBlock
+	}
+	return appendix
 }

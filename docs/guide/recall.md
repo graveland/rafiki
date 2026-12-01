@@ -152,6 +152,25 @@ block at spawn. If the daemon cannot render the block, the hook writes one
 line to stderr and exits successfully without adding anything to the prompt.
 Use a profile with a user credential, even when connecting to a local daemon.
 
+## Managed child prompts
+
+At spawn, an owned fundi child whose built-in allowlist keeps `memory_put`,
+or an owned Claude child with rafiki's agent-control MCP config, receives a
+memory block after its prompt appendix if the daemon has a memory store.
+Spawned children see the memory index, not the top-level project directory.
+A sandboxed child inherits its parent's matched project when available.
+Otherwise the daemon reads project facts on the child's home or launch
+executor (or locally if no executor pool is configured). A missing directory
+or failed or timed-out lookup produces a user-only block with a diagnostic.
+
+The daemon stores the exact block and its digest before launch. Ineligible
+children, including scripts, have an empty artifact when the store is wired.
+Resuming reuses the stored text without re-rendering; a legacy child without
+an artifact gets no block. Forking checks eligibility and renders anew, while
+preserving the caller's appendix. A native Claude subagent shares its parent's
+process and receives no separate block. Managed Claude launches disable Claude
+Code's native auto-memory; interactive `rafiki claude` leaves it unchanged.
+
 ## Project task ledgers
 
 Do not use `shared` or its descendants as ledger scopes. A new task also cannot

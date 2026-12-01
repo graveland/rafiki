@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/multigres/testkit/assert"
+
+	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/execpool"
+	"go.graveland.dev/rafiki/pkg/executorpb"
+	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
+	"go.graveland.dev/rafiki/pkg/executors"
+	"go.graveland.dev/rafiki/pkg/projectctx"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/providers"
+	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/users"
+)
+
+func memoryBlockRepo(t *testing.T) string {
+	t.Helper()
+	cwd := t.TempDir()
+	for _, args := range [][]string{{"init", "-q"}, {"config", "rafiki.project", "demo"}} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = cwd
+		out, err := cmd.CombinedOutput()
+		assert.NewAborting(t).NoError(err, "%s", out)
+	}
+	return cwd
+}
+
+func memoryBlockFixture(t *testing.T) *forkFixture {
+	t.Helper()
+	f := newForkFixture(t)
+	f.ctrl.recall = buildRecallRuntime(f.pool, nil, nil, nil, recallCaps{})
+	return f
+}
+
+func putSpawnMemory(t *testing.T, f *forkFixture, path, body string) {
+	t.Helper()
+	_, err := f.ctrl.recall.st.PutMemory(t.Context(), f.owner, recall.Memory{Path: path, Name: "about", Body: body}, recall.PutOpts{})
+	assert.NewAborting(t).NoError(err)
+}
+
+func readSpawnMemoryBlock(t *testing.T, f *forkFixture, id string) recall.MemoryBlock {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	block, found, err := f.ctrl.recall.render.MemoryBlock(t.Context(), id)
+	ck.NoError(err)
+	ck.True(found)
+	digest := sha256.Sum256([]byte(block.Body))
+	ck.EqDeep(digest[:], block.Digest)
+	return block
+}
+
+func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
+	f := memoryBlockFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	owner := users.Identity{UserID: f.owner}
+	putSpawnMemory(t, f, "projects.demo", "old demo hook")
+
+	requests := make(chan string, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ System []struct{ Text string } }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var system strings.Builder
+		for _, section := range req.System {
+			system.WriteString(section.Text)
+		}
+		select {
+		case requests <- system.String():
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_memory\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	f.ctrl.providers = providers.Default()
+	p := f.ctrl.providers.Providers["anthropic"]
+	p.BaseURL, p.APIKeyEnv, p.Fallback = srv.URL, "", nil
+	f.ctrl.providers.Providers["anthropic"] = p
+
+	checkPrompt := func(id, want string) {
+		t.Helper()
+		ck.NoError(f.ctrl.Send(id, json.RawMessage(`{"type":"prompt","message":"test prompt"}`)))
+		select {
+		case system := <-requests:
+			if want != "" {
+				ck.StrContains(system, "caller appendix\n\n"+want)
+				ck.Eq(1, strings.Count(system, "# Memory\n"))
+				ck.NotStrContains(system, "## Recall\n")
+			} else {
+				ck.NotStrContains(system, "# Memory\n")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no model request")
+		}
+	}
+	kill := func(id string) {
+		t.Helper()
+		_, err := f.ctrl.Kill(ctx, id, 2*time.Second, time.Second)
+		ck.NoError(err)
+	}
+	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: memoryBlockRepo(t), AppendSystemPrompt: "caller appendix"}
+	res, err := f.ctrl.Spawn(ctx, req, owner)
+	ck.NoError(err)
+	block := readSpawnMemoryBlock(t, f, res.ChildID)
+	ck.True(block.Eligible)
+	ck.Eq("demo", block.Project)
+	ck.Eq(recall.RuleGitConfig, block.Rule)
+	ck.StrContains(block.Body, "old demo hook")
+	ck.StrContains(block.Body, "child."+res.ChildID)
+	checkPrompt(res.ChildID, block.Body)
+	kill(res.ChildID)
+	putSpawnMemory(t, f, "projects.demo", "new demo hook")
+	_, err = f.ctrl.Resume(ctx, res.ChildID, "")
+	ck.NoError(err)
+	checkPrompt(res.ChildID, block.Body)
+	ck.Eq(block.Body, readSpawnMemoryBlock(t, f, res.ChildID).Body)
+	kill(res.ChildID)
+
+	for _, tc := range []struct {
+		name, tools string
+		owner       users.Identity
+	}{
+		{"no memory tools", "task_list", owner}, {"ownerless", "", users.Identity{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := req
+			r.Tools = tc.tools
+			result, err := f.ctrl.Spawn(ctx, r, tc.owner)
+			ck.NoError(err)
+			b := readSpawnMemoryBlock(t, f, result.ChildID)
+			ck.False(b.Eligible)
+			ck.Eq("", b.Body)
+			checkPrompt(result.ChildID, "")
+			kill(result.ChildID)
+		})
+	}
+	// Spawn while unwired, then wire memory before resuming the legacy child.
+	runtime := f.ctrl.recall
+	f.ctrl.recall = nil
+	legacy, err := f.ctrl.Spawn(ctx, req, owner)
+	ck.NoError(err)
+	checkPrompt(legacy.ChildID, "")
+	kill(legacy.ChildID)
+	f.ctrl.recall = runtime
+	_, found, err := runtime.render.MemoryBlock(ctx, legacy.ChildID)
+	ck.NoError(err)
+	ck.False(found)
+	_, err = f.ctrl.Resume(ctx, legacy.ChildID, "")
+	ck.NoError(err)
+	checkPrompt(legacy.ChildID, "")
+	kill(legacy.ChildID)
+}
+
+func TestMemoryBlockForkReevaluatesMemory(t *testing.T) {
+	f := memoryBlockFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	owner := users.Identity{UserID: f.owner}
+	source := uniqueForkName("memory-source")
+	f.forkableChild(t, source, "", source, f.owner, 1)
+	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Cwd: memoryBlockRepo(t), Model: forkTestModel}
+	putSpawnMemory(t, f, "projects.demo", "first demo hook")
+	_, err := f.ctrl.spawnMemoryBlock(ctx, req, source, f.owner, true, false, false, localProjectFacts(req.Cwd))
+	ck.NoError(err)
+	putSpawnMemory(t, f, "projects.demo", "new demo hook")
+	req.ForkFrom = &protocol.ForkFrom{ChildID: source}
+	fork, err := f.ctrl.Spawn(ctx, req, owner)
+	ck.NoError(err)
+	b := readSpawnMemoryBlock(t, f, fork.ChildID)
+	ck.StrContains(b.Body, "new demo hook")
+	ck.NotStrContains(b.Body, "first demo hook")
+	ck.NotEq(readSpawnMemoryBlock(t, f, source).Body, b.Body)
+}
+
+func TestMemoryBlockReadFailureRefusesSpawn(t *testing.T) {
+	f := memoryBlockFixture(t)
+	ck := assert.NewAborting(t)
+	_, err := f.pool.Exec(t.Context(), `ALTER TABLE conversations.memory RENAME TO unavailable_memory`)
+	ck.NoError(err)
+	_, err = f.ctrl.Spawn(t.Context(), protocol.SpawnRequest{Kind: protocol.KindFundi, Cwd: memoryBlockRepo(t), Model: forkTestModel}, users.Identity{UserID: f.owner})
+	ce, ok := err.(*connectapi.ControllerError)
+	ck.True(ok, "expected controller error, got %v", err)
+	ck.Eq(protocol.ErrSpawnFailed, ce.Code)
+	ck.True(strings.HasPrefix(ce.Message, "memory block: "))
+	ck.Eq(0, len(f.ctrl.cm.LiveIDs()))
+	ck.Eq(0, len(f.ctrl.st.List()))
+}
+
+// hungMemoryFacts never answers before the client cuts the RPC off. Its
+// stop channel is only a test backstop so deleting the timeout fails promptly.
+type hungMemoryFacts struct {
+	executorpbconnect.UnimplementedExecutorServiceHandler
+	stop <-chan struct{}
+}
+
+func (h hungMemoryFacts) ProjectFacts(ctx context.Context, _ *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error) {
+	select {
+	case <-ctx.Done():
+	case <-h.stop:
+	}
+	return nil, connect.NewError(connect.CodeUnavailable, errors.New("fixture stopped"))
+}
+
+func TestMemoryBlockSandboxSkipsLookup(t *testing.T) {
+	f := memoryBlockFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	putSpawnMemory(t, f, "user", "user hook")
+	putSpawnMemory(t, f, "projects.demo", "project hook")
+	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Cwd: memoryBlockRepo(t)}
+	parent := uniqueForkName("sandbox-parent")
+	_, err := f.ctrl.spawnMemoryBlock(ctx, req, parent, f.owner, true, false, false, localProjectFacts(req.Cwd))
+	ck.NoError(err)
+	req.ParentChildID = parent
+	sandbox := uniqueForkName("sandbox")
+	b, err := f.ctrl.spawnMemoryBlock(ctx, req, sandbox, f.owner, true, false, true, func(context.Context) (projectctx.Facts, error) {
+		t.Error("sandbox inherited a project but called ProjectFacts")
+		return projectctx.Facts{}, nil
+	})
+	ck.NoError(err)
+	ck.StrContains(b, "project hook")
+	ck.Eq(recall.RuleInherited, readSpawnMemoryBlock(t, f, sandbox).Rule)
+
+}
+
+type memoryFactsRPCClient struct {
+	*fakeExec
+	rpc executorpbconnect.ExecutorServiceClient
+}
+
+func (f memoryFactsRPCClient) ProjectFacts(ctx context.Context) (projectctx.Facts, error) {
+	_, err := f.rpc.ProjectFacts(ctx, connect.NewRequest(&executorpb.ProjectFactsRequest{WorkspaceId: "ws"}))
+	return projectctx.Facts{}, err
+}
+
+func TestMemoryBlockHungExecutorFallsBack(t *testing.T) {
+	f := memoryBlockFixture(t)
+	ck := assert.NewAborting(t)
+	putSpawnMemory(t, f, "user", "user hook")
+	putSpawnMemory(t, f, "projects.demo", "project hook")
+	cwd := memoryBlockRepo(t)
+
+	stop := make(chan struct{})
+	timer := time.AfterFunc(6*time.Second, func() { close(stop) })
+	defer timer.Stop()
+	_, handler := executorpbconnect.NewExecutorServiceHandler(hungMemoryFacts{stop: stop})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	client := executorpbconnect.NewExecutorServiceClient(srv.Client(), srv.URL)
+	exec := &fakeExec{id: "hung"}
+	binder := newFakeBinder(exec)
+	binder.clientOverride = memoryFactsRPCClient{fakeExec: exec, rpc: client}
+	f.ctrl.binderForOverride = func(protocol.SpawnRequest, executorOwner) executorBinder { return binder }
+	row := executors.Executor{ID: exec.id, Enabled: true, OwnerUserID: f.owner}
+	f.ctrl.execPool = &fakePool{live: []execpool.LiveExecutor{{Executor: row}}}
+	start := time.Now()
+	res, err := f.ctrl.Spawn(t.Context(), protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: cwd}, users.Identity{UserID: f.owner})
+	ck.NoError(err)
+	fallback := readSpawnMemoryBlock(t, f, res.ChildID).Body
+	ck.True(time.Since(start) < 5*time.Second, "hung facts call exceeded timeout: %v", time.Since(start))
+	ck.StrContains(fallback, "Project: none (user memories only).")
+	ck.StrContains(fallback, "context deadline exceeded")
+	ck.StrContains(fallback, "user hook")
+	ck.NotStrContains(fallback, "project hook")
+}

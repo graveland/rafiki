@@ -15,6 +15,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/fundi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/skills"
 )
@@ -538,4 +539,15 @@ func (c *Controller) unboundWarnings(be *boundExecutor, reach []executors.Execut
 		return []string{noHomeWarning}
 	}
 	return []string{unboundWarningPrefix + diag}
+}
+
+// ProjectFacts reads the same home workspace as the project instructions.
+func (b *boundExecutor) ProjectFacts(ctx context.Context) (projectctx.Facts, error) {
+	// This is a spawn-time read of an existing workspace, not a reason to
+	// recover or migrate it. A lost workspace means user-only fallback.
+	cl, _, ok := b.retryBinding(b.homeExecutor(), false)
+	if !ok {
+		return projectctx.Facts{}, errNoProjectExecutor
+	}
+	return fetchProjectFacts(ctx, cl)
 }

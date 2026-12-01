@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"strings"
+	"time"
+
+	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/fundi"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/projectctx"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/recall"
+)
+
+const spawnProjectFactsTimeout = 3 * time.Second
+
+var errNoProjectExecutor = errors.New("no executor could read the working directory")
+
+type projectFactsFetcher interface {
+	ProjectFacts(context.Context) (projectctx.Facts, error)
+}
+
+type projectFactsLookup func(context.Context) (projectctx.Facts, error)
+
+func fetchProjectFacts(ctx context.Context, client any) (projectctx.Facts, error) {
+	if pf, ok := client.(projectFactsFetcher); ok {
+		return pf.ProjectFacts(ctx)
+	}
+	return projectctx.Facts{}, errNoProjectExecutor
+}
+
+func (c *Controller) spawnMemoryBlock(ctx context.Context, req protocol.SpawnRequest, childID, owner string, memoryTools, taskTools, sandbox bool, lookup projectFactsLookup) (string, error) {
+	if c.recall == nil || c.recall.render == nil {
+		return "", nil
+	}
+	store := c.recall.render
+	block := recall.MemoryBlock{
+		ChildID: childID, OwnerUserID: owner, RendererVersion: recall.RendererVersion,
+		Rule: recall.RuleNone, Eligible: owner != "" && memoryTools,
+	}
+	if block.Eligible {
+		var inherited *recall.ProjectMatch
+		if sandbox && req.ParentChildID != "" {
+			parent, found, err := store.MemoryBlock(ctx, req.ParentChildID)
+			if err != nil {
+				return "", memoryBlockError("could not load parent artifact", err)
+			}
+			if found && parent.OwnerUserID == owner && parent.Project != "" {
+				inherited = &recall.ProjectMatch{Slug: parent.Project, Rule: recall.RuleInherited}
+			}
+		}
+		var facts projectctx.Facts
+		var factsErr error
+		if inherited == nil && req.Cwd != "" {
+			facts, factsErr = spawnProjectFacts(ctx, lookup)
+		}
+		result, match, err := c.renderMemoryBlock(ctx, owner, facts, factsErr, inherited, memoryRenderProfile{
+			TaskTools: taskTools, OwnLedger: "child." + childID,
+		})
+		if err != nil {
+			return "", memoryBlockError("could not render", err)
+		}
+		block.Body, block.Project, block.Rule = result.Text, match.Slug, match.Rule
+		// Child rendering normally leaves match diagnostics to the caller.
+		// Surface only categorical facts lookup failures in the child text.
+		if (factsErr != nil || (inherited == nil && facts.Cwd == "")) && len(match.Problems) != 0 {
+			heading, rest, _ := strings.Cut(block.Body, "\n\n")
+			block.Body = heading + "\n" + match.Problems[0] + "\n\n" + rest
+		}
+	}
+	digest := sha256.Sum256([]byte(block.Body))
+	block.Digest = digest[:]
+	if err := store.PutMemoryBlock(ctx, block); err != nil {
+		return "", memoryBlockError("could not persist artifact", err)
+	}
+	return block.Body, nil
+}
+
+// Bound the executor request before the snapshot: the workspace client relies
+// on its caller's context and an executor need not send any response at all.
+func spawnProjectFacts(ctx context.Context, lookup projectFactsLookup) (projectctx.Facts, error) {
+	if lookup == nil {
+		return projectctx.Facts{}, errNoProjectExecutor
+	}
+	ctx, cancel := context.WithTimeout(ctx, spawnProjectFactsTimeout)
+	defer cancel()
+	facts, err := lookup(ctx)
+	switch {
+	case ctx.Err() != nil:
+		return projectctx.Facts{}, ctx.Err()
+	case err != nil:
+		// A remote transport or local git error can contain connection or
+		// working-directory details. The prompt only needs the failure class.
+		return projectctx.Facts{}, errNoProjectExecutor
+	default:
+		return facts, nil
+	}
+}
+
+func localProjectFacts(cwd string) projectFactsLookup {
+	return func(ctx context.Context) (projectctx.Facts, error) { return projectctx.LoadFacts(ctx, cwd) }
+}
+
+func (c *Controller) loadMemoryBlock(ctx context.Context, childID string) (string, error) {
+	if c.recall == nil || c.recall.render == nil {
+		return "", nil
+	}
+	block, found, err := c.recall.render.MemoryBlock(ctx, childID)
+	if err != nil {
+		return "", memoryBlockError("could not load artifact", err)
+	}
+	if !found {
+		return "", nil
+	}
+	return block.Body, nil
+}
+
+func memoryBlockError(reason string, err error) *connectapi.ControllerError {
+	return &connectapi.ControllerError{Code: protocol.ErrSpawnFailed, Message: "memory block: " + reason, Err: err}
+}
+
+func (c *Controller) fundiSpawnMemoryBlock(ctx context.Context, req protocol.SpawnRequest, childID, owner string, opts fundi.RuntimeOptions) (string, error) {
+	var lookup projectFactsLookup
+	var sandbox bool
+	if be, ok := opts.Executor.(*boundExecutor); ok {
+		home, _, bound := be.Current()
+		row, _ := c.executorRow(home)
+		sandbox = row.Isolation == "container"
+		if bound {
+			lookup = be.ProjectFacts
+		}
+	} else if c.execPool == nil {
+		lookup = localProjectFacts(req.Cwd)
+	}
+	return c.spawnMemoryBlock(ctx, req, childID, owner,
+		opts.Recall != nil && opts.AllowsBuiltin((tools.MemoryPutBlueprint{}).Name()),
+		opts.AllowsBuiltin((tools.TaskListBlueprint{}).Name()), sandbox, lookup)
+}
+
+func (c *Controller) claudeMCPEnabled(kind string) bool {
+	url, _ := c.proxyEndpoint()
+	return url != "" && proxyRoutesKind(kind)
+}
+
+// Native Claude tools use the daraja launch host, not the fundi home resolver.
+// ProjectFacts needs an actual workspace handle, so provision a temporary one
+// on that exact executor and release it even when the facts request times out.
+func (c *Controller) darajaProjectFacts(req protocol.SpawnRequest, executorID string) projectFactsLookup {
+	return func(ctx context.Context) (projectctx.Facts, error) {
+		id, _, client, _, err := c.provisionWorkspace(ctx, req, executorID)
+		if err != nil {
+			return projectctx.Facts{}, err
+		}
+		defer c.releaseDarajaFactsWorkspace(executorID, id)
+		return fetchProjectFacts(ctx, client)
+	}
+}
+
+func (c *Controller) releaseDarajaFactsWorkspace(executorID, workspaceID string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(c.controlContext(), releaseTimeout)
+		defer cancel()
+		c.releaseWorkspace(ctx, executorID, workspaceID)
+	}()
+}

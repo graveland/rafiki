@@ -367,3 +367,19 @@ func TestEagerToolsOverridesInheritedToolSearch(t *testing.T) {
 	got, _ := envMap(t, env)
 	c.Eq("true", got["ENABLE_TOOL_SEARCH"], "EagerTools=false: inherited value")
 }
+
+func TestManagedClaudeDisablesAutoMemory(t *testing.T) {
+	ck := assert.NewAborting(t)
+	const key = "CLAUDE_CODE_DISABLE_AUTO_MEMORY="
+	for _, url := range []string{"", "http://proxy.example"} {
+		in := []string{key + "0", "HOME=/h"}
+		env, _ := ClaudeEnv(in, ClaudeOptions{ManagedChild: true, URL: url})
+		ck.StrContains(strings.Join(env, "\n"), key+"1")
+		ck.Eq(1, strings.Count(strings.Join(env, "\n"), key))
+		ck.Eq(key+"0", in[0], "do not mutate the ambient environment")
+		daraja, _ := ClaudeEnv(nil, ClaudeOptions{URL: url, Headers: map[string]string{"X-Rafiki-Source": "claude"}})
+		ck.StrContains(strings.Join(daraja, "\n"), key+"1")
+		interactive, _ := ClaudeEnv(nil, ClaudeOptions{URL: url})
+		ck.NotStrContains(strings.Join(interactive, "\n"), key)
+	}
+}

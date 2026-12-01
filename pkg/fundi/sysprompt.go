@@ -69,6 +69,7 @@ type WorkspaceInfo struct {
 // Task 12's skills loader respectively) and are omitted entirely when empty.
 type SysPromptConfig struct {
 	Base, Override, Append string
+	MemoryBlock            string
 	ContextFiles           string
 	SkillsInventory        string
 	// Recall, when true, emits the recall section: the child has the recall
@@ -94,7 +95,7 @@ type SysPromptConfig struct {
 // files, skills) MUST precede anything that changes turn to turn, and the
 // per-turn environment block (which includes today's date) goes last:
 //
-//	base (Override if set, else Base) -> Append -> Recall -> Wait -> Outcome ->
+//	base (Override if set, else Base) -> Append -> MemoryBlock or Recall -> Wait -> Outcome ->
 //	ContextFiles -> SkillsInventory -> environment block
 //
 // Empty optional sections are omitted entirely - no stray blank sections or
@@ -105,8 +106,8 @@ func BuildSystemPrompt(c SysPromptConfig) string {
 		base = c.Override
 	}
 
-	optional := []string{base, c.Append}
-	if c.Recall {
+	optional := []string{base, systemAppendix(c.Append, c.MemoryBlock)}
+	if c.Recall && c.MemoryBlock == "" {
 		optional = append(optional, recallSection)
 	}
 	if c.Wait {
@@ -181,4 +182,14 @@ func workspaceBlock(w *WorkspaceInfo) string {
 	}
 
 	return strings.TrimRight(sb.String(), "\n")
+}
+
+func systemAppendix(appendix, memoryBlock string) string {
+	if memoryBlock == "" {
+		return appendix
+	}
+	if strings.TrimSpace(appendix) == "" {
+		return memoryBlock
+	}
+	return appendix + "\n\n" + memoryBlock
 }

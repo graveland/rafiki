@@ -2695,6 +2695,18 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	}
 
 	env, vals := c.buildEnv(req, childID, c.socketPath)
+	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
+		var lookup projectFactsLookup
+		if c.execPool == nil {
+			lookup = localProjectFacts(req.Cwd)
+		}
+		mcp := vals.MCPConfig != ""
+		req.MemoryBlock, err = c.spawnMemoryBlock(ctx, req, childID, owner.UserID, mcp, mcp, false, lookup)
+		if err != nil {
+			c.abortSpawn(childID, nil)
+			return protocol.SpawnResponseData{}, err
+		}
+	}
 	// claudeEnv is only meaningful for the local-subprocess path — once
 	// claudeRunner returns a non-nil daraja-backed Runner, child.Spawn never
 	// reads spec.Env at all (see the "if runner != nil" branch below), so
@@ -2718,8 +2730,13 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// and are logged here at WARN, which is how a PARENTED spawn's warnings
 	// become visible at all: agent_spawn's tool result carries none.
 	var spawnWarnings []string
-	runner, err := c.agentRunnerFor(req, childID, false, ownerName, owner.UserID, nil, forkFromNodeID, &spawnWarnings)
+	runner, err := c.agentRunnerFor(ctx, req, childID, false, ownerName, owner.UserID, nil, forkFromNodeID, &spawnWarnings)
 	if err != nil {
+		var memoryErr *connectapi.ControllerError
+		if errors.As(err, &memoryErr) {
+			c.abortSpawn(childID, nil)
+			return protocol.SpawnResponseData{}, memoryErr
+		}
 		return protocol.SpawnResponseData{}, agentRunnerError(err)
 	}
 	if req.Kind == protocol.KindClaude {
@@ -3653,7 +3670,12 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		slog.Info("resuming claude child", "childId", childID, "resumeSession", snap.SessionID, "autoResume", autoResume)
 	}
 
+	memoryBlock, err := c.loadMemoryBlock(ctx, childID)
+	if err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
 	req := resumeRequestFromSnapshot(snap, apiKey)
+	req.MemoryBlock = memoryBlock
 
 	env, vals := c.buildEnv(req, childID, c.socketPath)
 	// claudeEnv is only meaningful for the local-subprocess path — once
@@ -3792,7 +3814,12 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	// two respawn paths. Then apply RespawnChild's own session-continuity
 	// override: fresh start (no --no-session, no --fork), sessionPath
 	// non-empty adds --session <sessionPath>.
+	memoryBlock, err := c.loadMemoryBlock(ctx, childID)
+	if err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
 	req := resumeRequestFromSnapshot(snap, "")
+	req.MemoryBlock = memoryBlock
 	req.NoSession = false
 	req.ResumeSession = sessionPath
 	req.ForkSession = ""
@@ -4986,13 +5013,22 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	if snap.SessionID != sessionID {
 		_ = c.st.Update(childID, func(s *childstore.Session) { s.SessionID = sessionID })
 	}
+	block, err := c.loadMemoryBlock(c.controlContext(), childID)
+	if err != nil {
+		return err
+	}
 	spec := buildDarajaAbortSpec(snap, sessionID)
+	if block != "" {
+		req := resumeRequestFromSnapshot(snap, "")
+		req.MemoryBlock = block
+		spec.Claude.AppendSystemPrompt = claudeargv.LaunchAppendix(req, c.claudeMCPEnabled(req.Kind))
+	}
 	// No exit teardown runs here (the Child and its launch generation survive
 	// the restart), so the undelivered messages are taken now. A failed restart
 	// still resends them: the process state is unknown, and a duplicate is
 	// better than a message the user believes arrived.
 	lost := c.claudeDeliveries.retireOutstanding(childID)
-	_, err := c.darajaPool.Restart(context.Background(), childID, spec, 3*time.Second)
+	_, err = c.darajaPool.Restart(context.Background(), childID, spec, 3*time.Second)
 	c.resendUndelivered(childID, lost)
 	if err != nil {
 		return fmt.Errorf("claude abort restart: %w", err)
@@ -6331,7 +6367,7 @@ func (c *Controller) proxyEndpoint() (url, token string) {
 func (c *Controller) proxyChildEnv(req protocol.SpawnRequest, childID string) (env []string, vals proxyenv.Values) {
 	url, token := c.proxyEndpoint()
 	if url == "" || req.Kind == protocol.KindFundi || !proxyRoutesKind(req.Kind) {
-		return nil, proxyenv.Values{}
+		return proxyenv.ClaudeEnv(nil, proxyenv.ClaudeOptions{ManagedChild: req.Kind == protocol.KindClaude})
 	}
 
 	// childID rather than the session id: it exists before the child does, is
@@ -6377,7 +6413,7 @@ func (c *Controller) proxyChildEnv(req protocol.SpawnRequest, childID string) (e
 		// RAFIKI_MCP_TOKEN plus the --mcp-config placeholder — never argv.
 		env, vals = proxyenv.ClaudeEnv(nil, proxyenv.ClaudeOptions{
 			URL: url, Token: token, Model: req.Model, Headers: headers,
-			MCPToken: c.mintMCPToken(childID),
+			MCPToken: c.mintMCPToken(childID), ManagedChild: true,
 		})
 		// A mint grew the credential map; the sweep that bounds it hangs off
 		// the mints that grew it (see sweepMCPTokensIfDue — forget only runs
