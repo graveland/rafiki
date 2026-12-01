@@ -53,6 +53,10 @@ const (
 	KindExecutor Kind = "executor"
 	// KindScript is a script child's report to its parent.
 	KindScript Kind = "script"
+	// KindNote is a note one agent sent another through agent_note. The body
+	// names the sender, because several senders' notes to one target coalesce
+	// into a single frame at delivery.
+	KindNote Kind = "note"
 	// KindBudget reports a budget breach or a raised budget.
 	KindBudget Kind = "budget"
 	// KindDaemonRestart tells a recovered child its in-flight turn was lost.
@@ -230,6 +234,8 @@ func Label(k Kind) string {
 		return "executor"
 	case KindScript:
 		return "script"
+	case KindNote:
+		return "note"
 	case KindBudget:
 		return "budget"
 	case KindDaemonRestart:
