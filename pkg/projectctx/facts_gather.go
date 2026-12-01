@@ -84,7 +84,7 @@ func loadGitFacts(ctx context.Context, f *Facts) error {
 		key, rawURL, ok := strings.Cut(record, "\n")
 		if ok {
 			name := strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".url")
-			if clean := redactRemoteUserinfo(rawURL); clean != "" {
+			if clean := sanitizeRemoteURL(rawURL); clean != "" {
 				f.Remotes = append(f.Remotes, Remote{Name: name, URL: clean})
 			}
 		}
@@ -95,11 +95,7 @@ func loadGitFacts(ctx context.Context, f *Facts) error {
 
 func factsGit(ctx context.Context, cwd string, args ...string) (out, stderr string, err error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", cwd}, args...)...)
-	// The cwd, not a repository inherited from the launching shell, owns these facts.
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
-		key, _, _ := strings.Cut(entry, "=")
-		return key == "GIT_DIR" || key == "GIT_WORK_TREE" || key == "GIT_COMMON_DIR"
-	})
+	cmd.Env = slices.DeleteFunc(os.Environ(), skipFactsGitEnv)
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
 	data, err := cmd.Output()
 	if err == nil {
@@ -116,12 +112,25 @@ func factsGit(ctx context.Context, cwd string, args ...string) (out, stderr stri
 	return "", stderr, fmt.Errorf("gather project facts: git %s: %w", strings.Join(args, " "), err)
 }
 
+// Cwd selects the repository, and ordinary config files supply its settings.
+// The launching shell's repository and command-level overrides do neither.
+func skipFactsGitEnv(entry string) bool {
+	key, _, _ := strings.Cut(entry, "=")
+	switch key {
+	case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES",
+		"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT":
+		return true
+	default:
+		return strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_")
+	}
+}
+
 func gitExitCode(err error, code int) bool {
 	var exit *exec.ExitError
 	return errors.As(err, &exit) && exit.ExitCode() == code
 }
 
-func redactRemoteUserinfo(raw string) string {
+func sanitizeRemoteURL(raw string) string {
 	if scheme, rest, ok := strings.Cut(raw, "://"); ok {
 		end := strings.IndexAny(rest, "/?#")
 		if end < 0 {
@@ -137,6 +146,11 @@ func redactRemoteUserinfo(raw string) string {
 		}
 		if u, err := url.Parse(raw); err != nil || u.Host == "" && !strings.EqualFold(scheme, "file") {
 			return ""
+		}
+		// Matching needs the repository path, not URL metadata that may hold
+		// tokens. Keep the escaped path verbatim.
+		if end := strings.IndexAny(raw, "?#"); end >= 0 {
+			return raw[:end]
 		}
 	} else if colon, at := strings.IndexByte(raw, ':'), strings.IndexByte(raw, '@'); colon >= 0 && colon < at &&
 		!strings.ContainsRune(raw[:colon], '/') {

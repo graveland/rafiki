@@ -1,9 +1,9 @@
 package projectctx
 
 // Facts is what project matching reads from a working directory. It is gathered
-// where the directory lives (an executor, or the CLI's own host) and carries no
-// remote URL userinfo: it is removed, or the remote is omitted if the
-// credential boundary is ambiguous.
+// where the directory lives (an executor, or the CLI's own host). Remote URLs
+// shed userinfo, query strings and fragments; ambiguous credential boundaries
+// cause the remote to be omitted.
 type Facts struct {
 	Cwd              string
 	InGit            bool

@@ -122,7 +122,7 @@ func TestLoadFactsRedactsRemoteUserinfo(t *testing.T) {
 		"git@example.org:group/repo":                    "git@example.org:group/repo",
 		"git:secret@example.org:group/repo":             "example.org:group/repo",
 	} {
-		c.Eq(want, redactRemoteUserinfo(raw))
+		c.Eq(want, sanitizeRemoteURL(raw))
 	}
 }
 
@@ -217,6 +217,57 @@ func TestLoadFactsIgnoresInheritedRepository(t *testing.T) {
 	}
 }
 
+func TestFactsGitEnvDropsIndexedConfigEntries(t *testing.T) {
+	c := assert.NewAborting(t)
+	// Indexed entries must not be inherited even when COUNT is absent.
+	c.True(skipFactsGitEnv("GIT_CONFIG_KEY_7=rafiki.project"))
+	c.True(skipFactsGitEnv("GIT_CONFIG_VALUE_7=injected"))
+	c.False(skipFactsGitEnv("GIT_CONFIG_GLOBAL=/etc/example"))
+	c.False(skipFactsGitEnv("GIT_CONFIG_NOSYSTEM=1"))
+}
+
+func TestLoadFactsIgnoresInheritedConfigAndDiscoveryOverrides(t *testing.T) {
+	isolateFactsGit(t)
+	c := assert.NewAborting(t)
+	root := t.TempDir()
+	cwd := filepath.Join(root, "nested")
+	c.NoError(os.Mkdir(cwd, 0o700))
+	top, err := filepath.EvalSymlinks(root)
+	c.NoError(err)
+	runFactsGit(t, root, "init")
+	runFactsGit(t, root, "config", "rafiki.project", "from-repo")
+	runFactsGit(t, root, "config", "remote.origin.url", "https://host.example/repo/origin.git")
+	// Normal config files, including an explicitly selected global config,
+	// still contribute values. Only inherited command-level overrides are removed.
+	global := filepath.Join(t.TempDir(), "gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", global)
+	runFactsGit(t, root, "config", "--global", "remote.global.url", "https://host.example/repo/global.git")
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{"parameters", map[string]string{"GIT_CONFIG_PARAMETERS": "'rafiki.project'='injected' 'remote.injected.url'='https://host.example/foreign.git'"}},
+		{"indexed", map[string]string{
+			"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "rafiki.project", "GIT_CONFIG_VALUE_0": "injected",
+			"GIT_CONFIG_KEY_1": "remote.injected.url", "GIT_CONFIG_VALUE_1": "https://host.example/foreign.git",
+		}},
+		{"ceiling", map[string]string{"GIT_CEILING_DIRECTORIES": top}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			c := assert.NewAborting(t)
+			got, err := LoadFacts(t.Context(), cwd)
+			c.NoError(err)
+			c.True(got.InGit)
+			c.Eq(top, got.GitToplevel)
+			c.Eq("from-repo", got.GitConfigProject)
+			c.EqDeep([]Remote{{"global", "https://host.example/repo/global.git"}, {"origin", "https://host.example/repo/origin.git"}}, got.Remotes)
+		})
+	}
+}
+
 func TestLoadFactsOmitsAmbiguousRemoteCredentials(t *testing.T) {
 	isolateFactsGit(t)
 	c := assert.NewAborting(t)
@@ -228,9 +279,11 @@ func TestLoadFactsOmitsAmbiguousRemoteCredentials(t *testing.T) {
 		"scp-at":    "user:fake-secret@hidden@host.example:group/repo.git",
 		"query":     "https://user:fake-secret?hidden@host.example/group/repo.git",
 		"fragment":  "ssh://user:fake-secret#hidden@host.example/group/repo.git",
-		"valid":     "ssh://user:fake-secret%2Fstuff@host.example:2222/group/repo.git",
+		"valid":     "ssh://user:fake-secret%2Fstuff@host.example:2222/group/repo.git?token=query-sensitive#fragment-sensitive",
 		"scp":       "git@host.example:group/repo.git",
 		"plain":     "https://host.example/group/repo.git?ref=main",
+		"signed":    "https://host.example/group/repo%3F%23.git?private_token=query-sensitive",
+		"anchor":    "https://host.example/group/repo.git#fragment-sensitive",
 	} {
 		runFactsGit(t, cwd, "config", "remote."+key+".url", value)
 	}
@@ -238,11 +291,15 @@ func TestLoadFactsOmitsAmbiguousRemoteCredentials(t *testing.T) {
 	c.NoError(err)
 	for _, remote := range got.Remotes {
 		c.NotStrContains(remote.URL, "fake-secret")
+		c.NotStrContains(remote.URL, "query-sensitive")
+		c.NotStrContains(remote.URL, "fragment-sensitive")
 	}
 	c.EqDeep([]Remote{
-		{"plain", "https://host.example/group/repo.git?ref=main"},
+		{"anchor", "https://host.example/group/repo.git"},
+		{"plain", "https://host.example/group/repo.git"},
 		{"scp", "git@host.example:group/repo.git"},
 		{"scp-at", "host.example:group/repo.git"},
+		{"signed", "https://host.example/group/repo%3F%23.git"},
 		{"valid", "ssh://host.example:2222/group/repo.git"},
 	}, got.Remotes)
 }
