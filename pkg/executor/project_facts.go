@@ -11,20 +11,35 @@ import (
 	"go.graveland.dev/rafiki/pkg/projectctx"
 )
 
-// ProjectFacts reads matching inputs where the workspace lives. Only a
-// provisioned handle may select the directory so callers cannot pass a path.
+// ProjectFacts reads matching inputs in the executor's filesystem without
+// requiring the caller to provision a workspace just for this lookup.
 func (s *Server) ProjectFacts(
 	ctx context.Context,
 	req *connect.Request[executorpb.ProjectFactsRequest],
 ) (*connect.Response[executorpb.ProjectFactsResponse], error) {
-	ws, ok := s.wsReg.get(req.Msg.GetWorkspaceId())
-	if !ok {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("unknown workspace"))
+	id, requested := req.Msg.GetWorkspaceId(), req.Msg.GetWorkdir()
+	if (id == "") == (requested == "") {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("set exactly one of workspace_id or workdir"))
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	facts, err := projectctx.LoadFacts(ctx, ws.workdir)
+	var dir string
+	if requested != "" {
+		var err error
+		dir, err = resolveWorkdir(requested, s.opts.Root)
+		if err != nil {
+			// Validation errors may carry the requested path. The interceptor logs RPC errors.
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("workdir must be an absolute, existing directory on the executor"))
+		}
+	} else {
+		ws, ok := s.wsReg.get(id)
+		if !ok {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("unknown workspace"))
+		}
+		dir = ws.workdir
+	}
+	facts, err := projectctx.LoadFacts(ctx, dir)
 	if err != nil {
 		switch ctx.Err() {
 		case context.Canceled:

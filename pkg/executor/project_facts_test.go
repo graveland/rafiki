@@ -18,7 +18,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 )
 
-func TestProjectFactsReadsProvisionedWorkdir(t *testing.T) {
+func TestProjectFactsReadsWorkdir(t *testing.T) {
 	c := assert.NewCollecting(t)
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -45,23 +45,32 @@ func TestProjectFactsReadsProvisionedWorkdir(t *testing.T) {
 		ChildId: "c_test", Workdir: workdir,
 	}))
 	c.Require().NoError(err)
-	resp, err := s.ProjectFacts(t.Context(), connect.NewRequest(&executorpb.ProjectFactsRequest{
-		WorkspaceId: prov.Msg.GetWorkspaceId(),
-	}))
-	c.Require().NoError(err)
-	msg := resp.Msg
-	c.Eq(workdir, msg.GetCwd())
-	c.True(msg.GetInGit())
-	c.Eq(repo, msg.GetGitToplevel())
-	c.Eq(repo, msg.GetMainCheckout())
-	c.Eq("configured", msg.GetGitConfigProject())
-	c.Require().Eq(1, len(msg.GetRemotes()))
-	c.Eq("origin", msg.Remotes[0].GetName())
-	c.Eq("https://example.org/org/repo.git", msg.Remotes[0].GetUrl())
-	c.Require().Eq(1, len(msg.GetMarkers()))
-	c.Eq(workdir, msg.Markers[0].GetDir())
-	c.Eq("CLAUDE.md", msg.Markers[0].GetFile())
-	c.Eq("marked", msg.Markers[0].GetSlug())
+	for _, tc := range []struct {
+		name string
+		req  *executorpb.ProjectFactsRequest
+	}{
+		{"workspace handle", &executorpb.ProjectFactsRequest{WorkspaceId: prov.Msg.GetWorkspaceId()}},
+		{"validated path", &executorpb.ProjectFactsRequest{Workdir: workdir}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewCollecting(t)
+			resp, err := s.ProjectFacts(t.Context(), connect.NewRequest(tc.req))
+			c.Require().NoError(err)
+			msg := resp.Msg
+			c.Eq(workdir, msg.GetCwd())
+			c.True(msg.GetInGit())
+			c.Eq(repo, msg.GetGitToplevel())
+			c.Eq(repo, msg.GetMainCheckout())
+			c.Eq("configured", msg.GetGitConfigProject())
+			c.Require().Eq(1, len(msg.GetRemotes()))
+			c.Eq("origin", msg.Remotes[0].GetName())
+			c.Eq("https://example.org/org/repo.git", msg.Remotes[0].GetUrl())
+			c.Require().Eq(1, len(msg.GetMarkers()))
+			c.Eq(workdir, msg.Markers[0].GetDir())
+			c.Eq("CLAUDE.md", msg.Markers[0].GetFile())
+			c.Eq("marked", msg.Markers[0].GetSlug())
+		})
+	}
 }
 
 func TestProjectFactsRedactsNonDirectoryWorkdirError(t *testing.T) {
@@ -126,8 +135,44 @@ func TestProjectFactsMapsContextErrors(t *testing.T) {
 func TestProjectFactsRejectsUnknownWorkspace(t *testing.T) {
 	s := NewServer(Options{Root: t.TempDir(), NoLSP: true})
 	defer func() { _ = s.Close() }()
-	for _, id := range []string{"", "ws_nope"} {
-		_, err := s.ProjectFacts(t.Context(), connect.NewRequest(&executorpb.ProjectFactsRequest{WorkspaceId: id}))
-		assert.NewCollecting(t).Eq(connect.CodeNotFound, connect.CodeOf(err), "workspace id %q", id)
+	_, err := s.ProjectFacts(t.Context(), connect.NewRequest(&executorpb.ProjectFactsRequest{WorkspaceId: "ws_nope"}))
+	assert.NewCollecting(t).Eq(connect.CodeNotFound, connect.CodeOf(err))
+}
+
+func TestProjectFactsRejectsInvalidWorkdirRequests(t *testing.T) {
+	c := assert.NewAborting(t)
+	root := t.TempDir()
+	file := filepath.Join(root, "private-test-file")
+	c.NoError(os.WriteFile(file, nil, 0o600))
+	s := NewServer(Options{Root: root, NoLSP: true})
+	defer func() { _ = s.Close() }()
+	var logs bytes.Buffer
+	captureSlog(t, &logs)
+	_, handler := executorpbconnect.NewExecutorServiceHandler(s, connect.WithInterceptors(NewRPCInterceptor()))
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	client := executorpbconnect.NewExecutorServiceClient(server.Client(), server.URL)
+	for _, tc := range []struct {
+		name, id, dir, private string
+	}{
+		{"relative existing directory", "", ".", ""},
+		{"missing directory", "", filepath.Join(root, "private-missing-dir"), "private-missing-dir"},
+		{"not a directory", "", file, "private-test-file"},
+		{"both", "ws_nope", root, ""},
+		{"neither", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			_, err := client.ProjectFacts(t.Context(), connect.NewRequest(&executorpb.ProjectFactsRequest{
+				WorkspaceId: tc.id, Workdir: tc.dir,
+			}))
+			c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+			if tc.private != "" {
+				c.NotStrContains(err.Error(), tc.private)
+			}
+		})
 	}
+	server.Close()
+	c.NotStrContains(logs.String(), "private-missing-dir")
+	c.NotStrContains(logs.String(), "private-test-file")
 }

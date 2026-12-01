@@ -187,28 +187,6 @@ func (c *Controller) claudeMCPEnabled(kind string) bool {
 	return url != "" && proxyRoutesKind(kind)
 }
 
-// Native Claude tools use the daraja launch host, not the fundi home resolver.
-// ProjectFacts needs an actual workspace handle, so provision a temporary one
-// on that exact executor and release it even when the facts request times out.
-func (c *Controller) darajaProjectFacts(req protocol.SpawnRequest, executorID string) projectFactsLookup {
-	return func(ctx context.Context) (projectctx.Facts, error) {
-		id, _, client, _, err := c.provisionWorkspace(ctx, req, executorID)
-		if err != nil {
-			return projectctx.Facts{}, err
-		}
-		defer c.releaseDarajaFactsWorkspace(executorID, id)
-		return fetchProjectFacts(ctx, client)
-	}
-}
-
-func (c *Controller) releaseDarajaFactsWorkspace(executorID, workspaceID string) {
-	go func() {
-		ctx, cancel := context.WithTimeout(c.controlContext(), releaseTimeout)
-		defer cancel()
-		c.releaseWorkspace(ctx, executorID, workspaceID)
-	}()
-}
-
 func (c *Controller) suppressRecallNudge(owner string) bool {
 	return owner == "" || c.recall == nil || c.recall.render == nil
 }

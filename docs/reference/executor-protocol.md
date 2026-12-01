@@ -676,15 +676,24 @@ per-executor and this is per-workspace.
 ### ProjectFacts
 
 ```
-ProjectFacts(workspaceId) → { cwd, inGit, gitToplevel, mainCheckout,
+ProjectFacts(workspaceId | workdir) → { cwd, inGit, gitToplevel, mainCheckout,
                              gitConfigProject, remotes: [{name, url}],
                              markers: [{dir, file, slug}] }
 ```
 
-Unary. Collects memory project matching inputs on the executor, where the
-workspace lives. The request takes only a provisioned workspace handle. An
-unknown handle returns `NotFound` without falling back to the executor's root.
-The lookup has a five-second deadline and does not log the gathered values.
+Unary. Collects memory project matching inputs in the executor's filesystem.
+Set exactly one of `workspaceId` and `workdir`; both or neither returns
+`InvalidArgument`. An unknown workspace handle returns `NotFound`. A `workdir`
+must be an absolute, existing directory in the executor's view, validated the
+same way as `Provision`; invalid paths return `InvalidArgument`. A handle adds
+no protection because the same caller can provision any such directory.
+
+The lookup has a five-second handler deadline and does not log gathered values.
+At spawn, the daemon allows three seconds before opening the memory snapshot.
+Daraja-hosted Claude children send their cwd to their launch executor without
+allocating a workspace. If an older executor rejects or ignores `workdir`, an
+error or an empty response `cwd` results in user-only memories with a problem
+line. The daemon does not retry with a workspace handle.
 
 A non-Git workspace is a valid answer, with `inGit` false and any workspace
 markers still returned. Remote URLs omit userinfo, query strings, and

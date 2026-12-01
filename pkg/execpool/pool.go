@@ -1065,10 +1065,17 @@ func (c *workspaceClient) ProjectContext(ctx context.Context) (string, error) {
 // ProjectFacts gathers memory project matching inputs on the executor that
 // owns the workspace, using its provisioned handle rather than a daemon path.
 func (c *workspaceClient) ProjectFacts(ctx context.Context) (projectctx.Facts, error) {
+	return c.projectFacts(ctx, &executorpb.ProjectFactsRequest{WorkspaceId: c.workspaceID})
+}
+
+// ProjectFactsForWorkdir gathers matching inputs without allocating a workspace.
+func (c *executorClient) ProjectFactsForWorkdir(ctx context.Context, workdir string) (projectctx.Facts, error) {
+	return c.projectFacts(ctx, &executorpb.ProjectFactsRequest{Workdir: workdir})
+}
+
+func (c *executorClient) projectFacts(ctx context.Context, req *executorpb.ProjectFactsRequest) (projectctx.Facts, error) {
 	defer c.inflight.enter()()
-	resp, err := c.inner.ProjectFacts(ctx, connect.NewRequest(&executorpb.ProjectFactsRequest{
-		WorkspaceId: c.workspaceID,
-	}))
+	resp, err := c.inner.ProjectFacts(ctx, connect.NewRequest(req))
 	if err != nil {
 		return projectctx.Facts{}, fmt.Errorf("executor project facts: %w", err)
 	}

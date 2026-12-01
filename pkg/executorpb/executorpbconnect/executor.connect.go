@@ -158,10 +158,10 @@ type ExecutorServiceClient interface {
 	// from Describe for a different reason — Describe is per-EXECUTOR and this is
 	// per-workspace, so Describe structurally cannot answer it.
 	ProjectContext(context.Context, *connect.Request[executorpb.ProjectContextRequest]) (*connect.Response[executorpb.ProjectContextResponse], error)
-	// ProjectFacts returns what memory project matching reads from a workspace's
-	// workdir: git toplevel, main checkout, git config rafiki.project, remotes
-	// (userinfo removed) and rafiki-project markers. By workspace id for the same
-	// reason as ProjectContext.
+	// ProjectFacts returns the project matching inputs for a directory selected
+	// by workspace id or by validated workdir. The caller can already open a
+	// workspace on any existing directory via Provision, so requiring a handle
+	// adds no protection and would require a provision and release per lookup.
 	ProjectFacts(context.Context, *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error)
 	// ProjectSkills returns the skills discovered in a workspace — the project
 	// tier only. User and system skills belong to whoever runs the agent loop and
@@ -695,10 +695,10 @@ type ExecutorServiceHandler interface {
 	// from Describe for a different reason — Describe is per-EXECUTOR and this is
 	// per-workspace, so Describe structurally cannot answer it.
 	ProjectContext(context.Context, *connect.Request[executorpb.ProjectContextRequest]) (*connect.Response[executorpb.ProjectContextResponse], error)
-	// ProjectFacts returns what memory project matching reads from a workspace's
-	// workdir: git toplevel, main checkout, git config rafiki.project, remotes
-	// (userinfo removed) and rafiki-project markers. By workspace id for the same
-	// reason as ProjectContext.
+	// ProjectFacts returns the project matching inputs for a directory selected
+	// by workspace id or by validated workdir. The caller can already open a
+	// workspace on any existing directory via Provision, so requiring a handle
+	// adds no protection and would require a provision and release per lookup.
 	ProjectFacts(context.Context, *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error)
 	// ProjectSkills returns the skills discovered in a workspace — the project
 	// tier only. User and system skills belong to whoever runs the agent loop and

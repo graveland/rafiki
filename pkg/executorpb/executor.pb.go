@@ -2042,8 +2042,11 @@ func (x *ProjectContextResponse) GetContextFiles() string {
 }
 
 type ProjectFactsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	WorkspaceId   string                 `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Set exactly one field. A workdir must be an absolute, existing directory
+	// in the executor's filesystem, as in Provision.
+	WorkspaceId   string `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
+	Workdir       string `protobuf:"bytes,2,opt,name=workdir,proto3" json:"workdir,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2081,6 +2084,13 @@ func (*ProjectFactsRequest) Descriptor() ([]byte, []int) {
 func (x *ProjectFactsRequest) GetWorkspaceId() string {
 	if x != nil {
 		return x.WorkspaceId
+	}
+	return ""
+}
+
+func (x *ProjectFactsRequest) GetWorkdir() string {
+	if x != nil {
+		return x.Workdir
 	}
 	return ""
 }
@@ -6643,9 +6653,10 @@ const file_executor_proto_rawDesc = "" +
 	"\x15ProjectContextRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\"=\n" +
 	"\x16ProjectContextResponse\x12#\n" +
-	"\rcontext_files\x18\x01 \x01(\tR\fcontextFiles\"8\n" +
+	"\rcontext_files\x18\x01 \x01(\tR\fcontextFiles\"R\n" +
 	"\x13ProjectFactsRequest\x12!\n" +
-	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\"5\n" +
+	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x18\n" +
+	"\aworkdir\x18\x02 \x01(\tR\aworkdir\"5\n" +
 	"\rProjectRemote\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n" +
 	"\x03url\x18\x02 \x01(\tR\x03url\"I\n" +

@@ -19,7 +19,8 @@ type projectFactsFixture struct {
 }
 
 func (projectFactsFixture) ProjectFacts(_ context.Context, req *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error) {
-	if req.Msg.GetWorkspaceId() != "ws_test" {
+	if !(req.Msg.GetWorkspaceId() == "ws_test" && req.Msg.GetWorkdir() == "") &&
+		!(req.Msg.GetWorkspaceId() == "" && req.Msg.GetWorkdir() == "/worktree/sub") {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("unknown workspace"))
 	}
 	return connect.NewResponse(&executorpb.ProjectFactsResponse{
@@ -60,6 +61,10 @@ func TestProjectFactsClientRoundTrip(t *testing.T) {
 			{Dir: "/worktree", File: "AGENTS.md", Slug: "root"},
 		},
 	}, got)
+
+	byWorkdir, err := client.executorClient.ProjectFactsForWorkdir(t.Context(), "/worktree/sub")
+	c.Require().NoError(err)
+	c.EqDeep(got, byWorkdir)
 
 	client.workspaceID = "ws_nope"
 	got, err = client.ProjectFacts(t.Context())
