@@ -40,10 +40,11 @@ served on two listeners:
   profile's `socket` field names the daemon instead — while the daemon itself
   injects `RAFIKI_SOCKET=<socket path>` into some children's environments so a
   spawned process can find its own daemon.
-- **Mode:** socket `0600`, parent directory `0700`. Filesystem permissions are
-  the trust boundary: admission is decided by filesystem permission, and a
-  request that carries no credential proceeds anonymously. The identity
-  resolution rule is under §2.3 below.
+- **Mode:** socket `0600`, parent directory `0700`. The daemon binds inside a
+  fresh `0700` staging directory in the same parent and atomically publishes
+  the socket only after it is listening and its mode is `0600`. Filesystem
+  permissions are the trust boundary: a request that carries no credential
+  proceeds anonymously. The identity resolution rule is under §2.3 below.
 - **Transport:** h2c (HTTP/2 cleartext) AND HTTP/1.1 — a non-nil `Protocols`
   lists ONLY the supported protocols, so both are set explicitly (the same
   rule `pkg/childsock` serves the per-child socket under): the Go Connect

@@ -54,7 +54,7 @@ func TestServeConnectUDSAnswersRPCs(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	sock := filepath.Join(t.TempDir(), "s")
+	sock := filepath.Join(shortTempDir(t), "controller.sock")
 	// NewServer takes a HistoryLoader; nil is fine because this test never
 	// calls GetHistory. GetChild fails closed with no lister, which is the
 	// error we assert on — proving the ROUTE exists, which is the point.
@@ -265,7 +265,7 @@ func TestServeConnectUDSRefusesALiveSocket(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	sock := filepath.Join(t.TempDir(), "s")
+	sock := filepath.Join(shortTempDir(t), "controller.sock")
 	ln, err := serveConnectUDS(ctx, connectapi.NewServer(nil), nil, newStreamRegistry(), nil, sock)
 	assert.NewAborting(t).NoError(err, "first serveConnectUDS")
 	defer ln.Close()

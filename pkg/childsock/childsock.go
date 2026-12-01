@@ -234,16 +234,9 @@ func serve(ctx context.Context, dir string, handler http.Handler) (*Server, erro
 		}
 		return nil, fmt.Errorf("listen %s: %w", sockPath, err)
 	}
-	// The socket file's own mode is bound to the process umask, which this
-	// call must not touch: syscall.Umask is process-global, and a dance here
-	// (set 0177, bind, restore) racing any concurrent file creation would
-	// clamp THAT creation to 0600 — and a botched restore would clamp every
-	// later one. serveConnectUDS gets away with the dance because it runs
-	// once at boot. Here, the 0700 directory is the real access boundary —
-	// no other local user can traverse it to reach the socket — so the
-	// chmod immediately after the bind is belt, not armor, and the race
-	// window between bind and chmod is closed by the directory, not the
-	// socket's own bits.
+	// The 0700 directory denies traversal by other local users while the
+	// socket has its initial mode. Chmod sets the socket's own permissions
+	// without changing the process-wide umask.
 	if err := os.Chmod(sockPath, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(sockPath)

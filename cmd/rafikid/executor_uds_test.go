@@ -11,13 +11,11 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// The socket must be 0600 from the moment it exists. A chmod after Listen
-// leaves a window in which another local user can connect, and anyone who can
-// connect can attempt enrollment.
-func TestExecutorUDSIsPrivateFromCreation(t *testing.T) {
+// The executor socket is published only with owner-only permissions.
+func TestExecutorUDSPublishesPrivateSocket(t *testing.T) {
 	c := assert.NewCollecting(t)
-	dir := t.TempDir()
-	sock := filepath.Join(dir, "s")
+	dir := shortSockDir(t)
+	sock := filepath.Join(dir, "executor.sock")
 
 	ln, err := serveExecutorUDS(context.Background(), nil, nil, sock)
 	c.Require().NoError(err, "serveExecutorUDS")
@@ -31,8 +29,8 @@ func TestExecutorUDSIsPrivateFromCreation(t *testing.T) {
 // A stale socket file from a crashed daemon must not block startup.
 func TestExecutorUDSReplacesAStaleSocket(t *testing.T) {
 	c := assert.NewAborting(t)
-	dir := t.TempDir()
-	sock := filepath.Join(dir, "s")
+	dir := shortSockDir(t)
+	sock := filepath.Join(dir, "executor.sock")
 	c.NoError(os.WriteFile(sock, nil, 0o600))
 
 	ln, err := serveExecutorUDS(context.Background(), nil, nil, sock)
@@ -44,8 +42,8 @@ func TestExecutorUDSReplacesAStaleSocket(t *testing.T) {
 // second bind silently wins and the first daemon's executors go nowhere.
 func TestExecutorUDSRefusesALiveSocket(t *testing.T) {
 	ck := assert.NewAborting(t)
-	dir := t.TempDir()
-	sock := filepath.Join(dir, "s")
+	dir := shortSockDir(t)
+	sock := filepath.Join(dir, "executor.sock")
 
 	first, err := serveExecutorUDS(context.Background(), nil, nil, sock)
 	ck.NoError(err)
