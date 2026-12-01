@@ -53,16 +53,16 @@ func TestWatchMatchOwnerScoped(t *testing.T) {
 	ck := assert.NewAborting(t)
 	st, owner, other := watchFixture(t)
 	ctx := t.Context()
-	for _, prefix := range []string{"shared", "shared.topic"} {
+	for _, prefix := range []string{"project", "project.topic"} {
 		_, err := st.Add(ctx, owner, "c_one", prefix)
 		ck.NoError(err)
 	}
-	_, err := st.Add(ctx, other, "c_two", "shared")
+	_, err := st.Add(ctx, other, "c_two", "project")
 	ck.NoError(err)
-	got, err := st.Match(ctx, owner, "shared.topic")
+	got, err := st.Match(ctx, owner, "project.topic")
 	ck.NoError(err)
 	ck.EqDiff([]string{"c_one"}, got, "deduplicate and scope by owner")
-	got, err = st.Match(ctx, owner, "sharedx.topic")
+	got, err = st.Match(ctx, owner, "projectx.topic")
 	ck.NoError(err)
 	ck.Len(got, 0, "compare whole labels")
 }

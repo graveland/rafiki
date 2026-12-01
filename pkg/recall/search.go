@@ -62,6 +62,12 @@ func Fuse(lists [][]Hit, limit int) []Hit {
 // embedder is available, and fuses the lists. Embedding failures degrade to
 // BM25-only; they surface in the returned error only when BM25 fails too.
 func Search(ctx context.Context, st Store, emb Embedder, q SearchQuery, limit int) ([]Hit, error) {
+	// Validate before embedding or skipping sources for a caller without a memory owner.
+	if q.Under != "" {
+		if err := ValidPath(q.Under); err != nil {
+			return nil, err
+		}
+	}
 	limit = clampLimit(limit)
 	q.Limit = limit * 4
 

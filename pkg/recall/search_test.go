@@ -174,6 +174,15 @@ func TestSearchSkipsMemoryWithoutOwner(t *testing.T) {
 	}
 }
 
+func TestSearchRefusesSharedUnderWithoutMemoryOwner(t *testing.T) {
+	c := assert.NewAborting(t)
+	st := &searchFakeStore{}
+	q := SearchQuery{Text: "needle", Under: "shared.x", Sources: []Source{SourceMemory}}
+	_, err := Search(t.Context(), st, nil, q, 5)
+	c.ErrorIs(err, ErrReservedPath)
+	c.Empty(st.bm25Called, "invalid prefix must not reach the store")
+}
+
 func TestSearchFusesVectorWithBM25(t *testing.T) {
 	c := assert.NewAborting(t)
 	st := &searchFakeStore{
