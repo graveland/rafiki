@@ -9,7 +9,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/tasks"
 )
 
-func runLedgerCases(t *testing.T, mk func(*testing.T) (tasks.Store, tasks.Ledger)) {
+func runLedgerCases(t *testing.T, mk func(*testing.T) (tasks.Store, tasks.Ledger), foreignOwner func(*testing.T) string) {
 	// Both implementations execute exactly the same named cases.
 	t.Run("TestConformance", func(t *testing.T) {
 		t.Run("HandlesMatchAssignHandles", func(t *testing.T) {
@@ -79,6 +79,21 @@ func runLedgerCases(t *testing.T, mk func(*testing.T) (tasks.Store, tasks.Ledger
 			row, err = s.SetBlockedBy(ctx, l, "a", nil)
 			a.NoError(err)
 			a.Len(row.BlockedBy, 0)
+		})
+		t.Run("ForeignBlockerIsMissing", func(t *testing.T) {
+			a := assert.NewAborting(t)
+			s, l := mk(t)
+			ctx := t.Context()
+			_, err := s.Add(ctx, l, "", []tasks.NewTask{{Name: "target"}})
+			a.NoError(err)
+			other := tasks.Ledger{OwnerUserID: foreignOwner(t), Scope: l.Scope}
+			a.NotEq(l.OwnerUserID, other.OwnerUserID)
+			rows, err := s.Add(ctx, other, "", []tasks.NewTask{{Name: "foreign"}})
+			a.NoError(err)
+			for _, ref := range []string{rows[0].ID, uuid.NewString()} {
+				_, err = s.SetBlockedBy(ctx, l, "target", []string{ref})
+				a.ErrorIs(err, tasks.ErrNotFound)
+			}
 		})
 		t.Run("BlockedByRefusesCycle", func(t *testing.T) {
 			a := assert.NewAborting(t)

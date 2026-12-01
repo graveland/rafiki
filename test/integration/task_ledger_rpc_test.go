@@ -5,6 +5,7 @@ package integration_test
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/multigres/testkit/assert"
 
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/tasks"
 	"go.graveland.dev/rafiki/pkg/tasksdb"
 )
@@ -141,6 +143,14 @@ func TestTaskLedgerRPCRoundTrip(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq("", release.Msg.GetTask().GetAssignee())
 	ck.Eq("pending", release.Msg.GetTask().GetStatus())
+	sess := mcpConnect(t, d.proxyURL, token)
+	ck.StrContains(mcpOK(t, sess, "task_claim", map[string]any{
+		"ledger": ledger, "ref": "build", "assignee": "user:spoofed",
+	}), "[@user:"+username+"]")
+	claimed, err := c.ListTasks(ctx, authorize(token, connect.NewRequest(&pb.ListTasksRequest{Ledger: ledger, ChildId: "user:" + username})))
+	ck.NoError(err)
+	ck.Len(claimed.Msg.GetTasks(), 1)
+	ck.Eq("build", claimed.Msg.GetTasks()[0].GetName())
 	renamed, err := c.SetTaskName(ctx, authorize(token, connect.NewRequest(&pb.SetTaskNameRequest{Ledger: ledger, Ref: "ship", Name: "publish"})))
 	ck.NoError(err)
 	ck.Eq("publish", renamed.Msg.GetTask().GetName())
@@ -169,4 +179,35 @@ func taskLedgerTestScope(t *testing.T, pool *pgxpool.Pool) string {
 		assert.NewAborting(t).NoError(err)
 	})
 	return scope
+}
+
+func TestTaskOwnerlessChildTokenRemainsUnauthenticated(t *testing.T) {
+	a := assert.NewAborting(t)
+	d, dumps := bootMCPChildDaemon(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	local := d.control(t)
+	spawned, err := local.Spawn(ctx, connect.NewRequest(&pb.SpawnRequest{
+		Cwd: t.TempDir(), Kind: "claude", NoSession: true, Model: "anthropic/sonnet-latest",
+	}))
+	a.NoError(err)
+	child := spawned.Msg.GetChildId()
+	token := waitClaudeDump(t, d, dumps, child).envValue("RAFIKI_MCP_TOKEN")
+	a.NotEq("", token, "exercise the actual per-child secret, not a missing token")
+
+	init := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcp-it","version":"0"}}}`
+	resp, body := mcpRawBody(t, d.proxyURL, token, "", init)
+	a.Eq(http.StatusUnauthorized, resp.StatusCode)
+	a.NotStrContains(body, `"result"`)
+
+	request := func() *connect.Request[pb.ListTasksRequest] {
+		return connect.NewRequest(&pb.ListTasksRequest{Ledger: "child." + child})
+	}
+	remote := rafikiv1connect.NewControlClient(&http.Client{Transport: epochTransport{base: http.DefaultTransport}}, d.proxyURL)
+	_, err = remote.ListTasks(ctx, authorize(token, request()))
+	a.Eq(connect.CodeUnauthenticated, connect.CodeOf(err))
+	_, err = local.ListTasks(ctx, authorize(token, request()))
+	a.Eq(connect.CodeUnauthenticated, connect.CodeOf(err), "a refused secret must not fall back to local operator trust")
+	_, err = local.ListTasks(ctx, request())
+	a.NoError(err, "the socket without a presented secret remains the local operator")
 }

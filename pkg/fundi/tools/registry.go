@@ -311,6 +311,8 @@ type ToolOpts struct {
 	// Tasks backs task_* tools. The tools stay declared when no ledger can be
 	// bound, so invoking one can explain why it cannot run.
 	Tasks tasks.Store
+	// TaskUserAssignee is the server-derived user attribution for claims without a child ID.
+	TaskUserAssignee string
 	// OwnerUserID is the owner of the caller's own task ledger.
 	OwnerUserID string
 	// ChildID is the caller's daemon child id, if it has one.

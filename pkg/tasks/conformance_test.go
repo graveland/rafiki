@@ -17,5 +17,5 @@ import (
 func TestTaskMemoryStoreConformance(t *testing.T) {
 	tasktest.RunConformance(t, func(*testing.T) (tasks.Store, tasks.Ledger) {
 		return tasks.NewMemoryStore(), tasks.ChildLedger("", "c_test")
-	})
+	}, func(*testing.T) string { return "foreign-owner" })
 }

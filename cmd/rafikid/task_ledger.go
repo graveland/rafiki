@@ -24,25 +24,29 @@ func (c *Controller) ownTaskLedger(snap childstore.Snapshot) (tasks.Ledger, bool
 	return tasks.ChildLedger(owner, snap.ChildID), true
 }
 
-// tasksFor returns the task ledger whose mutations publish a TasksChanged
-// event on childID's bus. Nil when the daemon has no ledger at all.
+// tasksFor observes committed task writes. Only the calling child's exact
+// ledger can publish on its unscoped TasksChanged bus.
 func (c *Controller) tasksFor(childID string) tasks.Store {
 	if c.tasks == nil {
 		return nil
 	}
 	return tasks.Notifying(c.tasks, func(n tasks.Notice) {
-		if childID != "" {
+		if childID != "" && n.Ledger.Scope == tasks.ChildLedger(n.Ledger.OwnerUserID, childID).Scope {
 			c.publishTasksChanged(childID, n)
 		}
-		at := time.Now()
-		for _, t := range n.Tasks {
-			c.publishTreeChange(recall.Change{
-				Kind: "task", OwnerUserID: n.Ledger.OwnerUserID,
-				Path: n.Ledger.Scope + ".tasks." + t.Handle, Name: t.Name,
-				Op: n.Kind, WriterChildID: childID, FirstLine: t.Content, At: at,
-			})
-		}
+		c.publishTaskTreeChange(childID, n)
 	})
+}
+
+func (c *Controller) publishTaskTreeChange(writerChildID string, n tasks.Notice) {
+	at := time.Now()
+	for _, t := range n.Tasks {
+		c.publishTreeChange(recall.Change{
+			Kind: "task", OwnerUserID: n.Ledger.OwnerUserID,
+			Path: n.Ledger.Scope + ".tasks." + t.Handle, Name: t.Name,
+			Op: n.Kind, WriterChildID: writerChildID, FirstLine: recall.ChangeFirstLine(t.Content), At: at,
+		})
+	}
 }
 
 // publishTasksChanged reports a committed ledger mutation to childID's bus.

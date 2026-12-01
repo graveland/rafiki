@@ -4,12 +4,14 @@ package main
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/tasks"
 	"go.graveland.dev/rafiki/pkg/users"
 
@@ -239,10 +241,12 @@ func TestTaskChangeReachesTreeWatchers(t *testing.T) {
 	ledger := tasks.Ledger{OwnerUserID: "u-owner", Scope: "projects.demo"}
 	sub, cancel := ctrl.treeSubscriptions.subscribe(ledger.OwnerUserID, ledger.Scope)
 	defer cancel()
+	bus, cancel := ctrl.native.Subscribe("c_writer")
+	defer cancel()
 	other, cancel := ctrl.treeSubscriptions.subscribe("u-foreign", ledger.Scope)
 	defer cancel()
 	_, err := ctrl.tasksFor("c_writer").Add(t.Context(), ledger, "", []tasks.NewTask{
-		{Name: "first", Content: "First task"}, {Name: "second", Content: "Second task"},
+		{Name: "first", Content: strings.Repeat("日", 121) + "\nprivate details"}, {Name: "second", Content: "Second task\r\nmore"},
 	})
 	a.NoError(err)
 	a.Len(sub.changes, 2)
@@ -255,7 +259,64 @@ func TestTaskChangeReachesTreeWatchers(t *testing.T) {
 	a.Eq("first", first.Name)
 	a.Eq(tasks.NoticeAdded, first.Op)
 	a.Eq("c_writer", first.WriterChildID)
-	a.Eq("First task", first.FirstLine)
+	a.Eq(strings.Repeat("日", 120), first.FirstLine)
+	a.Eq("Second task", second.FirstLine)
+	a.Len(tasksChangedOn(bus), 0, "project handles must not appear on the calling child bus")
 	a.False(first.At.IsZero())
 	a.Eq("projects.demo.tasks.2", second.Path)
+}
+
+func TestTaskControlMutationReachesTreeWatchers(t *testing.T) {
+	a := assert.NewAborting(t)
+	ctrl := &Controller{tasks: tasks.NewMemoryStore()}
+	ctx := server.WithIdentity(t.Context(), &server.Identity{Via: server.ProvenanceUser, UserID: "owner", Username: "alice"})
+	binding := ctrl.connectTaskLedger(ctx)
+	ledger := tasks.Ledger{OwnerUserID: binding.OwnerUserID, Scope: "projects.control"}
+	sub, cancel := ctrl.treeSubscriptions.subscribe(ledger.OwnerUserID, ledger.Scope)
+	defer cancel()
+	_, err := binding.Store.Add(ctx, ledger, "", []tasks.NewTask{{Content: "user write", Name: "first"}})
+	a.NoError(err)
+	a.Len(sub.changes, 1, "successful Control mutation publishes synchronously")
+	change := <-sub.changes
+	a.Eq("projects.control.tasks.1", change.Path)
+	a.Eq(tasks.NoticeAdded, change.Op)
+	a.Eq("", change.WriterChildID)
+	rows, err := ctrl.tasks.List(ctx, tasks.ListFilter{Ledger: &ledger})
+	a.NoError(err)
+	a.Len(rows, 1)
+	a.Eq("first", rows[0].Name)
+	_, err = binding.Store.Add(ctx, ledger, "", []tasks.NewTask{{Name: "first"}})
+	a.ErrorIs(err, tasks.ErrNameTaken)
+	a.Len(sub.changes, 0, "a rejected write publishes nothing")
+}
+
+func TestTaskOrphanProjectSweepReachesTreeWatchers(t *testing.T) {
+	a := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctrl.tasks = tasks.NewMemoryStore()
+	ctx, cancelSpawn := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancelSpawn()
+	res, err := ctrl.Spawn(ctx, protocol.SpawnRequest{
+		Cwd: t.TempDir(), Kind: protocol.KindClaude, PiBinary: fakePiBin(t), NoSession: true,
+	}, users.Identity{})
+	a.NoError(err)
+	ledger := tasks.Ledger{OwnerUserID: "owner", Scope: "projects.orphan"}
+	_, err = ctrl.tasks.Add(ctx, ledger, "", []tasks.NewTask{{Name: "ready", Content: "claim me"}})
+	a.NoError(err)
+	_, err = ctrl.tasks.Claim(ctx, ledger, "ready", res.ChildID)
+	a.NoError(err)
+	sub, cancel := ctrl.treeSubscriptions.subscribe(ledger.OwnerUserID, ledger.Scope)
+	defer cancel()
+	endChild(t, ctrl, res.ChildID)
+	a.Len(sub.changes, 1, "child exit releases the project claim and announces it")
+	change := <-sub.changes
+	a.Eq("projects.orphan.tasks.1", change.Path)
+	a.Eq(tasks.NoticeUpdated, change.Op)
+	a.Eq("ready", change.Name)
+	a.Eq(res.ChildID, change.WriterChildID)
+	rows, err := ctrl.tasks.Frontier(ctx, ledger, nil, 0)
+	a.NoError(err)
+	a.Len(rows, 1)
+	a.Eq("", rows[0].Assignee)
+	a.Eq(res.ChildID, rows[0].Metadata["released_from"])
 }

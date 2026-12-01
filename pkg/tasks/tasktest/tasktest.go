@@ -28,8 +28,9 @@ import (
 // RunConformance exercises the Store contract. Both the memory and the
 // Postgres implementation must pass it unchanged.
 //
-// mk returns a Store and a unique child ledger per case.
-func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, tasks.Ledger)) {
+// mk returns a Store and a unique child ledger per case; foreignOwner provisions
+// an owner distinct from that ledger's owner.
+func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, tasks.Ledger), foreignOwner func(*testing.T) string) {
 	ctx := context.Background()
 
 	t.Run("add assigns sequential handles", func(t *testing.T) {
@@ -357,5 +358,5 @@ func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, tasks.Ledger
 			}
 		}
 	})
-	runLedgerCases(t, mk)
+	runLedgerCases(t, mk, foreignOwner)
 }

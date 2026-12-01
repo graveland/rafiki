@@ -28,6 +28,20 @@ func TestTaskPostgresStoreConformance(t *testing.T) {
 		// Create a fresh conversation row per subtest.
 		convID := newTestLedger(t, pool)
 		return tasksdb.NewPostgresStore(pool), convID
+	}, func(t *testing.T) string {
+		a := assert.NewAborting(t)
+		key := "task-conformance-" + uuid.NewString()
+		var owner string
+		a.NoError(pool.QueryRow(t.Context(), `INSERT INTO conversations.users (username, token_sha256) VALUES ($1, $1) RETURNING id::text`, key).Scan(&owner))
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := pool.Exec(ctx, `DELETE FROM conversations.tasks WHERE owner_user_id=$1::uuid`, owner)
+			a.NoError(err)
+			_, err = pool.Exec(ctx, `DELETE FROM conversations.users WHERE id=$1::uuid`, owner)
+			a.NoError(err)
+		})
+		return owner
 	})
 }
 

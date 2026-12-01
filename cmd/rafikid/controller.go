@@ -5751,9 +5751,12 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	if c.tasks != nil {
 		sweepCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		ledger := tasks.Notifying(c.tasks, func(n tasks.Notice) {
-			if childID, ok := strings.CutPrefix(n.Ledger.Scope, "child."); ok {
-				if _, registered := c.st.Get(childID); registered {
-					c.publishTasksChanged(childID, n)
+			c.publishTaskTreeChange(childID, n)
+			if ledgerChild, ok := strings.CutPrefix(n.Ledger.Scope, "child."); ok {
+				if snap, registered := c.st.Get(ledgerChild); registered {
+					if own, ok := c.ownTaskLedger(snap); ok && own == n.Ledger {
+						c.publishTasksChanged(ledgerChild, n)
+					}
 				}
 			}
 		})

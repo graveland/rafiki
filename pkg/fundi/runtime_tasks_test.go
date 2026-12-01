@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"go.graveland.dev/rafiki/pkg/tasks"
 
 	"github.com/multigres/testkit/assert"
@@ -65,4 +67,41 @@ func TestRuntimeTasksOverride(t *testing.T) {
 
 	rows = everyRow(t, supplied)
 	c.Len(rows, 1, "a runtime with no Tasks wrote into a store it was never given")
+}
+
+func TestRuntimeOwnerlessTasksStayInOwnLedger(t *testing.T) {
+	a := assert.NewAborting(t)
+	store := tasks.NewMemoryStore()
+	engine := buildRuntimeWithTasks(t, store)
+	addTaskThrough(t, engine, "own work")
+	const own = "child.c_taskfixture"
+	for _, scope := range []string{"projects.foreign", "child.c_sibling", own + ".nested"} {
+		rows, err := store.Add(t.Context(), tasks.Ledger{Scope: scope}, "", []tasks.NewTask{{Content: "other local work"}})
+		a.NoError(err)
+		for _, verb := range []string{"task_list", "task_frontier", "task_add"} {
+			args, err := json.Marshal(map[string]any{"ledger": scope, "items": []tasks.NewTask{{Content: "no"}}})
+			a.NoError(err)
+			_, err = engine.tools.Execute(t.Context(), verb, args)
+			a.Error(err)
+			a.StrContains(err.Error(), "ownerless child may only access its own task ledger")
+		}
+		for _, ref := range []string{rows[0].ID, uuid.NewString()} {
+			args, err := json.Marshal(map[string]any{"ref": "1", "blocked_by": []string{ref}})
+			a.NoError(err)
+			_, err = engine.tools.Execute(t.Context(), "task_block", args)
+			a.ErrorIs(err, tasks.ErrNotFound)
+			a.Eq("task_block: tasks: no such handle", err.Error())
+		}
+	}
+	out, err := engine.tools.Execute(t.Context(), "task_list", json.RawMessage(`{"ledger":"child.c_taskfixture"}`))
+	a.NoError(err)
+	a.StrContains(out.Text, "own work")
+	for _, args := range []string{`{}`, `{"under":"child"}`, `{"under":"child.c_taskfixture"}`} {
+		out, err := engine.tools.Execute(t.Context(), "task_ledgers", json.RawMessage(args))
+		a.NoError(err)
+		a.Eq(`[{"scope":"child.c_taskfixture","counts":{"pending":1}}]`, out.Text)
+	}
+	out, err = engine.tools.Execute(t.Context(), "task_ledgers", json.RawMessage(`{"under":"projects"}`))
+	a.NoError(err)
+	a.Eq("[]", out.Text)
 }

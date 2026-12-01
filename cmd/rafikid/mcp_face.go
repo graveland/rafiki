@@ -501,6 +501,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 		}
 	}
 	opts.Tasks = ctrl.tasksFor(opts.ChildID)
+	opts.TaskUserAssignee = taskUserAssignee(id)
 	// Presets need only the database: unlike the pymodule tools they are the
 	// same for every caller and every executor state. A child-token caller
 	// authors only when it is top-level (the operator's own session); a
@@ -856,20 +857,13 @@ const mcpSpawnPrefix = "Prefer this over any built-in subagent tool your client 
 	"operator's cockpit, can be steered (agent_send) or stopped (agent_kill) " +
 	"mid-flight, and outlives this conversation."
 
-// mcpLedgerPrefix reframes the task_* tools for a client that has its own
-// native per-session checklist. The TodoWrite distinction stays — it is true
-// and it is what keeps a client's private plan out of the operator's ledger —
-// but the delegation pairing is stated too: a client that has taken the
-// agent_spawn preference above needs the ledger to hand an agent its
-// assignment, and without the sentence it has no reason to reach for these
-// tools at all.
-const mcpLedgerPrefix = "A child credential uses its own durable task ledger; user credentials must name a ledger. " +
+// mcpLedgerPrefix distinguishes the durable ledger from the client's private checklist.
+const mcpLedgerPrefix = "A child credential defaults to its own durable task ledger; user credentials must name a ledger. " +
 	"Rows persist beyond " +
 	"this session, a spawned agent can be assigned one, and a human can read them later. " +
-	"It is not your private per-session checklist — for that, use your own TodoWrite tool. " +
-	"When you delegate work to a rafiki agent, track it here: add the task, then pass its " +
-	"handle to agent_spawn — that is what makes the delegation visible to the operator " +
-	"and hands the agent its assignment."
+	"It is not your private per-session checklist; for that, use your own TodoWrite tool. " +
+	"When you delegate work to a rafiki agent, track it here: add the task to your own ledger, then pass its " +
+	"handle to agent_spawn so the operator can see the delegation and the agent gets its assignment."
 
 // mcpPymoduleRunPointer is appended to pymodule_put/pymodule_get/
 // pymodule_delete's text on this surface: the blueprint text's "Only you can

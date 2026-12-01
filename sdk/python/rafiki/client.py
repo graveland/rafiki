@@ -891,6 +891,7 @@ class Client:
     ) -> list[_gen.control_pb.TaskRow]:
         """List tasks by one selector. ``ledger`` and ``scope_under`` are owner-bound.
 
+        A per-child secret without a user owner cannot authenticate.
         ``child_id`` filters by assignee, not ledger owner.
         """
         req = _gen.control_pb.ListTasksRequest(

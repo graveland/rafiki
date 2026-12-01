@@ -92,6 +92,9 @@ func ScopeContains(root, scope string) bool {
 	return root == "" || root == scope || strings.HasPrefix(scope, root+".")
 }
 
+// FrontierMaxRows is the maximum caller-facing frontier response size in rows.
+const FrontierMaxRows = 2000
+
 type LedgerSummary struct {
 	Ledger Ledger
 	Counts map[Status]int

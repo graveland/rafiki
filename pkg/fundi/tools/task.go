@@ -52,13 +52,26 @@ var taskLedgerProperty = SchemaProperty{
 }
 
 type taskToolBinding struct {
-	store   tasks.Store
-	owner   string
-	childID string
+	store    tasks.Store
+	owner    string
+	childID  string
+	assignee string
 }
 
 func bindTaskTool(opts ToolOpts) taskToolBinding {
-	return taskToolBinding{store: opts.Tasks, owner: opts.OwnerUserID, childID: opts.ChildID}
+	assignee := opts.ChildID
+	if assignee == "" {
+		assignee = opts.TaskUserAssignee
+	}
+	return taskToolBinding{store: opts.Tasks, owner: opts.OwnerUserID, childID: opts.ChildID, assignee: assignee}
+}
+
+// ownerlessScope is an exact ledger boundary, not a prefix or an owner grant.
+func (t taskToolBinding) ownerlessScope() string {
+	if t.childID != "" && t.owner == "" {
+		return tasks.ChildLedger("", t.childID).Scope
+	}
+	return ""
 }
 
 func (t taskToolBinding) ledger(verb, scope string, write bool) (tasks.Ledger, error) {
@@ -67,6 +80,9 @@ func (t taskToolBinding) ledger(verb, scope string, write bool) (tasks.Ledger, e
 			return tasks.Ledger{}, fmt.Errorf("%s: no default ledger for a caller without a child id; pass ledger", verb)
 		}
 		scope = tasks.ChildLedger(t.owner, t.childID).Scope
+	}
+	if own := t.ownerlessScope(); own != "" && scope != own {
+		return tasks.Ledger{}, fmt.Errorf("%s: an ownerless child may only access its own task ledger", verb)
 	}
 	valid := recall.ValidPath
 	if write {

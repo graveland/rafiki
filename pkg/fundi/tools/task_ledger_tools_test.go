@@ -3,6 +3,8 @@
 package tools
 
 import (
+	"context"
+
 	"encoding/json"
 	"testing"
 
@@ -56,5 +58,31 @@ func TestTaskClaimUsesChildID(t *testing.T) {
 		out, err := reg.Execute(t.Context(), call.verb, json.RawMessage(call.args))
 		a.NoError(err, call.verb)
 		a.StrContains(out.Text, call.want)
+	}
+}
+
+type frontierLimitStore struct {
+	tasks.Store
+	limit int
+}
+
+func (s *frontierLimitStore) Frontier(_ context.Context, _ tasks.Ledger, _ map[string]string, limit int) ([]tasks.Task, error) {
+	s.limit = limit
+	return nil, nil
+}
+
+func TestTaskFrontierClampsLimit(t *testing.T) {
+	a := assert.NewAborting(t)
+	store := &frontierLimitStore{}
+	reg := DefaultBlueprint.MaterializeAll(ToolOpts{Tasks: store, OwnerUserID: "owner", ChildID: "c_self"})
+	for _, tc := range []struct {
+		input string
+		want  int
+	}{
+		{`{}`, 0}, {`{"limit":35}`, 35}, {`{"limit":9000}`, 2000},
+	} {
+		_, err := reg.Execute(t.Context(), "task_frontier", json.RawMessage(tc.input))
+		a.NoError(err)
+		a.Eq(tc.want, store.limit)
 	}
 }

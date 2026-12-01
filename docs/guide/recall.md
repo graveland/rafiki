@@ -103,8 +103,12 @@ are always the caller's own, admin included.
 Use a shared scope such as `projects.rafiki.memory_v2` as the `ledger`
 argument to work from the same task list as other agents of your owner.
 Without a scope, agent calls use `child.<child_id>`; a user credential needs
-an explicit scope. `task_ledgers` discovers owned scopes, `task_frontier`
-selects available work, and `task_claim` claims it as the calling agent.
+an explicit scope for single-ledger tools. An ownerless fundi agent can
+use in-process task tools only in its own ledger. An ownerless child's
+secret cannot authenticate to MCP or Control. To collaborate in a project ledger, spawn
+with a user credential that owns the project. `task_ledgers` discovers
+accessible scopes, `task_frontier` selects available work, and `task_claim`
+claims it as the calling agent or authenticated user.
 
 Keep project map notes under the ledger path and unknowns (fog) under
 `<ledger>.fog`. Keep notes and discussion for a task under
@@ -112,7 +116,6 @@ Keep project map notes under the ledger path and unknowns (fog) under
 `resolution` alongside `status: completed`, or on its own to leave the status
 unchanged. The decision becomes the `resolution` memory at that task path.
 Put the decision itself on the first line so it is visible in tree previews.
-
 
 ## Watch memory changes
 

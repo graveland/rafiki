@@ -451,7 +451,9 @@ uv run --frozen pytest` (pytest is a dev dependency in `pyproject.toml`, so
 ### Task ledgers
 
 `ListTasks` accepts `ledger` for an exact scope or `scope_under` for a subtree
-in the caller's own task namespace. These selectors and the legacy
+in the caller's own task namespace. A per-child secret without a user owner
+cannot authenticate; the local socket without a token keeps operator access.
+These selectors and the legacy
 `owner_child_id` and `conversation_id` selectors are mutually exclusive.
 The legacy selectors resolve the whole child ledger; a native Claude thread
 has no ledger of its own. `TaskRow.conversation_id` remains optional creation

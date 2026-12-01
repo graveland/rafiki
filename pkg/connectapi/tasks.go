@@ -60,7 +60,13 @@ func (s *Server) ListTasks(
 	if scope != "" || under != "" {
 		return withTaskLedger(ctx, s, cmp.Or(scope, under), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.ListTasksResponse, error) {
 			f := tasks.ListFilter{Assignee: m.GetChildId(), Status: tasks.Status(m.GetStatus()), IncludeDropped: all, Limit: limit}
-			if scope != "" {
+			if binding.OnlyScope != "" {
+				if (scope != "" && scope != binding.OnlyScope) || (under != "" && !tasks.ScopeContains(under, binding.OnlyScope)) {
+					return nil, errOwnerlessTaskScope
+				}
+				l.Scope = binding.OnlyScope // Do not prefix-scan even under the child's own scope.
+				f.Ledger = &l
+			} else if scope != "" {
 				f.Ledger = &l
 			} else {
 				f.ScopeUnder, f.OwnerUserID = under, &l.OwnerUserID
@@ -120,6 +126,7 @@ type TaskLedgerBinding struct {
 	Store       tasks.Store
 	OwnerUserID string
 	Assignee    string
+	OnlyScope   string // Nonempty for an ownerless child; never an operator grant.
 }
 
 type TaskLedgerSource func(context.Context) TaskLedgerBinding
@@ -146,10 +153,15 @@ func taskListLimit(n int32) int {
 	return int(n)
 }
 
-var errTaskSelectors = errors.New("set only one of conversation_id, owner_child_id, ledger, and scope_under")
+var (
+	errTaskSelectors      = errors.New("set only one of conversation_id, owner_child_id, ledger, and scope_under")
+	errOwnerlessTaskScope = errors.New("an ownerless child may select only its own task ledger by scope")
+)
 
 func taskRPCError(err error) error {
 	switch {
+	case errors.Is(err, errOwnerlessTaskScope):
+		return refuseChildScope(err)
 	case errors.Is(err, tasks.ErrNotFound):
 		// Do not expose which lookup path produced the miss.
 		return connect.NewError(connect.CodeNotFound, tasks.ErrNotFound)
@@ -272,9 +284,7 @@ func (s *Server) TaskFrontier(ctx context.Context, req *connect.Request[rafikiv1
 	m := req.Msg
 	return withTaskLedger(ctx, s, m.GetLedger(), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.TaskFrontierResponse, error) {
 		limit := int(m.GetLimit())
-		if limit > taskListMaxRows {
-			limit = taskListMaxRows
-		}
+		limit = min(limit, tasks.FrontierMaxRows)
 		rows, err := binding.Store.Frontier(ctx, l, m.GetMetadata(), limit)
 		return &rafikiv1.TaskFrontierResponse{Tasks: taskRows(rows)}, err
 	})

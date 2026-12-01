@@ -125,7 +125,10 @@ func (c *Controller) deliverMemoryWatch(lifetime context.Context, ch recall.Chan
 		writer = "user"
 	}
 	key := ch.Path + "/" + ch.Name
-	fragment := fmt.Sprintf("memory %s %s by %s: %s", ch.Op, key, writer, ch.FirstLine)
+	if ch.Kind == "task" && ch.Name == "" {
+		key = ch.Path
+	}
+	fragment := fmt.Sprintf("%s %s %s by %s: %s", ch.Kind, ch.Op, key, writer, ch.FirstLine)
 	for _, childID := range children {
 		if childID != ch.WriterChildID && c.jobDeliverable(childID) {
 			c.evbuf.Push(childID, string(inject.KindMemory), key, fragment)

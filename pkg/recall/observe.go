@@ -44,7 +44,8 @@ func Observing(st Store, fn func(Change)) Store {
 	return &observingStore{Store: st, fn: fn}
 }
 
-func firstLine(body string) string {
+// ChangeFirstLine renders the single-line preview shared by tree changes.
+func ChangeFirstLine(body string) string {
 	line, _, _ := strings.Cut(body, "\n")
 	line = strings.TrimSuffix(line, "\r")
 	n := 0
@@ -58,7 +59,7 @@ func firstLine(body string) string {
 }
 
 func (s *observingStore) report(owner, path, name, op, child, body string, at time.Time) {
-	s.fn(Change{Kind: "memory", OwnerUserID: owner, Path: path, Name: name, Op: op, WriterChildID: child, FirstLine: firstLine(body), At: at})
+	s.fn(Change{Kind: "memory", OwnerUserID: owner, Path: path, Name: name, Op: op, WriterChildID: child, FirstLine: ChangeFirstLine(body), At: at})
 }
 
 func (s *observingStore) write(owner, op string, w Writer, m Memory, err error) (Memory, error) {

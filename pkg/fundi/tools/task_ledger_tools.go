@@ -5,6 +5,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"go.graveland.dev/rafiki/pkg/recall"
@@ -20,7 +21,7 @@ func init() {
 // TaskLedgerBlueprints is shared by the native registry and the MCP face.
 func TaskLedgerBlueprints() []Tool {
 	metadata := SchemaProperty{Name: "metadata", Type: "object", Description: "Filter by metadata key=value pairs"}
-	limit := SchemaProperty{Name: "limit", Type: "integer", Description: "Maximum number of tasks to return (default 100)"}
+	limit := SchemaProperty{Name: "limit", Type: "integer", Description: "Maximum number of tasks to return (default 100, maximum 2000)"}
 	ref := SchemaProperty{Name: "ref", Type: "string", Description: "Task handle or name"}
 	blockers := SchemaProperty{Name: "blocked_by", Type: "array", Items: &Schema{Type: "string"}, Description: "Replacement list of blocker handles or names in the same ledger; empty clears the list"}
 	under := SchemaProperty{Name: "under", Type: "string", Description: "Only list ledger scopes under this path, including the path itself"}
@@ -82,12 +83,12 @@ func (t *taskLedgerTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 	var row tasks.Task
 	switch t.Name() {
 	case "task_frontier":
-		rows, err = t.store.Frontier(ctx, ledger, p.Metadata, p.Limit)
+		rows, err = t.store.Frontier(ctx, ledger, p.Metadata, min(p.Limit, tasks.FrontierMaxRows))
 	case "task_claim":
-		if t.childID == "" {
-			return ToolResult{}, fmt.Errorf("task_claim: needs a caller with a child id")
+		if t.assignee == "" {
+			return ToolResult{}, fmt.Errorf("task_claim: needs a child id or authenticated user")
 		}
-		row, err = t.store.Claim(ctx, ledger, p.Ref, t.childID)
+		row, err = t.store.Claim(ctx, ledger, p.Ref, t.assignee)
 	case "task_release":
 		row, err = t.store.Release(ctx, ledger, p.Ref)
 	case "task_block":
@@ -95,6 +96,11 @@ func (t *taskLedgerTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 			return ToolResult{}, fmt.Errorf("task_block: blocked_by is required; pass an empty list to clear")
 		}
 		row, err = t.store.SetBlockedBy(ctx, ledger, p.Ref, p.BlockedBy)
+		// UUID lookup may distinguish another ledger in the same owner bucket.
+		// An ownerless child does not hold that bucket's authority.
+		if t.ownerlessScope() != "" && (errors.Is(err, tasks.ErrCrossLedger) || errors.Is(err, tasks.ErrNotFound)) {
+			err = tasks.ErrNotFound
+		}
 	}
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("%s: %w", t.Name(), err)
@@ -114,6 +120,13 @@ func (t *taskLedgerTool) listLedgers(ctx context.Context, under string) (ToolRes
 			return ToolResult{}, fmt.Errorf("task_ledgers: under: %w", err)
 		}
 	}
+	own := t.ownerlessScope()
+	if own != "" {
+		if !tasks.ScopeContains(under, own) {
+			return NewTextResult("[]"), nil
+		}
+		under = own
+	}
 	ledgers, err := t.store.Ledgers(ctx, t.owner, under)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("task_ledgers: %w", err)
@@ -124,6 +137,9 @@ func (t *taskLedgerTool) listLedgers(ctx context.Context, under string) (ToolRes
 	}
 	out := make([]summary, 0, len(ledgers))
 	for _, l := range ledgers {
+		if own != "" && l.Ledger.Scope != own {
+			continue
+		}
 		out = append(out, summary{l.Ledger.Scope, l.Counts})
 	}
 	body, err := json.Marshal(out)
