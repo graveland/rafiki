@@ -100,11 +100,12 @@ var mcpToolNames = []string{
 // mcpChildToolNames is what a per-child credential's session lists: exactly
 // mcpToolNames PLUS the child-only verbs. The child surface equals the
 // operator surface for recall and memory reads and writes, which bind to the
-// owner's rows. Reporting goes to the child's parent, and schedules and memory
-// watches bind to the child itself. A user session has no child for those tools.
+// owner's rows. Reporting goes to the child's parent, a note reaches a peer the
+// child may read, and schedules and memory watches bind to the child itself. A
+// user session has no child for those tools.
 // Task tools are listed for both callers, but task_claim requires a child ID.
 var mcpChildToolNames = append(slices.Clone(mcpToolNames),
-	"agent_report", "agent_result",
+	"agent_report", "agent_result", "agent_note",
 	"CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
 	"memory_watch", "memory_unwatch", "memory_watches")
 
