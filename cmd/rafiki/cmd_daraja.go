@@ -156,6 +156,7 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 	// env (proxyChildEnv), which can never unset ANTHROPIC_API_KEY. See
 	// proxyenv.ClaudeEnv's own doc comment.
 	env, values := proxyenv.ClaudeEnv(os.Environ(), proxyenv.ClaudeOptions{
+		ManagedChild:      true,
 		URL:               proxyURL,
 		Token:             proxyToken,
 		MCPToken:          mcpToken,

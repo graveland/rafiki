@@ -253,9 +253,7 @@ type Values struct {
 // stripping is half the job and you cannot un-set a variable by appending to a
 // list.
 func ClaudeEnv(environ []string, o ClaudeOptions) ([]string, Values) {
-	// The daraja host supplies the child correlation headers even when
-	// unproxied. Interactive and scripted human launches use other sources.
-	if o.ManagedChild || o.Headers["X-Rafiki-Source"] == "claude" {
+	if o.ManagedChild {
 		const key = "CLAUDE_CODE_DISABLE_AUTO_MEMORY="
 		environ = slices.DeleteFunc(slices.Clone(environ), func(e string) bool { return strings.HasPrefix(e, key) })
 		environ = append(environ, key+"1")

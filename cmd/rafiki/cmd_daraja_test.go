@@ -1,11 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/spf13/cobra"
 
@@ -133,4 +139,55 @@ func TestResolveWorkspaceTools(t *testing.T) {
 	_, _, err := resolveWorkspaceTools("claude-native")
 	c.Require().Error(err, "resolveWorkspaceTools(unknown)")
 	c.StrContains(err.Error(), "claude-native", "the refusal must name the value it rejected")
+}
+
+// The fake Claude reports its actual process environment before the fake
+// daemon refuses the relay ticket and daraja shuts the child down.
+func TestDarajaManagedClaudeDisablesAutoMemory(t *testing.T) {
+	for _, tc := range []struct{ name, proxy string }{
+		{"unproxied", ""}, {"proxied", "http://example.test"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			t.Setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")
+			t.Setenv("RAFIKI_DARAJA_TICKET", "test-ticket")
+			dir, err := os.MkdirTemp("/tmp", "rafiki-daraja-")
+			ck.NoError(err)
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			fifo := filepath.Join(dir, "probe")
+			ck.NoError(unix.Mkfifo(fifo, 0600))
+			t.Setenv("DARAJA_TEST_PROBE", fifo)
+			fd, err := unix.Open(fifo, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+			ck.NoError(err)
+			probe := os.NewFile(uintptr(fd), fifo)
+			t.Cleanup(func() { _ = probe.Close() })
+			binary := filepath.Join(dir, "claude")
+			ck.NoError(os.WriteFile(binary, []byte(`#!/bin/sh
+printf '%s\n' "${CLAUDE_CODE_DISABLE_AUTO_MEMORY-unset}" > "$DARAJA_TEST_PROBE"
+read -r line
+`), 0700))
+			socket := filepath.Join(dir, "daemon.sock")
+			ln, err := net.Listen("unix", socket)
+			ck.NoError(err)
+			values := make(chan string, 1)
+			srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				value, _ := bufio.NewReader(probe).ReadString('\n')
+				values <- value
+				w.WriteHeader(http.StatusUnauthorized)
+			})}
+			t.Cleanup(func() { _ = srv.Close() })
+			go func() { _ = srv.Serve(ln) }()
+			ck.NoError(probe.SetReadDeadline(time.Now().Add(5 * time.Second)))
+
+			cmd := newDarajaServeCmd()
+			cmd.SetArgs([]string{"--connect-socket", socket, "--child-id", "c_env", "--binary", binary, "--proxy-url", tc.proxy})
+			ck.NoError(cmd.Execute())
+			select {
+			case got := <-values:
+				ck.Eq("1\n", got, "flag received by actual Claude subprocess")
+			default:
+				t.Fatal("managed Claude never reached the probe handler")
+			}
+		})
+	}
 }

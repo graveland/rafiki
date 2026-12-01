@@ -377,9 +377,8 @@ func TestManagedClaudeDisablesAutoMemory(t *testing.T) {
 		ck.StrContains(strings.Join(env, "\n"), key+"1")
 		ck.Eq(1, strings.Count(strings.Join(env, "\n"), key))
 		ck.Eq(key+"0", in[0], "do not mutate the ambient environment")
-		daraja, _ := ClaudeEnv(nil, ClaudeOptions{URL: url, Headers: map[string]string{"X-Rafiki-Source": "claude"}})
-		ck.StrContains(strings.Join(daraja, "\n"), key+"1")
-		interactive, _ := ClaudeEnv(nil, ClaudeOptions{URL: url})
+		// Correlation headers do not turn a session into a managed child.
+		interactive, _ := ClaudeEnv(nil, ClaudeOptions{URL: url, Headers: map[string]string{"X-Rafiki-Source": "claude"}})
 		ck.NotStrContains(strings.Join(interactive, "\n"), key)
 	}
 }

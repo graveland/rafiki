@@ -368,6 +368,7 @@ func TestRunClaude_InvalidPassthroughModeIsError(t *testing.T) {
 }
 
 func TestRunClaudeArgvHasNoHeadlessFlags(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")
 	c := assert.NewCollecting(t)
 	isolateProfiles(t)
 	resetProfileCache()
@@ -446,6 +447,8 @@ func TestRunClaudeArgvHasNoHeadlessFlags(t *testing.T) {
 	// environment half: the proxy wiring and the session correlation header
 	// still arrive.
 	envJoined := strings.Join(captured.Env, "\n")
+	c.Contains(captured.Env, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=0", "interactive launch preserves the operator setting")
+	c.NotContains(captured.Env, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1", "interactive launch does not force the managed setting")
 	c.Contains(captured.Env, "ANTHROPIC_BASE_URL="+srv.URL, "env does not point ANTHROPIC_BASE_URL at the proxy; got:\n%s", envJoined)
 	c.StrContains(envJoined, "X-Rafiki-Session: sess-1", "env is missing the X-Rafiki-Session correlation header; got:\n")
 }
