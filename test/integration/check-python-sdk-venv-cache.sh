@@ -23,9 +23,13 @@ mkdir -p "$HOME" "$XDG_CACHE_HOME" "$TMPDIR"
 unset RAFIKI_TEST_SDK_PYTHON
 
 # Seed a real successful package result, then prove that it is cacheable.
-# Start with a new cache directory so this receipt cannot be from a prior run.
+# Start with a new cache directory and explicitly reject a replayed receipt.
 "$go_bin" test -race -v -run '^TestPythonSDKUnitTests$' ./test/integration >"$scratch/first" 2>&1 || { cat "$scratch/first"; exit 1; }
 cat "$scratch/first"
+if grep -Fq '(cached)' "$scratch/first"; then
+    echo 'initial SDK run reused a cached test result' >&2
+    exit 1
+fi
 grep -Eq 'SDK unit pytest executed [1-9][0-9]* passing tests' "$scratch/first"
 "$go_bin" test -race -v -run '^TestPythonSDKUnitTests$' ./test/integration >"$scratch/cached" 2>&1
 if ! grep -F '(cached)' "$scratch/cached"; then

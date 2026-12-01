@@ -468,7 +468,8 @@ not hold is an error (`not_found`), never an empty page.
 `make check` runs the Python SDK unit suite through `TestPythonSDKUnitTests`
 (`test/integration`). Its `make test` step runs `make test-sdk-python` with
 Go result caching disabled for that focused invocation, then runs the normal
-cacheable Go suite. Go cannot track changes to venv files outside the checkout.
+cacheable Go suite even if the SDK gate failed. Failure in either fails `make
+test`. Go cannot track changes to venv files outside the checkout.
 The focused test runs `pytest` on `sdk/python/tests` in isolation, without a
 running daemon or database. Other `TestPythonSDK*` tests cover the transport
 and drive a scratch daemon.
@@ -487,6 +488,13 @@ remove the invalid `ready` link named in the error so `uv` can build a new
 environment, or use `RAFIKI_TEST_SDK_PYTHON`. To check the current environment
 without reusing a cached Go test result, run `go test ./test/integration
 -count=1 -v -run '^TestPythonSDKUnitTests$'` from the repo root.
+
+For an opt-in end-to-end cache check, run `make check-sdk-python-cache` from
+the repo root with `uv` and a supported system Python on PATH. It invokes
+`test/integration/check-python-sdk-venv-cache.sh` via Bash. The script requires
+fresh pytest output, then an unchanged Go cache hit, then a fresh gate failure
+after removing the interpreter link in a scratch venv. It does not alter your
+normal SDK venv or uv cache.
 
 Run only the Python tests without building the Go harness: `cd sdk/python &&
 uv run --frozen pytest`.

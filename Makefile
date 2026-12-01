@@ -347,7 +347,8 @@ lint: ## Run golangci-lint.
 # nobody checks. Use test-nodb when you deliberately want the short run.
 # Keep result caching for the full Go suite. Go cannot recheck the SDK's
 # external user-cache venv, so validate it in a separate uncached SDK gate.
-# Keep the full suite unfiltered so TestMain can enforce the SDK entry point.
+# Run both even on failure for complete diagnostics. Keep the full suite
+# unfiltered so TestMain can enforce the SDK entry point.
 .PHONY: test
 test: ## Run tests with -race, sourcing .env so DB-backed tests run.
 	@set -a; [ -f .env ] && . ./.env; set +a; \
@@ -360,11 +361,18 @@ test: ## Run tests with -race, sourcing .env so DB-backed tests run.
 		echo "         Install uv to sync the test environment from sdk/python/uv.lock"; \
 		echo "         or set RAFIKI_TEST_SDK_PYTHON to an interpreter with httpx and pytest."; \
 	fi; \
-	$(MAKE) --no-print-directory test-sdk-python && $(GO) test -race ./...
+	rc=0; \
+	$(MAKE) --no-print-directory test-sdk-python || { echo "Python SDK gate failed (exit $$?)" >&2; rc=1; }; \
+	$(GO) test -race ./... || { echo "Go suite failed (exit $$?)" >&2; rc=1; }; \
+	exit $$rc
 
 .PHONY: test-sdk-python
 test-sdk-python: ## Run the Python SDK unit gate by itself.
 	$(GO) test -race -count=1 -v -run '^TestPythonSDKUnitTests$$' ./test/integration
+
+.PHONY: check-sdk-python-cache
+check-sdk-python-cache: ## Verify the Python SDK gate end to end with a scratch venv cache (needs uv and system Python).
+	GO="$(GO)" bash test/integration/check-python-sdk-venv-cache.sh
 
 .PHONY: test-nodb
 test-nodb: ## Run only the DSN-free tests (explicitly skips DB-backed ones).
