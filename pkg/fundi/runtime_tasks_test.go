@@ -18,6 +18,7 @@ func buildRuntimeWithTasks(t *testing.T, store tasks.Store) *Engine {
 	t.Helper()
 	c := assert.NewAborting(t)
 	opts := fakeRuntimeOptions(t, t.TempDir())
+	opts.Ref = "c_taskfixture"
 	opts.Tasks = store
 	eng, shutdown, err := BuildRuntime(context.Background(), NewFrontend(strings.NewReader(""), io.Discard, nil), opts)
 	c.NoError(err, "BuildRuntime")

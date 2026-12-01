@@ -322,7 +322,7 @@ func TestMemoryMCPTools(t *testing.T) {
 	moved := checkRow(tok, "moved")
 	ck.Eq(child, moved.GetUpdatedByChildId())
 	ck.Eq(term+"\nedited as user\ntail\ncopy update", moved.GetBody())
-	ck.Eq(fmt.Sprintf("mcp  2 memories  updated %s", moved.GetUpdatedAt().AsTime().UTC().Format(time.RFC3339)), mcpOK(t, sess, "memory_paths", map[string]any{"prefix": "mcp"}))
+	ck.Eq(fmt.Sprintf("mcp  2 memories  0 tasks  updated %s", moved.GetUpdatedAt().AsTime().UTC().Format(time.RFC3339)), mcpOK(t, sess, "memory_paths", map[string]any{"prefix": "mcp"}))
 	ck.Eq("(no paths under missing)", mcpOK(t, sess, "memory_paths", map[string]any{"prefix": "missing"}))
 	for _, bad := range []map[string]any{{"path": "mcp"}, {"path": "mcp", "expect_count": nil}, {"path": "mcp", "expect_count": -1}} {
 		res, text := mcpCallTool(t, sess, "memory_delete_tree", bad)

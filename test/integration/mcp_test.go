@@ -67,6 +67,11 @@ var mcpToolNames = []string{
 	"task_update",
 	"task_drop",
 	"task_list",
+	"task_block",
+	"task_claim",
+	"task_frontier",
+	"task_ledgers",
+	"task_release",
 	"quota_status",
 	"conversation_search",
 	"conversation_list",
@@ -97,6 +102,7 @@ var mcpToolNames = []string{
 // operator surface for recall and memory reads and writes, which bind to the
 // owner's rows. Reporting goes to the child's parent, and schedules and memory
 // watches bind to the child itself. A user session has no child for those tools.
+// Task tools are listed for both callers, but task_claim requires a child ID.
 var mcpChildToolNames = append(slices.Clone(mcpToolNames),
 	"agent_report", "agent_result",
 	"CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
