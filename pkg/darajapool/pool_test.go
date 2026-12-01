@@ -3,6 +3,7 @@
 package darajapool
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"net"
@@ -421,4 +422,112 @@ func TestPoolAbortFencesLateHandshakeAndKeepsReplacement(t *testing.T) {
 	pool.abortLaunch(id, old, sha256.Sum256([]byte(old)))
 	ck.True(pool.hasLaunch(id, current.digest))
 	ck.True(reg.CheckCredential(cred, id))
+}
+
+func TestRevokedHolderCannotReplayExitIntoReplacement(t *testing.T) {
+	for _, name := range []string{"after-abort", "after-refused-install"} {
+		t.Run(name, func(t *testing.T) {
+			ck := assert.NewCollecting(t)
+			reg := NewRegistry()
+			pool := New(reg)
+			const id = "c1"
+			newHolder := func() (string, relayIdentity, *liveConn, *relayHolder) {
+				ticket, err := reg.MintTicket(id)
+				ck.Require().NoError(err)
+				identity, _, err := reg.rotate(upgradeconn.SchemeTicket, ticket, id)
+				ck.Require().NoError(err)
+				ctx, cancel := context.WithCancel(t.Context())
+				h := newRelayHolderWithCtx(id, nil, ctx, cancel, nil, pool)
+				h.reconnectCredential = identity.credential
+				t.Cleanup(h.stop)
+				return ticket, identity, &liveConn{digest: identity.digest, done: make(chan struct{})}, h
+			}
+			ticket, identity, conn, old := newHolder()
+			// serve has opened the relay, but the holder is not yet visible to
+			// abortLaunch. Drive broadcast at the pre-install or pre-stop seam.
+			old.broadcast(fanEvent{resp: stdout([]byte("buffered before abort"))})
+			ck.Require().Eq(1, len(pool.replay[id]), "valid holder must buffer")
+			pool.abortLaunch(id, ticket, identity.digest)
+			if name == "after-refused-install" {
+				ck.Require().False(pool.installLive(identity, conn, old), "revoked handshake was published")
+			}
+			old.broadcast(fanEvent{resp: exited(7, "")})
+			ck.Eq(0, len(pool.replay[id]), "revoked holder repopulated the replay belt")
+
+			_, fresh, next, replacement := newHolder()
+			ck.Require().True(pool.installLive(fresh, next, replacement))
+			want := stdout([]byte("replacement"))
+			replacement.broadcast(fanEvent{resp: want})
+			events, unsub := replacement.subscribe()
+			defer unsub()
+			select {
+			case got := <-events:
+				ck.Eq(want, got.Response(), "first frame must be the replacement's, not the revoked holder's exit")
+			default:
+				t.Fatal("replacement did not replay its own frame")
+			}
+		})
+	}
+}
+
+func TestDisplacedServeKeepsSuccessorHolder(t *testing.T) {
+	ck := assert.NewAborting(t)
+	reg := NewRegistry()
+	pool := New(reg)
+	const id = "c1"
+	ticket, err := reg.MintTicket(id)
+	ck.NoError(err)
+
+	firstDone, secondDone := make(chan struct{}), make(chan struct{})
+	upgrades := pool.UpgradeHandler()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ck.NoError(err)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scheme, _, _ := upgradeconn.AuthorizationFrom(r)
+		if scheme == upgradeconn.SchemeTicket {
+			defer close(firstDone)
+		} else {
+			defer close(secondDone)
+		}
+		upgrades.ServeHTTP(w, r)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	await := func(ch <-chan struct{}, description string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timeout waiting for %s", description)
+		}
+	}
+	connected := make(chan struct{}, 2)
+	defer pool.OnConnect(func(string) { connected <- struct{}{} })()
+	disconnected := make(chan struct{}, 2)
+	pool.OnDisconnect(func(string) { disconnected <- struct{}{} })
+	current := func() *relayHolder {
+		pool.mu.RLock()
+		defer pool.mu.RUnlock()
+		return pool.relayHolders[id]
+	}
+	addr := ln.Addr().String()
+	first, hdr, err := dialUpgrade(t, addr, ticketHeader(id, ticket))
+	ck.NoError(err)
+	serveTestDaraja(t, first)
+	await(connected, "first live relay")
+	original := current()
+	ck.True(original != nil, "first holder must be installed")
+
+	second, _, err := dialUpgrade(t, addr, bearerHeader(id, hdr.Get(upgradeconn.HeaderCredential)))
+	ck.NoError(err)
+	serveTestDaraja(t, second)
+	await(connected, "replacement live relay")
+	await(firstDone, "displaced serve teardown")
+	ck.True(current() != nil && current() != original, "displaced serve removed the successor holder")
+	ck.Eq(0, len(disconnected), "displaced serve reported a disconnect")
+
+	ck.NoError(second.Close())
+	await(secondDone, "successor serve teardown")
+	ck.True(current() == nil, "successor holder was not removed by its own teardown")
+	ck.Eq(1, len(disconnected), "successor should report one disconnect")
 }

@@ -4,11 +4,13 @@ package darajapool
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"log/slog"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -16,6 +18,7 @@ import (
 	adminpb "go.graveland.dev/rafiki/pkg/adminpb"
 	"go.graveland.dev/rafiki/pkg/adminpb/adminpbconnect"
 	"go.graveland.dev/rafiki/pkg/darajapb"
+	"go.graveland.dev/rafiki/pkg/upgradeconn"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -489,4 +492,55 @@ func TestLaunchRefusesWhenTheHostIsConnected(t *testing.T) {
 	})
 	c.Error(err, "want the refusal")
 	c.Eq(connect.CodeAlreadyExists, connect.CodeOf(err), "code")
+}
+
+func TestManagedLaunchWaitsForMatchingConnect(t *testing.T) {
+	for _, name := range []string{"foreign-notification", "displaced-before-wake"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ck := assert.NewAborting(t)
+				reg := NewRegistry()
+				pool := New(reg)
+				const id = "c1"
+				old, err := reg.MintTicket(id)
+				ck.NoError(err)
+				oldIdentity, _, err := reg.rotate(upgradeconn.SchemeTicket, old, id)
+				ck.NoError(err)
+				foreign := &liveConn{digest: oldIdentity.digest, done: make(chan struct{})}
+				var matching *liveConn
+				var announced bool
+				execPool := &fakeExecPool{client: &fakeAdminClient{
+					launchFn: func(_ context.Context, req *connect.Request[adminpb.LaunchRequest]) (*connect.Response[adminpb.LaunchResponse], error) {
+						matching = &liveConn{digest: sha256.Sum256([]byte(req.Msg.GetTicket())), done: make(chan struct{})}
+						if name == "foreign-notification" {
+							ck.True(pool.installLive(oldIdentity, foreign, nil))
+							// Model a matching install whose OnConnect fanout has
+							// not fired yet. Only a wrongly queued foreign signal
+							// can complete Launch before the fanout below.
+							pool.conns[id] = matching
+						} else {
+							pool.conns[id] = matching
+							pool.FireConnect(id)
+							// A queued notification can outlive the connection
+							// it announced. On wake the current peer is foreign.
+							ck.True(pool.installLive(oldIdentity, foreign, nil))
+						}
+						return connect.NewResponse(&adminpb.LaunchResponse{Pid: 42}), nil
+					},
+					statusFn: func(context.Context, *connect.Request[adminpb.StatusRequest]) (*connect.Response[adminpb.StatusResponse], error) {
+						pool.conns[id] = &liveConn{digest: matching.digest, done: make(chan struct{})}
+						announced = true
+						pool.FireConnect(id)
+						return connect.NewResponse(&adminpb.StatusResponse{Known: true, Running: true}), nil
+					},
+				}}
+				result, err := Launch(t.Context(), LaunchParams{ExecPool: execPool, Pool: pool, Registry: reg,
+					DialAddr: "/tmp/unused.sock", ExecutorID: "exec-1", ChildID: id, Spec: validSpec(),
+					Timeout: 3 * statusPollInterval, ManagedRelaunch: true})
+				ck.NoError(err)
+				ck.True(announced, "Launch returned before the matching connection was announced")
+				ck.Eq(int32(42), result.Pid)
+			})
+		})
+	}
 }
