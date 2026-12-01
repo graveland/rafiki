@@ -492,6 +492,11 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	// same nil-means-decline rule Agents follows).
 	if isChild {
 		opts.Parent = newParentReporter(ctrl, id.ChildID)
+		// agent_note is child-only for the same reason: a user credential has
+		// no position in the tree to send FROM, so Notes stays nil and the
+		// blueprint declines. A child credential gets exactly what Connect
+		// admits it, because both call Controller.Note.
+		opts.Notes = newAgentNoter(ctrl, id.ChildID)
 		opts.ChildID = id.ChildID
 		// The schedule tools, bound to THIS child like Parent above — the
 		// tool methods take no child id. The budget gate earlier in this
@@ -720,6 +725,7 @@ var mcpBlueprints = append(append(append([]tools.Tool{
 	&tools.AgentViewBlueprint{},
 	&tools.AgentSendBlueprint{},
 	&tools.AgentKillBlueprint{},
+	&tools.AgentNoteBlueprint{},
 	&tools.AgentSetBudgetBlueprint{},
 	&tools.AgentRouteBlueprint{},
 	&tools.AgentModelsBlueprint{},
@@ -938,6 +944,7 @@ var mcpToolDescriptions = func() map[string]string {
 	taskList := &tools.TaskListBlueprint{}
 	send := &tools.AgentSendBlueprint{}
 	kill := &tools.AgentKillBlueprint{}
+	note := &tools.AgentNoteBlueprint{}
 	search := &tools.ConversationSearchBlueprint{}
 	list := &tools.ConversationListBlueprint{}
 	export := &tools.ConversationExportBlueprint{}
@@ -995,6 +1002,7 @@ var mcpToolDescriptions = func() map[string]string {
 			"interpret.",
 		"agent_send":   mcpSurfacePrefix + send.Description(),
 		"agent_kill":   mcpSurfacePrefix + kill.Description(),
+		"agent_note":   mcpSurfacePrefix + note.Description(),
 		"agent_report": mcpSurfacePrefix + report.Description(),
 		"agent_result": mcpSurfacePrefix + result.Description(),
 		// conversation_search/export/query DO get overrides: their blueprint texts

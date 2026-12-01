@@ -127,6 +127,7 @@ var tierByTool = map[string]Tier{
 	"agent_view":       TierDaemon,
 	"agent_send":       TierDaemon,
 	"agent_kill":       TierDaemon,
+	"agent_note":       TierDaemon,
 	"agent_models":     TierDaemon,
 	"agent_set_budget": TierDaemon,
 	"agent_route":      TierDaemon,

@@ -1057,6 +1057,8 @@ func TestMCPEntitlementIsOneSpelling(t *testing.T) {
 // and agent_result — a child credential gets exactly what the Connect verbs
 // admit it, so the MCP face must offer them. The binding is per-child
 // (newParentReporter), so the tools report from the caller's own position.
+// agent_note rides the same binding rule and is listed here for the same
+// reason: it is child-only, and its sender is the caller's own child id.
 func TestMCPFaceChildCallerGetsParentTools(t *testing.T) {
 	c := assert.NewCollecting(t)
 	face, _ := mcpFaceFixture(t)
@@ -1066,7 +1068,7 @@ func TestMCPFaceChildCallerGetsParentTools(t *testing.T) {
 	}))
 
 	names := mcpToolNames(t, mcpConnect(t, face.getServer(child)))
-	for _, name := range []string{"agent_report", "agent_result"} {
+	for _, name := range []string{"agent_report", "agent_result", "agent_note"} {
 		c.Contains(names, name, "child caller's tool list is missing")
 	}
 }
@@ -1074,12 +1076,13 @@ func TestMCPFaceChildCallerGetsParentTools(t *testing.T) {
 // TestMCPFaceUserCallerHasNoParentTools pins the boundary: a user credential
 // has no position in the agent tree to report from, so Parent stays nil and
 // both blueprints decline — the same nil-means-decline rule the agent_*
-// spawner tools follow without a spawner.
+// spawner tools follow without a spawner. agent_note declines here too: a user
+// credential has no position to send FROM, and operators steer with agent_send.
 func TestMCPFaceUserCallerHasNoParentTools(t *testing.T) {
 	face, _ := mcpFaceFixture(t)
 
 	names := mcpToolNames(t, mcpConnect(t, face.getServer(mcpRequestFor("u-alice"))))
-	for _, name := range []string{"agent_report", "agent_result"} {
+	for _, name := range []string{"agent_report", "agent_result", "agent_note"} {
 		assert.NewCollecting(t).NotContains(names, name, "user credential unexpectedly exposes")
 	}
 }
