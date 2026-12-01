@@ -628,3 +628,12 @@ The generated Control types include `WatchTreeRequest` and `TreeChange` for
 the live owner-scoped `WatchTree` stream. Pass a path prefix or omit it to
 watch the entire tree. Subtree deletions also reach prefixes below the deleted
 root. Refresh the tree after reconnecting; changes are not replayed.
+
+### Task ledger selectors
+
+On the generated Control `ListTasks` RPC, select a child's ledger with
+`owner_child_id`. The `conversation_id` selector instead resolves a conversation
+to its child and returns that child's ledger, not just tasks created in that
+conversation. The two selectors are mutually exclusive. A task row's
+`conversation_id` is optional creation provenance. An operator may omit both
+selectors to list across ledgers.

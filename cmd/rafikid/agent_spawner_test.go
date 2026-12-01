@@ -97,7 +97,7 @@ func TestRefusedSpawnAssignsNothing(t *testing.T) {
 
 	// Give the caller a conversation and a task to delegate.
 	_ = c.st.Update("c_mine", func(s *childstore.Session) { s.SessionID = "conv-mine" })
-	if _, err := store.Add(ctx, "conv-mine", "", []tasks.NewTask{{Content: "delegate me"}}); err != nil {
+	if _, err := store.Add(ctx, tasks.ChildLedger("", "c_mine"), "", []tasks.NewTask{{Content: "delegate me"}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -111,7 +111,7 @@ func TestRefusedSpawnAssignsNothing(t *testing.T) {
 	_, err := sp.Spawn(ctx, tools.SpawnSpec{Kind: protocol.KindClaude, Prompt: "x", Cwd: "/definitely/not/a/directory", Task: "1"})
 	ck.Error(err, "want a refusal")
 
-	rows, err := store.List(ctx, tasks.ListFilter{ConversationID: "conv-mine"})
+	rows, err := store.List(ctx, tasks.ListFilter{Ledger: ledgerFilter("", "c_mine")})
 	ck.NoError(err)
 	ck.Len(rows, 1, "want 1 row, got %d", len(rows))
 	ck.Eq("", rows[0].Assignee, "a refused spawn left task 1 assigned to")
@@ -285,7 +285,7 @@ func TestControllerSpawnerReadSendAndKillStillRefuseSibling(t *testing.T) {
 // applies; an unmapped field silently widens the child to every executor.
 func TestAgentSpawnRequestCarriesExecutors(t *testing.T) {
 	c := assert.NewCollecting(t)
-	got := agentSpawnRequest("fundi", "/work", "c_self", "", tools.SpawnSpec{Executors: []string{"greyshift", "x_1"}})
+	got := agentSpawnRequest("fundi", "/work", "c_self", tools.SpawnSpec{Executors: []string{"greyshift", "x_1"}})
 	c.EqDeep([]string{"greyshift", "x_1"}, got.Executors, "executors did not reach the framed request")
 	c.Eq("c_self", got.ParentChildID, "parent")
 }

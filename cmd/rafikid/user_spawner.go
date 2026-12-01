@@ -71,10 +71,7 @@ func (s *userSpawner) Models(ctx context.Context, q tools.ModelQuery) ([]tools.M
 }
 
 // Spawn starts a TOP-LEVEL child owned by the bound user. ParentChildID,
-// Task and SpawnerConversationID are deliberately unset: there is no parent,
-// and SpawnerConversationID exists only to resolve a task handle against the
-// caller's own ledger — an MCP caller's ledger is resolved per request by the
-// bridge, not by the controller.
+// Task is unset because a user spawner has no parent child ledger.
 func (s *userSpawner) Spawn(ctx context.Context, spec tools.SpawnSpec) (tools.AgentInfo, error) {
 	kind := spawnKind(spec)
 	if spec.Cwd == "" || !filepath.IsAbs(spec.Cwd) {

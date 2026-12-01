@@ -23,7 +23,11 @@ type TaskLister interface {
 
 // SetTaskLister attaches the ledger source. Post-construction setter for the
 // same reason as SetChildLister: the Controller is built after this Server.
-func (s *Server) SetTaskLister(l TaskLister) { s.taskLister.Store(&l) }
+func (s *Server) SetTaskLister(l TaskLister) {
+	if l != nil {
+		s.taskLister.Store(&l)
+	}
+}
 
 // taskListMaxRows mirrors pkg/control/dispatch.go's clamp: an unset or
 // too-large wire limit becomes this ceiling, never tasks.ListFilter's own
@@ -33,7 +37,7 @@ func (s *Server) SetTaskLister(l TaskLister) { s.taskLister.Store(&l) }
 // rows.
 const taskListMaxRows = 2000
 
-// ListTasks answers the task ledger for one conversation, or for the ledger
+// ListTasks answers the task ledger through a conversation, or for the ledger
 // OWNED by one child (owner_child_id; child_id stays the ASSIGNEE filter).
 //
 // conversation_id and owner_child_id are mutually exclusive for every caller:

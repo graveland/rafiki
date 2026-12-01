@@ -444,7 +444,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	// that caller. The engine's own guards bound the surface (single-use
 	// logins, the pending cap, constant-time state/nonce compares).
 	h.LoginPath, h.Login = connectServer.LoginRoutes()
-	mcpFace := newMCPFace(logger, captureStore, quotaStore, version.String())
+	mcpFace := newMCPFace(logger, quotaStore, version.String())
 	h.MCPPath, h.MCP = mcpFace.Routes()
 	h.Mount(mux, func(next http.Handler) http.Handler {
 		return tokenAuth.Middleware(traceMiddleware(next))

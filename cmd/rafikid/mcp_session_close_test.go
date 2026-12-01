@@ -54,7 +54,7 @@ func trackedChildren(f *mcpFace) int {
 // without a DELETE would otherwise leave it open for the daemon's lifetime.
 func TestForgetMCPTokenClosesTheChildsSessions(t *testing.T) {
 	c := assert.NewAborting(t)
-	face := newMCPFace(discardLogger(), nil, nil, "test")
+	face := newMCPFace(discardLogger(), nil, "test")
 	ctrl := &Controller{}
 	ctrl.SetMCPSessionCloser(face.closeChildSessions)
 
@@ -90,7 +90,7 @@ func TestForgetMCPTokenClosesTheChildsSessions(t *testing.T) {
 // so a long-lived child that reconnects does not accumulate dead entries.
 func TestTrackedChildSessionRemovesItselfOnDisconnect(t *testing.T) {
 	c := assert.NewAborting(t)
-	face := newMCPFace(discardLogger(), nil, nil, "test")
+	face := newMCPFace(discardLogger(), nil, "test")
 	ss, cs := childSessionPair(t)
 	face.trackChildSession("c_live", ss)
 	c.Eq(1, trackedChildren(face), "tracked while connected")

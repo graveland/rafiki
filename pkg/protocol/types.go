@@ -316,21 +316,14 @@ type SpawnRequest struct {
 	// the rafiki/ prefix is rejected in Labels above.
 	ParentChildID string `json:"parentChildId,omitempty"`
 
-	// Task is a handle ("2.1") in the SPAWNER's task ledger to assign to the
-	// new child. Honoured only when ParentChildID is set, because a handle is
-	// meaningless without a conversation to resolve it against.
+	// Task names a handle or task name in the parent child's ledger, to assign
+	// to the new child. It is honored only when ParentChildID is set.
 	//
 	// The assignment is written only after the controller has admitted the
 	// spawn. There is deliberately no task_delegate verb: it would clone this
 	// whole struct's surface to add one field, and a separate assign call
 	// leaves a window where a row points at a child that does not exist.
 	Task string `json:"task,omitempty"`
-
-	// SpawnerConversationID names the conversation whose ledger Task resolves
-	// against. Set by the daemon from the spawning child's own record, never
-	// by a client: a handle is relative to a conversation, and resolving it
-	// against the wrong one silently assigns somebody else's row.
-	SpawnerConversationID string `json:"spawnerConversationId,omitempty"`
 
 	// Working directory (required, absolute).
 	Cwd string `json:"cwd"`
@@ -557,8 +550,8 @@ func NormalizeWorkspaceTools(s string) (normalized string, ok bool) {
 
 // TaskListRequest queries the task ledger (§ TaskList).
 type TaskListRequest struct {
-	// ConversationID scopes the query to one conversation's ledger. Empty
-	// means every conversation, matching tasks.ListFilter.
+	// ConversationID selects the ledger of the child associated with that
+	// conversation. Omitting both selectors lists across ledgers.
 	ConversationID string `json:"conversationId,omitempty"`
 	// OwnerChildID selects the ledger OWNED by this child. ChildID stays the
 	// assignee filter; the two are different questions. Mutually exclusive

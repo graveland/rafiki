@@ -5,312 +5,379 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
+
 	"sync"
 
 	"github.com/google/uuid"
 )
 
-// NewMemoryStore returns an in-memory Store. It works without a database —
-// state is lost on restart, which matches the old todo tool's behaviour.
-func NewMemoryStore() Store {
-	return &memoryStore{
-		rows:     make(map[string]*Task),
-		counters: make(map[string]int),
-	}
-}
+// NewMemoryStore returns a process-local ledger store.
+func NewMemoryStore() Store { return &memoryStore{rows: make(map[string]*Task)} }
 
 type memoryStore struct {
-	mu       sync.Mutex
-	rows     map[string]*Task // id → task
-	counters map[string]int   // "convID|parentID" → next ordinal
+	mu   sync.Mutex
+	rows map[string]*Task
 }
 
-func (ms *memoryStore) counterKey(convID, parentID string) string {
-	return convID + "|" + parentID
-}
-
-func (ms *memoryStore) nextOrdinal(convID, parentID string) int {
-	k := ms.counterKey(convID, parentID)
-	ms.counters[k]++
-	return ms.counters[k]
-}
-
-func (ms *memoryStore) resolve(convID, handle string) (*Task, error) {
-	if handle == "" {
-		return nil, fmt.Errorf("%w: empty handle", ErrNotFound)
-	}
-	parts := strings.Split(handle, ".")
-	// Build list of ordinals.
-	ords := make([]int, len(parts))
-	for i, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 1 {
-			return nil, fmt.Errorf("%w: %q", ErrNotFound, handle)
-		}
-		ords[i] = n
-	}
-
-	// Walk from root, matching ordinals at each level.
-	var parentID string
-	for depth, ord := range ords {
-		found := false
-		for _, t := range ms.rows {
-			if t.ConversationID != convID {
-				continue
-			}
-			if t.Ordinal != ord {
-				continue
-			}
-			if (parentID == "" && t.ParentID == "") || (parentID != "" && t.ParentID == parentID) {
-				if depth == len(ords)-1 {
-					return t, nil
-				}
-				parentID = t.ID
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, fmt.Errorf("%w: %q", ErrNotFound, handle)
+func (ms *memoryStore) ledger(l Ledger) []Task {
+	var all []Task
+	for _, t := range ms.rows {
+		if t.Ledger() == l {
+			all = append(all, *t)
 		}
 	}
-	return nil, fmt.Errorf("%w: %q", ErrNotFound, handle)
+	return AssignHandles(all)
 }
 
-func (ms *memoryStore) descendants(rootID string) []*Task {
-	var out []*Task
-	var walk func(pid string)
-	walk = func(pid string) {
-		for _, t := range ms.rows {
-			if t.ParentID == pid {
-				out = append(out, t)
-				walk(t.ID)
-			}
+func (ms *memoryStore) snapshot(t Task) Task {
+	t.Metadata = maps.Clone(t.Metadata)
+	var blockers []string
+	for _, id := range t.BlockedBy {
+		blockers = append(blockers, ms.rows[id].Handle)
+	}
+	slices.Sort(blockers)
+	t.BlockedBy = blockers
+	return t
+}
+
+func (ms *memoryStore) snapshots(rows []Task) []Task {
+	for i, t := range rows {
+		rows[i] = ms.snapshot(t)
+	}
+	return rows
+}
+
+func (ms *memoryStore) resolve(l Ledger, ref string) (*Task, error) {
+	var named *Task
+	for _, t := range ms.rows {
+		if t.Ledger() != l {
+			continue
+		}
+		if t.Handle == ref {
+			return t, nil
+		}
+		if ref != "" && t.Name == ref {
+			named = t
 		}
 	}
-	walk(rootID)
-	return out
+	if named != nil {
+		return named, nil
+	}
+	return nil, fmt.Errorf("%w: %q", ErrNotFound, ref)
 }
 
-func (ms *memoryStore) Add(ctx context.Context, convID, parentHandle string, items []NewTask) ([]Task, error) {
+func (ms *memoryStore) Add(ctx context.Context, l Ledger, parentRef string, items []NewTask) ([]Task, error) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
 	var parentID string
-	if parentHandle != "" {
-		p, err := ms.resolve(convID, parentHandle)
+	if parentRef != "" {
+		t, err := ms.resolve(l, parentRef)
 		if err != nil {
 			return nil, err
 		}
-		parentID = p.ID
+		parentID = t.ID
 	}
-
-	addedIDs := make(map[string]bool, len(items))
-	for _, item := range items {
-		id := uuid.Must(uuid.NewV7()).String()
-		addedIDs[id] = true
-		t := &Task{
-			ID:             id,
-			ConversationID: convID,
-			ParentID:       parentID,
-			Ordinal:        ms.nextOrdinal(convID, parentID),
-			Content:        item.Content,
-			ActiveForm:     item.ActiveForm,
-			Status:         StatusPending,
-			Metadata:       item.Metadata,
+	names := make(map[string]bool)
+	next := 0
+	for _, t := range ms.rows {
+		if t.Ledger() == l {
+			names[t.Name] = true
+			if t.ParentID == parentID {
+				next = max(next, t.Ordinal)
+			}
 		}
+	}
+	for _, item := range items {
+		if item.Name == "" {
+			continue
+		}
+		if !ValidName(item.Name) {
+			return nil, ErrBadName
+		}
+		if names[item.Name] {
+			return nil, ErrNameTaken
+		}
+		names[item.Name] = true
+	}
+	added := make(map[string]bool, len(items))
+	for _, item := range items {
+		next++
+		t := &Task{ID: uuid.Must(uuid.NewV7()).String(), ParentID: parentID, Ordinal: next, OwnerUserID: l.OwnerUserID, Scope: l.Scope,
+			ConversationID: item.CreatedByConversation, Name: item.Name, Content: item.Content, ActiveForm: item.ActiveForm, Metadata: maps.Clone(item.Metadata), Status: StatusPending}
 		if t.Metadata == nil {
 			t.Metadata = map[string]string{}
 		}
-		ms.rows[id] = t
+		ms.rows[t.ID] = t
+		added[t.ID] = true
 	}
-
-	// Return only added tasks, with handles computed from the full tree.
-	all := AssignHandles(ms.listLocked(convID))
 	var out []Task
-	for _, t := range all {
-		if addedIDs[t.ID] {
-			out = append(out, t)
+	for _, t := range ms.ledger(l) {
+		if added[t.ID] {
+			ms.rows[t.ID].Handle = t.Handle
+			out = append(out, ms.snapshot(t))
 		}
 	}
 	return out, nil
 }
 
-func (ms *memoryStore) Update(ctx context.Context, convID string, changes []Change) ([]Task, error) {
+func (ms *memoryStore) Update(ctx context.Context, l Ledger, changes []Change) ([]Task, error) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
-	// Validate and resolve EVERYTHING before mutating ANYTHING. The Postgres
-	// store gets this from its transaction; without the same discipline here
-	// a bad handle late in a batch leaves the earlier ones applied, and the
-	// two stores disagree about what a failed Update did.
+	// Validate the whole batch before making any changes.
 	targets := make([]*Task, len(changes))
 	for i, ch := range changes {
 		if !ch.Status.UserSettable() {
-			return nil, fmt.Errorf("%w: %q", ErrInvalidStatus, ch.Status)
+			return nil, ErrInvalidStatus
 		}
-		t, err := ms.resolve(convID, ch.Handle)
+		t, err := ms.resolve(l, ch.Handle)
 		if err != nil {
 			return nil, err
 		}
 		targets[i] = t
 	}
-	for i, ch := range changes {
-		targets[i].Status = ch.Status
+	for i, t := range targets {
+		t.Status = changes[i].Status
 	}
-
-	return AssignHandles(ms.listLocked(convID)), nil
+	var out []Task
+	seen := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		if !seen[t.ID] {
+			seen[t.ID] = true
+			out = append(out, ms.snapshot(*t))
+		}
+	}
+	SortTasks(out)
+	return out, nil
 }
 
-func (ms *memoryStore) Drop(ctx context.Context, convID, handle, reason string) ([]Task, error) {
+func (ms *memoryStore) Drop(ctx context.Context, l Ledger, ref, reason string) ([]Task, error) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
 	if reason == "" {
 		return nil, ErrDropReason
 	}
-
-	t, err := ms.resolve(convID, handle)
+	root, err := ms.resolve(l, ref)
 	if err != nil {
 		return nil, err
 	}
-
-	// Collect the whole subtree.
-	subtree := append([]*Task{t}, ms.descendants(t.ID)...)
-
-	// Check for any live assignee.
-	for _, st := range subtree {
-		if st.Assignee != "" {
-			return nil, fmt.Errorf("%w: %s", ErrAssigned, st.Assignee)
+	var targets []*Task
+	for _, t := range ms.rows {
+		if t.Ledger() == l && ScopeContains(root.Handle, t.Handle) {
+			if t.Assignee != "" {
+				return nil, fmt.Errorf("%w: %s", ErrAssigned, t.Assignee)
+			}
+			if !t.Status.Terminal() {
+				targets = append(targets, t)
+			}
 		}
 	}
-
-	// Drop every non-terminal node.
-	for _, st := range subtree {
-		if !st.Status.Terminal() {
-			st.Status = StatusDropped
-			st.DropReason = reason
-		}
+	var out []Task
+	for _, t := range targets {
+		t.Status = StatusDropped
+		t.DropReason = reason
+		out = append(out, ms.snapshot(*t))
 	}
-
-	return AssignHandles(ms.listLocked(convID)), nil
+	SortTasks(out)
+	return out, nil
 }
 
 func (ms *memoryStore) List(ctx context.Context, f ListFilter) ([]Task, error) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
-	// Handles are assigned over the full set BEFORE filtering: a filter that
-	// hides a parent must not renumber its children.
-	return FilterTasks(AssignHandles(ms.allLocked(f.ConversationID)), f), nil
-}
-
-// allLocked returns every task for convID, or every task in the store when
-// convID is empty. Caller must hold mu.
-func (ms *memoryStore) allLocked(convID string) []Task {
 	var out []Task
 	for _, t := range ms.rows {
-		if convID != "" && t.ConversationID != convID {
-			continue
-		}
 		out = append(out, *t)
 	}
-	return out
+	SortTasks(out)
+	return ms.snapshots(FilterTasks(out, f)), nil
 }
 
-func (ms *memoryStore) Assign(ctx context.Context, convID, handle, assignee string) (Task, error) {
+func (ms *memoryStore) mutate(ctx context.Context, l Ledger, ref string, fn func(*Task) error) (Task, error) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-
 	if err := ctx.Err(); err != nil {
 		return Task{}, err
 	}
-
-	t, err := ms.resolve(convID, handle)
+	t, err := ms.resolve(l, ref)
 	if err != nil {
 		return Task{}, err
 	}
-	t.Assignee = assignee
-	// Handles are computed over the full set, never echoed from the argument;
-	// the Postgres store returns them this way and a caller publishing the
-	// change needs the row to be addressable.
-	out := *t
-	for _, cand := range AssignHandles(ms.listLocked(convID)) {
-		if cand.ID == t.ID {
-			out.Handle = cand.Handle
-			break
-		}
+	if err := fn(t); err != nil {
+		return Task{}, err
 	}
-	return out, nil
+	return ms.snapshot(*t), nil
+}
+
+func (ms *memoryStore) Assign(ctx context.Context, l Ledger, ref, assignee string) (Task, error) {
+	return ms.mutate(ctx, l, ref, func(t *Task) error { t.Assignee = assignee; return nil })
+}
+
+func releaseTask(t *Task) {
+	t.Metadata["released_from"] = t.Assignee
+	t.Assignee = ""
+	t.Status = StatusPending
+	t.DropReason = ""
+}
+
+func (ms *memoryStore) Release(ctx context.Context, l Ledger, ref string) (Task, error) {
+	return ms.mutate(ctx, l, ref, func(t *Task) error { releaseTask(t); return nil })
+}
+
+func (ms *memoryStore) Claim(ctx context.Context, l Ledger, ref, assignee string) (Task, error) {
+	if assignee == "" {
+		return Task{}, ErrEmptyAssignee
+	}
+	return ms.mutate(ctx, l, ref, func(t *Task) error {
+		if t.Assignee != "" {
+			return ErrClaimed
+		}
+		if t.Status != StatusPending {
+			return ErrNotClaimable
+		}
+		t.Assignee = assignee
+		t.Status = StatusInProgress
+		return nil
+	})
 }
 
 func (ms *memoryStore) OrphanAssigned(ctx context.Context, assignee string) ([]Task, error) {
-	// Go has no NULL: an unassigned row's Assignee is "", so the equality
-	// match below would orphan every never-assigned task in the ledger. The
-	// Postgres store matches none for the same call (assignee IS NULL), so
-	// without this guard the two stores disagree catastrophically on an
-	// argument that is only ever a caller bug. See the matching guard there.
 	if assignee == "" {
 		return nil, nil
 	}
-
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
-	changed := make(map[string]bool)
-	convs := make(map[string]bool)
-	for _, t := range ms.rows {
-		if t.Assignee == assignee &&
-			(t.Status == StatusPending || t.Status == StatusInProgress || t.Status == StatusBlocked) {
-			t.Status = StatusOrphaned
-			changed[t.ID] = true
-			convs[t.ConversationID] = true
-		}
-	}
-
-	// Handles are computed over each conversation's full set, so a reported
-	// row carries the same handle List renders for it.
-	convIDs := slices.Sorted(maps.Keys(convs))
 	var out []Task
-	for _, convID := range convIDs {
-		for _, t := range AssignHandles(ms.listLocked(convID)) {
-			if changed[t.ID] {
-				out = append(out, t)
+	for _, t := range ms.rows {
+		if t.Assignee != assignee {
+			continue
+		}
+		switch t.Status {
+		case StatusPending, StatusInProgress, StatusBlocked:
+			if t.Ledger().IsChild() {
+				t.Status = StatusOrphaned
+			} else {
+				releaseTask(t)
 			}
+			out = append(out, ms.snapshot(*t))
 		}
 	}
+	SortTasks(out)
 	return out, nil
 }
 
-// listLocked returns all tasks for convID, unsorted. Caller must hold mu.
-func (ms *memoryStore) listLocked(convID string) []Task {
-	var out []Task
+func (ms *memoryStore) SetName(ctx context.Context, l Ledger, ref, name string) (Task, error) {
+	if name != "" && !ValidName(name) {
+		return Task{}, ErrBadName
+	}
+	return ms.mutate(ctx, l, ref, func(t *Task) error {
+		if name != "" {
+			for _, other := range ms.rows {
+				if other.ID != t.ID && other.Ledger() == l && other.Name == name {
+					return ErrNameTaken
+				}
+			}
+		}
+		t.Name = name
+		return nil
+	})
+}
+
+func (ms *memoryStore) SetBlockedBy(ctx context.Context, l Ledger, ref string, blockerRefs []string) (Task, error) {
+	return ms.mutate(ctx, l, ref, func(t *Task) error {
+		seen := make(map[string]bool)
+		var reaches func(id string) bool
+		reaches = func(id string) bool {
+			if id == t.ID {
+				return true
+			}
+			if seen[id] {
+				return false
+			}
+			seen[id] = true
+			return slices.ContainsFunc(ms.rows[id].BlockedBy, reaches)
+		}
+		var ids []string
+		for _, ref := range blockerRefs {
+			b, err := ms.resolve(l, ref)
+			if err != nil {
+				b = ms.rows[ref]
+				if b == nil {
+					return err
+				}
+				if b.Ledger() != l {
+					return ErrCrossLedger
+				}
+			}
+			if reaches(b.ID) {
+				return ErrCycle
+			}
+			if !slices.Contains(ids, b.ID) {
+				ids = append(ids, b.ID)
+			}
+		}
+		t.BlockedBy = ids
+		return nil
+	})
+}
+
+func (ms *memoryStore) Frontier(ctx context.Context, l Ledger, metadata map[string]string, limit int) ([]Task, error) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	var candidates []Task
 	for _, t := range ms.rows {
-		if t.ConversationID == convID {
-			out = append(out, *t)
+		if t.Ledger() != l || t.Status != StatusPending || t.Assignee != "" {
+			continue
+		}
+		if slices.ContainsFunc(t.BlockedBy, func(id string) bool { s := ms.rows[id].Status; return s != StatusCompleted && s != StatusDropped }) {
+			continue
+		}
+		candidates = append(candidates, *t)
+	}
+	// ltree ordering compares the labels lexically.
+	slices.SortFunc(candidates, func(a, b Task) int { return strings.Compare(a.Handle, b.Handle) })
+	return ms.snapshots(FilterTasks(candidates, ListFilter{Metadata: metadata, Limit: limit})), nil
+}
+
+func (ms *memoryStore) Ledgers(ctx context.Context, owner, under string) ([]LedgerSummary, error) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	byScope := make(map[string]map[Status]int)
+	for _, t := range ms.rows {
+		if t.OwnerUserID == owner && ScopeContains(under, t.Scope) {
+			if byScope[t.Scope] == nil {
+				byScope[t.Scope] = make(map[Status]int)
+			}
+			byScope[t.Scope][t.Status]++
 		}
 	}
-	return out
+	var out []LedgerSummary
+	for _, scope := range slices.Sorted(maps.Keys(byScope)) {
+		out = append(out, LedgerSummary{Ledger: Ledger{owner, scope}, Counts: byScope[scope]})
+	}
+	return out, nil
 }

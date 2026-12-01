@@ -4,11 +4,9 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
-	"go.graveland.dev/rafiki/pkg/capture"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -38,80 +36,9 @@ func tasksChangedOn(ch <-chan *rafikiv1.Event) []*rafikiv1.Event {
 // TestTaskLedgerFundiChildUsesItsSessionID pins the fundi half: the engine
 // mints the conversation uuid, so the ledger is keyed by it and an engine that
 // has not started yet yields the empty id rather than an invented one.
-func TestTaskLedgerFundiChildUsesItsSessionID(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	c := &Controller{}
-
-	got, err := c.ensureLedgerConversation(context.Background(), childstore.Snapshot{
-		ChildID: "c_fundi", Kind: protocol.KindFundi, SessionID: "0f8fad5b-d9cb-469f-a165-70867728950e",
-	})
-	ck.Require().NoError(err, "ensureLedgerConversation with a session id")
-	ck.Eq("0f8fad5b-d9cb-469f-a165-70867728950e", got, "the ledger is keyed by the engine's conversation")
-
-	got, err = c.ensureLedgerConversation(context.Background(), childstore.Snapshot{
-		ChildID: "c_fundi", Kind: protocol.KindFundi,
-	})
-	ck.Require().NoError(err, "ensureLedgerConversation without a session id")
-	ck.Eq("", got, "no engine conversation yet is not an error")
-}
-
-// TestTaskLedgerStorelessDaemonKeysByChildID pins the degradation: with no
-// capture store there is no conversation table to key against, and the
-// in-memory ledger accepts a synthetic id.
-func TestTaskLedgerStorelessDaemonKeysByChildID(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	c := &Controller{}
-
-	got, err := c.ensureLedgerConversation(context.Background(), childstore.Snapshot{
-		ChildID: "c_claude", Kind: protocol.KindClaude,
-	})
-	ck.Require().NoError(err, "ensureLedgerConversation on a store-less daemon")
-	ck.Eq("child:c_claude", got, "synthetic ledger key")
-}
-
-// TestTaskLedgerClaudeChildEnsuresByChildID pins that a proxy-captured child's
-// ledger row is the row the proxy's own traffic correlates to — external_ref =
-// child id, client-driven — and that a second call lands on that same row
-// rather than creating a second one.
-func TestTaskLedgerClaudeChildEnsuresByChildID(t *testing.T) {
-	ck := assert.NewAborting(t)
-	pool := scratchPool(t)
-	ctx := context.Background()
-	childID := fmt.Sprintf("c_ledger_%d", time.Now().UnixNano())
-
-	// The whole suite shares this database, so the fixture must remove exactly
-	// what it inserted; t.Context() is already canceled by cleanup time.
-	t.Cleanup(func() {
-		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if _, err := pool.Exec(cctx, `DELETE FROM conversations.conversation WHERE external_ref = $1`, childID); err != nil {
-			t.Logf("cleanup ledger conversation: %v", err)
-		}
-	})
-
-	c := &Controller{st: childstore.New(), captureStore: capture.NewCaptureStore(pool)}
-	snap := childstore.Snapshot{ChildID: childID, Kind: protocol.KindClaude}
-
-	first, err := c.ensureLedgerConversation(ctx, snap)
-	ck.NoError(err, "first ensureLedgerConversation")
-	ck.False(first == "", "first call returned an empty conversation id")
-
-	second, err := c.ensureLedgerConversation(ctx, snap)
-	ck.NoError(err, "second ensureLedgerConversation")
-	ck.Eq(first, second, "a repeated resolve must return the same conversation")
-
-	var externalRef, drivenBy, entrypoint string
-	var name, owner *string
-	ck.NoError(pool.QueryRow(ctx,
-		`SELECT coalesce(external_ref,''), driven_by, origin_entrypoint, name, owner_user_id::text
-		   FROM conversations.conversation WHERE id = $1::uuid`, first).
-		Scan(&externalRef, &drivenBy, &entrypoint, &name, &owner), "read the created conversation")
-
-	ck.Eq(childID, externalRef, "external_ref is the child id")
-	ck.Eq("client", drivenBy, "the proxy path is client-driven")
-	ck.Eq(string(protocol.KindClaude), entrypoint, "origin_entrypoint is the kind the daemon stamps as X-Rafiki-Source")
-	ck.True(name == nil, "name is left for Rename, as on the proxy path: %v", name)
-	ck.True(owner == nil, "an unowned child is unattributed, as on the proxy path: %v", owner)
+func ledgerFilter(owner, childID string) *tasks.Ledger {
+	l := tasks.ChildLedger(owner, childID)
+	return &l
 }
 
 // TestTaskLedgerAddPublishesOnTheCallersBusAfterCommit pins the notice path a
@@ -127,16 +54,12 @@ func TestTaskLedgerAddPublishesOnTheCallersBusAfterCommit(t *testing.T) {
 		StartedAt: time.Now(), SessionID: "sess-owner",
 	})
 
-	snap, ok := c.st.Get(owner)
-	ck.Require().True(ok, "owner child registered")
-	convID, err := c.ensureLedgerConversation(t.Context(), snap)
-	ck.Require().NoError(err, "ensureLedgerConversation")
-	ck.Eq("sess-owner", convID, "fundi ledger key")
+	ledger := tasks.ChildLedger("", owner)
 
 	ch, cancel := c.native.Subscribe(owner)
 	defer cancel()
 
-	_, err = c.tasksFor(owner).Add(t.Context(), convID, "", []tasks.NewTask{
+	_, err := c.tasksFor(owner).Add(t.Context(), ledger, "", []tasks.NewTask{
 		{Content: "write the thing", ActiveForm: "writing the thing"},
 	})
 	ck.Require().NoError(err, "Add through the notifying ledger")
@@ -156,7 +79,7 @@ func TestTaskLedgerAddPublishesOnTheCallersBusAfterCommit(t *testing.T) {
 	ck.Eq("writing the thing", row.GetActiveForm(), "active_form")
 	ck.Eq(string(tasks.StatusPending), row.GetStatus(), "status")
 
-	rows, err := c.tasks.List(t.Context(), tasks.ListFilter{ConversationID: convID})
+	rows, err := c.tasks.List(t.Context(), tasks.ListFilter{Ledger: &ledger})
 	ck.Require().NoError(err, "List after the event")
 	ck.Len(rows, 1, "the row the event reported is already committed")
 }
@@ -174,7 +97,7 @@ func TestTaskLedgerSpawnAssignPublishesOnTheSpawner(t *testing.T) {
 		StartedAt: time.Now(), SessionID: "sess-spawner", Labels: map[string]string{},
 		MaxDepth: 1, MaxChildren: 2,
 	})
-	if _, err := ctrl.tasks.Add(t.Context(), "sess-spawner", "", []tasks.NewTask{{Content: "delegate it"}}); err != nil {
+	if _, err := ctrl.tasks.Add(t.Context(), tasks.ChildLedger("", parent), "", []tasks.NewTask{{Content: "delegate it"}}); err != nil {
 		t.Fatalf("seed spawner ledger: %v", err)
 	}
 
@@ -185,7 +108,7 @@ func TestTaskLedgerSpawnAssignPublishesOnTheSpawner(t *testing.T) {
 	defer cancelSpawn()
 	res, err := ctrl.Spawn(ctx, protocol.SpawnRequest{
 		Cwd: t.TempDir(), Kind: protocol.KindClaude, PiBinary: fakePiBin(t), NoSession: true,
-		ParentChildID: parent, Task: "1", SpawnerConversationID: "sess-spawner",
+		ParentChildID: parent, Task: "1",
 	}, users.Identity{})
 	ck.NoError(err, "spawn a delegated child")
 
@@ -223,7 +146,7 @@ func TestTaskLedgerOrphanSweepPublishesOnTheParent(t *testing.T) {
 	}, users.Identity{})
 	ck.NoError(err, "spawn the child whose work will be orphaned")
 
-	const conv = "sess-dead"
+	conv := tasks.ChildLedger("", parent)
 	if _, err := ctrl.tasks.Add(t.Context(), conv, "", []tasks.NewTask{{Content: "unfinished"}}); err != nil {
 		t.Fatalf("seed ledger: %v", err)
 	}
@@ -265,7 +188,7 @@ func TestTaskLedgerOrphanSweepWithoutParentIsSilent(t *testing.T) {
 	}, users.Identity{})
 	ck.NoError(err, "spawn a top-level child")
 
-	const conv = "sess-top"
+	conv := tasks.ChildLedger("", "c_unregistered_owner")
 	if _, err := ctrl.tasks.Add(t.Context(), conv, "", []tasks.NewTask{{Content: "unfinished"}}); err != nil {
 		t.Fatalf("seed ledger: %v", err)
 	}
@@ -282,7 +205,7 @@ func TestTaskLedgerOrphanSweepWithoutParentIsSilent(t *testing.T) {
 
 	ck.Len(tasksChangedOn(ch), 0, "no parent means no bus to announce the sweep on")
 
-	rows, err := ctrl.tasks.List(t.Context(), tasks.ListFilter{ConversationID: conv})
+	rows, err := ctrl.tasks.List(t.Context(), tasks.ListFilter{Ledger: &conv})
 	ck.NoError(err, "List after the exit")
 	ck.Len(rows, 1, "the sweep still ran")
 	if len(rows) == 1 {

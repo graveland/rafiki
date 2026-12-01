@@ -14,8 +14,8 @@ import (
 // A green run here says less than it looks: this store is atomic under its own
 // mutex, so it passes concurrency cases that Postgres, under READ COMMITTED,
 // does not. See the caveat on tasktest.RunConformance.
-func TestMemoryStoreConformance(t *testing.T) {
-	tasktest.RunConformance(t, func(*testing.T) (tasks.Store, string) {
-		return tasks.NewMemoryStore(), "conv-1"
+func TestTaskMemoryStoreConformance(t *testing.T) {
+	tasktest.RunConformance(t, func(*testing.T) (tasks.Store, tasks.Ledger) {
+		return tasks.NewMemoryStore(), tasks.ChildLedger("", "c_test")
 	})
 }

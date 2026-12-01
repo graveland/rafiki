@@ -447,3 +447,12 @@ covered without a daemon by the same test's self-check script.
 `list`'s `scope` wrapper is unit-tested here, with no daemon: `cd sdk/python &&
 uv run --frozen pytest` (pytest is a dev dependency in `pyproject.toml`, so
 `--frozen` resolves it from the committed `uv.lock`).
+
+### Task ledger selectors
+
+On the generated Control `ListTasks` RPC, select a child's ledger with
+`owner_child_id`. The `conversation_id` selector instead resolves a conversation
+to its child and returns that child's ledger, not just tasks created in that
+conversation. The two selectors are mutually exclusive. A task row's
+`conversation_id` is optional creation provenance. An operator may omit both
+selectors to list across ledgers.

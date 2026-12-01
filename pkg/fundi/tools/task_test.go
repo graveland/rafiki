@@ -94,3 +94,37 @@ func TestTaskToolsAreIsolatedPerAgent(t *testing.T) {
 	c.NoError(err)
 	c.NotStrContains(out, "only-A", "agent B can see agent A's tasks")
 }
+
+func TestTaskToolsRefuseWithoutChildID(t *testing.T) {
+	a := assert.NewAborting(t)
+	store := tasks.NewMemoryStore()
+	reg := DefaultBlueprint.MaterializeAll(ToolOpts{Tasks: store, OwnerUserID: "user", Cwd: t.TempDir()})
+	ctx := context.WithValue(t.Context(), ConversationIDKey{}, "not-a-ledger")
+	for verb, body := range map[string]string{"task_add": `{"items":[{"content":"no"}]}`, "task_list": `{}`, "task_update": `{"changes":[{"handle":"1","status":"completed"}]}`, "task_drop": `{"handle":"1","reason":"no"}`} {
+		_, err := reg.Execute(ctx, verb, json.RawMessage(body))
+		a.Error(err)
+		a.StrContains(err.Error(), verb+": no default ledger for a caller without a child id; pass ledger")
+	}
+	rows, err := store.List(ctx, tasks.ListFilter{})
+	a.NoError(err)
+	a.Len(rows, 0)
+}
+
+func TestTaskAddRecordsProvenanceWithoutScopingByIt(t *testing.T) {
+	a := assert.NewAborting(t)
+	store := tasks.NewMemoryStore()
+	reg := DefaultBlueprint.MaterializeAll(ToolOpts{Tasks: store, OwnerUserID: "owner", ChildID: "c_test", Cwd: t.TempDir()})
+	for _, id := range []string{"first", "second", ""} {
+		ctx := context.WithValue(t.Context(), ConversationIDKey{}, id)
+		_, err := reg.Execute(ctx, "task_add", json.RawMessage(`{"items":[{"content":"work"}]}`))
+		a.NoError(err)
+	}
+	l := tasks.ChildLedger("owner", "c_test")
+	rows, err := store.List(t.Context(), tasks.ListFilter{Ledger: &l})
+	a.NoError(err)
+	a.Len(rows, 3)
+	a.Eq("first", rows[0].ConversationID)
+	a.Eq("second", rows[1].ConversationID)
+	a.Eq("", rows[2].ConversationID)
+	a.Eq("3", rows[2].Handle)
+}

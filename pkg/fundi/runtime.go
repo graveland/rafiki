@@ -814,6 +814,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		LSP:                lspClient,
 		FileChanged:        lspNotifier,
 		Tasks:              taskStore,
+		OwnerUserID:        opts.OwnerUserID,
 		ChildID:            opts.Ref,
 		Agents:             opts.Agents,
 		Sandboxes:          opts.Sandboxes,

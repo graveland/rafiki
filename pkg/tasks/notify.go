@@ -2,21 +2,10 @@ package tasks
 
 import (
 	"context"
-	"maps"
-	"slices"
-	"strings"
+	"sort"
 )
 
-// Notifying wraps inner so every committed mutation is reported to notify.
-//
-// notify runs synchronously, after the inner call has returned without error
-// and only when the mutation changed at least one row: a wrapper that reports
-// a mutation the store refused, or one that changed nothing, hands its
-// subscriber a row set that never existed. Reads pass straight through.
-//
-// A nil notify returns inner unchanged rather than a wrapper that does
-// nothing, so a caller without a subscriber pays neither the indirection nor
-// a new Store identity.
+// Notifying reports committed mutations synchronously to notify.
 func Notifying(inner Store, notify func(Notice)) Store {
 	if notify == nil {
 		return inner
@@ -29,98 +18,68 @@ type notifyingStore struct {
 	notify func(Notice)
 }
 
-func (s *notifyingStore) Add(ctx context.Context, convID, parentHandle string, items []NewTask) ([]Task, error) {
-	rows, err := s.Store.Add(ctx, convID, parentHandle, items)
-	if err != nil || len(rows) == 0 {
-		return rows, err
+func (s *notifyingStore) report(kind string, l Ledger, rows []Task, err error) ([]Task, error) {
+	if err == nil && len(rows) > 0 {
+		s.notify(Notice{Kind: kind, Ledger: l, Tasks: rows})
 	}
-	s.notify(Notice{Kind: NoticeAdded, ConversationID: convID, Tasks: rows})
-	return rows, nil
+	return rows, err
 }
 
-func (s *notifyingStore) Update(ctx context.Context, convID string, changes []Change) ([]Task, error) {
-	rows, err := s.Store.Update(ctx, convID, changes)
-	if err != nil {
-		return rows, err
+func (s *notifyingStore) one(kind string, l Ledger, t Task, err error) (Task, error) {
+	if err == nil {
+		s.notify(Notice{Kind: kind, Ledger: l, Tasks: []Task{t}})
 	}
-	named := make(map[string]bool, len(changes))
-	for _, ch := range changes {
-		named[ch.Handle] = true
-	}
-	var reported []Task
-	for _, t := range rows {
-		if named[t.Handle] {
-			reported = append(reported, t)
-		}
-	}
-	if len(reported) == 0 {
-		return rows, nil
-	}
-	s.notify(Notice{Kind: NoticeUpdated, ConversationID: convID, Tasks: reported})
-	return rows, nil
+	return t, err
 }
 
-func (s *notifyingStore) Drop(ctx context.Context, convID, handle, reason string) ([]Task, error) {
-	rows, err := s.Store.Drop(ctx, convID, handle, reason)
-	if err != nil {
-		return rows, err
-	}
-	reported := droppedFrom(rows, handle)
-	if len(reported) == 0 {
-		// A store that returns only live rows leaves the dropped subtree out
-		// of Drop's return; ask again for it rather than report nothing.
-		rows, err = s.List(ctx, ListFilter{ConversationID: convID, IncludeDropped: true})
-		if err != nil {
-			return nil, err
-		}
-		reported = droppedFrom(rows, handle)
-	}
-	if len(reported) == 0 {
-		return rows, nil
-	}
-	s.notify(Notice{Kind: NoticeDropped, ConversationID: convID, Tasks: reported})
-	return rows, nil
+func (s *notifyingStore) Add(ctx context.Context, l Ledger, parent string, items []NewTask) ([]Task, error) {
+	rows, err := s.Store.Add(ctx, l, parent, items)
+	return s.report(NoticeAdded, l, rows, err)
 }
-
-// droppedFrom keeps the rows a Drop of handle reports: the rows of its
-// subtree that now read StatusDropped. Both stores' Drop leaves a terminal
-// descendant (completed, failed) untouched, so reporting one as dropped would
-// claim a change that never happened; it is excluded along with everything
-// outside the subtree. The dot is part of the match so dropping "1" never
-// claims "10".
-func droppedFrom(rows []Task, handle string) []Task {
-	var out []Task
-	for _, t := range rows {
-		if t.Status != StatusDropped {
-			continue
-		}
-		if t.Handle == handle || strings.HasPrefix(t.Handle, handle+".") {
-			out = append(out, t)
-		}
-	}
-	return out
+func (s *notifyingStore) Update(ctx context.Context, l Ledger, changes []Change) ([]Task, error) {
+	rows, err := s.Store.Update(ctx, l, changes)
+	return s.report(NoticeUpdated, l, rows, err)
 }
-
-func (s *notifyingStore) Assign(ctx context.Context, convID, handle, assignee string) (Task, error) {
-	t, err := s.Store.Assign(ctx, convID, handle, assignee)
-	if err != nil {
-		return t, err
-	}
-	s.notify(Notice{Kind: NoticeAssigned, ConversationID: convID, Tasks: []Task{t}})
-	return t, nil
+func (s *notifyingStore) Drop(ctx context.Context, l Ledger, ref, reason string) ([]Task, error) {
+	rows, err := s.Store.Drop(ctx, l, ref, reason)
+	return s.report(NoticeDropped, l, rows, err)
 }
-
+func (s *notifyingStore) Assign(ctx context.Context, l Ledger, ref, assignee string) (Task, error) {
+	t, err := s.Store.Assign(ctx, l, ref, assignee)
+	return s.one(NoticeAssigned, l, t, err)
+}
+func (s *notifyingStore) Claim(ctx context.Context, l Ledger, ref, assignee string) (Task, error) {
+	t, err := s.Store.Claim(ctx, l, ref, assignee)
+	return s.one(NoticeAssigned, l, t, err)
+}
+func (s *notifyingStore) Release(ctx context.Context, l Ledger, ref string) (Task, error) {
+	t, err := s.Store.Release(ctx, l, ref)
+	return s.one(NoticeUpdated, l, t, err)
+}
+func (s *notifyingStore) SetName(ctx context.Context, l Ledger, ref, name string) (Task, error) {
+	t, err := s.Store.SetName(ctx, l, ref, name)
+	return s.one(NoticeUpdated, l, t, err)
+}
+func (s *notifyingStore) SetBlockedBy(ctx context.Context, l Ledger, ref string, refs []string) (Task, error) {
+	t, err := s.Store.SetBlockedBy(ctx, l, ref, refs)
+	return s.one(NoticeUpdated, l, t, err)
+}
 func (s *notifyingStore) OrphanAssigned(ctx context.Context, assignee string) ([]Task, error) {
 	rows, err := s.Store.OrphanAssigned(ctx, assignee)
-	if err != nil || len(rows) == 0 {
+	if err != nil {
 		return rows, err
 	}
-	byConv := make(map[string][]Task)
-	for _, t := range rows {
-		byConv[t.ConversationID] = append(byConv[t.ConversationID], t)
-	}
-	for _, convID := range slices.Sorted(maps.Keys(byConv)) {
-		s.notify(Notice{Kind: NoticeOrphaned, ConversationID: convID, Tasks: byConv[convID]})
+	ordered := append([]Task(nil), rows...)
+	SortTasks(ordered)
+	for len(ordered) > 0 {
+		l := ordered[0].Ledger()
+		n := sort.Search(len(ordered), func(i int) bool { return ordered[i].Ledger() != l })
+		kind := NoticeOrphaned
+		if !l.IsChild() {
+			kind = NoticeUpdated
+		}
+		s.notify(Notice{Kind: kind, Ledger: l, Tasks: ordered[:n]})
+		ordered = ordered[n:]
 	}
 	return rows, nil
 }

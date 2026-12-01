@@ -145,7 +145,7 @@ func TestMCPSandboxSyncPassesCallerChildAndOwner(t *testing.T) {
 	c := assert.NewAborting(t)
 	ctx := context.Background()
 	fx := newSandboxSyncFixture(t)
-	face := newMCPFace(discardLogger(), nil, nil, "test")
+	face := newMCPFace(discardLogger(), nil, "test")
 	face.SetController(fx.ctrl)
 
 	owner := mcpConnect(t, face.getServer(mcpChildRequest("u-owner", "c-child", false)))

@@ -306,22 +306,11 @@ func TestMCPSurfaceEndToEnd(t *testing.T) {
 	mcpOK(t, sess, "agent_models", nil)
 	mcpOK(t, sess, "quota_status", nil)
 
-	addText := mcpOK(t, sess, "task_add", map[string]any{
-		"items": []map[string]any{{"content": "Exercise the MCP surface", "active_form": "Exercising the MCP surface"}},
-	})
-	handle := mcpFirstTaskHandle(t, addText)
-	ck.NotEq("", handle, "task_add returned no task handle; output:\n%s", addText)
-	listTasks := mcpOK(t, sess, "task_list", nil)
-	ck.StrContains(listTasks, handle, "task_list missing handle")
-	updText := mcpOK(t, sess, "task_update", map[string]any{
-		"changes": []map[string]any{{"handle": handle, "status": "completed"}},
-	})
-	ck.StrContains(updText, handle, "task_update output missing handle")
-	dropText := mcpOK(t, sess, "task_drop", map[string]any{
-		"handle": handle,
-		"reason": "integration test finished with it",
-	})
-	ck.StrContains(dropText, "dropped", "task_drop output does not show a dropped task; output:\n")
+	for _, verb := range []string{"task_add", "task_list", "task_update", "task_drop"} {
+		res, text := mcpCallTool(t, sess, verb, map[string]any{})
+		ck.True(res.IsError, "%s accepted a user token without a default ledger", verb)
+		ck.StrContains(text, verb+": no default ledger for a caller without a child id; pass ledger")
+	}
 
 	// 6. Budgets: a top-level child's budget is the MCP caller's to change; a
 	// parented child's belongs to the agent that spawned it, and the refusal
@@ -354,21 +343,6 @@ func mcpFirstAgentID(t *testing.T, text string) string {
 		return ""
 	}
 	return fields[0]
-}
-
-// mcpFirstTaskHandle extracts the first task handle from tasks.Render output,
-// whose per-task lines begin with the handle.
-func mcpFirstTaskHandle(t *testing.T, text string) string {
-	t.Helper()
-	for _, line := range strings.Split(text, "\n") {
-		if strings.Contains(line, "☐") || strings.Contains(line, "●") || strings.Contains(line, "✓") {
-			fields := strings.Fields(strings.TrimSpace(line))
-			if len(fields) > 0 {
-				return fields[0]
-			}
-		}
-	}
-	return ""
 }
 
 // TestMCPSurfaceRejectsAMissingToken proves the face's authentication is the

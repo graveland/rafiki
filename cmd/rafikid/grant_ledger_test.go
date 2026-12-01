@@ -23,7 +23,7 @@ func TestRefusedSpawnLeavesTheTaskUnassigned(t *testing.T) {
 	ctx := context.Background()
 
 	_ = c.st.Update("c_parent", func(s *childstore.Session) { s.SessionID = "conv-parent" })
-	if _, err := store.Add(ctx, "conv-parent", "", []tasks.NewTask{{Content: "delegate me"}}); err != nil {
+	if _, err := store.Add(ctx, tasks.ChildLedger("", "c_parent"), "", []tasks.NewTask{{Content: "delegate me"}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -34,7 +34,7 @@ func TestRefusedSpawnLeavesTheTaskUnassigned(t *testing.T) {
 	})
 	ck.Error(err, "the spawn must be refused")
 
-	rows, _ := store.List(ctx, tasks.ListFilter{ConversationID: "conv-parent"})
+	rows, _ := store.List(ctx, tasks.ListFilter{Ledger: ledgerFilter("", "c_parent")})
 	ck.Eq("", rows[0].Assignee, "assignee")
 	ck.Eq(tasks.StatusPending, rows[0].Status, "status")
 }
@@ -48,13 +48,13 @@ func TestParkedExecutorLeavesTasksUntouched(t *testing.T) {
 	store := tasks.NewMemoryStore()
 	ctx := context.Background()
 
-	if _, err := store.Add(ctx, "conv", "", []tasks.NewTask{{Content: "in flight"}}); err != nil {
+	if _, err := store.Add(ctx, tasks.ChildLedger("", "c_abc"), "", []tasks.NewTask{{Content: "in flight"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Assign(ctx, "conv", "1", "c_abc"); err != nil {
+	if _, err := store.Assign(ctx, tasks.ChildLedger("", "c_abc"), "1", "c_abc"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Update(ctx, "conv", []tasks.Change{{Handle: "1", Status: tasks.StatusInProgress}}); err != nil {
+	if _, err := store.Update(ctx, tasks.ChildLedger("", "c_abc"), []tasks.Change{{Handle: "1", Status: tasks.StatusInProgress}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -62,7 +62,7 @@ func TestParkedExecutorLeavesTasksUntouched(t *testing.T) {
 	// controller orphans a task while the owner is alive. The only path that
 	// orphans is handleChildExit's sweep, which runs when the child EXITS —
 	// never on the park decision.
-	rows, err := store.List(ctx, tasks.ListFilter{ConversationID: "conv"})
+	rows, err := store.List(ctx, tasks.ListFilter{Ledger: ledgerFilter("", "c_abc")})
 	c.NoError(err)
 	c.Len(rows, 1, "want 1 row, got %d", len(rows))
 	c.Eq(tasks.StatusInProgress, rows[0].Status, "status")
@@ -91,13 +91,13 @@ func TestLostExecutorOrphansThroughTheOrdinaryExitPath(t *testing.T) {
 		},
 	})
 
-	if _, err := store.Add(ctx, "conv", "", []tasks.NewTask{{Content: "dying work"}}); err != nil {
+	if _, err := store.Add(ctx, tasks.ChildLedger("", "c_abc"), "", []tasks.NewTask{{Content: "dying work"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Assign(ctx, "conv", "1", "c_abc"); err != nil {
+	if _, err := store.Assign(ctx, tasks.ChildLedger("", "c_abc"), "1", "c_abc"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Update(ctx, "conv", []tasks.Change{{Handle: "1", Status: tasks.StatusInProgress}}); err != nil {
+	if _, err := store.Update(ctx, tasks.ChildLedger("", "c_abc"), []tasks.Change{{Handle: "1", Status: tasks.StatusInProgress}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -106,7 +106,7 @@ func TestLostExecutorOrphansThroughTheOrdinaryExitPath(t *testing.T) {
 	// handleChildExit. The task must still read in_progress immediately after,
 	// proving no executor-specific orphan path was introduced.
 	c.HandleExecutorLost(lostID)
-	rows, err := store.List(ctx, tasks.ListFilter{ConversationID: "conv"})
+	rows, err := store.List(ctx, tasks.ListFilter{Ledger: ledgerFilter("", "c_abc")})
 	ck.NoError(err)
 	ck.Eq(tasks.StatusInProgress, rows[0].Status, "lost handler must not orphan directly; status =")
 
@@ -115,7 +115,7 @@ func TestLostExecutorOrphansThroughTheOrdinaryExitPath(t *testing.T) {
 	if swept, err := store.OrphanAssigned(ctx, "c_abc"); err != nil || len(swept) != 1 {
 		t.Fatalf("orphan sweep: rows=%d err=%v", len(swept), err)
 	}
-	rows, _ = store.List(ctx, tasks.ListFilter{ConversationID: "conv"})
+	rows, _ = store.List(ctx, tasks.ListFilter{Ledger: ledgerFilter("", "c_abc")})
 	ck.Eq(tasks.StatusOrphaned, rows[0].Status, "status")
 	ck.Eq("c_abc", rows[0].Assignee, "assignee")
 }
@@ -132,7 +132,7 @@ func TestSpawnRefusesAnUnknownTaskHandle(t *testing.T) {
 	ctx := context.Background()
 
 	_ = c.st.Update("c_parent", func(s *childstore.Session) { s.SessionID = "conv-parent" })
-	if _, err := store.Add(ctx, "conv-parent", "", []tasks.NewTask{{Content: "the only task"}}); err != nil {
+	if _, err := store.Add(ctx, tasks.ChildLedger("", "c_parent"), "", []tasks.NewTask{{Content: "the only task"}}); err != nil {
 		t.Fatal(err)
 	}
 	before := len(c.st.List())
@@ -157,7 +157,7 @@ func TestSpawnWithAKnownTaskHandleAssignsIt(t *testing.T) {
 	ctx := context.Background()
 
 	_ = c.st.Update("c_parent", func(s *childstore.Session) { s.SessionID = "conv-parent" })
-	if _, err := store.Add(ctx, "conv-parent", "", []tasks.NewTask{{Content: "delegate me"}}); err != nil {
+	if _, err := store.Add(ctx, tasks.ChildLedger("", "c_parent"), "", []tasks.NewTask{{Content: "delegate me"}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -167,7 +167,7 @@ func TestSpawnWithAKnownTaskHandleAssignsIt(t *testing.T) {
 	})
 
 	ck.Require().NoError(err, "a known handle must spawn")
-	rows, _ := store.List(ctx, tasks.ListFilter{ConversationID: "conv-parent"})
+	rows, _ := store.List(ctx, tasks.ListFilter{Ledger: ledgerFilter("", "c_parent")})
 	ck.Eq(got.ChildID, rows[0].Assignee, "the task is assigned to the new child")
 }
 
@@ -193,10 +193,10 @@ func TestSpawnAcceptsANestedTaskHandle(t *testing.T) {
 	ctx := context.Background()
 
 	_ = c.st.Update("c_parent", func(s *childstore.Session) { s.SessionID = "conv-parent" })
-	if _, err := store.Add(ctx, "conv-parent", "", []tasks.NewTask{{Content: "parent"}}); err != nil {
+	if _, err := store.Add(ctx, tasks.ChildLedger("", "c_parent"), "", []tasks.NewTask{{Content: "parent"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Add(ctx, "conv-parent", "1", []tasks.NewTask{{Content: "child of 1"}}); err != nil {
+	if _, err := store.Add(ctx, tasks.ChildLedger("", "c_parent"), "1", []tasks.NewTask{{Content: "child of 1"}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -206,7 +206,7 @@ func TestSpawnAcceptsANestedTaskHandle(t *testing.T) {
 	})
 
 	ck.Require().NoError(err, "a nested handle must spawn")
-	rows, _ := store.List(ctx, tasks.ListFilter{ConversationID: "conv-parent"})
+	rows, _ := store.List(ctx, tasks.ListFilter{Ledger: ledgerFilter("", "c_parent")})
 	var assignee string
 	for _, r := range rows {
 		if r.Handle == "1.1" {

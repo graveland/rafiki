@@ -41,10 +41,8 @@ func AssignHandles(all []Task) []Task {
 
 	out := make([]Task, len(all))
 	copy(out, all)
-	paths := make([][]int, len(out))
 	for i := range out {
 		p := path(out[i])
-		paths[i] = p
 		strs := make([]string, len(p))
 		for j, n := range p {
 			strs[j] = strconv.Itoa(n)
@@ -52,60 +50,48 @@ func AssignHandles(all []Task) []Task {
 		out[i].Handle = strings.Join(strs, ".")
 	}
 
-	// Sort by conversation, then by the ordinal path component-wise. A
-	// string sort would order 1, 10, 2 and put task 10 between 1.1 and 2,
-	// which Render then indents as if it were a sibling of neither.
-	idx := make([]int, len(out))
-	for i := range idx {
-		idx[i] = i
-	}
-	sorted := make([]Task, 0, len(out))
-	sort.SliceStable(idx, func(a, b int) bool {
-		ta, tb := out[idx[a]], out[idx[b]]
-		if ta.ConversationID != tb.ConversationID {
-			return ta.ConversationID < tb.ConversationID
+	SortTasks(out)
+	return out
+}
+
+// SortTasks orders ledgers and then numeric handle paths for hierarchical display.
+func SortTasks(rows []Task) {
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		if a.OwnerUserID != b.OwnerUserID {
+			return a.OwnerUserID < b.OwnerUserID
 		}
-		return comparePath(paths[idx[a]], paths[idx[b]]) < 0
+		if a.Scope != b.Scope {
+			return a.Scope < b.Scope
+		}
+		return CompareHandles(a.Handle, b.Handle) < 0
 	})
-	for _, i := range idx {
-		sorted = append(sorted, out[i])
-	}
-	return sorted
 }
 
-// comparePath orders two ordinal paths component-wise. A prefix sorts before
-// its extensions, so a parent always precedes its children.
-func comparePath(a, b []int) int {
-	for i := 0; i < len(a) && i < len(b); i++ {
-		if a[i] != b[i] {
-			if a[i] < b[i] {
-				return -1
-			}
-			return 1
+func CompareHandles(a, b string) int {
+	// Ordinals contain only digits, without leading zeros. Compare the length
+	// before the digits to avoid overflow and maintain numeric order.
+	for {
+		x, ar, ax := strings.Cut(a, ".")
+		y, br, by := strings.Cut(b, ".")
+		if len(x) != len(y) {
+			return len(x) - len(y)
 		}
+		if c := strings.Compare(x, y); c != 0 {
+			return c
+		}
+		if !ax || !by {
+			return len(ar) - len(br)
+		}
+		a, b = ar, br
 	}
-	switch {
-	case len(a) < len(b):
-		return -1
-	case len(a) > len(b):
-		return 1
-	}
-	return 0
 }
 
-// FilterTasks applies a ListFilter to an already-handled list. It is the ONLY
-// filter implementation: both stores call it, which is what keeps the
-// in-memory and Postgres paths from diverging on a predicate nobody tests
-// twice.
-//
-// Order matters and is fixed: handles are assigned over the full set by
-// AssignHandles, then rows are dropped here, then Limit truncates. Filtering
-// before assigning handles renumbers survivors; limiting before sorting
-// returns an arbitrary subset.
+// FilterTasks filters an ordered in-memory result without changing handles.
 func FilterTasks(all []Task, f ListFilter) []Task {
 	out := make([]Task, 0, len(all))
 	for _, t := range all {
-		if f.ConversationID != "" && t.ConversationID != f.ConversationID {
+		if f.Ledger != nil && t.Ledger() != *f.Ledger || f.Ledger == nil && !ScopeContains(f.ScopeUnder, t.Scope) {
 			continue
 		}
 		if f.Assignee != "" && t.Assignee != f.Assignee {
@@ -119,7 +105,7 @@ func FilterTasks(all []Task, f ListFilter) []Task {
 		}
 		skip := false
 		for k, v := range f.Metadata {
-			if t.Metadata[k] != v {
+			if value, ok := t.Metadata[k]; !ok || value != v {
 				skip = true
 				break
 			}

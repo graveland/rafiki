@@ -348,7 +348,7 @@ func TestMCPFaceChildConversationsBindingResolvesTheChildsOwner(t *testing.T) {
 		Labels: map[string]string{childstore.LabelParent: uniq + "root", childstore.LabelRoot: uniq + "root"},
 	})
 
-	face := newMCPFace(discardLogger(), nil, nil, "test")
+	face := newMCPFace(discardLogger(), nil, "test")
 	face.SetController(ctrl)
 	child := httptest.NewRequest(http.MethodPost, mcpFacePath, nil)
 	child = child.WithContext(server.WithIdentity(child.Context(), &server.Identity{

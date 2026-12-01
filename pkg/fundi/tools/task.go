@@ -45,6 +45,26 @@ const (
 
 // --- task_add ---
 
+type taskToolBinding struct {
+	store    tasks.Store
+	ledger   tasks.Ledger
+	hasChild bool
+}
+
+func bindTaskTool(opts ToolOpts) taskToolBinding {
+	return taskToolBinding{store: opts.Tasks, ledger: tasks.ChildLedger(opts.OwnerUserID, opts.ChildID), hasChild: opts.ChildID != ""}
+}
+
+func (t taskToolBinding) check(verb string) error {
+	if !t.hasChild {
+		return fmt.Errorf("%s: no default ledger for a caller without a child id; pass ledger", verb)
+	}
+	if t.store == nil {
+		return fmt.Errorf("%s: task ledger unavailable", verb)
+	}
+	return nil
+}
+
 type TaskAddBlueprint struct{}
 
 func (TaskAddBlueprint) Name() string        { return "task_add" }
@@ -80,15 +100,18 @@ func (TaskAddBlueprint) Execute(context.Context, ToolInput) (ToolResult, error) 
 }
 
 func (TaskAddBlueprint) Materialize(opts ToolOpts) (Tool, error) {
-	return &taskAddTool{store: opts.Tasks}, nil
+	return &taskAddTool{taskToolBinding: bindTaskTool(opts)}, nil
 }
 
 type taskAddTool struct {
 	TaskAddBlueprint
-	store tasks.Store
+	taskToolBinding
 }
 
 func (t *taskAddTool) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
+	if err := t.check(t.Name()); err != nil {
+		return ToolResult{}, err
+	}
 	type addItem struct {
 		Content    string            `json:"content"`
 		ActiveForm string            `json:"active_form"`
@@ -104,21 +127,21 @@ func (t *taskAddTool) Execute(ctx context.Context, input ToolInput) (ToolResult,
 	if err := ctx.Err(); err != nil {
 		return ToolResult{}, err
 	}
-	convID := ConversationIDFromContext(ctx)
 
 	newItems := make([]tasks.NewTask, len(params.Items))
 	for i, it := range params.Items {
 		newItems[i] = tasks.NewTask{
-			Content:    it.Content,
-			ActiveForm: it.ActiveForm,
-			Metadata:   it.Metadata,
+			CreatedByConversation: ConversationIDFromContext(ctx),
+			Content:               it.Content,
+			ActiveForm:            it.ActiveForm,
+			Metadata:              it.Metadata,
 		}
 	}
-	_, err := t.store.Add(ctx, convID, params.Parent, newItems)
+	_, err := t.store.Add(ctx, t.ledger, params.Parent, newItems)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("task_add: %w", err)
 	}
-	all, err := t.store.List(ctx, tasks.ListFilter{ConversationID: convID, IncludeDropped: false})
+	all, err := t.store.List(ctx, tasks.ListFilter{Ledger: &t.ledger, IncludeDropped: false})
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("task_add: list: %w", err)
 	}
@@ -157,15 +180,18 @@ func (TaskUpdateBlueprint) Execute(context.Context, ToolInput) (ToolResult, erro
 }
 
 func (TaskUpdateBlueprint) Materialize(opts ToolOpts) (Tool, error) {
-	return &taskUpdateTool{store: opts.Tasks}, nil
+	return &taskUpdateTool{taskToolBinding: bindTaskTool(opts)}, nil
 }
 
 type taskUpdateTool struct {
 	TaskUpdateBlueprint
-	store tasks.Store
+	taskToolBinding
 }
 
 func (t *taskUpdateTool) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
+	if err := t.check(t.Name()); err != nil {
+		return ToolResult{}, err
+	}
 	type updateChange struct {
 		Handle string `json:"handle"`
 		Status string `json:"status"`
@@ -189,12 +215,11 @@ func (t *taskUpdateTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 		changes[i] = tasks.Change{Handle: ch.Handle, Status: st}
 	}
 
-	convID := ConversationIDFromContext(ctx)
-	_, err := t.store.Update(ctx, convID, changes)
+	_, err := t.store.Update(ctx, t.ledger, changes)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("task_update: %w", err)
 	}
-	all, err := t.store.List(ctx, tasks.ListFilter{ConversationID: convID, IncludeDropped: false})
+	all, err := t.store.List(ctx, tasks.ListFilter{Ledger: &t.ledger, IncludeDropped: false})
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("task_update: list: %w", err)
 	}
@@ -223,15 +248,18 @@ func (TaskDropBlueprint) Execute(context.Context, ToolInput) (ToolResult, error)
 }
 
 func (TaskDropBlueprint) Materialize(opts ToolOpts) (Tool, error) {
-	return &taskDropTool{store: opts.Tasks}, nil
+	return &taskDropTool{taskToolBinding: bindTaskTool(opts)}, nil
 }
 
 type taskDropTool struct {
 	TaskDropBlueprint
-	store tasks.Store
+	taskToolBinding
 }
 
 func (t *taskDropTool) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
+	if err := t.check(t.Name()); err != nil {
+		return ToolResult{}, err
+	}
 	var params struct {
 		Handle string `json:"handle"`
 		Reason string `json:"reason"`
@@ -245,12 +273,11 @@ func (t *taskDropTool) Execute(ctx context.Context, input ToolInput) (ToolResult
 	if params.Reason == "" {
 		return ToolResult{}, tasks.ErrDropReason
 	}
-	convID := ConversationIDFromContext(ctx)
-	_, err := t.store.Drop(ctx, convID, params.Handle, params.Reason)
+	_, err := t.store.Drop(ctx, t.ledger, params.Handle, params.Reason)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("task_drop: %w", err)
 	}
-	all, err := t.store.List(ctx, tasks.ListFilter{ConversationID: convID, IncludeDropped: true})
+	all, err := t.store.List(ctx, tasks.ListFilter{Ledger: &t.ledger, IncludeDropped: true})
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("task_drop: list: %w", err)
 	}
@@ -280,16 +307,18 @@ func (TaskListBlueprint) Execute(context.Context, ToolInput) (ToolResult, error)
 }
 
 func (TaskListBlueprint) Materialize(opts ToolOpts) (Tool, error) {
-	return &taskListTool{store: opts.Tasks, childID: opts.ChildID}, nil
+	return &taskListTool{taskToolBinding: bindTaskTool(opts)}, nil
 }
 
 type taskListTool struct {
 	TaskListBlueprint
-	store   tasks.Store
-	childID string
+	taskToolBinding
 }
 
 func (t *taskListTool) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
+	if err := t.check(t.Name()); err != nil {
+		return ToolResult{}, err
+	}
 	var params struct {
 		Status         string            `json:"status,omitempty"`
 		Assignee       string            `json:"assignee,omitempty"`
@@ -302,9 +331,8 @@ func (t *taskListTool) Execute(ctx context.Context, input ToolInput) (ToolResult
 	if err := ctx.Err(); err != nil {
 		return ToolResult{}, err
 	}
-	convID := ConversationIDFromContext(ctx)
 	all, err := t.store.List(ctx, tasks.ListFilter{
-		ConversationID: convID,
+		Ledger:         &t.ledger,
 		Status:         tasks.Status(params.Status),
 		Assignee:       params.Assignee,
 		Metadata:       params.Metadata,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,12 +21,12 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-func TestPostgresStoreConformance(t *testing.T) {
+func TestTaskPostgresStoreConformance(t *testing.T) {
 	pool := testPool(t)
 
-	tasktest.RunConformance(t, func(t *testing.T) (tasks.Store, string) {
+	tasktest.RunConformance(t, func(t *testing.T) (tasks.Store, tasks.Ledger) {
 		// Create a fresh conversation row per subtest.
-		convID := newTestConversation(t, pool)
+		convID := newTestLedger(t, pool)
 		return tasksdb.NewPostgresStore(pool), convID
 	})
 }
@@ -43,39 +44,40 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-// newTestConversation inserts a fresh conversation row and registers cleanup
+// newTestLedger inserts a fresh conversation row and registers cleanup
 // for it and any tasks that get attached to it.
-func newTestConversation(t *testing.T, pool *pgxpool.Pool) string {
+func newTestLedger(t *testing.T, pool *pgxpool.Pool) tasks.Ledger {
 	t.Helper()
-	var convID string
-	err := pool.QueryRow(context.Background(),
-		`INSERT INTO conversations.conversation
-			(origin_entrypoint, driven_by)
-		 VALUES ('test', 'postgres_store_conformance')
-		 RETURNING id`,
-	).Scan(&convID)
-	assert.NewAborting(t).NoError(err, "create conversation")
+	l := tasks.ChildLedger("", "c_"+uuid.NewString())
 	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(),
-			`DELETE FROM conversations.tasks WHERE conversation_id = $1`, convID)
-		_, _ = pool.Exec(context.Background(),
-			`DELETE FROM conversations.conversation WHERE id = $1`, convID)
+		// Delete deepest rows first to respect the parent RESTRICT FK.
+		for {
+			tag, err := pool.Exec(context.Background(), `DELETE FROM conversations.tasks t WHERE t.owner_user_id IS NULL
+    AND (t.scope <@ $1::text::ltree OR t.scope = $2::text::ltree) AND NOT EXISTS (SELECT 1 FROM conversations.tasks c WHERE c.parent_id=t.id)`, l.Scope, strings.TrimPrefix(l.Scope, "child."))
+			if err != nil {
+				t.Error(err)
+				break
+			}
+			if tag.RowsAffected() == 0 {
+				break
+			}
+		}
 	})
-	return convID
+	return l
 }
 
 // The fleet-wide listing path passes no conversation id: a human asking "what is
 // every agent doing" has no single conversation to scope to. Before this was
 // fixed, loadAll sent "" to a UUID column and every call to the verb failed
 // with SQLSTATE 22P02.
-func TestPostgresListWithoutConversationScope(t *testing.T) {
+func TestTaskPostgresListWithoutScope(t *testing.T) {
 	c := assert.NewAborting(t)
 	pool := testPool(t)
 	st := tasksdb.NewPostgresStore(pool)
 	ctx := context.Background()
 
-	convA := newTestConversation(t, pool)
-	convB := newTestConversation(t, pool)
+	convA := newTestLedger(t, pool)
+	convB := newTestLedger(t, pool)
 	if _, err := st.Add(ctx, convA, "", []tasks.NewTask{{Content: "a", ActiveForm: "a-ing"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -87,10 +89,10 @@ func TestPostgresListWithoutConversationScope(t *testing.T) {
 	c.NoError(err, "unscoped List failed")
 	var sawA, sawB bool
 	for _, r := range rows {
-		if r.ConversationID == convA {
+		if r.Ledger() == convA {
 			sawA = true
 		}
-		if r.ConversationID == convB {
+		if r.Ledger() == convB {
 			sawB = true
 		}
 	}
@@ -117,12 +119,12 @@ func TestPostgresListWithoutConversationScope(t *testing.T) {
 //	fixed:   the SELECT ... FOR UPDATE now sees assignee='c_live' -> tasks.ErrAssigned
 //	unfixed: the UPDATE re-checks only id and status, both still matching,
 //	         and drops a task a live agent is holding.
-func TestDropRefusesAgainstAConcurrentAssign(t *testing.T) {
+func TestTaskDropRefusesAgainstAConcurrentAssign(t *testing.T) {
 	c := assert.NewCollecting(t)
 	pool := testPool(t)
 	st := tasksdb.NewPostgresStore(pool)
 	ctx := context.Background()
-	conv := newTestConversation(t, pool)
+	conv := newTestLedger(t, pool)
 
 	if _, err := st.Add(ctx, conv, "", []tasks.NewTask{{Content: "parent"}}); err != nil {
 		t.Fatal(err)
@@ -130,7 +132,7 @@ func TestDropRefusesAgainstAConcurrentAssign(t *testing.T) {
 	if _, err := st.Add(ctx, conv, "1", []tasks.NewTask{{Content: "child"}}); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := st.List(ctx, tasks.ListFilter{ConversationID: conv})
+	rows, err := st.List(ctx, tasks.ListFilter{Ledger: &conv})
 	c.Require().NoError(err)
 	var childID string
 	for _, r := range rows {
@@ -173,7 +175,7 @@ func TestDropRefusesAgainstAConcurrentAssign(t *testing.T) {
 
 	c.Require().ErrorIs(<-dropErr, tasks.ErrAssigned, "Drop returned")
 
-	after, err := st.List(ctx, tasks.ListFilter{ConversationID: conv, IncludeDropped: true})
+	after, err := st.List(ctx, tasks.ListFilter{Ledger: &conv, IncludeDropped: true})
 	c.Require().NoError(err)
 	for _, r := range after {
 		c.NotEq(tasks.StatusDropped, r.Status, "task %q was dropped despite the refusal; Drop is not atomic", r.Content)
@@ -185,12 +187,12 @@ func TestDropRefusesAgainstAConcurrentAssign(t *testing.T) {
 // against one conversation and fails on SQLSTATE 40P01 specifically — an
 // tasks.ErrAssigned or tasks.ErrNotFound from a losing racer is a correct outcome and
 // must not be mistaken for one.
-func TestConcurrentAddAssignDropDoNotDeadlock(t *testing.T) {
+func TestTaskConcurrentAddAssignDropDoNotDeadlock(t *testing.T) {
 	c := assert.NewAborting(t)
 	pool := testPool(t)
 	st := tasksdb.NewPostgresStore(pool)
 	ctx := context.Background()
-	conv := newTestConversation(t, pool)
+	conv := newTestLedger(t, pool)
 
 	if _, err := st.Add(ctx, conv, "", []tasks.NewTask{
 		{Content: "a"}, {Content: "b"}, {Content: "c"},
@@ -250,12 +252,12 @@ func handlesOf(rows []tasks.Task) []string {
 // not both get handle "1". The row lock in Add cannot protect an empty
 // partition, so this is enforced by an advisory lock plus a unique
 // constraint that treats NULL parent_id as equal.
-func TestPostgresConcurrentFirstAddDoesNotDuplicateOrdinal(t *testing.T) {
+func TestTaskPostgresConcurrentFirstAddDoesNotDuplicateOrdinal(t *testing.T) {
 	c := assert.NewAborting(t)
 	pool := testPool(t)
 	st := tasksdb.NewPostgresStore(pool)
 	ctx := context.Background()
-	conv := newTestConversation(t, pool)
+	conv := newTestLedger(t, pool)
 
 	const n = 8
 	var wg sync.WaitGroup
@@ -278,7 +280,7 @@ func TestPostgresConcurrentFirstAddDoesNotDuplicateOrdinal(t *testing.T) {
 		c.NoError(err, "add %d failed", i)
 	}
 
-	rows, err := st.List(ctx, tasks.ListFilter{ConversationID: conv})
+	rows, err := st.List(ctx, tasks.ListFilter{Ledger: &conv})
 	c.NoError(err)
 	c.Len(rows, n, "got %d tasks, want", len(rows))
 	seen := map[string]bool{}
@@ -293,14 +295,14 @@ func TestPostgresConcurrentFirstAddDoesNotDuplicateOrdinal(t *testing.T) {
 // suite sweeps one conversation at a time; this pins the RETURNING rows'
 // grouping across two, and that the sweep's status predicate is what selects
 // them rather than the assignee alone.
-func TestOrphanAssignedReturnsChangedRowsAcrossConversations(t *testing.T) {
+func TestTaskOrphanAssignedReturnsChangedRowsAcrossLedgers(t *testing.T) {
 	c := assert.NewAborting(t)
 	pool := testPool(t)
 	st := tasksdb.NewPostgresStore(pool)
 	ctx := context.Background()
 
-	convA := newTestConversation(t, pool)
-	convB := newTestConversation(t, pool)
+	convA := newTestLedger(t, pool)
+	convB := newTestLedger(t, pool)
 	// The sweep is global and the test database is shared between runs, so a
 	// literal assignee would also match rows an earlier run left behind.
 	dead := "c_dead-" + uuid.NewString()
@@ -311,7 +313,10 @@ func TestOrphanAssignedReturnsChangedRowsAcrossConversations(t *testing.T) {
 	if _, err := st.Add(ctx, convB, "", []tasks.NewTask{{Content: "b1"}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, target := range []struct{ conv, handle string }{{convA, "1"}, {convA, "2"}, {convB, "1"}} {
+	for _, target := range []struct {
+		conv   tasks.Ledger
+		handle string
+	}{{convA, "1"}, {convA, "2"}, {convB, "1"}} {
 		if _, err := st.Assign(ctx, target.conv, target.handle, dead); err != nil {
 			t.Fatal(err)
 		}
@@ -325,9 +330,9 @@ func TestOrphanAssignedReturnsChangedRowsAcrossConversations(t *testing.T) {
 	c.Require().NoError(err)
 	c.Require().Len(rows, 2, "swept rows")
 
-	byConv := map[string][]tasks.Task{}
+	byConv := map[tasks.Ledger][]tasks.Task{}
 	for _, r := range rows {
-		byConv[r.ConversationID] = append(byConv[r.ConversationID], r)
+		byConv[r.Ledger()] = append(byConv[r.Ledger()], r)
 		c.Eq(tasks.StatusOrphaned, r.Status, "row %q", r.Handle)
 		c.Eq(dead, r.Assignee, "row %q must retain its assignee", r.Handle)
 		c.NotEq("", r.Handle, "returned rows carry the handle List computes")
@@ -336,4 +341,34 @@ func TestOrphanAssignedReturnsChangedRowsAcrossConversations(t *testing.T) {
 	c.Len(byConv[convB], 1, "conversation B contributed its one unfinished row")
 	c.Eq("1", byConv[convA][0].Handle)
 	c.Eq("1", byConv[convB][0].Handle)
+}
+
+// Opposite graph edits must serialize even when the target rows differ.
+func TestTaskConcurrentBlockerEditsCannotCommitACycle(t *testing.T) {
+	a := assert.NewAborting(t)
+	pool := testPool(t)
+	st := tasksdb.NewPostgresStore(pool)
+	l := newTestLedger(t, pool)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, err := st.Add(ctx, l, "", []tasks.NewTask{{Name: "first"}, {Name: "second"}})
+	a.NoError(err)
+	for range 8 {
+		start := make(chan struct{})
+		result := make(chan error, 2)
+		for _, edge := range [][2]string{{"first", "second"}, {"second", "first"}} {
+			go func() { <-start; _, err := st.SetBlockedBy(ctx, l, edge[0], []string{edge[1]}); result <- err }()
+		}
+		close(start)
+		one, two := <-result, <-result
+		if one != nil {
+			one, two = two, one
+		}
+		a.NoError(one, "one edge must commit")
+		a.ErrorIs(two, tasks.ErrCycle, "the opposite edge must not commit")
+		for _, ref := range []string{"first", "second"} {
+			_, err := st.SetBlockedBy(ctx, l, ref, nil)
+			a.NoError(err)
+		}
+	}
 }

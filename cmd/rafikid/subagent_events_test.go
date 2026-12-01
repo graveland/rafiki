@@ -166,12 +166,12 @@ func TestSettleWithResidueNudgesTheAgentItself(t *testing.T) {
 	ctx := context.Background()
 
 	_ = c.st.Update("c_w1", func(s *childstore.Session) { s.SessionID = "conv-w1" })
-	if _, err := store.Add(ctx, "conv-w1", "", []tasks.NewTask{
+	if _, err := store.Add(ctx, tasks.ChildLedger("", "c_w1"), "", []tasks.NewTask{
 		{Content: "done thing"}, {Content: "half-done thing"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := store.Update(ctx, "conv-w1", []tasks.Change{{Handle: "1", Status: tasks.StatusCompleted}})
+	_, err := store.Update(ctx, tasks.ChildLedger("", "c_w1"), []tasks.Change{{Handle: "1", Status: tasks.StatusCompleted}})
 	ck.Require().NoError(err)
 
 	c.handleStatusChange("c_w1", protocol.StatusIdle, protocol.StatusStreaming)
@@ -219,7 +219,7 @@ func TestResidueNeverWakesTheSpawner(t *testing.T) {
 					s.NotifyPolicy = protocol.NotifyResult
 				}
 			}))
-			_, err := store.Add(ctx, "conv-w1", "", []tasks.NewTask{{Content: "never finished"}})
+			_, err := store.Add(ctx, tasks.ChildLedger("", "c_w1"), "", []tasks.NewTask{{Content: "never finished"}})
 			ck.Require().NoError(err)
 
 			settle := func() {
@@ -230,7 +230,7 @@ func TestResidueNeverWakesTheSpawner(t *testing.T) {
 
 			settle() // nudge to the child
 			settle() // second settle: the old ladder escalated from here
-			_, err = store.Add(ctx, "conv-w1", "", []tasks.NewTask{{Content: "and another"}})
+			_, err = store.Add(ctx, tasks.ChildLedger("", "c_w1"), "", []tasks.NewTask{{Content: "and another"}})
 			ck.Require().NoError(err)
 			settle() // changed residue set: still nobody above the child is told
 
@@ -269,10 +269,10 @@ func TestCleanSettleIsNotNudged(t *testing.T) {
 	ctx := context.Background()
 
 	_ = c.st.Update("c_w1", func(s *childstore.Session) { s.SessionID = "conv-w1" })
-	if _, err := store.Add(ctx, "conv-w1", "", []tasks.NewTask{{Content: "done"}}); err != nil {
+	if _, err := store.Add(ctx, tasks.ChildLedger("", "c_w1"), "", []tasks.NewTask{{Content: "done"}}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := store.Update(ctx, "conv-w1", []tasks.Change{{Handle: "1", Status: tasks.StatusCompleted}})
+	_, err := store.Update(ctx, tasks.ChildLedger("", "c_w1"), []tasks.Change{{Handle: "1", Status: tasks.StatusCompleted}})
 	ck.NoError(err)
 
 	c.handleStatusChange("c_w1", protocol.StatusIdle, protocol.StatusStreaming)

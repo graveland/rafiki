@@ -29,17 +29,17 @@ func TestOverBudgetBlocksTasksRatherThanOrphaningThem(t *testing.T) {
 		s.SessionID = "conv-coord"
 	})
 	_ = c.st.Update("c_w1", func(s *childstore.Session) { s.SessionID = "conv-w1" })
-	if _, err := store.Add(ctx, "conv-w1", "", []tasks.NewTask{{Content: "in flight"}}); err != nil {
+	if _, err := store.Add(ctx, tasks.ChildLedger("", "c_w1"), "", []tasks.NewTask{{Content: "in flight"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Update(ctx, "conv-w1", []tasks.Change{
+	if _, err := store.Update(ctx, tasks.ChildLedger("", "c_w1"), []tasks.Change{
 		{Handle: "1", Status: tasks.StatusInProgress}}); err != nil {
 		t.Fatal(err)
 	}
 
 	c.sweepBudgets(ctx)
 
-	rows, err := store.List(ctx, tasks.ListFilter{ConversationID: "conv-w1"})
+	rows, err := store.List(ctx, tasks.ListFilter{Ledger: ledgerFilter("", "c_w1")})
 	ck.NoError(err)
 	ck.Eq(tasks.StatusBlocked, rows[0].Status, "want blocked, got")
 	ck.NotEq(tasks.StatusOrphaned, rows[0].Status, "orphaned means the owner is gone; this agent is alive")

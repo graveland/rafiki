@@ -1443,9 +1443,8 @@ pub struct SetRoutingResponse {
     #[prost(string, tag = "2")]
     pub routing: ::prost::alloc::string::String,
 }
-/// TaskRow is one row of the task ledger. Handle is the dotted ordinal path
-/// ("2.1"), computed on read and never persisted -- an agent addresses tasks by
-/// handle so it never has to carry a UUID across turns.
+/// TaskRow is one row of a ledger. Handle is its stored dotted ordinal path
+/// ("2.1"), relative to the ledger.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TaskRow {
     #[prost(string, tag = "1")]
@@ -1460,16 +1459,15 @@ pub struct TaskRow {
     pub assignee: ::prost::alloc::string::String,
     #[prost(string, tag = "6")]
     pub drop_reason: ::prost::alloc::string::String,
-    /// conversation_id is the ledger row's owning conversation --
-    /// tasks.Task's untagged `ConversationID` key carries it and `rafiki
-    /// tasks`' CHILD column renders it. It is a conversation id, NOT a child
-    /// id: the child working the row rides assignee.
+    /// The conversation that created the task, if known. This is provenance,
+    /// not ledger identity. The child working the task is the assignee.
     #[prost(string, tag = "7")]
     pub conversation_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListTasksRequest {
-    /// Empty means every conversation, matching tasks.ListFilter.
+    /// Selects the ledger of the child associated with this conversation.
+    /// Operators may omit both selectors to list across ledgers.
     #[prost(string, tag = "1")]
     pub conversation_id: ::prost::alloc::string::String,
     /// include_dropped surfaces rows an agent decided not to do. Dropped rows are
@@ -1489,9 +1487,8 @@ pub struct ListTasksRequest {
     #[prost(bool, tag = "6")]
     pub all: bool,
     /// owner_child_id selects the ledger OWNED by this child (child_id, field 3,
-    /// filters by ASSIGNEE instead). The daemon resolves the child's ledger
-    /// conversation; an unknown child or one with no ledger yet answers an empty
-    /// list. Mutually exclusive with conversation_id.
+    /// filters by assignee instead). A ledger does not require a conversation.
+    /// Mutually exclusive with conversation_id.
     #[prost(string, tag = "7")]
     pub owner_child_id: ::prost::alloc::string::String,
 }

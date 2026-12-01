@@ -129,10 +129,12 @@ func (c *Controller) applyBudgetBreach(ctx context.Context, root childstore.Snap
 
 // blockTasksFor moves one agent's non-terminal rows to blocked.
 func (c *Controller) blockTasksFor(ctx context.Context, snap childstore.Snapshot) {
-	if c.tasks == nil || snap.SessionID == "" {
+	if c.tasks == nil {
 		return
 	}
-	rows, err := c.tasks.List(ctx, tasks.ListFilter{ConversationID: snap.SessionID})
+	owner, _ := c.OwnerUserIDForChild(snap.ChildID)
+	ledger := tasks.ChildLedger(owner, snap.ChildID)
+	rows, err := c.tasks.List(ctx, tasks.ListFilter{Ledger: &ledger})
 	if err != nil {
 		slog.Warn("budget sweep: task list failed", "childId", snap.ChildID, "error", err)
 		return
@@ -147,7 +149,7 @@ func (c *Controller) blockTasksFor(ctx context.Context, snap childstore.Snapshot
 	if len(changes) == 0 {
 		return
 	}
-	if _, err := c.tasks.Update(ctx, snap.SessionID, changes); err != nil {
+	if _, err := c.tasks.Update(ctx, ledger, changes); err != nil {
 		slog.Warn("budget sweep: could not block tasks", "childId", snap.ChildID, "error", err)
 	}
 }

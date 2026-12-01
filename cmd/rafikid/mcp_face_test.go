@@ -65,7 +65,7 @@ func discardLogger() *slog.Logger {
 // task_* tools scope by, so tests can observe execution through it.
 func mcpFaceFixture(t *testing.T) (*mcpFace, tasks.Store) {
 	t.Helper()
-	face := newMCPFace(discardLogger(), nil, nil, "test")
+	face := newMCPFace(discardLogger(), nil, "test")
 	store := tasks.NewMemoryStore()
 	ctrl := &Controller{st: childstore.New(), cm: newChildManager(), tasks: store}
 	face.SetController(ctrl)
@@ -208,28 +208,24 @@ func TestMCPFaceIsReachedThroughUserTokenAuth(t *testing.T) {
 		return tokenAuth.Middleware(traceMiddleware(next))
 	})
 
-	// No credential: the middleware refuses before the face builds a server,
-	// so nothing — least of all a tool — executes. The task ledger is the
-	// flag: task_add is the call this request attempts.
+	// No credential: the middleware refuses before the face builds a server.
 	code, _, _ := mcpPost(t, mux, "", "", mcpTaskAddBody)
 	c.Eq(http.StatusUnauthorized, code, "unauthenticated tools/call: got")
-	c.Eq(0, mcpLedgerCount(t, ledger, "u-alice"), "unauthenticated request executed a tool")
+	c.Eq(0, mcpLedgerCount(t, ledger), "unauthenticated request executed a tool")
 
-	// Positive control: the identical call authenticated executes and lands
-	// in the caller's ledger — proving the flag above was settable and the
-	// 401 happened before execution rather than the tool being broken.
+	// The authenticated call reaches the tool, which refuses without a child id.
 	sid := mcpHandshake(t, mux, "tok-alice")
 	code, _, msgs := mcpPost(t, mux, sid, "tok-alice", mcpTaskAddBody)
 	c.Eq(http.StatusOK, code, "authenticated tools/call: got")
-	if text, isErr := mcpResultText(t, msgs, 3); isErr {
-		t.Fatalf("task_add failed: %s", text)
-	}
-	c.Eq(1, mcpLedgerCount(t, ledger, "u-alice"), "authenticated task_add did not reach the ledger")
+	text, isErr := mcpResultText(t, msgs, 3)
+	c.True(isErr, "user token has no default task ledger")
+	c.StrContains(text, "no default ledger for a caller without a child id")
+	c.Eq(0, mcpLedgerCount(t, ledger), "user token wrote a task")
 
 	// A user token that ALSO carries X-Rafiki-Session stays ProvenanceUser —
 	// provenance is a property of the credential, not the header — so a
 	// hand-configured client sending the child-attribution header keeps the
-	// full surface.
+	// full surface, but it does not acquire a default ledger.
 	withSession := func(r *http.Request) { r.Header.Set("X-Rafiki-Session", "c_child2") }
 	code, hdr, _ := mcpPost(t, mux, "", "tok-alice", mcpInitializeBody, withSession)
 	c.Eq(http.StatusOK, code, "user-token initialize with session header: got")
@@ -238,15 +234,16 @@ func TestMCPFaceIsReachedThroughUserTokenAuth(t *testing.T) {
 	mcpPost(t, mux, sid2, "tok-alice", mcpInitializedBody, withSession)
 	code, _, msgs = mcpPost(t, mux, sid2, "tok-alice", mcpTaskAddBody, withSession)
 	c.Eq(http.StatusOK, code, "user token with session header: got")
-	text, isErr := mcpResultText(t, msgs, 3)
-	c.False(isErr, "user token with session header lost the surface: %s", text)
-	c.Eq(2, mcpLedgerCount(t, ledger, "u-alice"), "user token with session header did not execute")
+	text, isErr = mcpResultText(t, msgs, 3)
+	c.True(isErr, "session header must not grant a default ledger")
+	c.StrContains(text, "no default ledger for a caller without a child id")
+	c.Eq(0, mcpLedgerCount(t, ledger), "user token with session header wrote a task")
 }
 
-// mcpLedgerCount counts the rows one synthetic ledger key holds.
-func mcpLedgerCount(t *testing.T, store tasks.Store, userID string) int {
+// mcpLedgerCount counts all rows in the fixture store.
+func mcpLedgerCount(t *testing.T, store tasks.Store) int {
 	t.Helper()
-	rows, err := store.List(context.Background(), tasks.ListFilter{ConversationID: "user:" + userID})
+	rows, err := store.List(context.Background(), tasks.ListFilter{})
 	assert.NewAborting(t).NoError(err)
 	return len(rows)
 }
@@ -274,15 +271,14 @@ func TestUnentitledReturns403(t *testing.T) {
 func TestMCPFaceServerIsBuiltPerRequest(t *testing.T) {
 	c := assert.NewAborting(t)
 	face, _ := mcpFaceFixture(t)
-	s1 := face.getServer(mcpRequestFor("u-alice"))
-	s2 := face.getServer(mcpRequestFor("u-bob"))
-	c.False(s1 == nil || s2 == nil, "getServer returned nil for an authenticated user")
+	registerMCPChild(t, face.controller(), "u-alice", "c-alice")
+	registerMCPChild(t, face.controller(), "u-bob", "c-bob")
+	s1 := face.getServer(mcpChildRequestFor("u-alice", "c-alice"))
+	s2 := face.getServer(mcpChildRequestFor("u-bob", "c-bob"))
+	c.False(s1 == nil || s2 == nil, "getServer returned nil for an authenticated child")
 	c.NotEq(s2, s1, "two identities got the same *mcp.Server; the per-request binding is gone")
 
-	// The binding, made observable: the ledger each server resolves scopes by
-	// the identity it was built for. (agent_list cannot show this — List is
-	// deliberately unscoped on this surface, the plan's accepted constraint —
-	// so the task ledger closure is the witness.)
+	// A child can read the tasks its own server wrote, not another child's.
 	cs1 := mcpConnect(t, s1)
 	cs2 := mcpConnect(t, s2)
 	ctx := context.Background()
@@ -316,7 +312,7 @@ func mcpCallText(t *testing.T, res *mcp.CallToolResult) string {
 
 func TestNoControllerReturns503(t *testing.T) {
 	c := assert.NewAborting(t)
-	face := newMCPFace(discardLogger(), nil, nil, "test")
+	face := newMCPFace(discardLogger(), nil, "test")
 	c.Nil(face.getServer(mcpRequestFor("u-alice")), "getServer built a server before SetController; the nil must reach Routes so it can answer 503")
 	// The status, not the nil server, is the answer an MCP client reads.
 	mux := http.NewServeMux()
@@ -681,14 +677,14 @@ func TestMCPFaceRejectsASessionIDPresentedByAnotherCaller(t *testing.T) {
 	// bob's token + alice's session id: refused before any tool runs.
 	code, _, _ := mcpPost(t, mux, sid, "tok-bob", mcpTaskAddBody)
 	c.Eq(http.StatusForbidden, code, "bob on alice's session: got")
-	c.Eq(0, mcpLedgerCount(t, ledger, "u-bob"), "bob's session ride-along executed a tool")
-	c.Eq(0, mcpLedgerCount(t, ledger, "u-alice"), "bob reached alice's ledger through her session")
+	c.Eq(0, mcpLedgerCount(t, ledger), "bob's session ride-along executed a tool")
 
 	// Positive control: alice on her own session still executes.
 	code, _, msgs := mcpPost(t, mux, sid, "tok-alice", mcpTaskAddBody)
 	c.Eq(http.StatusOK, code, "alice on her own session: got")
 	text, isErr := mcpResultText(t, msgs, 3)
-	c.False(isErr, "task_add failed for the session's owner: %s", text)
+	c.True(isErr, "the user has no default ledger")
+	c.StrContains(text, "no default ledger for a caller without a child id")
 
 	// A session id the face never bound (or has since closed) is answered 404,
 	// the status that makes a client start a new session — and never
@@ -918,7 +914,7 @@ func TestChildTokenGetsTheUserToolSet(t *testing.T) {
 	face.controller().recall = &recallRuntime{st: &fakeRecallStore{}}
 	opts := tools.ToolOpts{
 		Agents:        newControllerSpawner(face.controller(), "c-child"),
-		Tasks:         face.taskStoreFor(face.controller()),
+		Tasks:         face.controller().tasks,
 		Quota:         mcpStubQuota{},
 		Conversations: newMCPConversationReader(face.controller(), users.Identity{UserID: "u-owner"}),
 	}
@@ -1009,14 +1005,14 @@ func TestSiblingCannotUseSiblingSession(t *testing.T) {
 	// runs, even though the UserIDs match exactly.
 	code, _, _ := mcpPost(t, mux, sid, "child-secret-b", mcpTaskAddBody)
 	c.Eq(http.StatusForbidden, code, "sibling on sibling's session: got")
-	c.Eq(0, len(ledgerRows(t, ledger, "child:c-a")), "sibling ride-along executed a tool")
+	c.Eq(0, len(ledgerRows(t, ledger, tasks.ChildLedger("u-owner", "c-a"))), "sibling ride-along executed a tool")
 
 	// Positive control: child A on its own session still executes.
 	code, _, msgs := mcpPost(t, mux, sid, "child-secret-a", mcpTaskAddBody)
 	c.Eq(http.StatusOK, code, "child A on its own session: got")
 	text, isErr := mcpResultText(t, msgs, 3)
 	c.False(isErr, "task_add failed for the session's own child: %s", text)
-	c.Eq(1, len(ledgerRows(t, ledger, "child:c-a")), "child A's task_add did not reach its own ledger")
+	c.Eq(1, len(ledgerRows(t, ledger, tasks.ChildLedger("u-owner", "c-a"))), "child A's task_add did not reach its own ledger")
 }
 
 // TestMCPEntitlementIsOneSpelling pins mcpEntitled against every identity
@@ -1098,7 +1094,7 @@ func TestMCPFaceOffersTagToolsToChildren(t *testing.T) {
 func TestMCPFaceTagIgnoresSpoofedCaller(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f := newForkFixture(t)
-	face := newMCPFace(discardLogger(), nil, nil, "test")
+	face := newMCPFace(discardLogger(), nil, "test")
 	face.SetController(f.ctrl)
 
 	child := uniqueForkName("tagger")
@@ -1204,7 +1200,7 @@ func TestMCPFaceConversationListServesTheChildsOwnerCorpus(t *testing.T) {
 		Labels: map[string]string{childstore.LabelParent: uniq + "root", childstore.LabelRoot: uniq + "root"},
 	})
 
-	face := newMCPFace(discardLogger(), nil, nil, "test")
+	face := newMCPFace(discardLogger(), nil, "test")
 	face.SetController(ctrl)
 	// The identity deliberately carries the OTHER owner's user id: the reader
 	// must resolve the owner from the CHILD's stored lineage, never from the

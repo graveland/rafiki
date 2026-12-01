@@ -15,6 +15,8 @@ package tasks
 import (
 	"context"
 	"errors"
+	"regexp"
+	"strings"
 )
 
 // Status is a task's lifecycle state.
@@ -73,12 +75,45 @@ func (s Status) UserSettable() bool {
 	return false
 }
 
+// Ledger identifies a task tree. An empty owner identifies the unowned ledger.
+type Ledger struct {
+	OwnerUserID string
+	Scope       string
+}
+
+func ChildLedger(ownerUserID, childID string) Ledger {
+	return Ledger{OwnerUserID: ownerUserID, Scope: "child." + childID}
+}
+
+func (l Ledger) IsChild() bool { return l.Scope == "child" || strings.HasPrefix(l.Scope, "child.") }
+
+// ScopeContains reports whether scope is under root, including root itself.
+func ScopeContains(root, scope string) bool {
+	return root == "" || root == scope || strings.HasPrefix(scope, root+".")
+}
+
+type LedgerSummary struct {
+	Ledger Ledger
+	Counts map[Status]int
+}
+
+var taskName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+
+// ValidName requires a lowercase ASCII letter so a name cannot be a handle.
+func ValidName(name string) bool {
+	return taskName.MatchString(name) && strings.ContainsAny(name, "abcdefghijklmnopqrstuvwxyz")
+}
+
 // Task is one row of the ledger.
 type Task struct {
 	ID             string
-	ConversationID string
+	ConversationID string // Optional creation provenance.
+	OwnerUserID    string
+	Scope          string
+	Name           string
+	BlockedBy      []string
 	ParentID       string // "" for a top-level task
-	// Ordinal is monotonic per (ConversationID, ParentID) and is NEVER
+	// Ordinal is monotonic per (ledger, ParentID) and is NEVER
 	// derived from a count of live siblings. A handle freed by a dropped
 	// task and then reused would make a coordinator's stale reference
 	// silently address a different task.
@@ -95,17 +130,20 @@ type Task struct {
 	// authority — the same rule executor annotations follow. A label that
 	// gates access cannot be asserted by the thing it gates.
 	Metadata map[string]string
-	// Handle is the dotted ordinal path ("2.1"). Computed on read, never
-	// persisted. Tools address rows by handle so the model never carries a
+	// Handle is the dotted ordinal path ("2.1"). Stable for the lifetime of the row. Tools address rows by handle so the model never carries a
 	// UUID across turns.
 	Handle string
 }
 
+func (t Task) Ledger() Ledger { return Ledger{OwnerUserID: t.OwnerUserID, Scope: t.Scope} }
+
 // NewTask is an item being added to the ledger.
 type NewTask struct {
-	Content    string
-	ActiveForm string
-	Metadata   map[string]string
+	Name                  string
+	CreatedByConversation string
+	Content               string
+	ActiveForm            string
+	Metadata              map[string]string
 }
 
 // Change is a single status transition, addressed by handle.
@@ -114,15 +152,10 @@ type Change struct {
 	Status Status
 }
 
-// ListFilter selects rows. A zero filter matches every task in every
-// conversation except dropped rows, which stay hidden unless IncludeDropped
-// is set.
-//
-// ConversationID == "" deliberately means "every conversation": that is the
-// task-list case, where a human asks "what is every agent doing" and
-// there is no single conversation to scope to.
+// ListFilter selects rows. A nil Ledger lists all ledgers, optionally under ScopeUnder.
 type ListFilter struct {
-	ConversationID string
+	Ledger         *Ledger
+	ScopeUnder     string
 	Assignee       string
 	Status         Status
 	Metadata       map[string]string
@@ -138,27 +171,34 @@ type ListFilter struct {
 // and a subagent to write to the same tree.
 type Store interface {
 	// Add appends items under parentHandle ("" for top level).
-	Add(ctx context.Context, convID, parentHandle string, items []NewTask) ([]Task, error)
-	// Update applies changes, touching only the handles named.
-	Update(ctx context.Context, convID string, changes []Change) ([]Task, error)
+	Add(ctx context.Context, l Ledger, parentRef string, items []NewTask) ([]Task, error)
+	// Update applies changes atomically and returns the named rows.
+	Update(ctx context.Context, l Ledger, changes []Change) ([]Task, error)
 	// Drop abandons handle and its subtree. Refuses with ErrAssigned when
 	// the task or any descendant has a live assignee, changing nothing.
-	Drop(ctx context.Context, convID, handle, reason string) ([]Task, error)
+	// Returns the rows newly dropped.
+	Drop(ctx context.Context, l Ledger, ref, reason string) ([]Task, error)
 	// List returns matching rows with Handle populated.
 	List(ctx context.Context, f ListFilter) ([]Task, error)
 	// Assign binds a task to an agent by childID.
-	Assign(ctx context.Context, convID, handle, assignee string) (Task, error)
+	Assign(ctx context.Context, l Ledger, ref, assignee string) (Task, error)
 	// OrphanAssigned moves an agent's unfinished work to StatusOrphaned,
 	// retaining the assignee. Returns the rows it changed, Handle populated;
 	// an empty assignee changes nothing and returns nil.
 	OrphanAssigned(ctx context.Context, assignee string) ([]Task, error)
+	SetName(ctx context.Context, l Ledger, ref, name string) (Task, error)
+	SetBlockedBy(ctx context.Context, l Ledger, ref string, blockerRefs []string) (Task, error)
+	Frontier(ctx context.Context, l Ledger, metadata map[string]string, limit int) ([]Task, error)
+	Claim(ctx context.Context, l Ledger, ref, assignee string) (Task, error)
+	Release(ctx context.Context, l Ledger, ref string) (Task, error)
+	Ledgers(ctx context.Context, ownerUserID, under string) ([]LedgerSummary, error)
 }
 
 // Notice reports one committed ledger mutation.
 type Notice struct {
 	// Kind is one of the Notice* constants.
-	Kind           string
-	ConversationID string
+	Kind   string
+	Ledger Ledger
 	// Tasks are the rows the mutation changed, Handle populated.
 	Tasks []Task
 }
@@ -173,6 +213,13 @@ const (
 )
 
 var (
+	ErrClaimed       = errors.New("tasks: task is already claimed")
+	ErrNotClaimable  = errors.New("tasks: task is not pending")
+	ErrCycle         = errors.New("tasks: blocked_by would create a cycle")
+	ErrCrossLedger   = errors.New("tasks: blocker is in another ledger")
+	ErrBadName       = errors.New("tasks: invalid task name")
+	ErrNameTaken     = errors.New("tasks: task name already used in this ledger")
+	ErrEmptyAssignee = errors.New("tasks: a claim requires an assignee")
 	ErrNotFound      = errors.New("tasks: no such handle")
 	ErrAssigned      = errors.New("tasks: task is assigned to a live agent")
 	ErrInvalidStatus = errors.New("tasks: invalid status")

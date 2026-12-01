@@ -21,9 +21,7 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// The wiring tests name one owner and two claude children of theirs. Claude is
-// the kind whose ledger the child id keys: it has no engine conversation id of
-// its own (see ensureLedgerConversation).
+// The wiring tests use one owner and two Claude children.
 const (
 	taskLedgerWiringUser = "u-alice"
 	taskLedgerChildA     = "c_claude_a"
@@ -43,15 +41,12 @@ func taskLedgerWiringFace(t *testing.T) (*mcpFace, *Controller) {
 			StartedAt: time.Now(), OwnerUserID: taskLedgerWiringUser,
 		})
 	}
-	face := newMCPFace(discardLogger(), nil, nil, "test")
+	face := newMCPFace(discardLogger(), nil, "test")
 	face.SetController(ctrl)
 	return face, ctrl
 }
 
-// registerMCPChild inserts a claude child row for an identity the face is
-// about to serve. getServer resolves a child caller's ledger conversation on
-// EVERY tool call and refuses one whose child is not registered, so a fixture
-// handing the face a child identity needs the row that identity stands for.
+// registerMCPChild registers the child an MCP identity represents.
 func registerMCPChild(t *testing.T, ctrl *Controller, ownerUserID, childID string) {
 	t.Helper()
 	ctrl.st.Insert(&childstore.Session{
@@ -97,10 +92,10 @@ func taskAddContent(content string) map[string]any {
 // ledgerRows reads one ledger key out of the controller's store. The key itself
 // is checked by the caller, so a test that read the wrong ledger fails loudly
 // rather than passing on an empty list.
-func ledgerRows(t *testing.T, store tasks.Store, convID string) []tasks.Task {
+func ledgerRows(t *testing.T, store tasks.Store, ledger tasks.Ledger) []tasks.Task {
 	t.Helper()
-	rows, err := store.List(context.Background(), tasks.ListFilter{ConversationID: convID})
-	assert.NewAborting(t).NoError(err, "List %s", convID)
+	rows, err := store.List(context.Background(), tasks.ListFilter{Ledger: &ledger})
+	assert.NewAborting(t).NoError(err, "List %v", ledger)
 	return rows
 }
 
@@ -125,42 +120,17 @@ func TestTaskLedgerWiringChildCallersGetSeparateLedgers(t *testing.T) {
 
 	ck.StrContains(mcpToolText(t, a, "task_list", nil), "child A work", "child A's own task_list")
 
-	ck.Len(ledgerRows(t, ctrl.tasks, "child:"+taskLedgerChildA), 1, "rows in child A's ledger")
-	ck.Len(ledgerRows(t, ctrl.tasks, "child:"+taskLedgerChildB), 0, "rows in child B's ledger")
+	ck.Len(ledgerRows(t, ctrl.tasks, tasks.ChildLedger(taskLedgerWiringUser, taskLedgerChildA)), 1, "rows in child A's ledger")
+	ck.Len(ledgerRows(t, ctrl.tasks, tasks.ChildLedger(taskLedgerWiringUser, taskLedgerChildB)), 0, "rows in child B's ledger")
 
 	ck.Len(tasksChangedOn(busA), 1, "TasksChanged events on child A's bus")
 	ck.Len(tasksChangedOn(busB), 0, "TasksChanged events on child B's bus")
 }
 
-// TestTaskLedgerWiringUserCredentialKeepsThePerUserLedger pins the other side
-// of the switch: a user credential, which is not a child and holds no position
-// in the tree, still reads and writes the mcpLedger's per-user ledger — and two
-// sessions of that user share it.
-func TestTaskLedgerWiringUserCredentialKeepsThePerUserLedger(t *testing.T) {
-	ck := assert.NewAborting(t)
-	face, ctrl := taskLedgerWiringFace(t)
-	userLedger := "user:" + taskLedgerWiringUser
-
-	first := mcpConnect(t, face.getServer(mcpRequestFor(taskLedgerWiringUser)))
-	mcpToolText(t, first, "task_add", taskAddContent("coordinate the children"))
-
-	ck.Len(ledgerRows(t, ctrl.tasks, userLedger), 1, "rows in the per-user ledger")
-	ck.Len(ledgerRows(t, ctrl.tasks, "child:"+taskLedgerChildA), 0, "a user credential wrote into a child's ledger")
-
-	second := mcpConnect(t, face.getServer(mcpRequestFor(taskLedgerWiringUser)))
-	mcpToolText(t, second, "task_add", taskAddContent("review the result"))
-
-	rows := ledgerRows(t, ctrl.tasks, userLedger)
-	ck.Require().Len(rows, 2, "a second session of the same user did not append to the per-user ledger")
-	ck.StrContains(mcpToolText(t, second, "task_list", nil), "coordinate the children", "the second session's task_list is missing the first session's task")
-}
-
 // TestTaskLedgerWiringSpawnTaskHandleResolvesForAClaudeSpawner pins the spawn
 // path an agent takes: a claude spawner adds a task through its own MCP ledger
 // and spawns with that handle, so Controller.Spawn finds it in the spawner's
-// ledger and assigns the new child. A claude child has no conversation id of
-// its own, so this only resolves when the spawner hands over the ledger
-// conversation ensureLedgerConversation derives from its child id.
+// ledger and assigns the new child despite having no conversation id.
 //
 // Not parallel: it sets CLAUDE_BINARY, and t.Setenv refuses a parallel test.
 // The spawner carries no PiBinary (the wire's agent_spawn schema has none), so
@@ -185,7 +155,7 @@ func TestTaskLedgerWiringSpawnTaskHandleResolvesForAClaudeSpawner(t *testing.T) 
 	ck.Require().True(ok, "the spawner is registered")
 	ck.Eq("", spawnerSnap.SessionID, "a claude child's row carries a conversation id; the fixture no longer exercises the child-id-keyed ledger")
 
-	face := newMCPFace(discardLogger(), nil, nil, "test")
+	face := newMCPFace(discardLogger(), nil, "test")
 	face.SetController(ctrl)
 	sess := mcpConnect(t, face.getServer(mcpChildRequestFor(taskLedgerWiringUser, top.ChildID)))
 	mcpToolText(t, sess, "task_add", taskAddContent("delegate the review"))
@@ -197,8 +167,7 @@ func TestTaskLedgerWiringSpawnTaskHandleResolvesForAClaudeSpawner(t *testing.T) 
 
 	ck.NoError(err, "a spawn naming the handle task_add returned")
 
-	ledgerKey, err := ctrl.ensureLedgerConversation(ctx, spawnerSnap)
-	ck.Require().NoError(err, "resolve the spawner's ledger")
+	ledgerKey := tasks.ChildLedger(taskLedgerWiringUser, top.ChildID)
 	rows := ledgerRows(t, ctrl.tasks, ledgerKey)
 	ck.Require().Len(rows, 1, "rows in the spawner's ledger")
 	ck.Eq("1", rows[0].Handle, "handle")

@@ -9,6 +9,8 @@ import (
 )
 
 // noticeRecorder collects every Notice the wrapper reports, in call order.
+var noticeTestLedger = ChildLedger("", "conv")
+
 type noticeRecorder struct {
 	got []Notice
 }
@@ -26,8 +28,8 @@ type errOnWrite struct {
 	Store
 }
 
-func (s errOnWrite) Update(ctx context.Context, convID string, changes []Change) ([]Task, error) {
-	rows, _ := s.List(ctx, ListFilter{ConversationID: convID})
+func (s errOnWrite) Update(ctx context.Context, convID Ledger, changes []Change) ([]Task, error) {
+	rows, _ := s.List(ctx, ListFilter{Ledger: &convID})
 	return rows, errStoreFailed
 }
 
@@ -43,15 +45,15 @@ func TestNotifyingAddReportsOnlyTheAddedRows(t *testing.T) {
 	ctx := context.Background()
 	s, rec := notifyingMemory()
 
-	if _, err := s.Add(ctx, "conv", "", []NewTask{{Content: "a"}, {Content: "b"}}); err != nil {
+	if _, err := s.Add(ctx, noticeTestLedger, "", []NewTask{{Content: "a"}, {Content: "b"}}); err != nil {
 		t.Fatal(err)
 	}
 	c.Len(rec.got, 1, "one Add is one notice")
 	c.Eq(NoticeAdded, rec.got[0].Kind)
-	c.Eq("conv", rec.got[0].ConversationID)
+	c.Eq(noticeTestLedger, rec.got[0].Ledger)
 	c.Len(rec.got[0].Tasks, 2, "a two-item Add reports both of its rows")
 
-	if _, err := s.Add(ctx, "conv", "", []NewTask{{Content: "c"}}); err != nil {
+	if _, err := s.Add(ctx, noticeTestLedger, "", []NewTask{{Content: "c"}}); err != nil {
 		t.Fatal(err)
 	}
 	c.Len(rec.got, 2)
@@ -64,18 +66,18 @@ func TestNotifyingUpdateReportsOnlyNamedHandles(t *testing.T) {
 	ctx := context.Background()
 	s, rec := notifyingMemory()
 
-	if _, err := s.Add(ctx, "conv", "", []NewTask{{Content: "a"}, {Content: "b"}, {Content: "c"}}); err != nil {
+	if _, err := s.Add(ctx, noticeTestLedger, "", []NewTask{{Content: "a"}, {Content: "b"}, {Content: "c"}}); err != nil {
 		t.Fatal(err)
 	}
 	// Update returns the conversation's full list; only the named row may be
 	// reported, or a subscriber repaints rows that did not change.
-	if _, err := s.Update(ctx, "conv", []Change{{Handle: "2", Status: StatusCompleted}}); err != nil {
+	if _, err := s.Update(ctx, noticeTestLedger, []Change{{Handle: "2", Status: StatusCompleted}}); err != nil {
 		t.Fatal(err)
 	}
 	c.Len(rec.got, 2, "Add then Update is two notices")
 	upd := rec.got[1]
 	c.Eq(NoticeUpdated, upd.Kind)
-	c.Eq("conv", upd.ConversationID)
+	c.Eq(noticeTestLedger, upd.Ledger)
 	c.Len(upd.Tasks, 1, "one named handle reports one row")
 	c.Eq("2", upd.Tasks[0].Handle)
 	c.Eq(StatusCompleted, upd.Tasks[0].Status)
@@ -86,19 +88,19 @@ func TestNotifyingDropReportsTheSubtree(t *testing.T) {
 	ctx := context.Background()
 	s, rec := notifyingMemory()
 
-	if _, err := s.Add(ctx, "conv", "", []NewTask{{Content: "top"}}); err != nil {
+	if _, err := s.Add(ctx, noticeTestLedger, "", []NewTask{{Content: "top"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Add(ctx, "conv", "1", []NewTask{{Content: "kid"}}); err != nil {
+	if _, err := s.Add(ctx, noticeTestLedger, "1", []NewTask{{Content: "kid"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Drop(ctx, "conv", "1", "whole branch unnecessary"); err != nil {
+	if _, err := s.Drop(ctx, noticeTestLedger, "1", "whole branch unnecessary"); err != nil {
 		t.Fatal(err)
 	}
 	c.Len(rec.got, 3, "Add, Add, Drop")
 	dropped := rec.got[2]
 	c.Eq(NoticeDropped, dropped.Kind)
-	c.Eq("conv", dropped.ConversationID)
+	c.Eq(noticeTestLedger, dropped.Ledger)
 	got := map[string]Task{}
 	for _, task := range dropped.Tasks {
 		got[task.Handle] = task
@@ -119,17 +121,17 @@ func TestNotifyingDropSkipsTerminalDescendants(t *testing.T) {
 	ctx := context.Background()
 	s, rec := notifyingMemory()
 
-	if _, err := s.Add(ctx, "conv", "", []NewTask{{Content: "top"}}); err != nil {
+	if _, err := s.Add(ctx, noticeTestLedger, "", []NewTask{{Content: "top"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Add(ctx, "conv", "1", []NewTask{{Content: "kid"}, {Content: "done"}}); err != nil {
+	if _, err := s.Add(ctx, noticeTestLedger, "1", []NewTask{{Content: "kid"}, {Content: "done"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Update(ctx, "conv", []Change{{Handle: "1.1", Status: StatusCompleted}}); err != nil {
+	if _, err := s.Update(ctx, noticeTestLedger, []Change{{Handle: "1.1", Status: StatusCompleted}}); err != nil {
 		t.Fatal(err)
 	}
 	before := len(rec.got)
-	if _, err := s.Drop(ctx, "conv", "1", "dropped the rest"); err != nil {
+	if _, err := s.Drop(ctx, noticeTestLedger, "1", "dropped the rest"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -151,7 +153,7 @@ func TestNotifyingDropSkipsTerminalDescendants(t *testing.T) {
 		t.Fatalf("the completed descendant was reported as dropped: %#v", completed)
 	}
 
-	rows, err := s.List(ctx, ListFilter{ConversationID: "conv", IncludeDropped: true})
+	rows, err := s.List(ctx, ListFilter{Ledger: &noticeTestLedger, IncludeDropped: true})
 	c.NoError(err, "List after the drop")
 	for _, row := range rows {
 		if row.Handle == "1.1" {
@@ -173,17 +175,17 @@ func TestNotifyingDropDoesNotReportHandleSiblings(t *testing.T) {
 	for i := range items {
 		items[i] = NewTask{Content: "row"}
 	}
-	if _, err := s.Add(ctx, "conv", "", items); err != nil {
+	if _, err := s.Add(ctx, noticeTestLedger, "", items); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Add(ctx, "conv", "10", []NewTask{{Content: "kid of ten"}}); err != nil {
+	if _, err := s.Add(ctx, noticeTestLedger, "10", []NewTask{{Content: "kid of ten"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Drop(ctx, "conv", "10", "not this one"); err != nil {
+	if _, err := s.Drop(ctx, noticeTestLedger, "10", "not this one"); err != nil {
 		t.Fatal(err)
 	}
 	before := len(rec.got)
-	if _, err := s.Drop(ctx, "conv", "1", "only the first"); err != nil {
+	if _, err := s.Drop(ctx, noticeTestLedger, "1", "only the first"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -203,16 +205,16 @@ func TestNotifyingAssignReportsTheRow(t *testing.T) {
 	ctx := context.Background()
 	s, rec := notifyingMemory()
 
-	if _, err := s.Add(ctx, "conv", "", []NewTask{{Content: "a"}}); err != nil {
+	if _, err := s.Add(ctx, noticeTestLedger, "", []NewTask{{Content: "a"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Assign(ctx, "conv", "1", "c_worker"); err != nil {
+	if _, err := s.Assign(ctx, noticeTestLedger, "1", "c_worker"); err != nil {
 		t.Fatal(err)
 	}
 	c.Len(rec.got, 2)
 	asg := rec.got[1]
 	c.Eq(NoticeAssigned, asg.Kind)
-	c.Eq("conv", asg.ConversationID)
+	c.Eq(noticeTestLedger, asg.Ledger)
 	c.Len(asg.Tasks, 1)
 	c.Eq("1", asg.Tasks[0].Handle)
 	c.Eq("c_worker", asg.Tasks[0].Assignee)
@@ -224,10 +226,10 @@ func TestNotifyingOrphanedGroupsByConversation(t *testing.T) {
 	s, rec := notifyingMemory()
 
 	for _, conv := range []string{"conv-b", "conv-a"} {
-		if _, err := s.Add(ctx, conv, "", []NewTask{{Content: "held"}}); err != nil {
+		if _, err := s.Add(ctx, ChildLedger("", conv), "", []NewTask{{Content: "held"}}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Assign(ctx, conv, "1", "c_dead"); err != nil {
+		if _, err := s.Assign(ctx, ChildLedger("", conv), "1", "c_dead"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -237,12 +239,12 @@ func TestNotifyingOrphanedGroupsByConversation(t *testing.T) {
 	}
 	notices := rec.got[before:]
 	c.Len(notices, 2, "two conversations swept are two notices")
-	c.Eq("conv-a", notices[0].ConversationID, "notices are ordered by conversation id")
-	c.Eq("conv-b", notices[1].ConversationID)
+	c.Eq("child.conv-a", notices[0].Ledger.Scope, "notices are ordered by conversation id")
+	c.Eq("child.conv-b", notices[1].Ledger.Scope)
 	for i, conv := range []string{"conv-a", "conv-b"} {
 		c.Eq(NoticeOrphaned, notices[i].Kind)
 		c.Len(notices[i].Tasks, 1)
-		c.Eq(conv, notices[i].Tasks[0].ConversationID, "a notice carries only its own conversation's rows")
+		c.Eq(ChildLedger("", conv), notices[i].Tasks[0].Ledger(), "a notice carries only its own conversation's rows")
 		c.Eq(StatusOrphaned, notices[i].Tasks[0].Status)
 		c.Eq("1", notices[i].Tasks[0].Handle)
 	}
@@ -253,11 +255,11 @@ func TestNotifyingStaysSilentOnError(t *testing.T) {
 	ctx := context.Background()
 	s, rec := notifyingMemory()
 
-	if _, err := s.Add(ctx, "conv", "", []NewTask{{Content: "a"}}); err != nil {
+	if _, err := s.Add(ctx, noticeTestLedger, "", []NewTask{{Content: "a"}}); err != nil {
 		t.Fatal(err)
 	}
 	before := len(rec.got)
-	_, err := s.Drop(ctx, "conv", "1", "")
+	_, err := s.Drop(ctx, noticeTestLedger, "1", "")
 	c.ErrorIs(err, ErrDropReason, "Drop without a reason")
 	c.Len(rec.got[before:], 0, "a refused mutation must report nothing")
 }
@@ -271,11 +273,11 @@ func TestNotifyingUpdateAndAssignStaySilentOnError(t *testing.T) {
 	t.Run("update with an unknown handle", func(t *testing.T) {
 		c := assert.NewCollecting(t)
 		s, rec := notifyingMemory()
-		if _, err := s.Add(ctx, "conv", "", []NewTask{{Content: "a"}}); err != nil {
+		if _, err := s.Add(ctx, noticeTestLedger, "", []NewTask{{Content: "a"}}); err != nil {
 			t.Fatal(err)
 		}
 		before := len(rec.got)
-		_, err := s.Update(ctx, "conv", []Change{{Handle: "9", Status: StatusCompleted}})
+		_, err := s.Update(ctx, noticeTestLedger, []Change{{Handle: "9", Status: StatusCompleted}})
 		c.ErrorIs(err, ErrNotFound, "Update of a handle that does not exist")
 		c.Len(rec.got[before:], 0, "a failed Update must report nothing")
 	})
@@ -283,12 +285,12 @@ func TestNotifyingUpdateAndAssignStaySilentOnError(t *testing.T) {
 	t.Run("update that returned rows alongside its error", func(t *testing.T) {
 		c := assert.NewCollecting(t)
 		inner := NewMemoryStore()
-		if _, err := inner.Add(ctx, "conv", "", []NewTask{{Content: "a"}}); err != nil {
+		if _, err := inner.Add(ctx, noticeTestLedger, "", []NewTask{{Content: "a"}}); err != nil {
 			t.Fatal(err)
 		}
 		rec := &noticeRecorder{}
 		s := Notifying(errOnWrite{Store: inner}, rec.record)
-		_, err := s.Update(ctx, "conv", []Change{{Handle: "1", Status: StatusCompleted}})
+		_, err := s.Update(ctx, noticeTestLedger, []Change{{Handle: "1", Status: StatusCompleted}})
 		c.ErrorIs(err, errStoreFailed, "the inner store's error is returned")
 		c.Len(rec.got, 0, "rows returned with an error are not a committed mutation")
 	})
@@ -296,11 +298,11 @@ func TestNotifyingUpdateAndAssignStaySilentOnError(t *testing.T) {
 	t.Run("assign with an unknown handle", func(t *testing.T) {
 		c := assert.NewCollecting(t)
 		s, rec := notifyingMemory()
-		if _, err := s.Add(ctx, "conv", "", []NewTask{{Content: "a"}}); err != nil {
+		if _, err := s.Add(ctx, noticeTestLedger, "", []NewTask{{Content: "a"}}); err != nil {
 			t.Fatal(err)
 		}
 		before := len(rec.got)
-		_, err := s.Assign(ctx, "conv", "9", "c_worker")
+		_, err := s.Assign(ctx, noticeTestLedger, "9", "c_worker")
 		c.ErrorIs(err, ErrNotFound, "Assign of a handle that does not exist")
 		c.Len(rec.got[before:], 0, "a failed Assign must report nothing")
 	})
@@ -314,13 +316,13 @@ func TestNotifyingUpdateWithNoChangesIsSilent(t *testing.T) {
 	ctx := context.Background()
 	s, rec := notifyingMemory()
 
-	if _, err := s.Add(ctx, "conv", "", []NewTask{{Content: "a"}}); err != nil {
+	if _, err := s.Add(ctx, noticeTestLedger, "", []NewTask{{Content: "a"}}); err != nil {
 		t.Fatal(err)
 	}
 	before := len(rec.got)
-	rows, err := s.Update(ctx, "conv", nil)
+	rows, err := s.Update(ctx, noticeTestLedger, nil)
 	c.NoError(err, "Update with no changes")
-	c.Len(rows, 1, "the store still returns the conversation's rows")
+	c.Len(rows, 0, "no changed rows")
 	c.Len(rec.got[before:], 0, "an Update that changed nothing must report nothing")
 }
 
@@ -331,7 +333,7 @@ func TestNotifyingStaysSilentWhenNothingChanged(t *testing.T) {
 	t.Run("empty add", func(t *testing.T) {
 		c := assert.NewCollecting(t)
 		before := len(rec.got)
-		got, err := s.Add(ctx, "conv", "", nil)
+		got, err := s.Add(ctx, noticeTestLedger, "", nil)
 		c.NoError(err)
 		c.Len(got, 0)
 		c.Len(rec.got[before:], 0, "an Add that added nothing must report nothing")

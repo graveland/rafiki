@@ -28,10 +28,8 @@ import (
 // RunConformance exercises the Store contract. Both the memory and the
 // Postgres implementation must pass it unchanged.
 //
-// mk returns a Store and the conversation id to use for all operations.
-// The memory store returns a literal; the Postgres store creates a real
-// conversation row and returns its UUID.
-func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, string)) {
+// mk returns a Store and a unique child ledger per case.
+func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, tasks.Ledger)) {
 	ctx := context.Background()
 
 	t.Run("add assigns sequential handles", func(t *testing.T) {
@@ -90,7 +88,7 @@ func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, string)) {
 		if _, err := s.Update(ctx, conv, []tasks.Change{{Handle: "1", Status: tasks.StatusCompleted}}); err != nil {
 			t.Fatal(err)
 		}
-		all, _ := s.List(ctx, tasks.ListFilter{ConversationID: conv})
+		all, _ := s.List(ctx, tasks.ListFilter{Ledger: &conv})
 		byHandle := map[string]tasks.Task{}
 		for _, task := range all {
 			byHandle[task.Handle] = task
@@ -141,7 +139,7 @@ func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, string)) {
 		if _, err := s.Drop(ctx, conv, "1", "whole branch unnecessary"); err != nil {
 			t.Fatalf("Drop parent: %v", err)
 		}
-		all, _ := s.List(ctx, tasks.ListFilter{ConversationID: conv, IncludeDropped: true})
+		all, _ := s.List(ctx, tasks.ListFilter{Ledger: &conv, IncludeDropped: true})
 		for _, task := range all {
 			if task.Status != tasks.StatusDropped {
 				t.Errorf("task %s status = %s; want dropped (cascade)", task.Handle, task.Status)
@@ -163,7 +161,7 @@ func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, string)) {
 		if _, err := s.Drop(ctx, conv, "1", "nope"); !errors.Is(err, tasks.ErrAssigned) {
 			t.Fatalf("err = %v; want ErrAssigned", err)
 		}
-		all, _ := s.List(ctx, tasks.ListFilter{ConversationID: conv, IncludeDropped: true})
+		all, _ := s.List(ctx, tasks.ListFilter{Ledger: &conv, IncludeDropped: true})
 		for _, task := range all {
 			if task.Status == tasks.StatusDropped {
 				t.Fatal("a refused cascade must leave NOTHING dropped — no partial state")
@@ -195,7 +193,7 @@ func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, string)) {
 				got.Handle, got.Status, got.Assignee, dead)
 		}
 
-		all, _ := s.List(ctx, tasks.ListFilter{ConversationID: conv})
+		all, _ := s.List(ctx, tasks.ListFilter{Ledger: &conv})
 		for _, task := range all {
 			if task.Handle == "1" {
 				if task.Status != tasks.StatusOrphaned {
@@ -235,7 +233,7 @@ func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, string)) {
 		if _, err := s.Assign(ctx, conv, "2", "c_live-"+uuid.NewString()); err != nil {
 			t.Fatal(err)
 		}
-		before, err := s.List(ctx, tasks.ListFilter{ConversationID: conv, IncludeDropped: true})
+		before, err := s.List(ctx, tasks.ListFilter{Ledger: &conv, IncludeDropped: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -248,7 +246,7 @@ func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, string)) {
 			t.Fatalf(`OrphanAssigned("") returned %d rows; it must change none`, len(rows))
 		}
 
-		after, err := s.List(ctx, tasks.ListFilter{ConversationID: conv, IncludeDropped: true})
+		after, err := s.List(ctx, tasks.ListFilter{Ledger: &conv, IncludeDropped: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -288,8 +286,8 @@ func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, string)) {
 			t.Fatal(err)
 		}
 		got, err := s.List(ctx, tasks.ListFilter{
-			ConversationID: conv,
-			Metadata:       map[string]string{"project": "sentinel"},
+			Ledger:   &conv,
+			Metadata: map[string]string{"project": "sentinel"},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -307,10 +305,10 @@ func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, string)) {
 		if _, err := s.Drop(ctx, conv, "1", "gone"); err != nil {
 			t.Fatal(err)
 		}
-		if got, _ := s.List(ctx, tasks.ListFilter{ConversationID: conv}); len(got) != 0 {
+		if got, _ := s.List(ctx, tasks.ListFilter{Ledger: &conv}); len(got) != 0 {
 			t.Error("dropped rows must be hidden by default")
 		}
-		if got, _ := s.List(ctx, tasks.ListFilter{ConversationID: conv, IncludeDropped: true}); len(got) != 1 {
+		if got, _ := s.List(ctx, tasks.ListFilter{Ledger: &conv, IncludeDropped: true}); len(got) != 1 {
 			t.Error("IncludeDropped must reveal them")
 		}
 	})
@@ -337,7 +335,7 @@ func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, string)) {
 		if err == nil {
 			t.Fatal("update with an unknown handle must fail")
 		}
-		rows, err := s.List(ctx, tasks.ListFilter{ConversationID: conv})
+		rows, err := s.List(ctx, tasks.ListFilter{Ledger: &conv})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -359,4 +357,5 @@ func RunConformance(t *testing.T, mk func(*testing.T) (tasks.Store, string)) {
 			}
 		}
 	})
+	runLedgerCases(t, mk)
 }

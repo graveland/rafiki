@@ -148,7 +148,7 @@ func TestNotifyTurnEndQuietStillRunsResidueCheck(t *testing.T) {
 	c.tasks = store
 	ctx := context.Background()
 	ck.Require().NoError(c.st.Update("c_w1", func(s *childstore.Session) { s.SessionID = "conv-w1" }))
-	_, err := store.Add(ctx, "conv-w1", "", []tasks.NewTask{{Content: "half-done thing"}})
+	_, err := store.Add(ctx, tasks.ChildLedger("", "c_w1"), "", []tasks.NewTask{{Content: "half-done thing"}})
 	ck.Require().NoError(err)
 
 	c.notifyTurnEnd("c_w1")

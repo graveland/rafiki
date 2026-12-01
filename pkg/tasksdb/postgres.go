@@ -1,487 +1,476 @@
-// Package tasksdb is the Postgres implementation of tasks.Store.
-//
-// It is a separate package for one reason: Go imports whole packages, so while
-// this file lived in pkg/tasks every binary that touched a task type linked pgx
-// — including cmd/rafiki (a socket client that must never open a database) and
-// the executor, which reaches pkg/tasks through pkg/fundi/tools for the task_*
-// tool definitions and runs none of them. Same split as
-// pkg/executors/pkg/executorsdb, and for the same reason.
-//
-// The Store INTERFACE and every data type stay in pkg/tasks. Only the
-// implementation is here.
+// Package tasksdb implements the task ledger without linking pgx into task clients.
 package tasksdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"maps"
-	"slices"
+	"regexp"
+	"strconv"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/tasks"
 )
 
-// NewPostgresStore returns a tasks.Store backed by the conversations.tasks table.
-func NewPostgresStore(pool *pgxpool.Pool) tasks.Store {
-	return &postgresStore{pool: pool}
+func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore { return &PostgresStore{pool: pool} }
+
+type PostgresStore struct{ pool *pgxpool.Pool }
+
+var _ tasks.Store = (*PostgresStore)(nil)
+
+// LedgerForConversation resolves the same child joins and precedence as migration 0080.
+func (ps *PostgresStore) LedgerForConversation(ctx context.Context, convID string) (tasks.Ledger, bool, error) {
+	if _, err := uuid.Parse(convID); err != nil {
+		return tasks.Ledger{}, false, nil
+	}
+	var childID, owner string
+	err := ps.pool.QueryRow(ctx, `SELECT ch.child_id, coalesce(ch.owner_user_id::text,c.owner_user_id::text,'')
+ FROM conversations.conversation c JOIN conversations.child ch
+ ON ch.conversation_id=c.id OR ch.session_id=c.id::text OR c.external_ref=ch.child_id
+ OR starts_with(c.external_ref,ch.child_id||':') WHERE c.id=$1
+ ORDER BY (ch.conversation_id=c.id OR ch.session_id=c.id::text OR c.external_ref=ch.child_id) DESC NULLS LAST,ch.child_id LIMIT 1`, convID).Scan(&childID, &owner)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return tasks.Ledger{}, false, nil
+	}
+	if err != nil {
+		return tasks.Ledger{}, false, err
+	}
+	return tasks.ChildLedger(owner, childID), true, nil
 }
 
-type postgresStore struct {
-	pool *pgxpool.Pool
+const table = `conversations.tasks AS t`
+const columns = `t.id::text, coalesce(t.conversation_id::text,''), coalesce(t.owner_user_id::text,''),
+ t.scope::text, t.handle::text, coalesce(t.name,''), coalesce(t.parent_id::text,''), t.ordinal,
+ t.content, t.active_form, t.status, coalesce(t.drop_reason,''), coalesce(t.assignee,''), t.metadata,
+ ARRAY(SELECT b.handle::text FROM conversations.task_blocker e JOIN conversations.tasks b ON b.id=e.blocker_id
+       WHERE e.task_id=t.id ORDER BY b.handle)`
+
+func scanTask(row pgx.Row) (t tasks.Task, err error) {
+	err = row.Scan(&t.ID, &t.ConversationID, &t.OwnerUserID, &t.Scope, &t.Handle, &t.Name, &t.ParentID, &t.Ordinal, &t.Content, &t.ActiveForm, &t.Status, &t.DropReason, &t.Assignee, &t.Metadata, &t.BlockedBy)
+	if len(t.BlockedBy) == 0 {
+		t.BlockedBy = nil
+	}
+	return t, err
 }
 
-func (ps *postgresStore) Add(ctx context.Context, convID, parentHandle string, items []tasks.NewTask) ([]tasks.Task, error) {
-	tx, err := ps.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("tasks add: begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+type querier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
 
-	// Resolve parent ID if a handle was given.
-	var parentID *string
-	if parentHandle != "" {
-		p, err := ps.resolveInTx(ctx, tx, convID, parentHandle)
-		if err != nil {
-			return nil, err
-		}
-		parentID = &p.ID
-	}
-
-	// Serialize ordinal allocation for this (conversation, parent) partition.
-	//
-	// A row lock cannot do this job: SELECT … FOR UPDATE over an EMPTY
-	// partition locks nothing, so two concurrent first-adds both read
-	// MAX(ordinal)=0 and both insert ordinal 1. A transaction-scoped advisory
-	// lock keyed on the partition has no such hole and is released on commit
-	// or rollback without any explicit unlock.
-	partitionKey := convID + "|"
-	if parentID != nil {
-		partitionKey += *parentID
-	}
-	if _, lockErr := tx.Exec(ctx,
-		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
-		partitionKey,
-	); lockErr != nil {
-		return nil, fmt.Errorf("tasks add: lock: %w", lockErr)
-	}
-
-	// Compute the next ordinal. MUST use MAX, never COUNT.
-	var nextOrdinal int
-	err = tx.QueryRow(ctx,
-		`SELECT COALESCE(MAX(ordinal), 0) + 1
-		   FROM conversations.tasks
-		  WHERE conversation_id = $1
-		    AND parent_id IS NOT DISTINCT FROM $2`,
-		convID, parentID,
-	).Scan(&nextOrdinal)
-	if err != nil {
-		return nil, fmt.Errorf("tasks add: ordinal: %w", err)
-	}
-
-	// Insert with sequential ordinals.
-	addedIDs := make(map[string]bool, len(items))
-	for i, item := range items {
-		ord := nextOrdinal + i
-		id := uuid.Must(uuid.NewV7()).String()
-		addedIDs[id] = true
-
-		md := item.Metadata
-		if md == nil {
-			md = map[string]string{}
-		}
-		_, err = tx.Exec(ctx,
-			`INSERT INTO conversations.tasks
-				(id, conversation_id, parent_id, ordinal, content, active_form, status, metadata)
-			 VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7)`,
-			id, convID, parentID, ord, item.Content, item.ActiveForm, md,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("tasks add: insert: %w", err)
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("tasks add: commit: %w", err)
-	}
-
-	// Load full tree to compute handles.
-	all, err := ps.loadAll(ctx, convID)
+func collect(ctx context.Context, q querier, sql string, args ...any) ([]tasks.Task, error) {
+	rows, err := q.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}
-	all = tasks.AssignHandles(all)
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (tasks.Task, error) { return scanTask(r) })
+}
 
-	// Return only added tasks.
-	var out []tasks.Task
-	for _, t := range all {
-		if addedIDs[t.ID] {
+// Use indexed equality (or IS NULL) rather than an IS NOT DISTINCT FROM
+// predicate, which does not serve as a btree index condition.
+func ownerWhere(owner string, n int) string {
+	if owner == "" {
+		return fmt.Sprintf(`(t.owner_user_id IS NULL AND $%d::text='')`, n)
+	}
+	return fmt.Sprintf(`t.owner_user_id=$%d::uuid`, n)
+}
+func ledgerWhere(l tasks.Ledger) string {
+	return ownerWhere(l.OwnerUserID, 1) + ` AND t.scope=$2::text::ltree`
+}
+
+var handleRef = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*$`)
+
+func resolve(ctx context.Context, q querier, l tasks.Ledger, ref string) (tasks.Task, error) {
+	var field string
+	switch {
+	case handleRef.MatchString(ref):
+		field = `t.handle=$3::text::ltree`
+	case tasks.ValidName(ref):
+		field = `t.name=$3`
+	default:
+		return tasks.Task{}, fmt.Errorf("%w: %q", tasks.ErrNotFound, ref)
+	}
+	row, err := scanTask(q.QueryRow(ctx, `SELECT `+columns+` FROM `+table+` WHERE `+ledgerWhere(l)+` AND `+field, l.OwnerUserID, l.Scope, ref))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return row, fmt.Errorf("%w: %q", tasks.ErrNotFound, ref)
+	}
+	return row, err
+}
+
+func inTx[T any](ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) (T, error)) (T, error) {
+	var zero T
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return zero, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	value, err := fn(tx)
+	if err != nil {
+		return zero, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return zero, err
+	}
+	return value, nil
+}
+
+func lock(ctx context.Context, tx pgx.Tx, key string, shared bool) error {
+	fn := `pg_advisory_xact_lock`
+	if shared {
+		fn += `_shared`
+	}
+	_, err := tx.Exec(ctx, `SELECT `+fn+`(hashtextextended($1,0))`, key)
+	return err
+}
+func lockKey(l tasks.Ledger) string { return l.OwnerUserID + "|" + l.Scope + "|" }
+
+func nameError(err error) error {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "23505" && pe.ConstraintName == "tasks_name_key" {
+		return tasks.ErrNameTaken
+	}
+	return err
+}
+
+func (ps *PostgresStore) Add(ctx context.Context, l tasks.Ledger, parentRef string, items []tasks.NewTask) ([]tasks.Task, error) {
+	for _, item := range items {
+		if item.Name != "" && !tasks.ValidName(item.Name) {
+			return nil, tasks.ErrBadName
+		}
+	}
+	return inTx(ctx, ps.pool, func(tx pgx.Tx) ([]tasks.Task, error) {
+		// Use a shared tree lock against Drop's exclusive lock so a drop's
+		// subtree cannot gain a row between its lock and update statements.
+		key := lockKey(l)
+		if err := lock(ctx, tx, "tasks-tree|"+key, true); err != nil {
+			return nil, err
+		}
+		var parentID, prefix string
+		if parentRef != "" {
+			p, err := resolve(ctx, tx, l, parentRef)
+			if err != nil {
+				return nil, err
+			}
+			parentID = p.ID
+			prefix = p.Handle + "."
+		}
+		// A row lock cannot serialize an empty sibling partition. Serialize MAX+1
+		// per owner, scope and parent even when no sibling row exists yet.
+		if err := lock(ctx, tx, "tasks-ordinal|"+key+parentID, false); err != nil {
+			return nil, err
+		}
+		var next int
+		err := tx.QueryRow(ctx, `SELECT coalesce(max(t.ordinal),0)+1 FROM `+table+` WHERE `+ledgerWhere(l)+`
+ AND t.parent_id IS NOT DISTINCT FROM nullif($3::text,'')::uuid`, l.OwnerUserID, l.Scope, parentID).Scan(&next)
+		if err != nil {
+			return nil, err
+		}
+		var out []tasks.Task
+		for i, item := range items {
+			r, err := scanTask(tx.QueryRow(ctx, `INSERT INTO `+table+`
+ (owner_user_id,scope,handle,conversation_id,parent_id,ordinal,name,content,active_form,metadata)
+ VALUES (nullif($1::text,'')::uuid,$2::text::ltree,$3::text::ltree,nullif($4::text,'')::uuid,
+ nullif($5::text,'')::uuid,$6,nullif($7,''),$8,$9,$10) RETURNING `+columns,
+				l.OwnerUserID, l.Scope, prefix+strconv.Itoa(next+i), item.CreatedByConversation, parentID, next+i, item.Name, item.Content, item.ActiveForm, metadataOrEmpty(item.Metadata)))
+			if err != nil {
+				return nil, nameError(err)
+			}
+			out = append(out, r)
+		}
+		return out, nil
+	})
+}
+
+func metadataOrEmpty(m map[string]string) map[string]string {
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
+}
+
+func (ps *PostgresStore) Update(ctx context.Context, l tasks.Ledger, changes []tasks.Change) ([]tasks.Task, error) {
+	return inTx(ctx, ps.pool, func(tx pgx.Tx) ([]tasks.Task, error) {
+		statuses := make(map[string]tasks.Status, len(changes))
+		ids := make([]string, 0, len(changes))
+		for _, ch := range changes {
+			if !ch.Status.UserSettable() {
+				return nil, tasks.ErrInvalidStatus
+			}
+			t, err := resolve(ctx, tx, l, ch.Handle)
+			if err != nil {
+				return nil, err
+			}
+			if _, ok := statuses[t.ID]; !ok {
+				ids = append(ids, t.ID)
+			}
+			statuses[t.ID] = ch.Status
+		}
+		// Every multi-row mutation locks in UUID order, independent of input order.
+		if err := lockRows(ctx, tx, ids); err != nil {
+			return nil, err
+		}
+		var out []tasks.Task
+		for _, id := range ids {
+			t, err := scanTask(tx.QueryRow(ctx, `UPDATE `+table+` SET status=$2,updated_at=now() WHERE id=$1 RETURNING `+columns, id, statuses[id]))
+			if err != nil {
+				return nil, err
+			}
 			out = append(out, t)
 		}
-	}
-	return out, nil
+		tasks.SortTasks(out)
+		return out, nil
+	})
 }
 
-func (ps *postgresStore) Update(ctx context.Context, convID string, changes []tasks.Change) ([]tasks.Task, error) {
-	tx, err := ps.pool.Begin(ctx)
+func lockRows(ctx context.Context, tx pgx.Tx, ids []string) error {
+	rows, err := tx.Query(ctx, `SELECT id FROM conversations.tasks WHERE id=ANY($1::text[]::uuid[]) ORDER BY id FOR NO KEY UPDATE`, ids)
 	if err != nil {
-		return nil, fmt.Errorf("tasks update: begin: %w", err)
+		return err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	for _, ch := range changes {
-		if !ch.Status.UserSettable() {
-			return nil, fmt.Errorf("%w: %q", tasks.ErrInvalidStatus, ch.Status)
-		}
-		t, err := ps.resolveInTx(ctx, tx, convID, ch.Handle)
-		if err != nil {
-			return nil, err
-		}
-		_, err = tx.Exec(ctx,
-			`UPDATE conversations.tasks
-			    SET status = $1, updated_at = now()
-			  WHERE id = $2`,
-			string(ch.Status), t.ID,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("tasks update: %w", err)
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("tasks update: commit: %w", err)
-	}
-
-	all, err := ps.loadAll(ctx, convID)
-	if err != nil {
-		return nil, err
-	}
-	return tasks.AssignHandles(all), nil
+	rows.Close()
+	return rows.Err()
 }
 
-func (ps *postgresStore) Drop(ctx context.Context, convID, handle, reason string) ([]tasks.Task, error) {
+func (ps *PostgresStore) Drop(ctx context.Context, l tasks.Ledger, ref, reason string) ([]tasks.Task, error) {
 	if reason == "" {
 		return nil, tasks.ErrDropReason
 	}
-
-	tx, err := ps.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("tasks drop: begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	t, err := ps.resolveInTx(ctx, tx, convID, handle)
-	if err != nil {
-		return nil, err
-	}
-
-	// Collect subtree IDs.
-	subtreeIDs, err := ps.descendantIDs(ctx, tx, t.ID)
-	if err != nil {
-		return nil, fmt.Errorf("tasks drop: descendants: %w", err)
-	}
-	allIDs := append([]string{t.ID}, subtreeIDs...)
-
-	// Check for live assignees — under a lock covering EVERY row the UPDATE
-	// below will touch.
-	//
-	// The unlocked version of this check was a TOCTOU: a plain SELECT reads a
-	// snapshot, and the UPDATE re-filters on id and status only, never
-	// re-reading the assignee. Under READ COMMITTED an Assign committing
-	// between the two dropped a task a live agent was holding — precisely what
-	// the tasks.Store contract says cannot happen.
-	//
-	// Three things about the shape:
-	//
-	//   - No `assignee IS NOT NULL` predicate. FOR UPDATE locks only the rows
-	//     it returns, so filtering here would lock the rows that already have
-	//     an assignee and leave every currently-unassigned row — the ones an
-	//     Assign is actually racing for — free. The filtering moves into Go.
-	//   - The whole subtree via allIDs, not just the target: the UPDATE
-	//     cascades, so a descendant is equally capable of being assigned.
-	//   - ORDER BY id gives concurrent Drops over overlapping subtrees a
-	//     consistent lock order. Add takes no row locks (it only inserts,
-	//     under an advisory lock Drop never touches) and Assign takes exactly
-	//     one and waits on nothing while holding it, so neither can complete
-	//     a cycle with this.
-	lockedRows, err := tx.Query(ctx,
-		`SELECT assignee FROM conversations.tasks
-		  WHERE id = ANY($1)
-		  ORDER BY id
-		    FOR UPDATE`,
-		allIDs,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("tasks drop: assignee check: %w", err)
-	}
-	assignees, err := pgx.CollectRows(lockedRows, pgx.RowTo[*string])
-	if err != nil {
-		return nil, fmt.Errorf("tasks drop: assignee check: %w", err)
-	}
-	for _, a := range assignees {
-		if a != nil && *a != "" {
-			return nil, fmt.Errorf("%w: %s", tasks.ErrAssigned, *a)
+	return inTx(ctx, ps.pool, func(tx pgx.Tx) ([]tasks.Task, error) {
+		if err := lock(ctx, tx, "tasks-tree|"+lockKey(l), false); err != nil {
+			return nil, err
 		}
-	}
-
-	// Drop non-terminal nodes.
-	_, err = tx.Exec(ctx,
-		`UPDATE conversations.tasks
-		    SET status = 'dropped', drop_reason = $2, updated_at = now()
-		  WHERE id = ANY($1)
-		    AND status NOT IN ('completed','failed','dropped')`,
-		allIDs, reason,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("tasks drop: update: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("tasks drop: commit: %w", err)
-	}
-
-	all, err := ps.loadAll(ctx, convID)
-	if err != nil {
-		return nil, err
-	}
-	return tasks.AssignHandles(all), nil
-}
-
-func (ps *postgresStore) List(ctx context.Context, f tasks.ListFilter) ([]tasks.Task, error) {
-	all, err := ps.loadAll(ctx, f.ConversationID)
-	if err != nil {
-		return nil, err
-	}
-	return tasks.FilterTasks(tasks.AssignHandles(all), f), nil
-}
-
-func (ps *postgresStore) Assign(ctx context.Context, convID, handle, assignee string) (tasks.Task, error) {
-	tx, err := ps.pool.Begin(ctx)
-	if err != nil {
-		return tasks.Task{}, fmt.Errorf("tasks assign: begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	t, err := ps.resolveInTx(ctx, tx, convID, handle)
-	if err != nil {
-		return tasks.Task{}, err
-	}
-
-	_, err = tx.Exec(ctx,
-		`UPDATE conversations.tasks
-		    SET assignee = $1, updated_at = now()
-		  WHERE id = $2`,
-		assignee, t.ID,
-	)
-	if err != nil {
-		return tasks.Task{}, fmt.Errorf("tasks assign: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return tasks.Task{}, fmt.Errorf("tasks assign: commit: %w", err)
-	}
-
-	t.Assignee = assignee
-	return *t, nil
-}
-
-func (ps *postgresStore) OrphanAssigned(ctx context.Context, assignee string) ([]tasks.Task, error) {
-	// Guarded here as well as in the memory store, so the two agree by
-	// contract rather than by accident. `assignee = ''` happens to match
-	// nothing today only because unassigned rows are NULL; a future NOT NULL
-	// DEFAULT '' would silently turn this into the memory store's data loss.
-	if assignee == "" {
-		return nil, nil
-	}
-
-	rows, err := ps.pool.Query(ctx,
-		`UPDATE conversations.tasks
-		    SET status = 'orphaned', updated_at = now()
-		  WHERE assignee = $1
-		    AND status IN ('pending','in_progress','blocked')
-		  RETURNING id, conversation_id`,
-		assignee,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("tasks orphan: %w", err)
-	}
-	changed := make(map[string]bool)
-	convs := make(map[string]bool)
-	for rows.Next() {
-		var id, convID string
-		if scanErr := rows.Scan(&id, &convID); scanErr != nil {
-			rows.Close()
-			return nil, fmt.Errorf("tasks orphan: scan: %w", scanErr)
-		}
-		changed[id] = true
-		convs[convID] = true
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("tasks orphan: rows: %w", err)
-	}
-
-	// Handles are computed over each affected conversation's full set, which
-	// is what List does; the changed ids then pick the sweep's rows out of it.
-	var out []tasks.Task
-	for _, convID := range slices.Sorted(maps.Keys(convs)) {
-		all, err := ps.List(ctx, tasks.ListFilter{ConversationID: convID, IncludeDropped: true})
+		root, err := resolve(ctx, tx, l, ref)
 		if err != nil {
 			return nil, err
 		}
-		for _, t := range all {
-			if changed[t.ID] {
-				out = append(out, t)
-			}
-		}
-	}
-	return out, nil
-}
-
-// loadAll reads every task row for convID, or every task row in the ledger
-// when convID is empty (the fleet-wide listing case).
-//
-// The empty case is a separate statement rather than a guarded predicate:
-// conversation_id is UUID NOT NULL, and any expression that casts "" to uuid
-// fails at parse time regardless of whether the guard would short-circuit.
-func (ps *postgresStore) loadAll(ctx context.Context, convID string) ([]tasks.Task, error) {
-	const cols = `id, conversation_id, parent_id, ordinal, content,
-	              active_form, status, drop_reason, assignee, metadata`
-
-	var rows pgx.Rows
-	var err error
-	if convID == "" {
-		rows, err = ps.pool.Query(ctx,
-			`SELECT `+cols+`
-			   FROM conversations.tasks
-			  ORDER BY conversation_id, ordinal`)
-	} else {
-		rows, err = ps.pool.Query(ctx,
-			`SELECT `+cols+`
-			   FROM conversations.tasks
-			  WHERE conversation_id = $1
-			  ORDER BY ordinal`, convID)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("tasks loadAll: query: %w", err)
-	}
-	defer rows.Close()
-
-	var out []tasks.Task
-	for rows.Next() {
-		var t tasks.Task
-		var parentID, dropReason, assignee *string
-		if err := rows.Scan(
-			&t.ID, &t.ConversationID, &parentID, &t.Ordinal,
-			&t.Content, &t.ActiveForm, &t.Status,
-			&dropReason, &assignee, &t.Metadata,
-		); err != nil {
-			return nil, fmt.Errorf("tasks loadAll: scan: %w", err)
-		}
-		if parentID != nil {
-			t.ParentID = *parentID
-		}
-		if dropReason != nil {
-			t.DropReason = *dropReason
-		}
-		if assignee != nil {
-			t.Assignee = *assignee
-		}
-		if t.Metadata == nil {
-			t.Metadata = map[string]string{}
-		}
-		out = append(out, t)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("tasks loadAll: rows: %w", err)
-	}
-	return out, nil
-}
-
-// resolveInTx finds a task by handle within a transaction.
-func (ps *postgresStore) resolveInTx(ctx context.Context, tx pgx.Tx, convID, handle string) (*tasks.Task, error) {
-	all, err := ps.loadAllInTx(ctx, tx, convID)
-	if err != nil {
-		return nil, err
-	}
-	all = tasks.AssignHandles(all)
-	for i := range all {
-		if all[i].Handle == handle {
-			return &all[i], nil
-		}
-	}
-	return nil, fmt.Errorf("%w: %q", tasks.ErrNotFound, handle)
-}
-
-// loadAllInTx reads all tasks for convID within a transaction.
-func (ps *postgresStore) loadAllInTx(ctx context.Context, tx pgx.Tx, convID string) ([]tasks.Task, error) {
-	rows, err := tx.Query(ctx,
-		`SELECT id, conversation_id, parent_id, ordinal, content,
-		        active_form, status, drop_reason, assignee, metadata
-		   FROM conversations.tasks
-		  WHERE conversation_id = $1
-		  ORDER BY ordinal`,
-		convID,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("tasks loadAllInTx: %w", err)
-	}
-	defer rows.Close()
-
-	var out []tasks.Task
-	for rows.Next() {
-		var t tasks.Task
-		var parentID, dropReason, assignee *string
-		if err := rows.Scan(
-			&t.ID, &t.ConversationID, &parentID, &t.Ordinal,
-			&t.Content, &t.ActiveForm, &t.Status,
-			&dropReason, &assignee, &t.Metadata,
-		); err != nil {
-			return nil, fmt.Errorf("tasks loadAllInTx: scan: %w", err)
-		}
-		if parentID != nil {
-			t.ParentID = *parentID
-		}
-		if dropReason != nil {
-			t.DropReason = *dropReason
-		}
-		if assignee != nil {
-			t.Assignee = *assignee
-		}
-		if t.Metadata == nil {
-			t.Metadata = map[string]string{}
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
-}
-
-// descendantIDs returns the IDs of all descendant tasks of rootID.
-func (ps *postgresStore) descendantIDs(ctx context.Context, tx pgx.Tx, rootID string) ([]string, error) {
-	rows, err := tx.Query(ctx,
-		`WITH RECURSIVE subtree AS (
-			SELECT id FROM conversations.tasks WHERE parent_id = $1
-			UNION ALL
-			SELECT t.id FROM conversations.tasks t
-			JOIN subtree s ON t.parent_id = s.id
-		 )
-		 SELECT id FROM subtree`,
-		rootID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		// Lock every subtree row, including the unassigned ones Assign/Claim race for.
+		rows, err := tx.Query(ctx, `SELECT t.id::text,coalesce(t.assignee,'') FROM `+table+` WHERE `+
+			ledgerWhere(l)+` AND t.handle <@ $3::text::ltree ORDER BY t.id FOR NO KEY UPDATE`, l.OwnerUserID, l.Scope, root.Handle)
+		if err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		defer rows.Close()
+		var ids []string
+		for rows.Next() {
+			var id, a string
+			if err = rows.Scan(&id, &a); err != nil {
+				return nil, err
+			}
+			if a != "" {
+				return nil, fmt.Errorf("%w: %s", tasks.ErrAssigned, a)
+			}
+			ids = append(ids, id)
+		}
+		if err = rows.Err(); err != nil {
+			return nil, err
+		}
+		out, err := collect(ctx, tx, `UPDATE `+table+` SET status='dropped',drop_reason=$2,updated_at=now()
+ WHERE id=ANY($1::text[]::uuid[]) AND status NOT IN ('completed','failed','dropped') RETURNING `+columns, ids, reason)
+		tasks.SortTasks(out)
+		return out, err
+	})
+}
+
+func (ps *PostgresStore) List(ctx context.Context, f tasks.ListFilter) ([]tasks.Task, error) {
+	sql := `SELECT ` + columns + ` FROM ` + table + ` WHERE true`
+	var args []any
+	if f.Ledger != nil {
+		sql += ` AND ` + ledgerWhere(*f.Ledger)
+		args = append(args, f.Ledger.OwnerUserID, f.Ledger.Scope)
+	} else if f.ScopeUnder != "" {
+		sql += ` AND t.scope <@ $1::text::ltree`
+		args = append(args, f.ScopeUnder)
 	}
-	return ids, rows.Err()
+	if !f.IncludeDropped {
+		sql += ` AND t.status <> 'dropped'`
+	}
+	if f.Status != "" {
+		args = append(args, f.Status)
+		sql += fmt.Sprintf(` AND t.status=$%d`, len(args))
+	}
+	if f.Assignee != "" {
+		args = append(args, f.Assignee)
+		sql += fmt.Sprintf(` AND t.assignee=$%d`, len(args))
+	}
+	if len(f.Metadata) > 0 {
+		args = append(args, f.Metadata)
+		sql += fmt.Sprintf(` AND t.metadata @> $%d::jsonb`, len(args))
+	}
+	// Sort ordinal paths numerically for task rendering, independently of ltree
+	// ordering in Frontier. Limit in SQL so bounded reads do not load the ledger.
+	sql += ` ORDER BY t.owner_user_id NULLS FIRST,t.scope::text,string_to_array(t.handle::text,'.')::int[]`
+	if f.Limit > 0 {
+		args = append(args, f.Limit)
+		sql += fmt.Sprintf(` LIMIT $%d`, len(args))
+	}
+	return collect(ctx, ps.pool, sql, args...)
+}
+
+func (ps *PostgresStore) mutate(ctx context.Context, l tasks.Ledger, ref, clause string, args ...any) (tasks.Task, error) {
+	return inTx(ctx, ps.pool, func(tx pgx.Tx) (tasks.Task, error) {
+		t, err := resolve(ctx, tx, l, ref)
+		if err != nil {
+			return tasks.Task{}, err
+		}
+		return scanTask(tx.QueryRow(ctx, `UPDATE `+table+` SET updated_at=now(), `+clause+` WHERE t.id=$1 RETURNING `+columns, append([]any{t.ID}, args...)...))
+	})
+}
+
+func (ps *PostgresStore) Assign(ctx context.Context, l tasks.Ledger, ref, assignee string) (tasks.Task, error) {
+	return ps.mutate(ctx, l, ref, `assignee=nullif($2,'')`, assignee)
+}
+
+const release = `assignee=NULL, status='pending', drop_reason=NULL,
+ metadata=t.metadata || jsonb_build_object('released_from',coalesce(t.assignee,''))`
+
+func (ps *PostgresStore) Release(ctx context.Context, l tasks.Ledger, ref string) (tasks.Task, error) {
+	return ps.mutate(ctx, l, ref, release)
+}
+
+func (ps *PostgresStore) SetName(ctx context.Context, l tasks.Ledger, ref, name string) (tasks.Task, error) {
+	if name != "" && !tasks.ValidName(name) {
+		return tasks.Task{}, tasks.ErrBadName
+	}
+	t, err := ps.mutate(ctx, l, ref, `name=nullif($2,'')`, name)
+	return t, nameError(err)
+}
+
+func (ps *PostgresStore) Claim(ctx context.Context, l tasks.Ledger, ref, assignee string) (tasks.Task, error) {
+	if assignee == "" {
+		return tasks.Task{}, tasks.ErrEmptyAssignee
+	}
+	return inTx(ctx, ps.pool, func(tx pgx.Tx) (tasks.Task, error) {
+		t, err := resolve(ctx, tx, l, ref)
+		if err != nil {
+			return tasks.Task{}, err
+		}
+		// Lock for the diagnosis as well as the update, so a concurrent Release
+		// cannot erase the reason a claim lost. The write itself is conditional.
+		var alreadyAssigned bool
+		if err = tx.QueryRow(ctx, `SELECT assignee IS NOT NULL FROM conversations.tasks WHERE id=$1 FOR NO KEY UPDATE`, t.ID).Scan(&alreadyAssigned); err != nil {
+			return tasks.Task{}, err
+		}
+		updated, err := scanTask(tx.QueryRow(ctx, `UPDATE `+table+` SET assignee=$2,status='in_progress',updated_at=now()
+ WHERE id=$1 AND assignee IS NULL AND status='pending' RETURNING `+columns, t.ID, assignee))
+		if errors.Is(err, pgx.ErrNoRows) {
+			if alreadyAssigned {
+				return tasks.Task{}, tasks.ErrClaimed
+			}
+			return tasks.Task{}, tasks.ErrNotClaimable
+		}
+		return updated, err
+	})
+}
+
+func (ps *PostgresStore) OrphanAssigned(ctx context.Context, assignee string) ([]tasks.Task, error) {
+	if assignee == "" {
+		return nil, nil
+	}
+	out, err := collect(ctx, ps.pool, `WITH held AS MATERIALIZED (
+ SELECT id FROM conversations.tasks WHERE assignee=$1 AND status IN ('pending','in_progress','blocked') ORDER BY id FOR NO KEY UPDATE
+ ) UPDATE `+table+` SET updated_at=now(),
+ status=CASE WHEN t.scope <@ 'child' THEN 'orphaned' ELSE 'pending' END,
+ assignee=CASE WHEN t.scope <@ 'child' THEN t.assignee END,
+ drop_reason=CASE WHEN t.scope <@ 'child' THEN t.drop_reason END,
+ metadata=CASE WHEN t.scope <@ 'child' THEN t.metadata ELSE t.metadata || jsonb_build_object('released_from',t.assignee) END
+ FROM held WHERE t.id=held.id RETURNING `+columns, assignee)
+	tasks.SortTasks(out)
+	return out, err
+}
+
+func (ps *PostgresStore) SetBlockedBy(ctx context.Context, l tasks.Ledger, ref string, refs []string) (tasks.Task, error) {
+	return inTx(ctx, ps.pool, func(tx pgx.Tx) (tasks.Task, error) {
+		// Serialize graph edits before reading any edge. Two transactions adding
+		// opposite edges would otherwise both see an acyclic snapshot.
+		if err := lock(ctx, tx, "tasks-blockers|"+lockKey(l), false); err != nil {
+			return tasks.Task{}, err
+		}
+		t, err := resolve(ctx, tx, l, ref)
+		if err != nil {
+			return tasks.Task{}, err
+		}
+		var ids []string
+		seen := make(map[string]bool, len(refs))
+		for _, ref := range refs {
+			b, err := resolve(ctx, tx, l, ref)
+			if errors.Is(err, tasks.ErrNotFound) {
+				if id, parseErr := uuid.Parse(ref); parseErr == nil {
+					b, err = scanTask(tx.QueryRow(ctx, `SELECT `+columns+` FROM `+table+` WHERE id=$1`, id.String()))
+					if errors.Is(err, pgx.ErrNoRows) {
+						err = tasks.ErrNotFound
+					}
+				}
+			}
+			if err != nil {
+				return tasks.Task{}, err
+			}
+			if b.Ledger() != l {
+				return tasks.Task{}, tasks.ErrCrossLedger
+			}
+			if !seen[b.ID] {
+				ids = append(ids, b.ID)
+				seen[b.ID] = true
+			}
+		}
+		var cycle bool
+		err = tx.QueryRow(ctx, `WITH RECURSIVE reachable(id) AS (
+ SELECT unnest($1::text[]::uuid[])
+ UNION SELECT e.blocker_id FROM conversations.task_blocker e JOIN reachable r ON r.id=e.task_id
+ ) SELECT EXISTS(SELECT 1 FROM reachable WHERE id=$2)`, ids, t.ID).Scan(&cycle)
+		if err != nil {
+			return tasks.Task{}, err
+		}
+		if cycle {
+			return tasks.Task{}, tasks.ErrCycle
+		}
+		if _, err = tx.Exec(ctx, `DELETE FROM conversations.task_blocker WHERE task_id=$1`, t.ID); err != nil {
+			return tasks.Task{}, err
+		}
+		if _, err = tx.Exec(ctx, `INSERT INTO conversations.task_blocker(task_id,blocker_id) SELECT $1, unnest($2::text[]::uuid[])`, t.ID, ids); err != nil {
+			return tasks.Task{}, err
+		}
+		return scanTask(tx.QueryRow(ctx, `UPDATE `+table+` SET updated_at=now() WHERE id=$1 RETURNING `+columns, t.ID))
+	})
+}
+
+func (ps *PostgresStore) Frontier(ctx context.Context, l tasks.Ledger, metadata map[string]string, limit int) ([]tasks.Task, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	return collect(ctx, ps.pool, `SELECT `+columns+` FROM `+table+` WHERE `+ledgerWhere(l)+`
+ AND t.status='pending' AND t.assignee IS NULL AND t.metadata @> $3::jsonb
+ AND NOT EXISTS(SELECT 1 FROM conversations.task_blocker e JOIN conversations.tasks b ON b.id=e.blocker_id
+ WHERE e.task_id=t.id AND b.status NOT IN ('completed','dropped')) ORDER BY t.handle LIMIT $4`, l.OwnerUserID, l.Scope, metadataOrEmpty(metadata), limit)
+}
+
+func (ps *PostgresStore) Ledgers(ctx context.Context, owner, under string) ([]tasks.LedgerSummary, error) {
+	sql := `SELECT t.scope::text,t.status,count(*) FROM ` + table + ` WHERE ` + ownerWhere(owner, 1)
+	args := []any{owner}
+	if under != "" {
+		sql += ` AND t.scope <@ $2::text::ltree`
+		args = append(args, under)
+	}
+	rows, err := ps.pool.Query(ctx, sql+` GROUP BY t.scope,t.status ORDER BY t.scope::text`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []tasks.LedgerSummary
+	for rows.Next() {
+		var scope string
+		var s tasks.Status
+		var n int
+		if err = rows.Scan(&scope, &s, &n); err != nil {
+			return nil, err
+		}
+		if len(out) == 0 || out[len(out)-1].Ledger.Scope != scope {
+			out = append(out, tasks.LedgerSummary{Ledger: tasks.Ledger{OwnerUserID: owner, Scope: scope}, Counts: make(map[tasks.Status]int)})
+		}
+		out[len(out)-1].Counts[s] = n
+	}
+	return out, rows.Err()
 }

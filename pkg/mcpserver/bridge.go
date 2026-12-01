@@ -25,12 +25,8 @@ type Options struct {
 	// lives here rather than in the blueprint.
 	Descriptions map[string]string
 
-	// ResolveConversationID supplies the conversation id the task_* tools
-	// scope by. It is called on EVERY tool call, including tools that never
-	// read the id — a generic bridge cannot see which tools need it — so a
-	// resolver with an expensive lookup must memoize. The daemon's resolver
-	// (the mcpLedger) already caches per user. An error is returned to the
-	// caller as a tool error, not as a transport error.
+	// ResolveConversationID supplies optional conversation provenance to tools.
+	// It runs for every tool call. An error is returned as a tool error.
 	ResolveConversationID func(context.Context) (string, error)
 
 	// RegisterSession, when non-nil, is invoked with the calling session on

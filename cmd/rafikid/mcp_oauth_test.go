@@ -489,7 +489,7 @@ func TestMcpOAuthPolicyIsCheckedWithoutCredentials(t *testing.T) {
 // off to register and log in against a daemon that cannot receive it.
 func TestMcpOAuthOwnFaceAdvertisesNoProtectedResourceMetadata(t *testing.T) {
 	c := assert.NewCollecting(t)
-	face := newMCPFace(slog.Default(), nil, nil, "test")
+	face := newMCPFace(slog.Default(), nil, "test")
 	face.SetController(&Controller{})
 
 	path, handler := face.Routes()

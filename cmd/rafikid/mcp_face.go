@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -13,13 +12,11 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"go.graveland.dev/rafiki/pkg/capture"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/mcpserver"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/quota"
 	"go.graveland.dev/rafiki/pkg/server"
-	"go.graveland.dev/rafiki/pkg/tasks"
 	"go.graveland.dev/rafiki/pkg/users"
 )
 
@@ -38,19 +35,11 @@ const mcpFacePath = "/mcp"
 // late wiring rather than passed to the constructor.
 type mcpFace struct {
 	logger  *slog.Logger
-	ledger  *mcpLedger
 	quota   *quota.Store
 	version string
 
 	mu   sync.RWMutex
 	ctrl *Controller
-
-	// fallbackTasks backs the task_* tools when the Controller carries no
-	// store (no database). Built once, so tasks survive between requests —
-	// scoped per user by the mcpLedger's synthetic key — and lost on
-	// restart: the degradation BuildRuntime documents for a pool-less agent.
-	fallbackTasks   tasks.Store
-	fallbackTasksMu sync.Mutex
 
 	// sessions binds each Mcp-Session-Id to the caller that initialized it.
 	// The SDK's own hijack guard never fires here — see sessionOwnedBy — so
@@ -118,10 +107,9 @@ type sessionActivity struct {
 	last     time.Time
 }
 
-func newMCPFace(logger *slog.Logger, capture *capture.CaptureStore, quotaStore *quota.Store, ver string) *mcpFace {
+func newMCPFace(logger *slog.Logger, quotaStore *quota.Store, ver string) *mcpFace {
 	return &mcpFace{
 		logger:   logger,
-		ledger:   newMCPLedger(capture),
 		quota:    quotaStore,
 		version:  ver,
 		sessions: make(map[string]principal),
@@ -490,14 +478,9 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	if isChild {
 		conversations = newMCPChildConversationReader(r.Context(), ctrl, id.ChildID)
 	}
-	// A user credential's task tools read the per-user ledger taskStoreFor
-	// resolves; a child caller reads its OWN ledger (below), never its owner's.
-	resolveConversation := func(ctx context.Context) (string, error) {
-		return f.ledger.ConversationID(ctx, owner)
-	}
 	opts := tools.ToolOpts{
 		Agents:        spawner,
-		Tasks:         f.taskStoreFor(ctrl),
+		OwnerUserID:   owner.UserID,
 		Quota:         quotaReader,
 		Conversations: conversations,
 	}
@@ -509,25 +492,8 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	// same nil-means-decline rule Agents follows).
 	if isChild {
 		opts.Parent = newParentReporter(ctrl, id.ChildID)
-		// The task ledger is the caller's own: keyed by its child id and
-		// publishing tasks_changed on its bus, so a sibling's task_add is
-		// invisible here and the operator sees the work where it is done.
-		// tasksFor returns a nil interface on a daemon with no ledger at all,
-		// and the face-wide in-memory store stays the fallback for that case.
-		if childTasks := ctrl.tasksFor(id.ChildID); childTasks != nil {
-			opts.Tasks = childTasks
-		}
-		childID := id.ChildID
-		resolveConversation = func(ctx context.Context) (string, error) {
-			if ctrl.st == nil {
-				return "", fmt.Errorf("child %s is not registered", childID)
-			}
-			snap, ok := ctrl.st.Get(childID)
-			if !ok {
-				return "", fmt.Errorf("child %s is not registered", childID)
-			}
-			return ctrl.ensureLedgerConversation(ctx, snap)
-		}
+		opts.Tasks = ctrl.tasksFor(id.ChildID)
+		opts.ChildID = id.ChildID
 		// The schedule tools, bound to THIS child like Parent above — the
 		// tool methods take no child id. The budget gate earlier in this
 		// function already wraps them.
@@ -674,12 +640,11 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	}
 
 	return mcpserver.New(mcpserver.Options{
-		Tools:                 toolset,
-		Descriptions:          mcpToolDescriptions,
-		ResolveConversationID: resolveConversation,
-		ServerOptions:         settlementHooksFor(owner, track),
-		RegisterSession:       settlementRegistrationFor(owner, track),
-		Version:               f.version,
+		Tools:           toolset,
+		Descriptions:    mcpToolDescriptions,
+		ServerOptions:   settlementHooksFor(owner, track),
+		RegisterSession: settlementRegistrationFor(owner, track),
+		Version:         f.version,
 	})
 }
 
@@ -741,33 +706,6 @@ func (f *mcpFace) controller() *Controller {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	return f.ctrl
-}
-
-// taskStoreFor returns the Controller's ledger, falling back to a face-wide
-// in-memory store when the Controller has none. ToolOpts.Tasks is never nil:
-// the task_* tools do not nil-check it.
-//
-// This is the USER caller's ledger — one per user, shared by every session that
-// user opens. A child caller gets its own instead (getServer's isChild branch,
-// Controller.tasksFor), which is why this remains the answer only for a user
-// credential and for the fallback.
-//
-// Pairing assumption: the mcpLedger's DB-less fallback key "user:<id>" is only
-// ever fed to a store that accepts it — the nil-ness of ctrl.tasks and of the
-// ledger's capture store move together today. A future config with a nil
-// capture store beside a Postgres task store would feed "user:<id>" into a
-// UUID NOT NULL column (migrations/0001_baseline), so the two must stay
-// paired.
-func (f *mcpFace) taskStoreFor(ctrl *Controller) tasks.Store {
-	if ctrl.tasks != nil {
-		return ctrl.tasks
-	}
-	f.fallbackTasksMu.Lock()
-	defer f.fallbackTasksMu.Unlock()
-	if f.fallbackTasks == nil {
-		f.fallbackTasks = tasks.NewMemoryStore()
-	}
-	return f.fallbackTasks
 }
 
 // mcpBlueprints is the agent-control surface's tool set: the spawner verbs,

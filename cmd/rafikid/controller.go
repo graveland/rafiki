@@ -2143,16 +2143,17 @@ func (c *Controller) inheritSkipDerivedIndex(req protocol.SpawnRequest) protocol
 // never killed for a bookkeeping miss), so without this check a typo'd handle
 // started a child and left the ledger untouched with nothing said to the
 // caller. Checked before the child exists, so a refusal writes nothing.
-func (c *Controller) checkTaskHandle(ctx context.Context, req protocol.SpawnRequest) error {
-	if req.Task == "" || c.tasks == nil || req.SpawnerConversationID == "" {
+func (c *Controller) checkTaskHandle(ctx context.Context, req protocol.SpawnRequest, owner string) error {
+	if req.Task == "" || c.tasks == nil || req.ParentChildID == "" {
 		return nil
 	}
-	rows, err := c.tasks.List(ctx, tasks.ListFilter{ConversationID: req.SpawnerConversationID})
+	ledger := tasks.ChildLedger(owner, req.ParentChildID)
+	rows, err := c.tasks.List(ctx, tasks.ListFilter{Ledger: &ledger})
 	if err != nil {
 		return fmt.Errorf("check task handle %q: %w", req.Task, err)
 	}
 	for _, r := range rows {
-		if r.Handle == req.Task {
+		if r.Handle == req.Task || r.Name == req.Task {
 			return nil
 		}
 	}
@@ -2483,7 +2484,8 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		notifyPolicy = ""
 	}
 
-	if err := c.checkTaskHandle(ctx, req); err != nil {
+	taskOwner, _ := c.OwnerUserIDForChild(req.ParentChildID)
+	if err := c.checkTaskHandle(ctx, req, taskOwner); err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
 
@@ -2918,9 +2920,9 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// The assignment publishes on the SPAWNER's bus (ParentChildID), and
 	// SpawnRequest.Task is honoured only under a parent: without one there is
 	// no conversation the notice belongs to.
-	if req.Task != "" && req.ParentChildID != "" && c.tasks != nil && req.SpawnerConversationID != "" {
+	if req.Task != "" && req.ParentChildID != "" && c.tasks != nil {
 		assignCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		if _, err := c.tasksFor(req.ParentChildID).Assign(assignCtx, req.SpawnerConversationID, req.Task, childID); err != nil {
+		if _, err := c.tasksFor(req.ParentChildID).Assign(assignCtx, tasks.ChildLedger(taskOwner, req.ParentChildID), req.Task, childID); err != nil {
 			// Best-effort, and deliberately not fatal: the child is already
 			// running, and killing a healthy agent because a bookkeeping row
 			// would not update trades a recoverable inconsistency for an
@@ -5746,22 +5748,15 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	// child teardown. The cost of failure is that rows stay in_progress
 	// behind a dead child, which is recoverable.
 	//
-	// The rows this orphans are the dead child's own, but they live in its
-	// PARENT's ledger, so the notice goes on the parent's bus when there is a
-	// registered parent to receive it; a child whose parent is gone (or that
-	// never had one) is swept without announcing to a bus nobody reads.
-	//
-	// The parent comes from the store's own resolver rather than the label
-	// directly, so a record still carrying the pre-rename parent label is
-	// announced like every other parent walk in the daemon sees it.
 	if c.tasks != nil {
 		sweepCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		ledger := c.tasks
-		if parentID, ok := c.st.ParentOf(childID); ok {
-			if _, live := c.st.Get(parentID); live {
-				ledger = c.tasksFor(parentID)
+		ledger := tasks.Notifying(c.tasks, func(n tasks.Notice) {
+			if childID, ok := strings.CutPrefix(n.Ledger.Scope, "child."); ok {
+				if _, registered := c.st.Get(childID); registered {
+					c.publishTasksChanged(childID, n)
+				}
 			}
-		}
+		})
 		if rows, err := ledger.OrphanAssigned(sweepCtx, childID); err != nil {
 			slog.Warn("orphan task sweep failed; tasks remain in_progress",
 				"childId", childID, "error", err)
@@ -6497,44 +6492,46 @@ func parseEventType(frame []byte, hdr any) error {
 	return json.Unmarshal(frame, hdr)
 }
 
-// TaskList queries the task ledger for the ListTasks RPC.
-//
-// No conversation scope: this verb answers "what is every agent doing",
-// which is a cross-conversation question. The dispatcher clamps Limit before
-// calling, and the store applies it after sorting, which is what keeps the
-// response inside protocol.MaxFrameBytes.
-//
-// OwnerChildID names the ledger OWNED by a child, resolved by LOOKUP
-// (conversationIDForChild) — the conversation the child's engine minted, or
-// the row the proxy captured. A read never creates a conversation row, so an
-// unknown child, or one whose conversation does not exist yet, answers an
-// empty ledger rather than ensureLedgerConversation's row. ChildID stays the
-// assignee filter and narrows that ledger as it would any other.
+// TaskList queries the requested child ledger or the operator's cross-ledger view.
 func (c *Controller) TaskList(ctx context.Context, req protocol.TaskListRequest) ([]tasks.Task, error) {
 	if c.tasks == nil {
-		return nil, &connectapi.ControllerError{
-			Code:    protocol.ErrNoAgentDB,
-			Message: "task ledger unavailable: no database configured",
-		}
+		return nil, &connectapi.ControllerError{Code: protocol.ErrNoAgentDB, Message: "task ledger unavailable: no database configured"}
 	}
-
-	f := tasks.ListFilter{
-		ConversationID: req.ConversationID,
-		Assignee:       req.ChildID,
-		Status:         tasks.Status(req.Status),
-		IncludeDropped: req.All,
-		Limit:          req.Limit,
-	}
+	f := tasks.ListFilter{Assignee: req.ChildID, Status: tasks.Status(req.Status), IncludeDropped: req.All, Limit: req.Limit}
 	if req.OwnerChildID != "" {
-		snap, ok := c.st.Get(req.OwnerChildID)
+		if _, ok := c.st.Get(req.OwnerChildID); !ok {
+			return nil, nil
+		}
+		owner, _ := c.OwnerUserIDForChild(req.OwnerChildID)
+		l := tasks.ChildLedger(owner, req.OwnerChildID)
+		f.Ledger = &l
+	} else if req.ConversationID != "" {
+		resolver, ok := c.tasks.(interface {
+			LedgerForConversation(context.Context, string) (tasks.Ledger, bool, error)
+		})
 		if !ok {
 			return nil, nil
 		}
-		convID := c.conversationIDForChild(snap)
-		if convID == "" {
-			return nil, nil
+		l, found, err := resolver.LedgerForConversation(ctx, req.ConversationID)
+		if err != nil || !found {
+			return nil, err
 		}
-		f.ConversationID = convID
+		// Check the selected target too. A second join arm can resolve a different
+		// child than the authorization's conversation lookup in an ambiguous row.
+		childID, _ := strings.CutPrefix(l.Scope, "child.")
+		if sc := c.childScopeFor(ctx); sc != nil && childID != sc.ChildID() && sc.Authorize(childID) != nil {
+			return nil, &connectapi.ControllerError{Code: protocol.ErrPermissionDenied, Message: "task ledger is outside your child subtree"}
+		}
+		if g := c.ownerGuardFor(ctx); g != nil {
+			if err := g.Authorize(childID); err != nil {
+				return nil, err
+			}
+			owner, _ := c.OwnerUserIDForChild(childID)
+			if l.OwnerUserID != owner {
+				return nil, &connectapi.ControllerError{Code: protocol.ErrPermissionDenied, Message: "task ledger is not owned by you"}
+			}
+		}
+		f.Ledger = &l
 	}
 	return c.tasks.List(ctx, f)
 }

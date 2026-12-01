@@ -664,25 +664,7 @@ func (s *controllerSpawner) Spawn(ctx context.Context, spec tools.SpawnSpec) (to
 	if cwd == "" {
 		cwd = self.Cwd
 	}
-	// SpawnerConversationID lets Controller.Spawn resolve the handle against
-	// the CALLER's ledger rather than the new child's, which does not have one
-	// yet. It is resolved only when a handle is named: for a claude child the
-	// resolution CREATES that child's ledger row, and a spawn that assigns
-	// nothing must not mint one. A fundi caller's row may not exist yet (its
-	// engine has not started), and resolving then leaves the field empty, which
-	// is the same no-assignment outcome it had before.
-	spawnerConversationID := ""
-	if spec.Task != "" {
-		convID, err := s.c.ensureLedgerConversation(ctx, self)
-		if err != nil {
-			// ensureLedgerConversation's error already names the child and the
-			// reason; re-wrapping it would repeat the phrase.
-			return tools.AgentInfo{}, err
-		}
-		spawnerConversationID = convID
-	}
-
-	req := agentSpawnRequest(kind, cwd, s.selfID, spawnerConversationID, spec)
+	req := agentSpawnRequest(kind, cwd, s.selfID, spec)
 	// The owner id is the caller's own row's, read from the same fetch that
 	// supplied Cwd: stored state, never a tool argument. An empty id is the
 	// anonymous-chain shape and stamps nothing, exactly as an empty identity
@@ -714,23 +696,22 @@ var _ tasks.Status
 
 // agentSpawnRequest maps a SpawnSpec onto the framed request. Extracted so the
 // field mapping is testable without a Controller behind it.
-func agentSpawnRequest(kind, cwd, selfID, spawnerConversationID string, spec tools.SpawnSpec) protocol.SpawnRequest {
+func agentSpawnRequest(kind, cwd, selfID string, spec tools.SpawnSpec) protocol.SpawnRequest {
 	req := protocol.SpawnRequest{
-		Kind:                  kind,
-		Name:                  spec.Name,
-		Model:                 spec.Model,
-		Cwd:                   cwd,
-		ParentChildID:         selfID,
-		Task:                  spec.Task,
-		SpawnerConversationID: spawnerConversationID,
-		MaxDepth:              spec.MaxDepth,
-		MaxCost:               spec.MaxCost,
-		MaxChildren:           spec.MaxChildren,
-		ExecutorSelector:      spec.ExecutorSelector,
-		Executors:             spec.Executors,
-		WorkspaceMode:         spec.WorkspaceMode,
-		ForkFrom:              forkFromRequest(spec.ForkFrom),
-		FromTag:               spec.FromTag,
+		Kind:             kind,
+		Name:             spec.Name,
+		Model:            spec.Model,
+		Cwd:              cwd,
+		ParentChildID:    selfID,
+		Task:             spec.Task,
+		MaxDepth:         spec.MaxDepth,
+		MaxCost:          spec.MaxCost,
+		MaxChildren:      spec.MaxChildren,
+		ExecutorSelector: spec.ExecutorSelector,
+		Executors:        spec.Executors,
+		WorkspaceMode:    spec.WorkspaceMode,
+		ForkFrom:         forkFromRequest(spec.ForkFrom),
+		FromTag:          spec.FromTag,
 		// A model that asks for a name one of its live workers already has
 		// gets name-2 rather than a refusal it can do nothing useful with. Set
 		// HERE only: every operator surface refuses a taken name.
