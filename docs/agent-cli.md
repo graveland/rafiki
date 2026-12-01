@@ -1308,8 +1308,8 @@ rafiki memory status
   document with `--meta '{"ref":"..."}'`. `--valid-until` sets the expiry;
   omitting it clears any existing expiry. `--expect-version 0` is create-only.
   To update a fetched row, pass `--expect-memory-id UUID` and its positive
-  `--expect-version N`. These two guarded forms use distinct RPCs that fail
-  without writing on older daemons. A version-only put uses the legacy route;
+  `--expect-version N`. Both forms use `PutMemoryGuarded`, which
+  fails without writing on older daemons. A version-only put uses the legacy route;
   omitting both guards is unconditional.
 - **`memory edit`** replaces one exact, unique match; **`memory append`** adds
   text to the body; **`memory verify`** refreshes the verification timestamp

@@ -50,7 +50,7 @@ func TestMemoryRPCAdmission(t *testing.T) {
 		return c.PutMemoryGuarded(ctx, authorize(tok, connect.NewRequest(&pb.PutMemoryRequest{Path: "rpc", Name: "note", Body: body, ExpectMemoryId: id, ExpectVersion: version})))
 	}
 	create := func(tok string, version *int64, id *string) error {
-		_, err := c.CreateMemory(ctx, authorize(tok, connect.NewRequest(&pb.PutMemoryRequest{Path: "rpc", Name: "create-guard", Body: "first", ExpectVersion: version, ExpectMemoryId: id})))
+		_, err := c.PutMemoryGuarded(ctx, authorize(tok, connect.NewRequest(&pb.PutMemoryRequest{Path: "rpc", Name: "create-guard", Body: "first", ExpectVersion: version, ExpectMemoryId: id})))
 		return err
 	}
 	t.Run("PutMemoryGuarded", func(t *testing.T) {
@@ -77,7 +77,7 @@ func TestMemoryRPCAdmission(t *testing.T) {
 		a.Eq("mine guarded", saved.Msg.GetMemory().GetBody())
 		a.Eq(child, saved.Msg.GetMemory().GetUpdatedByChildId())
 	})
-	t.Run("CreateMemory", func(t *testing.T) {
+	t.Run("PutMemoryGuardedCreate", func(t *testing.T) {
 		a := assert.NewAborting(t)
 		a.Eq(connect.CodePermissionDenied, connect.CodeOf(create(bootToken, new(int64), nil)))
 		a.Eq(connect.CodeInvalidArgument, connect.CodeOf(create(childToken, nil, nil)))

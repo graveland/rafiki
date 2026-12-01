@@ -19,15 +19,8 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 )
 
-func (s *treeTestControl) PutMemoryGuarded(_ context.Context, req *connect.Request[rafikiv1.PutMemoryRequest]) (*connect.Response[rafikiv1.PutMemoryResponse], error) {
-	return s.saveMemory(req.Msg)
-}
-
-func (s *treeTestControl) CreateMemory(_ context.Context, req *connect.Request[rafikiv1.PutMemoryRequest]) (*connect.Response[rafikiv1.PutMemoryResponse], error) {
-	return s.saveMemory(req.Msg)
-}
-
-func (s *treeTestControl) saveMemory(req *rafikiv1.PutMemoryRequest) (*connect.Response[rafikiv1.PutMemoryResponse], error) {
+func (s *treeTestControl) PutMemoryGuarded(_ context.Context, wire *connect.Request[rafikiv1.PutMemoryRequest]) (*connect.Response[rafikiv1.PutMemoryResponse], error) {
+	req := wire.Msg
 	s.put = append(s.put, req)
 	if s.cas && s.fresh != nil {
 		if req.GetExpectVersion() != s.fresh.GetVersion() || (req.ExpectMemoryId != nil && req.GetExpectMemoryId() != s.fresh.GetId()) {

@@ -301,19 +301,16 @@ func (s *Server) PutMemory(
 	return connect.NewResponse(&rafikiv1.PutMemoryResponse{Memory: memoryRow(mem)}), nil
 }
 
-// These routes require the preconditions before calling the shared atomic put.
-// Clients must not route guarded edits through a procedure that accepts an
-// unconditional write: an older server could ignore their guard fields.
+// A separate route lets old daemons refuse rather than ignore guard fields.
 func (s *Server) PutMemoryGuarded(ctx context.Context, req *connect.Request[rafikiv1.PutMemoryRequest]) (*connect.Response[rafikiv1.PutMemoryResponse], error) {
-	if req.Msg.GetExpectVersion() <= 0 || req.Msg.GetExpectMemoryId() == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("guarded memory update requires expect_memory_id and a positive expect_version"))
-	}
-	return s.PutMemory(ctx, req)
-}
-
-func (s *Server) CreateMemory(ctx context.Context, req *connect.Request[rafikiv1.PutMemoryRequest]) (*connect.Response[rafikiv1.PutMemoryResponse], error) {
-	if req.Msg.ExpectVersion == nil || req.Msg.GetExpectVersion() != 0 || req.Msg.ExpectMemoryId != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("memory creation requires expect_version = 0 and no expect_memory_id"))
+	m := req.Msg
+	switch {
+	case m.ExpectVersion == nil || m.GetExpectVersion() < 0:
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("guarded memory put requires a nonnegative expect_version"))
+	case m.GetExpectVersion() == 0 && m.ExpectMemoryId != nil:
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("create-only memory put requires no expect_memory_id"))
+	case m.GetExpectVersion() > 0 && m.GetExpectMemoryId() == "":
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("guarded memory update requires expect_memory_id"))
 	}
 	return s.PutMemory(ctx, req)
 }

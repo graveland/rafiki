@@ -183,8 +183,8 @@ selected memory's metadata and outline. Open a memory to read its full body
 without updating its last-read time. A truncated legacy preview is labeled
 as such and shows the full byte size. The browser requires a user owner. With
 a token-less local profile it refuses to open; use `rafiki tasks` for unowned
-ledgers. Body and expiry edits use `PutMemoryGuarded`; new drafts use
-`CreateMemory`. If the daemon lacks either route, the browser retains the
+ledgers. Body edits, expiry edits, and new drafts use `PutMemoryGuarded`.
+If the daemon lacks that route, the browser retains the
 draft and asks you to upgrade, without trying the legacy write route.
 
 | Key | Action |

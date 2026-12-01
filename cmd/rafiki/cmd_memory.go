@@ -166,11 +166,8 @@ func newMemoryPutCmd() *cobra.Command {
 			client := ep.control()
 			put := client.PutMemory
 			guarded := req.ExpectMemoryId != nil || (req.ExpectVersion != nil && req.GetExpectVersion() == 0)
-			switch {
-			case req.ExpectMemoryId != nil:
+			if guarded {
 				put = client.PutMemoryGuarded
-			case guarded:
-				put = client.CreateMemory
 			}
 			resp, err := put(cmdCtx(cmd), connect.NewRequest(req))
 			if guarded && connect.CodeOf(err) == connect.CodeUnimplemented {

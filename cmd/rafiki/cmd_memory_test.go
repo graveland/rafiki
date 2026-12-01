@@ -57,7 +57,7 @@ func TestMemoryCLIFlags(t *testing.T) {
 	_, err = run("put", "project", "note", "--body", "body", "--expect-version", "0")
 	ck.NoError(err)
 	create := (<-stub.requests).(memoryCLIWrite)
-	ck.Eq("CreateMemory", create.method)
+	ck.Eq("PutMemoryGuarded", create.method)
 	ck.NotNil(create.req.ExpectVersion)
 	ck.Eq(int64(0), create.req.GetExpectVersion())
 	_, err = run("put", "project", "note", "--body", "body")
@@ -178,11 +178,6 @@ type memoryCLIWrite struct {
 
 func (s *memoryCLIStub) PutMemoryGuarded(_ context.Context, req *connect.Request[pb.PutMemoryRequest]) (*connect.Response[pb.PutMemoryResponse], error) {
 	s.requests <- memoryCLIWrite{"PutMemoryGuarded", req.Msg}
-	return memoryCLIResponse(req.Msg), nil
-}
-
-func (s *memoryCLIStub) CreateMemory(_ context.Context, req *connect.Request[pb.PutMemoryRequest]) (*connect.Response[pb.PutMemoryResponse], error) {
-	s.requests <- memoryCLIWrite{"CreateMemory", req.Msg}
 	return memoryCLIResponse(req.Msg), nil
 }
 

@@ -217,11 +217,7 @@ func (c *Cockpit) saveTreeEdit(edit treeEdit) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		r := treeSaveResult{attempt: attempt}
-		put := client.PutMemoryGuarded
-		if edit.create {
-			put = client.CreateMemory
-		}
-		_, err := put(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{
+		_, err := client.PutMemoryGuarded(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{
 			Path: base.GetPath(), Name: base.GetName(), Body: edit.body,
 			MetaJson: base.GetMetaJson(), ValidUntil: validUntil, ExpectVersion: &version, ExpectMemoryId: id,
 		}))
