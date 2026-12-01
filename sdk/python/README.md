@@ -466,8 +466,11 @@ not hold is an error (`not_found`), never an empty page.
 environment, without a running daemon or database. Other `TestPythonSDK*` tests
 also cover the transport and drive a scratch daemon.
 
-The Go harness uses `uv` to sync runtime and test dependencies from `uv.lock`
-into a user-cache venv. Set `RAFIKI_TEST_SDK_PYTHON` to use an interpreter with
+The Go harness uses `uv` and an installed Python to sync runtime and test
+requirements from `uv.lock` into a user-cache venv. The cache key includes the
+lock, `pyproject.toml`, and the selected base interpreter. Completed venvs are
+reused without syncing again, so a gate cannot change another gate's running
+interpreter. Set `RAFIKI_TEST_SDK_PYTHON` to use an interpreter with
 `httpx` and `pytest` instead. If neither `uv` nor an override is available, the
 Go test skips and `make test` prints a warning. An explicit override that
 cannot run the suite fails the test. Use `go test ./test/integration -v -run

@@ -81,25 +81,6 @@ var (
 	pythonSDKUnitChecked bool
 )
 
-func buildSDKVenv() (python, skip string) {
-	uv, err := exec.LookPath("uv")
-	if err != nil {
-		return "", fmt.Sprintf("sdk/python tests skipped: no uv on PATH (%v); install uv, or set RAFIKI_TEST_SDK_PYTHON to an interpreter with httpx and pytest", err)
-	}
-	cache, err := os.UserCacheDir()
-	if err != nil {
-		return "", fmt.Sprintf("sdk/python tests skipped: no user cache dir for the SDK venv (%v)", err)
-	}
-	venv := filepath.Join(cache, "rafiki", "test-sdk-venv")
-	cmd := exec.Command(uv, "sync", "--quiet", "--frozen", "--no-install-project", "--group", "dev")
-	cmd.Dir = filepath.Join(repoRoot, "sdk", "python")
-	cmd.Env = append(os.Environ(), "UV_PROJECT_ENVIRONMENT="+venv)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Sprintf("sdk/python tests skipped: uv could not prepare the SDK Python environment (%v): %s", err, strings.TrimSpace(string(out)))
-	}
-	return filepath.Join(venv, "bin", "python"), ""
-}
-
 // Read test and SDK inputs during m.Run, so edits invalidate a cached Go pass.
 func TestPythonSDKUnitTests(t *testing.T) {
 	trackInputsOnce.Do(openBuildInputs)
