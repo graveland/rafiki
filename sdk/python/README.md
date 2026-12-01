@@ -477,8 +477,13 @@ reused without syncing again, so a gate cannot change another gate's running
 interpreter. Set `RAFIKI_TEST_SDK_PYTHON` to use an interpreter with
 `httpx` and `pytest` instead. If neither `uv` nor an override is available, the
 Go test skips and `make test` prints a warning. An explicit override that
-cannot run the suite fails the test. Use `go test ./test/integration -v -run
-'^TestPythonSDKUnitTests$'` from the repo root for the exact result or skip reason.
+cannot run the suite fails the test. A published `ready` link without an
+executable `bin/python` also fails the test instead of skipping. The harness
+leaves the link and its environment untouched. With no SDK tests running,
+remove the invalid `ready` link named in the error so `uv` can build a new
+environment, or use `RAFIKI_TEST_SDK_PYTHON`. To check the current environment
+without reusing a cached Go test result, run `go test ./test/integration
+-count=1 -v -run '^TestPythonSDKUnitTests$'` from the repo root.
 
 Run only the Python tests without building the Go harness: `cd sdk/python &&
 uv run --frozen pytest`.

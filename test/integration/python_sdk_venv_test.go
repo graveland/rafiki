@@ -34,16 +34,21 @@ func (in sdkVenvInputs) cachePath(cache, interpreter string) string {
 	return filepath.Join(cache, "rafiki", "test-sdk-venvs", fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
 }
 
-func buildSDKVenv() (python, skip string) {
+var errSDKVenvReady = errors.New("unusable SDK venv ready link")
+
+func buildSDKVenv() (python, skip string, fatal error) {
 	uv, err := exec.LookPath("uv")
 	if err != nil {
-		return "", fmt.Sprintf("sdk/python tests skipped: no uv on PATH (%v); install uv, or set RAFIKI_TEST_SDK_PYTHON to an interpreter with httpx and pytest", err)
+		return "", fmt.Sprintf("sdk/python tests skipped: no uv on PATH (%v); install uv, or set RAFIKI_TEST_SDK_PYTHON to an interpreter with httpx and pytest", err), nil
 	}
 	python, err = prepareSDKVenv(uv)
-	if err != nil {
-		return "", fmt.Sprintf("sdk/python tests skipped: could not prepare the SDK Python environment: %v", err)
+	if errors.Is(err, errSDKVenvReady) {
+		return "", "", err
 	}
-	return python, ""
+	if err != nil {
+		return "", fmt.Sprintf("sdk/python tests skipped: could not prepare the SDK Python environment: %v", err), nil
+	}
+	return python, "", nil
 }
 
 func prepareSDKVenv(uv string) (string, error) {
@@ -88,7 +93,7 @@ func prepareSDKVenv(uv string) (string, error) {
 	}
 	// The executable path and metadata distinguish version/ABI installations,
 	// including an interpreter replaced in place by the system package manager.
-	interpreter := fmt.Sprintf("%q:%d:%d", base, info.Size(), info.ModTime().UnixNano())
+	interpreter := sdkInterpreterIdentity(base, info)
 	return publishSDKVenv(in.cachePath(cache, interpreter), func(venv string) error {
 		args := append(strings.Fields(sdkUVSync), "--python", base)
 		cmd := sdkUVCommand(uv, project, args...)
@@ -98,6 +103,10 @@ func prepareSDKVenv(uv string) (string, error) {
 		}
 		return nil
 	})
+}
+
+func sdkInterpreterIdentity(base string, info fs.FileInfo) string {
+	return fmt.Sprintf("%q:%d:%d", base, info.Size(), info.ModTime().UnixNano())
 }
 
 func sdkUVCommand(uv, project string, args ...string) *exec.Cmd {
@@ -129,11 +138,20 @@ func publishSDKVenv(root string, syncVenv func(string) error) (string, error) {
 	ready := filepath.Join(root, "ready")
 	resolve := func() (string, error) {
 		name, err := os.Readlink(ready)
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			return "", err
 		}
-		return exec.LookPath(filepath.Join(root, name, "bin", "python"))
+		if err != nil {
+			return "", fmt.Errorf("%w %q: %v", errSDKVenvReady, ready, err)
+		}
+		python, err := exec.LookPath(filepath.Join(root, name, "bin", "python"))
+		if err != nil {
+			return "", fmt.Errorf("%w %q (target %q): %v", errSDKVenvReady, ready, name, err)
+		}
+		return python, nil
 	}
+	// Only an absent ready entry permits a build. An unusable target is not
+	// an absent entry, and replacing it could race readers of the old venv.
 	if python, err := resolve(); !errors.Is(err, fs.ErrNotExist) {
 		return python, err
 	}
@@ -163,6 +181,67 @@ func publishSDKVenv(root string, syncVenv func(string) error) (string, error) {
 	}
 	keep = true
 	return resolve()
+}
+
+func TestPythonSDKVenvBrokenReadyFailsGate(t *testing.T) {
+	trackInputsOnce.Do(openBuildInputs)
+	ck := assert.NewAborting(t)
+	// Isolate the SDK cache without redownloading or rebuilding Go dependencies.
+	out, err := exec.CommandContext(t.Context(), "go", "env", "GOCACHE", "GOMODCACHE").Output()
+	ck.NoError(err)
+	caches := strings.Split(strings.TrimSpace(string(out)), "\n")
+	ck.Len(caches, 2)
+	t.Setenv("GOCACHE", caches[0])
+	t.Setenv("GOMODCACHE", caches[1])
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", home)
+	t.Setenv("TMPDIR", home)
+	t.Setenv("RAFIKI_TEST_SDK_PYTHON", "")
+	t.Setenv("PATH", home+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// Supply a candidate that can be built but cannot claim an occupied ready
+	// link. The subprocess runs the actual SDK gate without needing uv or Python.
+	base := filepath.Join(home, "base-python")
+	ck.NoError(os.WriteFile(base, []byte("#!/bin/sh\nexit 1\n"), 0o700))
+	t.Setenv("SDK_VENV_TEST_BASE", base)
+	ck.NoError(os.WriteFile(filepath.Join(home, "uv"), []byte(`#!/bin/sh
+set -eu
+case "$1" in
+    python) printf '%s\n' "$SDK_VENV_TEST_BASE" ;;
+    sync) /bin/mkdir "$UV_PROJECT_ENVIRONMENT/bin"
+          /bin/ln -s "$SDK_VENV_TEST_BASE" "$UV_PROJECT_ENVIRONMENT/bin/python" ;;
+    *) exit 2 ;;
+esac
+`), 0o700))
+	info, err := os.Stat(base)
+	ck.NoError(err)
+	manifest, err := os.ReadFile(filepath.Join(repoRoot, "sdk", "python", "pyproject.toml"))
+	ck.NoError(err)
+	lock, err := os.ReadFile(filepath.Join(repoRoot, "sdk", "python", "uv.lock"))
+	ck.NoError(err)
+	cache, err := os.UserCacheDir()
+	ck.NoError(err)
+	root := (sdkVenvInputs{manifest: manifest, lock: lock}).cachePath(cache, sdkInterpreterIdentity(base, info))
+	ck.NoError(os.MkdirAll(filepath.Join(root, "env-stale", "bin"), 0o700))
+	ready := filepath.Join(root, "ready")
+	ck.NoError(os.Symlink("env-stale", ready))
+
+	testBin, err := os.Executable()
+	ck.NoError(err)
+	cmd := exec.CommandContext(t.Context(), testBin, "-test.run=^TestPythonSDKUnitTests$", "-test.v")
+	out, err = cmd.CombinedOutput()
+	ck.Error(err, "the SDK gate must fail, not skip:\n%s", out)
+	ck.True(strings.Contains(string(out), "--- FAIL: TestPythonSDKUnitTests"), "%s", out)
+	ck.True(strings.Contains(string(out), "unusable SDK venv ready link"), "%s", out)
+	ck.True(strings.Contains(string(out), ready), "%s", out)
+	entries, err := os.ReadDir(root)
+	ck.NoError(err)
+	ck.Len(entries, 2, "do not replace or rebuild a published entry")
+	name, err := os.Readlink(ready)
+	ck.NoError(err)
+	ck.Eq("env-stale", name)
 }
 
 func TestPythonSDKVenvIdentity(t *testing.T) {

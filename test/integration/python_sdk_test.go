@@ -29,8 +29,9 @@ package integration_test
 //
 // The drivers and the daemon's script children use the same Python with
 // httpx. The unit suite also needs pytest. Without an override, uv prepares
-// the interpreter; unavailable setup is a named skip. `make test` warns
-// before the run when neither uv nor an override is configured.
+// the interpreter; unavailable setup is a named skip, but a broken ready
+// link fails the test. `make test` warns when neither uv nor an override is
+// configured.
 
 import (
 	"context"
@@ -66,7 +67,10 @@ func sdkPython(t *testing.T) string {
 		assert.NewAborting(t).NoError(err, "resolve RAFIKI_TEST_SDK_PYTHON before changing directory")
 		return abs
 	}
-	sdkVenvOnce.Do(func() { sdkVenvPython, sdkVenvSkip = buildSDKVenv() })
+	sdkVenvOnce.Do(func() { sdkVenvPython, sdkVenvSkip, sdkVenvErr = buildSDKVenv() })
+	if sdkVenvErr != nil {
+		t.Fatalf("could not prepare the SDK Python environment: %v", sdkVenvErr)
+	}
 	if sdkVenvSkip != "" {
 		t.Skip(sdkVenvSkip)
 	}
@@ -77,6 +81,7 @@ var (
 	sdkVenvOnce   sync.Once
 	sdkVenvPython string
 	sdkVenvSkip   string
+	sdkVenvErr    error
 	// Read by TestMain after all tests have settled.
 	pythonSDKUnitChecked bool
 )
