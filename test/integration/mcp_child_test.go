@@ -589,15 +589,24 @@ func TestMCPChildArgvFlagsSurviveDaraja(t *testing.T) {
 				}
 			}
 			c.Eq(1, appendFlags, "staged appendix flag count")
-			c.Eq(1, strings.Count(string(appendContent), wantPrompt), "caller appendix count")
+			prompt := string(appendContent)
+			c.Eq(1, strings.Count(prompt, wantPrompt), "caller appendix count")
+			const recallStart, schedulerStart = " If recall tools", " For work due at a TIME"
+			before, rest, found := strings.Cut(claudeargv.CoordinationPrompt, recallStart)
+			c.Require().True(found, "missing opening boundary of the recall nudge")
+			_, after, found := strings.Cut(rest, schedulerStart)
+			c.Require().True(found, "missing closing boundary of the recall nudge")
+			wantBase := before + schedulerStart + after + "\n\n" + wantPrompt
 			if tc.token != "" {
-				c.True(strings.HasPrefix(string(appendContent), claudeargv.CoordinationPrompt+"\n\n"+wantPrompt+"\n\n# Memory\n"), "eligible launch must carry full coordination, then caller appendix, then memory")
+				const memoryHeading = "\n\n# Memory\n"
+				memory, ok := strings.CutPrefix(prompt, wantBase+memoryHeading)
+				c.Require().True(ok, "eligible launch must carry coordination without the recall nudge, then caller appendix, then memory")
+				c.Eq(1, strings.Count(prompt, memoryHeading), "memory block count")
+				c.NotStrContains(prompt, recallStart, "the rendered memory block replaces the legacy recall nudge")
+				c.StrContains(memory, "Save durable facts with memory_put")
+				c.StrContains(memory, "read a body with memory_get")
 			} else {
-				before, rest, found := strings.Cut(claudeargv.CoordinationPrompt, " If recall tools")
-				c.Require().True(found, "missing opening boundary of the recall nudge")
-				_, after, found := strings.Cut(rest, " For work due at a TIME")
-				c.Require().True(found, "missing closing boundary of the recall nudge")
-				c.Eq(before+" For work due at a TIME"+after+"\n\n"+wantPrompt, string(appendContent), "ownerless launch must omit only memory guidance")
+				c.Eq(wantBase, prompt, "ownerless launch must omit only memory guidance")
 			}
 
 			// The same dump pins the security invariant on the real launch: the
