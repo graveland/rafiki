@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/inject"
@@ -43,12 +44,18 @@ func noteFragment(senderName, senderID, text string) string {
 // read. The refusals repeated here are defence in depth: this is the Controller
 // method other in-process callers reach, and an empty sender, target or text is
 // a zero value that must never be read as a default.
+//
+// The text is trimmed here rather than assumed trimmed, so the cap is checked
+// against what is actually delivered and whitespace alone is not a note. The
+// handler trims too; trimming twice is idempotent, and the wire behaviour is
+// unchanged.
 func (c *Controller) Note(ctx context.Context, senderID, targetID, text string) error {
 	if c.evbuf == nil || c.inboxStore == nil {
 		// Nothing durable to write to, and a note that reports success without
 		// one would be lost silently.
 		return errors.New("agent_note: the daemon has no durable inbox configured")
 	}
+	text = strings.TrimSpace(text)
 	if senderID == "" || targetID == "" || text == "" {
 		return errors.New("agent_note: sender, target and text are all required")
 	}

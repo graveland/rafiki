@@ -23,22 +23,32 @@ import (
 // records every fragment that reached the durable accept (so a test can prove a
 // REFUSED note stored nothing) and writes it to the in-memory store, so the
 // pending guard reads back exactly what the accept persisted.
+//
+// delay widens the window between the pending check and the store. The
+// concurrency test needs it: without it, a caller that read an empty pending set
+// usually stores before the next caller reads, so deleting Controller.noteMu
+// changes nothing on most runs and the test passes by luck. With a delay every
+// caller is already past Pending before the first row lands, which is the state
+// the mutex alone prevents.
 type noteAccepter struct {
 	mu    sync.Mutex
 	st    *inbox.Memory
 	rows  []inbox.Inbound
 	calls int
 	err   error
+	delay time.Duration
 }
 
 func (a *noteAccepter) Accept(ctx context.Context, in inbox.Inbound) (string, error) {
 	a.mu.Lock()
 	a.calls++
 	fail := a.err
-	if fail == nil {
-		a.rows = append(a.rows, in)
-	}
 	a.mu.Unlock()
+	// Deliberately outside the lock: the delay must not serialize accepts, or it
+	// would stand in for the mutex under test.
+	if a.delay > 0 {
+		time.Sleep(a.delay)
+	}
 	if fail != nil {
 		return "", fail
 	}
@@ -46,6 +56,9 @@ func (a *noteAccepter) Accept(ctx context.Context, in inbox.Inbound) (string, er
 	if err != nil {
 		return "", err
 	}
+	a.mu.Lock()
+	a.rows = append(a.rows, in)
+	a.mu.Unlock()
 	return rec.ID, nil
 }
 
@@ -180,14 +193,76 @@ func TestNoteRefusesASecondUndeliveredNote(t *testing.T) {
 	ck.Len(f.acc.accepted(), 3, "accepted rows after the first was consumed")
 }
 
+// TestNoteIsNotBlockedByAnotherSourceKeyedOnTheSender pins the pending guard's
+// OTHER clause. The pending predicate is (source is a note AND key is this
+// sender), not either half alone: a target legitimately holds rows from other
+// sources, and every eventbuf fragment uses the key as its last-write-wins slot
+// within a source, so another source's row keyed by this sender must not read as
+// "your previous note has not been delivered".
+func TestNoteIsNotBlockedByAnotherSourceKeyedOnTheSender(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newNoteFixture(t)
+	f.insertChild(t, "c_coord", "coordinator", protocol.StatusIdle)
+	f.insertChild(t, "c_peer", "", protocol.StatusIdle)
+
+	// A pending row from another source, keyed by the sender's id: exactly the
+	// collision a job exit fragment would produce.
+	_, err := f.store.Accept(t.Context(), inbox.Inbound{
+		ChildID: "c_peer",
+		Mode:    inbox.ModePrompt,
+		Source:  "jobs",
+		Key:     "c_coord",
+		Text:    "job 1 exited 0",
+	})
+	ck.Require().NoError(err, "seed a jobs row keyed by the sender")
+
+	ck.NoError(f.ctrl.Note(t.Context(), "c_coord", "c_peer", "rebased main"), "Note beside another source's row")
+	ck.Len(f.acc.accepted(), 1, "accepted note rows")
+
+	pending, err := f.store.Pending(t.Context(), "c_peer")
+	ck.Require().NoError(err, "Pending")
+	ck.Len(pending, 2, "pending rows")
+	var notes int
+	for _, row := range pending {
+		if row.Source == "note" {
+			notes++
+		}
+	}
+	ck.Eq(1, notes, "note rows stored")
+}
+
+// TestNoteTrimsItsText pins the Controller's own trim: whitespace alone is not a
+// note, and padding is dropped rather than delivered. The handler trims as well,
+// but this is the in-process entry point, so the rule has to hold here too.
+func TestNoteTrimsItsText(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newNoteFixture(t)
+	f.insertChild(t, "c_coord", "coordinator", protocol.StatusIdle)
+	f.insertChild(t, "c_peer", "", protocol.StatusIdle)
+
+	ck.Require().Error(f.ctrl.Note(t.Context(), "c_coord", "c_peer", " \n\t "), "a whitespace-only note")
+	ck.Empty(f.acc.accepted(), "a whitespace-only note reached the durable accept")
+
+	ck.NoError(f.ctrl.Note(t.Context(), "c_coord", "c_peer", "  rebased main \n"), "a padded note")
+	rows := f.acc.accepted()
+	ck.Len(rows, 1, "accepted rows")
+	ck.Eq("from coordinator (c_coord): rebased main", rows[0].Text, "fragment; want the trimmed body")
+}
+
 // TestNoteConcurrentCallsStoreExactlyOneRow is the guard's other half: the
 // pending check and the accept are one critical section, so sixteen simultaneous
 // notes from one sender to one target cannot all read an empty pending set.
+//
+// The accepter delay is what makes the assertion meaningful rather than lucky:
+// see noteAccepter.delay. Without noteMu every one of the sixteen callers reads
+// the empty pending set before the first accept stores, so the test fails on a
+// single plain run.
 func TestNoteConcurrentCallsStoreExactlyOneRow(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f := newNoteFixture(t)
 	f.insertChild(t, "c_coord", "coordinator", protocol.StatusIdle)
 	f.insertChild(t, "c_peer", "", protocol.StatusIdle)
+	f.acc.delay = 200 * time.Millisecond
 
 	const callers = 16
 	start := make(chan struct{})
@@ -269,11 +344,12 @@ func TestNoteRefusesZeroValuesAndSelf(t *testing.T) {
 	f.insertChild(t, "c_peer", "", protocol.StatusIdle)
 
 	for name, args := range map[string][3]string{
-		"no sender": {"", "c_peer", "hi"},
-		"no target": {"c_coord", "", "hi"},
-		"no text":   {"c_coord", "c_peer", ""},
-		"self":      {"c_coord", "c_coord", "hi"},
-		"oversized": {"c_coord", "c_peer", string(make([]byte, connectapi.MaxNoteBytes+1))},
+		"no sender":       {"", "c_peer", "hi"},
+		"no target":       {"c_coord", "", "hi"},
+		"no text":         {"c_coord", "c_peer", ""},
+		"whitespace text": {"c_coord", "c_peer", " \n\t "},
+		"self":            {"c_coord", "c_coord", "hi"},
+		"oversized":       {"c_coord", "c_peer", string(make([]byte, connectapi.MaxNoteBytes+1))},
 	} {
 		err := f.ctrl.Note(t.Context(), args[0], args[1], args[2])
 		ck.Require().Error(err, "%s: Note", name)
