@@ -4,8 +4,11 @@ package integration_test
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +18,9 @@ import (
 	"github.com/multigres/testkit/assert"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	"go.graveland.dev/rafiki/pkg/eventlogdb"
+	"go.graveland.dev/rafiki/pkg/executors"
+	"go.graveland.dev/rafiki/pkg/executorsdb"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/recalldb"
@@ -148,4 +154,124 @@ func TestIntegration_CLIResumeWithoutMemoryWarning(t *testing.T) {
 	out, err = cliCmd(t, d, "logs", id, "--types", "warning", "-r").Output()
 	ck.NoError(err)
 	ck.Eq("", string(out))
+}
+
+// Exercise a fresh hosted launch through the executor, not Restart on a live
+// daraja. The same executor reconnects after the daemon changes its MCP policy.
+func TestMemoryBlockDarajaResumeKeepsStoredEmptyArtifact(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	dsn := requireExecutorDB(t)
+	daemonID := nextDaemonID()
+	env := append(noRealProviderEnv(), "RAFIKI_EXECUTORS_ENABLED=1", "RAFIKI_CONTROL_LISTEN=")
+	first := bootDaemonDB(t, daemonID, append(env, "RAFIKI_PROXY_KINDS=none")...)
+	t.Cleanup(func() { first.stopDaemonNoRemove(); _ = os.RemoveAll(first.homeDir) })
+	pool := openPool(t, dsn)
+	t.Cleanup(pool.Close)
+	owner, token := createRecallUser(t, pool, "memory-daraja-"+uniqueSuffix(), false)
+	execStore := executorsdb.NewPostgresStore(pool)
+	root, home, events := t.TempDir(), t.TempDir(), t.TempDir()
+	bin := t.TempDir()
+	ck.NoError(os.Symlink(buildFakeClaude(t), filepath.Join(bin, "claude")))
+	executor, credential, err := execStore.Create(ctx, executors.NewToken{
+		Labels:      map[string]string{"machine": daemonID},
+		OwnerUserID: owner, WorkspaceMode: "pinned", Isolation: "none",
+	})
+	ck.NoError(err)
+	t.Cleanup(func() { _ = execStore.Delete(context.Background(), executor.ID) })
+	execCmd := exec.Command(cliBinary(), "executor", "serve", "--root", root, "--launch", "claude", "--connect-socket", filepath.Join(first.homeDir, "rafiki", "executor.sock"))
+	execCmd.Env = subprocessEnv(
+		"HOME="+home, "XDG_RUNTIME_DIR="+home, "XDG_STATE_HOME="+home, "XDG_DATA_HOME="+home, "XDG_CONFIG_HOME="+home,
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_CLAUDE_DIR="+events,
+		"FAKE_CLAUDE_TURNS=0", "FAKE_CLAUDE_REJECT_REPLAY=0", "RAFIKI_EXECUTOR_CREDENTIAL="+credential,
+	)
+	// The test must never reach a real model, even if the shell has provider credentials.
+	execCmd.Env = append(execCmd.Env, noRealProviderEnv()...)
+	execLogs := &stderrBuf{}
+	execCmd.Stderr = execLogs
+	ck.NoError(execCmd.Start())
+	t.Cleanup(func() { _ = execCmd.Process.Kill(); _ = execCmd.Wait() })
+
+	waitExecutor := func(d *daemon) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, err := d.control(t).ListExecutors(ctx, authorize(token, connect.NewRequest(&pb.ListExecutorsRequest{Kind: "claude"})))
+			if err == nil {
+				for _, row := range resp.Msg.GetRows() {
+					if row.GetId() == executor.ID && row.GetConnected() && slices.Contains(row.GetLaunchKinds(), "claude") {
+						return
+					}
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("executor never became live:\n%s\ndaemon:\n%s", execLogs.tail(4000), d.stderr.tail(4000))
+	}
+	waitExecutor(first)
+	const appendix = "operator appendix for hosted resume"
+	client := first.control(t)
+	spawned, err := client.Spawn(ctx, authorize(token, connect.NewRequest(&pb.SpawnRequest{
+		Kind: "claude", Cwd: root, Model: "anthropic/sonnet-latest", ExecutorSelector: "machine=" + daemonID,
+		AppendSystemPrompt: appendix,
+	})))
+	ck.NoError(err, "%s", first.stderr.tail(4000))
+	id := spawned.Msg.GetChildId()
+	ck.NotEq("", id)
+	spawnClient := client
+	firstLive := true
+	t.Cleanup(func() {
+		if firstLive {
+			killChildren(t, spawnClient, id)
+		}
+	})
+	before := waitFakeEvent(t, events, "launch on the executor", func(ev fakeEvent) bool { return ev.Event == "launch" })
+	hasMCP := func(ev fakeEvent) bool {
+		return slices.ContainsFunc(ev.Argv, func(arg string) bool { return strings.HasPrefix(arg, "--mcp-config=") })
+	}
+	ck.False(hasMCP(before))
+	store := recalldb.New(pool)
+	block, found, err := store.MemoryBlock(ctx, id)
+	ck.NoError(err)
+	ck.True(found)
+	ck.False(block.Eligible)
+	ck.Eq("", block.Body)
+	const laterMemory = "new hook must not reach the hosted resume"
+	putRecallMemory(t, client, ctx, token, "user", "resume-check", laterMemory)
+	_, err = client.Kill(ctx, authorize(token, connect.NewRequest(&pb.KillRequest{ChildId: id})))
+	ck.NoError(err)
+	waitForChildStatus(t, client, id, "exited", 10*time.Second)
+	firstLive = false
+	first.stopDaemonNoRemove()
+
+	second := restartDaemon(t, first, daemonID, append(env, "RAFIKI_PROXY_KINDS=claude")...)
+	waitExecutor(second)
+	client = second.control(t)
+	resumed, err := client.Resume(ctx, authorize(token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+	ck.NoError(err, "%s", second.stderr.tail(4000))
+	t.Cleanup(func() { killChildren(t, client, id) })
+	ck.Eq(id, resumed.Msg.GetChildId())
+	ck.Eq(0, len(resumed.Msg.GetWarnings()))
+	after := waitFakeEvent(t, events, "relaunch on the executor", func(ev fakeEvent) bool { return ev.Event == "launch" && ev.Pid != before.Pid })
+	ck.True(hasMCP(after), "the second host must supply MCP tools")
+	path := argvValue(after.Argv, "--append-system-prompt-file")
+	ck.NotEq("", path)
+	prompt, err := os.ReadFile(path)
+	ck.NoError(err)
+	ck.StrContains(string(prompt), appendix)
+	ck.StrContains(string(prompt), "mcp__rafiki__agent_spawn")
+	ck.NotStrContains(string(prompt), "# Memory")
+	ck.NotStrContains(string(prompt), laterMemory)
+	ck.NotStrContains(string(prompt), "If recall tools")
+	saved, found, err := store.MemoryBlock(ctx, id)
+	ck.NoError(err)
+	ck.True(found)
+	ck.EqDeep(block, saved)
+	records, err := eventlogdb.New(pool).Read(ctx, id, -1, 1000)
+	ck.NoError(err)
+	for _, record := range records {
+		ck.NotEq("warning", record.Type)
+	}
+	ck.NotStrContains(second.stderr.tail(8000), "memory block omitted on relaunch")
 }
