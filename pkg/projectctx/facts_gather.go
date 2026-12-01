@@ -152,6 +152,10 @@ func sanitizeRemoteURL(raw string) string {
 		if end := strings.IndexAny(raw, "?#"); end >= 0 {
 			return raw[:end]
 		}
+	} else if strings.ContainsRune(raw, ':') && strings.ContainsAny(raw, "?#") {
+		// SCP paths treat these as literal characters, but they can also hide
+		// credentials. Omit ambiguous remotes rather than forwarding a secret.
+		return ""
 	} else if colon, at := strings.IndexByte(raw, ':'), strings.IndexByte(raw, '@'); colon >= 0 && colon < at &&
 		!strings.ContainsRune(raw[:colon], '/') {
 		// This can be a password before the host in scp-like syntax. A slash

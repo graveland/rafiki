@@ -281,6 +281,8 @@ func TestLoadFactsOmitsAmbiguousRemoteCredentials(t *testing.T) {
 		"fragment":  "ssh://user:fake-secret#hidden@host.example/group/repo.git",
 		"valid":     "ssh://user:fake-secret%2Fstuff@host.example:2222/group/repo.git?token=query-sensitive#fragment-sensitive",
 		"scp":       "git@host.example:group/repo.git",
+		"scp-query": "git@host.example:group/repo.git?token=query-sensitive",
+		"scp-frag":  "git@host.example:group/repo.git#fragment-sensitive",
 		"plain":     "https://host.example/group/repo.git?ref=main",
 		"signed":    "https://host.example/group/repo%3F%23.git?private_token=query-sensitive",
 		"anchor":    "https://host.example/group/repo.git#fragment-sensitive",
