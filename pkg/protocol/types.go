@@ -384,6 +384,8 @@ type SpawnRequest struct {
 	AppendSystemPrompt string `json:"appendSystemPrompt,omitempty"`
 	// MemoryBlock is daemon launch data, never caller input or snapshot state.
 	MemoryBlock string `json:"-"`
+	// SuppressRecallNudge is the daemon-only eligibility decision for Claude coordination text.
+	SuppressRecallNudge bool `json:"-"`
 
 	// Verbosity.
 	Verbose bool `json:"verbose,omitempty"`

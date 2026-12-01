@@ -165,6 +165,8 @@ or failed or timed-out lookup produces a user-only block with a diagnostic.
 
 The daemon stores the exact block and its digest before launch. Ineligible
 children, including scripts, have an empty artifact when the store is wired.
+Ineligible children receive no daemon-generated memory or recall directions;
+the caller appendix and unrelated coordination instructions are unchanged.
 Resuming reuses the stored text without re-rendering; a legacy child without
 an artifact gets no block. Forking checks eligibility and renders anew, while
 preserving the caller's appendix. A native Claude subagent shares its parent's

@@ -106,7 +106,7 @@ func BuildSystemPrompt(c SysPromptConfig) string {
 		base = c.Override
 	}
 
-	optional := []string{base, systemAppendix(c.Append, c.MemoryBlock)}
+	optional := []string{base, c.Append, c.MemoryBlock}
 	if c.Recall && c.MemoryBlock == "" {
 		optional = append(optional, recallSection)
 	}
@@ -182,14 +182,4 @@ func workspaceBlock(w *WorkspaceInfo) string {
 	}
 
 	return strings.TrimRight(sb.String(), "\n")
-}
-
-func systemAppendix(appendix, memoryBlock string) string {
-	if memoryBlock == "" {
-		return appendix
-	}
-	if strings.TrimSpace(appendix) == "" {
-		return memoryBlock
-	}
-	return appendix + "\n\n" + memoryBlock
 }

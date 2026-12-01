@@ -10,7 +10,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 
+	"go.graveland.dev/rafiki/pkg/claudeargv"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executorpb"
@@ -98,7 +101,7 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 	p.BaseURL, p.APIKeyEnv, p.Fallback = srv.URL, "", nil
 	f.ctrl.providers.Providers["anthropic"] = p
 
-	checkPrompt := func(id, want string) {
+	checkPrompt := func(id, want string, legacyRecall ...bool) {
 		t.Helper()
 		ck.NoError(f.ctrl.Send(id, json.RawMessage(`{"type":"prompt","message":"test prompt"}`)))
 		select {
@@ -109,6 +112,8 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 				ck.NotStrContains(system, "## Recall\n")
 			} else {
 				ck.NotStrContains(system, "# Memory\n")
+				ck.StrContains(system, "caller appendix")
+				ck.Eq(len(legacyRecall) > 0, strings.Contains(system, "## Recall\n"))
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("no model request")
@@ -141,7 +146,7 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 		name, tools string
 		owner       users.Identity
 	}{
-		{"no memory tools", "task_list", owner}, {"ownerless", "", users.Identity{}},
+		{"no memory tools", "recall,task_list", owner}, {"ownerless", "", users.Identity{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := req
@@ -168,7 +173,7 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 	ck.False(found)
 	_, err = f.ctrl.Resume(ctx, legacy.ChildID, "")
 	ck.NoError(err)
-	checkPrompt(legacy.ChildID, "")
+	checkPrompt(legacy.ChildID, "", true)
 	kill(legacy.ChildID)
 }
 
@@ -283,4 +288,65 @@ func TestMemoryBlockHungExecutorFallsBack(t *testing.T) {
 	ck.StrContains(fallback, "context deadline exceeded")
 	ck.StrContains(fallback, "user hook")
 	ck.NotStrContains(fallback, "project hook")
+}
+
+func TestMemoryBlockClaudeLaunchRecallEligibility(t *testing.T) {
+	f := memoryBlockFixture(t)
+	ck := assert.NewAborting(t)
+	f.ctrl.proxyURL = "http://127.0.0.1:1"
+	t.Setenv("RAFIKI_URL", "")
+	t.Setenv("RAFIKI_PROXY_KINDS", "claude")
+	cwd := memoryBlockRepo(t)
+	binary := filepath.Join(cwd, "claude")
+	ck.NoError(os.WriteFile(binary, []byte(`#!/bin/sh
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = --append-system-prompt-file ]; then
+    cat "$2" > "$PROMPT_DUMP"
+    break
+  fi
+  shift
+done
+printf '{}\n'
+cat >/dev/null
+`), 0700))
+	wired := f.ctrl.recall
+	for _, tc := range []struct {
+		name, owner             string
+		proxy, recall, eligible bool
+	}{
+		{"eligible", f.owner, true, true, true}, {"ownerless", "", true, true, false},
+		{"no memory tools", f.owner, false, true, false}, {"unwired", f.owner, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			f.ctrl.recall = nil
+			if tc.recall {
+				f.ctrl.recall = wired
+			}
+			if !tc.proxy {
+				t.Setenv("RAFIKI_PROXY_KINDS", "none")
+			}
+			dump := filepath.Join(t.TempDir(), "prompt")
+			res, err := f.ctrl.Spawn(t.Context(), protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: cwd, PiBinary: binary, NoSession: true, AppendSystemPrompt: "caller appendix", Env: map[string]string{"PROMPT_DUMP": dump}}, users.Identity{UserID: tc.owner})
+			ck.NoError(err)
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				body, err := os.ReadFile(dump)
+				if err == nil && strings.Contains(string(body), "caller appendix") {
+					prompt := string(body)
+					ck.Eq(tc.proxy, strings.Contains(prompt, "mcp__rafiki__agent_spawn"))
+					ck.Eq(tc.eligible, strings.Contains(prompt, "If recall tools"))
+					ck.Eq(tc.eligible, strings.Contains(prompt, "# Memory\n"))
+					if tc.eligible {
+						ck.StrContains(prompt, claudeargv.CoordinationPrompt)
+					}
+					_, err = f.ctrl.Kill(t.Context(), res.ChildID, 2*time.Second, time.Second)
+					ck.NoError(err)
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatal("Claude did not capture the launch appendix")
+		})
+	}
 }

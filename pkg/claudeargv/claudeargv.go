@@ -61,12 +61,14 @@ const CoordinationPrompt = "You are running under rafiki, which exposes its agen
 	"(agent_spawn's preset, e.g. default:implementer; see preset_list) rather than choosing " +
 	"models yourself. Track delegated work with rafiki's task_* ledger and pass the " +
 	"handle to agent_spawn." +
-	" If recall tools (recall, recall_context, memory_get/memory_put) are listed, search your " +
-	"owner's past conversations and saved memories with recall before non-trivial work, expand " +
-	"a promising hit with recall_context, and save durable facts with memory_put." +
+	coordinationRecall +
 	" For work due at a TIME — a reminder, a daily job — use rafiki's CronCreate, CronDelete, CronList and ScheduleWakeup tools: their jobs persist with this conversation and survive daemon restarts. Never use them to wait for something that will tell you when it is done." +
 	coordinationWaiting +
 	coordinationInstall
+
+const coordinationRecall = " If recall tools (recall, recall_context, memory_get/memory_put) are listed, search your " +
+	"owner's past conversations and saved memories with recall before non-trivial work, expand " +
+	"a promising hit with recall_context, and save durable facts with memory_put."
 
 // coordinationWaiting is the waiting rule, stated on THIS surface because the
 // MCP tool descriptions cannot state it correctly: every one of them carries
@@ -172,10 +174,17 @@ const RafikiWorkspacePrompt = "Your built-in file and shell tools are replaced b
 // the two texts. Prepended, not appended, so the daemon's standing policy
 // reads before whatever the caller asked for.
 func WithCoordinationPrompt(mcpAgentControl bool, workspaceTools string, s string) string {
+	return withCoordinationPrompt(mcpAgentControl, workspaceTools, s, false)
+}
+
+func withCoordinationPrompt(mcpAgentControl bool, workspaceTools, s string, suppressRecall bool) string {
 	if !mcpAgentControl {
 		return s
 	}
 	prompt := CoordinationPrompt
+	if suppressRecall {
+		prompt = strings.Replace(prompt, coordinationRecall, "", 1)
+	}
 	if workspaceTools == protocol.WorkspaceToolsRafiki {
 		prompt += "\n\n" + RafikiWorkspacePrompt
 	}
@@ -386,7 +395,7 @@ func Stage(p Params, dir string) (Params, error) {
 
 // LaunchAppendix merges the caller text with the daemon's launch-only sections.
 func LaunchAppendix(req protocol.SpawnRequest, mcpAgentControl bool) string {
-	appendix := WithCoordinationPrompt(mcpAgentControl, req.WorkspaceTools, req.AppendSystemPrompt)
+	appendix := withCoordinationPrompt(mcpAgentControl, req.WorkspaceTools, req.AppendSystemPrompt, req.SuppressRecallNudge)
 	if req.MemoryBlock != "" {
 		appendix += "\n\n" + req.MemoryBlock
 	}

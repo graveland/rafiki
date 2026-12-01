@@ -168,3 +168,7 @@ func (c *Controller) releaseDarajaFactsWorkspace(executorID, workspaceID string)
 		c.releaseWorkspace(ctx, executorID, workspaceID)
 	}()
 }
+
+func (c *Controller) suppressRecallNudge(owner string) bool {
+	return owner == "" || c.recall == nil || c.recall.render == nil
+}

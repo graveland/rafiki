@@ -85,6 +85,7 @@ type Config struct {
 	// omitted when empty.
 	SystemPromptOverride string
 	AppendSystemPrompt   string
+	MemoryBlock          string
 	ContextFiles         string
 	SkillsInventory      string
 	// Recall emits the recall section: the child has the recall and memory
@@ -371,6 +372,7 @@ func (c Config) BuildEngine(ctx context.Context, fe *Frontend) (*Engine, func(),
 			Base:            defaultBasePrompt,
 			Override:        c.SystemPromptOverride,
 			Append:          c.AppendSystemPrompt,
+			MemoryBlock:     c.MemoryBlock,
 			ContextFiles:    c.ContextFiles,
 			SkillsInventory: c.SkillsInventory,
 			Recall:          c.Recall,

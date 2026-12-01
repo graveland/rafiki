@@ -2694,6 +2694,7 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		}()
 	}
 
+	req.SuppressRecallNudge = c.suppressRecallNudge(owner.UserID)
 	env, vals := c.buildEnv(req, childID, c.socketPath)
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
 		var lookup projectFactsLookup
@@ -3676,6 +3677,8 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	}
 	req := resumeRequestFromSnapshot(snap, apiKey)
 	req.MemoryBlock = memoryBlock
+	ownerUserID := c.resumeOwnerUserID(ctx, childID, snap)
+	req.SuppressRecallNudge = c.suppressRecallNudge(ownerUserID)
 
 	env, vals := c.buildEnv(req, childID, c.socketPath)
 	// claudeEnv is only meaningful for the local-subprocess path — once
@@ -3709,7 +3712,7 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	// home that is offline must not silently cost the child its project
 	// context.
 	var resumeWarnings []string
-	runner, err := c.agentRunner(req, childID, autoResume, snap.Labels["owner"], c.resumeOwnerUserID(ctx, childID, snap), &snap, &resumeWarnings)
+	runner, err := c.agentRunner(req, childID, autoResume, snap.Labels["owner"], ownerUserID, &snap, &resumeWarnings)
 	if err != nil {
 		return protocol.SpawnResponseData{}, agentRunnerError(err)
 	}
@@ -3820,6 +3823,8 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	}
 	req := resumeRequestFromSnapshot(snap, "")
 	req.MemoryBlock = memoryBlock
+	ownerUserID := c.resumeOwnerUserID(ctx, childID, snap)
+	req.SuppressRecallNudge = c.suppressRecallNudge(ownerUserID)
 	req.NoSession = false
 	req.ResumeSession = sessionPath
 	req.ForkSession = ""
@@ -3870,7 +3875,7 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	// sink Resume uses, logged below because a respawn has no caller response
 	// to carry it.
 	var respawnWarnings []string
-	runner, err := c.agentRunner(req, childID, false, snap.Labels["owner"], c.resumeOwnerUserID(ctx, childID, snap), &snap, &respawnWarnings)
+	runner, err := c.agentRunner(req, childID, false, snap.Labels["owner"], ownerUserID, &snap, &respawnWarnings)
 	if err != nil {
 		return protocol.SpawnResponseData{}, agentRunnerError(err)
 	}
@@ -5018,11 +5023,10 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 		return err
 	}
 	spec := buildDarajaAbortSpec(snap, sessionID)
-	if block != "" {
-		req := resumeRequestFromSnapshot(snap, "")
-		req.MemoryBlock = block
-		spec.Claude.AppendSystemPrompt = claudeargv.LaunchAppendix(req, c.claudeMCPEnabled(req.Kind))
-	}
+	req := resumeRequestFromSnapshot(snap, "")
+	req.MemoryBlock = block
+	req.SuppressRecallNudge = c.suppressRecallNudge(c.resumeOwnerUserID(c.controlContext(), childID, snap))
+	spec.Claude.AppendSystemPrompt = claudeargv.LaunchAppendix(req, c.claudeMCPEnabled(req.Kind))
 	// No exit teardown runs here (the Child and its launch generation survive
 	// the restart), so the undelivered messages are taken now. A failed restart
 	// still resends them: the process state is unknown, and a duplicate is
