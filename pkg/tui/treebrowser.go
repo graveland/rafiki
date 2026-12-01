@@ -37,6 +37,16 @@ type treePage struct {
 	loaded  bool
 	failed  bool
 	stale   bool
+	dirty   bool // a live tick arrived while this request was pending
+}
+
+func (p *treePage) retirePending() {
+	p.pending, p.dirty = 0, false
+}
+
+func (p *treePage) finish(r *treeReadResult) {
+	r.dirty = p.dirty
+	p.retirePending()
 }
 
 type treeLevel struct {
@@ -48,7 +58,8 @@ type treeLevel struct {
 }
 
 func (l *treeLevel) retirePending() {
-	l.pending, l.pathsOnly.pending = 0, 0
+	l.treePage.retirePending()
+	l.pathsOnly.retirePending()
 }
 
 func (l *treeLevel) incomplete(mode treeFilter) bool {
@@ -116,6 +127,7 @@ type treeReadResult struct {
 	memory          *rafikiv1.MemoryRow
 	tasks, frontier []*rafikiv1.TaskRow
 	err             error
+	dirty           bool
 }
 
 type treeAsk struct {
@@ -137,10 +149,11 @@ type treeBrowser struct {
 	armed                   string
 	armedUntil              time.Time
 	opened                  *rafikiv1.MemoryRow
-	reading                 bool
+	reading, detailDirty    bool
 	live                    treeLive
 	ledgers                 map[string]map[string]int32
 	ledgerSeq               uint64
+	ledgerBusy, ledgerDirty bool
 	showAllTasks            bool
 	taskMemories            []*rafikiv1.MemoryRow
 	taskMemoriesNext        bool
@@ -154,6 +167,7 @@ func newTreeBrowser() *treeBrowser {
 func (b *treeBrowser) refresh() treeRead {
 	b.gen++
 	b.ledgers, b.ledgerSeq = nil, 0
+	b.ledgerBusy, b.ledgerDirty = false, false
 	b.clearDetail()
 	b.clearFiltered()
 	root := &treeNode{expanded: true}
@@ -189,10 +203,14 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 		if q.seq != b.detailSeq {
 			return false
 		}
-		b.reading = false
+		r.dirty = b.detailDirty
+		b.reading, b.detailDirty = false, false
 		if r.err == nil {
 			b.opened = r.memory
 			b.taskMemories, b.taskMemoriesNext = r.leaves, r.next != ""
+		} else {
+			b.opened = nil
+			b.taskMemories, b.taskMemoriesNext = nil, false
 		}
 		return true
 	}
@@ -214,7 +232,7 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 	if page.pending == 0 || page.pending != q.seq {
 		return false
 	}
-	page.pending = 0
+	page.finish(r)
 	if r.err == nil && r.next != "" && !q.replace && page.seen[r.next] {
 		r.err = errors.New("memory listing repeated a page token; press r to refresh")
 	}
@@ -222,7 +240,7 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 		page.next, page.failed = "", true
 		if q.kind == treePaths && q.path != "" && !level.loaded {
 			b.nodes[q.path].expanded = false
-			b.nodes[q.path].tasks.pending = 0
+			b.nodes[q.path].tasks.retirePending()
 		}
 		b.rebuild()
 		return true
@@ -350,7 +368,7 @@ func (b *treeBrowser) clearDetail() {
 	b.detailSeq++
 	b.opened = nil
 	b.taskMemories, b.taskMemoriesNext = nil, false
-	b.reading = false
+	b.reading, b.detailDirty = false, false
 	b.detailTop = 0
 }
 
@@ -460,7 +478,7 @@ func (b *treeBrowser) fold() {
 			for path, n := range b.nodes {
 				if path == line.path || strings.HasPrefix(path, line.path+".") {
 					n.level.retirePending()
-					n.tasks.pending = 0
+					n.tasks.retirePending()
 					if !n.level.loaded {
 						n.expanded = false
 					}

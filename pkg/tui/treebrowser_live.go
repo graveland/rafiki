@@ -25,7 +25,8 @@ type treeLive struct {
 	ctx                   context.Context
 	cancel                context.CancelFunc
 	retry                 time.Duration
-	paths, tasks          map[string]bool
+	paths                 map[string]bool // value is true for a subtree deletion
+	tasks                 map[string]bool
 	all                   bool
 	deadline, maxDeadline time.Time
 }
@@ -43,6 +44,14 @@ type treeWatchEvent struct {
 }
 
 type treeLiveTick struct{ browser *treeBrowser }
+
+type treeChangeKind int
+
+const (
+	treeMemoryChange treeChangeKind = iota
+	treeSubtreeDelete
+	treeTaskChange
+)
 
 // StopTreeWatch also covers program termination without an overlay key.
 func (c *Cockpit) StopTreeWatch() {
@@ -141,10 +150,14 @@ func (c *Cockpit) applyTreeWatchEvent(msg treeWatchEvent) tea.Cmd {
 	path := msg.change.GetPath()
 	switch msg.change.GetKind() {
 	case "memory":
-		refresh = c.markTreeStale(path, false, now)
+		kind := treeMemoryChange
+		if msg.change.GetOp() == "delete_tree" {
+			kind = treeSubtreeDelete
+		}
+		refresh = c.markTreeStale(path, kind, now)
 	case "task":
 		if i := strings.LastIndex(path, ".tasks."); i > 0 {
-			refresh = c.markTreeStale(path[:i], true, now)
+			refresh = c.markTreeStale(path[:i], treeTaskChange, now)
 		}
 	}
 	return tea.Batch(waitTreeChange(msg.treeWatchOpened), recovery, refresh)
@@ -153,7 +166,7 @@ func (c *Cockpit) applyTreeWatchEvent(msg treeWatchEvent) tea.Cmd {
 func (c *Cockpit) treeWatchRecovered(now time.Time) tea.Cmd {
 	c.tree.live.retry = 0
 	c.tree.live.all = true
-	return c.markTreeStale("", false, now)
+	return c.markTreeStale("", treeMemoryChange, now)
 }
 
 func treeContains(ancestor, path string) bool {
@@ -172,14 +185,33 @@ func (b *treeBrowser) expandedPath(path string) bool {
 	}
 }
 
-func (c *Cockpit) markTreeStale(path string, task bool, now time.Time) tea.Cmd {
+// visiblePath reports whether the path row is in the current view, folded or open.
+func (b *treeBrowser) visiblePath(path string) bool {
+	if path == "" {
+		return true
+	}
+	if b.nodes[path] == nil || !b.expandedPath(treeParent(path)) {
+		return false
+	}
+	if b.query == "" {
+		return true
+	}
+	for _, line := range b.rows {
+		if line.node != nil && line.path == path {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Cockpit) markTreeStale(path string, kind treeChangeKind, now time.Time) tea.Cmd {
 	b := c.tree
 	live := &b.live
 	if live.paths == nil {
 		live.paths, live.tasks = make(map[string]bool), make(map[string]bool)
 	}
-	live.paths[path] = true
-	if task {
+	live.paths[path] = live.paths[path] || kind == treeSubtreeDelete
+	if kind == treeTaskChange {
 		live.tasks[path] = true
 	}
 	armed := !live.deadline.IsZero()
@@ -221,58 +253,109 @@ func (c *Cockpit) refreshStaleTree(msg treeLiveTick, now time.Time) tea.Cmd {
 	}
 	live.deadline, live.maxDeadline = time.Time{}, time.Time{}
 	var cmds []tea.Cmd
-	affected := func(matches func(string) bool) bool {
-		if live.all {
-			return true
-		}
-		for changed := range live.paths {
-			if matches(changed) {
-				return true
-			}
-		}
-		return false
-	}
 	for path, n := range b.nodes {
-		visible := b.expandedPath(path)
-		// Refresh one composite page per affected expanded level. Ancestors
-		// carry subtree aggregates and may discover a newly created branch.
-		if affected(func(changed string) bool { return treeContains(path, changed) }) {
+		visible := n.expanded && b.visiblePath(path)
+		// Ancestors carry subtree aggregates. A subtree deletion also changes
+		// the contents of descendant levels that survive through task ledgers.
+		if live.affects(path, true) {
 			n.level.stale = true
 			if visible {
-				n.level.pathsOnly.pending = 0
-				cmds = append(cmds, c.treeReadCmd(b.replacePage(&n.level.treePage, treeRead{kind: treePaths, path: path})))
-			} else if n.expanded {
-				// Ancestor is folded. Keep this page cached, but require an
-				// explicit reopen before drawing it again.
+				cmds = append(cmds, c.refreshTreePage(treeRead{kind: treePaths, path: path}))
+			} else {
 				n.expanded = false
+				n.level.retirePending()
+				n.tasks.retirePending()
 			}
 		}
 		if (live.all || live.tasks[path]) && (n.taskTotal > 0 || b.ledgers[path] != nil) {
 			n.tasks.stale = true
 			if visible && (n.tasks.loaded || n.tasks.pending != 0) {
-				cmds = append(cmds, c.treeReadCmd(b.replacePage(&n.tasks.treePage, treeRead{kind: treeTasks, path: path})))
+				cmds = append(cmds, c.refreshTreePage(treeRead{kind: treeTasks, path: path}))
 			}
 		}
 	}
-	if f := b.filtered; f != nil && affected(func(changed string) bool { return treeContains(f.query.path, changed) }) {
-		cmds = append(cmds, c.treeReadCmd(b.replacePage(&f.level.treePage, f.query)))
+	if f := b.filtered; f != nil && live.affects(f.query.path, true) {
+		if b.visiblePath(f.query.path) {
+			cmds = append(cmds, c.refreshTreePage(f.query))
+		} else {
+			b.clearFiltered()
+		}
 	}
 	if live.all || len(live.tasks) != 0 {
 		cmds = append(cmds, c.readTreeLedgers())
 	}
 	line := b.current()
-	if line.task != nil {
-		detailPath := line.path + ".tasks." + line.taskRef
-		if affected(func(changed string) bool { return treeContains(detailPath, changed) }) {
-			cmds = append(cmds, c.treeReadCmd(*b.taskDetail()))
-		}
-	} else if line.memory != nil && b.opened != nil && affected(func(changed string) bool { return changed == line.path }) {
-		cmds = append(cmds, c.treeReadCmd(*b.open(false)))
+	if line.task != nil && live.affects(line.path+".tasks."+line.taskRef, true) ||
+		line.memory != nil && (b.opened != nil || b.reading) && live.affects(line.path, false) {
+		cmds = append(cmds, c.refreshTreeDetail())
 	}
 	clear(live.paths)
 	clear(live.tasks)
 	live.all = false
 	return tea.Batch(cmds...)
+}
+
+func (live *treeLive) affects(path string, subtree bool) bool {
+	if live.all {
+		return true
+	}
+	for changed, deleted := range live.paths {
+		if changed == path || subtree && treeContains(path, changed) || deleted && treeContains(changed, path) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Cockpit) refreshTreePage(q treeRead) tea.Cmd {
+	b := c.tree
+	if !b.visiblePath(q.path) {
+		return nil
+	}
+	var p *treePage
+	if q.kind == treeFiltered {
+		if b.filtered == nil || b.filtered.query.path != q.path {
+			return nil
+		}
+		p = &b.filtered.level.treePage
+	} else {
+		n := b.nodes[q.path]
+		if n == nil || !n.expanded {
+			return nil
+		}
+		p = &n.level.treePage
+		if q.kind == treeTasks {
+			p = &n.tasks.treePage
+		} else if p.pending == 0 {
+			n.level.pathsOnly.retirePending()
+		}
+	}
+	// Keep the in-flight request's sequence so its snapshot can paint.
+	// One dirty bit is enough: the follow-up always starts from page one.
+	if p.pending != 0 {
+		p.dirty = true
+		return nil
+	}
+	q.pathsOnly = false
+	return c.treeReadCmd(b.replacePage(p, q))
+}
+
+func (c *Cockpit) refreshTreeDetail() tea.Cmd {
+	b := c.tree
+	if b.reading {
+		b.detailDirty = true
+		return nil
+	}
+	line := b.current()
+	b.detailSeq++
+	b.reading = true
+	q := treeRead{kind: treeTaskDetail, gen: b.gen, seq: b.detailSeq}
+	if line.task != nil {
+		q.path = line.path + ".tasks." + line.taskRef
+	} else {
+		q.kind, q.path, q.name, q.id = treeDetail, line.path, line.memory.GetName(), line.id
+	}
+	return c.treeReadCmd(q)
 }
 
 func (b *treeBrowser) replacePage(p *treePage, q treeRead) treeRead {

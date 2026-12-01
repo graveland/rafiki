@@ -27,6 +27,11 @@ type treeTaskSummary struct {
 
 func (c *Cockpit) readTreeLedgers() tea.Cmd {
 	b, client := c.tree, c.client
+	if b.ledgerBusy {
+		b.ledgerDirty = true
+		return nil
+	}
+	b.ledgerBusy = true
 	b.ledgerSeq++
 	gen, seq, parent := b.gen, b.ledgerSeq, b.live.ctx
 	return func() tea.Msg {
@@ -46,9 +51,15 @@ func (c *Cockpit) applyTreeLedgers(msg treeTaskSummary) tea.Cmd {
 	if b == nil || msg.browser != b || msg.gen != b.gen || msg.seq != b.ledgerSeq {
 		return nil
 	}
+	dirty := b.ledgerDirty
+	b.ledgerBusy, b.ledgerDirty = false, false
+	var cmds []tea.Cmd
+	if dirty {
+		cmds = append(cmds, c.readTreeLedgers())
+	}
 	if msg.err != nil {
 		c.setNotice(trimRPCError(msg.err))
-		return nil
+		return tea.Batch(cmds...)
 	}
 	b.ledgers = make(map[string]map[string]int32, len(msg.ledgers))
 	for _, row := range msg.ledgers {
@@ -56,7 +67,6 @@ func (c *Cockpit) applyTreeLedgers(msg treeTaskSummary) tea.Cmd {
 	}
 	b.rebuild()
 	// An external add can turn an already-expanded directory into a ledger.
-	var cmds []tea.Cmd
 	for path, n := range b.nodes {
 		if _, ok := b.ledgers[path]; ok && b.expandedPath(path) && !n.tasks.loaded && !n.tasks.failed && n.tasks.pending == 0 {
 			cmds = append(cmds, c.treeReadCmd(b.replacePage(&n.tasks.treePage, treeRead{kind: treeTasks, path: path})))
@@ -129,7 +139,7 @@ func (b *treeBrowser) applyTasks(r *treeReadResult) bool {
 		return false
 	}
 	level := &n.tasks
-	level.pending = 0
+	level.finish(r)
 	if r.err == nil && r.next != "" && !q.replace && level.seen[r.next] {
 		r.err = fmt.Errorf("task listing repeated a page token; press r to refresh")
 	}

@@ -222,7 +222,7 @@ func (b *treeBrowser) detailView(width, height int) string {
 	switch {
 	case line.task != nil:
 		text = b.taskDetailText(line.task)
-	case b.reading:
+	case b.reading && b.opened == nil:
 		text = "Loading memory…"
 	case m != nil:
 		meta := m.GetMetaJson()

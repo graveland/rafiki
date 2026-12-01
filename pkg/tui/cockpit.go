@@ -2303,22 +2303,31 @@ func (c *Cockpit) applyTreeRead(msg treeReadMsg) tea.Cmd {
 	if !c.tree.applyRead(&msg.result) {
 		return nil
 	}
+	q := msg.result.request
+	var follow tea.Cmd
+	if msg.result.dirty {
+		if q.kind == treeDetail || q.kind == treeTaskDetail {
+			follow = c.refreshTreeDetail()
+		} else {
+			follow = c.refreshTreePage(q)
+		}
+	}
 	if msg.result.err != nil {
 		c.setNotice(trimRPCError(msg.result.err))
-		return nil
+		return follow
 	}
 	if c.tree.ledgerSeq == 0 {
 		for _, row := range msg.result.paths {
 			if row.GetTasks() > 0 {
-				return c.readTreeLedgers()
+				return tea.Batch(follow, c.readTreeLedgers())
 			}
 		}
 	}
 	if msg.result.request.edit && !c.treeBusy && !c.treeDraft.busy && c.treeDraft.edit == nil && c.treePrompt == nil && c.treeAsk == nil {
 		row := msg.result.memory
-		return c.startTreeEditor(treeEdit{base: row, body: row.GetBody()})
+		return tea.Batch(follow, c.startTreeEditor(treeEdit{base: row, body: row.GetBody()}))
 	}
-	return nil
+	return follow
 }
 
 type treeMutationResult struct {
@@ -2358,7 +2367,7 @@ func (c *Cockpit) applyTreeMutation(msg treeMutationResult) tea.Cmd {
 		c.treeAsk = msg.ask
 	case msg.taskScope != "":
 		c.setNotice(msg.notice)
-		return c.markTreeStale(msg.taskScope, true, time.Now())
+		return c.markTreeStale(msg.taskScope, treeTaskChange, time.Now())
 	default:
 		for _, id := range msg.retire {
 			delete(c.tree.marked, id)

@@ -129,9 +129,9 @@ func TestTreeBrowserLiveRefreshesDuringSustainedChanges(t *testing.T) {
 	s := &treeTestControl{paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 1}}}
 	c := openTreeTestCockpit(t, s)
 	start := time.Unix(1000, 0)
-	ck.NotNil(c.markTreeStale("work", false, start))
+	ck.NotNil(c.markTreeStale("work", treeMemoryChange, start))
 	for i := 1; i <= 10; i++ {
-		ck.Nil(c.markTreeStale("work", false, start.Add(time.Duration(i)*100*time.Millisecond)), "only one timer in a burst")
+		ck.Nil(c.markTreeStale("work", treeMemoryChange, start.Add(time.Duration(i)*100*time.Millisecond)), "only one timer in a burst")
 	}
 	ck.Len(s.pathCalls, 1)
 	s.paths[0].Memories = 2
@@ -142,7 +142,82 @@ func TestTreeBrowserLiveRefreshesDuringSustainedChanges(t *testing.T) {
 	ck.Len(s.pathCalls, 2)
 	c.Update(reply)
 	ck.Eq(int64(2), c.tree.current().node.total)
-	ck.NotNil(c.markTreeStale("work", false, start.Add(1100*time.Millisecond)), "next burst starts a fresh window")
+	ck.NotNil(c.markTreeStale("work", treeMemoryChange, start.Add(1100*time.Millisecond)), "next burst starts a fresh window")
+}
+
+func TestTreeBrowserLiveInstallsSlowRefreshBeforeCatchingUp(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := &treeTestControl{paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 1}}}
+	c := openTreeTestCockpit(t, s)
+	b := c.tree
+	at := time.Unix(1000, 0)
+	tick := func() tea.Cmd {
+		at = at.Add(300 * time.Millisecond)
+		c.markTreeStale("work", treeMemoryChange, at)
+		return c.refreshStaleTree(treeLiveTick{b}, at.Add(treeLiveDebounce))
+	}
+
+	s.paths[0].Memories = 2
+	first := tick()() // Hold this completed RPC's reply outside the update loop.
+	s.paths[0].Memories = 3
+	second, third := tick(), tick()
+	_, follow := c.Update(first)
+	ck.Eq(int64(2), b.current().node.total, "slow reply must paint despite repeated invalidations")
+	ck.Nil(second, "no replacement while the first refresh is pending")
+	ck.Nil(third, "further ticks only leave the level dirty")
+	ck.NotNil(follow)
+	// Another write arrives while the follow-up is pending.
+	caught := follow()
+	s.paths[0].Memories = 4
+	ck.Nil(tick())
+	_, follow = c.Update(caught)
+	ck.Eq(int64(3), b.current().node.total, "progress while writes continue")
+	runTreeTestCmd(c, follow)
+	ck.Eq(int64(4), b.current().node.total, "catch up after the last write")
+	ck.Len(s.pathCalls, 4, "initial page and one read for each accepted snapshot")
+}
+
+func TestTreeBrowserLiveDeleteTreeRefreshesSurvivingLedgerDescendant(t *testing.T) {
+	ck := assert.NewAborting(t)
+	task := treeTaskRow("1", "pending")
+	s := &treeTaskTestControl{first: []*rafikiv1.TaskRow{task}}
+	s.rows = []*rafikiv1.MemoryRow{
+		{Id: "direct", Path: treeTestLedger, Name: "direct-note"},
+		{Id: "outline", Path: treeTestLedger + ".tasks.1", Name: "task-note"},
+	}
+	c := openTreeTaskTest(t, s)
+	b := c.tree
+	runTreeTestCmd(c, treeKey(c, 'j'))
+	ck.Eq("1", b.current().taskRef)
+	ck.StrContains(b.detailView(80, 30), "task-note")
+	ck.True(b.selectLine(treeSelection{path: treeTestLedger, id: "direct"}))
+	ck.True(b.selectLine(treeSelection{path: treeTestLedger}))
+	runTreeTestCmd(c, treeKey(c, 'f'))
+	ck.True(b.selectLine(treeSelection{path: treeTestLedger, id: "direct"}), "descendant filter includes the direct memory")
+	ck.True(b.selectLine(treeSelection{path: treeTestLedger, taskRef: "1"}))
+	runTreeTestCmd(c, treeKey(c, 'l'))
+	ck.StrContains(b.detailView(80, 30), "task-note")
+
+	applyChange := func(op string) {
+		c.Update(treeWatchEvent{treeWatchOpened: treeWatchOpened{browser: b}, change: &rafikiv1.TreeChange{
+			Kind: "memory", Path: "project.deep", Op: op,
+		}})
+		runTreeTestCmd(c, c.refreshStaleTree(treeLiveTick{b}, b.live.deadline))
+	}
+	paths, outlines := len(s.pathCalls), len(s.outlines)
+	applyChange("put")
+	for _, req := range s.pathCalls[paths:] {
+		ck.False(req.GetPrefix() == treeTestLedger, "a put at the ancestor does not refresh its descendant")
+	}
+	ck.Len(s.outlines, outlines, "a put at the ancestor does not refresh descendant filter or detail")
+
+	s.rows = nil // An ancestor delete removes memories, not tasks.
+	applyChange("delete_tree")
+	ck.Eq("1", b.current().taskRef, "ledger stays open and selected")
+	ck.Empty(b.nodes[treeTestLedger].level.leaves, "remove cached direct memory from the surviving descendant")
+	ck.False(b.selectLine(treeSelection{path: treeTestLedger, id: "direct"}), "remove deleted memories from the filtered list")
+	ck.Empty(b.taskMemories, "remove deleted notes from the visible task detail")
+	ck.Len(s.listCalls, 1, "memory deletion does not reload unchanged task rows")
 }
 
 func TestTreeBrowserWatchRefusalsThenQuietRecovery(t *testing.T) {
