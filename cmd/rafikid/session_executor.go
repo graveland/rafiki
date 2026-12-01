@@ -227,8 +227,8 @@ func (c *Controller) releaseSessionExecutor(key any) {
 // An authenticated connection carries a username. A local UDS connection does
 // not — its identity is deliberately zero, "locally trusted, not a user" — so
 // the owner is the DAEMON's own OS user. That is not a fudge: the control
-// socket is created under a 0177 umask and owned by that user, so anyone who
-// can open it already is them. The daemon is reading a fact from its own
+// socket is owned by that user and published at mode 0600. Local admission
+// relies on those filesystem permissions. The daemon reads a fact from its own
 // environment rather than believing a claim, which is why the request has no
 // username field and must never grow one.
 func sessionOwner(id users.Identity) (string, error) {

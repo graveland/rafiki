@@ -366,7 +366,7 @@ run the daemon under your own supervisor. An executor can still be put on an
 OpenBSD host over ssh.
 
 No certificate is involved for a local socket. **Socket permissions are the
-only access control**: the socket is `0600` from creation (`0177` umask), and
+only access control**: the socket is `0600` when published, and
 the daemon refuses a second executor on a path already served by a live one.
 Anyone who can open the socket gets arbitrary `bash` and filesystem access
 inside `--root`.
@@ -596,7 +596,7 @@ rafiki executor serve --connect-socket "$XDG_RUNTIME_DIR/rafiki/executor.sock" \
   connection — the sandbox's own credential is the only auth). It
   requires `--connect`/`--connect-socket` (or a remote `RAFIKI_URL`) — a relay
   with no daemon to dial refuses to start, because a sandbox's only link back
-  is that socket. The relay re-exports the executor's own `0177` socket at
+  is that socket. The relay re-exports the executor's own `0600` socket at
   `0666` inside a `0755` directory, so every local user on the launcher host
   (and every container that can see the relay dir) can reach the executor and
   daraja Upgrade routes through it — credential-gated, but a deliberate

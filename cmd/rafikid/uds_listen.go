@@ -23,14 +23,27 @@ import (
 // has its initial mode. Only the 0600 socket is published. Binding never
 // changes the process umask. Closing the returned listener removes path.
 func listenUnixReady(path string) (net.Listener, error) {
-	return listenUnixReadyWithBind(path, net.Listen)
+	return systemUnixReadyOps().listen(path)
 }
 
-// unixSocketPathMax reserves a byte for the terminating NUL in sun_path.
+// Go's net package requires a terminating NUL for filesystem Unix addresses:
+// 103 pathname bytes on Darwin and 107 on Linux. Linux's full 108-byte
+// sun_path is available to Go only for abstract socket addresses.
 const unixSocketPathMax = len(syscall.RawSockaddrUnix{}.Path) - 1
 
-// bind is injectable so tests can observe the real socket before chmod.
-func listenUnixReadyWithBind(path string, bind func(network, address string) (net.Listener, error)) (_ net.Listener, err error) {
+// unixReadyOps lets tests observe and fail individual filesystem operations
+// without changing process state or the permissions on the staging directory.
+type unixReadyOps struct {
+	bind   func(network, address string) (net.Listener, error)
+	rename func(oldpath, newpath string) error
+	remove func(path string) error
+}
+
+func systemUnixReadyOps() unixReadyOps {
+	return unixReadyOps{bind: net.Listen, rename: os.Rename, remove: os.Remove}
+}
+
+func (ops unixReadyOps) listen(path string) (_ net.Listener, err error) {
 	if len(path) > unixSocketPathMax {
 		return nil, fmt.Errorf("socket path %s is %d bytes, exceeds Unix socket path limit of %d bytes", path, len(path), unixSocketPathMax)
 	}
@@ -41,15 +54,15 @@ func listenUnixReadyWithBind(path string, bind func(network, address string) (ne
 	tmp := filepath.Join(dir, "s")
 	defer func() {
 		if err != nil {
-			_ = os.Remove(tmp)
-			_ = os.Remove(dir)
+			_ = ops.remove(tmp)
+			_ = ops.remove(dir)
 		}
 	}()
 	// .u<random>/s fits wherever controller.sock fits in the same parent.
 	if len(tmp) > unixSocketPathMax {
 		return nil, fmt.Errorf("temporary socket path for %s is %d bytes, exceeds Unix socket path limit of %d bytes", path, len(tmp), unixSocketPathMax)
 	}
-	ln, err := bind("unix", tmp)
+	ln, err := ops.bind("unix", tmp)
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", path, err)
 	}
@@ -62,13 +75,13 @@ func listenUnixReadyWithBind(path string, bind func(network, address string) (ne
 	if err := os.Chmod(tmp, 0o600); err != nil {
 		return nil, fmt.Errorf("chmod socket %s: %w", path, err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := ops.rename(tmp, path); err != nil {
 		return nil, fmt.Errorf("publish socket %s: %w", path, err)
 	}
 	// Once published, only readyUnixListener should unlink a socket path.
 	ul.SetUnlinkOnClose(false)
-	if err := os.Remove(dir); err != nil {
-		_ = os.Remove(path)
+	if err := ops.remove(dir); err != nil {
+		_ = ops.remove(path)
 		return nil, fmt.Errorf("remove private socket directory for %s: %w", path, err)
 	}
 	return &readyUnixListener{UnixListener: ul, path: path}, nil
