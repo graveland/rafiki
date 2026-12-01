@@ -566,6 +566,8 @@ func TestDBChildState_AutoResumesClaudeChildren(t *testing.T) {
 		"the continuation prompt is not wrapped in rafiki's envelope; got:\n%s", nudged)
 	ck.StrContains(nudged, `/rafiki-event`,
 		"the continuation prompt's envelope is not closed; got:\n%s", nudged)
+	// Smoke check only: the idle recovery goroutine could still run after
+	// this read. TestClaudeWasWorkingAtDeath pins the nudge gate itself.
 	idleStdin, err := claudeStdin(didle.path)
 	ck.NoError(err, "read idle child stdin")
 	ck.Empty(strings.TrimSpace(idleStdin),

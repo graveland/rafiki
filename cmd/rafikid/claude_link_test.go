@@ -207,6 +207,14 @@ func TestClaudeLinkCaptureFirstDropsTheLateBinding(t *testing.T) {
 	ck.Eq("row-A", logs[0].rowID, "logged row")
 	ck.Eq("capture published first", logs[0].reason, "log reason")
 	ck.Eq(0, r.acceptedCount("c"), "the late delivery left the queue")
+
+	// Text deliberately repeats: even an exact match cannot steal the old
+	// receipt. The next turn whose bind wins must name only its own receipt.
+	echo(t, r, "c", gen, claudeDelivery{rowID: "row-B", text: "alpha"})
+	ck.Empty(r.bind("c", gen, "msg_2"), "only the next receipt is available to bind")
+	ids, logs = r.link("c", "msg_2", []linkUnit{{text: "alpha"}})
+	ck.EqDeep([]string{"row-B"}, ids, "the next capture never inherits the dropped receipt")
+	ck.Empty(logs, "the next delivery linked cleanly")
 }
 
 // Claude Code's synthetic API-error reply has no id the proxy reports, so the

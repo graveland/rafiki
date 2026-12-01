@@ -474,9 +474,10 @@ func TestClaudeCaptureIdleBarrierRejectsStaleIdle(t *testing.T) {
 // carrying it is on the wire, and the response's first block is back, before
 // the acceptance echo is printed. Nothing about the request's arrival can say
 // which delivery it carried; only the stdout order — the echo, then that
-// response's assistant frame — can. Two turns in a row, each with different
-// words, must each name their own row: a link keyed on when the echo arrived
-// named every message with the PREVIOUS turn's row.
+// response's assistant frame — can. Both turns must have their own receipt
+// and exact capture. If a capture reports before stdout binds it, its live
+// link may be empty; if linked it must name its own row, never the previous
+// turn's. The registry tests establish both orderings deterministically.
 func TestClaudeDeliveryCaptureLinksWhenTheEchoFollowsTheRequest(t *testing.T) {
 	t.Parallel()
 	c := assert.NewCollecting(t)
@@ -503,12 +504,14 @@ func TestClaudeDeliveryCaptureLinksWhenTheEchoFollowsTheRequest(t *testing.T) {
 		// allowance) misses this message's capture and names the next one.
 		time.Sleep(1500 * time.Millisecond)
 		close(gate)
-		published := stream.waitEvent(t, userMessageMatching(childID, func(s string) bool {
-			return strings.TrimSpace(s) == prompt
+		published, _ := stream.waitEventAfter(t, nextEvent, userMessageMatching(childID, func(string) bool {
+			return true
 		}), 60*time.Second)
-		c.Eq(row, published.GetUserMessage().GetMessageId(),
-			"turn %d: the captured message names the row that delivered it", i)
-		stream.waitEvent(t, deliveredEvent(childID, row), 60*time.Second)
+		c.Eq(prompt, eventText(published), "turn %d: the captured message preserves the exact prompt", i)
+		if linked := published.GetUserMessage().GetMessageId(); linked != "" {
+			c.Eq(row, linked, "turn %d: a link must name the row that delivered this prompt", i)
+		}
+		stream.waitEventAfter(t, nextEvent, deliveredEvent(childID, row), 60*time.Second)
 		nextEvent = waitClaudeCaptureIdle(t, stream, nextEvent, childID)
 	}
 }

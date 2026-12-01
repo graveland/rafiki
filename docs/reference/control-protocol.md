@@ -473,10 +473,16 @@ the id on those events. Nothing is written to the stored row.
   delivery never linked", reason `not in its response's capture`). A capture
   that reports BEFORE the child's stdout reaches its response publishes
   unlinked, and a delivery bound to that id afterwards is dropped (reason
-  `capture published first`) — a missing id, never a wrong one. The queue is
-  per child, capped at 64 (the OLDEST dropped and logged, because an overflow
-  means captures are not being reported) and retired with the LAUNCH that
-  accepted it.
+  `capture published first`) — a missing id, never a wrong one. This can
+  happen on an ordinary idle send: the echo and assistant frame follow the
+  first response block, while the proxy can finish capture before the daemon
+  processes that frame. Only the live link is missing; the receipt, captured
+  transcript, and usage accounting do not depend on it. Clients must tolerate
+  an empty `message_id`: in the cockpit, the provisional delivered prompt
+  can look duplicated alongside the captured prompt until turn end (or child
+  exit). The queue is per child, capped at 64 (the OLDEST dropped and logged,
+  because an overflow means captures are not being reported) and retired with
+  the LAUNCH that accepted it.
 
 Pinned by `TestClaudeLinkEachTurnNamesItsOwnRow`,
 `TestClaudeLinkRepeatedFrameBindsNothing`,
