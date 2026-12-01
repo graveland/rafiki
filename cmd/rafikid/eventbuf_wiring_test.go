@@ -151,3 +151,30 @@ func TestSteersWhenBusyIsFundiCompletionNewsDuringATurn(t *testing.T) {
 	c.False(ctl.steersWhenBusy("c_claude", subagentEventSource), "only the fundi runtime takes a steer into a running turn")
 	c.False(ctl.steersWhenBusy("ghost", subagentEventSource), "an unknown child has no turn")
 }
+
+// TestNoteSourceNeverSteersIntoARunningTurn pins the note's non-steering
+// contract at its decision point. steersWhenBusy is the one predicate that
+// chooses between folding a due batch into the running turn and holding it for
+// the child's idle drain, and the note source must never qualify: a note is
+// prompt-mode news for the NEXT turn, and injecting the sender's words into a
+// turn already in flight is exactly what agent_note exists not to do (Send is
+// the verb for that).
+//
+// The subagent control on the same child and status is what keeps this from
+// passing against a predicate that steers nothing: a mutation that admits the
+// note source fails the first assertion, and dropping the completion sources
+// fails the second.
+func TestNoteSourceNeverSteersIntoARunningTurn(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, status := range []protocol.Status{
+		protocol.StatusRunning, protocol.StatusStreaming, protocol.StatusToolRunning,
+	} {
+		st := childstore.New()
+		st.Insert(&childstore.Session{ChildID: "c_fundi", Kind: protocol.KindFundi, Status: status})
+		ctl := &Controller{st: st}
+		c.False(ctl.steersWhenBusy("c_fundi", noteEventSource),
+			"a note must wait for the idle drain, never enter a turn that is already running (%s)", status)
+		c.True(ctl.steersWhenBusy("c_fundi", subagentEventSource),
+			"control: completion news must still steer a fundi child at %s, or this test is not measuring the note source", status)
+	}
+}

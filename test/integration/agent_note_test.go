@@ -39,7 +39,10 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -124,6 +127,124 @@ func agentNote(ctx context.Context, client rafikiv1connect.ControlClient, token,
 		Text:    text,
 	})))
 	return err
+}
+
+// ─── over-budget harness ─────────────────────────────────────────────────────
+
+// noteBudgetModel is the model the over-budget recipient runs: the
+// OpenRouter-native id of the seat this file's priced catalog entry and the
+// target's provider-local "mini" both resolve to through pkg/routing's
+// native-Anthropic mapping (the same mapping fundi_compaction_test.go relies on
+// for a context window).
+const noteBudgetModel = "anthropic/mini"
+
+// writeNotePriceCatalog writes the daemon's model catalog snapshot at
+// <cacheHome>/rafiki/openrouter_catalog.json with one FRESH, PRICED entry.
+//
+// A budget breach is a dollars comparison, and every turn prices as $0 unless
+// its model is in the catalog (pkg/insights PriceUsage treats an unpriced model
+// as free), so no integration fixture can put a child over a max_cost without a
+// price. The compaction fixture writes this same snapshot for a context window;
+// this one additionally carries `pricing`, and the price is deliberately absurd
+// ($1 per TOKEN) so the fake seat's handful of tokens lands far above any cap
+// the test sets, whatever the exact token accounting. A fresh `fetched` makes
+// the snapshot satisfy the catalog's TTL check, so the daemon performs no
+// network fetch.
+func writeNotePriceCatalog(t *testing.T, cacheHome, modelID string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	dir := filepath.Join(cacheHome, "rafiki")
+	ck.NoError(os.MkdirAll(dir, 0o755), "create the daemon cache dir")
+	snap := map[string]any{
+		"fetched": time.Now().UTC().Format(time.RFC3339Nano),
+		"models": []any{map[string]any{
+			"id":                   modelID,
+			"context_length":       200000,
+			"supported_parameters": []string{"tools"},
+			"architecture":         map[string]any{"input_modalities": []string{"text"}},
+			"pricing":              map[string]any{"prompt": "1", "completion": "1"},
+		}},
+	}
+	b, err := json.Marshal(snap)
+	ck.NoError(err, "marshal the catalog snapshot")
+	ck.NoError(os.WriteFile(filepath.Join(dir, "openrouter_catalog.json"), b, 0o600), "write the catalog snapshot")
+}
+
+// writeNoteSeatProviders points the default "anthropic" provider at baseURL,
+// keyless, so the daemon sends without a credential. "anthropic/<x>" models
+// route to this provider, which is what keeps noteBudgetModel off the real
+// Anthropic API.
+func writeNoteSeatProviders(t *testing.T, baseURL string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "providers.toml")
+	body := fmt.Sprintf(`default_provider = "anthropic"
+
+[providers.anthropic]
+kind = "anthropic"
+base_url = %q
+`, baseURL)
+	assert.NewAborting(t).NoError(os.WriteFile(path, []byte(body), 0o600), "write providers fixture")
+	return path
+}
+
+// agentNoteBudgetDaemon boots agentNoteDaemon with a priced catalog snapshot
+// and a fake SSE seat, so a fundi child it spawns on noteBudgetModel runs real
+// turns whose spend prices above zero. The seat never blocks: this fixture
+// needs completed turns, not a held one (agentNoteBusyDaemon is the held-turn
+// shape).
+func agentNoteBudgetDaemon(t *testing.T) (*daemon, string) {
+	t.Helper()
+	fake := newBlockingFakeLLM(t)
+	releaseBlockedOnce(fake)()
+	cacheHome := t.TempDir()
+	writeNotePriceCatalog(t, cacheHome, noteBudgetModel)
+	return agentNoteDaemon(t,
+		"XDG_CACHE_HOME="+cacheHome,
+		"RAFIKI_PROVIDERS="+writeNoteSeatProviders(t, fake.srv.URL),
+	)
+}
+
+// waitNoteCost polls GetChild until the recipient reports a POSITIVE cost (its
+// own turn's priced spend) and returns the last value it saw. A zero means the
+// fixture's catalog snapshot was not read, which would make the budget wait
+// below unfalsifiable, so the caller fails on a zero rather than waiting out
+// the breach deadline on a false premise.
+func waitNoteCost(t *testing.T, client rafikiv1connect.ControlClient, childID string, timeout time.Duration) float64 {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var last float64
+	for time.Now().Before(deadline) {
+		last = getChild(t, client, childID).GetCostUsd()
+		if last > 0 {
+			return last
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return last
+}
+
+// waitNoteBudgetHalt polls GetChild until the daemon reports the recipient is
+// held by its budget: an idle top-level child whose display state is
+// "waiting"/"operator" with the over-budget sentence. That display sentence is
+// the wire's only read-only view of budgetHalted (computeDisplayState folds it
+// in), so waiting on it is waiting on the daemon's own answer rather than on a
+// guess about sweep timing: the periodic budget sweep marks a breach on its own
+// interval, and the child's state is the observable of that mark.
+func waitNoteBudgetHalt(t *testing.T, d *daemon, client rafikiv1connect.ControlClient, childID string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var last *rafikiv1.ChildSummary
+	for time.Now().Before(deadline) {
+		last = getChild(t, client, childID)
+		if last.GetDisplayState() == string(protocol.DisplayWaiting) &&
+			last.GetWaitingOn() == string(protocol.WaitingOnOperator) &&
+			strings.Contains(last.GetDisplayMsg(), "over budget") {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("child %s was never reported over budget within %s (last display_state=%q waiting_on=%q display_msg=%q)\nstderr:\n%s",
+		childID, timeout, last.GetDisplayState(), last.GetWaitingOn(), last.GetDisplayMsg(), d.stderr.tail(4000))
 }
 
 // noteInjected is one injected block of a user message, as a reader of a
@@ -658,6 +779,162 @@ func TestAgentNoteDifferentSendersBothAccepted(t *testing.T) {
 		{"from owner-note-pair-a", marker + " from sender A"},
 		{"from owner-note-pair-c", marker + " from sender C"},
 	})
+}
+
+// TestAgentNoteHeldUnderABudgetBreach is the design's "budget-breached target:
+// row held, released on raise" arm, over the mounted route with a real child
+// credential and a REAL breach (an actual priced turn, a real max_cost, and the
+// daemon's own sweep marking it), not an in-process fake.
+//
+// What each half proves. The note call must SUCCEED: the sender learns the note
+// is held only by it not arriving, never by an error, because the note path is
+// a daemon-pushed prompt-mode row and the inbox holds those rather than
+// refusing them (deliverInbox's errInboxBudgetHeld). Before the raise the row
+// is still 'pending' in the durable inbox and the note is absent from the
+// recipient's transcript; after the raise the same row is delivered and wakes a
+// turn carrying the note as injected text of kind "note".
+//
+// The breach is reached the only way a live daemon reaches one: a priced turn
+// pushes the target's spend above a max_cost set under it, and the periodic
+// budget sweep (budgetSweepInterval) marks the breach. No fixture shorter than
+// that exists (the unit tests mark Controller.breaches directly; integration
+// has no test hook for the sweep), so this test polls the daemon's display
+// state, which is computed from budgetHalted, under a generous bounded deadline
+// and never a fixed wait.
+//
+// Fails if a note is refused instead of held, if a held row leaves 'pending'
+// before the raise, if it is not delivered after the raise (releaseHeldInbox
+// dropped), or if delivery stops marking the note as injected kind "note".
+func TestAgentNoteHeldUnderABudgetBreach(t *testing.T) {
+	t.Parallel()
+	ck := assert.NewAborting(t)
+	dsn := os.Getenv("RAFIKI_TEST_DSN")
+	if dsn == "" {
+		t.Skip("RAFIKI_TEST_DSN not set")
+	}
+	d, dumps := agentNoteBudgetDaemon(t)
+	pool := openPool(t, dsn)
+	client := d.connectClient()
+
+	// Longer than the budget sweep interval (one minute) plus the spawn, the
+	// breach wait and the delivery after the raise.
+	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	defer cancel()
+
+	userToken := d.createMCPUser(t)
+	_, credentialA := ownerScopedCredentialChild(t, d, dumps, userToken, "owner-note-budget-a")
+	childB := agentNoteFundi(t, ctx, client, userToken, "owner-note-budget-b", noteBudgetModel)
+
+	// One completed, PRICED turn: the spend the cap below is measured against.
+	// The assertion is not decoration: if the catalog snapshot were not read,
+	// every turn would price at $0 and the breach could never be reached, so
+	// the wait below would fail for a fixture reason rather than a code one.
+	sendPrompt(t, client, childB, uniqueMarker("zqnotebudget")+" spend something first")
+	waitChildHistory(t, ctx, client, childB, 2)
+	ck.True(waitNoteCost(t, client, childB, 30*time.Second) > 0,
+		"the recipient's turn priced at $0, so no max_cost can ever be reached; the priced catalog fixture was not read")
+
+	// A cap far under the spend already recorded: the next sweep breaches it.
+	_, err := client.SetBudget(ctx, authorize(userToken, connect.NewRequest(
+		&rafikiv1.SetBudgetRequest{ChildId: childB, MaxCost: 1})))
+	ck.NoError(err, "SetBudget(child B, 1)")
+	waitNoteBudgetHalt(t, d, client, childB, 150*time.Second)
+
+	marker := uniqueMarker("zqnotebudget")
+	note := marker + " hold this until the budget is raised"
+	ck.NoError(agentNote(ctx, client, credentialA, childB, note),
+		"a note to an over-budget recipient was REFUSED; it must be accepted and held")
+
+	// Held, not delivered: one pending row, and nothing in the transcript. The
+	// recipient's whole history is searched (ordinary user text and injected
+	// blocks alike), because a leak by either route is a delivered note.
+	rows := agentNoteInboxNotes(agentNoteInboxRows(t, pool, childB))
+	ck.Require().Len(rows, 1, "a held note must be exactly one inbox row; got %+v", rows)
+	ck.Eq("pending", rows[0].state,
+		"a note to an over-budget recipient must stay pending until the cap is raised; row state = %q", rows[0].state)
+	events, err := ownerScopedHistory(ctx, client, "", childB)
+	ck.NoError(err, "read the over-budget recipient's history")
+	ck.False(ownerScopedContainsText(append(ownerScopedEventTexts(events), agentNoteInjectedTexts(events)...), marker),
+		"the note reached an over-budget recipient's transcript before the budget was raised")
+
+	// Raise it: the held row is released and the note wakes the recipient.
+	_, err = client.SetBudget(ctx, authorize(userToken, connect.NewRequest(
+		&rafikiv1.SetBudgetRequest{ChildId: childB, MaxCost: 1000})))
+	ck.NoError(err, "SetBudget(child B, 1000)")
+	waitAgentNote(t, ctx, client, childB, [][]string{{"from owner-note-budget-a", marker}})
+}
+
+// TestAgentNoteIsNotASteer is the design's "non-steering" arm end to end: a
+// note to a target that is MID-TURN stays in the durable inbox until that turn
+// ends, rather than being folded into it. Its decision point (steersWhenBusy
+// rejecting the note source) is pinned by
+// TestNoteSourceNeverSteersIntoARunningTurn in cmd/rafikid; this proves the
+// composed behaviour against a real daemon, a real queue and a real event
+// buffer.
+//
+// The recipient is held inside one turn by blockingFakeLLM, so nothing about
+// the timing depends on a clock: the turn cannot end until the test releases
+// it. A note that were steered would be delivered the moment the event buffer's
+// debounce fired (RAFIKI_EVENTBUF_DEBOUNCE_MS=200 here), and delivery retires
+// the row ('sent' or 'consumed'); a deferred prompt row stays 'pending' until
+// the child's idle drain. So polling past the debounce window and requiring
+// 'pending' throughout is what fails if the note source is added to the steer
+// set. After the release the same note arrives, which is the other half:
+// delivery after the turn, not into it.
+//
+// Fails if the note source is added to steersWhenBusy (the row leaves 'pending'
+// mid-turn and the note is in the transcript before the turn ends), or if the
+// note is never delivered once the turn is over.
+func TestAgentNoteIsNotASteer(t *testing.T) {
+	t.Parallel()
+	ck := assert.NewAborting(t)
+	dsn := os.Getenv("RAFIKI_TEST_DSN")
+	if dsn == "" {
+		t.Skip("RAFIKI_TEST_DSN not set")
+	}
+	d, dumps, fake := agentNoteBusyDaemon(t)
+	pool := openPool(t, dsn)
+	client := d.connectClient()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	userToken := d.createMCPUser(t)
+	_, credentialA := ownerScopedCredentialChild(t, d, dumps, userToken, "owner-note-steer-a")
+	childB := agentNoteFundi(t, ctx, client, userToken, "owner-note-steer-b", "fakellm/mini")
+	release := releaseBlockedOnce(fake)
+	t.Cleanup(release)
+
+	sendPrompt(t, client, childB, uniqueMarker("zqnotesteer")+" work on the long task")
+	select {
+	case <-fake.arrived:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the blocking upstream never received child B's request\nstderr:\n%s", d.stderr.tail(4000))
+	}
+
+	marker := uniqueMarker("zqnotesteer")
+	ck.NoError(agentNote(ctx, client, credentialA, childB, marker+" do not interrupt the turn I am running"),
+		"a note to a mid-turn recipient")
+
+	// Past the buffer's debounce: a steer would have been delivered by now.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rows := agentNoteInboxNotes(agentNoteInboxRows(t, pool, childB))
+		ck.Require().Len(rows, 1, "the note to a mid-turn recipient must be exactly one inbox row; got %+v", rows)
+		ck.Eq("pending", rows[0].state,
+			"the note was handed to the running turn (row state %q); a note must wait for the idle drain", rows[0].state)
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// The running turn's own transcript carries no note.
+	events, err := ownerScopedHistory(ctx, client, "", childB)
+	ck.NoError(err, "read the mid-turn recipient's history")
+	ck.False(ownerScopedContainsText(append(ownerScopedEventTexts(events), agentNoteInjectedTexts(events)...), marker),
+		"the note entered the running turn's transcript; a note is not a steer")
+
+	// End the turn: only now is the note delivered.
+	release()
+	waitAgentNote(t, ctx, client, childB, [][]string{{"from owner-note-steer-a", marker}})
 }
 
 // TestAgentNoteOversize: a note past the cap is refused before anything is
