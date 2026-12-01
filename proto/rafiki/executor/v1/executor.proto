@@ -42,6 +42,11 @@ service ExecutorService {
   // from Describe for a different reason — Describe is per-EXECUTOR and this is
   // per-workspace, so Describe structurally cannot answer it.
   rpc ProjectContext(ProjectContextRequest) returns (ProjectContextResponse);
+  // ProjectFacts returns what memory project matching reads from a workspace's
+  // workdir: git toplevel, main checkout, git config rafiki.project, remotes
+  // (userinfo removed) and rafiki-project markers. By workspace id for the same
+  // reason as ProjectContext.
+  rpc ProjectFacts(ProjectFactsRequest) returns (ProjectFactsResponse);
   // ProjectSkills returns the skills discovered in a workspace — the project
   // tier only. User and system skills belong to whoever runs the agent loop and
   // are never reported here.
@@ -395,6 +400,31 @@ message ProjectContextResponse {
   // Expanded on THIS side deliberately: an @include names a path on the
   // executor's filesystem, which the daemon cannot resolve.
   string context_files = 1;
+}
+
+message ProjectFactsRequest {
+  string workspace_id = 1;
+}
+
+message ProjectRemote {
+  string name = 1;
+  string url = 2;
+}
+
+message ProjectMarker {
+  string dir = 1;
+  string file = 2;
+  string slug = 3;
+}
+
+message ProjectFactsResponse {
+  string cwd = 1;
+  bool in_git = 2;
+  string git_toplevel = 3;
+  string main_checkout = 4;
+  string git_config_project = 5;
+  repeated ProjectRemote remotes = 6;
+  repeated ProjectMarker markers = 7;
 }
 
 message ProjectSkillsRequest {

@@ -2041,6 +2041,254 @@ func (x *ProjectContextResponse) GetContextFiles() string {
 	return ""
 }
 
+type ProjectFactsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	WorkspaceId   string                 `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ProjectFactsRequest) Reset() {
+	*x = ProjectFactsRequest{}
+	mi := &file_executor_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProjectFactsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProjectFactsRequest) ProtoMessage() {}
+
+func (x *ProjectFactsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_executor_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProjectFactsRequest.ProtoReflect.Descriptor instead.
+func (*ProjectFactsRequest) Descriptor() ([]byte, []int) {
+	return file_executor_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *ProjectFactsRequest) GetWorkspaceId() string {
+	if x != nil {
+		return x.WorkspaceId
+	}
+	return ""
+}
+
+type ProjectRemote struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Url           string                 `protobuf:"bytes,2,opt,name=url,proto3" json:"url,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ProjectRemote) Reset() {
+	*x = ProjectRemote{}
+	mi := &file_executor_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProjectRemote) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProjectRemote) ProtoMessage() {}
+
+func (x *ProjectRemote) ProtoReflect() protoreflect.Message {
+	mi := &file_executor_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProjectRemote.ProtoReflect.Descriptor instead.
+func (*ProjectRemote) Descriptor() ([]byte, []int) {
+	return file_executor_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *ProjectRemote) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ProjectRemote) GetUrl() string {
+	if x != nil {
+		return x.Url
+	}
+	return ""
+}
+
+type ProjectMarker struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Dir           string                 `protobuf:"bytes,1,opt,name=dir,proto3" json:"dir,omitempty"`
+	File          string                 `protobuf:"bytes,2,opt,name=file,proto3" json:"file,omitempty"`
+	Slug          string                 `protobuf:"bytes,3,opt,name=slug,proto3" json:"slug,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ProjectMarker) Reset() {
+	*x = ProjectMarker{}
+	mi := &file_executor_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProjectMarker) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProjectMarker) ProtoMessage() {}
+
+func (x *ProjectMarker) ProtoReflect() protoreflect.Message {
+	mi := &file_executor_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProjectMarker.ProtoReflect.Descriptor instead.
+func (*ProjectMarker) Descriptor() ([]byte, []int) {
+	return file_executor_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *ProjectMarker) GetDir() string {
+	if x != nil {
+		return x.Dir
+	}
+	return ""
+}
+
+func (x *ProjectMarker) GetFile() string {
+	if x != nil {
+		return x.File
+	}
+	return ""
+}
+
+func (x *ProjectMarker) GetSlug() string {
+	if x != nil {
+		return x.Slug
+	}
+	return ""
+}
+
+type ProjectFactsResponse struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Cwd              string                 `protobuf:"bytes,1,opt,name=cwd,proto3" json:"cwd,omitempty"`
+	InGit            bool                   `protobuf:"varint,2,opt,name=in_git,json=inGit,proto3" json:"in_git,omitempty"`
+	GitToplevel      string                 `protobuf:"bytes,3,opt,name=git_toplevel,json=gitToplevel,proto3" json:"git_toplevel,omitempty"`
+	MainCheckout     string                 `protobuf:"bytes,4,opt,name=main_checkout,json=mainCheckout,proto3" json:"main_checkout,omitempty"`
+	GitConfigProject string                 `protobuf:"bytes,5,opt,name=git_config_project,json=gitConfigProject,proto3" json:"git_config_project,omitempty"`
+	Remotes          []*ProjectRemote       `protobuf:"bytes,6,rep,name=remotes,proto3" json:"remotes,omitempty"`
+	Markers          []*ProjectMarker       `protobuf:"bytes,7,rep,name=markers,proto3" json:"markers,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *ProjectFactsResponse) Reset() {
+	*x = ProjectFactsResponse{}
+	mi := &file_executor_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProjectFactsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProjectFactsResponse) ProtoMessage() {}
+
+func (x *ProjectFactsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_executor_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProjectFactsResponse.ProtoReflect.Descriptor instead.
+func (*ProjectFactsResponse) Descriptor() ([]byte, []int) {
+	return file_executor_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *ProjectFactsResponse) GetCwd() string {
+	if x != nil {
+		return x.Cwd
+	}
+	return ""
+}
+
+func (x *ProjectFactsResponse) GetInGit() bool {
+	if x != nil {
+		return x.InGit
+	}
+	return false
+}
+
+func (x *ProjectFactsResponse) GetGitToplevel() string {
+	if x != nil {
+		return x.GitToplevel
+	}
+	return ""
+}
+
+func (x *ProjectFactsResponse) GetMainCheckout() string {
+	if x != nil {
+		return x.MainCheckout
+	}
+	return ""
+}
+
+func (x *ProjectFactsResponse) GetGitConfigProject() string {
+	if x != nil {
+		return x.GitConfigProject
+	}
+	return ""
+}
+
+func (x *ProjectFactsResponse) GetRemotes() []*ProjectRemote {
+	if x != nil {
+		return x.Remotes
+	}
+	return nil
+}
+
+func (x *ProjectFactsResponse) GetMarkers() []*ProjectMarker {
+	if x != nil {
+		return x.Markers
+	}
+	return nil
+}
+
 type ProjectSkillsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	WorkspaceId   string                 `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
@@ -2050,7 +2298,7 @@ type ProjectSkillsRequest struct {
 
 func (x *ProjectSkillsRequest) Reset() {
 	*x = ProjectSkillsRequest{}
-	mi := &file_executor_proto_msgTypes[28]
+	mi := &file_executor_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2062,7 +2310,7 @@ func (x *ProjectSkillsRequest) String() string {
 func (*ProjectSkillsRequest) ProtoMessage() {}
 
 func (x *ProjectSkillsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[28]
+	mi := &file_executor_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2075,7 +2323,7 @@ func (x *ProjectSkillsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectSkillsRequest.ProtoReflect.Descriptor instead.
 func (*ProjectSkillsRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{28}
+	return file_executor_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ProjectSkillsRequest) GetWorkspaceId() string {
@@ -2100,7 +2348,7 @@ type ProjectSkill struct {
 
 func (x *ProjectSkill) Reset() {
 	*x = ProjectSkill{}
-	mi := &file_executor_proto_msgTypes[29]
+	mi := &file_executor_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2112,7 +2360,7 @@ func (x *ProjectSkill) String() string {
 func (*ProjectSkill) ProtoMessage() {}
 
 func (x *ProjectSkill) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[29]
+	mi := &file_executor_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2125,7 +2373,7 @@ func (x *ProjectSkill) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectSkill.ProtoReflect.Descriptor instead.
 func (*ProjectSkill) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{29}
+	return file_executor_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ProjectSkill) GetName() string {
@@ -2158,7 +2406,7 @@ type ProjectSkillsResponse struct {
 
 func (x *ProjectSkillsResponse) Reset() {
 	*x = ProjectSkillsResponse{}
-	mi := &file_executor_proto_msgTypes[30]
+	mi := &file_executor_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2170,7 +2418,7 @@ func (x *ProjectSkillsResponse) String() string {
 func (*ProjectSkillsResponse) ProtoMessage() {}
 
 func (x *ProjectSkillsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[30]
+	mi := &file_executor_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2183,7 +2431,7 @@ func (x *ProjectSkillsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectSkillsResponse.ProtoReflect.Descriptor instead.
 func (*ProjectSkillsResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{30}
+	return file_executor_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *ProjectSkillsResponse) GetSkills() []*ProjectSkill {
@@ -2203,7 +2451,7 @@ type SkillBodyRequest struct {
 
 func (x *SkillBodyRequest) Reset() {
 	*x = SkillBodyRequest{}
-	mi := &file_executor_proto_msgTypes[31]
+	mi := &file_executor_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2215,7 +2463,7 @@ func (x *SkillBodyRequest) String() string {
 func (*SkillBodyRequest) ProtoMessage() {}
 
 func (x *SkillBodyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[31]
+	mi := &file_executor_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2228,7 +2476,7 @@ func (x *SkillBodyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkillBodyRequest.ProtoReflect.Descriptor instead.
 func (*SkillBodyRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{31}
+	return file_executor_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *SkillBodyRequest) GetWorkspaceId() string {
@@ -2255,7 +2503,7 @@ type SkillBodyResponse struct {
 
 func (x *SkillBodyResponse) Reset() {
 	*x = SkillBodyResponse{}
-	mi := &file_executor_proto_msgTypes[32]
+	mi := &file_executor_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2267,7 +2515,7 @@ func (x *SkillBodyResponse) String() string {
 func (*SkillBodyResponse) ProtoMessage() {}
 
 func (x *SkillBodyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[32]
+	mi := &file_executor_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2280,7 +2528,7 @@ func (x *SkillBodyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkillBodyResponse.ProtoReflect.Descriptor instead.
 func (*SkillBodyResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{32}
+	return file_executor_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *SkillBodyResponse) GetBody() string {
@@ -2312,7 +2560,7 @@ type JobOutputRequest struct {
 
 func (x *JobOutputRequest) Reset() {
 	*x = JobOutputRequest{}
-	mi := &file_executor_proto_msgTypes[33]
+	mi := &file_executor_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2324,7 +2572,7 @@ func (x *JobOutputRequest) String() string {
 func (*JobOutputRequest) ProtoMessage() {}
 
 func (x *JobOutputRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[33]
+	mi := &file_executor_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2337,7 +2585,7 @@ func (x *JobOutputRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JobOutputRequest.ProtoReflect.Descriptor instead.
 func (*JobOutputRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{33}
+	return file_executor_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *JobOutputRequest) GetHandle() string {
@@ -2370,7 +2618,7 @@ type JobOutputResponse struct {
 
 func (x *JobOutputResponse) Reset() {
 	*x = JobOutputResponse{}
-	mi := &file_executor_proto_msgTypes[34]
+	mi := &file_executor_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2382,7 +2630,7 @@ func (x *JobOutputResponse) String() string {
 func (*JobOutputResponse) ProtoMessage() {}
 
 func (x *JobOutputResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[34]
+	mi := &file_executor_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2395,7 +2643,7 @@ func (x *JobOutputResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JobOutputResponse.ProtoReflect.Descriptor instead.
 func (*JobOutputResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{34}
+	return file_executor_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *JobOutputResponse) GetData() []byte {
@@ -2453,7 +2701,7 @@ type ProxyStart struct {
 
 func (x *ProxyStart) Reset() {
 	*x = ProxyStart{}
-	mi := &file_executor_proto_msgTypes[35]
+	mi := &file_executor_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2465,7 +2713,7 @@ func (x *ProxyStart) String() string {
 func (*ProxyStart) ProtoMessage() {}
 
 func (x *ProxyStart) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[35]
+	mi := &file_executor_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2478,7 +2726,7 @@ func (x *ProxyStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProxyStart.ProtoReflect.Descriptor instead.
 func (*ProxyStart) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{35}
+	return file_executor_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *ProxyStart) GetProxyName() string {
@@ -2522,7 +2770,7 @@ type ProxyRequest struct {
 
 func (x *ProxyRequest) Reset() {
 	*x = ProxyRequest{}
-	mi := &file_executor_proto_msgTypes[36]
+	mi := &file_executor_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2534,7 +2782,7 @@ func (x *ProxyRequest) String() string {
 func (*ProxyRequest) ProtoMessage() {}
 
 func (x *ProxyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[36]
+	mi := &file_executor_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2547,7 +2795,7 @@ func (x *ProxyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProxyRequest.ProtoReflect.Descriptor instead.
 func (*ProxyRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{36}
+	return file_executor_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *ProxyRequest) GetMsg() isProxyRequest_Msg {
@@ -2601,7 +2849,7 @@ type ProxyHead struct {
 
 func (x *ProxyHead) Reset() {
 	*x = ProxyHead{}
-	mi := &file_executor_proto_msgTypes[37]
+	mi := &file_executor_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2613,7 +2861,7 @@ func (x *ProxyHead) String() string {
 func (*ProxyHead) ProtoMessage() {}
 
 func (x *ProxyHead) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[37]
+	mi := &file_executor_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2626,7 +2874,7 @@ func (x *ProxyHead) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProxyHead.ProtoReflect.Descriptor instead.
 func (*ProxyHead) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{37}
+	return file_executor_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *ProxyHead) GetStatus() int32 {
@@ -2656,7 +2904,7 @@ type ProxyResponse struct {
 
 func (x *ProxyResponse) Reset() {
 	*x = ProxyResponse{}
-	mi := &file_executor_proto_msgTypes[38]
+	mi := &file_executor_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2668,7 +2916,7 @@ func (x *ProxyResponse) String() string {
 func (*ProxyResponse) ProtoMessage() {}
 
 func (x *ProxyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[38]
+	mi := &file_executor_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2681,7 +2929,7 @@ func (x *ProxyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProxyResponse.ProtoReflect.Descriptor instead.
 func (*ProxyResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{38}
+	return file_executor_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *ProxyResponse) GetMsg() isProxyResponse_Msg {
@@ -2738,7 +2986,7 @@ type MCPStdioRequest struct {
 
 func (x *MCPStdioRequest) Reset() {
 	*x = MCPStdioRequest{}
-	mi := &file_executor_proto_msgTypes[39]
+	mi := &file_executor_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2750,7 +2998,7 @@ func (x *MCPStdioRequest) String() string {
 func (*MCPStdioRequest) ProtoMessage() {}
 
 func (x *MCPStdioRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[39]
+	mi := &file_executor_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2763,7 +3011,7 @@ func (x *MCPStdioRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MCPStdioRequest.ProtoReflect.Descriptor instead.
 func (*MCPStdioRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{39}
+	return file_executor_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *MCPStdioRequest) GetMsg() isMCPStdioRequest_Msg {
@@ -2820,7 +3068,7 @@ type MCPStdioStart struct {
 
 func (x *MCPStdioStart) Reset() {
 	*x = MCPStdioStart{}
-	mi := &file_executor_proto_msgTypes[40]
+	mi := &file_executor_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2832,7 +3080,7 @@ func (x *MCPStdioStart) String() string {
 func (*MCPStdioStart) ProtoMessage() {}
 
 func (x *MCPStdioStart) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[40]
+	mi := &file_executor_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2845,7 +3093,7 @@ func (x *MCPStdioStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MCPStdioStart.ProtoReflect.Descriptor instead.
 func (*MCPStdioStart) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{40}
+	return file_executor_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *MCPStdioStart) GetName() string {
@@ -2870,7 +3118,7 @@ type MCPStdioResponse struct {
 
 func (x *MCPStdioResponse) Reset() {
 	*x = MCPStdioResponse{}
-	mi := &file_executor_proto_msgTypes[41]
+	mi := &file_executor_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2882,7 +3130,7 @@ func (x *MCPStdioResponse) String() string {
 func (*MCPStdioResponse) ProtoMessage() {}
 
 func (x *MCPStdioResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[41]
+	mi := &file_executor_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2895,7 +3143,7 @@ func (x *MCPStdioResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MCPStdioResponse.ProtoReflect.Descriptor instead.
 func (*MCPStdioResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{41}
+	return file_executor_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *MCPStdioResponse) GetMsg() isMCPStdioResponse_Msg {
@@ -2985,7 +3233,7 @@ type MCPStdioStarted struct {
 
 func (x *MCPStdioStarted) Reset() {
 	*x = MCPStdioStarted{}
-	mi := &file_executor_proto_msgTypes[42]
+	mi := &file_executor_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2997,7 +3245,7 @@ func (x *MCPStdioStarted) String() string {
 func (*MCPStdioStarted) ProtoMessage() {}
 
 func (x *MCPStdioStarted) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[42]
+	mi := &file_executor_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3010,7 +3258,7 @@ func (x *MCPStdioStarted) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MCPStdioStarted.ProtoReflect.Descriptor instead.
 func (*MCPStdioStarted) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{42}
+	return file_executor_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *MCPStdioStarted) GetPid() int32 {
@@ -3036,7 +3284,7 @@ type MCPStdioStdout struct {
 
 func (x *MCPStdioStdout) Reset() {
 	*x = MCPStdioStdout{}
-	mi := &file_executor_proto_msgTypes[43]
+	mi := &file_executor_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3048,7 +3296,7 @@ func (x *MCPStdioStdout) String() string {
 func (*MCPStdioStdout) ProtoMessage() {}
 
 func (x *MCPStdioStdout) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[43]
+	mi := &file_executor_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3061,7 +3309,7 @@ func (x *MCPStdioStdout) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MCPStdioStdout.ProtoReflect.Descriptor instead.
 func (*MCPStdioStdout) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{43}
+	return file_executor_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *MCPStdioStdout) GetData() []byte {
@@ -3080,7 +3328,7 @@ type MCPStdioStderr struct {
 
 func (x *MCPStdioStderr) Reset() {
 	*x = MCPStdioStderr{}
-	mi := &file_executor_proto_msgTypes[44]
+	mi := &file_executor_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3092,7 +3340,7 @@ func (x *MCPStdioStderr) String() string {
 func (*MCPStdioStderr) ProtoMessage() {}
 
 func (x *MCPStdioStderr) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[44]
+	mi := &file_executor_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3105,7 +3353,7 @@ func (x *MCPStdioStderr) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MCPStdioStderr.ProtoReflect.Descriptor instead.
 func (*MCPStdioStderr) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{44}
+	return file_executor_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *MCPStdioStderr) GetData() []byte {
@@ -3128,7 +3376,7 @@ type MCPStdioExit struct {
 
 func (x *MCPStdioExit) Reset() {
 	*x = MCPStdioExit{}
-	mi := &file_executor_proto_msgTypes[45]
+	mi := &file_executor_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3140,7 +3388,7 @@ func (x *MCPStdioExit) String() string {
 func (*MCPStdioExit) ProtoMessage() {}
 
 func (x *MCPStdioExit) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[45]
+	mi := &file_executor_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3153,7 +3401,7 @@ func (x *MCPStdioExit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MCPStdioExit.ProtoReflect.Descriptor instead.
 func (*MCPStdioExit) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{45}
+	return file_executor_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *MCPStdioExit) GetCode() int32 {
@@ -3191,7 +3439,7 @@ type SkillFile struct {
 
 func (x *SkillFile) Reset() {
 	*x = SkillFile{}
-	mi := &file_executor_proto_msgTypes[46]
+	mi := &file_executor_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3203,7 +3451,7 @@ func (x *SkillFile) String() string {
 func (*SkillFile) ProtoMessage() {}
 
 func (x *SkillFile) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[46]
+	mi := &file_executor_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3216,7 +3464,7 @@ func (x *SkillFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkillFile.ProtoReflect.Descriptor instead.
 func (*SkillFile) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{46}
+	return file_executor_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *SkillFile) GetPath() string {
@@ -3259,7 +3507,7 @@ type SyncSkill struct {
 
 func (x *SyncSkill) Reset() {
 	*x = SyncSkill{}
-	mi := &file_executor_proto_msgTypes[47]
+	mi := &file_executor_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3271,7 +3519,7 @@ func (x *SyncSkill) String() string {
 func (*SyncSkill) ProtoMessage() {}
 
 func (x *SyncSkill) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[47]
+	mi := &file_executor_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3284,7 +3532,7 @@ func (x *SyncSkill) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncSkill.ProtoReflect.Descriptor instead.
 func (*SyncSkill) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{47}
+	return file_executor_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *SyncSkill) GetName() string {
@@ -3331,7 +3579,7 @@ type SkillNamespace struct {
 
 func (x *SkillNamespace) Reset() {
 	*x = SkillNamespace{}
-	mi := &file_executor_proto_msgTypes[48]
+	mi := &file_executor_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3343,7 +3591,7 @@ func (x *SkillNamespace) String() string {
 func (*SkillNamespace) ProtoMessage() {}
 
 func (x *SkillNamespace) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[48]
+	mi := &file_executor_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3356,7 +3604,7 @@ func (x *SkillNamespace) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkillNamespace.ProtoReflect.Descriptor instead.
 func (*SkillNamespace) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{48}
+	return file_executor_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *SkillNamespace) GetName() string {
@@ -3393,7 +3641,7 @@ type SyncSkillsRequest struct {
 
 func (x *SyncSkillsRequest) Reset() {
 	*x = SyncSkillsRequest{}
-	mi := &file_executor_proto_msgTypes[49]
+	mi := &file_executor_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3405,7 +3653,7 @@ func (x *SyncSkillsRequest) String() string {
 func (*SyncSkillsRequest) ProtoMessage() {}
 
 func (x *SyncSkillsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[49]
+	mi := &file_executor_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3418,7 +3666,7 @@ func (x *SyncSkillsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncSkillsRequest.ProtoReflect.Descriptor instead.
 func (*SyncSkillsRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{49}
+	return file_executor_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *SyncSkillsRequest) GetNamespaces() []*SkillNamespace {
@@ -3441,7 +3689,7 @@ type SyncSkillsResponse struct {
 
 func (x *SyncSkillsResponse) Reset() {
 	*x = SyncSkillsResponse{}
-	mi := &file_executor_proto_msgTypes[50]
+	mi := &file_executor_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3453,7 +3701,7 @@ func (x *SyncSkillsResponse) String() string {
 func (*SyncSkillsResponse) ProtoMessage() {}
 
 func (x *SyncSkillsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[50]
+	mi := &file_executor_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3466,7 +3714,7 @@ func (x *SyncSkillsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncSkillsResponse.ProtoReflect.Descriptor instead.
 func (*SyncSkillsResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{50}
+	return file_executor_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *SyncSkillsResponse) GetWritten() int32 {
@@ -3502,7 +3750,7 @@ type MaterializeSkillRequest struct {
 
 func (x *MaterializeSkillRequest) Reset() {
 	*x = MaterializeSkillRequest{}
-	mi := &file_executor_proto_msgTypes[51]
+	mi := &file_executor_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3514,7 +3762,7 @@ func (x *MaterializeSkillRequest) String() string {
 func (*MaterializeSkillRequest) ProtoMessage() {}
 
 func (x *MaterializeSkillRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[51]
+	mi := &file_executor_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3527,7 +3775,7 @@ func (x *MaterializeSkillRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MaterializeSkillRequest.ProtoReflect.Descriptor instead.
 func (*MaterializeSkillRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{51}
+	return file_executor_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *MaterializeSkillRequest) GetTreeHash() string {
@@ -3554,7 +3802,7 @@ type MaterializeSkillResponse struct {
 
 func (x *MaterializeSkillResponse) Reset() {
 	*x = MaterializeSkillResponse{}
-	mi := &file_executor_proto_msgTypes[52]
+	mi := &file_executor_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3566,7 +3814,7 @@ func (x *MaterializeSkillResponse) String() string {
 func (*MaterializeSkillResponse) ProtoMessage() {}
 
 func (x *MaterializeSkillResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[52]
+	mi := &file_executor_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3579,7 +3827,7 @@ func (x *MaterializeSkillResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MaterializeSkillResponse.ProtoReflect.Descriptor instead.
 func (*MaterializeSkillResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{52}
+	return file_executor_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *MaterializeSkillResponse) GetDir() string {
@@ -3601,7 +3849,7 @@ type SyncPyModule struct {
 
 func (x *SyncPyModule) Reset() {
 	*x = SyncPyModule{}
-	mi := &file_executor_proto_msgTypes[53]
+	mi := &file_executor_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3613,7 +3861,7 @@ func (x *SyncPyModule) String() string {
 func (*SyncPyModule) ProtoMessage() {}
 
 func (x *SyncPyModule) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[53]
+	mi := &file_executor_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3626,7 +3874,7 @@ func (x *SyncPyModule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncPyModule.ProtoReflect.Descriptor instead.
 func (*SyncPyModule) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{53}
+	return file_executor_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *SyncPyModule) GetName() string {
@@ -3653,7 +3901,7 @@ type SyncPyModulesRequest struct {
 
 func (x *SyncPyModulesRequest) Reset() {
 	*x = SyncPyModulesRequest{}
-	mi := &file_executor_proto_msgTypes[54]
+	mi := &file_executor_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3665,7 +3913,7 @@ func (x *SyncPyModulesRequest) String() string {
 func (*SyncPyModulesRequest) ProtoMessage() {}
 
 func (x *SyncPyModulesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[54]
+	mi := &file_executor_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3678,7 +3926,7 @@ func (x *SyncPyModulesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncPyModulesRequest.ProtoReflect.Descriptor instead.
 func (*SyncPyModulesRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{54}
+	return file_executor_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *SyncPyModulesRequest) GetVersion() string {
@@ -3706,7 +3954,7 @@ type SyncPyModulesResponse struct {
 
 func (x *SyncPyModulesResponse) Reset() {
 	*x = SyncPyModulesResponse{}
-	mi := &file_executor_proto_msgTypes[55]
+	mi := &file_executor_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3718,7 +3966,7 @@ func (x *SyncPyModulesResponse) String() string {
 func (*SyncPyModulesResponse) ProtoMessage() {}
 
 func (x *SyncPyModulesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[55]
+	mi := &file_executor_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3731,7 +3979,7 @@ func (x *SyncPyModulesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncPyModulesResponse.ProtoReflect.Descriptor instead.
 func (*SyncPyModulesResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{55}
+	return file_executor_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *SyncPyModulesResponse) GetWritten() int32 {
@@ -3771,7 +4019,7 @@ type PyModuleVenvResult struct {
 
 func (x *PyModuleVenvResult) Reset() {
 	*x = PyModuleVenvResult{}
-	mi := &file_executor_proto_msgTypes[56]
+	mi := &file_executor_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3783,7 +4031,7 @@ func (x *PyModuleVenvResult) String() string {
 func (*PyModuleVenvResult) ProtoMessage() {}
 
 func (x *PyModuleVenvResult) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[56]
+	mi := &file_executor_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3796,7 +4044,7 @@ func (x *PyModuleVenvResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PyModuleVenvResult.ProtoReflect.Descriptor instead.
 func (*PyModuleVenvResult) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{56}
+	return file_executor_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *PyModuleVenvResult) GetName() string {
@@ -3831,7 +4079,7 @@ type RepoScript struct {
 
 func (x *RepoScript) Reset() {
 	*x = RepoScript{}
-	mi := &file_executor_proto_msgTypes[57]
+	mi := &file_executor_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3843,7 +4091,7 @@ func (x *RepoScript) String() string {
 func (*RepoScript) ProtoMessage() {}
 
 func (x *RepoScript) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[57]
+	mi := &file_executor_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3856,7 +4104,7 @@ func (x *RepoScript) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RepoScript.ProtoReflect.Descriptor instead.
 func (*RepoScript) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{57}
+	return file_executor_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *RepoScript) GetName() string {
@@ -3884,7 +4132,7 @@ type RepoPackage struct {
 
 func (x *RepoPackage) Reset() {
 	*x = RepoPackage{}
-	mi := &file_executor_proto_msgTypes[58]
+	mi := &file_executor_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3896,7 +4144,7 @@ func (x *RepoPackage) String() string {
 func (*RepoPackage) ProtoMessage() {}
 
 func (x *RepoPackage) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[58]
+	mi := &file_executor_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3909,7 +4157,7 @@ func (x *RepoPackage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RepoPackage.ProtoReflect.Descriptor instead.
 func (*RepoPackage) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{58}
+	return file_executor_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *RepoPackage) GetName() string {
@@ -3937,7 +4185,7 @@ type ResolveRepoRefRequest struct {
 
 func (x *ResolveRepoRefRequest) Reset() {
 	*x = ResolveRepoRefRequest{}
-	mi := &file_executor_proto_msgTypes[59]
+	mi := &file_executor_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3949,7 +4197,7 @@ func (x *ResolveRepoRefRequest) String() string {
 func (*ResolveRepoRefRequest) ProtoMessage() {}
 
 func (x *ResolveRepoRefRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[59]
+	mi := &file_executor_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3962,7 +4210,7 @@ func (x *ResolveRepoRefRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveRepoRefRequest.ProtoReflect.Descriptor instead.
 func (*ResolveRepoRefRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{59}
+	return file_executor_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *ResolveRepoRefRequest) GetName() string {
@@ -3997,7 +4245,7 @@ type ResolveRepoRefResponse struct {
 
 func (x *ResolveRepoRefResponse) Reset() {
 	*x = ResolveRepoRefResponse{}
-	mi := &file_executor_proto_msgTypes[60]
+	mi := &file_executor_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4009,7 +4257,7 @@ func (x *ResolveRepoRefResponse) String() string {
 func (*ResolveRepoRefResponse) ProtoMessage() {}
 
 func (x *ResolveRepoRefResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[60]
+	mi := &file_executor_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4022,7 +4270,7 @@ func (x *ResolveRepoRefResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveRepoRefResponse.ProtoReflect.Descriptor instead.
 func (*ResolveRepoRefResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{60}
+	return file_executor_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *ResolveRepoRefResponse) GetCommit() string {
@@ -4057,7 +4305,7 @@ type SyncRepoRequest struct {
 
 func (x *SyncRepoRequest) Reset() {
 	*x = SyncRepoRequest{}
-	mi := &file_executor_proto_msgTypes[61]
+	mi := &file_executor_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4069,7 +4317,7 @@ func (x *SyncRepoRequest) String() string {
 func (*SyncRepoRequest) ProtoMessage() {}
 
 func (x *SyncRepoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[61]
+	mi := &file_executor_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4082,7 +4330,7 @@ func (x *SyncRepoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncRepoRequest.ProtoReflect.Descriptor instead.
 func (*SyncRepoRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{61}
+	return file_executor_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *SyncRepoRequest) GetName() string {
@@ -4137,7 +4385,7 @@ type SyncRepoResponse struct {
 
 func (x *SyncRepoResponse) Reset() {
 	*x = SyncRepoResponse{}
-	mi := &file_executor_proto_msgTypes[62]
+	mi := &file_executor_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4149,7 +4397,7 @@ func (x *SyncRepoResponse) String() string {
 func (*SyncRepoResponse) ProtoMessage() {}
 
 func (x *SyncRepoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[62]
+	mi := &file_executor_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4162,7 +4410,7 @@ func (x *SyncRepoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncRepoResponse.ProtoReflect.Descriptor instead.
 func (*SyncRepoResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{62}
+	return file_executor_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *SyncRepoResponse) GetScripts() []*RepoScript {
@@ -4241,7 +4489,7 @@ type RepoSkill struct {
 
 func (x *RepoSkill) Reset() {
 	*x = RepoSkill{}
-	mi := &file_executor_proto_msgTypes[63]
+	mi := &file_executor_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4253,7 +4501,7 @@ func (x *RepoSkill) String() string {
 func (*RepoSkill) ProtoMessage() {}
 
 func (x *RepoSkill) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[63]
+	mi := &file_executor_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4266,7 +4514,7 @@ func (x *RepoSkill) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RepoSkill.ProtoReflect.Descriptor instead.
 func (*RepoSkill) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{63}
+	return file_executor_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *RepoSkill) GetNamespace() string {
@@ -4320,7 +4568,7 @@ type ReadTreeRequest struct {
 
 func (x *ReadTreeRequest) Reset() {
 	*x = ReadTreeRequest{}
-	mi := &file_executor_proto_msgTypes[64]
+	mi := &file_executor_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4332,7 +4580,7 @@ func (x *ReadTreeRequest) String() string {
 func (*ReadTreeRequest) ProtoMessage() {}
 
 func (x *ReadTreeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[64]
+	mi := &file_executor_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4345,7 +4593,7 @@ func (x *ReadTreeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadTreeRequest.ProtoReflect.Descriptor instead.
 func (*ReadTreeRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{64}
+	return file_executor_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *ReadTreeRequest) GetPath() string {
@@ -4368,7 +4616,7 @@ type ReadTreeResponse struct {
 
 func (x *ReadTreeResponse) Reset() {
 	*x = ReadTreeResponse{}
-	mi := &file_executor_proto_msgTypes[65]
+	mi := &file_executor_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4380,7 +4628,7 @@ func (x *ReadTreeResponse) String() string {
 func (*ReadTreeResponse) ProtoMessage() {}
 
 func (x *ReadTreeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[65]
+	mi := &file_executor_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4393,7 +4641,7 @@ func (x *ReadTreeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadTreeResponse.ProtoReflect.Descriptor instead.
 func (*ReadTreeResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{65}
+	return file_executor_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *ReadTreeResponse) GetMsg() isReadTreeResponse_Msg {
@@ -4446,7 +4694,7 @@ type TreeHeader struct {
 
 func (x *TreeHeader) Reset() {
 	*x = TreeHeader{}
-	mi := &file_executor_proto_msgTypes[66]
+	mi := &file_executor_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4458,7 +4706,7 @@ func (x *TreeHeader) String() string {
 func (*TreeHeader) ProtoMessage() {}
 
 func (x *TreeHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[66]
+	mi := &file_executor_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4471,7 +4719,7 @@ func (x *TreeHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TreeHeader.ProtoReflect.Descriptor instead.
 func (*TreeHeader) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{66}
+	return file_executor_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *TreeHeader) GetIsDir() bool {
@@ -4494,7 +4742,7 @@ type WriteTreeRequest struct {
 
 func (x *WriteTreeRequest) Reset() {
 	*x = WriteTreeRequest{}
-	mi := &file_executor_proto_msgTypes[67]
+	mi := &file_executor_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4506,7 +4754,7 @@ func (x *WriteTreeRequest) String() string {
 func (*WriteTreeRequest) ProtoMessage() {}
 
 func (x *WriteTreeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[67]
+	mi := &file_executor_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4519,7 +4767,7 @@ func (x *WriteTreeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteTreeRequest.ProtoReflect.Descriptor instead.
 func (*WriteTreeRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{67}
+	return file_executor_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *WriteTreeRequest) GetMsg() isWriteTreeRequest_Msg {
@@ -4575,7 +4823,7 @@ type WriteTreeStart struct {
 
 func (x *WriteTreeStart) Reset() {
 	*x = WriteTreeStart{}
-	mi := &file_executor_proto_msgTypes[68]
+	mi := &file_executor_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4587,7 +4835,7 @@ func (x *WriteTreeStart) String() string {
 func (*WriteTreeStart) ProtoMessage() {}
 
 func (x *WriteTreeStart) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[68]
+	mi := &file_executor_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4600,7 +4848,7 @@ func (x *WriteTreeStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteTreeStart.ProtoReflect.Descriptor instead.
 func (*WriteTreeStart) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{68}
+	return file_executor_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *WriteTreeStart) GetPath() string {
@@ -4641,7 +4889,7 @@ type WriteTreeResponse struct {
 
 func (x *WriteTreeResponse) Reset() {
 	*x = WriteTreeResponse{}
-	mi := &file_executor_proto_msgTypes[69]
+	mi := &file_executor_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4653,7 +4901,7 @@ func (x *WriteTreeResponse) String() string {
 func (*WriteTreeResponse) ProtoMessage() {}
 
 func (x *WriteTreeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[69]
+	mi := &file_executor_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4666,7 +4914,7 @@ func (x *WriteTreeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteTreeResponse.ProtoReflect.Descriptor instead.
 func (*WriteTreeResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{69}
+	return file_executor_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *WriteTreeResponse) GetFiles() int64 {
@@ -4693,7 +4941,7 @@ type GitRef struct {
 
 func (x *GitRef) Reset() {
 	*x = GitRef{}
-	mi := &file_executor_proto_msgTypes[70]
+	mi := &file_executor_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4705,7 +4953,7 @@ func (x *GitRef) String() string {
 func (*GitRef) ProtoMessage() {}
 
 func (x *GitRef) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[70]
+	mi := &file_executor_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4718,7 +4966,7 @@ func (x *GitRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GitRef.ProtoReflect.Descriptor instead.
 func (*GitRef) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{70}
+	return file_executor_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *GitRef) GetName() string {
@@ -4744,7 +4992,7 @@ type GitRefsRequest struct {
 
 func (x *GitRefsRequest) Reset() {
 	*x = GitRefsRequest{}
-	mi := &file_executor_proto_msgTypes[71]
+	mi := &file_executor_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4756,7 +5004,7 @@ func (x *GitRefsRequest) String() string {
 func (*GitRefsRequest) ProtoMessage() {}
 
 func (x *GitRefsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[71]
+	mi := &file_executor_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4769,7 +5017,7 @@ func (x *GitRefsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GitRefsRequest.ProtoReflect.Descriptor instead.
 func (*GitRefsRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{71}
+	return file_executor_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *GitRefsRequest) GetRepo() string {
@@ -4790,7 +5038,7 @@ type GitRefsResponse struct {
 
 func (x *GitRefsResponse) Reset() {
 	*x = GitRefsResponse{}
-	mi := &file_executor_proto_msgTypes[72]
+	mi := &file_executor_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4802,7 +5050,7 @@ func (x *GitRefsResponse) String() string {
 func (*GitRefsResponse) ProtoMessage() {}
 
 func (x *GitRefsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[72]
+	mi := &file_executor_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4815,7 +5063,7 @@ func (x *GitRefsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GitRefsResponse.ProtoReflect.Descriptor instead.
 func (*GitRefsResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{72}
+	return file_executor_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *GitRefsResponse) GetExists() bool {
@@ -4850,7 +5098,7 @@ type GitBundleRequest struct {
 
 func (x *GitBundleRequest) Reset() {
 	*x = GitBundleRequest{}
-	mi := &file_executor_proto_msgTypes[73]
+	mi := &file_executor_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4862,7 +5110,7 @@ func (x *GitBundleRequest) String() string {
 func (*GitBundleRequest) ProtoMessage() {}
 
 func (x *GitBundleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[73]
+	mi := &file_executor_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4875,7 +5123,7 @@ func (x *GitBundleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GitBundleRequest.ProtoReflect.Descriptor instead.
 func (*GitBundleRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{73}
+	return file_executor_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *GitBundleRequest) GetRepo() string {
@@ -4911,7 +5159,7 @@ type GitBundleResponse struct {
 
 func (x *GitBundleResponse) Reset() {
 	*x = GitBundleResponse{}
-	mi := &file_executor_proto_msgTypes[74]
+	mi := &file_executor_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4923,7 +5171,7 @@ func (x *GitBundleResponse) String() string {
 func (*GitBundleResponse) ProtoMessage() {}
 
 func (x *GitBundleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[74]
+	mi := &file_executor_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4936,7 +5184,7 @@ func (x *GitBundleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GitBundleResponse.ProtoReflect.Descriptor instead.
 func (*GitBundleResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{74}
+	return file_executor_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *GitBundleResponse) GetUpToDate() bool {
@@ -4979,7 +5227,7 @@ type GitFetchBundleRequest struct {
 
 func (x *GitFetchBundleRequest) Reset() {
 	*x = GitFetchBundleRequest{}
-	mi := &file_executor_proto_msgTypes[75]
+	mi := &file_executor_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4991,7 +5239,7 @@ func (x *GitFetchBundleRequest) String() string {
 func (*GitFetchBundleRequest) ProtoMessage() {}
 
 func (x *GitFetchBundleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[75]
+	mi := &file_executor_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5004,7 +5252,7 @@ func (x *GitFetchBundleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GitFetchBundleRequest.ProtoReflect.Descriptor instead.
 func (*GitFetchBundleRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{75}
+	return file_executor_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *GitFetchBundleRequest) GetRepo() string {
@@ -5046,7 +5294,7 @@ type GitFetchBundleResponse struct {
 
 func (x *GitFetchBundleResponse) Reset() {
 	*x = GitFetchBundleResponse{}
-	mi := &file_executor_proto_msgTypes[76]
+	mi := &file_executor_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5058,7 +5306,7 @@ func (x *GitFetchBundleResponse) String() string {
 func (*GitFetchBundleResponse) ProtoMessage() {}
 
 func (x *GitFetchBundleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[76]
+	mi := &file_executor_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5071,7 +5319,7 @@ func (x *GitFetchBundleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GitFetchBundleResponse.ProtoReflect.Descriptor instead.
 func (*GitFetchBundleResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{76}
+	return file_executor_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *GitFetchBundleResponse) GetOldOid() string {
@@ -5105,7 +5353,7 @@ type RemoteTarget struct {
 
 func (x *RemoteTarget) Reset() {
 	*x = RemoteTarget{}
-	mi := &file_executor_proto_msgTypes[77]
+	mi := &file_executor_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5117,7 +5365,7 @@ func (x *RemoteTarget) String() string {
 func (*RemoteTarget) ProtoMessage() {}
 
 func (x *RemoteTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[77]
+	mi := &file_executor_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5130,7 +5378,7 @@ func (x *RemoteTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteTarget.ProtoReflect.Descriptor instead.
 func (*RemoteTarget) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{77}
+	return file_executor_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *RemoteTarget) GetDestination() string {
@@ -5157,7 +5405,7 @@ type RemoteProbeRequest struct {
 
 func (x *RemoteProbeRequest) Reset() {
 	*x = RemoteProbeRequest{}
-	mi := &file_executor_proto_msgTypes[78]
+	mi := &file_executor_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5169,7 +5417,7 @@ func (x *RemoteProbeRequest) String() string {
 func (*RemoteProbeRequest) ProtoMessage() {}
 
 func (x *RemoteProbeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[78]
+	mi := &file_executor_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5182,7 +5430,7 @@ func (x *RemoteProbeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteProbeRequest.ProtoReflect.Descriptor instead.
 func (*RemoteProbeRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{78}
+	return file_executor_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *RemoteProbeRequest) GetTarget() *RemoteTarget {
@@ -5213,7 +5461,7 @@ type RemoteProbeResponse struct {
 
 func (x *RemoteProbeResponse) Reset() {
 	*x = RemoteProbeResponse{}
-	mi := &file_executor_proto_msgTypes[79]
+	mi := &file_executor_proto_msgTypes[83]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5225,7 +5473,7 @@ func (x *RemoteProbeResponse) String() string {
 func (*RemoteProbeResponse) ProtoMessage() {}
 
 func (x *RemoteProbeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[79]
+	mi := &file_executor_proto_msgTypes[83]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5238,7 +5486,7 @@ func (x *RemoteProbeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteProbeResponse.ProtoReflect.Descriptor instead.
 func (*RemoteProbeResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{79}
+	return file_executor_proto_rawDescGZIP(), []int{83}
 }
 
 func (x *RemoteProbeResponse) GetUname() string {
@@ -5296,7 +5544,7 @@ type RemoteInstallRequest struct {
 
 func (x *RemoteInstallRequest) Reset() {
 	*x = RemoteInstallRequest{}
-	mi := &file_executor_proto_msgTypes[80]
+	mi := &file_executor_proto_msgTypes[84]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5308,7 +5556,7 @@ func (x *RemoteInstallRequest) String() string {
 func (*RemoteInstallRequest) ProtoMessage() {}
 
 func (x *RemoteInstallRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[80]
+	mi := &file_executor_proto_msgTypes[84]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5321,7 +5569,7 @@ func (x *RemoteInstallRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteInstallRequest.ProtoReflect.Descriptor instead.
 func (*RemoteInstallRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{80}
+	return file_executor_proto_rawDescGZIP(), []int{84}
 }
 
 func (x *RemoteInstallRequest) GetMsg() isRemoteInstallRequest_Msg {
@@ -5376,7 +5624,7 @@ type RemoteInstallHeader struct {
 
 func (x *RemoteInstallHeader) Reset() {
 	*x = RemoteInstallHeader{}
-	mi := &file_executor_proto_msgTypes[81]
+	mi := &file_executor_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5388,7 +5636,7 @@ func (x *RemoteInstallHeader) String() string {
 func (*RemoteInstallHeader) ProtoMessage() {}
 
 func (x *RemoteInstallHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[81]
+	mi := &file_executor_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5401,7 +5649,7 @@ func (x *RemoteInstallHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteInstallHeader.ProtoReflect.Descriptor instead.
 func (*RemoteInstallHeader) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{81}
+	return file_executor_proto_rawDescGZIP(), []int{85}
 }
 
 func (x *RemoteInstallHeader) GetTarget() *RemoteTarget {
@@ -5433,7 +5681,7 @@ type RemoteInstallResponse struct {
 
 func (x *RemoteInstallResponse) Reset() {
 	*x = RemoteInstallResponse{}
-	mi := &file_executor_proto_msgTypes[82]
+	mi := &file_executor_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5445,7 +5693,7 @@ func (x *RemoteInstallResponse) String() string {
 func (*RemoteInstallResponse) ProtoMessage() {}
 
 func (x *RemoteInstallResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[82]
+	mi := &file_executor_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5458,7 +5706,7 @@ func (x *RemoteInstallResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteInstallResponse.ProtoReflect.Descriptor instead.
 func (*RemoteInstallResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{82}
+	return file_executor_proto_rawDescGZIP(), []int{86}
 }
 
 type RemoteServeRequest struct {
@@ -5474,7 +5722,7 @@ type RemoteServeRequest struct {
 
 func (x *RemoteServeRequest) Reset() {
 	*x = RemoteServeRequest{}
-	mi := &file_executor_proto_msgTypes[83]
+	mi := &file_executor_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5486,7 +5734,7 @@ func (x *RemoteServeRequest) String() string {
 func (*RemoteServeRequest) ProtoMessage() {}
 
 func (x *RemoteServeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[83]
+	mi := &file_executor_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5499,7 +5747,7 @@ func (x *RemoteServeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteServeRequest.ProtoReflect.Descriptor instead.
 func (*RemoteServeRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{83}
+	return file_executor_proto_rawDescGZIP(), []int{87}
 }
 
 func (x *RemoteServeRequest) GetMsg() isRemoteServeRequest_Msg {
@@ -5555,7 +5803,7 @@ type RemoteServeStart struct {
 
 func (x *RemoteServeStart) Reset() {
 	*x = RemoteServeStart{}
-	mi := &file_executor_proto_msgTypes[84]
+	mi := &file_executor_proto_msgTypes[88]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5567,7 +5815,7 @@ func (x *RemoteServeStart) String() string {
 func (*RemoteServeStart) ProtoMessage() {}
 
 func (x *RemoteServeStart) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[84]
+	mi := &file_executor_proto_msgTypes[88]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5580,7 +5828,7 @@ func (x *RemoteServeStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteServeStart.ProtoReflect.Descriptor instead.
 func (*RemoteServeStart) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{84}
+	return file_executor_proto_rawDescGZIP(), []int{88}
 }
 
 func (x *RemoteServeStart) GetTarget() *RemoteTarget {
@@ -5626,7 +5874,7 @@ type RemoteServeResponse struct {
 
 func (x *RemoteServeResponse) Reset() {
 	*x = RemoteServeResponse{}
-	mi := &file_executor_proto_msgTypes[85]
+	mi := &file_executor_proto_msgTypes[89]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5638,7 +5886,7 @@ func (x *RemoteServeResponse) String() string {
 func (*RemoteServeResponse) ProtoMessage() {}
 
 func (x *RemoteServeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[85]
+	mi := &file_executor_proto_msgTypes[89]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5651,7 +5899,7 @@ func (x *RemoteServeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteServeResponse.ProtoReflect.Descriptor instead.
 func (*RemoteServeResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{85}
+	return file_executor_proto_rawDescGZIP(), []int{89}
 }
 
 func (x *RemoteServeResponse) GetMsg() isRemoteServeResponse_Msg {
@@ -5734,7 +5982,7 @@ type RemoteServeStarted struct {
 
 func (x *RemoteServeStarted) Reset() {
 	*x = RemoteServeStarted{}
-	mi := &file_executor_proto_msgTypes[86]
+	mi := &file_executor_proto_msgTypes[90]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5746,7 +5994,7 @@ func (x *RemoteServeStarted) String() string {
 func (*RemoteServeStarted) ProtoMessage() {}
 
 func (x *RemoteServeStarted) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[86]
+	mi := &file_executor_proto_msgTypes[90]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5759,7 +6007,7 @@ func (x *RemoteServeStarted) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteServeStarted.ProtoReflect.Descriptor instead.
 func (*RemoteServeStarted) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{86}
+	return file_executor_proto_rawDescGZIP(), []int{90}
 }
 
 func (x *RemoteServeStarted) GetPid() int32 {
@@ -5780,7 +6028,7 @@ type RemoteCleanRequest struct {
 
 func (x *RemoteCleanRequest) Reset() {
 	*x = RemoteCleanRequest{}
-	mi := &file_executor_proto_msgTypes[87]
+	mi := &file_executor_proto_msgTypes[91]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5792,7 +6040,7 @@ func (x *RemoteCleanRequest) String() string {
 func (*RemoteCleanRequest) ProtoMessage() {}
 
 func (x *RemoteCleanRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[87]
+	mi := &file_executor_proto_msgTypes[91]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5805,7 +6053,7 @@ func (x *RemoteCleanRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteCleanRequest.ProtoReflect.Descriptor instead.
 func (*RemoteCleanRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{87}
+	return file_executor_proto_rawDescGZIP(), []int{91}
 }
 
 func (x *RemoteCleanRequest) GetTarget() *RemoteTarget {
@@ -5839,7 +6087,7 @@ type RemoteCleanResponse struct {
 
 func (x *RemoteCleanResponse) Reset() {
 	*x = RemoteCleanResponse{}
-	mi := &file_executor_proto_msgTypes[88]
+	mi := &file_executor_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5851,7 +6099,7 @@ func (x *RemoteCleanResponse) String() string {
 func (*RemoteCleanResponse) ProtoMessage() {}
 
 func (x *RemoteCleanResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[88]
+	mi := &file_executor_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5864,7 +6112,7 @@ func (x *RemoteCleanResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteCleanResponse.ProtoReflect.Descriptor instead.
 func (*RemoteCleanResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{88}
+	return file_executor_proto_rawDescGZIP(), []int{92}
 }
 
 func (x *RemoteCleanResponse) GetRemoved() bool {
@@ -5892,7 +6140,7 @@ type RemoteServeExit struct {
 
 func (x *RemoteServeExit) Reset() {
 	*x = RemoteServeExit{}
-	mi := &file_executor_proto_msgTypes[89]
+	mi := &file_executor_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5904,7 +6152,7 @@ func (x *RemoteServeExit) String() string {
 func (*RemoteServeExit) ProtoMessage() {}
 
 func (x *RemoteServeExit) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[89]
+	mi := &file_executor_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5917,7 +6165,7 @@ func (x *RemoteServeExit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteServeExit.ProtoReflect.Descriptor instead.
 func (*RemoteServeExit) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{89}
+	return file_executor_proto_rawDescGZIP(), []int{93}
 }
 
 func (x *RemoteServeExit) GetCode() int32 {
@@ -5954,7 +6202,7 @@ type RemoteLaunchRequest struct {
 
 func (x *RemoteLaunchRequest) Reset() {
 	*x = RemoteLaunchRequest{}
-	mi := &file_executor_proto_msgTypes[90]
+	mi := &file_executor_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5966,7 +6214,7 @@ func (x *RemoteLaunchRequest) String() string {
 func (*RemoteLaunchRequest) ProtoMessage() {}
 
 func (x *RemoteLaunchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[90]
+	mi := &file_executor_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5979,7 +6227,7 @@ func (x *RemoteLaunchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteLaunchRequest.ProtoReflect.Descriptor instead.
 func (*RemoteLaunchRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{90}
+	return file_executor_proto_rawDescGZIP(), []int{94}
 }
 
 func (x *RemoteLaunchRequest) GetMsg() isRemoteLaunchRequest_Msg {
@@ -6035,7 +6283,7 @@ type RemoteLaunchStart struct {
 
 func (x *RemoteLaunchStart) Reset() {
 	*x = RemoteLaunchStart{}
-	mi := &file_executor_proto_msgTypes[91]
+	mi := &file_executor_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6047,7 +6295,7 @@ func (x *RemoteLaunchStart) String() string {
 func (*RemoteLaunchStart) ProtoMessage() {}
 
 func (x *RemoteLaunchStart) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[91]
+	mi := &file_executor_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6060,7 +6308,7 @@ func (x *RemoteLaunchStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteLaunchStart.ProtoReflect.Descriptor instead.
 func (*RemoteLaunchStart) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{91}
+	return file_executor_proto_rawDescGZIP(), []int{95}
 }
 
 func (x *RemoteLaunchStart) GetTarget() *RemoteTarget {
@@ -6101,7 +6349,7 @@ type RemoteLaunchResponse struct {
 
 func (x *RemoteLaunchResponse) Reset() {
 	*x = RemoteLaunchResponse{}
-	mi := &file_executor_proto_msgTypes[92]
+	mi := &file_executor_proto_msgTypes[96]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6113,7 +6361,7 @@ func (x *RemoteLaunchResponse) String() string {
 func (*RemoteLaunchResponse) ProtoMessage() {}
 
 func (x *RemoteLaunchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[92]
+	mi := &file_executor_proto_msgTypes[96]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6126,7 +6374,7 @@ func (x *RemoteLaunchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteLaunchResponse.ProtoReflect.Descriptor instead.
 func (*RemoteLaunchResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{92}
+	return file_executor_proto_rawDescGZIP(), []int{96}
 }
 
 func (x *RemoteLaunchResponse) GetState() string {
@@ -6153,7 +6401,7 @@ type RemoteLogTailRequest struct {
 
 func (x *RemoteLogTailRequest) Reset() {
 	*x = RemoteLogTailRequest{}
-	mi := &file_executor_proto_msgTypes[93]
+	mi := &file_executor_proto_msgTypes[97]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6165,7 +6413,7 @@ func (x *RemoteLogTailRequest) String() string {
 func (*RemoteLogTailRequest) ProtoMessage() {}
 
 func (x *RemoteLogTailRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[93]
+	mi := &file_executor_proto_msgTypes[97]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6178,7 +6426,7 @@ func (x *RemoteLogTailRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteLogTailRequest.ProtoReflect.Descriptor instead.
 func (*RemoteLogTailRequest) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{93}
+	return file_executor_proto_rawDescGZIP(), []int{97}
 }
 
 func (x *RemoteLogTailRequest) GetTarget() *RemoteTarget {
@@ -6204,7 +6452,7 @@ type RemoteLogTailResponse struct {
 
 func (x *RemoteLogTailResponse) Reset() {
 	*x = RemoteLogTailResponse{}
-	mi := &file_executor_proto_msgTypes[94]
+	mi := &file_executor_proto_msgTypes[98]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6216,7 +6464,7 @@ func (x *RemoteLogTailResponse) String() string {
 func (*RemoteLogTailResponse) ProtoMessage() {}
 
 func (x *RemoteLogTailResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_executor_proto_msgTypes[94]
+	mi := &file_executor_proto_msgTypes[98]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6229,7 +6477,7 @@ func (x *RemoteLogTailResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoteLogTailResponse.ProtoReflect.Descriptor instead.
 func (*RemoteLogTailResponse) Descriptor() ([]byte, []int) {
-	return file_executor_proto_rawDescGZIP(), []int{94}
+	return file_executor_proto_rawDescGZIP(), []int{98}
 }
 
 func (x *RemoteLogTailResponse) GetTail() string {
@@ -6395,7 +6643,24 @@ const file_executor_proto_rawDesc = "" +
 	"\x15ProjectContextRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\"=\n" +
 	"\x16ProjectContextResponse\x12#\n" +
-	"\rcontext_files\x18\x01 \x01(\tR\fcontextFiles\"9\n" +
+	"\rcontext_files\x18\x01 \x01(\tR\fcontextFiles\"8\n" +
+	"\x13ProjectFactsRequest\x12!\n" +
+	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\"5\n" +
+	"\rProjectRemote\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n" +
+	"\x03url\x18\x02 \x01(\tR\x03url\"I\n" +
+	"\rProjectMarker\x12\x10\n" +
+	"\x03dir\x18\x01 \x01(\tR\x03dir\x12\x12\n" +
+	"\x04file\x18\x02 \x01(\tR\x04file\x12\x12\n" +
+	"\x04slug\x18\x03 \x01(\tR\x04slug\"\xaf\x02\n" +
+	"\x14ProjectFactsResponse\x12\x10\n" +
+	"\x03cwd\x18\x01 \x01(\tR\x03cwd\x12\x15\n" +
+	"\x06in_git\x18\x02 \x01(\bR\x05inGit\x12!\n" +
+	"\fgit_toplevel\x18\x03 \x01(\tR\vgitToplevel\x12#\n" +
+	"\rmain_checkout\x18\x04 \x01(\tR\fmainCheckout\x12,\n" +
+	"\x12git_config_project\x18\x05 \x01(\tR\x10gitConfigProject\x12;\n" +
+	"\aremotes\x18\x06 \x03(\v2!.rafiki.executor.v1.ProjectRemoteR\aremotes\x12;\n" +
+	"\amarkers\x18\a \x03(\v2!.rafiki.executor.v1.ProjectMarkerR\amarkers\"9\n" +
 	"\x14ProjectSkillsRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\"V\n" +
 	"\fProjectSkill\x12\x12\n" +
@@ -6673,7 +6938,7 @@ const file_executor_proto_rawDesc = "" +
 	"\x06target\x18\x01 \x01(\v2 .rafiki.executor.v1.RemoteTargetR\x06target\x12\x14\n" +
 	"\x05lines\x18\x02 \x01(\x05R\x05lines\"+\n" +
 	"\x15RemoteLogTailResponse\x12\x12\n" +
-	"\x04tail\x18\x01 \x01(\tR\x04tail2\x8f\x16\n" +
+	"\x04tail\x18\x01 \x01(\tR\x04tail2\xf2\x16\n" +
 	"\x0fExecutorService\x12U\n" +
 	"\bDescribe\x12#.rafiki.executor.v1.DescribeRequest\x1a$.rafiki.executor.v1.DescribeResponse\x12O\n" +
 	"\x06Health\x12!.rafiki.executor.v1.HealthRequest\x1a\".rafiki.executor.v1.HealthResponse\x12T\n" +
@@ -6684,7 +6949,8 @@ const file_executor_proto_rawDesc = "" +
 	"\tJobOutput\x12$.rafiki.executor.v1.JobOutputRequest\x1a%.rafiki.executor.v1.JobOutputResponse\x12X\n" +
 	"\tProvision\x12$.rafiki.executor.v1.ProvisionRequest\x1a%.rafiki.executor.v1.ProvisionResponse\x12R\n" +
 	"\aRelease\x12\".rafiki.executor.v1.ReleaseRequest\x1a#.rafiki.executor.v1.ReleaseResponse\x12g\n" +
-	"\x0eProjectContext\x12).rafiki.executor.v1.ProjectContextRequest\x1a*.rafiki.executor.v1.ProjectContextResponse\x12d\n" +
+	"\x0eProjectContext\x12).rafiki.executor.v1.ProjectContextRequest\x1a*.rafiki.executor.v1.ProjectContextResponse\x12a\n" +
+	"\fProjectFacts\x12'.rafiki.executor.v1.ProjectFactsRequest\x1a(.rafiki.executor.v1.ProjectFactsResponse\x12d\n" +
 	"\rProjectSkills\x12(.rafiki.executor.v1.ProjectSkillsRequest\x1a).rafiki.executor.v1.ProjectSkillsResponse\x12X\n" +
 	"\tSkillBody\x12$.rafiki.executor.v1.SkillBodyRequest\x1a%.rafiki.executor.v1.SkillBodyResponse\x12[\n" +
 	"\n" +
@@ -6720,7 +6986,7 @@ func file_executor_proto_rawDescGZIP() []byte {
 }
 
 var file_executor_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_executor_proto_msgTypes = make([]protoimpl.MessageInfo, 101)
+var file_executor_proto_msgTypes = make([]protoimpl.MessageInfo, 105)
 var file_executor_proto_goTypes = []any{
 	(WorkdirNotice_State)(0),         // 0: rafiki.executor.v1.WorkdirNotice.State
 	(Failure_Code)(0),                // 1: rafiki.executor.v1.Failure.Code
@@ -6752,201 +7018,209 @@ var file_executor_proto_goTypes = []any{
 	(*ReleaseResponse)(nil),          // 27: rafiki.executor.v1.ReleaseResponse
 	(*ProjectContextRequest)(nil),    // 28: rafiki.executor.v1.ProjectContextRequest
 	(*ProjectContextResponse)(nil),   // 29: rafiki.executor.v1.ProjectContextResponse
-	(*ProjectSkillsRequest)(nil),     // 30: rafiki.executor.v1.ProjectSkillsRequest
-	(*ProjectSkill)(nil),             // 31: rafiki.executor.v1.ProjectSkill
-	(*ProjectSkillsResponse)(nil),    // 32: rafiki.executor.v1.ProjectSkillsResponse
-	(*SkillBodyRequest)(nil),         // 33: rafiki.executor.v1.SkillBodyRequest
-	(*SkillBodyResponse)(nil),        // 34: rafiki.executor.v1.SkillBodyResponse
-	(*JobOutputRequest)(nil),         // 35: rafiki.executor.v1.JobOutputRequest
-	(*JobOutputResponse)(nil),        // 36: rafiki.executor.v1.JobOutputResponse
-	(*ProxyStart)(nil),               // 37: rafiki.executor.v1.ProxyStart
-	(*ProxyRequest)(nil),             // 38: rafiki.executor.v1.ProxyRequest
-	(*ProxyHead)(nil),                // 39: rafiki.executor.v1.ProxyHead
-	(*ProxyResponse)(nil),            // 40: rafiki.executor.v1.ProxyResponse
-	(*MCPStdioRequest)(nil),          // 41: rafiki.executor.v1.MCPStdioRequest
-	(*MCPStdioStart)(nil),            // 42: rafiki.executor.v1.MCPStdioStart
-	(*MCPStdioResponse)(nil),         // 43: rafiki.executor.v1.MCPStdioResponse
-	(*MCPStdioStarted)(nil),          // 44: rafiki.executor.v1.MCPStdioStarted
-	(*MCPStdioStdout)(nil),           // 45: rafiki.executor.v1.MCPStdioStdout
-	(*MCPStdioStderr)(nil),           // 46: rafiki.executor.v1.MCPStdioStderr
-	(*MCPStdioExit)(nil),             // 47: rafiki.executor.v1.MCPStdioExit
-	(*SkillFile)(nil),                // 48: rafiki.executor.v1.SkillFile
-	(*SyncSkill)(nil),                // 49: rafiki.executor.v1.SyncSkill
-	(*SkillNamespace)(nil),           // 50: rafiki.executor.v1.SkillNamespace
-	(*SyncSkillsRequest)(nil),        // 51: rafiki.executor.v1.SyncSkillsRequest
-	(*SyncSkillsResponse)(nil),       // 52: rafiki.executor.v1.SyncSkillsResponse
-	(*MaterializeSkillRequest)(nil),  // 53: rafiki.executor.v1.MaterializeSkillRequest
-	(*MaterializeSkillResponse)(nil), // 54: rafiki.executor.v1.MaterializeSkillResponse
-	(*SyncPyModule)(nil),             // 55: rafiki.executor.v1.SyncPyModule
-	(*SyncPyModulesRequest)(nil),     // 56: rafiki.executor.v1.SyncPyModulesRequest
-	(*SyncPyModulesResponse)(nil),    // 57: rafiki.executor.v1.SyncPyModulesResponse
-	(*PyModuleVenvResult)(nil),       // 58: rafiki.executor.v1.PyModuleVenvResult
-	(*RepoScript)(nil),               // 59: rafiki.executor.v1.RepoScript
-	(*RepoPackage)(nil),              // 60: rafiki.executor.v1.RepoPackage
-	(*ResolveRepoRefRequest)(nil),    // 61: rafiki.executor.v1.ResolveRepoRefRequest
-	(*ResolveRepoRefResponse)(nil),   // 62: rafiki.executor.v1.ResolveRepoRefResponse
-	(*SyncRepoRequest)(nil),          // 63: rafiki.executor.v1.SyncRepoRequest
-	(*SyncRepoResponse)(nil),         // 64: rafiki.executor.v1.SyncRepoResponse
-	(*RepoSkill)(nil),                // 65: rafiki.executor.v1.RepoSkill
-	(*ReadTreeRequest)(nil),          // 66: rafiki.executor.v1.ReadTreeRequest
-	(*ReadTreeResponse)(nil),         // 67: rafiki.executor.v1.ReadTreeResponse
-	(*TreeHeader)(nil),               // 68: rafiki.executor.v1.TreeHeader
-	(*WriteTreeRequest)(nil),         // 69: rafiki.executor.v1.WriteTreeRequest
-	(*WriteTreeStart)(nil),           // 70: rafiki.executor.v1.WriteTreeStart
-	(*WriteTreeResponse)(nil),        // 71: rafiki.executor.v1.WriteTreeResponse
-	(*GitRef)(nil),                   // 72: rafiki.executor.v1.GitRef
-	(*GitRefsRequest)(nil),           // 73: rafiki.executor.v1.GitRefsRequest
-	(*GitRefsResponse)(nil),          // 74: rafiki.executor.v1.GitRefsResponse
-	(*GitBundleRequest)(nil),         // 75: rafiki.executor.v1.GitBundleRequest
-	(*GitBundleResponse)(nil),        // 76: rafiki.executor.v1.GitBundleResponse
-	(*GitFetchBundleRequest)(nil),    // 77: rafiki.executor.v1.GitFetchBundleRequest
-	(*GitFetchBundleResponse)(nil),   // 78: rafiki.executor.v1.GitFetchBundleResponse
-	(*RemoteTarget)(nil),             // 79: rafiki.executor.v1.RemoteTarget
-	(*RemoteProbeRequest)(nil),       // 80: rafiki.executor.v1.RemoteProbeRequest
-	(*RemoteProbeResponse)(nil),      // 81: rafiki.executor.v1.RemoteProbeResponse
-	(*RemoteInstallRequest)(nil),     // 82: rafiki.executor.v1.RemoteInstallRequest
-	(*RemoteInstallHeader)(nil),      // 83: rafiki.executor.v1.RemoteInstallHeader
-	(*RemoteInstallResponse)(nil),    // 84: rafiki.executor.v1.RemoteInstallResponse
-	(*RemoteServeRequest)(nil),       // 85: rafiki.executor.v1.RemoteServeRequest
-	(*RemoteServeStart)(nil),         // 86: rafiki.executor.v1.RemoteServeStart
-	(*RemoteServeResponse)(nil),      // 87: rafiki.executor.v1.RemoteServeResponse
-	(*RemoteServeStarted)(nil),       // 88: rafiki.executor.v1.RemoteServeStarted
-	(*RemoteCleanRequest)(nil),       // 89: rafiki.executor.v1.RemoteCleanRequest
-	(*RemoteCleanResponse)(nil),      // 90: rafiki.executor.v1.RemoteCleanResponse
-	(*RemoteServeExit)(nil),          // 91: rafiki.executor.v1.RemoteServeExit
-	(*RemoteLaunchRequest)(nil),      // 92: rafiki.executor.v1.RemoteLaunchRequest
-	(*RemoteLaunchStart)(nil),        // 93: rafiki.executor.v1.RemoteLaunchStart
-	(*RemoteLaunchResponse)(nil),     // 94: rafiki.executor.v1.RemoteLaunchResponse
-	(*RemoteLogTailRequest)(nil),     // 95: rafiki.executor.v1.RemoteLogTailRequest
-	(*RemoteLogTailResponse)(nil),    // 96: rafiki.executor.v1.RemoteLogTailResponse
-	nil,                              // 97: rafiki.executor.v1.DescribeResponse.SelfReportedLabelsEntry
-	nil,                              // 98: rafiki.executor.v1.ExecuteRequest.ExpectMtimeEntry
-	nil,                              // 99: rafiki.executor.v1.Result.ObservedMtimeEntry
-	nil,                              // 100: rafiki.executor.v1.ProvisionRequest.EnvEntry
-	nil,                              // 101: rafiki.executor.v1.ProxyStart.HeadersEntry
-	nil,                              // 102: rafiki.executor.v1.ProxyHead.HeadersEntry
-	(*durationpb.Duration)(nil),      // 103: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil),    // 104: google.protobuf.Timestamp
+	(*ProjectFactsRequest)(nil),      // 30: rafiki.executor.v1.ProjectFactsRequest
+	(*ProjectRemote)(nil),            // 31: rafiki.executor.v1.ProjectRemote
+	(*ProjectMarker)(nil),            // 32: rafiki.executor.v1.ProjectMarker
+	(*ProjectFactsResponse)(nil),     // 33: rafiki.executor.v1.ProjectFactsResponse
+	(*ProjectSkillsRequest)(nil),     // 34: rafiki.executor.v1.ProjectSkillsRequest
+	(*ProjectSkill)(nil),             // 35: rafiki.executor.v1.ProjectSkill
+	(*ProjectSkillsResponse)(nil),    // 36: rafiki.executor.v1.ProjectSkillsResponse
+	(*SkillBodyRequest)(nil),         // 37: rafiki.executor.v1.SkillBodyRequest
+	(*SkillBodyResponse)(nil),        // 38: rafiki.executor.v1.SkillBodyResponse
+	(*JobOutputRequest)(nil),         // 39: rafiki.executor.v1.JobOutputRequest
+	(*JobOutputResponse)(nil),        // 40: rafiki.executor.v1.JobOutputResponse
+	(*ProxyStart)(nil),               // 41: rafiki.executor.v1.ProxyStart
+	(*ProxyRequest)(nil),             // 42: rafiki.executor.v1.ProxyRequest
+	(*ProxyHead)(nil),                // 43: rafiki.executor.v1.ProxyHead
+	(*ProxyResponse)(nil),            // 44: rafiki.executor.v1.ProxyResponse
+	(*MCPStdioRequest)(nil),          // 45: rafiki.executor.v1.MCPStdioRequest
+	(*MCPStdioStart)(nil),            // 46: rafiki.executor.v1.MCPStdioStart
+	(*MCPStdioResponse)(nil),         // 47: rafiki.executor.v1.MCPStdioResponse
+	(*MCPStdioStarted)(nil),          // 48: rafiki.executor.v1.MCPStdioStarted
+	(*MCPStdioStdout)(nil),           // 49: rafiki.executor.v1.MCPStdioStdout
+	(*MCPStdioStderr)(nil),           // 50: rafiki.executor.v1.MCPStdioStderr
+	(*MCPStdioExit)(nil),             // 51: rafiki.executor.v1.MCPStdioExit
+	(*SkillFile)(nil),                // 52: rafiki.executor.v1.SkillFile
+	(*SyncSkill)(nil),                // 53: rafiki.executor.v1.SyncSkill
+	(*SkillNamespace)(nil),           // 54: rafiki.executor.v1.SkillNamespace
+	(*SyncSkillsRequest)(nil),        // 55: rafiki.executor.v1.SyncSkillsRequest
+	(*SyncSkillsResponse)(nil),       // 56: rafiki.executor.v1.SyncSkillsResponse
+	(*MaterializeSkillRequest)(nil),  // 57: rafiki.executor.v1.MaterializeSkillRequest
+	(*MaterializeSkillResponse)(nil), // 58: rafiki.executor.v1.MaterializeSkillResponse
+	(*SyncPyModule)(nil),             // 59: rafiki.executor.v1.SyncPyModule
+	(*SyncPyModulesRequest)(nil),     // 60: rafiki.executor.v1.SyncPyModulesRequest
+	(*SyncPyModulesResponse)(nil),    // 61: rafiki.executor.v1.SyncPyModulesResponse
+	(*PyModuleVenvResult)(nil),       // 62: rafiki.executor.v1.PyModuleVenvResult
+	(*RepoScript)(nil),               // 63: rafiki.executor.v1.RepoScript
+	(*RepoPackage)(nil),              // 64: rafiki.executor.v1.RepoPackage
+	(*ResolveRepoRefRequest)(nil),    // 65: rafiki.executor.v1.ResolveRepoRefRequest
+	(*ResolveRepoRefResponse)(nil),   // 66: rafiki.executor.v1.ResolveRepoRefResponse
+	(*SyncRepoRequest)(nil),          // 67: rafiki.executor.v1.SyncRepoRequest
+	(*SyncRepoResponse)(nil),         // 68: rafiki.executor.v1.SyncRepoResponse
+	(*RepoSkill)(nil),                // 69: rafiki.executor.v1.RepoSkill
+	(*ReadTreeRequest)(nil),          // 70: rafiki.executor.v1.ReadTreeRequest
+	(*ReadTreeResponse)(nil),         // 71: rafiki.executor.v1.ReadTreeResponse
+	(*TreeHeader)(nil),               // 72: rafiki.executor.v1.TreeHeader
+	(*WriteTreeRequest)(nil),         // 73: rafiki.executor.v1.WriteTreeRequest
+	(*WriteTreeStart)(nil),           // 74: rafiki.executor.v1.WriteTreeStart
+	(*WriteTreeResponse)(nil),        // 75: rafiki.executor.v1.WriteTreeResponse
+	(*GitRef)(nil),                   // 76: rafiki.executor.v1.GitRef
+	(*GitRefsRequest)(nil),           // 77: rafiki.executor.v1.GitRefsRequest
+	(*GitRefsResponse)(nil),          // 78: rafiki.executor.v1.GitRefsResponse
+	(*GitBundleRequest)(nil),         // 79: rafiki.executor.v1.GitBundleRequest
+	(*GitBundleResponse)(nil),        // 80: rafiki.executor.v1.GitBundleResponse
+	(*GitFetchBundleRequest)(nil),    // 81: rafiki.executor.v1.GitFetchBundleRequest
+	(*GitFetchBundleResponse)(nil),   // 82: rafiki.executor.v1.GitFetchBundleResponse
+	(*RemoteTarget)(nil),             // 83: rafiki.executor.v1.RemoteTarget
+	(*RemoteProbeRequest)(nil),       // 84: rafiki.executor.v1.RemoteProbeRequest
+	(*RemoteProbeResponse)(nil),      // 85: rafiki.executor.v1.RemoteProbeResponse
+	(*RemoteInstallRequest)(nil),     // 86: rafiki.executor.v1.RemoteInstallRequest
+	(*RemoteInstallHeader)(nil),      // 87: rafiki.executor.v1.RemoteInstallHeader
+	(*RemoteInstallResponse)(nil),    // 88: rafiki.executor.v1.RemoteInstallResponse
+	(*RemoteServeRequest)(nil),       // 89: rafiki.executor.v1.RemoteServeRequest
+	(*RemoteServeStart)(nil),         // 90: rafiki.executor.v1.RemoteServeStart
+	(*RemoteServeResponse)(nil),      // 91: rafiki.executor.v1.RemoteServeResponse
+	(*RemoteServeStarted)(nil),       // 92: rafiki.executor.v1.RemoteServeStarted
+	(*RemoteCleanRequest)(nil),       // 93: rafiki.executor.v1.RemoteCleanRequest
+	(*RemoteCleanResponse)(nil),      // 94: rafiki.executor.v1.RemoteCleanResponse
+	(*RemoteServeExit)(nil),          // 95: rafiki.executor.v1.RemoteServeExit
+	(*RemoteLaunchRequest)(nil),      // 96: rafiki.executor.v1.RemoteLaunchRequest
+	(*RemoteLaunchStart)(nil),        // 97: rafiki.executor.v1.RemoteLaunchStart
+	(*RemoteLaunchResponse)(nil),     // 98: rafiki.executor.v1.RemoteLaunchResponse
+	(*RemoteLogTailRequest)(nil),     // 99: rafiki.executor.v1.RemoteLogTailRequest
+	(*RemoteLogTailResponse)(nil),    // 100: rafiki.executor.v1.RemoteLogTailResponse
+	nil,                              // 101: rafiki.executor.v1.DescribeResponse.SelfReportedLabelsEntry
+	nil,                              // 102: rafiki.executor.v1.ExecuteRequest.ExpectMtimeEntry
+	nil,                              // 103: rafiki.executor.v1.Result.ObservedMtimeEntry
+	nil,                              // 104: rafiki.executor.v1.ProvisionRequest.EnvEntry
+	nil,                              // 105: rafiki.executor.v1.ProxyStart.HeadersEntry
+	nil,                              // 106: rafiki.executor.v1.ProxyHead.HeadersEntry
+	(*durationpb.Duration)(nil),      // 107: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),    // 108: google.protobuf.Timestamp
 }
 var file_executor_proto_depIdxs = []int32{
-	97,  // 0: rafiki.executor.v1.DescribeResponse.self_reported_labels:type_name -> rafiki.executor.v1.DescribeResponse.SelfReportedLabelsEntry
+	101, // 0: rafiki.executor.v1.DescribeResponse.self_reported_labels:type_name -> rafiki.executor.v1.DescribeResponse.SelfReportedLabelsEntry
 	7,   // 1: rafiki.executor.v1.ContentBlock.image:type_name -> rafiki.executor.v1.ImageBlock
-	98,  // 2: rafiki.executor.v1.ExecuteRequest.expect_mtime:type_name -> rafiki.executor.v1.ExecuteRequest.ExpectMtimeEntry
-	103, // 3: rafiki.executor.v1.ExecuteRequest.timeout:type_name -> google.protobuf.Duration
-	103, // 4: rafiki.executor.v1.ExecuteRequest.promote_after:type_name -> google.protobuf.Duration
+	102, // 2: rafiki.executor.v1.ExecuteRequest.expect_mtime:type_name -> rafiki.executor.v1.ExecuteRequest.ExpectMtimeEntry
+	107, // 3: rafiki.executor.v1.ExecuteRequest.timeout:type_name -> google.protobuf.Duration
+	107, // 4: rafiki.executor.v1.ExecuteRequest.promote_after:type_name -> google.protobuf.Duration
 	11,  // 5: rafiki.executor.v1.ExecuteResponse.output:type_name -> rafiki.executor.v1.OutputChunk
 	12,  // 6: rafiki.executor.v1.ExecuteResponse.result:type_name -> rafiki.executor.v1.Result
 	13,  // 7: rafiki.executor.v1.ExecuteResponse.failed:type_name -> rafiki.executor.v1.Failure
 	10,  // 8: rafiki.executor.v1.ExecuteResponse.workdir:type_name -> rafiki.executor.v1.WorkdirNotice
 	0,   // 9: rafiki.executor.v1.WorkdirNotice.state:type_name -> rafiki.executor.v1.WorkdirNotice.State
 	6,   // 10: rafiki.executor.v1.Result.content:type_name -> rafiki.executor.v1.ContentBlock
-	99,  // 11: rafiki.executor.v1.Result.observed_mtime:type_name -> rafiki.executor.v1.Result.ObservedMtimeEntry
+	103, // 11: rafiki.executor.v1.Result.observed_mtime:type_name -> rafiki.executor.v1.Result.ObservedMtimeEntry
 	1,   // 12: rafiki.executor.v1.Failure.code:type_name -> rafiki.executor.v1.Failure.Code
 	16,  // 13: rafiki.executor.v1.WatchJobsResponse.running:type_name -> rafiki.executor.v1.JobRunning
 	17,  // 14: rafiki.executor.v1.WatchJobsResponse.exited:type_name -> rafiki.executor.v1.JobExited
 	18,  // 15: rafiki.executor.v1.WatchJobsResponse.replay_complete:type_name -> rafiki.executor.v1.ReplayComplete
-	104, // 16: rafiki.executor.v1.JobExited.finished_at:type_name -> google.protobuf.Timestamp
+	108, // 16: rafiki.executor.v1.JobExited.finished_at:type_name -> google.protobuf.Timestamp
 	23,  // 17: rafiki.executor.v1.ProvisionRequest.mounts:type_name -> rafiki.executor.v1.Mount
-	100, // 18: rafiki.executor.v1.ProvisionRequest.env:type_name -> rafiki.executor.v1.ProvisionRequest.EnvEntry
-	31,  // 19: rafiki.executor.v1.ProjectSkillsResponse.skills:type_name -> rafiki.executor.v1.ProjectSkill
-	101, // 20: rafiki.executor.v1.ProxyStart.headers:type_name -> rafiki.executor.v1.ProxyStart.HeadersEntry
-	37,  // 21: rafiki.executor.v1.ProxyRequest.start:type_name -> rafiki.executor.v1.ProxyStart
-	102, // 22: rafiki.executor.v1.ProxyHead.headers:type_name -> rafiki.executor.v1.ProxyHead.HeadersEntry
-	39,  // 23: rafiki.executor.v1.ProxyResponse.head:type_name -> rafiki.executor.v1.ProxyHead
-	42,  // 24: rafiki.executor.v1.MCPStdioRequest.start:type_name -> rafiki.executor.v1.MCPStdioStart
-	44,  // 25: rafiki.executor.v1.MCPStdioResponse.started:type_name -> rafiki.executor.v1.MCPStdioStarted
-	45,  // 26: rafiki.executor.v1.MCPStdioResponse.stdout:type_name -> rafiki.executor.v1.MCPStdioStdout
-	46,  // 27: rafiki.executor.v1.MCPStdioResponse.stderr:type_name -> rafiki.executor.v1.MCPStdioStderr
-	47,  // 28: rafiki.executor.v1.MCPStdioResponse.exit:type_name -> rafiki.executor.v1.MCPStdioExit
-	48,  // 29: rafiki.executor.v1.SyncSkill.files:type_name -> rafiki.executor.v1.SkillFile
-	49,  // 30: rafiki.executor.v1.SkillNamespace.skills:type_name -> rafiki.executor.v1.SyncSkill
-	50,  // 31: rafiki.executor.v1.SyncSkillsRequest.namespaces:type_name -> rafiki.executor.v1.SkillNamespace
-	48,  // 32: rafiki.executor.v1.MaterializeSkillRequest.files:type_name -> rafiki.executor.v1.SkillFile
-	55,  // 33: rafiki.executor.v1.SyncPyModulesRequest.modules:type_name -> rafiki.executor.v1.SyncPyModule
-	58,  // 34: rafiki.executor.v1.SyncPyModulesResponse.venv_results:type_name -> rafiki.executor.v1.PyModuleVenvResult
-	59,  // 35: rafiki.executor.v1.SyncRepoResponse.scripts:type_name -> rafiki.executor.v1.RepoScript
-	60,  // 36: rafiki.executor.v1.SyncRepoResponse.packages:type_name -> rafiki.executor.v1.RepoPackage
-	65,  // 37: rafiki.executor.v1.SyncRepoResponse.skills:type_name -> rafiki.executor.v1.RepoSkill
-	48,  // 38: rafiki.executor.v1.RepoSkill.files:type_name -> rafiki.executor.v1.SkillFile
-	68,  // 39: rafiki.executor.v1.ReadTreeResponse.header:type_name -> rafiki.executor.v1.TreeHeader
-	70,  // 40: rafiki.executor.v1.WriteTreeRequest.start:type_name -> rafiki.executor.v1.WriteTreeStart
-	72,  // 41: rafiki.executor.v1.GitRefsResponse.heads:type_name -> rafiki.executor.v1.GitRef
-	79,  // 42: rafiki.executor.v1.RemoteProbeRequest.target:type_name -> rafiki.executor.v1.RemoteTarget
-	83,  // 43: rafiki.executor.v1.RemoteInstallRequest.header:type_name -> rafiki.executor.v1.RemoteInstallHeader
-	79,  // 44: rafiki.executor.v1.RemoteInstallHeader.target:type_name -> rafiki.executor.v1.RemoteTarget
-	86,  // 45: rafiki.executor.v1.RemoteServeRequest.start:type_name -> rafiki.executor.v1.RemoteServeStart
-	79,  // 46: rafiki.executor.v1.RemoteServeStart.target:type_name -> rafiki.executor.v1.RemoteTarget
-	88,  // 47: rafiki.executor.v1.RemoteServeResponse.started:type_name -> rafiki.executor.v1.RemoteServeStarted
-	91,  // 48: rafiki.executor.v1.RemoteServeResponse.exit:type_name -> rafiki.executor.v1.RemoteServeExit
-	79,  // 49: rafiki.executor.v1.RemoteCleanRequest.target:type_name -> rafiki.executor.v1.RemoteTarget
-	93,  // 50: rafiki.executor.v1.RemoteLaunchRequest.start:type_name -> rafiki.executor.v1.RemoteLaunchStart
-	79,  // 51: rafiki.executor.v1.RemoteLaunchStart.target:type_name -> rafiki.executor.v1.RemoteTarget
-	79,  // 52: rafiki.executor.v1.RemoteLogTailRequest.target:type_name -> rafiki.executor.v1.RemoteTarget
-	2,   // 53: rafiki.executor.v1.ExecutorService.Describe:input_type -> rafiki.executor.v1.DescribeRequest
-	4,   // 54: rafiki.executor.v1.ExecutorService.Health:input_type -> rafiki.executor.v1.HealthRequest
-	8,   // 55: rafiki.executor.v1.ExecutorService.Execute:input_type -> rafiki.executor.v1.ExecuteRequest
-	21,  // 56: rafiki.executor.v1.ExecutorService.Cancel:input_type -> rafiki.executor.v1.CancelRequest
-	14,  // 57: rafiki.executor.v1.ExecutorService.WatchJobs:input_type -> rafiki.executor.v1.WatchJobsRequest
-	19,  // 58: rafiki.executor.v1.ExecutorService.AckJobExits:input_type -> rafiki.executor.v1.AckJobExitsRequest
-	35,  // 59: rafiki.executor.v1.ExecutorService.JobOutput:input_type -> rafiki.executor.v1.JobOutputRequest
-	24,  // 60: rafiki.executor.v1.ExecutorService.Provision:input_type -> rafiki.executor.v1.ProvisionRequest
-	26,  // 61: rafiki.executor.v1.ExecutorService.Release:input_type -> rafiki.executor.v1.ReleaseRequest
-	28,  // 62: rafiki.executor.v1.ExecutorService.ProjectContext:input_type -> rafiki.executor.v1.ProjectContextRequest
-	30,  // 63: rafiki.executor.v1.ExecutorService.ProjectSkills:input_type -> rafiki.executor.v1.ProjectSkillsRequest
-	33,  // 64: rafiki.executor.v1.ExecutorService.SkillBody:input_type -> rafiki.executor.v1.SkillBodyRequest
-	51,  // 65: rafiki.executor.v1.ExecutorService.SyncSkills:input_type -> rafiki.executor.v1.SyncSkillsRequest
-	53,  // 66: rafiki.executor.v1.ExecutorService.MaterializeSkill:input_type -> rafiki.executor.v1.MaterializeSkillRequest
-	56,  // 67: rafiki.executor.v1.ExecutorService.SyncPyModules:input_type -> rafiki.executor.v1.SyncPyModulesRequest
-	61,  // 68: rafiki.executor.v1.ExecutorService.ResolveRepoRef:input_type -> rafiki.executor.v1.ResolveRepoRefRequest
-	63,  // 69: rafiki.executor.v1.ExecutorService.SyncRepo:input_type -> rafiki.executor.v1.SyncRepoRequest
-	66,  // 70: rafiki.executor.v1.ExecutorService.ReadTree:input_type -> rafiki.executor.v1.ReadTreeRequest
-	69,  // 71: rafiki.executor.v1.ExecutorService.WriteTree:input_type -> rafiki.executor.v1.WriteTreeRequest
-	73,  // 72: rafiki.executor.v1.ExecutorService.GitRefs:input_type -> rafiki.executor.v1.GitRefsRequest
-	75,  // 73: rafiki.executor.v1.ExecutorService.GitBundle:input_type -> rafiki.executor.v1.GitBundleRequest
-	77,  // 74: rafiki.executor.v1.ExecutorService.GitFetchBundle:input_type -> rafiki.executor.v1.GitFetchBundleRequest
-	38,  // 75: rafiki.executor.v1.ExecutorService.Proxy:input_type -> rafiki.executor.v1.ProxyRequest
-	41,  // 76: rafiki.executor.v1.ExecutorService.MCPStdio:input_type -> rafiki.executor.v1.MCPStdioRequest
-	80,  // 77: rafiki.executor.v1.ExecutorService.RemoteProbe:input_type -> rafiki.executor.v1.RemoteProbeRequest
-	82,  // 78: rafiki.executor.v1.ExecutorService.RemoteInstall:input_type -> rafiki.executor.v1.RemoteInstallRequest
-	85,  // 79: rafiki.executor.v1.ExecutorService.RemoteServe:input_type -> rafiki.executor.v1.RemoteServeRequest
-	89,  // 80: rafiki.executor.v1.ExecutorService.RemoteClean:input_type -> rafiki.executor.v1.RemoteCleanRequest
-	92,  // 81: rafiki.executor.v1.ExecutorService.RemoteLaunch:input_type -> rafiki.executor.v1.RemoteLaunchRequest
-	95,  // 82: rafiki.executor.v1.ExecutorService.RemoteLogTail:input_type -> rafiki.executor.v1.RemoteLogTailRequest
-	3,   // 83: rafiki.executor.v1.ExecutorService.Describe:output_type -> rafiki.executor.v1.DescribeResponse
-	5,   // 84: rafiki.executor.v1.ExecutorService.Health:output_type -> rafiki.executor.v1.HealthResponse
-	9,   // 85: rafiki.executor.v1.ExecutorService.Execute:output_type -> rafiki.executor.v1.ExecuteResponse
-	22,  // 86: rafiki.executor.v1.ExecutorService.Cancel:output_type -> rafiki.executor.v1.CancelResponse
-	15,  // 87: rafiki.executor.v1.ExecutorService.WatchJobs:output_type -> rafiki.executor.v1.WatchJobsResponse
-	20,  // 88: rafiki.executor.v1.ExecutorService.AckJobExits:output_type -> rafiki.executor.v1.AckJobExitsResponse
-	36,  // 89: rafiki.executor.v1.ExecutorService.JobOutput:output_type -> rafiki.executor.v1.JobOutputResponse
-	25,  // 90: rafiki.executor.v1.ExecutorService.Provision:output_type -> rafiki.executor.v1.ProvisionResponse
-	27,  // 91: rafiki.executor.v1.ExecutorService.Release:output_type -> rafiki.executor.v1.ReleaseResponse
-	29,  // 92: rafiki.executor.v1.ExecutorService.ProjectContext:output_type -> rafiki.executor.v1.ProjectContextResponse
-	32,  // 93: rafiki.executor.v1.ExecutorService.ProjectSkills:output_type -> rafiki.executor.v1.ProjectSkillsResponse
-	34,  // 94: rafiki.executor.v1.ExecutorService.SkillBody:output_type -> rafiki.executor.v1.SkillBodyResponse
-	52,  // 95: rafiki.executor.v1.ExecutorService.SyncSkills:output_type -> rafiki.executor.v1.SyncSkillsResponse
-	54,  // 96: rafiki.executor.v1.ExecutorService.MaterializeSkill:output_type -> rafiki.executor.v1.MaterializeSkillResponse
-	57,  // 97: rafiki.executor.v1.ExecutorService.SyncPyModules:output_type -> rafiki.executor.v1.SyncPyModulesResponse
-	62,  // 98: rafiki.executor.v1.ExecutorService.ResolveRepoRef:output_type -> rafiki.executor.v1.ResolveRepoRefResponse
-	64,  // 99: rafiki.executor.v1.ExecutorService.SyncRepo:output_type -> rafiki.executor.v1.SyncRepoResponse
-	67,  // 100: rafiki.executor.v1.ExecutorService.ReadTree:output_type -> rafiki.executor.v1.ReadTreeResponse
-	71,  // 101: rafiki.executor.v1.ExecutorService.WriteTree:output_type -> rafiki.executor.v1.WriteTreeResponse
-	74,  // 102: rafiki.executor.v1.ExecutorService.GitRefs:output_type -> rafiki.executor.v1.GitRefsResponse
-	76,  // 103: rafiki.executor.v1.ExecutorService.GitBundle:output_type -> rafiki.executor.v1.GitBundleResponse
-	78,  // 104: rafiki.executor.v1.ExecutorService.GitFetchBundle:output_type -> rafiki.executor.v1.GitFetchBundleResponse
-	40,  // 105: rafiki.executor.v1.ExecutorService.Proxy:output_type -> rafiki.executor.v1.ProxyResponse
-	43,  // 106: rafiki.executor.v1.ExecutorService.MCPStdio:output_type -> rafiki.executor.v1.MCPStdioResponse
-	81,  // 107: rafiki.executor.v1.ExecutorService.RemoteProbe:output_type -> rafiki.executor.v1.RemoteProbeResponse
-	84,  // 108: rafiki.executor.v1.ExecutorService.RemoteInstall:output_type -> rafiki.executor.v1.RemoteInstallResponse
-	87,  // 109: rafiki.executor.v1.ExecutorService.RemoteServe:output_type -> rafiki.executor.v1.RemoteServeResponse
-	90,  // 110: rafiki.executor.v1.ExecutorService.RemoteClean:output_type -> rafiki.executor.v1.RemoteCleanResponse
-	94,  // 111: rafiki.executor.v1.ExecutorService.RemoteLaunch:output_type -> rafiki.executor.v1.RemoteLaunchResponse
-	96,  // 112: rafiki.executor.v1.ExecutorService.RemoteLogTail:output_type -> rafiki.executor.v1.RemoteLogTailResponse
-	83,  // [83:113] is the sub-list for method output_type
-	53,  // [53:83] is the sub-list for method input_type
-	53,  // [53:53] is the sub-list for extension type_name
-	53,  // [53:53] is the sub-list for extension extendee
-	0,   // [0:53] is the sub-list for field type_name
+	104, // 18: rafiki.executor.v1.ProvisionRequest.env:type_name -> rafiki.executor.v1.ProvisionRequest.EnvEntry
+	31,  // 19: rafiki.executor.v1.ProjectFactsResponse.remotes:type_name -> rafiki.executor.v1.ProjectRemote
+	32,  // 20: rafiki.executor.v1.ProjectFactsResponse.markers:type_name -> rafiki.executor.v1.ProjectMarker
+	35,  // 21: rafiki.executor.v1.ProjectSkillsResponse.skills:type_name -> rafiki.executor.v1.ProjectSkill
+	105, // 22: rafiki.executor.v1.ProxyStart.headers:type_name -> rafiki.executor.v1.ProxyStart.HeadersEntry
+	41,  // 23: rafiki.executor.v1.ProxyRequest.start:type_name -> rafiki.executor.v1.ProxyStart
+	106, // 24: rafiki.executor.v1.ProxyHead.headers:type_name -> rafiki.executor.v1.ProxyHead.HeadersEntry
+	43,  // 25: rafiki.executor.v1.ProxyResponse.head:type_name -> rafiki.executor.v1.ProxyHead
+	46,  // 26: rafiki.executor.v1.MCPStdioRequest.start:type_name -> rafiki.executor.v1.MCPStdioStart
+	48,  // 27: rafiki.executor.v1.MCPStdioResponse.started:type_name -> rafiki.executor.v1.MCPStdioStarted
+	49,  // 28: rafiki.executor.v1.MCPStdioResponse.stdout:type_name -> rafiki.executor.v1.MCPStdioStdout
+	50,  // 29: rafiki.executor.v1.MCPStdioResponse.stderr:type_name -> rafiki.executor.v1.MCPStdioStderr
+	51,  // 30: rafiki.executor.v1.MCPStdioResponse.exit:type_name -> rafiki.executor.v1.MCPStdioExit
+	52,  // 31: rafiki.executor.v1.SyncSkill.files:type_name -> rafiki.executor.v1.SkillFile
+	53,  // 32: rafiki.executor.v1.SkillNamespace.skills:type_name -> rafiki.executor.v1.SyncSkill
+	54,  // 33: rafiki.executor.v1.SyncSkillsRequest.namespaces:type_name -> rafiki.executor.v1.SkillNamespace
+	52,  // 34: rafiki.executor.v1.MaterializeSkillRequest.files:type_name -> rafiki.executor.v1.SkillFile
+	59,  // 35: rafiki.executor.v1.SyncPyModulesRequest.modules:type_name -> rafiki.executor.v1.SyncPyModule
+	62,  // 36: rafiki.executor.v1.SyncPyModulesResponse.venv_results:type_name -> rafiki.executor.v1.PyModuleVenvResult
+	63,  // 37: rafiki.executor.v1.SyncRepoResponse.scripts:type_name -> rafiki.executor.v1.RepoScript
+	64,  // 38: rafiki.executor.v1.SyncRepoResponse.packages:type_name -> rafiki.executor.v1.RepoPackage
+	69,  // 39: rafiki.executor.v1.SyncRepoResponse.skills:type_name -> rafiki.executor.v1.RepoSkill
+	52,  // 40: rafiki.executor.v1.RepoSkill.files:type_name -> rafiki.executor.v1.SkillFile
+	72,  // 41: rafiki.executor.v1.ReadTreeResponse.header:type_name -> rafiki.executor.v1.TreeHeader
+	74,  // 42: rafiki.executor.v1.WriteTreeRequest.start:type_name -> rafiki.executor.v1.WriteTreeStart
+	76,  // 43: rafiki.executor.v1.GitRefsResponse.heads:type_name -> rafiki.executor.v1.GitRef
+	83,  // 44: rafiki.executor.v1.RemoteProbeRequest.target:type_name -> rafiki.executor.v1.RemoteTarget
+	87,  // 45: rafiki.executor.v1.RemoteInstallRequest.header:type_name -> rafiki.executor.v1.RemoteInstallHeader
+	83,  // 46: rafiki.executor.v1.RemoteInstallHeader.target:type_name -> rafiki.executor.v1.RemoteTarget
+	90,  // 47: rafiki.executor.v1.RemoteServeRequest.start:type_name -> rafiki.executor.v1.RemoteServeStart
+	83,  // 48: rafiki.executor.v1.RemoteServeStart.target:type_name -> rafiki.executor.v1.RemoteTarget
+	92,  // 49: rafiki.executor.v1.RemoteServeResponse.started:type_name -> rafiki.executor.v1.RemoteServeStarted
+	95,  // 50: rafiki.executor.v1.RemoteServeResponse.exit:type_name -> rafiki.executor.v1.RemoteServeExit
+	83,  // 51: rafiki.executor.v1.RemoteCleanRequest.target:type_name -> rafiki.executor.v1.RemoteTarget
+	97,  // 52: rafiki.executor.v1.RemoteLaunchRequest.start:type_name -> rafiki.executor.v1.RemoteLaunchStart
+	83,  // 53: rafiki.executor.v1.RemoteLaunchStart.target:type_name -> rafiki.executor.v1.RemoteTarget
+	83,  // 54: rafiki.executor.v1.RemoteLogTailRequest.target:type_name -> rafiki.executor.v1.RemoteTarget
+	2,   // 55: rafiki.executor.v1.ExecutorService.Describe:input_type -> rafiki.executor.v1.DescribeRequest
+	4,   // 56: rafiki.executor.v1.ExecutorService.Health:input_type -> rafiki.executor.v1.HealthRequest
+	8,   // 57: rafiki.executor.v1.ExecutorService.Execute:input_type -> rafiki.executor.v1.ExecuteRequest
+	21,  // 58: rafiki.executor.v1.ExecutorService.Cancel:input_type -> rafiki.executor.v1.CancelRequest
+	14,  // 59: rafiki.executor.v1.ExecutorService.WatchJobs:input_type -> rafiki.executor.v1.WatchJobsRequest
+	19,  // 60: rafiki.executor.v1.ExecutorService.AckJobExits:input_type -> rafiki.executor.v1.AckJobExitsRequest
+	39,  // 61: rafiki.executor.v1.ExecutorService.JobOutput:input_type -> rafiki.executor.v1.JobOutputRequest
+	24,  // 62: rafiki.executor.v1.ExecutorService.Provision:input_type -> rafiki.executor.v1.ProvisionRequest
+	26,  // 63: rafiki.executor.v1.ExecutorService.Release:input_type -> rafiki.executor.v1.ReleaseRequest
+	28,  // 64: rafiki.executor.v1.ExecutorService.ProjectContext:input_type -> rafiki.executor.v1.ProjectContextRequest
+	30,  // 65: rafiki.executor.v1.ExecutorService.ProjectFacts:input_type -> rafiki.executor.v1.ProjectFactsRequest
+	34,  // 66: rafiki.executor.v1.ExecutorService.ProjectSkills:input_type -> rafiki.executor.v1.ProjectSkillsRequest
+	37,  // 67: rafiki.executor.v1.ExecutorService.SkillBody:input_type -> rafiki.executor.v1.SkillBodyRequest
+	55,  // 68: rafiki.executor.v1.ExecutorService.SyncSkills:input_type -> rafiki.executor.v1.SyncSkillsRequest
+	57,  // 69: rafiki.executor.v1.ExecutorService.MaterializeSkill:input_type -> rafiki.executor.v1.MaterializeSkillRequest
+	60,  // 70: rafiki.executor.v1.ExecutorService.SyncPyModules:input_type -> rafiki.executor.v1.SyncPyModulesRequest
+	65,  // 71: rafiki.executor.v1.ExecutorService.ResolveRepoRef:input_type -> rafiki.executor.v1.ResolveRepoRefRequest
+	67,  // 72: rafiki.executor.v1.ExecutorService.SyncRepo:input_type -> rafiki.executor.v1.SyncRepoRequest
+	70,  // 73: rafiki.executor.v1.ExecutorService.ReadTree:input_type -> rafiki.executor.v1.ReadTreeRequest
+	73,  // 74: rafiki.executor.v1.ExecutorService.WriteTree:input_type -> rafiki.executor.v1.WriteTreeRequest
+	77,  // 75: rafiki.executor.v1.ExecutorService.GitRefs:input_type -> rafiki.executor.v1.GitRefsRequest
+	79,  // 76: rafiki.executor.v1.ExecutorService.GitBundle:input_type -> rafiki.executor.v1.GitBundleRequest
+	81,  // 77: rafiki.executor.v1.ExecutorService.GitFetchBundle:input_type -> rafiki.executor.v1.GitFetchBundleRequest
+	42,  // 78: rafiki.executor.v1.ExecutorService.Proxy:input_type -> rafiki.executor.v1.ProxyRequest
+	45,  // 79: rafiki.executor.v1.ExecutorService.MCPStdio:input_type -> rafiki.executor.v1.MCPStdioRequest
+	84,  // 80: rafiki.executor.v1.ExecutorService.RemoteProbe:input_type -> rafiki.executor.v1.RemoteProbeRequest
+	86,  // 81: rafiki.executor.v1.ExecutorService.RemoteInstall:input_type -> rafiki.executor.v1.RemoteInstallRequest
+	89,  // 82: rafiki.executor.v1.ExecutorService.RemoteServe:input_type -> rafiki.executor.v1.RemoteServeRequest
+	93,  // 83: rafiki.executor.v1.ExecutorService.RemoteClean:input_type -> rafiki.executor.v1.RemoteCleanRequest
+	96,  // 84: rafiki.executor.v1.ExecutorService.RemoteLaunch:input_type -> rafiki.executor.v1.RemoteLaunchRequest
+	99,  // 85: rafiki.executor.v1.ExecutorService.RemoteLogTail:input_type -> rafiki.executor.v1.RemoteLogTailRequest
+	3,   // 86: rafiki.executor.v1.ExecutorService.Describe:output_type -> rafiki.executor.v1.DescribeResponse
+	5,   // 87: rafiki.executor.v1.ExecutorService.Health:output_type -> rafiki.executor.v1.HealthResponse
+	9,   // 88: rafiki.executor.v1.ExecutorService.Execute:output_type -> rafiki.executor.v1.ExecuteResponse
+	22,  // 89: rafiki.executor.v1.ExecutorService.Cancel:output_type -> rafiki.executor.v1.CancelResponse
+	15,  // 90: rafiki.executor.v1.ExecutorService.WatchJobs:output_type -> rafiki.executor.v1.WatchJobsResponse
+	20,  // 91: rafiki.executor.v1.ExecutorService.AckJobExits:output_type -> rafiki.executor.v1.AckJobExitsResponse
+	40,  // 92: rafiki.executor.v1.ExecutorService.JobOutput:output_type -> rafiki.executor.v1.JobOutputResponse
+	25,  // 93: rafiki.executor.v1.ExecutorService.Provision:output_type -> rafiki.executor.v1.ProvisionResponse
+	27,  // 94: rafiki.executor.v1.ExecutorService.Release:output_type -> rafiki.executor.v1.ReleaseResponse
+	29,  // 95: rafiki.executor.v1.ExecutorService.ProjectContext:output_type -> rafiki.executor.v1.ProjectContextResponse
+	33,  // 96: rafiki.executor.v1.ExecutorService.ProjectFacts:output_type -> rafiki.executor.v1.ProjectFactsResponse
+	36,  // 97: rafiki.executor.v1.ExecutorService.ProjectSkills:output_type -> rafiki.executor.v1.ProjectSkillsResponse
+	38,  // 98: rafiki.executor.v1.ExecutorService.SkillBody:output_type -> rafiki.executor.v1.SkillBodyResponse
+	56,  // 99: rafiki.executor.v1.ExecutorService.SyncSkills:output_type -> rafiki.executor.v1.SyncSkillsResponse
+	58,  // 100: rafiki.executor.v1.ExecutorService.MaterializeSkill:output_type -> rafiki.executor.v1.MaterializeSkillResponse
+	61,  // 101: rafiki.executor.v1.ExecutorService.SyncPyModules:output_type -> rafiki.executor.v1.SyncPyModulesResponse
+	66,  // 102: rafiki.executor.v1.ExecutorService.ResolveRepoRef:output_type -> rafiki.executor.v1.ResolveRepoRefResponse
+	68,  // 103: rafiki.executor.v1.ExecutorService.SyncRepo:output_type -> rafiki.executor.v1.SyncRepoResponse
+	71,  // 104: rafiki.executor.v1.ExecutorService.ReadTree:output_type -> rafiki.executor.v1.ReadTreeResponse
+	75,  // 105: rafiki.executor.v1.ExecutorService.WriteTree:output_type -> rafiki.executor.v1.WriteTreeResponse
+	78,  // 106: rafiki.executor.v1.ExecutorService.GitRefs:output_type -> rafiki.executor.v1.GitRefsResponse
+	80,  // 107: rafiki.executor.v1.ExecutorService.GitBundle:output_type -> rafiki.executor.v1.GitBundleResponse
+	82,  // 108: rafiki.executor.v1.ExecutorService.GitFetchBundle:output_type -> rafiki.executor.v1.GitFetchBundleResponse
+	44,  // 109: rafiki.executor.v1.ExecutorService.Proxy:output_type -> rafiki.executor.v1.ProxyResponse
+	47,  // 110: rafiki.executor.v1.ExecutorService.MCPStdio:output_type -> rafiki.executor.v1.MCPStdioResponse
+	85,  // 111: rafiki.executor.v1.ExecutorService.RemoteProbe:output_type -> rafiki.executor.v1.RemoteProbeResponse
+	88,  // 112: rafiki.executor.v1.ExecutorService.RemoteInstall:output_type -> rafiki.executor.v1.RemoteInstallResponse
+	91,  // 113: rafiki.executor.v1.ExecutorService.RemoteServe:output_type -> rafiki.executor.v1.RemoteServeResponse
+	94,  // 114: rafiki.executor.v1.ExecutorService.RemoteClean:output_type -> rafiki.executor.v1.RemoteCleanResponse
+	98,  // 115: rafiki.executor.v1.ExecutorService.RemoteLaunch:output_type -> rafiki.executor.v1.RemoteLaunchResponse
+	100, // 116: rafiki.executor.v1.ExecutorService.RemoteLogTail:output_type -> rafiki.executor.v1.RemoteLogTailResponse
+	86,  // [86:117] is the sub-list for method output_type
+	55,  // [55:86] is the sub-list for method input_type
+	55,  // [55:55] is the sub-list for extension type_name
+	55,  // [55:55] is the sub-list for extension extendee
+	0,   // [0:55] is the sub-list for field type_name
 }
 
 func init() { file_executor_proto_init() }
@@ -6970,48 +7244,48 @@ func file_executor_proto_init() {
 		(*WatchJobsResponse_Exited)(nil),
 		(*WatchJobsResponse_ReplayComplete)(nil),
 	}
-	file_executor_proto_msgTypes[36].OneofWrappers = []any{
+	file_executor_proto_msgTypes[40].OneofWrappers = []any{
 		(*ProxyRequest_Start)(nil),
 		(*ProxyRequest_Body)(nil),
 	}
-	file_executor_proto_msgTypes[38].OneofWrappers = []any{
+	file_executor_proto_msgTypes[42].OneofWrappers = []any{
 		(*ProxyResponse_Head)(nil),
 		(*ProxyResponse_Body)(nil),
 	}
-	file_executor_proto_msgTypes[39].OneofWrappers = []any{
+	file_executor_proto_msgTypes[43].OneofWrappers = []any{
 		(*MCPStdioRequest_Start)(nil),
 		(*MCPStdioRequest_Stdin)(nil),
 	}
-	file_executor_proto_msgTypes[41].OneofWrappers = []any{
+	file_executor_proto_msgTypes[45].OneofWrappers = []any{
 		(*MCPStdioResponse_Started)(nil),
 		(*MCPStdioResponse_Stdout)(nil),
 		(*MCPStdioResponse_Stderr)(nil),
 		(*MCPStdioResponse_Exit)(nil),
 	}
-	file_executor_proto_msgTypes[65].OneofWrappers = []any{
+	file_executor_proto_msgTypes[69].OneofWrappers = []any{
 		(*ReadTreeResponse_Header)(nil),
 		(*ReadTreeResponse_Chunk)(nil),
 	}
-	file_executor_proto_msgTypes[67].OneofWrappers = []any{
+	file_executor_proto_msgTypes[71].OneofWrappers = []any{
 		(*WriteTreeRequest_Start)(nil),
 		(*WriteTreeRequest_Chunk)(nil),
 	}
-	file_executor_proto_msgTypes[68].OneofWrappers = []any{}
-	file_executor_proto_msgTypes[80].OneofWrappers = []any{
+	file_executor_proto_msgTypes[72].OneofWrappers = []any{}
+	file_executor_proto_msgTypes[84].OneofWrappers = []any{
 		(*RemoteInstallRequest_Header)(nil),
 		(*RemoteInstallRequest_Chunk)(nil),
 	}
-	file_executor_proto_msgTypes[83].OneofWrappers = []any{
+	file_executor_proto_msgTypes[87].OneofWrappers = []any{
 		(*RemoteServeRequest_Start)(nil),
 		(*RemoteServeRequest_Stdin)(nil),
 	}
-	file_executor_proto_msgTypes[85].OneofWrappers = []any{
+	file_executor_proto_msgTypes[89].OneofWrappers = []any{
 		(*RemoteServeResponse_Started)(nil),
 		(*RemoteServeResponse_Stdout)(nil),
 		(*RemoteServeResponse_Stderr)(nil),
 		(*RemoteServeResponse_Exit)(nil),
 	}
-	file_executor_proto_msgTypes[90].OneofWrappers = []any{
+	file_executor_proto_msgTypes[94].OneofWrappers = []any{
 		(*RemoteLaunchRequest_Start)(nil),
 		(*RemoteLaunchRequest_Stdin)(nil),
 	}
@@ -7021,7 +7295,7 @@ func file_executor_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_executor_proto_rawDesc), len(file_executor_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   101,
+			NumMessages:   105,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

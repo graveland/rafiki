@@ -22,6 +22,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/skills"
 	"go.graveland.dev/rafiki/pkg/toolmeta"
 	"go.graveland.dev/rafiki/pkg/upgradeconn"
@@ -1059,6 +1060,33 @@ func (c *workspaceClient) ProjectContext(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("executor project context: %w", err)
 	}
 	return resp.Msg.ContextFiles, nil
+}
+
+// ProjectFacts gathers memory project matching inputs on the executor that
+// owns the workspace, using its provisioned handle rather than a daemon path.
+func (c *workspaceClient) ProjectFacts(ctx context.Context) (projectctx.Facts, error) {
+	defer c.inflight.enter()()
+	resp, err := c.inner.ProjectFacts(ctx, connect.NewRequest(&executorpb.ProjectFactsRequest{
+		WorkspaceId: c.workspaceID,
+	}))
+	if err != nil {
+		return projectctx.Facts{}, fmt.Errorf("executor project facts: %w", err)
+	}
+	msg := resp.Msg
+	facts := projectctx.Facts{
+		Cwd:              msg.GetCwd(),
+		InGit:            msg.GetInGit(),
+		GitToplevel:      msg.GetGitToplevel(),
+		MainCheckout:     msg.GetMainCheckout(),
+		GitConfigProject: msg.GetGitConfigProject(),
+	}
+	for _, remote := range msg.GetRemotes() {
+		facts.Remotes = append(facts.Remotes, projectctx.Remote{Name: remote.GetName(), URL: remote.GetUrl()})
+	}
+	for _, marker := range msg.GetMarkers() {
+		facts.Markers = append(facts.Markers, projectctx.Marker{Dir: marker.GetDir(), File: marker.GetFile(), Slug: marker.GetSlug()})
+	}
+	return facts, nil
 }
 
 // ProjectSkills returns the project-tier skills discovered in the workspace.

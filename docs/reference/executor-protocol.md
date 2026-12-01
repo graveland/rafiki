@@ -673,6 +673,24 @@ a workspace handle is not: a large `CLAUDE.md` would make every provision pay
 for it. It is separate from `Describe` for a different reason — `Describe` is
 per-executor and this is per-workspace.
 
+### ProjectFacts
+
+```
+ProjectFacts(workspaceId) → { cwd, inGit, gitToplevel, mainCheckout,
+                             gitConfigProject, remotes: [{name, url}],
+                             markers: [{dir, file, slug}] }
+```
+
+Unary. Collects memory project matching inputs on the executor, where the
+workspace lives. The request takes only a provisioned workspace handle. An
+unknown handle returns `NotFound` without falling back to the executor's root.
+The lookup has a five-second deadline and does not log the gathered values.
+
+A non-Git workspace is a valid answer, with `inGit` false and any workspace
+markers still returned. Remote URLs omit userinfo, query strings, and
+fragments. Marker results are ordered deepest directory first, with
+`CLAUDE.md` before `AGENTS.md` in each directory.
+
 ### ProjectSkills and SkillBody
 
 ```

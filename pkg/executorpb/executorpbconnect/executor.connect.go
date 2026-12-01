@@ -59,6 +59,9 @@ const (
 	// ExecutorServiceProjectContextProcedure is the fully-qualified name of the ExecutorService's
 	// ProjectContext RPC.
 	ExecutorServiceProjectContextProcedure = "/rafiki.executor.v1.ExecutorService/ProjectContext"
+	// ExecutorServiceProjectFactsProcedure is the fully-qualified name of the ExecutorService's
+	// ProjectFacts RPC.
+	ExecutorServiceProjectFactsProcedure = "/rafiki.executor.v1.ExecutorService/ProjectFacts"
 	// ExecutorServiceProjectSkillsProcedure is the fully-qualified name of the ExecutorService's
 	// ProjectSkills RPC.
 	ExecutorServiceProjectSkillsProcedure = "/rafiki.executor.v1.ExecutorService/ProjectSkills"
@@ -155,6 +158,11 @@ type ExecutorServiceClient interface {
 	// from Describe for a different reason — Describe is per-EXECUTOR and this is
 	// per-workspace, so Describe structurally cannot answer it.
 	ProjectContext(context.Context, *connect.Request[executorpb.ProjectContextRequest]) (*connect.Response[executorpb.ProjectContextResponse], error)
+	// ProjectFacts returns what memory project matching reads from a workspace's
+	// workdir: git toplevel, main checkout, git config rafiki.project, remotes
+	// (userinfo removed) and rafiki-project markers. By workspace id for the same
+	// reason as ProjectContext.
+	ProjectFacts(context.Context, *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error)
 	// ProjectSkills returns the skills discovered in a workspace — the project
 	// tier only. User and system skills belong to whoever runs the agent loop and
 	// are never reported here.
@@ -332,6 +340,12 @@ func NewExecutorServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithSchema(executorServiceMethods.ByName("ProjectContext")),
 			connect.WithClientOptions(opts...),
 		),
+		projectFacts: connect.NewClient[executorpb.ProjectFactsRequest, executorpb.ProjectFactsResponse](
+			httpClient,
+			baseURL+ExecutorServiceProjectFactsProcedure,
+			connect.WithSchema(executorServiceMethods.ByName("ProjectFacts")),
+			connect.WithClientOptions(opts...),
+		),
 		projectSkills: connect.NewClient[executorpb.ProjectSkillsRequest, executorpb.ProjectSkillsResponse](
 			httpClient,
 			baseURL+ExecutorServiceProjectSkillsProcedure,
@@ -467,6 +481,7 @@ type executorServiceClient struct {
 	provision        *connect.Client[executorpb.ProvisionRequest, executorpb.ProvisionResponse]
 	release          *connect.Client[executorpb.ReleaseRequest, executorpb.ReleaseResponse]
 	projectContext   *connect.Client[executorpb.ProjectContextRequest, executorpb.ProjectContextResponse]
+	projectFacts     *connect.Client[executorpb.ProjectFactsRequest, executorpb.ProjectFactsResponse]
 	projectSkills    *connect.Client[executorpb.ProjectSkillsRequest, executorpb.ProjectSkillsResponse]
 	skillBody        *connect.Client[executorpb.SkillBodyRequest, executorpb.SkillBodyResponse]
 	syncSkills       *connect.Client[executorpb.SyncSkillsRequest, executorpb.SyncSkillsResponse]
@@ -537,6 +552,11 @@ func (c *executorServiceClient) Release(ctx context.Context, req *connect.Reques
 // ProjectContext calls rafiki.executor.v1.ExecutorService.ProjectContext.
 func (c *executorServiceClient) ProjectContext(ctx context.Context, req *connect.Request[executorpb.ProjectContextRequest]) (*connect.Response[executorpb.ProjectContextResponse], error) {
 	return c.projectContext.CallUnary(ctx, req)
+}
+
+// ProjectFacts calls rafiki.executor.v1.ExecutorService.ProjectFacts.
+func (c *executorServiceClient) ProjectFacts(ctx context.Context, req *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error) {
+	return c.projectFacts.CallUnary(ctx, req)
 }
 
 // ProjectSkills calls rafiki.executor.v1.ExecutorService.ProjectSkills.
@@ -675,6 +695,11 @@ type ExecutorServiceHandler interface {
 	// from Describe for a different reason — Describe is per-EXECUTOR and this is
 	// per-workspace, so Describe structurally cannot answer it.
 	ProjectContext(context.Context, *connect.Request[executorpb.ProjectContextRequest]) (*connect.Response[executorpb.ProjectContextResponse], error)
+	// ProjectFacts returns what memory project matching reads from a workspace's
+	// workdir: git toplevel, main checkout, git config rafiki.project, remotes
+	// (userinfo removed) and rafiki-project markers. By workspace id for the same
+	// reason as ProjectContext.
+	ProjectFacts(context.Context, *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error)
 	// ProjectSkills returns the skills discovered in a workspace — the project
 	// tier only. User and system skills belong to whoever runs the agent loop and
 	// are never reported here.
@@ -848,6 +873,12 @@ func NewExecutorServiceHandler(svc ExecutorServiceHandler, opts ...connect.Handl
 		connect.WithSchema(executorServiceMethods.ByName("ProjectContext")),
 		connect.WithHandlerOptions(opts...),
 	)
+	executorServiceProjectFactsHandler := connect.NewUnaryHandler(
+		ExecutorServiceProjectFactsProcedure,
+		svc.ProjectFacts,
+		connect.WithSchema(executorServiceMethods.ByName("ProjectFacts")),
+		connect.WithHandlerOptions(opts...),
+	)
 	executorServiceProjectSkillsHandler := connect.NewUnaryHandler(
 		ExecutorServiceProjectSkillsProcedure,
 		svc.ProjectSkills,
@@ -990,6 +1021,8 @@ func NewExecutorServiceHandler(svc ExecutorServiceHandler, opts ...connect.Handl
 			executorServiceReleaseHandler.ServeHTTP(w, r)
 		case ExecutorServiceProjectContextProcedure:
 			executorServiceProjectContextHandler.ServeHTTP(w, r)
+		case ExecutorServiceProjectFactsProcedure:
+			executorServiceProjectFactsHandler.ServeHTTP(w, r)
 		case ExecutorServiceProjectSkillsProcedure:
 			executorServiceProjectSkillsHandler.ServeHTTP(w, r)
 		case ExecutorServiceSkillBodyProcedure:
@@ -1077,6 +1110,10 @@ func (UnimplementedExecutorServiceHandler) Release(context.Context, *connect.Req
 
 func (UnimplementedExecutorServiceHandler) ProjectContext(context.Context, *connect.Request[executorpb.ProjectContextRequest]) (*connect.Response[executorpb.ProjectContextResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.executor.v1.ExecutorService.ProjectContext is not implemented"))
+}
+
+func (UnimplementedExecutorServiceHandler) ProjectFacts(context.Context, *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.executor.v1.ExecutorService.ProjectFacts is not implemented"))
 }
 
 func (UnimplementedExecutorServiceHandler) ProjectSkills(context.Context, *connect.Request[executorpb.ProjectSkillsRequest]) (*connect.Response[executorpb.ProjectSkillsResponse], error) {

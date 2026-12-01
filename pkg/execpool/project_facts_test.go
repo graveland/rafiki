@@ -1,0 +1,68 @@
+package execpool
+
+import (
+	"context"
+	"errors"
+	"net/http/httptest"
+	"testing"
+
+	"connectrpc.com/connect"
+	"github.com/multigres/testkit/assert"
+
+	"go.graveland.dev/rafiki/pkg/executorpb"
+	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
+	"go.graveland.dev/rafiki/pkg/projectctx"
+)
+
+type projectFactsFixture struct {
+	executorpbconnect.UnimplementedExecutorServiceHandler
+}
+
+func (projectFactsFixture) ProjectFacts(_ context.Context, req *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error) {
+	if req.Msg.GetWorkspaceId() != "ws_test" {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("unknown workspace"))
+	}
+	return connect.NewResponse(&executorpb.ProjectFactsResponse{
+		Cwd: "/worktree/sub", InGit: true, GitToplevel: "/worktree",
+		MainCheckout: "/main", GitConfigProject: "configured",
+		Remotes: []*executorpb.ProjectRemote{
+			{Name: "mirror", Url: "https://example.org/group/mirror.git"},
+			{Name: "origin", Url: "https://example.org/group/repo.git"},
+		},
+		Markers: []*executorpb.ProjectMarker{
+			{Dir: "/worktree/sub", File: "CLAUDE.md", Slug: "deep"},
+			{Dir: "/worktree", File: "AGENTS.md", Slug: "root"},
+		},
+	}), nil
+}
+
+func TestProjectFactsClientRoundTrip(t *testing.T) {
+	c := assert.NewCollecting(t)
+	_, handler := executorpbconnect.NewExecutorServiceHandler(projectFactsFixture{})
+	s := httptest.NewServer(handler)
+	defer s.Close()
+	client := &workspaceClient{
+		executorClient: &executorClient{inner: executorpbconnect.NewExecutorServiceClient(s.Client(), s.URL)},
+		workspaceID:    "ws_test",
+	}
+
+	got, err := client.ProjectFacts(t.Context())
+	c.Require().NoError(err)
+	c.EqDeep(projectctx.Facts{
+		Cwd: "/worktree/sub", InGit: true, GitToplevel: "/worktree",
+		MainCheckout: "/main", GitConfigProject: "configured",
+		Remotes: []projectctx.Remote{
+			{Name: "mirror", URL: "https://example.org/group/mirror.git"},
+			{Name: "origin", URL: "https://example.org/group/repo.git"},
+		},
+		Markers: []projectctx.Marker{
+			{Dir: "/worktree/sub", File: "CLAUDE.md", Slug: "deep"},
+			{Dir: "/worktree", File: "AGENTS.md", Slug: "root"},
+		},
+	}, got)
+
+	client.workspaceID = "ws_nope"
+	got, err = client.ProjectFacts(t.Context())
+	c.Eq(connect.CodeNotFound, connect.CodeOf(err))
+	c.EqDeep(projectctx.Facts{}, got)
+}
