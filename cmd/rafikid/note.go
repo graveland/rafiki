@@ -26,11 +26,45 @@ const noteEventSource = string(inject.KindNote)
 // single frame at delivery, and the id disambiguates two agents that share a
 // name. An unnamed sender is identified by id alone rather than as "unnamed",
 // which would be indistinguishable from a sender actually called that.
+//
+// The text is carried verbatim, but every continuation line is indented by two
+// spaces. Delivery joins a batch of notes with "\n" (buildInjectionFrame), so a
+// body containing a newline could otherwise write a line that begins at column
+// 0 with "from <name> (<id>): " and pass itself off as another agent's note; an
+// indented line cannot, while a reader still sees the body unchanged.
 func noteFragment(senderName, senderID, text string) string {
-	if senderName == "" {
-		return fmt.Sprintf("from %s: %s", senderID, text)
+	header := fmt.Sprintf("from %s: ", senderID)
+	if senderName != "" {
+		header = fmt.Sprintf("from %s (%s): ", senderName, senderID)
 	}
-	return fmt.Sprintf("from %s (%s): %s", senderName, senderID, text)
+	return indentContinuationLines(header + text)
+}
+
+// indentContinuationLines prefixes two spaces to every line of s after the
+// first, leaving each line terminator exactly as it was written. The indentation
+// is written only when a continuation actually follows, so a fragment never
+// ends in whitespace that the sender did not type.
+func indentContinuationLines(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		b.WriteByte(c)
+		if i+1 >= len(s) {
+			break
+		}
+		switch c {
+		case '\n':
+			b.WriteString("  ")
+		case '\r':
+			// A CRLF's LF writes the indent for that line; a lone CR is its own
+			// line terminator and must be treated the same way.
+			if s[i+1] != '\n' {
+				b.WriteString("  ")
+			}
+		}
+	}
+	return b.String()
 }
 
 // Note queues senderID's note to targetID in targetID's durable inbox, in
