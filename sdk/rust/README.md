@@ -73,7 +73,7 @@ normal token for a local daemon.
 
 Typed wrappers over `Client::unary` and `Client::server_stream`, taking and
 returning the generated `pb::` types: `get_history`, `list_conversations`, `stream_events(req,
-idle)`, `follow_events(req, policy)` (see below), `send`, `spawn`, `get_child`, `list_children`, `kill`, `close`,
+idle)`, `follow_events(req, policy)` (see below), `send`, `note(child_id, text)`, `spawn`, `get_child`, `list_children`, `kill`, `close`,
 `resume`, `rename`, `set_budget`, `list_presets`, `list_models`,
 `list_model_aliases`, `put_model_alias`, `delete_model_alias`, `tag`, `untag`, `list_tags`, `list_executors`, `install_executor`, `uninstall_executor`, `begin_provider_login`, `complete_provider_login`,
 `delete_provider_credential`, `begin_mcp_login`, `complete_mcp_login`,
@@ -89,6 +89,14 @@ transport: empty or `"auto"` probes the target and self-dials when it can,
 value is sent verbatim and the daemon's refusal is the error a bad one returns.
 The row carries `install_mode` and, once this daemon has launched it,
 `last_launch`. `uninstall_executor(executor)` removes one by machine name or id.
+
+`note(child_id, text)` sends a non-steering note to an agent the caller may
+read (its subtree, or another agent of the same owner), never itself: it wakes
+an idle recipient and leaves a running one alone. `text` is delivered trimmed
+and capped at 4 KiB, so an empty or oversized note is `invalid_argument` and is
+never truncated. The call is refused for an exited recipient (a note does not
+resume it) or while the previous note to that same agent is still undelivered.
+Child credentials only: an operator has `send`.
 
 `list_model_aliases` / `put_model_alias` / `delete_model_alias` manage the
 calling connection OWNER's model aliases: a slash-free `name` the owner

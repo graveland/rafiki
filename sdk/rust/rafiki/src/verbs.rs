@@ -93,6 +93,27 @@ impl Client {
         self.unary("Send", req).await
     }
 
+    /// Send another agent a non-steering note: a daemon-injected, prompt-mode
+    /// inbox row that starts a turn on an idle recipient and leaves a running
+    /// one alone. The target must be an agent the caller may READ (its
+    /// subtree, or another agent of the same owner) and never the caller
+    /// itself: a foreign, unknown or ownerless-lineage target all get the same
+    /// `permission_denied`.
+    ///
+    /// Child credentials only (an operator has `send`). `text` is delivered
+    /// trimmed and capped at 4 KiB, so an empty or oversized note is
+    /// `invalid_argument` and is never truncated. An exited recipient is
+    /// `failed_precondition` (a note does not resume it), and so is a second
+    /// note while the previous one to that same agent is still undelivered.
+    pub async fn note(&self, child_id: &str, text: &str) -> Result<(), Error> {
+        let req = pb::NoteRequest {
+            child_id: child_id.to_string(),
+            text: text.to_string(),
+        };
+        self.unary::<_, pb::NoteResponse>("Note", &req).await?;
+        Ok(())
+    }
+
     pub async fn spawn(&self, req: &pb::SpawnRequest) -> Result<pb::SpawnResponse, Error> {
         self.unary("Spawn", req).await
     }

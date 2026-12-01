@@ -1392,6 +1392,22 @@ class Client:
         req = _gen.control_pb.ReportRequest(kind=kind, data_json=json.dumps(data, separators=(",", ":")))
         self._call("Report", req, _gen.control_pb.ReportResponse)
 
+    def note(self, child_id: str, text: str) -> None:
+        """Send another agent a non-steering note: a daemon-injected,
+        prompt-mode inbox row that starts a turn on an idle recipient and
+        leaves a running one alone. The target must be an agent the caller may
+        READ (its own subtree, or another agent of the same owner) and never
+        the caller itself: a foreign, unknown or ownerless-lineage target all
+        get the same ``permission_denied``.
+
+        Child credentials only (an operator has ``send``). ``text`` is
+        delivered trimmed and capped at 4 KiB, so an empty or oversized note
+        is ``invalid_argument`` and is never truncated. ``failed_precondition``
+        for an exited recipient (a note does not resume it), and for a second
+        note while the previous one to that same agent is still undelivered."""
+        req = _gen.control_pb.NoteRequest(child_id=child_id, text=text)
+        self._call("Note", req, _gen.control_pb.NoteResponse)
+
     def result(self, obj) -> None:
         """Store the calling script child's structured final result — verbatim
         JSON, ≤4 KiB, last write wins; the value present when the child
