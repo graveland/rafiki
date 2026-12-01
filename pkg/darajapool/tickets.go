@@ -11,9 +11,13 @@ package darajapool
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"net/http"
+
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
+	"go.graveland.dev/rafiki/pkg/upgradeconn"
 	"sync"
 )
 
@@ -29,13 +33,14 @@ import (
 // restart ends every live daraja, and anyone surprised by that should read
 // this comment rather than hunt a bug.
 type Registry struct {
-	mu      sync.Mutex
-	tickets map[string]string // ticket -> childID
-	creds   map[string]string // childID -> credential
+	mu          sync.Mutex
+	tickets     map[string]string            // ticket -> childID
+	creds       map[string]string            // childID -> credential
+	generations map[string][sha256.Size]byte // childID -> digest of redeemed ticket
 }
 
 func NewRegistry() *Registry {
-	return &Registry{tickets: map[string]string{}, creds: map[string]string{}}
+	return &Registry{tickets: map[string]string{}, creds: map[string]string{}, generations: make(map[string][sha256.Size]byte)}
 }
 
 func newSecret() (string, error) {
@@ -115,9 +120,49 @@ func (r *Registry) Forget(childID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.creds, childID)
+	delete(r.generations, childID)
 	for tk, id := range r.tickets {
 		if id == childID {
 			delete(r.tickets, tk)
 		}
 	}
+}
+
+// rotate authenticates and updates a reconnect credential atomically with its
+// launch identity, so a handshake cannot resurrect a revoked generation.
+func (r *Registry) rotate(scheme upgradeconn.Scheme, secret, childID string) (relayIdentity, string, error) {
+	cred, err := newSecret()
+	if err != nil {
+		return relayIdentity{}, "", err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch scheme {
+	case upgradeconn.SchemeTicket:
+		id, ok := r.tickets[secret]
+		if !ok {
+			return relayIdentity{}, "", &upgradeconn.Refusal{Status: http.StatusUnauthorized, Reason: "ticket is unknown, already used, or revoked"}
+		}
+		childID = id
+		delete(r.tickets, secret)
+		r.generations[childID] = sha256.Sum256([]byte(secret))
+	case upgradeconn.SchemeBearer:
+		if childID == "" || secret == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(r.creds[childID])) != 1 {
+			return relayIdentity{}, "", &upgradeconn.Refusal{Status: http.StatusUnauthorized, Reason: "credential does not match this child"}
+		}
+	}
+	r.creds[childID] = cred
+	return relayIdentity{childID: childID, digest: r.generations[childID], credential: cred}, cred, nil
+}
+
+func (r *Registry) revokeLaunch(childID, ticket string, digest [sha256.Size]byte) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.tickets, ticket)
+	if r.generations[childID] == digest {
+		delete(r.generations, childID)
+		delete(r.creds, childID)
+		return true
+	}
+	return false
 }

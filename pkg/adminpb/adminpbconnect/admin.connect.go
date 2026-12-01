@@ -37,6 +37,8 @@ const (
 	AdminServiceLaunchProcedure = "/rafiki.admin.v1.AdminService/Launch"
 	// AdminServiceReapProcedure is the fully-qualified name of the AdminService's Reap RPC.
 	AdminServiceReapProcedure = "/rafiki.admin.v1.AdminService/Reap"
+	// AdminServiceReapLaunchProcedure is the fully-qualified name of the AdminService's ReapLaunch RPC.
+	AdminServiceReapLaunchProcedure = "/rafiki.admin.v1.AdminService/ReapLaunch"
 	// AdminServiceStatusProcedure is the fully-qualified name of the AdminService's Status RPC.
 	AdminServiceStatusProcedure = "/rafiki.admin.v1.AdminService/Status"
 )
@@ -49,6 +51,9 @@ type AdminServiceClient interface {
 	// Reap ends a launched daraja and its child: SIGTERM to the process group,
 	// wait, then SIGKILL.
 	Reap(context.Context, *connect.Request[adminpb.ReapRequest]) (*connect.Response[adminpb.ReapResponse], error)
+	// ReapLaunch is conditional on the exact launch, even if this call arrives
+	// after another launch took the child ID.
+	ReapLaunch(context.Context, *connect.Request[adminpb.ReapLaunchRequest]) (*connect.Response[adminpb.ReapResponse], error)
 	// Status reports whether this executor tracks a launched daraja for a child
 	// id, and — once that daraja has exited — how: its exit code and the last
 	// few KiB of its stderr. The daemon's launch wait polls it so a daraja that
@@ -80,6 +85,12 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("Reap")),
 			connect.WithClientOptions(opts...),
 		),
+		reapLaunch: connect.NewClient[adminpb.ReapLaunchRequest, adminpb.ReapResponse](
+			httpClient,
+			baseURL+AdminServiceReapLaunchProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("ReapLaunch")),
+			connect.WithClientOptions(opts...),
+		),
 		status: connect.NewClient[adminpb.StatusRequest, adminpb.StatusResponse](
 			httpClient,
 			baseURL+AdminServiceStatusProcedure,
@@ -91,9 +102,10 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 
 // adminServiceClient implements AdminServiceClient.
 type adminServiceClient struct {
-	launch *connect.Client[adminpb.LaunchRequest, adminpb.LaunchResponse]
-	reap   *connect.Client[adminpb.ReapRequest, adminpb.ReapResponse]
-	status *connect.Client[adminpb.StatusRequest, adminpb.StatusResponse]
+	launch     *connect.Client[adminpb.LaunchRequest, adminpb.LaunchResponse]
+	reap       *connect.Client[adminpb.ReapRequest, adminpb.ReapResponse]
+	reapLaunch *connect.Client[adminpb.ReapLaunchRequest, adminpb.ReapResponse]
+	status     *connect.Client[adminpb.StatusRequest, adminpb.StatusResponse]
 }
 
 // Launch calls rafiki.admin.v1.AdminService.Launch.
@@ -104,6 +116,11 @@ func (c *adminServiceClient) Launch(ctx context.Context, req *connect.Request[ad
 // Reap calls rafiki.admin.v1.AdminService.Reap.
 func (c *adminServiceClient) Reap(ctx context.Context, req *connect.Request[adminpb.ReapRequest]) (*connect.Response[adminpb.ReapResponse], error) {
 	return c.reap.CallUnary(ctx, req)
+}
+
+// ReapLaunch calls rafiki.admin.v1.AdminService.ReapLaunch.
+func (c *adminServiceClient) ReapLaunch(ctx context.Context, req *connect.Request[adminpb.ReapLaunchRequest]) (*connect.Response[adminpb.ReapResponse], error) {
+	return c.reapLaunch.CallUnary(ctx, req)
 }
 
 // Status calls rafiki.admin.v1.AdminService.Status.
@@ -119,6 +136,9 @@ type AdminServiceHandler interface {
 	// Reap ends a launched daraja and its child: SIGTERM to the process group,
 	// wait, then SIGKILL.
 	Reap(context.Context, *connect.Request[adminpb.ReapRequest]) (*connect.Response[adminpb.ReapResponse], error)
+	// ReapLaunch is conditional on the exact launch, even if this call arrives
+	// after another launch took the child ID.
+	ReapLaunch(context.Context, *connect.Request[adminpb.ReapLaunchRequest]) (*connect.Response[adminpb.ReapResponse], error)
 	// Status reports whether this executor tracks a launched daraja for a child
 	// id, and — once that daraja has exited — how: its exit code and the last
 	// few KiB of its stderr. The daemon's launch wait polls it so a daraja that
@@ -146,6 +166,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("Reap")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceReapLaunchHandler := connect.NewUnaryHandler(
+		AdminServiceReapLaunchProcedure,
+		svc.ReapLaunch,
+		connect.WithSchema(adminServiceMethods.ByName("ReapLaunch")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServiceStatusHandler := connect.NewUnaryHandler(
 		AdminServiceStatusProcedure,
 		svc.Status,
@@ -158,6 +184,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceLaunchHandler.ServeHTTP(w, r)
 		case AdminServiceReapProcedure:
 			adminServiceReapHandler.ServeHTTP(w, r)
+		case AdminServiceReapLaunchProcedure:
+			adminServiceReapLaunchHandler.ServeHTTP(w, r)
 		case AdminServiceStatusProcedure:
 			adminServiceStatusHandler.ServeHTTP(w, r)
 		default:
@@ -175,6 +203,10 @@ func (UnimplementedAdminServiceHandler) Launch(context.Context, *connect.Request
 
 func (UnimplementedAdminServiceHandler) Reap(context.Context, *connect.Request[adminpb.ReapRequest]) (*connect.Response[adminpb.ReapResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.admin.v1.AdminService.Reap is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) ReapLaunch(context.Context, *connect.Request[adminpb.ReapLaunchRequest]) (*connect.Response[adminpb.ReapResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.admin.v1.AdminService.ReapLaunch is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) Status(context.Context, *connect.Request[adminpb.StatusRequest]) (*connect.Response[adminpb.StatusResponse], error) {

@@ -1332,3 +1332,29 @@ func TestLaunchForwardsWorkspaceTools(t *testing.T) {
 	fields = cmdlineFor("c-ws-native", "")
 	c.False(slices.Contains(fields, "--workspace-tools"), "an empty workspace-tools mode still rode argv:\n%v", fields)
 }
+
+func TestReapLaunchRefusesToReapReplacement(t *testing.T) {
+	ck := assert.NewAborting(t)
+	a := NewAdminServer(AdminOptions{SelfBinary: buildSelfStub(t), LaunchKinds: []string{"claude"}, SocketDir: t.TempDir()})
+	defer a.Close()
+	launch := func(ticket string) {
+		t.Helper()
+		_, err := a.Launch(t.Context(), connect.NewRequest(&adminpb.LaunchRequest{ChildId: "c1", Cwd: t.TempDir(), Ticket: ticket, Spec: &darajapb.ChildSpec{Kind: darajapb.Kind_KIND_CLAUDE}}))
+		ck.NoError(err)
+	}
+	reap := func(ticket string) bool {
+		t.Helper()
+		digest := sha256.Sum256([]byte(ticket))
+		res, err := a.ReapLaunch(t.Context(), connect.NewRequest(&adminpb.ReapLaunchRequest{ChildId: "c1", LaunchDigest: digest[:]}))
+		ck.NoError(err)
+		return res.Msg.GetReaped()
+	}
+	launch("first-ticket")
+	ck.True(reap("first-ticket"))
+	launch("second-ticket")
+	ck.False(reap("first-ticket"))
+	status, err := a.Status(t.Context(), connect.NewRequest(&adminpb.StatusRequest{ChildId: "c1"}))
+	ck.NoError(err)
+	ck.True(status.Msg.GetRunning())
+	ck.True(reap("second-ticket"))
+}

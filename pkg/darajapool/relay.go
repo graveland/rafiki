@@ -70,6 +70,8 @@ type relayHolder struct {
 	// holders, which then have no belt: a subscriber-less broadcast is
 	// dropped, the pre-belt behaviour.
 	pool *Pool
+	// Reject late events from a revoked or displaced upgraded connection.
+	reconnectCredential string
 }
 
 type fanEvent struct {
@@ -244,7 +246,7 @@ func (h *relayHolder) broadcast(ev fanEvent) {
 	}
 	if len(h.fanOut) == 0 {
 		if h.pool != nil {
-			h.pool.stashReplay(h.childID, ev)
+			h.pool.stashReplayFor(h.childID, h.reconnectCredential, ev)
 		}
 		h.mu.Unlock()
 		return
@@ -353,12 +355,14 @@ func (h *relayHolder) stop() {
 //     is no replay target left afterward, matching the pre-belt semantics of
 //     a torn-down holder.
 
-// stashReplay appends ev to the child's belt, bounded by relayReplayMax with
-// drop-oldest overflow. Called with the holder's mutex held (h.mu → p.mu is
-// the only nesting order here; no pool path may call into a holder while
-// holding p.mu).
-func (p *Pool) stashReplay(childID string, ev fanEvent) {
+// stashReplayFor appends to the belt of a still-authorized connection.
+// Called with the holder's mutex held (h.mu -> p.mu).
+func (p *Pool) stashReplayFor(childID, credential string, ev fanEvent) {
 	p.mu.Lock()
+	if credential != "" && !p.reg.CheckCredential(credential, childID) {
+		p.mu.Unlock()
+		return
+	}
 	p.replay[childID] = append(p.replay[childID], ev)
 	if over := len(p.replay[childID]) - relayReplayMax; over > 0 {
 		// Drop-oldest: copy the surviving tail over the head in place

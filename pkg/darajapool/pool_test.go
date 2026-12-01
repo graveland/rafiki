@@ -3,6 +3,7 @@
 package darajapool
 
 import (
+	"crypto/sha256"
 	"errors"
 	"net"
 	"net/http"
@@ -282,7 +283,9 @@ func TestDisplacedConnectionDoesNotReportDisconnect(t *testing.T) {
 	pool.conns["c1"] = dispConn
 
 	// installLive replaces it with newConn and tears down the old one
-	pool.installLive("c1", newConn)
+	cred, err := reg.IssueCredential("c1")
+	c.Require().NoError(err)
+	c.True(pool.installLive(relayIdentity{childID: "c1", credential: cred}, newConn, nil))
 
 	// Verify newConn is live
 	c.Require().Eq(newConn, pool.conns["c1"], "expected newConn to be live after displacement")
@@ -396,4 +399,26 @@ func TestPoolEvictCleansUpRelayHolder(t *testing.T) {
 	}
 	_, ok := pool.relayHolders["c1"]
 	assert.NewCollecting(t).False(ok, "relayHolders entry not removed by Evict")
+}
+
+func TestPoolAbortFencesLateHandshakeAndKeepsReplacement(t *testing.T) {
+	ck := assert.NewAborting(t)
+	reg := NewRegistry()
+	pool := New(reg)
+	const id = "c1"
+	old, err := reg.MintTicket(id)
+	ck.NoError(err)
+	identity, _, err := reg.rotate(upgradeconn.SchemeTicket, old, id)
+	ck.NoError(err)
+	pool.abortLaunch(id, old, sha256.Sum256([]byte(old)))
+	stale := &liveConn{digest: identity.digest, done: make(chan struct{})}
+	ck.False(pool.installLive(identity, stale, nil), "late handshake of revoked launch was installed")
+	fresh, err := reg.MintTicket(id)
+	ck.NoError(err)
+	current, cred, err := reg.rotate(upgradeconn.SchemeTicket, fresh, id)
+	ck.NoError(err)
+	ck.True(pool.installLive(current, &liveConn{digest: current.digest, done: make(chan struct{})}, nil))
+	pool.abortLaunch(id, old, sha256.Sum256([]byte(old)))
+	ck.True(pool.hasLaunch(id, current.digest))
+	ck.True(reg.CheckCredential(cred, id))
 }

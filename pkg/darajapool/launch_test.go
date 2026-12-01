@@ -44,6 +44,10 @@ func (f *fakeAdminClient) Status(ctx context.Context, req *connect.Request[admin
 	return f.statusFn(ctx, req)
 }
 
+func (f *fakeAdminClient) ReapLaunch(context.Context, *connect.Request[adminpb.ReapLaunchRequest]) (*connect.Response[adminpb.ReapResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, nil)
+}
+
 func (f *fakeAdminClient) Reap(ctx context.Context, req *connect.Request[adminpb.ReapRequest]) (*connect.Response[adminpb.ReapResponse], error) {
 	if f.reapFn == nil {
 		return nil, errors.New("fakeAdminClient: Reap not implemented")

@@ -220,15 +220,16 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	}
 	params.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcp)
 	spec := &darajapb.ChildSpec{Kind: darajapb.Kind_KIND_CLAUDE, Claude: params}
-	result, err := darajapool.Launch(c.baseCtx, darajapool.LaunchParams{
-		ExecPool:   c.execPoolConn,
-		Pool:       c.darajaPool,
-		Registry:   c.darajaReg,
-		DialAddr:   c.darajaDialAddr,
-		ExecutorID: exec.ID,
-		ChildID:    childID,
-		Cwd:        req.Cwd,
-		Spec:       spec,
+	result, err := darajapool.Launch(c.controlContext(), darajapool.LaunchParams{
+		ManagedRelaunch: snap != nil,
+		ExecPool:        c.execPoolConn,
+		Pool:            c.darajaPool,
+		Registry:        c.darajaReg,
+		DialAddr:        c.darajaDialAddr,
+		ExecutorID:      exec.ID,
+		ChildID:         childID,
+		Cwd:             req.Cwd,
+		Spec:            spec,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("launch daraja on executor %s: %w", exec.ID, err)
@@ -239,15 +240,25 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	// and job notices apply unchanged: the same map, the same teardown. It is
 	// registered only AFTER a successful launch — a failed launch leaves no
 	// process and no row, so nothing would ever release it.
-	c.bindClaudeWorkspaceTools(req, childID, exec, executorOwner{Name: ownerName, UserID: ownerUserID})
-	c.stashDarajaBinding(childID, exec.ID, result.Pgid)
-	return &darajaClaudeRunner{Runner: darajapool.NewRunner(c.darajaPool, childID), mcpConfigured: spec.Claude.ProxyUrl != ""}, nil
+	runner := &darajaClaudeRunner{Runner: darajapool.NewRunner(c.darajaPool, childID), mcpConfigured: mcp}
+	bind := func() {
+		c.bindClaudeWorkspaceTools(req, childID, exec, executorOwner{Name: ownerName, UserID: ownerUserID})
+	}
+	if snap == nil {
+		bind()
+		c.stashDarajaBinding(childID, exec.ID, result.Pgid)
+	} else {
+		runner.abortUnwrapped = result.Abort
+		runner.bindWrapped = bind
+	}
+	return runner, nil
 }
 
 // The relay rebuilds argv on restart but retains the MCP config from its host launch.
 type darajaClaudeRunner struct {
 	*darajapool.Runner
-	mcpConfigured bool
+	mcpConfigured               bool
+	abortUnwrapped, bindWrapped func()
 }
 
 func (r *darajaClaudeRunner) RelaunchMCPConfigured() bool { return r.mcpConfigured }

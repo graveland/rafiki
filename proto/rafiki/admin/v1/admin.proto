@@ -24,6 +24,10 @@ service AdminService {
   // wait, then SIGKILL.
   rpc Reap(ReapRequest) returns (ReapResponse);
 
+  // ReapLaunch is conditional on the exact launch, even if this call arrives
+  // after another launch took the child ID.
+  rpc ReapLaunch(ReapLaunchRequest) returns (ReapResponse);
+
   // Status reports whether this executor tracks a launched daraja for a child
   // id, and — once that daraja has exited — how: its exit code and the last
   // few KiB of its stderr. The daemon's launch wait polls it so a daraja that
@@ -74,6 +78,12 @@ message ReapRequest {
   google.protobuf.Duration grace = 3;
   reserved 2;
   reserved "grace_ms";
+}
+
+message ReapLaunchRequest {
+  string child_id = 1;
+  // SHA-256 of the one-shot launch ticket, not the credential itself.
+  bytes launch_digest = 2;
 }
 
 message ReapResponse {

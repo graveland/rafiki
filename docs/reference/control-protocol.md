@@ -1117,8 +1117,9 @@ with no artifact row can receive the generic recall nudge. A stored empty
 artifact suppresses the nudge even if tools later become available.
 
 A refused spawn leaves any artifact it wrote; it does not delete it or lock
-the child table. Child IDs are not reused. Startup and periodic housekeeping
-remove only artifacts older than 24 hours with no exact `child_id` in the
+the child table. Child IDs are not reused. Housekeeping runs once on the
+scheduler at startup without delaying daemon boot, then periodically. It
+removes only artifacts older than 24 hours with no exact `child_id` in the
 child table, including closed rows in that existence check. Owner is not
 part of the check. Each pass deletes at most 250 rows with a two-second SQL
 statement timeout.

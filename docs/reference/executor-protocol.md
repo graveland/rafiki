@@ -410,7 +410,7 @@ it must never be the store's own text for the same DSN reason.
 
 All RPCs documented below belong to the `rafiki.executor.v1.ExecutorService`
 service.
-`rafiki.admin.v1.AdminService` adds three more (`Launch`, `Reap`, `Status`) on
+`rafiki.admin.v1.AdminService` adds four more (`Launch`, `Reap`, `ReapLaunch`, `Status`) on
 the same connection — see [AdminService: Launch, Reap and Status](#adminservice-launch-reap-and-status).
 
 ### Describe
@@ -1475,6 +1475,18 @@ idempotent. If a new spawn launches its daraja but cannot start its daemon-side
 wrapper, the daemon revokes the credential, requests a bounded `Reap` on the
 launch executor, and evicts the relay. If the executor is unreachable,
 termination cannot be confirmed and the daemon logs a warning.
+
+For managed Claude resumes and respawns, pre-wrapper cleanup uses
+`ReapLaunch(childId, launchDigest)` instead. The digest is SHA-256 of the
+one-shot launch ticket, not a PGID or a reconnect credential. The executor
+only signals the matching launch, so even a delayed cleanup cannot reap a
+replacement using the same child ID. The daemon revokes only that launch's
+relay authorization and leaves the exited child row and inbox intact.
+If a launch reply was lost, this same conditional request is safe. A missed
+or still-in-flight launch, an older executor without `ReapLaunch`, or a lost
+executor connection may leave termination unconfirmed. The daemon warns and
+never falls back to an unconditional reap as part of cleanup.
+
 
 ### Status
 

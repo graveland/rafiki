@@ -5,6 +5,7 @@ package executor
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -126,9 +127,10 @@ type AdminOptions struct {
 // The status pointer is set when the entry is built and never re-pointed; the
 // pointee it names is mutable and guarded by AdminServer.mu.
 type launched struct {
-	cmd     *exec.Cmd
-	pgid    int
-	supDone chan struct{} // closed when supervise exits
+	launchDigest [sha256.Size]byte
+	cmd          *exec.Cmd
+	pgid         int
+	supDone      chan struct{} // closed when supervise exits
 	// stderrDone is closed by the stderr relay once it has finished reading
 	// the pipe; supervise waits on it (bounded by stderrDrainGrace) before
 	// stamping the record exited, so the tail Status carries is complete at
@@ -284,7 +286,8 @@ func (a *AdminServer) Launch(
 	// would overwrite the first — leaving the first daraja running untracked
 	// (Close would never signal it) while its supervise unlinked the second's
 	// live socket. The claim makes the second Launch see AlreadyExists.
-	claim := &launched{}
+	digest := sha256.Sum256([]byte(req.Msg.GetTicket()))
+	claim := &launched{launchDigest: digest}
 	a.m[childID] = claim
 	a.mu.Unlock()
 
@@ -562,7 +565,7 @@ func (a *AdminServer) Launch(
 	// replaces any left by an earlier daraja of this child id: Status must
 	// describe the daraja that is alive NOW.
 	done := make(chan struct{})
-	l := &launched{cmd: cmd, pgid: pid, supDone: done, status: rec, stderrDone: stderrDone}
+	l := &launched{launchDigest: digest, cmd: cmd, pgid: pid, supDone: done, status: rec, stderrDone: stderrDone}
 	a.mu.Lock()
 	a.m[childID] = l
 	a.records[childID] = rec
@@ -643,6 +646,15 @@ func (a *AdminServer) Reap(
 	}), nil
 }
 
+// ReapLaunch never falls back to child-ID-only reaping: a replacement may
+// already own that ID by the time the request reaches the executor.
+func (a *AdminServer) ReapLaunch(ctx context.Context, req *connect.Request[adminpb.ReapLaunchRequest]) (*connect.Response[adminpb.ReapResponse], error) {
+	if len(req.Msg.GetLaunchDigest()) != sha256.Size {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("launch_digest must be a SHA-256 digest"))
+	}
+	return connect.NewResponse(&adminpb.ReapResponse{Reaped: a.reapMatching(req.Msg.GetChildId(), defaultReapGrace, req.Msg.GetLaunchDigest())}), nil
+}
+
 // reap signals the child's process group: SIGTERM, wait out grace, then
 // SIGKILL. It mirrors daraja's own stopLocked rather than inventing a second
 // escalation policy.
@@ -652,10 +664,14 @@ func (a *AdminServer) Reap(
 // number a peer supplied could reach an unrelated group. An unknown child_id is
 // not an error: reaping something already gone is the normal case.
 func (a *AdminServer) reap(childID string, grace time.Duration) bool {
+	return a.reapMatching(childID, grace, nil)
+}
+
+func (a *AdminServer) reapMatching(childID string, grace time.Duration, digest []byte) bool {
 	a.mu.Lock()
 	l := a.m[childID]
 	a.mu.Unlock()
-	if l == nil {
+	if l == nil || (digest != nil && !slices.Equal(digest, l.launchDigest[:])) {
 		return false
 	}
 	// A nil cmd is a launch claim still in flight (see Launch): its pgid is

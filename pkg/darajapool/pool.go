@@ -4,6 +4,7 @@ package darajapool
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -26,7 +27,14 @@ var ErrDarajaLost = errors.New("darajapool: daraja connection not found")
 // ─── live connection ────────────────────────────────────────────────────────
 
 // liveConn is a single active daraja reverse-dialled connection.
+type relayIdentity struct {
+	childID    string
+	digest     [sha256.Size]byte
+	credential string
+}
+
 type liveConn struct {
+	digest  [sha256.Size]byte
 	childID string
 	httpCli *http.Client                        // inverted h2 client for speaking to daraja
 	daraja  darajapbconnect.DarajaServiceClient // built ONCE from httpCli; see ClientFor
@@ -97,7 +105,7 @@ func (p *Pool) Reg() *Registry { return p.reg }
 // rafikid ACCEPTS and is the HTTP client.
 func (p *Pool) UpgradeHandler() http.Handler {
 	return upgradeconn.Handler(upgradeconn.Daraja, p.authorize,
-		func(c *upgradeconn.Conn, childID string) { p.serve(c, childID) })
+		p.serve)
 }
 
 // authorize authenticates an upgrade request BEFORE the hijack, so a refusal
@@ -106,57 +114,19 @@ func (p *Pool) UpgradeHandler() http.Handler {
 // credential presented with its child id (Bearer) admits every later one.
 // Either way a fresh credential is minted and returned on the 101, so the
 // newest connection is the only one that can come back.
-func (p *Pool) authorize(r *http.Request) (string, http.Header, error) {
+func (p *Pool) authorize(r *http.Request) (relayIdentity, http.Header, error) {
 	scheme, secret, ref := upgradeconn.AuthorizationFrom(r)
 	if ref != nil {
-		return "", nil, ref
+		return relayIdentity{}, nil, ref
 	}
-
-	var childID string
-	switch scheme {
-	case upgradeconn.SchemeTicket:
-		// First launch: redeem the one-shot ticket.
-		id, ok := p.reg.RedeemTicket(secret)
-		if !ok {
-			return "", nil, &upgradeconn.Refusal{
-				Status: http.StatusUnauthorized,
-				Reason: "ticket is unknown, already used, or revoked",
-			}
-		}
-		childID = id
-
-	case upgradeconn.SchemeBearer:
-		// Reconnect: the credential must match the child it claims.
-		childID = r.Header.Get(upgradeconn.HeaderChildID)
-		if childID == "" || !p.reg.CheckCredential(secret, childID) {
-			return "", nil, &upgradeconn.Refusal{
-				Status: http.StatusUnauthorized,
-				Reason: "credential does not match this child",
-			}
-		}
-
-	case upgradeconn.SchemeEnroll:
-		return "", nil, &upgradeconn.Refusal{
-			Status: http.StatusUnauthorized,
-			Reason: "daraja does not enroll; send a Ticket or Bearer credential",
-		}
-
-	default:
-		// AuthorizationFrom returns only the schemes above; a new one must
-		// be handled here rather than minting a credential for child "".
-		return "", nil, fmt.Errorf("unhandled authorization scheme %q", scheme)
+	if scheme != upgradeconn.SchemeTicket && scheme != upgradeconn.SchemeBearer {
+		return relayIdentity{}, nil, &upgradeconn.Refusal{Status: http.StatusUnauthorized, Reason: "daraja does not enroll; send a Ticket or Bearer credential"}
 	}
-
-	// Issue a fresh credential, invalidating whatever an older connection
-	// still holds. Failure to mint one is a daemon fault, not a peer fault:
-	// it becomes a 500. A Bearer peer can retry with the credential it still
-	// holds (nothing was replaced); a Ticket peer cannot, because its ticket
-	// is already redeemed and the retry is a terminal 401.
-	cred, err := p.reg.IssueCredential(childID)
+	identity, cred, err := p.reg.rotate(scheme, secret, r.Header.Get(upgradeconn.HeaderChildID))
 	if err != nil {
-		return "", nil, fmt.Errorf("issue credential for %s: %w", childID, err)
+		return relayIdentity{}, nil, err
 	}
-	return childID, http.Header{upgradeconn.HeaderCredential: {cred}}, nil
+	return identity, http.Header{upgradeconn.HeaderCredential: {cred}}, nil
 }
 
 // ClientFor returns a daraja Connect client for childID, or an error if the
@@ -212,6 +182,39 @@ func (p *Pool) Evict(childID string) {
 		holder.stop()
 	}
 	p.DropReplay(childID)
+}
+
+// abortLaunch revokes only this ticket and its reconnect credential. A
+// handshake that was authorized before this runs cannot publish after it.
+func (p *Pool) abortLaunch(childID, ticket string, digest [sha256.Size]byte) {
+	p.mu.Lock()
+	if p.reg.revokeLaunch(childID, ticket, digest) {
+		delete(p.replay, childID)
+	}
+	lc := p.conns[childID]
+	var holder *relayHolder
+	if lc != nil && lc.digest == digest {
+		delete(p.conns, childID)
+		holder = p.relayHolders[childID]
+		delete(p.relayHolders, childID)
+		delete(p.replay, childID)
+	} else {
+		lc = nil
+	}
+	p.mu.Unlock()
+	if lc != nil {
+		lc.shutdown()
+	}
+	if holder != nil {
+		holder.stop()
+	}
+}
+
+func (p *Pool) hasLaunch(childID string, digest [sha256.Size]byte) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	lc := p.conns[childID]
+	return lc != nil && lc.digest == digest
 }
 
 // OnConnect registers a callback invoked when a daraja connects, and returns
@@ -306,32 +309,22 @@ func (p *Pool) FireDisconnect(childID string) {
 // can only hold one. Displacing the old one is the right call rather than
 // refusing the new: a laptop waking up recovers immediately, and making it
 // wait out the previous connection's timeout would undo that.
-func (p *Pool) installLive(childID string, lc *liveConn) {
+func (p *Pool) installLive(identity relayIdentity, lc *liveConn, holder *relayHolder) bool {
+	childID := identity.childID
 	p.mu.Lock()
+	if !p.reg.CheckCredential(identity.credential, childID) {
+		p.mu.Unlock()
+		return false
+	}
 	displaced := p.conns[childID]
+	p.relayHolders[childID] = holder
 	p.conns[childID] = lc
 	p.mu.Unlock()
-
 	if displaced != nil && displaced != lc {
-		slog.Info("darajapool: daraja reconnected; tearing down the previous connection",
-			"childId", childID)
 		displaced.shutdown()
 	}
-
-	// Fires on EVERY successful install, first connect included — not just a
-	// displacing reconnect. DarajaLaunch waits on this to learn its brand-new
-	// daraja arrived, which is never a displacement; scoping the fire to
-	// "displaced != nil" left that wait permanently unsatisfied, so it always
-	// ran out its 30s and evicted the very connection it was waiting on.
-	p.onConnectMu.Lock()
-	fns := make([]func(string), 0, len(p.onConnect))
-	for _, fn := range p.onConnect {
-		fns = append(fns, fn)
-	}
-	p.onConnectMu.Unlock()
-	for _, fn := range fns {
-		fn(childID)
-	}
+	p.FireConnect(childID)
+	return true
 }
 
 // removeLive deletes childID's entry only if lc is still the connection mapped
@@ -352,8 +345,9 @@ func (p *Pool) removeLive(childID string, lc *liveConn) bool {
 
 // serve runs after authorize upgraded the request, with childID already
 // resolved and the fresh credential already riding the 101.
-func (p *Pool) serve(conn *upgradeconn.Conn, childID string) {
+func (p *Pool) serve(conn *upgradeconn.Conn, identity relayIdentity) {
 	defer conn.Close()
+	childID := identity.childID
 
 	// Wrap the upgraded connection into an HTTP/2 client so we can talk to daraja.
 	httpClient, err := clientForConn(conn)
@@ -363,6 +357,7 @@ func (p *Pool) serve(conn *upgradeconn.Conn, childID string) {
 	}
 
 	lc := &liveConn{
+		digest:  identity.digest,
 		childID: childID,
 		httpCli: httpClient,
 		daraja:  darajapbconnect.NewDarajaServiceClient(httpClient, "http://daraja"),
@@ -381,6 +376,7 @@ func (p *Pool) serve(conn *upgradeconn.Conn, childID string) {
 	holder := newRelayHolderWithCtx(childID, lc.daraja, relayCtx, relayCancel, func() {
 		lc.shutdown()
 	}, p)
+	holder.reconnectCredential = identity.credential
 
 	// Open the relay stream BEFORE publishing the connection as live.
 	// OnConnect (fired by installLive, below) is the signal callers —
@@ -401,26 +397,20 @@ func (p *Pool) serve(conn *upgradeconn.Conn, childID string) {
 		return
 	}
 
-	p.mu.Lock()
-	p.relayHolders[childID] = holder
-	p.mu.Unlock()
+	if !p.installLive(identity, lc, holder) {
+		holder.stop()
+		return
+	}
 
-	p.installLive(childID, lc)
-
-	// Block until the connection is done.
 	<-lc.done
-
 	gone := p.removeLive(childID, lc)
 	slog.Info("darajapool: daraja left", "childId", childID)
-
-	// Tear down the relay holder for this connection.
 	p.mu.Lock()
-	relayHolder := p.relayHolders[childID]
-	delete(p.relayHolders, childID)
-	p.mu.Unlock()
-	if relayHolder != nil {
-		relayHolder.stop()
+	if p.relayHolders[childID] == holder {
+		delete(p.relayHolders, childID)
 	}
+	p.mu.Unlock()
+	holder.stop()
 
 	// Only fire OnDisconnect if WE were the ones who removed it — i.e., this
 	// was truly the last (and only) connection for this child. Displacement

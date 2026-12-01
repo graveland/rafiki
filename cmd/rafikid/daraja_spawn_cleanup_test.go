@@ -6,8 +6,11 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,11 +18,17 @@ import (
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/adminpb"
 	"go.graveland.dev/rafiki/pkg/adminpb/adminpbconnect"
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/daraja"
+	"go.graveland.dev/rafiki/pkg/darajapb"
+	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
 	"go.graveland.dev/rafiki/pkg/darajapool"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executor"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/upgradeconn"
 	"go.graveland.dev/rafiki/pkg/users"
 )
 
@@ -92,4 +101,177 @@ func (a *cancelAfterDarajaLaunch) Launch(ctx context.Context, req *connect.Reque
 		a.pool.FireConnect(req.Msg.GetChildId())
 	}
 	return resp, err
+}
+
+func TestDarajaRelaunchCancellationReapsLaunchedProcess(t *testing.T) {
+	for _, mode := range []string{"resume", "respawn", "lost-ack"} {
+		t.Run(mode, func(t *testing.T) { testDarajaRelaunchCleanup(t, mode) })
+	}
+}
+
+func testDarajaRelaunchCleanup(t *testing.T, mode string) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	root := t.TempDir()
+	bin := filepath.Join(root, "test-daraja")
+	ck.NoError(os.WriteFile(bin, []byte("#!/bin/sh\nexec /bin/sleep 60\n"), 0700))
+	admin := executor.NewAdminServer(executor.AdminOptions{SelfBinary: bin, LaunchKinds: []string{"claude"}, SocketDir: root})
+	defer admin.Close()
+	execServer := executor.NewServer(executor.Options{Root: root, LaunchKinds: []string{"claude"}, NoLSP: true})
+	defer execServer.Close()
+	reg := darajapool.NewRegistry()
+	remote := darajapool.New(reg)
+	relayHTTP := httptest.NewServer(remote.UpgradeHandler())
+	defer relayHTTP.Close()
+	addr := strings.TrimPrefix(relayHTTP.URL, "http://")
+	ctrl.WireDaraja(remote, reg, addr)
+	reqCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	relay := &relaunchTestAdmin{AdminServer: admin, pool: remote, addr: addr, afterFirst: cancel, lostAck: mode == "lost-ack"}
+	defer relay.wg.Wait()
+	defer relay.conns.Range(func(k, _ any) bool { _ = k.(net.Conn).Close(); return true })
+	mux := http.NewServeMux()
+	mux.Handle(adminpbconnect.NewAdminServiceHandler(relay))
+	mux.Handle(executorpbconnect.NewExecutorServiceHandler(execServer))
+	pool := execpool.New(nil)
+	ctrl.execPool, ctrl.execPoolConn = pool, pool
+	live := make(chan struct{}, 1)
+	pool.SetOnConnect(func(string) { live <- struct{}{} })
+	const execID = "test-daraja-executor"
+	ticket, err := pool.Tickets().Mint(execpool.TicketGrant{ExecutorID: execID, Owner: "relaunch-test"})
+	ck.NoError(err)
+	host, guest := net.Pipe()
+	defer host.Close()
+	defer guest.Close()
+	go func() { _ = pool.ServeConn(t.Context(), host) }()
+	go func() {
+		_ = execpool.Connect(t.Context(), execpool.ConnectOptions{Conn: guest, Ticket: ticket, Handler: mux})
+	}()
+	select {
+	case <-live:
+	case <-time.After(5 * time.Second):
+		t.Fatal("executor did not connect")
+	}
+	const id = "c_retry_daraja"
+	ctrl.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Cwd: root, Status: protocol.StatusExited, SessionID: "old-session", Labels: map[string]string{"rafiki/executor": execID, "owner": "relaunch-test"}, ExecutorSet: []string{execID}})
+	queued, err := ctrl.inboxStore.Accept(t.Context(), inbox.Inbound{ChildID: id, Text: "preserved queued work"})
+	ck.NoError(err)
+	if mode == "respawn" {
+		_, err = ctrl.RespawnChild(reqCtx, id, "old-session")
+	} else {
+		_, err = ctrl.Resume(reqCtx, id, "")
+	}
+	if mode != "lost-ack" {
+		ck.Eq("spawn: context canceled", controllerError(t, err).Message)
+	} else {
+		ck.True(err != nil)
+	}
+	status, err := admin.Status(t.Context(), connect.NewRequest(&adminpb.StatusRequest{ChildId: id}))
+	ck.NoError(err)
+	ck.True(status.Msg.GetKnown(), "must have reached real Admin.Launch")
+	ck.False(status.Msg.GetRunning(), "canceled relaunch leaked the executor process")
+	_, err = remote.ClientFor(id)
+	ck.True(err != nil, "failed launch still has a live relay")
+	snap, ok := ctrl.st.Get(id)
+	ck.True(ok)
+	ck.Eq(protocol.StatusExited, snap.Status)
+
+	pending, err := ctrl.inboxStore.Pending(t.Context(), id)
+	ck.NoError(err)
+	ck.Eq(1, len(pending))
+	ck.Eq(queued.ID, pending[0].ID)
+
+	for range 2 {
+		res, err := ctrl.Resume(t.Context(), id, "")
+		ck.NoError(err, "retry must not be refused as already running")
+		ck.Eq(id, res.ChildID)
+		ctrl.wsLabelsMu.Lock()
+		_, stashed := ctrl.wsLabels[id]
+		ctrl.wsLabelsMu.Unlock()
+		ck.False(stashed, "successful relaunch leaked fresh-spawn workspace labels")
+		_, err = ctrl.Kill(t.Context(), id, time.Second, time.Second)
+		ck.NoError(err)
+	}
+}
+
+// Use a real executor and real reverse relay upgrade. The process itself is a
+// sleep, so the fixture serves the relay in-process and forwards Shutdown to
+// the real executor to stop the process on each successful retry.
+type relaunchTestAdmin struct {
+	*executor.AdminServer
+	pool       *darajapool.Pool
+	addr       string
+	afterFirst func()
+	lostAck    bool
+	once       sync.Once
+	conns      sync.Map
+	wg         sync.WaitGroup
+}
+
+func (a *relaunchTestAdmin) Launch(ctx context.Context, req *connect.Request[adminpb.LaunchRequest]) (*connect.Response[adminpb.LaunchResponse], error) {
+	resp, err := a.AdminServer.Launch(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	id := req.Msg.GetChildId()
+	ready := make(chan struct{}, 1)
+	unsub := a.pool.OnConnect(func(cid string) {
+		if cid == id {
+			select {
+			case ready <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer unsub()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", a.addr)
+	if err != nil {
+		return nil, err
+	}
+	hdr := http.Header{"Authorization": {"Ticket " + req.Msg.GetTicket()}}
+	hdr.Set(upgradeconn.HeaderChildID, id)
+	up, _, err := upgradeconn.Dial(conn, upgradeconn.Daraja, a.addr, hdr)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	p, h := darajapbconnect.NewDarajaServiceHandler(relaunchTestRelay{admin: a.AdminServer, id: id})
+	mux := http.NewServeMux()
+	mux.Handle(p, h)
+	a.conns.Store(conn, struct{}{})
+	a.wg.Go(func() { defer a.conns.Delete(conn); defer conn.Close(); _ = daraja.ServeInverted(up, mux) })
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(5 * time.Second):
+		return nil, connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded)
+	}
+	a.once.Do(func() {
+		a.afterFirst()
+		if a.lostAck {
+			resp = nil
+			err = connect.NewError(connect.CodeUnavailable, nil)
+		}
+	})
+	return resp, err
+}
+
+type relaunchTestRelay struct {
+	darajapbconnect.UnimplementedDarajaServiceHandler
+	admin *executor.AdminServer
+	id    string
+}
+
+func (r relaunchTestRelay) Relay(ctx context.Context, stream *connect.BidiStream[darajapb.RelayRequest, darajapb.RelayResponse]) error {
+	if err := stream.Send(&darajapb.RelayResponse{}); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (r relaunchTestRelay) Shutdown(ctx context.Context, _ *connect.Request[darajapb.ShutdownRequest]) (*connect.Response[darajapb.ShutdownResponse], error) {
+	_, err := r.admin.Reap(ctx, connect.NewRequest(&adminpb.ReapRequest{ChildId: r.id}))
+	return connect.NewResponse(&darajapb.ShutdownResponse{}), err
 }

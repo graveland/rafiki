@@ -478,10 +478,15 @@ func (r *claudeDeliveryRegistry) retireOutstanding(childID string) []undelivered
 // The exit path uses endLaunch, which is instance-scoped for exactly the reason
 // this one may not be.
 func (r *claudeDeliveryRegistry) abandonLaunch(childID string) {
+	r.abandonGeneration(childID, 0)
+}
+
+// A relaunch only retires the acknowledgement generation it installed.
+func (r *claudeDeliveryRegistry) abandonGeneration(childID string, generation uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	gen, ok := r.gens[childID]
-	if !ok {
+	if !ok || (generation != 0 && generation != gen) {
 		return
 	}
 	delete(r.gens, childID)

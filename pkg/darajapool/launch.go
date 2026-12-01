@@ -4,9 +4,11 @@ package darajapool
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -57,11 +59,14 @@ type LaunchParams struct {
 	// Timeout overrides defaultLaunchTimeout. Zero means the default; tests
 	// set this short to avoid a real 30s wait on the failure path.
 	Timeout time.Duration
+	// ManagedRelaunch opts into exact-generation cleanup before a wrapper owns the host.
+	ManagedRelaunch bool
 }
 
 type LaunchResult struct {
-	Pid  int32
-	Pgid int32
+	Pid   int32
+	Pgid  int32
+	Abort func() // non-nil for a successful managed relaunch not yet wrapped
 }
 
 // Launch mints a one-shot ticket, asks the chosen executor's AdminService to
@@ -96,11 +101,25 @@ func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
 		return LaunchResult{}, fmt.Errorf("mint ticket: %w", err)
 	}
 
+	defer p.Registry.RevokeTicket(ticket)
+	digest := sha256.Sum256([]byte(ticket))
 	adminCLI, err := p.ExecPool.AdminClientFor(p.ExecutorID)
 	if err != nil {
 		return LaunchResult{}, fmt.Errorf("no admin client for executor %s: %w", p.ExecutorID, err)
 	}
 
+	var abort func()
+	if p.ManagedRelaunch {
+		abort = sync.OnceFunc(func() {
+			p.Pool.abortLaunch(p.ChildID, ticket, digest)
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+			defer cancel()
+			res, err := adminCLI.ReapLaunch(cleanup, connect.NewRequest(&adminpb.ReapLaunchRequest{ChildId: p.ChildID, LaunchDigest: digest[:]}))
+			if err != nil || !res.Msg.GetReaped() {
+				slog.Warn("daraja relaunch: executor did not confirm reap", "childId", p.ChildID, "executor", p.ExecutorID, "code", connect.CodeOf(err))
+			}
+		})
+	}
 	// Register BEFORE issuing AdminService.Launch, not after: the reverse
 	// dial races the RPC response's own return to this goroutine (the
 	// executor starts the daraja process and answers the RPC independently
@@ -116,12 +135,13 @@ func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
 	// ChildID, and every claude spawn creates one, so leaving it registered
 	// after Launch returns would grow Pool.onConnect by one per spawn forever
 	// and cost every SUBSEQUENT daraja connect one dead call per prior spawn.
-	connected := make(chan struct{})
-	var fired bool
+	connected := make(chan struct{}, 1)
 	unsubscribe := p.Pool.OnConnect(func(cid string) {
-		if cid == p.ChildID && !fired {
-			fired = true
-			close(connected)
+		if cid == p.ChildID && (!p.ManagedRelaunch || p.Pool.hasLaunch(cid, digest)) {
+			select {
+			case connected <- struct{}{}:
+			default:
+			}
 		}
 	})
 	defer unsubscribe()
@@ -151,6 +171,12 @@ func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
 		launchResp, err = adminCLI.Launch(ctx, connect.NewRequest(launchReq))
 	}
 	if err != nil {
+		if abort != nil {
+			switch connect.CodeOf(err) {
+			case connect.CodeCanceled, connect.CodeDeadlineExceeded, connect.CodeUnavailable, connect.CodeUnknown, connect.CodeInternal:
+				abort()
+			}
+		}
 		return LaunchResult{}, fmt.Errorf("AdminService.Launch on executor %s: %w", p.ExecutorID, err)
 	}
 
@@ -185,15 +211,26 @@ func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
 	for {
 		select {
 		case <-connected:
+			if p.ManagedRelaunch && !p.Pool.hasLaunch(p.ChildID, digest) {
+				continue
+			}
 			return LaunchResult{
-				Pid:  int32(launchResp.Msg.GetPid()),
-				Pgid: int32(launchResp.Msg.GetPgid()),
+				Pid:   int32(launchResp.Msg.GetPid()),
+				Pgid:  int32(launchResp.Msg.GetPgid()),
+				Abort: abort,
 			}, nil
 		case <-timeoutC:
-			p.Pool.Evict(p.ChildID)
+			if abort != nil {
+				abort()
+			} else {
+				p.Pool.Evict(p.ChildID)
+			}
 			return LaunchResult{}, fmt.Errorf("daraja for child %s did not connect within %s%s",
 				p.ChildID, timeout, describeStatus(lastStatus))
 		case <-ctx.Done():
+			if abort != nil {
+				abort()
+			}
 			return LaunchResult{}, ctx.Err()
 		case <-ticker.C:
 			sctx, cancel := context.WithTimeout(ctx, statusCallTimeout)
@@ -212,7 +249,11 @@ func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
 			}
 			lastStatus = status.Msg
 			if st := status.Msg; st.GetKnown() && !st.GetRunning() {
-				p.Pool.Evict(p.ChildID)
+				if abort != nil {
+					abort()
+				} else {
+					p.Pool.Evict(p.ChildID)
+				}
 				return LaunchResult{}, fmt.Errorf("daraja for child %s exited (code %d) before connecting: %s",
 					p.ChildID, st.GetExitCode(), st.GetStderrTail())
 			}

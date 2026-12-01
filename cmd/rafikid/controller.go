@@ -3718,6 +3718,14 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	if err != nil {
 		return protocol.SpawnResponseData{}, agentRunnerError(err)
 	}
+	daraja, _ := runner.(*darajaClaudeRunner)
+	if daraja != nil {
+		defer func() {
+			if daraja.abortUnwrapped != nil {
+				daraja.abortUnwrapped()
+			}
+		}()
+	}
 	if req.Kind == protocol.KindClaude {
 		if bin, err = resolveClaudeBinaryIfNeeded(req, runner); err != nil {
 			return protocol.SpawnResponseData{}, &connectapi.ControllerError{
@@ -3747,10 +3755,17 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 
 	ch, err := child.Spawn(ctx, spec)
 	if err != nil {
+		if claudeGen != 0 {
+			c.claudeDeliveries.abandonGeneration(childID, claudeGen)
+		}
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
 			Code:    protocol.ErrSpawnFailed,
 			Message: err.Error(),
 		}
+	}
+	if daraja != nil {
+		daraja.bindWrapped()
+		daraja.bindWrapped, daraja.abortUnwrapped = nil, nil
 	}
 	// The instance now exists, so its launch generation has an owner: the exit
 	// path retires THIS generation, never whatever is current when it runs.
@@ -3880,6 +3895,14 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	if err != nil {
 		return protocol.SpawnResponseData{}, agentRunnerError(err)
 	}
+	daraja, _ := runner.(*darajaClaudeRunner)
+	if daraja != nil {
+		defer func() {
+			if daraja.abortUnwrapped != nil {
+				daraja.abortUnwrapped()
+			}
+		}()
+	}
 	if req.Kind == protocol.KindClaude {
 		if bin, err = resolveClaudeBinaryIfNeeded(req, runner); err != nil {
 			return protocol.SpawnResponseData{}, &connectapi.ControllerError{
@@ -3908,10 +3931,17 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 
 	ch, err := child.Spawn(ctx, spec)
 	if err != nil {
+		if claudeGen != 0 {
+			c.claudeDeliveries.abandonGeneration(childID, claudeGen)
+		}
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
 			Code:    protocol.ErrSpawnFailed,
 			Message: err.Error(),
 		}
+	}
+	if daraja != nil {
+		daraja.bindWrapped()
+		daraja.bindWrapped, daraja.abortUnwrapped = nil, nil
 	}
 	// The instance now exists, so its launch generation has an owner: the exit
 	// path retires THIS generation, never whatever is current when it runs.
