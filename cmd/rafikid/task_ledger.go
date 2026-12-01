@@ -3,11 +3,24 @@
 package main
 
 import (
+	"strings"
+
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/tasks"
 )
+
+// ownTaskLedger excludes native threads: their parent:thread IDs are not ltree
+// labels, and a thread has no independent ledger.
+func (c *Controller) ownTaskLedger(snap childstore.Snapshot) (tasks.Ledger, bool) {
+	if snap.Native || strings.Contains(snap.ChildID, ":") {
+		return tasks.Ledger{}, false
+	}
+	owner, _ := c.OwnerUserIDForChild(snap.ChildID)
+	return tasks.ChildLedger(owner, snap.ChildID), true
+}
 
 // tasksFor returns the task ledger whose mutations publish a TasksChanged
 // event on childID's bus. Nil when the daemon has no ledger at all.

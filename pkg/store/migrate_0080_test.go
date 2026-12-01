@@ -48,6 +48,13 @@ func TestMigrate0080BackfillsScopeAndHandles(t *testing.T) {
 			seedChild(tc.childID, conv, "", "")
 		case "external":
 			seedChild(tc.childID, "", "", childOwner)
+		case "thread":
+			_, err := pool.Exec(ctx, `INSERT INTO conversations.child
+ (child_id,kind,name,status,spawned_at,session_id,conversation_id,owner_user_id,labels)
+ VALUES ($1,'claude','task:another-thread','idle',now(),$2::text,$2::text::uuid,$3,
+ jsonb_build_object('rafiki/native-subagent','1','rafiki/parent',$4::text,'rafiki/root',$4::text))`,
+				tc.ref, conv, childOwner, tc.childID)
+			a.NoError(err)
 		case "unmapped":
 			scope = "unmapped." + conv
 		}

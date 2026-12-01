@@ -220,7 +220,7 @@ func TestNotifyingAssignReportsTheRow(t *testing.T) {
 	c.Eq("c_worker", asg.Tasks[0].Assignee)
 }
 
-func TestNotifyingOrphanedGroupsByConversation(t *testing.T) {
+func TestNotifyingOrphanedGroupsByLedger(t *testing.T) {
 	c := assert.NewCollecting(t)
 	ctx := context.Background()
 	s, rec := notifyingMemory()

@@ -6499,11 +6499,14 @@ func (c *Controller) TaskList(ctx context.Context, req protocol.TaskListRequest)
 	}
 	f := tasks.ListFilter{Assignee: req.ChildID, Status: tasks.Status(req.Status), IncludeDropped: req.All, Limit: req.Limit}
 	if req.OwnerChildID != "" {
-		if _, ok := c.st.Get(req.OwnerChildID); !ok {
+		snap, ok := c.st.Get(req.OwnerChildID)
+		if !ok {
 			return nil, nil
 		}
-		owner, _ := c.OwnerUserIDForChild(req.OwnerChildID)
-		l := tasks.ChildLedger(owner, req.OwnerChildID)
+		l, ok := c.ownTaskLedger(snap)
+		if !ok {
+			return nil, nil
+		}
 		f.Ledger = &l
 	} else if req.ConversationID != "" {
 		resolver, ok := c.tasks.(interface {

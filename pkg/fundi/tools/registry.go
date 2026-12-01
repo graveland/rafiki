@@ -311,9 +311,9 @@ type ToolOpts struct {
 	// Tasks backs task_* tools. The tools stay declared when no ledger can be
 	// bound, so invoking one can explain why it cannot run.
 	Tasks tasks.Store
-	// OwnerUserID and ChildID identify the caller's own task ledger.
+	// OwnerUserID is the owner of the caller's own task ledger.
 	OwnerUserID string
-
+	// ChildID is the caller's daemon child id, if it has one.
 	ChildID string
 
 	// Executor, when non-nil, runs the filesystem and shell tools in a

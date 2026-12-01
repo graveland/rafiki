@@ -3,8 +3,6 @@
 package main
 
 import (
-	"context"
-
 	"testing"
 	"time"
 
@@ -51,20 +49,22 @@ func TestListTasksConversationIDResolvesToChildLedger(t *testing.T) {
  VALUES ('test','client',$1) RETURNING id::text`, childID+":thread").Scan(&conversation))
 	a.NoError(pool.QueryRow(ctx, `INSERT INTO conversations.conversation(origin_entrypoint,driven_by)
  VALUES ('test','client') RETURNING id::text`).Scan(&other))
-	t.Cleanup(func() {
-		_, err := pool.Exec(context.Background(), `DELETE FROM conversations.tasks WHERE scope=$1::text::ltree`, "child."+childID)
-		a.NoError(err)
-		_, err = pool.Exec(context.Background(), `DELETE FROM conversations.child WHERE child_id=$1`, childID)
-		a.NoError(err)
-		_, err = pool.Exec(context.Background(), `DELETE FROM conversations.conversation WHERE id IN ($1,$2)`, conversation, other)
-		a.NoError(err)
-	})
+	// scratchPool drops this entire database; its native child has both exact links.
 	_, err := pool.Exec(ctx, `INSERT INTO conversations.child(child_id,kind,name,status,spawned_at) VALUES ($1,'claude',$1,'idle',now())`, childID)
+	a.NoError(err)
+	nativeID := childID + ":thread"
+	labels := map[string]string{labelNativeSubagent: "1", childstore.LabelParent: childID, childstore.LabelRoot: childID}
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.child
+ (child_id,kind,name,status,spawned_at,session_id,conversation_id,labels)
+ VALUES ($1,'claude','task:thread','idle',now(),$2::text,$2::text::uuid,$3::jsonb)`, nativeID, conversation, labels)
 	a.NoError(err)
 	store := tasksdb.NewPostgresStore(pool)
 	_, err = store.Add(ctx, tasks.ChildLedger("", childID), "", []tasks.NewTask{{Content: "other provenance", CreatedByConversation: other}, {Content: "no provenance"}})
 	a.NoError(err)
-	c := &Controller{st: childstore.New(), tasks: store}
+	st := childstore.New()
+	st.Insert(&childstore.Session{ChildID: childID, Kind: protocol.KindClaude, StartedAt: time.Now()})
+	st.Insert(&childstore.Session{ChildID: nativeID, Kind: protocol.KindClaude, Native: true, StartedAt: time.Now(), SessionID: conversation, Labels: labels})
+	c := &Controller{st: st, tasks: store}
 	srv := &connectapi.Server{}
 	srv.SetTaskLister(c)
 	res, err := srv.ListTasks(ctx, connect.NewRequest(&rafikiv1.ListTasksRequest{ConversationId: conversation}))
@@ -76,4 +76,7 @@ func TestListTasksConversationIDResolvesToChildLedger(t *testing.T) {
 	res, err = srv.ListTasks(ctx, connect.NewRequest(&rafikiv1.ListTasksRequest{ConversationId: other}))
 	a.NoError(err)
 	a.Len(res.Msg.GetTasks(), 0)
+	res, err = srv.ListTasks(ctx, connect.NewRequest(&rafikiv1.ListTasksRequest{OwnerChildId: nativeID}))
+	a.NoError(err)
+	a.Len(res.Msg.GetTasks(), 0, "a native child has no separate ledger")
 }

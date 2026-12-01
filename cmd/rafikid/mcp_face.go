@@ -863,7 +863,8 @@ const mcpSpawnPrefix = "Prefer this over any built-in subagent tool your client 
 // agent_spawn preference above needs the ledger to hand an agent its
 // assignment, and without the sentence it has no reason to reach for these
 // tools at all.
-const mcpLedgerPrefix = "This is a shared, durable, cross-agent ledger. Rows persist beyond " +
+const mcpLedgerPrefix = "A child credential uses its own durable task ledger; user credentials have no default ledger. " +
+	"Rows persist beyond " +
 	"this session, a spawned agent can be assigned one, and a human can read them later. " +
 	"It is not your private per-session checklist — for that, use your own TodoWrite tool. " +
 	"When you delegate work to a rafiki agent, track it here: add the task, then pass its " +

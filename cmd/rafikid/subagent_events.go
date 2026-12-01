@@ -153,10 +153,12 @@ func (c *Controller) checkTaskResidue(childID string) {
 		return
 	}
 
+	ledger, ok := c.ownTaskLedger(snap)
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	owner, _ := c.OwnerUserIDForChild(snap.ChildID)
-	ledger := tasks.ChildLedger(owner, snap.ChildID)
 	rows, err := c.tasks.List(ctx, tasks.ListFilter{Ledger: &ledger})
 	if err != nil {
 		// Best-effort: a database hiccup must not turn a settle into a stall.

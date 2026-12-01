@@ -75,10 +75,8 @@ func insertStampConversation(t *testing.T, pool *pgxpool.Pool, extRef string) st
 	return id
 }
 
-// insertStampLedgerConversation writes the message-less task-ledger row
-// ensureLedgerConversation creates for a non-fundi child: node_count 0 and no
-// fork_from, so ListConversations excludes it and the stamp must not parent
-// anything to it.
+// insertStampLedgerConversation seeds a message-less conversation with no
+// fork_from. ListConversations excludes it, so it cannot parent other rows.
 func insertStampLedgerConversation(t *testing.T, pool *pgxpool.Pool, extRef string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -250,8 +248,7 @@ func TestStampConversationParentRetriesUntilTheParentsConversationExists(t *test
 	c.Eq(parentConv, got, "the retry must stamp once the parent's conversation exists")
 }
 
-// A script coordinator's only conversation is the message-less task-ledger row
-// ensureLedgerConversation creates, which ListConversations excludes. The stamp
+// ListConversations excludes a coordinator's message-less conversation. The stamp
 // must leave its worker top level rather than parent it to a row no listing can
 // show, and must not memoize that: the parent's conversation becomes browsable
 // as soon as it stores a message, and a later write stamps then.

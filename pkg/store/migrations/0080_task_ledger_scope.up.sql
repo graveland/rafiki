@@ -5,15 +5,17 @@ ALTER TABLE conversations.tasks
     ADD COLUMN name text;
 
 -- Match literal thread prefixes; underscores in child IDs are not wildcards.
--- Any exact match wins even if that child's thread prefix also matches.
+-- Native thread rows (parent:thread) cannot own a ledger. Exclude them
+-- before ranking exact matches so their branch resolves to the parent.
 WITH m AS (
     SELECT DISTINCT ON (t.id) t.id, ch.child_id,
            coalesce(ch.owner_user_id, c.owner_user_id) AS owner
       FROM conversations.tasks t
       JOIN conversations.conversation c ON c.id = t.conversation_id
       JOIN conversations.child ch
-        ON ch.conversation_id = c.id OR ch.session_id = c.id::text
-        OR c.external_ref = ch.child_id OR starts_with(c.external_ref, ch.child_id || ':')
+        ON strpos(ch.child_id, ':') = 0
+        AND (ch.conversation_id = c.id OR ch.session_id = c.id::text
+        OR c.external_ref = ch.child_id OR starts_with(c.external_ref, ch.child_id || ':'))
      ORDER BY t.id,
               (ch.conversation_id = c.id OR ch.session_id = c.id::text OR c.external_ref = ch.child_id) DESC NULLS LAST,
               ch.child_id

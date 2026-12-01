@@ -152,7 +152,8 @@ type Change struct {
 	Status Status
 }
 
-// ListFilter selects rows. A nil Ledger lists all ledgers, optionally under ScopeUnder.
+// ListFilter selects rows. A nil Ledger is an operator-wide view, including
+// when ScopeUnder is set: the subtree filter does not restrict the owner.
 type ListFilter struct {
 	Ledger         *Ledger
 	ScopeUnder     string
@@ -187,6 +188,8 @@ type Store interface {
 	// an empty assignee changes nothing and returns nil.
 	OrphanAssigned(ctx context.Context, assignee string) ([]Task, error)
 	SetName(ctx context.Context, l Ledger, ref, name string) (Task, error)
+	// SetBlockedBy may distinguish foreign-ledger UUIDs internally. Caller-facing
+	// adapters must hide foreign-owner row existence.
 	SetBlockedBy(ctx context.Context, l Ledger, ref string, blockerRefs []string) (Task, error)
 	Frontier(ctx context.Context, l Ledger, metadata map[string]string, limit int) ([]Task, error)
 	Claim(ctx context.Context, l Ledger, ref, assignee string) (Task, error)

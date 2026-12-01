@@ -22,7 +22,8 @@ type PostgresStore struct{ pool *pgxpool.Pool }
 
 var _ tasks.Store = (*PostgresStore)(nil)
 
-// LedgerForConversation resolves the same child joins and precedence as migration 0080.
+// LedgerForConversation mirrors the migration: native thread IDs are not ledger
+// owners, so their conversations resolve via the spawning child.
 func (ps *PostgresStore) LedgerForConversation(ctx context.Context, convID string) (tasks.Ledger, bool, error) {
 	if _, err := uuid.Parse(convID); err != nil {
 		return tasks.Ledger{}, false, nil
@@ -30,8 +31,9 @@ func (ps *PostgresStore) LedgerForConversation(ctx context.Context, convID strin
 	var childID, owner string
 	err := ps.pool.QueryRow(ctx, `SELECT ch.child_id, coalesce(ch.owner_user_id::text,c.owner_user_id::text,'')
  FROM conversations.conversation c JOIN conversations.child ch
- ON ch.conversation_id=c.id OR ch.session_id=c.id::text OR c.external_ref=ch.child_id
- OR starts_with(c.external_ref,ch.child_id||':') WHERE c.id=$1
+ ON strpos(ch.child_id, ':') = 0
+ AND (ch.conversation_id=c.id OR ch.session_id=c.id::text OR c.external_ref=ch.child_id
+ OR starts_with(c.external_ref,ch.child_id||':')) WHERE c.id=$1
  ORDER BY (ch.conversation_id=c.id OR ch.session_id=c.id::text OR c.external_ref=ch.child_id) DESC NULLS LAST,ch.child_id LIMIT 1`, convID).Scan(&childID, &owner)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return tasks.Ledger{}, false, nil

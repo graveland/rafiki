@@ -132,8 +132,10 @@ func (c *Controller) blockTasksFor(ctx context.Context, snap childstore.Snapshot
 	if c.tasks == nil {
 		return
 	}
-	owner, _ := c.OwnerUserIDForChild(snap.ChildID)
-	ledger := tasks.ChildLedger(owner, snap.ChildID)
+	ledger, ok := c.ownTaskLedger(snap)
+	if !ok {
+		return
+	}
 	rows, err := c.tasks.List(ctx, tasks.ListFilter{Ledger: &ledger})
 	if err != nil {
 		slog.Warn("budget sweep: task list failed", "childId", snap.ChildID, "error", err)

@@ -453,6 +453,9 @@ uv run --frozen pytest` (pytest is a dev dependency in `pyproject.toml`, so
 On the generated Control `ListTasks` RPC, select a child's ledger with
 `owner_child_id`. The `conversation_id` selector instead resolves a conversation
 to its child and returns that child's ledger, not just tasks created in that
-conversation. The two selectors are mutually exclusive. A task row's
+conversation. A native Claude thread has no ledger of its own; its
+conversation resolves to the spawning child subject to authorization, and
+selecting the thread by `owner_child_id` returns no tasks. The two selectors
+are mutually exclusive. A task row's
 `conversation_id` is optional creation provenance. An operator may omit both
 selectors to list across ledgers.
