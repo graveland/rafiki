@@ -23,7 +23,7 @@ import (
 // surface (on the daraja path, the executor-side env build injects the MCP
 // config iff ProxyUrl is set, which is exactly this condition). It decides
 // whether the coordination prompt joins AppendSystemPrompt — see
-// claudeargv.WithCoordinationPrompt — so both paths must be told the same
+// claudeargv.LaunchAppendix — so both paths must be told the same
 // answer or the two launch paths diverge on the merged text.
 //
 // PermissionMode is stated here rather than left to claudeargv's default so
@@ -48,11 +48,10 @@ func ClaudeParamsForRequest(req protocol.SpawnRequest, mcpAgentControl bool) *da
 		PermissionMode: claudeargv.PermissionModeBypass,
 		// daraja rebuilds argv on every Restart, so both are re-read each
 		// time — dropping either here would silently strip the flag from
-		// every child spawned through an executor pool. The coordination
-		// prompt merges into the caller's text here, at mapping time; the
-		// snapshot keeps the caller's original, so a respawn that re-runs
-		// this mapping does not double-append.
-		AppendSystemPrompt: claudeargv.WithCoordinationPrompt(mcpAgentControl, req.WorkspaceTools, req.AppendSystemPrompt),
+		// every child spawned through an executor pool. Merge the launch-only
+		// coordination prompt and memory artifact with the caller's original
+		// appendix at mapping time, not in the stored snapshot.
+		AppendSystemPrompt: claudeargv.LaunchAppendix(req, mcpAgentControl),
 		ExtraArgs:          req.ExtraArgs,
 		RecordRequests:     req.RecordRequests,
 		// The disallow list is argv, so it must be re-read by every Restart like

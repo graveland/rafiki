@@ -159,10 +159,8 @@ const RafikiWorkspacePrompt = "Your built-in file and shell tools are replaced b
 
 // WithCoordinationPrompt prepends CoordinationPrompt to s when the child
 // carries the MCP agent-control surface (mcpAgentControl), else returns s
-// unchanged. Both argv producers — ParamsFromSpawnRequest here and
-// daraja.ClaudeParamsForRequest — call this with the same gate so the two
-// launch paths stay byte-identical (test/integration's
-// TestClaudeArgvIdenticalAcrossPaths drives exactly that).
+// unchanged. The daemon's argv producers use LaunchAppendix to share this
+// merge and the stored memory artifact across local and daraja paths.
 //
 // workspaceTools == protocol.WorkspaceToolsRafiki appends RafikiWorkspacePrompt
 // after CoordinationPrompt, and only under the same gate: the paragraph names

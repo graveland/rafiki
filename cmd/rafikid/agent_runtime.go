@@ -16,7 +16,6 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
-	"go.graveland.dev/rafiki/pkg/claudeargv"
 	"go.graveland.dev/rafiki/pkg/daraja"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapool"
@@ -291,7 +290,6 @@ func (c *Controller) darajaClaudeParams(req protocol.SpawnRequest, childID strin
 	// TestClaudeArgvIdenticalAcrossPaths drives.
 	mcpAgentControl := c.claudeMCPEnabled(req.Kind)
 	p := daraja.ClaudeParamsForRequest(req, mcpAgentControl)
-	p.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcpAgentControl)
 
 	if !mcpAgentControl {
 		// No proxy configured (or claude not in RAFIKI_PROXY_KINDS): daraja
