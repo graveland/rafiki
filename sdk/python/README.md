@@ -466,9 +466,12 @@ not hold is an error (`not_found`), never an empty page.
 ## Tests
 
 `make check` runs the Python SDK unit suite through `TestPythonSDKUnitTests`
-(`test/integration`). The test runs `pytest` on `sdk/python/tests` in an isolated
-environment, without a running daemon or database. Other `TestPythonSDK*` tests
-also cover the transport and drive a scratch daemon.
+(`test/integration`). Its `make test` step runs `make test-sdk-python` with
+Go result caching disabled for that focused invocation, then runs the normal
+cacheable Go suite. Go cannot track changes to venv files outside the checkout.
+The focused test runs `pytest` on `sdk/python/tests` in isolation, without a
+running daemon or database. Other `TestPythonSDK*` tests cover the transport
+and drive a scratch daemon.
 
 The Go harness uses `uv` and an installed Python to sync runtime and test
 requirements from `uv.lock` into a user-cache venv. The cache key includes the
