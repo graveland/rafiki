@@ -180,6 +180,26 @@ func TestTreeBrowserWriterTranscript(t *testing.T) {
 	}
 }
 
+func TestTreeBrowserWriterDoesNotStrandDetailRefresh(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, s, row := treeEditFixture(t, false)
+	c.tree.opened.UpdatedByConversationId = "writer-conversation"
+	fresh := proto.CloneOf(row)
+	fresh.Body = "refreshed while reading history"
+	s.fresh = fresh
+	refresh := c.refreshTreeDetail()
+	ck.NotNil(refresh)
+	held := refresh()
+	history := treeKey(c, 'w')
+	ck.NotNil(history)
+	c.Update(history())
+	ck.StrContains(c.View().Content, "writer transcript witness")
+	treeKey(c, tea.KeyEscape)
+	c.Update(held)
+	ck.NotNil(c.refreshTreeDetail(), "a later live refresh must be able to start")
+	ck.Eq(fresh.Body, c.tree.opened.GetBody(), "held detail reply was accepted")
+}
+
 func (s *treeTestControl) AddTasks(_ context.Context, req *connect.Request[pb.AddTasksRequest]) (*connect.Response[pb.AddTasksResponse], error) {
 	s.addTasks = append(s.addTasks, req.Msg)
 	return connect.NewResponse(&pb.AddTasksResponse{}), nil
@@ -236,6 +256,22 @@ func TestTreeBrowserEditTaskContent(t *testing.T) {
 	ck.Eq("project", s.editTasks[0].GetLedger())
 	ck.Eq("1.2", s.editTasks[0].GetRef())
 	ck.Eq("after\nnext", s.editTasks[0].GetContent())
+}
+
+func TestTreeBrowserTaskEditorRefusesLossySeed(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := &treeTestControl{}
+	c := openTreeTestCockpit(t, s)
+	task := &pb.TaskRow{Scope: "project", Handle: "1.2", Content: "keep\tthis tab"}
+	c.tree.rows = append(c.tree.rows, treeLine{treeSelection: treeSelection{path: task.Scope, taskRef: task.Handle}, task: task})
+	treeKey(c, 'e')
+	_, save := c.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	if save != nil {
+		c.Update(save())
+	}
+	ck.Len(s.editTasks, 0, "immediate save must not rewrite the original task")
+	ck.Nil(c.treePrompt, "lossy editor never opens")
+	ck.StrContains(c.notice, "cannot preserve")
 }
 
 // This server registers only the legacy write URL and treats the new fields

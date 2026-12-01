@@ -60,8 +60,10 @@ func (c *Cockpit) readTreeWriter() tea.Cmd {
 		c.setNotice("no writer attribution for this memory")
 		return nil
 	}
-	b.detailSeq++
-	result := treeWriterResult{browser: b, seq: b.detailSeq, key: "writer:" + id, child: req.GetChildId()}
+	// History has its own request sequence so an in-flight detail refresh
+	// can still complete while the transcript is open.
+	b.writerSeq++
+	result := treeWriterResult{browser: b, seq: b.writerSeq, key: "writer:" + id, child: req.GetChildId()}
 	client, parent := c.client, b.live.ctx
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(parent, treeReadTimeout)
@@ -77,7 +79,7 @@ func (c *Cockpit) readTreeWriter() tea.Cmd {
 
 func (c *Cockpit) applyTreeWriter(result treeWriterResult) {
 	b := c.tree
-	if b == nil || b != result.browser || b.detailSeq != result.seq || c.treePrompt != nil || c.treeAsk != nil || c.treeDraft.busy || c.treeDraft.fresh != nil || c.treeDraft.discardAsk {
+	if b == nil || b != result.browser || b.writerSeq != result.seq || c.treePrompt != nil || c.treeAsk != nil || c.treeDraft.busy || c.treeDraft.fresh != nil || c.treeDraft.discardAsk {
 		return
 	}
 	if result.err != nil {

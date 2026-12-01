@@ -210,7 +210,12 @@ func (c *Cockpit) handleTreeTaskKey(k string, line treeLine) (tea.Cmd, bool) {
 		input := textarea.New()
 		input.Prompt = ""
 		input.ShowLineNumbers = false
-		input.SetValue(task.GetContent())
+		original := task.GetContent()
+		input.SetValue(original)
+		if input.Value() != original {
+			c.setNotice("task editor cannot preserve the existing content; task unchanged")
+			return nil, true
+		}
 		input.SetHeight(4)
 		c.treePrompt = &treePrompt{kind: "task content", target: line, content: &input}
 		return input.Focus(), true

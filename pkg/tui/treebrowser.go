@@ -148,6 +148,7 @@ type treeBrowser struct {
 	mode                    treeFilter
 	query, meta             string
 	writerTranscript        string
+	writerSeq               uint64
 	marked                  map[string]treeSelection
 	armed                   string
 	armedUntil              time.Time
@@ -375,6 +376,7 @@ func (b *treeBrowser) current() treeLine {
 
 func (b *treeBrowser) clearDetail() {
 	b.detailSeq++
+	b.writerSeq++
 	b.opened = nil
 	b.taskMemories, b.taskMemoriesNext = nil, false
 	b.reading, b.detailDirty = false, false

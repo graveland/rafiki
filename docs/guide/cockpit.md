@@ -252,7 +252,7 @@ outline of memories under `<scope>.tasks.<handle>`.
 
 | Task key | Action |
 |---|---|
-| `e` | Edit the selected task's content; Enter inserts a newline, `Ctrl+S` saves, Esc cancels |
+| `e` | Edit the selected task's content; Enter inserts a newline, `Ctrl+S` saves, Esc cancels. If the editor cannot preserve the original text, it leaves the task unchanged. |
 | `s` | Cycle pending, in progress, blocked, completed and failed |
 | `N`, `b` | Set the task name or replace its space-separated blocker refs |
 | `c` | Ask to release the claim, naming the displayed assignee |
