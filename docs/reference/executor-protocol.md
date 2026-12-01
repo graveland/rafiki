@@ -300,9 +300,14 @@ Two consequences worth knowing:
 - **Codec:** Binary protobuf by default; JSON also supported (Connect's
   auto-negotiation).
 - **Streams:** one inverted HTTP/2 connection carries up to
-  `maxExecutorStreams` (250) concurrent streams. The daemon's client sets
-  `StrictMaxConcurrentStreams`, so a call past the limit WAITS for a free
-  stream rather than failing (`pkg/execpool/transport.go`);
+  `maxExecutorStreams` (250) concurrent streams. The daemon queues excess
+  requests per connection **before** they can reserve HTTP/2 streams; callers
+  can cancel while queued. A streaming response keeps its admission slot
+  through headers until body close, a terminal read, or request cancellation.
+  `StrictMaxConcurrentStreams` still enforces the peer's advertised limit
+  without dialing another connection (`pkg/execpool/transport.go` and
+  `stream_admission.go`). All RPCs, including `WatchJobs` and health checks,
+  share this bound; no traffic uses a second connection.
   `pkg/execpool/inflight.go` logs one warning per upward crossing of
   `inFlightWarnAt` (200) — below the limit, so pressure is visible before
   callers start queueing.

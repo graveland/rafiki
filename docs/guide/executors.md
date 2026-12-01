@@ -29,6 +29,10 @@ this (`DarajaLaunch`, `DarajaSend`, `DarajaWatch`).
 
 ## Executor
 
+RPCs to a busy executor wait on its existing connection instead of opening
+another. Each connection admits up to 250 calls; long-lived streams occupy
+capacity too. A queued call can still be canceled or hit its own deadline.
+
 **`rafiki create` defaults to a workspace that can serve the kind you asked
 for.** For `fundi` that's your own machine: the client starts an in-process
 executor and points the spawn at it, so `read`/`write`/`bash` run where your

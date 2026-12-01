@@ -122,9 +122,13 @@ func TestTransportEnablesHTTP2Keepalive(t *testing.T) {
 
 	client, err := ClientForConn(c1)
 	c.Require().NoError(err)
-	tr, ok := client.Transport.(*http2.Transport)
+	admission, ok := client.Transport.(*streamAdmission)
 	if !ok {
-		t.Fatalf("transport is %T, want *http2.Transport", client.Transport)
+		t.Fatalf("transport is %T, want *streamAdmission", client.Transport)
+	}
+	tr, ok := admission.next.(*http2.Transport)
+	if !ok {
+		t.Fatalf("underlying transport is %T, want *http2.Transport", admission.next)
 	}
 	c.Greater(0, tr.ReadIdleTimeout, "ReadIdleTimeout unset: a black-holed connection is only detected "+
 		"when TCP retransmission gives up, roughly fifteen minutes later")

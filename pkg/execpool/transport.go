@@ -163,7 +163,10 @@ func ClientForConn(conn net.Conn) (*http.Client, error) {
 		ReadIdleTimeout: h2ReadIdleTimeout,
 		PingTimeout:     h2PingTimeout,
 	}
-	return &http.Client{Transport: tr}, nil
+	return &http.Client{Transport: &streamAdmission{
+		next:  tr,
+		slots: make(chan struct{}, maxExecutorStreams),
+	}}, nil
 }
 
 const (
