@@ -558,7 +558,7 @@ func TestTasksTextTableColumns(t *testing.T) {
 	var buf bytes.Buffer
 	c.NoError(emitTasks(&buf, resp, outputTable, false))
 	out := buf.String()
-	for _, want := range []string{"ID", "CHILD", "STATUS", "SUBJECT", "ASSIGNEE"} {
+	for _, want := range []string{"ID", "CONVERSATION", "STATUS", "SUBJECT", "ASSIGNEE"} {
 		c.StrContains(out, want, "output missing")
 	}
 	for _, want := range []string{"2.1", "conv_9", "implement the parser", "c_worker", "in_progress"} {
@@ -567,7 +567,7 @@ func TestTasksTextTableColumns(t *testing.T) {
 	c.StrContains(out, "dropped (turned out unnecessary)", "drop reason should ride the STATUS cell:\n")
 	// Row 2 carries no conversation id or assignee: those cells still render,
 	// as dashes — a column's presence never depends on the rows beneath it.
-	c.False(!strings.Contains(out, " - ") && !strings.Contains(out, "- "), "CHILD/ASSIGNEE columns should render even without data:\n%s", out)
+	c.False(!strings.Contains(out, " - ") && !strings.Contains(out, "- "), "CONVERSATION/ASSIGNEE columns should render even without data:\n%s", out)
 }
 
 // tasks' JSONL mode unwraps the response to one canonical TaskRow protojson

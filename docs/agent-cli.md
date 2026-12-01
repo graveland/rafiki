@@ -1273,12 +1273,17 @@ rafiki recall <query...> [--source memory|summary|window]... [--under PATH]
 rafiki recall context <hit-id> [--before N] [--after N] [--max-chars N]
 rafiki memory tree <path> [--depth N] [--omit-body] [--page-size N]
                           [--expired-only] [--unverified-since RFC3339] [--unread-since RFC3339]
-rafiki memory paths [prefix] [--depth N]
+rafiki memory paths [prefix] [--depth N] [--children] [--page-size N] [--page-token TOKEN]
 rafiki memory mv <from-path> <from-name> <to-path> <to-name> [--expect-source-id UUID]
 rafiki memory cp <from-path> <from-name> <to-path> <to-name>
 rafiki memory get <path> <name>
-rafiki memory put <path> <name> [--body TEXT | --file PATH | stdin] [--meta JSON]
+rafiki memory put <path> <name> [--body TEXT | --file PATH | stdin] [--meta JSON_OBJECT]
+                               [--expect-version N] [--valid-until RFC3339]
+rafiki memory edit <path> <name> --old TEXT --new TEXT
+rafiki memory append <path> <name> <text>
+rafiki memory verify <path> <name>
 rafiki memory delete <path> <name>
+rafiki memory rm -r <path> --expect-count N
 rafiki memory backfill --since DURATION|RFC3339 --max-cost USD   # admin credential
 rafiki memory status
 ```
@@ -1294,15 +1299,22 @@ rafiki memory status
   prints plain text in every output mode; cobra resolves the literal word
   `context` as the subcommand, so it is never read as a query.
 - **`memory put`** resolves the body from `--body`, else `--file` (`-` reads
-  stdin), else piped stdin; `--meta` must be valid JSON (an object is
-  conventional, but any valid JSON is accepted). A path is 1+
+  stdin), else piped stdin; `--meta` must be a JSON object. A path is 1+
   dot-separated labels (`[A-Za-z0-9_-]`, 1 to 256 characters each). Puts
   starting with `child` require `c_` plus ASCII letters or digits as the
   second label; reads, trees, and deletes still accept bare `child` and
   legacy child paths. The daemon rejects bodies larger than 16,384 bytes
   with `InvalidArgument`; store a short description and point to the full
-  document with `--meta '{"ref":"..."}'`. A CLI put clears any existing expiry.
-  Deletes leave tombstones.
+  document with `--meta '{"ref":"..."}'`. `--valid-until` sets the expiry;
+  omitting it clears any existing expiry. `--expect-version 0` is create-only;
+  a positive version must match the current row, and omitting the flag makes
+  the put unconditional.
+- **`memory edit`** replaces one exact, unique match; **`memory append`** adds
+  text to the body; **`memory verify`** refreshes the verification timestamp
+  without rewriting the body.
+- **`memory delete`** tombstones one memory. **`memory rm -r`** tombstones
+  live memories under a path only if `--expect-count` matches; it does not
+  remove task rows.
 - **`memory status`** reads the index: conversation/window/summary/memory
   counts, unembedded windows, pending summaries, the running total of
   summary spend, and the embedding and summarizer models (empty when

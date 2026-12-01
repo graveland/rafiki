@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
-
 	"sync"
 
 	"github.com/google/uuid"
@@ -233,7 +231,13 @@ func releaseTask(t *Task) {
 }
 
 func (ms *memoryStore) Release(ctx context.Context, l Ledger, ref string) (Task, error) {
-	return ms.mutate(ctx, l, ref, func(t *Task) error { releaseTask(t); return nil })
+	return ms.mutate(ctx, l, ref, func(t *Task) error {
+		if t.Status.Terminal() {
+			return ErrNotClaimable
+		}
+		releaseTask(t)
+		return nil
+	})
 }
 
 func (ms *memoryStore) Claim(ctx context.Context, l Ledger, ref, assignee string) (Task, error) {
@@ -355,8 +359,7 @@ func (ms *memoryStore) Frontier(ctx context.Context, l Ledger, metadata map[stri
 		}
 		candidates = append(candidates, *t)
 	}
-	// ltree ordering compares the labels lexically.
-	slices.SortFunc(candidates, func(a, b Task) int { return strings.Compare(a.Handle, b.Handle) })
+	SortTasks(candidates)
 	return ms.snapshots(FilterTasks(candidates, ListFilter{Metadata: metadata, Limit: limit})), nil
 }
 

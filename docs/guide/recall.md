@@ -99,13 +99,17 @@ On success `actualCount` is absent, and `deleted` can be omitted for zero.
 
 Conversation-derived hits follow the credential — an admin's `rafiki recall`
 sees every user's conversations, a user's only their own — while memories
-are always the caller's own, admin included.
+are always the caller's own, admin included. Reading, listing or changing
+saved memories requires a user owner, so those operations are unavailable on a
+token-less local Unix-socket profile.
 
 ## Project task ledgers
 
 The [cockpit tree browser](cockpit.md#browsing-memories) can browse and edit
-these ledgers. Task-only scopes are visible even with no memory rows; task
-memory outlines are read without refreshing `read_at`.
+these ledgers when the profile has a user owner. Task-only scopes are visible
+even with no memory rows; task memory outlines are read without refreshing
+`read_at`. A token-less local Unix-socket profile can manage unowned ledgers
+with `rafiki tasks`, but cannot use the memory-backed browser.
 
 Use a shared scope such as `projects.rafiki.memory_v2` as the `ledger`
 argument to work from the same task list as other agents of your owner.
@@ -115,7 +119,15 @@ use in-process task tools only in its own ledger. An ownerless child's
 secret cannot authenticate to MCP or Control. To collaborate in a project ledger, spawn
 with a user credential that owns the project. `task_ledgers` discovers
 accessible scopes, `task_frontier` selects available work, and `task_claim`
-claims it as the calling agent or authenticated user.
+claims it as the calling agent or authenticated user. The frontier is ordered
+by numeric dotted handles, and releasing open work returns it to pending.
+Completed, failed and dropped tasks cannot be released.
+
+Legacy task ledgers that could not be mapped to a child, including per-user
+MCP ledgers, are preserved under their existing owner as project ledgers at
+`unmapped.<conversation_id>`. Find them with `rafiki tasks ledgers` and use
+`rafiki tasks --ledger unmapped.<conversation_id>` to list their tasks. The
+legacy `ListTasks` conversation selector does not resolve these scopes.
 
 Keep project map notes under the ledger path and unknowns (fog) under
 `<ledger>.fog`. Keep notes and discussion for a task under

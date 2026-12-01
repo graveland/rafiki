@@ -118,7 +118,9 @@ func runLedgerCases(t *testing.T, mk func(*testing.T) (tasks.Store, tasks.Ledger
 			s, l := mk(t)
 			ctx := t.Context()
 			md := map[string]string{"want": ""}
-			_, err := s.Add(ctx, l, "", []tasks.NewTask{{Name: "done"}, {Name: "dropped"}, {Name: "failed"}, {Name: "ready", Metadata: md}, {Name: "blocked", Metadata: md}, {Name: "held", Metadata: md}, {Name: "missing"}, {Name: "mismatch", Metadata: map[string]string{"want": "no"}}, {Name: "also-ready", Metadata: md}})
+			_, err := s.Add(ctx, l, "", []tasks.NewTask{{Name: "done"}, {Name: "dropped"}, {Name: "failed"}, {Name: "ready", Metadata: md}, {Name: "blocked", Metadata: md}, {Name: "held", Metadata: md}, {Name: "missing"}, {Name: "mismatch", Metadata: map[string]string{"want": "no"}}, {Name: "also-ready", Metadata: md}, {Name: "tenth", Metadata: md}})
+			a.NoError(err)
+			_, err = s.Add(ctx, l, "also-ready", []tasks.NewTask{{Metadata: md}})
 			a.NoError(err)
 			_, err = s.Update(ctx, l, []tasks.Change{{Handle: "done", Status: tasks.StatusCompleted}, {Handle: "failed", Status: tasks.StatusFailed}})
 			a.NoError(err)
@@ -132,9 +134,11 @@ func runLedgerCases(t *testing.T, mk func(*testing.T) (tasks.Store, tasks.Ledger
 			a.NoError(err)
 			rows, err := s.Frontier(ctx, l, md, 0)
 			a.NoError(err)
-			a.Len(rows, 2)
-			a.Eq("ready", rows[0].Name)
-			a.Eq("also-ready", rows[1].Name)
+			a.Len(rows, 4)
+			a.Eq("4", rows[0].Handle)
+			a.Eq("9", rows[1].Handle)
+			a.Eq("9.1", rows[2].Handle)
+			a.Eq("10", rows[3].Handle)
 			rows, err = s.Frontier(ctx, l, md, 1)
 			a.NoError(err)
 			a.Len(rows, 1)
@@ -192,6 +196,29 @@ func runLedgerCases(t *testing.T, mk func(*testing.T) (tasks.Store, tasks.Ledger
 			a.NoError(err)
 			a.Len(rows, 1)
 			a.Eq(r.ID, rows[0].ID)
+		})
+		t.Run("ReleaseRefusesTerminalTasks", func(t *testing.T) {
+			for _, status := range []tasks.Status{tasks.StatusCompleted, tasks.StatusFailed, tasks.StatusDropped} {
+				t.Run(string(status), func(t *testing.T) {
+					a := assert.NewAborting(t)
+					s, l := mk(t)
+					ctx := t.Context()
+					_, err := s.Add(ctx, l, "", []tasks.NewTask{{}})
+					a.NoError(err)
+					var before []tasks.Task
+					if status == tasks.StatusDropped {
+						before, err = s.Drop(ctx, l, "1", "obsolete")
+					} else {
+						before, err = s.Update(ctx, l, []tasks.Change{{Handle: "1", Status: status}})
+					}
+					a.NoError(err)
+					_, err = s.Release(ctx, l, "1")
+					a.ErrorIs(err, tasks.ErrNotClaimable)
+					after, err := s.List(ctx, tasks.ListFilter{Ledger: &l, IncludeDropped: true})
+					a.NoError(err)
+					a.EqDeep(before, after)
+				})
+			}
 		})
 		t.Run("OrphanReleasesProjectLedgerRows", func(t *testing.T) {
 			a := assert.NewAborting(t)

@@ -210,7 +210,7 @@ func emitTasks(w io.Writer, resp proto.Message, mode outputMode, color bool) err
 // renderTasksTable displays ledger identity separately from task provenance.
 func renderTasksTable(w io.Writer, rows []*rafikiv1.TaskRow, useColor bool) error {
 	tb := table.New(w, table.Options{Color: useColor})
-	tb.Header(dimHeader(useColor, "ID", "SCOPE", "NAME", "CHILD", "STATUS", "SUBJECT", "ASSIGNEE", "BLOCKED BY")...)
+	tb.Header(dimHeader(useColor, "ID", "SCOPE", "NAME", "CONVERSATION", "STATUS", "SUBJECT", "ASSIGNEE", "BLOCKED BY")...)
 
 	for _, r := range rows {
 		status := r.GetStatus()

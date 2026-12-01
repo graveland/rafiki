@@ -45,6 +45,7 @@ func (ps *PostgresStore) LedgerForConversation(ctx context.Context, convID strin
 }
 
 const table = `conversations.tasks AS t`
+const numericHandleKey = `string_to_array(t.handle::text,'.')::int[]`
 const columns = `t.id::text, coalesce(t.conversation_id::text,''), coalesce(t.owner_user_id::text,''),
  t.scope::text, t.handle::text, coalesce(t.name,''), coalesce(t.parent_id::text,''), t.ordinal,
  t.content, t.active_form, t.status, coalesce(t.drop_reason,''), coalesce(t.assignee,''), t.metadata,
@@ -310,9 +311,9 @@ func (ps *PostgresStore) List(ctx context.Context, f tasks.ListFilter) ([]tasks.
 	}
 	// Keep the ordering and exclusive keyset predicate identical. A C
 	// collation matches the in-memory store's bytewise scope comparisons.
-	key := `t.scope::text,string_to_array(t.handle::text,'.')::int[]`
+	key := `t.scope::text,` + numericHandleKey
 	if f.OwnerUserID != nil || f.After.Handle != "" {
-		key = `t.scope::text COLLATE "C",string_to_array(t.handle::text,'.')::int[]`
+		key = `t.scope::text COLLATE "C",` + numericHandleKey
 	}
 	if f.After.Handle != "" {
 		args = append(args, f.After.Scope, f.After.Handle)
@@ -344,7 +345,18 @@ const release = `assignee=NULL, status='pending', drop_reason=NULL,
  metadata=t.metadata || jsonb_build_object('released_from',coalesce(t.assignee,''))`
 
 func (ps *PostgresStore) Release(ctx context.Context, l tasks.Ledger, ref string) (tasks.Task, error) {
-	return ps.mutate(ctx, l, ref, release)
+	return inTx(ctx, ps.pool, func(tx pgx.Tx) (tasks.Task, error) {
+		t, err := resolve(ctx, tx, l, ref)
+		if err != nil {
+			return tasks.Task{}, err
+		}
+		updated, err := scanTask(tx.QueryRow(ctx, `UPDATE `+table+` SET updated_at=now(), `+release+`
+ WHERE t.id=$1 AND t.status IN ('pending','in_progress','blocked','orphaned') RETURNING `+columns, t.ID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return tasks.Task{}, tasks.ErrNotClaimable
+		}
+		return updated, err
+	})
 }
 
 func (ps *PostgresStore) SetName(ctx context.Context, l tasks.Ledger, ref, name string) (tasks.Task, error) {
@@ -460,7 +472,7 @@ func (ps *PostgresStore) Frontier(ctx context.Context, l tasks.Ledger, metadata 
 	return collect(ctx, ps.pool, `SELECT `+columns+` FROM `+table+` WHERE `+ledgerWhere(l)+`
  AND t.status='pending' AND t.assignee IS NULL AND t.metadata @> $3::jsonb
  AND NOT EXISTS(SELECT 1 FROM conversations.task_blocker e JOIN conversations.tasks b ON b.id=e.blocker_id
- WHERE e.task_id=t.id AND b.status NOT IN ('completed','dropped')) ORDER BY t.handle LIMIT $4`, l.OwnerUserID, l.Scope, metadataOrEmpty(metadata), limit)
+ WHERE e.task_id=t.id AND b.status NOT IN ('completed','dropped')) ORDER BY `+numericHandleKey+` LIMIT $4`, l.OwnerUserID, l.Scope, metadataOrEmpty(metadata), limit)
 }
 
 func (ps *PostgresStore) Ledgers(ctx context.Context, owner, under string) ([]tasks.LedgerSummary, error) {
