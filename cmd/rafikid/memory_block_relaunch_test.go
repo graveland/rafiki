@@ -195,7 +195,10 @@ func TestMemoryBlockDarajaAbortUsesLaunchConfiguration(t *testing.T) {
 			env, values := proxyenv.ClaudeEnv(os.Environ(), proxyenv.ClaudeOptions{ManagedChild: true, URL: params.ProxyUrl})
 			host := daraja.NewHost(daraja.HostOptions{Binary: binary, Env: env, EnvOverride: true, MCPConfig: values.MCPConfig, Spec: daraja.ChildSpec{Kind: daraja.KindClaude, AppendSystemPrompt: "initial host appendix"}})
 			ck.NoError(host.Start())
-			defer host.Shutdown(100 * time.Millisecond)
+			defer func() {
+				_, _, err := host.Shutdown(100 * time.Millisecond)
+				assert.NewCollecting(t).NoError(err, "shut down Daraja host")
+			}()
 			memoryWitnessText(t, prompt, "initial host appendix")
 			reg := darajapool.NewRegistry()
 			c.darajaPool = darajapool.New(reg)
@@ -229,7 +232,10 @@ func TestMemoryBlockDarajaAbortUsesLaunchConfiguration(t *testing.T) {
 			}
 			ch, err := child.Spawn(t.Context(), child.SpawnSpec{ChildID: id, Cwd: t.TempDir(), Provider: child.ClaudeProvider{}, Runner: &darajaClaudeRunner{Runner: darajapool.NewRunner(c.darajaPool, id), mcpConfigured: params.ProxyUrl != ""}})
 			ck.NoError(err)
-			defer ch.Shutdown(time.Second, time.Second)
+			defer func() {
+				_, err := ch.Shutdown(time.Second, time.Second)
+				assert.NewCollecting(t).NoError(err, "shut down Daraja child")
+			}()
 			if tc.launchMCP {
 				t.Setenv("RAFIKI_PROXY_KINDS", "none")
 			}

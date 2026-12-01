@@ -5,6 +5,7 @@ package recalldb
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 
@@ -22,16 +23,15 @@ func (s *Store) PutMemoryBlock(ctx context.Context, b recall.MemoryBlock) error 
 
 // InsertMemoryBlock returns the inserting transaction's identity even if its
 // commit acknowledgement is lost. Only that attempt may remove the row.
-func (s *Store) InsertMemoryBlock(ctx context.Context, b recall.MemoryBlock) (string, error) {
+func (s *Store) InsertMemoryBlock(ctx context.Context, b recall.MemoryBlock) (insertion string, retErr error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return "", err
 	}
-	defer tx.Rollback(ctx)
+	defer finishMemoryBlockTx(ctx, tx, &retErr)
 	if err := lockMemoryBlockAttempt(ctx, tx, b.ChildID); err != nil {
 		return "", err
 	}
-	var insertion string
 	err = tx.QueryRow(ctx, `INSERT INTO conversations.child_memory_block
   (child_id, owner_user_id, renderer_version, project, match_rule, eligible, digest, body)
   VALUES ($1, nullif($2, '')::uuid, $3, nullif($4, ''), $5, $6, $7, $8)
@@ -48,12 +48,12 @@ func (s *Store) InsertMemoryBlock(ctx context.Context, b recall.MemoryBlock) (st
 
 // DiscardMemoryBlock compensates a failed spawn, never a competing insert or a
 // child with an initial record (including a lost acknowledgement of that row).
-func (s *Store) DiscardMemoryBlock(ctx context.Context, childID, insertion string) error {
+func (s *Store) DiscardMemoryBlock(ctx context.Context, childID, insertion string) (retErr error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer finishMemoryBlockTx(ctx, tx, &retErr)
 	if err := lockMemoryBlockAttempt(ctx, tx, childID); err != nil {
 		return err
 	}
@@ -70,6 +70,14 @@ func (s *Store) DiscardMemoryBlock(ctx context.Context, childID, insertion strin
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// Rollback after Commit normally returns ErrTxClosed. On an early return,
+// keep the operation error as well as any unexpected rollback failure.
+func finishMemoryBlockTx(ctx context.Context, tx pgx.Tx, retErr *error) {
+	if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		*retErr = errors.Join(*retErr, fmt.Errorf("roll back memory block transaction: %w", err))
+	}
 }
 
 func lockMemoryBlockAttempt(ctx context.Context, tx pgx.Tx, childID string) error {

@@ -19,8 +19,10 @@ type projectFactsFixture struct {
 }
 
 func (projectFactsFixture) ProjectFacts(_ context.Context, req *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error) {
-	if !(req.Msg.GetWorkspaceId() == "ws_test" && req.Msg.GetWorkdir() == "") &&
-		!(req.Msg.GetWorkspaceId() == "" && req.Msg.GetWorkdir() == "/worktree/sub") {
+	workspaceID, workdir := req.Msg.GetWorkspaceId(), req.Msg.GetWorkdir()
+	byWorkspace := workspaceID == "ws_test" && workdir == ""
+	byWorkdir := workspaceID == "" && workdir == "/worktree/sub"
+	if !byWorkspace && !byWorkdir {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("unknown workspace"))
 	}
 	return connect.NewResponse(&executorpb.ProjectFactsResponse{
@@ -62,7 +64,7 @@ func TestProjectFactsClientRoundTrip(t *testing.T) {
 		},
 	}, got)
 
-	byWorkdir, err := client.executorClient.ProjectFactsForWorkdir(t.Context(), "/worktree/sub")
+	byWorkdir, err := client.ProjectFactsForWorkdir(t.Context(), "/worktree/sub")
 	c.Require().NoError(err)
 	c.EqDeep(got, byWorkdir)
 

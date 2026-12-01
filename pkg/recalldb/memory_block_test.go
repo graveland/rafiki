@@ -5,13 +5,44 @@ package recalldb
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/recall"
 )
+
+type memoryBlockRollbackTx struct {
+	pgx.Tx
+	err error
+}
+
+func (tx memoryBlockRollbackTx) Rollback(context.Context) error { return tx.err }
+
+func TestMemoryBlockRollbackErrors(t *testing.T) {
+	c := assert.NewCollecting(t)
+	ctx := t.Context()
+	var err error
+	finishMemoryBlockTx(ctx, memoryBlockRollbackTx{err: pgx.ErrTxClosed}, &err)
+	c.NoError(err, "successful commit with a closed transaction")
+
+	err = ErrMemoryBlockExists
+	finishMemoryBlockTx(ctx, memoryBlockRollbackTx{}, &err)
+	c.True(err == ErrMemoryBlockExists, "successful rollback preserves the original error")
+
+	rollbackErr := errors.New("connection lost")
+	finishMemoryBlockTx(ctx, memoryBlockRollbackTx{err: rollbackErr}, &err)
+	c.ErrorIs(err, ErrMemoryBlockExists, "operation error is still discoverable")
+	c.ErrorIs(err, rollbackErr, "rollback failure is discoverable")
+
+	err = nil
+	finishMemoryBlockTx(ctx, memoryBlockRollbackTx{err: fmt.Errorf("already finished: %w", pgx.ErrTxClosed)}, &err)
+	c.NoError(err, "wrapped sentinel is also expected")
+}
 
 func TestMemoryBlockImmutableRoundTrip(t *testing.T) {
 	s, pool := testStore(t)
