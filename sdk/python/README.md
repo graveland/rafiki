@@ -300,10 +300,11 @@ for msg in c.receive():                        # the inbox, streamed
 `note(child_id, text)` is the one child-credential verb that addresses an
 AGENT rather than the caller's own inbox or parent: a non-steering note to
 anything the caller may read (its subtree, or a sibling of the same owner),
-never itself. It wakes an idle recipient and leaves a running one alone;
-`text` is delivered trimmed and capped at 4 KiB, and it is refused for an
-exited recipient (a note does not resume it) or while the previous note to
-that same agent is still undelivered. An operator has `send` instead.
+never itself. It does not interrupt a running turn: the note is delivered
+when that turn ends, and an idle recipient starts a turn. `text` is delivered
+trimmed and capped at 4 KiB, and it is refused for an exited recipient (a
+note does not resume it) or while the previous note to that same agent is
+still undelivered. An operator has `send` instead.
 
 The optional `Rafiki-Watch-Ready: 1` HTTP response header signals a successful
 watch subscription, even when no change has arrived. `watch_tree` yields only

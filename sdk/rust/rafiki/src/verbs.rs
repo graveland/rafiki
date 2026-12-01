@@ -94,8 +94,9 @@ impl Client {
     }
 
     /// Send another agent a non-steering note: a daemon-injected, prompt-mode
-    /// inbox row that starts a turn on an idle recipient and leaves a running
-    /// one alone. The target must be an agent the caller may READ (its
+    /// inbox row: an idle recipient starts a turn for it, and a busy recipient
+    /// gets it when its current turn ends, which it does not interrupt. The
+    /// target must be an agent the caller may READ (its
     /// subtree, or another agent of the same owner) and never the caller
     /// itself: a foreign, unknown or ownerless-lineage target all get the same
     /// `permission_denied`.

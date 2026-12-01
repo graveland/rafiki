@@ -91,8 +91,9 @@ The row carries `install_mode` and, once this daemon has launched it,
 `last_launch`. `uninstall_executor(executor)` removes one by machine name or id.
 
 `note(child_id, text)` sends a non-steering note to an agent the caller may
-read (its subtree, or another agent of the same owner), never itself: it wakes
-an idle recipient and leaves a running one alone. `text` is delivered trimmed
+read (its subtree, or another agent of the same owner), never itself: a busy
+recipient's current turn is not interrupted and the note is delivered when that
+turn ends, while an idle recipient starts a turn. `text` is delivered trimmed
 and capped at 4 KiB, so an empty or oversized note is `invalid_argument` and is
 never truncated. The call is refused for an exited recipient (a note does not
 resume it) or while the previous note to that same agent is still undelivered.
