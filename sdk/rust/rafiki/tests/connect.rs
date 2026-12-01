@@ -875,6 +875,71 @@ async fn install_executor_carries_the_mode_and_decodes_the_install_facts() {
     assert_eq!(decoded, request, "mode encodes verbatim");
 }
 
+#[tokio::test]
+async fn render_memory_round_trips_the_wire() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let reply = pb::RenderMemoryResponse {
+        text: "user/note: hook".into(),
+        project: "".into(),
+        rule: "none".into(),
+        problems: vec!["project lookup failed: git timed out".into()],
+        stats: Some(pb::MemoryRenderStats {
+            total_bytes: 955,
+            budget_bytes: 49152,
+            index_bytes: 67,
+            index_budget_bytes: 12288,
+            index_entries: 1,
+            estimated_tokens: 238,
+            ..Default::default()
+        }),
+    };
+    let reply_bytes = Bytes::from(reply.encode_to_vec());
+    let stub: Stub = Arc::new(move |req: Request<Incoming>| {
+        let recorded = recorded.clone();
+        let reply_bytes = reply_bytes.clone();
+        Box::pin(async move {
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            let body = req
+                .into_body()
+                .collect()
+                .await
+                .expect("request body")
+                .to_bytes();
+            let request = pb::RenderMemoryRequest::decode(body).expect("RenderMemoryRequest");
+            recorded.lock().expect("lock").push((method, path, request));
+            Ok(with_epoch(Response::new(full(reply_bytes))))
+        })
+    });
+    let url = serve(stub).await;
+    let client = Client::new(&url, None).expect("a client");
+    let request = pb::RenderMemoryRequest {
+        facts: Some(pb::MemoryProjectFacts {
+            cwd: "/workspace".into(),
+            remotes: vec![pb::MemoryProjectRemote {
+                name: "origin".into(),
+                url: "https://example.org/team/demo.git".into(),
+            }],
+            ..Default::default()
+        }),
+        facts_error: "git timed out".into(),
+        section: "index".into(),
+    };
+    assert_eq!(
+        client.render_memory(&request).await.expect("render_memory"),
+        reply
+    );
+    assert_eq!(
+        seen.lock().expect("lock").as_slice(),
+        &[(
+            http::Method::POST,
+            "/rafiki.v1.Control/RenderMemory".into(),
+            request
+        )],
+    );
+}
+
 #[test]
 fn memory_preconditions_and_filter_round_trip() {
     for expect_memory_id in [None, Some(String::new()), Some("row".into())] {

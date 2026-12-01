@@ -1077,8 +1077,14 @@ descendants with `CodeInvalidArgument`. The first label must match exactly:
 
 ### Memory block rendering
 
-`RenderMemory` accepts `MemoryProjectFacts` gathered on the client: absolute
-`cwd`, Git checkout facts, credential-free remotes, and ordered project markers.
+`RenderMemory` uses the caller-supplied `MemoryProjectFacts` as matching hints;
+it does not inspect the working directory or validate that `cwd` is absolute
+or remote URLs are free of credentials. `rafiki memory render` gathers facts
+locally with a three-second timeout. It makes `cwd` absolute, gathers Git
+checkout facts and ordered project markers, and strips credentials from remote
+URLs or omits ambiguous remotes before sending them. SDK callers must avoid
+sending credentials in their facts.
+
 A non-empty `facts_error` or missing `cwd` selects user-only rendering and is
 reported in `problems`. Otherwise the daemon resolves a project and reads the
 index and directory from one read-only repeatable-read snapshot under the

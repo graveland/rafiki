@@ -71,6 +71,14 @@ func TestRenderNoProject(t *testing.T) {
 	c.False(strings.Contains(text, "task_frontier"), "no project ledger recommendation")
 }
 
+func TestMemoryRenderIndexTextWithOnlyTruncationNotice(t *testing.T) {
+	out := Render(RenderInput{
+		Match: ProjectMatch{Slug: "demo", Rule: RuleMarker}, TopLevel: true,
+		IndexMore: true, Directory: []DirEntry{{Slug: "demo"}},
+	})
+	assert.NewAborting(t).Eq("Index truncated: 0 and more memories not listed", out.IndexText)
+}
+
 func TestRenderEscapesAndTruncates(t *testing.T) {
 	hook := strings.Repeat("界", 156) + "\n\t\u0085xY"
 	got := Render(RenderInput{

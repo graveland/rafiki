@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -11,6 +12,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/server"
@@ -103,4 +105,25 @@ func TestRenderMemoryRejectsChildCredentials(t *testing.T) {
 		_, err := client.RenderMemory(t.Context(), req)
 		ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), cred.name)
 	}
+}
+
+func TestRenderMemoryRejectsAnonymousUDSWithoutOwner(t *testing.T) {
+	ck := assert.NewAborting(t)
+	pool := scratchPool(t)
+	c := &Controller{recall: buildRecallRuntime(pool, nil, nil, nil, recallCaps{})}
+	s := connectapi.NewServer(nil)
+	s.SetRecallManager(connectRecall{c: c})
+
+	sock := filepath.Join(shortTempDir(t), "s")
+	ln, err := serveConnectUDS(t.Context(), s, nil, newStreamRegistry(), nil, sock)
+	ck.NoError(err)
+	defer ln.Close()
+
+	client := rafikiv1connect.NewControlClient(udsHTTPClient(sock), "http://connect.rafiki.invalid")
+	resp, err := client.RenderMemory(t.Context(), connect.NewRequest(&pb.RenderMemoryRequest{
+		Facts: &pb.MemoryProjectFacts{Cwd: "/workspace"},
+	}))
+	ck.Nil(resp)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	ck.ErrorContains(err, recall.ErrNoOwner.Error())
 }
