@@ -128,3 +128,61 @@ func TestTaskAddRecordsProvenanceWithoutScopingByIt(t *testing.T) {
 	a.Eq("", rows[2].ConversationID)
 	a.Eq("3", rows[2].Handle)
 }
+
+func TestTaskToolsDefaultToChildLedger(t *testing.T) {
+	a := assert.NewAborting(t)
+	store := tasks.NewMemoryStore()
+	reg := DefaultBlueprint.MaterializeAll(ToolOpts{Tasks: store, OwnerUserID: "owner", ChildID: "c_self"})
+	_, err := reg.Execute(t.Context(), "task_add", json.RawMessage(`{"items":[{"content":"work","name":"work-item"}]}`))
+	a.NoError(err)
+	ledger := tasks.ChildLedger("owner", "c_self")
+	rows, err := store.List(t.Context(), tasks.ListFilter{Ledger: &ledger})
+	a.NoError(err)
+	a.Len(rows, 1)
+	a.Eq("work-item", rows[0].Name)
+}
+
+func TestTaskToolsAcceptLedgerWithoutChildID(t *testing.T) {
+	a := assert.NewAborting(t)
+	reg := DefaultBlueprint.MaterializeAll(ToolOpts{Tasks: tasks.NewMemoryStore(), OwnerUserID: "owner"})
+	for _, call := range []struct{ verb, args, want string }{
+		{"task_add", `{"ledger":"projects.demo","items":[{"content":"work"}]}`, "1 ☐ work"},
+		{"task_update", `{"ledger":"projects.demo","changes":[{"handle":"1","name":"named"}]}`, "[named]"},
+		{"task_list", `{"ledger":"projects.demo"}`, "1 ☐ work [named]"},
+		{"task_drop", `{"ledger":"projects.demo","handle":"1","reason":"cancel"}`, "dropped: cancel"},
+	} {
+		out, err := reg.Execute(t.Context(), call.verb, json.RawMessage(call.args))
+		a.NoError(err, call.verb)
+		a.StrContains(out.Text, call.want)
+	}
+}
+
+func TestTaskUpdateResolutionWritesMemory(t *testing.T) {
+	a := assert.NewAborting(t)
+	store := tasks.NewMemoryStore()
+	ledger := tasks.Ledger{OwnerUserID: "owner", Scope: "projects.demo"}
+	_, err := store.Add(t.Context(), ledger, "", []tasks.NewTask{{Content: "parent"}})
+	a.NoError(err)
+	_, err = store.Add(t.Context(), ledger, "1", []tasks.NewTask{{Name: "decision", Content: "child work"}})
+	a.NoError(err)
+	opts := ToolOpts{Tasks: store, OwnerUserID: ledger.OwnerUserID}
+	reg := DefaultBlueprint.MaterializeAll(opts)
+	body := json.RawMessage(`{"ledger":"projects.demo","changes":[{"handle":"decision","status":"completed","resolution":"First line\nDetails"}]}`)
+	_, err = reg.Execute(t.Context(), "task_update", body)
+	a.Error(err)
+	a.Eq("task_update: resolution needs the memory store", err.Error())
+	binding := &fakeRecallBinding{}
+	opts.Recall = binding
+	reg = DefaultBlueprint.MaterializeAll(opts)
+	out, err := reg.Execute(t.Context(), "task_update", body)
+	a.NoError(err)
+	a.StrContains(out.Text, "1.1 ☑ child work")
+	a.Eq("projects.demo.tasks.1.1", binding.putPath)
+	a.Eq("resolution", binding.putName)
+	a.Eq("First line\nDetails", binding.putBody)
+	out, err = reg.Execute(t.Context(), "task_update", json.RawMessage(`{"ledger":"projects.demo","changes":[{"handle":"1","resolution":"Parent note"}]}`))
+	a.NoError(err)
+	a.StrContains(out.Text, "1 ☐ parent")
+	a.Eq("projects.demo.tasks.1", binding.putPath)
+	a.Eq("Parent note", binding.putBody)
+}

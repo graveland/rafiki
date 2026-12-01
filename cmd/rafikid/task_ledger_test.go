@@ -231,3 +231,31 @@ func endChild(t *testing.T, ctrl *Controller, childID string) {
 	ck.Require().True(waitForChildRemoval(ctrl.cm, childID, 30*time.Second),
 		"child %q not removed after shutdown", childID)
 }
+
+func TestTaskChangeReachesTreeWatchers(t *testing.T) {
+	a := assert.NewAborting(t)
+	ctrl := displayServiceController(t)
+	ctrl.tasks = tasks.NewMemoryStore()
+	ledger := tasks.Ledger{OwnerUserID: "u-owner", Scope: "projects.demo"}
+	sub, cancel := ctrl.treeSubscriptions.subscribe(ledger.OwnerUserID, ledger.Scope)
+	defer cancel()
+	other, cancel := ctrl.treeSubscriptions.subscribe("u-foreign", ledger.Scope)
+	defer cancel()
+	_, err := ctrl.tasksFor("c_writer").Add(t.Context(), ledger, "", []tasks.NewTask{
+		{Name: "first", Content: "First task"}, {Name: "second", Content: "Second task"},
+	})
+	a.NoError(err)
+	a.Len(sub.changes, 2)
+	a.Len(other.changes, 0)
+	first := <-sub.changes
+	second := <-sub.changes
+	a.Eq("task", first.Kind)
+	a.Eq(ledger.OwnerUserID, first.OwnerUserID)
+	a.Eq("projects.demo.tasks.1", first.Path)
+	a.Eq("first", first.Name)
+	a.Eq(tasks.NoticeAdded, first.Op)
+	a.Eq("c_writer", first.WriterChildID)
+	a.Eq("First task", first.FirstLine)
+	a.False(first.At.IsZero())
+	a.Eq("projects.demo.tasks.2", second.Path)
+}

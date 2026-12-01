@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/tasks"
+	"go.graveland.dev/rafiki/pkg/tasksdb"
 )
 
 func memoryFixture(t *testing.T) (*Store, string) {
@@ -903,4 +905,90 @@ func waitForMemoryTreeDeleteLock(t *testing.T, ctx context.Context, st *Store, w
 		}
 	}
 	return done
+}
+
+func TestMemoryPathsIncludesTaskScopes(t *testing.T) {
+	a := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	ctx := t.Context()
+	other := insertUser(t, st.pool, "foreign-task-owner")
+	store := tasksdb.NewPostgresStore(st.pool)
+	add := func(owner, scope string, n int) {
+		items := make([]tasks.NewTask, n)
+		for i := range items {
+			items[i].Content = "work"
+		}
+		_, err := store.Add(ctx, tasks.Ledger{OwnerUserID: owner, Scope: scope}, "", items)
+		a.NoError(err)
+	}
+	add(owner, "p", 1)
+	add(owner, "p.a.deep.ledger", 2)
+	add(owner, "p.a.deep.second", 1)
+	add(owner, "p.b", 2)
+	add(other, "p.a.deep.ledger", 5)
+	add(other, "p.secret", 1)
+	add("", "p.unowned", 1)
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "preview"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.b", Name: "one"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.b", Name: "two"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.b.deeper", Name: "three"}, recall.PutOpts{})
+
+	type counts struct {
+		Path            string
+		Memories, Tasks int
+	}
+	check := func(rows []recall.PathCount, want ...counts) {
+		t.Helper()
+		got := make([]counts, 0, len(rows))
+		for _, p := range rows {
+			got = append(got, counts{p.Path, p.Memories, p.Tasks})
+			a.False(p.UpdatedAt.IsZero(), p.Path)
+		}
+		a.EqDiff(want, got)
+	}
+	legacy, err := st.MemoryPaths(ctx, owner, "p", 0)
+	a.NoError(err)
+	check(legacy, counts{"p", 1, 1}, counts{"p.a.deep.ledger", 0, 2}, counts{"p.a.deep.second", 0, 1}, counts{"p.b", 2, 2}, counts{"p.b.deeper", 1, 0})
+	legacy, err = st.MemoryPaths(ctx, owner, "p", 1)
+	a.NoError(err)
+	check(legacy, counts{"p", 1, 1}, counts{"p.b", 2, 2})
+	for _, composite := range []bool{false, true} {
+		// A page ending on a task-only group must have a resumable token.
+		o := recall.PathsOpts{Children: true, IncludeMemories: composite, Limit: 1}
+		first, err := st.MemoryPathsPage(ctx, owner, "p", o)
+		a.NoError(err)
+		check(first.Paths, counts{"p.a", 0, 3})
+		a.Len(first.Memories, 0)
+		a.NotEq("", first.NextPageToken)
+		o.PageToken = first.NextPageToken
+		_, err = st.MemoryPathsPage(ctx, other, "p", o)
+		a.ErrorIs(err, recall.ErrTreePage)
+		next, err := st.MemoryPathsPage(ctx, owner, "p", o)
+		a.NoError(err)
+		check(next.Paths, counts{"p.b", 3, 2})
+		a.Len(next.Memories, 0)
+		if !composite {
+			a.Eq("", next.NextPageToken)
+			continue
+		}
+		a.NotEq("", next.NextPageToken)
+		o.PageToken = next.NextPageToken
+		last, err := st.MemoryPathsPage(ctx, owner, "p", o)
+		a.NoError(err)
+		a.Len(last.Paths, 0)
+		a.Len(last.Memories, 1)
+		a.Eq("preview", last.Memories[0].Name)
+		a.Eq("", last.NextPageToken)
+	}
+	root, err := st.MemoryPathsPage(ctx, owner, "", recall.PathsOpts{Children: true})
+	a.NoError(err)
+	check(root.Paths, counts{"p", 4, 6})
+	first, err := st.MemoryPathsPage(ctx, owner, "p.a", recall.PathsOpts{Limit: 1})
+	a.NoError(err)
+	check(first.Paths, counts{"p.a.deep.ledger", 0, 2})
+	a.NotEq("", first.NextPageToken)
+	next, err := st.MemoryPathsPage(ctx, owner, "p.a", recall.PathsOpts{Limit: 1, PageToken: first.NextPageToken})
+	a.NoError(err)
+	check(next.Paths, counts{"p.a.deep.second", 0, 1})
+	a.Eq("", next.NextPageToken)
 }

@@ -271,10 +271,10 @@ func TestUnentitledReturns403(t *testing.T) {
 func TestMCPFaceServerIsBuiltPerRequest(t *testing.T) {
 	c := assert.NewAborting(t)
 	face, _ := mcpFaceFixture(t)
-	registerMCPChild(t, face.controller(), "u-alice", "c-alice")
-	registerMCPChild(t, face.controller(), "u-bob", "c-bob")
-	s1 := face.getServer(mcpChildRequestFor("u-alice", "c-alice"))
-	s2 := face.getServer(mcpChildRequestFor("u-bob", "c-bob"))
+	registerMCPChild(t, face.controller(), "u-alice", "c_alice")
+	registerMCPChild(t, face.controller(), "u-bob", "c_bob")
+	s1 := face.getServer(mcpChildRequestFor("u-alice", "c_alice"))
+	s2 := face.getServer(mcpChildRequestFor("u-bob", "c_bob"))
 	c.False(s1 == nil || s2 == nil, "getServer returned nil for an authenticated child")
 	c.NotEq(s2, s1, "two identities got the same *mcp.Server; the per-request binding is gone")
 
@@ -355,8 +355,13 @@ func TestMCPFaceExposesTheExpectedToolNames(t *testing.T) {
 		"conversation_query",
 		"conversation_search",
 		"task_add",
+		"task_block",
+		"task_claim",
 		"task_drop",
+		"task_frontier",
+		"task_ledgers",
 		"task_list",
+		"task_release",
 		"task_update",
 	}
 	c.Len(names, len(want), "got %d tools %v, want", len(names), names)
@@ -418,8 +423,13 @@ func TestMCPFaceMaterializesTheFullSetWhenAQuotaSourceExists(t *testing.T) {
 		"recall",
 		"recall_context",
 		"task_add",
+		"task_block",
+		"task_claim",
 		"task_drop",
+		"task_frontier",
+		"task_ledgers",
 		"task_list",
+		"task_release",
 		"task_update",
 	}
 	assert.NewAborting(t).EqDiff(want, names, "full tool set")
@@ -958,8 +968,13 @@ func TestChildTokenGetsTheUserToolSet(t *testing.T) {
 		"recall",
 		"recall_context",
 		"task_add",
+		"task_block",
+		"task_claim",
 		"task_drop",
+		"task_frontier",
+		"task_ledgers",
 		"task_list",
+		"task_release",
 		"task_update",
 	}
 	c.EqDiff(want, names, "child-token tool set")
@@ -980,15 +995,15 @@ func TestChildTokenGetsTheUserToolSet(t *testing.T) {
 func TestSiblingCannotUseSiblingSession(t *testing.T) {
 	c := assert.NewAborting(t)
 	face, ledger := mcpFaceFixture(t)
-	registerMCPChild(t, face.controller(), "u-owner", "c-a")
-	registerMCPChild(t, face.controller(), "u-owner", "c-b")
+	registerMCPChild(t, face.controller(), "u-owner", "c_a")
+	registerMCPChild(t, face.controller(), "u-owner", "c_b")
 	tokenAuth := server.NewUserTokenAuth(&mcpStubUsers{}, "child-secret", time.Second)
 	tokenAuth.SetChildTokenLookup(func(token string) (string, string, bool) {
 		switch token {
 		case "child-secret-a":
-			return "c-a", "u-owner", true
+			return "c_a", "u-owner", true
 		case "child-secret-b":
-			return "c-b", "u-owner", true
+			return "c_b", "u-owner", true
 		}
 		return "", "", false
 	})
@@ -1005,14 +1020,14 @@ func TestSiblingCannotUseSiblingSession(t *testing.T) {
 	// runs, even though the UserIDs match exactly.
 	code, _, _ := mcpPost(t, mux, sid, "child-secret-b", mcpTaskAddBody)
 	c.Eq(http.StatusForbidden, code, "sibling on sibling's session: got")
-	c.Eq(0, len(ledgerRows(t, ledger, tasks.ChildLedger("u-owner", "c-a"))), "sibling ride-along executed a tool")
+	c.Eq(0, len(ledgerRows(t, ledger, tasks.ChildLedger("u-owner", "c_a"))), "sibling ride-along executed a tool")
 
 	// Positive control: child A on its own session still executes.
 	code, _, msgs := mcpPost(t, mux, sid, "child-secret-a", mcpTaskAddBody)
 	c.Eq(http.StatusOK, code, "child A on its own session: got")
 	text, isErr := mcpResultText(t, msgs, 3)
 	c.False(isErr, "task_add failed for the session's own child: %s", text)
-	c.Eq(1, len(ledgerRows(t, ledger, tasks.ChildLedger("u-owner", "c-a"))), "child A's task_add did not reach its own ledger")
+	c.Eq(1, len(ledgerRows(t, ledger, tasks.ChildLedger("u-owner", "c_a"))), "child A's task_add did not reach its own ledger")
 }
 
 // TestMCPEntitlementIsOneSpelling pins mcpEntitled against every identity
@@ -1235,4 +1250,63 @@ func TestMCPFaceConversationListServesTheChildsOwnerCorpus(t *testing.T) {
 	filtered := mcpToolResultText(t, res)
 	c.StrContains(filtered, `"rows": []`, "the closed-only page is not empty")
 	c.NotStrContains(filtered, own, "the closed-only page leaked an unlinked conversation")
+}
+
+func TestTaskToolsRegisteredOnMCPFace(t *testing.T) {
+	a := assert.NewAborting(t)
+	face, store := mcpFaceFixture(t)
+	auth := server.NewUserTokenAuth(&mcpStubUsers{tokens: map[string]users.Identity{
+		"tok-user": {UserID: "u-owner", IsAdmin: true},
+	}}, "boot-test", time.Second)
+	auth.SetChildTokenLookup(func(token string) (string, string, bool) {
+		return "c_writer", "u-owner", token == "tok-child"
+	})
+	registerMCPChild(t, face.controller(), "u-owner", "c_writer")
+	mux := http.NewServeMux()
+	h := &server.Handler{}
+	h.MCPPath, h.MCP = face.Routes()
+	h.Mount(mux, auth.Middleware)
+	foreign, err := store.Add(t.Context(), tasks.Ledger{OwnerUserID: "u-foreign", Scope: "projects.demo"}, "", []tasks.NewTask{{Content: "foreign row"}})
+	a.NoError(err)
+	_, err = store.Add(t.Context(), tasks.Ledger{OwnerUserID: "u-foreign", Scope: "projects.secret"}, "", []tasks.NewTask{{Content: "secret row"}})
+	a.NoError(err)
+	_, err = store.Add(t.Context(), tasks.Ledger{Scope: "projects.unowned"}, "", []tasks.NewTask{{Content: "unowned row"}})
+	a.NoError(err)
+	const user = "tok-user"
+	userSID := mcpHandshake(t, mux, user)
+	call := func(token, sid, tool, args string) (string, bool) {
+		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, tool, args)
+		code, _, msgs := mcpPost(t, mux, sid, token, body)
+		a.Eq(http.StatusOK, code, tool)
+		return mcpResultText(t, msgs, 3)
+	}
+	text, failed := call(user, userSID, "task_add", `{"ledger":"projects.demo","items":[{"content":"our row"}]}`)
+	a.False(failed, "%s", text)
+	a.StrContains(text, "our row")
+	for _, token := range []string{user, "tok-child"} {
+		sid := userSID
+		if token != user {
+			sid = mcpHandshake(t, mux, token)
+		}
+		for _, tool := range []string{"task_list", "task_frontier"} {
+			text, failed := call(token, sid, tool, `{"ledger":"projects.demo"}`)
+			a.False(failed, "%s", text)
+			a.StrContains(text, "our row")
+			a.NotStrContains(text, "foreign row")
+		}
+		text, failed := call(token, sid, "task_ledgers", `{"under":"projects"}`)
+		a.False(failed, "%s", text)
+		a.StrContains(text, "projects.demo")
+		a.NotStrContains(text, "projects.secret")
+		a.NotStrContains(text, "projects.unowned")
+		// Compare distinct UUIDs without echoing the caller's own input.
+		var errorsSeen []string
+		for _, id := range []string{foreign[0].ID, "d68b1d4c-788a-4da2-acca-51f39bf65a66"} {
+			text, failed := call(token, sid, "task_block", fmt.Sprintf(`{"ledger":"projects.demo","ref":"1","blocked_by":[%q]}`, id))
+			a.True(failed, "%s", text)
+			a.StrContains(text, "no such handle")
+			errorsSeen = append(errorsSeen, strings.ReplaceAll(text, id, "<input>"))
+		}
+		a.Eq(errorsSeen[0], errorsSeen[1])
+	}
 }

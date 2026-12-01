@@ -158,7 +158,7 @@ rows = c.memory_tree("infra", depth=2, omit_body=True)  # collects all pages
 page = c.memory_tree_page("infra", limit=200, expired_only=True)
 if page.next_page_token:
     page = c.memory_tree_page("infra", limit=200, expired_only=True, page_token=page.next_page_token)
-paths = c.memory_paths("infra", depth=2)  # live counts by path
+paths = c.memory_paths("infra", depth=2)  # live-memory and task counts by path
 
 # Watch live changes in the caller's owner tree. Omit the prefix to watch all paths.
 # Subtree deletions also reach prefixes below the deleted root.

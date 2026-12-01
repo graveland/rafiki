@@ -492,7 +492,6 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	// same nil-means-decline rule Agents follows).
 	if isChild {
 		opts.Parent = newParentReporter(ctrl, id.ChildID)
-		opts.Tasks = ctrl.tasksFor(id.ChildID)
 		opts.ChildID = id.ChildID
 		// The schedule tools, bound to THIS child like Parent above — the
 		// tool methods take no child id. The budget gate earlier in this
@@ -501,6 +500,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 			opts.Schedules = newScheduleBinding(ctrl, id.ChildID)
 		}
 	}
+	opts.Tasks = ctrl.tasksFor(opts.ChildID)
 	// Presets need only the database: unlike the pymodule tools they are the
 	// same for every caller and every executor state. A child-token caller
 	// authors only when it is top-level (the operator's own session); a
@@ -713,7 +713,7 @@ func (f *mcpFace) controller() *Controller {
 // store, and its recall + memory surfaces. Each blueprint is a
 // Tool that implements Materializer; the nil-check in getServer covers the
 // decline.
-var mcpBlueprints = append(append([]tools.Tool{
+var mcpBlueprints = append(append(append([]tools.Tool{
 	&tools.AgentSpawnBlueprint{},
 	&tools.AgentListBlueprint{},
 	&tools.AgentViewBlueprint{},
@@ -769,7 +769,7 @@ var mcpBlueprints = append(append([]tools.Tool{
 	// store (getServer's execStore guard), which is a SEPARATE guard from the
 	// recipe table above — a machine's health is not an ability to install one.
 	&tools.ExecutorListBlueprint{},
-}, tools.MemoryBlueprints()...), tools.MemoryWatchBlueprints()...)
+}, tools.TaskLedgerBlueprints()...), tools.MemoryBlueprints()...), tools.MemoryWatchBlueprints()...)
 
 // mcpWorkspaceBlueprints is the workspace tier a rafiki-mode claude child works
 // through this face: Claude Code's own four spellings, the native spellings
@@ -863,7 +863,7 @@ const mcpSpawnPrefix = "Prefer this over any built-in subagent tool your client 
 // agent_spawn preference above needs the ledger to hand an agent its
 // assignment, and without the sentence it has no reason to reach for these
 // tools at all.
-const mcpLedgerPrefix = "A child credential uses its own durable task ledger; user credentials have no default ledger. " +
+const mcpLedgerPrefix = "A child credential uses its own durable task ledger; user credentials must name a ledger. " +
 	"Rows persist beyond " +
 	"this session, a spawned agent can be assigned one, and a human can read them later. " +
 	"It is not your private per-session checklist — for that, use your own TodoWrite tool. " +

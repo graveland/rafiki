@@ -65,18 +65,19 @@ as `rafiki memory mv --expect-source-id UUID`; a replacement at the same key
 is not moved.
 
 `rafiki memory paths --children` lists immediate child paths, including paths
-that have memories only deeper down. Each row counts all live memories below
-that child. `--children`, a positive `--page-size`, or `--page-token` requests
-one page, not an automatic walk. Re-run the same query with the displayed
+that have memories or task ledgers only deeper down. Each row reports separate
+counts of live memories and task rows across that child's subtree. Without
+`--children`, counts are for each stored path itself. `--children`, a positive
+`--page-size`, or `--page-token` requests one page, not an automatic walk. Re-run the same query with the displayed
 `--page-token` to load the next page. In paged mode, `-j` and `-J` return the
 whole page with its continuation token when there is a next page.
 
 To remove a subtree, use the selected row's aggregate from `memory paths
---children` on its parent. It includes every live entry at and below the
-selected path, even if entries exist only deeper down. The browser uses the
+--children` on its parent. Its `memories` count includes every live memory at and below the selected
+path, even if memories exist only deeper down. Task rows are not deleted. The browser uses the
 same aggregate without an extra listing. For agents, call `memory_paths` with
-`prefix` set to the target and no depth limit, then sum the live counts for
-all returned stored paths at and below that target. The agent tool reports
+`prefix` set to the target and no depth limit, then sum only the live
+memory counts for all returned stored paths at and below that target. The agent tool reports
 per-stored-path counts, not child aggregates. `--expect-count` (tool:
 `expect_count`) is mandatory,
 including when the expected count is zero. The daemon locks and counts the live
@@ -96,6 +97,22 @@ On success `actualCount` is absent, and `deleted` can be omitted for zero.
 Conversation-derived hits follow the credential — an admin's `rafiki recall`
 sees every user's conversations, a user's only their own — while memories
 are always the caller's own, admin included.
+
+## Project task ledgers
+
+Use a shared scope such as `projects.rafiki.memory_v2` as the `ledger`
+argument to work from the same task list as other agents of your owner.
+Without a scope, agent calls use `child.<child_id>`; a user credential needs
+an explicit scope. `task_ledgers` discovers owned scopes, `task_frontier`
+selects available work, and `task_claim` claims it as the calling agent.
+
+Keep project map notes under the ledger path and unknowns (fog) under
+`<ledger>.fog`. Keep notes and discussion for a task under
+`<ledger>.tasks.<handle>`. Save decisions with `task_update` by passing
+`resolution` alongside `status: completed`, or on its own to leave the status
+unchanged. The decision becomes the `resolution` memory at that task path.
+Put the decision itself on the first line so it is visible in tree previews.
+
 
 ## Watch memory changes
 

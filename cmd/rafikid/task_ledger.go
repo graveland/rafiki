@@ -4,11 +4,13 @@ package main
 
 import (
 	"strings"
+	"time"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/tasks"
 )
 
@@ -29,7 +31,17 @@ func (c *Controller) tasksFor(childID string) tasks.Store {
 		return nil
 	}
 	return tasks.Notifying(c.tasks, func(n tasks.Notice) {
-		c.publishTasksChanged(childID, n)
+		if childID != "" {
+			c.publishTasksChanged(childID, n)
+		}
+		at := time.Now()
+		for _, t := range n.Tasks {
+			c.publishTreeChange(recall.Change{
+				Kind: "task", OwnerUserID: n.Ledger.OwnerUserID,
+				Path: n.Ledger.Scope + ".tasks." + t.Handle, Name: t.Name,
+				Op: n.Kind, WriterChildID: childID, FirstLine: t.Content, At: at,
+			})
+		}
 	})
 }
 

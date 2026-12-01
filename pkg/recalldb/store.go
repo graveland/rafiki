@@ -429,21 +429,33 @@ func (s *Store) readMemory(ctx context.Context, bump bool, where string, args ..
 
 func memorySubtree(owner, prefix string, depth int) *sqlb {
 	b := new(sqlb)
-	b.WriteString(`owner_user_id = ` + b.arg(owner) + `::uuid AND deleted_at IS NULL`)
-	rootLevel := "0"
-	if prefix != "" {
-		path := b.arg(prefix) + `::ltree`
-		b.WriteString(` AND path <@ ` + path)
-		rootLevel = `nlevel(` + path + `)`
-	}
-	if depth > 0 {
-		b.WriteString(` AND nlevel(path) <= ` + rootLevel + ` + ` + b.arg(int64(depth)) + `::bigint`)
-	}
+	b.WriteString(subtreePredicate(b, "path", owner, prefix, depth) + ` AND deleted_at IS NULL`)
 	return b
 }
 
-// MemoryPaths counts live memories on each path under prefix, or under the root
-// when prefix is empty.
+// subtreePredicate uses a SQL identifier supplied by the caller, never user input.
+func subtreePredicate(b *sqlb, column, owner, prefix string, depth int) string {
+	where := `owner_user_id = ` + b.arg(owner) + `::uuid`
+	rootLevel := "0"
+	if prefix != "" {
+		path := b.arg(prefix) + `::ltree`
+		where += ` AND ` + column + ` <@ ` + path
+		rootLevel = `nlevel(` + path + `)`
+	}
+	if depth > 0 {
+		where += ` AND nlevel(` + column + `) <= ` + rootLevel + ` + ` + b.arg(int64(depth)) + `::bigint`
+	}
+	return where
+}
+
+// pathSources projects each source in the same namespace without joining rows
+// on path: multiple memories and tasks at one path must not multiply counts.
+func pathSources(b *sqlb, owner, prefix string, depth int) string {
+	return `(SELECT path, updated_at, id, false AS is_task FROM conversations.memory WHERE ` + b.String() + `
+		UNION ALL SELECT scope, updated_at, id, true FROM conversations.tasks WHERE ` + subtreePredicate(b, "scope", owner, prefix, depth) + `) AS entries`
+}
+
+// MemoryPaths counts live memories and task rows on each stored path under prefix.
 func (s *Store) MemoryPaths(ctx context.Context, owner, prefix string, depth int) ([]recall.PathCount, error) {
 	if owner == "" {
 		return nil, recall.ErrNoOwner
@@ -454,7 +466,9 @@ func (s *Store) MemoryPaths(ctx context.Context, owner, prefix string, depth int
 		}
 	}
 	b := memorySubtree(owner, prefix, depth)
-	rows, err := s.pool.Query(ctx, `SELECT path::text, count(*), max(updated_at) FROM conversations.memory WHERE `+b.String()+` GROUP BY path ORDER BY conversations.memory.path`, b.args...)
+	sources := pathSources(b, owner, prefix, depth)
+	rows, err := s.pool.Query(ctx, `SELECT path::text, count(*) FILTER (WHERE NOT is_task), count(*) FILTER (WHERE is_task), max(updated_at)
+		FROM `+sources+` GROUP BY path ORDER BY entries.path`, b.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -462,7 +476,7 @@ func (s *Store) MemoryPaths(ctx context.Context, owner, prefix string, depth int
 	var out []recall.PathCount
 	for rows.Next() {
 		var p recall.PathCount
-		if err := rows.Scan(&p.Path, &p.Memories, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.Path, &p.Memories, &p.Tasks, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)

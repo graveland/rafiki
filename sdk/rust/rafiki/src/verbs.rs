@@ -43,8 +43,8 @@ impl Client {
     }
 
     /// Read one path-index page without following its continuation. Set
-    /// `children` for subtree aggregates and `include_memories` for direct
-    /// previews in the same page. Otherwise set a positive `limit` to opt
+    /// `children` for subtree aggregates of live memories and task rows,
+    /// and `include_memories` for direct previews in the same page. Otherwise set a positive `limit` to opt
     /// in to paging the original stored-path index. A timed-out page read
     /// returns Connect `deadline_exceeded` with `memory path page timed out`.
     /// An expired caller deadline on an unpaged request has the same code

@@ -113,6 +113,11 @@ var tierByTool = map[string]Tier{
 	// Daemon — network, database, and the agent tree.
 	"webfetch":         TierDaemon,
 	"websearch":        TierDaemon,
+	"task_frontier":    TierDaemon,
+	"task_claim":       TierDaemon,
+	"task_release":     TierDaemon,
+	"task_block":       TierDaemon,
+	"task_ledgers":     TierDaemon,
 	"task_add":         TierDaemon,
 	"task_update":      TierDaemon,
 	"task_drop":        TierDaemon,

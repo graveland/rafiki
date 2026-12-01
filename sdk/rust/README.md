@@ -605,7 +605,8 @@ on the same query until the response token is empty. Pages are live, not a
 snapshot. Use `MoveMemoryRequest.expect_source_id: Some(id)` to refuse a
 missing or replaced source with `failed_precondition`.
 
-`Client::memory_paths_page` sends one `MemoryPathsRequest`. With `children`
+`Client::memory_paths_page` sends one `MemoryPathsRequest`. Paths report
+separate counts for live memories and task rows. With `children`
 and `include_memories` set, it returns up to 200 child paths and direct
 memory previews combined, paths first. Repeat the query with `page_token`
 from `next_page_token` to fetch one more page. An empty token ends the walk.

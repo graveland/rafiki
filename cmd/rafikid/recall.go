@@ -396,7 +396,7 @@ func (b *recallBinding) MemoryPaths(ctx context.Context, prefix string, depth in
 	}
 	var out strings.Builder
 	for _, p := range paths {
-		fmt.Fprintf(&out, "%s  %d memories  updated %s\n", p.Path, p.Memories, p.UpdatedAt.UTC().Format(time.RFC3339))
+		fmt.Fprintf(&out, "%s  %d memories  %d tasks  updated %s\n", p.Path, p.Memories, p.Tasks, p.UpdatedAt.UTC().Format(time.RFC3339))
 	}
 	return strings.TrimSuffix(out.String(), "\n"), nil
 }

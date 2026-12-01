@@ -1043,7 +1043,7 @@ class Client:
         return self._call("VerifyMemory", req, _gen.control_pb.VerifyMemoryResponse).memory
 
     def memory_paths(self, prefix: str = "", *, depth: int = 0) -> "list[_gen.control_pb.MemoryPath]":
-        """List all stored paths and unfiltered live counts under ``prefix``.
+        """List stored paths with counts of live memories and task rows under ``prefix``.
 
         An expired caller deadline returns ``deadline_exceeded`` without a
         page timeout message.
@@ -1057,8 +1057,8 @@ class Client:
     ) -> _gen.control_pb.MemoryPathsResponse:
         """Fetch one page, never automatically following the token.
 
-        ``children=True`` groups immediate child paths and counts all live
-        memories below each. With ``include_memories=True``, direct memory
+        ``children=True`` groups immediate child paths and counts live memories
+        and task rows separately across each subtree. With ``include_memories=True``, direct memory
         previews follow the paths in the same page. Pass ``next_page_token``
         to fetch another page. An empty token means there is no next page.
         A page read that times out raises ``ConnectError`` with code

@@ -100,9 +100,9 @@ func (s *Store) memoryPathsPage(ctx context.Context, owner, prefix string, o rec
 	err = withTreePageSnapshot(ctx, s.pool, treePageTimeout, func(tx pgx.Tx) error {
 		var last pathsCursor
 		var more bool
-		if !cursor.direct {
+		if cursor.phase != pathsDirect {
 			var err error
-			last, more, err = readPathGroups(ctx, tx, owner, prefix, o.Children, b, cursor.id, limit, &budget, &page)
+			last, more, err = readPathGroups(ctx, tx, owner, prefix, o, b, cursor, limit, &budget, &page)
 			if err != nil {
 				return err
 			}
@@ -110,13 +110,13 @@ func (s *Store) memoryPathsPage(ctx context.Context, owner, prefix string, o rec
 		// Direct memories follow all paths. If paths fill this page, only
 		// test whether there is a direct row to continue to.
 		if !more && o.IncludeMemories {
-			directLast, directMore, err := readDirectPreviews(ctx, tx, owner, prefix, cursor.id, cursor.direct, limit-len(page.Paths), &budget, &page)
+			directLast, directMore, err := readDirectPreviews(ctx, tx, owner, prefix, cursor.id, cursor.phase == pathsDirect, limit-len(page.Paths), &budget, &page)
 			if err != nil {
 				return err
 			}
 			more = directMore
 			if directLast != uuid.Nil {
-				last = pathsCursor{direct: true, id: directLast}
+				last = pathsCursor{phase: pathsDirect, id: directLast}
 			}
 		}
 		if more {
@@ -130,34 +130,38 @@ func (s *Store) memoryPathsPage(ctx context.Context, owner, prefix string, o rec
 	return page, nil
 }
 
-func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, children bool, b *sqlb, anchor uuid.UUID, limit int, budget *int, page *recall.PathsPage) (pathsCursor, bool, error) {
-	key := "memory.path"
-	if children {
+func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, o recall.PathsOpts, b *sqlb, anchor pathsCursor, limit int, budget *int, page *recall.PathsPage) (pathsCursor, bool, error) {
+	sources := pathSources(b, owner, prefix, o.Depth)
+	key := "entries.path"
+	where := "true"
+	if o.Children {
 		level := `nlevel(` + b.arg(prefix) + `::ltree)`
-		b.WriteString(` AND nlevel(path) > ` + level)
+		where = `nlevel(path) > ` + level
 		key = `CASE WHEN nlevel(path) > ` + level + ` THEN subpath(path, 0, ` + level + ` + 1) END`
 	}
-	where := b.String()
-	if anchor != uuid.Nil {
-		// An immutable tombstone can still stand for its original path group.
+	if anchor.id != uuid.Nil {
+		// Memory tombstones and dropped tasks retain the original order key.
 		var orderKey string
-		keySQL := "path"
-		if children {
-			keySQL = `subpath(path, 0, nlevel($3::ltree) + 1)`
+		table, column := "conversations.memory", "path"
+		if anchor.phase == pathsTaskGroup {
+			table, column = "conversations.tasks", "scope"
 		}
-		args := []any{owner, anchor}
-		if children {
+		keySQL := column
+		args := []any{owner, anchor.id}
+		if o.Children {
+			keySQL = `subpath(` + column + `, 0, nlevel($3::ltree) + 1)`
 			args = append(args, prefix)
 		}
-		if err := tx.QueryRow(ctx, `SELECT `+keySQL+`::text FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid`, args...).Scan(&orderKey); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT `+keySQL+`::text FROM `+table+` WHERE owner_user_id = $1::uuid AND id = $2::uuid`, args...).Scan(&orderKey); err != nil {
 			return pathsCursor{}, false, pathsAnchorError(err)
 		}
 		where += ` AND ` + key + ` > ` + b.arg(orderKey) + `::ltree`
 	}
-	// Read one extra group to distinguish a full final page from a continuation.
-	// No body or metadata participates in grouping.
-	rows, err := tx.Query(ctx, `SELECT (`+key+`)::text, count(*), max(updated_at), min(id::text)::uuid
-		FROM conversations.memory WHERE `+where+` GROUP BY `+key+` ORDER BY `+key+` LIMIT `+b.arg(limit+1), b.args...)
+	// Prefer an immutable memory anchor on mixed groups, and use a task UUID
+	// where there is no memory. No body or metadata participates in grouping.
+	rows, err := tx.Query(ctx, `SELECT (`+key+`)::text, count(*) FILTER (WHERE NOT is_task), count(*) FILTER (WHERE is_task), max(updated_at),
+		coalesce(min(id::text) FILTER (WHERE NOT is_task), min(id::text))::uuid
+		FROM `+sources+` WHERE `+where+` GROUP BY `+key+` ORDER BY `+key+` LIMIT `+b.arg(limit+1), b.args...)
 	if err != nil {
 		return pathsCursor{}, false, err
 	}
@@ -170,7 +174,7 @@ func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, childr
 		}
 		var p recall.PathCount
 		var id uuid.UUID
-		if err := rows.Scan(&p.Path, &p.Memories, &p.UpdatedAt, &id); err != nil {
+		if err := rows.Scan(&p.Path, &p.Memories, &p.Tasks, &p.UpdatedAt, &id); err != nil {
 			return pathsCursor{}, false, err
 		}
 		size := 128 + 6*len(p.Path)
@@ -183,7 +187,10 @@ func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, childr
 		}
 		*budget -= size
 		page.Paths = append(page.Paths, p)
-		last.id = id
+		last = pathsCursor{phase: pathsMemoryGroup, id: id}
+		if p.Memories == 0 {
+			last.phase = pathsTaskGroup
+		}
 	}
 	return last, false, rows.Err()
 }
@@ -248,9 +255,15 @@ func pathsAnchorError(err error) error {
 // The cursor stores only the phase, a representative immutable row ID and a
 // MAC. It allocates no server-side pagination state and is local to this daemon.
 type pathsCursor struct {
-	direct bool
-	id     uuid.UUID
+	phase byte
+	id    uuid.UUID
 }
+
+const (
+	pathsMemoryGroup byte = iota
+	pathsDirect
+	pathsTaskGroup
+)
 
 var pathsCursorKey = rand.Text()
 
@@ -265,9 +278,7 @@ func pathsCursorMAC(scope [sha256.Size]byte, data []byte) []byte {
 
 func encodePathsCursor(cursor pathsCursor, scope [sha256.Size]byte) string {
 	var data [pathsCursorBytes]byte
-	if cursor.direct {
-		data[0] = 1
-	}
+	data[0] = cursor.phase
 	copy(data[1:17], cursor.id[:])
 	copy(data[17:], pathsCursorMAC(scope, data[:17]))
 	return base64.RawURLEncoding.EncodeToString(data[:])
@@ -278,8 +289,8 @@ func decodePathsCursor(token string, scope [sha256.Size]byte, includeMemories bo
 		return pathsCursor{}, errPathsCursor
 	}
 	data, err := base64.RawURLEncoding.Strict().DecodeString(token)
-	if err != nil || len(data) != pathsCursorBytes || data[0] > 1 || data[0] == 1 && !includeMemories || !hmac.Equal(data[17:], pathsCursorMAC(scope, data[:17])) {
+	if err != nil || len(data) != pathsCursorBytes || data[0] > pathsTaskGroup || data[0] == pathsDirect && !includeMemories || !hmac.Equal(data[17:], pathsCursorMAC(scope, data[:17])) {
 		return pathsCursor{}, errPathsCursor
 	}
-	return pathsCursor{direct: data[0] == 1, id: uuid.UUID(data[1:17])}, nil
+	return pathsCursor{phase: data[0], id: uuid.UUID(data[1:17])}, nil
 }

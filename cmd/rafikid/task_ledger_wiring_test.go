@@ -24,8 +24,8 @@ import (
 // The wiring tests use one owner and two Claude children.
 const (
 	taskLedgerWiringUser = "u-alice"
-	taskLedgerChildA     = "c_claude_a"
-	taskLedgerChildB     = "c_claude_b"
+	taskLedgerChildA     = "c_claudeA"
+	taskLedgerChildB     = "c_claudeB"
 )
 
 // taskLedgerWiringFace builds the real MCP face over a running Controller with

@@ -1077,12 +1077,13 @@ as its previews, not from a Control page.
 ### Memory path pages
 
 `MemoryPathsRequest` with only `prefix` and `depth` retains the complete
-stored-path index. Each row counts only the live memories stored at that path.
-A positive `limit` opts into paging the stored-path index. Set `children`
-with `depth=0` instead to group live memories by immediate child of `prefix`.
-For example, `prefix=work` returns `work.infra` if the only matching memory
-is at `work.infra.postgres`. Each child reports its full dot path, its whole
-subtree's live memory count and latest `updated_at`, and `tasks=0`.
+stored-path index. Each row counts live memories and task rows stored at that
+path. A positive `limit` opts into paging the stored-path index. Set
+`children` with `depth=0` instead to group both sources by immediate child of
+`prefix`. For example, `prefix=work` returns `work.infra` if the only matching
+row is at `work.infra.postgres`, even if it is a task with no memory at that
+path. Each child reports its full dot path, its whole subtree's live memory
+and task counts separately, and the latest `updated_at` across both sources.
 The empty prefix lists the owner's top-level groups.
 
 For a node expansion or root open, send **one** `MemoryPaths` request with
@@ -1128,14 +1129,17 @@ target. If the response contains `actual_count`, nothing was deleted. Show the
 new count and require fresh explicit confirmation before retrying; do not retry
 automatically. A same-count change is not detected.
 
-`TreeChange` carries `kind` (`memory`), `path`, `name`, `op`,
-`writer_child_id` (empty for a user), `first_line` (at most 120 runes, empty
-for deletions) and `at` (a protobuf timestamp). The operations are `put`,
+`TreeChange` carries `kind` (`memory` or `task`), `path`, `name`, `op`,
+`writer_child_id` (empty for a user), `first_line`, and `at` (a protobuf
+timestamp). For memories, `first_line` is at most 120 runes and empty for
+deletions. The memory operations are `put`,
 `edit`, `append`, `delete`, `move`, `copy` and `delete_tree`. A move sends a
 source deletion and a destination change. A subtree deletion uses the subtree
 root path and an empty name. Within the same owner, that one change reaches
 prefixes above, at, or below the deleted root, regardless of which memories
-existed. Reads and verification-only writes send nothing.
+existed. Task tool changes use `<ledger>.tasks.<handle>` as the path, the
+task name and content as `name` and `first_line`, and the task notice kind
+as `op`. Reads and verification-only writes send nothing.
 The stream sees changes on the serving daemon only; refresh the tree on
 reconnect. Like `StreamEvents`, an established child-token stream continues
 when the child closes, still scoped to its owner's tree. Persistent child
@@ -3809,7 +3813,7 @@ transport error, and never a successful result carrying the text.
 | `memory_edit` | Replace one unique, non-empty exact match under a row lock |
 | `memory_append` | Append text, creating the memory if it is absent |
 | `memory_verify` | Record that a memory is still true without changing its body or version |
-| `memory_paths` | List paths and memory counts under an optional prefix, without bodies |
+| `memory_paths` | List paths and memory/task counts under an optional prefix, without bodies |
 | `memory_tree` | Outline a subtree with first lines, sizes and versions; never fetch full bodies; whole lines up to 20,000 characters including the exact omitted-count footer |
 | `memory_move` | Move a memory to an unoccupied path/name, tombstoning its source |
 | `memory_copy` | Copy a memory to an unoccupied path/name, keeping its source |

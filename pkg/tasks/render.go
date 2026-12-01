@@ -164,6 +164,9 @@ func Render(all []Task, includeDropped bool) string {
 		}
 		depth := strings.Count(t.Handle, ".")
 		fmt.Fprintf(&sb, "%s%s %s %s", strings.Repeat("  ", depth), t.Handle, icon(t.Status), t.Content)
+		if t.Name != "" {
+			fmt.Fprintf(&sb, " [%s]", t.Name)
+		}
 		if t.Assignee != "" {
 			fmt.Fprintf(&sb, " [@%s]", t.Assignee)
 		}

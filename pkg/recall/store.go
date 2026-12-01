@@ -149,7 +149,7 @@ type PathsPage struct {
 type PathCount struct {
 	Path      string
 	Memories  int
-	Tasks     int // 0 until task ledgers share the namespace
+	Tasks     int
 	UpdatedAt time.Time
 }
 
