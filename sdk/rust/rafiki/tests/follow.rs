@@ -166,10 +166,11 @@ async fn a_truncated_stream_reopens_from_its_cursor() {
         ordinal_of(&next_item(&mut follow).await.expect("1")),
         Some(1)
     );
-    assert_eq!(
-        ordinal_of(&next_item(&mut follow).await.expect("2")),
-        Some(2)
-    );
+    let Followed::Event(second) = next_item(&mut follow).await.expect("2") else {
+        panic!("expected the second event before interruption");
+    };
+    assert_eq!(second.ordinal, Some(2));
+    let second_ts = second.ts.expect("the second event has a timestamp");
     match next_item(&mut follow).await.expect("an interruption") {
         Followed::Interrupted {
             attempt,
@@ -199,7 +200,7 @@ async fn a_truncated_stream_reopens_from_its_cursor() {
     assert_eq!(cursor.ordinals.get("c_1"), Some(&2));
     assert_eq!(
         cursor.floor,
-        future_event("c_1", 2).ts,
+        Some(second_ts),
         "the floor is the newest server time seen"
     );
 }
