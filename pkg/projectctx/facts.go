@@ -2,7 +2,8 @@ package projectctx
 
 // Facts is what project matching reads from a working directory. It is gathered
 // where the directory lives (an executor, or the CLI's own host) and carries no
-// credentials: remote URLs have their userinfo removed before they are stored here.
+// remote URL userinfo: it is removed, or the remote is omitted if the
+// credential boundary is ambiguous.
 type Facts struct {
 	Cwd              string
 	InGit            bool
@@ -19,7 +20,8 @@ type Remote struct {
 	URL  string
 }
 
-// Marker is one `rafiki-project: <slug>` line found in an instruction file.
+// Marker is the first `rafiki-project: <slug>` line in the first 64 KiB
+// of a regular instruction file. Only complete lines are considered.
 // Facts.Markers is ordered deepest directory first, and within one directory
 // CLAUDE.md before AGENTS.md.
 type Marker struct {

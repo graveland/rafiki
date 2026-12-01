@@ -203,3 +203,25 @@ func TestTaskLedgerScopeRefusesAutoLoad(t *testing.T) {
 		c.ErrorIs(err, tc.want, "ledger %q", tc.scope)
 	}
 }
+
+func TestTaskUpdateRefusesLegacyAutoLoadResolutionBeforeEffects(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := tasks.NewMemoryStore()
+	ledger := tasks.Ledger{OwnerUserID: "owner", Scope: "projects.demo.auto-load.legacy"}
+	_, err := store.Add(t.Context(), ledger, "", []tasks.NewTask{{Content: "keep"}, {Content: "decide"}})
+	c.NoError(err)
+	binding := &fakeRecallBinding{}
+	reg := DefaultBlueprint.MaterializeAll(ToolOpts{Tasks: store, OwnerUserID: ledger.OwnerUserID, Recall: binding})
+	_, err = reg.Execute(t.Context(), "task_update", json.RawMessage(`{"ledger":"projects.demo.auto-load.legacy","changes":[{"handle":"1","name":"changed"},{"handle":"2","status":"completed","resolution":"decision"}]}`))
+	c.ErrorIs(err, recall.ErrInvalidPath)
+	c.Eq("", binding.putPath)
+	rows, err := store.List(t.Context(), tasks.ListFilter{Ledger: &ledger})
+	c.NoError(err)
+	c.Eq("", rows[0].Name)
+	c.Eq(tasks.StatusPending, rows[1].Status)
+	out, err := reg.Execute(t.Context(), "task_list", json.RawMessage(`{"ledger":"projects.demo.auto-load.legacy"}`))
+	c.NoError(err)
+	c.StrContains(out.Text, "decide")
+	_, err = reg.Execute(t.Context(), "task_update", json.RawMessage(`{"ledger":"projects.demo.auto-load.legacy","changes":[{"handle":"1","status":"completed"}]}`))
+	c.NoError(err)
+}

@@ -31,6 +31,8 @@ func TestMemoryWatchToolsRejectInvalidPrefix(t *testing.T) {
 			_, err := tool.Execute(t.Context(), input)
 			ck.ErrorIs(err, recall.ErrInvalidPath)
 		}
+		_, err = tool.Execute(t.Context(), ToolInput(`{"prefix":"shared.x"}`))
+		ck.ErrorIs(err, recall.ErrReservedPath)
 	}
 }
 

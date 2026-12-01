@@ -259,3 +259,20 @@ func TestTaskLedgerScopeRefusesAutoLoad(t *testing.T) {
 		c.ErrorIs(err, tc.want, "ledger %q", tc.scope)
 	}
 }
+
+func TestLedgerListingsRefuseSharedPrefixes(t *testing.T) {
+	c := assert.NewAborting(t)
+	var s Server
+	s.SetTaskLedgerSource(func(context.Context) TaskLedgerBinding {
+		t.Fatal("invalid scope reached the ledger binding")
+		return TaskLedgerBinding{}
+	})
+	for _, scope := range []string{"shared", "shared.x"} {
+		_, err := s.ListLedgers(t.Context(), connect.NewRequest(&rafikiv1.ListLedgersRequest{Under: scope}))
+		c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+		c.ErrorIs(err, recall.ErrReservedPath)
+		_, err = s.ListTasks(t.Context(), connect.NewRequest(&rafikiv1.ListTasksRequest{ScopeUnder: scope}))
+		c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+		c.ErrorIs(err, recall.ErrReservedPath)
+	}
+}

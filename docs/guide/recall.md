@@ -117,6 +117,13 @@ for memory keys, memory watches, or `rafiki recall --under`.
 
 Do not use `shared` or its descendants as ledger scopes. A new task also cannot
 be added to a ledger with an exact `auto-load` label anywhere in its scope.
+Existing `auto-load` ledgers remain readable and can be updated without a
+resolution; `task_update` rejects a batch that would save a resolution there.
+
+The migration that reserves `shared` stops if any task ledger is already at
+or below that root. Before retrying the upgrade, stop old writers, back up the
+DB, and have an operator relocate each affected ledger intact to a valid,
+unused scope. The migration neither relocates nor deletes tasks.
 
 The [cockpit tree browser](cockpit.md#browsing-memories) can browse and edit
 these ledgers when the profile has a user owner. Task-only scopes are visible

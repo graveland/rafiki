@@ -107,3 +107,21 @@ func TestWatchTreeRefusalDoesNotAdvertiseReady(t *testing.T) {
 	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(stream.Err()))
 	ck.Eq("", stream.ResponseHeader().Get(protocol.WatchTreeReadyHeader))
 }
+
+func TestWatchTreeRefusesSharedPrefix(t *testing.T) {
+	c := assert.NewAborting(t)
+	s := NewServer(nil)
+	s.SetTreeWatcher(testTreeWatcher(func(context.Context, string) (TreeSubscription, error) {
+		t.Error("shared prefix reached the watcher")
+		return TreeSubscription{}, connect.NewError(connect.CodeInternal, nil)
+	}))
+	client := watchClient(t, s)
+	for _, prefix := range []string{"shared", "shared.x"} {
+		stream, err := client.WatchTree(t.Context(), connect.NewRequest(&rafikiv1.WatchTreeRequest{Prefix: prefix}))
+		c.NoError(err)
+		c.False(stream.Receive())
+		c.Eq(connect.CodeInvalidArgument, connect.CodeOf(stream.Err()))
+		c.Eq("", stream.ResponseHeader().Get(protocol.WatchTreeReadyHeader))
+		c.NoError(stream.Close())
+	}
+}

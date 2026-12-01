@@ -178,6 +178,28 @@ func TestRecallErrorMapping(t *testing.T) {
 			},
 		},
 		{
+			name:    "reserved memory path",
+			err:     fmt.Errorf("put: %w", recall.ErrReservedPath),
+			want:    connect.CodeInvalidArgument,
+			wantErr: recall.ErrReservedPath,
+			fn: func(s *Server, f *fakeRecall, mgrErr error) error {
+				f.putErr = mgrErr
+				_, err := s.PutMemory(context.Background(), connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "shared.x", Name: "b"}))
+				return err
+			},
+		},
+		{
+			name:    "reserved recall prefix",
+			err:     fmt.Errorf("search: %w", recall.ErrReservedPath),
+			want:    connect.CodeInvalidArgument,
+			wantErr: recall.ErrReservedPath,
+			fn: func(s *Server, f *fakeRecall, mgrErr error) error {
+				f.recallErr = mgrErr
+				_, err := s.Recall(context.Background(), connect.NewRequest(&rafikiv1.RecallRequest{Query: "term", Under: "shared.x"}))
+				return err
+			},
+		},
+		{
 			name:    "invalid path",
 			err:     fmt.Errorf("put: %w", recall.ErrInvalidPath),
 			want:    connect.CodeInvalidArgument,

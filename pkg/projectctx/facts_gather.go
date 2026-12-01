@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // LoadFacts gathers project matching inputs on the host that holds cwd.
@@ -29,9 +32,12 @@ func LoadFacts(ctx context.Context, cwd string) (Facts, error) {
 	if err := loadGitFacts(ctx, &f); err != nil {
 		return Facts{}, err
 	}
-	f.Markers = loadMarkers(cwd, nil)
+	f.Markers = loadMarkers(ctx, cwd, nil)
 	if f.InGit && f.GitToplevel != "" && !sameDir(cwd, f.GitToplevel) {
-		f.Markers = loadMarkers(f.GitToplevel, f.Markers)
+		f.Markers = loadMarkers(ctx, f.GitToplevel, f.Markers)
+	}
+	if err := ctx.Err(); err != nil {
+		return Facts{}, err
 	}
 	return f, nil
 }
@@ -78,7 +84,9 @@ func loadGitFacts(ctx context.Context, f *Facts) error {
 		key, rawURL, ok := strings.Cut(record, "\n")
 		if ok {
 			name := strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".url")
-			f.Remotes = append(f.Remotes, Remote{Name: name, URL: redactRemoteUserinfo(rawURL)})
+			if clean := redactRemoteUserinfo(rawURL); clean != "" {
+				f.Remotes = append(f.Remotes, Remote{Name: name, URL: clean})
+			}
 		}
 	}
 	slices.SortStableFunc(f.Remotes, func(a, b Remote) int { return strings.Compare(a.Name, b.Name) })
@@ -87,7 +95,12 @@ func loadGitFacts(ctx context.Context, f *Facts) error {
 
 func factsGit(ctx context.Context, cwd string, args ...string) (out, stderr string, err error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", cwd}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+	// The cwd, not a repository inherited from the launching shell, owns these facts.
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		return key == "GIT_DIR" || key == "GIT_WORK_TREE" || key == "GIT_COMMON_DIR"
+	})
+	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
 	data, err := cmd.Output()
 	if err == nil {
 		return strings.TrimSuffix(string(data), "\n"), "", nil
@@ -114,27 +127,88 @@ func redactRemoteUserinfo(raw string) string {
 		if end < 0 {
 			end = len(rest)
 		}
-		if at := strings.LastIndexByte(rest[:end], '@'); at >= 0 {
-			return scheme + "://" + rest[at+1:]
+		// A raw @ after the authority is ambiguous: a malformed password may
+		// have ended the authority early. Do not forward any part of that URL.
+		if strings.ContainsRune(rest[end:], '@') {
+			return ""
 		}
-	} else if at := strings.IndexByte(raw, '@'); at >= 0 &&
-		!strings.ContainsRune(raw[:at], '/') && strings.ContainsRune(raw[:at], ':') {
-		return raw[at+1:]
+		if at := strings.LastIndexByte(rest[:end], '@'); at >= 0 {
+			raw = scheme + "://" + rest[at+1:]
+		}
+		if u, err := url.Parse(raw); err != nil || u.Host == "" && !strings.EqualFold(scheme, "file") {
+			return ""
+		}
+	} else if colon, at := strings.IndexByte(raw, ':'), strings.IndexByte(raw, '@'); colon >= 0 && colon < at &&
+		!strings.ContainsRune(raw[:colon], '/') {
+		// This can be a password before the host in scp-like syntax. A slash
+		// before the last @ makes the host boundary ambiguous.
+		lastAt := strings.LastIndexByte(raw, '@')
+		if strings.ContainsRune(raw[:lastAt], '/') {
+			return ""
+		}
+		return raw[lastAt+1:]
 	}
 	return raw
 }
 
-func loadMarkers(dir string, markers []Marker) []Marker {
+const markerByteLimit = 64 << 10
+
+type markerReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r markerReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
+func readMarkerFile(ctx context.Context, path string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Avoid opening devices. Use nonblocking open and check the opened file
+	// too, in case a path or its symlink target changed after Stat.
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err = f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, err
+	}
+	return io.ReadAll(io.LimitReader(markerReader{ctx, f}, markerByteLimit+1))
+}
+
+func loadMarkers(ctx context.Context, dir string, markers []Marker) []Marker {
 	for _, file := range []string{"CLAUDE.md", "AGENTS.md"} {
 		path := filepath.Join(dir, file)
-		content, err := os.ReadFile(path)
+		if ctx.Err() != nil {
+			break
+		}
+		content, err := readMarkerFile(ctx, path)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
+			if ctx.Err() == nil && !errors.Is(err, os.ErrNotExist) {
 				slog.Warn("failed to read project marker file", "path", path, "error", err)
 			}
 			continue
 		}
-		for line := range strings.SplitSeq(string(content), "\n") {
+		text := string(content)
+		if len(text) > markerByteLimit {
+			// Do not interpret a partial line as a different, valid marker.
+			text = text[:strings.LastIndexByte(text[:markerByteLimit], '\n')+1]
+		}
+		for line := range strings.SplitSeq(text, "\n") {
 			if slug, ok := strings.CutPrefix(strings.TrimSpace(line), "rafiki-project:"); ok {
 				markers = append(markers, Marker{Dir: dir, File: file, Slug: strings.TrimSpace(slug)})
 				break

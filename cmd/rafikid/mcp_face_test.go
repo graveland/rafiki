@@ -1324,3 +1324,25 @@ func TestTaskToolsRegisteredOnMCPFace(t *testing.T) {
 		a.Eq(errorsSeen[0], errorsSeen[1])
 	}
 }
+
+func TestMCPTaskUpdateRefusesLegacyAutoLoadResolution(t *testing.T) {
+	c := assert.NewAborting(t)
+	face, store := mcpFaceFixture(t)
+	ledger := tasks.Ledger{OwnerUserID: "u-owner", Scope: "projects.demo.auto-load"}
+	_, err := store.Add(t.Context(), ledger, "", []tasks.NewTask{{Content: "legacy row"}})
+	c.NoError(err)
+	cs := mcpConnect(t, face.getServer(mcpRequestFor(ledger.OwnerUserID)))
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "task_update", Arguments: map[string]any{
+		"ledger": ledger.Scope, "changes": []map[string]any{{"handle": "1", "name": "changed", "status": "completed", "resolution": "decision"}},
+	}})
+	c.NoError(err)
+	c.True(res.IsError)
+	c.StrContains(mcpToolResultText(t, res), "may not contain an auto-load label")
+	rows := ledgerRows(t, store, ledger)
+	c.Eq("", rows[0].Name)
+	c.Eq(tasks.StatusPending, rows[0].Status)
+	res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "task_list", Arguments: map[string]any{"ledger": ledger.Scope}})
+	c.NoError(err)
+	c.False(res.IsError)
+	c.StrContains(mcpToolResultText(t, res), "legacy row")
+}

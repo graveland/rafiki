@@ -6,7 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -129,4 +132,127 @@ func TestLoadFactsCancellationIsNotNonGit(t *testing.T) {
 	cancel()
 	_, err := LoadFacts(ctx, t.TempDir())
 	assert.NewCollecting(t).ErrorIs(err, context.Canceled)
+}
+
+func TestLoadFactsBoundsMarkerInputs(t *testing.T) {
+	isolateFactsGit(t)
+	for _, tc := range []struct {
+		name   string
+		create func(string) error
+		want   string
+	}{
+		{"fifo", func(path string) error { return syscall.Mkfifo(path, 0o600) }, ""},
+		{"device symlink", func(path string) error { return os.Symlink(os.DevNull, path) }, ""},
+		{"marker past cap", func(path string) error {
+			return os.WriteFile(path, []byte(strings.Repeat("x", 64<<10)+"\nrafiki-project: outside\n"), 0o600)
+		}, ""},
+		{"early marker in oversized file", func(path string) error {
+			return os.WriteFile(path, []byte("rafiki-project: early\n"+strings.Repeat("x", 65<<10)), 0o600)
+		}, "early"},
+		{"partial marker at cap", func(path string) error {
+			marker := "rafiki-project: truncated"
+			return os.WriteFile(path, []byte(strings.Repeat("x", (64<<10)-len(marker)-1)+"\n"+marker+"-suffix\n"), 0o600)
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "CLAUDE.md")
+			c.NoError(tc.create(marker))
+			if tc.name == "device symlink" {
+				info, err := os.Stat(marker)
+				c.NoError(err)
+				c.True(info.Mode()&os.ModeDevice != 0)
+				// An empty slice would mean the device was opened and read to EOF.
+				data, err := readMarkerFile(t.Context(), marker)
+				c.NoError(err)
+				c.True(data == nil, "nonregular marker was read")
+			}
+			c.NoError(os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("rafiki-project: ordinary\n"), 0o600))
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			type result struct {
+				facts Facts
+				err   error
+			}
+			done := make(chan result, 1)
+			go func() { facts, err := LoadFacts(ctx, dir); done <- result{facts, err} }()
+			select {
+			case got := <-done:
+				c.NoError(got.err)
+				var want []Marker
+				if tc.want != "" {
+					want = append(want, Marker{dir, "CLAUDE.md", tc.want})
+				}
+				want = append(want, Marker{dir, "AGENTS.md", "ordinary"})
+				c.EqDeep(want, got.facts.Markers)
+			case <-ctx.Done():
+				t.Fatal("marker lookup did not return promptly")
+			}
+		})
+	}
+}
+
+func TestLoadFactsIgnoresInheritedRepository(t *testing.T) {
+	isolateFactsGit(t)
+	c := assert.NewAborting(t)
+	cwd, other := t.TempDir(), t.TempDir()
+	runFactsGit(t, cwd, "init")
+	runFactsGit(t, cwd, "config", "rafiki.project", "expected")
+	runFactsGit(t, other, "init")
+	runFactsGit(t, other, "config", "rafiki.project", "wrong")
+	top, err := filepath.EvalSymlinks(cwd)
+	c.NoError(err)
+	for key, value := range map[string]string{"GIT_DIR": filepath.Join(other, ".git"), "GIT_COMMON_DIR": filepath.Join(other, ".git"), "GIT_WORK_TREE": other} {
+		t.Run(key, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			t.Setenv(key, value)
+			got, err := LoadFacts(t.Context(), cwd)
+			c.NoError(err)
+			c.True(got.InGit)
+			c.Eq(top, got.GitToplevel)
+			c.Eq(top, got.MainCheckout)
+			c.Eq("expected", got.GitConfigProject)
+		})
+	}
+}
+
+func TestLoadFactsOmitsAmbiguousRemoteCredentials(t *testing.T) {
+	isolateFactsGit(t)
+	c := assert.NewAborting(t)
+	cwd := t.TempDir()
+	runFactsGit(t, cwd, "init")
+	for key, value := range map[string]string{
+		"slash":     "https://user:fake-secret/hidden@host.example/group/repo.git",
+		"scp-slash": "user:fake-secret/hidden@host.example:group/repo.git",
+		"scp-at":    "user:fake-secret@hidden@host.example:group/repo.git",
+		"query":     "https://user:fake-secret?hidden@host.example/group/repo.git",
+		"fragment":  "ssh://user:fake-secret#hidden@host.example/group/repo.git",
+		"valid":     "ssh://user:fake-secret%2Fstuff@host.example:2222/group/repo.git",
+		"scp":       "git@host.example:group/repo.git",
+		"plain":     "https://host.example/group/repo.git?ref=main",
+	} {
+		runFactsGit(t, cwd, "config", "remote."+key+".url", value)
+	}
+	got, err := LoadFacts(t.Context(), cwd)
+	c.NoError(err)
+	for _, remote := range got.Remotes {
+		c.NotStrContains(remote.URL, "fake-secret")
+	}
+	c.EqDeep([]Remote{
+		{"plain", "https://host.example/group/repo.git?ref=main"},
+		{"scp", "git@host.example:group/repo.git"},
+		{"scp-at", "host.example:group/repo.git"},
+		{"valid", "ssh://host.example:2222/group/repo.git"},
+	}, got.Remotes)
+}
+
+func TestReadMarkerFileHonorsCancellation(t *testing.T) {
+	c := assert.NewAborting(t)
+	path := filepath.Join(t.TempDir(), "CLAUDE.md")
+	c.NoError(os.WriteFile(path, []byte("rafiki-project: ignored\n"), 0o600))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := readMarkerFile(ctx, path)
+	c.ErrorIs(err, context.Canceled)
 }

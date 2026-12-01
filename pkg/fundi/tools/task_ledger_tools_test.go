@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/tasks"
 )
 
@@ -85,4 +86,10 @@ func TestTaskFrontierClampsLimit(t *testing.T) {
 		a.NoError(err)
 		a.Eq(tc.want, store.limit)
 	}
+}
+
+func TestTaskLedgersRefusesSharedPrefix(t *testing.T) {
+	reg := DefaultBlueprint.MaterializeAll(ToolOpts{Tasks: tasks.NewMemoryStore(), OwnerUserID: "owner"})
+	_, err := reg.Execute(t.Context(), "task_ledgers", json.RawMessage(`{"under":"shared.x"}`))
+	assert.NewAborting(t).ErrorIs(err, recall.ErrReservedPath)
 }

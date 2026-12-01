@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/recall"
 
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/memwatchdb"
@@ -174,4 +175,14 @@ func TestWatchMatchSubtreeRespectsOwnerAndLabelBoundaries(t *testing.T) {
 	ck.NoError(err)
 	slices.Sort(got)
 	ck.EqDiff([]string{"ancestor", "equal"}, got, "ordinary writes don't match descendant prefixes")
+}
+
+func TestMemoryWatchRefusesSharedPrefixes(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := memwatchdb.New(nil) // Refusal must precede any database effect.
+	for _, prefix := range []string{"shared", "shared.x"} {
+		_, err := store.Add(t.Context(), "owner", "c_child", prefix)
+		c.ErrorIs(err, recall.ErrReservedPath)
+		c.ErrorIs(store.Remove(t.Context(), "c_child", prefix), recall.ErrReservedPath)
+	}
 }

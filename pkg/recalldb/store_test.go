@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -1640,4 +1641,28 @@ func TestRecallSearchRefusesSharedUnder(t *testing.T) {
 	c.ErrorIs(err, recall.ErrReservedPath, "BM25 search")
 	_, err = st.SearchVector(t.Context(), q, recall.SourceMemory, "model", []float32{1})
 	c.ErrorIs(err, recall.ErrReservedPath, "vector search")
+}
+
+func TestMemoryTransferAndDeleteTreeRefuseShared(t *testing.T) {
+	s, pool := testStore(t)
+	c := assert.NewAborting(t)
+	ctx := t.Context()
+	owner := insertUser(t, pool, uuid.NewString())
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body) VALUES ($1, 'user.keep', 'key', 'keep')`, owner)
+	c.NoError(err)
+	var writer recall.Writer
+	for _, reserved := range []string{"shared", "shared.x"} {
+		for _, pair := range [][2]string{{reserved, "user.keep"}, {"user.keep", reserved}} {
+			_, err := s.CopyMemory(ctx, owner, pair[0], "key", pair[1], "other", writer)
+			c.ErrorIs(err, recall.ErrReservedPath, "copy %v", pair)
+			_, err = s.MoveMemory(ctx, owner, pair[0], "key", pair[1], "other", writer, nil)
+			c.ErrorIs(err, recall.ErrReservedPath, "move %v", pair)
+		}
+		count := int32(0)
+		_, err := s.DeleteMemoryTree(ctx, owner, reserved, &count)
+		c.ErrorIs(err, recall.ErrReservedPath, "delete tree %s", reserved)
+	}
+	var live int
+	c.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE owner_user_id=$1 AND path='user.keep' AND name='key' AND deleted_at IS NULL`, owner).Scan(&live))
+	c.Eq(1, live)
 }

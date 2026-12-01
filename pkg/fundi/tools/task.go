@@ -29,7 +29,8 @@ const (
 		"the tasks you name and leaves every other task exactly as it was. Valid " +
 		"statuses: pending, in_progress, blocked, completed, failed. Use `blocked` and " +
 		"say what you are blocked on rather than leaving work in_progress indefinitely. " +
-		"Use `failed` when you tried and could not - not `task_drop`."
+		"Use `failed` when you tried and could not - not `task_drop`. " +
+		"A ledger with an exact auto-load label cannot save a resolution."
 
 	taskDropDescription = "Abandon a task you are not going to do. Requires a " +
 		"`reason`, because \"decomposed wrong\", \"turned out unnecessary\" and " +
@@ -262,6 +263,9 @@ func (t *taskUpdateTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 			return ToolResult{}, fmt.Errorf("task_update: invalid status %q; valid: pending, in_progress, blocked, completed, failed", *ch.Status)
 		}
 		if ch.Resolution != nil {
+			if err := recall.ValidLedgerScope(ledger.Scope); err != nil {
+				return ToolResult{}, fmt.Errorf("task_update: resolution: %w", err)
+			}
 			if t.recall == nil {
 				return ToolResult{}, fmt.Errorf("task_update: resolution needs the memory store")
 			}
