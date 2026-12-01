@@ -103,57 +103,127 @@ func TestPoolNoExecutors(t *testing.T) {
 // (newInvertedServer) but with a two-stream limit so the third concurrent call
 // is the one that must wait.
 func TestStreamLimitWaitsRatherThanFails(t *testing.T) {
-	c := assert.NewCollecting(t)
-	client, server := net.Pipe()
-	defer client.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 
+	// Use a buffered byte stream like production, not a synchronous net.Pipe.
+	// The executor dials once and serves HTTP/2 on the dialed end.
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	deadline, _ := ctx.Deadline()
+	if err := listener.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	dialer := net.Dialer{}
+	server, err := dialer.DialContext(ctx, "tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = listener.Close() // There is no second connection to dial.
+
+	entered := make(chan struct{}, 3)
 	block := make(chan struct{})
 	mux := http.NewServeMux()
 	mux.HandleFunc("/warm", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		<-block
-		w.WriteHeader(http.StatusOK)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		case <-r.Context().Done():
+			return
+		}
+		select {
+		case <-block:
+			w.WriteHeader(http.StatusOK)
+		case <-r.Context().Done():
+		}
 	})
 
-	go func() { _ = serveInvertedOn(t.Context(), server, mux, newInvertedServer(2)) }()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = serveInvertedOn(ctx, server, mux, newInvertedServer(2))
+	}()
+	defer func() {
+		cancel()
+		_ = client.Close()
+		_ = server.Close()
+		select {
+		case <-served:
+		case <-time.After(time.Second):
+			t.Error("HTTP/2 server did not stop after closing the connection")
+		}
+	}()
 
 	httpClient, err := ClientForConn(client)
-	c.NoError(err, "ClientForConn")
-
-	// Warm the connection first, so the client has processed the server's
-	// SETTINGS frame (MaxConcurrentStreams: 2) before the three calls race for
-	// streams.
-	warm, err := httpClient.Get("http://executor/warm")
-	c.NoError(err, "warmup request")
-	warm.Body.Close()
-
-	type result struct{ err error }
-	results := make(chan result, 3)
-	for i := 0; i < 3; i++ {
-		go func() {
-			resp, err := httpClient.Get("http://executor/")
-			if err == nil {
-				resp.Body.Close()
-			}
-			results <- result{err}
-		}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://executor"+path, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		return resp.Body.Close()
 	}
 
-	// Two calls hold the two stream slots; the third must be waiting for one to
-	// free, not failing. If StrictMaxConcurrentStreams were removed the third
-	// would already have failed with ErrRedialed by now.
+	// Process the server's SETTINGS (MaxConcurrentStreams: 2) before filling
+	// the two slots. Wait for both handlers before issuing the third call:
+	// this pins waiting behind active streams, not the HTTP/2 implementation's
+	// scheduling of simultaneous stream reservations.
+	if err := get("/warm"); err != nil {
+		t.Fatalf("warmup request: %v", err)
+	}
+	results := make(chan error, 3)
+	call := func() { results <- get("/") }
+	go call()
+	go call()
+	for range 2 {
+		select {
+		case <-entered:
+		case err := <-results:
+			t.Fatalf("a call returned before both slots were occupied: err=%v", err)
+		case <-ctx.Done():
+			t.Fatalf("waiting for both stream slots to be occupied: %v", ctx.Err())
+		}
+	}
+
+	go call()
+	// At capacity the third call must neither reach a handler nor fail with
+	// ErrRedialed (the production dial hook's refusal to hand over another conn).
 	select {
-	case r := <-results:
-		t.Fatalf("a call returned before the handler was released: err=%v", r.err)
+	case <-entered:
+		t.Fatal("a third handler entered with both stream slots occupied")
+	case err := <-results:
+		t.Fatalf("a call returned before the handlers were released: err=%v", err)
 	case <-time.After(200 * time.Millisecond):
+	case <-ctx.Done():
+		t.Fatalf("checking the blocked third call: %v", ctx.Err())
 	}
 
 	close(block)
 
-	for i := 0; i < 3; i++ {
-		r := <-results
-		c.NoError(r.err, "call after release")
+	c := assert.NewCollecting(t)
+	for range 3 {
+		select {
+		case err := <-results:
+			c.NoError(err, "call after release")
+		case <-ctx.Done():
+			t.Fatalf("waiting for calls after release: %v", ctx.Err())
+		}
 	}
 }
