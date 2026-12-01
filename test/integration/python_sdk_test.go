@@ -27,15 +27,14 @@ package integration_test
 //     and the work-first/stop-last Receive contract, watched to its settle
 //     by the profile-side driver.
 //
-// Every test needs python3 with httpx — both the drivers run here and the
-// daemon's script children (RAFIKI_PYMODULE_PYTHON points them at the same
-// interpreter). When either is missing the tests SKIP, and the skip says so:
-// the reason names the interpreter check that failed, and `make test` prints
-// the same condition before the run, so a compacted wrapper cannot turn "the
-// SDK was never exercised" into a green that looks like a pass.
+// The drivers and the daemon's script children use the same Python with
+// httpx. The unit suite also needs pytest. Without an override, uv prepares
+// the interpreter; unavailable setup is a named skip. `make test` warns
+// before the run when neither uv nor an override is configured.
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
 	"os"
 	"os/exec"
@@ -53,18 +52,19 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
-// sdkPython returns the interpreter the SDK tests run: RAFIKI_TEST_SDK_PYTHON
-// when set, else a uv-built venv holding exactly the dependencies
-// sdk/python/pyproject.toml declares — the same tool, reading the same
-// manifest, that builds a repo's venv on an executor. The venv lives
-// in the user cache, not the source tree, and holds only the dependencies:
-// every driver and pymodule puts sdk/python itself first on sys.path. It is
-// built once per test binary (the SDK tests run in parallel). A missing uv
-// or a failed build skips LOUDLY, naming the fix.
+// sdkPython uses an explicit interpreter or a shared, uv-synced test venv.
+// The venv holds runtime and test dependencies but not an installed SDK:
+// each driver and pytest import the working tree instead.
 func sdkPython(t *testing.T) string {
 	t.Helper()
 	if py := os.Getenv("RAFIKI_TEST_SDK_PYTHON"); py != "" {
-		return py
+		path, err := exec.LookPath(py)
+		if err != nil {
+			t.Fatalf("RAFIKI_TEST_SDK_PYTHON must name an executable Python with httpx and pytest: %v", err)
+		}
+		abs, err := filepath.Abs(path)
+		assert.NewAborting(t).NoError(err, "resolve RAFIKI_TEST_SDK_PYTHON before changing directory")
+		return abs
 	}
 	sdkVenvOnce.Do(func() { sdkVenvPython, sdkVenvSkip = buildSDKVenv() })
 	if sdkVenvSkip != "" {
@@ -77,28 +77,88 @@ var (
 	sdkVenvOnce   sync.Once
 	sdkVenvPython string
 	sdkVenvSkip   string
+	// Read by TestMain after all tests have settled.
+	pythonSDKUnitChecked bool
 )
 
 func buildSDKVenv() (python, skip string) {
 	uv, err := exec.LookPath("uv")
 	if err != nil {
-		return "", fmt.Sprintf("sdk/python tests skipped: no uv on PATH (%v); install uv, or set RAFIKI_TEST_SDK_PYTHON to an interpreter with httpx", err)
+		return "", fmt.Sprintf("sdk/python tests skipped: no uv on PATH (%v); install uv, or set RAFIKI_TEST_SDK_PYTHON to an interpreter with httpx and pytest", err)
 	}
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return "", fmt.Sprintf("sdk/python tests skipped: no user cache dir for the SDK venv (%v)", err)
 	}
 	venv := filepath.Join(cache, "rafiki", "test-sdk-venv")
-	python = filepath.Join(venv, "bin", "python")
-	for _, args := range [][]string{
-		{"venv", "--quiet", "--allow-existing", venv},
-		{"pip", "install", "--quiet", "--python", python, "-r", filepath.Join(repoRoot, "sdk", "python", "pyproject.toml")},
-	} {
-		if out, err := exec.Command(uv, args...).CombinedOutput(); err != nil {
-			return "", fmt.Sprintf("sdk/python tests skipped: uv %s failed (%v): %s", args[0], err, strings.TrimSpace(string(out)))
-		}
+	cmd := exec.Command(uv, "sync", "--quiet", "--frozen", "--no-install-project", "--group", "dev")
+	cmd.Dir = filepath.Join(repoRoot, "sdk", "python")
+	cmd.Env = append(os.Environ(), "UV_PROJECT_ENVIRONMENT="+venv)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Sprintf("sdk/python tests skipped: uv could not prepare the SDK Python environment (%v): %s", err, strings.TrimSpace(string(out)))
 	}
-	return python, ""
+	return filepath.Join(venv, "bin", "python"), ""
+}
+
+// Read test and SDK inputs during m.Run, so edits invalidate a cached Go pass.
+func TestPythonSDKUnitTests(t *testing.T) {
+	trackInputsOnce.Do(openBuildInputs)
+	defer func() {
+		if t.Skipped() {
+			pythonSDKUnitChecked = true
+		}
+	}()
+	py := sdkPython(t)
+	sdk := filepath.Join(repoRoot, "sdk", "python")
+	home := t.TempDir()
+	receipt := filepath.Join(home, "pytest.xml")
+	cmd := exec.CommandContext(t.Context(), py, "-B", "-s", "-m", "pytest", "-q",
+		"-c", "pyproject.toml", "-p", "no:cacheprovider", "--junitxml", receipt, "tests")
+	cmd.Dir = sdk
+	// Do not inherit profiles, credentials, proxy settings, pytest overrides,
+	// or third-party plugins from the shell or the selected interpreter.
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, "config"),
+		"XDG_CACHE_HOME=" + filepath.Join(home, "cache"),
+		"XDG_DATA_HOME=" + filepath.Join(home, "data"),
+		"XDG_STATE_HOME=" + filepath.Join(home, "state"),
+		"PYTHONPATH=" + sdk,
+		"PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
+	}
+	out, err := cmd.CombinedOutput()
+	ck := assert.NewAborting(t)
+	ck.NoError(err, "SDK unit pytest failed (the selected Python needs httpx and pytest):\n%s", out)
+	passed, err := passedPythonSDKTests(receipt)
+	ck.NoError(err, "pytest did not report its execution: %s", out)
+	ck.True(passed > 0, "pytest must run at least one SDK unit test: %s", out)
+	pythonSDKUnitChecked = true
+	t.Logf("SDK unit pytest executed %d passing tests\n%s", passed, out)
+}
+
+func passedPythonSDKTests(path string) (int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	var report struct {
+		XMLName xml.Name `xml:"testsuites"`
+		Suites  []struct {
+			Tests    int `xml:"tests,attr"`
+			Skipped  int `xml:"skipped,attr"`
+			Failures int `xml:"failures,attr"`
+			Errors   int `xml:"errors,attr"`
+		} `xml:"testsuite"`
+	}
+	if err := xml.Unmarshal(data, &report); err != nil {
+		return 0, err
+	}
+	passed := 0
+	for _, s := range report.Suites {
+		passed += s.Tests - s.Skipped - s.Failures - s.Errors
+	}
+	return passed, nil
 }
 
 // bootSDKDaemon boots a script-capable DB-backed daemon (the fake-LLM seat

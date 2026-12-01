@@ -461,17 +461,20 @@ not hold is an error (`not_found`), never an empty page.
 
 ## Tests
 
-The Go test `TestPythonSDK*` in `test/integration` drives this SDK against a
-real scratch daemon (isolated profile, fake-LLM seat). Its interpreter is a
-venv uv builds from this directory's `pyproject.toml` in the user cache
-(`RAFIKI_TEST_SDK_PYTHON` overrides it); with no uv on PATH the tests skip,
-loudly. The
-wire-level details (envelopes, error mapping, retry budget) are additionally
-covered without a daemon by the same test's self-check script.
+`make check` runs the Python SDK unit suite through `TestPythonSDKUnitTests`
+(`test/integration`). The test runs `pytest` on `sdk/python/tests` in an isolated
+environment, without a running daemon or database. Other `TestPythonSDK*` tests
+also cover the transport and drive a scratch daemon.
 
-`list`'s `scope` wrapper is unit-tested here, with no daemon: `cd sdk/python &&
-uv run --frozen pytest` (pytest is a dev dependency in `pyproject.toml`, so
-`--frozen` resolves it from the committed `uv.lock`).
+The Go harness uses `uv` to sync runtime and test dependencies from `uv.lock`
+into a user-cache venv. Set `RAFIKI_TEST_SDK_PYTHON` to use an interpreter with
+`httpx` and `pytest` instead. If neither `uv` nor an override is available, the
+Go test skips and `make test` prints a warning. An explicit override that
+cannot run the suite fails the test. Use `go test ./test/integration -v -run
+'^TestPythonSDKUnitTests$'` from the repo root for the exact result or skip reason.
+
+Run only the Python tests without building the Go harness: `cd sdk/python &&
+uv run --frozen pytest`.
 
 ### Task ledgers
 

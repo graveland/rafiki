@@ -11,6 +11,7 @@ package integration_test
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log"
 	"net"
@@ -83,7 +84,21 @@ func TestMain(m *testing.M) {
 		log.Fatalf("list build inputs: %v", err)
 	}
 
-	os.Exit(m.Run())
+	code := m.Run()
+	// A deleted test entry point must not leave the unfiltered gate green.
+	if code == 0 && unfilteredTests() && !pythonSDKUnitChecked {
+		log.Fatal("unfiltered integration suite did not run TestPythonSDKUnitTests")
+	}
+	os.Exit(code)
+}
+
+func unfilteredTests() bool {
+	for _, name := range []string{"test.run", "test.skip", "test.list"} {
+		if flag.Lookup(name).Value.String() != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // findModuleRoot walks up from the working directory until it finds go.mod.

@@ -357,9 +357,9 @@ test: ## Run tests with -race, sourcing .env so DB-backed tests run.
 		echo "         A green result here does NOT mean the store/insights code was exercised."; \
 	fi; \
 	if ! command -v uv >/dev/null 2>&1 && [ -z "$${RAFIKI_TEST_SDK_PYTHON:-}" ]; then \
-		echo "WARNING: no uv on PATH — the sdk/python tests (test/integration TestPythonSDK*) will SKIP."; \
-		echo "         They build their interpreter with uv from sdk/python/pyproject.toml; install uv"; \
-		echo "         (or set RAFIKI_TEST_SDK_PYTHON to an interpreter with httpx)."; \
+		echo "WARNING: no uv on PATH and no RAFIKI_TEST_SDK_PYTHON: Python SDK tests will SKIP."; \
+		echo "         Install uv to sync the test environment from sdk/python/uv.lock"; \
+		echo "         or set RAFIKI_TEST_SDK_PYTHON to an interpreter with httpx and pytest."; \
 	fi; \
 	go test -race ./...
 
