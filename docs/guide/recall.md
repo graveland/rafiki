@@ -176,9 +176,13 @@ have no matching child ID. An existing child row protects its artifact even
 after the child is closed and regardless of owner.
 Ineligible children receive no daemon-generated memory or recall directions;
 the caller appendix and unrelated coordination instructions are unchanged.
-Resuming reuses the stored text without re-rendering; a legacy child without
-an artifact gets no block. An eligible fundi child without a block gets the
-fallback recall nudge only if it also has `recall` and `recall_context`.
+Each relaunch rechecks eligibility and uses the exact saved text, without
+re-rendering, when eligible. If it has to withhold a saved eligible nonempty
+block, the daemon warns without changing the artifact or consuming queued
+work. View the recorded warning with `rafiki logs <id> --types warning`.
+Only an eligible legacy child with no stored row can receive the generic
+recall nudge; for fundi the nudge also requires `recall` and `recall_context`.
+A deliberately empty artifact never gains the nudge.
 Forking checks eligibility and renders anew while preserving the caller's
 appendix. A native Claude subagent shares its parent's process and receives no
 separate block. Managed Claude launches disable Claude Code's native

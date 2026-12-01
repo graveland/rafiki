@@ -567,31 +567,6 @@ func TestIntegration_KillResume(t *testing.T) {
 	c.False(child1.Pid != nil && child2.Pid != nil && child1.GetPid() != 0 && child1.GetPid() == child2.GetPid(), "resumed child should have a different PID from the original")
 }
 
-func TestIntegration_CLIResumeShowsWarning(t *testing.T) {
-	c := assert.NewAborting(t)
-	d := bootDaemon(t)
-	client := d.control(t)
-	id := d.spawnChild(t)
-	kill := func() {
-		_, err := client.Kill(t.Context(), connect.NewRequest(&rafikiv1.KillRequest{ChildId: id}))
-		c.NoError(err)
-	}
-	kill()
-	out, err := cliCmd(t, d, "resume", id).CombinedOutput()
-	c.NoError(err, "%s", out)
-	c.StrContains(string(out), "warning: resume "+id+": memory block omitted on relaunch:")
-	c.StrContains(string(out), "resumed "+id)
-	kill()
-	cmd := cliCmd(t, d, "resume", id, "-J")
-	out, err = cmd.Output()
-	c.NoError(err)
-	var result rafikiv1.ResumeResponse
-	c.NoError(protojson.Unmarshal(out, &result))
-	c.Eq(id, result.GetChildId())
-	c.Eq(1, len(result.GetWarnings()))
-	c.StrContains(result.GetWarnings()[0], "memory block omitted on relaunch:")
-}
-
 // TestIntegration_LogDumpOnExit verifies that all four log files are written
 // under the daemon's logs dir (paths.LogsDir()/<childId>/) when a child exits
 // (Fix 3 / spec §11.3).

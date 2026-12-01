@@ -29,6 +29,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/routing"
 	"go.graveland.dev/rafiki/pkg/skills"
 	"go.graveland.dev/rafiki/pkg/store"
@@ -122,24 +123,18 @@ func agentSpawnHasExplicitDB(extraArgs []string) bool {
 // claudeRunner). Returns a nil Runner (and nil error) for every other case,
 // which leaves SpawnSpec on the local-subprocess path unchanged. autoResume
 // asks the engine to call agentloop.Resume before accepting inbound prompts.
-// snap is non-nil for Resume/RespawnChild, nil for a fresh Spawn — see
-// darajaLaunchExecutor's doc comment for why that distinction matters. warnOut
-// (optional) collects the spawn-time diagnostics home resolution produced; a
-// resume and a respawn pass one and log it, since neither has a caller to put
-// them on a response.
 func (c *Controller) agentRunner(req protocol.SpawnRequest, childID string, autoResume bool, ownerName, ownerUserID string, snap *childstore.Snapshot, warnOut ...*[]string) (child.Runner, error) {
 	forkFromNodeID := ""
 	if snap != nil {
 		forkFromNodeID = snap.ForkFromNodeID
 	}
-	return c.agentRunnerFor(c.controlContext(), req, childID, autoResume, ownerName, ownerUserID, snap, forkFromNodeID, warnOut...)
+	return c.agentRunnerFor(c.controlContext(), req, childID, autoResume, ownerName, ownerUserID, snap, forkFromNodeID, nil, warnOut...)
 }
 
-// agentRunnerFor is agentRunner with the fork node passed in explicitly, for
-// the spawn path — where there is no stored snapshot yet to carry it. A resume
-// reads it back off the snapshot (agentRunner above), which is what makes the
-// node resolve ONCE: the record is the only source after spawn.
-func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnRequest, childID string, autoResume bool, ownerName, ownerUserID string, snap *childstore.Snapshot, forkFromNodeID string, warnOut ...*[]string) (child.Runner, error) {
+// A fresh spawn has no snapshot and supplies its resolved fork node. A
+// relaunch supplies its snapshot and the artifact read before launch; nil
+// artifact on a relaunch means there is no known saved row.
+func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnRequest, childID string, autoResume bool, ownerName, ownerUserID string, snap *childstore.Snapshot, forkFromNodeID string, artifact *recall.MemoryBlock, warnOut ...*[]string) (child.Runner, error) {
 	switch req.Kind {
 	case protocol.KindFundi:
 		ro, err := c.agentRuntimeOptionsFor(req, childID, autoResume, ownerName, ownerUserID, credentialOwnerUserID(ownerUserID, snap), forkFromNodeID, warnOut...)
@@ -154,7 +149,7 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 			}
 		} else {
 			var suppress bool
-			ro.MemoryBlock, suppress = c.relaunchMemory(childID, req.MemoryBlock, ownerUserID, fundiMemoryTools(ro), warnOut...)
+			ro.MemoryBlock, suppress = c.relaunchMemory(childID, artifact, ownerUserID, fundiMemoryTools(ro), warnOut...)
 			ro.SuppressRecallNudge = suppress
 		}
 		return inproc.New(inproc.Options{
@@ -163,7 +158,7 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 			Runtime: ro,
 		}), nil
 	case protocol.KindClaude:
-		return c.claudeRunnerWithContext(ctx, req, childID, ownerName, ownerUserID, snap, warnOut...)
+		return c.claudeRunnerWithContext(ctx, req, childID, ownerName, ownerUserID, snap, artifact, warnOut...)
 	case protocol.KindScript:
 		if snap == nil {
 			if _, err := c.spawnMemoryBlock(ctx, req, childID, ownerUserID, false, false, false, nil); err != nil {
@@ -199,10 +194,10 @@ func (c *Controller) claudeExecutorRouted() bool {
 // for kind claude. The refusal is made HERE, at the fork, so a resume or a
 // future caller is covered too.
 func (c *Controller) claudeRunner(req protocol.SpawnRequest, childID, ownerName, ownerUserID string, snap *childstore.Snapshot) (child.Runner, error) {
-	return c.claudeRunnerWithContext(c.controlContext(), req, childID, ownerName, ownerUserID, snap)
+	return c.claudeRunnerWithContext(c.controlContext(), req, childID, ownerName, ownerUserID, snap, nil)
 }
 
-func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.SpawnRequest, childID, ownerName, ownerUserID string, snap *childstore.Snapshot, warnOut ...*[]string) (child.Runner, error) {
+func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.SpawnRequest, childID, ownerName, ownerUserID string, snap *childstore.Snapshot, artifact *recall.MemoryBlock, warnOut ...*[]string) (child.Runner, error) {
 	if !c.claudeExecutorRouted() {
 		if err := c.localForkRefused(c.baseCtx, protocol.KindClaude, childID, req.ParentChildID, ownerUserID, req.Executors); err != nil {
 			return nil, err
@@ -221,7 +216,7 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 			return nil, err
 		}
 	} else {
-		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, req.MemoryBlock, ownerUserID, mcp, warnOut...)
+		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, mcp, warnOut...)
 	}
 	params.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcp)
 	spec := &darajapb.ChildSpec{Kind: darajapb.Kind_KIND_CLAUDE, Claude: params}

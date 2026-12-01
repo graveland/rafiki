@@ -518,7 +518,7 @@ func TestLogsScriptBackfillsFromEventLog(t *testing.T) {
 		streamEvents: []*rafikiv1.Event{
 			scriptOutputEvent("c_s", 0, "stdout", "building..."),
 			scriptOutputEvent("c_s", 1, "stderr", "warn: slow disk"),
-			exitedFor("c_s", proto32(2), ""),
+			loggedExitFor("c_s", 2),
 		},
 	}
 	serveStubControl(t, stub)
@@ -749,7 +749,7 @@ func TestLogsDeclaredFilterBackfillsFromEventLog(t *testing.T) {
 					{ChildId: "c_x", Ordinal: proto.Int32(2), Payload: &rafikiv1.Event_Retry{Retry: &rafikiv1.Retry{
 						Attempt: 1, WillRetry: true, Reason: "rate limited (HTTP 429)",
 					}}},
-					exitedFor("c_x", proto32(3), ""),
+					loggedExitFor("c_x", 3),
 				},
 			}
 			serveStubControl(t, stub)
@@ -863,4 +863,29 @@ func TestCompleteTypesOffersNativeNames(t *testing.T) {
 	for _, stale := range staleFrames {
 		ck.False(containsCandidate(candidates, stale), "--types candidate %q is framed-era vocabulary, not a native event type", stale)
 	}
+}
+
+func loggedExitFor(id string, ordinal int32) *rafikiv1.Event {
+	e := exitedFor(id, proto.Int32(0), "")
+	e.Ordinal = proto.Int32(ordinal)
+	return e
+}
+
+func TestLogsRendersWarningOnStdout(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := &stubControl{
+		childKind: "claude", scriptLatest: proto.Int32(1), streamBlocks: true,
+		streamEvents: []*rafikiv1.Event{
+			loggedExitFor("c_x", 0),
+			{ChildId: "c_x", Ordinal: proto.Int32(1), Payload: &rafikiv1.Event_Warning{Warning: &rafikiv1.WarningEvent{
+				Message: "memory block omitted on relaunch: memory tools are not available in the launch configuration",
+			}}},
+		},
+	}
+	serveStubControl(t, stub)
+	out, stderr := runBounded(t, newLogsCmd(), "c_x", "--types", "warning")
+	c.StrContains(out, "warning c_x")
+	c.StrContains(out, "memory block omitted on relaunch: memory tools are not available in the launch configuration")
+	c.Eq("", stderr)
+	waitStreamCancel(t, stub)
 }

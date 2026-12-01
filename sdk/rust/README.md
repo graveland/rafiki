@@ -73,7 +73,9 @@ normal token for a local daemon.
 
 `resume` returns the existing child ID plus `ResumeResponse.warnings` for
 non-fatal relaunch diagnostics. A follow stream can also receive `Warning`
-events for internal restarts and aborts.
+events for resumes, internal restarts and aborts. A memory omission warning
+means that relaunch withheld a saved, eligible, nonempty block, not that the
+child started without one.
 
 Typed wrappers over `Client::unary` and `Client::server_stream`, taking and
 returning the generated `pb::` types: `get_history`, `list_conversations`, `stream_events(req,

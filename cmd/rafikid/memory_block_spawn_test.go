@@ -23,6 +23,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/eventlog"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
@@ -72,6 +73,7 @@ func readSpawnMemoryBlock(t *testing.T, f *forkFixture, id string) recall.Memory
 
 func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 	f := memoryBlockFixture(t)
+	f.ctrl.evlog = eventlog.NewMemory()
 	ck := assert.NewAborting(t)
 	ctx := t.Context()
 	owner := users.Identity{UserID: f.owner}
@@ -102,8 +104,9 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 	p.BaseURL, p.APIKeyEnv, p.Fallback = srv.URL, "", nil
 	f.ctrl.providers.Providers["anthropic"] = p
 
-	checkPrompt := func(id, want string, legacyRecall bool) {
+	checkPrompt := func(t *testing.T, id, want string, legacyRecall bool) {
 		t.Helper()
+		ck := assert.NewAborting(t)
 		ck.NoError(f.ctrl.Send(id, json.RawMessage(`{"type":"prompt","message":"test prompt"}`)))
 		select {
 		case system := <-requests:
@@ -120,8 +123,9 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 			t.Fatal("no model request")
 		}
 	}
-	kill := func(id string) {
+	kill := func(t *testing.T, id string) {
 		t.Helper()
+		ck := assert.NewAborting(t)
 		_, err := f.ctrl.Kill(ctx, id, 2*time.Second, time.Second)
 		ck.NoError(err)
 	}
@@ -134,8 +138,8 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 	ck.Eq(recall.RuleGitConfig, block.Rule)
 	ck.StrContains(block.Body, "old demo hook")
 	ck.StrContains(block.Body, "child."+res.ChildID)
-	checkPrompt(res.ChildID, block.Body, false)
-	kill(res.ChildID)
+	checkPrompt(t, res.ChildID, block.Body, false)
+	kill(t, res.ChildID)
 	putSpawnMemory(t, f, "projects.demo", "new demo hook")
 	ck.NoError(f.ctrl.st.Update(res.ChildID, func(s *childstore.Session) {
 		s.Tools = []string{"memory_get", "recall", "recall_context"}
@@ -144,15 +148,15 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq(1, len(skipped.Warnings))
 	ck.StrContains(skipped.Warnings[0], "memory tools are not available")
-	checkPrompt(res.ChildID, "", false)
-	kill(res.ChildID)
+	checkPrompt(t, res.ChildID, "", false)
+	kill(t, res.ChildID)
 	ck.NoError(f.ctrl.st.Update(res.ChildID, func(s *childstore.Session) { s.Tools = nil }))
 
 	_, err = f.ctrl.Resume(ctx, res.ChildID, "")
 	ck.NoError(err)
-	checkPrompt(res.ChildID, block.Body, false)
+	checkPrompt(t, res.ChildID, block.Body, false)
 	ck.Eq(block.Body, readSpawnMemoryBlock(t, f, res.ChildID).Body)
-	kill(res.ChildID)
+	kill(t, res.ChildID)
 
 	for _, tc := range []struct {
 		name, tools string
@@ -163,6 +167,7 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 		{"ownerless", "", users.Identity{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
 			r := req
 			r.Tools = tc.tools
 			result, err := f.ctrl.Spawn(ctx, r, tc.owner)
@@ -170,8 +175,21 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 			b := readSpawnMemoryBlock(t, f, result.ChildID)
 			ck.False(b.Eligible)
 			ck.Eq("", b.Body)
-			checkPrompt(result.ChildID, "", false)
-			kill(result.ChildID)
+			checkPrompt(t, result.ChildID, "", false)
+			kill(t, result.ChildID)
+			resumed, err := f.ctrl.Resume(ctx, result.ChildID, "")
+			ck.NoError(err)
+			ck.Eq(0, len(resumed.Warnings))
+			checkPrompt(t, result.ChildID, "", false)
+			kill(t, result.ChildID)
+			ck.NoError(f.ctrl.st.Update(result.ChildID, func(s *childstore.Session) { s.Tools = nil }))
+			resumed, err = f.ctrl.RespawnChild(ctx, result.ChildID, "")
+			ck.NoError(err)
+			ck.Eq(0, len(resumed.Warnings))
+			checkPrompt(t, result.ChildID, "", false)
+			assertNoRelaunchWarning(t, f.ctrl, result.ChildID)
+			ck.EqDeep(b, readSpawnMemoryBlock(t, f, result.ChildID))
+			kill(t, result.ChildID)
 		})
 	}
 	// Spawn while unwired, then wire memory before resuming the legacy child.
@@ -179,16 +197,22 @@ func TestMemoryBlockSpawnEligibilityAndResume(t *testing.T) {
 	f.ctrl.recall = nil
 	legacy, err := f.ctrl.Spawn(ctx, req, owner)
 	ck.NoError(err)
-	checkPrompt(legacy.ChildID, "", false)
-	kill(legacy.ChildID)
+	checkPrompt(t, legacy.ChildID, "", false)
+	kill(t, legacy.ChildID)
+	resumed, err := f.ctrl.Resume(ctx, legacy.ChildID, "")
+	ck.NoError(err)
+	ck.Eq(0, len(resumed.Warnings))
+	checkPrompt(t, legacy.ChildID, "", false)
+	kill(t, legacy.ChildID)
 	f.ctrl.recall = runtime
 	_, found, err := runtime.render.MemoryBlock(ctx, legacy.ChildID)
 	ck.NoError(err)
 	ck.False(found)
 	_, err = f.ctrl.Resume(ctx, legacy.ChildID, "")
 	ck.NoError(err)
-	checkPrompt(legacy.ChildID, "", true)
-	kill(legacy.ChildID)
+	checkPrompt(t, legacy.ChildID, "", true)
+	assertNoRelaunchWarning(t, f.ctrl, legacy.ChildID)
+	kill(t, legacy.ChildID)
 }
 
 func TestMemoryBlockForkReevaluatesMemory(t *testing.T) {

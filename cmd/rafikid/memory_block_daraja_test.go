@@ -77,7 +77,7 @@ func TestMemoryBlockDarajaLaunchProjectFacts(t *testing.T) {
 			childID := uniqueForkName("daraja-facts")
 			_, err := f.ctrl.claudeRunnerWithContext(t.Context(), protocol.SpawnRequest{
 				Kind: protocol.KindClaude, Cwd: cwd, Executors: []string{"all"},
-			}, childID, "", f.owner, nil)
+			}, childID, "", f.owner, nil, nil)
 			ck.NotNil(err)
 			ck.StrContains(err.Error(), "Launch requires ExecPool, Pool and Registry")
 			ck.Eq(0, len(pool.provisionCalls()))

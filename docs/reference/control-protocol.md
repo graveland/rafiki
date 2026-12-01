@@ -1104,14 +1104,17 @@ estimate, not tokenized usage. The call does not update read timestamps.
 The daemon persists a new child's memory block before launch. On resume or
 restart it reuses that artifact byte for byte only if memory is wired, the
 child has an owner, and the launch configuration supplies the memory tools.
-Otherwise it omits memory guidance and reports the missing capability through
-`ResumeResponse.warnings`, a durable `warning` event, and a daemon WARN log
-naming the child. `rafiki resume` prints warnings to stderr in text mode and
-includes the `warnings` field in JSON/JSONL output. That does not consume queued work or change the saved
-artifact; if eligibility returns on a later launch, the same saved block is
-used. An artifact read error on a wired daemon refuses the launch rather than
-silently overriding the artifact. An eligible legacy child without an artifact
-can still receive the generic recall nudge.
+Otherwise it omits memory guidance. Only withholding a stored artifact that was
+eligible at spawn and has a nonempty body produces a memory warning: a daemon
+WARN log, a durable `warning` event, and (on explicit resume) a string in
+`ResumeResponse.warnings`. `rafiki resume` writes text warnings to stderr or
+includes them in JSON/JSONL output. `rafiki logs <id> --types warning` renders
+warning events on stdout, including those after an earlier exit of the same
+child. Withholding the block does not consume queued work or change the saved
+artifact. If eligibility returns, the same saved block is used. An artifact
+read error on a wired daemon refuses the launch. Only an eligible legacy child
+with no artifact row can receive the generic recall nudge. A stored empty
+artifact suppresses the nudge even if tools later become available.
 
 A refused spawn leaves any artifact it wrote; it does not delete it or lock
 the child table. Child IDs are not reused. Startup and periodic housekeeping

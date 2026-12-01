@@ -2714,7 +2714,7 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	localClaude := req.Kind == protocol.KindClaude && !c.claudeExecutorRouted()
 	if localClaude {
 		// Do not read local facts for a child that cannot use this host.
-		if _, err := c.claudeRunnerWithContext(ctx, req, childID, ownerName, owner.UserID, nil); err != nil {
+		if _, err := c.claudeRunnerWithContext(ctx, req, childID, ownerName, owner.UserID, nil, nil); err != nil {
 			return protocol.SpawnResponseData{}, spawnRunnerError(err)
 		}
 		mcp := vals.MCPConfig != ""
@@ -2749,7 +2749,7 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	var spawnWarnings []string
 	var runner child.Runner
 	if !localClaude {
-		runner, err = c.agentRunnerFor(ctx, req, childID, false, ownerName, owner.UserID, nil, forkFromNodeID, &spawnWarnings)
+		runner, err = c.agentRunnerFor(ctx, req, childID, false, ownerName, owner.UserID, nil, forkFromNodeID, nil, &spawnWarnings)
 		if err != nil {
 			return protocol.SpawnResponseData{}, spawnRunnerError(err)
 		}
@@ -3674,18 +3674,17 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		slog.Info("resuming claude child", "childId", childID, "resumeSession", snap.SessionID, "autoResume", autoResume)
 	}
 
-	memoryBlock, err := c.loadMemoryBlock(ctx, childID)
+	artifact, err := c.loadMemoryBlock(ctx, childID)
 	if err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
 	req := resumeRequestFromSnapshot(snap, apiKey)
-	req.MemoryBlock = memoryBlock
 	ownerUserID := c.resumeOwnerUserID(ctx, childID, snap)
 
 	var resumeWarnings []string
 	env, vals := c.buildEnv(req, childID, c.socketPath)
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
-		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, req.MemoryBlock, ownerUserID, vals.MCPConfig != "", &resumeWarnings)
+		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, vals.MCPConfig != "", &resumeWarnings)
 	}
 	// claudeEnv is only meaningful for the local-subprocess path — once
 	// claudeRunner returns a non-nil daraja-backed Runner, child.Spawn never
@@ -3715,7 +3714,7 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	// resumeWarnings collects the same NON-FATAL home-resolution diagnostics a
 	// fresh spawn surfaces on SpawnResponseData.Warnings. Return them and
 	// publish them for background recovery and response-less relaunches.
-	runner, err := c.agentRunner(req, childID, autoResume, snap.Labels["owner"], ownerUserID, &snap, &resumeWarnings)
+	runner, err := c.agentRunnerFor(ctx, req, childID, autoResume, snap.Labels["owner"], ownerUserID, &snap, snap.ForkFromNodeID, artifact, &resumeWarnings)
 	if err != nil {
 		return protocol.SpawnResponseData{}, agentRunnerError(err)
 	}
@@ -3819,12 +3818,11 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	// two respawn paths. Then apply RespawnChild's own session-continuity
 	// override: fresh start (no --no-session, no --fork), sessionPath
 	// non-empty adds --session <sessionPath>.
-	memoryBlock, err := c.loadMemoryBlock(ctx, childID)
+	artifact, err := c.loadMemoryBlock(ctx, childID)
 	if err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
 	req := resumeRequestFromSnapshot(snap, "")
-	req.MemoryBlock = memoryBlock
 	ownerUserID := c.resumeOwnerUserID(ctx, childID, snap)
 	req.NoSession = false
 	req.ResumeSession = sessionPath
@@ -3856,7 +3854,7 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	var respawnWarnings []string
 	env, vals := c.buildEnv(req, childID, c.socketPath)
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
-		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, req.MemoryBlock, ownerUserID, vals.MCPConfig != "", &respawnWarnings)
+		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, vals.MCPConfig != "", &respawnWarnings)
 	}
 	// See Resume's identical guard: claudeEnv is dead weight once
 	// claudeRunner returns a daraja-backed Runner (child.Spawn never reads
@@ -3878,7 +3876,7 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	// resumeOwnerUserID (snap.OwnerUserID, else the label resolved through
 	// the users store). respawnWarnings is the same home-resolution diagnostic
 	// sink Resume uses; the result and the WARN log both retain it.
-	runner, err := c.agentRunner(req, childID, false, snap.Labels["owner"], ownerUserID, &snap, &respawnWarnings)
+	runner, err := c.agentRunnerFor(ctx, req, childID, false, snap.Labels["owner"], ownerUserID, &snap, snap.ForkFromNodeID, artifact, &respawnWarnings)
 	if err != nil {
 		return protocol.SpawnResponseData{}, agentRunnerError(err)
 	}
@@ -5024,7 +5022,7 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	if sessionID == "" {
 		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "cannot abort claude child before its session is established"}
 	}
-	block, err := c.loadMemoryBlock(c.controlContext(), childID)
+	artifact, err := c.loadMemoryBlock(c.controlContext(), childID)
 	if err != nil {
 		return err
 	}
@@ -5035,7 +5033,7 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	req := resumeRequestFromSnapshot(snap, "")
 	mcp := ch.RelaunchMCPConfigured()
 	var warnings []string
-	req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, block, c.resumeOwnerUserID(c.controlContext(), childID, snap), mcp, &warnings)
+	req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, c.resumeOwnerUserID(c.controlContext(), childID, snap), mcp, &warnings)
 	spec.Claude.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcp)
 	// No exit teardown runs here (the Child and its launch generation survive
 	// the restart), so the undelivered messages are taken now. A failed restart

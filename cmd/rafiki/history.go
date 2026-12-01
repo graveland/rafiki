@@ -444,10 +444,10 @@ func latestOrdinal(s *rafikiv1.ChildSummary) (int32, bool) {
 //
 // StreamEvents REPLAYS the log and then FOLLOWS live — the server never ends
 // the stream on its own (for an exited script, Subscribe creates a fresh bus
-// nobody closes), so this loop stops itself: at this child's child_exited, or
-// once the ordinal reaches the summary's latest_ordinal watermark, whichever
-// comes first, and then cancels the stream context to end the server's
-// follow. Events logged after the watermark are left to the follow phase,
+// nobody closes), so this loop cancels replay at the summary's latest_ordinal
+// watermark. An earlier child_exited may belong to a previous launch of the
+// same child; stopping there would hide its later events. Events logged after
+// the watermark are left to the follow phase,
 // which resumes from the last ordinal. The watermark is the SET
 // latest_ordinal — the caller skips this call entirely when that is unset.
 func fetchEventLog(ctx context.Context, ep connectEndpoint, client rafikiv1connect.ControlClient, childID string, watermark int32) ([]*rafikiv1.Event, error) {
@@ -474,11 +474,7 @@ func fetchEventLog(ctx context.Context, ep connectEndpoint, client rafikiv1conne
 			break
 		}
 		evs = append(evs, ev)
-		stop := ev.GetChildExited() != nil && ev.GetChildId() == childID
-		if !stop && ev.Ordinal != nil && ev.GetOrdinal() >= watermark {
-			stop = true
-		}
-		if stop {
+		if ev.Ordinal != nil && ev.GetOrdinal() == watermark {
 			cancel() // end the server's live follow
 			break
 		}

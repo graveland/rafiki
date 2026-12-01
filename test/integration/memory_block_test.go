@@ -3,12 +3,14 @@
 package integration_test
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"strings"
-
 	"testing"
+	"time"
 
+	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -59,4 +61,91 @@ func TestMemoryBlockCLIUsesGitConfig(t *testing.T) {
 	ck.Eq(recall.RuleGitConfig, block.Rule)
 	ck.StrContains(block.Body, "projects.demo/about: demo hook")
 	ck.NotStrContains(block.Body, "body stays out of the index")
+}
+
+func TestIntegration_CLIResumeShowsWarning(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	daemonID := nextDaemonID()
+	env := append(noRealProviderEnv(), "RAFIKI_EXECUTORS_ENABLED=0", "CLAUDE_BINARY="+buildFakeClaude(t), "FAKE_CLAUDE_DIR="+t.TempDir())
+	first := bootDaemonDB(t, daemonID, append(env, "RAFIKI_PROXY_KINDS=claude")...)
+	t.Cleanup(func() { first.stopDaemonNoRemove(); _ = os.RemoveAll(first.homeDir) })
+	pool, err := pgxpool.New(ctx, os.Getenv("RAFIKI_TEST_DSN"))
+	ck.NoError(err)
+	t.Cleanup(pool.Close)
+	_, token := createRecallUser(t, pool, "memory-resume-"+uniqueSuffix(), false)
+	client := first.control(t)
+	res, err := client.Spawn(ctx, authorize(token, connect.NewRequest(&pb.SpawnRequest{
+		Kind: "claude", Cwd: t.TempDir(), Model: "anthropic/sonnet-latest", NoSession: true,
+	})))
+	ck.NoError(err)
+	id := res.Msg.GetChildId()
+	blockStore := recalldb.New(pool)
+	block, found, err := blockStore.MemoryBlock(ctx, id)
+	ck.NoError(err)
+	ck.True(found && block.Eligible && block.Body != "")
+	waitForStatus(t, first, id, "idle", 10*time.Second)
+	_, err = client.Kill(ctx, authorize(token, connect.NewRequest(&pb.KillRequest{ChildId: id})))
+	ck.NoError(err)
+	first.stopDaemonNoRemove()
+	d := restartDaemon(t, first, daemonID, append(env, "RAFIKI_PROXY_KINDS=none")...)
+	client = d.control(t)
+	kill := func() {
+		_, err := client.Kill(ctx, authorize(token, connect.NewRequest(&pb.KillRequest{ChildId: id})))
+		ck.NoError(err)
+	}
+	runCLI := func(args ...string) (string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		cmd := cliCmdIn(t, d, dir, args...)
+		writeProfileToken(t, dir, token)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		ck.NoError(err, "%s", stderr.String())
+		return string(out), stderr.String()
+	}
+	const warning = "memory block omitted on relaunch: memory tools are not available in the launch configuration"
+	out, stderr := runCLI("resume", id)
+	ck.StrContains(out, "resumed "+id)
+	ck.NotStrContains(out, warning)
+	ck.StrContains(stderr, "warning: resume "+id+": "+warning)
+	out, stderr = runCLI("logs", id, "--types", "warning")
+	ck.StrContains(out, "warning "+id)
+	ck.StrContains(out, warning)
+	ck.Eq("", stderr)
+	ck.StrContains(d.stderr.tail(8000), warning)
+	kill()
+	for _, mode := range []string{"-j", "-J"} {
+		out, stderr = runCLI("resume", id, mode)
+		ck.NotStrContains(stderr, warning)
+		var result pb.ResumeResponse
+		ck.NoError(protojson.Unmarshal([]byte(out), &result))
+		ck.Eq(id, result.GetChildId())
+		ck.EqDeep([]string{warning}, result.GetWarnings())
+		kill()
+	}
+	saved, found, err := blockStore.MemoryBlock(ctx, id)
+	ck.NoError(err)
+	ck.True(found)
+	ck.EqDeep(block, saved)
+}
+
+func TestIntegration_CLIResumeWithoutMemoryWarning(t *testing.T) {
+	ck := assert.NewAborting(t)
+	d := bootDaemon(t)
+	client := d.control(t)
+	id := d.spawnChild(t)
+	_, err := client.Kill(t.Context(), connect.NewRequest(&pb.KillRequest{ChildId: id}))
+	ck.NoError(err)
+	cmd := cliCmd(t, d, "resume", id)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	ck.NoError(err, "%s", stderr.String())
+	ck.StrContains(string(out), "resumed "+id)
+	ck.NotStrContains(stderr.String(), "memory block omitted on relaunch")
+	out, err = cliCmd(t, d, "logs", id, "--types", "warning", "-r").Output()
+	ck.NoError(err)
+	ck.Eq("", string(out))
 }

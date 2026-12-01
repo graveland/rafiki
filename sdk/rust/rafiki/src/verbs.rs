@@ -196,6 +196,7 @@ impl Client {
     }
 
     /// Resume an exited child. Check `response.warnings` for non-fatal diagnostics.
+    /// A memory omission warning indicates a withheld saved, eligible, nonempty block.
     pub async fn resume(&self, req: &pb::ResumeRequest) -> Result<pb::ResumeResponse, Error> {
         self.unary("Resume", req).await
     }

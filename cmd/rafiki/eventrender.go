@@ -207,6 +207,8 @@ func (r *eventRenderer) observe(ev *rafikiv1.Event, now time.Time) string {
 		}
 	case *rafikiv1.Event_Error:
 		detail = fmt.Sprintf(" %s: %s", p.Error.GetCode(), p.Error.GetMessage())
+	case *rafikiv1.Event_Warning:
+		detail = " " + oneLine(p.Warning.GetMessage())
 	case *rafikiv1.Event_Retry:
 		detail = fmt.Sprintf(" attempt=%d", p.Retry.GetAttempt())
 		if p.Retry.GetWillRetry() {

@@ -93,17 +93,7 @@ func TestMemoryBlockClaudeRelaunchLossAndRestore(t *testing.T) {
 	original := memoryWitnessText(t, prompt, block.Body)
 	ck.StrContains(original, "mcp=yes")
 	ck.NotStrContains(original, "If recall tools")
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		ch, ok := c.cm.Get(id)
-		if ok && ch.Metadata().SessionID != "" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("Claude did not announce its session")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForMemoryClaudeSession(t, c, id)
 
 	_, registered := c.claudeDeliveries.register(id, "queued-message-uuid", "", "queued work survives capability loss", nil)
 	ck.True(registered)
@@ -156,17 +146,107 @@ func TestMemoryBlockClaudeRelaunchLossAndRestore(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq(original, memoryWitnessText(t, prompt, block.Body))
 	ck.EqDeep(block, readSpawnMemoryBlock(t, f, id))
+	waitForMemoryClaudeSession(t, c, id)
+	_, err = c.Kill(t.Context(), id, time.Second, time.Second)
+	ck.NoError(err)
+	ck.NoError(os.Remove(prompt))
+	runtime := c.recall
+	c.recall = nil
+	unwired, err := c.Resume(t.Context(), id, "")
+	ck.NoError(err)
+	ck.EqDeep([]string{"memory block omitted on relaunch: memory is not wired"}, unwired.Warnings)
+	unwiredText := memoryWitnessText(t, prompt, "operator appendix")
+	ck.NotStrContains(unwiredText, "# Memory")
+	ck.NotStrContains(unwiredText, "If recall tools")
+	c.recall = runtime
+	ck.EqDeep(block, readSpawnMemoryBlock(t, f, id))
+}
+
+func assertNoRelaunchWarning(t *testing.T, c *Controller, id string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	records, err := c.evlog.Read(t.Context(), id, -1, 1000)
+	ck.NoError(err)
+	for _, record := range records {
+		ck.NotEq("warning", record.Type)
+	}
+}
+
+func TestMemoryBlockClaudeRelaunchKeepsStoredEmptyArtifact(t *testing.T) {
+	f := memoryBlockFixture(t)
+	c := f.ctrl
+	ck := assert.NewAborting(t)
+	memoryClaudeProxy(t, c)
+	c.evlog = eventlog.NewMemory()
+	binary, prompt, _ := memoryClaudeWitness(t)
+	t.Setenv("RAFIKI_PROXY_KINDS", "none")
+	res, err := c.Spawn(t.Context(), protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: binary, NoSession: true, AppendSystemPrompt: "operator appendix"}, users.Identity{UserID: f.owner})
+	ck.NoError(err)
+	id := res.ChildID
+	block := readSpawnMemoryBlock(t, f, id)
+	ck.False(block.Eligible)
+	ck.Eq("", block.Body)
+	memoryWitnessText(t, prompt, "mcp=no")
+	waitForMemoryClaudeSession(t, c, id)
+	_, err = c.Kill(t.Context(), id, time.Second, time.Second)
+	ck.NoError(err)
+	t.Setenv("RAFIKI_PROXY_KINDS", "claude")
+	for _, path := range []string{"resume", "respawn", "abort"} {
+		t.Run(path, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ck.NoError(os.Remove(prompt))
+			var resp protocol.SpawnResponseData
+			var err error
+			switch path {
+			case "resume":
+				resp, err = c.Resume(t.Context(), id, "")
+			case "respawn":
+				resp, err = c.RespawnChild(t.Context(), id, "memory-witness")
+			case "abort":
+				err = c.handleClaudeAbort(id)
+			}
+			ck.NoError(err)
+			if path == "resume" {
+				t.Cleanup(func() {
+					_, err := c.Kill(context.WithoutCancel(t.Context()), id, time.Second, time.Second)
+					assert.NewCollecting(t).NoError(err)
+				})
+			}
+			ck.Eq(0, len(resp.Warnings))
+			got := memoryWitnessText(t, prompt, "mcp=yes")
+			ck.StrContains(got, "operator appendix")
+			ck.NotStrContains(got, "If recall tools")
+			ck.NotStrContains(got, "# Memory")
+			assertNoRelaunchWarning(t, c, id)
+			ck.EqDeep(block, readSpawnMemoryBlock(t, f, id))
+			waitForMemoryClaudeSession(t, c, id)
+		})
+	}
+}
+
+func waitForMemoryClaudeSession(t *testing.T, c *Controller, id string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if ch, ok := c.cm.Get(id); ok && ch.Metadata().SessionID != "" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("Claude did not announce its session")
 }
 
 func TestMemoryBlockDarajaAbortUsesLaunchConfiguration(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		launchMCP, owner bool
-		legacy           bool
+		legacy, empty    bool
 	}{
 		{name: "retains fixed MCP", launchMCP: true, owner: true},
 		{name: "does not gain MCP", owner: true},
 		{name: "ownerless", launchMCP: true},
+		{name: "stored empty with MCP", launchMCP: true, owner: true, empty: true},
+		{name: "legacy without MCP", owner: true, legacy: true},
 		{name: "legacy nudge", launchMCP: true, owner: true, legacy: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -189,7 +269,7 @@ func TestMemoryBlockDarajaAbortUsesLaunchConfiguration(t *testing.T) {
 			if !tc.legacy {
 				// Stored artifact can come from an earlier eligible launch; the fixed
 				// configuration of the live daraja (not that historical launch) wins.
-				block, err = c.spawnMemoryBlock(t.Context(), protocol.SpawnRequest{}, id, f.owner, true, false, false, nil)
+				block, err = c.spawnMemoryBlock(t.Context(), protocol.SpawnRequest{}, id, f.owner, !tc.empty, false, false, nil)
 				ck.NoError(err)
 			}
 			env, values := proxyenv.ClaudeEnv(os.Environ(), proxyenv.ClaudeOptions{ManagedChild: true, URL: params.ProxyUrl})
@@ -252,18 +332,20 @@ func TestMemoryBlockDarajaAbortUsesLaunchConfiguration(t *testing.T) {
 				ck.NoError(err)
 			}
 			ck.NoError(c.handleDarajaClaudeAbort(id, ch, snap))
-			if !tc.launchMCP {
+			if !tc.legacy && !tc.empty && (!tc.launchMCP || !tc.owner) {
 				records, err := c.evlog.Read(t.Context(), id, -1, 8)
 				ck.NoError(err)
 				ck.Eq(1, len(records))
 				ck.Eq("warning", records[0].Type)
+			} else {
+				assertNoRelaunchWarning(t, c, id)
 			}
 			got := memoryWitnessText(t, prompt, "operator appendix")
 			ck.Eq(tc.launchMCP, strings.Contains(got, "mcp=yes"))
 			ck.Eq(tc.launchMCP, strings.Contains(got, "mcp__rafiki__agent_spawn"))
-			ck.Eq(tc.legacy, strings.Contains(got, "If recall tools"))
+			ck.Eq(tc.legacy && tc.launchMCP, strings.Contains(got, "If recall tools"))
 			ck.Eq(1, strings.Count(got, "operator appendix"))
-			if tc.launchMCP && tc.owner && !tc.legacy {
+			if tc.launchMCP && tc.owner && !tc.legacy && !tc.empty {
 				ck.True(strings.HasSuffix(got, block))
 			} else {
 				ck.NotStrContains(got, "# Memory")

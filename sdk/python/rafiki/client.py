@@ -466,7 +466,10 @@ class Client:
         return child_id
 
     def resume(self, child_id: str, *, api_key: "str | None" = None) -> str:
-        """Resume an exited child and return its id, emitting non-fatal warnings."""
+        """Resume an exited child and return its id, emitting non-fatal warnings.
+
+        A memory omission warning indicates a withheld saved, eligible, nonempty block.
+        """
         req = _gen.control_pb.ResumeRequest(child_id=child_id, api_key=api_key or "")
         resp = self._call("Resume", req, _gen.control_pb.ResumeResponse)
         for warning in resp.warnings:

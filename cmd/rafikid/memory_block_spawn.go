@@ -18,6 +18,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/recalldb"
 )
 
 const spawnProjectFactsTimeout = 3 * time.Second
@@ -160,18 +161,28 @@ func runLocalProjectFacts(ctx context.Context, lookup projectFactsLookup) (proje
 	}
 }
 
-func (c *Controller) loadMemoryBlock(ctx context.Context, childID string) (string, error) {
-	if c.recall == nil || c.recall.render == nil {
-		return "", nil
+// A nil artifact is a missing legacy row, not a stored empty one.
+func (c *Controller) loadMemoryBlock(ctx context.Context, childID string) (*recall.MemoryBlock, error) {
+	wired := c.recall != nil && c.recall.render != nil
+	var store *recalldb.Store
+	switch {
+	case wired:
+		store = c.recall.render
+	case c.pool != nil:
+		// Storage can still attest that a block is being withheld, even
+		// when the daemon cannot provide memory tools.
+		store = recalldb.New(c.pool)
+	default:
+		return nil, nil
 	}
-	block, found, err := c.recall.render.MemoryBlock(ctx, childID)
-	if err != nil {
-		return "", memoryBlockError("could not load artifact", err)
+	block, found, err := store.MemoryBlock(ctx, childID)
+	if err != nil && wired {
+		return nil, memoryBlockError("could not load artifact", err)
 	}
-	if !found {
-		return "", nil
+	if err != nil || !found {
+		return nil, nil
 	}
-	return block.Body, nil
+	return &block, nil
 }
 
 type memoryBlockFailure struct{ cause error }
@@ -218,7 +229,7 @@ func (c *Controller) suppressRecallNudge(owner string) bool {
 
 // A relaunch never changes the stored artifact. Eligibility controls only this
 // launch, including the legacy nudge if no artifact exists.
-func (c *Controller) relaunchMemory(childID, block, owner string, memoryTools bool, warnOut ...*[]string) (string, bool) {
+func (c *Controller) relaunchMemory(childID string, artifact *recall.MemoryBlock, owner string, memoryTools bool, warnOut ...*[]string) (string, bool) {
 	var missing string
 	switch {
 	case c.recall == nil || c.recall.render == nil:
@@ -228,7 +239,16 @@ func (c *Controller) relaunchMemory(childID, block, owner string, memoryTools bo
 	case !memoryTools:
 		missing = "memory tools are not available in the launch configuration"
 	default:
-		return block, false
+		if artifact == nil {
+			return "", false // Only an eligible legacy child gets the generic nudge.
+		}
+		if artifact.Eligible {
+			return artifact.Body, true
+		}
+		return "", true
+	}
+	if artifact == nil || !artifact.Eligible || artifact.Body == "" {
+		return "", true
 	}
 	warning := "memory block omitted on relaunch: " + missing
 	if len(warnOut) != 0 && warnOut[0] != nil {
