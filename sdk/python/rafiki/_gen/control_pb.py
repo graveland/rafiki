@@ -528,6 +528,41 @@ class ReportResponse:
         return obj
 
 @dataclasses.dataclass
+class NoteRequest:
+    child_id: str = ""
+    text: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.child_id != "":
+            out["childId"] = self.child_id
+        if self.text != "":
+            out["text"] = self.text
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "NoteRequest":
+        obj = cls()
+        _v = _d.get("childId")
+        if _v is not None:
+            obj.child_id = _v
+        _v = _d.get("text")
+        if _v is not None:
+            obj.text = _v
+        return obj
+
+@dataclasses.dataclass
+class NoteResponse:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "NoteResponse":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
 class ReceiveRequest:
     child_id: str = ""
 

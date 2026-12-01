@@ -819,6 +819,28 @@ pub struct ReportRequest {
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ReportResponse {}
+/// Note is a non-steering message from one agent to another agent it may read:
+/// a sibling under the same owner, or a descendant. It wakes an idle recipient
+/// and, while the recipient is over budget, is HELD rather than refused, exactly
+/// like any other daemon-pushed prompt-mode row. Child credentials only: an
+/// operator already has Send. The recipient's own turn is never interrupted and
+/// nothing is resumed, so a note to an exited agent is refused.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct NoteRequest {
+    /// child_id names the recipient. It must be an agent the caller may READ (its
+    /// subtree, or its owner's), and never the caller itself; a foreign, unknown
+    /// or ownerless-lineage target all get the same not-readable refusal. The
+    /// recipient must be live.
+    #[prost(string, tag = "1")]
+    pub child_id: ::prost::alloc::string::String,
+    /// text is the note body. Required after trimming surrounding whitespace (the
+    /// trimmed value is what is delivered) and capped at MaxNoteBytes (4 KiB). An
+    /// oversized note is refused with CodeInvalidArgument, never truncated.
+    #[prost(string, tag = "2")]
+    pub text: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct NoteResponse {}
 /// ReceiveRequest has one field, and it is a self-check, not an address: a
 /// caller may only receive its own inbox.
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -204,6 +204,13 @@ type ChildLifecycle interface {
 	// Only a negative or non-finite cap is refused; 0 means unlimited and
 	// is an accepted, intentional value.
 	SetBudget(ctx context.Context, childID string, maxCost float64) error
+	// Note queues a non-steering note from senderID to targetID in targetID's
+	// durable inbox, in prompt mode, under the "note" source. The handler has
+	// already refused a non-child caller, a self address, an oversized or
+	// empty note, and every target the caller may not read; what is left is
+	// the delivery rules the Controller owns: target live (ErrChildExited),
+	// one undelivered note per (sender, target) (protocol.ErrNotePending).
+	Note(ctx context.Context, senderID, targetID, text string) error
 	// Rename sets childID's name and the name of every conversation linked
 	// to it. name is already trimmed and non-empty. An unregistered child is
 	// a protocol.ErrNotFound ControllerError.

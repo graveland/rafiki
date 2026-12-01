@@ -28,6 +28,7 @@ import (
 var errCodeByName = map[string]connect.Code{
 	"ErrChildNotFound":      connect.CodeNotFound,
 	"ErrChildExited":        connect.CodeFailedPrecondition,
+	"ErrNotePending":        connect.CodeFailedPrecondition,
 	"ErrChildInGrace":       connect.CodeFailedPrecondition,
 	"ErrChildShuttingDown":  connect.CodeFailedPrecondition,
 	"ErrNotResumable":       connect.CodeFailedPrecondition,

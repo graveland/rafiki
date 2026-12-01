@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/inject"
+	"go.graveland.dev/rafiki/pkg/protocol"
+)
+
+// noteEventSource is the event-buffer source a note rides. It is the
+// inject.KindNote spelling, so delivery wraps the fragment in a "note" envelope
+// (buildInjectionFrame) and the recipient's transcript marks it injected rather
+// than reading it as user speech. One source per concern also keeps a target's
+// notes in their own coalesced batch, apart from subagent settles and budget
+// warnings.
+const noteEventSource = string(inject.KindNote)
+
+// noteFragment is the body the recipient's frame carries for one note. The
+// sender is named because several senders' notes to one target coalesce into a
+// single frame at delivery, and the id disambiguates two agents that share a
+// name. An unnamed sender is identified by id alone rather than as "unnamed",
+// which would be indistinguishable from a sender actually called that.
+func noteFragment(senderName, senderID, text string) string {
+	if senderName == "" {
+		return fmt.Sprintf("from %s: %s", senderID, text)
+	}
+	return fmt.Sprintf("from %s (%s): %s", senderName, senderID, text)
+}
+
+// Note queues senderID's note to targetID in targetID's durable inbox, in
+// prompt mode, under the note source. It returns once the row is persisted:
+// delivery is the inbox's job, and whether the recipient is idle, mid-turn or
+// over budget is decided there (an idle recipient is woken, a budget breach
+// holds the row rather than refusing it).
+//
+// The handler (pkg/connectapi's Note) has already refused a non-child caller, a
+// self address, an empty or oversized note, and every target the caller may not
+// read. The refusals repeated here are defence in depth: this is the Controller
+// method other in-process callers reach, and an empty sender, target or text is
+// a zero value that must never be read as a default.
+func (c *Controller) Note(ctx context.Context, senderID, targetID, text string) error {
+	if c.evbuf == nil || c.inboxStore == nil {
+		// Nothing durable to write to, and a note that reports success without
+		// one would be lost silently.
+		return errors.New("agent_note: the daemon has no durable inbox configured")
+	}
+	if senderID == "" || targetID == "" || text == "" {
+		return errors.New("agent_note: sender, target and text are all required")
+	}
+	if len(text) > connectapi.MaxNoteBytes {
+		return fmt.Errorf("agent_note: note exceeds the %d-byte cap", connectapi.MaxNoteBytes)
+	}
+	if senderID == targetID {
+		return errors.New("agent_note: a note must name another agent")
+	}
+	target, ok := c.st.Get(targetID)
+	if !ok {
+		return &connectapi.ControllerError{
+			Code:    protocol.ErrChildNotFound,
+			Message: "child not found: " + targetID,
+		}
+	}
+	// A note does not resume anyone: an exited recipient would take the row into
+	// an inbox no resume is coming for, so the sender is told now, while it can
+	// still pick a live agent.
+	if target.Status == protocol.StatusExited {
+		return &connectapi.ControllerError{
+			Code:    protocol.ErrChildExited,
+			Message: "child has exited; a note does not resume it",
+		}
+	}
+	var senderName string
+	if sender, ok := c.st.Get(senderID); ok {
+		senderName = sender.Name
+	}
+
+	// The pending check and the accept must not interleave: two notes from one
+	// sender would otherwise both read an empty pending set and both land. See
+	// Controller.noteMu.
+	c.noteMu.Lock()
+	defer c.noteMu.Unlock()
+
+	rows, err := c.inboxStore.Pending(ctx, targetID)
+	if err != nil {
+		return fmt.Errorf("agent_note: read the target's pending rows: %w", err)
+	}
+	for _, row := range rows {
+		if row.Source == noteEventSource && row.Key == senderID {
+			return &connectapi.ControllerError{
+				Code:    protocol.ErrNotePending,
+				Message: "your previous note to this agent has not been delivered yet",
+			}
+		}
+	}
+	if err := c.evbuf.PushDurable(ctx, targetID, noteEventSource, senderID,
+		noteFragment(senderName, senderID, text)); err != nil {
+		return fmt.Errorf("agent_note: %w", err)
+	}
+	return nil
+}

@@ -443,6 +443,14 @@ type Controller struct {
 	// failed) coalesces with the same rules and must not drift from them.
 	inboxBatch inbox.BatchConfig
 
+	// noteMu makes a note's pending check and its durable accept one critical
+	// section: without it two notes from one sender can both read an empty
+	// pending set and both land, which is exactly the flood guard's job to
+	// prevent. Reading the rows and writing one is safe to serialize here
+	// because a target's rows are written only by the daemon holding its
+	// conversation lease, so no second daemon will accept a competing note.
+	noteMu sync.Mutex
+
 	// sentFrames maps a written frame id to the rows it accounts for, until
 	// the child confirms it took them into a turn. In memory on purpose: see
 	// sentFrame's doc comment.

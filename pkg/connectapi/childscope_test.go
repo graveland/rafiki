@@ -78,6 +78,8 @@ func (emptyLifecycle) SetBudget(context.Context, string, float64) error { return
 
 func (emptyLifecycle) SetRouting(context.Context, string, string) (string, error) { return "", nil }
 
+func (emptyLifecycle) Note(context.Context, string, string, string) error { return nil }
+
 // TestSpawnWithEmptyChildIDRefused proves an unnamed-child credential cannot
 // spawn — not even top-level, which is what forcing ParentChildID "" would
 // mean.
