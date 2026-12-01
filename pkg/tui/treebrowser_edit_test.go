@@ -330,7 +330,7 @@ func TestTreeBrowserCloseDuringEditAndFailedSaveRetainsDraft(t *testing.T) {
 	}
 	ck.False(c.quitting, "quit blocked while a draft is retained")
 	_, open := c.Update(tea.KeyPressMsg{Code: 'z', Mod: tea.ModCtrl})
-	c.Update(open())
+	c.Update(treeOpenRead(open))
 	ck.StrContains(c.View().Content, "Unsaved draft: e reopen", "reopen shows how to recover")
 	result := assertTreeDraftReopens(t, c, "edited\n", 4)
 	_, cmd = c.Update(result)

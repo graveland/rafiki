@@ -772,10 +772,14 @@ message ListTasksRequest {
   string ledger = 8;
   // Scope prefix in the caller's own task ledgers. Use instead of an exact selector.
   string scope_under = 9;
+  // Opaque continuation for the same owner-bound ledger or scope_under query.
+  string page_token = 10;
 }
 
 message ListTasksResponse {
   repeated TaskRow tasks = 1;
+  // Empty at the end of the listing (also empty for legacy selectors).
+  string next_page_token = 2;
 }
 
 message NewTaskItem {

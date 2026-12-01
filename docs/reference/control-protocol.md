@@ -1023,6 +1023,16 @@ no tasks, while its conversation resolves to the spawning child, subject to
 authorization. Legacy selectors authorize a child for self and descendants,
 and a non-admin user for their own children.
 
+For `ledger` and `scope_under`, `ListTasks` returns `next_page_token` when
+more rows match. Pass it as `page_token` with the same authenticated owner,
+selector, assignee, status and effective include-dropped flag. The limit may
+change between requests. The cursor is an exclusive live keyset: scope name
+first, then numeric handle components (`2`, `2.1`, `10`), not a snapshot or
+an offset. Empty means the end. Invalid, foreign or filter-mismatched tokens
+return `InvalidArgument`. The legacy selector and unfiltered requests still
+return their original capped rows, without a continuation. These optional
+fields are additive in epoch 4.
+
 Tasks return `NotFound` for a missing reference, including a foreign owner's
 blocker ID. `FailedPrecondition` covers already claimed, not claimable, and
 assigned tasks that cannot be dropped. `AlreadyExists` means a task name is

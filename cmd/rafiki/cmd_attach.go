@@ -190,6 +190,7 @@ func imagesFlag(cmd *cobra.Command) (string, error) {
 // finishCockpit releases terminal state and reports a recoverable copy of
 // any draft left when the program stops without the cockpit's quit action.
 func finishCockpit(m *tui.Cockpit, runErr error) error {
+	m.StopTreeWatch()
 	var out error
 	if runErr != nil {
 		out = fmt.Errorf("tui: %w", runErr)

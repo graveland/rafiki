@@ -118,17 +118,28 @@ func (s *treeTestControl) DeleteMemories(_ context.Context, req *connect.Request
 
 func openTreeTestCockpit(t *testing.T, control *treeTestControl) *Cockpit {
 	t.Helper()
+	c := newTreeTestCockpit(t, control)
+	_, cmd := c.Update(tea.KeyPressMsg{Code: 'z', Mod: tea.ModCtrl})
+	assert.NewAborting(t).NotNil(cmd, "memory toggle requests paths")
+	c.Update(treeOpenRead(cmd))
+	assert.NewAborting(t).NotNil(c.tree, "memory toggle opens the browser")
+	return c
+}
+
+func newTreeTestCockpit(t *testing.T, control rafikiv1connect.ControlHandler) *Cockpit {
+	t.Helper()
 	_, handler := rafikiv1connect.NewControlHandler(control)
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	c := NewCockpit(Options{BaseURL: server.URL})
+	t.Cleanup(c.StopTreeWatch)
 	c.Update(tea.WindowSizeMsg{Width: 100, Height: 28})
-	_, cmd := c.Update(tea.KeyPressMsg{Code: 'z', Mod: tea.ModCtrl})
-	assert.NewAborting(t).NotNil(cmd, "memory toggle requests paths")
-	c.Update(cmd())
-	assert.NewAborting(t).NotNil(c.tree, "memory toggle opens the browser")
 	return c
 }
+
+// Existing snapshot tests execute only the root read. The live tests drive
+// the second command through the real server stream.
+func treeOpenRead(cmd tea.Cmd) tea.Msg { return cmd().(tea.BatchMsg)[0]() }
 
 func treeKey(c *Cockpit, code rune) tea.Cmd {
 	msg := tea.KeyPressMsg{Code: code}
@@ -357,7 +368,7 @@ func TestTreeBrowserBusyDropsEditReadAndCloseDropsMutationReply(t *testing.T) {
 	ck.False(c.treeBusy, "ordinary browser busy state reset on close")
 	ck.False(c.quitting, "cockpit stays running")
 	_, open := c.Update(tea.KeyPressMsg{Code: 'z', Mod: tea.ModCtrl})
-	c.Update(open())
+	c.Update(treeOpenRead(open))
 	verifyResult := verify()
 	_, next = c.Update(verifyResult)
 	ck.Nil(next, "old mutation reply cannot refresh reopened browser")
@@ -400,7 +411,7 @@ func TestTreeBrowserMoveFilterAndCloseKeys(t *testing.T) {
 	for _, keyCode := range []rune{'z', tea.KeyEscape} {
 		if c.tree == nil {
 			_, open := c.Update(tea.KeyPressMsg{Code: 'z', Mod: tea.ModCtrl})
-			c.Update(open())
+			c.Update(treeOpenRead(open))
 		}
 		c.focus = focusRail
 		msg := tea.KeyPressMsg{Code: keyCode}
@@ -794,7 +805,7 @@ func TestTreeBrowserDropsContinuationAfterCollapseAndReopen(t *testing.T) {
 	_, fresh = c.Update(tea.KeyPressMsg{Code: 'z', Mod: tea.ModCtrl})
 	_, next = c.Update(stale)
 	ck.Nil(next, "late reply on reopened browser is ignored")
-	c.Update(fresh())
+	c.Update(treeOpenRead(fresh))
 	ck.Eq(0, len(treeMemoryIDs(c.tree)), "reopen only installs the fresh root page")
 }
 

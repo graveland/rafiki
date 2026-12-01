@@ -100,6 +100,10 @@ are always the caller's own, admin included.
 
 ## Project task ledgers
 
+The [cockpit tree browser](cockpit.md#browsing-memories) can browse and edit
+these ledgers. Task-only scopes are visible even with no memory rows; task
+memory outlines are read without refreshing `read_at`.
+
 Use a shared scope such as `projects.rafiki.memory_v2` as the `ledger`
 argument to work from the same task list as other agents of your owner.
 Without a scope, agent calls use `child.<child_id>`; a user credential needs

@@ -11,6 +11,7 @@ import (
 
 	"charm.land/bubbles/v2/textinput"
 	"github.com/charmbracelet/x/ansi"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -78,14 +79,21 @@ func (c *Cockpit) treeFooter() []string {
 		lines = []string{styleWarn.Render("Memory changed: o overwrite / r reload / e edit again / esc keep draft")}
 	case c.treeAsk != nil:
 		lines = []string{styleWarn.Render(sanitizeControlChars(c.treeAsk.prompt()))}
+	case c.treeRelease != nil:
+		lines = []string{styleWarn.Render(sanitizeControlChars(fmt.Sprintf("Release task %s claim held by %s? y/n", c.treeRelease.GetHandle(), c.treeRelease.GetAssignee())))}
 	case c.treePrompt != nil:
 		c.treePrompt.input.SetWidth(max(1, c.width-2))
 		lines = []string{c.treePrompt.input.View()}
 	case c.treeBusy || c.treeDraft.busy:
-		lines = []string{styleMeta.Render("Working on memory…  Esc closes the browser")}
+		lines = []string{styleMeta.Render("Working…  Esc closes the browser")}
 	default:
 		if edit := c.treeDraft.edit; edit != nil {
 			lines = append(lines, styleWarn.Render(sanitizeControlChars("Unsaved draft: e reopen / q discard | "+edit.base.GetPath()+"/"+edit.base.GetName())))
+		}
+		if c.tree.current().task != nil {
+			lines = append(lines, "s status  N name  b blockers  c release  x drop  + child  a show/hide finished")
+		} else if c.tree.current().node != nil && c.tree.current().node.taskTotal > 0 {
+			lines = append(lines, "a show/hide completed and dropped task subtrees")
 		}
 		lines = append(lines,
 			"Enter open  ← fold  e edit  n new  m move  v verify  d delete  D subtree",
@@ -101,6 +109,18 @@ func (c *Cockpit) treeFooter() []string {
 
 func (b *treeBrowser) rowText(line treeLine) string {
 	indent := strings.Repeat("  ", strings.Count(line.path, "."))
+	if t := line.task; t != nil {
+		indent += strings.Repeat("  ", 1+strings.Count(t.GetHandle(), "."))
+		title := t.GetName()
+		if title == "" {
+			title = t.GetContent()
+		}
+		mark := ""
+		if line.frontier {
+			mark = "* "
+		}
+		return indent + mark + taskGlyph(t.GetStatus()) + " " + t.GetHandle() + " " + sanitizeControlChars(strings.SplitN(title, "\n", 2)[0])
+	}
 	if line.memory != nil {
 		mark := " "
 		if _, marked := b.marked[line.id]; marked {
@@ -120,10 +140,17 @@ func (b *treeBrowser) rowText(line treeLine) string {
 	if line.node.expanded {
 		fold = "-"
 	}
-	if line.node.level.incomplete(b.mode) {
+	if line.node.level.incomplete(b.mode) || line.node.tasks.failed {
 		fold = "!" + fold
 	}
-	return fmt.Sprintf("%s%s %s (%d)", indent, fold, label, line.node.total)
+	text := fmt.Sprintf("%s%s %s (%d)", indent, fold, label, line.node.total)
+	if n := line.node.taskTotal; n > 0 {
+		text += fmt.Sprintf(" | %d tasks", n)
+	}
+	if rollup := taskRollup(b.ledgers[line.path]); rollup != "" {
+		text += " | " + rollup
+	}
+	return text
 }
 
 func (b *treeBrowser) width(width int) int {
@@ -193,6 +220,8 @@ func (b *treeBrowser) detailView(width, height int) string {
 	}
 	var text string
 	switch {
+	case line.task != nil:
+		text = b.taskDetailText(line.task)
 	case b.reading:
 		text = "Loading memory…"
 	case m != nil:
@@ -216,7 +245,19 @@ func (b *treeBrowser) detailView(width, height int) string {
 			treeTimestamp(m.GetUpdatedAt()), treeTimestamp(m.GetVerifiedAt()), treeTimestamp(m.GetValidUntil()),
 			treeTimestamp(m.GetReadAt()), writer, meta, body)
 	case line.node != nil:
-		text = fmt.Sprintf("%s\n%d in subtree\nLast update: %s", line.path, line.node.total, treeTimestamp(line.node.updated))
+		text = fmt.Sprintf("%s\n%d memories in subtree\nLast update: %s", line.path, line.node.total, treeTimestamp(line.node.updated))
+		if n := line.node; n.taskTotal > 0 {
+			text += fmt.Sprintf("\n%d tasks in subtree", n.taskTotal)
+			if rollup := taskRollup(b.ledgers[line.path]); rollup != "" {
+				text += "\nLedger: " + rollup
+			}
+			if n.tasks.pending != 0 {
+				text += "\nLoading tasks…"
+			}
+			if n.tasks.failed {
+				text += "\nTask listing incomplete; reopen or press r to refresh"
+			}
+		}
 		switch {
 		case line.node.level.pending != 0 || line.node.level.pathsOnly.pending != 0:
 			text += "\nLoading memories…"
@@ -248,4 +289,24 @@ func (b *treeBrowser) detailView(width, height int) string {
 	rows = rows[b.detailTop:min(b.detailTop+height, len(rows))]
 	rows = append(rows, make([]string, height-len(rows))...)
 	return strings.Join(rows, "\n")
+}
+
+func (b *treeBrowser) taskDetailText(task *rafikiv1.TaskRow) string {
+	meta, _ := json.MarshalIndent(task.GetMetadata(), "", "  ")
+	text := fmt.Sprintf("Task %s in %s\nName: %s\nStatus: %s\nAssignee: %s\nBlockers: %s\nMetadata: %s\n\n%s",
+		task.GetHandle(), b.current().path, task.GetName(), task.GetStatus(), task.GetAssignee(), strings.Join(task.GetBlockedBy(), " "), meta, task.GetContent())
+	if reason := task.GetDropReason(); reason != "" {
+		text += "\nDrop reason: " + reason
+	}
+	text += "\n\nTask memories:"
+	if b.reading {
+		text += " loading…"
+	}
+	for _, row := range b.taskMemories {
+		text += "\n" + row.GetPath() + "/" + row.GetName()
+	}
+	if b.taskMemoriesNext {
+		text += "\nMore outlines in the task's memory subtree"
+	}
+	return text
 }

@@ -1701,6 +1701,7 @@ class ListTasksRequest:
     owner_child_id: str = ""
     ledger: str = ""
     scope_under: str = ""
+    page_token: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -1722,6 +1723,8 @@ class ListTasksRequest:
             out["ledger"] = self.ledger
         if self.scope_under != "":
             out["scopeUnder"] = self.scope_under
+        if self.page_token != "":
+            out["pageToken"] = self.page_token
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ListTasksRequest":
@@ -1753,16 +1756,22 @@ class ListTasksRequest:
         _v = _d.get("scopeUnder")
         if _v is not None:
             obj.scope_under = _v
+        _v = _d.get("pageToken")
+        if _v is not None:
+            obj.page_token = _v
         return obj
 
 @dataclasses.dataclass
 class ListTasksResponse:
     tasks: list[TaskRow] = dataclasses.field(default_factory=list)
+    next_page_token: str = ""
 
     def to_dict(self) -> dict:
         out = {}
         if self.tasks:
             out["tasks"] = [x.to_dict() for x in self.tasks]
+        if self.next_page_token != "":
+            out["nextPageToken"] = self.next_page_token
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ListTasksResponse":
@@ -1770,6 +1779,9 @@ class ListTasksResponse:
         _v = _d.get("tasks")
         if _v is not None:
             obj.tasks = [TaskRow.from_dict(x) for x in _v]
+        _v = _d.get("nextPageToken")
+        if _v is not None:
+            obj.next_page_token = _v
         return obj
 
 @dataclasses.dataclass

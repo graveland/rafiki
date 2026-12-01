@@ -641,6 +641,11 @@ The legacy selectors resolve the whole child ledger; a native Claude thread
 has no ledger of its own. `TaskRow.conversation_id` remains optional creation
 provenance. An operator may omit all selectors for the cross-ledger view.
 
+For one page, send a `ListTasksRequest` with `ledger` or `scope_under` and
+`limit`. Pass the response's `next_page_token` back as `page_token` to
+continue. Tokens stay bound to the same owner, selector and filters.
+An empty token ends the listing; legacy selectors do not continue.
+
 The generated Rust types cover `AddTasks`, `UpdateTasks`, `DropTask`,
 `ClaimTask`, `ReleaseTask`, `SetTaskBlockedBy`, `SetTaskName`, `TaskFrontier`,
 and `ListLedgers`. These RPCs require a user token or the local Unix socket.

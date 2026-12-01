@@ -95,6 +95,10 @@ func FilterTasks(all []Task, f ListFilter) []Task {
 			(f.OwnerUserID != nil && t.OwnerUserID != *f.OwnerUserID)) {
 			continue
 		}
+		if f.After.Handle != "" && (t.Scope < f.After.Scope ||
+			t.Scope == f.After.Scope && CompareHandles(t.Handle, f.After.Handle) <= 0) {
+			continue
+		}
 		if f.Assignee != "" && t.Assignee != f.Assignee {
 			continue
 		}

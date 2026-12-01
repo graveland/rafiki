@@ -894,12 +894,27 @@ class Client:
         A per-child secret without a user owner cannot authenticate.
         ``child_id`` filters by assignee, not ledger owner.
         """
+        return self.list_tasks_page(
+            conversation_id=conversation_id, owner_child_id=owner_child_id,
+            ledger=ledger, scope_under=scope_under, child_id=child_id,
+            status=status, include_dropped=include_dropped, limit=limit,
+        ).tasks
+
+    def list_tasks_page(
+        self, *, conversation_id: str | None = None, owner_child_id: str | None = None,
+        ledger: str | None = None, scope_under: str | None = None,
+        child_id: str = "", status: str = "", include_dropped: bool = False, limit: int = 0,
+        page_token: str = "",
+    ) -> _gen.control_pb.ListTasksResponse:
+        """Fetch one page. Pass ``next_page_token`` back with the same owner,
+        ledger/scope selector and filters. Only explicit scopes have a continuation.
+        """
         req = _gen.control_pb.ListTasksRequest(
             conversation_id=conversation_id or "", owner_child_id=owner_child_id or "",
             ledger=ledger or "", scope_under=scope_under or "", child_id=child_id,
-            status=status, include_dropped=include_dropped, limit=limit,
+            status=status, include_dropped=include_dropped, limit=limit, page_token=page_token,
         )
-        return self._call("ListTasks", req, _gen.control_pb.ListTasksResponse).tasks
+        return self._call("ListTasks", req, _gen.control_pb.ListTasksResponse)
 
     def add_tasks(
         self, ledger: str, items: Iterable[_gen.control_pb.NewTaskItem], *, parent: str = "",

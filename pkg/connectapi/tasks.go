@@ -55,11 +55,14 @@ func (s *Server) ListTasks(
 	if selectors > 1 {
 		return nil, taskRPCError(errTaskSelectors)
 	}
+	if m.GetPageToken() != "" && scope == "" && under == "" {
+		return nil, taskRPCError(errTaskCursor)
+	}
 	limit := taskListLimit(m.GetLimit())
 	all := m.GetIncludeDropped() || m.GetAll()
 	if scope != "" || under != "" {
 		return withTaskLedger(ctx, s, cmp.Or(scope, under), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.ListTasksResponse, error) {
-			f := tasks.ListFilter{Assignee: m.GetChildId(), Status: tasks.Status(m.GetStatus()), IncludeDropped: all, Limit: limit}
+			f := tasks.ListFilter{Assignee: m.GetChildId(), Status: tasks.Status(m.GetStatus()), IncludeDropped: all, Limit: limit + 1}
 			if binding.OnlyScope != "" {
 				if (scope != "" && scope != binding.OnlyScope) || (under != "" && !tasks.ScopeContains(under, binding.OnlyScope)) {
 					return nil, errOwnerlessTaskScope
@@ -71,8 +74,23 @@ func (s *Server) ListTasks(
 			} else {
 				f.ScopeUnder, f.OwnerUserID = under, &l.OwnerUserID
 			}
+			cursor := taskListCursorScope(binding, scope, under, f)
+			var err error
+			if f.After, err = cursor.decode(m.GetPageToken()); err != nil {
+				return nil, err
+			}
 			rows, err := binding.Store.List(ctx, f)
-			return &rafikiv1.ListTasksResponse{Tasks: taskRows(rows)}, err
+			if err != nil {
+				return nil, err
+			}
+			out := &rafikiv1.ListTasksResponse{}
+			if len(rows) > limit {
+				rows = rows[:limit]
+				last := rows[limit-1]
+				out.NextPageToken = cursor.encode(tasks.ListKey{Scope: last.Scope, Handle: last.Handle})
+			}
+			out.Tasks = taskRows(rows)
+			return out, nil
 		})
 	}
 	if sc := s.childScope(ctx); sc != nil {
@@ -171,7 +189,7 @@ func taskRPCError(err error) error {
 		return connect.NewError(connect.CodeAlreadyExists, err)
 	case errors.Is(err, tasks.ErrInvalidStatus), errors.Is(err, tasks.ErrDropReason), errors.Is(err, tasks.ErrCycle),
 		errors.Is(err, tasks.ErrCrossLedger), errors.Is(err, tasks.ErrBadName), errors.Is(err, tasks.ErrEmptyAssignee),
-		errors.Is(err, recall.ErrInvalidPath), errors.Is(err, errTaskSelectors):
+		errors.Is(err, recall.ErrInvalidPath), errors.Is(err, errTaskSelectors), errors.Is(err, errTaskCursor):
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	default:
 		return unmappedErr(err, "surface", "task ledger")

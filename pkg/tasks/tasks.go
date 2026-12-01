@@ -170,7 +170,12 @@ type ListFilter struct {
 	// assigned and after filtering — so a truncated list never renumbers.
 	// Zero means no limit.
 	Limit int
+	// After is the exclusive scope/handle boundary of an owner-scoped list.
+	After ListKey
 }
+
+// ListKey orders scopes by name and handles by their numeric ordinal path.
+type ListKey struct{ Scope, Handle string }
 
 // Store is the ledger. Every mutation names its target: there is no
 // replace-all and no delete, which is what makes it safe for a coordinator

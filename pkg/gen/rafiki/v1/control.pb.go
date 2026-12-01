@@ -3820,7 +3820,9 @@ type ListTasksRequest struct {
 	// Exact scope in the caller's own task ledgers.
 	Ledger string `protobuf:"bytes,8,opt,name=ledger,proto3" json:"ledger,omitempty"`
 	// Scope prefix in the caller's own task ledgers. Use instead of an exact selector.
-	ScopeUnder    string `protobuf:"bytes,9,opt,name=scope_under,json=scopeUnder,proto3" json:"scope_under,omitempty"`
+	ScopeUnder string `protobuf:"bytes,9,opt,name=scope_under,json=scopeUnder,proto3" json:"scope_under,omitempty"`
+	// Opaque continuation for the same owner-bound ledger or scope_under query.
+	PageToken     string `protobuf:"bytes,10,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3918,9 +3920,18 @@ func (x *ListTasksRequest) GetScopeUnder() string {
 	return ""
 }
 
+func (x *ListTasksRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
 type ListTasksResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Tasks         []*TaskRow             `protobuf:"bytes,1,rep,name=tasks,proto3" json:"tasks,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Tasks []*TaskRow             `protobuf:"bytes,1,rep,name=tasks,proto3" json:"tasks,omitempty"`
+	// Empty at the end of the listing (also empty for legacy selectors).
+	NextPageToken string `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3960,6 +3971,13 @@ func (x *ListTasksResponse) GetTasks() []*TaskRow {
 		return x.Tasks
 	}
 	return nil
+}
+
+func (x *ListTasksResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
 }
 
 type NewTaskItem struct {
@@ -20818,7 +20836,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\bmetadata\x18\v \x03(\v2 .rafiki.v1.TaskRow.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9e\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xbd\x02\n" +
 	"\x10ListTasksRequest\x12'\n" +
 	"\x0fconversation_id\x18\x01 \x01(\tR\x0econversationId\x12'\n" +
 	"\x0finclude_dropped\x18\x02 \x01(\bR\x0eincludeDropped\x12\x19\n" +
@@ -20829,9 +20847,13 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x0eowner_child_id\x18\a \x01(\tR\fownerChildId\x12\x16\n" +
 	"\x06ledger\x18\b \x01(\tR\x06ledger\x12\x1f\n" +
 	"\vscope_under\x18\t \x01(\tR\n" +
-	"scopeUnder\"=\n" +
+	"scopeUnder\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\n" +
+	" \x01(\tR\tpageToken\"e\n" +
 	"\x11ListTasksResponse\x12(\n" +
-	"\x05tasks\x18\x01 \x03(\v2\x12.rafiki.v1.TaskRowR\x05tasks\"\xdb\x01\n" +
+	"\x05tasks\x18\x01 \x03(\v2\x12.rafiki.v1.TaskRowR\x05tasks\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"\xdb\x01\n" +
 	"\vNewTaskItem\x12\x18\n" +
 	"\acontent\x18\x01 \x01(\tR\acontent\x12\x1f\n" +
 	"\vactive_form\x18\x02 \x01(\tR\n" +

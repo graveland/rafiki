@@ -459,6 +459,11 @@ The legacy selectors resolve the whole child ledger; a native Claude thread
 has no ledger of its own. `TaskRow.conversation_id` remains optional creation
 provenance. An operator may omit all selectors for the cross-ledger view.
 
+Use `client.list_tasks_page(ledger="project.release", limit=200)` to get the
+response and `next_page_token`. Pass that token as `page_token` for the next
+page. `client.list_tasks(...)` still returns just the first page's task rows. Tokens stay bound to the same owner, selector and filters.
+An empty token ends the listing; legacy selectors do not continue.
+
 The Python client exposes `list_tasks`, `add_tasks`, `update_tasks`,
 `drop_task`, `claim_task`, `release_task`, `set_task_blocked_by`,
 `set_task_name`, `task_frontier`, and `list_ledgers`. The latter nine require

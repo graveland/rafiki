@@ -3,6 +3,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -35,6 +36,7 @@ type treePage struct {
 	pending uint64
 	loaded  bool
 	failed  bool
+	stale   bool
 }
 
 type treeLevel struct {
@@ -57,10 +59,12 @@ func (l *treeLevel) incomplete(mode treeFilter) bool {
 }
 
 type treeNode struct {
-	total    int64
-	updated  *timestamppb.Timestamp
-	expanded bool
-	level    treeLevel
+	total     int64
+	taskTotal int32
+	tasks     treeTaskLevel
+	updated   *timestamppb.Timestamp
+	expanded  bool
+	level     treeLevel
 }
 
 type treeFilterView struct {
@@ -68,10 +72,15 @@ type treeFilterView struct {
 	level treeLevel
 }
 
-type treeSelection struct{ path, id string }
+type treeSelection struct {
+	path, id, taskRef string
+	frontier          bool
+}
 
 type treeLine struct {
 	treeSelection
+	task     *rafikiv1.TaskRow
+	tasks    *treeTaskLevel
 	node     *treeNode
 	memory   *rafikiv1.MemoryRow
 	level    *treeLevel
@@ -84,6 +93,8 @@ const (
 	treePaths treeReadKind = iota
 	treeFiltered
 	treeDetail
+	treeTasks
+	treeTaskDetail
 )
 
 type treeRead struct {
@@ -94,15 +105,17 @@ type treeRead struct {
 	mode            treeFilter
 	cutoff          time.Time
 	token           string
+	replace         bool
 }
 
 type treeReadResult struct {
-	request treeRead
-	paths   []*rafikiv1.MemoryPath
-	leaves  []*rafikiv1.MemoryRow
-	next    string
-	memory  *rafikiv1.MemoryRow
-	err     error
+	request         treeRead
+	paths           []*rafikiv1.MemoryPath
+	leaves          []*rafikiv1.MemoryRow
+	next            string
+	memory          *rafikiv1.MemoryRow
+	tasks, frontier []*rafikiv1.TaskRow
+	err             error
 }
 
 type treeAsk struct {
@@ -125,14 +138,22 @@ type treeBrowser struct {
 	armedUntil              time.Time
 	opened                  *rafikiv1.MemoryRow
 	reading                 bool
+	live                    treeLive
+	ledgers                 map[string]map[string]int32
+	ledgerSeq               uint64
+	showAllTasks            bool
+	taskMemories            []*rafikiv1.MemoryRow
+	taskMemoriesNext        bool
 }
 
 func newTreeBrowser() *treeBrowser {
-	return &treeBrowser{marked: make(map[string]treeSelection)}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &treeBrowser{marked: make(map[string]treeSelection), live: treeLive{ctx: ctx, cancel: cancel}}
 }
 
 func (b *treeBrowser) refresh() treeRead {
 	b.gen++
+	b.ledgers, b.ledgerSeq = nil, 0
 	b.clearDetail()
 	b.clearFiltered()
 	root := &treeNode{expanded: true}
@@ -161,13 +182,17 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 	if q.gen != b.gen {
 		return false
 	}
-	if q.kind == treeDetail {
+	if q.kind == treeTasks {
+		return b.applyTasks(r)
+	}
+	if q.kind == treeDetail || q.kind == treeTaskDetail {
 		if q.seq != b.detailSeq {
 			return false
 		}
 		b.reading = false
 		if r.err == nil {
 			b.opened = r.memory
+			b.taskMemories, b.taskMemoriesNext = r.leaves, r.next != ""
 		}
 		return true
 	}
@@ -190,16 +215,33 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 		return false
 	}
 	page.pending = 0
-	if r.err == nil && r.next != "" && page.seen[r.next] {
+	if r.err == nil && r.next != "" && !q.replace && page.seen[r.next] {
 		r.err = errors.New("memory listing repeated a page token; press r to refresh")
 	}
 	if r.err != nil {
 		page.next, page.failed = "", true
 		if q.kind == treePaths && q.path != "" && !level.loaded {
 			b.nodes[q.path].expanded = false
+			b.nodes[q.path].tasks.pending = 0
 		}
 		b.rebuild()
 		return true
+	}
+	if q.replace {
+		*page = treePage{}
+		level.leaves = nil
+		if q.kind == treePaths {
+			keep := make(map[string]bool, len(r.paths))
+			for _, row := range r.paths {
+				keep[row.GetPath()] = true
+			}
+			for _, child := range level.children {
+				if !keep[child] {
+					b.removeBranch(child)
+				}
+			}
+			level.children, level.pathsOnly, level.pathsComplete = nil, treePage{}, false
+		}
 	}
 	if r.next != "" {
 		if page.seen == nil {
@@ -213,10 +255,17 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 	}
 	for _, p := range r.paths {
 		path := p.GetPath()
-		if path == "" || treeParent(path) != q.path || b.nodes[path] != nil {
+		if path == "" || treeParent(path) != q.path {
 			continue
 		}
-		b.nodes[path] = &treeNode{total: int64(p.GetMemories()), updated: p.GetUpdatedAt()}
+		n := b.nodes[path]
+		if n == nil {
+			n = &treeNode{}
+			b.nodes[path] = n
+		} else if !q.replace {
+			continue
+		}
+		n.total, n.taskTotal, n.updated = int64(p.GetMemories()), p.GetTasks(), p.GetUpdatedAt()
 		level.children = append(level.children, path)
 	}
 	for _, m := range r.leaves {
@@ -226,6 +275,13 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 	}
 	b.rebuild()
 	return true
+}
+
+func (b *treeBrowser) removeBranch(path string) {
+	for _, child := range b.nodes[path].level.children {
+		b.removeBranch(child)
+	}
+	delete(b.nodes, path)
 }
 
 // clearFiltered returns a selected result to its scope row before removing
@@ -293,6 +349,7 @@ func (b *treeBrowser) current() treeLine {
 func (b *treeBrowser) clearDetail() {
 	b.detailSeq++
 	b.opened = nil
+	b.taskMemories, b.taskMemoriesNext = nil, false
 	b.reading = false
 	b.detailTop = 0
 }
@@ -330,17 +387,18 @@ func (b *treeBrowser) rebuild() {
 			b.rows = append(b.rows, treeLine{treeSelection: treeSelection{path: path}, node: n, level: level})
 			if f := b.filtered; f != nil && f.query.path == path {
 				for _, m := range f.level.leaves {
-					b.rows = append(b.rows, treeLine{treeSelection: treeSelection{m.GetPath(), m.GetId()}, memory: m, level: &f.level, filtered: true})
+					b.rows = append(b.rows, treeLine{treeSelection: treeSelection{path: m.GetPath(), id: m.GetId()}, memory: m, level: &f.level, filtered: true})
 				}
 			}
 			if n.expanded {
+				b.taskLines(path, n)
 				walk(&n.level)
 			}
 		}
 		if b.mode == treeAll {
 			for _, m := range level.leaves {
 				if b.query == "" || strings.Contains(strings.ToLower(m.GetPath()), b.query) {
-					b.rows = append(b.rows, treeLine{treeSelection: treeSelection{m.GetPath(), m.GetId()}, memory: m, level: level})
+					b.rows = append(b.rows, treeLine{treeSelection: treeSelection{path: m.GetPath(), id: m.GetId()}, memory: m, level: level})
 				}
 			}
 		}
@@ -370,6 +428,10 @@ func (b *treeBrowser) open(edit bool) *treeRead {
 		n := line.node
 		n.expanded = true
 		b.rebuild()
+		if n.level.stale {
+			q := b.replacePage(&n.level.treePage, treeRead{kind: treePaths, path: line.path})
+			return &q
+		}
 		if !n.level.loaded {
 			q := b.requestPage(&n.level.treePage, treeRead{kind: treePaths, path: line.path})
 			return &q
@@ -398,6 +460,7 @@ func (b *treeBrowser) fold() {
 			for path, n := range b.nodes {
 				if path == line.path || strings.HasPrefix(path, line.path+".") {
 					n.level.retirePending()
+					n.tasks.pending = 0
 					if !n.level.loaded {
 						n.expanded = false
 					}
@@ -408,7 +471,12 @@ func (b *treeBrowser) fold() {
 		}
 	}
 	parent := line.path
-	if line.memory == nil {
+	if line.task != nil {
+		if ref := treeParent(line.taskRef); ref != "" && !line.frontier && b.selectLine(treeSelection{path: parent, taskRef: ref}) {
+			b.clearDetail()
+			return
+		}
+	} else if line.memory == nil {
 		parent = treeParent(parent)
 	} else if line.filtered {
 		parent = b.filtered.query.path
@@ -427,7 +495,7 @@ func (b *treeBrowser) move(delta int) *treeRead {
 	line := b.current()
 	level := line.level
 	if level == nil {
-		return nil
+		return b.prefetchTasks(line)
 	}
 	q := treeRead{kind: treePaths, path: line.path}
 	page := &level.treePage
@@ -438,7 +506,7 @@ func (b *treeBrowser) move(delta int) *treeRead {
 		q.path = treeParent(line.path)
 		if b.mode != treeAll {
 			if level.pathsComplete {
-				return nil
+				return b.prefetchTasks(line)
 			}
 			// Composite tokens are opaque and bound to include_memories. A
 			// full path page can hide the transition to previews, so use a
@@ -453,7 +521,7 @@ func (b *treeBrowser) move(delta int) *treeRead {
 	if !prefetchLevel(available, page.pending != 0, b.cursor, len(b.rows), func(i int) bool {
 		return b.rows[i].level == level
 	}) {
-		return nil
+		return b.prefetchTasks(line)
 	}
 	q = b.requestPage(page, q)
 	return &q

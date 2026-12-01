@@ -308,9 +308,17 @@ func (ps *PostgresStore) List(ctx context.Context, f tasks.ListFilter) ([]tasks.
 		args = append(args, f.Metadata)
 		sql += fmt.Sprintf(` AND t.metadata @> $%d::jsonb`, len(args))
 	}
-	// Sort ordinal paths numerically for task rendering, independently of ltree
-	// ordering in Frontier. Limit in SQL so bounded reads do not load the ledger.
-	sql += ` ORDER BY t.owner_user_id NULLS FIRST,t.scope::text,string_to_array(t.handle::text,'.')::int[]`
+	// Keep the ordering and exclusive keyset predicate identical. A C
+	// collation matches the in-memory store's bytewise scope comparisons.
+	key := `t.scope::text,string_to_array(t.handle::text,'.')::int[]`
+	if f.OwnerUserID != nil || f.After.Handle != "" {
+		key = `t.scope::text COLLATE "C",string_to_array(t.handle::text,'.')::int[]`
+	}
+	if f.After.Handle != "" {
+		args = append(args, f.After.Scope, f.After.Handle)
+		sql += fmt.Sprintf(` AND (`+key+`) > ($%d::text,string_to_array($%d::text,'.')::int[])`, len(args)-1, len(args))
+	}
+	sql += ` ORDER BY t.owner_user_id NULLS FIRST,` + key
 	if f.Limit > 0 {
 		args = append(args, f.Limit)
 		sql += fmt.Sprintf(` LIMIT $%d`, len(args))

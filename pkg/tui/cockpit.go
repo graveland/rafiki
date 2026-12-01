@@ -497,11 +497,12 @@ type Cockpit struct {
 	collapsed map[string]bool
 	railTop   int
 	// The memory browser covers both panes without changing their focus.
-	tree       *treeBrowser
-	treePrompt *treePrompt
-	treeAsk    *treeAsk
-	treeDraft  treeDraftState
-	treeBusy   bool
+	tree        *treeBrowser
+	treePrompt  *treePrompt
+	treeAsk     *treeAsk
+	treeRelease *rafikiv1.TaskRow
+	treeDraft   treeDraftState
+	treeBusy    bool
 
 	// search is the conversation-search model (searchrail.go), and searchOpen
 	// says the rail column is showing it instead of the agent list. The agent
@@ -1617,6 +1618,14 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		c.quota = msg.resp
 		return c, nil
 
+	case treeWatchOpened:
+		return c, c.applyTreeWatchOpen(msg)
+	case treeWatchEvent:
+		return c, c.applyTreeWatchEvent(msg)
+	case treeLiveTick:
+		return c, c.refreshStaleTree(msg, time.Now())
+	case treeTaskSummary:
+		return c, c.applyTreeLedgers(msg)
 	case treeReadMsg:
 		return c, c.applyTreeRead(msg)
 	case treeMutationResult:
@@ -2144,7 +2153,7 @@ func (c *Cockpit) handleGlobalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool
 		return c, c.cyclePane(0), true
 	case key.Matches(msg, k.TreeToggle):
 		c.tree = newTreeBrowser()
-		return c, c.treeReadCmd(c.tree.refresh()), true
+		return c, tea.Batch(c.treeReadCmd(c.tree.refresh()), c.openTreeWatch(0)), true
 	case key.Matches(msg, k.SearchToggle):
 		// The rail column's second face. Pressed again (or esc, or ^R) while
 		// search is up, it hands the rail back to the agent list exactly as
@@ -2232,8 +2241,9 @@ type treeReadMsg struct {
 
 func (c *Cockpit) treeReadCmd(q treeRead) tea.Cmd {
 	browser, client := c.tree, c.client
+	parent := browser.live.ctx
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, treeReadTimeout)
 		defer cancel()
 		r := treeReadResult{request: q}
 		switch q.kind {
@@ -2258,6 +2268,16 @@ func (c *Cockpit) treeReadCmd(q treeRead) tea.Cmd {
 				wire.UnreadSince = timestamppb.New(q.cutoff)
 			}
 			resp, err := client.MemoryTree(ctx, connect.NewRequest(wire))
+			r.err = err
+			if err == nil {
+				r.leaves, r.next = resp.Msg.GetMemories(), resp.Msg.GetNextPageToken()
+			}
+		case treeTasks:
+			readTreeTasks(ctx, client, &r)
+		case treeTaskDetail:
+			resp, err := client.MemoryTree(ctx, connect.NewRequest(&rafikiv1.MemoryTreeRequest{
+				Path: q.path, OmitBody: true, Limit: memoryTreePageSize,
+			}))
 			r.err = err
 			if err == nil {
 				r.leaves, r.next = resp.Msg.GetMemories(), resp.Msg.GetNextPageToken()
@@ -2287,6 +2307,13 @@ func (c *Cockpit) applyTreeRead(msg treeReadMsg) tea.Cmd {
 		c.setNotice(trimRPCError(msg.result.err))
 		return nil
 	}
+	if c.tree.ledgerSeq == 0 {
+		for _, row := range msg.result.paths {
+			if row.GetTasks() > 0 {
+				return c.readTreeLedgers()
+			}
+		}
+	}
 	if msg.result.request.edit && !c.treeBusy && !c.treeDraft.busy && c.treeDraft.edit == nil && c.treePrompt == nil && c.treeAsk == nil {
 		row := msg.result.memory
 		return c.startTreeEditor(treeEdit{base: row, body: row.GetBody()})
@@ -2295,16 +2322,19 @@ func (c *Cockpit) applyTreeRead(msg treeReadMsg) tea.Cmd {
 }
 
 type treeMutationResult struct {
-	browser *treeBrowser
-	ask     *treeAsk
-	retire  []string
-	notice  string
-	err     error
+	browser   *treeBrowser
+	ask       *treeAsk
+	retire    []string
+	taskScope string
+	notice    string
+	err       error
 }
 
 func (c *Cockpit) treeMutation(run func(context.Context) treeMutationResult) tea.Cmd {
 	b := c.tree
-	b.clearDetail()
+	if b.current().task == nil {
+		b.clearDetail()
+	}
 	c.treeBusy = true
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -2326,6 +2356,9 @@ func (c *Cockpit) applyTreeMutation(msg treeMutationResult) tea.Cmd {
 	case msg.ask != nil:
 		c.setNotice("subtree count changed; nothing deleted")
 		c.treeAsk = msg.ask
+	case msg.taskScope != "":
+		c.setNotice(msg.notice)
+		return c.markTreeStale(msg.taskScope, true)
 	default:
 		for _, id := range msg.retire {
 			delete(c.tree.marked, id)
@@ -2378,7 +2411,8 @@ func (c *Cockpit) answerTreeAsk(answer string) tea.Cmd {
 }
 
 func (c *Cockpit) closeTree() tea.Cmd {
-	c.tree, c.treePrompt, c.treeAsk = nil, nil, nil
+	c.StopTreeWatch()
+	c.tree, c.treePrompt, c.treeAsk, c.treeRelease = nil, nil, nil, nil
 	c.treeBusy = false
 	c.treeDraft.discardAsk = false
 	if c.treeDraft.edit != nil || c.treeDraft.busy {
@@ -2415,13 +2449,31 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	case c.treeAsk != nil:
 		return c.answerTreeAsk(k)
+	case c.treeRelease != nil:
+		task := c.treeRelease
+		c.treeRelease = nil
+		if k != "y" {
+			return nil
+		}
+		line := b.current()
+		if line.path != task.GetScope() || line.taskRef != task.GetHandle() || line.task.GetAssignee() != task.GetAssignee() {
+			c.setNotice("Task claim changed; confirm the current assignee again")
+			return nil
+		}
+		return c.mutateTreeTask(line, "task release", "")
 	case c.treeDraft.fresh != nil:
 		return c.answerTreeConflict(k)
 	case c.treePrompt != nil:
 		return c.handleTreePrompt(msg)
 	}
 	now, line := time.Now(), b.current()
+	if line.task != nil {
+		if cmd, handled := c.handleTreeTaskKey(k, line); handled {
+			return cmd
+		}
+	}
 	var req *treeRead
+	var extra tea.Cmd
 	switch k {
 	case "esc":
 		return c.closeTree()
@@ -2431,8 +2483,15 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 		req = b.move(1)
 	case "enter", "right", "l":
 		req = b.open(false)
-		if line.node != nil && b.mode != treeAll {
-			req = b.openFilter(now, false)
+		if line.task != nil {
+			req = b.taskDetail()
+		} else if n := line.node; n != nil {
+			if b.mode != treeAll {
+				req = b.openFilter(now, false)
+			}
+			if n.expanded && b.ledgers[line.path] != nil && (!n.tasks.loaded || n.tasks.failed || n.tasks.stale) && n.tasks.pending == 0 {
+				extra = c.treeReadCmd(b.replacePage(&n.tasks.treePage, treeRead{kind: treeTasks, path: line.path}))
+			}
 		}
 	case "left", "h":
 		b.fold()
@@ -2507,6 +2566,9 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			}
 			c.treeAsk = &treeAsk{ids: ids, hidden: len(ids) - visible}
 		}
+	case "a":
+		b.showAllTasks = !b.showAllTasks
+		b.rebuild()
 	case "f":
 		req = b.cycleFilter(now)
 	case "/":
@@ -2521,10 +2583,15 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "ctrl+l":
 		return c.redrawScreen()
 	}
-	if req != nil {
-		return c.treeReadCmd(*req)
+	if (k == "up" || k == "down" || k == "j" || k == "k" || k == "left" || k == "h") && b.current().treeSelection != line.treeSelection {
+		if detail := b.taskDetail(); detail != nil {
+			extra = c.treeReadCmd(*detail)
+		}
 	}
-	return nil
+	if req != nil {
+		return tea.Batch(c.treeReadCmd(*req), extra)
+	}
+	return extra
 }
 
 func (c *Cockpit) mutateTreeSelection(line treeLine, verb string) tea.Cmd {
@@ -2570,6 +2637,9 @@ func (c *Cockpit) handleTreePrompt(msg tea.KeyPressMsg) tea.Cmd {
 				c.tree.clearFiltered()
 			}
 			return nil
+		}
+		if strings.HasPrefix(p.kind, "task ") {
+			return c.mutateTreeTask(p.target, p.kind, p.input.Value())
 		}
 		return c.submitTreeKey(p)
 	default:

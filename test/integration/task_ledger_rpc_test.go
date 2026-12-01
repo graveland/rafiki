@@ -211,3 +211,58 @@ func TestTaskOwnerlessChildTokenRemainsUnauthenticated(t *testing.T) {
 	_, err = local.ListTasks(ctx, request())
 	a.NoError(err, "the socket without a presented secret remains the local operator")
 }
+
+func TestTaskLedgerRPCPagesByNumericHandle(t *testing.T) {
+	ck := assert.NewAborting(t)
+	d := bootMCPDaemon(t)
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	scope := taskLedgerTestScope(t, pool)
+	_, token := createRecallUser(t, pool, "task-page-"+uniqueSuffix(), false)
+	_, other := createRecallUser(t, pool, "task-page-other-"+uniqueSuffix(), false)
+	c := d.connectClient()
+	ctx := t.Context()
+	add := func(tok, ledger, parent string, count int) {
+		items := make([]*pb.NewTaskItem, count)
+		for i := range items {
+			items[i] = &pb.NewTaskItem{Content: "page task"}
+		}
+		_, err := c.AddTasks(ctx, authorize(tok, connect.NewRequest(&pb.AddTasksRequest{Ledger: ledger, Parent: parent, Items: items})))
+		ck.NoError(err)
+	}
+	add(token, scope, "", 11)
+	add(token, scope, "2", 1)
+	add(token, scope+".deep", "", 1)
+	add(other, scope, "", 2)
+	read := func(tok string, req *pb.ListTasksRequest) (*pb.ListTasksResponse, error) {
+		resp, err := c.ListTasks(ctx, authorize(tok, connect.NewRequest(req)))
+		if err != nil {
+			return nil, err
+		}
+		return resp.Msg, nil
+	}
+	page, err := read(token, &pb.ListTasksRequest{ScopeUnder: scope, Limit: 10})
+	ck.NoError(err)
+	ck.Len(page.GetTasks(), 10)
+	ck.Eq("2.1", page.Tasks[2].GetHandle())
+	ck.Eq("9", page.Tasks[9].GetHandle())
+	cursor := page.GetNextPageToken()
+	ck.NotEq("", cursor, "a capped owner-scoped list must expose a continuation")
+	request := &pb.ListTasksRequest{ScopeUnder: scope, Limit: 2, PageToken: cursor}
+	page, err = read(token, request)
+	ck.NoError(err)
+	ck.Len(page.Tasks, 2)
+	ck.Eq("10", page.Tasks[0].GetHandle())
+	ck.Eq("11", page.Tasks[1].GetHandle())
+	_, err = read(other, request)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	request.IncludeDropped = true
+	_, err = read(token, request)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	request.IncludeDropped = false
+	request.PageToken = page.GetNextPageToken()
+	last, err := read(token, request)
+	ck.NoError(err)
+	ck.Len(last.Tasks, 1)
+	ck.Eq(scope+".deep", last.Tasks[0].GetScope())
+	ck.Eq("", last.GetNextPageToken())
+}

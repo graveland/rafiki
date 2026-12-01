@@ -1509,11 +1509,17 @@ pub struct ListTasksRequest {
     /// Scope prefix in the caller's own task ledgers. Use instead of an exact selector.
     #[prost(string, tag = "9")]
     pub scope_under: ::prost::alloc::string::String,
+    /// Opaque continuation for the same owner-bound ledger or scope_under query.
+    #[prost(string, tag = "10")]
+    pub page_token: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListTasksResponse {
     #[prost(message, repeated, tag = "1")]
     pub tasks: ::prost::alloc::vec::Vec<TaskRow>,
+    /// Empty at the end of the listing (also empty for legacy selectors).
+    #[prost(string, tag = "2")]
+    pub next_page_token: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct NewTaskItem {
