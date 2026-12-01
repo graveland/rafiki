@@ -12,13 +12,13 @@ package darajapool
 import (
 	"crypto/rand"
 	"crypto/sha256"
-	"net/http"
-
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
-	"go.graveland.dev/rafiki/pkg/upgradeconn"
+	"net/http"
 	"sync"
+
+	"go.graveland.dev/rafiki/pkg/upgradeconn"
 )
 
 // Registry mints one-shot launch tickets and holds per-child reconnect
