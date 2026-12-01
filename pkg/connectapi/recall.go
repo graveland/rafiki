@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
@@ -22,6 +23,7 @@ import (
 // the implementation's job, and its failure to do so reads back as
 // ErrInvalidScope / ErrNoOwner, not as a handler bug.
 type RecallManager interface {
+	RenderMemory(ctx context.Context, facts projectctx.Facts, factsErr error) (recall.RenderResult, recall.ProjectMatch, error)
 	Recall(ctx context.Context, q recall.SearchQuery, limit int) ([]recall.Hit, error)
 	RecallContext(ctx context.Context, id string, before, after, maxChars int) (string, error)
 	GetMemory(ctx context.Context, path, name string) (recall.Memory, error)

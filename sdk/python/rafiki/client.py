@@ -985,6 +985,23 @@ class Client:
         for payload in self._conn.stream("WatchTree", req.to_dict(), read_timeout=0.0):
             yield _gen.control_pb.TreeChange.from_dict(payload)
 
+    def render_memory(
+        self,
+        facts: _gen.control_pb.MemoryProjectFacts | None = None,
+        *,
+        facts_error: str = "",
+        section: str = "all",
+    ) -> _gen.control_pb.RenderMemoryResponse:
+        """Preview the caller's memory block using project facts gathered locally.
+
+        With section="index", text is only the index; stats still describe the
+        full block. Set facts_error when gathering facts failed.
+        """
+        req = _gen.control_pb.RenderMemoryRequest(
+            facts=facts, facts_error=facts_error, section=section,
+        )
+        return self._call("RenderMemory", req, _gen.control_pb.RenderMemoryResponse)
+
     def memory_tree_page(
         self, path: str = "", *, depth: int = 0, omit_body: bool = False,
         limit: int = 0, page_token: str = "", expired_only: bool = False,

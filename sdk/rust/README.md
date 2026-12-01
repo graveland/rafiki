@@ -685,3 +685,10 @@ The generated Rust types cover `AddTasks`, `UpdateTasks`, `DropTask`,
 local Unix socket. To replace only an existing task's content in the caller's
 ledger, call `Client::unary` with `SetTaskContent` and a
 `pb::SetTaskContentRequest { ledger, r#ref, content }`.
+
+### Preview the memory block
+
+Use `render_memory` with locally gathered `MemoryProjectFacts` to preview the
+caller's top-level memory block with a user credential. Pass `facts_error` when
+fact gathering fails to render only `user.*` with a diagnostic. Use `section`
+`index` for index text only; `stats` still describe the full block.

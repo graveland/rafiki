@@ -134,6 +134,8 @@ const (
 	ControlGetMemoryProcedure = "/rafiki.v1.Control/GetMemory"
 	// ControlMemoryTreeProcedure is the fully-qualified name of the Control's MemoryTree RPC.
 	ControlMemoryTreeProcedure = "/rafiki.v1.Control/MemoryTree"
+	// ControlRenderMemoryProcedure is the fully-qualified name of the Control's RenderMemory RPC.
+	ControlRenderMemoryProcedure = "/rafiki.v1.Control/RenderMemory"
 	// ControlWatchTreeProcedure is the fully-qualified name of the Control's WatchTree RPC.
 	ControlWatchTreeProcedure = "/rafiki.v1.Control/WatchTree"
 	// ControlPutMemoryProcedure is the fully-qualified name of the Control's PutMemory RPC.
@@ -365,6 +367,9 @@ type ControlClient interface {
 	RecallContext(context.Context, *connect.Request[v1.RecallContextRequest]) (*connect.Response[v1.RecallContextResponse], error)
 	GetMemory(context.Context, *connect.Request[v1.GetMemoryRequest]) (*connect.Response[v1.GetMemoryResponse], error)
 	MemoryTree(context.Context, *connect.Request[v1.MemoryTreeRequest]) (*connect.Response[v1.MemoryTreeResponse], error)
+	// RenderMemory renders the memory block a top-level session would receive for the
+	// given project facts, as the SessionStart hook and `rafiki memory render` show it.
+	RenderMemory(context.Context, *connect.Request[v1.RenderMemoryRequest]) (*connect.Response[v1.RenderMemoryResponse], error)
 	// WatchTree streams live changes in the caller's owner tree.
 	WatchTree(context.Context, *connect.Request[v1.WatchTreeRequest]) (*connect.ServerStreamForClient[v1.TreeChange], error)
 	PutMemory(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
@@ -773,6 +778,12 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			httpClient,
 			baseURL+ControlMemoryTreeProcedure,
 			connect.WithSchema(controlMethods.ByName("MemoryTree")),
+			connect.WithClientOptions(opts...),
+		),
+		renderMemory: connect.NewClient[v1.RenderMemoryRequest, v1.RenderMemoryResponse](
+			httpClient,
+			baseURL+ControlRenderMemoryProcedure,
+			connect.WithSchema(controlMethods.ByName("RenderMemory")),
 			connect.WithClientOptions(opts...),
 		),
 		watchTree: connect.NewClient[v1.WatchTreeRequest, v1.TreeChange](
@@ -1294,6 +1305,7 @@ type controlClient struct {
 	recallContext            *connect.Client[v1.RecallContextRequest, v1.RecallContextResponse]
 	getMemory                *connect.Client[v1.GetMemoryRequest, v1.GetMemoryResponse]
 	memoryTree               *connect.Client[v1.MemoryTreeRequest, v1.MemoryTreeResponse]
+	renderMemory             *connect.Client[v1.RenderMemoryRequest, v1.RenderMemoryResponse]
 	watchTree                *connect.Client[v1.WatchTreeRequest, v1.TreeChange]
 	putMemory                *connect.Client[v1.PutMemoryRequest, v1.PutMemoryResponse]
 	deleteMemory             *connect.Client[v1.DeleteMemoryRequest, v1.DeleteMemoryResponse]
@@ -1602,6 +1614,11 @@ func (c *controlClient) GetMemory(ctx context.Context, req *connect.Request[v1.G
 // MemoryTree calls rafiki.v1.Control.MemoryTree.
 func (c *controlClient) MemoryTree(ctx context.Context, req *connect.Request[v1.MemoryTreeRequest]) (*connect.Response[v1.MemoryTreeResponse], error) {
 	return c.memoryTree.CallUnary(ctx, req)
+}
+
+// RenderMemory calls rafiki.v1.Control.RenderMemory.
+func (c *controlClient) RenderMemory(ctx context.Context, req *connect.Request[v1.RenderMemoryRequest]) (*connect.Response[v1.RenderMemoryResponse], error) {
+	return c.renderMemory.CallUnary(ctx, req)
 }
 
 // WatchTree calls rafiki.v1.Control.WatchTree.
@@ -2045,6 +2062,9 @@ type ControlHandler interface {
 	RecallContext(context.Context, *connect.Request[v1.RecallContextRequest]) (*connect.Response[v1.RecallContextResponse], error)
 	GetMemory(context.Context, *connect.Request[v1.GetMemoryRequest]) (*connect.Response[v1.GetMemoryResponse], error)
 	MemoryTree(context.Context, *connect.Request[v1.MemoryTreeRequest]) (*connect.Response[v1.MemoryTreeResponse], error)
+	// RenderMemory renders the memory block a top-level session would receive for the
+	// given project facts, as the SessionStart hook and `rafiki memory render` show it.
+	RenderMemory(context.Context, *connect.Request[v1.RenderMemoryRequest]) (*connect.Response[v1.RenderMemoryResponse], error)
 	// WatchTree streams live changes in the caller's owner tree.
 	WatchTree(context.Context, *connect.Request[v1.WatchTreeRequest], *connect.ServerStream[v1.TreeChange]) error
 	PutMemory(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
@@ -2449,6 +2469,12 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		ControlMemoryTreeProcedure,
 		svc.MemoryTree,
 		connect.WithSchema(controlMethods.ByName("MemoryTree")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlRenderMemoryHandler := connect.NewUnaryHandler(
+		ControlRenderMemoryProcedure,
+		svc.RenderMemory,
+		connect.WithSchema(controlMethods.ByName("RenderMemory")),
 		connect.WithHandlerOptions(opts...),
 	)
 	controlWatchTreeHandler := connect.NewServerStreamHandler(
@@ -3013,6 +3039,8 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlGetMemoryHandler.ServeHTTP(w, r)
 		case ControlMemoryTreeProcedure:
 			controlMemoryTreeHandler.ServeHTTP(w, r)
+		case ControlRenderMemoryProcedure:
+			controlRenderMemoryHandler.ServeHTTP(w, r)
 		case ControlWatchTreeProcedure:
 			controlWatchTreeHandler.ServeHTTP(w, r)
 		case ControlPutMemoryProcedure:
@@ -3360,6 +3388,10 @@ func (UnimplementedControlHandler) GetMemory(context.Context, *connect.Request[v
 
 func (UnimplementedControlHandler) MemoryTree(context.Context, *connect.Request[v1.MemoryTreeRequest]) (*connect.Response[v1.MemoryTreeResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.MemoryTree is not implemented"))
+}
+
+func (UnimplementedControlHandler) RenderMemory(context.Context, *connect.Request[v1.RenderMemoryRequest]) (*connect.Response[v1.RenderMemoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.RenderMemory is not implemented"))
 }
 
 func (UnimplementedControlHandler) WatchTree(context.Context, *connect.Request[v1.WatchTreeRequest], *connect.ServerStream[v1.TreeChange]) error {

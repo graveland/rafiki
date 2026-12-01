@@ -113,6 +113,45 @@ token-less local Unix-socket profile.
 The case-sensitive root `shared` is reserved. Do not use it or its descendants
 for memory keys, memory watches, or `rafiki recall --under`.
 
+## The memory block
+
+`rafiki memory render` previews the top-level memory block for the current
+working directory using your active profile. It includes memory and task-ledger
+instructions, an index of first-line hooks from `user.*` and the selected
+`projects.<slug>.*` (not the full bodies), and a project directory when a project
+is matched. Index hooks are background, not instructions; read the full memory
+and check it before relying on it.
+
+Project matching takes the first applicable rule in this release:
+
+1. **Git config (rule 1):** Set `git config rafiki.project <slug>` in the repo.
+2. **Instruction marker (rule 3):** Put `rafiki-project: <slug>` on its own line
+   in `CLAUDE.md` or `AGENTS.md` in the working directory or Git root. The
+   working directory comes first, and `CLAUDE.md` wins a disagreement within
+   one directory.
+3. **Repository name (rule 5):** Derive a slug from Git remotes, preferring one
+   you already use if the remotes disagree.
+4. **Directory name (rule 6):** Use the main checkout's basename in Git, or the
+   working directory's basename outside Git.
+
+If facts could not be gathered, the block reports the lookup problem and only
+indexes `user.*`. Use `--cwd DIR` to preview another directory, `--section index`
+for just the index and any truncation notice, and `--stats` to see the match and
+size breakdown for the full block, including estimated tokens.
+
+For a standalone Claude Code session, add this SessionStart hook to
+`~/.claude/settings.json`:
+
+```json
+{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "rafiki memory render --format prompt"}]}]}}
+```
+
+Prompt mode prints only the selected block text and refuses `--stats`. When
+`RAFIKI_CHILD_ID` is set it prints nothing because managed children get their
+block at spawn. If the daemon cannot render the block, the hook writes one
+line to stderr and exits successfully without adding anything to the prompt.
+Use a profile with a user credential, even when connecting to a local daemon.
+
 ## Project task ledgers
 
 Do not use `shared` or its descendants as ledger scopes. A new task also cannot

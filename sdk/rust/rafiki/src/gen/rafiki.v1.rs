@@ -3228,6 +3228,82 @@ pub struct GetMemoryResponse {
     pub memory: ::core::option::Option<MemoryRow>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MemoryProjectRemote {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub url: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MemoryProjectMarker {
+    #[prost(string, tag = "1")]
+    pub dir: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub file: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub slug: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MemoryProjectFacts {
+    #[prost(string, tag = "1")]
+    pub cwd: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub in_git: bool,
+    #[prost(string, tag = "3")]
+    pub git_toplevel: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub main_checkout: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub git_config_project: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "6")]
+    pub remotes: ::prost::alloc::vec::Vec<MemoryProjectRemote>,
+    #[prost(message, repeated, tag = "7")]
+    pub markers: ::prost::alloc::vec::Vec<MemoryProjectMarker>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RenderMemoryRequest {
+    #[prost(message, optional, tag = "1")]
+    pub facts: ::core::option::Option<MemoryProjectFacts>,
+    /// An error the client hit gathering facts; non-empty means user-only with a problem.
+    #[prost(string, tag = "2")]
+    pub facts_error: ::prost::alloc::string::String,
+    /// "all" (default) or "index".
+    #[prost(string, tag = "3")]
+    pub section: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct MemoryRenderStats {
+    #[prost(int64, tag = "1")]
+    pub total_bytes: i64,
+    #[prost(int64, tag = "2")]
+    pub budget_bytes: i64,
+    #[prost(int64, tag = "3")]
+    pub index_bytes: i64,
+    #[prost(int64, tag = "4")]
+    pub index_budget_bytes: i64,
+    #[prost(int64, tag = "5")]
+    pub directory_bytes: i64,
+    #[prost(int64, tag = "6")]
+    pub index_entries: i64,
+    #[prost(int64, tag = "7")]
+    pub index_omitted: i64,
+    #[prost(int64, tag = "8")]
+    pub estimated_tokens: i64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RenderMemoryResponse {
+    #[prost(string, tag = "1")]
+    pub text: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub project: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub rule: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "4")]
+    pub problems: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "5")]
+    pub stats: ::core::option::Option<MemoryRenderStats>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryTreeRequest {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,

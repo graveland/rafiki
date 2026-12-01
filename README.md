@@ -110,7 +110,7 @@ Three Swahili words, three roles:
 | [Agents and subagents](docs/guide/agents.md) | child kinds, script children, subagent trees, limits, presets |
 | [Executors, daraja and sandboxes](docs/guide/executors.md) | where agents run and what they can touch |
 | [Repos, skills and the Python SDK](docs/guide/repos-and-skills.md) | shared code and skills; scripting rafiki |
-| [Recall and memory](docs/guide/recall.md) | searching past conversations |
+| [Recall and memory](docs/guide/recall.md) | searching past conversations, `rafiki memory render`, and the SessionStart hook |
 | [The proxy and library](docs/guide/proxy.md) | model selection, routing, the cache guard, model declarations and aliases, per-user subscription logins |
 | [Claude Code and subscription billing](docs/guide/claude-code.md) | `rafiki claude` |
 | [Features](docs/guide/features.md) | the full list |

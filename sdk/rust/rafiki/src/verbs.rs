@@ -56,6 +56,15 @@ impl Client {
         self.unary("MemoryPaths", req).await
     }
 
+    /// Preview the caller's memory block with project facts gathered locally.
+    /// With `section = "index"`, text is index-only but stats cover the whole block.
+    pub async fn render_memory(
+        &self,
+        req: &pb::RenderMemoryRequest,
+    ) -> Result<pb::RenderMemoryResponse, Error> {
+        self.unary("RenderMemory", req).await
+    }
+
     /// Read one memory listing. Set a positive `limit` for a bounded page
     /// without following its continuation. `meta_json` is a JSON object
     /// containment predicate; reuse it unchanged with the continuation token.

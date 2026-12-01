@@ -1699,6 +1699,9 @@ service Control {
   rpc RecallContext(RecallContextRequest) returns (RecallContextResponse);
   rpc GetMemory(GetMemoryRequest) returns (GetMemoryResponse);
   rpc MemoryTree(MemoryTreeRequest) returns (MemoryTreeResponse);
+  // RenderMemory renders the memory block a top-level session would receive for the
+  // given project facts, as the SessionStart hook and `rafiki memory render` show it.
+  rpc RenderMemory(RenderMemoryRequest) returns (RenderMemoryResponse);
   // WatchTree streams live changes in the caller's owner tree.
   rpc WatchTree(WatchTreeRequest) returns (stream TreeChange);
   rpc PutMemory(PutMemoryRequest) returns (PutMemoryResponse);
@@ -2152,6 +2155,54 @@ message GetMemoryRequest {
   string name = 2;
 }
 message GetMemoryResponse { MemoryRow memory = 1; }
+message MemoryProjectRemote {
+  string name = 1;
+  string url = 2;
+}
+
+message MemoryProjectMarker {
+  string dir = 1;
+  string file = 2;
+  string slug = 3;
+}
+
+message MemoryProjectFacts {
+  string cwd = 1;
+  bool in_git = 2;
+  string git_toplevel = 3;
+  string main_checkout = 4;
+  string git_config_project = 5;
+  repeated MemoryProjectRemote remotes = 6;
+  repeated MemoryProjectMarker markers = 7;
+}
+
+message RenderMemoryRequest {
+  MemoryProjectFacts facts = 1;
+  // An error the client hit gathering facts; non-empty means user-only with a problem.
+  string facts_error = 2;
+  // "all" (default) or "index".
+  string section = 3;
+}
+
+message MemoryRenderStats {
+  int64 total_bytes = 1;
+  int64 budget_bytes = 2;
+  int64 index_bytes = 3;
+  int64 index_budget_bytes = 4;
+  int64 directory_bytes = 5;
+  int64 index_entries = 6;
+  int64 index_omitted = 7;
+  int64 estimated_tokens = 8;
+}
+
+message RenderMemoryResponse {
+  string text = 1;
+  string project = 2;
+  string rule = 3;
+  repeated string problems = 4;
+  MemoryRenderStats stats = 5;
+}
+
 message MemoryTreeRequest {
   string path = 1;
   int32 depth = 2;

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -254,4 +255,79 @@ func (s *memoryCLIStub) MemoryPaths(_ context.Context, req *connect.Request[pb.M
 		page.NextPageToken = "next"
 	}
 	return connect.NewResponse(page), nil
+}
+
+type memoryRenderCLIStub struct {
+	rafikiv1connect.UnimplementedControlHandler
+	requests chan *pb.RenderMemoryRequest
+}
+
+func (s *memoryRenderCLIStub) RenderMemory(_ context.Context, r *connect.Request[pb.RenderMemoryRequest]) (*connect.Response[pb.RenderMemoryResponse], error) {
+	s.requests <- r.Msg
+	return connect.NewResponse(&pb.RenderMemoryResponse{
+		Text: "rendered prompt", Project: "sample", Rule: "marker", Problems: []string{"example problem"},
+		Stats: &pb.MemoryRenderStats{TotalBytes: 15, BudgetBytes: 49152, IndexBytes: 10, IndexBudgetBytes: 12288, IndexEntries: 1, EstimatedTokens: 3},
+	}), nil
+}
+
+func TestMemoryRenderCLI(t *testing.T) {
+	ck := assert.NewAborting(t)
+	isolateProfiles(t)
+	resetProfileCache()
+	t.Setenv("RAFIKI_CHILD_ID", "")
+	ck.NoError(os.Unsetenv("RAFIKI_CHILD_ID"))
+	dir, err := os.MkdirTemp("", "rafiki-render")
+	ck.NoError(err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "control.sock")
+	stub := &memoryRenderCLIStub{requests: make(chan *pb.RenderMemoryRequest, 3)}
+	route, handler := rafikiv1connect.NewControlHandler(stub)
+	serveConnectOnUnixSocket(t, sock, route, handler)
+	writeTokenedProfile(t, sock, "rfk_tok")
+	run := func(args ...string) (string, string, error) {
+		root := newRootCmd()
+		root.SetArgs(append([]string{"memory", "render"}, args...))
+		var out, errOut bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&errOut)
+		err := root.Execute()
+		return out.String(), errOut.String(), err
+	}
+
+	out, stderr, err := run("--format", "prompt", "--cwd", dir)
+	ck.NoError(err)
+	ck.Eq("rendered prompt", out, "hook stdout must match the RPC byte for byte")
+	ck.Eq("", stderr)
+	ck.Eq(dir, (<-stub.requests).GetFacts().GetCwd())
+
+	missing := filepath.Join(dir, "absent")
+	out, stderr, err = run("--section", "index", "--stats", "--cwd", missing)
+	ck.NoError(err)
+	ck.Eq("", stderr)
+	req := <-stub.requests
+	ck.Eq("index", req.GetSection())
+	ck.StrContains(req.GetFactsError(), missing)
+	ck.StrContains(out, "rendered prompt\n\nProject: sample\nRule: marker\nProblem: example problem\n")
+	ck.StrContains(out, "Total bytes: 15 / 49152\nIndex bytes: 10 / 12288\n")
+	ck.StrContains(out, "Tokens (estimate): 3\n")
+
+	t.Setenv("RAFIKI_CHILD_ID", "c_child")
+	out, stderr, err = run("--format", "prompt", "--cwd", dir)
+	ck.NoError(err)
+	ck.Eq("", out)
+	ck.Eq("", stderr)
+	ck.Len(stub.requests, 0)
+
+	_, _, err = run("--format", "prompt", "--stats")
+	ck.ErrorContains(err, "--stats cannot be used with --format prompt")
+	ck.Len(stub.requests, 0)
+
+	ck.NoError(os.Unsetenv("RAFIKI_CHILD_ID"))
+	writeTokenedProfile(t, filepath.Join(dir, "absent.sock"), "rfk_tok")
+	resetProfileCache()
+	out, stderr, err = run("--format", "prompt", "--cwd", dir)
+	ck.NoError(err)
+	ck.Eq("", out)
+	ck.StrContains(stderr, "memory render:")
+	ck.Eq(1, strings.Count(stderr, "\n"))
 }

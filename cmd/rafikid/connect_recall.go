@@ -11,6 +11,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/users"
@@ -125,6 +126,13 @@ func (m connectRecall) MemoryTree(ctx context.Context, path string, opts recall.
 		return recall.TreePage{}, err
 	}
 	return rt.st.MemoryTree(ctx, recallIdentity(ctx).UserID, path, opts)
+}
+
+// RenderMemory previews the top-level block for the caller, including for admins.
+func (m connectRecall) RenderMemory(ctx context.Context, facts projectctx.Facts, factsErr error) (recall.RenderResult, recall.ProjectMatch, error) {
+	return m.c.renderMemoryBlock(ctx, recallIdentity(ctx).UserID, facts, factsErr, nil, memoryRenderProfile{
+		TopLevel: true, TaskTools: true,
+	})
 }
 
 // PutMemory saves a memory owned by the caller.

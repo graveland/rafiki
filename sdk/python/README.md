@@ -508,3 +508,10 @@ rows = client.task_frontier("project.release")
 client.claim_task("project.release", "docs")
 client.set_task_content("project.release", "docs", "Write and publish release notes")
 ```
+
+### Preview the memory block
+
+Use `render_memory` with locally gathered `MemoryProjectFacts` to preview the
+caller's top-level memory block with a user credential. Pass `facts_error` when
+fact gathering fails to render only `user.*` with a diagnostic. Use `section`
+`index` for index text only; `stats` still describe the full block.

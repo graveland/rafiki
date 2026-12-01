@@ -473,6 +473,7 @@ func (b *recallBinding) MemoryDeleteTree(ctx context.Context, path string, expec
 // summarizer follow their provider tables.
 type recallRuntime struct {
 	st      recall.Store
+	render  *recalldb.Store    // Same store as st, for snapshots below the write observer.
 	emb     recall.Embedder    // nil = BM25-only
 	sums    recall.SummaryPass // nil = no summaries
 	indexer *recall.Indexer
@@ -525,7 +526,7 @@ func buildRecallRuntime(pool *pgxpool.Pool, prov *providers.Set, client *llm.Cli
 		Summaries: sums,
 		Logger:    logger,
 	})
-	return &recallRuntime{st: st, emb: emb, sums: sums, indexer: ix, summaryModel: summaryModel, searchOff: !caps.textsearch}
+	return &recallRuntime{st: st, render: st, emb: emb, sums: sums, indexer: ix, summaryModel: summaryModel, searchOff: !caps.textsearch}
 }
 
 // startRecall wires the recall subsystem on a daemon with a database: the

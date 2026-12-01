@@ -6005,6 +6005,240 @@ class GetMemoryResponse:
         return obj
 
 @dataclasses.dataclass
+class MemoryProjectRemote:
+    name: str = ""
+    url: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        if self.url != "":
+            out["url"] = self.url
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "MemoryProjectRemote":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("url")
+        if _v is not None:
+            obj.url = _v
+        return obj
+
+@dataclasses.dataclass
+class MemoryProjectMarker:
+    dir: str = ""
+    file: str = ""
+    slug: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.dir != "":
+            out["dir"] = self.dir
+        if self.file != "":
+            out["file"] = self.file
+        if self.slug != "":
+            out["slug"] = self.slug
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "MemoryProjectMarker":
+        obj = cls()
+        _v = _d.get("dir")
+        if _v is not None:
+            obj.dir = _v
+        _v = _d.get("file")
+        if _v is not None:
+            obj.file = _v
+        _v = _d.get("slug")
+        if _v is not None:
+            obj.slug = _v
+        return obj
+
+@dataclasses.dataclass
+class MemoryProjectFacts:
+    cwd: str = ""
+    in_git: bool = False
+    git_toplevel: str = ""
+    main_checkout: str = ""
+    git_config_project: str = ""
+    remotes: list[MemoryProjectRemote] = dataclasses.field(default_factory=list)
+    markers: list[MemoryProjectMarker] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.cwd != "":
+            out["cwd"] = self.cwd
+        if self.in_git != False:
+            out["inGit"] = self.in_git
+        if self.git_toplevel != "":
+            out["gitToplevel"] = self.git_toplevel
+        if self.main_checkout != "":
+            out["mainCheckout"] = self.main_checkout
+        if self.git_config_project != "":
+            out["gitConfigProject"] = self.git_config_project
+        if self.remotes:
+            out["remotes"] = [x.to_dict() for x in self.remotes]
+        if self.markers:
+            out["markers"] = [x.to_dict() for x in self.markers]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "MemoryProjectFacts":
+        obj = cls()
+        _v = _d.get("cwd")
+        if _v is not None:
+            obj.cwd = _v
+        _v = _d.get("inGit")
+        if _v is not None:
+            obj.in_git = _v
+        _v = _d.get("gitToplevel")
+        if _v is not None:
+            obj.git_toplevel = _v
+        _v = _d.get("mainCheckout")
+        if _v is not None:
+            obj.main_checkout = _v
+        _v = _d.get("gitConfigProject")
+        if _v is not None:
+            obj.git_config_project = _v
+        _v = _d.get("remotes")
+        if _v is not None:
+            obj.remotes = [MemoryProjectRemote.from_dict(x) for x in _v]
+        _v = _d.get("markers")
+        if _v is not None:
+            obj.markers = [MemoryProjectMarker.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class RenderMemoryRequest:
+    facts: Optional[MemoryProjectFacts] = None
+    facts_error: str = ""
+    section: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.facts is not None:
+            out["facts"] = self.facts.to_dict()
+        if self.facts_error != "":
+            out["factsError"] = self.facts_error
+        if self.section != "":
+            out["section"] = self.section
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "RenderMemoryRequest":
+        obj = cls()
+        _v = _d.get("facts")
+        if _v is not None:
+            obj.facts = MemoryProjectFacts.from_dict(_v)
+        _v = _d.get("factsError")
+        if _v is not None:
+            obj.facts_error = _v
+        _v = _d.get("section")
+        if _v is not None:
+            obj.section = _v
+        return obj
+
+@dataclasses.dataclass
+class MemoryRenderStats:
+    total_bytes: int = 0
+    budget_bytes: int = 0
+    index_bytes: int = 0
+    index_budget_bytes: int = 0
+    directory_bytes: int = 0
+    index_entries: int = 0
+    index_omitted: int = 0
+    estimated_tokens: int = 0
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.total_bytes != 0:
+            out["totalBytes"] = str(self.total_bytes)
+        if self.budget_bytes != 0:
+            out["budgetBytes"] = str(self.budget_bytes)
+        if self.index_bytes != 0:
+            out["indexBytes"] = str(self.index_bytes)
+        if self.index_budget_bytes != 0:
+            out["indexBudgetBytes"] = str(self.index_budget_bytes)
+        if self.directory_bytes != 0:
+            out["directoryBytes"] = str(self.directory_bytes)
+        if self.index_entries != 0:
+            out["indexEntries"] = str(self.index_entries)
+        if self.index_omitted != 0:
+            out["indexOmitted"] = str(self.index_omitted)
+        if self.estimated_tokens != 0:
+            out["estimatedTokens"] = str(self.estimated_tokens)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "MemoryRenderStats":
+        obj = cls()
+        _v = _d.get("totalBytes")
+        if _v is not None:
+            obj.total_bytes = _int_in(_v)
+        _v = _d.get("budgetBytes")
+        if _v is not None:
+            obj.budget_bytes = _int_in(_v)
+        _v = _d.get("indexBytes")
+        if _v is not None:
+            obj.index_bytes = _int_in(_v)
+        _v = _d.get("indexBudgetBytes")
+        if _v is not None:
+            obj.index_budget_bytes = _int_in(_v)
+        _v = _d.get("directoryBytes")
+        if _v is not None:
+            obj.directory_bytes = _int_in(_v)
+        _v = _d.get("indexEntries")
+        if _v is not None:
+            obj.index_entries = _int_in(_v)
+        _v = _d.get("indexOmitted")
+        if _v is not None:
+            obj.index_omitted = _int_in(_v)
+        _v = _d.get("estimatedTokens")
+        if _v is not None:
+            obj.estimated_tokens = _int_in(_v)
+        return obj
+
+@dataclasses.dataclass
+class RenderMemoryResponse:
+    text: str = ""
+    project: str = ""
+    rule: str = ""
+    problems: list[str] = dataclasses.field(default_factory=list)
+    stats: Optional[MemoryRenderStats] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.text != "":
+            out["text"] = self.text
+        if self.project != "":
+            out["project"] = self.project
+        if self.rule != "":
+            out["rule"] = self.rule
+        if self.problems:
+            out["problems"] = [x for x in self.problems]
+        if self.stats is not None:
+            out["stats"] = self.stats.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "RenderMemoryResponse":
+        obj = cls()
+        _v = _d.get("text")
+        if _v is not None:
+            obj.text = _v
+        _v = _d.get("project")
+        if _v is not None:
+            obj.project = _v
+        _v = _d.get("rule")
+        if _v is not None:
+            obj.rule = _v
+        _v = _d.get("problems")
+        if _v is not None:
+            obj.problems = [x for x in _v]
+        _v = _d.get("stats")
+        if _v is not None:
+            obj.stats = MemoryRenderStats.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
 class MemoryTreeRequest:
     path: str = ""
     depth: int = 0
