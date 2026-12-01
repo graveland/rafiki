@@ -84,10 +84,8 @@ func TestMCPBudgetGateLiftsWhenNotHalted(t *testing.T) {
 	ck.Eq(1, result.calls, "agent_result calls")
 }
 
-// The gate is wired on the MCP face for CHILD callers only: a child whose
-// position in c.breaches is marked gets the budget refusal on task_list, while
-// the same call through a user-credential server is unaffected — a user has no
-// position in a budget tree and is never gated.
+// The MCP face gates a breached child, not the user who owns it. The user's
+// task_list fails for lack of a default ledger, but agent_list can still run.
 func TestMCPBudgetGateWiredForChildCallersOnly(t *testing.T) {
 	ck := assert.NewAborting(t)
 	face, _ := mcpFaceFixture(t)
@@ -103,11 +101,22 @@ func TestMCPBudgetGateWiredForChildCallersOnly(t *testing.T) {
 	res, err := childSess.CallTool(context.Background(), &mcp.CallToolParams{Name: "task_list"})
 	ck.NoError(err, "task_list over the child server")
 	ck.True(res.IsError, "a breached child's task_list must be an error result")
-	ck.StrContains(mcpToolResultText(t, res), "budget exhausted", "child refusal text; got %q", mcpToolResultText(t, res))
+	childText := mcpToolResultText(t, res)
+	ck.StrContains(childText, "budget exhausted on c-child", "child refusal must name the breached child")
+	ck.NotStrContains(childText, "no default ledger", "the budget gate must refuse before the task tool runs")
 
-	userSess := mcpConnect(t, face.getServer(mcpRequestFor("u-alice")))
+	userSess := mcpConnect(t, face.getServer(mcpRequestFor("u-owner")))
 	res, err = userSess.CallTool(context.Background(), &mcp.CallToolParams{Name: "task_list"})
 	ck.NoError(err, "task_list over the user server")
-	ck.False(res.IsError, "a user credential is never budget-gated")
-	ck.NotStrContains(mcpToolResultText(t, res), "budget exhausted", "user result must not carry the gate message")
+	ck.True(res.IsError, "a user without a child id has no default task ledger")
+	userText := mcpToolResultText(t, res)
+	ck.StrContains(userText, "task_list: no default ledger for a caller without a child id; pass ledger")
+	ck.NotStrContains(userText, "budget exhausted", "user refusal must not carry the gate message")
+
+	// agent_list has no budget exemption, so success proves the user can run
+	// a tool even while their child remains breached.
+	res, err = userSess.CallTool(context.Background(), &mcp.CallToolParams{Name: "agent_list"})
+	ck.NoError(err, "agent_list over the user server")
+	ck.False(res.IsError, "a user credential is never budget-gated: %s", mcpToolResultText(t, res))
+	ck.StrContains(mcpToolResultText(t, res), "c-child", "agent_list must include the breached child")
 }
