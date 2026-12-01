@@ -116,7 +116,46 @@ func spawnProjectFacts(ctx context.Context, lookup projectFactsLookup) (projectc
 }
 
 func localProjectFacts(cwd string) projectFactsLookup {
-	return func(ctx context.Context) (projectctx.Facts, error) { return projectctx.LoadFacts(ctx, cwd) }
+	return func(ctx context.Context) (projectctx.Facts, error) {
+		return runLocalProjectFacts(ctx, func(ctx context.Context) (projectctx.Facts, error) {
+			return projectctx.LoadFacts(ctx, cwd)
+		})
+	}
+}
+
+// Local filesystem calls can outlive cancellation. Bound the total number of
+// such lookups across spawns, not just the number waiting for their results.
+var localProjectFactsSlots = make(chan struct{}, 4)
+
+func runLocalProjectFacts(ctx context.Context, lookup projectFactsLookup) (projectctx.Facts, error) {
+	select {
+	case localProjectFactsSlots <- struct{}{}:
+	case <-ctx.Done():
+		return projectctx.Facts{}, ctx.Err()
+	}
+
+	type result struct {
+		facts projectctx.Facts
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-localProjectFactsSlots }()
+		// Admission can race with cancellation. Do not start I/O if the
+		// request has already expired.
+		if err := ctx.Err(); err != nil {
+			done <- result{err: err}
+			return
+		}
+		facts, err := lookup(ctx)
+		done <- result{facts: facts, err: err}
+	}()
+	select {
+	case r := <-done:
+		return r.facts, r.err
+	case <-ctx.Done():
+		return projectctx.Facts{}, ctx.Err()
+	}
 }
 
 func (c *Controller) loadMemoryBlock(ctx context.Context, childID string) (string, error) {

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // LoadFacts gathers project matching inputs on the host that holds cwd.
@@ -95,6 +96,8 @@ func loadGitFacts(ctx context.Context, f *Facts) error {
 
 func factsGit(ctx context.Context, cwd string, args ...string) (out, stderr string, err error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", cwd}, args...)...)
+	// A descendant can keep the output pipes open after Git exits or is killed.
+	cmd.WaitDelay = 250 * time.Millisecond
 	cmd.Env = slices.DeleteFunc(os.Environ(), skipFactsGitEnv)
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
 	data, err := cmd.Output()

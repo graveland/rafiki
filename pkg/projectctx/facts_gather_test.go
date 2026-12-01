@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -132,6 +133,44 @@ func TestLoadFactsCancellationIsNotNonGit(t *testing.T) {
 	cancel()
 	_, err := LoadFacts(ctx, t.TempDir())
 	assert.NewCollecting(t).ErrorIs(err, context.Canceled)
+}
+
+func TestLoadFactsCancellationBoundsInheritedGitPipes(t *testing.T) {
+	ck := assert.NewAborting(t)
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "descendant-pid")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FACTS_TEST_PID_FILE", pidFile)
+	ck.NoError(os.WriteFile(filepath.Join(dir, "git"), []byte(`#!/bin/sh
+/bin/sleep 10 &
+printf '%s\n' "$!" > "$FACTS_TEST_PID_FILE"
+wait
+`), 0700))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := LoadFacts(ctx, dir)
+		done <- err
+	}()
+	var pid int
+	assert.Eventually(t, 3*time.Second, "git descendant to inherit the pipes", func() error {
+		data, err := os.ReadFile(pidFile)
+		if err != nil {
+			return err
+		}
+		pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
+		return err
+	})
+	ck.True(pid > 0)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	cancel()
+	select {
+	case err := <-done:
+		ck.True(errors.Is(err, context.Canceled), "lookup returned %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled git lookup is still waiting for inherited pipes")
+	}
 }
 
 func TestLoadFactsBoundsMarkerInputs(t *testing.T) {

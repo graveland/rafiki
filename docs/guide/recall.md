@@ -163,6 +163,10 @@ A sandboxed child inherits its parent's matched project when available.
 Otherwise the daemon reads project facts on the child's home or launch
 executor (or locally if no executor pool is configured). A missing directory
 or failed or timed-out lookup produces a user-only block with a diagnostic.
+The local lookup's three-second budget includes waiting for one of four
+lookup slots. A timed-out filesystem operation holds its slot until it returns,
+so further spawns can fall back to user-only memory without starting more
+filesystem lookups.
 
 The daemon stores the exact block and its digest before launch. Ineligible
 children, including scripts, have an empty artifact when the store is wired.
