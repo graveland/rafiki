@@ -170,6 +170,29 @@ different channel and no substitute: it carries a *top-level* child's
 settlement to its owner's sessions, is dropped unless the client negotiated
 `logging/setLevel`, and never carries a worker's own children.
 
+### Notes between peers
+
+`agent_note` is the sibling channel, and it is not a steer: it hands another
+agent a message and nothing else. `agent_send` reaches only your own
+descendants and starts or steers their turns on your instructions;
+`agent_report` answers your own spawner (progress, a question, a result);
+`agent_note` says something to a peer. It addresses any agent you may READ:
+a descendant, or another agent your owner owns, which is what lets two
+coordinators working in one checkout warn each other. It refuses the caller
+itself, an agent that has exited (a note never resumes one), and a foreign
+owner's or ownerless agent, and those refusals are identical, so a sender
+cannot probe for an agent it may not read. The note arrives as one injected
+`note` frame in the recipient's next turn (`from <name> (<id>): <text>`),
+waking an idle recipient and coalescing with other senders' notes to the same
+agent; while the recipient (or one of its ancestors) is over budget the note
+is HELD, not dropped, and delivered when the breach clears. At most one of a
+sender's notes to a given target is undelivered at a time, so a second is
+refused `note_pending` until the first is delivered. On Connect it is the
+`Note` verb, child credentials only, so there is no CLI form: an operator
+already has `rafiki send`. A `claude` agent has no other peer channel, since
+Claude Code's own `SendMessage`/`ListAgents` are disallowed for MCP-carrying
+children (`claudeargv.NativePeerTools`).
+
 ### Scheduling
 
 Four tools let an agent run a prompt later — once or on a recurring schedule —

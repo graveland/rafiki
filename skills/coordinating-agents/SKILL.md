@@ -282,6 +282,14 @@ Tasks live in the database, survive restarts, and are queryable.
 
 - `agent_send` delivers a prompt to a running child — this is how you send
   review findings, extra context, or a correction.
+- `agent_note` is how SIBLINGS coordinate: a non-steering message to any agent
+  you may read (a descendant, or another agent your owner owns), delivered as
+  one injected `note` frame in the recipient's next turn. Reach for
+  `agent_send` only when you are starting or steering a DESCENDANT, and
+  `agent_report` when you are answering your own spawner. A note to an agent
+  that already exited is refused (it resumes nobody), and so is a second note
+  to the same agent before the first is delivered (`note_pending`), so send one
+  and wait for its reply rather than resending.
 - `agent_kill` shuts one down. Use it for a child that is looping, working from
   a premise you have since ruled against, duplicating another's work, or simply
   finished and holding a slot. A killed child's work is lost; its branch is not.
