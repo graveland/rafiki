@@ -602,3 +602,31 @@ func TestMemoryPathsDeadlineAndCancellationCodes(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryTreeAcknowledgesFiltersOnEveryPage(t *testing.T) {
+	s := &Server{}
+	s.SetRecallManager(&fakeRecall{}) // Empty results still require acknowledgment.
+	epoch := timestamppb.New(time.Unix(0, 0))
+	for _, tc := range []struct {
+		name string
+		req  *rafikiv1.MemoryTreeRequest
+		want bool
+	}{
+		{"legacy", &rafikiv1.MemoryTreeRequest{Path: "notes"}, false},
+		{"unfiltered page", &rafikiv1.MemoryTreeRequest{Limit: 1, PageToken: "next"}, false},
+		{"expired", &rafikiv1.MemoryTreeRequest{ExpiredOnly: true}, true},
+		{"unverified", &rafikiv1.MemoryTreeRequest{UnverifiedSince: epoch}, true},
+		{"unread", &rafikiv1.MemoryTreeRequest{UnreadSince: epoch}, true},
+		{"metadata", &rafikiv1.MemoryTreeRequest{MetaJson: `{"tag":"prune"}`}, true},
+		{"filtered continuation", &rafikiv1.MemoryTreeRequest{MetaJson: `{"tag":"prune"}`, PageToken: "next"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			resp, err := s.MemoryTree(t.Context(), connect.NewRequest(tc.req))
+			ck.NoError(err)
+			ck.Eq(tc.want, resp.Msg.GetFiltersApplied())
+			msg := resp.Msg.ProtoReflect()
+			ck.Eq(tc.want, msg.Has(msg.Descriptor().Fields().ByName("filters_applied")), "default false is absent on the wire")
+		})
+	}
+}

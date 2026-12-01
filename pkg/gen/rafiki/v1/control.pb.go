@@ -12757,8 +12757,11 @@ type MemoryTreeResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Memories      []*MemoryRow           `protobuf:"bytes,1,rep,name=memories,proto3" json:"memories,omitempty"`
 	NextPageToken string                 `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"` // Empty when no more rows match.
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// True on each successful page using expired_only, unverified_since, unread_since, or meta_json.
+	// Absent on unfiltered pages and on daemons that do not acknowledge filters.
+	FiltersApplied bool `protobuf:"varint,4,opt,name=filters_applied,json=filtersApplied,proto3" json:"filters_applied,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *MemoryTreeResponse) Reset() {
@@ -12803,6 +12806,13 @@ func (x *MemoryTreeResponse) GetNextPageToken() string {
 		return x.NextPageToken
 	}
 	return ""
+}
+
+func (x *MemoryTreeResponse) GetFiltersApplied() bool {
+	if x != nil {
+		return x.FiltersApplied
+	}
+	return false
 }
 
 type WatchTreeRequest struct {
@@ -21599,10 +21609,11 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\fexpired_only\x18\x06 \x01(\bR\vexpiredOnly\x12E\n" +
 	"\x10unverified_since\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\x0funverifiedSince\x12=\n" +
 	"\funread_since\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\vunreadSince\x12\x1b\n" +
-	"\tmeta_json\x18\t \x01(\tR\bmetaJson\"\x85\x01\n" +
+	"\tmeta_json\x18\t \x01(\tR\bmetaJson\"\xae\x01\n" +
 	"\x12MemoryTreeResponse\x120\n" +
 	"\bmemories\x18\x01 \x03(\v2\x14.rafiki.v1.MemoryRowR\bmemories\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageTokenJ\x04\b\x03\x10\x04R\x0fremaining_count\"*\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\x12'\n" +
+	"\x0ffilters_applied\x18\x04 \x01(\bR\x0efiltersAppliedJ\x04\b\x03\x10\x04R\x0fremaining_count\"*\n" +
 	"\x10WatchTreeRequest\x12\x16\n" +
 	"\x06prefix\x18\x01 \x01(\tR\x06prefix\"\xcb\x01\n" +
 	"\n" +

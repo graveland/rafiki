@@ -319,7 +319,10 @@ one response and its continuation. A row marked `truncated` retains its
 full byte `size` and includes `truncation_hint`; open it using `memory_get`. Pass the same query with the returned
 `next_page_token` until empty. The optional `expired_only`, `unverified_since`,
 `unread_since` and `meta` filters combine across the requested subtree. `meta`
-is a JSON object containment predicate, for example `meta={"tag": "prune"}`. Pages are
+is a JSON object containment predicate, for example `meta={"tag": "prune"}`.
+For filtered pruning, use `memory_tree_page` and require `filters_applied`
+on every page before using its rows to select memories for deletion. Older
+daemons can omit the acknowledgment even on a successful filtered request. Pages are
 live, not a snapshot. A move with `expect_source_id` fails with
 `failed_precondition` rather than moving a replacement row.
 

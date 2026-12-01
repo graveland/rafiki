@@ -124,6 +124,11 @@ type TreeOpts struct {
 	MetaJSON        string `json:",omitempty"` // JSON object containment; empty means no filter.
 }
 
+// HasFilters reports whether the read applies a metadata or time predicate.
+func (o TreeOpts) HasFilters() bool {
+	return o.ExpiredOnly || o.UnverifiedSince != nil || o.UnreadSince != nil || o.MetaJSON != ""
+}
+
 const TreePageLimit = 200
 
 type TreePage struct {

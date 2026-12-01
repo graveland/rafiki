@@ -167,6 +167,9 @@ func (t *memoryPutTool) Execute(ctx context.Context, input ToolInput) (ToolResul
 	}
 	m, err := t.recall.MemoryPutOpts(ctx, in.Path, in.Name, in.Body, meta, in.ValidUntil.Time, recall.PutOpts{ExpectVersion: in.ExpectVersion, ExpectMemoryID: in.ExpectMemoryID})
 	if err != nil {
+		if errors.Is(err, recall.ErrMemoryIDMismatch) {
+			return ToolResult{}, fmt.Errorf("memory_put: %w; re-read with memory_get", err)
+		}
 		return ToolResult{}, fmt.Errorf("memory_put: %w", err)
 	}
 	return NewTextResult(fmt.Sprintf("saved memory %s/%s (version %d)", in.Path, in.Name, m.Version)), nil

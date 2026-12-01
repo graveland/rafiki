@@ -1082,7 +1082,11 @@ strictly before its cutoff. `unread_since` matches a null `read_at` or one
 strictly before its cutoff. `meta_json` applies JSONB object containment
 (`memory.meta @> predicate`); malformed JSON or a non-object including `null`
 returns `CodeInvalidArgument`. An empty string disables this predicate. Reuse
-the same `meta_json` string for continuation. Equality is not stale; a present Unix epoch is a
+the same `meta_json` string for continuation. For these four predicates, a
+successful response sets `filters_applied: true` on every filtered page,
+including empty pages. Unfiltered pages and older daemons omit the marker.
+Clients must require it on each page used to select memories for deletion;
+epoch 4 alone does not prove the daemon applied a filter. Equality is not stale; a present Unix epoch is a
 cutoff, not an omitted filter. The expiry clock stays fixed across pages, but
 rows are live, not from a transaction snapshot spanning requests. A mutation
 can make a row after the cursor enter or leave the remaining results; inserts

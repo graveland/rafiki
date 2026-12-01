@@ -606,7 +606,10 @@ preserves the unpaged listing. Large rows can shorten pages; an oversized
 row marked `truncated` retains its full byte `size` and carries a
 `truncation_hint` pointing to `GetMemory`. Pass `next_page_token` as `page_token`
 on the same query until the response token is empty. Pages are live, not a
-snapshot. Use `MoveMemoryRequest.expect_source_id: Some(id)` to refuse a
+snapshot. For filtered pruning, require `MemoryTreeResponse.filters_applied`
+on every page before using its rows to select memories for deletion. Older
+daemons can omit the acknowledgment even on a successful filtered request.
+Use `MoveMemoryRequest.expect_source_id: Some(id)` to refuse a
 missing or replaced source with `failed_precondition`.
 
 `Client::memory_paths_page` sends one `MemoryPathsRequest`. Paths report

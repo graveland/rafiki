@@ -29,7 +29,7 @@ const (
 
 // MemoryTree returns a bounded keyset page over the owner's live subtree.
 func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.TreeOpts) (recall.TreePage, error) {
-	if o.LegacyUnpaged && o.MetaJSON == "" {
+	if o.LegacyUnpaged && !o.HasFilters() {
 		return s.memoryTreeUnpaged(ctx, owner, path, o)
 	}
 	b, err := treeSubtree(owner, path, o.Depth)

@@ -987,7 +987,8 @@ class Client:
         Reuse the query with ``next_page_token`` until it is empty. The limit
         is 200 by default and at most 200, and large rows can shorten pages.
         ``meta`` filters by JSON object containment. Each page sees current
-        rows, not a snapshot of the first page.
+        rows, not a snapshot of the first page. Require ``filters_applied``
+        on every page used for filtered pruning.
         """
         req = _gen.control_pb.MemoryTreeRequest(
             path=path, depth=depth, omit_body=omit_body, limit=200 if limit == 0 else limit,

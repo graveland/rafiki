@@ -253,12 +253,14 @@ func (s *Server) MemoryTree(
 	if err != nil {
 		return nil, err
 	}
-	page, err := m.MemoryTree(ctx, req.Msg.GetPath(), recall.TreeOpts{
-		LegacyUnpaged: req.Msg.GetLimit() == 0 && req.Msg.GetPageToken() == "" && !req.Msg.GetExpiredOnly() && unverified == nil && unread == nil && req.Msg.GetMetaJson() == "",
-		Depth:         int(req.Msg.GetDepth()), OmitBody: req.Msg.GetOmitBody(),
+	opts := recall.TreeOpts{
+		Depth: int(req.Msg.GetDepth()), OmitBody: req.Msg.GetOmitBody(),
 		Limit: int(req.Msg.GetLimit()), PageToken: req.Msg.GetPageToken(),
 		ExpiredOnly: req.Msg.GetExpiredOnly(), UnverifiedSince: unverified, UnreadSince: unread, MetaJSON: req.Msg.GetMetaJson(),
-	})
+	}
+	filtered := opts.HasFilters()
+	opts.LegacyUnpaged = opts.Limit == 0 && opts.PageToken == "" && !filtered
+	page, err := m.MemoryTree(ctx, req.Msg.GetPath(), opts)
 	if err != nil {
 		return nil, recallError(err)
 	}
@@ -266,7 +268,7 @@ func (s *Server) MemoryTree(
 	for _, r := range page.Rows {
 		out = append(out, memoryRow(r))
 	}
-	return connect.NewResponse(&rafikiv1.MemoryTreeResponse{Memories: out, NextPageToken: page.NextPageToken}), nil
+	return connect.NewResponse(&rafikiv1.MemoryTreeResponse{Memories: out, NextPageToken: page.NextPageToken, FiltersApplied: filtered}), nil
 }
 
 func (s *Server) PutMemory(

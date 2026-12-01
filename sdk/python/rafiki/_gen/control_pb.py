@@ -6038,6 +6038,7 @@ class MemoryTreeRequest:
 class MemoryTreeResponse:
     memories: list[MemoryRow] = dataclasses.field(default_factory=list)
     next_page_token: str = ""
+    filters_applied: bool = False
 
     def to_dict(self) -> dict:
         out = {}
@@ -6045,6 +6046,8 @@ class MemoryTreeResponse:
             out["memories"] = [x.to_dict() for x in self.memories]
         if self.next_page_token != "":
             out["nextPageToken"] = self.next_page_token
+        if self.filters_applied != False:
+            out["filtersApplied"] = self.filters_applied
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryTreeResponse":
@@ -6055,6 +6058,9 @@ class MemoryTreeResponse:
         _v = _d.get("nextPageToken")
         if _v is not None:
             obj.next_page_token = _v
+        _v = _d.get("filtersApplied")
+        if _v is not None:
+            obj.filters_applied = _v
         return obj
 
 @dataclasses.dataclass

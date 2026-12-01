@@ -59,6 +59,7 @@ impl Client {
     /// Read one memory listing. Set a positive `limit` for a bounded page
     /// without following its continuation. `meta_json` is a JSON object
     /// containment predicate; reuse it unchanged with the continuation token.
+    /// Require `filters_applied` on each page used for filtered pruning.
     pub async fn memory_tree_page(
         &self,
         req: &pb::MemoryTreeRequest,

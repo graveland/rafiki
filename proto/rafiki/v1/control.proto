@@ -2140,6 +2140,9 @@ message MemoryTreeResponse {
   string next_page_token = 2; // Empty when no more rows match.
   reserved 3;
   reserved "remaining_count";
+  // True on each successful page using expired_only, unverified_since, unread_since, or meta_json.
+  // Absent on unfiltered pages and on daemons that do not acknowledge filters.
+  bool filters_applied = 4;
 }
 
 message WatchTreeRequest {

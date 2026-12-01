@@ -3238,6 +3238,10 @@ pub struct MemoryTreeResponse {
     /// Empty when no more rows match.
     #[prost(string, tag = "2")]
     pub next_page_token: ::prost::alloc::string::String,
+    /// True on each successful page using expired_only, unverified_since, unread_since, or meta_json.
+    /// Absent on unfiltered pages and on daemons that do not acknowledge filters.
+    #[prost(bool, tag = "4")]
+    pub filters_applied: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WatchTreeRequest {
