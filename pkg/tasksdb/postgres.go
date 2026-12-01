@@ -359,6 +359,10 @@ func (ps *PostgresStore) Release(ctx context.Context, l tasks.Ledger, ref string
 	})
 }
 
+func (ps *PostgresStore) SetContent(ctx context.Context, l tasks.Ledger, ref, content string) (tasks.Task, error) {
+	return ps.mutate(ctx, l, ref, `content=$2`, content)
+}
+
 func (ps *PostgresStore) SetName(ctx context.Context, l tasks.Ledger, ref, name string) (tasks.Task, error) {
 	if name != "" && !tasks.ValidName(name) {
 		return tasks.Task{}, tasks.ErrBadName

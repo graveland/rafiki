@@ -290,6 +290,14 @@ func (s *Server) SetTaskBlockedBy(ctx context.Context, req *connect.Request[rafi
 	})
 }
 
+func (s *Server) SetTaskContent(ctx context.Context, req *connect.Request[rafikiv1.SetTaskContentRequest]) (*connect.Response[rafikiv1.SetTaskContentResponse], error) {
+	m := req.Msg
+	return withTaskLedger(ctx, s, m.GetLedger(), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.SetTaskContentResponse, error) {
+		row, err := binding.Store.SetContent(ctx, l, m.GetRef(), m.GetContent())
+		return &rafikiv1.SetTaskContentResponse{Task: taskRow(row)}, err
+	})
+}
+
 func (s *Server) SetTaskName(ctx context.Context, req *connect.Request[rafikiv1.SetTaskNameRequest]) (*connect.Response[rafikiv1.SetTaskNameResponse], error) {
 	m := req.Msg
 	return withTaskLedger(ctx, s, m.GetLedger(), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.SetTaskNameResponse, error) {

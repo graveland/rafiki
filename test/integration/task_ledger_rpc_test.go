@@ -53,13 +53,26 @@ func TestTaskLedgerRPCAdmission(t *testing.T) {
 	assertTaskChildDenied(t, ctx, env.envValue("ANTHROPIC_AUTH_TOKEN"), c.ListTasks, &pb.ListTasksRequest{ScopeUnder: scope})
 	ck.NoError(add(token, "mine"))
 	ck.NoError(add(otherToken, "theirs"))
+	assertTaskChildDenied(t, ctx, childToken, c.SetTaskContent, &pb.SetTaskContentRequest{Ledger: scope, Ref: "root", Content: "child edit"})
+	edit := func(tok, ref, content string) (*connect.Response[pb.SetTaskContentResponse], error) {
+		return c.SetTaskContent(ctx, authorize(tok, connect.NewRequest(&pb.SetTaskContentRequest{Ledger: scope, Ref: ref, Content: content})))
+	}
+	foreign, err := tasksdb.NewPostgresStore(pool).List(ctx, tasks.ListFilter{Ledger: &tasks.Ledger{OwnerUserID: otherID, Scope: scope}})
+	ck.NoError(err)
+	_, err = edit(token, foreign[0].ID, "foreign edit")
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "admin cannot edit another owner's row")
+	edited, err := edit(token, "root", "mine edited\nsecond line")
+	ck.NoError(err)
+	ck.Eq("mine edited\nsecond line", edited.Msg.GetTask().GetContent())
+	ck.Eq("root", edited.Msg.GetTask().GetName())
+
 	local := d.control(t)
-	_, err := local.AddTasks(ctx, connect.NewRequest(&pb.AddTasksRequest{
+	_, err = local.AddTasks(ctx, connect.NewRequest(&pb.AddTasksRequest{
 		Ledger: scope, Items: []*pb.NewTaskItem{{Name: "root", Content: "unowned"}},
 	}))
 	ck.NoError(err)
 	for _, tc := range []struct{ label, token, content string }{
-		{"admin", token, "mine"}, {"child-of-admin", childToken, "mine"}, {"non-admin", otherToken, "theirs"},
+		{"admin", token, "mine edited\nsecond line"}, {"child-of-admin", childToken, "mine edited\nsecond line"}, {"non-admin", otherToken, "theirs"},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			ck := assert.NewAborting(t)
@@ -79,9 +92,6 @@ func TestTaskLedgerRPCAdmission(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq("user:local", claim.Msg.GetTask().GetAssignee())
 
-	foreign, err := tasksdb.NewPostgresStore(pool).List(ctx, tasks.ListFilter{Ledger: &tasks.Ledger{OwnerUserID: otherID, Scope: scope}})
-	ck.NoError(err)
-	ck.Len(foreign, 1)
 	block := func(id string) *connect.Error {
 		_, err := c.SetTaskBlockedBy(ctx, authorize(token, connect.NewRequest(&pb.SetTaskBlockedByRequest{
 			Ledger: scope, Ref: "root", Blockers: []string{id},

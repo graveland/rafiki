@@ -1792,6 +1792,7 @@ service Control {
   rpc InstallExecutor(InstallExecutorRequest) returns (InstallExecutorResponse);
   // UninstallExecutor removes an installed executor.
   rpc UninstallExecutor(UninstallExecutorRequest) returns (UninstallExecutorResponse);
+  rpc SetTaskContent(SetTaskContentRequest) returns (SetTaskContentResponse);
 }
 
 // SkillFileInfo describes one supporting file of a skill without carrying it:
@@ -3002,4 +3003,15 @@ message ListTagsRequest {
 }
 message ListTagsResponse {
   repeated TagRow rows = 1;
+}
+
+// Replace the content of an existing task in the caller's ledger.
+message SetTaskContentRequest {
+  string ledger = 1;
+  string ref = 2;
+  string content = 3;
+}
+
+message SetTaskContentResponse {
+  TaskRow task = 1;
 }

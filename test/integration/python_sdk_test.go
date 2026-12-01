@@ -1154,10 +1154,13 @@ func TestPythonSDKMemoryRoundTrip(t *testing.T) {
 import os, sys
 sys.path.insert(0, "%SDKDIR%")
 from rafiki import Client, ConnectError
-from rafiki._gen.control_pb import DeleteMemoryTreeRequest, DeleteMemoryTreeResponse
+from rafiki._gen.control_pb import DeleteMemoryTreeRequest, DeleteMemoryTreeResponse, NewTaskItem
 from datetime import datetime, timezone
 
 c = Client(os.environ["MEMORY_TEST_URL"], token=os.environ["MEMORY_TEST_TOKEN"])
+task = c.add_tasks("sdk_project.tasks", [NewTaskItem(name="initial", content="before")])[0]
+changed = c.set_task_content("sdk_project.tasks", task.handle, "after\nsecond line")
+assert changed.content == "after\nsecond line" and changed.name == task.name, changed
 row = c.memory_put("sdk", "note", "sdkmemoryfixture", meta={"test": True}, expect_version=0)
 assert row.version == 1, row
 try:

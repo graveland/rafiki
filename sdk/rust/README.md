@@ -623,9 +623,9 @@ A timed-out page returns Connect `deadline_exceeded` with message
 `memory path page timed out`. An expired caller deadline on an unpaged
 `MemoryPathsRequest` has the same code without the page timeout message.
 
-The generated Control client includes the memory edit, append, verify, path
-listing, move, copy, and bulk or subtree tombstone RPCs. Its request and
-response types include conditional puts (`expect_version: Option<i64>`),
+The hand-written Control client calls the memory edit, append, verify, path
+listing, move, copy, and bulk or subtree tombstone RPCs. The generated request
+and response types include conditional puts (`expect_version: Option<i64>`),
 expiry, tree previews, and memory-only recall filters. `DeleteMemoryTreeRequest`
 requires `expect_count: Some(n)` with a nonnegative count from a prior listing
 (`Some(0)` is explicit; `None` is refused). On mismatch the response has
@@ -658,4 +658,7 @@ An empty token ends the listing; legacy selectors do not continue.
 
 The generated Rust types cover `AddTasks`, `UpdateTasks`, `DropTask`,
 `ClaimTask`, `ReleaseTask`, `SetTaskBlockedBy`, `SetTaskName`, `TaskFrontier`,
-and `ListLedgers`. These RPCs require a user token or the local Unix socket.
+`SetTaskContent`, and `ListLedgers`. These RPCs require a user token or the
+local Unix socket. To replace only an existing task's content in the caller's
+ledger, call `Client::unary` with `SetTaskContent` and a
+`pb::SetTaskContentRequest { ledger, r#ref, content }`.

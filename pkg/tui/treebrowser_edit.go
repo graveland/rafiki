@@ -16,11 +16,23 @@ import (
 	"connectrpc.com/connect"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/paths"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type treeEdit struct {
-	base *rafikiv1.MemoryRow
-	body string
+	base   *rafikiv1.MemoryRow
+	body   string
+	expiry *treeExpiry
+}
+
+// A nil value inside an expiry edit explicitly clears the timestamp.
+type treeExpiry struct{ value *timestamppb.Timestamp }
+
+func (e *treeExpiry) text() string {
+	if e.value == nil {
+		return ""
+	}
+	return e.value.AsTime().Format(time.RFC3339Nano)
 }
 
 // The draft and its in-flight operation belong to the cockpit, not a browser
@@ -47,13 +59,21 @@ func (c *Cockpit) RecoverMemoryDraft() (string, error) {
 	if edit == nil {
 		return "", nil
 	}
+	body := edit.body
+	if edit.expiry != nil {
+		value := edit.expiry.text()
+		if value == "" {
+			value = "(clear)"
+		}
+		body = fmt.Sprintf("Memory: %s/%s\nExpected ID: %s\nExpected version: %d\nValid until: %s\n", edit.base.GetPath(), edit.base.GetName(), edit.base.GetId(), edit.base.GetVersion(), value)
+	}
 	state := paths.StateDir()
 	if err := os.MkdirAll(state, 0700); err == nil {
-		if path, err := writeDraftRecovery(state, edit.body); err == nil {
+		if path, err := writeDraftRecovery(state, body); err == nil {
 			return path, nil
 		}
 	}
-	return writeDraftRecovery("", edit.body)
+	return writeDraftRecovery("", body)
 }
 
 func writeDraftRecovery(parent, body string) (string, error) {
@@ -182,6 +202,15 @@ func (c *Cockpit) saveTreeEdit(edit treeEdit) tea.Cmd {
 	}
 	base := edit.base
 	version := base.GetVersion()
+	var id *string
+	if version != 0 {
+		baseID := base.GetId()
+		id = &baseID
+	}
+	validUntil := base.GetValidUntil()
+	if edit.expiry != nil {
+		validUntil = edit.expiry.value
+	}
 	client := c.client
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -189,7 +218,7 @@ func (c *Cockpit) saveTreeEdit(edit treeEdit) tea.Cmd {
 		r := treeSaveResult{attempt: attempt}
 		_, err := client.PutMemory(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{
 			Path: base.GetPath(), Name: base.GetName(), Body: edit.body,
-			MetaJson: base.GetMetaJson(), ValidUntil: base.GetValidUntil(), ExpectVersion: &version,
+			MetaJson: base.GetMetaJson(), ValidUntil: validUntil, ExpectVersion: &version, ExpectMemoryId: id,
 		}))
 		if err == nil {
 			return r
@@ -231,12 +260,15 @@ func (c *Cockpit) answerTreeConflict(answer string) tea.Cmd {
 	fresh := d.fresh
 	switch answer {
 	case "o", "e":
-		edit := treeEdit{base: fresh, body: d.edit.body}
+		edit := treeEdit{base: fresh, body: d.edit.body, expiry: d.edit.expiry}
+		if edit.expiry != nil {
+			edit.body = fresh.GetBody()
+		}
 		d.edit, d.fresh = &edit, nil
 		if answer == "o" {
 			return c.saveTreeEdit(edit)
 		}
-		return c.startTreeEditor(edit)
+		return c.reopenTreeEdit(edit)
 	case "r":
 		d.clear()
 		// Show the already loaded row without another write or GetMemory.
@@ -247,4 +279,36 @@ func (c *Cockpit) answerTreeConflict(answer string) tea.Cmd {
 		c.setNotice("conflict dismissed; draft retained")
 	}
 	return nil
+}
+
+func (c *Cockpit) reopenTreeEdit(edit treeEdit) tea.Cmd {
+	if edit.expiry != nil {
+		return c.promptTreeExpiry(edit.base, edit.expiry.text())
+	}
+	return c.startTreeEditor(edit)
+}
+
+func (c *Cockpit) promptTreeExpiry(base *rafikiv1.MemoryRow, value string) tea.Cmd {
+	cmd := c.promptTree("expiry", "Expiry RFC3339 (blank clears): ", value)
+	c.treePrompt.base = base
+	return cmd
+}
+
+func (c *Cockpit) submitTreeExpiry(p *treePrompt) tea.Cmd {
+	expiry := &treeExpiry{}
+	if input := strings.TrimSpace(p.input.Value()); input != "" {
+		at, err := time.Parse(time.RFC3339Nano, input)
+		if err != nil {
+			c.treePrompt = p
+			c.setNotice("enter an RFC3339 timestamp with a time zone, or leave it blank to clear")
+			return nil
+		}
+		expiry.value = timestamppb.New(at)
+		if err := expiry.value.CheckValid(); err != nil {
+			c.treePrompt = p
+			c.setNotice("expiry is outside the supported timestamp range")
+			return nil
+		}
+	}
+	return c.saveTreeEdit(treeEdit{base: p.base, body: p.base.GetBody(), expiry: expiry})
 }

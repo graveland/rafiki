@@ -285,6 +285,13 @@ func (ms *memoryStore) OrphanAssigned(ctx context.Context, assignee string) ([]T
 	return out, nil
 }
 
+func (ms *memoryStore) SetContent(ctx context.Context, l Ledger, ref, content string) (Task, error) {
+	return ms.mutate(ctx, l, ref, func(t *Task) error {
+		t.Content = content
+		return nil
+	})
+}
+
 func (ms *memoryStore) SetName(ctx context.Context, l Ledger, ref, name string) (Task, error) {
 	if name != "" && !ValidName(name) {
 		return Task{}, ErrBadName

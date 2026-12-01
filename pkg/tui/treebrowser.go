@@ -109,14 +109,15 @@ const (
 )
 
 type treeRead struct {
-	kind            treeReadKind
-	gen, seq        uint64
-	path, name, id  string
-	edit, pathsOnly bool
-	mode            treeFilter
-	cutoff          time.Time
-	token           string
-	replace         bool
+	kind                    treeReadKind
+	gen, seq                uint64
+	path, name, id          string
+	edit, expiry, pathsOnly bool
+	meta                    string
+	mode                    treeFilter
+	cutoff                  time.Time
+	token                   string
+	replace                 bool
 }
 
 type treeReadResult struct {
@@ -135,6 +136,7 @@ type treeAsk struct {
 	count  int64
 	ids    []string
 	hidden int
+	filter *treeFilterView
 }
 
 type treeBrowser struct {
@@ -144,7 +146,8 @@ type treeBrowser struct {
 	rows                    []treeLine
 	cursor, top, detailTop  int
 	mode                    treeFilter
-	query                   string
+	query, meta             string
+	writerTranscript        string
 	marked                  map[string]treeSelection
 	armed                   string
 	armedUntil              time.Time
@@ -315,7 +318,16 @@ func (b *treeBrowser) clearFiltered() {
 	b.rebuild()
 }
 
+func (b *treeBrowser) filtering() bool { return b.mode != treeAll || b.meta != "" }
+
 func (b *treeBrowser) cycleFilter(now time.Time) *treeRead {
+	b.prepareFilterChange()
+	b.mode = (b.mode + 1) % treeFilterCount
+	b.rebuild()
+	return b.openFilter(now, false)
+}
+
+func (b *treeBrowser) prepareFilterChange() {
 	// Keep installed path pages for navigation, but retire in-flight pages
 	// of the previous view. A pending root open supplies the initial paths.
 	for path, n := range b.nodes {
@@ -327,25 +339,22 @@ func (b *treeBrowser) cycleFilter(now time.Time) *treeRead {
 			n.expanded = false
 		}
 	}
-	if line := b.current(); line.memory != nil && !line.filtered {
+	if line := b.current(); line.node == nil && !line.filtered {
 		b.selectLine(treeSelection{path: line.path})
 	}
 	b.clearFiltered()
 	b.clearDetail()
-	b.mode = (b.mode + 1) % treeFilterCount
-	b.rebuild()
-	return b.openFilter(now, false)
 }
 
 func (b *treeBrowser) openFilter(now time.Time, refresh bool) *treeRead {
 	line := b.current()
 	f := b.filtered
-	if b.mode == treeAll || line.node == nil || (!refresh && f != nil && f.query.path == line.path && !f.level.failed) {
+	if !b.filtering() || line.node == nil || (!refresh && f != nil && f.query.path == line.path && !f.level.failed) {
 		return nil
 	}
 	b.clearFiltered()
 	b.clearDetail()
-	q := treeRead{kind: treeFiltered, path: line.path, mode: b.mode}
+	q := treeRead{kind: treeFiltered, path: line.path, mode: b.mode, meta: b.meta}
 	switch b.mode {
 	case treeUnverified:
 		q.cutoff = now.UTC().AddDate(0, 0, -30)
@@ -413,7 +422,7 @@ func (b *treeBrowser) rebuild() {
 				walk(&n.level)
 			}
 		}
-		if b.mode == treeAll {
+		if !b.filtering() {
 			for _, m := range level.leaves {
 				if b.query == "" || strings.Contains(strings.ToLower(m.GetPath()), b.query) {
 					b.rows = append(b.rows, treeLine{treeSelection: treeSelection{path: m.GetPath(), id: m.GetId()}, memory: m, level: level})
@@ -522,7 +531,7 @@ func (b *treeBrowser) move(delta int) *treeRead {
 		q = b.filtered.query
 	} else if line.node != nil {
 		q.path = treeParent(line.path)
-		if b.mode != treeAll {
+		if b.filtering() {
 			if level.pathsComplete {
 				return b.prefetchTasks(line)
 			}
@@ -543,4 +552,17 @@ func (b *treeBrowser) move(delta int) *treeRead {
 	}
 	q = b.requestPage(page, q)
 	return &q
+}
+
+func (b *treeBrowser) pruneReady() bool {
+	f := b.filtered
+	return f != nil && f.level.loaded && !f.level.failed && f.level.pending == 0
+}
+
+func (b *treeBrowser) filteredMemoryIDs() map[string]bool {
+	ids := make(map[string]bool, len(b.filtered.level.leaves))
+	for _, row := range b.filtered.level.leaves {
+		ids[row.GetId()] = true
+	}
+	return ids
 }

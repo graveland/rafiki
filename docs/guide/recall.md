@@ -65,7 +65,10 @@ as `rafiki memory mv --expect-source-id UUID`; a replacement at the same key
 is not moved. When saving a fetched memory, pass `rafiki memory put
 --expect-memory-id UUID --expect-version N` so a deleted and recreated row
 is not overwritten, even if the version matches. Use `memory_get`'s `id` and
-`version` for the analogous `memory_put` tool arguments.
+`version` for the analogous `memory_put` tool arguments. The [cockpit browser](cockpit.md#browsing-memories)
+uses both guards for body and expiry changes. Its metadata filter uses server-side
+JSON containment and refuses filtered pruning unless every page acknowledges
+the requested filters.
 
 `rafiki memory paths --children` lists immediate child paths, including paths
 that have memories or task ledgers only deeper down. Each row reports separate

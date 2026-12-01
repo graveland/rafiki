@@ -181,8 +181,11 @@ Press `^Z` to open your profile's memory tree. The left column lists dotted
 paths and their subtree counts. The right column shows path details or the
 selected memory's metadata and outline. Open a memory to read its full body
 without updating its last-read time. A truncated legacy preview is labeled
-as such and shows the full byte size. Use a profile with an owner and a daemon
-that supports memory pagination and guarded moves.
+as such and shows the full byte size. The browser requires a user owner. With
+a token-less local profile it refuses to open; use `rafiki tasks` for unowned
+ledgers. Use a daemon that supports guarded moves and incarnation-safe memory
+puts. Deploy that daemon before using this browser to save memory edits;
+older epoch-4 daemons can ignore the row ID guard.
 
 | Key | Action |
 |---|---|
@@ -191,12 +194,16 @@ that supports memory pagination and guarded moves.
 | `←`, `h` | Fold a path or go to its parent |
 | `PgUp` / `PgDn`, `Home` / `End` | Scroll the details |
 | `e`, `n` | Reopen a retained draft or edit the selected memory; name a new memory under the selected path |
+| `u` | Set a selected memory's expiry using an RFC3339 timestamp with a time zone; submit blank to clear |
+| `w` | From opened memory details, read the last writer's transcript; Esc returns to the memory |
 | `q` | Ask to discard a retained draft |
 | `m`, `v` | Move the selected memory to `path/name`, or verify it |
 | `d` | Delete the selected memory by ID: press twice within two seconds |
 | `D` | Ask to delete the selected path's entire subtree, including hidden rows |
 | `Space`, `X` | Mark or unmark a memory; ask to delete all marked memories in one request |
 | `f`, `/` | Cycle the memory filter; enter a case-insensitive path substring (empty clears it) |
+| `F` | Apply a metadata JSON object to the selected subtree, or submit blank to clear |
+| `A`, `T` | Add a root task at the selected scope, or type the path of a project ledger (even when no row exists) |
 | `r`, `^L` | Refresh the snapshot, or redraw the screen |
 | `Esc`, `^Z`, `^C` / `^D` | Close the browser (Esc cancels an open prompt) |
 
@@ -226,6 +233,14 @@ ancestors for navigation; clear it to browse unlisted branches. It does not
 limit which descendants the server checks for the time filter. If there is
 no selected path, `n` asks for `path/name`.
 
+`F` queries metadata containment on the server, e.g. `{"tag":"prune"}`. It
+combines with the time filter, covers folded descendants, and uses the same
+movement-based paging. `Space` and `X` prune only marked rows in the current
+filtered results. An unacknowledged, failed, or pending page blocks pruning;
+older daemons may ignore the filters and cannot be used for filtered pruning.
+`D` is disabled with a metadata predicate because it deletes an entire subtree,
+not just matches.
+
 Paths also show their subtree task count, even when they contain no memories.
 In All mode, expand an exact ledger to see its status counts, up to 200 marked
 frontier shortcuts (`*`) and the numeric task tree. Completed and dropped
@@ -237,11 +252,16 @@ outline of memories under `<scope>.tasks.<handle>`.
 
 | Task key | Action |
 |---|---|
+| `e` | Edit the selected task's content; Enter inserts a newline, `Ctrl+S` saves, Esc cancels |
 | `s` | Cycle pending, in progress, blocked, completed and failed |
 | `N`, `b` | Set the task name or replace its space-separated blocker refs |
 | `c` | Ask to release the claim, naming the displayed assignee |
 | `x` | Drop the task and its eligible descendants; a reason is required |
-| `+` | Add a child task by entering its content |
+| `+` | Add a child of the selected task |
+
+`A` creates a root task, not a child, even when a task is selected. Use it on
+an existing path to create the first task there or to add another root. `T`
+always asks for the ledger path first, then the root task content.
 
 While the browser is open it watches for memory and task changes. A 250 ms
 pause coalesces a burst into refreshes of the affected open levels. During
@@ -260,12 +280,18 @@ newline is treated as no change. The cockpit edits a private temporary file;
 your editor may leave swap, backup, or undo files outside that directory. Use
 an editor configuration that disables those copies for sensitive memories.
 
-If the memory changed while you were editing, choose `o` to overwrite against
-the freshly read version, `r` to explicitly discard the draft and show the
+Body and expiry drafts are saved against both the row ID and the version read
+when you began. If the memory changed or was replaced, choose `o` to overwrite
+against the freshly read row and version, `r` to explicitly discard the draft and show the
 fresh row, or `e` to edit your draft again against that version. `Esc` dismisses
 the conflict without discarding the draft. If saving fails, or the editor
 exits with an error after writing the file, `e` reopens the retained draft.
-Use `q` then `y` to discard it without saving.
+Use `q` then `y` to discard it without saving. An expiry-only draft preserves
+body and metadata, including when you explicitly apply it to a fresh row.
+
+The last writer opens read-only via the stored conversation ID when available,
+including closed history. A child-only attribution uses that child's authorized
+history. Missing or inaccessible history shows a notice.
 
 You can close the browser while it is busy without canceling an in-flight
 operation. Drafts survive closing and reopening the browser in the same
@@ -274,9 +300,9 @@ pending draft before quitting the cockpit. If the terminal program returns
 unexpectedly, the CLI reports the path to a private recovery copy of the
 retained draft. Recover it manually and remove the file when finished.
 
-Only `y` confirms a bulk delete; any other key cancels. A marked deletion
-includes folded or filtered rows, and the prompt counts how many are not
-shown. Subtree deletion takes the selected path row's server-supplied count
+Only `y` confirms a bulk delete; any other key cancels. With no active time or
+metadata filter, a marked deletion also includes folded or path-hidden rows,
+and the prompt counts how many are not shown. Subtree deletion takes the selected path row's server-supplied count
 for the entire subtree, not just loaded or filtered matches. The owner root
 is not deletable. If the count changed, nothing is deleted. The browser shows the
 current count and waits for a new `y`, even if the new count is zero. The count

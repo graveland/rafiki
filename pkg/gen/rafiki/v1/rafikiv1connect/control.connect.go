@@ -301,6 +301,8 @@ const (
 	// ControlUninstallExecutorProcedure is the fully-qualified name of the Control's UninstallExecutor
 	// RPC.
 	ControlUninstallExecutorProcedure = "/rafiki.v1.Control/UninstallExecutor"
+	// ControlSetTaskContentProcedure is the fully-qualified name of the Control's SetTaskContent RPC.
+	ControlSetTaskContentProcedure = "/rafiki.v1.Control/SetTaskContent"
 	// LoginBeginLoginProcedure is the fully-qualified name of the Login's BeginLogin RPC.
 	LoginBeginLoginProcedure = "/rafiki.v1.Login/BeginLogin"
 	// LoginCompleteLoginProcedure is the fully-qualified name of the Login's CompleteLogin RPC.
@@ -471,6 +473,7 @@ type ControlClient interface {
 	InstallExecutor(context.Context, *connect.Request[v1.InstallExecutorRequest]) (*connect.Response[v1.InstallExecutorResponse], error)
 	// UninstallExecutor removes an installed executor.
 	UninstallExecutor(context.Context, *connect.Request[v1.UninstallExecutorRequest]) (*connect.Response[v1.UninstallExecutorResponse], error)
+	SetTaskContent(context.Context, *connect.Request[v1.SetTaskContentRequest]) (*connect.Response[v1.SetTaskContentResponse], error)
 }
 
 // NewControlClient constructs a client for the rafiki.v1.Control service. By default, it uses the
@@ -1210,6 +1213,12 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			connect.WithSchema(controlMethods.ByName("UninstallExecutor")),
 			connect.WithClientOptions(opts...),
 		),
+		setTaskContent: connect.NewClient[v1.SetTaskContentRequest, v1.SetTaskContentResponse](
+			httpClient,
+			baseURL+ControlSetTaskContentProcedure,
+			connect.WithSchema(controlMethods.ByName("SetTaskContent")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -1336,6 +1345,7 @@ type controlClient struct {
 	listTags                 *connect.Client[v1.ListTagsRequest, v1.ListTagsResponse]
 	installExecutor          *connect.Client[v1.InstallExecutorRequest, v1.InstallExecutorResponse]
 	uninstallExecutor        *connect.Client[v1.UninstallExecutorRequest, v1.UninstallExecutorResponse]
+	setTaskContent           *connect.Client[v1.SetTaskContentRequest, v1.SetTaskContentResponse]
 }
 
 // GetHistory calls rafiki.v1.Control.GetHistory.
@@ -1943,6 +1953,11 @@ func (c *controlClient) UninstallExecutor(ctx context.Context, req *connect.Requ
 	return c.uninstallExecutor.CallUnary(ctx, req)
 }
 
+// SetTaskContent calls rafiki.v1.Control.SetTaskContent.
+func (c *controlClient) SetTaskContent(ctx context.Context, req *connect.Request[v1.SetTaskContentRequest]) (*connect.Response[v1.SetTaskContentResponse], error) {
+	return c.setTaskContent.CallUnary(ctx, req)
+}
+
 // ControlHandler is an implementation of the rafiki.v1.Control service.
 type ControlHandler interface {
 	GetHistory(context.Context, *connect.Request[v1.GetHistoryRequest]) (*connect.Response[v1.GetHistoryResponse], error)
@@ -2107,6 +2122,7 @@ type ControlHandler interface {
 	InstallExecutor(context.Context, *connect.Request[v1.InstallExecutorRequest]) (*connect.Response[v1.InstallExecutorResponse], error)
 	// UninstallExecutor removes an installed executor.
 	UninstallExecutor(context.Context, *connect.Request[v1.UninstallExecutorRequest]) (*connect.Response[v1.UninstallExecutorResponse], error)
+	SetTaskContent(context.Context, *connect.Request[v1.SetTaskContentRequest]) (*connect.Response[v1.SetTaskContentResponse], error)
 }
 
 // NewControlHandler builds an HTTP handler from the service implementation. It returns the path on
@@ -2842,6 +2858,12 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		connect.WithSchema(controlMethods.ByName("UninstallExecutor")),
 		connect.WithHandlerOptions(opts...),
 	)
+	controlSetTaskContentHandler := connect.NewUnaryHandler(
+		ControlSetTaskContentProcedure,
+		svc.SetTaskContent,
+		connect.WithSchema(controlMethods.ByName("SetTaskContent")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/rafiki.v1.Control/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case ControlGetHistoryProcedure:
@@ -3086,6 +3108,8 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlInstallExecutorHandler.ServeHTTP(w, r)
 		case ControlUninstallExecutorProcedure:
 			controlUninstallExecutorHandler.ServeHTTP(w, r)
+		case ControlSetTaskContentProcedure:
+			controlSetTaskContentHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -3577,6 +3601,10 @@ func (UnimplementedControlHandler) InstallExecutor(context.Context, *connect.Req
 
 func (UnimplementedControlHandler) UninstallExecutor(context.Context, *connect.Request[v1.UninstallExecutorRequest]) (*connect.Response[v1.UninstallExecutorResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.UninstallExecutor is not implemented"))
+}
+
+func (UnimplementedControlHandler) SetTaskContent(context.Context, *connect.Request[v1.SetTaskContentRequest]) (*connect.Response[v1.SetTaskContentResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.SetTaskContent is not implemented"))
 }
 
 // LoginClient is a client for the rafiki.v1.Login service.

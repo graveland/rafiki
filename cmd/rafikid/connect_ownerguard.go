@@ -165,6 +165,7 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	"ReleaseTask":      ownerExempt,
 	"SetTaskBlockedBy": ownerExempt,
 	"SetTaskName":      ownerExempt,
+	"SetTaskContent":   ownerExempt,
 	"TaskFrontier":     ownerExempt,
 	"ListLedgers":      ownerExempt,
 
@@ -303,6 +304,7 @@ var ownerExemptReasons = map[string]string{
 	"ReleaseTask":          "ledger key is the caller's own owner",
 	"SetTaskBlockedBy":     "ledger key is the caller's own owner",
 	"SetTaskName":          "ledger key is the caller's own owner",
+	"SetTaskContent":       "ledger key is the caller's own owner",
 	"TaskFrontier":         "ledger key is the caller's own owner",
 	"ListLedgers":          "ledger key is the caller's own owner",
 	"ConversationSearch":   "conversation verbs are owner-scoped by scopeFor to insights.ScopeOwner for a non-admin user",

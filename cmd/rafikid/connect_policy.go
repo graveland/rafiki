@@ -136,6 +136,7 @@ var controlPolicyTable = map[string]controlPolicy{
 	"ReleaseTask":      policyUserOnly,
 	"SetTaskBlockedBy": policyUserOnly,
 	"SetTaskName":      policyUserOnly,
+	"SetTaskContent":   policyUserOnly,
 	"TaskFrontier":     policyUserOnly,
 	"ListLedgers":      policyUserOnly,
 

@@ -477,8 +477,10 @@ An empty token ends the listing; legacy selectors do not continue.
 
 The Python client exposes `list_tasks`, `add_tasks`, `update_tasks`,
 `drop_task`, `claim_task`, `release_task`, `set_task_blocked_by`,
-`set_task_name`, `task_frontier`, and `list_ledgers`. The latter nine require
-a user token or the local Unix socket.
+`set_task_name`, `set_task_content`, `task_frontier`, and `list_ledgers`.
+All except `list_tasks` require a user token or the local Unix socket.
+`set_task_content` replaces only the content of the referenced task in the
+caller's ledger.
 
 ```python
 from rafiki._gen.control_pb import NewTaskItem
@@ -486,4 +488,5 @@ from rafiki._gen.control_pb import NewTaskItem
 client.add_tasks("project.release", [NewTaskItem(name="docs", content="Write release notes")])
 rows = client.task_frontier("project.release")
 client.claim_task("project.release", "docs")
+client.set_task_content("project.release", "docs", "Write and publish release notes")
 ```

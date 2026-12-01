@@ -944,6 +944,11 @@ class Client:
         req = _gen.control_pb.SetTaskBlockedByRequest(ledger=ledger, ref=ref, blockers=list(blockers))
         return self._call("SetTaskBlockedBy", req, _gen.control_pb.SetTaskBlockedByResponse).task
 
+    def set_task_content(self, ledger: str, ref: str, content: str) -> _gen.control_pb.TaskRow:
+        """Replace only the content of an existing task in the caller's ledger."""
+        req = _gen.control_pb.SetTaskContentRequest(ledger=ledger, ref=ref, content=content)
+        return self._call("SetTaskContent", req, _gen.control_pb.SetTaskContentResponse).task
+
     def set_task_name(self, ledger: str, ref: str, name: str) -> _gen.control_pb.TaskRow:
         req = _gen.control_pb.SetTaskNameRequest(ledger=ledger, ref=ref, name=name)
         return self._call("SetTaskName", req, _gen.control_pb.SetTaskNameResponse).task

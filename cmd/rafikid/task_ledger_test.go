@@ -288,6 +288,21 @@ func TestTaskControlMutationReachesTreeWatchers(t *testing.T) {
 	_, err = binding.Store.Add(ctx, ledger, "", []tasks.NewTask{{Name: "first"}})
 	a.ErrorIs(err, tasks.ErrNameTaken)
 	a.Len(sub.changes, 0, "a rejected write publishes nothing")
+	edited, err := binding.Store.SetContent(ctx, ledger, "first", "new content\nsecond line")
+	a.NoError(err)
+	a.Len(sub.changes, 1, "content edit publishes an update")
+	update := <-sub.changes
+	a.Eq(tasks.NoticeUpdated, update.Op)
+	a.Eq(change.Path, update.Path)
+	a.Eq("new content", update.FirstLine)
+	rows, err = ctrl.tasks.List(ctx, tasks.ListFilter{Ledger: &ledger})
+	a.NoError(err)
+	a.Eq("new content\nsecond line", rows[0].Content)
+	a.Eq(edited.ID, rows[0].ID)
+	a.Eq("first", rows[0].Name)
+	_, err = binding.Store.SetContent(ctx, ledger, "unknown", "not written")
+	a.ErrorIs(err, tasks.ErrNotFound)
+	a.Len(sub.changes, 0, "a rejected content edit publishes nothing")
 }
 
 func TestTaskOrphanProjectSweepReachesTreeWatchers(t *testing.T) {

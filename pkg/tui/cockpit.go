@@ -11,6 +11,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -1628,6 +1629,10 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return c, c.applyTreeLedgers(msg)
 	case treeReadMsg:
 		return c, c.applyTreeRead(msg)
+	case treeWriterResult:
+		c.applyTreeWriter(msg)
+		return c, nil
+
 	case treeMutationResult:
 		return c, c.applyTreeMutation(msg)
 	case treeSaveResult:
@@ -2257,7 +2262,7 @@ func (c *Cockpit) treeReadCmd(q treeRead) tea.Cmd {
 			}
 		case treeFiltered:
 			wire := &rafikiv1.MemoryTreeRequest{
-				Path: q.path, OmitBody: true, Limit: memoryTreePageSize, PageToken: q.token,
+				Path: q.path, OmitBody: true, Limit: memoryTreePageSize, PageToken: q.token, MetaJson: q.meta,
 			}
 			switch q.mode {
 			case treeExpired:
@@ -2270,7 +2275,11 @@ func (c *Cockpit) treeReadCmd(q treeRead) tea.Cmd {
 			resp, err := client.MemoryTree(ctx, connect.NewRequest(wire))
 			r.err = err
 			if err == nil {
-				r.leaves, r.next = resp.Msg.GetMemories(), resp.Msg.GetNextPageToken()
+				if !resp.Msg.GetFiltersApplied() {
+					r.err = errors.New("daemon did not acknowledge the memory filters; pruning is disabled")
+				} else {
+					r.leaves, r.next = resp.Msg.GetMemories(), resp.Msg.GetNextPageToken()
+				}
 			}
 		case treeTasks:
 			readTreeTasks(ctx, client, &r)
@@ -2322,6 +2331,9 @@ func (c *Cockpit) applyTreeRead(msg treeReadMsg) tea.Cmd {
 				return tea.Batch(follow, c.readTreeLedgers())
 			}
 		}
+	}
+	if q.expiry && !c.treeBusy && c.treeDraft.edit == nil && !c.treeDraft.busy && c.treePrompt == nil && c.treeAsk == nil {
+		return tea.Batch(follow, c.promptTreeExpiry(msg.result.memory, ""))
 	}
 	if msg.result.request.edit && !c.treeBusy && !c.treeDraft.busy && c.treeDraft.edit == nil && c.treePrompt == nil && c.treeAsk == nil {
 		row := msg.result.memory
@@ -2386,6 +2398,19 @@ func (c *Cockpit) answerTreeAsk(answer string) tea.Cmd {
 	}
 	client := c.client
 	if a.ids != nil {
+		if a.filter != nil {
+			if a.filter != c.tree.filtered || !c.tree.pruneReady() {
+				c.setNotice("filtered selection changed; nothing deleted")
+				return nil
+			}
+			matches := c.tree.filteredMemoryIDs()
+			for _, id := range a.ids {
+				if !matches[id] {
+					c.setNotice("filtered selection changed; nothing deleted")
+					return nil
+				}
+			}
+		}
 		return c.treeMutation(func(ctx context.Context) treeMutationResult {
 			resp, err := client.DeleteMemories(ctx, connect.NewRequest(&rafikiv1.DeleteMemoriesRequest{Ids: a.ids}))
 			if err != nil {
@@ -2442,6 +2467,17 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 	if key.Matches(msg, c.keys.TreeToggle, c.keys.Quit) {
 		return c.closeTree()
 	}
+	if id := b.writerTranscript; id != "" {
+		switch k {
+		case "esc":
+			b.writerTranscript = ""
+		case "up", "down", "pgup", "pgdown":
+			return c.scrollTranscript(id, msg)
+		case "home", "end":
+			c.jumpTranscriptScroll(id, k == "home")
+		}
+		return nil
+	}
 	if c.treeBusy || c.treeDraft.busy {
 		if k == "esc" {
 			return c.closeTree()
@@ -2491,13 +2527,15 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "down", "j":
 		req = b.move(1)
 	case "enter", "right", "l":
-		req = b.open(false)
-		if line.task != nil {
+		switch {
+		case line.task != nil:
 			req = b.taskDetail()
-		} else if n := line.node; n != nil {
-			if b.mode != treeAll {
-				req = b.openFilter(now, false)
-			}
+		case line.node != nil && b.filtering():
+			req = b.openFilter(now, false)
+		default:
+			req = b.open(false)
+		}
+		if n := line.node; n != nil {
 			if n.expanded && b.ledgers[line.path] != nil && (!n.tasks.loaded || n.tasks.failed || n.tasks.stale) && n.tasks.pending == 0 {
 				extra = c.treeReadCmd(b.replacePage(&n.tasks.treePage, treeRead{kind: treeTasks, path: line.path}))
 			}
@@ -2516,7 +2554,7 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 		c.treeDraft.discardAsk = c.treeDraft.edit != nil
 	case "e":
 		if c.treeDraft.edit != nil {
-			return c.startTreeEditor(*c.treeDraft.edit)
+			return c.reopenTreeEdit(*c.treeDraft.edit)
 		}
 		if line.memory != nil && b.opened.GetId() == line.id {
 			return c.startTreeEditor(treeEdit{base: b.opened, body: b.opened.GetBody()})
@@ -2531,6 +2569,25 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			return c.promptTree("new key", "New memory (path/name): ", "")
 		}
 		return c.promptTree("new name", "Memory name: ", "")
+	case "u":
+		if c.treeDraft.edit != nil {
+			c.setNotice("save or discard the retained memory draft first")
+			return nil
+		}
+		if line.memory != nil {
+			if b.opened.GetId() == line.id {
+				return c.promptTreeExpiry(b.opened, "")
+			}
+			req = b.open(false)
+			req.expiry = true
+		}
+	case "w":
+		return c.readTreeWriter()
+	case "A", "T":
+		if k == "T" || line.path == "" {
+			return c.promptTree("task scope", "Project ledger path: ", "")
+		}
+		return c.promptTreeRootTask(line.path)
 	case "m":
 		if line.memory != nil {
 			return c.promptTree("move", "Move to path/name: ", line.path+"/"+line.memory.GetName())
@@ -2540,6 +2597,10 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			return c.mutateTreeSelection(line, "verify")
 		}
 	case "d":
+		if line.filtered && !b.pruneReady() {
+			c.setNotice("filtered listing is incomplete; finish the read or refresh before deleting")
+			return nil
+		}
 		if line.memory != nil {
 			if b.armed == line.id && now.Before(b.armedUntil) {
 				b.armed = ""
@@ -2549,6 +2610,10 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			c.setNotice("press d again to delete " + line.path + "/" + line.memory.GetName())
 		}
 	case "D":
+		if b.meta != "" {
+			c.setNotice("use Space and X to prune metadata matches, or clear the predicate to delete a subtree")
+			return nil
+		}
 		if line.node != nil && line.path != "" {
 			c.treeAsk = &treeAsk{path: line.path, count: line.node.total}
 		}
@@ -2561,10 +2626,26 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			}
 		}
 	case "X":
+		if b.filtering() && !b.pruneReady() {
+			// Keep any failed-page explanation visible.
+			if b.filtered == nil || !b.filtered.level.failed {
+				c.setNotice("filtered listing is not ready; finish the read or refresh before pruning")
+			}
+			return nil
+		}
 		if len(b.marked) != 0 {
 			ids := make([]string, 0, len(b.marked))
+			var matches map[string]bool
+			if b.filtering() {
+				matches = b.filteredMemoryIDs()
+			}
 			for id := range b.marked {
-				ids = append(ids, id)
+				if matches == nil || matches[id] {
+					ids = append(ids, id)
+				}
+			}
+			if len(ids) == 0 {
+				return nil
 			}
 			slices.Sort(ids)
 			visible := 0
@@ -2573,13 +2654,15 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 					visible++
 				}
 			}
-			c.treeAsk = &treeAsk{ids: ids, hidden: len(ids) - visible}
+			c.treeAsk = &treeAsk{ids: ids, hidden: len(ids) - visible, filter: b.filtered}
 		}
 	case "a":
 		b.showAllTasks = !b.showAllTasks
 		b.rebuild()
 	case "f":
 		req = b.cycleFilter(now)
+	case "F":
+		return c.promptTree("meta filter", "Metadata JSON object (blank clears): ", b.meta)
 	case "/":
 		return c.promptTree("filter", "Path contains: ", b.query)
 	case "r":
@@ -2632,6 +2715,18 @@ func (c *Cockpit) promptTree(kind, label, value string) tea.Cmd {
 
 func (c *Cockpit) handleTreePrompt(msg tea.KeyPressMsg) tea.Cmd {
 	p := c.treePrompt
+	if p.content != nil {
+		switch msg.String() {
+		case "esc":
+			c.treePrompt = nil
+			return nil
+		case "ctrl+s":
+			c.treePrompt = nil
+			return c.mutateTreeTask(p.target, p.kind, p.content.Value())
+		default:
+			return p.update(msg)
+		}
+	}
 	switch msg.String() {
 	case "esc":
 		c.treePrompt = nil
@@ -2647,14 +2742,26 @@ func (c *Cockpit) handleTreePrompt(msg tea.KeyPressMsg) tea.Cmd {
 			}
 			return nil
 		}
+		switch p.kind {
+		case "expiry":
+			return c.submitTreeExpiry(p)
+		case "meta filter":
+			return c.submitTreeMeta(p)
+		case "task scope":
+			scope := strings.TrimSpace(p.input.Value())
+			if err := recall.ValidWritePath(scope); err != nil {
+				c.treePrompt = p
+				c.setNotice(err.Error())
+				return nil
+			}
+			return c.promptTreeRootTask(scope)
+		}
 		if strings.HasPrefix(p.kind, "task ") {
 			return c.mutateTreeTask(p.target, p.kind, p.input.Value())
 		}
 		return c.submitTreeKey(p)
 	default:
-		var cmd tea.Cmd
-		p.input, cmd = p.input.Update(msg)
-		return cmd
+		return p.update(msg)
 	}
 	return nil
 }
@@ -2776,7 +2883,10 @@ func (c *Cockpit) handleSearchReadKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, 
 // the way scrollFocused forwards one to the input pane's child. A browsed
 // transcript is read-only, so a reader who cannot page it sees one screenful.
 func (c *Cockpit) scrollSearch(msg tea.KeyPressMsg) tea.Cmd {
-	id := c.searchConv
+	return c.scrollTranscript(c.searchConv, msg)
+}
+
+func (c *Cockpit) scrollTranscript(id string, msg tea.KeyPressMsg) tea.Cmd {
 	if id == "" {
 		return nil
 	}
@@ -2790,7 +2900,10 @@ func (c *Cockpit) scrollSearch(msg tea.KeyPressMsg) tea.Cmd {
 // jumpSearchScroll sends the browsed transcript to the top or the bottom. The
 // viewport binds neither home nor end itself.
 func (c *Cockpit) jumpSearchScroll(top bool) {
-	id := c.searchConv
+	c.jumpTranscriptScroll(c.searchConv, top)
+}
+
+func (c *Cockpit) jumpTranscriptScroll(id string, top bool) {
 	if id == "" {
 		return
 	}
@@ -3082,7 +3195,10 @@ func (c *Cockpit) searchRailView(width int) string {
 // overlay. The cursor moves, the fetch lands, the pane shows what the daemon
 // returned; typing goes to the committed agent as ever.
 func (c *Cockpit) searchTranscript(width, height int) string {
-	id := c.searchConv
+	return c.readonlyTranscript(c.searchConv, width, height)
+}
+
+func (c *Cockpit) readonlyTranscript(id string, width, height int) string {
 	if id == "" {
 		return styleMeta.Render("No conversation under the cursor.")
 	}
@@ -3201,9 +3317,7 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 	switch {
 	case c.tree != nil:
 		if c.treePrompt != nil {
-			var cmd tea.Cmd
-			c.treePrompt.input, cmd = c.treePrompt.input.Update(tea.PasteMsg{Content: content})
-			return cmd, true
+			return c.treePrompt.update(tea.PasteMsg{Content: content}), true
 		}
 		c.tree.armed = ""
 		return nil, true

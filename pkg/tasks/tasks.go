@@ -197,6 +197,7 @@ type Store interface {
 	// retaining the assignee. Returns the rows it changed, Handle populated;
 	// an empty assignee changes nothing and returns nil.
 	OrphanAssigned(ctx context.Context, assignee string) ([]Task, error)
+	SetContent(ctx context.Context, l Ledger, ref, content string) (Task, error)
 	SetName(ctx context.Context, l Ledger, ref, name string) (Task, error)
 	// SetBlockedBy may distinguish foreign-ledger UUIDs internally. Caller-facing
 	// adapters must hide foreign-owner row existence.

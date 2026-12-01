@@ -9468,6 +9468,52 @@ class ListTagsResponse:
             obj.rows = [TagRow.from_dict(x) for x in _v]
         return obj
 
+@dataclasses.dataclass
+class SetTaskContentRequest:
+    ledger: str = ""
+    ref: str = ""
+    content: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.ref != "":
+            out["ref"] = self.ref
+        if self.content != "":
+            out["content"] = self.content
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SetTaskContentRequest":
+        obj = cls()
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("ref")
+        if _v is not None:
+            obj.ref = _v
+        _v = _d.get("content")
+        if _v is not None:
+            obj.content = _v
+        return obj
+
+@dataclasses.dataclass
+class SetTaskContentResponse:
+    task: Optional[TaskRow] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.task is not None:
+            out["task"] = self.task.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SetTaskContentResponse":
+        obj = cls()
+        _v = _d.get("task")
+        if _v is not None:
+            obj.task = TaskRow.from_dict(_v)
+        return obj
+
 
 
 def _b64_out(value: bytes) -> str:

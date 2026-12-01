@@ -9,16 +9,30 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type treePrompt struct {
-	kind   string
-	input  textinput.Model
-	target treeLine
+	kind    string
+	input   textinput.Model
+	target  treeLine
+	base    *rafikiv1.MemoryRow
+	content *textarea.Model
+}
+
+func (p *treePrompt) update(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	if p.content != nil {
+		*p.content, cmd = p.content.Update(msg)
+	} else {
+		p.input, cmd = p.input.Update(msg)
+	}
+	return cmd
 }
 
 func (a *treeAsk) prompt() string {
@@ -34,11 +48,17 @@ func (a *treeAsk) prompt() string {
 func (c *Cockpit) treeView() string {
 	width, height := max(1, c.width), max(1, c.height)
 	b := c.tree
+	if id := b.writerTranscript; id != "" {
+		return styleFocusBadge.Render(clip("Last writer transcript | Esc back", width)) + "\n" + c.readonlyTranscript(id, width, max(1, height-1))
+	}
 	header := "Memory tree"
 	if b.nodes[""].level.incomplete(b.mode) {
 		header += " | Root listing incomplete"
 	}
 	header += " | filter: " + b.mode.String()
+	if b.meta != "" {
+		header += " + metadata"
+	}
 	if b.filtered != nil {
 		header += " | under " + b.filtered.query.path
 	}
@@ -82,8 +102,14 @@ func (c *Cockpit) treeFooter() []string {
 	case c.treeRelease != nil:
 		lines = []string{styleWarn.Render(sanitizeControlChars(fmt.Sprintf("Release task %s claim held by %s? y/n", c.treeRelease.GetHandle(), c.treeRelease.GetAssignee())))}
 	case c.treePrompt != nil:
-		c.treePrompt.input.SetWidth(max(1, c.width-2))
-		lines = []string{c.treePrompt.input.View()}
+		if p := c.treePrompt; p.content != nil {
+			p.content.SetWidth(max(1, c.width-2))
+			p.content.SetHeight(max(1, min(4, c.height-3)))
+			lines = append([]string{"Task content | Ctrl+S save / Esc cancel"}, strings.Split(p.content.View(), "\n")...)
+		} else {
+			p.input.SetWidth(max(1, c.width-2))
+			lines = []string{p.input.View()}
+		}
 	case c.treeBusy || c.treeDraft.busy:
 		lines = []string{styleMeta.Render("Working…  Esc closes the browser")}
 	default:
@@ -91,12 +117,13 @@ func (c *Cockpit) treeFooter() []string {
 			lines = append(lines, styleWarn.Render(sanitizeControlChars("Unsaved draft: e reopen / q discard | "+edit.base.GetPath()+"/"+edit.base.GetName())))
 		}
 		if c.tree.current().task != nil {
-			lines = append(lines, "s status  N name  b blockers  c release  x drop  + child  a show/hide finished")
+			lines = append(lines, "e content  s status  N name  b blockers  c release  x drop  + child  a show/hide finished")
 		} else if c.tree.current().node != nil && c.tree.current().node.taskTotal > 0 {
 			lines = append(lines, "a show/hide completed and dropped task subtrees")
 		}
 		lines = append(lines,
 			"Enter open  ← fold  e edit  n new  m move  v verify  d delete  D subtree",
+			"u expiry  w writer transcript  F metadata  A root task  T name project ledger",
 			"Space mark  X delete marked  f filter  / path  PgUp/PgDn read  r refresh  esc/"+c.keys.TreeToggle.Help().Key+" close")
 	}
 	for _, text := range strings.Split(sanitizeControlChars(status), "\n") {

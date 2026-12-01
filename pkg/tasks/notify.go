@@ -56,6 +56,11 @@ func (s *notifyingStore) Release(ctx context.Context, l Ledger, ref string) (Tas
 	t, err := s.Store.Release(ctx, l, ref)
 	return s.one(NoticeUpdated, l, t, err)
 }
+func (s *notifyingStore) SetContent(ctx context.Context, l Ledger, ref, content string) (Task, error) {
+	t, err := s.Store.SetContent(ctx, l, ref, content)
+	return s.one(NoticeUpdated, l, t, err)
+}
+
 func (s *notifyingStore) SetName(ctx context.Context, l Ledger, ref, name string) (Task, error) {
 	t, err := s.Store.SetName(ctx, l, ref, name)
 	return s.one(NoticeUpdated, l, t, err)

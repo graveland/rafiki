@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"connectrpc.com/connect"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -205,6 +206,14 @@ func (c *Cockpit) handleTreeTaskKey(k string, line treeLine) (tea.Cmd, bool) {
 			}
 		}
 		return c.mutateTreeTask(line, "task status", next), true
+	case "e":
+		input := textarea.New()
+		input.Prompt = ""
+		input.ShowLineNumbers = false
+		input.SetValue(task.GetContent())
+		input.SetHeight(4)
+		c.treePrompt = &treePrompt{kind: "task content", target: line, content: &input}
+		return input.Focus(), true
 	case "N":
 		return c.promptTree("task name", "Task name: ", task.GetName()), true
 	case "b":
@@ -224,7 +233,9 @@ func (c *Cockpit) handleTreeTaskKey(k string, line treeLine) (tea.Cmd, bool) {
 }
 
 func (c *Cockpit) mutateTreeTask(line treeLine, action, value string) tea.Cmd {
-	value = strings.TrimSpace(value)
+	if action != "task content" {
+		value = strings.TrimSpace(value)
+	}
 	if (action == "task drop" || action == "task add") && value == "" {
 		return nil
 	}
@@ -234,6 +245,8 @@ func (c *Cockpit) mutateTreeTask(line treeLine, action, value string) tea.Cmd {
 		switch action {
 		case "task status":
 			_, err = client.UpdateTasks(ctx, connect.NewRequest(&rafikiv1.UpdateTasksRequest{Ledger: ledger, Changes: []*rafikiv1.TaskStatusChange{{Ref: ref, Status: value}}}))
+		case "task content":
+			_, err = client.SetTaskContent(ctx, connect.NewRequest(&rafikiv1.SetTaskContentRequest{Ledger: ledger, Ref: ref, Content: value}))
 		case "task name":
 			_, err = client.SetTaskName(ctx, connect.NewRequest(&rafikiv1.SetTaskNameRequest{Ledger: ledger, Ref: ref, Name: value}))
 		case "task blockers":
@@ -247,4 +260,10 @@ func (c *Cockpit) mutateTreeTask(line treeLine, action, value string) tea.Cmd {
 		}
 		return treeMutationResult{err: err, taskScope: ledger, notice: "Task ledger updated"}
 	})
+}
+
+func (c *Cockpit) promptTreeRootTask(scope string) tea.Cmd {
+	cmd := c.promptTree("task add", "Root task content: ", "")
+	c.treePrompt.target = treeLine{treeSelection: treeSelection{path: scope}}
+	return cmd
 }

@@ -4551,6 +4551,21 @@ pub struct ListTagsResponse {
     #[prost(message, repeated, tag = "1")]
     pub rows: ::prost::alloc::vec::Vec<TagRow>,
 }
+/// Replace the content of an existing task in the caller's ledger.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetTaskContentRequest {
+    #[prost(string, tag = "1")]
+    pub ledger: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub r#ref: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub content: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetTaskContentResponse {
+    #[prost(message, optional, tag = "1")]
+    pub task: ::core::option::Option<TaskRow>,
+}
 /// EventTier is the guarantee a subscriber asks for, not a storage detail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

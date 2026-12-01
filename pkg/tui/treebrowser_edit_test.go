@@ -21,6 +21,12 @@ import (
 
 func (s *treeTestControl) PutMemory(_ context.Context, req *connect.Request[rafikiv1.PutMemoryRequest]) (*connect.Response[rafikiv1.PutMemoryResponse], error) {
 	s.put = append(s.put, req.Msg)
+	if s.cas && s.fresh != nil {
+		if req.Msg.GetExpectVersion() != s.fresh.GetVersion() || (req.Msg.ExpectMemoryId != nil && req.Msg.GetExpectMemoryId() != s.fresh.GetId()) {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("memory changed"))
+		}
+		s.fresh.Body, s.fresh.MetaJson, s.fresh.ValidUntil = req.Msg.GetBody(), req.Msg.GetMetaJson(), req.Msg.GetValidUntil()
+	}
 	if s.putErr != nil {
 		return nil, s.putErr
 	}
@@ -180,6 +186,7 @@ func TestTreeBrowserNewSendsExplicitZeroVersion(t *testing.T) {
 	ck.Require().Eq(1, len(s.put), "one PutMemory")
 	ck.Require().NotNil(s.put[0].ExpectVersion, "create-only guard is present")
 	ck.Eq(int64(0), *s.put[0].ExpectVersion, "new memory requires absence")
+	ck.Nil(s.put[0].ExpectMemoryId, "new memory has no prior incarnation")
 	ck.Eq("work", s.put[0].GetPath(), "selected path")
 	ck.Eq("new-name", s.put[0].GetName(), "name from modal paste")
 	ck.Eq("", c.ta.Value(), "modal paste never reaches agent input")

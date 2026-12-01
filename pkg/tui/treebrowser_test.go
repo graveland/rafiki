@@ -22,30 +22,35 @@ import (
 
 type treeTestControl struct {
 	rafikiv1connect.UnimplementedControlHandler
-	paths       []*rafikiv1.MemoryPath
-	pathsErr    error
-	pathErrors  map[string]error
-	pathsOnly   func(*rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse
-	pathCalls   []*rafikiv1.MemoryPathsRequest
-	pathPage    func(*rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse
-	rows        []*rafikiv1.MemoryRow
-	actual      int64
-	expected    []*int32
-	deletions   int64
-	bulk        [][]string
-	bulkMissing bool
-	moves       []*rafikiv1.MoveMemoryRequest
-	moveSource  string
-	moved       int
-	page        func(*rafikiv1.MemoryTreeRequest) (*rafikiv1.MemoryTreeResponse, error)
-	verifies    []*rafikiv1.VerifyMemoryRequest
-	outlines    []*rafikiv1.MemoryTreeRequest
-	put         []*rafikiv1.PutMemoryRequest
-	fresh       *rafikiv1.MemoryRow
-	conflict    bool
-	putErr      error
-	getErr      error
-	gets        int
+	paths         []*rafikiv1.MemoryPath
+	pathsErr      error
+	pathErrors    map[string]error
+	pathsOnly     func(*rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse
+	pathCalls     []*rafikiv1.MemoryPathsRequest
+	pathPage      func(*rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse
+	rows          []*rafikiv1.MemoryRow
+	actual        int64
+	expected      []*int32
+	deletions     int64
+	bulk          [][]string
+	bulkMissing   bool
+	moves         []*rafikiv1.MoveMemoryRequest
+	moveSource    string
+	moved         int
+	page          func(*rafikiv1.MemoryTreeRequest) (*rafikiv1.MemoryTreeResponse, error)
+	verifies      []*rafikiv1.VerifyMemoryRequest
+	outlines      []*rafikiv1.MemoryTreeRequest
+	put           []*rafikiv1.PutMemoryRequest
+	fresh         *rafikiv1.MemoryRow
+	conflict      bool
+	putErr        error
+	getErr        error
+	gets          int
+	cas           bool
+	writerHistory []*rafikiv1.GetHistoryRequest
+	writerDenied  bool
+	addTasks      []*rafikiv1.AddTasksRequest
+	editTasks     []*rafikiv1.SetTaskContentRequest
 }
 
 func (s *treeTestControl) MemoryPaths(_ context.Context, req *connect.Request[rafikiv1.MemoryPathsRequest]) (*connect.Response[rafikiv1.MemoryPathsResponse], error) {
@@ -91,7 +96,7 @@ func (s *treeTestControl) MemoryTree(_ context.Context, req *connect.Request[raf
 		}
 		return connect.NewResponse(page), nil
 	}
-	return connect.NewResponse(&rafikiv1.MemoryTreeResponse{Memories: s.rows}), nil
+	return connect.NewResponse(&rafikiv1.MemoryTreeResponse{Memories: s.rows, FiltersApplied: req.Msg.GetExpiredOnly() || req.Msg.GetUnverifiedSince() != nil || req.Msg.GetUnreadSince() != nil || req.Msg.GetMetaJson() != ""}), nil
 }
 
 func (s *treeTestControl) DeleteMemoryTree(_ context.Context, req *connect.Request[rafikiv1.DeleteMemoryTreeRequest]) (*connect.Response[rafikiv1.DeleteMemoryTreeResponse], error) {
@@ -510,12 +515,12 @@ func TestTreeBrowserFilterModes(t *testing.T) {
 				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("filter missing"))
 			}
 			if q.GetPageToken() == "" {
-				return &rafikiv1.MemoryTreeResponse{Memories: []*rafikiv1.MemoryRow{{Id: mode, Path: "work", Name: mode}}, NextPageToken: "next:" + mode}, nil
+				return &rafikiv1.MemoryTreeResponse{FiltersApplied: true, Memories: []*rafikiv1.MemoryRow{{Id: mode, Path: "work", Name: mode}}, NextPageToken: "next:" + mode}, nil
 			}
 			if q.GetPageToken() != "next:"+mode {
 				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("wrong continuation"))
 			}
-			return &rafikiv1.MemoryTreeResponse{Memories: []*rafikiv1.MemoryRow{{Id: mode + "-deep", Path: "work.folded.deep", Name: mode + "-deep", VerifiedAt: timestamppb.Now(), ReadAt: timestamppb.Now()}}}, nil
+			return &rafikiv1.MemoryTreeResponse{FiltersApplied: true, Memories: []*rafikiv1.MemoryRow{{Id: mode + "-deep", Path: "work.folded.deep", Name: mode + "-deep", VerifiedAt: timestamppb.Now(), ReadAt: timestamppb.Now()}}}, nil
 		},
 	}
 	c := openTreeTestCockpit(t, s)
@@ -577,9 +582,9 @@ func TestTreeBrowserFilterTransitionsDropSupersededPages(t *testing.T) {
 				return nil, connect.NewError(connect.CodeUnavailable, errors.New("old page failed"))
 			}
 			if q.GetExpiredOnly() {
-				return &rafikiv1.MemoryTreeResponse{Memories: []*rafikiv1.MemoryRow{{Id: "old", Path: q.GetPath()}}, NextPageToken: "old-" + q.GetPath()}, nil
+				return &rafikiv1.MemoryTreeResponse{FiltersApplied: true, Memories: []*rafikiv1.MemoryRow{{Id: "old", Path: q.GetPath()}}, NextPageToken: "old-" + q.GetPath()}, nil
 			}
-			return &rafikiv1.MemoryTreeResponse{Memories: []*rafikiv1.MemoryRow{{Id: q.GetPath() + "-result", Path: q.GetPath() + ".folded", Name: "match"}}}, nil
+			return &rafikiv1.MemoryTreeResponse{FiltersApplied: true, Memories: []*rafikiv1.MemoryRow{{Id: q.GetPath() + "-result", Path: q.GetPath() + ".folded", Name: "match"}}}, nil
 		},
 	}
 	c := openTreeTestCockpit(t, s)
@@ -674,7 +679,7 @@ func TestTreeBrowserFailedFilterWalkIsNotACompleteListing(t *testing.T) {
 		paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 2}},
 		page: func(q *rafikiv1.MemoryTreeRequest) (*rafikiv1.MemoryTreeResponse, error) {
 			if q.GetPageToken() == "" {
-				return &rafikiv1.MemoryTreeResponse{Memories: []*rafikiv1.MemoryRow{{Id: "partial", Path: "work"}}, NextPageToken: "continue"}, nil
+				return &rafikiv1.MemoryTreeResponse{FiltersApplied: true, Memories: []*rafikiv1.MemoryRow{{Id: "partial", Path: "work"}}, NextPageToken: "continue"}, nil
 			}
 			return nil, connect.NewError(connect.CodeUnavailable, errors.New("page unavailable"))
 		},
