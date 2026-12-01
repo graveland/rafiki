@@ -108,6 +108,7 @@ func fakeClaudeBin(t *testing.T) string {
 // value may contain newlines, which a raw line-per-element dump cannot
 // represent) and its effective environment (after it).
 type claudeDump struct {
+	path string
 	argv []string
 	env  []string
 }
@@ -171,7 +172,7 @@ func parseClaudeDump(_ *testing.T, path string) (claudeDump, bool) {
 			}
 			argv = append(argv, string(decoded))
 		}
-		return claudeDump{argv: argv, env: lines[i+1:]}, true
+		return claudeDump{path: path, argv: argv, env: lines[i+1:]}, true
 	}
 	return claudeDump{}, false
 }

@@ -314,12 +314,6 @@ func (f *fixture) runTurn() {
 	fresh := history[f.carried:]
 	f.carried = len(history)
 	f.mu.Unlock()
-	defer func() {
-		f.mu.Lock()
-		f.inTurn = false
-		f.mu.Unlock()
-		f.maybeStartTurn()
-	}()
 
 	body := map[string]any{
 		"model":      f.model,
@@ -347,19 +341,22 @@ func (f *fixture) runTurn() {
 		f.writeAssistant(id, text)
 	})
 
-	if status != "ok" {
-		record(map[string]any{"event": "turn_end", "n": n, "message_id": id, "status": status})
-		// A failed request still ends the turn for the binary's purposes; the
-		// daemon sees the proxy's own error and publishes it.
-		return
+	// The result tells the daemon this turn settled. Keep stdin's mid-turn
+	// classification under the same lock, so a send causally after that
+	// result cannot see the previous turn as still in flight.
+	f.mu.Lock()
+	if status == "ok" {
+		f.write(map[string]any{
+			"type": "result", "subtype": "success", "is_error": false,
+			"duration_ms": 1, "num_turns": 1, "result": text,
+			"session_id": f.sessionID, "total_cost_usd": 0,
+			"usage": map[string]any{"input_tokens": 1, "output_tokens": 1},
+		})
 	}
-	f.write(map[string]any{
-		"type": "result", "subtype": "success", "is_error": false,
-		"duration_ms": 1, "num_turns": 1, "result": text,
-		"session_id": f.sessionID, "total_cost_usd": 0,
-		"usage": map[string]any{"input_tokens": 1, "output_tokens": 1},
-	})
 	record(map[string]any{"event": "turn_end", "n": n, "message_id": id, "status": status})
+	f.inTurn = false
+	f.mu.Unlock()
+	f.maybeStartTurn()
 }
 
 // messages renders the request's message list: every message this process has

@@ -27,6 +27,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -46,7 +47,6 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
-	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
@@ -447,16 +447,54 @@ func insertScratchClaudeRow(t *testing.T, dsn, daemonID, childID, status string)
 
 // claudeStdin reads the stdin half of a fake-claude dump: everything after the
 // ---STDIN--- marker, i.e. exactly what the daemon wrote to the child.
-func claudeStdin(t *testing.T, path string) string {
-	t.Helper()
+func claudeStdin(path string) (string, error) {
 	raw, err := os.ReadFile(path)
-	assert.NewAborting(t).NoError(err, "read dump %s", path)
-	const marker = "---STDIN---\n"
-	i := strings.Index(string(raw), marker)
-	if i < 0 {
-		return ""
+	if err != nil {
+		return "", err
 	}
-	return string(raw[i+len(marker):])
+	_, stdin, _ := strings.Cut(string(raw), "\n---STDIN---\n")
+	return stdin, nil
+}
+
+// waitClaudeStdin waits for a whole recorded input line, not for particular
+// nudge text. The caller still checks the payload and envelope verbatim.
+func waitClaudeStdin(ctx context.Context, path string) (string, error) {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		stdin, err := claudeStdin(path)
+		if err != nil {
+			return "", err
+		}
+		if strings.Contains(stdin, "\n") {
+			return stdin, nil
+		}
+		select {
+		case <-ctx.Done():
+			return stdin, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestClaudeRestartStdinBarrierRequiresCompleteInput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "claude.dump")
+	const metadata = "---ENV---\nRAFIKI_CHILD_ID=claude\n---STDIN---\n"
+	ck := assert.NewAborting(t)
+	for _, tail := range []string{"", `{"type":"user"`} {
+		ck.NoError(os.WriteFile(path, []byte(metadata+tail), 0o600), "record a dump without a complete input line")
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		_, err := waitClaudeStdin(ctx, path)
+		cancel()
+		ck.Eq(true, errors.Is(err, context.DeadlineExceeded), "a missing or partial nudge must time out: %v", err)
+	}
+	const line = `{"type":"user","message":{"content":"fixture nudge"}}` + "\n"
+	ck.NoError(os.WriteFile(path, []byte(metadata+line), 0o600), "record the complete input line")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	stdin, err := waitClaudeStdin(ctx, path)
+	ck.NoError(err, "read complete stdin")
+	ck.Eq(line, stdin, "return the recorded line to the payload assertions")
 }
 
 // TestDBChildState_AutoResumesClaudeChildren pins the claude half of restart
@@ -509,21 +547,15 @@ func TestDBChildState_AutoResumesClaudeChildren(t *testing.T) {
 	didle := waitClaudeDump(t, d2, dumps, idleID)
 	ck.Contains(didle.argv, "--resume", "the idle child is relaunched with its session too")
 
-	// The continuation prompt reaches ONLY the child that was mid-turn. Both
-	// dumps come from the successor's launches; find each dump's own file to
-	// read its stdin half.
-	stdinOf := func(childID string) string {
-		matches, _ := filepath.Glob(filepath.Join(dumps, "claude-*.dump"))
-		for _, p := range matches {
-			d, ok := parseClaudeDump(t, p)
-			if ok && d.envValue(paths.ChildID) == childID {
-				return claudeStdin(t, p)
-			}
-		}
-		t.Fatalf("no dump file for %s", childID)
-		return ""
+	// Launch metadata and daemon status can be visible before the successor
+	// writes the nudge and the fixture records it in the same dump.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	nudged, err := waitClaudeStdin(ctx, dworking.path)
+	if err != nil {
+		t.Fatalf("working child %s did not record complete stdin: %v; got %q\nsuccessor stderr:\n%s",
+			workingID, err, nudged, d2.stderr.tail(14000))
 	}
-	nudged := stdinOf(workingID)
 	ck.StrContains(nudged, "daemon restarted while your previous turn was in flight",
 		"the working child's stdin carries the continuation prompt; got:\n%s", nudged)
 	// And it is FRAMED: the child can tell the daemon wrote it rather than its
@@ -534,6 +566,8 @@ func TestDBChildState_AutoResumesClaudeChildren(t *testing.T) {
 		"the continuation prompt is not wrapped in rafiki's envelope; got:\n%s", nudged)
 	ck.StrContains(nudged, `/rafiki-event`,
 		"the continuation prompt's envelope is not closed; got:\n%s", nudged)
-	ck.Empty(strings.TrimSpace(stdinOf(idleID)),
+	idleStdin, err := claudeStdin(didle.path)
+	ck.NoError(err, "read idle child stdin")
+	ck.Empty(strings.TrimSpace(idleStdin),
 		"the idle child's relaunch must send no prompt")
 }

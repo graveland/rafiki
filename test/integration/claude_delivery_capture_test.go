@@ -417,7 +417,7 @@ func TestClaudeDeliveryCaptureTwoIdenticalSendsLinkInOrder(t *testing.T) {
 
 	// BARRIER: the child must be idle again before the second send, or the
 	// fixture wraps it as a mid-turn message and the second turn is not a turn.
-	stream.waitEvent(t, agentStatusEvent(childID, "idle"), 60*time.Second)
+	waitClaudeCaptureIdle(t, stream, 0, childID)
 
 	secondRow := sendPromptRow(t, client, childID, prompt)
 	stream.waitEvent(t, deliveredEvent(childID, secondRow), 60*time.Second)
@@ -440,6 +440,33 @@ func TestClaudeDeliveryCaptureTwoIdenticalSendsLinkInOrder(t *testing.T) {
 	}
 	stream.mu.Unlock()
 	c.EqDeep([]string{firstRow, secondRow}, ids, "captured user messages name the two sends in send order")
+}
+
+// waitClaudeCaptureIdle waits for a complete turn, not just any idle event:
+// spawn's idle can arrive live after the stream watermark was sampled.
+func waitClaudeCaptureIdle(t *testing.T, stream *eventStream, from int, childID string) int {
+	t.Helper()
+	_, started := stream.waitEventAfter(t, from, agentStatusEvent(childID, "streaming"), 60*time.Second)
+	_, settled := stream.waitEventAfter(t, started, agentStatusEvent(childID, "idle"), 60*time.Second)
+	return settled
+}
+
+func TestClaudeCaptureIdleBarrierRejectsStaleIdle(t *testing.T) {
+	const childID = "claude"
+	status := func(state string) *rafikiv1.Event {
+		return &rafikiv1.Event{ChildId: childID, Payload: &rafikiv1.Event_AgentStatus{
+			AgentStatus: &rafikiv1.AgentStatus{State: state},
+		}}
+	}
+	// All are live, including the initial idle; prebuffer both turns so this
+	// test needs no assumptions about scheduling or event arrival time.
+	stream := &eventStream{events: []*rafikiv1.Event{
+		status("idle"), status("streaming"), status("idle"), status("streaming"), status("idle"),
+	}}
+	ck := assert.NewAborting(t)
+	first := waitClaudeCaptureIdle(t, stream, 0, childID)
+	ck.Eq(3, first, "the first turn must not reuse the initial idle")
+	ck.Eq(5, waitClaudeCaptureIdle(t, stream, first, childID), "the second turn must not reuse the first turn's idle")
 }
 
 // TestClaudeDeliveryCaptureLinksWhenTheEchoFollowsTheRequest is the shape
@@ -465,6 +492,7 @@ func TestClaudeDeliveryCaptureLinksWhenTheEchoFollowsTheRequest(t *testing.T) {
 	childID := spawnClaudeChild(t, d)
 	stream := d.openEvents(t, childEventsSubject(childID), nil, eventWatermark(t, client, childID))
 
+	var nextEvent int
 	for i, prompt := range []string{"bee is down again", "can we bump the replica elsewhere"} {
 		gate := up.gate(i)
 		row := sendPromptRow(t, client, childID, prompt)
@@ -481,6 +509,6 @@ func TestClaudeDeliveryCaptureLinksWhenTheEchoFollowsTheRequest(t *testing.T) {
 		c.Eq(row, published.GetUserMessage().GetMessageId(),
 			"turn %d: the captured message names the row that delivered it", i)
 		stream.waitEvent(t, deliveredEvent(childID, row), 60*time.Second)
-		stream.waitEvent(t, agentStatusEvent(childID, "idle"), 60*time.Second)
+		nextEvent = waitClaudeCaptureIdle(t, stream, nextEvent, childID)
 	}
 }
