@@ -67,8 +67,9 @@ impl Client {
         self.unary("MemoryTree", req).await
     }
 
-    /// A positive `expect_version` and a matching `expect_memory_id` update an
-    /// existing memory. Explicit `Some(0)` with no ID creates only. An older
+    /// Requires `expect_version`. Explicit `Some(0)` with no ID creates only.
+    /// A positive version alone cannot detect replacement at the same version;
+    /// also pass `expect_memory_id` to bind a write to the fetched row. An older
     /// daemon can refuse this RPC; never retry on the legacy write route.
     pub async fn put_memory_guarded(
         &self,

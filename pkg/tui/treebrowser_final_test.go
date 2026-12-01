@@ -284,3 +284,17 @@ func TestTreeBrowserGuardedWritesRefuseLegacyDaemon(t *testing.T) {
 		})
 	}
 }
+
+func TestTreeBrowserEditRefusesMissingBaseID(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, s, base := treeEditFixture(t, false)
+	withoutID := proto.CloneOf(base)
+	withoutID.Id = ""
+	cmd := c.saveTreeEdit(treeEdit{base: withoutID, body: "draft"})
+	if cmd != nil {
+		c.Update(cmd())
+	}
+	ck.Len(s.put, 0, "a browser edit without a base ID must not send any write")
+	ck.NotNil(c.treeDraft.edit)
+	ck.Eq("draft", c.treeDraft.edit.body)
+}

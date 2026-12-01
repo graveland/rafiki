@@ -597,8 +597,9 @@ For `Client::put_memory_guarded` (`PutMemoryGuarded`), set
 `expect_memory_id: Some(row.id)` and `expect_version: Some(row.version)` in the
 `PutMemoryRequest`. A missing or replaced row returns `failed_precondition`
 even if the version matches. For create-only writes on the same method, pass
-`expect_version: Some(0)` and no ID. Older daemons return `unimplemented`
-without writing. Never fall back to `PutMemory`, whose
+`expect_version: Some(0)` and no ID. A positive version with no ID is also
+accepted, but it cannot detect a replacement at the same version. Older
+daemons return `unimplemented` without writing. Never fall back to `PutMemory`, whose
 optional guard fields may be ignored by older daemons.
 `GetMemory`, operator `RecallContext`, tree listings and searches do not
 refresh `read_at`. Child credentials can refresh it with `RecallContext`.

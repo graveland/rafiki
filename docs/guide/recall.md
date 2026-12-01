@@ -66,8 +66,9 @@ is not moved. When saving a fetched memory, pass `rafiki memory put
 --expect-memory-id UUID --expect-version N` so a deleted and recreated row
 is not overwritten, even if the version matches. Use `memory_get`'s `id` and
 `version` for the analogous `memory_put` tool arguments. The CLI and
-[cockpit browser](cockpit.md#browsing-memories) send ID-and-version writes
-and create-only writes to `PutMemoryGuarded`. An older daemon
+[cockpit browser](cockpit.md#browsing-memories) send conditional writes to
+`PutMemoryGuarded`. A positive version on its own cannot detect a replacement
+at the same version. An older daemon
 refuses the unknown route before writing; neither client falls back to legacy
 `PutMemory`. The browser uses both guards for body and expiry changes. Its metadata filter uses server-side
 JSON containment and refuses filtered pruning unless every page acknowledges

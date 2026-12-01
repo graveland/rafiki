@@ -1309,8 +1309,9 @@ rafiki memory status
   omitting it clears any existing expiry. `--expect-version 0` is create-only.
   To update a fetched row, pass `--expect-memory-id UUID` and its positive
   `--expect-version N`. Both forms use `PutMemoryGuarded`, which
-  fails without writing on older daemons. A version-only put uses the legacy route;
-  omitting both guards is unconditional.
+  fails without writing on older daemons. A positive version alone also uses
+  `PutMemoryGuarded`, but cannot detect a replacement at the same version.
+  Omitting both guards uses unconditional `PutMemory`.
 - **`memory edit`** replaces one exact, unique match; **`memory append`** adds
   text to the body; **`memory verify`** refreshes the verification timestamp
   without rewriting the body.

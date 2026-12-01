@@ -195,14 +195,18 @@ func (c *Cockpit) applyTreeEditor(msg treeEditorResult) tea.Cmd {
 func (c *Cockpit) saveTreeEdit(edit treeEdit) tea.Cmd {
 	d := &c.treeDraft
 	d.edit, d.fresh, d.failure = &edit, nil, ""
+	base := edit.base
+	version := base.GetVersion()
+	if !edit.create && (base.GetId() == "" || version <= 0) {
+		c.failTreeEdit("cannot save an existing memory without its row ID and version; draft retained")
+		return nil
+	}
 	d.attempt++
 	d.busy = true
 	attempt := d.attempt
 	if c.tree != nil {
 		c.tree.clearDetail()
 	}
-	base := edit.base
-	version := base.GetVersion()
 	var id *string
 	if !edit.create {
 		baseID := base.GetId()

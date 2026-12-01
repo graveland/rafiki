@@ -1793,8 +1793,8 @@ service Control {
   // UninstallExecutor removes an installed executor.
   rpc UninstallExecutor(UninstallExecutorRequest) returns (UninstallExecutorResponse);
   rpc SetTaskContent(SetTaskContentRequest) returns (SetTaskContentResponse);
-  // Requires expect_version. Zero creates only and requires no ID; a positive
-  // version updates only when both it and expect_memory_id match.
+  // Requires expect_version. Zero creates only and requires no ID. A positive
+  // version must match; if supplied, expect_memory_id must match as well.
   rpc PutMemoryGuarded(PutMemoryRequest) returns (PutMemoryResponse);
 }
 

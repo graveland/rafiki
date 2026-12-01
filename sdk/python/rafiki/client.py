@@ -1045,14 +1045,15 @@ class Client:
         verification. An identical put leaves the update timestamp unchanged.
         Pass ``expect_memory_id`` with the read version to refuse a missing or
         recreated row, even if its version matches. Explicit version zero with
-        no ID creates only. Both forms use the guarded RPC and never fall back
-        to an unguarded put if the daemon does not support them."""
+        no ID creates only. A positive version alone cannot detect a replacement
+        at the same version. Supplying either guard uses the guarded RPC without
+        falling back on older daemons; the guarded RPC requires a version."""
         req = _gen.control_pb.PutMemoryRequest(
             path=path, name=name, body=body, meta_json="" if meta is None else json.dumps(meta),
             expect_version=expect_version, expect_memory_id=expect_memory_id, valid_until=valid_until,
         )
         method = "PutMemory"
-        if expect_memory_id is not None or expect_version == 0:
+        if expect_memory_id is not None or expect_version is not None:
             method = "PutMemoryGuarded"
         return self._call(method, req, _gen.control_pb.PutMemoryResponse).memory
 

@@ -309,8 +309,6 @@ func (s *Server) PutMemoryGuarded(ctx context.Context, req *connect.Request[rafi
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("guarded memory put requires a nonnegative expect_version"))
 	case m.GetExpectVersion() == 0 && m.ExpectMemoryId != nil:
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("create-only memory put requires no expect_memory_id"))
-	case m.GetExpectVersion() > 0 && m.GetExpectMemoryId() == "":
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("guarded memory update requires expect_memory_id"))
 	}
 	return s.PutMemory(ctx, req)
 }

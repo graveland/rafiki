@@ -62,7 +62,7 @@ func TestMemoryRPCAdmission(t *testing.T) {
 			id      *string
 			version *int64
 		}{
-			{nil, &base.Version}, {new(string), &base.Version}, {&base.Id, nil}, {&base.Id, new(int64)},
+			{new("not-a-uuid"), &base.Version}, {new(string), &base.Version}, {&base.Id, nil}, {&base.Id, new(int64)},
 		} {
 			_, err = update(childToken, invalid.id, invalid.version, "forbidden")
 			a.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
@@ -76,6 +76,11 @@ func TestMemoryRPCAdmission(t *testing.T) {
 		a.Eq(base.GetId(), saved.Msg.GetMemory().GetId())
 		a.Eq("mine guarded", saved.Msg.GetMemory().GetBody())
 		a.Eq(child, saved.Msg.GetMemory().GetUpdatedByChildId())
+		version := saved.Msg.GetMemory().GetVersion()
+		_, err = update(childToken, nil, new(version+1), "forbidden")
+		a.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "version-only CAS rejects a stale version")
+		_, err = update(childToken, nil, &version, "mine guarded")
+		a.NoError(err, "version-only CAS remains available through the guarded route")
 	})
 	t.Run("PutMemoryGuardedCreate", func(t *testing.T) {
 		a := assert.NewAborting(t)

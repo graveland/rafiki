@@ -477,8 +477,8 @@ type ControlClient interface {
 	// UninstallExecutor removes an installed executor.
 	UninstallExecutor(context.Context, *connect.Request[v1.UninstallExecutorRequest]) (*connect.Response[v1.UninstallExecutorResponse], error)
 	SetTaskContent(context.Context, *connect.Request[v1.SetTaskContentRequest]) (*connect.Response[v1.SetTaskContentResponse], error)
-	// Requires expect_version. Zero creates only and requires no ID; a positive
-	// version updates only when both it and expect_memory_id match.
+	// Requires expect_version. Zero creates only and requires no ID. A positive
+	// version must match; if supplied, expect_memory_id must match as well.
 	PutMemoryGuarded(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
 }
 
@@ -2141,8 +2141,8 @@ type ControlHandler interface {
 	// UninstallExecutor removes an installed executor.
 	UninstallExecutor(context.Context, *connect.Request[v1.UninstallExecutorRequest]) (*connect.Response[v1.UninstallExecutorResponse], error)
 	SetTaskContent(context.Context, *connect.Request[v1.SetTaskContentRequest]) (*connect.Response[v1.SetTaskContentResponse], error)
-	// Requires expect_version. Zero creates only and requires no ID; a positive
-	// version updates only when both it and expect_memory_id match.
+	// Requires expect_version. Zero creates only and requires no ID. A positive
+	// version must match; if supplied, expect_memory_id must match as well.
 	PutMemoryGuarded(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
 }
 
