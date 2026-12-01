@@ -117,7 +117,7 @@ func TestMemoryToolDescriptions(t *testing.T) {
 		"memory_edit":        "Replace old_string with new_string inside one memory's body, atomically on the server. Fails if old_string is missing or appears more than once; include more context to make it unique. Prefer this over memory_put for changing part of an existing memory.",
 		"memory_append":      "Append text to a memory, creating it if absent. Use for logs and running lists; it never conflicts with other writers.",
 		"memory_verify":      "Record that a memory is still true without changing it. Re-verify entries before relying on old ones.",
-		"memory_paths":       "List the paths under a prefix with how many memories each holds, without bodies. Look here before choosing a path for a new memory, so facts land where others already keep them.",
+		"memory_paths":       "List the paths under a prefix with how many memories each holds, without bodies. Includes task ledgers; set a prefix or depth to shorten a root listing. Look here before choosing a path for a new memory, so facts land where others already keep them.",
 		"memory_tree":        "List the memories under a path: first line, size and version of each, never full bodies. Use memory_read for a body.",
 		"memory_delete_tree": "Tombstone every live memory at or below a path. Call memory_paths with prefix set to the target path and omit depth. It returns counts per stored path, so sum all counts at and below the target and pass the total as expect_count. A mismatch deletes nothing and returns the actual live count.",
 	}
