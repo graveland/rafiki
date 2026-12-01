@@ -775,6 +775,17 @@ func TestMCPFaceDescriptionsCarryTheBlueprintText(t *testing.T) {
 	// this paragraph is the face's only preset wording.
 	c.StrContains(spawnDesc, "preset", "agent_spawn: the preset paragraph is gone; the excision must cut only %q..%q", mcpSpawnNotifyStart, mcpSpawnKeepDoing)
 
+	// The override must EXIST, not merely be correct if present: the pairs loop
+	// below skips a name with no entry, so DELETING agent_note's override fails
+	// nothing while the tool ships with the bare fundi description on a surface
+	// whose callers are told the agents are daemon-managed processes. Fails if
+	// the map entry goes, or if it stops being composed from the blueprint plus
+	// the surface prefix.
+	noteDesc, overrideExists := mcpToolDescriptions["agent_note"]
+	c.Require().True(overrideExists, "agent_note: no override; the MCP surface ships the fundi description without the surface prefix")
+	c.StrContains(noteDesc, (tools.AgentNoteBlueprint{}).Description(), "agent_note: override no longer carries the blueprint's description; re-derive it instead of retyping")
+	c.StrContains(noteDesc, mcpSurfacePrefix, "agent_note: the surface prefix is gone")
+
 	pairs := map[string]tools.Tool{
 		"agent_send":          &tools.AgentSendBlueprint{},
 		"agent_kill":          &tools.AgentKillBlueprint{},

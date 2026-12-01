@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -94,14 +95,38 @@ func newNoteFixture(t *testing.T) *noteFixture {
 	return &noteFixture{ctrl: ctrl, store: store, acc: acc}
 }
 
+// noteFixtureOwner is the owner every child the note fixture inserts belongs to
+// unless a test names another one. A note is a READ (a sender may only note an
+// agent it can read), so a pair with no owner and no parent link is not a pair
+// that may note at all; the default keeps the delivery tests about delivery.
+const noteFixtureOwner = "u_note_owner"
+
 func (f *noteFixture) insertChild(t *testing.T, childID, name string, status protocol.Status) {
 	t.Helper()
+	f.insertChildIn(t, childID, name, status, noteFixtureOwner, "")
+}
+
+// insertChildIn inserts a child with an explicit owner and parent. The read
+// boundary is owner OR subtree, so a test must be able to build a stranger (an
+// owner the caller does not share, no parent link) and a descendant (a parent
+// link, no owner of its own).
+func (f *noteFixture) insertChildIn(t *testing.T, childID, name string, status protocol.Status, owner, parent string) {
+	t.Helper()
+	var labels map[string]string
+	if parent != "" {
+		labels = map[string]string{
+			childstore.LabelParent: parent,
+			childstore.LabelRoot:   parent,
+		}
+	}
 	now := time.Now()
 	f.ctrl.st.Insert(&childstore.Session{
 		ChildID:      childID,
 		Kind:         protocol.KindFundi,
 		Name:         name,
 		Status:       status,
+		OwnerUserID:  owner,
+		Labels:       labels,
 		StartedAt:    now,
 		LastActivity: now,
 	})
@@ -135,23 +160,110 @@ func TestNoteStoresOneNamedFragment(t *testing.T) {
 	ck.Eq("from c_anon: heads up", rows[1].Text, "fragment for an unnamed sender")
 }
 
-// TestNoteRefusesUnknownAndExitedTargets pins the two target refusals: an
-// unknown id is the Controller's own not-found, and an exited agent is refused
-// rather than resumed, with nothing persisted either way.
-func TestNoteRefusesUnknownAndExitedTargets(t *testing.T) {
+// requireNoteNotReadable asserts the ONE refusal a target outside the sender's
+// read boundary gets: PermissionDenied, and the notReadableText sentence naming
+// that target. Foreign, unknown and ownerless targets must be indistinguishable
+// from each other, so every one of them is checked against the same text.
+func requireNoteNotReadable(t *testing.T, err error, target string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	ck.Require().Error(err, "want a not-readable refusal, got nil")
+	var ce *connectapi.ControllerError
+	ck.Require().True(errors.As(err, &ce), "error %v is not a *connectapi.ControllerError", err)
+	ck.Eq(protocol.ErrPermissionDenied, ce.Code, "error code")
+	ck.Eq(fmt.Sprintf(notReadableText, target), ce.Message, "the one identical not-readable sentence")
+}
+
+// TestNoteRefusesAnUnreadableAndAnExitedTarget pins the two Controller-level
+// target refusals: a target outside the sender's read boundary (here an unknown
+// id) is the read refusal, NOT a not-found, so no caller can probe which ids
+// exist, and an EXITED agent the sender may read is refused rather than
+// resumed, with nothing persisted either way.
+func TestNoteRefusesAnUnreadableAndAnExitedTarget(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f := newNoteFixture(t)
 	f.insertChild(t, "c_coord", "coordinator", protocol.StatusIdle)
 	f.insertChild(t, "c_gone", "", protocol.StatusExited)
 
 	err := f.ctrl.Note(t.Context(), "c_coord", "c_nobody", "hi")
-	requireControllerError(t, err, protocol.ErrChildNotFound, "child not found")
+	requireNoteNotReadable(t, err, "c_nobody")
 
 	err = f.ctrl.Note(t.Context(), "c_coord", "c_gone", "hi")
 	requireControllerError(t, err, protocol.ErrChildExited, "does not resume it")
 
 	ck.Empty(f.acc.accepted(), "a refused note reached the durable accept")
 	ck.Eq(0, f.acc.calls, "accepter calls for refused notes")
+}
+
+// TestNoteRefusesAForeignOwner is the read boundary on the TOOL path: the
+// agent_note tool reaches Controller.Note directly, without the Connect
+// handler's AuthorizeRead, so this method must refuse a stranger itself.
+// Fails if the canReadChild branch is dropped: the note is accepted and a row
+// lands in another owner's inbox.
+func TestNoteRefusesAForeignOwner(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newNoteFixture(t)
+	f.insertChildIn(t, "c_mine", "worker", protocol.StatusIdle, "u_owner_a", "")
+	f.insertChildIn(t, "c_theirs", "", protocol.StatusIdle, "u_owner_b", "")
+
+	err := f.ctrl.Note(t.Context(), "c_mine", "c_theirs", "hello")
+	requireNoteNotReadable(t, err, "c_theirs")
+	ck.Empty(f.acc.accepted(), "a note to another owner's agent was stored")
+	ck.Eq(0, f.acc.calls, "accepter calls for a foreign-owner target")
+}
+
+// TestNoteCannotTellAnUnknownTargetFromAForeignOne is the no-oracle rule: an
+// unknown id, a foreign owner's agent and an ownerless lineage all answer with
+// the SAME code and the SAME sentence, so a child cannot map the daemon's ids
+// by watching which refusal it gets.
+// Fails if the read check moves AFTER the target load (an unknown id would then
+// answer not-found) or if either refusal gets its own wording.
+func TestNoteCannotTellAnUnknownTargetFromAForeignOne(t *testing.T) {
+	f := newNoteFixture(t)
+	f.insertChildIn(t, "c_mine", "worker", protocol.StatusIdle, "u_owner_a", "")
+	f.insertChildIn(t, "c_theirs", "", protocol.StatusIdle, "u_owner_b", "")
+	f.insertChildIn(t, "c_orphan", "", protocol.StatusIdle, "", "")
+
+	for _, target := range []string{"c_theirs", "c_nobody", "c_orphan"} {
+		err := f.ctrl.Note(t.Context(), "c_mine", target, "hello")
+		requireNoteNotReadable(t, err, target)
+	}
+	assert.NewCollecting(t).Empty(f.acc.accepted(), "a refused note reached the durable accept")
+}
+
+// TestNoteAcceptsSameOwnerAndDescendant pins both arms of the read boundary: a
+// sibling of the same owner, and a descendant even when the caller has NO owner
+// of its own (the subtree arm stands alone, rather than passing on the owner
+// arm). Fails if canReadChild is replaced by an owner-only check, or by a
+// subtree-only one.
+func TestNoteAcceptsSameOwnerAndDescendant(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newNoteFixture(t)
+	f.insertChildIn(t, "c_mine", "worker", protocol.StatusIdle, "u_owner_a", "")
+	f.insertChildIn(t, "c_sibling", "", protocol.StatusIdle, "u_owner_a", "")
+	// An ownerless caller and its descendant: only IsDescendant can admit this
+	// pair, since neither owner resolves.
+	f.insertChildIn(t, "c_root", "root", protocol.StatusIdle, "", "")
+	f.insertChildIn(t, "c_kid", "", protocol.StatusIdle, "", "c_root")
+
+	ck.NoError(f.ctrl.Note(t.Context(), "c_mine", "c_sibling", "shared ledger"), "same-owner sibling")
+	ck.NoError(f.ctrl.Note(t.Context(), "c_root", "c_kid", "go ahead"), "descendant of an ownerless caller")
+	ck.Len(f.acc.accepted(), 2, "accepted rows")
+}
+
+// TestNoteRefusesSelfBeforeAnyLookup pins the ordering the self refusal needs: a
+// self address whose id does not even exist still answers "another agent"
+// rather than the read refusal, so the check precedes the lookup and cannot be
+// reordered into existence probing.
+func TestNoteRefusesSelfBeforeAnyLookup(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newNoteFixture(t)
+
+	err := f.ctrl.Note(t.Context(), "c_ghost", "c_ghost", "hi")
+	ck.EqualError(err, "agent_note: a note must name another agent")
+	var ce *connectapi.ControllerError
+	ck.False(errors.As(err, &ce), "a self refusal is not a ControllerError")
+	ck.Empty(f.acc.accepted(), "a self note reached the durable accept")
 }
 
 // TestNoteRefusesASecondUndeliveredNote is the flood guard: one pending note

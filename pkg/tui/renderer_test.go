@@ -270,6 +270,7 @@ func TestToolArgKeysNameRealSchemaProperties(t *testing.T) {
 		"agent_send": {"agent"},
 		"agent_view": {"agent"},
 		"agent_kill": {"agent"},
+		"agent_note": {"agent"},
 	}
 	for tool, keys := range want {
 		got, ok := toolArgKeys[tool]

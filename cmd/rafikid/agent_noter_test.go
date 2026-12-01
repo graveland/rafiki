@@ -3,8 +3,11 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
+	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
@@ -42,4 +45,25 @@ func TestAgentNoterSurfacesTheDaemonsRefusal(t *testing.T) {
 
 	err := newAgentNoter(f.ctrl, "c_self").Note(t.Context(), "c_gone", "hi")
 	requireControllerError(t, err, protocol.ErrChildExited, "does not resume it")
+}
+
+// TestAgentNoterRefusesAForeignOwner proves the read boundary reaches the
+// MODEL: a child of owner A calling agent_note on a child of owner B gets the
+// not-readable refusal, not a delivered note. The tool path never passes through
+// the Connect handler, so this is the guard that the Controller checks it too.
+// Fails if Controller.Note drops its canReadChild branch: the row is stored in
+// another owner's inbox and the model is told the note was sent.
+func TestAgentNoterRefusesAForeignOwner(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newNoteFixture(t)
+	f.insertChildIn(t, "c_mine", "worker", protocol.StatusIdle, "u_owner_a", "")
+	f.insertChildIn(t, "c_theirs", "", protocol.StatusIdle, "u_owner_b", "")
+
+	err := newAgentNoter(f.ctrl, "c_mine").Note(t.Context(), "c_theirs", "hello")
+	ck.Require().Error(err, "a note across owners must be refused")
+	ck.StrContains(err.Error(), fmt.Sprintf(notReadableText, "c_theirs"), "the refusal the model sees")
+	var ce *connectapi.ControllerError
+	ck.Require().True(errors.As(err, &ce), "error %v is not a *connectapi.ControllerError", err)
+	ck.Eq(protocol.ErrPermissionDenied, ce.Code, "error code")
+	ck.Empty(f.acc.accepted(), "a note to another owner's agent was stored")
 }

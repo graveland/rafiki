@@ -39,11 +39,12 @@ func noteFragment(senderName, senderID, text string) string {
 // over budget is decided there (an idle recipient is woken, a budget breach
 // holds the row rather than refusing it).
 //
-// The handler (pkg/connectapi's Note) has already refused a non-child caller, a
-// self address, an empty or oversized note, and every target the caller may not
-// read. The refusals repeated here are defence in depth: this is the Controller
-// method other in-process callers reach, and an empty sender, target or text is
-// a zero value that must never be read as a default.
+// The handler (pkg/connectapi's Note) refuses a non-child caller, a self
+// address, an empty or oversized note, and every target the caller may not
+// read. The read boundary and the zero-value refusals are enforced HERE as
+// well, because the agent_note tool reaches this method directly (agentNoter)
+// without passing through that handler: one predicate, two call sites, so the
+// tool path cannot note a stranger's agent.
 //
 // The text is trimmed here rather than assumed trimmed, so the cap is checked
 // against what is actually delivered and whitespace alone is not a note. The
@@ -65,8 +66,22 @@ func (c *Controller) Note(ctx context.Context, senderID, targetID, text string) 
 	if senderID == targetID {
 		return errors.New("agent_note: a note must name another agent")
 	}
+	// The read boundary is checked BEFORE the target is loaded, and it is the
+	// same predicate the Connect handler's AuthorizeRead runs (canReadChild).
+	// Loading first and refusing afterwards would make an unknown id answer
+	// differently from a foreign owner and from an ownerless lineage, which is
+	// an existence oracle a child must not have.
+	if !c.canReadChild(senderID, targetID) {
+		return &connectapi.ControllerError{
+			Code:    protocol.ErrPermissionDenied,
+			Message: fmt.Sprintf(notReadableText, targetID),
+		}
+	}
 	target, ok := c.st.Get(targetID)
 	if !ok {
+		// Only reachable if the target is removed between the read check and this
+		// load: canReadChild resolves a row, so a readable id that is gone is a
+		// race, not an authorization answer.
 		return &connectapi.ControllerError{
 			Code:    protocol.ErrChildNotFound,
 			Message: "child not found: " + targetID,
