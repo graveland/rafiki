@@ -3,6 +3,7 @@
 package connectapi
 
 import (
+	"cmp"
 	"context"
 	"errors"
 
@@ -10,6 +11,7 @@ import (
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/tasks"
 )
 
@@ -37,38 +39,35 @@ func (s *Server) SetTaskLister(l TaskLister) {
 // rows.
 const taskListMaxRows = 2000
 
-// ListTasks answers the task ledger through a conversation, or for the ledger
-// OWNED by one child (owner_child_id; child_id stays the ASSIGNEE filter).
-//
-// conversation_id and owner_child_id are mutually exclusive for every caller:
-// together they name two different ledgers, and silently picking one would
-// answer a question nobody asked.
-//
-// childScoped: a per-child credential must NAME a conversation inside its own
-// subtree (its own ledger or a descendant's — ConversationInScope resolves
-// both from the childstore), because an empty conversation_id means "every
-// conversation", which is the operator's cross-fleet view. Naming
-// owner_child_id instead admits the caller's own id and any descendant —
-// Authorize refuses the caller itself, because a child is not a descendant of
-// its own id, so the self arm is not redundant. The refusal is
-// PermissionDenied, not a scoped empty list: a silently empty ledger reads
-// exactly like "you have no tasks".
-//
-// A Server with no lister attached answers an EMPTY list: that is a wiring
-// state, not a runtime one, and it keeps the zero value usable in tests.
-// A STORE error is returned AS an error -- rafiki requires a database, so a
-// ledger that cannot answer is a real failure and must not be disguised as an
-// empty list. The cockpit chooses to hide the box rather than surface it,
-// which is the caller's decision and not this handler's.
+// ListTasks accepts an owner-bound scope or the legacy conversation and child
+// selectors. The legacy selectors retain their original child and owner guards.
 func (s *Server) ListTasks(
 	ctx context.Context, req *connect.Request[rafikiv1.ListTasksRequest],
 ) (*connect.Response[rafikiv1.ListTasksResponse], error) {
-	out := &rafikiv1.ListTasksResponse{}
-	convID := req.Msg.GetConversationId()
-	ownerID := req.Msg.GetOwnerChildId()
-	if convID != "" && ownerID != "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("set conversation_id or owner_child_id, not both"))
+	m := req.Msg
+	convID, ownerID, scope, under := m.GetConversationId(), m.GetOwnerChildId(), m.GetLedger(), m.GetScopeUnder()
+	selectors := 0
+	for _, selector := range []string{convID, ownerID, scope, under} {
+		if selector != "" {
+			selectors++
+		}
+	}
+	if selectors > 1 {
+		return nil, taskRPCError(errTaskSelectors)
+	}
+	limit := taskListLimit(m.GetLimit())
+	all := m.GetIncludeDropped() || m.GetAll()
+	if scope != "" || under != "" {
+		return withTaskLedger(ctx, s, cmp.Or(scope, under), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.ListTasksResponse, error) {
+			f := tasks.ListFilter{Assignee: m.GetChildId(), Status: tasks.Status(m.GetStatus()), IncludeDropped: all, Limit: limit}
+			if scope != "" {
+				f.Ledger = &l
+			} else {
+				f.ScopeUnder, f.OwnerUserID = under, &l.OwnerUserID
+			}
+			rows, err := binding.Store.List(ctx, f)
+			return &rafikiv1.ListTasksResponse{Tasks: taskRows(rows)}, err
+		})
 	}
 	if sc := s.childScope(ctx); sc != nil {
 		switch {
@@ -99,36 +98,210 @@ func (s *Server) ListTasks(
 		}
 	}
 	lp := s.taskLister.Load()
-	if lp == nil || *lp == nil {
-		return connect.NewResponse(out), nil
-	}
-	limit := int(req.Msg.GetLimit())
-	if limit <= 0 || limit > taskListMaxRows {
-		limit = taskListMaxRows
+	if lp == nil {
+		return connect.NewResponse(&rafikiv1.ListTasksResponse{}), nil
 	}
 	rows, err := (*lp).TaskList(ctx, protocol.TaskListRequest{
 		ConversationID: convID,
 		OwnerChildID:   ownerID,
-		ChildID:        req.Msg.GetChildId(),
-		Status:         req.Msg.GetStatus(),
-		// Both spellings stay on the wire (control.proto's comment on
-		// ListTasksRequest.all); either one set means include dropped rows.
-		All:   req.Msg.GetIncludeDropped() || req.Msg.GetAll(),
-		Limit: limit,
+		ChildID:        m.GetChildId(),
+		Status:         m.GetStatus(),
+		All:            all,
+		Limit:          limit,
 	})
 	if err != nil {
 		return nil, unmappedErr(err, "rpc", "ListTasks")
 	}
-	for _, t := range rows {
-		out.Tasks = append(out.Tasks, &rafikiv1.TaskRow{
-			Handle:         t.Handle,
-			Content:        t.Content,
-			ActiveForm:     t.ActiveForm,
-			Status:         string(t.Status),
-			Assignee:       t.Assignee,
-			DropReason:     t.DropReason,
-			ConversationId: t.ConversationID,
-		})
+	return connect.NewResponse(&rafikiv1.ListTasksResponse{Tasks: taskRows(rows)}), nil
+}
+
+// TaskLedgerBinding contains only server-derived identity and its task backend.
+type TaskLedgerBinding struct {
+	Store       tasks.Store
+	OwnerUserID string
+	Assignee    string
+}
+
+type TaskLedgerSource func(context.Context) TaskLedgerBinding
+
+func (s *Server) SetTaskLedgerSource(source TaskLedgerSource) {
+	if source != nil {
+		s.taskLedgers.Store(&source)
+	}
+}
+
+func (s *Server) taskLedgerBinding(ctx context.Context) (TaskLedgerBinding, error) {
+	if source := s.taskLedgers.Load(); source != nil {
+		if binding := (*source)(ctx); binding.Store != nil {
+			return binding, nil
+		}
+	}
+	return TaskLedgerBinding{}, connect.NewError(connect.CodeUnavailable, errors.New("task ledger unavailable"))
+}
+
+func taskListLimit(n int32) int {
+	if n <= 0 || n > taskListMaxRows {
+		return taskListMaxRows
+	}
+	return int(n)
+}
+
+var errTaskSelectors = errors.New("set only one of conversation_id, owner_child_id, ledger, and scope_under")
+
+func taskRPCError(err error) error {
+	switch {
+	case errors.Is(err, tasks.ErrNotFound):
+		// Do not expose which lookup path produced the miss.
+		return connect.NewError(connect.CodeNotFound, tasks.ErrNotFound)
+	case errors.Is(err, tasks.ErrClaimed), errors.Is(err, tasks.ErrNotClaimable), errors.Is(err, tasks.ErrAssigned):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
+	case errors.Is(err, tasks.ErrNameTaken):
+		return connect.NewError(connect.CodeAlreadyExists, err)
+	case errors.Is(err, tasks.ErrInvalidStatus), errors.Is(err, tasks.ErrDropReason), errors.Is(err, tasks.ErrCycle),
+		errors.Is(err, tasks.ErrCrossLedger), errors.Is(err, tasks.ErrBadName), errors.Is(err, tasks.ErrEmptyAssignee),
+		errors.Is(err, recall.ErrInvalidPath), errors.Is(err, errTaskSelectors):
+		return connect.NewError(connect.CodeInvalidArgument, err)
+	default:
+		return unmappedErr(err, "surface", "task ledger")
+	}
+}
+
+func taskRow(t tasks.Task) *rafikiv1.TaskRow {
+	return &rafikiv1.TaskRow{
+		Handle: t.Handle, Content: t.Content, ActiveForm: t.ActiveForm,
+		Status: string(t.Status), Assignee: t.Assignee, DropReason: t.DropReason,
+		ConversationId: t.ConversationID, Scope: t.Scope, Name: t.Name,
+		BlockedBy: t.BlockedBy, Metadata: t.Metadata,
+	}
+}
+
+func taskRows(rows []tasks.Task) []*rafikiv1.TaskRow {
+	out := make([]*rafikiv1.TaskRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, taskRow(row))
+	}
+	return out
+}
+
+// Only AddTasks creates rows at a scope. Other verbs must be able to address
+// legacy ledgers, including under the child root.
+func withTaskLedger[T any](ctx context.Context, s *Server, scope string, writePath bool, run func(context.Context, TaskLedgerBinding, tasks.Ledger) (*T, error)) (*connect.Response[T], error) {
+	validate := recall.ValidPath
+	if writePath {
+		validate = recall.ValidWritePath
+	}
+	if err := validate(scope); err != nil {
+		return nil, taskRPCError(err)
+	}
+	binding, err := s.taskLedgerBinding(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out, err := run(ctx, binding, tasks.Ledger{OwnerUserID: binding.OwnerUserID, Scope: scope})
+	if err != nil {
+		return nil, taskRPCError(err)
+	}
+	return connect.NewResponse(out), nil
+}
+
+func (s *Server) AddTasks(ctx context.Context, req *connect.Request[rafikiv1.AddTasksRequest]) (*connect.Response[rafikiv1.AddTasksResponse], error) {
+	m := req.Msg
+	return withTaskLedger(ctx, s, m.GetLedger(), true, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.AddTasksResponse, error) {
+		items := make([]tasks.NewTask, 0, len(m.GetItems()))
+		for _, item := range m.GetItems() {
+			items = append(items, tasks.NewTask{Content: item.GetContent(), ActiveForm: item.GetActiveForm(), Name: item.GetName(), Metadata: item.GetMetadata()})
+		}
+		rows, err := binding.Store.Add(ctx, l, m.GetParent(), items)
+		return &rafikiv1.AddTasksResponse{Tasks: taskRows(rows)}, err
+	})
+}
+
+func (s *Server) UpdateTasks(ctx context.Context, req *connect.Request[rafikiv1.UpdateTasksRequest]) (*connect.Response[rafikiv1.UpdateTasksResponse], error) {
+	m := req.Msg
+	return withTaskLedger(ctx, s, m.GetLedger(), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.UpdateTasksResponse, error) {
+		changes := make([]tasks.Change, 0, len(m.GetChanges()))
+		for _, ch := range m.GetChanges() {
+			changes = append(changes, tasks.Change{Handle: ch.GetRef(), Status: tasks.Status(ch.GetStatus())})
+		}
+		rows, err := binding.Store.Update(ctx, l, changes)
+		return &rafikiv1.UpdateTasksResponse{Tasks: taskRows(rows)}, err
+	})
+}
+
+func (s *Server) DropTask(ctx context.Context, req *connect.Request[rafikiv1.DropTaskRequest]) (*connect.Response[rafikiv1.DropTaskResponse], error) {
+	m := req.Msg
+	return withTaskLedger(ctx, s, m.GetLedger(), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.DropTaskResponse, error) {
+		rows, err := binding.Store.Drop(ctx, l, m.GetRef(), m.GetReason())
+		return &rafikiv1.DropTaskResponse{Tasks: taskRows(rows)}, err
+	})
+}
+
+func (s *Server) ClaimTask(ctx context.Context, req *connect.Request[rafikiv1.ClaimTaskRequest]) (*connect.Response[rafikiv1.ClaimTaskResponse], error) {
+	m := req.Msg
+	return withTaskLedger(ctx, s, m.GetLedger(), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.ClaimTaskResponse, error) {
+		row, err := binding.Store.Claim(ctx, l, m.GetRef(), binding.Assignee)
+		return &rafikiv1.ClaimTaskResponse{Task: taskRow(row)}, err
+	})
+}
+
+func (s *Server) ReleaseTask(ctx context.Context, req *connect.Request[rafikiv1.ReleaseTaskRequest]) (*connect.Response[rafikiv1.ReleaseTaskResponse], error) {
+	m := req.Msg
+	return withTaskLedger(ctx, s, m.GetLedger(), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.ReleaseTaskResponse, error) {
+		row, err := binding.Store.Release(ctx, l, m.GetRef())
+		return &rafikiv1.ReleaseTaskResponse{Task: taskRow(row)}, err
+	})
+}
+
+func (s *Server) SetTaskBlockedBy(ctx context.Context, req *connect.Request[rafikiv1.SetTaskBlockedByRequest]) (*connect.Response[rafikiv1.SetTaskBlockedByResponse], error) {
+	m := req.Msg
+	return withTaskLedger(ctx, s, m.GetLedger(), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.SetTaskBlockedByResponse, error) {
+		row, err := binding.Store.SetBlockedBy(ctx, l, m.GetRef(), m.GetBlockers())
+		return &rafikiv1.SetTaskBlockedByResponse{Task: taskRow(row)}, err
+	})
+}
+
+func (s *Server) SetTaskName(ctx context.Context, req *connect.Request[rafikiv1.SetTaskNameRequest]) (*connect.Response[rafikiv1.SetTaskNameResponse], error) {
+	m := req.Msg
+	return withTaskLedger(ctx, s, m.GetLedger(), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.SetTaskNameResponse, error) {
+		row, err := binding.Store.SetName(ctx, l, m.GetRef(), m.GetName())
+		return &rafikiv1.SetTaskNameResponse{Task: taskRow(row)}, err
+	})
+}
+
+func (s *Server) TaskFrontier(ctx context.Context, req *connect.Request[rafikiv1.TaskFrontierRequest]) (*connect.Response[rafikiv1.TaskFrontierResponse], error) {
+	m := req.Msg
+	return withTaskLedger(ctx, s, m.GetLedger(), false, func(ctx context.Context, binding TaskLedgerBinding, l tasks.Ledger) (*rafikiv1.TaskFrontierResponse, error) {
+		limit := int(m.GetLimit())
+		if limit > taskListMaxRows {
+			limit = taskListMaxRows
+		}
+		rows, err := binding.Store.Frontier(ctx, l, m.GetMetadata(), limit)
+		return &rafikiv1.TaskFrontierResponse{Tasks: taskRows(rows)}, err
+	})
+}
+
+func (s *Server) ListLedgers(ctx context.Context, req *connect.Request[rafikiv1.ListLedgersRequest]) (*connect.Response[rafikiv1.ListLedgersResponse], error) {
+	under := req.Msg.GetUnder()
+	if under != "" {
+		if err := recall.ValidPath(under); err != nil {
+			return nil, taskRPCError(err)
+		}
+	}
+	binding, err := s.taskLedgerBinding(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := binding.Store.Ledgers(ctx, binding.OwnerUserID, under)
+	if err != nil {
+		return nil, taskRPCError(err)
+	}
+	out := &rafikiv1.ListLedgersResponse{}
+	for _, row := range rows {
+		counts := make(map[string]int32, len(row.Counts))
+		for status, count := range row.Counts {
+			counts[string(status)] = int32(count)
+		}
+		out.Ledgers = append(out.Ledgers, &rafikiv1.LedgerRow{Scope: row.Ledger.Scope, Counts: counts})
 	}
 	return connect.NewResponse(out), nil
 }

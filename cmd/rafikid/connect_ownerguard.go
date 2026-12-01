@@ -157,6 +157,17 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	"CloseAllExited": ownerFiltered,
 	"Status":         ownerFiltered,
 
+	// Task scopes are bound to the caller's owner.
+	"AddTasks":         ownerExempt,
+	"UpdateTasks":      ownerExempt,
+	"DropTask":         ownerExempt,
+	"ClaimTask":        ownerExempt,
+	"ReleaseTask":      ownerExempt,
+	"SetTaskBlockedBy": ownerExempt,
+	"SetTaskName":      ownerExempt,
+	"TaskFrontier":     ownerExempt,
+	"ListLedgers":      ownerExempt,
+
 	// Exempt, with the reason recorded in ownerExemptReasons.
 	"ConversationSearch":   ownerExempt,
 	"ConversationExport":   ownerExempt,
@@ -285,6 +296,15 @@ var ownerIsolationTable = map[string]ownerIsolation{
 // owner guard. The completeness test requires one non-empty entry per exempt
 // procedure: an exemption nobody justified is how a leak ships.
 var ownerExemptReasons = map[string]string{
+	"AddTasks":             "ledger key is the caller's own owner",
+	"UpdateTasks":          "ledger key is the caller's own owner",
+	"DropTask":             "ledger key is the caller's own owner",
+	"ClaimTask":            "ledger key is the caller's own owner",
+	"ReleaseTask":          "ledger key is the caller's own owner",
+	"SetTaskBlockedBy":     "ledger key is the caller's own owner",
+	"SetTaskName":          "ledger key is the caller's own owner",
+	"TaskFrontier":         "ledger key is the caller's own owner",
+	"ListLedgers":          "ledger key is the caller's own owner",
 	"ConversationSearch":   "conversation verbs are owner-scoped by scopeFor to insights.ScopeOwner for a non-admin user",
 	"ConversationExport":   "conversation verbs are owner-scoped by scopeFor to insights.ScopeOwner for a non-admin user",
 	"ConversationQuery":    "conversation verbs are owner-scoped by scopeFor to insights.ScopeOwner for a non-admin user",

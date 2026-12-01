@@ -1463,6 +1463,18 @@ pub struct TaskRow {
     /// not ledger identity. The child working the task is the assignee.
     #[prost(string, tag = "7")]
     pub conversation_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "8")]
+    pub scope: ::prost::alloc::string::String,
+    #[prost(string, tag = "9")]
+    pub name: ::prost::alloc::string::String,
+    /// Handles of blockers in this ledger.
+    #[prost(string, repeated, tag = "10")]
+    pub blocked_by: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(map = "string, string", tag = "11")]
+    pub metadata: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListTasksRequest {
@@ -1491,11 +1503,164 @@ pub struct ListTasksRequest {
     /// Mutually exclusive with conversation_id.
     #[prost(string, tag = "7")]
     pub owner_child_id: ::prost::alloc::string::String,
+    /// Exact scope in the caller's own task ledgers.
+    #[prost(string, tag = "8")]
+    pub ledger: ::prost::alloc::string::String,
+    /// Scope prefix in the caller's own task ledgers. Use instead of an exact selector.
+    #[prost(string, tag = "9")]
+    pub scope_under: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListTasksResponse {
     #[prost(message, repeated, tag = "1")]
     pub tasks: ::prost::alloc::vec::Vec<TaskRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct NewTaskItem {
+    #[prost(string, tag = "1")]
+    pub content: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub active_form: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(map = "string, string", tag = "4")]
+    pub metadata: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TaskStatusChange {
+    #[prost(string, tag = "1")]
+    pub r#ref: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub status: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LedgerRow {
+    #[prost(string, tag = "1")]
+    pub scope: ::prost::alloc::string::String,
+    #[prost(map = "string, int32", tag = "2")]
+    pub counts: ::std::collections::HashMap<::prost::alloc::string::String, i32>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AddTasksRequest {
+    #[prost(string, tag = "1")]
+    pub ledger: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub parent: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "3")]
+    pub items: ::prost::alloc::vec::Vec<NewTaskItem>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AddTasksResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub tasks: ::prost::alloc::vec::Vec<TaskRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateTasksRequest {
+    #[prost(string, tag = "1")]
+    pub ledger: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "2")]
+    pub changes: ::prost::alloc::vec::Vec<TaskStatusChange>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateTasksResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub tasks: ::prost::alloc::vec::Vec<TaskRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DropTaskRequest {
+    #[prost(string, tag = "1")]
+    pub ledger: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub r#ref: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub reason: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DropTaskResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub tasks: ::prost::alloc::vec::Vec<TaskRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClaimTaskRequest {
+    #[prost(string, tag = "1")]
+    pub ledger: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub r#ref: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClaimTaskResponse {
+    #[prost(message, optional, tag = "1")]
+    pub task: ::core::option::Option<TaskRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReleaseTaskRequest {
+    #[prost(string, tag = "1")]
+    pub ledger: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub r#ref: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReleaseTaskResponse {
+    #[prost(message, optional, tag = "1")]
+    pub task: ::core::option::Option<TaskRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetTaskBlockedByRequest {
+    #[prost(string, tag = "1")]
+    pub ledger: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub r#ref: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "3")]
+    pub blockers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetTaskBlockedByResponse {
+    #[prost(message, optional, tag = "1")]
+    pub task: ::core::option::Option<TaskRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetTaskNameRequest {
+    #[prost(string, tag = "1")]
+    pub ledger: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub r#ref: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub name: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetTaskNameResponse {
+    #[prost(message, optional, tag = "1")]
+    pub task: ::core::option::Option<TaskRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TaskFrontierRequest {
+    #[prost(string, tag = "1")]
+    pub ledger: ::prost::alloc::string::String,
+    #[prost(map = "string, string", tag = "2")]
+    pub metadata: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+    #[prost(int32, tag = "3")]
+    pub limit: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TaskFrontierResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub tasks: ::prost::alloc::vec::Vec<TaskRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListLedgersRequest {
+    #[prost(string, tag = "1")]
+    pub under: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListLedgersResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub ledgers: ::prost::alloc::vec::Vec<LedgerRow>,
 }
 /// ModelRow is one model the daemon can run, plus whatever its catalog knows
 /// about it. Every catalog field is optional because the daemon has NO catalog

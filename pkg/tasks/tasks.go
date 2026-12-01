@@ -152,11 +152,13 @@ type Change struct {
 	Status Status
 }
 
-// ListFilter selects rows. A nil Ledger is an operator-wide view, including
-// when ScopeUnder is set: the subtree filter does not restrict the owner.
+// ListFilter selects rows. Without Ledger or OwnerUserID the view spans owners.
 type ListFilter struct {
-	Ledger         *Ledger
-	ScopeUnder     string
+	Ledger     *Ledger
+	ScopeUnder string
+	// OwnerUserID restricts a non-exact listing to one owner. A non-nil
+	// pointer to an empty string selects only unowned rows.
+	OwnerUserID    *string
 	Assignee       string
 	Status         Status
 	Metadata       map[string]string

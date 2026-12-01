@@ -95,6 +95,8 @@ type Server struct {
 	tags           atomic.Pointer[TagManager]
 	execInstaller  atomic.Pointer[ExecutorInstaller]
 
+	taskLedgers atomic.Pointer[TaskLedgerSource]
+
 	// stopOnce guards closing stopped, the shutdown signal long-lived
 	// handlers select on. NewServer creates the channel; the zero value's
 	// nil channel simply blocks forever in a select, which is the same as

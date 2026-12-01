@@ -884,6 +884,64 @@ class Client:
         req = _gen.control_pb.RecallContextRequest(id=hit_id, before=before, after=after, max_chars=max_chars)
         return self._call("RecallContext", req, _gen.control_pb.RecallContextResponse).text
 
+    def list_tasks(
+        self, *, conversation_id: str | None = None, owner_child_id: str | None = None,
+        ledger: str | None = None, scope_under: str | None = None,
+        child_id: str = "", status: str = "", include_dropped: bool = False, limit: int = 0,
+    ) -> list[_gen.control_pb.TaskRow]:
+        """List tasks by one selector. ``ledger`` and ``scope_under`` are owner-bound.
+
+        ``child_id`` filters by assignee, not ledger owner.
+        """
+        req = _gen.control_pb.ListTasksRequest(
+            conversation_id=conversation_id or "", owner_child_id=owner_child_id or "",
+            ledger=ledger or "", scope_under=scope_under or "", child_id=child_id,
+            status=status, include_dropped=include_dropped, limit=limit,
+        )
+        return self._call("ListTasks", req, _gen.control_pb.ListTasksResponse).tasks
+
+    def add_tasks(
+        self, ledger: str, items: Iterable[_gen.control_pb.NewTaskItem], *, parent: str = "",
+    ) -> list[_gen.control_pb.TaskRow]:
+        req = _gen.control_pb.AddTasksRequest(ledger=ledger, items=list(items), parent=parent)
+        return self._call("AddTasks", req, _gen.control_pb.AddTasksResponse).tasks
+
+    def update_tasks(
+        self, ledger: str, changes: Iterable[_gen.control_pb.TaskStatusChange],
+    ) -> list[_gen.control_pb.TaskRow]:
+        req = _gen.control_pb.UpdateTasksRequest(ledger=ledger, changes=list(changes))
+        return self._call("UpdateTasks", req, _gen.control_pb.UpdateTasksResponse).tasks
+
+    def drop_task(self, ledger: str, ref: str, reason: str) -> list[_gen.control_pb.TaskRow]:
+        req = _gen.control_pb.DropTaskRequest(ledger=ledger, ref=ref, reason=reason)
+        return self._call("DropTask", req, _gen.control_pb.DropTaskResponse).tasks
+
+    def claim_task(self, ledger: str, ref: str) -> _gen.control_pb.TaskRow:
+        req = _gen.control_pb.ClaimTaskRequest(ledger=ledger, ref=ref)
+        return self._call("ClaimTask", req, _gen.control_pb.ClaimTaskResponse).task
+
+    def release_task(self, ledger: str, ref: str) -> _gen.control_pb.TaskRow:
+        req = _gen.control_pb.ReleaseTaskRequest(ledger=ledger, ref=ref)
+        return self._call("ReleaseTask", req, _gen.control_pb.ReleaseTaskResponse).task
+
+    def set_task_blocked_by(self, ledger: str, ref: str, blockers: Iterable[str]) -> _gen.control_pb.TaskRow:
+        req = _gen.control_pb.SetTaskBlockedByRequest(ledger=ledger, ref=ref, blockers=list(blockers))
+        return self._call("SetTaskBlockedBy", req, _gen.control_pb.SetTaskBlockedByResponse).task
+
+    def set_task_name(self, ledger: str, ref: str, name: str) -> _gen.control_pb.TaskRow:
+        req = _gen.control_pb.SetTaskNameRequest(ledger=ledger, ref=ref, name=name)
+        return self._call("SetTaskName", req, _gen.control_pb.SetTaskNameResponse).task
+
+    def task_frontier(
+        self, ledger: str, *, metadata: dict[str, str] | None = None, limit: int = 0,
+    ) -> list[_gen.control_pb.TaskRow]:
+        req = _gen.control_pb.TaskFrontierRequest(ledger=ledger, metadata=metadata or {}, limit=limit)
+        return self._call("TaskFrontier", req, _gen.control_pb.TaskFrontierResponse).tasks
+
+    def list_ledgers(self, under: str = "") -> list[_gen.control_pb.LedgerRow]:
+        req = _gen.control_pb.ListLedgersRequest(under=under)
+        return self._call("ListLedgers", req, _gen.control_pb.ListLedgersResponse).ledgers
+
     def memory_get(self, path: str, name: str) -> _gen.control_pb.MemoryRow:
         """One of the caller's saved memories; an unknown path/name raises
         ConnectError not_found. Does not refresh its stored read timestamp."""

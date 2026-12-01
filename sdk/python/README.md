@@ -448,14 +448,24 @@ covered without a daemon by the same test's self-check script.
 uv run --frozen pytest` (pytest is a dev dependency in `pyproject.toml`, so
 `--frozen` resolves it from the committed `uv.lock`).
 
-### Task ledger selectors
+### Task ledgers
 
-On the generated Control `ListTasks` RPC, select a child's ledger with
-`owner_child_id`. The `conversation_id` selector instead resolves a conversation
-to its child and returns that child's ledger, not just tasks created in that
-conversation. A native Claude thread has no ledger of its own; its
-conversation resolves to the spawning child subject to authorization, and
-selecting the thread by `owner_child_id` returns no tasks. The two selectors
-are mutually exclusive. A task row's
-`conversation_id` is optional creation provenance. An operator may omit both
-selectors to list across ledgers.
+`ListTasks` accepts `ledger` for an exact scope or `scope_under` for a subtree
+in the caller's own task namespace. These selectors and the legacy
+`owner_child_id` and `conversation_id` selectors are mutually exclusive.
+The legacy selectors resolve the whole child ledger; a native Claude thread
+has no ledger of its own. `TaskRow.conversation_id` remains optional creation
+provenance. An operator may omit all selectors for the cross-ledger view.
+
+The Python client exposes `list_tasks`, `add_tasks`, `update_tasks`,
+`drop_task`, `claim_task`, `release_task`, `set_task_blocked_by`,
+`set_task_name`, `task_frontier`, and `list_ledgers`. The latter nine require
+a user token or the local Unix socket.
+
+```python
+from rafiki._gen.control_pb import NewTaskItem
+
+client.add_tasks("project.release", [NewTaskItem(name="docs", content="Write release notes")])
+rows = client.task_frontier("project.release")
+client.claim_task("project.release", "docs")
+```

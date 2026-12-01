@@ -1009,6 +1009,7 @@ func runDaemon(opts runDaemonOpts) error {
 			face.Control.SetInbox(ctrl.connectInbox())
 			face.Control.SetChildLister(ctrl)
 			face.Control.SetTaskLister(ctrl)
+			face.Control.SetTaskLedgerSource(ctrl.connectTaskLedger)
 			face.Control.SetChildLifecycle(connectLifecycle{c: ctrl})
 			face.Control.SetScriptHub(ctrl.connectScriptHub())
 			// The child credential's subtree authority for the nine childScoped

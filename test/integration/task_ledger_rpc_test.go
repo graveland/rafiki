@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package integration_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/multigres/testkit/assert"
+
+	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/tasks"
+	"go.graveland.dev/rafiki/pkg/tasksdb"
+)
+
+func TestTaskLedgerRPCAdmission(t *testing.T) {
+	ck := assert.NewAborting(t)
+	d, dumps := bootMCPChildDaemon(t)
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	scope := taskLedgerTestScope(t, pool)
+	_, token := createRecallUser(t, pool, "task-admin-"+uniqueSuffix(), true)
+	otherID, otherToken := createRecallUser(t, pool, "task-other-"+uniqueSuffix(), false)
+	child := mcpSpawnClaudeChild(t, mcpConnect(t, d.proxyURL, token), "task-ledger-admission")
+	env := waitClaudeDump(t, d, dumps, child)
+	childToken := env.envValue("RAFIKI_MCP_TOKEN")
+	ck.NotEq("", childToken)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	c := d.connectClient()
+	add := func(tok, content string) error {
+		_, err := c.AddTasks(ctx, authorize(tok, connect.NewRequest(&pb.AddTasksRequest{
+			Ledger: scope, Items: []*pb.NewTaskItem{{Name: "root", Content: content}},
+		})))
+		return err
+	}
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(add(childToken, "child write")))
+	assertTaskChildDenied(t, ctx, childToken, c.UpdateTasks, &pb.UpdateTasksRequest{Ledger: scope})
+	assertTaskChildDenied(t, ctx, childToken, c.DropTask, &pb.DropTaskRequest{Ledger: scope, Ref: "root", Reason: "skip"})
+	assertTaskChildDenied(t, ctx, childToken, c.ClaimTask, &pb.ClaimTaskRequest{Ledger: scope, Ref: "root"})
+	assertTaskChildDenied(t, ctx, childToken, c.ReleaseTask, &pb.ReleaseTaskRequest{Ledger: scope, Ref: "root"})
+	assertTaskChildDenied(t, ctx, childToken, c.SetTaskBlockedBy, &pb.SetTaskBlockedByRequest{Ledger: scope, Ref: "root"})
+	assertTaskChildDenied(t, ctx, childToken, c.SetTaskName, &pb.SetTaskNameRequest{Ledger: scope, Ref: "root", Name: "new-name"})
+	assertTaskChildDenied(t, ctx, childToken, c.TaskFrontier, &pb.TaskFrontierRequest{Ledger: scope})
+	assertTaskChildDenied(t, ctx, childToken, c.ListLedgers, &pb.ListLedgersRequest{Under: scope})
+	assertTaskChildDenied(t, ctx, env.envValue("ANTHROPIC_AUTH_TOKEN"), c.ListTasks, &pb.ListTasksRequest{ScopeUnder: scope})
+	ck.NoError(add(token, "mine"))
+	ck.NoError(add(otherToken, "theirs"))
+	local := d.control(t)
+	_, err := local.AddTasks(ctx, connect.NewRequest(&pb.AddTasksRequest{
+		Ledger: scope, Items: []*pb.NewTaskItem{{Name: "root", Content: "unowned"}},
+	}))
+	ck.NoError(err)
+	for _, tc := range []struct{ label, token, content string }{
+		{"admin", token, "mine"}, {"child-of-admin", childToken, "mine"}, {"non-admin", otherToken, "theirs"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			for _, req := range []*pb.ListTasksRequest{{Ledger: scope}, {ScopeUnder: scope}} {
+				rows, err := c.ListTasks(ctx, authorize(tc.token, connect.NewRequest(req)))
+				ck.NoError(err)
+				ck.Len(rows.Msg.GetTasks(), 1)
+				ck.Eq(tc.content, rows.Msg.GetTasks()[0].GetContent())
+			}
+		})
+	}
+	rows, err := local.ListTasks(ctx, connect.NewRequest(&pb.ListTasksRequest{ScopeUnder: scope}))
+	ck.NoError(err)
+	ck.Len(rows.Msg.GetTasks(), 1)
+	ck.Eq("unowned", rows.Msg.GetTasks()[0].GetContent())
+	claim, err := local.ClaimTask(ctx, connect.NewRequest(&pb.ClaimTaskRequest{Ledger: scope, Ref: "root"}))
+	ck.NoError(err)
+	ck.Eq("user:local", claim.Msg.GetTask().GetAssignee())
+
+	foreign, err := tasksdb.NewPostgresStore(pool).List(ctx, tasks.ListFilter{Ledger: &tasks.Ledger{OwnerUserID: otherID, Scope: scope}})
+	ck.NoError(err)
+	ck.Len(foreign, 1)
+	block := func(id string) *connect.Error {
+		_, err := c.SetTaskBlockedBy(ctx, authorize(token, connect.NewRequest(&pb.SetTaskBlockedByRequest{
+			Ledger: scope, Ref: "root", Blockers: []string{id},
+		})))
+		var ce *connect.Error
+		ck.True(errors.As(err, &ce), "blocker lookup must refuse with a Connect error: %v", err)
+		return ce
+	}
+	missing := block(uuid.NewString())
+	inaccessible := block(foreign[0].ID)
+	ck.Eq(connect.CodeNotFound, missing.Code())
+	ck.Eq(missing.Code(), inaccessible.Code())
+	ck.Eq(missing.Message(), inaccessible.Message())
+}
+
+func assertTaskChildDenied[Q, R any](t *testing.T, ctx context.Context, token string, call func(context.Context, *connect.Request[Q]) (*connect.Response[R], error), req *Q) {
+	t.Helper()
+	_, err := call(ctx, authorize(token, connect.NewRequest(req)))
+	assert.NewAborting(t).Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%T", req)
+}
+
+func TestTaskLedgerRPCRoundTrip(t *testing.T) {
+	ck := assert.NewAborting(t)
+	d := bootMCPDaemon(t)
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	ledger := taskLedgerTestScope(t, pool)
+	username := "task-rpc-" + uniqueSuffix()
+	_, token := createRecallUser(t, pool, username, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	c := d.connectClient()
+	added, err := c.AddTasks(ctx, authorize(token, connect.NewRequest(&pb.AddTasksRequest{
+		Ledger: ledger, Items: []*pb.NewTaskItem{
+			{Name: "build", Content: "Build", ActiveForm: "Building", Metadata: map[string]string{"kind": "release"}},
+			{Name: "ship", Content: "Ship"},
+		},
+	})))
+	ck.NoError(err)
+	ck.Len(added.Msg.GetTasks(), 2)
+	build := added.Msg.GetTasks()[0]
+	ck.Eq("build", build.GetName())
+	ck.Eq(ledger, build.GetScope())
+	ck.Eq("Building", build.GetActiveForm())
+	ck.Eq("release", build.GetMetadata()["kind"])
+	blocked, err := c.SetTaskBlockedBy(ctx, authorize(token, connect.NewRequest(&pb.SetTaskBlockedByRequest{
+		Ledger: ledger, Ref: "ship", Blockers: []string{"build"},
+	})))
+	ck.NoError(err)
+	ck.EqDeep([]string{build.GetHandle()}, blocked.Msg.GetTask().GetBlockedBy())
+	frontier, err := c.TaskFrontier(ctx, authorize(token, connect.NewRequest(&pb.TaskFrontierRequest{Ledger: ledger})))
+	ck.NoError(err)
+	ck.Len(frontier.Msg.GetTasks(), 1)
+	ck.Eq("build", frontier.Msg.GetTasks()[0].GetName())
+	claim, err := c.ClaimTask(ctx, authorize(token, connect.NewRequest(&pb.ClaimTaskRequest{Ledger: ledger, Ref: "build"})))
+	ck.NoError(err)
+	ck.Eq("user:"+username, claim.Msg.GetTask().GetAssignee())
+	ck.Eq("in_progress", claim.Msg.GetTask().GetStatus())
+	release, err := c.ReleaseTask(ctx, authorize(token, connect.NewRequest(&pb.ReleaseTaskRequest{Ledger: ledger, Ref: "build"})))
+	ck.NoError(err)
+	ck.Eq("", release.Msg.GetTask().GetAssignee())
+	ck.Eq("pending", release.Msg.GetTask().GetStatus())
+	renamed, err := c.SetTaskName(ctx, authorize(token, connect.NewRequest(&pb.SetTaskNameRequest{Ledger: ledger, Ref: "ship", Name: "publish"})))
+	ck.NoError(err)
+	ck.Eq("publish", renamed.Msg.GetTask().GetName())
+	updated, err := c.UpdateTasks(ctx, authorize(token, connect.NewRequest(&pb.UpdateTasksRequest{Ledger: ledger, Changes: []*pb.TaskStatusChange{{Ref: "build", Status: "completed"}}})))
+	ck.NoError(err)
+	ck.Len(updated.Msg.GetTasks(), 1)
+	ck.Eq("completed", updated.Msg.GetTasks()[0].GetStatus())
+	dropped, err := c.DropTask(ctx, authorize(token, connect.NewRequest(&pb.DropTaskRequest{Ledger: ledger, Ref: "publish", Reason: "not needed"})))
+	ck.NoError(err)
+	ck.Len(dropped.Msg.GetTasks(), 1)
+	ck.Eq("not needed", dropped.Msg.GetTasks()[0].GetDropReason())
+	ledgers, err := c.ListLedgers(ctx, authorize(token, connect.NewRequest(&pb.ListLedgersRequest{Under: ledger})))
+	ck.NoError(err)
+	ck.Len(ledgers.Msg.GetLedgers(), 1)
+	ck.Eq(ledger, ledgers.Msg.GetLedgers()[0].GetScope())
+	ck.EqDeep(map[string]int32{"completed": 1, "dropped": 1}, ledgers.Msg.GetLedgers()[0].GetCounts())
+}
+
+func taskLedgerTestScope(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	scope := "project.task-" + uuid.NewString()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, err := pool.Exec(ctx, `DELETE FROM conversations.tasks WHERE scope=$1::text::ltree`, scope)
+		assert.NewAborting(t).NoError(err)
+	})
+	return scope
+}

@@ -283,9 +283,15 @@ func (ps *PostgresStore) List(ctx context.Context, f tasks.ListFilter) ([]tasks.
 	if f.Ledger != nil {
 		sql += ` AND ` + ledgerWhere(*f.Ledger)
 		args = append(args, f.Ledger.OwnerUserID, f.Ledger.Scope)
-	} else if f.ScopeUnder != "" {
-		sql += ` AND t.scope <@ $1::text::ltree`
-		args = append(args, f.ScopeUnder)
+	} else {
+		if f.OwnerUserID != nil {
+			args = append(args, *f.OwnerUserID)
+			sql += ` AND ` + ownerWhere(*f.OwnerUserID, len(args))
+		}
+		if f.ScopeUnder != "" {
+			args = append(args, f.ScopeUnder)
+			sql += fmt.Sprintf(` AND t.scope <@ $%d::text::ltree`, len(args))
+		}
 	}
 	if !f.IncludeDropped {
 		sql += ` AND t.status <> 'dropped'`
@@ -401,7 +407,7 @@ func (ps *PostgresStore) SetBlockedBy(ctx context.Context, l tasks.Ledger, ref s
 			b, err := resolve(ctx, tx, l, ref)
 			if errors.Is(err, tasks.ErrNotFound) {
 				if id, parseErr := uuid.Parse(ref); parseErr == nil {
-					b, err = scanTask(tx.QueryRow(ctx, `SELECT `+columns+` FROM `+table+` WHERE id=$1`, id.String()))
+					b, err = scanTask(tx.QueryRow(ctx, `SELECT `+columns+` FROM `+table+` WHERE t.id=$1 AND `+ownerWhere(l.OwnerUserID, 2), id.String(), l.OwnerUserID))
 					if errors.Is(err, pgx.ErrNoRows) {
 						err = tasks.ErrNotFound
 					}

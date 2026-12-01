@@ -91,7 +91,8 @@ func CompareHandles(a, b string) int {
 func FilterTasks(all []Task, f ListFilter) []Task {
 	out := make([]Task, 0, len(all))
 	for _, t := range all {
-		if f.Ledger != nil && t.Ledger() != *f.Ledger || f.Ledger == nil && !ScopeContains(f.ScopeUnder, t.Scope) {
+		if f.Ledger != nil && t.Ledger() != *f.Ledger || f.Ledger == nil && (!ScopeContains(f.ScopeUnder, t.Scope) ||
+			(f.OwnerUserID != nil && t.OwnerUserID != *f.OwnerUserID)) {
 			continue
 		}
 		if f.Assignee != "" && t.Assignee != f.Assignee {

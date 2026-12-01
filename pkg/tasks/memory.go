@@ -317,7 +317,7 @@ func (ms *memoryStore) SetBlockedBy(ctx context.Context, l Ledger, ref string, b
 			b, err := ms.resolve(l, ref)
 			if err != nil {
 				b = ms.rows[ref]
-				if b == nil {
+				if b == nil || b.OwnerUserID != l.OwnerUserID {
 					return err
 				}
 				if b.Ledger() != l {

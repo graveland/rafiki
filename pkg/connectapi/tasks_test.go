@@ -5,6 +5,7 @@ package connectapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -176,4 +177,62 @@ func TestListTasksSurfacesAStoreError(t *testing.T) {
 	_, err := s.ListTasks(context.Background(),
 		connect.NewRequest(&rafikiv1.ListTasksRequest{}))
 	assert.NewCollecting(t).Error(err, "a store error must not be reported as an empty list")
+}
+
+func TestTaskRPCErrorMapping(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code connect.Code
+	}{
+		{tasks.ErrNotFound, connect.CodeNotFound},
+		{tasks.ErrAssigned, connect.CodeFailedPrecondition},
+		{tasks.ErrClaimed, connect.CodeFailedPrecondition},
+		{tasks.ErrNotClaimable, connect.CodeFailedPrecondition},
+		{tasks.ErrNameTaken, connect.CodeAlreadyExists},
+		{tasks.ErrInvalidStatus, connect.CodeInvalidArgument},
+		{tasks.ErrDropReason, connect.CodeInvalidArgument},
+		{tasks.ErrCycle, connect.CodeInvalidArgument},
+		{tasks.ErrBadName, connect.CodeInvalidArgument},
+		{tasks.ErrCrossLedger, connect.CodeInvalidArgument},
+		{tasks.ErrEmptyAssignee, connect.CodeInvalidArgument},
+		{errors.New("private backend failure"), connect.CodeInternal},
+	} {
+		t.Run(tc.err.Error(), func(t *testing.T) {
+			err := taskRPCError(fmt.Errorf("wrapped: %w", tc.err))
+			assert.NewAborting(t).Eq(tc.code, connect.CodeOf(err))
+		})
+	}
+}
+
+func TestListTasksLedgerExclusive(t *testing.T) {
+	for _, req := range []*rafikiv1.ListTasksRequest{
+		{Ledger: "project", ConversationId: "conv"},
+		{Ledger: "project", OwnerChildId: "c_child"},
+		{Ledger: "project", ScopeUnder: "root"},
+		{ConversationId: "conv", OwnerChildId: "c_child"},
+		{ScopeUnder: "root", OwnerChildId: "c_child"},
+	} {
+		var s Server
+		_, err := s.ListTasks(t.Context(), connect.NewRequest(req))
+		assert.NewAborting(t).Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "%v", req)
+	}
+}
+
+func TestTaskLegacyChildScopeRemainsReadable(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := tasks.NewMemoryStore()
+	ledger := tasks.Ledger{OwnerUserID: "owner", Scope: "child.legacy"}
+	_, err := store.Add(t.Context(), ledger, "", []tasks.NewTask{{Content: "legacy"}})
+	ck.NoError(err)
+	var s Server
+	s.SetTaskLedgerSource(func(context.Context) TaskLedgerBinding {
+		return TaskLedgerBinding{Store: store, OwnerUserID: ledger.OwnerUserID}
+	})
+	resp, err := s.ListTasks(t.Context(), connect.NewRequest(&rafikiv1.ListTasksRequest{Ledger: ledger.Scope}))
+	ck.NoError(err)
+	ck.Len(resp.Msg.GetTasks(), 1)
+	_, err = s.AddTasks(t.Context(), connect.NewRequest(&rafikiv1.AddTasksRequest{
+		Ledger: ledger.Scope, Items: []*rafikiv1.NewTaskItem{{Content: "new"}},
+	}))
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
 }

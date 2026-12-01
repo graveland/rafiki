@@ -1622,6 +1622,10 @@ class TaskRow:
     assignee: str = ""
     drop_reason: str = ""
     conversation_id: str = ""
+    scope: str = ""
+    name: str = ""
+    blocked_by: list[str] = dataclasses.field(default_factory=list)
+    metadata: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict:
         out = {}
@@ -1639,6 +1643,14 @@ class TaskRow:
             out["dropReason"] = self.drop_reason
         if self.conversation_id != "":
             out["conversationId"] = self.conversation_id
+        if self.scope != "":
+            out["scope"] = self.scope
+        if self.name != "":
+            out["name"] = self.name
+        if self.blocked_by:
+            out["blockedBy"] = [x for x in self.blocked_by]
+        if self.metadata:
+            out["metadata"] = dict((k, v) for k, v in self.metadata.items())
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "TaskRow":
@@ -1664,6 +1676,18 @@ class TaskRow:
         _v = _d.get("conversationId")
         if _v is not None:
             obj.conversation_id = _v
+        _v = _d.get("scope")
+        if _v is not None:
+            obj.scope = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("blockedBy")
+        if _v is not None:
+            obj.blocked_by = [x for x in _v]
+        _v = _d.get("metadata")
+        if _v is not None:
+            obj.metadata = {k: v for k, v in _v.items()}
         return obj
 
 @dataclasses.dataclass
@@ -1675,6 +1699,8 @@ class ListTasksRequest:
     limit: int = 0
     all: bool = False
     owner_child_id: str = ""
+    ledger: str = ""
+    scope_under: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -1692,6 +1718,10 @@ class ListTasksRequest:
             out["all"] = self.all
         if self.owner_child_id != "":
             out["ownerChildId"] = self.owner_child_id
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.scope_under != "":
+            out["scopeUnder"] = self.scope_under
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ListTasksRequest":
@@ -1717,6 +1747,12 @@ class ListTasksRequest:
         _v = _d.get("ownerChildId")
         if _v is not None:
             obj.owner_child_id = _v
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("scopeUnder")
+        if _v is not None:
+            obj.scope_under = _v
         return obj
 
 @dataclasses.dataclass
@@ -1734,6 +1770,471 @@ class ListTasksResponse:
         _v = _d.get("tasks")
         if _v is not None:
             obj.tasks = [TaskRow.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class NewTaskItem:
+    content: str = ""
+    active_form: str = ""
+    name: str = ""
+    metadata: dict[str, str] = dataclasses.field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.content != "":
+            out["content"] = self.content
+        if self.active_form != "":
+            out["activeForm"] = self.active_form
+        if self.name != "":
+            out["name"] = self.name
+        if self.metadata:
+            out["metadata"] = dict((k, v) for k, v in self.metadata.items())
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "NewTaskItem":
+        obj = cls()
+        _v = _d.get("content")
+        if _v is not None:
+            obj.content = _v
+        _v = _d.get("activeForm")
+        if _v is not None:
+            obj.active_form = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("metadata")
+        if _v is not None:
+            obj.metadata = {k: v for k, v in _v.items()}
+        return obj
+
+@dataclasses.dataclass
+class TaskStatusChange:
+    ref: str = ""
+    status: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ref != "":
+            out["ref"] = self.ref
+        if self.status != "":
+            out["status"] = self.status
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "TaskStatusChange":
+        obj = cls()
+        _v = _d.get("ref")
+        if _v is not None:
+            obj.ref = _v
+        _v = _d.get("status")
+        if _v is not None:
+            obj.status = _v
+        return obj
+
+@dataclasses.dataclass
+class LedgerRow:
+    scope: str = ""
+    counts: dict[str, int] = dataclasses.field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.scope != "":
+            out["scope"] = self.scope
+        if self.counts:
+            out["counts"] = dict((k, v) for k, v in self.counts.items())
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "LedgerRow":
+        obj = cls()
+        _v = _d.get("scope")
+        if _v is not None:
+            obj.scope = _v
+        _v = _d.get("counts")
+        if _v is not None:
+            obj.counts = {k: _int_in(v) for k, v in _v.items()}
+        return obj
+
+@dataclasses.dataclass
+class AddTasksRequest:
+    ledger: str = ""
+    parent: str = ""
+    items: list[NewTaskItem] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.parent != "":
+            out["parent"] = self.parent
+        if self.items:
+            out["items"] = [x.to_dict() for x in self.items]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "AddTasksRequest":
+        obj = cls()
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("parent")
+        if _v is not None:
+            obj.parent = _v
+        _v = _d.get("items")
+        if _v is not None:
+            obj.items = [NewTaskItem.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class AddTasksResponse:
+    tasks: list[TaskRow] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.tasks:
+            out["tasks"] = [x.to_dict() for x in self.tasks]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "AddTasksResponse":
+        obj = cls()
+        _v = _d.get("tasks")
+        if _v is not None:
+            obj.tasks = [TaskRow.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class UpdateTasksRequest:
+    ledger: str = ""
+    changes: list[TaskStatusChange] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.changes:
+            out["changes"] = [x.to_dict() for x in self.changes]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "UpdateTasksRequest":
+        obj = cls()
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("changes")
+        if _v is not None:
+            obj.changes = [TaskStatusChange.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class UpdateTasksResponse:
+    tasks: list[TaskRow] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.tasks:
+            out["tasks"] = [x.to_dict() for x in self.tasks]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "UpdateTasksResponse":
+        obj = cls()
+        _v = _d.get("tasks")
+        if _v is not None:
+            obj.tasks = [TaskRow.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class DropTaskRequest:
+    ledger: str = ""
+    ref: str = ""
+    reason: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.ref != "":
+            out["ref"] = self.ref
+        if self.reason != "":
+            out["reason"] = self.reason
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "DropTaskRequest":
+        obj = cls()
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("ref")
+        if _v is not None:
+            obj.ref = _v
+        _v = _d.get("reason")
+        if _v is not None:
+            obj.reason = _v
+        return obj
+
+@dataclasses.dataclass
+class DropTaskResponse:
+    tasks: list[TaskRow] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.tasks:
+            out["tasks"] = [x.to_dict() for x in self.tasks]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "DropTaskResponse":
+        obj = cls()
+        _v = _d.get("tasks")
+        if _v is not None:
+            obj.tasks = [TaskRow.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class ClaimTaskRequest:
+    ledger: str = ""
+    ref: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.ref != "":
+            out["ref"] = self.ref
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ClaimTaskRequest":
+        obj = cls()
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("ref")
+        if _v is not None:
+            obj.ref = _v
+        return obj
+
+@dataclasses.dataclass
+class ClaimTaskResponse:
+    task: Optional[TaskRow] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.task is not None:
+            out["task"] = self.task.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ClaimTaskResponse":
+        obj = cls()
+        _v = _d.get("task")
+        if _v is not None:
+            obj.task = TaskRow.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class ReleaseTaskRequest:
+    ledger: str = ""
+    ref: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.ref != "":
+            out["ref"] = self.ref
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ReleaseTaskRequest":
+        obj = cls()
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("ref")
+        if _v is not None:
+            obj.ref = _v
+        return obj
+
+@dataclasses.dataclass
+class ReleaseTaskResponse:
+    task: Optional[TaskRow] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.task is not None:
+            out["task"] = self.task.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ReleaseTaskResponse":
+        obj = cls()
+        _v = _d.get("task")
+        if _v is not None:
+            obj.task = TaskRow.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class SetTaskBlockedByRequest:
+    ledger: str = ""
+    ref: str = ""
+    blockers: list[str] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.ref != "":
+            out["ref"] = self.ref
+        if self.blockers:
+            out["blockers"] = [x for x in self.blockers]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SetTaskBlockedByRequest":
+        obj = cls()
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("ref")
+        if _v is not None:
+            obj.ref = _v
+        _v = _d.get("blockers")
+        if _v is not None:
+            obj.blockers = [x for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class SetTaskBlockedByResponse:
+    task: Optional[TaskRow] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.task is not None:
+            out["task"] = self.task.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SetTaskBlockedByResponse":
+        obj = cls()
+        _v = _d.get("task")
+        if _v is not None:
+            obj.task = TaskRow.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class SetTaskNameRequest:
+    ledger: str = ""
+    ref: str = ""
+    name: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.ref != "":
+            out["ref"] = self.ref
+        if self.name != "":
+            out["name"] = self.name
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SetTaskNameRequest":
+        obj = cls()
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("ref")
+        if _v is not None:
+            obj.ref = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        return obj
+
+@dataclasses.dataclass
+class SetTaskNameResponse:
+    task: Optional[TaskRow] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.task is not None:
+            out["task"] = self.task.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SetTaskNameResponse":
+        obj = cls()
+        _v = _d.get("task")
+        if _v is not None:
+            obj.task = TaskRow.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class TaskFrontierRequest:
+    ledger: str = ""
+    metadata: dict[str, str] = dataclasses.field(default_factory=dict)
+    limit: int = 0
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.metadata:
+            out["metadata"] = dict((k, v) for k, v in self.metadata.items())
+        if self.limit != 0:
+            out["limit"] = self.limit
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "TaskFrontierRequest":
+        obj = cls()
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("metadata")
+        if _v is not None:
+            obj.metadata = {k: v for k, v in _v.items()}
+        _v = _d.get("limit")
+        if _v is not None:
+            obj.limit = _int_in(_v)
+        return obj
+
+@dataclasses.dataclass
+class TaskFrontierResponse:
+    tasks: list[TaskRow] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.tasks:
+            out["tasks"] = [x.to_dict() for x in self.tasks]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "TaskFrontierResponse":
+        obj = cls()
+        _v = _d.get("tasks")
+        if _v is not None:
+            obj.tasks = [TaskRow.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class ListLedgersRequest:
+    under: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.under != "":
+            out["under"] = self.under
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListLedgersRequest":
+        obj = cls()
+        _v = _d.get("under")
+        if _v is not None:
+            obj.under = _v
+        return obj
+
+@dataclasses.dataclass
+class ListLedgersResponse:
+    ledgers: list[LedgerRow] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ledgers:
+            out["ledgers"] = [x.to_dict() for x in self.ledgers]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListLedgersResponse":
+        obj = cls()
+        _v = _d.get("ledgers")
+        if _v is not None:
+            obj.ledgers = [LedgerRow.from_dict(x) for x in _v]
         return obj
 
 @dataclasses.dataclass

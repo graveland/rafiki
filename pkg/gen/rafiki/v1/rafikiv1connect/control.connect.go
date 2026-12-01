@@ -66,6 +66,25 @@ const (
 	ControlSetRoutingProcedure = "/rafiki.v1.Control/SetRouting"
 	// ControlListTasksProcedure is the fully-qualified name of the Control's ListTasks RPC.
 	ControlListTasksProcedure = "/rafiki.v1.Control/ListTasks"
+	// ControlAddTasksProcedure is the fully-qualified name of the Control's AddTasks RPC.
+	ControlAddTasksProcedure = "/rafiki.v1.Control/AddTasks"
+	// ControlUpdateTasksProcedure is the fully-qualified name of the Control's UpdateTasks RPC.
+	ControlUpdateTasksProcedure = "/rafiki.v1.Control/UpdateTasks"
+	// ControlDropTaskProcedure is the fully-qualified name of the Control's DropTask RPC.
+	ControlDropTaskProcedure = "/rafiki.v1.Control/DropTask"
+	// ControlClaimTaskProcedure is the fully-qualified name of the Control's ClaimTask RPC.
+	ControlClaimTaskProcedure = "/rafiki.v1.Control/ClaimTask"
+	// ControlReleaseTaskProcedure is the fully-qualified name of the Control's ReleaseTask RPC.
+	ControlReleaseTaskProcedure = "/rafiki.v1.Control/ReleaseTask"
+	// ControlSetTaskBlockedByProcedure is the fully-qualified name of the Control's SetTaskBlockedBy
+	// RPC.
+	ControlSetTaskBlockedByProcedure = "/rafiki.v1.Control/SetTaskBlockedBy"
+	// ControlSetTaskNameProcedure is the fully-qualified name of the Control's SetTaskName RPC.
+	ControlSetTaskNameProcedure = "/rafiki.v1.Control/SetTaskName"
+	// ControlTaskFrontierProcedure is the fully-qualified name of the Control's TaskFrontier RPC.
+	ControlTaskFrontierProcedure = "/rafiki.v1.Control/TaskFrontier"
+	// ControlListLedgersProcedure is the fully-qualified name of the Control's ListLedgers RPC.
+	ControlListLedgersProcedure = "/rafiki.v1.Control/ListLedgers"
 	// ControlListModelsProcedure is the fully-qualified name of the Control's ListModels RPC.
 	ControlListModelsProcedure = "/rafiki.v1.Control/ListModels"
 	// ControlListExecutorsProcedure is the fully-qualified name of the Control's ListExecutors RPC.
@@ -303,6 +322,15 @@ type ControlClient interface {
 	Notify(context.Context, *connect.Request[v1.NotifyRequest]) (*connect.Response[v1.NotifyResponse], error)
 	SetRouting(context.Context, *connect.Request[v1.SetRoutingRequest]) (*connect.Response[v1.SetRoutingResponse], error)
 	ListTasks(context.Context, *connect.Request[v1.ListTasksRequest]) (*connect.Response[v1.ListTasksResponse], error)
+	AddTasks(context.Context, *connect.Request[v1.AddTasksRequest]) (*connect.Response[v1.AddTasksResponse], error)
+	UpdateTasks(context.Context, *connect.Request[v1.UpdateTasksRequest]) (*connect.Response[v1.UpdateTasksResponse], error)
+	DropTask(context.Context, *connect.Request[v1.DropTaskRequest]) (*connect.Response[v1.DropTaskResponse], error)
+	ClaimTask(context.Context, *connect.Request[v1.ClaimTaskRequest]) (*connect.Response[v1.ClaimTaskResponse], error)
+	ReleaseTask(context.Context, *connect.Request[v1.ReleaseTaskRequest]) (*connect.Response[v1.ReleaseTaskResponse], error)
+	SetTaskBlockedBy(context.Context, *connect.Request[v1.SetTaskBlockedByRequest]) (*connect.Response[v1.SetTaskBlockedByResponse], error)
+	SetTaskName(context.Context, *connect.Request[v1.SetTaskNameRequest]) (*connect.Response[v1.SetTaskNameResponse], error)
+	TaskFrontier(context.Context, *connect.Request[v1.TaskFrontierRequest]) (*connect.Response[v1.TaskFrontierResponse], error)
+	ListLedgers(context.Context, *connect.Request[v1.ListLedgersRequest]) (*connect.Response[v1.ListLedgersResponse], error)
 	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
 	ListExecutors(context.Context, *connect.Request[v1.ListExecutorsRequest]) (*connect.Response[v1.ListExecutorsResponse], error)
 	GetRateLimitStatus(context.Context, *connect.Request[v1.GetRateLimitStatusRequest]) (*connect.Response[v1.GetRateLimitStatusResponse], error)
@@ -532,6 +560,60 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			httpClient,
 			baseURL+ControlListTasksProcedure,
 			connect.WithSchema(controlMethods.ByName("ListTasks")),
+			connect.WithClientOptions(opts...),
+		),
+		addTasks: connect.NewClient[v1.AddTasksRequest, v1.AddTasksResponse](
+			httpClient,
+			baseURL+ControlAddTasksProcedure,
+			connect.WithSchema(controlMethods.ByName("AddTasks")),
+			connect.WithClientOptions(opts...),
+		),
+		updateTasks: connect.NewClient[v1.UpdateTasksRequest, v1.UpdateTasksResponse](
+			httpClient,
+			baseURL+ControlUpdateTasksProcedure,
+			connect.WithSchema(controlMethods.ByName("UpdateTasks")),
+			connect.WithClientOptions(opts...),
+		),
+		dropTask: connect.NewClient[v1.DropTaskRequest, v1.DropTaskResponse](
+			httpClient,
+			baseURL+ControlDropTaskProcedure,
+			connect.WithSchema(controlMethods.ByName("DropTask")),
+			connect.WithClientOptions(opts...),
+		),
+		claimTask: connect.NewClient[v1.ClaimTaskRequest, v1.ClaimTaskResponse](
+			httpClient,
+			baseURL+ControlClaimTaskProcedure,
+			connect.WithSchema(controlMethods.ByName("ClaimTask")),
+			connect.WithClientOptions(opts...),
+		),
+		releaseTask: connect.NewClient[v1.ReleaseTaskRequest, v1.ReleaseTaskResponse](
+			httpClient,
+			baseURL+ControlReleaseTaskProcedure,
+			connect.WithSchema(controlMethods.ByName("ReleaseTask")),
+			connect.WithClientOptions(opts...),
+		),
+		setTaskBlockedBy: connect.NewClient[v1.SetTaskBlockedByRequest, v1.SetTaskBlockedByResponse](
+			httpClient,
+			baseURL+ControlSetTaskBlockedByProcedure,
+			connect.WithSchema(controlMethods.ByName("SetTaskBlockedBy")),
+			connect.WithClientOptions(opts...),
+		),
+		setTaskName: connect.NewClient[v1.SetTaskNameRequest, v1.SetTaskNameResponse](
+			httpClient,
+			baseURL+ControlSetTaskNameProcedure,
+			connect.WithSchema(controlMethods.ByName("SetTaskName")),
+			connect.WithClientOptions(opts...),
+		),
+		taskFrontier: connect.NewClient[v1.TaskFrontierRequest, v1.TaskFrontierResponse](
+			httpClient,
+			baseURL+ControlTaskFrontierProcedure,
+			connect.WithSchema(controlMethods.ByName("TaskFrontier")),
+			connect.WithClientOptions(opts...),
+		),
+		listLedgers: connect.NewClient[v1.ListLedgersRequest, v1.ListLedgersResponse](
+			httpClient,
+			baseURL+ControlListLedgersProcedure,
+			connect.WithSchema(controlMethods.ByName("ListLedgers")),
 			connect.WithClientOptions(opts...),
 		),
 		listModels: connect.NewClient[v1.ListModelsRequest, v1.ListModelsResponse](
@@ -1146,6 +1228,15 @@ type controlClient struct {
 	notify                   *connect.Client[v1.NotifyRequest, v1.NotifyResponse]
 	setRouting               *connect.Client[v1.SetRoutingRequest, v1.SetRoutingResponse]
 	listTasks                *connect.Client[v1.ListTasksRequest, v1.ListTasksResponse]
+	addTasks                 *connect.Client[v1.AddTasksRequest, v1.AddTasksResponse]
+	updateTasks              *connect.Client[v1.UpdateTasksRequest, v1.UpdateTasksResponse]
+	dropTask                 *connect.Client[v1.DropTaskRequest, v1.DropTaskResponse]
+	claimTask                *connect.Client[v1.ClaimTaskRequest, v1.ClaimTaskResponse]
+	releaseTask              *connect.Client[v1.ReleaseTaskRequest, v1.ReleaseTaskResponse]
+	setTaskBlockedBy         *connect.Client[v1.SetTaskBlockedByRequest, v1.SetTaskBlockedByResponse]
+	setTaskName              *connect.Client[v1.SetTaskNameRequest, v1.SetTaskNameResponse]
+	taskFrontier             *connect.Client[v1.TaskFrontierRequest, v1.TaskFrontierResponse]
+	listLedgers              *connect.Client[v1.ListLedgersRequest, v1.ListLedgersResponse]
 	listModels               *connect.Client[v1.ListModelsRequest, v1.ListModelsResponse]
 	listExecutors            *connect.Client[v1.ListExecutorsRequest, v1.ListExecutorsResponse]
 	getRateLimitStatus       *connect.Client[v1.GetRateLimitStatusRequest, v1.GetRateLimitStatusResponse]
@@ -1310,6 +1401,51 @@ func (c *controlClient) SetRouting(ctx context.Context, req *connect.Request[v1.
 // ListTasks calls rafiki.v1.Control.ListTasks.
 func (c *controlClient) ListTasks(ctx context.Context, req *connect.Request[v1.ListTasksRequest]) (*connect.Response[v1.ListTasksResponse], error) {
 	return c.listTasks.CallUnary(ctx, req)
+}
+
+// AddTasks calls rafiki.v1.Control.AddTasks.
+func (c *controlClient) AddTasks(ctx context.Context, req *connect.Request[v1.AddTasksRequest]) (*connect.Response[v1.AddTasksResponse], error) {
+	return c.addTasks.CallUnary(ctx, req)
+}
+
+// UpdateTasks calls rafiki.v1.Control.UpdateTasks.
+func (c *controlClient) UpdateTasks(ctx context.Context, req *connect.Request[v1.UpdateTasksRequest]) (*connect.Response[v1.UpdateTasksResponse], error) {
+	return c.updateTasks.CallUnary(ctx, req)
+}
+
+// DropTask calls rafiki.v1.Control.DropTask.
+func (c *controlClient) DropTask(ctx context.Context, req *connect.Request[v1.DropTaskRequest]) (*connect.Response[v1.DropTaskResponse], error) {
+	return c.dropTask.CallUnary(ctx, req)
+}
+
+// ClaimTask calls rafiki.v1.Control.ClaimTask.
+func (c *controlClient) ClaimTask(ctx context.Context, req *connect.Request[v1.ClaimTaskRequest]) (*connect.Response[v1.ClaimTaskResponse], error) {
+	return c.claimTask.CallUnary(ctx, req)
+}
+
+// ReleaseTask calls rafiki.v1.Control.ReleaseTask.
+func (c *controlClient) ReleaseTask(ctx context.Context, req *connect.Request[v1.ReleaseTaskRequest]) (*connect.Response[v1.ReleaseTaskResponse], error) {
+	return c.releaseTask.CallUnary(ctx, req)
+}
+
+// SetTaskBlockedBy calls rafiki.v1.Control.SetTaskBlockedBy.
+func (c *controlClient) SetTaskBlockedBy(ctx context.Context, req *connect.Request[v1.SetTaskBlockedByRequest]) (*connect.Response[v1.SetTaskBlockedByResponse], error) {
+	return c.setTaskBlockedBy.CallUnary(ctx, req)
+}
+
+// SetTaskName calls rafiki.v1.Control.SetTaskName.
+func (c *controlClient) SetTaskName(ctx context.Context, req *connect.Request[v1.SetTaskNameRequest]) (*connect.Response[v1.SetTaskNameResponse], error) {
+	return c.setTaskName.CallUnary(ctx, req)
+}
+
+// TaskFrontier calls rafiki.v1.Control.TaskFrontier.
+func (c *controlClient) TaskFrontier(ctx context.Context, req *connect.Request[v1.TaskFrontierRequest]) (*connect.Response[v1.TaskFrontierResponse], error) {
+	return c.taskFrontier.CallUnary(ctx, req)
+}
+
+// ListLedgers calls rafiki.v1.Control.ListLedgers.
+func (c *controlClient) ListLedgers(ctx context.Context, req *connect.Request[v1.ListLedgersRequest]) (*connect.Response[v1.ListLedgersResponse], error) {
+	return c.listLedgers.CallUnary(ctx, req)
 }
 
 // ListModels calls rafiki.v1.Control.ListModels.
@@ -1822,6 +1958,15 @@ type ControlHandler interface {
 	Notify(context.Context, *connect.Request[v1.NotifyRequest]) (*connect.Response[v1.NotifyResponse], error)
 	SetRouting(context.Context, *connect.Request[v1.SetRoutingRequest]) (*connect.Response[v1.SetRoutingResponse], error)
 	ListTasks(context.Context, *connect.Request[v1.ListTasksRequest]) (*connect.Response[v1.ListTasksResponse], error)
+	AddTasks(context.Context, *connect.Request[v1.AddTasksRequest]) (*connect.Response[v1.AddTasksResponse], error)
+	UpdateTasks(context.Context, *connect.Request[v1.UpdateTasksRequest]) (*connect.Response[v1.UpdateTasksResponse], error)
+	DropTask(context.Context, *connect.Request[v1.DropTaskRequest]) (*connect.Response[v1.DropTaskResponse], error)
+	ClaimTask(context.Context, *connect.Request[v1.ClaimTaskRequest]) (*connect.Response[v1.ClaimTaskResponse], error)
+	ReleaseTask(context.Context, *connect.Request[v1.ReleaseTaskRequest]) (*connect.Response[v1.ReleaseTaskResponse], error)
+	SetTaskBlockedBy(context.Context, *connect.Request[v1.SetTaskBlockedByRequest]) (*connect.Response[v1.SetTaskBlockedByResponse], error)
+	SetTaskName(context.Context, *connect.Request[v1.SetTaskNameRequest]) (*connect.Response[v1.SetTaskNameResponse], error)
+	TaskFrontier(context.Context, *connect.Request[v1.TaskFrontierRequest]) (*connect.Response[v1.TaskFrontierResponse], error)
+	ListLedgers(context.Context, *connect.Request[v1.ListLedgersRequest]) (*connect.Response[v1.ListLedgersResponse], error)
 	ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error)
 	ListExecutors(context.Context, *connect.Request[v1.ListExecutorsRequest]) (*connect.Response[v1.ListExecutorsResponse], error)
 	GetRateLimitStatus(context.Context, *connect.Request[v1.GetRateLimitStatusRequest]) (*connect.Response[v1.GetRateLimitStatusResponse], error)
@@ -2047,6 +2192,60 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		ControlListTasksProcedure,
 		svc.ListTasks,
 		connect.WithSchema(controlMethods.ByName("ListTasks")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlAddTasksHandler := connect.NewUnaryHandler(
+		ControlAddTasksProcedure,
+		svc.AddTasks,
+		connect.WithSchema(controlMethods.ByName("AddTasks")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlUpdateTasksHandler := connect.NewUnaryHandler(
+		ControlUpdateTasksProcedure,
+		svc.UpdateTasks,
+		connect.WithSchema(controlMethods.ByName("UpdateTasks")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlDropTaskHandler := connect.NewUnaryHandler(
+		ControlDropTaskProcedure,
+		svc.DropTask,
+		connect.WithSchema(controlMethods.ByName("DropTask")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlClaimTaskHandler := connect.NewUnaryHandler(
+		ControlClaimTaskProcedure,
+		svc.ClaimTask,
+		connect.WithSchema(controlMethods.ByName("ClaimTask")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlReleaseTaskHandler := connect.NewUnaryHandler(
+		ControlReleaseTaskProcedure,
+		svc.ReleaseTask,
+		connect.WithSchema(controlMethods.ByName("ReleaseTask")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlSetTaskBlockedByHandler := connect.NewUnaryHandler(
+		ControlSetTaskBlockedByProcedure,
+		svc.SetTaskBlockedBy,
+		connect.WithSchema(controlMethods.ByName("SetTaskBlockedBy")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlSetTaskNameHandler := connect.NewUnaryHandler(
+		ControlSetTaskNameProcedure,
+		svc.SetTaskName,
+		connect.WithSchema(controlMethods.ByName("SetTaskName")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlTaskFrontierHandler := connect.NewUnaryHandler(
+		ControlTaskFrontierProcedure,
+		svc.TaskFrontier,
+		connect.WithSchema(controlMethods.ByName("TaskFrontier")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlListLedgersHandler := connect.NewUnaryHandler(
+		ControlListLedgersProcedure,
+		svc.ListLedgers,
+		connect.WithSchema(controlMethods.ByName("ListLedgers")),
 		connect.WithHandlerOptions(opts...),
 	)
 	controlListModelsHandler := connect.NewUnaryHandler(
@@ -2671,6 +2870,24 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlSetRoutingHandler.ServeHTTP(w, r)
 		case ControlListTasksProcedure:
 			controlListTasksHandler.ServeHTTP(w, r)
+		case ControlAddTasksProcedure:
+			controlAddTasksHandler.ServeHTTP(w, r)
+		case ControlUpdateTasksProcedure:
+			controlUpdateTasksHandler.ServeHTTP(w, r)
+		case ControlDropTaskProcedure:
+			controlDropTaskHandler.ServeHTTP(w, r)
+		case ControlClaimTaskProcedure:
+			controlClaimTaskHandler.ServeHTTP(w, r)
+		case ControlReleaseTaskProcedure:
+			controlReleaseTaskHandler.ServeHTTP(w, r)
+		case ControlSetTaskBlockedByProcedure:
+			controlSetTaskBlockedByHandler.ServeHTTP(w, r)
+		case ControlSetTaskNameProcedure:
+			controlSetTaskNameHandler.ServeHTTP(w, r)
+		case ControlTaskFrontierProcedure:
+			controlTaskFrontierHandler.ServeHTTP(w, r)
+		case ControlListLedgersProcedure:
+			controlListLedgersHandler.ServeHTTP(w, r)
 		case ControlListModelsProcedure:
 			controlListModelsHandler.ServeHTTP(w, r)
 		case ControlListExecutorsProcedure:
@@ -2928,6 +3145,42 @@ func (UnimplementedControlHandler) SetRouting(context.Context, *connect.Request[
 
 func (UnimplementedControlHandler) ListTasks(context.Context, *connect.Request[v1.ListTasksRequest]) (*connect.Response[v1.ListTasksResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ListTasks is not implemented"))
+}
+
+func (UnimplementedControlHandler) AddTasks(context.Context, *connect.Request[v1.AddTasksRequest]) (*connect.Response[v1.AddTasksResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.AddTasks is not implemented"))
+}
+
+func (UnimplementedControlHandler) UpdateTasks(context.Context, *connect.Request[v1.UpdateTasksRequest]) (*connect.Response[v1.UpdateTasksResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.UpdateTasks is not implemented"))
+}
+
+func (UnimplementedControlHandler) DropTask(context.Context, *connect.Request[v1.DropTaskRequest]) (*connect.Response[v1.DropTaskResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.DropTask is not implemented"))
+}
+
+func (UnimplementedControlHandler) ClaimTask(context.Context, *connect.Request[v1.ClaimTaskRequest]) (*connect.Response[v1.ClaimTaskResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ClaimTask is not implemented"))
+}
+
+func (UnimplementedControlHandler) ReleaseTask(context.Context, *connect.Request[v1.ReleaseTaskRequest]) (*connect.Response[v1.ReleaseTaskResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ReleaseTask is not implemented"))
+}
+
+func (UnimplementedControlHandler) SetTaskBlockedBy(context.Context, *connect.Request[v1.SetTaskBlockedByRequest]) (*connect.Response[v1.SetTaskBlockedByResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.SetTaskBlockedBy is not implemented"))
+}
+
+func (UnimplementedControlHandler) SetTaskName(context.Context, *connect.Request[v1.SetTaskNameRequest]) (*connect.Response[v1.SetTaskNameResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.SetTaskName is not implemented"))
+}
+
+func (UnimplementedControlHandler) TaskFrontier(context.Context, *connect.Request[v1.TaskFrontierRequest]) (*connect.Response[v1.TaskFrontierResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.TaskFrontier is not implemented"))
+}
+
+func (UnimplementedControlHandler) ListLedgers(context.Context, *connect.Request[v1.ListLedgersRequest]) (*connect.Response[v1.ListLedgersResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ListLedgers is not implemented"))
 }
 
 func (UnimplementedControlHandler) ListModels(context.Context, *connect.Request[v1.ListModelsRequest]) (*connect.Response[v1.ListModelsResponse], error) {

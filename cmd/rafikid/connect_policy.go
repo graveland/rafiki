@@ -127,6 +127,18 @@ var controlPolicyTable = map[string]controlPolicy{
 	// routes it to SetChildBudget (direct parentage, bounded by the caller's
 	// own remaining grant) — the agent_set_budget tool's rule.
 	"SetBudget": policyChildScoped,
+
+	// Task scopes are bound to the caller's owner.
+	"AddTasks":         policyUserOnly,
+	"UpdateTasks":      policyUserOnly,
+	"DropTask":         policyUserOnly,
+	"ClaimTask":        policyUserOnly,
+	"ReleaseTask":      policyUserOnly,
+	"SetTaskBlockedBy": policyUserOnly,
+	"SetTaskName":      policyUserOnly,
+	"TaskFrontier":     policyUserOnly,
+	"ListLedgers":      policyUserOnly,
+
 	// Rename is operator/owner only: no child credential may rename.
 	"Rename": policyUserOnly,
 	// Notify is userOnly in the table, and a token whose only capability is
