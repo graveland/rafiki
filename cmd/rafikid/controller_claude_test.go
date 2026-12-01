@@ -65,7 +65,7 @@ func TestBuildClaudeArgv_ModelResumeAndAppend(t *testing.T) {
 		"--dangerously-skip-permissions",
 		// A proxied child carries the MCP surface, so Build also disallows
 		// Claude Code's native schedulers (pkg/claudeargv.NativeSchedulerTools).
-		"--disallowedTools", "AskUserQuestion,CronCreate,CronDelete,CronList,ScheduleWakeup",
+		"--disallowedTools", "AskUserQuestion,CronCreate,CronDelete,CronList,ScheduleWakeup,SendMessage,ListAgents",
 		"--foo",
 	}
 	assert.NewAborting(t).EqDiff(want, got, "argv")

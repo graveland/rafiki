@@ -89,13 +89,13 @@ func TestBuildAlwaysDisallowsAskUserQuestion(t *testing.T) {
 // hence both fields are gated.
 func TestBuildDisallowsNativeSchedulersWithInlineMCPConfig(t *testing.T) {
 	assertPair(t, Build(Params{MCPConfig: "{}"}), "--disallowedTools",
-		"AskUserQuestion,CronCreate,CronDelete,CronList,ScheduleWakeup")
+		"AskUserQuestion,CronCreate,CronDelete,CronList,ScheduleWakeup,SendMessage,ListAgents")
 }
 
 func TestBuildDisallowsNativeSchedulersWithStagedMCPConfig(t *testing.T) {
 	assertPair(t,
 		Build(Params{MCPConfigFile: "/tmp/x.json", DisallowedTools: []string{"Bash"}}),
-		"--disallowedTools", "AskUserQuestion,Bash,CronCreate,CronDelete,CronList,ScheduleWakeup")
+		"--disallowedTools", "AskUserQuestion,Bash,CronCreate,CronDelete,CronList,ScheduleWakeup,SendMessage,ListAgents")
 }
 
 // Without the MCP surface the native schedulers stay callable: a child without
@@ -471,7 +471,7 @@ func TestBuildRafikiWorkspaceDisallowsExactlyTheList(t *testing.T) {
 	values := countDisallowed(rafiki)
 	c.Require().Eq(1, len(values), "argv %v: want exactly one --disallowedTools element, got", rafiki)
 	names := strings.Split(values[0], ",")
-	for _, want := range append([]string{"AskUserQuestion"}, append(slices.Clone(NativeSchedulerTools), RafikiWorkspaceDisallowed...)...) {
+	for _, want := range append([]string{"AskUserQuestion"}, append(slices.Clone(NativeSchedulerTools), append(slices.Clone(NativePeerTools), RafikiWorkspaceDisallowed...)...)...) {
 		c.Contains(names, want, "--disallowedTools value %q", values[0])
 	}
 

@@ -124,6 +124,13 @@ const ReplayUserMessages = "--replay-user-messages"
 // scheduler, so a skill that says "CronCreate" maps onto the only one on offer.
 var NativeSchedulerTools = []string{"CronCreate", "CronDelete", "CronList", "ScheduleWakeup"}
 
+// NativePeerTools are Claude Code's own cross-session messaging tools. They
+// address any local Claude session by a generated name that carries no rafiki
+// identity or owner, so a note can land on an unrelated session. A daemon-managed
+// child that carries the MCP surface talks to other agents through rafiki's
+// agent_* tools, which are owner- and subtree-scoped.
+var NativePeerTools = []string{"SendMessage", "ListAgents"}
+
 // RafikiWorkspaceDisallowed are Claude Code's local-effect built-ins (claude-cli
 // 2.1.321). A rafiki workspace-tools child must have none of them: each would
 // act on the launch host without naming an executor.
@@ -303,6 +310,7 @@ func Build(p Params) []string {
 		// or staged (Stage) — so gate on either field; see NativeSchedulerTools.
 		if p.MCPConfig != "" || p.MCPConfigFile != "" {
 			disallowed = append(disallowed, NativeSchedulerTools...)
+			disallowed = append(disallowed, NativePeerTools...)
 		}
 		// See RafikiWorkspaceDisallowed: the replacements live on an executor, so
 		// the local-effect built-ins must not be on offer. One flag carries all of
