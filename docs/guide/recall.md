@@ -110,7 +110,13 @@ are always the caller's own, admin included. Reading, listing or changing
 saved memories requires a user owner, so those operations are unavailable on a
 token-less local Unix-socket profile.
 
+The case-sensitive root `shared` is reserved. Do not use it or its descendants
+for memory keys, memory watches, or `rafiki recall --under`.
+
 ## Project task ledgers
+
+Do not use `shared` or its descendants as ledger scopes. A new task also cannot
+be added to a ledger with an exact `auto-load` label anywhere in its scope.
 
 The [cockpit tree browser](cockpit.md#browsing-memories) can browse and edit
 these ledgers when the profile has a user owner. Task-only scopes are visible

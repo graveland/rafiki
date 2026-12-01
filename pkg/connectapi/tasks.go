@@ -189,7 +189,7 @@ func taskRPCError(err error) error {
 		return connect.NewError(connect.CodeAlreadyExists, err)
 	case errors.Is(err, tasks.ErrInvalidStatus), errors.Is(err, tasks.ErrDropReason), errors.Is(err, tasks.ErrCycle),
 		errors.Is(err, tasks.ErrCrossLedger), errors.Is(err, tasks.ErrBadName), errors.Is(err, tasks.ErrEmptyAssignee),
-		errors.Is(err, recall.ErrInvalidPath), errors.Is(err, errTaskSelectors), errors.Is(err, errTaskCursor):
+		errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrReservedPath), errors.Is(err, errTaskSelectors), errors.Is(err, errTaskCursor):
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	default:
 		return unmappedErr(err, "surface", "task ledger")
@@ -218,7 +218,7 @@ func taskRows(rows []tasks.Task) []*rafikiv1.TaskRow {
 func withTaskLedger[T any](ctx context.Context, s *Server, scope string, writePath bool, run func(context.Context, TaskLedgerBinding, tasks.Ledger) (*T, error)) (*connect.Response[T], error) {
 	validate := recall.ValidPath
 	if writePath {
-		validate = recall.ValidWritePath
+		validate = recall.ValidLedgerScope
 	}
 	if err := validate(scope); err != nil {
 		return nil, taskRPCError(err)

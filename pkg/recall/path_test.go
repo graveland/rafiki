@@ -43,3 +43,26 @@ func TestValidPathConversationRoot(t *testing.T) {
 		c.True(errors.Is(err, ErrInvalidPath) && strings.Contains(err.Error(), "under child the second label must be a child id (c_...)"), "invalid child root %q: %v", path, err)
 	}
 }
+
+func TestValidPathRefusesShared(t *testing.T) {
+	c := assert.NewAborting(t)
+	for _, path := range []string{"shared", "shared.x"} {
+		c.ErrorIs(ValidPath(path), ErrReservedPath, "path %q", path)
+	}
+	for _, path := range []string{"sharedx", "Shared", "a.shared"} {
+		c.NoError(ValidPath(path), "path %q", path)
+	}
+}
+
+func TestValidLedgerScopeRefusesAutoLoad(t *testing.T) {
+	c := assert.NewAborting(t)
+	for _, scope := range []string{"projects.x.auto-load", "user.auto-load.y", "auto-load"} {
+		c.ErrorIs(ValidLedgerScope(scope), ErrInvalidPath, "ledger %q", scope)
+		c.NoError(ValidPath(scope), "legacy ledger %q remains addressable", scope)
+	}
+	for _, scope := range []string{"projects.x", "projects.auto-loader", "projects.Auto-load"} {
+		c.NoError(ValidLedgerScope(scope), "ledger %q", scope)
+	}
+	c.ErrorIs(ValidLedgerScope("shared.x"), ErrReservedPath)
+	c.ErrorIs(ValidLedgerScope("child.legacy"), ErrInvalidPath)
+}

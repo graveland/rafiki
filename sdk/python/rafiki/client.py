@@ -862,7 +862,9 @@ class Client:
         containment, ``verified_since`` bounds verification time, and
         ``exclude_expired`` excludes expired memories. A child credential
         searches its OWNER's own rows, never
-        other users'. Each hit's ``id`` is the key ``recall_context`` expands."""
+        other users'. Each hit's ``id`` is the key ``recall_context`` expands.
+        The daemon rejects ``under="shared"`` and ``under="shared.<label>"`` with
+        ``invalid_argument``."""
         req = _gen.control_pb.RecallRequest(
             query=query,
             sources=list(sources or []),
@@ -919,6 +921,9 @@ class Client:
     def add_tasks(
         self, ledger: str, items: Iterable[_gen.control_pb.NewTaskItem], *, parent: str = "",
     ) -> list[_gen.control_pb.TaskRow]:
+        """Append tasks. The daemon rejects scopes rooted at ``shared`` and
+        scopes containing an exact ``auto-load`` label with ``invalid_argument``.
+        """
         req = _gen.control_pb.AddTasksRequest(ledger=ledger, items=list(items), parent=parent)
         return self._call("AddTasks", req, _gen.control_pb.AddTasksResponse).tasks
 
@@ -1039,7 +1044,8 @@ class Client:
         """Save or replace a memory at ``(path, name)`` under the caller's
         owner. ``meta`` is any JSON-serialisable object (default ``{}``).
         A body over 16,384 bytes returns InvalidArgument. Use ``meta["ref"]``
-        to point to a larger document. Puts under ``child`` require
+        to point to a larger document. Paths rooted at ``shared`` return
+        ``invalid_argument``. Puts under ``child`` require
         ``child.c_<id>``; reads, listings, and deletes accept legacy paths.
         A put replaces the live row in place, sets expiry (None clears it), and refreshes
         verification. An identical put leaves the update timestamp unchanged.

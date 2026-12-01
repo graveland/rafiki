@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/recall"
@@ -1609,4 +1610,34 @@ func TestStoreExtractCursorsForTargetsTheGivenConversations(t *testing.T) {
 	none, err := st.ExtractCursorsFor(ctx, recall.ExcludedEntrypoints, nil)
 	ck.Require().NoError(err, "no ids")
 	ck.Empty(none, "no ids, no cursors")
+}
+
+func TestMemoryStoreRefusesSharedRowsByConstraint(t *testing.T) {
+	_, pool := testStore(t)
+	c := assert.NewAborting(t)
+	owner := insertUser(t, pool, "owner")
+	const insert = `INSERT INTO conversations.memory (owner_user_id, path, name, body)
+		VALUES ($1::uuid, $2::text::ltree, 'note', $3)`
+	_, err := pool.Exec(t.Context(), insert, owner, "shared.x", "short body")
+	pgErr := c.ErrorAs[*pgconn.PgError](err)
+	c.Eq("23514", pgErr.Code)
+	c.Eq("memory_shared_reserved", pgErr.ConstraintName)
+	c.ErrorIs(mapMemoryWriteError(err), recall.ErrReservedPath)
+
+	_, err = pool.Exec(t.Context(), insert, owner, "projects.x", strings.Repeat("x", 16385))
+	pgErr = c.ErrorAs[*pgconn.PgError](err)
+	c.Eq("23514", pgErr.Code)
+	c.NotErrorIs(mapMemoryWriteError(err), recall.ErrReservedPath)
+	c.ErrorIs(mapMemoryWriteError(err), err, "retain the unrelated CHECK error")
+}
+
+func TestRecallSearchRefusesSharedUnder(t *testing.T) {
+	// No pool is needed: both search entry points refuse the prefix before SQL.
+	st := &Store{}
+	c := assert.NewAborting(t)
+	q := recall.SearchQuery{Under: "shared", Text: "needle"}
+	_, err := st.SearchBM25(t.Context(), q, recall.SourceMemory)
+	c.ErrorIs(err, recall.ErrReservedPath, "BM25 search")
+	_, err = st.SearchVector(t.Context(), q, recall.SourceMemory, "model", []float32{1})
+	c.ErrorIs(err, recall.ErrReservedPath, "vector search")
 }

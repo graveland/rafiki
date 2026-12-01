@@ -86,7 +86,7 @@ func (t taskToolBinding) ledger(verb, scope string, write bool) (tasks.Ledger, e
 	}
 	valid := recall.ValidPath
 	if write {
-		valid = recall.ValidWritePath
+		valid = recall.ValidLedgerScope
 	}
 	if err := valid(scope); err != nil {
 		return tasks.Ledger{}, fmt.Errorf("%s: ledger: %w", verb, err)

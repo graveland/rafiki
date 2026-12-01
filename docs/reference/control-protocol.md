@@ -1022,8 +1022,11 @@ has no user owner. A rejected secret does not inherit local socket trust.
 An ownerless fundi agent can still use its in-process task tools, but only
 for its exact `child.<child_id>` ledger. Use a user-owned project and spawn
 with that user's credential for collaboration. `AddTasks` requires a child
-ID as the second label for new scopes under `child`; legacy paths remain
-readable.
+ID as the second label for new scopes under `child`; legacy child paths remain
+readable. The case-sensitive root `shared` is reserved for all explicit ledger
+scopes and prefixes. `AddTasks` also refuses any scope with an exact `auto-load`
+label, but that label alone does not block access to an existing ledger. These
+refusals use `CodeInvalidArgument`.
 
 With `owner_child_id`, `ListTasks` selects the child's own ledger even before
 a conversation exists. With `conversation_id` it resolves the child's whole
@@ -1064,6 +1067,12 @@ The other ledger subcommands are `status REF STATUS`, `drop REF REASON`,
 `claim REF`, `release REF`, and `name REF NAME`; each takes `--ledger`.
 For `ledgers`, the positional argument or `--ledger` is a discovery prefix,
 not an exact ledger selector.
+
+### Memory paths and reserved prefixes
+
+Memory RPCs, `WatchTree`, and recall's `under` filter refuse `shared` and its
+descendants with `CodeInvalidArgument`. The first label must match exactly:
+`Shared`, `sharedx`, and `a.shared` are not reserved.
 
 ### Memory tree pages
 

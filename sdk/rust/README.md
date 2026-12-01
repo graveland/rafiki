@@ -599,6 +599,9 @@ aws-lc-rs and native-tls.
 
 ## Control memory requests
 
+The daemon returns `invalid_argument` for explicit memory keys, watch prefixes,
+and recall `under` filters rooted at the exact label `shared`.
+
 A put with a body over 16,384 bytes returns `InvalidArgument`; use `meta.ref`
 to point to a larger document. Puts under `child` require `child.c_<id>`,
 while reads, tree listings, and deletes still accept bare `child` and legacy
@@ -657,6 +660,10 @@ subscription, even when no change has arrived. It does not change the SDK
 event stream.
 
 ### Task ledgers
+
+The daemon rejects explicit ledger scopes and prefixes rooted at `shared`.
+`AddTasks` also rejects an exact `auto-load` label anywhere in the scope.
+These refusals return `invalid_argument`.
 
 `ListTasks` accepts `ledger` for an exact scope or `scope_under` for a subtree
 in the caller's own task namespace. A per-child secret without a user owner

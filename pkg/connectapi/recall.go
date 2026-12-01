@@ -89,7 +89,7 @@ func recallError(err error) error {
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, recall.ErrExists):
 		return connect.NewError(connect.CodeAlreadyExists, err)
-	case errors.Is(err, recall.ErrTreePage), errors.Is(err, recall.ErrSourceID), errors.Is(err, recall.ErrMemoryID), errors.Is(err, recall.ErrExpectedCount), errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrNoOwner), errors.Is(err, recall.ErrBodyTooLarge),
+	case errors.Is(err, recall.ErrTreePage), errors.Is(err, recall.ErrSourceID), errors.Is(err, recall.ErrMemoryID), errors.Is(err, recall.ErrExpectedCount), errors.Is(err, recall.ErrInvalidPath), errors.Is(err, recall.ErrReservedPath), errors.Is(err, recall.ErrNoOwner), errors.Is(err, recall.ErrBodyTooLarge),
 		errors.Is(err, recall.ErrEditNoMatch), errors.Is(err, recall.ErrEditAmbiguous),
 		errors.Is(err, recall.ErrEditNoop), errors.Is(err, recall.ErrEditEmptyMatch):
 		return connect.NewError(connect.CodeInvalidArgument, err)

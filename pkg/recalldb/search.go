@@ -81,6 +81,11 @@ func hitLimit(q recall.SearchQuery) int {
 // score: matches are strictly negative, non-matches exactly 0, so ASC order
 // plus `< 0` yields best matches first.
 func (s *Store) SearchBM25(ctx context.Context, q recall.SearchQuery, src recall.Source) ([]recall.Hit, error) {
+	if q.Under != "" {
+		if err := recall.ValidPath(q.Under); err != nil {
+			return nil, err
+		}
+	}
 	if src != recall.SourceMemory && !q.Scope.Valid() {
 		return nil, recall.ErrInvalidScope
 	}
@@ -164,6 +169,11 @@ func (s *Store) searchBM25Memory(ctx context.Context, q recall.SearchQuery, limi
 // typmods cannot be bound; vec travels as a bind param in pgvector text
 // format. Snippet is the head of the text (no term to centre on).
 func (s *Store) SearchVector(ctx context.Context, q recall.SearchQuery, src recall.Source, model string, vec []float32) ([]recall.Hit, error) {
+	if q.Under != "" {
+		if err := recall.ValidPath(q.Under); err != nil {
+			return nil, err
+		}
+	}
 	if src != recall.SourceMemory && !q.Scope.Valid() {
 		return nil, recall.ErrInvalidScope
 	}

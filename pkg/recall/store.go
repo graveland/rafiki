@@ -313,4 +313,5 @@ var (
 	ErrNoOwner      = errors.New("recall: no owner")
 	ErrNotFound     = errors.New("recall: not found")
 	ErrInvalidPath  = errors.New("recall: invalid memory path")
+	ErrReservedPath = errors.New("recall: the shared prefix is reserved")
 )

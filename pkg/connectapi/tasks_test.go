@@ -12,6 +12,7 @@ import (
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/tasks"
 
 	"github.com/multigres/testkit/assert"
@@ -235,4 +236,26 @@ func TestTaskLegacyChildScopeRemainsReadable(t *testing.T) {
 		Ledger: ledger.Scope, Items: []*rafikiv1.NewTaskItem{{Content: "new"}},
 	}))
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+}
+
+func TestTaskLedgerScopeRefusesAutoLoad(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := tasks.NewMemoryStore()
+	var s Server
+	s.SetTaskLedgerSource(func(context.Context) TaskLedgerBinding {
+		return TaskLedgerBinding{Store: store, OwnerUserID: "owner"}
+	})
+	for _, tc := range []struct {
+		scope string
+		want  error
+	}{
+		{"projects.x.auto-load", recall.ErrInvalidPath},
+		{"shared.x", recall.ErrReservedPath},
+	} {
+		_, err := s.AddTasks(t.Context(), connect.NewRequest(&rafikiv1.AddTasksRequest{
+			Ledger: tc.scope, Items: []*rafikiv1.NewTaskItem{{Content: "new"}},
+		}))
+		c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "ledger %q", tc.scope)
+		c.ErrorIs(err, tc.want, "ledger %q", tc.scope)
+	}
 }

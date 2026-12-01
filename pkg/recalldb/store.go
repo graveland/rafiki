@@ -241,11 +241,20 @@ func writeMemory(ctx context.Context, db memoryQuerier, query, owner string, m r
 	}
 	out, err := scanMemory(db.QueryRow(ctx, query+` RETURNING `+memoryColumns+`, coalesce(old.version = new.version, false)`,
 		owner, m.Path, m.Name, m.Body, m.Meta, m.ValidUntil, m.Version, w.ChildID, w.ConversationID), true)
+	return out, mapMemoryWriteError(err)
+}
+
+func mapMemoryWriteError(err error) error {
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "memory_live_key" {
-		return recall.Memory{}, recall.ErrExists
+	if errors.As(err, &pgErr) {
+		switch {
+		case pgErr.Code == "23505" && pgErr.ConstraintName == "memory_live_key":
+			return recall.ErrExists
+		case pgErr.Code == "23514" && pgErr.ConstraintName == "memory_shared_reserved":
+			return recall.ErrReservedPath
+		}
 	}
-	return out, err
+	return err
 }
 
 func lockMemory(ctx context.Context, tx pgx.Tx, owner, path, name string) (recall.Memory, error) {

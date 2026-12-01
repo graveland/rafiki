@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/tasks"
 
 	"github.com/multigres/testkit/assert"
@@ -185,4 +186,20 @@ func TestTaskUpdateResolutionWritesMemory(t *testing.T) {
 	a.StrContains(out.Text, "1 ☐ parent")
 	a.Eq("projects.demo.tasks.1", binding.putPath)
 	a.Eq("Parent note", binding.putBody)
+}
+
+func TestTaskLedgerScopeRefusesAutoLoad(t *testing.T) {
+	reg := DefaultBlueprint.MaterializeAll(ToolOpts{Tasks: tasks.NewMemoryStore(), OwnerUserID: "owner"})
+	c := assert.NewAborting(t)
+	for _, tc := range []struct {
+		scope string
+		want  error
+	}{
+		{"projects.x.auto-load", recall.ErrInvalidPath},
+		{"shared.x", recall.ErrReservedPath},
+	} {
+		_, err := reg.Execute(t.Context(), "task_add", json.RawMessage(
+			`{"ledger":"`+tc.scope+`","items":[{"content":"new"}]}`))
+		c.ErrorIs(err, tc.want, "ledger %q", tc.scope)
+	}
 }

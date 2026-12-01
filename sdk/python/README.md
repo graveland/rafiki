@@ -475,6 +475,10 @@ uv run --frozen pytest` (pytest is a dev dependency in `pyproject.toml`, so
 
 ### Task ledgers
 
+The daemon rejects explicit ledger scopes and prefixes rooted at `shared`.
+`AddTasks` also rejects an exact `auto-load` label anywhere in the scope.
+These refusals return `invalid_argument`.
+
 `ListTasks` accepts `ledger` for an exact scope or `scope_under` for a subtree
 in the caller's own task namespace. A per-child secret without a user owner
 cannot authenticate; the local socket without a token keeps operator access.

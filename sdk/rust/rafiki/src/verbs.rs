@@ -67,6 +67,7 @@ impl Client {
         self.unary("MemoryTree", req).await
     }
 
+    /// Paths rooted at the exact label `shared` are refused with `invalid_argument`.
     /// Requires `expect_version`. Explicit `Some(0)` with no ID creates only.
     /// A positive version alone cannot detect replacement at the same version;
     /// also pass `expect_memory_id` to bind a write to the fetched row. An older
