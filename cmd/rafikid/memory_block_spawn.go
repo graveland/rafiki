@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"connectrpc.com/connect"
+
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/fundi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
@@ -106,6 +108,11 @@ func spawnProjectFacts(ctx context.Context, lookup projectFactsLookup) (projectc
 	switch {
 	case ctx.Err() != nil:
 		return projectctx.Facts{}, ctx.Err()
+	case errors.Is(err, context.DeadlineExceeded) || connect.CodeOf(err) == connect.CodeDeadlineExceeded:
+		// Connect forwards a relative timeout; the peer's deadline response
+		// can arrive before the daemon's context expires. Return only the
+		// canonical category, not the executor's message.
+		return projectctx.Facts{}, context.DeadlineExceeded
 	case err != nil:
 		// A remote transport or local git error can contain connection or
 		// working-directory details. The prompt only needs the failure class.

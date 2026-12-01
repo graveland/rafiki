@@ -694,6 +694,10 @@ regardless of which selector was used. With all slots occupied, the handler
 returns `ResourceExhausted` without queueing work. Cancellation ends the RPC
 but cannot interrupt a stuck filesystem call; its slot is held until it returns.
 At spawn, the daemon allows three seconds before opening the memory snapshot.
+If either the daemon's deadline expires or the executor reports
+`DeadlineExceeded`, the user-only memory block gets the same timeout category.
+Other executor failures use a generic category; peer error text is never
+included in the block.
 Daraja-hosted Claude children send their cwd to their launch executor without
 allocating a workspace. If an older executor rejects or ignores `workdir`, an
 error or an empty response `cwd` results in user-only memories with a problem

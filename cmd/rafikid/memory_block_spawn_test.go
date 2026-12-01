@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -241,9 +242,13 @@ type hungMemoryFacts struct {
 func (h hungMemoryFacts) ProjectFacts(ctx context.Context, _ *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error) {
 	select {
 	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, connect.NewError(connect.CodeDeadlineExceeded, ctx.Err())
+		}
+		return nil, connect.NewError(connect.CodeCanceled, ctx.Err())
 	case <-h.stop:
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("fixture stopped"))
 	}
-	return nil, connect.NewError(connect.CodeUnavailable, errors.New("fixture stopped"))
 }
 
 func TestMemoryBlockSandboxSkipsLookup(t *testing.T) {
@@ -276,6 +281,30 @@ type memoryFactsRPCClient struct {
 func (f memoryFactsRPCClient) ProjectFacts(ctx context.Context) (projectctx.Facts, error) {
 	_, err := f.rpc.ProjectFacts(ctx, connect.NewRequest(&executorpb.ProjectFactsRequest{WorkspaceId: "ws"}))
 	return projectctx.Facts{}, err
+}
+
+// A typed remote deadline can arrive before the daemon's timer fires.
+// Exercise that ordering without a race, including a misleading non-timeout
+// message that must not be classified by its text or leaked into a prompt.
+func TestMemoryBlockProjectFactsErrorClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code connect.Code
+		want error
+	}{
+		{"remote timeout", connect.CodeDeadlineExceeded, context.DeadlineExceeded},
+		{"unavailable with timeout text", connect.CodeUnavailable, errNoProjectExecutor},
+		{"saturated", connect.CodeResourceExhausted, errNoProjectExecutor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			_, err := spawnProjectFacts(t.Context(), func(ctx context.Context) (projectctx.Facts, error) {
+				ck.NoError(ctx.Err()) // The daemon's own deadline has not expired.
+				return projectctx.Facts{}, fmt.Errorf("executor project facts: %w", connect.NewError(tc.code, errors.New("context deadline exceeded: private executor detail")))
+			})
+			ck.Eq(tc.want.Error(), err.Error()) // No wrapped peer text may reach rendering.
+		})
+	}
 }
 
 func TestMemoryBlockHungExecutorFallsBack(t *testing.T) {
