@@ -1,15 +1,21 @@
 package executor
 
 import (
+	"bytes"
+	"context"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/executorpb"
+	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 )
 
 func TestProjectFactsReadsProvisionedWorkdir(t *testing.T) {
@@ -56,6 +62,65 @@ func TestProjectFactsReadsProvisionedWorkdir(t *testing.T) {
 	c.Eq(workdir, msg.Markers[0].GetDir())
 	c.Eq("CLAUDE.md", msg.Markers[0].GetFile())
 	c.Eq("marked", msg.Markers[0].GetSlug())
+}
+
+func TestProjectFactsRedactsNonDirectoryWorkdirError(t *testing.T) {
+	c := assert.NewCollecting(t)
+	root := t.TempDir()
+	workdir := filepath.Join(root, "private-workdir")
+	c.Require().NoError(os.Mkdir(workdir, 0o700))
+	s := NewServer(Options{Root: root, NoLSP: true})
+	defer func() { _ = s.Close() }()
+	prov, err := s.Provision(t.Context(), connect.NewRequest(&executorpb.ProvisionRequest{
+		ChildId: "c_test", Workdir: workdir,
+	}))
+	c.Require().NoError(err)
+
+	// Provision validates the workdir, but it can be replaced before the lookup.
+	c.Require().NoError(os.Remove(workdir))
+	c.Require().NoError(os.WriteFile(workdir, nil, 0o600))
+
+	var logs bytes.Buffer
+	captureSlog(t, &logs)
+	_, handler := executorpbconnect.NewExecutorServiceHandler(s, connect.WithInterceptors(NewRPCInterceptor()))
+	httpServer := httptest.NewServer(handler)
+	defer httpServer.Close()
+	client := executorpbconnect.NewExecutorServiceClient(httpServer.Client(), httpServer.URL)
+	_, err = client.ProjectFacts(t.Context(), connect.NewRequest(&executorpb.ProjectFactsRequest{
+		WorkspaceId: prov.Msg.GetWorkspaceId(),
+	}))
+	httpServer.Close()
+
+	c.Require().Eq(connect.CodeInternal, connect.CodeOf(err))
+	c.False(strings.Contains(err.Error(), filepath.Base(workdir)), "RPC error must not disclose the workdir")
+	entry := parseLogLine(t, logs.String())
+	c.Eq(executorpbconnect.ExecutorServiceProjectFactsProcedure, entry["rpc"])
+	c.Eq("internal", entry["code"])
+	c.False(strings.Contains(logs.String(), filepath.Base(workdir)), "RPC log must not disclose the workdir")
+}
+
+func TestProjectFactsMapsContextErrors(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s := NewServer(Options{Root: t.TempDir(), NoLSP: true})
+	defer func() { _ = s.Close() }()
+	prov, err := s.Provision(t.Context(), connect.NewRequest(&executorpb.ProvisionRequest{ChildId: "c_test"}))
+	c.Require().NoError(err)
+	req := connect.NewRequest(&executorpb.ProjectFactsRequest{WorkspaceId: prov.Msg.GetWorkspaceId()})
+
+	// Call the handler directly so a transport cannot return its own context
+	// error before the lookup runs. A past deadline needs no sleeps or test seam.
+	t.Run("deadline", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancel()
+		_, err := s.ProjectFacts(ctx, req)
+		assert.NewCollecting(t).Eq(connect.CodeDeadlineExceeded, connect.CodeOf(err))
+	})
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := s.ProjectFacts(ctx, req)
+		assert.NewCollecting(t).Eq(connect.CodeCanceled, connect.CodeOf(err))
+	})
 }
 
 func TestProjectFactsRejectsUnknownWorkspace(t *testing.T) {
