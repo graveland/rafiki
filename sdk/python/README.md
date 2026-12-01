@@ -168,6 +168,7 @@ with closing(c.watch_tree("infra")) as changes:
     for change in changes:
         print(change.op, change.path, change.name)
         break  # closing the generator cancels the stream
+# Refresh the tree after reconnecting; changes are not replayed.
 row = c.memory_put("infra", "notes", "body", meta={"tag": "x"}, expect_version=0, valid_until=dt)
 row = c.memory_edit("infra", "notes", "body", "new text")  # exact, unique match
 row = c.memory_append("infra", "notes", "a second line")
@@ -295,6 +296,10 @@ for msg in c.receive():                        # the inbox, streamed
         break                                  # ends the stream (and the run)
     print(msg.text.text, msg.text.message_ids)
 ```
+
+The optional `Rafiki-Watch-Ready: 1` HTTP response header signals a successful
+watch subscription, even when no change has arrived. `watch_tree` yields only
+change events.
 
 A put with a body over 16,384 bytes returns `InvalidArgument`; use `meta.ref`
 to point to a larger document. Put, move/copy destinations, and append

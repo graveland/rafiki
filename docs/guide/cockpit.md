@@ -227,9 +227,10 @@ limit which descendants the server checks for the time filter. If there is
 no selected path, `n` asks for `path/name`.
 
 Paths also show their subtree task count, even when they contain no memories.
-In All mode, expand an exact ledger to see its status counts, marked frontier
-shortcuts (`*`) and the numeric task tree. Completed and dropped branches are
-hidden by default; `a` toggles them. Task pages contain up to 200 rows and use
+In All mode, expand an exact ledger to see its status counts, up to 200 marked
+frontier shortcuts (`*`) and the numeric task tree. Completed and dropped
+branches are hidden by default; `a` toggles them. Task pages contain up to 200
+rows and use
 those same movement and edge rules, without a load-more row. A selected task
 shows its handle, name, status, assignee, blockers, metadata and a non-stamping
 outline of memories under `<scope>.tasks.<handle>`.
@@ -243,9 +244,11 @@ outline of memories under `<scope>.tasks.<handle>`.
 | `+` | Add a child task by entering its content |
 
 While the browser is open it watches for memory and task changes. A 250 ms
-pause coalesces a burst into refreshes of the affected open levels. A refreshed
-level starts at page one; move toward the end to recover later pages. Watch
-errors show one notice per outage and retry from one second up to 30 seconds.
+pause coalesces a burst into refreshes of the affected open levels. During
+continuous writes, the browser starts a refresh after at most one second of
+debouncing. A refreshed level starts at page one; move toward the end to
+recover later pages. Watch errors show one notice per outage and retry from one
+second up to 30 seconds.
 Closing the browser cancels the watch and any pending retry. Use a user-token
 profile for owner-bound ledgers, including ledger edits.
 

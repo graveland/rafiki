@@ -13,22 +13,24 @@ import (
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
 type treeLiveTestControl struct {
 	treeTestControl
-	watching  chan string
-	done      chan struct{}
-	changes   chan *rafikiv1.TreeChange
-	failFirst bool
-	opens     atomic.Int32
+	watching chan string
+	done     chan struct{}
+	changes  chan *rafikiv1.TreeChange
+	refusals int32
+	opens    atomic.Int32
 }
 
 func (s *treeLiveTestControl) WatchTree(ctx context.Context, req *connect.Request[rafikiv1.WatchTreeRequest], stream *connect.ServerStream[rafikiv1.TreeChange]) error {
-	if s.opens.Add(1) == 1 && s.failFirst {
-		return connect.NewError(connect.CodeUnavailable, errors.New("first call fails"))
+	if s.opens.Add(1) <= s.refusals {
+		return connect.NewError(connect.CodeUnavailable, errors.New("subscription refused"))
 	}
 	defer close(s.done)
+	stream.ResponseHeader().Set(protocol.WatchTreeReadyHeader, "1")
 	if err := stream.Send(nil); err != nil {
 		return err
 	}
@@ -122,11 +124,32 @@ func TestTreeBrowserWatchBackoffCapsAndStopsOnClose(t *testing.T) {
 	ck.Nil(delayed(), "cancelled browser does not open another stream")
 }
 
-func TestTreeBrowserWatchRetryRefreshesAfterQuietReconnect(t *testing.T) {
+func TestTreeBrowserLiveRefreshesDuringSustainedChanges(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := &treeTestControl{paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 1}}}
+	c := openTreeTestCockpit(t, s)
+	start := time.Unix(1000, 0)
+	ck.NotNil(c.markTreeStale("work", false, start))
+	for i := 1; i <= 10; i++ {
+		ck.Nil(c.markTreeStale("work", false, start.Add(time.Duration(i)*100*time.Millisecond)), "only one timer in a burst")
+	}
+	ck.Len(s.pathCalls, 1)
+	s.paths[0].Memories = 2
+	refresh := c.refreshStaleTree(treeLiveTick{c.tree}, start.Add(time.Second))
+	ck.NotNil(refresh)
+	reply, ok := refresh().(treeReadMsg)
+	ck.True(ok, "sustained changes must dispatch a read at the one-second cap, not rearm the timer")
+	ck.Len(s.pathCalls, 2)
+	c.Update(reply)
+	ck.Eq(int64(2), c.tree.current().node.total)
+	ck.NotNil(c.markTreeStale("work", false, start.Add(1100*time.Millisecond)), "next burst starts a fresh window")
+}
+
+func TestTreeBrowserWatchRefusalsThenQuietRecovery(t *testing.T) {
 	ck := assert.NewAborting(t)
 	s := &treeLiveTestControl{
 		watching: make(chan string, 1), done: make(chan struct{}),
-		changes: make(chan *rafikiv1.TreeChange), failFirst: true,
+		changes: make(chan *rafikiv1.TreeChange), refusals: 3,
 	}
 	c := newTreeTestCockpit(t, s)
 	_, open := c.Update(tea.KeyPressMsg{Code: 'z', Mod: tea.ModCtrl})
@@ -136,18 +159,38 @@ func TestTreeBrowserWatchRetryRefreshesAfterQuietReconnect(t *testing.T) {
 	_, retry := c.Update(receive())
 	ck.NotNil(retry)
 	ck.StrContains(c.notice, "retrying")
-	// The mounted watch flushes headers without sending an event. Gap recovery
-	// must not wait for a new mutation to occur after reconnection.
+	ck.Eq(time.Second, c.tree.live.retry)
+	c.notice = "unchanged"
+	for _, backoff := range []time.Duration{2 * time.Second, 4 * time.Second} {
+		// Use a short delay to run the real retry handshake without sleeping
+		// through the model's full backoff.
+		_, receive = c.Update(c.openTreeWatch(time.Nanosecond)())
+		ck.NotNil(receive)
+		msg, ok := receive().(treeWatchEvent)
+		ck.True(ok, "refusal must only read the error, not start a refresh")
+		ck.Eq(connect.CodeUnavailable, connect.CodeOf(msg.err))
+		_, retry = c.Update(msg)
+		ck.NotNil(retry)
+		ck.Eq(backoff, c.tree.live.retry)
+		ck.Eq("unchanged", c.notice)
+		ck.True(c.tree.live.deadline.IsZero(), "no refresh on RPC refusal")
+	}
+	// The server now flushes ready headers without sending an event.
+	reconnect := c.openTreeWatch(time.Nanosecond)
 	retried := make(chan tea.Msg, 1)
-	go func() { retried <- retry() }()
+	go func() { retried <- reconnect() }()
 	select {
 	case msg := <-retried:
 		_, next := c.Update(msg)
 		ck.NotNil(next)
 		pending, ok := next().(tea.BatchMsg)
-		ck.True(ok, "reconnect arms a refresh alongside the next receive")
+		ck.True(ok, "quiet reconnect arms one refresh alongside the next receive")
 		ck.Len(pending, 2)
 		ck.True(c.tree.live.all)
+		ck.Eq(time.Duration(0), c.tree.live.retry, "healthy quiet stream resets backoff")
+		runTreeTestCmd(c, c.refreshStaleTree(treeLiveTick{c.tree}, c.tree.live.deadline))
+		ck.Len(s.pathCalls, 2, "recovery takes one fresh root snapshot")
+		ck.True(c.tree.live.deadline.IsZero())
 	case <-time.After(4 * time.Second):
 		ck.True(false, "quiet reconnect did not finish opening")
 	}

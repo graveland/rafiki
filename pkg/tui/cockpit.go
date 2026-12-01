@@ -2358,7 +2358,7 @@ func (c *Cockpit) applyTreeMutation(msg treeMutationResult) tea.Cmd {
 		c.treeAsk = msg.ask
 	case msg.taskScope != "":
 		c.setNotice(msg.notice)
-		return c.markTreeStale(msg.taskScope, true)
+		return c.markTreeStale(msg.taskScope, true, time.Now())
 	default:
 		for _, id := range msg.retire {
 			delete(c.tree.marked, id)

@@ -628,7 +628,10 @@ is `None` and `deleted` reports the number tombstoned.
 The generated Control types include `WatchTreeRequest` and `TreeChange` for
 the live owner-scoped `WatchTree` stream. Pass a path prefix or omit it to
 watch the entire tree. Subtree deletions also reach prefixes below the deleted
-root. Refresh the tree after reconnecting; changes are not replayed.
+root. Refresh the tree after reconnecting; changes are not replayed. At the
+HTTP layer, `Rafiki-Watch-Ready: 1` is an optional response header sent after
+subscription, even when no change has arrived. It does not change the SDK
+event stream.
 
 ### Task ledgers
 

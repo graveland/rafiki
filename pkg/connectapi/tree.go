@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
@@ -48,7 +49,9 @@ func (s *Server) WatchTree(ctx context.Context, req *connect.Request[rafikiv1.Wa
 		return err
 	}
 	defer sub.Cancel()
-	// Flush headers so clients can tell a quiet stream is open.
+	// A Connect error can also use streaming response headers. Advertise
+	// readiness only after subscribing, then flush even on a quiet tree.
+	stream.ResponseHeader().Set(protocol.WatchTreeReadyHeader, "1")
 	if err := stream.Send(nil); err != nil {
 		return err
 	}

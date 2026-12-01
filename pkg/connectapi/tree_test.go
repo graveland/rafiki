@@ -14,6 +14,7 @@ import (
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
@@ -58,6 +59,7 @@ func TestWatchTreeMapsChangeAndCancelsSubscription(t *testing.T) {
 	ck.NoError(err)
 	defer func() { _ = stream.Close() }()
 	ck.True(stream.Receive(), "%v", stream.Err())
+	ck.Eq("1", stream.ResponseHeader().Get(protocol.WatchTreeReadyHeader))
 	ck.Eq(call{"owner", "p"}, <-opened, "passes request context and prefix")
 	m := stream.Msg()
 	ck.Eq("p.q", m.GetPath())
@@ -90,4 +92,18 @@ func TestWatchTreeReturnsResourceExhaustedOnDrop(t *testing.T) {
 	defer func() { _ = stream.Close() }()
 	ck.False(stream.Receive())
 	ck.Eq(connect.CodeResourceExhausted, connect.CodeOf(stream.Err()))
+}
+
+func TestWatchTreeRefusalDoesNotAdvertiseReady(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := NewServer(nil)
+	s.SetTreeWatcher(testTreeWatcher(func(context.Context, string) (TreeSubscription, error) {
+		return TreeSubscription{}, connect.NewError(connect.CodePermissionDenied, nil)
+	}))
+	stream, err := watchClient(t, s).WatchTree(t.Context(), connect.NewRequest(&rafikiv1.WatchTreeRequest{}))
+	ck.NoError(err)
+	defer func() { _ = stream.Close() }()
+	ck.False(stream.Receive())
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(stream.Err()))
+	ck.Eq("", stream.ResponseHeader().Get(protocol.WatchTreeReadyHeader))
 }

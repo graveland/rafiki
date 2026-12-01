@@ -11,21 +11,23 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"connectrpc.com/connect"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
 const (
 	treeReadTimeout     = 30 * time.Second
 	treeLiveDebounce    = 250 * time.Millisecond
+	treeLiveMaxWait     = time.Second
 	treeWatchMaxBackoff = 30 * time.Second
 )
 
 type treeLive struct {
-	ctx          context.Context
-	cancel       context.CancelFunc
-	retry        time.Duration
-	paths, tasks map[string]bool
-	all          bool
-	deadline     time.Time
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	retry                 time.Duration
+	paths, tasks          map[string]bool
+	all                   bool
+	deadline, maxDeadline time.Time
 }
 
 type treeWatchOpened struct {
@@ -66,7 +68,7 @@ func (c *Cockpit) openTreeWatch(delay time.Duration) tea.Cmd {
 			return nil
 		}
 		stream, err := client.WatchTree(ctx, connect.NewRequest(&rafikiv1.WatchTreeRequest{}))
-		recovered := delay != 0 && err == nil && strings.HasPrefix(stream.ResponseHeader().Get("Content-Type"), "application/connect+")
+		recovered := delay != 0 && err == nil && stream.ResponseHeader().Get(protocol.WatchTreeReadyHeader) == "1"
 		if ctx.Err() != nil {
 			if stream != nil {
 				_ = stream.Close()
@@ -102,8 +104,7 @@ func (c *Cockpit) applyTreeWatchOpen(msg treeWatchOpened) tea.Cmd {
 		return c.retryTreeWatch(msg.err)
 	}
 	if msg.recovered {
-		c.tree.live.all = true
-		return tea.Batch(waitTreeChange(msg), c.markTreeStale("", false))
+		return tea.Batch(waitTreeChange(msg), c.treeWatchRecovered(time.Now()))
 	}
 	return waitTreeChange(msg)
 }
@@ -122,25 +123,37 @@ func (c *Cockpit) retryTreeWatch(err error) tea.Cmd {
 func (c *Cockpit) applyTreeWatchEvent(msg treeWatchEvent) tea.Cmd {
 	b := c.tree
 	if b == nil || b != msg.browser || b.live.ctx.Err() != nil {
+		if msg.err == nil && msg.stream != nil {
+			_ = msg.stream.Close()
+		}
 		return nil
 	}
 	if msg.err != nil {
 		return c.retryTreeWatch(msg.err)
 	}
+	now := time.Now()
+	var recovery, refresh tea.Cmd
 	if b.live.retry != 0 {
-		b.live.retry = 0
+		// A daemon without the ready header can prove recovery by delivering
+		// a change. A quiet stream stays open without resetting the backoff.
+		recovery = c.treeWatchRecovered(now)
 	}
-	var refresh tea.Cmd
 	path := msg.change.GetPath()
 	switch msg.change.GetKind() {
 	case "memory":
-		refresh = c.markTreeStale(path, false)
+		refresh = c.markTreeStale(path, false, now)
 	case "task":
 		if i := strings.LastIndex(path, ".tasks."); i > 0 {
-			refresh = c.markTreeStale(path[:i], true)
+			refresh = c.markTreeStale(path[:i], true, now)
 		}
 	}
-	return tea.Batch(waitTreeChange(msg.treeWatchOpened), refresh)
+	return tea.Batch(waitTreeChange(msg.treeWatchOpened), recovery, refresh)
+}
+
+func (c *Cockpit) treeWatchRecovered(now time.Time) tea.Cmd {
+	c.tree.live.retry = 0
+	c.tree.live.all = true
+	return c.markTreeStale("", false, now)
 }
 
 func treeContains(ancestor, path string) bool {
@@ -159,7 +172,7 @@ func (b *treeBrowser) expandedPath(path string) bool {
 	}
 }
 
-func (c *Cockpit) markTreeStale(path string, task bool) tea.Cmd {
+func (c *Cockpit) markTreeStale(path string, task bool, now time.Time) tea.Cmd {
 	b := c.tree
 	live := &b.live
 	if live.paths == nil {
@@ -170,7 +183,13 @@ func (c *Cockpit) markTreeStale(path string, task bool) tea.Cmd {
 		live.tasks[path] = true
 	}
 	armed := !live.deadline.IsZero()
-	live.deadline = time.Now().Add(treeLiveDebounce)
+	if !armed {
+		live.maxDeadline = now.Add(treeLiveMaxWait)
+	}
+	live.deadline = now.Add(treeLiveDebounce)
+	if live.deadline.After(live.maxDeadline) {
+		live.deadline = live.maxDeadline
+	}
 	if armed {
 		return nil
 	}
@@ -200,7 +219,7 @@ func (c *Cockpit) refreshStaleTree(msg treeLiveTick, now time.Time) tea.Cmd {
 	if delay := live.deadline.Sub(now); delay > 0 {
 		return treeLiveTimer(b, delay)
 	}
-	live.deadline = time.Time{}
+	live.deadline, live.maxDeadline = time.Time{}, time.Time{}
 	var cmds []tea.Cmd
 	affected := func(matches func(string) bool) bool {
 		if live.all {
