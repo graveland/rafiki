@@ -46,7 +46,7 @@ func TestMemoryBlockClaudeFailedNewSpawns(t *testing.T) {
 			memoryClaudeProxy(t, c)
 			req := protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: fakePiBin(t), NoSession: true, Name: "worker"}
 			owner := users.Identity{UserID: f.owner}
-			wantCode, wantText, wantCount := protocol.ErrSpawnFailed, "", 0
+			wantCode, wantText, wantArtifacts, wantTokens := protocol.ErrSpawnFailed, "", 1, 0
 			var keepID string
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -56,6 +56,7 @@ func TestMemoryBlockClaudeFailedNewSpawns(t *testing.T) {
 				ck.NoError(os.WriteFile(promptfile.Dir(), nil, 0600))
 				wantText = "spawn plan: claude launch files:"
 			case "local fork refusal":
+				wantArtifacts = 0 // refused before artifact persistence
 				c.execPool = &fakePool{live: []execpool.LiveExecutor{{Executor: executors.Executor{ID: "x", Enabled: true, OwnerUserID: f.owner}}}}
 				req.Executors = []string{"x"}
 				wantText = "agent runner: " + localForkConfinedErr(protocol.KindClaude, "an executor set").Error()
@@ -78,7 +79,7 @@ func TestMemoryBlockClaudeFailedNewSpawns(t *testing.T) {
 				// against the real Postgres index, not an injected error.
 				c.st.Delete(first.ChildID)
 				c.children = &racyNameStore{ChildStore: c.children}
-				wantCode, wantText, wantCount = protocol.ErrAlreadyExists, `name "worker" was taken concurrently; retry`, 1
+				wantCode, wantText, wantArtifacts, wantTokens = protocol.ErrAlreadyExists, `name "worker" was taken concurrently; retry`, 2, 1
 			case "daraja launch":
 				c.execPool = &fakePool{live: []execpool.LiveExecutor{{Executor: executors.Executor{ID: "x", Enabled: true, OwnerUserID: f.owner}, Describe: &executorpb.DescribeResponse{LaunchKinds: []string{"claude"}}}}}
 				c.execPoolConn = execpool.New(nil)
@@ -97,14 +98,14 @@ func TestMemoryBlockClaudeFailedNewSpawns(t *testing.T) {
 				}
 			}
 			ck.StrContains(err.Error(), wantText)
-			assertMemoryArtifactCount(t, f, wantCount)
+			assertMemoryArtifactCount(t, f, wantArtifacts)
 			c.mcpTokensMu.RLock()
 			tokenCount := len(c.mcpTokens)
 			tokenMapInitialized := c.mcpTokens != nil
 			_, keptToken := c.mcpTokensByChild[keepID]
 			c.mcpTokensMu.RUnlock()
 			ck.True(tokenMapInitialized, "must have really minted a credential")
-			ck.Eq(wantCount, tokenCount)
+			ck.Eq(wantTokens, tokenCount)
 			if keepID != "" {
 				ck.True(keptToken)
 				ck.True(readSpawnMemoryBlock(t, f, keepID).Eligible)

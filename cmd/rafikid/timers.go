@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -33,32 +35,32 @@ func (c *Controller) cancelTimer(key string) {
 // heartbeatKey is the scheduler key for childID's next heartbeat check-in.
 func heartbeatKey(childID string) string { return "heartbeat:" + childID }
 
-// The two periodic reconciliations — the budget sweep and the inbox retention
-// sweep — are scheduler jobs, not a ticker. Each re-arms itself under a fixed
+// Periodic reconciliations are scheduler jobs, not a ticker. Each re-arms itself under a fixed
 // key one interval after it fires, so a single scheduler drives them alongside
 // every deadline timer. Not finer than this without more thought: the interval
 // itself is free, but the work is not — sweepBudgets runs a subtreeSpend query
 // per over-budget subtree, so the DB load scales with 1/interval.
 const (
-	budgetSweepInterval = time.Minute
-	inboxSweepInterval  = time.Minute
+	budgetSweepInterval      = time.Minute
+	inboxSweepInterval       = time.Minute
+	memoryBlockSweepInterval = time.Minute
 )
 
 // Scheduler keys for the periodic jobs. Fixed strings so re-arming replaces
 // the pending job rather than stacking a second one.
 const (
-	budgetSweepKey = "sweep:budgets"
-	inboxSweepKey  = "sweep:inbox"
+	budgetSweepKey      = "sweep:budgets"
+	inboxSweepKey       = "sweep:inbox"
+	memoryBlockSweepKey = "sweep:memory-blocks"
 )
 
-// startPeriodicSweeps arms the two periodic reconciliations as self-re-arming
-// scheduler jobs. Each re-arms only while ctx is live, so cancelling main's
-// context stops them at the next fire — the moment the old ticker goroutine
-// returned — without waiting for Controller.Stop. Both first fire one interval
-// after start.
+// startPeriodicSweeps arms the self-re-arming scheduler jobs. The memory
+// block sweep does one bounded pass at startup; budgets and inbox start after
+// one interval. Each job stops re-arming when the daemon context is canceled.
 func (c *Controller) startPeriodicSweeps(ctx context.Context) {
 	c.at(budgetSweepKey, c.now().Add(budgetSweepInterval), func() { c.runBudgetSweep(ctx) })
 	c.at(inboxSweepKey, c.now().Add(inboxSweepInterval), func() { c.runInboxSweep(ctx) })
+	c.runMemoryBlockSweep(ctx)
 }
 
 // runBudgetSweep is one fire of the budget-reconciliation job. It re-arms
@@ -89,4 +91,14 @@ func (c *Controller) runInboxSweep(ctx context.Context) {
 	}
 	c.at(inboxSweepKey, c.now().Add(inboxSweepInterval), func() { c.runInboxSweep(ctx) })
 	c.sweepInbox()
+}
+
+func (c *Controller) runMemoryBlockSweep(ctx context.Context) {
+	if ctx.Err() != nil || c.recall == nil || c.recall.render == nil {
+		return
+	}
+	c.at(memoryBlockSweepKey, c.now().Add(memoryBlockSweepInterval), func() { c.runMemoryBlockSweep(ctx) })
+	if _, err := c.recall.render.SweepOrphanMemoryBlocks(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("memory block orphan sweep failed", "errorType", fmt.Sprintf("%T", err))
+	}
 }

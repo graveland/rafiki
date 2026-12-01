@@ -75,16 +75,11 @@ func TestMemoryBlockDarajaLaunchProjectFacts(t *testing.T) {
 			}}, client: client}
 			f.ctrl.execPool = pool
 			childID := uniqueForkName("daraja-facts")
-			var attempt spawnMemoryAttempt
-			// Inspect the artifact before compensating for the refused launch.
-			defer func() { attempt.discard(t.Context()) }()
 			_, err := f.ctrl.claudeRunnerWithContext(t.Context(), protocol.SpawnRequest{
 				Kind: protocol.KindClaude, Cwd: cwd, Executors: []string{"all"},
-			}, childID, "", f.owner, nil, &attempt)
+			}, childID, "", f.owner, nil)
 			ck.NotNil(err)
 			ck.StrContains(err.Error(), "Launch requires ExecPool, Pool and Registry")
-			ck.Eq(childID, attempt.childID)
-			ck.NotEq("", attempt.insertion)
 			ck.Eq(0, len(pool.provisionCalls()))
 			ck.EqDeep([]string{launchID}, pool.requested)
 			ck.EqDeep([]string{cwd}, client.requested)

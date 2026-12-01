@@ -79,3 +79,20 @@ func TestMemoryBlockIneligibleFound(t *testing.T) {
 	c.True(found, "deliberately empty artifact is present")
 	c.EqDeep(b, got, "round trip with no owner, project or body")
 }
+
+func TestMemoryBlockOrphanSweepLimitsEachPass(t *testing.T) {
+	s, pool := testStore(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.child_memory_block
+  (child_id, renderer_version, match_rule, eligible, digest, body, created_at)
+  SELECT 'c_orphan_' || n, 1, 'none', false, ''::bytea, '', now() - interval '25 hours'
+  FROM generate_series(1, $1::int) n`, memoryBlockSweepBatch+1)
+	ck.NoError(err)
+	n, err := s.SweepOrphanMemoryBlocks(ctx)
+	ck.NoError(err)
+	ck.Eq(int64(memoryBlockSweepBatch), n)
+	n, err = s.SweepOrphanMemoryBlocks(ctx)
+	ck.NoError(err)
+	ck.Eq(int64(1), n)
+}

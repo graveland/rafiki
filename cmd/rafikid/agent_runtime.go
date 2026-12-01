@@ -132,14 +132,14 @@ func (c *Controller) agentRunner(req protocol.SpawnRequest, childID string, auto
 	if snap != nil {
 		forkFromNodeID = snap.ForkFromNodeID
 	}
-	return c.agentRunnerFor(c.controlContext(), req, childID, autoResume, ownerName, ownerUserID, snap, forkFromNodeID, nil, warnOut...)
+	return c.agentRunnerFor(c.controlContext(), req, childID, autoResume, ownerName, ownerUserID, snap, forkFromNodeID, warnOut...)
 }
 
 // agentRunnerFor is agentRunner with the fork node passed in explicitly, for
 // the spawn path — where there is no stored snapshot yet to carry it. A resume
 // reads it back off the snapshot (agentRunner above), which is what makes the
 // node resolve ONCE: the record is the only source after spawn.
-func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnRequest, childID string, autoResume bool, ownerName, ownerUserID string, snap *childstore.Snapshot, forkFromNodeID string, attempt *spawnMemoryAttempt, warnOut ...*[]string) (child.Runner, error) {
+func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnRequest, childID string, autoResume bool, ownerName, ownerUserID string, snap *childstore.Snapshot, forkFromNodeID string, warnOut ...*[]string) (child.Runner, error) {
 	switch req.Kind {
 	case protocol.KindFundi:
 		ro, err := c.agentRuntimeOptionsFor(req, childID, autoResume, ownerName, ownerUserID, credentialOwnerUserID(ownerUserID, snap), forkFromNodeID, warnOut...)
@@ -148,7 +148,7 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 		}
 		ro.SuppressRecallNudge = c.suppressRecallNudge(ownerUserID)
 		if snap == nil {
-			ro.MemoryBlock, err = c.fundiSpawnMemoryBlock(ctx, req, childID, ownerUserID, ro, attempt)
+			ro.MemoryBlock, err = c.fundiSpawnMemoryBlock(ctx, req, childID, ownerUserID, ro)
 			if err != nil {
 				return nil, err
 			}
@@ -163,10 +163,10 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 			Runtime: ro,
 		}), nil
 	case protocol.KindClaude:
-		return c.claudeRunnerWithContext(ctx, req, childID, ownerName, ownerUserID, snap, attempt, warnOut...)
+		return c.claudeRunnerWithContext(ctx, req, childID, ownerName, ownerUserID, snap, warnOut...)
 	case protocol.KindScript:
 		if snap == nil {
-			if _, err := c.spawnMemoryBlock(ctx, req, childID, ownerUserID, false, false, false, nil, attempt); err != nil {
+			if _, err := c.spawnMemoryBlock(ctx, req, childID, ownerUserID, false, false, false, nil); err != nil {
 				return nil, err
 			}
 		}
@@ -199,10 +199,10 @@ func (c *Controller) claudeExecutorRouted() bool {
 // for kind claude. The refusal is made HERE, at the fork, so a resume or a
 // future caller is covered too.
 func (c *Controller) claudeRunner(req protocol.SpawnRequest, childID, ownerName, ownerUserID string, snap *childstore.Snapshot) (child.Runner, error) {
-	return c.claudeRunnerWithContext(c.controlContext(), req, childID, ownerName, ownerUserID, snap, nil)
+	return c.claudeRunnerWithContext(c.controlContext(), req, childID, ownerName, ownerUserID, snap)
 }
 
-func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.SpawnRequest, childID, ownerName, ownerUserID string, snap *childstore.Snapshot, attempt *spawnMemoryAttempt, warnOut ...*[]string) (child.Runner, error) {
+func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.SpawnRequest, childID, ownerName, ownerUserID string, snap *childstore.Snapshot, warnOut ...*[]string) (child.Runner, error) {
 	if !c.claudeExecutorRouted() {
 		if err := c.localForkRefused(c.baseCtx, protocol.KindClaude, childID, req.ParentChildID, ownerUserID, req.Executors); err != nil {
 			return nil, err
@@ -216,7 +216,7 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	params := c.darajaClaudeParams(req, childID)
 	mcp := params.ProxyUrl != ""
 	if snap == nil {
-		req.MemoryBlock, err = c.spawnMemoryBlock(ctx, req, childID, ownerUserID, mcp, mcp, exec.Isolation == "container", c.darajaProjectFacts(req, exec.ID), attempt)
+		req.MemoryBlock, err = c.spawnMemoryBlock(ctx, req, childID, ownerUserID, mcp, mcp, exec.Isolation == "container", c.darajaProjectFacts(req, exec.ID))
 		if err != nil {
 			return nil, err
 		}

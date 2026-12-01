@@ -1113,6 +1113,13 @@ used. An artifact read error on a wired daemon refuses the launch rather than
 silently overriding the artifact. An eligible legacy child without an artifact
 can still receive the generic recall nudge.
 
+A refused spawn leaves any artifact it wrote; it does not delete it or lock
+the child table. Child IDs are not reused. Startup and periodic housekeeping
+remove only artifacts older than 24 hours with no exact `child_id` in the
+child table, including closed rows in that existence check. Owner is not
+part of the check. Each pass deletes at most 250 rows with a two-second SQL
+statement timeout.
+
 A daraja abort restarts with the MCP configuration fixed when its host was
 launched, not the daemon's current proxy settings. Claude's operator-only
 `extra_args` can narrow or override tools outside the daemon's managed MCP

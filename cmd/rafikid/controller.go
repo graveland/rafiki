@@ -2702,13 +2702,11 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		}()
 	}
 
-	var memoryAttempt spawnMemoryAttempt
 	var spawning *child.Child
 	committed := false
 	defer func() {
 		if !committed {
 			c.abortSpawn(childID, spawning)
-			memoryAttempt.discard(ctx)
 		}
 	}()
 	req.SuppressRecallNudge = c.suppressRecallNudge(owner.UserID)
@@ -2716,11 +2714,11 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	localClaude := req.Kind == protocol.KindClaude && !c.claudeExecutorRouted()
 	if localClaude {
 		// Do not read local facts for a child that cannot use this host.
-		if _, err := c.claudeRunnerWithContext(ctx, req, childID, ownerName, owner.UserID, nil, nil); err != nil {
+		if _, err := c.claudeRunnerWithContext(ctx, req, childID, ownerName, owner.UserID, nil); err != nil {
 			return protocol.SpawnResponseData{}, spawnRunnerError(err)
 		}
 		mcp := vals.MCPConfig != ""
-		req.MemoryBlock, err = c.spawnMemoryBlock(ctx, req, childID, owner.UserID, mcp, mcp, false, localProjectFacts(req.Cwd), &memoryAttempt)
+		req.MemoryBlock, err = c.spawnMemoryBlock(ctx, req, childID, owner.UserID, mcp, mcp, false, localProjectFacts(req.Cwd))
 		if err != nil {
 			return protocol.SpawnResponseData{}, err
 		}
@@ -2751,7 +2749,7 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	var spawnWarnings []string
 	var runner child.Runner
 	if !localClaude {
-		runner, err = c.agentRunnerFor(ctx, req, childID, false, ownerName, owner.UserID, nil, forkFromNodeID, &memoryAttempt, &spawnWarnings)
+		runner, err = c.agentRunnerFor(ctx, req, childID, false, ownerName, owner.UserID, nil, forkFromNodeID, &spawnWarnings)
 		if err != nil {
 			return protocol.SpawnResponseData{}, spawnRunnerError(err)
 		}
@@ -2926,7 +2924,8 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		// walk cannot cross a MISSING intermediate row, so a lost initial
 		// insert would hide a whole sub-subtree from its ancestor's spend.
 		// With a persistence store configured, a failed insert REFUSES the
-		// spawn and unwinds every trace of it. A store-less controller keeps
+		// spawn and unwinds its runtime resources. The memory artifact is
+		// left for age-gated housekeeping. A store-less controller keeps
 		// the best-effort warn (there is no row to write in a DB-less test).
 		if c.children != nil {
 			// A name a sibling claimed between claimSiblingName and this

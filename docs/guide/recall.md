@@ -170,6 +170,10 @@ filesystem lookups.
 
 The daemon stores the exact block and its digest before launch. Ineligible
 children, including scripts, have an empty artifact when the store is wired.
+A refused spawn keeps any artifact it already wrote. At startup and every
+minute, housekeeping removes up to 250 artifacts older than 24 hours that
+have no matching child ID. An existing child row protects its artifact even
+after the child is closed and regardless of owner.
 Ineligible children receive no daemon-generated memory or recall directions;
 the caller appendix and unrelated coordination instructions are unchanged.
 Resuming reuses the stored text without re-rendering; a legacy child without
