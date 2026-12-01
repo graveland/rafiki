@@ -288,7 +288,7 @@ func (s *treeTestControl) VerifyMemory(_ context.Context, req *connect.Request[r
 	return connect.NewResponse(&rafikiv1.VerifyMemoryResponse{}), nil
 }
 
-func TestTreeBrowserSingleDeleteArmsAndUsesDisplayedID(t *testing.T) {
+func TestTreeBrowserSingleDeleteAsksAndUsesDisplayedID(t *testing.T) {
 	for _, missing := range []bool{false, true} {
 		label := "live ID"
 		if missing {
@@ -298,16 +298,19 @@ func TestTreeBrowserSingleDeleteArmsAndUsesDisplayedID(t *testing.T) {
 			ck := assert.NewCollecting(t)
 			c, s, _ := treeEditFixture(t, false)
 			s.bulkMissing = missing
-			ck.Nil(treeKey(c, 'd'), "first d only arms")
-			ck.StrContains(c.notice, "press d again", "arming notice")
-			treeKey(c, 'b')
-			ck.Nil(treeKey(c, 'd'), "other key disarms")
-			c.tree.armedUntil = time.Now().Add(-time.Second)
-			ck.Nil(treeKey(c, 'd'), "expired arm cannot delete")
-			ck.Eq(0, len(s.bulk), "none of the arming presses dispatched")
-			cmd := treeKey(c, 'd')
-			ck.Require().NotNil(cmd, "repeat within window dispatches")
-			ck.Nil(treeKey(c, 'd'), "busy repeat cannot send another delete")
+			ck.Nil(treeKey(c, 'd'), "d only asks")
+			ck.Require().NotNil(c.treeAsk, "d raises a standing question")
+			ck.StrContains(c.treeView(), "d or y = yes", "the question stays on screen")
+			ck.Nil(treeKey(c, 'b'), "any other key cancels")
+			ck.Nil(c.treeAsk, "cancel clears the question")
+			ck.Eq(0, len(s.bulk), "a cancelled question dispatched nothing")
+			ck.Nil(treeKey(c, 'd'), "d asks again")
+			confirm := 'd'
+			if missing {
+				confirm = 'y'
+			}
+			cmd := treeKey(c, confirm)
+			ck.Require().NotNil(cmd, "d or y confirms")
 			c.Update(cmd())
 			ck.EqDeep([][]string{{"a"}}, s.bulk, "only the displayed ID can be deleted")
 			if missing {

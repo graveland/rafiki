@@ -198,7 +198,7 @@ draft and asks you to upgrade, without trying the legacy write route.
 | `w` | From opened memory details, read the last writer's transcript; Esc returns to the memory |
 | `q` | Ask to discard a retained draft |
 | `m`, `v` | Move the selected memory to `path/name`, or verify it |
-| `d` | Delete the selected memory by ID: press twice within two seconds |
+| `d` | Delete the selected memory by ID: asks first; `d` or `y` confirms, any other key cancels |
 | `D` | Ask to delete the selected path's entire subtree, including hidden rows |
 | `Space`, `X` | Mark or unmark a memory; ask to delete all marked memories in one request |
 | `f`, `/` | Cycle the memory filter; enter a case-insensitive path substring (empty clears it) |

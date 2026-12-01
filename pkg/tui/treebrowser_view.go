@@ -36,6 +36,9 @@ func (p *treePrompt) update(msg tea.Msg) tea.Cmd {
 }
 
 func (a *treeAsk) prompt() string {
+	if a.one != nil {
+		return fmt.Sprintf("delete %s/%s? d or y = yes, any other key cancels", a.one.path, a.one.memory.GetName())
+	}
 	if a.ids != nil {
 		if a.hidden != 0 {
 			return fmt.Sprintf("delete %d marked memories (%d not shown)? y/n", len(a.ids), a.hidden)

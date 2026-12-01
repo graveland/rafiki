@@ -132,6 +132,9 @@ type treeReadResult struct {
 }
 
 type treeAsk struct {
+	// one is set for a single-memory delete; the other fields describe a
+	// subtree or marked-row delete.
+	one    *treeLine
 	path   string
 	count  int64
 	ids    []string
@@ -150,8 +153,6 @@ type treeBrowser struct {
 	writerTranscript        string
 	writerSeq               uint64
 	marked                  map[string]treeSelection
-	armed                   string
-	armedUntil              time.Time
 	opened                  *rafikiv1.MemoryRow
 	reading, detailDirty    bool
 	live                    treeLive

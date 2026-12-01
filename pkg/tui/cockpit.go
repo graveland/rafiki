@@ -2207,9 +2207,6 @@ func (c *Cockpit) handleGlobalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool
 	return c, nil, false
 }
 
-// quitConfirmWindow is how long the tree browser's d waits for its repeat.
-const quitConfirmWindow = 2 * time.Second
-
 func (c *Cockpit) redrawScreen() tea.Cmd {
 	c.invalidatePanes()
 	// Re-transmit what the screen just lost, including any discarded images.
@@ -2393,6 +2390,13 @@ func (c *Cockpit) applyTreeMutation(msg treeMutationResult) tea.Cmd {
 func (c *Cockpit) answerTreeAsk(answer string) tea.Cmd {
 	a := c.treeAsk
 	c.treeAsk = nil
+	if a.one != nil {
+		if answer != "y" && answer != "d" {
+			c.setNotice("cancelled")
+			return nil
+		}
+		return c.mutateTreeSelection(*a.one, "delete")
+	}
 	if answer != "y" {
 		return nil
 	}
@@ -2461,9 +2465,6 @@ func (c *Cockpit) closeTree() tea.Cmd {
 func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 	b := c.tree
 	k := msg.String()
-	if k != "d" {
-		b.armed = ""
-	}
 	if key.Matches(msg, c.keys.TreeToggle, c.keys.Quit) {
 		return c.closeTree()
 	}
@@ -2602,12 +2603,8 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 		if line.memory != nil {
-			if b.armed == line.id && now.Before(b.armedUntil) {
-				b.armed = ""
-				return c.mutateTreeSelection(line, "delete")
-			}
-			b.armed, b.armedUntil = line.id, now.Add(quitConfirmWindow)
-			c.setNotice("press d again to delete " + line.path + "/" + line.memory.GetName())
+			one := line
+			c.treeAsk = &treeAsk{one: &one}
 		}
 	case "D":
 		if b.meta != "" {
@@ -3319,7 +3316,6 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 		if c.treePrompt != nil {
 			return c.treePrompt.update(tea.PasteMsg{Content: content}), true
 		}
-		c.tree.armed = ""
 		return nil, true
 	case c.query != nil, c.execPicker != nil:
 		return nil, true
