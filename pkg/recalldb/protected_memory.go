@@ -50,6 +50,16 @@ func memoryActor(ctx context.Context, owner string) (recall.Actor, error) {
 	return a, nil
 }
 
+// System has no implicit memory write authority. A maintenance operation
+// that needs it must define its own narrowly scoped authorizer.
+func memoryMutationActor(ctx context.Context, owner string) (recall.Actor, error) {
+	a, err := memoryActor(ctx, owner)
+	if err == nil && a.Kind == recall.ActorSystem {
+		return recall.Actor{}, recall.ErrProtectedMemory
+	}
+	return a, err
+}
+
 // GuardMemoryMutation checks authorization and pending presence read from an
 // already locked actual row. Computed destinations use the same classifier;
 // callers must also enforce operation-specific class/cap/content rules.
@@ -57,7 +67,7 @@ func GuardMemoryMutation(ctx context.Context, owner string, key recall.MemoryKey
 	if err := validMemoryKey(owner, key.Path, key.Name); err != nil {
 		return err
 	}
-	a, err := memoryActor(ctx, owner)
+	a, err := memoryMutationActor(ctx, owner)
 	if err != nil {
 		return err
 	}
@@ -129,7 +139,7 @@ func lockMemory(ctx context.Context, tx pgx.Tx, owner, path, name string) (locke
 }
 
 func (s *Store) guardedMemoryTx(ctx context.Context, owner string, fn func(pgx.Tx) (recall.Memory, error)) (recall.Memory, error) {
-	if _, err := memoryActor(ctx, owner); err != nil {
+	if _, err := memoryMutationActor(ctx, owner); err != nil {
 		return recall.Memory{}, err
 	}
 	return s.memoryTx(ctx, func(tx pgx.Tx) (recall.Memory, error) {

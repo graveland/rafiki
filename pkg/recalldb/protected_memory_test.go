@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -251,26 +250,19 @@ func TestProtectedMemoryConcurrentPuts(t *testing.T) {
 			_, err := st.PutMemory(h, owner, m, recall.PutOpts{})
 			c.NoError(err)
 		}
-		errs := twoContenders(func(i int) error {
-			candidate := m
-			candidate.Body = string(rune('a' + i))
-			_, err := st.PutMemory(a, owner, candidate, recall.PutOpts{})
-			return err
-		})
+		put := func(body string) func(context.Context) error {
+			return func(ctx context.Context) error {
+				candidate := m
+				candidate.Body = body
+				_, err := st.PutMemory(recall.WithActor(ctx, recall.ActorFromContext(a)), owner, candidate, recall.PutOpts{})
+				return err
+			}
+		}
+		errs := blockedMemoryWrites(t, st, func(ctx context.Context, tx pgx.Tx) error {
+			return LockMemoryNamespace(ctx, tx, owner)
+		}, put("left"), put("right"))
 		c.True((errs[0] == nil && errors.Is(errs[1], recall.ErrPendingLocked)) || (errs[1] == nil && errors.Is(errs[0], recall.ErrPendingLocked)), "results: %v", errs)
 	}
-}
-
-func twoContenders(fn func(int) error) [2]error {
-	var out [2]error
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	for i := range out {
-		wg.Go(func() { <-start; out[i] = fn(i) })
-	}
-	close(start)
-	wg.Wait()
-	return out
 }
 
 func TestProjectIdentityConcurrentKeysAndTransitions(t *testing.T) {
@@ -434,8 +426,13 @@ func TestProtectedMemoryWaitsForActualPendingState(t *testing.T) {
 	}, func(ctx context.Context) error {
 		_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, m, recall.PutOpts{})
 		return err
+	}, func(ctx context.Context) error {
+		_, err := st.VerifyMemory(humanMemoryContext(ctx, owner), owner, m.Path, m.Name)
+		return err
 	})
-	c.ErrorIs(errs[0], recall.ErrPendingLocked)
+	for _, err := range errs {
+		c.ErrorIs(err, recall.ErrPendingLocked)
+	}
 	_, err = st.DeleteMemoryTree(h, owner, m.Path, new(int32(1)))
 	c.ErrorIs(err, recall.ErrPendingLocked)
 	_, err = st.DeleteMemoriesByID(h, owner, []string{live.ID})

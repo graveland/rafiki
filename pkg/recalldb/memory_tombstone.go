@@ -98,7 +98,7 @@ func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, t
 // StampMemoryTombstone deletes one previously locked, guarded live row. The
 // caller supplies the operation's batch ID and optional move destination.
 func StampMemoryTombstone(ctx context.Context, tx pgx.Tx, owner, id, batch, destination string) error {
-	a, err := memoryActor(ctx, owner)
+	a, err := memoryMutationActor(ctx, owner)
 	if err != nil {
 		return err
 	}
@@ -150,7 +150,7 @@ func (s *Store) DeleteMemoryTree(ctx context.Context, owner, path string, expect
 	if err := recall.ValidPath(path); err != nil {
 		return recall.DeleteTreeResult{}, err
 	}
-	a, err := memoryActor(ctx, owner)
+	a, err := memoryMutationActor(ctx, owner)
 	if err != nil {
 		return recall.DeleteTreeResult{}, err
 	}
@@ -188,12 +188,9 @@ func (s *Store) DeleteMemoryTree(ctx context.Context, owner, path string, expect
 // DeleteMemoriesByID is the guarded legacy bulk delete. Malformed and unknown
 // IDs are ignored; every matching row is authorized before any stamp is made.
 func (s *Store) DeleteMemoriesByID(ctx context.Context, owner string, ids []string) ([]recall.MemoryKey, error) {
-	a, err := memoryActor(ctx, owner)
+	a, err := memoryMutationActor(ctx, owner)
 	if err != nil {
 		return nil, err
-	}
-	if a.Kind == recall.ActorSystem {
-		return nil, recall.ErrProtectedMemory
 	}
 	if len(ids) > 25 {
 		return nil, recall.ErrLifecycleConflict

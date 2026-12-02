@@ -208,7 +208,8 @@ const memoryUpsert = memoryInsert + memoryConflict + ` DO UPDATE SET
  updated_by_child_id = CASE WHEN ` + memoryChanged + ` THEN excluded.updated_by_child_id ELSE m.updated_by_child_id END,
  updated_by_conversation_id = CASE WHEN ` + memoryChanged + ` THEN excluded.updated_by_conversation_id ELSE m.updated_by_conversation_id END,
  embedding = CASE WHEN m.body IS DISTINCT FROM excluded.body THEN NULL ELSE m.embedding END,
- embedding_model = CASE WHEN m.body IS DISTINCT FROM excluded.body THEN NULL ELSE m.embedding_model END`
+ embedding_model = CASE WHEN m.body IS DISTINCT FROM excluded.body THEN NULL ELSE m.embedding_model END
+ WHERE m.pending_body IS NULL`
 
 func validMemoryKey(owner, path, name string) error {
 	if owner == "" {
@@ -240,6 +241,11 @@ func writeMemory(ctx context.Context, db memoryQuerier, query, owner string, m r
 	}
 	out, err := scanMemory(db.QueryRow(ctx, query+` RETURNING `+memoryColumns+`, coalesce(old.version = new.version, false)`,
 		owner, m.Path, m.Name, m.Body, m.Meta, m.ValidUntil, m.Version, w.ChildID, w.ConversationID), true)
+	// This upsert can return zero rows only when its conflict predicate
+	// refuses an actual pending row, even on a stale missing-row snapshot.
+	if query == memoryUpsert && errors.Is(err, recall.ErrNotFound) {
+		return recall.Memory{}, recall.ErrPendingLocked
+	}
 	return out, mapMemoryWriteError(err)
 }
 
@@ -323,7 +329,20 @@ func (s *Store) memoryAtID(ctx context.Context, bump bool, owner, id string) (re
 	if !ok {
 		return recall.Memory{}, recall.ErrNotFound
 	}
-	return s.readMemory(ctx, bump, `owner_user_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL AND (published OR pending_body IS NULL)`, owner, uid)
+	a := recall.ActorFromContext(ctx)
+	if a.Kind != recall.ActorInvalid {
+		if _, err := memoryActor(ctx, owner); err != nil {
+			return recall.Memory{}, err
+		}
+	}
+	where := `owner_user_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL AND (published OR pending_body IS NULL)
+	 AND NOT (path <@ 'shared'::ltree)`
+	if !a.NamedHuman() {
+		// Mirror recall.ClassifyKey for the exact anchor, in the same
+		// predicate as the read timestamp bump. A hidden UUID is not found.
+		where += ` AND NOT (path ~ 'projects.*{1}' AND name = 'identity')`
+	}
+	return s.readMemory(ctx, bump, where, owner, uid)
 }
 
 func (s *Store) readMemory(ctx context.Context, bump bool, where string, args ...any) (recall.Memory, error) {
