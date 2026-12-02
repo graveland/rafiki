@@ -98,10 +98,10 @@ func agentWriteDisposition(actor recall.Actor, path, name string) recall.ReviewD
 	return recall.ReviewNone
 }
 
-func (m connectRecall) MemoryWriteDisposition(ctx context.Context, path, name string) recall.ReviewDisposition {
+func (m connectRecall) MemoryDeleteDisposition(ctx context.Context, path, name string) recall.ReviewDisposition {
 	return agentWriteDisposition(m.c.memoryIngressActor(ctx, recall.ActorHuman), path, name)
 }
 
-func (b *recallBinding) MemoryWriteDisposition(_ context.Context, path, name string) recall.ReviewDisposition {
+func (b *recallBinding) MemoryDeleteDisposition(_ context.Context, path, name string) recall.ReviewDisposition {
 	return agentWriteDisposition(b.actor, path, name)
 }

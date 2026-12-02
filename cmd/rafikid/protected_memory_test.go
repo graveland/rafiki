@@ -164,7 +164,7 @@ func TestProtectedMemoryMountedIngress(t *testing.T) {
 	cas.Msg.ExpectVersion = &right
 	res, err := client.PutMemoryGuarded(t.Context(), cas)
 	ck.NoError(err)
-	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, res.Msg.GetReviewDisposition())
+	ck.Nil(res.Msg.ReviewDisposition, "stub returned no authoritative receipt; do not infer one")
 	ck.Eq("before", res.Msg.GetMemory().GetBody())
 	ck.Eq(int64(4), res.Msg.GetMemory().GetVersion())
 	ck.Eq(recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: "owner", ChildID: "c_child", ConversationID: "verified-conversation"}, st.lastActor())
@@ -247,7 +247,7 @@ func TestProtectedMemoryInProcessBinding(t *testing.T) {
 	ck.NoError(err)
 	out, err := put.Execute(ctx, tools.ToolInput(`{"path":"user.auto-load","name":"rule","body":"in-process","expect_version":9}`))
 	ck.NoError(err)
-	ck.EqDeep(tools.NewTextResult(recall.PendingReviewReminder), out)
+	ck.Eq("saved memory user.auto-load/rule (version 9)", out.Text, "stub returned no authoritative receipt")
 	ck.Eq(recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: "owner", ChildID: "c_parentless", ConversationID: "fundi-conversation"}, st.lastActor())
 	body, err := b.MemoryRead(ctx, protectedIngressPath, "rule", 0, 0)
 	ck.NoError(err)
@@ -323,6 +323,23 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	select {
 	case ch := <-sub.changes:
 		t.Fatalf("rejection of unchanged live row announced content: %+v", ch)
+	default:
+	}
+	b := newRecallBinding(f.ctrl, users.Identity{UserID: f.owner}, "c_child")
+	copyTool, err := (tools.MemoryPutBlueprint{}).Materialize(tools.ToolOpts{Recall: b})
+	ck.NoError(err)
+	out, err := copyTool.Execute(ctx, tools.ToolInput(`{"path":"user.auto-load","name":"other","body":"private proposal"}`))
+	ck.NoError(err)
+	ck.Eq(recall.PendingReviewReminder, out.Text)
+	deleted, err := client.DeleteMemory(ctx, memoryBearer(proxyChildToken, &pb.DeleteMemoryRequest{Path: protectedIngressPath, Name: "rule"}))
+	ck.NoError(err)
+	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, deleted.Msg.GetReviewDisposition())
+	live, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: protectedIngressPath, Name: "rule"}))
+	ck.NoError(err)
+	ck.Eq("after", live.Msg.GetMemory().GetBody())
+	select {
+	case ch := <-sub.changes:
+		t.Fatalf("staged create or delete announced: %+v", ch)
 	default:
 	}
 	identity, err := client.PutProjectIdentity(ctx, memoryBearer(proxyUserToken, &pb.PutProjectIdentityRequest{Slug: "demo", Remotes: []string{"org/demo"}}))

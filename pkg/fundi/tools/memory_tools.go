@@ -172,7 +172,7 @@ func (t *memoryPutTool) Execute(ctx context.Context, input ToolInput) (ToolResul
 		}
 		return memoryToolStoreError("memory_put", in.Path, in.Name, err)
 	}
-	return memoryChangeResult(ctx, t.recall, "memory_put", "saved", in.Path, in.Name, m, nil)
+	return memoryChangeResult("memory_put", "saved", in.Path, in.Name, m, nil)
 }
 
 type MemoryGetBlueprint struct{}
@@ -339,7 +339,7 @@ func (t *memoryDeleteTool) Execute(ctx context.Context, input ToolInput) (ToolRe
 	if err := t.recall.MemoryDelete(ctx, in.Path, in.Name); err != nil {
 		return memoryToolStoreError("memory_delete", in.Path, in.Name, err)
 	}
-	return memoryWriteResult(ctx, t.recall, in.Path, in.Name, fmt.Sprintf("deleted memory %s/%s", in.Path, in.Name)), nil
+	return memoryDeleteResult(ctx, t.recall, in.Path, in.Name, fmt.Sprintf("deleted memory %s/%s", in.Path, in.Name)), nil
 }
 
 // memoryToolStoreError wraps a memory store error for the model: a missing
@@ -460,7 +460,7 @@ func memoryEditBlueprint() Tool {
 				return ToolResult{}, errors.New("memory_edit: new_string is required (use an empty string to remove the match)")
 			}
 			m, err := b.MemoryEdit(ctx, in.Path, in.Name, in.OldString, *in.NewString)
-			return memoryChangeResult(ctx, b, name, "edited", in.Path, in.Name, m, err)
+			return memoryChangeResult(name, "edited", in.Path, in.Name, m, err)
 		},
 	}
 }
@@ -483,7 +483,7 @@ func memoryAppendBlueprint() Tool {
 				return ToolResult{}, errors.New("memory_append: text is required")
 			}
 			m, err := b.MemoryAppend(ctx, in.Path, in.Name, in.Text)
-			return memoryChangeResult(ctx, b, name, "appended to", in.Path, in.Name, m, err)
+			return memoryChangeResult(name, "appended to", in.Path, in.Name, m, err)
 		},
 	}
 }
@@ -563,7 +563,7 @@ func memoryTransferBlueprint(move bool) Tool {
 			if err != nil {
 				return memoryToolStoreError(name, in.FromPath, in.FromName, err)
 			}
-			return memoryChangeResult(ctx, b, name, action, in.ToPath, in.ToName, m, nil)
+			return memoryChangeResult(name, action, in.ToPath, in.ToName, m, nil)
 		},
 	}
 }
@@ -599,17 +599,22 @@ func memoryDeleteTreeBlueprint() Tool {
 	}
 }
 
-func memoryChangeResult(ctx context.Context, b RecallBinding, tool, action, path, name string, m recall.Memory, err error) (ToolResult, error) {
+func memoryChangeResult(tool, action, path, name string, m recall.Memory, err error) (ToolResult, error) {
 	if err != nil {
 		return memoryToolStoreError(tool, path, name, err)
 	}
-	return memoryWriteResult(ctx, b, path, name, fmt.Sprintf("%s memory %s/%s (version %d)", action, path, name, m.Version)), nil
+	if receipt, ok := any(&m).(interface {
+		ProposalDisposition() recall.ReviewDisposition
+	}); ok && receipt.ProposalDisposition() == recall.ReviewPending {
+		return NewTextResult(recall.PendingReviewReminder), nil
+	}
+	return NewTextResult(fmt.Sprintf("%s memory %s/%s (version %d)", action, path, name, m.Version)), nil
 }
 
-func memoryWriteResult(ctx context.Context, b RecallBinding, path, name, ordinary string) ToolResult {
+func memoryDeleteResult(ctx context.Context, b RecallBinding, path, name, ordinary string) ToolResult {
 	if reporter, ok := b.(interface {
-		MemoryWriteDisposition(context.Context, string, string) recall.ReviewDisposition
-	}); ok && reporter.MemoryWriteDisposition(ctx, path, name) == recall.ReviewPending {
+		MemoryDeleteDisposition(context.Context, string, string) recall.ReviewDisposition
+	}); ok && reporter.MemoryDeleteDisposition(ctx, path, name) == recall.ReviewPending {
 		return NewTextResult(recall.PendingReviewReminder)
 	}
 	return NewTextResult(ordinary)

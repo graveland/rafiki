@@ -29,7 +29,7 @@ import (
 // renamed method and a daemon that silently never wires its control plane.
 func TestControllerSatisfiesConnectSeams(t *testing.T) {
 	var _ connectapi.ChildLister = (*Controller)(nil)
-	var _ connectapi.RecallWriteDisposition = connectRecall{}
+	var _ connectapi.RecallDeleteDisposition = connectRecall{}
 	var _ connectapi.RecallManager = connectRecall{}
 	var _ connectapi.ChildLifecycle = connectLifecycle{}
 	// DescendantLister is NOT part of ChildLifecycle: the cascade asserts it

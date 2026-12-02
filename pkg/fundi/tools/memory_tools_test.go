@@ -136,24 +136,24 @@ func TestMemoryToolDescriptions(t *testing.T) {
 	c.Len(want, 0)
 }
 
-type proposalRecallBinding struct {
+type proposalDeleteBinding struct {
 	*fakeRecallBinding
 	err error
 }
 
-func (b proposalRecallBinding) MemoryWriteDisposition(context.Context, string, string) recall.ReviewDisposition {
+func (b proposalDeleteBinding) MemoryDeleteDisposition(context.Context, string, string) recall.ReviewDisposition {
 	return recall.ReviewPending
 }
 
-func (b proposalRecallBinding) MemoryPutOpts(context.Context, string, string, string, json.RawMessage, *time.Time, recall.PutOpts) (recall.Memory, error) {
-	return recall.Memory{Body: "live", Version: 5}, b.err
+func (b proposalDeleteBinding) MemoryDelete(context.Context, string, string) error {
+	return b.err
 }
 
 func TestProtectedMemoryToolReceipt(t *testing.T) {
 	ck := assert.NewAborting(t)
-	input := ToolInput(`{"path":"user.auto-load","name":"fact","body":"sensitive proposal"}`)
+	input := ToolInput(`{"path":"user.auto-load","name":"fact"}`)
 	for _, err := range []error{nil, recall.ErrPendingLocked} {
-		tool, buildErr := (MemoryPutBlueprint{}).Materialize(ToolOpts{Recall: proposalRecallBinding{err: err}})
+		tool, buildErr := (MemoryDeleteBlueprint{}).Materialize(ToolOpts{Recall: proposalDeleteBinding{err: err}})
 		ck.NoError(buildErr)
 		out, got := tool.Execute(t.Context(), input)
 		if err != nil {
