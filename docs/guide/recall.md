@@ -34,8 +34,16 @@ Use `memory_put` for whole replacements, `memory_edit` for exact replacements
 within an entry, and `memory_append` for running notes. Use `memory_verify`
 to confirm an entry is still true, `memory_move` and `memory_copy` to organize
 entries, and `memory_delete` or `memory_delete_tree` to tombstone one entry or
-a subtree. These tools are shared by fundi and the agent MCP face. The CLI
-also exposes conditional puts, path listings and atomic memory mutations:
+a subtree. These tools are shared by fundi and the agent MCP face.
+
+The MCP-only `memory_move_tree` tool is available to top-level sessions
+with a user credential, not child credentials. Pass `source` and
+`destination` and, optionally, a nonnegative integer `expect_count` for the
+combined number of memories and tasks. Both prefixes must be ordinary paths
+at least three labels deep; the destination must be empty and disjoint from
+the source. The tool can move at most 25 memories and tasks combined, with
+no cap lift or inverse. The CLI also exposes conditional puts, path listings
+and atomic memory mutations:
 
 ```bash
 rafiki recall "payment retry logic" --repo rafiki --limit 20
@@ -292,8 +300,9 @@ entries. Paths use
 remotes or host-free canonical keys. Associations resolve projects for your
 own memories only.
 
-Restore in place uses the original key and retains the original ID. `--as`
-to a different key creates a new live ID; look up the destination key to find
+Restore in place uses the original key and retains the original ID, but
+clears the prior deletion stamp and records no separate durable restore
+audit. `--as` to a different key creates a new live ID; look up that key to find
 it. The original tombstone remains as audit evidence, no longer appears in
 `memory trash` (even with `--batch`), and cannot be restored again, even if
 the replacement later moves or is deleted. A batch restores its remaining

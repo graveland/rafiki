@@ -1240,8 +1240,10 @@ false means no recorded move destination. Legacy unstamped tombstones have no
 batch ID but can be restored by row ID if otherwise eligible. `RestoreMemory`
 requires exactly one `id` or `batch_id`; `selected_ids` narrows a batch (empty
 selects the whole batch). Supply both `restore_as_path` and `restore_as_name`
-only for a single selected row. An in-place restore keeps its ID. Restore-as to
-a different key creates a new live ID and retains the consumed tombstone with
+only for a single selected row. An in-place restore keeps its ID, clears the
+prior deletion stamp (including its batch ID and deletion actor), and records
+no separate durable restore audit. Restore-as to a different key creates a
+new live ID and retains the consumed tombstone with
 its original deletion audit and move link, if any. The consumed tombstone is
 excluded from both global and batch trash listings and from restore, even if
 the replacement moves or is deleted;
@@ -1483,7 +1485,8 @@ timestamp). `first_line` is at most 120 runes; memory deletions leave it
 empty. Memory operations include `put`, `edit`, `append`, `delete`, `move`,
 `copy`, `restore`, and `delete_tree`. A move sends a source deletion and a
 destination change; a restore sends a change at the restored key. A tree
-rename includes old and new memory and task paths. A refused or rolled-back
+rename emits `delete` at each old path and `move` (memory) or `updated` (task)
+at each new path. A refused or rolled-back
 transaction sends no changes.
 
 An unlifted subtree deletion normally sends one `delete_tree` change at the
@@ -4244,7 +4247,8 @@ transport error, and never a successful result carrying the text.
 | `memory_move` | Move a memory to an unoccupied path/name, tombstoning its source |
 | `memory_copy` | Copy a memory to an unoccupied path/name, keeping its source |
 | `memory_delete` | Tombstone one memory and remove it from recall results |
-| `memory_delete_tree` | List first with `memory_paths`, then supply the live `expect_count` explicitly. Mismatch reports the actual count and tombstones nothing |
+| `memory_delete_tree` | List first with `memory_paths`, then supply the live `expect_count` explicitly. If count comparison is reached, a mismatch reports the actual count and tombstones nothing; an over-cap agent request refuses before comparison |
+| `memory_move_tree` | Top-level MCP sessions authenticated with a user credential only. Supply `source`, `destination`, and optionally `expect_count` (a nonnegative integer; counts memories plus tasks). Both prefixes must be ordinary paths at depth three or deeper, and the destination must be empty and disjoint from the source. Maximum 25 combined memories and tasks. No cap lift or inverse |
 
 The time filters on `conversation_search`, `conversation_query` and `recall`
 are **RFC3339 strings** (`since`/`until`) — the fundi agent tools bind the same
