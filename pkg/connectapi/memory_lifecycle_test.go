@@ -4,6 +4,7 @@ package connectapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -15,11 +16,13 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/proto"
 
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/rpcreason"
 	"go.graveland.dev/rafiki/pkg/server"
 )
 
@@ -293,4 +296,90 @@ func TestMemoryLifecycleWire(t *testing.T) {
 	_, err = legacy.DeleteMemories(ctx, connect.NewRequest(&pb.DeleteMemoriesRequest{}))
 	a.Eq(connect.CodeOutOfRange, connect.CodeOf(err))
 
+}
+
+type memoryRefusalWireFixture struct {
+	MemoryReviewHandler
+	MemoryLifecycleHandler
+}
+
+const privateMemoryRefusalText = "private backend text: unpublished proposal"
+
+func (memoryRefusalWireFixture) ApproveMemory(context.Context, recall.ReviewProof) (recall.ReviewResult, error) {
+	return recall.ReviewResult{}, fmt.Errorf("%s: %w", privateMemoryRefusalText, recall.ErrStaleReview)
+}
+
+func (memoryRefusalWireFixture) RejectMemory(context.Context, recall.ReviewProof) (recall.ReviewResult, error) {
+	return recall.ReviewResult{}, fmt.Errorf("%s: %w", privateMemoryRefusalText, recall.ErrStaleReview)
+}
+
+func (memoryRefusalWireFixture) RestoreMemory(context.Context, recall.RestoreMemorySpec) (recall.LifecycleResult, error) {
+	return recall.LifecycleResult{}, fmt.Errorf("%s: %w", privateMemoryRefusalText, recall.ErrLifecycleConflict)
+}
+
+func (memoryRefusalWireFixture) MoveMemoryTree(context.Context, recall.MoveMemoryTreeSpec) (recall.LifecycleResult, error) {
+	return recall.LifecycleResult{}, fmt.Errorf("%s: %w", privateMemoryRefusalText, recall.ErrPendingLocked)
+}
+
+func TestMemoryLifecycleWireStructuredRefusals(t *testing.T) {
+	s := new(Server)
+	s.SetMemoryReviewHandler(memoryRefusalWireFixture{})
+	s.SetMemoryLifecycleHandler(memoryRefusalWireFixture{})
+	s.SetRecallManager(&fakeRecall{putErr: fmt.Errorf("%s: %w", privateMemoryRefusalText, recall.ErrPendingLocked)})
+	_, h := rafikiv1connect.NewControlHandler(s)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := &server.Identity{Via: server.ProvenanceUser, UserID: "named"}
+		h.ServeHTTP(w, r.WithContext(server.WithIdentity(r.Context(), id)))
+	}))
+	t.Cleanup(srv.Close)
+	c := rafikiv1connect.NewControlClient(srv.Client(), srv.URL, connect.WithProtoJSON())
+	ctx := t.Context()
+	digest := recall.MemorySHA256("")
+	for _, tc := range []struct {
+		name, reason, message string
+		call                  func() error
+	}{
+		{"approve", "memory_stale_review", recall.ErrStaleReview.Error(), func() error {
+			_, err := c.ApproveMemory(ctx, connect.NewRequest(&pb.ApproveMemoryRequest{
+				Id: lifecycleFixtureID, ExpectReviewGeneration: 1, ExpectLiveSha256: digest, ExpectPendingSha256: digest,
+			}))
+			return err
+		}},
+		{"reject", "memory_stale_review", recall.ErrStaleReview.Error(), func() error {
+			_, err := c.RejectMemory(ctx, connect.NewRequest(&pb.RejectMemoryRequest{
+				Id: lifecycleFixtureID, ExpectReviewGeneration: 1, ExpectLiveSha256: digest, ExpectPendingSha256: digest,
+			}))
+			return err
+		}},
+		{"restore", "memory_lifecycle_conflict", recall.ErrLifecycleConflict.Error(), func() error {
+			_, err := c.RestoreMemory(ctx, connect.NewRequest(&pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_BatchId{BatchId: lifecycleFixtureID}}))
+			return err
+		}},
+		{"move tree", "memory_pending_locked", recall.ErrPendingLocked.Error(), func() error {
+			_, err := c.MoveMemoryTree(ctx, connect.NewRequest(&pb.MoveMemoryTreeRequest{Source: "ordinary.source", Destination: "ordinary.destination", ExpectCount: proto.Int64(0)}))
+			return err
+		}},
+		{"ordinary put", "memory_pending_locked", recall.ErrPendingLocked.Error(), func() error {
+			_, err := c.PutMemory(ctx, connect.NewRequest(&pb.PutMemoryRequest{Path: "ordinary", Name: "item", Body: "new"}))
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			err := tc.call()
+			var ce *connect.Error
+			a.True(errors.As(err, &ce), "want Connect error, got %v", err)
+			a.Eq(connect.CodeFailedPrecondition, ce.Code())
+			a.Eq(tc.message, ce.Message())
+			a.Eq(tc.reason, rpcreason.Reason(err))
+			a.Eq(1, len(ce.Details()))
+			value, err := ce.Details()[0].Value()
+			a.NoError(err)
+			info, ok := value.(*errdetails.ErrorInfo)
+			a.True(ok, "want google.rpc.ErrorInfo, got %T", value)
+			a.Eq("rafiki", info.GetDomain())
+			a.Eq(tc.reason, info.GetReason())
+			a.Eq(0, len(info.GetMetadata()))
+		})
+	}
 }

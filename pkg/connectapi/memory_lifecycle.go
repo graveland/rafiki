@@ -13,7 +13,9 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/rpcreason"
 	"go.graveland.dev/rafiki/pkg/server"
 )
 
@@ -98,16 +100,31 @@ func memoryLifecycleInvalid(message string) error {
 	return connect.NewError(connect.CodeInvalidArgument, errors.New(message))
 }
 
+// memoryRefusal returns a canonical, redacted refusal. In particular, do not
+// transmit a wrapped store error: it may name another key or include body text.
+func memoryRefusal(err error) *connect.Error {
+	var safe error
+	var reason string
+	switch {
+	case errors.Is(err, recall.ErrStaleReview):
+		safe, reason = recall.ErrStaleReview, protocol.ErrMemoryStaleReview
+	case errors.Is(err, recall.ErrPendingLocked):
+		safe, reason = recall.ErrPendingLocked, protocol.ErrMemoryPendingLocked
+	case errors.Is(err, recall.ErrLifecycleConflict):
+		safe, reason = recall.ErrLifecycleConflict, protocol.ErrMemoryLifecycleConflict
+	default:
+		return nil
+	}
+	return rpcreason.Attach(connect.NewError(connect.CodeFailedPrecondition, safe), reason)
+}
+
 func memoryLifecycleError(err error) error {
+	if refusal := memoryRefusal(err); refusal != nil {
+		return refusal
+	}
 	switch {
 	case errors.Is(err, recall.ErrDeleteCountOutOfRange):
 		return connect.NewError(connect.CodeOutOfRange, recall.ErrDeleteCountOutOfRange)
-	case errors.Is(err, recall.ErrStaleReview):
-		return connect.NewError(connect.CodeFailedPrecondition, recall.ErrStaleReview)
-	case errors.Is(err, recall.ErrPendingLocked):
-		return connect.NewError(connect.CodeFailedPrecondition, recall.ErrPendingLocked)
-	case errors.Is(err, recall.ErrLifecycleConflict):
-		return connect.NewError(connect.CodeFailedPrecondition, recall.ErrLifecycleConflict)
 	case errors.Is(err, recall.ErrInvalidProjectIdentity):
 		return connect.NewError(connect.CodeInvalidArgument, recall.ErrInvalidProjectIdentity)
 	case errors.Is(err, context.Canceled):

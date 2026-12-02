@@ -89,6 +89,12 @@ const (
 	// distinct one already holds (a name another live child has, a key already
 	// claimed).
 	ErrAlreadyExists = "already_exists"
+	// Memory lifecycle reasons share the FailedPrecondition Connect status;
+	// clients distinguish them through the ErrorInfo detail.
+	ErrMemoryStaleReview       = "memory_stale_review"
+	ErrMemoryPendingLocked     = "memory_pending_locked"
+	ErrMemoryLifecycleConflict = "memory_lifecycle_conflict"
+
 	// ErrFailedPrecondition is returned when the request is well formed but the
 	// current state refuses it (a destination that exists, an executor that
 	// lacks a capability, a git update that is not a fast-forward).

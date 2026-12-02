@@ -1141,8 +1141,18 @@ Both lifecycle cursor RPCs take `limit` (1–50, zero selects 50) and an opaque
 IDs and `pending_at` (`Timestamp`). `ApproveMemory` and `RejectMemory` both require
 `id`, `expect_review_generation` (positive), `expect_pending_sha256`, and
 `expect_live_sha256`: canonical lowercase 64-hex SHA-256 of exact stored bytes,
-including the empty string. Stale review or a pending-key lock reports
-`FailedPrecondition`. Responses contain only a live `memory` if one remains (absent
+including the empty string. Memory refusals below share Connect `FailedPrecondition`
+(HTTP 400). Clients distinguish them by `google.rpc.ErrorInfo.reason` in the
+`rafiki` domain, not by parsing the message:
+
+| Reason | Meaning |
+| --- | --- |
+| `memory_stale_review` | The review proof is stale; refresh before deciding again. |
+| `memory_pending_locked` | An earlier proposal still needs approval or rejection. Applies to ordinary recall writes as well as review and lifecycle RPCs. |
+| `memory_lifecycle_conflict` | A lifecycle operation was refused because its preconditions conflict with current state. |
+
+The error message is canonical; the detail contains no key, owner, proposed
+body, or backend text. Responses contain only a live `memory` if one remains (absent
 on tombstoning); approval also returns `batch_id` when approving a deletion.
 Single-write `review_disposition` is optional; `PENDING` indicates a held proposal,
 never returns its text, and has no effect on the live body. Delete and move receipts

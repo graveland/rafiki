@@ -110,10 +110,13 @@ var ErrMemoryGuardUnavailable = errors.New("protected memory backend not wired")
 // deployment's gap, not the caller's), and everything else - a store failure -
 // is CodeInternal rather than something that reads as the caller's fault.
 func recallError(err error) error {
+	if refusal := memoryRefusal(err); refusal != nil {
+		return refusal
+	}
 	switch {
 	case errors.Is(err, recall.ErrNotFound):
 		return connect.NewError(connect.CodeNotFound, err)
-	case errors.Is(err, recall.ErrPendingLocked), errors.Is(err, recall.ErrVersionMismatch), errors.Is(err, recall.ErrSourceMismatch), errors.Is(err, recall.ErrMemoryIDMismatch):
+	case errors.Is(err, recall.ErrVersionMismatch), errors.Is(err, recall.ErrSourceMismatch), errors.Is(err, recall.ErrMemoryIDMismatch):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, recall.ErrExists):
 		return connect.NewError(connect.CodeAlreadyExists, err)
