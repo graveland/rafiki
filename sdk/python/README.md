@@ -613,8 +613,20 @@ success.
 
 These lifecycle writes, including batch/tree deletion, disable even the usual
 `unavailable` retry because a lost reply can leave the outcome unknown. New
-RPC errors surface directly, without attempting older write RPCs. Use a
-known guarded daemon for these operations: an older same-epoch server can
-ignore additive preview or delete fields on existing RPCs. A successful
-legacy call is not evidence of guarded rendering, cap enforcement, or a
-restorable batch; follow the stopped-writer cutover rules.
+RPC errors surface directly, without attempting older write RPCs.
+
+The SDK checks for named-human access and lifecycle support before an opted-in
+preview (`include_pending`, `auto-load`, a profile, or a nonempty machine
+name) with `ListPendingMemories(limit=1)`. Before `lift_caps=True` on either
+existing delete route it checks `ListMemoryTrash(limit=1)`, which uses the
+same destructive backend as delete. An empty page passes; any probe error
+stops the operation. Results are discarded, never cached. This adds one read
+per opted-in operation with no retry on either step; default preview and
+absent/false lift flags retain the legacy route behavior without a probe.
+
+This detects a consistently old daemon, not a backend switch between the two
+requests. A successful review probe also does not prove renderer activation:
+`RenderMemory` must still succeed, and its errors are returned as-is. Use a
+stable upgraded endpoint, never a mixed-version pool, and follow the
+stopped-writer cutover rules. A successful unprobed legacy delete is not
+proof of cap enforcement or a restorable batch.

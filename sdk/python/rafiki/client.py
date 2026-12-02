@@ -323,10 +323,24 @@ class Client:
     def _call(self, method: str, request, response_cls, timeout: "float | None" = None):
         return self._conn.call(method, request.to_dict(), lambda d: response_cls.from_dict(d), timeout)
 
-    def _call_memory_mutation(self, method: str, request, response_cls):
-        # The daemon may have committed before a connection failure. Do not
-        # replay an uncertain decision or write, or try a legacy RPC instead.
+    def _call_memory_once(self, method: str, request, response_cls):
+        # Do not replay a write whose outcome is uncertain, or retry part
+        # of a capability-checked operation against a different peer.
         return self._conn.call(method, request.to_dict(), response_cls.from_dict, retry_unavailable=False)
+
+    def _require_memory_preview_support(self) -> None:
+        # An empty page counts as success. Do not cache or expose the proposal.
+        self._call_memory_once(
+            "ListPendingMemories", _gen.control_pb.ListPendingMemoriesRequest(limit=1),
+            _gen.control_pb.ListPendingMemoriesResponse,
+        )
+
+    def _require_memory_delete_lift_support(self) -> None:
+        # This read requires a named human and uses the destructive adapter.
+        self._call_memory_once(
+            "ListMemoryTrash", _gen.control_pb.ListMemoryTrashRequest(limit=1),
+            _gen.control_pb.ListMemoryTrashResponse,
+        )
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -1028,10 +1042,16 @@ class Client:
         The daemon truncates facts_error to at most 1 KiB of valid UTF-8
         and can echo it in the response. Do not send paths or secrets.
         """
+        advanced = include_pending or section == "auto-load" or preview_profile is not None or (
+            facts is not None and bool(facts.machine_name)
+        )
         req = _gen.control_pb.RenderMemoryRequest(
             facts=facts, facts_error=facts_error, section=section,
             include_pending=include_pending, preview_profile=preview_profile,
         )
+        if advanced:
+            self._require_memory_preview_support()
+            return self._call_memory_once("RenderMemory", req, _gen.control_pb.RenderMemoryResponse)
         return self._call("RenderMemory", req, _gen.control_pb.RenderMemoryResponse)
 
     def memory_tree_page(
@@ -1188,7 +1208,9 @@ class Client:
         if expect_count is None or expect_count < 0:
             raise ValueError("expect_count is required and must be nonnegative")
         req = _gen.control_pb.DeleteMemoryTreeRequest(path=path, expect_count=expect_count, lift_caps=lift_caps)
-        return self._call_memory_mutation("DeleteMemoryTree", req, _gen.control_pb.DeleteMemoryTreeResponse)
+        if lift_caps is True:
+            self._require_memory_delete_lift_support()
+        return self._call_memory_once("DeleteMemoryTree", req, _gen.control_pb.DeleteMemoryTreeResponse)
 
     def memory_delete_ids(self, ids: Iterable[str]) -> int:
         """Tombstone owned memories by ID and return the number removed.
@@ -1202,7 +1224,9 @@ class Client:
     ) -> _gen.control_pb.DeleteMemoriesResponse:
         """Tombstone owned memories by ID; return the full receipt including conflicts."""
         req = _gen.control_pb.DeleteMemoriesRequest(ids=list(ids), lift_caps=lift_caps)
-        return self._call_memory_mutation("DeleteMemories", req, _gen.control_pb.DeleteMemoriesResponse)
+        if lift_caps is True:
+            self._require_memory_delete_lift_support()
+        return self._call_memory_once("DeleteMemories", req, _gen.control_pb.DeleteMemoriesResponse)
 
     def list_pending_memories(
         self, *, limit: int = 0, page_token: str = "",
@@ -1219,7 +1243,7 @@ class Client:
             id=id, expect_review_generation=expect_review_generation,
             expect_pending_sha256=expect_pending_sha256, expect_live_sha256=expect_live_sha256,
         )
-        return self._call_memory_mutation("ApproveMemory", req, _gen.control_pb.ApproveMemoryResponse)
+        return self._call_memory_once("ApproveMemory", req, _gen.control_pb.ApproveMemoryResponse)
 
     def reject_memory(
         self, id: str, *, expect_review_generation: int, expect_pending_sha256: str, expect_live_sha256: str,
@@ -1229,14 +1253,14 @@ class Client:
             id=id, expect_review_generation=expect_review_generation,
             expect_pending_sha256=expect_pending_sha256, expect_live_sha256=expect_live_sha256,
         )
-        return self._call_memory_mutation("RejectMemory", req, _gen.control_pb.RejectMemoryResponse)
+        return self._call_memory_once("RejectMemory", req, _gen.control_pb.RejectMemoryResponse)
 
     def put_project_identity(
         self, slug: str, *, dirs: Iterable[str], remotes: Iterable[str],
     ) -> _gen.control_pb.PutProjectIdentityResponse:
         """Replace both sets of mappings for a project; empty sets clear mappings."""
         req = _gen.control_pb.PutProjectIdentityRequest(slug=slug, dirs=list(dirs), remotes=list(remotes))
-        return self._call_memory_mutation("PutProjectIdentity", req, _gen.control_pb.PutProjectIdentityResponse)
+        return self._call_memory_once("PutProjectIdentity", req, _gen.control_pb.PutProjectIdentityResponse)
 
     def list_memory_trash(
         self, *, limit: int = 0, page_token: str = "", batch_id: str | None = None,
@@ -1261,7 +1285,7 @@ class Client:
             id=id, batch_id=batch_id, selected_ids=list(selected_ids),
             restore_as_path=restore_as_path, restore_as_name=restore_as_name,
         )
-        return self._call_memory_mutation("RestoreMemory", req, _gen.control_pb.RestoreMemoryResponse)
+        return self._call_memory_once("RestoreMemory", req, _gen.control_pb.RestoreMemoryResponse)
 
     def move_memory_tree(
         self, source: str = "", destination: str = "", *, inverse_batch_id: str = "",
@@ -1275,7 +1299,7 @@ class Client:
             source=source, destination=destination, inverse_batch_id=inverse_batch_id,
             expect_count=expect_count, lift_caps=lift_caps,
         )
-        return self._call_memory_mutation("MoveMemoryTree", req, _gen.control_pb.MoveMemoryTreeResponse)
+        return self._call_memory_once("MoveMemoryTree", req, _gen.control_pb.MoveMemoryTreeResponse)
 
     # ── model catalog ────────────────────────────────────────────────────────
 

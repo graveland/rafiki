@@ -70,6 +70,22 @@ impl Client {
         &self,
         req: &pb::RenderMemoryRequest,
     ) -> Result<pb::RenderMemoryResponse, Error> {
+        if req.include_pending
+            || req.section == "auto-load"
+            || req.preview_profile.is_some()
+            || req
+                .facts
+                .as_ref()
+                .is_some_and(|facts| !facts.machine_name.is_empty())
+        {
+            // A named-human review read confirms support on a stable endpoint.
+            // An empty page is valid; never expose or retain the proposal.
+            self.list_pending_memories(&pb::ListPendingMemoriesRequest {
+                limit: 1,
+                ..Default::default()
+            })
+            .await?;
+        }
         self.unary("RenderMemory", req).await
     }
 
@@ -139,6 +155,9 @@ impl Client {
         &self,
         req: &pb::DeleteMemoryTreeRequest,
     ) -> Result<pb::DeleteMemoryTreeResponse, Error> {
+        if req.lift_caps == Some(true) {
+            self.require_memory_delete_lift_support().await?;
+        }
         self.unary("DeleteMemoryTree", req).await
     }
 
@@ -147,7 +166,21 @@ impl Client {
         &self,
         req: &pb::DeleteMemoriesRequest,
     ) -> Result<pb::DeleteMemoriesResponse, Error> {
+        if req.lift_caps == Some(true) {
+            self.require_memory_delete_lift_support().await?;
+        }
         self.unary("DeleteMemories", req).await
+    }
+
+    async fn require_memory_delete_lift_support(&self) -> Result<(), Error> {
+        // The trash read checks named-human authority and the same installed
+        // destructive adapter used by both delete RPCs.
+        self.list_memory_trash(&pb::ListMemoryTrashRequest {
+            limit: 1,
+            ..Default::default()
+        })
+        .await?;
+        Ok(())
     }
 
     /// Read one memory listing. Set a positive `limit` for a bounded page

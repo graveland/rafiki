@@ -249,6 +249,7 @@ async fn trash_restore_move_and_delete_round_trip() {
         c.delete_memory_tree(&tree).await.unwrap().actual_count,
         Some(0)
     );
+    wire.ok(pb::ListMemoryTrashResponse::default());
     let ids = pb::DeleteMemoriesRequest {
         ids: vec!["m".into()],
         lift_caps: Some(true),
@@ -267,6 +268,7 @@ async fn trash_restore_move_and_delete_round_trip() {
         ("MoveMemoryTree", forward.encode_to_vec()),
         ("MoveMemoryTree", inverse.encode_to_vec()),
         ("DeleteMemoryTree", tree.encode_to_vec()),
+        ("ListMemoryTrash", vec![8, 1]), // limit = 1, no selector/token
         ("DeleteMemories", ids.encode_to_vec()),
     ]);
 }
@@ -328,10 +330,12 @@ async fn default_and_opt_in_preview_round_trip() {
         }],
         ..Default::default()
     };
+    wire.ok(pb::ListPendingMemoriesResponse::default());
     wire.ok(advanced.clone());
     assert_eq!(c.render_memory(&req).await.unwrap(), advanced);
     wire.assert_requests(&[
         ("RenderMemory", vec![]),
+        ("ListPendingMemories", vec![8, 1]),
         ("RenderMemory", req.encode_to_vec()),
     ]);
 }
@@ -364,4 +368,92 @@ async fn mutation_errors_are_not_replayed_or_replaced_with_legacy_calls() {
         );
     }
     wire.assert_requests(&vec![("ApproveMemory", req.encode_to_vec()); errors.len()]);
+}
+
+#[tokio::test]
+async fn capability_failure_stops_before_legacy_routes() {
+    let wire = Wire::default();
+    let c = wire.client().await;
+    let mut expected = Vec::new();
+    for (status, code) in [
+        (404, Code::Unimplemented),
+        (403, Code::PermissionDenied),
+        (503, Code::Unavailable),
+    ] {
+        for req in [
+            pb::RenderMemoryRequest {
+                include_pending: true,
+                ..Default::default()
+            },
+            pb::RenderMemoryRequest {
+                section: "auto-load".into(),
+                ..Default::default()
+            },
+            pb::RenderMemoryRequest {
+                preview_profile: Some(pb::MemoryPreviewProfile::default()),
+                ..Default::default()
+            },
+            pb::RenderMemoryRequest {
+                facts: Some(pb::MemoryProjectFacts {
+                    machine_name: "box".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ] {
+            wire.error(status, code, "probe refused");
+            let e = c.render_memory(&req).await.unwrap_err();
+            assert_eq!(
+                (e.code, e.http_status, e.message.as_str()),
+                (code, Some(status), "probe refused")
+            );
+            expected.push(("ListPendingMemories", vec![8, 1]));
+        }
+        wire.error(status, code, "probe refused");
+        let tree = pb::DeleteMemoryTreeRequest {
+            path: "user.work".into(),
+            expect_count: Some(1),
+            lift_caps: Some(true),
+        };
+        let e = c.delete_memory_tree(&tree).await.unwrap_err();
+        assert_eq!((e.code, e.http_status), (code, Some(status)));
+        wire.error(status, code, "probe refused");
+        let bulk = pb::DeleteMemoriesRequest {
+            ids: vec!["m".into()],
+            lift_caps: Some(true),
+        };
+        let e = c.delete_memories(&bulk).await.unwrap_err();
+        assert_eq!((e.code, e.http_status), (code, Some(status)));
+        expected.extend([
+            ("ListMemoryTrash", vec![8, 1]),
+            ("ListMemoryTrash", vec![8, 1]),
+        ]);
+    }
+    wire.assert_requests(&expected);
+}
+
+#[tokio::test]
+async fn success_is_not_cached_and_render_error_is_not_retried() {
+    let wire = Wire::default();
+    let c = wire.client().await;
+    let req = pb::RenderMemoryRequest {
+        include_pending: true,
+        ..Default::default()
+    };
+    wire.ok(pb::ListPendingMemoriesResponse::default());
+    wire.error(503, Code::Unavailable, "render not wired");
+    assert_eq!(
+        c.render_memory(&req).await.unwrap_err().code,
+        Code::Unavailable
+    );
+    wire.error(404, Code::Unimplemented, "old daemon");
+    assert_eq!(
+        c.render_memory(&req).await.unwrap_err().code,
+        Code::Unimplemented
+    );
+    wire.assert_requests(&[
+        ("ListPendingMemories", vec![8, 1]),
+        ("RenderMemory", req.encode_to_vec()),
+        ("ListPendingMemories", vec![8, 1]),
+    ]);
 }

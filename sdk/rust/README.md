@@ -746,7 +746,18 @@ typed `Result<pb::*Response, Error>`:
 or `Some(false)` for `lift_caps`. Only named humans can lift caps. On a stale
 review (`FailedPrecondition`), re-read and make a fresh review decision. The
 client does not retry or fall back to an older write RPC on any error.
-Use a known guarded daemon: older same-epoch servers can ignore additive
-fields on existing render/delete RPCs, and their successful responses cannot
-prove guarded rendering, cap enforcement, or a restorable batch. Follow the
-stopped-writer cutover rules.
+The SDK first makes a named-human `ListPendingMemories` call with limit 1
+for an opted-in preview (pending, `auto-load`, a profile, or a nonempty
+machine name) and a named-human `ListMemoryTrash` call with limit 1 before
+`lift_caps = Some(true)` on the existing delete routes. The trash probe uses
+the same destructive backend as delete. An empty page passes; any probe
+error stops before render or delete. This adds one read per opted-in call;
+probe results are discarded and never cached. Default preview and unlifted
+deletes do not probe.
+
+This detects a consistently old daemon, not routing to a different backend
+between the probe and the requested RPC. A review probe also does not attest
+that the renderer is active; `RenderMemory` must still succeed. Use a stable
+upgraded endpoint, not a mixed-version pool, and follow the stopped-writer
+cutover rules. Unprobed legacy deletes cannot prove cap enforcement or
+restorability.
