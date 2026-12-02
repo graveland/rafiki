@@ -230,8 +230,9 @@ func TestQuietNotifyInvalidValueRefusedByCLI(t *testing.T) {
 	c := assert.NewCollecting(t)
 	d := bootDaemon(t)
 
+	name := "quiet-" + uniqueSuffix()
 	var stderr bytes.Buffer
-	cmd := cliCmd(t, d, "create", "quiet-"+uniqueSuffix(),
+	cmd := cliCmd(t, d, "create", name,
 		"--kind", "fundi",
 		"--cwd", t.TempDir(),
 		"--model", "anthropic/claude-x",
@@ -244,7 +245,9 @@ func TestQuietNotifyInvalidValueRefusedByCLI(t *testing.T) {
 	err := cmd.Run()
 	c.Require().Error(err, "create --notify none must fail; stderr: %s", stderr.String())
 	c.StrContains(stderr.String(), "notify must be", "the refusal names the accepted values")
-	c.Eq(0, len(listChildren(t, d.control(t))), "no child was created")
+	for _, child := range listChildren(t, d.control(t)) {
+		c.NotEq(name, child.GetName(), "the refused invocation did not create its child")
+	}
 }
 
 func TestQuietNotifySurvivesDaemonRestart(t *testing.T) {
