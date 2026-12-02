@@ -204,8 +204,54 @@ draft and asks you to upgrade, without trying the legacy write route.
 | `f`, `/` | Cycle the memory filter; enter a case-insensitive path substring (empty clears it) |
 | `F` | Apply a metadata JSON object to the selected subtree, or submit blank to clear |
 | `A`, `T` | Add a root task at the selected scope, or type the path of a project ledger (even when no row exists) |
-| `r`, `^L` | Refresh the snapshot, or redraw the screen |
+| `P` | Open the pending-instruction reviewer |
+| `B` | Preview the daemon’s rendered memory and byte budgets |
+| `I` | Replace project directory and remote mappings |
+| `S` | Browse trash and restore memories |
+| `M`, `U` | Preview a subtree move, or reverse this cockpit session’s last completed tree move |
+| `r`, `^L` | Refresh the snapshot and pending badge, or redraw the screen |
 | `Esc`, `^Z`, `^C` / `^D` | Close the browser (Esc cancels an open prompt) |
+
+**Pending review.** The badge is read from the named owner’s pending list.
+Proposals do not broadcast a tree event; press `r` to check for new changes
+(or open `P`). A `+` after the count means more pages: move down at the end to
+fetch one. Select a row and press Enter to read its live-versus-proposed diff.
+A proposed deletion strikes out the live text; identical bytes still need an
+explicit decision. Press `a` to approve or `x` to reject, then `y` to confirm.
+A stale decision refreshes the list without retrying: reopen the diff before
+choosing again. A save blocked by an existing proposal keeps your draft; use
+`P` to resolve the proposal and `e` to reopen the draft.
+
+**Render preview.** `B` shows the daemon’s rendered text, byte budgets,
+matching evidence, omissions and entry sizes. `/` selects a local checkout,
+`m` sets the machine name used to match directory mappings, `c` cycles
+interactive, child and child-without-tools profiles, and `t` sets an explicit
+subset for the child profile. `p` switches between published text and an
+authorized prospective approval preview. Prospective text stays in the browser;
+it is not copied to the input prompt or included in running or resumed agents.
+Use a fresh session for corrected memory. Byte counts come from the daemon,
+not from the wrapped terminal display.
+
+**Project identity.** Select a project subtree or type its slug after pressing
+`I`. Edit the `dirs` and `remotes` JSON arrays, then press `Ctrl+S`. Supply
+both arrays, using `[]` to clear one. The daemon validates and replaces both
+arrays, rather than merging them. Directories use `machine:/absolute/path`
+or `*:/absolute/path`; remotes accept URLs, SCP-style remotes or canonical
+keys such as `org/repo`.
+
+**Trash and tree moves.** In `S`, Enter opens the selected row’s delete
+batch; move down at the end for another page. `s` restores one row, `R`
+restores the batch (Space marks a subset inside it), and `a` restores the
+selected row as a different `path/name`. Confirm with `y`. A conflict leaves
+the whole selection unchanged; choose another destination or a smaller
+selection. A move’s source tombstone is not an undo while its destination is
+live. Select a path and press `M` to enter a new subtree destination. Review
+the displayed counts before confirming; they are based on the tree snapshot,
+and the daemon checks for conflicts and a changed count atomically. `U`
+previews the reverse move using its receipt in this cockpit session. The
+reverse refuses diverged trees. Agents still using the old project slug can
+recreate it and split the ledgers; inspect any daemon advisory after moving.
+A refused or unavailable privileged view is not an empty list.
 
 **All** starts with the owner root. Opening the browser or expanding an
 unloaded path fetches one page of up to 200 entries: child paths first, then

@@ -499,6 +499,7 @@ type Cockpit struct {
 	railTop   int
 	// The memory browser covers both panes without changing their focus.
 	tree        *treeBrowser
+	memoryMove  memoryTreeMoveReceipt
 	treePrompt  *treePrompt
 	treeAsk     *treeAsk
 	treeRelease *rafikiv1.TaskRow
@@ -1627,6 +1628,11 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return c, c.refreshStaleTree(msg, time.Now())
 	case treeTaskSummary:
 		return c, c.applyTreeLedgers(msg)
+	case memoryPanelMsg:
+		return c, c.applyMemoryPanel(msg)
+	case memoryPendingPage:
+		c.applyMemoryPending(msg)
+		return c, nil
 	case treeReadMsg:
 		return c, c.applyTreeRead(msg)
 	case treeWriterResult:
@@ -2158,7 +2164,7 @@ func (c *Cockpit) handleGlobalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool
 		return c, c.cyclePane(0), true
 	case key.Matches(msg, k.TreeToggle):
 		c.tree = newTreeBrowser()
-		return c, tea.Batch(c.treeReadCmd(c.tree.refresh()), c.openTreeWatch(0)), true
+		return c, tea.Batch(c.treeReadCmd(c.tree.refresh()), c.openTreeWatch(0), c.refreshMemoryPending(false)), true
 	case key.Matches(msg, k.SearchToggle):
 		// The rail column's second face. Pressed again (or esc, or ^R) while
 		// search is up, it hands the rail back to the agent list exactly as
@@ -2420,6 +2426,9 @@ func (c *Cockpit) answerTreeAsk(answer string) tea.Cmd {
 			if err != nil {
 				return treeMutationResult{err: err}
 			}
+			if conflicts := resp.Msg.GetConflicts(); len(conflicts) > 0 {
+				return treeMutationResult{err: fmt.Errorf("nothing deleted:\n%s", memoryConflictLines(conflicts))}
+			}
 			return treeMutationResult{retire: a.ids, notice: fmt.Sprintf("deleted %d memories", resp.Msg.GetDeleted())}
 		})
 	}
@@ -2443,6 +2452,9 @@ func (c *Cockpit) answerTreeAsk(answer string) tea.Cmd {
 		}
 		if actual := resp.Msg.ActualCount; actual != nil {
 			return treeMutationResult{ask: &treeAsk{path: a.path, count: *actual}}
+		}
+		if conflicts := resp.Msg.GetConflicts(); len(conflicts) > 0 {
+			return treeMutationResult{err: fmt.Errorf("nothing deleted:\n%s", memoryConflictLines(conflicts))}
 		}
 		return treeMutationResult{retire: retire, notice: fmt.Sprintf("deleted %d memories", resp.Msg.GetDeleted())}
 	})
@@ -2511,6 +2523,9 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 		return c.answerTreeConflict(k)
 	case c.treePrompt != nil:
 		return c.handleTreePrompt(msg)
+	}
+	if b.panel != nil {
+		return c.handleMemoryPanel(msg)
 	}
 	now, line := time.Now(), b.current()
 	if line.task != nil {
@@ -2667,8 +2682,22 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			b.selectLine(treeSelection{path: b.filtered.query.path})
 		}
 		if req = b.openFilter(now, true); req == nil {
-			return c.treeReadCmd(b.refresh())
+			return tea.Batch(c.treeReadCmd(b.refresh()), c.refreshMemoryPending(false))
 		}
+		extra = c.refreshMemoryPending(false)
+	case "P":
+		b.panel = &memoryPanel{mode: "review"}
+		return c.refreshMemoryPending(false)
+	case "S":
+		return c.openMemoryTrash(nil)
+	case "B":
+		return c.openMemoryPreview()
+	case "I":
+		return c.openMemoryIdentity(line.path)
+	case "M":
+		return c.openMemoryTreeMove(line)
+	case "U":
+		return c.openMemoryTreeInverse()
 	case "ctrl+l":
 		return c.redrawScreen()
 	}
@@ -2695,6 +2724,9 @@ func (c *Cockpit) mutateTreeSelection(line treeLine, verb string) tea.Cmd {
 		if err != nil {
 			return treeMutationResult{err: err}
 		}
+		if conflicts := resp.Msg.GetConflicts(); len(conflicts) > 0 {
+			return treeMutationResult{err: fmt.Errorf("nothing deleted:\n%s", memoryConflictLines(conflicts))}
+		}
 		if resp.Msg.GetDeleted() == 0 {
 			return treeMutationResult{err: fmt.Errorf("memory changed; press r to refresh")}
 		}
@@ -2719,6 +2751,9 @@ func (c *Cockpit) handleTreePrompt(msg tea.KeyPressMsg) tea.Cmd {
 			return nil
 		case "ctrl+s":
 			c.treePrompt = nil
+			if p.submit != nil {
+				return p.submit(p.content.Value())
+			}
 			return c.mutateTreeTask(p.target, p.kind, p.content.Value())
 		default:
 			return p.update(msg)
@@ -2729,6 +2764,9 @@ func (c *Cockpit) handleTreePrompt(msg tea.KeyPressMsg) tea.Cmd {
 		c.treePrompt = nil
 	case "enter":
 		c.treePrompt = nil
+		if p.submit != nil {
+			return p.submit(p.input.Value())
+		}
 		if p.kind == "filter" {
 			c.tree.query = strings.ToLower(strings.TrimSpace(p.input.Value()))
 			c.tree.rebuild()

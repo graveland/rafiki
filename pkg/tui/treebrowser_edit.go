@@ -16,6 +16,8 @@ import (
 	"connectrpc.com/connect"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/paths"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/rpcreason"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -102,6 +104,7 @@ type treeEditorResult struct {
 }
 
 type treeSaveResult struct {
+	locked  bool
 	attempt uint64
 	fresh   *rafikiv1.MemoryRow
 	failure string
@@ -232,6 +235,11 @@ func (c *Cockpit) saveTreeEdit(edit treeEdit) tea.Cmd {
 			r.failure = "upgrade the daemon to save this memory safely; draft retained"
 			return r
 		}
+		if rpcreason.Reason(err) == protocol.ErrMemoryPendingLocked {
+			r.locked = true
+			r.failure = "memory has a pending change; review it with P before saving again; draft retained"
+			return r
+		}
 		r.failure = trimRPCError(err)
 		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
 			fresh, readErr := client.GetMemory(ctx, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: base.GetPath(), Name: base.GetName()}))
@@ -254,6 +262,9 @@ func (c *Cockpit) applyTreeSave(msg treeSaveResult) tea.Cmd {
 	if msg.failure != "" {
 		d.fresh = msg.fresh
 		c.failTreeEdit(msg.failure)
+		if msg.locked && c.tree != nil && (c.tree.panel == nil || !c.tree.panel.writing) {
+			return c.refreshMemoryPending(false)
+		}
 		return nil
 	}
 	d.clear()

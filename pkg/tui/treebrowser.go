@@ -143,25 +143,30 @@ type treeAsk struct {
 }
 
 type treeBrowser struct {
-	gen, detailSeq, pageSeq uint64
-	filtered                *treeFilterView
-	nodes                   map[string]*treeNode
-	rows                    []treeLine
-	cursor, top, detailTop  int
-	mode                    treeFilter
-	query, meta             string
-	writerTranscript        string
-	writerSeq               uint64
-	marked                  map[string]treeSelection
-	opened                  *rafikiv1.MemoryRow
-	reading, detailDirty    bool
-	live                    treeLive
-	ledgers                 map[string]map[string]int32
-	ledgerSeq               uint64
-	ledgerBusy, ledgerDirty bool
-	showAllTasks            bool
-	taskMemories            []*rafikiv1.MemoryRow
-	taskMemoriesNext        bool
+	panel                      *memoryPanel
+	pending                    []*rafikiv1.PendingMemory
+	pendingSeq                 uint64
+	pendingBusy, pendingLoaded bool
+	pendingNext, pendingError  string
+	gen, detailSeq, pageSeq    uint64
+	filtered                   *treeFilterView
+	nodes                      map[string]*treeNode
+	rows                       []treeLine
+	cursor, top, detailTop     int
+	mode                       treeFilter
+	query, meta                string
+	writerTranscript           string
+	writerSeq                  uint64
+	marked                     map[string]treeSelection
+	opened                     *rafikiv1.MemoryRow
+	reading, detailDirty       bool
+	live                       treeLive
+	ledgers                    map[string]map[string]int32
+	ledgerSeq                  uint64
+	ledgerBusy, ledgerDirty    bool
+	showAllTasks               bool
+	taskMemories               []*rafikiv1.MemoryRow
+	taskMemoriesNext           bool
 }
 
 func newTreeBrowser() *treeBrowser {

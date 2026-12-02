@@ -346,7 +346,7 @@ func TestTreeBrowserDropsStaleLeafAndDetail(t *testing.T) {
 	ck.Nil(c.tree.opened, "cannot show a stale body on another row")
 
 	treeKey(c, 'h') // Collapse the cached level and refresh to a fresh fold state.
-	c.Update(treeKey(c, 'r')())
+	c.Update(treeOpenRead(treeKey(c, 'r')))
 	old := treeKey(c, 'l')().(treeReadMsg)
 	old.result.err = errors.New("old child page failure")
 	treeKey(c, 'h')
@@ -619,7 +619,7 @@ func TestTreeBrowserFilterTransitionsDropSupersededPages(t *testing.T) {
 
 	afterRefresh := treeKey(c, 'r')
 	ck.Require().NotNil(afterRefresh, "refresh reloads active subtree")
-	refreshReply := afterRefresh()
+	refreshReply := treeOpenRead(afterRefresh)
 	treeKey(c, '/')
 	c.Update(tea.PasteMsg{Content: "a"})
 	ck.Nil(treeKey(c, tea.KeyEnter), "path substring only updates navigation")
@@ -700,7 +700,7 @@ func TestTreeBrowserFailedFilterWalkIsNotACompleteListing(t *testing.T) {
 	ck.Eq(0, len(s.expected)+len(s.bulk), "failure triggers no deletion")
 	fresh := treeKey(c, 'r')
 	ck.Require().NotNil(fresh, "explicit refresh starts a new filter walk")
-	c.Update(fresh())
+	c.Update(treeOpenRead(fresh))
 	ck.Require().Eq(3, len(s.outlines), "only explicit refresh sends a third request")
 	ck.Eq("", s.outlines[2].GetPageToken(), "refresh discards failed walk's cursor")
 }
@@ -804,7 +804,7 @@ func TestTreeBrowserDropsContinuationAfterCollapseAndReopen(t *testing.T) {
 	c.Update(fresh())
 	ck.EqDeep([]string{"first", "reply-2"}, treeMemoryIDs(c.tree), "only current continuation is installed")
 
-	c.Update(treeKey(c, 'r')())
+	c.Update(treeOpenRead(treeKey(c, 'r')))
 	c.Update(treeKey(c, 'l')())
 	stale = treeKey(c, 'j')()
 	treeKey(c, tea.KeyEscape)
@@ -848,7 +848,7 @@ func TestTreeBrowserRootFailureStaysVisibleWithLoadedRows(t *testing.T) {
 	ck.Eq("work", c.tree.current().path, "accepted first page remains visible")
 	ck.Nil(treeKey(c, 'j'), "failed token cannot be retried by another edge key")
 	ck.Eq(2, len(s.pathCalls), "only root open and one failed continuation")
-	c.Update(treeKey(c, 'r')())
+	c.Update(treeOpenRead(treeKey(c, 'r')))
 	ck.False(strings.Contains(c.View().Content, "Root listing incomplete"), "fresh listing clears warning")
 }
 

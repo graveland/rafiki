@@ -57,7 +57,7 @@ func openLiveTreeTest(t *testing.T) (*Cockpit, *treeLiveTestControl, tea.Cmd) {
 	msg := open()
 	parts, ok := msg.(tea.BatchMsg)
 	ck.True(ok, "opening browser must start both initial snapshot and live watch")
-	ck.Len(parts, 2)
+	ck.Len(parts, 3)
 	t.Cleanup(c.tree.live.cancel)
 	c.Update(parts[0]())
 	_, receive := c.Update(parts[1]())

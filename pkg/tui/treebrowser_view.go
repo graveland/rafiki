@@ -23,6 +23,7 @@ type treePrompt struct {
 	target  treeLine
 	base    *rafikiv1.MemoryRow
 	content *textarea.Model
+	submit  func(string) tea.Cmd
 }
 
 func (p *treePrompt) update(msg tea.Msg) tea.Cmd {
@@ -54,7 +55,10 @@ func (c *Cockpit) treeView() string {
 	if id := b.writerTranscript; id != "" {
 		return styleFocusBadge.Render(clip("Last writer transcript | Esc back", width)) + "\n" + c.readonlyTranscript(id, width, max(1, height-1))
 	}
-	header := "Memory tree"
+	if b.panel != nil {
+		return c.memoryPanelView(width, height)
+	}
+	header := "Memory tree | " + b.pendingBadge()
 	if b.nodes[""].level.incomplete(b.mode) {
 		header += " | Root listing incomplete"
 	}
@@ -108,7 +112,11 @@ func (c *Cockpit) treeFooter() []string {
 		if p := c.treePrompt; p.content != nil {
 			p.content.SetWidth(max(1, c.width-2))
 			p.content.SetHeight(max(1, min(4, c.height-3)))
-			lines = append([]string{"Task content | Ctrl+S save / Esc cancel"}, strings.Split(p.content.View(), "\n")...)
+			label := "Task content"
+			if p.submit != nil {
+				label = "Replace dirs and remotes (JSON)"
+			}
+			lines = append([]string{label + " | Ctrl+S save / Esc cancel"}, strings.Split(p.content.View(), "\n")...)
 		} else {
 			p.input.SetWidth(max(1, c.width-2))
 			lines = []string{p.input.View()}
@@ -127,6 +135,7 @@ func (c *Cockpit) treeFooter() []string {
 		lines = append(lines,
 			"Enter open  ← fold  e edit  n new  m move  v verify  d delete  D subtree",
 			"u expiry  w writer transcript  F metadata  A root task  T name project ledger",
+			"P review  S trash  B render preview  I project identity  M move tree  U reverse move",
 			"Space mark  X delete marked  f filter  / path  PgUp/PgDn read  r refresh  esc/"+c.keys.TreeToggle.Help().Key+" close")
 	}
 	for _, text := range strings.Split(sanitizeControlChars(status), "\n") {
