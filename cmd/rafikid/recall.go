@@ -304,11 +304,18 @@ func (b *recallBinding) expandContext(ctx context.Context, hitID string, before,
 		return fmt.Sprintf("conversation %s · %s · ordinals %d-%d\n\n%s\n\n%s",
 			s.ConversationID, conv.Name, s.OrdinalFrom, s.OrdinalTo, s.Title, s.Summary), nil
 	case recall.SourceMemory:
+		// The hit ID locates a row; it grants neither an owner nor human
+		// authority. Both store paths enforce the same live-only policy;
+		// inspect changes only whether the read timestamp is refreshed.
+		actor := recall.ActorFromContext(ctx)
+		if actor.Kind == recall.ActorInvalid || actor.OwnerUserID == "" {
+			return "", recall.ErrNoOwner
+		}
 		read := b.st.MemoryByID
 		if inspect {
 			read = b.st.InspectMemoryByID
 		}
-		m, err := read(ctx, b.owner, id)
+		m, err := read(ctx, actor.OwnerUserID, id)
 		if err != nil {
 			return "", err
 		}

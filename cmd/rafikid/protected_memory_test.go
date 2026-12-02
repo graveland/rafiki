@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -425,3 +426,96 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 }
 
 func rawMemoryReviewAvailable(st any) bool { _, ok := st.(connectapi.MemoryReviewHandler); return ok }
+
+func TestProtectedMemoryByIDMountedActors(t *testing.T) {
+	f := newForkFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	startRecall(ctx, f.ctrl, f.pool, nil, nil, slog.Default())
+	f.ctrl.st.Insert(&childstore.Session{ChildID: "c_child", OwnerUserID: f.owner, Kind: protocol.KindFundi})
+	other := insertOwnerUser(t, f.pool, "by-id-foreign", true)
+	const otherToken = "foreign-token"
+	auth := server.NewUserTokenAuth(&mcpStubUsers{tokens: map[string]users.Identity{
+		proxyUserToken: {UserID: f.owner, IsAdmin: true}, otherToken: {UserID: other, IsAdmin: true},
+	}}, proxyBootToken, time.Second)
+	auth.SetChildTokenLookup(func(token string) (string, string, bool) {
+		if token != proxyChildToken {
+			return "", "", false
+		}
+		owner, ok := f.ctrl.OwnerUserIDForChild("c_child")
+		return "c_child", owner, ok
+	})
+	face := newMCPFace(discardLogger(), nil, "test")
+	face.SetController(f.ctrl)
+	client, mux := ingressMemoryMount(t, f.ctrl, auth, face)
+	ck := assert.NewAborting(t)
+	put := func(token, path, body string) string {
+		t.Helper()
+		out, err := client.PutMemory(ctx, memoryBearer(token, &pb.PutMemoryRequest{Path: path, Name: "rule", Body: body}))
+		ck.NoError(err)
+		return recall.HitID(recall.SourceMemory, out.Msg.GetMemory().GetId())
+	}
+	identity, err := client.PutProjectIdentity(ctx, memoryBearer(proxyUserToken, &pb.PutProjectIdentityRequest{Slug: "demo", Remotes: []string{"org/demo"}}))
+	ck.NoError(err)
+	anchor := recall.HitID(recall.SourceMemory, identity.Msg.GetMemory().GetId())
+	missing := recall.HitID(recall.SourceMemory, "019cfd00-9876-7123-8123-123456789abc")
+	foreign := put(otherToken, "ordinary", "foreign secret")
+	own := put(proxyUserToken, protectedIngressPath, "published instruction")
+	ck.Eq(own, put(proxyChildToken, protectedIngressPath, "pending instruction"))
+	control := func(token, id string) (string, error) {
+		r, err := client.RecallContext(ctx, memoryBearer(token, &pb.RecallContextRequest{Id: id}))
+		if err != nil {
+			return "", err
+		}
+		return r.Msg.GetText(), nil
+	}
+	text, err := control(proxyUserToken, anchor)
+	ck.NoError(err)
+	ck.StrContains(text, "projects.demo/identity")
+	view, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "projects.demo", Name: "identity"}))
+	ck.NoError(err)
+	ck.Nil(view.Msg.GetMemory().GetReadAt(), "human expansion is read-only")
+	_, err = control(otherToken, anchor)
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "foreign admin must not gain an owner's anchor")
+	text, err = control(proxyChildToken, own)
+	ck.NoError(err)
+	ck.StrContains(text, "published instruction")
+	ck.NotStrContains(text, "pending instruction")
+	_, unknown := control(proxyChildToken, missing)
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(unknown))
+	for _, id := range []string{anchor, foreign} {
+		_, err := control(proxyChildToken, id)
+		ck.Eq(unknown.Error(), err.Error(), "hidden IDs must be indistinguishable from missing IDs")
+	}
+	view, err = client.GetMemory(ctx, memoryBearer(proxyChildToken, &pb.GetMemoryRequest{Path: protectedIngressPath, Name: "rule"}))
+	ck.NoError(err)
+	ck.Eq("pending instruction", view.Msg.GetMemory().GetBody(), "key GET is effective, by-ID expansion is live")
+	ck.NotNil(view.Msg.GetMemory().GetReadAt(), "child live expansion still refreshes the read timestamp")
+	for _, token := range []string{proxyUserToken, proxyChildToken} {
+		sid := mcpHandshake(t, mux, token)
+		call := func(id string) (string, bool) {
+			code, _, messages := mcpPost(t, mux, sid, token, fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"recall_context","arguments":{"id":%q}}}`, id))
+			ck.Eq(http.StatusOK, code)
+			return mcpResultText(t, messages, 3)
+		}
+		text, refused := call(own)
+		ck.False(refused)
+		ck.StrContains(text, "published instruction")
+		ck.NotStrContains(text, "pending instruction")
+		unknownText, refused := call(missing)
+		ck.True(refused)
+		for _, id := range []string{anchor, foreign} {
+			text, refused = call(id)
+			ck.True(refused)
+			ck.Eq(unknownText, text)
+		}
+	}
+	binding := newRecallBinding(f.ctrl, users.Identity{UserID: f.owner}, "c_child")
+	poisoned := recall.WithActor(ctx, recall.Actor{Kind: recall.ActorHuman, OwnerUserID: f.owner})
+	_, err = binding.Context(poisoned, anchor, 0, 0, 0)
+	ck.ErrorIs(err, recall.ErrNotFound, "in-process binding overwrites a forged human actor")
+	text, err = binding.Context(poisoned, own, 0, 0, 0)
+	ck.NoError(err)
+	ck.StrContains(text, "published instruction")
+	ck.NotStrContains(text, "pending instruction")
+}
