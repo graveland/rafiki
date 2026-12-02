@@ -332,6 +332,7 @@ func TestMemoryLifecycleWirePolicies(t *testing.T) {
 			c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%s", name)
 		}
 		c.NoError(authorizeControlProcedure(server.WithIdentity(t.Context(), &server.Identity{Via: server.ProvenanceUser, UserID: "owner"}), procedure))
+		c.NoError(authorizeControlProcedure(server.WithIdentity(t.Context(), &server.Identity{Via: server.ProvenanceUser, UserID: "admin-owner", IsAdmin: true}), procedure), "%s must admit a named admin without conferring wider owner scope", name)
 	}
 	c.Eq(policyOwnerScoped, policyFor(rafikiv1connect.ControlMoveMemoryTreeProcedure))
 

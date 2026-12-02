@@ -1149,13 +1149,19 @@ never returns its text, and has no effect on the live body. Delete and move rece
 can include the tombstone's `batch_id`.
 
 `PutProjectIdentity` takes `slug`, `dirs` (`machine:/absolute/path` or
-`*:/absolute/path`) and `remotes` (canonical lowercased slash-joined remote keys
-without credentials, host, port, or `.git`). This is a complete replacement, not a
-patch, including when lists are absent/empty; the response is the live `memory`.
+`*:/absolute/path`) and `remotes`. Remotes can be full HTTP(S), SSH, Git URLs,
+or SCP-style remotes, normalized by the server without retaining credentials,
+host, port, or the trailing `.git`. A bare key must already be a lowercased,
+slash-joined **host-free** repository path. A dotted first segment is preserved:
+`org.example/repo` could be a real repository path, so the server never guesses
+whether a bare segment is a host; send a full remote when including the host.
+Local paths and `file:` URLs are not remotes. This is a complete replacement, not
+a patch, including when lists are absent/empty; the response is the live `memory`.
 
 `ListMemoryTrash` can filter by `batch_id`; entries contain key and row ID, delete
-batch ID, `deleted_at` (`Timestamp`), and deletion actor kind/user ID. Legacy unstamped
-tombstones are not restorable. `RestoreMemory` requires exactly one `id` or
+batch ID, `deleted_at` (`Timestamp`), deletion actor kind/user ID, and `move_tombstone`.
+A move-source tombstone can conflict on restore while its destination is live;
+false means no recorded move destination. Legacy unstamped tombstones are not restorable. `RestoreMemory` requires exactly one `id` or
 `batch_id`; `selected_ids` narrows a batch (empty selects the whole batch). Supply
 both `restore_as_path` and `restore_as_name` only for a single selected row. Restore
 returns `restored`, `batch_id`, and structured `conflicts`, with zero restored on
@@ -1169,15 +1175,29 @@ or unspecified) and, when relevant, `id`, `path`, and `name`, never body text.
 `MoveMemoryTree`, `DeleteMemories`, and `DeleteMemoryTree` accept optional
 `lift_caps`: only a named human may set it true; false or absent does not lift caps.
 The bulk/tree delete responses add `batch_id` and `conflicts` to their previous
-fields. New endpoints fail `Unavailable` until their separate typed backends are
-installed. A requested lift never falls back to a legacy delete handler. No new
-request accepts an actor or owner override.
+fields. Bulk and tree deletes keep their signed 32-bit `deleted` fields; tree
+delete also keeps its optional signed 32-bit `expect_count`. The destructive
+adapter checks the exact count fits before committing; an unrepresentable
+success count returns `OutOfRange` rather than truncating. A tree count mismatch
+is not a mutation and still returns its exact signed 64-bit `actual_count`,
+including counts above the confirmation range. Move and restore counts remain
+64-bit.
+
+New endpoints fail `Unavailable` until their separate typed backends are
+installed. A requested lift never falls back to a legacy delete handler. For
+`DeleteMemories` and `DeleteMemoryTree`, Connect checks the lift flag but does
+not mint an actor. The lifecycle adapter is the sole authority that derives and
+overwrites the actor from verified identity and lineage on **every** delete call,
+ordinary or lifted. The adapter must not trust a pre-existing actor marker.
+The review/identity port instead receives the named human actor bound by its
+handler. No new request accepts an actor or owner override.
 
 Stop all daemons and other memory/task writers before upgrade and keep them stopped
 until migration and guarded startup are complete. Never run pre-guard writers against
 a database whose auto-load is rendered. For rollback, stop new writers/renderers and
 switch off full-body rendering before letting old writers run. The down migration
-refuses recorded pending/review/delete/rename state rather than discarding it.
+refuses recorded pending/review/delete/rename state rather than discarding it;
+its lock, guard and DDL are one atomic statement, including in `psql` autocommit.
 
 #### Managed child launch and resume
 

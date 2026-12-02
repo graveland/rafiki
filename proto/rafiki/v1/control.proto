@@ -2446,7 +2446,10 @@ message RejectMemoryResponse {
 message PutProjectIdentityRequest {
   string slug = 1;
   repeated string dirs = 2; // Full replacement of machine:/absolute/path or *:/absolute/path mappings.
-  repeated string remotes = 3; // Full replacement of canonical slash-joined remote keys.
+  // Full replacement. Accepts remote URLs or SCP-style remotes (host, port
+  // and credentials removed), or host-free slash-joined canonical keys.
+  // A dot in a bare key is literal; use a URL when including a host.
+  repeated string remotes = 3;
 }
 message PutProjectIdentityResponse { MemoryRow memory = 1; }
 
@@ -2458,6 +2461,8 @@ message MemoryTrashEntry {
   google.protobuf.Timestamp deleted_at = 5;
   MemoryActorKind deleted_by_kind = 6;
   string deleted_by_user = 7;
+  // This row is the source tombstone of a move; a live destination can block restore.
+  bool move_tombstone = 8;
 }
 message ListMemoryTrashRequest {
   int32 limit = 1; // 1–50; zero uses 50.

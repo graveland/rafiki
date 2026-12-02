@@ -75,8 +75,9 @@ func ClassifyKey(path, name string) KeyClass {
 }
 
 var (
-	ErrPendingLocked          = errors.New("Not saved: an earlier change to this entry is still waiting for the user's approval.")
+	ErrPendingLocked          = errors.New("Not saved: an earlier change to this entry is still waiting for the user's approval.") //nolint:staticcheck // The user-facing refusal is a verbatim protocol contract.
 	ErrStaleReview            = errors.New("memory review is stale; refresh before deciding again")
+	ErrDeleteCountOutOfRange  = errors.New("memory delete count is outside the supported range")
 	ErrLifecycleConflict      = errors.New("memory lifecycle conflict")
 	ErrInvalidReviewProof     = errors.New("review needs an ID, positive generation and two lowercase SHA-256 digests")
 	ErrInvalidProjectIdentity = errors.New("invalid project identity mapping")
@@ -153,8 +154,9 @@ type ProjectIdentity struct {
 
 // NormalizeProjectIdentity validates and normalizes replacement mapping fields;
 // both slices are non-nil even when empty. Uniqueness against other anchors
-// belongs to the store's owner-locked transaction. Inputs to Remotes must
-// already be canonical keys, not URLs; use CanonicalRemoteKey for raw URLs.
+// belongs to the store's owner-locked transaction. Dots in a bare canonical
+// key are literal repository path characters, not inferable host boundaries.
+// Use a URL or SCP-style remote when including a host.
 func NormalizeProjectIdentity(identity ProjectIdentity) (ProjectIdentity, error) {
 	if ValidSlug(identity.Slug) != nil || len(identity.Dirs) > 128 || len(identity.Remotes) > 128 {
 		return ProjectIdentity{}, ErrInvalidProjectIdentity
@@ -174,8 +176,24 @@ func NormalizeProjectIdentity(identity ProjectIdentity) (ProjectIdentity, error)
 		}
 	}
 	clear(seen)
-	for _, remote := range identity.Remotes {
-		if len(remote) > 4096 || remote != strings.ToLower(remote) || strings.ContainsAny(remote, ":@?#\\\x00 \t\r\n") || strings.HasSuffix(remote, ".git") {
+	for _, raw := range identity.Remotes {
+		if len(raw) > 4096 || strings.ContainsAny(raw, "\\\x00 \t\r\n") {
+			return ProjectIdentity{}, ErrInvalidProjectIdentity
+		}
+		remote := raw
+		if strings.ContainsRune(raw, ':') {
+			// Local drive paths and file: URLs can look like SCP syntax.
+			// Refuse these ambiguous spellings instead of keeping a false key.
+			if strings.IndexByte(raw, ':') == 1 || strings.HasPrefix(strings.ToLower(raw), "file:") {
+				return ProjectIdentity{}, ErrInvalidProjectIdentity
+			}
+			parts, ok := CanonicalRemoteKey(raw)
+			if !ok {
+				return ProjectIdentity{}, ErrInvalidProjectIdentity
+			}
+			remote = strings.Join(parts, "/")
+		}
+		if remote != strings.ToLower(remote) || strings.ContainsAny(remote, ":@?#") || strings.HasSuffix(remote, ".git") {
 			return ProjectIdentity{}, ErrInvalidProjectIdentity
 		}
 		for part := range strings.SplitSeq(remote, "/") {
@@ -199,9 +217,10 @@ type MemoryTrashQuery struct {
 type MemoryTrashEntry struct {
 	ID string
 	MemoryKey
-	BatchID   string
-	DeletedAt time.Time
-	DeletedBy Actor
+	BatchID       string
+	DeletedAt     time.Time
+	DeletedBy     Actor
+	MoveTombstone bool
 }
 
 type MemoryTrashPage struct {

@@ -5,6 +5,7 @@ package connectapi
 import (
 	"context"
 	"errors"
+	"math"
 	"reflect"
 
 	"connectrpc.com/connect"
@@ -26,8 +27,13 @@ type MemoryReviewHandler interface {
 }
 
 // MemoryLifecycleHandler serves destructive lifecycle operations separately.
-// Delete adapters also verify the actor for ordinary bulk/tree calls, which
-// retain credential/lineage resolution in the daemon, not in the request.
+// For DeleteMemoryTree and DeleteMemories the adapter derives and overwrites
+// the actor from verified ingress identity/lineage on EVERY call, with and
+// without a cap lift. Never trust a recall.Actor already on the context. The
+// Connect handler only authorizes the lift flag; it does not mint a delete actor.
+// When deleting, prove the exact count fits the legacy signed 32-bit receipt
+// before committing; refusal can return recall.ErrDeleteCountOutOfRange. A
+// tree expectation mismatch retains the exact nonnegative int64 ActualCount.
 type MemoryLifecycleHandler interface {
 	ListMemoryTrash(context.Context, recall.MemoryTrashQuery) (recall.MemoryTrashPage, error)
 	RestoreMemory(context.Context, recall.RestoreMemorySpec) (recall.LifecycleResult, error)
@@ -62,11 +68,26 @@ func nilMemoryHandler(h any) bool {
 // namedMemoryHuman deliberately ignores admin and UDS trust. A child can carry
 // its owner's UserID but that never confers human authority.
 func namedMemoryHuman(ctx context.Context) (context.Context, error) {
-	id := server.IdentityFromContext(ctx)
-	if id == nil || !id.IsUserCredential() || id.UserID == "" {
-		return ctx, connect.NewError(connect.CodePermissionDenied, errors.New("a named human credential is required for this memory operation"))
+	id, err := authorizeNamedMemoryHuman(ctx)
+	if err != nil {
+		return ctx, err
 	}
 	return recall.WithActor(ctx, recall.Actor{Kind: recall.ActorHuman, OwnerUserID: id.UserID}), nil
+}
+
+func authorizeNamedMemoryHuman(ctx context.Context) (*server.Identity, error) {
+	id := server.IdentityFromContext(ctx)
+	if id == nil || !id.IsUserCredential() || id.UserID == "" {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("a named human credential is required for this memory operation"))
+	}
+	return id, nil
+}
+
+func memoryDeleteCount(count int64) (int32, error) {
+	if count < 0 || count > math.MaxInt32 {
+		return 0, memoryLifecycleError(recall.ErrDeleteCountOutOfRange)
+	}
+	return int32(count), nil
 }
 
 func memoryLifecycleUnavailable() error {
@@ -79,6 +100,8 @@ func memoryLifecycleInvalid(message string) error {
 
 func memoryLifecycleError(err error) error {
 	switch {
+	case errors.Is(err, recall.ErrDeleteCountOutOfRange):
+		return connect.NewError(connect.CodeOutOfRange, recall.ErrDeleteCountOutOfRange)
 	case errors.Is(err, recall.ErrStaleReview):
 		return connect.NewError(connect.CodeFailedPrecondition, recall.ErrStaleReview)
 	case errors.Is(err, recall.ErrPendingLocked):
@@ -250,7 +273,7 @@ func (s *Server) ListMemoryTrash(ctx context.Context, req *connect.Request[pb.Li
 	}
 	out := &pb.ListMemoryTrashResponse{NextPageToken: result.NextPageToken}
 	for _, r := range result.Entries {
-		out.Entries = append(out.Entries, &pb.MemoryTrashEntry{Id: r.ID, Path: r.Path, Name: r.Name, BatchId: r.BatchID, DeletedAt: timestamppb.New(r.DeletedAt), DeletedByKind: memoryActorKind(r.DeletedBy.Kind), DeletedByUser: r.DeletedBy.OwnerUserID})
+		out.Entries = append(out.Entries, &pb.MemoryTrashEntry{Id: r.ID, Path: r.Path, Name: r.Name, BatchId: r.BatchID, DeletedAt: timestamppb.New(r.DeletedAt), DeletedByKind: memoryActorKind(r.DeletedBy.Kind), DeletedByUser: r.DeletedBy.OwnerUserID, MoveTombstone: r.MoveTombstone})
 	}
 	return connect.NewResponse(out), nil
 }

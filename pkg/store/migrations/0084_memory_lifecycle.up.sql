@@ -28,6 +28,8 @@ ALTER TABLE conversations.memory
     ADD CONSTRAINT memory_review_generation CHECK (
         review_generation >= 0 AND ((pending_body IS NULL AND approved_at IS NULL) OR review_generation > 0)),
     ADD CONSTRAINT memory_approved_metadata CHECK ((approved_at IS NULL) = (approved_by_user IS NULL)),
+    ADD CONSTRAINT memory_approval_owner CHECK (approved_by_user IS NULL OR approved_by_user = owner_user_id),
+    ADD CONSTRAINT memory_human_delete_owner CHECK (deleted_by_kind <> 'human' OR deleted_by_user = owner_user_id),
     ADD CONSTRAINT memory_unpublished_has_pending CHECK (published OR deleted_at IS NOT NULL
         OR coalesce(pending_body, '') <> ''
         OR NOT (path ~ 'user.auto-load.*' OR path ~ 'projects.*{1}.auto-load.*')),
@@ -48,7 +50,7 @@ CREATE TABLE conversations.memory_rename_batch (
     created_at timestamptz NOT NULL DEFAULT now(),
     undone_at timestamptz,
     PRIMARY KEY (owner_user_id, id),
-    CHECK (NOT (source <@ destination OR source @> destination))
+    CONSTRAINT memory_rename_batch_disjoint CHECK (NOT (source <@ destination OR source @> destination))
 );
 
 -- Member IDs are historical; do not cascade away evidence if a target vanishes.
@@ -67,7 +69,7 @@ CREATE TABLE conversations.memory_rename_member (
     prior_identity jsonb,
     PRIMARY KEY (owner_user_id, batch_id, member_kind, member_id),
     FOREIGN KEY (owner_user_id, batch_id) REFERENCES conversations.memory_rename_batch(owner_user_id, id),
-    CHECK ((member_kind = 'memory' AND old_name IS NOT NULL AND new_name IS NOT NULL)
+    CONSTRAINT memory_rename_member_keys CHECK ((member_kind = 'memory' AND old_name IS NOT NULL AND new_name IS NOT NULL)
         OR (member_kind = 'task' AND old_name IS NULL AND new_name IS NULL AND prior_identity IS NULL AND post_move_review_generation = 0))
 );
 

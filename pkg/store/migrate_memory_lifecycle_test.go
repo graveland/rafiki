@@ -5,8 +5,9 @@ package store
 import (
 	"errors"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
-
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -57,10 +58,40 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 		check("memory_approved_metadata", prefix+`review_generation,approved_at) VALUES($1,'user.auto-load','x','live',1,now())`, owner)
 		check("memory_delete_metadata", prefix+`deleted_at,deleted_by_user,delete_batch_id) VALUES($1,'ordinary','x','live',now(),$1,uuidv7())`, owner)
 		check("memory_delete_metadata", prefix+`deleted_by_kind,deleted_by_user,delete_batch_id) VALUES($1,'ordinary','x','live','human',$1,uuidv7())`, owner)
+		check("memory_pending_metadata", prefix+`pending_body,pending_by_kind,pending_by_child,pending_at,review_generation) VALUES($1,'user.auto-load','x','live','draft','top_level_agent','c-x',now(),1)`, owner)
+		check("memory_approved_metadata", prefix+`approved_by_user) VALUES($1,'user.auto-load','x','live',$1)`, owner)
+		const approval = prefix + `review_generation,approved_at,approved_by_user) VALUES($1,'user.auto-load','approved','live',1,now(),$2)`
+		check("memory_approval_owner", approval, owner, other)
+		_, err = db.Exec(ctx, approval, owner, owner)
+		a.NoError(err)
+		const tombstone = prefix + `deleted_at,deleted_by_kind,deleted_by_user,delete_batch_id) VALUES($1,'ordinary','x','live',now(),$2,$3,uuidv7())`
+		check("memory_delete_metadata", tombstone, owner, "unrecognized", owner)
+		check("memory_human_delete_owner", tombstone, owner, "human", other)
+		for _, kind := range []string{"human", "system", "child_agent", "top_level_agent"} {
+			actor := other
+			if kind == "human" {
+				actor = owner
+			}
+			_, err = db.Exec(ctx, tombstone, owner, kind, actor)
+			a.NoError(err)
+		}
+		var destination string
+		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES ($1,'ordinary','destination','live') RETURNING id`, owner).Scan(&destination))
+		check("memory_delete_metadata", prefix+`deleted_at,moved_to_memory_id) VALUES($1,'ordinary','x','live',now(),$2)`, owner, destination)
+		_, err = db.Exec(ctx, prefix+`deleted_at,moved_to_memory_id,deleted_by_kind,deleted_by_user,delete_batch_id) VALUES($1,'ordinary','source','live',now(),$2,'human',$1,uuidv7())`, owner, destination)
+		a.NoError(err)
+		for _, paths := range [][2]string{{"a", "a"}, {"a", "a.b"}, {"a.b", "a"}} {
+			check("memory_rename_batch_disjoint", `INSERT INTO conversations.memory_rename_batch(owner_user_id,source,destination) VALUES($1,$2,$3)`, owner, paths[0], paths[1])
+		}
 		var batch string
 		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory_rename_batch(owner_user_id,source,destination) VALUES($1,'a','b') RETURNING id`, owner).Scan(&batch))
 		const member = `INSERT INTO conversations.memory_rename_member(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,post_move_generation) VALUES($1,$2,'task',uuidv7(),'a','b',2)`
 		check("memory_rename_member_owner_user_id_batch_id_fkey", member, other, batch)
+		const namedMember = `INSERT INTO conversations.memory_rename_member(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,post_move_generation,old_name,new_name) VALUES($1,$2,$3,uuidv7(),'a','b',2,$4,$5)`
+		check("memory_rename_member_keys", namedMember, owner, batch, "memory", nil, nil)
+		check("memory_rename_member_keys", namedMember, owner, batch, "task", "before", "after")
+		_, err = db.Exec(ctx, namedMember, owner, batch, "memory", "before", "after")
+		a.NoError(err)
 		_, err = db.Exec(ctx, member, owner, batch)
 		a.NoError(err)
 		var rev, newRev int64
@@ -125,4 +156,38 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 		a.NoError(db.QueryRow(ctx, `SELECT nextval('conversations.memory_review_generation_seq'), nextval('conversations.memory_review_generation_seq')`).Scan(&g1, &g2))
 		a.True(g2 > g1)
 	})
+}
+
+func TestMigrateMemoryLifecycleDownPSQLAutocommit(t *testing.T) {
+	a := assert.NewAborting(t)
+	ctx := t.Context()
+	db := testPool(t)
+	a.NoError(Migrate(ctx, db))
+	var owner string
+	a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('owner','owner') RETURNING id`).Scan(&owner))
+	_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,pending_body,pending_at,pending_by_kind,review_generation)
+    VALUES ($1,'user.auto-load','r','live','proposal',now(),'child_agent',nextval('conversations.memory_review_generation_seq'))`, owner)
+	a.NoError(err)
+	down, err := os.ReadFile("migrations/0084_memory_lifecycle.down.sql")
+	a.NoError(err)
+	cfg := db.Config().ConnConfig
+	// Use the scratch database selected by testPool, not the DSN's seed DB.
+	// Keep credentials off argv and disable psqlrc, which could set ON_ERROR_STOP.
+	cmd := exec.CommandContext(ctx, "psql", "-Xw", "-v", "ON_ERROR_STOP=off", "-v", "AUTOCOMMIT=on", "-f", "-")
+	cmd.Env = append(cmd.Environ(), "PGHOST="+cfg.Host, "PGHOSTADDR=", "PGPORT="+strconv.Itoa(int(cfg.Port)),
+		"PGUSER="+cfg.User, "PGDATABASE="+cfg.Database, "PGPASSWORD="+cfg.Password)
+	cmd.Stdin = strings.NewReader(string(down) + "\n\\echo psql-continued-after-error\n")
+	out, err := cmd.CombinedOutput()
+	a.NoError(err, "%s", out)
+	a.StrContains(string(out), "refusing to discard")
+	a.StrContains(string(out), "psql-continued-after-error")
+	var body, pending string
+	var generation int64
+	a.NoError(db.QueryRow(ctx, `SELECT body, pending_body, review_generation FROM conversations.memory WHERE owner_user_id=$1 AND name='r'`, owner).Scan(&body, &pending, &generation))
+	a.Eq("live", body)
+	a.Eq("proposal", pending)
+	a.Eq(int64(1), generation)
+	var intact bool
+	a.NoError(db.QueryRow(ctx, `SELECT to_regclass('conversations.memory_rename_member') IS NOT NULL AND to_regclass('conversations.memory_owner_delete_batch_idx') IS NOT NULL AND to_regclass('conversations.memory_review_generation_seq') IS NOT NULL AND to_regprocedure('conversations.task_move_revision()') IS NOT NULL`).Scan(&intact))
+	a.True(intact)
 }

@@ -15719,10 +15719,13 @@ func (x *RejectMemoryResponse) GetMemory() *MemoryRow {
 }
 
 type PutProjectIdentityRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Slug          string                 `protobuf:"bytes,1,opt,name=slug,proto3" json:"slug,omitempty"`
-	Dirs          []string               `protobuf:"bytes,2,rep,name=dirs,proto3" json:"dirs,omitempty"`       // Full replacement of machine:/absolute/path or *:/absolute/path mappings.
-	Remotes       []string               `protobuf:"bytes,3,rep,name=remotes,proto3" json:"remotes,omitempty"` // Full replacement of canonical slash-joined remote keys.
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Slug  string                 `protobuf:"bytes,1,opt,name=slug,proto3" json:"slug,omitempty"`
+	Dirs  []string               `protobuf:"bytes,2,rep,name=dirs,proto3" json:"dirs,omitempty"` // Full replacement of machine:/absolute/path or *:/absolute/path mappings.
+	// Full replacement. Accepts remote URLs or SCP-style remotes (host, port
+	// and credentials removed), or host-free slash-joined canonical keys.
+	// A dot in a bare key is literal; use a URL when including a host.
+	Remotes       []string `protobuf:"bytes,3,rep,name=remotes,proto3" json:"remotes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -15831,6 +15834,8 @@ type MemoryTrashEntry struct {
 	DeletedAt     *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=deleted_at,json=deletedAt,proto3" json:"deleted_at,omitempty"`
 	DeletedByKind MemoryActorKind        `protobuf:"varint,6,opt,name=deleted_by_kind,json=deletedByKind,proto3,enum=rafiki.v1.MemoryActorKind" json:"deleted_by_kind,omitempty"`
 	DeletedByUser string                 `protobuf:"bytes,7,opt,name=deleted_by_user,json=deletedByUser,proto3" json:"deleted_by_user,omitempty"`
+	// This row is the source tombstone of a move; a live destination can block restore.
+	MoveTombstone bool `protobuf:"varint,8,opt,name=move_tombstone,json=moveTombstone,proto3" json:"move_tombstone,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -15912,6 +15917,13 @@ func (x *MemoryTrashEntry) GetDeletedByUser() string {
 		return x.DeletedByUser
 	}
 	return ""
+}
+
+func (x *MemoryTrashEntry) GetMoveTombstone() bool {
+	if x != nil {
+		return x.MoveTombstone
+	}
+	return false
 }
 
 type ListMemoryTrashRequest struct {
@@ -24321,7 +24333,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x04dirs\x18\x02 \x03(\tR\x04dirs\x12\x18\n" +
 	"\aremotes\x18\x03 \x03(\tR\aremotes\"J\n" +
 	"\x1aPutProjectIdentityResponse\x12,\n" +
-	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"\x8c\x02\n" +
+	"\x06memory\x18\x01 \x01(\v2\x14.rafiki.v1.MemoryRowR\x06memory\"\xb3\x02\n" +
 	"\x10MemoryTrashEntry\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x12\n" +
@@ -24330,7 +24342,8 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\n" +
 	"deleted_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tdeletedAt\x12B\n" +
 	"\x0fdeleted_by_kind\x18\x06 \x01(\x0e2\x1a.rafiki.v1.MemoryActorKindR\rdeletedByKind\x12&\n" +
-	"\x0fdeleted_by_user\x18\a \x01(\tR\rdeletedByUser\"z\n" +
+	"\x0fdeleted_by_user\x18\a \x01(\tR\rdeletedByUser\x12%\n" +
+	"\x0emove_tombstone\x18\b \x01(\bR\rmoveTombstone\"z\n" +
 	"\x16ListMemoryTrashRequest\x12\x14\n" +
 	"\x05limit\x18\x01 \x01(\x05R\x05limit\x12\x1d\n" +
 	"\n" +

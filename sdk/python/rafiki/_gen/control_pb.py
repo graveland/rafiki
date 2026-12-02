@@ -7494,6 +7494,7 @@ class MemoryTrashEntry:
     deleted_at: Optional[datetime.datetime] = None
     deleted_by_kind: str = "MEMORY_ACTOR_KIND_UNSPECIFIED"
     deleted_by_user: str = ""
+    move_tombstone: bool = False
 
     def to_dict(self) -> dict:
         out = {}
@@ -7511,6 +7512,8 @@ class MemoryTrashEntry:
             out["deletedByKind"] = self.deleted_by_kind
         if self.deleted_by_user != "":
             out["deletedByUser"] = self.deleted_by_user
+        if self.move_tombstone != False:
+            out["moveTombstone"] = self.move_tombstone
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryTrashEntry":
@@ -7536,6 +7539,9 @@ class MemoryTrashEntry:
         _v = _d.get("deletedByUser")
         if _v is not None:
             obj.deleted_by_user = _v
+        _v = _d.get("moveTombstone")
+        if _v is not None:
+            obj.move_tombstone = _v
         return obj
 
 @dataclasses.dataclass

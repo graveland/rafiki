@@ -3729,7 +3729,9 @@ pub struct PutProjectIdentityRequest {
     /// Full replacement of machine:/absolute/path or *:/absolute/path mappings.
     #[prost(string, repeated, tag = "2")]
     pub dirs: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Full replacement of canonical slash-joined remote keys.
+    /// Full replacement. Accepts remote URLs or SCP-style remotes (host, port
+    /// and credentials removed), or host-free slash-joined canonical keys.
+    /// A dot in a bare key is literal; use a URL when including a host.
     #[prost(string, repeated, tag = "3")]
     pub remotes: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
@@ -3754,6 +3756,9 @@ pub struct MemoryTrashEntry {
     pub deleted_by_kind: i32,
     #[prost(string, tag = "7")]
     pub deleted_by_user: ::prost::alloc::string::String,
+    /// This row is the source tombstone of a move; a live destination can block restore.
+    #[prost(bool, tag = "8")]
+    pub move_tombstone: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListMemoryTrashRequest {

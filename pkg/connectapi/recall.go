@@ -538,9 +538,7 @@ func (s *Server) CopyMemory(ctx context.Context, req *connect.Request[rafikiv1.C
 func (s *Server) DeleteMemoryTree(ctx context.Context, req *connect.Request[rafikiv1.DeleteMemoryTreeRequest]) (*connect.Response[rafikiv1.DeleteMemoryTreeResponse], error) {
 	lift := req.Msg.GetLiftCaps()
 	if lift {
-		var err error
-		ctx, err = namedMemoryHuman(ctx)
-		if err != nil {
+		if _, err := authorizeNamedMemoryHuman(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -552,7 +550,11 @@ func (s *Server) DeleteMemoryTree(ctx context.Context, req *connect.Request[rafi
 		if err != nil {
 			return nil, memoryLifecycleError(err)
 		}
-		return connect.NewResponse(&rafikiv1.DeleteMemoryTreeResponse{Deleted: int32(result.Memories), BatchId: result.BatchID, Conflicts: memoryConflicts(result.Conflicts), ActualCount: result.ActualCount}), nil
+		deleted, err := memoryDeleteCount(result.Memories)
+		if err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(&rafikiv1.DeleteMemoryTreeResponse{Deleted: deleted, BatchId: result.BatchID, Conflicts: memoryConflicts(result.Conflicts), ActualCount: result.ActualCount}), nil
 	}
 	if lift {
 		return nil, memoryLifecycleUnavailable()
@@ -571,9 +573,7 @@ func (s *Server) DeleteMemoryTree(ctx context.Context, req *connect.Request[rafi
 func (s *Server) DeleteMemories(ctx context.Context, req *connect.Request[rafikiv1.DeleteMemoriesRequest]) (*connect.Response[rafikiv1.DeleteMemoriesResponse], error) {
 	lift := req.Msg.GetLiftCaps()
 	if lift {
-		var err error
-		ctx, err = namedMemoryHuman(ctx)
-		if err != nil {
+		if _, err := authorizeNamedMemoryHuman(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -582,7 +582,11 @@ func (s *Server) DeleteMemories(ctx context.Context, req *connect.Request[rafiki
 		if err != nil {
 			return nil, memoryLifecycleError(err)
 		}
-		return connect.NewResponse(&rafikiv1.DeleteMemoriesResponse{Deleted: int32(result.Memories), BatchId: result.BatchID, Conflicts: memoryConflicts(result.Conflicts)}), nil
+		deleted, err := memoryDeleteCount(result.Memories)
+		if err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(&rafikiv1.DeleteMemoriesResponse{Deleted: deleted, BatchId: result.BatchID, Conflicts: memoryConflicts(result.Conflicts)}), nil
 	}
 	if lift {
 		return nil, memoryLifecycleUnavailable()
@@ -595,7 +599,11 @@ func (s *Server) DeleteMemories(ctx context.Context, req *connect.Request[rafiki
 	if err != nil {
 		return nil, recallError(err)
 	}
-	return connect.NewResponse(&rafikiv1.DeleteMemoriesResponse{Deleted: int32(result)}), nil
+	deleted, err := memoryDeleteCount(int64(result))
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&rafikiv1.DeleteMemoriesResponse{Deleted: deleted}), nil
 }
 
 func recallTimestamp(t *time.Time) *timestamppb.Timestamp {

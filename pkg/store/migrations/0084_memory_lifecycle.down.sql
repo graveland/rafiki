@@ -1,31 +1,33 @@
--- Run the down migration in one transaction with all writers stopped.
-LOCK TABLE conversations.memory, conversations.memory_rename_batch,
-    conversations.memory_rename_member IN ACCESS EXCLUSIVE MODE;
+-- Stop all writers first. Keep the lock, refusal, and DDL in one statement so
+-- psql autocommit cannot continue into destructive DDL after a refusal.
 DO $$
 BEGIN
+    LOCK TABLE conversations.memory, conversations.memory_rename_batch,
+        conversations.memory_rename_member IN ACCESS EXCLUSIVE MODE;
     IF EXISTS (SELECT 1 FROM conversations.memory WHERE pending_body IS NOT NULL
         OR review_generation <> 0 OR approved_at IS NOT NULL OR delete_batch_id IS NOT NULL)
         OR EXISTS (SELECT 1 FROM conversations.memory_rename_batch) THEN
         RAISE EXCEPTION 'memory lifecycle state exists; refusing to discard pending, review, delete or rename records';
     END IF;
+
+    DROP TRIGGER task_move_revision ON conversations.tasks;
+    DROP FUNCTION conversations.task_move_revision();
+    ALTER TABLE conversations.tasks DROP COLUMN move_revision;
+    DROP TABLE conversations.memory_rename_member, conversations.memory_rename_batch;
+    DROP INDEX conversations.memory_owner_delete_batch_idx;
+    ALTER TABLE conversations.memory
+        DROP COLUMN pending_body,
+        DROP COLUMN pending_by_kind,
+        DROP COLUMN pending_by_child,
+        DROP COLUMN pending_in_conversation,
+        DROP COLUMN pending_at,
+        DROP COLUMN approved_at,
+        DROP COLUMN approved_by_user,
+        DROP COLUMN published,
+        DROP COLUMN review_generation,
+        DROP COLUMN deleted_by_kind,
+        DROP COLUMN deleted_by_user,
+        DROP COLUMN delete_batch_id,
+        DROP COLUMN moved_to_memory_id;
+    DROP SEQUENCE conversations.memory_review_generation_seq;
 END $$;
-DROP TRIGGER task_move_revision ON conversations.tasks;
-DROP FUNCTION conversations.task_move_revision();
-ALTER TABLE conversations.tasks DROP COLUMN move_revision;
-DROP TABLE conversations.memory_rename_member, conversations.memory_rename_batch;
-DROP INDEX conversations.memory_owner_delete_batch_idx;
-ALTER TABLE conversations.memory
-    DROP COLUMN pending_body,
-    DROP COLUMN pending_by_kind,
-    DROP COLUMN pending_by_child,
-    DROP COLUMN pending_in_conversation,
-    DROP COLUMN pending_at,
-    DROP COLUMN approved_at,
-    DROP COLUMN approved_by_user,
-    DROP COLUMN published,
-    DROP COLUMN review_generation,
-    DROP COLUMN deleted_by_kind,
-    DROP COLUMN deleted_by_user,
-    DROP COLUMN delete_batch_id,
-    DROP COLUMN moved_to_memory_id;
-DROP SEQUENCE conversations.memory_review_generation_seq;
