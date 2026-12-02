@@ -32,15 +32,27 @@ func memoryLifecycleRPCError(err error, endpoint string) error {
 	return diagnoseConnectError(err, endpoint)
 }
 
+func memoryMutationRPCError(err error, endpoint string) error {
+	diagnosed := memoryLifecycleRPCError(err, endpoint)
+	code := connect.CodeOf(err)
+	if !connect.IsWireError(err) || code == connect.CodeCanceled || code == connect.CodeDeadlineExceeded {
+		return fmt.Errorf("memory mutation outcome is unknown; inspect current state with 'rafiki memory pending', 'rafiki memory trash', or 'rafiki memory tree' before retrying: %w", diagnosed)
+	}
+	return diagnosed
+}
+
 // All new verbs validate their arguments before resolving a profile or dialing.
 // One call only: never retry an ambiguous mutation or fall back to an older RPC.
-func callMemoryLifecycle[Req, Resp any](cmd *cobra.Command, req *Req, call func(rafikiv1connect.ControlClient, context.Context, *connect.Request[Req]) (*connect.Response[Resp], error)) (*Resp, error) {
+func callMemoryLifecycle[Req, Resp any](cmd *cobra.Command, req *Req, write bool, call func(rafikiv1connect.ControlClient, context.Context, *connect.Request[Req]) (*connect.Response[Resp], error)) (*Resp, error) {
 	ep, err := newConnectEndpoint(cmd)
 	if err != nil {
 		return nil, err
 	}
 	resp, err := call(ep.control(), cmdCtx(cmd), connect.NewRequest(req))
 	if err != nil {
+		if write {
+			return nil, memoryMutationRPCError(err, ep.describe)
+		}
 		return nil, memoryLifecycleRPCError(err, ep.describe)
 	}
 	return resp.Msg, nil
@@ -51,6 +63,18 @@ func memoryLifecycleReceipt(cmd *cobra.Command, mode outputMode, msg proto.Messa
 		return emitProto(cmd.OutOrStdout(), msg, mode)
 	}
 	return printMemoryReceipt(cmd.OutOrStdout(), receipt, batch)
+}
+
+// A normal RPC refusal can carry structured conflict/count data. Keep the
+// canonical response on stdout in JSON modes and still return the error for
+// stderr and nonzero exit. RPC/transport errors have no such response.
+func memoryLifecycleRefusal(cmd *cobra.Command, mode outputMode, msg proto.Message, refusal error) error {
+	if mode == outputJSON || mode == outputJSONL {
+		if err := emitProto(cmd.OutOrStdout(), msg, mode); err != nil {
+			return errors.Join(refusal, err)
+		}
+	}
+	return refusal
 }
 
 func printMemoryReceipt(w io.Writer, receipt, batch string) error {
@@ -112,7 +136,7 @@ func newMemoryPendingCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := callMemoryLifecycle(cmd, &pb.ListPendingMemoriesRequest{Limit: limit, PageToken: token}, rafikiv1connect.ControlClient.ListPendingMemories)
+			resp, err := callMemoryLifecycle(cmd, &pb.ListPendingMemoriesRequest{Limit: limit, PageToken: token}, false, rafikiv1connect.ControlClient.ListPendingMemories)
 			if err != nil {
 				return err
 			}
@@ -123,7 +147,7 @@ func newMemoryPendingCmd() *cobra.Command {
 			tb := table.New(w, table.Options{Color: color})
 			tb.Header(dimHeader(color, "ID", "KEY", "CHANGE", "GENERATION", "PENDING SHA256", "LIVE SHA256")...)
 			for _, p := range resp.GetPending() {
-				tb.Row(p.GetId(), p.GetPath()+"/"+p.GetName(), memoryProposalKind(p), strconv.FormatInt(p.GetReviewGeneration(), 10), p.GetPendingSha256(), p.GetLiveSha256())
+				tb.Row(p.GetId(), strconv.Quote(p.GetPath()+"/"+p.GetName()), memoryProposalKind(p), strconv.FormatInt(p.GetReviewGeneration(), 10), p.GetPendingSha256(), p.GetLiveSha256())
 			}
 			if err := tb.Render(); err != nil {
 				return err
@@ -165,13 +189,13 @@ func newMemoryReviewCmd(approve bool) *cobra.Command {
 			}
 			receipt := done + " proposal " + args[0]
 			if approve {
-				resp, err := callMemoryLifecycle(cmd, &pb.ApproveMemoryRequest{Id: args[0], ExpectReviewGeneration: generation, ExpectPendingSha256: pendingSHA, ExpectLiveSha256: liveSHA}, rafikiv1connect.ControlClient.ApproveMemory)
+				resp, err := callMemoryLifecycle(cmd, &pb.ApproveMemoryRequest{Id: args[0], ExpectReviewGeneration: generation, ExpectPendingSha256: pendingSHA, ExpectLiveSha256: liveSHA}, true, rafikiv1connect.ControlClient.ApproveMemory)
 				if err != nil {
 					return err
 				}
 				return memoryLifecycleReceipt(cmd, mode, resp, receipt, resp.GetBatchId())
 			}
-			resp, err := callMemoryLifecycle(cmd, &pb.RejectMemoryRequest{Id: args[0], ExpectReviewGeneration: generation, ExpectPendingSha256: pendingSHA, ExpectLiveSha256: liveSHA}, rafikiv1connect.ControlClient.RejectMemory)
+			resp, err := callMemoryLifecycle(cmd, &pb.RejectMemoryRequest{Id: args[0], ExpectReviewGeneration: generation, ExpectPendingSha256: pendingSHA, ExpectLiveSha256: liveSHA}, true, rafikiv1connect.ControlClient.RejectMemory)
 			if err != nil {
 				return err
 			}
@@ -203,7 +227,7 @@ func newMemoryIdentityCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := callMemoryLifecycle(cmd, &pb.PutProjectIdentityRequest{Slug: args[0], Dirs: dirs, Remotes: remotes}, rafikiv1connect.ControlClient.PutProjectIdentity)
+			resp, err := callMemoryLifecycle(cmd, &pb.PutProjectIdentityRequest{Slug: args[0], Dirs: dirs, Remotes: remotes}, true, rafikiv1connect.ControlClient.PutProjectIdentity)
 			if err != nil {
 				return err
 			}
@@ -231,7 +255,7 @@ func newMemoryTrashCmd() *cobra.Command {
 				}
 				req.BatchId = &batch
 			}
-			resp, err := callMemoryLifecycle(cmd, req, rafikiv1connect.ControlClient.ListMemoryTrash)
+			resp, err := callMemoryLifecycle(cmd, req, false, rafikiv1connect.ControlClient.ListMemoryTrash)
 			if err != nil {
 				return err
 			}
@@ -242,7 +266,7 @@ func newMemoryTrashCmd() *cobra.Command {
 			tb := table.New(w, table.Options{Color: color})
 			tb.Header(dimHeader(color, "ID", "PATH", "NAME", "BATCH", "DELETED AT", "MOVE SOURCE")...)
 			for _, row := range resp.GetEntries() {
-				tb.Row(row.GetId(), row.GetPath(), row.GetName(), row.GetBatchId(), formatSavedAt(row.GetDeletedAt()), strconv.FormatBool(row.GetMoveTombstone()))
+				tb.Row(row.GetId(), strconv.Quote(row.GetPath()), strconv.Quote(row.GetName()), row.GetBatchId(), formatSavedAt(row.GetDeletedAt()), strconv.FormatBool(row.GetMoveTombstone()))
 			}
 			if err := tb.Render(); err != nil {
 				return err
@@ -288,12 +312,12 @@ func newMemoryRestoreCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := callMemoryLifecycle(cmd, req, rafikiv1connect.ControlClient.RestoreMemory)
+			resp, err := callMemoryLifecycle(cmd, req, true, rafikiv1connect.ControlClient.RestoreMemory)
 			if err != nil {
 				return err
 			}
 			if err := memoryConflicts("nothing restored", resp.GetConflicts()); err != nil {
-				return err
+				return memoryLifecycleRefusal(cmd, mode, resp, err)
 			}
 			return memoryLifecycleReceipt(cmd, mode, resp, fmt.Sprintf("restored %d memories", resp.GetRestored()), resp.GetBatchId())
 		}}
@@ -334,15 +358,21 @@ func newMemoryMoveTreeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := callMemoryLifecycle(cmd, req, rafikiv1connect.ControlClient.MoveMemoryTree)
+			resp, err := callMemoryLifecycle(cmd, req, true, rafikiv1connect.ControlClient.MoveMemoryTree)
 			if err != nil {
 				return err
 			}
 			if resp.ActualCount != nil {
-				return fmt.Errorf("count mismatch: expected %d, actual %d live memories and tasks; nothing moved", count, resp.GetActualCount())
+				var refusal error
+				if req.ExpectCount == nil {
+					refusal = fmt.Errorf("daemon reported a count mismatch without an expected count: actual %d live memories and tasks; nothing moved", resp.GetActualCount())
+				} else {
+					refusal = fmt.Errorf("count mismatch: expected %d, actual %d live memories and tasks; nothing moved", req.GetExpectCount(), resp.GetActualCount())
+				}
+				return memoryLifecycleRefusal(cmd, mode, resp, refusal)
 			}
 			if err := memoryConflicts("nothing moved", resp.GetConflicts()); err != nil {
-				return err
+				return memoryLifecycleRefusal(cmd, mode, resp, err)
 			}
 			if mode != outputJSON && mode != outputJSONL {
 				for _, warning := range resp.GetWarnings() {

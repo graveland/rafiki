@@ -231,6 +231,9 @@ func gatherMemoryProjectFacts(ctx context.Context, cwd string) (*rafikiv1.Memory
 
 func printMemoryRenderDiagnostics(out io.Writer, result *rafikiv1.RenderMemoryResponse, stats, includePending bool) error {
 	var b strings.Builder
+	if includePending {
+		fmt.Fprintln(&b, "Hypothetical approval preview; no changes saved. Use memory pending to review exact proposals and proof.")
+	}
 	if text := result.GetText(); text != "" {
 		b.WriteString(text)
 		b.WriteString("\n\n")
@@ -240,9 +243,9 @@ func printMemoryRenderDiagnostics(out io.Writer, result *rafikiv1.RenderMemoryRe
 		if project == "" {
 			project = "none"
 		}
-		fmt.Fprintf(&b, "Project: %s\nRule: %s\n", project, result.GetRule())
+		fmt.Fprintf(&b, "Project: %q\nRule: %q\n", project, result.GetRule())
 		for _, problem := range result.GetProblems() {
-			fmt.Fprintf(&b, "Problem: %s\n", problem)
+			fmt.Fprintf(&b, "Problem: %q\n", problem)
 		}
 		s := result.GetStats()
 		fmt.Fprintf(&b, "Total bytes: %d / %d\nIndex bytes: %d / %d\nDirectory bytes: %d\nIndex entries: %d\nIndex omissions counted: %d\nTokens (estimate): %d\n",
@@ -252,20 +255,19 @@ func printMemoryRenderDiagnostics(out io.Writer, result *rafikiv1.RenderMemoryRe
 			fmt.Fprintf(&b, "Auto-load bytes: %d / %d\nAuto-load omissions counted: %d\nTotal omissions counted: %d (more may exist)\n", s.GetAutoLoadBytes(), s.GetAutoLoadBudgetBytes(), s.GetAutoLoadOmitted(), s.GetOmittedCount())
 		}
 		for _, c := range result.GetCandidates() {
-			fmt.Fprintf(&b, "Candidate: %s %s (%s)\n", c.GetRule(), c.GetSlug(), c.GetDetail())
+			fmt.Fprintf(&b, "Candidate: %q %q (%q)\n", c.GetRule(), c.GetSlug(), c.GetDetail())
 		}
 		for _, e := range result.GetEntries() {
 			status := "included"
 			if e.GetOmitted() {
 				status = "omitted"
 			}
-			fmt.Fprintf(&b, "Entry: %s %s/%s: %d bytes (%s)\n", e.GetSection(), e.GetPath(), e.GetName(), e.GetBytes(), status)
+			fmt.Fprintf(&b, "Entry: %q %q: %d bytes (%s)\n", e.GetSection(), e.GetPath()+"/"+e.GetName(), e.GetBytes(), status)
 		}
 	}
 	if includePending {
-		fmt.Fprintln(&b, "Hypothetical approval preview; no changes saved. Use memory pending to review exact proposals and proof.")
 		for _, p := range result.GetPending() {
-			fmt.Fprintf(&b, "Pending: %s/%s (%s, %s)\n", p.GetPath(), p.GetName(), p.GetId(), memoryProposalKind(p))
+			fmt.Fprintf(&b, "Pending: %q (%q, %s)\n", p.GetPath()+"/"+p.GetName(), p.GetId(), memoryProposalKind(p))
 		}
 	}
 	_, err := io.WriteString(out, b.String())

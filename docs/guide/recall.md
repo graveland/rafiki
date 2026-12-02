@@ -101,9 +101,12 @@ committed before deletion cannot be detected.
 The CLI's `-j` and `-J` use protobuf JSON. `memory get` returns an object with a
 `memory` field, `memory tree` encodes rows in protobuf JSON, and `memory put`
 returns the saved row under `memory` instead of a status line. A `memory rm`
-count mismatch exits nonzero in every output mode. With `-j` or `-J` it also
-emits the RPC outcome on stdout: `actualCount` is a string, including `"0"`.
-On success `actualCount` is absent, and `deleted` can be omitted for zero.
+count mismatch exits nonzero in every output mode. `rm -r`, `restore` and
+`move-tree` also exit nonzero on structured conflicts. In `-j` or `-J` modes
+these refusals preserve the original protobuf JSON on stdout and report the
+error on stderr. `actualCount`, when present, is a string, including `"0"`.
+On a successful tree delete `actualCount` is absent, and `deleted` can be
+omitted for zero.
 
 Conversation-derived hits follow the credential — an admin's `rafiki recall`
 sees every user's conversations, a user's only their own — while memories
@@ -152,9 +155,10 @@ of omissions the bounded renderer found; more may exist.
 Interactive is the default profile. `--preview-child` simulates an authorized
 caller's fresh parentless child, not a request made with child credentials.
 Without `--preview-tool`, the daemon uses the profile's default tools. To
-simulate an explicit allowlist, repeat `--preview-tool TOOL`; use
+simulate an explicit allowlist in either profile, repeat `--preview-tool TOOL`; use
 `--preview-tool=` alone to simulate no tools. `--include-pending` shows a
-hypothetical approval preview and lists the proposals it found. It is for
+hypothetical approval preview, labels it before printing any proposed text,
+and lists the proposals it found. It is for
 review only and never writes; use `memory pending` to get exact review proofs.
 
 Pending preview, explicit simulation, and rendering with a known executor
@@ -286,7 +290,9 @@ request inside the mutation transaction. Tree undo uses the rename receipt's
 batch ID and refuses a diverged tree; a trash batch and a rename batch are
 not interchangeable. A rename can warn about live agents still using the old
 slug. Resume can still use a saved prompt for that old slug. No new mutation
-is automatically retried when its outcome is ambiguous.
+is automatically retried when its outcome is ambiguous. If the connection
+fails or times out during a mutation, inspect current state with `memory
+pending`, `memory trash`, or `memory tree` before retrying.
 
 ## Protected-memory cutover and rollback
 

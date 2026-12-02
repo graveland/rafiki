@@ -23,9 +23,9 @@ func TestMemoryRenderCLIPreviewProfiles(t *testing.T) {
 		}
 		return connect.NewResponse(&pb.RenderMemoryResponse{
 			Text: " byte-exact\n", Stats: &pb.MemoryRenderStats{AutoLoadBudgetBytes: 32768, OmittedCount: 5},
-			Candidates: []*pb.MemoryProjectCandidate{{Slug: "project", Rule: "mapping", Detail: "fixture"}},
-			Entries:    []*pb.MemoryRenderEntry{{Path: "user.auto-load", Name: "entry", Section: "auto-load", Bytes: 15, Omitted: true}},
-			Pending:    []*pb.PendingMemory{{Path: "user.auto-load", Name: "pending-only", Id: "proposal", PendingBody: "pending-metadata"}},
+			Candidates: []*pb.MemoryProjectCandidate{{Slug: "project", Rule: "mapping", Detail: "fixture\x1b[2K"}},
+			Entries:    []*pb.MemoryRenderEntry{{Path: "user.auto-load", Name: memoryCLIEscapedName, Section: "auto-load", Bytes: 15, Omitted: true}},
+			Pending:    []*pb.PendingMemory{{Path: "user.auto-load", Name: "pending-only" + memoryCLIEscapedName, Id: "proposal", PendingBody: "pending-metadata"}},
 		}), nil
 	})
 	t.Setenv(paths.ExecutorName, "real-executor")
@@ -54,9 +54,13 @@ func TestMemoryRenderCLIPreviewProfiles(t *testing.T) {
 		c.Eq("real-executor", req.GetFacts().GetMachineName())
 		c.True(proto.Equal(tc.profile, req.GetPreviewProfile()))
 		if tc.pending {
-			c.True(strings.HasPrefix(out, " byte-exact\n"))
+			c.True(strings.HasPrefix(out, "Hypothetical approval preview; no changes saved."))
+			c.StrContains(out, "\n byte-exact\n")
+			c.StrContains(out, `user.auto-load/policy\x1b[2K\u202e spoof`)
+			c.NotStrContains(out, "\x1b")
+			c.NotStrContains(out, "\u202e")
 			c.StrContains(out, "Total omissions counted: 5 (more may exist)")
-			c.StrContains(out, "Candidate: mapping project (fixture)")
+			c.StrContains(out, `Candidate: "mapping" "project" ("fixture\x1b[2K")`)
 			c.StrContains(out, "15 bytes (omitted)")
 			c.StrContains(out, "pending-only")
 		} else {
@@ -64,6 +68,11 @@ func TestMemoryRenderCLIPreviewProfiles(t *testing.T) {
 		}
 		c.NotStrContains(out, "pending-metadata")
 	}
+	t.Setenv("RAFIKI_CHILD_ID", "managed")
+	out, stderr, err := execMemoryCLI("render", "--format", "prompt")
+	c.NoError(err)
+	c.Eq("", out)
+	c.Eq("", stderr)
 	for _, flag := range []string{"--stats=false", "--include-pending", "--preview-child=false", "--preview-tool="} {
 		out, _, err := execMemoryCLI("render", "--format", "prompt", flag)
 		c.ErrorContains(err, "cannot be used with --format prompt")

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -19,8 +20,11 @@ import (
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/rpcreason"
 )
+
+const memoryCLIEscapedName = "policy\x1b[2K\u202e spoof"
 
 type memoryLifecycleCLIStub struct {
 	rafikiv1connect.UnimplementedControlHandler
@@ -30,6 +34,12 @@ type memoryLifecycleCLIStub struct {
 
 func (s *memoryLifecycleCLIStub) ListPendingMemories(_ context.Context, r *connect.Request[pb.ListPendingMemoriesRequest]) (*connect.Response[pb.ListPendingMemoriesResponse], error) {
 	s.requests <- r.Msg
+	if r.Msg.GetPageToken() == "escaped" {
+		return connect.NewResponse(&pb.ListPendingMemoriesResponse{Pending: []*pb.PendingMemory{
+			{Id: "same", Path: "user.auto-load", Name: memoryCLIEscapedName, LiveBody: "same\n\x1b[2K", PendingBody: "same\n\x1b[2K"},
+			{Id: "delete", Path: "user.auto-load", Name: "delete me", LiveBody: "line\n", PendingDelete: true},
+		}}), nil
+	}
 	return connect.NewResponse(&pb.ListPendingMemoriesResponse{NextPageToken: "next", Pending: []*pb.PendingMemory{{Id: "proposal", Path: "user.auto-load", Name: "policy", ReviewGeneration: 42, LiveSha256: strings.Repeat("a", 64), PendingSha256: strings.Repeat("b", 64), LiveBody: "prior\n", PendingBody: "edited\n"}}}), nil
 }
 func (s *memoryLifecycleCLIStub) ApproveMemory(_ context.Context, r *connect.Request[pb.ApproveMemoryRequest]) (*connect.Response[pb.ApproveMemoryResponse], error) {
@@ -49,10 +59,24 @@ func (s *memoryLifecycleCLIStub) ListMemoryTrash(ctx context.Context, r *connect
 	if s.legacy {
 		return s.UnimplementedControlHandler.ListMemoryTrash(ctx, r)
 	}
-	return connect.NewResponse(&pb.ListMemoryTrashResponse{Entries: []*pb.MemoryTrashEntry{{Id: "tombstone", BatchId: "batch", Path: "user", Name: "note"}}}), nil
+	return connect.NewResponse(&pb.ListMemoryTrashResponse{Entries: []*pb.MemoryTrashEntry{{Id: "tombstone", BatchId: "batch", Path: "user", Name: memoryCLIEscapedName}}}), nil
 }
+func (s *memoryLifecycleCLIStub) PutMemory(_ context.Context, r *connect.Request[pb.PutMemoryRequest]) (*connect.Response[pb.PutMemoryResponse], error) {
+	s.requests <- r.Msg
+	pending := pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING
+	return connect.NewResponse(&pb.PutMemoryResponse{ReviewDisposition: &pending}), nil
+}
+func (s *memoryLifecycleCLIStub) DeleteMemory(_ context.Context, r *connect.Request[pb.DeleteMemoryRequest]) (*connect.Response[pb.DeleteMemoryResponse], error) {
+	s.requests <- r.Msg
+	pending := pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING
+	return connect.NewResponse(&pb.DeleteMemoryResponse{ReviewDisposition: &pending}), nil
+}
+
 func (s *memoryLifecycleCLIStub) RestoreMemory(_ context.Context, r *connect.Request[pb.RestoreMemoryRequest]) (*connect.Response[pb.RestoreMemoryResponse], error) {
 	s.requests <- r.Msg
+	if r.Msg.GetId() == "deadline" {
+		return nil, connect.NewError(connect.CodeDeadlineExceeded, errors.New("fixture deadline"))
+	}
 	if r.Msg.GetId() == "occupied" {
 		return connect.NewResponse(&pb.RestoreMemoryResponse{Conflicts: []*pb.MemoryConflict{{Kind: pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_OCCUPIED, Path: "user", Name: "existing"}}}), nil
 	}
@@ -61,6 +85,9 @@ func (s *memoryLifecycleCLIStub) RestoreMemory(_ context.Context, r *connect.Req
 func (s *memoryLifecycleCLIStub) MoveMemoryTree(_ context.Context, r *connect.Request[pb.MoveMemoryTreeRequest]) (*connect.Response[pb.MoveMemoryTreeResponse], error) {
 	s.requests <- r.Msg
 	zero := int64(0)
+	if r.Msg.GetSource() == "occupied" {
+		return connect.NewResponse(&pb.MoveMemoryTreeResponse{Conflicts: []*pb.MemoryConflict{{Kind: pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_OCCUPIED, Path: "user", Name: memoryCLIEscapedName}}}), nil
+	}
 	if r.Msg.GetSource() == "mismatch" {
 		return connect.NewResponse(&pb.MoveMemoryTreeResponse{ActualCount: &zero}), nil
 	}
@@ -74,6 +101,9 @@ func (s *memoryLifecycleCLIStub) DeleteMemoryTree(_ context.Context, r *connect.
 		return connect.NewResponse(&pb.DeleteMemoryTreeResponse{Deleted: 1}), nil
 	}
 	s.requests <- r.Msg
+	if r.Msg.GetPath() == "pending" {
+		return connect.NewResponse(&pb.DeleteMemoryTreeResponse{Conflicts: []*pb.MemoryConflict{{Kind: pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_PENDING, Path: "user.auto-load", Name: memoryCLIEscapedName}}}), nil
+	}
 	return connect.NewResponse(&pb.DeleteMemoryTreeResponse{Deleted: 1, BatchId: "deleted"}), nil
 }
 
@@ -153,20 +183,24 @@ func TestMemoryLifecycleCLIRequests(t *testing.T) {
 		want          proto.Message
 		text, warning string
 	}{
-		{[]string{"identity", "put", "proj", "--dir", "*:/work,a", "--dir", "host:/dir", "--remote", "git@example.com:org/repo"}, &pb.PutProjectIdentityRequest{Slug: "proj", Dirs: []string{"*:/work,a", "host:/dir"}, Remotes: []string{"git@example.com:org/repo"}}, "replaced identity", ""},
-		{[]string{"identity", "put", "proj"}, &pb.PutProjectIdentityRequest{Slug: "proj"}, "replaced identity", ""},
+		{[]string{"identity", "put", "proj", "--dir", "*:/work,a", "--dir", "host:/dir", "--remote", "git@example.com:org/repo"}, &pb.PutProjectIdentityRequest{Slug: "proj", Dirs: []string{"*:/work,a", "host:/dir"}, Remotes: []string{"git@example.com:org/repo"}}, "replaced identity associations for proj\n", ""},
+		{[]string{"identity", "put", "proj"}, &pb.PutProjectIdentityRequest{Slug: "proj"}, "replaced identity associations for proj\n", ""},
 		{[]string{"trash", "--batch", batch}, &pb.ListMemoryTrashRequest{BatchId: &batch}, "tombstone", ""},
-		{[]string{"restore", "one", "--as", path + "/" + name}, &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_Id{Id: "one"}, RestoreAsPath: &path, RestoreAsName: &name}, "restore-batch", ""},
-		{[]string{"restore", "--batch", batch, "--select", "one", "--select", "two"}, &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_BatchId{BatchId: batch}, SelectedIds: []string{"one", "two"}}, "restored 2", ""},
-		{[]string{"move-tree", "a", "b", "--expect-count", "0", "--lift-caps"}, &pb.MoveMemoryTreeRequest{Source: "a", Destination: "b", ExpectCount: &zero, LiftCaps: &lift}, "moved 1 memories and 2 tasks", "warning: old slug still in use\n"},
-		{[]string{"move-tree", "--undo", "rename"}, &pb.MoveMemoryTreeRequest{InverseBatchId: "rename"}, "rename", "warning: old slug still in use\n"},
-		{[]string{"rm", "-r", "a", "--expect-count", "1", "--lift-caps"}, &pb.DeleteMemoryTreeRequest{Path: "a", ExpectCount: &deleteCount, LiftCaps: &lift}, "(batch deleted)", ""},
+		{[]string{"restore", "one", "--as", path + "/" + name}, &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_Id{Id: "one"}, RestoreAsPath: &path, RestoreAsName: &name}, "restored 2 memories (batch restore-batch)\n", ""},
+		{[]string{"restore", "--batch", batch, "--select", "one", "--select", "two"}, &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_BatchId{BatchId: batch}, SelectedIds: []string{"one", "two"}}, "restored 2 memories (batch restore-batch)\n", ""},
+		{[]string{"move-tree", "a", "b", "--expect-count", "0", "--lift-caps"}, &pb.MoveMemoryTreeRequest{Source: "a", Destination: "b", ExpectCount: &zero, LiftCaps: &lift}, "moved 1 memories and 2 tasks (batch rename)\n", "warning: old slug still in use\n"},
+		{[]string{"move-tree", "--undo", "rename"}, &pb.MoveMemoryTreeRequest{InverseBatchId: "rename"}, "moved 1 memories and 2 tasks (batch rename)\n", "warning: old slug still in use\n"},
+		{[]string{"rm", "-r", "a", "--expect-count", "1", "--lift-caps"}, &pb.DeleteMemoryTreeRequest{Path: "a", ExpectCount: &deleteCount, LiftCaps: &lift}, "deleted 1 memories (batch deleted)\n", ""},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			c := assert.NewAborting(t)
 			out, stderr, err := execMemoryCLI(tc.args...)
 			c.NoError(err)
-			c.StrContains(out, tc.text)
+			if tc.args[0] == "trash" {
+				c.StrContains(out, tc.text)
+			} else {
+				c.Eq(tc.text, out)
+			}
 			c.Eq(tc.warning, stderr)
 			if tc.args[0] == "rm" {
 				expectMemoryCLIRequest(t, stub.requests, &pb.ListMemoryTrashRequest{Limit: 1})
@@ -175,14 +209,6 @@ func TestMemoryLifecycleCLIRequests(t *testing.T) {
 			c.Len(stub.requests, 0)
 		})
 	}
-	c := assert.NewAborting(t)
-	out, _, err := execMemoryCLI("move-tree", "mismatch", "to", "--expect-count", "1", "-j")
-	c.ErrorContains(err, "actual 0")
-	c.Eq("", out)
-	out, _, err = execMemoryCLI("restore", "occupied", "-J")
-	c.ErrorContains(err, "nothing restored")
-	c.ErrorContains(err, "user/existing")
-	c.Eq("", out)
 }
 
 func TestMemoryLifecycleCLIInvalidFlags(t *testing.T) {
@@ -214,4 +240,92 @@ func TestMemoryLifecycleCLIOldDaemonDoesNotWrite(t *testing.T) {
 	c.Eq("deleted 1 memories\n", out)
 	expectMemoryCLIRequest(t, stub.requests, &pb.DeleteMemoryTreeRequest{Path: "user", ExpectCount: &one})
 	c.Len(stub.requests, 0, "normal legacy delete needs no probe")
+}
+
+func TestMemoryLifecycleCLIRefusalsKeepStructuredReceipts(t *testing.T) {
+	stub := setupMemoryLifecycleCLI(t, false)
+	c := assert.NewAborting(t)
+	for _, tc := range []struct {
+		args      []string
+		msg       proto.Message
+		errorText string
+	}{
+		{[]string{"move-tree", "mismatch", "to", "--expect-count", "1", "-j"}, &pb.MoveMemoryTreeResponse{}, "expected 1, actual 0"},
+		{[]string{"move-tree", "mismatch", "to", "-J"}, &pb.MoveMemoryTreeResponse{}, "without an expected count: actual 0"},
+		{[]string{"move-tree", "occupied", "to", "-J"}, &pb.MoveMemoryTreeResponse{}, "nothing moved"},
+		{[]string{"restore", "occupied", "-J"}, &pb.RestoreMemoryResponse{}, "nothing restored"},
+		{[]string{"rm", "-r", "pending", "--expect-count", "1", "-j"}, &pb.DeleteMemoryTreeResponse{}, "nothing deleted"},
+	} {
+		out, stderr, err := execMemoryCLI(tc.args...)
+		c.ErrorContains(err, tc.errorText)
+		c.Eq("", stderr) // main prints returned errors to stderr.
+		c.NoError(protojson.Unmarshal([]byte(out), tc.msg))
+		switch msg := tc.msg.(type) {
+		case *pb.MoveMemoryTreeResponse:
+			if tc.args[1] == "mismatch" {
+				c.True(msg.ActualCount != nil)
+				c.Eq(int64(0), msg.GetActualCount())
+				c.NotStrContains(err.Error(), "expected 0")
+			} else {
+				c.Len(msg.GetConflicts(), 1)
+				c.Eq(memoryCLIEscapedName, msg.GetConflicts()[0].GetName())
+			}
+		case *pb.RestoreMemoryResponse:
+			c.Len(msg.GetConflicts(), 1)
+			c.Eq("existing", msg.GetConflicts()[0].GetName())
+		case *pb.DeleteMemoryTreeResponse:
+			c.Len(msg.GetConflicts(), 1)
+			c.Eq(memoryCLIEscapedName, msg.GetConflicts()[0].GetName())
+		}
+		c.NotStrContains(err.Error(), "\x1b")
+	}
+	c.Len(stub.requests, 5)
+	out, _, err := execMemoryCLI("rm", "-r", "pending", "--expect-count", "1")
+	c.ErrorContains(err, "nothing deleted")
+	c.Eq("", out)
+}
+
+func TestMemoryLifecycleCLIReviewEscapesAndStagedReceipts(t *testing.T) {
+	stub := setupMemoryLifecycleCLI(t, false)
+	c := assert.NewAborting(t)
+	out, stderr, err := execMemoryCLI("pending", "--page-token", "escaped", "--color", "never")
+	c.NoError(err)
+	c.Eq("", stderr)
+	c.NotStrContains(out, "\x1b")
+	c.NotStrContains(out, "\u202e")
+	c.StrContains(out, strconv.Quote("user.auto-load/"+memoryCLIEscapedName))
+	c.StrContains(out, "no text change")
+	c.StrContains(out, `Live:    "same\n\x1b[2K"`)
+	c.StrContains(out, `Pending: "same\n\x1b[2K"`)
+	c.StrContains(out, "Pending: (delete)")
+	expectMemoryCLIRequest(t, stub.requests, &pb.ListPendingMemoriesRequest{PageToken: "escaped"})
+	out, stderr, err = execMemoryCLI("trash", "--color", "never")
+	c.NoError(err)
+	c.Eq("", stderr)
+	c.NotStrContains(out, "\x1b")
+	c.NotStrContains(out, "\u202e")
+	c.StrContains(out, strconv.Quote(memoryCLIEscapedName))
+	expectMemoryCLIRequest(t, stub.requests, &pb.ListMemoryTrashRequest{})
+	out, stderr, err = execMemoryCLI("put", "user.auto-load", "policy", "--body", "hi")
+	c.NoError(err)
+	c.Eq("", stderr)
+	c.Eq(recall.PendingReviewReminder+"\n", out)
+	expectMemoryCLIRequest(t, stub.requests, &pb.PutMemoryRequest{Path: "user.auto-load", Name: "policy", Body: "hi"})
+	out, stderr, err = execMemoryCLI("delete", "user.auto-load", "policy")
+	c.NoError(err)
+	c.Eq("", stderr)
+	c.Eq(recall.PendingReviewReminder+"\n", out)
+	expectMemoryCLIRequest(t, stub.requests, &pb.DeleteMemoryRequest{Path: "user.auto-load", Name: "policy"})
+}
+
+func TestMemoryLifecycleCLIAmbiguousMutation(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := setupMemoryLifecycleCLI(t, false)
+	out, _, err := execMemoryCLI("restore", "deadline")
+	c.ErrorContains(err, "outcome is unknown")
+	c.ErrorContains(err, "before retrying")
+	c.Eq("", out)
+	expectMemoryCLIRequest(t, stub.requests, &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_Id{Id: "deadline"}})
+	c.Len(stub.requests, 0, "no automatic replay")
+	c.ErrorContains(memoryMutationRPCError(connect.NewError(connect.CodeUnavailable, errors.New("connection reset")), "fixture"), "inspect current state")
 }

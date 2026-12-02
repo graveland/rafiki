@@ -433,7 +433,7 @@ func emitMemoryMutation(cmd *cobra.Command, resp memoryMutationResponse, verb st
 }
 
 func printMemoryStaged(w io.Writer) error {
-	_, err := fmt.Fprintln(w, "Saved. This entry takes effect only after the user approves it; tell the user.")
+	_, err := fmt.Fprintln(w, recall.PendingReviewReminder)
 	return err
 }
 
@@ -576,7 +576,7 @@ func newMemoryCopyCmd() *cobra.Command {
 func newMemoryRemoveCmd() *cobra.Command {
 	var recursive, liftCaps bool
 	var expectCount int32
-	cmd := &cobra.Command{Use: "rm -r <path> --expect-count N", Short: "Tombstone a memory subtree", Args: cobra.ExactArgs(1),
+	cmd := &cobra.Command{Use: "rm -r <path> --expect-count N [--lift-caps]", Short: "Tombstone a memory subtree", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			mode, _, err := outputOpts(cmd)
 			if err != nil {
@@ -598,25 +598,16 @@ func newMemoryRemoveCmd() *cobra.Command {
 			}
 			resp, err := client.DeleteMemoryTree(cmdCtx(cmd), connect.NewRequest(req))
 			if err != nil {
-				return diagnoseConnectError(err, ep.describe)
+				return memoryMutationRPCError(err, ep.describe)
 			}
 			if err := memoryConflicts("nothing deleted", resp.Msg.GetConflicts()); err != nil {
-				return err
-			}
-			w := cmd.OutOrStdout()
-			jsonOutput := mode == outputJSON || mode == outputJSONL
-			if jsonOutput {
-				if err := emitProto(w, resp.Msg, mode); err != nil {
-					return err
-				}
+				return memoryLifecycleRefusal(cmd, mode, resp.Msg, err)
 			}
 			if resp.Msg.ActualCount != nil {
-				return fmt.Errorf("count mismatch: expected %d, actual %d live memories; nothing deleted", expectCount, *resp.Msg.ActualCount)
+				err := fmt.Errorf("count mismatch: expected %d, actual %d live memories; nothing deleted", expectCount, *resp.Msg.ActualCount)
+				return memoryLifecycleRefusal(cmd, mode, resp.Msg, err)
 			}
-			if jsonOutput {
-				return nil
-			}
-			return printMemoryReceipt(w, fmt.Sprintf("deleted %d memories", resp.Msg.GetDeleted()), resp.Msg.GetBatchId())
+			return memoryLifecycleReceipt(cmd, mode, resp.Msg, fmt.Sprintf("deleted %d memories", resp.Msg.GetDeleted()), resp.Msg.GetBatchId())
 		},
 	}
 	cmd.Flags().BoolVar(&liftCaps, "lift-caps", false, "request a named-human cap override")

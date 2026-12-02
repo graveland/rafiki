@@ -1310,7 +1310,18 @@ rafiki memory edit <path> <name> --old TEXT --new TEXT
 rafiki memory append <path> <name> <text>
 rafiki memory verify <path> <name>
 rafiki memory delete <path> <name>
-rafiki memory rm -r <path> --expect-count N
+rafiki memory rm -r <path> --expect-count N [--lift-caps]
+rafiki memory render [--cwd DIR] [--section auto-load|index|all] [--stats] [--include-pending]
+                     [--preview-child] [--preview-tool TOOL]... [--format text|prompt]
+rafiki memory pending [--page-size N] [--page-token TOKEN]
+rafiki memory approve ID --generation N --pending-sha256 SHA --live-sha256 SHA
+rafiki memory reject ID --generation N --pending-sha256 SHA --live-sha256 SHA
+rafiki memory identity put SLUG [--dir ENTRY]... [--remote REMOTE]...
+rafiki memory trash [--batch ID] [--page-size N] [--page-token TOKEN]
+rafiki memory restore ID [--as PATH/NAME]
+rafiki memory restore --batch ID [--select ID]...
+rafiki memory move-tree FROM TO [--expect-count N] [--lift-caps]
+rafiki memory move-tree --undo BATCH
 rafiki memory backfill --since DURATION|RFC3339 --max-cost USD   # admin credential
 rafiki memory status
 ```
@@ -1342,9 +1353,32 @@ rafiki memory status
 - **`memory edit`** replaces one exact, unique match; **`memory append`** adds
   text to the body; **`memory verify`** refreshes the verification timestamp
   without rewriting the body.
-- **`memory delete`** tombstones one memory. **`memory rm -r`** tombstones
-  live memories under a path only if `--expect-count` matches; it does not
-  remove task rows.
+- **`memory delete`** tombstones one ordinary memory. An agent change to an
+  instruction key can instead yield a pending receipt. **`memory rm -r`**
+  tombstones live memories only if `--expect-count` matches; it does not
+  remove task rows. `--lift-caps` explicitly requests a named-human override.
+- **`memory render`** previews the interactive profile by default;
+  `--preview-child` simulates a child. Repeat `--preview-tool` in either
+  profile to set an explicit subset (`--preview-tool=` alone means no tools).
+  `--include-pending` is a named-human preview and labels the text as
+  hypothetical before printing it. The SessionStart form `--format prompt`
+  accepts none of `--stats`, `--include-pending`, `--preview-child` or
+  `--preview-tool` and is suppressed for managed children. An explicit
+  simulation, pending preview, or known local machine name needs the advanced
+  daemon renderer, verified before the CLI emits anything to stdout.
+- **`memory pending`** lists one page of proposals and their review proofs.
+  A named human can use the ID, generation and two digests from the same
+  reviewed result with **`memory approve`** or **`memory reject`**. Refresh and
+  review again if the proof is stale; the CLI will not retry it. **`memory
+  identity put`** replaces both association lists; omit both flags to clear them.
+- **`memory trash`** lists recorded tombstones. A named human can **`memory
+  restore`** a row or batch; no selection on a batch means the whole batch.
+  **`memory move-tree`** renames a subtree; use the rename receipt's batch ID
+  for `--undo`. Count and conflict refusals exit nonzero, with diagnostics on
+  stderr and the original protobuf JSON receipt on stdout in `-j`/`-J` modes.
+  For an ambiguous transport failure, inspect current state before retrying.
+  See the [recall guide](guide/recall.md#review-and-lifecycle) for the credential
+  and lifecycle rules.
 - **`memory status`** reads the index: conversation/window/summary/memory
   counts, unembedded windows, pending summaries, the running total of
   summary spend, and the embedding and summarizer models (empty when
