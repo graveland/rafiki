@@ -38,7 +38,7 @@ func fetchProjectFacts(ctx context.Context, client any) (projectctx.Facts, error
 	return projectctx.Facts{}, errNoProjectExecutor
 }
 
-func (c *Controller) spawnMemoryBlock(ctx context.Context, req protocol.SpawnRequest, childID, owner string, memoryTools, taskTools, sandbox bool, lookup projectFactsLookup) (string, error) {
+func (c *Controller) spawnMemoryBlock(ctx context.Context, req protocol.SpawnRequest, childID, owner string, memoryTools, taskTools, containerSource bool, lookup projectFactsLookup) (string, error) {
 	if c.recall == nil || c.recall.render == nil {
 		return "", nil
 	}
@@ -49,7 +49,7 @@ func (c *Controller) spawnMemoryBlock(ctx context.Context, req protocol.SpawnReq
 	}
 	if block.Eligible {
 		var inherited *recall.ProjectMatch
-		if sandbox && req.ParentChildID != "" {
+		if containerSource && req.ParentChildID != "" {
 			parent, found, err := store.MemoryBlock(ctx, req.ParentChildID)
 			if err != nil {
 				return "", memoryBlockError("could not load parent artifact", err)
@@ -203,12 +203,27 @@ func memoryBlockError(reason string, err error) *connectapi.ControllerError {
 
 func (c *Controller) fundiSpawnMemoryBlock(ctx context.Context, req protocol.SpawnRequest, childID, owner string, opts fundi.RuntimeOptions) (string, error) {
 	var lookup projectFactsLookup
-	var sandbox bool
+	var containerSource bool
 	if be, ok := opts.Executor.(*boundExecutor); ok {
-		home, _, _ := be.Current()
-		row, _ := c.executorRow(home)
-		sandbox = row.Isolation == "container"
-		lookup = be.ProjectFacts
+		// Read the source and verification handle together. Classification and
+		// lookup must not choose independently, even if the binding changes.
+		id, ws := be.projectSourceWorkspace()
+		if id != "" {
+			row, known := c.executorRow(id)
+			if !known {
+				// Disconnection does not change a durable executor's isolation.
+				rowCtx, cancel := context.WithTimeout(ctx, spawnProjectFactsTimeout)
+				row, known = c.executorRowByID(rowCtx, id)
+				cancel()
+			}
+			// An unreadable row is not evidence that the source is native.
+			if known {
+				containerSource = row.Isolation == "container"
+				lookup = func(ctx context.Context) (projectctx.Facts, error) {
+					return be.projectFactsOn(ctx, id, ws)
+				}
+			}
+		}
 	} else if c.execPool == nil {
 		lookup = localProjectFacts(req.Cwd)
 	}
@@ -216,7 +231,7 @@ func (c *Controller) fundiSpawnMemoryBlock(ctx context.Context, req protocol.Spa
 	// the other reads the indexed body before the child relies on it.
 	memoryTools := fundiMemoryTools(opts)
 	return c.spawnMemoryBlock(ctx, req, childID, owner, memoryTools,
-		opts.AllowsBuiltin((tools.TaskListBlueprint{}).Name()), sandbox, lookup)
+		opts.AllowsBuiltin((tools.TaskListBlueprint{}).Name()), containerSource, lookup)
 }
 
 func fundiMemoryTools(opts fundi.RuntimeOptions) bool {

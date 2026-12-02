@@ -161,10 +161,13 @@ and `memory_put`, or an owned Claude child with rafiki's agent-control MCP
 config, receives a memory block after its prompt appendix if the daemon has a
 memory store.
 Spawned children see the memory index, not the top-level project directory.
-A sandboxed child inherits its parent's matched project when available.
-Otherwise the daemon reads project facts on the child's home or launch
-executor (or locally if no executor pool is configured). A missing directory
-or failed or timed-out lookup produces a user-only block with a diagnostic.
+Fundi uses the same project-source executor as its project instructions, even
+if that executor is not its home. Daraja-hosted Claude uses its launch executor;
+with no executor pool, eligible local launches read facts locally. If the
+project source is a container and the same-owner parent's saved block names a
+project, the child inherits that project without reading facts. Otherwise the
+daemon resolves normally on the selected source. No source, a missing directory,
+or a failed or timed-out lookup produces a user-only block with a diagnostic.
 The local lookup's three-second budget includes waiting for one of four
 lookup slots. A timed-out filesystem operation holds its slot until it returns,
 so further spawns can fall back to user-only memory without starting more

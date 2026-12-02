@@ -26,6 +26,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/skills"
 	"go.graveland.dev/rafiki/pkg/users"
 )
@@ -416,13 +417,22 @@ func TestWorkdirProjectOrderPlacesUndeclaredExecutorsLast(t *testing.T) {
 
 func TestMemoryBlockUsesVerifiedWorkdirSource(t *testing.T) {
 	for _, tc := range []struct {
-		name, home, wantProject       string
-		homeHasCwd, sourceUnavailable bool
+		name, home, wantProject        string
+		homeHasCwd, sourceUnavailable  bool
+		homeContainer, sourceContainer bool
+		legacyHome                     bool
+		parentArtifact, parentProject  bool
+		wantInherited                  bool
 	}{
 		{name: "pending home", home: "home", wantProject: "source-project"},
+		{name: "legacy pending home", home: "home", wantProject: "source-project", legacyHome: true},
 		{name: "ambiguous home", homeHasCwd: true, wantProject: "source-project"},
 		{name: "home only", home: "home", homeHasCwd: true, wantProject: "home-project"},
 		{name: "selected source unavailable", homeHasCwd: true, sourceUnavailable: true},
+		{name: "container source and native home", home: "home", sourceContainer: true, parentArtifact: true, parentProject: true, wantInherited: true, wantProject: "demo"},
+		{name: "native source and container home", home: "home", homeContainer: true, parentArtifact: true, parentProject: true, wantProject: "source-project"},
+		{name: "container source without parent artifact", home: "home", sourceContainer: true, wantProject: "source-project"},
+		{name: "container source without parent project", home: "home", sourceContainer: true, parentArtifact: true, wantProject: "source-project"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := memoryBlockFixture(t)
@@ -440,7 +450,7 @@ func TestMemoryBlockUsesVerifiedWorkdirSource(t *testing.T) {
 			if !tc.homeHasCwd {
 				homePath = filepath.Join(homeRoot, "missing-project")
 			}
-			home := &homeView{Server: executor.NewServer(executor.Options{Root: homeRoot, NoLSP: true}), path: homePath}
+			home := &homeView{Server: executor.NewServer(executor.Options{Root: homeRoot, NoLSP: true}), path: homePath, legacy: tc.legacyHome}
 			source := &homeView{Server: executor.NewServer(executor.Options{Root: t.TempDir(), NoLSP: true}), path: sourcePath}
 			if tc.sourceUnavailable {
 				source.factsErr = connect.NewError(connect.CodeUnavailable, errors.New("private peer detail"))
@@ -460,18 +470,39 @@ func TestMemoryBlockUsesVerifiedWorkdirSource(t *testing.T) {
 			for id := range views {
 				entry := row(id, id)
 				entry.OwnerUserID = f.owner
+				if (id == "home" && tc.homeContainer) || (id == "source" && tc.sourceContainer) {
+					entry.Isolation = "container"
+				}
 				rows[id] = entry
 			}
 			pool, _ := workdirTestPoolWithRows(t, views, rows)
 			f.ctrl.execPool = pool
-			for _, slug := range []string{"home-project", "source-project", "wrong-root"} {
+			for _, slug := range []string{"home-project", "source-project", "wrong-root", "demo"} {
 				putSpawnMemory(t, f, "projects."+slug, "hook for "+slug)
 			}
 			putSpawnMemory(t, f, "user", "user hook")
+			if tc.homeContainer || tc.sourceContainer {
+				parent := uniqueForkName("workdir-parent")
+				f.ctrl.st.Insert(&childstore.Session{
+					ChildID: parent, OwnerUserID: f.owner, Kind: protocol.KindFundi,
+					Status: protocol.StatusIdle, MaxDepth: 1, MaxChildren: 2, ExecutorSet: req.Executors,
+				})
+				t.Cleanup(func() { f.ctrl.st.Delete(parent) })
+				req.ParentChildID = parent
+				if tc.parentArtifact {
+					parentReq := protocol.SpawnRequest{Kind: protocol.KindFundi}
+					if tc.parentProject {
+						parentReq.Cwd = memoryBlockRepo(t)
+					}
+					_, err := f.ctrl.spawnMemoryBlock(t.Context(), parentReq, parent, f.owner, true, false, false, localProjectFacts(parentReq.Cwd))
+					ck.Require().NoError(err)
+				}
+			}
 			res, err := f.ctrl.Spawn(t.Context(), req, users.Identity{UserID: f.owner})
 			ck.Require().NoError(err)
 			block := readSpawnMemoryBlock(t, f, res.ChildID)
 			ck.Eq(tc.wantProject, block.Project)
+			ck.Eq(tc.wantInherited, block.Rule == recall.RuleInherited)
 			ck.StrContains(block.Body, "user hook")
 			ck.NotStrContains(block.Body, "wrong-root")
 			snap, ok := f.ctrl.st.Get(res.ChildID)
@@ -483,7 +514,11 @@ func TestMemoryBlockUsesVerifiedWorkdirSource(t *testing.T) {
 				ck.Eq(int32(1), home.factsReads.Load())
 			} else {
 				ck.StrContains(snap.WorkspaceProject.Text, "Instructions for source-project")
-				ck.Eq(int32(1), source.factsReads.Load(), "do not retry or reprovision for facts")
+				wantReads := int32(1)
+				if tc.wantInherited {
+					wantReads = 0
+				}
+				ck.Eq(wantReads, source.factsReads.Load(), "inherit without facts; otherwise do not retry or reprovision")
 				ck.Eq(int32(0), home.factsReads.Load())
 				ck.NotStrContains(block.Body, "hook for home-project")
 			}
@@ -495,24 +530,63 @@ func TestMemoryBlockUsesVerifiedWorkdirSource(t *testing.T) {
 			} else {
 				ck.StrContains(block.Body, "hook for "+tc.wantProject)
 			}
-			if !tc.homeHasCwd {
+			if tc.legacyHome {
+				// The legacy home handle really points at a ready root; the
+				// executor cannot distinguish it from a requested cwd.
+				be := f.ctrl.boundExecutorFor(res.ChildID)
+				_, err := be.projectFactsOn(t.Context(), "home", "")
+				ck.ErrorIs(err, errNoProjectExecutor)
+				ck.Eq(int32(0), home.factsReads.Load())
+			}
+			if tc.name == "pending home" {
 				// A later named tool call can leave a root-scoped binding on
 				// the same executor. The executor ID alone is insufficient.
 				be := f.ctrl.boundExecutorFor(res.ChildID)
+				sourceID, verifiedWorkspace := be.projectSourceWorkspace()
 				ws, ok := be.forget("source")
 				ck.Require().True(ok)
-				_, err = be.ProjectFacts(t.Context())
+				_, err = be.projectFactsOn(t.Context(), sourceID, verifiedWorkspace)
 				ck.True(errors.Is(err, errNoProjectExecutor))
 				_, rebound := be.forget("source")
 				ck.False(rebound, "facts must not create a replacement binding")
 				ck.NoError(pool.Release(t.Context(), "source", ws))
 				_, err = be.clientFor(t.Context(), "source")
 				ck.Require().NoError(err)
-				_, err = be.ProjectFacts(t.Context())
+				_, err = be.projectFactsOn(t.Context(), sourceID, verifiedWorkspace)
 				ck.True(errors.Is(err, errNoProjectExecutor))
 				ck.Eq(int32(1), source.factsReads.Load())
 				ck.Eq(int32(0), home.factsReads.Load())
 			}
 		})
 	}
+}
+
+func TestWorkdirLateProjectClearsOldProbeHandle(t *testing.T) {
+	ck := assert.NewAborting(t)
+	_, _, be, _ := homeFixture(t, "spawn", "switch")
+	be.preferProjectSource("spawn", "verified-on-spawn")
+	_, err := be.loadWorkspaceProject(t.Context(), "switch", true, func(context.Context) (string, []skills.SkillMeta, error) {
+		return "late instructions", nil, nil
+	})
+	ck.Require().NoError(err)
+	id, ws := be.projectSourceWorkspace()
+	ck.Eq("switch", id)
+	ck.Eq("", ws)
+}
+
+func TestMemoryBlockNoProjectSource(t *testing.T) {
+	f := memoryBlockFixture(t)
+	f.ctrl.execPool = &fakePool{}
+	ck := assert.NewAborting(t)
+	req := baseRequest()
+	req.Cwd = memoryBlockRepo(t) // Local facts would incorrectly match demo.
+	putSpawnMemory(t, f, "user", "user hook")
+	putSpawnMemory(t, f, "projects.demo", "project hook")
+	res, err := f.ctrl.Spawn(t.Context(), req, users.Identity{UserID: f.owner})
+	ck.Require().NoError(err)
+	block := readSpawnMemoryBlock(t, f, res.ChildID)
+	ck.Eq("", block.Project)
+	ck.StrContains(block.Body, "user hook")
+	ck.StrContains(block.Body, "no executor could read the working directory")
+	ck.NotStrContains(block.Body, "project hook")
 }

@@ -1108,8 +1108,12 @@ estimate, not tokenized usage. The call does not update read timestamps.
 
 #### Managed child launch and resume
 
-The daemon persists a new child's memory block before launch. On resume or
-restart it reuses that artifact byte for byte only if memory is wired, the
+The daemon persists a new child's memory block before launch. A child inherits
+its same-owner parent's saved project only if its project source is a container.
+For fundi the project source is the one selected for project instructions, not
+necessarily the home; for Daraja-hosted Claude it is the launch executor.
+Without an inherited project the daemon resolves normally on that source.
+On resume or restart it reuses that artifact byte for byte only if memory is wired, the
 child has an owner, and the launch configuration supplies the memory tools.
 Otherwise it omits memory guidance. Only withholding a stored artifact that was
 eligible at spawn and has a nonempty body produces a memory warning: a daemon

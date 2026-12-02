@@ -541,14 +541,9 @@ func (c *Controller) unboundWarnings(be *boundExecutor, reach []executors.Execut
 	return []string{unboundWarningPrefix + diag}
 }
 
-// ProjectFacts uses the same source as the project instructions. Unlike
+// projectFactsOn uses the captured project source. Unlike
 // callProject it must not re-provision a lost workspace: a replacement on a
 // non-home executor could point at its root rather than at the child's cwd.
-func (b *boundExecutor) ProjectFacts(ctx context.Context) (projectctx.Facts, error) {
-	id, verifiedWorkspace := b.projectSourceWorkspace()
-	return b.projectFactsOn(ctx, id, verifiedWorkspace)
-}
-
 func (b *boundExecutor) projectFactsOn(ctx context.Context, id, verifiedWorkspace string) (projectctx.Facts, error) {
 	if id == "" {
 		return projectctx.Facts{}, errNoProjectExecutor

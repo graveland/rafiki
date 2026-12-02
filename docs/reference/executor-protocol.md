@@ -713,11 +713,13 @@ peers. `TestProjectFactsHealthyBurstWaitsForWorker` covers a ten-call burst;
 `TestProjectFactsHungWorkSaturatesBothRoutes` covers the full queue and
 deadline handling on both selectors.
 Fundi spawns use the selected project source, even when it differs from the
-home or no home was chosen. Facts use only an existing cwd workspace; a loss
-does not cause a retry, a new binding, or a read of another executor. Sandbox
-children still inherit the parent's resolved project when available.
-Daraja-hosted Claude children send their cwd to their launch executor without
-allocating a workspace. If an older executor rejects or ignores `workdir`, an
+home or no home was chosen. Facts use only an existing cwd workspace, never a
+legacy fallback root. A lost source workspace does not cause a retry, a new
+binding, or a read of another executor. Daraja-hosted Claude children use the
+launch executor as their project source, sending cwd without allocating a
+workspace. On either path, a container project source inherits the same-owner
+parent's saved project if present, without a facts RPC. A native source or a
+container source without a saved parent project resolves on that source. If an older executor rejects or ignores `workdir`, an
 error or an empty response `cwd` results in user-only memories with a problem
 line. The daemon does not retry with a workspace handle.
 
