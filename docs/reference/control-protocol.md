@@ -945,7 +945,7 @@ call at all — and is described under "Owner isolation between users" below.
 | `GetMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | One of the CALLER'S own memories by `(path, name)`, body and meta included. For an agent reading an instruction key, staged text replaces the live body in this view, and a staged deletion looks absent. Named humans see the live view; agent access to an identity anchor by key is `PermissionDenied`. Does not refresh the stored read timestamp. Bare `child` and legacy child paths are accepted. Memories are always owner-scoped to the caller's own user id; an admin gets no one else's |
 | `MemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Owner-scoped memories under `path`, to `depth` (0 = unlimited). Opt in to bounded paging with `limit`; requests without paging or filters retain the full listing. Does not refresh read timestamps. See [Memory tree pages](#memory-tree-pages). `omit_body` returns at most the first 120 characters of the first line, with `size` still reporting full body bytes. Bare `child` and legacy child paths are accepted as prefixes; the agent tool always uses previews and caps its outline at 20,000 characters, retaining whole lines and reporting the exact omitted count |
 | `RenderMemory` | unary · userOnly | exempt: snapshot uses the caller's own user ID | Render a top-level memory block from caller-supplied project facts without accessing the caller's filesystem. See [Memory block rendering](#memory-block-rendering). |
-| `WatchTree` | server stream · ownerScoped | exempt: streams only the caller's owner's own tree | Live `TreeChange` messages for `prefix` and its descendants, or the whole owner tree if empty. Requires an owner; accepts syntactically valid legacy prefixes including bare `child`. A slow subscriber that fills its 256-event buffer is dropped with `ResourceExhausted`. No replay. After successful subscription the server flushes `Rafiki-Watch-Ready: 1` even if there are no changes. A refused subscription lacks this header; HTTP 200 and a streaming content type alone do not establish readiness. The header is optional for compatibility with older daemons. |
+| `WatchTree` | server stream · ownerScoped | exempt: streams only the caller's owner's own tree | Live `TreeChange` messages for `prefix` and its descendants, or the whole owner tree if empty. Requires an owner; accepts syntactically valid legacy prefixes including bare `child`. The daemon admits a complete matching visible lifecycle batch into the subscriber's 256-event buffer or disconnects with `ResourceExhausted`; resnapshot before relying on the view. The stream is live and daemon-local, with no replay. After successful subscription the server flushes `Rafiki-Watch-Ready: 1` even if there are no changes. A refused subscription lacks this header; HTTP 200 and a streaming content type alone do not establish readiness. The header is optional for compatibility with older daemons. |
 | `PutMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Save or replace a memory at `(path, name)` under the caller's own user id, even for an admin. `path` must be dot-separated labels matching `[A-Za-z0-9_-]{1,256}`. **Intentional tightenings of the prior write validation policy:** (1) the `body` is capped at 16 KiB (16,384 bytes); use `meta.ref` to point to a larger document; (2) on writes under `child`, the second path label must match `c_[A-Za-z0-9]+`; (3) `meta_json` must be a JSON object, with empty input or JSON null treated as `{}`. These tightenings apply to all callers and return `CodeInvalidArgument`; the wire format and protocol epoch are unchanged. An invalid path or empty owner also returns `CodeInvalidArgument`. A put replaces the live row in place, sets `valid_until` (omission clears it), and refreshes verification. Omit both preconditions for an unconditional put. `expect_version: 0` requires absence (`CodeAlreadyExists` if live); a positive version must match (`CodeFailedPrecondition` otherwise). An optional `expect_memory_id` must be a UUID from the fetched row (`CodeInvalidArgument` if empty or malformed). The ID and version are checked under the same row lock. A missing or different ID returns `CodeFailedPrecondition`, even if the version would match. An identical put does not change the version or update timestamp. Instruction puts with empty text or expiry, or an agent metadata change, return `InvalidArgument`; agent writes to identity anchors return `PermissionDenied`. |
 | `PutMemoryGuarded` | unary · ownerScoped | exempt: same owner binding as `PutMemory` | Reuses `PutMemoryRequest` and `PutMemoryResponse`. Requires `expect_version`. Explicit zero with no `expect_memory_id` creates atomically or returns `AlreadyExists`. A positive version must match, as must the row UUID if supplied, under the same row lock; otherwise the write returns `FailedPrecondition`. Version-only CAS cannot detect a replacement at the same version. A missing version or invalid guard returns `InvalidArgument`. |
 | `DeleteMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Tombstone (`deleted_at`) one of the caller's memories at `(path, name)`; an agent deleting a published instruction stages the deletion instead. An existing proposal locks the key. Bare `child` and legacy child paths are accepted. An unknown name is `CodeNotFound`. Never a hard delete |
@@ -955,8 +955,8 @@ call at all — and is described under "Owner isolation between users" below.
 | `MemoryPaths` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | List stored paths under `prefix` (empty = owner root), to `depth` (0 = unlimited). Opt in to paging or immediate child aggregates, optionally mixed with direct previews. See [Memory path pages](#memory-path-pages). |
 | `MoveMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Atomically copy the source to an unused destination and tombstone it. Optional `expect_source_id` is a UUID checked against the locked live source; a different or missing source returns `CodeFailedPrecondition` without moving anything. A malformed or empty supplied ID and invalid destinations return `CodeInvalidArgument`. Without the guard, a missing source returns `CodeNotFound`. An occupied destination returns `CodeAlreadyExists`. |
 | `CopyMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Copy the source to an unused destination, leaving the source intact. A missing source is `CodeNotFound`, an invalid destination is `CodeInvalidArgument`, and an occupied destination is `CodeAlreadyExists`. |
-| `DeleteMemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Child credentials receive `PermissionDenied`; the coarse owner-scoped policy is not a grant to delete a tree. Requires a non-empty valid `path` and explicit nonnegative `expect_count` (zero allowed); otherwise `CodeInvalidArgument`. In one transaction, select and lock the caller's live (not tombstoned) rows at or below the path. On a count match, tombstone exactly those rows by ID and return `deleted`. Concurrent inserts outside the selection are not counted or removed. On mismatch, `deleted` is zero and `actual_count` is present, even when zero; this is a normal RPC response. Successful zero deletion has no `actual_count`. The mismatch count is `int64` to represent live counts above the `int32` confirmation range. Overlapping operations by the same owner can deadlock; PostgreSQL rolls back one whole transaction and the caller receives an error. The count is not a revision token: it cannot detect a same-count change committed before the operation. |
-| `DeleteMemories` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Tombstone the caller's live entries among the supplied IDs and return the number removed. With the lifecycle adapter, agent batches containing unknown, malformed, foreign, or protected IDs are refused atomically without distinguishing those cases; see [Bulk delete admission](#bulk-delete-admission). |
+| `DeleteMemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Child credentials receive `PermissionDenied`; the coarse owner-scoped policy is not a grant to delete a tree. Requires a non-empty valid `path` and explicit nonnegative `expect_count` (zero allowed); otherwise `CodeInvalidArgument`. In one transaction, select and lock the caller's live (not tombstoned) rows at or below the path. On a count match, tombstone exactly those rows by ID and return `deleted`. Concurrent inserts outside the selection are not counted or removed. On mismatch, `deleted` is zero and `actual_count` is present, even when zero; this is a normal RPC response. Successful zero deletion has no `actual_count`. The mismatch count is `int64` to represent live counts above the `int32` confirmation range. Guarded same-owner writes serialize on the owner namespace lock. See [Bulk delete admission](#bulk-delete-admission). The count is not a revision token: it cannot detect a same-count change committed before the operation. |
+| `DeleteMemories` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Tombstone the caller's live entries among the supplied IDs and return the number removed. With the lifecycle adapter, missing (including already deleted), malformed, or foreign IDs refuse the entire batch even for a named human. Agents receive the same refusal for protected IDs. See [Bulk delete admission](#bulk-delete-admission) for caps and lift. |
 | `ListPendingMemories` | unary · namedUser | exempt — strict named owner in handler | Page that owner's pending proposals, with both exact bodies and the proof needed to decide. |
 | `ApproveMemory` / `RejectMemory` | unary · namedUser | exempt — strict named owner in handler | Approve or reject one exact proposal. A stale proof must be refreshed and confirmed again, not retried. |
 | `PutProjectIdentity` | unary · namedUser | exempt — strict named owner in handler | Replace both mapping lists for a project, including clearing either list. |
@@ -1243,7 +1243,8 @@ selects the whole batch). Supply both `restore_as_path` and `restore_as_name`
 only for a single selected row. An in-place restore keeps its ID. Restore-as to
 a different key creates a new live ID and retains the consumed tombstone with
 its original deletion audit and move link, if any. The consumed tombstone is
-excluded from trash and restore, even if the replacement moves or is deleted;
+excluded from both global and batch trash listings and from restore, even if
+the replacement moves or is deleted;
 it can still establish divergence for an inverse rename. Restore returns
 `restored`, `batch_id`, and structured `conflicts`, with zero restored on any
 conflict; look up the destination key for the new ID. See [Memory lifecycle](memory-lifecycle.md).
@@ -1279,30 +1280,29 @@ handler. No new request accepts an actor or owner override.
 
 ##### Bulk delete admission
 
-The guarded legacy backend bounds **every** caller to 25 submitted entries
-per call (duplicates and malformed entries count), with no lift. This is not
-a rate limit. Over cap returns `FailedPrecondition` with
-`memory_lifecycle_conflict`. Unknown, malformed, and foreign IDs do not reveal
-or mutate other rows.
+The mounted lifecycle adapter caps an unlifted `DeleteMemories` batch at 25
+**distinct** IDs, a `DeleteMemoryTree` at 25 affected live rows, and a forward
+or inverse `MoveMemoryTree` at 25 combined memories and tasks. Only a named
+human can explicitly lift the applicable cap. There is no secondary member
+cap for a lift; transaction limits and wire count ranges still apply. Restore
+is already named-human-only and has no `lift_caps` field or 25-member cap.
 
-The store checks the caller's exact locked live targets before deleting any.
-A reserved key (`InvalidArgument`) or a pending proposal (`FailedPrecondition`
-with `memory_pending_locked`) refuses the whole batch even for a named human.
-For agents, an instruction or project identity anchor also refuses the whole
-batch (`PermissionDenied`). Bulk delete never stages instruction deletions;
-use a single-key delete to propose one. The protected-key and reserved-key
-refusals do not carry a separate `ErrorInfo` reason.
+A malformed, missing, foreign, or already deleted ID in `DeleteMemories`
+refuses the entire lifecycle request with `PermissionDenied`, including for
+a named human. For agents, an instruction or project identity anchor ID
+receives the same refusal without revealing which ID or why. A lift does not
+bypass ownership, reserved-key rules, or the pending lock. A pending member
+refuses the whole write, even for a named human. Bulk delete never stages an
+instruction deletion; use a single-key delete to propose one. Child agents
+cannot delete or rename trees; top-level MCP agents are limited to ordinary
+tree endpoints at depth three or deeper.
 
-With the lifecycle delete adapter installed, the contract is 25 **distinct**
-IDs per agent bulk call and a cap of 25 exact affected rows for a tree delete
-or move (counting tasks too for moves). A child still cannot delete or move a
-tree. Only a named human may explicitly lift the applicable cap with
-`lift_caps: true`; absent or false leaves it in force. A lift does not bypass
-ownership, protected-key rules or the pending lock: touching a pending row
-refuses the entire human batch too. These are requirements on the lifecycle
-adapter, not capabilities of the legacy handler. Its mounted acceptance tests
-must prove the distinct-ID boundary, whole-batch refusal, and authorized lift
-against the actual committed rows and observer, not merely an RPC fixture.
+The guarded legacy by-ID store path instead caps **every** caller at 25
+submitted entries (duplicates and malformed entries count) with no lift;
+exceeding it returns `FailedPrecondition` with `memory_lifecycle_conflict`.
+It skips invalid or missing IDs for named humans only, without mutating
+foreign rows. Agent batches fail closed; the legacy path does not loosen the
+protected-key or pending rules.
 
 Before upgrade, stop all daemons and other memory/task writers and renderers. Keep
 them stopped until migration and guarded startup are complete. Point the guarded
@@ -1471,27 +1471,42 @@ automatically. A same-count change is not detected.
 `TreeChange` carries `kind` (`memory` or `task`), `path`, `name`, `op`,
 `writer_child_id` (empty for a user), `first_line`, and `at` (a protobuf
 timestamp). `first_line` is at most 120 runes; memory deletions leave it
-empty. The memory operations are `put`,
-`edit`, `append`, `delete`, `move`, `copy` and `delete_tree`. A move sends a
-source deletion and a destination change. A subtree deletion normally sends one
-`delete_tree` change at the root with an empty name; same-owner prefixes above,
-at, or below that root match. Deletion rooted at exactly `projects` or
-`projects.<slug>` instead sends one `delete` per committed member and no
-aggregate. Each carries the member path and name, an empty `first_line`, and no
-batch count; it matches prefixes at or above that member. This applies to both
-`WatchTree` and persistent child watch inboxes, without changing atomic deletion
-or its RPC response. A failed transaction sends no changes.
+empty. Memory operations include `put`, `edit`, `append`, `delete`, `move`,
+`copy`, `restore`, and `delete_tree`. A move sends a source deletion and a
+destination change; a restore sends a change at the restored key. A tree
+rename includes old and new memory and task paths. A refused or rolled-back
+transaction sends no changes.
 
-An exact `projects.<slug>/identity` change is visible only to the named human
-owner on `WatchTree`. Child streams receive matching ordinary changes, including
-ordinary deletes in a mixed project subtree, but nothing for an anchor-only
-deletion. Anchor changes never enter the child watch queue or inbox. A named-user
-Control bearer has the human view; the same bearer on MCP is a top-level agent,
-not a human watch subscriber. Ownerless or unbound callers cannot subscribe. If
-a legacy backend cannot supply the committed members for one of these project
-root deletions, only the human owner receives a root-only aggregate; child
-notifications can be absent even for ordinary members. The guarded store supplies
-the members.
+An unlifted subtree deletion normally sends one `delete_tree` change at the
+root with an empty name; same-owner prefixes above, at, or below the root
+match. Unlifted deletion rooted at exactly `projects` or `projects.<slug>`
+instead sends one `delete` per committed key with no aggregate; it matches
+prefixes at or above each key. Delete-by-ID batches and lifted tree deletions
+also send exact key-only deletes on `WatchTree` (empty `first_line`, no batch
+count). An exact `projects.<slug>/identity` change is visible only to the
+named human owner, not child or top-level-agent subscribers. A named-user
+Control bearer has the human view; the same bearer on MCP is a top-level
+agent. Ownerless or unbound callers cannot subscribe. If a legacy backend
+cannot supply committed keys for a project-root deletion, only the human
+owner receives a root-only aggregate.
+
+For lifted deletes and renames (including inverse) and restores of more than
+25 memories, persistent child watches receive a fixed refresh prompt instead
+of per-key detail. The mutation enlists one durable inbox row in its own
+transaction per live, same-owner child with an open watch matching an actual
+visible affected path, including either endpoint of a rename. Overlapping
+watches do not multiply rows; the writer and anchor-only matches produce no
+row. The notice contains no changed keys, member text, count, or writer. It
+bypasses the volatile per-key queue, and pending refreshes coalesce separately
+from detail notices. Small unlifted operations retain ordinary child detail
+and aggregate matching as above.
+
+`WatchTree` still carries live details for these operations. Capacity is checked
+per subscriber *after* scope and visibility filtering: admit the complete
+matching visible operation batch or disconnect with `ResourceExhausted`,
+without admitting a partial batch. On disconnect, resnapshot the tree and
+resubscribe. The stream is daemon-local and has no replay; the durable child
+inbox refresh is a separate delivery path.
 
 Exact identity anchors are omitted before memory search results, tree and path
 counts, and pagination for everyone except the named human owner on Control.

@@ -295,8 +295,9 @@ own memories only.
 Restore in place uses the original key and retains the original ID. `--as`
 to a different key creates a new live ID; look up the destination key to find
 it. The original tombstone remains as audit evidence, no longer appears in
-`memory trash`, and cannot be restored again, even if the replacement later
-moves or is deleted. A batch restores every member unless you repeat
+`memory trash` (even with `--batch`), and cannot be restored again, even if
+the replacement later moves or is deleted. A batch restores its remaining
+members unless you repeat
 `--select`; it refuses atomically on conflict and never overwrites a live key.
 A single-move source tombstone cannot be restored while its destination is
 still live.
@@ -304,8 +305,9 @@ still live.
 A tree rename counts memories and tasks together for `--expect-count`
 (including explicit zero); a mismatch changes nothing. `rm -r` and forward
 or inverse `move-tree` need explicit `--lift-caps` above the normal 25-member
-limit. An inverse never inherits a previous lift. The daemon checks the
-request inside the mutation transaction. Tree undo uses the rename receipt's
+limit. An inverse never inherits a previous lift. There is no second lift
+cap, but transaction and wire limits still apply. The daemon checks the lift
+inside the mutation transaction. Tree undo uses the rename receipt's
 batch ID and refuses a diverged tree; a trash batch and a rename batch are
 not interchangeable. A rename can warn about live agents still using the old
 slug. Resume can still use a saved prompt for that old slug. No new mutation
@@ -446,9 +448,19 @@ until they are closed. Delivery does not replay changes missed while stopped.
 If the daemon's 1024-change delivery queue fills, new changes are dropped from
 agent delivery and the daemon logs a warning. Committed writes are unaffected.
 
-A subtree deletion sends one `delete_tree` change at the deleted root. Within
-the same owner, it reaches watches above, at, or below that root, even if an
-individual watched branch contained no memories.
+A small subtree delete without a lift normally sends one `delete_tree`
+change at the deleted root, matching watches above, at, or below that root.
+Deletes rooted at `projects` or `projects.<slug>` instead match the actual
+deleted keys; identity anchors are human-only. Small unlifted by-ID deletes
+also notify per key.
+
+Lifted deletes and renames and restores of more than 25 memories use a durable
+refresh prompt instead of per-key child notifications. A live child gets one
+inbox entry for the operation if an open watch matches an actual visible
+changed path, not merely the operation root. Overlapping watches do not add
+entries. The prompt contains no keys, content, counts, or writer and is not
+subject to the volatile delivery queue limit above. Refresh your watched
+prefixes before relying on the old view.
 
 A notification is information, not a request. Do not write under a path you
 watch just because it changed. If two watchers respond to each other with
@@ -456,8 +468,11 @@ writes, they can keep waking each other and spending until their budgets halt
 them.
 
 Clients can subscribe to live changes through the Control `WatchTree` stream.
-It matches subtree deletions the same way. It has no replay cursor. Re-read
-the tree after an interrupted stream.
+Lifted tree deletes stream exact matching visible keys, not the child
+refresh prompt. If the stream cannot buffer the complete matching visible
+batch, it disconnects with `ResourceExhausted` rather than queue part of the
+batch. There is no replay cursor. Re-read the tree and resubscribe after an
+interrupted stream.
 
 ## Memory storage semantics
 
