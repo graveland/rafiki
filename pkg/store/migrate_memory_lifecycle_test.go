@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/recall"
 )
@@ -107,31 +108,29 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 		a.NoError(db.QueryRow(ctx, `UPDATE conversations.tasks SET content='new' WHERE scope='a' RETURNING move_revision`).Scan(&newRev))
 		a.Eq(rev+1, newRev)
 	})
-	t.Run("upgrade refuses invalid legacy then preserves data and down is clean", func(t *testing.T) {
+	t.Run("ordinary-only upgrade and down preserve data", func(t *testing.T) {
 		a := assert.NewAborting(t)
 		db := testPool(t)
 		a.NoError(migrateTo(ctx, db, 83))
 		var owner string
 		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('owner','owner') RETURNING id`).Scan(&owner))
-		_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at) VALUES ($1,'ordinary','legacy','legacy body',now()),($1,'user.auto-load','empty','',NULL)`, owner)
+		_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta,valid_until,deleted_at) VALUES
+            ($1,'ordinary','legacy','legacy body','{"tag":"original"}',NULL,now()),
+            ($1,'projects.a.nested','identity','','{}',now(),NULL),
+            ($1,'projects.a','Identity','case-sensitive','{}',NULL,NULL),
+            ($1,'projects.a.b.auto-load','near-match','ordinary','{}',NULL,NULL),
+            ($1,'User.auto-load','near-match','ordinary','{}',NULL,NULL),
+            ($1,'user.auto-loader','near-match','ordinary','{}',NULL,NULL)`, owner)
 		a.NoError(err)
-		err = migrateTo(ctx, db, 84)
-		a.Error(err)
-		a.StrContains(err.Error(), "memory_unpublished_has_pending")
+		before := lifecycleRows(t, db)
+		a.NoError(migrateTo(ctx, db, 84))
 		var body string
-		a.NoError(db.QueryRow(ctx, `SELECT body FROM conversations.memory WHERE name='empty'`).Scan(&body))
-		a.Eq("", body)
-		_, err = db.Exec(ctx, `UPDATE conversations.memory SET path='archive' WHERE name='empty'`)
-		a.NoError(err)
-		a.NoError(Migrate(ctx, db))
 		var legacy bool
 		a.NoError(db.QueryRow(ctx, `SELECT body, published AND deleted_at IS NOT NULL AND deleted_by_kind IS NULL AND deleted_by_user IS NULL AND delete_batch_id IS NULL AND review_generation=0 FROM conversations.memory WHERE name='legacy'`).Scan(&body, &legacy))
 		a.True(legacy)
 		a.Eq("legacy body", body)
-		down, err := os.ReadFile("migrations/0084_memory_lifecycle.down.sql")
-		a.NoError(err)
-		_, err = db.Exec(ctx, string(down))
-		a.NoError(err)
+		applyLifecycleDown(t, db)
+		a.Eq(before, lifecycleRows(t, db))
 		var dropped bool
 		a.NoError(db.QueryRow(ctx, `SELECT body, NOT (to_jsonb(m) ? 'published') FROM conversations.memory m WHERE name='legacy'`).Scan(&body, &dropped))
 		a.True(dropped)
@@ -158,7 +157,12 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
                  SELECT $1,'projects.legacy.auto-load','legacy-'||i,'keep byte-for-byte','2030-01-01 00:00:00+00',
                    CASE WHEN $2::boolean THEN '2020-01-01 00:00:00+00'::timestamptz END FROM generate_series(1,$3) i`, id, probe.deleted, probe.count)
 				a.NoError(err)
+				// An anchor independently blocks the general preflight; expiry must still win.
+				_, err = db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES ($1,'projects.legacy','identity','')`, id)
+				a.NoError(err)
+				before := lifecycleRows(t, db)
 				err = migrateTo(ctx, db, 84)
+				a.Eq(before, lifecycleRows(t, db))
 				var pgErr *pgconn.PgError
 				a.True(errors.As(err, &pgErr), "expected PostgreSQL preflight error: %v", err)
 				a.Eq("23514", pgErr.Code)
@@ -170,7 +174,7 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 				var retained, unchanged int
 				a.NoError(db.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE body='keep byte-for-byte' AND path='projects.legacy.auto-load' AND
                    valid_until='2030-01-01 00:00:00+00'::timestamptz AND (deleted_at IS NOT NULL)=$2 AND NOT(to_jsonb(m)?'instruction_root'))
-                 FROM conversations.memory m WHERE owner_user_id=$1`, id, probe.deleted).Scan(&retained, &unchanged))
+                 FROM conversations.memory m WHERE owner_user_id=$1 AND name <> 'identity'`, id, probe.deleted).Scan(&retained, &unchanged))
 				a.Eq(probe.count, retained)
 				a.Eq(probe.count, unchanged)
 			})
@@ -186,7 +190,8 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 		a.NoError(err)
 		for _, q := range []string{
 			`INSERT INTO conversations.memory(owner_user_id,path,name,body,pending_body,pending_at,pending_by_kind,review_generation) VALUES ($1,'user.auto-load','r','','proposal',now(),'child_agent',nextval('conversations.memory_review_generation_seq'))`,
-			`INSERT INTO conversations.memory(owner_user_id,path,name,body,review_generation) VALUES ($1,'user.auto-load','r','still live',nextval('conversations.memory_review_generation_seq'))`,
+			`INSERT INTO conversations.memory(owner_user_id,path,name,body,review_generation) VALUES ($1,'ordinary','r','still live',nextval('conversations.memory_review_generation_seq'))`,
+			`INSERT INTO conversations.memory(owner_user_id,path,name,body,approved_at,approved_by_user,review_generation,deleted_at) VALUES ($1,'user.auto-load','r','approved',now(),$1,nextval('conversations.memory_review_generation_seq'),now())`,
 			`INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at,deleted_by_user,deleted_by_kind,delete_batch_id) VALUES ($1,'ordinary','r','deleted',now(),$1,'human',uuidv7())`,
 			`INSERT INTO conversations.memory_rename_batch(owner_user_id,source,destination,undone_at) VALUES ($1,'a','b',now())`,
 		} {
@@ -205,36 +210,145 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 	})
 }
 
-func TestMigrateMemoryLifecycleDownPSQLAutocommit(t *testing.T) {
+// Compare every logical row value (including IDs, body, metadata, timestamps
+// and tombstones), not just the number of rows retained after a refusal.
+func lifecycleRows(t *testing.T, db *pgxpool.Pool) string {
+	t.Helper()
+	var rows string
+	assert.NewAborting(t).NoError(db.QueryRow(t.Context(), `SELECT coalesce(jsonb_agg(to_jsonb(m) ORDER BY id), '[]')::text FROM conversations.memory m`).Scan(&rows))
+	return rows
+}
+
+func applyLifecycleDown(t *testing.T, db *pgxpool.Pool) {
+	t.Helper()
+	a := assert.NewAborting(t)
+	down, err := os.ReadFile("migrations/0084_memory_lifecycle.down.sql")
+	a.NoError(err)
+	_, err = db.Exec(t.Context(), string(down))
+	a.NoError(err)
+}
+
+func TestMigrateMemoryLifecycleProtectedLegacy(t *testing.T) {
+	for _, fixture := range []struct {
+		name, values          string
+		instructions, anchors int
+	}{
+		{"live instructions", `('first','user.auto-load','entry','private-body','{}',NULL),
+			('second','projects.private-path.auto-load.deep','entry','private-body','{}',NULL)`, 2, 0},
+		{"empty instruction", `('first','user.auto-load.x','entry','','{}',NULL)`, 1, 0},
+		{"live anchor without mapping", `('second','projects.private-path','identity','','{}',NULL)`, 0, 1},
+		{"instruction tombstone only", `('first','projects.private-path.auto-load','entry','private-body','{}',now())`, 1, 0},
+		{"anchor tombstone only", `('second','projects.private-path','identity','private-body','{"dirs":["private-meta"]}',now())`, 0, 1},
+		{"mixed class and owners", `('first','user.auto-load.deep','entry','private-body','{}',now()),
+			('second','projects.private-path','identity','private-body','{"dirs":["private-meta"]}',NULL),
+			('first','projects.private-path.nested','identity','ordinary','{}',NULL),
+			('second','projects.auto-load','entry','ordinary','{}',NULL)`, 1, 1},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			ctx := t.Context()
+			db := testPool(t)
+			a.NoError(migrateTo(ctx, db, 83))
+			_, err := db.Exec(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('first','first'),('second','second')`)
+			a.NoError(err)
+			_, err = db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta,deleted_at)
+                SELECT u.id, v.path::ltree, v.name, v.body, v.meta::jsonb, v.deleted_at::timestamptz
+                FROM (VALUES `+fixture.values+`) v(owner,path,name,body,meta,deleted_at)
+                JOIN conversations.users u ON u.username=v.owner`)
+			a.NoError(err)
+			assertProtectedLegacyRefused(t, db, fixture.instructions, fixture.anchors)
+		})
+	}
+}
+
+func assertProtectedLegacyRefused(t *testing.T, db *pgxpool.Pool, instructions, anchors int) {
+	t.Helper()
+	a := assert.NewAborting(t)
+	ctx := t.Context()
+	before := lifecycleRows(t, db)
+	err := migrateTo(ctx, db, 84)
+	a.ErrorContains(err, fmt.Sprintf("%d legacy instruction row(s) and %d legacy identity anchor row(s)", instructions, anchors))
+	a.ErrorContains(err, "including tombstones")
+	a.ErrorContains(err, "Stop all memory writers and renderers.")
+	a.ErrorContains(err, "An operator must inspect")
+	for _, secret := range []string{"private-path", "private-body", "private-meta"} {
+		a.False(strings.Contains(err.Error(), secret), "diagnostic must not reveal %q", secret)
+	}
+	a.Eq(before, lifecycleRows(t, db))
+	var version int
+	a.NoError(db.QueryRow(ctx, `SELECT max(version) FROM public.rafiki_schema_migrations`).Scan(&version))
+	a.Eq(83, version)
+	var schemaUnchanged bool
+	a.NoError(db.QueryRow(ctx, `SELECT to_regclass('conversations.memory_review_generation_seq') IS NULL
+        AND to_regclass('conversations.memory_rename_member') IS NULL
+        AND to_regprocedure('conversations.task_move_revision()') IS NULL`).Scan(&schemaUnchanged))
+	a.True(schemaUnchanged)
+}
+
+func TestMigrateMemoryLifecycleDownWithHistoricalProtectedTombstones(t *testing.T) {
 	a := assert.NewAborting(t)
 	ctx := t.Context()
 	db := testPool(t)
-	a.NoError(Migrate(ctx, db))
+	a.NoError(migrateTo(ctx, db, 84))
 	var owner string
 	a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('owner','owner') RETURNING id`).Scan(&owner))
-	_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,pending_body,pending_at,pending_by_kind,review_generation)
-    VALUES ($1,'user.auto-load','r','live','proposal',now(),'child_agent',nextval('conversations.memory_review_generation_seq'))`, owner)
+	// Seed legacy-shaped tombstones after upgrading the clean database to
+	// exercise the down policy independently of the hard up preflight.
+	_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta,deleted_at) VALUES
+        ($1,'user.auto-load','x','private-body','{"tag":"private-meta"}','2020-01-01 00:00:00+00'),
+        ($1,'projects.private-path','identity','','{"tag":"private-meta"}','2020-01-01 00:00:00+00')`, owner)
 	a.NoError(err)
-	down, err := os.ReadFile("migrations/0084_memory_lifecycle.down.sql")
+	var before string
+	a.NoError(db.QueryRow(ctx, `SELECT jsonb_agg(to_jsonb(m) - ARRAY[
+        'pending_body','pending_by_kind','pending_by_child','pending_in_conversation','pending_at',
+        'approved_at','approved_by_user','published','instruction_root','review_generation',
+        'deleted_by_kind','deleted_by_user','delete_batch_id','moved_to_memory_id'
+    ] ORDER BY id)::text FROM conversations.memory m`).Scan(&before))
+	applyLifecycleDown(t, db)
+	a.Eq(before, lifecycleRows(t, db))
+	// The raw down file only reverses DDL; simulate removal of the version
+	// record by a rollback runner in this disposable database.
+	_, err = db.Exec(ctx, `DELETE FROM public.rafiki_schema_migrations WHERE version=84`)
 	a.NoError(err)
-	cfg := db.Config().ConnConfig
-	// Use the scratch database selected by testPool, not the DSN's seed DB.
-	// Keep credentials off argv and disable psqlrc, which could set ON_ERROR_STOP.
-	cmd := exec.CommandContext(ctx, "psql", "-Xw", "-v", "ON_ERROR_STOP=off", "-v", "AUTOCOMMIT=on", "-f", "-")
-	cmd.Env = append(cmd.Environ(), "PGHOST="+cfg.Host, "PGHOSTADDR=", "PGPORT="+strconv.Itoa(int(cfg.Port)),
-		"PGUSER="+cfg.User, "PGDATABASE="+cfg.Database, "PGPASSWORD="+cfg.Password)
-	cmd.Stdin = strings.NewReader(string(down) + "\n\\echo psql-continued-after-error\n")
-	out, err := cmd.CombinedOutput()
-	a.NoError(err, "%s", out)
-	a.StrContains(string(out), "refusing to discard")
-	a.StrContains(string(out), "psql-continued-after-error")
-	var body, pending string
-	var generation int64
-	a.NoError(db.QueryRow(ctx, `SELECT body, pending_body, review_generation FROM conversations.memory WHERE owner_user_id=$1 AND name='r'`, owner).Scan(&body, &pending, &generation))
-	a.Eq("live", body)
-	a.Eq("proposal", pending)
-	a.Eq(int64(1), generation)
-	var intact bool
-	a.NoError(db.QueryRow(ctx, `SELECT to_regclass('conversations.memory_rename_member') IS NOT NULL AND to_regclass('conversations.memory_owner_delete_batch_idx') IS NOT NULL AND to_regclass('conversations.memory_review_generation_seq') IS NOT NULL AND to_regprocedure('conversations.task_move_revision()') IS NOT NULL AND to_regclass('conversations.memory_render_directory') IS NOT NULL AND to_regclass('conversations.tasks_render_directory') IS NOT NULL AND to_regclass('conversations.memory_render_instruction_live') IS NOT NULL AND to_regclass('conversations.memory_render_instruction_prospective') IS NOT NULL AND to_regclass('conversations.memory_render_instruction_pending') IS NOT NULL AND to_regclass('conversations.memory_render_background') IS NOT NULL`).Scan(&intact))
-	a.True(intact)
+	assertProtectedLegacyRefused(t, db, 1, 1)
+}
+
+func TestMigrateMemoryLifecycleDownPSQLAutocommit(t *testing.T) {
+	for _, fixture := range []struct{ name, row, reason string }{
+		{"pending", `(owner_user_id,path,name,body,pending_body,pending_at,pending_by_kind,review_generation)
+            VALUES ($1,'user.auto-load','r','live','proposal',now(),'child_agent',nextval('conversations.memory_review_generation_seq'))`, "refusing to discard"},
+		{"live instruction without lifecycle state", `(owner_user_id,path,name,body,meta)
+            VALUES ($1,'projects.private-path.auto-load.deep','r','private-body','{"tag":"private-meta"}')`, "live protected memory exists"},
+		{"live exact anchor without lifecycle state", `(owner_user_id,path,name,body)
+            VALUES ($1,'projects.private-path','identity','')`, "live protected memory exists"},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			ctx := t.Context()
+			db := testPool(t)
+			a.NoError(migrateTo(ctx, db, 84))
+			var owner string
+			a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('owner','owner') RETURNING id`).Scan(&owner))
+			_, err := db.Exec(ctx, `INSERT INTO conversations.memory`+fixture.row, owner)
+			a.NoError(err)
+			before := lifecycleRows(t, db)
+			down, err := os.ReadFile("migrations/0084_memory_lifecycle.down.sql")
+			a.NoError(err)
+			cfg := db.Config().ConnConfig
+			// Use the scratch database selected by testPool, not the DSN's seed DB.
+			// Keep credentials off argv and disable psqlrc, which could set ON_ERROR_STOP.
+			cmd := exec.CommandContext(ctx, "psql", "-Xw", "-v", "ON_ERROR_STOP=off", "-v", "AUTOCOMMIT=on", "-f", "-")
+			cmd.Env = append(cmd.Environ(), "PGHOST="+cfg.Host, "PGHOSTADDR=", "PGPORT="+strconv.Itoa(int(cfg.Port)),
+				"PGUSER="+cfg.User, "PGDATABASE="+cfg.Database, "PGPASSWORD="+cfg.Password)
+			cmd.Stdin = strings.NewReader(string(down) + "\n\\echo psql-continued-after-error\n")
+			out, err := cmd.CombinedOutput()
+			a.NoError(err, "%s", out)
+			a.StrContains(string(out), fixture.reason)
+			a.StrContains(string(out), "psql-continued-after-error")
+			a.Eq(before, lifecycleRows(t, db))
+			var intact bool
+			a.NoError(db.QueryRow(ctx, `SELECT to_regclass('conversations.memory_rename_member') IS NOT NULL AND to_regclass('conversations.memory_owner_delete_batch_idx') IS NOT NULL AND to_regclass('conversations.memory_review_generation_seq') IS NOT NULL AND to_regprocedure('conversations.task_move_revision()') IS NOT NULL AND to_regclass('conversations.memory_render_directory') IS NOT NULL AND to_regclass('conversations.tasks_render_directory') IS NOT NULL AND to_regclass('conversations.memory_render_instruction_live') IS NOT NULL AND to_regclass('conversations.memory_render_instruction_prospective') IS NOT NULL AND to_regclass('conversations.memory_render_instruction_pending') IS NOT NULL AND to_regclass('conversations.memory_render_background') IS NOT NULL`).Scan(&intact))
+			a.True(intact)
+		})
+	}
 }

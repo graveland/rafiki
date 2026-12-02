@@ -1,21 +1,34 @@
--- No adoption or body rewrite. Validation intentionally refuses legacy empty
--- live instruction keys; repair explicitly before retrying, with writers off.
+-- No adoption or rewrite of protected keys, including tombstones.
 DO $$
 DECLARE
-    incompatible bigint;
+    expiring_instructions bigint;
+    legacy_instructions bigint;
+    legacy_anchors bigint;
 BEGIN
-    -- Hold the scan and subsequent CHECK validation in the migrator's
-    -- transaction. The cutover still requires all writers/renderers stopped.
+    -- Hold the preflight and DDL in the migrator's transaction. The cutover
+    -- still requires all writers/renderers stopped.
     LOCK TABLE conversations.memory IN ACCESS EXCLUSIVE MODE;
-    SELECT count(*) INTO incompatible FROM conversations.memory
-        WHERE valid_until IS NOT NULL
-          AND (path <@ 'user.auto-load' OR path ~ 'projects.*{1}.auto-load.*');
-    IF incompatible <> 0 THEN
+    -- Match the instruction_root and memory_render_background predicates
+    -- below. Do not filter by owner, deleted_at, body or metadata.
+    SELECT count(*) FILTER (WHERE instruction AND valid_until IS NOT NULL),
+           count(*) FILTER (WHERE instruction),
+           count(*) FILTER (WHERE anchor)
+        INTO expiring_instructions, legacy_instructions, legacy_anchors
+        FROM (SELECT valid_until,
+                     (path <@ 'user.auto-load' OR path ~ 'projects.*{1}.auto-load.*') AS instruction,
+                     (path ~ 'projects.*{1}' AND name = 'identity') AS anchor
+              FROM conversations.memory) AS legacy;
+    -- Preserve the expiry-specific diagnostic and constraint identity.
+    IF expiring_instructions <> 0 THEN
         RAISE EXCEPTION USING
             ERRCODE = 'check_violation',
             CONSTRAINT = 'memory_instruction_no_expiry',
             -- The daemon formats PostgreSQL's primary message, not its HINT.
-            MESSAGE = format('memory_instruction_no_expiry: migration 0084 refused: %s incompatible legacy instruction row(s) carry valid_until (including tombstones). Stop all memory writers and renderers. An operator must inspect and explicitly resolve the incompatible legacy rows before retrying. This migration does not convert, delete, or migrate those rows.', incompatible);
+            MESSAGE = format('memory_instruction_no_expiry: migration 0084 refused: %s incompatible legacy instruction row(s) carry valid_until (including tombstones). Stop all memory writers and renderers. An operator must inspect and explicitly resolve the incompatible legacy rows before retrying. This migration does not convert, delete, or migrate those rows.', expiring_instructions);
+    END IF;
+    IF legacy_instructions <> 0 OR legacy_anchors <> 0 THEN
+        RAISE EXCEPTION 'migration 0084 refused: % legacy instruction row(s) and % legacy identity anchor row(s) (including tombstones). Stop all memory writers and renderers. An operator must inspect and explicitly resolve the protected legacy rows before retrying. This migration leaves the rows unchanged.',
+            legacy_instructions, legacy_anchors;
     END IF;
 END $$;
 

@@ -1256,12 +1256,28 @@ adapter, not capabilities of the legacy handler. Its mounted acceptance tests
 must prove the distinct-ID boundary, whole-batch refusal, and authorized lift
 against the actual committed rows and observer, not merely an RPC fixture.
 
-Stop all daemons and other memory/task writers before upgrade and keep them stopped
-until migration and guarded startup are complete. Never run pre-guard writers against
-a database whose auto-load is rendered. For rollback, stop new writers/renderers and
-switch off full-body rendering before letting old writers run. The down migration
-refuses recorded pending/review/delete/rename state rather than discarding it;
-its lock, guard and DDL are one atomic statement, including in `psql` autocommit.
+Before upgrade, stop all daemons and other memory/task writers and renderers. Keep
+them stopped until migration and guarded startup are complete. Point the guarded
+fleet at the same upgraded database endpoint. This is an operational fence: the
+schema does not stop a pre-guard binary from overwriting live text, even on a key
+with a pending proposal. Do not run a mixed-version fleet or run pre-guard writers
+against a database whose auto-load is rendered.
+
+Migration `0084` counts legacy instruction-class rows (at or beneath `user.auto-load`
+and `projects.<slug>.auto-load`) and exact `projects.<slug>/identity` anchors across
+all owners, including tombstones. If either count is nonzero, it refuses before
+changing the schema; the diagnostic reports counts, not row contents. The specific
+instruction-expiry diagnostic takes precedence if that check also fails. On refusal,
+keep writers and renderers stopped and have an operator inspect and explicitly
+resolve the incompatible rows before retrying. The migration does not adopt,
+quarantine, alter or delete those rows.
+
+For rollback, stop new writers and renderers first and disable full-body rendering
+before any old writer is allowed to run. The down migration refuses live instruction
+or identity anchor rows as well as recorded pending/review/delete/rename state.
+Its lock, guard and DDL are one atomic statement, including in `psql` autocommit.
+A successful down can leave historical protected tombstones intact; a later up
+will refuse them. A refusal blocks the cutover or rollback; do not bypass it.
 
 #### Managed child launch and resume
 

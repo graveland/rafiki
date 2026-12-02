@@ -10,6 +10,11 @@ BEGIN
         RAISE EXCEPTION 'memory lifecycle state exists; refusing to discard pending, review, delete or rename records';
     END IF;
 
+    IF EXISTS (SELECT 1 FROM conversations.memory WHERE deleted_at IS NULL
+        AND (instruction_root IS NOT NULL OR (path ~ 'projects.*{1}' AND name = 'identity'))) THEN
+        RAISE EXCEPTION 'live protected memory exists; refusing to downgrade with live instruction or identity anchor rows';
+    END IF;
+
     DROP TRIGGER task_move_revision ON conversations.tasks;
     DROP FUNCTION conversations.task_move_revision();
     ALTER TABLE conversations.tasks DROP COLUMN move_revision;
