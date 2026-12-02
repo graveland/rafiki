@@ -13,15 +13,15 @@ import (
 
 // RenderReader reads prompt inputs for one owner from a consistent snapshot.
 type RenderReader interface {
-	Instructions(context.Context, string, bool) ([]recall.InstructionEntry, int, error)
+	Instructions(context.Context, string, bool) ([]recall.InstructionEntry, recall.ScanRemainder, error)
 	RenderPending(context.Context, string) ([]recall.PendingMemory, error)
 	Identities(context.Context) ([]recall.ProjectIdentity, error)
 	ProjectNames(ctx context.Context) (map[string]bool, error)
 	ExistingProjects(context.Context, []string) (map[string]bool, error)
 	Index(ctx context.Context, project string) ([]recall.IndexEntry, bool, error)
-	IndexDetails(context.Context, string) ([]recall.IndexEntry, []string, int, error)
+	IndexDetails(context.Context, string) ([]recall.IndexEntry, []string, recall.ScanRemainder, error)
 	Directory(ctx context.Context) ([]recall.DirEntry, error)
-	DirectoryDetails(context.Context) ([]recall.DirEntry, int, error)
+	DirectoryDetails(context.Context) ([]recall.DirEntry, recall.ScanRemainder, error)
 }
 
 type renderReader struct {
@@ -63,31 +63,44 @@ func (r renderReader) queryContext(ctx context.Context) (context.Context, func()
 	return ctx, func() { stop(); cancel() }
 }
 
-// Use the existing owner/path btrees to take a bounded native-order
-// prefix, then deduplicate and sort the bounded set in binary order. A
-// trailing '-' is the first possible extension of the final label, thus
-// the exclusive end of its subtree in the ltree btree.
 const renderSourceLimit = 4096
 const renderProjectNamesLimit = 2000
 const renderDirectoryLimit = 500
 const renderIndexLimit = 2000
 
-const renderProjectNamesCTE = `WITH memory_sample AS MATERIALIZED (
- SELECT path,name,valid_until,published FROM conversations.memory WHERE owner_user_id=$1 AND deleted_at IS NULL
- AND path >= 'projects'::ltree AND path < 'projects-'::ltree ORDER BY path,name LIMIT $3
-), task_sample AS MATERIALIZED (
- SELECT scope FROM conversations.tasks WHERE owner_user_id=$1
- AND scope >= 'projects'::ltree AND scope < 'projects-'::ltree ORDER BY scope,handle LIMIT $3
+const directoryMemoryPredicate = `deleted_at IS NULL AND path <@ 'projects' AND nlevel(path) >= 2
+ AND NOT path ~ 'projects.auto-load|shared.*'
+ AND (published OR (name='identity' AND nlevel(path)=2))`
+const directoryTaskPredicate = `scope <@ 'projects' AND nlevel(scope) >= 2 AND NOT scope ~ 'projects.auto-load|shared.*'`
+
+// Seek strictly beyond the previous slug (not its next memory). Keep the
+// candidate bound even if an entire slug has expired, and probe its exact
+// unexpired range independently, using the same partial directory index.
+const renderProjectNamesCTE = `WITH RECURSIVE memory_slugs(slug,n) AS (
+ SELECT '' COLLATE "C",0
+ UNION ALL
+ SELECT next.slug,s.n+1 FROM memory_slugs s CROSS JOIN LATERAL (
+  SELECT subpath(path,1,1)::text COLLATE "C" AS slug FROM conversations.memory
+  WHERE owner_user_id=$1 AND ` + directoryMemoryPredicate + ` AND subpath(path,1,1)::text COLLATE "C">s.slug
+  ORDER BY slug LIMIT 1
+ ) next WHERE s.n<$3
+), task_slugs(slug,n) AS (
+ SELECT '' COLLATE "C",0
+ UNION ALL
+ SELECT next.slug,s.n+1 FROM task_slugs s CROSS JOIN LATERAL (
+  SELECT subpath(scope,1,1)::text COLLATE "C" AS slug FROM conversations.tasks
+  WHERE owner_user_id=$1 AND ` + directoryTaskPredicate + ` AND subpath(scope,1,1)::text COLLATE "C">s.slug
+  ORDER BY slug LIMIT 1
+ ) next WHERE s.n<$3
 ), names AS (
- SELECT subpath(path,1,1)::text COLLATE "C" AS slug FROM memory_sample
- WHERE nlevel(path)>=2 AND NOT path ~ 'projects.auto-load|shared.*'
- AND (valid_until IS NULL OR valid_until>now())
- AND (published OR (name='identity' AND nlevel(path)=2))
+ SELECT s.slug FROM memory_slugs s WHERE s.n>0 AND EXISTS (
+  SELECT 1 FROM conversations.memory WHERE owner_user_id=$1 AND ` + directoryMemoryPredicate + `
+    AND subpath(path,1,1)::text COLLATE "C"=s.slug AND coalesce(valid_until,'infinity'::timestamptz)>now() LIMIT 1 OFFSET 0
+ )
  UNION
- SELECT subpath(scope,1,1)::text COLLATE "C" FROM task_sample
- WHERE nlevel(scope)>=2 AND NOT scope ~ 'projects.auto-load|shared.*'
+ SELECT slug FROM task_slugs WHERE n>0
 ), sampled AS (
- SELECT (SELECT count(*) FROM memory_sample) >= $3 OR (SELECT count(*) FROM task_sample) >= $3 AS capped
+ SELECT EXISTS (SELECT 1 FROM memory_slugs WHERE n=$3) OR EXISTS (SELECT 1 FROM task_slugs WHERE n=$3) AS capped
 )`
 
 // Bound candidate rows before binary sort, hook extraction, and window
@@ -114,7 +127,7 @@ const renderIndexSQL = `WITH sample AS MATERIALIZED (
 func (r renderReader) ProjectNames(ctx context.Context) (map[string]bool, error) {
 	ctx, done := r.queryContext(ctx)
 	defer done()
-	rows, err := r.tx.Query(ctx, renderProjectNamesCTE+` SELECT slug FROM names ORDER BY slug COLLATE "C" LIMIT $2`, r.owner, renderProjectNamesLimit, renderSourceLimit+1)
+	rows, err := r.tx.Query(ctx, renderProjectNamesCTE+` SELECT slug FROM names ORDER BY slug COLLATE "C" LIMIT $2`, r.owner, renderProjectNamesLimit, renderProjectNamesLimit+1)
 	if err != nil {
 		return nil, err
 	}
@@ -159,14 +172,14 @@ func (r renderReader) ExistingProjects(ctx context.Context, candidates []string)
 
 func (r renderReader) Index(ctx context.Context, project string) ([]recall.IndexEntry, bool, error) {
 	e, _, overflow, err := r.IndexDetails(ctx, project)
-	return e, overflow != 0, err
+	return e, overflow != (recall.ScanRemainder{}), err
 }
 
-func (r renderReader) IndexDetails(ctx context.Context, project string) ([]recall.IndexEntry, []string, int, error) {
+func (r renderReader) IndexDetails(ctx context.Context, project string) ([]recall.IndexEntry, []string, recall.ScanRemainder, error) {
 	var subtree *string
 	if project != "" {
 		if err := recall.ValidSlug(project); err != nil {
-			return nil, nil, 0, err
+			return nil, nil, recall.ScanRemainder{}, err
 		}
 		path := "projects." + project
 		subtree = &path
@@ -175,7 +188,7 @@ func (r renderReader) IndexDetails(ctx context.Context, project string) ([]recal
 	defer done()
 	rows, err := r.tx.Query(ctx, renderIndexSQL, r.owner, subtree, renderIndexLimit, renderSourceLimit+1)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, recall.ScanRemainder{}, err
 	}
 	defer rows.Close()
 	var entries []recall.IndexEntry
@@ -185,7 +198,7 @@ func (r renderReader) IndexDetails(ctx context.Context, project string) ([]recal
 	for rows.Next() {
 		var path, name, hook, id *string
 		if err := rows.Scan(&path, &name, &hook, &id, &count, &capped); err != nil {
-			return nil, nil, 0, err
+			return nil, nil, recall.ScanRemainder{}, err
 		}
 		if id != nil {
 			entries = append(entries, recall.IndexEntry{Path: *path, Name: *name, Hook: *hook})
@@ -200,7 +213,7 @@ func (r renderReader) Directory(ctx context.Context) ([]recall.DirEntry, error) 
 	return e, err
 }
 
-func (r renderReader) DirectoryDetails(ctx context.Context) ([]recall.DirEntry, int, error) {
+func (r renderReader) DirectoryDetails(ctx context.Context) ([]recall.DirEntry, recall.ScanRemainder, error) {
 	ctx, done := r.queryContext(ctx)
 	defer done()
 	rows, err := r.tx.Query(ctx, renderProjectNamesCTE+`
@@ -209,9 +222,9 @@ func (r renderReader) DirectoryDetails(ctx context.Context) ([]recall.DirEntry, 
   LEFT JOIN LATERAL (SELECT body FROM conversations.memory WHERE owner_user_id = $1 AND deleted_at IS NULL
     AND (valid_until IS NULL OR valid_until > now())
     AND path = ('projects.' || n.slug)::ltree AND name = 'about' LIMIT 1) m ON true
-  ORDER BY n.slug COLLATE "C"`, r.owner, renderDirectoryLimit, renderSourceLimit+1)
+  ORDER BY n.slug COLLATE "C"`, r.owner, renderDirectoryLimit, renderDirectoryLimit+1)
 	if err != nil {
-		return nil, 0, err
+		return nil, recall.ScanRemainder{}, err
 	}
 	defer rows.Close()
 	var entries []recall.DirEntry
@@ -221,7 +234,7 @@ func (r renderReader) DirectoryDetails(ctx context.Context) ([]recall.DirEntry, 
 		var slug *string
 		var about string
 		if err := rows.Scan(&slug, &about, &count, &capped); err != nil {
-			return nil, 0, err
+			return nil, recall.ScanRemainder{}, err
 		}
 		if slug != nil {
 			entries = append(entries, recall.DirEntry{Slug: *slug, About: about})
@@ -230,14 +243,11 @@ func (r renderReader) DirectoryDetails(ctx context.Context) ([]recall.DirEntry, 
 	return entries, renderSampleRemainder(count, len(entries), capped), rows.Err()
 }
 
-// -1 means the raw scan capped but we cannot name even one additional
-// visible entry (the unseen rows might all filter out).
-func renderSampleRemainder(count *int, shown int, capped bool) int {
-	if count != nil && *count > shown {
-		return *count - shown
+func renderSampleRemainder(count *int, shown int, capped bool) recall.ScanRemainder {
+	var r recall.ScanRemainder
+	if count != nil {
+		r.Count = max(0, *count-shown)
 	}
-	if capped {
-		return -1
-	}
-	return 0
+	r.Capped = capped
+	return r
 }

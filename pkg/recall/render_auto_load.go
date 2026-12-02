@@ -4,7 +4,6 @@ package recall
 
 import (
 	"cmp"
-	"fmt"
 	"slices"
 	"strings"
 )
@@ -17,8 +16,8 @@ const (
 	instructionHeaderPrefix = "## Auto-load instructions (user.auto-load"
 )
 
-func renderInstructions(match ProjectMatch, input []InstructionEntry, more int) (string, []RenderEntry, int) {
-	if len(input) == 0 && more == 0 {
+func renderInstructions(match ProjectMatch, input []InstructionEntry, more ScanRemainder) (string, []RenderEntry, int) {
+	if len(input) == 0 && more == (ScanRemainder{}) {
 		return "", nil, 0
 	}
 	rows := sortedInstructions(input)
@@ -44,13 +43,18 @@ func renderInstructions(match ProjectMatch, input []InstructionEntry, more int) 
 		}
 		b.WriteString("\n\n" + r.Body)
 	}
-	omitted += max(0, more)
-	if omitted != 0 || more != 0 {
+	omitted += more.Count
+	if omitted != 0 || more.Capped {
 		b.WriteString("\n\nAuto-load truncated: " + strings.Join(keys, ", "))
-		if more != 0 {
-			fmt.Fprintf(&b, " (scan limited; at least %d more omitted)", omitted-len(keys))
-		} else if remaining := omitted - len(keys); remaining > 0 {
-			fmt.Fprintf(&b, " (%d more omitted)", remaining)
+		more.Count = omitted - len(keys)
+		if more.Capped || more.Count > 0 {
+			if len(keys) > 0 {
+				b.WriteString(" (")
+			}
+			b.WriteString(more.notice("instructions"))
+			if len(keys) > 0 {
+				b.WriteString(")")
+			}
 		}
 	}
 	return b.String(), entries, omitted

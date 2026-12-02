@@ -128,6 +128,9 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 		a.NoError(db.QueryRow(ctx, `SELECT body, NOT (to_jsonb(m) ? 'published') FROM conversations.memory m WHERE name='legacy'`).Scan(&body, &dropped))
 		a.True(dropped)
 		a.Eq("legacy body", body)
+		var renderIndexesRemoved bool
+		a.NoError(db.QueryRow(ctx, `SELECT to_regclass('conversations.memory_render_directory') IS NULL AND to_regclass('conversations.tasks_render_directory') IS NULL`).Scan(&renderIndexesRemoved))
+		a.True(renderIndexesRemoved)
 	})
 	t.Run("down refuses every recorded lifecycle state", func(t *testing.T) {
 		a := assert.NewAborting(t)
@@ -188,6 +191,6 @@ func TestMigrateMemoryLifecycleDownPSQLAutocommit(t *testing.T) {
 	a.Eq("proposal", pending)
 	a.Eq(int64(1), generation)
 	var intact bool
-	a.NoError(db.QueryRow(ctx, `SELECT to_regclass('conversations.memory_rename_member') IS NOT NULL AND to_regclass('conversations.memory_owner_delete_batch_idx') IS NOT NULL AND to_regclass('conversations.memory_review_generation_seq') IS NOT NULL AND to_regprocedure('conversations.task_move_revision()') IS NOT NULL`).Scan(&intact))
+	a.NoError(db.QueryRow(ctx, `SELECT to_regclass('conversations.memory_rename_member') IS NOT NULL AND to_regclass('conversations.memory_owner_delete_batch_idx') IS NOT NULL AND to_regclass('conversations.memory_review_generation_seq') IS NOT NULL AND to_regprocedure('conversations.task_move_revision()') IS NOT NULL AND to_regclass('conversations.memory_render_directory') IS NOT NULL AND to_regclass('conversations.tasks_render_directory') IS NOT NULL`).Scan(&intact))
 	a.True(intact)
 }

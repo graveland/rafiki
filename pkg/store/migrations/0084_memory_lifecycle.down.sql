@@ -14,7 +14,8 @@ BEGIN
     DROP FUNCTION conversations.task_move_revision();
     ALTER TABLE conversations.tasks DROP COLUMN move_revision;
     DROP TABLE conversations.memory_rename_member, conversations.memory_rename_batch;
-    DROP INDEX conversations.memory_owner_delete_batch_idx;
+    DROP INDEX conversations.memory_owner_delete_batch_idx, conversations.memory_render_directory,
+        conversations.tasks_render_directory;
     ALTER TABLE conversations.memory
         DROP COLUMN pending_body,
         DROP COLUMN pending_by_kind,

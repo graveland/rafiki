@@ -23,11 +23,11 @@ func TestAutoLoadBudgetAndDeterministicWholeSuffix(t *testing.T) {
 	for i := range 6 {
 		in.Instructions = append(in.Instructions, InstructionEntry{Path: "projects.demo.auto-load", Name: fmt.Sprintf("z%d", i), Body: "not even a byte of this"})
 	}
-	in.InstructionMore = 3
+	in.InstructionMore = ScanRemainder{Count: 3, Capped: true}
 	in.Index = []IndexEntry{{Path: "user", Name: "facts", Hook: "ordinary"}}
 	got := Render(in)
 	ck.StrContains(got.AutoLoadText, "(user.auto-load, projects.demo.auto-load)\n\n"+first+"\n\n"+second)
-	ck.StrContains(got.AutoLoadText, "projects.demo.auto-load/z3 (scan limited; at least 5 more omitted)")
+	ck.StrContains(got.AutoLoadText, "projects.demo.auto-load/z3 (scan limited; at least 5 more instructions omitted)")
 	ck.NotStrContains(got.AutoLoadText, "projects.demo.auto-load/z4")
 	ck.NotStrContains(got.AutoLoadText, "not even a byte")
 	ck.True(got.Stats.AutoLoadBytes <= AutoLoadBudgetBytes)
@@ -58,4 +58,24 @@ func TestAutoLoadUserBlockLowerBoundReservesLongestProjectHeader(t *testing.T) {
 	ck.True(UserBlockLowerBound(user) <= len(withProject.Text))
 	// Project-only rows are never read as user evidence.
 	ck.Eq(UserBlockLowerBound(nil), UserBlockLowerBound([]InstructionEntry{{Path: "projects.p.auto-load", Body: "not user evidence"}}))
+}
+
+func TestAutoLoadNoticeExactAndUnknownOmissions(t *testing.T) {
+	ck := assert.NewAborting(t)
+	match := ProjectMatch{Rule: RuleGitConfig, Slug: "test"}
+	in := RenderInput{Match: match, TopLevel: true, InstructionMore: ScanRemainder{Count: 2}, IndexOverflow: ScanRemainder{Count: 3}, DirectoryOverflow: ScanRemainder{Count: 4}}
+	got := Render(in)
+	ck.StrContains(got.AutoLoadText, "2 more instructions omitted")
+	ck.StrContains(got.IndexText, "3 more memories not listed")
+	ck.StrContains(got.Text, "4 more projects omitted")
+	ck.NotStrContains(got.Text, "scan limited")
+	in.InstructionMore = ScanRemainder{Capped: true}
+	in.IndexOverflow = in.InstructionMore
+	in.DirectoryOverflow = in.InstructionMore
+	got = Render(in)
+	ck.StrContains(got.AutoLoadText, "more instructions may exist")
+	ck.StrContains(got.IndexText, "more memories may exist")
+	ck.StrContains(got.Text, "more projects may exist")
+	ck.NotStrContains(got.Text, "at least 0")
+	ck.Eq(0, got.Stats.OmittedCount)
 }

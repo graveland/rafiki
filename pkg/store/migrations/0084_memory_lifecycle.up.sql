@@ -42,6 +42,17 @@ CREATE INDEX memory_owner_delete_batch_idx
     ON conversations.memory (owner_user_id, delete_batch_id, id)
     WHERE deleted_at IS NOT NULL AND delete_batch_id IS NOT NULL;
 
+-- Directory traversal seeks to the next distinct slug. An exact slug then
+-- seeks its live deadline range; a heavily populated slug is still one step.
+CREATE INDEX memory_render_directory ON conversations.memory
+    (owner_user_id, (subpath(path, 1, 1)::text) COLLATE "C", (coalesce(valid_until, 'infinity'::timestamptz)))
+    WHERE deleted_at IS NULL AND path <@ 'projects' AND nlevel(path) >= 2
+      AND NOT path ~ 'projects.auto-load|shared.*'
+      AND (published OR (name = 'identity' AND nlevel(path) = 2));
+CREATE INDEX tasks_render_directory ON conversations.tasks
+    (owner_user_id, (subpath(scope, 1, 1)::text) COLLATE "C")
+    WHERE scope <@ 'projects' AND nlevel(scope) >= 2 AND NOT scope ~ 'projects.auto-load|shared.*';
+
 CREATE TABLE conversations.memory_rename_batch (
     owner_user_id uuid NOT NULL REFERENCES conversations.users(id),
     id uuid NOT NULL DEFAULT uuidv7(),

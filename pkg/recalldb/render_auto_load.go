@@ -33,13 +33,13 @@ func (r renderReader) allowPending(ctx context.Context) bool {
 // Instructions keeps legacy oversize bodies out of the transfer but preserves
 // their sizes for the whole-entry truncation decision. COUNT is over the
 // bounded sample only; the notice reports a lower bound.
-func (r renderReader) Instructions(ctx context.Context, project string, pending bool) ([]recall.InstructionEntry, int, error) {
+func (r renderReader) Instructions(ctx context.Context, project string, pending bool) ([]recall.InstructionEntry, recall.ScanRemainder, error) {
 	if pending && !r.allowPending(ctx) {
-		return nil, 0, recall.ErrNoOwner
+		return nil, recall.ScanRemainder{}, recall.ErrNoOwner
 	}
 	root, err := renderProjectInstructionRoot(project)
 	if err != nil {
-		return nil, 0, err
+		return nil, recall.ScanRemainder{}, err
 	}
 	ctx, done := r.queryContext(ctx)
 	defer done()
@@ -51,7 +51,7 @@ func (r renderReader) Instructions(ctx context.Context, project string, pending 
 	}
 	rows, err := r.tx.Query(ctx, renderInstructionsSQL(body, visible, columns), r.owner, root, recall.InstructionScanLimit+recall.InstructionNoticeKeys, recall.AutoLoadBudgetBytes, recall.InstructionScanLimit, renderSourceLimit+1)
 	if err != nil {
-		return nil, 0, err
+		return nil, recall.ScanRemainder{}, err
 	}
 	defer rows.Close()
 	var out []recall.InstructionEntry
@@ -62,7 +62,7 @@ func (r renderReader) Instructions(ctx context.Context, project string, pending 
 		var n *int
 		var body string
 		if err := rows.Scan(&path, &name, &id, &n, &body, &total, &capped); err != nil {
-			return nil, 0, err
+			return nil, recall.ScanRemainder{}, err
 		}
 		if id != nil {
 			out = append(out, recall.InstructionEntry{Path: *path, Name: *name, ID: *id, BodyBytes: *n, Body: body})

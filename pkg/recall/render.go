@@ -41,13 +41,31 @@ type RenderOptions struct {
 	TopLevel, MemoryTools, TaskTools, IncludePending bool
 }
 
+// ScanRemainder distinguishes exact omissions from a witnessed minimum.
+// Capped with Count zero means that more rows may exist, but none are known.
+type ScanRemainder struct {
+	Count  int
+	Capped bool
+}
+
+func (r ScanRemainder) notice(noun string) string {
+	switch {
+	case r.Capped && r.Count == 0:
+		return "scan limited; more " + noun + " may exist"
+	case r.Capped:
+		return fmt.Sprintf("scan limited; at least %d more %s omitted", r.Count, noun)
+	default:
+		return fmt.Sprintf("%d more %s omitted", r.Count, noun)
+	}
+}
+
 type RenderInput struct {
 	Instructions      []InstructionEntry
-	InstructionMore   int
+	InstructionMore   ScanRemainder
 	LookupProblem     string
 	IndexIDs          []string
-	IndexOverflow     int
-	DirectoryOverflow int
+	IndexOverflow     ScanRemainder
+	DirectoryOverflow ScanRemainder
 	Match             ProjectMatch
 	TopLevel          bool
 	TaskTools         bool
@@ -145,12 +163,14 @@ func Render(in RenderInput) RenderResult {
 	}
 	stats.IndexOmitted = len(in.Index) - stats.IndexEntries
 	noticeRoom := NoticeReserveBytes
-	if in.TopLevel && slug != "" && (dirOmitted != 0 || in.DirectoryOverflow != 0) {
-		notice := fmt.Sprintf("\n\nProject directory truncated: at least %d projects not listed", dirOmitted+max(0, in.DirectoryOverflow))
+	if in.TopLevel && slug != "" && (dirOmitted != 0 || in.DirectoryOverflow != (ScanRemainder{})) {
+		remainder := in.DirectoryOverflow
+		remainder.Count += dirOmitted
+		notice := "\n\nProject directory truncated: " + remainder.notice("projects")
 		b.WriteString(notice)
 		noticeRoom -= len(notice)
 	}
-	if stats.IndexOmitted != 0 || in.IndexOverflow != 0 || in.IndexMore {
+	if stats.IndexOmitted != 0 || in.IndexOverflow != (ScanRemainder{}) || in.IndexMore {
 		notice := indexNoticeCount(in.Index[stats.IndexEntries:], in.IndexOverflow, in.IndexMore, noticeRoom)
 		b.WriteString(notice)
 		if indexText == "" {
@@ -162,10 +182,10 @@ func Render(in RenderInput) RenderResult {
 	if in.TopLevel {
 		appendRenderProblems(&b, in.Match.Problems, in.Problems)
 	}
-	stats.IndexOmitted += max(0, in.IndexOverflow)
+	stats.IndexOmitted += in.IndexOverflow.Count
 	stats.OmittedCount = stats.IndexOmitted + stats.AutoLoadOmitted + dirOmitted
 	if in.TopLevel && slug != "" {
-		stats.OmittedCount += max(0, in.DirectoryOverflow)
+		stats.OmittedCount += in.DirectoryOverflow.Count
 	}
 	stats.TotalBytes = b.Len()
 	stats.EstimatedTokens = b.Len() / 4
@@ -255,16 +275,18 @@ func appendRenderLine(b *strings.Builder, remaining *int, heading, line string, 
 	return true
 }
 
-func indexNoticeCount(omitted []IndexEntry, overflow int, more bool, budget int) string {
+func indexNoticeCount(omitted []IndexEntry, overflow ScanRemainder, more bool, budget int) string {
 	text := "\n\nIndex truncated: "
-	if overflow != 0 {
-		text += "at least "
+	if overflow.Capped {
+		overflow.Count += len(omitted)
+		text += overflow.notice("memories")
+	} else {
+		text += strconv.Itoa(len(omitted) + overflow.Count)
+		if more {
+			text += " and"
+		}
+		text += " more memories not listed"
 	}
-	text += strconv.Itoa(len(omitted) + max(0, overflow))
-	if more {
-		text += " and"
-	}
-	text += " more memories not listed"
 	counts := make(map[string]int)
 	for _, entry := range omitted {
 		counts[entry.Path]++

@@ -35,7 +35,7 @@ func TestAutoLoadRealReviewTransitionsAcrossSnapshot(t *testing.T) {
 	bodies := func(r RenderReader, prospective bool) map[string]string {
 		rows, more, err := r.Instructions(human, "", prospective)
 		ck.NoError(err)
-		ck.Eq(0, more)
+		ck.Eq(recall.ScanRemainder{}, more)
 		out := map[string]string{}
 		for _, v := range rows {
 			out[v.Name] = v.Body
