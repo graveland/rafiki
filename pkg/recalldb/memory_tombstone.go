@@ -51,7 +51,7 @@ func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, t
 		if src.pending != nil {
 			return recall.Memory{}, recall.ErrPendingLocked
 		}
-		if move && recall.IsInstructionProposal(ctx, fromPath, fromName) {
+		if move && agentInstruction(ctx, fromPath, fromName) {
 			return recall.Memory{}, recall.ErrProtectedMemory
 		}
 		dst, err := lockMemory(ctx, tx, owner, toPath, toName)
@@ -68,7 +68,7 @@ func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, t
 		if move {
 			next.Version = src.Version + 1
 		}
-		if recall.IsInstructionProposal(ctx, toPath, toName) {
+		if agentInstruction(ctx, toPath, toName) {
 			// Transferring text does not copy authoring metadata onto a proposal.
 			next.Meta = nil
 		}
@@ -112,6 +112,8 @@ func StampMemoryTombstone(ctx context.Context, tx pgx.Tx, owner, id, batch, dest
 }
 
 // DeleteMemory deletes a live row or proposes a single instruction deletion.
+// A nil result for an instruction and a server-bound agent guarantees a
+// committed empty pending proposal, never an immediate tombstone.
 func (s *Store) DeleteMemory(ctx context.Context, owner, path, name string) error {
 	if err := guardKey(ctx, owner, path, name, false); err != nil {
 		return err
@@ -124,7 +126,7 @@ func (s *Store) DeleteMemory(ctx context.Context, owner, path, name string) erro
 		if m.pending != nil {
 			return recall.Memory{}, recall.ErrPendingLocked
 		}
-		if recall.IsInstructionProposal(ctx, path, name) {
+		if agentInstruction(ctx, path, name) {
 			m.Body = ""
 			return proposeMemory(ctx, tx, owner, m.Memory, m.ID)
 		}

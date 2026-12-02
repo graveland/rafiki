@@ -69,7 +69,7 @@ func GuardMemoryMutation(ctx context.Context, owner string, key recall.MemoryKey
 			return recall.ErrProtectedMemory
 		}
 	case recall.KeyInstruction:
-		if !a.NamedHuman() && !recall.IsInstructionProposal(ctx, key.Path, key.Name) {
+		if !a.NamedHuman() && !agentInstruction(ctx, key.Path, key.Name) {
 			return recall.ErrProtectedMemory
 		}
 	}
@@ -77,6 +77,11 @@ func GuardMemoryMutation(ctx context.Context, owner string, key recall.MemoryKey
 		return recall.ErrPendingLocked
 	}
 	return nil
+}
+
+func agentInstruction(ctx context.Context, path, name string) bool {
+	a := recall.ActorFromContext(ctx)
+	return recall.ClassifyKey(path, name) == recall.KeyInstruction && (a.Kind == recall.ActorTopLevelAgent || a.Kind == recall.ActorChildAgent)
 }
 
 const pendingColumns = `, pending_body, review_generation`
@@ -199,7 +204,7 @@ func saveMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory, c
 		if m.Body == "" || m.ValidUntil != nil {
 			return recall.Memory{}, recall.ErrInvalidInstruction
 		}
-		if recall.IsInstructionProposal(ctx, m.Path, m.Name) {
+		if agentInstruction(ctx, m.Path, m.Name) {
 			if len(m.Meta) != 0 {
 				want := current.Meta
 				if len(want) == 0 {
@@ -237,7 +242,7 @@ func proposeMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory
 	if err != nil {
 		return recall.Memory{}, mapMemoryWriteError(err)
 	}
-	out.PendingReview = true
+	out.ReviewDisposition = recall.ReviewPending
 	return out, nil
 }
 

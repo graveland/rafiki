@@ -297,7 +297,7 @@ func (s *Store) memoryAtKey(ctx context.Context, bump bool, owner, path, name st
 			return recall.Memory{}, recall.ErrProtectedMemory
 		}
 	case recall.KeyInstruction:
-		if recall.IsInstructionProposal(ctx, path, name) {
+		if agentInstruction(ctx, path, name) {
 			return s.readEffectiveInstruction(ctx, bump, owner, path, name)
 		}
 		return s.readMemory(ctx, bump, memoryKey+` AND published`, owner, path, name)

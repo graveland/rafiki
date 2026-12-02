@@ -10,11 +10,13 @@ import (
 var ErrProtectedMemory = errors.New("recall: actor not permitted for protected memory operation")
 var ErrInvalidInstruction = errors.New("recall: instructions require non-empty text, no expiry and no agent metadata changes")
 
-// IsInstructionProposal identifies the success disposition for an agent's
-// single-key delete, whose Store signature cannot carry a receipt.
-func IsInstructionProposal(ctx context.Context, path, name string) bool {
-	a := ActorFromContext(ctx)
-	return (a.Kind == ActorTopLevelAgent || a.Kind == ActorChildAgent) && ClassifyKey(path, name) == KeyInstruction
+// ProposalDisposition reports the outcome of this write receipt, not the
+// memory's current state. Read results have ReviewNone even for pending keys.
+func (m *Memory) ProposalDisposition() ReviewDisposition {
+	if m == nil {
+		return ReviewNone
+	}
+	return m.ReviewDisposition
 }
 
 // MemoryReviewStore is the optional review/identity persistence capability.
