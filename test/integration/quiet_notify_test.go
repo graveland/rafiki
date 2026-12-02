@@ -245,8 +245,9 @@ func TestQuietNotifyInvalidValueRefusedByCLI(t *testing.T) {
 	err := cmd.Run()
 	c.Require().Error(err, "create --notify none must fail; stderr: %s", stderr.String())
 	c.StrContains(stderr.String(), "notify must be", "the refusal names the accepted values")
+	// Other daemons' children are visible through the shared test database.
 	for _, child := range listChildren(t, d.control(t)) {
-		c.NotEq(name, child.GetName(), "the refused invocation did not create its child")
+		c.NotEq(name, child.GetName(), "invalid --notify created child %q (%s)", name, child.GetChildId())
 	}
 }
 
