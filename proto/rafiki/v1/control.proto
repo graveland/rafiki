@@ -1702,6 +1702,13 @@ service Control {
   // RenderMemory renders the memory block a top-level session would receive for the
   // given project facts, as the SessionStart hook and `rafiki memory render` show it.
   rpc RenderMemory(RenderMemoryRequest) returns (RenderMemoryResponse);
+  rpc ListPendingMemories(ListPendingMemoriesRequest) returns (ListPendingMemoriesResponse);
+  rpc ApproveMemory(ApproveMemoryRequest) returns (ApproveMemoryResponse);
+  rpc RejectMemory(RejectMemoryRequest) returns (RejectMemoryResponse);
+  rpc PutProjectIdentity(PutProjectIdentityRequest) returns (PutProjectIdentityResponse);
+  rpc ListMemoryTrash(ListMemoryTrashRequest) returns (ListMemoryTrashResponse);
+  rpc RestoreMemory(RestoreMemoryRequest) returns (RestoreMemoryResponse);
+  rpc MoveMemoryTree(MoveMemoryTreeRequest) returns (MoveMemoryTreeResponse);
   // WatchTree streams live changes in the caller's owner tree.
   rpc WatchTree(WatchTreeRequest) returns (stream TreeChange);
   rpc PutMemory(PutMemoryRequest) returns (PutMemoryResponse);
@@ -2174,15 +2181,30 @@ message MemoryProjectFacts {
   string git_config_project = 5;
   repeated MemoryProjectRemote remotes = 6;
   repeated MemoryProjectMarker markers = 7;
+  string machine_name = 8; // Executor machine name, not its ID; empty matches wildcard mappings only.
 }
 
 message RenderMemoryRequest {
   MemoryProjectFacts facts = 1;
   // An error the client hit gathering facts; non-empty means user-only with a problem.
   string facts_error = 2;
-  // "all" (default) or "index".
+  // "all" (default), "index", or "auto-load".
   string section = 3;
+  bool include_pending = 4; // Named human only; previews hypothetical approval without writing.
+  MemoryPreviewProfile preview_profile = 5; // Absent preserves the interactive render profile.
 }
+
+enum MemoryPreviewKind {
+  MEMORY_PREVIEW_KIND_UNSPECIFIED = 0; // Interactive default.
+  MEMORY_PREVIEW_KIND_INTERACTIVE = 1;
+  MEMORY_PREVIEW_KIND_CHILD = 2;
+}
+message MemoryPreviewProfile {
+  MemoryPreviewKind kind = 1;
+  // Absent uses the profile's default tools; present-empty means no tools.
+  MemoryPreviewToolSubset tool_subset = 2;
+}
+message MemoryPreviewToolSubset { repeated string names = 1; }
 
 message MemoryRenderStats {
   int64 total_bytes = 1;
@@ -2193,6 +2215,10 @@ message MemoryRenderStats {
   int64 index_entries = 6;
   int64 index_omitted = 7;
   int64 estimated_tokens = 8;
+  int64 auto_load_bytes = 9;
+  int64 auto_load_budget_bytes = 10;
+  int64 auto_load_omitted = 11;
+  int64 omitted_count = 12; // Aggregate omitted entries.
 }
 
 message RenderMemoryResponse {
@@ -2201,6 +2227,24 @@ message RenderMemoryResponse {
   string rule = 3;
   repeated string problems = 4;
   MemoryRenderStats stats = 5;
+  repeated MemoryProjectCandidate candidates = 6;
+  repeated MemoryRenderEntry entries = 7;
+  repeated PendingMemory pending = 8; // Only when explicitly requested by a named human.
+}
+
+message MemoryProjectCandidate {
+  string rule = 1; // Same rule vocabulary as RenderMemoryResponse.rule.
+  string slug = 2;
+  string detail = 3; // Safe matching evidence; never raw remote credentials.
+}
+
+message MemoryRenderEntry {
+  string path = 1;
+  string name = 2;
+  string id = 3;
+  string section = 4; // auto-load, index, or directory.
+  int64 bytes = 5;
+  bool omitted = 6;
 }
 
 message MemoryTreeRequest {
@@ -2246,12 +2290,18 @@ message PutMemoryRequest {
   google.protobuf.Timestamp valid_until = 6; // absent clears expiration
   optional string expect_memory_id = 7; // Live memory UUID; checked together with expect_version.
 }
-message PutMemoryResponse { MemoryRow memory = 1; }
+message PutMemoryResponse {
+  MemoryRow memory = 1;
+  optional MemoryReviewDisposition review_disposition = 2;
+}
 message DeleteMemoryRequest {
   string path = 1;
   string name = 2;
 }
-message DeleteMemoryResponse {}
+message DeleteMemoryResponse {
+  optional MemoryReviewDisposition review_disposition = 1;
+  string batch_id = 2; // Empty if no tombstone was written.
+}
 
 message EditMemoryRequest {
   string path = 1;
@@ -2259,13 +2309,19 @@ message EditMemoryRequest {
   string old_string = 3;
   string new_string = 4;
 }
-message EditMemoryResponse { MemoryRow memory = 1; }
+message EditMemoryResponse {
+  MemoryRow memory = 1;
+  optional MemoryReviewDisposition review_disposition = 2;
+}
 message AppendMemoryRequest {
   string path = 1;
   string name = 2;
   string text = 3;
 }
-message AppendMemoryResponse { MemoryRow memory = 1; }
+message AppendMemoryResponse {
+  MemoryRow memory = 1;
+  optional MemoryReviewDisposition review_disposition = 2;
+}
 message VerifyMemoryRequest {
   string path = 1;
   string name = 2;
@@ -2293,26 +2349,168 @@ message MoveMemoryRequest {
   string to_name = 4;
   optional string expect_source_id = 5; // Refuse if the live source is not this memory ID.
 }
-message MoveMemoryResponse { MemoryRow memory = 1; }
+message MoveMemoryResponse {
+  MemoryRow memory = 1;
+  optional MemoryReviewDisposition review_disposition = 2;
+  string batch_id = 3; // Tombstone left by the move, when applicable.
+}
 message CopyMemoryRequest {
   string from_path = 1;
   string from_name = 2;
   string to_path = 3;
   string to_name = 4;
 }
-message CopyMemoryResponse { MemoryRow memory = 1; }
+message CopyMemoryResponse {
+  MemoryRow memory = 1;
+  optional MemoryReviewDisposition review_disposition = 2;
+}
 message DeleteMemoryTreeRequest {
   string path = 1;
   optional int32 expect_count = 2; // Required, including when confirming zero.
+  optional bool lift_caps = 3; // True requires a named human.
 }
 message DeleteMemoryTreeResponse {
   int32 deleted = 1;
   optional int64 actual_count = 2; // Present only on mismatch, including zero. Nothing was deleted.
+  string batch_id = 3;
+  repeated MemoryConflict conflicts = 4;
 }
 message DeleteMemoriesRequest {
   repeated string ids = 1;
+  optional bool lift_caps = 2; // True requires a named human.
 }
-message DeleteMemoriesResponse { int32 deleted = 1; }
+message DeleteMemoriesResponse {
+  int32 deleted = 1;
+  string batch_id = 2;
+  repeated MemoryConflict conflicts = 3;
+}
+
+// A receipt contains only the live view; this disposition never carries pending text.
+enum MemoryReviewDisposition {
+  MEMORY_REVIEW_DISPOSITION_UNSPECIFIED = 0;
+  MEMORY_REVIEW_DISPOSITION_PENDING = 1;
+}
+
+enum MemoryActorKind {
+  MEMORY_ACTOR_KIND_UNSPECIFIED = 0;
+  MEMORY_ACTOR_KIND_HUMAN = 1;
+  MEMORY_ACTOR_KIND_TOP_LEVEL_AGENT = 2;
+  MEMORY_ACTOR_KIND_CHILD_AGENT = 3;
+  MEMORY_ACTOR_KIND_SYSTEM = 4;
+}
+
+message PendingMemory {
+  string id = 1;
+  string path = 2;
+  string name = 3;
+  string live_body = 4;
+  string pending_body = 5;
+  bool pending_delete = 6;
+  int64 review_generation = 7;
+  string pending_sha256 = 8;
+  string live_sha256 = 9;
+  MemoryActorKind pending_by_kind = 10;
+  string pending_by_child = 11;
+  string pending_in_conversation = 12;
+  google.protobuf.Timestamp pending_at = 13;
+}
+message ListPendingMemoriesRequest {
+  int32 limit = 1; // 1–50; zero uses 50.
+  string page_token = 2; // Opaque continuation for the same owner and query.
+}
+message ListPendingMemoriesResponse {
+  repeated PendingMemory pending = 1;
+  string next_page_token = 2;
+}
+// Both review requests require all four fields. Digests are lowercase 64-hex
+// SHA-256 of exact stored bytes (including the empty string).
+message ApproveMemoryRequest {
+  string id = 1;
+  int64 expect_review_generation = 2;
+  string expect_pending_sha256 = 3;
+  string expect_live_sha256 = 4;
+}
+message RejectMemoryRequest {
+  string id = 1;
+  int64 expect_review_generation = 2;
+  string expect_pending_sha256 = 3;
+  string expect_live_sha256 = 4;
+}
+message ApproveMemoryResponse {
+  MemoryRow memory = 1; // Live row, absent if tombstoned.
+  string batch_id = 2; // Present when a deletion was approved.
+}
+message RejectMemoryResponse {
+  MemoryRow memory = 1; // Live row, absent if an unpublished placeholder was removed.
+}
+message PutProjectIdentityRequest {
+  string slug = 1;
+  repeated string dirs = 2; // Full replacement of machine:/absolute/path or *:/absolute/path mappings.
+  repeated string remotes = 3; // Full replacement of canonical slash-joined remote keys.
+}
+message PutProjectIdentityResponse { MemoryRow memory = 1; }
+
+message MemoryTrashEntry {
+  string id = 1;
+  string path = 2;
+  string name = 3;
+  string batch_id = 4;
+  google.protobuf.Timestamp deleted_at = 5;
+  MemoryActorKind deleted_by_kind = 6;
+  string deleted_by_user = 7;
+}
+message ListMemoryTrashRequest {
+  int32 limit = 1; // 1–50; zero uses 50.
+  string page_token = 2;
+  optional string batch_id = 3; // Filter to this owner-scoped delete batch.
+}
+message ListMemoryTrashResponse {
+  repeated MemoryTrashEntry entries = 1;
+  string next_page_token = 2;
+}
+message RestoreMemoryRequest {
+  oneof target {
+    string id = 1;
+    string batch_id = 2;
+  }
+  repeated string selected_ids = 3; // Batch only; empty selects the entire batch.
+  optional string restore_as_path = 4; // Both path and name required; single selected item only.
+  optional string restore_as_name = 5;
+}
+message RestoreMemoryResponse {
+  int64 restored = 1;
+  string batch_id = 2;
+  repeated MemoryConflict conflicts = 3; // Atomic refusal; nothing changed.
+}
+message MoveMemoryTreeRequest {
+  string source = 1; // Forward only; source and destination are subtree paths.
+  string destination = 2;
+  string inverse_batch_id = 3; // Inverse only; human required.
+  optional int64 expect_count = 4; // Total memory plus task count; explicit zero is meaningful.
+  optional bool lift_caps = 5; // True requires a named human.
+}
+message MoveMemoryTreeResponse {
+  int64 moved_memories = 1;
+  int64 moved_tasks = 2;
+  string batch_id = 3;
+  repeated MemoryConflict conflicts = 4;
+  optional int64 actual_count = 5; // Count mismatch, including zero; nothing moved.
+  repeated string warnings = 6; // Post-commit advisories, e.g. live agents using the old slug.
+}
+enum MemoryConflictKind {
+  MEMORY_CONFLICT_KIND_UNSPECIFIED = 0;
+  MEMORY_CONFLICT_KIND_OCCUPIED = 1;
+  MEMORY_CONFLICT_KIND_PENDING = 2;
+  MEMORY_CONFLICT_KIND_DIVERGED = 3;
+  MEMORY_CONFLICT_KIND_INELIGIBLE = 4;
+  MEMORY_CONFLICT_KIND_CAP = 5;
+}
+message MemoryConflict {
+  MemoryConflictKind kind = 1;
+  string id = 2; // The affected owner-scoped row, if any.
+  string path = 3;
+  string name = 4;
+}
 message MemoryPath {
   string path = 1;
   int32 memories = 2;

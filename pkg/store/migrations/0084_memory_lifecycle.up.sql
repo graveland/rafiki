@@ -1,0 +1,83 @@
+-- No adoption or body rewrite. Validation intentionally refuses legacy empty
+-- live instruction keys; repair explicitly before retrying, with writers off.
+CREATE SEQUENCE conversations.memory_review_generation_seq AS bigint NO CYCLE;
+
+ALTER TABLE conversations.memory
+    ADD COLUMN pending_body text,
+    ADD COLUMN pending_by_kind text,
+    ADD COLUMN pending_by_child text,
+    ADD COLUMN pending_in_conversation uuid,
+    ADD COLUMN pending_at timestamptz,
+    ADD COLUMN approved_at timestamptz,
+    ADD COLUMN approved_by_user uuid REFERENCES conversations.users(id),
+    ADD COLUMN published boolean GENERATED ALWAYS AS (body <> '') STORED,
+    ADD COLUMN review_generation bigint NOT NULL DEFAULT 0,
+    ADD COLUMN deleted_by_kind text,
+    ADD COLUMN deleted_by_user uuid REFERENCES conversations.users(id),
+    ADD COLUMN delete_batch_id uuid,
+    ADD COLUMN moved_to_memory_id uuid REFERENCES conversations.memory(id),
+    ADD CONSTRAINT memory_pending_class CHECK (pending_body IS NULL OR
+        path ~ 'user.auto-load.*' OR path ~ 'projects.*{1}.auto-load.*'),
+    ADD CONSTRAINT memory_pending_size CHECK (octet_length(pending_body) <= 16384),
+    ADD CONSTRAINT memory_pending_metadata CHECK (
+        (pending_body IS NULL AND pending_by_kind IS NULL AND pending_at IS NULL
+            AND pending_by_child IS NULL AND pending_in_conversation IS NULL)
+        OR (pending_body IS NOT NULL AND pending_at IS NOT NULL AND pending_by_kind IS NOT NULL
+            AND pending_by_kind IN ('top_level_agent', 'child_agent') AND deleted_at IS NULL
+            AND (pending_by_child IS NULL OR (pending_by_kind = 'child_agent' AND pending_by_child <> '')))),
+    ADD CONSTRAINT memory_review_generation CHECK (
+        review_generation >= 0 AND ((pending_body IS NULL AND approved_at IS NULL) OR review_generation > 0)),
+    ADD CONSTRAINT memory_approved_metadata CHECK ((approved_at IS NULL) = (approved_by_user IS NULL)),
+    ADD CONSTRAINT memory_unpublished_has_pending CHECK (published OR deleted_at IS NOT NULL
+        OR coalesce(pending_body, '') <> ''
+        OR NOT (path ~ 'user.auto-load.*' OR path ~ 'projects.*{1}.auto-load.*')),
+    ADD CONSTRAINT memory_delete_metadata CHECK (
+        (deleted_by_kind IS NULL AND deleted_by_user IS NULL AND delete_batch_id IS NULL AND moved_to_memory_id IS NULL)
+        OR (deleted_at IS NOT NULL AND delete_batch_id IS NOT NULL AND deleted_by_user IS NOT NULL
+            AND deleted_by_kind IS NOT NULL AND deleted_by_kind IN ('human', 'top_level_agent', 'child_agent', 'system')));
+
+CREATE INDEX memory_owner_delete_batch_idx
+    ON conversations.memory (owner_user_id, delete_batch_id, id)
+    WHERE deleted_at IS NOT NULL AND delete_batch_id IS NOT NULL;
+
+CREATE TABLE conversations.memory_rename_batch (
+    owner_user_id uuid NOT NULL REFERENCES conversations.users(id),
+    id uuid NOT NULL DEFAULT uuidv7(),
+    source ltree NOT NULL,
+    destination ltree NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    undone_at timestamptz,
+    PRIMARY KEY (owner_user_id, id),
+    CHECK (NOT (source <@ destination OR source @> destination))
+);
+
+-- Member IDs are historical; do not cascade away evidence if a target vanishes.
+-- prior_identity stores only the prior mapping metadata, never a memory body.
+CREATE TABLE conversations.memory_rename_member (
+    owner_user_id uuid NOT NULL,
+    batch_id uuid NOT NULL,
+    member_kind text NOT NULL CHECK (member_kind IN ('memory', 'task')),
+    member_id uuid NOT NULL,
+    old_path ltree NOT NULL,
+    new_path ltree NOT NULL,
+    old_name text,
+    new_name text,
+    post_move_generation bigint NOT NULL CHECK (post_move_generation > 0),
+    post_move_review_generation bigint NOT NULL DEFAULT 0 CHECK (post_move_review_generation >= 0),
+    prior_identity jsonb,
+    PRIMARY KEY (owner_user_id, batch_id, member_kind, member_id),
+    FOREIGN KEY (owner_user_id, batch_id) REFERENCES conversations.memory_rename_batch(owner_user_id, id),
+    CHECK ((member_kind = 'memory' AND old_name IS NOT NULL AND new_name IS NOT NULL)
+        OR (member_kind = 'task' AND old_name IS NULL AND new_name IS NULL AND prior_identity IS NULL AND post_move_review_generation = 0))
+);
+
+-- Tasks previously had timestamps but no revision, and multiple writes in one
+-- transaction can share now(). Compare this revision rather than task position.
+ALTER TABLE conversations.tasks ADD COLUMN move_revision bigint NOT NULL DEFAULT 1;
+CREATE FUNCTION conversations.task_move_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.move_revision := OLD.move_revision + 1;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER task_move_revision BEFORE UPDATE ON conversations.tasks
+    FOR EACH ROW EXECUTE FUNCTION conversations.task_move_revision();

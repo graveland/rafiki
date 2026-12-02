@@ -312,7 +312,7 @@ func TestControlPolicyTableCoversEveryProcedure(t *testing.T) {
 			continue
 		}
 		switch policy {
-		case policyUserOnly, policyAnyCaller, policyChildScoped, policyOwnerScoped:
+		case policyUserOnly, policyAnyCaller, policyChildScoped, policyOwnerScoped, policyNamedUser:
 		default:
 			t.Errorf("Control.%s has an out-of-range policy %d", name, policy)
 		}
@@ -320,6 +320,36 @@ func TestControlPolicyTableCoversEveryProcedure(t *testing.T) {
 	for name := range controlPolicyTable {
 		c.False(!classified[name], "controlPolicyTable names %q, which is not a Control service procedure; drop the stale entry", name)
 	}
+}
+
+func TestMemoryLifecycleWirePolicies(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, name := range []string{"ListPendingMemories", "ApproveMemory", "RejectMemory", "PutProjectIdentity", "ListMemoryTrash", "RestoreMemory"} {
+		procedure := controlProcedurePrefix + name
+		c.Eq(policyNamedUser, policyFor(procedure))
+		for _, id := range []*server.Identity{nil, {Via: server.ProvenanceUser, IsAdmin: true}, {Via: server.ProvenanceChildToken, UserID: "owner"}} {
+			err := authorizeControlProcedure(server.WithIdentity(t.Context(), id), procedure)
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%s", name)
+		}
+		c.NoError(authorizeControlProcedure(server.WithIdentity(t.Context(), &server.Identity{Via: server.ProvenanceUser, UserID: "owner"}), procedure))
+	}
+	c.Eq(policyOwnerScoped, policyFor(rafikiv1connect.ControlMoveMemoryTreeProcedure))
+
+	client := proxyFaceConnectRoute(t)
+	for _, cred := range childCredentials() {
+		pending := connect.NewRequest(&rafikiv1.ListPendingMemoriesRequest{})
+		cred.set(pending.Header())
+		_, err := client.ListPendingMemories(t.Context(), pending)
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%s", cred.name)
+		move := connect.NewRequest(&rafikiv1.MoveMemoryTreeRequest{})
+		cred.set(move.Header())
+		_, err = client.MoveMemoryTree(t.Context(), move)
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%s", cred.name)
+	}
+	pending := connect.NewRequest(&rafikiv1.ListPendingMemoriesRequest{})
+	pending.Header().Set("Authorization", "Bearer "+proxyUserToken)
+	_, err := client.ListPendingMemories(t.Context(), pending)
+	c.Eq(connect.CodeUnavailable, connect.CodeOf(err), "named caller reaches the unwired handler")
 }
 
 // TestPolicyForDefaultsClosed pins the fail-closed resolution: a procedure

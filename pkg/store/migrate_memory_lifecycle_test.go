@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package store
+
+import (
+	"errors"
+	"os"
+	"strings"
+
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/recall"
+)
+
+func TestMigrateMemoryLifecycle(t *testing.T) {
+	ctx := t.Context()
+	t.Run("fresh and constraints", func(t *testing.T) {
+		a := assert.NewAborting(t)
+		db := testPool(t)
+		a.NoError(Migrate(ctx, db))
+		var owner, other string
+		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('owner','owner') RETURNING id`).Scan(&owner))
+		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('other','other') RETURNING id`).Scan(&other))
+		check := func(constraint, query string, args ...any) {
+			t.Helper()
+			_, err := db.Exec(ctx, query, args...)
+			var e *pgconn.PgError
+			if !errors.As(err, &e) || e.ConstraintName != constraint {
+				t.Fatalf("want %s, got %v", constraint, err)
+			}
+		}
+		const proposal = `INSERT INTO conversations.memory(owner_user_id,path,name,body,pending_body,pending_by_kind,pending_at,review_generation) VALUES ($1,$2,'r','',$3,'child_agent',now(),nextval('conversations.memory_review_generation_seq')) RETURNING published,review_generation`
+		var last int64
+		for _, path := range []string{"user.auto-load", "user.auto-load.desc", "projects.a.auto-load", "projects.a.auto-load.desc", "User.auto-load", "projects.a.b.auto-load", "user.auto-loadx", "projects.auto-load"} {
+			if recall.ClassifyKey(path, "r") != recall.KeyInstruction {
+				check("memory_pending_class", proposal, owner, path, "draft")
+				continue
+			}
+			var published bool
+			var generation int64
+			a.NoError(db.QueryRow(ctx, proposal, owner, path, "draft").Scan(&published, &generation))
+			a.False(published)
+			a.True(generation > last)
+			last = generation
+		}
+		check("memory_pending_size", proposal, owner, "user.auto-load.cap", strings.Repeat("é", 8193))
+		_, err := db.Exec(ctx, proposal, owner, "user.auto-load.cap", strings.Repeat("é", 8192))
+		a.NoError(err)
+		check("memory_unpublished_has_pending", proposal, owner, "user.auto-load.empty", "")
+		const prefix = `INSERT INTO conversations.memory(owner_user_id,path,name,body,`
+		check("memory_pending_metadata", prefix+`pending_body,pending_at,review_generation) VALUES($1,'user.auto-load','x','live','draft',now(),1)`, owner)
+		check("memory_pending_metadata", prefix+`pending_by_child) VALUES($1,'user.auto-load','x','live','c-x')`, owner)
+		check("memory_pending_metadata", prefix+`pending_body,pending_by_kind,pending_at,review_generation,deleted_at) VALUES($1,'user.auto-load','x','live','draft','child_agent',now(),1,now())`, owner)
+		check("memory_review_generation", prefix+`pending_body,pending_by_kind,pending_at) VALUES($1,'user.auto-load','x','live','draft','top_level_agent',now())`, owner)
+		check("memory_approved_metadata", prefix+`review_generation,approved_at) VALUES($1,'user.auto-load','x','live',1,now())`, owner)
+		check("memory_delete_metadata", prefix+`deleted_at,deleted_by_user,delete_batch_id) VALUES($1,'ordinary','x','live',now(),$1,uuidv7())`, owner)
+		check("memory_delete_metadata", prefix+`deleted_by_kind,deleted_by_user,delete_batch_id) VALUES($1,'ordinary','x','live','human',$1,uuidv7())`, owner)
+		var batch string
+		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory_rename_batch(owner_user_id,source,destination) VALUES($1,'a','b') RETURNING id`, owner).Scan(&batch))
+		const member = `INSERT INTO conversations.memory_rename_member(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,post_move_generation) VALUES($1,$2,'task',uuidv7(),'a','b',2)`
+		check("memory_rename_member_owner_user_id_batch_id_fkey", member, other, batch)
+		_, err = db.Exec(ctx, member, owner, batch)
+		a.NoError(err)
+		var rev, newRev int64
+		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.tasks(scope,handle,ordinal,content) VALUES('a','1',1,'old') RETURNING move_revision`).Scan(&rev))
+		a.NoError(db.QueryRow(ctx, `UPDATE conversations.tasks SET content='new' WHERE scope='a' RETURNING move_revision`).Scan(&newRev))
+		a.Eq(rev+1, newRev)
+	})
+	t.Run("upgrade refuses invalid legacy then preserves data and down is clean", func(t *testing.T) {
+		a := assert.NewAborting(t)
+		db := testPool(t)
+		a.NoError(migrateTo(ctx, db, 83))
+		var owner string
+		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('owner','owner') RETURNING id`).Scan(&owner))
+		_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at) VALUES ($1,'ordinary','legacy','legacy body',now()),($1,'user.auto-load','empty','',NULL)`, owner)
+		a.NoError(err)
+		err = migrateTo(ctx, db, 84)
+		a.Error(err)
+		a.StrContains(err.Error(), "memory_unpublished_has_pending")
+		var body string
+		a.NoError(db.QueryRow(ctx, `SELECT body FROM conversations.memory WHERE name='empty'`).Scan(&body))
+		a.Eq("", body)
+		_, err = db.Exec(ctx, `UPDATE conversations.memory SET path='archive' WHERE name='empty'`)
+		a.NoError(err)
+		a.NoError(Migrate(ctx, db))
+		var legacy bool
+		a.NoError(db.QueryRow(ctx, `SELECT body, published AND deleted_at IS NOT NULL AND deleted_by_kind IS NULL AND deleted_by_user IS NULL AND delete_batch_id IS NULL AND review_generation=0 FROM conversations.memory WHERE name='legacy'`).Scan(&body, &legacy))
+		a.True(legacy)
+		a.Eq("legacy body", body)
+		down, err := os.ReadFile("migrations/0084_memory_lifecycle.down.sql")
+		a.NoError(err)
+		_, err = db.Exec(ctx, string(down))
+		a.NoError(err)
+		var dropped bool
+		a.NoError(db.QueryRow(ctx, `SELECT body, NOT (to_jsonb(m) ? 'published') FROM conversations.memory m WHERE name='legacy'`).Scan(&body, &dropped))
+		a.True(dropped)
+		a.Eq("legacy body", body)
+	})
+	t.Run("down refuses every recorded lifecycle state", func(t *testing.T) {
+		a := assert.NewAborting(t)
+		db := testPool(t)
+		a.NoError(Migrate(ctx, db))
+		var owner string
+		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('owner','owner') RETURNING id`).Scan(&owner))
+		down, err := os.ReadFile("migrations/0084_memory_lifecycle.down.sql")
+		a.NoError(err)
+		for _, q := range []string{
+			`INSERT INTO conversations.memory(owner_user_id,path,name,body,pending_body,pending_at,pending_by_kind,review_generation) VALUES ($1,'user.auto-load','r','','proposal',now(),'child_agent',nextval('conversations.memory_review_generation_seq'))`,
+			`INSERT INTO conversations.memory(owner_user_id,path,name,body,review_generation) VALUES ($1,'user.auto-load','r','still live',nextval('conversations.memory_review_generation_seq'))`,
+			`INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at,deleted_by_user,deleted_by_kind,delete_batch_id) VALUES ($1,'ordinary','r','deleted',now(),$1,'human',uuidv7())`,
+			`INSERT INTO conversations.memory_rename_batch(owner_user_id,source,destination,undone_at) VALUES ($1,'a','b',now())`,
+		} {
+			tx, err := db.Begin(ctx)
+			a.NoError(err)
+			_, err = tx.Exec(ctx, q, owner)
+			a.NoError(err)
+			_, err = tx.Exec(ctx, string(down))
+			a.Error(err)
+			a.StrContains(err.Error(), "refusing to discard")
+			a.NoError(tx.Rollback(ctx))
+		}
+		var g1, g2 int64
+		a.NoError(db.QueryRow(ctx, `SELECT nextval('conversations.memory_review_generation_seq'), nextval('conversations.memory_review_generation_seq')`).Scan(&g1, &g2))
+		a.True(g2 > g1)
+	})
+}

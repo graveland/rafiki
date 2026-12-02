@@ -536,12 +536,30 @@ func (s *Server) CopyMemory(ctx context.Context, req *connect.Request[rafikiv1.C
 }
 
 func (s *Server) DeleteMemoryTree(ctx context.Context, req *connect.Request[rafikiv1.DeleteMemoryTreeRequest]) (*connect.Response[rafikiv1.DeleteMemoryTreeResponse], error) {
+	lift := req.Msg.GetLiftCaps()
+	if lift {
+		var err error
+		ctx, err = namedMemoryHuman(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if req.Msg.ExpectCount == nil || req.Msg.GetExpectCount() < 0 {
+		return nil, recallError(recall.ErrExpectedCount)
+	}
+	if h := s.memoryLifecycle.Load(); h != nil {
+		result, err := (*h).DeleteMemoryTree(ctx, req.Msg.GetPath(), req.Msg.ExpectCount, lift)
+		if err != nil {
+			return nil, memoryLifecycleError(err)
+		}
+		return connect.NewResponse(&rafikiv1.DeleteMemoryTreeResponse{Deleted: int32(result.Memories), BatchId: result.BatchID, Conflicts: memoryConflicts(result.Conflicts), ActualCount: result.ActualCount}), nil
+	}
+	if lift {
+		return nil, memoryLifecycleUnavailable()
+	}
 	m, err := s.recallManager()
 	if err != nil {
 		return nil, err
-	}
-	if req.Msg.ExpectCount == nil || *req.Msg.ExpectCount < 0 {
-		return nil, recallError(recall.ErrExpectedCount)
 	}
 	result, err := m.DeleteMemoryTree(ctx, req.Msg.GetPath(), req.Msg.ExpectCount)
 	if err != nil {
@@ -551,6 +569,24 @@ func (s *Server) DeleteMemoryTree(ctx context.Context, req *connect.Request[rafi
 }
 
 func (s *Server) DeleteMemories(ctx context.Context, req *connect.Request[rafikiv1.DeleteMemoriesRequest]) (*connect.Response[rafikiv1.DeleteMemoriesResponse], error) {
+	lift := req.Msg.GetLiftCaps()
+	if lift {
+		var err error
+		ctx, err = namedMemoryHuman(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if h := s.memoryLifecycle.Load(); h != nil {
+		result, err := (*h).DeleteMemories(ctx, req.Msg.GetIds(), lift)
+		if err != nil {
+			return nil, memoryLifecycleError(err)
+		}
+		return connect.NewResponse(&rafikiv1.DeleteMemoriesResponse{Deleted: int32(result.Memories), BatchId: result.BatchID, Conflicts: memoryConflicts(result.Conflicts)}), nil
+	}
+	if lift {
+		return nil, memoryLifecycleUnavailable()
+	}
 	m, err := s.recallManager()
 	if err != nil {
 		return nil, err

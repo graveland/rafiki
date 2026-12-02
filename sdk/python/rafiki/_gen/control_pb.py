@@ -72,6 +72,30 @@ class ReviewAcceptStatus:
     REVIEW_ACCEPT_STATUS_ALREADY_RUNNING = "REVIEW_ACCEPT_STATUS_ALREADY_RUNNING"
     REVIEW_ACCEPT_STATUS_QUEUE_FULL = "REVIEW_ACCEPT_STATUS_QUEUE_FULL"
 
+class MemoryPreviewKind:
+    MEMORY_PREVIEW_KIND_UNSPECIFIED = "MEMORY_PREVIEW_KIND_UNSPECIFIED"
+    MEMORY_PREVIEW_KIND_INTERACTIVE = "MEMORY_PREVIEW_KIND_INTERACTIVE"
+    MEMORY_PREVIEW_KIND_CHILD = "MEMORY_PREVIEW_KIND_CHILD"
+
+class MemoryReviewDisposition:
+    MEMORY_REVIEW_DISPOSITION_UNSPECIFIED = "MEMORY_REVIEW_DISPOSITION_UNSPECIFIED"
+    MEMORY_REVIEW_DISPOSITION_PENDING = "MEMORY_REVIEW_DISPOSITION_PENDING"
+
+class MemoryActorKind:
+    MEMORY_ACTOR_KIND_UNSPECIFIED = "MEMORY_ACTOR_KIND_UNSPECIFIED"
+    MEMORY_ACTOR_KIND_HUMAN = "MEMORY_ACTOR_KIND_HUMAN"
+    MEMORY_ACTOR_KIND_TOP_LEVEL_AGENT = "MEMORY_ACTOR_KIND_TOP_LEVEL_AGENT"
+    MEMORY_ACTOR_KIND_CHILD_AGENT = "MEMORY_ACTOR_KIND_CHILD_AGENT"
+    MEMORY_ACTOR_KIND_SYSTEM = "MEMORY_ACTOR_KIND_SYSTEM"
+
+class MemoryConflictKind:
+    MEMORY_CONFLICT_KIND_UNSPECIFIED = "MEMORY_CONFLICT_KIND_UNSPECIFIED"
+    MEMORY_CONFLICT_KIND_OCCUPIED = "MEMORY_CONFLICT_KIND_OCCUPIED"
+    MEMORY_CONFLICT_KIND_PENDING = "MEMORY_CONFLICT_KIND_PENDING"
+    MEMORY_CONFLICT_KIND_DIVERGED = "MEMORY_CONFLICT_KIND_DIVERGED"
+    MEMORY_CONFLICT_KIND_INELIGIBLE = "MEMORY_CONFLICT_KIND_INELIGIBLE"
+    MEMORY_CONFLICT_KIND_CAP = "MEMORY_CONFLICT_KIND_CAP"
+
 class TagScope:
     TAG_SCOPE_UNSPECIFIED = "TAG_SCOPE_UNSPECIFIED"
     TAG_SCOPE_LINEAGE = "TAG_SCOPE_LINEAGE"
@@ -6065,6 +6089,7 @@ class MemoryProjectFacts:
     git_config_project: str = ""
     remotes: list[MemoryProjectRemote] = dataclasses.field(default_factory=list)
     markers: list[MemoryProjectMarker] = dataclasses.field(default_factory=list)
+    machine_name: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -6082,6 +6107,8 @@ class MemoryProjectFacts:
             out["remotes"] = [x.to_dict() for x in self.remotes]
         if self.markers:
             out["markers"] = [x.to_dict() for x in self.markers]
+        if self.machine_name != "":
+            out["machineName"] = self.machine_name
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryProjectFacts":
@@ -6107,6 +6134,9 @@ class MemoryProjectFacts:
         _v = _d.get("markers")
         if _v is not None:
             obj.markers = [MemoryProjectMarker.from_dict(x) for x in _v]
+        _v = _d.get("machineName")
+        if _v is not None:
+            obj.machine_name = _v
         return obj
 
 @dataclasses.dataclass
@@ -6114,6 +6144,8 @@ class RenderMemoryRequest:
     facts: Optional[MemoryProjectFacts] = None
     facts_error: str = ""
     section: str = ""
+    include_pending: bool = False
+    preview_profile: Optional[MemoryPreviewProfile] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -6123,6 +6155,10 @@ class RenderMemoryRequest:
             out["factsError"] = self.facts_error
         if self.section != "":
             out["section"] = self.section
+        if self.include_pending != False:
+            out["includePending"] = self.include_pending
+        if self.preview_profile is not None:
+            out["previewProfile"] = self.preview_profile.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "RenderMemoryRequest":
@@ -6136,6 +6172,52 @@ class RenderMemoryRequest:
         _v = _d.get("section")
         if _v is not None:
             obj.section = _v
+        _v = _d.get("includePending")
+        if _v is not None:
+            obj.include_pending = _v
+        _v = _d.get("previewProfile")
+        if _v is not None:
+            obj.preview_profile = MemoryPreviewProfile.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class MemoryPreviewProfile:
+    kind: str = "MEMORY_PREVIEW_KIND_UNSPECIFIED"
+    tool_subset: Optional[MemoryPreviewToolSubset] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.kind != "MEMORY_PREVIEW_KIND_UNSPECIFIED":
+            out["kind"] = self.kind
+        if self.tool_subset is not None:
+            out["toolSubset"] = self.tool_subset.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "MemoryPreviewProfile":
+        obj = cls()
+        _v = _d.get("kind")
+        if _v is not None:
+            obj.kind = _v
+        _v = _d.get("toolSubset")
+        if _v is not None:
+            obj.tool_subset = MemoryPreviewToolSubset.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class MemoryPreviewToolSubset:
+    names: list[str] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.names:
+            out["names"] = [x for x in self.names]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "MemoryPreviewToolSubset":
+        obj = cls()
+        _v = _d.get("names")
+        if _v is not None:
+            obj.names = [x for x in _v]
         return obj
 
 @dataclasses.dataclass
@@ -6148,6 +6230,10 @@ class MemoryRenderStats:
     index_entries: int = 0
     index_omitted: int = 0
     estimated_tokens: int = 0
+    auto_load_bytes: int = 0
+    auto_load_budget_bytes: int = 0
+    auto_load_omitted: int = 0
+    omitted_count: int = 0
 
     def to_dict(self) -> dict:
         out = {}
@@ -6167,6 +6253,14 @@ class MemoryRenderStats:
             out["indexOmitted"] = str(self.index_omitted)
         if self.estimated_tokens != 0:
             out["estimatedTokens"] = str(self.estimated_tokens)
+        if self.auto_load_bytes != 0:
+            out["autoLoadBytes"] = str(self.auto_load_bytes)
+        if self.auto_load_budget_bytes != 0:
+            out["autoLoadBudgetBytes"] = str(self.auto_load_budget_bytes)
+        if self.auto_load_omitted != 0:
+            out["autoLoadOmitted"] = str(self.auto_load_omitted)
+        if self.omitted_count != 0:
+            out["omittedCount"] = str(self.omitted_count)
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryRenderStats":
@@ -6195,6 +6289,18 @@ class MemoryRenderStats:
         _v = _d.get("estimatedTokens")
         if _v is not None:
             obj.estimated_tokens = _int_in(_v)
+        _v = _d.get("autoLoadBytes")
+        if _v is not None:
+            obj.auto_load_bytes = _int_in(_v)
+        _v = _d.get("autoLoadBudgetBytes")
+        if _v is not None:
+            obj.auto_load_budget_bytes = _int_in(_v)
+        _v = _d.get("autoLoadOmitted")
+        if _v is not None:
+            obj.auto_load_omitted = _int_in(_v)
+        _v = _d.get("omittedCount")
+        if _v is not None:
+            obj.omitted_count = _int_in(_v)
         return obj
 
 @dataclasses.dataclass
@@ -6204,6 +6310,9 @@ class RenderMemoryResponse:
     rule: str = ""
     problems: list[str] = dataclasses.field(default_factory=list)
     stats: Optional[MemoryRenderStats] = None
+    candidates: list[MemoryProjectCandidate] = dataclasses.field(default_factory=list)
+    entries: list[MemoryRenderEntry] = dataclasses.field(default_factory=list)
+    pending: list[PendingMemory] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
@@ -6217,6 +6326,12 @@ class RenderMemoryResponse:
             out["problems"] = [x for x in self.problems]
         if self.stats is not None:
             out["stats"] = self.stats.to_dict()
+        if self.candidates:
+            out["candidates"] = [x.to_dict() for x in self.candidates]
+        if self.entries:
+            out["entries"] = [x.to_dict() for x in self.entries]
+        if self.pending:
+            out["pending"] = [x.to_dict() for x in self.pending]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "RenderMemoryResponse":
@@ -6236,6 +6351,91 @@ class RenderMemoryResponse:
         _v = _d.get("stats")
         if _v is not None:
             obj.stats = MemoryRenderStats.from_dict(_v)
+        _v = _d.get("candidates")
+        if _v is not None:
+            obj.candidates = [MemoryProjectCandidate.from_dict(x) for x in _v]
+        _v = _d.get("entries")
+        if _v is not None:
+            obj.entries = [MemoryRenderEntry.from_dict(x) for x in _v]
+        _v = _d.get("pending")
+        if _v is not None:
+            obj.pending = [PendingMemory.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class MemoryProjectCandidate:
+    rule: str = ""
+    slug: str = ""
+    detail: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.rule != "":
+            out["rule"] = self.rule
+        if self.slug != "":
+            out["slug"] = self.slug
+        if self.detail != "":
+            out["detail"] = self.detail
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "MemoryProjectCandidate":
+        obj = cls()
+        _v = _d.get("rule")
+        if _v is not None:
+            obj.rule = _v
+        _v = _d.get("slug")
+        if _v is not None:
+            obj.slug = _v
+        _v = _d.get("detail")
+        if _v is not None:
+            obj.detail = _v
+        return obj
+
+@dataclasses.dataclass
+class MemoryRenderEntry:
+    path: str = ""
+    name: str = ""
+    id: str = ""
+    section: str = ""
+    bytes: int = 0
+    omitted: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.path != "":
+            out["path"] = self.path
+        if self.name != "":
+            out["name"] = self.name
+        if self.id != "":
+            out["id"] = self.id
+        if self.section != "":
+            out["section"] = self.section
+        if self.bytes != 0:
+            out["bytes"] = str(self.bytes)
+        if self.omitted != False:
+            out["omitted"] = self.omitted
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "MemoryRenderEntry":
+        obj = cls()
+        _v = _d.get("path")
+        if _v is not None:
+            obj.path = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("section")
+        if _v is not None:
+            obj.section = _v
+        _v = _d.get("bytes")
+        if _v is not None:
+            obj.bytes = _int_in(_v)
+        _v = _d.get("omitted")
+        if _v is not None:
+            obj.omitted = _v
         return obj
 
 @dataclasses.dataclass
@@ -6458,11 +6658,14 @@ class PutMemoryRequest:
 @dataclasses.dataclass
 class PutMemoryResponse:
     memory: Optional[MemoryRow] = None
+    review_disposition: Optional[str] = None
 
     def to_dict(self) -> dict:
         out = {}
         if self.memory is not None:
             out["memory"] = self.memory.to_dict()
+        if self.review_disposition is not None:
+            out["reviewDisposition"] = self.review_disposition
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "PutMemoryResponse":
@@ -6470,6 +6673,9 @@ class PutMemoryResponse:
         _v = _d.get("memory")
         if _v is not None:
             obj.memory = MemoryRow.from_dict(_v)
+        _v = _d.get("reviewDisposition")
+        if _v is not None:
+            obj.review_disposition = _v
         return obj
 
 @dataclasses.dataclass
@@ -6497,14 +6703,25 @@ class DeleteMemoryRequest:
 
 @dataclasses.dataclass
 class DeleteMemoryResponse:
-    pass
+    review_disposition: Optional[str] = None
+    batch_id: str = ""
 
     def to_dict(self) -> dict:
         out = {}
+        if self.review_disposition is not None:
+            out["reviewDisposition"] = self.review_disposition
+        if self.batch_id != "":
+            out["batchId"] = self.batch_id
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "DeleteMemoryResponse":
         obj = cls()
+        _v = _d.get("reviewDisposition")
+        if _v is not None:
+            obj.review_disposition = _v
+        _v = _d.get("batchId")
+        if _v is not None:
+            obj.batch_id = _v
         return obj
 
 @dataclasses.dataclass
@@ -6545,11 +6762,14 @@ class EditMemoryRequest:
 @dataclasses.dataclass
 class EditMemoryResponse:
     memory: Optional[MemoryRow] = None
+    review_disposition: Optional[str] = None
 
     def to_dict(self) -> dict:
         out = {}
         if self.memory is not None:
             out["memory"] = self.memory.to_dict()
+        if self.review_disposition is not None:
+            out["reviewDisposition"] = self.review_disposition
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "EditMemoryResponse":
@@ -6557,6 +6777,9 @@ class EditMemoryResponse:
         _v = _d.get("memory")
         if _v is not None:
             obj.memory = MemoryRow.from_dict(_v)
+        _v = _d.get("reviewDisposition")
+        if _v is not None:
+            obj.review_disposition = _v
         return obj
 
 @dataclasses.dataclass
@@ -6591,11 +6814,14 @@ class AppendMemoryRequest:
 @dataclasses.dataclass
 class AppendMemoryResponse:
     memory: Optional[MemoryRow] = None
+    review_disposition: Optional[str] = None
 
     def to_dict(self) -> dict:
         out = {}
         if self.memory is not None:
             out["memory"] = self.memory.to_dict()
+        if self.review_disposition is not None:
+            out["reviewDisposition"] = self.review_disposition
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "AppendMemoryResponse":
@@ -6603,6 +6829,9 @@ class AppendMemoryResponse:
         _v = _d.get("memory")
         if _v is not None:
             obj.memory = MemoryRow.from_dict(_v)
+        _v = _d.get("reviewDisposition")
+        if _v is not None:
+            obj.review_disposition = _v
         return obj
 
 @dataclasses.dataclass
@@ -6765,11 +6994,17 @@ class MoveMemoryRequest:
 @dataclasses.dataclass
 class MoveMemoryResponse:
     memory: Optional[MemoryRow] = None
+    review_disposition: Optional[str] = None
+    batch_id: str = ""
 
     def to_dict(self) -> dict:
         out = {}
         if self.memory is not None:
             out["memory"] = self.memory.to_dict()
+        if self.review_disposition is not None:
+            out["reviewDisposition"] = self.review_disposition
+        if self.batch_id != "":
+            out["batchId"] = self.batch_id
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MoveMemoryResponse":
@@ -6777,6 +7012,12 @@ class MoveMemoryResponse:
         _v = _d.get("memory")
         if _v is not None:
             obj.memory = MemoryRow.from_dict(_v)
+        _v = _d.get("reviewDisposition")
+        if _v is not None:
+            obj.review_disposition = _v
+        _v = _d.get("batchId")
+        if _v is not None:
+            obj.batch_id = _v
         return obj
 
 @dataclasses.dataclass
@@ -6817,11 +7058,14 @@ class CopyMemoryRequest:
 @dataclasses.dataclass
 class CopyMemoryResponse:
     memory: Optional[MemoryRow] = None
+    review_disposition: Optional[str] = None
 
     def to_dict(self) -> dict:
         out = {}
         if self.memory is not None:
             out["memory"] = self.memory.to_dict()
+        if self.review_disposition is not None:
+            out["reviewDisposition"] = self.review_disposition
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "CopyMemoryResponse":
@@ -6829,12 +7073,16 @@ class CopyMemoryResponse:
         _v = _d.get("memory")
         if _v is not None:
             obj.memory = MemoryRow.from_dict(_v)
+        _v = _d.get("reviewDisposition")
+        if _v is not None:
+            obj.review_disposition = _v
         return obj
 
 @dataclasses.dataclass
 class DeleteMemoryTreeRequest:
     path: str = ""
     expect_count: Optional[int] = None
+    lift_caps: Optional[bool] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -6842,6 +7090,8 @@ class DeleteMemoryTreeRequest:
             out["path"] = self.path
         if self.expect_count is not None:
             out["expectCount"] = self.expect_count
+        if self.lift_caps is not None:
+            out["liftCaps"] = self.lift_caps
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "DeleteMemoryTreeRequest":
@@ -6852,12 +7102,17 @@ class DeleteMemoryTreeRequest:
         _v = _d.get("expectCount")
         if _v is not None:
             obj.expect_count = _int_in(_v)
+        _v = _d.get("liftCaps")
+        if _v is not None:
+            obj.lift_caps = _v
         return obj
 
 @dataclasses.dataclass
 class DeleteMemoryTreeResponse:
     deleted: int = 0
     actual_count: Optional[int] = None
+    batch_id: str = ""
+    conflicts: list[MemoryConflict] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
@@ -6865,6 +7120,10 @@ class DeleteMemoryTreeResponse:
             out["deleted"] = self.deleted
         if self.actual_count is not None:
             out["actualCount"] = str(self.actual_count)
+        if self.batch_id != "":
+            out["batchId"] = self.batch_id
+        if self.conflicts:
+            out["conflicts"] = [x.to_dict() for x in self.conflicts]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "DeleteMemoryTreeResponse":
@@ -6875,16 +7134,25 @@ class DeleteMemoryTreeResponse:
         _v = _d.get("actualCount")
         if _v is not None:
             obj.actual_count = _int_in(_v)
+        _v = _d.get("batchId")
+        if _v is not None:
+            obj.batch_id = _v
+        _v = _d.get("conflicts")
+        if _v is not None:
+            obj.conflicts = [MemoryConflict.from_dict(x) for x in _v]
         return obj
 
 @dataclasses.dataclass
 class DeleteMemoriesRequest:
     ids: list[str] = dataclasses.field(default_factory=list)
+    lift_caps: Optional[bool] = None
 
     def to_dict(self) -> dict:
         out = {}
         if self.ids:
             out["ids"] = [x for x in self.ids]
+        if self.lift_caps is not None:
+            out["liftCaps"] = self.lift_caps
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "DeleteMemoriesRequest":
@@ -6892,16 +7160,25 @@ class DeleteMemoriesRequest:
         _v = _d.get("ids")
         if _v is not None:
             obj.ids = [x for x in _v]
+        _v = _d.get("liftCaps")
+        if _v is not None:
+            obj.lift_caps = _v
         return obj
 
 @dataclasses.dataclass
 class DeleteMemoriesResponse:
     deleted: int = 0
+    batch_id: str = ""
+    conflicts: list[MemoryConflict] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
         if self.deleted != 0:
             out["deleted"] = self.deleted
+        if self.batch_id != "":
+            out["batchId"] = self.batch_id
+        if self.conflicts:
+            out["conflicts"] = [x.to_dict() for x in self.conflicts]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "DeleteMemoriesResponse":
@@ -6909,6 +7186,604 @@ class DeleteMemoriesResponse:
         _v = _d.get("deleted")
         if _v is not None:
             obj.deleted = _int_in(_v)
+        _v = _d.get("batchId")
+        if _v is not None:
+            obj.batch_id = _v
+        _v = _d.get("conflicts")
+        if _v is not None:
+            obj.conflicts = [MemoryConflict.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class PendingMemory:
+    id: str = ""
+    path: str = ""
+    name: str = ""
+    live_body: str = ""
+    pending_body: str = ""
+    pending_delete: bool = False
+    review_generation: int = 0
+    pending_sha256: str = ""
+    live_sha256: str = ""
+    pending_by_kind: str = "MEMORY_ACTOR_KIND_UNSPECIFIED"
+    pending_by_child: str = ""
+    pending_in_conversation: str = ""
+    pending_at: Optional[datetime.datetime] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        if self.path != "":
+            out["path"] = self.path
+        if self.name != "":
+            out["name"] = self.name
+        if self.live_body != "":
+            out["liveBody"] = self.live_body
+        if self.pending_body != "":
+            out["pendingBody"] = self.pending_body
+        if self.pending_delete != False:
+            out["pendingDelete"] = self.pending_delete
+        if self.review_generation != 0:
+            out["reviewGeneration"] = str(self.review_generation)
+        if self.pending_sha256 != "":
+            out["pendingSha256"] = self.pending_sha256
+        if self.live_sha256 != "":
+            out["liveSha256"] = self.live_sha256
+        if self.pending_by_kind != "MEMORY_ACTOR_KIND_UNSPECIFIED":
+            out["pendingByKind"] = self.pending_by_kind
+        if self.pending_by_child != "":
+            out["pendingByChild"] = self.pending_by_child
+        if self.pending_in_conversation != "":
+            out["pendingInConversation"] = self.pending_in_conversation
+        if self.pending_at is not None:
+            out["pendingAt"] = _ts_out(self.pending_at)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PendingMemory":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("path")
+        if _v is not None:
+            obj.path = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("liveBody")
+        if _v is not None:
+            obj.live_body = _v
+        _v = _d.get("pendingBody")
+        if _v is not None:
+            obj.pending_body = _v
+        _v = _d.get("pendingDelete")
+        if _v is not None:
+            obj.pending_delete = _v
+        _v = _d.get("reviewGeneration")
+        if _v is not None:
+            obj.review_generation = _int_in(_v)
+        _v = _d.get("pendingSha256")
+        if _v is not None:
+            obj.pending_sha256 = _v
+        _v = _d.get("liveSha256")
+        if _v is not None:
+            obj.live_sha256 = _v
+        _v = _d.get("pendingByKind")
+        if _v is not None:
+            obj.pending_by_kind = _v
+        _v = _d.get("pendingByChild")
+        if _v is not None:
+            obj.pending_by_child = _v
+        _v = _d.get("pendingInConversation")
+        if _v is not None:
+            obj.pending_in_conversation = _v
+        _v = _d.get("pendingAt")
+        if _v is not None:
+            obj.pending_at = _ts_in(_v, "pendingAt")
+        return obj
+
+@dataclasses.dataclass
+class ListPendingMemoriesRequest:
+    limit: int = 0
+    page_token: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.limit != 0:
+            out["limit"] = self.limit
+        if self.page_token != "":
+            out["pageToken"] = self.page_token
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListPendingMemoriesRequest":
+        obj = cls()
+        _v = _d.get("limit")
+        if _v is not None:
+            obj.limit = _int_in(_v)
+        _v = _d.get("pageToken")
+        if _v is not None:
+            obj.page_token = _v
+        return obj
+
+@dataclasses.dataclass
+class ListPendingMemoriesResponse:
+    pending: list[PendingMemory] = dataclasses.field(default_factory=list)
+    next_page_token: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.pending:
+            out["pending"] = [x.to_dict() for x in self.pending]
+        if self.next_page_token != "":
+            out["nextPageToken"] = self.next_page_token
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListPendingMemoriesResponse":
+        obj = cls()
+        _v = _d.get("pending")
+        if _v is not None:
+            obj.pending = [PendingMemory.from_dict(x) for x in _v]
+        _v = _d.get("nextPageToken")
+        if _v is not None:
+            obj.next_page_token = _v
+        return obj
+
+@dataclasses.dataclass
+class ApproveMemoryRequest:
+    id: str = ""
+    expect_review_generation: int = 0
+    expect_pending_sha256: str = ""
+    expect_live_sha256: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        if self.expect_review_generation != 0:
+            out["expectReviewGeneration"] = str(self.expect_review_generation)
+        if self.expect_pending_sha256 != "":
+            out["expectPendingSha256"] = self.expect_pending_sha256
+        if self.expect_live_sha256 != "":
+            out["expectLiveSha256"] = self.expect_live_sha256
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ApproveMemoryRequest":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("expectReviewGeneration")
+        if _v is not None:
+            obj.expect_review_generation = _int_in(_v)
+        _v = _d.get("expectPendingSha256")
+        if _v is not None:
+            obj.expect_pending_sha256 = _v
+        _v = _d.get("expectLiveSha256")
+        if _v is not None:
+            obj.expect_live_sha256 = _v
+        return obj
+
+@dataclasses.dataclass
+class RejectMemoryRequest:
+    id: str = ""
+    expect_review_generation: int = 0
+    expect_pending_sha256: str = ""
+    expect_live_sha256: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        if self.expect_review_generation != 0:
+            out["expectReviewGeneration"] = str(self.expect_review_generation)
+        if self.expect_pending_sha256 != "":
+            out["expectPendingSha256"] = self.expect_pending_sha256
+        if self.expect_live_sha256 != "":
+            out["expectLiveSha256"] = self.expect_live_sha256
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "RejectMemoryRequest":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("expectReviewGeneration")
+        if _v is not None:
+            obj.expect_review_generation = _int_in(_v)
+        _v = _d.get("expectPendingSha256")
+        if _v is not None:
+            obj.expect_pending_sha256 = _v
+        _v = _d.get("expectLiveSha256")
+        if _v is not None:
+            obj.expect_live_sha256 = _v
+        return obj
+
+@dataclasses.dataclass
+class ApproveMemoryResponse:
+    memory: Optional[MemoryRow] = None
+    batch_id: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.memory is not None:
+            out["memory"] = self.memory.to_dict()
+        if self.batch_id != "":
+            out["batchId"] = self.batch_id
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ApproveMemoryResponse":
+        obj = cls()
+        _v = _d.get("memory")
+        if _v is not None:
+            obj.memory = MemoryRow.from_dict(_v)
+        _v = _d.get("batchId")
+        if _v is not None:
+            obj.batch_id = _v
+        return obj
+
+@dataclasses.dataclass
+class RejectMemoryResponse:
+    memory: Optional[MemoryRow] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.memory is not None:
+            out["memory"] = self.memory.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "RejectMemoryResponse":
+        obj = cls()
+        _v = _d.get("memory")
+        if _v is not None:
+            obj.memory = MemoryRow.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class PutProjectIdentityRequest:
+    slug: str = ""
+    dirs: list[str] = dataclasses.field(default_factory=list)
+    remotes: list[str] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.slug != "":
+            out["slug"] = self.slug
+        if self.dirs:
+            out["dirs"] = [x for x in self.dirs]
+        if self.remotes:
+            out["remotes"] = [x for x in self.remotes]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PutProjectIdentityRequest":
+        obj = cls()
+        _v = _d.get("slug")
+        if _v is not None:
+            obj.slug = _v
+        _v = _d.get("dirs")
+        if _v is not None:
+            obj.dirs = [x for x in _v]
+        _v = _d.get("remotes")
+        if _v is not None:
+            obj.remotes = [x for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class PutProjectIdentityResponse:
+    memory: Optional[MemoryRow] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.memory is not None:
+            out["memory"] = self.memory.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PutProjectIdentityResponse":
+        obj = cls()
+        _v = _d.get("memory")
+        if _v is not None:
+            obj.memory = MemoryRow.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class MemoryTrashEntry:
+    id: str = ""
+    path: str = ""
+    name: str = ""
+    batch_id: str = ""
+    deleted_at: Optional[datetime.datetime] = None
+    deleted_by_kind: str = "MEMORY_ACTOR_KIND_UNSPECIFIED"
+    deleted_by_user: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        if self.path != "":
+            out["path"] = self.path
+        if self.name != "":
+            out["name"] = self.name
+        if self.batch_id != "":
+            out["batchId"] = self.batch_id
+        if self.deleted_at is not None:
+            out["deletedAt"] = _ts_out(self.deleted_at)
+        if self.deleted_by_kind != "MEMORY_ACTOR_KIND_UNSPECIFIED":
+            out["deletedByKind"] = self.deleted_by_kind
+        if self.deleted_by_user != "":
+            out["deletedByUser"] = self.deleted_by_user
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "MemoryTrashEntry":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("path")
+        if _v is not None:
+            obj.path = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("batchId")
+        if _v is not None:
+            obj.batch_id = _v
+        _v = _d.get("deletedAt")
+        if _v is not None:
+            obj.deleted_at = _ts_in(_v, "deletedAt")
+        _v = _d.get("deletedByKind")
+        if _v is not None:
+            obj.deleted_by_kind = _v
+        _v = _d.get("deletedByUser")
+        if _v is not None:
+            obj.deleted_by_user = _v
+        return obj
+
+@dataclasses.dataclass
+class ListMemoryTrashRequest:
+    limit: int = 0
+    page_token: str = ""
+    batch_id: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.limit != 0:
+            out["limit"] = self.limit
+        if self.page_token != "":
+            out["pageToken"] = self.page_token
+        if self.batch_id is not None:
+            out["batchId"] = self.batch_id
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListMemoryTrashRequest":
+        obj = cls()
+        _v = _d.get("limit")
+        if _v is not None:
+            obj.limit = _int_in(_v)
+        _v = _d.get("pageToken")
+        if _v is not None:
+            obj.page_token = _v
+        _v = _d.get("batchId")
+        if _v is not None:
+            obj.batch_id = _v
+        return obj
+
+@dataclasses.dataclass
+class ListMemoryTrashResponse:
+    entries: list[MemoryTrashEntry] = dataclasses.field(default_factory=list)
+    next_page_token: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.entries:
+            out["entries"] = [x.to_dict() for x in self.entries]
+        if self.next_page_token != "":
+            out["nextPageToken"] = self.next_page_token
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListMemoryTrashResponse":
+        obj = cls()
+        _v = _d.get("entries")
+        if _v is not None:
+            obj.entries = [MemoryTrashEntry.from_dict(x) for x in _v]
+        _v = _d.get("nextPageToken")
+        if _v is not None:
+            obj.next_page_token = _v
+        return obj
+
+@dataclasses.dataclass
+class RestoreMemoryRequest:
+    id: Optional[str] = None
+    batch_id: Optional[str] = None
+    selected_ids: list[str] = dataclasses.field(default_factory=list)
+    restore_as_path: Optional[str] = None
+    restore_as_name: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.selected_ids:
+            out["selectedIds"] = [x for x in self.selected_ids]
+        if self.restore_as_path is not None:
+            out["restoreAsPath"] = self.restore_as_path
+        if self.restore_as_name is not None:
+            out["restoreAsName"] = self.restore_as_name
+        _set_target = [x for x in (self.id, self.batch_id) if x is not None]
+        if len(_set_target) > 1:
+            raise ValueError("RestoreMemoryRequest: at most one arm of oneof 'target' may be set")
+        if self.id is not None:
+            out["id"] = self.id
+        if self.batch_id is not None:
+            out["batchId"] = self.batch_id
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "RestoreMemoryRequest":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("batchId")
+        if _v is not None:
+            obj.batch_id = _v
+        _v = _d.get("selectedIds")
+        if _v is not None:
+            obj.selected_ids = [x for x in _v]
+        _v = _d.get("restoreAsPath")
+        if _v is not None:
+            obj.restore_as_path = _v
+        _v = _d.get("restoreAsName")
+        if _v is not None:
+            obj.restore_as_name = _v
+        return obj
+
+@dataclasses.dataclass
+class RestoreMemoryResponse:
+    restored: int = 0
+    batch_id: str = ""
+    conflicts: list[MemoryConflict] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.restored != 0:
+            out["restored"] = str(self.restored)
+        if self.batch_id != "":
+            out["batchId"] = self.batch_id
+        if self.conflicts:
+            out["conflicts"] = [x.to_dict() for x in self.conflicts]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "RestoreMemoryResponse":
+        obj = cls()
+        _v = _d.get("restored")
+        if _v is not None:
+            obj.restored = _int_in(_v)
+        _v = _d.get("batchId")
+        if _v is not None:
+            obj.batch_id = _v
+        _v = _d.get("conflicts")
+        if _v is not None:
+            obj.conflicts = [MemoryConflict.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class MoveMemoryTreeRequest:
+    source: str = ""
+    destination: str = ""
+    inverse_batch_id: str = ""
+    expect_count: Optional[int] = None
+    lift_caps: Optional[bool] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.source != "":
+            out["source"] = self.source
+        if self.destination != "":
+            out["destination"] = self.destination
+        if self.inverse_batch_id != "":
+            out["inverseBatchId"] = self.inverse_batch_id
+        if self.expect_count is not None:
+            out["expectCount"] = str(self.expect_count)
+        if self.lift_caps is not None:
+            out["liftCaps"] = self.lift_caps
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "MoveMemoryTreeRequest":
+        obj = cls()
+        _v = _d.get("source")
+        if _v is not None:
+            obj.source = _v
+        _v = _d.get("destination")
+        if _v is not None:
+            obj.destination = _v
+        _v = _d.get("inverseBatchId")
+        if _v is not None:
+            obj.inverse_batch_id = _v
+        _v = _d.get("expectCount")
+        if _v is not None:
+            obj.expect_count = _int_in(_v)
+        _v = _d.get("liftCaps")
+        if _v is not None:
+            obj.lift_caps = _v
+        return obj
+
+@dataclasses.dataclass
+class MoveMemoryTreeResponse:
+    moved_memories: int = 0
+    moved_tasks: int = 0
+    batch_id: str = ""
+    conflicts: list[MemoryConflict] = dataclasses.field(default_factory=list)
+    actual_count: Optional[int] = None
+    warnings: list[str] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.moved_memories != 0:
+            out["movedMemories"] = str(self.moved_memories)
+        if self.moved_tasks != 0:
+            out["movedTasks"] = str(self.moved_tasks)
+        if self.batch_id != "":
+            out["batchId"] = self.batch_id
+        if self.conflicts:
+            out["conflicts"] = [x.to_dict() for x in self.conflicts]
+        if self.actual_count is not None:
+            out["actualCount"] = str(self.actual_count)
+        if self.warnings:
+            out["warnings"] = [x for x in self.warnings]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "MoveMemoryTreeResponse":
+        obj = cls()
+        _v = _d.get("movedMemories")
+        if _v is not None:
+            obj.moved_memories = _int_in(_v)
+        _v = _d.get("movedTasks")
+        if _v is not None:
+            obj.moved_tasks = _int_in(_v)
+        _v = _d.get("batchId")
+        if _v is not None:
+            obj.batch_id = _v
+        _v = _d.get("conflicts")
+        if _v is not None:
+            obj.conflicts = [MemoryConflict.from_dict(x) for x in _v]
+        _v = _d.get("actualCount")
+        if _v is not None:
+            obj.actual_count = _int_in(_v)
+        _v = _d.get("warnings")
+        if _v is not None:
+            obj.warnings = [x for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class MemoryConflict:
+    kind: str = "MEMORY_CONFLICT_KIND_UNSPECIFIED"
+    id: str = ""
+    path: str = ""
+    name: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.kind != "MEMORY_CONFLICT_KIND_UNSPECIFIED":
+            out["kind"] = self.kind
+        if self.id != "":
+            out["id"] = self.id
+        if self.path != "":
+            out["path"] = self.path
+        if self.name != "":
+            out["name"] = self.name
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "MemoryConflict":
+        obj = cls()
+        _v = _d.get("kind")
+        if _v is not None:
+            obj.kind = _v
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("path")
+        if _v is not None:
+            obj.path = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
         return obj
 
 @dataclasses.dataclass

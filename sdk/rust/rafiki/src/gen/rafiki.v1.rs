@@ -3267,6 +3267,9 @@ pub struct MemoryProjectFacts {
     pub remotes: ::prost::alloc::vec::Vec<MemoryProjectRemote>,
     #[prost(message, repeated, tag = "7")]
     pub markers: ::prost::alloc::vec::Vec<MemoryProjectMarker>,
+    /// Executor machine name, not its ID; empty matches wildcard mappings only.
+    #[prost(string, tag = "8")]
+    pub machine_name: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RenderMemoryRequest {
@@ -3275,9 +3278,28 @@ pub struct RenderMemoryRequest {
     /// An error the client hit gathering facts; non-empty means user-only with a problem.
     #[prost(string, tag = "2")]
     pub facts_error: ::prost::alloc::string::String,
-    /// "all" (default) or "index".
+    /// "all" (default), "index", or "auto-load".
     #[prost(string, tag = "3")]
     pub section: ::prost::alloc::string::String,
+    /// Named human only; previews hypothetical approval without writing.
+    #[prost(bool, tag = "4")]
+    pub include_pending: bool,
+    /// Absent preserves the interactive render profile.
+    #[prost(message, optional, tag = "5")]
+    pub preview_profile: ::core::option::Option<MemoryPreviewProfile>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MemoryPreviewProfile {
+    #[prost(enumeration = "MemoryPreviewKind", tag = "1")]
+    pub kind: i32,
+    /// Absent uses the profile's default tools; present-empty means no tools.
+    #[prost(message, optional, tag = "2")]
+    pub tool_subset: ::core::option::Option<MemoryPreviewToolSubset>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MemoryPreviewToolSubset {
+    #[prost(string, repeated, tag = "1")]
+    pub names: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct MemoryRenderStats {
@@ -3297,6 +3319,15 @@ pub struct MemoryRenderStats {
     pub index_omitted: i64,
     #[prost(int64, tag = "8")]
     pub estimated_tokens: i64,
+    #[prost(int64, tag = "9")]
+    pub auto_load_bytes: i64,
+    #[prost(int64, tag = "10")]
+    pub auto_load_budget_bytes: i64,
+    #[prost(int64, tag = "11")]
+    pub auto_load_omitted: i64,
+    /// Aggregate omitted entries.
+    #[prost(int64, tag = "12")]
+    pub omitted_count: i64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RenderMemoryResponse {
@@ -3310,6 +3341,40 @@ pub struct RenderMemoryResponse {
     pub problems: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "5")]
     pub stats: ::core::option::Option<MemoryRenderStats>,
+    #[prost(message, repeated, tag = "6")]
+    pub candidates: ::prost::alloc::vec::Vec<MemoryProjectCandidate>,
+    #[prost(message, repeated, tag = "7")]
+    pub entries: ::prost::alloc::vec::Vec<MemoryRenderEntry>,
+    /// Only when explicitly requested by a named human.
+    #[prost(message, repeated, tag = "8")]
+    pub pending: ::prost::alloc::vec::Vec<PendingMemory>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MemoryProjectCandidate {
+    /// Same rule vocabulary as RenderMemoryResponse.rule.
+    #[prost(string, tag = "1")]
+    pub rule: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub slug: ::prost::alloc::string::String,
+    /// Safe matching evidence; never raw remote credentials.
+    #[prost(string, tag = "3")]
+    pub detail: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MemoryRenderEntry {
+    #[prost(string, tag = "1")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub id: ::prost::alloc::string::String,
+    /// auto-load, index, or directory.
+    #[prost(string, tag = "4")]
+    pub section: ::prost::alloc::string::String,
+    #[prost(int64, tag = "5")]
+    pub bytes: i64,
+    #[prost(bool, tag = "6")]
+    pub omitted: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryTreeRequest {
@@ -3397,6 +3462,8 @@ pub struct PutMemoryRequest {
 pub struct PutMemoryResponse {
     #[prost(message, optional, tag = "1")]
     pub memory: ::core::option::Option<MemoryRow>,
+    #[prost(enumeration = "MemoryReviewDisposition", optional, tag = "2")]
+    pub review_disposition: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteMemoryRequest {
@@ -3405,8 +3472,14 @@ pub struct DeleteMemoryRequest {
     #[prost(string, tag = "2")]
     pub name: ::prost::alloc::string::String,
 }
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct DeleteMemoryResponse {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DeleteMemoryResponse {
+    #[prost(enumeration = "MemoryReviewDisposition", optional, tag = "1")]
+    pub review_disposition: ::core::option::Option<i32>,
+    /// Empty if no tombstone was written.
+    #[prost(string, tag = "2")]
+    pub batch_id: ::prost::alloc::string::String,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EditMemoryRequest {
     #[prost(string, tag = "1")]
@@ -3422,6 +3495,8 @@ pub struct EditMemoryRequest {
 pub struct EditMemoryResponse {
     #[prost(message, optional, tag = "1")]
     pub memory: ::core::option::Option<MemoryRow>,
+    #[prost(enumeration = "MemoryReviewDisposition", optional, tag = "2")]
+    pub review_disposition: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AppendMemoryRequest {
@@ -3436,6 +3511,8 @@ pub struct AppendMemoryRequest {
 pub struct AppendMemoryResponse {
     #[prost(message, optional, tag = "1")]
     pub memory: ::core::option::Option<MemoryRow>,
+    #[prost(enumeration = "MemoryReviewDisposition", optional, tag = "2")]
+    pub review_disposition: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct VerifyMemoryRequest {
@@ -3497,6 +3574,11 @@ pub struct MoveMemoryRequest {
 pub struct MoveMemoryResponse {
     #[prost(message, optional, tag = "1")]
     pub memory: ::core::option::Option<MemoryRow>,
+    #[prost(enumeration = "MemoryReviewDisposition", optional, tag = "2")]
+    pub review_disposition: ::core::option::Option<i32>,
+    /// Tombstone left by the move, when applicable.
+    #[prost(string, tag = "3")]
+    pub batch_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CopyMemoryRequest {
@@ -3513,6 +3595,8 @@ pub struct CopyMemoryRequest {
 pub struct CopyMemoryResponse {
     #[prost(message, optional, tag = "1")]
     pub memory: ::core::option::Option<MemoryRow>,
+    #[prost(enumeration = "MemoryReviewDisposition", optional, tag = "2")]
+    pub review_disposition: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteMemoryTreeRequest {
@@ -3521,24 +3605,252 @@ pub struct DeleteMemoryTreeRequest {
     /// Required, including when confirming zero.
     #[prost(int32, optional, tag = "2")]
     pub expect_count: ::core::option::Option<i32>,
+    /// True requires a named human.
+    #[prost(bool, optional, tag = "3")]
+    pub lift_caps: ::core::option::Option<bool>,
 }
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteMemoryTreeResponse {
     #[prost(int32, tag = "1")]
     pub deleted: i32,
     /// Present only on mismatch, including zero. Nothing was deleted.
     #[prost(int64, optional, tag = "2")]
     pub actual_count: ::core::option::Option<i64>,
+    #[prost(string, tag = "3")]
+    pub batch_id: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "4")]
+    pub conflicts: ::prost::alloc::vec::Vec<MemoryConflict>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteMemoriesRequest {
     #[prost(string, repeated, tag = "1")]
     pub ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// True requires a named human.
+    #[prost(bool, optional, tag = "2")]
+    pub lift_caps: ::core::option::Option<bool>,
 }
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteMemoriesResponse {
     #[prost(int32, tag = "1")]
     pub deleted: i32,
+    #[prost(string, tag = "2")]
+    pub batch_id: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "3")]
+    pub conflicts: ::prost::alloc::vec::Vec<MemoryConflict>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PendingMemory {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub live_body: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub pending_body: ::prost::alloc::string::String,
+    #[prost(bool, tag = "6")]
+    pub pending_delete: bool,
+    #[prost(int64, tag = "7")]
+    pub review_generation: i64,
+    #[prost(string, tag = "8")]
+    pub pending_sha256: ::prost::alloc::string::String,
+    #[prost(string, tag = "9")]
+    pub live_sha256: ::prost::alloc::string::String,
+    #[prost(enumeration = "MemoryActorKind", tag = "10")]
+    pub pending_by_kind: i32,
+    #[prost(string, tag = "11")]
+    pub pending_by_child: ::prost::alloc::string::String,
+    #[prost(string, tag = "12")]
+    pub pending_in_conversation: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "13")]
+    pub pending_at: ::core::option::Option<::prost_types::Timestamp>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListPendingMemoriesRequest {
+    /// 1–50; zero uses 50.
+    #[prost(int32, tag = "1")]
+    pub limit: i32,
+    /// Opaque continuation for the same owner and query.
+    #[prost(string, tag = "2")]
+    pub page_token: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListPendingMemoriesResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub pending: ::prost::alloc::vec::Vec<PendingMemory>,
+    #[prost(string, tag = "2")]
+    pub next_page_token: ::prost::alloc::string::String,
+}
+/// Both review requests require all four fields. Digests are lowercase 64-hex
+/// SHA-256 of exact stored bytes (including the empty string).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApproveMemoryRequest {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(int64, tag = "2")]
+    pub expect_review_generation: i64,
+    #[prost(string, tag = "3")]
+    pub expect_pending_sha256: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub expect_live_sha256: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RejectMemoryRequest {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(int64, tag = "2")]
+    pub expect_review_generation: i64,
+    #[prost(string, tag = "3")]
+    pub expect_pending_sha256: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub expect_live_sha256: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApproveMemoryResponse {
+    /// Live row, absent if tombstoned.
+    #[prost(message, optional, tag = "1")]
+    pub memory: ::core::option::Option<MemoryRow>,
+    /// Present when a deletion was approved.
+    #[prost(string, tag = "2")]
+    pub batch_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RejectMemoryResponse {
+    /// Live row, absent if an unpublished placeholder was removed.
+    #[prost(message, optional, tag = "1")]
+    pub memory: ::core::option::Option<MemoryRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutProjectIdentityRequest {
+    #[prost(string, tag = "1")]
+    pub slug: ::prost::alloc::string::String,
+    /// Full replacement of machine:/absolute/path or *:/absolute/path mappings.
+    #[prost(string, repeated, tag = "2")]
+    pub dirs: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Full replacement of canonical slash-joined remote keys.
+    #[prost(string, repeated, tag = "3")]
+    pub remotes: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutProjectIdentityResponse {
+    #[prost(message, optional, tag = "1")]
+    pub memory: ::core::option::Option<MemoryRow>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MemoryTrashEntry {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub batch_id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "5")]
+    pub deleted_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(enumeration = "MemoryActorKind", tag = "6")]
+    pub deleted_by_kind: i32,
+    #[prost(string, tag = "7")]
+    pub deleted_by_user: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListMemoryTrashRequest {
+    /// 1–50; zero uses 50.
+    #[prost(int32, tag = "1")]
+    pub limit: i32,
+    #[prost(string, tag = "2")]
+    pub page_token: ::prost::alloc::string::String,
+    /// Filter to this owner-scoped delete batch.
+    #[prost(string, optional, tag = "3")]
+    pub batch_id: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListMemoryTrashResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: ::prost::alloc::vec::Vec<MemoryTrashEntry>,
+    #[prost(string, tag = "2")]
+    pub next_page_token: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RestoreMemoryRequest {
+    /// Batch only; empty selects the entire batch.
+    #[prost(string, repeated, tag = "3")]
+    pub selected_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Both path and name required; single selected item only.
+    #[prost(string, optional, tag = "4")]
+    pub restore_as_path: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "5")]
+    pub restore_as_name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(oneof = "restore_memory_request::Target", tags = "1, 2")]
+    pub target: ::core::option::Option<restore_memory_request::Target>,
+}
+/// Nested message and enum types in `RestoreMemoryRequest`.
+pub mod restore_memory_request {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Target {
+        #[prost(string, tag = "1")]
+        Id(::prost::alloc::string::String),
+        #[prost(string, tag = "2")]
+        BatchId(::prost::alloc::string::String),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RestoreMemoryResponse {
+    #[prost(int64, tag = "1")]
+    pub restored: i64,
+    #[prost(string, tag = "2")]
+    pub batch_id: ::prost::alloc::string::String,
+    /// Atomic refusal; nothing changed.
+    #[prost(message, repeated, tag = "3")]
+    pub conflicts: ::prost::alloc::vec::Vec<MemoryConflict>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MoveMemoryTreeRequest {
+    /// Forward only; source and destination are subtree paths.
+    #[prost(string, tag = "1")]
+    pub source: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub destination: ::prost::alloc::string::String,
+    /// Inverse only; human required.
+    #[prost(string, tag = "3")]
+    pub inverse_batch_id: ::prost::alloc::string::String,
+    /// Total memory plus task count; explicit zero is meaningful.
+    #[prost(int64, optional, tag = "4")]
+    pub expect_count: ::core::option::Option<i64>,
+    /// True requires a named human.
+    #[prost(bool, optional, tag = "5")]
+    pub lift_caps: ::core::option::Option<bool>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MoveMemoryTreeResponse {
+    #[prost(int64, tag = "1")]
+    pub moved_memories: i64,
+    #[prost(int64, tag = "2")]
+    pub moved_tasks: i64,
+    #[prost(string, tag = "3")]
+    pub batch_id: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "4")]
+    pub conflicts: ::prost::alloc::vec::Vec<MemoryConflict>,
+    /// Count mismatch, including zero; nothing moved.
+    #[prost(int64, optional, tag = "5")]
+    pub actual_count: ::core::option::Option<i64>,
+    /// Post-commit advisories, e.g. live agents using the old slug.
+    #[prost(string, repeated, tag = "6")]
+    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MemoryConflict {
+    #[prost(enumeration = "MemoryConflictKind", tag = "1")]
+    pub kind: i32,
+    /// The affected owner-scoped row, if any.
+    #[prost(string, tag = "2")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub name: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryPath {
@@ -4994,6 +5306,136 @@ impl ReviewAcceptStatus {
             "REVIEW_ACCEPT_STATUS_ENQUEUED" => Some(Self::Enqueued),
             "REVIEW_ACCEPT_STATUS_ALREADY_RUNNING" => Some(Self::AlreadyRunning),
             "REVIEW_ACCEPT_STATUS_QUEUE_FULL" => Some(Self::QueueFull),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MemoryPreviewKind {
+    /// Interactive default.
+    Unspecified = 0,
+    Interactive = 1,
+    Child = 2,
+}
+impl MemoryPreviewKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "MEMORY_PREVIEW_KIND_UNSPECIFIED",
+            Self::Interactive => "MEMORY_PREVIEW_KIND_INTERACTIVE",
+            Self::Child => "MEMORY_PREVIEW_KIND_CHILD",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "MEMORY_PREVIEW_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "MEMORY_PREVIEW_KIND_INTERACTIVE" => Some(Self::Interactive),
+            "MEMORY_PREVIEW_KIND_CHILD" => Some(Self::Child),
+            _ => None,
+        }
+    }
+}
+/// A receipt contains only the live view; this disposition never carries pending text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MemoryReviewDisposition {
+    Unspecified = 0,
+    Pending = 1,
+}
+impl MemoryReviewDisposition {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "MEMORY_REVIEW_DISPOSITION_UNSPECIFIED",
+            Self::Pending => "MEMORY_REVIEW_DISPOSITION_PENDING",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "MEMORY_REVIEW_DISPOSITION_UNSPECIFIED" => Some(Self::Unspecified),
+            "MEMORY_REVIEW_DISPOSITION_PENDING" => Some(Self::Pending),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MemoryActorKind {
+    Unspecified = 0,
+    Human = 1,
+    TopLevelAgent = 2,
+    ChildAgent = 3,
+    System = 4,
+}
+impl MemoryActorKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "MEMORY_ACTOR_KIND_UNSPECIFIED",
+            Self::Human => "MEMORY_ACTOR_KIND_HUMAN",
+            Self::TopLevelAgent => "MEMORY_ACTOR_KIND_TOP_LEVEL_AGENT",
+            Self::ChildAgent => "MEMORY_ACTOR_KIND_CHILD_AGENT",
+            Self::System => "MEMORY_ACTOR_KIND_SYSTEM",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "MEMORY_ACTOR_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "MEMORY_ACTOR_KIND_HUMAN" => Some(Self::Human),
+            "MEMORY_ACTOR_KIND_TOP_LEVEL_AGENT" => Some(Self::TopLevelAgent),
+            "MEMORY_ACTOR_KIND_CHILD_AGENT" => Some(Self::ChildAgent),
+            "MEMORY_ACTOR_KIND_SYSTEM" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MemoryConflictKind {
+    Unspecified = 0,
+    Occupied = 1,
+    Pending = 2,
+    Diverged = 3,
+    Ineligible = 4,
+    Cap = 5,
+}
+impl MemoryConflictKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "MEMORY_CONFLICT_KIND_UNSPECIFIED",
+            Self::Occupied => "MEMORY_CONFLICT_KIND_OCCUPIED",
+            Self::Pending => "MEMORY_CONFLICT_KIND_PENDING",
+            Self::Diverged => "MEMORY_CONFLICT_KIND_DIVERGED",
+            Self::Ineligible => "MEMORY_CONFLICT_KIND_INELIGIBLE",
+            Self::Cap => "MEMORY_CONFLICT_KIND_CAP",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "MEMORY_CONFLICT_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "MEMORY_CONFLICT_KIND_OCCUPIED" => Some(Self::Occupied),
+            "MEMORY_CONFLICT_KIND_PENDING" => Some(Self::Pending),
+            "MEMORY_CONFLICT_KIND_DIVERGED" => Some(Self::Diverged),
+            "MEMORY_CONFLICT_KIND_INELIGIBLE" => Some(Self::Ineligible),
+            "MEMORY_CONFLICT_KIND_CAP" => Some(Self::Cap),
             _ => None,
         }
     }

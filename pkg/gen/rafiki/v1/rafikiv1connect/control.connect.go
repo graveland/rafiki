@@ -136,6 +136,22 @@ const (
 	ControlMemoryTreeProcedure = "/rafiki.v1.Control/MemoryTree"
 	// ControlRenderMemoryProcedure is the fully-qualified name of the Control's RenderMemory RPC.
 	ControlRenderMemoryProcedure = "/rafiki.v1.Control/RenderMemory"
+	// ControlListPendingMemoriesProcedure is the fully-qualified name of the Control's
+	// ListPendingMemories RPC.
+	ControlListPendingMemoriesProcedure = "/rafiki.v1.Control/ListPendingMemories"
+	// ControlApproveMemoryProcedure is the fully-qualified name of the Control's ApproveMemory RPC.
+	ControlApproveMemoryProcedure = "/rafiki.v1.Control/ApproveMemory"
+	// ControlRejectMemoryProcedure is the fully-qualified name of the Control's RejectMemory RPC.
+	ControlRejectMemoryProcedure = "/rafiki.v1.Control/RejectMemory"
+	// ControlPutProjectIdentityProcedure is the fully-qualified name of the Control's
+	// PutProjectIdentity RPC.
+	ControlPutProjectIdentityProcedure = "/rafiki.v1.Control/PutProjectIdentity"
+	// ControlListMemoryTrashProcedure is the fully-qualified name of the Control's ListMemoryTrash RPC.
+	ControlListMemoryTrashProcedure = "/rafiki.v1.Control/ListMemoryTrash"
+	// ControlRestoreMemoryProcedure is the fully-qualified name of the Control's RestoreMemory RPC.
+	ControlRestoreMemoryProcedure = "/rafiki.v1.Control/RestoreMemory"
+	// ControlMoveMemoryTreeProcedure is the fully-qualified name of the Control's MoveMemoryTree RPC.
+	ControlMoveMemoryTreeProcedure = "/rafiki.v1.Control/MoveMemoryTree"
 	// ControlWatchTreeProcedure is the fully-qualified name of the Control's WatchTree RPC.
 	ControlWatchTreeProcedure = "/rafiki.v1.Control/WatchTree"
 	// ControlPutMemoryProcedure is the fully-qualified name of the Control's PutMemory RPC.
@@ -370,6 +386,13 @@ type ControlClient interface {
 	// RenderMemory renders the memory block a top-level session would receive for the
 	// given project facts, as the SessionStart hook and `rafiki memory render` show it.
 	RenderMemory(context.Context, *connect.Request[v1.RenderMemoryRequest]) (*connect.Response[v1.RenderMemoryResponse], error)
+	ListPendingMemories(context.Context, *connect.Request[v1.ListPendingMemoriesRequest]) (*connect.Response[v1.ListPendingMemoriesResponse], error)
+	ApproveMemory(context.Context, *connect.Request[v1.ApproveMemoryRequest]) (*connect.Response[v1.ApproveMemoryResponse], error)
+	RejectMemory(context.Context, *connect.Request[v1.RejectMemoryRequest]) (*connect.Response[v1.RejectMemoryResponse], error)
+	PutProjectIdentity(context.Context, *connect.Request[v1.PutProjectIdentityRequest]) (*connect.Response[v1.PutProjectIdentityResponse], error)
+	ListMemoryTrash(context.Context, *connect.Request[v1.ListMemoryTrashRequest]) (*connect.Response[v1.ListMemoryTrashResponse], error)
+	RestoreMemory(context.Context, *connect.Request[v1.RestoreMemoryRequest]) (*connect.Response[v1.RestoreMemoryResponse], error)
+	MoveMemoryTree(context.Context, *connect.Request[v1.MoveMemoryTreeRequest]) (*connect.Response[v1.MoveMemoryTreeResponse], error)
 	// WatchTree streams live changes in the caller's owner tree.
 	WatchTree(context.Context, *connect.Request[v1.WatchTreeRequest]) (*connect.ServerStreamForClient[v1.TreeChange], error)
 	PutMemory(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
@@ -784,6 +807,48 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			httpClient,
 			baseURL+ControlRenderMemoryProcedure,
 			connect.WithSchema(controlMethods.ByName("RenderMemory")),
+			connect.WithClientOptions(opts...),
+		),
+		listPendingMemories: connect.NewClient[v1.ListPendingMemoriesRequest, v1.ListPendingMemoriesResponse](
+			httpClient,
+			baseURL+ControlListPendingMemoriesProcedure,
+			connect.WithSchema(controlMethods.ByName("ListPendingMemories")),
+			connect.WithClientOptions(opts...),
+		),
+		approveMemory: connect.NewClient[v1.ApproveMemoryRequest, v1.ApproveMemoryResponse](
+			httpClient,
+			baseURL+ControlApproveMemoryProcedure,
+			connect.WithSchema(controlMethods.ByName("ApproveMemory")),
+			connect.WithClientOptions(opts...),
+		),
+		rejectMemory: connect.NewClient[v1.RejectMemoryRequest, v1.RejectMemoryResponse](
+			httpClient,
+			baseURL+ControlRejectMemoryProcedure,
+			connect.WithSchema(controlMethods.ByName("RejectMemory")),
+			connect.WithClientOptions(opts...),
+		),
+		putProjectIdentity: connect.NewClient[v1.PutProjectIdentityRequest, v1.PutProjectIdentityResponse](
+			httpClient,
+			baseURL+ControlPutProjectIdentityProcedure,
+			connect.WithSchema(controlMethods.ByName("PutProjectIdentity")),
+			connect.WithClientOptions(opts...),
+		),
+		listMemoryTrash: connect.NewClient[v1.ListMemoryTrashRequest, v1.ListMemoryTrashResponse](
+			httpClient,
+			baseURL+ControlListMemoryTrashProcedure,
+			connect.WithSchema(controlMethods.ByName("ListMemoryTrash")),
+			connect.WithClientOptions(opts...),
+		),
+		restoreMemory: connect.NewClient[v1.RestoreMemoryRequest, v1.RestoreMemoryResponse](
+			httpClient,
+			baseURL+ControlRestoreMemoryProcedure,
+			connect.WithSchema(controlMethods.ByName("RestoreMemory")),
+			connect.WithClientOptions(opts...),
+		),
+		moveMemoryTree: connect.NewClient[v1.MoveMemoryTreeRequest, v1.MoveMemoryTreeResponse](
+			httpClient,
+			baseURL+ControlMoveMemoryTreeProcedure,
+			connect.WithSchema(controlMethods.ByName("MoveMemoryTree")),
 			connect.WithClientOptions(opts...),
 		),
 		watchTree: connect.NewClient[v1.WatchTreeRequest, v1.TreeChange](
@@ -1306,6 +1371,13 @@ type controlClient struct {
 	getMemory                *connect.Client[v1.GetMemoryRequest, v1.GetMemoryResponse]
 	memoryTree               *connect.Client[v1.MemoryTreeRequest, v1.MemoryTreeResponse]
 	renderMemory             *connect.Client[v1.RenderMemoryRequest, v1.RenderMemoryResponse]
+	listPendingMemories      *connect.Client[v1.ListPendingMemoriesRequest, v1.ListPendingMemoriesResponse]
+	approveMemory            *connect.Client[v1.ApproveMemoryRequest, v1.ApproveMemoryResponse]
+	rejectMemory             *connect.Client[v1.RejectMemoryRequest, v1.RejectMemoryResponse]
+	putProjectIdentity       *connect.Client[v1.PutProjectIdentityRequest, v1.PutProjectIdentityResponse]
+	listMemoryTrash          *connect.Client[v1.ListMemoryTrashRequest, v1.ListMemoryTrashResponse]
+	restoreMemory            *connect.Client[v1.RestoreMemoryRequest, v1.RestoreMemoryResponse]
+	moveMemoryTree           *connect.Client[v1.MoveMemoryTreeRequest, v1.MoveMemoryTreeResponse]
 	watchTree                *connect.Client[v1.WatchTreeRequest, v1.TreeChange]
 	putMemory                *connect.Client[v1.PutMemoryRequest, v1.PutMemoryResponse]
 	deleteMemory             *connect.Client[v1.DeleteMemoryRequest, v1.DeleteMemoryResponse]
@@ -1619,6 +1691,41 @@ func (c *controlClient) MemoryTree(ctx context.Context, req *connect.Request[v1.
 // RenderMemory calls rafiki.v1.Control.RenderMemory.
 func (c *controlClient) RenderMemory(ctx context.Context, req *connect.Request[v1.RenderMemoryRequest]) (*connect.Response[v1.RenderMemoryResponse], error) {
 	return c.renderMemory.CallUnary(ctx, req)
+}
+
+// ListPendingMemories calls rafiki.v1.Control.ListPendingMemories.
+func (c *controlClient) ListPendingMemories(ctx context.Context, req *connect.Request[v1.ListPendingMemoriesRequest]) (*connect.Response[v1.ListPendingMemoriesResponse], error) {
+	return c.listPendingMemories.CallUnary(ctx, req)
+}
+
+// ApproveMemory calls rafiki.v1.Control.ApproveMemory.
+func (c *controlClient) ApproveMemory(ctx context.Context, req *connect.Request[v1.ApproveMemoryRequest]) (*connect.Response[v1.ApproveMemoryResponse], error) {
+	return c.approveMemory.CallUnary(ctx, req)
+}
+
+// RejectMemory calls rafiki.v1.Control.RejectMemory.
+func (c *controlClient) RejectMemory(ctx context.Context, req *connect.Request[v1.RejectMemoryRequest]) (*connect.Response[v1.RejectMemoryResponse], error) {
+	return c.rejectMemory.CallUnary(ctx, req)
+}
+
+// PutProjectIdentity calls rafiki.v1.Control.PutProjectIdentity.
+func (c *controlClient) PutProjectIdentity(ctx context.Context, req *connect.Request[v1.PutProjectIdentityRequest]) (*connect.Response[v1.PutProjectIdentityResponse], error) {
+	return c.putProjectIdentity.CallUnary(ctx, req)
+}
+
+// ListMemoryTrash calls rafiki.v1.Control.ListMemoryTrash.
+func (c *controlClient) ListMemoryTrash(ctx context.Context, req *connect.Request[v1.ListMemoryTrashRequest]) (*connect.Response[v1.ListMemoryTrashResponse], error) {
+	return c.listMemoryTrash.CallUnary(ctx, req)
+}
+
+// RestoreMemory calls rafiki.v1.Control.RestoreMemory.
+func (c *controlClient) RestoreMemory(ctx context.Context, req *connect.Request[v1.RestoreMemoryRequest]) (*connect.Response[v1.RestoreMemoryResponse], error) {
+	return c.restoreMemory.CallUnary(ctx, req)
+}
+
+// MoveMemoryTree calls rafiki.v1.Control.MoveMemoryTree.
+func (c *controlClient) MoveMemoryTree(ctx context.Context, req *connect.Request[v1.MoveMemoryTreeRequest]) (*connect.Response[v1.MoveMemoryTreeResponse], error) {
+	return c.moveMemoryTree.CallUnary(ctx, req)
 }
 
 // WatchTree calls rafiki.v1.Control.WatchTree.
@@ -2065,6 +2172,13 @@ type ControlHandler interface {
 	// RenderMemory renders the memory block a top-level session would receive for the
 	// given project facts, as the SessionStart hook and `rafiki memory render` show it.
 	RenderMemory(context.Context, *connect.Request[v1.RenderMemoryRequest]) (*connect.Response[v1.RenderMemoryResponse], error)
+	ListPendingMemories(context.Context, *connect.Request[v1.ListPendingMemoriesRequest]) (*connect.Response[v1.ListPendingMemoriesResponse], error)
+	ApproveMemory(context.Context, *connect.Request[v1.ApproveMemoryRequest]) (*connect.Response[v1.ApproveMemoryResponse], error)
+	RejectMemory(context.Context, *connect.Request[v1.RejectMemoryRequest]) (*connect.Response[v1.RejectMemoryResponse], error)
+	PutProjectIdentity(context.Context, *connect.Request[v1.PutProjectIdentityRequest]) (*connect.Response[v1.PutProjectIdentityResponse], error)
+	ListMemoryTrash(context.Context, *connect.Request[v1.ListMemoryTrashRequest]) (*connect.Response[v1.ListMemoryTrashResponse], error)
+	RestoreMemory(context.Context, *connect.Request[v1.RestoreMemoryRequest]) (*connect.Response[v1.RestoreMemoryResponse], error)
+	MoveMemoryTree(context.Context, *connect.Request[v1.MoveMemoryTreeRequest]) (*connect.Response[v1.MoveMemoryTreeResponse], error)
 	// WatchTree streams live changes in the caller's owner tree.
 	WatchTree(context.Context, *connect.Request[v1.WatchTreeRequest], *connect.ServerStream[v1.TreeChange]) error
 	PutMemory(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
@@ -2475,6 +2589,48 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		ControlRenderMemoryProcedure,
 		svc.RenderMemory,
 		connect.WithSchema(controlMethods.ByName("RenderMemory")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlListPendingMemoriesHandler := connect.NewUnaryHandler(
+		ControlListPendingMemoriesProcedure,
+		svc.ListPendingMemories,
+		connect.WithSchema(controlMethods.ByName("ListPendingMemories")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlApproveMemoryHandler := connect.NewUnaryHandler(
+		ControlApproveMemoryProcedure,
+		svc.ApproveMemory,
+		connect.WithSchema(controlMethods.ByName("ApproveMemory")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlRejectMemoryHandler := connect.NewUnaryHandler(
+		ControlRejectMemoryProcedure,
+		svc.RejectMemory,
+		connect.WithSchema(controlMethods.ByName("RejectMemory")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlPutProjectIdentityHandler := connect.NewUnaryHandler(
+		ControlPutProjectIdentityProcedure,
+		svc.PutProjectIdentity,
+		connect.WithSchema(controlMethods.ByName("PutProjectIdentity")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlListMemoryTrashHandler := connect.NewUnaryHandler(
+		ControlListMemoryTrashProcedure,
+		svc.ListMemoryTrash,
+		connect.WithSchema(controlMethods.ByName("ListMemoryTrash")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlRestoreMemoryHandler := connect.NewUnaryHandler(
+		ControlRestoreMemoryProcedure,
+		svc.RestoreMemory,
+		connect.WithSchema(controlMethods.ByName("RestoreMemory")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlMoveMemoryTreeHandler := connect.NewUnaryHandler(
+		ControlMoveMemoryTreeProcedure,
+		svc.MoveMemoryTree,
+		connect.WithSchema(controlMethods.ByName("MoveMemoryTree")),
 		connect.WithHandlerOptions(opts...),
 	)
 	controlWatchTreeHandler := connect.NewServerStreamHandler(
@@ -3041,6 +3197,20 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlMemoryTreeHandler.ServeHTTP(w, r)
 		case ControlRenderMemoryProcedure:
 			controlRenderMemoryHandler.ServeHTTP(w, r)
+		case ControlListPendingMemoriesProcedure:
+			controlListPendingMemoriesHandler.ServeHTTP(w, r)
+		case ControlApproveMemoryProcedure:
+			controlApproveMemoryHandler.ServeHTTP(w, r)
+		case ControlRejectMemoryProcedure:
+			controlRejectMemoryHandler.ServeHTTP(w, r)
+		case ControlPutProjectIdentityProcedure:
+			controlPutProjectIdentityHandler.ServeHTTP(w, r)
+		case ControlListMemoryTrashProcedure:
+			controlListMemoryTrashHandler.ServeHTTP(w, r)
+		case ControlRestoreMemoryProcedure:
+			controlRestoreMemoryHandler.ServeHTTP(w, r)
+		case ControlMoveMemoryTreeProcedure:
+			controlMoveMemoryTreeHandler.ServeHTTP(w, r)
 		case ControlWatchTreeProcedure:
 			controlWatchTreeHandler.ServeHTTP(w, r)
 		case ControlPutMemoryProcedure:
@@ -3392,6 +3562,34 @@ func (UnimplementedControlHandler) MemoryTree(context.Context, *connect.Request[
 
 func (UnimplementedControlHandler) RenderMemory(context.Context, *connect.Request[v1.RenderMemoryRequest]) (*connect.Response[v1.RenderMemoryResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.RenderMemory is not implemented"))
+}
+
+func (UnimplementedControlHandler) ListPendingMemories(context.Context, *connect.Request[v1.ListPendingMemoriesRequest]) (*connect.Response[v1.ListPendingMemoriesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ListPendingMemories is not implemented"))
+}
+
+func (UnimplementedControlHandler) ApproveMemory(context.Context, *connect.Request[v1.ApproveMemoryRequest]) (*connect.Response[v1.ApproveMemoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ApproveMemory is not implemented"))
+}
+
+func (UnimplementedControlHandler) RejectMemory(context.Context, *connect.Request[v1.RejectMemoryRequest]) (*connect.Response[v1.RejectMemoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.RejectMemory is not implemented"))
+}
+
+func (UnimplementedControlHandler) PutProjectIdentity(context.Context, *connect.Request[v1.PutProjectIdentityRequest]) (*connect.Response[v1.PutProjectIdentityResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.PutProjectIdentity is not implemented"))
+}
+
+func (UnimplementedControlHandler) ListMemoryTrash(context.Context, *connect.Request[v1.ListMemoryTrashRequest]) (*connect.Response[v1.ListMemoryTrashResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ListMemoryTrash is not implemented"))
+}
+
+func (UnimplementedControlHandler) RestoreMemory(context.Context, *connect.Request[v1.RestoreMemoryRequest]) (*connect.Response[v1.RestoreMemoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.RestoreMemory is not implemented"))
+}
+
+func (UnimplementedControlHandler) MoveMemoryTree(context.Context, *connect.Request[v1.MoveMemoryTreeRequest]) (*connect.Response[v1.MoveMemoryTreeResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.MoveMemoryTree is not implemented"))
 }
 
 func (UnimplementedControlHandler) WatchTree(context.Context, *connect.Request[v1.WatchTreeRequest], *connect.ServerStream[v1.TreeChange]) error {

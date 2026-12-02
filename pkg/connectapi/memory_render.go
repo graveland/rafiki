@@ -18,8 +18,17 @@ const maxRenderFactsErrorBytes = 1024
 
 func (s *Server) RenderMemory(ctx context.Context, req *connect.Request[rafikiv1.RenderMemoryRequest]) (*connect.Response[rafikiv1.RenderMemoryResponse], error) {
 	section := req.Msg.GetSection()
-	if section != "" && section != "all" && section != "index" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("section must be all or index"))
+	if section != "" && section != "all" && section != "index" && section != "auto-load" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("section must be all, index, or auto-load"))
+	}
+	if req.Msg.GetIncludePending() {
+		if _, err := namedMemoryHuman(ctx); err != nil {
+			return nil, err
+		}
+	}
+	// Phase 1a renderer cannot answer an opted-in preview truthfully.
+	if req.Msg.GetIncludePending() || section == "auto-load" || req.Msg.GetPreviewProfile() != nil {
+		return nil, memoryLifecycleUnavailable()
 	}
 	wireFacts := req.Msg.GetFacts()
 	if err := projectctx.ValidateRenderFactCounts(len(wireFacts.GetMarkers()), len(wireFacts.GetRemotes())); err != nil {

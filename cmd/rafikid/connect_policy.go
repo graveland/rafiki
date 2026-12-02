@@ -82,6 +82,9 @@ const (
 	// handlers use the owner's non-admin scope, not the child's subtree;
 	// a child of an admin never reads daemon-wide.
 	policyOwnerScoped
+
+	// policyNamedUser additionally refuses the anonymous UDS trust path.
+	policyNamedUser
 )
 
 // controlProcedurePrefix is the Connect procedure-path prefix of every
@@ -193,23 +196,30 @@ var controlPolicyTable = map[string]controlPolicy{
 
 	// owner-scoped recall and memory: a child reads and writes its OWNER's
 	// rows, never admin — the fundi recall tools' surface.
-	"Recall":           policyOwnerScoped,
-	"RecallContext":    policyOwnerScoped,
-	"GetMemory":        policyOwnerScoped,
-	"MemoryTree":       policyOwnerScoped,
-	"RenderMemory":     policyUserOnly,
-	"WatchTree":        policyOwnerScoped,
-	"PutMemory":        policyOwnerScoped,
-	"PutMemoryGuarded": policyOwnerScoped,
-	"DeleteMemory":     policyOwnerScoped,
-	"DeleteMemories":   policyOwnerScoped,
-	"DeleteMemoryTree": policyOwnerScoped,
-	"CopyMemory":       policyOwnerScoped,
-	"MoveMemory":       policyOwnerScoped,
-	"MemoryPaths":      policyOwnerScoped,
-	"VerifyMemory":     policyOwnerScoped,
-	"AppendMemory":     policyOwnerScoped,
-	"EditMemory":       policyOwnerScoped,
+	"Recall":              policyOwnerScoped,
+	"RecallContext":       policyOwnerScoped,
+	"GetMemory":           policyOwnerScoped,
+	"MemoryTree":          policyOwnerScoped,
+	"RenderMemory":        policyUserOnly,
+	"ListPendingMemories": policyNamedUser,
+	"ApproveMemory":       policyNamedUser,
+	"RejectMemory":        policyNamedUser,
+	"PutProjectIdentity":  policyNamedUser,
+	"ListMemoryTrash":     policyNamedUser,
+	"RestoreMemory":       policyNamedUser,
+	"MoveMemoryTree":      policyOwnerScoped,
+	"WatchTree":           policyOwnerScoped,
+	"PutMemory":           policyOwnerScoped,
+	"PutMemoryGuarded":    policyOwnerScoped,
+	"DeleteMemory":        policyOwnerScoped,
+	"DeleteMemories":      policyOwnerScoped,
+	"DeleteMemoryTree":    policyOwnerScoped,
+	"CopyMemory":          policyOwnerScoped,
+	"MoveMemory":          policyOwnerScoped,
+	"MemoryPaths":         policyOwnerScoped,
+	"VerifyMemory":        policyOwnerScoped,
+	"AppendMemory":        policyOwnerScoped,
+	"EditMemory":          policyOwnerScoped,
 
 	// anyCaller: the read-only, non-scoped verbs — see the classification
 	// rule above for all eight.
@@ -443,10 +453,16 @@ func authorizeControlProcedure(ctx context.Context, procedure string) error {
 		}
 		return connect.NewError(connect.CodePermissionDenied, errors.New("notify-scoped token may only call Notify"))
 	}
+	policy := policyFor(procedure)
+	if policy == policyNamedUser {
+		if id != nil && id.IsUserCredential() && id.UserID != "" {
+			return nil
+		}
+		return connect.NewError(connect.CodePermissionDenied, errors.New("procedure requires a named user credential"))
+	}
 	if id == nil || id.IsUserCredential() {
 		return nil
 	}
-	policy := policyFor(procedure)
 	if policy == policyAnyCaller {
 		return nil
 	}
