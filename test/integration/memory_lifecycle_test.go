@@ -251,7 +251,15 @@ func TestMemoryLifecycleAdmission(t *testing.T) {
 	// must succeed lift-free on the same unchanged ordinary ID.
 	noLift := &pb.DeleteMemoriesRequest{Ids: []string{ordinaryID}, LiftCaps: new(false)}
 	_, err = h.c.DeleteMemories(h.ctx, connect.NewRequest(noLift))
-	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%v", err)
+	var ownerErr *connect.Error
+	ck.True(errors.As(err, &ownerErr), "anonymous lift-free delete must refuse: %v", err)
+	switch ownerErr.Code() {
+	case connect.CodeInvalidArgument: // lifecycle store owner check
+		ck.Eq(recall.ErrNoOwner.Error(), ownerErr.Message())
+	default: // legacy Control owner check before the lifecycle port is wired
+		ck.Eq(connect.CodePermissionDenied, ownerErr.Code(), "%v", err)
+		ck.Eq(recall.ErrInvalidScope.Error(), ownerErr.Message())
+	}
 	deleted, err := h.c.DeleteMemories(h.ctx, authorize(child, connect.NewRequest(noLift)))
 	ck.NoError(err)
 	ck.Eq(int32(1), deleted.Msg.GetDeleted())
@@ -905,6 +913,97 @@ func TestMemoryLifecycleTaskRename(t *testing.T) {
 			ck.Eq(fmt.Sprintf("scratch note %d", i), row.Msg.GetMemory().GetBody())
 		}
 	})
+}
+
+func TestMemoryLifecycleTaskRenameRestoreAsConsumed(t *testing.T) {
+	h := newLifecycleHarness(t)
+	ck := assert.NewAborting(t)
+	const srcPath, dstPath = "projects.cleanup.notes", "projects.recovered.notes"
+	const srcName, dstName, controlName = "old-name", "new-name", "same-key"
+	marker := "restore-as-" + uniqueSuffix()
+	get := func(path, name string) (*connect.Response[pb.GetMemoryResponse], error) {
+		t.Helper()
+		return h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: path, Name: name})))
+	}
+	putRecallMemory(t, h.c, h.ctx, h.token, srcPath, srcName, marker)
+	putRecallMemory(t, h.c, h.ctx, h.token, srcPath, controlName, "same-key body")
+	source, err := get(srcPath, srcName)
+	ck.NoError(err)
+	srcID := source.Msg.GetMemory().GetId()
+	control, err := get(srcPath, controlName)
+	ck.NoError(err)
+	controlID := control.Msg.GetMemory().GetId()
+	ck.NotEq("", srcID)
+	ck.NotEq("", controlID)
+	ck.NotEq(srcID, controlID)
+	deleted, err := h.c.DeleteMemoryTree(h.ctx, authorize(h.token, connect.NewRequest(&pb.DeleteMemoryTreeRequest{Path: srcPath, ExpectCount: new(int32(2))})))
+	ck.NoError(err)
+	ck.Eq(int32(2), deleted.Msg.GetDeleted())
+	batch := deleted.Msg.GetBatchId()
+	ck.NotEq("", batch)
+	checkTrash := func(want ...string) {
+		t.Helper()
+		for _, filter := range []*string{nil, &batch} {
+			rows, err := h.c.ListMemoryTrash(h.ctx, authorize(h.token, connect.NewRequest(&pb.ListMemoryTrashRequest{BatchId: filter})))
+			ck.NoError(err)
+			ck.Eq("", rows.Msg.GetNextPageToken())
+			ck.Len(rows.Msg.GetEntries(), len(want))
+			got := make([]string, 0, len(want))
+			for _, entry := range rows.Msg.GetEntries() {
+				ck.Eq(batch, entry.GetBatchId())
+				got = append(got, entry.GetId())
+			}
+			for _, id := range want {
+				ck.True(slices.Contains(got, id), "actionable trash missing %s", id)
+			}
+		}
+	}
+	checkTrash(srcID, controlID)
+	restore := func(req *pb.RestoreMemoryRequest) (*connect.Response[pb.RestoreMemoryResponse], error) {
+		t.Helper()
+		return h.c.RestoreMemory(h.ctx, authorize(h.token, connect.NewRequest(req)))
+	}
+	as := &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_BatchId{BatchId: batch}, SelectedIds: []string{srcID}, RestoreAsPath: new(dstPath), RestoreAsName: new(dstName)}
+	restored, err := restore(as)
+	ck.NoError(err)
+	ck.Eq(int64(1), restored.Msg.GetRestored())
+	live, err := get(dstPath, dstName)
+	ck.NoError(err)
+	ck.Eq(marker, live.Msg.GetMemory().GetBody())
+	dstID := live.Msg.GetMemory().GetId()
+	ck.NotEq("", dstID)
+	ck.NotEq(srcID, dstID)
+	_, err = get(srcPath, srcName)
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
+	// The source is consumed, not erased. Its still-actionable sibling is
+	// a positive control for both trash views.
+	checkTrash(controlID)
+	var linkedID, oldBody, oldBatch string
+	var tombstone bool
+	ck.NoError(h.pool.QueryRow(h.ctx, `SELECT restored_to_memory_id::text, body, delete_batch_id::text, deleted_at IS NOT NULL FROM conversations.memory WHERE id=$1`, srcID).Scan(&linkedID, &oldBody, &oldBatch, &tombstone))
+	ck.Eq(dstID, linkedID)
+	ck.Eq(marker, oldBody)
+	ck.Eq(batch, oldBatch)
+	ck.True(tombstone)
+	_, err = restore(as)
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
+	_, err = restore(&pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_Id{Id: srcID}})
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
+	restored, err = restore(&pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_BatchId{BatchId: batch}})
+	ck.NoError(err)
+	ck.Eq(int64(1), restored.Msg.GetRestored())
+	same, err := get(srcPath, controlName)
+	ck.NoError(err)
+	ck.Eq(controlID, same.Msg.GetMemory().GetId())
+	ck.Eq("same-key body", same.Msg.GetMemory().GetBody())
+	checkTrash()
+	// Even without a live destination the original can never restore again.
+	_, err = h.c.DeleteMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.DeleteMemoryRequest{Path: dstPath, Name: dstName})))
+	ck.NoError(err)
+	_, err = restore(as)
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
+	_, err = get(dstPath, dstName)
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
 }
 
 func TestMemoryLifecycleAdmissionPreflight(t *testing.T) {
