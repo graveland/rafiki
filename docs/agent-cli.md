@@ -1362,8 +1362,9 @@ rafiki memory status
   profile to set an explicit subset (`--preview-tool=` alone means no tools).
   `--include-pending` is a named-human preview and labels the text as
   hypothetical before printing it. Diagnostic output escapes terminal controls
-  and invisible formatting in the block; byte counts still refer to the
-  original text. The SessionStart form `--format prompt`
+  and invisible formatting in the block, and prefixes each rendered line
+  with `|` to distinguish text from the diagnostics that follow. Byte counts
+  still refer to the original text. The SessionStart form `--format prompt`
   accepts none of `--stats`, `--include-pending`, `--preview-child` or
   `--preview-tool` and is suppressed for managed children. An explicit
   simulation, pending preview, or known local machine name needs the advanced

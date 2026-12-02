@@ -162,8 +162,9 @@ and lists the proposals it found. It is for
 review only and never writes; use `memory pending` to get exact review proofs.
 Diagnostic views (`--stats` or `--include-pending`) label their escaped display
 before the block. Terminal control characters and invisible Unicode formatting
-characters appear as escapes, including in prospective text. Counts and
-proofs still refer to the original bytes. Plain render and prompt mode keep
+characters appear as escapes, including in prospective text. Each rendered
+line starts with `|`, distinguishing the block from the stats and proposal
+list that follow. Counts and proofs still refer to the original bytes. Plain render and prompt mode keep
 those bytes unchanged.
 
 Pending preview, explicit simulation, and rendering with a known executor

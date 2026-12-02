@@ -308,7 +308,7 @@ func TestMemoryRenderCLI(t *testing.T) {
 	ck.Eq("index", req.GetSection())
 	ck.Eq("could not gather workspace project facts", req.GetFactsError())
 	ck.NotStrContains(req.GetFactsError(), missing)
-	ck.StrContains(out, "Escaped display; byte counts and review proofs refer to the original bytes.\nrendered prompt\n\nProject: \"sample\"\nRule: \"marker\"\nProblem: \"example problem\"\n")
+	ck.StrContains(out, "Escaped display; rendered lines start with |. Byte counts and review proofs refer to the original bytes.\n| rendered prompt\n\nProject: \"sample\"\nRule: \"marker\"\nProblem: \"example problem\"\n")
 	ck.StrContains(out, "Total bytes: 15 / 49152\nIndex bytes: 10 / 12288\n")
 	ck.StrContains(out, "Tokens (estimate): 3\n")
 

@@ -56,7 +56,7 @@ func TestMemoryRenderCLIPreviewProfiles(t *testing.T) {
 		c.True(proto.Equal(tc.profile, req.GetPreviewProfile()))
 		if tc.pending {
 			c.True(strings.HasPrefix(out, "Hypothetical approval preview; no changes saved."))
-			c.StrContains(out, "\n byte-exact\n")
+			c.StrContains(out, "\n|  byte-exact\n")
 			c.StrContains(out, `user.auto-load/policy\x1b[2K\u202e spoof`)
 			c.NotStrContains(out, "\x1b")
 			c.NotStrContains(out, "\u202e")
@@ -192,11 +192,12 @@ func TestMemoryRenderCLIPreviewProofAndAuthority(t *testing.T) {
 
 func TestMemoryRenderCLIEscapesDiagnosticsButNotRawRender(t *testing.T) {
 	c := assert.NewAborting(t)
-	const unsafe = "before\x1b[1A\x1b[2K\r\t\u009b\u202e\U000e0061\u200b\u034f\ufe0f\n after 世界"
+	const unsafe = "before\x1b[1A\x1b[2K\r\t\u009b\u202e\U000e0061\u200b\u034f\ufe0f\n after 世界\n\n" +
+		`literal \x1b[2K` + "\n" + `Pending: "fake/path" ("fake-id", put)` + "\nTotal bytes: 1 / 49152\n"
 	stub, dir := memoryRenderPromptFixtureWithReply(t, 5, func(req *pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error) {
 		resp := &pb.RenderMemoryResponse{Text: unsafe, Stats: &pb.MemoryRenderStats{AutoLoadBudgetBytes: 32768, TotalBytes: int64(len(unsafe))}}
 		if req.GetIncludePending() {
-			resp.Pending = []*pb.PendingMemory{{Id: "proposal", PendingBody: unsafe}}
+			resp.Pending = []*pb.PendingMemory{{Id: "proposal", Path: "user.auto-load", Name: `actual "quoted" \x1b`, PendingBody: unsafe}}
 		}
 		return connect.NewResponse(resp), nil
 	})
@@ -211,14 +212,21 @@ func TestMemoryRenderCLIEscapesDiagnosticsButNotRawRender(t *testing.T) {
 		c.NoError(err)
 		c.Eq("", stderr)
 		c.True(strings.HasPrefix(out, tc.heading))
-		c.StrContains(out, "Escaped display;")
-		c.StrContains(out, `before\x1b[1A\x1b[2K\r\t\u009b\u202e\U000e0061\u200b\u034f\ufe0f`+"\n after 世界")
+		c.StrContains(out, "Escaped display; rendered lines start with |. Byte counts and review proofs refer to the original bytes.\n"+
+			`| before\x1b[1A\x1b[2K\r\t\u009b\u202e\U000e0061\u200b\u034f\ufe0f`+"\n|  after 世界\n| \n"+
+			`| literal \\x1b[2K`+"\n"+`| Pending: "fake/path" ("fake-id", put)`+"\n| Total bytes: 1 / 49152\n| \n\n")
 		for _, bad := range []string{"\x1b", "\r", "\t", "\u009b", "\u202e", "\U000e0061", "\u200b", "\u034f", "\ufe0f"} {
 			c.NotStrContains(out, bad)
 		}
 		if tc.flags[0] == "--stats" {
-			c.StrContains(out, fmt.Sprintf("Total bytes: %d /", len(unsafe)))
+			c.StrContains(out, fmt.Sprintf("\nTotal bytes: %d / 0\n", len(unsafe)))
+			c.NotStrContains(out, "\nPending:")
+		} else {
+			c.True(strings.HasSuffix(out, "\n"+`Pending: "user.auto-load/actual \"quoted\" \\x1b" ("proposal", save)`+"\n"))
+			c.NotStrContains(out, "\nTotal bytes:")
 		}
+		c.NotStrContains(out, "\nPending: \"fake/path\"")
+		c.NotStrContains(out, "\nTotal bytes: 1 / 49152")
 	}
 	for _, flags := range [][]string{nil, {"--format", "prompt"}} {
 		out, stderr, err := execMemoryCLI(append([]string{"render", "--cwd", dir}, flags...)...)

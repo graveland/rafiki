@@ -265,10 +265,16 @@ func printMemoryRenderDiagnostics(out io.Writer, result *rafikiv1.RenderMemoryRe
 	if includePending {
 		fmt.Fprintln(&b, "Hypothetical approval preview; no changes saved. Use memory pending to review exact proposals and proof.")
 	}
-	fmt.Fprintln(&b, "Escaped display; byte counts and review proofs refer to the original bytes.")
+	fmt.Fprintln(&b, "Escaped display; rendered lines start with |. Byte counts and review proofs refer to the original bytes.")
 	if text := result.GetText(); text != "" {
-		b.WriteString(memoryDisplayText(text, true))
-		b.WriteString("\n\n")
+		// Frame every line, including empty lines, so rendered text cannot
+		// impersonate the unprefixed diagnostics that follow it.
+		for line := range strings.SplitSeq(memoryDisplayText(text, true), "\n") {
+			b.WriteString("| ")
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+		b.WriteByte('\n')
 	}
 	if stats {
 		project := result.GetProject()
