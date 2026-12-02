@@ -4,6 +4,7 @@ package childstoredb
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,23 +96,49 @@ func TestFullRowUpsertNeverUndoesASetUpdate(t *testing.T) {
 
 func TestWorkspaceProjectSurvivesStaleUpsertAndClosedRowsAreUnchanged(t *testing.T) {
 	c := assert.NewAborting(t)
-	pool := testPool(t)
+	pool := scratchPool(t)
 	s := New(pool)
 	ctx := t.Context()
-	id := "c_workspace_project_" + time.Now().Format("150405.000000")
-	row := childstore.ChildRecord{ChildID: id, Kind: protocol.KindFundi, Status: string(protocol.StatusExited), SpawnedAt: time.Now()}
+	row := childstore.ChildRecord{
+		ChildID: "c_workspace_project", Kind: protocol.KindFundi, Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+		WorkspaceProject: &childstore.WorkspaceProjectContext{Executor: "stale", Text: "stale project"},
+		Config:           childstore.ChildConfig{SystemPrompt: "keep me"},
+	}
+	readRow := func() (project []byte, config string, closed bool) {
+		t.Helper()
+		c.NoError(pool.QueryRow(ctx, `SELECT workspace_project, config::text, closed_at IS NOT NULL
+			FROM conversations.child WHERE child_id = $1`, row.ChildID).Scan(&project, &config, &closed))
+		return project, config, closed
+	}
 	c.NoError(s.Upsert(ctx, row))
-	project := &childstore.WorkspaceProjectContext{Executor: "source", Text: ""}
-	c.NoError(s.SetWorkspaceProject(ctx, id, project))
+	unset, initialConfig, _ := readRow()
+	c.True(unset == nil, "insert must not write workspace_project")
+	c.Eq(`{"systemPrompt": "keep me"}`, initialConfig)
+
+	project := &childstore.WorkspaceProjectContext{Executor: "source", Text: strings.Repeat("project instructions\n", 3_000)}
+	c.NoError(s.SetWorkspaceProject(ctx, row.ChildID, project))
+	before, config, _ := readRow()
+	c.True(len(before) > len(project.Text), "the setter wrote the project to its column")
+	c.Eq(initialConfig, config, "the setter must not change config")
+	for _, snapshot := range []*childstore.WorkspaceProjectContext{row.WorkspaceProject, nil} {
+		row.WorkspaceProject = snapshot
+		row.Status = string(protocol.StatusStreaming)
+		c.NoError(s.Upsert(ctx, row))
+		after, config, _ := readRow()
+		c.True(string(before) == string(after), "the column must be byte-identical after upsert")
+		c.Eq(initialConfig, config, "upsert must not put the project back in config")
+	}
+	c.NoError(s.SetWorkspaceProject(ctx, row.ChildID, &childstore.WorkspaceProjectContext{Executor: "other"}))
+	got := findRecord(t, s, row.ChildID)
+	c.EqDeep(project, childstore.SessionFromRecord(got).Snapshot().WorkspaceProject, "load the first snapshot from the column")
+	c.Eq(string(protocol.StatusStreaming), got.Status, "the rest of the upsert still applies")
+
+	row.ChildID += "_closed"
 	c.NoError(s.Upsert(ctx, row))
-	c.EqDeep(project, findRecord(t, s, id).Config.WorkspaceProject)
-	id += "_closed"
-	row.ChildID = id
-	c.NoError(s.Upsert(ctx, row))
-	c.NoError(s.Delete(ctx, id))
-	c.NoError(s.SetWorkspaceProject(ctx, id, project))
-	var closed, hasProject bool
-	c.NoError(pool.QueryRow(ctx, `SELECT closed_at IS NOT NULL, config ? 'workspaceProject' FROM conversations.child WHERE child_id = $1`, id).Scan(&closed, &hasProject))
+	c.NoError(s.Delete(ctx, row.ChildID))
+	c.NoError(s.SetWorkspaceProject(ctx, row.ChildID, project))
+	after, config, closed := readRow()
 	c.True(closed)
-	c.False(hasProject)
+	c.True(after == nil, "the setter must not fill a closed row's column")
+	c.Eq(initialConfig, config)
 }

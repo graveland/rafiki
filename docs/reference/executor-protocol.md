@@ -735,6 +735,18 @@ markers still returned. Remote URLs omit userinfo, query strings, and
 fragments. Marker results are ordered deepest directory first, with
 `CLAUDE.md` before `AGENTS.md` in each directory.
 
+For fundi, the first successful workspace instructions read saves the source
+executor and rendered text in `conversations.child.workspace_project`. Status
+upserts do not write that column. Resume uses the saved text without another
+instructions read, even if the executor's files have changed. The executor's
+skill inventory is held separately in memory, not in this column.
+
+Migration `0083_child_workspace_project` moves the legacy `workspaceProject`
+key out of `child.config`. Stop all daemons sharing the database before
+migrating, then start only updated daemons: old daemons still read and write
+that key and cannot see the relocated snapshots. To roll back, stop the daemons
+and reverse the migration before starting the old binary.
+
 ### ProjectSkills and SkillBody
 
 ```

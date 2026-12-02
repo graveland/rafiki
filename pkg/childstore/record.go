@@ -14,9 +14,9 @@ import (
 // conversations.child plus the config blob.
 //
 // The split between flat columns and Config is not aesthetic. A field is flat
-// when something filters, sorts or joins on it; everything else is read exactly
-// once, at resume, as a unit, and belongs in Config where adding a field costs
-// no migration.
+// when something filters, sorts or joins on it, or when it is written
+// independently of the rest of the row. Ordinary spawn options belong in
+// Config, where adding a field costs no migration.
 type ChildRecord struct {
 	ChildID        string
 	ConversationID string // empty means unknown; stored as SQL NULL
@@ -82,6 +82,9 @@ type ChildRecord struct {
 	MaxCost     float64
 	MaxChildren int
 
+	// WorkspaceProject is the saved workspace snapshot; only WorkspaceProjectWriter persists it.
+	WorkspaceProject *WorkspaceProjectContext
+
 	Config ChildConfig
 	Labels map[string]string
 
@@ -118,23 +121,22 @@ type ChildConfig struct {
 	// Routing is the resolved routing spec (routing.Spec.String()). It rides
 	// the config JSONB like Tools, so adding it costs no migration, and is
 	// carried across resume verbatim — the spec resolves ONCE, at spawn.
-	Routing            string                   `json:"routing,omitempty"`
-	Extensions         []string                 `json:"extensions,omitempty"`
-	NoExtensions       bool                     `json:"noExtensions,omitempty"`
-	Skills             []string                 `json:"skills,omitempty"`
-	NoSkills           bool                     `json:"noSkills,omitempty"`
-	SkillsDirs         []string                 `json:"skillsDirs,omitempty"`
-	MCPConfig          string                   `json:"mcpConfig,omitempty"`
-	MCPServers         []string                 `json:"mcpServers,omitempty"`
-	NoMCP              bool                     `json:"noMcp,omitempty"`
-	PromptTemplates    []string                 `json:"promptTemplates,omitempty"`
-	NoPromptTemplates  bool                     `json:"noPromptTemplates,omitempty"`
-	Themes             []string                 `json:"themes,omitempty"`
-	NoThemes           bool                     `json:"noThemes,omitempty"`
-	NoContextFiles     bool                     `json:"noContextFiles,omitempty"`
-	SystemPrompt       string                   `json:"systemPrompt,omitempty"`
-	AppendSystemPrompt string                   `json:"appendSystemPrompt,omitempty"`
-	WorkspaceProject   *WorkspaceProjectContext `json:"workspaceProject,omitempty"`
+	Routing            string   `json:"routing,omitempty"`
+	Extensions         []string `json:"extensions,omitempty"`
+	NoExtensions       bool     `json:"noExtensions,omitempty"`
+	Skills             []string `json:"skills,omitempty"`
+	NoSkills           bool     `json:"noSkills,omitempty"`
+	SkillsDirs         []string `json:"skillsDirs,omitempty"`
+	MCPConfig          string   `json:"mcpConfig,omitempty"`
+	MCPServers         []string `json:"mcpServers,omitempty"`
+	NoMCP              bool     `json:"noMcp,omitempty"`
+	PromptTemplates    []string `json:"promptTemplates,omitempty"`
+	NoPromptTemplates  bool     `json:"noPromptTemplates,omitempty"`
+	Themes             []string `json:"themes,omitempty"`
+	NoThemes           bool     `json:"noThemes,omitempty"`
+	NoContextFiles     bool     `json:"noContextFiles,omitempty"`
+	SystemPrompt       string   `json:"systemPrompt,omitempty"`
+	AppendSystemPrompt string   `json:"appendSystemPrompt,omitempty"`
 	// ForkFromNodeID is the node this child's conversation forked from,
 	// resolved once at spawn. It rides the config JSONB like Routing, so a
 	// resume replays the same edge and never re-resolves a tag.
@@ -272,7 +274,6 @@ func RecordFromSnapshot(snap Snapshot) ChildRecord {
 			NoContextFiles:     snap.NoContextFiles,
 			SystemPrompt:       snap.SystemPrompt,
 			AppendSystemPrompt: snap.AppendSystemPrompt,
-			WorkspaceProject:   snap.WorkspaceProject,
 			ForkFromNodeID:     snap.ForkFromNodeID,
 			Prefill:            snap.Prefill,
 			Verbose:            snap.Verbose,
@@ -280,7 +281,8 @@ func RecordFromSnapshot(snap Snapshot) ChildRecord {
 			ExtraArgs:          snap.ExtraArgs,
 			RecordRequests:     snap.RecordRequests,
 		},
-		Labels: snap.Labels,
+		WorkspaceProject: snap.WorkspaceProject,
+		Labels:           snap.Labels,
 
 		Result:          snap.Result,
 		PendingQuestion: snap.PendingQuestion,
@@ -351,7 +353,7 @@ func SessionFromRecord(rec ChildRecord) *Session {
 		NoContextFiles:     rec.Config.NoContextFiles,
 		SystemPrompt:       rec.Config.SystemPrompt,
 		AppendSystemPrompt: rec.Config.AppendSystemPrompt,
-		WorkspaceProject:   rec.Config.WorkspaceProject,
+		WorkspaceProject:   rec.WorkspaceProject,
 		ForkFromNodeID:     rec.Config.ForkFromNodeID,
 		Prefill:            rec.Config.Prefill,
 		Verbose:            rec.Config.Verbose,

@@ -194,9 +194,17 @@ func TestWorkdirFallbackHomeUsesOtherProjectAndReprovisionsPending(t *testing.T)
 			ExecutorSet: req.Executors, Labels: map[string]string{homeExecutorLabel: "home"},
 			WorkspaceProject: be.workspaceProject(),
 		}
+		c.children = childstoredb.New(scratchPool(t))
+		c.st.Insert(sess)
+		ck.NoError(c.writeRecord(sess.ChildID))
+		be.enableProjectPublication() // same targeted write as a fresh spawn
+		records, err := c.children.List(t.Context())
+		ck.NoError(err)
+		ck.Require().Len(records, 1)
+
 		resumeController := newTestController(t)
 		resumeController.execPool = pool
-		restored := childstore.SessionFromRecord(childstore.RecordFromSnapshot(sess.Snapshot()))
+		restored := childstore.SessionFromRecord(records[0])
 		resumeController.st.Insert(restored)
 		ck.NoError(os.WriteFile(filepath.Join(sourcePath, "CLAUDE.md"), []byte("CHANGED_PROJECT"), 0o600))
 		req := resumeRequestFromSnapshot(restored.Snapshot(), "")

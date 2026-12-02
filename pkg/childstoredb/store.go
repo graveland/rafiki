@@ -70,9 +70,7 @@ ON CONFLICT (child_id) DO UPDATE SET
     max_depth         = EXCLUDED.max_depth,
     max_cost          = EXCLUDED.max_cost,
     max_children      = EXCLUDED.max_children,
-    config            = CASE WHEN conversations.child.config ? 'workspaceProject'
-                        THEN jsonb_set(EXCLUDED.config, '{workspaceProject}', conversations.child.config->'workspaceProject')
-                        ELSE EXCLUDED.config END,
+    config            = EXCLUDED.config,
     labels            = EXCLUDED.labels,
     result            = EXCLUDED.result,
     pending_question  = EXCLUDED.pending_question,
@@ -113,6 +111,9 @@ WHERE conversations.child.closed_at IS NULL`
 // executor_set is deliberately absent from the conflict update: a fresh row
 // gets it from the INSERT and every later change goes through SetExecutorSet,
 // so a full-row write built from a stale snapshot can never undo a set update.
+//
+// workspace_project is absent from both INSERT and UPDATE: only
+// SetWorkspaceProject writes the first snapshot, once the row exists.
 //
 // The two COALESCEs are load-bearing. last_status is written once, by the exit
 // path, and an ordinary status write must not blank it or the recovery
@@ -182,14 +183,17 @@ func (s *Store) SetExecutorSet(ctx context.Context, childID string, set []string
 	return nil
 }
 
-// SetWorkspaceProject updates only the project snapshot on a live row.
+// SetWorkspaceProject saves the first non-nil project snapshot on a live row.
 func (s *Store) SetWorkspaceProject(ctx context.Context, childID string, project *childstore.WorkspaceProjectContext) error {
+	if project == nil {
+		return nil
+	}
 	data, err := json.Marshal(project)
 	if err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, `UPDATE conversations.child SET config = jsonb_set(config, '{workspaceProject}', $2::jsonb)
-		WHERE child_id = $1 AND closed_at IS NULL AND NOT (config ? 'workspaceProject')`, childID, data)
+	_, err = s.pool.Exec(ctx, `UPDATE conversations.child SET workspace_project = $2::jsonb
+		WHERE child_id = $1 AND closed_at IS NULL AND workspace_project IS NULL`, childID, data)
 	if err != nil {
 		return fmt.Errorf("childstoredb: set workspace project %s: %w", childID, err)
 	}
@@ -332,7 +336,8 @@ SELECT child_id, COALESCE(conversation_id::text, ''), COALESCE(owner_user_id::te
        spawned_at, last_activity, exited_at, exit_code, COALESCE(exit_signal,''),
        COALESCE(executor_selector,''), COALESCE(workspace_mode,''), executor_set, skip_derived_index,
        max_depth, max_cost, max_children, config, labels, COALESCE(result, ''),
-       COALESCE(pending_question, ''), COALESCE(last_turn_error, ''), notify_policy, workspace_tools, updated_at
+       COALESCE(pending_question, ''), COALESCE(last_turn_error, ''), notify_policy, workspace_tools, updated_at,
+       workspace_project
   FROM conversations.child
  WHERE closed_at IS NULL`
 
@@ -360,6 +365,7 @@ func (s *Store) List(ctx context.Context) ([]childstore.ChildRecord, error) {
 			exitedAt     *time.Time
 			configJSON   []byte
 			labelsJSON   []byte
+			projectJSON  []byte
 		)
 		if err := rows.Scan(
 			&rec.ChildID, &rec.ConversationID, &rec.OwnerUserID,
@@ -372,7 +378,7 @@ func (s *Store) List(ctx context.Context) ([]childstore.ChildRecord, error) {
 			&rec.ExecutorSelector, &rec.WorkspaceMode, &rec.ExecutorSet, &rec.SkipDerivedIndex,
 			&rec.MaxDepth, &rec.MaxCost, &rec.MaxChildren,
 			&configJSON, &labelsJSON, &rec.Result,
-			&rec.PendingQuestion, &rec.LastTurnError, &rec.NotifyPolicy, &rec.WorkspaceTools, &rec.UpdatedAt,
+			&rec.PendingQuestion, &rec.LastTurnError, &rec.NotifyPolicy, &rec.WorkspaceTools, &rec.UpdatedAt, &projectJSON,
 		); err != nil {
 			return nil, fmt.Errorf("childstoredb: scan: %w", err)
 		}
@@ -384,6 +390,11 @@ func (s *Store) List(ctx context.Context) ([]childstore.ChildRecord, error) {
 		}
 		if err := json.Unmarshal(configJSON, &rec.Config); err != nil {
 			return nil, fmt.Errorf("childstoredb: decode config for %s: %w", rec.ChildID, err)
+		}
+		if projectJSON != nil {
+			if err := json.Unmarshal(projectJSON, &rec.WorkspaceProject); err != nil {
+				return nil, fmt.Errorf("childstoredb: decode workspace project for %s: %w", rec.ChildID, err)
+			}
 		}
 		if err := json.Unmarshal(labelsJSON, &rec.Labels); err != nil {
 			return nil, fmt.Errorf("childstoredb: decode labels for %s: %w", rec.ChildID, err)
