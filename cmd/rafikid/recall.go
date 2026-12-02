@@ -624,7 +624,7 @@ func startRecall(ctx context.Context, c *Controller, pool *pgxpool.Pool, prov *p
 	// The store is assigned in EVERY case: memories are plain SQL and keep
 	// working on a database that can search nothing.
 	c.startMemoryWatches(ctx, memwatchdb.New(pool))
-	rt.st = recall.Observing(rt.st, c.publishTreeChange)
+	rt.st = recall.ObservingWithBatch(rt.st, c.publishTreeChange, c.publishLifecycleChanges)
 	c.recall = rt
 	if rt.searchOff {
 		logger.Info("recall search disabled: the pg_textsearch extension is not installed; memory tools still work")

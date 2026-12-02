@@ -72,13 +72,29 @@ func writerChildFrom(ctx context.Context) string {
 
 type observingStore struct {
 	Store
-	fn func(Change)
+	fn    func(Change)
+	batch func([]Change, bool)
 }
 
 // Observing calls fn after successful content changes, never inside the store's
 // transaction. Reads and verification do not notify. A move emits two changes.
 func Observing(st Store, fn func(Change)) Store {
-	return &observingStore{Store: st, fn: fn}
+	return ObservingWithBatch(st, fn, nil)
+}
+
+// ObservingWithBatch additionally gives the daemon atomic admission for bulk receipts.
+func ObservingWithBatch(st Store, fn func(Change), batch func([]Change, bool)) Store {
+	return &observingStore{Store: st, fn: fn, batch: batch}
+}
+
+func (s *observingStore) publishBatch(changes []Change) {
+	if s.batch != nil {
+		s.batch(changes, false)
+		return
+	}
+	for _, ch := range changes {
+		s.fn(ch)
+	}
 }
 
 // ChangeFirstLine renders the single-line preview shared by tree changes.
@@ -177,7 +193,9 @@ func (s *observingStore) DeleteMemoryTree(ctx context.Context, owner, path strin
 		result, err = s.Store.DeleteMemoryTree(ctx, owner, path, expectCount)
 	}
 	if err == nil {
-		ObserveMemoryTreeDeletion(s.fn, owner, path, writerChildFrom(ctx), int64(result.Deleted), keys)
+		var changes []Change
+		ObserveMemoryTreeDeletion(func(ch Change) { changes = append(changes, ch) }, owner, path, writerChildFrom(ctx), int64(result.Deleted), keys)
+		s.publishBatch(changes)
 	}
 	return result, err
 }
@@ -186,9 +204,11 @@ func (s *observingStore) DeleteMemoriesByID(ctx context.Context, owner string, i
 	keys, err := s.Store.DeleteMemoriesByID(ctx, owner, ids)
 	if err == nil {
 		at := time.Now()
-		for _, key := range keys {
-			s.report(owner, key.Path, key.Name, "delete", writerChildFrom(ctx), "", at)
+		changes := MemoryDeleteChanges(keys)
+		for i := range changes {
+			changes[i].OwnerUserID, changes[i].WriterChildID, changes[i].At = owner, writerChildFrom(ctx), at
 		}
+		s.publishBatch(changes)
 	}
 	return keys, err
 }
@@ -214,6 +234,13 @@ type MemoryLifecycleReceipts interface {
 // ObservedMemoryLifecycle fails closed if either the observer or the guarded
 // backend is missing. Both Control and MCP share the same observed instance.
 func ObservedMemoryLifecycle(st Store) (MemoryLifecycleStore, bool) {
+	return ObservedMemoryLifecycleBatch(st, nil)
+}
+
+// ObservedMemoryLifecycleBatch takes a sink for an all-or-refresh stream
+// batch. durableChildRefresh says the backend already enlisted inbox notices:
+// the sink must not also publish per-key details to persistent child watches.
+func ObservedMemoryLifecycleBatch(st Store, publish func(changes []Change, durableChildRefresh bool)) (MemoryLifecycleStore, bool) {
 	obs, ok := st.(*observingStore)
 	if !ok {
 		return nil, false
@@ -222,12 +249,13 @@ func ObservedMemoryLifecycle(st Store) (MemoryLifecycleStore, bool) {
 	if !ok {
 		return nil, false
 	}
-	return observingLifecycle{obs, raw}, true
+	return observingLifecycle{obs, raw, publish}, true
 }
 
 type observingLifecycle struct {
-	obs *observingStore
-	raw MemoryLifecycleReceipts
+	obs     *observingStore
+	raw     MemoryLifecycleReceipts
+	publish func([]Change, bool)
 }
 
 func (s observingLifecycle) ListMemoryTrash(ctx context.Context, q MemoryTrashQuery) (MemoryTrashPage, error) {
@@ -236,14 +264,14 @@ func (s observingLifecycle) ListMemoryTrash(ctx context.Context, q MemoryTrashQu
 func (s observingLifecycle) RestoreMemory(ctx context.Context, spec RestoreMemorySpec) (LifecycleResult, error) {
 	r, ch, err := s.raw.RestoreMemoryLifecycle(ctx, spec)
 	if err == nil {
-		s.obs.committed(ctx, ch)
+		s.committed(ctx, ch, r.Memories > 25)
 	}
 	return r, err
 }
 func (s observingLifecycle) MoveMemoryTree(ctx context.Context, spec MoveMemoryTreeSpec) (LifecycleResult, error) {
 	r, ch, err := s.raw.MoveMemoryTreeLifecycle(ctx, spec)
 	if err == nil {
-		s.obs.committed(ctx, ch)
+		s.committed(ctx, ch, spec.LiftCaps)
 	}
 	return r, err
 }
@@ -251,21 +279,39 @@ func (s observingLifecycle) DeleteMemoryTreeLifecycle(ctx context.Context, path 
 	r, keys, err := s.raw.DeleteMemoryTreeLifecycle(ctx, path, count, lift)
 	a := ActorFromContext(ctx)
 	if err == nil {
-		ObserveMemoryTreeDeletion(s.obs.fn, a.OwnerUserID, path, a.ChildID, r.Memories, keys)
+		if lift {
+			s.committed(ctx, MemoryDeleteChanges(keys), true)
+		} else {
+			var changes []Change
+			ObserveMemoryTreeDeletion(func(ch Change) { changes = append(changes, ch) }, a.OwnerUserID, path, a.ChildID, r.Memories, keys)
+			s.committed(ctx, changes, false)
+		}
 	}
 	return r, err
 }
 func (s observingLifecycle) DeleteMemoriesLifecycle(ctx context.Context, ids []string, lift bool) (LifecycleResult, error) {
 	r, keys, err := s.raw.DeleteMemoriesLifecycle(ctx, ids, lift)
 	if err == nil {
-		ch := make([]Change, 0, len(keys))
-		for _, k := range keys {
-			ch = append(ch, Change{Kind: "memory", Op: "delete", Path: k.Path, Name: k.Name})
-		}
-		s.obs.committed(ctx, ch)
+		s.committed(ctx, MemoryDeleteChanges(keys), lift)
 	}
 	return r, err
 }
+func (s observingLifecycle) committed(ctx context.Context, changes []Change, durable bool) {
+	if len(changes) == 0 {
+		return
+	}
+	if s.publish == nil {
+		s.obs.committed(ctx, changes)
+		return
+	}
+	a := ActorFromContext(ctx)
+	at := time.Now()
+	for i := range changes {
+		changes[i].OwnerUserID, changes[i].WriterChildID, changes[i].At = a.OwnerUserID, a.ChildID, at
+	}
+	s.publish(changes, durable)
+}
+
 func (s *observingStore) committed(ctx context.Context, changes []Change) {
 	a := ActorFromContext(ctx)
 	at := time.Now()
@@ -288,4 +334,13 @@ func EnlistedMemoryObserver(st Store) (func(context.Context, []Memory), bool) {
 			_, _ = obs.write(a.OwnerUserID, "put", Writer{ChildID: a.ChildID, ConversationID: a.ConversationID}, m, nil)
 		}
 	}, true
+}
+
+// MemoryDeleteChanges builds exact key-only notices from the committed keys.
+func MemoryDeleteChanges(keys []MemoryKey) []Change {
+	changes := make([]Change, 0, len(keys))
+	for _, k := range keys {
+		changes = append(changes, Change{Kind: "memory", Op: "delete", Path: k.Path, Name: k.Name})
+	}
+	return changes
 }

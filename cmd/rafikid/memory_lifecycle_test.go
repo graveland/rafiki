@@ -5,16 +5,24 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/memwatchdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/recalldb"
@@ -40,11 +48,11 @@ func mountedMemoryLifecycle(t *testing.T, f *forkFixture, face *mcpFace) (rafiki
 
 func TestMemoryLifecycleMountedLiftPartitionsReceipts(t *testing.T) {
 	for _, tc := range []struct {
-		name                       string
-		ordinary                   int
-		anchor, rollback, rejected bool
+		name                           string
+		ordinary                       int
+		anchor, rollback, inboxFailure bool
 	}{
-		{"anchor-only", 0, true, false, false}, {"ordinary-only", 100, false, false, false}, {"mixed", 99, true, false, false}, {"rolled-back", 1, true, true, false}, {"burst-refused", 100, true, false, true},
+		{"anchor-only", 0, true, false, false}, {"ordinary-only", 101, false, false, false}, {"mixed", 101, true, false, false}, {"rolled-back", 1, true, true, false}, {"inbox-failure", 1, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newForkFixture(t)
@@ -52,14 +60,31 @@ func TestMemoryLifecycleMountedLiftPartitionsReceipts(t *testing.T) {
 			defer cancel()
 			ck := assert.NewAborting(t)
 			f.ctrl.st.Insert(&childstore.Session{ChildID: "c_child", OwnerUserID: f.owner, Kind: protocol.KindFundi})
+			watches := memwatchdb.New(f.pool)
+			foreign := insertOwnerUser(t, f.pool, "foreign", false)
+			for _, w := range []struct{ id, owner, prefix string }{
+				{"matched", f.owner, "projects.demo.notes"}, {"matched", f.owner, "projects"},
+				{"unrelated", f.owner, "projects.demo.notes2"}, {"foreign", foreign, "projects"},
+				{"exited", f.owner, "projects"}, {"closed", f.owner, "projects"},
+			} {
+				f.child(t, w.id, "", "", w.owner, "")
+				_, err := watches.Add(ctx, w.owner, w.id, w.prefix)
+				ck.NoError(err)
+			}
+			_, err := f.pool.Exec(ctx, `UPDATE conversations.child SET status='exited' WHERE child_id='exited'; UPDATE conversations.memory_watch SET closed_at=now() WHERE child_id='closed'`)
+			ck.NoError(err)
 			// Exercise the production queue writer with a stationary consumer to pin
-			// the true burst size and exact queued ordinary keys without sleeps.
-			f.ctrl.watchQueue = make(chan recall.Change, 1024)
+			// actual saturated volatile buffer without sleeps.
+			f.ctrl.watchRefreshWake = make(chan struct{}, 1)
+			f.ctrl.watchQueue = make(chan recall.Change, watchQueueCapacity)
+			for range cap(f.ctrl.watchQueue) {
+				f.ctrl.watchQueue <- recall.Change{Name: "prefilled"}
+			}
 			raw := recalldb.New(f.pool)
 			f.ctrl.recall = &recallRuntime{render: raw, st: recall.Observing(raw, f.ctrl.publishTreeChange)}
 			client, _ := mountedMemoryLifecycle(t, f, nil)
 			const root = "projects.demo"
-			_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT $1::uuid,'projects.demo.notes','m-'||g,'body' FROM generate_series(1,$2::int) g`, f.owner, tc.ordinary)
+			_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT $1::uuid,'projects.demo.notes','m-'||g,'body' FROM generate_series(1,$2::int) g`, f.owner, tc.ordinary)
 			ck.NoError(err)
 			count := tc.ordinary
 			if tc.anchor {
@@ -70,6 +95,11 @@ func TestMemoryLifecycleMountedLiftPartitionsReceipts(t *testing.T) {
 			if tc.rollback {
 				_, err = f.pool.Exec(ctx, `CREATE FUNCTION conversations.fail_lifecycle_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'private commit failure'; END $$;
    CREATE CONSTRAINT TRIGGER fail_lifecycle_delete AFTER UPDATE ON conversations.memory DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD.deleted_at IS NULL AND NEW.deleted_at IS NOT NULL) EXECUTE FUNCTION conversations.fail_lifecycle_delete()`)
+				ck.NoError(err)
+			}
+			if tc.inboxFailure {
+				_, err = f.pool.Exec(ctx, `CREATE FUNCTION conversations.fail_lifecycle_inbox() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'private commit failure'; END $$;
+                CREATE TRIGGER fail_lifecycle_inbox BEFORE INSERT ON conversations.agent_inbox FOR EACH ROW EXECUTE FUNCTION conversations.fail_lifecycle_inbox()`)
 				ck.NoError(err)
 			}
 			open := func(token string) *connect.ServerStreamForClient[pb.TreeChange] {
@@ -85,11 +115,9 @@ func TestMemoryLifecycleMountedLiftPartitionsReceipts(t *testing.T) {
 			ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
 			result, err := client.DeleteMemoryTree(ctx, memoryBearer(proxyUserToken, deleteReq))
 			switch {
-			case tc.rollback:
+			case tc.rollback || tc.inboxFailure:
 				ck.Eq(connect.CodeInternal, connect.CodeOf(err))
 				ck.NotStrContains(err.Error(), "private commit failure")
-			case tc.rejected:
-				ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
 			default:
 				ck.NoError(err)
 				ck.Eq(int32(count), result.Msg.GetDeleted())
@@ -101,7 +129,10 @@ func TestMemoryLifecycleMountedLiftPartitionsReceipts(t *testing.T) {
 			_, err = client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: root + ".notes", Name: "barrier", Body: "end"}))
 			ck.NoError(err)
 			n := tc.ordinary
-			if tc.rollback || tc.rejected {
+			if tc.rollback || tc.inboxFailure {
+				var live int
+				ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE deleted_at IS NULL AND name <> 'barrier'`).Scan(&live))
+				ck.Eq(count, live)
 				n = 0
 				count = 0
 			}
@@ -128,17 +159,49 @@ func TestMemoryLifecycleMountedLiftPartitionsReceipts(t *testing.T) {
 				ck.True(w.s.Receive(), "%v", w.s.Err())
 				ck.Eq("barrier", w.s.Msg().GetName())
 			}
-			ck.Eq(n+1, len(f.ctrl.watchQueue))
-			seen := make(map[string]bool)
-			for range n {
-				ch := <-f.ctrl.watchQueue
-				ck.Eq("delete", ch.Op)
-				ck.Eq(root+".notes", ch.Path)
-				ck.Eq("", ch.FirstLine)
-				ck.False(seen[ch.Name])
-				seen[ch.Name] = true
+			ck.Eq(watchQueueCapacity, len(f.ctrl.watchQueue))
+			wantWake := 1
+			if n == 0 {
+				wantWake = 0
 			}
-			ck.Eq("barrier", (<-f.ctrl.watchQueue).Name)
+			ck.Eq(wantWake, len(f.ctrl.watchRefreshWake))
+			for range cap(f.ctrl.watchQueue) {
+				ck.Eq("prefilled", (<-f.ctrl.watchQueue).Name)
+			}
+			store := inboxStore(f.pool)
+			for _, id := range []string{"matched", "unrelated", "foreign", "exited", "closed"} {
+				rows, err := store.Pending(ctx, id)
+				ck.NoError(err)
+				if id == "matched" && n > 0 {
+					ck.Len(rows, 1)
+					ck.Eq(memwatchdb.LifecycleRefreshText, rows[0].Text)
+					ck.Eq(inbox.MemoryRefreshKey, rows[0].Key)
+				} else {
+					ck.Len(rows, 0)
+				}
+			}
+			if n > 0 {
+				// New controller/queue and no process-local wake: a different daemon can
+				// discover the committed rows, and repeated reconciliation cannot insert rows.
+				restarted := newTestController(t)
+				restarted.daemonID = ""
+				restarted.st.Insert(&childstore.Session{ChildID: "matched", OwnerUserID: f.owner, Kind: protocol.KindFundi})
+				var deliveries []inbox.Batch
+				restarted.inbox = inbox.NewQueue(inbox.QueueConfig{Store: store, Batch: inbox.BatchConfig{MaxFragments: 1, MaxBytesPerFlush: 1}, Deliver: func(_ context.Context, b inbox.Batch) (bool, error) {
+					deliveries = append(deliveries, b)
+					return false, nil
+				}})
+				// Fill the ordinary inbox batch too: it cannot omit the refresh.
+				_, err = restarted.inbox.Accept(ctx, inbox.Inbound{ChildID: "matched", Source: "memory", Key: "ordinary", Text: strings.Repeat("x", 50)})
+				ck.NoError(err)
+				restarted.reconcileLifecycleRefresh(ctx, watches)
+				restarted.reconcileLifecycleRefresh(ctx, watches)
+				ck.Len(deliveries, 2)
+				ck.EqDeep([]string{memwatchdb.LifecycleRefreshText}, deliveries[0].Frags)
+				var total int
+				ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.agent_inbox WHERE child_id='matched' AND coalesce_key=$1`, inbox.MemoryRefreshKey).Scan(&total))
+				ck.Eq(1, total)
+			}
 		})
 	}
 }
@@ -213,4 +276,173 @@ func TestMemoryLifecycleMountedNamespaceTimeoutAndLargeCleanup(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq(int32(5000), r.Msg.GetDeleted())
 	ck.True(r.Msg.GetBatchId() != "")
+}
+
+func TestMemoryLifecycleMountedLargeRenameInverseRestoreAndWatchOverflow(t *testing.T) {
+	f := newForkFixture(t)
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	raw := recalldb.New(f.pool)
+	f.ctrl.recall = &recallRuntime{render: raw, st: recall.Observing(raw, f.ctrl.publishTreeChange)}
+	client, _ := mountedMemoryLifecycle(t, f, nil)
+	watches := memwatchdb.New(f.pool)
+	for _, scope := range []string{"projects.old", "projects.new"} {
+		f.child(t, scope, "", "", f.owner, "")
+		_, err := watches.Add(ctx, f.owner, scope, scope)
+		ck.NoError(err)
+	}
+	const n = treeSubscriberCapacity + 1
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT $1::uuid,CASE WHEN g=1 THEN 'projects.old.narrow'::ltree ELSE 'projects.old.rest'::ltree END,'m-'||g,'secret' FROM generate_series(1,$2::int) g`, f.owner, n)
+	ck.NoError(err)
+	open := func(prefix string) *connect.ServerStreamForClient[pb.TreeChange] {
+		s, err := client.WatchTree(ctx, memoryBearer(proxyUserToken, &pb.WatchTreeRequest{Prefix: prefix}))
+		ck.NoError(err)
+		_ = s.ResponseHeader()
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	broad, narrow := open("projects.old"), open("projects.old.narrow")
+	moved, err := client.MoveMemoryTree(ctx, memoryBearer(proxyUserToken, &pb.MoveMemoryTreeRequest{Source: "projects.old", Destination: "projects.new", LiftCaps: new(true)}))
+	ck.NoError(err)
+	ck.Eq(int64(n), moved.Msg.GetMovedMemories())
+	ck.False(broad.Receive())
+	ck.Eq(connect.CodeResourceExhausted, connect.CodeOf(broad.Err()))
+	ck.True(narrow.Receive())
+	ck.Eq("delete", narrow.Msg().GetOp())
+	ck.Eq("m-1", narrow.Msg().GetName())
+	inverse := &pb.MoveMemoryTreeRequest{InverseBatchId: moved.Msg.GetBatchId()}
+	refused, err := client.MoveMemoryTree(ctx, memoryBearer(proxyUserToken, inverse))
+	ck.NoError(err)
+	ck.Eq(int64(0), refused.Msg.GetMovedMemories())
+	ck.Eq(pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_CAP, refused.Msg.GetConflicts()[0].GetKind())
+	inverse.LiftCaps = new(true)
+	back, err := client.MoveMemoryTree(ctx, memoryBearer(proxyUserToken, inverse))
+	ck.NoError(err)
+	ck.Eq(int64(n), back.Msg.GetMovedMemories())
+	deleted, err := client.DeleteMemoryTree(ctx, memoryBearer(proxyUserToken, &pb.DeleteMemoryTreeRequest{Path: "projects.old", ExpectCount: new(int32(n)), LiftCaps: new(true)}))
+	ck.NoError(err)
+	ck.Eq(int32(n), deleted.Msg.GetDeleted())
+	restored, err := client.RestoreMemory(ctx, memoryBearer(proxyUserToken, &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_BatchId{BatchId: deleted.Msg.GetBatchId()}}))
+	ck.NoError(err)
+	ck.Eq(int64(n), restored.Msg.GetRestored())
+	for id, want := range map[string]int{"projects.old": 4, "projects.new": 2} {
+		rows, err := inboxStore(f.pool).Pending(ctx, id)
+		ck.NoError(err)
+		ck.Len(rows, want)
+		for _, row := range rows {
+			ck.Eq(memwatchdb.LifecycleRefreshText, row.Text)
+		}
+		batches := inbox.Coalesce(rows, inbox.BatchConfig{})
+		ck.Len(batches, 1)
+		ck.Len(batches[0].Frags, 1)
+	}
+}
+
+func TestMemoryLifecycleWatchHardFullHasNoPartialBatch(t *testing.T) {
+	var bus treeSubscriptions
+	actor := recall.Actor{Kind: recall.ActorHuman, OwnerUserID: "owner"}
+	full, stop := bus.subscribeActor(actor, "projects")
+	defer stop()
+	for range treeSubscriberCapacity {
+		bus.publish(recall.Change{OwnerUserID: "owner", Path: "projects.p", Name: "previous"})
+	}
+	exact, cancel := bus.subscribeActor(actor, "projects.p.narrow")
+	defer cancel()
+	batch := []recall.Change{{OwnerUserID: "owner", Path: "projects.p.narrow", Name: "a"}, {OwnerUserID: "owner", Path: "projects.p.narrow", Name: "b"}}
+	done := make(chan struct{})
+	go func() { bus.publishBatch(batch); close(done) }()
+	<-done
+	ck := assert.NewAborting(t)
+	select {
+	case <-full.dropped:
+	default:
+		t.Fatal("full subscriber not disconnected")
+	}
+	ck.Eq(treeSubscriberCapacity, len(full.changes))
+	for range treeSubscriberCapacity {
+		ck.Eq("previous", (<-full.changes).Name)
+	}
+	ck.Eq(2, len(exact.changes))
+	ck.Eq("a", (<-exact.changes).Name)
+	ck.Eq("b", (<-exact.changes).Name)
+}
+
+// Kill the process at the commit/wake seam; no Go cleanup or observer runs.
+func TestMemoryLifecycleRefreshSurvivesProcessDeath(t *testing.T) {
+	const marker = "RAFIKI_TEST_LIFECYCLE_CRASH_DB"
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	ck := assert.NewAborting(t)
+	if name := os.Getenv(marker); name != "" {
+		cfg, err := pgxpool.ParseConfig(os.Getenv("RAFIKI_TEST_DSN"))
+		ck.NoError(err)
+		ck.Eq("127.0.0.1", cfg.ConnConfig.Host)
+		ck.Eq(uint16(5434), cfg.ConnConfig.Port)
+		ck.Eq("rafiki_test", cfg.ConnConfig.Database)
+		ck.True(strings.HasPrefix(name, "rafiki_close_stamp_"))
+		cfg.ConnConfig.Database = name
+		cfg.MaxConns = 1
+		pool, err := pgxpool.NewWithConfig(ctx, cfg)
+		ck.NoError(err)
+		actor := recall.Actor{Kind: recall.ActorHuman, OwnerUserID: os.Getenv(marker + "_OWNER")}
+		r, _, err := recalldb.New(pool).DeleteMemoryTreeLifecycle(recall.WithActor(ctx, actor), "projects.crash.notes", new(int32(1)), true)
+		ck.NoError(err)
+		ck.Eq(int64(1), r.Memories)
+		ck.NoError(syscall.Kill(os.Getpid(), syscall.SIGKILL))
+		t.Fatal("failed to crash")
+	}
+	f := newForkFixture(t)
+	w := memwatchdb.New(f.pool)
+	for id, prefix := range map[string]string{"writer": "projects.crash.other", "peer": "projects.crash"} {
+		f.child(t, id, "", "", f.owner, "")
+		_, err := w.Add(ctx, f.owner, id, prefix)
+		ck.NoError(err)
+	}
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES($1::uuid,'projects.crash.notes','entry','private')`, f.owner)
+	ck.NoError(err)
+	// A nonempty writer is only possible at the enlistment boundary here:
+	// a named human at the public lifecycle ingress has no child ID. Use a
+	// real matching watch and roll back this independent transaction probe.
+	_, err = w.Add(ctx, f.owner, "writer", "projects.crash")
+	ck.NoError(err)
+	tx, err := f.pool.Begin(ctx)
+	ck.NoError(err)
+	defer tx.Rollback(context.Background())
+	ck.NoError(memwatchdb.EnlistLifecycleRefresh(ctx, tx, f.owner, "writer", []recall.Change{{Kind: "memory", Path: "projects.crash.notes", Name: "entry"}}))
+	var recipients []string
+	ck.NoError(tx.QueryRow(ctx, `SELECT array_agg(child_id ORDER BY child_id) FROM conversations.agent_inbox`).Scan(&recipients))
+	ck.EqDeep([]string{"peer"}, recipients)
+	ck.NoError(tx.Rollback(ctx))
+	ck.NoError(w.Remove(ctx, "writer", "projects.crash"))
+	exe, err := os.Executable()
+	ck.NoError(err)
+	process := exec.CommandContext(ctx, exe, "-test.run=^TestMemoryLifecycleRefreshSurvivesProcessDeath$")
+	process.Env = append(os.Environ(), marker+"="+f.pool.Config().ConnConfig.Database, marker+"_OWNER="+f.owner)
+	output, err := process.CombinedOutput()
+	ee, ok := err.(*exec.ExitError)
+	ck.True(ok, "%v: %s", err, output)
+	ck.Eq(syscall.SIGKILL, ee.Sys().(syscall.WaitStatus).Signal(), "%s", output)
+	ck.NoError(ctx.Err())
+	var tombstones int
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE owner_user_id=$1::uuid AND deleted_at IS NOT NULL`, f.owner).Scan(&tombstones))
+	ck.Eq(1, tombstones)
+	store := inboxStore(f.pool)
+	writerRows, err := store.Pending(ctx, "writer")
+	ck.NoError(err)
+	ck.Len(writerRows, 0)
+	f.ctrl.daemonID = ""
+	f.ctrl.st.Insert(&childstore.Session{ChildID: "peer", Kind: protocol.KindFundi, OwnerUserID: f.owner})
+	delivered := 0
+	f.ctrl.inbox = inbox.NewQueue(inbox.QueueConfig{Store: store, Deliver: func(_ context.Context, b inbox.Batch) (bool, error) {
+		delivered++
+		ck.EqDeep([]string{memwatchdb.LifecycleRefreshText}, b.Frags)
+		return false, nil
+	}})
+	var concurrent sync.WaitGroup
+	for range 2 {
+		concurrent.Go(func() { f.ctrl.reconcileLifecycleRefresh(ctx, w) })
+	}
+	concurrent.Wait()
+	ck.Eq(1, delivered)
 }

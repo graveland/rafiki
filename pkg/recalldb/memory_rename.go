@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"go.graveland.dev/rafiki/pkg/memwatchdb"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/tasks"
 	"go.graveland.dev/rafiki/pkg/tasksdb"
@@ -107,13 +108,13 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 		}
 		limit := lifecycleCap
 		if spec.LiftCaps {
-			limit = lifecycleNoticeCap
+			limit = -1
 		}
 		movedTasks, occupiedTasks, err := tasksdb.PlanRenameTx(ctx, tx, owner, source, destination, limit)
 		if err != nil {
 			return err
 		}
-		if len(movedTasks) > limit {
+		if limit >= 0 && len(movedTasks) > limit {
 			r.Conflicts = []recall.MemoryConflict{{Kind: recall.ConflictCap}}
 			return nil
 		}
@@ -130,9 +131,13 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 			r.Conflicts = []recall.MemoryConflict{{Kind: kind}}
 			return nil
 		}
-		limit -= len(movedTasks)
+		var fetchLimit *int
+		if limit >= 0 {
+			limit -= len(movedTasks)
+			fetchLimit = new(limit + 1)
+		}
 		// Count cheaply and lock the two tables together in UUID order.
-		idRows, err := tx.Query(ctx, `SELECT id::text FROM conversations.memory WHERE owner_user_id=$1::uuid AND path <@ $2::ltree AND deleted_at IS NULL ORDER BY id LIMIT $3`, owner, source, limit+1)
+		idRows, err := tx.Query(ctx, `SELECT id::text FROM conversations.memory WHERE owner_user_id=$1::uuid AND path <@ $2::ltree AND deleted_at IS NULL ORDER BY id LIMIT $3`, owner, source, fetchLimit)
 		if err != nil {
 			return err
 		}
@@ -140,7 +145,7 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 		if err != nil {
 			return err
 		}
-		if len(ids) > limit {
+		if limit >= 0 && len(ids) > limit {
 			r.Conflicts = []recall.MemoryConflict{{Kind: recall.ConflictCap}}
 			return nil
 		}
@@ -163,7 +168,7 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 		if err != nil {
 			return err
 		}
-		if len(ms) > limit {
+		if limit >= 0 && len(ms) > limit {
 			r.Conflicts = []recall.MemoryConflict{{Kind: recall.ConflictCap}}
 			return nil
 		}
@@ -279,6 +284,9 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 		r.BatchID = batch.String()
 		r.Memories = int64(len(ms))
 		r.Tasks = int64(len(movedTasks))
+		if spec.LiftCaps {
+			return memwatchdb.EnlistLifecycleRefresh(ctx, tx, owner, a.ChildID, changes)
+		}
 		return nil
 	})
 	if err != nil {

@@ -641,7 +641,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	// budget tree.
 	toolset := mcpToolset(opts, f.logger)
 	if id.IsUserCredential() && ctrl.recall != nil {
-		if lifecycle, ok := recall.ObservedMemoryLifecycle(ctrl.recall.st); ok {
+		if lifecycle, ok := recall.ObservedMemoryLifecycleBatch(ctrl.recall.st, ctrl.publishLifecycleChanges); ok {
 			toolset = append(toolset, mcpMemoryMoveTree{connectMemoryLifecycle{ctrl, lifecycle}, ctrl.memoryIngressActor(r.Context(), recall.ActorTopLevelAgent)})
 		}
 	}

@@ -27,12 +27,16 @@ func PlanRenameTx(ctx context.Context, tx pgx.Tx, owner, source, destination str
 	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.tasks WHERE owner_user_id=$1::uuid AND scope <@ $2::ltree)`, owner, destination).Scan(&occupied); err != nil || occupied {
 		return
 	}
-	rows, err := tx.Query(ctx, `SELECT id::text,scope::text,handle::text,coalesce(name,''),content,move_revision FROM conversations.tasks WHERE owner_user_id=$1::uuid AND scope <@ $2::ltree ORDER BY id LIMIT $3`, owner, source, limit+1)
+	var fetchLimit *int
+	if limit >= 0 {
+		fetchLimit = new(limit + 1)
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text,scope::text,handle::text,coalesce(name,''),content,move_revision FROM conversations.tasks WHERE owner_user_id=$1::uuid AND scope <@ $2::ltree ORDER BY id LIMIT $3`, owner, source, fetchLimit)
 	if err != nil {
 		return nil, false, err
 	}
 	list, err = pgx.CollectRows(rows, pgx.RowToStructByPos[RenameMember])
-	if err != nil || len(list) > limit {
+	if err != nil || (limit >= 0 && len(list) > limit) {
 		return
 	}
 	scopes := []string{source, destination}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"go.graveland.dev/rafiki/pkg/memwatchdb"
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
@@ -93,7 +94,7 @@ func scanLifecycleMemory(row pgx.CollectableRow) (m lifecycleMemory, err error) 
 const lifecycleMemoryColumns = memoryColumns + pendingColumns + `,coalesce(moved_to_memory_id::text,''),coalesce(delete_batch_id::text,'')`
 
 func canonicalLifecycleIDs(ids []string) ([]string, error) {
-	out := make([]string, 0, min(len(ids), lifecycleNoticeCap))
+	out := make([]string, 0, min(len(ids), lifecycleCap))
 	seen := make(map[uuid.UUID]bool)
 	for _, id := range ids {
 		u, e := uuid.Parse(id)
@@ -103,9 +104,6 @@ func canonicalLifecycleIDs(ids []string) ([]string, error) {
 		if !seen[u] {
 			out = append(out, u.String())
 			seen[u] = true
-		}
-		if len(out) > lifecycleNoticeCap {
-			return nil, recall.ErrLifecycleConflict
 		}
 	}
 	return out, nil
@@ -140,7 +138,7 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 		rows, err := tx.Query(ctx, `SELECT `+lifecycleMemoryColumns+` FROM conversations.memory
  WHERE owner_user_id=$1::uuid AND deleted_at IS NOT NULL AND restored_to_memory_id IS NULL
  AND ((NOT $2 AND id=$3) OR ($2 AND delete_batch_id=$3)) AND (cardinality($4::text[])=0 OR id=ANY($4::text[]::uuid[]))
- ORDER BY id LIMIT $5 FOR UPDATE`, owner, group, target, selected, lifecycleNoticeCap+1)
+ ORDER BY id FOR UPDATE`, owner, group, target, selected)
 		if err != nil {
 			return recall.Memory{}, err
 		}
@@ -150,10 +148,6 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 		}
 		if len(ms) == 0 || (len(selected) > 0 && len(ms) != len(selected)) {
 			return recall.Memory{}, recall.ErrNotFound
-		}
-		if len(ms) > lifecycleNoticeCap {
-			r.Conflicts = []recall.MemoryConflict{{Kind: recall.ConflictCap}}
-			return recall.Memory{}, nil
 		}
 		keys := make(map[recall.MemoryKey]bool)
 		anchors := newIdentityBatch()
@@ -232,6 +226,9 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 		}
 		r.Memories = int64(len(ms))
 		r.BatchID = ms[0].batch
+		if len(ms) > lifecycleCap {
+			return recall.Memory{}, memwatchdb.EnlistLifecycleRefresh(ctx, tx, owner, a.ChildID, changes)
+		}
 		return recall.Memory{}, nil
 	})
 	if err != nil {

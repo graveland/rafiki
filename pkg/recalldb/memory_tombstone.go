@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"go.graveland.dev/rafiki/pkg/memwatchdb"
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
@@ -164,10 +165,6 @@ func (s *Store) DeleteMemoryTreeWithKeys(ctx context.Context, owner, path string
 
 const lifecycleCap = 25
 
-// The burst budget applies even to a named human: split project deletes into
-// subtrees or use selected IDs. Aggregate-only roots do not need this budget.
-const lifecycleNoticeCap = 100
-
 func treeEndpoint(a recall.Actor, path string) error {
 	if err := recall.ValidPath(path); err != nil {
 		return err
@@ -219,7 +216,7 @@ func (s *Store) deleteMemoryTree(ctx context.Context, owner, path string, expect
 		if count > math.MaxInt32 {
 			return recall.Memory{}, recall.ErrDeleteCountOutOfRange
 		}
-		if (!lift && count > lifecycleCap) || (recall.TreeDeleteNeedsMemberNotices(path) && count > lifecycleNoticeCap) {
+		if !lift && count > lifecycleCap {
 			return recall.Memory{}, recall.ErrLifecycleConflict
 		}
 		rows, err := lockDeleteRows(ctx, tx, b.String(), b.args...)
@@ -232,6 +229,9 @@ func (s *Store) deleteMemoryTree(ctx context.Context, owner, path string, expect
 		r.BatchID, keys, err = deleteGuardedRows(ctx, tx, owner, a, rows)
 		if err == nil {
 			r.Memories = count
+			if lift {
+				err = memwatchdb.EnlistLifecycleRefresh(ctx, tx, owner, a.ChildID, recall.MemoryDeleteChanges(keys))
+			}
 		}
 		return recall.Memory{}, err
 	})
@@ -258,7 +258,7 @@ func (s *Store) deleteMemories(ctx context.Context, owner string, ids []string, 
 	if legacy && len(ids) > lifecycleCap {
 		return r, nil, recall.ErrLifecycleConflict
 	}
-	valid := make([]uuid.UUID, 0, min(len(ids), lifecycleNoticeCap))
+	valid := make([]uuid.UUID, 0, min(len(ids), lifecycleCap))
 	seen := make(map[uuid.UUID]bool)
 	bad := false
 	for _, id := range ids {
@@ -270,9 +270,6 @@ func (s *Store) deleteMemories(ctx context.Context, owner string, ids []string, 
 		if !seen[u] {
 			valid = append(valid, u)
 			seen[u] = true
-		}
-		if len(valid) > lifecycleNoticeCap {
-			return r, nil, recall.ErrLifecycleConflict
 		}
 	}
 	_, err = s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
@@ -317,6 +314,9 @@ func (s *Store) deleteMemories(ctx context.Context, owner string, ids []string, 
 		r.BatchID, keys, err = deleteGuardedRows(ctx, tx, owner, a, rows)
 		if err == nil {
 			r.Memories = int64(len(keys))
+			if lift {
+				err = memwatchdb.EnlistLifecycleRefresh(ctx, tx, owner, a.ChildID, recall.MemoryDeleteChanges(keys))
+			}
 		}
 		return recall.Memory{}, err
 	})

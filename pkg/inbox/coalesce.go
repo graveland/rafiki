@@ -2,7 +2,14 @@
 
 package inbox
 
-import "fmt"
+import (
+	"fmt"
+
+	"go.graveland.dev/rafiki/pkg/inject"
+)
+
+// MemoryRefreshKey is outside the key space of ordinary tree fragments.
+const MemoryRefreshKey = "!lifecycle-refresh"
 
 // BatchConfig caps one delivered batch. Zero means unlimited for both fields.
 type BatchConfig struct {
@@ -56,8 +63,12 @@ func Coalesce(rows []Inbound, cfg BatchConfig) []Batch {
 		unkeyed  []string
 		attached []Attachment
 	}
-	groups := make(map[string]*group)
-	var groupOrder []string
+	type groupKey struct {
+		source  string
+		refresh bool
+	}
+	groups := make(map[groupKey]*group)
+	var groupOrder []groupKey
 
 	for _, r := range rows {
 		if r.Source == "" {
@@ -69,11 +80,14 @@ func Coalesce(rows []Inbound, cfg BatchConfig) []Batch {
 			out = append(out, b)
 			continue
 		}
-		g := groups[r.Source]
+		// Keep refreshes in their own coalescing group so a full ordinary
+		// memory batch cannot account for one without delivering its text.
+		k := groupKey{r.Source, r.Source == string(inject.KindMemory) && r.Key == MemoryRefreshKey}
+		g := groups[k]
 		if g == nil {
 			g = &group{mode: ModePrompt, keyed: make(map[string]string)}
-			groups[r.Source] = g
-			groupOrder = append(groupOrder, r.Source)
+			groups[k] = g
+			groupOrder = append(groupOrder, k)
 		}
 		g.ids = append(g.ids, r.ID)
 		g.attached = append(g.attached, r.Attachments...)
@@ -93,19 +107,22 @@ func Coalesce(rows []Inbound, cfg BatchConfig) []Batch {
 		g.unkeyed = append(g.unkeyed, r.Text)
 	}
 
-	for _, source := range groupOrder {
-		g := groups[source]
+	for _, k := range groupOrder {
+		g := groups[k]
 		var frags []string
 		for _, k := range g.keyOrder {
 			frags = append(frags, g.keyed[k])
 		}
 		frags = append(frags, g.unkeyed...)
+		if !k.refresh {
+			frags = applyCaps(frags, cfg)
+		}
 		out = append(out, Batch{
 			ChildID:     rows[0].ChildID,
 			Mode:        g.mode,
-			Source:      source,
+			Source:      k.source,
 			IDs:         g.ids,
-			Frags:       applyCaps(frags, cfg),
+			Frags:       frags,
 			Attachments: g.attached,
 		})
 	}

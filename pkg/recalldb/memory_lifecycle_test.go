@@ -125,8 +125,9 @@ func TestMemoryLifecycleLiftBudgetAndHiddenIDs(t *testing.T) {
 	c.NoError(err)
 	foreign, err := s.PutProjectIdentity(humanMemoryContext(t.Context(), other), recall.ProjectIdentity{Slug: "p"})
 	c.NoError(err)
+	const liftedMembers = 101
 	var ids []string
-	for i := range lifecycleNoticeCap {
+	for i := range liftedMembers {
 		m, err := s.PutMemory(human, owner, recall.Memory{Path: "projects.p", Name: fmt.Sprint(i), Body: "x"}, recall.PutOpts{})
 		c.NoError(err)
 		ids = append(ids, m.ID)
@@ -150,12 +151,10 @@ func TestMemoryLifecycleLiftBudgetAndHiddenIDs(t *testing.T) {
 
 	_, _, err = s.DeleteMemoriesLifecycle(a, ids[:1], true)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
-	_, _, err = s.DeleteMemoryTreeLifecycle(human, "projects", new(int32(lifecycleNoticeCap+1)), true)
-	c.ErrorIs(err, recall.ErrLifecycleConflict)
 	r, keys, err := s.DeleteMemoriesLifecycle(human, ids, true)
 	c.NoError(err)
-	c.Eq(int64(lifecycleNoticeCap), r.Memories)
-	c.Len(keys, lifecycleNoticeCap)
+	c.Eq(int64(liftedMembers), r.Memories)
+	c.Len(keys, liftedMembers)
 }
 
 func TestMemoryLifecycleRestoreRechecksRecreatedKey(t *testing.T) {

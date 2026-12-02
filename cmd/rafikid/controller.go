@@ -489,6 +489,7 @@ type Controller struct {
 
 	watches           memwatch.Store
 	watchQueue        chan recall.Change
+	watchRefreshWake  chan struct{}
 	watchWg           sync.WaitGroup
 	treeSubscriptions treeSubscriptions
 	// daemonZone is the daemon's own IANA zone, resolved once at startup

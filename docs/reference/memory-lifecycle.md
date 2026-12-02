@@ -45,11 +45,21 @@ resolves handles and aliases in the same transaction that changes task state
 and saves resolution memories. Control's status-only task update shares the
 lock but has no resolution field. The in-memory task ledger does not open a
 PostgreSQL connection. Refusals, rollbacks and pending proposals do not publish content notices.
-The project roots `projects` and `projects.<slug>` emit exact per-key delete
-notices from the committed receipt; anchor keys are human-only. Other delete
-trees emit an aggregate root notice. An individual operation emitting per-key
-notices is bounded to 100 members even with lift (at most 200 events for a move).
-For larger project cleanup use child prefixes or select ID batches of up to 100;
-aggregate-only tree deletion may lift beyond 100. If a lock or statement times
-out, inspect the current tree before attempting a narrower cleanup. A timed-out
-mutation is never automatically retried.
+Small non-lift deletes of `projects` and `projects.<slug>` emit exact per-key
+notices from the committed receipt; anchor keys are human-only. Other small
+non-lift tree deletes keep the aggregate root notice. For lifted operations
+and restores of more than 25 memories, persistent child watches instead get a
+fixed refresh prompt, with no member text, keys, counts, or writer. For each
+operation, one inbox row per affected live, same-owner child is enlisted in the
+mutation transaction; multiple matching prefixes do not multiply rows. Matching
+uses the actual visible affected paths (both endpoints of a rename), not the
+operation root. Wake failures do not undo committed writes: the daemon reconciles
+pending refreshes, and normal durable inbox replay handles restart. Pending
+refreshes coalesce at delivery and are not subject to ordinary fragment caps.
+
+WatchTree reserves room for the complete matching visible batch. When there is
+not enough room, it disconnects with ResourceExhausted and the client must
+resnapshot. The normal 25-row mutation cap has no secondary human-lift cap.
+Undo above 25 memories plus tasks requires its own explicit `lift_caps`; it
+never inherits lift from the original operation. Inspect state after a timeout
+or ambiguous outcome; do not automatically retry a mutation.

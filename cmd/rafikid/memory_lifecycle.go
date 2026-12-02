@@ -25,7 +25,7 @@ var _ connectapi.MemoryLifecycleHandler = connectMemoryLifecycle{}
 func mountMemoryLifecycle(s *connectapi.Server, c *Controller) {
 	wireConnectMemory(s, c)
 	if c.recall != nil {
-		if st, ok := recall.ObservedMemoryLifecycle(c.recall.st); ok {
+		if st, ok := recall.ObservedMemoryLifecycleBatch(c.recall.st, c.publishLifecycleChanges); ok {
 			s.SetMemoryLifecycleHandler(connectMemoryLifecycle{c, st})
 		}
 	}
