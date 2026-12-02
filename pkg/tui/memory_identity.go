@@ -310,16 +310,18 @@ func (c *Cockpit) openMemoryTreeInverse() tea.Cmd {
 func (c *Cockpit) askMemoryTreeMove(req *pb.MoveMemoryTreeRequest, from, to string, memories, tasks int64) {
 	p, client := c.tree.panel, c.client
 	verb := "Move"
-	if req.GetInverseBatchId() != "" {
+	forward := req.GetInverseBatchId() == ""
+	p.status = "Incomplete client estimate: tasks and unloaded rows may be missing or out of date. This is not a daemon dry-run."
+	if !forward {
 		verb = "Reverse move"
+		p.status = "Counts from the prior move receipt, not a check of the current trees."
 	}
-	p.status = "Counts are from the displayed snapshot or move receipt. The daemon checks count, membership and conflicts at commit."
+	p.status += " The daemon checks count and conflicts before committing."
 	if strings.HasPrefix(from, "projects.") {
 		p.status += " Live agents using the old slug can recreate it and split ledgers; check them before moving."
 	}
-	p.confirm = fmt.Sprintf("%s %s → %s (%d memories + %d tasks), lift normal caps? y/n", verb, from, to, memories, tasks)
-	req.ExpectCount = new(memories + tasks)
-	p.commit = func() tea.Cmd {
+	preview := fmt.Sprintf("%s %s → %s (%d memories + %d tasks)", verb, from, to, memories, tasks)
+	commit := func() tea.Cmd {
 		return c.memoryPanelCmd(true, func(ctx context.Context) func() tea.Cmd {
 			r, err := client.MoveMemoryTree(ctx, connect.NewRequest(req))
 			return func() tea.Cmd {
@@ -342,5 +344,23 @@ func (c *Cockpit) askMemoryTreeMove(req *pb.MoveMemoryTreeRequest, from, to stri
 				return nil
 			}
 		})
+	}
+	arm := func() tea.Cmd {
+		// The estimate is only a CAS input, never a read-only probe or an
+		// authoritative count. Forward moves arm only after explicit opt-in.
+		req.ExpectCount = new(memories + tasks)
+		if forward {
+			p.confirm = fmt.Sprintf("%s using estimate %d as the count guard; lift normal caps? y/n", preview, *req.ExpectCount)
+		} else {
+			p.confirm = preview + " from the prior receipt; lift normal caps? y/n"
+		}
+		p.commit = commit
+		return nil
+	}
+	if forward {
+		p.confirm = preview + " — incomplete estimate. e use estimate as the count guard; Esc cancels"
+		p.confirmKey, p.commit = "e", arm
+	} else {
+		arm()
 	}
 }

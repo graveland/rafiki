@@ -246,10 +246,12 @@ selected row as a different `path/name`. Confirm with `y`. A conflict leaves
 the whole selection unchanged; choose another destination or a smaller
 selection. A move’s source tombstone is not an undo while its destination is
 live. Select a path and press `M` to enter a new subtree destination. Review
-the displayed counts before confirming; they are based on the tree snapshot,
-and the daemon checks for conflicts and a changed count atomically. `U`
-previews the reverse move using its receipt in this cockpit session. The
-reverse refuses diverged trees. Agents still using the old project slug can
+the incomplete client estimate: tasks and unloaded rows may be missing or
+out of date. It is not a daemon dry-run. Press `e` to explicitly use the
+estimate as the expected count, then `y` to confirm. The daemon checks the
+count and conflicts atomically; a mismatch changes nothing and is not
+retried. `U` previews the reverse move using its receipt in this cockpit
+session, not current counts. The reverse refuses diverged trees. Agents still using the old project slug can
 recreate it and split the ledgers; inspect any daemon advisory after moving.
 A refused or unavailable privileged view is not an empty list.
 

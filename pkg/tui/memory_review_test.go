@@ -277,17 +277,31 @@ func TestMemoryLifecycleIdentityReplacesAndRetainsRejectedInput(t *testing.T) {
 
 func TestMemoryLifecycleMovePreviewAndInverse(t *testing.T) {
 	a := assert.NewAborting(t)
-	s := &memoryPanelControl{treeTestControl: treeTestControl{paths: []*pb.MemoryPath{{Path: "projects"}, {Path: "projects.alpha", Memories: 2, Tasks: 3}}}, moveResult: &pb.MoveMemoryTreeResponse{ActualCount: new(int64(0))}}
+	s := &memoryPanelControl{treeTestControl: treeTestControl{paths: []*pb.MemoryPath{{Path: "projects"}, {Path: "projects.alpha", Memories: 2, Tasks: 3}, {Path: "projects.alpha.unloaded", Memories: 6, Tasks: 7}}}, moveResult: &pb.MoveMemoryTreeResponse{ActualCount: new(int64(0))}}
 	c := memoryPanelFixture(t, s)
 	runTreeTestCmd(c, treeKey(c, 'l'))
 	treeKey(c, 'j')
 	preview := func() { treeKey(c, 'M'); c.treePrompt.input.SetValue("projects.beta"); treeKey(c, tea.KeyEnter) }
 	preview()
 	a.StrContains(c.View().Content, "2 memories + 3 tasks")
-	a.StrContains(c.View().Content, "old slug")
+	a.StrContains(c.View().Content, "Incomplete client estimate")
+	a.StrContains(c.View().Content, "tasks and unloaded rows")
+	a.StrContains(strings.Join(strings.Fields(c.View().Content), " "), "not a daemon dry-run")
+	a.StrContains(strings.Join(strings.Fields(c.View().Content), " "), "old slug")
 	a.Len(s.moves, 0)
+	a.Nil(treeKey(c, 'y'), "a bare yes cannot select the incomplete estimate")
+	a.Len(s.moves, 0)
+	treeKey(c, tea.KeyEscape)
+	preview()
+	a.Nil(treeKey(c, 'e'), "selecting the estimate only arms confirmation")
+	a.StrContains(c.View().Content, "using estimate 5 as the count guard")
+	a.Len(s.moves, 0)
+	a.Nil(c.tree.nodes["projects.beta"], "no optimistic move during preview")
 	runTreeTestCmd(c, treeKey(c, 'y'))
+	a.NotNil(s.moves[0].ExpectCount)
 	a.Eq(int64(5), s.moves[0].GetExpectCount())
+	a.NotNil(c.tree.nodes["projects.alpha"], "count conflict keeps source intact")
+	a.Nil(c.tree.nodes["projects.beta"], "count conflict installs no destination")
 	a.StrContains(c.View().Content, "Count changed to 0")
 	a.Nil(treeKey(c, 'y'))
 	a.Len(s.moves, 1)
@@ -295,6 +309,7 @@ func TestMemoryLifecycleMovePreviewAndInverse(t *testing.T) {
 	treeKey(c, tea.KeyEscape)
 	s.moveResult = &pb.MoveMemoryTreeResponse{BatchId: "receipt", MovedMemories: 2, MovedTasks: 3, Warnings: []string{"old slug is in use"}}
 	preview()
+	treeKey(c, 'e')
 	runTreeTestCmd(c, treeKey(c, 'y'))
 	a.StrContains(c.View().Content, "old slug is in use")
 	treeKey(c, tea.KeyEscape)

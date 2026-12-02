@@ -25,6 +25,7 @@ type memoryPanel struct {
 	busy, writing bool
 	cursor, top   int
 	confirm       string
+	confirmKey    string
 	commit        func() tea.Cmd
 	pendingDetail *rafikiv1.PendingMemory
 	trash         []*rafikiv1.MemoryTrashEntry
@@ -287,9 +288,12 @@ func (c *Cockpit) handleMemoryPanel(msg tea.KeyPressMsg) tea.Cmd {
 	p, k := c.tree.panel, msg.String()
 	switch {
 	case p.commit != nil:
-		f := p.commit
-		p.commit = nil
-		if k == "y" {
+		f, confirmKey := p.commit, p.confirmKey
+		p.commit, p.confirmKey = nil, ""
+		if confirmKey == "" {
+			confirmKey = "y"
+		}
+		if k == confirmKey {
 			return f()
 		}
 		return nil
