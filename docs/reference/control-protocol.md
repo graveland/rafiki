@@ -1252,12 +1252,25 @@ excluded from both global and batch trash listings and from restore, even if
 the replacement moves or is deleted;
 it can still establish divergence for an inverse rename. Restore returns
 `restored`, `batch_id`, and structured `conflicts`, with zero restored on any
-conflict; look up the destination key for the new ID. See [Memory lifecycle](memory-lifecycle.md).
+conflict; look up the destination key for the new ID. A task note is bound to
+its original owner, ledger and full hierarchical numeric task handle, not an
+alias or a parent handle. Restore cannot attach an ordinary memory to a task
+or detach or reattach a note. A missing or replaced task, or a task that
+moved after the note was deleted, makes the note `ineligible`.
+See [Memory lifecycle](memory-lifecycle.md).
 
 `MoveMemoryTree` takes `source` and `destination`, or `inverse_batch_id` as
 its target. Optional `expect_count` compares the total memories
 plus tasks (including explicit zero). It returns `moved_memories`, `moved_tasks`,
 `batch_id`, `conflicts`, `actual_count` on mismatch, and post-commit `warnings`.
+Both forward and inverse reject either endpoint at `child` or a descendant
+(`PermissionDenied`, including offline children), or at or below an interior
+`tasks` label (`FailedPrecondition`, `memory_lifecycle_conflict`). A whole-ledger
+move keeps each task note attached to the same task by translating its ledger
+scope and preserving its exact numeric handle. The live-agent advisory is
+best-effort after a successful nonempty move, only when the effective source
+is exactly `projects.<slug>` and a live same-owner agent uses that slug. The
+effective source for undo is the forward destination, not the forward source.
 A `MemoryConflict` includes its kind (occupied, pending, diverged, ineligible, cap,
 or unspecified) and, when relevant, `id`, `path`, and `name`, never body text.
 
@@ -1273,6 +1286,17 @@ success count returns `OutOfRange` rather than truncating. A tree count mismatch
 is not a mutation and still returns its exact signed 64-bit `actual_count`,
 including counts above the confirmation range. Move and restore counts remain
 64-bit.
+
+Bulk and tree delete, restore, and forward and inverse rename have a
+30-second total transaction budget covering checkout through commit, subject
+to the earlier caller deadline. The five-second checkout and lock bounds and
+15-second per-statement bound still apply. PostgreSQL 17 and later also
+enforce `transaction_timeout` on the server. An internal budget expiration
+before entering commit is a refusal mapped to bare `Unavailable` via
+`ErrMemoryWriteTimeout` (`guarded memory write timed out; retry explicitly`).
+The status `Unavailable` by itself does not prove rollback, and an I/O error
+during commit can leave the outcome unknown. Inspect state before explicitly
+retrying; do not automatically replay mutations.
 
 New endpoints fail `Unavailable` until their separate typed backends are
 installed. A requested lift never falls back to a legacy delete handler. For
@@ -4251,7 +4275,7 @@ transport error, and never a successful result carrying the text.
 | `memory_copy` | Copy a memory to an unoccupied path/name, keeping its source |
 | `memory_delete` | Tombstone one memory and remove it from recall results |
 | `memory_delete_tree` | List first with `memory_paths`, then supply the live `expect_count` explicitly. If count comparison is reached, a mismatch reports the actual count and tombstones nothing; an over-cap agent request refuses before comparison |
-| `memory_move_tree` | Top-level MCP sessions authenticated with a user credential only. Supply `source`, `destination`, and optionally `expect_count` (a nonnegative integer; counts memories plus tasks). Both prefixes must be ordinary paths at depth three or deeper, and the destination must be empty and disjoint from the source. A protected memory or pending memory proposal anywhere in the source subtree refuses the entire move. Maximum 25 combined memories and tasks. No cap lift or inverse |
+| `memory_move_tree` | Top-level MCP sessions authenticated with a user credential only. Supply `source`, `destination`, and optionally `expect_count` (a nonnegative integer; counts memories plus tasks). Both prefixes must be ordinary paths at depth three or deeper, and the destination must be empty and disjoint from the source. The same reserved `child` and task-note endpoints as `MoveMemoryTree` are refused. A protected memory or pending memory proposal anywhere in the source subtree refuses the entire move. Maximum 25 combined memories and tasks. No cap lift or inverse |
 
 The time filters on `conversation_search`, `conversation_query` and `recall`
 are **RFC3339 strings** (`since`/`until`) — the fundi agent tools bind the same

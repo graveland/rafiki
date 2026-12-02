@@ -1383,9 +1383,16 @@ rafiki memory status
   for `--undo`. An inverse of more than 25 memories and tasks combined needs
   its own `--lift-caps`; it never inherits the forward lift. Restoring to a
   different key with `--as` creates a new live ID and consumes the old
-  tombstone; restoring in place keeps the ID. Count and conflict refusals
-  exit nonzero, with diagnostics on
-  stderr and the original protobuf JSON receipt on stdout in `-j`/`-J` modes.
+  tombstone; restoring in place keeps the ID but clears old deletion, move,
+  approval and writer attribution. Task notes must remain on the same task;
+  restore cannot revive a note whose task was moved or replaced. Rename
+  endpoints cannot be `child` or its descendants, or at or below a ledger's
+  `tasks` label. Move the whole ledger to carry its task notes. A move may
+  warn about live agents only if its effective source is exactly
+  `projects.<slug>` (the forward destination when undoing). Bulk and tree
+  delete, restore, and forward and inverse moves have a 30-second transaction
+  budget. Count and structured conflict refusals exit nonzero, with diagnostics
+  on stderr and the original protobuf JSON receipt on stdout in `-j`/`-J` modes.
   The CLI does not replay ambiguous mutations. After a connection failure,
   cancellation, timeout, or an `Internal`, `Unknown`, or `Unavailable` response,
   inspect current state before retrying.

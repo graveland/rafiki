@@ -312,7 +312,11 @@ the replacement later moves or is deleted. A batch restores its remaining
 members unless you repeat
 `--select`; it refuses atomically on conflict and never overwrites a live key.
 A single-move source tombstone cannot be restored while its destination is
-still live.
+still live. A task note must still belong to the same task in the same ledger
+and owner, identified by its full numeric handle, not an alias. Restore
+refuses orphaned notes and notes whose task moved after deletion, even if the
+old handle was reused. `--as` can rename a note but cannot detach it or attach
+it to another task.
 
 A tree rename counts memories and tasks together for `--expect-count`
 (including explicit zero); a mismatch changes nothing. `rm -r` and forward
@@ -321,13 +325,24 @@ limit. An inverse never inherits a previous lift. There is no second lift
 cap, but transaction and wire limits still apply. The daemon checks the lift
 inside the mutation transaction. Tree undo uses the rename receipt's
 batch ID and refuses a diverged tree; a trash batch and a rename batch are
-not interchangeable. A rename can warn about live agents still using the old
-slug. Resume can still use a saved prompt for that old slug. No new mutation
-is automatically retried when its outcome is ambiguous. If the connection
-fails, the request is canceled or times out, or the daemon returns `Internal`,
-`Unknown`, or `Unavailable`, do not assume the mutation rolled back. Inspect
-current state with `memory pending`, `memory trash`, or `memory tree` before
-retrying.
+not interchangeable. Neither endpoint may be `child` or a descendant (even
+for an offline child), or at or below a ledger's `tasks` label. Move the whole
+ledger to keep its notes attached to the same tasks.
+
+A successful rename may warn about live agents still using the source slug
+only when the effective source is exactly `projects.<slug>`, not a nested
+path. For undo, this is the forward move's destination. Resume can still use
+a saved prompt for the old slug.
+
+Bulk and tree delete, restore, and forward and inverse rename have a 30-second
+total transaction budget, including checkout and commit, subject to an earlier
+request deadline. PostgreSQL 17 and later also enforce a transaction timeout.
+The CLI does not automatically replay an ambiguous mutation. If the
+connection fails, the request is canceled or times out, or the daemon returns
+`Internal`, `Unknown`, or `Unavailable`, do not assume the mutation rolled
+back. Inspect current state with `memory pending`, `memory trash`, or `memory
+tree` before retrying. For an uncertain move, inspect both endpoint trees and
+trash.
 
 ## Protected-memory cutover and rollback
 
