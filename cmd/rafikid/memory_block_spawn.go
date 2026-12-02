@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"log/slog"
-	"strings"
 	"time"
 
 	"connectrpc.com/connect"
@@ -70,12 +69,10 @@ func (c *Controller) spawnMemoryBlock(ctx context.Context, req protocol.SpawnReq
 			return "", memoryBlockError("could not render", err)
 		}
 		block.Body, block.Project, block.Rule = result.Text, match.Slug, match.Rule
-		// Child rendering normally leaves match diagnostics to the caller.
-		// Surface only categorical facts lookup failures in the child text.
-		if (factsErr != nil || (inherited == nil && facts.Cwd == "")) && len(match.Problems) != 0 {
-			heading, rest, _ := strings.Cut(block.Body, "\n\n")
-			block.Body = heading + "\n" + match.Problems[0] + "\n\n" + rest
-		}
+
+	}
+	if err := checkMemoryForkFit(ctx, block.Body); err != nil {
+		return "", err
 	}
 	digest := sha256.Sum256([]byte(block.Body))
 	block.Digest = digest[:]
@@ -220,7 +217,9 @@ func (c *Controller) fundiSpawnMemoryBlock(ctx context.Context, req protocol.Spa
 			if known {
 				containerSource = row.Isolation == "container"
 				lookup = func(ctx context.Context) (projectctx.Facts, error) {
-					return be.projectFactsOn(ctx, id, ws)
+					facts, err := be.projectFactsOn(ctx, id, ws)
+					facts.MachineName = row.Labels["machine"]
+					return facts, err
 				}
 			}
 		}
@@ -256,6 +255,8 @@ func (c *Controller) relaunchMemory(childID string, artifact *recall.MemoryBlock
 		missing = "memory is not wired"
 	case owner == "":
 		missing = "child has no owner"
+	case artifact != nil && artifact.OwnerUserID != owner:
+		missing = "saved artifact belongs to a different owner"
 	case !memoryTools:
 		missing = "memory tools are not available in the launch configuration"
 	default:

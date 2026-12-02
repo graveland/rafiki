@@ -13,7 +13,7 @@ import (
 
 // CanonicalRemoteKey returns the repository path without host or userinfo.
 func CanonicalRemoteKey(raw string) ([]string, bool) {
-	if raw == "" || strings.ContainsRune("/.~", rune(raw[0])) {
+	if raw == "" || strings.ContainsAny(raw, "\\\x00\r\n\t ") || strings.ContainsRune("/.~", rune(raw[0])) {
 		return nil, false
 	}
 	var path string
@@ -39,11 +39,17 @@ func CanonicalRemoteKey(raw string) ([]string, bool) {
 		if separator <= 0 || separator >= len(raw) || raw[separator] != ':' || strings.HasSuffix(raw[:separator], "@") {
 			return nil, false
 		}
+		if (separator == 1 && !strings.Contains(raw[:separator], "@")) || strings.EqualFold(raw[:separator], "file") || strings.ContainsAny(raw[:separator], "?#") {
+			return nil, false
+		}
 		path = raw[separator+1:]
 	}
 	path = strings.TrimSuffix(strings.TrimRight(strings.ToLower(path), "/"), ".git")
 	var parts []string
 	for part := range strings.SplitSeq(path, "/") {
+		if part == "." || part == ".." || strings.ContainsAny(part, ":@?#") {
+			return nil, false
+		}
 		if part != "" {
 			parts = append(parts, part)
 		}

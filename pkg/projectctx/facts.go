@@ -5,6 +5,7 @@ package projectctx
 // shed userinfo, query strings and fragments; ambiguous credential boundaries
 // cause the remote to be omitted.
 type Facts struct {
+	MachineName      string // Actual executor machine label; empty means wildcard mappings only.
 	Cwd              string
 	InGit            bool
 	GitToplevel      string

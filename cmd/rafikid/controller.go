@@ -91,6 +91,8 @@ type Controller struct {
 	stateDir   string
 	sweeperWg  sync.WaitGroup
 
+	disableMemoryAutoload bool // startup-only: governs fresh rendering, not saved artifacts
+
 	// clk is the controller's time source and the clock the deadline
 	// scheduler runs on. A zero-value Controller (a test fixture) has none,
 	// and now() reads the wall clock in that case.
@@ -967,6 +969,8 @@ func NewController(st *childstore.Store, stateDir, logsDir, socketPath string, d
 			minBackoff: rateLimitMinBackoff,
 			maxBackoff: rateLimitMaxBackoff,
 		},
+
+		disableMemoryAutoload: memoryAutoloadDisabledAtStartup(),
 	}
 	// After the literal: the queue's Validate and Deliver are methods on c.
 	c.inbox = c.newInboxQueue(inboxStore(pool))
@@ -1894,7 +1898,7 @@ func agentRunnerError(err error) *connectapi.ControllerError {
 
 func spawnRunnerError(err error) error {
 	var memoryFailure *memoryBlockFailure
-	if errors.As(err, &memoryFailure) {
+	if errors.As(err, &memoryFailure) || errors.Is(err, errMemoryForkOverflow) {
 		return err
 	}
 	return agentRunnerError(err)
@@ -2652,6 +2656,11 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// store entry, no record and — with phase 04's ordering — no task
 	// assignment to roll back.
 	if err := c.checkSpawnLimits(req); err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
+
+	ctx = c.forkMemoryFitContext(ctx, req, forkSourceChild)
+	if err := checkMemoryForkFit(ctx, ""); err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
 

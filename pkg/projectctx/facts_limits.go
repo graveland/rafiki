@@ -47,7 +47,7 @@ func ValidateRenderFacts(f Facts) error {
 		}
 		return nil
 	}
-	if err := check(f.Cwd, f.GitToplevel, f.MainCheckout, f.GitConfigProject); err != nil {
+	if err := check(f.MachineName, f.Cwd, f.GitToplevel, f.MainCheckout, f.GitConfigProject); err != nil {
 		return err
 	}
 	for _, r := range f.Remotes {

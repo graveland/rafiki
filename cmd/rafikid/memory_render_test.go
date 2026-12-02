@@ -91,7 +91,7 @@ func TestMemoryRenderUnwired(t *testing.T) {
 	for _, c := range []*Controller{{}, {recall: &recallRuntime{}}} {
 		result, match, err := c.renderMemoryBlock(t.Context(), "owner", projectctx.Facts{}, nil, nil, memoryRenderProfile{TopLevel: true, TaskTools: true})
 		ck.NoError(err)
-		ck.Eq(recall.RenderResult{}, result)
+		ck.EqDeep(recall.RenderResult{}, result)
 		ck.EqDeep(recall.ProjectMatch{}, match)
 	}
 }
