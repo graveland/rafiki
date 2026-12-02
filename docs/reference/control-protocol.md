@@ -1105,31 +1105,49 @@ only a fixed lookup-error category, never raw paths or error text. SDK diagnosti
 secrets in this field, as the bounded text is returned to the caller.
 
 A non-empty `facts_error` or missing `cwd` selects user-only rendering and is
-reported in `problems`. Otherwise the daemon resolves a project and reads the
-index and directory from one read-only repeatable-read snapshot under the
-caller's user ID. An admin still sees only their own memories. A token-less
-local call has no memory owner and is refused with `InvalidArgument` on a wired
-daemon. Child credentials cannot call this RPC.
+reported in `problems`. Otherwise the daemon resolves a project and reads its
+identity mappings, published instruction bodies, index, and directory in one
+read-only repeatable-read snapshot under the caller's user ID. An admin sees
+only their own memories. A tokenless local call has no memory owner and is
+refused with `InvalidArgument` on a wired daemon. Child credentials cannot
+call this RPC; a child preview simulates a prompt, never a credential.
 
-`section` accepts `all` (also the empty default), `index`, or `auto-load`;
-other values return `InvalidArgument`. `facts.machine_name` is the executor's stable
-machine name (not its ID); empty means only wildcard directory mappings apply.
-`preview_profile.kind` is interactive by default (including unspecified), or child;
-absent `preview_profile.tool_subset` uses the profile's defaults, while a present
-subset with empty `names` means no tools. No fact or profile overrides the owner
-or actor. `include_pending` is an explicit named-human-only hypothetical preview,
-never an approval. Pending text is excluded from default previews and actual prompts.
-The contract barrier preserves the original interactive render and returns
-`Unavailable` on requests for the new preview modes until the renderer is integrated.
+| Request field | Behavior |
+| --- | --- |
+| `section` | `all` (also the empty default) returns the whole block; `index` returns just the index and its truncation notice; `auto-load` returns the instruction section without prompt directions. An unknown section returns `InvalidArgument`. All three select from the same render. |
+| `facts.machine_name` | The executor's stable machine name, not its ID. Empty means only wildcard directory mappings apply. |
+| `preview_profile.kind` | Interactive by default (including unspecified), or child. Neither profile changes the owner or authority. |
+| `preview_profile.tool_subset` | Absent uses the profile defaults. If present, both `memory_get` and `memory_put` are required for a memory block; `task_list` enables task directions. Empty `names` means no tools and no block. At most 512 names. |
+| `include_pending` | Named-human-only hypothetical preview. It substitutes pending additions/edits and omits proposed deletions; it does not approve anything. Default previews and real prompts never use pending text. |
 
-The result's `text` is the selected section; `project`, `rule` (the chosen rule),
-`problems`, and `candidates` (`rule`, `slug`, safe `detail`) explain matching.
-`entries` gives `id`, `path`, `name`, `section`, `bytes`, and whether the entry was
-`omitted`. Stats cover the whole block: total and budget bytes, index and directory
-bytes, index budget/entry/omission counts, auto-load bytes/budget/omissions, overall
-omissions, and a rough token estimate (bytes/4). Byte budgets are 49,152 total,
-32,768 auto-load, and 12,288 index plus directory. The `pending` records below
-appear only in an authorized pending preview. Rendering does not update read timestamps.
+Daemons without advanced rendering preserve the original interactive preview;
+requests for `auto-load`, `include_pending`, or an explicit profile return
+`Unavailable` rather than a different preview. `text` is the selected section.
+`project`, `rule` (the chosen rule), `problems`, and `candidates` (`rule`, `slug`,
+safe `detail`) explain the project match. Response `entries` gives `id`, `path`,
+`name`, `section`, `bytes`, and `omitted`; this is a bounded diagnostic list, not
+an enumeration of every matching row. Auto-load entry bytes count the body;
+index/directory entry bytes count the corresponding line. Instruction bodies
+are included byte-for-byte or omitted whole, never cut mid-entry.
+
+`stats` describe the whole render regardless of section: total and budget
+bytes, index bytes/budget/entry and omission counts, directory bytes, auto-load
+bytes/budget/omissions, overall omissions, and a rough token estimate (bytes/4).
+Budgets are 49,152 bytes total, 32,768 for auto-load (including framing and the
+omission notice), and 12,288 for index plus directory. The scan work is bounded
+separately from the byte budgets: when a scan reaches its cap and cannot tell
+the exact total, omission counts are **at least** the reported count (shown as
+`N+` or “at least” in rendered diagnostics), not an exact census. `pending`
+appears only in an authorized prospective preview, covers the rendered roots,
+and contains at most 50 review records. Use `ListPendingMemories` for the full
+queue. Rendering does not refresh read timestamps.
+
+Set `RAFIKI_DISABLE_MEMORY_AUTOLOAD=1` in the **daemon** environment before
+startup to disable instruction bodies and identity mapping lookups in new
+renders. Ordinary index and directory rendering remains available; the
+`auto-load` section is empty and `include_pending` returns `Unavailable`. This
+switch does not relax write guards or re-render an existing saved launch
+artifact on resume.
 
 #### Memory review, identity, and destructive lifecycle
 
@@ -2652,6 +2670,31 @@ of two ways, and they are mutually exclusive:
 |---|---|
 | `fork_from` (32) | `ForkFrom{child_id, cursor}`: the source child, and a cursor into its history. `cursor` is `m:<ordinal>` or `m:<ordinal>.<n>`, exactly as `agent_view` prints it; empty means the default |
 | `from_tag` (33) | A tag name, resolved once, at spawn |
+
+#### Destination memory fit at fork admission
+
+For an eligible fresh fundi fork, the daemon can refuse `Spawn` with
+`FailedPrecondition` when the estimated destination memory block would tip an
+otherwise-fitting source history over the destination model's context window.
+This is admission based on estimates (including memory bytes/4), not a
+provider token count. Where available, an owner-scoped lower bound on guaranteed
+user-memory bytes is checked before provisioning a workspace or sandbox. The
+actual rendered destination block is checked before saving its artifact or
+launching the child. If the result depends on project facts unavailable until
+a workspace or sandbox is provisioned, the daemon can provision temporarily
+and clean it up on a later refusal. Passing the lower-bound check is not a
+promise that the full block fits.
+
+If history alone is already estimated over the window, or memory or the
+required tools are disabled, this new refusal does not apply: the existing
+reactive behavior (such as compaction or a provider error) remains in place.
+Missing or incomparable usage, an unknown destination window, and branches
+without trustworthy usage at the requested boundary (such as historical
+cursors, tags, or compacted/cleared boundaries without comparable data) fail
+open for this check. Admission is not a guarantee that a provider accepts the
+resulting prompt.
+
+#### Fork and tag rules
 
 The rules, in order:
 
