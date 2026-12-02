@@ -29,7 +29,11 @@ func (s *Server) ProjectContext(
 			errors.New("unknown workspace"))
 	}
 
-	content, err := projectctx.LoadProjectContext(ws.workdir)
+	dir := ws.projectDir()
+	if dir == "" {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("workspace project directory is pending"))
+	}
+	content, err := projectctx.LoadProjectContext(dir)
 	if err != nil {
 		// Best-effort by design, matching LoadProjectContext's own contract:
 		// one unreadable file must not cost the agent every instruction file it

@@ -1,41 +1,71 @@
 package executor
 
 import (
+	"context"
 	"sync"
+
+	"go.graveland.dev/rafiki/pkg/executorpb"
 
 	"go.graveland.dev/rafiki/pkg/fundi/lsp"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 )
 
-// workspace is one provisioned place to run tools.
-//
-// There is one kind. An executor serves the filesystem it can see, working from
-// the --root it was started with, and a workspace is a handle bound to that
-// root for one child's lifetime. It used to be an interface with a native and a
-// container implementation; rafiki does not launch containers any more, because
-// a container running `rafiki executor serve` IS a container executor and
-// docker already knows how to start one.
-//
-// Nothing here describes isolation. Whether this process's filesystem view is a
-// container is a fact about the machine, and the authoritative copy lives on the
-// executor's database row where the operator put it — not in a field this
-// process fills in about itself.
+// A workspace snapshots its registry and directory at dispatch. A switch
+// replaces both together and never changes a call or job already dispatched.
 type workspace struct {
-	id      string
-	workdir string
-	roots   []string
-	// reg serves THIS workspace's tool calls, materialized with Cwd: workdir
-	// so bash starts there and relative paths resolve against it. Every
-	// workspace carries its own: the executor's root registry is built once
-	// for the root workdir and cannot serve a workspace that starts elsewhere.
-	// The FileTracker inside them is shared — the read-before-edit invariant
-	// is per-path, and two workspaces can legitimately touch the same file
-	// when one workdir contains the other.
-	reg *tools.Registry
-	// lsp is the language-server manager rooted at workdir, nil when this
-	// machine has none to offer. Servers start lazily per manager, so one per
-	// workspace costs a LookPath at provision, not a process.
-	lsp *lsp.Manager
+	id    string
+	roots []string
+	opts  Options
+
+	mu       sync.Mutex
+	workdir  string
+	pending  string
+	reg      *tools.Registry
+	lsp      *lsp.Manager
+	priorLSP *lsp.Manager
+	released bool
+}
+
+func (s *Server) workspaceTools(ws *workspace) (*tools.Registry, string, *executorpb.WorkdirNotice) {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	if ws.released {
+		return nil, "", nil
+	}
+	wanted := ws.pending
+	if wanted == "" {
+		return ws.reg, ws.workdir, nil
+	}
+	state := executorpb.WorkdirNotice_FALLBACK
+	if dir, err := resolveWorkdir(wanted, s.opts.Root); err == nil {
+		ws.priorLSP = ws.lsp // In-flight calls may still hold the old registry.
+		ws.reg, ws.lsp = registryFor(ws.opts, dir, s.tracker, &registryBackgrounder{r: s.jobs, workspaceID: ws.id})
+		ws.workdir, ws.pending = dir, ""
+		state = executorpb.WorkdirNotice_SWITCHED
+	}
+	return ws.reg, ws.workdir, &executorpb.WorkdirNotice{State: state, Wanted: wanted, Using: ws.workdir}
+}
+
+// projectDir never returns the fallback root as the project's directory.
+func (ws *workspace) projectDir() string {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	if ws.pending != "" || ws.released {
+		return ""
+	}
+	return ws.workdir
+}
+
+func (ws *workspace) shutdown() {
+	ws.mu.Lock()
+	ws.released = true
+	current, prior := ws.lsp, ws.priorLSP
+	ws.mu.Unlock()
+	for _, manager := range []*lsp.Manager{current, prior} {
+		if manager != nil {
+			manager.Shutdown(context.Background())
+		}
+	}
 }
 
 // workspaceRegistry holds provisioned workspaces by id.
@@ -67,8 +97,10 @@ func (r *workspaceRegistry) get(id string) (*workspace, bool) {
 	return ws, ok
 }
 
-func (r *workspaceRegistry) remove(id string) {
+func (r *workspaceRegistry) remove(id string) *workspace {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	ws := r.entries[id]
 	delete(r.entries, id)
+	return ws
 }

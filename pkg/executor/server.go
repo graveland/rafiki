@@ -390,15 +390,13 @@ func (s *Server) Provision(
 	// executor's row. An isolation string invented here would be the executor
 	// asserting a fact that gates it.
 	//
-	// workdir is NOT ignored. It is where this workspace's tools start, in this
-	// filesystem's own view of paths, and it is what makes the child's cwd mean
-	// anything on an executor: without it every tool call starts in the root
-	// while the child's prompt names another directory — a coordinator that
-	// pointed a worker at a git worktree got an agent whose bash ran somewhere
-	// else entirely. An empty workdir still means the root.
 	workdir, err := resolveWorkdir(req.Msg.GetWorkdir(), s.opts.Root)
+	var pending string
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		if !req.Msg.GetAllowMissingWorkdir() || !errors.Is(err, os.ErrNotExist) {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		pending, workdir = filepath.Clean(req.Msg.GetWorkdir()), s.opts.Root
 	}
 	// Per-workspace options: the pinned env plus this child's agent markers
 	// (tools.AgentEnv), so tool shells on this executor can tell an agent is
@@ -413,15 +411,18 @@ func (s *Server) Provision(
 	ws := &workspace{
 		id:      id,
 		workdir: workdir,
+		pending: pending,
+		opts:    wsOpts,
 		roots:   []string{s.opts.Root},
 		reg:     reg,
 		lsp:     lspMgr,
 	}
 	s.wsReg.put(ws)
 	return connect.NewResponse(&executorpb.ProvisionResponse{
-		WorkspaceId: ws.id,
-		Roots:       ws.roots,
-		Workdir:     ws.workdir,
+		WorkspaceId:    ws.id,
+		Roots:          ws.roots,
+		Workdir:        workdir,
+		PendingWorkdir: pending,
 	}), nil
 }
 
@@ -462,24 +463,11 @@ func (s *Server) Release(
 	req *connect.Request[executorpb.ReleaseRequest],
 ) (*connect.Response[executorpb.ReleaseResponse], error) {
 	id := req.Msg.WorkspaceId
-	if ws, ok := s.wsReg.get(id); ok {
-		// End THIS workspace's background jobs before tearing it down: kill the
-		// running ones, drop the finished ones, remove their output files. A
-		// background job in a released workspace is not a job, and reporting it
-		// as running is worse than reporting it gone.
-		//
-		// This is also what ends retention. There is no timer anywhere: a
-		// wall-clock window cannot know when an async agent will come back for
-		// its output, and the workspace already outlives exactly the agent that
-		// could ask.
+	if ws := s.wsReg.remove(id); ws != nil {
 		s.jobs.releaseWorkspace(id)
-		if ws.lsp != nil {
-			// This workspace's language servers root at ITS workdir; no other
-			// workspace can be using them, so they die with it.
-			ws.lsp.Shutdown(context.Background())
-		}
-		s.wsReg.remove(id)
+		ws.shutdown()
 	}
+
 	// Idempotent: release a non-existent workspace without error.
 	return connect.NewResponse(&executorpb.ReleaseResponse{}), nil
 }
@@ -517,17 +505,22 @@ func (s *Server) Execute(
 		}
 	}
 
-	// Serve the call from THIS workspace's registry, materialized with the
-	// workspace's workdir — bash starts there and relative paths resolve
-	// against it. An empty workspace_id means the executor's own root.
-	reg := s.reg
-	if ws != nil && ws.reg != nil {
-		reg = ws.reg
+	reg, dir := s.reg, s.opts.Root
+	if ws != nil {
+		var notice *executorpb.WorkdirNotice
+		reg, dir, notice = s.workspaceTools(ws)
+		if reg == nil {
+			return connect.NewError(connect.CodeNotFound, errors.New("workspace released"))
+		}
+		if notice != nil {
+			if err := stream.Send(&executorpb.ExecuteResponse{Event: &executorpb.ExecuteResponse_Workdir{Workdir: notice}}); err != nil {
+				return err
+			}
+		}
 	}
 
-	// Background bash — start a job, return a handle immediately.
 	if msg.Background && msg.Tool == "bash" {
-		return s.startBackground(ctx, msg, ws, stream)
+		return s.startBackground(ctx, msg, ws, dir, stream)
 	}
 
 	// Bound concurrent tool calls. Describe advertises Options.Concurrency
@@ -665,6 +658,7 @@ func (s *Server) startBackground(
 	ctx context.Context,
 	msg *executorpb.ExecuteRequest,
 	ws *workspace,
+	dir string,
 	stream *connect.ServerStream[executorpb.ExecuteResponse],
 ) error {
 	var in struct {
@@ -699,10 +693,6 @@ func (s *Server) startBackground(
 	// Background jobs start in the workspace's workdir too — a job launched
 	// from a worktree must not silently run in the executor's root, or its
 	// build outputs and git commands land in the wrong tree.
-	dir := s.opts.Root
-	if ws != nil && ws.workdir != "" {
-		dir = ws.workdir
-	}
 	handle, err := s.jobs.start(in.Command, msg.CallId, wsID, dir, msg.Owner)
 	if err != nil {
 		return stream.Send(&executorpb.ExecuteResponse{

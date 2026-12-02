@@ -58,7 +58,7 @@ func (c *Controller) executorToolsFor(executorID string) []string {
 // was made.
 func (c *Controller) provisionWorkspace(
 	ctx context.Context,
-	req protocol.SpawnRequest, executorID string,
+	req protocol.SpawnRequest, executorID string, allowMissing bool,
 ) (workspaceID string, wi *fundi.WorkspaceInfo, exec tools.ExecutorClient, workdir string, err error) {
 	if c.execPool == nil {
 		return "", nil, nil, "", nil
@@ -71,30 +71,16 @@ func (c *Controller) provisionWorkspace(
 	// by the operator, exactly as they chose the image. rafiki's grant is the
 	// label selector plus the row; nothing here composes a mount.
 	//
-	// Workdir is the child's cwd, expressed in the EXECUTOR's own filesystem
-	// vocabulary. It is what makes cwd mean anything for an executor-bound
-	// child: without it every tool call starts in the executor's root while the
-	// child's prompt names another directory — the split-brain where a
-	// coordinator pointed a worker at a git worktree and got an agent whose
-	// bash verified and committed in the main checkout. The executor validates
-	// the path exists in ITS view and refuses the provision otherwise, which is
-	// the proto's MUST ("rather than silently starting somewhere the child
-	// cannot write") and the honest answer for a cwd that lives on another
-	// machine or outside the container's mounts.
-	//
-	// When the executor IS a sandbox, the workdir is the sandbox's own resolved
-	// workdir (its container root when the spec names none), NOT req.Cwd: an
-	// inherited host path does not exist inside the container, so Provision
-	// would refuse every tool call. Spawn rewrites req.Cwd for a spawn block,
-	// but a NAMED sandbox (`executor: "<name>"`) is created out of band and
-	// Spawn never sees its spec, so this is the one place both cases resolve.
+	// A sandbox uses the directory specified by its own configuration, not
+	// an inherited host cwd. This also covers named sandboxes created before
+	// the child, whose specs are not themselves part of the Spawn request.
 	dir := req.Cwd
 	if wd, ok := c.sandboxWorkdirForExecutor(ctx, executorID); ok {
 		dir = wd
 	}
 	resp, err := c.execPool.Provision(ctx, executorID, &executorpb.ProvisionRequest{
-		ChildId: "",
-		Workdir: dir,
+		Workdir:             dir,
+		AllowMissingWorkdir: allowMissing,
 	})
 	if err != nil {
 		return "", nil, nil, "", fmt.Errorf("provision on executor %s: %w", shortID(executorID), err)
@@ -105,6 +91,10 @@ func (c *Controller) provisionWorkspace(
 	if err != nil {
 		_ = c.execPool.Release(ctx, executorID, resp.WorkspaceId)
 		return "", nil, nil, "", fmt.Errorf("workspace client: %w", err)
+	}
+
+	if pc, ok := exec.(interface{ SetPendingWorkdir(string) }); ok {
+		pc.SetPendingWorkdir(resp.GetPendingWorkdir())
 	}
 
 	// Everything the child is TOLD about its machine comes from the row, not

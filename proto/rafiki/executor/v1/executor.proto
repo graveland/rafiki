@@ -278,7 +278,18 @@ message ExecuteResponse {
     Result      result = 2;
     Failure     failed = 3;
     string      handle = 4;
+    WorkdirNotice workdir = 5;
   }
+}
+message WorkdirNotice {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    FALLBACK = 1;
+    SWITCHED = 2;
+  }
+  State state = 1;
+  string wanted = 2;
+  string using = 3;
 }
 message OutputChunk { bytes data = 1; }
 message Result {
@@ -338,9 +349,7 @@ message ProvisionRequest {
   // fail. This single field is what the park-vs-fail decision consults.
   string workspace_mode = 2;
   repeated Mount mounts = 3;
-  // workdir is the container path the child's tools start in. It must be one
-  // of the mounts' container_path values; an executor MUST reject anything
-  // else rather than silently starting somewhere the child cannot write.
+  // Absolute directory in the executor's filesystem. Empty means its root.
   string workdir = 4;
   // network is "none" or "bridge". Default none: an unattended worker that
   // does not need egress should not have it, and a build that needs a package
@@ -350,6 +359,8 @@ message ProvisionRequest {
   int64 memory_bytes = 6;
   double cpus        = 7;
   map<string, string> env = 8;
+  // Permit a missing directory, but not a relative path or a non-directory.
+  bool allow_missing_workdir = 9;
 }
 
 message ProvisionResponse {
@@ -361,6 +372,8 @@ message ProvisionResponse {
   repeated string roots = 2;
   string workdir = 3;
   string isolation = 4;
+  // The desired path when workdir is temporarily the executor root.
+  string pending_workdir = 5;
 }
 
 message ReleaseRequest  { string workspace_id = 1; }

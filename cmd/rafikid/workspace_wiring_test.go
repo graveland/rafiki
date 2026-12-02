@@ -532,7 +532,7 @@ func TestProvisionWorkspaceReleasesTheWorkspaceWhenTheClientCannotBeObtained(t *
 	c := &Controller{execPool: pool}
 
 	wsID, wi, exec, workdir, err := c.provisionWorkspace(context.Background(),
-		protocol.SpawnRequest{Cwd: "/repo/wt"}, "exec-1")
+		protocol.SpawnRequest{Cwd: "/repo/wt"}, "exec-1", false)
 	ck.Error(err, "a workspace with no scoped client must fail the provision, not hand the child a workspace it cannot use")
 	ck.StrContains(err.Error(), "workspace client", "the failure must say which step failed; got: %v", err)
 	ck.Eq("", wsID, "the caller gets no workspace id: nothing may name a workspace that was rolled back; =")

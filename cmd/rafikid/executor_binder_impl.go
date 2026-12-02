@@ -293,21 +293,32 @@ func sandboxDisplayName(row sandbox.Row) string {
 
 // ProvisionOn creates a workspace on executorID.
 //
-// useCwd decides whether the child's cwd applies there. It does only on the
-// child's HOME executor: its cwd is a path in one machine's filesystem, and a
-// workspace at another machine's root is what makes a call addressed to that
-// machine land in ITS view of the world rather than in a directory that does
-// not exist there (Provision would refuse it outright).
-func (b *controllerBinder) ProvisionOn(ctx context.Context, executorID string, useCwd bool) (workspaceID, workdir string, cl tools.ExecutorClient, err error) {
-	req := b.req
-	if !useCwd {
-		req.Cwd = ""
+// useCwd marks the home binding, not the workspace directory.
+func (b *controllerBinder) ProvisionOn(ctx context.Context, executorID string, _ bool) (string, string, tools.ExecutorClient, error) {
+	return b.provision(ctx, executorID, true)
+}
+
+func (b *controllerBinder) workdirCandidates(childID string, reach []executors.Executor) []executors.Executor {
+	if len(reach) == 1 && isSandboxRow(reach[0]) {
+		return reach // A dedicated sandbox already defines the cwd's filesystem.
 	}
-	wsID, _, client, wd, perr := b.c.provisionWorkspace(ctx, req, executorID)
-	if perr != nil {
-		return "", "", nil, perr
+	all, ids, selector := b.c.boundSetSpec(b.req, childID)
+	labels := b.c.childAdmissionLabels(b.req, b.owner, childID)
+	rows := admittedBySet(b.c.offlineEnrolledRows(b.owner), labels, b.owner.UserID, all, ids, selector)
+	rows = dropChildOwnedSandboxes(narrowByWorkspaceMode(rows, b.req.WorkspaceMode))
+	if all {
+		rows = dropSandboxCandidates(rows)
 	}
-	return wsID, wd, client, nil
+	return appendExecutorRows(reach, rows...)
+}
+
+func (b *controllerBinder) ProbeOn(ctx context.Context, executorID string) (string, string, tools.ExecutorClient, error) {
+	return b.provision(ctx, executorID, false)
+}
+
+func (b *controllerBinder) provision(ctx context.Context, executorID string, allowMissing bool) (string, string, tools.ExecutorClient, error) {
+	wsID, _, client, wd, err := b.c.provisionWorkspace(ctx, b.req, executorID, allowMissing)
+	return wsID, wd, client, err
 }
 
 func (b *controllerBinder) ReleaseOn(ctx context.Context, executorID, workspaceID string) {

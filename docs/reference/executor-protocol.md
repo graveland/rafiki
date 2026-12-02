@@ -226,10 +226,10 @@ this agent can reach 2 executors (build-1, ci-runner-7); pass executor: "<name>"
 Home is not a default: with 2+ reachable a call still names a machine, its home
 included. When the child can reach 2+ executors every result is prefixed
 `[<machine>]` (and so is an error), so a multi-machine transcript says which one
-acted. The first call on a NON-home binding is prefixed
-`[<machine>] working from <workdir>`: a non-home workspace starts at the
-executor's own `--root`, never the child's cwd, and the model is told before it
-writes into a tree it assumed.
+acted. A workspace whose requested `cwd` is missing runs from the executor's
+`--root` and prefixes tool results with `[<machine>: <wanted> not found, running in <root>]`.
+The first call that sees the directory switches permanently and instead reports
+`[<machine>: now running in <wanted>]`. Existing jobs keep their original cwd.
 
 **Losing an executor never fails a child.** The daemon releases what it held
 there, marks the child `rafiki/executor-state: unbound`, forgets the binding and
@@ -241,13 +241,16 @@ it returns, `ephemeral` may rebind an implicit call on the single reachable
 executor. Calls to the lost machine fail until it reconnects, which is what the
 steer says — it is not a sentence about the child ending.
 
-The home executor itself is chosen by the daemon at spawn, and the probe that
-picks it has two bounds: it SKIPS sandboxes (a sandbox provisions at its own
-workdir, so a probe there can never answer "does this child's cwd exist here"),
-and a probe workspace whose id is lost to the probe deadline is a known orphan
-of bounded size — `pkg/executor` has no reaper, so it stays in that executor's
-in-memory registry until the process exits, holding no files and no daemon
-reference.
+A fresh fundi spawn with an explicit `cwd` checks its admitted executor set
+concurrently with a shared five-second probe budget. At least one executor
+must verify the directory. If none does and some cannot be reached, the error
+names the unavailable executors rather than claiming the path is missing.
+Project context comes from one verified workspace, preferring home, and is
+not refreshed on a later switch. The sandbox's configured directory still
+applies when the workspace is in a sandbox. Claude's launch directory remains
+strict. A strict probe whose response is lost may leave an in-memory workspace
+until that executor exits; the daemon releases every returned workspace it does
+not retain for the child.
 
 ## Reaching the daemon
 
@@ -565,8 +568,8 @@ was loaded at all, but it does not wait for resumes.
 ### Provision
 
 ```
-Provision(childId, workspaceMode, mounts[], workdir, network, memoryBytes, cpus, env)
-  → { workspaceId, roots[], workdir, isolation }
+Provision(childId, workspaceMode, mounts[], workdir, network, memoryBytes, cpus, env, allowMissingWorkdir)
+  → { workspaceId, roots[], workdir, isolation, pendingWorkdir }
 ```
 
 Provision prepares a workspace and returns the handle later `Execute` calls
@@ -581,24 +584,19 @@ executor through its docker proxy (see "Sandbox launchers"), and it runs
 the filesystem already exists and the call only has to name a workdir.
 `workdir` is that exception. It is where this workspace's tools START, in the
 executor's own filesystem vocabulary, and the daemon sends the child's cwd. An
-empty workdir means the executor's root. A requested workdir must exist and be
-a directory in the executor's filesystem view; anything else is refused with
-`CodeInvalidArgument` rather than silently starting somewhere the child cannot
-write. Existence is the whole check — the workdir is NOT required to sit under
-the executor's root, because a native executor has no path confinement (`bash`
-reaches the whole machine, so an under-root check is not a boundary) and the
-git worktrees coordinators create beside a repository to isolate workers must
-keep working. For a container executor the same check is the proto's mount
-rule: a path that is not one of the container's mounts does not exist in the
-container's view, so it is refused here too.
+empty workdir means the executor's root. With `allow_missing_workdir` unset,
+a missing directory is `CodeInvalidArgument`. With it set, `workdir` in the
+response is the executor root, and `pending_workdir` names the requested path.
+Relative paths and existing non-directories are still refused. This check does
+not impose under-root containment.
 
-The executor materializes one tool registry per workspace, with that registry's
-cwd set to the workdir: foreground `bash` starts there, the file tools resolve
-relative paths against it, background jobs start there, and the workspace's
-language servers (if any) root there. `ProjectContext` and `ProjectSkills`
-read the same workdir. What does NOT change with it: `roots` in the response
-stay the executor's own view of what the machine exposes, and `isolation`
-stays empty.
+Each `Execute` while pending snapshots the tool registry, checks the requested
+directory, and sends a `WorkdirNotice` before the result or job handle: `FALLBACK`
+with the root in `using`, or `SWITCHED` with the requested directory in `using`.
+The switch replaces the registry under the workspace lock. Later calls do not
+check again, even if the directory was removed. Project file RPCs do not read
+from a fallback directory. File paths, subprocesses, and language servers use
+the registry's working directory; `roots` is unchanged.
 
 `isolation` in the response is deliberately **empty**, as it is in `Describe`.
 An executor does not know whether it is running in a container and must not

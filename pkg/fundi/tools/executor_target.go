@@ -105,8 +105,15 @@ func (p *executorTargeted) Execute(ctx context.Context, input ToolInput) (ToolRe
 	if err != nil {
 		// A call that could have gone to several machines must say which one
 		// refused it: the model's next move is to name another.
+		prefix := ""
+		if t.Note != "" {
+			prefix = t.Note + "\n"
+		}
 		if t.Multi && t.Resolved != "" {
-			return ToolResult{}, fmt.Errorf("[%s] %w", t.Resolved, err)
+			prefix += "[" + t.Resolved + "] "
+		}
+		if prefix != "" {
+			return ToolResult{}, fmt.Errorf("%s%w", prefix, err)
 		}
 		return ToolResult{}, err
 	}

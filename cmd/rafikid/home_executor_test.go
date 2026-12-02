@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -148,7 +149,7 @@ func TestHomeExecutorSingleReachable(t *testing.T) {
 	ck.Require().NoError(err)
 	ck.Eq("a", home, "homeID")
 	ck.Len(warnings, 0, "warnings")
-	ck.Eq(0, fb.provisions, "a single reachable executor is home without a probe")
+	ck.Eq(1, fb.provisions, "even a single reachable executor validates cwd")
 }
 
 // Exactly one machine has the child's cwd: it is home, its probe workspace
@@ -198,10 +199,10 @@ func TestHomeExecutorProbeSeveralHitsWarnsAndReleases(t *testing.T) {
 	ck.Require().NoError(err, "resolveHomeExecutor")
 	ck.Eq("", home, "an ambiguous cwd must leave the child with NO home")
 	ck.Require().Len(warnings, 1, "warnings = %v", warnings)
-	ck.Eq("cwd /tmp exists on a, b, c; pass home_executor to choose where project instructions come from",
+	ck.Eq("cwd /tmp exists on a, b, c; pass home_executor to choose a home",
 		warnings[0], "warning text")
 	ck.Eq(3, fb.provisions, "every candidate was probed")
-	ck.Eq(3, len(fb.released), "every probe workspace must be released: %v", fb.releasedWorkspaces())
+	ck.Eq(2, len(fb.released), "only the project source is retained: %v", fb.releasedWorkspaces())
 	_, _, bound := be.Current()
 	ck.False(bound, "an ambiguous probe must not leave a binding behind")
 }
@@ -256,8 +257,7 @@ func TestHomeExecutorOfflineHomeWarnsNoContext(t *testing.T) {
 	info := c.homeInfo(context.Background(), protocol.SpawnRequest{}, executorOwner{}, be, "b", true, nil, reach)
 	ck.Eq("", info.Project, "an unreachable home must not yield project instructions")
 	ck.Require().Len(info.Warnings, 1, "warnings = %v", info.Warnings)
-	ck.Eq("home executor b is not connected; project instructions were not loaded",
-		info.Warnings[0], "warning text")
+	ck.StrContains(info.Warnings[0], "project instructions unavailable on b:", "warning text")
 	ck.Eq(0, fb.provisionsOn("b"), "the offline home must not be provisioned for a fetch")
 	ck.Nil(info.Workspace, "no machine block for a machine with no live row")
 }
@@ -278,7 +278,7 @@ func TestHomeExecutorProjectContextFromHomeOnly(t *testing.T) {
 	info := c.homeInfo(context.Background(), protocol.SpawnRequest{}, executorOwner{}, be, home, true, nil, reach)
 	ck.Eq("b:ctx", info.Project, "project context must come from the home executor")
 	ck.Eq(1, fb.provisionsOn("b"), "the home was read once")
-	ck.Eq(0, fb.provisionsOn("a"), "the non-home executor must never be read for project context")
+	ck.Eq(1, fb.provisionsOn("a"), "the non-home executor is checked too")
 }
 
 // A resumed child comes back to the home recorded on its row, never to a
@@ -492,10 +492,7 @@ func TestHomeExecutorProbeSkipsASandbox(t *testing.T) {
 	ck.Eq(1, fb.provisionsOn("native"), "the native executor is probed once")
 }
 
-// Machines that cannot ANSWER are not evidence the child's cwd is wrong: a
-// failure that is not a refused workdir yields the "could not check" warning
-// naming each failure, and never a refusal or a guessed home.
-func TestHomeExecutorProbeMixedFailuresWarn(t *testing.T) {
+func TestHomeExecutorProbeRefusesWhenOnlyUnreachableCouldHaveCwd(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := newTestController(t)
 	fb := newFakeBinder(&fakeExec{id: "a"}, &fakeExec{id: "b"})
@@ -504,52 +501,24 @@ func TestHomeExecutorProbeMixedFailuresWarn(t *testing.T) {
 		"b": missingWorkdir("/tmp"),
 	}})
 	reach, err := fb.Reachable("c1")
-	ck.Require().NoError(err, "Reachable")
-
-	home, warnings, err := c.resolveHomeExecutor(context.Background(), protocol.SpawnRequest{Cwd: "/tmp"}, be, reach)
-	ck.Require().NoError(err, "a machine that could not answer must not refuse the spawn")
-	ck.Eq("", home, "no home from machines that could not answer")
-	ck.Require().Len(warnings, 1, "warnings = %v", warnings)
-	ck.StrContains(warnings[0], "could not check cwd on:", "warning: %q", warnings[0])
-	ck.StrContains(warnings[0], "a: ", "the warning must name every failing machine: %q", warnings[0])
-	ck.StrContains(warnings[0], "b: ", "the warning must name every failing machine: %q", warnings[0])
-	ck.StrContains(warnings[0], "executor link reset", "the real cause must survive: %q", warnings[0])
-	ck.Require().Len(fb.released, 0, "neither probe made a workspace, so there is nothing to release")
+	ck.Require().NoError(err)
+	_, _, err = c.resolveHomeExecutor(context.Background(), protocol.SpawnRequest{Cwd: "/tmp"}, be, reach)
+	ck.Require().Error(err)
+	ck.StrContains(err.Error(), "unreachable executors: a:")
+	ck.StrContains(err.Error(), "executor link reset")
+	ck.False(strings.Contains(err.Error(), "does not exist"), "do not claim the directory is missing: %v", err)
 }
 
-// A probe whose budget is already spent cannot claim the cwd exists anywhere: it
-// degrades to the "could not check" warning with no home — never a refusal, and
-// never an adoption of a workspace whose id never arrived.
-//
-// NOTE on a REAL expired budget: the executor mints and registers the workspace
-// BEFORE it answers, and pkg/executor has no reaper (Release is the only end of
-// a workspace's retention — see Server.Release's comment). A Provision whose
-// response is lost to the deadline therefore leaves one entry in the executor's
-// in-memory registry, with its job set, until that executor process exits. It
-// consumes no files of its own (the workdir is the child's cwd or the root), and
-// the daemon holds no reference to it, so it is an orphan of bounded size per
-// abandoned probe, not a disk leak. This test pins the DAEMON's half: no home, a
-// warning, and nothing adopted.
-func TestHomeExecutorProbeExpiredBudgetWarns(t *testing.T) {
+func TestHomeExecutorProbeExpiredBudgetRefuses(t *testing.T) {
 	ck := assert.NewAborting(t)
-	c := newTestController(t)
-	fb := newFakeBinder(&fakeExec{id: "a"}, &fakeExec{id: "b"})
-	be := newBoundExecutor("c1", fb)
-	reach, err := fb.Reachable("c1")
-	ck.Require().NoError(err, "Reachable")
-
+	c, fb, be, reach := homeFixture(t, "a", "b")
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // the budget is spent before the first candidate is asked
-	home, warnings, err := c.resolveHomeExecutor(ctx, protocol.SpawnRequest{Cwd: "/tmp"}, be, reach)
-	ck.Require().NoError(err, "a spent budget must not refuse the spawn")
-	ck.Eq("", home, "a spent budget names no home")
-	ck.Require().Len(warnings, 1, "warnings = %v", warnings)
-	ck.StrContains(warnings[0], "could not check cwd on:", "warning: %q", warnings[0])
-	ck.StrContains(warnings[0], "context canceled", "warning: %q", warnings[0])
+	cancel()
+	_, _, err := c.resolveHomeExecutor(ctx, protocol.SpawnRequest{Cwd: "/tmp"}, be, reach)
+	ck.Require().Error(err)
+	ck.StrContains(err.Error(), "unreachable executors: a:")
+	ck.StrContains(err.Error(), "context canceled")
 	ck.Eq(0, fb.provisions, "a cancelled probe never made a workspace")
-	if execID, _, bound := be.Current(); bound {
-		t.Fatalf("nothing may be adopted on a spent budget; home binding is %q", execID)
-	}
 }
 
 // A cwd the HOME cannot see REFUSES the spawn, with the SAME text the
@@ -646,8 +615,10 @@ func TestHomeExecutorBindFailureStartsUnboundWithCause(t *testing.T) {
 		}}
 	}
 
+	req := baseRequest()
+	req.Cwd = ""
 	var warnings []string
-	ro, err := c.agentRuntimeOptionsFor(baseRequest(), "c1", false, "brent", "", "", "", &warnings)
+	ro, err := c.agentRuntimeOptionsFor(req, "c1", false, "brent", "", "", "", &warnings)
 	ck.Require().NoError(err, "a transport failure must not refuse the spawn: it may heal")
 	ck.NotNil(ro.Executor, "the whole workspace tier must stay present so the child can lazy-bind")
 	ck.NotNil(ro.ProjectContext, "the pointer stays non-nil so the daemon's own cwd is never used")
@@ -672,7 +643,7 @@ func markInstalled(t *testing.T, c *Controller, ids ...string) {
 // installer — a relaunch replaces the remote process and every workspace on it —
 // so the child's cwd, project instructions and skills must not live there.
 func TestHomeExecutorNeverAnInstalledRow(t *testing.T) {
-	t.Run("the cwd probe never provisions on an installed executor", func(t *testing.T) {
+	t.Run("the cwd probe can use an installed executor without making it home", func(t *testing.T) {
 		ck := assert.NewAborting(t)
 		fb := newFakeBinder(&fakeExec{id: "a"}, &fakeExec{id: "b"}, &fakeExec{id: "c"})
 		pb := &probeBinder{fakeBinder: fb, provErr: map[string]error{
@@ -689,10 +660,10 @@ func TestHomeExecutorNeverAnInstalledRow(t *testing.T) {
 		// home. The refusal is what proves it was never asked.
 		home, warnings, err := c.resolveHomeExecutor(context.Background(),
 			protocol.SpawnRequest{Cwd: "/tmp"}, be, reach)
-		ck.Require().Error(err, "with b excluded, no machine holds the cwd")
+		ck.Require().NoError(err, "b verified the cwd")
 		ck.Eq("", home, "homeID")
 		ck.Len(warnings, 0, "a refusal reports no warning")
-		ck.Eq(0, fb.provisionsOn("b"), "an installed executor must never be probed for the child's cwd")
+		ck.Eq(1, fb.provisionsOn("b"), "an installed executor can verify the cwd")
 	})
 
 	t.Run("an installed executor is not the single reachable home", func(t *testing.T) {
@@ -740,4 +711,8 @@ func TestHomeInfoCandidateReadsTheLegacyRow(t *testing.T) {
 
 	ck.Require().NotNil(info.Workspace, "a legacy child gets its machine block")
 	ck.Eq("b", info.Workspace.ExecutorName, "the block names the machine its stored selector reaches")
+}
+
+func (f *probeBinder) ProbeOn(ctx context.Context, id string) (string, string, tools.ExecutorClient, error) {
+	return f.ProvisionOn(ctx, id, true)
 }

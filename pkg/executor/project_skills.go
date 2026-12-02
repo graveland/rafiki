@@ -32,9 +32,13 @@ func (s *Server) ProjectSkills(
 			errors.New("unknown workspace"))
 	}
 
+	dir := ws.projectDir()
+	if dir == "" {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("workspace project directory is pending"))
+	}
 	dirs := []string{
-		filepath.Join(ws.workdir, ".claude", "skills"),
-		filepath.Join(ws.workdir, ".rafiki", "skills"),
+		filepath.Join(dir, ".claude", "skills"),
+		filepath.Join(dir, ".rafiki", "skills"),
 	}
 	discovered, err := skills.DiscoverSkills(dirs, nil)
 	if err != nil {
@@ -68,9 +72,13 @@ func (s *Server) SkillBody(
 			errors.New("unknown workspace"))
 	}
 
+	dir := ws.projectDir()
+	if dir == "" {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("workspace project directory is pending"))
+	}
 	dirs := []string{
-		filepath.Join(ws.workdir, ".claude", "skills"),
-		filepath.Join(ws.workdir, ".rafiki", "skills"),
+		filepath.Join(dir, ".claude", "skills"),
+		filepath.Join(dir, ".rafiki", "skills"),
 	}
 	discovered, err := skills.DiscoverSkills(dirs, nil)
 	if err != nil {

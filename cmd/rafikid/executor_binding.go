@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/execpool"
+	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/skills"
@@ -53,9 +54,9 @@ type executorBinder interface {
 	Home(childID string) string
 
 	// ProvisionOn creates a workspace on executorID and returns a
-	// workspace-scoped client for it, plus the workdir the executor reports
-	// (the child's cwd on the home executor, the executor's root otherwise).
+	// workspace-scoped client for it and its effective working directory.
 	ProvisionOn(ctx context.Context, executorID string, useCwd bool) (workspaceID, workdir string, cl tools.ExecutorClient, err error)
+	ProbeOn(ctx context.Context, executorID string) (workspaceID, workdir string, cl tools.ExecutorClient, err error)
 
 	// ReleaseOn tears down a workspace. Best-effort and idempotent: it is
 	// called against executors that may already be gone.
@@ -147,6 +148,12 @@ type executorBinder interface {
 type boundExecutor struct {
 	childID string
 	binder  executorBinder
+
+	projectMu        sync.Mutex
+	projectExecutor  string // Set before child start, or by the first successful late load.
+	projectLoaded    bool
+	projectText      string
+	onProjectContext func(string)
 
 	mu       sync.Mutex
 	bindings map[string]*binding // executor id → live binding
@@ -1031,7 +1038,7 @@ func (b *boundExecutor) provision(ctx context.Context, bd *binding, execID strin
 	}
 	close(bd.ready)
 
-	if !wantCwd {
+	if _, wire := cl.(interface{ PendingWorkdir() bool }); !wantCwd && !wire {
 		// One-time note, on the first provision of a non-home binding: the
 		// child's cwd does NOT apply here, and a model that assumes it does
 		// writes into the wrong tree.
@@ -1625,14 +1632,40 @@ func callBound[T any](ctx context.Context, b *boundExecutor, idempotent bool, fn
 		return zero, err
 	}
 	cl, staleWS := b.callTarget(bd)
-	out, err := fn(ctx, cl)
+	out, err := workspaceCall(ctx, b, execID, cl, fn)
 	if err == nil {
 		return out, nil
 	}
 	if !b.recover(ctx, execID, staleWS, err, idempotent) {
 		return zero, err
 	}
-	return retryCall(ctx, b, execID, err, fn)
+	rebuilt, served, ok := b.retryBinding(execID, implicitCall(ctx))
+	if !ok {
+		return zero, err
+	}
+	return workspaceCall(ctx, b, served, rebuilt, fn)
+}
+
+// Observe stream metadata without doing an RPC inside Receive: that could
+// deadlock against executor stream admission. The same note slot is rendered
+// by the native and Claude-shaped tool wrappers.
+func workspaceCall[T any](ctx context.Context, b *boundExecutor, execID string, cl tools.ExecutorClient, fn func(context.Context, tools.ExecutorClient) (T, error)) (T, error) {
+	var switched bool
+	out, err := fn(execpool.WithWorkdirNotice(ctx, func(notice *executorpb.WorkdirNotice) {
+		name := b.binder.DisplayName(execID)
+		switch notice.State {
+		case executorpb.WorkdirNotice_FALLBACK:
+			appendExecutorNote(ctx, fmt.Sprintf("[%s: %s not found, running in %s]", name, notice.Wanted, notice.Using))
+		case executorpb.WorkdirNotice_SWITCHED:
+			appendExecutorNote(ctx, fmt.Sprintf("[%s: now running in %s]", name, notice.Using))
+			switched = true
+		case executorpb.WorkdirNotice_STATE_UNSPECIFIED:
+		}
+	}), cl)
+	if switched {
+		b.loadSwitchedProject(ctx, execID, cl)
+	}
+	return out, err
 }
 
 // retryCall re-dispatches fn once against whatever binding now serves the
@@ -1760,19 +1793,74 @@ func (b *boundExecutor) Ping(ctx context.Context) error {
 // cannot answer yields the zero value and no error, matching
 // fetchProjectContext's existing contract.
 func (b *boundExecutor) ProjectContext(ctx context.Context) (string, error) {
-	return callHome(ctx, b, true, func(ctx context.Context, cl tools.ExecutorClient) (string, error) {
-		pf, ok := cl.(interface {
-			ProjectContext(context.Context) (string, error)
-		})
-		if !ok {
-			return "", nil
-		}
-		return pf.ProjectContext(ctx)
+	return b.loadSpawnProject(ctx)
+}
+
+func (b *boundExecutor) loadSpawnProject(ctx context.Context) (string, error) {
+	// The runtime calls this before publishing the child's tool registry.
+	if b.projectLoaded {
+		return b.projectText, nil
+	}
+	project, err := callProject(ctx, b, func(ctx context.Context, cl tools.ExecutorClient) (string, error) {
+		return fetchProjectContext(ctx, cl)
 	})
+	if err == nil {
+		b.projectLoaded, b.projectText = true, project
+	}
+	return project, err
+}
+
+func (b *boundExecutor) loadSwitchedProject(ctx context.Context, execID string, cl tools.ExecutorClient) {
+	b.projectMu.Lock()
+	defer b.projectMu.Unlock()
+	if b.projectLoaded {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), homeProbeTimeout)
+	defer cancel()
+	text, err := fetchProjectContext(ctx, cl)
+	if err != nil {
+		slog.Warn("project context unavailable at directory switch", "child", b.childID, "executor", execID, "error", err)
+		return
+	}
+	b.projectLoaded, b.projectText, b.projectExecutor = true, text, execID
+	if text != "" && b.onProjectContext != nil {
+		b.onProjectContext("Project instructions from " + b.binder.DisplayName(execID) + ":\n" + text)
+	}
+}
+
+func callProject[T any](ctx context.Context, b *boundExecutor, fn func(context.Context, tools.ExecutorClient) (T, error)) (T, error) {
+	var zero T
+	b.projectMu.Lock()
+	id := b.projectExecutor
+	b.projectMu.Unlock()
+	if id == "" || id == b.homeExecutor() {
+		return callHome(ctx, b, true, fn)
+	}
+	reach, err := b.binder.Reachable(b.childID)
+	if err != nil {
+		return zero, err
+	}
+	if !reachableID(reach, id) {
+		return zero, fmt.Errorf("project executor %s is not reachable", b.binder.DisplayName(id))
+	}
+	bd, err := b.clientFor(ctx, id)
+	if err != nil {
+		return zero, err
+	}
+	cl, ws := b.callTarget(bd)
+	value, err := fn(ctx, cl)
+	if err != nil && b.recover(ctx, id, ws, err, true) {
+		cl, served, ok := b.retryBinding(id, false)
+		if ok && served == id {
+			return fn(ctx, cl)
+		}
+	}
+	return value, err
 }
 
 func (b *boundExecutor) ProjectSkills(ctx context.Context) ([]skills.SkillMeta, error) {
-	return callHome(ctx, b, true, func(ctx context.Context, cl tools.ExecutorClient) ([]skills.SkillMeta, error) {
+	return callProject(ctx, b, func(ctx context.Context, cl tools.ExecutorClient) ([]skills.SkillMeta, error) {
 		pf, ok := cl.(interface {
 			ProjectSkills(context.Context) ([]skills.SkillMeta, error)
 		})
@@ -1785,7 +1873,7 @@ func (b *boundExecutor) ProjectSkills(ctx context.Context) ([]skills.SkillMeta, 
 
 func (b *boundExecutor) SkillBody(ctx context.Context, name string) (string, string, error) {
 	type pair struct{ body, dir string }
-	p, err := callHome(ctx, b, true, func(ctx context.Context, cl tools.ExecutorClient) (pair, error) {
+	p, err := callProject(ctx, b, func(ctx context.Context, cl tools.ExecutorClient) (pair, error) {
 		pf, ok := cl.(interface {
 			SkillBody(context.Context, string) (string, string, error)
 		})

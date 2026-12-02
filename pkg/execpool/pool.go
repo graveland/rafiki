@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -922,7 +923,28 @@ func isTransientID(id string) bool {
 // Execute and StartJob call.
 type workspaceClient struct {
 	*executorClient
-	workspaceID string
+	workspaceID    string
+	pendingWorkdir atomic.Bool
+}
+
+func (c *workspaceClient) SetPendingWorkdir(path string) { c.pendingWorkdir.Store(path != "") }
+
+func (c *workspaceClient) PendingWorkdir() bool { return c.pendingWorkdir.Load() }
+
+func (c *workspaceClient) reportWorkdir(ctx context.Context, notice *executorpb.WorkdirNotice) {
+	if notice.GetState() == executorpb.WorkdirNotice_SWITCHED {
+		c.pendingWorkdir.Store(false)
+	}
+	if notify, _ := ctx.Value(workdirNoticeKey{}).(func(*executorpb.WorkdirNotice)); notify != nil {
+		notify(notice)
+	}
+}
+
+type workdirNoticeKey struct{}
+
+// WithWorkdirNotice observes the workdir frame for this call, if supplied.
+func WithWorkdirNotice(ctx context.Context, notify func(*executorpb.WorkdirNotice)) context.Context {
+	return context.WithValue(ctx, workdirNoticeKey{}, notify)
 }
 
 func (c *workspaceClient) Execute(ctx context.Context, tool string, input json.RawMessage) (toolmeta.Result, error) {
@@ -943,6 +965,8 @@ func (c *workspaceClient) Execute(ctx context.Context, tool string, input json.R
 	var result toolmeta.Result
 	for stream.Receive() {
 		switch ev := stream.Msg().Event.(type) {
+		case *executorpb.ExecuteResponse_Workdir:
+			c.reportWorkdir(ctx, ev.Workdir)
 		case *executorpb.ExecuteResponse_Result:
 			result = executorclient.DecodeResult(ev.Result.Content)
 		case *executorpb.ExecuteResponse_Failed:
@@ -971,6 +995,9 @@ func (c *workspaceClient) StartJob(ctx context.Context, command string) (string,
 	defer stream.Close()
 	var handle string
 	for stream.Receive() {
+		if notice := stream.Msg().GetWorkdir(); notice != nil {
+			c.reportWorkdir(ctx, notice)
+		}
 		if h := stream.Msg().GetHandle(); h != "" {
 			handle = h
 		}

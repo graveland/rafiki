@@ -234,6 +234,7 @@ func (c *Controller) bindClaudeWorkspaceTools(req protocol.SpawnRequest, childID
 	}
 	be := newBoundExecutor(childID, c.binderFor(req, owner))
 	be.setHome(exec.ID)
+	be.projectLoaded = true // Claude Code loads project context on the launch host.
 	c.noteBoundExecutor(childID, be)
 }
 
@@ -810,6 +811,7 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 			binder = c.binderForOverride(req, owner)
 		}
 		be := newBoundExecutor(childID, binder)
+		be.onProjectContext = func(text string) { c.sendSteer(childID, text) }
 		exec = be
 		// Retain the binding so a per-call consumer (and the teardown that
 		// drops it) has a handle on the child's current binding. Job exits do
@@ -825,11 +827,8 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 			reach = nil
 		}
 
-		// Resolve the child's HOME before binding anything: it is the executor
-		// whose filesystem holds the child's cwd, so it owns the project tier,
-		// the project skills, and the one workspace the labels name. A refusal
-		// here (an explicit home_executor outside this spawn's reachable set)
-		// starts no process.
+		// Validate the spawn directory across the admitted set, then select
+		// the home and the project context source independently.
 		homeID, homeWarnings, homeErr := c.resolveHomeExecutor(spawnCtx, req, be, reach)
 		if homeErr != nil {
 			// No child row will exist, so nothing would ever release what this
@@ -840,21 +839,9 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 		}
 		serviceW = append(serviceW, homeWarnings...)
 
-		// Bind eagerly ONLY a home: the project tier and skills need a live
-		// workspace, and a child with a home should start bound. A child with
-		// NO home starts unbound — with the whole workspace tier present — and
-		// lazy-binds on its first tool call once an executor it may use
-		// connects. Refusing the spawn instead was what made an MCP caller's
-		// selector miss look like a dead daemon; the child is told, in a
-		// warning and in its rafiki/executor-state label, that it is unbound.
-		//
-		// A probe that already made the home workspace left its binding in be,
-		// so this finds it and provisions nothing twice.
-		//
-		// The bind's failure is classified by bindHome: a cwd the home cannot
-		// see REFUSES the spawn (a path problem does not heal, and the
-		// multi-executor probe already refuses the same thing), while every
-		// other failure starts the child unbound with the cause in the warning.
+		// Eagerly bind the home if the scan has not already bound it.
+		// A missing home cwd can fall back because a probe verified the path
+		// on another executor. Malformed paths are still refused.
 		var (
 			homeBound   bool
 			homeBindErr error
@@ -888,12 +875,8 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 		info := c.homeInfo(spawnCtx, req, owner, be, homeID, homeBound, homeBindErr, reach)
 		serviceW = append(serviceW, info.Warnings...)
 
-		// The project tier belongs to the workspace, so it comes from the HOME
-		// and nowhere else. The pointer is set UNCONDITIONALLY for any child
-		// with a pool — bound or not. pkg/fundi/runtime.go treats a nil pointer
-		// as "no executor is bound" and falls back to reading the DAEMON's own
-		// cwd, so leaving it nil for an unbound child would silently feed it the
-		// daemon's project instructions.
+		// A non-nil pointer suppresses reading project context from the
+		// daemon's filesystem, even when no executor supplied context.
 		project := info.Project
 		ro.ProjectContext = &project
 		ro.RemoteSkills = info.ProjectSkills

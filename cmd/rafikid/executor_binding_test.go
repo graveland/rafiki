@@ -3061,3 +3061,7 @@ func TestBoundExecutorEphemeralNamedCallAdoptsItsTargetAsHome(t *testing.T) {
 		c.Eq(1, fb.provisionsOn("b"), "%s: one workspace on the target, as home or as an ordinary binding", tc.mode)
 	}
 }
+
+func (f *fakeBinder) ProbeOn(ctx context.Context, id string) (string, string, tools.ExecutorClient, error) {
+	return f.ProvisionOn(ctx, id, true)
+}

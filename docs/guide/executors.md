@@ -545,7 +545,7 @@ exits, at the child's cwd.
 
 - **ephemeral** — the operator declares these machines interchangeable; if
   the executor is lost, the child keeps running and the set is untouched. The
-  child's home (where its cwd and project tier live) moves the next time a
+  child's home (the executor that owns its primary workspace binding) moves the next time a
   call names a surviving member of its set: that member becomes the new home.
   Nothing moves it implicitly. A child whose set is `all` or names two or more
   executors still has to name one on every call, and only a set with exactly
@@ -558,6 +558,16 @@ exits, at the child's cwd.
 
 This says nothing about filesystem isolation, which comes from the
 operator's composition (containers) or from git worktrees passed as cwd.
+
+For a fresh fundi spawn naming a `cwd`, at least one executor in the agent's
+set must be able to see that directory. Other executors use their configured
+`--root` until they can see it. Each call in fallback tells you where it ran;
+the next call after you create the directory automatically switches there and
+reports the switch once. Jobs already started keep their original directory.
+If home is missing the directory, the agent reads project instructions from
+another executor that has it. A later switch does not replace those
+instructions. A Claude process still requires its launch directory to exist.
+
 
 ### Sandboxes
 

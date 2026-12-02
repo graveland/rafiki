@@ -564,6 +564,7 @@ func TestTopLevelSpawnMatchingNothingStartsUnbound(t *testing.T) {
 	c.execPool = &fakePool{}
 	c.execStore = &fakeExecStore{execs: map[string]executors.Executor{}}
 	req := baseRequest()
+	req.Cwd = ""
 	req.ExecutorSelector = "env=nowhere"
 	var warnings []string
 	ro, err := c.agentRuntimeOptionsFor(req, "c1", false, "brent", "", "", "", &warnings)
@@ -585,6 +586,7 @@ func TestParentedSpawnWithNoLiveExecutorStartsUnbound(t *testing.T) {
 	c.execStore = &fakeExecStore{execs: map[string]executors.Executor{}}
 	seedChild(t, c)
 	req := baseRequest()
+	req.Cwd = ""
 	req.ParentChildID = "c_parent"
 	req.ExecutorSelector = "env=nowhere"
 	ro, err := c.spawnAgentRuntimeOptions(req, "c1", false, "brent", "")
