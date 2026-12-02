@@ -48,8 +48,8 @@ func (m connectMemoryLifecycle) MoveMemoryTree(ctx context.Context, spec recall.
 }
 func (m connectMemoryLifecycle) move(ctx context.Context, spec recall.MoveMemoryTreeSpec) (recall.LifecycleResult, error) {
 	r, err := m.store.MoveMemoryTree(ctx, spec)
-	if err == nil && r.Memories+r.Tasks > 0 && strings.HasPrefix(spec.Source, "projects.") && m.c.st != nil && m.c.recall.render != nil {
-		slug, _, _ := strings.Cut(strings.TrimPrefix(spec.Source, "projects."), ".")
+	slug, project := strings.CutPrefix(r.EffectiveSource, "projects.")
+	if err == nil && r.Memories+r.Tasks > 0 && project && slug != "" && !strings.Contains(slug, ".") && m.c.st != nil && m.c.recall.render != nil {
 		owner := recall.ActorFromContext(ctx).OwnerUserID
 		check, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()

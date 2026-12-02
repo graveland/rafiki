@@ -446,3 +446,39 @@ func TestMemoryLifecycleRefreshSurvivesProcessDeath(t *testing.T) {
 	concurrent.Wait()
 	ck.Eq(1, delivered)
 }
+
+func TestMemoryLifecycleMountedMoveWarningsAndSafeMCPError(t *testing.T) {
+	f := newForkFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	raw := recalldb.New(f.pool)
+	f.ctrl.recall = &recallRuntime{render: raw, st: recall.Observing(raw, f.ctrl.publishTreeChange)}
+	face := newMCPFace(discardLogger(), nil, "test")
+	client, mux := mountedMemoryLifecycle(t, f, face)
+	for _, project := range []string{"old", "new"} {
+		id := "c_" + project
+		f.ctrl.st.Insert(&childstore.Session{ChildID: id, OwnerUserID: f.owner, Kind: protocol.KindFundi, Status: protocol.StatusIdle})
+		ck.NoError(raw.PutMemoryBlock(ctx, recall.MemoryBlock{ChildID: id, OwnerUserID: f.owner, RendererVersion: recall.RendererVersion, Project: project, Rule: recall.RuleNone, Digest: make([]byte, 32)}))
+	}
+	_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "projects.old.notes", Name: "entry", Body: "kept"}))
+	ck.NoError(err)
+	sid := mcpHandshake(t, mux, proxyUserToken)
+	_, _, messages := mcpPost(t, mux, sid, proxyUserToken, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_move_tree","arguments":{"source":"projects.old","destination":"projects.new.notes"}}}`)
+	text, failed := mcpResultText(t, messages, 4)
+	ck.True(failed)
+	ck.Eq(recall.ErrProtectedMemory.Error(), text)
+	_, err = client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "projects.old.notes", Name: "entry"}))
+	ck.NoError(err)
+	move := func(spec *pb.MoveMemoryTreeRequest) *pb.MoveMemoryTreeResponse {
+		r, err := client.MoveMemoryTree(ctx, memoryBearer(proxyUserToken, spec))
+		ck.NoError(err)
+		ck.Eq(int64(1), r.Msg.GetMovedMemories())
+		return r.Msg
+	}
+	internal := move(&pb.MoveMemoryTreeRequest{Source: "projects.old.notes", Destination: "projects.old.other"})
+	ck.Len(internal.GetWarnings(), 0)
+	root := move(&pb.MoveMemoryTreeRequest{Source: "projects.old", Destination: "projects.new"})
+	ck.Len(root.GetWarnings(), 1)
+	inverse := move(&pb.MoveMemoryTreeRequest{InverseBatchId: root.GetBatchId()})
+	ck.Len(inverse.GetWarnings(), 1)
+}

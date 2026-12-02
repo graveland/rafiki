@@ -193,38 +193,38 @@ func (s *Store) deleteMemoryTree(ctx context.Context, owner, path string, expect
 	if err = treeEndpoint(a, path); err != nil {
 		return r, nil, err
 	}
-	_, err = s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
+	err = s.lifecycleTx(ctx, owner, func(ctx context.Context, tx pgx.Tx) error {
 		if lift && !a.NamedHuman() {
-			return recall.Memory{}, recall.ErrProtectedMemory
+			return recall.ErrProtectedMemory
 		}
 		b := memorySubtree(owner, path, 0)
 		var count int64
 		if !a.NamedHuman() {
 			if err := tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM conversations.memory WHERE `+b.String()+` LIMIT 26) limited`, b.args...).Scan(&count); err != nil {
-				return recall.Memory{}, err
+				return err
 			}
 			if count > lifecycleCap {
-				return recall.Memory{}, recall.ErrLifecycleConflict
+				return recall.ErrLifecycleConflict
 			}
 		} else if err := tx.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE `+b.String(), b.args...).Scan(&count); err != nil {
-			return recall.Memory{}, err
+			return err
 		}
 		if count != int64(*expected) {
 			r.ActualCount = &count
-			return recall.Memory{}, nil
+			return nil
 		}
 		if count > math.MaxInt32 {
-			return recall.Memory{}, recall.ErrDeleteCountOutOfRange
+			return recall.ErrDeleteCountOutOfRange
 		}
 		if !lift && count > lifecycleCap {
-			return recall.Memory{}, recall.ErrLifecycleConflict
+			return recall.ErrLifecycleConflict
 		}
 		rows, err := lockDeleteRows(ctx, tx, b.String(), b.args...)
 		if err != nil {
-			return recall.Memory{}, err
+			return err
 		}
 		if int64(len(rows)) != count {
-			return recall.Memory{}, recall.ErrLifecycleConflict
+			return recall.ErrLifecycleConflict
 		}
 		r.BatchID, keys, err = deleteGuardedRows(ctx, tx, owner, a, rows)
 		if err == nil {
@@ -233,7 +233,7 @@ func (s *Store) deleteMemoryTree(ctx context.Context, owner, path string, expect
 				err = memwatchdb.EnlistLifecycleRefresh(ctx, tx, owner, a.ChildID, recall.MemoryDeleteChanges(keys))
 			}
 		}
-		return recall.Memory{}, err
+		return err
 	})
 	if err != nil {
 		return recall.LifecycleResult{}, nil, err
@@ -272,15 +272,15 @@ func (s *Store) deleteMemories(ctx context.Context, owner string, ids []string, 
 			seen[u] = true
 		}
 	}
-	_, err = s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
+	err = s.lifecycleTx(ctx, owner, func(ctx context.Context, tx pgx.Tx) error {
 		if lift && !a.NamedHuman() {
-			return recall.Memory{}, recall.ErrProtectedMemory
+			return recall.ErrProtectedMemory
 		}
 		if !lift && len(valid) > lifecycleCap {
-			return recall.Memory{}, recall.ErrLifecycleConflict
+			return recall.ErrLifecycleConflict
 		}
 		if bad && (!legacy || !a.NamedHuman()) {
-			return recall.Memory{}, recall.ErrProtectedMemory
+			return recall.ErrProtectedMemory
 		}
 		const predicate = `owner_user_id=$1::uuid AND id=ANY($2::uuid[]) AND deleted_at IS NULL`
 		if !a.NamedHuman() {
@@ -289,27 +289,27 @@ func (s *Store) deleteMemories(ctx context.Context, owner string, ids []string, 
 			// classification and membership until the ordinary rows are acquired.
 			rows, err := tx.Query(ctx, `SELECT path::text,name FROM conversations.memory WHERE `+predicate, owner, valid)
 			if err != nil {
-				return recall.Memory{}, err
+				return err
 			}
 			keys, err := pgx.CollectRows(rows, pgx.RowToStructByPos[recall.MemoryKey])
 			if err != nil {
-				return recall.Memory{}, err
+				return err
 			}
 			if len(keys) != len(valid) {
-				return recall.Memory{}, recall.ErrProtectedMemory
+				return recall.ErrProtectedMemory
 			}
 			for _, key := range keys {
 				if recall.ClassifyKey(key.Path, key.Name) != recall.KeyOrdinary {
-					return recall.Memory{}, recall.ErrProtectedMemory
+					return recall.ErrProtectedMemory
 				}
 			}
 		}
 		rows, err := lockDeleteRows(ctx, tx, predicate, owner, valid)
 		if err != nil {
-			return recall.Memory{}, err
+			return err
 		}
 		if (!legacy || !a.NamedHuman()) && len(rows) != len(valid) {
-			return recall.Memory{}, recall.ErrProtectedMemory
+			return recall.ErrProtectedMemory
 		}
 		r.BatchID, keys, err = deleteGuardedRows(ctx, tx, owner, a, rows)
 		if err == nil {
@@ -318,7 +318,7 @@ func (s *Store) deleteMemories(ctx context.Context, owner string, ids []string, 
 				err = memwatchdb.EnlistLifecycleRefresh(ctx, tx, owner, a.ChildID, recall.MemoryDeleteChanges(keys))
 			}
 		}
-		return recall.Memory{}, err
+		return err
 	})
 	if err != nil {
 		return recall.LifecycleResult{}, nil, err

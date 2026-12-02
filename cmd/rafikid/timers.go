@@ -61,6 +61,7 @@ func (c *Controller) startPeriodicSweeps(ctx context.Context) {
 	c.at(budgetSweepKey, c.now().Add(budgetSweepInterval), func() { c.runBudgetSweep(ctx) })
 	c.at(inboxSweepKey, c.now().Add(inboxSweepInterval), func() { c.runInboxSweep(ctx) })
 	c.at(memoryBlockSweepKey, c.now(), func() { c.runMemoryBlockSweep(ctx) })
+	c.armExitedTaskSweep(ctx, "", c.now())
 }
 
 // runBudgetSweep is one fire of the budget-reconciliation job. It re-arms

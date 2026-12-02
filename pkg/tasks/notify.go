@@ -74,6 +74,13 @@ func (s *notifyingStore) OrphanAssigned(ctx context.Context, assignee string) ([
 	if err != nil {
 		return rows, err
 	}
+	NotifyOrphaned(rows, s.notify)
+	return rows, nil
+}
+
+// NotifyOrphaned projects committed exits to the same ledger notices whether
+// they completed in the exit path or in the durable reconciliation pass.
+func NotifyOrphaned(rows []Task, notify func(Notice)) {
 	ordered := append([]Task(nil), rows...)
 	SortTasks(ordered)
 	for len(ordered) > 0 {
@@ -83,8 +90,7 @@ func (s *notifyingStore) OrphanAssigned(ctx context.Context, assignee string) ([
 		if !l.IsChild() {
 			kind = NoticeUpdated
 		}
-		s.notify(Notice{Kind: kind, Ledger: l, Tasks: ordered[:n]})
+		notify(Notice{Kind: kind, Ledger: l, Tasks: ordered[:n]})
 		ordered = ordered[n:]
 	}
-	return rows, nil
 }

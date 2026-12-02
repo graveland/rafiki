@@ -265,4 +265,5 @@ type LifecycleResult struct {
 	ActualCount     *int64
 	Conflicts       []MemoryConflict
 	Warnings        []string // Post-commit advisory; never a hard refusal.
+	EffectiveSource string   `json:"-"` // Committed move source, including for inverse; not on the wire.
 }

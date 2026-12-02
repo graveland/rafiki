@@ -405,6 +405,34 @@ func (ps *PostgresStore) Claim(ctx context.Context, l tasks.Ledger, ref, assigne
 }
 
 func (ps *PostgresStore) OrphanAssigned(ctx context.Context, assignee string) ([]tasks.Task, error) {
+	return ps.orphanAssigned(ctx, assignee, nil)
+}
+
+// OrphanExitedAssigned is the guarded daemon path. The local caller holds the
+// child resume claim; recheck durable ownership/status and exclude live
+// leases after waiting for the task namespaces, in the same transaction.
+func (ps *PostgresStore) OrphanExitedAssigned(ctx context.Context, assignee, daemon string) ([]tasks.Task, error) {
+	return ps.orphanAssigned(ctx, assignee, &daemon)
+}
+
+// Closed children cannot resume and are not adopted on restart. Any daemon
+// may reconcile those retained tombstones, still excluding a live lease.
+const eligibleExited = `c.status='exited' AND (c.closed_at IS NOT NULL OR
+ (coalesce(c.daemon_id,'')=$2 AND coalesce(c.labels->>'rafiki/daemon', $2)=$2))
+AND NOT EXISTS (SELECT 1 FROM conversations.conversation_lease l WHERE l.conversation_id=c.conversation_id AND l.expires_at>clock_timestamp())`
+
+// ExitedWithAssignments is a keyset page of durable work, not a claim. The
+// next sweep revisits still-assigned rows after errors and process restarts.
+func (ps *PostgresStore) ExitedWithAssignments(ctx context.Context, after, daemon string, limit int) ([]string, error) {
+	rows, err := ps.pool.Query(ctx, `SELECT c.child_id FROM conversations.child c WHERE c.child_id>$1 AND `+eligibleExited+`
+ AND EXISTS (SELECT 1 FROM conversations.tasks WHERE assignee=c.child_id AND status IN ('pending','in_progress','blocked')) ORDER BY c.child_id LIMIT $3`, after, daemon, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+func (ps *PostgresStore) orphanAssigned(ctx context.Context, assignee string, daemon *string) ([]tasks.Task, error) {
 	if assignee == "" {
 		return nil, nil
 	}
@@ -433,6 +461,16 @@ func (ps *PostgresStore) OrphanAssigned(ctx context.Context, assignee string) ([
 		}
 		for _, l := range ledgers {
 			if err := LockLedgers(ctx, tx, l.OwnerUserID, l.Scope); err != nil {
+				return nil, err
+			}
+		}
+		if daemon != nil {
+			var id string
+			err := tx.QueryRow(ctx, `SELECT c.child_id FROM conversations.child c WHERE c.child_id=$1 AND `+eligibleExited+` FOR UPDATE OF c`, assignee, *daemon).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, nil
+			}
+			if err != nil {
 				return nil, err
 			}
 		}

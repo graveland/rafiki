@@ -19,7 +19,9 @@ Restore never overwrites. A move-source tombstone cannot be restored while its
 linked destination is live. A rejected never-published placeholder is not
 restorable. Restore is a new human write, not a replay of prior approval; old
 approval and embedding metadata are cleared from the restored row. An
-in-place restore keeps its row ID. Restore-as to a different key creates a
+in-place restore keeps its row ID but clears the historical deleter and batch
+stamp. It does not record a separate restorer or preserve that delete audit.
+Restore-as to a different key creates a
 new live row ID and retains the original tombstone at its old key, with its
 original deletion audit and any original move link intact. The source's
 separate restore link permanently consumes it: it is no longer listed in
@@ -36,15 +38,40 @@ disjoint destination and injective scope translation guarantee no handle,
 alias or sibling-ordinal collisions. Undo compares task revisions, not task
 position. `MoveMemoryTree` on Control requires a named user; the MCP
 `memory_move_tree` verb only accepts top-level user-authenticated agents. A live-agent warning is advisory only; a caller holding the old slug can
-recreate it after commit.
+recreate it after commit. The advisory applies only when the effective source
+is exactly a project root (`projects.<slug>`), including when undoing a rename.
+Rename refuses either endpoint in the `child` ledger namespace, even for an
+offline child, or inside `<ledger>.tasks`. A full ledger move keeps its task
+notes on the same task. Notes use the exact owner, ledger and hierarchical
+numeric handle, never a mutable task alias. Restore refuses a task note if
+its original association no longer exists or the task has moved since the
+delete. Restore-as may give a note a different name for the same task, but
+cannot detach it or attach it to another task.
 
 Owner namespace lock comes first, then any ledger locks, then row locks in UUID
-order (across both relations). Pool checkout and lock waits are bounded to
-five seconds; statements are bounded to 15 seconds. DB-backed `task_update`
+order (across both relations); the embedding indexer also takes memory row
+locks in UUID order. Pool checkout and lock waits are bounded to five seconds;
+statements are bounded to 15 seconds. Bulk/tree delete, rename, inverse and
+restore each have a 30-second total operation budget. Supported PostgreSQL
+versions also enforce the transaction limit on the server. During a lifecycle
+write, other writes by the same owner may wait or time out. Other owners have
+independent namespace locks. Run a large rename when same-owner writers are
+quiet; after a timeout or uncertain response, inspect both endpoints and trash
+before deciding whether to retry explicitly. Do not split an atomic rename
+into a move into an already-populated destination. For cleanup or restore, use
+smaller disjoint subtrees or explicitly selected members only when independent
+commits are acceptable. There is no automatic retry of a user mutation. DB-backed `task_update`
 resolves handles and aliases in the same transaction that changes task state
 and saves resolution memories. Control's status-only task update shares the
 lock but has no resolution field. The in-memory task ledger does not open a
-PostgreSQL connection. Refusals, rollbacks and pending proposals do not publish content notices.
+PostgreSQL connection. A short child-exit task sweep cannot wait indefinitely
+behind a lifecycle write. The daemon revisits durable exited-child rows with
+unfinished assignments in bounded pages at startup and periodically, after the
+recovery walk. It skips live children, executor-loss relaunches, pending or
+active resumes, and open rows owned by another daemon. Closed rows remain
+eligible after a redeploy because they cannot resume. The task transaction
+rechecks ownership, exit status and live leases. Refusals, rollbacks and
+pending proposals do not publish content notices.
 Small non-lift deletes of `projects` and `projects.<slug>` emit exact per-key
 notices from the committed receipt; anchor keys are human-only. Other small
 non-lift tree deletes keep the aggregate root notice. For lifted operations

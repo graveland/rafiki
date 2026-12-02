@@ -5867,32 +5867,16 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	c.cancelTimer(heartbeatKey(childID))
 	c.turnOutcomes.take(childID)
 
-	// Sweep this child's unfinished work to orphaned BEFORE cm.Remove.
-	// cm.Remove is the observable "kill complete" signal (waitForChildRemoval
-	// blocks on it), so sweeping after it would let a caller see a finished
-	// kill while the tasks still read in_progress.
-	//
-	// Best-effort under a short deadline: a database outage must not wedge
-	// child teardown. The cost of failure is that rows stay in_progress
-	// behind a dead child, which is recoverable.
-	//
-	if c.tasks != nil {
+	// Resetting the inbox needed our lease. The task sweep below instead
+	// refuses any live lease, so release this stopped launch's lease first.
+	c.releaseLease(childID)
+
+	// Keep the immediate sweep before Kill's completion signal. A timeout
+	// leaves the durable exited row and assignments for reconciliation.
+	if c.tasks != nil && !c.stopping.Load() {
 		sweepCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		ledger := tasks.Notifying(c.tasks, func(n tasks.Notice) {
-			c.publishTaskTreeChange(childID, n)
-			if ledgerChild, ok := strings.CutPrefix(n.Ledger.Scope, "child."); ok {
-				if snap, registered := c.st.Get(ledgerChild); registered {
-					if own, ok := c.ownTaskLedger(snap); ok && own == n.Ledger {
-						c.publishTasksChanged(ledgerChild, n)
-					}
-				}
-			}
-		})
-		if rows, err := ledger.OrphanAssigned(sweepCtx, childID); err != nil {
-			slog.Warn("orphan task sweep failed; tasks remain in_progress",
-				"childId", childID, "error", err)
-		} else if len(rows) > 0 {
-			slog.Info("orphaned tasks for exited child", "childId", childID, "count", len(rows))
+		if _, err := c.sweepExitedAssignments(sweepCtx, childID); err != nil {
+			slog.Warn("exit task sweep deferred to reconciliation", "childId", childID, "error", err)
 		}
 		cancel()
 	}
@@ -5926,9 +5910,9 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 		}()
 	}
 
-	c.releaseLease(childID)
 	var relaunch *childstore.ChildRecord
-	if _, lost := c.darajaLost.LoadAndDelete(childID); lost {
+	_, lost := c.darajaLost.Load(childID)
+	if lost {
 		if s, ok := c.st.Get(childID); ok {
 			rec := childstore.RecordFromSnapshot(s)
 			rec.Status = lastStatus
@@ -5939,6 +5923,11 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	c.cm.Remove(childID)
 	if relaunch != nil {
 		c.relaunchLostDaraja(*relaunch)
+	}
+	if lost {
+		// Keep the loss marker until recovery has registered a pending resume
+		// or taken a spawn claim, so reconciliation cannot see a false exit.
+		c.darajaLost.Delete(childID)
 	}
 
 	// handleChildExit never reaches handleStatusChange — it sets the exited

@@ -247,12 +247,21 @@ func (c *Controller) spawnRecoveryResume(pr pendingResume) bool {
 		slog.Warn("resume already in progress; not auto-resuming", "childId", id)
 		return true
 	}
+	c.launchClaimedRecoveryResume(pr)
+	return true
+}
+
+func (c *Controller) launchClaimedRecoveryResume(pr pendingResume) {
+	id := pr.rec.ChildID
+	if c.stopping.Load() {
+		c.spawnClaims.release(id)
+		return
+	}
 	slog.Info("auto-resuming child", "childId", id, "kind", pr.rec.Kind)
 	go func() {
 		defer c.spawnClaims.release(id)
 		c.runRecoveryResume(pr)
 	}()
-	return true
 }
 
 // runRecoveryResume is spawnRecoveryResume's body: one recovered child's resume,
@@ -364,17 +373,18 @@ func (c *Controller) sweepPendingResumes() {
 		if !ok {
 			return
 		}
-		c.spawnRecoveryResume(pr)
+		c.launchClaimedRecoveryResume(pr)
 	}
 }
 
 // takeResumablePending pops the first pending child whose executor requirement
-// is satisfiable right now, removing it from the set.
+// is satisfiable right now, acquiring its claim before popping it so an
+// orphan sweep never observes a gap between pending and claimed.
 func (c *Controller) takeResumablePending() (pendingResume, bool) {
 	c.pendingResumes.mu.Lock()
 	defer c.pendingResumes.mu.Unlock()
 	for id, pr := range c.pendingResumes.m {
-		if c.resumeWaitsForExecutor(pr) {
+		if c.resumeWaitsForExecutor(pr) || !c.spawnClaims.tryClaim(id) {
 			continue
 		}
 		delete(c.pendingResumes.m, id)

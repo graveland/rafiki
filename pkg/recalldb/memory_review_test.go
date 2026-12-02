@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package recalldb
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/tasks"
+	"go.graveland.dev/rafiki/pkg/tasksdb"
+)
+
+func TestMemoryRenameAndRestoreTaskNotesStayRooted(t *testing.T) {
+	s, p := testStore(t)
+	c := assert.NewAborting(t)
+	owner, foreign := insertUser(t, p, "owner"), insertUser(t, p, "foreign")
+	human := humanMemoryContext(t.Context(), owner)
+	agent := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner})
+	db := tasksdb.NewPostgresStore(p)
+	ledger := func(o, scope string) tasks.Ledger { return tasks.Ledger{OwnerUserID: o, Scope: scope} }
+	add := func(o, scope, parent, alias string) tasks.Task {
+		rows, err := db.Add(human, ledger(o, scope), parent, []tasks.NewTask{{Name: alias, Content: "task"}})
+		c.NoError(err)
+		return rows[0]
+	}
+	const source = "projects.a.nested"
+	add(owner, source, "", "parent")
+	nested := add(owner, source, "parent", "mutable-alias")
+	add(owner, "projects.b", "", "another")
+	add(foreign, "projects.foreign", "", "foreign-alias")
+	put := func(path, name string) recall.Memory {
+		m, err := s.PutMemory(human, owner, recall.Memory{Path: path, Name: name, Body: "note"}, recall.PutOpts{})
+		c.NoError(err)
+		return m
+	}
+	note := put(source+".tasks."+nested.Handle, "resolution")
+	dead := put(note.Path, "deleted-before-move")
+	c.NoError(s.DeleteMemory(human, owner, dead.Path, dead.Name))
+	for _, pair := range [][2]string{{note.Path, "projects.b.tasks.1"}, {source + ".tasks", "projects.b.notes"}, {"projects.a.nested", "projects.b.tasks.1.extra"}} {
+		r, ch, err := s.MoveMemoryTreeLifecycle(agent, recall.MoveMemoryTreeSpec{Source: pair[0], Destination: pair[1]})
+		c.ErrorIs(err, recall.ErrLifecycleConflict)
+		c.Eq(int64(0), r.Memories)
+		c.Len(ch, 0)
+	}
+	for _, pair := range [][2]string{{"child", "project"}, {"child.c_child.tasks.1", "project"}, {source, "child.c_child"}} {
+		_, ch, err := s.MoveMemoryTreeLifecycle(human, recall.MoveMemoryTreeSpec{Source: pair[0], Destination: pair[1]})
+		c.ErrorIs(err, recall.ErrProtectedMemory)
+		c.Len(ch, 0)
+	}
+	r, _, err := s.MoveMemoryTreeLifecycle(human, recall.MoveMemoryTreeSpec{Source: "projects.a", Destination: "projects.c"})
+	c.NoError(err)
+	c.Eq(int64(2), r.Tasks)
+	c.Eq(int64(1), r.Memories)
+	moved, err := s.GetMemory(human, owner, "projects.c.nested.tasks."+nested.Handle, note.Name)
+	c.NoError(err)
+	c.Eq(note.ID, moved.ID)
+	got, err := db.List(human, tasks.ListFilter{Ledger: new(ledger(owner, "projects.c.nested"))})
+	c.NoError(err)
+	c.Eq(nested.ID, got[1].ID)
+	// A canonical handle owned only by someone else, a mutable alias, or a
+	// missing nested handle never resolves or falls back to a parent task.
+	// Even recreating the old ledger with the same hierarchical handle
+	// cannot give this tombstone to a different task.
+	add(owner, source, "", "replacement-parent")
+	replacement := add(owner, source, "replacement-parent", "replacement-child")
+	c.Eq(nested.Handle, replacement.Handle)
+	c.True(nested.ID != replacement.ID)
+	targets := []recall.Memory{dead}
+	for _, path := range []string{"projects.foreign.tasks.1", "projects.c.nested.tasks.mutable-alias", "projects.c.nested.tasks.1.999"} {
+		m := put(path, "orphan")
+		c.NoError(s.DeleteMemory(human, owner, m.Path, m.Name))
+		targets = append(targets, m)
+	}
+	for _, m := range targets {
+		r, ch, err := s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: m.ID})
+		c.NoError(err)
+		c.Len(ch, 0)
+		c.Len(r.Conflicts, 1)
+		c.Eq(recall.ConflictIneligible, r.Conflicts[0].Kind)
+	}
+	r, ch, err := s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: dead.ID, RestoreAs: &recall.MemoryKey{Path: "projects.b.tasks.1", Name: "stolen"}})
+	c.NoError(err)
+	c.Len(ch, 0)
+	c.Len(r.Conflicts, 1)
+	c.Eq(recall.ConflictIneligible, r.Conflicts[0].Kind)
+	c.NoError(s.DeleteMemory(human, owner, moved.Path, moved.Name))
+	r, ch, err = s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: moved.ID, RestoreAs: &recall.MemoryKey{Path: "ordinary", Name: "detached"}})
+	c.NoError(err)
+	c.Len(ch, 0)
+	c.Len(r.Conflicts, 1)
+	c.Eq(recall.ConflictIneligible, r.Conflicts[0].Kind)
+	r, ch, err = s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: moved.ID, RestoreAs: &recall.MemoryKey{Path: moved.Path, Name: "new-name"}})
+	c.NoError(err)
+	c.Len(ch, 1)
+	c.Eq(int64(1), r.Memories)
+}
+
+func TestMemoryRenameAgentRefusalsAndHumanPending(t *testing.T) {
+	s, p := testStore(t)
+	c := assert.NewAborting(t)
+	owner := insertUser(t, p, "owner")
+	human := humanMemoryContext(t.Context(), owner)
+	agent := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner})
+	for _, tc := range []struct {
+		source, dest string
+		lift         bool
+		err          error
+	}{
+		{"projects.a", "projects.b.deep", false, recall.ErrProtectedMemory}, {"projects.a.deep", "projects.b", false, recall.ErrProtectedMemory},
+		{"user", "projects.b.deep", false, recall.ErrProtectedMemory}, {"projects.a.deep", "notes", false, recall.ErrProtectedMemory},
+		{"projects.a.auto-load", "projects.b.deep", false, recall.ErrProtectedMemory}, {"projects.a.deep", "projects.b.auto-load.empty", false, recall.ErrProtectedMemory},
+		{"projects.a.deep", "user.auto-load.empty", false, recall.ErrProtectedMemory}, {"projects.a.deep", "shared.x.y", false, recall.ErrReservedPath},
+		{"shared.x.y", "projects.a.deep", false, recall.ErrReservedPath}, {"projects.a.deep", "projects.a.deep.more", false, recall.ErrLifecycleConflict},
+		{"projects.a.deep", "projects.b.deep", true, recall.ErrProtectedMemory},
+	} {
+		r, ch, err := s.MoveMemoryTreeLifecycle(agent, recall.MoveMemoryTreeSpec{Source: tc.source, Destination: tc.dest, LiftCaps: tc.lift})
+		c.ErrorIs(err, tc.err, "%+v", tc)
+		c.Eq(int64(0), r.Memories)
+		c.Len(ch, 0)
+	}
+	_, err := p.Exec(human, `INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT $1::uuid,'projects.a.deep',g::text,'ordinary' FROM generate_series(1,25) g`, owner)
+	c.NoError(err)
+	db := tasksdb.NewPostgresStore(p)
+	_, err = db.Add(human, tasks.Ledger{OwnerUserID: owner, Scope: "projects.a.deep"}, "", []tasks.NewTask{{Content: "one task"}})
+	c.NoError(err)
+	r, ch, err := s.MoveMemoryTreeLifecycle(agent, recall.MoveMemoryTreeSpec{Source: "projects.a.deep", Destination: "projects.b.deep"})
+	c.NoError(err)
+	c.Len(ch, 0)
+	c.Eq(recall.ConflictCap, r.Conflicts[0].Kind)
+	existing, err := s.GetMemory(human, owner, "projects.a.deep", "1")
+	c.NoError(err)
+	c.Eq("ordinary", existing.Body)
+	for _, m := range []recall.Memory{{Path: "projects.a.auto-load", Name: "instruction", Body: "live"}, {Path: "projects.a.deep", Name: "extra", Body: "ordinary"}} {
+		_, err = s.PutMemory(human, owner, m, recall.PutOpts{})
+		c.NoError(err)
+	}
+	_, err = s.PutMemory(agent, owner, recall.Memory{Path: "projects.a.auto-load", Name: "instruction", Body: "pending"}, recall.PutOpts{})
+	c.NoError(err)
+	r, ch, err = s.MoveMemoryTreeLifecycle(human, recall.MoveMemoryTreeSpec{Source: "projects.a", Destination: "projects.d", LiftCaps: true})
+	c.ErrorIs(err, recall.ErrPendingLocked)
+	c.Len(ch, 0)
+	c.Eq(int64(0), r.Tasks)
+	var moved int
+	c.NoError(p.QueryRow(human, `SELECT count(*) FROM conversations.memory WHERE path <@ 'projects.d'`).Scan(&moved))
+	c.Eq(0, moved)
+}
+
+func TestMemoryLifecycleRestoreStructuredPendingAndIneligible(t *testing.T) {
+	s, p := testStore(t)
+	c := assert.NewAborting(t)
+	o := insertUser(t, p, "owner")
+	human := humanMemoryContext(t.Context(), o)
+	agent := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: o})
+	m, err := s.PutMemory(human, o, recall.Memory{Path: "user.auto-load", Name: "note", Body: "old"}, recall.PutOpts{})
+	c.NoError(err)
+	c.NoError(s.DeleteMemory(human, o, m.Path, m.Name))
+	_, err = s.PutMemory(agent, o, recall.Memory{Path: m.Path, Name: m.Name, Body: "proposal"}, recall.PutOpts{})
+	c.NoError(err)
+	expired, err := s.PutMemory(human, o, recall.Memory{Path: "ordinary", Name: "expired", Body: "old"}, recall.PutOpts{})
+	c.NoError(err)
+	c.NoError(s.DeleteMemory(human, o, expired.Path, expired.Name))
+	_, err = p.Exec(human, `UPDATE conversations.memory SET valid_until=now()-interval '1 day' WHERE id=$1`, expired.ID)
+	c.NoError(err)
+	for id, kind := range map[string]recall.MemoryConflictKind{m.ID: recall.ConflictPending, expired.ID: recall.ConflictIneligible} {
+		r, ch, err := s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: id})
+		c.NoError(err)
+		c.Len(ch, 0)
+		c.Len(r.Conflicts, 1)
+		c.Eq(kind, r.Conflicts[0].Kind)
+	}
+}
+
+func TestMemoryLifecycleScaleAndTransactionTimeout(t *testing.T) {
+	s, p := testStore(t)
+	c := assert.NewAborting(t)
+	o := insertUser(t, p, "owner")
+	human := humanMemoryContext(t.Context(), o)
+	const n = 5000
+	_, err := p.Exec(human, `INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT $1::uuid,'projects.old.notes',g::text,repeat('x',1000) FROM generate_series(1,$2::int) g`, o, n)
+	c.NoError(err)
+	db := tasksdb.NewPostgresStore(p)
+	jobs := make([]tasks.NewTask, 100)
+	for i := range jobs {
+		jobs[i] = tasks.NewTask{Name: fmt.Sprintf("job-%d", i), Content: "test task"}
+	}
+	_, err = db.Add(human, tasks.Ledger{OwnerUserID: o, Scope: "projects.old.ledger"}, "", jobs)
+	c.NoError(err)
+	started := time.Now()
+	r, _, err := s.MoveMemoryTreeLifecycle(human, recall.MoveMemoryTreeSpec{Source: "projects.old", Destination: "projects.new", LiftCaps: true})
+	t.Logf("rename %d memories + %d tasks: %s", n, len(jobs), time.Since(started))
+	c.NoError(err)
+	c.Eq(int64(n), r.Memories)
+	c.Eq(int64(len(jobs)), r.Tasks)
+	started = time.Now()
+	back, _, err := s.MoveMemoryTreeLifecycle(human, recall.MoveMemoryTreeSpec{InverseBatchID: r.BatchID, LiftCaps: true})
+	t.Logf("inverse: %s", time.Since(started))
+	c.NoError(err)
+	c.Eq(int64(n), back.Memories)
+	c.Eq(int64(len(jobs)), back.Tasks)
+	deleted, _, err := s.DeleteMemoryTreeLifecycle(human, "projects.old", new(int32(n)), true)
+	c.NoError(err)
+	started = time.Now()
+	restored, _, err := s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{BatchID: deleted.BatchID})
+	t.Logf("restore %d memories: %s", n, time.Since(started))
+	c.NoError(err)
+	c.Eq(int64(n), restored.Memories)
+	attempted := 0
+	err = s.lifecycleTxBounded(human, o, 400*time.Millisecond, func(ctx context.Context, tx pgx.Tx) error {
+		var configured string
+		if err := tx.QueryRow(ctx, `SHOW transaction_timeout`).Scan(&configured); err != nil {
+			return err
+		}
+		c.Eq("400ms", configured)
+		for i := range 10 {
+			if _, err := tx.Exec(ctx, `UPDATE conversations.memory SET version=version+1 WHERE owner_user_id=$1::uuid AND name=$2`, o, fmt.Sprint(i+1)); err != nil {
+				return err
+			}
+			attempted++
+			if _, err := tx.Exec(ctx, `SELECT pg_sleep(0.075)`); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	c.ErrorIs(err, recall.ErrMemoryWriteTimeout)
+	c.True(attempted >= 2 && attempted < 10, "test must time out across multiple successful statements, saw %d", attempted)
+	var altered int
+	c.NoError(p.QueryRow(human, `SELECT count(*) FROM conversations.memory WHERE owner_user_id=$1::uuid AND version<>4`, o).Scan(&altered))
+	c.Eq(0, altered)
+}
+
+func TestMemoryLifecycleEmbeddingLockOrder(t *testing.T) {
+	s, p := testStore(t)
+	c := assert.NewAborting(t)
+	o := insertUser(t, p, "owner")
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	human := humanMemoryContext(ctx, o)
+	const low = "00000000-0000-0000-0000-000000000001"
+	const high = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+	_, err := p.Exec(ctx, `INSERT INTO conversations.memory(id,owner_user_id,path,name,body) VALUES($2,$1,'projects.a.deep','low','body'),($3,$1,'projects.a.deep','high','body')`, o, low, high)
+	c.NoError(err)
+	holder, err := p.Begin(ctx)
+	c.NoError(err)
+	defer holder.Rollback(context.Background())
+	c.NoError(holdMemoryRow(low)(ctx, holder))
+	var pid int
+	c.NoError(holder.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
+	a, b := make(chan error, 1), make(chan error, 1)
+	go func() {
+		a <- s.SetEmbeddings(ctx, "test", []recall.EmbedItem{{ID: high, Source: recall.SourceMemory, Text: "projects.a.deep/high\n\nbody"}, {ID: low, Source: recall.SourceMemory, Text: "projects.a.deep/low\n\nbody"}}, [][]float32{{1, 2, 3}, {4, 5, 6}})
+	}()
+	wait := func(n int) {
+		t.Helper()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			var waiting int
+			c.NoError(p.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND position('conversations.memory' in query)>0`).Scan(&waiting))
+			if waiting >= n {
+				return
+			}
+			select {
+			case err := <-a:
+				t.Fatalf("embedding finished before lock barrier: %v (holder %d)", err, pid)
+			case err := <-b:
+				t.Fatalf("rename finished before lock barrier: %v", err)
+			case <-ticker.C:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+	}
+	wait(1)
+	// A reverse-order embedding writer would already hold high by now.
+	var held string
+	c.NoError(holder.QueryRow(ctx, `SELECT id::text FROM conversations.memory WHERE id=$1 FOR UPDATE NOWAIT`, high).Scan(&held))
+	go func() {
+		_, _, err := s.MoveMemoryTreeLifecycle(human, recall.MoveMemoryTreeSpec{Source: "projects.a.deep", Destination: "projects.b.deep"})
+		b <- err
+	}()
+	wait(2)
+	c.NoError(holder.Rollback(ctx))
+	c.NoError(<-a)
+	c.NoError(<-b)
+	var bad int
+	c.NoError(p.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE owner_user_id=$1::uuid AND (path<>'projects.b.deep' OR embedding IS NOT NULL)`, o).Scan(&bad))
+	c.Eq(0, bad)
+}

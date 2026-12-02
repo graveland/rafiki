@@ -22,6 +22,18 @@ type renameMember struct {
 	PriorMeta                              json.RawMessage
 }
 
+type renameAudit struct {
+	Kind     string          `json:"kind"`
+	ID       string          `json:"id"`
+	OldPath  string          `json:"oldpath"`
+	NewPath  string          `json:"newpath"`
+	OldName  *string         `json:"oldname"`
+	NewName  *string         `json:"newname"`
+	Revision int64           `json:"revision"`
+	Review   *int64          `json:"review"`
+	Meta     json.RawMessage `json:"meta"`
+}
+
 type renamedTask struct {
 	ID, OldScope, NewScope string
 	Revision               int64
@@ -55,7 +67,7 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 			return r, nil, recall.ErrNotFound
 		}
 	}
-	err = s.lifecycleTx(ctx, owner, func(tx pgx.Tx) error {
+	err = s.lifecycleTx(ctx, owner, func(ctx context.Context, tx pgx.Tx) error {
 		if spec.LiftCaps && !a.NamedHuman() {
 			return recall.ErrProtectedMemory
 		}
@@ -97,10 +109,10 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 			}
 
 		}
-		if err := treeEndpoint(a, source); err != nil {
+		if err := renameEndpoint(a, source); err != nil {
 			return err
 		}
-		if err := treeEndpoint(a, destination); err != nil {
+		if err := renameEndpoint(a, destination); err != nil {
 			return err
 		}
 		if pathWithin(source, destination) || pathWithin(destination, source) {
@@ -183,7 +195,9 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 				return nil
 			}
 		}
+		noteMembers := make(map[taskNoteKey]tasksdb.RenameMember, len(movedTasks))
 		for _, m := range movedTasks {
+			noteMembers[taskNoteKey{m.Scope, m.Handle}] = m
 			if inverse {
 				prev, ok := taskMembers[m.ID]
 				if !ok || prev.Revision != m.Revision || prev.NewScope != m.Scope || prev.OldScope != destination+strings.TrimPrefix(m.Scope, source) {
@@ -224,6 +238,9 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 					m.Meta = prev.PriorMeta
 				}
 			}
+			if err := validateMovedNote(m.Path, record.NewPath, source, destination, m.CreatedAt, noteMembers); err != nil {
+				return err
+			}
 			m.Path = record.NewPath
 			if err := validateLifecycleDestination(ctx, owner, m.lockedMemory); err != nil {
 				return err
@@ -245,35 +262,46 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 				return err
 			}
 		}
-		for i, m := range ms {
-			v := move[i]
-			tag, err := tx.Exec(ctx, `UPDATE conversations.memory SET path=$3::ltree,meta=$4::jsonb,version=version+1,updated_at=clock_timestamp(),embedding=NULL,embedding_model=NULL WHERE owner_user_id=$1::uuid AND id=$2::uuid AND pending_body IS NULL AND deleted_at IS NULL`, owner, m.ID, m.Path, m.Meta)
+		if len(ms) > 0 {
+			paths := make([]string, len(ms))
+			metas := make([]json.RawMessage, len(ms))
+			for i, m := range ms {
+				ids[i], paths[i], metas[i] = m.ID, m.Path, m.Meta
+				v := move[i]
+				changes = append(changes, lifecycleChange("delete", v.OldPath, v.OldName, ""), lifecycleChange("move", m.Path, m.Name, m.Body))
+			}
+			tag, err := tx.Exec(ctx, `UPDATE conversations.memory m SET path=v.path::ltree,meta=v.meta,version=version+1,updated_at=clock_timestamp(),embedding=NULL,embedding_model=NULL
+            FROM unnest($2::text[],$3::text[],$4::jsonb[]) v(id,path,meta) WHERE m.owner_user_id=$1::uuid AND m.id=v.id::uuid AND pending_body IS NULL AND deleted_at IS NULL`, owner, ids, paths, metas)
 			if err != nil {
 				return mapMemoryWriteError(err)
 			}
-			if tag.RowsAffected() != 1 {
+			if tag.RowsAffected() != int64(len(ms)) {
 				return recall.ErrLifecycleConflict
 			}
-			if !inverse {
-				if _, err := tx.Exec(ctx, `INSERT INTO conversations.memory_rename_member(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,old_name,new_name,post_move_generation,post_move_review_generation,prior_identity)
- VALUES ($1::uuid,$2,'memory',$3::uuid,$4::ltree,$5::ltree,$6,$7,$8,$9,$10::jsonb)`, owner, batch, v.ID, v.OldPath, v.NewPath, v.OldName, v.NewName, v.Version, v.ReviewGeneration, v.PriorMeta); err != nil {
-					return err
-				}
-			}
-			changes = append(changes, lifecycleChange("delete", v.OldPath, v.OldName, ""), lifecycleChange("move", m.Path, m.Name, m.Body))
 		}
-		for _, m := range movedTasks {
+		tIDs, tScopes, tRevisions := make([]string, len(movedTasks)), make([]string, len(movedTasks)), make([]int64, len(movedTasks))
+		for i, m := range movedTasks {
 			next := destination + strings.TrimPrefix(m.Scope, source)
-			revision, err := tasksdb.RenameScopeTx(ctx, tx, owner, m, next)
+			tIDs[i], tScopes[i], tRevisions[i] = m.ID, next, m.Revision
+			changes = append(changes, recall.Change{Kind: "task", Op: "delete", Path: m.Scope + ".tasks." + m.Handle, Name: m.Name}, recall.Change{Kind: "task", Op: tasks.NoticeUpdated, Path: next + ".tasks." + m.Handle, Name: m.Name, FirstLine: recall.ChangeFirstLine(m.Content)})
+		}
+		revisions, err := tasksdb.RenameScopesTx(ctx, tx, owner, tIDs, tScopes, tRevisions)
+		if err != nil {
+			return err
+		}
+		if !inverse {
+			audit := make([]renameAudit, len(ms)+len(movedTasks))
+			for i, m := range move {
+				audit[i] = renameAudit{"memory", m.ID, m.OldPath, m.NewPath, &m.OldName, &m.NewName, m.Version, &m.ReviewGeneration, m.PriorMeta}
+			}
+			for i, m := range movedTasks {
+				audit[len(ms)+i] = renameAudit{"task", m.ID, m.Scope, tScopes[i], nil, nil, revisions[m.ID], nil, nil}
+			}
+			_, err := tx.Exec(ctx, `INSERT INTO conversations.memory_rename_member(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,old_name,new_name,post_move_generation,post_move_review_generation,prior_identity)
+          SELECT $1::uuid,$2,v.kind,v.id::uuid,v.oldpath::ltree,v.newpath::ltree,v.oldname,v.newname,v.revision,coalesce(v.review,0),v.meta FROM jsonb_to_recordset($3::jsonb) v(kind text,id text,oldpath text,newpath text,oldname text,newname text,revision bigint,review bigint,meta jsonb)`, owner, batch, audit)
 			if err != nil {
 				return err
 			}
-			if !inverse {
-				if _, err := tx.Exec(ctx, `INSERT INTO conversations.memory_rename_member(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,post_move_generation) VALUES($1::uuid,$2,'task',$3::uuid,$4::ltree,$5::ltree,$6)`, owner, batch, m.ID, m.Scope, next, revision); err != nil {
-					return err
-				}
-			}
-			changes = append(changes, recall.Change{Kind: "task", Op: "delete", Path: m.Scope + ".tasks." + m.Handle, Name: m.Name}, recall.Change{Kind: "task", Op: tasks.NoticeUpdated, Path: next + ".tasks." + m.Handle, Name: m.Name, FirstLine: recall.ChangeFirstLine(m.Content)})
 		}
 
 		if inverse {
@@ -282,6 +310,7 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 			}
 		}
 		r.BatchID = batch.String()
+		r.EffectiveSource = source
 		r.Memories = int64(len(ms))
 		r.Tasks = int64(len(movedTasks))
 		if spec.LiftCaps {

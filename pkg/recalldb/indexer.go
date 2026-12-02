@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/recall"
@@ -360,7 +362,23 @@ func (s *Store) SetEmbeddings(ctx context.Context, model string, items []recall.
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	for i, it := range items {
+	order := make([]int, len(items))
+	for i := range items {
+		order[i] = i
+	}
+	// Retain the item/vector pairing while taking memory locks in the same
+	// UUID order as the lifecycle transaction. Non-memory locks are disjoint.
+	slices.SortStableFunc(order, func(i, j int) int {
+		if items[i].Source != items[j].Source {
+			return strings.Compare(string(items[i].Source), string(items[j].Source))
+		}
+		if items[i].Source == recall.SourceMemory {
+			return strings.Compare(strings.ToLower(items[i].ID), strings.ToLower(items[j].ID))
+		}
+		return 0
+	})
+	for _, i := range order {
+		it := items[i]
 		table := ""
 		switch it.Source {
 		case recall.SourceMemory:
