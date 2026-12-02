@@ -16,6 +16,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/mcpserver"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/quota"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/users"
 )
@@ -570,10 +571,11 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	// is not wired; the guard lives here because newRecallBinding's decline is a
 	// nil INTERFACE (a typed-nil assignment would defeat the blueprints'
 	// decline).
-	if rb := newRecallBinding(ctrl, recallOwner(id), recallWriterChildID(r.Context())); rb != nil {
+	actor := ctrl.memoryIngressActor(r.Context(), recall.ActorTopLevelAgent)
+	if rb := makeRecallBinding(ctrl, recallOwner(id), actor, false); rb != nil && actor.Kind != recall.ActorInvalid {
 		opts.Recall = rb
 	}
-	opts.Watches = ctrl.memoryWatchesFor(recallOwner(id).UserID, recallWriterChildID(r.Context()))
+	opts.Watches = ctrl.memoryWatchesFor(actor.OwnerUserID, actor.ChildID)
 	// The pymodule tools decline together, daemon-wide, when this daemon has
 	// no executor pool at all: no claude child can ever run one here, so
 	// put/get/delete/list would be a toolbox nobody can open. Unlike Quota

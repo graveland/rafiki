@@ -336,7 +336,8 @@ func TestRecallMemoryBindingOptions(t *testing.T) {
 	c := assert.NewAborting(t)
 	fs := &fakeRecallStore{}
 	b := bindingWith(fs, users.Identity{UserID: "u-bob"})
-	b.childID = "c_Writer"
+	b.actor.Kind = recall.ActorChildAgent
+	b.actor.ChildID = "c_Writer"
 	when := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	var createOnly int64
 	_, err := b.MemoryPutOpts(t.Context(), "proj", "note", "body", nil, &when, recall.PutOpts{ExpectVersion: &createOnly})

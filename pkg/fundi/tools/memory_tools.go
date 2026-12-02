@@ -170,9 +170,9 @@ func (t *memoryPutTool) Execute(ctx context.Context, input ToolInput) (ToolResul
 		if errors.Is(err, recall.ErrMemoryIDMismatch) {
 			return ToolResult{}, fmt.Errorf("memory_put: %w; re-read with memory_get", err)
 		}
-		return ToolResult{}, fmt.Errorf("memory_put: %w", err)
+		return memoryToolStoreError("memory_put", in.Path, in.Name, err)
 	}
-	return NewTextResult(fmt.Sprintf("saved memory %s/%s (version %d)", in.Path, in.Name, m.Version)), nil
+	return memoryChangeResult(ctx, t.recall, "memory_put", "saved", in.Path, in.Name, m, nil)
 }
 
 type MemoryGetBlueprint struct{}
@@ -339,7 +339,7 @@ func (t *memoryDeleteTool) Execute(ctx context.Context, input ToolInput) (ToolRe
 	if err := t.recall.MemoryDelete(ctx, in.Path, in.Name); err != nil {
 		return memoryToolStoreError("memory_delete", in.Path, in.Name, err)
 	}
-	return NewTextResult(fmt.Sprintf("deleted memory %s/%s", in.Path, in.Name)), nil
+	return memoryWriteResult(ctx, t.recall, in.Path, in.Name, fmt.Sprintf("deleted memory %s/%s", in.Path, in.Name)), nil
 }
 
 // memoryToolStoreError wraps a memory store error for the model: a missing
@@ -347,6 +347,9 @@ func (t *memoryDeleteTool) Execute(ctx context.Context, input ToolInput) (ToolRe
 // sentinel errors.Is-able; every other error, including recall.ErrInvalidPath, passes through under the
 // tool's prefix.
 func memoryToolStoreError(tool, path, name string, err error) (ToolResult, error) {
+	if errors.Is(err, recall.ErrPendingLocked) {
+		return ToolResult{}, recall.ErrPendingLocked
+	}
 	if errors.Is(err, recall.ErrEditEmptyMatch) {
 		return ToolResult{}, fmt.Errorf("%s: supply non-empty text to match: %w", tool, err)
 	}
@@ -457,7 +460,7 @@ func memoryEditBlueprint() Tool {
 				return ToolResult{}, errors.New("memory_edit: new_string is required (use an empty string to remove the match)")
 			}
 			m, err := b.MemoryEdit(ctx, in.Path, in.Name, in.OldString, *in.NewString)
-			return memoryChangeResult(name, "edited", in.Path, in.Name, m, err)
+			return memoryChangeResult(ctx, b, name, "edited", in.Path, in.Name, m, err)
 		},
 	}
 }
@@ -480,7 +483,7 @@ func memoryAppendBlueprint() Tool {
 				return ToolResult{}, errors.New("memory_append: text is required")
 			}
 			m, err := b.MemoryAppend(ctx, in.Path, in.Name, in.Text)
-			return memoryChangeResult(name, "appended to", in.Path, in.Name, m, err)
+			return memoryChangeResult(ctx, b, name, "appended to", in.Path, in.Name, m, err)
 		},
 	}
 }
@@ -495,7 +498,10 @@ func memoryVerifyBlueprint() Tool {
 				return ToolResult{}, err
 			}
 			m, err := b.MemoryVerify(ctx, in.Path, in.Name)
-			return memoryChangeResult(name, "verified", in.Path, in.Name, m, err)
+			if err != nil {
+				return memoryToolStoreError(name, in.Path, in.Name, err)
+			}
+			return NewTextResult(fmt.Sprintf("verified memory %s/%s (version %d)", in.Path, in.Name, m.Version)), nil
 		},
 	}
 }
@@ -557,7 +563,7 @@ func memoryTransferBlueprint(move bool) Tool {
 			if err != nil {
 				return memoryToolStoreError(name, in.FromPath, in.FromName, err)
 			}
-			return memoryChangeResult(name, action, in.ToPath, in.ToName, m, nil)
+			return memoryChangeResult(ctx, b, name, action, in.ToPath, in.ToName, m, nil)
 		},
 	}
 }
@@ -593,9 +599,18 @@ func memoryDeleteTreeBlueprint() Tool {
 	}
 }
 
-func memoryChangeResult(tool, action, path, name string, m recall.Memory, err error) (ToolResult, error) {
+func memoryChangeResult(ctx context.Context, b RecallBinding, tool, action, path, name string, m recall.Memory, err error) (ToolResult, error) {
 	if err != nil {
 		return memoryToolStoreError(tool, path, name, err)
 	}
-	return NewTextResult(fmt.Sprintf("%s memory %s/%s (version %d)", action, path, name, m.Version)), nil
+	return memoryWriteResult(ctx, b, path, name, fmt.Sprintf("%s memory %s/%s (version %d)", action, path, name, m.Version)), nil
+}
+
+func memoryWriteResult(ctx context.Context, b RecallBinding, path, name, ordinary string) ToolResult {
+	if reporter, ok := b.(interface {
+		MemoryWriteDisposition(context.Context, string, string) recall.ReviewDisposition
+	}); ok && reporter.MemoryWriteDisposition(ctx, path, name) == recall.ReviewPending {
+		return NewTextResult(recall.PendingReviewReminder)
+	}
+	return NewTextResult(ordinary)
 }

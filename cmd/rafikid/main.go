@@ -1118,10 +1118,7 @@ func runDaemon(opts runDaemonOpts) error {
 			if pool != nil {
 				wireTagManager(face.Control, ctrl, tagsdb.New(pool))
 			}
-			if ctrl.recall != nil {
-				face.Control.SetRecallManager(connectRecall{c: ctrl})
-				face.Control.SetTreeWatcher(connectTree{c: ctrl})
-			}
+			wireConnectMemory(face.Control, ctrl)
 			if ctrl.repoStore != nil {
 				face.Control.SetRepoManager(connectRepos{c: ctrl, sched: repoSched})
 			}

@@ -167,11 +167,12 @@ type recallCaps struct{ textsearch, vector bool }
 // the caller's conversation scope and own owner id are the constructor's
 // inputs, never method arguments, so a tool argument can never widen them.
 type recallBinding struct {
-	st      recall.Store
-	emb     recall.Embedder // nil = BM25-only search
-	scope   recall.Scope
-	owner   string
-	childID string
+	st        recall.Store
+	emb       recall.Embedder // nil = BM25-only search
+	scope     recall.Scope
+	owner     string
+	actor     recall.Actor
+	inProcess bool // only this binding can use the fundi engine turn context
 	// searchOff is the database's lack of pg_textsearch, copied from the
 	// runtime: search is refused before the store is touched.
 	searchOff bool
@@ -198,22 +199,29 @@ func recallOwner(id *server.Identity) users.Identity {
 // the result to the interface-typed option only when non-nil (a typed-nil in
 // the interface would defeat the blueprints' nil-decline).
 func newRecallBinding(c *Controller, owner users.Identity, writerChildID string) *recallBinding {
+	actor := recall.Actor{}
+	if owner.UserID != "" {
+		actor = recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner.UserID}
+		if writerChildID != "" {
+			actor.Kind = recall.ActorChildAgent
+			actor.ChildID = writerChildID
+		}
+	}
+	return makeRecallBinding(c, owner, actor, writerChildID != "")
+}
+
+func makeRecallBinding(c *Controller, owner users.Identity, actor recall.Actor, inProcess bool) *recallBinding {
 	if c.recall == nil {
 		return nil
 	}
-	var scope recall.Scope
-	switch {
-	case owner.IsAdmin:
-		scope = recall.Scope{All: true}
-	case owner.UserID != "":
-		scope = recall.Scope{OwnerUserID: owner.UserID}
-	default:
-		scope = recall.Scope{}
-	}
-	return &recallBinding{st: c.recall.st, emb: c.recall.emb, scope: scope, owner: owner.UserID, childID: writerChildID, searchOff: c.recall.searchOff}
+	owner.UserID = actor.OwnerUserID
+	owner.IsAdmin = owner.IsAdmin && actor.Kind != recall.ActorInvalid && actor.Kind != recall.ActorChildAgent
+	return &recallBinding{st: c.recall.st, emb: c.recall.emb, scope: recallScopeFor(owner), owner: actor.OwnerUserID,
+		actor: actor, inProcess: inProcess, searchOff: c.recall.searchOff}
 }
 
 func (b *recallBinding) Recall(ctx context.Context, q tools.RecallQuery) (string, error) {
+	ctx = b.bindActor(ctx)
 	// A database with no bm25 access method has nothing to search: refuse
 	// before the store is reached, so the caller reads the degradation
 	// instead of a missing-index SQL error.
@@ -268,6 +276,7 @@ func (b *recallBinding) Context(ctx context.Context, hitID string, before, after
 }
 
 func (b *recallBinding) expandContext(ctx context.Context, hitID string, before, after, maxChars int, inspect bool) (string, error) {
+	ctx = b.bindActor(ctx)
 	src, id, err := recall.ParseHitID(hitID)
 	if err != nil {
 		return "", err
@@ -318,21 +327,33 @@ func truncateContext(text string, maxChars int) string {
 	return string(runes[:maxChars]) + "\n… (truncated; narrow before/after or use conversation_export)"
 }
 
-func (b *recallBinding) memoryWriter(ctx context.Context) recall.Writer {
-	return recall.Writer{ChildID: b.childID, ConversationID: tools.ConversationIDFromContext(ctx)}
+func (b *recallBinding) bindActor(ctx context.Context) context.Context {
+	actor := b.actor
+	if b.inProcess && actor.Kind == recall.ActorChildAgent {
+		actor.ConversationID = tools.ConversationIDFromContext(ctx)
+	}
+	return recall.WithActor(ctx, actor)
 }
 
 func (b *recallBinding) MemoryPutOpts(ctx context.Context, path, name, body string, meta json.RawMessage, validUntil *time.Time, opts recall.PutOpts) (recall.Memory, error) {
-	if len(meta) == 0 {
+	ctx = b.bindActor(ctx)
+	if err := memoryKeyAccess(ctx, b.st, path, name); err != nil {
+		return recall.Memory{}, err
+	}
+	if len(meta) == 0 && recall.ClassifyKey(path, name) != recall.KeyInstruction {
 		meta = json.RawMessage("{}")
 	}
-	opts.Writer = b.memoryWriter(ctx)
+	opts.Writer = actorMemoryWriter(ctx)
 	return b.st.PutMemory(ctx, b.owner, recall.Memory{
 		Path: path, Name: name, Body: body, Meta: meta, ValidUntil: validUntil,
 	}, opts)
 }
 
 func (b *recallBinding) MemoryGet(ctx context.Context, path, name string) (recall.Memory, error) {
+	ctx = b.bindActor(ctx)
+	if err := memoryKeyAccess(ctx, b.st, path, name); err != nil {
+		return recall.Memory{}, err
+	}
 	return b.st.GetMemory(ctx, b.owner, path, name)
 }
 
@@ -373,18 +394,31 @@ func (b *recallBinding) MemoryRead(ctx context.Context, path, name string, offse
 }
 
 func (b *recallBinding) MemoryEdit(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error) {
-	return b.st.EditMemory(ctx, b.owner, path, name, oldString, newString, b.memoryWriter(ctx))
+	ctx = b.bindActor(ctx)
+	if err := memoryKeyAccess(ctx, b.st, path, name); err != nil {
+		return recall.Memory{}, err
+	}
+	return b.st.EditMemory(ctx, b.owner, path, name, oldString, newString, actorMemoryWriter(ctx))
 }
 
 func (b *recallBinding) MemoryAppend(ctx context.Context, path, name, text string) (recall.Memory, error) {
-	return b.st.AppendMemory(ctx, b.owner, path, name, text, b.memoryWriter(ctx))
+	ctx = b.bindActor(ctx)
+	if err := memoryKeyAccess(ctx, b.st, path, name); err != nil {
+		return recall.Memory{}, err
+	}
+	return b.st.AppendMemory(ctx, b.owner, path, name, text, actorMemoryWriter(ctx))
 }
 
 func (b *recallBinding) MemoryVerify(ctx context.Context, path, name string) (recall.Memory, error) {
+	ctx = b.bindActor(ctx)
+	if err := memoryKeyAccess(ctx, b.st, path, name); err != nil {
+		return recall.Memory{}, err
+	}
 	return b.st.VerifyMemory(ctx, b.owner, path, name)
 }
 
 func (b *recallBinding) MemoryPaths(ctx context.Context, prefix string, depth int) (string, error) {
+	ctx = b.bindActor(ctx)
 	paths, err := b.st.MemoryPaths(ctx, b.owner, prefix, depth)
 	if err != nil {
 		return "", err
@@ -403,6 +437,7 @@ func (b *recallBinding) MemoryPaths(ctx context.Context, prefix string, depth in
 }
 
 func (b *recallBinding) MemoryTree(ctx context.Context, path string, depth int) (string, error) {
+	ctx = b.bindActor(ctx)
 	ms, total, err := b.st.MemoryTreeOutline(ctx, b.owner, path, depth)
 	if err != nil {
 		return "", err
@@ -453,19 +488,44 @@ func memoryOutline(ms []recall.Memory, path string, total int) string {
 }
 
 func (b *recallBinding) MemoryMove(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
-	return b.st.MoveMemory(ctx, b.owner, fromPath, fromName, toPath, toName, b.memoryWriter(ctx), nil)
+	ctx = b.bindActor(ctx)
+	if err := memoryKeyAccess(ctx, b.st, fromPath, fromName); err != nil {
+		return recall.Memory{}, err
+	}
+	if err := memoryKeyAccess(ctx, b.st, toPath, toName); err != nil {
+		return recall.Memory{}, err
+	}
+	return b.st.MoveMemory(ctx, b.owner, fromPath, fromName, toPath, toName, actorMemoryWriter(ctx), nil)
 }
 
 func (b *recallBinding) MemoryCopy(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
-	return b.st.CopyMemory(ctx, b.owner, fromPath, fromName, toPath, toName, b.memoryWriter(ctx))
+	ctx = b.bindActor(ctx)
+	if err := memoryKeyAccess(ctx, b.st, fromPath, fromName); err != nil {
+		return recall.Memory{}, err
+	}
+	if err := memoryKeyAccess(ctx, b.st, toPath, toName); err != nil {
+		return recall.Memory{}, err
+	}
+	return b.st.CopyMemory(ctx, b.owner, fromPath, fromName, toPath, toName, actorMemoryWriter(ctx))
 }
 
 func (b *recallBinding) MemoryDelete(ctx context.Context, path, name string) error {
-	return b.st.DeleteMemory(recall.WithWriterChild(ctx, b.childID), b.owner, path, name)
+	ctx = b.bindActor(ctx)
+	if err := memoryKeyAccess(ctx, b.st, path, name); err != nil {
+		return err
+	}
+	return b.st.DeleteMemory(recall.WithWriterChild(ctx, b.actor.ChildID), b.owner, path, name)
 }
 
 func (b *recallBinding) MemoryDeleteTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error) {
-	return b.st.DeleteMemoryTree(recall.WithWriterChild(ctx, b.childID), b.owner, path, expectCount)
+	ctx = b.bindActor(ctx)
+	if b.actor.Kind == recall.ActorInvalid || b.actor.Kind == recall.ActorChildAgent {
+		return recall.DeleteTreeResult{}, recall.ErrInvalidScope
+	}
+	if err := requireGuardedMemory(b.st); err != nil {
+		return recall.DeleteTreeResult{}, err
+	}
+	return b.st.DeleteMemoryTree(recall.WithWriterChild(ctx, b.actor.ChildID), b.owner, path, expectCount)
 }
 
 // recallRuntime is the daemon's wired recall subsystem. Nil on a DB-less

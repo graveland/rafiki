@@ -225,7 +225,7 @@ func TestConnectPutMemoryRecordsWriter(t *testing.T) {
 	_, err := m.PutMemory(context.WithValue(childCtx, tools.ConversationIDKey{}, "conv-id"), mem, recall.PutOpts{})
 	c.NoError(err, "child put")
 	c.Eq("u-owner", fs.putOwner, "owner of child write")
-	c.Eq(recall.Writer{ChildID: "c_Writer", ConversationID: "conv-id"}, fs.putWriter, "child writer")
+	c.Eq(recall.Writer{ChildID: "c_Writer"}, fs.putWriter, "child writer ignores arbitrary context conversation")
 	userCtx := server.WithIdentity(t.Context(), &server.Identity{UserID: "u-owner", Via: server.ProvenanceUser})
 	_, err = m.PutMemory(userCtx, mem, recall.PutOpts{})
 	c.NoError(err, "user put")

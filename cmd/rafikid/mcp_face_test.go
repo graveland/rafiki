@@ -649,15 +649,16 @@ func TestMCPFaceRecallToolsFollowRecallRuntime(t *testing.T) {
 		c.Contains(names, name, "child request is missing")
 	}
 
-	// The EMPTY-ChildID child shape (provenance named, no child) resolves to
-	// its owner's binding too — there is no child-id dimension left to gate on.
+	// An empty child id cannot bind a verified child actor. Production token
+	// authentication never emits this identity; a direct face call still
+	// cannot turn it into an owner's memory binding.
 	anonymous := httptest.NewRequest(http.MethodPost, mcpFacePath, nil)
 	anonymous = anonymous.WithContext(server.WithIdentity(anonymous.Context(), &server.Identity{
 		UserID: "u-alice", Via: server.ProvenanceChildToken,
 	}))
 	names = mcpToolNames(t, mcpConnect(t, face.getServer(anonymous)))
 	for _, name := range recallTools {
-		c.Contains(names, name, "empty-ChildID child request is missing")
+		c.NotContains(names, name, "unbound child must not expose")
 	}
 }
 

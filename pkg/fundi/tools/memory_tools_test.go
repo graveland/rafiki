@@ -135,3 +135,34 @@ func TestMemoryToolDescriptions(t *testing.T) {
 	}
 	c.Len(want, 0)
 }
+
+type proposalRecallBinding struct {
+	*fakeRecallBinding
+	err error
+}
+
+func (b proposalRecallBinding) MemoryWriteDisposition(context.Context, string, string) recall.ReviewDisposition {
+	return recall.ReviewPending
+}
+
+func (b proposalRecallBinding) MemoryPutOpts(context.Context, string, string, string, json.RawMessage, *time.Time, recall.PutOpts) (recall.Memory, error) {
+	return recall.Memory{Body: "live", Version: 5}, b.err
+}
+
+func TestProtectedMemoryToolReceipt(t *testing.T) {
+	ck := assert.NewAborting(t)
+	input := ToolInput(`{"path":"user.auto-load","name":"fact","body":"sensitive proposal"}`)
+	for _, err := range []error{nil, recall.ErrPendingLocked} {
+		tool, buildErr := (MemoryPutBlueprint{}).Materialize(ToolOpts{Recall: proposalRecallBinding{err: err}})
+		ck.NoError(buildErr)
+		out, got := tool.Execute(t.Context(), input)
+		if err != nil {
+			ck.ErrorIs(got, err)
+			ck.Eq(err.Error(), got.Error())
+			ck.Eq("", out.Text)
+		} else {
+			ck.NoError(got)
+			ck.Eq(recall.PendingReviewReminder, out.Text)
+		}
+	}
+}

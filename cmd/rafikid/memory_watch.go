@@ -156,17 +156,21 @@ func (c *Controller) memoryWatchesFor(owner, childID string) tools.WatchBinding 
 	return memoryWatchBinding{st: c.watches, owner: owner, childID: childID}
 }
 
+func (b memoryWatchBinding) bindActor(ctx context.Context) context.Context {
+	return recall.WithActor(ctx, recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: b.owner, ChildID: b.childID})
+}
+
 func (b memoryWatchBinding) Add(ctx context.Context, prefix string) error {
-	_, err := b.st.Add(ctx, b.owner, b.childID, prefix)
+	_, err := b.st.Add(b.bindActor(ctx), b.owner, b.childID, prefix)
 	return err
 }
 
 func (b memoryWatchBinding) Remove(ctx context.Context, prefix string) error {
-	return b.st.Remove(ctx, b.childID, prefix)
+	return b.st.Remove(b.bindActor(ctx), b.childID, prefix)
 }
 
 func (b memoryWatchBinding) List(ctx context.Context) ([]string, error) {
-	watches, err := b.st.List(ctx, b.childID)
+	watches, err := b.st.List(b.bindActor(ctx), b.childID)
 	if err != nil {
 		return nil, err
 	}

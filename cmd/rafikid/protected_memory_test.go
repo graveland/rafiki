@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/multigres/testkit/assert"
+
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/server"
+	"go.graveland.dev/rafiki/pkg/users"
+)
+
+// Only the store is substituted. All callers run their real adapters and
+// mounted handlers. The SQL integration test below uses no such substitution.
+type ingressMemoryStore struct {
+	recall.Store
+	connectapi.MemoryReviewHandler
+	mu            sync.Mutex
+	seen          []recall.Actor
+	live, pending string
+	version       int64
+}
+
+func (s *ingressMemoryStore) PutMemory(ctx context.Context, owner string, m recall.Memory, opts recall.PutOpts) (recall.Memory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := recall.ActorFromContext(ctx)
+	s.seen = append(s.seen, a)
+	if owner != a.OwnerUserID || opts.Writer != (recall.Writer{ChildID: a.ChildID, ConversationID: a.ConversationID}) || owner == "" {
+		return recall.Memory{}, recall.ErrInvalidScope
+	}
+	if opts.ExpectVersion != nil && *opts.ExpectVersion != s.version {
+		return recall.Memory{}, recall.ErrVersionMismatch
+	}
+	if s.pending != "" {
+		return recall.Memory{}, recall.ErrPendingLocked
+	}
+	if agentWriteDisposition(a, m.Path, m.Name) == recall.ReviewPending {
+		s.pending = m.Body
+		m.Unchanged = true
+	} else {
+		s.live = m.Body
+		s.version++
+	}
+	m.Body = s.live
+	m.ID = "memory"
+	m.Version = s.version
+	return m, nil
+}
+
+func (s *ingressMemoryStore) GetMemory(ctx context.Context, owner, path, name string) (recall.Memory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := recall.ActorFromContext(ctx)
+	s.seen = append(s.seen, a)
+	if owner != a.OwnerUserID || owner == "" {
+		return recall.Memory{}, recall.ErrInvalidScope
+	}
+	body := s.live
+	if s.pending != "" && agentWriteDisposition(a, path, name) == recall.ReviewPending {
+		body = s.pending
+	}
+	return recall.Memory{ID: "memory", Path: path, Name: name, Body: body, Version: s.version}, nil
+}
+func (s *ingressMemoryStore) InspectMemory(ctx context.Context, owner, path, name string) (recall.Memory, error) {
+	return s.GetMemory(ctx, owner, path, name)
+}
+
+func (s *ingressMemoryStore) ListPendingMemories(ctx context.Context, _ recall.LifecyclePage) (recall.PendingMemoryPage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := recall.ActorFromContext(ctx)
+	s.seen = append(s.seen, a)
+	if !a.NamedHuman() {
+		return recall.PendingMemoryPage{}, recall.ErrInvalidScope
+	}
+	return recall.PendingMemoryPage{Pending: []recall.PendingMemory{{LiveBody: s.live, PendingBody: s.pending}}}, nil
+}
+func (s *ingressMemoryStore) lastActor() recall.Actor {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seen[len(s.seen)-1]
+}
+
+const protectedIngressPath = "user.auto-load"
+
+func ingressMemoryAuth(c *Controller, owner string) *server.UserTokenAuth {
+	auth := server.NewUserTokenAuth(&mcpStubUsers{tokens: map[string]users.Identity{
+		proxyUserToken: {UserID: owner, IsAdmin: true}, "notify": {UserID: owner, Capabilities: []string{"notify"}},
+	}}, proxyBootToken, time.Second)
+	auth.SetChildTokenLookup(func(token string) (string, string, bool) {
+		if token != proxyChildToken {
+			return "", "", false
+		}
+		owner, ok := c.OwnerUserIDForChild("c_child")
+		return "c_child", owner, ok
+	})
+	auth.SetChildOwnerLookup(c.OwnerUserIDForChild)
+	return auth
+}
+
+func ingressMemoryMount(t *testing.T, c *Controller, auth *server.UserTokenAuth, face *mcpFace) (rafikiv1connect.ControlClient, *http.ServeMux) {
+	t.Helper()
+	s := connectapi.NewServer(nil)
+	wireConnectMemory(s, c)
+	h := &server.Handler{}
+	h.ControlPath, h.Control = connectControlRoute(s, newStreamRegistry(), nil)
+	if face != nil {
+		h.MCPPath, h.MCP = face.Routes()
+	}
+	mux := http.NewServeMux()
+	h.Mount(mux, auth.Middleware)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return rafikiv1connect.NewControlClient(epochClient(ts.Client()), ts.URL), mux
+}
+
+func memoryBearer[T any](token string, msg *T) *connect.Request[T] {
+	r := connect.NewRequest(msg)
+	if token != "" {
+		r.Header().Set("Authorization", "Bearer "+token)
+	}
+	return r
+}
+
+func TestProtectedMemoryMountedIngress(t *testing.T) {
+	ck := assert.NewAborting(t)
+	face, _ := mcpFaceFixture(t)
+	c := face.controller()
+	c.st.Insert(&childstore.Session{ChildID: "c_child", OwnerUserID: "owner", Kind: protocol.KindFundi, SessionID: "verified-conversation"})
+	st := &ingressMemoryStore{live: "before", version: 4}
+	c.recall = &recallRuntime{st: st}
+	auth := ingressMemoryAuth(c, "owner")
+	client, mux := ingressMemoryMount(t, c, auth, face)
+	put := func(token, body string) *connect.Request[pb.PutMemoryRequest] {
+		return memoryBearer(token, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "rule", Body: body})
+	}
+	cas := put(proxyChildToken, "proposal")
+	wrong := int64(3)
+	cas.Msg.ExpectVersion = &wrong
+	_, err := client.PutMemoryGuarded(t.Context(), cas)
+	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
+	cas = put(proxyChildToken, "proposal")
+	right := int64(4)
+	cas.Msg.ExpectVersion = &right
+	res, err := client.PutMemoryGuarded(t.Context(), cas)
+	ck.NoError(err)
+	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, res.Msg.GetReviewDisposition())
+	ck.Eq("before", res.Msg.GetMemory().GetBody())
+	ck.Eq(int64(4), res.Msg.GetMemory().GetVersion())
+	ck.Eq(recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: "owner", ChildID: "c_child", ConversationID: "verified-conversation"}, st.lastActor())
+	for _, token := range []string{proxyChildToken, proxyUserToken} {
+		got, err := client.GetMemory(t.Context(), memoryBearer(token, &pb.GetMemoryRequest{Path: protectedIngressPath, Name: "rule"}))
+		ck.NoError(err)
+		want := "before"
+		if token == proxyChildToken {
+			want = "proposal"
+		}
+		ck.Eq(want, got.Msg.GetMemory().GetBody())
+	}
+	_, err = client.PutMemory(t.Context(), put(proxyUserToken, "before"))
+	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
+	ck.StrContains(err.Error(), recall.ErrPendingLocked.Error())
+	for _, token := range []string{proxyChildToken, proxyBootToken, "notify", ""} {
+		_, err := client.ListPendingMemories(t.Context(), memoryBearer(token, &pb.ListPendingMemoriesRequest{}))
+		ck.True(err != nil, "unnamed review: %s", token)
+	}
+	pending, err := client.ListPendingMemories(t.Context(), memoryBearer(proxyUserToken, &pb.ListPendingMemoriesRequest{}))
+	ck.NoError(err)
+	ck.Eq("proposal", pending.Msg.GetPending()[0].GetPendingBody())
+	ck.Eq(recall.Actor{Kind: recall.ActorHuman, OwnerUserID: "owner"}, st.lastActor())
+	for _, test := range []struct {
+		token string
+		kind  recall.ActorKind
+	}{{proxyUserToken, recall.ActorTopLevelAgent}, {proxyChildToken, recall.ActorChildAgent}} {
+		sid := mcpHandshake(t, mux, test.token)
+		code, _, msgs := mcpPost(t, mux, sid, test.token, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_get","arguments":{"path":"user.auto-load","name":"rule","actor":"human"}}}`)
+		ck.Eq(http.StatusOK, code)
+		text, isErr := mcpResultText(t, msgs, 3)
+		ck.False(isErr)
+		ck.StrContains(text, "proposal")
+		ck.Eq(test.kind, st.lastActor().Kind)
+		code, _, msgs = mcpPost(t, mux, sid, test.token, mcpListToolsBody)
+		ck.Eq(http.StatusOK, code)
+		raw, err := json.Marshal(msgs)
+		ck.NoError(err)
+		for _, name := range []string{"approve_memory", "reject_memory", "list_pending_memories", "put_project_identity"} {
+			ck.False(strings.Contains(string(raw), name), "catalog contains %s", name)
+		}
+	}
+	// A credential-free UDS can reach the handler but cannot bind a human.
+	uds := connectapi.NewServer(nil)
+	wireConnectMemory(uds, c)
+	sock := filepath.Join(shortTempDir(t), "s")
+	ln, err := serveConnectUDS(t.Context(), uds, auth, newStreamRegistry(), nil, sock)
+	ck.NoError(err)
+	t.Cleanup(func() { _ = ln.Close() })
+	local := rafikiv1connect.NewControlClient(udsHTTPClient(sock), "http://connect.rafiki.invalid")
+	_, err = local.PutMemory(t.Context(), put("", "tamper"))
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+	_, err = local.ListPendingMemories(t.Context(), connect.NewRequest(&pb.ListPendingMemoriesRequest{}))
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+}
+
+func TestProtectedMemoryUnwiredStoreFailsClosed(t *testing.T) {
+	ck := assert.NewAborting(t)
+	st := &fakeConnectRecallStore{}
+	m := connectRecallWith(st)
+	ctx := server.WithIdentity(t.Context(), &server.Identity{UserID: "owner", Via: server.ProvenanceUser})
+	_, err := m.PutMemory(ctx, recall.Memory{Path: protectedIngressPath, Name: "rule", Body: "unsafe"}, recall.PutOpts{})
+	ck.ErrorIs(err, connectapi.ErrMemoryGuardUnavailable)
+	ck.Eq("", st.putOwner, "no protected write reached the unguarded store")
+	_, err = m.PutMemory(ctx, recall.Memory{Path: "projects.demo", Name: "note", Body: "ordinary"}, recall.PutOpts{})
+	ck.NoError(err, "preserve ordinary writes")
+	poison := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorHuman, OwnerUserID: "owner"})
+	_, err = m.PutMemory(poison, recall.Memory{Path: protectedIngressPath, Name: "rule"}, recall.PutOpts{})
+	ck.ErrorIs(err, recall.ErrInvalidScope)
+}
+
+func TestProtectedMemoryInProcessBinding(t *testing.T) {
+	ck := assert.NewAborting(t)
+	st := &ingressMemoryStore{live: "old", version: 9}
+	c := &Controller{recall: &recallRuntime{st: st}}
+	b := newRecallBinding(c, users.Identity{UserID: "owner"}, "c_parentless")
+	ctx := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorHuman, OwnerUserID: "foreign"})
+	ctx = context.WithValue(ctx, tools.ConversationIDKey{}, "fundi-conversation")
+	put, err := (tools.MemoryPutBlueprint{}).Materialize(tools.ToolOpts{Recall: b})
+	ck.NoError(err)
+	out, err := put.Execute(ctx, tools.ToolInput(`{"path":"user.auto-load","name":"rule","body":"in-process","expect_version":9}`))
+	ck.NoError(err)
+	ck.EqDeep(tools.NewTextResult(recall.PendingReviewReminder), out)
+	ck.Eq(recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: "owner", ChildID: "c_parentless", ConversationID: "fundi-conversation"}, st.lastActor())
+	body, err := b.MemoryRead(ctx, protectedIngressPath, "rule", 0, 0)
+	ck.NoError(err)
+	ck.StrContains(body, "in-process")
+	_, err = b.MemoryDeleteTree(ctx, "ordinary", nil)
+	ck.ErrorIs(err, recall.ErrInvalidScope)
+	bad := newRecallBinding(c, users.Identity{}, "c_ownerless")
+	_, err = bad.MemoryGet(ctx, protectedIngressPath, "rule")
+	ck.ErrorIs(err, recall.ErrInvalidScope)
+}
+
+func TestProtectedMemoryRealReviewMount(t *testing.T) {
+	f := newForkFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	startRecall(ctx, f.ctrl, f.pool, nil, nil, slog.Default())
+	if _, ok := f.ctrl.recall.st.(connectapi.MemoryReviewHandler); !ok {
+		if os.Getenv("RAFIKI_REQUIRE_PROTECTED_MEMORY") != "1" && !rawMemoryReviewAvailable(f.ctrl.recall.render) {
+			t.Skip("lane 1.1 guarded SQL and observer are not in this checkout; require on integration")
+		}
+		t.Fatal("production observer does not expose the review handler")
+	}
+	ck := assert.NewAborting(t)
+	f.ctrl.st.Insert(&childstore.Session{ChildID: "c_child", OwnerUserID: f.owner, Kind: protocol.KindFundi})
+	client, _ := ingressMemoryMount(t, f.ctrl, ingressMemoryAuth(f.ctrl, f.owner), nil)
+	sub, stop := f.ctrl.treeSubscriptions.subscribe(f.owner, protectedIngressPath)
+	defer stop()
+	put := func(token, body string) (*connect.Response[pb.PutMemoryResponse], error) {
+		return client.PutMemory(ctx, memoryBearer(token, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "rule", Body: body}))
+	}
+	_, err := put(proxyUserToken, "before")
+	ck.NoError(err)
+	checkEvent := func(line string) {
+		t.Helper()
+		select {
+		case ch := <-sub.changes:
+			ck.Eq(line, ch.FirstLine)
+		case <-time.After(time.Second):
+			t.Fatal("missing live tree event")
+		}
+	}
+	checkEvent("before")
+	proposed, err := put(proxyChildToken, "after")
+	ck.NoError(err)
+	ck.Eq("before", proposed.Msg.GetMemory().GetBody())
+	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, proposed.Msg.GetReviewDisposition())
+	select {
+	case ch := <-sub.changes:
+		t.Fatalf("proposal announced: %+v", ch)
+	default:
+	}
+	list, err := client.ListPendingMemories(ctx, memoryBearer(proxyUserToken, &pb.ListPendingMemoriesRequest{}))
+	ck.NoError(err)
+	ck.Eq(1, len(list.Msg.GetPending()))
+	p := list.Msg.GetPending()[0]
+	ck.Eq("after", p.GetPendingBody())
+	ck.Eq("c_child", p.GetPendingByChild())
+	done, err := client.ApproveMemory(ctx, memoryBearer(proxyUserToken, &pb.ApproveMemoryRequest{Id: p.GetId(), ExpectReviewGeneration: p.GetReviewGeneration(), ExpectLiveSha256: p.GetLiveSha256(), ExpectPendingSha256: p.GetPendingSha256()}))
+	ck.NoError(err)
+	ck.Eq("after", done.Msg.GetMemory().GetBody())
+	checkEvent("after")
+	_, err = put(proxyChildToken, "reject this")
+	ck.NoError(err)
+	list, err = client.ListPendingMemories(ctx, memoryBearer(proxyUserToken, &pb.ListPendingMemoriesRequest{}))
+	ck.NoError(err)
+	ck.Eq(1, len(list.Msg.GetPending()))
+	p = list.Msg.GetPending()[0]
+	rejected, err := client.RejectMemory(ctx, memoryBearer(proxyUserToken, &pb.RejectMemoryRequest{
+		Id: p.GetId(), ExpectReviewGeneration: p.GetReviewGeneration(), ExpectLiveSha256: p.GetLiveSha256(), ExpectPendingSha256: p.GetPendingSha256(),
+	}))
+	ck.NoError(err)
+	ck.Eq("after", rejected.Msg.GetMemory().GetBody())
+	select {
+	case ch := <-sub.changes:
+		t.Fatalf("rejection of unchanged live row announced content: %+v", ch)
+	default:
+	}
+	identity, err := client.PutProjectIdentity(ctx, memoryBearer(proxyUserToken, &pb.PutProjectIdentityRequest{Slug: "demo", Remotes: []string{"org/demo"}}))
+	ck.NoError(err)
+	ck.Eq("projects.demo", identity.Msg.GetMemory().GetPath())
+	ck.Eq("identity", identity.Msg.GetMemory().GetName())
+
+}
+
+func rawMemoryReviewAvailable(st any) bool { _, ok := st.(connectapi.MemoryReviewHandler); return ok }
