@@ -159,3 +159,17 @@ func TestObservingDeleteUsesCommittedReceipt(t *testing.T) {
 	c.Eq(ReviewNone, outcome)
 	c.Len(events, 2)
 }
+
+func TestObserveMemoryTreeDeletionUnverifiableReceiptIsHumanOnly(t *testing.T) {
+	ck := assert.NewAborting(t)
+	var changes []Change
+	f := &observingFixture{tree: DeleteTreeResult{Deleted: 1}}
+	st := Observing(f, func(ch Change) { changes = append(changes, ch) })
+	_, err := st.DeleteMemoryTree(t.Context(), "owner", "projects.demo", new(int32(1)))
+	ck.NoError(err)
+	ck.Len(changes, 1)
+	ck.Eq(OpDeleteTree, changes[0].Op)
+	ck.Eq("", changes[0].Name)
+	ck.Eq("", changes[0].FirstLine)
+	ck.True(changes[0].HumanOnly())
+}

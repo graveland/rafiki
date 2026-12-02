@@ -13,6 +13,13 @@ type DeleteTreeResult struct {
 	ActualCount *int64 // Non-nil on mismatch, including zero.
 }
 
+// MemoryTreeDeleteObserver is the optional internal capability for observing
+// actual deleted members. Keys describe only committed tombstones; they are not
+// part of the public mutation receipt.
+type MemoryTreeDeleteObserver interface {
+	DeleteMemoryTreeWithKeys(ctx context.Context, owner, path string, expectCount *int32) (DeleteTreeResult, []MemoryKey, error)
+}
+
 var ErrExpectedCount = errors.New("expect_count is required and must be nonnegative")
 
 // Message is one captured conversation message, as stored for recall.

@@ -761,3 +761,103 @@ func TestProtectedMemoryAnchorMountedVisibility(t *testing.T) {
 		}
 	}
 }
+
+func TestProtectedMemoryProjectTreeDeletePartitionsCommittedNotices(t *testing.T) {
+	const root = "projects.demo"
+	const near = root + ".notes"
+	const far = root + ".untouched"
+	for _, tc := range []struct {
+		name                       string
+		anchor, ordinary, rollback bool
+	}{
+		{"anchor-only", true, false, false}, {"ordinary-only", false, true, false}, {"mixed", true, true, false}, {"rollback", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newForkFixture(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			startRecall(ctx, f.ctrl, f.pool, nil, nil, discardLogger())
+			ck := assert.NewAborting(t)
+			f.ctrl.st.Insert(&childstore.Session{ChildID: "c_child", OwnerUserID: f.owner, Kind: protocol.KindFundi})
+			client, _ := ingressMemoryMount(t, f.ctrl, ingressMemoryAuth(f.ctrl, f.owner), nil)
+			put := func(path, name string) {
+				t.Helper()
+				_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: path, Name: name, Body: "must not be in delete notice"}))
+				ck.NoError(err)
+			}
+			var count int32
+			if tc.anchor {
+				put(root, "identity")
+				count++
+			}
+			if tc.ordinary {
+				put(near, "ordinary")
+				count++
+			}
+			if tc.rollback {
+				// A deferred constraint trigger aborts COMMIT after both tombstones
+				// were stamped and the candidate observation keys assembled.
+				_, err := f.pool.Exec(ctx, `CREATE FUNCTION conversations.fail_fixture_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture fails at commit'; END $$;
+    CREATE CONSTRAINT TRIGGER fail_fixture_delete AFTER UPDATE ON conversations.memory DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN (OLD.deleted_at IS NULL AND NEW.deleted_at IS NOT NULL) EXECUTE FUNCTION conversations.fail_fixture_delete()`)
+				ck.NoError(err)
+			}
+			open := func(token, prefix string) *connect.ServerStreamForClient[pb.TreeChange] {
+				t.Helper()
+				stream, err := client.WatchTree(ctx, memoryBearer(token, &pb.WatchTreeRequest{Prefix: prefix}))
+				ck.NoError(err)
+				t.Cleanup(func() { _ = stream.Close() })
+				_ = stream.ResponseHeader()
+				return stream
+			}
+			human, child, childNarrow, childUnrelated := open(proxyUserToken, root), open(proxyChildToken, root), open(proxyChildToken, near), open(proxyChildToken, far)
+			_, err := client.DeleteMemoryTree(ctx, memoryBearer(proxyUserToken, &pb.DeleteMemoryTreeRequest{Path: root, ExpectCount: &count}))
+			if tc.rollback {
+				ck.Eq(connect.CodeInternal, connect.CodeOf(err))
+				for _, key := range []recall.MemoryKey{{Path: root, Name: "identity"}, {Path: near, Name: "ordinary"}} {
+					_, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: key.Path, Name: key.Name}))
+					ck.NoError(err, "commit failure left the row live")
+				}
+			} else {
+				ck.NoError(err)
+			}
+			// Ordered ordinary puts are barriers: a wrongly queued delete must appear
+			// before them. No sleeps or Receive-with-timeout for negative assertions.
+			put(near, "barrier-"+tc.name)
+			put(far, "barrier-"+tc.name)
+			next := func(stream *connect.ServerStreamForClient[pb.TreeChange]) *pb.TreeChange {
+				t.Helper()
+				ck.True(stream.Receive(), "stream ended: %v", stream.Err())
+				return stream.Msg()
+			}
+			wantHuman := map[string]string{}
+			if tc.anchor && !tc.rollback {
+				wantHuman["identity"] = root
+			}
+			if tc.ordinary && !tc.rollback {
+				wantHuman["ordinary"] = near
+			}
+			for range len(wantHuman) {
+				ch := next(human)
+				ck.Eq("delete", ch.GetOp())
+				ck.Eq("", ch.GetFirstLine())
+				ck.Eq(wantHuman[ch.GetName()], ch.GetPath())
+				delete(wantHuman, ch.GetName())
+			}
+			if tc.ordinary && !tc.rollback {
+				for _, stream := range []*connect.ServerStreamForClient[pb.TreeChange]{child, childNarrow} {
+					ch := next(stream)
+					ck.Eq("delete", ch.GetOp())
+					ck.Eq(near, ch.GetPath())
+					ck.Eq("ordinary", ch.GetName())
+					ck.Eq("", ch.GetFirstLine())
+				}
+			}
+			for _, stream := range []*connect.ServerStreamForClient[pb.TreeChange]{human, child, childNarrow, childUnrelated} {
+				ch := next(stream)
+				ck.Eq("put", ch.GetOp())
+				ck.Eq("barrier-"+tc.name, ch.GetName())
+			}
+		})
+	}
+}

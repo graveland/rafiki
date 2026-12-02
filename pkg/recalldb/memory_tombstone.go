@@ -144,22 +144,32 @@ func (s *Store) DeleteMemoryWithReview(ctx context.Context, owner, path, name st
 // DeleteMemoryTree is the guarded legacy tree-delete entrypoint. The Control
 // lifecycle adapter owns cap lifting and rich conflicts; this path cannot lift.
 func (s *Store) DeleteMemoryTree(ctx context.Context, owner, path string, expected *int32) (recall.DeleteTreeResult, error) {
+	result, _, err := s.DeleteMemoryTreeWithKeys(ctx, owner, path, expected)
+	return result, err
+}
+
+var _ recall.MemoryTreeDeleteObserver = (*Store)(nil)
+
+// DeleteMemoryTreeWithKeys returns the exact transaction-derived member keys
+// after commit so the observer does not have to infer them from current rows.
+func (s *Store) DeleteMemoryTreeWithKeys(ctx context.Context, owner, path string, expected *int32) (recall.DeleteTreeResult, []recall.MemoryKey, error) {
 	if expected == nil || *expected < 0 {
-		return recall.DeleteTreeResult{}, recall.ErrExpectedCount
+		return recall.DeleteTreeResult{}, nil, recall.ErrExpectedCount
 	}
 	if err := recall.ValidPath(path); err != nil {
-		return recall.DeleteTreeResult{}, err
+		return recall.DeleteTreeResult{}, nil, err
 	}
 	a, err := memoryMutationActor(ctx, owner)
 	if err != nil {
-		return recall.DeleteTreeResult{}, err
+		return recall.DeleteTreeResult{}, nil, err
 	}
 	labels := strings.Split(path, ".")
 	if a.Kind != recall.ActorHuman && (a.Kind != recall.ActorTopLevelAgent || len(labels) < 3 || recall.ClassifyKey(path, "") != recall.KeyOrdinary) {
-		return recall.DeleteTreeResult{}, recall.ErrProtectedMemory
+		return recall.DeleteTreeResult{}, nil, recall.ErrProtectedMemory
 	}
 	b := memorySubtree(owner, path, 0)
 	var result recall.DeleteTreeResult
+	var keys []recall.MemoryKey
 	_, err = s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
 		rows, err := lockDeleteRows(ctx, tx, b.String(), b.args...)
 		if err != nil {
@@ -173,16 +183,16 @@ func (s *Store) DeleteMemoryTree(ctx context.Context, owner, path string, expect
 		if count > 25 {
 			return recall.Memory{}, recall.ErrLifecycleConflict
 		}
-		_, err = deleteGuardedRows(ctx, tx, owner, a, rows)
+		keys, err = deleteGuardedRows(ctx, tx, owner, a, rows)
 		if err == nil {
 			result.Deleted = int32(count)
 		}
 		return recall.Memory{}, err
 	})
 	if err != nil {
-		return recall.DeleteTreeResult{}, err
+		return recall.DeleteTreeResult{}, nil, err
 	}
-	return result, nil
+	return result, keys, nil
 }
 
 // DeleteMemoriesByID is the guarded legacy bulk delete. Malformed and unknown

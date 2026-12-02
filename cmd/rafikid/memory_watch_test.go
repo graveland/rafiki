@@ -369,14 +369,14 @@ func TestWatchAnchorNeverReachesChildQueueOrInbox(t *testing.T) {
 	ck.Len(capture.batches(), 0, "worker must refuse direct anchor delivery too")
 	// The matching child still receives ordinary events below the same project;
 	// never use a broad projects.* filter for individual rows.
-	ordinary := anchor
-	ordinary.Name, ordinary.FirstLine = "note", "ordinary note"
-	c.publishTreeChange(ordinary)
-	ck.Len(c.watchQueue, 1)
+	recall.ObserveMemoryTreeDeletion(c.publishTreeChange, anchor.OwnerUserID, anchor.Path, anchor.WriterChildID, 2, []recall.MemoryKey{
+		{Path: anchor.Path, Name: anchor.Name}, {Path: anchor.Path, Name: "note"},
+	})
+	ck.Len(c.watchQueue, 1, "only the ordinary member reaches the worker")
 	c.deliverMemoryWatch(t.Context(), <-c.watchQueue)
 	clk.Advance(6 * time.Second)
 	ck.Len(capture.batches(), 1)
-	ck.EqDiff([]string{"memory put projects.demo/note by c_w1: ordinary note"}, capture.batches()[0].fragments)
+	ck.EqDiff([]string{"memory delete projects.demo/note by c_w1: "}, capture.batches()[0].fragments)
 	aggregate := anchor
 	aggregate.Name, aggregate.FirstLine, aggregate.Op = "", "", recall.OpDeleteTree
 	c.publishTreeChange(aggregate)

@@ -29,9 +29,33 @@ func (ch Change) HumanOnly() bool {
 		return false
 	}
 	if ch.Op == OpDeleteTree {
-		return ch.Path == "projects" || (strings.HasPrefix(ch.Path, "projects.") && strings.Count(ch.Path, ".") == 1)
+		return treeMayContainAnchor(ch.Path)
 	}
 	return ClassifyKey(ch.Path, ch.Name) == KeyAnchor
+}
+
+func treeMayContainAnchor(path string) bool {
+	return path == "projects" || (strings.HasPrefix(path, "projects.") && strings.Count(path, ".") == 1)
+}
+
+// ObserveMemoryTreeDeletion publishes only after a successful commit. For an
+// anchor-capable root, send exact deletes so a subscriber receives only events
+// for members visible to it and within its own prefix. A legacy/incomplete
+// receipt can only yield a human-only aggregate at those roots (see HumanOnly).
+func ObserveMemoryTreeDeletion(publish func(Change), owner, path, writerChild string, deletedCount int64, committedKeys []MemoryKey) {
+	if deletedCount <= 0 {
+		return
+	}
+	ch := Change{Kind: "memory", OwnerUserID: owner, Path: path, Op: OpDeleteTree, WriterChildID: writerChild, At: time.Now()}
+	if treeMayContainAnchor(path) && int64(len(committedKeys)) == deletedCount {
+		ch.Op = "delete"
+		for _, key := range committedKeys {
+			ch.Path, ch.Name = key.Path, key.Name
+			publish(ch)
+		}
+		return
+	}
+	publish(ch)
 }
 
 type writerChildKey struct{}
@@ -144,9 +168,16 @@ func (s *observingStore) DeleteMemoryWithReview(ctx context.Context, owner, path
 }
 
 func (s *observingStore) DeleteMemoryTree(ctx context.Context, owner, path string, expectCount *int32) (DeleteTreeResult, error) {
-	result, err := s.Store.DeleteMemoryTree(ctx, owner, path, expectCount)
-	if err == nil && result.Deleted > 0 {
-		s.report(owner, path, "", OpDeleteTree, writerChildFrom(ctx), "", time.Now())
+	var result DeleteTreeResult
+	var keys []MemoryKey
+	var err error
+	if backend, ok := s.Store.(MemoryTreeDeleteObserver); ok && treeMayContainAnchor(path) {
+		result, keys, err = backend.DeleteMemoryTreeWithKeys(ctx, owner, path, expectCount)
+	} else {
+		result, err = s.Store.DeleteMemoryTree(ctx, owner, path, expectCount)
+	}
+	if err == nil {
+		ObserveMemoryTreeDeletion(s.fn, owner, path, writerChildFrom(ctx), int64(result.Deleted), keys)
 	}
 	return result, err
 }
