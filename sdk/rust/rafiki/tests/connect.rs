@@ -893,6 +893,7 @@ async fn render_memory_round_trips_the_wire() {
             estimated_tokens: 238,
             ..Default::default()
         }),
+        ..Default::default()
     };
     let reply_bytes = Bytes::from(reply.encode_to_vec());
     let stub: Stub = Arc::new(move |req: Request<Incoming>| {
@@ -925,6 +926,7 @@ async fn render_memory_round_trips_the_wire() {
         }),
         facts_error: "git timed out".into(),
         section: "index".into(),
+        ..Default::default()
     };
     assert_eq!(
         client.render_memory(&request).await.expect("render_memory"),
