@@ -690,9 +690,11 @@ no protection because the same caller can provision any such directory.
 
 The lookup has a five-second handler deadline and does not log gathered values.
 Four executor-local slots cover both filesystem validation and facts collection,
-regardless of which selector was used. With all slots occupied, the handler
-returns `ResourceExhausted` without queueing work. Cancellation ends the RPC
-but cannot interrupt a stuck filesystem call; its slot is held until it returns.
+regardless of which selector was used. With all worker slots occupied, up to
+four additional handlers can wait for a slot under their caller/handler deadline
+without starting workers. Further calls receive `ResourceExhausted`. Cancellation
+or deadline expiry ends the wait or RPC but cannot interrupt a stuck filesystem
+call; the worker holds its slot until it returns.
 At spawn, the daemon allows three seconds before opening the memory snapshot.
 If either the daemon's deadline expires or the executor reports
 `DeadlineExceeded`, the user-only memory block gets the same timeout category.

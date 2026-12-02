@@ -1010,7 +1010,9 @@ class Client:
         """Preview the caller's memory block using project facts gathered locally.
 
         With section="index", text is only the index; stats still describe the
-        full block. Set facts_error when gathering facts failed.
+        full block. Set facts_error when gathering facts failed. The daemon
+        refuses more than four markers, 1,024 remotes, 512 KiB of aggregate
+        fact string data, or 1 KiB of facts_error text with invalid_argument.
         """
         req = _gen.control_pb.RenderMemoryRequest(
             facts=facts, facts_error=facts_error, section=section,

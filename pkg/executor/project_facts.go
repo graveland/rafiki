@@ -10,7 +10,10 @@ import (
 	"go.graveland.dev/rafiki/pkg/executorpb"
 )
 
-const projectFactsConcurrency = 4
+const (
+	projectFactsConcurrency  = 4
+	projectFactsWaitCapacity = 4
+)
 
 // ProjectFacts reads matching inputs in the executor's filesystem without
 // requiring the caller to provision a workspace just for this lookup.
@@ -36,15 +39,13 @@ func (s *Server) ProjectFacts(
 		}
 		dir = ws.workdir
 	}
-	// Refuse overload rather than queueing handlers or starting more workers.
-	// A canceled request does not make a stuck syscall's slot available.
-	select {
-	case s.projectFactsSlots <- struct{}{}:
-	default:
-		if ctx.Err() != nil {
-			return nil, projectFactsContextError(ctx)
-		}
-		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("executor project facts capacity exhausted"))
+	if err := s.acquireProjectFactsSlot(ctx); err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		// The slot may have become free at the same time the wait ended.
+		<-s.projectFactsSlots
+		return nil, projectFactsContextError(ctx)
 	}
 	type result struct {
 		response *connect.Response[executorpb.ProjectFactsResponse]
@@ -53,6 +54,7 @@ func (s *Server) ProjectFacts(
 	done := make(chan result, 1)
 	go func() {
 		resp, err := s.readProjectFacts(ctx, requested, dir)
+		// Only the worker releases its slot, even when the RPC already returned.
 		<-s.projectFactsSlots
 		done <- result{resp, err}
 	}()
@@ -64,6 +66,31 @@ func (s *Server) ProjectFacts(
 			return nil, projectFactsContextError(ctx)
 		}
 		return r.response, r.err
+	}
+}
+
+// Admit a small burst without creating a worker per waiter. Once that waiting
+// room is full, refuse overload rather than parking any more handlers.
+func (s *Server) acquireProjectFactsSlot(ctx context.Context) error {
+	select {
+	case s.projectFactsSlots <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case s.projectFactsWaiters <- struct{}{}:
+		defer func() { <-s.projectFactsWaiters }()
+	default:
+		if ctx.Err() != nil {
+			return projectFactsContextError(ctx)
+		}
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("executor project facts capacity exhausted"))
+	}
+	select {
+	case s.projectFactsSlots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return projectFactsContextError(ctx)
 	}
 }
 

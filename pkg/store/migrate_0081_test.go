@@ -37,3 +37,43 @@ func TestMigrate0081RefusesSharedTaskLedgers(t *testing.T) {
 	c.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.tasks WHERE content='preserve'`).Scan(&count))
 	c.Eq(5, count)
 }
+
+func TestMigrate0081RefusesSharedMemoryIncludingTombstones(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := t.Context()
+	pool := testPool(t)
+	c.NoError(migrateTo(ctx, pool, 80))
+	var owner string
+	c.NoError(pool.QueryRow(ctx, `INSERT INTO conversations.users (username, token_sha256) VALUES ('owner', 'owner') RETURNING id::text`).Scan(&owner))
+	for _, tc := range []struct {
+		path    string
+		deleted bool
+	}{
+		{"shared", false},
+		{"shared.nested", true},
+	} {
+		var id string
+		c.NoError(pool.QueryRow(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body, deleted_at)
+			VALUES ($1, $2, 'keep', 'preserve', CASE WHEN $3::bool THEN now() END) RETURNING id::text`, owner, tc.path, tc.deleted).Scan(&id))
+		err := migrateTo(ctx, pool, 81)
+		c.Error(err)
+		c.StrContains(err.Error(), "memory rows (including tombstones) exist at or below reserved path shared")
+		var count int
+		c.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM `+migrationsTable+` WHERE version=81`).Scan(&count))
+		c.Eq(0, count, "refused migration not recorded")
+		var path, body string
+		var deleted bool
+		c.NoError(pool.QueryRow(ctx, `SELECT path::text, body, deleted_at IS NOT NULL FROM conversations.memory WHERE id=$1`, id).Scan(&path, &body, &deleted))
+		c.Eq(tc.path, path)
+		c.Eq("preserve", body)
+		c.Eq(tc.deleted, deleted)
+		_, err = pool.Exec(ctx, `UPDATE conversations.memory SET path=('repaired.' || path::text)::ltree WHERE id=$1`, id)
+		c.NoError(err)
+	}
+	c.NoError(Migrate(ctx, pool))
+	var live, deleted int
+	c.NoError(pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE deleted_at IS NULL), count(*) FILTER (WHERE deleted_at IS NOT NULL)
+		FROM conversations.memory WHERE owner_user_id=$1 AND body='preserve' AND path <@ 'repaired.shared'`, owner).Scan(&live, &deleted))
+	c.Eq(1, live)
+	c.Eq(1, deleted)
+}

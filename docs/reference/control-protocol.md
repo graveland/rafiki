@@ -1083,7 +1083,10 @@ or remote URLs are free of credentials. `rafiki memory render` gathers facts
 locally with a three-second timeout. It makes `cwd` absolute, gathers Git
 checkout facts and ordered project markers, and strips credentials from remote
 URLs or omits ambiguous remotes before sending them. SDK callers must avoid
-sending credentials in their facts.
+sending credentials in their facts. At most four markers, 1,024 remotes,
+512 KiB of aggregate fact string data, and 1 KiB of `facts_error` text are
+accepted (counted in bytes, not characters). Excess is refused with
+`InvalidArgument` before opening the snapshot, without echoing the inputs.
 
 A non-empty `facts_error` or missing `cwd` selects user-only rendering and is
 reported in `problems`. Otherwise the daemon resolves a project and reads the

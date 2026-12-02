@@ -195,10 +195,25 @@ be added to a ledger with an exact `auto-load` label anywhere in its scope.
 Existing `auto-load` ledgers remain readable and can be updated without a
 resolution; `task_update` rejects a batch that would save a resolution there.
 
-The migration that reserves `shared` stops if any task ledger is already at
-or below that root. Before retrying the upgrade, stop old writers, back up the
-DB, and have an operator relocate each affected ledger intact to a valid,
-unused scope. The migration neither relocates nor deletes tasks.
+**Before the first migration attempt, stop all old task and memory writers
+on the database**, including every daemon using it. Keep them stopped through
+preflight, repair, any retry, and startup of the upgraded writers. Do not run
+old and new writers together: task ledgers have a one-time migration preflight,
+not a database constraint, so an old writer could recreate a reserved ledger
+that upgraded writers cannot address.
+
+The migration that reserves `shared` (0081) refuses existing task ledgers and
+memory rows at or below that exact root, including memory tombstones. It does
+not move or delete rows. Back up the database, then have an operator relocate
+the affected ledgers and memories intact to valid, non-conflicting non-`shared`
+scopes and paths. Retry with all old writers still stopped.
+
+For a downgrade across this boundary, stop all task and memory writers first.
+Do not point old writers at the upgraded schema as a rollback: the memory
+constraint still rejects `shared`, but old writers can create invalid ledgers.
+If restoring a pre-upgrade schema (or removing the constraint via a schema
+rollback), old writers can recreate both kinds of row. Stop them again before
+re-upgrading and repeat the preflight and repair if needed.
 
 The [cockpit tree browser](cockpit.md#browsing-memories) can browse and edit
 these ledgers when the profile has a user owner. Task-only scopes are visible

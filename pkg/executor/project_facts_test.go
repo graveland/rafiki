@@ -3,12 +3,14 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -186,67 +188,123 @@ func TestProjectFactsHungWorkSaturatesBothRoutes(t *testing.T) {
 }
 
 func testHungProjectFacts(t *testing.T, validation bool) {
-	c := assert.NewAborting(t)
 	root := t.TempDir()
-	s := NewServer(Options{Root: root, NoLSP: true})
-	t.Cleanup(func() { _ = s.Close() })
-	prov, err := s.Provision(t.Context(), connect.NewRequest(&executorpb.ProvisionRequest{ChildId: "c_test"}))
-	c.NoError(err)
-	entered := make(chan struct{}, projectFactsConcurrency)
-	release := make(chan struct{})
-	defer close(release)
-	hang := func() {
+	synctest.Test(t, func(t *testing.T) {
+		c := assert.NewAborting(t)
+		s := NewServer(Options{Root: root, NoLSP: true})
+		defer func() { _ = s.Close() }()
+		prov, err := s.Provision(t.Context(), connect.NewRequest(&executorpb.ProvisionRequest{ChildId: "c_test"}))
+		c.NoError(err)
+		entered := 0
+		release := make(chan struct{})
+		defer close(release)
+		hang := func() { entered++; <-release }
+		directReq := &executorpb.ProjectFactsRequest{Workdir: root}
+		workspaceReq := &executorpb.ProjectFactsRequest{WorkspaceId: prov.Msg.GetWorkspaceId()}
+		blockedReq := workspaceReq
+		if validation {
+			blockedReq = directReq
+			s.projectFactsResolve = func(requested, _ string) (string, error) { hang(); return requested, nil }
+		} else {
+			s.projectFactsLoad = func(_ context.Context, dir string) (projectctx.Facts, error) {
+				hang()
+				return projectctx.Facts{Cwd: dir}, nil
+			}
+		}
+		start := func(ctx context.Context, req *executorpb.ProjectFactsRequest) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.ProjectFacts(ctx, connect.NewRequest(req))
+				done <- err
+			}()
+			return done
+		}
+		for i := range projectFactsConcurrency {
+			ctx, cancel := context.WithCancel(t.Context())
+			done := start(ctx, blockedReq)
+			synctest.Wait()
+			cancel()
+			c.Eq(i+1, entered)
+			c.Eq(connect.CodeCanceled, connect.CodeOf(<-done))
+		}
+		c.Eq(projectFactsConcurrency, len(s.projectFactsSlots), "canceled workers still hold their slots")
+		// Run two waves to prove expiration releases waiter admissions, not
+		// worker slots. Both selectors compete for the same waiting room.
+		for range 2 {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			var waiting []<-chan error
+			for i := range projectFactsWaitCapacity {
+				req := directReq
+				if i%2 == 1 {
+					req = workspaceReq
+				}
+				waiting = append(waiting, start(ctx, req))
+			}
+			synctest.Wait()
+			c.Eq(projectFactsWaitCapacity, len(s.projectFactsWaiters))
+			for range 12 {
+				for _, req := range []*executorpb.ProjectFactsRequest{directReq, workspaceReq} {
+					err := <-start(ctx, req)
+					c.Eq(connect.CodeResourceExhausted, connect.CodeOf(err))
+					c.NotStrContains(err.Error(), root)
+				}
+			}
+			for _, done := range waiting {
+				c.Eq(connect.CodeDeadlineExceeded, connect.CodeOf(<-done))
+			}
+			c.Eq(0, len(s.projectFactsWaiters))
+			c.Eq(projectFactsConcurrency, entered, "no waiter or refused call starts filesystem work")
+			cancel()
+		}
+	})
+}
+
+func TestProjectFactsHealthyBurstWaitsForWorker(t *testing.T) {
+	root := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		c := assert.NewAborting(t)
+		s := NewServer(Options{Root: root, NoLSP: true})
+		defer func() { _ = s.Close() }()
+		release := make(chan struct{}, projectFactsConcurrency+1)
+		defer close(release)
+		s.projectFactsResolve = func(requested, _ string) (string, error) { return requested, nil }
+		s.projectFactsLoad = func(_ context.Context, dir string) (projectctx.Facts, error) {
+			<-release
+			return projectctx.Facts{Cwd: dir, GitConfigProject: "demo"}, nil
+		}
+		start := func() <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				resp, err := s.ProjectFacts(ctx, connect.NewRequest(&executorpb.ProjectFactsRequest{Workdir: s.opts.Root}))
+				if err == nil && (resp.Msg.GetCwd() != s.opts.Root || resp.Msg.GetGitConfigProject() != "demo") {
+					err = errors.New("missing project facts")
+				}
+				done <- err
+			}()
+			return done
+		}
+		var first []<-chan error
+		for range projectFactsConcurrency {
+			first = append(first, start())
+		}
+		synctest.Wait()
+		c.Eq(projectFactsConcurrency, len(s.projectFactsSlots))
+		fifth := start()
+		synctest.Wait()
 		select {
-		case entered <- struct{}{}:
+		case err := <-fifth:
+			t.Fatalf("fifth call returned before any worker finished: %v", err)
 		default:
 		}
-		<-release
-	}
-	blockedReq := &executorpb.ProjectFactsRequest{WorkspaceId: prov.Msg.GetWorkspaceId()}
-	if validation {
-		blockedReq = &executorpb.ProjectFactsRequest{Workdir: root}
-		s.projectFactsResolve = func(requested, root string) (string, error) {
-			hang()
-			return resolveWorkdir(requested, root)
+		// Release the original work; the waiting call can then start and finish.
+		for range cap(release) {
+			release <- struct{}{}
 		}
-	} else {
-		s.projectFactsLoad = func(ctx context.Context, dir string) (projectctx.Facts, error) {
-			hang()
-			return projectctx.LoadFacts(ctx, dir)
+		for _, done := range first {
+			c.NoError(<-done)
 		}
-	}
-	for range projectFactsConcurrency {
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		go func() {
-			_, err := s.ProjectFacts(ctx, connect.NewRequest(blockedReq))
-			done <- err
-		}()
-		select {
-		case <-entered:
-		case <-time.After(time.Second):
-			cancel()
-			t.Fatal("work did not start")
-		}
-		cancel()
-		select {
-		case err := <-done:
-			c.Eq(connect.CodeCanceled, connect.CodeOf(err))
-		case <-time.After(time.Second):
-			t.Fatal("cancellation did not return while filesystem work was hung")
-		}
-	}
-	for range 12 {
-		for _, req := range []*executorpb.ProjectFactsRequest{{Workdir: root}, {WorkspaceId: prov.Msg.GetWorkspaceId()}} {
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			_, err := s.ProjectFacts(ctx, connect.NewRequest(req))
-			cancel()
-			c.Eq(connect.CodeResourceExhausted, connect.CodeOf(err))
-		}
-	}
-	select {
-	case <-entered:
-		t.Fatal("saturated request started filesystem work")
-	default:
-	}
+		c.NoError(<-fifth)
+	})
 }

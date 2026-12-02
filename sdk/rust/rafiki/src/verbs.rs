@@ -58,6 +58,8 @@ impl Client {
 
     /// Preview the caller's memory block with project facts gathered locally.
     /// With `section = "index"`, text is index-only but stats cover the whole block.
+    /// The daemon refuses more than four markers, 1,024 remotes, 512 KiB of
+    /// aggregate fact string data, or 1 KiB of `facts_error` with `invalid_argument`.
     pub async fn render_memory(
         &self,
         req: &pb::RenderMemoryRequest,

@@ -542,4 +542,6 @@ client.set_task_content("project.release", "docs", "Write and publish release no
 Use `render_memory` with locally gathered `MemoryProjectFacts` to preview the
 caller's top-level memory block with a user credential. Pass `facts_error` when
 fact gathering fails to render only `user.*` with a diagnostic. Use `section`
-`index` for index text only; `stats` still describe the full block.
+`index` for index text only; `stats` still describe the full block. The daemon
+returns `invalid_argument` for more than four markers, 1,024 remotes, 512 KiB of
+aggregate fact string data, or 1 KiB of `facts_error` text.

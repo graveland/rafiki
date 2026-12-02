@@ -159,6 +159,7 @@ type Server struct {
 	lsp     *lsp.Manager
 
 	projectFactsSlots   chan struct{} // separate from Execute; only held by actual facts workers
+	projectFactsWaiters chan struct{} // handlers waiting for a facts worker
 	projectFactsResolve func(string, string) (string, error)
 	projectFactsLoad    func(context.Context, string) (projectctx.Facts, error)
 
@@ -204,6 +205,7 @@ func NewServer(opts Options) *Server {
 		projectFactsResolve: resolveWorkdir,
 		projectFactsLoad:    projectctx.LoadFacts,
 		projectFactsSlots:   make(chan struct{}, projectFactsConcurrency),
+		projectFactsWaiters: make(chan struct{}, projectFactsWaitCapacity),
 		reg:                 reg,
 		tracker:             tracker,
 		jobs:                jobs,

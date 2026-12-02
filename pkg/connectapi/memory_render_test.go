@@ -4,6 +4,7 @@ package connectapi
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -20,9 +21,11 @@ type memoryRenderManager struct {
 	RecallManager
 	facts projectctx.Facts
 	err   error
+	calls int
 }
 
 func (m *memoryRenderManager) RenderMemory(_ context.Context, f projectctx.Facts, err error) (recall.RenderResult, recall.ProjectMatch, error) {
+	m.calls++
 	m.facts, m.err = f, err
 	match := recall.ProjectMatch{Slug: "demo", Rule: recall.RuleGitConfig, Problems: []string{"example problem"}}
 	return recall.Render(recall.RenderInput{
@@ -72,4 +75,37 @@ func TestRenderMemorySectionAndFacts(t *testing.T) {
 	req.Section = "directory"
 	_, err = s.RenderMemory(t.Context(), connect.NewRequest(req))
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+}
+
+func TestRenderMemoryRejectsOversizedFactsBeforeStore(t *testing.T) {
+	var markers []*pb.MemoryProjectMarker
+	for i := range 5 {
+		markers = append(markers, &pb.MemoryProjectMarker{Dir: fmt.Sprintf("/private-%d", i), File: "CLAUDE.md", Slug: "invalid slug"})
+	}
+	// Each field fits by itself; together they exceed the byte budget.
+	large := strings.Repeat("private-", (256<<10)/len("private-"))
+	for _, tc := range []struct {
+		name, limit string
+		req         *pb.RenderMemoryRequest
+	}{
+		{"markers", "markers", &pb.RenderMemoryRequest{Facts: &pb.MemoryProjectFacts{Cwd: "/workspace", Markers: markers}}},
+		{"remotes", "remotes", &pb.RenderMemoryRequest{Facts: &pb.MemoryProjectFacts{Remotes: make([]*pb.MemoryProjectRemote, 1025)}}},
+		{"aggregate bytes", "bytes", &pb.RenderMemoryRequest{Facts: &pb.MemoryProjectFacts{Cwd: "/", GitConfigProject: large, Remotes: []*pb.MemoryProjectRemote{{Url: large}}}}},
+		{"diagnostic", "facts_error", &pb.RenderMemoryRequest{FactsError: large}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewCollecting(t)
+			s := NewServer(nil)
+			m := &memoryRenderManager{}
+			s.SetRecallManager(m)
+			resp, err := s.RenderMemory(t.Context(), connect.NewRequest(tc.req))
+			ck.Nil(resp)
+			ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+			ck.Eq(0, m.calls, "must not reach the manager that opens the snapshot")
+			if err != nil {
+				ck.StrContains(err.Error(), tc.limit)
+				ck.NotStrContains(err.Error(), "private-")
+			}
+		})
+	}
 }
