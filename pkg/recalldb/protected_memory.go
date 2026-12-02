@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
@@ -31,9 +32,39 @@ func LockMemoryNamespace(ctx context.Context, tx pgx.Tx, owner string) error {
 	wait, cancel := context.WithTimeout(ctx, memoryNamespaceWait)
 	defer cancel()
 	if _, err := tx.Exec(wait, `SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)`, memoryNamespaceWait.String(), memoryStatementTimeout.String()); err != nil {
-		return err
+		return mapMemoryNamespaceWaitError(ctx, wait, err)
 	}
 	_, err = tx.Exec(wait, `SELECT pg_advisory_xact_lock(hashtextextended('rafiki.memory.namespace:' || $1::uuid::text, 0))`, id.String())
+	return mapMemoryNamespaceWaitError(ctx, wait, err)
+}
+
+func mapMemoryNamespaceWaitError(ctx, wait context.Context, err error) error {
+	// The internal advisory acquisition timer may fire before the caller's
+	// context. There has been no mutation at this point.
+	if err != nil && ctx.Err() == nil && wait.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
+		return recall.ErrMemoryWriteTimeout
+	}
+	return MapGuardedMemoryError(ctx, err)
+}
+
+// MapGuardedMemoryError normalizes known database timeout failures at guarded
+// transaction boundaries, including caller-owned/enlisted lifecycle writes.
+// Call after rollback/commit has returned. Do not turn unknown/ambiguous
+// transaction failures into a retry suggestion or retain raw PostgreSQL text.
+func MapGuardedMemoryError(ctx context.Context, err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "57014") {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return recall.ErrMemoryWriteTimeout
+	}
 	return err
 }
 
@@ -171,12 +202,13 @@ func (s *Store) guardedMemoryTx(ctx context.Context, owner string, fn func(pgx.T
 	if _, err := memoryMutationActor(ctx, owner); err != nil {
 		return recall.Memory{}, err
 	}
-	return s.memoryTx(ctx, func(tx pgx.Tx) (recall.Memory, error) {
+	out, err := s.memoryTx(ctx, func(tx pgx.Tx) (recall.Memory, error) {
 		if err := LockMemoryNamespace(ctx, tx, owner); err != nil {
 			return recall.Memory{}, err
 		}
 		return fn(tx)
 	})
+	return out, MapGuardedMemoryError(ctx, err)
 }
 
 func guardKey(ctx context.Context, owner, path, name string, pending bool) error {

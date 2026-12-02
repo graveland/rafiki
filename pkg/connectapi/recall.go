@@ -114,6 +114,12 @@ func recallError(err error) error {
 		return refusal
 	}
 	switch {
+	case errors.Is(err, context.Canceled):
+		return connect.NewError(connect.CodeCanceled, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded)
+	case errors.Is(err, recall.ErrMemoryWriteTimeout):
+		return connect.NewError(connect.CodeUnavailable, recall.ErrMemoryWriteTimeout)
 	case errors.Is(err, recall.ErrProtectedMemory):
 		return connect.NewError(connect.CodePermissionDenied, recall.ErrProtectedMemory)
 	case errors.Is(err, recall.ErrInvalidInstruction):

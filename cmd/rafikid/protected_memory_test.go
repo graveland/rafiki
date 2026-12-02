@@ -861,3 +861,118 @@ func TestProtectedMemoryProjectTreeDeletePartitionsCommittedNotices(t *testing.T
 		})
 	}
 }
+
+func TestProtectedMemoryRecallStatusCountsAllLiveRows(t *testing.T) {
+	f := newForkFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	startRecall(ctx, f.ctrl, f.pool, nil, nil, discardLogger())
+	ck := assert.NewAborting(t)
+	f.ctrl.st.Insert(&childstore.Session{ChildID: "c_child", OwnerUserID: f.owner, Kind: protocol.KindFundi})
+	client, _ := ingressMemoryMount(t, f.ctrl, ingressMemoryAuth(f.ctrl, f.owner), nil)
+	other := insertOwnerUser(t, f.pool, "other-status-owner", false)
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at) VALUES
+  ($1,'projects.demo','identity','anchor',NULL),
+  ($1,'user.notes','ordinary','first',NULL),
+  ($2,'user.notes','ordinary','second',NULL),
+  ($2,'user.notes','tombstone','excluded',now())`, f.owner, other)
+	ck.NoError(err)
+	status := &pb.RecallStatusRequest{}
+	human, err := client.RecallStatus(ctx, memoryBearer(proxyUserToken, status))
+	ck.NoError(err)
+	ck.Eq(int64(3), human.Msg.GetMemories())
+	child, err := client.RecallStatus(ctx, memoryBearer(proxyChildToken, status))
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+	ck.Nil(child)
+	srv := connectapi.NewServer(nil)
+	wireConnectMemory(srv, f.ctrl)
+	sock := filepath.Join(shortTempDir(t), "s")
+	ln, err := serveConnectUDS(ctx, srv, nil, newStreamRegistry(), nil, sock)
+	ck.NoError(err)
+	defer ln.Close()
+	uds := rafikiv1connect.NewControlClient(udsHTTPClient(sock), "http://connect.rafiki.invalid")
+	local, err := uds.RecallStatus(ctx, connect.NewRequest(status))
+	ck.NoError(err)
+	ck.Eq(int64(3), local.Msg.GetMemories())
+}
+
+func TestProtectedMemoryMountedWriteTimeoutsAreRedacted(t *testing.T) {
+	f := newForkFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	defer cancel()
+	startRecall(ctx, f.ctrl, f.pool, nil, nil, discardLogger())
+	ck := assert.NewAborting(t)
+	client, _ := ingressMemoryMount(t, f.ctrl, ingressMemoryAuth(f.ctrl, f.owner), nil)
+	put := func(name string) {
+		t.Helper()
+		_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "user.notes", Name: name, Body: "before"}))
+		ck.NoError(err)
+	}
+	appendBody := func(ctx context.Context, name string) error {
+		_, err := client.AppendMemory(ctx, memoryBearer(proxyUserToken, &pb.AppendMemoryRequest{Path: "user.notes", Name: name, Text: " after"}))
+		return err
+	}
+	refuse := func(err error) {
+		t.Helper()
+		var wire *connect.Error
+		ck.True(errors.As(err, &wire))
+		ck.Eq(connect.CodeUnavailable, wire.Code())
+		ck.Eq("guarded memory write timed out; retry explicitly", wire.Message())
+		ck.Len(wire.Details(), 0)
+	}
+	put("row-lock")
+	blocker, err := f.pool.Begin(ctx)
+	ck.NoError(err)
+	defer func() { _ = blocker.Rollback(context.Background()) }()
+	_, err = blocker.Exec(ctx, `SELECT id FROM conversations.memory WHERE name='row-lock' FOR UPDATE`)
+	ck.NoError(err)
+	done := make(chan error, 1)
+	abortCtx, abort := context.WithCancel(ctx)
+	defer abort()
+	go func() { done <- appendBody(abortCtx, "row-lock") }()
+	// Start cancellation only once the request demonstrably holds the owner
+	// namespace and is blocked on the real row. Use the same barrier below for
+	// the row timeout, not an assumed request start time.
+	awaitBlocked := func() {
+		t.Helper()
+		for {
+			var blocked bool
+			ck.NoError(blocker.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`).Scan(&blocked))
+			if blocked {
+				return
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("write exited before contention: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	awaitBlocked()
+	abort()
+	ck.Eq(connect.CodeCanceled, connect.CodeOf(<-done))
+	go func() { done <- appendBody(ctx, "row-lock") }()
+	awaitBlocked()
+	select {
+	case err := <-done:
+		refuse(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	var body string
+	ck.NoError(blocker.QueryRow(ctx, `SELECT body FROM conversations.memory WHERE name='row-lock'`).Scan(&body))
+	ck.Eq("before", body)
+	put("statement-timeout") // unrelated same-owner write, blocker still holds the first row
+	ck.NoError(blocker.Rollback(ctx))
+	_, err = f.pool.Exec(ctx, `CREATE FUNCTION conversations.fixture_slow_memory() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(25); RETURN NEW; END $$;
+  CREATE TRIGGER fixture_slow_memory BEFORE UPDATE OF body ON conversations.memory FOR EACH ROW WHEN (OLD.name='statement-timeout') EXECUTE FUNCTION conversations.fixture_slow_memory()`)
+	ck.NoError(err)
+	// The server-side 15s timer, not the outer caller deadline, cancels this
+	// actual guarded write and leaves the live row unchanged.
+	refuse(appendBody(ctx, "statement-timeout"))
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT body FROM conversations.memory WHERE name='statement-timeout'`).Scan(&body))
+	ck.Eq("before", body)
+	put("progress-after-statement-timeout")
+}

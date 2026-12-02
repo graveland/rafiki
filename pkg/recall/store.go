@@ -20,6 +20,10 @@ type MemoryTreeDeleteObserver interface {
 	DeleteMemoryTreeWithKeys(ctx context.Context, owner, path string, expectCount *int32) (DeleteTreeResult, []MemoryKey, error)
 }
 
+// ErrMemoryWriteTimeout is a known-aborted guarded write that hit a database
+// wait limit. It is safe to report without database details; do not auto-retry.
+var ErrMemoryWriteTimeout = errors.New("guarded memory write timed out; retry explicitly")
+
 var ErrExpectedCount = errors.New("expect_count is required and must be nonnegative")
 
 // Message is one captured conversation message, as stored for recall.

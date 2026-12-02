@@ -670,3 +670,22 @@ func TestRecallProtectedErrorsRedactWrappedText(t *testing.T) {
 		ck.Eq(0, len(reply.Details()), "no new reason or private metadata for these codes")
 	}
 }
+
+func TestRecallWriteTimeoutWireErrorsAreCanonical(t *testing.T) {
+	ck := assert.NewAborting(t)
+	for _, tc := range []struct {
+		cause error
+		code  connect.Code
+	}{
+		{recall.ErrMemoryWriteTimeout, connect.CodeUnavailable},
+		{context.Canceled, connect.CodeCanceled},
+		{context.DeadlineExceeded, connect.CodeDeadlineExceeded},
+	} {
+		err := recallError(fmt.Errorf("private SQL at private.host: %w", tc.cause))
+		var wire *connect.Error
+		ck.True(errors.As(err, &wire))
+		ck.Eq(tc.code, wire.Code())
+		ck.Eq(tc.cause.Error(), wire.Message())
+		ck.Len(wire.Details(), 0)
+	}
+}

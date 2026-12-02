@@ -643,7 +643,7 @@ func (s *Store) Status(ctx context.Context) (recall.Status, error) {
 			(SELECT count(*) FROM conversations.conversation_summary s
 			   JOIN conversations.conversation c ON c.id = s.conversation_id
 			   WHERE s.embedding IS NULL AND NOT c.derived_skip),
-			(SELECT count(*) FROM conversations.memory WHERE deleted_at IS NULL`+excludeMemoryAnchor+`),
+			(SELECT count(*) FROM conversations.memory WHERE deleted_at IS NULL),
 			(SELECT coalesce(sum(total_cost_usd), 0) FROM conversations.conversation_summary),
 			(SELECT value FROM conversations.recall_state WHERE key = 'backfill_since')`,
 		recall.ExcludedEntrypoints,

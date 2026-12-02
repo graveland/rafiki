@@ -332,10 +332,8 @@ func TestProtectedMemoryGuardedRowTimeoutReleasesNamespace(t *testing.T) {
 	}
 	select {
 	case err = <-done:
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
-			t.Fatalf("want PostgreSQL lock_timeout, got %v", err)
-		}
+		ck.ErrorIs(err, recall.ErrMemoryWriteTimeout)
+		ck.Eq(recall.ErrMemoryWriteTimeout.Error(), err.Error())
 	case <-hardDeadline.Done():
 		t.Fatal("server failed to bound row wait")
 	}
@@ -366,4 +364,23 @@ func TestProtectedMemoryGuardedRowTimeoutReleasesNamespace(t *testing.T) {
 	ck.NoError(conn.QueryRow(hardDeadline, `SELECT current_setting('statement_timeout'), current_setting('lock_timeout')`).Scan(&afterStmt, &afterLock))
 	ck.Eq(beforeStmt, afterStmt)
 	ck.Eq(beforeLock, afterLock)
+}
+
+func TestProtectedMemoryTimeoutClassification(t *testing.T) {
+	ck := assert.NewAborting(t)
+	for _, state := range []string{"55P03", "57014"} {
+		err := fmt.Errorf("fixture: %w", &pgconn.PgError{Code: state, Message: "private SQL at private.host"})
+		ck.Eq(recall.ErrMemoryWriteTimeout, MapGuardedMemoryError(t.Context(), err))
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		ck.Eq(context.Canceled, MapGuardedMemoryError(canceled, err))
+		elapsed, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer stop()
+		ck.Eq(context.DeadlineExceeded, MapGuardedMemoryError(elapsed, err))
+		ck.Eq(recall.ErrMemoryWriteTimeout, mapMemoryNamespaceWaitError(t.Context(), elapsed, fmt.Errorf("private host: %w", context.DeadlineExceeded)))
+		ck.Eq(context.DeadlineExceeded, mapMemoryNamespaceWaitError(elapsed, elapsed, context.DeadlineExceeded))
+	}
+	ck.True(errors.Is(MapGuardedMemoryError(t.Context(), fmt.Errorf("private host: %w", context.Canceled)), context.Canceled))
+	unknown := &pgconn.PgError{Code: "08006", Message: "lost connection during commit"}
+	ck.Eq(error(unknown), MapGuardedMemoryError(t.Context(), unknown), "ambiguous commit must not be treated as a safe retry")
 }
