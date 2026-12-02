@@ -140,22 +140,33 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 		a.True(renderIndexesRemoved)
 	})
 	t.Run("upgrade rejects unexpected expiring instructions without conversion", func(t *testing.T) {
-		a := assert.NewAborting(t)
-		db := testPool(t)
-		a.NoError(migrateTo(ctx, db, 83))
-		var id string
-		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('legacy-expiry','legacy-expiry') RETURNING id`).Scan(&id))
-		_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until)
-   VALUES($1,'projects.legacy.auto-load','legacy','keep byte-for-byte','2030-01-01 00:00:00+00')`, id)
-		a.NoError(err)
-		err = migrateTo(ctx, db, 84)
-		a.ErrorContains(err, "memory_instruction_no_expiry")
-		var body string
-		var unchanged bool
-		a.NoError(db.QueryRow(ctx, `SELECT body,valid_until='2030-01-01 00:00:00+00'::timestamptz AND NOT(to_jsonb(m)?'instruction_root')
-   FROM conversations.memory m WHERE owner_user_id=$1 AND name='legacy'`, id).Scan(&body, &unchanged))
-		a.Eq("keep byte-for-byte", body)
-		a.True(unchanged)
+		for _, probe := range []struct {
+			name    string
+			deleted bool
+		}{
+			{name: "live"}, {name: "tombstone", deleted: true},
+		} {
+			t.Run(probe.name, func(t *testing.T) {
+				a := assert.NewAborting(t)
+				db := testPool(t)
+				a.NoError(migrateTo(ctx, db, 83))
+				var id string
+				a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('legacy-expiry','legacy-expiry') RETURNING id`).Scan(&id))
+				_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until,deleted_at)
+                 VALUES($1,'projects.legacy.auto-load','legacy','keep byte-for-byte','2030-01-01 00:00:00+00',
+                   CASE WHEN $2::boolean THEN '2020-01-01 00:00:00+00'::timestamptz END)`, id, probe.deleted)
+				a.NoError(err)
+				err = migrateTo(ctx, db, 84)
+				a.ErrorContains(err, "memory_instruction_no_expiry")
+				var body string
+				var unchanged bool
+				a.NoError(db.QueryRow(ctx, `SELECT body,path='projects.legacy.auto-load' AND
+                   valid_until='2030-01-01 00:00:00+00'::timestamptz AND (deleted_at IS NOT NULL)=$2 AND NOT(to_jsonb(m)?'instruction_root')
+                 FROM conversations.memory m WHERE owner_user_id=$1 AND name='legacy'`, id, probe.deleted).Scan(&body, &unchanged))
+				a.Eq("keep byte-for-byte", body)
+				a.True(unchanged)
+			})
+		}
 	})
 	t.Run("down refuses every recorded lifecycle state", func(t *testing.T) {
 		a := assert.NewAborting(t)
