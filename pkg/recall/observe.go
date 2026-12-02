@@ -29,12 +29,12 @@ func (ch Change) HumanOnly() bool {
 		return false
 	}
 	if ch.Op == OpDeleteTree {
-		return treeMayContainAnchor(ch.Path)
+		return TreeDeleteNeedsMemberNotices(ch.Path)
 	}
 	return ClassifyKey(ch.Path, ch.Name) == KeyAnchor
 }
 
-func treeMayContainAnchor(path string) bool {
+func TreeDeleteNeedsMemberNotices(path string) bool {
 	return path == "projects" || (strings.HasPrefix(path, "projects.") && strings.Count(path, ".") == 1)
 }
 
@@ -47,7 +47,7 @@ func ObserveMemoryTreeDeletion(publish func(Change), owner, path, writerChild st
 		return
 	}
 	ch := Change{Kind: "memory", OwnerUserID: owner, Path: path, Op: OpDeleteTree, WriterChildID: writerChild, At: time.Now()}
-	if treeMayContainAnchor(path) && int64(len(committedKeys)) == deletedCount {
+	if TreeDeleteNeedsMemberNotices(path) && int64(len(committedKeys)) == deletedCount {
 		ch.Op = "delete"
 		for _, key := range committedKeys {
 			ch.Path, ch.Name = key.Path, key.Name
@@ -171,7 +171,7 @@ func (s *observingStore) DeleteMemoryTree(ctx context.Context, owner, path strin
 	var result DeleteTreeResult
 	var keys []MemoryKey
 	var err error
-	if backend, ok := s.Store.(MemoryTreeDeleteObserver); ok && treeMayContainAnchor(path) {
+	if backend, ok := s.Store.(MemoryTreeDeleteObserver); ok && TreeDeleteNeedsMemberNotices(path) {
 		result, keys, err = backend.DeleteMemoryTreeWithKeys(ctx, owner, path, expectCount)
 	} else {
 		result, err = s.Store.DeleteMemoryTree(ctx, owner, path, expectCount)
@@ -191,4 +191,86 @@ func (s *observingStore) DeleteMemoriesByID(ctx context.Context, owner string, i
 		}
 	}
 	return keys, err
+}
+
+// MemoryLifecycleStore is the observed lifecycle port. Raw stores expose
+// receipts on a separate interface, so callers cannot drop notices by mistake.
+type MemoryLifecycleStore interface {
+	ListMemoryTrash(context.Context, MemoryTrashQuery) (MemoryTrashPage, error)
+	RestoreMemory(context.Context, RestoreMemorySpec) (LifecycleResult, error)
+	MoveMemoryTree(context.Context, MoveMemoryTreeSpec) (LifecycleResult, error)
+	DeleteMemoryTreeLifecycle(context.Context, string, *int32, bool) (LifecycleResult, error)
+	DeleteMemoriesLifecycle(context.Context, []string, bool) (LifecycleResult, error)
+}
+
+type MemoryLifecycleReceipts interface {
+	ListMemoryTrash(context.Context, MemoryTrashQuery) (MemoryTrashPage, error)
+	RestoreMemoryLifecycle(context.Context, RestoreMemorySpec) (LifecycleResult, []Change, error)
+	MoveMemoryTreeLifecycle(context.Context, MoveMemoryTreeSpec) (LifecycleResult, []Change, error)
+	DeleteMemoryTreeLifecycle(context.Context, string, *int32, bool) (LifecycleResult, []MemoryKey, error)
+	DeleteMemoriesLifecycle(context.Context, []string, bool) (LifecycleResult, []MemoryKey, error)
+}
+
+// ObservedMemoryLifecycle fails closed if either the observer or the guarded
+// backend is missing. Both Control and MCP share the same observed instance.
+func ObservedMemoryLifecycle(st Store) (MemoryLifecycleStore, bool) {
+	obs, ok := st.(*observingStore)
+	if !ok {
+		return nil, false
+	}
+	raw, ok := obs.Store.(MemoryLifecycleReceipts)
+	if !ok {
+		return nil, false
+	}
+	return observingLifecycle{obs, raw}, true
+}
+
+type observingLifecycle struct {
+	obs *observingStore
+	raw MemoryLifecycleReceipts
+}
+
+func (s observingLifecycle) ListMemoryTrash(ctx context.Context, q MemoryTrashQuery) (MemoryTrashPage, error) {
+	return s.raw.ListMemoryTrash(ctx, q)
+}
+func (s observingLifecycle) RestoreMemory(ctx context.Context, spec RestoreMemorySpec) (LifecycleResult, error) {
+	r, ch, err := s.raw.RestoreMemoryLifecycle(ctx, spec)
+	if err == nil {
+		s.obs.committed(ctx, ch)
+	}
+	return r, err
+}
+func (s observingLifecycle) MoveMemoryTree(ctx context.Context, spec MoveMemoryTreeSpec) (LifecycleResult, error) {
+	r, ch, err := s.raw.MoveMemoryTreeLifecycle(ctx, spec)
+	if err == nil {
+		s.obs.committed(ctx, ch)
+	}
+	return r, err
+}
+func (s observingLifecycle) DeleteMemoryTreeLifecycle(ctx context.Context, path string, count *int32, lift bool) (LifecycleResult, error) {
+	r, keys, err := s.raw.DeleteMemoryTreeLifecycle(ctx, path, count, lift)
+	a := ActorFromContext(ctx)
+	if err == nil {
+		ObserveMemoryTreeDeletion(s.obs.fn, a.OwnerUserID, path, a.ChildID, r.Memories, keys)
+	}
+	return r, err
+}
+func (s observingLifecycle) DeleteMemoriesLifecycle(ctx context.Context, ids []string, lift bool) (LifecycleResult, error) {
+	r, keys, err := s.raw.DeleteMemoriesLifecycle(ctx, ids, lift)
+	if err == nil {
+		ch := make([]Change, 0, len(keys))
+		for _, k := range keys {
+			ch = append(ch, Change{Kind: "memory", Op: "delete", Path: k.Path, Name: k.Name})
+		}
+		s.obs.committed(ctx, ch)
+	}
+	return r, err
+}
+func (s *observingStore) committed(ctx context.Context, changes []Change) {
+	a := ActorFromContext(ctx)
+	at := time.Now()
+	for _, ch := range changes {
+		ch.OwnerUserID, ch.WriterChildID, ch.At = a.OwnerUserID, a.ChildID, at
+		s.fn(ch)
+	}
 }

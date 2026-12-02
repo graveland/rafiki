@@ -640,6 +640,11 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	// build time. A user credential is never gated — it has no position in a
 	// budget tree.
 	toolset := mcpToolset(opts, f.logger)
+	if id.IsUserCredential() && ctrl.recall != nil {
+		if lifecycle, ok := recall.ObservedMemoryLifecycle(ctrl.recall.st); ok {
+			toolset = append(toolset, mcpMemoryMoveTree{connectMemoryLifecycle{ctrl, lifecycle}, ctrl.memoryIngressActor(r.Context(), recall.ActorTopLevelAgent)})
+		}
+	}
 	if isChild {
 		childID := id.ChildID
 		toolset = gateToolsOnBudget(toolset, func() (string, bool) { return ctrl.budgetHalted(childID) })

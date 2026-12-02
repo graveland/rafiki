@@ -5,6 +5,7 @@ package recalldb
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 
 	"github.com/google/uuid"
@@ -98,14 +99,18 @@ func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, t
 // StampMemoryTombstone deletes one previously locked, guarded live row. The
 // caller supplies the operation's batch ID and optional move destination.
 func StampMemoryTombstone(ctx context.Context, tx pgx.Tx, owner, id, batch, destination string) error {
+	return stampMemoryTombstones(ctx, tx, owner, []string{id}, batch, destination)
+}
+
+func stampMemoryTombstones(ctx context.Context, tx pgx.Tx, owner string, ids []string, batch, destination string) error {
 	a, err := memoryMutationActor(ctx, owner)
 	if err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `UPDATE conversations.memory SET deleted_at=now(),deleted_by_kind=$3,deleted_by_user=$1::uuid,
+	tag, err := tx.Exec(ctx, `UPDATE conversations.memory SET deleted_at=clock_timestamp(),deleted_by_kind=$3,deleted_by_user=$1::uuid,
  delete_batch_id=$4::uuid,moved_to_memory_id=nullif($5,'')::uuid
- WHERE owner_user_id=$1::uuid AND id=$2::uuid AND deleted_at IS NULL AND pending_body IS NULL`, owner, id, string(a.Kind), batch, destination)
-	if err == nil && tag.RowsAffected() != 1 {
+ WHERE owner_user_id=$1::uuid AND id=ANY($2::text[]::uuid[]) AND deleted_at IS NULL AND pending_body IS NULL`, owner, ids, string(a.Kind), batch, destination)
+	if err == nil && tag.RowsAffected() != int64(len(ids)) {
 		return recall.ErrNotFound
 	}
 	return err
@@ -153,80 +158,159 @@ var _ recall.MemoryTreeDeleteObserver = (*Store)(nil)
 // DeleteMemoryTreeWithKeys returns the exact transaction-derived member keys
 // after commit so the observer does not have to infer them from current rows.
 func (s *Store) DeleteMemoryTreeWithKeys(ctx context.Context, owner, path string, expected *int32) (recall.DeleteTreeResult, []recall.MemoryKey, error) {
-	if expected == nil || *expected < 0 {
-		return recall.DeleteTreeResult{}, nil, recall.ErrExpectedCount
-	}
+	r, keys, err := s.deleteMemoryTree(ctx, owner, path, expected, false)
+	return recall.DeleteTreeResult{Deleted: int32(r.Memories), ActualCount: r.ActualCount}, keys, err
+}
+
+const lifecycleCap = 25
+
+// The burst budget applies even to a named human: split project deletes into
+// subtrees or use selected IDs. Aggregate-only roots do not need this budget.
+const lifecycleNoticeCap = 100
+
+func treeEndpoint(a recall.Actor, path string) error {
 	if err := recall.ValidPath(path); err != nil {
-		return recall.DeleteTreeResult{}, nil, err
+		return err
+	}
+	if a.NamedHuman() {
+		return nil
+	}
+	if a.Kind != recall.ActorTopLevelAgent || strings.Count(path, ".") < 2 || recall.ClassifyKey(path, "") != recall.KeyOrdinary {
+		return recall.ErrProtectedMemory
+	}
+	return nil
+}
+
+func (s *Store) DeleteMemoryTreeLifecycle(ctx context.Context, path string, expected *int32, lift bool) (recall.LifecycleResult, []recall.MemoryKey, error) {
+	return s.deleteMemoryTree(ctx, recall.ActorFromContext(ctx).OwnerUserID, path, expected, lift)
+}
+
+func (s *Store) deleteMemoryTree(ctx context.Context, owner, path string, expected *int32, lift bool) (r recall.LifecycleResult, keys []recall.MemoryKey, err error) {
+	if expected == nil || *expected < 0 {
+		return r, nil, recall.ErrExpectedCount
 	}
 	a, err := memoryMutationActor(ctx, owner)
 	if err != nil {
-		return recall.DeleteTreeResult{}, nil, err
+		return r, nil, err
 	}
-	labels := strings.Split(path, ".")
-	if a.Kind != recall.ActorHuman && (a.Kind != recall.ActorTopLevelAgent || len(labels) < 3 || recall.ClassifyKey(path, "") != recall.KeyOrdinary) {
-		return recall.DeleteTreeResult{}, nil, recall.ErrProtectedMemory
+	if err = treeEndpoint(a, path); err != nil {
+		return r, nil, err
 	}
-	b := memorySubtree(owner, path, 0)
-	var result recall.DeleteTreeResult
-	var keys []recall.MemoryKey
 	_, err = s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
+		if lift && !a.NamedHuman() {
+			return recall.Memory{}, recall.ErrProtectedMemory
+		}
+		b := memorySubtree(owner, path, 0)
+		if !a.NamedHuman() {
+			var protected bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.memory WHERE `+b.String()+` AND instruction_root IS NOT NULL)`, b.args...).Scan(&protected); err != nil {
+				return recall.Memory{}, err
+			}
+			if protected {
+				return recall.Memory{}, recall.ErrProtectedMemory
+			}
+		}
+		var count int64
+		if !a.NamedHuman() {
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM conversations.memory WHERE `+b.String()+` LIMIT 26) limited`, b.args...).Scan(&count); err != nil {
+				return recall.Memory{}, err
+			}
+			if count > lifecycleCap {
+				return recall.Memory{}, recall.ErrLifecycleConflict
+			}
+		} else if err := tx.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE `+b.String(), b.args...).Scan(&count); err != nil {
+			return recall.Memory{}, err
+		}
+		if count != int64(*expected) {
+			r.ActualCount = &count
+			return recall.Memory{}, nil
+		}
+		if count > math.MaxInt32 {
+			return recall.Memory{}, recall.ErrDeleteCountOutOfRange
+		}
+		if (!lift && count > lifecycleCap) || (recall.TreeDeleteNeedsMemberNotices(path) && count > lifecycleNoticeCap) {
+			return recall.Memory{}, recall.ErrLifecycleConflict
+		}
 		rows, err := lockDeleteRows(ctx, tx, b.String(), b.args...)
 		if err != nil {
 			return recall.Memory{}, err
 		}
-		count := int64(len(rows))
-		if count != int64(*expected) {
-			result.ActualCount = &count
-			return recall.Memory{}, nil
-		}
-		if count > 25 {
+		if int64(len(rows)) != count {
 			return recall.Memory{}, recall.ErrLifecycleConflict
 		}
-		keys, err = deleteGuardedRows(ctx, tx, owner, a, rows)
+		r.BatchID, keys, err = deleteGuardedRows(ctx, tx, owner, a, rows)
 		if err == nil {
-			result.Deleted = int32(count)
+			r.Memories = count
 		}
 		return recall.Memory{}, err
 	})
 	if err != nil {
-		return recall.DeleteTreeResult{}, nil, err
+		return recall.LifecycleResult{}, nil, err
 	}
-	return result, keys, nil
+	return r, keys, nil
 }
 
-// DeleteMemoriesByID is the guarded legacy bulk delete. Malformed and unknown
-// IDs are ignored; every matching row is authorized before any stamp is made.
 func (s *Store) DeleteMemoriesByID(ctx context.Context, owner string, ids []string) ([]recall.MemoryKey, error) {
+	_, keys, err := s.deleteMemories(ctx, owner, ids, false, true)
+	return keys, err
+}
+
+func (s *Store) DeleteMemoriesLifecycle(ctx context.Context, ids []string, lift bool) (recall.LifecycleResult, []recall.MemoryKey, error) {
+	return s.deleteMemories(ctx, recall.ActorFromContext(ctx).OwnerUserID, ids, lift, false)
+}
+
+func (s *Store) deleteMemories(ctx context.Context, owner string, ids []string, lift, legacy bool) (r recall.LifecycleResult, keys []recall.MemoryKey, err error) {
 	a, err := memoryMutationActor(ctx, owner)
 	if err != nil {
-		return nil, err
+		return r, nil, err
 	}
-	if len(ids) > 25 {
-		return nil, recall.ErrLifecycleConflict
+	if legacy && len(ids) > lifecycleCap {
+		return r, nil, recall.ErrLifecycleConflict
 	}
-	valid := make([]uuid.UUID, 0, len(ids))
+	valid := make([]uuid.UUID, 0, min(len(ids), lifecycleNoticeCap))
+	seen := make(map[uuid.UUID]bool)
+	bad := false
 	for _, id := range ids {
-		if uid, err := uuid.Parse(id); err == nil {
-			valid = append(valid, uid)
+		u, e := uuid.Parse(id)
+		if e != nil || u == uuid.Nil {
+			bad = true
+			continue
+		}
+		if !seen[u] {
+			valid = append(valid, u)
+			seen[u] = true
+		}
+		if len(valid) > lifecycleNoticeCap {
+			return r, nil, recall.ErrLifecycleConflict
 		}
 	}
-	if len(valid) == 0 {
-		return nil, nil
-	}
-	var result []recall.MemoryKey
 	_, err = s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
+		if lift && !a.NamedHuman() {
+			return recall.Memory{}, recall.ErrProtectedMemory
+		}
+		if !lift && len(valid) > lifecycleCap {
+			return recall.Memory{}, recall.ErrLifecycleConflict
+		}
+		if bad && (!legacy || !a.NamedHuman()) {
+			return recall.Memory{}, recall.ErrProtectedMemory
+		}
 		rows, err := lockDeleteRows(ctx, tx, `owner_user_id=$1::uuid AND id=ANY($2::uuid[]) AND deleted_at IS NULL`, owner, valid)
 		if err != nil {
 			return recall.Memory{}, err
 		}
-		result, err = deleteGuardedRows(ctx, tx, owner, a, rows)
+		if (!legacy || !a.NamedHuman()) && len(rows) != len(valid) {
+			return recall.Memory{}, recall.ErrProtectedMemory
+		}
+		r.BatchID, keys, err = deleteGuardedRows(ctx, tx, owner, a, rows)
+		if err == nil {
+			r.Memories = int64(len(keys))
+		}
 		return recall.Memory{}, err
 	})
 	if err != nil {
-		return nil, err
+		return recall.LifecycleResult{}, nil, err
 	}
-	return result, nil
+	return r, keys, nil
 }
 
 type lockedDeleteRow struct {
@@ -244,23 +328,32 @@ func lockDeleteRows(ctx context.Context, tx pgx.Tx, predicate string, args ...an
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[lockedDeleteRow])
 }
 
-func deleteGuardedRows(ctx context.Context, tx pgx.Tx, owner string, a recall.Actor, rows []lockedDeleteRow) ([]recall.MemoryKey, error) {
-	var keys []recall.MemoryKey
+func deleteGuardedRows(ctx context.Context, tx pgx.Tx, owner string, a recall.Actor, rows []lockedDeleteRow) (string, []recall.MemoryKey, error) {
+	if len(rows) == 0 {
+		return "", nil, nil
+	}
+	// Classify the entire set before pending checks. In particular, an anchor
+	// and an unknown ID have the same outward refusal even beside a pending row.
+	if !a.NamedHuman() {
+		for _, row := range rows {
+			if recall.ClassifyKey(row.Path, row.Name) != recall.KeyOrdinary {
+				return "", nil, recall.ErrProtectedMemory
+			}
+		}
+	}
+	keys := make([]recall.MemoryKey, 0, len(rows))
+	ids := make([]string, 0, len(rows))
 	for _, row := range rows {
 		key := recall.MemoryKey{Path: row.Path, Name: row.Name}
 		if err := GuardMemoryMutation(ctx, owner, key, row.Pending); err != nil {
-			return nil, err
-		}
-		if a.Kind != recall.ActorHuman && recall.ClassifyKey(row.Path, row.Name) != recall.KeyOrdinary {
-			return nil, recall.ErrProtectedMemory
+			return "", nil, err
 		}
 		keys = append(keys, key)
+		ids = append(ids, row.ID)
 	}
 	batch := uuid.NewString()
-	for _, row := range rows {
-		if err := StampMemoryTombstone(ctx, tx, owner, row.ID, batch, ""); err != nil {
-			return nil, err
-		}
+	if err := stampMemoryTombstones(ctx, tx, owner, ids, batch, ""); err != nil {
+		return "", nil, err
 	}
-	return keys, nil
+	return batch, keys, nil
 }
