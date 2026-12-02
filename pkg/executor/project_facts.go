@@ -8,6 +8,7 @@ import (
 	"connectrpc.com/connect"
 
 	"go.graveland.dev/rafiki/pkg/executorpb"
+	"go.graveland.dev/rafiki/pkg/projectctx"
 )
 
 const (
@@ -120,6 +121,14 @@ func (s *Server) readProjectFacts(ctx context.Context, requested, dir string) (*
 	if err != nil {
 		// The RPC interceptor logs errors, so do not attach workspace details.
 		return nil, connect.NewError(connect.CodeInternal, errors.New("could not gather workspace project facts"))
+	}
+	// Native Git and filesystem strings can contain bytes that protobuf
+	// cannot encode. Validation errors contain no workspace values.
+	if err := projectctx.ValidateRenderFacts(facts); err != nil {
+		if errors.Is(err, projectctx.ErrRenderFactsUTF8) {
+			return nil, connect.NewError(connect.CodeInternal, errors.New("executor project facts contain invalid UTF-8"))
+		}
+		return nil, connect.NewError(connect.CodeInternal, errors.New("executor project facts exceed render limits"))
 	}
 	resp := &executorpb.ProjectFactsResponse{
 		Cwd:              facts.Cwd,

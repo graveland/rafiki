@@ -117,6 +117,9 @@ func spawnProjectFacts(ctx context.Context, lookup projectFactsLookup) (projectc
 	// Even a sandbox peer can supply arbitrary facts. Discard them before
 	// renderMemoryBlock opens its snapshot so only the user index is read.
 	if err := projectctx.ValidateRenderFacts(facts); err != nil {
+		if errors.Is(err, projectctx.ErrRenderFactsUTF8) {
+			return projectctx.Facts{}, errors.New("executor project facts contain invalid UTF-8")
+		}
 		return projectctx.Facts{}, errors.New("executor project facts exceed render limits")
 	}
 	return facts, nil

@@ -111,6 +111,31 @@ func TestProjectFactsRedactsNonDirectoryWorkdirError(t *testing.T) {
 	c.False(strings.Contains(logs.String(), filepath.Base(workdir)), "RPC log must not disclose the workdir")
 }
 
+func TestProjectFactsRejectsInvalidFactsBeforeEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		facts      projectctx.Facts
+		diagnostic string
+	}{
+		{"invalid UTF-8", projectctx.Facts{Cwd: "/private-workdir-\xff", GitConfigProject: "sample"}, "executor project facts contain invalid UTF-8"},
+		{"remote count", projectctx.Facts{Cwd: "/private-workdir", Remotes: make([]projectctx.Remote, 1025)}, "executor project facts exceed render limits"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			dir := t.TempDir()
+			s := NewServer(Options{Root: dir, NoLSP: true})
+			defer func() { _ = s.Close() }()
+			// Use the native lookup seam: not all supported filesystems accept a
+			// non-UTF-8 directory name. The request itself must be valid protobuf.
+			s.projectFactsLoad = func(context.Context, string) (projectctx.Facts, error) { return tc.facts, nil }
+			resp, err := s.ProjectFacts(t.Context(), connect.NewRequest(&executorpb.ProjectFactsRequest{Workdir: dir}))
+			ck.Eq(connect.CodeInternal, connect.CodeOf(err))
+			ck.Nil(resp)
+			ck.Eq("internal: "+tc.diagnostic, err.Error())
+		})
+	}
+}
+
 func TestProjectFactsMapsContextErrors(t *testing.T) {
 	c := assert.NewCollecting(t)
 	s := NewServer(Options{Root: t.TempDir(), NoLSP: true})

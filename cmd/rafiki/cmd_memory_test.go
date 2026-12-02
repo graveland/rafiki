@@ -23,6 +23,8 @@ import (
 
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/projectctx"
+	"go.graveland.dev/rafiki/pkg/recall"
 )
 
 func TestMemoryCLIFlags(t *testing.T) {
@@ -438,6 +440,71 @@ func TestMemoryRenderPromptFallsBackOnTooManyRemotes(t *testing.T) {
 	for i, remote := range facts.GetRemotes() {
 		ck.Eq(fmt.Sprintf("r%04d", i), remote.GetName())
 		ck.Eq(remoteURL, remote.GetUrl())
+	}
+}
+
+func TestMemoryRenderPromptFallsBackOnInvalidUTF8(t *testing.T) {
+	const userBlock = "Project: none (user memories only).\n\nuser/note: user hook"
+	const projectBlock = "Project: sample\n\nuser/note: user hook\nproject/note: project hook"
+	const remoteURL = "https://example.test/sample.git"
+	const diagnostic = "workspace project facts contain invalid UTF-8"
+	reply := func(req *pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error) {
+		if req.GetFacts() == nil && req.GetFactsError() == diagnostic {
+			return connect.NewResponse(&pb.RenderMemoryResponse{Text: userBlock}), nil
+		}
+		f := req.GetFacts()
+		facts := projectctx.Facts{Cwd: f.GetCwd(), GitConfigProject: f.GetGitConfigProject()}
+		for _, r := range f.GetRemotes() {
+			facts.Remotes = append(facts.Remotes, projectctx.Remote{Name: r.GetName(), URL: r.GetUrl()})
+		}
+		if req.GetFactsError() == "" && recall.ResolveProject(facts, map[string]bool{"sample": true}).Slug == "sample" {
+			return connect.NewResponse(&pb.RenderMemoryResponse{Text: projectBlock}), nil
+		}
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("unexpected project facts"))
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, tc := range []struct{ name, project, remote, want string }{
+		{"git project", "private-project\xff", "origin", userBlock},
+		{"remote name", "sample", "private-remote\xff", userBlock},
+		{"valid Unicode", "", "référentiel", projectBlock},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			stub, dir := memoryRenderPromptFixtureWithReply(t, 1, reply)
+			gitOut, err := exec.CommandContext(t.Context(), "git", "init", "--quiet", dir).CombinedOutput()
+			ck.NoError(err, "git init: %s", gitOut)
+			configPath := filepath.Join(dir, ".git", "config")
+			base, err := os.ReadFile(configPath)
+			ck.NoError(err)
+			config := fmt.Sprintf("%s\n[rafiki]\n\tproject = %s\n[remote \"%s\"]\n\turl = https://user:dummy-secret@example.test/sample.git\n", base, tc.project, tc.remote)
+			ck.NoError(os.WriteFile(configPath, []byte(config), 0600))
+			// Prove Git returned the actual bytes rather than rejecting or escaping them.
+			facts, err := projectctx.LoadFacts(t.Context(), dir)
+			ck.NoError(err)
+			ck.Eq(tc.project, facts.GitConfigProject)
+			ck.Len(facts.Remotes, 1)
+			ck.Eq(tc.remote, facts.Remotes[0].Name)
+			out, stderr, err := runMemoryRenderPrompt(dir, gatherMemoryProjectFacts)
+			ck.NoError(err)
+			ck.Eq(tc.want, out, "prompt stderr: %q", stderr)
+			ck.Eq("", stderr)
+			select {
+			case req := <-stub.requests:
+				if tc.want == userBlock {
+					ck.True(req.GetFacts() == nil)
+					ck.Eq(diagnostic, req.GetFactsError())
+				} else {
+					ck.Eq("", req.GetFactsError())
+					ck.Eq(dir, req.GetFacts().GetCwd())
+					ck.Len(req.GetFacts().GetRemotes(), 1)
+					ck.Eq(tc.remote, req.GetFacts().GetRemotes()[0].GetName())
+					ck.Eq(remoteURL, req.GetFacts().GetRemotes()[0].GetUrl())
+				}
+			default:
+				t.Fatal("prompt did not send a RenderMemory request")
+			}
+		})
 	}
 }
 

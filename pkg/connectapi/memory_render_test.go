@@ -78,7 +78,7 @@ func TestRenderMemorySectionAndFacts(t *testing.T) {
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
 }
 
-func TestRenderMemoryRejectsOversizedFactsBeforeStore(t *testing.T) {
+func TestRenderMemoryRejectsInvalidFactsBeforeStore(t *testing.T) {
 	var markers []*pb.MemoryProjectMarker
 	for i := range 5 {
 		markers = append(markers, &pb.MemoryProjectMarker{Dir: fmt.Sprintf("/private-%d", i), File: "CLAUDE.md", Slug: "invalid slug"})
@@ -89,6 +89,7 @@ func TestRenderMemoryRejectsOversizedFactsBeforeStore(t *testing.T) {
 		name, limit string
 		req         *pb.RenderMemoryRequest
 	}{
+		{"invalid UTF-8", "invalid UTF-8", &pb.RenderMemoryRequest{Facts: &pb.MemoryProjectFacts{Cwd: "/private-\xff"}}},
 		{"markers", "markers", &pb.RenderMemoryRequest{Facts: &pb.MemoryProjectFacts{Cwd: "/workspace", Markers: markers}}},
 		{"remotes", "remotes", &pb.RenderMemoryRequest{Facts: &pb.MemoryProjectFacts{Remotes: make([]*pb.MemoryProjectRemote, 1025)}}},
 		{"aggregate bytes", "bytes", &pb.RenderMemoryRequest{Facts: &pb.MemoryProjectFacts{Cwd: "/", GitConfigProject: large, Remotes: []*pb.MemoryProjectRemote{{Url: large}}}}},

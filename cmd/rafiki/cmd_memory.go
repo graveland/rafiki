@@ -684,6 +684,8 @@ func runMemoryRender(cmd *cobra.Command, cwd, section string, lookup memoryProje
 			req.FactsError = context.Canceled.Error()
 		case errors.Is(err, projectctx.ErrFactsGitOutputLimit):
 			req.FactsError = projectctx.ErrFactsGitOutputLimit.Error()
+		case errors.Is(err, projectctx.ErrRenderFactsUTF8):
+			req.FactsError = "workspace project facts contain invalid UTF-8"
 		case errors.Is(err, errMemoryProjectFactsLimit):
 			req.FactsError = errMemoryProjectFactsLimit.Error()
 		default:
@@ -750,6 +752,9 @@ func gatherMemoryProjectFacts(ctx context.Context, cwd string) (*rafikiv1.Memory
 		return nil, err
 	}
 	if err := projectctx.ValidateRenderFacts(f); err != nil {
+		if errors.Is(err, projectctx.ErrRenderFactsUTF8) {
+			return nil, err
+		}
 		return nil, errMemoryProjectFactsLimit
 	}
 	facts := &rafikiv1.MemoryProjectFacts{

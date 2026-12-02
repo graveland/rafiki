@@ -2,7 +2,14 @@
 
 package projectctx
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+	"unicode/utf8"
+)
+
+// ErrRenderFactsUTF8 indicates that facts cannot be encoded as protobuf strings.
+var ErrRenderFactsUTF8 = errors.New("project facts contain invalid UTF-8")
 
 const (
 	maxRenderMarkers   = 4 // two files at up to two roots
@@ -21,21 +28,37 @@ func ValidateRenderFactCounts(markers, remotes int) error {
 	return nil
 }
 
-// ValidateRenderFacts bounds work for inputs from any source before rendering
-// takes a DB connection. None of the errors include the supplied facts.
+// ValidateRenderFacts checks size and UTF-8 before protobuf encoding or
+// opening a render snapshot. None of the errors include the supplied facts.
 func ValidateRenderFacts(f Facts) error {
 	if err := ValidateRenderFactCounts(len(f.Markers), len(f.Remotes)); err != nil {
 		return err
 	}
-	n := len(f.Cwd) + len(f.GitToplevel) + len(f.MainCheckout) + len(f.GitConfigProject)
+	remaining := maxRenderFactBytes
+	check := func(fields ...string) error {
+		for _, field := range fields {
+			if len(field) > remaining {
+				return fmt.Errorf("facts may contain at most %d bytes of string data", maxRenderFactBytes)
+			}
+			remaining -= len(field)
+			if !utf8.ValidString(field) {
+				return ErrRenderFactsUTF8
+			}
+		}
+		return nil
+	}
+	if err := check(f.Cwd, f.GitToplevel, f.MainCheckout, f.GitConfigProject); err != nil {
+		return err
+	}
 	for _, r := range f.Remotes {
-		n += len(r.Name) + len(r.URL)
+		if err := check(r.Name, r.URL); err != nil {
+			return err
+		}
 	}
 	for _, m := range f.Markers {
-		n += len(m.Dir) + len(m.File) + len(m.Slug)
-	}
-	if n > maxRenderFactBytes {
-		return fmt.Errorf("facts may contain at most %d bytes of string data", maxRenderFactBytes)
+		if err := check(m.Dir, m.File, m.Slug); err != nil {
+			return err
+		}
 	}
 	return nil
 }

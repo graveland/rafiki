@@ -360,6 +360,15 @@ func TestMemoryBlockDiscardsOversizedFactsBeforeSnapshot(t *testing.T) {
 	}
 }
 
+func TestMemoryBlockDiscardsInvalidUTF8FactsBeforeSnapshot(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	got, err := spawnProjectFacts(t.Context(), func(context.Context) (projectctx.Facts, error) {
+		return projectctx.Facts{Cwd: "/private-\xff", GitConfigProject: "demo"}, nil
+	})
+	ck.Eq("executor project facts contain invalid UTF-8", fmt.Sprint(err))
+	ck.EqDeep(projectctx.Facts{}, got)
+}
+
 type oversizedMemoryFactsClient struct{ *fakeExec }
 
 func (oversizedMemoryFactsClient) ProjectFacts(context.Context) (projectctx.Facts, error) {

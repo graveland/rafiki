@@ -1086,8 +1086,9 @@ URLs or omits ambiguous remotes before sending them. SDK callers must avoid
 sending credentials in their facts. At most four markers, 1,024 remotes,
 and 512 KiB of aggregate fact string data are accepted (counted in bytes,
 not characters). Excess facts are refused with `InvalidArgument` before
-opening the snapshot, without echoing the inputs. The CLI sends a fixed
-lookup-error category, never raw paths or error text. SDK diagnostics in
+opening the snapshot, without echoing the inputs. The CLI discards the entire
+fact set if it exceeds these limits or contains a non-UTF-8 string, and sends
+only a fixed lookup-error category, never raw paths or error text. SDK diagnostics in
 `facts_error` are truncated to 1 KiB of valid UTF-8; do not send paths or
 secrets in this field, as the bounded text is returned to the caller.
 
