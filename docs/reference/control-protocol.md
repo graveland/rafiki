@@ -1136,8 +1136,8 @@ bytes/budget/omissions, overall omissions, and a rough token estimate (bytes/4).
 Budgets are 49,152 bytes total, 32,768 for auto-load (including framing and the
 omission notice), and 12,288 for index plus directory. The scan work is bounded
 separately from the byte budgets: when a scan reaches its cap and cannot tell
-the exact total, omission counts are **at least** the reported count (shown as
-`N+` or “at least” in rendered diagnostics), not an exact census. `pending`
+the exact total, scan-cap omission counters are lower bounds and rendered
+notices say “at least”; do not treat the numbers as an exact census. `pending`
 appears only in an authorized prospective preview, covers the rendered roots,
 and contains at most 50 review records. Use `ListPendingMemories` for the full
 queue. Rendering does not refresh read timestamps.
@@ -2695,26 +2695,28 @@ of two ways, and they are mutually exclusive:
 
 #### Destination memory fit at fork admission
 
-For an eligible fresh fundi fork, the daemon can refuse `Spawn` with
-`FailedPrecondition` when the estimated destination memory block would tip an
-otherwise-fitting source history over the destination model's context window.
-This is admission based on estimates (including memory bytes/4), not a
-provider token count. Where available, an owner-scoped lower bound on guaranteed
-user-memory bytes is checked before provisioning a workspace or sandbox. The
-actual rendered destination block is checked before saving its artifact or
-launching the child. If the result depends on project facts unavailable until
-a workspace or sandbox is provisioned, the daemon can provision temporarily
-and clean it up on a later refusal. Passing the lower-bound check is not a
-promise that the full block fits.
+For an eligible fresh fundi fork, the daemon estimates the destination prompt
+as the last comparable fundi prompt usage minus the stored source memory block
+bytes divided by four (when that block was included in the usage), plus the
+fresh destination memory block bytes divided by four. This is a byte-based
+estimate, not a tokenizer or a guarantee of provider acceptance. The daemon
+refuses `Spawn` with `FailedPrecondition` only when a positive destination
+memory estimate tips otherwise-fitting history over the destination model's
+context window. History that already exceeds the window uses the previous
+reactive behavior, such as compaction or a provider error.
 
-If history alone is already estimated over the window, or memory or the
-required tools are disabled, this new refusal does not apply: the existing
-reactive behavior (such as compaction or a provider error) remains in place.
-Missing or incomparable usage, an unknown destination window, and branches
-without trustworthy usage at the requested boundary (such as historical
-cursors, tags, or compacted/cleared boundaries without comparable data) fail
-open for this check. Admission is not a guarantee that a provider accepts the
-resulting prompt.
+Where available, an owner-scoped lower bound on guaranteed user-memory bytes
+is checked before provisioning a workspace or sandbox. The actual rendered
+destination block is checked before saving its artifact or launching the child.
+Project facts may require temporary provisioning; a refusal after that point
+cleans up the temporary workspace or sandbox. Passing the lower-bound check
+is not a promise that the full block fits.
+
+The new refusal is skipped with the auto-load kill switch or required memory
+tools disabled. Stale, missing, or incomparable source usage, an unknown
+destination window, and boundaries without trustworthy comparable evidence
+(such as historical cursors, tags, or a later clear or compaction) also fail
+open for this check.
 
 #### Fork and tag rules
 
