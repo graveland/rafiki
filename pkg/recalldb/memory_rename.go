@@ -11,12 +11,19 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/tasks"
+	"go.graveland.dev/rafiki/pkg/tasksdb"
 )
 
 type renameMember struct {
 	ID, OldPath, NewPath, OldName, NewName string
 	Version, ReviewGeneration              int64
 	PriorMeta                              json.RawMessage
+}
+
+type renamedTask struct {
+	ID, OldScope, NewScope string
+	Revision               int64
 }
 
 func pathWithin(path, prefix string) bool {
@@ -53,6 +60,7 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 		}
 		var since time.Time
 		var members map[string]renameMember
+		var taskMembers map[string]renamedTask
 		if inverse {
 			err := tx.QueryRow(ctx, `SELECT destination::text,source::text,created_at FROM conversations.memory_rename_batch WHERE owner_user_id=$1::uuid AND id=$2 AND undone_at IS NULL`, owner, batch).Scan(&source, &destination, &since)
 			if err != nil {
@@ -70,6 +78,23 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 			for _, m := range list {
 				members[m.ID] = m
 			}
+			tr, err := tx.Query(ctx, `SELECT member_id::text,old_path::text,new_path::text,post_move_generation FROM conversations.memory_rename_member WHERE owner_user_id=$1::uuid AND batch_id=$2 AND member_kind='task'`, owner, batch)
+			if err != nil {
+				return err
+			}
+			taskMembers = make(map[string]renamedTask)
+			for tr.Next() {
+				var m renamedTask
+				if err := tr.Scan(&m.ID, &m.OldScope, &m.NewScope, &m.Revision); err != nil {
+					tr.Close()
+					return err
+				}
+				taskMembers[m.ID] = m
+			}
+			if err = tr.Err(); err != nil {
+				return err
+			}
+
 		}
 		if err := treeEndpoint(a, source); err != nil {
 			return err
@@ -80,18 +105,24 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 		if pathWithin(source, destination) || pathWithin(destination, source) {
 			return recall.ErrLifecycleConflict
 		}
-		var taskScope bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.tasks WHERE owner_user_id=$1::uuid AND (scope <@ $2::ltree OR scope <@ $3::ltree))`, owner, source, destination).Scan(&taskScope); err != nil {
+		limit := lifecycleCap
+		if spec.LiftCaps {
+			limit = lifecycleNoticeCap
+		}
+		movedTasks, occupiedTasks, err := tasksdb.PlanRenameTx(ctx, tx, owner, source, destination, limit)
+		if err != nil {
 			return err
 		}
-		if taskScope {
-			return recall.ErrLifecycleConflict
+		if len(movedTasks) > limit {
+			r.Conflicts = []recall.MemoryConflict{{Kind: recall.ConflictCap}}
+			return nil
 		}
+
 		var occupied bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.memory WHERE owner_user_id=$1::uuid AND path <@ $2::ltree AND deleted_at IS NULL)`, owner, destination).Scan(&occupied); err != nil {
 			return err
 		}
-		if occupied {
+		if occupied || occupiedTasks {
 			kind := recall.ConflictOccupied
 			if inverse {
 				kind = recall.ConflictDiverged
@@ -99,11 +130,32 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 			r.Conflicts = []recall.MemoryConflict{{Kind: kind}}
 			return nil
 		}
-		limit := lifecycleCap
-		if spec.LiftCaps {
-			limit = lifecycleNoticeCap
+		limit -= len(movedTasks)
+		// Count cheaply and lock the two tables together in UUID order.
+		idRows, err := tx.Query(ctx, `SELECT id::text FROM conversations.memory WHERE owner_user_id=$1::uuid AND path <@ $2::ltree AND deleted_at IS NULL ORDER BY id LIMIT $3`, owner, source, limit+1)
+		if err != nil {
+			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT `+lifecycleMemoryColumns+` FROM conversations.memory WHERE owner_user_id=$1::uuid AND path <@ $2::ltree AND deleted_at IS NULL ORDER BY id LIMIT $3 FOR UPDATE`, owner, source, limit+1)
+		ids, err := pgx.CollectRows(idRows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		if len(ids) > limit {
+			r.Conflicts = []recall.MemoryConflict{{Kind: recall.ConflictCap}}
+			return nil
+		}
+		locks := make([]tasksdb.NamespaceRow, 0, len(ids)+len(movedTasks))
+		for _, id := range ids {
+			locks = append(locks, tasksdb.NamespaceRow{ID: id})
+		}
+		for _, m := range movedTasks {
+			locks = append(locks, tasksdb.NamespaceRow{ID: m.ID, Task: true})
+		}
+		if err = tasksdb.LockNamespaceRows(ctx, tx, owner, locks); err != nil {
+			return err
+		}
+
+		rows, err := tx.Query(ctx, `SELECT `+lifecycleMemoryColumns+` FROM conversations.memory WHERE owner_user_id=$1::uuid AND path <@ $2::ltree AND deleted_at IS NULL AND id=ANY($3::text[]::uuid[]) ORDER BY id`, owner, source, ids)
 		if err != nil {
 			return err
 		}
@@ -121,17 +173,26 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
     OR EXISTS(SELECT 1 FROM conversations.memory_rename_batch WHERE owner_user_id=$1::uuid AND id<>$5 AND created_at >= $4 AND (source <@ $2::ltree OR source @> $2::ltree OR source <@ $3::ltree OR source @> $3::ltree OR destination <@ $2::ltree OR destination @> $2::ltree OR destination <@ $3::ltree OR destination @> $3::ltree))`, owner, source, destination, since, batch).Scan(&historicalChange); err != nil {
 				return err
 			}
-			if len(ms) != len(members) || historicalChange {
+			if len(ms) != len(members) || len(movedTasks) != len(taskMembers) || historicalChange {
 				r.Conflicts = []recall.MemoryConflict{{Kind: recall.ConflictDiverged}}
 				return nil
 			}
 		}
-		count := int64(len(ms))
+		for _, m := range movedTasks {
+			if inverse {
+				prev, ok := taskMembers[m.ID]
+				if !ok || prev.Revision != m.Revision || prev.NewScope != m.Scope || prev.OldScope != destination+strings.TrimPrefix(m.Scope, source) {
+					r.Conflicts = []recall.MemoryConflict{{Kind: recall.ConflictDiverged}}
+					return nil
+				}
+			}
+		}
+		count := int64(len(ms) + len(movedTasks))
 		if spec.ExpectCount != nil && *spec.ExpectCount != count {
 			r.ActualCount = &count
 			return nil
 		}
-		if len(ms) == 0 {
+		if count == 0 {
 			return recall.ErrNotFound
 		}
 		move := make([]renameMember, 0, len(ms))
@@ -196,13 +257,28 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 			}
 			changes = append(changes, lifecycleChange("delete", v.OldPath, v.OldName, ""), lifecycleChange("move", m.Path, m.Name, m.Body))
 		}
+		for _, m := range movedTasks {
+			next := destination + strings.TrimPrefix(m.Scope, source)
+			revision, err := tasksdb.RenameScopeTx(ctx, tx, owner, m, next)
+			if err != nil {
+				return err
+			}
+			if !inverse {
+				if _, err := tx.Exec(ctx, `INSERT INTO conversations.memory_rename_member(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,post_move_generation) VALUES($1::uuid,$2,'task',$3::uuid,$4::ltree,$5::ltree,$6)`, owner, batch, m.ID, m.Scope, next, revision); err != nil {
+					return err
+				}
+			}
+			changes = append(changes, recall.Change{Kind: "task", Op: "delete", Path: m.Scope + ".tasks." + m.Handle, Name: m.Name}, recall.Change{Kind: "task", Op: tasks.NoticeUpdated, Path: next + ".tasks." + m.Handle, Name: m.Name, FirstLine: recall.ChangeFirstLine(m.Content)})
+		}
+
 		if inverse {
 			if _, err := tx.Exec(ctx, `UPDATE conversations.memory_rename_batch SET undone_at=clock_timestamp() WHERE owner_user_id=$1::uuid AND id=$2`, owner, batch); err != nil {
 				return err
 			}
 		}
 		r.BatchID = batch.String()
-		r.Memories = count
+		r.Memories = int64(len(ms))
+		r.Tasks = int64(len(movedTasks))
 		return nil
 	})
 	if err != nil {

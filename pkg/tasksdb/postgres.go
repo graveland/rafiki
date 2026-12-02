@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -106,11 +108,15 @@ func resolve(ctx context.Context, q querier, l tasks.Ledger, ref string) (tasks.
 
 func inTx[T any](ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) (T, error)) (T, error) {
 	var zero T
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	tx, err := BeginNamespaceWrite(ctx, pool)
 	if err != nil {
 		return zero, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() {
+		rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = tx.Rollback(rollback)
+	}()
 	value, err := fn(tx)
 	if err != nil {
 		return zero, err
@@ -145,7 +151,7 @@ func (ps *PostgresStore) Add(ctx context.Context, l tasks.Ledger, parentRef stri
 			return nil, tasks.ErrBadName
 		}
 	}
-	return inTx(ctx, ps.pool, func(tx pgx.Tx) ([]tasks.Task, error) {
+	return ledgerTx(ctx, ps.pool, l, func(tx pgx.Tx) ([]tasks.Task, error) {
 		// Use a shared tree lock against Drop's exclusive lock so a drop's
 		// subtree cannot gain a row between its lock and update statements.
 		key := lockKey(l)
@@ -196,7 +202,7 @@ func metadataOrEmpty(m map[string]string) map[string]string {
 }
 
 func (ps *PostgresStore) Update(ctx context.Context, l tasks.Ledger, changes []tasks.Change) ([]tasks.Task, error) {
-	return inTx(ctx, ps.pool, func(tx pgx.Tx) ([]tasks.Task, error) {
+	return ledgerTx(ctx, ps.pool, l, func(tx pgx.Tx) ([]tasks.Task, error) {
 		statuses := make(map[string]tasks.Status, len(changes))
 		ids := make([]string, 0, len(changes))
 		for _, ch := range changes {
@@ -242,7 +248,7 @@ func (ps *PostgresStore) Drop(ctx context.Context, l tasks.Ledger, ref, reason s
 	if reason == "" {
 		return nil, tasks.ErrDropReason
 	}
-	return inTx(ctx, ps.pool, func(tx pgx.Tx) ([]tasks.Task, error) {
+	return ledgerTx(ctx, ps.pool, l, func(tx pgx.Tx) ([]tasks.Task, error) {
 		if err := lock(ctx, tx, "tasks-tree|"+lockKey(l), false); err != nil {
 			return nil, err
 		}
@@ -328,7 +334,7 @@ func (ps *PostgresStore) List(ctx context.Context, f tasks.ListFilter) ([]tasks.
 }
 
 func (ps *PostgresStore) mutate(ctx context.Context, l tasks.Ledger, ref, clause string, args ...any) (tasks.Task, error) {
-	return inTx(ctx, ps.pool, func(tx pgx.Tx) (tasks.Task, error) {
+	return ledgerTx(ctx, ps.pool, l, func(tx pgx.Tx) (tasks.Task, error) {
 		t, err := resolve(ctx, tx, l, ref)
 		if err != nil {
 			return tasks.Task{}, err
@@ -345,7 +351,7 @@ const release = `assignee=NULL, status='pending', drop_reason=NULL,
  metadata=t.metadata || jsonb_build_object('released_from',coalesce(t.assignee,''))`
 
 func (ps *PostgresStore) Release(ctx context.Context, l tasks.Ledger, ref string) (tasks.Task, error) {
-	return inTx(ctx, ps.pool, func(tx pgx.Tx) (tasks.Task, error) {
+	return ledgerTx(ctx, ps.pool, l, func(tx pgx.Tx) (tasks.Task, error) {
 		t, err := resolve(ctx, tx, l, ref)
 		if err != nil {
 			return tasks.Task{}, err
@@ -375,7 +381,7 @@ func (ps *PostgresStore) Claim(ctx context.Context, l tasks.Ledger, ref, assigne
 	if assignee == "" {
 		return tasks.Task{}, tasks.ErrEmptyAssignee
 	}
-	return inTx(ctx, ps.pool, func(tx pgx.Tx) (tasks.Task, error) {
+	return ledgerTx(ctx, ps.pool, l, func(tx pgx.Tx) (tasks.Task, error) {
 		t, err := resolve(ctx, tx, l, ref)
 		if err != nil {
 			return tasks.Task{}, err
@@ -402,20 +408,50 @@ func (ps *PostgresStore) OrphanAssigned(ctx context.Context, assignee string) ([
 	if assignee == "" {
 		return nil, nil
 	}
-	out, err := collect(ctx, ps.pool, `WITH held AS MATERIALIZED (
- SELECT id FROM conversations.tasks WHERE assignee=$1 AND status IN ('pending','in_progress','blocked') ORDER BY id FOR NO KEY UPDATE
+	out, err := inTx(ctx, ps.pool, func(tx pgx.Tx) ([]tasks.Task, error) {
+		rows, err := tx.Query(ctx, `SELECT DISTINCT coalesce(owner_user_id::text,'') FROM conversations.tasks WHERE assignee=$1 AND status IN ('pending','in_progress','blocked')`, assignee)
+		if err != nil {
+			return nil, err
+		}
+		owners, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return nil, err
+		}
+		slices.Sort(owners)
+		for _, owner := range owners {
+			if err := lockTaskNamespace(ctx, tx, owner); err != nil {
+				return nil, err
+			}
+		}
+		rows, err = tx.Query(ctx, `SELECT DISTINCT coalesce(owner_user_id::text,''),scope::text FROM conversations.tasks WHERE assignee=$1 AND coalesce(owner_user_id::text,'')=ANY($2::text[]) AND status IN ('pending','in_progress','blocked') ORDER BY 1,2`, assignee, owners)
+		if err != nil {
+			return nil, err
+		}
+		ledgers, err := pgx.CollectRows(rows, pgx.RowToStructByPos[tasks.Ledger])
+		if err != nil {
+			return nil, err
+		}
+		for _, l := range ledgers {
+			if err := LockLedgers(ctx, tx, l.OwnerUserID, l.Scope); err != nil {
+				return nil, err
+			}
+		}
+		return collect(ctx, tx, `WITH held AS MATERIALIZED (
+ SELECT id FROM conversations.tasks WHERE assignee=$1 AND coalesce(owner_user_id::text,'')=ANY($2::text[]) AND status IN ('pending','in_progress','blocked') ORDER BY id FOR NO KEY UPDATE
  ) UPDATE `+table+` SET updated_at=now(),
  status=CASE WHEN t.scope <@ 'child' THEN 'orphaned' ELSE 'pending' END,
  assignee=CASE WHEN t.scope <@ 'child' THEN t.assignee END,
  drop_reason=CASE WHEN t.scope <@ 'child' THEN t.drop_reason END,
  metadata=CASE WHEN t.scope <@ 'child' THEN t.metadata ELSE t.metadata || jsonb_build_object('released_from',t.assignee) END
- FROM held WHERE t.id=held.id RETURNING `+columns, assignee)
+ FROM held WHERE t.id=held.id RETURNING `+columns, assignee, owners)
+	})
+	err = MapGuardedMemoryError(ctx, err)
 	tasks.SortTasks(out)
 	return out, err
 }
 
 func (ps *PostgresStore) SetBlockedBy(ctx context.Context, l tasks.Ledger, ref string, refs []string) (tasks.Task, error) {
-	return inTx(ctx, ps.pool, func(tx pgx.Tx) (tasks.Task, error) {
+	return ledgerTx(ctx, ps.pool, l, func(tx pgx.Tx) (tasks.Task, error) {
 		// Serialize graph edits before reading any edge. Two transactions adding
 		// opposite edges would otherwise both see an acyclic snapshot.
 		if err := lock(ctx, tx, "tasks-blockers|"+lockKey(l), false); err != nil {

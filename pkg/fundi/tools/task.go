@@ -278,6 +278,27 @@ func (t *taskUpdateTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 		}
 		needsLookup = needsLookup || ch.Name != nil || ch.Resolution != nil
 	}
+	if writer, ok := t.store.(tasks.ResolutionWriter); ok && needsLookup {
+		type actorBinding interface {
+			BindTaskResolutionActor(context.Context) context.Context
+		}
+		if b, ok := t.recall.(actorBinding); ok {
+			ctx = b.BindTaskResolutionActor(ctx)
+		}
+		changes := make([]tasks.ResolutionChange, 0, len(params.Changes))
+		for _, ch := range params.Changes {
+			changes = append(changes, tasks.ResolutionChange{Ref: ch.Handle, Status: ch.Status, Name: ch.Name, Resolution: ch.Resolution})
+		}
+		if _, err := writer.UpdateTaskResolution(ctx, ledger, changes); err != nil {
+			return ToolResult{}, fmt.Errorf("task_update: %w", err)
+		}
+		all, err := t.store.List(ctx, tasks.ListFilter{Ledger: &ledger})
+		if err != nil {
+			return ToolResult{}, fmt.Errorf("task_update: list: %w", err)
+		}
+		return NewTextResult(tasks.Render(all, false)), nil
+	}
+
 	if needsLookup {
 		// Resolve against the bound ledger before writing anything. Memory keys
 		// use stable handles, even if a change named the task by its alias.

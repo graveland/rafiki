@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/tasksdb"
 )
 
 func TestProtectedMemoryAnchorReadsRequireBoundHuman(t *testing.T) {
@@ -377,8 +378,8 @@ func TestProtectedMemoryTimeoutClassification(t *testing.T) {
 		elapsed, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 		defer stop()
 		ck.Eq(context.DeadlineExceeded, MapGuardedMemoryError(elapsed, err))
-		ck.Eq(recall.ErrMemoryWriteTimeout, mapMemoryNamespaceWaitError(t.Context(), elapsed, fmt.Errorf("private host: %w", context.DeadlineExceeded)))
-		ck.Eq(context.DeadlineExceeded, mapMemoryNamespaceWaitError(elapsed, elapsed, context.DeadlineExceeded))
+		ck.Eq(recall.ErrMemoryWriteTimeout, tasksdb.MapMemoryNamespaceWaitError(t.Context(), elapsed, fmt.Errorf("private host: %w", context.DeadlineExceeded)))
+		ck.Eq(context.DeadlineExceeded, tasksdb.MapMemoryNamespaceWaitError(elapsed, elapsed, context.DeadlineExceeded))
 	}
 	ck.True(errors.Is(MapGuardedMemoryError(t.Context(), fmt.Errorf("private host: %w", context.Canceled)), context.Canceled))
 	unknown := &pgconn.PgError{Code: "08006", Message: "lost connection during commit"}

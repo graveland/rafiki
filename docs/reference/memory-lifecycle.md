@@ -18,17 +18,28 @@ batch (optionally selecting members); restore-as requires exactly one row.
 Restore never overwrites. A move-source tombstone cannot be restored while its
 linked destination is live. A rejected never-published placeholder is not
 restorable. Restore is a new human write, not a replay of prior approval; old
-approval, deletion, and embedding metadata are cleared from the restored row.
+approval and embedding metadata are cleared from the restored row. A stamped
+restore-as to a different key retains the original tombstone as history and
+links it to the restored live row; another restore cannot duplicate it while
+that replacement lives. Legacy unstamped rows restore in-place.
 
 Rename moves in place, invalidates embeddings and records member revisions. Undo
 is an inverse batch, not a restore; divergence at either prefix refuses the
-whole inverse. This revision refuses task ledgers at either prefix, including
-task-only ledgers. Source and destination must be disjoint and the destination
-empty. A live-agent warning is advisory only; a caller holding the old slug can
+whole inverse. Task-aware rename includes task-only ledgers, notes and
+resolutions, and keeps task handles and parent relationships. The empty,
+disjoint destination and injective scope translation guarantee no handle,
+alias or sibling-ordinal collisions. Undo compares task revisions, not task
+position. `MoveMemoryTree` on Control requires a named user; the MCP
+`memory_move_tree` verb only accepts top-level user-authenticated agents. A live-agent warning is advisory only; a caller holding the old slug can
 recreate it after commit.
 
 Owner namespace lock comes first, then any ledger locks, then row locks in UUID
-order. Refusals, rollbacks and pending proposals do not publish content notices.
+order (across both relations). Pool checkout and lock waits are bounded to
+five seconds; statements are bounded to 15 seconds. DB-backed `task_update`
+resolves handles and aliases in the same transaction that changes task state
+and saves resolution memories. Control's status-only task update shares the
+lock but has no resolution field. The in-memory task ledger does not open a
+PostgreSQL connection. Refusals, rollbacks and pending proposals do not publish content notices.
 The project roots `projects` and `projects.<slug>` emit exact per-key delete
 notices from the committed receipt; anchor keys are human-only. Other delete
 trees emit an aggregate root notice. An individual operation emitting per-key

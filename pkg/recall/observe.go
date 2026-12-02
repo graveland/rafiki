@@ -274,3 +274,18 @@ func (s *observingStore) committed(ctx context.Context, changes []Change) {
 		s.fn(ch)
 	}
 }
+
+// EnlistedMemoryObserver obtains the existing observer before starting an
+// enlisted write. Invoke the result only after its owning transaction commits.
+func EnlistedMemoryObserver(st Store) (func(context.Context, []Memory), bool) {
+	obs, ok := st.(*observingStore)
+	if !ok {
+		return nil, false
+	}
+	return func(ctx context.Context, ms []Memory) {
+		a := ActorFromContext(ctx)
+		for _, m := range ms {
+			_, _ = obs.write(a.OwnerUserID, "put", Writer{ChildID: a.ChildID, ConversationID: a.ConversationID}, m, nil)
+		}
+	}, true
+}

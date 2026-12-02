@@ -7,65 +7,24 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/tasksdb"
 )
 
-const (
-	memoryNamespaceWait    = 5 * time.Second
-	memoryStatementTimeout = 15 * time.Second
-)
+const memoryNamespaceWait = tasksdb.MemoryNamespaceWait
 
-// LockMemoryNamespace must be taken before row or ledger locks by transactions
-// that write the namespace. It installs transaction-local bounds for subsequent
-// statements (including enlisted lifecycle/ledger work). The caller must
-// roll back on error. Keep the owner canonical across all callers.
+// LockMemoryNamespace takes the owner lock and installs transaction-local
+// wait bounds. Task writers take the exact same lock before ledger/row locks.
 func LockMemoryNamespace(ctx context.Context, tx pgx.Tx, owner string) error {
-	id, err := uuid.Parse(owner)
-	if err != nil || id == uuid.Nil {
-		return recall.ErrNoOwner
-	}
-	wait, cancel := context.WithTimeout(ctx, memoryNamespaceWait)
-	defer cancel()
-	if _, err := tx.Exec(wait, `SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)`, memoryNamespaceWait.String(), memoryStatementTimeout.String()); err != nil {
-		return mapMemoryNamespaceWaitError(ctx, wait, err)
-	}
-	_, err = tx.Exec(wait, `SELECT pg_advisory_xact_lock(hashtextextended('rafiki.memory.namespace:' || $1::uuid::text, 0))`, id.String())
-	return mapMemoryNamespaceWaitError(ctx, wait, err)
+	return tasksdb.LockMemoryNamespace(ctx, tx, owner)
 }
 
-func mapMemoryNamespaceWaitError(ctx, wait context.Context, err error) error {
-	// The internal advisory acquisition timer may fire before the caller's
-	// context. There has been no mutation at this point.
-	if err != nil && ctx.Err() == nil && wait.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
-		return recall.ErrMemoryWriteTimeout
-	}
-	return MapGuardedMemoryError(ctx, err)
-}
-
-// MapGuardedMemoryError normalizes known database timeout failures at guarded
-// transaction boundaries, including caller-owned/enlisted lifecycle writes.
-// Call after rollback/commit has returned. Do not turn unknown/ambiguous
-// transaction failures into a retry suggestion or retain raw PostgreSQL text.
+// MapGuardedMemoryError normalizes only known rolled-back timeout errors.
 func MapGuardedMemoryError(ctx context.Context, err error) error {
-	switch {
-	case errors.Is(err, context.Canceled):
-		return context.Canceled
-	case errors.Is(err, context.DeadlineExceeded):
-		return context.DeadlineExceeded
-	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "57014") {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return recall.ErrMemoryWriteTimeout
-	}
-	return err
+	return tasksdb.MapGuardedMemoryError(ctx, err)
 }
 
 func memoryActor(ctx context.Context, owner string) (recall.Actor, error) {

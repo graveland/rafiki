@@ -12,6 +12,7 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/tasks"
+	"go.graveland.dev/rafiki/pkg/tasksdb"
 )
 
 // ownTaskLedger excludes native threads: their parent:thread IDs are not ltree
@@ -30,12 +31,17 @@ func (c *Controller) tasksFor(childID string) tasks.Store {
 	if c.tasks == nil {
 		return nil
 	}
-	return tasks.Notifying(c.tasks, func(n tasks.Notice) {
+	notify := func(n tasks.Notice) {
 		if childID != "" && n.Ledger.Scope == tasks.ChildLedger(n.Ledger.OwnerUserID, childID).Scope {
 			c.publishTasksChanged(childID, n)
 		}
 		c.publishTaskTreeChange(childID, n)
-	})
+	}
+	observed := tasks.Notifying(c.tasks, notify)
+	if db, ok := c.tasks.(*tasksdb.PostgresStore); ok {
+		return taskResolutionStore{observed, db, c, childID, notify}
+	}
+	return observed
 }
 
 func (c *Controller) publishTaskTreeChange(writerChildID string, n tasks.Notice) {

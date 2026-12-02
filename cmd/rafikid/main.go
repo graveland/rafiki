@@ -1118,7 +1118,6 @@ func runDaemon(opts runDaemonOpts) error {
 			if pool != nil {
 				wireTagManager(face.Control, ctrl, tagsdb.New(pool))
 			}
-			wireConnectMemory(face.Control, ctrl)
 			mountMemoryLifecycle(face.Control, ctrl)
 			if ctrl.repoStore != nil {
 				face.Control.SetRepoManager(connectRepos{c: ctrl, sched: repoSched})

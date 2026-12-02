@@ -239,3 +239,16 @@ var (
 	ErrInvalidStatus = errors.New("tasks: invalid status")
 	ErrDropReason    = errors.New("tasks: a drop requires a reason")
 )
+
+// ResolutionChange carries the complete task_update intent. Ref may be a
+// handle or alias; a transactional writer resolves it after taking the ledger
+// lock and uses the resolved handle for its resolution memory key.
+type ResolutionChange struct {
+	Ref              string
+	Status           *Status
+	Name, Resolution *string
+}
+
+type ResolutionWriter interface {
+	UpdateTaskResolution(context.Context, Ledger, []ResolutionChange) ([]Task, error)
+}

@@ -23,6 +23,7 @@ type connectMemoryLifecycle struct {
 var _ connectapi.MemoryLifecycleHandler = connectMemoryLifecycle{}
 
 func mountMemoryLifecycle(s *connectapi.Server, c *Controller) {
+	wireConnectMemory(s, c)
 	if c.recall != nil {
 		if st, ok := recall.ObservedMemoryLifecycle(c.recall.st); ok {
 			s.SetMemoryLifecycleHandler(connectMemoryLifecycle{c, st})

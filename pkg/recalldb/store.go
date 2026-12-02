@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/tasksdb"
 )
 
 // Store implements recall.Store on Postgres. Memory semantics: a tombstoned
@@ -255,6 +256,8 @@ func mapMemoryWriteError(err error) error {
 		switch {
 		case pgErr.Code == "23505" && pgErr.ConstraintName == "memory_live_key":
 			return recall.ErrExists
+		case pgErr.Code == "23514" && pgErr.ConstraintName == "memory_instruction_no_expiry":
+			return recall.ErrInvalidInstruction
 		case pgErr.Code == "23514" && pgErr.ConstraintName == "memory_shared_reserved":
 			return recall.ErrReservedPath
 		}
@@ -263,13 +266,20 @@ func mapMemoryWriteError(err error) error {
 }
 
 func (s *Store) memoryTx(ctx context.Context, fn func(pgx.Tx) (recall.Memory, error)) (recall.Memory, error) {
-	var out recall.Memory
-	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		var err error
-		out, err = fn(tx)
-		return err
-	})
+	tx, err := tasksdb.BeginNamespaceWrite(ctx, s.pool)
 	if err != nil {
+		return recall.Memory{}, err
+	}
+	defer func() {
+		rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), memoryNamespaceWait)
+		defer cancel()
+		_ = tx.Rollback(rollback)
+	}()
+	out, err := fn(tx)
+	if err != nil {
+		return recall.Memory{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return recall.Memory{}, err
 	}
 	return out, nil

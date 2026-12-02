@@ -201,15 +201,6 @@ func (s *Store) deleteMemoryTree(ctx context.Context, owner, path string, expect
 			return recall.Memory{}, recall.ErrProtectedMemory
 		}
 		b := memorySubtree(owner, path, 0)
-		if !a.NamedHuman() {
-			var protected bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.memory WHERE `+b.String()+` AND instruction_root IS NOT NULL)`, b.args...).Scan(&protected); err != nil {
-				return recall.Memory{}, err
-			}
-			if protected {
-				return recall.Memory{}, recall.ErrProtectedMemory
-			}
-		}
 		var count int64
 		if !a.NamedHuman() {
 			if err := tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM conversations.memory WHERE `+b.String()+` LIMIT 26) limited`, b.args...).Scan(&count); err != nil {
@@ -294,7 +285,29 @@ func (s *Store) deleteMemories(ctx context.Context, owner string, ids []string, 
 		if bad && (!legacy || !a.NamedHuman()) {
 			return recall.Memory{}, recall.ErrProtectedMemory
 		}
-		rows, err := lockDeleteRows(ctx, tx, `owner_user_id=$1::uuid AND id=ANY($2::uuid[]) AND deleted_at IS NULL`, owner, valid)
+		const predicate = `owner_user_id=$1::uuid AND id=ANY($2::uuid[]) AND deleted_at IS NULL`
+		if !a.NamedHuman() {
+			// Never wait on a hidden row: even a lock timeout on a hidden ID would
+			// distinguish it from an unknown or foreign ID. The owner lock fences
+			// classification and membership until the ordinary rows are acquired.
+			rows, err := tx.Query(ctx, `SELECT path::text,name FROM conversations.memory WHERE `+predicate, owner, valid)
+			if err != nil {
+				return recall.Memory{}, err
+			}
+			keys, err := pgx.CollectRows(rows, pgx.RowToStructByPos[recall.MemoryKey])
+			if err != nil {
+				return recall.Memory{}, err
+			}
+			if len(keys) != len(valid) {
+				return recall.Memory{}, recall.ErrProtectedMemory
+			}
+			for _, key := range keys {
+				if recall.ClassifyKey(key.Path, key.Name) != recall.KeyOrdinary {
+					return recall.Memory{}, recall.ErrProtectedMemory
+				}
+			}
+		}
+		rows, err := lockDeleteRows(ctx, tx, predicate, owner, valid)
 		if err != nil {
 			return recall.Memory{}, err
 		}

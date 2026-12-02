@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/recall"
 )
@@ -136,6 +137,17 @@ func TestMemoryLifecycleLiftBudgetAndHiddenIDs(t *testing.T) {
 		_, err = s.DeleteMemoriesByID(a, owner, []string{ids[0], bad})
 		c.ErrorIs(err, recall.ErrProtectedMemory)
 	}
+	// Even row lock contention must not identify an otherwise-hidden anchor.
+	holder, err := p.Begin(human)
+	c.NoError(err)
+	defer holder.Rollback(context.Background())
+	c.NoError(holdMemoryRow(anchor.ID)(human, holder))
+	bounded, stop := context.WithTimeout(a, 500*time.Millisecond)
+	defer stop()
+	_, _, err = s.DeleteMemoriesLifecycle(bounded, []string{ids[0], anchor.ID}, false)
+	c.ErrorIs(err, recall.ErrProtectedMemory)
+	c.NoError(holder.Rollback(human))
+
 	_, _, err = s.DeleteMemoriesLifecycle(a, ids[:1], true)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
 	_, _, err = s.DeleteMemoryTreeLifecycle(human, "projects", new(int32(lifecycleNoticeCap+1)), true)
@@ -144,4 +156,29 @@ func TestMemoryLifecycleLiftBudgetAndHiddenIDs(t *testing.T) {
 	c.NoError(err)
 	c.Eq(int64(lifecycleNoticeCap), r.Memories)
 	c.Len(keys, lifecycleNoticeCap)
+}
+
+func TestMemoryLifecycleRestoreRechecksRecreatedKey(t *testing.T) {
+	s, p := testStore(t)
+	c := assert.NewAborting(t)
+	owner := insertUser(t, p, "owner")
+	ctx := humanMemoryContext(t.Context(), owner)
+	m, err := s.PutMemory(ctx, owner, recall.Memory{Path: "p", Name: "n", Body: "gone"}, recall.PutOpts{})
+	c.NoError(err)
+	c.NoError(s.DeleteMemory(ctx, owner, m.Path, m.Name))
+	var result recall.LifecycleResult
+	errs := blockedMemoryWrites(t, s, func(ctx context.Context, tx pgx.Tx) error {
+		if err := LockMemoryNamespace(ctx, tx, owner); err != nil {
+			return err
+		}
+		_, err := s.PutMemoryTx(humanMemoryContext(ctx, owner), tx, owner, recall.Memory{Path: m.Path, Name: m.Name, Body: "replacement"}, recall.PutOpts{})
+		return err
+	}, func(ctx context.Context) error {
+		var err error
+		result, _, err = s.RestoreMemoryLifecycle(humanMemoryContext(ctx, owner), recall.RestoreMemorySpec{ID: m.ID})
+		return err
+	})
+	c.NoError(errs[0])
+	c.Len(result.Conflicts, 1)
+	c.Eq(recall.ConflictOccupied, result.Conflicts[0].Kind)
 }

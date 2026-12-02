@@ -198,6 +198,27 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 			return recall.Memory{}, nil
 		}
 		for _, m := range ms {
+			// A re-keyed stamped tombstone retains source evidence (used by inverse,
+			// including transient add/delete/restore-as reuse of an old prefix). A
+			// pre-guard legacy tombstone predates every supported rename batch.
+			if spec.RestoreAs != nil && m.batch != "" {
+				var different bool
+				if err := tx.QueryRow(ctx, `SELECT (path,name) IS DISTINCT FROM ($3::ltree,$4) FROM conversations.memory WHERE owner_user_id=$1::uuid AND id=$2::uuid`, owner, m.ID, m.Path, m.Name).Scan(&different); err != nil {
+					return recall.Memory{}, err
+				}
+				if different {
+					moved, err := writeMemory(ctx, tx, memoryInsert, owner, recall.Memory{Path: m.Path, Name: m.Name, Body: m.Body, Meta: m.Meta, ValidUntil: m.ValidUntil, Version: m.Version + 1}, recall.Writer{})
+					if err != nil {
+						return recall.Memory{}, err
+					}
+					if _, err := tx.Exec(ctx, `UPDATE conversations.memory SET moved_to_memory_id=$3::uuid WHERE owner_user_id=$1::uuid AND id=$2::uuid`, owner, m.ID, moved.ID); err != nil {
+						return recall.Memory{}, err
+					}
+					changes = append(changes, lifecycleChange("restore", m.Path, m.Name, m.Body))
+					continue
+				}
+			}
+
 			tag, err := tx.Exec(ctx, `UPDATE conversations.memory SET path=$3::ltree,name=$4,meta=$5::jsonb,deleted_at=NULL,deleted_by_kind=NULL,deleted_by_user=NULL,delete_batch_id=NULL,moved_to_memory_id=NULL,approved_at=NULL,approved_by_user=NULL,version=version+1,updated_at=clock_timestamp(),updated_by_child_id=NULL,updated_by_conversation_id=NULL,embedding=NULL,embedding_model=NULL
     WHERE owner_user_id=$1::uuid AND id=$2::uuid AND deleted_at IS NOT NULL AND pending_body IS NULL`, owner, m.ID, m.Path, m.Name, m.Meta)
 			if err != nil {
