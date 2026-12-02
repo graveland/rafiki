@@ -27,6 +27,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/rpcreason"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/users"
 )
@@ -486,6 +487,54 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq("kept", kept.Msg.GetMemory().GetBody())
 
+	// Pin the guarded legacy path (no lifecycle adapter is installed on this
+	// mount) for the same named-human credential used to seed this owner.
+	ordinaryID := ordinary.Msg.GetMemory().GetId()
+	pendingID := live.Msg.GetMemory().GetId() // The child staged a deletion above.
+	snapshot := func() string {
+		t.Helper()
+		var rows string
+		var count int
+		var pending bool
+		err := f.pool.QueryRow(ctx, `
+			SELECT count(*), coalesce(bool_or(id = $3::uuid AND pending_body = ''), false),
+			       jsonb_agg(to_jsonb(m) ORDER BY id)::text
+			FROM conversations.memory AS m
+			WHERE owner_user_id = $1::uuid AND id IN ($2::uuid, $3::uuid) AND deleted_at IS NULL`,
+			f.owner, ordinaryID, pendingID).Scan(&count, &pending, &rows)
+		ck.NoError(err)
+		ck.Eq(2, count, "both owner rows are live")
+		ck.True(pending, "pending deletion is still present")
+		return rows
+	}
+	before := snapshot()
+	bulkWatch, stopBulkWatch := f.ctrl.treeSubscriptions.subscribe(f.owner, "")
+	defer stopBulkWatch()
+	overCap := make([]string, 26)
+	for i := range overCap {
+		overCap[i] = ordinaryID // Legacy counts submitted entries, not distinct IDs.
+	}
+	for _, tc := range []struct {
+		ids    []string
+		reason string
+		cause  error
+	}{
+		{overCap, "memory_lifecycle_conflict", recall.ErrLifecycleConflict},
+		{[]string{ordinaryID, pendingID}, "memory_pending_locked", recall.ErrPendingLocked},
+	} {
+		_, err := client.DeleteMemories(ctx, memoryBearer(proxyUserToken, &pb.DeleteMemoriesRequest{Ids: tc.ids}))
+		var reply *connect.Error
+		ck.True(errors.As(err, &reply))
+		ck.Eq(connect.CodeFailedPrecondition, reply.Code())
+		ck.Eq(tc.cause.Error(), reply.Message())
+		ck.Eq(tc.reason, rpcreason.Reason(err))
+		ck.Eq(before, snapshot(), "the entire refused batch must remain unchanged")
+		select {
+		case ch := <-bulkWatch.changes:
+			t.Fatalf("refused bulk delete published: %+v", ch)
+		default:
+		}
+	}
 }
 
 func rawMemoryReviewAvailable(st any) bool { _, ok := st.(connectapi.MemoryReviewHandler); return ok }
