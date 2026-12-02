@@ -807,19 +807,36 @@ storage. For an interactive launch the recorder can wrap the command:
 
 ```sh
 umask 077
-records=$(mktemp -d "${TMPDIR:-/tmp}/rafiki-memory-record.XXXXXX")
-chmod 700 "$records"
+records=$(mktemp -d "${TMPDIR:-/tmp}/rafiki-memory-record.XXXXXX") &&
+chmod 700 "$records" &&
 rafikid proxy record --listen 127.0.0.1:0 \
-  --upstream "$SCRATCH_UPSTREAM" --record-dir "$records" --exec 'rafiki claude'
+  --upstream "$SCRATCH_UPSTREAM" --record-dir "$records" \
+  --exec 'rafiki claude --url "$ANTHROPIC_BASE_URL"'
 ```
 
-For managed launches run the recorder without `--exec` and configure the
-scratch daemon's upstream to the announced loopback URL so the child still
-hits the *normal daemon proxy*. Point the recorder onward at the scratch
-upstream; do not route managed children around the daemon to make a test pass.
-Capture a first turn and a resumed turn in each applicable cell. Use the
-native-enabled control as a baseline, then repeat with native memory disabled
-(`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, and test the interactive
+Non-scripted `rafiki claude` uses the profile's proxy unless `--url` is
+explicit; it does not honor `ANTHROPIC_BASE_URL` on its own. Keep the
+SessionStart hook on the scratch Rafiki profile and verify its Control
+endpoint still reaches the scratch daemon (except in the unavailable cell).
+Do not substitute `--turn` or `--turn-file`: scripted mode replaces the
+native system prompt and cannot validate native directions or hook placement.
+
+For managed launches run the recorder without `--exec`, forwarding to
+`$SCRATCH_UPSTREAM`. In the scratch daemon's `providers.toml` (override with
+`RAFIKI_PROVIDERS`), set `base_url` under `[providers.anthropic]` to the recorder's
+announced `http://127.0.0.1:<port>` URL and start the scratch daemon with
+that configuration. The child must still hit the *normal daemon proxy*;
+do not route managed children around it. Use only the scratch upstream's
+dedicated test key in the scratch daemon's `ANTHROPIC_API_KEY` if needed.
+
+Capture a first turn and a resumed turn in each applicable cell. Check for
+nonempty matching `*-request.http` and `*-response.http` files for each
+expected turn (the response file marks a completed recording). An empty
+record directory, missing turn or incomplete pair is a failed capture,
+not a passing negative control.
+
+Use the native-enabled control as a baseline, then repeat with native memory
+disabled (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, and test the interactive
 `autoMemoryEnabled` setting if used). Do not assume either switch works merely
 because it appears in the environment or settings.
 
@@ -835,6 +852,11 @@ Retain only a sanitised matrix of versions, modes, request positions, marker
 counts, and pass/fail. Treat raw HTTP recordings as secret-bearing even when
 known credential headers are digested: bodies and other metadata may contain
 private data. No raw captures in commits, tickets, chat, or build artifacts.
+After recording the sanitised result (including failures), stop the recorder,
+verify `$records` is the private scratch directory created for this run, and
+manually remove it with `rm -rf -- "${records:?missing scratch record directory}"`.
+Use encrypted scratch storage excluded from backups and sync; unlinking is
+not secure erasure of SSD blocks or snapshots.
 Automated fake-provider acceptance is not evidence that the real Claude client
 obeys this matrix.
 
