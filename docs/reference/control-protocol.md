@@ -1447,8 +1447,10 @@ notifications can be absent even for ordinary members. The guarded store supplie
 the members.
 
 Exact identity anchors are omitted before memory search results, tree and path
-counts, and pagination for everyone except the named human owner. This includes
-key and by-ID reads and previews. The renderer may use owner-scoped anchors to
+counts, and pagination for everyone except the named human owner on Control.
+A keyed anchor read by an agent returns `PermissionDenied` regardless of whether
+it exists; a by-ID read returns `NotFound`. The same user bearer on MCP is an
+agent, not a human reader. The renderer may use owner-scoped anchors to
 resolve or list project slugs but does not expose anchor keys, bodies or mapping
 metadata. `RecallStatus.memories` counts all live memory rows across daemon owners,
 including anchors, excluding tombstones. Named-user credentials and the local
@@ -1460,7 +1462,8 @@ Committed task tool and Control mutations and child-exit sweeps
 use `<ledger>.tasks.<handle>` as the path, the task name and first line of
 its content as `name` and `first_line`, and the task notice kind as `op`.
 Exit sweeps identify the exited child in `writer_child_id`. Reads, failed
-mutations, and verification-only writes send nothing.
+mutations, verification-only writes, staged proposals and rejected proposals send
+nothing. Refresh the authorized pending list to discover proposal changes.
 The stream sees changes on the serving daemon only; refresh the tree on
 reconnect. Like `StreamEvents`, an established child-token stream continues
 when the child closes, still scoped to its owner's tree. Persistent child
