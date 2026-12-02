@@ -99,11 +99,14 @@ func TestDarajaLaunchGenerationRetiredFramesNeverReachSuccessorWatch(t *testing.
 	pool := New(NewRegistry())
 	const id = "c1"
 	old := newReplayGeneration(t, pool, id)
-	pool.retire(id, old.digest)
-	// Retirement already cleared the belt; this output arrives afterward.
 	holder := newRelayHolder(id, nil, pool)
 	defer holder.cancel()
 	holder.reconnectCredential = old.credential
+	holder.broadcast(fanEvent{resp: stdout([]byte("before retirement"))})
+	ck.Eq(1, len(pool.replay[id]), "live predecessor must belt the frame")
+	pool.retire(id, old.digest)
+	ck.Eq(0, len(pool.replay[id]), "retirement must drop the belt before any subsequent Ticket")
+	// Retirement already cleared the belt; this output arrives afterward.
 	holder.broadcast(fanEvent{resp: stdout([]byte("retired"))})
 	next := newReplayGeneration(t, pool, id)
 	holder.broadcast(fanEvent{resp: exited(3, "")})
@@ -111,9 +114,9 @@ func TestDarajaLaunchGenerationRetiredFramesNeverReachSuccessorWatch(t *testing.
 	defer successor.cancel()
 	successor.reconnectCredential = next.credential
 	successor.broadcast(fanEvent{resp: exited(7, "")})
-	_, _, err := pool.watchLaunch(id, old.digest)
+	_, _, err := pool.watchLaunch(id, &old.digest)
 	ck.ErrorIs(err, ErrDarajaLost, "retired runner must not drain the successor belt")
-	frames, unsub, err := pool.watchLaunch(id, next.digest)
+	frames, unsub, err := pool.watchLaunch(id, &next.digest)
 	ck.NoError(err)
 	defer unsub()
 	frame, ok := <-frames
@@ -128,7 +131,9 @@ func newReplayGeneration(t *testing.T, pool *Pool, childID string) relayIdentity
 	ck := assert.NewAborting(t)
 	ticket, err := pool.reg.MintTicket(childID)
 	ck.NoError(err)
-	identity, _, err := pool.reg.rotate(upgradeconn.SchemeTicket, ticket, "")
+	r := httptest.NewRequest(http.MethodGet, "/daraja/connect", nil)
+	r.Header = ticketHeader(childID, ticket)
+	identity, _, err := pool.authorize(r)
 	ck.NoError(err)
 	return identity
 }
@@ -209,4 +214,42 @@ func TestDarajaLaunchGenerationLateExitDoesNotTouchSuccessor(t *testing.T) {
 	ck.NoError(old.Terminate())
 	ck.True(pool.reg.CheckCredential(next.credential, id), "old shutdown revoked successor")
 	ck.Eq(lc, pool.connectionForLaunch(id, next.digest), "old exit displaced successor")
+}
+
+func TestDarajaLaunchGenerationTicketAdmissionResetsReplay(t *testing.T) {
+	ck := assert.NewAborting(t)
+	pool := New(NewRegistry())
+	const id = "c1"
+	old := newReplayGeneration(t, pool, id)
+	pool.stashReplayFor(id, old.credential, fanEvent{resp: exited(3, "")})
+	ck.Eq(1, len(pool.replay[id]), "predecessor must have a buffered frame")
+	// No retirement: the Ticket itself must clear the predecessor's backlog.
+	next := newReplayGeneration(t, pool, id)
+	ck.NotEq(old.digest, next.digest)
+	ck.Eq(0, len(pool.replay[id]), "new Ticket must reset the belt at admission")
+}
+
+func TestDarajaLaunchGenerationDisplacedHolderCannotTakeReplay(t *testing.T) {
+	ck := assert.NewAborting(t)
+	pool := New(NewRegistry())
+	const id = "c1"
+	old := newReplayGeneration(t, pool, id)
+	holder := newRelayHolder(id, nil, pool)
+	defer holder.cancel()
+	holder.reconnectCredential = old.credential
+	// RelayFor returned the old holder, but a Bearer reconnect rotates its
+	// credential before the subscriber takes the holder lock.
+	r := httptest.NewRequest(http.MethodGet, "/daraja/connect", nil)
+	r.Header = bearerHeader(id, old.credential)
+	next, _, err := pool.authorize(r)
+	ck.NoError(err)
+	ck.Eq(old.digest, next.digest)
+	want := stdout([]byte("current holder's replay"))
+	pool.stashReplayFor(id, next.credential, fanEvent{resp: want})
+	stale, unsub := holder.subscribe()
+	defer unsub()
+	ck.Eq(0, len(stale), "displaced holder stole replay")
+	frames := pool.takeReplayFor(id, next.credential)
+	ck.Eq(1, len(frames), "current credential must still be able to take its replay")
+	ck.Eq(want, frames[0].Response())
 }

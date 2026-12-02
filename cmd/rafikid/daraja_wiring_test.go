@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +12,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/darajapool"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/upgradeconn"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -117,8 +121,7 @@ func TestCloseRevokesDarajaCredentials(t *testing.T) {
 	ctrl.darajaPool = darajapool.New(reg)
 
 	// Manually add an entry to the registry as if a ticket had been issued.
-	_, err := reg.IssueCredential("test-close-reg")
-	c.Require().NoError(err)
+	cred := issueDarajaTestCredential(t, ctrl.darajaPool, "test-close-reg")
 
 	// Seed the child.
 	st.Insert(&childstore.Session{
@@ -130,6 +133,7 @@ func TestCloseRevokesDarajaCredentials(t *testing.T) {
 
 	// Close should revoke credentials BEFORE deleting the row.
 	c.Require().NoError(ctrl.Close("test-close-reg"), "close")
+	c.False(reg.CheckCredential(cred, "test-close-reg"), "credential still valid after Close")
 
 	// Row is gone — that's expected. Verify it was deleted.
 	_, ok := st.Get("test-close-reg")
@@ -158,9 +162,7 @@ func TestKillRevokesDarajaCredentials(t *testing.T) {
 	ctrl.darajaPool = darajapool.New(reg)
 
 	// Seed a credential as if the child had connected.
-	cred, err := reg.IssueCredential("test-kill-reg")
-	c.Require().NoError(err)
-	c.Require().NotEq("", cred, "expected non-empty credential from IssueCredential")
+	cred := issueDarajaTestCredential(t, ctrl.darajaPool, "test-kill-reg")
 
 	// Seed the child (we don't need a process here — the point is credential revocation).
 	st.Insert(&childstore.Session{
@@ -243,12 +245,11 @@ func TestCloseCallsForgetBeforeRowDelete(t *testing.T) {
 	})
 
 	// Issue a credential so Forget has something to wipe.
-	_, err := reg.IssueCredential(childID)
-	c.Require().NoError(err)
+	cred := issueDarajaTestCredential(t, darajapool.New(reg), childID)
 
 	// Close: Forget must run while the row is still present.
-	err = ctrl.Close(childID)
-	c.Require().NoError(err, "close")
+	c.Require().NoError(ctrl.Close(childID), "close")
+	c.False(reg.CheckCredential(cred, childID), "credential still valid after Close")
 
 	// Row is gone — that's expected. What matters is Forget ran BEFORE Delete.
 	// Since we can't observe the interleaving directly, we verify the
@@ -293,4 +294,27 @@ func TestLabelIsIdempotent(t *testing.T) {
 
 	snap, _ = st.Get(childID)
 	c.Eq("", snap.Labels[darajaStateLabel], "triple reconnect: label")
+}
+
+// Obtain a credential through the same Ticket upgrade as a real host. These
+// registry tests need the 101 but not a usable inverted relay.
+func issueDarajaTestCredential(t *testing.T, pool *darajapool.Pool, childID string) string {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	ticket, err := pool.Reg().MintTicket(childID)
+	ck.NoError(err)
+	srv := httptest.NewServer(pool.UpgradeHandler())
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	ck.NoError(err)
+	defer conn.Close()
+	ck.NoError(conn.SetDeadline(time.Now().Add(time.Second)))
+	hdr := http.Header{"Authorization": {"Ticket " + ticket}}
+	_, response, err := upgradeconn.Dial(conn, upgradeconn.Daraja, addr, hdr)
+	ck.NoError(err)
+	cred := response.Get(upgradeconn.HeaderCredential)
+	ck.NotEq("", cred)
+	ck.True(pool.Reg().CheckCredential(cred, childID), "fixture credential was not admitted")
+	return cred
 }

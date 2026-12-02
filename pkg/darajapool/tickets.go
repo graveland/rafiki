@@ -62,40 +62,6 @@ func (r *Registry) MintTicket(childID string) (string, error) {
 	return tk, nil
 }
 
-// RedeemTicket consumes a ticket. One-shot: replaying one must not authenticate
-// a second daraja onto the same child.
-func (r *Registry) RedeemTicket(ticket string) (string, bool) {
-	if ticket == "" {
-		return "", false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	id, ok := r.tickets[ticket]
-	if ok {
-		delete(r.tickets, ticket)
-	}
-	return id, ok
-}
-
-func (r *Registry) RevokeTicket(ticket string) {
-	r.mu.Lock()
-	delete(r.tickets, ticket)
-	r.mu.Unlock()
-}
-
-// IssueCredential replaces any credential this child had, so the newest
-// connection is the only one that can come back.
-func (r *Registry) IssueCredential(childID string) (string, error) {
-	cred, err := newSecret()
-	if err != nil {
-		return "", err
-	}
-	r.mu.Lock()
-	r.creds[childID] = cred
-	r.mu.Unlock()
-	return cred, nil
-}
-
 // CheckCredential reports whether cred is childID's current credential.
 //
 // Constant-time compare: this is a bearer secret presented by an unauthenticated

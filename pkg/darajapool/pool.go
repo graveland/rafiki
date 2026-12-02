@@ -70,9 +70,9 @@ type Pool struct {
 	relayHolders map[string]*relayHolder // childID → relay holder (owned here)
 
 	// replay is the belt of events broadcast while no subscriber was attached
-	// (see relay.go's belt doc comment). Guarded by mu; lock order is always
-	// holder.mu → mu, never the reverse (RelayFor's stale-holder stop runs
-	// outside the lock for exactly this reason).
+	// (see relay.go's belt doc comment). Guarded by Pool.mu. Lock order is
+	// holder.mu → Pool.mu → Registry.mu. RelayFor only reads the installed
+	// pair; teardown stops holders outside Pool.mu.
 	replay map[string][]fanEvent
 
 	onConnectMu    sync.Mutex

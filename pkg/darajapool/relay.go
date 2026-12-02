@@ -386,9 +386,9 @@ func (p *Pool) takeReplayFor(childID, credential string) []fanEvent {
 // the usual "holder torn down" signal that makes Runner.pump re-Watch. Only
 // events that were never delivered to anyone are here, so this is the last
 // copy that will ever exist for them.
-func (p *Pool) takeReplayChan(childID string, digest [sha256.Size]byte) (<-chan *fanEvent, bool) {
+func (p *Pool) takeReplayChan(childID string, digest *[sha256.Size]byte) (<-chan *fanEvent, bool) {
 	p.mu.Lock()
-	if digest != ([sha256.Size]byte{}) && !p.reg.isLaunch(childID, digest) {
+	if digest != nil && !p.reg.isLaunch(childID, *digest) {
 		p.mu.Unlock()
 		return nil, false
 	}
@@ -431,14 +431,14 @@ func (p *Pool) DropReplay(childID string) {
 // both in one snapshot avoids mistaking a concurrent reconnect for a missing
 // holder and starting a second Relay on an old client's transport.
 func (p *Pool) RelayFor(childID string) (*relayHolder, error) {
-	return p.relayForLaunch(childID, [sha256.Size]byte{})
+	return p.relayForLaunch(childID, nil)
 }
 
-func (p *Pool) relayForLaunch(childID string, digest [sha256.Size]byte) (*relayHolder, error) {
+func (p *Pool) relayForLaunch(childID string, digest *[sha256.Size]byte) (*relayHolder, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	lc, holder := p.conns[childID], p.relayHolders[childID]
-	if lc == nil || holder == nil || holder.client != lc.daraja || (digest != ([sha256.Size]byte{}) && lc.digest != digest) {
+	if lc == nil || holder == nil || holder.client != lc.daraja || (digest != nil && lc.digest != *digest) {
 		return nil, fmt.Errorf("daraja %s: %w", childID, ErrDarajaLost)
 	}
 	return holder, nil
@@ -449,10 +449,10 @@ func (p *Pool) relayForLaunch(childID string, digest [sha256.Size]byte) (*relayH
 // callable many times across the child's life; closing the request side here
 // was a leftover from an earlier one-shot design and made a second Send fail.
 func (p *Pool) Send(childID string, data []byte) error {
-	return p.sendForLaunch(childID, [sha256.Size]byte{}, data)
+	return p.sendForLaunch(childID, nil, data)
 }
 
-func (p *Pool) sendForLaunch(childID string, digest [sha256.Size]byte, data []byte) error {
+func (p *Pool) sendForLaunch(childID string, digest *[sha256.Size]byte, data []byte) error {
 	holder, err := p.relayForLaunch(childID, digest)
 	if err != nil {
 		return err
@@ -472,10 +472,10 @@ func (p *Pool) sendForLaunch(childID string, digest [sha256.Size]byte, data []by
 // permanently-gone connection. Otherwise the error propagates and the
 // pump's retry loop keeps trying (the reconnect contract).
 func (p *Pool) Watch(childID string) (<-chan *fanEvent, func(), error) {
-	return p.watchLaunch(childID, [sha256.Size]byte{})
+	return p.watchLaunch(childID, nil)
 }
 
-func (p *Pool) watchLaunch(childID string, digest [sha256.Size]byte) (<-chan *fanEvent, func(), error) {
+func (p *Pool) watchLaunch(childID string, digest *[sha256.Size]byte) (<-chan *fanEvent, func(), error) {
 	holder, err := p.relayForLaunch(childID, digest)
 	if err == nil {
 		subCh, unsub := holder.subscribe()
@@ -545,9 +545,7 @@ func (p *Pool) shutdownRunner(ctx context.Context, childID string, digest [sha25
 	// A completed Shutdown must not block a subsequent launch while the
 	// old socket is still open. On failure, closing also forces a redial:
 	// the retired host receives 401 and stops its local subprocess.
-	if digest != ([sha256.Size]byte{}) {
-		p.disconnect(childID, lc)
-	}
+	p.disconnect(childID, lc)
 	return code, signal, err
 }
 

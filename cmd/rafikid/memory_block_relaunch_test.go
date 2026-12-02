@@ -310,7 +310,9 @@ func TestMemoryBlockDarajaAbortUsesLaunchConfiguration(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("daraja did not connect")
 			}
-			ch, err := child.Spawn(t.Context(), child.SpawnSpec{ChildID: id, Cwd: t.TempDir(), Provider: child.ClaudeProvider{}, Runner: &darajaClaudeRunner{Runner: darajapool.NewRunner(c.darajaPool, id), mcpConfigured: params.ProxyUrl != ""}})
+			runner, err := darajapool.NewRunner(c.darajaPool, id)
+			ck.NoError(err)
+			ch, err := child.Spawn(t.Context(), child.SpawnSpec{ChildID: id, Cwd: t.TempDir(), Provider: child.ClaudeProvider{}, Runner: &darajaClaudeRunner{Runner: runner, mcpConfigured: params.ProxyUrl != ""}})
 			ck.NoError(err)
 			defer func() {
 				_, err := ch.Shutdown(time.Second, time.Second)

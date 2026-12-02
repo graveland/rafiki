@@ -172,13 +172,11 @@ func TestUnknownTicketIsRefusedTerminally(t *testing.T) {
 // a daraja claiming to be c2.
 func TestWrongChildCredentialIsRefused(t *testing.T) {
 	c := assert.NewCollecting(t)
-	reg := NewRegistry()
-	cred, err := reg.IssueCredential("c1")
-	c.Require().NoError(err, "issue credential")
-	pool := New(reg)
+	pool := New(NewRegistry())
+	cred := newReplayGeneration(t, pool, "c1").credential
 	addr := servePoolOnTCP(t, pool)
 
-	_, _, err = dialUpgrade(t, addr, bearerHeader("c2", cred))
+	_, _, err := dialUpgrade(t, addr, bearerHeader("c2", cred))
 	var ref *upgradeconn.Refused
 	c.Require().True(errors.As(err, &ref), "expected *upgradeconn.Refused, got %v", err)
 	c.Eq(http.StatusUnauthorized, ref.Status, "status")
@@ -221,13 +219,11 @@ func TestUpgradeRotatedCredentialInvalidatesThePrevious(t *testing.T) {
 // keys credentials by child — so the upgrade is refused 401.
 func TestUpgradeBearerWithoutChildIdIs401(t *testing.T) {
 	c := assert.NewCollecting(t)
-	reg := NewRegistry()
-	cred, err := reg.IssueCredential("c1")
-	c.Require().NoError(err, "issue credential")
-	pool := New(reg)
+	pool := New(NewRegistry())
+	cred := newReplayGeneration(t, pool, "c1").credential
 	addr := servePoolOnTCP(t, pool)
 
-	_, _, err = dialUpgrade(t, addr, bearerHeader("", cred))
+	_, _, err := dialUpgrade(t, addr, bearerHeader("", cred))
 	var ref *upgradeconn.Refused
 	c.Require().True(errors.As(err, &ref), "expected *upgradeconn.Refused, got %v", err)
 	c.Eq(http.StatusUnauthorized, ref.Status, "status")
@@ -252,9 +248,6 @@ func TestUpgradeEnrollSchemeIsRefused(t *testing.T) {
 func TestEvictRemovesConnection(t *testing.T) {
 	c := assert.NewCollecting(t)
 	reg := NewRegistry()
-	_ = New(reg) // pool created but we test removeLive directly
-
-	_, _ = reg.IssueCredential("c1")
 
 	p := &Pool{reg: reg, conns: make(map[string]*liveConn)}
 	lc := &liveConn{}
@@ -277,16 +270,17 @@ func TestDisplacedConnectionDoesNotReportDisconnect(t *testing.T) {
 	// Directly exercise installLive / removeLive identity semantics
 	// (mirroring execpool's TestHandleConnExitDoesNotEvictAReplacement).
 
-	dispConn := &liveConn{done: make(chan struct{})}
-	newConn := &liveConn{done: make(chan struct{})}
+	first := newReplayGeneration(t, pool, "c1")
+	dispConn := &liveConn{digest: first.digest, done: make(chan struct{})}
+	newConn := &liveConn{digest: first.digest, done: make(chan struct{})}
 
 	// Install first connection directly (bypassing handleConn)
 	pool.conns["c1"] = dispConn
 
 	// installLive replaces it with newConn and tears down the old one
-	cred, err := reg.IssueCredential("c1")
+	next, _, err := reg.rotate(upgradeconn.SchemeBearer, first.credential, "c1")
 	c.Require().NoError(err)
-	c.True(pool.installLive(relayIdentity{childID: "c1", credential: cred}, newConn, nil))
+	c.True(pool.installLive(next, newConn, nil))
 
 	// Verify newConn is live
 	c.Require().Eq(newConn, pool.conns["c1"], "expected newConn to be live after displacement")
@@ -388,9 +382,8 @@ func TestPoolEvictCleansUpRelayHolder(t *testing.T) {
 	reg := NewRegistry()
 	pool := New(reg)
 
-	_cred, _ := reg.IssueCredential("c1")
-	_ = _cred
-	pool.conns["c1"] = &liveConn{done: make(chan struct{})}
+	identity := newReplayGeneration(t, pool, "c1")
+	pool.conns["c1"] = &liveConn{digest: identity.digest, done: make(chan struct{})}
 	holder := newRelayHolder("c1", nil, nil)
 	pool.relayHolders["c1"] = holder
 

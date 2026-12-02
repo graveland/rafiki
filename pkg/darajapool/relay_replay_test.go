@@ -328,7 +328,7 @@ func TestDropReplayKillsTheBeltAndItCannotBeRevived(t *testing.T) {
 	// cannot be revived from anywhere.
 	_, _, err := pool.Watch("c1")
 	c.Error(err, "Watch after DropReplay served a belt; a killed child's frames must not be revivable")
-	_, ok := pool.takeReplayChan("c1", [32]byte{})
+	_, ok := pool.takeReplayChan("c1", nil)
 	c.False(ok, "takeReplayChan after DropReplay must find nothing")
 
 	// Idempotent: Kill, Close and Evict may all run for one child.
@@ -404,7 +404,7 @@ func TestScriptExitBeforeTheFirstSubscribeStillReachesTheRunner(t *testing.T) {
 	}
 	c.True(bufferedExited, "the exit was never buffered pre-subscribe — the test no longer reproduces the drop window")
 
-	r := NewRunner(pool, "c1")
+	r := mustRunner(t, pool, "c1")
 	_, stdoutR, _, err := r.Start()
 	c.NoError(err, "runner start")
 	defer stdoutR.Close()

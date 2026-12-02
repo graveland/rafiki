@@ -102,11 +102,14 @@ type Runner struct {
 
 // NewRunner binds to an already registered launch. Launch callers use the
 // result instead, so a concurrent change of the current launch cannot retarget it.
-func NewRunner(pool *Pool, childID string) *Runner {
+func NewRunner(pool *Pool, childID string) (*Runner, error) {
 	pool.reg.mu.Lock()
-	digest := pool.reg.generations[childID]
+	digest, ok := pool.reg.generations[childID]
 	pool.reg.mu.Unlock()
-	return newRunner(pool, childID, digest)
+	if !ok || digest == ([sha256.Size]byte{}) {
+		return nil, ErrDarajaLost
+	}
+	return newRunner(pool, childID, digest), nil
 }
 
 func newRunner(pool *Pool, childID string, digest [sha256.Size]byte) *Runner {
@@ -150,7 +153,7 @@ type darajaStdin struct {
 }
 
 func (s *darajaStdin) Write(p []byte) (int, error) {
-	if err := s.runner.pool.sendForLaunch(s.runner.childID, s.runner.digest, p); err != nil {
+	if err := s.runner.pool.sendForLaunch(s.runner.childID, &s.runner.digest, p); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -168,6 +171,9 @@ func (s *darajaStdin) Close() error { return s.runner.Terminate() }
 func (s *darajaStdin) StopsOnClose() bool { return true }
 
 func (r *Runner) Start() (io.WriteCloser, io.ReadCloser, io.ReadCloser, error) {
+	if r.digest == ([sha256.Size]byte{}) {
+		return nil, nil, nil, ErrDarajaLost
+	}
 	go r.pump()
 	return &darajaStdin{runner: r}, r.pr, r.sr, nil
 }
@@ -186,7 +192,7 @@ func (r *Runner) pump() {
 		default:
 		}
 
-		events, unsub, err := r.pool.watchLaunch(r.childID, r.digest)
+		events, unsub, err := r.pool.watchLaunch(r.childID, &r.digest)
 		if err != nil {
 			// No connection right now (e.g. mid-reconnect). WireDaraja's
 			// OnDisconnect callback already marked the child unreachable;

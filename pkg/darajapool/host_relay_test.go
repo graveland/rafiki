@@ -64,7 +64,7 @@ func TestRealHostScriptExitReachesTheRunner(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	r := NewRunner(pool, "c1")
+	r := mustRunner(t, pool, "c1")
 	_, stdoutR, stderrR, err := r.Start()
 	c.NoError(err, "runner start")
 

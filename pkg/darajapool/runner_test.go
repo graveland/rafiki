@@ -76,7 +76,7 @@ func TestRunnerRelaysStdoutFromWatchEvents(t *testing.T) {
 	pool, childID, teardown := connectFakeDaraja(t, stub)
 	defer teardown()
 
-	r := NewRunner(pool, childID)
+	r := mustRunner(t, pool, childID)
 	_, stdoutR, _, err := r.Start()
 	c.NoError(err, "Start")
 
@@ -102,7 +102,7 @@ func TestRunnerMarksResetPendingOnRestartedEvent(t *testing.T) {
 	pool, childID, teardown := connectFakeDaraja(t, stub)
 	defer teardown()
 
-	r := NewRunner(pool, childID)
+	r := mustRunner(t, pool, childID)
 	_, stdoutR, _, err := r.Start()
 	c.NoError(err, "Start")
 
@@ -128,7 +128,7 @@ func TestRunnerWaitReturnsOnExitedEvent(t *testing.T) {
 	pool, childID, teardown := connectFakeDaraja(t, stub)
 	defer teardown()
 
-	r := NewRunner(pool, childID)
+	r := mustRunner(t, pool, childID)
 	_, _, _, err := r.Start()
 	c.NoError(err, "Start")
 
@@ -155,7 +155,7 @@ func TestRunnerSurvivesADisconnectWithoutReportingExit(t *testing.T) {
 	pool, childID, teardown := connectFakeDaraja(t, stub)
 	defer teardown()
 
-	r := NewRunner(pool, childID)
+	r := mustRunner(t, pool, childID)
 	_, stdoutR, _, err := r.Start()
 	assert.NewAborting(t).NoError(err, "Start")
 
@@ -199,12 +199,14 @@ func TestRunnerTerminateCallsShutdownAndUnblocksWait(t *testing.T) {
 	pool, childID, teardown := connectFakeDaraja(t, stub)
 	defer teardown()
 
-	r := NewRunner(pool, childID)
+	r := mustRunner(t, pool, childID)
 	if _, _, _, err := r.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
 	c.NoError(r.Terminate(), "Terminate")
+	_, err := pool.ClientFor(childID)
+	c.ErrorIs(err, ErrDarajaLost, "Shutdown must detach the relay before returning")
 
 	waitDone := make(chan struct{})
 	var code int
@@ -233,7 +235,7 @@ func TestClosingStdinTriggersShutdownAndUnblocksWait(t *testing.T) {
 	pool, childID, teardown := connectFakeDaraja(t, stub)
 	defer teardown()
 
-	r := NewRunner(pool, childID)
+	r := mustRunner(t, pool, childID)
 	stdin, _, _, err := r.Start()
 	c.NoError(err, "Start")
 
@@ -259,7 +261,7 @@ func TestRunnerInterruptReturnsErrInterruptNotSupported(t *testing.T) {
 	pool, childID, teardown := connectFakeDaraja(t, stub)
 	defer teardown()
 
-	r := NewRunner(pool, childID)
+	r := mustRunner(t, pool, childID)
 	err := r.Interrupt()
 	assert.NewAborting(t).False(err != ErrInterruptNotSupported, "got %v, want ErrInterruptNotSupported", err)
 }
@@ -280,7 +282,7 @@ func TestRunnerRelaysScriptStderr(t *testing.T) {
 	pool, childID, teardown := connectFakeDaraja(t, stub)
 	defer teardown()
 
-	r := NewRunner(pool, childID)
+	r := mustRunner(t, pool, childID)
 	_, stdoutR, stderrR, err := r.Start()
 	c.NoError(err, "Start")
 
@@ -341,7 +343,8 @@ func TestDisconnectOfTheLastConnectionFiresOnDisconnect(t *testing.T) {
 func TestRunnerReportsExitWhenDarajaStaysLost(t *testing.T) {
 	c := assert.NewAborting(t)
 	pool := New(NewRegistry())
-	r := NewRunner(pool, "c-gone")
+	newReplayGeneration(t, pool, "c-gone")
+	r := mustRunner(t, pool, "c-gone")
 	r.lostGrace = 200 * time.Millisecond
 	_, _, _, err := r.Start()
 	c.NoError(err, "Start")
@@ -364,7 +367,8 @@ func TestRunnerFiresOnLostBeforeReportingExit(t *testing.T) {
 	pool := New(NewRegistry())
 	lost := make(chan string, 1)
 	pool.OnLost(func(id string) { lost <- id })
-	r := NewRunner(pool, "c-lost")
+	newReplayGeneration(t, pool, "c-lost")
+	r := mustRunner(t, pool, "c-lost")
 	r.lostGrace = 100 * time.Millisecond
 	_, _, _, err := r.Start()
 	c.NoError(err, "Start")
@@ -385,4 +389,21 @@ func TestRunnerFiresOnLostBeforeReportingExit(t *testing.T) {
 	default:
 		t.Fatal("OnLost must have fired before the exit was reported")
 	}
+}
+
+func mustRunner(t *testing.T, pool *Pool, childID string) *Runner {
+	t.Helper()
+	r, err := NewRunner(pool, childID)
+	assert.NewAborting(t).NoError(err)
+	return r
+}
+
+func TestRunnerRefusesMissingLaunchGeneration(t *testing.T) {
+	ck := assert.NewAborting(t)
+	pool := New(NewRegistry())
+	r, err := NewRunner(pool, "unknown")
+	ck.ErrorIs(err, ErrDarajaLost)
+	ck.True(r == nil)
+	_, _, _, err = (LaunchResult{}).NewRunner(pool).Start()
+	ck.ErrorIs(err, ErrDarajaLost)
 }
