@@ -1011,8 +1011,10 @@ class Client:
 
         With section="index", text is only the index; stats still describe the
         full block. Set facts_error when gathering facts failed. The daemon
-        refuses more than four markers, 1,024 remotes, 512 KiB of aggregate
-        fact string data, or 1 KiB of facts_error text with invalid_argument.
+        rejects fact payloads exceeding four markers, 1,024 remotes, or
+        512 KiB of aggregate fact string data with invalid_argument.
+        The daemon truncates facts_error to at most 1 KiB of valid UTF-8
+        and can echo it in the response. Do not send paths or secrets.
         """
         req = _gen.control_pb.RenderMemoryRequest(
             facts=facts, facts_error=facts_error, section=section,

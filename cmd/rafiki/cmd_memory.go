@@ -612,6 +612,8 @@ func newMemoryRemoveCmd() *cobra.Command {
 
 type memoryProjectLookup func(context.Context, string) (*rafikiv1.MemoryProjectFacts, error)
 
+var errMemoryProjectFactsLimit = errors.New("workspace project facts exceed render limits")
+
 func newMemoryRenderCmd() *cobra.Command {
 	return newMemoryRenderCmdWithLookup(gatherMemoryProjectFacts)
 }
@@ -682,6 +684,8 @@ func runMemoryRender(cmd *cobra.Command, cwd, section string, lookup memoryProje
 			req.FactsError = context.Canceled.Error()
 		case errors.Is(err, projectctx.ErrFactsGitOutputLimit):
 			req.FactsError = projectctx.ErrFactsGitOutputLimit.Error()
+		case errors.Is(err, errMemoryProjectFactsLimit):
+			req.FactsError = errMemoryProjectFactsLimit.Error()
 		default:
 			req.FactsError = "could not gather workspace project facts"
 		}
@@ -744,6 +748,9 @@ func gatherMemoryProjectFacts(ctx context.Context, cwd string) (*rafikiv1.Memory
 	f, err := projectctx.LoadFacts(ctx, abs)
 	if err != nil {
 		return nil, err
+	}
+	if err := projectctx.ValidateRenderFacts(f); err != nil {
+		return nil, errMemoryProjectFactsLimit
 	}
 	facts := &rafikiv1.MemoryProjectFacts{
 		Cwd: f.Cwd, InGit: f.InGit, GitToplevel: f.GitToplevel,

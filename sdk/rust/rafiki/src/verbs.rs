@@ -58,8 +58,10 @@ impl Client {
 
     /// Preview the caller's memory block with project facts gathered locally.
     /// With `section = "index"`, text is index-only but stats cover the whole block.
-    /// The daemon refuses more than four markers, 1,024 remotes, 512 KiB of
-    /// aggregate fact string data, or 1 KiB of `facts_error` with `invalid_argument`.
+    /// The daemon rejects fact payloads exceeding four markers, 1,024 remotes,
+    /// or 512 KiB of aggregate fact string data with `invalid_argument`.
+    /// The daemon truncates `facts_error` to at most 1 KiB of valid UTF-8
+    /// and can echo it in the response. Do not send paths or secrets.
     pub async fn render_memory(
         &self,
         req: &pb::RenderMemoryRequest,

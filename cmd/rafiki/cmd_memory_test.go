@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -379,6 +381,64 @@ esac
 	req = <-stub.requests
 	ck.Eq("normal", req.GetFacts().GetGitConfigProject())
 	ck.Eq("", req.GetFactsError())
+}
+
+func TestMemoryRenderPromptFallsBackOnTooManyRemotes(t *testing.T) {
+	ck := assert.NewAborting(t)
+	const userBlock = "Project: none (user memories only).\n\nuser/note: user hook"
+	const projectBlock = "Project: sample\n\nuser/note: user hook\nproject/note: project hook"
+	const remoteURL = "https://example.test/sample.git"
+	const maxRemotes = 1024
+	stub, dir := memoryRenderPromptFixtureWithReply(t, 2, func(req *pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error) {
+		if len(req.GetFacts().GetRemotes()) > maxRemotes {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("too many remotes"))
+		}
+		if req.GetFacts() == nil && req.GetFactsError() != "" {
+			return connect.NewResponse(&pb.RenderMemoryResponse{Text: userBlock}), nil
+		}
+		return connect.NewResponse(&pb.RenderMemoryResponse{Text: projectBlock}), nil
+	})
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	output, err := exec.CommandContext(t.Context(), "git", "init", "--quiet", dir).CombinedOutput()
+	ck.NoError(err, "git init: %s", output)
+	configPath := filepath.Join(dir, ".git", "config")
+	base, err := os.ReadFile(configPath)
+	ck.NoError(err)
+	var config bytes.Buffer
+	config.Write(base)
+	config.WriteString("\n[rafiki]\n\tproject = sample\n")
+	for i := range maxRemotes {
+		fmt.Fprintf(&config, "[remote \"r%04d\"]\n\turl = %s\n", i, remoteURL)
+	}
+	validLen := config.Len()
+	config.WriteString("[remote \"overflow\"]\n\turl = https://user:dummy-secret@example.test/private.git\n")
+	ck.NoError(os.WriteFile(configPath, config.Bytes(), 0600))
+
+	out, stderr, err := runMemoryRenderPrompt(dir, gatherMemoryProjectFacts)
+	ck.NoError(err)
+	ck.Eq(userBlock, out)
+	ck.Eq("", stderr)
+	req := <-stub.requests
+	ck.True(req.GetFacts() == nil, "oversized facts must not send paths or remote URLs")
+	ck.Eq("workspace project facts exceed render limits", req.GetFactsError())
+
+	ck.NoError(os.WriteFile(configPath, config.Bytes()[:validLen], 0600))
+	out, stderr, err = runMemoryRenderPrompt(dir, gatherMemoryProjectFacts)
+	ck.NoError(err)
+	ck.Eq(projectBlock, out)
+	ck.Eq("", stderr)
+	req = <-stub.requests
+	ck.Eq("", req.GetFactsError())
+	facts := req.GetFacts()
+	ck.Eq(dir, facts.GetCwd())
+	ck.True(facts.GetInGit())
+	ck.Eq("sample", facts.GetGitConfigProject())
+	ck.Len(facts.GetRemotes(), maxRemotes)
+	for i, remote := range facts.GetRemotes() {
+		ck.Eq(fmt.Sprintf("r%04d", i), remote.GetName())
+		ck.Eq(remoteURL, remote.GetUrl())
+	}
 }
 
 func TestMemoryRenderPromptFallsBackWhileProjectLookupBlocked(t *testing.T) {

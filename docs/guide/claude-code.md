@@ -116,6 +116,7 @@ also sets `ENABLE_TOOL_SEARCH=false` whenever `--model` isn't an Anthropic id.
 
 The [SessionStart memory hook](recall.md#the-memory-block) asks the daemon to
 render only user memories if local project discovery fails for any reason,
-including a three-second timeout or a Git command emitting more than 64 KiB
-on either stdout or stderr. The hook adds only the rendered text to the
-prompt, not Git output or CLI diagnostics.
+including a three-second timeout, a Git command emitting more than 64 KiB
+on either stdout or stderr, or gathered project facts exceeding the render
+limits (for example, more than 1,024 remotes). The hook adds only the
+rendered text to the prompt, not Git output or CLI diagnostics.
