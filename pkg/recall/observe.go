@@ -63,7 +63,7 @@ func (s *observingStore) report(owner, path, name, op, child, body string, at ti
 }
 
 func (s *observingStore) write(owner, op string, w Writer, m Memory, err error) (Memory, error) {
-	if err == nil && !m.Unchanged && m.ReviewDisposition != ReviewPending {
+	if err == nil && !m.Unchanged && !m.PendingReview {
 		s.report(owner, m.Path, m.Name, op, w.ChildID, m.Body, time.Now())
 	}
 	return m, err
@@ -89,7 +89,7 @@ func (s *observingStore) MoveMemory(ctx context.Context, owner, fromPath, fromNa
 	if err == nil {
 		at := time.Now()
 		s.report(owner, fromPath, fromName, "delete", w.ChildID, "", at)
-		if m.ReviewDisposition != ReviewPending {
+		if !m.PendingReview {
 			s.report(owner, m.Path, m.Name, "move", w.ChildID, m.Body, at)
 		}
 	}

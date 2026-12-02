@@ -237,7 +237,7 @@ func proposeMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory
 	if err != nil {
 		return recall.Memory{}, mapMemoryWriteError(err)
 	}
-	out.ReviewDisposition = recall.ReviewPending
+	out.PendingReview = true
 	return out, nil
 }
 
