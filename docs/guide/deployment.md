@@ -802,38 +802,79 @@ and any diagnostic pending proposal). Use only a dedicated test credential
 if the upstream requires one. Do not point the recorder at production Claude
 profiles, prompts, or the production daemon.
 
-For each run choose an empty private record directory on local restricted
-storage. For an interactive launch the recorder can wrap the command:
+For each run create an empty private record directory on encrypted scratch
+storage excluded from backups and sync. Start the recorder in a separate
+terminal, without `--exec`:
 
 ```sh
 umask 077
 records=$(mktemp -d "${TMPDIR:-/tmp}/rafiki-memory-record.XXXXXX") &&
 chmod 700 "$records" &&
 rafikid proxy record --listen 127.0.0.1:0 \
-  --upstream "$SCRATCH_UPSTREAM" --record-dir "$records" \
-  --exec 'rafiki claude --url "$ANTHROPIC_BASE_URL"'
+  --upstream "${SCRATCH_UPSTREAM:?set the scratch upstream URL}" --record-dir "$records"
 ```
 
-Non-scripted `rafiki claude` uses the profile's proxy unless `--url` is
-explicit; it does not honor `ANTHROPIC_BASE_URL` on its own. Keep the
-SessionStart hook on the scratch Rafiki profile and verify its Control
-endpoint still reaches the scratch daemon (except in the unavailable cell).
-Do not substitute `--turn` or `--turn-file`: scripted mode replaces the
-native system prompt and cannot validate native directions or hook placement.
+For **both interactive and managed** launches, route the scratch daemon's
+Anthropic upstream to the recorder. In its isolated `providers.toml` (or set
+`RAFIKI_PROVIDERS` to the absolute path of that file), configure:
 
-For managed launches run the recorder without `--exec`, forwarding to
-`$SCRATCH_UPSTREAM`. In the scratch daemon's `providers.toml` (override with
-`RAFIKI_PROVIDERS`), set `base_url` under `[providers.anthropic]` to the recorder's
-announced `http://127.0.0.1:<port>` URL and start the scratch daemon with
-that configuration. The child must still hit the *normal daemon proxy*;
-do not route managed children around it. Use only the scratch upstream's
-dedicated test key in the scratch daemon's `ANTHROPIC_API_KEY` if needed.
+```toml
+default_provider = "anthropic"
 
-Capture a first turn and a resumed turn in each applicable cell. Check for
-nonempty matching `*-request.http` and `*-response.http` files for each
-expected turn (the response file marks a completed recording). An empty
-record directory, missing turn or incomplete pair is a failed capture,
-not a passing negative control.
+[providers.anthropic]
+kind = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+base_url = "http://127.0.0.1:<recorder-port>"
+```
+
+Use the recorder's announced port as `base_url` and start the scratch daemon
+with that file. Confirm the startup log says `provider registry loaded` and
+includes `anthropic`; stop on a registry load error, because the daemon falls
+back to its public defaults. Restrict scratch daemon egress to loopback so
+only the recorder can reach the approved upstream. Use an Anthropic model so
+its Messages proxy takes this route.
+Set the scratch Rafiki profile's `proxy` to the **daemon's** loopback proxy URL
+and its Control endpoint to the scratch daemon. Run plain interactive
+`rafiki claude` with that active profile. Non-scripted `rafiki claude` doesn't
+use `ANTHROPIC_BASE_URL` to select its proxy and it requires a successful
+`GET /healthz` there. The recorder handles only `POST /v1/messages`; pointing
+`--url` or the profile directly at it fails before Claude starts. Do not
+substitute `--turn` or `--turn-file`: scripted mode replaces the native system
+prompt and cannot validate native directions or hook placement. Keep the
+SessionStart hook on the scratch profile. For the unavailable-hook row, leave
+the daemon's Messages proxy reachable and point **only** the hook's scratch
+Control endpoint at a nonexistent socket.
+
+For an Anthropic model, interactive `--passthrough-auth=auto` uses the scratch
+Claude login as the upstream credential. For daemon-key requests (including
+managed launches using the daemon key), use only a dedicated scratch upstream
+key in the scratch daemon's `ANTHROPIC_API_KEY`, if required.
+
+Capture a first turn and a resumed turn in each applicable cell. After the
+recorder stops, check the output in the same shell using the per-run `records`
+value. Missing, empty or unmatched captures fail this shell check:
+
+```sh
+check_memory_capture() (
+  cd -- "${1:?missing scratch record directory}" || exit 1
+  found=0
+  for request in ./*-request.http; do
+    [ -f "$request" ] || continue
+    [ -s "$request" ] && [ -s "${request%-request.http}-response.http" ] || exit 1
+    found=1
+  done
+  for response in ./*-response.http; do
+    [ -f "$response" ] || continue
+    [ -s "$response" ] && [ -s "${response%-response.http}-request.http" ] || exit 1
+  done
+  [ "$found" -eq 1 ]
+)
+check_memory_capture "$records" || (printf '%s\n' 'Capture failed: no complete nonempty recording set' >&2; exit 1)
+```
+
+A failed check is not a passing negative control. A passing check is only a
+file-integrity prerequisite: verify a successful exchange for **each**
+expected turn and locate the markers in the request positions in the matrix.
 
 Use the native-enabled control as a baseline, then repeat with native memory
 disabled (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, and test the interactive
@@ -846,17 +887,19 @@ because it appears in the environment or settings.
 | Interactive Claude | Off, then installed | No Rafiki hook block with the hook off. With it on, exactly one block in the intended Claude hook context, not promoted into a user-authored instruction. Check both native directions and the native file marker separately. |
 | Managed Claude without memory tools | Installed | No launch memory block and no hook fallback; no native directions or file marker when native memory is disabled. |
 | Same-id managed resume; fresh eligible launch after an approval | Installed | Resume keeps its original block; fresh launch has the newly approved marker. Pending preview text never appears in either request. |
-| Interactive Claude with the daemon unavailable | Installed | Hook fails quiet: no partial instructions or diagnostics on hook stdout. Native-memory behavior follows the independent Claude setting. |
+| Interactive Claude with the hook Control endpoint unavailable | Installed | Hook fails quiet: no partial instructions or diagnostics on hook stdout. Native-memory behavior follows the independent Claude setting. |
 
 Retain only a sanitised matrix of versions, modes, request positions, marker
 counts, and pass/fail. Treat raw HTTP recordings as secret-bearing even when
 known credential headers are digested: bodies and other metadata may contain
 private data. No raw captures in commits, tickets, chat, or build artifacts.
 After recording the sanitised result (including failures), stop the recorder,
-verify `$records` is the private scratch directory created for this run, and
-manually remove it with `rm -rf -- "${records:?missing scratch record directory}"`.
-Use encrypted scratch storage excluded from backups and sync; unlinking is
-not secure erasure of SSD blocks or snapshots.
+confirm `$records` still names the private directory created for this run
+and is not a symlink. Manually remove only the recorded request/response
+files you inspected, then use `rmdir -- "$records"` (it refuses a nonempty
+directory). If other files are present, inspect them instead of recursively
+removing the directory. Unlinking is not secure erasure of SSD blocks or
+snapshots.
 Automated fake-provider acceptance is not evidence that the real Claude client
 obeys this matrix.
 

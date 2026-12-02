@@ -247,20 +247,8 @@ func TestMemoryLifecycleAdmission(t *testing.T) {
 	}
 	_, err = h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: "user.moved", Name: "ordinary"})))
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
-	// Ownerless UDS has no lift-free owner authority; the owner-bound child
-	// must succeed lift-free on the same unchanged ordinary ID.
-	noLift := &pb.DeleteMemoriesRequest{Ids: []string{ordinaryID}, LiftCaps: new(false)}
-	_, err = h.c.DeleteMemories(h.ctx, connect.NewRequest(noLift))
-	var ownerErr *connect.Error
-	ck.True(errors.As(err, &ownerErr), "anonymous lift-free delete must refuse: %v", err)
-	switch ownerErr.Code() {
-	case connect.CodeInvalidArgument: // lifecycle store owner check
-		ck.Eq(recall.ErrNoOwner.Error(), ownerErr.Message())
-	default: // legacy Control owner check before the lifecycle port is wired
-		ck.Eq(connect.CodePermissionDenied, ownerErr.Code(), "%v", err)
-		ck.Eq(recall.ErrInvalidScope.Error(), ownerErr.Message())
-	}
-	deleted, err := h.c.DeleteMemories(h.ctx, authorize(child, connect.NewRequest(noLift)))
+	// The owner-bound child must succeed lift-free on the same unchanged ID.
+	deleted, err := h.c.DeleteMemories(h.ctx, authorize(child, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: []string{ordinaryID}, LiftCaps: new(false)})))
 	ck.NoError(err)
 	ck.Eq(int32(1), deleted.Msg.GetDeleted())
 	// A user token identifies an agent on MCP, but a human on Control.
@@ -296,6 +284,159 @@ func TestMemoryLifecycleAdmission(t *testing.T) {
 	ck.NoError(err)
 	_, err = h.approve(h.token, p)
 	memoryReason(t, err, protocol.ErrMemoryStaleReview)
+}
+
+// Exercise the documented interactive route and the actual documented shell
+// validator, using only synthetic bytes and loopback endpoints. The stand-in
+// does not run native Claude hooks or generate a native Claude system prompt.
+func TestMemoryLifecycleAdmissionRecorderRouting(t *testing.T) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	upstream := newProxyRecordUpstream(t)
+	records := filepath.Join(t.TempDir(), "records")
+	rec := startProxyRecordProcess(t, daemonBinary(), newRecorderEnv(t), records, upstream.URL)
+	recorderURL := "http://" + rec.host
+	// Prevent even a registry-load regression from dialing public endpoints:
+	// the Messages transport uses ProxyFromEnvironment and bypasses loopback.
+	deny := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "fixture denies non-loopback egress", http.StatusForbidden)
+	}))
+	t.Cleanup(deny.Close)
+	doc, err := os.ReadFile(filepath.Join(repoRoot, "docs/guide/deployment.md"))
+	ck.NoError(err)
+	_, recipe, found := strings.Cut(string(doc), "### Claude request capture release gate")
+	ck.True(found)
+	_, config, found := strings.Cut(recipe, "\n```toml\n")
+	ck.True(found)
+	config, _, found = strings.Cut(config, "\n```")
+	ck.True(found)
+	ck.True(strings.Contains(config, "http://127.0.0.1:<recorder-port>"))
+	config = strings.ReplaceAll(config, "http://127.0.0.1:<recorder-port>", recorderURL)
+	providers := filepath.Join(t.TempDir(), "providers.toml")
+	ck.NoError(os.WriteFile(providers, []byte(config), 0600))
+	h := newLifecycleHarness(t, "RAFIKI_PROVIDERS="+providers, "ANTHROPIC_API_KEY=synthetic-recorder-key", "HTTP_PROXY="+deny.URL, "HTTPS_PROXY="+deny.URL, "NO_PROXY=", "http_proxy=", "https_proxy=", "no_proxy=")
+	ck.NotStrContains(h.d.stderr.String(), "could not load provider registry")
+	_, validator, found := strings.Cut(recipe, "\n```sh\ncheck_memory_capture()")
+	ck.True(found, "documented capture check must be executable")
+	validator, _, found = strings.Cut(validator, "\n```")
+	ck.True(found, "unterminated capture check fence")
+	checkCapture := func(wantOK bool) {
+		t.Helper()
+		cmd := exec.CommandContext(h.ctx, "/bin/sh", "-c", "records=$1\ncheck_memory_capture()"+validator, "capture-check", records)
+		out, err := cmd.CombinedOutput()
+		if wantOK {
+			ck.NoError(err, "%s", out)
+			return
+		}
+		var status *exec.ExitError
+		ck.True(errors.As(err, &status), "expected failed capture check: %v", err)
+		ck.Eq(1, status.ExitCode())
+		ck.StrContains(string(out), "Capture failed:")
+	}
+	checkCapture(false) // no exchange; /healthz is not recorded as an exchange
+	marker := "synthetic-recorder-routing-" + uniqueSuffix()
+	fakeBin := t.TempDir()
+	ck.NoError(os.WriteFile(filepath.Join(fakeBin, "claude"), fmt.Appendf(nil, `#!/bin/sh
+set -eu
+[ "$ANTHROPIC_BASE_URL" = %q ]
+printf 'Authorization: Bearer %%s\n' "$ANTHROPIC_AUTH_TOKEN" | \
+/usr/bin/curl -q --silent --show-error --fail-with-body --max-time 5 --noproxy '*' \
+  -H @- \
+  -H 'Content-Type: application/json' -H 'anthropic-version: 2023-06-01' \
+  --data-binary '{"model":"%s","max_tokens":8,"messages":[{"role":"user","content":"%s"}]}' \
+  "$ANTHROPIC_BASE_URL/v1/messages"
+`, h.d.proxyURL, proxyRecordModelJSON, marker), 0700))
+	run := func(extra ...string) ([]byte, error) {
+		t.Helper()
+		dir := t.TempDir()
+		cmd := cliCmdIn(t, h.d, dir, append([]string{"claude", "--passthrough-auth=off"}, extra...)...)
+		profile := filepath.Join(dir, "rafiki", "profiles.toml")
+		ck.NoError(os.WriteFile(profile, fmt.Appendf(nil, "[profile.it]\nsocket = %q\nproxy = %q\n", h.d.socketPath, h.d.proxyURL), 0600))
+		writeProfileToken(t, dir, h.token)
+		// Restrict PATH to the fake: even a failed fixture cannot exec live Claude.
+		cmd.Env = append(cmd.Env, "PATH="+fakeBin, "HOME="+t.TempDir(), "ANTHROPIC_BASE_URL="+recorderURL,
+			"ANTHROPIC_API_KEY=", "ANTHROPIC_AUTH_TOKEN=", "OPENAI_API_KEY=", "OPENROUTER_API_KEY=", "OTEL_SDK_DISABLED=true")
+		cmd.Dir = t.TempDir()
+		return cmd.CombinedOutput()
+	}
+	output, err := run("--url", recorderURL)
+	ck.Error(err)
+	ck.StrContains(string(output), "returned 404 Not Found from /healthz")
+	checkCapture(false)
+	output, err = run() // profile daemon healthz, then daemon -> recorder -> fake upstream
+	ck.NoError(err, "%s", output)
+	ck.StrContains(string(output), proxyRecordJSONBody)
+	ck.Eq(1, upstream.count())
+	ck.StrContains(string(upstream.requests()[0].body), marker)
+	ck.NoError(rec.stop(t))
+	checkCapture(true)
+	requests, err := filepath.Glob(filepath.Join(records, "*-request.http"))
+	ck.NoError(err)
+	ck.Len(requests, 1)
+	raw, err := os.ReadFile(requests[0])
+	ck.NoError(err)
+	ck.StrContains(string(raw), marker)
+	response := strings.TrimSuffix(requests[0], "-request.http") + "-response.http"
+	ck.NoError(os.Truncate(response, 0))
+	checkCapture(false)
+	ck.NoError(os.Remove(response))
+	checkCapture(false)
+}
+
+// Unlike the ordinary admission checks, this case deliberately fails when the
+// lifecycle port is not mounted. A named-human lift must commit via that port.
+func TestMemoryLifecycleAdmissionMountedBulk(t *testing.T) {
+	h := newLifecycleHarness(t)
+	ck := assert.NewAborting(t)
+	putRecallMemory(t, h.c, h.ctx, h.token, "user.notes", "lift", "ordinary named lift positive")
+	row, err := h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: "user.notes", Name: "lift"})))
+	ck.NoError(err)
+	id := row.Msg.GetMemory().GetId()
+	_, err = h.c.DeleteMemories(h.ctx, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: []string{id}, LiftCaps: new(false)}))
+	var ce *connect.Error
+	ck.True(errors.As(err, &ce), "the mounted adapter must refuse ownerless bulk delete: %v", err)
+	ck.Eq(connect.CodeInvalidArgument, ce.Code())
+	ck.Eq(recall.ErrNoOwner.Error(), ce.Message())
+	_, err = h.c.DeleteMemories(h.ctx, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: []string{id}, LiftCaps: new(true)}))
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%v", err)
+	deleted, err := h.c.DeleteMemories(h.ctx, authorize(h.token, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: []string{id}, LiftCaps: new(true)})))
+	ck.NoError(err)
+	ck.Eq(int32(1), deleted.Msg.GetDeleted())
+	batch := deleted.Msg.GetBatchId()
+	ck.NotEq("", batch)
+	trash, err := h.c.ListMemoryTrash(h.ctx, authorize(h.token, connect.NewRequest(&pb.ListMemoryTrashRequest{BatchId: &batch})))
+	ck.NoError(err)
+	ck.Len(trash.Msg.GetEntries(), 1)
+	ck.Eq(id, trash.Msg.GetEntries()[0].GetId())
+}
+
+func TestMemoryLifecycleAdmissionHumanProtectedMoveDelete(t *testing.T) {
+	h := newLifecycleHarness(t)
+	ck := assert.NewAborting(t)
+	const source, dest = "source", "destination"
+	marker := "human-control-move-" + uniqueSuffix()
+	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, source, marker)
+	moved, err := h.c.MoveMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.MoveMemoryRequest{FromPath: lifecyclePath, FromName: source, ToPath: lifecyclePath, ToName: dest})))
+	ck.NoError(err)
+	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_UNSPECIFIED, moved.Msg.GetReviewDisposition())
+	ck.Eq(marker, moved.Msg.GetMemory().GetBody())
+	get := func(name string) (*connect.Response[pb.GetMemoryResponse], error) {
+		return h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: lifecyclePath, Name: name})))
+	}
+	_, err = get(source)
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err))
+	live, err := get(dest)
+	ck.NoError(err)
+	ck.Eq(marker, live.Msg.GetMemory().GetBody())
+	ck.Len(h.pending(t, h.token), 0)
+	ck.StrContains(h.block(t, h.spawn(t, h.token, "claude")).Body, marker)
+	deleted, err := h.c.DeleteMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.DeleteMemoryRequest{Path: lifecyclePath, Name: dest})))
+	ck.NoError(err)
+	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_UNSPECIFIED, deleted.Msg.GetReviewDisposition())
+	_, err = get(dest)
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err))
+	ck.Len(h.pending(t, h.token), 0)
+	ck.NotStrContains(h.block(t, h.spawn(t, h.token, "claude")).Body, marker)
 }
 
 func TestMemoryLifecycleFreshResume(t *testing.T) {
@@ -378,30 +519,18 @@ func TestMemoryLifecycleFreshResume(t *testing.T) {
 			fresh := check(claude)
 			prompt := func(dump claudeDump) string { return lifecyclePrompt(t, dump) }
 			ck.StrContains(prompt(h.launch(t, claude, "")), fresh.Body)
-			checkRequest := func(child string) {
+			sendRequest := func(child string) string {
 				t.Helper()
-				_, err := h.c.Send(h.ctx, authorize(h.token, connect.NewRequest(&pb.SendRequest{ChildId: child, Mode: pb.SendMode_SEND_MODE_PROMPT, Blocks: []*pb.ContentBlock{{Block: &pb.ContentBlock_Text{Text: &pb.TextBlock{Text: "send a synthetic acceptance request"}}}}})))
+				marker := "memory-lifecycle-request-" + child + "-" + uniqueSuffix()
+				_, err := h.c.Send(h.ctx, authorize(h.token, connect.NewRequest(&pb.SendRequest{ChildId: child, Mode: pb.SendMode_SEND_MODE_PROMPT, Blocks: []*pb.ContentBlock{{Block: &pb.ContentBlock_Text{Text: &pb.TextBlock{Text: marker}}}}})))
 				ck.NoError(err)
-				select {
-				case system := <-systems:
-					ck.NotStrContains(system, beforeText)
-					ck.NotStrContains(system, foreign)
-					ck.StrContains(system, "background hook")
-					if disabled {
-						ck.NotStrContains(system, approved)
-					} else {
-						ck.Eq(1, strings.Count(system, approved))
-					}
-				case <-time.After(8 * time.Second):
-					t.Fatal("fundi did not send its request to the loopback fake provider")
-				}
+				return marker
 			}
 			freshFundi := h.spawn(t, h.token, "fundi", func(req *pb.SpawnRequest) {
 				req.Cwd = cwd
 				req.ExtraArgs = nil // exercise the HTTP sender instead of --fake-turns
 			})
 			check(freshFundi)
-			checkRequest(freshFundi)
 			fork := h.spawn(t, h.token, "fundi", func(req *pb.SpawnRequest) {
 				req.Cwd = cwd
 				req.ForkFrom = &pb.SpawnRequest_ForkFrom{ChildId: fundiSource}
@@ -409,7 +538,26 @@ func TestMemoryLifecycleFreshResume(t *testing.T) {
 			})
 			ck.NotEq(fundiSource, fork)
 			check(fork)
-			checkRequest(fork)
+			wantRequests := map[string]bool{sendRequest(freshFundi): true, sendRequest(fork): true}
+			deadline := time.NewTimer(8 * time.Second)
+			defer deadline.Stop()
+			for len(wantRequests) > 0 {
+				select {
+				case seen := <-systems:
+					ck.True(wantRequests[seen.marker], "unexpected or duplicate fundi request marker %q", seen.marker)
+					delete(wantRequests, seen.marker)
+					ck.NotStrContains(seen.system, beforeText)
+					ck.NotStrContains(seen.system, foreign)
+					ck.StrContains(seen.system, "background hook")
+					if disabled {
+						ck.NotStrContains(seen.system, approved)
+					} else {
+						ck.Eq(1, strings.Count(seen.system, approved))
+					}
+				case <-deadline.C:
+					t.Fatalf("missing loopback fundi requests for %v", wantRequests)
+				}
+			}
 			ck.EqDeep(fundiBefore, h.block(t, fundiSource))
 			other := h.block(t, spawn(h.other, "claude"))
 			ck.NotStrContains(other.Body, approved)
@@ -451,24 +599,35 @@ func TestMemoryLifecycleFreshResume(t *testing.T) {
 }
 
 // Observe only the system field in memory; no recording, real endpoint or key.
-func lifecycleFundiProvider(t *testing.T) (string, <-chan string) {
+type lifecycleFundiRequest struct{ marker, system string }
+
+func lifecycleFundiProvider(t *testing.T) (string, <-chan lifecycleFundiRequest) {
 	t.Helper()
-	systems := make(chan string, 8)
+	systems := make(chan lifecycleFundiRequest, 8)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" {
 			http.NotFound(w, r)
 			return
 		}
 		var request struct {
-			System json.RawMessage
-			Stream bool
+			System   json.RawMessage
+			Stream   bool
+			Messages []struct{ Content []struct{ Text string } }
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&request); err != nil {
 			http.Error(w, "invalid synthetic request", http.StatusBadRequest)
 			return
 		}
+		marker := ""
+		if len(request.Messages) != 0 {
+			for _, block := range request.Messages[len(request.Messages)-1].Content {
+				if strings.HasPrefix(block.Text, "memory-lifecycle-request-") {
+					marker = block.Text
+				}
+			}
+		}
 		select {
-		case systems <- string(request.System):
+		case systems <- lifecycleFundiRequest{marker: marker, system: string(request.System)}:
 		default:
 			http.Error(w, "too many synthetic requests", http.StatusTooManyRequests)
 			return
@@ -1001,6 +1160,10 @@ func TestMemoryLifecycleTaskRenameRestoreAsConsumed(t *testing.T) {
 	_, err = h.c.DeleteMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.DeleteMemoryRequest{Path: dstPath, Name: dstName})))
 	ck.NoError(err)
 	_, err = restore(as)
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
+	_, err = restore(&pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_Id{Id: srcID}})
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
+	_, err = get(srcPath, srcName)
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
 	_, err = get(dstPath, dstName)
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
