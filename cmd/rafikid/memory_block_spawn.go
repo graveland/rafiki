@@ -30,16 +30,6 @@ type projectFactsFetcher interface {
 
 type projectFactsLookup func(context.Context) (projectctx.Facts, error)
 
-// projectFactsWithMachine stamps the admitted executor's machine label, never
-// an executor ID or an unchecked peer-provided name.
-func projectFactsWithMachine(lookup projectFactsLookup, machine string) projectFactsLookup {
-	return func(ctx context.Context) (projectctx.Facts, error) {
-		facts, err := lookup(ctx)
-		facts.MachineName = machine
-		return facts, err
-	}
-}
-
 func fetchProjectFacts(ctx context.Context, client any) (projectctx.Facts, error) {
 	if pf, ok := client.(projectFactsFetcher); ok {
 		return pf.ProjectFacts(ctx)
@@ -226,9 +216,11 @@ func (c *Controller) fundiSpawnMemoryBlock(ctx context.Context, req protocol.Spa
 			// An unreadable row is not evidence that the source is native.
 			if known {
 				containerSource = row.Isolation == "container"
-				lookup = projectFactsWithMachine(func(ctx context.Context) (projectctx.Facts, error) {
-					return be.projectFactsOn(ctx, id, ws)
-				}, row.Labels["machine"])
+				lookup = func(ctx context.Context) (projectctx.Facts, error) {
+					facts, err := be.projectFactsOn(ctx, id, ws)
+					facts.MachineName = row.Labels["machine"]
+					return facts, err
+				}
 			}
 		}
 	} else if c.execPool == nil {
