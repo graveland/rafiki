@@ -1,5 +1,24 @@
 -- No adoption or body rewrite. Validation intentionally refuses legacy empty
 -- live instruction keys; repair explicitly before retrying, with writers off.
+DO $$
+DECLARE
+    incompatible bigint;
+BEGIN
+    -- Hold the scan and subsequent CHECK validation in the migrator's
+    -- transaction. The cutover still requires all writers/renderers stopped.
+    LOCK TABLE conversations.memory IN ACCESS EXCLUSIVE MODE;
+    SELECT count(*) INTO incompatible FROM conversations.memory
+        WHERE valid_until IS NOT NULL
+          AND (path <@ 'user.auto-load' OR path ~ 'projects.*{1}.auto-load.*');
+    IF incompatible <> 0 THEN
+        RAISE EXCEPTION USING
+            ERRCODE = 'check_violation',
+            CONSTRAINT = 'memory_instruction_no_expiry',
+            -- The daemon formats PostgreSQL's primary message, not its HINT.
+            MESSAGE = format('memory_instruction_no_expiry: migration 0084 refused: %s incompatible legacy instruction row(s) carry valid_until (including tombstones). Stop all memory writers and renderers. An operator must inspect and explicitly resolve the incompatible legacy rows before retrying. This migration does not convert, delete, or migrate those rows.', incompatible);
+    END IF;
+END $$;
+
 CREATE SEQUENCE conversations.memory_review_generation_seq AS bigint NO CYCLE;
 
 ALTER TABLE conversations.memory

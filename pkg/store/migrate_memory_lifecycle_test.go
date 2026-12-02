@@ -4,6 +4,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
@@ -143,8 +144,9 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 		for _, probe := range []struct {
 			name    string
 			deleted bool
+			count   int
 		}{
-			{name: "live"}, {name: "tombstone", deleted: true},
+			{name: "live", count: 1}, {name: "tombstone", deleted: true, count: 2},
 		} {
 			t.Run(probe.name, func(t *testing.T) {
 				a := assert.NewAborting(t)
@@ -153,18 +155,24 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 				var id string
 				a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('legacy-expiry','legacy-expiry') RETURNING id`).Scan(&id))
 				_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until,deleted_at)
-                 VALUES($1,'projects.legacy.auto-load','legacy','keep byte-for-byte','2030-01-01 00:00:00+00',
-                   CASE WHEN $2::boolean THEN '2020-01-01 00:00:00+00'::timestamptz END)`, id, probe.deleted)
+                 SELECT $1,'projects.legacy.auto-load','legacy-'||i,'keep byte-for-byte','2030-01-01 00:00:00+00',
+                   CASE WHEN $2::boolean THEN '2020-01-01 00:00:00+00'::timestamptz END FROM generate_series(1,$3) i`, id, probe.deleted, probe.count)
 				a.NoError(err)
 				err = migrateTo(ctx, db, 84)
-				a.ErrorContains(err, "memory_instruction_no_expiry")
-				var body string
-				var unchanged bool
-				a.NoError(db.QueryRow(ctx, `SELECT body,path='projects.legacy.auto-load' AND
-                   valid_until='2030-01-01 00:00:00+00'::timestamptz AND (deleted_at IS NOT NULL)=$2 AND NOT(to_jsonb(m)?'instruction_root')
-                 FROM conversations.memory m WHERE owner_user_id=$1 AND name='legacy'`, id, probe.deleted).Scan(&body, &unchanged))
-				a.Eq("keep byte-for-byte", body)
-				a.True(unchanged)
+				var pgErr *pgconn.PgError
+				a.True(errors.As(err, &pgErr), "expected PostgreSQL preflight error: %v", err)
+				a.Eq("23514", pgErr.Code)
+				a.Eq("memory_instruction_no_expiry", pgErr.ConstraintName)
+				a.StrContains(pgErr.Message, fmt.Sprintf("migration 0084 refused: %d incompatible legacy instruction row(s) carry valid_until (including tombstones)", probe.count))
+				a.ErrorContains(err, "Stop all memory writers and renderers.")
+				a.ErrorContains(err, "An operator must inspect and explicitly resolve the incompatible legacy rows before retrying.")
+				a.ErrorContains(err, "does not convert, delete, or migrate those rows")
+				var retained, unchanged int
+				a.NoError(db.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE body='keep byte-for-byte' AND path='projects.legacy.auto-load' AND
+                   valid_until='2030-01-01 00:00:00+00'::timestamptz AND (deleted_at IS NOT NULL)=$2 AND NOT(to_jsonb(m)?'instruction_root'))
+                 FROM conversations.memory m WHERE owner_user_id=$1`, id, probe.deleted).Scan(&retained, &unchanged))
+				a.Eq(probe.count, retained)
+				a.Eq(probe.count, unchanged)
 			})
 		}
 	})
