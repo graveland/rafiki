@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -609,7 +610,13 @@ func newMemoryRemoveCmd() *cobra.Command {
 	return cmd
 }
 
+type memoryProjectLookup func(context.Context, string) (*rafikiv1.MemoryProjectFacts, error)
+
 func newMemoryRenderCmd() *cobra.Command {
+	return newMemoryRenderCmdWithLookup(gatherMemoryProjectFacts)
+}
+
+func newMemoryRenderCmdWithLookup(lookup memoryProjectLookup) *cobra.Command {
 	var cwd, section, format string
 	var stats bool
 	cmd := &cobra.Command{
@@ -630,7 +637,7 @@ func newMemoryRenderCmd() *cobra.Command {
 			if _, managed := os.LookupEnv("RAFIKI_CHILD_ID"); prompt && managed {
 				return nil
 			}
-			result, err := runMemoryRender(cmd, cwd, section)
+			result, err := runMemoryRender(cmd, cwd, section, lookup)
 			if err != nil {
 				if !prompt {
 					return err
@@ -654,7 +661,7 @@ func newMemoryRenderCmd() *cobra.Command {
 	return cmd
 }
 
-func runMemoryRender(cmd *cobra.Command, cwd, section string) (*rafikiv1.RenderMemoryResponse, error) {
+func runMemoryRender(cmd *cobra.Command, cwd, section string, lookup memoryProjectLookup) (*rafikiv1.RenderMemoryResponse, error) {
 	ep, err := newConnectEndpoint(cmd)
 	if err != nil {
 		return nil, err
@@ -662,7 +669,7 @@ func runMemoryRender(cmd *cobra.Command, cwd, section string) (*rafikiv1.RenderM
 	ctx := cmdCtx(cmd)
 	req := &rafikiv1.RenderMemoryRequest{Section: section}
 	factsCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	req.Facts, err = gatherMemoryProjectFacts(factsCtx, cwd)
+	req.Facts, err = waitMemoryProjectFacts(factsCtx, cwd, lookup)
 	cancel()
 	if err != nil {
 		req.FactsError = err.Error()
@@ -676,6 +683,45 @@ func runMemoryRender(cmd *cobra.Command, cwd, section string) (*rafikiv1.RenderM
 		return nil, diagnoseConnectError(err, ep.describe)
 	}
 	return resp.Msg, nil
+}
+
+// A filesystem syscall may not observe cancellation. Keep the slot until the
+// lookup actually returns, so repeated in-process commands cannot accumulate
+// stuck workers. A short-lived hook can exit without joining a stuck syscall.
+var memoryProjectLookupSlot = make(chan struct{}, 1)
+
+func waitMemoryProjectFacts(ctx context.Context, cwd string, lookup memoryProjectLookup) (*rafikiv1.MemoryProjectFacts, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case memoryProjectLookupSlot <- struct{}{}:
+	default:
+		return nil, errors.New("local project facts lookup is busy")
+	}
+
+	type result struct {
+		facts *rafikiv1.MemoryProjectFacts
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		r := result{err: ctx.Err()}
+		if r.err == nil {
+			r.facts, r.err = lookup(ctx, cwd)
+		}
+		<-memoryProjectLookupSlot
+		done <- r
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-done:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return r.facts, r.err
+	}
 }
 
 func gatherMemoryProjectFacts(ctx context.Context, cwd string) (*rafikiv1.MemoryProjectFacts, error) {

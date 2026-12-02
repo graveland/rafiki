@@ -111,3 +111,10 @@ to restore direct-connection behavior (`rafiki claude` and fundi-spawned
 claude children get it automatically) — but that variable also re-enables
 deferred tool search, which 400s on non-Anthropic models, so the launcher
 also sets `ENABLE_TOOL_SEARCH=false` whenever `--model` isn't an Anthropic id.
+
+## Memory in standalone sessions
+
+The [SessionStart memory hook](recall.md#the-memory-block) asks the daemon to
+render user memories only if local project discovery exceeds three seconds
+or a Git command emits more than 64 KiB on either stdout or stderr. The hook
+adds only the rendered text to the prompt, not Git output or CLI diagnostics.

@@ -1,6 +1,7 @@
 package projectctx
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -95,24 +96,52 @@ func loadGitFacts(ctx context.Context, f *Facts) error {
 }
 
 func factsGit(ctx context.Context, cwd string, args ...string) (out, stderr string, err error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", cwd}, args...)...)
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	gitCtx, stopGit := context.WithCancel(ctx)
+	defer stopGit()
+	cmd := exec.CommandContext(gitCtx, "git", append([]string{"-C", cwd}, args...)...)
 	// A descendant can keep the output pipes open after Git exits or is killed.
 	cmd.WaitDelay = 250 * time.Millisecond
 	cmd.Env = slices.DeleteFunc(os.Environ(), skipFactsGitEnv)
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
-	data, err := cmd.Output()
-	if err == nil {
-		return strings.TrimSuffix(string(data), "\n"), "", nil
+	stdout, diagnostics := factsGitOutput{stop: stopGit}, factsGitOutput{stop: stopGit}
+	cmd.Stdout, cmd.Stderr = &stdout, &diagnostics
+	// Keep Run (including Wait) on this worker: overflow requests cancellation
+	// during the copy, but we still reap Git and join the pipe readers.
+	err = cmd.Run()
+	if stdout.overflow || diagnostics.overflow {
+		return "", "", errFactsGitOutputLimit
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		stderr = string(exit.Stderr)
+	if err == nil {
+		return strings.TrimSuffix(stdout.buffer.String(), "\n"), "", nil
 	}
-	// Git's diagnostics can contain config values; do not surface stderr.
-	return "", stderr, fmt.Errorf("gather project facts: git %s: %w", strings.Join(args, " "), err)
+	// Stderr is only for internal exit classification. Git's diagnostics can
+	// contain config values; do not put them in the returned error.
+	return "", diagnostics.buffer.String(), fmt.Errorf("gather project facts: git %s: %w", strings.Join(args, " "), err)
+}
+
+const factsGitStreamLimit = 64 << 10 // per command, per stream
+
+var errFactsGitOutputLimit = errors.New("gather project facts: git output exceeds project facts limit")
+
+type factsGitOutput struct {
+	buffer   bytes.Buffer
+	stop     context.CancelFunc
+	overflow bool
+}
+
+func (o *factsGitOutput) Write(p []byte) (int, error) {
+	if len(p) > factsGitStreamLimit-o.buffer.Len() {
+		o.overflow = true
+		o.stop()
+		return 0, errFactsGitOutputLimit
+	}
+	return o.buffer.Write(p)
 }
 
 // Cwd selects the repository, and ordinary config files supply its settings.

@@ -354,3 +354,58 @@ func TestReadMarkerFileHonorsCancellation(t *testing.T) {
 	_, err := readMarkerFile(ctx, path)
 	c.ErrorIs(err, context.Canceled)
 }
+
+func TestLoadFactsRejectsAndReapsOversizedGit(t *testing.T) {
+	for _, stream := range []string{"stdout", "stderr"} {
+		t.Run(stream, func(t *testing.T) {
+			isolateFactsGit(t)
+			ck := assert.NewAborting(t)
+			cwd, bin := t.TempDir(), t.TempDir()
+			runFactsGit(t, cwd, "init")
+			runFactsGit(t, cwd, "config", "rafiki.project", "normal")
+
+			pidFile := filepath.Join(bin, "git.pid")
+			payload := filepath.Join(bin, "payload")
+			ck.NoError(os.WriteFile(payload, []byte(strings.Repeat("dummy-secret", 10_000)+"\n"), 0600))
+			t.Setenv("FACTS_TEST_PID_FILE", pidFile)
+			t.Setenv("FACTS_TEST_PAYLOAD", payload)
+			t.Setenv("FACTS_TEST_STREAM", stream)
+			path := os.Getenv("PATH")
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+path)
+			ck.NoError(os.WriteFile(filepath.Join(bin, "git"), []byte(`#!/bin/sh
+printf '%s\n' "$$" > "$FACTS_TEST_PID_FILE"
+IFS= read -r payload < "$FACTS_TEST_PAYLOAD"
+if [ "$FACTS_TEST_STREAM" = stderr ]; then
+    printf '%s' "$payload" >&2
+else
+    printf '%s' "$payload"
+fi
+# Stay alive after writing, without spawning a second process.
+exec /bin/sleep 30
+`), 0700))
+
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			facts, err := LoadFacts(ctx, cwd)
+			pidText, pidErr := os.ReadFile(pidFile)
+			ck.NoError(pidErr)
+			pid, pidErr := strconv.Atoi(strings.TrimSpace(string(pidText)))
+			ck.NoError(pidErr)
+			ck.True(pid > 0)
+			aliveErr := syscall.Kill(pid, 0)
+			if aliveErr == nil {
+				t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+			}
+			ck.ErrorContains(err, "git output exceeds project facts limit")
+			ck.NotStrContains(err.Error(), "dummy-secret")
+			ck.NoError(ctx.Err(), "overflow must stop git before the deadline")
+			ck.ErrorIs(aliveErr, syscall.ESRCH, "git remained live or unreaped")
+			ck.EqDeep(Facts{}, facts)
+
+			t.Setenv("PATH", path)
+			facts, err = LoadFacts(t.Context(), cwd)
+			ck.NoError(err)
+			ck.Eq("normal", facts.GitConfigProject)
+		})
+	}
+}

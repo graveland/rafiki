@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -272,18 +273,7 @@ func (s *memoryRenderCLIStub) RenderMemory(_ context.Context, r *connect.Request
 
 func TestMemoryRenderCLI(t *testing.T) {
 	ck := assert.NewAborting(t)
-	isolateProfiles(t)
-	resetProfileCache()
-	t.Setenv("RAFIKI_CHILD_ID", "")
-	ck.NoError(os.Unsetenv("RAFIKI_CHILD_ID"))
-	dir, err := os.MkdirTemp("", "rafiki-render")
-	ck.NoError(err)
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "control.sock")
-	stub := &memoryRenderCLIStub{requests: make(chan *pb.RenderMemoryRequest, 3)}
-	route, handler := rafikiv1connect.NewControlHandler(stub)
-	serveConnectOnUnixSocket(t, sock, route, handler)
-	writeTokenedProfile(t, sock, "rfk_tok")
+	stub, dir := memoryRenderPromptFixture(t, 3)
 	run := func(args ...string) (string, string, error) {
 		root := newRootCmd()
 		root.SetArgs(append([]string{"memory", "render"}, args...))
@@ -330,4 +320,144 @@ func TestMemoryRenderCLI(t *testing.T) {
 	ck.Eq("", out)
 	ck.StrContains(stderr, "memory render:")
 	ck.Eq(1, strings.Count(stderr, "\n"))
+}
+
+func TestMemoryRenderPromptFallsBackOnOversizedGit(t *testing.T) {
+	ck := assert.NewAborting(t)
+	stub, dir := memoryRenderPromptFixture(t, 2)
+	bin := t.TempDir()
+	payload := filepath.Join(bin, "payload")
+	ck.NoError(os.WriteFile(payload, []byte(strings.Repeat("dummy-secret", 10_000)+"\n"), 0600))
+	ck.NoError(os.WriteFile(filepath.Join(bin, "git"), []byte(`#!/bin/sh
+case "$3:$4" in
+    rev-parse:--show-toplevel) printf '%s\n' "$2" ;;
+    rev-parse:--path-format=absolute) printf '%s/.git\n' "$2" ;;
+    config:--get) exec /bin/cat "$FACTS_TEST_PAYLOAD" ;;
+    config:--null) exit 1 ;;
+esac
+`), 0700))
+	t.Setenv("FACTS_TEST_PAYLOAD", payload)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, stderr, err := runMemoryRenderPrompt(dir, gatherMemoryProjectFacts)
+	ck.NoError(err)
+	ck.Eq("rendered prompt", out)
+	ck.Eq("", stderr)
+	req := <-stub.requests
+	ck.True(req.GetFacts() == nil, "oversized config reached the RPC as project facts")
+	ck.StrContains(req.GetFactsError(), "git output exceeds project facts limit")
+	ck.NotStrContains(req.GetFactsError(), "dummy-secret")
+
+	ck.NoError(os.WriteFile(payload, []byte("normal\n"), 0600))
+	out, stderr, err = runMemoryRenderPrompt(dir, gatherMemoryProjectFacts)
+	ck.NoError(err)
+	ck.Eq("rendered prompt", out)
+	ck.Eq("", stderr)
+	req = <-stub.requests
+	ck.Eq("normal", req.GetFacts().GetGitConfigProject())
+	ck.Eq("", req.GetFactsError())
+}
+
+func TestMemoryRenderPromptFallsBackWhileProjectLookupBlocked(t *testing.T) {
+	ck := assert.NewAborting(t)
+	const repeats = 5
+	stub, dir := memoryRenderPromptFixture(t, 2+repeats)
+	started := make(chan struct{}, 1+repeats)
+	release := make(chan struct{})
+	lookup := func(context.Context, string) (*pb.MemoryProjectFacts, error) {
+		started <- struct{}{}
+		<-release // model a filesystem syscall that ignores cancellation
+		return &pb.MemoryProjectFacts{Cwd: dir}, nil
+	}
+	type result struct {
+		out, stderr string
+		err         error
+	}
+	var calls sync.WaitGroup
+	releaseLookup := sync.OnceFunc(func() { close(release) })
+	defer func() {
+		releaseLookup()
+		calls.Wait()
+	}()
+	run := func() <-chan result {
+		done := make(chan result, 1)
+		calls.Go(func() {
+			out, stderr, err := runMemoryRenderPrompt(dir, lookup)
+			done <- result{out, stderr, err}
+		})
+		return done
+	}
+	assertFallback := func(done <-chan result, timeout time.Duration) *pb.RenderMemoryRequest {
+		t.Helper()
+		select {
+		case got := <-done:
+			ck.NoError(got.err)
+			ck.Eq("rendered prompt", got.out, "hook must write only the RPC's text")
+			ck.Eq("", got.stderr)
+		case <-time.After(timeout):
+			t.Fatal("prompt command still waiting for blocked project lookup")
+		}
+		select {
+		case req := <-stub.requests:
+			ck.True(req.GetFacts() == nil, "expected user-only fallback")
+			ck.True(req.GetFactsError() != "")
+			return req
+		default:
+			t.Fatal("prompt command completed without a RenderMemory RPC")
+			return nil
+		}
+	}
+	first := run()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("project lookup never started")
+	}
+	ck.Eq(context.DeadlineExceeded.Error(), assertFallback(first, 5*time.Second).GetFactsError())
+	for range repeats {
+		assertFallback(run(), 2*time.Second)
+	}
+	ck.Len(started, 0, "repeat calls must not start another blocked worker")
+
+	releaseLookup()
+	select {
+	case memoryProjectLookupSlot <- struct{}{}:
+		<-memoryProjectLookupSlot
+	case <-time.After(2 * time.Second):
+		t.Fatal("finished lookup did not release its slot")
+	}
+	out, stderr, err := runMemoryRenderPrompt(dir, lookup)
+	ck.NoError(err)
+	ck.Eq("rendered prompt", out)
+	ck.Eq("", stderr)
+	req := <-stub.requests
+	ck.Eq(dir, req.GetFacts().GetCwd())
+	ck.Eq("", req.GetFactsError())
+}
+
+func memoryRenderPromptFixture(t *testing.T, requestCount int) (*memoryRenderCLIStub, string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	isolateProfiles(t)
+	resetProfileCache()
+	t.Setenv("RAFIKI_CHILD_ID", "")
+	ck.NoError(os.Unsetenv("RAFIKI_CHILD_ID"))
+	dir, err := os.MkdirTemp("", "rafiki-render")
+	ck.NoError(err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "control.sock")
+	stub := &memoryRenderCLIStub{requests: make(chan *pb.RenderMemoryRequest, requestCount)}
+	route, handler := rafikiv1connect.NewControlHandler(stub)
+	serveConnectOnUnixSocket(t, sock, route, handler)
+	writeTokenedProfile(t, sock, "rfk_tok")
+	return stub, dir
+}
+
+func runMemoryRenderPrompt(dir string, lookup memoryProjectLookup) (string, string, error) {
+	cmd := newMemoryRenderCmdWithLookup(lookup)
+	cmd.SetArgs([]string{"--format", "prompt", "--cwd", dir})
+	var out, stderr bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&stderr)
+	err := cmd.Execute()
+	return out.String(), stderr.String(), err
 }
