@@ -1321,7 +1321,7 @@ rafiki memory trash [--batch ID] [--page-size N] [--page-token TOKEN]
 rafiki memory restore ID [--as PATH/NAME]
 rafiki memory restore --batch ID [--select ID]...
 rafiki memory move-tree FROM TO [--expect-count N] [--lift-caps]
-rafiki memory move-tree --undo BATCH
+rafiki memory move-tree --undo BATCH [--lift-caps]
 rafiki memory backfill --since DURATION|RFC3339 --max-cost USD   # admin credential
 rafiki memory status
 ```
@@ -1361,20 +1361,29 @@ rafiki memory status
   `--preview-child` simulates a child. Repeat `--preview-tool` in either
   profile to set an explicit subset (`--preview-tool=` alone means no tools).
   `--include-pending` is a named-human preview and labels the text as
-  hypothetical before printing it. The SessionStart form `--format prompt`
+  hypothetical before printing it. Diagnostic output escapes terminal controls
+  and invisible formatting in the block; byte counts still refer to the
+  original text. The SessionStart form `--format prompt`
   accepts none of `--stats`, `--include-pending`, `--preview-child` or
   `--preview-tool` and is suppressed for managed children. An explicit
   simulation, pending preview, or known local machine name needs the advanced
-  daemon renderer, verified before the CLI emits anything to stdout.
+  daemon renderer, verified by one extra read inside the same deadline before
+  the CLI emits anything to stdout. Thus a hook with a known executor adds no
+  text against an older Phase 1a daemon; use a stable upgraded endpoint.
 - **`memory pending`** lists one page of proposals and their review proofs.
   A named human can use the ID, generation and two digests from the same
   reviewed result with **`memory approve`** or **`memory reject`**. Refresh and
   review again if the proof is stale; the CLI will not retry it. **`memory
-  identity put`** replaces both association lists; omit both flags to clear them.
+  identity put`** replaces both association lists without compare-and-swap
+  (last successful write wins); omit both flags to clear them.
 - **`memory trash`** lists recorded tombstones. A named human can **`memory
   restore`** a row or batch; no selection on a batch means the whole batch.
   **`memory move-tree`** renames a subtree; use the rename receipt's batch ID
-  for `--undo`. Count and conflict refusals exit nonzero, with diagnostics on
+  for `--undo`. An inverse of more than 25 memories and tasks combined needs
+  its own `--lift-caps`; it never inherits the forward lift. Restoring to a
+  different key with `--as` creates a new live ID and consumes the old
+  tombstone; restoring in place keeps the ID. Count and conflict refusals
+  exit nonzero, with diagnostics on
   stderr and the original protobuf JSON receipt on stdout in `-j`/`-J` modes.
   For an ambiguous transport failure, inspect current state before retrying.
   See the [recall guide](guide/recall.md#review-and-lifecycle) for the credential

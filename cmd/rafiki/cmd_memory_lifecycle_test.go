@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -84,9 +85,21 @@ func (s *memoryLifecycleCLIStub) RestoreMemory(_ context.Context, r *connect.Req
 }
 func (s *memoryLifecycleCLIStub) MoveMemoryTree(_ context.Context, r *connect.Request[pb.MoveMemoryTreeRequest]) (*connect.Response[pb.MoveMemoryTreeResponse], error) {
 	s.requests <- r.Msg
+	if r.Msg.GetInverseBatchId() == "large-rename" {
+		if !r.Msg.GetLiftCaps() {
+			return connect.NewResponse(&pb.MoveMemoryTreeResponse{Conflicts: []*pb.MemoryConflict{{Kind: pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_CAP}}}), nil
+		}
+		return connect.NewResponse(&pb.MoveMemoryTreeResponse{MovedMemories: 25, MovedTasks: 1, BatchId: "inverse", Warnings: []string{"old slug: " + memoryCLIEscapedName + "\nnext"}}), nil
+	}
+	if r.Msg.GetInverseBatchId() == "deadline" {
+		return nil, connect.NewError(connect.CodeDeadlineExceeded, errors.New("fixture inverse deadline"))
+	}
 	zero := int64(0)
 	if r.Msg.GetSource() == "occupied" {
 		return connect.NewResponse(&pb.MoveMemoryTreeResponse{Conflicts: []*pb.MemoryConflict{{Kind: pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_OCCUPIED, Path: "user", Name: memoryCLIEscapedName}}}), nil
+	}
+	if r.Msg.GetSource() == "from" {
+		return connect.NewResponse(&pb.MoveMemoryTreeResponse{MovedMemories: 25, MovedTasks: 1, BatchId: "large-rename"}), nil
 	}
 	if r.Msg.GetSource() == "mismatch" {
 		return connect.NewResponse(&pb.MoveMemoryTreeResponse{ActualCount: &zero}), nil
@@ -109,17 +122,22 @@ func (s *memoryLifecycleCLIStub) DeleteMemoryTree(_ context.Context, r *connect.
 
 func setupMemoryLifecycleCLI(t *testing.T, legacy bool) *memoryLifecycleCLIStub {
 	t.Helper()
+	stub := &memoryLifecycleCLIStub{legacy: legacy, requests: make(chan proto.Message, 32)}
+	route, h := rafikiv1connect.NewControlHandler(stub)
+	serveMemoryLifecycleCLI(t, route, h)
+	return stub
+}
+
+func serveMemoryLifecycleCLI(t *testing.T, route string, h http.Handler) {
+	t.Helper()
 	isolateProfiles(t)
 	resetProfileCache()
 	dir, err := os.MkdirTemp("", "rafiki-life")
 	assert.NewAborting(t).NoError(err)
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "c.sock")
-	stub := &memoryLifecycleCLIStub{legacy: legacy, requests: make(chan proto.Message, 32)}
-	route, h := rafikiv1connect.NewControlHandler(stub)
 	serveConnectOnUnixSocket(t, sock, route, h)
 	writeTokenedProfile(t, sock, "rfk_tok")
-	return stub
 }
 
 func execMemoryCLI(args ...string) (string, string, error) {
@@ -211,9 +229,41 @@ func TestMemoryLifecycleCLIRequests(t *testing.T) {
 	}
 }
 
+func TestMemoryLifecycleCLIInverseRequiresExplicitLift(t *testing.T) {
+	stub := setupMemoryLifecycleCLI(t, false)
+	c := assert.NewAborting(t)
+	lift := true
+	// A successful forward lift does not carry over to a subsequent inverse.
+	out, _, err := execMemoryCLI("move-tree", "from", "to", "--lift-caps")
+	c.NoError(err)
+	c.Eq("moved 25 memories and 1 tasks (batch large-rename)\n", out)
+	expectMemoryCLIRequest(t, stub.requests, &pb.MoveMemoryTreeRequest{Source: "from", Destination: "to", LiftCaps: &lift})
+	c.Len(stub.requests, 0)
+
+	out, stderr, err := execMemoryCLI("move-tree", "--undo", "large-rename")
+	c.ErrorContains(err, "nothing moved\n  cap")
+	c.Eq("", out)
+	c.Eq("", stderr)
+	expectMemoryCLIRequest(t, stub.requests, &pb.MoveMemoryTreeRequest{InverseBatchId: "large-rename"})
+	c.Len(stub.requests, 0, "must not retry with inferred lift")
+
+	out, stderr, err = execMemoryCLI("move-tree", "--undo", "large-rename", "--lift-caps")
+	c.NoError(err)
+	c.Eq("moved 25 memories and 1 tasks (batch inverse)\n", out)
+	c.Eq(`warning: old slug: policy\x1b[2K\u202e spoof\nnext`+"\n", stderr)
+	expectMemoryCLIRequest(t, stub.requests, &pb.MoveMemoryTreeRequest{InverseBatchId: "large-rename", LiftCaps: &lift})
+	c.Len(stub.requests, 0)
+
+	out, _, err = execMemoryCLI("move-tree", "--undo", "deadline", "--lift-caps")
+	c.ErrorContains(err, "outcome is unknown")
+	c.Eq("", out)
+	expectMemoryCLIRequest(t, stub.requests, &pb.MoveMemoryTreeRequest{InverseBatchId: "deadline", LiftCaps: &lift})
+	c.Len(stub.requests, 0, "must not replay an ambiguous inverse")
+}
+
 func TestMemoryLifecycleCLIInvalidFlags(t *testing.T) {
 	stub := setupMemoryLifecycleCLI(t, false)
-	for _, args := range [][]string{{"approve", "id"}, {"reject", "id", "--generation", "1", "--pending-sha256", "broken", "--live-sha256", "broken"}, {"restore", "--batch=", "one"}, {"restore", "--batch", "batch", "--as", "a/b"}, {"restore", "one", "--select", "two"}, {"restore", "one", "--as", "broken"}, {"move-tree", "a", "b", "--undo", "batch"}, {"move-tree", "--undo", "batch", "--lift-caps"}, {"move-tree", "a", "b", "--expect-count", "-1"}, {"trash", "--batch="}, {"identity", "put"}, {"rm", "-r", "a", "--lift-caps"}} {
+	for _, args := range [][]string{{"approve", "id"}, {"reject", "id", "--generation", "1", "--pending-sha256", "broken", "--live-sha256", "broken"}, {"restore", "--batch=", "one"}, {"restore", "--batch", "batch", "--as", "a/b"}, {"restore", "one", "--select", "two"}, {"restore", "one", "--as", "broken"}, {"move-tree", "a", "b", "--undo", "batch"}, {"move-tree", "--undo", "batch", "--expect-count", "0", "--lift-caps"}, {"move-tree", "a", "b", "--expect-count", "-1"}, {"trash", "--batch="}, {"identity", "put"}, {"rm", "-r", "a", "--lift-caps"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			c := assert.NewAborting(t)
 			out, _, err := execMemoryCLI(args...)
@@ -328,4 +378,22 @@ func TestMemoryLifecycleCLIAmbiguousMutation(t *testing.T) {
 	expectMemoryCLIRequest(t, stub.requests, &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_Id{Id: "deadline"}})
 	c.Len(stub.requests, 0, "no automatic replay")
 	c.ErrorContains(memoryMutationRPCError(connect.NewError(connect.CodeUnavailable, errors.New("connection reset")), "fixture"), "inspect current state")
+}
+
+func TestMemoryLifecycleCLIPlain404IsNotAnAmbiguousWrite(t *testing.T) {
+	c := assert.NewAborting(t)
+	requests := make(chan string, 2)
+	serveMemoryLifecycleCLI(t, "/rafiki.v1.Control/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.URL.Path
+		http.NotFound(w, r)
+	}))
+	out, stderr, err := execMemoryCLI("restore", "missing-route")
+	c.ErrorContains(err, "upgrade the daemon")
+	c.NotStrContains(err.Error(), "outcome is unknown")
+	c.Eq(connect.CodeUnimplemented, connect.CodeOf(err))
+	c.True(!connect.IsWireError(err), "old mux uses plain HTTP 404, not a Connect error")
+	c.Eq("", out)
+	c.Eq("", stderr)
+	c.Len(requests, 1)
+	c.Eq(rafikiv1connect.ControlRestoreMemoryProcedure, <-requests)
 }

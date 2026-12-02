@@ -160,6 +160,11 @@ simulate an explicit allowlist in either profile, repeat `--preview-tool TOOL`; 
 hypothetical approval preview, labels it before printing any proposed text,
 and lists the proposals it found. It is for
 review only and never writes; use `memory pending` to get exact review proofs.
+Diagnostic views (`--stats` or `--include-pending`) label their escaped display
+before the block. Terminal control characters and invisible Unicode formatting
+characters appear as escapes, including in prospective text. Counts and
+proofs still refer to the original bytes. Plain render and prompt mode keep
+those bytes unchanged.
 
 Pending preview, explicit simulation, and rendering with a known executor
 machine name require an advanced daemon. The CLI first checks the same
@@ -167,8 +172,11 @@ endpoint with a read-only `auto-load` render that sends no pending flag,
 profile, or project facts. This adds one round trip within the existing render
 timeout. The probe does not authorize the real request. If support cannot be
 verified the CLI does not print preview text or stats; hook mode instead adds
-nothing to the prompt and reports the failure on stderr. Plain rendering with
-no known executor still works against older renderers. Use a stable endpoint;
+nothing to the prompt and reports the failure on stderr. In particular, a
+standalone hook on a machine with a known executor contributes no text against
+an older Phase 1a daemon. Do not enable the new hook ahead of the daemon
+upgrade on named machines. Plain rendering with no known executor still works
+against older renderers. Use a stable endpoint;
 these checks do not support a mixed-version backend or replace the writer fence.
 
 For a standalone Claude Code session, add this SessionStart hook to
@@ -263,6 +271,7 @@ rafiki memory restore ID --as projects.sample/notes
 rafiki memory restore --batch BATCH --select ID1 --select ID2
 rafiki memory move-tree projects.sample projects.renamed --expect-count 12
 rafiki memory move-tree --undo BATCH
+rafiki memory move-tree --undo LARGE_BATCH --lift-caps
 rafiki memory rm -r projects.archive --expect-count 40 --lift-caps
 ```
 
@@ -274,18 +283,27 @@ choosing; the CLI never refreshes the proof and reapplies a decision for you.
 same filters (JSON and JSONL retain the continuation and the whole page).
 
 Identity put replaces directory and remote associations together, not by
-append. Repeat either flag to supply multiple entries. Paths use
+append. There is no compare-and-swap guard: the last successful write wins.
+Supply the complete desired lists, and re-read the current associations if
+someone else may have edited them. Repeat either flag to supply multiple
+entries. Paths use
 `machine:/absolute/path` or `*:/absolute/path`; remotes accept URLs, SCP-style
 remotes or host-free canonical keys. Associations resolve projects for your
 own memories only.
 
-Restore without `--as` uses the original key. A batch restores every member
-unless you repeat `--select`; it refuses atomically on conflict and never
-overwrites a live key. A single-move source tombstone cannot be restored
-while its destination is still live. A tree rename counts memories and tasks
-together for `--expect-count` (including explicit zero); a mismatch changes
-nothing. For a legitimate operation beyond normal bulk caps, explicitly pass
-`--lift-caps` to `rm -r` or to a forward `move-tree`. The daemon checks that
+Restore in place uses the original key and retains the original ID. `--as`
+to a different key creates a new live ID; look up the destination key to find
+it. The original tombstone remains as audit evidence, no longer appears in
+`memory trash`, and cannot be restored again, even if the replacement later
+moves or is deleted. A batch restores every member unless you repeat
+`--select`; it refuses atomically on conflict and never overwrites a live key.
+A single-move source tombstone cannot be restored while its destination is
+still live.
+
+A tree rename counts memories and tasks together for `--expect-count`
+(including explicit zero); a mismatch changes nothing. `rm -r` and forward
+or inverse `move-tree` need explicit `--lift-caps` above the normal 25-member
+limit. An inverse never inherits a previous lift. The daemon checks the
 request inside the mutation transaction. Tree undo uses the rename receipt's
 batch ID and refuses a diverged tree; a trash batch and a rename batch are
 not interchangeable. A rename can warn about live agents still using the old

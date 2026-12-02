@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -187,4 +188,43 @@ func TestMemoryRenderCLIPreviewProofAndAuthority(t *testing.T) {
 			c.Len(stub.requests, 0)
 		})
 	}
+}
+
+func TestMemoryRenderCLIEscapesDiagnosticsButNotRawRender(t *testing.T) {
+	c := assert.NewAborting(t)
+	const unsafe = "before\x1b[1A\x1b[2K\r\t\u009b\u202e\U000e0061\u200b\u034f\ufe0f\n after 世界"
+	stub, dir := memoryRenderPromptFixtureWithReply(t, 5, func(req *pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error) {
+		resp := &pb.RenderMemoryResponse{Text: unsafe, Stats: &pb.MemoryRenderStats{AutoLoadBudgetBytes: 32768, TotalBytes: int64(len(unsafe))}}
+		if req.GetIncludePending() {
+			resp.Pending = []*pb.PendingMemory{{Id: "proposal", PendingBody: unsafe}}
+		}
+		return connect.NewResponse(resp), nil
+	})
+	for _, tc := range []struct {
+		flags   []string
+		heading string
+	}{
+		{[]string{"--stats"}, "Escaped display;"},
+		{[]string{"--include-pending"}, "Hypothetical approval preview;"},
+	} {
+		out, stderr, err := execMemoryCLI(append([]string{"render", "--cwd", dir}, tc.flags...)...)
+		c.NoError(err)
+		c.Eq("", stderr)
+		c.True(strings.HasPrefix(out, tc.heading))
+		c.StrContains(out, "Escaped display;")
+		c.StrContains(out, `before\x1b[1A\x1b[2K\r\t\u009b\u202e\U000e0061\u200b\u034f\ufe0f`+"\n after 世界")
+		for _, bad := range []string{"\x1b", "\r", "\t", "\u009b", "\u202e", "\U000e0061", "\u200b", "\u034f", "\ufe0f"} {
+			c.NotStrContains(out, bad)
+		}
+		if tc.flags[0] == "--stats" {
+			c.StrContains(out, fmt.Sprintf("Total bytes: %d /", len(unsafe)))
+		}
+	}
+	for _, flags := range [][]string{nil, {"--format", "prompt"}} {
+		out, stderr, err := execMemoryCLI(append([]string{"render", "--cwd", dir}, flags...)...)
+		c.NoError(err)
+		c.Eq("", stderr)
+		c.Eq(unsafe, out)
+	}
+	c.Len(stub.requests, 5)
 }

@@ -35,6 +35,10 @@ func memoryLifecycleRPCError(err error, endpoint string) error {
 func memoryMutationRPCError(err error, endpoint string) error {
 	diagnosed := memoryLifecycleRPCError(err, endpoint)
 	code := connect.CodeOf(err)
+	if code == connect.CodeUnimplemented {
+		// Connect maps the old mux's plain HTTP 404 to non-wire Unimplemented.
+		return diagnosed
+	}
 	if !connect.IsWireError(err) || code == connect.CodeCanceled || code == connect.CodeDeadlineExceeded {
 		return fmt.Errorf("memory mutation outcome is unknown; inspect current state with 'rafiki memory pending', 'rafiki memory trash', or 'rafiki memory tree' before retrying: %w", diagnosed)
 	}
@@ -95,10 +99,10 @@ func memoryConflicts(outcome string, conflicts []*pb.MemoryConflict) error {
 		kind := strings.ToLower(strings.TrimPrefix(c.GetKind().String(), "MEMORY_CONFLICT_KIND_"))
 		fmt.Fprintf(&b, "\n  %s", kind)
 		if c.GetPath() != "" || c.GetName() != "" {
-			fmt.Fprintf(&b, " %q", c.GetPath()+"/"+c.GetName())
+			fmt.Fprintf(&b, " %s", quoteMemoryDisplay(c.GetPath()+"/"+c.GetName()))
 		}
 		if c.GetId() != "" {
-			fmt.Fprintf(&b, " (%q)", c.GetId())
+			fmt.Fprintf(&b, " (%s)", quoteMemoryDisplay(c.GetId()))
 		}
 	}
 	return errors.New(b.String())
@@ -147,18 +151,18 @@ func newMemoryPendingCmd() *cobra.Command {
 			tb := table.New(w, table.Options{Color: color})
 			tb.Header(dimHeader(color, "ID", "KEY", "CHANGE", "GENERATION", "PENDING SHA256", "LIVE SHA256")...)
 			for _, p := range resp.GetPending() {
-				tb.Row(p.GetId(), strconv.Quote(p.GetPath()+"/"+p.GetName()), memoryProposalKind(p), strconv.FormatInt(p.GetReviewGeneration(), 10), p.GetPendingSha256(), p.GetLiveSha256())
+				tb.Row(p.GetId(), quoteMemoryDisplay(p.GetPath()+"/"+p.GetName()), memoryProposalKind(p), strconv.FormatInt(p.GetReviewGeneration(), 10), p.GetPendingSha256(), p.GetLiveSha256())
 			}
 			if err := tb.Render(); err != nil {
 				return err
 			}
 			for _, p := range resp.GetPending() {
 				// Quote exact bytes visibly, including whitespace and terminal escapes.
-				body := strconv.Quote(p.GetPendingBody())
+				body := quoteMemoryDisplay(p.GetPendingBody())
 				if p.GetPendingDelete() {
 					body = "(delete)"
 				}
-				if _, err := fmt.Fprintf(w, "\n%s\n  Live:    %q\n  Pending: %s\n", p.GetId(), p.GetLiveBody(), body); err != nil {
+				if _, err := fmt.Fprintf(w, "\n%s\n  Live:    %s\n  Pending: %s\n", p.GetId(), quoteMemoryDisplay(p.GetLiveBody()), body); err != nil {
 					return err
 				}
 			}
@@ -266,7 +270,7 @@ func newMemoryTrashCmd() *cobra.Command {
 			tb := table.New(w, table.Options{Color: color})
 			tb.Header(dimHeader(color, "ID", "PATH", "NAME", "BATCH", "DELETED AT", "MOVE SOURCE")...)
 			for _, row := range resp.GetEntries() {
-				tb.Row(row.GetId(), strconv.Quote(row.GetPath()), strconv.Quote(row.GetName()), row.GetBatchId(), formatSavedAt(row.GetDeletedAt()), strconv.FormatBool(row.GetMoveTombstone()))
+				tb.Row(row.GetId(), quoteMemoryDisplay(row.GetPath()), quoteMemoryDisplay(row.GetName()), row.GetBatchId(), formatSavedAt(row.GetDeletedAt()), strconv.FormatBool(row.GetMoveTombstone()))
 			}
 			if err := tb.Render(); err != nil {
 				return err
@@ -331,12 +335,12 @@ func newMemoryMoveTreeCmd() *cobra.Command {
 	var undo string
 	var count int64
 	var lift bool
-	cmd := &cobra.Command{Use: "move-tree FROM TO [--expect-count N] [--lift-caps] | move-tree --undo BATCH", Short: "Atomically rename a subtree or undo an unchanged rename", Args: cobra.MaximumNArgs(2),
+	cmd := &cobra.Command{Use: "move-tree FROM TO [--expect-count N] [--lift-caps] | move-tree --undo BATCH [--lift-caps]", Short: "Atomically rename a subtree or undo an unchanged rename", Args: cobra.MaximumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			req := &pb.MoveMemoryTreeRequest{}
 			if cmd.Flags().Changed("undo") {
-				if undo == "" || len(args) != 0 || cmd.Flags().Changed("expect-count") || cmd.Flags().Changed("lift-caps") {
-					return fmt.Errorf("--undo requires a nonempty batch ID without paths, --expect-count, or --lift-caps")
+				if undo == "" || len(args) != 0 || cmd.Flags().Changed("expect-count") {
+					return fmt.Errorf("--undo requires a nonempty batch ID without paths or --expect-count")
 				}
 				req.InverseBatchId = undo
 			} else {
@@ -350,9 +354,9 @@ func newMemoryMoveTreeCmd() *cobra.Command {
 					}
 					req.ExpectCount = &count
 				}
-				if lift {
-					req.LiftCaps = &lift
-				}
+			}
+			if lift {
+				req.LiftCaps = &lift
 			}
 			mode, _, err := outputOpts(cmd)
 			if err != nil {
@@ -376,7 +380,7 @@ func newMemoryMoveTreeCmd() *cobra.Command {
 			}
 			if mode != outputJSON && mode != outputJSONL {
 				for _, warning := range resp.GetWarnings() {
-					fmt.Fprintln(cmd.ErrOrStderr(), "warning:", warning)
+					fmt.Fprintln(cmd.ErrOrStderr(), "warning:", memoryDisplayText(warning, false))
 				}
 			}
 			return memoryLifecycleReceipt(cmd, mode, resp, fmt.Sprintf("moved %d memories and %d tasks", resp.GetMovedMemories(), resp.GetMovedTasks()), resp.GetBatchId())

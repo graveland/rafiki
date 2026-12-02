@@ -956,7 +956,7 @@ call at all — and is described under "Owner isolation between users" below.
 | `MoveMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Atomically copy the source to an unused destination and tombstone it. Optional `expect_source_id` is a UUID checked against the locked live source; a different or missing source returns `CodeFailedPrecondition` without moving anything. A malformed or empty supplied ID and invalid destinations return `CodeInvalidArgument`. Without the guard, a missing source returns `CodeNotFound`. An occupied destination returns `CodeAlreadyExists`. |
 | `CopyMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Copy the source to an unused destination, leaving the source intact. A missing source is `CodeNotFound`, an invalid destination is `CodeInvalidArgument`, and an occupied destination is `CodeAlreadyExists`. |
 | `DeleteMemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Child credentials receive `PermissionDenied`; the coarse owner-scoped policy is not a grant to delete a tree. Requires a non-empty valid `path` and explicit nonnegative `expect_count` (zero allowed); otherwise `CodeInvalidArgument`. In one transaction, select and lock the caller's live (not tombstoned) rows at or below the path. On a count match, tombstone exactly those rows by ID and return `deleted`. Concurrent inserts outside the selection are not counted or removed. On mismatch, `deleted` is zero and `actual_count` is present, even when zero; this is a normal RPC response. Successful zero deletion has no `actual_count`. The mismatch count is `int64` to represent live counts above the `int32` confirmation range. Overlapping operations by the same owner can deadlock; PostgreSQL rolls back one whole transaction and the caller receives an error. The count is not a revision token: it cannot detect a same-count change committed before the operation. |
-| `DeleteMemories` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Tombstone the caller's live entries among the supplied IDs and return the number removed. Unknown, malformed and foreign IDs are ignored. The legacy cap applies to every caller; agent batches containing protected keys are refused atomically; see [Bulk delete admission](#bulk-delete-admission). |
+| `DeleteMemories` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Tombstone the caller's live entries among the supplied IDs and return the number removed. With the lifecycle adapter, agent batches containing unknown, malformed, foreign, or protected IDs are refused atomically without distinguishing those cases; see [Bulk delete admission](#bulk-delete-admission). |
 | `ListPendingMemories` | unary · namedUser | exempt — strict named owner in handler | Page that owner's pending proposals, with both exact bodies and the proof needed to decide. |
 | `ApproveMemory` / `RejectMemory` | unary · namedUser | exempt — strict named owner in handler | Approve or reject one exact proposal. A stale proof must be refreshed and confirmed again, not retried. |
 | `PutProjectIdentity` | unary · namedUser | exempt — strict named owner in handler | Replace both mapping lists for a project, including clearing either list. |
@@ -1229,17 +1229,27 @@ slash-joined **host-free** repository path. A dotted first segment is preserved:
 `org.example/repo` could be a real repository path, so the server never guesses
 whether a bare segment is a host; send a full remote when including the host.
 Local paths and `file:` URLs are not remotes. This is a complete replacement, not
-a patch, including when lists are absent/empty; the response is the live `memory`.
+a patch, including when lists are absent/empty. It has no compare-and-swap
+input: the last successful replacement wins and can overwrite a concurrent
+client's changes to either list. The response is the live `memory`.
 
 `ListMemoryTrash` can filter by `batch_id`; entries contain key and row ID, delete
 batch ID, `deleted_at` (`Timestamp`), deletion actor kind/user ID, and `move_tombstone`.
 A move-source tombstone can conflict on restore while its destination is live;
-false means no recorded move destination. Legacy unstamped tombstones are not restorable. `RestoreMemory` requires exactly one `id` or
-`batch_id`; `selected_ids` narrows a batch (empty selects the whole batch). Supply
-both `restore_as_path` and `restore_as_name` only for a single selected row. Restore
-returns `restored`, `batch_id`, and structured `conflicts`, with zero restored on
-any conflict. `MoveMemoryTree` takes `source` and `destination`, or only
-`inverse_batch_id` as its target. Optional `expect_count` compares the total memories
+false means no recorded move destination. Legacy unstamped tombstones have no
+batch ID but can be restored by row ID if otherwise eligible. `RestoreMemory`
+requires exactly one `id` or `batch_id`; `selected_ids` narrows a batch (empty
+selects the whole batch). Supply both `restore_as_path` and `restore_as_name`
+only for a single selected row. An in-place restore keeps its ID. Restore-as to
+a different key creates a new live ID and retains the consumed tombstone with
+its original deletion audit and move link, if any. The consumed tombstone is
+excluded from trash and restore, even if the replacement moves or is deleted;
+it can still establish divergence for an inverse rename. Restore returns
+`restored`, `batch_id`, and structured `conflicts`, with zero restored on any
+conflict; look up the destination key for the new ID. See [Memory lifecycle](memory-lifecycle.md).
+
+`MoveMemoryTree` takes `source` and `destination`, or `inverse_batch_id` as
+its target. Optional `expect_count` compares the total memories
 plus tasks (including explicit zero). It returns `moved_memories`, `moved_tasks`,
 `batch_id`, `conflicts`, `actual_count` on mismatch, and post-commit `warnings`.
 A `MemoryConflict` includes its kind (occupied, pending, diverged, ineligible, cap,
@@ -1247,6 +1257,8 @@ or unspecified) and, when relevant, `id`, `path`, and `name`, never body text.
 
 `MoveMemoryTree`, `DeleteMemories`, and `DeleteMemoryTree` accept optional
 `lift_caps`: only a named human may set it true; false or absent does not lift caps.
+A forward or inverse rename above 25 combined members requires its own explicit
+`lift_caps: true`. An inverse never inherits the forward lift.
 The bulk/tree delete responses add `batch_id` and `conflicts` to their previous
 fields. Bulk and tree deletes keep their signed 32-bit `deleted` fields; tree
 delete also keeps its optional signed 32-bit `expect_count`. The destructive

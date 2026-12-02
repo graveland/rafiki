@@ -9,8 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"connectrpc.com/connect"
 	"github.com/spf13/cobra"
@@ -229,13 +232,42 @@ func gatherMemoryProjectFacts(ctx context.Context, cwd string) (*rafikiv1.Memory
 	return facts, nil
 }
 
+// memoryDisplayText retains readable Unicode but exposes controls and default
+// ignorables. Escape literal backslashes so injected text cannot masquerade
+// as the display's escape notation. Only blocks preserve line feeds.
+func memoryDisplayText(text string, block bool) string {
+	var b strings.Builder
+	var scratch [16]byte
+	for len(text) > 0 {
+		r, n := utf8.DecodeRuneInString(text)
+		if r == utf8.RuneError && n == 1 {
+			q := strconv.AppendQuote(scratch[:0], text[:1])
+			b.Write(q[1 : len(q)-1])
+		} else if block && r == '\n' {
+			b.WriteByte('\n')
+		} else if r == '\\' || (!block && r == '"') || !unicode.IsPrint(r) || unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector) {
+			q := strconv.AppendQuoteToASCII(scratch[:0], text[:n])
+			b.Write(q[1 : len(q)-1])
+		} else {
+			b.WriteString(text[:n])
+		}
+		text = text[n:]
+	}
+	return b.String()
+}
+
+func quoteMemoryDisplay(text string) string {
+	return `"` + memoryDisplayText(text, false) + `"`
+}
+
 func printMemoryRenderDiagnostics(out io.Writer, result *rafikiv1.RenderMemoryResponse, stats, includePending bool) error {
 	var b strings.Builder
 	if includePending {
 		fmt.Fprintln(&b, "Hypothetical approval preview; no changes saved. Use memory pending to review exact proposals and proof.")
 	}
+	fmt.Fprintln(&b, "Escaped display; byte counts and review proofs refer to the original bytes.")
 	if text := result.GetText(); text != "" {
-		b.WriteString(text)
+		b.WriteString(memoryDisplayText(text, true))
 		b.WriteString("\n\n")
 	}
 	if stats {
@@ -243,9 +275,9 @@ func printMemoryRenderDiagnostics(out io.Writer, result *rafikiv1.RenderMemoryRe
 		if project == "" {
 			project = "none"
 		}
-		fmt.Fprintf(&b, "Project: %q\nRule: %q\n", project, result.GetRule())
+		fmt.Fprintf(&b, "Project: %s\nRule: %s\n", quoteMemoryDisplay(project), quoteMemoryDisplay(result.GetRule()))
 		for _, problem := range result.GetProblems() {
-			fmt.Fprintf(&b, "Problem: %q\n", problem)
+			fmt.Fprintf(&b, "Problem: %s\n", quoteMemoryDisplay(problem))
 		}
 		s := result.GetStats()
 		fmt.Fprintf(&b, "Total bytes: %d / %d\nIndex bytes: %d / %d\nDirectory bytes: %d\nIndex entries: %d\nIndex omissions counted: %d\nTokens (estimate): %d\n",
@@ -255,19 +287,19 @@ func printMemoryRenderDiagnostics(out io.Writer, result *rafikiv1.RenderMemoryRe
 			fmt.Fprintf(&b, "Auto-load bytes: %d / %d\nAuto-load omissions counted: %d\nTotal omissions counted: %d (more may exist)\n", s.GetAutoLoadBytes(), s.GetAutoLoadBudgetBytes(), s.GetAutoLoadOmitted(), s.GetOmittedCount())
 		}
 		for _, c := range result.GetCandidates() {
-			fmt.Fprintf(&b, "Candidate: %q %q (%q)\n", c.GetRule(), c.GetSlug(), c.GetDetail())
+			fmt.Fprintf(&b, "Candidate: %s %s (%s)\n", quoteMemoryDisplay(c.GetRule()), quoteMemoryDisplay(c.GetSlug()), quoteMemoryDisplay(c.GetDetail()))
 		}
 		for _, e := range result.GetEntries() {
 			status := "included"
 			if e.GetOmitted() {
 				status = "omitted"
 			}
-			fmt.Fprintf(&b, "Entry: %q %q: %d bytes (%s)\n", e.GetSection(), e.GetPath()+"/"+e.GetName(), e.GetBytes(), status)
+			fmt.Fprintf(&b, "Entry: %s %s: %d bytes (%s)\n", quoteMemoryDisplay(e.GetSection()), quoteMemoryDisplay(e.GetPath()+"/"+e.GetName()), e.GetBytes(), status)
 		}
 	}
 	if includePending {
 		for _, p := range result.GetPending() {
-			fmt.Fprintf(&b, "Pending: %q (%q, %s)\n", p.GetPath()+"/"+p.GetName(), p.GetId(), memoryProposalKind(p))
+			fmt.Fprintf(&b, "Pending: %s (%s, %s)\n", quoteMemoryDisplay(p.GetPath()+"/"+p.GetName()), quoteMemoryDisplay(p.GetId()), memoryProposalKind(p))
 		}
 	}
 	_, err := io.WriteString(out, b.String())
