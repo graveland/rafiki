@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/skills"
+	"go.graveland.dev/rafiki/pkg/users"
 )
 
 // homeView simulates the home executor's separate filesystem on the same host
@@ -35,6 +37,8 @@ type homeView struct {
 	path       string
 	reads      atomic.Int32
 	skillReads atomic.Int32
+	factsReads atomic.Int32
+	factsErr   error
 	legacy     bool
 	loseSwitch bool
 }
@@ -50,6 +54,14 @@ func (h *homeView) Provision(ctx context.Context, req *connect.Request[executorp
 func (h *homeView) ProjectContext(ctx context.Context, req *connect.Request[executorpb.ProjectContextRequest]) (*connect.Response[executorpb.ProjectContextResponse], error) {
 	h.reads.Add(1)
 	return h.Server.ProjectContext(ctx, req)
+}
+
+func (h *homeView) ProjectFacts(ctx context.Context, req *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error) {
+	h.factsReads.Add(1)
+	if h.factsErr != nil {
+		return nil, h.factsErr
+	}
+	return h.Server.ProjectFacts(ctx, req)
 }
 
 func (h *homeView) ProjectSkills(ctx context.Context, req *connect.Request[executorpb.ProjectSkillsRequest]) (*connect.Response[executorpb.ProjectSkillsResponse], error) {
@@ -77,6 +89,10 @@ func (c lostSwitchConn) Send(msg any) error {
 }
 
 func workdirTestPool(t *testing.T, servers map[string]*homeView) (*execpool.Pool, context.Context) {
+	return workdirTestPoolWithRows(t, servers, nil)
+}
+
+func workdirTestPoolWithRows(t *testing.T, servers map[string]*homeView, rows map[string]executors.Executor) (*execpool.Pool, context.Context) {
 	t.Helper()
 	ck := assert.NewAborting(t)
 	parent, err := os.MkdirTemp("/tmp", "wd-")
@@ -86,9 +102,11 @@ func workdirTestPool(t *testing.T, servers map[string]*homeView) (*execpool.Pool
 	ln, err := net.Listen("unix", sock)
 	ck.Require().NoError(err)
 	t.Cleanup(func() { _ = ln.Close() })
-	rows := make(map[string]executors.Executor)
-	for id := range servers {
-		rows[id] = row(id, id)
+	if rows == nil {
+		rows = make(map[string]executors.Executor)
+		for id := range servers {
+			rows[id] = row(id, id)
+		}
 	}
 	pool := execpool.New(pushEnrollingStore{byToken: rows})
 	go func() { _ = pool.Serve(ln) }()
@@ -394,4 +412,107 @@ func TestWorkdirProjectOrderPlacesUndeclaredExecutorsLast(t *testing.T) {
 	candidates := []executors.Executor{row("a", "a"), row("z", "z"), row("y", "y")}
 	got := workspaceProjectOrder(candidates, []string{"z", "y"})
 	assert.NewAborting(t).EqDeep([]string{"z", "y", "a"}, []string{got[0].ID, got[1].ID, got[2].ID})
+}
+
+func TestMemoryBlockUsesVerifiedWorkdirSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, home, wantProject       string
+		homeHasCwd, sourceUnavailable bool
+	}{
+		{name: "pending home", home: "home", wantProject: "source-project"},
+		{name: "ambiguous home", homeHasCwd: true, wantProject: "source-project"},
+		{name: "home only", home: "home", homeHasCwd: true, wantProject: "home-project"},
+		{name: "selected source unavailable", homeHasCwd: true, sourceUnavailable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := memoryBlockFixture(t)
+			ck := assert.NewAborting(t)
+			repo := func(slug string) string {
+				dir := memoryBlockRepo(t)
+				cmd := exec.CommandContext(t.Context(), "git", "config", "rafiki.project", slug)
+				cmd.Dir = dir
+				out, err := cmd.CombinedOutput()
+				ck.Require().NoError(err, "git config: %s", out)
+				ck.NoError(os.WriteFile(filepath.Join(dir, "CLAUDE.md"), []byte("Instructions for "+slug), 0o600))
+				return dir
+			}
+			homeRoot, homePath, sourcePath := repo("wrong-root"), repo("home-project"), repo("source-project")
+			if !tc.homeHasCwd {
+				homePath = filepath.Join(homeRoot, "missing-project")
+			}
+			home := &homeView{Server: executor.NewServer(executor.Options{Root: homeRoot, NoLSP: true}), path: homePath}
+			source := &homeView{Server: executor.NewServer(executor.Options{Root: t.TempDir(), NoLSP: true}), path: sourcePath}
+			if tc.sourceUnavailable {
+				source.factsErr = connect.NewError(connect.CodeUnavailable, errors.New("private peer detail"))
+			}
+			if tc.wantProject == "home-project" {
+				t.Cleanup(func() { _ = source.Close() })
+			}
+			views := map[string]*homeView{"home": home}
+			req := baseRequest()
+			req.Cwd, req.HomeExecutor = sourcePath, tc.home
+			req.Executors = []string{"home"}
+			if tc.wantProject != "home-project" {
+				views["source"] = source
+				req.Executors = []string{"source", "home"} // source wins if both find the cwd
+			}
+			rows := make(map[string]executors.Executor)
+			for id := range views {
+				entry := row(id, id)
+				entry.OwnerUserID = f.owner
+				rows[id] = entry
+			}
+			pool, _ := workdirTestPoolWithRows(t, views, rows)
+			f.ctrl.execPool = pool
+			for _, slug := range []string{"home-project", "source-project", "wrong-root"} {
+				putSpawnMemory(t, f, "projects."+slug, "hook for "+slug)
+			}
+			putSpawnMemory(t, f, "user", "user hook")
+			res, err := f.ctrl.Spawn(t.Context(), req, users.Identity{UserID: f.owner})
+			ck.Require().NoError(err)
+			block := readSpawnMemoryBlock(t, f, res.ChildID)
+			ck.Eq(tc.wantProject, block.Project)
+			ck.StrContains(block.Body, "user hook")
+			ck.NotStrContains(block.Body, "wrong-root")
+			snap, ok := f.ctrl.st.Get(res.ChildID)
+			ck.Require().True(ok)
+			ck.Eq(tc.home, snap.Labels[homeExecutorLabel])
+			ck.Require().True(snap.WorkspaceProject != nil)
+			if tc.wantProject == "home-project" {
+				ck.StrContains(snap.WorkspaceProject.Text, "Instructions for home-project")
+				ck.Eq(int32(1), home.factsReads.Load())
+			} else {
+				ck.StrContains(snap.WorkspaceProject.Text, "Instructions for source-project")
+				ck.Eq(int32(1), source.factsReads.Load(), "do not retry or reprovision for facts")
+				ck.Eq(int32(0), home.factsReads.Load())
+				ck.NotStrContains(block.Body, "hook for home-project")
+			}
+			if tc.sourceUnavailable {
+				ck.StrContains(block.Body, "Project: none (user memories only).")
+				ck.StrContains(block.Body, "no executor could read the working directory")
+				ck.NotStrContains(block.Body, "hook for source-project")
+				ck.NotStrContains(block.Body, "private peer detail")
+			} else {
+				ck.StrContains(block.Body, "hook for "+tc.wantProject)
+			}
+			if !tc.homeHasCwd {
+				// A later named tool call can leave a root-scoped binding on
+				// the same executor. The executor ID alone is insufficient.
+				be := f.ctrl.boundExecutorFor(res.ChildID)
+				ws, ok := be.forget("source")
+				ck.Require().True(ok)
+				_, err = be.ProjectFacts(t.Context())
+				ck.True(errors.Is(err, errNoProjectExecutor))
+				_, rebound := be.forget("source")
+				ck.False(rebound, "facts must not create a replacement binding")
+				ck.NoError(pool.Release(t.Context(), "source", ws))
+				_, err = be.clientFor(t.Context(), "source")
+				ck.Require().NoError(err)
+				_, err = be.ProjectFacts(t.Context())
+				ck.True(errors.Is(err, errNoProjectExecutor))
+				ck.Eq(int32(1), source.factsReads.Load())
+				ck.Eq(int32(0), home.factsReads.Load())
+			}
+		})
+	}
 }

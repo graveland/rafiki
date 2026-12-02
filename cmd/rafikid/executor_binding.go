@@ -149,6 +149,7 @@ type boundExecutor struct {
 
 	projectMu                                   sync.Mutex
 	projectExecutor                             string
+	projectWorkspace                            string // Handle adopted from the cwd probe.
 	projectFlight                               chan struct{}
 	projectSkills                               []skills.SkillMeta
 	projectReady, projectPublished, projectLate bool
@@ -1873,16 +1874,15 @@ func (b *boundExecutor) hasRestoredProject() bool {
 }
 
 func (b *boundExecutor) projectSource() string {
-	b.projectMu.Lock()
-	defer b.projectMu.Unlock()
-	return b.projectExecutor
+	id, _ := b.projectSourceWorkspace()
+	return id
 }
 
-func (b *boundExecutor) preferProjectSource(id string) {
+func (b *boundExecutor) preferProjectSource(id, ws string) {
 	b.projectMu.Lock()
 	defer b.projectMu.Unlock()
 	if !b.projectLoaded && b.projectFlight == nil {
-		b.projectExecutor = id
+		b.projectExecutor, b.projectWorkspace = id, ws
 	}
 }
 
@@ -1943,6 +1943,9 @@ func (b *boundExecutor) loadWorkspaceProject(ctx context.Context, id string, lat
 		text, remote, err := read(ctx)
 		b.projectMu.Lock()
 		if err == nil {
+			if late || b.projectExecutor != id {
+				b.projectWorkspace = ""
+			}
 			b.projectLoaded, b.projectText, b.projectExecutor = true, text, id
 			b.projectSkills, b.projectLate = remote, late
 		}
@@ -2002,6 +2005,12 @@ func (b *boundExecutor) loadSwitchedProject(ctx context.Context, execID string, 
 	if err != nil {
 		slog.Warn("project context unavailable after workspace call", "child", b.childID, "executor", execID, "error", err)
 	}
+}
+
+func (b *boundExecutor) projectSourceWorkspace() (id, verifiedWorkspace string) {
+	b.projectMu.Lock()
+	defer b.projectMu.Unlock()
+	return b.projectExecutor, b.projectWorkspace
 }
 
 func callProject[T any](ctx context.Context, b *boundExecutor, fn func(context.Context, tools.ExecutorClient) (T, error)) (T, error) {

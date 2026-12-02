@@ -3,6 +3,7 @@ package executor_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -88,4 +89,65 @@ func TestProvisionWorkdirFallbackSwitchesExactlyOnceUnderConcurrentCalls(t *test
 	ck.Len(gone.notices, 0)
 	ck.False(strings.TrimSpace(gone.text) == root, "the workspace must not revert to root")
 	ck.True(gone.failure != "" || strings.Contains(gone.text, "no such file"), "expected a visible failure, received %+v", gone)
+}
+
+func TestProjectFactsPendingWorkdirSwitch(t *testing.T) {
+	ck := assert.NewAborting(t)
+	root := t.TempDir()
+	wanted := filepath.Join(root, "project")
+	cmd := exec.CommandContext(t.Context(), "git", "init", "-q", root)
+	out, err := cmd.CombinedOutput()
+	ck.Require().NoError(err, "git init: %s", out)
+	ck.NoError(os.WriteFile(filepath.Join(root, "CLAUDE.md"), []byte("rafiki-project: fallback-root\n"), 0o600))
+	cl := newTestClient(t, executor.NewServer(executor.Options{Root: root, NoLSP: true}))
+	ctx := t.Context()
+	prov, err := cl.Provision(ctx, connect.NewRequest(&executorpb.ProvisionRequest{Workdir: wanted, AllowMissingWorkdir: true}))
+	ck.Require().NoError(err)
+	ck.Eq(wanted, prov.Msg.GetPendingWorkdir())
+	ws := prov.Msg.GetWorkspaceId()
+	facts := func() (*connect.Response[executorpb.ProjectFactsResponse], error) {
+		return cl.ProjectFacts(ctx, connect.NewRequest(&executorpb.ProjectFactsRequest{WorkspaceId: ws}))
+	}
+	pending, err := facts()
+	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "pending workspace must not return fallback git facts")
+	ck.True(pending == nil)
+	ck.NoError(os.Mkdir(wanted, 0o700))
+	ck.NoError(os.WriteFile(filepath.Join(wanted, "CLAUDE.md"), []byte("rafiki-project: requested-project\n"), 0o600))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		stream, err := cl.Execute(ctx, connect.NewRequest(&executorpb.ExecuteRequest{Tool: "bash", InputJson: []byte(`{"command":"pwd"}`), WorkspaceId: ws}))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer stream.Close()
+		switched := false
+		for stream.Receive() {
+			switched = switched || stream.Msg().GetWorkdir().GetState() == executorpb.WorkdirNotice_SWITCHED
+		}
+		if !switched || stream.Err() != nil {
+			t.Errorf("switch observed=%v err=%v", switched, stream.Err())
+		}
+	})
+	for range 12 {
+		wg.Go(func() {
+			<-start
+			resp, err := facts()
+			if connect.CodeOf(err) == connect.CodeFailedPrecondition && resp == nil {
+				return // Snapshot preceded the switch.
+			}
+			if err != nil || resp.Msg.GetCwd() != wanted {
+				t.Errorf("expected requested cwd after switch, got %v, %v", resp, err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	ready, err := facts()
+	ck.Require().NoError(err)
+	ck.Eq(wanted, ready.Msg.GetCwd())
+	ck.Require().Len(ready.Msg.GetMarkers(), 2)
+	ck.Eq("requested-project", ready.Msg.GetMarkers()[0].GetSlug())
 }

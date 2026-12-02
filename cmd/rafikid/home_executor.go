@@ -97,7 +97,7 @@ func (c *Controller) resolveHomeExecutor(ctx context.Context, req protocol.Spawn
 			if hit.execID == keep {
 				err = be.adopt(hit.execID, hit.wsID, hit.cl, keep == home)
 				if err == nil {
-					be.preferProjectSource(keep)
+					be.preferProjectSource(keep, hit.wsID)
 				}
 				break
 			}
@@ -446,7 +446,7 @@ func (c *Controller) homeInfo(ctx context.Context, req protocol.SpawnRequest, ow
 		info.ExecutorTools = c.executorToolsFor(homeID)
 	}
 	if be.projectSource() == "" && homeBound {
-		be.preferProjectSource(homeID)
+		be.preferProjectSource(homeID, "")
 	}
 	if id := be.projectSource(); id != "" {
 		project, pcErr := be.loadSpawnProject(ctx)
@@ -541,12 +541,29 @@ func (c *Controller) unboundWarnings(be *boundExecutor, reach []executors.Execut
 	return []string{unboundWarningPrefix + diag}
 }
 
-// ProjectFacts reads the same home workspace as the project instructions.
+// ProjectFacts uses the same source as the project instructions. Unlike
+// callProject it must not re-provision a lost workspace: a replacement on a
+// non-home executor could point at its root rather than at the child's cwd.
 func (b *boundExecutor) ProjectFacts(ctx context.Context) (projectctx.Facts, error) {
-	// This is a spawn-time read of an existing workspace, not a reason to
-	// recover or migrate it. A lost workspace means user-only fallback.
-	cl, _, ok := b.retryBinding(b.homeExecutor(), false)
-	if !ok {
+	id, verifiedWorkspace := b.projectSourceWorkspace()
+	return b.projectFactsOn(ctx, id, verifiedWorkspace)
+}
+
+func (b *boundExecutor) projectFactsOn(ctx context.Context, id, verifiedWorkspace string) (projectctx.Facts, error) {
+	if id == "" {
+		return projectctx.Facts{}, errNoProjectExecutor
+	}
+	// The binding was admitted at spawn; don't do another discovery or
+	// sandbox ownership lookup on the facts RPC's deadline.
+	b.mu.Lock()
+	var cl tools.ExecutorClient
+	if bd := b.bindings[id]; bd != nil && (bd.cwd || (verifiedWorkspace != "" && bd.wsID == verifiedWorkspace)) {
+		cl = bd.cl
+	}
+	b.mu.Unlock()
+	// Legacy pending bindings point at actual root workspaces. They cannot
+	// enforce the executor-side pending guard because no pending cwd was sent.
+	if legacy, ok := cl.(interface{ LegacyWorkdir() string }); ok && legacy.LegacyWorkdir() != "" {
 		return projectctx.Facts{}, errNoProjectExecutor
 	}
 	return fetchProjectFacts(ctx, cl)

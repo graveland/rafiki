@@ -205,12 +205,10 @@ func (c *Controller) fundiSpawnMemoryBlock(ctx context.Context, req protocol.Spa
 	var lookup projectFactsLookup
 	var sandbox bool
 	if be, ok := opts.Executor.(*boundExecutor); ok {
-		home, _, bound := be.Current()
+		home, _, _ := be.Current()
 		row, _ := c.executorRow(home)
 		sandbox = row.Isolation == "container"
-		if bound {
-			lookup = be.ProjectFacts
-		}
+		lookup = be.ProjectFacts
 	} else if c.execPool == nil {
 		lookup = localProjectFacts(req.Cwd)
 	}

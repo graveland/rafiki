@@ -683,8 +683,11 @@ ProjectFacts(workspaceId | workdir) → { cwd, inGit, gitToplevel, mainCheckout,
 
 Unary. Collects memory project matching inputs in the executor's filesystem.
 Set exactly one of `workspaceId` and `workdir`; both or neither returns
-`InvalidArgument`. An unknown workspace handle returns `NotFound`. A `workdir`
-must be an absolute, existing directory in the executor's view, validated the
+`InvalidArgument`. An unknown workspace handle returns `NotFound`. Like
+`ProjectContext`, a workspace with no project directory (including a pending
+workdir running at the fallback root) returns `FailedPrecondition`, not facts
+about the root. A `workdir` must be an absolute, existing directory in the
+executor's view, validated the
 same way as `Provision`; invalid paths return `InvalidArgument`. A handle adds
 no protection because the same caller can provision any such directory.
 
@@ -709,6 +712,10 @@ string data before opening the snapshot. These limits also apply to sandbox
 peers. `TestProjectFactsHealthyBurstWaitsForWorker` covers a ten-call burst;
 `TestProjectFactsHungWorkSaturatesBothRoutes` covers the full queue and
 deadline handling on both selectors.
+Fundi spawns use the selected project source, even when it differs from the
+home or no home was chosen. Facts use only an existing cwd workspace; a loss
+does not cause a retry, a new binding, or a read of another executor. Sandbox
+children still inherit the parent's resolved project when available.
 Daraja-hosted Claude children send their cwd to their launch executor without
 allocating a workspace. If an older executor rejects or ignores `workdir`, an
 error or an empty response `cwd` results in user-only memories with a problem

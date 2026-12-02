@@ -32,13 +32,13 @@ func (s *Server) ProjectFacts(
 	if ctx.Err() != nil {
 		return nil, projectFactsContextError(ctx)
 	}
-	var dir string
+	var ws *workspace
 	if id != "" {
-		ws, ok := s.wsReg.get(id)
+		var ok bool
+		ws, ok = s.wsReg.get(id)
 		if !ok {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("unknown workspace"))
 		}
-		dir = ws.workdir
 	}
 	if err := s.acquireProjectFactsSlot(ctx); err != nil {
 		return nil, err
@@ -54,7 +54,7 @@ func (s *Server) ProjectFacts(
 	}
 	done := make(chan result, 1)
 	go func() {
-		resp, err := s.readProjectFacts(ctx, requested, dir)
+		resp, err := s.readProjectFacts(ctx, requested, ws)
 		// Only the worker releases its slot, even when the RPC already returned.
 		<-s.projectFactsSlots
 		done <- result{resp, err}
@@ -102,11 +102,22 @@ func projectFactsContextError(ctx context.Context) error {
 	return connect.NewError(connect.CodeCanceled, context.Canceled)
 }
 
-func (s *Server) readProjectFacts(ctx context.Context, requested, dir string) (*connect.Response[executorpb.ProjectFactsResponse], error) {
+func (s *Server) readProjectFacts(ctx context.Context, requested string, ws *workspace) (*connect.Response[executorpb.ProjectFactsResponse], error) {
 	if ctx.Err() != nil {
 		return nil, projectFactsContextError(ctx)
 	}
-	if requested != "" {
+	var dir string
+	if ws != nil {
+		// A directory switch can hold this lock while resolving the pending
+		// workdir. Take it inside the bounded worker, not on the RPC goroutine.
+		dir = ws.projectDir()
+		if dir == "" {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("workspace has no project working directory"))
+		}
+		if ctx.Err() != nil {
+			return nil, projectFactsContextError(ctx)
+		}
+	} else {
 		var err error
 		dir, err = s.projectFactsResolve(requested, s.opts.Root)
 		if err != nil {
