@@ -369,6 +369,9 @@ func (c *Cockpit) memoryPanelView(width, height int) string {
 		if p.batch != nil {
 			keys = "↑/↓ select  Space mark  s restore one  R marked/all  a restore-as  r refresh  Esc back"
 		}
+		if !p.trashLoaded {
+			keys = "r refresh  Esc back"
+		}
 		if p.conflicts != "" {
 			cursor = -1
 			body = append(memoryPanelWrap(p.conflicts, width), body...)

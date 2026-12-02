@@ -5,6 +5,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -25,17 +26,23 @@ func (c *Cockpit) readMemoryTrash(more bool) tea.Cmd {
 			return nil
 		}
 		req.PageToken = p.trashToken
+	} else {
+		// Only a successful ListMemoryTrash page can offer restore targets.
+		// Restore-as may create a different live ID and leave an audit-only
+		// tombstone. Never infer which IDs are still eligible from a receipt.
+		p.trash, p.trashToken, p.trashLoaded = nil, "", false
+		clear(p.selected)
 	}
 	return c.memoryPanelCmd(false, func(ctx context.Context) func() tea.Cmd {
 		r, err := client.ListMemoryTrash(ctx, connect.NewRequest(req))
 		return func() tea.Cmd {
 			if err != nil {
-				p.status = memoryPanelError("Trash list", err)
+				msg := memoryPanelError("Trash list", err) + "; r to refresh"
+				if p.status != "" {
+					msg = p.status + "\n" + msg
+				}
+				p.status = msg
 				return nil
-			}
-			if !more {
-				p.trash = nil
-				clear(p.selected)
 			}
 			for _, row := range r.Msg.GetEntries() {
 				if row != nil {
@@ -72,7 +79,6 @@ func (c *Cockpit) memoryTrashKey(k string) tea.Cmd {
 	}
 	if k == "r" {
 		p.status, p.conflicts = "", ""
-		p.trashLoaded = false
 		return c.readMemoryTrash(false)
 	}
 	if !p.busy && len(p.trash) == 0 && (k == "down" || k == "j") {
@@ -147,12 +153,18 @@ func (c *Cockpit) askMemoryRestore(req *pb.RestoreMemoryRequest, label string) {
 			r, err := client.RestoreMemory(ctx, connect.NewRequest(req))
 			return func() tea.Cmd {
 				if err != nil {
-					p.status = memoryPanelError("Restore", err)
-					return nil
+					p.status = memoryPanelError("Restore", err) + "; checking current trash before another attempt"
+					return tea.Batch(c.readMemoryTrash(false), c.treeReadCmd(c.tree.refresh()))
 				}
 				if conflicts := r.Msg.GetConflicts(); len(conflicts) > 0 {
 					p.status = "Nothing restored. Try selected rows or restore-as."
 					p.conflicts, p.top = memoryConflictLines(conflicts), 0
+					if slices.ContainsFunc(conflicts, func(row *pb.MemoryConflict) bool {
+						return row.GetKind() == pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_INELIGIBLE
+					}) {
+						p.status = "Nothing restored. This selection includes an ineligible row; reloading trash."
+						return c.readMemoryTrash(false)
+					}
 					return nil
 				}
 				p.status = fmt.Sprintf("Restored %d memories", r.Msg.GetRestored())

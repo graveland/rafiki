@@ -233,6 +233,66 @@ func TestMemoryLifecycleTrashSelectionAndRestoreConflict(t *testing.T) {
 	a.Len(c.tree.panel.trash, 0)
 }
 
+func TestMemoryLifecycleRestoreReloadsTrashAndLiveIDs(t *testing.T) {
+	for _, as := range []bool{false, true} {
+		name := "in place"
+		if as {
+			name = "restore as"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			const sourceID = "tombstone-id"
+			original := &pb.MemoryTrashEntry{Id: sourceID, Path: "user", Name: "original", BatchId: "batch"}
+			s := &memoryPanelControl{
+				trash:         []*pb.MemoryTrashEntry{original},
+				restoreResult: &pb.RestoreMemoryResponse{Restored: 1, BatchId: "batch"},
+			}
+			c := memoryPanelFixture(t, s)
+			runTreeTestCmd(c, treeKey(c, 'S'))
+			runTreeTestCmd(c, treeKey(c, tea.KeyEnter))
+			live := &pb.MemoryRow{Id: sourceID, Path: "user", Name: "original"}
+			if as {
+				treeKey(c, 'a')
+				c.treePrompt.input.SetValue("user/different")
+				treeKey(c, tea.KeyEnter)
+				live.Id, live.Name = "new-live-id", "different"
+			} else {
+				treeKey(c, 's')
+			}
+			cmd := treeKey(c, 'y')
+			a.Len(c.tree.panel.trash, 1, "do not remove rows before the receipt")
+			s.paths = []*pb.MemoryPath{{Path: "user", Memories: 1}}
+			s.rows = []*pb.MemoryRow{live}
+			// The list contract excludes the original tombstone once consumed,
+			// even if restore-as kept that row in storage for audit.
+			s.trash = nil
+			s.trashErr = connect.NewError(connect.CodeUnavailable, errors.New("offline after commit"))
+			runTreeTestCmd(c, cmd)
+			a.Len(s.trashRequests, 3, "after success reload the same batch from page one")
+			a.Eq("batch", s.trashRequests[2].GetBatchId())
+			a.Eq("", s.trashRequests[2].GetPageToken())
+			a.Eq(sourceID, s.restores[0].GetId())
+			a.StrContains(c.View().Content, "Restored 1 memories")
+			a.StrContains(c.View().Content, "Trash list failed")
+			a.False(strings.Contains(c.View().Content, "Trash is empty"))
+			a.False(strings.Contains(c.View().Content, "user/original"))
+			for _, key := range []rune{'s', 'a', 'R', 'y'} {
+				a.Nil(treeKey(c, key), "do not offer targets from a failed relist")
+			}
+			s.trashErr = nil
+			runTreeTestCmd(c, treeKey(c, 'r'))
+			a.StrContains(c.View().Content, "Trash is empty")
+			a.Nil(treeKey(c, 's'), "the consumed tombstone is not a restore target")
+			a.Len(s.restores, 1)
+			runTreeTestCmd(c, treeKey(c, tea.KeyEscape))
+			treeKey(c, tea.KeyEscape)
+			a.Eq("user", c.tree.current().path, "live tree was reloaded independently")
+			runTreeTestCmd(c, treeKey(c, 'l'))
+			a.EqDeep([]string{live.GetId()}, treeMemoryIDs(c.tree), "render the ID returned by the live snapshot, not the restore target")
+		})
+	}
+}
+
 func TestMemoryLifecycleRenderDoesNotInstallDelayedMode(t *testing.T) {
 	a := assert.NewAborting(t)
 	s := &memoryPanelControl{}

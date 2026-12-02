@@ -243,9 +243,11 @@ keys such as `org/repo`.
 batch; move down at the end for another page. `s` restores one row, `R`
 restores the batch (Space marks a subset inside it), and `a` restores the
 selected row as a different `path/name`. Confirm with `y`. A conflict leaves
-the whole selection unchanged; choose another destination or a smaller
-selection. A move’s source tombstone is not an undo while its destination is
-live. Select a path and press `M` to enter a new subtree destination. Review
+the batch unchanged; choose another destination or a smaller selection. The
+cockpit reloads trash after a restore and does not offer cached targets if
+that refresh fails. In-place restore keeps the memory ID; restore-as may use
+a new live ID, leaving the original tombstone for audit only. A move’s source
+tombstone is not an undo while its destination is live. Select a path and press `M` to enter a new subtree destination. Review
 the partial, unverified client estimate: unloaded rows, including task-only
 ledgers, may be missing, and counts may be stale. It is not a daemon dry-run. Press `e` to explicitly use the
 estimate as the expected count, then `y` to confirm. The daemon checks the
