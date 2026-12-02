@@ -57,7 +57,7 @@ func (s *Store) ListMemoryTrash(ctx context.Context, q recall.MemoryTrashQuery) 
 		}
 	}
 	rows, err := s.pool.Query(ctx, `SELECT id::text,path::text,name,coalesce(delete_batch_id::text,''),deleted_at,coalesce(deleted_by_kind,''),coalesce(deleted_by_user::text,''),moved_to_memory_id IS NOT NULL
- FROM conversations.memory WHERE owner_user_id=$1::uuid AND deleted_at IS NOT NULL AND ($2::uuid IS NULL OR delete_batch_id=$2) AND id>$3 ORDER BY id LIMIT $4`, a.OwnerUserID, batch, seek.ID, limit+1)
+ FROM conversations.memory WHERE owner_user_id=$1::uuid AND deleted_at IS NOT NULL AND restored_to_memory_id IS NULL AND ($2::uuid IS NULL OR delete_batch_id=$2) AND id>$3 ORDER BY id LIMIT $4`, a.OwnerUserID, batch, seek.ID, limit+1)
 	if err != nil {
 		return recall.MemoryTrashPage{}, err
 	}
@@ -82,6 +82,7 @@ func (s *Store) ListMemoryTrash(ctx context.Context, q recall.MemoryTrashQuery) 
 type lifecycleMemory struct {
 	lockedMemory
 	movedTo, batch string
+	rekey          bool
 }
 
 func scanLifecycleMemory(row pgx.CollectableRow) (m lifecycleMemory, err error) {
@@ -137,7 +138,7 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 	}
 	_, err = s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
 		rows, err := tx.Query(ctx, `SELECT `+lifecycleMemoryColumns+` FROM conversations.memory
- WHERE owner_user_id=$1::uuid AND deleted_at IS NOT NULL
+ WHERE owner_user_id=$1::uuid AND deleted_at IS NOT NULL AND restored_to_memory_id IS NULL
  AND ((NOT $2 AND id=$3) OR ($2 AND delete_batch_id=$3)) AND (cardinality($4::text[])=0 OR id=ANY($4::text[]::uuid[]))
  ORDER BY id LIMIT $5 FOR UPDATE`, owner, group, target, selected, lifecycleNoticeCap+1)
 		if err != nil {
@@ -163,6 +164,7 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 			}
 			wasPlaceholder := m.Body == "" && m.generation != 0 && recall.ClassifyKey(m.Path, m.Name) == recall.KeyInstruction
 			if spec.RestoreAs != nil {
+				m.rekey = m.Path != spec.RestoreAs.Path || m.Name != spec.RestoreAs.Name
 				m.Path, m.Name = spec.RestoreAs.Path, spec.RestoreAs.Name
 			}
 			if err := validateLifecycleDestination(ctx, owner, m.lockedMemory); err != nil {
@@ -198,29 +200,28 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 			return recall.Memory{}, nil
 		}
 		for _, m := range ms {
-			// A re-keyed stamped tombstone retains source evidence (used by inverse,
-			// including transient add/delete/restore-as reuse of an old prefix). A
-			// pre-guard legacy tombstone predates every supported rename batch.
-			if spec.RestoreAs != nil && m.batch != "" {
-				var different bool
-				if err := tx.QueryRow(ctx, `SELECT (path,name) IS DISTINCT FROM ($3::ltree,$4) FROM conversations.memory WHERE owner_user_id=$1::uuid AND id=$2::uuid`, owner, m.ID, m.Path, m.Name).Scan(&different); err != nil {
+			// A re-key consumes the original tombstone without losing its original
+			// path or audit. Inverse needs that evidence even when the replacement
+			// is outside both endpoints, or itself moved or tombstoned later.
+			if m.rekey {
+				restored, err := writeMemory(ctx, tx, memoryInsert, owner, recall.Memory{Path: m.Path, Name: m.Name, Body: m.Body, Meta: m.Meta, ValidUntil: m.ValidUntil, Version: m.Version + 1}, recall.Writer{})
+				if err != nil {
 					return recall.Memory{}, err
 				}
-				if different {
-					moved, err := writeMemory(ctx, tx, memoryInsert, owner, recall.Memory{Path: m.Path, Name: m.Name, Body: m.Body, Meta: m.Meta, ValidUntil: m.ValidUntil, Version: m.Version + 1}, recall.Writer{})
-					if err != nil {
-						return recall.Memory{}, err
-					}
-					if _, err := tx.Exec(ctx, `UPDATE conversations.memory SET moved_to_memory_id=$3::uuid WHERE owner_user_id=$1::uuid AND id=$2::uuid`, owner, m.ID, moved.ID); err != nil {
-						return recall.Memory{}, err
-					}
-					changes = append(changes, lifecycleChange("restore", m.Path, m.Name, m.Body))
-					continue
+				tag, err := tx.Exec(ctx, `UPDATE conversations.memory SET restored_to_memory_id=$3::uuid
+      WHERE owner_user_id=$1::uuid AND id=$2::uuid AND deleted_at IS NOT NULL AND restored_to_memory_id IS NULL`, owner, m.ID, restored.ID)
+				if err != nil {
+					return recall.Memory{}, err
 				}
+				if tag.RowsAffected() != 1 {
+					return recall.Memory{}, recall.ErrLifecycleConflict
+				}
+				changes = append(changes, lifecycleChange("restore", m.Path, m.Name, m.Body))
+				continue
 			}
 
 			tag, err := tx.Exec(ctx, `UPDATE conversations.memory SET path=$3::ltree,name=$4,meta=$5::jsonb,deleted_at=NULL,deleted_by_kind=NULL,deleted_by_user=NULL,delete_batch_id=NULL,moved_to_memory_id=NULL,approved_at=NULL,approved_by_user=NULL,version=version+1,updated_at=clock_timestamp(),updated_by_child_id=NULL,updated_by_conversation_id=NULL,embedding=NULL,embedding_model=NULL
-    WHERE owner_user_id=$1::uuid AND id=$2::uuid AND deleted_at IS NOT NULL AND pending_body IS NULL`, owner, m.ID, m.Path, m.Name, m.Meta)
+    WHERE owner_user_id=$1::uuid AND id=$2::uuid AND deleted_at IS NOT NULL AND pending_body IS NULL AND restored_to_memory_id IS NULL`, owner, m.ID, m.Path, m.Name, m.Meta)
 			if err != nil {
 				return recall.Memory{}, mapMemoryWriteError(err)
 			}

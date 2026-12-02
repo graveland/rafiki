@@ -182,3 +182,100 @@ func TestMemoryLifecycleRestoreRechecksRecreatedKey(t *testing.T) {
 	c.Len(result.Conflicts, 1)
 	c.Eq(recall.ConflictOccupied, result.Conflicts[0].Kind)
 }
+
+func TestMemoryLifecycleRestoreAsPermanentlyConsumesSource(t *testing.T) {
+	s, p := testStore(t)
+	c := assert.NewAborting(t)
+	owner := insertUser(t, p, "owner")
+	ctx := humanMemoryContext(t.Context(), owner)
+	src, err := s.PutMemory(ctx, owner, recall.Memory{Path: "p", Name: "original", Body: "audit"}, recall.PutOpts{})
+	c.NoError(err)
+	moved, err := s.MoveMemory(ctx, owner, src.Path, src.Name, "p", "moved", recall.Writer{}, nil)
+	c.NoError(err)
+	c.NoError(s.DeleteMemory(ctx, owner, moved.Path, moved.Name))
+	var batch string
+	c.NoError(p.QueryRow(ctx, `SELECT delete_batch_id::text FROM conversations.memory WHERE id=$1::uuid`, src.ID).Scan(&batch))
+	spec := recall.RestoreMemorySpec{BatchID: batch, SelectedIDs: []string{src.ID}, RestoreAs: &recall.MemoryKey{Path: "outside", Name: "replacement"}}
+	r, changes, err := s.RestoreMemoryLifecycle(ctx, spec)
+	c.NoError(err)
+	c.Eq(int64(1), r.Memories)
+	c.Len(changes, 1)
+	dst, err := s.GetMemory(ctx, owner, "outside", "replacement")
+	c.NoError(err)
+	c.True(dst.ID != src.ID)
+	var link, originalMove, auditBatch string
+	var kept bool
+	c.NoError(p.QueryRow(ctx, `SELECT restored_to_memory_id::text,moved_to_memory_id::text,delete_batch_id::text,deleted_at IS NOT NULL AND body='audit' AND path='p' AND name='original' FROM conversations.memory WHERE id=$1::uuid`, src.ID).Scan(&link, &originalMove, &auditBatch, &kept))
+	c.True(kept)
+	c.Eq(dst.ID, link)
+	c.Eq(moved.ID, originalMove)
+	c.Eq(batch, auditBatch)
+	trash, err := s.ListMemoryTrash(ctx, recall.MemoryTrashQuery{BatchID: batch})
+	c.NoError(err)
+	c.Len(trash.Entries, 0)
+	for i := range 3 {
+		switch i {
+		case 1:
+			_, err = s.MoveMemory(ctx, owner, dst.Path, dst.Name, "further", "replacement", recall.Writer{}, nil)
+			c.NoError(err)
+		case 2:
+			c.NoError(s.DeleteMemory(ctx, owner, "further", "replacement"))
+		}
+		for _, retry := range []recall.RestoreMemorySpec{spec, {ID: src.ID}, {BatchID: batch}} {
+			r, ch, err := s.RestoreMemoryLifecycle(ctx, retry)
+			c.ErrorIs(err, recall.ErrNotFound)
+			c.Eq(int64(0), r.Memories)
+			c.Len(ch, 0)
+		}
+	}
+	// A genuinely legacy tombstone has no earlier batch or move metadata. It
+	// still consumes like any other tombstone; its replacement gets a new ID.
+	var legacy string
+	c.NoError(p.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at) VALUES($1::uuid,'p','legacy','keep',now()) RETURNING id::text`, owner).Scan(&legacy))
+	r, _, err = s.RestoreMemoryLifecycle(ctx, recall.RestoreMemorySpec{ID: legacy, RestoreAs: &recall.MemoryKey{Path: "p", Name: "legacy-copy"}})
+	c.NoError(err)
+	c.Eq(int64(1), r.Memories)
+	legacyCopy, err := s.GetMemory(ctx, owner, "p", "legacy-copy")
+	c.NoError(err)
+	c.True(legacyCopy.ID != legacy)
+	// Restore at the same key preserves that row's ID.
+	c.NoError(s.DeleteMemory(ctx, owner, legacyCopy.Path, legacyCopy.Name))
+	r, _, err = s.RestoreMemoryLifecycle(ctx, recall.RestoreMemorySpec{ID: legacyCopy.ID})
+	c.NoError(err)
+	c.Eq(int64(1), r.Memories)
+	same, err := s.GetMemory(ctx, owner, legacyCopy.Path, legacyCopy.Name)
+	c.NoError(err)
+	c.Eq(legacyCopy.ID, same.ID)
+}
+
+func TestMemoryLifecycleRestoreAsCommitRollbackKeepsSourceEligible(t *testing.T) {
+	s, p := testStore(t)
+	c := assert.NewAborting(t)
+	owner := insertUser(t, p, "owner")
+	ctx := humanMemoryContext(t.Context(), owner)
+	m, err := s.PutMemory(ctx, owner, recall.Memory{Path: "p", Name: "before", Body: "audit"}, recall.PutOpts{})
+	c.NoError(err)
+	c.NoError(s.DeleteMemory(ctx, owner, m.Path, m.Name))
+	_, err = p.Exec(ctx, `CREATE FUNCTION conversations.fail_restore_link() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refuse restoration at commit'; END $$;
+ CREATE CONSTRAINT TRIGGER fail_restore_link AFTER UPDATE ON conversations.memory DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.restored_to_memory_id IS NOT NULL) EXECUTE FUNCTION conversations.fail_restore_link()`)
+	c.NoError(err)
+	var notices []recall.Change
+	observed, ok := recall.ObservedMemoryLifecycle(recall.Observing(s, func(ch recall.Change) { notices = append(notices, ch) }))
+	c.True(ok)
+	spec := recall.RestoreMemorySpec{ID: m.ID, RestoreAs: &recall.MemoryKey{Path: "q", Name: "after"}}
+	r, err := observed.RestoreMemory(ctx, spec)
+	c.ErrorContains(err, "refuse restoration at commit")
+	c.Eq(int64(0), r.Memories)
+	c.Len(notices, 0)
+	var remains bool
+	c.NoError(p.QueryRow(ctx, `SELECT deleted_at IS NOT NULL AND restored_to_memory_id IS NULL FROM conversations.memory WHERE id=$1::uuid`, m.ID).Scan(&remains))
+	c.True(remains)
+	_, err = s.GetMemory(ctx, owner, "q", "after")
+	c.ErrorIs(err, recall.ErrNotFound)
+	_, err = p.Exec(ctx, `DROP TRIGGER fail_restore_link ON conversations.memory`)
+	c.NoError(err)
+	r, err = observed.RestoreMemory(ctx, spec)
+	c.NoError(err)
+	c.Eq(int64(1), r.Memories)
+	c.Len(notices, 1)
+}

@@ -18,10 +18,15 @@ batch (optionally selecting members); restore-as requires exactly one row.
 Restore never overwrites. A move-source tombstone cannot be restored while its
 linked destination is live. A rejected never-published placeholder is not
 restorable. Restore is a new human write, not a replay of prior approval; old
-approval and embedding metadata are cleared from the restored row. A stamped
-restore-as to a different key retains the original tombstone as history and
-links it to the restored live row; another restore cannot duplicate it while
-that replacement lives. Legacy unstamped rows restore in-place.
+approval and embedding metadata are cleared from the restored row. An
+in-place restore keeps its row ID. Restore-as to a different key creates a
+new live row ID and retains the original tombstone at its old key, with its
+original deletion audit and any original move link intact. The source's
+separate restore link permanently consumes it: it is no longer listed in
+restorable trash, and restoring it again is refused even if the replacement
+later moves or is deleted. This also applies to legacy unstamped tombstones.
+The restore response remains a count, batch and conflicts; look up the
+requested destination key for the new ID.
 
 Rename moves in place, invalidates embeddings and records member revisions. Undo
 is an inverse batch, not a restore; divergence at either prefix refuses the

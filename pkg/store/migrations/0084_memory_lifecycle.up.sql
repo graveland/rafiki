@@ -53,6 +53,9 @@ ALTER TABLE conversations.memory
     ADD COLUMN deleted_by_user uuid REFERENCES conversations.users(id),
     ADD COLUMN delete_batch_id uuid,
     ADD COLUMN moved_to_memory_id uuid REFERENCES conversations.memory(id),
+    ADD COLUMN restored_to_memory_id uuid REFERENCES conversations.memory(id),
+    ADD CONSTRAINT memory_restore_consumed_source CHECK (
+        restored_to_memory_id IS NULL OR (deleted_at IS NOT NULL AND restored_to_memory_id <> id)),
     ADD CONSTRAINT memory_pending_class CHECK (pending_body IS NULL OR
         path ~ 'user.auto-load.*' OR path ~ 'projects.*{1}.auto-load.*'),
     ADD CONSTRAINT memory_pending_size CHECK (octet_length(pending_body) <= 16384),

@@ -86,6 +86,9 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 		}
 		var destination string
 		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES ($1,'ordinary','destination','live') RETURNING id`, owner).Scan(&destination))
+		check("memory_restore_consumed_source", prefix+`restored_to_memory_id) VALUES($1,'ordinary','x','live',$2)`, owner, destination)
+		check("memory_restore_consumed_source", `UPDATE conversations.memory SET deleted_at=now(),restored_to_memory_id=id WHERE id=$1`, destination)
+		check("memory_restored_to_memory_id_fkey", prefix+`deleted_at,restored_to_memory_id) VALUES($1,'ordinary','x','deleted',now(),uuidv7())`, owner)
 		check("memory_delete_metadata", prefix+`deleted_at,moved_to_memory_id) VALUES($1,'ordinary','x','live',now(),$2)`, owner, destination)
 		_, err = db.Exec(ctx, prefix+`deleted_at,moved_to_memory_id,deleted_by_kind,deleted_by_user,delete_batch_id) VALUES($1,'ordinary','source','live',now(),$2,'human',$1,uuidv7())`, owner, destination)
 		a.NoError(err)
@@ -126,13 +129,13 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 		a.NoError(migrateTo(ctx, db, 84))
 		var body string
 		var legacy bool
-		a.NoError(db.QueryRow(ctx, `SELECT body, published AND deleted_at IS NOT NULL AND deleted_by_kind IS NULL AND deleted_by_user IS NULL AND delete_batch_id IS NULL AND review_generation=0 FROM conversations.memory WHERE name='legacy'`).Scan(&body, &legacy))
+		a.NoError(db.QueryRow(ctx, `SELECT body, published AND deleted_at IS NOT NULL AND deleted_by_kind IS NULL AND deleted_by_user IS NULL AND delete_batch_id IS NULL AND restored_to_memory_id IS NULL AND review_generation=0 FROM conversations.memory WHERE name='legacy'`).Scan(&body, &legacy))
 		a.True(legacy)
 		a.Eq("legacy body", body)
 		applyLifecycleDown(t, db)
 		a.Eq(before, lifecycleRows(t, db))
 		var dropped bool
-		a.NoError(db.QueryRow(ctx, `SELECT body, NOT (to_jsonb(m) ? 'published') FROM conversations.memory m WHERE name='legacy'`).Scan(&body, &dropped))
+		a.NoError(db.QueryRow(ctx, `SELECT body, NOT (to_jsonb(m) ?| ARRAY['published','restored_to_memory_id']) FROM conversations.memory m WHERE name='legacy'`).Scan(&body, &dropped))
 		a.True(dropped)
 		a.Eq("legacy body", body)
 		var renderIndexesRemoved bool
@@ -193,6 +196,8 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 			`INSERT INTO conversations.memory(owner_user_id,path,name,body,review_generation) VALUES ($1,'ordinary','r','still live',nextval('conversations.memory_review_generation_seq'))`,
 			`INSERT INTO conversations.memory(owner_user_id,path,name,body,approved_at,approved_by_user,review_generation,deleted_at) VALUES ($1,'user.auto-load','r','approved',now(),$1,nextval('conversations.memory_review_generation_seq'),now())`,
 			`INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at,deleted_by_user,deleted_by_kind,delete_batch_id) VALUES ($1,'ordinary','r','deleted',now(),$1,'human',uuidv7())`,
+			`WITH destination AS (INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES ($1,'ordinary','new','restored') RETURNING id)
+             INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at,restored_to_memory_id) SELECT $1,'ordinary','legacy-source','deleted',now(),id FROM destination`,
 			`INSERT INTO conversations.memory_rename_batch(owner_user_id,source,destination,undone_at) VALUES ($1,'a','b',now())`,
 		} {
 			tx, err := db.Begin(ctx)
@@ -281,7 +286,8 @@ func assertProtectedLegacyRefused(t *testing.T, db *pgxpool.Pool, instructions, 
 	var schemaUnchanged bool
 	a.NoError(db.QueryRow(ctx, `SELECT to_regclass('conversations.memory_review_generation_seq') IS NULL
         AND to_regclass('conversations.memory_rename_member') IS NULL
-        AND to_regprocedure('conversations.task_move_revision()') IS NULL`).Scan(&schemaUnchanged))
+        AND to_regprocedure('conversations.task_move_revision()') IS NULL
+        AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='conversations' AND table_name='memory' AND column_name='restored_to_memory_id')`).Scan(&schemaUnchanged))
 	a.True(schemaUnchanged)
 }
 
@@ -302,7 +308,7 @@ func TestMigrateMemoryLifecycleDownWithHistoricalProtectedTombstones(t *testing.
 	a.NoError(db.QueryRow(ctx, `SELECT jsonb_agg(to_jsonb(m) - ARRAY[
         'pending_body','pending_by_kind','pending_by_child','pending_in_conversation','pending_at',
         'approved_at','approved_by_user','published','instruction_root','review_generation',
-        'deleted_by_kind','deleted_by_user','delete_batch_id','moved_to_memory_id'
+        'deleted_by_kind','deleted_by_user','delete_batch_id','moved_to_memory_id','restored_to_memory_id'
     ] ORDER BY id)::text FROM conversations.memory m`).Scan(&before))
 	applyLifecycleDown(t, db)
 	a.Eq(before, lifecycleRows(t, db))

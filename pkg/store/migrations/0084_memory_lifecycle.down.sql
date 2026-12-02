@@ -5,9 +5,10 @@ BEGIN
     LOCK TABLE conversations.memory, conversations.memory_rename_batch,
         conversations.memory_rename_member IN ACCESS EXCLUSIVE MODE;
     IF EXISTS (SELECT 1 FROM conversations.memory WHERE pending_body IS NOT NULL
-        OR review_generation <> 0 OR approved_at IS NOT NULL OR delete_batch_id IS NOT NULL)
+        OR review_generation <> 0 OR approved_at IS NOT NULL OR delete_batch_id IS NOT NULL
+        OR restored_to_memory_id IS NOT NULL)
         OR EXISTS (SELECT 1 FROM conversations.memory_rename_batch) THEN
-        RAISE EXCEPTION 'memory lifecycle state exists; refusing to discard pending, review, delete or rename records';
+        RAISE EXCEPTION 'memory lifecycle state exists; refusing to discard pending, review, delete, restore or rename records';
     END IF;
 
     IF EXISTS (SELECT 1 FROM conversations.memory WHERE deleted_at IS NULL
@@ -38,6 +39,7 @@ BEGIN
         DROP COLUMN deleted_by_kind,
         DROP COLUMN deleted_by_user,
         DROP COLUMN delete_batch_id,
-        DROP COLUMN moved_to_memory_id;
+        DROP COLUMN moved_to_memory_id,
+        DROP COLUMN restored_to_memory_id;
     DROP SEQUENCE conversations.memory_review_generation_seq;
 END $$;
