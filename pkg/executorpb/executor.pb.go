@@ -1666,8 +1666,11 @@ func (x *Mount) GetReadOnly() bool {
 
 type ProvisionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// child_id is the daemon's id for the child this workspace serves. It is
-	// used for naming and for idempotency, never for authority.
+	// child_id is the daemon's id for the child this workspace serves. When set,
+	// the workspace's tool shells see it as RAFIKI_CHILD_ID; it is never used for
+	// authority. It is not an idempotency key: every Provision creates a new
+	// workspace with a fresh workspace_id, and root-to-home promotion and
+	// same-executor recovery depend on that for identical requests.
 	ChildId string `protobuf:"bytes,1,opt,name=child_id,json=childId,proto3" json:"child_id,omitempty"`
 	// ephemeral: the executor constructs the workspace and it is
 	// reconstructible, so the child may be rescheduled elsewhere on loss.

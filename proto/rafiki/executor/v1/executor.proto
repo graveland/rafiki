@@ -347,8 +347,11 @@ message Mount {
 }
 
 message ProvisionRequest {
-  // child_id is the daemon's id for the child this workspace serves. It is
-  // used for naming and for idempotency, never for authority.
+  // child_id is the daemon's id for the child this workspace serves. When set,
+  // the workspace's tool shells see it as RAFIKI_CHILD_ID; it is never used for
+  // authority. It is not an idempotency key: every Provision creates a new
+  // workspace with a fresh workspace_id, and root-to-home promotion and
+  // same-executor recovery depend on that for identical requests.
   string child_id = 1;
   // ephemeral: the executor constructs the workspace and it is
   // reconstructible, so the child may be rescheduled elsewhere on loss.
