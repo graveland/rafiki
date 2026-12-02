@@ -762,6 +762,7 @@ or fallback. Default preview and unlifted deletes do not probe.
 
 This detects a consistently old daemon, not routing to a different backend
 between the probe and the requested RPC or the presence of older writers.
-Use a stable upgraded endpoint and follow the mandatory stopped-writer
-cutover rules. Unprobed legacy deletes cannot prove cap enforcement or
+Use a stable upgraded endpoint, never a mixed-version pool. Drain all old
+writers and renderers before enabling the new behavior; the stopped-writer
+fence is mandatory. Unprobed legacy deletes cannot prove cap enforcement or
 restorability.

@@ -15,11 +15,11 @@ from rafiki.connect import EPOCH, EPOCH_HEADER
 @pytest.fixture
 def wire(monkeypatch, request):
     seen, replies = [], deque()
-    fallback = getattr(request, "param", lambda *_: (500, {"code": "internal"}))
+    fallback, token = getattr(request, "param", (lambda *_: (500, {"code": "internal"}), "fixture-user"))
 
     class Stub(BaseHTTPRequestHandler):
         def do_POST(self):
-            assert self.headers["Authorization"] == "Bearer fixture-user"
+            assert self.headers["Authorization"] == f"Bearer {token}"
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append((self.path, payload))
             status, body = replies.popleft() if replies else fallback(self.path, payload)
@@ -33,7 +33,7 @@ def wire(monkeypatch, request):
     with HTTPServer(("127.0.0.1", 0), Stub) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
-        client = Client(f"http://127.0.0.1:{server.server_port}", token="fixture-user", max_attempts=3)
+        client = Client(f"http://127.0.0.1:{server.server_port}", token=token, max_attempts=3)
         try:
             yield client, seen, replies
         finally:
@@ -198,7 +198,7 @@ def old_daemon(path, payload):
     return 404, {"code": "unimplemented", "message": "unknown procedure"}
 
 
-@pytest.mark.parametrize("wire", [old_daemon], indirect=True)
+@pytest.mark.parametrize("wire", [(old_daemon, "fixture-user")], indirect=True)
 def test_old_daemon_never_receives_opted_in_legacy_requests(wire):
     c, seen, _ = wire
     assert c.render_memory().text == "legacy interactive preview"
@@ -249,4 +249,27 @@ def test_lifted_delete_is_not_retried_after_successful_probe(wire):
     assert_requests(seen, [
         ("ListPendingMemories", {"limit": 1}),
         ("DeleteMemoryTree", {"path": "user.work", "expectCount": 1, "liftCaps": True}),
+    ])
+
+
+def child_preview_daemon(path, payload):
+    if not path.endswith("/RenderMemory") or payload.get("includePending"):
+        return 403, {"code": "permission_denied", "message": "named human required"}
+    return 200, {"text": "owner-only preview"}
+
+
+@pytest.mark.parametrize("wire", [(child_preview_daemon, "fixture-child")], indirect=True)
+def test_child_credential_previews_owner_view_but_not_pending(wire):
+    c, seen, _ = wire
+    profile = pb.MemoryPreviewProfile(kind="MEMORY_PREVIEW_KIND_CHILD")
+    assert c.render_memory(preview_profile=profile).text == "owner-only preview"
+    with pytest.raises(ConnectError) as exc:
+        c.render_memory(preview_profile=profile, include_pending=True)
+    assert (exc.value.code, exc.value.status, exc.value.message) == ("permission_denied", 403, "named human required")
+    expected = {"section": "all", "previewProfile": {"kind": "MEMORY_PREVIEW_KIND_CHILD"}}
+    assert_requests(seen, [
+        ("RenderMemory", {"section": "auto-load"}),
+        ("RenderMemory", expected),
+        ("RenderMemory", {"section": "auto-load"}),
+        ("RenderMemory", {**expected, "includePending": True}),
     ])

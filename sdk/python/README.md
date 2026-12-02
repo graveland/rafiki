@@ -633,6 +633,6 @@ preview and omitted/false lift flags do not probe.
 
 These checks detect a consistently old daemon, not a backend switch between
 requests, and say nothing about older writers elsewhere. Use a stable upgraded
-endpoint, never a mixed-version pool, and follow the mandatory stopped-writer
-cutover rules. A successful legacy delete is not proof of cap enforcement or
+endpoint, never a mixed-version pool. Drain all old writers and renderers
+before enabling the new behavior; the stopped-writer fence is mandatory. A successful legacy delete is not proof of cap enforcement or
 a restorable batch.

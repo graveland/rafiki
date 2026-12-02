@@ -34,12 +34,15 @@ struct Wire {
 
 impl Wire {
     async fn client(&self) -> Client {
-        self.client_with_fallback(|_, _| error_response(500, Code::Internal, "unexpected request"))
-            .await
+        self.client_with_fallback("fixture-user", |_, _| {
+            error_response(500, Code::Internal, "unexpected request")
+        })
+        .await
     }
 
     async fn client_with_fallback(
         &self,
+        token: &'static str,
         fallback: fn(&str, &[u8]) -> Response<TestBody>,
     ) -> Client {
         let wire = self.clone();
@@ -57,7 +60,7 @@ impl Wire {
                 );
                 assert_eq!(
                     header_of(&req, "authorization").as_deref(),
-                    Some("Bearer fixture-user")
+                    Some(format!("Bearer {token}").as_str())
                 );
                 let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
                 let reply = wire
@@ -71,7 +74,7 @@ impl Wire {
             })
         }))
         .await;
-        Client::new(&url, Some("fixture-user".into())).unwrap()
+        Client::new(&url, Some(token.into())).unwrap()
     }
 
     fn ok(&self, msg: impl Message) {
@@ -510,7 +513,7 @@ fn old_daemon(path: &str, body: &[u8]) -> Response<TestBody> {
 #[tokio::test]
 async fn old_daemon_never_receives_opted_in_legacy_requests() {
     let wire = Wire::default();
-    let c = wire.client_with_fallback(old_daemon).await;
+    let c = wire.client_with_fallback("fixture-user", old_daemon).await;
     assert_eq!(
         c.render_memory(&pb::RenderMemoryRequest::default())
             .await
@@ -586,5 +589,56 @@ async fn lifted_delete_is_not_retried_after_successful_probe() {
     wire.assert_requests(&[
         ("ListPendingMemories", REVIEW_PROBE.to_vec()),
         ("DeleteMemoryTree", req.encode_to_vec()),
+    ]);
+}
+
+fn child_preview_daemon(path: &str, body: &[u8]) -> Response<TestBody> {
+    if !path.ends_with("/RenderMemory")
+        || pb::RenderMemoryRequest::decode(body)
+            .unwrap()
+            .include_pending
+    {
+        return error_response(403, Code::PermissionDenied, "named human required");
+    }
+    Response::new(full(
+        pb::RenderMemoryResponse {
+            text: "owner-only preview".into(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    ))
+}
+
+#[tokio::test]
+async fn child_credential_previews_owner_view_but_not_pending() {
+    let wire = Wire::default();
+    let c = wire
+        .client_with_fallback("fixture-child", child_preview_daemon)
+        .await;
+    let owner_preview = pb::RenderMemoryRequest {
+        preview_profile: Some(pb::MemoryPreviewProfile {
+            kind: pb::MemoryPreviewKind::Child as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        c.render_memory(&owner_preview).await.unwrap().text,
+        "owner-only preview"
+    );
+    let pending = pb::RenderMemoryRequest {
+        include_pending: true,
+        ..owner_preview.clone()
+    };
+    let e = c.render_memory(&pending).await.unwrap_err();
+    assert_eq!(
+        (e.code, e.http_status, e.message.as_str()),
+        (Code::PermissionDenied, Some(403), "named human required")
+    );
+    wire.assert_requests(&[
+        ("RenderMemory", AUTO_LOAD_PROBE.to_vec()),
+        ("RenderMemory", owner_preview.encode_to_vec()),
+        ("RenderMemory", AUTO_LOAD_PROBE.to_vec()),
+        ("RenderMemory", pending.encode_to_vec()),
     ]);
 }
