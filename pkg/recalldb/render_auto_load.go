@@ -115,6 +115,8 @@ func (r renderReader) RenderPending(ctx context.Context, project string) ([]reca
 	return out, rows.Err()
 }
 
+// Identities reads live mapping metadata, including anchors with no body.
+// The published bit gates instruction bodies, not the identity namespace.
 func (r renderReader) Identities(ctx context.Context) ([]recall.ProjectIdentity, error) {
 	ctx, done := r.queryContext(ctx)
 	defer done()
@@ -122,7 +124,7 @@ func (r renderReader) Identities(ctx context.Context) ([]recall.ProjectIdentity,
 	const bytesLimit = 8 << 20
 	rows, err := r.tx.Query(ctx, `SELECT subpath(path,1,1)::text AS slug,
  CASE WHEN pg_column_size(meta)<=$3 THEN jsonb_build_object('dirs',meta->'dirs','remotes',meta->'remotes') END
- FROM conversations.memory WHERE owner_user_id=$1 AND deleted_at IS NULL AND published
+ FROM conversations.memory WHERE owner_user_id=$1 AND deleted_at IS NULL
  AND (valid_until IS NULL OR valid_until > now()) AND path ~ 'projects.*{1}' AND name='identity'
  ORDER BY subpath(path,1,1)::text COLLATE "C",id LIMIT $2`, r.owner, limit+1, 1<<20)
 	if err != nil {
