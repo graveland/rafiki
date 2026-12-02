@@ -57,7 +57,8 @@ func memoryBlockFixture(t *testing.T) *forkFixture {
 
 func putSpawnMemory(t *testing.T, f *forkFixture, path, body string) {
 	t.Helper()
-	_, err := f.ctrl.recall.st.PutMemory(t.Context(), f.owner, recall.Memory{Path: path, Name: "about", Body: body}, recall.PutOpts{})
+	actor := recall.Actor{Kind: recall.ActorHuman, OwnerUserID: f.owner}
+	_, err := f.ctrl.recall.st.PutMemory(recall.WithActor(t.Context(), actor), f.owner, recall.Memory{Path: path, Name: "about", Body: body}, recall.PutOpts{})
 	assert.NewAborting(t).NoError(err)
 }
 
@@ -426,7 +427,9 @@ func TestMemoryBlockOversizedExecutorFallsBack(t *testing.T) {
 	ck := assert.NewAborting(t)
 	putSpawnMemory(t, f, "user", "user hook")
 	putSpawnMemory(t, f, "projects.demo", "project hook")
-	_, err := f.ctrl.recall.st.PutMemory(t.Context(), insertOwnerUser(t, f.pool, "oversized-facts-other", false), recall.Memory{Path: "user", Name: "about", Body: "foreign hook"}, recall.PutOpts{})
+	other := insertOwnerUser(t, f.pool, "oversized-facts-other", false)
+	actor := recall.Actor{Kind: recall.ActorHuman, OwnerUserID: other}
+	_, err := f.ctrl.recall.st.PutMemory(recall.WithActor(t.Context(), actor), other, recall.Memory{Path: "user", Name: "about", Body: "foreign hook"}, recall.PutOpts{})
 	ck.NoError(err)
 	exec := &fakeExec{id: "oversized"}
 	binder := newFakeBinder(exec)

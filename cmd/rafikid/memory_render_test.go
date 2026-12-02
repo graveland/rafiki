@@ -31,7 +31,8 @@ func TestRenderMemoryOwnerIsolationAndFactsFailure(t *testing.T) {
 		{other, "projects.alpha", "other project hook"},
 		{other, "projects.foreign-only", "foreign only hook"},
 	} {
-		_, err := c.recall.st.PutMemory(t.Context(), row.owner, recall.Memory{Path: row.path, Name: "note", Body: row.body}, recall.PutOpts{})
+		actor := recall.Actor{Kind: recall.ActorHuman, OwnerUserID: row.owner}
+		_, err := c.recall.st.PutMemory(recall.WithActor(t.Context(), actor), row.owner, recall.Memory{Path: row.path, Name: "note", Body: row.body}, recall.PutOpts{})
 		ck.NoError(err)
 	}
 	s := connectapi.NewServer(nil)
