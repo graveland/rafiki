@@ -331,6 +331,67 @@ func TestMemoryBlockProjectFactsErrorClassification(t *testing.T) {
 	}
 }
 
+func oversizedExecutorFacts() projectctx.Facts {
+	facts := projectctx.Facts{Cwd: "/private-peer/demo", GitConfigProject: "demo"}
+	for i := range 10_000 {
+		facts.Markers = append(facts.Markers, projectctx.Marker{Dir: fmt.Sprintf("/private-peer/%d", i), File: "CLAUDE.md", Slug: "invalid slug"})
+	}
+	return facts
+}
+
+func TestMemoryBlockDiscardsOversizedFactsBeforeSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		facts projectctx.Facts
+	}{
+		{"markers", oversizedExecutorFacts()},
+		{"remotes", projectctx.Facts{Cwd: "/private-peer", Remotes: make([]projectctx.Remote, 1025)}},
+		{"bytes", projectctx.Facts{Cwd: "/private-peer", GitConfigProject: strings.Repeat("x", 512<<10)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewCollecting(t)
+			got, err := spawnProjectFacts(t.Context(), func(context.Context) (projectctx.Facts, error) { return tc.facts, nil })
+			ck.Eq("executor project facts exceed render limits", fmt.Sprint(err))
+			ck.Eq(projectctx.Facts{}.Cwd, got.Cwd)
+			ck.Len(got.Markers, 0)
+			ck.Len(got.Remotes, 0)
+			ck.Eq("", got.GitConfigProject)
+		})
+	}
+}
+
+type oversizedMemoryFactsClient struct{ *fakeExec }
+
+func (oversizedMemoryFactsClient) ProjectFacts(context.Context) (projectctx.Facts, error) {
+	return oversizedExecutorFacts(), nil
+}
+
+func TestMemoryBlockOversizedExecutorFallsBack(t *testing.T) {
+	f := memoryBlockFixture(t)
+	ck := assert.NewAborting(t)
+	putSpawnMemory(t, f, "user", "user hook")
+	putSpawnMemory(t, f, "projects.demo", "project hook")
+	_, err := f.ctrl.recall.st.PutMemory(t.Context(), insertOwnerUser(t, f.pool, "oversized-facts-other", false), recall.Memory{Path: "user", Name: "about", Body: "foreign hook"}, recall.PutOpts{})
+	ck.NoError(err)
+	exec := &fakeExec{id: "oversized"}
+	binder := newFakeBinder(exec)
+	binder.clientOverride = oversizedMemoryFactsClient{exec}
+	f.ctrl.binderForOverride = func(protocol.SpawnRequest, executorOwner) executorBinder { return binder }
+	row := executors.Executor{ID: exec.id, Enabled: true, OwnerUserID: f.owner}
+	f.ctrl.execPool = &fakePool{live: []execpool.LiveExecutor{{Executor: row}}}
+	res, err := f.ctrl.Spawn(t.Context(), protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: memoryBlockRepo(t)}, users.Identity{UserID: f.owner})
+	ck.NoError(err)
+	block := readSpawnMemoryBlock(t, f, res.ChildID)
+	ck.Eq(f.owner, block.OwnerUserID)
+	ck.Eq(recall.RuleNone, block.Rule)
+	ck.StrContains(block.Body, "Project: none (user memories only).")
+	ck.StrContains(block.Body, "executor project facts exceed render limits")
+	ck.StrContains(block.Body, "user hook")
+	for _, forbidden := range []string{"project hook", "foreign hook", "private-peer"} {
+		ck.NotStrContains(block.Body, forbidden)
+	}
+}
+
 func TestMemoryBlockHungExecutorFallsBack(t *testing.T) {
 	f := memoryBlockFixture(t)
 	ck := assert.NewAborting(t)

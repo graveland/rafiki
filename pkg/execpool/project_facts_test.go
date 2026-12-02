@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -45,7 +46,7 @@ func TestProjectFactsClientRoundTrip(t *testing.T) {
 	s := httptest.NewServer(handler)
 	defer s.Close()
 	client := &workspaceClient{
-		executorClient: &executorClient{inner: executorpbconnect.NewExecutorServiceClient(s.Client(), s.URL)},
+		executorClient: &executorClient{facts: newProjectFactsClient(s.Client(), s.URL)},
 		workspaceID:    "ws_test",
 	}
 
@@ -72,4 +73,41 @@ func TestProjectFactsClientRoundTrip(t *testing.T) {
 	got, err = client.ProjectFacts(t.Context())
 	c.Eq(connect.CodeNotFound, connect.CodeOf(err))
 	c.EqDeep(projectctx.Facts{}, got)
+}
+
+type fixedProjectFactsResponse struct {
+	executorpbconnect.UnimplementedExecutorServiceHandler
+	msg *executorpb.ProjectFactsResponse
+}
+
+func (f fixedProjectFactsResponse) ProjectFacts(context.Context, *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error) {
+	return connect.NewResponse(f.msg), nil
+}
+
+func TestProjectFactsClientRejectsOversizedResponse(t *testing.T) {
+	markers := make([]*executorpb.ProjectMarker, 10_000)
+	for i := range markers {
+		markers[i] = &executorpb.ProjectMarker{File: "CLAUDE.md"}
+	}
+	for _, tc := range []struct {
+		name string
+		code connect.Code
+		msg  *executorpb.ProjectFactsResponse
+	}{
+		{"message bytes", connect.CodeResourceExhausted, &executorpb.ProjectFactsResponse{Cwd: "/private", GitConfigProject: strings.Repeat("private", 160_000)}},
+		{"marker count", connect.CodeUnknown, &executorpb.ProjectFactsResponse{Cwd: "/private", Markers: markers}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			_, handler := executorpbconnect.NewExecutorServiceHandler(fixedProjectFactsResponse{msg: tc.msg})
+			srv := httptest.NewServer(handler)
+			defer srv.Close()
+			client := &executorClient{facts: newProjectFactsClient(srv.Client(), srv.URL)}
+			got, err := client.ProjectFactsForWorkdir(t.Context(), "/worktree/sub")
+			ck.True(err != nil)
+			ck.Eq(tc.code, connect.CodeOf(err))
+			ck.EqDeep(projectctx.Facts{}, got)
+			ck.NotStrContains(err.Error(), "private")
+		})
+	}
 }

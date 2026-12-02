@@ -112,7 +112,7 @@ func factsGit(ctx context.Context, cwd string, args ...string) (out, stderr stri
 	// during the copy, but we still reap Git and join the pipe readers.
 	err = cmd.Run()
 	if stdout.overflow || diagnostics.overflow {
-		return "", "", errFactsGitOutputLimit
+		return "", "", ErrFactsGitOutputLimit
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
@@ -127,7 +127,8 @@ func factsGit(ctx context.Context, cwd string, args ...string) (out, stderr stri
 
 const factsGitStreamLimit = 64 << 10 // per command, per stream
 
-var errFactsGitOutputLimit = errors.New("gather project facts: git output exceeds project facts limit")
+// ErrFactsGitOutputLimit is safe to show without raw Git output.
+var ErrFactsGitOutputLimit = errors.New("gather project facts: git output exceeds project facts limit")
 
 type factsGitOutput struct {
 	buffer   bytes.Buffer
@@ -139,7 +140,7 @@ func (o *factsGitOutput) Write(p []byte) (int, error) {
 	if len(p) > factsGitStreamLimit-o.buffer.Len() {
 		o.overflow = true
 		o.stop()
-		return 0, errFactsGitOutputLimit
+		return 0, ErrFactsGitOutputLimit
 	}
 	return o.buffer.Write(p)
 }

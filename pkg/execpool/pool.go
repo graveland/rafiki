@@ -605,7 +605,7 @@ func (p *Pool) serve(conn *upgradeconn.Conn, a admission) {
 	lc := &liveConn{
 		executor:    e,
 		describe:    desc.Msg,
-		client:      &executorClient{inner: cl, inflight: &inFlight{id: e.ID}},
+		client:      &executorClient{inner: cl, facts: newProjectFactsClient(httpClient, "http://executor"), inflight: &inFlight{id: e.ID}},
 		httpCli:     httpClient,
 		remoteAddr:  remote,
 		network:     conn.RemoteAddr().Network(),
@@ -1073,13 +1073,25 @@ func (c *executorClient) ProjectFactsForWorkdir(ctx context.Context, workdir str
 	return c.projectFacts(ctx, &executorpb.ProjectFactsRequest{Workdir: workdir})
 }
 
+// Limit wire bytes (including decompressed bytes) before protobuf decoding.
+// Scope the limit to this RPC: other executor procedures have different budgets.
+func newProjectFactsClient(httpClient connect.HTTPClient, baseURL string) *connect.Client[executorpb.ProjectFactsRequest, executorpb.ProjectFactsResponse] {
+	return connect.NewClient[executorpb.ProjectFactsRequest, executorpb.ProjectFactsResponse](
+		httpClient, baseURL+executorpbconnect.ExecutorServiceProjectFactsProcedure,
+		connect.WithReadMaxBytes(1<<20),
+	)
+}
+
 func (c *executorClient) projectFacts(ctx context.Context, req *executorpb.ProjectFactsRequest) (projectctx.Facts, error) {
 	defer c.inflight.enter()()
-	resp, err := c.inner.ProjectFacts(ctx, connect.NewRequest(req))
+	resp, err := c.facts.CallUnary(ctx, connect.NewRequest(req))
 	if err != nil {
 		return projectctx.Facts{}, fmt.Errorf("executor project facts: %w", err)
 	}
 	msg := resp.Msg
+	if err := projectctx.ValidateRenderFactCounts(len(msg.GetMarkers()), len(msg.GetRemotes())); err != nil {
+		return projectctx.Facts{}, err
+	}
 	facts := projectctx.Facts{
 		Cwd:              msg.GetCwd(),
 		InGit:            msg.GetInGit(),
@@ -1299,6 +1311,7 @@ var _ tools.ExecutorClient = (*executorClient)(nil)
 
 type executorClient struct {
 	inner executorpbconnect.ExecutorServiceClient
+	facts *connect.Client[executorpb.ProjectFactsRequest, executorpb.ProjectFactsResponse]
 	// inflight counts RPCs open on this executor's single connection so
 	// pressure on the HTTP/2 stream limit is visible before callers start
 	// waiting. Shared by every workspaceClient built off this client, and nil

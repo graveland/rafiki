@@ -233,7 +233,7 @@ func testHungProjectFacts(t *testing.T, validation bool) {
 		for range 2 {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			var waiting []<-chan error
-			for i := range projectFactsWaitCapacity {
+			for i := range 64 {
 				req := directReq
 				if i%2 == 1 {
 					req = workspaceReq
@@ -241,7 +241,7 @@ func testHungProjectFacts(t *testing.T, validation bool) {
 				waiting = append(waiting, start(ctx, req))
 			}
 			synctest.Wait()
-			c.Eq(projectFactsWaitCapacity, len(s.projectFactsWaiters))
+			c.Eq(64, len(s.projectFactsWaiters))
 			for range 12 {
 				for _, req := range []*executorpb.ProjectFactsRequest{directReq, workspaceReq} {
 					err := <-start(ctx, req)
@@ -265,7 +265,8 @@ func TestProjectFactsHealthyBurstWaitsForWorker(t *testing.T) {
 		c := assert.NewAborting(t)
 		s := NewServer(Options{Root: root, NoLSP: true})
 		defer func() { _ = s.Close() }()
-		release := make(chan struct{}, projectFactsConcurrency+1)
+		const burst = 10 // the daemon default child cap
+		release := make(chan struct{}, burst)
 		defer close(release)
 		s.projectFactsResolve = func(requested, _ string) (string, error) { return requested, nil }
 		s.projectFactsLoad = func(_ context.Context, dir string) (projectctx.Facts, error) {
@@ -291,20 +292,21 @@ func TestProjectFactsHealthyBurstWaitsForWorker(t *testing.T) {
 		}
 		synctest.Wait()
 		c.Eq(projectFactsConcurrency, len(s.projectFactsSlots))
-		fifth := start()
-		synctest.Wait()
-		select {
-		case err := <-fifth:
-			t.Fatalf("fifth call returned before any worker finished: %v", err)
-		default:
+		for range burst - projectFactsConcurrency {
+			first = append(first, start())
 		}
-		// Release the original work; the waiting call can then start and finish.
+		synctest.Wait()
+		c.Eq(burst-projectFactsConcurrency, len(s.projectFactsWaiters))
+		c.Eq(projectFactsConcurrency, len(s.projectFactsSlots))
+		// Release the original work; the waiters can then start and finish.
 		for range cap(release) {
 			release <- struct{}{}
 		}
 		for _, done := range first {
 			c.NoError(<-done)
 		}
-		c.NoError(<-fifth)
+		synctest.Wait()
+		c.Eq(0, len(s.projectFactsSlots))
+		c.Eq(0, len(s.projectFactsWaiters))
 	})
 }

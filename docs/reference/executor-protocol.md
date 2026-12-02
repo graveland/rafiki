@@ -691,7 +691,7 @@ no protection because the same caller can provision any such directory.
 The lookup has a five-second handler deadline and does not log gathered values.
 Four executor-local slots cover both filesystem validation and facts collection,
 regardless of which selector was used. With all worker slots occupied, up to
-four additional handlers can wait for a slot under their caller/handler deadline
+64 additional handlers can wait for a slot under their caller/handler deadline
 without starting workers. Further calls receive `ResourceExhausted`. Cancellation
 or deadline expiry ends the wait or RPC but cannot interrupt a stuck filesystem
 call; the worker holds its slot until it returns.
@@ -699,7 +699,13 @@ At spawn, the daemon allows three seconds before opening the memory snapshot.
 If either the daemon's deadline expires or the executor reports
 `DeadlineExceeded`, the user-only memory block gets the same timeout category.
 Other executor failures use a generic category; peer error text is never
-included in the block.
+included in the block. A full waiting room may therefore yield a persisted
+user-only block. The daemon caps the ProjectFacts response before decoding
+(1 MiB) and rejects facts over four markers, 1,024 remotes or 512 KiB of
+string data before opening the snapshot. These limits also apply to sandbox
+peers. `TestProjectFactsHealthyBurstWaitsForWorker` covers a ten-call burst;
+`TestProjectFactsHungWorkSaturatesBothRoutes` covers the full queue and
+deadline handling on both selectors.
 Daraja-hosted Claude children send their cwd to their launch executor without
 allocating a workspace. If an older executor rejects or ignores `workdir`, an
 error or an empty response `cwd` results in user-only memories with a problem

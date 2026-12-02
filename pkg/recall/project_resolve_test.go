@@ -109,3 +109,25 @@ func TestResolveProjectBoundsProblems(t *testing.T) {
 	c.Eq(`invalid project slug "!" in AGENTS.md in /repo/a`, got.Problems[1])
 	c.Eq(`invalid project slug "!" in AGENTS.md in /repo/g`, got.Problems[7])
 }
+
+func TestResolveMarkerInterleavedDirectories(t *testing.T) {
+	ck := assert.NewAborting(t)
+	first := projectctx.Marker{Dir: "/first", File: "AGENTS.md", Slug: "agents"}
+	second := projectctx.Marker{Dir: "/second", File: "CLAUDE.md", Slug: "fallback"}
+	// The first unlike-file sibling is selected; neither kind of duplicate
+	// changes it. The interleaved /second must not reorder /first.
+	markers := []projectctx.Marker{first, second,
+		{Dir: first.Dir, File: first.File, Slug: "ignored-agents"},
+		{Dir: first.Dir, File: "CLAUDE.md", Slug: "winner"},
+		{Dir: first.Dir, File: "CLAUDE.md", Slug: "ignored-claude"},
+	}
+	facts := projectctx.Facts{Markers: markers}
+	ck.EqDeep(ProjectMatch{"winner", RuleMarker, "CLAUDE.md in /first", []string{
+		"CLAUDE.md and AGENTS.md in /first name different projects (winner, agents); using CLAUDE.md",
+	}}, ResolveProject(facts, nil))
+	markers[3].Slug = "bad.slug"
+	ck.EqDeep(ProjectMatch{"fallback", RuleMarker, "CLAUDE.md in /second", []string{
+		"CLAUDE.md and AGENTS.md in /first name different projects (bad.slug, agents); using CLAUDE.md",
+		`invalid project slug "bad.slug" in CLAUDE.md in /first`,
+	}}, ResolveProject(facts, nil))
+}

@@ -113,9 +113,13 @@ func spawnProjectFacts(ctx context.Context, lookup projectFactsLookup) (projectc
 		// A remote transport or local git error can contain connection or
 		// working-directory details. The prompt only needs the failure class.
 		return projectctx.Facts{}, errNoProjectExecutor
-	default:
-		return facts, nil
 	}
+	// Even a sandbox peer can supply arbitrary facts. Discard them before
+	// renderMemoryBlock opens its snapshot so only the user index is read.
+	if err := projectctx.ValidateRenderFacts(facts); err != nil {
+		return projectctx.Facts{}, errors.New("executor project facts exceed render limits")
+	}
+	return facts, nil
 }
 
 func localProjectFacts(cwd string) projectFactsLookup {

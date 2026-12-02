@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -261,10 +262,14 @@ func (s *memoryCLIStub) MemoryPaths(_ context.Context, req *connect.Request[pb.M
 type memoryRenderCLIStub struct {
 	rafikiv1connect.UnimplementedControlHandler
 	requests chan *pb.RenderMemoryRequest
+	reply    func(*pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error)
 }
 
 func (s *memoryRenderCLIStub) RenderMemory(_ context.Context, r *connect.Request[pb.RenderMemoryRequest]) (*connect.Response[pb.RenderMemoryResponse], error) {
 	s.requests <- r.Msg
+	if s.reply != nil {
+		return s.reply(r.Msg)
+	}
 	return connect.NewResponse(&pb.RenderMemoryResponse{
 		Text: "rendered prompt", Project: "sample", Rule: "marker", Problems: []string{"example problem"},
 		Stats: &pb.MemoryRenderStats{TotalBytes: 15, BudgetBytes: 49152, IndexBytes: 10, IndexBudgetBytes: 12288, IndexEntries: 1, EstimatedTokens: 3},
@@ -296,7 +301,8 @@ func TestMemoryRenderCLI(t *testing.T) {
 	ck.Eq("", stderr)
 	req := <-stub.requests
 	ck.Eq("index", req.GetSection())
-	ck.StrContains(req.GetFactsError(), missing)
+	ck.Eq("could not gather workspace project facts", req.GetFactsError())
+	ck.NotStrContains(req.GetFactsError(), missing)
 	ck.StrContains(out, "rendered prompt\n\nProject: sample\nRule: marker\nProblem: example problem\n")
 	ck.StrContains(out, "Total bytes: 15 / 49152\nIndex bytes: 10 / 12288\n")
 	ck.StrContains(out, "Tokens (estimate): 3\n")
@@ -320,6 +326,24 @@ func TestMemoryRenderCLI(t *testing.T) {
 	ck.Eq("", out)
 	ck.StrContains(stderr, "memory render:")
 	ck.Eq(1, strings.Count(stderr, "\n"))
+}
+
+func TestMemoryRenderPromptFallsBackOnLongLookupError(t *testing.T) {
+	ck := assert.NewAborting(t)
+	stub, dir := memoryRenderPromptFixtureWithReply(t, 1, func(req *pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error) {
+		if req.GetFacts() != nil || len(req.GetFactsError()) > 1024 || req.GetFactsError() == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("expected bounded lookup failure"))
+		}
+		return connect.NewResponse(&pb.RenderMemoryResponse{Text: "Project: none (user memories only).\n\nuser/note: user hook"}), nil
+	})
+	private := "/private/" + strings.Repeat("path-component/", 150) + "dummy-secret"
+	out, stderr, err := runMemoryRenderPrompt(dir, func(context.Context, string) (*pb.MemoryProjectFacts, error) {
+		return nil, &os.PathError{Op: "stat", Path: private, Err: os.ErrNotExist}
+	})
+	ck.NoError(err)
+	ck.Eq("Project: none (user memories only).\n\nuser/note: user hook", out)
+	ck.Eq("", stderr)
+	ck.Eq("could not gather workspace project facts", (<-stub.requests).GetFactsError())
 }
 
 func TestMemoryRenderPromptFallsBackOnOversizedGit(t *testing.T) {
@@ -436,6 +460,11 @@ func TestMemoryRenderPromptFallsBackWhileProjectLookupBlocked(t *testing.T) {
 
 func memoryRenderPromptFixture(t *testing.T, requestCount int) (*memoryRenderCLIStub, string) {
 	t.Helper()
+	return memoryRenderPromptFixtureWithReply(t, requestCount, nil)
+}
+
+func memoryRenderPromptFixtureWithReply(t *testing.T, requestCount int, reply func(*pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error)) (*memoryRenderCLIStub, string) {
+	t.Helper()
 	ck := assert.NewAborting(t)
 	isolateProfiles(t)
 	resetProfileCache()
@@ -445,7 +474,7 @@ func memoryRenderPromptFixture(t *testing.T, requestCount int) (*memoryRenderCLI
 	ck.NoError(err)
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "control.sock")
-	stub := &memoryRenderCLIStub{requests: make(chan *pb.RenderMemoryRequest, requestCount)}
+	stub := &memoryRenderCLIStub{requests: make(chan *pb.RenderMemoryRequest, requestCount), reply: reply}
 	route, handler := rafikiv1connect.NewControlHandler(stub)
 	serveConnectOnUnixSocket(t, sock, route, handler)
 	writeTokenedProfile(t, sock, "rfk_tok")

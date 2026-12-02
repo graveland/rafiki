@@ -672,7 +672,19 @@ func runMemoryRender(cmd *cobra.Command, cwd, section string, lookup memoryProje
 	req.Facts, err = waitMemoryProjectFacts(factsCtx, cwd, lookup)
 	cancel()
 	if err != nil {
-		req.FactsError = err.Error()
+		// Never send a filesystem, subprocess, or other lookup diagnostic
+		// verbatim; the server can echo this field in the rendered block.
+		req.Facts = nil
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			req.FactsError = context.DeadlineExceeded.Error()
+		case errors.Is(err, context.Canceled):
+			req.FactsError = context.Canceled.Error()
+		case errors.Is(err, projectctx.ErrFactsGitOutputLimit):
+			req.FactsError = projectctx.ErrFactsGitOutputLimit.Error()
+		default:
+			req.FactsError = "could not gather workspace project facts"
+		}
 	}
 	// Leave room for the daemon's snapshot deadline without hanging the hook
 	// on a daemon that accepts the connection but never answers.

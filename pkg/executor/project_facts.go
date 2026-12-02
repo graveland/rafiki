@@ -12,7 +12,7 @@ import (
 
 const (
 	projectFactsConcurrency  = 4
-	projectFactsWaitCapacity = 4
+	projectFactsWaitCapacity = 64
 )
 
 // ProjectFacts reads matching inputs in the executor's filesystem without

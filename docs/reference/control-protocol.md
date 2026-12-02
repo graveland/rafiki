@@ -1084,9 +1084,12 @@ locally with a three-second timeout. It makes `cwd` absolute, gathers Git
 checkout facts and ordered project markers, and strips credentials from remote
 URLs or omits ambiguous remotes before sending them. SDK callers must avoid
 sending credentials in their facts. At most four markers, 1,024 remotes,
-512 KiB of aggregate fact string data, and 1 KiB of `facts_error` text are
-accepted (counted in bytes, not characters). Excess is refused with
-`InvalidArgument` before opening the snapshot, without echoing the inputs.
+and 512 KiB of aggregate fact string data are accepted (counted in bytes,
+not characters). Excess facts are refused with `InvalidArgument` before
+opening the snapshot, without echoing the inputs. The CLI sends a fixed
+lookup-error category, never raw paths or error text. SDK diagnostics in
+`facts_error` are truncated to 1 KiB of valid UTF-8; do not send paths or
+secrets in this field, as the bounded text is returned to the caller.
 
 A non-empty `facts_error` or missing `cwd` selects user-only rendering and is
 reported in `problems`. Otherwise the daemon resolves a project and reads the

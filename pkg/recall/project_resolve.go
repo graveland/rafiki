@@ -129,23 +129,33 @@ func (m *ProjectMatch) addProblem(format string, args ...any) {
 }
 
 func resolveMarker(markers []projectctx.Marker, m *ProjectMatch) (projectctx.Marker, bool) {
-	seen := make(map[string]bool)
+	// Record the first marker and its first sibling from a different file
+	// per directory, even when markers from several directories interleave.
+	// Walk the original slice again to keep first-seen directory precedence.
+	type group struct{ first, sibling int } // sibling is one-based; zero means absent
+	groups := make(map[string]group)
 	for i, marker := range markers {
-		if seen[marker.Dir] {
+		g, ok := groups[marker.Dir]
+		if !ok {
+			groups[marker.Dir] = group{first: i}
+		} else if g.sibling == 0 && marker.File != markers[g.first].File {
+			g.sibling = i + 1
+			groups[marker.Dir] = g
+		}
+	}
+	for i, marker := range markers {
+		g := groups[marker.Dir]
+		if i != g.first {
 			continue
 		}
-		seen[marker.Dir] = true
-		for _, other := range markers[i+1:] {
-			if other.Dir != marker.Dir || other.File == marker.File {
-				continue
-			}
+		if g.sibling != 0 {
+			other := markers[g.sibling-1]
 			if other.File == "CLAUDE.md" {
 				marker, other = other, marker
 			}
 			if other.Slug != marker.Slug {
 				m.addProblem("CLAUDE.md and AGENTS.md in %s name different projects (%s, %s); using CLAUDE.md", marker.Dir, marker.Slug, other.Slug)
 			}
-			break
 		}
 		if ValidSlug(marker.Slug) == nil {
 			return marker, true

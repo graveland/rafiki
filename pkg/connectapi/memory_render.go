@@ -5,7 +5,7 @@ package connectapi
 import (
 	"context"
 	"errors"
-	"fmt"
+	"strings"
 
 	"connectrpc.com/connect"
 
@@ -14,19 +14,19 @@ import (
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
-const (
-	maxRenderMarkers         = 4 // native collection reads two files at up to two roots
-	maxRenderRemotes         = 1024
-	maxRenderFactBytes       = 512 << 10
-	maxRenderFactsErrorBytes = 1024
-)
+const maxRenderFactsErrorBytes = 1024
 
 func (s *Server) RenderMemory(ctx context.Context, req *connect.Request[rafikiv1.RenderMemoryRequest]) (*connect.Response[rafikiv1.RenderMemoryResponse], error) {
 	section := req.Msg.GetSection()
 	if section != "" && section != "all" && section != "index" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("section must be all or index"))
 	}
-	if err := validateMemoryRenderFacts(req.Msg); err != nil {
+	wireFacts := req.Msg.GetFacts()
+	if err := projectctx.ValidateRenderFactCounts(len(wireFacts.GetMarkers()), len(wireFacts.GetRemotes())); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	facts := memoryProjectFacts(wireFacts)
+	if err := projectctx.ValidateRenderFacts(facts); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	m, err := s.recallManager()
@@ -35,9 +35,10 @@ func (s *Server) RenderMemory(ctx context.Context, req *connect.Request[rafikiv1
 	}
 	var factsErr error
 	if msg := req.Msg.GetFactsError(); msg != "" {
-		factsErr = errors.New(msg)
+		// Slice before repairing UTF-8 to bound work even for a huge diagnostic.
+		factsErr = errors.New(strings.ToValidUTF8(msg[:min(len(msg), maxRenderFactsErrorBytes)], ""))
 	}
-	result, match, err := m.RenderMemory(ctx, memoryProjectFacts(req.Msg.GetFacts()), factsErr)
+	result, match, err := m.RenderMemory(ctx, facts, factsErr)
 	if err != nil {
 		switch {
 		case errors.Is(err, recall.ErrNoOwner):
@@ -64,32 +65,6 @@ func (s *Server) RenderMemory(ctx context.Context, req *connect.Request[rafikiv1
 			IndexOmitted: int64(result.Stats.IndexOmitted), EstimatedTokens: int64(result.Stats.EstimatedTokens),
 		},
 	}), nil
-}
-
-// Bound resolver work before converting the facts or opening a snapshot; in
-// particular, context cancellation cannot interrupt in-memory marker matching.
-func validateMemoryRenderFacts(req *rafikiv1.RenderMemoryRequest) error {
-	f := req.GetFacts()
-	if len(f.GetMarkers()) > maxRenderMarkers {
-		return fmt.Errorf("facts may contain at most %d markers", maxRenderMarkers)
-	}
-	if len(f.GetRemotes()) > maxRenderRemotes {
-		return fmt.Errorf("facts may contain at most %d remotes", maxRenderRemotes)
-	}
-	if len(req.GetFactsError()) > maxRenderFactsErrorBytes {
-		return fmt.Errorf("facts_error may contain at most %d bytes", maxRenderFactsErrorBytes)
-	}
-	n := len(f.GetCwd()) + len(f.GetGitToplevel()) + len(f.GetMainCheckout()) + len(f.GetGitConfigProject())
-	for _, r := range f.GetRemotes() {
-		n += len(r.GetName()) + len(r.GetUrl())
-	}
-	for _, m := range f.GetMarkers() {
-		n += len(m.GetDir()) + len(m.GetFile()) + len(m.GetSlug())
-	}
-	if n > maxRenderFactBytes {
-		return fmt.Errorf("facts may contain at most %d bytes of string data", maxRenderFactBytes)
-	}
-	return nil
 }
 
 func memoryProjectFacts(f *rafikiv1.MemoryProjectFacts) projectctx.Facts {

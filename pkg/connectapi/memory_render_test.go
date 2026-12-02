@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
@@ -91,7 +92,6 @@ func TestRenderMemoryRejectsOversizedFactsBeforeStore(t *testing.T) {
 		{"markers", "markers", &pb.RenderMemoryRequest{Facts: &pb.MemoryProjectFacts{Cwd: "/workspace", Markers: markers}}},
 		{"remotes", "remotes", &pb.RenderMemoryRequest{Facts: &pb.MemoryProjectFacts{Remotes: make([]*pb.MemoryProjectRemote, 1025)}}},
 		{"aggregate bytes", "bytes", &pb.RenderMemoryRequest{Facts: &pb.MemoryProjectFacts{Cwd: "/", GitConfigProject: large, Remotes: []*pb.MemoryProjectRemote{{Url: large}}}}},
-		{"diagnostic", "facts_error", &pb.RenderMemoryRequest{FactsError: large}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ck := assert.NewCollecting(t)
@@ -108,4 +108,17 @@ func TestRenderMemoryRejectsOversizedFactsBeforeStore(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRenderMemoryTruncatesLongDiagnostic(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := NewServer(nil)
+	m := &memoryRenderManager{}
+	s.SetRecallManager(m)
+	prefix := strings.Repeat("x", 1023)
+	_, err := s.RenderMemory(t.Context(), connect.NewRequest(&pb.RenderMemoryRequest{FactsError: prefix + "é" + strings.Repeat("tail", 300)}))
+	ck.NoError(err)
+	ck.Eq(1, m.calls)
+	ck.True(utf8.ValidString(m.err.Error()))
+	ck.Eq(prefix, m.err.Error())
 }
