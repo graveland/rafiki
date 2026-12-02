@@ -102,3 +102,60 @@ func TestObservingSkipsVerifyAndFailures(t *testing.T) {
 	ck.ErrorIs(st.DeleteMemory(ctx, "owner", "p", "n"), f.err)
 	ck.Eq(0, n)
 }
+
+type reviewDeleteFixture struct {
+	observingFixture
+	outcome                  ReviewDisposition
+	reviewCalls, legacyCalls int
+}
+
+func (f *reviewDeleteFixture) DeleteMemoryWithReview(context.Context, string, string, string) (ReviewDisposition, error) {
+	f.reviewCalls++
+	return f.outcome, f.err
+}
+
+func (f *reviewDeleteFixture) DeleteMemory(context.Context, string, string, string) error {
+	f.legacyCalls++
+	return f.err
+}
+
+func TestObservingDeleteUsesCommittedReceipt(t *testing.T) {
+	c := assert.NewAborting(t)
+	type deleteReceipt interface {
+		DeleteMemoryWithReview(context.Context, string, string, string) (ReviewDisposition, error)
+	}
+	f := &reviewDeleteFixture{outcome: ReviewPending}
+	var events []Change
+	wrapped := Observing(f, func(event Change) { events = append(events, event) })
+	store := wrapped.(deleteReceipt)
+	ctx := t.Context()
+	// The observer must follow the committed receipt, not infer from a key
+	// or actor value; the backend alone decides whether the content changed.
+	outcome, err := store.DeleteMemoryWithReview(ctx, "owner", "ordinary", "not-a-review-key")
+	c.NoError(err)
+	c.Eq(ReviewPending, outcome)
+	c.Len(events, 0)
+	f.outcome = ReviewNone
+	c.NoError(wrapped.DeleteMemory(ctx, "owner", "user.auto-load", "live-change"))
+	c.Len(events, 1)
+	c.Eq("live-change", events[0].Name)
+	outcome, err = store.DeleteMemoryWithReview(ctx, "owner", "user.auto-load", "typed-live-change")
+	c.NoError(err)
+	c.Eq(ReviewNone, outcome)
+	c.Len(events, 2)
+	c.Eq("typed-live-change", events[1].Name)
+	f.outcome, f.err = ReviewPending, ErrPendingLocked
+	outcome, err = store.DeleteMemoryWithReview(ctx, "owner", "work", "denied")
+	c.ErrorIs(err, ErrPendingLocked)
+	c.Eq(ReviewNone, outcome)
+	c.Len(events, 2)
+	c.Eq(4, f.reviewCalls)
+	c.Eq(0, f.legacyCalls)
+	// A legacy-only backend stays usable for ordinary keys and cannot
+	// receive a protected delete (its successful receipt would be ambiguous).
+	legacy := Observing(&observingFixture{}, func(event Change) { events = append(events, event) })
+	outcome, err = legacy.(deleteReceipt).DeleteMemoryWithReview(ctx, "owner", "user.auto-load", "protected")
+	c.ErrorIs(err, ErrProtectedMemory)
+	c.Eq(ReviewNone, outcome)
+	c.Len(events, 2)
+}

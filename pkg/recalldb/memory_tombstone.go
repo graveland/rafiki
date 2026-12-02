@@ -111,14 +111,20 @@ func StampMemoryTombstone(ctx context.Context, tx pgx.Tx, owner, id, batch, dest
 	return err
 }
 
-// DeleteMemory deletes a live row or proposes a single instruction deletion.
-// A nil result for an instruction and a server-bound agent guarantees a
-// committed empty pending proposal, never an immediate tombstone.
+// DeleteMemory deletes a key immediately or proposes its deletion.
 func (s *Store) DeleteMemory(ctx context.Context, owner, path, name string) error {
+	_, err := s.DeleteMemoryWithReview(ctx, owner, path, name)
+	return err
+}
+
+var _ recall.MemoryDeleteReviewer = (*Store)(nil)
+
+// DeleteMemoryWithReview returns the disposition of this committed operation.
+func (s *Store) DeleteMemoryWithReview(ctx context.Context, owner, path, name string) (recall.ReviewDisposition, error) {
 	if err := guardKey(ctx, owner, path, name, false); err != nil {
-		return err
+		return recall.ReviewNone, err
 	}
-	_, err := s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
+	out, err := s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
 		m, err := lockMemory(ctx, tx, owner, path, name)
 		if err != nil {
 			return recall.Memory{}, err
@@ -132,7 +138,7 @@ func (s *Store) DeleteMemory(ctx context.Context, owner, path, name string) erro
 		}
 		return recall.Memory{}, StampMemoryTombstone(ctx, tx, owner, m.ID, uuid.NewString(), "")
 	})
-	return err
+	return out.WriteReviewDisposition(), err
 }
 
 // DeleteMemoryTree is the guarded legacy tree-delete entrypoint. The Control

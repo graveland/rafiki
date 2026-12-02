@@ -63,7 +63,7 @@ func (s *observingStore) report(owner, path, name, op, child, body string, at ti
 }
 
 func (s *observingStore) write(owner, op string, w Writer, m Memory, err error) (Memory, error) {
-	if err == nil && !m.Unchanged && m.ProposalDisposition() != ReviewPending {
+	if err == nil && !m.Unchanged && m.WriteReviewDisposition() != ReviewPending {
 		s.report(owner, m.Path, m.Name, op, w.ChildID, m.Body, time.Now())
 	}
 	return m, err
@@ -89,7 +89,7 @@ func (s *observingStore) MoveMemory(ctx context.Context, owner, fromPath, fromNa
 	if err == nil {
 		at := time.Now()
 		s.report(owner, fromPath, fromName, "delete", w.ChildID, "", at)
-		if m.ProposalDisposition() != ReviewPending {
+		if m.WriteReviewDisposition() != ReviewPending {
 			s.report(owner, m.Path, m.Name, "move", w.ChildID, m.Body, at)
 		}
 	}
@@ -102,15 +102,32 @@ func (s *observingStore) CopyMemory(ctx context.Context, owner, fromPath, fromNa
 }
 
 func (s *observingStore) DeleteMemory(ctx context.Context, owner, path, name string) error {
-	err := s.Store.DeleteMemory(ctx, owner, path, name)
-	a := ActorFromContext(ctx)
-	// A successful single-key agent delete of an instruction is always a
-	// proposal, never an immediate tombstone.
-	proposal := ClassifyKey(path, name) == KeyInstruction && (a.Kind == ActorTopLevelAgent || a.Kind == ActorChildAgent)
-	if err == nil && !proposal {
+	_, err := s.DeleteMemoryWithReview(ctx, owner, path, name)
+	return err
+}
+
+var _ MemoryDeleteReviewer = (*observingStore)(nil)
+
+func (s *observingStore) DeleteMemoryWithReview(ctx context.Context, owner, path, name string) (ReviewDisposition, error) {
+	var outcome ReviewDisposition
+	var err error
+	if backend, ok := s.Store.(MemoryDeleteReviewer); ok {
+		outcome, err = backend.DeleteMemoryWithReview(ctx, owner, path, name)
+	} else {
+		// Legacy stores can delete ordinary memory but cannot give a reliable
+		// receipt or implement the protected mutation contract.
+		if ClassifyKey(path, name) != KeyOrdinary {
+			return ReviewNone, ErrProtectedMemory
+		}
+		err = s.Store.DeleteMemory(ctx, owner, path, name)
+	}
+	if err != nil {
+		return ReviewNone, err
+	}
+	if outcome == ReviewNone {
 		s.report(owner, path, name, "delete", writerChildFrom(ctx), "", time.Now())
 	}
-	return err
+	return outcome, nil
 }
 
 func (s *observingStore) DeleteMemoryTree(ctx context.Context, owner, path string, expectCount *int32) (DeleteTreeResult, error) {

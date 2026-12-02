@@ -62,9 +62,9 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	}
 	receipt := put(a, proposed, recall.PutOpts{ExpectVersion: &live.Version, ExpectMemoryID: &live.ID, Writer: recall.Writer{ChildID: "spoof"}})
 	type proposalReceipt interface {
-		ProposalDisposition() recall.ReviewDisposition
+		WriteReviewDisposition() recall.ReviewDisposition
 	}
-	c.Eq(recall.ReviewPending, any(&receipt).(proposalReceipt).ProposalDisposition())
+	c.Eq(recall.ReviewPending, any(receipt).(proposalReceipt).WriteReviewDisposition())
 	encoded, err := json.Marshal(receipt)
 	c.NoError(err)
 	c.True(!strings.Contains(string(encoded), "ReviewDisposition"))
@@ -77,17 +77,17 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 		effective, err := read(a, owner, rule.Path, rule.Name)
 		c.NoError(err)
 		c.Eq(proposed.Body, effective.Body)
-		c.Eq(recall.ReviewNone, effective.ProposalDisposition(), "effective read is not a proposal receipt")
+		c.Eq(recall.ReviewNone, effective.WriteReviewDisposition(), "effective read is not a proposal receipt")
 		c.True(effective.ReadAt == nil, "reading pending text must not update read_at")
 		got, err := read(h, owner, rule.Path, rule.Name)
 		c.NoError(err)
 		c.Eq(live.Body, got.Body)
-		c.Eq(recall.ReviewNone, got.ProposalDisposition(), "human read is not a proposal receipt")
+		c.Eq(recall.ReviewNone, got.WriteReviewDisposition(), "human read is not a proposal receipt")
 	}
 	got, err := obs.MemoryByID(a, owner, live.ID)
 	c.NoError(err)
 	c.Eq(live.Body, got.Body)
-	c.Eq(recall.ReviewNone, got.ProposalDisposition())
+	c.Eq(recall.ReviewNone, got.WriteReviewDisposition())
 	c.True(got.ReadAt == nil)
 	placeholder := proposed
 	placeholder.Name = "placeholder"
@@ -103,7 +103,7 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	c.NoError(err)
 	c.Eq(2, len(tree.Rows))
 	for _, row := range tree.Rows {
-		c.Eq(recall.ReviewNone, row.ProposalDisposition())
+		c.Eq(recall.ReviewNone, row.WriteReviewDisposition())
 		if row.ID == live.ID {
 			c.Eq(live.Body, row.Body)
 		} else {
@@ -197,10 +197,20 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	c.NoError(err)
 	c.Eq(live.Version+1, approved.Memory.Version)
 	c.Eq(proposed.Body, approved.Memory.Body)
-	c.Eq(recall.ReviewNone, approved.Memory.ProposalDisposition(), "approved live result is not a proposal receipt")
+	c.Eq(recall.ReviewNone, approved.Memory.WriteReviewDisposition(), "approved live result is not a proposal receipt")
 	c.Eq(3, len(changes))
 	c.Eq("proposalsecret", changes[2].FirstLine)
-	c.NoError(obs.DeleteMemory(a, owner, rule.Path, rule.Name))
+	type reviewedDelete interface {
+		DeleteMemoryWithReview(context.Context, string, string, string) (recall.ReviewDisposition, error)
+	}
+	d := obs.(reviewedDelete)
+	outcome, err := d.DeleteMemoryWithReview(a, owner, rule.Path, rule.Name)
+	c.NoError(err)
+	c.Eq(recall.ReviewPending, outcome)
+	c.Eq(3, len(changes))
+	outcome, err = d.DeleteMemoryWithReview(h, owner, rule.Path, rule.Name)
+	c.ErrorIs(err, recall.ErrPendingLocked)
+	c.Eq(recall.ReviewNone, outcome)
 	c.Eq(3, len(changes))
 	_, err = obs.GetMemory(a, owner, rule.Path, rule.Name)
 	c.ErrorIs(err, recall.ErrNotFound)
@@ -219,6 +229,15 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	var stamped int
 	c.NoError(st.pool.QueryRow(h, `SELECT count(*) FROM conversations.memory WHERE id=$1::uuid AND deleted_at IS NOT NULL AND deleted_by_kind='human' AND deleted_by_user=owner_user_id AND approved_by_user=owner_user_id AND delete_batch_id=$2::uuid`, live.ID, deleted.BatchID).Scan(&stamped))
 	c.Eq(1, stamped)
+	outcome, err = d.DeleteMemoryWithReview(h, owner, rule.Path, placeholder.Name)
+	c.NoError(err)
+	c.Eq(recall.ReviewNone, outcome)
+	c.Eq(5, len(changes))
+	c.Eq(placeholder.Name, changes[4].Name)
+	outcome, err = d.DeleteMemoryWithReview(h, owner, rule.Path, placeholder.Name)
+	c.ErrorIs(err, recall.ErrNotFound)
+	c.Eq(recall.ReviewNone, outcome)
+	c.Eq(5, len(changes))
 }
 
 func TestProtectedMemoryConcurrentPuts(t *testing.T) {
@@ -322,14 +341,14 @@ func TestProtectedMemoryTransfersAndEmbeddingFence(t *testing.T) {
 	c.NoError(err)
 	copied, err := obs.CopyMemory(a, owner, "work", "a", "projects.repo.auto-load", "copy", recall.Writer{})
 	c.NoError(err)
-	c.Eq(recall.ReviewPending, copied.ProposalDisposition())
+	c.Eq(recall.ReviewPending, copied.WriteReviewDisposition())
 	c.Eq("", copied.Body)
 	c.Eq(1, len(changes))
 	_, err = obs.CopyMemory(a, owner, "work", "a", copied.Path, copied.Name, recall.Writer{})
 	c.ErrorIs(err, recall.ErrPendingLocked)
 	moved, err := obs.MoveMemory(a, owner, "work", "a", "user.auto-load", "moved", recall.Writer{}, &src.ID)
 	c.NoError(err)
-	c.Eq(recall.ReviewPending, moved.ProposalDisposition())
+	c.Eq(recall.ReviewPending, moved.WriteReviewDisposition())
 	c.Eq("", moved.Body)
 	c.Eq(2, len(changes))
 	c.Eq("delete", changes[1].Op)
@@ -359,14 +378,14 @@ func TestProtectedMemoryTransfersAndEmbeddingFence(t *testing.T) {
 	p.ValidUntil = nil
 	ordinary, err := st.PutMemory(a, owner, p, recall.PutOpts{})
 	c.NoError(err)
-	c.Eq(recall.ReviewNone, ordinary.ProposalDisposition())
+	c.Eq(recall.ReviewNone, ordinary.WriteReviewDisposition())
 	// A live input fetched before a proposal is still valid; fabricated pending
 	// bytes and embeds spanning a subsequently approved live change are not.
 	old := recall.EmbedItem{ID: live.ID, Source: recall.SourceMemory, Text: live.Path + "/" + live.Name + "\n\n" + live.Body}
 	edit, err := obs.EditMemory(a, owner, live.Path, live.Name, live.Body, "different", recall.Writer{})
 	c.NoError(err)
 	c.Eq(live.Body, edit.Body)
-	c.Eq(recall.ReviewPending, edit.ProposalDisposition())
+	c.Eq(recall.ReviewPending, edit.WriteReviewDisposition())
 	fabricated := old
 	fabricated.Text = live.Path + "/" + live.Name + "\n\ndifferent"
 	blank := recall.EmbedItem{ID: copied.ID, Source: recall.SourceMemory, Text: copied.Path + "/" + copied.Name + "\n\n"}
@@ -394,7 +413,7 @@ func TestProtectedMemoryTransfersAndEmbeddingFence(t *testing.T) {
 	appended, err := obs.AppendMemory(a, owner, live.Path, live.Name, "line", recall.Writer{})
 	c.NoError(err)
 	c.Eq("different", appended.Body)
-	c.Eq(recall.ReviewPending, appended.ProposalDisposition())
+	c.Eq(recall.ReviewPending, appended.WriteReviewDisposition())
 	effective, err := obs.GetMemory(a, owner, live.Path, live.Name)
 	c.NoError(err)
 	c.Eq("different\nline", effective.Body)
