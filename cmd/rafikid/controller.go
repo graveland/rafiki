@@ -2922,6 +2922,10 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		slog.Warn("write state record (spawning)", "childId", childID, "error", err)
 	}
 
+	if bound := c.boundExecutorFor(childID); bound != nil {
+		bound.enableProjectPublication()
+	}
+
 	// The child's own row is written (or the daemon has no store to write to).
 	// From here the spawn cannot be unwound, so its sandbox must NOT be: clear
 	// the failure-path teardown armed above.

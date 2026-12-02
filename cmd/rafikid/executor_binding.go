@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -140,24 +141,26 @@ type executorBinder interface {
 // per-call decision (resolve); re-binding a binding happens only when a call
 // fails for a LIVENESS reason — never when a tool merely reports failure.
 //
-// bindings is keyed by executor id, and ONE of them is the HOME binding
-// (b.home): the one whose workspace the child's labels name, which owns the
-// child's cwd and the project tier, and which a pinned child cannot leave. The
-// others are ordinary workspaces at the executors' roots, created because the
-// agent named that machine for a call. Only the home binding is ever written to
-// the child's labels.
+// Each executor gets its own binding and working directory. Only the home
+// binding is recorded in the child's workspace labels.
 type boundExecutor struct {
 	childID string
 	binder  executorBinder
 
-	projectMu        sync.Mutex
-	projectExecutor  string // Set before child start, or by the first successful late load.
-	projectLoaded    bool
-	projectText      string
-	onProjectContext func(*childstore.WorkspaceProjectContext, bool)
+	projectMu                                   sync.Mutex
+	projectExecutor                             string
+	projectFlight                               chan struct{}
+	projectSkills                               []skills.SkillMeta
+	projectReady, projectPublished, projectLate bool
+	projectRestored                             bool
+	projectQueued                               bool
+	projectLoaded                               bool
+	projectText                                 string
+	onProjectContext                            func(*childstore.WorkspaceProjectContext, bool)
 
 	mu       sync.Mutex
 	bindings map[string]*binding // executor id → live binding
+	workdirs map[string]bool     // executor id → fallback not yet observed to end
 	home     string              // executor id of the binding that owns the labels; "" none
 
 	// homeSeeded records that b.home has been read from the child's label
@@ -182,13 +185,14 @@ type boundExecutor struct {
 
 // binding is one live (executor, workspace) pair.
 type binding struct {
-	wsID string
-	cl   tools.ExecutorClient
+	wsID       string
+	legacyRoot string
+	cl         tools.ExecutorClient
 
 	// cwd records that this workspace was provisioned as the child's HOME
 	// workspace (its cwd applies, the labels name it). A binding made for a
-	// named call is a root-level workspace and can never be PROMOTED: the
-	// child's cwd would not apply there, so a promotion re-provisions.
+	// named call is not a home binding; promotion re-provisions to publish
+	// the home labels.
 	cwd bool
 
 	// ready is closed once this binding's FIRST provision has settled --
@@ -780,8 +784,7 @@ func (b *boundExecutor) ensureBindingHeld(ctx context.Context, execID string, wa
 		var oldWS string
 		var newBd *binding
 		if current && wantCwd && !bd.cwd && !b.closed {
-			// PUBLISH SITE (promotion): a root-level workspace cannot serve as
-			// home, because the child's cwd would never apply there.
+			// PUBLISH SITE (promotion): a home provision also publishes labels.
 			//
 			// Provision-then-release, never destroy-then-provision: the
 			// replacement is made FIRST and published under the lock, and the
@@ -864,6 +867,12 @@ func (b *boundExecutor) publishWorkspace(ctx context.Context, bd *binding, execI
 		return fmt.Errorf("%w (executor %s)", errBindingSuperseded, shortID(execID))
 	}
 	bd.wsID, bd.cl, bd.cwd = wsID, cl, cwd
+	if state, ok := cl.(interface{ PendingWorkdir() bool }); ok && state.PendingWorkdir() {
+		if b.workdirs == nil {
+			b.workdirs = make(map[string]bool)
+		}
+		b.workdirs[execID] = true
+	}
 	b.mu.Unlock()
 	return nil
 }
@@ -1039,7 +1048,7 @@ func (b *boundExecutor) provision(ctx context.Context, bd *binding, execID strin
 	}
 	close(bd.ready)
 
-	if _, wire := cl.(interface{ PendingWorkdir() bool }); !wantCwd && !wire {
+	if _, wire := cl.(interface{ Workdir() string }); !wantCwd && !wire {
 		// One-time note, on the first provision of a non-home binding: the
 		// child's cwd does NOT apply here, and a model that assumes it does
 		// writes into the wrong tree.
@@ -1585,8 +1594,10 @@ func (b *boundExecutor) dropBinding(ctx context.Context, bd *binding, execID, ws
 		return
 	}
 	delete(b.bindings, execID)
+	legacyRoot := bd.legacyRoot
 	b.mu.Unlock()
 	b.releaseAsync(ctx, execID, wsID)
+	b.releaseAsync(ctx, execID, legacyRoot)
 }
 
 // isLivenessFailure reports whether err means "this executor cannot serve
@@ -1623,7 +1634,7 @@ func isLivenessFailure(err error) bool {
 // closure that closed over the CALLER's ctx instead would silently drop the
 // owner, because the wrap only rebinds callBound's local copy. Both attempts
 // (the first call and the recover retry) receive the wrapped ctx.
-func callBound[T any](ctx context.Context, b *boundExecutor, idempotent bool, fn func(context.Context, tools.ExecutorClient) (T, error)) (T, error) {
+func callBound[T any](ctx context.Context, b *boundExecutor, idempotent, changesWorkdir bool, fn func(context.Context, tools.ExecutorClient) (T, error)) (T, error) {
 	var zero T
 	ctx = execpool.WithOwner(ctx, b.childID)
 	execID, _, err := b.resolve(ctx)
@@ -1634,8 +1645,17 @@ func callBound[T any](ctx context.Context, b *boundExecutor, idempotent bool, fn
 	if err != nil {
 		return zero, err
 	}
+	if changesWorkdir {
+		b.advanceLegacyWorkdir(ctx, execID, bd)
+	}
 	cl, staleWS := b.callTarget(bd)
-	out, err := workspaceCall(ctx, b, execID, cl, fn)
+	run := func(id string, cl tools.ExecutorClient) (T, error) {
+		if !changesWorkdir {
+			return fn(ctx, cl)
+		}
+		return workspaceCall(ctx, b, id, cl, fn)
+	}
+	out, err := run(execID, cl)
 	if err == nil {
 		return out, nil
 	}
@@ -1646,27 +1666,69 @@ func callBound[T any](ctx context.Context, b *boundExecutor, idempotent bool, fn
 	if !ok {
 		return zero, err
 	}
-	return workspaceCall(ctx, b, served, rebuilt, fn)
+	return run(served, rebuilt)
 }
 
-// Observe stream metadata without doing an RPC inside Receive: that could
-// deadlock against executor stream admission. The same note slot is rendered
-// by the native and Claude-shaped tool wrappers.
-func workspaceCall[T any](ctx context.Context, b *boundExecutor, execID string, cl tools.ExecutorClient, fn func(context.Context, tools.ExecutorClient) (T, error)) (T, error) {
-	var switched bool
+// A legacy executor can only change cwd by creating a second workspace.
+// Keep the root workspace until teardown so its existing jobs keep running.
+func (b *boundExecutor) advanceLegacyWorkdir(ctx context.Context, id string, bd *binding) {
+	cl, old := b.callTarget(bd)
+	wd, ok := cl.(interface{ LegacyWorkdir() string })
+	if !ok || wd.LegacyWorkdir() == "" {
+		return
+	}
+	probe, cancel := context.WithTimeout(ctx, homeProbeTimeout)
+	defer cancel()
+	ws, _, next, err := b.binder.ProbeOn(probe, id)
+	if err != nil || ws == "" {
+		return
+	}
+	b.mu.Lock()
+	if b.closed || b.bindings[id] != bd || bd.wsID != old {
+		b.mu.Unlock()
+		b.releaseAsync(ctx, id, ws)
+		return
+	}
+	bd.legacyRoot, bd.wsID, bd.cl = old, ws, next
+	b.mu.Unlock()
+	// The durable home label still names the retained root. ReleaseOthers
+	// also releases the replacement, and resume provisions from the saved cwd.
+}
+
+// Stream metadata is collected before doing any additional RPC. A reprovision
+// can leave fallback without a SWITCHED frame, so also observe provision state.
+func workspaceCall[T any](ctx context.Context, b *boundExecutor, id string, cl tools.ExecutorClient, fn func(context.Context, tools.ExecutorClient) (T, error)) (T, error) {
+	name := b.binder.DisplayName(id)
+	state, hasState := cl.(interface {
+		Workdir() string
+		PendingWorkdir() bool
+		LegacyWorkdir() string
+	})
+
+	fallback := false
 	out, err := fn(execpool.WithWorkdirNotice(ctx, func(notice *executorpb.WorkdirNotice) {
-		name := b.binder.DisplayName(execID)
-		switch notice.State {
-		case executorpb.WorkdirNotice_FALLBACK:
+		if notice.State == executorpb.WorkdirNotice_FALLBACK {
+			fallback = true
 			appendExecutorNote(ctx, fmt.Sprintf("[%s: %s not found, running in %s]", name, notice.Wanted, notice.Using))
-		case executorpb.WorkdirNotice_SWITCHED:
-			appendExecutorNote(ctx, fmt.Sprintf("[%s: now running in %s]", name, notice.Using))
-			switched = true
-		case executorpb.WorkdirNotice_STATE_UNSPECIFIED:
 		}
 	}), cl)
-	if switched {
-		b.loadSwitchedProject(ctx, execID, cl)
+	if hasState && state.LegacyWorkdir() != "" {
+		appendExecutorNote(ctx, fmt.Sprintf("[%s: %s not found, running in %s]", name, state.LegacyWorkdir(), state.Workdir()))
+	}
+	if hasState && !fallback && !state.PendingWorkdir() {
+		b.mu.Lock()
+		current := b.bindings[id] != nil && b.bindings[id].cl == cl
+		switched := current && b.workdirs[id]
+		if switched {
+			delete(b.workdirs, id)
+		}
+		b.mu.Unlock()
+		if switched {
+			appendExecutorNote(ctx, fmt.Sprintf("[%s: now running in %s]", name, state.Workdir()))
+		}
+		if current && (err == nil || switched) {
+			b.queueSwitchedProject(ctx, id, cl)
+		}
 	}
 	return out, err
 }
@@ -1726,7 +1788,7 @@ func callHome[T any](ctx context.Context, b *boundExecutor, idempotent bool, fn 
 }
 
 func (b *boundExecutor) Execute(ctx context.Context, tool string, input json.RawMessage) (toolmeta.Result, error) {
-	return callBound(ctx, b, isIdempotentTool(tool), func(ctx context.Context, cl tools.ExecutorClient) (toolmeta.Result, error) {
+	return callBound(ctx, b, isIdempotentTool(tool), true, func(ctx context.Context, cl tools.ExecutorClient) (toolmeta.Result, error) {
 		return cl.Execute(ctx, tool, input)
 	})
 }
@@ -1737,13 +1799,13 @@ func (b *boundExecutor) Execute(ctx context.Context, tool string, input json.Raw
 // (Controller.handleJobEvent) routes them by owner, so a successful start
 // needs no bookkeeping on this side.
 func (b *boundExecutor) StartJob(ctx context.Context, command string) (string, error) {
-	return callBound(ctx, b, false, func(ctx context.Context, cl tools.ExecutorClient) (string, error) {
+	return callBound(ctx, b, false, true, func(ctx context.Context, cl tools.ExecutorClient) (string, error) {
 		return cl.StartJob(ctx, command)
 	})
 }
 
 func (b *boundExecutor) JobOutput(ctx context.Context, handle string, since int64) (tools.JobSnapshot, error) {
-	return callBound(ctx, b, true, func(ctx context.Context, cl tools.ExecutorClient) (tools.JobSnapshot, error) {
+	return callBound(ctx, b, true, false, func(ctx context.Context, cl tools.ExecutorClient) (tools.JobSnapshot, error) {
 		return cl.JobOutput(ctx, handle, since)
 	})
 }
@@ -1784,17 +1846,13 @@ func (b *boundExecutor) KillJob(ctx context.Context, handle string) error {
 }
 
 func (b *boundExecutor) Ping(ctx context.Context) error {
-	_, err := callBound(ctx, b, true, func(ctx context.Context, cl tools.ExecutorClient) (struct{}, error) {
+	_, err := callBound(ctx, b, true, false, func(ctx context.Context, cl tools.ExecutorClient) (struct{}, error) {
 		return struct{}{}, cl.Ping(ctx)
 	})
 	return err
 }
 
-// ProjectContext, ProjectSkills and SkillBody satisfy the daemon's two
-// optional fetcher interfaces (projectContextFetcher, projectSkillsFetcher in
-// agent_runtime.go) by delegating to the HOME binding. A bound client that
-// cannot answer yields the zero value and no error, matching
-// fetchProjectContext's existing contract.
+// ProjectContext returns the first usable workspace snapshot.
 func (b *boundExecutor) ProjectContext(ctx context.Context) (string, error) {
 	return b.loadSpawnProject(ctx)
 }
@@ -1808,49 +1866,147 @@ func (b *boundExecutor) workspaceProject() *childstore.WorkspaceProjectContext {
 	return &childstore.WorkspaceProjectContext{Executor: b.projectExecutor, Text: b.projectText}
 }
 
+func (b *boundExecutor) hasRestoredProject() bool {
+	b.projectMu.Lock()
+	defer b.projectMu.Unlock()
+	return b.projectRestored
+}
+
+func (b *boundExecutor) projectSource() string {
+	b.projectMu.Lock()
+	defer b.projectMu.Unlock()
+	return b.projectExecutor
+}
+
+func (b *boundExecutor) preferProjectSource(id string) {
+	b.projectMu.Lock()
+	defer b.projectMu.Unlock()
+	if !b.projectLoaded && b.projectFlight == nil {
+		b.projectExecutor = id
+	}
+}
+
 func (b *boundExecutor) loadSpawnProject(ctx context.Context) (string, error) {
-	if saved := b.workspaceProject(); saved != nil {
-		return saved.Text, nil
+	id := b.projectSource()
+	if id == "" {
+		id = b.homeExecutor()
 	}
-	project, err := callProject(ctx, b, func(ctx context.Context, cl tools.ExecutorClient) (string, error) {
-		return fetchProjectContext(ctx, cl)
+	return b.loadWorkspaceProject(ctx, id, false, func(ctx context.Context) (string, []skills.SkillMeta, error) {
+		r, err := callProject(ctx, b, readWorkspaceProject)
+		return r.text, r.skills, err
 	})
-	if err == nil {
-		b.projectMu.Lock()
-		b.projectLoaded, b.projectText = true, project
-		saved := &childstore.WorkspaceProjectContext{Executor: b.projectExecutor, Text: project}
-		b.projectMu.Unlock()
-		if b.onProjectContext != nil {
-			b.onProjectContext(saved, false)
-		}
+}
+
+type projectRead struct {
+	text   string
+	skills []skills.SkillMeta
+}
+
+func readWorkspaceProject(ctx context.Context, cl tools.ExecutorClient) (projectRead, error) {
+	if pending, ok := cl.(interface{ PendingWorkdir() bool }); ok && pending.PendingWorkdir() {
+		return projectRead{}, errors.New("workspace project directory is pending")
 	}
-	return project, err
+	text, err := fetchProjectContext(ctx, cl)
+	if err != nil {
+		return projectRead{}, err
+	}
+	remote, err := fetchProjectSkills(ctx, cl)
+	if err != nil {
+		slog.Warn("project skills unavailable", "error", err)
+	}
+	return projectRead{text, remote}, nil
+}
+
+// Share one in-flight read. The late caller can try its own workspace if an
+// earlier read failed, but no successful read is replaced.
+func (b *boundExecutor) loadWorkspaceProject(ctx context.Context, id string, late bool, read func(context.Context) (string, []skills.SkillMeta, error)) (string, error) {
+	for {
+		b.projectMu.Lock()
+		if b.projectLoaded {
+			text := b.projectText
+			b.projectMu.Unlock()
+			return text, nil
+		}
+		if waiting := b.projectFlight; waiting != nil {
+			b.projectMu.Unlock()
+			select {
+			case <-waiting:
+				continue
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		flight := make(chan struct{})
+		b.projectFlight = flight
+		b.projectMu.Unlock()
+
+		text, remote, err := read(ctx)
+		b.projectMu.Lock()
+		if err == nil {
+			b.projectLoaded, b.projectText, b.projectExecutor = true, text, id
+			b.projectSkills, b.projectLate = remote, late
+		}
+		b.projectFlight = nil
+		close(flight)
+		b.projectMu.Unlock()
+		b.publishProject()
+		return text, err
+	}
+}
+
+// Enable publication only after the durable row exists. Either ordering of
+// row creation and a completed read transfers the snapshot to its sole writer.
+func (b *boundExecutor) enableProjectPublication() {
+	b.projectMu.Lock()
+	b.projectReady = true
+	b.projectMu.Unlock()
+	b.publishProject()
+}
+
+func (b *boundExecutor) publishProject() {
+	b.projectMu.Lock()
+	if !b.projectReady || !b.projectLoaded || b.projectPublished || b.onProjectContext == nil {
+		b.projectMu.Unlock()
+		return
+	}
+	b.projectPublished = true
+	project := &childstore.WorkspaceProjectContext{Executor: b.projectExecutor, Text: b.projectText}
+	late := b.projectLate
+	b.projectMu.Unlock()
+	b.onProjectContext(project, late)
+}
+
+func (b *boundExecutor) queueSwitchedProject(ctx context.Context, id string, cl tools.ExecutorClient) {
+	b.projectMu.Lock()
+	if b.onProjectContext == nil || b.projectLoaded || b.projectQueued {
+		b.projectMu.Unlock()
+		return
+	}
+	b.projectQueued = true
+	b.projectMu.Unlock()
+	go func() {
+		b.loadSwitchedProject(ctx, id, cl)
+		b.projectMu.Lock()
+		b.projectQueued = false
+		b.projectMu.Unlock()
+	}()
 }
 
 func (b *boundExecutor) loadSwitchedProject(ctx context.Context, execID string, cl tools.ExecutorClient) {
-	b.projectMu.Lock()
-	defer b.projectMu.Unlock()
-	if b.projectLoaded {
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), homeProbeTimeout)
 	defer cancel()
-	text, err := fetchProjectContext(ctx, cl)
+	_, err := b.loadWorkspaceProject(ctx, execID, true, func(ctx context.Context) (string, []skills.SkillMeta, error) {
+		r, err := readWorkspaceProject(ctx, cl)
+		return r.text, r.skills, err
+	})
 	if err != nil {
-		slog.Warn("project context unavailable at directory switch", "child", b.childID, "executor", execID, "error", err)
-		return
-	}
-	b.projectLoaded, b.projectText, b.projectExecutor = true, text, execID
-	if b.onProjectContext != nil {
-		b.onProjectContext(&childstore.WorkspaceProjectContext{Executor: execID, Text: text}, true)
+		slog.Warn("project context unavailable after workspace call", "child", b.childID, "executor", execID, "error", err)
 	}
 }
 
 func callProject[T any](ctx context.Context, b *boundExecutor, fn func(context.Context, tools.ExecutorClient) (T, error)) (T, error) {
 	var zero T
-	b.projectMu.Lock()
-	id := b.projectExecutor
-	b.projectMu.Unlock()
+	id := b.projectSource()
 	if id == "" || id == b.homeExecutor() {
 		return callHome(ctx, b, true, fn)
 	}
@@ -1876,21 +2032,18 @@ func callProject[T any](ctx context.Context, b *boundExecutor, fn func(context.C
 	return value, err
 }
 
-func (b *boundExecutor) ProjectSkills(ctx context.Context) ([]skills.SkillMeta, error) {
-	return callProject(ctx, b, func(ctx context.Context, cl tools.ExecutorClient) ([]skills.SkillMeta, error) {
-		pf, ok := cl.(interface {
-			ProjectSkills(context.Context) ([]skills.SkillMeta, error)
-		})
-		if !ok {
-			return nil, nil
-		}
-		return pf.ProjectSkills(ctx)
-	})
+func (b *boundExecutor) ProjectSkills(context.Context) ([]skills.SkillMeta, error) {
+	b.projectMu.Lock()
+	defer b.projectMu.Unlock()
+	return slices.Clone(b.projectSkills), nil
 }
 
 func (b *boundExecutor) SkillBody(ctx context.Context, name string) (string, string, error) {
 	type pair struct{ body, dir string }
 	p, err := callProject(ctx, b, func(ctx context.Context, cl tools.ExecutorClient) (pair, error) {
+		if pending, ok := cl.(interface{ PendingWorkdir() bool }); ok && pending.PendingWorkdir() {
+			return pair{}, errors.New("workspace project directory is pending")
+		}
 		pf, ok := cl.(interface {
 			SkillBody(context.Context, string) (string, string, error)
 		})
@@ -1939,6 +2092,9 @@ func (b *boundExecutor) ReleaseOthers(ctx context.Context, keepExec, keepWS stri
 	b.closed = true
 	extra := make([]pair, 0, len(b.bindings))
 	for execID, bd := range b.bindings {
+		if bd.legacyRoot != "" && (execID != keepExec || bd.legacyRoot != keepWS) {
+			extra = append(extra, pair{execID, bd.legacyRoot})
+		}
 		if execID == keepExec && bd.wsID == keepWS {
 			continue
 		}

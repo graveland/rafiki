@@ -5,6 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
+	"strings"
+
+	"connectrpc.com/connect"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/executorpb"
@@ -82,6 +86,12 @@ func (c *Controller) provisionWorkspace(
 		Workdir:             dir,
 		AllowMissingWorkdir: allowMissing,
 	})
+	legacy := ""
+	if allowMissing && filepath.IsAbs(dir) && connect.CodeOf(err) == connect.CodeInvalidArgument && strings.Contains(err.Error(), "does not exist in this executor's filesystem:") {
+		resp, err = c.execPool.Provision(ctx, executorID, &executorpb.ProvisionRequest{})
+		legacy = filepath.Clean(dir)
+	}
+
 	if err != nil {
 		return "", nil, nil, "", fmt.Errorf("provision on executor %s: %w", shortID(executorID), err)
 	}
@@ -93,8 +103,8 @@ func (c *Controller) provisionWorkspace(
 		return "", nil, nil, "", fmt.Errorf("workspace client: %w", err)
 	}
 
-	if pc, ok := exec.(interface{ SetPendingWorkdir(string) }); ok {
-		pc.SetPendingWorkdir(resp.GetPendingWorkdir())
+	if pc, ok := exec.(interface{ SetWorkdir(string, string, string) }); ok {
+		pc.SetWorkdir(resp.Workdir, resp.GetPendingWorkdir(), legacy)
 	}
 
 	// Everything the child is TOLD about its machine comes from the row, not

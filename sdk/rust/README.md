@@ -141,8 +141,10 @@ and is accepted only from an `all` spawner. Empty leaves the daemon default: the
 spawner's home executor, or `all` for a top-level spawn.
 
 `SpawnRequest.home_executor` names (machine label or id) the executor where
-`cwd` applies and project context (CLAUDE.md/AGENTS.md) and project skills are
-read from — not a default for tool calls, and it must be in the child's
+project context and skills are preferably read. Other executors also request
+`cwd`, with root fallback. A fundi spawn with no probe answers starts unbound;
+answered misses with no hit refuse. The home is not a default for tool calls,
+and it must be in the child's
 reachable set or the spawn is refused; empty lets the daemon resolve a home
 itself. `SpawnResponse.warnings` carries the non-fatal spawn diagnostics (a
 selector matching no live executor yet, no home executor resolved, a home

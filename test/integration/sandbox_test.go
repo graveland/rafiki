@@ -732,14 +732,15 @@ func TestSandboxSpawnBlockScopes(t *testing.T) {
 	c.NotEq(h.launcherID, bExec, "the descendant must not escape to the launcher")
 	h.cleanupChild(b)
 
-	// D must not share C's self-scoped sandbox. With an explicit cwd and
-	// no other eligible executors, D cannot satisfy workspace admission.
+	// D starts unbound without access to C's self-scoped sandbox.
 	cid, err := h.spawn(t, spawnOpts{sandbox: &rafikiv1.SandboxSpec{Scope: "self"}, maxDepth: &depth, children: &kids})
 	c.Require().NoError(err, "spawn C with a self block")
 	d, err := h.spawn(t, spawnOpts{parent: cid})
-	c.Require().Error(err, "D must not use its parent's self-scoped sandbox")
-	c.StrContains(err.Error(), "no eligible executors")
-	c.Eq("", d, "no child is created")
+	c.Require().NoError(err, "D can start without an executor")
+	dLabels := h.labelsOf(t, d)
+	c.Eq("unbound", dLabels["rafiki/executor-state"])
+	c.Eq("", dLabels["rafiki/executor"], "D cannot use its parent's self-scoped sandbox")
+	h.cleanupChild(d)
 	h.cleanupChild(cid)
 
 	// An unrelated top-level child cannot reach A's sandbox by naming its

@@ -67,9 +67,10 @@ coordinator = c.spawn("run the plan", kind="fundi", notify="result")
 # spawner's home executor (a top-level spawn defaults to `all`).
 pinned = c.spawn("check the build", kind="fundi", executors=["greyshift", "fedora"])
 
-# `home_executor` names (machine label or id) the executor where `cwd` applies
-# and project context (CLAUDE.md/AGENTS.md) and project skills are read from —
-# NOT a default for tool calls; it must be in the child's reachable set or the
+# An executor that lacks the requested `cwd` can use its root until it exists.
+# A fundi spawn with no probe answers starts unbound; only answered misses refuse.
+# `home_executor` names (machine label or id) the preferred project executor
+# and is not a default for tool calls. It must be in the child's reachable set or the
 # spawn is refused. Unset lets the daemon resolve a home itself.
 # Non-fatal spawn diagnostics (a selector matching no live executor yet, no
 # home executor resolved, a home executor not connected) come back as

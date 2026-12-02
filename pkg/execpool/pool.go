@@ -923,13 +923,27 @@ func isTransientID(id string) bool {
 // Execute and StartJob call.
 type workspaceClient struct {
 	*executorClient
-	workspaceID    string
-	pendingWorkdir atomic.Bool
+	workspaceID             string
+	pendingWorkdir          atomic.Bool
+	workdir, wanted, legacy string
 }
 
-func (c *workspaceClient) SetPendingWorkdir(path string) { c.pendingWorkdir.Store(path != "") }
+// SetWorkdir records provisioning metadata before the client is published.
+func (c *workspaceClient) SetWorkdir(dir, pending, legacy string) {
+	c.workdir, c.wanted, c.legacy = dir, pending, legacy
+	c.pendingWorkdir.Store(pending != "" || legacy != "")
+}
 
 func (c *workspaceClient) PendingWorkdir() bool { return c.pendingWorkdir.Load() }
+
+func (c *workspaceClient) Workdir() string {
+	if c.wanted != "" && !c.PendingWorkdir() {
+		return c.wanted
+	}
+	return c.workdir
+}
+
+func (c *workspaceClient) LegacyWorkdir() string { return c.legacy }
 
 func (c *workspaceClient) reportWorkdir(ctx context.Context, notice *executorpb.WorkdirNotice) {
 	if notice.GetState() == executorpb.WorkdirNotice_SWITCHED {
@@ -945,6 +959,15 @@ type workdirNoticeKey struct{}
 // WithWorkdirNotice observes the workdir frame for this call, if supplied.
 func WithWorkdirNotice(ctx context.Context, notify func(*executorpb.WorkdirNotice)) context.Context {
 	return context.WithValue(ctx, workdirNoticeKey{}, notify)
+}
+
+// A dispatched call on a modern pending workspace always carries a fallback
+// frame while the directory is missing. A result without one confirms the
+// workspace switched even if we never received the original switch frame.
+func (c *workspaceClient) observeDispatch(ctx context.Context) {
+	if c.wanted != "" && c.pendingWorkdir.Swap(false) {
+		c.reportWorkdir(ctx, &executorpb.WorkdirNotice{State: executorpb.WorkdirNotice_SWITCHED, Wanted: c.wanted, Using: c.wanted})
+	}
 }
 
 func (c *workspaceClient) Execute(ctx context.Context, tool string, input json.RawMessage) (toolmeta.Result, error) {
@@ -964,11 +987,16 @@ func (c *workspaceClient) Execute(ctx context.Context, tool string, input json.R
 	defer stream.Close()
 
 	var result toolmeta.Result
+	sawNotice := false
 	for stream.Receive() {
 		switch ev := stream.Msg().Event.(type) {
 		case *executorpb.ExecuteResponse_Workdir:
+			sawNotice = true
 			c.reportWorkdir(ctx, ev.Workdir)
 		case *executorpb.ExecuteResponse_Result:
+			if !sawNotice {
+				c.observeDispatch(ctx)
+			}
 			result = executorclient.DecodeResult(ev.Result.Content)
 			observePromotedJob(ctx, tool, ev.Result, result)
 		case *executorpb.ExecuteResponse_Failed:
@@ -996,11 +1024,16 @@ func (c *workspaceClient) StartJob(ctx context.Context, command string) (string,
 	}
 	defer stream.Close()
 	var handle string
+	sawNotice := false
 	for stream.Receive() {
 		if notice := stream.Msg().GetWorkdir(); notice != nil {
+			sawNotice = true
 			c.reportWorkdir(ctx, notice)
 		}
 		if h := stream.Msg().GetHandle(); h != "" {
+			if !sawNotice {
+				c.observeDispatch(ctx)
+			}
 			handle = h
 		}
 	}
@@ -1339,7 +1372,7 @@ func (p *Pool) Provision(ctx context.Context, executorID string, req *executorpb
 	lc, ok := p.live[executorID]
 	p.mu.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("execpool: executor %s not live", executorID[:12])
+		return nil, fmt.Errorf("execpool: executor %s not live", executorID)
 	}
 	resp, err := lc.client.inner.Provision(ctx, connect.NewRequest(req))
 	if err != nil {

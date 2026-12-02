@@ -1738,8 +1738,8 @@ spawns only; a resumed child keeps the set on its row. The CLI flag is
 
 Field 35 (`home_executor`) is child-ALLOWED: it can only name an executor
 already in the caller's reachable set, and the daemon refuses anything else.
-`home_executor` is where `cwd` applies and where project context
-(`CLAUDE.md`/`AGENTS.md`) and project skills are read from. It is NOT a default
+`home_executor` is the preferred source for project context and skills. Every
+workspace requests the child's `cwd`, with per-executor fallback. The home is not a default
 for tool calls — with 2+ reachable, calls still name an executor, home included.
 The daemon resolves a home at spawn, first match wins
 (`resolveHomeExecutor`, `cmd/rafikid/home_executor.go`):
@@ -1752,18 +1752,14 @@ The daemon resolves a home at spawn, first match wins
 2. `executor_ref`, when that executor is reachable.
 3. the parent's `rafiki/home-executor` label, when that executor is reachable.
 4. the single reachable executor.
-5. the executor where the child's `cwd` exists, probed by provisioning a home
-   workspace on each candidate in turn: exactly one hit becomes home (its probe
-   workspace is adopted, so nothing provisions twice); several means no honest
-   answer, so none becomes home and a warning names them; none refuses with the
-   provision diagnostic when every failure was a missing workdir.
+5. the sole home-eligible executor where the child's `cwd` exists. Multiple
+   matches leave home unset and produce a warning.
 
-A candidate from rules 2–3 outside the reachable set is SKIPPED, never used:
-reach is the child's executor set (live members) and home is a choice within it. The
-chosen home is written to the child's row as `rafiki/home-executor`; a child
-with no home starts unbound, with the warning below. Nothing about the
-project tier is ever read from a non-home executor — a project file from the
-wrong machine is worse than none.
+Before choosing a home for a fresh fundi spawn, the daemon probes the admitted
+executors in parallel. If at least one answers and none can validate the
+requested directory, the spawn is refused. If none answers, the child starts
+unbound with a warning. A verified non-home executor can supply project
+context when home cannot. `rafiki/home-executor` records the chosen home.
 
 `SpawnResponse.warnings` carries the non-fatal diagnostics, one string each;
 `Controller.Spawn` also logs every one at WARN, which is how a PARENTED spawn's
@@ -1787,20 +1783,13 @@ each one at WARN as well. The texts, and what triggers each:
   (`executor set: spawn refused: …`), because the child's set is frozen from
   what the selector matches. The suffix is selection's `explainNoMatch` text, the same error the child's
   workspace tools report until one connects.
-- `could not check cwd on: <reports>` — rule 5's probe found no home and at
-  least one candidate failed for a reason other than a missing workdir (a
-  transport or availability failure is not evidence the `cwd` is wrong).
 - `cwd <path> exists on <names>; pass home_executor to choose where project
   instructions come from` — more than one executor holds the `cwd`; none
   becomes home and the probe's workspaces are released.
 
-None of these fails the spawn — the child exists and is usable. Two related
-behaviours are NOT warnings: a `cwd` the resolved home cannot see REFUSES the
-spawn under rules 1–4 (the bind's `CodeInvalidArgument`, byte-identical to the
-probe's refusal), and rule 5 refuses with the provision diagnostic when every
-candidate failed for a missing workdir. `home_executor` is read only for
+These warnings do not fail the spawn. `home_executor` is read only for
 `fundi` children: a `claude` or `script` child that carries it ignores it (a
-claude child's home is its launch executor's).
+Claude child's home is its launch executor's).
 
 A model switch carries the source child's `rafiki/home-executor` label into the
 fork (`switchSpawnRequest`, `cmd/rafiki/cmd_models_switch.go`; the cockpit's

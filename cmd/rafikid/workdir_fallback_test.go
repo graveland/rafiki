@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,25 +14,37 @@ import (
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/childstoredb"
+	"go.graveland.dev/rafiki/pkg/clock"
+	"go.graveland.dev/rafiki/pkg/eventbuf"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executor"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/skills"
 )
 
 // homeView simulates the home executor's separate filesystem on the same host
 // as the test. All workspace creation and calls still run a real server.
 type homeView struct {
 	*executor.Server
-	path  string
-	reads atomic.Int32
+	path       string
+	reads      atomic.Int32
+	skillReads atomic.Int32
+	legacy     bool
+	loseSwitch bool
 }
 
 func (h *homeView) Provision(ctx context.Context, req *connect.Request[executorpb.ProvisionRequest]) (*connect.Response[executorpb.ProvisionResponse], error) {
-	return h.Server.Provision(ctx, connect.NewRequest(&executorpb.ProvisionRequest{Workdir: h.path, AllowMissingWorkdir: req.Msg.GetAllowMissingWorkdir()}))
+	path := req.Msg.GetWorkdir()
+	if path != "" {
+		path = h.path
+	}
+	return h.Server.Provision(ctx, connect.NewRequest(&executorpb.ProvisionRequest{Workdir: path, AllowMissingWorkdir: !h.legacy && req.Msg.GetAllowMissingWorkdir()}))
 }
 
 func (h *homeView) ProjectContext(ctx context.Context, req *connect.Request[executorpb.ProjectContextRequest]) (*connect.Response[executorpb.ProjectContextResponse], error) {
@@ -39,7 +52,32 @@ func (h *homeView) ProjectContext(ctx context.Context, req *connect.Request[exec
 	return h.Server.ProjectContext(ctx, req)
 }
 
-func TestWorkdirFallbackHomeUsesOtherProjectAndReprovisionsPending(t *testing.T) {
+func (h *homeView) ProjectSkills(ctx context.Context, req *connect.Request[executorpb.ProjectSkillsRequest]) (*connect.Response[executorpb.ProjectSkillsResponse], error) {
+	h.skillReads.Add(1)
+	return h.Server.ProjectSkills(ctx, req)
+}
+
+// Fail the first switch frame after the executor has committed the change.
+type lostSwitchInterceptor struct{ connect.Interceptor }
+
+func (lostSwitchInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc { return next }
+func (lostSwitchInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		return next(ctx, lostSwitchConn{conn})
+	}
+}
+
+type lostSwitchConn struct{ connect.StreamingHandlerConn }
+
+func (c lostSwitchConn) Send(msg any) error {
+	if r, ok := msg.(*executorpb.ExecuteResponse); ok && r.GetWorkdir().GetState() == executorpb.WorkdirNotice_SWITCHED {
+		return connect.NewError(connect.CodeCanceled, errors.New("switch reply lost"))
+	}
+	return c.StreamingHandlerConn.Send(msg)
+}
+
+func workdirTestPool(t *testing.T, servers map[string]*homeView) (*execpool.Pool, context.Context) {
+	t.Helper()
 	ck := assert.NewAborting(t)
 	parent, err := os.MkdirTemp("/tmp", "wd-")
 	ck.Require().NoError(err)
@@ -48,6 +86,37 @@ func TestWorkdirFallbackHomeUsesOtherProjectAndReprovisionsPending(t *testing.T)
 	ln, err := net.Listen("unix", sock)
 	ck.Require().NoError(err)
 	t.Cleanup(func() { _ = ln.Close() })
+	rows := make(map[string]executors.Executor)
+	for id := range servers {
+		rows[id] = row(id, id)
+	}
+	pool := execpool.New(pushEnrollingStore{byToken: rows})
+	go func() { _ = pool.Serve(ln) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	for id, srv := range servers {
+		t.Cleanup(func() { _ = srv.Close() })
+		var opts []connect.HandlerOption
+		if srv.loseSwitch {
+			opts = append(opts, connect.WithInterceptors(lostSwitchInterceptor{}))
+		}
+		_, h := executorpbconnect.NewExecutorServiceHandler(srv, opts...)
+		go func() {
+			_ = execpool.Connect(ctx, execpool.ConnectOptions{SocketPath: sock, EnrollToken: id, Handler: h})
+		}()
+	}
+	for len(pool.Live()) != len(servers) {
+		select {
+		case <-ctx.Done():
+			t.Fatal("executors must join")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	return pool, ctx
+}
+
+func TestWorkdirFallbackHomeUsesOtherProjectAndReprovisionsPending(t *testing.T) {
+	ck := assert.NewAborting(t)
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	ck.Require().NoError(err)
 	missing := filepath.Join(root, "arriving-project")
@@ -55,24 +124,7 @@ func TestWorkdirFallbackHomeUsesOtherProjectAndReprovisionsPending(t *testing.T)
 	ck.NoError(os.WriteFile(filepath.Join(sourcePath, "CLAUDE.md"), []byte("UNIQUE_OTHER_PROJECT"), 0o600))
 	home := &homeView{Server: executor.NewServer(executor.Options{Root: root}), path: missing}
 	source := &homeView{Server: executor.NewServer(executor.Options{Root: t.TempDir()}), path: sourcePath}
-	rows := map[string]executors.Executor{"home": row("home", "home"), "source": row("source", "source")}
-	pool := execpool.New(pushEnrollingStore{byToken: rows})
-	go func() { _ = pool.Serve(ln) }()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	for id, srv := range map[string]*homeView{"home": home, "source": source} {
-		_, h := executorpbconnect.NewExecutorServiceHandler(srv)
-		go func() {
-			_ = execpool.Connect(ctx, execpool.ConnectOptions{SocketPath: sock, EnrollToken: id, Handler: h})
-		}()
-	}
-	for len(pool.Live()) != 2 {
-		select {
-		case <-ctx.Done():
-			t.Fatal("both executors must join")
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
+	pool, ctx := workdirTestPool(t, map[string]*homeView{"home": home, "source": source})
 	c := newTestController(t)
 	c.execPool = pool
 	req := baseRequest()
@@ -169,4 +221,177 @@ func TestWorkdirProjectSourceUsesSetOrderAtSpawnAndResume(t *testing.T) {
 			ck.Eq("z:ctx", info.Project, "use declared set order rather than reply or lexical order")
 		})
 	}
+}
+
+type workspaceProjectSink struct {
+	stubChildStore
+	writes chan childstore.WorkspaceProjectContext
+}
+
+func (s workspaceProjectSink) SetWorkspaceProject(_ context.Context, _ string, project *childstore.WorkspaceProjectContext) error {
+	s.writes <- *project
+	return nil
+}
+
+func TestWorkdirLateProjectAtSwitchOrReprovision(t *testing.T) {
+	for _, mode := range []string{"switch", "reprovision", "legacy", "lost-switch", "durable-row"} {
+		t.Run(mode, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			ck.Require().NoError(err)
+			wanted := filepath.Join(root, "arriving")
+			srv := &homeView{Server: executor.NewServer(executor.Options{Root: root}), path: wanted, legacy: mode == "legacy", loseSwitch: mode == "lost-switch"}
+			pool, ctx := workdirTestPool(t, map[string]*homeView{"machine": srv})
+			c := newTestController(t)
+			const id = "c_workdir_late"
+			writes := make(chan childstore.WorkspaceProjectContext, 5)
+			c.children = workspaceProjectSink{writes: writes}
+			if mode == "durable-row" {
+				c.children = childstoredb.New(scratchPool(t))
+			}
+			steers := make(chan inbox.Inbound, 5)
+			c.evbuf = eventbuf.New(eventbuf.Config{}, clock.NewFakeClock(time.Now()))
+			c.evbuf.SetFlush(func(_, _ string, orphans []inbox.Inbound) {
+				for _, m := range orphans {
+					steers <- m
+				}
+			})
+			// Spawn while no executor answers, then let the first named call bind.
+			c.execPool = &fakePool{}
+			req := baseRequest()
+			req.Executors, req.Cwd = []string{"machine"}, wanted
+			var warnings []string
+			ro, err := c.agentRuntimeOptionsFor(req, id, false, "", "", "", "", &warnings)
+			ck.Require().NoError(err)
+			ck.Eq("", *ro.ProjectContext)
+			ck.Require().Len(warnings, 1)
+			ck.StrContains(warnings[0], unboundWarningPrefix)
+			c.execPool = pool
+			c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindFundi, Cwd: wanted, ExecutorSet: req.Executors})
+			be := c.boundExecutorFor(id)
+			ck.Require().NoError(c.writeRecord(id))
+			be.enableProjectPublication()
+			call := func(tool, args string) (string, string, error) {
+				target := &tools.ExecutorTarget{Requested: "machine"}
+				res, err := be.Execute(tools.WithExecutorTarget(ctx, target), tool, []byte(args))
+				return target.Note, strings.TrimSpace(res.Text), err
+			}
+			note, pwd, err := call("bash", `{"command":"pwd"}`)
+			ck.Require().NoError(err)
+			ck.Eq(root, pwd)
+			ck.Eq("[machine: "+wanted+" not found, running in "+root+"]", note)
+			ck.Eq(int32(0), srv.reads.Load())
+			dir := filepath.Join(wanted, ".claude", "skills", "late-skill")
+			ck.Require().NoError(os.MkdirAll(dir, 0o700))
+			ck.Require().NoError(os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: late-skill\ndescription: a late skill\n---\n\nSkill body"), 0o600))
+			ck.Require().NoError(os.WriteFile(filepath.Join(wanted, "CLAUDE.md"), []byte("LATE_INSTRUCTIONS"), 0o600))
+			if mode == "reprovision" {
+				ck.Require().NoError(pool.Release(ctx, "machine", be.Bindings()["machine"]))
+				// A read can be safely retried after a lost workspace.
+				note, _, err = call("read", `{"path":"CLAUDE.md"}`)
+			} else {
+				if mode == "lost-switch" {
+					_, _, lost := call("bash", `{"command":"pwd"}`)
+					ck.Require().Error(lost)
+				}
+				note, pwd, err = call("bash", `{"command":"pwd"}`)
+				ck.Eq(wanted, pwd)
+			}
+			ck.Require().NoError(err)
+			ck.Eq("[machine: now running in "+wanted+"]", note)
+			select {
+			case m := <-steers:
+				ck.Eq(inbox.ModeSteer, m.Mode)
+				ck.StrContains(m.Text, "Project instructions from machine:")
+				ck.StrContains(m.Text, "LATE_INSTRUCTIONS")
+			case <-ctx.Done():
+				t.Fatal("no project steer delivered")
+			}
+			if mode == "durable-row" {
+				records, err := c.children.List(ctx)
+				ck.Require().NoError(err)
+				ck.Require().Len(records, 1)
+				project := childstore.SessionFromRecord(records[0]).WorkspaceProject
+				ck.Require().NotNil(project)
+				ck.StrContains(project.Text, "LATE_INSTRUCTIONS")
+				ck.Eq("machine", project.Executor)
+			} else {
+				select {
+				case project := <-writes:
+					ck.StrContains(project.Text, "LATE_INSTRUCTIONS")
+					ck.Eq("machine", project.Executor)
+				default:
+					t.Fatal("snapshot was not written before the steer")
+				}
+			}
+
+			snap, ok := c.st.Get(id)
+			ck.True(ok)
+			ck.Require().NotNil(snap.WorkspaceProject)
+			ck.StrContains(snap.WorkspaceProject.Text, "LATE_INSTRUCTIONS")
+			remote, err := be.ProjectSkills(ctx)
+			ck.Require().NoError(err)
+			ck.Require().Len(remote, 1)
+			ck.Eq("late-skill", remote[0].Name)
+			note, pwd, err = call("bash", `{"command":"pwd"}`)
+			ck.Require().NoError(err)
+			ck.Eq("", note)
+			ck.Eq(wanted, pwd)
+			ck.Eq(int32(1), srv.reads.Load())
+			ck.Eq(int32(1), srv.skillReads.Load())
+			ck.Len(writes, 0)
+		})
+	}
+}
+
+// A switch that overlaps the spawn read waits for that read, even before the
+// child row exists. Publishing later must save the winner exactly once.
+func TestWorkdirProjectLoadOverlapsSpawnAndPublication(t *testing.T) {
+	ck := assert.NewAborting(t)
+	_, _, be, _ := homeFixture(t, "spawn", "switch")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	spawned, switched := make(chan string, 1), make(chan string, 1)
+	writes := make(chan string, 2)
+	be.onProjectContext = func(project *childstore.WorkspaceProjectContext, _ bool) { writes <- project.Text }
+	go func() {
+		text, _ := be.loadWorkspaceProject(ctx, "spawn", false, func(ctx context.Context) (string, []skills.SkillMeta, error) {
+			close(entered)
+			select {
+			case <-unblock:
+				return "spawn project", nil, nil
+			case <-ctx.Done():
+				return "", nil, ctx.Err()
+			}
+		})
+		spawned <- text
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("spawn read did not begin")
+	}
+	// Cancellation inside a concurrent waiter distinguishes actual waiting from
+	// a second fetch, without using a scheduling delay for the assertion.
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	unexpectedRead := func(context.Context) (string, []skills.SkillMeta, error) { return "second read", nil, nil }
+	_, err := be.loadWorkspaceProject(canceled, "switch", true, unexpectedRead)
+	ck.Require().ErrorIs(err, context.Canceled)
+	go func() { text, _ := be.loadWorkspaceProject(ctx, "switch", true, unexpectedRead); switched <- text }()
+	close(unblock)
+	ck.Eq("spawn project", <-spawned)
+	ck.Eq("spawn project", <-switched)
+	ck.Len(writes, 0, "no write before row creation")
+	be.enableProjectPublication()
+	be.enableProjectPublication()
+	ck.Require().Len(writes, 1)
+	ck.Eq("spawn project", <-writes)
+}
+
+func TestWorkdirProjectOrderPlacesUndeclaredExecutorsLast(t *testing.T) {
+	candidates := []executors.Executor{row("a", "a"), row("z", "z"), row("y", "y")}
+	got := workspaceProjectOrder(candidates, []string{"z", "y"})
+	assert.NewAborting(t).EqDeep([]string{"z", "y", "a"}, []string{got[0].ID, got[1].ID, got[2].ID})
 }

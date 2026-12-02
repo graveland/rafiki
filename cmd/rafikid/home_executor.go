@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -60,16 +59,25 @@ func (c *Controller) resolveHomeExecutor(ctx context.Context, req protocol.Spawn
 	}
 	var hits []workdirHit
 	_, resuming := c.st.Get(be.childID)
-	if req.Cwd != "" && !be.projectLoaded {
+	if req.Cwd != "" && be.workspaceProject() == nil {
 		candidates := reach
 		if binder, ok := be.binder.(*controllerBinder); ok {
 			candidates = binder.workdirCandidates(be.childID, reach)
 		}
 		var err error
 		candidates = workspaceProjectOrder(candidates, req.Executors)
-		hits, err = scanSpawnWorkdir(ctx, req.Cwd, be.binder, candidates)
-		if err != nil && !resuming {
-			return "", nil, err
+		hits, err = scanSpawnWorkdir(ctx, be.binder, candidates)
+		if !resuming {
+			if err != nil {
+				return "", nil, err
+			}
+			if len(hits) == 0 {
+				diag := "no eligible executor answered the working directory probe"
+				if _, err := be.binder.ChooseFor(be.childID); err != nil {
+					diag = err.Error()
+				}
+				return "", []string{unboundWarningPrefix + diag}, nil
+			}
 		}
 	}
 	home, warnings, err := c.chooseWorkspaceHome(req, be, reach, hits)
@@ -88,7 +96,7 @@ func (c *Controller) resolveHomeExecutor(ctx context.Context, req protocol.Spawn
 			if hit.execID == keep {
 				err = be.adopt(hit.execID, hit.wsID, hit.cl, keep == home)
 				if err == nil {
-					be.projectExecutor = keep
+					be.preferProjectSource(keep)
 				}
 				break
 			}
@@ -119,7 +127,13 @@ func workspaceProjectOrder(candidates []executors.Executor, ids []string) []exec
 		priority[id] = i + 1
 	}
 	slices.SortStableFunc(ordered, func(a, b executors.Executor) int {
-		return priority[a.ID] - priority[b.ID]
+		rank := func(id string) int {
+			if n := priority[id]; n != 0 {
+				return n
+			}
+			return len(ids) + 1
+		}
+		return rank(a.ID) - rank(b.ID)
 	})
 	return ordered
 }
@@ -234,7 +248,7 @@ type workdirHit struct {
 
 // Scan through strict provisions so an older executor can still answer. A
 // single shared deadline bounds every probe, irrespective of the set size.
-func scanSpawnWorkdir(ctx context.Context, cwd string, binder executorBinder, candidates []executors.Executor) ([]workdirHit, error) {
+func scanSpawnWorkdir(ctx context.Context, binder executorBinder, candidates []executors.Executor) ([]workdirHit, error) {
 	ctx, cancel := context.WithTimeout(ctx, homeProbeTimeout)
 	defer cancel()
 	type answer struct {
@@ -258,7 +272,6 @@ func scanSpawnWorkdir(ctx context.Context, cwd string, binder executorBinder, ca
 	}
 	wg.Wait()
 	var hits []workdirHit
-	var unavailable []string
 	var missing error
 	for _, a := range answers {
 		id := a.hit.execID
@@ -270,20 +283,12 @@ func scanSpawnWorkdir(ctx context.Context, cwd string, binder executorBinder, ca
 			if missing == nil {
 				missing = fmt.Errorf("workspace on executor %s: %w", binder.DisplayName(id), a.err)
 			}
-		default:
-			unavailable = append(unavailable, fmt.Sprintf("%s: %v", binder.DisplayName(id), a.err))
 		}
 	}
-	switch {
-	case len(hits) != 0:
+	if len(hits) > 0 {
 		return hits, nil
-	case len(unavailable) != 0:
-		return nil, fmt.Errorf("could not check cwd %q on unreachable executors: %s", cwd, strings.Join(unavailable, ", "))
-	case missing != nil:
-		return nil, missing
-	default:
-		return nil, fmt.Errorf("cwd %q could not be checked: no eligible executors", cwd)
 	}
+	return nil, missing
 }
 
 // persistedHome is the home executor a child's OWN record carries: the
@@ -439,21 +444,31 @@ func (c *Controller) homeInfo(ctx context.Context, req protocol.SpawnRequest, ow
 	case homeID != "":
 		info.ExecutorTools = c.executorToolsFor(homeID)
 	}
-	if be.projectExecutor == "" && homeBound {
-		be.projectExecutor = homeID
+	if be.projectSource() == "" && homeBound {
+		be.preferProjectSource(homeID)
 	}
-	if be.projectExecutor != "" {
+	if id := be.projectSource(); id != "" {
 		project, pcErr := be.loadSpawnProject(ctx)
 		if pcErr != nil {
-			slog.Warn("project context unavailable", "child", be.childID, "executor", be.projectExecutor, "error", pcErr)
-			info.Warnings = append(info.Warnings, fmt.Sprintf("project instructions unavailable on %s: %v", be.binder.DisplayName(be.projectExecutor), pcErr))
+			slog.Warn("project context unavailable", "child", be.childID, "executor", id, "error", pcErr)
+			info.Warnings = append(info.Warnings, fmt.Sprintf("project instructions unavailable on %s: %v", be.binder.DisplayName(id), pcErr))
 		} else {
 			info.Project = project
-			remote, psErr := fetchProjectSkills(ctx, be)
-			if psErr != nil {
-				slog.Warn("project skills unavailable", "child", be.childID, "executor", be.projectExecutor, "error", psErr)
+			if be.hasRestoredProject() {
+				remote, err := callProject(ctx, be, func(ctx context.Context, cl tools.ExecutorClient) ([]skills.SkillMeta, error) {
+					if pending, ok := cl.(interface{ PendingWorkdir() bool }); ok && pending.PendingWorkdir() {
+						return nil, nil
+					}
+					return fetchProjectSkills(ctx, cl)
+				})
+				if err != nil {
+					slog.Warn("project skills unavailable", "child", be.childID, "executor", id, "error", err)
+				}
+				be.projectMu.Lock()
+				be.projectSkills = remote
+				be.projectMu.Unlock()
 			}
-			info.ProjectSkills = remote
+			info.ProjectSkills, _ = be.ProjectSkills(ctx)
 		}
 	}
 

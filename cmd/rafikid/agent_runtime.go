@@ -234,7 +234,7 @@ func (c *Controller) bindClaudeWorkspaceTools(req protocol.SpawnRequest, childID
 	}
 	be := newBoundExecutor(childID, c.binderFor(req, owner))
 	be.setHome(exec.ID)
-	be.projectLoaded = true // Claude Code loads project context on the launch host.
+	be.projectLoaded, be.projectPublished, be.projectRestored = true, true, true // Claude Code loads project context on the launch host.
 	c.noteBoundExecutor(childID, be)
 }
 
@@ -811,10 +811,11 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 			binder = c.binderForOverride(req, owner)
 		}
 		be := newBoundExecutor(childID, binder)
-		if snap, ok := c.st.Get(childID); ok && snap.WorkspaceProject != nil {
+		snap, rowExists := c.st.Get(childID)
+		if rowExists && snap.WorkspaceProject != nil {
 			be.projectExecutor = snap.WorkspaceProject.Executor
 			be.projectText = snap.WorkspaceProject.Text
-			be.projectLoaded = true
+			be.projectLoaded, be.projectPublished, be.projectRestored = true, true, true
 		}
 		be.onProjectContext = func(project *childstore.WorkspaceProjectContext, switched bool) {
 			if err := c.st.Update(childID, func(s *childstore.Session) { s.WorkspaceProject = project }); err == nil {
@@ -829,6 +830,9 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 			if switched && project.Text != "" {
 				c.sendSteer(childID, "Project instructions from "+be.binder.DisplayName(project.Executor)+":\n"+project.Text)
 			}
+		}
+		if rowExists {
+			be.enableProjectPublication()
 		}
 		exec = be
 		// Retain the binding so a per-call consumer (and the teardown that
@@ -887,7 +891,9 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 		}
 		if !homeBound {
 			c.markUnbound(childID)
-			serviceW = append(serviceW, c.unboundWarnings(be, reach, reachErr)...)
+			if len(homeWarnings) == 0 {
+				serviceW = append(serviceW, c.unboundWarnings(be, reach, reachErr)...)
+			}
 		}
 
 		info := c.homeInfo(spawnCtx, req, owner, be, homeID, homeBound, homeBindErr, reach)

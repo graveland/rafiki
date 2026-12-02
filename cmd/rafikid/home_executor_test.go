@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -492,7 +491,7 @@ func TestHomeExecutorProbeSkipsASandbox(t *testing.T) {
 	ck.Eq(1, fb.provisionsOn("native"), "the native executor is probed once")
 }
 
-func TestHomeExecutorProbeRefusesWhenOnlyUnreachableCouldHaveCwd(t *testing.T) {
+func TestHomeExecutorProbeRefusesWhenOneAnswersMissing(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := newTestController(t)
 	fb := newFakeBinder(&fakeExec{id: "a"}, &fakeExec{id: "b"})
@@ -504,20 +503,19 @@ func TestHomeExecutorProbeRefusesWhenOnlyUnreachableCouldHaveCwd(t *testing.T) {
 	ck.Require().NoError(err)
 	_, _, err = c.resolveHomeExecutor(context.Background(), protocol.SpawnRequest{Cwd: "/tmp"}, be, reach)
 	ck.Require().Error(err)
-	ck.StrContains(err.Error(), "unreachable executors: a:")
-	ck.StrContains(err.Error(), "executor link reset")
-	ck.False(strings.Contains(err.Error(), "does not exist"), "do not claim the directory is missing: %v", err)
+	ck.StrContains(err.Error(), "workspace on executor b:")
 }
 
-func TestHomeExecutorProbeExpiredBudgetRefuses(t *testing.T) {
+func TestHomeExecutorProbeExpiredBudgetStartsUnbound(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c, fb, be, reach := homeFixture(t, "a", "b")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, err := c.resolveHomeExecutor(ctx, protocol.SpawnRequest{Cwd: "/tmp"}, be, reach)
-	ck.Require().Error(err)
-	ck.StrContains(err.Error(), "unreachable executors: a:")
-	ck.StrContains(err.Error(), "context canceled")
+	home, warnings, err := c.resolveHomeExecutor(ctx, protocol.SpawnRequest{Cwd: "/tmp"}, be, reach)
+	ck.Require().NoError(err)
+	ck.Eq("", home)
+	ck.Require().Len(warnings, 1)
+	ck.StrContains(warnings[0], unboundWarningPrefix)
 	ck.Eq(0, fb.provisions, "a cancelled probe never made a workspace")
 }
 
@@ -656,13 +654,12 @@ func TestHomeExecutorNeverAnInstalledRow(t *testing.T) {
 		c := newTestController(t)
 		markInstalled(t, c, "b")
 
-		// b is not in provErr, so a probe there would SUCCEED — and become the
-		// home. The refusal is what proves it was never asked.
+		// b verifies the directory but is not eligible to become home.
 		home, warnings, err := c.resolveHomeExecutor(context.Background(),
 			protocol.SpawnRequest{Cwd: "/tmp"}, be, reach)
 		ck.Require().NoError(err, "b verified the cwd")
 		ck.Eq("", home, "homeID")
-		ck.Len(warnings, 0, "a refusal reports no warning")
+		ck.Len(warnings, 0, "successful admission reports no warning")
 		ck.Eq(1, fb.provisionsOn("b"), "an installed executor can verify the cwd")
 	})
 

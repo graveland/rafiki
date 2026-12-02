@@ -615,6 +615,20 @@ check again, even if the directory was removed. Project file RPCs do not read
 from a fallback directory. File paths, subprocesses, and language servers use
 the registry's working directory; `roots` is unchanged.
 
+The daemon tracks fallback across re-provisioning. If the switch frame was
+lost, a subsequent tool result without a fallback frame confirms the change.
+An older executor can refuse a missing path even with the flag set. The daemon
+then provisions its root and tries strict provisioning on later calls until
+the directory exists. The root workspace remains alive for its existing jobs.
+
+Fresh fundi spawn probes use strict provisioning in parallel with a shared
+five-second budget. One positive answer admits the child. An answered refusal
+with no positive answer rejects the cwd; zero answers start it unbound with a
+selection warning. A usable workspace can load project context and skills
+when no snapshot was loaded earlier. The daemon coalesces concurrent reads
+and only publishes the first successful instruction snapshot after the child
+row exists.
+
 `isolation` in the response is deliberately **empty**, as it is in `Describe`.
 An executor does not know whether it is running in a container and must not
 guess: the answer gates where other people's children may run, so the

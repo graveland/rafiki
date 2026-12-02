@@ -559,14 +559,18 @@ exits, at the child's cwd.
 This says nothing about filesystem isolation, which comes from the
 operator's composition (containers) or from git worktrees passed as cwd.
 
-For a fresh fundi spawn naming a `cwd`, at least one executor in the agent's
-set must be able to see that directory. Other executors use their configured
-`--root` until they can see it. Each call in fallback tells you where it ran;
-the next call after you create the directory automatically switches there and
-reports the switch once. Jobs already started keep their original directory.
-If home is missing the directory, the agent reads project instructions from
-the first executor in its set that has it. The daemon saves the instructions
-with the child, so a later switch or resume does not replace them. A Claude process still requires its launch directory to exist.
+For a fresh fundi spawn, the daemon checks the requested directory on the
+eligible executors. If at least one answers but none has the directory, the
+spawn is refused. If no executor answers, the child starts unbound with a
+warning, whether the cwd was explicit, inherited or defaulted.
+
+An executor that lacks the directory uses its configured `--root`. Each call
+in fallback reports where it ran. Once the directory is available, the next
+call that observes it reports the switch once; existing jobs keep their
+original directory. Project context comes from the verified home if possible,
+otherwise from the first verified executor in set order. If no snapshot was
+loaded at spawn, the first usable workspace can load and save the project
+instructions later. A Claude process still requires its launch directory to exist.
 
 
 ### Sandboxes
