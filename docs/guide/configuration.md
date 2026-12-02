@@ -210,6 +210,20 @@ check more permissive. And the `rafiki mcp login` callback listener on
 destination the daemon contacts, and it does not let any outbound request reach
 loopback.
 
+## Provider registry path
+
+Set `RAFIKI_PROVIDERS` to make a particular `providers.toml` mandatory. If the
+path is missing, cannot be read as a regular file, or contains invalid provider
+configuration, `rafikid` exits before opening listeners or starting work. It
+does not fall back to public defaults. Startup errors for this override omit
+TOML values because the registry can contain credentials.
+
+When `RAFIKI_PROVIDERS` is unset or empty, the daemon instead checks
+`$XDG_CONFIG_HOME/rafiki/providers.toml` (normally
+`~/.config/rafiki/providers.toml`). A missing file uses the built-in Anthropic
+and OpenRouter registry. An invalid or unreadable file at this implicit path
+still logs an error and uses the built-ins.
+
 ## Anthropic-compatible providers
 
 A `[providers.anthropic]` entry may declare a `base_url` pointing at any

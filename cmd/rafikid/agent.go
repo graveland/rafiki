@@ -228,6 +228,14 @@ func runAgentWithFlags(f agentFlags) int {
 		return 1
 	}
 
+	// The standalone CLI is a separate process and has no daemon to hand it
+	// a loaded provider registry; load the file itself.
+	prov, err := providers.LoadConfigured()
+	if err != nil {
+		slog.Error("agent: load providers", "error", err)
+		return 1
+	}
+
 	// ctx is the Engine's BaseCtx: a SIGINT/SIGTERM here cancels any turn in
 	// flight, per the engine lifecycle fix in pkg/fundi/engine.go.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -264,14 +272,6 @@ func runAgentWithFlags(f agentFlags) int {
 	}
 
 	onFatal, fatal := standaloneFatal(os.Stdin)
-
-	// The standalone CLI is a separate process and has no daemon to hand it
-	// a loaded provider registry; load the file itself.
-	prov, err := providers.Load(paths.ProvidersFile())
-	if err != nil {
-		slog.Error("agent: load providers", "error", err)
-		return 1
-	}
 
 	// The model's declaration supplies the context-files budget and the
 	// skills/MCP defaults, exactly as it does on the daemon's in-process path

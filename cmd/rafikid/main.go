@@ -335,6 +335,16 @@ func runDaemon(opts runDaemonOpts) error {
 		Level: level,
 	}))))
 
+	// An explicitly configured registry is a startup requirement. Check it
+	// before touching state, starting embedded Postgres, or opening any clients.
+	var prov *providers.Set
+	if path := paths.Get(paths.Providers); path != "" {
+		prov, err = providers.LoadExplicit(path)
+		if err != nil {
+			return err
+		}
+	}
+
 	// XDG locations, NOT ~/.pi — that is pi's own directory, and a daemon must
 	// not write its runtime state into another program's config directory.
 	// (Historically this also prevented a socket collision with pi-controller.)
@@ -531,11 +541,13 @@ func runDaemon(opts runDaemonOpts) error {
 		slog.Warn("core skills sync failed; corpus left as-is", "error", err)
 	}
 
-	// Load the provider registry once at startup. A missing file is not an
-	// error — it falls back to the shipped default (anthropic + openrouter).
-	prov, err := providers.Load(paths.ProvidersFile())
-	if err != nil {
-		slog.Error("could not load provider registry; continuing with defaults", "error", err)
+	// Preserve the historical fallback for the implicit XDG path only.
+	var registryErr error
+	if prov == nil {
+		prov, registryErr = providers.Load(paths.ProvidersFile())
+	}
+	if registryErr != nil {
+		slog.Error("could not load provider registry; continuing with defaults", "error", registryErr)
 		prov = providers.Default()
 	} else {
 		slog.Info("provider registry loaded", "providers", prov.Names())
