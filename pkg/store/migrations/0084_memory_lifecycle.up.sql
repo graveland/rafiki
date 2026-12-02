@@ -10,6 +10,11 @@ ALTER TABLE conversations.memory
     ADD COLUMN pending_at timestamptz,
     ADD COLUMN approved_at timestamptz,
     ADD COLUMN approved_by_user uuid REFERENCES conversations.users(id),
+    ADD COLUMN instruction_root ltree GENERATED ALWAYS AS (
+        CASE WHEN path <@ 'user.auto-load' THEN 'user.auto-load'::ltree
+             WHEN path ~ 'projects.*{1}.auto-load.*' THEN subpath(path, 0, 3) END
+    ) STORED,
+    ADD CONSTRAINT memory_instruction_no_expiry CHECK (valid_until IS NULL OR instruction_root IS NULL),
     ADD COLUMN published boolean GENERATED ALWAYS AS (body <> '') STORED,
     ADD COLUMN review_generation bigint NOT NULL DEFAULT 0,
     ADD COLUMN deleted_by_kind text,
@@ -41,6 +46,26 @@ ALTER TABLE conversations.memory
 CREATE INDEX memory_owner_delete_batch_idx
     ON conversations.memory (owner_user_id, delete_batch_id, id)
     WHERE deleted_at IS NOT NULL AND delete_batch_id IS NOT NULL;
+
+-- Per-root binary order with qualifying rows only. Instructions cannot
+-- expire (validated above), so no expired/pending-only heap walk precedes
+-- the published LIMIT. Keep body and pending text out of the keys.
+CREATE INDEX memory_render_instruction_live ON conversations.memory
+    (owner_user_id, instruction_root, (path::text) COLLATE "C", name COLLATE "C", id)
+    WHERE deleted_at IS NULL AND instruction_root IS NOT NULL AND published;
+CREATE INDEX memory_render_instruction_prospective ON conversations.memory
+    (owner_user_id, instruction_root, (path::text) COLLATE "C", name COLLATE "C", id)
+    WHERE deleted_at IS NULL AND instruction_root IS NOT NULL AND coalesce(pending_body,body) <> '';
+CREATE INDEX memory_render_instruction_pending ON conversations.memory
+    (owner_user_id, instruction_root, (path::text) COLLATE "C", name COLLATE "C", id)
+    WHERE deleted_at IS NULL AND instruction_root IS NOT NULL AND pending_body IS NOT NULL;
+
+-- Exclude non-background paths before sampling. Ordinary finite lifetimes
+-- are still filtered at snapshot time after bounded sampling.
+CREATE INDEX memory_render_background ON conversations.memory (owner_user_id,path,name)
+    WHERE deleted_at IS NULL AND instruction_root IS NULL
+      AND NOT (path ~ 'projects.*{1}' AND name = 'identity') AND NOT path ~ '*.tasks.*'
+      AND (path <@ 'user' OR path <@ 'projects');
 
 -- Directory traversal seeks to the next distinct slug. An exact slug then
 -- seeks its live deadline range; a heavily populated slug is still one step.

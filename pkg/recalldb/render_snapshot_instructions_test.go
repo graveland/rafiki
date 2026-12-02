@@ -3,6 +3,7 @@
 package recalldb
 
 import (
+	"regexp"
 	"strings"
 
 	"testing"
@@ -20,7 +21,7 @@ func TestAutoLoadSnapshotPinsIdentityAndPublishedRows(t *testing.T) {
 	owner := insertUser(t, pool, uuid.NewString())
 	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta,valid_until)
  VALUES ($1,'projects.demo','identity','anchor','{"dirs":["*:/demo"]}',NULL),
- ($1,'user.auto-load','expired','expired','{}',now()-interval '1 second'),
+ ($1,'user.stale','expired','expired','{}',now()-interval '1 second'),
  ($1,'projects.demo.auto-load','live','old body','{}',NULL)`, owner)
 	ck.NoError(err)
 	ck.NoError(s.WithRenderSnapshot(ctx, owner, func(r RenderReader) error {
@@ -101,7 +102,7 @@ func TestAutoLoadBoundedSamplesAndAnchorPresence(t *testing.T) {
 func TestAutoLoadQueriesLimitRowsBeforeAggregation(t *testing.T) {
 	ck := assert.NewAborting(t)
 	for _, tc := range []struct{ name, sql, limit string }{
-		{"instructions", renderInstructionsSQL("body", "published", "body"), "ORDER BY path,name LIMIT $6"},
+		{"instructions", renderInstructionsSQL("body", "published", "body"), renderInstructionOrder + " LIMIT $6"},
 		{"index", renderIndexSQL, "ORDER BY path,name LIMIT $4"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -144,6 +145,108 @@ func TestAutoLoadDirectorySeeksPastLargeAndExpiredProjects(t *testing.T) {
 		ck.NoError(err)
 		ck.Eq(recall.ScanRemainder{}, more)
 		ck.EqDeep([]recall.DirEntry{{Slug: "aa-large"}, {Slug: "zz-after", About: "still here"}}, dirs)
+		return nil
+	}))
+}
+
+func TestAutoLoadPublishedSeekExcludesPendingAndBackgroundJunk(t *testing.T) {
+	s, pool := testStore(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	owner := insertUser(t, pool, uuid.NewString())
+	human := recall.WithActor(ctx, recall.Actor{Kind: recall.ActorHuman, OwnerUserID: owner})
+	// More than the old candidate cap, before the published sentinel in both
+	// root ranges. The SQL fixture matches actual held-create row shape.
+	for _, root := range []string{"user.auto-load", "projects.demo.auto-load"} {
+		_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,pending_body,pending_by_kind,pending_at,review_generation)
+   SELECT $1,$2,'a'||lpad(i::text,6,'0'),'','held','top_level_agent',now(),nextval('conversations.memory_review_generation_seq') FROM generate_series(1,4101) i`, owner, root)
+		ck.NoError(err)
+	}
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until) VALUES
+ ($1,'user.auto-load','zz-user','owned directive',NULL),($1,'projects.demo.auto-load','zz-project','project directive',NULL),
+ ($1,'user.zz','ordinary','user hook',NULL),($1,'projects.demo.zz','ordinary','project hook',NULL)`, owner)
+	ck.NoError(err)
+	for _, root := range []string{"user.tasks", "projects.demo.tasks"} {
+		_, err = pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body)
+  SELECT $1,$2,'t'||i,'noise' FROM generate_series(1,4101) i`, owner, root)
+		ck.NoError(err)
+	}
+	_, err = pool.Exec(ctx, `ANALYZE conversations.memory`)
+	ck.NoError(err)
+	const selected = "projects.demo.auto-load"
+	explain := func(sql string, args ...any) string {
+		t.Helper()
+		rows, err := pool.Query(ctx, `EXPLAIN (ANALYZE,COSTS OFF,TIMING OFF) `+sql, append([]any{pgx.QueryExecModeExec}, args...)...)
+		ck.NoError(err)
+		plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		ck.NoError(err)
+		return strings.Join(plan, "\n")
+	}
+	args := []any{owner, selected, recall.InstructionScanLimit + recall.InstructionNoticeKeys, recall.AutoLoadBudgetBytes, recall.InstructionScanLimit, renderSourceLimit + 1}
+	plan := explain(renderInstructionsSQL("body", "published", "body"), args...)
+	t.Log(plan)
+	ck.Eq(2, strings.Count(plan, "using memory_render_instruction_live"))
+	ck.NotStrContains(plan, "Seq Scan on memory")
+	for _, line := range strings.Split(plan, "\n") {
+		if strings.Contains(line, "using memory_render_instruction_live") {
+			ck.True(regexp.MustCompile(`actual rows=1(?:\.0+)? loops=1`).MatchString(line), "expected one qualifying row: %s", line)
+		}
+	}
+	prospectivePlan := explain(renderInstructionsSQL("coalesce(pending_body,body)", "coalesce(pending_body,body) <> ''", "body,pending_body"), args...)
+	ck.Eq(2, strings.Count(prospectivePlan, "using memory_render_instruction_prospective"))
+	ck.NotStrContains(prospectivePlan, "Seq Scan on memory")
+	indexPlan := explain(renderIndexSQL, owner, "projects.demo", renderIndexLimit, renderSourceLimit+1)
+	t.Log(indexPlan)
+	ck.Eq(2, strings.Count(indexPlan, "using memory_render_background"))
+	ck.NotStrContains(indexPlan, "Seq Scan on memory")
+	ck.NoError(s.WithRenderSnapshot(ctx, owner, func(r RenderReader) error {
+		rows, more, err := r.Instructions(ctx, "demo", false)
+		ck.NoError(err)
+		ck.Eq(recall.ScanRemainder{}, more)
+		ck.Eq(2, len(rows))
+		live := recall.Render(recall.RenderInput{Match: recall.ProjectMatch{Slug: "demo", Rule: recall.RuleGitConfig}, Instructions: rows})
+		ck.StrContains(live.AutoLoadText, "owned directive\n\nproject directive")
+		ck.NotStrContains(live.AutoLoadText, "held")
+		index, _, extra, err := r.IndexDetails(ctx, "demo")
+		ck.NoError(err)
+		ck.Eq(recall.ScanRemainder{}, extra)
+		ck.Eq(2, len(index))
+		ck.Eq("project hook", index[0].Hook)
+		ck.Eq("user hook", index[1].Hook)
+		hypothetical, extra, err := r.Instructions(human, "demo", true)
+		ck.NoError(err)
+		ck.True(extra.Capped)
+		ck.Eq("held", hypothetical[0].Body)
+		pending, err := r.RenderPending(human, "demo")
+		ck.NoError(err)
+		ck.Eq(recall.MaxMemoryLifecyclePage, len(pending))
+		ck.Eq("held", pending[0].PendingBody)
+		return nil
+	}))
+}
+
+func TestAutoLoadUnaffectedByBoundedBackgroundExpiry(t *testing.T) {
+	s, pool := testStore(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	owner := insertUser(t, pool, uuid.NewString())
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until)
+ SELECT $1,'user.aa','expire'||i,'expired background',now()-interval '1 day' FROM generate_series(1,4101) i`, owner)
+	ck.NoError(err)
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES
+ ($1,'user.zz','background','background past cap'),($1,'user.auto-load.zz','policy','unaffected directive')`, owner)
+	ck.NoError(err)
+	ck.NoError(s.WithRenderSnapshot(ctx, owner, func(r RenderReader) error {
+		ind, _, extra, err := r.IndexDetails(ctx, "")
+		ck.NoError(err)
+		ck.Empty(ind)
+		ck.Eq(recall.ScanRemainder{Capped: true}, extra)
+		rows, more, err := r.Instructions(ctx, "", false)
+		ck.NoError(err)
+		ck.Eq(recall.ScanRemainder{}, more)
+		got := recall.Render(recall.RenderInput{Instructions: rows, Index: ind, IndexOverflow: extra})
+		ck.StrContains(got.Text, "more memories may exist")
+		ck.StrContains(got.AutoLoadText, "unaffected directive")
 		return nil
 	}))
 }

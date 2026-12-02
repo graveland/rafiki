@@ -15,7 +15,10 @@ BEGIN
     ALTER TABLE conversations.tasks DROP COLUMN move_revision;
     DROP TABLE conversations.memory_rename_member, conversations.memory_rename_batch;
     DROP INDEX conversations.memory_owner_delete_batch_idx, conversations.memory_render_directory,
-        conversations.tasks_render_directory;
+        conversations.tasks_render_directory, conversations.memory_render_instruction_live,
+        conversations.memory_render_instruction_prospective, conversations.memory_render_instruction_pending,
+        conversations.memory_render_background;
+    ALTER TABLE conversations.memory DROP CONSTRAINT memory_instruction_no_expiry;
     ALTER TABLE conversations.memory
         DROP COLUMN pending_body,
         DROP COLUMN pending_by_kind,
@@ -25,6 +28,7 @@ BEGIN
         DROP COLUMN approved_at,
         DROP COLUMN approved_by_user,
         DROP COLUMN published,
+        DROP COLUMN instruction_root,
         DROP COLUMN review_generation,
         DROP COLUMN deleted_by_kind,
         DROP COLUMN deleted_by_user,

@@ -32,6 +32,13 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 				t.Fatalf("want %s, got %v", constraint, err)
 			}
 		}
+		for _, path := range []string{"user.auto-load", "user.auto-load.deep", "projects.a.auto-load", "projects.a.auto-load.deep"} {
+			check("memory_instruction_no_expiry", `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until)
+             VALUES ($1,$2,'expiry','instruction',now()+interval '1 day')`, owner, path)
+		}
+		_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until) VALUES
+        ($1,'user.auto-loader','expiry','ordinary',now()+interval '1 day'),($1,'User.auto-load','expiry','ordinary',now())`, owner)
+		a.NoError(err)
 		const proposal = `INSERT INTO conversations.memory(owner_user_id,path,name,body,pending_body,pending_by_kind,pending_at,review_generation) VALUES ($1,$2,'r','',$3,'child_agent',now(),nextval('conversations.memory_review_generation_seq')) RETURNING published,review_generation`
 		var last int64
 		for _, path := range []string{"user.auto-load", "user.auto-load.desc", "projects.a.auto-load", "projects.a.auto-load.desc", "User.auto-load", "projects.a.b.auto-load", "user.auto-loadx", "projects.auto-load"} {
@@ -47,7 +54,7 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 			last = generation
 		}
 		check("memory_pending_size", proposal, owner, "user.auto-load.cap", strings.Repeat("é", 8193))
-		_, err := db.Exec(ctx, proposal, owner, "user.auto-load.cap", strings.Repeat("é", 8192))
+		_, err = db.Exec(ctx, proposal, owner, "user.auto-load.cap", strings.Repeat("é", 8192))
 		a.NoError(err)
 		check("memory_unpublished_has_pending", proposal, owner, "user.auto-load.empty", "")
 		const prefix = `INSERT INTO conversations.memory(owner_user_id,path,name,body,`
@@ -129,8 +136,26 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 		a.True(dropped)
 		a.Eq("legacy body", body)
 		var renderIndexesRemoved bool
-		a.NoError(db.QueryRow(ctx, `SELECT to_regclass('conversations.memory_render_directory') IS NULL AND to_regclass('conversations.tasks_render_directory') IS NULL`).Scan(&renderIndexesRemoved))
+		a.NoError(db.QueryRow(ctx, `SELECT to_regclass('conversations.memory_render_directory') IS NULL AND to_regclass('conversations.tasks_render_directory') IS NULL AND to_regclass('conversations.memory_render_instruction_live') IS NULL AND to_regclass('conversations.memory_render_instruction_prospective') IS NULL AND to_regclass('conversations.memory_render_instruction_pending') IS NULL AND to_regclass('conversations.memory_render_background') IS NULL`).Scan(&renderIndexesRemoved))
 		a.True(renderIndexesRemoved)
+	})
+	t.Run("upgrade rejects unexpected expiring instructions without conversion", func(t *testing.T) {
+		a := assert.NewAborting(t)
+		db := testPool(t)
+		a.NoError(migrateTo(ctx, db, 83))
+		var id string
+		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('legacy-expiry','legacy-expiry') RETURNING id`).Scan(&id))
+		_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until)
+   VALUES($1,'projects.legacy.auto-load','legacy','keep byte-for-byte','2030-01-01 00:00:00+00')`, id)
+		a.NoError(err)
+		err = migrateTo(ctx, db, 84)
+		a.ErrorContains(err, "memory_instruction_no_expiry")
+		var body string
+		var unchanged bool
+		a.NoError(db.QueryRow(ctx, `SELECT body,valid_until='2030-01-01 00:00:00+00'::timestamptz AND NOT(to_jsonb(m)?'instruction_root')
+   FROM conversations.memory m WHERE owner_user_id=$1 AND name='legacy'`, id).Scan(&body, &unchanged))
+		a.Eq("keep byte-for-byte", body)
+		a.True(unchanged)
 	})
 	t.Run("down refuses every recorded lifecycle state", func(t *testing.T) {
 		a := assert.NewAborting(t)
@@ -191,6 +216,6 @@ func TestMigrateMemoryLifecycleDownPSQLAutocommit(t *testing.T) {
 	a.Eq("proposal", pending)
 	a.Eq(int64(1), generation)
 	var intact bool
-	a.NoError(db.QueryRow(ctx, `SELECT to_regclass('conversations.memory_rename_member') IS NOT NULL AND to_regclass('conversations.memory_owner_delete_batch_idx') IS NOT NULL AND to_regclass('conversations.memory_review_generation_seq') IS NOT NULL AND to_regprocedure('conversations.task_move_revision()') IS NOT NULL AND to_regclass('conversations.memory_render_directory') IS NOT NULL AND to_regclass('conversations.tasks_render_directory') IS NOT NULL`).Scan(&intact))
+	a.NoError(db.QueryRow(ctx, `SELECT to_regclass('conversations.memory_rename_member') IS NOT NULL AND to_regclass('conversations.memory_owner_delete_batch_idx') IS NOT NULL AND to_regclass('conversations.memory_review_generation_seq') IS NOT NULL AND to_regprocedure('conversations.task_move_revision()') IS NOT NULL AND to_regclass('conversations.memory_render_directory') IS NOT NULL AND to_regclass('conversations.tasks_render_directory') IS NOT NULL AND to_regclass('conversations.memory_render_instruction_live') IS NOT NULL AND to_regclass('conversations.memory_render_instruction_prospective') IS NOT NULL AND to_regclass('conversations.memory_render_instruction_pending') IS NOT NULL AND to_regclass('conversations.memory_render_background') IS NOT NULL`).Scan(&intact))
 	a.True(intact)
 }

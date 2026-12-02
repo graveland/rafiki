@@ -105,17 +105,19 @@ const renderProjectNamesCTE = `WITH RECURSIVE memory_slugs(slug,n) AS (
 
 // Bound candidate rows before binary sort, hook extraction, and window
 // aggregation. The branch for the matched project has its own input budget.
+const renderBackgroundPredicate = `deleted_at IS NULL AND instruction_root IS NULL
+ AND NOT (path ~ 'projects.*{1}' AND name='identity') AND NOT path ~ '*.tasks.*'
+ AND (path <@ 'user' OR path <@ 'projects')`
+
 const renderIndexSQL = `WITH sample AS MATERIALIZED (
- (SELECT id,path,name,valid_until FROM conversations.memory WHERE owner_user_id=$1 AND deleted_at IS NULL
+ (SELECT id,path,name,valid_until FROM conversations.memory WHERE owner_user_id=$1 AND ` + renderBackgroundPredicate + `
  AND path >= 'user'::ltree AND path < 'user-'::ltree ORDER BY path,name LIMIT $4)
  UNION ALL
- (SELECT id,path,name,valid_until FROM conversations.memory WHERE owner_user_id=$1 AND deleted_at IS NULL
+ (SELECT id,path,name,valid_until FROM conversations.memory WHERE owner_user_id=$1 AND ` + renderBackgroundPredicate + `
  AND path >= $2::text::ltree AND path < ($2::text||'-')::ltree ORDER BY path,name LIMIT $4)
 ), prefix AS MATERIALIZED (
  SELECT path,name,id,count(*) OVER() AS total FROM sample
  WHERE (valid_until IS NULL OR valid_until>now())
- AND NOT (path ~ 'projects.*{1}' AND name='identity')
- AND NOT (path ~ 'user.auto-load.*' OR path ~ 'projects.*{1}.auto-load.*' OR path ~ '*.tasks.*')
  ORDER BY path::text COLLATE "C",name COLLATE "C",id LIMIT $3
 ), sampled AS (
  SELECT count(*) FILTER (WHERE path <@ 'user') >= $4 OR count(*) FILTER (WHERE NOT path <@ 'user') >= $4 AS capped FROM sample
