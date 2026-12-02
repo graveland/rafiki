@@ -4,10 +4,13 @@ package recalldb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/recall"
 )
@@ -23,27 +26,23 @@ func TestProtectedMemoryAnchorReadsRequireBoundHuman(t *testing.T) {
 	ordinary, err := st.PutMemory(h, owner, recall.Memory{Path: "Projects.repo", Name: "identity", Body: "ordinary-text"}, recall.PutOpts{})
 	c.NoError(err)
 	for _, read := range []func(context.Context, string, string, string) (recall.Memory, error){st.GetMemory, st.InspectMemory} {
-		for _, ctx := range []context.Context{a, t.Context()} {
-			got, err := read(ctx, owner, m.Path, m.Name)
-			c.ErrorIs(err, recall.ErrProtectedMemory)
-			c.Eq("", got.ID)
-		}
-		_, err := read(foreign, owner, m.Path, m.Name)
+		got, err := read(a, owner, m.Path, m.Name)
+		c.ErrorIs(err, recall.ErrProtectedMemory)
+		c.Eq("", got.ID)
+		_, err = read(foreign, owner, m.Path, m.Name)
 		c.ErrorIs(err, recall.ErrNoOwner)
 	}
 	for _, read := range []func(context.Context, string, string) (recall.Memory, error){st.MemoryByID, st.InspectMemoryByID} {
-		for _, ctx := range []context.Context{a, t.Context()} {
-			got, err := read(ctx, owner, m.ID)
-			c.ErrorIs(err, recall.ErrNotFound)
-			c.Eq("", got.ID)
-			c.Eq("", got.Body)
-			c.Len(got.Meta, 0)
-		}
-		_, err := read(foreign, owner, m.ID)
+		got, err := read(a, owner, m.ID)
+		c.ErrorIs(err, recall.ErrNotFound)
+		c.Eq("", got.ID)
+		c.Eq("", got.Body)
+		c.Len(got.Meta, 0)
+		_, err = read(foreign, owner, m.ID)
 		c.ErrorIs(err, recall.ErrNoOwner)
 		_, err = read(foreign, owner, ordinary.ID)
 		c.ErrorIs(err, recall.ErrNoOwner)
-		got, err := read(a, owner, ordinary.ID)
+		got, err = read(a, owner, ordinary.ID)
 		c.NoError(err)
 		c.Eq(ordinary.Body, got.Body)
 	}
@@ -244,4 +243,127 @@ func TestProtectedMemoryAgentBulkAndTreeDeleteLimits(t *testing.T) {
 		c.Eq(1, batches)
 		c.Eq(25, total)
 	}
+}
+
+func TestProtectedMemoryPublicReadsFailClosed(t *testing.T) {
+	st, owner := memoryFixture(t)
+	h := humanMemoryContext(t.Context(), owner)
+	m, err := st.PutMemory(h, owner, recall.Memory{Path: "ordinary", Name: "note", Body: "fixture"}, recall.PutOpts{})
+	assert.NewAborting(t).NoError(err)
+	q := recall.SearchQuery{Text: "fixture", MemoryOwner: owner}
+	for _, tc := range []struct {
+		name  string
+		actor recall.Actor
+		want  error
+	}{
+		{"unbound", recall.Actor{}, recall.ErrNoOwner},
+		{"foreign", recall.Actor{Kind: recall.ActorHuman, OwnerUserID: insertUser(t, st.pool, "foreign-public-reader")}, recall.ErrNoOwner},
+		{"unknown kind", recall.Actor{Kind: "bogus", OwnerUserID: owner}, recall.ErrNoOwner},
+		{"child missing id", recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: owner}, recall.ErrProtectedMemory},
+		{"human with child id", recall.Actor{Kind: recall.ActorHuman, OwnerUserID: owner, ChildID: "c_forged"}, recall.ErrProtectedMemory},
+		{"system", recall.Actor{Kind: recall.ActorSystem, OwnerUserID: owner}, recall.ErrProtectedMemory},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctx := t.Context()
+			if tc.actor.Kind != recall.ActorInvalid {
+				ctx = recall.WithActor(ctx, tc.actor)
+			}
+			for _, read := range []func(context.Context, string, string, string) (recall.Memory, error){st.GetMemory, st.InspectMemory} {
+				out, err := read(ctx, owner, m.Path, m.Name)
+				ck.ErrorIs(err, tc.want)
+				ck.Eq("", out.ID)
+			}
+			for _, read := range []func(context.Context, string, string) (recall.Memory, error){st.MemoryByID, st.InspectMemoryByID} {
+				out, err := read(ctx, owner, m.ID)
+				ck.ErrorIs(err, tc.want)
+				ck.Eq("", out.ID)
+			}
+			_, err := st.SearchBM25(ctx, q, recall.SourceMemory)
+			ck.ErrorIs(err, tc.want)
+			_, err = st.SearchVector(ctx, q, recall.SourceMemory, "fixture", []float32{1})
+			ck.ErrorIs(err, tc.want)
+			_, err = st.MemoryTree(ctx, owner, "ordinary", recall.TreeOpts{})
+			ck.ErrorIs(err, tc.want)
+			_, _, err = st.MemoryTreeOutline(ctx, owner, "ordinary", 0)
+			ck.ErrorIs(err, tc.want)
+			_, err = st.MemoryPaths(ctx, owner, "ordinary", 0)
+			ck.ErrorIs(err, tc.want)
+			_, err = st.MemoryPathsPage(ctx, owner, "ordinary", recall.PathsOpts{Children: true})
+			ck.ErrorIs(err, tc.want)
+		})
+	}
+}
+
+func TestProtectedMemoryGuardedRowTimeoutReleasesNamespace(t *testing.T) {
+	ck := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	hardDeadline, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	writeCtx := humanMemoryContext(hardDeadline, owner)
+	first := recall.Memory{Path: "p", Name: "held", Body: "original"}
+	_, err := st.PutMemory(writeCtx, owner, first, recall.PutOpts{})
+	ck.NoError(err)
+	blocker, err := st.pool.Begin(hardDeadline)
+	ck.NoError(err)
+	defer func() { _ = blocker.Rollback(context.Background()) }()
+	_, err = blocker.Exec(hardDeadline, `SELECT id FROM conversations.memory WHERE owner_user_id=$1 AND name='held' FOR UPDATE`, owner)
+	ck.NoError(err)
+	done := make(chan error, 1)
+	go func() {
+		_, err := st.AppendMemory(writeCtx, owner, first.Path, first.Name, " do not commit", recall.Writer{})
+		done <- err
+	}()
+	// The blocker can see the guarded writer waiting on its row and already
+	// holding an advisory lock. Never release the blocker to make the test pass.
+	for {
+		var waiting bool
+		ck.NoError(blocker.QueryRow(hardDeadline, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`).Scan(&waiting))
+		if waiting {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("writer ended before SQL contention barrier: %v", err)
+		case <-hardDeadline.Done():
+			t.Fatal("writer did not reach row lock")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	select {
+	case err = <-done:
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+			t.Fatalf("want PostgreSQL lock_timeout, got %v", err)
+		}
+	case <-hardDeadline.Done():
+		t.Fatal("server failed to bound row wait")
+	}
+	var before string
+	ck.NoError(blocker.QueryRow(hardDeadline, `SELECT body FROM conversations.memory WHERE owner_user_id=$1 AND name='held'`, owner).Scan(&before))
+	ck.Eq(first.Body, before)
+	progress, progressCancel := context.WithTimeout(writeCtx, 2*time.Second)
+	defer progressCancel()
+	_, err = st.PutMemory(progress, owner, recall.Memory{Path: "p", Name: "other", Body: "progress"}, recall.PutOpts{})
+	ck.NoError(err, "same owner can write a different row while blocker still holds the first")
+	// The statement setting applies for external/enlisted callers too and is
+	// local to the transaction, not carried into the next use of the connection.
+	conn, err := st.pool.Acquire(hardDeadline)
+	ck.NoError(err)
+	defer conn.Release()
+	var beforeStmt, beforeLock string
+	ck.NoError(conn.QueryRow(hardDeadline, `SELECT current_setting('statement_timeout'), current_setting('lock_timeout')`).Scan(&beforeStmt, &beforeLock))
+	tx, err := conn.Begin(hardDeadline)
+	ck.NoError(err)
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	ck.NoError(LockMemoryNamespace(hardDeadline, tx, owner))
+	var stmt, lock bool
+	ck.NoError(tx.QueryRow(hardDeadline, `SELECT current_setting('statement_timeout')::interval = interval '15s', current_setting('lock_timeout')::interval = interval '5s'`).Scan(&stmt, &lock))
+	ck.True(stmt)
+	ck.True(lock)
+	ck.NoError(tx.Rollback(hardDeadline))
+	var afterStmt, afterLock string
+	ck.NoError(conn.QueryRow(hardDeadline, `SELECT current_setting('statement_timeout'), current_setting('lock_timeout')`).Scan(&afterStmt, &afterLock))
+	ck.Eq(beforeStmt, afterStmt)
+	ck.Eq(beforeLock, afterLock)
 }

@@ -289,11 +289,9 @@ func (s *Store) memoryAtKey(ctx context.Context, bump bool, owner, path, name st
 	if err := validMemoryKey(owner, path, name); err != nil {
 		return recall.Memory{}, err
 	}
-	a := recall.ActorFromContext(ctx)
-	if a.Kind != recall.ActorInvalid {
-		if _, err := memoryActor(ctx, owner); err != nil {
-			return recall.Memory{}, err
-		}
+	a, err := memoryReadActor(ctx, owner)
+	if err != nil {
+		return recall.Memory{}, err
 	}
 	switch recall.ClassifyKey(path, name) {
 	case recall.KeyReserved:
@@ -322,26 +320,17 @@ func (s *Store) InspectMemoryByID(ctx context.Context, owner, id string) (recall
 }
 
 func (s *Store) memoryAtID(ctx context.Context, bump bool, owner, id string) (recall.Memory, error) {
-	if owner == "" {
-		return recall.Memory{}, recall.ErrNoOwner
+	a, err := memoryReadActor(ctx, owner)
+	if err != nil {
+		return recall.Memory{}, err
 	}
 	uid, ok := parseID(id)
 	if !ok {
 		return recall.Memory{}, recall.ErrNotFound
 	}
-	a := recall.ActorFromContext(ctx)
-	if a.Kind != recall.ActorInvalid {
-		if _, err := memoryActor(ctx, owner); err != nil {
-			return recall.Memory{}, err
-		}
-	}
 	where := `owner_user_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL AND (published OR pending_body IS NULL)
 	 AND NOT (path <@ 'shared'::ltree)`
-	if !a.NamedHuman() {
-		// Mirror recall.ClassifyKey for the exact anchor, in the same
-		// predicate as the read timestamp bump. A hidden UUID is not found.
-		where += ` AND NOT (path ~ 'projects.*{1}' AND name = 'identity')`
-	}
+	where += memoryAnchorFilter(a.NamedHuman())
 	return s.readMemory(ctx, bump, where, owner, uid)
 }
 
@@ -362,6 +351,12 @@ func (s *Store) readMemory(ctx context.Context, bump bool, where string, args ..
 func memorySubtree(owner, prefix string, depth int) *sqlb {
 	b := new(sqlb)
 	b.WriteString(subtreePredicate(b, "path", owner, prefix, depth) + ` AND deleted_at IS NULL`)
+	return b
+}
+
+func visibleMemorySubtree(owner, prefix string, depth int, showAnchors bool) *sqlb {
+	b := memorySubtree(owner, prefix, depth)
+	b.WriteString(memoryAnchorFilter(showAnchors))
 	return b
 }
 
@@ -389,15 +384,16 @@ func pathSources(b *sqlb, owner, prefix string, depth int) string {
 
 // MemoryPaths counts live memories and task rows on each stored path under prefix.
 func (s *Store) MemoryPaths(ctx context.Context, owner, prefix string, depth int) ([]recall.PathCount, error) {
-	if owner == "" {
-		return nil, recall.ErrNoOwner
+	a, err := memoryReadActor(ctx, owner)
+	if err != nil {
+		return nil, err
 	}
 	if prefix != "" {
 		if err := recall.ValidPath(prefix); err != nil {
 			return nil, err
 		}
 	}
-	b := memorySubtree(owner, prefix, depth)
+	b := visibleMemorySubtree(owner, prefix, depth, a.NamedHuman())
 	sources := pathSources(b, owner, prefix, depth)
 	rows, err := s.pool.Query(ctx, `SELECT path::text, count(*) FILTER (WHERE NOT is_task), count(*) FILTER (WHERE is_task), max(updated_at)
 		FROM `+sources+` GROUP BY path ORDER BY entries.path`, b.args...)
@@ -647,7 +643,7 @@ func (s *Store) Status(ctx context.Context) (recall.Status, error) {
 			(SELECT count(*) FROM conversations.conversation_summary s
 			   JOIN conversations.conversation c ON c.id = s.conversation_id
 			   WHERE s.embedding IS NULL AND NOT c.derived_skip),
-			(SELECT count(*) FROM conversations.memory WHERE deleted_at IS NULL),
+			(SELECT count(*) FROM conversations.memory WHERE deleted_at IS NULL`+excludeMemoryAnchor+`),
 			(SELECT coalesce(sum(total_cost_usd), 0) FROM conversations.conversation_summary),
 			(SELECT value FROM conversations.recall_state WHERE key = 'backfill_since')`,
 		recall.ExcludedEntrypoints,

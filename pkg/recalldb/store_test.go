@@ -222,20 +222,20 @@ func TestStoreMemoryOwnerIsolation(t *testing.T) {
 
 	aID := mustPut(t, st, a, "proj.alpha", "notes")
 
-	if _, err := st.GetMemory(ctx, b, "proj.alpha", "notes"); !errors.Is(err, recall.ErrNotFound) {
+	if _, err := st.GetMemory(humanMemoryContext(ctx, b), b, "proj.alpha", "notes"); !errors.Is(err, recall.ErrNotFound) {
 		t.Errorf("b get a's memory = %v, want ErrNotFound", err)
 	}
-	treePage, err := st.MemoryTree(ctx, b, "proj", recall.TreeOpts{})
+	treePage, err := st.MemoryTree(humanMemoryContext(ctx, b), b, "proj", recall.TreeOpts{})
 	tree := treePage.Rows
 	c.Require().NoError(err, "b tree")
 	c.Empty(tree, "b tree")
-	hits, err := st.SearchBM25(ctx, recall.SearchQuery{Text: "notes", MemoryOwner: b}, recall.SourceMemory)
+	hits, err := st.SearchBM25(humanMemoryContext(ctx, b), recall.SearchQuery{Text: "notes", MemoryOwner: b}, recall.SourceMemory)
 	c.Require().NoError(err, "b search")
 	c.Empty(hits, "b search saw %d hits, want 0", len(hits))
-	if _, err := st.MemoryByID(ctx, b, aID); !errors.Is(err, recall.ErrNotFound) {
+	if _, err := st.MemoryByID(humanMemoryContext(ctx, b), b, aID); !errors.Is(err, recall.ErrNotFound) {
 		t.Errorf("b MemoryByID on a's row = %v, want ErrNotFound", err)
 	}
-	got, err := st.GetMemory(ctx, a, "proj.alpha", "notes")
+	got, err := st.GetMemory(humanMemoryContext(ctx, a), a, "proj.alpha", "notes")
 	c.False(err != nil || got.Body != "notes body", "a get = %+v, %v; want own row", got, err)
 }
 
@@ -262,14 +262,17 @@ func TestStoreMemoryRequiresOwnerAndValidPath(t *testing.T) {
 			_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "a..b", Name: "n", Body: "b"}, recall.PutOpts{})
 			return err
 		}},
-		{"get", recall.ErrInvalidPath, func() error { _, err := st.GetMemory(ctx, owner, "a..b", "n"); return err }},
-		{"tree", recall.ErrInvalidPath, func() error { _, err := st.MemoryTree(ctx, owner, "a..b", recall.TreeOpts{}); return err }},
+		{"get", recall.ErrInvalidPath, func() error { _, err := st.GetMemory(humanMemoryContext(ctx, owner), owner, "a..b", "n"); return err }},
+		{"tree", recall.ErrInvalidPath, func() error {
+			_, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, "a..b", recall.TreeOpts{})
+			return err
+		}},
 		{"delete", recall.ErrInvalidPath, func() error { return st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "a..b", "n") }},
 		{"put", recall.ErrInvalidPath, func() error {
 			_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "a", Name: "", Body: "b"}, recall.PutOpts{})
 			return err
 		}},
-		{"get", recall.ErrInvalidPath, func() error { _, err := st.GetMemory(ctx, owner, "a", ""); return err }},
+		{"get", recall.ErrInvalidPath, func() error { _, err := st.GetMemory(humanMemoryContext(ctx, owner), owner, "a", ""); return err }},
 		{"delete", recall.ErrInvalidPath, func() error { return st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "a", "") }},
 	}
 	seen := map[string]bool{}
@@ -304,7 +307,7 @@ func TestStoreMemoryPutUpsertsAndClearsEmbedding(t *testing.T) {
 		Scan(&body, &embeddingNull, &modelNull), "read raw row")
 	c.False(body != "v2" || !embeddingNull || !modelNull, "raw row body=%q embeddingNull=%v modelNull=%v, want v2/true/true", body, embeddingNull, modelNull)
 
-	got, err := st.GetMemory(ctx, owner, "proj", "goal")
+	got, err := st.GetMemory(humanMemoryContext(ctx, owner), owner, "proj", "goal")
 	c.NoError(err, "get")
 	var meta map[string]int
 	c.NoError(json.Unmarshal(got.Meta, &meta), "meta %s", got.Meta)
@@ -314,7 +317,7 @@ func TestStoreMemoryPutUpsertsAndClearsEmbedding(t *testing.T) {
 	if _, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "proj", Name: "nometadata", Body: "x"}, recall.PutOpts{}); err != nil {
 		t.Fatalf("put nometadata: %v", err)
 	}
-	m, err := st.GetMemory(ctx, owner, "proj", "nometadata")
+	m, err := st.GetMemory(humanMemoryContext(ctx, owner), owner, "proj", "nometadata")
 	c.False(err != nil || string(m.Meta) != "{}", "meta = %s, %v; want {}", m.Meta, err)
 }
 
@@ -331,14 +334,14 @@ func TestStoreMemoryDeleteTombstones(t *testing.T) {
 	c.Require().NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.memory
 		WHERE id = $1::uuid AND deleted_at IS NOT NULL`, m.ID).Scan(&tombstoned), "read raw row")
 	c.Require().Eq(1, tombstoned, "tombstone rows")
-	if _, err := st.GetMemory(ctx, owner, "proj", "goal"); !errors.Is(err, recall.ErrNotFound) {
+	if _, err := st.GetMemory(humanMemoryContext(ctx, owner), owner, "proj", "goal"); !errors.Is(err, recall.ErrNotFound) {
 		t.Errorf("get after delete = %v, want ErrNotFound", err)
 	}
 	c.ErrorIs(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "proj", "goal"), recall.ErrNotFound, "second delete")
 	if _, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "proj", Name: "goal", Body: "v2"}, recall.PutOpts{}); err != nil {
 		t.Fatalf("put after tombstone: %v", err)
 	}
-	got, err := st.GetMemory(ctx, owner, "proj", "goal")
+	got, err := st.GetMemory(humanMemoryContext(ctx, owner), owner, "proj", "goal")
 	c.Require().False(err != nil || got.Body != "v2" || got.ID == m.ID, "get after re-put = %+v, %v; want a fresh row with body v2", got, err)
 }
 
@@ -360,7 +363,7 @@ func TestStoreMemoryTreeDepth(t *testing.T) {
 
 	paths := func(path string, depth int) []string {
 		t.Helper()
-		msPage, err := st.MemoryTree(ctx, owner, path, recall.TreeOpts{Depth: depth})
+		msPage, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, path, recall.TreeOpts{Depth: depth})
 		ms := msPage.Rows
 		c.Require().NoError(err, "tree %s depth %d", path, depth)
 		out := make([]string, 0, len(ms))
@@ -429,7 +432,7 @@ func TestStoreSearchBM25FindsWindowSummaryMemory(t *testing.T) {
 			return nil
 		}},
 	} {
-		hits, err := st.SearchBM25(ctx, q, tc.src)
+		hits, err := st.SearchBM25(humanMemoryContext(ctx, q.MemoryOwner), q, tc.src)
 		c.NoError(err, "search %s", tc.src)
 		c.False(len(hits) == 0 || hits[0].ID != tc.want, "search %s = %+v, want %q first", tc.src, hits, tc.want)
 		c.NoError(tc.check(hits[0]), "search %s", tc.src)
@@ -457,7 +460,7 @@ func TestStoreSearchVectorUsesModel(t *testing.T) {
 	q := recall.SearchQuery{Scope: ownerScope(owner), MemoryOwner: owner, Text: "model", Limit: 10}
 	vectorIDs := func(src recall.Source, model string, vec []float32) []string {
 		t.Helper()
-		hits, err := st.SearchVector(ctx, q, src, model, vec)
+		hits, err := st.SearchVector(humanMemoryContext(ctx, q.MemoryOwner), q, src, model, vec)
 		c.NoError(err, "vector search %s/%s", src, model)
 		var out []string
 		for _, h := range hits {
@@ -1637,9 +1640,9 @@ func TestRecallSearchRefusesSharedUnder(t *testing.T) {
 	st := &Store{}
 	c := assert.NewAborting(t)
 	q := recall.SearchQuery{Under: "shared", Text: "needle"}
-	_, err := st.SearchBM25(t.Context(), q, recall.SourceMemory)
+	_, err := st.SearchBM25(humanMemoryContext(t.Context(), q.MemoryOwner), q, recall.SourceMemory)
 	c.ErrorIs(err, recall.ErrReservedPath, "BM25 search")
-	_, err = st.SearchVector(t.Context(), q, recall.SourceMemory, "model", []float32{1})
+	_, err = st.SearchVector(humanMemoryContext(t.Context(), q.MemoryOwner), q, recall.SourceMemory, "model", []float32{1})
 	c.ErrorIs(err, recall.ErrReservedPath, "vector search")
 }
 

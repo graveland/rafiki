@@ -21,6 +21,19 @@ type Change struct {
 	At            time.Time
 }
 
+// HumanOnly reports whether a change belongs exclusively on an authorized
+// named-owner stream. An aggregate delete has no member list, so a subtree
+// which could contain an anchor is private even if it only removed other rows.
+func (ch Change) HumanOnly() bool {
+	if ch.Kind != "memory" {
+		return false
+	}
+	if ch.Op == OpDeleteTree {
+		return ch.Path == "projects" || (strings.HasPrefix(ch.Path, "projects.") && strings.Count(ch.Path, ".") == 1)
+	}
+	return ClassifyKey(ch.Path, ch.Name) == KeyAnchor
+}
+
 type writerChildKey struct{}
 
 // WithWriterChild attaches the writer to deletes, which have no Writer argument.

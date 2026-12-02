@@ -20,9 +20,10 @@ const treeSubscriberCapacity = 256
 const watchQueueCapacity = 1024
 
 type treeSubscriber struct {
-	prefix  string
-	changes chan recall.Change
-	dropped chan struct{}
+	prefix     string
+	namedHuman bool
+	changes    chan recall.Change
+	dropped    chan struct{}
 }
 
 type treeSubscriptions struct {
@@ -30,8 +31,9 @@ type treeSubscriptions struct {
 	byOwner map[string]map[*treeSubscriber]struct{}
 }
 
-func (b *treeSubscriptions) subscribe(owner, prefix string) (*treeSubscriber, func()) {
-	s := &treeSubscriber{prefix: prefix, changes: make(chan recall.Change, treeSubscriberCapacity), dropped: make(chan struct{})}
+func (b *treeSubscriptions) subscribeActor(actor recall.Actor, prefix string) (*treeSubscriber, func()) {
+	owner := actor.OwnerUserID
+	s := &treeSubscriber{prefix: prefix, namedHuman: actor.NamedHuman() && actor.ChildID == "", changes: make(chan recall.Change, treeSubscriberCapacity), dropped: make(chan struct{})}
 	b.mu.Lock()
 	if b.byOwner == nil {
 		b.byOwner = make(map[string]map[*treeSubscriber]struct{})
@@ -65,6 +67,9 @@ func (b *treeSubscriptions) publish(ch recall.Change) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for s := range b.byOwner[ch.OwnerUserID] {
+		if ch.HumanOnly() && !s.namedHuman {
+			continue
+		}
 		if !treePathContains(s.prefix, ch.Path) &&
 			(ch.Op != recall.OpDeleteTree || !treePathContains(ch.Path, s.prefix)) {
 			continue
@@ -95,7 +100,7 @@ func (c *Controller) startMemoryWatches(ctx context.Context, st memwatch.Store) 
 
 func (c *Controller) publishTreeChange(ch recall.Change) {
 	c.treeSubscriptions.publish(ch)
-	if c.watchQueue == nil {
+	if ch.HumanOnly() || c.watchQueue == nil {
 		return
 	}
 	select {
@@ -106,7 +111,7 @@ func (c *Controller) publishTreeChange(ch recall.Change) {
 }
 
 func (c *Controller) deliverMemoryWatch(lifetime context.Context, ch recall.Change) {
-	if c.evbuf == nil {
+	if ch.HumanOnly() || c.evbuf == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(lifetime, 10*time.Second)

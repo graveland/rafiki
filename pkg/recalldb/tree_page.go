@@ -29,10 +29,15 @@ const (
 
 // MemoryTree returns a bounded keyset page over the owner's live subtree.
 func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.TreeOpts) (recall.TreePage, error) {
-	if o.LegacyUnpaged && !o.HasFilters() {
-		return s.memoryTreeUnpaged(ctx, owner, path, o)
+	a, err := memoryReadActor(ctx, owner)
+	if err != nil {
+		return recall.TreePage{}, err
 	}
-	b, err := treeSubtree(owner, path, o.Depth)
+	showAnchors := a.NamedHuman()
+	if o.LegacyUnpaged && !o.HasFilters() {
+		return s.memoryTreeUnpaged(ctx, owner, path, o, showAnchors)
+	}
+	b, err := treeSubtree(owner, path, o.Depth, showAnchors)
 	if err != nil {
 		return recall.TreePage{}, err
 	}
@@ -49,14 +54,14 @@ func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.Tre
 	token := o.PageToken
 	o.PageToken = ""
 	o.Limit = 0 // Allow the caller to resize subsequent pages.
-	key, err := json.Marshal(treeQuery{Owner: owner, Path: path, Options: o})
+	key, err := json.Marshal(treeQuery{Owner: owner, Path: path, Options: o, ShowAnchors: showAnchors})
 	if err != nil {
 		return recall.TreePage{}, fmt.Errorf("%w: invalid filter timestamp", recall.ErrTreePage)
 	}
 	scope := sha256.Sum256(key)
 	asOf := time.Now().UTC().Truncate(time.Microsecond)
 	if token != "" {
-		cursor, err := s.treeCursor(ctx, owner, token, scope, b)
+		cursor, err := s.treeCursor(ctx, owner, token, scope, b, showAnchors)
 		if err != nil {
 			return recall.TreePage{}, err
 		}
@@ -132,10 +137,7 @@ func cutUTF8(s string, limit int) string {
 	return s[:limit]
 }
 
-func (s *Store) memoryTreeUnpaged(ctx context.Context, owner, path string, o recall.TreeOpts) (recall.TreePage, error) {
-	if owner == "" {
-		return recall.TreePage{}, recall.ErrNoOwner
-	}
+func (s *Store) memoryTreeUnpaged(ctx context.Context, owner, path string, o recall.TreeOpts, showAnchors bool) (recall.TreePage, error) {
 	if err := recall.ValidPath(path); err != nil {
 		return recall.TreePage{}, err
 	}
@@ -143,7 +145,7 @@ func (s *Store) memoryTreeUnpaged(ctx context.Context, owner, path string, o rec
 	if o.OmitBody {
 		columns = memoryPreviewColumns
 	}
-	b := memorySubtree(owner, path, o.Depth)
+	b := visibleMemorySubtree(owner, path, o.Depth, showAnchors)
 	// The unqualified ORDER BY uses the projected path::text, then name.
 	rows, err := s.pool.Query(ctx, `SELECT `+columns+` FROM conversations.memory WHERE `+b.String()+` ORDER BY path, name`, b.args...)
 	if err != nil {
@@ -169,6 +171,7 @@ func ceilMicrosecond(t time.Time) time.Time {
 type treeQuery struct {
 	Owner, Path string
 	Options     recall.TreeOpts
+	ShowAnchors bool
 }
 
 const (
@@ -188,7 +191,7 @@ func encodeTreeCursor(scope [sha256.Size]byte, asOf time.Time, id string) string
 	return base64.RawURLEncoding.EncodeToString(data[:])
 }
 
-func (s *Store) treeCursor(ctx context.Context, owner, token string, scope [sha256.Size]byte, b *sqlb) (time.Time, error) {
+func (s *Store) treeCursor(ctx context.Context, owner, token string, scope [sha256.Size]byte, b *sqlb, showAnchors bool) (time.Time, error) {
 	badToken := fmt.Errorf("%w: invalid page_token for this query", recall.ErrTreePage)
 	if len(token) != base64.RawURLEncoding.EncodedLen(treeCursorBytes) {
 		return time.Time{}, badToken
@@ -210,7 +213,7 @@ func (s *Store) treeCursor(ctx context.Context, owner, token string, scope [sha2
 	// A move inserts a new ID, and deletes leave a tombstone. The owner-scoped
 	// anchor still provides its original ordering key after either mutation.
 	var path, name string
-	err = s.pool.QueryRow(ctx, `SELECT path::text, name FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid`, owner, uuid.UUID(data[41:treeCursorPayload]).String()).Scan(&path, &name)
+	err = s.pool.QueryRow(ctx, `SELECT path::text, name FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid`+memoryAnchorFilter(showAnchors), owner, uuid.UUID(data[41:treeCursorPayload]).String()).Scan(&path, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return time.Time{}, badToken
 	}
@@ -221,7 +224,7 @@ func (s *Store) treeCursor(ctx context.Context, owner, token string, scope [sha2
 	return asOf, nil
 }
 
-func treeSubtree(owner, path string, depth int) (*sqlb, error) {
+func treeSubtree(owner, path string, depth int, showAnchors bool) (*sqlb, error) {
 	if owner == "" {
 		return nil, recall.ErrNoOwner
 	}
@@ -233,14 +236,18 @@ func treeSubtree(owner, path string, depth int) (*sqlb, error) {
 	if depth < 0 {
 		return nil, fmt.Errorf("%w: depth must be nonnegative", recall.ErrTreePage)
 	}
-	return memorySubtree(owner, path, depth), nil
+	return visibleMemorySubtree(owner, path, depth, showAnchors), nil
 }
 
 // MemoryTreeOutline returns enough previews to fill the agent's character
 // budget and counts all matches in the same statement snapshot. A rendered
 // line is longer than ten runes even without its path, name or preview.
 func (s *Store) MemoryTreeOutline(ctx context.Context, owner, path string, depth int) ([]recall.Memory, int, error) {
-	b, err := treeSubtree(owner, path, depth)
+	a, err := memoryReadActor(ctx, owner)
+	if err != nil {
+		return nil, 0, err
+	}
+	b, err := treeSubtree(owner, path, depth, a.NamedHuman())
 	if err != nil {
 		return nil, 0, err
 	}

@@ -32,7 +32,7 @@ func writeTestMemory(t *testing.T, st *Store, owner string, m recall.Memory, opt
 
 func readTestMemory(t *testing.T, st *Store, owner, path, name string) recall.Memory {
 	t.Helper()
-	out, err := st.GetMemory(t.Context(), owner, path, name)
+	out, err := st.GetMemory(humanMemoryContext(t.Context(), owner), owner, path, name)
 	assert.NewAborting(t).NoError(err, "get %s/%s", path, name)
 	return out
 }
@@ -75,7 +75,7 @@ func TestMemoryBodyCapRefusesEveryWritePath(t *testing.T) {
 	_, err := st.AppendMemory(humanMemoryContext(ctx, owner), owner, "p", "missing", body+"x", recall.Writer{})
 	c.ErrorIs(err, recall.ErrBodyTooLarge, "oversized first append refused before SQL")
 	c.True(strings.Contains(err.Error(), "meta.ref"), "pointer guidance: %v", err)
-	_, err = st.GetMemory(ctx, owner, "p", "missing")
+	_, err = st.GetMemory(humanMemoryContext(ctx, owner), owner, "p", "missing")
 	c.ErrorIs(err, recall.ErrNotFound, "oversized first append created no row")
 }
 
@@ -379,13 +379,13 @@ func TestMemoryReadAtThrottled(t *testing.T) {
 	for _, byID := range []bool{false, true} {
 		var old time.Time
 		c.NoError(st.pool.QueryRow(ctx, `UPDATE conversations.memory SET read_at = now() - interval '2 hours' WHERE id = $1::uuid RETURNING read_at`, first.ID).Scan(&old), "age timestamp")
-		rowsPage, err := st.MemoryTree(ctx, owner, "p", recall.TreeOpts{})
+		rowsPage, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, "p", recall.TreeOpts{})
 		rows := rowsPage.Rows
 		c.NoError(err, "tree")
 		c.Eq(1, len(rows), "one row")
 		c.True(old.Equal(*rows[0].ReadAt), "tree does not refresh")
 		if byID {
-			b, err = st.MemoryByID(ctx, owner, first.ID)
+			b, err = st.MemoryByID(humanMemoryContext(ctx, owner), owner, first.ID)
 			c.NoError(err, "by ID")
 		} else {
 			b = readTestMemory(t, st, owner, "p", "n")
@@ -403,7 +403,7 @@ func TestMemoryTreeOmitBody(t *testing.T) {
 	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "long", Body: line + "\nsecondary"}, recall.PutOpts{})
 	writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "short", Body: "first\nsecond"}, recall.PutOpts{})
 	for _, omit := range []bool{false, true} {
-		rowsPage, err := st.MemoryTree(t.Context(), owner, "p", recall.TreeOpts{OmitBody: omit})
+		rowsPage, err := st.MemoryTree(humanMemoryContext(t.Context(), owner), owner, "p", recall.TreeOpts{OmitBody: omit})
 		rows := rowsPage.Rows
 		c.NoError(err, "tree")
 		c.Eq(2, len(rows), "two rows")
@@ -428,7 +428,7 @@ func TestMemoryPathsCounts(t *testing.T) {
 	writeTestMemory(t, st, other, recall.Memory{Path: "p.a", Name: "other"}, recall.PutOpts{})
 	writeTestMemory(t, st, owner, recall.Memory{Path: "p.a", Name: "gone"}, recall.PutOpts{})
 	c.NoError(st.DeleteMemory(humanMemoryContext(t.Context(), owner), owner, "p.a", "gone"), "tombstone")
-	rows, err := st.MemoryPaths(t.Context(), owner, "p", 1)
+	rows, err := st.MemoryPaths(humanMemoryContext(t.Context(), owner), owner, "p", 1)
 	c.NoError(err, "paths")
 	c.Eq(2, len(rows), "excludes grandchild and other roots")
 	c.Eq("p", rows[0].Path, "root first")
@@ -436,7 +436,7 @@ func TestMemoryPathsCounts(t *testing.T) {
 	c.Eq(2, rows[1].Memories, "counts only own live rows")
 	c.Eq(0, rows[1].Tasks, "no shared task ledger")
 	c.True(latest.UpdatedAt.Equal(rows[1].UpdatedAt), "max live update time")
-	all, err := st.MemoryPaths(t.Context(), owner, "", 0)
+	all, err := st.MemoryPaths(humanMemoryContext(t.Context(), owner), owner, "", 0)
 	c.NoError(err, "empty prefix")
 	c.Eq(4, len(all), "all paths")
 }
@@ -483,7 +483,7 @@ func TestMemoryMoveAndCopy(t *testing.T) {
 	moved, err := st.MoveMemory(humanMemoryContext(ctx, owner), owner, "p", "source", "q", "moved", w, nil)
 	c.NoError(err, "move")
 	c.Eq(src.Version+1, moved.Version, "move advances source version")
-	_, err = st.MemoryByID(ctx, owner, src.ID)
+	_, err = st.MemoryByID(humanMemoryContext(ctx, owner), owner, src.ID)
 	c.True(errors.Is(err, recall.ErrNotFound), "source tombstoned: %v", err)
 	for _, dst := range []recall.Memory{copied, moved} {
 		c.True(src.ID != dst.ID, "new row")
@@ -548,7 +548,7 @@ func TestMemoryDeleteByIDOwnerScoped(t *testing.T) {
 	c.NoError(err, "delete by ID")
 	c.EqDiff([]recall.MemoryKey{{Path: "p", Name: "n"}}, keys, "only own live row")
 	c.Eq(foreign.ID, readTestMemory(t, st, other, "p", "n").ID, "other owner still live")
-	_, err = st.MemoryByID(t.Context(), owner, own.ID)
+	_, err = st.MemoryByID(humanMemoryContext(t.Context(), owner), owner, own.ID)
 	c.True(errors.Is(err, recall.ErrNotFound), "own row gone: %v", err)
 }
 
@@ -575,9 +575,9 @@ func assertMemorySearch(t *testing.T, st *Store, q recall.SearchQuery, want ...r
 			var hits []recall.Hit
 			var err error
 			if mode == "BM25" {
-				hits, err = st.SearchBM25(t.Context(), q, recall.SourceMemory)
+				hits, err = st.SearchBM25(humanMemoryContext(t.Context(), q.MemoryOwner), q, recall.SourceMemory)
 			} else {
-				hits, err = st.SearchVector(t.Context(), q, recall.SourceMemory, "mx", []float32{1, 2, 3})
+				hits, err = st.SearchVector(humanMemoryContext(t.Context(), q.MemoryOwner), q, recall.SourceMemory, "mx", []float32{1, 2, 3})
 			}
 			c.NoError(err, "search")
 			c.Eq(len(want), len(hits), "matching hit count")
@@ -592,7 +592,7 @@ func assertMemorySearch(t *testing.T, st *Store, q recall.SearchQuery, want ...r
 				c.EqDeep(m.VerifiedAt, hit.VerifiedAt, "verified_at on %s", m.Name)
 				c.EqDeep(m.ValidUntil, hit.ValidUntil, "valid_until on %s", m.Name)
 			}
-			rowsPage, err := st.MemoryTree(t.Context(), q.MemoryOwner, "p", recall.TreeOpts{})
+			rowsPage, err := st.MemoryTree(humanMemoryContext(t.Context(), q.MemoryOwner), q.MemoryOwner, "p", recall.TreeOpts{})
 			rows := rowsPage.Rows
 			c.NoError(err, "inspect read timestamps")
 			for _, row := range rows {
@@ -683,7 +683,7 @@ func TestMemoryLegacyOversizedBody(t *testing.T) {
 	_, err = st.pool.Exec(ctx, `UPDATE conversations.memory SET body = body || 'x' WHERE owner_user_id = $1::uuid AND name = 'single'`, owner)
 	c.True(errors.As(err, &pgErr) && pgErr.Code == "23514", "database refuses changed oversized body: %v", err)
 
-	initialPage, err := st.MemoryTree(ctx, owner, "legacy", recall.TreeOpts{})
+	initialPage, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, "legacy", recall.TreeOpts{})
 
 	initial := initialPage.Rows
 	c.NoError(err, "list legacy rows")
@@ -692,7 +692,7 @@ func TestMemoryLegacyOversizedBody(t *testing.T) {
 	read := readTestMemory(t, st, owner, "legacy", "single")
 	c.Eq(body, read.Body, "legacy body remains readable")
 	c.NotNil(read.ReadAt, "direct read refreshed read_at")
-	byID, err := st.MemoryByID(ctx, owner, initial[1].ID)
+	byID, err := st.MemoryByID(humanMemoryContext(ctx, owner), owner, initial[1].ID)
 	c.NoError(err, "read second legacy memory by ID")
 	c.Eq(body, byID.Body, "legacy body readable by ID")
 	c.NotNil(byID.ReadAt, "ID read refreshed read_at")
@@ -717,7 +717,7 @@ func TestMemoryLegacyOversizedBody(t *testing.T) {
 		assert.NewAborting(t).ErrorIs(err, recall.ErrBodyTooLarge, "oversized copy refused before SQL")
 	})
 	c.EqDeep(verified, readTestMemory(t, st, owner, "legacy", "single"), "refusals leave source unchanged")
-	destPage, err := st.MemoryTree(ctx, owner, "destination", recall.TreeOpts{})
+	destPage, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, "destination", recall.TreeOpts{})
 	dest := destPage.Rows
 	c.NoError(err, "inspect refused destinations")
 	c.Eq(0, len(dest), "no destination ever inserted")
@@ -758,11 +758,11 @@ func TestMemoryLegacyChildPaths(t *testing.T) {
 		c.ErrorIs(err, recall.ErrInvalidPath, "move refuses legacy destination")
 	}
 	valid := writeTestMemory(t, st, owner, recall.Memory{Path: "child.c_Valid", Name: "new", Body: "quartermaster"}, recall.PutOpts{})
-	rowsPage, err := st.MemoryTree(ctx, owner, "child", recall.TreeOpts{})
+	rowsPage, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, "child", recall.TreeOpts{})
 	rows := rowsPage.Rows
 	c.NoError(err, "bare child tree prefix")
 	c.Eq(3, len(rows), "lists both legacy entries and the new child")
-	paths, err := st.MemoryPaths(ctx, owner, "child", 0)
+	paths, err := st.MemoryPaths(humanMemoryContext(ctx, owner), owner, "child", 0)
 	c.NoError(err, "bare child path prefix")
 	c.Eq(3, len(paths), "all three paths")
 	for _, m := range []recall.Memory{root, legacy, valid} {
@@ -844,7 +844,7 @@ func TestMemoryDeleteTreePreservesConcurrentInsert(t *testing.T) {
 	c.NoError(got.err)
 	c.Eq(int32(1), got.Deleted)
 	c.Nil(got.ActualCount)
-	_, err = st.GetMemory(ctx, owner, "p", "original")
+	_, err = st.GetMemory(humanMemoryContext(ctx, owner), owner, "p", "original")
 	c.ErrorIs(err, recall.ErrNotFound)
 	readTestMemory(t, st, owner, "p.child", "concurrent")
 }
@@ -955,24 +955,24 @@ func TestMemoryPathsIncludesTaskScopes(t *testing.T) {
 		}
 		a.EqDiff(want, got)
 	}
-	legacy, err := st.MemoryPaths(ctx, owner, "p", 0)
+	legacy, err := st.MemoryPaths(humanMemoryContext(ctx, owner), owner, "p", 0)
 	a.NoError(err)
 	check(legacy, counts{"p", 1, 1}, counts{"p.a.deep.ledger", 0, 2}, counts{"p.a.deep.second", 0, 1}, counts{"p.b", 2, 2}, counts{"p.b.deeper", 1, 0})
-	legacy, err = st.MemoryPaths(ctx, owner, "p", 1)
+	legacy, err = st.MemoryPaths(humanMemoryContext(ctx, owner), owner, "p", 1)
 	a.NoError(err)
 	check(legacy, counts{"p", 1, 1}, counts{"p.b", 2, 2})
 	for _, composite := range []bool{false, true} {
 		// A page ending on a task-only group must have a resumable token.
 		o := recall.PathsOpts{Children: true, IncludeMemories: composite, Limit: 1}
-		first, err := st.MemoryPathsPage(ctx, owner, "p", o)
+		first, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", o)
 		a.NoError(err)
 		check(first.Paths, counts{"p.a", 0, 3})
 		a.Len(first.Memories, 0)
 		a.NotEq("", first.NextPageToken)
 		o.PageToken = first.NextPageToken
-		_, err = st.MemoryPathsPage(ctx, other, "p", o)
+		_, err = st.MemoryPathsPage(humanMemoryContext(ctx, other), other, "p", o)
 		a.ErrorIs(err, recall.ErrTreePage)
-		next, err := st.MemoryPathsPage(ctx, owner, "p", o)
+		next, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", o)
 		a.NoError(err)
 		check(next.Paths, counts{"p.b", 3, 2})
 		a.Len(next.Memories, 0)
@@ -982,21 +982,21 @@ func TestMemoryPathsIncludesTaskScopes(t *testing.T) {
 		}
 		a.NotEq("", next.NextPageToken)
 		o.PageToken = next.NextPageToken
-		last, err := st.MemoryPathsPage(ctx, owner, "p", o)
+		last, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", o)
 		a.NoError(err)
 		a.Len(last.Paths, 0)
 		a.Len(last.Memories, 1)
 		a.Eq("preview", last.Memories[0].Name)
 		a.Eq("", last.NextPageToken)
 	}
-	root, err := st.MemoryPathsPage(ctx, owner, "", recall.PathsOpts{Children: true})
+	root, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "", recall.PathsOpts{Children: true})
 	a.NoError(err)
 	check(root.Paths, counts{"p", 4, 6})
-	first, err := st.MemoryPathsPage(ctx, owner, "p.a", recall.PathsOpts{Limit: 1})
+	first, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p.a", recall.PathsOpts{Limit: 1})
 	a.NoError(err)
 	check(first.Paths, counts{"p.a.deep.ledger", 0, 2})
 	a.NotEq("", first.NextPageToken)
-	next, err := st.MemoryPathsPage(ctx, owner, "p.a", recall.PathsOpts{Limit: 1, PageToken: first.NextPageToken})
+	next, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p.a", recall.PathsOpts{Limit: 1, PageToken: first.NextPageToken})
 	a.NoError(err)
 	check(next.Paths, counts{"p.a.deep.second", 0, 1})
 	a.Eq("", next.NextPageToken)

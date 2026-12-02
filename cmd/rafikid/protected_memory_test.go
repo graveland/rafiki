@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -328,15 +327,12 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	defer cancel()
 	startRecall(ctx, f.ctrl, f.pool, nil, nil, slog.Default())
 	if _, ok := f.ctrl.recall.st.(connectapi.MemoryReviewHandler); !ok {
-		if os.Getenv("RAFIKI_REQUIRE_PROTECTED_MEMORY") != "1" && !rawMemoryReviewAvailable(f.ctrl.recall.render) {
-			t.Skip("lane 1.1 guarded SQL and observer are not in this checkout; require on integration")
-		}
 		t.Fatal("production observer does not expose the review handler")
 	}
 	ck := assert.NewAborting(t)
 	f.ctrl.st.Insert(&childstore.Session{ChildID: "c_child", OwnerUserID: f.owner, Kind: protocol.KindFundi})
 	client, _ := ingressMemoryMount(t, f.ctrl, ingressMemoryAuth(f.ctrl, f.owner), nil)
-	sub, stop := f.ctrl.treeSubscriptions.subscribe(f.owner, protectedIngressPath)
+	sub, stop := f.ctrl.treeSubscriptions.subscribeActor(recall.Actor{Kind: recall.ActorHuman, OwnerUserID: f.owner}, protectedIngressPath)
 	defer stop()
 	put := func(token, body string) (*connect.Response[pb.PutMemoryResponse], error) {
 		return client.PutMemory(ctx, memoryBearer(token, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "rule", Body: body}))
@@ -508,7 +504,7 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 		return rows
 	}
 	before := snapshot()
-	bulkWatch, stopBulkWatch := f.ctrl.treeSubscriptions.subscribe(f.owner, "")
+	bulkWatch, stopBulkWatch := f.ctrl.treeSubscriptions.subscribeActor(recall.Actor{Kind: recall.ActorHuman, OwnerUserID: f.owner}, "")
 	defer stopBulkWatch()
 	overCap := make([]string, 26)
 	for i := range overCap {
@@ -536,8 +532,6 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 		}
 	}
 }
-
-func rawMemoryReviewAvailable(st any) bool { _, ok := st.(connectapi.MemoryReviewHandler); return ok }
 
 func TestProtectedMemoryByIDMountedActors(t *testing.T) {
 	f := newForkFixture(t)
@@ -637,4 +631,133 @@ func TestProtectedMemoryByIDMountedActors(t *testing.T) {
 	ck.NoError(err)
 	ck.StrContains(text, "published instruction")
 	ck.NotStrContains(text, "pending instruction")
+}
+
+type anchorVisibilityEmbedder struct{}
+
+func (anchorVisibilityEmbedder) Model() string   { return "anchorvisibility" }
+func (anchorVisibilityEmbedder) Dimensions() int { return 3 }
+func (anchorVisibilityEmbedder) Embed(context.Context, []string) ([][]float32, error) {
+	return [][]float32{{1, 2, 3}}, nil
+}
+
+func TestProtectedMemoryAnchorMountedVisibility(t *testing.T) {
+	f := newForkFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	startRecall(ctx, f.ctrl, f.pool, nil, nil, discardLogger())
+	ck := assert.NewAborting(t)
+	f.ctrl.recall.emb = anchorVisibilityEmbedder{}
+	f.ctrl.st.Insert(&childstore.Session{ChildID: "c_child", OwnerUserID: f.owner, Kind: protocol.KindFundi})
+	foreign := insertOwnerUser(t, f.pool, "foreign-anchor-reader", true)
+	const foreignToken = "foreign-anchor-reader-token"
+	auth := server.NewUserTokenAuth(&mcpStubUsers{tokens: map[string]users.Identity{
+		proxyUserToken: {UserID: f.owner, IsAdmin: true}, foreignToken: {UserID: foreign, IsAdmin: true},
+	}}, proxyBootToken, time.Second)
+	auth.SetChildTokenLookup(func(token string) (string, string, bool) { return "c_child", f.owner, token == proxyChildToken })
+	face := newMCPFace(discardLogger(), nil, "test")
+	face.SetController(f.ctrl)
+	client, mux := ingressMemoryMount(t, f.ctrl, auth, face)
+	watch := func(token string) *connect.ServerStreamForClient[pb.TreeChange] {
+		t.Helper()
+		stream, err := client.WatchTree(ctx, memoryBearer(token, &pb.WatchTreeRequest{Prefix: "projects"}))
+		ck.NoError(err)
+		t.Cleanup(func() { _ = stream.Close() })
+		_ = stream.ResponseHeader()
+		return stream
+	}
+	human, child, other := watch(proxyUserToken), watch(proxyChildToken), watch(foreignToken)
+	put := func(token, path, name, body, meta string) *pb.MemoryRow {
+		t.Helper()
+		r, err := client.PutMemory(ctx, memoryBearer(token, &pb.PutMemoryRequest{Path: path, Name: name, Body: body, MetaJson: meta}))
+		ck.NoError(err)
+		return r.Msg.GetMemory()
+	}
+	const path = "projects.aa"
+	const marker = "anchortestsecret"
+	anchor := put(proxyUserToken, path, "identity", marker, `{"dirs":["*:/some/private/mapping"]}`)
+	ordinary := put(proxyUserToken, "projects.bb", "note", "ordinary barrier", "")
+	foreignOrdinary := put(foreignToken, "projects.foreign", "note", "foreign barrier", "")
+	for _, v := range []struct {
+		s          *connect.ServerStreamForClient[pb.TreeChange]
+		name, body string
+	}{{human, "identity", marker}, {human, "note", ordinary.GetBody()}, {child, "note", ordinary.GetBody()}, {other, "note", foreignOrdinary.GetBody()}} {
+		ck.True(v.s.Receive(), "stream failed: %v", v.s.Err())
+		ck.Eq(v.name, v.s.Msg().GetName())
+		ck.Eq(v.body, v.s.Msg().GetFirstLine())
+	}
+	// BM25-only first, then a query with no BM25 matches and one installed
+	// vector, so the positive result proves mounted vector execution.
+	search := func(token, query string) []*pb.RecallHit {
+		t.Helper()
+		r, err := client.Recall(ctx, memoryBearer(token, &pb.RecallRequest{Sources: []string{"memory"}, Query: query, Under: "projects"}))
+		ck.NoError(err)
+		return r.Msg.GetHits()
+	}
+	ck.Len(search(proxyUserToken, marker), 1)
+	ck.Len(search(proxyChildToken, marker), 0)
+	ck.Len(search(foreignToken, marker), 0)
+	ck.Len(search(proxyUserToken, "vectoronlytest"), 0)
+	_, err := f.pool.Exec(ctx, `UPDATE conversations.memory SET embedding='[1,2,3]'::vector, embedding_model=$2 WHERE id=$1::uuid`, anchor.GetId(), f.ctrl.recall.emb.Model())
+	ck.NoError(err)
+	ck.Len(search(proxyUserToken, "vectoronlytest"), 1)
+	ck.Len(search(proxyChildToken, "vectoronlytest"), 0)
+	ck.Len(search(foreignToken, "vectoronlytest"), 0)
+	for _, token := range []string{proxyUserToken, proxyChildToken, foreignToken} {
+		human := token == proxyUserToken
+		for _, limit := range []int32{0, 1} {
+			tree, err := client.MemoryTree(ctx, memoryBearer(token, &pb.MemoryTreeRequest{Path: path, Limit: limit}))
+			ck.NoError(err)
+			if human {
+				ck.Len(tree.Msg.GetMemories(), 1)
+				ck.Eq(anchor.GetId(), tree.Msg.GetMemories()[0].GetId())
+				ck.StrContains(tree.Msg.GetMemories()[0].GetMetaJson(), "/some/private/mapping")
+			} else {
+				ck.Len(tree.Msg.GetMemories(), 0)
+				ck.Eq("", tree.Msg.GetNextPageToken())
+			}
+		}
+		paths, err := client.MemoryPaths(ctx, memoryBearer(token, &pb.MemoryPathsRequest{Prefix: "projects"}))
+		ck.NoError(err)
+		wantPath := "projects.bb"
+		if token == foreignToken {
+			wantPath = "projects.foreign"
+		}
+		if human {
+			ck.Len(paths.Msg.GetPaths(), 2)
+			ck.Eq(path, paths.Msg.GetPaths()[0].GetPath())
+		} else {
+			ck.Len(paths.Msg.GetPaths(), 1)
+			ck.Eq(wantPath, paths.Msg.GetPaths()[0].GetPath())
+		}
+		direct, err := client.MemoryPaths(ctx, memoryBearer(token, &pb.MemoryPathsRequest{Prefix: path, Children: true, IncludeMemories: true, Limit: 1}))
+		ck.NoError(err)
+		if human {
+			ck.Len(direct.Msg.GetMemories(), 1)
+			ck.Eq(anchor.GetId(), direct.Msg.GetMemories()[0].GetId())
+		} else {
+			ck.Len(direct.Msg.GetMemories(), 0)
+			ck.Eq("", direct.Msg.GetNextPageToken())
+		}
+	}
+	for _, token := range []string{proxyUserToken, proxyChildToken} {
+		sid := mcpHandshake(t, mux, token)
+		for i, q := range []struct{ tool, args, want string }{
+			{"memory_tree", `{"path":"projects"}`, "ordinary barrier"},
+			{"memory_paths", `{"prefix":"projects"}`, "projects.bb"},
+			{"recall", `{"query":"vectoronlytest","sources":["memory"],"under":"projects"}`, ""},
+		} {
+			id := i + 3
+			code, _, messages := mcpPost(t, mux, sid, token, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, id, q.tool, q.args))
+			ck.Eq(http.StatusOK, code)
+			text, failed := mcpResultText(t, messages, float64(id))
+			ck.False(failed, "%s", text)
+			if q.want != "" {
+				ck.StrContains(text, q.want)
+			}
+			ck.NotStrContains(text, "projects.aa")
+			ck.NotStrContains(text, marker)
+			ck.NotStrContains(text, "/some/private/mapping")
+		}
+	}
 }

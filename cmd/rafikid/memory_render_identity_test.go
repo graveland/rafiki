@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -34,15 +33,12 @@ func TestMemoryRenderMountedMappingOnlyIdentity(t *testing.T) {
 			ck := assert.NewAborting(t)
 			ctx := t.Context()
 			human := recall.WithActor(ctx, recall.Actor{Kind: recall.ActorHuman, OwnerUserID: f.owner})
-			// The writer belongs to another lane; require it in the combined run.
+			// The production writer must be wired in the guarded-store subtest.
 			store, hasGuard := any(f.ctrl.recall.render).(interface {
 				PutProjectIdentity(context.Context, recall.ProjectIdentity) (recall.Memory, error)
 			})
 			if guardedStore && !hasGuard {
-				if os.Getenv("RAFIKI_REQUIRE_PROTECTED_MEMORY") == "1" {
-					t.Fatal("guarded PutProjectIdentity unavailable")
-				}
-				t.Skip("guarded writer is not on the standalone renderer branch")
+				t.Fatal("guarded PutProjectIdentity unavailable")
 			}
 			seed := func(id recall.ProjectIdentity) {
 				t.Helper()

@@ -9,15 +9,16 @@ import (
 	"connectrpc.com/connect"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/recall"
 )
 
 type connectTree struct{ c *Controller }
 
 func (m connectTree) WatchTree(ctx context.Context, prefix string) (connectapi.TreeSubscription, error) {
-	owner := recallIdentity(ctx).UserID
-	if owner == "" {
+	actor := recall.ActorFromContext(m.c.bindControlMemoryActor(ctx))
+	if actor.OwnerUserID == "" {
 		return connectapi.TreeSubscription{}, connect.NewError(connect.CodePermissionDenied, errors.New("memory tree requires an owner"))
 	}
-	s, cancel := m.c.treeSubscriptions.subscribe(owner, prefix)
+	s, cancel := m.c.treeSubscriptions.subscribeActor(actor, prefix)
 	return connectapi.TreeSubscription{Changes: s.changes, Dropped: s.dropped, Cancel: cancel}, nil
 }

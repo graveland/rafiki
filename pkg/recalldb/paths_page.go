@@ -70,7 +70,12 @@ func (s *Store) memoryPathsPage(ctx context.Context, owner, prefix string, o rec
 	if o.Children && o.Depth != 0 || o.IncludeMemories && !o.Children {
 		return recall.PathsPage{}, fmt.Errorf("%w: children requires zero depth; include_memories requires children", recall.ErrTreePage)
 	}
-	b, err := treeSubtree(owner, prefix, o.Depth)
+	a, err := memoryReadActor(ctx, owner)
+	if err != nil {
+		return recall.PathsPage{}, err
+	}
+	showAnchors := a.NamedHuman()
+	b, err := treeSubtree(owner, prefix, o.Depth, showAnchors)
 	if err != nil {
 		return recall.PathsPage{}, err
 	}
@@ -82,7 +87,8 @@ func (s *Store) memoryPathsPage(ctx context.Context, owner, prefix string, o rec
 	query, err := json.Marshal(struct {
 		Owner, Prefix string
 		Options       recall.PathsOpts
-	}{owner, prefix, o})
+		ShowAnchors   bool
+	}{owner, prefix, o, showAnchors})
 	if err != nil {
 		return recall.PathsPage{}, err
 	}
@@ -102,7 +108,7 @@ func (s *Store) memoryPathsPage(ctx context.Context, owner, prefix string, o rec
 		var more bool
 		if cursor.phase != pathsDirect {
 			var err error
-			last, more, err = readPathGroups(ctx, tx, owner, prefix, o, b, cursor, limit, &budget, &page)
+			last, more, err = readPathGroups(ctx, tx, owner, prefix, o, b, cursor, limit, &budget, &page, showAnchors)
 			if err != nil {
 				return err
 			}
@@ -110,7 +116,7 @@ func (s *Store) memoryPathsPage(ctx context.Context, owner, prefix string, o rec
 		// Direct memories follow all paths. If paths fill this page, only
 		// test whether there is a direct row to continue to.
 		if !more && o.IncludeMemories {
-			directLast, directMore, err := readDirectPreviews(ctx, tx, owner, prefix, cursor.id, cursor.phase == pathsDirect, limit-len(page.Paths), &budget, &page)
+			directLast, directMore, err := readDirectPreviews(ctx, tx, owner, prefix, cursor.id, cursor.phase == pathsDirect, limit-len(page.Paths), &budget, &page, showAnchors)
 			if err != nil {
 				return err
 			}
@@ -130,7 +136,7 @@ func (s *Store) memoryPathsPage(ctx context.Context, owner, prefix string, o rec
 	return page, nil
 }
 
-func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, o recall.PathsOpts, b *sqlb, anchor pathsCursor, limit int, budget *int, page *recall.PathsPage) (pathsCursor, bool, error) {
+func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, o recall.PathsOpts, b *sqlb, anchor pathsCursor, limit int, budget *int, page *recall.PathsPage, showAnchors bool) (pathsCursor, bool, error) {
 	sources := pathSources(b, owner, prefix, o.Depth)
 	key := "entries.path"
 	where := "true"
@@ -152,7 +158,11 @@ func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, o reca
 			keySQL = `subpath(` + column + `, 0, nlevel($3::ltree) + 1)`
 			args = append(args, prefix)
 		}
-		if err := tx.QueryRow(ctx, `SELECT `+keySQL+`::text FROM `+table+` WHERE owner_user_id = $1::uuid AND id = $2::uuid`, args...).Scan(&orderKey); err != nil {
+		var visibility string
+		if anchor.phase == pathsMemoryGroup {
+			visibility = memoryAnchorFilter(showAnchors)
+		}
+		if err := tx.QueryRow(ctx, `SELECT `+keySQL+`::text FROM `+table+` WHERE owner_user_id = $1::uuid AND id = $2::uuid`+visibility, args...).Scan(&orderKey); err != nil {
 			return pathsCursor{}, false, pathsAnchorError(err)
 		}
 		where += ` AND ` + key + ` > ` + b.arg(orderKey) + `::ltree`
@@ -195,12 +205,12 @@ func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, o reca
 	return last, false, rows.Err()
 }
 
-func readDirectPreviews(ctx context.Context, tx pgx.Tx, owner, prefix string, anchor uuid.UUID, direct bool, slots int, budget *int, page *recall.PathsPage) (uuid.UUID, bool, error) {
-	b := memorySubtree(owner, "", 0)
+func readDirectPreviews(ctx context.Context, tx pgx.Tx, owner, prefix string, anchor uuid.UUID, direct bool, slots int, budget *int, page *recall.PathsPage, showAnchors bool) (uuid.UUID, bool, error) {
+	b := visibleMemorySubtree(owner, "", 0, showAnchors)
 	b.WriteString(` AND path = ` + b.arg(prefix) + `::ltree`)
 	if direct {
 		var name string
-		if err := tx.QueryRow(ctx, `SELECT name FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid AND path = $3::ltree`, owner, anchor, prefix).Scan(&name); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT name FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid AND path = $3::ltree`+memoryAnchorFilter(showAnchors), owner, anchor, prefix).Scan(&name); err != nil {
 			return uuid.Nil, false, pathsAnchorError(err)
 		}
 		b.WriteString(` AND name > ` + b.arg(name))

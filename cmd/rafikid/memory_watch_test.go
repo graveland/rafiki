@@ -97,12 +97,12 @@ func TestPublishTreeChangeNeverBlocks(t *testing.T) {
 func TestWatchTreeSubscriberDroppedWhenFull(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := &Controller{}
-	slow, cancel := c.treeSubscriptions.subscribe("u1", "p")
+	slow, cancel := c.treeSubscriptions.subscribeActor(recall.Actor{Kind: recall.ActorHuman, OwnerUserID: "u1"}, "p")
 	defer cancel()
 	for range treeSubscriberCapacity {
 		c.publishTreeChange(fixtureChange())
 	}
-	fast, stop := c.treeSubscriptions.subscribe("u1", "p")
+	fast, stop := c.treeSubscriptions.subscribeActor(recall.Actor{Kind: recall.ActorHuman, OwnerUserID: "u1"}, "p")
 	defer stop()
 	c.publishTreeChange(fixtureChange())
 	select {
@@ -147,7 +147,7 @@ func TestRecallRuntimeStoreIsObserved(t *testing.T) {
 	c := &Controller{}
 	startRecall(ctx, c, pool, nil, nil, discardLogger())
 	defer func() { cancel(); c.recallWg.Wait(); c.watchWg.Wait() }()
-	sub, stop := c.treeSubscriptions.subscribe(owner, "")
+	sub, stop := c.treeSubscriptions.subscribeActor(recall.Actor{Kind: recall.ActorHuman, OwnerUserID: owner}, "")
 	defer stop()
 	caller := server.WithIdentity(ctx, &server.Identity{UserID: owner, Via: server.ProvenanceUser})
 	adapter := connectRecall{c: c}
@@ -348,4 +348,37 @@ func TestWatchObservedWritesReachWorkerAndInbox(t *testing.T) {
 	matches, err = c.watches.MatchSubtree(ctx, owner, root)
 	ck.NoError(err)
 	ck.Len(matches, 0)
+}
+
+// Direct ordinary-event fixtures do not get named-human authority.
+func (b *treeSubscriptions) subscribe(owner, prefix string) (*treeSubscriber, func()) {
+	return b.subscribeActor(recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner}, prefix)
+}
+
+func TestWatchAnchorNeverReachesChildQueueOrInbox(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, clk, capture := settleFixture(t)
+	c.watchQueue = make(chan recall.Change, 4)
+	c.watches = watchMatches{children: []string{"c_w2"}}
+	anchor := fixtureChange()
+	anchor.Path, anchor.Name, anchor.FirstLine = "projects.demo", "identity", "private anchor preview"
+	c.publishTreeChange(anchor)
+	ck.Len(c.watchQueue, 0, "anchor must never enter shared child watch queue")
+	c.deliverMemoryWatch(t.Context(), anchor)
+	clk.Advance(6 * time.Second)
+	ck.Len(capture.batches(), 0, "worker must refuse direct anchor delivery too")
+	// The matching child still receives ordinary events below the same project;
+	// never use a broad projects.* filter for individual rows.
+	ordinary := anchor
+	ordinary.Name, ordinary.FirstLine = "note", "ordinary note"
+	c.publishTreeChange(ordinary)
+	ck.Len(c.watchQueue, 1)
+	c.deliverMemoryWatch(t.Context(), <-c.watchQueue)
+	clk.Advance(6 * time.Second)
+	ck.Len(capture.batches(), 1)
+	ck.EqDiff([]string{"memory put projects.demo/note by c_w1: ordinary note"}, capture.batches()[0].fragments)
+	aggregate := anchor
+	aggregate.Name, aggregate.FirstLine, aggregate.Op = "", "", recall.OpDeleteTree
+	c.publishTreeChange(aggregate)
+	ck.Len(c.watchQueue, 0, "even an empty subtree notice reveals an anchor-only deletion")
 }

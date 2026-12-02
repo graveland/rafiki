@@ -24,7 +24,7 @@ func TestMemoryTreePageOrderingAndLiveCursor(t *testing.T) {
 		writeTestMemory(t, st, owner, recall.Memory{Path: key.Path, Name: key.Name}, recall.PutOpts{})
 		writeTestMemory(t, st, foreign, recall.Memory{Path: key.Path, Name: key.Name, Body: "foreign"}, recall.PutOpts{})
 	}
-	page, err := st.MemoryTree(ctx, owner, "p", recall.TreeOpts{Limit: 2})
+	page, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, "p", recall.TreeOpts{Limit: 2})
 	c.NoError(err)
 	c.Len(page.Rows, 2)
 	c.Eq("p/z", page.Rows[0].Path+"/"+page.Rows[0].Name)
@@ -45,14 +45,14 @@ func TestMemoryTreePageOrderingAndLiveCursor(t *testing.T) {
 		{owner, "p", recall.TreeOpts{Limit: -1}},
 		{owner, "p", recall.TreeOpts{Limit: recall.TreePageLimit + 1}},
 	} {
-		_, err = st.MemoryTree(ctx, bad.owner, bad.path, bad.opts)
+		_, err = st.MemoryTree(humanMemoryContext(ctx, bad.owner), bad.owner, bad.path, bad.opts)
 		c.ErrorIs(err, recall.ErrTreePage)
 	}
 	// The cursor row is tombstoned and recreated before the next page. The
 	// replacement at that same key is behind the cursor, not a duplicate.
 	c.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "p.a", "a"))
 	writeTestMemory(t, st, owner, recall.Memory{Path: "p.a", Name: "a"}, recall.PutOpts{})
-	page, err = st.MemoryTree(ctx, owner, "p", recall.TreeOpts{PageToken: page.NextPageToken, Limit: 2})
+	page, err = st.MemoryTree(humanMemoryContext(ctx, owner), owner, "p", recall.TreeOpts{PageToken: page.NextPageToken, Limit: 2})
 	c.NoError(err)
 	c.Len(page.Rows, 2)
 	c.Eq("p.a/z", page.Rows[0].Path+"/"+page.Rows[0].Name)
@@ -71,7 +71,7 @@ func TestMemoryTreePageDefaultLimitAndByteBudget(t *testing.T) {
 		var names []string
 		opts := recall.TreeOpts{OmitBody: omit}
 		for {
-			page, err := st.MemoryTree(ctx, owner, "", opts)
+			page, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, "", opts)
 			c.NoError(err)
 			c.True(len(page.Rows) > 0 && len(page.Rows) <= recall.TreePageLimit)
 			if opts.PageToken == "" {
@@ -122,13 +122,13 @@ func TestMemoryTreePageCombinesFilterBoundaries(t *testing.T) {
 		c.NoError(err)
 	}
 	opts := recall.TreeOpts{Limit: 1, ExpiredOnly: true, UnverifiedSince: &cutoff, UnreadSince: &cutoff}
-	page, err := st.MemoryTree(ctx, owner, "p", opts)
+	page, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, "p", opts)
 	c.NoError(err)
 	c.Len(page.Rows, 1)
 	c.Eq("a-first", page.Rows[0].Name)
 	c.NotEq("", page.NextPageToken)
 	opts.PageToken = page.NextPageToken
-	page, err = st.MemoryTree(ctx, owner, "p", opts)
+	page, err = st.MemoryTree(humanMemoryContext(ctx, owner), owner, "p", opts)
 	c.NoError(err)
 	c.Len(page.Rows, 1)
 	c.Eq("a-legacy", page.Rows[0].Name)
@@ -136,7 +136,7 @@ func TestMemoryTreePageCombinesFilterBoundaries(t *testing.T) {
 	c.Eq("", page.NextPageToken)
 	// A cutoff 1ns after the stored boundary includes that microsecond.
 	next := cutoff.Add(time.Nanosecond)
-	page, err = st.MemoryTree(ctx, owner, "p", recall.TreeOpts{Depth: 1, ExpiredOnly: true, UnverifiedSince: &next, UnreadSince: &next})
+	page, err = st.MemoryTree(humanMemoryContext(ctx, owner), owner, "p", recall.TreeOpts{Depth: 1, ExpiredOnly: true, UnverifiedSince: &next, UnreadSince: &next})
 	c.NoError(err)
 	c.Len(page.Rows, 3, "both exact boundaries now qualify, but deep rows do not")
 }
@@ -178,10 +178,10 @@ func TestMemoryMoveExpectSourceIDDuringReplacement(t *testing.T) {
 	c.NotEq(old.ID, replacement)
 	c.NoError(writer.Commit(ctx))
 	c.ErrorIs(<-done, recall.ErrSourceMismatch)
-	row, err := st.InspectMemory(ctx, owner, "p", "source")
+	row, err := st.InspectMemory(humanMemoryContext(ctx, owner), owner, "p", "source")
 	c.NoError(err)
 	c.Eq(replacement, row.ID)
-	_, err = st.InspectMemory(ctx, owner, "p", "target")
+	_, err = st.InspectMemory(humanMemoryContext(ctx, owner), owner, "p", "target")
 	c.ErrorIs(err, recall.ErrNotFound)
 }
 
@@ -199,7 +199,7 @@ func TestMemoryTreeOutlineSQLLimitOwnerDepthAndPreview(t *testing.T) {
 		c.NoError(err)
 	}
 	writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "root"}, recall.PutOpts{})
-	rows, total, err := st.MemoryTreeOutline(ctx, owner, "p", 1)
+	rows, total, err := st.MemoryTreeOutline(humanMemoryContext(ctx, owner), owner, "p", 1)
 	c.NoError(err)
 	c.Len(rows, recall.TreeMaxChars/10+1)
 	c.Eq(2101, total)

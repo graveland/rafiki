@@ -14,10 +14,15 @@ import (
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
-const memoryNamespaceWait = 5 * time.Second
+const (
+	memoryNamespaceWait    = 5 * time.Second
+	memoryStatementTimeout = 15 * time.Second
+)
 
 // LockMemoryNamespace must be taken before row or ledger locks by transactions
-// that write the namespace. Keep the owner canonical across all callers.
+// that write the namespace. It installs transaction-local bounds for subsequent
+// statements (including enlisted lifecycle/ledger work). The caller must
+// roll back on error. Keep the owner canonical across all callers.
 func LockMemoryNamespace(ctx context.Context, tx pgx.Tx, owner string) error {
 	id, err := uuid.Parse(owner)
 	if err != nil || id == uuid.Nil {
@@ -25,6 +30,9 @@ func LockMemoryNamespace(ctx context.Context, tx pgx.Tx, owner string) error {
 	}
 	wait, cancel := context.WithTimeout(ctx, memoryNamespaceWait)
 	defer cancel()
+	if _, err := tx.Exec(wait, `SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)`, memoryNamespaceWait.String(), memoryStatementTimeout.String()); err != nil {
+		return err
+	}
 	_, err = tx.Exec(wait, `SELECT pg_advisory_xact_lock(hashtextextended('rafiki.memory.namespace:' || $1::uuid::text, 0))`, id.String())
 	return err
 }
@@ -48,6 +56,27 @@ func memoryActor(ctx context.Context, owner string) (recall.Actor, error) {
 		return recall.Actor{}, recall.ErrNoOwner
 	}
 	return a, nil
+}
+
+// Public memory reads have no system caller. Internal renderer/maintenance
+// reads use their own purpose-specific entry points, not this authority.
+func memoryReadActor(ctx context.Context, owner string) (recall.Actor, error) {
+	a, err := memoryActor(ctx, owner)
+	if err == nil && a.Kind == recall.ActorSystem {
+		return recall.Actor{}, recall.ErrProtectedMemory
+	}
+	return a, err
+}
+
+// Mirror ClassifyKey for the exact anchor. All predicates use a single memory
+// relation (which may be aliased). Place this before paging and aggregation.
+const excludeMemoryAnchor = ` AND NOT (path ~ 'projects.*{1}' AND name = 'identity')`
+
+func memoryAnchorFilter(showAnchors bool) string {
+	if showAnchors {
+		return ""
+	}
+	return excludeMemoryAnchor
 }
 
 // System has no implicit memory write authority. A maintenance operation

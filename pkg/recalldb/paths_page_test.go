@@ -37,19 +37,19 @@ func TestMemoryPathsPageChildrenAndLiveCursor(t *testing.T) {
 	put(other, "p.a.only", "foreign")
 	put(other, "foreign", "foreign root")
 
-	root, err := st.MemoryPathsPage(ctx, owner, "", recall.PathsOpts{Children: true, IncludeMemories: true})
+	root, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "", recall.PathsOpts{Children: true, IncludeMemories: true})
 	ck.NoError(err)
 	ck.Len(root.Paths, 2)
 	ck.Eq("p", root.Paths[0].Path)
 	ck.Eq(5, root.Paths[0].Memories)
 	ck.Eq("p-other", root.Paths[1].Path)
 	ck.Empty(root.Memories)
-	pathsOnly, err := st.MemoryPathsPage(ctx, owner, "p", recall.PathsOpts{Children: true, Limit: 1})
+	pathsOnly, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", recall.PathsOpts{Children: true, Limit: 1})
 	ck.NoError(err)
 	ck.Empty(pathsOnly.Memories)
 
 	opts := recall.PathsOpts{Children: true, IncludeMemories: true, Limit: 1}
-	first, err := st.MemoryPathsPage(ctx, owner, "p", opts)
+	first, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
 	ck.NoError(err)
 	ck.Len(first.Paths, 1)
 	ck.Eq("p.a", first.Paths[0].Path)
@@ -73,7 +73,7 @@ func TestMemoryPathsPageChildrenAndLiveCursor(t *testing.T) {
 		{owner, "p", recall.PathsOpts{Children: true, Depth: 1}},
 		{owner, "p", recall.PathsOpts{IncludeMemories: true}},
 	} {
-		_, err := st.MemoryPathsPage(ctx, bad.owner, bad.prefix, bad.opts)
+		_, err := st.MemoryPathsPage(humanMemoryContext(ctx, bad.owner), bad.owner, bad.prefix, bad.opts)
 		ck.ErrorIs(err, recall.ErrTreePage)
 	}
 	// Remove both candidate cursor anchors, then reinsert a row in that group.
@@ -82,7 +82,7 @@ func TestMemoryPathsPageChildrenAndLiveCursor(t *testing.T) {
 	put(owner, "p.a.new", "behind cursor")
 	put(owner, "p.c.only", "after cursor")
 	opts.Limit = 3
-	second, err := st.MemoryPathsPage(ctx, owner, "p", opts)
+	second, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
 	ck.NoError(err)
 	ck.Len(second.Paths, 2)
 	ck.Eq("p.b", second.Paths[0].Path)
@@ -96,7 +96,7 @@ func TestMemoryPathsPageChildrenAndLiveCursor(t *testing.T) {
 	put(owner, "p", "first")
 	put(owner, "p", "second")
 	opts.PageToken = second.NextPageToken
-	last, err := st.MemoryPathsPage(ctx, owner, "p", opts)
+	last, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
 	ck.NoError(err)
 	ck.Empty(last.Paths)
 	ck.Len(last.Memories, 2)
@@ -116,14 +116,14 @@ func TestMemoryPathsPageCombinedCapAndMetadata(t *testing.T) {
 		FROM generate_series(1, 3) n`, owner, strings.Repeat("x", 8192))
 	ck.NoError(err)
 	opts := recall.PathsOpts{Children: true, IncludeMemories: true}
-	first, err := st.MemoryPathsPage(ctx, owner, "p", opts)
+	first, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
 	ck.NoError(err)
 	ck.Len(first.Paths, 199)
 	ck.Len(first.Memories, 1)
 	ck.True(first.Memories[0].Truncated)
 	ck.Empty(first.Memories[0].Meta)
 	opts.PageToken = first.NextPageToken
-	last, err := st.MemoryPathsPage(ctx, owner, "p", opts)
+	last, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
 	ck.NoError(err)
 	ck.Empty(last.Paths)
 	ck.Len(last.Memories, 2)
@@ -136,19 +136,19 @@ func TestMemoryPathsPageContinuationAtSectionBoundary(t *testing.T) {
 	ctx := t.Context()
 	writeTestMemory(t, st, owner, recall.Memory{Path: "p.child.deep", Name: "note"}, recall.PutOpts{})
 	opts := recall.PathsOpts{Children: true, IncludeMemories: true, Limit: 1}
-	full, err := st.MemoryPathsPage(ctx, owner, "p", opts)
+	full, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
 	ck.NoError(err)
 	ck.Len(full.Paths, 1)
 	ck.Empty(full.Memories)
 	ck.Eq("", full.NextPageToken, "a full page alone does not imply a next page")
 	writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "direct"}, recall.PutOpts{})
-	full, err = st.MemoryPathsPage(ctx, owner, "p", opts)
+	full, err = st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
 	ck.NoError(err)
 	ck.Len(full.Paths, 1)
 	ck.Empty(full.Memories)
 	ck.NotEq("", full.NextPageToken, "a direct row remains even though child paths ended")
 	opts.PageToken = full.NextPageToken
-	next, err := st.MemoryPathsPage(ctx, owner, "p", opts)
+	next, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
 	ck.NoError(err)
 	ck.Empty(next.Paths)
 	ck.Len(next.Memories, 1)
@@ -163,12 +163,12 @@ func TestMemoryPathsPageStoredPathsWithDepth(t *testing.T) {
 	for _, key := range []string{"p", "p.x", "p.x.one", "p.x-one", "p.x.one.deep"} {
 		writeTestMemory(t, st, owner, recall.Memory{Path: key, Name: "note"}, recall.PutOpts{})
 	}
-	legacy, err := st.MemoryPaths(ctx, owner, "p", 2)
+	legacy, err := st.MemoryPaths(humanMemoryContext(ctx, owner), owner, "p", 2)
 	ck.NoError(err)
 	var all []recall.PathCount
 	opts := recall.PathsOpts{Depth: 2, Limit: 1}
 	for range legacy {
-		page, err := st.MemoryPathsPage(ctx, owner, "p", opts)
+		page, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
 		ck.NoError(err)
 		ck.Len(page.Paths, 1)
 		all = append(all, page.Paths...)
@@ -195,23 +195,23 @@ func TestMemoryPathsPageByteBudget(t *testing.T) {
 	// PostgreSQL build's ltree index limits. Use the production paging path
 	// with a smaller byte budget so a few rows can hit its limits.
 	pathBytes := 128 + 6*len(a)
-	whole, err := st.MemoryPathsPage(ctx, owner, prefix, recall.PathsOpts{Children: true})
+	whole, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, prefix, recall.PathsOpts{Children: true})
 	ck.NoError(err)
 	ck.Len(whole.Paths, 2)
 	opts := recall.PathsOpts{Children: true, Limit: 10}
-	first, err := st.memoryPathsPage(ctx, owner, prefix, opts, pathBytes)
+	first, err := st.memoryPathsPage(humanMemoryContext(ctx, owner), owner, prefix, opts, pathBytes)
 	ck.NoError(err)
 	ck.Len(first.Paths, 1)
 	ck.Eq(a, first.Paths[0].Path)
 	ck.NotEq("", first.NextPageToken)
 	opts.PageToken = first.NextPageToken
-	end, err := st.memoryPathsPage(ctx, owner, prefix, opts, pathBytes)
+	end, err := st.memoryPathsPage(humanMemoryContext(ctx, owner), owner, prefix, opts, pathBytes)
 	ck.NoError(err)
 	ck.Len(end.Paths, 1)
 	ck.Eq(b, end.Paths[0].Path)
 	ck.Eq("", end.NextPageToken)
 	opts.PageToken = ""
-	refused, err := st.memoryPathsPage(ctx, owner, prefix, opts, pathBytes-1)
+	refused, err := st.memoryPathsPage(humanMemoryContext(ctx, owner), owner, prefix, opts, pathBytes-1)
 	ck.ErrorIs(err, recall.ErrTreePage)
 	ck.StrContains(err.Error(), "path row exceeds the page byte budget")
 	ck.EqDeep(recall.PathsPage{}, refused)
@@ -221,18 +221,18 @@ func TestMemoryPathsPageByteBudget(t *testing.T) {
 	opts.IncludeMemories = true
 	previewBytes := 512 + 6*(len(a)+len("first")+len("preview")+len("{}"))
 	childBytes := 128 + 6*len(a+".deep")
-	first, err = st.memoryPathsPage(ctx, owner, a, opts, childBytes)
+	first, err = st.memoryPathsPage(humanMemoryContext(ctx, owner), owner, a, opts, childBytes)
 	ck.NoError(err)
 	ck.Len(first.Paths, 1)
 	ck.Eq(a+".deep", first.Paths[0].Path)
 	ck.Empty(first.Memories)
 	ck.NotEq("", first.NextPageToken)
 	opts.PageToken = first.NextPageToken
-	refused, err = st.memoryPathsPage(ctx, owner, a, opts, previewBytes-1)
+	refused, err = st.memoryPathsPage(humanMemoryContext(ctx, owner), owner, a, opts, previewBytes-1)
 	ck.ErrorIs(err, recall.ErrTreePage)
 	ck.StrContains(err.Error(), "memory preview exceeds the page byte budget")
 	ck.EqDeep(recall.PathsPage{}, refused)
-	mid, err := st.memoryPathsPage(ctx, owner, a, opts, previewBytes)
+	mid, err := st.memoryPathsPage(humanMemoryContext(ctx, owner), owner, a, opts, previewBytes)
 	ck.NoError(err)
 	ck.Empty(mid.Paths)
 	ck.Len(mid.Memories, 1)
@@ -241,7 +241,7 @@ func TestMemoryPathsPageByteBudget(t *testing.T) {
 	ck.NotEq("", mid.NextPageToken)
 	ck.NotEq(first.NextPageToken, mid.NextPageToken)
 	opts.PageToken = mid.NextPageToken
-	end, err = st.memoryPathsPage(ctx, owner, a, opts, previewBytes)
+	end, err = st.memoryPathsPage(humanMemoryContext(ctx, owner), owner, a, opts, previewBytes)
 	ck.NoError(err)
 	ck.Empty(end.Paths)
 	ck.Len(end.Memories, 1)
@@ -289,7 +289,7 @@ func TestMemoryPathsPageBoundsPoolWait(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	start := time.Now()
-	_, err = New(pool).MemoryPathsPage(ctx, owner, "", recall.PathsOpts{Children: true})
+	_, err = New(pool).MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "", recall.PathsOpts{Children: true})
 	elapsed := time.Since(start)
 	ck.ErrorIs(err, recall.ErrPathsPageTimeout)
 	ck.NoError(ctx.Err(), "the page must time out before its caller")

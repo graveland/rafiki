@@ -75,7 +75,7 @@ func UserBlockLowerBound(user []InstructionEntry) int {
 	// the shorter version of the directions always survive intact. Replace
 	// <slug> with a one-byte slug for the smallest possible length.
 	base := len("# Memory\nProject: x.\n\n") + len(memoryDirections) - len("<slug>") + 1
-	base += min(0, len(indexBackgroundDirection)-len(backgroundDirection))
+	base += min(0, len(nonAutoloadBackgroundDirection)-len(backgroundDirection))
 	const maxHeader = len(instructionHeaderPrefix+", projects..auto-load)") + maxLabelBytes
 	remaining := instructionPayloadLimit - maxHeader
 	for _, row := range sortedInstructions(user) {
