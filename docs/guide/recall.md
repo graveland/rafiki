@@ -157,6 +157,16 @@ simulate an explicit allowlist, repeat `--preview-tool TOOL`; use
 hypothetical approval preview and lists the proposals it found. It is for
 review only and never writes; use `memory pending` to get exact review proofs.
 
+Pending preview, explicit simulation, and rendering with a known executor
+machine name require an advanced daemon. The CLI first checks the same
+endpoint with a read-only `auto-load` render that sends no pending flag,
+profile, or project facts. This adds one round trip within the existing render
+timeout. The probe does not authorize the real request. If support cannot be
+verified the CLI does not print preview text or stats; hook mode instead adds
+nothing to the prompt and reports the failure on stderr. Plain rendering with
+no known executor still works against older renderers. Use a stable endpoint;
+these checks do not support a mixed-version backend or replace the writer fence.
+
 For a standalone Claude Code session, add this SessionStart hook to
 `~/.claude/settings.json`:
 

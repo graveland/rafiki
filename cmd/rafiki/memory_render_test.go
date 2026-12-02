@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -16,7 +17,10 @@ import (
 
 func TestMemoryRenderCLIPreviewProfiles(t *testing.T) {
 	c := assert.NewAborting(t)
-	stub, dir := memoryRenderPromptFixtureWithReply(t, 5, func(*pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error) {
+	stub, dir := memoryRenderPromptFixtureWithReply(t, 10, func(req *pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error) {
+		if req.GetFacts() == nil {
+			return connect.NewResponse(&pb.RenderMemoryResponse{Text: "never print probe text", Stats: &pb.MemoryRenderStats{AutoLoadBudgetBytes: 32768}}), nil
+		}
 		return connect.NewResponse(&pb.RenderMemoryResponse{
 			Text: " byte-exact\n", Stats: &pb.MemoryRenderStats{AutoLoadBudgetBytes: 32768, OmittedCount: 5},
 			Candidates: []*pb.MemoryProjectCandidate{{Slug: "project", Rule: "mapping", Detail: "fixture"}},
@@ -42,12 +46,8 @@ func TestMemoryRenderCLIPreviewProfiles(t *testing.T) {
 		out, stderr, err := execMemoryCLI(append([]string{"render", "--cwd", dir}, tc.flags...)...)
 		c.NoError(err)
 		c.Eq("", stderr)
-		var req *pb.RenderMemoryRequest
-		select {
-		case req = <-stub.requests:
-		default:
-			t.Fatal("missing render request")
-		}
+		expectRenderProbe(t, stub.requests)
+		req := nextRenderRequest(t, stub.requests)
 		c.Eq(tc.section, req.GetSection())
 		c.Eq(tc.pending, req.GetIncludePending())
 		c.Eq(dir, req.GetFacts().GetCwd())
@@ -72,13 +72,110 @@ func TestMemoryRenderCLIPreviewProfiles(t *testing.T) {
 	c.Len(stub.requests, 0)
 }
 
-func TestMemoryRenderCLIAdvancedPreviewRefusesLegacyReceipt(t *testing.T) {
-	c := assert.NewAborting(t)
-	stub, dir := memoryRenderPromptFixture(t, 2)
-	for _, flag := range []string{"--include-pending", "--preview-child"} {
-		out, _, err := execMemoryCLI("render", "--cwd", dir, flag)
-		c.ErrorContains(err, "did not acknowledge")
-		c.Eq("", out)
+func nextRenderRequest(t *testing.T, requests <-chan *pb.RenderMemoryRequest) *pb.RenderMemoryRequest {
+	t.Helper()
+	select {
+	case req := <-requests:
+		return req
+	default:
+		t.Fatal("missing render request")
+		return nil
 	}
-	c.Len(stub.requests, 2)
+}
+
+func expectRenderProbe(t *testing.T, requests <-chan *pb.RenderMemoryRequest) {
+	t.Helper()
+	if got := nextRenderRequest(t, requests); !proto.Equal(got, &pb.RenderMemoryRequest{Section: "auto-load"}) {
+		t.Fatalf("preview probe carries more than its selector: %v", got)
+	}
+}
+
+func TestMemoryRenderCLIAdvancedPreviewRefusesLegacyReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		budget int64
+		code   connect.Code
+	}{
+		{"Phase1a", 0, connect.CodeInvalidArgument},
+		{"Wave0", 32768, connect.CodeUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			stub, dir := memoryRenderPromptFixtureWithReply(t, 7, func(req *pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error) {
+				// The existing route can return success even when it ignores
+				// additive options. Wave 0 even reports the auto-load budget.
+				if req.GetSection() == "auto-load" {
+					return nil, connect.NewError(tc.code, errors.New("selector unavailable"))
+				}
+				return connect.NewResponse(&pb.RenderMemoryResponse{
+					Text: "legacy interactive text", Project: "legacy project",
+					Problems: []string{"legacy diagnostic"}, Stats: &pb.MemoryRenderStats{BudgetBytes: 49152, AutoLoadBudgetBytes: tc.budget},
+				}), nil
+			})
+			for _, flag := range []string{"--include-pending", "--preview-child", "--preview-tool=", "--preview-tool=memory_get"} {
+				out, stderr, err := execMemoryCLI("render", "--cwd", dir, "--stats", flag)
+				c.ErrorContains(err, "could not verify advanced memory preview support")
+				c.Eq("", out, "must not print legacy text or diagnostic metadata")
+				c.Eq("", stderr)
+				expectRenderProbe(t, stub.requests)
+			}
+			out, stderr, err := execMemoryCLI("render", "--cwd", dir)
+			c.NoError(err)
+			c.Eq("legacy interactive text", out)
+			c.Eq("", stderr)
+			c.Eq("all", nextRenderRequest(t, stub.requests).GetSection())
+
+			// An otherwise-default render is no longer legacy-safe once the local
+			// executor is known, including when called as a prompt hook.
+			t.Setenv(paths.ExecutorName, "known-executor")
+			out, stderr, err = execMemoryCLI("render", "--cwd", dir)
+			c.ErrorContains(err, "could not verify advanced memory preview support")
+			c.Eq("", out)
+			c.Eq("", stderr)
+			expectRenderProbe(t, stub.requests)
+			out, stderr, err = execMemoryCLI("render", "--cwd", dir, "--format", "prompt")
+			c.NoError(err)
+			c.Eq("", out)
+			c.StrContains(stderr, "could not verify advanced memory preview support")
+			expectRenderProbe(t, stub.requests)
+			c.Len(stub.requests, 0)
+		})
+	}
+}
+
+func TestMemoryRenderCLIPreviewProofAndAuthority(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		probeStats, renderStats *pb.MemoryRenderStats
+		renderCode              connect.Code
+		wantError               string
+	}{
+		{name: "missing probe marker", wantError: "did not acknowledge"},
+		{name: "zero probe marker", probeStats: &pb.MemoryRenderStats{}, wantError: "did not acknowledge"},
+		{name: "missing render marker", probeStats: &pb.MemoryRenderStats{AutoLoadBudgetBytes: 32768}, wantError: "did not acknowledge"},
+		{name: "pending authority denied", probeStats: &pb.MemoryRenderStats{AutoLoadBudgetBytes: 32768}, renderCode: connect.CodePermissionDenied, wantError: "named user required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			stub, dir := memoryRenderPromptFixtureWithReply(t, 2, func(req *pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error) {
+				stats := tc.probeStats
+				if req.GetIncludePending() {
+					if tc.renderCode != 0 {
+						return nil, connect.NewError(tc.renderCode, errors.New("named user required"))
+					}
+					stats = tc.renderStats
+				}
+				return connect.NewResponse(&pb.RenderMemoryResponse{Text: "never print", Stats: stats, Problems: []string{"never print problems"}, Pending: []*pb.PendingMemory{{Id: "never show"}}}), nil
+			})
+			out, stderr, err := execMemoryCLI("render", "--cwd", dir, "--include-pending", "--stats")
+			c.ErrorContains(err, tc.wantError)
+			c.Eq("", out)
+			c.Eq("", stderr)
+			expectRenderProbe(t, stub.requests)
+			if tc.probeStats.GetAutoLoadBudgetBytes() != 0 {
+				c.True(nextRenderRequest(t, stub.requests).GetIncludePending())
+			}
+			c.Len(stub.requests, 0)
+		})
+	}
 }

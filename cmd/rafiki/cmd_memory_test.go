@@ -23,6 +23,7 @@ import (
 
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/recall"
 )
@@ -595,6 +596,7 @@ func memoryRenderPromptFixtureWithReply(t *testing.T, requestCount int, reply fu
 	ck := assert.NewAborting(t)
 	isolateProfiles(t)
 	resetProfileCache()
+	t.Setenv(paths.ExecutorName, "")
 	t.Setenv("RAFIKI_CHILD_ID", "")
 	ck.NoError(os.Unsetenv("RAFIKI_CHILD_ID"))
 	dir, err := os.MkdirTemp("", "rafiki-render")

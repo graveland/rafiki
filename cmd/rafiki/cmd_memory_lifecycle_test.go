@@ -67,6 +67,12 @@ func (s *memoryLifecycleCLIStub) MoveMemoryTree(_ context.Context, r *connect.Re
 	return connect.NewResponse(&pb.MoveMemoryTreeResponse{MovedMemories: 1, MovedTasks: 2, BatchId: "rename", Warnings: []string{"old slug still in use"}}), nil
 }
 func (s *memoryLifecycleCLIStub) DeleteMemoryTree(_ context.Context, r *connect.Request[pb.DeleteMemoryTreeRequest]) (*connect.Response[pb.DeleteMemoryTreeResponse], error) {
+	if s.legacy {
+		// Model the old decoder: it sees path/count and would perform a
+		// successful write even if a new caller also supplied lift_caps.
+		s.requests <- &pb.DeleteMemoryTreeRequest{Path: r.Msg.GetPath(), ExpectCount: r.Msg.ExpectCount}
+		return connect.NewResponse(&pb.DeleteMemoryTreeResponse{Deleted: 1}), nil
+	}
 	s.requests <- r.Msg
 	return connect.NewResponse(&pb.DeleteMemoryTreeResponse{Deleted: 1, BatchId: "deleted"}), nil
 }
@@ -200,4 +206,12 @@ func TestMemoryLifecycleCLIOldDaemonDoesNotWrite(t *testing.T) {
 	c.Eq("", out)
 	expectMemoryCLIRequest(t, stub.requests, &pb.ListMemoryTrashRequest{Limit: 1})
 	c.Len(stub.requests, 0, "must not call legacy delete")
+
+	// Positive control: the same endpoint does accept the legacy delete RPC.
+	one := int32(1)
+	out, _, err = execMemoryCLI("rm", "-r", "user", "--expect-count", "1")
+	c.NoError(err)
+	c.Eq("deleted 1 memories\n", out)
+	expectMemoryCLIRequest(t, stub.requests, &pb.DeleteMemoryTreeRequest{Path: "user", ExpectCount: &one})
+	c.Len(stub.requests, 0, "normal legacy delete needs no probe")
 }

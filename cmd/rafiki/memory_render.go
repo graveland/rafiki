@@ -21,7 +21,10 @@ import (
 
 type memoryProjectLookup func(context.Context, string) (*rafikiv1.MemoryProjectFacts, error)
 
-var errMemoryProjectFactsLimit = errors.New("workspace project facts exceed render limits")
+var (
+	errMemoryProjectFactsLimit     = errors.New("workspace project facts exceed render limits")
+	errMemoryPreviewUnacknowledged = errors.New("upgrade the daemon for advanced memory preview; it did not acknowledge advanced rendering")
+)
 
 func newMemoryRenderCmd() *cobra.Command {
 	return newMemoryRenderCmdWithLookup(gatherMemoryProjectFacts)
@@ -133,14 +136,27 @@ func runMemoryRender(cmd *cobra.Command, cwd string, req *rafikiv1.RenderMemoryR
 	// on a daemon that accepts the connection but never answers.
 	rpcCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	resp, err := ep.control().RenderMemory(rpcCtx, connect.NewRequest(req))
+	client := ep.control()
+	needsProbe := req.GetIncludePending() || req.GetPreviewProfile() != nil || req.GetFacts().GetMachineName() != ""
+	if needsProbe {
+		// A Wave 0 daemon can return the budget even though it lacks the
+		// advanced renderer, and older daemons ignore additive request fields.
+		// They refuse this selector. Probe the same endpoint without pending,
+		// profiles or facts; actual rendering still checks the caller's authority.
+		probe, err := client.RenderMemory(rpcCtx, connect.NewRequest(&rafikiv1.RenderMemoryRequest{Section: "auto-load"}))
+		if err != nil {
+			return nil, fmt.Errorf("could not verify advanced memory preview support: %w", diagnoseConnectError(err, ep.describe))
+		}
+		if probe.Msg.GetStats().GetAutoLoadBudgetBytes() <= 0 {
+			return nil, errMemoryPreviewUnacknowledged
+		}
+	}
+	resp, err := client.RenderMemory(rpcCtx, connect.NewRequest(req))
 	if err != nil {
 		return nil, diagnoseConnectError(err, ep.describe)
 	}
-	// Pre-guard deployments can understand the old route but ignore the
-	// additive preview fields. They never return the auto-load budget.
-	if (req.GetIncludePending() || req.GetPreviewProfile() != nil || req.GetSection() == "auto-load") && resp.Msg.GetStats().GetAutoLoadBudgetBytes() <= 0 {
-		return nil, fmt.Errorf("upgrade the daemon for advanced memory preview; it did not acknowledge the preview options")
+	if (needsProbe || req.GetSection() == "auto-load") && resp.Msg.GetStats().GetAutoLoadBudgetBytes() <= 0 {
+		return nil, errMemoryPreviewUnacknowledged
 	}
 	return resp.Msg, nil
 }
