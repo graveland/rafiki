@@ -827,12 +827,28 @@ api_key_env = "ANTHROPIC_API_KEY"
 base_url = "http://127.0.0.1:<recorder-port>"
 ```
 
-Use the recorder's announced port as `base_url` and start the scratch daemon
-with that file. Confirm the startup log says `provider registry loaded` and
-includes `anthropic`; stop on a registry load error, because the daemon falls
-back to its public defaults. Restrict scratch daemon egress to loopback so
-only the recorder can reach the approved upstream. Use an Anthropic model so
-its Messages proxy takes this route.
+Use the recorder's announced port as `base_url` and explicitly set
+`RAFIKI_PROVIDERS` to that file. Confirm the startup log says
+`msg="provider registry loaded" providers=[anthropic]`: the set must be
+**exactly** `[anthropic]`, not merely include it (the public defaults also
+include `openrouter`). Stop if this check fails. Use an Anthropic model so its
+Messages proxy takes the recorder route.
+
+Run automated synthetic acceptance in an OS-isolated network namespace (for
+example Docker `--network none`), with the daemon, recorder, fake upstream and
+scratch database sharing only loopback. Verify that loopback is the only
+interface and there are no usable IPv4 or IPv6 default routes before starting
+any fixtures. Point `RAFIKI_TEST_DSN` at disposable loopback PostgreSQL and
+put `rg` (ripgrep) on the isolated runner's PATH. When the DSN is present, the
+suite fails outside the isolated namespace; no opt-in is needed. For final
+acceptance, set `RAFIKI_REQUIRE_PROTECTED_MEMORY=1` so that missing the DSN
+also fails instead of skipping. A deny HTTP(S) proxy can witness and reject
+attempted CONNECTs, but DNS, proxy-bypassing transports and subprocesses can
+ignore proxy environment variables. For the separately authorised manual
+matrix, enforce the scratch network boundary at the OS level: allow only the
+required local services and the recorder's approved upstream, not arbitrary
+daemon or client egress.
+
 Set the scratch Rafiki profile's `proxy` to the **daemon's** loopback proxy URL
 and its Control endpoint to the scratch daemon. Run plain interactive
 `rafiki claude` with that active profile. Non-scripted `rafiki claude` doesn't

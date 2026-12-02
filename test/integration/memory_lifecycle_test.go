@@ -43,16 +43,15 @@ type lifecycleHarness struct {
 	d                          *daemon
 	daemonID                   string
 	env                        []string
+	witness                    *lifecycleEgressWitness
 	c                          rafikiv1connect.ControlClient
 	pool                       *pgxpool.Pool
 	ctx                        context.Context
 	owner, token, other, dumps string
 }
 
-// Serial: bootDaemonDB reads the test DSN from the environment. A fresh DB,
-// rather than merely a fresh owner, also prevents a prior 0084 from masking
-// amendments to that migration. No daemon touches the seed database.
-func lifecycleScratch(t *testing.T) *pgxpool.Pool {
+// Check before creating any listener, daemon, or scratch database.
+func requireLifecycleScratch(t *testing.T) string {
 	t.Helper()
 	seed := os.Getenv("RAFIKI_TEST_DSN")
 	if seed == "" {
@@ -61,6 +60,16 @@ func lifecycleScratch(t *testing.T) *pgxpool.Pool {
 		}
 		t.Skip("RAFIKI_TEST_DSN not set")
 	}
+	requireLifecycleLoopback(t)
+	return seed
+}
+
+// Serial: bootDaemonDB reads the test DSN from the environment. A fresh DB,
+// rather than merely a fresh owner, also prevents a prior 0084 from masking
+// amendments to that migration. No daemon touches the seed database.
+func lifecycleScratch(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	seed := requireLifecycleScratch(t)
 	admin := openPool(t, seed)
 	t.Cleanup(admin.Close)
 	_, dsn := scratchDatabase(t, admin, seed, "memory_lifecycle", "")
@@ -72,26 +81,40 @@ func lifecycleScratch(t *testing.T) *pgxpool.Pool {
 
 func newLifecycleHarness(t *testing.T, extra ...string) lifecycleHarness {
 	t.Helper()
+	return bootLifecycleHarness(t, false, extra...)
+}
+
+func bootLifecycleHarness(t *testing.T, expectFallback bool, extra ...string) lifecycleHarness {
+	t.Helper()
 	pool := lifecycleScratch(t)
+	witness := newLifecycleEgressWitness(t, expectFallback)
+	// A local sink rejects provider requests even when the test does not expect
+	// inference. Model discovery may also query this endpoint.
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(local.Close)
 	dumps := t.TempDir()
-	env := append(telemetryConfigEnv(t), "XDG_CACHE_HOME="+t.TempDir(), "CLAUDE_BINARY="+fakeClaudeBin(t), "FAKE_CLAUDE_DIR="+dumps, "RAFIKI_PROXY_KINDS=claude", "RAFIKI_DISABLE_MEMORY_AUTOLOAD=0", "ANTHROPIC_AUTH_TOKEN=", "OPENAI_API_KEY=", "GEMINI_API_KEY=", "RAFIKI_SECRETS_KEY=", "OTEL_SDK_DISABLED=true", "RAFIKI_CONTROL_LISTEN=", "RAFIKI_PROVIDERS=")
+	env := append(telemetryConfigEnv(t), "XDG_CACHE_HOME="+t.TempDir(), "CLAUDE_BINARY="+fakeClaudeBin(t), "FAKE_CLAUDE_DIR="+dumps, "RAFIKI_PROXY_KINDS=claude", "RAFIKI_DISABLE_MEMORY_AUTOLOAD=0", "ANTHROPIC_AUTH_TOKEN=", "OPENAI_API_KEY=", "GEMINI_API_KEY=", "RAFIKI_SECRETS_KEY=", "OTEL_SDK_DISABLED=true", "RAFIKI_CONTROL_LISTEN=", "RAFIKI_PROVIDERS="+lifecycleRegistry(t, local.URL))
 	env = append(append(noRealProviderEnv(), env...), "RAFIKI_EXECUTORS_ENABLED=0")
-	env = append(env, extra...)
+	env = append(append(env, extra...), witness.env()...)
 	daemonID := nextDaemonID()
 	d := bootDaemonDB(t, daemonID, env...)
 	t.Cleanup(func() { d.stopDaemonNoRemove(); _ = os.RemoveAll(d.homeDir) })
+	requireLifecycleRegistry(t, d)
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	t.Cleanup(cancel)
 	owner, token := createRecallUser(t, pool, "review-owner", false)
 	_, other := createRecallUser(t, pool, "review-other", true)
-	return lifecycleHarness{d: d, daemonID: daemonID, env: env, c: d.connectClient(), pool: pool, ctx: ctx, owner: owner, token: token, other: other, dumps: dumps}
+	return lifecycleHarness{d: d, daemonID: daemonID, env: env, witness: witness, c: d.connectClient(), pool: pool, ctx: ctx, owner: owner, token: token, other: other, dumps: dumps}
 }
 
 func (h *lifecycleHarness) restart(t *testing.T, extra ...string) {
 	t.Helper()
 	h.d.stopDaemonNoRemove()
-	h.d = restartDaemon(t, h.d, h.daemonID, append(slices.Clone(h.env), extra...)...)
+	h.d = restartDaemon(t, h.d, h.daemonID, append(append(slices.Clone(h.env), extra...), h.witness.env()...)...)
 	t.Cleanup(h.d.stopDaemonNoRemove)
+	requireLifecycleRegistry(t, h.d)
 	h.c = h.d.connectClient()
 }
 
@@ -106,6 +129,11 @@ func (h lifecycleHarness) spawn(t *testing.T, token, kind string, configure ...f
 	t.Helper()
 	req := &pb.SpawnRequest{Kind: kind, Cwd: t.TempDir(), Model: "anthropic/sonnet-latest", NoSession: true}
 	if kind == "fundi" {
+		// BuildRuntime requires rg even for scripted turns. Spawn can return an
+		// ID before initialization fails, masking this as "child has exited".
+		if _, err := exec.LookPath("rg"); err != nil {
+			t.Fatal("lifecycle fundi fixtures require ripgrep (rg) on the isolated runner's PATH")
+		}
 		req.Model = "anthropic/claude-sonnet-4-5"
 		req.ExtraArgs = []string{"--fake-turns", telemetryFakeTurns(t)}
 	}
@@ -290,18 +318,21 @@ func TestMemoryLifecycleAdmission(t *testing.T) {
 // validator, using only synthetic bytes and loopback endpoints. The stand-in
 // does not run native Claude hooks or generate a native Claude system prompt.
 func TestMemoryLifecycleAdmissionRecorderRouting(t *testing.T) {
+	lifecycleRecorderRouting(t, false)
+}
+
+func TestMemoryLifecycleAdmissionSenderFallbackDenied(t *testing.T) {
+	lifecycleRecorderRouting(t, true)
+}
+
+func lifecycleRecorderRouting(t *testing.T, fallback bool) {
 	t.Helper()
+	requireLifecycleScratch(t)
 	ck := assert.NewAborting(t)
 	upstream := newProxyRecordUpstream(t)
 	records := filepath.Join(t.TempDir(), "records")
 	rec := startProxyRecordProcess(t, daemonBinary(), newRecorderEnv(t), records, upstream.URL)
 	recorderURL := "http://" + rec.host
-	// Prevent even a registry-load regression from dialing public endpoints:
-	// the Messages transport uses ProxyFromEnvironment and bypasses loopback.
-	deny := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "fixture denies non-loopback egress", http.StatusForbidden)
-	}))
-	t.Cleanup(deny.Close)
 	doc, err := os.ReadFile(filepath.Join(repoRoot, "docs/guide/deployment.md"))
 	ck.NoError(err)
 	_, recipe, found := strings.Cut(string(doc), "### Claude request capture release gate")
@@ -311,11 +342,15 @@ func TestMemoryLifecycleAdmissionRecorderRouting(t *testing.T) {
 	config, _, found = strings.Cut(config, "\n```")
 	ck.True(found)
 	ck.True(strings.Contains(config, "http://127.0.0.1:<recorder-port>"))
-	config = strings.ReplaceAll(config, "http://127.0.0.1:<recorder-port>", recorderURL)
+	if fallback {
+		// Still valid after an explicit broken registry becomes a startup error.
+		config = strings.Replace(config, `base_url = "http://127.0.0.1:<recorder-port>"`, "", 1)
+	} else {
+		config = strings.ReplaceAll(config, "http://127.0.0.1:<recorder-port>", recorderURL)
+	}
 	providers := filepath.Join(t.TempDir(), "providers.toml")
 	ck.NoError(os.WriteFile(providers, []byte(config), 0600))
-	h := newLifecycleHarness(t, "RAFIKI_PROVIDERS="+providers, "ANTHROPIC_API_KEY=synthetic-recorder-key", "HTTP_PROXY="+deny.URL, "HTTPS_PROXY="+deny.URL, "NO_PROXY=", "http_proxy=", "https_proxy=", "no_proxy=")
-	ck.NotStrContains(h.d.stderr.String(), "could not load provider registry")
+	h := bootLifecycleHarness(t, fallback, "RAFIKI_PROVIDERS="+providers, "ANTHROPIC_API_KEY=synthetic-recorder-key")
 	_, validator, found := strings.Cut(recipe, "\n```sh\ncheck_memory_capture()")
 	ck.True(found, "documented capture check must be executable")
 	validator, _, found = strings.Cut(validator, "\n```")
@@ -363,6 +398,31 @@ printf 'Authorization: Bearer %%s\n' "$ANTHROPIC_AUTH_TOKEN" | \
 	ck.Error(err)
 	ck.StrContains(string(output), "returned 404 Not Found from /healthz")
 	checkCapture(false)
+	if fallback {
+		ck.Eq(0, h.witness.count(anthropicConnect))
+		output, err = run()
+		ck.Error(err)
+		ck.StrContains(string(output), "returned error: 502")
+		ck.StrContains(string(output), "upstream request failed")
+		messagesDenials := h.witness.count(anthropicConnect)
+		ck.True(messagesDenials > 0, "Messages sender must hit the deny witness")
+
+		child := h.spawn(t, h.token, "fundi", func(r *pb.SpawnRequest) { r.ExtraArgs = nil })
+		stream := openCompactionStream(t, h.d, child)
+		_, err = h.c.Send(h.ctx, authorize(h.token, connect.NewRequest(&pb.SendRequest{
+			ChildId: child, Mode: pb.SendMode_SEND_MODE_PROMPT,
+			Blocks: []*pb.ContentBlock{{Block: &pb.ContentBlock_Text{Text: &pb.TextBlock{Text: "synthetic fundi fallback control"}}}},
+		})))
+		ck.NoError(err)
+		stream.es.waitEvent(t, func(ev *pb.Event) bool { return ev.GetError() != nil }, 15*time.Second)
+		ck.True(h.witness.count(anthropicConnect) > messagesDenials, "fundi sender must independently hit the deny witness")
+		ck.Eq(0, upstream.count())
+		requests, err := filepath.Glob(filepath.Join(records, "*-request.http"))
+		ck.NoError(err)
+		ck.Len(requests, 0)
+		checkCapture(false)
+		return
+	}
 	output, err = run() // profile daemon healthz, then daemon -> recorder -> fake upstream
 	ck.NoError(err, "%s", output)
 	ck.StrContains(string(output), proxyRecordJSONBody)
@@ -640,13 +700,7 @@ func lifecycleFundiProvider(t *testing.T) (string, <-chan lifecycleFundiRequest)
 		}
 	}))
 	t.Cleanup(server.Close)
-	path := filepath.Join(t.TempDir(), "providers.toml")
-	assert.NewAborting(t).NoError(os.WriteFile(path, fmt.Appendf(nil, `default_provider = "anthropic"
-[providers.anthropic]
-kind = "anthropic"
-base_url = %q
-`, server.URL), 0600))
-	return path, systems
+	return lifecycleRegistry(t, server.URL), systems
 }
 
 // Reconfigure the real daemon, not a frozen preset or an injected actor.
