@@ -39,10 +39,21 @@ func memoryMutationRPCError(err error, endpoint string) error {
 		// Connect maps the old mux's plain HTTP 404 to non-wire Unimplemented.
 		return diagnosed
 	}
-	if !connect.IsWireError(err) || code == connect.CodeCanceled || code == connect.CodeDeadlineExceeded {
-		return fmt.Errorf("memory mutation outcome is unknown; inspect current state with 'rafiki memory pending', 'rafiki memory trash', or 'rafiki memory tree' before retrying: %w", diagnosed)
+	wire := connect.IsWireError(err)
+	if wire && code == connect.CodeUnavailable {
+		// The generic connection diagnostic can discard the underlying Connect error.
+		// Keep the daemon's code and details alongside the mutation-specific advice.
+		diagnosed = err
 	}
-	return diagnosed
+	if wire {
+		switch code {
+		case connect.CodeCanceled, connect.CodeDeadlineExceeded, connect.CodeInternal, connect.CodeUnknown, connect.CodeUnavailable:
+			// The status alone does not establish that the write rolled back.
+		default:
+			return diagnosed
+		}
+	}
+	return fmt.Errorf("memory mutation outcome is unknown; inspect current state with 'rafiki memory pending', 'rafiki memory trash', or 'rafiki memory tree' before retrying: %w", diagnosed)
 }
 
 // All new verbs validate their arguments before resolving a profile or dialing.

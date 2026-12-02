@@ -41,8 +41,9 @@ with a user credential, not child credentials. Pass `source` and
 `destination` and, optionally, a nonnegative integer `expect_count` for the
 combined number of memories and tasks. Both prefixes must be ordinary paths
 at least three labels deep; the destination must be empty and disjoint from
-the source. The tool can move at most 25 memories and tasks combined, with
-no cap lift or inverse. The CLI also exposes conditional puts, path listings
+the source. The entire move is refused if any member is a protected memory
+or has a pending memory proposal. The tool can move at most 25 memories and
+tasks combined, with no cap lift or inverse. The CLI also exposes conditional puts, path listings
 and atomic memory mutations:
 
 ```bash
@@ -301,7 +302,9 @@ remotes or host-free canonical keys. Associations resolve projects for your
 own memories only.
 
 Restore in place uses the original key and retains the original ID, but
-clears the prior deletion stamp and records no separate durable restore
+clears the deletion timestamp, batch ID, deletion actor kind and user, any
+move-destination link, prior approval timestamp and approver, and the last
+writer's child and conversation IDs. It records no separate durable restore
 audit. `--as` to a different key creates a new live ID; look up that key to find
 it. The original tombstone remains as audit evidence, no longer appears in
 `memory trash` (even with `--batch`), and cannot be restored again, even if
@@ -321,8 +324,10 @@ batch ID and refuses a diverged tree; a trash batch and a rename batch are
 not interchangeable. A rename can warn about live agents still using the old
 slug. Resume can still use a saved prompt for that old slug. No new mutation
 is automatically retried when its outcome is ambiguous. If the connection
-fails or times out during a mutation, inspect current state with `memory
-pending`, `memory trash`, or `memory tree` before retrying.
+fails, the request is canceled or times out, or the daemon returns `Internal`,
+`Unknown`, or `Unavailable`, do not assume the mutation rolled back. Inspect
+current state with `memory pending`, `memory trash`, or `memory tree` before
+retrying.
 
 ## Protected-memory cutover and rollback
 

@@ -1386,7 +1386,9 @@ rafiki memory status
   tombstone; restoring in place keeps the ID. Count and conflict refusals
   exit nonzero, with diagnostics on
   stderr and the original protobuf JSON receipt on stdout in `-j`/`-J` modes.
-  For an ambiguous transport failure, inspect current state before retrying.
+  The CLI does not replay ambiguous mutations. After a connection failure,
+  cancellation, timeout, or an `Internal`, `Unknown`, or `Unavailable` response,
+  inspect current state before retrying.
   See the [recall guide](guide/recall.md#review-and-lifecycle) for the credential
   and lifecycle rules.
 - **`memory status`** reads the index: conversation/window/summary/memory

@@ -75,8 +75,15 @@ func (s *memoryLifecycleCLIStub) DeleteMemory(_ context.Context, r *connect.Requ
 
 func (s *memoryLifecycleCLIStub) RestoreMemory(_ context.Context, r *connect.Request[pb.RestoreMemoryRequest]) (*connect.Response[pb.RestoreMemoryResponse], error) {
 	s.requests <- r.Msg
-	if r.Msg.GetId() == "deadline" {
+	switch r.Msg.GetId() {
+	case "deadline":
 		return nil, connect.NewError(connect.CodeDeadlineExceeded, errors.New("fixture deadline"))
+	case "internal":
+		return nil, connect.NewError(connect.CodeInternal, errors.New("fixture internal"))
+	case "unknown":
+		return nil, connect.NewError(connect.CodeUnknown, errors.New("fixture unknown"))
+	case "unavailable":
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("fixture unavailable"))
 	}
 	if r.Msg.GetId() == "occupied" {
 		return connect.NewResponse(&pb.RestoreMemoryResponse{Conflicts: []*pb.MemoryConflict{{Kind: pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_OCCUPIED, Path: "user", Name: "existing"}}}), nil
@@ -371,12 +378,29 @@ func TestMemoryLifecycleCLIReviewEscapesAndStagedReceipts(t *testing.T) {
 func TestMemoryLifecycleCLIAmbiguousMutation(t *testing.T) {
 	c := assert.NewAborting(t)
 	stub := setupMemoryLifecycleCLI(t, false)
-	out, _, err := execMemoryCLI("restore", "deadline")
-	c.ErrorContains(err, "outcome is unknown")
-	c.ErrorContains(err, "before retrying")
-	c.Eq("", out)
-	expectMemoryCLIRequest(t, stub.requests, &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_Id{Id: "deadline"}})
-	c.Len(stub.requests, 0, "no automatic replay")
+	for _, tc := range []struct {
+		id   string
+		code connect.Code
+	}{
+		{"deadline", connect.CodeDeadlineExceeded},
+		{"internal", connect.CodeInternal},
+		{"unknown", connect.CodeUnknown},
+		{"unavailable", connect.CodeUnavailable},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			out, _, err := execMemoryCLI("-j", "restore", tc.id)
+			c.ErrorContains(err, "outcome is unknown")
+			c.ErrorContains(err, "inspect current state")
+			c.ErrorContains(err, "before retrying")
+			c.ErrorContains(err, "fixture "+tc.id)
+			c.Eq(tc.code, connect.CodeOf(err))
+			c.True(connect.IsWireError(err), "must exercise a server-sent Connect error")
+			c.Eq("", out, "RPC errors have no JSON receipt")
+			expectMemoryCLIRequest(t, stub.requests, &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_Id{Id: tc.id}})
+			c.Len(stub.requests, 0, "no automatic replay, refetch, or fallback")
+		})
+	}
 	c.ErrorContains(memoryMutationRPCError(connect.NewError(connect.CodeUnavailable, errors.New("connection reset")), "fixture"), "inspect current state")
 }
 
