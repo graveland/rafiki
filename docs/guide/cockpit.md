@@ -217,14 +217,16 @@ Proposals do not broadcast a tree event; press `r` to check for new changes
 (or open `P`). A `+` after the count means more pages: move down at the end to
 fetch one. Select a row and press Enter to read its live-versus-proposed diff.
 A proposed deletion strikes out the live text; identical bytes still need an
-explicit decision. Non-printing characters are counted and displayed as
-visible escapes, including line endings (`⟨CR⟩`, `⟨LF⟩`) and Unicode format
-characters. This is also how the render preview shows text. The cockpit
-checks both bodies against the listed SHA-256 digests before offering a
-decision. Press `a` to approve or `x` to reject, then `y` to confirm.
+explicit decision. The diff and render preview show visible escapes for
+non-printing characters, including Unicode format characters. Ordinary `⟨LF⟩`
+and `⟨TAB⟩` markers do not count toward the warning, but `⟨CR⟩` does. The
+cockpit checks both bodies against the listed SHA-256 digests before offering
+a decision. Press `a` to approve or `x` to reject, then `y` to confirm.
 A stale decision refreshes the list without retrying: reopen the diff before
-choosing again. A save blocked by an existing proposal keeps your draft; use
-`P` to resolve the proposal and `e` to reopen the draft.
+choosing again. If a response leaves the outcome unknown, the decision may
+have applied. Check the refreshed pending list before deciding again; the
+cockpit does not retry. A save blocked by an existing proposal keeps your
+draft; use `P` to resolve the proposal and `e` to reopen the draft.
 
 **Render preview.** `B` shows the daemon’s rendered text, byte budgets,
 matching evidence, omissions and entry sizes. `/` selects a local checkout,
@@ -257,12 +259,12 @@ tombstone is not an undo while its destination is live. Select a path and press 
 the partial, unverified client estimate: unloaded rows, including task-only
 ledgers, may be missing, and counts may be stale. It is not a daemon dry-run.
 Press `e` to explicitly use the estimate as the expected count, then `y` to
-confirm. The daemon checks the
-count and conflicts atomically; a mismatch changes nothing and is not
-retried. If the outcome is unknown, the cockpit refreshes the tree without
-retrying; check both paths before taking further action. No inverse receipt
-is available for an unconfirmed outcome. `U` previews a reverse move from a
-confirmed receipt in this cockpit session, not current counts. The reverse
+confirm. The daemon checks the count and conflicts atomically; a mismatch
+changes nothing and is not retried. If the outcome is unknown, the cockpit refreshes the tree without
+retrying; check both paths before taking further action. The cockpit clears
+any previous inverse receipt when the outcome is unknown. `U` previews a
+reverse move from a confirmed receipt in this cockpit session, not current
+counts. The reverse
 refuses diverged trees. Before confirmation the cockpit warns that agents
 using the old project slug can recreate it and split the ledgers; it cannot
 tell whether any actually do. Inspect the daemon’s advisory after commit.

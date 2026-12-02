@@ -329,8 +329,9 @@ func (c *Cockpit) askMemoryTreeMove(req *pb.MoveMemoryTreeRequest, from, to stri
 			return func() tea.Cmd {
 				switch {
 				case err != nil:
-					if memoryMoveOutcomeUnknown(err) {
-						p.status = fmt.Sprintf("Move outcome unknown (%s); it may have committed. Refreshing the tree. Check both paths before deciding what to do next; no retry or new inverse receipt.", connect.CodeOf(err))
+					if memoryWriteOutcomeUnknown(err) {
+						c.memoryMove = memoryTreeMoveReceipt{}
+						p.status = fmt.Sprintf("Move outcome unknown (%s); it may have committed. Refreshing the tree. Check both paths; any previous inverse receipt was cleared.", connect.CodeOf(err))
 						return c.treeReadCmd(c.tree.refresh())
 					}
 					p.status = memoryPanelError("Move tree", err)

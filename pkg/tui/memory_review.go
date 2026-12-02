@@ -78,7 +78,8 @@ func (c *Cockpit) applyMemoryPanel(m memoryPanelMsg) tea.Cmd {
 	return m.apply()
 }
 
-// The timeout reason is optional on the wire; never infer rollback from bare Unavailable.
+// Forward-compatible only: the current daemon does not emit this reason.
+// Never infer rollback from bare Unavailable.
 const memoryWriteTimeoutReason = "memory_write_timeout"
 
 func memoryPanelError(action string, err error) string {
@@ -109,7 +110,7 @@ func memoryPanelError(action string, err error) string {
 }
 
 // A refusal or confirmed rollback is different from losing a write receipt.
-func memoryMoveOutcomeUnknown(err error) bool {
+func memoryWriteOutcomeUnknown(err error) bool {
 	switch rpcreason.Reason(err) {
 	case protocol.ErrMemoryPendingLocked, protocol.ErrMemoryLifecycleConflict, memoryWriteTimeoutReason:
 		return false
@@ -215,6 +216,8 @@ func (c *Cockpit) decideMemory(pending *rafikiv1.PendingMemory, approve bool) te
 				return tea.Batch(c.refreshMemoryPending(false), c.treeReadCmd(c.tree.refresh()))
 			case rpcreason.Reason(err) == protocol.ErrMemoryStaleReview:
 				p.status = "Proposal changed; reopen the refreshed diff and decide again"
+			case memoryWriteOutcomeUnknown(err):
+				p.status = fmt.Sprintf("Review decision outcome unknown (%s); it may have applied. Check the refreshed pending list before deciding again.", connect.CodeOf(err))
 			default:
 				p.status = memoryPanelError("Review decision", err) + "; check the refreshed list before deciding again"
 			}
@@ -323,7 +326,8 @@ func memoryExactLines(text string) []string {
 
 // Unlike transcript sanitization, review must expose hidden bytes, not strip
 // or normalize them. Escape the opening delimiter too so stored printable
-// text cannot impersonate one of our escape markers. Only LF adds a row break.
+// text cannot impersonate one of our escape markers. LF and TAB are visible
+// layout markers but do not contribute to the non-printing warning count.
 func memoryVisibleText(text string) (string, int) {
 	var b strings.Builder
 	count := 0
@@ -338,10 +342,12 @@ func memoryVisibleText(text string) (string, int) {
 			b.WriteString("⟨CR⟩")
 		case r == '\n':
 			b.WriteString("⟨LF⟩\n")
+			continue
 		case r == '\x1b':
 			b.WriteString("⟨ESC⟩")
 		case r == '\t':
 			b.WriteString("⟨TAB⟩")
+			continue
 		case !unicode.IsPrint(r) || unicode.In(r, unicode.Cf, unicode.Mn, unicode.Me, unicode.Other_Default_Ignorable_Code_Point):
 			fmt.Fprintf(&b, "⟨U+%04X⟩", r)
 		case r == '⟨':
