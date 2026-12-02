@@ -310,7 +310,7 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 		}
 	}
 	checkEvent("before")
-	wrong := int64(0)
+	wrong := int64(99)
 	_, err = client.PutMemoryGuarded(ctx, memoryBearer(proxyChildToken, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "rule", Body: "stale", ExpectVersion: &wrong}))
 	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
 	proposed, err := put(proxyChildToken, "after")
