@@ -55,6 +55,7 @@ func TestEmptySelectorOnAPoolDaemonStillGetsABoundExecutor(t *testing.T) {
 	c.execStore = &fakeExecStore{execs: map[string]executors.Executor{}}
 	parentID := seedChild(t, c)
 	req := baseRequest()
+	req.Cwd = ""
 	req.ParentChildID = parentID // parented: tolerates the fake pool's failed provision
 	ro, err := c.spawnAgentRuntimeOptions(req, "c1", false, "brent", "")
 	ck.NoError(err, "an empty selector on a pool daemon must not mean no executor")
@@ -77,6 +78,7 @@ func TestTopLevelSpawnWithNoSelectorAndNoLiveExecutorStartsUnbound(t *testing.T)
 	c.execPool = &fakePool{}
 	c.execStore = &fakeExecStore{execs: map[string]executors.Executor{}}
 	req := baseRequest() // top-level, no selector
+	req.Cwd = ""
 	var warnings []string
 	ro, err := c.agentRuntimeOptionsFor(req, "c1", false, "brent", "", "", "", &warnings)
 	ck.NoError(err, "a top-level spawn with no executor available must start unbound, not be refused")

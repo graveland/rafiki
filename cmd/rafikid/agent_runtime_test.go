@@ -605,6 +605,7 @@ func TestAutoResumeWithNoLiveExecutorStartsUnbound(t *testing.T) {
 	c.execStore = &fakeExecStore{execs: map[string]executors.Executor{}}
 	req := baseRequest()
 	req.ExecutorSelector = "env=nowhere"
+	c.st.Insert(&childstore.Session{ChildID: "c1", Kind: req.Kind, Cwd: req.Cwd, Status: protocol.StatusExited})
 	ro, err := c.spawnAgentRuntimeOptions(req, "c1", true, "brent", "")
 	ck.NoError(err, "an auto-resumed spawn must be allowed to start unbound")
 	ck.NotNil(ro.Executor, "Executor must still be non-nil, or MaterializeAll drops the "+
@@ -620,6 +621,7 @@ func TestAnUnboundChildSaysSoInItsLabels(t *testing.T) {
 	c.execStore = &fakeExecStore{execs: map[string]executors.Executor{}}
 	seedChild(t, c)
 	req := baseRequest()
+	req.Cwd = ""
 	req.ParentChildID = "c_parent"
 	req.ExecutorSelector = "env=nowhere"
 	_, err := c.spawnAgentRuntimeOptions(req, "c1", false, "brent", "")
@@ -673,6 +675,7 @@ func TestUnboundChildWithNoCandidatesGetsNilWorkspace(t *testing.T) {
 	c.execStore = &fakeExecStore{execs: map[string]executors.Executor{}}
 	seedChild(t, c)
 	req := baseRequest()
+	req.Cwd = ""
 	req.ParentChildID = "c_parent"
 	req.ExecutorSelector = "env=nowhere"
 	ro, err := c.spawnAgentRuntimeOptions(req, "c1", false, "brent", "")

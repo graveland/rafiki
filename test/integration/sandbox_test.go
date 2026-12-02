@@ -171,14 +171,15 @@ func (h *sandboxHarness) waitLiveExecutors(t *testing.T, want int) {
 }
 
 type spawnOpts struct {
-	parent    string
-	selector  string
-	ref       string
-	sandbox   *rafikiv1.SandboxSpec
-	maxDepth  *int32
-	children  *int32
-	cwd       string
-	extraArgs []string
+	parent          string
+	selector        string
+	ref             string
+	sandbox         *rafikiv1.SandboxSpec
+	maxDepth        *int32
+	children        *int32
+	cwd             string
+	useExecutorRoot bool
+	extraArgs       []string
 }
 
 // spawn spawns a fundi child over Connect and returns its id plus the error.
@@ -198,7 +199,7 @@ func (h *sandboxHarness) spawn(t *testing.T, o spawnOpts) (string, error) {
 func (h *sandboxHarness) spawnResp(t *testing.T, o spawnOpts) (*rafikiv1.SpawnResponse, error) {
 	t.Helper()
 	cwd := o.cwd
-	if cwd == "" {
+	if cwd == "" && !o.useExecutorRoot {
 		cwd = t.TempDir()
 	}
 	req := &rafikiv1.SpawnRequest{
@@ -732,11 +733,11 @@ func TestSandboxSpawnBlockScopes(t *testing.T) {
 	c.NotEq(h.launcherID, bExec, "the descendant must not escape to the launcher")
 	h.cleanupChild(b)
 
-	// self: C owns a self block; D (C's child) must NOT share it. With no
-	// ordinary executor live, an empty-selector spawn for D is refused.
+	// D must not share C's self-scoped sandbox. With no explicit cwd,
+	// D can start unbound rather than using a sandbox it does not own.
 	cid, err := h.spawn(t, spawnOpts{sandbox: &rafikiv1.SandboxSpec{Scope: "self"}, maxDepth: &depth, children: &kids})
 	c.NoError(err, "spawn C with a self block")
-	d, err := h.spawn(t, spawnOpts{parent: cid})
+	d, err := h.spawn(t, spawnOpts{parent: cid, useExecutorRoot: true})
 	c.NoError(err, "a parented spawn with no matching executor starts unbound")
 	dLabels := h.labelsOf(t, d)
 	c.Eq("", dLabels["rafiki/executor"], "a self-scoped block does not cover the owner's own child")
