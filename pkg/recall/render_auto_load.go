@@ -44,10 +44,12 @@ func renderInstructions(match ProjectMatch, input []InstructionEntry, more int) 
 		}
 		b.WriteString("\n\n" + r.Body)
 	}
-	omitted += more
-	if omitted != 0 {
+	omitted += max(0, more)
+	if omitted != 0 || more != 0 {
 		b.WriteString("\n\nAuto-load truncated: " + strings.Join(keys, ", "))
-		if remaining := omitted - len(keys); remaining > 0 {
+		if more != 0 {
+			fmt.Fprintf(&b, " (scan limited; at least %d more omitted)", omitted-len(keys))
+		} else if remaining := omitted - len(keys); remaining > 0 {
 			fmt.Fprintf(&b, " (%d more omitted)", remaining)
 		}
 	}

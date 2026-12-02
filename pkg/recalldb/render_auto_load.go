@@ -31,8 +31,8 @@ func (r renderReader) allowPending(ctx context.Context) bool {
 }
 
 // Instructions keeps legacy oversize bodies out of the transfer but preserves
-// their sizes for the whole-entry truncation decision. COUNT supplies the exact
-// scan-cap remainder; the transaction statement deadline bounds its work.
+// their sizes for the whole-entry truncation decision. COUNT is over the
+// bounded sample only; the notice reports a lower bound.
 func (r renderReader) Instructions(ctx context.Context, project string, pending bool) ([]recall.InstructionEntry, int, error) {
 	if pending && !r.allowPending(ctx) {
 		return nil, 0, recall.ErrNoOwner
@@ -43,36 +43,58 @@ func (r renderReader) Instructions(ctx context.Context, project string, pending 
 	}
 	ctx, done := r.queryContext(ctx)
 	defer done()
-	body, visible := "body", "published"
+	body, visible, columns := "body", "published", "body"
 	if pending {
+		columns = "body,pending_body"
 		body = "coalesce(pending_body,body)"
 		visible = body + " <> ''"
 	}
-	rows, err := r.tx.Query(ctx, `WITH prefix AS (
- SELECT path::text AS p, name,id,octet_length(`+body+`) AS n,count(*) OVER() AS total,
- (path <@ 'user.auto-load') AS user_root
- FROM conversations.memory WHERE `+renderInstructionsScope+` AND `+visible+`
- ORDER BY user_root DESC,path::text COLLATE "C",name COLLATE "C",id LIMIT $3), totals AS (
- SELECT *,sum(n+2) OVER ord AS payload_bytes,row_number() OVER ord AS row_n
- FROM prefix WINDOW ord AS (ORDER BY user_root DESC,p COLLATE "C",name COLLATE "C",id))
- SELECT left(p,10240),left(t.name,10240),t.id::text,n,
- CASE WHEN row_n <= $5 AND payload_bytes <= $4 THEN `+body+` ELSE '' END,total
- FROM totals t JOIN conversations.memory m ON m.id=t.id
- ORDER BY row_n`, r.owner, root, recall.InstructionScanLimit+recall.InstructionNoticeKeys, recall.AutoLoadBudgetBytes, recall.InstructionScanLimit)
+	rows, err := r.tx.Query(ctx, renderInstructionsSQL(body, visible, columns), r.owner, root, recall.InstructionScanLimit+recall.InstructionNoticeKeys, recall.AutoLoadBudgetBytes, recall.InstructionScanLimit, renderSourceLimit+1)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	var out []recall.InstructionEntry
-	var total int
+	var total *int
+	var capped bool
 	for rows.Next() {
-		var e recall.InstructionEntry
-		if err := rows.Scan(&e.Path, &e.Name, &e.ID, &e.BodyBytes, &e.Body, &total); err != nil {
+		var path, name, id *string
+		var n *int
+		var body string
+		if err := rows.Scan(&path, &name, &id, &n, &body, &total, &capped); err != nil {
 			return nil, 0, err
 		}
-		out = append(out, e)
+		if id != nil {
+			out = append(out, recall.InstructionEntry{Path: *path, Name: *name, ID: *id, BodyBytes: *n, Body: body})
+		}
 	}
-	return out, total - len(out), rows.Err()
+	return out, renderSampleRemainder(total, len(out), capped), rows.Err()
+}
+
+// All fragments are internal constants chosen by the authorized preview branch.
+func renderInstructionsSQL(body, visible, columns string) string {
+	return `WITH sample AS MATERIALIZED (
+ (SELECT id,path,name,valid_until,published FROM conversations.memory WHERE owner_user_id=$1 AND deleted_at IS NULL
+ AND path >= 'user.auto-load'::ltree AND path < 'user.auto-load-'::ltree ORDER BY path,name LIMIT $6)
+ UNION ALL
+ (SELECT id,path,name,valid_until,published FROM conversations.memory WHERE owner_user_id=$1 AND deleted_at IS NULL
+ AND path >= $2::text::ltree AND path < ($2::text||'-')::ltree ORDER BY path,name LIMIT $6)
+), prefix AS MATERIALIZED (
+ SELECT s.path::text AS p,s.name,s.id,octet_length(` + body + `) AS n,count(*) OVER() AS total,
+ (s.path <@ 'user.auto-load') AS user_root
+ FROM sample s JOIN LATERAL (SELECT ` + columns + ` FROM conversations.memory WHERE id=s.id OFFSET 0) m ON true
+ WHERE (s.valid_until IS NULL OR s.valid_until>now()) AND ` + visible + `
+ ORDER BY user_root DESC,s.path::text COLLATE "C",s.name COLLATE "C",s.id LIMIT $3
+), totals AS (
+ SELECT *,sum(n+2) OVER ord AS payload_bytes,row_number() OVER ord AS row_n
+ FROM prefix WINDOW ord AS (ORDER BY user_root DESC,p COLLATE "C",name COLLATE "C",id)
+), sampled AS (
+ SELECT count(*) FILTER (WHERE path <@ 'user.auto-load') >= $6 OR count(*) FILTER (WHERE NOT path <@ 'user.auto-load') >= $6 AS capped FROM sample
+)
+ SELECT left(p,10240),left(t.name,10240),t.id::text,n,
+ CASE WHEN row_n <= $5 AND payload_bytes <= $4 THEN ` + body + ` ELSE '' END,total,s.capped
+ FROM sampled s LEFT JOIN totals t ON true LEFT JOIN LATERAL (SELECT ` + columns + ` FROM conversations.memory WHERE id=t.id OFFSET 0) m ON true
+ ORDER BY row_n`
 }
 
 func (r renderReader) RenderPending(ctx context.Context, project string) ([]recall.PendingMemory, error) {
@@ -123,7 +145,7 @@ func (r renderReader) Identities(ctx context.Context) ([]recall.ProjectIdentity,
 	const limit = 512
 	const bytesLimit = 8 << 20
 	rows, err := r.tx.Query(ctx, `SELECT subpath(path,1,1)::text AS slug,
- CASE WHEN pg_column_size(meta)<=$3 THEN jsonb_build_object('dirs',meta->'dirs','remotes',meta->'remotes') END
+ CASE WHEN jsonb_typeof(meta)='object' AND octet_length(meta::text)<=$3 THEN jsonb_build_object('dirs',meta->'dirs','remotes',meta->'remotes') END
  FROM conversations.memory WHERE owner_user_id=$1 AND deleted_at IS NULL
  AND (valid_until IS NULL OR valid_until > now()) AND path ~ 'projects.*{1}' AND name='identity'
  ORDER BY subpath(path,1,1)::text COLLATE "C",id LIMIT $2`, r.owner, limit+1, 1<<20)
@@ -140,12 +162,14 @@ func (r renderReader) Identities(ctx context.Context) ([]recall.ProjectIdentity,
 			return nil, err
 		}
 		used += len(data)
-		if len(out) == limit || len(data) == 0 || used > bytesLimit {
+		if len(out) == limit || used > bytesLimit {
 			return nil, errors.New("project identity snapshot exceeds render limits")
 		}
 		id := recall.ProjectIdentity{Slug: slug}
 		if err := json.Unmarshal(data, &id); err != nil {
-			return nil, errors.New("invalid project identity snapshot metadata")
+			// A deliberately invalid mapping shape reaches the resolver's
+			// existing sanitized per-anchor diagnostic, never raw metadata.
+			id = recall.ProjectIdentity{Dirs: []string{""}}
 		}
 		id.Slug = slug
 		out = append(out, id)

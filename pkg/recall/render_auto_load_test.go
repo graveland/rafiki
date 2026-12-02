@@ -27,7 +27,7 @@ func TestAutoLoadBudgetAndDeterministicWholeSuffix(t *testing.T) {
 	in.Index = []IndexEntry{{Path: "user", Name: "facts", Hook: "ordinary"}}
 	got := Render(in)
 	ck.StrContains(got.AutoLoadText, "(user.auto-load, projects.demo.auto-load)\n\n"+first+"\n\n"+second)
-	ck.StrContains(got.AutoLoadText, "projects.demo.auto-load/z3 (5 more omitted)")
+	ck.StrContains(got.AutoLoadText, "projects.demo.auto-load/z3 (scan limited; at least 5 more omitted)")
 	ck.NotStrContains(got.AutoLoadText, "projects.demo.auto-load/z4")
 	ck.NotStrContains(got.AutoLoadText, "not even a byte")
 	ck.True(got.Stats.AutoLoadBytes <= AutoLoadBudgetBytes)

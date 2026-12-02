@@ -144,8 +144,14 @@ func Render(in RenderInput) RenderResult {
 		}
 	}
 	stats.IndexOmitted = len(in.Index) - stats.IndexEntries
-	if stats.IndexOmitted+in.IndexOverflow != 0 || in.IndexMore {
-		notice := indexNoticeCount(in.Index[stats.IndexEntries:], in.IndexOverflow, in.IndexMore)
+	noticeRoom := NoticeReserveBytes
+	if in.TopLevel && slug != "" && (dirOmitted != 0 || in.DirectoryOverflow != 0) {
+		notice := fmt.Sprintf("\n\nProject directory truncated: at least %d projects not listed", dirOmitted+max(0, in.DirectoryOverflow))
+		b.WriteString(notice)
+		noticeRoom -= len(notice)
+	}
+	if stats.IndexOmitted != 0 || in.IndexOverflow != 0 || in.IndexMore {
+		notice := indexNoticeCount(in.Index[stats.IndexEntries:], in.IndexOverflow, in.IndexMore, noticeRoom)
 		b.WriteString(notice)
 		if indexText == "" {
 			indexText = strings.TrimPrefix(notice, "\n\n")
@@ -156,10 +162,10 @@ func Render(in RenderInput) RenderResult {
 	if in.TopLevel {
 		appendRenderProblems(&b, in.Match.Problems, in.Problems)
 	}
-	stats.IndexOmitted += in.IndexOverflow
+	stats.IndexOmitted += max(0, in.IndexOverflow)
 	stats.OmittedCount = stats.IndexOmitted + stats.AutoLoadOmitted + dirOmitted
 	if in.TopLevel && slug != "" {
-		stats.OmittedCount += in.DirectoryOverflow
+		stats.OmittedCount += max(0, in.DirectoryOverflow)
 	}
 	stats.TotalBytes = b.Len()
 	stats.EstimatedTokens = b.Len() / 4
@@ -249,8 +255,12 @@ func appendRenderLine(b *strings.Builder, remaining *int, heading, line string, 
 	return true
 }
 
-func indexNoticeCount(omitted []IndexEntry, overflow int, more bool) string {
-	text := "\n\nIndex truncated: " + strconv.Itoa(len(omitted)+overflow)
+func indexNoticeCount(omitted []IndexEntry, overflow int, more bool, budget int) string {
+	text := "\n\nIndex truncated: "
+	if overflow != 0 {
+		text += "at least "
+	}
+	text += strconv.Itoa(len(omitted) + max(0, overflow))
 	if more {
 		text += " and"
 	}
@@ -277,7 +287,7 @@ func indexNoticeCount(omitted []IndexEntry, overflow int, more bool) string {
 		}
 		label := fmt.Sprintf("%s%s (%d)", sep, escapeRenderLine(path), counts[path])
 		// Keep room for the path count even when an omitted path is itself huge.
-		if len(text)+len(label)+len(remainingPaths(len(paths)-listed-1)) > NoticeReserveBytes {
+		if len(text)+len(label)+len(remainingPaths(len(paths)-listed-1)) > budget {
 			break
 		}
 		text += label

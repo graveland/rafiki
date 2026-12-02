@@ -16,6 +16,8 @@ import (
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/projectctx"
+
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/users"
@@ -111,4 +113,22 @@ func TestMemoryRenderMountedMappingOnlyIdentity(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMemoryRenderSkipsMalformedAndOversizedIdentity(t *testing.T) {
+	f := memoryBlockFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta) VALUES
+ ($1,'projects.bad-shape','identity','','{"dirs":"do not leak malformed text"}'),
+ ($1,'projects.oversized','identity','',jsonb_build_object('dirs',jsonb_build_array(repeat('peer secret',100000)))),
+ ($1,'projects.good','identity','','{"dirs":["*:/working"]}')`, f.owner)
+	ck.NoError(err)
+	out, match, err := f.ctrl.renderMemoryBlock(ctx, f.owner, projectctx.Facts{Cwd: "/working"}, nil, nil, memoryRenderProfile{TopLevel: true})
+	ck.NoError(err)
+	ck.Eq("good", match.Slug)
+	ck.StrContains(out.Text, "invalid identity mapping for \"bad-shape\"")
+	ck.StrContains(out.Text, "invalid identity mapping for \"oversized\"")
+	ck.NotStrContains(out.Text, "peer secret")
+	ck.NotStrContains(out.Text, "do not leak")
 }

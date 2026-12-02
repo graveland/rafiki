@@ -14,6 +14,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/sandbox"
 	"go.graveland.dev/rafiki/pkg/users"
 )
@@ -41,7 +42,7 @@ context_window = 4096
 	ck.NoError(err)
 	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: memoryBlockRepo(t), ForkFrom: &protocol.ForkFrom{ChildID: source}}
 	_, err = f.ctrl.Spawn(ctx, req, users.Identity{UserID: f.owner})
-	ck.ErrorContains(err, "source 3000 tokens + destination memory")
+	ck.ErrorContains(err, "source ~3000 tokens after replacing its memory block + destination memory")
 	ck.ErrorContains(err, "> 4096 tokens")
 	assertMemoryArtifactCount(t, f, 0)
 	ck.Eq(0, len(f.ctrl.cm.LiveIDs()))
@@ -163,6 +164,84 @@ context_window = 4096
 			var durable int
 			ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.child WHERE child_id<>$1`, source).Scan(&durable))
 			ck.Eq(0, durable, "no destination child row persisted")
+		})
+	}
+}
+
+func TestMemoryBlockForkFitComparableWitness(t *testing.T) {
+	for _, tc := range []struct {
+		name, boundary                     string
+		history                            int64
+		artifact, disable, noTools, claude bool
+	}{
+		{name: "source artifact replaced", history: 3900, artifact: true},
+		{name: "clear invalidates usage", history: 3900, boundary: "clear"},
+		{name: "compaction invalidates usage", history: 3900, boundary: "manual"},
+		{name: "cross kind unavailable", history: 3900, claude: true},
+		{name: "history alone oversized", history: 5000},
+		{name: "disabled memory", history: 4050, disable: true},
+		{name: "no memory tools", history: 4050, noTools: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := memoryBlockFixture(t)
+			ck := assert.NewAborting(t)
+			ctx := t.Context()
+			src := uniqueForkName("fork-fit-replace")
+			f.forkableChild(t, src, "", src, f.owner, 1)
+			var err error
+			f.ctrl.providers, err = providers.Parse([]byte(`default_provider="anthropic"
+[providers.anthropic]
+kind="anthropic"
+api_key_env="ANTHROPIC_API_KEY"
+[providers.anthropic.models.claude-sonnet-4-5]
+id="claude-sonnet-4-5"
+context_window=4096
+`))
+			ck.NoError(err)
+			if tc.claude {
+				_, err = f.pool.Exec(ctx, `UPDATE conversations.child SET kind='claude' WHERE child_id=$1`, src)
+				ck.NoError(err)
+			}
+			_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES($1,'user.auto-load','dest',$2)`, f.owner, strings.Repeat("instruction token bytes\n", 260))
+			ck.NoError(err)
+			req := protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: memoryBlockRepo(t), ForkFrom: &protocol.ForkFrom{ChildID: src}}
+			if tc.artifact {
+				body, err := f.ctrl.spawnMemoryBlock(ctx, req, src, f.owner, true, true, false, localProjectFacts(req.Cwd))
+				ck.NoError(err)
+				ck.True(tc.history+int64(len(body)/4) > 4096, "fixture needs enough memory to expose double counting")
+			}
+			log := eventLogStore(f.pool)
+			_, err = log.Append(ctx, src, &pb.Event{Payload: &pb.Event_TurnEnd{TurnEnd: &pb.TurnEnd{Usage: &pb.Usage{InputTokens: &tc.history}}}})
+			ck.NoError(err)
+			if tc.boundary != "" {
+				_, err = log.Append(ctx, src, &pb.Event{Payload: &pb.Event_CompactionBoundary{CompactionBoundary: &pb.CompactionBoundary{Trigger: tc.boundary}}})
+				ck.NoError(err)
+			}
+			f.ctrl.disableMemoryAutoload = tc.disable
+			if tc.noTools {
+				req.NoBuiltinTools = true
+			}
+			if tc.claude {
+				// The fork's Claude history borrowing uses a separate capture fixture;
+				// test the real durable kind/event lookup after source authorization.
+				row, err := f.ctrl.forkSource(ctx, src)
+				ck.NoError(err)
+				ck.Eq(protocol.KindClaude, row.Kind)
+				witness := f.ctrl.forkMemoryFitContext(ctx, req, src, f.owner)
+				ck.Nil(witness.Value(memoryForkFitKey{}))
+				return
+			}
+			launched, err := f.ctrl.Spawn(ctx, req, users.Identity{UserID: f.owner})
+			ck.NoError(err)
+			b := readSpawnMemoryBlock(t, f, launched.ChildID)
+			if tc.disable || tc.noTools {
+				ck.NotStrContains(b.Body, "instruction token bytes")
+			} else {
+				ck.StrContains(b.Body, "instruction token bytes")
+			}
+			if tc.artifact {
+				ck.Eq(recall.RuleGitConfig, b.Rule)
+			}
 		})
 	}
 }

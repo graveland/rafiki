@@ -2660,9 +2660,6 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	}
 
 	ctx = c.forkMemoryFitContext(ctx, req, forkSourceChild, owner.UserID)
-	if err := checkMemoryForkFit(ctx, ""); err != nil {
-		return protocol.SpawnResponseData{}, err
-	}
 
 	if err := c.checkForkMemoryLowerBound(ctx, owner.UserID); err != nil {
 		return protocol.SpawnResponseData{}, err

@@ -48,9 +48,7 @@ func ResolveProjectIdentity(f projectctx.Facts, existing map[string]bool, identi
 		}
 	}
 	slices.SortFunc(dirs, func(a, b ProjectCandidate) int {
-		am, ap, _ := strings.Cut(a.Detail, ":")
-		bm, bp, _ := strings.Cut(b.Detail, ":")
-		return cmp.Or(cmp.Compare(len(bp), len(ap)), cmp.Compare(mappingWildcard(am), mappingWildcard(bm)), cmp.Compare(a.Slug, b.Slug), cmp.Compare(a.Detail, b.Detail))
+		return cmp.Or(compareMappingRank(a, b), cmp.Compare(a.Slug, b.Slug), cmp.Compare(a.Detail, b.Detail))
 	})
 	slices.SortFunc(links, func(a, b ProjectCandidate) int {
 		return cmp.Or(cmp.Compare(a.Slug, b.Slug), cmp.Compare(a.Detail, b.Detail))
@@ -70,6 +68,9 @@ func ResolveProjectIdentity(f projectctx.Facts, existing map[string]bool, identi
 		}
 		candidates[1+2*i] = group[0]
 		for _, other := range group[1:] {
+			if i == 0 && compareMappingRank(group[0], other) != 0 {
+				break
+			}
 			if other.Slug != group[0].Slug {
 				m.addProblem("%s matches different projects (%s, %s); using %s", group[0].Rule, group[0].Slug, other.Slug, group[0].Slug)
 				break
@@ -88,7 +89,7 @@ func ResolveProjectIdentity(f projectctx.Facts, existing map[string]bool, identi
 	if f.InGit {
 		dir = f.MainCheckout
 	}
-	if dir != "" && filepath.Base(dir) != "/" && filepath.Base(dir) != "." {
+	if len(keys) == 0 && dir != "" && filepath.Base(dir) != "/" && filepath.Base(dir) != "." {
 		candidates[5] = ProjectCandidate{RuleBasename, SlugFromName(filepath.Base(dir)), dir}
 	}
 	for i := range candidates {
@@ -99,14 +100,18 @@ func ResolveProjectIdentity(f projectctx.Facts, existing map[string]bool, identi
 		}
 		if m.Rule == RuleNone {
 			m = m.choose(cand.Slug, cand.Rule, cand.Detail)
-		} else if cand.Slug != m.Slug {
-			m.addProblem("%s names %s but %s names %s; using %s", cand.Rule, cand.Slug, m.Rule, m.Slug, m.Slug)
 		}
 	}
 	if m.Rule == RuleNone {
 		m.addProblem("no project could be derived from the working directory")
 	}
 	return m, candidates
+}
+
+func compareMappingRank(a, b ProjectCandidate) int {
+	am, ap, _ := strings.Cut(a.Detail, ":")
+	bm, bp, _ := strings.Cut(b.Detail, ":")
+	return cmp.Or(cmp.Compare(len(bp), len(ap)), cmp.Compare(mappingWildcard(am), mappingWildcard(bm)))
 }
 
 func mappingWildcard(machine string) int {

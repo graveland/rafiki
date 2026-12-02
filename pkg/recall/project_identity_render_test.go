@@ -29,7 +29,7 @@ func TestProjectIdentityRulePriority(t *testing.T) {
 	ck.Eq("inner", candidates[2].Slug)
 	ck.Eq("linked-a", candidates[3].Slug)
 	ck.Eq("repo", candidates[4].Slug)
-	ck.Eq("main", candidates[5].Slug)
+	ck.Eq("", candidates[5].Slug)
 	ck.NotStrContains(strings.Join(m.Problems, "\n"), "secret")
 	ck.Eq("team/sub/repo", candidates[4].Detail)
 	ck.True(len(m.Problems) > 0)
@@ -47,4 +47,23 @@ func TestProjectIdentityRulePriority(t *testing.T) {
 		_, ok := CanonicalRemoteKey(raw)
 		ck.False(ok)
 	}
+}
+
+func TestProjectIdentityPrecedenceIsNotAProblem(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := projectctx.Facts{Cwd: "/top/nested", MachineName: "native", GitConfigProject: "explicit", Remotes: []projectctx.Remote{{URL: "git@example.com:org/heuristic"}}}
+	ids := []ProjectIdentity{{Slug: "outer", Dirs: []string{"native:/top"}}, {Slug: "wild", Dirs: []string{"*:/top/nested"}}, {Slug: "inner", Dirs: []string{"native:/top/nested"}}}
+	m, candidates := ResolveProjectIdentity(f, nil, ids)
+	ck.Eq("explicit", m.Slug)
+	ck.Empty(m.Problems)
+	ck.Eq("heuristic", candidates[4].Slug)
+	ck.Eq("", candidates[5].Slug)
+	f.GitConfigProject = ""
+	m, _ = ResolveProjectIdentity(f, nil, ids)
+	ck.Eq("inner", m.Slug)
+	ck.Empty(m.Problems)
+	m, _ = ResolveProjectIdentity(f, nil, append(ids, ProjectIdentity{Slug: "equal-rank", Dirs: []string{"native:/top/nested"}}))
+	ck.Eq("equal-rank", m.Slug)
+	ck.Eq(1, len(m.Problems))
+	ck.StrContains(m.Problems[0], "dir-mapping matches different projects")
 }
