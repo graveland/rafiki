@@ -1,0 +1,744 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package integration_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+
+	"strings"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/multigres/testkit/assert"
+	"google.golang.org/protobuf/proto"
+
+	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/paths"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/recalldb"
+	"go.graveland.dev/rafiki/pkg/rpcreason"
+	"go.graveland.dev/rafiki/pkg/store"
+	"go.graveland.dev/rafiki/pkg/users"
+	"go.graveland.dev/rafiki/pkg/usersdb"
+)
+
+const lifecyclePath = "user.auto-load"
+
+type lifecycleHarness struct {
+	d                          *daemon
+	c                          rafikiv1connect.ControlClient
+	pool                       *pgxpool.Pool
+	ctx                        context.Context
+	owner, token, other, dumps string
+}
+
+// Serial: bootDaemonDB reads the test DSN from the environment. A fresh DB,
+// rather than merely a fresh owner, also prevents a prior 0084 from masking
+// amendments to that migration. No daemon touches the seed database.
+func lifecycleScratch(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	seed := os.Getenv("RAFIKI_TEST_DSN")
+	if seed == "" {
+		if os.Getenv("RAFIKI_REQUIRE_DB") == "1" || os.Getenv("RAFIKI_REQUIRE_PROTECTED_MEMORY") == "1" {
+			t.Fatal("disposable RAFIKI_TEST_DSN is required")
+		}
+		t.Skip("RAFIKI_TEST_DSN not set")
+	}
+	admin := openPool(t, seed)
+	t.Cleanup(admin.Close)
+	_, dsn := scratchDatabase(t, admin, seed, "memory_lifecycle", "")
+	t.Setenv("RAFIKI_TEST_DSN", dsn)
+	pool := openPool(t, dsn)
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func newLifecycleHarness(t *testing.T, extra ...string) lifecycleHarness {
+	t.Helper()
+	pool := lifecycleScratch(t)
+	dumps := t.TempDir()
+	env := append(telemetryConfigEnv(t), "XDG_CACHE_HOME="+t.TempDir(), "CLAUDE_BINARY="+fakeClaudeBin(t), "FAKE_CLAUDE_DIR="+dumps, "RAFIKI_PROXY_KINDS=claude", "RAFIKI_DISABLE_MEMORY_AUTOLOAD=0", "ANTHROPIC_AUTH_TOKEN=", "OPENAI_API_KEY=", "GEMINI_API_KEY=", "RAFIKI_SECRETS_KEY=", "OTEL_SDK_DISABLED=true", "RAFIKI_CONTROL_LISTEN=")
+	d := bootDaemonDB(t, nextDaemonID(), append(env, extra...)...)
+	t.Cleanup(func() { d.stopDaemonNoRemove(); _ = os.RemoveAll(d.homeDir) })
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+	t.Cleanup(cancel)
+	owner, token := createRecallUser(t, pool, "review-owner", false)
+	_, other := createRecallUser(t, pool, "review-other", true)
+	return lifecycleHarness{d: d, c: d.connectClient(), pool: pool, ctx: ctx, owner: owner, token: token, other: other, dumps: dumps}
+}
+
+func (h lifecycleHarness) spawn(t *testing.T, token, kind string, configure ...func(*pb.SpawnRequest)) string {
+	t.Helper()
+	req := &pb.SpawnRequest{Kind: kind, Cwd: t.TempDir(), Model: "anthropic/sonnet-latest", NoSession: true}
+	if kind == "fundi" {
+		req.Model = "anthropic/claude-sonnet-4-5"
+		req.ExtraArgs = []string{"--fake-turns", telemetryFakeTurns(t)}
+	}
+	for _, f := range configure {
+		f(req)
+	}
+	res, err := h.c.Spawn(h.ctx, authorize(token, connect.NewRequest(req)))
+	assert.NewAborting(t).NoError(err)
+	return res.Msg.GetChildId()
+}
+
+// The existing shell fixture records only fake invocations. Unlike the generic
+// dump waiter, don't log its environment on failure or require a tool token
+// when deliberately testing a configuration without tools.
+func (h lifecycleHarness) launch(t *testing.T, id, previous string) claudeDump {
+	t.Helper()
+	for h.ctx.Err() == nil {
+		matches, err := filepath.Glob(filepath.Join(h.dumps, "claude-*.dump"))
+		assert.NewAborting(t).NoError(err)
+		for _, p := range matches {
+			if p == previous {
+				continue
+			}
+			dump, ok := parseClaudeDump(t, p)
+			if ok && dump.envValue(paths.ChildID) == id && slices.Contains(dump.env, "---STDIN---") {
+				return dump
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("no fake Claude launch for %s", id)
+	return claudeDump{}
+}
+
+func (h lifecycleHarness) block(t *testing.T, id string) recall.MemoryBlock {
+	t.Helper()
+	b, found, err := recalldb.New(h.pool).MemoryBlock(h.ctx, id)
+	ck := assert.NewAborting(t)
+	ck.NoError(err)
+	ck.True(found, "missing launch artifact for %s", id)
+	hash := sha256.Sum256([]byte(b.Body))
+	ck.EqDeep(hash[:], b.Digest)
+	return b
+}
+
+func (h lifecycleHarness) pending(t *testing.T, token string) []*pb.PendingMemory {
+	t.Helper()
+	p, err := h.c.ListPendingMemories(h.ctx, authorize(token, connect.NewRequest(&pb.ListPendingMemoriesRequest{})))
+	assert.NewAborting(t).NoError(err)
+	return p.Msg.GetPending()
+}
+
+func (h lifecycleHarness) onePending(t *testing.T) *pb.PendingMemory {
+	t.Helper()
+	rows := h.pending(t, h.token)
+	assert.NewAborting(t).Len(rows, 1)
+	return rows[0]
+}
+
+func approveProof(p *pb.PendingMemory) *pb.ApproveMemoryRequest {
+	return &pb.ApproveMemoryRequest{Id: p.GetId(), ExpectReviewGeneration: p.GetReviewGeneration(), ExpectPendingSha256: p.GetPendingSha256(), ExpectLiveSha256: p.GetLiveSha256()}
+}
+
+func (h lifecycleHarness) approve(token string, p *pb.PendingMemory) (*connect.Response[pb.ApproveMemoryResponse], error) {
+	return h.c.ApproveMemory(h.ctx, authorize(token, connect.NewRequest(approveProof(p))))
+}
+
+func (h lifecycleHarness) reject(t *testing.T, p *pb.PendingMemory) {
+	t.Helper()
+	proof := approveProof(p)
+	_, err := h.c.RejectMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.RejectMemoryRequest{Id: proof.Id, ExpectReviewGeneration: proof.ExpectReviewGeneration, ExpectPendingSha256: proof.ExpectPendingSha256, ExpectLiveSha256: proof.ExpectLiveSha256})))
+	assert.NewAborting(t).NoError(err)
+}
+
+func memoryReason(t *testing.T, err error, reason string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "%v", err)
+	ck.Eq(reason, rpcreason.Reason(err))
+}
+
+func TestMemoryLifecycleAdmission(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newLifecycleHarness(t)
+	id := h.spawn(t, h.token, "claude")
+	env := h.launch(t, id, "")
+	child, boot := env.envValue("RAFIKI_MCP_TOKEN"), env.envValue("ANTHROPIC_AUTH_TOKEN")
+	ck.True(child != "" && child != boot, "fake child lacks distinct MCP and boot credentials")
+	_, notify, err := usersdb.NewPostgresStore(h.pool).MintToken(h.ctx, h.owner, users.NewToken{Name: "notify-only", Origin: users.OriginService, Capabilities: []string{"notify"}})
+	ck.NoError(err)
+	_, err = h.c.ListModels(h.ctx, authorize(boot, connect.NewRequest(&pb.ListModelsRequest{})))
+	ck.NoError(err)
+	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "note", "human-live-body")
+	putRecallMemory(t, h.c, h.ctx, h.other, lifecyclePath, "note", "other-live-body")
+	_, err = h.c.PutMemory(h.ctx, authorize(child, connect.NewRequest(&pb.PutMemoryRequest{Path: "user.notes", Name: "ordinary", Body: "ordinary child write"})))
+	ck.NoError(err)
+	// A user token identifies an agent on MCP, but a human on Control.
+	mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "memory_put", map[string]any{"path": lifecyclePath, "name": "note", "body": "top-level proposal"})
+	p := h.onePending(t)
+	ck.Eq(pb.MemoryActorKind_MEMORY_ACTOR_KIND_TOP_LEVEL_AGENT, p.GetPendingByKind())
+	ck.Eq("human-live-body", p.GetLiveBody())
+	ck.Len(h.pending(t, h.other), 0)
+	for _, tc := range []struct{ name, token string }{{"anonymous-uds", ""}, {"real-child", child}, {"per-boot", boot}, {"notify-only", notify}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			_, err := h.c.ListPendingMemories(h.ctx, authorize(tc.token, connect.NewRequest(&pb.ListPendingMemoriesRequest{})))
+			ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%v", err)
+			// This verb's ordinary owner-scoped route admits a child and UDS. The
+			// lift flag has its own strict human predicate before the lifecycle port.
+			_, err = h.c.DeleteMemories(h.ctx, authorize(tc.token, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: []string{p.GetId()}, LiftCaps: new(true)})))
+			ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%v", err)
+			_, err = h.approve(tc.token, p)
+			ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%v", err)
+		})
+	}
+	_, err = h.approve(h.other, p)
+	memoryReason(t, err, protocol.ErrMemoryStaleReview)
+	_, err = h.c.VerifyMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.VerifyMemoryRequest{Path: lifecyclePath, Name: "note"})))
+	memoryReason(t, err, protocol.ErrMemoryPendingLocked)
+	ids := make([]string, 26)
+	for i := range ids {
+		ids[i] = uuid.NewString()
+	}
+	_, err = h.c.DeleteMemories(h.ctx, authorize(h.token, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: ids})))
+	memoryReason(t, err, protocol.ErrMemoryLifecycleConflict)
+	_, err = h.approve(h.token, p)
+	ck.NoError(err)
+	_, err = h.approve(h.token, p)
+	memoryReason(t, err, protocol.ErrMemoryStaleReview)
+}
+
+func TestMemoryLifecycleFreshResume(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("kill-switch=%t", disabled), func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			switchValue := "0"
+			if disabled {
+				switchValue = "1"
+			}
+			h := newLifecycleHarness(t, "RAFIKI_DISABLE_MEMORY_AUTOLOAD="+switchValue)
+			beforeText, approved, project, foreign := "initial-"+uniqueSuffix(), "approved-"+uniqueSuffix(), "project-"+uniqueSuffix(), "foreign-"+uniqueSuffix()
+			putRecallMemory(t, h.c, h.ctx, h.token, "user.notes", "ordinary", "background hook\nnot instruction text")
+			putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "note", beforeText)
+			putRecallMemory(t, h.c, h.ctx, h.token, "projects.demo.auto-load", "note", project)
+			putRecallMemory(t, h.c, h.ctx, h.other, lifecyclePath, "note", foreign)
+			cwd := t.TempDir()
+			for _, args := range [][]string{{"init", "-q"}, {"config", "rafiki.project", "demo"}} {
+				git := exec.CommandContext(h.ctx, "git", args...)
+				git.Dir = cwd
+				out, err := git.CombinedOutput()
+				ck.NoError(err, "%s", out)
+			}
+			spawn := func(token, kind string) string {
+				return h.spawn(t, token, kind, func(r *pb.SpawnRequest) { r.Cwd = cwd })
+			}
+			proposer := spawn(h.token, "claude")
+			childToken := h.launch(t, proposer, "").envValue("RAFIKI_MCP_TOKEN")
+			ck.NotEq("", childToken)
+			child := mcpConnect(t, h.d.proxyURL, childToken)
+			put := func(name, body string) {
+				mcpOK(t, child, "memory_put", map[string]any{"path": lifecyclePath, "name": name, "body": body})
+			}
+			put("note", approved)
+			p := h.onePending(t)
+			ck.Eq(pb.MemoryActorKind_MEMORY_ACTOR_KIND_CHILD_AGENT, p.GetPendingByKind())
+			ck.Eq(proposer, p.GetPendingByChild())
+			snapshot := spawn(h.token, "claude")
+			first := h.launch(t, snapshot, "")
+			old := h.block(t, snapshot)
+			ck.True(old.Eligible)
+			ck.Eq(h.owner, old.OwnerUserID)
+			ck.StrContains(old.Body, "background hook")
+			ck.NotStrContains(old.Body, approved)
+			ck.NotStrContains(old.Body, foreign)
+			if disabled {
+				ck.NotStrContains(old.Body, beforeText)
+				ck.NotStrContains(old.Body, project)
+			} else {
+				ck.StrContains(old.Body, beforeText)
+				ck.StrContains(old.Body, project)
+			}
+			fundiSource := h.spawn(t, h.token, "fundi", func(req *pb.SpawnRequest) {
+				req.Cwd = cwd
+				req.ExtraArgs = []string{"--fake-turns", memoryGetTurns(t)}
+			})
+			fundiBefore := h.block(t, fundiSource)
+			ck.True(fundiBefore.Eligible)
+			ck.NotStrContains(fundiBefore.Body, approved)
+			_, err := h.c.Send(h.ctx, authorize(h.token, connect.NewRequest(&pb.SendRequest{ChildId: fundiSource, Mode: pb.SendMode_SEND_MODE_PROMPT, Blocks: []*pb.ContentBlock{{Block: &pb.ContentBlock_Text{Text: &pb.TextBlock{Text: "run scripted memory tool"}}}}})))
+			ck.NoError(err)
+			h.waitFundiMemoryTool(t, fundiSource, "background hook")
+
+			_, err = h.approve(h.token, p)
+			ck.NoError(err)
+			check := func(id string) recall.MemoryBlock {
+				b := h.block(t, id)
+				ck.True(b.Eligible)
+				ck.NotStrContains(b.Body, beforeText)
+				ck.NotStrContains(b.Body, foreign)
+				if disabled {
+					ck.NotStrContains(b.Body, approved)
+				} else {
+					ck.StrContains(b.Body, approved)
+				}
+				return b
+			}
+			claude := spawn(h.token, "claude")
+			fresh := check(claude)
+			prompt := func(dump claudeDump) string {
+				data, err := os.ReadFile(argvValue(dump.argv, "--append-system-prompt-file"))
+				ck.NoError(err)
+				return string(data)
+			}
+			ck.StrContains(prompt(h.launch(t, claude, "")), fresh.Body)
+			check(spawn(h.token, "fundi"))
+			fork := h.spawn(t, h.token, "fundi", func(req *pb.SpawnRequest) {
+				req.Cwd = cwd
+				req.ForkFrom = &pb.SpawnRequest_ForkFrom{ChildId: fundiSource}
+			})
+			ck.NotEq(fundiSource, fork)
+			check(fork)
+			ck.EqDeep(fundiBefore, h.block(t, fundiSource))
+			other := h.block(t, spawn(h.other, "claude"))
+			ck.NotStrContains(other.Body, approved)
+			if !disabled {
+				ck.StrContains(other.Body, foreign)
+			}
+			ownerless := h.block(t, spawn("", "claude"))
+			ck.False(ownerless.Eligible)
+			ck.Eq("", ownerless.Body)
+			ck.StrContains(prompt(first), old.Body)
+			_, err = h.c.Kill(h.ctx, authorize(h.token, connect.NewRequest(&pb.KillRequest{ChildId: snapshot})))
+			ck.NoError(err)
+			dir := t.TempDir()
+			cmd := cliCmdIn(t, h.d, dir, "resume", snapshot)
+			writeProfileToken(t, dir, h.token)
+			out, err := cmd.CombinedOutput()
+			ck.NoError(err, "%s", out)
+			ck.StrContains(string(out), snapshot)
+			resumed := prompt(h.launch(t, snapshot, first.path))
+			ck.StrContains(resumed, old.Body)
+			ck.NotStrContains(resumed, approved)
+			ck.EqDeep(old, h.block(t, snapshot))
+			mcpOK(t, child, "memory_delete", map[string]any{"path": lifecyclePath, "name": "note"})
+			del := h.onePending(t)
+			ck.True(del.GetPendingDelete())
+			ck.Eq(approved, del.GetLiveBody())
+			check(spawn(h.token, "claude"))
+			_, err = h.approve(h.token, del)
+			ck.NoError(err)
+			_, err = h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: lifecyclePath, Name: "note"})))
+			ck.Eq(connect.CodeNotFound, connect.CodeOf(err))
+			ck.NotStrContains(h.block(t, spawn(h.token, "claude")).Body, approved)
+			put("placeholder", "unpublished proposal")
+			h.reject(t, h.onePending(t))
+			ck.Len(h.pending(t, h.token), 0)
+			putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "placeholder", "human replacement")
+		})
+	}
+}
+
+func TestMemoryLifecyclePreview(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newLifecycleHarness(t)
+	live, proposed := "lively-"+uniqueSuffix(), "proposed-"+uniqueSuffix()
+	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "note", live)
+	sess := mcpConnect(t, h.d.proxyURL, h.token)
+	stage := func() {
+		mcpOK(t, sess, "memory_put", map[string]any{"path": lifecyclePath, "name": "note", "body": proposed})
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 35*time.Second)
+	defer cancel()
+	stream, err := h.c.WatchTree(ctx, authorize(h.token, connect.NewRequest(&pb.WatchTreeRequest{Prefix: lifecyclePath})))
+	ck.NoError(err)
+	defer stream.Close()
+	ck.Eq("1", stream.ResponseHeader().Get(protocol.WatchTreeReadyHeader), "subscription must be active before writes")
+	render := func(pending bool, profile *pb.MemoryPreviewProfile) *pb.RenderMemoryResponse {
+		r, err := h.c.RenderMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.RenderMemoryRequest{IncludePending: pending, PreviewProfile: profile})))
+		ck.NoError(err)
+		return r.Msg
+	}
+	byID := func(p *pb.PendingMemory) string {
+		r, err := h.c.RecallContext(h.ctx, authorize(h.token, connect.NewRequest(&pb.RecallContextRequest{Id: "m:" + p.GetId()})))
+		ck.NoError(err)
+		return r.Msg.GetText()
+	}
+	search := func(n int) {
+		result, err := h.c.Recall(h.ctx, authorize(h.token, connect.NewRequest(&pb.RecallRequest{Query: proposed, Sources: []string{"memory"}, Under: lifecyclePath})))
+		ck.NoError(err)
+		ck.Len(result.Msg.GetHits(), n)
+	}
+	stage()
+	first := h.onePending(t)
+	ck.StrContains(byID(first), live)
+	ck.NotStrContains(byID(first), proposed)
+	search(0)
+	preview := render(true, nil)
+	ck.StrContains(preview.GetText(), proposed)
+	ck.Len(preview.GetPending(), 1)
+	ck.NotStrContains(render(false, nil).GetText(), proposed)
+	ck.True(proto.Equal(first, h.onePending(t)), "preview rewrote review proof")
+	empty := &pb.MemoryPreviewProfile{Kind: pb.MemoryPreviewKind_MEMORY_PREVIEW_KIND_CHILD, ToolSubset: &pb.MemoryPreviewToolSubset{}}
+	ck.Eq("", render(false, empty).GetText())
+	notools := "without-memory-tools"
+	_, err = h.c.PutPreset(h.ctx, authorize(h.token, connect.NewRequest(&pb.PutPresetRequest{Preset: &pb.PresetRow{Name: notools, Tools: &pb.StringList{}}})))
+	ck.NoError(err)
+	emptyBlock := h.block(t, h.spawn(t, h.token, "fundi", func(r *pb.SpawnRequest) { r.Preset = notools }))
+	ck.False(emptyBlock.Eligible)
+	ck.Eq("", emptyBlock.Body)
+	ck.NotStrContains(h.block(t, h.spawn(t, h.token, "claude")).Body, proposed)
+	h.reject(t, first)
+	ck.Len(h.pending(t, h.token), 0)
+	search(0)
+	ck.StrContains(byID(first), live)
+	ck.NotStrContains(byID(first), proposed)
+	stage()
+	second := h.onePending(t)
+	ck.True(second.GetReviewGeneration() > first.GetReviewGeneration())
+	_, err = h.approve(h.token, first)
+	memoryReason(t, err, protocol.ErrMemoryStaleReview)
+	ck.StrContains(byID(second), live)
+	ck.NotStrContains(byID(second), proposed)
+	search(0)
+	idx := recalldb.New(h.pool)
+	const model = "fake-lifecycle-vector"
+	embeds := func(want string) []recall.EmbedItem {
+		items, err := idx.PendingEmbeds(h.ctx, model, 8)
+		ck.NoError(err)
+		ck.Len(items, 1)
+		ck.StrContains(items[0].Text, want)
+		return items
+	}
+	// Delay the install of this fake result across the committed approval.
+	old := embeds(live)
+	ck.NotStrContains(old[0].Text, proposed)
+	// A committed marker after propose/reject/re-propose must be the first watch
+	// event, and the approval the second. This asserts silence without a sleep.
+	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "watch-barrier", "watch ready")
+	next := func(name, line string) {
+		ck.True(stream.Receive(), "stream ended: %v", stream.Err())
+		ck.Eq(name, stream.Msg().GetName())
+		ck.Eq(line, stream.Msg().GetFirstLine())
+	}
+	next("watch-barrier", "watch ready")
+	ack, err := h.approve(h.token, second)
+	ck.NoError(err)
+	ck.Eq(proposed, ack.Msg.GetMemory().GetBody())
+	next("note", proposed)
+	ck.StrContains(byID(second), proposed)
+	search(1)
+	vec := [][]float32{{1, 0, 0}}
+	ck.NoError(idx.SetEmbeddings(h.ctx, model, old, vec))
+	var installed string
+	embedding := func() string {
+		ck.NoError(h.pool.QueryRow(h.ctx, "SELECT coalesce(embedding_model,'') FROM conversations.memory WHERE id=$1", second.GetId()).Scan(&installed))
+		return installed
+	}
+	ck.Eq("", embedding())
+	items, err := idx.PendingEmbeds(h.ctx, model, 8)
+	ck.NoError(err)
+	for _, item := range items {
+		if item.ID == second.GetId() {
+			ck.StrContains(item.Text, proposed)
+			ck.NoError(idx.SetEmbeddings(h.ctx, model, []recall.EmbedItem{item}, vec))
+		}
+	}
+	ck.Eq(model, embedding())
+}
+
+func TestMemoryLifecycleAdmissionMixedWriter(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newLifecycleHarness(t, "RAFIKI_DISABLE_MEMORY_AUTOLOAD=1")
+	const live, proposal, overwritten = "guarded synthetic text", "pending synthetic text", "preguard synthetic text"
+	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "note", live)
+	mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "memory_put", map[string]any{"path": lifecyclePath, "name": "note", "body": proposal})
+	p := h.onePending(t)
+	_, err := h.c.PutMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.PutMemoryRequest{Path: lifecyclePath, Name: "note", Body: overwritten})))
+	memoryReason(t, err, protocol.ErrMemoryPendingLocked)
+	before, err := h.c.RenderMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.RenderMemoryRequest{})))
+	ck.NoError(err)
+	ck.NotStrContains(before.Msg.GetText(), live)
+	_, err = h.c.RenderMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.RenderMemoryRequest{IncludePending: true})))
+	ck.Eq(connect.CodeUnavailable, connect.CodeOf(err))
+	// Model only the unguarded SQL conflict branch, not an old daemon. There
+	// is no renderer with auto-load enabled on this disposable database.
+	tag, err := h.pool.Exec(h.ctx, `INSERT INTO conversations.memory (owner_user_id,path,name,body)
+ VALUES ($1,$2::ltree,'note',$3) ON CONFLICT (owner_user_id,path,name) WHERE deleted_at IS NULL
+ DO UPDATE SET body=EXCLUDED.body`, h.owner, lifecyclePath, overwritten)
+	ck.NoError(err)
+	ck.Eq(int64(1), tag.RowsAffected())
+	now := h.onePending(t)
+	ck.Eq(overwritten, now.GetLiveBody())
+	ck.Eq(proposal, now.GetPendingBody())
+	_, err = h.approve(h.token, p)
+	memoryReason(t, err, protocol.ErrMemoryStaleReview)
+	after := h.block(t, h.spawn(t, h.token, "claude"))
+	ck.True(after.Eligible)
+	ck.NotStrContains(after.Body, overwritten)
+	ck.NotStrContains(after.Body, proposal)
+}
+
+// These acceptance cases require the integrated lifecycle adapter. Unavailable
+// is an outright failure, not a skip or an allowed result.
+func TestMemoryLifecycleTaskRename(t *testing.T) {
+	h := newLifecycleHarness(t)
+	t.Run("rename-preserves-handles-and-resolutions", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		const from, to = "projects.before", "projects.after"
+		added, err := h.c.AddTasks(h.ctx, authorize(h.token, connect.NewRequest(&pb.AddTasksRequest{Ledger: from, Items: []*pb.NewTaskItem{{Name: "plan", Content: "Make a decision"}}})))
+		ck.NoError(err)
+		ck.Len(added.Msg.GetTasks(), 1)
+		original := added.Msg.GetTasks()[0]
+		const decision = "committed task decision"
+		mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "task_update", map[string]any{"ledger": from, "changes": []map[string]any{{"handle": original.GetHandle(), "status": "completed", "resolution": decision}}})
+		get := func(path string) (*connect.Response[pb.GetMemoryResponse], error) {
+			return h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: path + ".tasks." + original.GetHandle(), Name: "resolution"})))
+		}
+		old, err := get(from)
+		ck.NoError(err)
+		ck.Eq(decision, old.Msg.GetMemory().GetBody())
+		moved, err := h.c.MoveMemoryTree(h.ctx, authorize(h.token, connect.NewRequest(&pb.MoveMemoryTreeRequest{Source: from, Destination: to})))
+		ck.NoError(err)
+		ck.Eq(int64(1), moved.Msg.GetMovedMemories())
+		ck.Eq(int64(1), moved.Msg.GetMovedTasks())
+		ck.NotEq("", moved.Msg.GetBatchId())
+		_, err = get(from)
+		ck.Eq(connect.CodeNotFound, connect.CodeOf(err))
+		after, err := get(to)
+		ck.NoError(err)
+		ck.Eq(old.Msg.GetMemory().GetId(), after.Msg.GetMemory().GetId())
+		ck.Eq(decision, after.Msg.GetMemory().GetBody())
+		list := func(scope string) []*pb.TaskRow {
+			tasks, err := h.c.ListTasks(h.ctx, authorize(h.token, connect.NewRequest(&pb.ListTasksRequest{Ledger: scope})))
+			ck.NoError(err)
+			return tasks.Msg.GetTasks()
+		}
+		ck.Len(list(from), 0)
+		tasks := list(to)
+		ck.Len(tasks, 1)
+		ck.Eq(original.GetHandle(), tasks[0].GetHandle())
+		ck.Eq("completed", tasks[0].GetStatus())
+	})
+	t.Run("named-lift-and-restore", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		const path = "projects.cleanup.notes"
+		for i := range 26 {
+			putRecallMemory(t, h.c, h.ctx, h.token, path, fmt.Sprintf("row-%d", i), "scratch note")
+		}
+		deleteTree := func(lift bool) (*connect.Response[pb.DeleteMemoryTreeResponse], error) {
+			return h.c.DeleteMemoryTree(h.ctx, authorize(h.token, connect.NewRequest(&pb.DeleteMemoryTreeRequest{Path: path, ExpectCount: new(int32(26)), LiftCaps: &lift})))
+		}
+		_, err := deleteTree(false)
+		memoryReason(t, err, protocol.ErrMemoryLifecycleConflict)
+		result, err := deleteTree(true)
+		ck.NoError(err)
+		ck.Eq(int32(26), result.Msg.GetDeleted())
+		ck.NotEq("", result.Msg.GetBatchId())
+		batch := result.Msg.GetBatchId()
+		trash, err := h.c.ListMemoryTrash(h.ctx, authorize(h.token, connect.NewRequest(&pb.ListMemoryTrashRequest{BatchId: &batch})))
+		ck.NoError(err)
+		ck.Len(trash.Msg.GetEntries(), 26)
+		foreign, err := h.c.ListMemoryTrash(h.ctx, authorize(h.other, connect.NewRequest(&pb.ListMemoryTrashRequest{BatchId: &batch})))
+		ck.NoError(err)
+		ck.Len(foreign.Msg.GetEntries(), 0)
+		restored, err := h.c.RestoreMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_BatchId{BatchId: batch}})))
+		ck.NoError(err)
+		ck.Eq(int64(26), restored.Msg.GetRestored())
+	})
+}
+
+func TestMemoryLifecycleAdmissionPreflight(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	pool := lifecycleScratch(t)
+	ck.NoError(store.Migrate(ctx, pool))
+	owner, _ := createRecallUser(t, pool, "legacy-fixtures", false)
+	// Recreate exactly the legacy schema, with no daemon/renderers ever started.
+	// Only this scratch fixture rewrites migration bookkeeping.
+	down, err := os.ReadFile(filepath.Join(repoRoot, "pkg/store/migrations/0084_memory_lifecycle.down.sql"))
+	ck.NoError(err)
+	_, err = pool.Exec(ctx, string(down))
+	ck.NoError(err)
+	_, err = pool.Exec(ctx, `DELETE FROM public.rafiki_schema_migrations WHERE version=84`)
+	ck.NoError(err)
+	for _, tc := range []struct {
+		path, name          string
+		tombstone, expiring bool
+	}{
+		{"user.auto-load", "note", false, false},
+		{"user.auto-load.deep", "note", true, true},
+		{"projects.demo.auto-load", "note", true, false},
+		{"projects.demo.auto-load.deep", "note", false, true},
+		{"projects.demo", "identity", true, false},
+		{"projects.demo.notes", "identity", false, false},
+		{"projects.demo", "Identity", false, false},
+		{"projects.demo.auto-loader", "note", false, true},
+		{"projects.auto-load", "note", true, false},
+		{"user.notes.auto-load", "note", false, false},
+	} {
+		t.Run(tc.path+"/"+tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			id := uuid.NewString()
+			_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(id,owner_user_id,path,name,body,deleted_at,valid_until)
+       VALUES($1,$2,$3::ltree,$4,'legacy synthetic body',CASE WHEN $5 THEN now() END,CASE WHEN $6 THEN now()+interval '1 day' END)`, id, owner, tc.path, tc.name, tc.tombstone, tc.expiring)
+			ck.NoError(err)
+			t.Cleanup(func() {
+				_, err := pool.Exec(ctx, `DELETE FROM conversations.memory WHERE id=$1`, id)
+				if err != nil {
+					t.Error(err)
+				}
+			})
+			err = store.Migrate(ctx, pool)
+			class := recall.ClassifyKey(tc.path, tc.name)
+			if class == recall.KeyOrdinary {
+				ck.NoError(err)
+				_, err = pool.Exec(ctx, string(down))
+				ck.NoError(err)
+				_, err = pool.Exec(ctx, `DELETE FROM public.rafiki_schema_migrations WHERE version=84`)
+				ck.NoError(err)
+				return
+			}
+			var pgErr *pgconn.PgError
+			ck.True(errors.As(err, &pgErr), "migration must refuse protected fixture: %v", err)
+			switch {
+			case class == recall.KeyInstruction && tc.expiring:
+				ck.Eq("memory_instruction_no_expiry", pgErr.ConstraintName)
+				ck.StrContains(pgErr.Message, "1 incompatible legacy instruction row(s)")
+			case class == recall.KeyInstruction:
+				ck.StrContains(pgErr.Message, "1 legacy instruction row(s) and 0 legacy identity anchor row(s)")
+			default:
+				ck.StrContains(pgErr.Message, "0 legacy instruction row(s) and 1 legacy identity anchor row(s)")
+			}
+			var version, column, intact bool
+			ck.NoError(pool.QueryRow(ctx, `SELECT
+       EXISTS(SELECT 1 FROM public.rafiki_schema_migrations WHERE version=84),
+       EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='conversations' AND table_name='memory' AND column_name='pending_body'),
+       EXISTS(SELECT 1 FROM conversations.memory WHERE id=$1 AND body='legacy synthetic body' AND (deleted_at IS NOT NULL)=$2 AND (valid_until IS NOT NULL)=$3)`, id, tc.tombstone, tc.expiring).Scan(&version, &column, &intact))
+			ck.False(version)
+			ck.False(column)
+			ck.True(intact)
+		})
+	}
+	ck.NoError(store.Migrate(ctx, pool))
+}
+
+func TestMemoryLifecycleAdmissionTaskResolutionClass(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newLifecycleHarness(t)
+	const ledger = "projects"
+	added, err := h.c.AddTasks(h.ctx, authorize(h.token, connect.NewRequest(&pb.AddTasksRequest{Ledger: ledger, Items: []*pb.NewTaskItem{{Name: "auto-load", Content: "Numeric handle, not a path label"}}})))
+	ck.NoError(err)
+	ck.Len(added.Msg.GetTasks(), 1)
+	task := added.Msg.GetTasks()[0]
+	// The dangerous key would be projects.tasks.auto-load/<name>. The
+	// caller can name a task auto-load but cannot choose its path handle.
+	ck.Eq("1", task.GetHandle())
+	path := ledger + ".tasks." + task.GetHandle()
+	ck.Eq(recall.KeyOrdinary, recall.ClassifyKey(path, "resolution"))
+	sess := mcpConnect(t, h.d.proxyURL, h.token)
+	update := func(handle string) map[string]any {
+		return map[string]any{"ledger": ledger, "changes": []map[string]any{{"handle": handle, "status": "completed", "resolution": "synthetic ordinary resolution"}}}
+	}
+	mcpOK(t, sess, "task_update", update("auto-load"))
+	mem, err := h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: path, Name: "resolution"})))
+	ck.NoError(err)
+	ck.Eq("synthetic ordinary resolution", mem.Msg.GetMemory().GetBody())
+	ck.Len(h.pending(t, h.token), 0)
+	_, err = h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: "projects.tasks.auto-load", Name: "resolution"})))
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(err))
+	_, err = h.c.AddTasks(h.ctx, authorize(h.token, connect.NewRequest(&pb.AddTasksRequest{Ledger: "projects.demo.auto-load", Items: []*pb.NewTaskItem{{Content: "refused protected ledger"}}})))
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "%v", err)
+}
+
+func memoryGetTurns(t *testing.T) string {
+	t.Helper()
+	const tool = `{"id":"tool","type":"message","role":"assistant","model":"claude-x","stop_reason":"tool_use","content":[{"type":"tool_use","id":"memory-tool","name":"memory_get","input":{"path":"user.notes","name":"ordinary"}}],"usage":{"input_tokens":10,"output_tokens":4}}`
+	const done = `{"id":"done","type":"message","role":"assistant","model":"claude-x","stop_reason":"end_turn","content":[{"type":"text","text":"fundi memory done"}],"usage":{"input_tokens":10,"output_tokens":4}}`
+	path := filepath.Join(t.TempDir(), "memory-turns.ndjson")
+	assert.NewAborting(t).NoError(os.WriteFile(path, []byte(tool+"\n"+done+"\n"), 0600))
+	return path
+}
+
+func (h lifecycleHarness) waitFundiMemoryTool(t *testing.T, id, body string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	deadline := time.Now().Add(15 * time.Second)
+	for h.ctx.Err() == nil && time.Now().Before(deadline) {
+		history, err := h.c.GetHistory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetHistoryRequest{ChildId: id})))
+		ck.NoError(err)
+		var toolSeen, done bool
+		for _, ev := range history.Msg.GetEvents() {
+			for _, block := range ev.GetUserMessage().GetContent() {
+				if res := block.GetToolResult(); res != nil && res.GetToolUseId() == "memory-tool" {
+					for _, out := range res.GetContent() {
+						toolSeen = toolSeen || strings.Contains(out.GetText().GetText(), body)
+					}
+				}
+			}
+			if ev.GetAssistantMessage() != nil && strings.Contains(eventText(ev), "fundi memory done") {
+				done = true
+			}
+		}
+		if done {
+			ck.True(toolSeen, "missing real memory tool result")
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("scripted fundi memory tool turn did not finish for %s", id)
+}
+
+// Uses the Wave 2 CLI's advanced preview flags; run on the integrated head.
+func TestMemoryLifecyclePreviewHook(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newLifecycleHarness(t)
+	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "note", "approved hook marker")
+	mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "memory_put", map[string]any{"path": lifecyclePath, "name": "note", "body": "unapproved hook marker"})
+	before := h.onePending(t)
+	dir := t.TempDir()
+	run := func(args ...string) ([]byte, error) {
+		cmd := cliCmdIn(t, h.d, dir, append([]string{"memory", "render"}, args...)...)
+		writeProfileToken(t, dir, h.token)
+		return cmd.Output()
+	}
+	preview, err := run("--include-pending")
+	ck.NoError(err)
+	ck.StrContains(string(preview), before.GetPendingBody())
+	live, err := run("--format", "prompt")
+	ck.NoError(err)
+	ck.StrContains(string(live), before.GetLiveBody())
+	ck.NotStrContains(string(live), before.GetPendingBody())
+	stdout, err := run("--format", "prompt", "--include-pending")
+	var exit *exec.ExitError
+	ck.True(errors.As(err, &exit), "expected CLI refusal")
+	ck.NotStrContains(string(exit.Stderr), "unknown flag")
+	ck.StrContains(string(exit.Stderr), "--include-pending")
+	ck.Eq("", string(stdout))
+	ck.True(proto.Equal(before, h.onePending(t)), "CLI preview changed the stored proof")
+}
+
+func TestMemoryLifecycleFreshResumeClaudeWithoutMemoryTools(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newLifecycleHarness(t, "RAFIKI_PROXY_KINDS=none")
+	const marker = "instructions must not reach a toolless launch"
+	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "note", marker)
+	id := h.spawn(t, h.token, "claude", func(r *pb.SpawnRequest) { r.AppendSystemPrompt = "operator appendix remains" })
+	block := h.block(t, id)
+	ck.Eq(h.owner, block.OwnerUserID)
+	ck.False(block.Eligible)
+	ck.Eq("", block.Body)
+	launch := h.launch(t, id, "")
+	ck.False(strings.Contains(strings.Join(launch.argv, "\n"), "--mcp-config="), "no mounted Claude memory tools expected")
+	prompt, err := os.ReadFile(argvValue(launch.argv, "--append-system-prompt-file"))
+	ck.NoError(err)
+	ck.StrContains(string(prompt), "operator appendix remains")
+	ck.NotStrContains(string(prompt), marker)
+	ck.NotStrContains(string(prompt), "# Memory")
+}

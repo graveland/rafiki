@@ -756,6 +756,114 @@ see [Conversation tree → Cutover procedure](../reference/conversation-tree.md)
 Measured on a 3,583-conversation / 321,165-message database: 1 m 07 s to migrate
 and 49 s for the check, about 2 minutes of downtime, 63 MB peak RSS.
 
+## Protected memory cutover and rollback
+
+Migration 0084 is a stopped-writer **and** stopped-renderer cutover. Stop all
+`rafikid` processes, task and memory writers (including direct database jobs),
+and consumers that render from the database, including session hooks. Keep
+those paths stopped until migration succeeds and the guarded daemon is ready.
+Rehearse with a verified backup first. There is no supported mixed-version
+rollout: an old writer can overwrite a live body even while a review is pending.
+The stop order is the fence; a migration success, SDK capability probe, or
+Claude native-memory setting is not a substitute.
+
+With the fleet stopped, this read-only aggregate preflight uses the same key
+predicates as the migration. It counts all owners and includes tombstones;
+it does not print names, owners, or bodies.
+
+```sql
+SELECT count(*) FILTER (WHERE instruction AND valid_until IS NOT NULL) AS expiring_instructions,
+       count(*) FILTER (WHERE instruction) AS protected_instructions,
+       count(*) FILTER (WHERE anchor) AS protected_anchors
+FROM (
+  SELECT valid_until,
+         (path <@ 'user.auto-load' OR path ~ 'projects.*{1}.auto-load.*') AS instruction,
+         (path ~ 'projects.*{1}' AND name = 'identity') AS anchor
+  FROM conversations.memory
+) AS legacy;
+```
+
+Any nonzero count blocks the upgrade. Stop and obtain a separate operator
+decision before inspecting or resolving incompatible rows. Do not adopt,
+auto-convert, re-key, delete, or purge those rows to get the migration through.
+Run the upgraded `rafikid migrate` against the verified target, not the SQL file
+under `psql` autocommit (the migration depends on the transaction). Start only
+writers with the guards. If the deployment or capture gate has not yet passed,
+keep fresh full-body rendering off with `RAFIKI_DISABLE_MEMORY_AUTOLOAD=1`.
+
+### Claude request capture release gate
+
+Before relying on the managed native-memory disable flag or changing an
+interactive Claude profile's native-memory setting, verify the *effective*
+requests with the candidate `rafikid`, `rafiki`, and pinned Claude Code builds.
+Use a scratch daemon, scratch Claude profile and checkout, and a single
+synthetic marker for each source (native `MEMORY.md`, hook, saved launch block,
+and any diagnostic pending proposal). Use only a dedicated test credential
+if the upstream requires one. Do not point the recorder at production Claude
+profiles, prompts, or the production daemon.
+
+For each run choose an empty private record directory on local restricted
+storage. For an interactive launch the recorder can wrap the command:
+
+```sh
+umask 077
+records=$(mktemp -d "${TMPDIR:-/tmp}/rafiki-memory-record.XXXXXX")
+chmod 700 "$records"
+rafikid proxy record --listen 127.0.0.1:0 \
+  --upstream "$SCRATCH_UPSTREAM" --record-dir "$records" --exec 'rafiki claude'
+```
+
+For managed launches run the recorder without `--exec` and configure the
+scratch daemon's upstream to the announced loopback URL so the child still
+hits the *normal daemon proxy*. Point the recorder onward at the scratch
+upstream; do not route managed children around the daemon to make a test pass.
+Capture a first turn and a resumed turn in each applicable cell. Use the
+native-enabled control as a baseline, then repeat with native memory disabled
+(`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, and test the interactive
+`autoMemoryEnabled` setting if used). Do not assume either switch works merely
+because it appears in the environment or settings.
+
+| Launch | Global SessionStart hook | Release check |
+| --- | --- | --- |
+| Managed Claude with memory tools | Off, then installed | Eligible launch appendix appears once in `system`; the global hook does not add a second copy. Native directions and the native `MEMORY.md` marker are both absent when disabled. |
+| Interactive Claude | Off, then installed | No Rafiki hook block with the hook off. With it on, exactly one block in the intended Claude hook context, not promoted into a user-authored instruction. Check both native directions and the native file marker separately. |
+| Managed Claude without memory tools | Installed | No launch memory block and no hook fallback; no native directions or file marker when native memory is disabled. |
+| Same-id managed resume; fresh eligible launch after an approval | Installed | Resume keeps its original block; fresh launch has the newly approved marker. Pending preview text never appears in either request. |
+| Interactive Claude with the daemon unavailable | Installed | Hook fails quiet: no partial instructions or diagnostics on hook stdout. Native-memory behavior follows the independent Claude setting. |
+
+Retain only a sanitised matrix of versions, modes, request positions, marker
+counts, and pass/fail. Treat raw HTTP recordings as secret-bearing even when
+known credential headers are digested: bodies and other metadata may contain
+private data. No raw captures in commits, tickets, chat, or build artifacts.
+Automated fake-provider acceptance is not evidence that the real Claude client
+obeys this matrix.
+
+### Roll back without dropping review state
+
+For a rendering incident, stop renderers and restart **only guarded writers**
+with `RAFIKI_DISABLE_MEMORY_AUTOLOAD=1` while investigating. That switch stops
+new consumption of full instruction bodies and identity mappings (including
+hook and preview render); proposals, guards, and approval still work. Running
+children are unchanged and a resume retains its saved launch bytes. Start a
+fresh session to recover from text already in a saved artifact.
+
+For a binary rollback, stop all new writers and renderers first and keep
+full-body rendering off, including hooks, before any old writer is allowed.
+Preserve pending and recorded lifecycle state. The down migration refuses live
+protected keys and recorded lifecycle state, including pending/review records,
+stamped ordinary deletions, and rename batches. A manual down does not update
+migration bookkeeping; it is not a routine recovery procedure. If it refuses,
+keep the guarded build with rendering off or obtain a separate operator
+decision, which may require restoring a verified backup. Never clear lifecycle
+state or purge tombstones to force a downgrade. Old protected tombstones also
+block a later upgrade's preflight.
+
+To roll back the Claude-specific cutover, disable the global Rafiki hook in the
+affected profile and restore its previous native-memory setting, including
+removing the disabling environment override in the launch configuration where
+applicable. Verify in a fresh session. Re-enabling native memory must not
+re-enable database auto-load or permit old database writers.
+
 ## Production checklist
 
 - [ ] Postgres ≥ 15 with `vector` and `pg_textsearch`; the daemon's role is not a superuser
