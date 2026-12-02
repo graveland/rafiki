@@ -4,12 +4,13 @@ import base64
 import datetime
 import json
 import threading
+import warnings
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from rafiki import Client, ConnectError, control_pb as pb
+from rafiki import Client, ConnectError, RafikiMemoryReviewWarning, control_pb as pb
 from rafiki.connect import EPOCH, EPOCH_HEADER
 
 
@@ -297,17 +298,132 @@ def test_child_credential_does_not_gain_authority_from_child_profile(wire):
     assert_requests(seen, [("RenderMemory", {"section": "auto-load"})])
 
 
-# Every SDK memory write chooses its transport path separately. Exercise both
-# a response lost after the request was read and an explicit 503 Connect error.
+REVIEW_REMINDER = "Saved. This entry takes effect only after the user approves it; tell the user."
+PENDING = "MEMORY_REVIEW_DISPOSITION_PENDING"
+INSTRUCTION = "user.auto-load"
+ORDINARY = "user.work"
+PROPOSAL = "unapproved proposal text"
+KEY = {"path": INSTRUCTION, "name": "m"}
+TRANSFER = {"fromPath": ORDINARY, "fromName": "m", "toPath": INSTRUCTION, "toName": "m"}
+
+
+@pytest.mark.parametrize("full_receipt", [False, True], ids=["legacy", "receipt"])
+@pytest.mark.parametrize("outcome", ["pending", "absent", "live", "disconnect", "unavailable"])
+@pytest.mark.parametrize("verb,args,kwargs,rpc,payload,response_cls", [
+    pytest.param("put", (INSTRUCTION, "m", PROPOSAL), {"meta": {"tag": "x"}, "valid_until": TIME},
+                 "PutMemory", {**KEY, "body": PROPOSAL, "metaJson": '{"tag": "x"}', "validUntil": "2026-12-02T12:13:14.125000Z"},
+                 pb.PutMemoryResponse, id="put"),
+    pytest.param("put", (INSTRUCTION, "m", PROPOSAL), {"expect_version": 0},
+                 "PutMemoryGuarded", {**KEY, "body": PROPOSAL, "expectVersion": "0"},
+                 pb.PutMemoryResponse, id="put-guarded-create"),
+    pytest.param("put", (INSTRUCTION, "m", PROPOSAL), {"expect_version": GEN, "expect_memory_id": "id"},
+                 "PutMemoryGuarded", {**KEY, "body": PROPOSAL, "expectVersion": str(GEN), "expectMemoryId": "id"},
+                 pb.PutMemoryResponse, id="put-guarded-update"),
+    pytest.param("edit", (INSTRUCTION, "m", "old", PROPOSAL), {},
+                 "EditMemory", {**KEY, "oldString": "old", "newString": PROPOSAL},
+                 pb.EditMemoryResponse, id="edit"),
+    pytest.param("append", (INSTRUCTION, "m", PROPOSAL), {},
+                 "AppendMemory", {**KEY, "text": PROPOSAL}, pb.AppendMemoryResponse, id="append"),
+    pytest.param("delete", (INSTRUCTION, "m"), {}, "DeleteMemory", KEY, pb.DeleteMemoryResponse, id="delete"),
+    pytest.param("move", (ORDINARY, "m", INSTRUCTION, "m"), {"expect_source_id": "id"},
+                 "MoveMemory", {**TRANSFER, "expectSourceId": "id"}, pb.MoveMemoryResponse, id="move-in"),
+    pytest.param("move", (ORDINARY, "m", INSTRUCTION, "m"), {},
+                 "MoveMemory", TRANSFER, pb.MoveMemoryResponse, id="move-unguarded"),
+    pytest.param("copy", (ORDINARY, "m", INSTRUCTION, "m"), {},
+                 "CopyMemory", TRANSFER, pb.CopyMemoryResponse, id="copy-in"),
+    pytest.param("copy", (INSTRUCTION, "m", ORDINARY, "m"), {},
+                 "CopyMemory", {**TRANSFER, "fromPath": INSTRUCTION, "toPath": ORDINARY},
+                 pb.CopyMemoryResponse, id="copy-out"),
+])
+def test_memory_mutation_receipts(wire, verb, args, kwargs, rpc, payload, response_cls, full_receipt, outcome):
+    # These are transport fixtures, not a daemon policy emulator: only the
+    # response indicates review, even when a key looks like an instruction.
+    c, seen, reply = wire
+    invoke = getattr(c, f"memory_{verb}" + ("_result" if full_receipt else ""))
+    pending = outcome == "pending"
+    disposition = {
+        "pending": PENDING, "live": "MEMORY_REVIEW_DISPOSITION_UNSPECIFIED",
+    }.get(outcome)
+    body, expected = {}, {}
+    row = None
+    if verb != "delete":
+        live = {"id": "id", "path": payload.get("toPath", INSTRUCTION), "name": "m", "body": "live text"}
+        body["memory"] = live
+        row = expected["memory"] = pb.MemoryRow.from_dict(live)
+    if disposition is not None:
+        body["reviewDisposition"] = expected["review_disposition"] = disposition
+    if outcome == "live" and verb in ("delete", "move"):
+        body["batchId"] = expected["batch_id"] = "tombstone-batch"
+    if outcome == "disconnect":
+        reply.append((None, None))
+    elif outcome == "unavailable":
+        reply.append((503, {"code": "unavailable", "message": "reply unavailable"}))
+    else:
+        reply.append((200, body))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if outcome in ("disconnect", "unavailable"):
+            with pytest.raises(ConnectError) as exc:
+                invoke(*args, **kwargs)
+            assert exc.value.code == "unavailable"
+            assert exc.value.status == (None if outcome == "disconnect" else 503)
+        else:
+            result = invoke(*args, **kwargs)
+            if full_receipt:
+                assert result == response_cls(**expected)
+                assert result.to_dict() == body  # absent fields stay absent
+            elif row is None:
+                assert result is None
+            else:
+                assert isinstance(result, pb.MemoryRow) and result == row
+
+    assert [(w.category, str(w.message)) for w in caught] == (
+        [(RafikiMemoryReviewWarning, REVIEW_REMINDER)] if pending and not full_receipt else []
+    )
+    assert_requests(seen, [(rpc, payload)])
+
+
+@pytest.mark.parametrize("method", ["memory_put", "memory_put_result"])
+def test_guarded_put_does_not_fall_back_on_old_daemon(wire, method):
+    c, seen, reply = wire
+    reply.append((404, {"code": "unimplemented", "message": "unknown procedure"}))
+    with pytest.raises(ConnectError) as exc:
+        getattr(c, method)(INSTRUCTION, "m", PROPOSAL, expect_version=0)
+    assert exc.value.code == "unimplemented"
+    assert_requests(seen, [("PutMemoryGuarded", {**KEY, "body": PROPOSAL, "expectVersion": "0"})])
+
+
+def test_legacy_pending_warning_does_not_echo_caller_source(wire):
+    c, seen, reply = wire
+    reply.append((200, {"reviewDisposition": PENDING}))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RafikiMemoryReviewWarning)
+        assert c.memory_append(INSTRUCTION, "m", "literal private proposal") is None
+    warning, = caught
+    rendered = warnings.formatwarning(warning.message, warning.category, warning.filename, warning.lineno)
+    assert f"RafikiMemoryReviewWarning: {REVIEW_REMINDER}" in rendered
+    assert "literal private proposal" not in rendered
+    assert_requests(seen, [("AppendMemory", {**KEY, "text": "literal private proposal"})])
+
+
+def test_warning_filter_error_is_after_the_mutation(wire):
+    c, seen, reply = wire
+    reply.extend([(200, {"reviewDisposition": PENDING}), (200, {"reviewDisposition": PENDING})])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RafikiMemoryReviewWarning)
+        with pytest.raises(RafikiMemoryReviewWarning) as exc:
+            c.memory_delete(INSTRUCTION, "m")
+        assert str(exc.value) == REVIEW_REMINDER
+        assert_requests(seen, [("DeleteMemory", KEY)])
+        receipt = c.memory_delete_result(INSTRUCTION, "m2")
+        assert receipt.review_disposition == PENDING
+    assert_requests(seen, [("DeleteMemory", KEY), ("DeleteMemory", {**KEY, "name": "m2"})])
+
+
+# Pin the same single-attempt behavior for the remaining SDK memory writes.
 @pytest.mark.parametrize("failure", ["disconnect", "unavailable"])
 @pytest.mark.parametrize("invoke,probes,rpc", [
-    pytest.param(lambda c: c.memory_put("user.work", "m", "text"), (), "PutMemory", id="put"),
-    pytest.param(lambda c: c.memory_put("user.work", "m", "text", expect_version=0), (), "PutMemoryGuarded", id="guarded-put"),
-    pytest.param(lambda c: c.memory_edit("user.work", "m", "old", "new"), (), "EditMemory", id="edit"),
-    pytest.param(lambda c: c.memory_append("user.work", "m", "more"), (), "AppendMemory", id="append"),
-    pytest.param(lambda c: c.memory_delete("user.work", "m"), (), "DeleteMemory", id="delete"),
-    pytest.param(lambda c: c.memory_move("user.work", "m", "user.other", "m"), (), "MoveMemory", id="move"),
-    pytest.param(lambda c: c.memory_copy("user.work", "m", "user.other", "m"), (), "CopyMemory", id="copy"),
     pytest.param(lambda c: c.memory_verify("user.work", "m"), (), "VerifyMemory", id="verify"),
     pytest.param(lambda c: c.approve_memory("m", **PROOF), (), "ApproveMemory", id="approve"),
     pytest.param(lambda c: c.reject_memory("m", **PROOF), (), "RejectMemory", id="reject"),
@@ -320,7 +436,7 @@ def test_child_credential_does_not_gain_authority_from_child_profile(wire):
     pytest.param(lambda c: c.memory_delete_ids_result(["m"]), (), "DeleteMemories", id="delete-ids-result"),
     pytest.param(lambda c: c.memory_delete_ids_result(["m"], lift_caps=True), ("ListPendingMemories",), "DeleteMemories", id="lifted-bulk"),
 ])
-def test_all_memory_mutations_are_single_attempt(wire, failure, invoke, probes, rpc):
+def test_other_memory_mutations_are_single_attempt(wire, failure, invoke, probes, rpc):
     c, seen, reply = wire
     reply.extend((200, {}) for _ in probes)
     reply.append((None, None) if failure == "disconnect" else (503, {

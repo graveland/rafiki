@@ -652,3 +652,34 @@ requests, and say nothing about older writers elsewhere. Use a stable upgraded
 endpoint, never a mixed-version pool. Drain all old writers and renderers
 before enabling the new behavior; the stopped-writer fence is mandatory. A successful legacy delete is not proof of cap
 enforcement or a restorable batch.
+
+### Single-memory mutation receipts
+
+Prefer `memory_put_result`, `memory_edit_result`, `memory_append_result`,
+`memory_delete_result`, `memory_move_result`, and `memory_copy_result` when you
+need to report what happened. Each takes the same arguments as its legacy
+method (`memory_put_result` also selects `PutMemoryGuarded` when a guard is
+supplied). Call it **instead of** the legacy method, not after it. It makes one
+mutation and returns the generated response without emitting a review warning.
+Check `review_disposition` separately from any `memory` row or `batch_id`.
+`None` means the field was absent, as on older daemons and ordinary live writes;
+it is not proof that the daemon supports review. A pending receipt does not
+contain the proposed text; any memory row it returns is not the proposal.
+
+```python
+from rafiki import control_pb
+
+receipt = c.memory_append_result("user.auto-load", "instructions", "new instruction")
+if receipt.review_disposition == control_pb.MemoryReviewDisposition.MEMORY_REVIEW_DISPOSITION_PENDING:
+    print("Saved. This entry takes effect only after the user approves it; tell the user.")
+```
+
+Legacy put, edit, append, move, and copy still return only the response's
+`memory`; `memory_delete` still returns `None`. On an explicit `PENDING`
+response they emit a best-effort `rafiki.RafikiMemoryReviewWarning` with the
+fixed reminder above. Python warning filters can suppress it (including
+repeat suppression) or turn it into an exception (`-W error` or an `error`
+filter). That exception is raised **after** the daemon saved the proposal;
+it does not roll back the side effect. Do not retry the write or call the
+receipt method to recover the discarded receipt. Use the full receipt on the
+first call when handling pending review must not depend on warning filters.

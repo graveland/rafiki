@@ -226,6 +226,21 @@ class RafikiResumeWarning(UserWarning):
     """A non-fatal relaunch diagnostic from ``ResumeResponse.warnings``."""
 
 
+class RafikiMemoryReviewWarning(UserWarning):
+    """A legacy memory mutation saved a proposal that requires user approval."""
+
+
+def _warn_if_memory_pending(disposition: str | None) -> None:
+    if disposition == _gen.control_pb.MemoryReviewDisposition.MEMORY_REVIEW_DISPOSITION_PENDING:
+        # Point to the legacy wrapper, not the caller's source line: the latter
+        # might contain literal proposal text that warning formatting would echo.
+        warnings.warn(
+            "Saved. This entry takes effect only after the user approves it; tell the user.",
+            RafikiMemoryReviewWarning,
+            stacklevel=2,
+        )
+
+
 class Client:
     """A Connect client for rafiki's control plane. See the module docstring
     for the three constructors."""
@@ -1125,7 +1140,22 @@ class Client:
         recreated row, even if its version matches. Explicit version zero with
         no ID creates only. A positive version alone cannot detect a replacement
         at the same version. Supplying either guard uses the guarded RPC without
-        falling back on older daemons; the guarded RPC requires a version."""
+        falling back on older daemons; the guarded RPC requires a version.
+        Use :meth:`memory_put_result` to inspect the review disposition."""
+        result = self.memory_put_result(
+            path, name, body, meta, expect_version=expect_version,
+            expect_memory_id=expect_memory_id, valid_until=valid_until,
+        )
+        _warn_if_memory_pending(result.review_disposition)
+        return result.memory
+
+    def memory_put_result(
+        self, path: str, name: str, body: str, meta=None, *,
+        expect_version: "int | None" = None,
+        expect_memory_id: "str | None" = None,
+        valid_until: "datetime.datetime | None" = None,
+    ) -> _gen.control_pb.PutMemoryResponse:
+        """Save as in :meth:`memory_put`, returning the full receipt without a warning."""
         req = _gen.control_pb.PutMemoryRequest(
             path=path, name=name, body=body, meta_json="" if meta is None else json.dumps(meta),
             expect_version=expect_version, expect_memory_id=expect_memory_id, valid_until=valid_until,
@@ -1133,22 +1163,54 @@ class Client:
         method = "PutMemory"
         if expect_memory_id is not None or expect_version is not None:
             method = "PutMemoryGuarded"
-        return self._call_memory_once(method, req, _gen.control_pb.PutMemoryResponse).memory
+        return self._call_memory_once(method, req, _gen.control_pb.PutMemoryResponse)
 
     def memory_delete(self, path: str, name: str) -> None:
-        """Tombstone one of the caller's memories."""
+        """Tombstone one of the caller's memories.
+
+        Use :meth:`memory_delete_result` to inspect the review disposition.
+        """
+        result = self.memory_delete_result(path, name)
+        _warn_if_memory_pending(result.review_disposition)
+
+    def memory_delete_result(
+        self, path: str, name: str,
+    ) -> _gen.control_pb.DeleteMemoryResponse:
+        """Mutate as in :meth:`memory_delete`, returning the full receipt without a warning."""
         req = _gen.control_pb.DeleteMemoryRequest(path=path, name=name)
-        self._call_memory_once("DeleteMemory", req, _gen.control_pb.DeleteMemoryResponse)
+        return self._call_memory_once("DeleteMemory", req, _gen.control_pb.DeleteMemoryResponse)
 
     def memory_edit(self, path: str, name: str, old_string: str, new_string: str) -> _gen.control_pb.MemoryRow:
-        """Replace one exact, unique substring atomically."""
+        """Replace one exact, unique substring atomically.
+
+        Use :meth:`memory_edit_result` to inspect the review disposition.
+        """
+        result = self.memory_edit_result(path, name, old_string, new_string)
+        _warn_if_memory_pending(result.review_disposition)
+        return result.memory
+
+    def memory_edit_result(
+        self, path: str, name: str, old_string: str, new_string: str,
+    ) -> _gen.control_pb.EditMemoryResponse:
+        """Mutate as in :meth:`memory_edit`, returning the full receipt without a warning."""
         req = _gen.control_pb.EditMemoryRequest(path=path, name=name, old_string=old_string, new_string=new_string)
-        return self._call_memory_once("EditMemory", req, _gen.control_pb.EditMemoryResponse).memory
+        return self._call_memory_once("EditMemory", req, _gen.control_pb.EditMemoryResponse)
 
     def memory_append(self, path: str, name: str, text: str) -> _gen.control_pb.MemoryRow:
-        """Append text atomically, creating the memory if absent."""
+        """Append text atomically, creating the memory if absent.
+
+        Use :meth:`memory_append_result` to inspect the review disposition.
+        """
+        result = self.memory_append_result(path, name, text)
+        _warn_if_memory_pending(result.review_disposition)
+        return result.memory
+
+    def memory_append_result(
+        self, path: str, name: str, text: str,
+    ) -> _gen.control_pb.AppendMemoryResponse:
+        """Mutate as in :meth:`memory_append`, returning the full receipt without a warning."""
         req = _gen.control_pb.AppendMemoryRequest(path=path, name=name, text=text)
-        return self._call_memory_once("AppendMemory", req, _gen.control_pb.AppendMemoryResponse).memory
+        return self._call_memory_once("AppendMemory", req, _gen.control_pb.AppendMemoryResponse)
 
     def memory_verify(self, path: str, name: str) -> _gen.control_pb.MemoryRow:
         """Refresh verification without changing the body or version."""
@@ -1187,17 +1249,40 @@ class Client:
         self, from_path: str, from_name: str, to_path: str, to_name: str,
         *, expect_source_id: "str | None" = None,
     ) -> _gen.control_pb.MemoryRow:
-        """Move a memory to an unused destination, optionally guarding its source UUID."""
+        """Move a memory to an unused destination, optionally guarding its source UUID.
+
+        Use :meth:`memory_move_result` to inspect the review disposition.
+        """
+        result = self.memory_move_result(from_path, from_name, to_path, to_name, expect_source_id=expect_source_id)
+        _warn_if_memory_pending(result.review_disposition)
+        return result.memory
+
+    def memory_move_result(
+        self, from_path: str, from_name: str, to_path: str, to_name: str,
+        *, expect_source_id: "str | None" = None,
+    ) -> _gen.control_pb.MoveMemoryResponse:
+        """Move as in :meth:`memory_move`, returning the full receipt without a warning."""
         req = _gen.control_pb.MoveMemoryRequest(
             from_path=from_path, from_name=from_name, to_path=to_path, to_name=to_name,
             expect_source_id=expect_source_id,
         )
-        return self._call_memory_once("MoveMemory", req, _gen.control_pb.MoveMemoryResponse).memory
+        return self._call_memory_once("MoveMemory", req, _gen.control_pb.MoveMemoryResponse)
 
     def memory_copy(self, from_path: str, from_name: str, to_path: str, to_name: str) -> _gen.control_pb.MemoryRow:
-        """Copy a memory to an unused destination."""
+        """Copy a memory to an unused destination.
+
+        Use :meth:`memory_copy_result` to inspect the review disposition.
+        """
+        result = self.memory_copy_result(from_path, from_name, to_path, to_name)
+        _warn_if_memory_pending(result.review_disposition)
+        return result.memory
+
+    def memory_copy_result(
+        self, from_path: str, from_name: str, to_path: str, to_name: str,
+    ) -> _gen.control_pb.CopyMemoryResponse:
+        """Mutate as in :meth:`memory_copy`, returning the full receipt without a warning."""
         req = _gen.control_pb.CopyMemoryRequest(from_path=from_path, from_name=from_name, to_path=to_path, to_name=to_name)
-        return self._call_memory_once("CopyMemory", req, _gen.control_pb.CopyMemoryResponse).memory
+        return self._call_memory_once("CopyMemory", req, _gen.control_pb.CopyMemoryResponse)
 
     def memory_delete_tree(
         self, path: str, *, expect_count: int, lift_caps: bool | None = None,
