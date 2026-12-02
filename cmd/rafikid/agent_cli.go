@@ -794,7 +794,7 @@ const cliDefaultModel = "anthropic/haiku-latest"
 // brief's upstream rules: a rafiki proxy (--proxy-url/-token or
 // RAFIKI_URL/RAFIKI_TOKEN) wins when set, registered as BOTH
 // anthropic and openrouter (the proxy does the OpenRouter routing itself);
-// else ANTHROPIC_API_KEY direct to Anthropic, registered as Anthropic only.
+// else ANTHROPIC_API_KEY for the native Anthropic sender.
 // Returns whether the resolved upstream is proxied, for checkModelServable's
 // slash/tilde preflight.
 func resolveUpstream(proxyURL, proxyToken string) (*llm.Client, bool, error) {
@@ -822,19 +822,17 @@ func resolveUpstream(proxyURL, proxyToken string) (*llm.Client, bool, error) {
 	if key == "" {
 		return nil, false, errors.New("agent analyze: no --proxy-url/RAFIKI_URL configured and ANTHROPIC_API_KEY unset")
 	}
-	sender, err := llm.SenderForKey(providers.Provider{Name: "anthropic", Kind: providers.KindAnthropic}, key, nil)
-	if err != nil {
-		return nil, false, fmt.Errorf("anthropic sender: %w", err)
-	}
 	prov, err := providers.Load(paths.ProvidersFile())
 	if err != nil {
 		return nil, false, fmt.Errorf("load providers: %w", err)
 	}
-	client, err := llm.NewClient(
-		llm.WithProviders(prov),
-		llm.WithProviderSender("anthropic", sender),
-		llm.WithDefaultModel(cliDefaultModel),
-	)
+	opts := []llm.ClientOption{llm.WithProviders(prov), llm.WithDefaultModel(cliDefaultModel)}
+	if sender, err := nativeAnthropicSender(prov, key); err != nil {
+		return nil, false, fmt.Errorf("anthropic sender: %w", err)
+	} else if sender != nil {
+		opts = append(opts, llm.WithProviderSender("anthropic", sender))
+	}
+	client, err := llm.NewClient(opts...)
 	return client, false, err
 }
 

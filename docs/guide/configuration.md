@@ -238,11 +238,14 @@ to that face) as well as the in-process senders; a trailing slash is trimmed, as
 the senders trim it, and with no `base_url` declared the face forwards to
 `https://api.anthropic.com` exactly as before.
 
-The credential does **not** follow the same path: the face sends
-`ANTHROPIC_API_KEY` (the daemon's own key) on every request it forwards and
-never reads the provider's `api_key_env`. Pointing the face at a gateway
-therefore means putting that gateway's key in `ANTHROPIC_API_KEY`, even if the
-provider entry names a different variable for its senders.
+The Messages face keeps `ANTHROPIC_API_KEY` for requests not using passthrough
+auth, regardless of `api_key_env`. The face's internal client (used by recall
+summaries) and direct `rafikid agent analyze` also use `ANTHROPIC_API_KEY` for
+the native sender, but take its transport settings, including `session_header`,
+from the registry. If the `anthropic` entry is assigned a different `kind`,
+these internal clients use that kind's registry sender and credentials rather
+than overriding it with the native credential. The Messages face's own
+authentication rules are unchanged.
 
 ## OpenAI Responses providers
 

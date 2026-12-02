@@ -290,19 +290,12 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	// no-ops on a nil receiver.
 	quotaStore := quota.NewStore(pool)
 
-	// SenderForKey (not a hand-rolled anthropic.NewClient) so this client gets
-	// the same base URL, headers, and OpenRouter session-id transport as every
-	// other sender in the codebase — a second copy here previously drifted:
-	// it duplicated the three OpenRouter headers by hand and predated
-	// x-session-id entirely.
-	anthropicSender, err := llm.SenderForKey(providers.Provider{Name: "anthropic", Kind: providers.KindAnthropic}, anthropicKey, nil)
-	if err != nil {
+	set := providersOrDefault(opts.Providers)
+	llmOpts := []llm.ClientOption{llm.WithProviders(set), llm.WithLogger(logger)}
+	if sender, err := nativeAnthropicSender(set, anthropicKey); err != nil {
 		return nil, fmt.Errorf("build anthropic sender: %w", err)
-	}
-	llmOpts := []llm.ClientOption{
-		llm.WithProviders(providersOrDefault(opts.Providers)),
-		llm.WithProviderSender("anthropic", anthropicSender),
-		llm.WithLogger(logger),
+	} else if sender != nil {
+		llmOpts = append(llmOpts, llm.WithProviderSender("anthropic", sender))
 	}
 	if defaultModel != "" {
 		llmOpts = append(llmOpts, llm.WithDefaultModel(defaultModel))
@@ -356,7 +349,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	// provider-local id up raw, and a Responses-kind model's row (recorded bare,
 	// "gpt-6.1-sol", or provider-qualified, "oa/gpt-6.1-sol") logs no cost at all
 	// for a turn that spent real money.
-	messages.SetProviders(providersOrDefault(opts.Providers))
+	messages.SetProviders(set)
 	if openrouterKey != "" {
 		messages.SetFallback(openrouterKey, "https://openrouter.ai/api", client.Breaker("anthropic"))
 	}
@@ -619,14 +612,6 @@ const anthropicDefaultBaseURL = "https://api.anthropic.com"
 // the configured "anthropic" provider's base_url when it is set, and the
 // public Anthropic API otherwise.
 //
-// This face was the ONE anthropic path that ignored base_url: every sender
-// honours it (llm.SenderForKey), so an operator pointing [providers.anthropic]
-// at an Anthropic-compatible endpoint — a Fireworks-style gateway, a local
-// stand-in — got that endpoint for fundi children and api.anthropic.com here,
-// on the face every claude child talks through. One provider-config path
-// decides both now, so a declared base_url cannot mean two things in one
-// daemon.
-//
 // The trailing slash is trimmed exactly as every sender trims it
 // (pkg/llm's senders do `strings.TrimRight(base, "/")`), because the face
 // appends "/v1/messages" to the result: without this, `base_url =
@@ -636,8 +621,8 @@ const anthropicDefaultBaseURL = "https://api.anthropic.com"
 //
 // RULING (task 3.1 review): the CREDENTIAL is deliberately NOT resolved
 // through the provider here. The face sends ANTHROPIC_API_KEY (p.apiKey) on
-// every request it forwards, while a sender reads the provider's api_key_env;
-// the face's passthrough-auth path also keys off p.apiKey. Resolving the key
+// non-passthrough request it forwards. That is also the key the face's
+// internal client uses for native Anthropic. Resolving the face's key
 // through the provider would change credential behaviour for every request on
 // this face, which is outside this change — an operator pointing the face at a
 // gateway puts the key in ANTHROPIC_API_KEY, and that is stated in the docs.
@@ -651,6 +636,21 @@ func messagesUpstreamURL(set *providers.Set) string {
 		return strings.TrimRight(p.BaseURL, "/")
 	}
 	return anthropicDefaultBaseURL
+}
+
+// nativeAnthropicSender overrides only the native Anthropic credential, not
+// transport options such as base_url or session_header. If an operator reuses
+// the name for another kind, leave its sender (and credentials) to the registry.
+// An absent entry retains the legacy native sender without changing the registry.
+func nativeAnthropicSender(set *providers.Set, key string) (llm.Sender, error) {
+	p, ok := set.Get("anthropic")
+	if !ok {
+		p, _ = providers.Default().Get("anthropic")
+	}
+	if p.Kind != providers.KindAnthropic {
+		return nil, nil
+	}
+	return llm.SenderForKey(p, key, nil)
 }
 
 // providersOrDefault returns set when non-nil, otherwise providers.Default().

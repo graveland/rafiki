@@ -351,9 +351,11 @@ draft):
   surprise than an actionable error.
 
 **Upstream:** a rafiki proxy (`--proxy-url`/`--proxy-token`, or
-`RAFIKI_URL`/`RAFIKI_TOKEN`) wins if set; otherwise
-`ANTHROPIC_API_KEY` goes direct to Anthropic. Direct-to-Anthropic can only
-serve concrete Anthropic ids — any OpenRouter-native id (a `provider/model`
+`RAFIKI_URL`/`RAFIKI_TOKEN`) wins if set and uses only the proxy bearer token
+for that request. Otherwise `ANTHROPIC_API_KEY` is required; the native
+Anthropic sender uses `[providers.anthropic].base_url` and `session_header`
+when configured, with the public Anthropic URL as the default. The direct path
+only preflights concrete Anthropic ids — any OpenRouter-native id (a `provider/model`
 slash id, or a `~`-prefixed catalog alias) fails fast with an actionable
 error *before* any per-conversation work starts, rather than mid-batch.
 
