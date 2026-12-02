@@ -149,7 +149,7 @@ func (s *Store) searchBM25Memory(ctx context.Context, q recall.SearchQuery, limi
 	queryExpr := "m.body <@> to_bm25query(" + b.arg(q.Text) + ", '" + bm25IndexMemory + "')"
 	b.WriteString(`SELECT m.id::text, m.path::text, m.name, m.updated_at, m.verified_at, m.valid_until, m.body
 		FROM conversations.memory m
-		WHERE m.owner_user_id = ` + b.arg(q.MemoryOwner) + `::uuid AND m.deleted_at IS NULL
+		WHERE m.owner_user_id = ` + b.arg(q.MemoryOwner) + `::uuid AND m.deleted_at IS NULL AND (m.published OR m.pending_body IS NULL)
 		  AND ` + queryExpr + ` < 0`)
 	memoryFilters(&b, q)
 	b.WriteString(` ORDER BY ` + queryExpr + ` LIMIT ` + strconv.Itoa(limit))
@@ -256,7 +256,7 @@ func (s *Store) searchVectorMemory(ctx context.Context, q recall.SearchQuery, mo
 		FROM conversations.memory m
 		WHERE m.embedding_model = ` + quoteLiteral(model) + `
 		  AND m.embedding IS NOT NULL
-		  AND m.deleted_at IS NULL
+		  AND m.deleted_at IS NULL AND (m.published OR m.pending_body IS NULL)
 		  AND m.owner_user_id = ` + b.arg(q.MemoryOwner) + `::uuid`)
 	memoryFilters(&b, q)
 	b.WriteString(` ORDER BY ` + vecDistance(&b, "m", dims, vec) + ` LIMIT ` + strconv.Itoa(limit))

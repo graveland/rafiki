@@ -168,7 +168,8 @@ type MemoryKey struct{ Path, Name string }
 
 // Memory is one curated memory document.
 type Memory struct {
-	Truncated               bool // A paged tree row reduced to fit the page budget.
+	ReviewDisposition       ReviewDisposition // Write receipt; Body remains the live body.
+	Truncated               bool              // A paged tree row reduced to fit the page budget.
 	ID                      string
 	OwnerUserID             string
 	Path                    string

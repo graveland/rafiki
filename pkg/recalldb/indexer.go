@@ -262,7 +262,7 @@ func (s *Store) PendingEmbeds(ctx context.Context, model string, limit int) ([]r
 func (s *Store) pendingMemoryEmbeds(ctx context.Context, model string, per int) ([]recall.EmbedItem, error) {
 	rows, err := s.pool.Query(ctx, `SELECT m.id::text, m.path::text, m.name, m.body
 		FROM conversations.memory m
-		WHERE (m.embedding IS NULL OR m.embedding_model IS DISTINCT FROM $1) AND m.deleted_at IS NULL
+		WHERE (m.embedding IS NULL OR m.embedding_model IS DISTINCT FROM $1) AND m.deleted_at IS NULL AND m.published
 		ORDER BY m.updated_at
 		LIMIT $2`, model, per)
 	if err != nil {
@@ -345,7 +345,7 @@ func (s *Store) pendingWindowEmbeds(ctx context.Context, model string, per int) 
 }
 
 // SetEmbeddings writes one transaction of (row, vector) pairs, table chosen
-// per item's source. The write is not guarded against concurrent tail
+// per item's source. Conversation writes are not guarded against concurrent tail
 // updates: a window re-extracted mid-embed would get its fresh embedding
 // overwritten with a vector of the slightly older text, and stays that way
 // until its next text change clears the embedding again. updated_at is not
@@ -372,8 +372,13 @@ func (s *Store) SetEmbeddings(ctx context.Context, model string, items []recall.
 		default:
 			return errors.New("recalldb: unknown embed source " + strconv.Quote(string(it.Source)))
 		}
-		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET embedding = $2::vector, embedding_model = $3
-			WHERE id = $1::uuid`, it.ID, vecText(vecs[i]), model); err != nil {
+		predicate := `id = $1::uuid`
+		args := []any{it.ID, vecText(vecs[i]), model}
+		if it.Source == recall.SourceMemory {
+			predicate += ` AND deleted_at IS NULL AND published AND (path::text || '/' || name || chr(10) || chr(10) || body) COLLATE "C" = $4`
+			args = append(args, it.Text)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET embedding = $2::vector, embedding_model = $3 WHERE `+predicate, args...); err != nil {
 			return err
 		}
 	}

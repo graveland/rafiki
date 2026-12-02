@@ -20,7 +20,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/recall"
@@ -257,10 +256,6 @@ func mapMemoryWriteError(err error) error {
 	return err
 }
 
-func lockMemory(ctx context.Context, tx pgx.Tx, owner, path, name string) (recall.Memory, error) {
-	return scanMemory(tx.QueryRow(ctx, `SELECT `+memoryColumns+` FROM conversations.memory WHERE `+memoryKey+` FOR UPDATE`, owner, path, name))
-}
-
 func (s *Store) memoryTx(ctx context.Context, fn func(pgx.Tx) (recall.Memory, error)) (recall.Memory, error) {
 	var out recall.Memory
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
@@ -272,130 +267,6 @@ func (s *Store) memoryTx(ctx context.Context, fn func(pgx.Tx) (recall.Memory, er
 		return recall.Memory{}, err
 	}
 	return out, nil
-}
-
-// PutMemory writes on the live key, optionally checking the locked row's ID and version.
-func (s *Store) PutMemory(ctx context.Context, owner string, m recall.Memory, o recall.PutOpts) (recall.Memory, error) {
-	if err := validMemoryKey(owner, m.Path, m.Name); err != nil {
-		return recall.Memory{}, err
-	}
-	if err := checkMemorySize(len(m.Body)); err != nil {
-		return recall.Memory{}, err
-	}
-	if err := recall.ValidWritePath(m.Path); err != nil {
-		return recall.Memory{}, err
-	}
-	var expected uuid.UUID
-	if o.ExpectMemoryID != nil {
-		var err error
-		expected, err = uuid.Parse(*o.ExpectMemoryID)
-		if err != nil {
-			return recall.Memory{}, recall.ErrMemoryID
-		}
-	}
-	m.Version = 1
-	if o.ExpectVersion == nil && o.ExpectMemoryID == nil {
-		return writeMemory(ctx, s.pool, memoryUpsert, owner, m, o.Writer)
-	}
-	return s.memoryTx(ctx, func(tx pgx.Tx) (recall.Memory, error) {
-		current, err := lockMemory(ctx, tx, owner, m.Path, m.Name)
-		missing := errors.Is(err, recall.ErrNotFound)
-		if err != nil && !missing {
-			return recall.Memory{}, err
-		}
-		if o.ExpectMemoryID != nil && (missing || current.ID != expected.String()) {
-			return recall.Memory{}, recall.ErrMemoryIDMismatch
-		}
-		if o.ExpectVersion == nil {
-			return writeMemory(ctx, tx, memoryUpsert, owner, m, o.Writer)
-		}
-		want := *o.ExpectVersion
-		if want == 0 {
-			if !missing {
-				return recall.Memory{}, recall.ErrExists
-			}
-			return writeMemory(ctx, tx, memoryInsert, owner, m, o.Writer)
-		}
-		if missing || current.Version != want {
-			return recall.Memory{}, fmt.Errorf("%w: have %d, want %d", recall.ErrVersionMismatch, current.Version, want)
-		}
-		return writeMemory(ctx, tx, memoryUpsert, owner, m, o.Writer)
-	})
-}
-
-// EditMemory replaces one exact match in the locked live memory.
-func (s *Store) EditMemory(ctx context.Context, owner, path, name, oldString, newString string, w recall.Writer) (recall.Memory, error) {
-	if err := validMemoryKey(owner, path, name); err != nil {
-		return recall.Memory{}, err
-	}
-	return s.memoryTx(ctx, func(tx pgx.Tx) (recall.Memory, error) {
-		m, err := lockMemory(ctx, tx, owner, path, name)
-		if err != nil {
-			return recall.Memory{}, err
-		}
-		if oldString == "" {
-			return recall.Memory{}, recall.ErrEditEmptyMatch
-		}
-		first := strings.Index(m.Body, oldString)
-		if first < 0 {
-			return recall.Memory{}, recall.ErrEditNoMatch
-		}
-		if strings.Contains(m.Body[first+1:], oldString) {
-			return recall.Memory{}, recall.ErrEditAmbiguous
-		}
-		if oldString == newString {
-			return recall.Memory{}, recall.ErrEditNoop
-		}
-		if err := checkMemorySize(len(m.Body) - len(oldString) + len(newString)); err != nil {
-			return recall.Memory{}, err
-		}
-		m.Body = m.Body[:first] + newString + m.Body[first+len(oldString):]
-		return writeMemory(ctx, tx, memoryUpsert, owner, m, w)
-	})
-}
-
-// AppendMemory appends to the locked memory, or makes a new one when absent.
-func (s *Store) AppendMemory(ctx context.Context, owner, path, name, text string, w recall.Writer) (recall.Memory, error) {
-	if err := validMemoryKey(owner, path, name); err != nil {
-		return recall.Memory{}, err
-	}
-	return s.memoryTx(ctx, func(tx pgx.Tx) (recall.Memory, error) {
-		for {
-			m, err := lockMemory(ctx, tx, owner, path, name)
-			if errors.Is(err, recall.ErrNotFound) {
-				if err := recall.ValidWritePath(path); err != nil {
-					return recall.Memory{}, err
-				}
-				m = recall.Memory{Path: path, Name: name, Body: text, Version: 1}
-				out, err := writeMemory(ctx, tx, memoryInsert+memoryConflict+` DO NOTHING`, owner, m, w)
-				if errors.Is(err, recall.ErrNotFound) {
-					// A concurrent insert chose the live row. Lock it on a fresh snapshot.
-					continue
-				}
-				return out, err
-			}
-			if err != nil {
-				return recall.Memory{}, err
-			}
-			separator := ""
-			if !strings.HasSuffix(m.Body, "\n") {
-				separator = "\n"
-			}
-			if err := checkMemorySize(len(m.Body) + len(separator) + len(text)); err != nil {
-				return recall.Memory{}, err
-			}
-			m.Body += separator + text
-			return writeMemory(ctx, tx, memoryUpsert, owner, m, w)
-		}
-	})
-}
-
-// VerifyMemory confirms a live memory without changing its version or writer.
-func (s *Store) VerifyMemory(ctx context.Context, owner, path, name string) (recall.Memory, error) {
-	if err := validMemoryKey(owner, path, name); err != nil {
-		return recall.Memory{}, err
-	}
-	return scanMemory(s.pool.QueryRow(ctx, `UPDATE conversations.memory SET verified_at = now() WHERE `+memoryKey+` RETURNING `+memoryColumns, owner, path, name))
 }
 
 // GetMemory reads a live memory and refreshes its read timestamp if stale.
@@ -411,6 +282,25 @@ func (s *Store) InspectMemory(ctx context.Context, owner, path, name string) (re
 func (s *Store) memoryAtKey(ctx context.Context, bump bool, owner, path, name string) (recall.Memory, error) {
 	if err := validMemoryKey(owner, path, name); err != nil {
 		return recall.Memory{}, err
+	}
+	a := recall.ActorFromContext(ctx)
+	if a.Kind != recall.ActorInvalid {
+		if _, err := memoryActor(ctx, owner); err != nil {
+			return recall.Memory{}, err
+		}
+	}
+	switch recall.ClassifyKey(path, name) {
+	case recall.KeyReserved:
+		return recall.Memory{}, recall.ErrReservedPath
+	case recall.KeyAnchor:
+		if !a.NamedHuman() {
+			return recall.Memory{}, recall.ErrProtectedMemory
+		}
+	case recall.KeyInstruction:
+		if recall.IsInstructionProposal(ctx, path, name) {
+			return s.readEffectiveInstruction(ctx, bump, owner, path, name)
+		}
+		return s.readMemory(ctx, bump, memoryKey+` AND published`, owner, path, name)
 	}
 	return s.readMemory(ctx, bump, memoryKey, owner, path, name)
 }
@@ -433,7 +323,7 @@ func (s *Store) memoryAtID(ctx context.Context, bump bool, owner, id string) (re
 	if !ok {
 		return recall.Memory{}, recall.ErrNotFound
 	}
-	return s.readMemory(ctx, bump, `owner_user_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL`, owner, uid)
+	return s.readMemory(ctx, bump, `owner_user_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL AND (published OR pending_body IS NULL)`, owner, uid)
 }
 
 func (s *Store) readMemory(ctx context.Context, bump bool, where string, args ...any) (recall.Memory, error) {
@@ -444,7 +334,7 @@ func (s *Store) readMemory(ctx context.Context, bump bool, where string, args ..
 	// for any row whose read_at was changed by this statement.
 	return scanMemory(s.pool.QueryRow(ctx, `WITH bumped AS (
   UPDATE conversations.memory SET read_at = now() WHERE `+where+`
-   AND (read_at IS NULL OR read_at < now() - interval '1 hour') RETURNING *
+   AND pending_body IS NULL AND (read_at IS NULL OR read_at < now() - interval '1 hour') RETURNING *
  ) SELECT `+memoryColumns+` FROM bumped
  UNION ALL SELECT `+memoryColumns+` FROM conversations.memory WHERE `+where+`
  AND NOT EXISTS (SELECT 1 FROM bumped)`, args...))
@@ -507,149 +397,9 @@ func (s *Store) MemoryPaths(ctx context.Context, owner, prefix string, depth int
 	return out, rows.Err()
 }
 
-// MoveMemory tombstones the source and inserts a new live row atomically.
-func (s *Store) MoveMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w recall.Writer, expectSourceID *string) (recall.Memory, error) {
-	return s.transferMemory(ctx, owner, fromPath, fromName, toPath, toName, w, true, expectSourceID)
-}
-
-// CopyMemory inserts a new live row without changing the source.
-func (s *Store) CopyMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w recall.Writer) (recall.Memory, error) {
-	return s.transferMemory(ctx, owner, fromPath, fromName, toPath, toName, w, false, nil)
-}
-
-func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w recall.Writer, move bool, expectSourceID *string) (recall.Memory, error) {
-	if err := validMemoryKey(owner, fromPath, fromName); err != nil {
-		return recall.Memory{}, err
-	}
-	if err := validMemoryKey(owner, toPath, toName); err != nil {
-		return recall.Memory{}, err
-	}
-	if err := recall.ValidWritePath(toPath); err != nil {
-		return recall.Memory{}, err
-	}
-	var expected uuid.UUID
-	if expectSourceID != nil {
-		var err error
-		expected, err = uuid.Parse(*expectSourceID)
-		if err != nil {
-			return recall.Memory{}, recall.ErrSourceID
-		}
-	}
-	return s.memoryTx(ctx, func(tx pgx.Tx) (recall.Memory, error) {
-		src, err := lockMemory(ctx, tx, owner, fromPath, fromName)
-		if expectSourceID != nil && (errors.Is(err, recall.ErrNotFound) || (err == nil && src.ID != expected.String())) {
-			return recall.Memory{}, recall.ErrSourceMismatch
-		}
-		if err != nil {
-			return recall.Memory{}, err
-		}
-		version := src.Version
-		src.Path, src.Name, src.Version = toPath, toName, 1
-		if move {
-			src.Version = version + 1
-		}
-		// Insert first so an occupied target (including the source key) always
-		// conflicts. Both changes only become visible when the transaction commits.
-		out, err := writeMemory(ctx, tx, memoryInsert, owner, src, w)
-		if err != nil {
-			return recall.Memory{}, err
-		}
-		if move {
-			if _, err := tx.Exec(ctx, `UPDATE conversations.memory SET deleted_at = now() WHERE id = $1::uuid`, src.ID); err != nil {
-				return recall.Memory{}, err
-			}
-		}
-		return out, nil
-	})
-}
-
-// DeleteMemory tombstones the live row; zero rows affected is not found.
-func (s *Store) DeleteMemory(ctx context.Context, owner, path, name string) error {
-	if err := validMemoryKey(owner, path, name); err != nil {
-		return err
-	}
-	tag, err := s.pool.Exec(ctx, `UPDATE conversations.memory SET deleted_at = now() WHERE `+memoryKey, owner, path, name)
-	if err == nil && tag.RowsAffected() == 0 {
-		return recall.ErrNotFound
-	}
-	return err
-}
-
-// DeleteMemoryTree counts and tombstones the same live, owner-scoped subtree.
-func (s *Store) DeleteMemoryTree(ctx context.Context, owner, path string, expectCount *int32) (recall.DeleteTreeResult, error) {
-	if expectCount == nil || *expectCount < 0 {
-		return recall.DeleteTreeResult{}, recall.ErrExpectedCount
-	}
-	if owner == "" {
-		return recall.DeleteTreeResult{}, recall.ErrNoOwner
-	}
-	if err := recall.ValidPath(path); err != nil {
-		return recall.DeleteTreeResult{}, err
-	}
-	// Lock and count exact IDs. A later insert is outside the confirmation and
-	// must not be picked up by a fresh subtree predicate during the update.
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return recall.DeleteTreeResult{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	b := memorySubtree(owner, path, 0)
-	rows, err := tx.Query(ctx, `SELECT id FROM conversations.memory WHERE `+b.String()+` ORDER BY id FOR UPDATE`, b.args...)
-	if err != nil {
-		return recall.DeleteTreeResult{}, err
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[pgtype.UUID])
-	if err != nil {
-		return recall.DeleteTreeResult{}, err
-	}
-	count := int64(len(ids))
-	if count != int64(*expectCount) {
-		return recall.DeleteTreeResult{ActualCount: &count}, nil
-	}
-	if count > 0 {
-		tag, err := tx.Exec(ctx, `UPDATE conversations.memory SET deleted_at = now()
- WHERE owner_user_id = $1::uuid AND deleted_at IS NULL AND id = ANY($2::uuid[])`, owner, ids)
-		if err != nil {
-			return recall.DeleteTreeResult{}, err
-		}
-		if tag.RowsAffected() != count {
-			return recall.DeleteTreeResult{}, fmt.Errorf("subtree delete matched %d locked rows but updated %d", count, tag.RowsAffected())
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return recall.DeleteTreeResult{}, err
-	}
-	return recall.DeleteTreeResult{Deleted: int32(count)}, nil
-}
-
-// DeleteMemoriesByID tombstones only the owner's live rows among ids.
-// Malformed and unknown IDs are ignored.
-func (s *Store) DeleteMemoriesByID(ctx context.Context, owner string, ids []string) ([]recall.MemoryKey, error) {
-	if owner == "" {
-		return nil, recall.ErrNoOwner
-	}
-	valid := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if parsed, err := uuid.Parse(id); err == nil {
-			valid = append(valid, parsed.String())
-		}
-	}
-	if len(valid) == 0 {
-		return nil, nil
-	}
-	rows, err := s.pool.Query(ctx, `UPDATE conversations.memory SET deleted_at = now()
- WHERE owner_user_id = $1::uuid AND deleted_at IS NULL AND id = ANY($2::text[]::uuid[])
- RETURNING path::text, name`, owner, valid)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[recall.MemoryKey])
-}
-
 func scanMemory(row pgxRow, write ...bool) (recall.Memory, error) {
 	var m recall.Memory
-	dest := []any{&m.ID, &m.OwnerUserID, &m.Path, &m.Name, &m.Body, &m.Meta, &m.CreatedAt, &m.UpdatedAt,
-		&m.Version, &m.VerifiedAt, &m.ValidUntil, &m.ReadAt, &m.UpdatedByChildID, &m.UpdatedByConversationID, &m.Size}
+	dest := memoryScanDest(&m)
 	if len(write) != 0 && write[0] {
 		dest = append(dest, &m.Unchanged)
 	}
@@ -657,6 +407,11 @@ func scanMemory(row pgxRow, write ...bool) (recall.Memory, error) {
 		return recall.Memory{}, errNoRows(err)
 	}
 	return m, nil
+}
+
+func memoryScanDest(m *recall.Memory) []any {
+	return []any{&m.ID, &m.OwnerUserID, &m.Path, &m.Name, &m.Body, &m.Meta, &m.CreatedAt, &m.UpdatedAt,
+		&m.Version, &m.VerifiedAt, &m.ValidUntil, &m.ReadAt, &m.UpdatedByChildID, &m.UpdatedByConversationID, &m.Size}
 }
 
 // --- context expansion ---

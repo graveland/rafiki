@@ -63,7 +63,7 @@ func (s *observingStore) report(owner, path, name, op, child, body string, at ti
 }
 
 func (s *observingStore) write(owner, op string, w Writer, m Memory, err error) (Memory, error) {
-	if err == nil && !m.Unchanged {
+	if err == nil && !m.Unchanged && m.ReviewDisposition != ReviewPending {
 		s.report(owner, m.Path, m.Name, op, w.ChildID, m.Body, time.Now())
 	}
 	return m, err
@@ -89,7 +89,9 @@ func (s *observingStore) MoveMemory(ctx context.Context, owner, fromPath, fromNa
 	if err == nil {
 		at := time.Now()
 		s.report(owner, fromPath, fromName, "delete", w.ChildID, "", at)
-		s.report(owner, m.Path, m.Name, "move", w.ChildID, m.Body, at)
+		if m.ReviewDisposition != ReviewPending {
+			s.report(owner, m.Path, m.Name, "move", w.ChildID, m.Body, at)
+		}
 	}
 	return m, err
 }
@@ -101,7 +103,7 @@ func (s *observingStore) CopyMemory(ctx context.Context, owner, fromPath, fromNa
 
 func (s *observingStore) DeleteMemory(ctx context.Context, owner, path, name string) error {
 	err := s.Store.DeleteMemory(ctx, owner, path, name)
-	if err == nil {
+	if err == nil && !IsInstructionProposal(ctx, path, name) {
 		s.report(owner, path, name, "delete", writerChildFrom(ctx), "", time.Now())
 	}
 	return err

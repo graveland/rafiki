@@ -50,7 +50,7 @@ func TestMemoryTreePageOrderingAndLiveCursor(t *testing.T) {
 	}
 	// The cursor row is tombstoned and recreated before the next page. The
 	// replacement at that same key is behind the cursor, not a duplicate.
-	c.NoError(st.DeleteMemory(ctx, owner, "p.a", "a"))
+	c.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "p.a", "a"))
 	writeTestMemory(t, st, owner, recall.Memory{Path: "p.a", Name: "a"}, recall.PutOpts{})
 	page, err = st.MemoryTree(ctx, owner, "p", recall.TreeOpts{PageToken: page.NextPageToken, Limit: 2})
 	c.NoError(err)
@@ -154,7 +154,7 @@ func TestMemoryMoveExpectSourceIDDuringReplacement(t *testing.T) {
 	c.NoError(err)
 	done := make(chan error, 1)
 	go func() {
-		_, err := st.MoveMemory(ctx, owner, "p", "source", "p", "target", recall.Writer{}, &old.ID)
+		_, err := st.MoveMemory(humanMemoryContext(ctx, owner), owner, "p", "source", "p", "target", recall.Writer{}, &old.ID)
 		done <- err
 	}()
 	for {

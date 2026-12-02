@@ -30,7 +30,7 @@ func TestMemoryPathsPageChildrenAndLiveCursor(t *testing.T) {
 	deep := put(owner, "p.a.one.two", "deep")
 	put(owner, "p.b.only.deep", "other child")
 	put(owner, "p.b", "deleted")
-	ck.NoError(st.DeleteMemory(ctx, owner, "p.b", "deleted"))
+	ck.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "p.b", "deleted"))
 	put(owner, "p", "first")
 	put(owner, "p", "last")
 	put(owner, "p-other", "sibling")
@@ -77,8 +77,8 @@ func TestMemoryPathsPageChildrenAndLiveCursor(t *testing.T) {
 		ck.ErrorIs(err, recall.ErrTreePage)
 	}
 	// Remove both candidate cursor anchors, then reinsert a row in that group.
-	ck.NoError(st.DeleteMemory(ctx, owner, "p.a", "direct"))
-	ck.NoError(st.DeleteMemory(ctx, owner, "p.a.one.two", "deep"))
+	ck.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "p.a", "direct"))
+	ck.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "p.a.one.two", "deep"))
 	put(owner, "p.a.new", "behind cursor")
 	put(owner, "p.c.only", "after cursor")
 	opts.Limit = 3
@@ -92,7 +92,7 @@ func TestMemoryPathsPageChildrenAndLiveCursor(t *testing.T) {
 	ck.Eq("first", second.Memories[0].Name)
 	ck.Eq("preview", second.Memories[0].Body)
 	ck.Eq(len("preview\nfull body"), second.Memories[0].Size)
-	ck.NoError(st.DeleteMemory(ctx, owner, "p", "first"))
+	ck.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "p", "first"))
 	put(owner, "p", "first")
 	put(owner, "p", "second")
 	opts.PageToken = second.NextPageToken

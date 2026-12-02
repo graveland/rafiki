@@ -208,7 +208,7 @@ func TestStoreScopeZeroValueRefused(t *testing.T) {
 
 func mustPut(t *testing.T, st *Store, owner, path, name string) string {
 	t.Helper()
-	m, err := st.PutMemory(context.Background(), owner, recall.Memory{Path: path, Name: name, Body: name + " body"}, recall.PutOpts{})
+	m, err := st.PutMemory(humanMemoryContext(context.Background(), owner), owner, recall.Memory{Path: path, Name: name, Body: name + " body"}, recall.PutOpts{})
 	assert.NewAborting(t).NoError(err, "put %s/%s", path, name)
 	return m.ID
 }
@@ -259,18 +259,18 @@ func TestStoreMemoryRequiresOwnerAndValidPath(t *testing.T) {
 		{"delete", recall.ErrNoOwner, func() error { return st.DeleteMemory(ctx, "", "a", "n") }},
 		{"byid", recall.ErrNoOwner, func() error { _, err := st.MemoryByID(ctx, "", "00000000-0000-0000-0000-000000000000"); return err }},
 		{"put", recall.ErrInvalidPath, func() error {
-			_, err := st.PutMemory(ctx, owner, recall.Memory{Path: "a..b", Name: "n", Body: "b"}, recall.PutOpts{})
+			_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "a..b", Name: "n", Body: "b"}, recall.PutOpts{})
 			return err
 		}},
 		{"get", recall.ErrInvalidPath, func() error { _, err := st.GetMemory(ctx, owner, "a..b", "n"); return err }},
 		{"tree", recall.ErrInvalidPath, func() error { _, err := st.MemoryTree(ctx, owner, "a..b", recall.TreeOpts{}); return err }},
-		{"delete", recall.ErrInvalidPath, func() error { return st.DeleteMemory(ctx, owner, "a..b", "n") }},
+		{"delete", recall.ErrInvalidPath, func() error { return st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "a..b", "n") }},
 		{"put", recall.ErrInvalidPath, func() error {
-			_, err := st.PutMemory(ctx, owner, recall.Memory{Path: "a", Name: "", Body: "b"}, recall.PutOpts{})
+			_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "a", Name: "", Body: "b"}, recall.PutOpts{})
 			return err
 		}},
 		{"get", recall.ErrInvalidPath, func() error { _, err := st.GetMemory(ctx, owner, "a", ""); return err }},
-		{"delete", recall.ErrInvalidPath, func() error { return st.DeleteMemory(ctx, owner, "a", "") }},
+		{"delete", recall.ErrInvalidPath, func() error { return st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "a", "") }},
 	}
 	seen := map[string]bool{}
 	for _, c := range cases {
@@ -289,11 +289,11 @@ func TestStoreMemoryPutUpsertsAndClearsEmbedding(t *testing.T) {
 	ctx := context.Background()
 	owner := insertUser(t, pool, "mem-upsert")
 
-	first, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "goal", Body: "v1"}, recall.PutOpts{})
+	first, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "proj", Name: "goal", Body: "v1"}, recall.PutOpts{})
 	c.NoError(err, "put v1")
 	setEmbedding(t, pool, "conversations.memory", first.ID, "mx", "[1,2,3]")
 
-	second, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "goal", Body: "v2", Meta: json.RawMessage(`{"k":1}`)}, recall.PutOpts{})
+	second, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "proj", Name: "goal", Body: "v2", Meta: json.RawMessage(`{"k":1}`)}, recall.PutOpts{})
 	c.NoError(err, "put v2")
 	c.Eq(first.ID, second.ID, "upsert returned id")
 
@@ -311,7 +311,7 @@ func TestStoreMemoryPutUpsertsAndClearsEmbedding(t *testing.T) {
 	c.False(meta["k"] != 1 || got.OwnerUserID != owner, "get = %+v, want meta k=1 and owner set", got)
 
 	// Meta nil means {}.
-	if _, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "nometadata", Body: "x"}, recall.PutOpts{}); err != nil {
+	if _, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "proj", Name: "nometadata", Body: "x"}, recall.PutOpts{}); err != nil {
 		t.Fatalf("put nometadata: %v", err)
 	}
 	m, err := st.GetMemory(ctx, owner, "proj", "nometadata")
@@ -324,9 +324,9 @@ func TestStoreMemoryDeleteTombstones(t *testing.T) {
 	ctx := context.Background()
 	owner := insertUser(t, pool, "mem-tombstone")
 
-	m, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "goal", Body: "v1"}, recall.PutOpts{})
+	m, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "proj", Name: "goal", Body: "v1"}, recall.PutOpts{})
 	c.Require().NoError(err, "put")
-	c.Require().NoError(st.DeleteMemory(ctx, owner, "proj", "goal"), "delete")
+	c.Require().NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "proj", "goal"), "delete")
 	var tombstoned int
 	c.Require().NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.memory
 		WHERE id = $1::uuid AND deleted_at IS NOT NULL`, m.ID).Scan(&tombstoned), "read raw row")
@@ -334,8 +334,8 @@ func TestStoreMemoryDeleteTombstones(t *testing.T) {
 	if _, err := st.GetMemory(ctx, owner, "proj", "goal"); !errors.Is(err, recall.ErrNotFound) {
 		t.Errorf("get after delete = %v, want ErrNotFound", err)
 	}
-	c.ErrorIs(st.DeleteMemory(ctx, owner, "proj", "goal"), recall.ErrNotFound, "second delete")
-	if _, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "goal", Body: "v2"}, recall.PutOpts{}); err != nil {
+	c.ErrorIs(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "proj", "goal"), recall.ErrNotFound, "second delete")
+	if _, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "proj", Name: "goal", Body: "v2"}, recall.PutOpts{}); err != nil {
 		t.Fatalf("put after tombstone: %v", err)
 	}
 	got, err := st.GetMemory(ctx, owner, "proj", "goal")
@@ -354,7 +354,7 @@ func TestStoreMemoryTreeDepth(t *testing.T) {
 		{Path: "a.b.c", Name: "grand"},
 		{Path: "a.d", Name: "other"},
 	} {
-		_, err := st.PutMemory(ctx, owner, m, recall.PutOpts{})
+		_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, m, recall.PutOpts{})
 		c.Require().NoError(err, "put %s/%s", m.Path, m.Name)
 	}
 
@@ -397,10 +397,10 @@ func TestStoreSearchBM25FindsWindowSummaryMemory(t *testing.T) {
 	insertWindow(t, pool, conv, owner, 1, 1, 1, "unrelated weather chatter", true)
 	sWant := insertSummary(t, pool, conv, owner, "conversation", 0, 0, 1, "Quartermaster logistics", "the quartermaster kept the ledgers", "1")
 	insertSummary(t, pool, conv, owner, "segment", 0, 0, 0, "Weather report", "clouds gathered all afternoon", "1")
-	mPut, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "notes", Body: "quartermaster notes for the proj"}, recall.PutOpts{})
+	mPut, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "proj", Name: "notes", Body: "quartermaster notes for the proj"}, recall.PutOpts{})
 	c.NoError(err, "put memory")
 	_ = mPut.ID
-	if _, err := st.PutMemory(ctx, owner, recall.Memory{Path: "proj", Name: "weather", Body: "clouds and rain"}, recall.PutOpts{}); err != nil {
+	if _, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "proj", Name: "weather", Body: "clouds and rain"}, recall.PutOpts{}); err != nil {
 		t.Fatalf("put decoy memory: %v", err)
 	}
 
@@ -445,9 +445,9 @@ func TestStoreSearchVectorUsesModel(t *testing.T) {
 	insertMessage(t, pool, conv, 0, "user", "vector fixture body", nil)
 	wx := insertWindow(t, pool, conv, owner, 0, 0, 0, "window under model x", true)
 	wy := insertWindow(t, pool, conv, owner, 1, 1, 1, "window under model y", true)
-	mxPut, err := st.PutMemory(ctx, owner, recall.Memory{Path: "v", Name: "x", Body: "memory under model x"}, recall.PutOpts{})
+	mxPut, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "v", Name: "x", Body: "memory under model x"}, recall.PutOpts{})
 	c.NoError(err, "put mx")
-	myPut, err := st.PutMemory(ctx, owner, recall.Memory{Path: "v", Name: "y", Body: "memory under model y"}, recall.PutOpts{})
+	myPut, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "v", Name: "y", Body: "memory under model y"}, recall.PutOpts{})
 	c.NoError(err, "put my")
 	setEmbedding(t, pool, "conversations.conversation_window", wx, "model-x", "[1,0,0]")
 	setEmbedding(t, pool, "conversations.conversation_window", wy, "model-y", "[0,1,0]")
@@ -1653,13 +1653,13 @@ func TestMemoryTransferAndDeleteTreeRefuseShared(t *testing.T) {
 	var writer recall.Writer
 	for _, reserved := range []string{"shared", "shared.x"} {
 		for _, pair := range [][2]string{{reserved, "user.keep"}, {"user.keep", reserved}} {
-			_, err := s.CopyMemory(ctx, owner, pair[0], "key", pair[1], "other", writer)
+			_, err := s.CopyMemory(humanMemoryContext(ctx, owner), owner, pair[0], "key", pair[1], "other", writer)
 			c.ErrorIs(err, recall.ErrReservedPath, "copy %v", pair)
-			_, err = s.MoveMemory(ctx, owner, pair[0], "key", pair[1], "other", writer, nil)
+			_, err = s.MoveMemory(humanMemoryContext(ctx, owner), owner, pair[0], "key", pair[1], "other", writer, nil)
 			c.ErrorIs(err, recall.ErrReservedPath, "move %v", pair)
 		}
 		count := int32(0)
-		_, err := s.DeleteMemoryTree(ctx, owner, reserved, &count)
+		_, err := s.DeleteMemoryTree(humanMemoryContext(ctx, owner), owner, reserved, &count)
 		c.ErrorIs(err, recall.ErrReservedPath, "delete tree %s", reserved)
 	}
 	var live int
