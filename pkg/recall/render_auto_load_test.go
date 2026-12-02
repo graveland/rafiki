@@ -39,3 +39,23 @@ func TestAutoLoadBudgetAndDeterministicWholeSuffix(t *testing.T) {
 	ck.True(got.Entries[2].Omitted)
 	ck.True(strings.Index(got.Text, first) < strings.Index(got.Text, "Memory is shared"))
 }
+
+func TestAutoLoadUserBlockLowerBoundReservesLongestProjectHeader(t *testing.T) {
+	ck := assert.NewAborting(t)
+	first := strings.Repeat("x", instructionPayloadLimit-len(instructionHeaderPrefix+")")-110)
+	user := []InstructionEntry{{Path: "user.auto-load", Name: "near-limit", Body: first}}
+	project := ProjectMatch{Slug: strings.Repeat("p", maxLabelBytes), Rule: RuleMarker}
+	noProject := Render(RenderInput{Instructions: user})
+	ck.StrContains(noProject.AutoLoadText, first)
+	withProject := Render(RenderInput{Instructions: user, Match: project})
+	ck.NotStrContains(withProject.AutoLoadText, first)
+	ck.Eq(UserBlockLowerBound(nil), UserBlockLowerBound(user), "may not count a body that a longer project header can evict")
+	ck.True(UserBlockLowerBound(user) <= len(withProject.Text))
+	user = append(user, InstructionEntry{Path: "user.auto-load", Name: "before", Body: "first body"})
+	withProject = Render(RenderInput{Instructions: user, Match: project})
+	ck.StrContains(withProject.AutoLoadText, "first body")
+	ck.True(UserBlockLowerBound(user) > UserBlockLowerBound(nil), "count safe earlier entries")
+	ck.True(UserBlockLowerBound(user) <= len(withProject.Text))
+	// Project-only rows are never read as user evidence.
+	ck.Eq(UserBlockLowerBound(nil), UserBlockLowerBound([]InstructionEntry{{Path: "projects.p.auto-load", Body: "not user evidence"}}))
+}

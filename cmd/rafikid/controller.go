@@ -2659,7 +2659,7 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		return protocol.SpawnResponseData{}, err
 	}
 
-	ctx = c.forkMemoryFitContext(ctx, req, forkSourceChild)
+	ctx = c.forkMemoryFitContext(ctx, req, forkSourceChild, owner.UserID)
 	if err := checkMemoryForkFit(ctx, ""); err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
@@ -2684,6 +2684,9 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// failure must tear down. It is cleared once the child's own row is written.
 	sandboxOwnedChild := ""
 	if req.Sandbox != nil {
+		if err := c.checkSandboxForkMemoryBound(ctx, owner.UserID); err != nil {
+			return protocol.SpawnResponseData{}, err
+		}
 		executor, rowID, containerWorkdir, err := c.sandboxCreateForSpawn(ctx, owner, req.ParentChildID, childID, *req.Sandbox)
 		if err != nil {
 			return protocol.SpawnResponseData{}, err

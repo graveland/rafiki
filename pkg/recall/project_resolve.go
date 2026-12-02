@@ -57,12 +57,14 @@ func CanonicalRemoteKey(raw string) ([]string, bool) {
 	return parts, len(parts) != 0
 }
 
+const maxLabelBytes = 256
+
 func reservedProjectSlug(s string) bool { return s == "auto-load" || s == "shared" }
 
 // SlugFromName converts a name to a project path label.
 func SlugFromName(name string) string {
 	b := []byte(strings.ToLower(name))
-	b = b[:min(len(b), 256)]
+	b = b[:min(len(b), maxLabelBytes)]
 	for i, c := range b {
 		switch {
 		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_', c == '-':
@@ -79,7 +81,7 @@ func SlugFromName(name string) string {
 
 // ValidSlug checks that s can name a project without colliding with reserved paths.
 func ValidSlug(s string) error {
-	if !validLabel(s) || reservedProjectSlug(s) {
+	if len(s) > maxLabelBytes || !validLabel(s) || reservedProjectSlug(s) {
 		return fmt.Errorf("%w: invalid project slug %q", ErrInvalidPath, s)
 	}
 	return nil
