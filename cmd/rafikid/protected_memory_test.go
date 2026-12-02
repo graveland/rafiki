@@ -490,7 +490,14 @@ func TestProtectedMemoryByIDMountedActors(t *testing.T) {
 	view, err = client.GetMemory(ctx, memoryBearer(proxyChildToken, &pb.GetMemoryRequest{Path: protectedIngressPath, Name: "rule"}))
 	ck.NoError(err)
 	ck.Eq("pending instruction", view.Msg.GetMemory().GetBody(), "key GET is effective, by-ID expansion is live")
-	ck.NotNil(view.Msg.GetMemory().GetReadAt(), "child live expansion still refreshes the read timestamp")
+	ck.Nil(view.Msg.GetMemory().GetReadAt(), "pending keys cannot be updated even by the read timestamp bump")
+	ordinary := put(proxyUserToken, "ordinary", "own ordinary text")
+	text, err = control(proxyChildToken, ordinary)
+	ck.NoError(err)
+	ck.StrContains(text, "own ordinary text")
+	view, err = client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "ordinary", Name: "rule"}))
+	ck.NoError(err)
+	ck.NotNil(view.Msg.GetMemory().GetReadAt(), "child expansion of an unproposed key still refreshes the read timestamp")
 	for _, token := range []string{proxyUserToken, proxyChildToken} {
 		sid := mcpHandshake(t, mux, token)
 		call := func(id string) (string, bool) {
