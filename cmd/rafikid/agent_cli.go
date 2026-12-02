@@ -23,7 +23,6 @@ import (
 	"go.graveland.dev/rafiki/pkg/insights"
 	"go.graveland.dev/rafiki/pkg/insightstypes"
 	"go.graveland.dev/rafiki/pkg/llm"
-	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/profile"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/store"
@@ -795,9 +794,9 @@ const cliDefaultModel = "anthropic/haiku-latest"
 // RAFIKI_URL/RAFIKI_TOKEN) wins when set, registered as BOTH
 // anthropic and openrouter (the proxy does the OpenRouter routing itself);
 // else ANTHROPIC_API_KEY for the native Anthropic sender.
-// Returns whether the resolved upstream is proxied, for checkModelServable's
-// slash/tilde preflight.
-func resolveUpstream(proxyURL, proxyToken string) (*llm.Client, bool, error) {
+// Returns the registry snapshot for pricing and whether the resolved upstream
+// is proxied, for checkModelServable's slash/tilde preflight.
+func resolveUpstream(proxyURL, proxyToken string) (*llm.Client, *providers.Set, bool, error) {
 	if proxyURL != "" {
 		// The proxy target is rafiki's own /v1/messages, which authenticates
 		// with a BEARER token and no x-api-key — the one credential shape the
@@ -806,9 +805,9 @@ func resolveUpstream(proxyURL, proxyToken string) (*llm.Client, bool, error) {
 		// set for direct-to-Anthropic use can never ride a --proxy-url request
 		// to whatever host --proxy-url names.
 		sender := llm.NewAnthropicBearerSender(proxyURL, proxyToken, nil)
-		prov, err := providers.Load(paths.ProvidersFile())
+		prov, err := providers.LoadConfigured()
 		if err != nil {
-			return nil, false, fmt.Errorf("load providers: %w", err)
+			return nil, nil, false, fmt.Errorf("load providers: %w", err)
 		}
 		client, err := llm.NewClient(
 			llm.WithProviders(prov),
@@ -816,24 +815,24 @@ func resolveUpstream(proxyURL, proxyToken string) (*llm.Client, bool, error) {
 			llm.WithProviderSender("openrouter", sender),
 			llm.WithDefaultModel(cliDefaultModel),
 		)
-		return client, true, err
+		return client, prov, true, err
 	}
 	key := os.Getenv("ANTHROPIC_API_KEY")
 	if key == "" {
-		return nil, false, errors.New("agent analyze: no --proxy-url/RAFIKI_URL configured and ANTHROPIC_API_KEY unset")
+		return nil, nil, false, errors.New("agent analyze: no --proxy-url/RAFIKI_URL configured and ANTHROPIC_API_KEY unset")
 	}
-	prov, err := providers.Load(paths.ProvidersFile())
+	prov, err := providers.LoadConfigured()
 	if err != nil {
-		return nil, false, fmt.Errorf("load providers: %w", err)
+		return nil, nil, false, fmt.Errorf("load providers: %w", err)
 	}
 	opts := []llm.ClientOption{llm.WithProviders(prov), llm.WithDefaultModel(cliDefaultModel)}
 	if sender, err := nativeAnthropicSender(prov, key); err != nil {
-		return nil, false, fmt.Errorf("anthropic sender: %w", err)
+		return nil, nil, false, fmt.Errorf("anthropic sender: %w", err)
 	} else if sender != nil {
 		opts = append(opts, llm.WithProviderSender("anthropic", sender))
 	}
 	client, err := llm.NewClient(opts...)
-	return client, false, err
+	return client, prov, false, err
 }
 
 // analyzePricer builds the price resolver an Analyze run's totals are computed
@@ -847,16 +846,11 @@ func resolveUpstream(proxyURL, proxyToken string) (*llm.Client, bool, error) {
 // "openai/gpt-6.1-sol", so pricing the raw string reports a real-money run as
 // free.
 //
-// The registry is loaded here rather than read off the client because the client
-// keeps its *providers.Set unexported. A load error is not fatal: the pricer
-// degrades to the raw id, exactly as it priced before.
-func analyzePricer(client *llm.Client) insights.Pricer {
+// Use the same registry snapshot as the senders: a file change during setup
+// must not cause a different model-to-catalog mapping for billing.
+func analyzePricer(client *llm.Client, set *providers.Set) insights.Pricer {
 	if client == nil {
 		return nil
-	}
-	set, err := providers.Load(paths.ProvidersFile())
-	if err != nil {
-		set = nil
 	}
 	return catalogPricer(client.Catalog(), set)
 }
@@ -929,9 +923,10 @@ func runAnalyze(a analyzeArgs) error {
 	// so it needs neither an upstream nor credentials — the cheapest dev loop
 	// is inspecting compaction output with nothing configured at all.
 	var llmClient *llm.Client
+	var providerSet *providers.Set
 	if a.StopAfter != "compact" {
 		var proxied bool
-		llmClient, proxied, err = resolveUpstream(a.ProxyURL, a.ProxyTok)
+		llmClient, providerSet, proxied, err = resolveUpstream(a.ProxyURL, a.ProxyTok)
 		if err != nil {
 			return err
 		}
@@ -989,7 +984,7 @@ func runAnalyze(a analyzeArgs) error {
 	// Totals.CostUSD instead of the hardcoded 0 every local.Options{} call site
 	// left it at before. llmClient is nil for the compact stage (which never
 	// prices anything), so the pricer stays nil there too.
-	b := local.New(local.Options{Pool: pool, LLM: llmClient, Pricer: analyzePricer(llmClient)})
+	b := local.New(local.Options{Pool: pool, LLM: llmClient, Pricer: analyzePricer(llmClient, providerSet)})
 
 	jsonMode := a.Indent || a.Compact
 

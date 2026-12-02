@@ -101,7 +101,7 @@ api_key_env = "RAFIKI_TEST_REGISTRY_KEY"
 			})
 			c.NoError(err)
 			defer face.Close(t.Context())
-			cli, proxied, err := resolveUpstream("", "")
+			cli, _, proxied, err := resolveUpstream("", "")
 			c.NoError(err)
 			c.False(proxied)
 
@@ -115,7 +115,7 @@ api_key_env = "RAFIKI_TEST_REGISTRY_KEY"
 						llm.Model("anthropic/claude-haiku-4-5"), llm.MaxTokens(1))
 					c.NoError(err)
 					ctx := llm.WithSessionID(t.Context(), "synthetic-session")
-				_, err = conv.Send(ctx, llm.UserText("synthetic probe"))
+					_, err = conv.Send(ctx, llm.UserText("synthetic probe"))
 					select {
 					case got := <-seen:
 						if tc.base == "" {

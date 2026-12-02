@@ -208,7 +208,7 @@ func TestResolveUpstreamProxyDoesNotLeakAPIKey(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, proxied, err := resolveUpstream(srv.URL, "proxy-bearer-token")
+	client, _, proxied, err := resolveUpstream(srv.URL, "proxy-bearer-token")
 	c.Require().NoError(err, "resolveUpstream")
 	c.Require().True(proxied, "resolveUpstream with --proxy-url must report proxied=true")
 
@@ -224,12 +224,36 @@ func TestResolveUpstreamProxyDoesNotLeakAPIKey(t *testing.T) {
 	c.Eq("Bearer proxy-bearer-token", gotAuth, "Authorization")
 }
 
+func TestResolveUpstreamRejectsUnusableExplicitRegistry(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-key")
+	path := filepath.Join(t.TempDir(), "required-providers.toml")
+	t.Setenv("RAFIKI_PROVIDERS", path)
+	check := func(want string) {
+		t.Helper()
+		for _, proxyURL := range []string{"", "http://127.0.0.1:1"} {
+			c := assert.NewAborting(t)
+			client, set, _, err := resolveUpstream(proxyURL, "synthetic-proxy-token")
+			c.Nil(client)
+			c.Nil(set)
+			if err == nil {
+				t.Fatal("expected the explicit registry to be refused")
+			}
+			c.StrContains(err.Error(), "load providers:")
+			c.StrContains(err.Error(), "RAFIKI_PROVIDERS")
+			c.StrContains(err.Error(), want)
+			c.NotStrContains(err.Error(), "synthetic-never-print")
+		}
+	}
+	check("file not found")
+	assert.NewAborting(t).NoError(os.WriteFile(path, []byte(`api_key = "synthetic-never-print`), 0o600))
+	check("invalid TOML")
+}
+
 // TestAnalyzePricerPricesResponsesModelByCatalogID pins the analyze path's
 // pricer, the third place the daemon injects `cat.Pricing` into an insights
 // backend. A run whose turns record a Responses-kind provider's provider-LOCAL
 // id ("gpt-6.1-sol") must report that model's real cost, not 0, and the
-// registry it consults is read from providers.toml exactly as resolveUpstream
-// reads it for the client's own senders.
+// pricer keeps the same providers.toml snapshot as the senders.
 func TestAnalyzePricerPricesResponsesModelByCatalogID(t *testing.T) {
 	c := assert.NewCollecting(t)
 	dir := t.TempDir()
@@ -237,10 +261,13 @@ func TestAnalyzePricerPricesResponsesModelByCatalogID(t *testing.T) {
 	c.Require().NoError(os.WriteFile(file, []byte(responsesProvidersTOML), 0o600), "write providers.toml")
 	t.Setenv("RAFIKI_PROVIDERS", file)
 
+	_, providerSet, _, err := resolveUpstream("http://127.0.0.1:1", "synthetic-key")
+	c.Require().NoError(err, "resolveUpstream")
 	client, err := llm.NewClient(llm.WithCatalog(seedResponsesCatalog()))
 	c.Require().NoError(err, "llm.NewClient")
+	c.Require().NoError(os.Remove(file), "remove registry after resolving senders")
 
-	pricer := analyzePricer(client)
+	pricer := analyzePricer(client, providerSet)
 	c.Require().True(pricer != nil, "analyzePricer returned a nil pricer for a live client")
 
 	price, ok := pricer("gpt-6.1-sol")
@@ -254,7 +281,7 @@ func TestAnalyzePricerPricesResponsesModelByCatalogID(t *testing.T) {
 	c.Eq(15.0, price.CostOf(0, 1_000_000, 0, 0).Total, "Anthropic cost is unchanged")
 
 	// The compact stage runs with no client and prices nothing.
-	c.Nil(analyzePricer(nil), "analyzePricer(nil)")
+	c.Nil(analyzePricer(nil, nil), "analyzePricer(nil)")
 }
 
 // Fix 2: the compact stage must print the compacted transcript to stdout
@@ -265,6 +292,8 @@ func TestAgentAnalyzeCompactNoOutPrintsStdout(t *testing.T) {
 	t.Setenv("RAFIKI_TEST_DSN", "")
 	c := assert.NewCollecting(t)
 	dir := t.TempDir()
+	t.Setenv("RAFIKI_PROVIDERS", filepath.Join(dir, "missing-providers.toml"))
+	t.Setenv("ANTHROPIC_API_KEY", "")
 	writeCorpusTranscript(t, dir, "conv-a.json", "corpus-conv-a")
 
 	out, err := captureStdout(t, func() error {

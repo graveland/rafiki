@@ -358,6 +358,8 @@ when configured, with the public Anthropic URL as the default. The direct path
 only preflights concrete Anthropic ids — any OpenRouter-native id (a `provider/model`
 slash id, or a `~`-prefixed catalog alias) fails fast with an actionable
 error *before* any per-conversation work starts, rather than mid-batch.
+Both paths refuse an unusable explicit `RAFIKI_PROVIDERS` file; `--compact`
+needs no registry or upstream.
 
 `rafikid agent` is a daemon-side CLI — it reads `RAFIKI_URL`/`RAFIKI_TOKEN`
 straight from `os.Getenv` (`cmd/rafikid/agent_cli.go`) and is unaffected by
