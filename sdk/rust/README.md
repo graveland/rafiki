@@ -488,7 +488,9 @@ event-log ordinal.
 workspace) from `proto/rafiki/v1/{control,event}.proto` and
 `proto/rafiki/daraja/v1/daraja.proto`, and is **committed**. `make proto`
 regenerates it together with the Go code and the Python types, so no SDK can
-lag the wire. Never hand-edit a generated file: `make proto` followed by
+lag the wire. Use `..Default::default()` in generated request and response
+struct literals so additive Control fields do not break compilation. Never
+hand-edit a generated file: `make proto` followed by
 `git diff --exit-code -- sdk/rust/rafiki/src/gen` is the check that they match
 the protos.
 
@@ -743,14 +745,20 @@ typed `Result<pb::*Response, Error>`:
 | `delete_memory_tree`, `delete_memories` | Full deletion receipts; inspect conflicts and any mismatch rather than treating a zero deletion count as success. |
 
 `None` omits optional scalar fields, unlike `Some(0)` for a confirmed count
-or `Some(false)` for `lift_caps`. Only named humans can lift caps. On a stale
-review (`FailedPrecondition`), re-read and make a fresh review decision. The
-client does not retry or fall back to an older write RPC on any error.
+or `Some(false)` for `lift_caps`. Only named humans can lift caps. Stale
+review, pending lock, and lifecycle conflict all use `Code::FailedPrecondition`.
+When supplied, match `Error::reason` on `memory_stale_review`,
+`memory_pending_locked`, or `memory_lifecycle_conflict`. Older daemons can
+return `None`; do not parse the message or assume which refusal occurred.
+On a stale review, re-read and make a fresh decision. The client does not
+retry or fall back to an older write RPC on any error.
+
 For a pending, profile, or machine-specific preview, the SDK first calls
-`RenderMemory` with only `section = "auto-load"`. Old daemons reject the
-section instead of silently ignoring additive fields. A plain `auto-load`
-request already provides this check. The actual request still authorizes
-pending data separately from the harmless probe.
+`RenderMemory` with only `section = "auto-load"`. Older daemons reject the
+section (`InvalidArgument`), and not-yet-enabled daemons refuse it
+(`Unavailable`), rather than leaving the SDK to assume they honor the
+additive fields. A plain `auto-load` request provides the same check. The
+actual request still authorizes pending data separately from the probe.
 
 `RenderMemory` remains a user-only RPC. A child preview profile simulates a
 child's render for an authorized interactive caller; it does not grant

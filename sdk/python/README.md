@@ -587,9 +587,13 @@ receipt = client.approve_memory(
 )
 ```
 
-The generation is a Python integer; the digests are carried verbatim. On a
-stale `failed_precondition`, fetch the proposal and make a new decision, not a
-blind retry. A review receipt can have `memory=None` after a tombstone or
+The generation is a Python integer; the digests are carried verbatim.
+Stale review, pending lock, and lifecycle conflict all use `failed_precondition`.
+When available, distinguish them by `ConnectError.reason`:
+`memory_stale_review`, `memory_pending_locked`, or `memory_lifecycle_conflict`.
+Older daemons can return the same code with an empty reason; do not parse the
+message or assume which refusal occurred. On a stale review, fetch the
+proposal and make a new decision, not a blind retry. A review receipt can have `memory=None` after a tombstone or
 placeholder removal. `put_project_identity(slug, dirs=…, remotes=…)` replaces
 both mapping lists; pass empty lists to clear them.
 
@@ -604,21 +608,27 @@ selected_ids=…)` targets an entire batch or a subset. Restore-as needs both
 `move_memory_tree(source, destination, expect_count=…, lift_caps=…)` returns
 memory and task counts, a batch ID, conflicts, any `actual_count` mismatch,
 and warnings. Use `move_memory_tree(inverse_batch_id=…)` to request an undo.
-The existing `memory_delete_ids(ids)` still returns an integer;
+The legacy `memory_delete_ids(ids)` returns only an integer and loses
+conflicts: zero can mean a guarded refusal, not just that no IDs matched.
 `memory_delete_ids_result(ids, lift_caps=…)` and `memory_delete_tree(path,
 expect_count=…, lift_caps=…)` return full receipts. For cap and count fields,
 `None` omits the field; an explicit `False` or `0` is sent. Only named humans
 can lift caps. Check `conflicts` and count mismatch fields before reporting
 success.
 
-These lifecycle writes, including batch/tree deletion, disable even the usual
-`unavailable` retry because a lost reply can leave the outcome unknown. New
-RPC errors surface directly, without attempting older write RPCs.
+All memory mutations (including put, guarded put, edit, append, delete, move,
+copy, and verify) are single-attempt. They do not retry even on `unavailable`:
+a lost reply can leave the outcome unknown, so inspect current state before
+choosing what to do next. Direct `list_pending_memories` and `list_memory_trash`
+also surface `unavailable` once if the backend is not wired. New RPC errors
+surface directly, without attempting older write RPCs.
 
 Before a pending, profile, or machine-specific preview, the SDK probes
 `RenderMemory(section="auto-load")` without sending pending, profile, or
-project facts. Old daemons reject that section rather than silently ignoring
-additive fields. A plain `auto-load` request already makes that check itself.
+project facts. Older daemons reject the section (`invalid_argument`), and
+not-yet-enabled daemons refuse it (`unavailable`), rather than leaving the
+SDK to assume they honor the additive fields. An unwired renderer does not
+become ready by retrying. A plain `auto-load` request makes the same check.
 The probe uses the same credentials as the preview; the actual request still
 checks named-human authorization for pending text.
 
@@ -640,5 +650,5 @@ preview and omitted/false lift flags do not probe.
 These checks detect a consistently old daemon, not a backend switch between
 requests, and say nothing about older writers elsewhere. Use a stable upgraded
 endpoint, never a mixed-version pool. Drain all old writers and renderers
-before enabling the new behavior; the stopped-writer fence is mandatory. A successful legacy delete is not proof of cap enforcement or
-a restorable batch.
+before enabling the new behavior; the stopped-writer fence is mandatory. A successful legacy delete is not proof of cap
+enforcement or a restorable batch.

@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use http::{Request, Response};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -247,6 +248,7 @@ async fn trash_restore_move_and_delete_round_trip() {
     );
     let inverse = pb::MoveMemoryTreeRequest {
         inverse_batch_id: "old".into(),
+        lift_caps: Some(true),
         ..Default::default()
     };
     let moved = pb::MoveMemoryTreeResponse {
@@ -283,6 +285,12 @@ async fn trash_restore_move_and_delete_round_trip() {
     };
     wire.ok(deleted.clone());
     assert_eq!(c.delete_memories(&ids).await.unwrap(), deleted);
+    let unlifted = pb::DeleteMemoriesRequest {
+        ids: vec!["m".into()],
+        lift_caps: None,
+    };
+    wire.ok(deleted.clone());
+    assert_eq!(c.delete_memories(&unlifted).await.unwrap(), deleted);
     wire.assert_requests(&[
         ("ListMemoryTrash", trash.encode_to_vec()),
         ("RestoreMemory", restore_id.encode_to_vec()),
@@ -292,6 +300,7 @@ async fn trash_restore_move_and_delete_round_trip() {
         ("DeleteMemoryTree", tree.encode_to_vec()),
         ("ListPendingMemories", REVIEW_PROBE.to_vec()),
         ("DeleteMemories", ids.encode_to_vec()),
+        ("DeleteMemories", b"\x0a\x01m".to_vec()), // IDs only; no lift and no probe
     ]);
 }
 
@@ -669,4 +678,88 @@ async fn child_credential_does_not_gain_authority_from_child_profile() {
         )
     );
     wire.assert_requests(&[("RenderMemory", AUTO_LOAD_PROBE.to_vec())]);
+}
+
+#[tokio::test]
+async fn lifecycle_errors_carry_typed_error_info_not_message() {
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct ErrorInfo {
+        #[prost(string, tag = "1")]
+        reason: String,
+        #[prost(string, tag = "2")]
+        domain: String,
+    }
+
+    let wire = Wire::default();
+    let c = wire.client().await;
+    let approve = pb::ApproveMemoryRequest {
+        id: "m".into(),
+        expect_review_generation: GEN,
+        expect_pending_sha256: "a".repeat(64),
+        expect_live_sha256: "b".repeat(64),
+    };
+    let restore = pb::RestoreMemoryRequest {
+        target: Some(pb::restore_memory_request::Target::Id("m".into())),
+        ..Default::default()
+    };
+    let movement = pb::MoveMemoryTreeRequest {
+        source: "user.work".into(),
+        destination: "user.other".into(),
+        ..Default::default()
+    };
+    let cases = [
+        (
+            "ApproveMemory",
+            "memory_stale_review",
+            approve.encode_to_vec(),
+        ),
+        (
+            "MoveMemoryTree",
+            "memory_pending_locked",
+            movement.encode_to_vec(),
+        ),
+        (
+            "RestoreMemory",
+            "memory_lifecycle_conflict",
+            restore.encode_to_vec(),
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (method, reason, bytes) in cases {
+        let value = STANDARD_NO_PAD.encode(
+            ErrorInfo {
+                reason: reason.into(),
+                domain: "rafiki".into(),
+            }
+            .encode_to_vec(),
+        );
+        let body = serde_json::json!({
+            "code": "failed_precondition", "message": "refused",
+            "details": [{"type": "google.rpc.ErrorInfo", "value": value}],
+        });
+        wire.replies.lock().unwrap().push_back(
+            Response::builder()
+                .status(400)
+                .header("content-type", "application/json")
+                .body(full(body.to_string()))
+                .unwrap(),
+        );
+        let e = match method {
+            "ApproveMemory" => c.approve_memory(&approve).await.unwrap_err(),
+            "MoveMemoryTree" => c.move_memory_tree(&movement).await.unwrap_err(),
+            "RestoreMemory" => c.restore_memory(&restore).await.unwrap_err(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            (
+                e.code,
+                e.http_status,
+                e.message.as_str(),
+                e.reason.as_deref()
+            ),
+            (Code::FailedPrecondition, Some(400), "refused", Some(reason))
+        );
+        expected.push((method, bytes));
+    }
+    wire.assert_requests(&expected);
 }

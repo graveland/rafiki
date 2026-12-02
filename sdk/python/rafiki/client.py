@@ -325,7 +325,8 @@ class Client:
 
     def _call_memory_once(self, method: str, request, response_cls):
         # Do not replay a write whose outcome is uncertain, or retry part
-        # of a capability-checked operation against a different peer.
+        # of a capability-checked operation against a different peer. An
+        # unwired lifecycle reader likewise must not spin on Unavailable.
         return self._conn.call(method, request.to_dict(), response_cls.from_dict, retry_unavailable=False)
 
     def _require_memory_preview_support(self) -> None:
@@ -1132,27 +1133,27 @@ class Client:
         method = "PutMemory"
         if expect_memory_id is not None or expect_version is not None:
             method = "PutMemoryGuarded"
-        return self._call(method, req, _gen.control_pb.PutMemoryResponse).memory
+        return self._call_memory_once(method, req, _gen.control_pb.PutMemoryResponse).memory
 
     def memory_delete(self, path: str, name: str) -> None:
         """Tombstone one of the caller's memories."""
         req = _gen.control_pb.DeleteMemoryRequest(path=path, name=name)
-        self._call("DeleteMemory", req, _gen.control_pb.DeleteMemoryResponse)
+        self._call_memory_once("DeleteMemory", req, _gen.control_pb.DeleteMemoryResponse)
 
     def memory_edit(self, path: str, name: str, old_string: str, new_string: str) -> _gen.control_pb.MemoryRow:
         """Replace one exact, unique substring atomically."""
         req = _gen.control_pb.EditMemoryRequest(path=path, name=name, old_string=old_string, new_string=new_string)
-        return self._call("EditMemory", req, _gen.control_pb.EditMemoryResponse).memory
+        return self._call_memory_once("EditMemory", req, _gen.control_pb.EditMemoryResponse).memory
 
     def memory_append(self, path: str, name: str, text: str) -> _gen.control_pb.MemoryRow:
         """Append text atomically, creating the memory if absent."""
         req = _gen.control_pb.AppendMemoryRequest(path=path, name=name, text=text)
-        return self._call("AppendMemory", req, _gen.control_pb.AppendMemoryResponse).memory
+        return self._call_memory_once("AppendMemory", req, _gen.control_pb.AppendMemoryResponse).memory
 
     def memory_verify(self, path: str, name: str) -> _gen.control_pb.MemoryRow:
         """Refresh verification without changing the body or version."""
         req = _gen.control_pb.VerifyMemoryRequest(path=path, name=name)
-        return self._call("VerifyMemory", req, _gen.control_pb.VerifyMemoryResponse).memory
+        return self._call_memory_once("VerifyMemory", req, _gen.control_pb.VerifyMemoryResponse).memory
 
     def memory_paths(self, prefix: str = "", *, depth: int = 0) -> "list[_gen.control_pb.MemoryPath]":
         """List stored paths with counts of live memories and task rows under ``prefix``.
@@ -1191,12 +1192,12 @@ class Client:
             from_path=from_path, from_name=from_name, to_path=to_path, to_name=to_name,
             expect_source_id=expect_source_id,
         )
-        return self._call("MoveMemory", req, _gen.control_pb.MoveMemoryResponse).memory
+        return self._call_memory_once("MoveMemory", req, _gen.control_pb.MoveMemoryResponse).memory
 
     def memory_copy(self, from_path: str, from_name: str, to_path: str, to_name: str) -> _gen.control_pb.MemoryRow:
         """Copy a memory to an unused destination."""
         req = _gen.control_pb.CopyMemoryRequest(from_path=from_path, from_name=from_name, to_path=to_path, to_name=to_name)
-        return self._call("CopyMemory", req, _gen.control_pb.CopyMemoryResponse).memory
+        return self._call_memory_once("CopyMemory", req, _gen.control_pb.CopyMemoryResponse).memory
 
     def memory_delete_tree(
         self, path: str, *, expect_count: int, lift_caps: bool | None = None,
@@ -1217,7 +1218,8 @@ class Client:
     def memory_delete_ids(self, ids: Iterable[str]) -> int:
         """Tombstone owned memories by ID and return the number removed.
 
-        Use ``memory_delete_ids_result`` for the batch ID and conflicts.
+        The legacy count hides conflicts; zero is ambiguous. Use
+        ``memory_delete_ids_result`` for the batch ID and typed conflicts.
         """
         return self.memory_delete_ids_result(ids).deleted
 
@@ -1235,7 +1237,7 @@ class Client:
     ) -> _gen.control_pb.ListPendingMemoriesResponse:
         """Read one named-human review page and its opaque continuation token."""
         req = _gen.control_pb.ListPendingMemoriesRequest(limit=limit, page_token=page_token)
-        return self._call("ListPendingMemories", req, _gen.control_pb.ListPendingMemoriesResponse)
+        return self._call_memory_once("ListPendingMemories", req, _gen.control_pb.ListPendingMemoriesResponse)
 
     def approve_memory(
         self, id: str, *, expect_review_generation: int, expect_pending_sha256: str, expect_live_sha256: str,
@@ -1269,7 +1271,7 @@ class Client:
     ) -> _gen.control_pb.ListMemoryTrashResponse:
         """Read one named-human trash page, optionally scoped to a delete batch."""
         req = _gen.control_pb.ListMemoryTrashRequest(limit=limit, page_token=page_token, batch_id=batch_id)
-        return self._call("ListMemoryTrash", req, _gen.control_pb.ListMemoryTrashResponse)
+        return self._call_memory_once("ListMemoryTrash", req, _gen.control_pb.ListMemoryTrashResponse)
 
     def restore_memory(
         self, *, id: str | None = None, batch_id: str | None = None,

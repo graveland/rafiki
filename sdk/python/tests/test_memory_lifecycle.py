@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import datetime
 import json
 import threading
@@ -23,6 +24,10 @@ def wire(monkeypatch, request):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append((self.path, payload))
             status, body = replies.popleft() if replies else fallback(self.path, payload)
+            if status is None:
+                # The server consumed the request but never delivered a response.
+                self.close_connection = True
+                return
             self.send_response(status)
             self.send_header(EPOCH_HEADER, EPOCH)
             self.send_header("Content-Type", "application/json")
@@ -31,7 +36,7 @@ def wire(monkeypatch, request):
 
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     with HTTPServer(("127.0.0.1", 0), Stub) as server:
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         worker.start()
         client = Client(f"http://127.0.0.1:{server.server_port}", token=token, max_attempts=3)
         try:
@@ -290,3 +295,77 @@ def test_child_credential_does_not_gain_authority_from_child_profile(wire):
         "permission_denied", 403, "user credential required",
     )
     assert_requests(seen, [("RenderMemory", {"section": "auto-load"})])
+
+
+# Every SDK memory write chooses its transport path separately. Exercise both
+# a response lost after the request was read and an explicit 503 Connect error.
+@pytest.mark.parametrize("failure", ["disconnect", "unavailable"])
+@pytest.mark.parametrize("invoke,probes,rpc", [
+    pytest.param(lambda c: c.memory_put("user.work", "m", "text"), (), "PutMemory", id="put"),
+    pytest.param(lambda c: c.memory_put("user.work", "m", "text", expect_version=0), (), "PutMemoryGuarded", id="guarded-put"),
+    pytest.param(lambda c: c.memory_edit("user.work", "m", "old", "new"), (), "EditMemory", id="edit"),
+    pytest.param(lambda c: c.memory_append("user.work", "m", "more"), (), "AppendMemory", id="append"),
+    pytest.param(lambda c: c.memory_delete("user.work", "m"), (), "DeleteMemory", id="delete"),
+    pytest.param(lambda c: c.memory_move("user.work", "m", "user.other", "m"), (), "MoveMemory", id="move"),
+    pytest.param(lambda c: c.memory_copy("user.work", "m", "user.other", "m"), (), "CopyMemory", id="copy"),
+    pytest.param(lambda c: c.memory_verify("user.work", "m"), (), "VerifyMemory", id="verify"),
+    pytest.param(lambda c: c.approve_memory("m", **PROOF), (), "ApproveMemory", id="approve"),
+    pytest.param(lambda c: c.reject_memory("m", **PROOF), (), "RejectMemory", id="reject"),
+    pytest.param(lambda c: c.put_project_identity("demo", dirs=[], remotes=[]), (), "PutProjectIdentity", id="put-identity"),
+    pytest.param(lambda c: c.restore_memory(id="m"), (), "RestoreMemory", id="restore"),
+    pytest.param(lambda c: c.move_memory_tree("user.work", "user.other", lift_caps=True), (), "MoveMemoryTree", id="lifted-move"),
+    pytest.param(lambda c: c.memory_delete_tree("user.work", expect_count=1), (), "DeleteMemoryTree", id="delete-tree"),
+    pytest.param(lambda c: c.memory_delete_tree("user.work", expect_count=1, lift_caps=True), ("ListPendingMemories",), "DeleteMemoryTree", id="lifted-tree"),
+    pytest.param(lambda c: c.memory_delete_ids(["m"]), (), "DeleteMemories", id="delete-ids-legacy"),
+    pytest.param(lambda c: c.memory_delete_ids_result(["m"]), (), "DeleteMemories", id="delete-ids-result"),
+    pytest.param(lambda c: c.memory_delete_ids_result(["m"], lift_caps=True), ("ListPendingMemories",), "DeleteMemories", id="lifted-bulk"),
+])
+def test_all_memory_mutations_are_single_attempt(wire, failure, invoke, probes, rpc):
+    c, seen, reply = wire
+    reply.extend((200, {}) for _ in probes)
+    reply.append((None, None) if failure == "disconnect" else (503, {
+        "code": "unavailable", "message": "reply unavailable",
+    }))
+    with pytest.raises(ConnectError) as exc:
+        invoke(c)
+    assert exc.value.code == "unavailable"
+    if failure == "disconnect":
+        assert exc.value.status is None
+    else:
+        assert (exc.value.status, exc.value.message) == (503, "reply unavailable")
+    assert [path for path, _ in seen] == [f"/rafiki.v1.Control/{name}" for name in (*probes, rpc)]
+    assert [payload for _, payload in seen[:len(probes)]] == [{"limit": 1} for _ in probes]
+    if rpc == "MoveMemoryTree":
+        assert seen[0][1] == {"source": "user.work", "destination": "user.other", "liftCaps": True}
+
+
+@pytest.mark.parametrize("method,rpc", [("list_pending_memories", "ListPendingMemories"), ("list_memory_trash", "ListMemoryTrash")])
+def test_direct_lifecycle_reads_surface_unwired_once(wire, method, rpc):
+    c, seen, reply = wire
+    reply.append((503, {"code": "unavailable", "message": "memory lifecycle backend not wired"}))
+    with pytest.raises(ConnectError) as exc:
+        getattr(c, method)(limit=1)
+    assert (exc.value.code, exc.value.status, exc.value.message) == ("unavailable", 503, "memory lifecycle backend not wired")
+    assert_requests(seen, [(rpc, {"limit": 1})])
+
+
+@pytest.mark.parametrize("reason,invoke,rpc", [
+    ("memory_stale_review", lambda c: c.approve_memory("m", **PROOF), "ApproveMemory"),
+    ("memory_pending_locked", lambda c: c.memory_append("user.work", "m", "more"), "AppendMemory"),
+    ("memory_lifecycle_conflict", lambda c: c.restore_memory(id="m"), "RestoreMemory"),
+])
+def test_lifecycle_failure_reads_error_info_not_message(wire, reason, invoke, rpc):
+    c, seen, reply = wire
+    domain = b"rafiki"
+    # Connect-Go includes the ErrorInfo bytes and protobuf JSON debug object.
+    raw = bytes([0x0a, len(reason)]) + reason.encode() + bytes([0x12, len(domain)]) + domain
+    reply.append((400, {"code": "failed_precondition", "message": "refused", "details": [{
+        "type": "google.rpc.ErrorInfo", "value": base64.b64encode(raw).decode().rstrip("="),
+        "debug": {"reason": reason, "domain": domain.decode()},
+    }]}))
+    with pytest.raises(ConnectError) as exc:
+        invoke(c)
+    assert (exc.value.code, exc.value.status, exc.value.message, exc.value.reason) == (
+        "failed_precondition", 400, "refused", reason,
+    )
+    assert [path for path, _ in seen] == [f"/rafiki.v1.Control/{rpc}"]
