@@ -42,17 +42,17 @@ type RecallManager interface {
 	Status(ctx context.Context) (RecallStatus, error)
 }
 
-// RecallDeleteDisposition classifies a successful legacy single delete, whose
-// store signature returns only an error. No request may supply this outcome.
-type RecallDeleteDisposition interface {
-	MemoryDeleteDisposition(context.Context, string, string) recall.ReviewDisposition
+// RecallDeleteReviewer reports the committed outcome of a single delete.
+// The legacy RecallManager signature cannot carry a proposal receipt.
+type RecallDeleteReviewer interface {
+	DeleteMemoryWithReview(context.Context, string, string) (recall.ReviewDisposition, error)
 }
 
-func memoryProposalDisposition(m *recall.Memory) *rafikiv1.MemoryReviewDisposition {
+func memoryProposalDisposition(m recall.Memory) *rafikiv1.MemoryReviewDisposition {
 	if receipt, ok := any(m).(interface {
-		ProposalDisposition() recall.ReviewDisposition
+		WriteReviewDisposition() recall.ReviewDisposition
 	}); ok {
-		return reviewDisposition(receipt.ProposalDisposition())
+		return reviewDisposition(receipt.WriteReviewDisposition())
 	}
 	return nil
 }
@@ -326,7 +326,7 @@ func (s *Server) PutMemory(
 	if err != nil {
 		return nil, recallError(err)
 	}
-	return connect.NewResponse(&rafikiv1.PutMemoryResponse{Memory: memoryRow(mem), ReviewDisposition: memoryProposalDisposition(&mem)}), nil
+	return connect.NewResponse(&rafikiv1.PutMemoryResponse{Memory: memoryRow(mem), ReviewDisposition: memoryProposalDisposition(mem)}), nil
 }
 
 // A separate route lets old daemons refuse rather than ignore guard fields.
@@ -348,14 +348,19 @@ func (s *Server) DeleteMemory(
 	if err != nil {
 		return nil, err
 	}
-	if err := m.DeleteMemory(ctx, req.Msg.GetPath(), req.Msg.GetName()); err != nil {
+	path, name := req.Msg.GetPath(), req.Msg.GetName()
+	var disposition recall.ReviewDisposition
+	if reviewer, ok := m.(RecallDeleteReviewer); ok {
+		disposition, err = reviewer.DeleteMemoryWithReview(ctx, path, name)
+	} else if recall.ClassifyKey(path, name) != recall.KeyOrdinary {
+		err = ErrMemoryGuardUnavailable
+	} else {
+		err = m.DeleteMemory(ctx, path, name)
+	}
+	if err != nil {
 		return nil, recallError(err)
 	}
-	out := &rafikiv1.DeleteMemoryResponse{}
-	if reporter, ok := m.(RecallDeleteDisposition); ok {
-		out.ReviewDisposition = reviewDisposition(reporter.MemoryDeleteDisposition(ctx, req.Msg.GetPath(), req.Msg.GetName()))
-	}
-	return connect.NewResponse(out), nil
+	return connect.NewResponse(&rafikiv1.DeleteMemoryResponse{ReviewDisposition: reviewDisposition(disposition)}), nil
 }
 
 func (s *Server) RecallBackfill(
@@ -481,7 +486,7 @@ func (s *Server) EditMemory(ctx context.Context, req *connect.Request[rafikiv1.E
 	if err != nil {
 		return nil, recallError(err)
 	}
-	return connect.NewResponse(&rafikiv1.EditMemoryResponse{Memory: memoryRow(result), ReviewDisposition: memoryProposalDisposition(&result)}), nil
+	return connect.NewResponse(&rafikiv1.EditMemoryResponse{Memory: memoryRow(result), ReviewDisposition: memoryProposalDisposition(result)}), nil
 }
 
 func (s *Server) AppendMemory(ctx context.Context, req *connect.Request[rafikiv1.AppendMemoryRequest]) (*connect.Response[rafikiv1.AppendMemoryResponse], error) {
@@ -493,7 +498,7 @@ func (s *Server) AppendMemory(ctx context.Context, req *connect.Request[rafikiv1
 	if err != nil {
 		return nil, recallError(err)
 	}
-	return connect.NewResponse(&rafikiv1.AppendMemoryResponse{Memory: memoryRow(result), ReviewDisposition: memoryProposalDisposition(&result)}), nil
+	return connect.NewResponse(&rafikiv1.AppendMemoryResponse{Memory: memoryRow(result), ReviewDisposition: memoryProposalDisposition(result)}), nil
 }
 
 func (s *Server) VerifyMemory(ctx context.Context, req *connect.Request[rafikiv1.VerifyMemoryRequest]) (*connect.Response[rafikiv1.VerifyMemoryResponse], error) {
@@ -550,7 +555,7 @@ func (s *Server) MoveMemory(ctx context.Context, req *connect.Request[rafikiv1.M
 	if err != nil {
 		return nil, recallError(err)
 	}
-	return connect.NewResponse(&rafikiv1.MoveMemoryResponse{Memory: memoryRow(result), ReviewDisposition: memoryProposalDisposition(&result)}), nil
+	return connect.NewResponse(&rafikiv1.MoveMemoryResponse{Memory: memoryRow(result), ReviewDisposition: memoryProposalDisposition(result)}), nil
 }
 
 func (s *Server) CopyMemory(ctx context.Context, req *connect.Request[rafikiv1.CopyMemoryRequest]) (*connect.Response[rafikiv1.CopyMemoryResponse], error) {
@@ -562,7 +567,7 @@ func (s *Server) CopyMemory(ctx context.Context, req *connect.Request[rafikiv1.C
 	if err != nil {
 		return nil, recallError(err)
 	}
-	return connect.NewResponse(&rafikiv1.CopyMemoryResponse{Memory: memoryRow(result), ReviewDisposition: memoryProposalDisposition(&result)}), nil
+	return connect.NewResponse(&rafikiv1.CopyMemoryResponse{Memory: memoryRow(result), ReviewDisposition: memoryProposalDisposition(result)}), nil
 }
 
 func (s *Server) DeleteMemoryTree(ctx context.Context, req *connect.Request[rafikiv1.DeleteMemoryTreeRequest]) (*connect.Response[rafikiv1.DeleteMemoryTreeResponse], error) {

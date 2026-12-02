@@ -336,10 +336,24 @@ func (t *memoryDeleteTool) Execute(ctx context.Context, input ToolInput) (ToolRe
 	if err := ctx.Err(); err != nil {
 		return ToolResult{}, err
 	}
-	if err := t.recall.MemoryDelete(ctx, in.Path, in.Name); err != nil {
+	var disposition recall.ReviewDisposition
+	var err error
+	if reviewer, ok := t.recall.(interface {
+		MemoryDeleteWithReview(context.Context, string, string) (recall.ReviewDisposition, error)
+	}); ok {
+		disposition, err = reviewer.MemoryDeleteWithReview(ctx, in.Path, in.Name)
+	} else if recall.ClassifyKey(in.Path, in.Name) != recall.KeyOrdinary {
+		err = errors.New("protected memory backend not wired")
+	} else {
+		err = t.recall.MemoryDelete(ctx, in.Path, in.Name)
+	}
+	if err != nil {
 		return memoryToolStoreError("memory_delete", in.Path, in.Name, err)
 	}
-	return memoryDeleteResult(ctx, t.recall, in.Path, in.Name, fmt.Sprintf("deleted memory %s/%s", in.Path, in.Name)), nil
+	if disposition == recall.ReviewPending {
+		return NewTextResult(recall.PendingReviewReminder), nil
+	}
+	return NewTextResult(fmt.Sprintf("deleted memory %s/%s", in.Path, in.Name)), nil
 }
 
 // memoryToolStoreError wraps a memory store error for the model: a missing
@@ -603,19 +617,10 @@ func memoryChangeResult(tool, action, path, name string, m recall.Memory, err er
 	if err != nil {
 		return memoryToolStoreError(tool, path, name, err)
 	}
-	if receipt, ok := any(&m).(interface {
-		ProposalDisposition() recall.ReviewDisposition
-	}); ok && receipt.ProposalDisposition() == recall.ReviewPending {
+	if receipt, ok := any(m).(interface {
+		WriteReviewDisposition() recall.ReviewDisposition
+	}); ok && receipt.WriteReviewDisposition() == recall.ReviewPending {
 		return NewTextResult(recall.PendingReviewReminder), nil
 	}
 	return NewTextResult(fmt.Sprintf("%s memory %s/%s (version %d)", action, path, name, m.Version)), nil
-}
-
-func memoryDeleteResult(ctx context.Context, b RecallBinding, path, name, ordinary string) ToolResult {
-	if reporter, ok := b.(interface {
-		MemoryDeleteDisposition(context.Context, string, string) recall.ReviewDisposition
-	}); ok && reporter.MemoryDeleteDisposition(ctx, path, name) == recall.ReviewPending {
-		return NewTextResult(recall.PendingReviewReminder)
-	}
-	return NewTextResult(ordinary)
 }

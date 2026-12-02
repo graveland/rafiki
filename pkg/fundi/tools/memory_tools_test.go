@@ -141,12 +141,8 @@ type proposalDeleteBinding struct {
 	err error
 }
 
-func (b proposalDeleteBinding) MemoryDeleteDisposition(context.Context, string, string) recall.ReviewDisposition {
-	return recall.ReviewPending
-}
-
-func (b proposalDeleteBinding) MemoryDelete(context.Context, string, string) error {
-	return b.err
+func (b proposalDeleteBinding) MemoryDeleteWithReview(context.Context, string, string) (recall.ReviewDisposition, error) {
+	return recall.ReviewPending, b.err
 }
 
 func TestProtectedMemoryToolReceipt(t *testing.T) {

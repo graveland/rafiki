@@ -87,21 +87,35 @@ func wireConnectMemory(s *connectapi.Server, c *Controller) {
 	}
 }
 
-// A guarded store succeeds on an agent instruction write only by staging a
-// proposal, even for equal text. In particular the legacy DeleteMemory store
-// signature has no result. Classify its successful receipt without re-reading
-// a row (the human could already have reviewed it by then).
-func agentWriteDisposition(actor recall.Actor, path, name string) recall.ReviewDisposition {
-	if (actor.Kind == recall.ActorChildAgent || actor.Kind == recall.ActorTopLevelAgent) && recall.ClassifyKey(path, name) == recall.KeyInstruction {
-		return recall.ReviewPending
+// Protected row writes require the receipt accessor as well as the guarded
+// store. Older ordinary writers can keep returning their legacy row shape.
+func memoryMutationAccess(ctx context.Context, st recall.Store, path, name string) error {
+	if err := memoryKeyAccess(ctx, st, path, name); err != nil {
+		return err
 	}
-	return recall.ReviewNone
+	if recall.ClassifyKey(path, name) != recall.KeyOrdinary {
+		if _, ok := any(recall.Memory{}).(interface {
+			WriteReviewDisposition() recall.ReviewDisposition
+		}); !ok {
+			return connectapi.ErrMemoryGuardUnavailable
+		}
+	}
+	return nil
 }
 
-func (m connectRecall) MemoryDeleteDisposition(ctx context.Context, path, name string) recall.ReviewDisposition {
-	return agentWriteDisposition(m.c.memoryIngressActor(ctx, recall.ActorHuman), path, name)
-}
-
-func (b *recallBinding) MemoryDeleteDisposition(_ context.Context, path, name string) recall.ReviewDisposition {
-	return agentWriteDisposition(b.actor, path, name)
+func deleteMemoryWithReview(ctx context.Context, st recall.Store, path, name string) (recall.ReviewDisposition, error) {
+	if err := memoryKeyAccess(ctx, st, path, name); err != nil {
+		return recall.ReviewNone, err
+	}
+	a := recall.ActorFromContext(ctx)
+	ctx = recall.WithWriterChild(ctx, a.ChildID)
+	if reviewer, ok := st.(interface {
+		DeleteMemoryWithReview(context.Context, string, string, string) (recall.ReviewDisposition, error)
+	}); ok {
+		return reviewer.DeleteMemoryWithReview(ctx, a.OwnerUserID, path, name)
+	}
+	if recall.ClassifyKey(path, name) != recall.KeyOrdinary {
+		return recall.ReviewNone, connectapi.ErrMemoryGuardUnavailable
+	}
+	return recall.ReviewNone, st.DeleteMemory(ctx, a.OwnerUserID, path, name)
 }

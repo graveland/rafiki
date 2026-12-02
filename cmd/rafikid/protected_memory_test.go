@@ -54,7 +54,7 @@ func (s *ingressMemoryStore) PutMemory(ctx context.Context, owner string, m reca
 	if s.pending != "" {
 		return recall.Memory{}, recall.ErrPendingLocked
 	}
-	if agentWriteDisposition(a, m.Path, m.Name) == recall.ReviewPending {
+	if fixtureAgentInstruction(a, m.Path, m.Name) {
 		s.pending = m.Body
 		m.Unchanged = true
 	} else {
@@ -76,7 +76,7 @@ func (s *ingressMemoryStore) GetMemory(ctx context.Context, owner, path, name st
 		return recall.Memory{}, recall.ErrInvalidScope
 	}
 	body := s.live
-	if s.pending != "" && agentWriteDisposition(a, path, name) == recall.ReviewPending {
+	if s.pending != "" && fixtureAgentInstruction(a, path, name) {
 		body = s.pending
 	}
 	return recall.Memory{ID: "memory", Path: path, Name: name, Body: body, Version: s.version}, nil
@@ -99,6 +99,10 @@ func (s *ingressMemoryStore) lastActor() recall.Actor {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.seen[len(s.seen)-1]
+}
+
+func fixtureAgentInstruction(a recall.Actor, path, name string) bool {
+	return (a.Kind == recall.ActorChildAgent || a.Kind == recall.ActorTopLevelAgent) && recall.ClassifyKey(path, name) == recall.KeyInstruction
 }
 
 const protectedIngressPath = "user.auto-load"
@@ -147,27 +151,28 @@ func TestProtectedMemoryMountedIngress(t *testing.T) {
 	face, _ := mcpFaceFixture(t)
 	c := face.controller()
 	c.st.Insert(&childstore.Session{ChildID: "c_child", OwnerUserID: "owner", Kind: protocol.KindFundi, SessionID: "verified-conversation"})
-	st := &ingressMemoryStore{live: "before", version: 4}
+	st := &ingressMemoryStore{live: "before", pending: "proposal", version: 4}
 	c.recall = &recallRuntime{st: st}
 	auth := ingressMemoryAuth(c, "owner")
 	client, mux := ingressMemoryMount(t, c, auth, face)
 	put := func(token, body string) *connect.Request[pb.PutMemoryRequest] {
 		return memoryBearer(token, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "rule", Body: body})
 	}
-	cas := put(proxyChildToken, "proposal")
-	wrong := int64(3)
-	cas.Msg.ExpectVersion = &wrong
-	_, err := client.PutMemoryGuarded(t.Context(), cas)
-	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
-	cas = put(proxyChildToken, "proposal")
+	// Ordinary writes still traverse the same binding on the declaration-only base.
+	st.pending = ""
+	cas := put(proxyChildToken, "before")
+	cas.Msg.Path = "ordinary"
 	right := int64(4)
 	cas.Msg.ExpectVersion = &right
 	res, err := client.PutMemoryGuarded(t.Context(), cas)
 	ck.NoError(err)
-	ck.Nil(res.Msg.ReviewDisposition, "stub returned no authoritative receipt; do not infer one")
+	ck.Nil(res.Msg.ReviewDisposition)
 	ck.Eq("before", res.Msg.GetMemory().GetBody())
-	ck.Eq(int64(4), res.Msg.GetMemory().GetVersion())
+	ck.Eq(int64(5), res.Msg.GetMemory().GetVersion())
 	ck.Eq(recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: "owner", ChildID: "c_child", ConversationID: "verified-conversation"}, st.lastActor())
+	st.mu.Lock()
+	st.pending = "proposal" // Review fixture; the real store drives staging below.
+	st.mu.Unlock()
 	for _, token := range []string{proxyChildToken, proxyUserToken} {
 		got, err := client.GetMemory(t.Context(), memoryBearer(token, &pb.GetMemoryRequest{Path: protectedIngressPath, Name: "rule"}))
 		ck.NoError(err)
@@ -177,9 +182,6 @@ func TestProtectedMemoryMountedIngress(t *testing.T) {
 		}
 		ck.Eq(want, got.Msg.GetMemory().GetBody())
 	}
-	_, err = client.PutMemory(t.Context(), put(proxyUserToken, "before"))
-	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
-	ck.StrContains(err.Error(), recall.ErrPendingLocked.Error())
 	for _, token := range []string{proxyChildToken, proxyBootToken, "notify", ""} {
 		_, err := client.ListPendingMemories(t.Context(), memoryBearer(token, &pb.ListPendingMemoriesRequest{}))
 		ck.True(err != nil, "unnamed review: %s", token)
@@ -245,11 +247,11 @@ func TestProtectedMemoryInProcessBinding(t *testing.T) {
 	ctx = context.WithValue(ctx, tools.ConversationIDKey{}, "fundi-conversation")
 	put, err := (tools.MemoryPutBlueprint{}).Materialize(tools.ToolOpts{Recall: b})
 	ck.NoError(err)
-	out, err := put.Execute(ctx, tools.ToolInput(`{"path":"user.auto-load","name":"rule","body":"in-process","expect_version":9}`))
+	out, err := put.Execute(ctx, tools.ToolInput(`{"path":"ordinary","name":"rule","body":"in-process","expect_version":9}`))
 	ck.NoError(err)
-	ck.Eq("saved memory user.auto-load/rule (version 9)", out.Text, "stub returned no authoritative receipt")
+	ck.Eq("saved memory ordinary/rule (version 10)", out.Text, "stub returned no authoritative receipt")
 	ck.Eq(recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: "owner", ChildID: "c_parentless", ConversationID: "fundi-conversation"}, st.lastActor())
-	body, err := b.MemoryRead(ctx, protectedIngressPath, "rule", 0, 0)
+	body, err := b.MemoryRead(ctx, "ordinary", "rule", 0, 0)
 	ck.NoError(err)
 	ck.StrContains(body, "in-process")
 	_, err = b.MemoryDeleteTree(ctx, "ordinary", nil)
@@ -257,6 +259,24 @@ func TestProtectedMemoryInProcessBinding(t *testing.T) {
 	bad := newRecallBinding(c, users.Identity{}, "c_ownerless")
 	_, err = bad.MemoryGet(ctx, protectedIngressPath, "rule")
 	ck.ErrorIs(err, recall.ErrInvalidScope)
+}
+
+func TestProtectedMemoryDeleteRequiresReceiptCapability(t *testing.T) {
+	ck := assert.NewAborting(t)
+	st := &fakeConnectRecallStore{}
+	type reviewOnlyStore struct {
+		*fakeConnectRecallStore
+		connectapi.MemoryReviewHandler
+	}
+	m := connectRecallWith(reviewOnlyStore{fakeConnectRecallStore: st})
+	ctx := server.WithIdentity(t.Context(), &server.Identity{UserID: "owner", Via: server.ProvenanceUser})
+	_, err := m.DeleteMemoryWithReview(ctx, protectedIngressPath, "rule")
+	ck.ErrorIs(err, connectapi.ErrMemoryGuardUnavailable)
+	ck.Eq("", st.deleted)
+	disposition, err := m.DeleteMemoryWithReview(ctx, "ordinary", "rule")
+	ck.NoError(err)
+	ck.Eq(recall.ReviewNone, disposition)
+	ck.Eq("ordinary/rule", st.deleted)
 }
 
 func TestProtectedMemoryRealReviewMount(t *testing.T) {
@@ -290,6 +310,9 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 		}
 	}
 	checkEvent("before")
+	wrong := int64(0)
+	_, err = client.PutMemoryGuarded(ctx, memoryBearer(proxyChildToken, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "rule", Body: "stale", ExpectVersion: &wrong}))
+	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
 	proposed, err := put(proxyChildToken, "after")
 	ck.NoError(err)
 	ck.Eq("before", proposed.Msg.GetMemory().GetBody())
@@ -299,6 +322,9 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 		t.Fatalf("proposal announced: %+v", ch)
 	default:
 	}
+	_, err = put(proxyUserToken, "before")
+	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
+	ck.StrContains(err.Error(), recall.ErrPendingLocked.Error())
 	list, err := client.ListPendingMemories(ctx, memoryBearer(proxyUserToken, &pb.ListPendingMemoriesRequest{}))
 	ck.NoError(err)
 	ck.Eq(1, len(list.Msg.GetPending()))
@@ -325,6 +351,29 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 		t.Fatalf("rejection of unchanged live row announced content: %+v", ch)
 	default:
 	}
+	// Each row-returning mutation must report the real receipt. Seed distinct
+	// published keys so staging one cannot explain the next outcome.
+	for _, key := range []string{"edit", "append"} {
+		_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: key, Body: "live"}))
+		ck.NoError(err)
+		checkEvent("live")
+	}
+	edited, err := client.EditMemory(ctx, memoryBearer(proxyChildToken, &pb.EditMemoryRequest{Path: protectedIngressPath, Name: "edit", OldString: "live", NewString: "proposed"}))
+	ck.NoError(err)
+	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, edited.Msg.GetReviewDisposition())
+	ck.Eq("live", edited.Msg.GetMemory().GetBody())
+	appended, err := client.AppendMemory(ctx, memoryBearer(proxyChildToken, &pb.AppendMemoryRequest{Path: protectedIngressPath, Name: "append", Text: " extra"}))
+	ck.NoError(err)
+	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, appended.Msg.GetReviewDisposition())
+	ck.Eq("live", appended.Msg.GetMemory().GetBody())
+	_, err = client.VerifyMemory(ctx, memoryBearer(proxyUserToken, &pb.VerifyMemoryRequest{Path: protectedIngressPath, Name: "edit"}))
+	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
+	_, err = client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "ordinary", Name: "to-move", Body: "carry"}))
+	ck.NoError(err)
+	moved, err := client.MoveMemory(ctx, memoryBearer(proxyChildToken, &pb.MoveMemoryRequest{FromPath: "ordinary", FromName: "to-move", ToPath: protectedIngressPath, ToName: "moved"}))
+	ck.NoError(err)
+	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, moved.Msg.GetReviewDisposition())
+	ck.Eq("", moved.Msg.GetMemory().GetBody())
 	// A transfer's outcome comes from the committed destination receipt.
 	// Copying out of a published instruction is an ordinary live write.
 	outward, err := client.CopyMemory(ctx, memoryBearer(proxyChildToken, &pb.CopyMemoryRequest{
@@ -354,6 +403,18 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	select {
 	case ch := <-sub.changes:
 		t.Fatalf("staged create or delete announced: %+v", ch)
+	default:
+	}
+	_, err = client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "live-delete", Body: "live"}))
+	ck.NoError(err)
+	checkEvent("live")
+	applied, err := client.DeleteMemory(ctx, memoryBearer(proxyUserToken, &pb.DeleteMemoryRequest{Path: protectedIngressPath, Name: "live-delete"}))
+	ck.NoError(err)
+	ck.Nil(applied.Msg.ReviewDisposition)
+	checkEvent("")
+	select {
+	case ch := <-sub.changes:
+		t.Fatalf("live delete notified twice: %+v", ch)
 	default:
 	}
 	identity, err := client.PutProjectIdentity(ctx, memoryBearer(proxyUserToken, &pb.PutProjectIdentityRequest{Slug: "demo", Remotes: []string{"org/demo"}}))

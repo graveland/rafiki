@@ -143,7 +143,7 @@ func (m connectRecall) PutMemory(ctx context.Context, mem recall.Memory, opts re
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryKeyAccess(ctx, rt.st, mem.Path, mem.Name); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, mem.Path, mem.Name); err != nil {
 		return recall.Memory{}, err
 	}
 	opts.Writer = actorMemoryWriter(ctx)
@@ -152,15 +152,17 @@ func (m connectRecall) PutMemory(ctx context.Context, mem recall.Memory, opts re
 
 // DeleteMemory tombstones the caller's memory at (path, name).
 func (m connectRecall) DeleteMemory(ctx context.Context, path, name string) error {
+	_, err := m.DeleteMemoryWithReview(ctx, path, name)
+	return err
+}
+
+func (m connectRecall) DeleteMemoryWithReview(ctx context.Context, path, name string) (recall.ReviewDisposition, error) {
 	ctx = m.c.bindControlMemoryActor(ctx)
 	rt, err := m.runtime()
 	if err != nil {
-		return err
+		return recall.ReviewNone, err
 	}
-	if err := memoryKeyAccess(ctx, rt.st, path, name); err != nil {
-		return err
-	}
-	return rt.st.DeleteMemory(recall.WithWriterChild(ctx, recall.ActorFromContext(ctx).ChildID), recall.ActorFromContext(ctx).OwnerUserID, path, name)
+	return deleteMemoryWithReview(ctx, rt.st, path, name)
 }
 
 // Backfill arms the summary backfill. Admin-only: any other caller reads as
@@ -236,7 +238,7 @@ func (m connectRecall) EditMemory(ctx context.Context, path, name, oldString, ne
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryKeyAccess(ctx, rt.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, path, name); err != nil {
 		return recall.Memory{}, err
 	}
 	return rt.st.EditMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, path, name, oldString, newString, actorMemoryWriter(ctx))
@@ -248,7 +250,7 @@ func (m connectRecall) AppendMemory(ctx context.Context, path, name, text string
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryKeyAccess(ctx, rt.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, path, name); err != nil {
 		return recall.Memory{}, err
 	}
 	return rt.st.AppendMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, path, name, text, actorMemoryWriter(ctx))
@@ -260,7 +262,7 @@ func (m connectRecall) VerifyMemory(ctx context.Context, path, name string) (rec
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryKeyAccess(ctx, rt.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, path, name); err != nil {
 		return recall.Memory{}, err
 	}
 	return rt.st.VerifyMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, path, name)
@@ -286,10 +288,10 @@ func (m connectRecall) MoveMemory(ctx context.Context, fromPath, fromName, toPat
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryKeyAccess(ctx, rt.st, fromPath, fromName); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, fromPath, fromName); err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryKeyAccess(ctx, rt.st, toPath, toName); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, toPath, toName); err != nil {
 		return recall.Memory{}, err
 	}
 	return rt.st.MoveMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, fromPath, fromName, toPath, toName, actorMemoryWriter(ctx), expectSourceID)
@@ -301,10 +303,10 @@ func (m connectRecall) CopyMemory(ctx context.Context, fromPath, fromName, toPat
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryKeyAccess(ctx, rt.st, fromPath, fromName); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, fromPath, fromName); err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryKeyAccess(ctx, rt.st, toPath, toName); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, toPath, toName); err != nil {
 		return recall.Memory{}, err
 	}
 	return rt.st.CopyMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, fromPath, fromName, toPath, toName, actorMemoryWriter(ctx))

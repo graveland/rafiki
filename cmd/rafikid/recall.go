@@ -337,7 +337,7 @@ func (b *recallBinding) bindActor(ctx context.Context) context.Context {
 
 func (b *recallBinding) MemoryPutOpts(ctx context.Context, path, name, body string, meta json.RawMessage, validUntil *time.Time, opts recall.PutOpts) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryKeyAccess(ctx, b.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, path, name); err != nil {
 		return recall.Memory{}, err
 	}
 	if len(meta) == 0 && recall.ClassifyKey(path, name) != recall.KeyInstruction {
@@ -395,7 +395,7 @@ func (b *recallBinding) MemoryRead(ctx context.Context, path, name string, offse
 
 func (b *recallBinding) MemoryEdit(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryKeyAccess(ctx, b.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, path, name); err != nil {
 		return recall.Memory{}, err
 	}
 	return b.st.EditMemory(ctx, b.owner, path, name, oldString, newString, actorMemoryWriter(ctx))
@@ -403,7 +403,7 @@ func (b *recallBinding) MemoryEdit(ctx context.Context, path, name, oldString, n
 
 func (b *recallBinding) MemoryAppend(ctx context.Context, path, name, text string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryKeyAccess(ctx, b.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, path, name); err != nil {
 		return recall.Memory{}, err
 	}
 	return b.st.AppendMemory(ctx, b.owner, path, name, text, actorMemoryWriter(ctx))
@@ -411,7 +411,7 @@ func (b *recallBinding) MemoryAppend(ctx context.Context, path, name, text strin
 
 func (b *recallBinding) MemoryVerify(ctx context.Context, path, name string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryKeyAccess(ctx, b.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, path, name); err != nil {
 		return recall.Memory{}, err
 	}
 	return b.st.VerifyMemory(ctx, b.owner, path, name)
@@ -489,10 +489,10 @@ func memoryOutline(ms []recall.Memory, path string, total int) string {
 
 func (b *recallBinding) MemoryMove(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryKeyAccess(ctx, b.st, fromPath, fromName); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, fromPath, fromName); err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryKeyAccess(ctx, b.st, toPath, toName); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, toPath, toName); err != nil {
 		return recall.Memory{}, err
 	}
 	return b.st.MoveMemory(ctx, b.owner, fromPath, fromName, toPath, toName, actorMemoryWriter(ctx), nil)
@@ -500,21 +500,22 @@ func (b *recallBinding) MemoryMove(ctx context.Context, fromPath, fromName, toPa
 
 func (b *recallBinding) MemoryCopy(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryKeyAccess(ctx, b.st, fromPath, fromName); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, fromPath, fromName); err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryKeyAccess(ctx, b.st, toPath, toName); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, toPath, toName); err != nil {
 		return recall.Memory{}, err
 	}
 	return b.st.CopyMemory(ctx, b.owner, fromPath, fromName, toPath, toName, actorMemoryWriter(ctx))
 }
 
 func (b *recallBinding) MemoryDelete(ctx context.Context, path, name string) error {
-	ctx = b.bindActor(ctx)
-	if err := memoryKeyAccess(ctx, b.st, path, name); err != nil {
-		return err
-	}
-	return b.st.DeleteMemory(recall.WithWriterChild(ctx, b.actor.ChildID), b.owner, path, name)
+	_, err := b.MemoryDeleteWithReview(ctx, path, name)
+	return err
+}
+
+func (b *recallBinding) MemoryDeleteWithReview(ctx context.Context, path, name string) (recall.ReviewDisposition, error) {
+	return deleteMemoryWithReview(b.bindActor(ctx), b.st, path, name)
 }
 
 func (b *recallBinding) MemoryDeleteTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error) {
