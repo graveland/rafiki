@@ -114,6 +114,10 @@ func recallError(err error) error {
 		return refusal
 	}
 	switch {
+	case errors.Is(err, recall.ErrProtectedMemory):
+		return connect.NewError(connect.CodePermissionDenied, recall.ErrProtectedMemory)
+	case errors.Is(err, recall.ErrInvalidInstruction):
+		return connect.NewError(connect.CodeInvalidArgument, recall.ErrInvalidInstruction)
 	case errors.Is(err, recall.ErrNotFound):
 		return connect.NewError(connect.CodeNotFound, err)
 	case errors.Is(err, recall.ErrVersionMismatch), errors.Is(err, recall.ErrSourceMismatch), errors.Is(err, recall.ErrMemoryIDMismatch):

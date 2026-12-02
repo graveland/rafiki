@@ -652,3 +652,21 @@ func TestMemoryTreeAcknowledgesFiltersOnEveryPage(t *testing.T) {
 		})
 	}
 }
+
+func TestRecallProtectedErrorsRedactWrappedText(t *testing.T) {
+	ck := assert.NewAborting(t)
+	for _, tc := range []struct {
+		cause error
+		code  connect.Code
+	}{
+		{recall.ErrProtectedMemory, connect.CodePermissionDenied},
+		{recall.ErrInvalidInstruction, connect.CodeInvalidArgument},
+	} {
+		err := recallError(fmt.Errorf("private text and key: %w", tc.cause))
+		var reply *connect.Error
+		ck.True(errors.As(err, &reply))
+		ck.Eq(tc.code, reply.Code())
+		ck.Eq(tc.cause.Error(), reply.Message())
+		ck.Eq(0, len(reply.Details()), "no new reason or private metadata for these codes")
+	}
+}

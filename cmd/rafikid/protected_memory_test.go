@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -462,6 +463,28 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq("projects.demo", identity.Msg.GetMemory().GetPath())
 	ck.Eq("identity", identity.Msg.GetMemory().GetName())
+	// The mounted route reaches the real store's canonical refusals.
+	checkRefusal := func(err error, code connect.Code, message string) {
+		t.Helper()
+		var reply *connect.Error
+		ck.True(errors.As(err, &reply))
+		ck.Eq(code, reply.Code())
+		ck.Eq(message, reply.Message())
+		ck.Eq(0, len(reply.Details()))
+	}
+	_, err = client.GetMemory(ctx, memoryBearer(proxyChildToken, &pb.GetMemoryRequest{Path: "projects.demo", Name: "identity"}))
+	checkRefusal(err, connect.CodePermissionDenied, recall.ErrProtectedMemory.Error())
+	_, err = client.PutMemory(ctx, memoryBearer(proxyChildToken, &pb.PutMemoryRequest{Path: "projects.demo", Name: "identity", Body: "do not write"}))
+	checkRefusal(err, connect.CodePermissionDenied, recall.ErrProtectedMemory.Error())
+	_, err = client.PutMemory(ctx, memoryBearer(proxyChildToken, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "bad", Body: ""}))
+	checkRefusal(err, connect.CodeInvalidArgument, recall.ErrInvalidInstruction.Error())
+	ordinary, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "ordinary", Name: "bulk", Body: "kept"}))
+	ck.NoError(err)
+	_, err = client.DeleteMemories(ctx, memoryBearer(proxyChildToken, &pb.DeleteMemoriesRequest{Ids: []string{ordinary.Msg.GetMemory().GetId(), identity.Msg.GetMemory().GetId()}}))
+	checkRefusal(err, connect.CodePermissionDenied, recall.ErrProtectedMemory.Error())
+	kept, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "ordinary", Name: "bulk"}))
+	ck.NoError(err)
+	ck.Eq("kept", kept.Msg.GetMemory().GetBody())
 
 }
 
