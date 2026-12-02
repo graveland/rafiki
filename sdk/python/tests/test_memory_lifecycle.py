@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
+import rafiki.client as sdk_client
 from rafiki import Client, ConnectError, RafikiMemoryReviewWarning, control_pb as pb
 from rafiki.connect import EPOCH, EPOCH_HEADER
 
@@ -405,6 +406,31 @@ def test_legacy_pending_warning_does_not_echo_caller_source(wire):
     assert f"RafikiMemoryReviewWarning: {REVIEW_REMINDER}" in rendered
     assert "literal private proposal" not in rendered
     assert_requests(seen, [("AppendMemory", {**KEY, "text": "literal private proposal"})])
+
+
+def test_default_review_warning_filter_shows_first_pending_call_per_verb(wire, monkeypatch):
+    c, seen, reply = wire
+    reply.extend([(200, {"reviewDisposition": PENDING})] * 4)
+    # Restore the module registry and pytest's warning filters after exercising
+    # Python's default action for this warning category.
+    with monkeypatch.context() as patch, warnings.catch_warnings(record=True) as caught:
+        patch.setattr(sdk_client, "__warningregistry__", {}, raising=False)
+        warnings.simplefilter("default", RafikiMemoryReviewWarning)
+        c.memory_put(INSTRUCTION, "m1", PROPOSAL)
+        assert len(caught) == 1
+        c.memory_put(INSTRUCTION, "m2", PROPOSAL, expect_version=0)
+        assert len(caught) == 1
+        c.memory_append(INSTRUCTION, "m3", PROPOSAL)
+        assert len(caught) == 2
+        c.memory_append(INSTRUCTION, "m4", PROPOSAL)
+        assert len(caught) == 2
+    assert [(w.category, str(w.message)) for w in caught] == [(RafikiMemoryReviewWarning, REVIEW_REMINDER)] * 2
+    assert_requests(seen, [
+        ("PutMemory", {**KEY, "name": "m1", "body": PROPOSAL}),
+        ("PutMemoryGuarded", {**KEY, "name": "m2", "body": PROPOSAL, "expectVersion": "0"}),
+        ("AppendMemory", {**KEY, "name": "m3", "text": PROPOSAL}),
+        ("AppendMemory", {**KEY, "name": "m4", "text": PROPOSAL}),
+    ])
 
 
 def test_warning_filter_error_is_after_the_mutation(wire):

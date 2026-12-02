@@ -677,9 +677,12 @@ if receipt.review_disposition == control_pb.MemoryReviewDisposition.MEMORY_REVIE
 Legacy put, edit, append, move, and copy still return only the response's
 `memory`; `memory_delete` still returns `None`. On an explicit `PENDING`
 response they emit a best-effort `rafiki.RafikiMemoryReviewWarning` with the
-fixed reminder above. Python warning filters can suppress it (including
-repeat suppression) or turn it into an exception (`-W error` or an `error`
-filter). That exception is raised **after** the daemon saved the proposal;
+fixed reminder above. Python's default warning filter shows it only once per
+legacy verb per process, even if later proposals concern different entries.
+Scripts that relay every pending save to the user should use the `*_result`
+methods instead. Other warning filters can suppress it entirely or turn it
+into an exception (`-W error` or an `error` filter). That exception is raised
+**after** the daemon saved the proposal;
 it does not roll back the side effect. Do not retry the write or call the
 receipt method to recover the discarded receipt. Use the full receipt on the
 first call when handling pending review must not depend on warning filters.

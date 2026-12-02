@@ -227,7 +227,12 @@ class RafikiResumeWarning(UserWarning):
 
 
 class RafikiMemoryReviewWarning(UserWarning):
-    """A legacy memory mutation saved a proposal that requires user approval."""
+    """A legacy memory mutation saved a proposal that requires user approval.
+
+    Python's default warning filter shows this reminder once per legacy verb
+    per process. Scripts relaying every pending save should use the
+    ``memory_*_result`` methods instead.
+    """
 
 
 def _warn_if_memory_pending(disposition: str | None) -> None:
