@@ -565,8 +565,8 @@ set must be able to see that directory. Other executors use their configured
 the next call after you create the directory automatically switches there and
 reports the switch once. Jobs already started keep their original directory.
 If home is missing the directory, the agent reads project instructions from
-another executor that has it. A later switch does not replace those
-instructions. A Claude process still requires its launch directory to exist.
+the first executor in its set that has it. The daemon saves the instructions
+with the child, so a later switch or resume does not replace them. A Claude process still requires its launch directory to exist.
 
 
 ### Sandboxes

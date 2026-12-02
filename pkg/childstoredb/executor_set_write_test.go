@@ -92,3 +92,26 @@ func TestFullRowUpsertNeverUndoesASetUpdate(t *testing.T) {
 	c.EqDeep([]string{"A"}, got.ExecutorSet, "the stale snapshot must not undo the set update")
 	c.Eq(string(protocol.StatusStreaming), got.Status, "the rest of the row is still written")
 }
+
+func TestWorkspaceProjectSurvivesStaleUpsertAndClosedRowsAreUnchanged(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := testPool(t)
+	s := New(pool)
+	ctx := t.Context()
+	id := "c_workspace_project_" + time.Now().Format("150405.000000")
+	row := childstore.ChildRecord{ChildID: id, Kind: protocol.KindFundi, Status: string(protocol.StatusExited), SpawnedAt: time.Now()}
+	c.NoError(s.Upsert(ctx, row))
+	project := &childstore.WorkspaceProjectContext{Executor: "source", Text: ""}
+	c.NoError(s.SetWorkspaceProject(ctx, id, project))
+	c.NoError(s.Upsert(ctx, row))
+	c.EqDeep(project, findRecord(t, s, id).Config.WorkspaceProject)
+	id += "_closed"
+	row.ChildID = id
+	c.NoError(s.Upsert(ctx, row))
+	c.NoError(s.Delete(ctx, id))
+	c.NoError(s.SetWorkspaceProject(ctx, id, project))
+	var closed, hasProject bool
+	c.NoError(pool.QueryRow(ctx, `SELECT closed_at IS NOT NULL, config ? 'workspaceProject' FROM conversations.child WHERE child_id = $1`, id).Scan(&closed, &hasProject))
+	c.True(closed)
+	c.False(hasProject)
+}

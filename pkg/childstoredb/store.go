@@ -70,7 +70,9 @@ ON CONFLICT (child_id) DO UPDATE SET
     max_depth         = EXCLUDED.max_depth,
     max_cost          = EXCLUDED.max_cost,
     max_children      = EXCLUDED.max_children,
-    config            = EXCLUDED.config,
+    config            = CASE WHEN conversations.child.config ? 'workspaceProject'
+                        THEN jsonb_set(EXCLUDED.config, '{workspaceProject}', conversations.child.config->'workspaceProject')
+                        ELSE EXCLUDED.config END,
     labels            = EXCLUDED.labels,
     result            = EXCLUDED.result,
     pending_question  = EXCLUDED.pending_question,
@@ -176,6 +178,20 @@ func (s *Store) SetExecutorSet(ctx context.Context, childID string, set []string
 		`UPDATE conversations.child SET executor_set = $2
 		  WHERE child_id = $1 AND closed_at IS NULL`, childID, set); err != nil {
 		return fmt.Errorf("childstoredb: set executor set %s: %w", childID, err)
+	}
+	return nil
+}
+
+// SetWorkspaceProject updates only the project snapshot on a live row.
+func (s *Store) SetWorkspaceProject(ctx context.Context, childID string, project *childstore.WorkspaceProjectContext) error {
+	data, err := json.Marshal(project)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `UPDATE conversations.child SET config = jsonb_set(config, '{workspaceProject}', $2::jsonb)
+		WHERE child_id = $1 AND closed_at IS NULL AND NOT (config ? 'workspaceProject')`, childID, data)
+	if err != nil {
+		return fmt.Errorf("childstoredb: set workspace project %s: %w", childID, err)
 	}
 	return nil
 }

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executors"
@@ -153,7 +154,7 @@ type boundExecutor struct {
 	projectExecutor  string // Set before child start, or by the first successful late load.
 	projectLoaded    bool
 	projectText      string
-	onProjectContext func(string)
+	onProjectContext func(*childstore.WorkspaceProjectContext, bool)
 
 	mu       sync.Mutex
 	bindings map[string]*binding // executor id → live binding
@@ -1796,16 +1797,30 @@ func (b *boundExecutor) ProjectContext(ctx context.Context) (string, error) {
 	return b.loadSpawnProject(ctx)
 }
 
+func (b *boundExecutor) workspaceProject() *childstore.WorkspaceProjectContext {
+	b.projectMu.Lock()
+	defer b.projectMu.Unlock()
+	if !b.projectLoaded {
+		return nil
+	}
+	return &childstore.WorkspaceProjectContext{Executor: b.projectExecutor, Text: b.projectText}
+}
+
 func (b *boundExecutor) loadSpawnProject(ctx context.Context) (string, error) {
-	// The runtime calls this before publishing the child's tool registry.
-	if b.projectLoaded {
-		return b.projectText, nil
+	if saved := b.workspaceProject(); saved != nil {
+		return saved.Text, nil
 	}
 	project, err := callProject(ctx, b, func(ctx context.Context, cl tools.ExecutorClient) (string, error) {
 		return fetchProjectContext(ctx, cl)
 	})
 	if err == nil {
+		b.projectMu.Lock()
 		b.projectLoaded, b.projectText = true, project
+		saved := &childstore.WorkspaceProjectContext{Executor: b.projectExecutor, Text: project}
+		b.projectMu.Unlock()
+		if b.onProjectContext != nil {
+			b.onProjectContext(saved, false)
+		}
 	}
 	return project, err
 }
@@ -1824,8 +1839,8 @@ func (b *boundExecutor) loadSwitchedProject(ctx context.Context, execID string, 
 		return
 	}
 	b.projectLoaded, b.projectText, b.projectExecutor = true, text, execID
-	if text != "" && b.onProjectContext != nil {
-		b.onProjectContext("Project instructions from " + b.binder.DisplayName(execID) + ":\n" + text)
+	if b.onProjectContext != nil {
+		b.onProjectContext(&childstore.WorkspaceProjectContext{Executor: execID, Text: text}, true)
 	}
 }
 

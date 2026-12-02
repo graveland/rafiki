@@ -2829,24 +2829,32 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		}
 	}
 
+	var project *childstore.WorkspaceProjectContext
+	if req.Kind == protocol.KindFundi {
+		if bound := c.boundExecutorFor(childID); bound != nil {
+			project = bound.workspaceProject()
+		}
+	}
+
 	// FIX 5: Insert a minimal record at StatusSpawning immediately after the
 	// process is confirmed running. A crash between exec and Idle() would
 	// otherwise leave an orphan pi process with no persisted record.
 	sess := &childstore.Session{
-		ChildID:      childID,
-		OwnerUserID:  owner.UserID,
-		PID:          ch.PID(),
-		Status:       protocol.StatusSpawning,
-		Name:         req.Name,
-		Cwd:          req.Cwd,
-		Kind:         req.Kind,
-		ConfigDir:    req.ConfigDir,
-		Provider:     req.Provider,
-		Model:        req.Model,
-		Thinking:     req.Thinking,
-		StartedAt:    now,
-		LastActivity: now,
-		Labels:       initLabels,
+		WorkspaceProject: project,
+		ChildID:          childID,
+		OwnerUserID:      owner.UserID,
+		PID:              ch.PID(),
+		Status:           protocol.StatusSpawning,
+		Name:             req.Name,
+		Cwd:              req.Cwd,
+		Kind:             req.Kind,
+		ConfigDir:        req.ConfigDir,
+		Provider:         req.Provider,
+		Model:            req.Model,
+		Thinking:         req.Thinking,
+		StartedAt:        now,
+		LastActivity:     now,
+		Labels:           initLabels,
 
 		NoSession:          req.NoSession,
 		SessionDir:         req.SessionDir,

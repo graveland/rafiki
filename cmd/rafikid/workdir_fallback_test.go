@@ -12,12 +12,14 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executor"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
 // homeView simulates the home executor's separate filesystem on the same host
@@ -114,4 +116,57 @@ func TestWorkdirFallbackHomeUsesOtherProjectAndReprovisionsPending(t *testing.T)
 	ck.Eq(missing, pwd)
 	ck.Eq(int32(1), source.reads.Load(), "source is read only once")
 	ck.Eq(int32(0), home.reads.Load(), "later switch must not load context again")
+	t.Run("resume restores the durable project without another read", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		sess := &childstore.Session{
+			ChildID: "c_workdir", Kind: protocol.KindFundi, Cwd: req.Cwd, Model: req.Model,
+			ExecutorSet: req.Executors, Labels: map[string]string{homeExecutorLabel: "home"},
+			WorkspaceProject: be.workspaceProject(),
+		}
+		resumeController := newTestController(t)
+		resumeController.execPool = pool
+		restored := childstore.SessionFromRecord(childstore.RecordFromSnapshot(sess.Snapshot()))
+		resumeController.st.Insert(restored)
+		ck.NoError(os.WriteFile(filepath.Join(sourcePath, "CLAUDE.md"), []byte("CHANGED_PROJECT"), 0o600))
+		req := resumeRequestFromSnapshot(restored.Snapshot(), "")
+		ro, err := resumeController.agentRuntimeOptionsFor(req, sess.ChildID, true, "", "", "", "")
+		ck.Require().NoError(err)
+		ck.StrContains(*ro.ProjectContext, "UNIQUE_OTHER_PROJECT")
+		ck.Eq(int32(1), source.reads.Load())
+		ck.Eq(int32(0), home.reads.Load())
+	})
+}
+
+func TestWorkdirProjectSourceUsesSetOrderAtSpawnAndResume(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		name := "spawn"
+		if resume {
+			name = "resume with no saved context"
+		}
+		t.Run(name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			c, fb, be, reach := homeFixture(t, "a", "z")
+			req := baseRequest()
+			req.Executors = []string{"z", "a"}
+			if resume {
+				c.st.Insert(&childstore.Session{ChildID: be.childID, Kind: protocol.KindFundi, Cwd: req.Cwd, ExecutorSet: req.Executors})
+			}
+			second := make(chan struct{})
+			fb.onProvisionCtx = func(ctx context.Context, id string) {
+				if id == "a" {
+					close(second)
+					return
+				}
+				select {
+				case <-second:
+				case <-ctx.Done():
+				}
+			}
+			home, _, err := c.resolveHomeExecutor(t.Context(), req, be, reach)
+			ck.Require().NoError(err)
+			ck.Eq("", home, "ambiguous placement must not choose a home")
+			info := c.homeInfo(t.Context(), req, executorOwner{}, be, home, false, nil, reach)
+			ck.Eq("z:ctx", info.Project, "use declared set order rather than reply or lexical order")
+		})
+	}
 }

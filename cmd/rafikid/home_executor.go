@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -58,14 +59,16 @@ func (c *Controller) resolveHomeExecutor(ctx context.Context, req protocol.Spawn
 		}
 	}
 	var hits []workdirHit
-	if req.Cwd != "" && !c.hasWorkspaceChild(be.childID) {
+	_, resuming := c.st.Get(be.childID)
+	if req.Cwd != "" && !be.projectLoaded {
 		candidates := reach
 		if binder, ok := be.binder.(*controllerBinder); ok {
 			candidates = binder.workdirCandidates(be.childID, reach)
 		}
 		var err error
+		candidates = workspaceProjectOrder(candidates, req.Executors)
 		hits, err = scanSpawnWorkdir(ctx, req.Cwd, be.binder, candidates)
-		if err != nil {
+		if err != nil && !resuming {
 			return "", nil, err
 		}
 	}
@@ -106,12 +109,19 @@ func (c *Controller) resolveHomeExecutor(ctx context.Context, req protocol.Spawn
 	return home, warnings, err
 }
 
-func (c *Controller) hasWorkspaceChild(id string) bool {
-	if c.st == nil {
-		return false
+// Finite sets retain their declared order. Implicit all/legacy sets have
+// no declared ordering, so use the stable placement order.
+func workspaceProjectOrder(candidates []executors.Executor, ids []string) []executors.Executor {
+	ordered := slices.Clone(candidates)
+	sortCandidates(ordered)
+	priority := make(map[string]int, len(ids))
+	for i, id := range ids {
+		priority[id] = i + 1
 	}
-	_, ok := c.st.Get(id)
-	return ok
+	slices.SortStableFunc(ordered, func(a, b executors.Executor) int {
+		return priority[a.ID] - priority[b.ID]
+	})
+	return ordered
 }
 
 func (c *Controller) chooseWorkspaceHome(req protocol.SpawnRequest, be *boundExecutor, reach []executors.Executor, hits []workdirHit) (string, []string, error) {

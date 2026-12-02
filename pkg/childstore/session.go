@@ -13,6 +13,13 @@ import (
 //
 // Holders must use Snapshot() to read; never expose *Session pointers
 // outside this package.
+// WorkspaceProjectContext is an immutable snapshot of the project files read
+// for a fundi child. A nil pointer means no successful read yet.
+type WorkspaceProjectContext struct {
+	Executor string `json:"executor"`
+	Text     string `json:"text"`
+}
+
 type Session struct {
 	// mu guards every exported field below. All field reads should go through
 	// Snapshot() (which takes the lock). Writes within the store package must
@@ -104,6 +111,7 @@ type Session struct {
 	NoContextFiles     bool
 	SystemPrompt       string
 	AppendSystemPrompt string
+	WorkspaceProject   *WorkspaceProjectContext
 	// ForkFromNodeID is the conversation node this child's conversation was
 	// forked from. It resolves ONCE at spawn — from a fork_from reference or
 	// from a tag — and is carried across resume verbatim: moving a tag never
@@ -266,6 +274,7 @@ type Snapshot struct {
 	NoContextFiles     bool
 	SystemPrompt       string
 	AppendSystemPrompt string
+	WorkspaceProject   *WorkspaceProjectContext
 	// ForkFromNodeID mirrors Session.ForkFromNodeID — see its doc comment.
 	ForkFromNodeID string
 	Prefill        []protocol.PrefillRead
@@ -376,9 +385,10 @@ func (s *Session) Snapshot() Snapshot {
 		NoThemes:          s.NoThemes,
 		NoContextFiles:    s.NoContextFiles,
 		SystemPrompt:      s.SystemPrompt, AppendSystemPrompt: s.AppendSystemPrompt,
-		ForkFromNodeID: s.ForkFromNodeID,
-		Prefill:        copyPrefill(s.Prefill),
-		Verbose:        s.Verbose, PiBinary: s.PiBinary,
+		WorkspaceProject: s.WorkspaceProject,
+		ForkFromNodeID:   s.ForkFromNodeID,
+		Prefill:          copyPrefill(s.Prefill),
+		Verbose:          s.Verbose, PiBinary: s.PiBinary,
 		ExtraArgs: copyStrings(s.ExtraArgs),
 
 		RecordRequests: s.RecordRequests,

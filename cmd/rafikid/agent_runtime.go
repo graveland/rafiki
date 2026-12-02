@@ -811,7 +811,25 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 			binder = c.binderForOverride(req, owner)
 		}
 		be := newBoundExecutor(childID, binder)
-		be.onProjectContext = func(text string) { c.sendSteer(childID, text) }
+		if snap, ok := c.st.Get(childID); ok && snap.WorkspaceProject != nil {
+			be.projectExecutor = snap.WorkspaceProject.Executor
+			be.projectText = snap.WorkspaceProject.Text
+			be.projectLoaded = true
+		}
+		be.onProjectContext = func(project *childstore.WorkspaceProjectContext, switched bool) {
+			if err := c.st.Update(childID, func(s *childstore.Session) { s.WorkspaceProject = project }); err == nil {
+				if writer, ok := c.children.(childstore.WorkspaceProjectWriter); ok {
+					ctx, cancel := context.WithTimeout(c.controlContext(), homeProbeTimeout)
+					defer cancel()
+					if err := writer.SetWorkspaceProject(ctx, childID, project); err != nil {
+						slog.Warn("could not save workspace project snapshot", "child", childID, "error", err)
+					}
+				}
+			}
+			if switched && project.Text != "" {
+				c.sendSteer(childID, "Project instructions from "+be.binder.DisplayName(project.Executor)+":\n"+project.Text)
+			}
+		}
 		exec = be
 		// Retain the binding so a per-call consumer (and the teardown that
 		// drops it) has a handle on the child's current binding. Job exits do

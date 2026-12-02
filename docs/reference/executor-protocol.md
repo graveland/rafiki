@@ -245,8 +245,11 @@ A fresh fundi spawn with an explicit `cwd` checks its admitted executor set
 concurrently with a shared five-second probe budget. At least one executor
 must verify the directory. If none does and some cannot be reached, the error
 names the unavailable executors rather than claiming the path is missing.
-Project context comes from one verified workspace, preferring home, and is
-not refreshed on a later switch. The sandbox's configured directory still
+Project context prefers a verified home, then the first hit in the declared
+executor-set order (stable placement order for `all` or legacy sets). The
+child record snapshots the first successful read, so neither a switch nor
+resume rereads the files. A resumed child without a snapshot tries the same
+selection without making the directory check an admission gate. The sandbox's configured directory still
 applies when the workspace is in a sandbox. Claude's launch directory remains
 strict. A strict probe whose response is lost may leave an in-memory workspace
 until that executor exits; the daemon releases every returned workspace it does
