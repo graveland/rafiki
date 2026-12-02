@@ -28,6 +28,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/executors"
+	"go.graveland.dev/rafiki/pkg/fundi"
 	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
@@ -295,6 +296,51 @@ func TestMemoryBlockSandboxSkipsLookup(t *testing.T) {
 	ck.StrContains(b, "project hook")
 	ck.Eq(recall.RuleInherited, readSpawnMemoryBlock(t, f, sandbox).Rule)
 
+}
+
+type countingMemoryFactsClient struct {
+	*fakeExec
+	facts projectctx.Facts
+	reads int
+}
+
+func (c *countingMemoryFactsClient) ProjectFacts(context.Context) (projectctx.Facts, error) {
+	c.reads++
+	return c.facts, nil
+}
+
+func TestMemoryBlockProjectSourceWithoutIsolationRow(t *testing.T) {
+	f := memoryBlockFixture(t)
+	ck := assert.NewAborting(t)
+	f.ctrl.execPool = &fakePool{}
+	f.ctrl.execStore = &fakeExecStore{}
+	putSpawnMemory(t, f, "user", "user hook")
+	putSpawnMemory(t, f, "projects.demo", "project hook")
+
+	const source, workspace = "unlisted-source", "verified-workspace"
+	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Cwd: memoryBlockRepo(t)}
+	// The captured source still has a usable verified binding. Only its row
+	// is missing, so a lookup that guesses native would resolve demo.
+	client := &countingMemoryFactsClient{
+		fakeExec: &fakeExec{id: source},
+		facts:    projectctx.Facts{Cwd: req.Cwd, GitConfigProject: "demo"},
+	}
+	be := &boundExecutor{bindings: map[string]*binding{source: {wsID: workspace, cl: client}}}
+	be.preferProjectSource(source, workspace)
+	childID := uniqueForkName("missing-isolation-row")
+	_, err := f.ctrl.fundiSpawnMemoryBlock(t.Context(), req, childID, f.owner, fundi.RuntimeOptions{
+		Executor: be,
+		Recall:   newRecallBinding(f.ctrl, users.Identity{UserID: f.owner}, childID),
+	})
+	ck.Require().NoError(err)
+	block := readSpawnMemoryBlock(t, f, childID)
+	ck.Eq(0, client.reads, "must not read facts without an isolation row")
+	ck.Eq(recall.RuleNone, block.Rule)
+	ck.Eq("", block.Project)
+	ck.StrContains(block.Body, "Project: none (user memories only).")
+	ck.StrContains(block.Body, "no executor could read the working directory")
+	ck.StrContains(block.Body, "user hook")
+	ck.NotStrContains(block.Body, "project hook")
 }
 
 type memoryFactsRPCClient struct {

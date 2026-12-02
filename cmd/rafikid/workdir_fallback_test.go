@@ -422,6 +422,7 @@ func TestMemoryBlockUsesVerifiedWorkdirSource(t *testing.T) {
 		homeContainer, sourceContainer bool
 		legacyHome                     bool
 		parentArtifact, parentProject  bool
+		foreignArtifact                bool
 		wantInherited                  bool
 	}{
 		{name: "pending home", home: "home", wantProject: "source-project"},
@@ -433,6 +434,7 @@ func TestMemoryBlockUsesVerifiedWorkdirSource(t *testing.T) {
 		{name: "native source and container home", home: "home", homeContainer: true, parentArtifact: true, parentProject: true, wantProject: "source-project"},
 		{name: "container source without parent artifact", home: "home", sourceContainer: true, wantProject: "source-project"},
 		{name: "container source without parent project", home: "home", sourceContainer: true, parentArtifact: true, wantProject: "source-project"},
+		{name: "container source with foreign parent artifact", home: "home", sourceContainer: true, parentArtifact: true, parentProject: true, foreignArtifact: true, wantProject: "source-project"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := memoryBlockFixture(t)
@@ -494,8 +496,18 @@ func TestMemoryBlockUsesVerifiedWorkdirSource(t *testing.T) {
 					if tc.parentProject {
 						parentReq.Cwd = memoryBlockRepo(t)
 					}
-					_, err := f.ctrl.spawnMemoryBlock(t.Context(), parentReq, parent, f.owner, true, false, false, localProjectFacts(parentReq.Cwd))
+					artifactOwner := f.owner
+					if tc.foreignArtifact {
+						// Keep the session owner valid for spawn admission; only the saved artifact is foreign.
+						artifactOwner = insertOwnerUser(t, f.pool, uniqueForkName("foreign-parent-artifact"), false)
+					}
+					_, err := f.ctrl.spawnMemoryBlock(t.Context(), parentReq, parent, artifactOwner, true, false, false, localProjectFacts(parentReq.Cwd))
 					ck.Require().NoError(err)
+					if tc.foreignArtifact {
+						artifact := readSpawnMemoryBlock(t, f, parent)
+						ck.Eq(artifactOwner, artifact.OwnerUserID)
+						ck.Eq("demo", artifact.Project)
+					}
 				}
 			}
 			res, err := f.ctrl.Spawn(t.Context(), req, users.Identity{UserID: f.owner})

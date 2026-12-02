@@ -701,7 +701,8 @@ regardless of which selector was used. With all worker slots occupied, up to
 without starting workers. Further calls receive `ResourceExhausted`. Cancellation
 or deadline expiry ends the wait or RPC but cannot interrupt a stuck filesystem
 call; the worker holds its slot until it returns.
-At spawn, the daemon allows three seconds before opening the memory snapshot.
+At spawn, the daemon allows three seconds for the facts lookup before opening
+the memory snapshot.
 If either the daemon's deadline expires or the executor reports
 `DeadlineExceeded`, the user-only memory block gets the same timeout category.
 Other executor failures use a generic category; peer error text is never
@@ -715,13 +716,19 @@ deadline handling on both selectors.
 Fundi spawns use the selected project source, even when it differs from the
 home or no home was chosen. Facts use only an existing cwd workspace, never a
 legacy fallback root. A lost source workspace does not cause a retry, a new
-binding, or a read of another executor. Daraja-hosted Claude children use the
-launch executor as their project source, sending cwd without allocating a
-workspace. On either path, a container project source inherits the same-owner
-parent's saved project if present, without a facts RPC. A native source or a
-container source without a saved parent project resolves on that source. If an older executor rejects or ignores `workdir`, an
-error or an empty response `cwd` results in user-only memories with a problem
-line. The daemon does not retry with a workspace handle.
+binding, or a read of another executor. If the selected source's isolation row
+is unavailable from both the live pool and the durable store, Fundi renders a
+user-only block with a lookup-failure diagnostic and does not read facts or
+assume an isolation type. The durable row lookup can take up to three seconds
+before the separate facts timeout starts.
+
+Daraja-hosted Claude children use the launch executor as their project source,
+sending cwd without allocating a workspace. On either path, a container
+project source inherits the same-owner parent's saved project if present,
+without a facts RPC. A native source or a container source without a
+same-owner saved parent project resolves on that source. If an older executor
+rejects or ignores `workdir`, an error or an empty response `cwd` results in
+user-only memories with a problem line. The daemon does not retry with a workspace handle.
 
 A non-Git workspace is a valid answer, with `inGit` false and any workspace
 markers still returned. Remote URLs omit userinfo, query strings, and
