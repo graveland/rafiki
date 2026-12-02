@@ -4,6 +4,7 @@ package darajapool
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"log/slog"
@@ -31,10 +32,9 @@ var ErrInterruptNotSupported = errors.New("darajapool: interrupting a daraja-hos
 const watchRetryBackoff = 500 * time.Millisecond
 
 // darajaLostGrace is how long a Runner waits for a lost daraja to reconnect
-// before declaring the child gone. A daraja that survives a daemon restart
-// re-dials within its backoff ceiling, so a connection absent for this long
-// means the daraja (and its claude) died with its executor; without a bound
-// the child would sit idle forever with nothing behind it.
+// before declaring the child gone. It covers reconnects to the same daemon;
+// restarting the daemon invalidates the in-memory credential. Without the
+// bound an unreachable generation could leave the wrapper idle forever.
 const darajaLostGrace = 2 * time.Minute
 
 // darajaShutdownTimeout bounds Terminate/Kill's own Shutdown RPC call — it
@@ -63,6 +63,7 @@ type exitInfo struct {
 type Runner struct {
 	pool    *Pool
 	childID string
+	digest  [sha256.Size]byte
 
 	pr *io.PipeReader
 	pw *io.PipeWriter
@@ -99,14 +100,22 @@ type Runner struct {
 	resetPending atomic.Bool
 }
 
-// NewRunner returns a Runner for a daraja already connected in pool under
-// childID.
+// NewRunner binds to an already registered launch. Launch callers use the
+// result instead, so a concurrent change of the current launch cannot retarget it.
 func NewRunner(pool *Pool, childID string) *Runner {
+	pool.reg.mu.Lock()
+	digest := pool.reg.generations[childID]
+	pool.reg.mu.Unlock()
+	return newRunner(pool, childID, digest)
+}
+
+func newRunner(pool *Pool, childID string, digest [sha256.Size]byte) *Runner {
 	pr, pw := io.Pipe()
 	sr, sw := io.Pipe()
 	return &Runner{
 		pool:      pool,
 		childID:   childID,
+		digest:    digest,
 		pr:        pr,
 		pw:        pw,
 		sr:        sr,
@@ -141,7 +150,7 @@ type darajaStdin struct {
 }
 
 func (s *darajaStdin) Write(p []byte) (int, error) {
-	if err := s.runner.pool.Send(s.runner.childID, p); err != nil {
+	if err := s.runner.pool.sendForLaunch(s.runner.childID, s.runner.digest, p); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -177,7 +186,7 @@ func (r *Runner) pump() {
 		default:
 		}
 
-		events, unsub, err := r.pool.Watch(r.childID)
+		events, unsub, err := r.pool.watchLaunch(r.childID, r.digest)
 		if err != nil {
 			// No connection right now (e.g. mid-reconnect). WireDaraja's
 			// OnDisconnect callback already marked the child unreachable;
@@ -255,6 +264,7 @@ func (r *Runner) drain(events <-chan *fanEvent) bool {
 }
 
 func (r *Runner) reportExit(code int, signal string) {
+	r.pool.retire(r.childID, r.digest)
 	select {
 	case r.exitCh <- exitInfo{code: code, signal: signal}:
 	default:
@@ -285,9 +295,10 @@ func (r *Runner) Kill() error      { return r.shutdown(0) }
 
 func (r *Runner) shutdown(grace time.Duration) error {
 	r.doneOnce.Do(func() { close(r.done) })
+	r.pool.retire(r.childID, r.digest)
 	ctx, cancel := context.WithTimeout(context.Background(), darajaShutdownTimeout)
 	defer cancel()
-	code, signal, err := r.pool.Shutdown(ctx, r.childID, grace)
+	code, signal, err := r.pool.shutdownRunner(ctx, r.childID, r.digest, grace)
 	if err != nil {
 		// Unreachable (no live connection) — give up locally rather than
 		// hang. -1 matches child.Runner's documented "could not be

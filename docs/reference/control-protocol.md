@@ -81,6 +81,13 @@ served on two listeners:
   `/metrics`) — one hostname on
   one port serves all of it. The face keeps its loopback listener too;
   children talk to their own daemon over 127.0.0.1 and need no certificate.
+- **Daraja launch generations:** A terminal wrapper exit retires that launch's
+  reconnect credential. The old host receives plain HTTP 401 before hijack on
+  its next dial and stops any remaining subprocess. When the final Shutdown RPC
+  returns, the daemon detaches the relay even on success; Resume need not wait
+  for the host to close its socket. A live reconnect within the grace period
+  and a live Restart keep the same generation. Resume launches a new generation
+  with a fresh ticket. Daemon restart invalidates all daraja credentials.
 - **Authentication:** per-user bearer tokens, mandatory —
   `Authorization: Bearer` (also `x-api-key` / `X-Rafiki-Token`), resolved
   against the users store by `server.UserTokenAuth` and stored as a digest in

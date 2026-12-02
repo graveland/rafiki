@@ -2,9 +2,12 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/spf13/cobra"
+	"go.graveland.dev/rafiki/pkg/daraja"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -190,4 +194,30 @@ read -r line
 			}
 		})
 	}
+}
+
+// A terminal refusal is also a process-lifecycle signal: the real CLI loop
+// must stop the hosted process, not merely give up on reconnecting.
+func TestDarajaLaunchGenerationRefusalStopsHost(t *testing.T) {
+	c := assert.NewAborting(t)
+	httpSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer retired" {
+			t.Error("expected the old reconnect credential")
+		}
+		http.Error(w, "retired launch", http.StatusUnauthorized)
+	}))
+	defer httpSrv.Close()
+	host := daraja.NewHost(daraja.HostOptions{Binary: "/bin/cat", Cwd: t.TempDir(),
+		Spec: daraja.ChildSpec{Kind: daraja.KindClaude}})
+	c.NoError(host.Start())
+	t.Cleanup(func() { _, _, _ = host.Shutdown(0) })
+	c.True(host.Running())
+	srv := daraja.NewServer(host)
+	_, handler := srv.Routes()
+	c.NoError(runDarajaConnectLoop(host, srv, daraja.ConnectOptions{
+		Addr:    strings.TrimPrefix(httpSrv.URL, "https://"),
+		PinCert: fmt.Sprintf("%x", sha256.Sum256(httpSrv.Certificate().Raw)),
+		ChildID: "c-retired", Credential: "retired", Handler: handler,
+	}))
+	c.False(host.Running(), "terminal refusal did not stop Claude")
 }

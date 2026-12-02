@@ -328,7 +328,7 @@ func TestDropReplayKillsTheBeltAndItCannotBeRevived(t *testing.T) {
 	// cannot be revived from anywhere.
 	_, _, err := pool.Watch("c1")
 	c.Error(err, "Watch after DropReplay served a belt; a killed child's frames must not be revivable")
-	_, ok := pool.takeReplayChan("c1")
+	_, ok := pool.takeReplayChan("c1", [32]byte{})
 	c.False(ok, "takeReplayChan after DropReplay must find nothing")
 
 	// Idempotent: Kill, Close and Evict may all run for one child.

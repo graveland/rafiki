@@ -158,11 +158,20 @@ func (r *Registry) rotate(scheme upgradeconn.Scheme, secret, childID string) (re
 func (r *Registry) revokeLaunch(childID, ticket string, digest [sha256.Size]byte) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.tickets, ticket)
-	if r.generations[childID] == digest {
+	if r.tickets[ticket] == childID {
+		delete(r.tickets, ticket)
+	}
+	if current, ok := r.generations[childID]; ok && current == digest {
 		delete(r.generations, childID)
 		delete(r.creds, childID)
 		return true
 	}
 	return false
+}
+
+func (r *Registry) isLaunch(childID string, digest [sha256.Size]byte) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current, ok := r.generations[childID]
+	return ok && current == digest
 }

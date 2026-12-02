@@ -26,13 +26,14 @@ var ErrDarajaLost = errors.New("darajapool: daraja connection not found")
 
 // ─── live connection ────────────────────────────────────────────────────────
 
-// liveConn is a single active daraja reverse-dialled connection.
+// relayIdentity is the launch digest and rotating credential authenticated for one upgrade.
 type relayIdentity struct {
 	childID    string
 	digest     [sha256.Size]byte
 	credential string
 }
 
+// liveConn is a single active daraja reverse-dialled connection.
 type liveConn struct {
 	digest  [sha256.Size]byte
 	childID string
@@ -122,9 +123,15 @@ func (p *Pool) authorize(r *http.Request) (relayIdentity, http.Header, error) {
 	if scheme != upgradeconn.SchemeTicket && scheme != upgradeconn.SchemeBearer {
 		return relayIdentity{}, nil, &upgradeconn.Refusal{Status: http.StatusUnauthorized, Reason: "daraja does not enroll; send a Ticket or Bearer credential"}
 	}
+	// Reset replay atomically when a new launch, not a reconnect, is admitted.
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	identity, cred, err := p.reg.rotate(scheme, secret, r.Header.Get(upgradeconn.HeaderChildID))
 	if err != nil {
 		return relayIdentity{}, nil, err
+	}
+	if scheme == upgradeconn.SchemeTicket {
+		delete(p.replay, identity.childID)
 	}
 	return identity, http.Header{upgradeconn.HeaderCredential: {cred}}, nil
 }
@@ -184,6 +191,37 @@ func (p *Pool) Evict(childID string) {
 	p.DropReplay(childID)
 }
 
+// retire fences this launch's Bearer and replay, leaving its relay available
+// for the wrapper's final Shutdown RPC.
+func (p *Pool) retire(childID string, digest [sha256.Size]byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.reg.revokeLaunch(childID, "", digest) {
+		delete(p.replay, childID)
+	}
+}
+
+// connectionForLaunch finds even a retired launch's installed connection,
+// but never targets a replacement.
+func (p *Pool) connectionForLaunch(childID string, digest [sha256.Size]byte) *liveConn {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	lc := p.conns[childID]
+	if lc != nil && lc.digest == digest {
+		return lc
+	}
+	return nil
+}
+
+// disconnect removes the exact connection before tearing down the transport.
+func (p *Pool) disconnect(childID string, lc *liveConn) {
+	gone := p.removeLive(childID, lc)
+	lc.shutdown()
+	if gone {
+		p.FireDisconnect(childID)
+	}
+}
+
 // abortLaunch revokes only this ticket and its reconnect credential. A
 // handshake that was authorized before this runs cannot publish after it.
 func (p *Pool) abortLaunch(childID, ticket string, digest [sha256.Size]byte) {
@@ -197,7 +235,6 @@ func (p *Pool) abortLaunch(childID, ticket string, digest [sha256.Size]byte) {
 		delete(p.conns, childID)
 		holder = p.relayHolders[childID]
 		delete(p.relayHolders, childID)
-		delete(p.replay, childID)
 	} else {
 		lc = nil
 	}
@@ -338,6 +375,7 @@ func (p *Pool) removeLive(childID string, lc *liveConn) bool {
 	defer p.mu.Unlock()
 	if cur, ok := p.conns[childID]; ok && cur == lc {
 		delete(p.conns, childID)
+		delete(p.relayHolders, childID)
 		return true
 	}
 	return false
@@ -381,13 +419,7 @@ func (p *Pool) serve(conn *upgradeconn.Conn, identity relayIdentity) {
 	// Open the relay stream BEFORE publishing the connection as live.
 	// OnConnect (fired by installLive, below) is the signal callers —
 	// darajapool.Launch chief among them — use to mean "safe to Send/Watch
-	// now". Firing it before the holder's stream had actually opened let a
-	// caller race ahead of this open and land on RelayFor's fast path, which
-	// finds this holder already present in p.relayHolders (inserted next)
-	// and, correctly, does not call start() on it a second time — so the
-	// caller got a holder whose stream was still nil. Opening synchronously
-	// here, before installLive, closes that window: by the time OnConnect
-	// fires the stream is already usable.
+	// now". RelayFor only reads the published pair; it never opens a stream.
 	startCtx, startCancel := context.WithTimeout(relayCtx, 5*time.Second)
 	err = holder.startIn(startCtx)
 	startCancel()
@@ -405,11 +437,6 @@ func (p *Pool) serve(conn *upgradeconn.Conn, identity relayIdentity) {
 	<-lc.done
 	gone := p.removeLive(childID, lc)
 	slog.Info("darajapool: daraja left", "childId", childID)
-	p.mu.Lock()
-	if p.relayHolders[childID] == holder {
-		delete(p.relayHolders, childID)
-	}
-	p.mu.Unlock()
 	holder.stop()
 
 	// Only fire OnDisconnect if WE were the ones who removed it — i.e., this

@@ -4,9 +4,9 @@ package darajapool
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
-	"log/slog"
 	"sync"
 	"time"
 
@@ -44,16 +44,13 @@ const relayReplayMax = 256
 // relayHolder owns the ONE Relay stream for a child. It runs a receive loop
 // and fans outgoing events to any number of subscribers (Watch RPCs).
 //
-// Send serialises its write direction through stdinMu; the receive loop drives
-// all fan-outs from a single goroutine. Invalidating against client identity
-// survives executor reconnects: when the pool swaps in a new connection,
-// ClientFor returns a new DarajaServiceClient, so the handler compares
-// holder.client != pool.ClientFor(childID), tears down the stale holder,
-// and opens a fresh one on the current client.
+// Send serialises writes through the holder; the receive loop drives fan-out.
+// Each reconnect opens a new stream and publishes its holder together with
+// the new client in Pool.installLive.
 type relayHolder struct {
 	childID string
 	client  darajapbconnect.DarajaServiceClient
-	stream  *connect.BidiStreamForClient[darajapb.RelayRequest, darajapb.RelayResponse] // nil until start() succeeds
+	stream  *connect.BidiStreamForClient[darajapb.RelayRequest, darajapb.RelayResponse] // nil until startIn succeeds
 	ctx     context.Context
 	cancel  context.CancelFunc
 
@@ -125,9 +122,8 @@ func newRelayHolderWithCtx(
 // this subscribe are replayed from the pool's belt into the channel first,
 // and the belt is drained by taking it (one-shot). This is the runner's
 // pump's path — belt consumption is pump-ONLY; see Pool.WatchLive for the
-// admin surface's live-only variant. Must be called while the caller already
-// holds a valid ClientFor (the holder validates client identity at every
-// call site).
+// admin surface's live-only variant. Must be called on a holder RelayFor
+// returned (the holder validates client identity at every call site).
 //
 // The replay is one-shot — see the Pool belt's doc comment for why that is
 // safe for claude. The channel is sized to hold the whole replay plus the
@@ -166,7 +162,7 @@ func (h *relayHolder) subscribeBelt(takeBelt bool) (<-chan *fanEvent, func()) {
 	}
 	var replay []fanEvent
 	if takeBelt && h.pool != nil {
-		replay = h.pool.takeReplay(h.childID)
+		replay = h.pool.takeReplayFor(h.childID, h.reconnectCredential)
 	}
 	ch := make(chan *fanEvent, subscriberBuffer+len(replay))
 	h.fanOut[ch] = struct{}{}
@@ -181,14 +177,8 @@ func (h *relayHolder) subscribeBelt(takeBelt bool) (<-chan *fanEvent, func()) {
 	}
 }
 
-// start launches the receive loop on the holder's OWN bidi stream. Returns
-// an error if the initial attach (stream open) fails.
-func (h *relayHolder) start() error {
-	return h.startIn(h.ctx)
-}
-
-// startIn is like start but accepts an explicit context bounding how long the
-// initial open may take. The stream itself runs on h.ctx, not this one — this
+// startIn launches the receive loop and bounds how long the initial open may
+// take. The stream itself runs on h.ctx, not this one — this
 // one gets cancelled by the caller as soon as startIn returns, and a bidi
 // stream's context is its whole lifetime, not just its opening.
 //
@@ -215,7 +205,7 @@ func (h *relayHolder) startIn(ctx context.Context) error {
 }
 
 // recvLoop reads from the daemon→daraja RelayResponse side and fans out.
-// Runs on a dedicated goroutine started by start().
+// Runs on a dedicated goroutine started by startIn.
 func (h *relayHolder) recvLoop(stream *connect.BidiStreamForClient[darajapb.RelayRequest, darajapb.RelayResponse]) {
 	defer func() {
 		h.shutdown()
@@ -317,10 +307,10 @@ func (h *relayHolder) stop() {
 // the connection goes down, the holder is torn down — and a holder-owned
 // buffer would be dropped with it. The first subscribe after a gap replays
 // the belt in order and clears it. The belt is also DROPPED whole wherever
-// the child is torn down deliberately — Evict (launch timeout) and the
-// controller's Kill/Close, next to the registry's Forget (`DropReplay`) —
-// so a killed or forgotten child's events cannot leak across children or be
-// revived by a later Watch.
+// the child is torn down deliberately — retire (terminal exit or launch
+// timeout) and the controller's Kill/Close, next to the registry's Forget
+// (`DropReplay`) — so a killed or forgotten child's events cannot leak across
+// children or be revived by a later Watch.
 //
 // The replay is one-shot, NOT kind-aware, and NOT drain-on-consume, and that
 // is what makes it safe for claude:
@@ -355,8 +345,9 @@ func (h *relayHolder) stop() {
 //     is no replay target left afterward, matching the pre-belt semantics of
 //     a torn-down holder.
 
-// stashReplayFor appends to the belt of a still-authorized connection.
-// Called with the holder's mutex held (h.mu -> p.mu).
+// stashReplayFor appends to the child's belt only for the current generation,
+// bounded by relayReplayMax with drop-oldest overflow. The caller holds
+// holder.mu; the lock order is holder.mu → p.mu → reg.mu.
 func (p *Pool) stashReplayFor(childID, credential string, ev fanEvent) {
 	p.mu.Lock()
 	if credential != "" && !p.reg.CheckCredential(credential, childID) {
@@ -378,11 +369,14 @@ func (p *Pool) stashReplayFor(childID, credential string, ev fanEvent) {
 // subscriber's channel. The caller must hold the holder's mutex, and must
 // replay everything returned into a channel sized subscriberBuffer+len —
 // both guarantee no belt event can be skipped past or re-buffered.
-func (p *Pool) takeReplay(childID string) []fanEvent {
+func (p *Pool) takeReplayFor(childID, credential string) []fanEvent {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if credential != "" && !p.reg.CheckCredential(credential, childID) {
+		return nil
+	}
 	evts := p.replay[childID]
 	delete(p.replay, childID)
-	p.mu.Unlock()
 	return evts
 }
 
@@ -392,8 +386,12 @@ func (p *Pool) takeReplay(childID string) []fanEvent {
 // the usual "holder torn down" signal that makes Runner.pump re-Watch. Only
 // events that were never delivered to anyone are here, so this is the last
 // copy that will ever exist for them.
-func (p *Pool) takeReplayChan(childID string) (<-chan *fanEvent, bool) {
+func (p *Pool) takeReplayChan(childID string, digest [sha256.Size]byte) (<-chan *fanEvent, bool) {
 	p.mu.Lock()
+	if digest != ([sha256.Size]byte{}) && !p.reg.isLaunch(childID, digest) {
+		p.mu.Unlock()
+		return nil, false
+	}
 	evts := p.replay[childID]
 	delete(p.replay, childID)
 	p.mu.Unlock()
@@ -409,8 +407,8 @@ func (p *Pool) takeReplayChan(childID string) (<-chan *fanEvent, bool) {
 }
 
 // DropReplay discards the child's belt — called wherever the child is torn
-// down deliberately and nobody will ever come for the events: Evict (launch
-// timeout) and the controller's Kill and Close, where the daraja registry's
+// down deliberately and nobody will ever come for the events: the
+// controller's Kill and Close, where the daraja registry's
 // Forget revokes the reconnect credential. A killed or forgotten child can
 // never be settled from its belt (the kill ladder settles from the Shutdown
 // RPC; a forgotten row is gone), so leaving the belt would only leak it —
@@ -421,67 +419,29 @@ func (p *Pool) takeReplayChan(childID string) (<-chan *fanEvent, bool) {
 //
 // Safe to call from the controller: it takes p.mu alone and never a holder
 // lock (the belt's nesting order is holder.mu → p.mu; nothing here nests),
-// and it is idempotent — Kill, Close and Evict may all run for one child.
+// and it is idempotent — Kill and Close may both run for one child.
 func (p *Pool) DropReplay(childID string) {
 	p.mu.Lock()
 	delete(p.replay, childID)
 	p.mu.Unlock()
 }
 
-// RelayFor returns a relay holder for childID, creating one lazily on the
-// current client for that child.
-//
-// It invalidates and rebuilds on client mismatch: when the pool reconnects
-// an executor (swapping in a new http.Client), ClientFor returns a new
-// DarajaServiceClient, so the comparison fails and a fresh holder is built.
+// RelayFor returns the relay published with the live connection. installLive
+// publishes both under p.mu; there is no legitimate lazy-open path. Reading
+// both in one snapshot avoids mistaking a concurrent reconnect for a missing
+// holder and starting a second Relay on an old client's transport.
 func (p *Pool) RelayFor(childID string) (*relayHolder, error) {
-	cli, err := p.ClientFor(childID)
-	if err != nil {
-		return nil, err
-	}
+	return p.relayForLaunch(childID, [sha256.Size]byte{})
+}
 
+func (p *Pool) relayForLaunch(childID string, digest [sha256.Size]byte) (*relayHolder, error) {
 	p.mu.RLock()
-	holder := p.relayHolders[childID]
-	p.mu.RUnlock()
-
-	// Fast path: existing holder is still valid.
-	if holder != nil && holder.client == cli {
-		return holder, nil
+	defer p.mu.RUnlock()
+	lc, holder := p.conns[childID], p.relayHolders[childID]
+	if lc == nil || holder == nil || holder.client != lc.daraja || (digest != ([sha256.Size]byte{}) && lc.digest != digest) {
+		return nil, fmt.Errorf("daraja %s: %w", childID, ErrDarajaLost)
 	}
-
-	// Slow path: need to create (or recreate) the holder.
-	p.mu.Lock()
-	// Double-check under write lock — another goroutine may have created one.
-	if holder = p.relayHolders[childID]; holder != nil && holder.client == cli {
-		p.mu.Unlock()
-		return holder, nil
-	}
-
-	stale := holder // holder.client != cli when non-nil here
-	newHolder := newRelayHolder(childID, cli, p)
-	if p.relayHolders == nil {
-		p.relayHolders = make(map[string]*relayHolder)
-	}
-	p.relayHolders[childID] = newHolder
-	p.mu.Unlock()
-
-	// Stopping the stale holder takes ITS mutex; it must not run under p.mu
-	// (holder.mu → p.mu is the belt's nesting order — broadcast/subscribe
-	// hold the holder lock and then take p.mu — so any p.mu → holder.mu
-	// nesting here could deadlock against a subscriber-less broadcast).
-	if stale != nil {
-		stale.stop()
-	}
-
-	if err := newHolder.start(); err != nil {
-		p.mu.Lock()
-		delete(p.relayHolders, childID)
-		p.mu.Unlock()
-		slog.Warn("relay start failed, removing holder", "childId", childID, "error", err)
-		return nil, fmt.Errorf("relay for %s: %w", childID, err)
-	}
-
-	return newHolder, nil
+	return holder, nil
 }
 
 // Send writes data into the child's stdin via the holder. The stream stays
@@ -489,7 +449,11 @@ func (p *Pool) RelayFor(childID string) (*relayHolder, error) {
 // callable many times across the child's life; closing the request side here
 // was a leftover from an earlier one-shot design and made a second Send fail.
 func (p *Pool) Send(childID string, data []byte) error {
-	holder, err := p.RelayFor(childID)
+	return p.sendForLaunch(childID, [sha256.Size]byte{}, data)
+}
+
+func (p *Pool) sendForLaunch(childID string, digest [sha256.Size]byte, data []byte) error {
+	holder, err := p.relayForLaunch(childID, digest)
 	if err != nil {
 		return err
 	}
@@ -508,12 +472,16 @@ func (p *Pool) Send(childID string, data []byte) error {
 // permanently-gone connection. Otherwise the error propagates and the
 // pump's retry loop keeps trying (the reconnect contract).
 func (p *Pool) Watch(childID string) (<-chan *fanEvent, func(), error) {
-	holder, err := p.RelayFor(childID)
+	return p.watchLaunch(childID, [sha256.Size]byte{})
+}
+
+func (p *Pool) watchLaunch(childID string, digest [sha256.Size]byte) (<-chan *fanEvent, func(), error) {
+	holder, err := p.relayForLaunch(childID, digest)
 	if err == nil {
 		subCh, unsub := holder.subscribe()
 		return subCh, unsub, nil
 	}
-	if ch, ok := p.takeReplayChan(childID); ok {
+	if ch, ok := p.takeReplayChan(childID, digest); ok {
 		return ch, func() {}, nil
 	}
 	return nil, nil, err
@@ -563,6 +531,27 @@ func (p *Pool) Shutdown(ctx context.Context, childID string, grace time.Duration
 	if err != nil {
 		return 0, "", err
 	}
+	return shutdownHost(ctx, cli, grace)
+}
+
+// shutdownRunner never targets a successor. Retirement blocks new installs
+// but deliberately leaves the current relay available for this final RPC.
+func (p *Pool) shutdownRunner(ctx context.Context, childID string, digest [sha256.Size]byte, grace time.Duration) (int32, string, error) {
+	lc := p.connectionForLaunch(childID, digest)
+	if lc == nil || lc.daraja == nil {
+		return 0, "", ErrDarajaLost
+	}
+	code, signal, err := shutdownHost(ctx, lc.daraja, grace)
+	// A completed Shutdown must not block a subsequent launch while the
+	// old socket is still open. On failure, closing also forces a redial:
+	// the retired host receives 401 and stops its local subprocess.
+	if digest != ([sha256.Size]byte{}) {
+		p.disconnect(childID, lc)
+	}
+	return code, signal, err
+}
+
+func shutdownHost(ctx context.Context, cli darajapbconnect.DarajaServiceClient, grace time.Duration) (int32, string, error) {
 	resp, err := cli.Shutdown(ctx, connect.NewRequest(&darajapb.ShutdownRequest{Grace: durationpb.New(grace)}))
 	if err != nil {
 		return 0, "", err

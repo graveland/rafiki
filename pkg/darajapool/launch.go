@@ -64,9 +64,16 @@ type LaunchParams struct {
 }
 
 type LaunchResult struct {
-	Pid   int32
-	Pgid  int32
-	Abort func() // non-nil for a successful managed relaunch not yet wrapped
+	Pid     int32
+	Pgid    int32
+	childID string
+	digest  [sha256.Size]byte
+	Abort   func() // non-nil for a successful managed relaunch not yet wrapped
+}
+
+// NewRunner binds the wrapper to the ticket digest accepted by Launch.
+func (r LaunchResult) NewRunner(pool *Pool) *Runner {
+	return newRunner(pool, r.childID, r.digest)
 }
 
 // Launch mints a one-shot ticket, asks the chosen executor's AdminService to
@@ -101,8 +108,13 @@ func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
 		return LaunchResult{}, fmt.Errorf("mint ticket: %w", err)
 	}
 
-	defer p.Registry.RevokeTicket(ticket)
 	digest := sha256.Sum256([]byte(ticket))
+	launched := false
+	defer func() {
+		if !launched {
+			p.Pool.abortLaunch(p.ChildID, ticket, digest)
+		}
+	}()
 	adminCLI, err := p.ExecPool.AdminClientFor(p.ExecutorID)
 	if err != nil {
 		return LaunchResult{}, fmt.Errorf("no admin client for executor %s: %w", p.ExecutorID, err)
@@ -137,7 +149,7 @@ func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
 	// and cost every SUBSEQUENT daraja connect one dead call per prior spawn.
 	connected := make(chan struct{}, 1)
 	unsubscribe := p.Pool.OnConnect(func(cid string) {
-		if cid == p.ChildID && (!p.ManagedRelaunch || p.Pool.hasLaunch(cid, digest)) {
+		if cid == p.ChildID && p.Pool.hasLaunch(cid, digest) {
 			select {
 			case connected <- struct{}{}:
 			default:
@@ -211,19 +223,22 @@ func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
 	for {
 		select {
 		case <-connected:
+			// A short-lived fresh host (e.g. a script) may already have
+			// disconnected; its matching install is enough to consume replay.
 			if p.ManagedRelaunch && !p.Pool.hasLaunch(p.ChildID, digest) {
 				continue
 			}
+			launched = true
 			return LaunchResult{
-				Pid:   int32(launchResp.Msg.GetPid()),
-				Pgid:  int32(launchResp.Msg.GetPgid()),
-				Abort: abort,
+				childID: p.ChildID,
+				digest:  digest,
+				Pid:     int32(launchResp.Msg.GetPid()),
+				Pgid:    int32(launchResp.Msg.GetPgid()),
+				Abort:   abort,
 			}, nil
 		case <-timeoutC:
 			if abort != nil {
 				abort()
-			} else {
-				p.Pool.Evict(p.ChildID)
 			}
 			return LaunchResult{}, fmt.Errorf("daraja for child %s did not connect within %s%s",
 				p.ChildID, timeout, describeStatus(lastStatus))
@@ -251,8 +266,6 @@ func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
 			if st := status.Msg; st.GetKnown() && !st.GetRunning() {
 				if abort != nil {
 					abort()
-				} else {
-					p.Pool.Evict(p.ChildID)
 				}
 				return LaunchResult{}, fmt.Errorf("daraja for child %s exited (code %d) before connecting: %s",
 					p.ChildID, st.GetExitCode(), st.GetStderrTail())

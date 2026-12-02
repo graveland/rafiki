@@ -226,7 +226,7 @@ func (c *Controller) darajaScriptRunner(req protocol.SpawnRequest, childID, owne
 		return nil, fmt.Errorf("launch daraja on executor %s: %w", exec.ID, err)
 	}
 	c.stashDarajaBinding(childID, exec.ID, result.Pgid)
-	return darajapool.NewRunner(c.darajaPool, childID), nil
+	return result.NewRunner(c.darajaPool), nil
 }
 
 // scriptLaunchEnv filters the spawn's forwarded environment for the launch

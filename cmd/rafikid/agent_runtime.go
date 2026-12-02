@@ -240,7 +240,7 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	// and job notices apply unchanged: the same map, the same teardown. It is
 	// registered only AFTER a successful launch — a failed launch leaves no
 	// process and no row, so nothing would ever release it.
-	runner := &darajaClaudeRunner{Runner: darajapool.NewRunner(c.darajaPool, childID), mcpConfigured: mcp}
+	runner := &darajaClaudeRunner{Runner: result.NewRunner(c.darajaPool), mcpConfigured: mcp}
 	bind := func() {
 		c.bindClaudeWorkspaceTools(req, childID, exec, executorOwner{Name: ownerName, UserID: ownerUserID})
 	}

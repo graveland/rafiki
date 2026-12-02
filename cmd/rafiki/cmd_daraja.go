@@ -251,6 +251,7 @@ const darajaRelayTailGrace = 5 * time.Second
 func runDarajaConnectLoop(host *daraja.Host, srv *daraja.Server, opts daraja.ConnectOptions) error {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

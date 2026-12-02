@@ -88,8 +88,8 @@ func TestLaunchReturnsPidPgidOnceTheReverseDialArrives(t *testing.T) {
 			}
 			// Simulate the daraja's reverse dial completing right after the
 			// executor accepts the launch — installLive is what a real
-			// connection does; FireConnect is the test-only equivalent.
-			go pool.FireConnect(req.Msg.GetChildId())
+			// connection does, by installing the exact ticket digest.
+			installTestLaunch(t, pool, req.Msg.GetTicket())
 			return connect.NewResponse(&adminpb.LaunchResponse{Pid: 4242, Pgid: 4242}), nil
 		},
 	}}
@@ -205,7 +205,7 @@ func TestLaunchUnregistersItsOnConnectCallback(t *testing.T) {
 
 	connecting := &fakeExecPool{client: &fakeAdminClient{
 		launchFn: func(ctx context.Context, req *connect.Request[adminpb.LaunchRequest]) (*connect.Response[adminpb.LaunchResponse], error) {
-			go pool.FireConnect(req.Msg.GetChildId())
+			installTestLaunch(t, pool, req.Msg.GetTicket())
 			return connect.NewResponse(&adminpb.LaunchResponse{Pid: 1, Pgid: 1}), nil
 		},
 	}}
@@ -449,7 +449,7 @@ func TestLaunchReapsAnOrphanedHostAndRelaunches(t *testing.T) {
 			if reaps == 0 {
 				return nil, connect.NewError(connect.CodeAlreadyExists, errors.New("child c1 is already hosted here"))
 			}
-			go pool.FireConnect(req.Msg.GetChildId())
+			installTestLaunch(t, pool, req.Msg.GetTicket())
 			return connect.NewResponse(&adminpb.LaunchResponse{Pid: 7, Pgid: 7}), nil
 		},
 		reapFn: func(ctx context.Context, req *connect.Request[adminpb.ReapRequest]) (*connect.Response[adminpb.ReapResponse], error) {
@@ -543,4 +543,12 @@ func TestManagedLaunchWaitsForMatchingConnect(t *testing.T) {
 			})
 		})
 	}
+}
+
+func installTestLaunch(t *testing.T, pool *Pool, ticket string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	identity, _, err := pool.reg.rotate(upgradeconn.SchemeTicket, ticket, "")
+	ck.NoError(err)
+	ck.True(pool.installLive(identity, &liveConn{childID: identity.childID, digest: identity.digest, done: make(chan struct{})}, nil))
 }

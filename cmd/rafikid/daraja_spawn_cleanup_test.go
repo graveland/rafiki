@@ -45,10 +45,16 @@ func TestDarajaSpawnCancellationReapsLaunchedProcess(t *testing.T) {
 	t.Cleanup(func() { _ = execServer.Close() })
 	reg := darajapool.NewRegistry()
 	remote := darajapool.New(reg)
-	ctrl.WireDaraja(remote, reg, "127.0.0.1:1")
+	relayHTTP := httptest.NewServer(remote.UpgradeHandler())
+	t.Cleanup(relayHTTP.Close)
+	addr := strings.TrimPrefix(relayHTTP.URL, "http://")
+	ctrl.WireDaraja(remote, reg, addr)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	hooks := &cancelAfterDarajaLaunch{AdminServer: admin, pool: remote, cancel: cancel, started: make(chan string, 1)}
+	started := make(chan string, 1)
+	hooks := &relaunchTestAdmin{AdminServer: admin, pool: remote, addr: addr, afterFirst: cancel, started: started}
+	defer hooks.wg.Wait()
+	defer hooks.conns.Range(func(k, _ any) bool { _ = k.(net.Conn).Close(); return true })
 	mux := http.NewServeMux()
 	mux.Handle(adminpbconnect.NewAdminServiceHandler(hooks))
 	mux.Handle(executorpbconnect.NewExecutorServiceHandler(execServer))
@@ -73,7 +79,7 @@ func TestDarajaSpawnCancellationReapsLaunchedProcess(t *testing.T) {
 	_, err = ctrl.Spawn(ctx, protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: root, NoSession: true}, users.Identity{Username: "spawn-test"})
 	ck.Eq("spawn: context canceled", controllerError(t, err).Message)
 	select {
-	case id := <-hooks.started:
+	case id := <-started:
 		status, err := admin.Status(t.Context(), connect.NewRequest(&adminpb.StatusRequest{ChildId: id}))
 		ck.NoError(err)
 		ck.True(status.Msg.GetKnown(), "real admin server must have registered the process")
@@ -81,26 +87,6 @@ func TestDarajaSpawnCancellationReapsLaunchedProcess(t *testing.T) {
 	default:
 		t.Fatal("real Admin.Launch was not reached")
 	}
-}
-
-// Drive the Launch reverse-dial notification at a deterministic point: the
-// real executor has started its process, and child.Spawn has not run yet.
-// No daraja relay is needed for Admin.Reap; only the notification is simulated.
-type cancelAfterDarajaLaunch struct {
-	*executor.AdminServer
-	pool    *darajapool.Pool
-	cancel  context.CancelFunc
-	started chan string
-}
-
-func (a *cancelAfterDarajaLaunch) Launch(ctx context.Context, req *connect.Request[adminpb.LaunchRequest]) (*connect.Response[adminpb.LaunchResponse], error) {
-	resp, err := a.AdminServer.Launch(ctx, req)
-	if err == nil {
-		a.started <- req.Msg.GetChildId()
-		a.cancel()
-		a.pool.FireConnect(req.Msg.GetChildId())
-	}
-	return resp, err
 }
 
 func TestDarajaRelaunchCancellationReapsLaunchedProcess(t *testing.T) {
@@ -249,6 +235,7 @@ type relaunchTestAdmin struct {
 	pool       *darajapool.Pool
 	addr       string
 	afterFirst func()
+	started    chan<- string
 	lostAck    bool
 	once       sync.Once
 	conns      sync.Map
@@ -295,6 +282,9 @@ func (a *relaunchTestAdmin) Launch(ctx context.Context, req *connect.Request[adm
 		return nil, connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded)
 	}
 	a.once.Do(func() {
+		if a.started != nil {
+			a.started <- id
+		}
 		a.afterFirst()
 		if a.lostAck {
 			resp = nil
