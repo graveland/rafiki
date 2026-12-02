@@ -23,6 +23,9 @@ type memoryPanelControl struct {
 	pending               []*pb.PendingMemory
 	pendingErr, decideErr error
 	listCalls             int
+	pendingPages          map[string]*pb.ListPendingMemoriesResponse
+	pendingTokens         []string
+	decideCalls           int
 	approve               *pb.ApproveMemoryRequest
 	reject                *pb.RejectMemoryRequest
 	save                  *pb.PutMemoryRequest
@@ -33,19 +36,26 @@ type memoryPanelControl struct {
 	restoreResult         *pb.RestoreMemoryResponse
 	moves                 []*pb.MoveMemoryTreeRequest
 	moveResult            *pb.MoveMemoryTreeResponse
+	moveErr               error
+	prospectiveText       string
 	previews              []*pb.RenderMemoryRequest
 	identity              *pb.PutProjectIdentityRequest
 	identityErr           error
 }
 
-func (s *memoryPanelControl) ListPendingMemories(context.Context, *connect.Request[pb.ListPendingMemoriesRequest]) (*connect.Response[pb.ListPendingMemoriesResponse], error) {
+func (s *memoryPanelControl) ListPendingMemories(_ context.Context, r *connect.Request[pb.ListPendingMemoriesRequest]) (*connect.Response[pb.ListPendingMemoriesResponse], error) {
 	s.listCalls++
+	s.pendingTokens = append(s.pendingTokens, r.Msg.GetPageToken())
 	if s.pendingErr != nil {
 		return nil, s.pendingErr
+	}
+	if page := s.pendingPages[r.Msg.GetPageToken()]; page != nil {
+		return connect.NewResponse(page), nil
 	}
 	return connect.NewResponse(&pb.ListPendingMemoriesResponse{Pending: s.pending}), nil
 }
 func (s *memoryPanelControl) ApproveMemory(_ context.Context, r *connect.Request[pb.ApproveMemoryRequest]) (*connect.Response[pb.ApproveMemoryResponse], error) {
+	s.decideCalls++
 	s.approve = r.Msg
 	if s.decideErr != nil {
 		return nil, s.decideErr
@@ -54,6 +64,7 @@ func (s *memoryPanelControl) ApproveMemory(_ context.Context, r *connect.Request
 	return connect.NewResponse(&pb.ApproveMemoryResponse{}), nil
 }
 func (s *memoryPanelControl) RejectMemory(_ context.Context, r *connect.Request[pb.RejectMemoryRequest]) (*connect.Response[pb.RejectMemoryResponse], error) {
+	s.decideCalls++
 	s.reject = r.Msg
 	s.pending = nil
 	return connect.NewResponse(&pb.RejectMemoryResponse{}), nil
@@ -75,6 +86,9 @@ func (s *memoryPanelControl) RestoreMemory(_ context.Context, r *connect.Request
 }
 func (s *memoryPanelControl) MoveMemoryTree(_ context.Context, r *connect.Request[pb.MoveMemoryTreeRequest]) (*connect.Response[pb.MoveMemoryTreeResponse], error) {
 	s.moves = append(s.moves, r.Msg)
+	if s.moveErr != nil {
+		return nil, s.moveErr
+	}
 	return connect.NewResponse(s.moveResult), nil
 }
 func (s *memoryPanelControl) RenderMemory(_ context.Context, r *connect.Request[pb.RenderMemoryRequest]) (*connect.Response[pb.RenderMemoryResponse], error) {
@@ -82,6 +96,9 @@ func (s *memoryPanelControl) RenderMemory(_ context.Context, r *connect.Request[
 	text := "猫\n"
 	if r.Msg.IncludePending {
 		text = "新\n"
+		if s.prospectiveText != "" {
+			text = s.prospectiveText
+		}
 	}
 	return connect.NewResponse(&pb.RenderMemoryResponse{Text: text, Stats: &pb.MemoryRenderStats{TotalBytes: int64(len(text)), BudgetBytes: 8}}), nil
 }
@@ -171,15 +188,18 @@ func TestMemoryReviewRefreshDiscardsDelayedListAndLockedSaveRetainsDraft(t *test
 
 func TestMemoryLifecycleUnavailableIsNotEmpty(t *testing.T) {
 	a := assert.NewAborting(t)
-	for _, code := range []connect.Code{connect.CodePermissionDenied, connect.CodeUnauthenticated, connect.CodeUnimplemented} {
+	for _, code := range []connect.Code{connect.CodePermissionDenied, connect.CodeUnauthenticated, connect.CodeUnimplemented, connect.CodeUnavailable} {
 		err := connect.NewError(code, errors.New("opaque"))
 		s := &memoryPanelControl{pendingErr: err, trashErr: err}
 		c := memoryPanelFixture(t, s)
 		a.StrContains(c.View().Content, "Pending: unavailable")
 		runTreeTestCmd(c, treeKey(c, 'P'))
 		help := "named owner"
-		if code == connect.CodeUnimplemented {
+		switch code {
+		case connect.CodeUnimplemented:
 			help = "upgrade the daemon"
+		case connect.CodeUnavailable:
+			help = "daemon may be offline or lack this feature"
 		}
 		a.StrContains(c.View().Content, help)
 		a.False(strings.Contains(c.View().Content, "No pending changes"))
@@ -273,7 +293,7 @@ func TestMemoryLifecycleRestoreReloadsTrashAndLiveIDs(t *testing.T) {
 			a.Eq("", s.trashRequests[2].GetPageToken())
 			a.Eq(sourceID, s.restores[0].GetId())
 			a.StrContains(c.View().Content, "Restored 1 memories")
-			a.StrContains(c.View().Content, "Trash list failed")
+			a.StrContains(c.View().Content, "Trash list unavailable")
 			a.False(strings.Contains(c.View().Content, "Trash is empty"))
 			a.False(strings.Contains(c.View().Content, "user/original"))
 			for _, key := range []rune{'s', 'a', 'R', 'y'} {
@@ -330,6 +350,8 @@ func TestMemoryLifecycleIdentityReplacesAndRetainsRejectedInput(t *testing.T) {
 	a.EqDeep([]string{"org/new"}, s.identity.GetRemotes())
 	a.Eq(draft, c.treePrompt.content.Value())
 	a.StrContains(c.View().Content, "check the slug")
+	a.StrContains(strings.Join(strings.Fields(c.View().Content), " "), "may already be assigned to another project")
+	a.False(strings.Contains(c.View().Content, "private URL"))
 	s.identityErr = nil
 	submit()
 	a.StrContains(c.View().Content, "Identity replaced")
@@ -347,7 +369,8 @@ func TestMemoryLifecycleMovePreviewAndInverse(t *testing.T) {
 	a.StrContains(c.View().Content, "Partial, unverified client estimate")
 	a.StrContains(c.View().Content, "task-only ledgers")
 	a.StrContains(strings.Join(strings.Fields(c.View().Content), " "), "not a daemon dry-run")
-	a.StrContains(strings.Join(strings.Fields(c.View().Content), " "), "old slug")
+	a.StrContains(strings.Join(strings.Fields(c.View().Content), " "), "Live agents using the old slug can recreate it and split ledgers")
+	a.False(strings.Contains(c.View().Content, "old slug is in use"), "daemon advisory only after commit")
 	a.Len(s.moves, 0)
 	a.Nil(treeKey(c, 'y'), "a bare yes cannot select the incomplete estimate")
 	a.Len(s.moves, 0)
@@ -428,4 +451,157 @@ func TestMemoryLifecycleMovePartialSnapshotOmitsTaskOnlyLedger(t *testing.T) {
 	a.Eq("", c.memoryMove.id)
 	a.Nil(treeKey(c, 'y'))
 	a.Len(s.moves, 1, "server mismatch never automatically retries or re-arms")
+}
+
+func TestMemoryReviewEscapesNonPrintingText(t *testing.T) {
+	a := assert.NewAborting(t)
+	payload := "foo\U000E0041\u202e\x1b[8m\r\u200b\u0085\x00\u2066\ufeff⟨CR⟩"
+	s := &memoryPanelControl{
+		pending:         []*pb.PendingMemory{memoryProposal("hidden", 1, "foo", payload), memoryProposal("newline", 2, "foo\r\n", "foo\n")},
+		prospectiveText: payload,
+	}
+	c := memoryPanelFixture(t, s)
+	assertVisible := func(view, label string) {
+		for _, escape := range []string{"⟨U+E0041⟩", "⟨U+202E⟩", "⟨ESC⟩[8m", "⟨CR⟩", "⟨U+200B⟩", "⟨U+0085⟩", "⟨U+0000⟩", "⟨U+2066⟩", "⟨U+FEFF⟩", "⟨U+27E8⟩CR⟩"} {
+			a.StrContains(view, escape)
+		}
+		a.StrContains(view, label+" contains 9 non-printing characters")
+		for _, hidden := range []rune{'\U000E0041', '\u202e', '\r', '\u200b', '\u0085', '\x00', '\u2066', '\ufeff'} {
+			a.False(strings.ContainsRune(view, hidden), fmt.Sprintf("no raw U+%04X", hidden))
+		}
+		a.False(strings.Contains(view, "\x1b[8m"), "stored ESC must not conceal the terminal")
+	}
+	runTreeTestCmd(c, treeKey(c, 'P'))
+	treeKey(c, tea.KeyEnter)
+	assertVisible(c.View().Content, "Proposed text")
+	treeKey(c, tea.KeyEscape)
+	treeKey(c, 'j')
+	treeKey(c, tea.KeyEnter)
+	a.StrContains(c.View().Content, "− foo⟨CR⟩⟨LF⟩")
+	a.StrContains(c.View().Content, "+ foo⟨LF⟩")
+	treeKey(c, tea.KeyEscape)
+	treeKey(c, tea.KeyEscape)
+	runTreeTestCmd(c, treeKey(c, 'B'))
+	runTreeTestCmd(c, treeKey(c, 'p'))
+	assertVisible(c.View().Content, "Rendered text")
+}
+
+func TestMemoryReviewRejectsMismatchedDigestsBeforeArming(t *testing.T) {
+	for _, live := range []bool{false, true} {
+		name := "proposed"
+		if live {
+			name = "live"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			item := memoryProposal("bad", 1, "body\r\n", "proposal\r\n")
+			if live {
+				item.LiveBody = "body\n"
+			} else {
+				item.PendingBody = "proposal\n"
+			}
+			s := &memoryPanelControl{pending: []*pb.PendingMemory{item}}
+			c := memoryPanelFixture(t, s)
+			runTreeTestCmd(c, treeKey(c, 'P'))
+			treeKey(c, tea.KeyEnter)
+			for _, decision := range []rune{'a', 'x'} {
+				a.Nil(treeKey(c, decision))
+				a.Nil(c.tree.panel.commit)
+				a.StrContains(c.View().Content, "proof does not match its text; refresh")
+				a.Nil(treeKey(c, 'y'))
+			}
+			a.Nil(s.approve)
+			a.Nil(s.reject)
+		})
+	}
+}
+
+func TestMemoryReviewNonStaleErrorRefreshesWithoutRetry(t *testing.T) {
+	a := assert.NewAborting(t)
+	item := memoryProposal("one", 2, "body", "proposal")
+	s := &memoryPanelControl{pending: []*pb.PendingMemory{item}, decideErr: connect.NewError(connect.CodeUnavailable, errors.New("private proposal"))}
+	c := memoryPanelFixture(t, s)
+	runTreeTestCmd(c, treeKey(c, 'P'))
+	treeKey(c, tea.KeyEnter)
+	treeKey(c, 'a')
+	runTreeTestCmd(c, treeKey(c, 'y'))
+	a.NotNil(s.approve)
+	a.Eq(3, s.listCalls)
+	a.Nil(c.tree.panel.pendingDetail)
+	a.StrContains(strings.Join(strings.Fields(c.View().Content), " "), "check the refreshed list")
+	a.False(strings.Contains(c.View().Content, "private proposal"))
+	a.Nil(treeKey(c, 'y'))
+	a.Eq(3, s.listCalls)
+	a.Eq(1, s.decideCalls)
+}
+
+func TestMemoryReviewPendingPagesOnMovement(t *testing.T) {
+	a := assert.NewAborting(t)
+	s := &memoryPanelControl{pendingPages: map[string]*pb.ListPendingMemoriesResponse{
+		"":    {Pending: []*pb.PendingMemory{memoryProposal("one", 1, "", "first")}, NextPageToken: "two"},
+		"two": {Pending: []*pb.PendingMemory{memoryProposal("two", 1, "", "second")}},
+	}}
+	c := memoryPanelFixture(t, s)
+	a.StrContains(c.View().Content, "Pending: 1+")
+	runTreeTestCmd(c, treeKey(c, 'P'))
+	a.EqDeep([]string{"", ""}, s.pendingTokens)
+	more := treeKey(c, tea.KeyDown)
+	a.NotNil(more)
+	a.Nil(treeKey(c, tea.KeyDown), "edge motion while busy does not stack a second page")
+	runTreeTestCmd(c, more)
+	a.StrContains(c.View().Content, "Pending: 2")
+	a.False(strings.Contains(c.View().Content, "Pending: 2+"))
+	a.EqDeep([]string{"", "", "two"}, s.pendingTokens)
+	treeKey(c, tea.KeyDown)
+	a.Nil(treeKey(c, tea.KeyDown), "terminal page never fetches")
+	treeKey(c, tea.KeyEnter)
+	a.StrContains(c.View().Content, "second")
+}
+
+func TestMemoryLifecycleAmbiguousMoveRefreshesWithoutRetry(t *testing.T) {
+	a := assert.NewAborting(t)
+	s := &memoryPanelControl{treeTestControl: treeTestControl{paths: []*pb.MemoryPath{{Path: "alpha", Memories: 1}}}, moveErr: connect.NewError(connect.CodeDeadlineExceeded, errors.New("private diagnostic"))}
+	c := memoryPanelFixture(t, s)
+	treeKey(c, 'M')
+	c.treePrompt.input.SetValue("beta")
+	treeKey(c, tea.KeyEnter)
+	treeKey(c, 'e')
+	cmd := treeKey(c, 'y')
+	a.Len(s.pathCalls, 1)
+	a.Len(s.moves, 0)
+	a.Nil(c.tree.nodes["beta"])
+	// The server committed but the receipt was lost. Only the new snapshot can tell.
+	s.paths = []*pb.MemoryPath{{Path: "beta", Memories: 1}}
+	runTreeTestCmd(c, cmd)
+	a.StrContains(c.View().Content, "Move outcome unknown (deadline_exceeded); it may have committed")
+	a.False(strings.Contains(c.View().Content, "private diagnostic"))
+	a.Len(s.pathCalls, 2)
+	a.NotNil(c.tree.nodes["beta"])
+	a.Eq("", c.memoryMove.id)
+	a.Nil(treeKey(c, 'y'))
+	a.Len(s.moves, 1)
+}
+
+func TestMemoryLifecycleErrorReasonsAreSafeAndDistinct(t *testing.T) {
+	a := assert.NewAborting(t)
+	for _, tc := range []struct {
+		reason  string
+		code    connect.Code
+		want    string
+		unknown bool
+	}{
+		{protocol.ErrMemoryLifecycleConflict, connect.CodeFailedPrecondition, "memory state conflicts", false},
+		{protocol.ErrMemoryPendingLocked, connect.CodeFailedPrecondition, "resolve the pending change", false},
+		{memoryWriteTimeoutReason, connect.CodeUnavailable, "rolled back; nothing changed", false},
+		{"", connect.CodeUnavailable, "daemon may be offline or lack this feature", true},
+		{"", connect.CodeUnknown, "returned an unknown error", true},
+	} {
+		err := connect.NewError(tc.code, errors.New("private diagnostic"))
+		if tc.reason != "" {
+			err = rpcreason.Attach(err, tc.reason)
+		}
+		a.StrContains(memoryPanelError("Request", err), tc.want)
+		a.False(strings.Contains(memoryPanelError("Request", err), "private diagnostic"))
+		a.Eq(tc.unknown, memoryMoveOutcomeUnknown(err))
+	}
 }

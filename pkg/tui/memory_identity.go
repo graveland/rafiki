@@ -95,7 +95,7 @@ func (c *Cockpit) saveMemoryIdentity(value memoryIdentityMappings, draft string)
 				p.status = memoryPanelError("Replace identity", err)
 				switch connect.CodeOf(err) {
 				case connect.CodeInvalidArgument:
-					p.status += "; check the slug, machine:/absolute/path mappings and remote keys"
+					p.status += "; check the slug, machine:/absolute/path mappings and remote keys; a mapping may already be assigned to another project"
 				case connect.CodeAlreadyExists, connect.CodeFailedPrecondition:
 					p.status += "; check for a mapping already assigned to another project"
 				}
@@ -240,7 +240,9 @@ func memoryRenderLines(p *memoryPanel, width int) []string {
 		rows = append(rows, memoryPanelWrap("Problem: "+problem, width)...)
 	}
 	rows = append(rows, "", "Rendered text:")
-	rows = append(rows, memoryPanelWrap(r.GetText(), width)...)
+	visible, count := memoryVisibleText(r.GetText())
+	rows = append(rows, memoryNonPrintingLine("Rendered text", count, width)...)
+	rows = append(rows, memoryWrapEscaped(visible, width)...)
 	rows = append(rows, "", "Project matching candidates:")
 	for _, candidate := range r.GetCandidates() {
 		rows = append(rows, memoryPanelWrap(candidate.GetRule()+": "+candidate.GetSlug()+" — "+candidate.GetDetail(), width)...)
@@ -327,7 +329,11 @@ func (c *Cockpit) askMemoryTreeMove(req *pb.MoveMemoryTreeRequest, from, to stri
 			return func() tea.Cmd {
 				switch {
 				case err != nil:
-					p.status = memoryPanelError("Move tree", err) + "; refresh before trying again"
+					if memoryMoveOutcomeUnknown(err) {
+						p.status = fmt.Sprintf("Move outcome unknown (%s); it may have committed. Refreshing the tree. Check both paths before deciding what to do next; no retry or new inverse receipt.", connect.CodeOf(err))
+						return c.treeReadCmd(c.tree.refresh())
+					}
+					p.status = memoryPanelError("Move tree", err)
 				case r.Msg.ActualCount != nil:
 					p.status = fmt.Sprintf("Count changed to %d; nothing moved. Return to the tree, refresh and preview again.", r.Msg.GetActualCount())
 				case len(r.Msg.GetConflicts()) > 0:

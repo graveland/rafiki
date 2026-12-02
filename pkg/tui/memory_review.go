@@ -8,12 +8,16 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"connectrpc.com/connect"
+	"github.com/charmbracelet/x/ansi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/rpcreason"
 )
 
@@ -74,19 +78,48 @@ func (c *Cockpit) applyMemoryPanel(m memoryPanelMsg) tea.Cmd {
 	return m.apply()
 }
 
+// The timeout reason is optional on the wire; never infer rollback from bare Unavailable.
+const memoryWriteTimeoutReason = "memory_write_timeout"
+
 func memoryPanelError(action string, err error) string {
 	// Don't render arbitrary server error text here: these RPCs handle unpublished
 	// bodies and identity input can contain credentials. Use the stable reason.
+	switch rpcreason.Reason(err) {
+	case protocol.ErrMemoryPendingLocked:
+		return action + " refused; resolve the pending change first"
+	case protocol.ErrMemoryLifecycleConflict:
+		return action + " refused; memory state conflicts with the request"
+	case memoryWriteTimeoutReason:
+		return action + " timed out and was rolled back; nothing changed"
+	case protocol.ErrMemoryStaleReview:
+		return action + " refused; the proposal changed"
+	}
 	switch connect.CodeOf(err) {
 	case connect.CodeUnimplemented:
 		return action + " unavailable; upgrade the daemon"
 	case connect.CodePermissionDenied, connect.CodeUnauthenticated:
 		return action + " refused; requires the named owner’s credential"
+	case connect.CodeUnavailable:
+		return action + " unavailable; the daemon may be offline or lack this feature"
+	case connect.CodeUnknown:
+		return action + " returned an unknown error"
+	default:
+		return fmt.Sprintf("%s failed (%s)", action, connect.CodeOf(err))
 	}
-	if reason := rpcreason.Reason(err); reason == protocol.ErrMemoryPendingLocked {
-		return action + " refused; resolve the pending change first"
+}
+
+// A refusal or confirmed rollback is different from losing a write receipt.
+func memoryMoveOutcomeUnknown(err error) bool {
+	switch rpcreason.Reason(err) {
+	case protocol.ErrMemoryPendingLocked, protocol.ErrMemoryLifecycleConflict, memoryWriteTimeoutReason:
+		return false
 	}
-	return fmt.Sprintf("%s failed (%s)", action, connect.CodeOf(err))
+	switch connect.CodeOf(err) {
+	case connect.CodeInvalidArgument, connect.CodePermissionDenied, connect.CodeUnauthenticated, connect.CodeUnimplemented:
+		return false
+	default:
+		return true
+	}
 }
 
 type memoryPendingPage struct {
@@ -165,10 +198,6 @@ func (c *Cockpit) decideMemory(pending *rafikiv1.PendingMemory, approve bool) te
 	p, client := c.tree.panel, c.client
 	id, gen := pending.GetId(), pending.GetReviewGeneration()
 	live, proposed := pending.GetLiveSha256(), pending.GetPendingSha256()
-	if id == "" || gen <= 0 || live == "" || proposed == "" {
-		p.status = "Proposal has no review proof; refresh the list"
-		return nil
-	}
 	return c.memoryPanelCmd(true, func(ctx context.Context) func() tea.Cmd {
 		var err error
 		if approve {
@@ -206,6 +235,13 @@ func (c *Cockpit) memoryReviewKey(k string) tea.Cmd {
 		case "esc", "left":
 			p.pendingDetail, p.top = nil, 0
 		case "a", "x":
+			liveDigest := recall.MemorySHA256(item.GetLiveBody())
+			proposedDigest := recall.MemorySHA256(item.GetPendingBody())
+			if item.GetId() == "" || item.GetReviewGeneration() <= 0 ||
+				item.GetLiveSha256() != liveDigest || item.GetPendingSha256() != proposedDigest {
+				p.status = "Proposal proof does not match its text; refresh the list"
+				return nil
+			}
 			verb := "Approve"
 			if k == "x" {
 				verb = "Reject"
@@ -233,21 +269,25 @@ func (c *Cockpit) memoryReviewKey(k string) tea.Cmd {
 
 func memoryReviewDiff(item *rafikiv1.PendingMemory, width int) []string {
 	live, proposed := item.GetLiveBody(), item.GetPendingBody()
-	out := []string{item.GetPath() + "/" + item.GetName(), fmt.Sprintf("Generation %d | live %d B → proposed %d B", item.GetReviewGeneration(), len(live), len(proposed))}
+	out := memoryVisibleRows(item.GetPath()+"/"+item.GetName(), width)
+	out = append(out, fmt.Sprintf("Generation %d | live %d B → proposed %d B", item.GetReviewGeneration(), len(live), len(proposed)))
+	escapedLive, liveCount := memoryVisibleText(live)
+	_, proposedCount := memoryVisibleText(proposed)
+	out = append(out, memoryNonPrintingLine("Live text", liveCount, width)...)
+	out = append(out, memoryNonPrintingLine("Proposed text", proposedCount, width)...)
 	switch {
 	case item.GetPendingDelete():
 		out = append(out, "Proposed deletion (live text struck out)")
 		strike := lipgloss.NewStyle().Strikethrough(true)
-		for _, line := range memoryPanelWrap(live, width-2) {
+		for _, line := range memoryWrapEscaped(escapedLive, width-2) {
 			out = append(out, strike.Render("− "+line))
 		}
 	case live == proposed:
 		out = append(out, "No change (identical bytes); a decision is still required")
-		out = append(out, memoryPanelWrap(live, width)...)
+		out = append(out, memoryWrapEscaped(escapedLive, width)...)
 	default:
-		// Plain line diff, preserving the common prefix and suffix. Comparison
-		// happens on raw bytes; sanitization is only for presentation.
-		old, next := strings.Split(live, "\n"), strings.Split(proposed, "\n")
+		// Compare raw lines INCLUDING their terminators. Escape only for display.
+		old, next := memoryExactLines(live), memoryExactLines(proposed)
 		first, suffix := 0, 0
 		for first < min(len(old), len(next)) && old[first] == next[first] {
 			first++
@@ -257,7 +297,8 @@ func memoryReviewDiff(item *rafikiv1.PendingMemory, width int) []string {
 		}
 		appendLines := func(lines []string, prefix string) {
 			for _, line := range lines {
-				for _, row := range memoryPanelWrap(line, width-2) {
+				visible, _ := memoryVisibleText(line)
+				for _, row := range memoryWrapEscaped(visible, width-2) {
 					out = append(out, prefix+row)
 				}
 			}
@@ -270,6 +311,65 @@ func memoryReviewDiff(item *rafikiv1.PendingMemory, width int) []string {
 	out = append(out, "")
 	out = append(out, memoryPanelWrap("Live SHA-256: "+item.GetLiveSha256()+"\nProposed SHA-256: "+item.GetPendingSha256(), width)...)
 	return out
+}
+
+func memoryExactLines(text string) []string {
+	lines := strings.SplitAfter(text, "\n")
+	if lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1] // No phantom row after the final LF.
+	}
+	return lines
+}
+
+// Unlike transcript sanitization, review must expose hidden bytes, not strip
+// or normalize them. Escape the opening delimiter too so stored printable
+// text cannot impersonate one of our escape markers. Only LF adds a row break.
+func memoryVisibleText(text string) (string, int) {
+	var b strings.Builder
+	count := 0
+	for len(text) > 0 {
+		r, size := utf8.DecodeRuneInString(text)
+		byte0 := text[0]
+		text = text[size:]
+		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, "⟨byte %02X⟩", byte0)
+		case r == '\r':
+			b.WriteString("⟨CR⟩")
+		case r == '\n':
+			b.WriteString("⟨LF⟩\n")
+		case r == '\x1b':
+			b.WriteString("⟨ESC⟩")
+		case r == '\t':
+			b.WriteString("⟨TAB⟩")
+		case !unicode.IsPrint(r) || unicode.In(r, unicode.Cf, unicode.Mn, unicode.Me, unicode.Other_Default_Ignorable_Code_Point):
+			fmt.Fprintf(&b, "⟨U+%04X⟩", r)
+		case r == '⟨':
+			b.WriteString("⟨U+27E8⟩")
+			continue // the literal delimiter is printable
+		default:
+			b.WriteRune(r)
+			continue
+		}
+		count++
+	}
+	return b.String(), count
+}
+
+func memoryWrapEscaped(text string, width int) []string {
+	return strings.Split(ansi.Hardwrap(strings.TrimSuffix(text, "\n"), max(1, width), true), "\n")
+}
+
+func memoryVisibleRows(text string, width int) []string {
+	escaped, _ := memoryVisibleText(text)
+	return memoryWrapEscaped(escaped, width)
+}
+
+func memoryNonPrintingLine(label string, count, width int) []string {
+	if count == 0 {
+		return nil
+	}
+	return memoryPanelWrap(fmt.Sprintf("%s contains %d non-printing characters", label, count), width)
 }
 
 func memoryPanelWrap(text string, width int) []string {
