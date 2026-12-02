@@ -592,7 +592,7 @@ async fn lifted_delete_is_not_retried_after_successful_probe() {
     ]);
 }
 
-fn child_preview_daemon(path: &str, body: &[u8]) -> Response<TestBody> {
+fn interactive_preview_daemon(path: &str, body: &[u8]) -> Response<TestBody> {
     if !path.ends_with("/RenderMemory")
         || pb::RenderMemoryRequest::decode(body)
             .unwrap()
@@ -610,10 +610,10 @@ fn child_preview_daemon(path: &str, body: &[u8]) -> Response<TestBody> {
 }
 
 #[tokio::test]
-async fn child_credential_previews_owner_view_but_not_pending() {
+async fn interactive_caller_simulates_child_but_cannot_read_pending() {
     let wire = Wire::default();
     let c = wire
-        .client_with_fallback("fixture-child", child_preview_daemon)
+        .client_with_fallback("fixture-interactive", interactive_preview_daemon)
         .await;
     let owner_preview = pb::RenderMemoryRequest {
         preview_profile: Some(pb::MemoryPreviewProfile {
@@ -641,4 +641,32 @@ async fn child_credential_previews_owner_view_but_not_pending() {
         ("RenderMemory", AUTO_LOAD_PROBE.to_vec()),
         ("RenderMemory", pending.encode_to_vec()),
     ]);
+}
+
+#[tokio::test]
+async fn child_credential_does_not_gain_authority_from_child_profile() {
+    let wire = Wire::default();
+    let c = wire
+        .client_with_fallback("fixture-child", |path, _| {
+            assert_eq!(path, "/rafiki.v1.Control/RenderMemory");
+            error_response(403, Code::PermissionDenied, "user credential required")
+        })
+        .await;
+    let req = pb::RenderMemoryRequest {
+        preview_profile: Some(pb::MemoryPreviewProfile {
+            kind: pb::MemoryPreviewKind::Child as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let e = c.render_memory(&req).await.unwrap_err();
+    assert_eq!(
+        (e.code, e.http_status, e.message.as_str()),
+        (
+            Code::PermissionDenied,
+            Some(403),
+            "user credential required"
+        )
+    );
+    wire.assert_requests(&[("RenderMemory", AUTO_LOAD_PROBE.to_vec())]);
 }

@@ -252,14 +252,14 @@ def test_lifted_delete_is_not_retried_after_successful_probe(wire):
     ])
 
 
-def child_preview_daemon(path, payload):
+def interactive_preview_daemon(path, payload):
     if not path.endswith("/RenderMemory") or payload.get("includePending"):
         return 403, {"code": "permission_denied", "message": "named human required"}
     return 200, {"text": "owner-only preview"}
 
 
-@pytest.mark.parametrize("wire", [(child_preview_daemon, "fixture-child")], indirect=True)
-def test_child_credential_previews_owner_view_but_not_pending(wire):
+@pytest.mark.parametrize("wire", [(interactive_preview_daemon, "fixture-interactive")], indirect=True)
+def test_interactive_caller_simulates_child_but_cannot_read_pending(wire):
     c, seen, _ = wire
     profile = pb.MemoryPreviewProfile(kind="MEMORY_PREVIEW_KIND_CHILD")
     assert c.render_memory(preview_profile=profile).text == "owner-only preview"
@@ -273,3 +273,20 @@ def test_child_credential_previews_owner_view_but_not_pending(wire):
         ("RenderMemory", {"section": "auto-load"}),
         ("RenderMemory", {**expected, "includePending": True}),
     ])
+
+
+def deny_child_render(path, _payload):
+    assert path == "/rafiki.v1.Control/RenderMemory"
+    return 403, {"code": "permission_denied", "message": "user credential required"}
+
+
+@pytest.mark.parametrize("wire", [(deny_child_render, "fixture-child")], indirect=True)
+def test_child_credential_does_not_gain_authority_from_child_profile(wire):
+    c, seen, _ = wire
+    profile = pb.MemoryPreviewProfile(kind="MEMORY_PREVIEW_KIND_CHILD")
+    with pytest.raises(ConnectError) as exc:
+        c.render_memory(preview_profile=profile)
+    assert (exc.value.code, exc.value.status, exc.value.message) == (
+        "permission_denied", 403, "user credential required",
+    )
+    assert_requests(seen, [("RenderMemory", {"section": "auto-load"})])

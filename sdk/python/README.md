@@ -622,6 +622,12 @@ additive fields. A plain `auto-load` request already makes that check itself.
 The probe uses the same credentials as the preview; the actual request still
 checks named-human authorization for pending text.
 
+`RenderMemory` remains a user-only RPC. A child preview profile simulates a
+child's render for an authorized interactive caller; it does not grant
+access to child credentials, which still receive `PermissionDenied`. The
+probe does not add a named-human review check; `include_pending` on the
+actual preview still requires a named human.
+
 Before `lift_caps=True` on either existing delete route, the SDK calls
 `ListPendingMemories(limit=1)` with the same credentials. This checks
 named-human access and support for the review protocol. An empty page passes;
