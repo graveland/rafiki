@@ -1179,7 +1179,16 @@ including the empty string. Memory refusals below share Connect `FailedPrecondit
 | `memory_lifecycle_conflict` | A lifecycle operation was refused because its preconditions conflict with current state. |
 
 The error message is canonical; the detail contains no key, owner, proposed
-body, or backend text. Responses contain only a live `memory` if one remains (absent
+body, or backend text. Guarded memory writes bound each database lock wait to
+5 seconds and each statement to 15 seconds, transaction-locally. The namespace
+lock also has a 5-second bound, subject to an earlier caller deadline; these are
+not an overall transaction deadline. A database or namespace-acquisition timeout
+returns `Unavailable` with `guarded memory write timed out; retry explicitly`,
+without SQL or host details. Caller cancellation and deadline expiry instead
+return `Canceled` and `DeadlineExceeded`. Do not automatically replay mutations;
+inspect current state first when a connection or commit outcome is ambiguous.
+
+Responses contain only a live `memory` if one remains (absent
 on tombstoning); approval also returns `batch_id` when approving a deletion.
 Single-write `review_disposition` is optional; `PENDING` indicates a held proposal,
 never returns its text, and has no effect on the live body. Delete and move receipts
@@ -1417,10 +1426,37 @@ automatically. A same-count change is not detected.
 timestamp). `first_line` is at most 120 runes; memory deletions leave it
 empty. The memory operations are `put`,
 `edit`, `append`, `delete`, `move`, `copy` and `delete_tree`. A move sends a
-source deletion and a destination change. A subtree deletion uses the subtree
-root path and an empty name. Within the same owner, that one change reaches
-prefixes above, at, or below the deleted root, regardless of which memories
-existed. Committed task tool and Control mutations and child-exit sweeps
+source deletion and a destination change. A subtree deletion normally sends one
+`delete_tree` change at the root with an empty name; same-owner prefixes above,
+at, or below that root match. Deletion rooted at exactly `projects` or
+`projects.<slug>` instead sends one `delete` per committed member and no
+aggregate. Each carries the member path and name, an empty `first_line`, and no
+batch count; it matches prefixes at or above that member. This applies to both
+`WatchTree` and persistent child watch inboxes, without changing atomic deletion
+or its RPC response. A failed transaction sends no changes.
+
+An exact `projects.<slug>/identity` change is visible only to the named human
+owner on `WatchTree`. Child streams receive matching ordinary changes, including
+ordinary deletes in a mixed project subtree, but nothing for an anchor-only
+deletion. Anchor changes never enter the child watch queue or inbox. A named-user
+Control bearer has the human view; the same bearer on MCP is a top-level agent,
+not a human watch subscriber. Ownerless or unbound callers cannot subscribe. If
+a legacy backend cannot supply the committed members for one of these project
+root deletions, only the human owner receives a root-only aggregate; child
+notifications can be absent even for ordinary members. The guarded store supplies
+the members.
+
+Exact identity anchors are omitted before memory search results, tree and path
+counts, and pagination for everyone except the named human owner. This includes
+key and by-ID reads and previews. The renderer may use owner-scoped anchors to
+resolve or list project slugs but does not expose anchor keys, bodies or mapping
+metadata. `RecallStatus.memories` counts all live memory rows across daemon owners,
+including anchors, excluding tombstones. Named-user credentials and the local
+credential-free Unix socket can read this diagnostic; child credentials cannot.
+These row and notification rules do not guarantee privacy against aggregate
+statistics, shared search ranking, or timing.
+
+Committed task tool and Control mutations and child-exit sweeps
 use `<ledger>.tasks.<handle>` as the path, the task name and first line of
 its content as `name` and `first_line`, and the task notice kind as `op`.
 Exit sweeps identify the exited child in `writer_child_id`. Reads, failed
