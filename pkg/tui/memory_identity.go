@@ -311,7 +311,7 @@ func (c *Cockpit) askMemoryTreeMove(req *pb.MoveMemoryTreeRequest, from, to stri
 	p, client := c.tree.panel, c.client
 	verb := "Move"
 	forward := req.GetInverseBatchId() == ""
-	p.status = "Incomplete client estimate: tasks and unloaded rows may be missing or out of date. This is not a daemon dry-run."
+	p.status = "Partial, unverified client estimate: unloaded rows (including task-only ledgers) may be missing; counts may be stale. This is not a daemon dry-run."
 	if !forward {
 		verb = "Reverse move"
 		p.status = "Counts from the prior move receipt, not a check of the current trees."
@@ -358,7 +358,7 @@ func (c *Cockpit) askMemoryTreeMove(req *pb.MoveMemoryTreeRequest, from, to stri
 		return nil
 	}
 	if forward {
-		p.confirm = preview + " — incomplete estimate. e use estimate as the count guard; Esc cancels"
+		p.confirm = preview + " — partial estimate. e use estimate as the count guard; Esc cancels"
 		p.confirmKey, p.commit = "e", arm
 	} else {
 		arm()

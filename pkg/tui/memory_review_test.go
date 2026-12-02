@@ -284,8 +284,8 @@ func TestMemoryLifecycleMovePreviewAndInverse(t *testing.T) {
 	preview := func() { treeKey(c, 'M'); c.treePrompt.input.SetValue("projects.beta"); treeKey(c, tea.KeyEnter) }
 	preview()
 	a.StrContains(c.View().Content, "2 memories + 3 tasks")
-	a.StrContains(c.View().Content, "Incomplete client estimate")
-	a.StrContains(c.View().Content, "tasks and unloaded rows")
+	a.StrContains(c.View().Content, "Partial, unverified client estimate")
+	a.StrContains(c.View().Content, "task-only ledgers")
 	a.StrContains(strings.Join(strings.Fields(c.View().Content), " "), "not a daemon dry-run")
 	a.StrContains(strings.Join(strings.Fields(c.View().Content), " "), "old slug")
 	a.Len(s.moves, 0)
@@ -325,4 +325,47 @@ func TestMemoryLifecycleMovePreviewAndInverse(t *testing.T) {
 	a.Eq(int64(5), s.moves[2].GetExpectCount())
 	a.StrContains(c.View().Content, "diverged: projects.beta")
 	a.Eq("receipt", c.memoryMove.id, "refusal doesn't retire receipt")
+}
+
+func TestMemoryLifecycleMovePartialSnapshotOmitsTaskOnlyLedger(t *testing.T) {
+	a := assert.NewAborting(t)
+	const source = "projects.alpha"
+	const dest = "projects.beta"
+	const ledger = source + ".tasks-only"
+	s := &memoryPanelControl{treeTestControl: treeTestControl{paths: []*pb.MemoryPath{
+		{Path: "projects"}, {Path: source, Memories: 1},
+	}}}
+	c := memoryPanelFixture(t, s)
+	runTreeTestCmd(c, treeKey(c, 'l'))
+	treeKey(c, 'j')
+	a.Eq(source, c.tree.current().path)
+	a.Nil(c.tree.nodes[ledger], "task-only descendant is not loaded")
+	treeKey(c, 'M')
+	c.treePrompt.input.SetValue(dest)
+	treeKey(c, tea.KeyEnter)
+	view := strings.Join(strings.Fields(c.View().Content), " ")
+	a.StrContains(view, "Partial, unverified client estimate")
+	a.StrContains(view, "unloaded rows (including task-only ledgers) may be missing; counts may be stale")
+	a.StrContains(view, "1 memories + 0 tasks")
+	a.Nil(treeKey(c, 'e'))
+	a.Len(s.moves, 0, "opting into the CAS estimate is not confirmation")
+
+	// A task-only ledger is now present on the daemon. The loaded snapshot
+	// and the operator's chosen guard have not observed it.
+	s.paths = append(s.paths, &pb.MemoryPath{Path: ledger, Tasks: 4})
+	s.moveResult = &pb.MoveMemoryTreeResponse{ActualCount: new(int64(1 + s.paths[len(s.paths)-1].GetTasks()))}
+	cmd := treeKey(c, 'y')
+	a.NotNil(cmd)
+	a.Len(s.moves, 0)
+	a.Nil(c.tree.nodes[dest])
+	runTreeTestCmd(c, cmd)
+	a.Len(s.moves, 1)
+	a.NotNil(s.moves[0].ExpectCount)
+	a.Eq(int64(1), s.moves[0].GetExpectCount(), "send the opted-in snapshot, not a fabricated current count")
+	a.StrContains(c.View().Content, "Count changed to 5; nothing moved")
+	a.NotNil(c.tree.nodes[source])
+	a.Nil(c.tree.nodes[dest])
+	a.Eq("", c.memoryMove.id)
+	a.Nil(treeKey(c, 'y'))
+	a.Len(s.moves, 1, "server mismatch never automatically retries or re-arms")
 }
