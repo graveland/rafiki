@@ -568,3 +568,41 @@ func TestAutoBackgroundJobFinishingBeforeItsDeadlineIsNotReportedAsTimedOut(t *t
 		}
 	}
 }
+
+func TestAutoBackgroundPromoteAfterOverride(t *testing.T) {
+	client := newTestClient(t, executor.NewServer(executor.Options{
+		Root: t.TempDir(), SpillDir: t.TempDir(), Concurrency: 4,
+		BashPromoteAfter: 5 * time.Second,
+	}))
+	for _, tc := range []struct {
+		name     string
+		delay    *durationpb.Duration
+		promoted bool
+	}{
+		{"override", durationpb.New(300 * time.Millisecond), true},
+		{"absent", nil, false},
+		{"negative", durationpb.New(-time.Second), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			start := time.Now()
+			stream, err := client.Execute(t.Context(), connect.NewRequest(&executorpb.ExecuteRequest{
+				Tool: "bash", InputJson: []byte(`{"command":"sleep 1; echo foreground"}`),
+				AutoBackground: true, PromoteAfter: tc.delay,
+			}))
+			ck.Require().NoError(err)
+			ck.Require().True(stream.Receive(), "no result: %v", stream.Err())
+			reply := stream.Msg().GetResult()
+			ck.Require().NotNil(reply)
+			ck.Eq(tc.promoted, reply.PromotedJob != "")
+			if tc.promoted {
+				ck.True(time.Since(start) >= 300*time.Millisecond, "promoted too soon")
+				ck.StrContains(reply.Content[0].GetText(), "after 300ms; moved to the background as job "+reply.PromotedJob)
+			} else {
+				ck.StrContains(reply.Content[0].GetText(), "foreground")
+			}
+			ck.False(stream.Receive())
+			ck.NoError(stream.Err())
+		})
+	}
+}

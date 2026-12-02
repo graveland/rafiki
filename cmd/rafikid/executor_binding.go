@@ -1377,7 +1377,9 @@ func (b *boundExecutor) retryBinding(execID string, allowMigrated bool) (cl tool
 // caller on this child -- Current(), a concurrent Execute on another binding
 // -- must not block behind them for the full RPC timeout.
 func (b *boundExecutor) recover(ctx context.Context, execID, staleWS string, callErr error, idempotent bool) bool {
-	if !retryable(callErr, idempotent) {
+	// A canceled caller does not indicate a dead binding. Releasing the
+	// workspace here could kill a job promoted just before cancellation.
+	if ctx.Err() != nil || !retryable(callErr, idempotent) {
 		return false
 	}
 

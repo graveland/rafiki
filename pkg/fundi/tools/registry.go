@@ -52,8 +52,9 @@ func (ImageBlock) isContentBlock() {}
 // case; Blocks, when set, takes precedence over Text and is how a tool returns
 // an image alongside its text.
 type ToolResult struct {
-	Text   string
-	Blocks []ContentBlock
+	Text        string
+	Blocks      []ContentBlock
+	PromotedJob string
 }
 
 // IsEmpty reports whether this result carries no text.
@@ -88,7 +89,7 @@ func (r ToolResult) ContentBlocks() []ContentBlock {
 // into the shape the agent loop — and through it the model request, the
 // persisted message row, and the event log — actually carries.
 func (r ToolResult) toToolmeta() toolmeta.Result {
-	out := toolmeta.Result{}
+	out := toolmeta.Result{PromotedJob: r.PromotedJob}
 	var images []toolmeta.Image
 	for _, b := range r.ContentBlocks() {
 		switch v := b.(type) {

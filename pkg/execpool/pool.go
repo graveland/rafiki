@@ -956,6 +956,7 @@ func (c *workspaceClient) Execute(ctx context.Context, tool string, input json.R
 		WorkspaceId:    c.workspaceID,
 		Owner:          OwnerFrom(ctx),
 		AutoBackground: tool == "bash",
+		PromoteAfter:   promoteAfter(ctx, tool),
 	}))
 	if err != nil {
 		return toolmeta.Result{}, fmt.Errorf("executor execute: %w: %w", err, ErrDialFailed)
@@ -969,6 +970,7 @@ func (c *workspaceClient) Execute(ctx context.Context, tool string, input json.R
 			c.reportWorkdir(ctx, ev.Workdir)
 		case *executorpb.ExecuteResponse_Result:
 			result = executorclient.DecodeResult(ev.Result.Content)
+			observePromotedJob(ctx, tool, ev.Result, result)
 		case *executorpb.ExecuteResponse_Failed:
 			return toolmeta.Result{}, failureError(ev.Failed)
 		}
@@ -1244,6 +1246,7 @@ func (c *executorClient) Execute(ctx context.Context, tool string, input json.Ra
 		Timeout:        durationpb.New(executorCallTimeout),
 		Owner:          OwnerFrom(ctx),
 		AutoBackground: tool == "bash",
+		PromoteAfter:   promoteAfter(ctx, tool),
 	}))
 	if err != nil {
 		return toolmeta.Result{}, fmt.Errorf("executor execute: %w: %w", err, ErrDialFailed)
@@ -1255,6 +1258,7 @@ func (c *executorClient) Execute(ctx context.Context, tool string, input json.Ra
 		switch ev := stream.Msg().Event.(type) {
 		case *executorpb.ExecuteResponse_Result:
 			result = executorclient.DecodeResult(ev.Result.Content)
+			observePromotedJob(ctx, tool, ev.Result, result)
 		case *executorpb.ExecuteResponse_Failed:
 			return toolmeta.Result{}, failureError(ev.Failed)
 		}

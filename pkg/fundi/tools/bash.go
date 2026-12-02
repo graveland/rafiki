@@ -178,6 +178,8 @@ func (bt *bashTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 	// auto path) or as a plain kill-at-timeout subprocess. A non-empty
 	// handoff means the command was promoted to a visible job and the caller
 	// must surface that text verbatim.
+	promoteAfter := bt.promoteDelay(ctx)
+	var promotedJob string
 	var timedOut bool
 	runArgv := func(rtk bool, name string, args []string) (out, stderrText, handoff string, runErr error) {
 		if useAuto {
@@ -185,9 +187,10 @@ func (bt *bashTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 			// The CALLER's ctx, not cctx: the timer owns the promote
 			// deadline, so a done ctx means genuine cancellation (a timed
 			// context would race the timer at exactly timeout).
-			r := bt.runAuto(ctx, timeout, bt.promoteDelay(), argv, in.Command, owner)
+			r := bt.runAuto(ctx, timeout, promoteAfter, argv, in.Command, owner)
 			if r.promoted {
-				return "", "", bt.backgroundHandoff(r, bt.promoteDelay(), timeout, rtk), nil
+				promotedJob = r.handle
+				return "", "", bt.backgroundHandoff(r, promoteAfter, timeout, rtk), nil
 			}
 			if r.timedOut {
 				timedOut = true
@@ -200,7 +203,7 @@ func (bt *bashTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 
 	out, stderrText, handoff, runErr := runArgv(rtkApplied, argv0, argvRest)
 	if handoff != "" {
-		return NewTextResult(handoff), nil
+		return ToolResult{Text: handoff, PromotedJob: promotedJob}, nil
 	}
 
 	// rtk's rewrite-guard design note says a REFUSAL TO REWRITE costs
@@ -231,7 +234,7 @@ func (bt *bashTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 			"command", in.Command, "rtk_stderr", stderrText)
 		out, _, handoff, runErr = runArgv(false, bt.interpreter(), []string{"-c", in.Command})
 		if handoff != "" {
-			return NewTextResult(handoff), nil
+			return ToolResult{Text: handoff, PromotedJob: promotedJob}, nil
 		}
 	}
 
@@ -439,7 +442,10 @@ func bashTimeout(ms *float64, canBackground bool) time.Duration {
 }
 
 // promoteDelay is how long this call blocks before moving to the background.
-func (bt *bashTool) promoteDelay() time.Duration {
+func (bt *bashTool) promoteDelay(ctx context.Context) time.Duration {
+	if d, _ := ctx.Value(promoteAfterKey{}).(time.Duration); d > 0 {
+		return d
+	}
 	if bt.promoteAfter > 0 {
 		return bt.promoteAfter
 	}

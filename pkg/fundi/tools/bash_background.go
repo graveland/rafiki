@@ -42,6 +42,13 @@ type Provisional interface {
 
 type autoBackgroundKey struct{}
 type ownerKey struct{}
+type promoteAfterKey struct{}
+
+// WithPromoteAfter overrides the promotion delay for an auto-background call.
+// A non-positive value keeps the configured delay.
+func WithPromoteAfter(ctx context.Context, delay time.Duration) context.Context {
+	return context.WithValue(ctx, promoteAfterKey{}, delay)
+}
 
 // WithAutoBackground marks ctx's bash call as eligible for auto-background,
 // on behalf of owner.
@@ -85,6 +92,9 @@ type autoRun struct {
 // ctx here is the CALLER's context, not a timed one: the timer owns the
 // promote deadline, so a done ctx means genuine cancellation.
 func (bt *bashTool) runAuto(ctx context.Context, timeout, promoteAfter time.Duration, argv []string, command, owner string) autoRun {
+	if err := ctx.Err(); err != nil {
+		return autoRun{err: err}
+	}
 	p, err := bt.bg.Start(argv, bt.env, bt.cwd, command, owner, timeout)
 	if err != nil {
 		return autoRun{err: err}
@@ -121,6 +131,10 @@ func (bt *bashTool) runAuto(ctx context.Context, timeout, promoteAfter time.Dura
 		default:
 		}
 		snap, last := p.Snapshot()
+		if err := ctx.Err(); err != nil {
+			p.Discard()
+			return autoRun{err: err}
+		}
 		handle := p.Promote()
 		return autoRun{promoted: true, snap: snap, last: last, handle: handle}
 	case <-ctx.Done():

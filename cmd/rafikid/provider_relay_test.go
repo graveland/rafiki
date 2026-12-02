@@ -393,6 +393,15 @@ func (h *relayDescribeHandler) Health(
 // matches against; proxies is what the fake executor self-reports in Describe.
 func joinLiveRelayExecutor(t *testing.T, exec executors.Executor, proxies []string) *execpool.Pool {
 	t.Helper()
+	_, h := executorpbconnect.NewExecutorServiceHandler(&relayDescribeHandler{
+		executorID: exec.ID,
+		proxies:    proxies,
+	})
+	return joinRelayWithHandler(t, exec, h)
+}
+
+func joinRelayWithHandler(t *testing.T, exec executors.Executor, h http.Handler) *execpool.Pool {
+	t.Helper()
 	c := assert.NewAborting(t)
 
 	// macOS TempDir paths often exceed the unix-socket path length limit;
@@ -412,10 +421,6 @@ func joinLiveRelayExecutor(t *testing.T, exec executors.Executor, proxies []stri
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	_, h := executorpbconnect.NewExecutorServiceHandler(&relayDescribeHandler{
-		executorID: exec.ID,
-		proxies:    proxies,
-	})
 	go func() {
 		_ = execpool.Connect(ctx, execpool.ConnectOptions{
 			SocketPath:  sock,

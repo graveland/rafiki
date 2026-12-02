@@ -34,7 +34,7 @@ const (
 
 	claudeBashDescription = "Runs a shell command on an executor. Replaces the " +
 		"built-in Bash. Run long commands (builds, test suites, deploys) directly: " +
-		"one still running after 60s is moved to the background as a job, and you " +
+		"one still running at the MCP promotion threshold (about 50s) moves to a job, and you " +
 		"get its output so far, a handle, and a message when it exits. Then end " +
 		"your turn or do other work and read the message when it arrives. Waiting " +
 		"is event-driven: never sleep, loop on bash_output, or schedule a wakeup " +

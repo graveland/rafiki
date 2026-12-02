@@ -27,6 +27,8 @@ import "context"
 type Result struct {
 	Text   string
 	Images []Image
+	// PromotedJob is the handle of the bash job described by Text, if any.
+	PromotedJob string
 }
 
 // Image is one image content block riding a tool result. MediaType is an IANA

@@ -490,7 +490,7 @@ daemon of different vintages still interoperate.
 
 **`timeout` bounds a NON-auto call only.** `autoBackground` (set for `bash`
 calls) makes the bash tool own the call's lifetime: a command still running at
-`tools.BashPromoteAfter` (60s, fixed) becomes a background job and the call
+the promotion threshold (60s by default) becomes a background job and the call
 returns the handoff, so the call ends there whatever the tool's own `timeout`
 argument says (the executor does not wrap the call in `timeout` when
 `autoBackground` is set). That argument, milliseconds, is instead a KILL
@@ -500,12 +500,26 @@ The job registry arms it when the command starts and kills the process group
 when it expires: the job exits with code **124** (the GNU `timeout` convention),
 its output ends with `[job killed: still running after its <d> timeout]`, and
 the exit is published like any other, so a stuck job always ends in a
-`WatchJobs` event. A deadline at or below 60s kills the command inside the call,
+`WatchJobs` event. A deadline at or below the promotion threshold kills the command inside the call,
 which answers `command timed out after <d> and was killed`. A job started by
 `background=true` / `bash_start` has no deadline. A caller's `timeout` need
 only STRICTLY exceed `tools.MaxBashTimeout`: `pkg/execpool`'s
 `executorCallTimeout` (`tools.MaxBashTimeout + 30s`) is the enforcement, and the
-60s promote is always inside it.
+default promotion threshold is inside it.
+
+**`promoteAfter` overrides the threshold only for auto-background Bash.** The
+MCP face starts a 50 s budget when the POST arrives. On dispatch, the daemon
+sends the time remaining as a duration (1 s if the budget has elapsed). Fundi
+calls omit the field. Older executors ignore it, and absent or non-positive
+values use the configured threshold. Promotion is not a kill deadline.
+
+MCP `Bash` sends progress every 15 s when the client supplies a progress
+token. An MCP cancellation or HTTP disconnect cancels the executor call; a
+command not yet promoted is killed. If the daemon receives a typed promotion
+result but the MCP context is already canceled when the call returns, it
+puts the handoff text in the owning child's inbox (`job-handoff`). The daemon
+cannot recover a result lost on the executor link or confirm receipt by the
+client after the MCP handler returns.
 
 `owner` is the daemon's id for the agent making the call, opaque here. It is
 stored on any job the call creates and rides every `WatchJobs` event for that
@@ -520,8 +534,8 @@ The normal path is:
    a background job and streams only the handle.
 3. Otherwise, the tool runs synchronously; the server streams
    `Result{content[], observedMtime}` on success or `Failed{…}` on error. An
-   `autoBackground` bash call still running after 60s takes this same path
-   with a handoff `Result` naming the promoted job's handle.
+   `autoBackground` bash call still running at the promotion threshold takes
+   this same path with handoff text and `Result.promotedJob` naming the handle.
 
 **Result carries typed content**, not a bare string. `content[]` holds
 `ContentBlock` entries that may be text or images — a `read` of a PNG on the

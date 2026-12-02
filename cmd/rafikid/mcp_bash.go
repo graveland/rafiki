@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"go.graveland.dev/rafiki/pkg/execpool"
+	"go.graveland.dev/rafiki/pkg/inject"
+)
+
+const (
+	mcpBashPromoteBudget    = 50 * time.Second
+	mcpBashProgressInterval = 15 * time.Second
+	mcpBashPostHeader       = "X-Rafiki-Internal-Mcp-Post"
+)
+
+type mcpBashPost struct {
+	ctx     context.Context
+	arrived time.Time
+	childID string
+}
+
+type mcpBashPosts struct {
+	seq   atomic.Uint64
+	posts sync.Map // server-assigned key -> mcpBashPost
+}
+
+// The SDK uses a session context for RPCs. RequestExtra carries the HTTP
+// headers but not the POST context, so correlate the two at the face. The
+// key is overwritten after auth and session ownership checks, never accepted
+// from the client. Keep the entry only while the SDK serves the POST.
+func (p *mcpBashPosts) serve(sdk http.Handler, w http.ResponseWriter, r *http.Request, childID string, arrived time.Time) {
+	key := strconv.FormatUint(p.seq.Add(1), 10)
+	r = r.Clone(r.Context())
+	r.Header.Set(mcpBashPostHeader, key)
+	p.posts.Store(key, mcpBashPost{ctx: r.Context(), arrived: arrived, childID: childID})
+	defer p.posts.Delete(key)
+	sdk.ServeHTTP(w, r)
+}
+
+func (p *mcpBashPosts) middleware(childID string, interval time.Duration, lost func(childID, handle, text string)) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			call, ok := req.(*mcp.CallToolRequest)
+			if !ok || call.Params.Name != "Bash" || call.Extra == nil {
+				return next(ctx, method, req)
+			}
+			v, ok := p.posts.Load(call.Extra.Header.Get(mcpBashPostHeader))
+			if !ok || v.(mcpBashPost).childID != childID {
+				// The POST may have gone away before the SDK dispatched the call.
+				// Do not start a command we can no longer cancel on disconnect.
+				return nil, context.Canceled
+			}
+			post := v.(mcpBashPost)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			stop := context.AfterFunc(post.ctx, cancel)
+			defer stop()
+			if err := post.ctx.Err(); err != nil {
+				return nil, err
+			}
+			ctx = execpool.WithPromoteDeadline(ctx, post.arrived.Add(mcpBashPromoteBudget))
+			var handle, text string
+			ctx = execpool.WithPromotedJobObserver(ctx, func(h, s string) { handle, text = h, s })
+			if token := call.Params.GetProgressToken(); token != nil {
+				go mcpBashProgress(ctx, call.Session, token, interval)
+			}
+			result, err := next(ctx, method, req)
+			if handle != "" && (ctx.Err() != nil || post.ctx.Err() != nil) {
+				lost(childID, handle, text)
+			}
+			return result, err
+		}
+	}
+}
+
+func mcpBashProgress(ctx context.Context, session *mcp.ServerSession, token any, interval time.Duration) {
+	start := time.Now()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
+			if err := session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+				ProgressToken: token,
+				Progress:      now.Sub(start).Seconds(),
+				Message:       "Waiting for Bash",
+			}); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (c *Controller) noteMCPLostBashHandoff(childID, handle, text string) {
+	if c.jobDeliverable(childID) {
+		c.evbuf.Push(childID, string(inject.KindJobHandoff), handle, text)
+	}
+}

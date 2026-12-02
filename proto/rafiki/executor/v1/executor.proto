@@ -261,15 +261,15 @@ message ExecuteRequest {
   // timeout bounds one tool call. Unset or zero means no timeout, exactly as
   // the old timeout_ms=0 did.
   google.protobuf.Duration timeout = 8;
-  // auto_background: for tool "bash", a command still running at its own
-  // timeout is moved to the background as a job instead of being killed.
-  // The executor does NOT apply this request's `timeout` to such a call
-  // (bash owns its own deadline), so a caller's `timeout` need only exceed the
-  // call's own timeout_ms as a transport bound, not to bound the job.
+  // For tool "bash", a command still running at the promotion threshold
+  // moves to a job. Bash owns its separate command kill deadline, so the
+  // executor does not apply this request's timeout to an auto-background call.
   bool auto_background = 9;
   // owner is the daemon's id for the agent making this call. Opaque to the
   // executor; stored on any job the call creates and returned on its events.
   string owner = 10;
+  // Positive values override the promotion threshold for auto-background bash.
+  google.protobuf.Duration promote_after = 11;
 }
 
 message ExecuteResponse {
@@ -296,6 +296,8 @@ message Result {
   repeated ContentBlock content = 1;
   bool is_error = 2;
   map<string, int64> observed_mtime = 3;
+  // Present only when this result hands off an auto-promoted bash job.
+  string promoted_job = 4;
 }
 message Failure {
   enum Code {

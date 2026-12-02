@@ -74,6 +74,7 @@ type mcpFace struct {
 	// the face's allocation. It has no tools and is never connected, so it
 	// holds no caller state.
 	versionProbe *mcp.Server
+	bashPosts    mcpBashPosts
 }
 
 // principal identifies the caller a session is bound to. UserID alone is not
@@ -143,6 +144,7 @@ func (f *mcpFace) SetController(c *Controller) {
 func (f *mcpFace) Routes() (string, http.Handler) {
 	sdk := mcp.NewStreamableHTTPHandler(f.getServer, nil)
 	return mcpFacePath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived := time.Now()
 		// A nil server is an answer, not an empty tool list: MCP clients can
 		// read a status, and the two nil reasons deserve different ones.
 		// ctrl == nil is genuinely transient — the proxy face is built before
@@ -175,7 +177,11 @@ func (f *mcpFace) Routes() (string, http.Handler) {
 			return
 		}
 		endRequest := f.beginRequest(sid)
-		sdk.ServeHTTP(w, r)
+		if isChildPost := p.ChildID != "" && r.Method == http.MethodPost; isChildPost {
+			f.bashPosts.serve(sdk, w, r, p.ChildID, arrived)
+		} else {
+			sdk.ServeHTTP(w, r)
+		}
 		endRequest()
 		if r.Method == http.MethodDelete {
 			// The session is gone either way: closed (204) or never existed.
@@ -645,13 +651,17 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 		track = func(ss *mcp.ServerSession) { f.trackChildSession(childID, ss) }
 	}
 
-	return mcpserver.New(mcpserver.Options{
+	srv := mcpserver.New(mcpserver.Options{
 		Tools:           toolset,
 		Descriptions:    mcpToolDescriptions,
 		ServerOptions:   settlementHooksFor(owner, track),
 		RegisterSession: settlementRegistrationFor(owner, track),
 		Version:         f.version,
 	})
+	if opts.ClaudeShapedWorkspace {
+		srv.AddReceivingMiddleware(f.bashPosts.middleware(id.ChildID, mcpBashProgressInterval, ctrl.noteMCPLostBashHandoff))
+	}
+	return srv
 }
 
 // mcpToolset materializes the surface's blueprints for one caller's opts.

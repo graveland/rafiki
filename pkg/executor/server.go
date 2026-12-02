@@ -579,13 +579,12 @@ func (s *Server) Execute(
 		}
 	}
 
-	// Mark an auto-background-eligible bash call on the context before the tool
-	// runs: the bash tool reads the flag (and the owner) from the context to
-	// decide whether a command still running at its own timeout is promoted to a
-	// job or killed. It is per-CALL, so only the calls whose daemon asked for it
-	// take the job path.
+	// Bash owns the promotion threshold and the command kill deadline.
 	if bashAuto {
 		ctx = tools.WithAutoBackground(ctx, msg.Owner)
+		if d := msg.GetPromoteAfter().AsDuration(); d > 0 {
+			ctx = tools.WithPromoteAfter(ctx, d)
+		}
 	}
 
 	toolRes, err := reg.Execute(ctx, msg.Tool, json.RawMessage(msg.InputJson))
@@ -626,6 +625,7 @@ func (s *Server) Execute(
 	result := &executorpb.Result{
 		Content:       encodeToolResult(toolRes),
 		ObservedMtime: s.collectObservedMtimes(msg.Tool, msg.InputJson),
+		PromotedJob:   toolRes.PromotedJob,
 	}
 	return stream.Send(&executorpb.ExecuteResponse{
 		Event: &executorpb.ExecuteResponse_Result{Result: result},

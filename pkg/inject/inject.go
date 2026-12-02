@@ -43,6 +43,8 @@ const (
 	KindHeartbeat Kind = "subagents-heartbeat"
 	// KindJob reports a background bash job's exit.
 	KindJob Kind = "jobs"
+	// KindJobHandoff carries a job handoff whose MCP request was canceled.
+	KindJobHandoff Kind = "job-handoff"
 	// KindMemory reports a watched memory change.
 	KindMemory Kind = "memory"
 
@@ -226,6 +228,8 @@ func Label(k Kind) string {
 		return "heartbeat"
 	case KindJob:
 		return "job"
+	case KindJobHandoff:
+		return "job handoff"
 	case KindMemory:
 		return "memory"
 	case KindSchedule:
