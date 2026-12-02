@@ -955,7 +955,7 @@ call at all — and is described under "Owner isolation between users" below.
 | `MemoryPaths` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | List stored paths under `prefix` (empty = owner root), to `depth` (0 = unlimited). Opt in to paging or immediate child aggregates, optionally mixed with direct previews. See [Memory path pages](#memory-path-pages). |
 | `MoveMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Atomically copy the source to an unused destination and tombstone it. Optional `expect_source_id` is a UUID checked against the locked live source; a different or missing source returns `CodeFailedPrecondition` without moving anything. A malformed or empty supplied ID and invalid destinations return `CodeInvalidArgument`. Without the guard, a missing source returns `CodeNotFound`. An occupied destination returns `CodeAlreadyExists`. |
 | `CopyMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Copy the source to an unused destination, leaving the source intact. A missing source is `CodeNotFound`, an invalid destination is `CodeInvalidArgument`, and an occupied destination is `CodeAlreadyExists`. |
-| `DeleteMemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Child credentials receive `PermissionDenied`; the coarse owner-scoped policy is not a grant to delete a tree. Requires a non-empty valid `path` and explicit nonnegative `expect_count` (zero allowed); otherwise `CodeInvalidArgument`. In one transaction, select and lock the caller's live (not tombstoned) rows at or below the path. On a count match, tombstone exactly those rows by ID and return `deleted`. Concurrent inserts outside the selection are not counted or removed. On mismatch, `deleted` is zero and `actual_count` is present, even when zero; this is a normal RPC response. Successful zero deletion has no `actual_count`. The mismatch count is `int64` to represent live counts above the `int32` confirmation range. Guarded same-owner writes serialize on the owner namespace lock. See [Bulk delete admission](#bulk-delete-admission). The count is not a revision token: it cannot detect a same-count change committed before the operation. |
+| `DeleteMemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Child credentials receive `PermissionDenied`; the coarse owner-scoped policy is not a grant to delete a tree. Requires a non-empty valid `path` and explicit nonnegative `expect_count` (zero allowed); otherwise `CodeInvalidArgument`. In one transaction, select and lock the caller's live (not tombstoned) rows at or below the path. On a count match, tombstone exactly those rows by ID and return `deleted`. Concurrent inserts outside the selection are not counted or removed. If the request reaches count comparison and the count differs, `deleted` is zero and `actual_count` is present, even when zero; this is a normal RPC response. An over-cap non-human caller is refused before count comparison and receives no `actual_count`. Successful zero deletion has no `actual_count`. The mismatch count is `int64` to represent live counts above the `int32` confirmation range. Guarded same-owner writes serialize on the owner namespace lock. See [Bulk delete admission](#bulk-delete-admission). The count is not a revision token: it cannot detect a same-count change committed before the operation. |
 | `DeleteMemories` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Tombstone the caller's live entries among the supplied IDs and return the number removed. With the lifecycle adapter, missing (including already deleted), malformed, or foreign IDs refuse the entire batch even for a named human. Agents receive the same refusal for protected IDs. See [Bulk delete admission](#bulk-delete-admission) for caps and lift. |
 | `ListPendingMemories` | unary · namedUser | exempt — strict named owner in handler | Page that owner's pending proposals, with both exact bodies and the proof needed to decide. |
 | `ApproveMemory` / `RejectMemory` | unary · namedUser | exempt — strict named owner in handler | Approve or reject one exact proposal. A stale proof must be refreshed and confirmed again, not retried. |
@@ -1287,6 +1287,15 @@ human can explicitly lift the applicable cap. There is no secondary member
 cap for a lift; transaction limits and wire count ranges still apply. Restore
 is already named-human-only and has no `lift_caps` field or 25-member cap.
 
+A cap refusal from `DeleteMemories` or `DeleteMemoryTree` is a Connect
+`FailedPrecondition` with `ErrorInfo.reason` set to `memory_lifecycle_conflict`.
+A non-human tree delete checks the cap before comparing `expect_count`, so an
+over-cap request never returns `actual_count`. A named-human tree delete
+compares the count first and can get a count mismatch even above the unlifted
+cap. An over-cap `MoveMemoryTree` returns a normal response with a typed
+`MEMORY_CONFLICT_KIND_CAP` entry in `conflicts`, not a Connect error; nothing
+moves.
+
 A malformed, missing, foreign, or already deleted ID in `DeleteMemories`
 refuses the entire lifecycle request with `PermissionDenied`, including for
 a named human. For agents, an instruction or project identity anchor ID
@@ -1490,10 +1499,11 @@ agent. Ownerless or unbound callers cannot subscribe. If a legacy backend
 cannot supply committed keys for a project-root deletion, only the human
 owner receives a root-only aggregate.
 
-For lifted deletes and renames (including inverse) and restores of more than
-25 memories, persistent child watches receive a fixed refresh prompt instead
-of per-key detail. The mutation enlists one durable inbox row in its own
-transaction per live, same-owner child with an open watch matching an actual
+Any lifted delete or rename (including inverse) uses a fixed refresh prompt
+for persistent child watches instead of per-key detail, regardless of size.
+Restore uses that prompt only when it restores more than 25 memories.
+The mutation enlists one durable inbox row in its own transaction per live,
+same-owner child with an open watch matching an actual
 visible affected path, including either endpoint of a rename. Overlapping
 watches do not multiply rows; the writer and anchor-only matches produce no
 row. The notice contains no changed keys, member text, count, or writer. It

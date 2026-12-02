@@ -454,11 +454,11 @@ Deletes rooted at `projects` or `projects.<slug>` instead match the actual
 deleted keys; identity anchors are human-only. Small unlifted by-ID deletes
 also notify per key.
 
-Lifted deletes and renames and restores of more than 25 memories use a durable
-refresh prompt instead of per-key child notifications. A live child gets one
-inbox entry for the operation if an open watch matches an actual visible
-changed path, not merely the operation root. Overlapping watches do not add
-entries. The prompt contains no keys, content, counts, or writer and is not
+Any lifted delete or rename uses a durable refresh prompt instead of per-key
+child notifications, regardless of size. Restore uses that prompt only when
+it restores more than 25 memories. A live child gets one inbox entry for the
+operation if an open watch matches an actual visible changed path, not merely
+the operation root. Overlapping watches do not add entries. The prompt contains no keys, content, counts, or writer and is not
 subject to the volatile delivery queue limit above. Refresh your watched
 prefixes before relying on the old view.
 
