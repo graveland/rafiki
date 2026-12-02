@@ -4,8 +4,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from rafiki import Client
-from rafiki._gen import control_pb
+from rafiki import Client, control_pb
 from rafiki.connect import EPOCH, EPOCH_HEADER
 
 
@@ -54,6 +53,7 @@ def test_render_memory_round_trips_the_wire(monkeypatch):
                     facts_error="git timed out",
                     section="index",
                 )
+                default = client.render_memory()
             finally:
                 client._conn.close()
         finally:
@@ -67,7 +67,7 @@ def test_render_memory_round_trips_the_wire(monkeypatch):
         },
         "factsError": "git timed out",
         "section": "index",
-    })]
+    }), ("/rafiki.v1.Control/RenderMemory", {"section": "all"})]
     assert response == control_pb.RenderMemoryResponse(
         text="user/note: hook",
         rule="none",
@@ -81,3 +81,4 @@ def test_render_memory_round_trips_the_wire(monkeypatch):
             estimated_tokens=238,
         ),
     )
+    assert default == response

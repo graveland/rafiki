@@ -379,7 +379,7 @@ one of Connect's (`"unavailable"`, `"permission_denied"`, ...), never a
 subclass hierarchy. `reason` is the daemon's machine-readable reason when the
 error carries one (e.g. a spawn past the live-children cap is
 `resource_exhausted` with `reason == "at_capacity"`); match it, not the message
-text. Exactly one code is retried, with bounded exponential
+text. For calls that retry, exactly one code is retried, with bounded exponential
 backoff (6 attempts, 0.1 s base, 2 s cap — constructor-overridable via
 `max_attempts`): `unavailable`. That is the daemon-restarting signal the
 per-child socket's proxy answers with (HTTP 503 and a Connect body naming
@@ -547,3 +547,74 @@ returns `invalid_argument` for more than four markers, 1,024 remotes, 512 KiB of
 aggregate fact string data. `facts_error` is truncated to 1 KiB of valid
 UTF-8, not rejected; use a non-sensitive diagnostic because the bounded text
 is returned in the response.
+
+On a guarded daemon, use `section="auto-load"` for instruction text only,
+`facts.machine_name` for executor-specific identity matching (machine name,
+not ID), and `include_pending=True` with a named human credential for a
+hypothetical preview of pending proposals. That preview never writes. Omit
+`preview_profile` for the interactive defaults. For example, to preview a
+child with no tools:
+
+```python
+from rafiki import control_pb as pb
+
+preview = client.render_memory(
+    pb.MemoryProjectFacts(cwd="/checkout", machine_name="buildbox"),
+    section="auto-load",
+    preview_profile=pb.MemoryPreviewProfile(
+        kind="MEMORY_PREVIEW_KIND_CHILD",
+        tool_subset=pb.MemoryPreviewToolSubset(),  # omitted would use profile defaults
+    ),
+)
+```
+
+The response carries `stats`, matching `candidates`, per-entry sizes and
+omissions in `entries`, and `pending` when requested. Pending text is for
+human review, not prompt injection or logging.
+
+### Review, identity, trash, and subtree moves
+
+With a named human credential, page through `list_pending_memories(limit=…,
+page_token=…)`. Pass the exact values from the row you reviewed to
+`approve_memory` or `reject_memory`:
+
+```python
+receipt = client.approve_memory(
+    reviewed.id,
+    expect_review_generation=reviewed.review_generation,
+    expect_pending_sha256=reviewed.pending_sha256,
+    expect_live_sha256=reviewed.live_sha256,
+)
+```
+
+The generation is a Python integer; the digests are carried verbatim. On a
+stale `failed_precondition`, fetch the proposal and make a new decision, not a
+blind retry. A review receipt can have `memory=None` after a tombstone or
+placeholder removal. `put_project_identity(slug, dirs=…, remotes=…)` replaces
+both mapping lists; pass empty lists to clear them.
+
+`list_memory_trash(limit=…, page_token=…, batch_id=…)` optionally filters by
+batch. Continue each listing with the returned `next_page_token` on the same
+query. Trash `deleted_at` and proposal `pending_at` use `datetime` as elsewhere
+in the SDK. `restore_memory(id=…)` targets one row; `restore_memory(batch_id=…,
+selected_ids=…)` targets an entire batch or a subset. Restore-as needs both
+`restore_as_path` and `restore_as_name` and a single target. A nonempty
+`conflicts` receipt means nothing was restored; there is no automatic retry.
+
+`move_memory_tree(source, destination, expect_count=…, lift_caps=…)` returns
+memory and task counts, a batch ID, conflicts, any `actual_count` mismatch,
+and warnings. Use `move_memory_tree(inverse_batch_id=…)` to request an undo.
+The existing `memory_delete_ids(ids)` still returns an integer;
+`memory_delete_ids_result(ids, lift_caps=…)` and `memory_delete_tree(path,
+expect_count=…, lift_caps=…)` return full receipts. For cap and count fields,
+`None` omits the field; an explicit `False` or `0` is sent. Only named humans
+can lift caps. Check `conflicts` and count mismatch fields before reporting
+success.
+
+These lifecycle writes, including batch/tree deletion, disable even the usual
+`unavailable` retry because a lost reply can leave the outcome unknown. New
+RPC errors surface directly, without attempting older write RPCs. Use a
+known guarded daemon for these operations: an older same-epoch server can
+ignore additive preview or delete fields on existing RPCs. A successful
+legacy call is not evidence of guarded rendering, cap enforcement, or a
+restorable batch; follow the stopped-writer cutover rules.

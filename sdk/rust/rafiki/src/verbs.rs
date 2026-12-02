@@ -58,6 +58,10 @@ impl Client {
 
     /// Preview the caller's memory block with project facts gathered locally.
     /// With `section = "index"`, text is index-only but stats cover the whole block.
+    /// Omit `preview_profile` for interactive defaults; a present empty
+    /// `tool_subset` means no tools. `include_pending` is a named-human
+    /// hypothetical preview, not an approval. Set `facts.machine_name` to the
+    /// executor machine name, not its ID; empty matches wildcard mappings only.
     /// The daemon rejects fact payloads exceeding four markers, 1,024 remotes,
     /// or 512 KiB of aggregate fact string data with `invalid_argument`.
     /// The daemon truncates `facts_error` to at most 1 KiB of valid UTF-8
@@ -67,6 +71,83 @@ impl Client {
         req: &pb::RenderMemoryRequest,
     ) -> Result<pb::RenderMemoryResponse, Error> {
         self.unary("RenderMemory", req).await
+    }
+
+    /// Read one named-human review page and its opaque continuation token.
+    pub async fn list_pending_memories(
+        &self,
+        req: &pb::ListPendingMemoriesRequest,
+    ) -> Result<pb::ListPendingMemoriesResponse, Error> {
+        self.unary("ListPendingMemories", req).await
+    }
+
+    /// Approve exactly the reviewed proposal. Pass the original generation and
+    /// both digests. A stale proof is an error, never re-read and applied.
+    pub async fn approve_memory(
+        &self,
+        req: &pb::ApproveMemoryRequest,
+    ) -> Result<pb::ApproveMemoryResponse, Error> {
+        self.unary("ApproveMemory", req).await
+    }
+
+    /// Reject exactly the reviewed proposal with the original generation and
+    /// both digests. The live row can be absent.
+    pub async fn reject_memory(
+        &self,
+        req: &pb::RejectMemoryRequest,
+    ) -> Result<pb::RejectMemoryResponse, Error> {
+        self.unary("RejectMemory", req).await
+    }
+
+    /// Replace both sets of project identity mappings; empty sets clear them.
+    pub async fn put_project_identity(
+        &self,
+        req: &pb::PutProjectIdentityRequest,
+    ) -> Result<pb::PutProjectIdentityResponse, Error> {
+        self.unary("PutProjectIdentity", req).await
+    }
+
+    /// Read one named-human trash page, optionally scoped to a delete batch.
+    pub async fn list_memory_trash(
+        &self,
+        req: &pb::ListMemoryTrashRequest,
+    ) -> Result<pb::ListMemoryTrashResponse, Error> {
+        self.unary("ListMemoryTrash", req).await
+    }
+
+    /// Restore by memory ID or batch atomically. Inspect the typed conflicts
+    /// in the receipt; the call is not retried.
+    pub async fn restore_memory(
+        &self,
+        req: &pb::RestoreMemoryRequest,
+    ) -> Result<pb::RestoreMemoryResponse, Error> {
+        self.unary("RestoreMemory", req).await
+    }
+
+    /// Move a subtree, or undo a rename by naming only its inverse batch ID.
+    /// A present `actual_count` (even zero) or conflicts means nothing moved.
+    pub async fn move_memory_tree(
+        &self,
+        req: &pb::MoveMemoryTreeRequest,
+    ) -> Result<pb::MoveMemoryTreeResponse, Error> {
+        self.unary("MoveMemoryTree", req).await
+    }
+
+    /// Delete a subtree after confirming its count (`Some(0)` confirms zero).
+    /// Inspect `actual_count` and `conflicts` before treating it as a deletion.
+    pub async fn delete_memory_tree(
+        &self,
+        req: &pb::DeleteMemoryTreeRequest,
+    ) -> Result<pb::DeleteMemoryTreeResponse, Error> {
+        self.unary("DeleteMemoryTree", req).await
+    }
+
+    /// Delete owned memories by ID, returning the full batch receipt.
+    pub async fn delete_memories(
+        &self,
+        req: &pb::DeleteMemoriesRequest,
+    ) -> Result<pb::DeleteMemoriesResponse, Error> {
+        self.unary("DeleteMemories", req).await
     }
 
     /// Read one memory listing. Set a positive `limit` for a bounded page

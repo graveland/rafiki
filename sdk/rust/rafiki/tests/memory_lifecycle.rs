@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Exercise the typed verbs through the binary Connect transport on loopback.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use http::{Request, Response};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use prost::Message;
+use rafiki::{pb, Client, Code};
+
+mod common;
+use common::*;
+
+const GEN: i64 = (1 << 53) + 1;
+
+#[derive(Default, Clone)]
+struct Wire {
+    replies: Arc<Mutex<VecDeque<Response<TestBody>>>>,
+    requests: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+}
+
+impl Wire {
+    async fn client(&self) -> Client {
+        let wire = self.clone();
+        let url = serve(Arc::new(move |req: Request<Incoming>| {
+            let wire = wire.clone();
+            Box::pin(async move {
+                let method = req.uri().path().to_owned();
+                assert_eq!(
+                    header_of(&req, "content-type").as_deref(),
+                    Some("application/proto")
+                );
+                assert_eq!(
+                    header_of(&req, "rafiki-protocol").as_deref(),
+                    Some(rafiki::EPOCH)
+                );
+                let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
+                wire.requests.lock().unwrap().push((method, body));
+                let reply = wire.replies.lock().unwrap().pop_front().unwrap_or_else(|| {
+                    Response::builder()
+                        .status(500)
+                        .body(full("unexpected request"))
+                        .unwrap()
+                });
+                Ok(with_epoch(reply))
+            })
+        }))
+        .await;
+        Client::new(&url, None).unwrap()
+    }
+
+    fn ok(&self, msg: impl Message) {
+        self.replies
+            .lock()
+            .unwrap()
+            .push_back(Response::new(full(msg.encode_to_vec())));
+    }
+
+    fn error(&self, status: u16, code: Code, message: &str) {
+        let body = serde_json::json!({"code": code.as_str(), "message": message}).to_string();
+        self.replies.lock().unwrap().push_back(
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(full(body))
+                .unwrap(),
+        );
+    }
+
+    fn assert_requests(&self, expected: &[(&str, Vec<u8>)]) {
+        let got = self.requests.lock().unwrap();
+        assert_eq!(got.len(), expected.len());
+        for ((path, body), (method, want)) in got.iter().zip(expected) {
+            assert_eq!(path, &format!("/rafiki.v1.Control/{method}"));
+            assert_eq!(body, want, "{method}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_and_identity_round_trip() {
+    let wire = Wire::default();
+    let c = wire.client().await;
+    let pending_at = prost_types::Timestamp {
+        seconds: 123456789,
+        nanos: 123456789,
+    };
+    let row = pb::PendingMemory {
+        id: "m".into(),
+        review_generation: GEN,
+        pending_delete: true,
+        pending_sha256: "a".repeat(64),
+        live_sha256: "b".repeat(64),
+        pending_at: Some(pending_at),
+        pending_by_kind: pb::MemoryActorKind::ChildAgent as i32,
+        ..Default::default()
+    };
+    let listing = pb::ListPendingMemoriesResponse {
+        pending: vec![row.clone()],
+        next_page_token: "next".into(),
+    };
+    wire.ok(listing.clone());
+    let approve_reply = pb::ApproveMemoryResponse {
+        memory: None,
+        batch_id: "b".into(),
+    };
+    wire.ok(approve_reply.clone());
+    wire.ok(pb::RejectMemoryResponse::default());
+    let identity_reply = pb::PutProjectIdentityResponse {
+        memory: Some(pb::MemoryRow {
+            name: "identity".into(),
+            ..Default::default()
+        }),
+    };
+    wire.ok(identity_reply.clone());
+
+    let page = pb::ListPendingMemoriesRequest {
+        limit: 1,
+        page_token: "prior".into(),
+    };
+    let got = c.list_pending_memories(&page).await.unwrap();
+    assert_eq!(got, listing);
+    let reviewed = &got.pending[0];
+    let approve = pb::ApproveMemoryRequest {
+        id: reviewed.id.clone(),
+        expect_review_generation: reviewed.review_generation,
+        expect_pending_sha256: reviewed.pending_sha256.clone(),
+        expect_live_sha256: reviewed.live_sha256.clone(),
+    };
+    assert_eq!(c.approve_memory(&approve).await.unwrap(), approve_reply);
+    let reject = pb::RejectMemoryRequest {
+        id: approve.id.clone(),
+        expect_review_generation: approve.expect_review_generation,
+        expect_pending_sha256: approve.expect_pending_sha256.clone(),
+        expect_live_sha256: approve.expect_live_sha256.clone(),
+    };
+    assert!(c.reject_memory(&reject).await.unwrap().memory.is_none());
+    let identity = pb::PutProjectIdentityRequest {
+        slug: "demo".into(),
+        dirs: vec!["box:/work".into()],
+        remotes: vec!["team/demo".into()],
+    };
+    assert_eq!(
+        c.put_project_identity(&identity).await.unwrap(),
+        identity_reply
+    );
+    wire.assert_requests(&[
+        ("ListPendingMemories", page.encode_to_vec()),
+        ("ApproveMemory", approve.encode_to_vec()),
+        ("RejectMemory", reject.encode_to_vec()),
+        ("PutProjectIdentity", identity.encode_to_vec()),
+    ]);
+}
+
+#[tokio::test]
+async fn trash_restore_move_and_delete_round_trip() {
+    use pb::restore_memory_request::Target;
+
+    let wire = Wire::default();
+    let c = wire.client().await;
+    let trash = pb::ListMemoryTrashRequest {
+        limit: 2,
+        page_token: "prior".into(),
+        batch_id: Some("b".into()),
+    };
+    let trash_reply = pb::ListMemoryTrashResponse {
+        next_page_token: "next".into(),
+        entries: vec![pb::MemoryTrashEntry {
+            id: "m".into(),
+            batch_id: "b".into(),
+            move_tombstone: true,
+            deleted_at: Some(prost_types::Timestamp {
+                seconds: 123,
+                nanos: 456,
+            }),
+            ..Default::default()
+        }],
+    };
+    wire.ok(trash_reply.clone());
+    assert_eq!(c.list_memory_trash(&trash).await.unwrap(), trash_reply);
+    let restore_id = pb::RestoreMemoryRequest {
+        target: Some(Target::Id("m".into())),
+        ..Default::default()
+    };
+    let conflict = pb::RestoreMemoryResponse {
+        conflicts: vec![pb::MemoryConflict {
+            kind: pb::MemoryConflictKind::Occupied as i32,
+            path: "user.work".into(),
+            name: "note".into(),
+            id: "other".into(),
+        }],
+        ..Default::default()
+    };
+    wire.ok(conflict.clone());
+    assert_eq!(c.restore_memory(&restore_id).await.unwrap(), conflict);
+    let restore_batch = pb::RestoreMemoryRequest {
+        target: Some(Target::BatchId("b".into())),
+        selected_ids: vec!["m".into()],
+        restore_as_path: Some("user.work".into()),
+        restore_as_name: Some("new".into()),
+    };
+    let restored = pb::RestoreMemoryResponse {
+        restored: 1,
+        batch_id: "b".into(),
+        ..Default::default()
+    };
+    wire.ok(restored.clone());
+    assert_eq!(c.restore_memory(&restore_batch).await.unwrap(), restored);
+    let forward = pb::MoveMemoryTreeRequest {
+        source: "user.work".into(),
+        destination: "user.other".into(),
+        expect_count: Some(0),
+        lift_caps: Some(false),
+        ..Default::default()
+    };
+    wire.ok(pb::MoveMemoryTreeResponse {
+        actual_count: Some(0),
+        ..Default::default()
+    });
+    assert_eq!(
+        c.move_memory_tree(&forward).await.unwrap().actual_count,
+        Some(0)
+    );
+    let inverse = pb::MoveMemoryTreeRequest {
+        inverse_batch_id: "old".into(),
+        ..Default::default()
+    };
+    let moved = pb::MoveMemoryTreeResponse {
+        moved_memories: GEN,
+        moved_tasks: 3,
+        batch_id: "rn".into(),
+        warnings: vec!["old slug".into()],
+        ..Default::default()
+    };
+    wire.ok(moved.clone());
+    assert_eq!(c.move_memory_tree(&inverse).await.unwrap(), moved);
+    let tree = pb::DeleteMemoryTreeRequest {
+        path: "user.work".into(),
+        expect_count: Some(0),
+        lift_caps: Some(false),
+    };
+    wire.ok(pb::DeleteMemoryTreeResponse {
+        actual_count: Some(0),
+        ..Default::default()
+    });
+    assert_eq!(
+        c.delete_memory_tree(&tree).await.unwrap().actual_count,
+        Some(0)
+    );
+    let ids = pb::DeleteMemoriesRequest {
+        ids: vec!["m".into()],
+        lift_caps: Some(true),
+    };
+    let deleted = pb::DeleteMemoriesResponse {
+        deleted: 1,
+        batch_id: "b".into(),
+        ..Default::default()
+    };
+    wire.ok(deleted.clone());
+    assert_eq!(c.delete_memories(&ids).await.unwrap(), deleted);
+    wire.assert_requests(&[
+        ("ListMemoryTrash", trash.encode_to_vec()),
+        ("RestoreMemory", restore_id.encode_to_vec()),
+        ("RestoreMemory", restore_batch.encode_to_vec()),
+        ("MoveMemoryTree", forward.encode_to_vec()),
+        ("MoveMemoryTree", inverse.encode_to_vec()),
+        ("DeleteMemoryTree", tree.encode_to_vec()),
+        ("DeleteMemories", ids.encode_to_vec()),
+    ]);
+}
+
+#[tokio::test]
+async fn default_and_opt_in_preview_round_trip() {
+    let wire = Wire::default();
+    let c = wire.client().await;
+    wire.ok(pb::RenderMemoryResponse {
+        text: "index".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        c.render_memory(&pb::RenderMemoryRequest::default())
+            .await
+            .unwrap()
+            .text,
+        "index"
+    );
+    let req = pb::RenderMemoryRequest {
+        facts: Some(pb::MemoryProjectFacts {
+            cwd: "/work".into(),
+            machine_name: "box".into(),
+            ..Default::default()
+        }),
+        section: "auto-load".into(),
+        include_pending: true,
+        preview_profile: Some(pb::MemoryPreviewProfile {
+            kind: pb::MemoryPreviewKind::Child as i32,
+            tool_subset: Some(pb::MemoryPreviewToolSubset::default()),
+        }),
+        ..Default::default()
+    };
+    let advanced = pb::RenderMemoryResponse {
+        text: "hypothetical instructions".into(),
+        project: "demo".into(),
+        stats: Some(pb::MemoryRenderStats {
+            auto_load_bytes: 25,
+            auto_load_budget_bytes: 1024,
+            omitted_count: 1,
+            ..Default::default()
+        }),
+        pending: vec![pb::PendingMemory {
+            id: "m".into(),
+            pending_body: "hypothetical instructions".into(),
+            review_generation: GEN,
+            ..Default::default()
+        }],
+        entries: vec![pb::MemoryRenderEntry {
+            id: "m".into(),
+            section: "auto-load".into(),
+            bytes: 25,
+            ..Default::default()
+        }],
+        candidates: vec![pb::MemoryProjectCandidate {
+            rule: "identity-dir".into(),
+            slug: "demo".into(),
+            detail: "box:/work".into(),
+        }],
+        ..Default::default()
+    };
+    wire.ok(advanced.clone());
+    assert_eq!(c.render_memory(&req).await.unwrap(), advanced);
+    wire.assert_requests(&[
+        ("RenderMemory", vec![]),
+        ("RenderMemory", req.encode_to_vec()),
+    ]);
+}
+
+#[tokio::test]
+async fn mutation_errors_are_not_replayed_or_replaced_with_legacy_calls() {
+    let wire = Wire::default();
+    let c = wire.client().await;
+    let req = pb::ApproveMemoryRequest {
+        id: "m".into(),
+        expect_review_generation: GEN,
+        expect_pending_sha256: "a".repeat(64),
+        expect_live_sha256: "b".repeat(64),
+    };
+    let errors = [
+        (
+            400,
+            Code::FailedPrecondition,
+            "memory review is stale; refresh before deciding again",
+        ),
+        (404, Code::Unimplemented, "unknown procedure"),
+        (503, Code::Unavailable, "response unavailable"),
+    ];
+    for (status, code, message) in errors {
+        wire.error(status, code, message);
+        let err = c.approve_memory(&req).await.unwrap_err();
+        assert_eq!(
+            (err.code, err.http_status, err.message.as_str(), err.reason),
+            (code, Some(status), message, None)
+        );
+    }
+    wire.assert_requests(&vec![("ApproveMemory", req.encode_to_vec()); errors.len()]);
+}

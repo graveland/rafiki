@@ -4,6 +4,7 @@
 See the package docstring in rafiki/client.py and sdk/python/README.md.
 """
 
+from ._gen import control_pb
 from .client import Client, RafikiResumeWarning, RafikiSpawnWarning, Settle, SETTLED_STATES
 from .connect import Backoff, ConnectClient
 from .errors import ClientSetupError, ConnectError
@@ -14,6 +15,7 @@ __all__ = [
     "ClientSetupError",
     "ConnectClient",
     "ConnectError",
+    "control_pb",
     "RafikiSpawnWarning",
     "RafikiResumeWarning",
     "Settle",

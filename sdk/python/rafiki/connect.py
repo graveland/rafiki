@@ -164,8 +164,10 @@ class ConnectClient:
         payload: dict,
         response_factory: "Callable[[dict], object]",
         timeout: "float | None" = None,
+        *,
+        retry_unavailable: bool = True,
     ) -> object:
-        """One unary call, retried on Unavailable with bounded backoff.
+        """One unary call, retried on Unavailable unless opted out.
 
         ``response_factory`` decodes the response body's dict into the
         generated class; pass a class with ``from_dict`` (or ``dict``) to get
@@ -177,13 +179,14 @@ class ConnectClient:
         the call never times out while the daemon is still doing what was
         asked of it.
         """
+        # A lost response to a mutation can leave the outcome unknown.
         attempt = 0
         while True:
             try:
                 body = self._unary_once(method, payload, timeout)
                 return response_factory(body)
             except ConnectError as exc:
-                if not exc.unavailable or attempt + 1 >= self._max_attempts:
+                if not retry_unavailable or not exc.unavailable or attempt + 1 >= self._max_attempts:
                     raise
                 time.sleep(self._backoff.delay(attempt))
                 attempt += 1

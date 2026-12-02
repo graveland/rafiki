@@ -702,3 +702,51 @@ returns `invalid_argument` for more than four markers, 1,024 remotes, 512 KiB of
 aggregate fact string data. `facts_error` is truncated to 1 KiB of valid
 UTF-8, not rejected; use a non-sensitive diagnostic because the bounded text
 is returned in the response.
+
+On a guarded daemon, `section = "auto-load"` selects just the instruction
+text. Set `facts.machine_name` to the executor's machine name (not its ID)
+for machine-specific directory matching. `include_pending` is a hypothetical
+preview for a named human, not an approval. Leave `preview_profile = None`
+for the interactive defaults. For a child with no tools, for example:
+
+```rust,no_run
+# use rafiki::{pb, Client};
+# async fn preview(client: &Client) -> Result<(), rafiki::Error> {
+let result = client.render_memory(&pb::RenderMemoryRequest {
+    section: "auto-load".into(),
+    preview_profile: Some(pb::MemoryPreviewProfile {
+        kind: pb::MemoryPreviewKind::Child as i32,
+        tool_subset: Some(pb::MemoryPreviewToolSubset::default()), // None uses defaults
+    }),
+    ..Default::default()
+}).await?;
+# Ok(()) }
+```
+
+The response exposes stats, matching candidates, sizes and omissions per
+entry, and pending proposals if requested. Keep pending text in human review,
+not in injected prompts or logs.
+
+### Review, identity, trash, and subtree moves
+
+All these `Client` methods accept a generated `&pb::*Request` and return a
+typed `Result<pb::*Response, Error>`:
+
+| Method | Contract |
+|---|---|
+| `list_pending_memories` | Named-human review page; continue with `next_page_token` on the same query. |
+| `approve_memory`, `reject_memory` | Pass the reviewed row's ID, exact `i64` review generation, and both SHA-256 strings verbatim. The response's live row may be `None`. |
+| `put_project_identity` | Replace both sets of project directory/remote mappings; empty sets clear them. |
+| `list_memory_trash` | Page through owner trash, optionally filtered by batch. Timestamps remain protobuf timestamps. |
+| `restore_memory` | Set `restore_memory_request::Target::Id` or `Target::BatchId`. Selection applies to a batch; restore-as requires one row and both fields. Inspect `conflicts`: a conflicting batch restores nothing. |
+| `move_memory_tree` | Send source and destination, or only an inverse batch ID for undo. Inspect conflicts, count mismatch, batch ID, counts and warnings. |
+| `delete_memory_tree`, `delete_memories` | Full deletion receipts; inspect conflicts and any mismatch rather than treating a zero deletion count as success. |
+
+`None` omits optional scalar fields, unlike `Some(0)` for a confirmed count
+or `Some(false)` for `lift_caps`. Only named humans can lift caps. On a stale
+review (`FailedPrecondition`), re-read and make a fresh review decision. The
+client does not retry or fall back to an older write RPC on any error.
+Use a known guarded daemon: older same-epoch servers can ignore additive
+fields on existing render/delete RPCs, and their successful responses cannot
+prove guarded rendering, cap enforcement, or a restorable batch. Follow the
+stopped-writer cutover rules.

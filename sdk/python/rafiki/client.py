@@ -323,6 +323,11 @@ class Client:
     def _call(self, method: str, request, response_cls, timeout: "float | None" = None):
         return self._conn.call(method, request.to_dict(), lambda d: response_cls.from_dict(d), timeout)
 
+    def _call_memory_mutation(self, method: str, request, response_cls):
+        # The daemon may have committed before a connection failure. Do not
+        # replay an uncertain decision or write, or try a legacy RPC instead.
+        return self._conn.call(method, request.to_dict(), response_cls.from_dict, retry_unavailable=False)
+
     # ── lifecycle ────────────────────────────────────────────────────────────
 
     def spawn(
@@ -1006,11 +1011,18 @@ class Client:
         *,
         facts_error: str = "",
         section: str = "all",
+        include_pending: bool = False,
+        preview_profile: _gen.control_pb.MemoryPreviewProfile | None = None,
     ) -> _gen.control_pb.RenderMemoryResponse:
         """Preview the caller's memory block using project facts gathered locally.
 
         With section="index", text is only the index; stats still describe the
-        full block. Set facts_error when gathering facts failed. The daemon
+        full block. Other sections are "all" and "auto-load". Pending preview
+        is a named-human diagnostic and does not approve any proposals.
+        Leave preview_profile absent for interactive defaults; a present empty
+        tool_subset means no tools. Set facts.machine_name to the executor
+        machine name (not its ID); empty matches only wildcard directory maps.
+        Set facts_error when gathering facts failed. The daemon
         rejects fact payloads exceeding four markers, 1,024 remotes, or
         512 KiB of aggregate fact string data with invalid_argument.
         The daemon truncates facts_error to at most 1 KiB of valid UTF-8
@@ -1018,6 +1030,7 @@ class Client:
         """
         req = _gen.control_pb.RenderMemoryRequest(
             facts=facts, facts_error=facts_error, section=section,
+            include_pending=include_pending, preview_profile=preview_profile,
         )
         return self._call("RenderMemory", req, _gen.control_pb.RenderMemoryResponse)
 
@@ -1163,22 +1176,106 @@ class Client:
         req = _gen.control_pb.CopyMemoryRequest(from_path=from_path, from_name=from_name, to_path=to_path, to_name=to_name)
         return self._call("CopyMemory", req, _gen.control_pb.CopyMemoryResponse).memory
 
-    def memory_delete_tree(self, path: str, *, expect_count: int) -> _gen.control_pb.DeleteMemoryTreeResponse:
+    def memory_delete_tree(
+        self, path: str, *, expect_count: int, lift_caps: bool | None = None,
+    ) -> _gen.control_pb.DeleteMemoryTreeResponse:
         """Tombstone a subtree after confirming its live count (including zero).
 
-        Use the target child row's aggregate from ``memory_paths_page(children=True)``. If ``actual_count`` is not ``None``, the count
-        mismatched and nothing was deleted. Otherwise ``deleted`` is the count
-        removed (including zero for an empty subtree).
+        Use the target child row's aggregate from ``memory_paths_page(children=True)``.
+        Inspect ``actual_count`` (None when absent) and ``conflicts`` before
+        treating the receipt as a deletion. Only named humans may lift caps.
         """
         if expect_count is None or expect_count < 0:
             raise ValueError("expect_count is required and must be nonnegative")
-        req = _gen.control_pb.DeleteMemoryTreeRequest(path=path, expect_count=expect_count)
-        return self._call("DeleteMemoryTree", req, _gen.control_pb.DeleteMemoryTreeResponse)
+        req = _gen.control_pb.DeleteMemoryTreeRequest(path=path, expect_count=expect_count, lift_caps=lift_caps)
+        return self._call_memory_mutation("DeleteMemoryTree", req, _gen.control_pb.DeleteMemoryTreeResponse)
 
-    def memory_delete_ids(self, ids: "Iterable[str]") -> int:
-        """Tombstone owned memories by ID and return the number removed."""
-        req = _gen.control_pb.DeleteMemoriesRequest(ids=list(ids))
-        return self._call("DeleteMemories", req, _gen.control_pb.DeleteMemoriesResponse).deleted
+    def memory_delete_ids(self, ids: Iterable[str]) -> int:
+        """Tombstone owned memories by ID and return the number removed.
+
+        Use ``memory_delete_ids_result`` for the batch ID and conflicts.
+        """
+        return self.memory_delete_ids_result(ids).deleted
+
+    def memory_delete_ids_result(
+        self, ids: Iterable[str], *, lift_caps: bool | None = None,
+    ) -> _gen.control_pb.DeleteMemoriesResponse:
+        """Tombstone owned memories by ID; return the full receipt including conflicts."""
+        req = _gen.control_pb.DeleteMemoriesRequest(ids=list(ids), lift_caps=lift_caps)
+        return self._call_memory_mutation("DeleteMemories", req, _gen.control_pb.DeleteMemoriesResponse)
+
+    def list_pending_memories(
+        self, *, limit: int = 0, page_token: str = "",
+    ) -> _gen.control_pb.ListPendingMemoriesResponse:
+        """Read one named-human review page and its opaque continuation token."""
+        req = _gen.control_pb.ListPendingMemoriesRequest(limit=limit, page_token=page_token)
+        return self._call("ListPendingMemories", req, _gen.control_pb.ListPendingMemoriesResponse)
+
+    def approve_memory(
+        self, id: str, *, expect_review_generation: int, expect_pending_sha256: str, expect_live_sha256: str,
+    ) -> _gen.control_pb.ApproveMemoryResponse:
+        """Approve exactly the reviewed proposal; a stale proof is not retried."""
+        req = _gen.control_pb.ApproveMemoryRequest(
+            id=id, expect_review_generation=expect_review_generation,
+            expect_pending_sha256=expect_pending_sha256, expect_live_sha256=expect_live_sha256,
+        )
+        return self._call_memory_mutation("ApproveMemory", req, _gen.control_pb.ApproveMemoryResponse)
+
+    def reject_memory(
+        self, id: str, *, expect_review_generation: int, expect_pending_sha256: str, expect_live_sha256: str,
+    ) -> _gen.control_pb.RejectMemoryResponse:
+        """Reject exactly the reviewed proposal; a stale proof is not retried."""
+        req = _gen.control_pb.RejectMemoryRequest(
+            id=id, expect_review_generation=expect_review_generation,
+            expect_pending_sha256=expect_pending_sha256, expect_live_sha256=expect_live_sha256,
+        )
+        return self._call_memory_mutation("RejectMemory", req, _gen.control_pb.RejectMemoryResponse)
+
+    def put_project_identity(
+        self, slug: str, *, dirs: Iterable[str], remotes: Iterable[str],
+    ) -> _gen.control_pb.PutProjectIdentityResponse:
+        """Replace both sets of mappings for a project; empty sets clear mappings."""
+        req = _gen.control_pb.PutProjectIdentityRequest(slug=slug, dirs=list(dirs), remotes=list(remotes))
+        return self._call_memory_mutation("PutProjectIdentity", req, _gen.control_pb.PutProjectIdentityResponse)
+
+    def list_memory_trash(
+        self, *, limit: int = 0, page_token: str = "", batch_id: str | None = None,
+    ) -> _gen.control_pb.ListMemoryTrashResponse:
+        """Read one named-human trash page, optionally scoped to a delete batch."""
+        req = _gen.control_pb.ListMemoryTrashRequest(limit=limit, page_token=page_token, batch_id=batch_id)
+        return self._call("ListMemoryTrash", req, _gen.control_pb.ListMemoryTrashResponse)
+
+    def restore_memory(
+        self, *, id: str | None = None, batch_id: str | None = None,
+        selected_ids: Iterable[str] = (), restore_as_path: str | None = None, restore_as_name: str | None = None,
+    ) -> _gen.control_pb.RestoreMemoryResponse:
+        """Restore a memory or batch atomically; return any conflicts without retrying.
+
+        Choose exactly one target. Selection applies only to batches; an
+        empty selection restores the whole batch. Restore-as must give both
+        path and name and target only one memory.
+        """
+        if (id is None) == (batch_id is None):
+            raise ValueError("restore requires exactly one of id and batch_id")
+        req = _gen.control_pb.RestoreMemoryRequest(
+            id=id, batch_id=batch_id, selected_ids=list(selected_ids),
+            restore_as_path=restore_as_path, restore_as_name=restore_as_name,
+        )
+        return self._call_memory_mutation("RestoreMemory", req, _gen.control_pb.RestoreMemoryResponse)
+
+    def move_memory_tree(
+        self, source: str = "", destination: str = "", *, inverse_batch_id: str = "",
+        expect_count: int | None = None, lift_caps: bool | None = None,
+    ) -> _gen.control_pb.MoveMemoryTreeResponse:
+        """Move a subtree, or undo a rename by batch ID instead of naming paths.
+
+        A present ``actual_count`` or nonempty ``conflicts`` means nothing moved.
+        """
+        req = _gen.control_pb.MoveMemoryTreeRequest(
+            source=source, destination=destination, inverse_batch_id=inverse_batch_id,
+            expect_count=expect_count, lift_caps=lift_caps,
+        )
+        return self._call_memory_mutation("MoveMemoryTree", req, _gen.control_pb.MoveMemoryTreeResponse)
 
     # ── model catalog ────────────────────────────────────────────────────────
 
