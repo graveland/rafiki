@@ -615,18 +615,24 @@ These lifecycle writes, including batch/tree deletion, disable even the usual
 `unavailable` retry because a lost reply can leave the outcome unknown. New
 RPC errors surface directly, without attempting older write RPCs.
 
-The SDK checks for named-human access and lifecycle support before an opted-in
-preview (`include_pending`, `auto-load`, a profile, or a nonempty machine
-name) with `ListPendingMemories(limit=1)`. Before `lift_caps=True` on either
-existing delete route it checks `ListMemoryTrash(limit=1)`, which uses the
-same destructive backend as delete. An empty page passes; any probe error
-stops the operation. Results are discarded, never cached. This adds one read
-per opted-in operation with no retry on either step; default preview and
-absent/false lift flags retain the legacy route behavior without a probe.
+Before a pending, profile, or machine-specific preview, the SDK probes
+`RenderMemory(section="auto-load")` without sending pending, profile, or
+project facts. Old daemons reject that section rather than silently ignoring
+additive fields. A plain `auto-load` request already makes that check itself.
+The probe uses the same credentials as the preview; the actual request still
+checks named-human authorization for pending text.
 
-This detects a consistently old daemon, not a backend switch between the two
-requests. A successful review probe also does not prove renderer activation:
-`RenderMemory` must still succeed, and its errors are returned as-is. Use a
-stable upgraded endpoint, never a mixed-version pool, and follow the
-stopped-writer cutover rules. A successful unprobed legacy delete is not
-proof of cap enforcement or a restorable batch.
+Before `lift_caps=True` on either existing delete route, the SDK calls
+`ListPendingMemories(limit=1)` with the same credentials. This checks
+named-human access and support for the review protocol. An empty page passes;
+old, unauthorized, and unwired daemons stop the operation on the probe error.
+The destructive backend and actual delete authorization are checked by the
+server on the delete itself. Both probes add one read, discard their result,
+never cache success, and pass errors through without retry or fallback. Default
+preview and omitted/false lift flags do not probe.
+
+These checks detect a consistently old daemon, not a backend switch between
+requests, and say nothing about older writers elsewhere. Use a stable upgraded
+endpoint, never a mixed-version pool, and follow the mandatory stopped-writer
+cutover rules. A successful legacy delete is not proof of cap enforcement or
+a restorable batch.

@@ -13,13 +13,16 @@ from rafiki.connect import EPOCH, EPOCH_HEADER
 
 
 @pytest.fixture
-def wire(monkeypatch):
+def wire(monkeypatch, request):
     seen, replies = [], deque()
+    fallback = getattr(request, "param", lambda *_: (500, {"code": "internal"}))
 
     class Stub(BaseHTTPRequestHandler):
         def do_POST(self):
-            seen.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
-            status, body = replies.popleft() if replies else (500, {"code": "internal"})
+            assert self.headers["Authorization"] == "Bearer fixture-user"
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append((self.path, payload))
+            status, body = replies.popleft() if replies else fallback(self.path, payload)
             self.send_response(status)
             self.send_header(EPOCH_HEADER, EPOCH)
             self.send_header("Content-Type", "application/json")
@@ -30,7 +33,7 @@ def wire(monkeypatch):
     with HTTPServer(("127.0.0.1", 0), Stub) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
-        client = Client(f"http://127.0.0.1:{server.server_port}", max_attempts=3)
+        client = Client(f"http://127.0.0.1:{server.server_port}", token="fixture-user", max_attempts=3)
         try:
             yield client, seen, replies
         finally:
@@ -92,7 +95,7 @@ def test_trash_restore_move_and_delete_wire(wire):
         (200, {"actualCount": "0"}),
         (200, {"movedMemories": str(GEN), "movedTasks": "3", "batchId": "rn", "warnings": ["old slug"]}),
         (200, {"actualCount": "0"}),
-        (200, {}),  # named-human trash probe
+        (200, {}),  # named-human review probe
         (200, {"deleted": 1, "batchId": "b"}),
         (200, {"deleted": 2}),
     ])
@@ -118,7 +121,7 @@ def test_trash_restore_move_and_delete_wire(wire):
         ("MoveMemoryTree", {"source": "user.work", "destination": "user.other", "expectCount": "0", "liftCaps": False}),
         ("MoveMemoryTree", {"inverseBatchId": "older"}),
         ("DeleteMemoryTree", {"path": "user.work", "expectCount": 0, "liftCaps": False}),
-        ("ListMemoryTrash", {"limit": 1}),
+        ("ListPendingMemories", {"limit": 1}),
         ("DeleteMemories", {"ids": ["m"], "liftCaps": True}),
         ("DeleteMemories", {"ids": ["m", "n"]}),
     ])
@@ -141,7 +144,7 @@ def test_mutation_error_never_replays_or_falls_back(wire, status, code, message)
 
 def test_opt_in_preview_wire(wire):
     c, seen, reply = wire
-    reply.append((200, {}))  # empty review page is still successful
+    reply.append((200, {}))  # valid empty probe, not the returned preview
     reply.append((200, {
         "text": "instruction", "project": "demo",
         "stats": {"autoLoadBytes": "11", "autoLoadBudgetBytes": "1024", "omittedCount": "1"},
@@ -157,43 +160,93 @@ def test_opt_in_preview_wire(wire):
     assert preview.stats.auto_load_budget_bytes == 1024 and preview.stats.omitted_count == 1
     assert preview.entries[0].bytes == 11 and preview.candidates[0].slug == "demo"
     assert preview.pending[0].pending_body == "instruction" and preview.pending[0].review_generation == GEN
-    assert_requests(seen, [("ListPendingMemories", {"limit": 1}), ("RenderMemory", {
+    assert_requests(seen, [("RenderMemory", {"section": "auto-load"}), ("RenderMemory", {
         "facts": {"cwd": "/work", "machineName": "box"}, "section": "auto-load", "includePending": True,
         "previewProfile": {"kind": "MEMORY_PREVIEW_KIND_CHILD", "toolSubset": {}},
     })])
 
 
-@pytest.mark.parametrize("status,code", [(404, "unimplemented"), (403, "permission_denied"), (503, "unavailable")])
+@pytest.mark.parametrize("status,code", [(403, "permission_denied"), (503, "unavailable")])
 def test_capability_failure_stops_before_legacy_routes(wire, status, code):
     c, seen, reply = wire
     for invoke, probe in [
-        (lambda: c.render_memory(include_pending=True), "ListPendingMemories"),
-        (lambda: c.render_memory(section="auto-load"), "ListPendingMemories"),
-        (lambda: c.render_memory(preview_profile=pb.MemoryPreviewProfile()), "ListPendingMemories"),
-        (lambda: c.render_memory(pb.MemoryProjectFacts(machine_name="box")), "ListPendingMemories"),
-        (lambda: c.memory_delete_tree("user.work", expect_count=1, lift_caps=True), "ListMemoryTrash"),
-        (lambda: c.memory_delete_ids_result(["m"], lift_caps=True), "ListMemoryTrash"),
+        (lambda: c.render_memory(include_pending=True), ("RenderMemory", {"section": "auto-load"})),
+        (lambda: c.render_memory(section="auto-load"), ("RenderMemory", {"section": "auto-load"})),
+        (lambda: c.render_memory(preview_profile=pb.MemoryPreviewProfile()), ("RenderMemory", {"section": "auto-load"})),
+        (lambda: c.render_memory(pb.MemoryProjectFacts(machine_name="box")), ("RenderMemory", {"section": "auto-load"})),
+        (lambda: c.memory_delete_tree("user.work", expect_count=1, lift_caps=True), ("ListPendingMemories", {"limit": 1})),
+        (lambda: c.memory_delete_ids_result(["m"], lift_caps=True), ("ListPendingMemories", {"limit": 1})),
     ]:
         seen.clear()
         reply.append((status, {"code": code, "message": "probe refused"}))
         with pytest.raises(ConnectError) as exc:
             invoke()
         assert (exc.value.code, exc.value.status, exc.value.message) == (code, status, "probe refused")
-        assert_requests(seen, [(probe, {"limit": 1})])
+        assert_requests(seen, [probe])
+
+
+def old_daemon(path, payload):
+    method = path.rsplit("/", 1)[-1]
+    if method == "RenderMemory":
+        if payload.get("section", "") not in ("", "all", "index"):
+            return 400, {"code": "invalid_argument", "message": "section must be all or index"}
+        # Ignores pending/profile/machine fields; a direct call lies about the preview.
+        return 200, {"text": "legacy interactive preview"}
+    if method in ("DeleteMemoryTree", "DeleteMemories"):
+        # Ignores liftCaps; an unsafe client would reach a successful old write.
+        return 200, {"deleted": 1}
+    return 404, {"code": "unimplemented", "message": "unknown procedure"}
+
+
+@pytest.mark.parametrize("wire", [old_daemon], indirect=True)
+def test_old_daemon_never_receives_opted_in_legacy_requests(wire):
+    c, seen, _ = wire
+    assert c.render_memory().text == "legacy interactive preview"
+    for options in [{"include_pending": True}, {"preview_profile": pb.MemoryPreviewProfile()}]:
+        with pytest.raises(ConnectError) as exc:
+            c.render_memory(**options)
+        assert (exc.value.code, exc.value.status, exc.value.message) == (
+            "invalid_argument", 400, "section must be all or index",
+        )
+    for delete in [lambda: c.memory_delete_tree("user.work", expect_count=1, lift_caps=True),
+                   lambda: c.memory_delete_ids_result(["m"], lift_caps=True)]:
+        with pytest.raises(ConnectError) as exc:
+            delete()
+        assert (exc.value.code, exc.value.status, exc.value.message) == ("unimplemented", 404, "unknown procedure")
+    assert_requests(seen, [
+        ("RenderMemory", {"section": "all"}),
+        ("RenderMemory", {"section": "auto-load"}), ("RenderMemory", {"section": "auto-load"}),
+        ("ListPendingMemories", {"limit": 1}), ("ListPendingMemories", {"limit": 1}),
+    ])
 
 
 def test_success_is_not_cached_and_render_error_is_not_retried(wire):
     c, seen, reply = wire
     reply.extend([
-        (200, {}), (503, {"code": "unavailable", "message": "render not wired"}),
-        (404, {"code": "unimplemented", "message": "old daemon"}),
+        (200, {}), (503, {"code": "unavailable", "message": "render reply unavailable"}),
+        (200, {}), (403, {"code": "permission_denied", "message": "named human required for pending"}),
+        (400, {"code": "invalid_argument", "message": "section must be all or index"}),
     ])
-    for code in ["unavailable", "unimplemented"]:
+    for code in ["unavailable", "permission_denied", "invalid_argument"]:
         with pytest.raises(ConnectError) as exc:
             c.render_memory(include_pending=True)
         assert exc.value.code == code
     assert_requests(seen, [
-        ("ListPendingMemories", {"limit": 1}),
+        ("RenderMemory", {"section": "auto-load"}),
         ("RenderMemory", {"section": "all", "includePending": True}),
+        ("RenderMemory", {"section": "auto-load"}),
+        ("RenderMemory", {"section": "all", "includePending": True}),
+        ("RenderMemory", {"section": "auto-load"}),
+    ])
+
+
+def test_lifted_delete_is_not_retried_after_successful_probe(wire):
+    c, seen, reply = wire
+    reply.extend([(200, {}), (503, {"code": "unavailable", "message": "delete reply unavailable"})])
+    with pytest.raises(ConnectError) as exc:
+        c.memory_delete_tree("user.work", expect_count=1, lift_caps=True)
+    assert (exc.value.code, exc.value.message) == ("unavailable", "delete reply unavailable")
+    assert_requests(seen, [
         ("ListPendingMemories", {"limit": 1}),
+        ("DeleteMemoryTree", {"path": "user.work", "expectCount": 1, "liftCaps": True}),
     ])

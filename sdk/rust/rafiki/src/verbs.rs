@@ -71,20 +71,23 @@ impl Client {
         req: &pb::RenderMemoryRequest,
     ) -> Result<pb::RenderMemoryResponse, Error> {
         if req.include_pending
-            || req.section == "auto-load"
             || req.preview_profile.is_some()
             || req
                 .facts
                 .as_ref()
                 .is_some_and(|facts| !facts.machine_name.is_empty())
         {
-            // A named-human review read confirms support on a stable endpoint.
-            // An empty page is valid; never expose or retain the proposal.
-            self.list_pending_memories(&pb::ListPendingMemoriesRequest {
-                limit: 1,
-                ..Default::default()
-            })
-            .await?;
+            // Legacy render rejects the selector; the probe carries no pending,
+            // profile or project facts. The actual request still checks authority.
+            let _: pb::RenderMemoryResponse = self
+                .unary(
+                    "RenderMemory",
+                    &pb::RenderMemoryRequest {
+                        section: "auto-load".into(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
         }
         self.unary("RenderMemory", req).await
     }
@@ -173,9 +176,8 @@ impl Client {
     }
 
     async fn require_memory_delete_lift_support(&self) -> Result<(), Error> {
-        // The trash read checks named-human authority and the same installed
-        // destructive adapter used by both delete RPCs.
-        self.list_memory_trash(&pb::ListMemoryTrashRequest {
+        // The review read checks named-human authority and protocol support.
+        self.list_pending_memories(&pb::ListPendingMemoriesRequest {
             limit: 1,
             ..Default::default()
         })

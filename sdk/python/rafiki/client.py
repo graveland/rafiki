@@ -329,17 +329,18 @@ class Client:
         return self._conn.call(method, request.to_dict(), response_cls.from_dict, retry_unavailable=False)
 
     def _require_memory_preview_support(self) -> None:
-        # An empty page counts as success. Do not cache or expose the proposal.
+        # Legacy RenderMemory rejects this section instead of silently ignoring
+        # a new field. Do not send pending, profile, or project facts in the probe.
         self._call_memory_once(
-            "ListPendingMemories", _gen.control_pb.ListPendingMemoriesRequest(limit=1),
-            _gen.control_pb.ListPendingMemoriesResponse,
+            "RenderMemory", _gen.control_pb.RenderMemoryRequest(section="auto-load"),
+            _gen.control_pb.RenderMemoryResponse,
         )
 
     def _require_memory_delete_lift_support(self) -> None:
-        # This read requires a named human and uses the destructive adapter.
+        # This read requires a named human and an installed review adapter.
         self._call_memory_once(
-            "ListMemoryTrash", _gen.control_pb.ListMemoryTrashRequest(limit=1),
-            _gen.control_pb.ListMemoryTrashResponse,
+            "ListPendingMemories", _gen.control_pb.ListPendingMemoriesRequest(limit=1),
+            _gen.control_pb.ListPendingMemoriesResponse,
         )
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -1042,15 +1043,16 @@ class Client:
         The daemon truncates facts_error to at most 1 KiB of valid UTF-8
         and can echo it in the response. Do not send paths or secrets.
         """
-        advanced = include_pending or section == "auto-load" or preview_profile is not None or (
+        needs_probe = include_pending or preview_profile is not None or (
             facts is not None and bool(facts.machine_name)
         )
         req = _gen.control_pb.RenderMemoryRequest(
             facts=facts, facts_error=facts_error, section=section,
             include_pending=include_pending, preview_profile=preview_profile,
         )
-        if advanced:
+        if needs_probe:
             self._require_memory_preview_support()
+        if needs_probe or section == "auto-load":
             return self._call_memory_once("RenderMemory", req, _gen.control_pb.RenderMemoryResponse)
         return self._call("RenderMemory", req, _gen.control_pb.RenderMemoryResponse)
 

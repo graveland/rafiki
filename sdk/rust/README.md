@@ -746,18 +746,22 @@ typed `Result<pb::*Response, Error>`:
 or `Some(false)` for `lift_caps`. Only named humans can lift caps. On a stale
 review (`FailedPrecondition`), re-read and make a fresh review decision. The
 client does not retry or fall back to an older write RPC on any error.
-The SDK first makes a named-human `ListPendingMemories` call with limit 1
-for an opted-in preview (pending, `auto-load`, a profile, or a nonempty
-machine name) and a named-human `ListMemoryTrash` call with limit 1 before
-`lift_caps = Some(true)` on the existing delete routes. The trash probe uses
-the same destructive backend as delete. An empty page passes; any probe
-error stops before render or delete. This adds one read per opted-in call;
-probe results are discarded and never cached. Default preview and unlifted
-deletes do not probe.
+For a pending, profile, or machine-specific preview, the SDK first calls
+`RenderMemory` with only `section = "auto-load"`. Old daemons reject the
+section instead of silently ignoring additive fields. A plain `auto-load`
+request already provides this check. The actual request still authorizes
+pending data separately from the harmless probe.
+
+Before `lift_caps = Some(true)` on either existing delete route, the SDK calls
+`ListPendingMemories` with limit 1. Both requests use the same transport and
+credentials. The review probe requires a named human and an installed review
+backend; it is not an attestation of the destructive backend. An empty page
+passes, but errors stop the operation before delete. Both probes add one
+read, discard results, never cache success, and preserve errors without retry
+or fallback. Default preview and unlifted deletes do not probe.
 
 This detects a consistently old daemon, not routing to a different backend
-between the probe and the requested RPC. A review probe also does not attest
-that the renderer is active; `RenderMemory` must still succeed. Use a stable
-upgraded endpoint, not a mixed-version pool, and follow the stopped-writer
+between the probe and the requested RPC or the presence of older writers.
+Use a stable upgraded endpoint and follow the mandatory stopped-writer
 cutover rules. Unprobed legacy deletes cannot prove cap enforcement or
 restorability.
