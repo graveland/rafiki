@@ -217,7 +217,8 @@ func (c *Cockpit) decideMemory(pending *rafikiv1.PendingMemory, approve bool) te
 			case rpcreason.Reason(err) == protocol.ErrMemoryStaleReview:
 				p.status = "Proposal changed; reopen the refreshed diff and decide again"
 			case memoryWriteOutcomeUnknown(err):
-				p.status = fmt.Sprintf("Review decision outcome unknown (%s); it may have applied. Check the refreshed pending list before deciding again.", connect.CodeOf(err))
+				p.status = fmt.Sprintf("Review decision outcome unknown (%s); it may have applied. Check the refreshed pending list and live tree before deciding again.", connect.CodeOf(err))
+				return tea.Batch(c.refreshMemoryPending(false), c.treeReadCmd(c.tree.refresh()))
 			default:
 				p.status = memoryPanelError("Review decision", err) + "; check the refreshed list before deciding again"
 			}
@@ -375,7 +376,11 @@ func memoryNonPrintingLine(label string, count, width int) []string {
 	if count == 0 {
 		return nil
 	}
-	return memoryPanelWrap(fmt.Sprintf("%s contains %d non-printing characters", label, count), width)
+	noun := "characters"
+	if count == 1 {
+		noun = "character"
+	}
+	return memoryPanelWrap(fmt.Sprintf("%s contains %d non-printing %s", label, count, noun), width)
 }
 
 func memoryPanelWrap(text string, width int) []string {

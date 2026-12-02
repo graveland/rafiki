@@ -482,7 +482,7 @@ func TestMemoryReviewEscapesNonPrintingText(t *testing.T) {
 	treeKey(c, tea.KeyEnter)
 	a.StrContains(c.View().Content, "− foo⟨CR⟩⟨LF⟩")
 	a.StrContains(c.View().Content, "+ foo⟨LF⟩")
-	a.StrContains(c.View().Content, "Live text contains 1 non-printing character")
+	a.StrContains(c.View().Content, "\nLive text contains 1 non-printing character\n")
 	a.False(strings.Contains(c.View().Content, "Proposed text contains"), "ordinary LF does not warn")
 	treeKey(c, tea.KeyEscape)
 	treeKey(c, tea.KeyEscape)
@@ -523,15 +523,16 @@ func TestMemoryReviewRejectsMismatchedDigestsBeforeArming(t *testing.T) {
 
 func TestMemoryReviewNonStaleErrorRefreshesWithoutRetry(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		key  rune
-		err  error
-		want string
+		name        string
+		key         rune
+		err         error
+		want        string
+		refreshTree bool
 	}{
-		{"approve_deadline", 'a', connect.NewError(connect.CodeDeadlineExceeded, errors.New("private proposal")), "outcome unknown (deadline_exceeded)"},
-		{"reject_unavailable", 'x', connect.NewError(connect.CodeUnavailable, errors.New("private proposal")), "outcome unknown (unavailable)"},
-		{"reject_transport", 'x', errors.New("private proposal: connection reset"), "outcome unknown (unknown)"},
-		{"approve_refused", 'a', connect.NewError(connect.CodePermissionDenied, errors.New("private proposal")), "requires the named owner"},
+		{"approve_deadline", 'a', connect.NewError(connect.CodeDeadlineExceeded, errors.New("private proposal")), "outcome unknown (deadline_exceeded)", true},
+		{"reject_unavailable", 'x', connect.NewError(connect.CodeUnavailable, errors.New("private proposal")), "outcome unknown (unavailable)", true},
+		{"reject_transport", 'x', errors.New("private proposal: connection reset"), "outcome unknown (unknown)", true},
+		{"approve_refused", 'a', connect.NewError(connect.CodePermissionDenied, errors.New("private proposal")), "requires the named owner", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := assert.NewAborting(t)
@@ -541,7 +542,12 @@ func TestMemoryReviewNonStaleErrorRefreshesWithoutRetry(t *testing.T) {
 			runTreeTestCmd(c, treeKey(c, 'P'))
 			treeKey(c, tea.KeyEnter)
 			treeKey(c, tc.key)
-			runTreeTestCmd(c, treeKey(c, 'y'))
+			cmd := treeKey(c, 'y')
+			readsBefore := len(s.pathCalls)
+			// The next live snapshot can differ even though the write receipt was lost.
+			s.paths = []*pb.MemoryPath{{Path: "user", Memories: 1}}
+			a.Nil(c.tree.nodes["user"])
+			runTreeTestCmd(c, cmd)
 			a.Eq(tc.key == 'a', s.approve != nil)
 			a.Eq(tc.key == 'x', s.reject != nil)
 			a.Eq(3, s.listCalls)
@@ -554,6 +560,12 @@ func TestMemoryReviewNonStaleErrorRefreshesWithoutRetry(t *testing.T) {
 			a.Nil(treeKey(c, 'y'))
 			a.Eq(3, s.listCalls)
 			a.Eq(1, s.decideCalls)
+			if tc.refreshTree {
+				a.Len(s.pathCalls, readsBefore+1)
+				a.NotNil(c.tree.nodes["user"])
+			} else {
+				a.Len(s.pathCalls, readsBefore)
+			}
 		})
 	}
 }

@@ -223,9 +223,9 @@ and `⟨TAB⟩` markers do not count toward the warning, but `⟨CR⟩` does. Th
 cockpit checks both bodies against the listed SHA-256 digests before offering
 a decision. Press `a` to approve or `x` to reject, then `y` to confirm.
 A stale decision refreshes the list without retrying: reopen the diff before
-choosing again. If a response leaves the outcome unknown, the decision may
-have applied. Check the refreshed pending list before deciding again; the
-cockpit does not retry. A save blocked by an existing proposal keeps your
+choosing again. If the outcome is unknown, the decision may have applied. The
+cockpit refreshes both the pending list and live tree without retrying;
+check them before deciding again. A save blocked by an existing proposal keeps your
 draft; use `P` to resolve the proposal and `e` to reopen the draft.
 
 **Render preview.** `B` shows the daemon’s rendered text, byte budgets,
@@ -241,11 +241,11 @@ not from the wrapped terminal display.
 **Project identity.** Select a project subtree or type its slug after pressing
 `I`. Edit the `dirs` and `remotes` JSON arrays, then press `Ctrl+S`. Supply
 both arrays, using `[]` to clear one. The daemon validates and replaces both
-arrays, rather than merging them. This is last-writer-wins: a save can overwrite a
-concurrent edit made since opening the editor. Reopen to check the current
-mappings before replacing them. Directories use `machine:/absolute/path` or
-`*:/absolute/path`; remotes accept URLs, SCP-style remotes or canonical
-keys such as `org/repo`.
+arrays, rather than merging them. This is last-writer-wins: a save can
+overwrite a concurrent edit made since opening the editor. Reopen to check
+the current mappings before replacing them. Directories use
+`machine:/absolute/path` or `*:/absolute/path`; remotes accept URLs,
+SCP-style remotes or canonical keys such as `org/repo`.
 
 **Trash and tree moves.** In `S`, Enter opens the selected row’s delete
 batch; move down at the end for another page. `s` restores one row, `R`
@@ -255,19 +255,22 @@ the batch unchanged; choose another destination or a smaller selection. The
 cockpit reloads trash after a restore and does not offer cached targets if
 that refresh fails. In-place restore keeps the memory ID; restore-as may use
 a new live ID, leaving the original tombstone for audit only. A move’s source
-tombstone is not an undo while its destination is live. Select a path and press `M` to enter a new subtree destination. Review
-the partial, unverified client estimate: unloaded rows, including task-only
+tombstone is not an undo while its destination is live.
+
+Select a path and press `M` to enter a new subtree destination. Review the
+partial, unverified client estimate: unloaded rows, including task-only
 ledgers, may be missing, and counts may be stale. It is not a daemon dry-run.
 Press `e` to explicitly use the estimate as the expected count, then `y` to
 confirm. The daemon checks the count and conflicts atomically; a mismatch
-changes nothing and is not retried. If the outcome is unknown, the cockpit refreshes the tree without
-retrying; check both paths before taking further action. The cockpit clears
-any previous inverse receipt when the outcome is unknown. `U` previews a
-reverse move from a confirmed receipt in this cockpit session, not current
-counts. The reverse
-refuses diverged trees. Before confirmation the cockpit warns that agents
-using the old project slug can recreate it and split the ledgers; it cannot
-tell whether any actually do. Inspect the daemon’s advisory after commit.
+changes nothing and is not retried. If the outcome is unknown, the cockpit
+refreshes the tree without retrying and clears any previous inverse receipt.
+Check both paths before taking further action. `U` previews a reverse move
+from a confirmed receipt in this cockpit session, not current counts. The
+reverse refuses diverged trees. Before confirmation the cockpit warns that
+agents using the old project slug can recreate it and split the ledgers; it
+cannot tell whether any actually do. Inspect the daemon’s advisory after
+commit.
+
 A refused or unavailable privileged view is not an empty list.
 
 **All** starts with the owner root. Opening the browser or expanding an
