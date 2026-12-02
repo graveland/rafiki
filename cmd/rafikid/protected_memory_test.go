@@ -239,6 +239,46 @@ func TestProtectedMemoryUnwiredStoreFailsClosed(t *testing.T) {
 	ck.ErrorIs(err, recall.ErrInvalidScope)
 }
 
+func TestProtectedMemoryIngressActorProvenance(t *testing.T) {
+	c := &Controller{st: childstore.New()}
+	c.st.Insert(&childstore.Session{ChildID: "c_child", OwnerUserID: "owner", Kind: protocol.KindFundi, SessionID: "known-conversation"})
+	child := recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: "owner", ChildID: "c_child", ConversationID: "known-conversation"}
+	for _, tc := range []struct {
+		name         string
+		id           *server.Identity
+		control, mcp recall.Actor
+	}{
+		{name: "nil"},
+		{name: "bare boot", id: &server.Identity{}},
+		{name: "child attributed boot", id: &server.Identity{Via: server.ProvenanceChildAttributed, UserID: "owner", IsAdmin: true, ChildID: "c_child"}},
+		{name: "notify", id: &server.Identity{Via: server.ProvenanceNotify, UserID: "owner", IsAdmin: true}},
+		{name: "unnamed user", id: &server.Identity{Via: server.ProvenanceUser, IsAdmin: true}},
+		{name: "named user", id: &server.Identity{Via: server.ProvenanceUser, UserID: "owner", IsAdmin: true, ChildID: "c_child"},
+			control: recall.Actor{Kind: recall.ActorHuman, OwnerUserID: "owner"}, mcp: recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: "owner"}},
+		{name: "verified child", id: &server.Identity{Via: server.ProvenanceChildToken, UserID: "owner", IsAdmin: true, ChildID: "c_child"}, control: child, mcp: child},
+		{name: "child token without child ID", id: &server.Identity{Via: server.ProvenanceChildToken, UserID: "owner", IsAdmin: true}},
+		{name: "child token without owner", id: &server.Identity{Via: server.ProvenanceChildToken, ChildID: "c_child"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctx := server.WithIdentity(t.Context(), tc.id)
+			ctx = recall.WithActor(ctx, recall.Actor{Kind: recall.ActorHuman, OwnerUserID: "foreign"})
+			ck.Eq(tc.control, recall.ActorFromContext(c.bindControlMemoryActor(ctx)), "Control actor replaces forged context actor")
+			ck.Eq(tc.mcp, c.memoryIngressActor(ctx, recall.ActorTopLevelAgent), "MCP actor")
+		})
+	}
+}
+
+func TestProtectedMemoryInProcessRequiresChildID(t *testing.T) {
+	c := &Controller{recall: &recallRuntime{st: &fakeRecallStore{}}}
+	owner := users.Identity{UserID: "owner", IsAdmin: true}
+	ck := assert.NewAborting(t)
+	ck.Nil(newRecallBinding(c, owner, ""), "missing child ID must not grant top-level agent authority")
+	b := newRecallBinding(c, owner, "c_parentless")
+	ck.Eq(recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: "owner", ChildID: "c_parentless"}, b.actor)
+	ck.Eq(recall.Scope{OwnerUserID: "owner"}, b.scope)
+}
+
 func TestProtectedMemoryInProcessBinding(t *testing.T) {
 	ck := assert.NewAborting(t)
 	st := &ingressMemoryStore{live: "old", version: 9}

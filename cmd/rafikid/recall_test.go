@@ -126,7 +126,11 @@ func (f *fakeRecallStore) MemoryTreeOutline(_ context.Context, _, _ string, dept
 // shape startRecall leaves behind on a daemon with a database.
 func bindingWith(st recall.Store, owner users.Identity) *recallBinding {
 	c := &Controller{recall: &recallRuntime{st: st}}
-	return newRecallBinding(c, owner, "")
+	actor := recall.Actor{}
+	if owner.UserID != "" {
+		actor = recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner.UserID}
+	}
+	return makeRecallBinding(c, owner, actor, false)
 }
 
 func TestRecallBindingScopeFromIdentity(t *testing.T) {
@@ -178,7 +182,7 @@ func TestRecallBindingRecordsMemoryWriter(t *testing.T) {
 
 func TestRecallBindingNilWhenDisabled(t *testing.T) {
 	c := &Controller{} // a DB-less daemon: startRecall never ran
-	rb := newRecallBinding(c, users.Identity{UserID: "u-alice"}, "")
+	rb := newRecallBinding(c, users.Identity{UserID: "u-alice"}, "c_alice")
 	// The interface itself must be nil — a typed-nil *recallBinding here would
 	// defeat every recall blueprint's decline.
 	assert.NewAborting(t).Nil(rb, "newRecallBinding on a nil recall runtime")
@@ -335,9 +339,7 @@ func TestMemoryReadLineRange(t *testing.T) {
 func TestRecallMemoryBindingOptions(t *testing.T) {
 	c := assert.NewAborting(t)
 	fs := &fakeRecallStore{}
-	b := bindingWith(fs, users.Identity{UserID: "u-bob"})
-	b.actor.Kind = recall.ActorChildAgent
-	b.actor.ChildID = "c_Writer"
+	b := newRecallBinding(&Controller{recall: &recallRuntime{st: fs}}, users.Identity{UserID: "u-bob"}, "c_Writer")
 	when := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	var createOnly int64
 	_, err := b.MemoryPutOpts(t.Context(), "proj", "note", "body", nil, &when, recall.PutOpts{ExpectVersion: &createOnly})

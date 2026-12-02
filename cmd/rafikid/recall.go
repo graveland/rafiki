@@ -189,25 +189,18 @@ func recallOwner(id *server.Identity) users.Identity {
 	return users.Identity{UserID: id.UserID, Username: id.Username, IsAdmin: id.IsAdmin && id.IsUserCredential()}
 }
 
-// newRecallBinding binds the recall tools to one caller. Scope follows
-// newMCPConversationReader exactly (admin → everything, a named user → their
-// own rows, an anonymous caller → the zero Scope that admits nothing); the
-// MEMORY owner is always the caller's own user id, admin included — a saved
-// memory is private to whoever saved it. A per-child caller binds its OWNER's
-// non-admin identity (recallOwner) — the same surface a fundi child gets.
-// nil when the daemon's recall subsystem is not wired: the caller must assign
-// the result to the interface-typed option only when non-nil (a typed-nil in
-// the interface would defeat the blueprints' nil-decline).
+// newRecallBinding is only for a daemon-owned in-process child. An empty
+// child ID declines the binding, never upgrades it to a top-level agent.
+// Keep typed nils out of the interface-valued tool options at the caller.
 func newRecallBinding(c *Controller, owner users.Identity, writerChildID string) *recallBinding {
+	if writerChildID == "" {
+		return nil
+	}
 	actor := recall.Actor{}
 	if owner.UserID != "" {
-		actor = recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner.UserID}
-		if writerChildID != "" {
-			actor.Kind = recall.ActorChildAgent
-			actor.ChildID = writerChildID
-		}
+		actor = recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: owner.UserID, ChildID: writerChildID}
 	}
-	return makeRecallBinding(c, owner, actor, writerChildID != "")
+	return makeRecallBinding(c, owner, actor, true)
 }
 
 func makeRecallBinding(c *Controller, owner users.Identity, actor recall.Actor, inProcess bool) *recallBinding {
