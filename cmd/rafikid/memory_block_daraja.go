@@ -19,6 +19,10 @@ func (c *Controller) darajaProjectFacts(req protocol.SpawnRequest, executorID st
 		if c.execPool == nil {
 			return projectctx.Facts{}, errNoProjectExecutor
 		}
+		// The probe must use the machine label on the selected launch row,
+		// not the executor ID or an untrusted peer value. An absent label
+		// gives wildcard mappings only. Never choose another executor here.
+		row, _ := c.executorRow(executorID)
 		client, err := c.execPool.ClientFor(executorID)
 		if err != nil {
 			return projectctx.Facts{}, err
@@ -36,6 +40,7 @@ func (c *Controller) darajaProjectFacts(req protocol.SpawnRequest, executorID st
 		if facts.Cwd == "" {
 			return projectctx.Facts{}, errNoProjectExecutor
 		}
+		facts.MachineName = row.Labels["machine"]
 		return facts, nil
 	}
 }

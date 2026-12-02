@@ -2664,6 +2664,10 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		return protocol.SpawnResponseData{}, err
 	}
 
+	if err := c.checkForkMemoryLowerBound(ctx, owner.UserID); err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
+
 	// childID is minted before resolveSpawnPlan (rather than after, as
 	// before) because the "fundi" kind needs it to pin --spill-dir
 	// (see buildAgentArgv/agentSpillDir).
@@ -2684,9 +2688,6 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// failure must tear down. It is cleared once the child's own row is written.
 	sandboxOwnedChild := ""
 	if req.Sandbox != nil {
-		if err := c.checkSandboxForkMemoryBound(ctx, owner.UserID); err != nil {
-			return protocol.SpawnResponseData{}, err
-		}
 		executor, rowID, containerWorkdir, err := c.sandboxCreateForSpawn(ctx, owner, req.ParentChildID, childID, *req.Sandbox)
 		if err != nil {
 			return protocol.SpawnResponseData{}, err

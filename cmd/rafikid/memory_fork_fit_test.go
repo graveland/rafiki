@@ -54,13 +54,15 @@ context_window = 4096
 	ck.NotStrContains(readSpawnMemoryBlock(t, f, child.ChildID).Body, "destination instructions")
 }
 
-func TestMemoryBlockSandboxForkFitBeforeProvision(t *testing.T) {
+func TestMemoryBlockForkFitBeforeProvision(t *testing.T) {
 	for _, tc := range []struct {
 		name                                     string
 		haveUsage, disable, noTools, projectOnly bool
+		remote                                   bool
 		rejectEarly                              bool
 	}{
-		{name: "published user proves overflow", haveUsage: true, rejectEarly: true},
+		{name: "sandbox published user proves overflow", haveUsage: true, rejectEarly: true},
+		{name: "remote published user proves overflow", haveUsage: true, rejectEarly: true, remote: true},
 		{name: "missing usage fails open"},
 		{name: "disabled autoload", haveUsage: true, disable: true},
 		{name: "last flag removes tools", haveUsage: true, noTools: true},
@@ -117,6 +119,19 @@ context_window = 4096
 				f.ctrl.binderForOverride = func(protocol.SpawnRequest, executorOwner) executorBinder { return binder }
 			}
 			req := protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: memoryBlockRepo(t), ForkFrom: &protocol.ForkFrom{ChildID: source}, Sandbox: spawnBlockSpec()}
+			var remoteBinder *fakeBinder
+			binderCalls := 0
+			if tc.remote {
+				req.Sandbox = nil
+				req.Cwd = "/workspace/only-on-executor"
+				const remoteID = "exec-created"
+				req.ExecutorRef = remoteID
+				remoteBinder = newFakeBinder(&fakeExec{id: remoteID})
+				f.ctrl.binderForOverride = func(protocol.SpawnRequest, executorOwner) executorBinder {
+					binderCalls++
+					return remoteBinder
+				}
+			}
 			if tc.noTools {
 				req.ExtraArgs = []string{"--tools=task_list"}
 			}
@@ -126,6 +141,10 @@ context_window = 4096
 				ck.ErrorIs(err, errMemoryForkOverflow)
 				ck.ErrorContains(err, "at least destination memory")
 				ck.Eq(0, provisionCalls, "never reach the container engine")
+				if tc.remote {
+					ck.Eq(0, binderCalls, "never build a remote workspace binder")
+					ck.Eq(0, remoteBinder.provisions, "never provision a remote workspace")
+				}
 			} else if tc.projectOnly {
 				ck.ErrorIs(err, errMemoryForkOverflow)
 				ck.NotStrContains(err.Error(), "at least")

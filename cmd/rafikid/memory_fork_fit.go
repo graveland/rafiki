@@ -85,10 +85,10 @@ func (c *Controller) forkMemoryFitContext(ctx context.Context, req protocol.Spaw
 	})
 }
 
-// checkSandboxForkMemoryBound runs before sandboxCreateForSpawn. Its snapshot
-// must never ask for project facts, borrow a host path as the sandbox cwd, or
+// checkForkMemoryLowerBound runs before sandbox creation or any workspace
+// binding. Its snapshot must not ask for project facts, guess a cwd, or
 // supply bytes to the eventual prompt. The exact launch render stays separate.
-func (c *Controller) checkSandboxForkMemoryBound(ctx context.Context, owner string) error {
+func (c *Controller) checkForkMemoryLowerBound(ctx context.Context, owner string) error {
 	fit, ok := ctx.Value(memoryForkFitKey{}).(memoryForkFit)
 	if !ok || !fit.memoryTools || owner == "" || c.recall == nil || c.recall.render == nil {
 		return nil
