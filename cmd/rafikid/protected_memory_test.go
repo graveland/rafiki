@@ -325,6 +325,20 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 		t.Fatalf("rejection of unchanged live row announced content: %+v", ch)
 	default:
 	}
+	// A transfer's outcome comes from the committed destination receipt.
+	// Copying out of a published instruction is an ordinary live write.
+	outward, err := client.CopyMemory(ctx, memoryBearer(proxyChildToken, &pb.CopyMemoryRequest{
+		FromPath: protectedIngressPath, FromName: "rule", ToPath: "ordinary", ToName: "copy",
+	}))
+	ck.NoError(err)
+	ck.Nil(outward.Msg.ReviewDisposition)
+	ck.Eq("after", outward.Msg.GetMemory().GetBody())
+	inward, err := client.CopyMemory(ctx, memoryBearer(proxyChildToken, &pb.CopyMemoryRequest{
+		FromPath: "ordinary", FromName: "copy", ToPath: protectedIngressPath, ToName: "staged-copy",
+	}))
+	ck.NoError(err)
+	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, inward.Msg.GetReviewDisposition())
+	ck.Eq("", inward.Msg.GetMemory().GetBody(), "receipt must not include staged bytes")
 	b := newRecallBinding(f.ctrl, users.Identity{UserID: f.owner}, "c_child")
 	copyTool, err := (tools.MemoryPutBlueprint{}).Materialize(tools.ToolOpts{Recall: b})
 	ck.NoError(err)
