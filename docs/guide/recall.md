@@ -93,8 +93,9 @@ per-stored-path counts, not child aggregates. `--expect-count` (tool:
 including when the expected count is zero. The daemon locks and counts the live
 rows, then tombstones exactly those rows in one transaction. Concurrent inserts
 not counted by the selection survive. A mismatch reports the actual count and
-removes nothing. Confirm the new count explicitly before retrying. Tombstones are retained; there is no
-undelete tool. Count confirmation is not a snapshot token: a same-count change
+removes nothing. Confirm the new count explicitly before retrying. Tombstones
+are retained. Recorded delete batches can be inspected and restored as
+described below. Count confirmation is not a snapshot token: a same-count change
 committed before deletion cannot be detected.
 
 The CLI's `-j` and `-J` use protobuf JSON. `memory get` returns an object with a
@@ -116,30 +117,45 @@ for memory keys, memory watches, or `rafiki recall --under`.
 ## The memory block
 
 `rafiki memory render` previews the top-level memory block for the current
-working directory using your active profile. It includes memory and task-ledger
-instructions, an index of first-line hooks from `user.*` and the selected
-`projects.<slug>.*` (not the full bodies), and a project directory when a project
+working directory using your active profile. It includes published full-body instructions under `user.auto-load` and the
+selected `projects.<slug>.auto-load`, memory and task-ledger directions, an index of first-line hooks from `user.*` and the selected
+`projects.<slug>.*` (not their full bodies), and a project directory when a project
 is matched. Index hooks are background, not instructions; read the full memory
 and check it before relying on it.
 
 Project matching takes the first applicable rule in this release:
 
 1. **Git config (rule 1):** Set `git config rafiki.project <slug>` in the repo.
-2. **Instruction marker (rule 3):** Put `rafiki-project: <slug>` on its own line
+2. **Directory mapping (rule 2):** Use the selected machine’s configured executor
+   name and an absolute directory prefix, matched at a path boundary. With no
+   known local executor name, only `*:` mappings apply.
+3. **Instruction marker (rule 3):** Put `rafiki-project: <slug>` on its own line
    in `CLAUDE.md` or `AGENTS.md` in the working directory or Git root. The
    working directory comes first, and `CLAUDE.md` wins a disagreement within
    one directory.
-3. **Repository name (rule 5):** Derive a slug from Git remotes, preferring one
+4. **Linked remote (rule 4):** Match a canonical remote associated with an
+   identity anchor.
+5. **Repository name (rule 5):** Derive a slug from Git remotes, preferring one
    you already use if the remotes disagree.
-4. **Directory name (rule 6):** Use the main checkout's basename in Git, or the
+6. **Directory name (rule 6):** Use the main checkout's basename in Git, or the
    working directory's basename outside Git.
 
 `rafiki memory render` waits up to three seconds for local project discovery.
 If discovery times out or otherwise fails, rendering proceeds with only
 `user.*` memories and the block reports the lookup problem. Use `--cwd DIR` to
-preview another directory, `--section index` for just the index and any
-truncation notice, and `--stats` to see the match and size breakdown for the
-full block, including estimated tokens.
+preview another directory, and `--section auto-load|index|all` to choose the
+server-rendered text (`all` is the default). Plain preview writes the selected
+server bytes unchanged. `--stats` adds matching candidates, problems, byte
+budgets, a per-entry breakdown and a rough token estimate. Counts are counts
+of omissions the bounded renderer found; more may exist.
+
+Interactive is the default profile. `--preview-child` simulates an authorized
+caller's fresh parentless child, not a request made with child credentials.
+Without `--preview-tool`, the daemon uses the profile's default tools. To
+simulate an explicit allowlist, repeat `--preview-tool TOOL`; use
+`--preview-tool=` alone to simulate no tools. `--include-pending` shows a
+hypothetical approval preview and lists the proposals it found. It is for
+review only and never writes; use `memory pending` to get exact review proofs.
 
 For a standalone Claude Code session, add this SessionStart hook to
 `~/.claude/settings.json`:
@@ -148,8 +164,9 @@ For a standalone Claude Code session, add this SessionStart hook to
 {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "rafiki memory render --format prompt"}]}]}}
 ```
 
-Prompt mode prints only the selected block text and refuses `--stats`. When
-`RAFIKI_CHILD_ID` is set it prints nothing because managed children get their
+Prompt mode prints only the selected block text. Before contacting the daemon
+it refuses `--stats`, `--include-pending`, `--preview-child`, and
+`--preview-tool`. When `RAFIKI_CHILD_ID` is set it prints nothing because managed children get their
 block at spawn. If the daemon cannot render the block, the hook writes one
 line to stderr and exits successfully without adding anything to the prompt.
 Use a profile with a user credential, even when connecting to a local daemon.
@@ -160,7 +177,8 @@ At spawn, an owned fundi child whose built-in allowlist keeps both `memory_get`
 and `memory_put`, or an owned Claude child with rafiki's agent-control MCP
 config, receives a memory block after its prompt appendix if the daemon has a
 memory store.
-Spawned children see the memory index, not the top-level project directory.
+Eligible spawned children see published instructions and the memory index, not
+the top-level project directory.
 Fundi uses the same project-source executor as its project instructions, even
 if that executor is not its home. Daraja-hosted Claude uses its launch executor;
 with no executor pool, eligible local launches read facts locally. If the
@@ -192,6 +210,133 @@ Forking checks eligibility and renders anew while preserving the caller's
 appendix. A native Claude subagent shares its parent's process and receives no
 separate block. Managed Claude launches disable Claude Code's native
 auto-memory; interactive `rafiki claude` leaves it unchanged.
+
+## Review and lifecycle
+
+Approving, rejecting, previewing pending changes, replacing identity
+associations, listing trash, restoring, undoing a tree rename, requesting cap
+lifts, and performing shallow-tree operations require a **named human user
+credential** on the active profile. A token-less local socket, a child token,
+a per-boot token, and a notify-only token are not named user credentials. An
+admin user token acts only on that user's own memories. The daemon checks
+ownership, the operation's authority and conditional writes; CLI flags never
+grant privilege. The review gate applies to memory-tool writes; it does
+not isolate code running as the same OS user from that user’s credentials.
+
+`user.auto-load` and `projects.<slug>.auto-load` and their descendants are
+instruction paths. They cannot expire. An agent's change to an instruction
+stages one proposal. A direct agent `memory_get` or `memory_read` sees the effective proposed
+text (not found for a proposed delete); human ordinary reads, search,
+embedding and new prompts never expose the proposal. While a proposal exists, **no other
+mutation may touch the key**, including an unchanged save, verify, delete,
+move, copy, restore or a bulk operation. A pending member blocks the whole
+operation. Only an explicit human approval or rejection clears the lock.
+Proposals and rejections emit no memory-change notice. If an agent moves an
+ordinary entry to an instruction destination, the source is tombstoned and
+a source-delete notice is emitted after commit; the staged destination emits
+no change unless and until approved. After rejection the ordinary source can
+be restored from trash if there is no live destination or other conflict.
+
+```bash
+rafiki memory pending                         # live and proposed text; exact proof
+rafiki memory pending -j                      # canonical protobuf JSON, including proof
+rafiki memory approve ID --generation N --pending-sha256 SHA --live-sha256 SHA
+rafiki memory reject ID --generation N --pending-sha256 SHA --live-sha256 SHA
+rafiki memory identity put sample --dir 'laptop:/work/sample' --remote 'example/sample'
+rafiki memory identity put sample              # clear all associations
+rafiki memory trash --batch BATCH
+rafiki memory restore ID --as projects.sample/notes
+rafiki memory restore --batch BATCH --select ID1 --select ID2
+rafiki memory move-tree projects.sample projects.renamed --expect-count 12
+rafiki memory move-tree --undo BATCH
+rafiki memory rm -r projects.archive --expect-count 40 --lift-caps
+```
+
+Copy the ID, generation and both digests from the same `pending` result you
+reviewed. A proposed delete and an identical-body proposal are both explicit
+review decisions. If the proof is stale, fetch and review again before
+choosing; the CLI never refreshes the proof and reapplies a decision for you.
+`pending` and `trash` return one page. To continue, use `--page-token` with the
+same filters (JSON and JSONL retain the continuation and the whole page).
+
+Identity put replaces directory and remote associations together, not by
+append. Repeat either flag to supply multiple entries. Paths use
+`machine:/absolute/path` or `*:/absolute/path`; remotes accept URLs, SCP-style
+remotes or host-free canonical keys. Associations resolve projects for your
+own memories only.
+
+Restore without `--as` uses the original key. A batch restores every member
+unless you repeat `--select`; it refuses atomically on conflict and never
+overwrites a live key. A single-move source tombstone cannot be restored
+while its destination is still live. A tree rename counts memories and tasks
+together for `--expect-count` (including explicit zero); a mismatch changes
+nothing. For a legitimate operation beyond normal bulk caps, explicitly pass
+`--lift-caps` to `rm -r` or to a forward `move-tree`. The daemon checks that
+request inside the mutation transaction. Tree undo uses the rename receipt's
+batch ID and refuses a diverged tree; a trash batch and a rename batch are
+not interchangeable. A rename can warn about live agents still using the old
+slug. Resume can still use a saved prompt for that old slug. No new mutation
+is automatically retried when its outcome is ambiguous.
+
+## Protected-memory cutover and rollback
+
+This is an operator procedure, **not a rolling upgrade**. Stop all daemons and
+other memory/task writers and all renderers (including hooks that can reach
+the database through a daemon) before migration. Keep them stopped until
+migration is complete and the guarded daemon is ready to serve; do not mix
+old writers or renderers with upgraded ones. The writer fence is operational,
+not an automatic guarantee of the schema.
+
+On the target database, use a **read-only aggregate** preflight that includes
+all owners and tombstones; it must not read bodies or alter any rows:
+
+```sql
+BEGIN READ ONLY;
+WITH keys AS (
+  SELECT valid_until,
+         (path <@ 'user.auto-load' OR path ~ 'projects.*{1}.auto-load.*') AS instruction,
+         (path ~ 'projects.*{1}' AND name = 'identity') AS anchor
+    FROM conversations.memory
+)
+SELECT count(*) FILTER (WHERE instruction) AS instruction_rows,
+       count(*) FILTER (WHERE anchor) AS identity_rows,
+       count(*) FILTER (WHERE instruction AND valid_until IS NOT NULL) AS expiring_instructions
+  FROM keys;
+COMMIT;
+```
+
+Apply the upgrade **only through transactional `rafikid migrate`** against the
+intended database. Running the up SQL in psql autocommit is unsupported and
+can continue after a preflight error. Migration 0084 refuses any preexisting
+protected key, including tombstones; incompatible instruction expiry reports
+`memory_instruction_no_expiry` and its count. If preflight finds rows or the
+migration refuses, stop and keep writers/renderers stopped. Obtain separate,
+explicit operator authorization to inspect the incompatible state and decide
+how to resolve it before a retry. There is no adoption, automatic conversion,
+re-keying, purging, or automatic repair.
+
+Before the native-memory cutover, capture and review effective requests for a
+managed child, an interactive session, and a child without memory tools, with
+the global hook installed. Check variants with and without native memory,
+with the hook, on resume, and with the daemon unavailable. Verify memory
+directions appear only once where eligible, the native `MEMORY.md` load is
+absent where it is disabled, and hook output lands in the intended message
+role. Keep the evidence and a native-memory rollback (re-enable the native
+setting) before changing settings. These Phase 5 checks and changes are manual
+operator work; toggling native memory does not fence database writers.
+
+`RAFIKI_DISABLE_MEMORY_AUTOLOAD=1` at guarded daemon startup disables new
+full-body consumption, identity matching and pending preview; index rendering
+remains available. Already-running and resumed eligible children retain their
+saved prompt artifacts. Use a fresh session for corrected text; restarting or
+resuming a child is not a purge or rewrite of its saved prompt. For rollback,
+stop the new writers and renderers first and turn off full-body rendering
+before permitting **any** old writer. Preserve pending and lifecycle state.
+The down migration refuses live protected rows and any recorded lifecycle
+state, including pending, review, rename, and stamped ordinary deletes. A
+manually applied down does not update migration bookkeeping; don't treat it
+as an automatic rollback. A verified backup restore or a separately approved
+operator decision may be required to recover safely.
 
 ## Project task ledgers
 

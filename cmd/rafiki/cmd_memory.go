@@ -5,13 +5,10 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"connectrpc.com/connect"
@@ -21,7 +18,6 @@ import (
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
-	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/table"
 )
@@ -38,7 +34,9 @@ reads the index.`,
 	cmd.AddCommand(newMemoryRenderCmd(), newMemoryTreeCmd(), newMemoryGetCmd(), newMemoryPutCmd(),
 		newMemoryDeleteCmd(), newMemoryBackfillCmd(), newMemoryStatusCmd(),
 		newMemoryPathsCmd(), newMemoryEditCmd(), newMemoryAppendCmd(), newMemoryVerifyCmd(),
-		newMemoryMoveCmd(), newMemoryCopyCmd(), newMemoryRemoveCmd())
+		newMemoryMoveCmd(), newMemoryCopyCmd(), newMemoryRemoveCmd(),
+		newMemoryPendingCmd(), newMemoryReviewCmd(true), newMemoryReviewCmd(false),
+		newMemoryIdentityCmd(), newMemoryTrashCmd(), newMemoryRestoreCmd(), newMemoryMoveTreeCmd())
 	return cmd
 }
 
@@ -262,13 +260,16 @@ func newMemoryDeleteCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, err = ep.control().DeleteMemory(cmdCtx(cmd),
+			resp, err := ep.control().DeleteMemory(cmdCtx(cmd),
 				connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: args[0], Name: args[1]}))
 			if err != nil {
 				return diagnoseConnectError(err, ep.describe)
 			}
-			fmt.Printf("deleted %s/%s\n", args[0], args[1])
-			return nil
+			if resp.Msg.GetReviewDisposition() == rafikiv1.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING {
+				return printMemoryStaged(cmd.OutOrStdout())
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s/%s\n", args[0], args[1])
+			return err
 		},
 	}
 }
@@ -421,8 +422,18 @@ func emitMemoryMutation(cmd *cobra.Command, resp memoryMutationResponse, verb st
 	if mode == outputJSON || mode == outputJSONL {
 		return emitProto(cmd.OutOrStdout(), resp, mode)
 	}
+	if receipt, ok := resp.(interface {
+		GetReviewDisposition() rafikiv1.MemoryReviewDisposition
+	}); ok && receipt.GetReviewDisposition() == rafikiv1.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING {
+		return printMemoryStaged(cmd.OutOrStdout())
+	}
 	row := resp.GetMemory()
 	_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s %s/%s\n", verb, row.GetPath(), row.GetName())
+	return err
+}
+
+func printMemoryStaged(w io.Writer) error {
+	_, err := fmt.Fprintln(w, "Saved. This entry takes effect only after the user approves it; tell the user.")
 	return err
 }
 
@@ -563,7 +574,7 @@ func newMemoryCopyCmd() *cobra.Command {
 }
 
 func newMemoryRemoveCmd() *cobra.Command {
-	var recursive bool
+	var recursive, liftCaps bool
 	var expectCount int32
 	cmd := &cobra.Command{Use: "rm -r <path> --expect-count N", Short: "Tombstone a memory subtree", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -575,9 +586,22 @@ func newMemoryRemoveCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := ep.control().DeleteMemoryTree(cmdCtx(cmd), connect.NewRequest(&rafikiv1.DeleteMemoryTreeRequest{Path: args[0], ExpectCount: &expectCount}))
+			client := ep.control()
+			req := &rafikiv1.DeleteMemoryTreeRequest{Path: args[0], ExpectCount: &expectCount}
+			if liftCaps {
+				// Older daemons can silently ignore this additive field on the
+				// existing write route. Require lifecycle support before sending it.
+				if _, err := client.ListMemoryTrash(cmdCtx(cmd), connect.NewRequest(&rafikiv1.ListMemoryTrashRequest{Limit: 1})); err != nil {
+					return memoryLifecycleRPCError(err, ep.describe)
+				}
+				req.LiftCaps = &liftCaps
+			}
+			resp, err := client.DeleteMemoryTree(cmdCtx(cmd), connect.NewRequest(req))
 			if err != nil {
 				return diagnoseConnectError(err, ep.describe)
+			}
+			if err := memoryConflicts("nothing deleted", resp.Msg.GetConflicts()); err != nil {
+				return err
 			}
 			w := cmd.OutOrStdout()
 			jsonOutput := mode == outputJSON || mode == outputJSONL
@@ -592,10 +616,10 @@ func newMemoryRemoveCmd() *cobra.Command {
 			if jsonOutput {
 				return nil
 			}
-			_, err = fmt.Fprintf(w, "deleted %d memories\n", resp.Msg.GetDeleted())
-			return err
+			return printMemoryReceipt(w, fmt.Sprintf("deleted %d memories", resp.Msg.GetDeleted()), resp.Msg.GetBatchId())
 		},
 	}
+	cmd.Flags().BoolVar(&liftCaps, "lift-caps", false, "request a named-human cap override")
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "remove all memories at or below the path")
 	cmd.Flags().Int32Var(&expectCount, "expect-count", 0, "required live memory count; list first with memory paths or memory tree")
 	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
@@ -608,186 +632,4 @@ func newMemoryRemoveCmd() *cobra.Command {
 		return nil
 	}
 	return cmd
-}
-
-type memoryProjectLookup func(context.Context, string) (*rafikiv1.MemoryProjectFacts, error)
-
-var errMemoryProjectFactsLimit = errors.New("workspace project facts exceed render limits")
-
-func newMemoryRenderCmd() *cobra.Command {
-	return newMemoryRenderCmdWithLookup(gatherMemoryProjectFacts)
-}
-
-func newMemoryRenderCmdWithLookup(lookup memoryProjectLookup) *cobra.Command {
-	var cwd, section, format string
-	var stats bool
-	cmd := &cobra.Command{
-		Use:   "render",
-		Short: "Preview the memory block for this working directory",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			prompt := format == "prompt"
-			if !prompt && format != "text" {
-				return fmt.Errorf("--format must be text or prompt")
-			}
-			if prompt && stats {
-				return fmt.Errorf("--stats cannot be used with --format prompt")
-			}
-			if section != "all" && section != "index" {
-				return fmt.Errorf("--section must be all or index")
-			}
-			if _, managed := os.LookupEnv("RAFIKI_CHILD_ID"); prompt && managed {
-				return nil
-			}
-			result, err := runMemoryRender(cmd, cwd, section, lookup)
-			if err != nil {
-				if !prompt {
-					return err
-				}
-				// SessionStart should never fail because the daemon is unavailable.
-				fmt.Fprintf(cmd.ErrOrStderr(), "memory render: %s\n", strings.Join(strings.Fields(err.Error()), " "))
-				return nil
-			}
-			out := cmd.OutOrStdout()
-			if prompt || !stats {
-				_, err = io.WriteString(out, result.GetText())
-				return err
-			}
-			return printMemoryRenderStats(out, result)
-		},
-	}
-	cmd.Flags().StringVar(&cwd, "cwd", "", "Directory to gather project facts from (default: current directory)")
-	cmd.Flags().StringVar(&section, "section", "all", "Section to print: all or index")
-	cmd.Flags().StringVar(&format, "format", "text", "Output format: text or prompt")
-	cmd.Flags().BoolVar(&stats, "stats", false, "Show project matching and size statistics")
-	return cmd
-}
-
-func runMemoryRender(cmd *cobra.Command, cwd, section string, lookup memoryProjectLookup) (*rafikiv1.RenderMemoryResponse, error) {
-	ep, err := newConnectEndpoint(cmd)
-	if err != nil {
-		return nil, err
-	}
-	ctx := cmdCtx(cmd)
-	req := &rafikiv1.RenderMemoryRequest{Section: section}
-	factsCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	req.Facts, err = waitMemoryProjectFacts(factsCtx, cwd, lookup)
-	cancel()
-	if err != nil {
-		// Never send a filesystem, subprocess, or other lookup diagnostic
-		// verbatim; the server can echo this field in the rendered block.
-		req.Facts = nil
-		switch {
-		case errors.Is(err, context.DeadlineExceeded):
-			req.FactsError = context.DeadlineExceeded.Error()
-		case errors.Is(err, context.Canceled):
-			req.FactsError = context.Canceled.Error()
-		case errors.Is(err, projectctx.ErrFactsGitOutputLimit):
-			req.FactsError = projectctx.ErrFactsGitOutputLimit.Error()
-		case errors.Is(err, projectctx.ErrRenderFactsUTF8):
-			req.FactsError = "workspace project facts contain invalid UTF-8"
-		case errors.Is(err, errMemoryProjectFactsLimit):
-			req.FactsError = errMemoryProjectFactsLimit.Error()
-		default:
-			req.FactsError = "could not gather workspace project facts"
-		}
-	}
-	// Leave room for the daemon's snapshot deadline without hanging the hook
-	// on a daemon that accepts the connection but never answers.
-	rpcCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	resp, err := ep.control().RenderMemory(rpcCtx, connect.NewRequest(req))
-	if err != nil {
-		return nil, diagnoseConnectError(err, ep.describe)
-	}
-	return resp.Msg, nil
-}
-
-// A filesystem syscall may not observe cancellation. Keep the slot until the
-// lookup actually returns, so repeated in-process commands cannot accumulate
-// stuck workers. A short-lived hook can exit without joining a stuck syscall.
-var memoryProjectLookupSlot = make(chan struct{}, 1)
-
-func waitMemoryProjectFacts(ctx context.Context, cwd string, lookup memoryProjectLookup) (*rafikiv1.MemoryProjectFacts, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	select {
-	case memoryProjectLookupSlot <- struct{}{}:
-	default:
-		return nil, errors.New("local project facts lookup is busy")
-	}
-
-	type result struct {
-		facts *rafikiv1.MemoryProjectFacts
-		err   error
-	}
-	done := make(chan result, 1)
-	go func() {
-		r := result{err: ctx.Err()}
-		if r.err == nil {
-			r.facts, r.err = lookup(ctx, cwd)
-		}
-		<-memoryProjectLookupSlot
-		done <- r
-	}()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case r := <-done:
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return r.facts, r.err
-	}
-}
-
-func gatherMemoryProjectFacts(ctx context.Context, cwd string) (*rafikiv1.MemoryProjectFacts, error) {
-	abs, err := filepath.Abs(cwd)
-	if err != nil {
-		return nil, err
-	}
-	f, err := projectctx.LoadFacts(ctx, abs)
-	if err != nil {
-		return nil, err
-	}
-	if err := projectctx.ValidateRenderFacts(f); err != nil {
-		if errors.Is(err, projectctx.ErrRenderFactsUTF8) {
-			return nil, err
-		}
-		return nil, errMemoryProjectFactsLimit
-	}
-	facts := &rafikiv1.MemoryProjectFacts{
-		Cwd: f.Cwd, InGit: f.InGit, GitToplevel: f.GitToplevel,
-		MainCheckout: f.MainCheckout, GitConfigProject: f.GitConfigProject,
-	}
-	for _, remote := range f.Remotes {
-		facts.Remotes = append(facts.Remotes, &rafikiv1.MemoryProjectRemote{Name: remote.Name, Url: remote.URL})
-	}
-	for _, marker := range f.Markers {
-		facts.Markers = append(facts.Markers, &rafikiv1.MemoryProjectMarker{Dir: marker.Dir, File: marker.File, Slug: marker.Slug})
-	}
-	return facts, nil
-}
-
-func printMemoryRenderStats(out io.Writer, result *rafikiv1.RenderMemoryResponse) error {
-	var b strings.Builder
-	if text := result.GetText(); text != "" {
-		b.WriteString(text)
-		b.WriteString("\n\n")
-	}
-	project := result.GetProject()
-	if project == "" {
-		project = "none"
-	}
-	fmt.Fprintf(&b, "Project: %s\nRule: %s\n", project, result.GetRule())
-	for _, problem := range result.GetProblems() {
-		fmt.Fprintf(&b, "Problem: %s\n", problem)
-	}
-	s := result.GetStats()
-	fmt.Fprintf(&b, "Total bytes: %d / %d\nIndex bytes: %d / %d\nDirectory bytes: %d\nIndex entries: %d\nIndex omitted: %d\nTokens (estimate): %d\n",
-		s.GetTotalBytes(), s.GetBudgetBytes(), s.GetIndexBytes(), s.GetIndexBudgetBytes(),
-		s.GetDirectoryBytes(), s.GetIndexEntries(), s.GetIndexOmitted(), s.GetEstimatedTokens())
-	_, err := io.WriteString(out, b.String())
-	return err
 }

@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+
+	"connectrpc.com/connect"
+	"github.com/spf13/cobra"
+	"google.golang.org/protobuf/proto"
+
+	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/rpcreason"
+	"go.graveland.dev/rafiki/pkg/table"
+)
+
+func memoryLifecycleRPCError(err error, endpoint string) error {
+	if connect.CodeOf(err) == connect.CodeUnimplemented {
+		return fmt.Errorf("upgrade the daemon for this memory operation: %w", err)
+	}
+	if rpcreason.Reason(err) == protocol.ErrMemoryStaleReview {
+		return fmt.Errorf("review proof is stale; run 'rafiki memory pending' and review again before deciding: %w", err)
+	}
+	return diagnoseConnectError(err, endpoint)
+}
+
+// All new verbs validate their arguments before resolving a profile or dialing.
+// One call only: never retry an ambiguous mutation or fall back to an older RPC.
+func callMemoryLifecycle[Req, Resp any](cmd *cobra.Command, req *Req, call func(rafikiv1connect.ControlClient, context.Context, *connect.Request[Req]) (*connect.Response[Resp], error)) (*Resp, error) {
+	ep, err := newConnectEndpoint(cmd)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := call(ep.control(), cmdCtx(cmd), connect.NewRequest(req))
+	if err != nil {
+		return nil, memoryLifecycleRPCError(err, ep.describe)
+	}
+	return resp.Msg, nil
+}
+
+func memoryLifecycleReceipt(cmd *cobra.Command, mode outputMode, msg proto.Message, receipt, batch string) error {
+	if mode == outputJSON || mode == outputJSONL {
+		return emitProto(cmd.OutOrStdout(), msg, mode)
+	}
+	return printMemoryReceipt(cmd.OutOrStdout(), receipt, batch)
+}
+
+func printMemoryReceipt(w io.Writer, receipt, batch string) error {
+	if batch != "" {
+		receipt += fmt.Sprintf(" (batch %s)", batch)
+	}
+	_, err := fmt.Fprintln(w, receipt)
+	return err
+}
+
+func memoryConflicts(outcome string, conflicts []*pb.MemoryConflict) error {
+	if len(conflicts) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString(outcome)
+	for _, c := range conflicts {
+		kind := strings.ToLower(strings.TrimPrefix(c.GetKind().String(), "MEMORY_CONFLICT_KIND_"))
+		fmt.Fprintf(&b, "\n  %s", kind)
+		if c.GetPath() != "" || c.GetName() != "" {
+			fmt.Fprintf(&b, " %q", c.GetPath()+"/"+c.GetName())
+		}
+		if c.GetId() != "" {
+			fmt.Fprintf(&b, " (%q)", c.GetId())
+		}
+	}
+	return errors.New(b.String())
+}
+
+func memoryPageFlags(cmd *cobra.Command, limit *int32, token *string) {
+	cmd.Flags().Int32Var(limit, "page-size", 0, "rows per page (default and maximum 50)")
+	cmd.Flags().StringVar(token, "page-token", "", "return the next page for the same query")
+}
+
+func printMemoryContinuation(w io.Writer, next string) error {
+	if next == "" {
+		return nil
+	}
+	_, err := fmt.Fprintf(w, "Next page: repeat with --page-token %s\n", next)
+	return err
+}
+
+func memoryProposalKind(p *pb.PendingMemory) string {
+	if p.GetPendingDelete() {
+		return "delete"
+	}
+	if p.GetLiveBody() == p.GetPendingBody() {
+		return "no text change"
+	}
+	return "save"
+}
+
+func newMemoryPendingCmd() *cobra.Command {
+	var limit int32
+	var token string
+	cmd := &cobra.Command{Use: "pending", Short: "Review pending instructions and their exact approval proof", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			mode, color, err := outputOpts(cmd)
+			if err != nil {
+				return err
+			}
+			resp, err := callMemoryLifecycle(cmd, &pb.ListPendingMemoriesRequest{Limit: limit, PageToken: token}, rafikiv1connect.ControlClient.ListPendingMemories)
+			if err != nil {
+				return err
+			}
+			w := cmd.OutOrStdout()
+			if mode == outputJSON || mode == outputJSONL {
+				return emitProto(w, resp, mode)
+			}
+			tb := table.New(w, table.Options{Color: color})
+			tb.Header(dimHeader(color, "ID", "KEY", "CHANGE", "GENERATION", "PENDING SHA256", "LIVE SHA256")...)
+			for _, p := range resp.GetPending() {
+				tb.Row(p.GetId(), p.GetPath()+"/"+p.GetName(), memoryProposalKind(p), strconv.FormatInt(p.GetReviewGeneration(), 10), p.GetPendingSha256(), p.GetLiveSha256())
+			}
+			if err := tb.Render(); err != nil {
+				return err
+			}
+			for _, p := range resp.GetPending() {
+				// Quote exact bytes visibly, including whitespace and terminal escapes.
+				body := strconv.Quote(p.GetPendingBody())
+				if p.GetPendingDelete() {
+					body = "(delete)"
+				}
+				if _, err := fmt.Fprintf(w, "\n%s\n  Live:    %q\n  Pending: %s\n", p.GetId(), p.GetLiveBody(), body); err != nil {
+					return err
+				}
+			}
+			return printMemoryContinuation(w, resp.GetNextPageToken())
+		}}
+	memoryPageFlags(cmd, &limit, &token)
+	return cmd
+}
+
+func newMemoryReviewCmd(approve bool) *cobra.Command {
+	verb, done := "reject", "rejected"
+	if approve {
+		verb, done = "approve", "approved"
+	}
+	var generation int64
+	var pendingSHA, liveSHA string
+	cmd := &cobra.Command{Use: verb + " ID --generation N --pending-sha256 SHA --live-sha256 SHA", Short: "Decide a reviewed proposal using its exact proof", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if args[0] == "" || generation <= 0 {
+				return fmt.Errorf("ID must not be empty and --generation must be positive")
+			}
+			if !memorySHA256(pendingSHA) || !memorySHA256(liveSHA) {
+				return fmt.Errorf("--pending-sha256 and --live-sha256 must each be 64 lowercase hex characters from memory pending")
+			}
+			mode, _, err := outputOpts(cmd)
+			if err != nil {
+				return err
+			}
+			receipt := done + " proposal " + args[0]
+			if approve {
+				resp, err := callMemoryLifecycle(cmd, &pb.ApproveMemoryRequest{Id: args[0], ExpectReviewGeneration: generation, ExpectPendingSha256: pendingSHA, ExpectLiveSha256: liveSHA}, rafikiv1connect.ControlClient.ApproveMemory)
+				if err != nil {
+					return err
+				}
+				return memoryLifecycleReceipt(cmd, mode, resp, receipt, resp.GetBatchId())
+			}
+			resp, err := callMemoryLifecycle(cmd, &pb.RejectMemoryRequest{Id: args[0], ExpectReviewGeneration: generation, ExpectPendingSha256: pendingSHA, ExpectLiveSha256: liveSHA}, rafikiv1connect.ControlClient.RejectMemory)
+			if err != nil {
+				return err
+			}
+			return memoryLifecycleReceipt(cmd, mode, resp, receipt, "")
+		}}
+	cmd.Flags().Int64Var(&generation, "generation", 0, "review generation from memory pending")
+	cmd.Flags().StringVar(&pendingSHA, "pending-sha256", "", "pending digest from memory pending")
+	cmd.Flags().StringVar(&liveSHA, "live-sha256", "", "live digest from memory pending")
+	for _, flag := range []string{"generation", "pending-sha256", "live-sha256"} {
+		_ = cmd.MarkFlagRequired(flag)
+	}
+	return cmd
+}
+
+func memorySHA256(s string) bool {
+	if len(s) != 64 || s != strings.ToLower(s) {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func newMemoryIdentityCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "identity", Short: "Manage project identity associations"}
+	var dirs, remotes []string
+	put := &cobra.Command{Use: "put SLUG [--dir ENTRY]... [--remote REMOTE]...", Short: "Replace all identity associations (no options clears them)", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mode, _, err := outputOpts(cmd)
+			if err != nil {
+				return err
+			}
+			resp, err := callMemoryLifecycle(cmd, &pb.PutProjectIdentityRequest{Slug: args[0], Dirs: dirs, Remotes: remotes}, rafikiv1connect.ControlClient.PutProjectIdentity)
+			if err != nil {
+				return err
+			}
+			return memoryLifecycleReceipt(cmd, mode, resp, "replaced identity associations for "+args[0], "")
+		}}
+	put.Flags().StringArrayVar(&dirs, "dir", nil, "machine:/absolute/path or *:/absolute/path (repeatable)")
+	put.Flags().StringArrayVar(&remotes, "remote", nil, "remote URL, SCP-style remote, or canonical key (repeatable)")
+	cmd.AddCommand(put)
+	return cmd
+}
+
+func newMemoryTrashCmd() *cobra.Command {
+	var batch, token string
+	var limit int32
+	cmd := &cobra.Command{Use: "trash [--batch ID]", Short: "List recorded memory tombstones", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			mode, color, err := outputOpts(cmd)
+			if err != nil {
+				return err
+			}
+			req := &pb.ListMemoryTrashRequest{Limit: limit, PageToken: token}
+			if cmd.Flags().Changed("batch") {
+				if batch == "" {
+					return fmt.Errorf("--batch must not be empty")
+				}
+				req.BatchId = &batch
+			}
+			resp, err := callMemoryLifecycle(cmd, req, rafikiv1connect.ControlClient.ListMemoryTrash)
+			if err != nil {
+				return err
+			}
+			w := cmd.OutOrStdout()
+			if mode == outputJSON || mode == outputJSONL {
+				return emitProto(w, resp, mode)
+			}
+			tb := table.New(w, table.Options{Color: color})
+			tb.Header(dimHeader(color, "ID", "PATH", "NAME", "BATCH", "DELETED AT", "MOVE SOURCE")...)
+			for _, row := range resp.GetEntries() {
+				tb.Row(row.GetId(), row.GetPath(), row.GetName(), row.GetBatchId(), formatSavedAt(row.GetDeletedAt()), strconv.FormatBool(row.GetMoveTombstone()))
+			}
+			if err := tb.Render(); err != nil {
+				return err
+			}
+			return printMemoryContinuation(w, resp.GetNextPageToken())
+		}}
+	cmd.Flags().StringVar(&batch, "batch", "", "show only this delete batch")
+	memoryPageFlags(cmd, &limit, &token)
+	return cmd
+}
+
+func newMemoryRestoreCmd() *cobra.Command {
+	var batch, as string
+	var selected []string
+	cmd := &cobra.Command{Use: "restore ID [--as PATH/NAME] | restore --batch ID [--select ID]...", Short: "Restore a recorded tombstone or a batch atomically", Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			req := &pb.RestoreMemoryRequest{}
+			if cmd.Flags().Changed("batch") {
+				if batch == "" || len(args) != 0 || cmd.Flags().Changed("as") {
+					return fmt.Errorf("--batch requires a nonempty batch ID and forbids a positional ID and --as")
+				}
+				for _, id := range selected {
+					if id == "" {
+						return fmt.Errorf("--select must not be empty")
+					}
+				}
+				req.Target = &pb.RestoreMemoryRequest_BatchId{BatchId: batch}
+				req.SelectedIds = selected
+			} else {
+				if len(args) != 1 || args[0] == "" || cmd.Flags().Changed("select") {
+					return fmt.Errorf("restore requires one nonempty ID, or --batch ID; --select requires --batch")
+				}
+				req.Target = &pb.RestoreMemoryRequest_Id{Id: args[0]}
+				if cmd.Flags().Changed("as") {
+					path, name, ok := strings.Cut(as, "/")
+					if !ok || path == "" || name == "" {
+						return fmt.Errorf("--as must be PATH/NAME")
+					}
+					req.RestoreAsPath, req.RestoreAsName = &path, &name
+				}
+			}
+			mode, _, err := outputOpts(cmd)
+			if err != nil {
+				return err
+			}
+			resp, err := callMemoryLifecycle(cmd, req, rafikiv1connect.ControlClient.RestoreMemory)
+			if err != nil {
+				return err
+			}
+			if err := memoryConflicts("nothing restored", resp.GetConflicts()); err != nil {
+				return err
+			}
+			return memoryLifecycleReceipt(cmd, mode, resp, fmt.Sprintf("restored %d memories", resp.GetRestored()), resp.GetBatchId())
+		}}
+	cmd.Flags().StringVar(&batch, "batch", "", "restore a recorded delete batch")
+	cmd.Flags().StringVar(&as, "as", "", "restore one memory under a different PATH/NAME")
+	cmd.Flags().StringArrayVar(&selected, "select", nil, "restore only this ID from the batch (repeatable)")
+	return cmd
+}
+
+func newMemoryMoveTreeCmd() *cobra.Command {
+	var undo string
+	var count int64
+	var lift bool
+	cmd := &cobra.Command{Use: "move-tree FROM TO [--expect-count N] [--lift-caps] | move-tree --undo BATCH", Short: "Atomically rename a subtree or undo an unchanged rename", Args: cobra.MaximumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			req := &pb.MoveMemoryTreeRequest{}
+			if cmd.Flags().Changed("undo") {
+				if undo == "" || len(args) != 0 || cmd.Flags().Changed("expect-count") || cmd.Flags().Changed("lift-caps") {
+					return fmt.Errorf("--undo requires a nonempty batch ID without paths, --expect-count, or --lift-caps")
+				}
+				req.InverseBatchId = undo
+			} else {
+				if len(args) != 2 || args[0] == "" || args[1] == "" {
+					return fmt.Errorf("move-tree requires FROM TO or --undo BATCH")
+				}
+				req.Source, req.Destination = args[0], args[1]
+				if cmd.Flags().Changed("expect-count") {
+					if count < 0 {
+						return fmt.Errorf("--expect-count must be nonnegative")
+					}
+					req.ExpectCount = &count
+				}
+				if lift {
+					req.LiftCaps = &lift
+				}
+			}
+			mode, _, err := outputOpts(cmd)
+			if err != nil {
+				return err
+			}
+			resp, err := callMemoryLifecycle(cmd, req, rafikiv1connect.ControlClient.MoveMemoryTree)
+			if err != nil {
+				return err
+			}
+			if resp.ActualCount != nil {
+				return fmt.Errorf("count mismatch: expected %d, actual %d live memories and tasks; nothing moved", count, resp.GetActualCount())
+			}
+			if err := memoryConflicts("nothing moved", resp.GetConflicts()); err != nil {
+				return err
+			}
+			if mode != outputJSON && mode != outputJSONL {
+				for _, warning := range resp.GetWarnings() {
+					fmt.Fprintln(cmd.ErrOrStderr(), "warning:", warning)
+				}
+			}
+			return memoryLifecycleReceipt(cmd, mode, resp, fmt.Sprintf("moved %d memories and %d tasks", resp.GetMovedMemories(), resp.GetMovedTasks()), resp.GetBatchId())
+		}}
+	cmd.Flags().StringVar(&undo, "undo", "", "undo an unchanged rename batch (named human only)")
+	cmd.Flags().Int64Var(&count, "expect-count", 0, "confirm the combined live memory and task count, including zero")
+	cmd.Flags().BoolVar(&lift, "lift-caps", false, "request a named-human cap override")
+	return cmd
+}
