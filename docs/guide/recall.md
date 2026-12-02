@@ -134,10 +134,12 @@ Project matching takes the first applicable rule in this release:
 4. **Directory name (rule 6):** Use the main checkout's basename in Git, or the
    working directory's basename outside Git.
 
-If facts could not be gathered, the block reports the lookup problem and only
-indexes `user.*`. Use `--cwd DIR` to preview another directory, `--section index`
-for just the index and any truncation notice, and `--stats` to see the match and
-size breakdown for the full block, including estimated tokens.
+`rafiki memory render` waits up to three seconds for local project discovery.
+If discovery times out or otherwise fails, rendering proceeds with only
+`user.*` memories and the block reports the lookup problem. Use `--cwd DIR` to
+preview another directory, `--section index` for just the index and any
+truncation notice, and `--stats` to see the match and size breakdown for the
+full block, including estimated tokens.
 
 For a standalone Claude Code session, add this SessionStart hook to
 `~/.claude/settings.json`:
