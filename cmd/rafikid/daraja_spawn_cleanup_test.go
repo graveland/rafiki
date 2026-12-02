@@ -163,7 +163,7 @@ func testDarajaRelaunchCleanup(t *testing.T, mode string) {
 	ctrl.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Cwd: root, Status: protocol.StatusExited, SessionID: "old-session", Labels: map[string]string{"rafiki/executor": execID, "owner": "relaunch-test"}, ExecutorSet: []string{execID}})
 	queued, err := ctrl.inboxStore.Accept(t.Context(), inbox.Inbound{ChildID: id, Text: "preserved queued work"})
 	ck.NoError(err)
-	var spawnCtx context.Context = reqCtx
+	spawnCtx := reqCtx
 	var observe *observeCanceledSpawnContext
 	var successor uint64
 	if strings.HasSuffix(mode, "-successor") {
