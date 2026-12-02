@@ -948,7 +948,7 @@ call at all — and is described under "Owner isolation between users" below.
 | `MoveMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Atomically copy the source to an unused destination and tombstone it. Optional `expect_source_id` is a UUID checked against the locked live source; a different or missing source returns `CodeFailedPrecondition` without moving anything. A malformed or empty supplied ID and invalid destinations return `CodeInvalidArgument`. Without the guard, a missing source returns `CodeNotFound`. An occupied destination returns `CodeAlreadyExists`. |
 | `CopyMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Copy the source to an unused destination, leaving the source intact. A missing source is `CodeNotFound`, an invalid destination is `CodeInvalidArgument`, and an occupied destination is `CodeAlreadyExists`. |
 | `DeleteMemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Child credentials receive `PermissionDenied`; the coarse owner-scoped policy is not a grant to delete a tree. Requires a non-empty valid `path` and explicit nonnegative `expect_count` (zero allowed); otherwise `CodeInvalidArgument`. In one transaction, select and lock the caller's live (not tombstoned) rows at or below the path. On a count match, tombstone exactly those rows by ID and return `deleted`. Concurrent inserts outside the selection are not counted or removed. On mismatch, `deleted` is zero and `actual_count` is present, even when zero; this is a normal RPC response. Successful zero deletion has no `actual_count`. The mismatch count is `int64` to represent live counts above the `int32` confirmation range. Overlapping operations by the same owner can deadlock; PostgreSQL rolls back one whole transaction and the caller receives an error. The count is not a revision token: it cannot detect a same-count change committed before the operation. |
-| `DeleteMemories` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Tombstone the caller's live entries among the supplied IDs and return the number removed. Unknown, malformed and foreign IDs are ignored. |
+| `DeleteMemories` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Tombstone the caller's live entries among the supplied IDs and return the number removed. Unknown, malformed and foreign IDs are ignored. Agent calls are capped and refuse a batch containing protected keys; see [Bulk delete admission](#bulk-delete-admission). |
 | `ListPendingMemories` | unary · namedUser | exempt — strict named owner in handler | Page that owner's pending proposals, with both exact bodies and the proof needed to decide. |
 | `ApproveMemory` / `RejectMemory` | unary · namedUser | exempt — strict named owner in handler | Approve or reject one exact proposal. A stale proof must be refreshed and confirmed again, not retried. |
 | `PutProjectIdentity` | unary · namedUser | exempt — strict named owner in handler | Replace both mapping lists for a project, including clearing either list. |
@@ -1228,6 +1228,28 @@ overwrites the actor from verified identity and lineage on **every** delete call
 ordinary or lifted. The adapter must not trust a pre-existing actor marker.
 The review/identity port instead receives the named human actor bound by its
 handler. No new request accepts an actor or owner override.
+
+##### Bulk delete admission
+
+A child or top-level agent may delete at most 25 memory IDs per bulk call. This
+is a per-call cap, not a rate limit. The guarded legacy backend bounds the
+submitted list to 25 entries (including duplicates). It classifies the locked
+live rows owned by the caller before deleting any of them: an instruction,
+project identity anchor, reserved key, or pending proposal refuses the whole
+agent batch. In particular, bulk delete never stages instruction deletions;
+use a single-key delete to propose one. Unknown, malformed and foreign IDs do
+not reveal or mutate other rows.
+
+With the lifecycle delete adapter installed, the contract is 25 **distinct**
+IDs per agent bulk call and a cap of 25 exact affected rows for a tree delete
+or move (counting tasks too for moves). A child still cannot delete or move a
+tree. Only a named human may explicitly lift the applicable cap with
+`lift_caps: true`; absent or false leaves it in force. A lift does not bypass
+ownership, protected-key rules or the pending lock: touching a pending row
+refuses the entire human batch too. These are requirements on the lifecycle
+adapter, not capabilities of the legacy handler. Its mounted acceptance tests
+must prove the distinct-ID boundary, whole-batch refusal, and authorized lift
+against the actual committed rows and observer, not merely an RPC fixture.
 
 Stop all daemons and other memory/task writers before upgrade and keep them stopped
 until migration and guarded startup are complete. Never run pre-guard writers against
