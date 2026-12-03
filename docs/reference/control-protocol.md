@@ -235,6 +235,14 @@ HTTP-200 end-of-stream error, so a connect-go streaming client surfaces the
 a unary request keeps the HTTP-400 JSON form. Every refusal — stream or unary —
 still carries `Rafiki-Protocol: 4`.
 
+**Executor provider relay capability.** `Rafiki-Provider-Relay: 1` is optional
+Connect metadata on the executor’s existing `Describe` response and a marker
+on provider-only `Proxy` requests. It does not change any protobuf message,
+Control RPC or epoch. A same-epoch executor without that capability may still
+connect and provide generic tools/MCP, but receives no provider credentials
+or prompts. Upgrade both ends when using `via_executor` providers. See
+[the executor protocol](executor-protocol.md#describe).
+
 **Connect (client side).** The Go transport (`checkDaemonEpoch`) and the
 Python SDK both check the response's `Rafiki-Protocol`: a response without it
 (an old daemon) or with another value fails with a **terminal**

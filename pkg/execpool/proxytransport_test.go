@@ -3,6 +3,7 @@
 package execpool
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+
 	"go.graveland.dev/rafiki/pkg/executor"
+	"go.graveland.dev/rafiki/pkg/executorpb"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -189,21 +193,92 @@ func TestProxyTransportConcurrentRoundTripsDoNotRace(t *testing.T) {
 	wg.Wait()
 }
 
+// legacyProviderRelayPeer speaks the same RPC schema but lacks the capability
+// header. Count RPCs, not just upstream requests: no provider start, including
+// its credential headers, may be sent to this peer.
+type legacyProviderRelayPeer struct {
+	*executor.Server
+	proxyCalls atomic.Int32
+}
+
+func (p *legacyProviderRelayPeer) Describe(ctx context.Context, req *connect.Request[executorpb.DescribeRequest]) (*connect.Response[executorpb.DescribeResponse], error) {
+	resp, err := p.Server.Describe(ctx, req)
+	if err == nil {
+		resp.Header().Del("Rafiki-Provider-Relay")
+	}
+	return resp, err
+}
+
+func (p *legacyProviderRelayPeer) Proxy(ctx context.Context, stream *connect.BidiStream[executorpb.ProxyRequest, executorpb.ProxyResponse]) error {
+	p.proxyCalls.Add(1)
+	return p.Server.Proxy(ctx, stream)
+}
+
 func TestProviderProxyTransportRequiresRedirectProtectionOnLiveConnection(t *testing.T) {
-	c := assert.NewCollecting(t)
-	var seen atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { seen.Add(1); w.WriteHeader(204) }))
+	c := assert.NewAborting(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }))
 	defer upstream.Close()
-	p, id := proxyPoolFixture(t, map[string]string{"test": upstream.URL})
-	hc := &http.Client{Transport: NewProviderProxyTransport(p, id, "test")}
+	const id = "exec-provider-reconnect"
+	p := New(newFakeStore(id))
+	p.healthInterval = time.Hour
+	opts := executor.Options{Root: t.TempDir(), NoLSP: true, Proxies: map[string]string{"test": upstream.URL}}
+	supported, err := joinViaUpgradeConn(t, p, executor.NewServer(opts))
+	c.NoError(err, "join supported peer")
+	waitFor(t, 5*time.Second, "supported peer", func() bool { return len(p.Live()) == 1 })
+	hc := &http.Client{Transport: NewProviderProxyTransport(p, id, "test"), Timeout: 10 * time.Second}
 	resp, err := hc.Post("http://relay.invalid/messages", "text/plain", strings.NewReader("synthetic"))
-	c.Require().NoError(err)
+	c.NoError(err)
 	resp.Body.Close()
-	c.Eq(int32(1), seen.Load(), "peer advertisement and scoped request succeed")
-	p.mu.Lock()
-	p.live[id].providerRelay = false
-	p.mu.Unlock()
-	_, err = hc.Post("http://relay.invalid/messages", "text/plain", strings.NewReader("synthetic"))
+	c.Eq(204, resp.StatusCode, "supported peer works")
+
+	// The transport has selected a capable peer and sent its ProxyStart by
+	// the first body read. Replace the live connection under the same ID
+	// at that exact point, not via a timing race. It must never switch peers.
+	legacy := &legacyProviderRelayPeer{Server: executor.NewServer(opts)}
+	p.mu.RLock()
+	original := p.live[id]
+	p.mu.RUnlock()
+	c.True(original != nil, "initial peer is live")
+	body := &onFirstRelayRead{Reader: strings.NewReader("synthetic prompt"), first: func() {
+		c.NoError(supported.Close(), "close pinned peer")
+		waitFor(t, 5*time.Second, "supported peer disconnected", func() bool { return p.Parked(id) })
+		c.NoError(joinViaUpgrade(t, p, legacy), "join legacy replacement")
+		waitFor(t, 5*time.Second, "legacy connection to replace supported peer", func() bool {
+			p.mu.RLock()
+			defer p.mu.RUnlock()
+			return p.live[id] != nil && p.live[id] != original
+		})
+	}}
+	resp, err = hc.Post("http://relay.invalid/messages", "text/plain", body)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	c.Error(err, "the pinned connection closed; request must not move to its replacement")
+	c.Nil(body.first, "reconnect ran at the body-read boundary")
+	c.Eq(int32(0), legacy.proxyCalls.Load(), "legacy replacement received no RPC")
+
+	_, err = hc.Post("http://relay.invalid/messages", "text/plain", strings.NewReader("synthetic prompt"))
 	c.ErrorContains(err, "must be upgraded for provider relay redirect protection")
-	c.Eq(int32(1), seen.Load(), "older executor receives no request")
+	c.Eq(int32(0), legacy.proxyCalls.Load(), "old same-epoch peer never receives a provider RPC")
+
+	generic := &http.Client{Transport: NewProxyTransport(p, id, "test"), Timeout: 5 * time.Second}
+	resp, err = generic.Get("http://relay.invalid/mcp")
+	c.NoError(err)
+	resp.Body.Close()
+	c.Eq(204, resp.StatusCode, "generic proxy does not require the provider capability")
+	c.Eq(int32(1), legacy.proxyCalls.Load())
+}
+
+type onFirstRelayRead struct {
+	io.Reader
+	first func()
+}
+
+func (r *onFirstRelayRead) Read(p []byte) (int, error) {
+	if r.first != nil {
+		f := r.first
+		r.first = nil
+		f()
+	}
+	return r.Reader.Read(p)
 }

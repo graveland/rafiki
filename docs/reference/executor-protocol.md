@@ -468,7 +468,10 @@ that same header on `Describe`. Daemons require it on the live connection
 before sending a provider request. The executor rejects cross-origin redirects
 for both TCP and Unix proxy bases, including foreign Locations on streamed
 requests it cannot replay, with a redacted failed-precondition error. Generic
-MCP and Docker requests do not opt into this provider policy.
+MCP and Docker requests do not opt into this provider policy. This is an
+optional Connect metadata capability, not a protobuf or epoch change. Check
+and client selection use the same live connection; a replacement connection
+must advertise its own capability before it receives any provider data.
 
 ### Health
 

@@ -2,12 +2,13 @@ package executor
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/multigres/testkit/assert"
+	"golang.org/x/sys/unix"
 )
 
 // hasStandaloneLine reports whether s contains a line exactly equal to want.
@@ -31,8 +32,11 @@ func TestJobSessionHasNoControllingTerminal(t *testing.T) {
 	r := newJobRegistry(t.TempDir(), t.TempDir(), defaultJobBudget)
 	t.Cleanup(func() { r.releaseWorkspace("ws-tty") })
 
-	handle, err := r.start(`if : </dev/tty 2>/dev/null; then echo TTY; else echo NOTTY; fi`,
-		"h-tty", "ws-tty", "", "")
+	dir := t.TempDir()
+	// Keep the shell alive until the test has sampled its SID. A short
+	// /dev/tty probe can otherwise exit and be reaped before Getsid.
+	handle, err := r.start(`while [ ! -f release ]; do sleep .01; done; if : </dev/tty 2>/dev/null; then echo TTY; else echo NOTTY; fi`,
+		"h-tty", "ws-tty", dir, "")
 	c.NoError(err, "start")
 
 	// The /dev/tty probe cannot tell Setsid from Setpgid when THIS process has
@@ -44,12 +48,14 @@ func TestJobSessionHasNoControllingTerminal(t *testing.T) {
 	j := r.jobs[handle]
 	r.mu.Unlock()
 	pid := j.cmd.Process.Pid
-	sid, err := syscall.Getsid(pid)
+	sid, err := unix.Getsid(pid)
 	c.NoError(err, "Getsid(job pid %d)", pid)
 	c.Eq(pid, sid, "job must be a session leader (its session id should equal its pid)")
-	selfSid, err := syscall.Getsid(os.Getpid())
+	selfSid, err := unix.Getsid(os.Getpid())
 	c.NoError(err, "Getsid(self)")
 	c.False(sid == selfSid, "job shares the test process's session (sid %d); it did not start a new session", sid)
+
+	c.NoError(os.WriteFile(filepath.Join(dir, "release"), nil, 0o600), "release probe")
 
 	// Read until exited — a test may loop on a short sleep here; the
 	// no-polling rule is for production code.
