@@ -9,12 +9,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -145,6 +148,53 @@ func requireLifecycleRegistry(t *testing.T, d *daemon) {
 		}
 	}
 	t.Fatal("lifecycle daemon did not report loading exactly [anthropic]")
+}
+
+// TestMemoryLifecycleIsolationDirectDial is the permanent OS-boundary
+// check. The adjacent sender fallback test covers actual daemon wiring; an
+// explicit transport here keeps the kernel proof independent of both sender
+// policy and Go's process-wide ProxyFromEnvironment cache.
+func TestMemoryLifecycleIsolationDirectDial(t *testing.T) {
+	requireLifecycleScratch(t)
+	const authority = "192.0.2.1:443" // TEST-NET-1; never the address of a real provider.
+	var connects atomic.Int32
+	deny := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != authority {
+			t.Error("proxy control did not receive the expected TEST-NET CONNECT")
+		} else {
+			connects.Add(1)
+		}
+		http.Error(w, "synthetic CONNECT denied", http.StatusForbidden)
+	}))
+	defer deny.Close()
+	c := assert.NewAborting(t)
+	proxyURL, err := url.Parse(deny.URL)
+	c.NoError(err)
+
+	attempt := func(proxy func(*http.Request) (*url.URL, error)) error {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		tr := &http.Transport{Proxy: proxy}
+		defer tr.CloseIdleConnections()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+authority, nil)
+		c.NoError(err)
+		resp, err := (&http.Client{Transport: tr}).Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+
+	direct := attempt(nil)
+	var dial *net.OpError
+	c.True(errors.As(direct, &dial) && dial.Op == "dial" && dial.Addr != nil && dial.Addr.String() == authority && errors.Is(direct, syscall.ENETUNREACH), "expected direct TEST-NET dial to fail with ENETUNREACH, got %v", direct)
+	c.Eq(int32(0), connects.Load(), "direct dial must bypass the witness")
+	throughProxy := attempt(http.ProxyURL(proxyURL))
+	c.Error(throughProxy)
+	c.False(errors.Is(throughProxy, syscall.ENETUNREACH), "proxy denial must not look like isolation")
+	c.Eq(int32(1), connects.Load(), "proxy-enabled sensitivity control must attempt CONNECT")
+	t.Logf("TEST-NET direct: %v; proxy control: %v (1 CONNECT)", direct, throughProxy)
 }
 
 // This contract depends on the explicit-registry product fix. Unlike the

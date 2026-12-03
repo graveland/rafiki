@@ -36,17 +36,15 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// mcpToolNames is the exact surface the MCP face must expose: the
-// agent-control blueprints (cmd/rafikid/mcp_face.go's mcpBlueprints), no more
-// and no fewer. ListTools must agree with this list exactly. The daemon under
-// test is DB-backed, so recall is wired (startRecall runs unconditionally on
+// mcpSharedToolNames is the common part of the exact user and child inventories.
+// The daemon under test is DB-backed, so recall is wired (startRecall runs unconditionally on
 // a pool) and the shared recall/memory tools materialize. With no
 // [embeddings]/[summaries] config they answer BM25-only, which still makes
 // them real tools. The same DB is why the five sandbox tools materialize: the
 // sandbox verbs need only the sandbox table (cmd/rafikid's sandboxStore), and
 // they decline on a DB-less daemon — the same nil-means-decline rule the
 // preset tools follow.
-var mcpToolNames = []string{
+var mcpSharedToolNames = []string{
 	"agent_spawn",
 	"agent_list",
 	"agent_view",
@@ -97,14 +95,13 @@ var mcpToolNames = []string{
 	"memory_delete_tree",
 }
 
-// mcpChildToolNames is what a per-child credential's session lists: exactly
-// mcpToolNames PLUS the child-only verbs. The child surface equals the
-// operator surface for recall and memory reads and writes, which bind to the
-// owner's rows. Reporting goes to the child's parent, a note reaches a peer the
-// child may read, and schedules and memory watches bind to the child itself. A
-// user session has no child for those tools.
+// The observed DB lifecycle store adds the bulk move only for user credentials.
+var mcpToolNames = append(slices.Clone(mcpSharedToolNames), "memory_move_tree")
+
+// Children get the shared owner-bound recall and memory tools, not the bulk
+// move. Reporting, notes, schedules and watches bind to a child caller.
 // Task tools are listed for both callers, but task_claim requires a child ID.
-var mcpChildToolNames = append(slices.Clone(mcpToolNames),
+var mcpChildToolNames = append(slices.Clone(mcpSharedToolNames),
 	"agent_report", "agent_result", "agent_note",
 	"CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
 	"memory_watch", "memory_unwatch", "memory_watches")
@@ -119,9 +116,9 @@ var mcpChildToolNames = append(slices.Clone(mcpToolNames),
 // so a spawned child's turn can never reach (or spend against) a real
 // provider, and removal of the state dir on cleanup, which bootDaemonDB
 // deliberately skips so its restart tests can come back against the same tree.
-func bootMCPDaemon(t *testing.T) *daemon {
+func bootMCPDaemon(t *testing.T, extraEnv ...string) *daemon {
 	t.Helper()
-	d := bootDaemonDB(t, nextDaemonID(), noRealProviderEnv()...)
+	d := bootDaemonDB(t, nextDaemonID(), append(noRealProviderEnv(), extraEnv...)...)
 	t.Cleanup(func() {
 		// Stop first, then remove: this cleanup runs before bootDaemonDB's own
 		// (LIFO), and stopping an already-stopped daemon is a no-op.
@@ -233,7 +230,15 @@ func mcpResultText(res *mcp.CallToolResult) string {
 func TestMCPSurfaceEndToEnd(t *testing.T) {
 	t.Parallel()
 	ck := assert.NewAborting(t)
-	d := bootMCPDaemon(t)
+	fake := newBlockingFakeLLM(t)
+	d := bootMCPDaemon(t, "RAFIKI_PROVIDERS="+writeFakeSSEProviders(t, fake.srv.URL))
+	release := releaseBlockedOnce(fake)
+	t.Cleanup(release)
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(d.stderr.String())
+		}
+	})
 	token := d.createMCPUser(t)
 	sess := mcpConnect(t, d.proxyURL, token)
 
@@ -244,10 +249,7 @@ func TestMCPSurfaceEndToEnd(t *testing.T) {
 	for _, tl := range list.Tools {
 		got = append(got, tl.Name)
 	}
-	slices.Sort(got)
-	want := slices.Clone(mcpToolNames)
-	slices.Sort(want)
-	ck.EqDiff(want, got, "ListTools")
+	mcpAssertExactToolNames(t, "ListTools", mcpToolNames, got)
 
 	// An operator session cannot invoke child-only watch tools by name either.
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -262,19 +264,22 @@ func TestMCPSurfaceEndToEnd(t *testing.T) {
 		ck.StrContains(err.Error(), fmt.Sprintf("unknown tool %q", name))
 	}
 
-	// 4. agent_spawn with an explicit absolute cwd. The model is the rest of
-	// this suite's throwaway string: the daemon requires a resolvable provider
-	// at spawn, and noRealProviderEnv blanks every key, so the child's one
-	// turn fails fast at an upstream 401 without spending anything.
+	// 4. Spawn an actual child with a blocking loopback sender. No external
+	// provider is needed to keep it live for the steering and kill checks.
 	spawnText := mcpOK(t, sess, "agent_spawn", map[string]any{
 		"prompt": "One sentence on what 2+2 is, then stop. Integration-test transcript filler.",
 		"name":   "mcp-e2e",
 		"cwd":    "/tmp",
-		"model":  "anthropic/sonnet-latest",
+		"model":  "fakellm/mini",
 		"kind":   "fundi",
 	})
 	childID := mcpFirstAgentID(t, spawnText)
 	ck.NotEq("", childID, "agent_spawn returned no agent id; output:\n%s", spawnText)
+	select {
+	case <-fake.arrived:
+	case <-ctx.Done():
+		t.Fatal("child never reached the loopback sender")
+	}
 
 	// Cross-check through the EXISTING Connect control plane over the UDS.
 	confirmChild := func(wantStatus string) {
@@ -329,6 +334,8 @@ func TestMCPSurfaceEndToEnd(t *testing.T) {
 	res, kidText := mcpCallTool(t, sess, "agent_set_budget", map[string]any{"agent": kidID, "max_cost": 5.0})
 	ck.True(res.IsError, "agent_set_budget on parented child %s succeeded; want IsError; output:\n%s", kidID, kidText)
 	ck.StrContains(kidText, "was spawned by agent "+childID, "agent_set_budget refusal does not name the parent %s; output:\n", childID)
+
+	release()
 
 	// 7. agent_kill waits for the shutdown to be recorded; the exit is then
 	// confirmed through the Connect plane, not through MCP.
@@ -432,14 +439,7 @@ func TestMCPSurfaceFlushesTheSSELeg(t *testing.T) {
 	resp = mcpRawPost(t, d.proxyURL, token, sid, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	c.Eq(http.StatusOK, resp.StatusCode, "tools/list status")
 	data := mcpReadSSEData(t, resp, 2)
-	var payload struct {
-		Result struct {
-			Tools []json.RawMessage `json:"tools"`
-		} `json:"result"`
-	}
-	err := json.Unmarshal(data, &payload)
-	c.NoError(err, "decode tools/list SSE frame: %v\ndata: %s", err, data)
-	c.Len(payload.Result.Tools, len(mcpToolNames), "tools/list over the SSE leg returned %d tools, want", len(payload.Result.Tools))
+	mcpAssertExactToolNames(t, "tools/list over SSE", mcpToolNames, mcpSSEToolNames(t, data))
 }
 
 // mcpRawPost issues one raw streamable-HTTP POST against the /mcp mount and

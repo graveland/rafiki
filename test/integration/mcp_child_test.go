@@ -71,7 +71,7 @@ import (
 // carries no binary override on either plane, so the boot-level env is the
 // one selection path. Everything else matches bootMCPDaemon:
 // noRealProviderEnv, stop-then-remove cleanup, and both readiness waits.
-func bootMCPChildDaemon(t *testing.T) (*daemon, string) {
+func bootMCPChildDaemon(t *testing.T, extraEnv ...string) (*daemon, string) {
 	t.Helper()
 	dumps := t.TempDir()
 	// Executors must be off: a DB-backed daemon builds an executor pool by
@@ -86,7 +86,7 @@ func bootMCPChildDaemon(t *testing.T) (*daemon, string) {
 		"CLAUDE_BINARY="+fakeClaudeBin(t),
 		"FAKE_CLAUDE_DIR="+dumps,
 	)
-	d := bootDaemonDB(t, nextDaemonID(), extra...)
+	d := bootDaemonDB(t, nextDaemonID(), append(extra, extraEnv...)...)
 	t.Cleanup(func() {
 		d.stopDaemonNoRemove()
 		os.RemoveAll(d.homeDir)
@@ -284,6 +284,11 @@ func mcpRawToolsListNames(t *testing.T, d *daemon, token, sid string, id int) []
 		b := mcpDrain(t, resp)
 		t.Fatalf("tools/list status = %d, want 200 (body: %.200s)", resp.StatusCode, b)
 	}
+	return mcpSSEToolNames(t, mcpReadSSEData(t, resp, float64(id)))
+}
+
+func mcpSSEToolNames(t *testing.T, data []byte) []string {
+	t.Helper()
 	var payload struct {
 		Result struct {
 			Tools []struct {
@@ -291,7 +296,7 @@ func mcpRawToolsListNames(t *testing.T, d *daemon, token, sid string, id int) []
 			} `json:"tools"`
 		} `json:"result"`
 	}
-	assert.NewAborting(t).NoError(json.Unmarshal(mcpReadSSEData(t, resp, float64(id)), &payload), "decode tools/list SSE frame")
+	assert.NewAborting(t).NoError(json.Unmarshal(data, &payload), "decode tools/list SSE frame")
 	names := make([]string, 0, len(payload.Result.Tools))
 	for _, tl := range payload.Result.Tools {
 		names = append(names, tl.Name)
@@ -309,14 +314,14 @@ func mcpDrain(t *testing.T, resp *http.Response) string {
 	return string(raw)
 }
 
-// mcpAssertExactToolSet fails the test unless got is exactly the assertion of
-// record. A child credential asserts against the CHILD list — the operator
-// surface plus agent_report/agent_result, recall and memory included — so a
-// regression that drops the owner-dimensioned recall surface from a child
-// caller fails here on the real daemon, not just in the unit fixture.
 func mcpAssertExactToolSet(t *testing.T, where string, got []string) {
 	t.Helper()
-	want := slices.Clone(mcpChildToolNames)
+	mcpAssertExactToolNames(t, where, mcpChildToolNames, got)
+}
+
+func mcpAssertExactToolNames(t *testing.T, where string, inventory, got []string) {
+	t.Helper()
+	want := slices.Clone(inventory)
 	slices.Sort(want)
 	slices.Sort(got)
 	assert.NewAborting(t).EqDiff(want, got, "%s: tools/list = %v, want exactly", where, got)
@@ -342,9 +347,21 @@ func mcpAssertExactToolSet(t *testing.T, where string, got []string) {
 func TestMCPChildTokenReachesTheAgentControlSurface(t *testing.T) {
 	t.Parallel()
 	c := assert.NewCollecting(t)
-	d, dumps := bootMCPChildDaemon(t)
+	fake := newBlockingFakeLLM(t)
+	d, dumps := bootMCPChildDaemon(t, "RAFIKI_PROVIDERS="+writeFakeSSEProviders(t, fake.srv.URL))
+	releaseBlockedOnce(fake)()
 	token := d.createMCPUser(t)
 	userSess := mcpConnect(t, d.proxyURL, token)
+
+	// Compare both credentials on this same DB-backed daemon. The user
+	// inventory requires memory_move_tree; the exact child list excludes it.
+	userTools, err := userSess.ListTools(t.Context(), nil)
+	c.Require().NoError(err, "user-token ListTools")
+	var userNames []string
+	for _, tl := range userTools.Tools {
+		userNames = append(userNames, tl.Name)
+	}
+	mcpAssertExactToolNames(t, "user-token session", mcpToolNames, userNames)
 
 	// The child must be spawned through a path that RECORDS an owner:
 	// ChildForMCPToken refuses an anonymous spawn, so a child created over the
@@ -377,6 +394,13 @@ func TestMCPChildTokenReachesTheAgentControlSurface(t *testing.T) {
 		got = append(got, tl.Name)
 	}
 	mcpAssertExactToolSet(t, "child-token session", got)
+	// Listing alone is not an authority boundary: calling by name must also
+	// fail at dispatch, before any lifecycle operation can run.
+	_, err = sessA.CallTool(t.Context(), &mcp.CallToolParams{
+		Name: "memory_move_tree", Arguments: map[string]any{},
+	})
+	c.Require().True(err != nil, "child token unexpectedly reached memory_move_tree")
+	c.StrContains(err.Error(), `unknown tool "memory_move_tree"`)
 
 	// A1: seed a child parented OUTSIDE the spawned child — a top-level row.
 	outsider := d.spawnChild(t)
@@ -389,7 +413,7 @@ func TestMCPChildTokenReachesTheAgentControlSurface(t *testing.T) {
 		"prompt": "Integration-test filler; exists only to appear in its parent's subtree.",
 		"name":   "mcp-under-a",
 		"cwd":    "/tmp",
-		"model":  "anthropic/sonnet-latest",
+		"model":  "fakellm/mini",
 	})
 	underA := mcpFirstAgentID(t, underText)
 	c.Require().NotEq("", underA, "agent_spawn through the child-token session returned no id; output:\n%s", underText)

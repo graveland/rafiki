@@ -404,7 +404,8 @@ func mcpQuotaInventory(t *testing.T, token string, actor recall.Actor) []string 
 }
 
 // Pin the complete top-level inventory for this non-lifecycle store, including
-// quota_status. The real-daemon integration list covers lifecycle-only tools.
+// quota_status. The fixture has no observed lifecycle store; the mounted DB
+// regression is TestMCPChildTokenReachesTheAgentControlSurface in test/integration.
 // Top-level agent authority comes from the MCP user bearer, not an empty child ID.
 func TestMCPFaceMaterializesTheFullSetWhenAQuotaSourceExists(t *testing.T) {
 	names := mcpQuotaInventory(t, proxyUserToken, recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: "u-alice"})

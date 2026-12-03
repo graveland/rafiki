@@ -851,9 +851,21 @@ at disposable loopback PostgreSQL and put `rg` (ripgrep) on the isolated
 runner's PATH. When the DSN is present, the memory lifecycle tests fail at
 preflight outside this supported namespace; they do not skip. For final
 acceptance, set `RAFIKI_REQUIRE_PROTECTED_MEMORY=1` so a missing DSN also fails
-instead of skipping. Use `go test -race -count=1 ./test/integration -run '^TestMemoryLifecycle'`
-for the lifecycle selection, or a fresh Go test-result cache when the runner
-uses a broader gate: a cached pass cannot verify the current network namespace.
+instead of skipping. For a scoped check (not the release gate), use:
+
+```sh
+RAFIKI_REQUIRE_PROTECTED_MEMORY=1 go test -race -count=1 ./test/integration -run '^TestMemoryLifecycle'
+```
+
+Run **one composite final gate** against the same reviewed, immutable integration
+HEAD: unfiltered `make check` inside verified network-none Linux with disposable
+loopback PostgreSQL 18, real `rg`, `RAFIKI_REQUIRE_DB=1`,
+`RAFIKI_REQUIRE_PROTECTED_MEMORY=1`, and a fresh `GOCACHE`; then
+`PNPM_CONFIG_OFFLINE=true CARGO_NET_OFFLINE=true make check-web check-sdk-rust`
+on macOS at exactly that HEAD. A cached pass cannot verify the current namespace.
+Do not bypass the isolation preflight or select tests out of the gate. The Go/Python
+leg exercises Linux, not Darwin-specific Go runtime behavior; the web/Rust legs
+remain on macOS.
 A deny HTTP(S) proxy can witness and reject
 attempted CONNECTs, but DNS, proxy-bypassing transports and subprocesses can
 ignore proxy environment variables. For the separately authorised manual

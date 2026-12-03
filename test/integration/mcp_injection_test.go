@@ -80,8 +80,5 @@ func TestMCPInjectedConfigReachesTheAgentControlSurface(t *testing.T) {
 	for _, tool := range tools.Tools {
 		got = append(got, tool.Name)
 	}
-	for _, want := range mcpToolNames {
-		c.Contains(got, want, "tool")
-	}
-	c.Len(got, len(mcpToolNames), "got %d tools %v, want exactly %d (%v)", len(got), got, len(mcpToolNames), mcpToolNames)
+	mcpAssertExactToolNames(t, "injected user token", mcpToolNames, got)
 }
