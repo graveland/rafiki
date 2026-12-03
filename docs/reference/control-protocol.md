@@ -4719,6 +4719,13 @@ reusable PID/PGID, an attempted reap, or an exit notification that can precede
 respawn is not proof. Do not infer a stop from the child disappearing from the
 agent list or from a shutdown response that can race a restart.
 
+When a DB-backed daemon records launch or close uncertainty, it can enqueue a
+nonterminal notice in the same-owner direct parent's durable inbox even with
+`notify=result`. Normal prompt delivery can wake an idle parent that the
+daemon owns; a busy or budget-held parent keeps the notice queued. The notice
+is not a stop receipt and grants no additional authority. See
+[assignments on remote exit and close](memory-lifecycle.md#assignments-on-remote-exit-and-close).
+
 The parent coordinator manages the child and its tasks using its existing
 child and task authority. Before releasing or reassigning work, establish
 that the prior execution boundary has stopped and cannot resume, and reconcile

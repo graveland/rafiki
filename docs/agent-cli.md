@@ -478,10 +478,15 @@ here. `min_turns` gates when a job DEQUEUES, not at accept, so a
 below-threshold job is skipped silently (no analysis row); `--force`
 re-analyzes conversations that already carry analysis.
 
-Closing a Daraja child does not prove its remote execution stopped. The parent
-coordinator manages its child and assignments using normal child and task
-authority. Do not reassign work while the prior launch may still be executing
-or able to resume. See [recovering held remote assignments](reference/control-protocol.md#recovering-held-remote-assignments).
+Closing a Daraja child does not prove its remote execution stopped. When a
+DB-backed daemon detects an uncertain launch or close, it can queue a durable
+executor notice for the same-owner direct parent, even with `notify=result`.
+The notice is not a terminal settlement; it stays queued while the parent is
+busy or budget-held. Unfinished assignments are not automatically released.
+The parent manages its child and tasks using normal authority. Do not release
+or reassign work until the prior launch is verified stopped and unable to
+resume and its side effects are reconciled. Escalate only a necessary action
+beyond that authority. See [assignments on remote exit and close](reference/memory-lifecycle.md#assignments-on-remote-exit-and-close).
 
 `rafiki close --review` is the same submission keyed off a close: after each
 close succeeds, that conversation is handed to the review worker with the
