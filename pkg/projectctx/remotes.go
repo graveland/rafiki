@@ -62,14 +62,19 @@ func networkRemote(raw string) bool {
 }
 
 // Git recognizes <transport>::<address> before URL or SCP syntax. Only
-// scheme characters can precede the double colon; the address is opaque.
+// scheme characters can precede the double colon, and the first byte must be
+// alphanumeric. The address is opaque.
 func gitRemoteHelperURL(raw string) bool {
 	transport, rest, ok := strings.Cut(raw, ":")
 	if !ok || transport == "" || !strings.HasPrefix(rest, ":") {
 		return false
 	}
-	for _, c := range transport {
-		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '+' || c == '-' || c == '.') {
+	for i := 0; i < len(transport); i++ {
+		c := transport[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case i > 0 && (c == '+' || c == '-' || c == '.'):
+		default:
 			return false
 		}
 	}

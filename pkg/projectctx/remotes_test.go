@@ -22,6 +22,11 @@ func TestLoadFactsRemoteClassification(t *testing.T) {
 		{"helper-nested-url", "hg::https://synthetic-user:synthetic-pass@helper.invalid/Private/Repo.git?token=synthetic-token", false},
 		{"helper-command", "ext::ssh -i synthetic-key helper.invalid %S 'Private/Repo.git'", false},
 		{"helper-custom-transport", "custom+v2.beta-helper::Private/Repo.git", false},
+		{"helper-single-letter", "a::Private/Repo.git", false},
+		{"helper-digit-first", "9x::Private/Repo.git", false},
+		{"not-helper-leading-plus", "+x::Private/Repo.git", true},
+		{"not-helper-leading-minus", "-x::Private/Repo.git", true},
+		{"local-leading-dot", ".x::Private/Repo.git", false},
 		{"https-invalid-port", "https://synthetic-user:synthetic-pass@remote.invalid:bad/Private/Repo.git?token=synthetic-token", true},
 		{"scp-double-colon-after-user-host", "synthetic-user@remote.invalid::Private/Repo.git", true},
 		{"scp-unclosed-host", "[2001:db8::1/Team/Repo.git", true},
@@ -40,7 +45,7 @@ func TestLoadFactsRemoteClassification(t *testing.T) {
 				c := assert.NewAborting(t)
 				cwd := t.TempDir()
 				runFactsGit(t, cwd, "init")
-				runFactsGit(t, cwd, "config", "remote.candidate.url", tc.remote)
+				runFactsGit(t, cwd, "config", "--", "remote.candidate.url", tc.remote)
 				runFactsGit(t, cwd, "config", "remote.alternate.url", valid)
 				facts, err := LoadFacts(t.Context(), cwd)
 				c.NoError(err)
