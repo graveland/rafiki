@@ -13,8 +13,6 @@ import (
 	"time"
 
 	"golang.org/x/oauth2"
-
-	"go.graveland.dev/rafiki/internal/providerhttp"
 )
 
 // pending is one in-flight browser login: everything Complete needs to replay
@@ -158,10 +156,8 @@ func (e *Engine) Complete(ctx context.Context, ownerUserID, loginID, callbackQue
 // origin guard even runs. Only wrap known safe sentinels.
 func safeExchangeError(err error) error {
 	const prefix = "chatgptauth: authorization code exchange failed: "
-	for _, safe := range []error{providerhttp.ErrUnsafeRedirect, context.Canceled, context.DeadlineExceeded} {
-		if errors.Is(err, safe) {
-			return fmt.Errorf("%s%w", prefix, safe)
-		}
+	if safe := issuerFailureSentinel(err); safe != nil {
+		return fmt.Errorf("%s%w", prefix, safe)
 	}
 	var refused *oauth2.RetrieveError
 	if errors.As(err, &refused) && refused.Response != nil {

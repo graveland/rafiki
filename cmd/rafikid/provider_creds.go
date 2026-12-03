@@ -1575,7 +1575,7 @@ func (p *providerCreds) refreshModels(ctx context.Context, owner, provider strin
 		endpoint+"?client_version="+url.QueryEscape(chatGPTModelsClientVersion()), nil)
 	if err != nil {
 		slog.Warn("provider models: build the request failed",
-			"owner", owner, "provider", provider, "error", err)
+			"owner", owner, "provider", provider)
 		return
 	}
 	req.Header.Set("Accept", "application/json")
@@ -1615,7 +1615,7 @@ func (p *providerCreds) refreshModels(ctx context.Context, owner, provider strin
 	body, err := io.ReadAll(io.LimitReader(resp.Body, modelsResponseCap+1))
 	if err != nil {
 		slog.Warn("provider models: read the body failed",
-			"owner", owner, "provider", provider, "error", err)
+			"owner", owner, "provider", provider, "reason", modelFetchFailureReason(err))
 		return
 	}
 	if len(body) > modelsResponseCap {

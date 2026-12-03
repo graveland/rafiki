@@ -23,7 +23,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"golang.org/x/oauth2"
 
@@ -72,10 +71,6 @@ const (
 	// responseBodyLimit caps how much of a token or revoke response is read.
 	// These bodies are a few hundred bytes; anything larger is not ours.
 	responseBodyLimit = 1 << 20
-
-	// errorTextLimit caps how much of an unparseable response body reaches an
-	// error message.
-	errorTextLimit = 200
 )
 
 // Tokens is one credential as the issuer returns it. Fields the issuer omitted
@@ -276,23 +271,23 @@ func (e *Engine) Refresh(ctx context.Context, refreshToken string, reason Refres
 		RefreshReason: reason,
 	})
 	if err != nil {
-		return Tokens{}, fmt.Errorf("chatgptauth: encode refresh request: %w", err)
+		return Tokens{}, errors.New("chatgptauth: could not encode refresh request")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.cfg.Endpoint.TokenURL, bytes.NewReader(body))
 	if err != nil {
-		return Tokens{}, fmt.Errorf("chatgptauth: build refresh request: %w", err)
+		return Tokens{}, errors.New("chatgptauth: could not build refresh request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := providerhttp.Do(e.http, req)
 	if err != nil {
-		return Tokens{}, fmt.Errorf("chatgptauth: refresh request failed: %w", err)
+		return Tokens{}, safeIssuerError("chatgptauth: refresh request failed", err)
 	}
 	defer resp.Body.Close()
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, responseBodyLimit))
 	if readErr != nil {
-		return Tokens{}, fmt.Errorf("chatgptauth: read refresh response: %w", readErr)
+		return Tokens{}, safeIssuerError("chatgptauth: could not read refresh response", readErr)
 	}
 
 	// Classify before looking at the status, in codex's order: the body's own
@@ -308,11 +303,11 @@ func (e *Engine) Refresh(ctx context.Context, refreshToken string, reason Refres
 		return Tokens{}, fmt.Errorf("%w (HTTP 401)", ErrRefreshRejected)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return Tokens{}, fmt.Errorf("chatgptauth: refresh failed: %s", describeBody(resp.StatusCode, raw))
+		return Tokens{}, fmt.Errorf("chatgptauth: refresh failed: HTTP %d", resp.StatusCode)
 	}
 	var out refreshResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return Tokens{}, fmt.Errorf("chatgptauth: refresh response is not JSON: %w", err)
+		return Tokens{}, errors.New("chatgptauth: could not decode refresh response JSON")
 	}
 	if out.AccessToken == "" {
 		// A 2xx with nothing usable in it is an upstream fault, not a dead
@@ -321,8 +316,7 @@ func (e *Engine) Refresh(ctx context.Context, refreshToken string, reason Refres
 		// invalidated the old token, so it rides back with the error (see the
 		// contract on Refresh). The body never reaches the message unredacted.
 		return Tokens{RefreshToken: out.RefreshToken},
-			fmt.Errorf("chatgptauth: refresh response carried no access_token: %s",
-				describeBody(resp.StatusCode, raw))
+			fmt.Errorf("chatgptauth: refresh response carried no access_token: HTTP %d", resp.StatusCode)
 	}
 
 	t := Tokens{
@@ -367,18 +361,18 @@ func (e *Engine) Revoke(ctx context.Context, refreshToken string) error {
 		TokenTypeHint string `json:"token_type_hint"`
 	}{ClientID: ClientID, Token: refreshToken, TokenTypeHint: "refresh_token"})
 	if err != nil {
-		return fmt.Errorf("chatgptauth: encode revoke request: %w", err)
+		return errors.New("chatgptauth: could not encode revoke request")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.revokeURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("chatgptauth: build revoke request: %w", err)
+		return errors.New("chatgptauth: could not build revoke request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := providerhttp.Do(e.http, req)
 	if err != nil {
-		return fmt.Errorf("chatgptauth: revoke request failed: %w", err)
+		return safeIssuerError("chatgptauth: revoke request failed", err)
 	}
 	defer resp.Body.Close()
 	// Drain so the connection can be reused; the answer itself carries
@@ -479,66 +473,20 @@ func errorCode(raw []byte) string {
 	return ""
 }
 
-// tokenFields are the response fields whose values are credentials. They are
-// redacted before a body ever reaches an error message.
-var tokenFields = []string{"access_token", "refresh_token", "id_token"}
-
-// describeBody names an HTTP status and, when the body parses as a JSON
-// object, its token values redacted. Nothing else of the body is reported: an
-// error message ends up in a log line, and a response can echo the credential
-// it was about to hand out.
-//
-// Keys match CASE-INSENSITIVELY, which is the point: encoding/json reads
-// {"Refresh_Token": ...} into a refresh_token struct field, so a token written
-// with a different case is one this package honours and has to redact.
-func describeBody(status int, raw []byte) string {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return fmt.Sprintf("HTTP %d", status)
-	}
-	for key := range fields {
-		if isTokenField(key) {
-			fields[key] = json.RawMessage(`"<redacted>"`)
+// issuerFailureSentinel preserves policy and context decisions without retaining
+// causes that can quote a URL, a malformed Location or an issuer response.
+func issuerFailureSentinel(err error) error {
+	for _, safe := range []error{providerhttp.ErrUnsafeRedirect, context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, safe) {
+			return safe
 		}
 	}
-	redacted, err := marshalPlain(fields)
-	if err != nil {
-		return fmt.Sprintf("HTTP %d", status)
-	}
-	return fmt.Sprintf("HTTP %d: %s", status, truncate(redacted, errorTextLimit))
+	return nil
 }
 
-// isTokenField reports whether a body key names a credential, ignoring case.
-func isTokenField(key string) bool {
-	for _, field := range tokenFields {
-		if strings.EqualFold(key, field) {
-			return true
-		}
+func safeIssuerError(message string, err error) error {
+	if safe := issuerFailureSentinel(err); safe != nil {
+		return fmt.Errorf("%s: %w", message, safe)
 	}
-	return false
-}
-
-// marshalPlain encodes v without HTML escaping, so the "<redacted>"
-// placeholder reads as itself in an error message rather than as \u003c... .
-func marshalPlain(v any) (string, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(buf.String()), nil
-}
-
-// truncate caps s to n bytes on a rune boundary. Error text can quote a
-// response body, and a body is not this daemon's to trust.
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	s = s[:n]
-	for len(s) > 0 && !utf8.ValidString(s) {
-		s = s[:len(s)-1]
-	}
-	return s
+	return errors.New(message)
 }

@@ -185,7 +185,7 @@ func TestRefreshRotatedTokenSurvivesMissingAccessToken(t *testing.T) {
 			// The message ends up in a log line, so the token must not be in it.
 			c.NotStrContains(err.Error(), token, "the error must not leak the rotated token")
 			c.StrContains(err.Error(), "HTTP 200")
-			c.StrContains(err.Error(), "<redacted>")
+			c.StrContains(err.Error(), "carried no access_token")
 		})
 	}
 }
@@ -193,14 +193,14 @@ func TestRefreshRotatedTokenSurvivesMissingAccessToken(t *testing.T) {
 func TestRefreshErrorBodyIsRedacted(t *testing.T) {
 	c := assert.NewAborting(t)
 	const token = "a-token-that-must-not-be-logged"
-	fake := newJSONServer(t, 400, `{"error":{"code":"slow_down"},"access_token":"`+token+`"}`)
+	fake := newJSONServer(t, 400, `{"error":{"code":"slow_down","message":"`+token+`"},"access_token":"another-synthetic-token"}`)
 	e := engineFor(fake.srv)
 
 	_, err := e.Refresh(context.Background(), "refresh-1", ReasonForced)
 	c.Error(err, "Refresh must fail")
 	c.NotErrorIs(err, ErrRefreshRejected, "slow_down is transient")
 	c.NotStrContains(err.Error(), token, "an error body's token must not reach the message")
-	c.StrContains(err.Error(), "<redacted>")
+	c.NotStrContains(err.Error(), "another-synthetic-token")
 	c.StrContains(err.Error(), "HTTP 400")
 }
 

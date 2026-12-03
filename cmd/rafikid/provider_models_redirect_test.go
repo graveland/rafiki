@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -31,6 +32,7 @@ func TestOwnerModelsFetchRedirectPolicy(t *testing.T) {
 		{name: "malformed-location", reason: "HTTP request failed"},
 		{name: "canceled", reason: "request canceled", callbackErr: context.Canceled},
 		{name: "timed-out", reason: "request timed out", callbackErr: os.ErrDeadlineExceeded},
+		{name: "body-read-timeout", reason: "request timed out"},
 		{name: "same-origin"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,6 +73,11 @@ func TestOwnerModelsFetchRedirectPolicy(t *testing.T) {
 					return
 				}
 				first.Add(1)
+				if tc.name == "body-read-timeout" {
+					w.Header().Set("ETag", `"new-etag"`)
+					_, _ = io.WriteString(w, ownerBModelsJSON)
+					return
+				}
 				http.SetCookie(w, &http.Cookie{Name: "redirect-test", Value: "present", Path: "/"})
 				w.Header().Set("Location", location)
 				w.WriteHeader(http.StatusFound)
@@ -94,7 +101,11 @@ func TestOwnerModelsFetchRedirectPolicy(t *testing.T) {
 					attempts++
 					r := req.Clone(req.Context())
 					r.Header.Set("X-Test-Transport", "injected")
-					return rt.RoundTrip(r)
+					resp, err := rt.RoundTrip(r)
+					if err == nil && tc.name == "body-read-timeout" {
+						resp.Body = modelReadFailure{ReadCloser: resp.Body, err: fmt.Errorf("%s: %w", privateQuery, context.DeadlineExceeded)}
+					}
+					return resp, err
 				}),
 				Timeout: 3 * time.Second,
 				Jar:     jar,
@@ -118,7 +129,7 @@ func TestOwnerModelsFetchRedirectPolicy(t *testing.T) {
 			if tc.reason != "" {
 				ck.Eq(1, attempts, "no retry or fallback on fetch failure")
 				if tc.callbackErr == nil {
-					ck.Eq(0, callbacks, "unsafe or malformed Location never reaches the caller callback")
+					ck.Eq(0, callbacks, "no caller redirect callback")
 				} else {
 					ck.Eq(1, callbacks)
 				}
@@ -126,7 +137,11 @@ func TestOwnerModelsFetchRedirectPolicy(t *testing.T) {
 				ck.Eq(etag, stored.ModelsETag)
 				ck.Eq(chatGPTModelsJSON, string(stored.ModelsJSON))
 				logged := logs.String()
-				ck.StrContains(logged, "provider models: fetch failed")
+				if tc.name == "body-read-timeout" {
+					ck.StrContains(logged, "provider models: read the body failed")
+				} else {
+					ck.StrContains(logged, "provider models: fetch failed")
+				}
 				for _, marker := range []string{foreignOrigin.URL, privatePath, privateQuery, bearer, account} {
 					ck.False(strings.Contains(logged, marker), "fetch log disclosed a synthetic URL or credential marker")
 				}
@@ -141,6 +156,13 @@ func TestOwnerModelsFetchRedirectPolicy(t *testing.T) {
 		})
 	}
 }
+
+type modelReadFailure struct {
+	io.ReadCloser
+	err error
+}
+
+func (r modelReadFailure) Read([]byte) (int, error) { return 0, r.err }
 
 type modelsTestTransport func(*http.Request) (*http.Response, error)
 
