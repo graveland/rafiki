@@ -1059,21 +1059,6 @@ local-subprocess fallback has no passthrough support at all (its env
 construction can only ever append to the daemon's own inherited environment,
 never unset a variable it already carries).
 
-### Managed workers: quiet-parent notices and launch refusals
-
-On a DB-backed daemon an eligible Fundi or Claude worker using `notify=result`
-can wake its direct parent **at most once per turn** after ten minutes with no
-observed model output or tool milestone. Before that advisory, new observed
-work restarts the interval. The notice respects parent budget holds and does
-not mean the work stopped. See [remote assignments and quiet-worker
-notices](reference/memory-lifecycle.md#assignments-on-remote-exit-and-close).
-
-A managed launch failure saying the reservation status is uncertain includes
-its child ID and confirms that no launch RPC was sent. The reservation may
-hold the name and only appear after daemon recovery; inspect and close it if
-present before retrying. A different error, reporting that the launch may
-have started, requires checking the execution boundary before replacing work.
-
 ### `rafiki daraja launch`
 
 ```
