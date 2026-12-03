@@ -271,6 +271,8 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 		} else if anthropic.Keyless() && messagesUpstreamURL(set) == "https://api.anthropic.com" {
 			logger.Warn("native Anthropic public endpoint has no api_key_env; configure a key for non-passthrough requests, or set base_url for a keyless gateway")
 		}
+	} else {
+		logger.Warn("native Anthropic Messages and Claude subscription passthrough are disabled; to enable them add [providers.anthropic] with kind=anthropic to the provider registry (no key required for passthrough)")
 	}
 	openrouterURL, openrouterKey := faceOpenRouter(set)
 

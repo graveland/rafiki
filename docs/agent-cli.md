@@ -365,6 +365,7 @@ providers, including a different `default_provider` or a fallback to another
 provider, can contact their configured endpoints directly using their own
 credentials. Use a registry containing only the two proxy-routed names if
 Analyze must not send directly to a configured provider.
+
 Both paths refuse an unusable explicit `RAFIKI_PROVIDERS` file; `--compact`
 needs no registry or upstream.
 

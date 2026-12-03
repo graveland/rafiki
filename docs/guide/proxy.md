@@ -35,7 +35,9 @@ pin.
 The raw face refuses a native route if the registry lacks a `[providers.anthropic]`
 entry with `kind = "anthropic"`. This includes caller-auth passthrough, token
 counting and the native connectivity probe. The built-in registry includes
-that entry.
+that entry. Passthrough trusts that entry’s final URL with the caller’s OAuth
+credential. Redirects are rejected, not followed or relayed. See the
+[OAuth trust boundary](configuration.md#anthropic-compatible-providers).
 
 Unlike the raw face, `llm.Client` uses registry addresses: `anthropic/claude-x`
 and `anthropic/opus-latest` select the named `anthropic` provider even when

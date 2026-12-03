@@ -144,3 +144,18 @@ func TestClaudeSpawnRefusesUnavailableNativeRegistryRoute(t *testing.T) {
 		ck.Eq(before, len(spawner.st.List()), "refusal creates no child")
 	}
 }
+
+func TestClaudeSpawnRefusesNativeTierWithColdCatalog(t *testing.T) {
+	c := proxiedClaude(t, "synthetic-router-key") // nil catalog
+	ck := assert.NewAborting(t)
+	for _, model := range []string{"anthropic/opus-latest", "~anthropic/claude-opus-latest"} {
+		ck.NoError(c.checkClaudeModelRoutable(claudeReq(model, "on")), "native route exists; catalog may still warm")
+	}
+	c.providers = providers.Default()
+	delete(c.providers.Providers, "anthropic")
+	c.providers.DefaultProvider = "openrouter"
+	for _, model := range []string{"anthropic/opus-latest", "~anthropic/claude-opus-latest"} {
+		ck.ErrorContains(c.checkClaudeModelRoutable(claudeReq(model, "on")), "native Anthropic Messages route requires")
+	}
+	ck.NoError(c.checkClaudeModelRoutable(claudeReq("~anthropic/non-tier-model", "off")), "ordinary slash model uses OpenRouter")
+}

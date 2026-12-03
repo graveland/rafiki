@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -38,6 +39,16 @@ func (c *Controller) checkClaudeModelRoutable(req protocol.SpawnRequest) error {
 			return claudeModelRefusal("%v", server.ErrAnthropicNotConfigured)
 		}
 		return nil
+	}
+	// Native tier spellings require the native route even when the catalog
+	// cannot yet resolve them. Do not confuse other OpenRouter vendor ids
+	// (including ordinary tilde ids) with native tier aliases.
+	if !native {
+		if local, ok := routing.StripNativeAnthropicPrefix(strings.TrimPrefix(req.Model, "~")); ok {
+			if _, tier := routing.LatestTier(routing.VendorAnthropic, local); tier {
+				return claudeModelRefusal("model %q: %v", req.Model, server.ErrAnthropicNotConfigured)
+			}
+		}
 	}
 	resolved, err := routing.ResolveModel(c.catalog, "", req.Model)
 	if err != nil {

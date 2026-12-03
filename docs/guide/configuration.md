@@ -231,6 +231,19 @@ TOML keys and values supplied by the file because they can contain credentials.
 
 ## Anthropic-compatible providers
 
+**OAuth trust boundary:** if you enable Claude subscription passthrough, the
+daemon sends the caller’s Claude `Authorization` credential to the native
+entry’s exact `base_url` (scheme, host, port and path prefix), plus
+`/v1/messages` or `/v1/messages/count_tokens`. A custom endpoint, including
+a third-party gateway, can read or retain that token. Use a trusted final
+HTTPS URL (plain HTTP is unencrypted; reserve it for local testing with
+synthetic credentials). For passthrough the daemon neither follows nor
+relays redirects and never falls back to public Anthropic or OpenRouter.
+Set the final base URL directly, without a query string or fragment, if the
+endpoint redirects. Only use an outbound proxy you trust to carry this
+traffic; one that terminates TLS can also read the credential. Without an
+explicit `base_url`, a native entry uses `https://api.anthropic.com`.
+
 A `[providers.anthropic]` entry may declare a `base_url` pointing at any
 Anthropic Messages API-compatible endpoint. It governs the **proxy face**
 (`/v1/messages`, and therefore every daemon-managed `claude` child, which talks
@@ -247,6 +260,14 @@ is not substituted for it. If no native `anthropic` entry exists, the raw
 Messages face refuses native models, including caller-auth passthrough, without
 contacting an upstream.
 Internal generation follows its registry address.
+
+**Upgrading a custom registry:** if you use Claude Code or subscription
+passthrough, make sure the selected registry contains
+`[providers.anthropic]` with `kind = "anthropic"` before restarting. Setup can
+generate a keyless native entry for subscription use. To update an existing
+registry manually for first-party subscription use, add that entry without a
+`base_url` or `api_key_env`; keep your existing `default_provider`. A missing
+entry or a different kind under that name disables native routing.
 
 **Upgrading an Anthropic gateway:** set `api_key_env` to the variable that
 actually holds the gateway key and populate it in the daemon service

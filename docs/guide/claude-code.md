@@ -21,6 +21,13 @@ before any response byte (a pooled HTTP/2 connection that died) is replayed
 against Anthropic on `routing.RetryBackoffs`; a status Anthropic returned is
 passed back verbatim, not retried.
 
+**Trust the configured upstream.** Subscription passthrough forwards your
+Claude bearer credential to the operator’s configured native Anthropic
+endpoint, including a third-party gateway. It does not follow or relay
+redirects and never falls back to a different provider. Only enable
+passthrough if you trust that final endpoint; see the
+[OAuth trust boundary](configuration.md#anthropic-compatible-providers).
+
 Every passthrough response carries Anthropic's `anthropic-ratelimit-unified-*`
 headers (your subscription's 5h/7d utilization), captured best-effort into a
 latest-only per-user snapshot. `rafiki claude --limits` prints it; the

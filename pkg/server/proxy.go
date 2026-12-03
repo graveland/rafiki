@@ -472,6 +472,14 @@ func (p *MessagesProxy) buildAndDo(ctx context.Context, url, key, path string, b
 	} else {
 		up.Header.Set("Referer", "https://github.com/graveland/rafiki")
 	}
+	if cred != "" && !bearer {
+		// This endpoint alone was entrusted with the caller's credential.
+		// Go's default redirect policy could replay it even to another port
+		// on the same host. Share the transport, not the redirect policy.
+		client := *p.httpClient
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		return client.Do(up)
+	}
 	return p.httpClient.Do(up)
 }
 
@@ -1141,6 +1149,14 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 			p.logger.WarnContext(r.Context(), "proxy: passthrough upstream transport error, retrying",
 				"attempt", i+1, "error", err)
 			resp, err = p.doUpstream(r.Context(), p.upstreamURL, "", path, false, req, r)
+		}
+		if resp != nil && resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "" {
+			resp.Body.Close()
+			// Do not relay Location and let the caller follow it either.
+			const reason = "native Anthropic passthrough upstream returned a redirect; configure its final base_url"
+			p.failTurn(r, cr, reason)
+			http.Error(w, reason, http.StatusBadGateway)
+			return nil, "", nil, true
 		}
 		return resp, "anthropic", err, false
 	}
