@@ -16,6 +16,7 @@ import (
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/adminpb/adminpbconnect"
 	"go.graveland.dev/rafiki/pkg/executorclient"
 	"go.graveland.dev/rafiki/pkg/executorpb"
@@ -103,11 +104,12 @@ type Pool struct {
 }
 
 type liveConn struct {
-	executor executors.Executor
-	describe *executorpb.DescribeResponse
-	client   *executorClient
-	httpCli  *http.Client // shared inverted-h2 client; also backs AdminServiceClient
-	draining bool
+	executor      executors.Executor
+	describe      *executorpb.DescribeResponse
+	providerRelay bool
+	client        *executorClient
+	httpCli       *http.Client // shared inverted-h2 client; also backs AdminServiceClient
+	draining      bool
 	// remoteAddr is the peer address, kept for the log line when a second
 	// connection is refused: two different addresses for one credential is the
 	// shape of a credential on two machines.
@@ -603,15 +605,16 @@ func (p *Pool) serve(conn *upgradeconn.Conn, a admission) {
 	}
 
 	lc := &liveConn{
-		executor:    e,
-		describe:    desc.Msg,
-		client:      &executorClient{inner: cl, facts: newProjectFactsClient(httpClient, "http://executor"), inflight: &inFlight{id: e.ID}},
-		httpCli:     httpClient,
-		remoteAddr:  remote,
-		network:     conn.RemoteAddr().Network(),
-		connectedAt: time.Now(),
-		done:        make(chan struct{}),
-		transient:   transient,
+		executor:      e,
+		describe:      desc.Msg,
+		providerRelay: desc.Header().Get(providerhttp.RelayHeader) == "1",
+		client:        &executorClient{inner: cl, facts: newProjectFactsClient(httpClient, "http://executor"), inflight: &inFlight{id: e.ID}},
+		httpCli:       httpClient,
+		remoteAddr:    remote,
+		network:       conn.RemoteAddr().Network(),
+		connectedAt:   time.Now(),
+		done:          make(chan struct{}),
+		transient:     transient,
 	}
 
 	if transient {
@@ -794,6 +797,12 @@ func (p *Pool) ClientFor(executorID string) (tools.ExecutorClient, error) {
 // Proxy (or any other long-lived stream) while holding p.mu, since the stream
 // is expected to outlive many health ticks.
 func (p *Pool) connectClientFor(executorID string) (executorpbconnect.ExecutorServiceClient, error) {
+	return p.connectClientForProxy(executorID, false)
+}
+
+// Check the capability on the same connection that will carry the request.
+// Checking a separate live snapshot could race a reconnect to an old binary.
+func (p *Pool) connectClientForProxy(executorID string, provider bool) (executorpbconnect.ExecutorServiceClient, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	lc, ok := p.live[executorID]
@@ -805,6 +814,9 @@ func (p *Pool) connectClientFor(executorID string) (executorpbconnect.ExecutorSe
 	}
 	if lc.draining {
 		return nil, fmt.Errorf("executor %s: %w", executorID, ErrDraining)
+	}
+	if provider && !lc.providerRelay {
+		return nil, fmt.Errorf("executor %s must be upgraded for provider relay redirect protection", executorID)
 	}
 	return lc.client.inner, nil
 }

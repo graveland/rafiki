@@ -48,7 +48,7 @@ func relayTransport(p providers.Provider, pool *execpool.Pool) (http.RoundTrippe
 		}
 		sawProxy = true
 		if sel.Matches(le.Executor.Labels) {
-			return execpool.NewProxyTransport(pool, le.Executor.ID, p.ViaExecutor.Proxy), nil
+			return execpool.NewProviderProxyTransport(pool, le.Executor.ID, p.ViaExecutor.Proxy), nil
 		}
 	}
 	if !sawProxy {

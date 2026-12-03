@@ -18,6 +18,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 )
 
@@ -181,11 +182,27 @@ func (s *Server) Proxy(
 		client = s.unixProxyClient(start.GetProxyName(), dialUnix)
 	}
 
+	providerRelay := stream.RequestHeader().Get(providerhttp.RelayHeader) == "1"
+	if providerRelay {
+		client = providerhttp.Guarded(client)
+	}
 	resp, err := client.Do(req)
+	if providerRelay && errors.Is(err, providerhttp.ErrUnsafeRedirect) {
+		return connect.NewError(connect.CodeFailedPrecondition, providerhttp.ErrUnsafeRedirect)
+	}
 	if err != nil {
 		return connect.NewError(connect.CodeUnavailable, fmt.Errorf("proxy: %s: %w", start.GetProxyName(), err))
 	}
 	defer resp.Body.Close()
+	if location := resp.Header.Get("Location"); providerRelay && location != "" && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		current := req.URL
+		if resp.Request != nil {
+			current = resp.Request.URL
+		}
+		if err := providerhttp.CheckLocation(req.URL, current, location); err != nil {
+			return connect.NewError(connect.CodeFailedPrecondition, err)
+		}
+	}
 
 	head := &executorpb.ProxyHead{Status: int32(resp.StatusCode), Headers: map[string]string{}}
 	for k := range resp.Header {

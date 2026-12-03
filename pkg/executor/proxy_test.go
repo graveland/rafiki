@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -68,11 +69,14 @@ func TestProxyUnixFlagRejectsEmptyPath(t *testing.T) {
 // proxyOnce drives one Proxy round trip through a real Connect server and
 // returns the response head, the streamed body, and the stream's final error
 // (nil on a clean EOF).
-func proxyOnce(t *testing.T, srv *executor.Server, name, method, p string, headers map[string]string, body []byte) (*executorpb.ProxyHead, []byte, error) {
+func proxyOnce(t *testing.T, srv *executor.Server, name, method, p string, headers map[string]string, body []byte, provider ...bool) (*executorpb.ProxyHead, []byte, error) {
 	t.Helper()
 	c := assert.NewAborting(t)
 	client := newTestClient(t, srv)
 	stream := client.Proxy(context.Background())
+	if len(provider) > 0 && provider[0] {
+		stream.RequestHeader().Set("Rafiki-Provider-Relay", "1")
+	}
 	c.NoError(stream.Send(&executorpb.ProxyRequest{
 		Msg: &executorpb.ProxyRequest_Start{
 			Start: &executorpb.ProxyStart{ProxyName: name, Method: method, Path: p, Headers: headers},
@@ -483,4 +487,72 @@ func TestProxyBodylessRequestIsNotChunked(t *testing.T) {
 	s := <-got
 	c.EqDeep([]string(nil), s.encoding, "a bodyless request must not be chunked")
 	c.Eq(int64(0), s.length, "a bodyless request has zero length")
+}
+
+func TestProviderProxyRejectsForeignLocationsWithoutChangingGenericProxy(t *testing.T) {
+	for _, unix := range []bool{false, true} {
+		for _, status := range []int{302, 307} {
+			c := assert.NewCollecting(t)
+			var crossed, keys atomic.Int32
+			foreignHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				crossed.Add(1)
+				if r.Header.Get("x-api-key") == "synthetic-key" {
+					keys.Add(1)
+				}
+				w.WriteHeader(204)
+			})
+			foreign := httptest.NewServer(foreignHandler)
+			target := foreign.URL + "/hop?synthetic-untrusted-location"
+			if unix {
+				target = "http://foreign.invalid/hop?synthetic-untrusted-location"
+			}
+			original := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/hop" {
+					foreignHandler.ServeHTTP(w, r)
+					return
+				}
+				if r.URL.Path == "/canonical" {
+					w.WriteHeader(204)
+					return
+				}
+				where := target
+				if r.URL.Path == "/same" {
+					where = "/canonical"
+				}
+				w.Header().Set("Location", where)
+				w.WriteHeader(status)
+			}))
+			base := ""
+			if unix {
+				sock := filepath.Join(t.TempDir(), "provider.sock")
+				l, err := net.Listen("unix", sock)
+				c.Require().NoError(err)
+				original.Listener.Close()
+				original.Listener = l
+				base = "unix://" + sock
+			}
+			original.Start()
+			if !unix {
+				base = original.URL
+			}
+			esrv := executor.NewServer(executor.Options{Root: t.TempDir(), NoLSP: true, Proxies: map[string]string{"test": base}})
+			headers := map[string]string{"x-api-key": "synthetic-key"}
+			head, _, err := proxyOnce(t, esrv, "test", "POST", "/cross", headers, []byte("synthetic-prompt"), true)
+			c.ErrorContains(err, "provider redirect would leave the configured origin")
+			if err != nil {
+				c.NotStrContains(err.Error(), "synthetic-untrusted-location")
+			}
+			c.Nil(head, "do not relay cross-origin Location even on streaming 307")
+			c.Eq(int32(0), crossed.Load(), "no redirect recipient")
+			c.Eq(int32(0), keys.Load(), "synthetic API key escaped")
+			same, _, err := proxyOnce(t, esrv, "test", "GET", "/same", headers, nil, true)
+			c.Require().NoError(err)
+			c.Eq(int32(204), same.GetStatus(), "provider same-origin follows")
+			generic, _, err := proxyOnce(t, esrv, "test", "GET", "/cross", nil, nil)
+			c.Require().NoError(err)
+			c.Eq(int32(204), generic.GetStatus(), "generic proxy semantics remain unchanged")
+			original.Close()
+			foreign.Close()
+		}
+	}
 }

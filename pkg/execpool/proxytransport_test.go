@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -186,4 +187,23 @@ func TestProxyTransportConcurrentRoundTripsDoNotRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestProviderProxyTransportRequiresRedirectProtectionOnLiveConnection(t *testing.T) {
+	c := assert.NewCollecting(t)
+	var seen atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { seen.Add(1); w.WriteHeader(204) }))
+	defer upstream.Close()
+	p, id := proxyPoolFixture(t, map[string]string{"test": upstream.URL})
+	hc := &http.Client{Transport: NewProviderProxyTransport(p, id, "test")}
+	resp, err := hc.Post("http://relay.invalid/messages", "text/plain", strings.NewReader("synthetic"))
+	c.Require().NoError(err)
+	resp.Body.Close()
+	c.Eq(int32(1), seen.Load(), "peer advertisement and scoped request succeed")
+	p.mu.Lock()
+	p.live[id].providerRelay = false
+	p.mu.Unlock()
+	_, err = hc.Post("http://relay.invalid/messages", "text/plain", strings.NewReader("synthetic"))
+	c.ErrorContains(err, "must be upgraded for provider relay redirect protection")
+	c.Eq(int32(1), seen.Load(), "older executor receives no request")
 }

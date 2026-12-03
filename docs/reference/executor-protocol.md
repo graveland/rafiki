@@ -461,6 +461,15 @@ host path, and the launcher re-checks every bind source itself, so a wrong
 entry costs a refusal, never access. A launcher that declares neither is simply
 not a sandbox launcher.
 
+
+Provider relays use `Rafiki-Provider-Relay: 1` on the Connect `Proxy` request,
+not as an upstream HTTP header. The executor advertises the capability via
+that same header on `Describe`. Daemons require it on the live connection
+before sending a provider request. The executor rejects cross-origin redirects
+for both TCP and Unix proxy bases, including foreign Locations on streamed
+requests it cannot replay, with a redacted failed-precondition error. Generic
+MCP and Docker requests do not opt into this provider policy.
+
 ### Health
 
 ```

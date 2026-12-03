@@ -77,6 +77,7 @@ func TestMessagesProviderRedirectsStayOnOrigin(t *testing.T) {
 				} else {
 					c.Eq(http.StatusBadGateway, rec.Code)
 					c.Eq("", rec.Header().Get("Location"))
+					c.NotStrContains(rec.Body.String(), "synthetic-untrusted-location")
 					c.Eq(int32(0), same.Load())
 				}
 				c.Eq(int32(0), crossed.Load(), "no cross-origin redirect request or failover")
@@ -84,5 +85,46 @@ func TestMessagesProviderRedirectsStayOnOrigin(t *testing.T) {
 				c.Eq(int32(0), promptLeaks.Load(), "synthetic prompt escaped")
 			})
 		}
+	}
+}
+
+func TestChatProviderRedirectsStayOnOrigin(t *testing.T) {
+	for _, cross := range []bool{false, true} {
+		c := assert.NewCollecting(t)
+		var foreign, same atomic.Int32
+		sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { foreign.Add(1); w.WriteHeader(204) }))
+		location := "/canonical"
+		if cross {
+			location = sink.URL + "/hop?synthetic-untrusted-location"
+		}
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/canonical" {
+				same.Add(1)
+				data, _ := io.ReadAll(r.Body)
+				if !strings.Contains(string(data), "synthetic-chat-prompt") || r.Header.Get("Authorization") != "Bearer synthetic-chat-key" {
+					t.Error("same-origin chat replay lost auth or prompt")
+				}
+				w.WriteHeader(204)
+				return
+			}
+			w.Header().Set("Location", location)
+			w.WriteHeader(308)
+		}))
+		p := NewChatCompletionsProxy(nil, nil, []OpenAIUpstream{{Name: "test", BaseURL: origin.URL, APIKey: "synthetic-chat-key"}}, nil, "test", slog.New(slog.DiscardHandler))
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"test","messages":[{"role":"user","content":"synthetic-chat-prompt"}]}`))
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if cross {
+			c.Eq(502, rec.Code)
+			c.Eq("", rec.Header().Get("Location"))
+			c.NotStrContains(rec.Body.String(), "synthetic-untrusted-location")
+			c.Eq(int32(0), same.Load())
+		} else {
+			c.Eq(204, rec.Code)
+			c.Eq(int32(1), same.Load())
+		}
+		c.Eq(int32(0), foreign.Load())
+		origin.Close()
+		sink.Close()
 	}
 }

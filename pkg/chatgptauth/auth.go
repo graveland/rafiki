@@ -26,6 +26,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/oauth2"
+
+	"go.graveland.dev/rafiki/internal/providerhttp"
 )
 
 // The ChatGPT subscription login, as the codex CLI performs it. These values
@@ -176,7 +178,7 @@ func NewWithEndpoints(httpClient *http.Client, authorizeURL, tokenURL, revokeURL
 	}
 	e := &Engine{
 		revokeURL: revokeURL,
-		http:      httpClient,
+		http:      providerhttp.Guarded(httpClient),
 		pending:   make(map[string]pending),
 		now:       time.Now,
 	}
@@ -283,7 +285,7 @@ func (e *Engine) Refresh(ctx context.Context, refreshToken string, reason Refres
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := e.http.Do(req)
+	resp, err := providerhttp.Do(e.http, req)
 	if err != nil {
 		return Tokens{}, fmt.Errorf("chatgptauth: refresh request failed: %w", err)
 	}
@@ -374,7 +376,7 @@ func (e *Engine) Revoke(ctx context.Context, refreshToken string) error {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := e.http.Do(req)
+	resp, err := providerhttp.Do(e.http, req)
 	if err != nil {
 		return fmt.Errorf("chatgptauth: revoke request failed: %w", err)
 	}

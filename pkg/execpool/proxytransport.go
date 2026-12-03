@@ -10,6 +10,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 )
 
@@ -22,6 +23,7 @@ type proxyTransport struct {
 	pool       *Pool
 	executorID string
 	proxyName  string
+	provider   bool
 }
 
 // NewProxyTransport builds the relay transport for one provider on one
@@ -31,12 +33,20 @@ func NewProxyTransport(p *Pool, executorID, proxyName string) http.RoundTripper 
 	return &proxyTransport{pool: p, executorID: executorID, proxyName: proxyName}
 }
 
+// NewProviderProxyTransport requires same-origin redirects on the executor.
+func NewProviderProxyTransport(p *Pool, executorID, proxyName string) http.RoundTripper {
+	return &proxyTransport{pool: p, executorID: executorID, proxyName: proxyName, provider: true}
+}
+
 func (t *proxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	client, err := t.pool.connectClientFor(t.executorID)
+	client, err := t.pool.connectClientForProxy(t.executorID, t.provider)
 	if err != nil {
 		return nil, fmt.Errorf("execpool: proxy %q: %w", t.proxyName, err)
 	}
 	stream := client.Proxy(req.Context())
+	if t.provider {
+		stream.RequestHeader().Set(providerhttp.RelayHeader, "1")
+	}
 
 	headers := make(map[string]string, len(req.Header))
 	for k := range req.Header {
@@ -81,6 +91,10 @@ func (t *proxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	first, err := stream.Receive()
 	if err != nil {
+		var refusal *connect.Error
+		if t.provider && errors.As(err, &refusal) && refusal.Code() == connect.CodeFailedPrecondition && refusal.Message() == providerhttp.ErrUnsafeRedirect.Error() {
+			return nil, providerhttp.ErrUnsafeRedirect
+		}
 		return nil, fmt.Errorf("execpool: proxy %q: %w", t.proxyName, err)
 	}
 	head := first.GetHead()

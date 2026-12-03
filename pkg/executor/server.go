@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/fundi/lsp"
@@ -333,7 +334,7 @@ func (s *Server) Describe(
 	_ context.Context,
 	_ *connect.Request[executorpb.DescribeRequest],
 ) (*connect.Response[executorpb.DescribeResponse], error) {
-	return connect.NewResponse(&executorpb.DescribeResponse{
+	resp := connect.NewResponse(&executorpb.DescribeResponse{
 		ExecutorId:         s.id,
 		Platform:           runtime.GOOS + "/" + runtime.GOARCH,
 		Roots:              []string{s.opts.Root},
@@ -351,7 +352,9 @@ func (s *Server) Describe(
 		SandboxMountRoots:  append([]string(nil), s.opts.SandboxMountRoots...),
 		SandboxRelayDir:    s.opts.SandboxRelayDir,
 		SandboxRelayVolume: s.opts.SandboxRelayVolume,
-	}), nil
+	})
+	resp.Header().Set(providerhttp.RelayHeader, "1")
+	return resp, nil
 }
 
 // LaunchKinds returns the declared launchable kinds, for DescribeResponse.

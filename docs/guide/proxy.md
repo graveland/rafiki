@@ -45,7 +45,11 @@ follow redirects only at the original scheme, hostname and effective port.
 A blocked redirect is an error, not a reason to resend the prompt via failover.
 Same-origin `301`/`302`/`303` retain Go’s normal POST-to-GET behavior;
 `307`/`308` may resend the body to the same origin. Configure the final URL
-directly if your gateway redirects to another host, scheme or port.
+directly if your gateway redirects to another host, scheme or port. Batch,
+embedding and ChatGPT issuer requests use the same rule. For `via_executor`
+providers, upgrade the executor along with the daemon: the daemon refuses
+to send a provider request to executors that do not advertise this protection.
+Generic MCP proxy redirect behavior does not change.
 
 Unlike the raw face, `llm.Client` uses registry addresses: `anthropic/claude-x`
 and `anthropic/opus-latest` select the named `anthropic` provider even when

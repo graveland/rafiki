@@ -41,6 +41,45 @@ func effectivePort(u *url.URL) string {
 	return "80"
 }
 
+// RelayHeader selects provider policy on the executor RPC, not on the upstream request.
+const RelayHeader = "Rafiki-Provider-Relay"
+
+// Guarded copies base without modifying the caller's transport, timeout, jar
+// or redirect callback. The origin decision always runs before that callback.
+func Guarded(base *http.Client) *http.Client {
+	client := *base
+	previous := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := CheckRedirect(req, via); err != nil {
+			return err
+		}
+		if previous != nil {
+			return previous(req, via)
+		}
+		return nil
+	}
+	return &client
+}
+
+// CheckLocation checks a 3xx that net/http could not follow, for example a
+// 307 on a non-replayable relay stream. Never return an unchecked Location to
+// a client that might replay that stream itself.
+func CheckLocation(original, current *url.URL, location string) error {
+	target, err := current.Parse(location)
+	if err != nil || target.User != nil || !sameOrigin(target, original) {
+		return ErrUnsafeRedirect
+	}
+	return nil
+}
+
+// RedactError removes net/http's URL wrapper from an unsafe redirect error.
+func RedactError(err error) error {
+	if errors.Is(err, ErrUnsafeRedirect) {
+		return ErrUnsafeRedirect
+	}
+	return err
+}
+
 // Do strips the URL net/http attaches to a blocked redirect error. The target
 // is untrusted and may include secrets in its query, userinfo or path.
 func Do(client *http.Client, req *http.Request) (*http.Response, error) {

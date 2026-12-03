@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/oauth2"
+
+	"go.graveland.dev/rafiki/internal/providerhttp"
 )
 
 // pending is one in-flight browser login: everything Complete needs to replay
@@ -140,7 +142,7 @@ func (e *Engine) Complete(ctx context.Context, ownerUserID, loginID, callbackQue
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, e.http)
 	tok, err := e.cfg.Exchange(ctx, code, oauth2.VerifierOption(pend.verifier))
 	if err != nil {
-		return "", Tokens{}, fmt.Errorf("chatgptauth: authorization code exchange failed: %w", err)
+		return "", Tokens{}, fmt.Errorf("chatgptauth: authorization code exchange failed: %w", providerhttp.RedactError(err))
 	}
 	t, err = tokensFrom(tok)
 	if err != nil {

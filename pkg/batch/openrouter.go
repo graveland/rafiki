@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/version"
+
+	"go.graveland.dev/rafiki/internal/providerhttp"
 )
 
 const (
@@ -50,7 +52,7 @@ func NewOpenRouter(baseURL, apiKey string, hc *http.Client) *OpenRouter {
 	return &OpenRouter{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
-		hc:      hc,
+		hc:      providerhttp.Guarded(hc),
 	}
 }
 
@@ -193,7 +195,7 @@ func (o *OpenRouter) do(ctx context.Context, method, path string, body []byte, o
 	if o.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+o.apiKey)
 	}
-	resp, err := o.hc.Do(req)
+	resp, err := providerhttp.Do(o.hc, req)
 	if err != nil {
 		// Transport error, no response: the caller cannot know whether the
 		// request landed (Submit relies on this distinction).

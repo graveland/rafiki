@@ -16,6 +16,8 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/recall"
+
+	"go.graveland.dev/rafiki/internal/providerhttp"
 )
 
 // Client posts batches of inputs to one OpenAI-shaped /embeddings endpoint.
@@ -31,7 +33,7 @@ func New(cfg providers.EmbeddingsConfig, hc *http.Client) *Client {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	return &Client{cfg: cfg, hc: hc}
+	return &Client{cfg: cfg, hc: providerhttp.Guarded(hc)}
 }
 
 // Model is the model id sent with every request.
@@ -78,7 +80,7 @@ func (c *Client) Embed(ctx context.Context, inputs []string) ([][]float32, error
 	if key := c.cfg.APIKey(); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	resp, err := c.hc.Do(req)
+	resp, err := providerhttp.Do(c.hc, req)
 	if err != nil {
 		return nil, fmt.Errorf("embed: POST %s: %w", c.cfg.URL, err)
 	}
