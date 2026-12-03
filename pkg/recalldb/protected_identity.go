@@ -12,6 +12,10 @@ import (
 	"go.graveland.dev/rafiki/pkg/recall"
 )
 
+func projectAnchorSlug(path string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(path, "projects."), ".identity")
+}
+
 func identityMeta(slug string, raw json.RawMessage) (recall.ProjectIdentity, map[string]json.RawMessage, error) {
 	var fields map[string]json.RawMessage
 	if len(raw) == 0 {
@@ -39,13 +43,16 @@ func identityMeta(slug string, raw json.RawMessage) (recall.ProjectIdentity, map
 // away in the same transaction; callers must check duplicates among their own
 // proposed anchors when excluding more than one.
 func ValidateIdentityMetaTx(ctx context.Context, tx pgx.Tx, owner string, key recall.MemoryKey, raw json.RawMessage, excludeIDs ...string) (json.RawMessage, error) {
-	if recall.ClassifyKey(key.Path, key.Name) != recall.KeyAnchor {
-		return raw, nil
-	}
-	if err := guardKey(ctx, owner, key.Path, key.Name, false); err != nil {
+	if err := recall.ValidWritePath(key.Path); err != nil {
 		return nil, err
 	}
-	id, fields, err := identityMeta(strings.TrimPrefix(key.Path, "projects."), raw)
+	if recall.ClassifyKey(key.Path) != recall.KeyAnchor {
+		return raw, nil
+	}
+	if err := guardKey(ctx, owner, key.Path, false); err != nil {
+		return nil, err
+	}
+	id, fields, err := identityMeta(projectAnchorSlug(key.Path), raw)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +65,7 @@ func ValidateIdentityMetaTx(ctx context.Context, tx pgx.Tx, owner string, key re
 	}
 	if len(id.Dirs) > 0 || len(id.Remotes) > 0 {
 		rows, err := tx.Query(ctx, `SELECT path::text,meta FROM conversations.memory WHERE owner_user_id=$1::uuid AND deleted_at IS NULL
-   AND path ~ 'projects.*{1}' AND name='identity' AND NOT (id = ANY($2::text[]::uuid[]))`, owner, exclude)
+   AND path ~ 'projects.*{1}.identity' AND NOT (id = ANY($2::text[]::uuid[]))`, owner, exclude)
 		if err != nil {
 			return nil, err
 		}
@@ -76,19 +83,19 @@ func ValidateIdentityMetaTx(ctx context.Context, tx pgx.Tx, owner string, key re
 			if err := rows.Scan(&path, &meta); err != nil {
 				return nil, err
 			}
-			existing, _, err := identityMeta(strings.TrimPrefix(path, "projects."), meta)
+			existing, _, err := identityMeta(projectAnchorSlug(path), meta)
 			if err != nil {
 				// Cannot prove global uniqueness while a legacy mapping is invalid.
-				return nil, fmt.Errorf("%w: repair existing mapping at %s/identity", recall.ErrInvalidProjectIdentity, path)
+				return nil, fmt.Errorf("%w: repair existing mapping at %s", recall.ErrInvalidProjectIdentity, path)
 			}
 			for _, k := range existing.Dirs {
 				if dirs[k] {
-					return nil, fmt.Errorf("%w: directory mapping already belongs to %s/identity", recall.ErrInvalidProjectIdentity, path)
+					return nil, fmt.Errorf("%w: directory mapping already belongs to %s", recall.ErrInvalidProjectIdentity, path)
 				}
 			}
 			for _, k := range existing.Remotes {
 				if remotes[k] {
-					return nil, fmt.Errorf("%w: remote key already belongs to %s/identity", recall.ErrInvalidProjectIdentity, path)
+					return nil, fmt.Errorf("%w: remote key already belongs to %s", recall.ErrInvalidProjectIdentity, path)
 				}
 			}
 		}
@@ -112,7 +119,7 @@ func (s *Store) PutProjectIdentity(ctx context.Context, id recall.ProjectIdentit
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	return s.mutateMemory(ctx, a.OwnerUserID, "projects."+id.Slug, "identity", recall.Writer{}, func(m *recall.Memory, _ bool) error {
+	return s.mutateMemory(ctx, a.OwnerUserID, "projects."+id.Slug+".identity", recall.Writer{}, func(m *recall.Memory, _ bool) error {
 		fields := make(map[string]json.RawMessage)
 		if len(m.Meta) != 0 {
 			// A named human can repair historically malformed metadata via replacement.

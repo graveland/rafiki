@@ -33,7 +33,7 @@ func TestMemoryLifecycleSharedNamespaceTimesOutMemoryAndTaskWriters(t *testing.T
 	ck.Eq("5s", lockTimeout)
 	ck.Eq("15s", statementTimeout)
 	put := func() error {
-		_, err := st.PutMemory(ctx, owner, recall.Memory{Path: "projects.same-owner", Name: "proof", Body: "memory writer"}, recall.PutOpts{})
+		_, err := st.PutMemory(ctx, owner, recall.Memory{Path: "projects.same-owner.proof", Body: "memory writer"}, recall.PutOpts{})
 		return err
 	}
 	add := func() error {
@@ -76,7 +76,7 @@ func TestMemoryLifecycleSharedNamespaceTimesOutMemoryAndTaskWriters(t *testing.T
 	ck.NoError(holder.Rollback(ctx))
 	ck.NoError(put())
 	ck.NoError(add())
-	m, err := st.GetMemory(ctx, owner, "projects.same-owner", "proof")
+	m, err := st.GetMemory(ctx, owner, "projects.same-owner.proof")
 	ck.NoError(err)
 	ck.Eq("memory writer", m.Body)
 	rows, err := tasksStore.List(ctx, tasks.ListFilter{Ledger: &ledger})

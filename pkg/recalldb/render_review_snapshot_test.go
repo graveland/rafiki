@@ -20,14 +20,14 @@ func TestAutoLoadRealReviewTransitionsAcrossSnapshot(t *testing.T) {
 	agent := recall.WithActor(ctx, recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner})
 	const path = "user.auto-load"
 	put := func(ctx context.Context, name, body string) {
-		_, err := s.PutMemory(ctx, owner, recall.Memory{Path: path, Name: name, Body: body}, recall.PutOpts{})
+		_, err := s.PutMemory(ctx, owner, recall.Memory{Path: path + "." + name, Body: body}, recall.PutOpts{})
 		ck.NoError(err)
 	}
 	put(human, "reject", "old")
 	put(human, "remove", "until approved")
 	put(agent, "add", "new")
 	put(agent, "reject", "never published")
-	_, err := s.DeleteMemoryWithReview(agent, owner, path, "remove")
+	_, err := s.DeleteMemoryWithReview(agent, owner, path+"."+"remove")
 	ck.NoError(err)
 	proof := func(r recall.PendingMemory) recall.ReviewProof {
 		return recall.ReviewProof{ID: r.ID, ExpectReviewGeneration: r.ReviewGeneration, ExpectPendingSHA256: recall.MemorySHA256(r.PendingBody), ExpectLiveSHA256: recall.MemorySHA256(r.LiveBody)}
@@ -38,7 +38,7 @@ func TestAutoLoadRealReviewTransitionsAcrossSnapshot(t *testing.T) {
 		ck.Eq(recall.ScanRemainder{}, more)
 		out := map[string]string{}
 		for _, v := range rows {
-			out[v.Name] = v.Body
+			out[recall.Leaf(v.Path)] = v.Body
 		}
 		return out
 	}
@@ -51,7 +51,7 @@ func TestAutoLoadRealReviewTransitionsAcrossSnapshot(t *testing.T) {
 		ck.NoError(err)
 		ck.Eq(3, len(proposals))
 		for _, v := range proposals {
-			if v.Name == "reject" {
+			if recall.Leaf(v.Path) == "reject" {
 				_, err = s.RejectMemory(human, proof(v))
 			} else {
 				_, err = s.ApproveMemory(human, proof(v))
@@ -75,6 +75,6 @@ func TestAutoLoadRealReviewTransitionsAcrossSnapshot(t *testing.T) {
 		return nil
 	}))
 	var deleted bool
-	ck.NoError(pool.QueryRow(ctx, `SELECT deleted_at IS NOT NULL FROM conversations.memory WHERE owner_user_id=$1 AND path='user.auto-load' AND name='remove'`, owner).Scan(&deleted))
+	ck.NoError(pool.QueryRow(ctx, `SELECT deleted_at IS NOT NULL FROM conversations.memory WHERE owner_user_id=$1 AND path='user.auto-load.remove'`, owner).Scan(&deleted))
 	ck.True(deleted)
 }

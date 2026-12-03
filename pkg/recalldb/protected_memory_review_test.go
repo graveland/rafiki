@@ -22,15 +22,15 @@ func TestProtectedMemoryAnchorReadsRequireBoundHuman(t *testing.T) {
 	h := humanMemoryContext(t.Context(), owner)
 	foreign := humanMemoryContext(t.Context(), insertUser(t, st.pool, "foreign-reader"))
 	a := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner})
-	m, err := st.PutMemory(h, owner, recall.Memory{Path: "projects.repo", Name: "identity", Body: "anchor-text", Meta: []byte(`{"dirs":["*:/private"]}`)}, recall.PutOpts{})
+	m, err := st.PutMemory(h, owner, recall.Memory{Path: "projects.repo.identity", Body: "anchor-text", Meta: []byte(`{"dirs":["*:/private"]}`)}, recall.PutOpts{})
 	c.NoError(err)
-	ordinary, err := st.PutMemory(h, owner, recall.Memory{Path: "Projects.repo", Name: "identity", Body: "ordinary-text"}, recall.PutOpts{})
+	ordinary, err := st.PutMemory(h, owner, recall.Memory{Path: "Projects.repo.identity", Body: "ordinary-text"}, recall.PutOpts{})
 	c.NoError(err)
-	for _, read := range []func(context.Context, string, string, string) (recall.Memory, error){st.GetMemory, st.InspectMemory} {
-		got, err := read(a, owner, m.Path, m.Name)
+	for _, read := range []func(context.Context, string, string) (recall.Memory, error){st.GetMemory, st.InspectMemory} {
+		got, err := read(a, owner, m.Path)
 		c.ErrorIs(err, recall.ErrProtectedMemory)
 		c.Eq("", got.ID)
-		_, err = read(foreign, owner, m.Path, m.Name)
+		_, err = read(foreign, owner, m.Path)
 		c.ErrorIs(err, recall.ErrNoOwner)
 	}
 	for _, read := range []func(context.Context, string, string) (recall.Memory, error){st.MemoryByID, st.InspectMemoryByID} {
@@ -50,7 +50,7 @@ func TestProtectedMemoryAnchorReadsRequireBoundHuman(t *testing.T) {
 	still, err := st.InspectMemoryByID(h, owner, m.ID)
 	c.NoError(err)
 	c.True(still.ReadAt == nil, "denied by-ID GET must not bump read metadata")
-	got, err := st.GetMemory(h, owner, m.Path, m.Name)
+	got, err := st.GetMemory(h, owner, m.Path)
 	c.NoError(err)
 	c.Eq(m.Body, got.Body)
 	got, err = st.MemoryByID(h, owner, m.ID)
@@ -69,11 +69,11 @@ func TestProtectedMemoryInstructionVerifyOnlyStampsUnproposedLive(t *testing.T) 
 			a.ChildID = "c_verify"
 		}
 		ctx := recall.WithActor(t.Context(), a)
-		live, err := st.PutMemory(h, owner, recall.Memory{Path: "user.auto-load", Name: string(kind), Body: "live"}, recall.PutOpts{})
+		live, err := st.PutMemory(h, owner, recall.Memory{Path: "user.auto-load." + string(kind), Body: "live"}, recall.PutOpts{})
 		c.NoError(err)
 		_, err = st.pool.Exec(h, `UPDATE conversations.memory SET verified_at = NULL WHERE id = $1::uuid`, live.ID)
 		c.NoError(err)
-		verified, err := st.VerifyMemory(ctx, owner, live.Path, live.Name)
+		verified, err := st.VerifyMemory(ctx, owner, live.Path)
 		c.NoError(err)
 		c.NotNil(verified.VerifiedAt)
 		c.Eq(live.Body, verified.Body)
@@ -86,9 +86,9 @@ func TestProtectedMemoryInstructionVerifyOnlyStampsUnproposedLive(t *testing.T) 
 		in.Body = "proposal"
 		_, err = st.PutMemory(ctx, owner, in, recall.PutOpts{})
 		c.NoError(err)
-		_, err = st.VerifyMemory(ctx, owner, live.Path, live.Name)
+		_, err = st.VerifyMemory(ctx, owner, live.Path)
 		c.ErrorIs(err, recall.ErrPendingLocked)
-		still, err := st.InspectMemory(h, owner, live.Path, live.Name)
+		still, err := st.InspectMemory(h, owner, live.Path)
 		c.NoError(err)
 		c.Eq(verified.Body, still.Body)
 		c.Eq(verified.Version, still.Version)
@@ -107,25 +107,25 @@ func TestProtectedMemorySystemCannotMutateOrdinaryKeys(t *testing.T) {
 	st, owner := memoryFixture(t)
 	h := humanMemoryContext(t.Context(), owner)
 	x := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorSystem, OwnerUserID: owner})
-	live, err := st.PutMemory(h, owner, recall.Memory{Path: "p.q.r", Name: "rule", Body: "original"}, recall.PutOpts{})
+	live, err := st.PutMemory(h, owner, recall.Memory{Path: "p.q.r.rule", Body: "original"}, recall.PutOpts{})
 	c.NoError(err)
 	w := recall.Writer{}
 	next := live
 	next.Body = "changed"
 	_, err = st.PutMemory(x, owner, next, recall.PutOpts{})
 	c.ErrorIs(err, recall.ErrProtectedMemory)
-	_, err = st.EditMemory(x, owner, live.Path, live.Name, live.Body, next.Body, w)
+	_, err = st.EditMemory(x, owner, live.Path, live.Body, next.Body, w)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
-	_, err = st.AppendMemory(x, owner, live.Path, live.Name, "append", w)
+	_, err = st.AppendMemory(x, owner, live.Path, "append", w)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
-	_, err = st.VerifyMemory(x, owner, live.Path, live.Name)
+	_, err = st.VerifyMemory(x, owner, live.Path)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
-	_, err = st.MoveMemory(x, owner, live.Path, live.Name, live.Path, "moved", w, nil)
+	_, err = st.MoveMemory(x, owner, live.Path, testSiblingKey(live.Path, "moved"), w, nil)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
-	_, err = st.CopyMemory(x, owner, live.Path, live.Name, live.Path, "copied", w)
+	_, err = st.CopyMemory(x, owner, live.Path, testSiblingKey(live.Path, "copied"), w)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
-	c.ErrorIs(st.DeleteMemory(x, owner, live.Path, live.Name), recall.ErrProtectedMemory)
-	disp, err := st.DeleteMemoryWithReview(x, owner, live.Path, live.Name)
+	c.ErrorIs(st.DeleteMemory(x, owner, live.Path), recall.ErrProtectedMemory)
+	disp, err := st.DeleteMemoryWithReview(x, owner, live.Path)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
 	c.Eq(recall.ReviewNone, disp)
 	_, err = st.DeleteMemoryTree(x, owner, live.Path, new(int32(1)))
@@ -141,7 +141,7 @@ func TestProtectedMemorySystemCannotMutateOrdinaryKeys(t *testing.T) {
 	var n int
 	c.NoError(tx.QueryRow(x, `SELECT count(*) FROM conversations.memory WHERE owner_user_id=$1::uuid`, owner).Scan(&n))
 	c.Eq(1, n)
-	still, err := st.InspectMemory(h, owner, live.Path, live.Name)
+	still, err := st.InspectMemory(h, owner, live.Path)
 	c.NoError(err)
 	c.EqDeep(live, still)
 }
@@ -151,7 +151,7 @@ func TestProtectedMemoryUpsertConflictsWithLateProposalWithoutNamespaceLock(t *t
 	st, owner := memoryFixture(t)
 	h := humanMemoryContext(t.Context(), owner)
 	a := recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner}
-	m := recall.Memory{Path: "user.auto-load", Name: "race", Body: "proposal bytes"}
+	m := recall.Memory{Path: "user.auto-load.race", Body: "proposal bytes"}
 	errs := blockedMemoryWrites(t, st, func(ctx context.Context, tx pgx.Tx) error {
 		if err := LockMemoryNamespace(ctx, tx, owner); err != nil {
 			return err
@@ -184,7 +184,7 @@ func TestProtectedMemoryAgentBulkAndTreeDeleteLimits(t *testing.T) {
 	a := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner})
 	child := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: owner, ChildID: "c_bulk"})
 	put := func(path, name string) recall.Memory {
-		m, err := st.PutMemory(h, owner, recall.Memory{Path: path, Name: name, Body: name}, recall.PutOpts{})
+		m, err := st.PutMemory(h, owner, recall.Memory{Path: path + "." + name, Body: name}, recall.PutOpts{})
 		c.NoError(err)
 		return m
 	}
@@ -193,8 +193,8 @@ func TestProtectedMemoryAgentBulkAndTreeDeleteLimits(t *testing.T) {
 	for i := range 26 {
 		ids = append(ids, put(deep, fmt.Sprintf("row-%d", i)).ID)
 	}
-	shallow := put("projects.one", "ordinary")
-	shallowOrdinaryOnly := put("p.shallow", "ordinary")
+	put("projects.one", "ordinary")
+	put("p.shallow", "ordinary")
 	instruction := put("projects.one.auto-load", "rule")
 	anchor := put("projects.one", "identity")
 	for _, tc := range []struct {
@@ -205,8 +205,8 @@ func TestProtectedMemoryAgentBulkAndTreeDeleteLimits(t *testing.T) {
 	}{
 		{child, deep, 26, recall.ErrProtectedMemory},
 		{child, "p.q.empty", 0, recall.ErrProtectedMemory},
-		{a, shallow.Path, 2, recall.ErrProtectedMemory},
-		{a, shallowOrdinaryOnly.Path, 1, recall.ErrProtectedMemory},
+		{a, "projects.one", 2, recall.ErrProtectedMemory},
+		{a, "p.shallow", 1, recall.ErrProtectedMemory},
 		{a, instruction.Path, 1, recall.ErrProtectedMemory},
 		{a, instruction.Path + ".empty", 0, recall.ErrProtectedMemory},
 		{a, "shared.q.r", 0, recall.ErrReservedPath},
@@ -249,7 +249,7 @@ func TestProtectedMemoryAgentBulkAndTreeDeleteLimits(t *testing.T) {
 func TestProtectedMemoryPublicReadsFailClosed(t *testing.T) {
 	st, owner := memoryFixture(t)
 	h := humanMemoryContext(t.Context(), owner)
-	m, err := st.PutMemory(h, owner, recall.Memory{Path: "ordinary", Name: "note", Body: "fixture"}, recall.PutOpts{})
+	m, err := st.PutMemory(h, owner, recall.Memory{Path: "ordinary.note", Body: "fixture"}, recall.PutOpts{})
 	assert.NewAborting(t).NoError(err)
 	q := recall.SearchQuery{Text: "fixture", MemoryOwner: owner}
 	for _, tc := range []struct {
@@ -270,8 +270,8 @@ func TestProtectedMemoryPublicReadsFailClosed(t *testing.T) {
 			if tc.actor.Kind != recall.ActorInvalid {
 				ctx = recall.WithActor(ctx, tc.actor)
 			}
-			for _, read := range []func(context.Context, string, string, string) (recall.Memory, error){st.GetMemory, st.InspectMemory} {
-				out, err := read(ctx, owner, m.Path, m.Name)
+			for _, read := range []func(context.Context, string, string) (recall.Memory, error){st.GetMemory, st.InspectMemory} {
+				out, err := read(ctx, owner, m.Path)
 				ck.ErrorIs(err, tc.want)
 				ck.Eq("", out.ID)
 			}
@@ -302,17 +302,17 @@ func TestProtectedMemoryGuardedRowTimeoutReleasesNamespace(t *testing.T) {
 	hardDeadline, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 	writeCtx := humanMemoryContext(hardDeadline, owner)
-	first := recall.Memory{Path: "p", Name: "held", Body: "original"}
+	first := recall.Memory{Path: "p.held", Body: "original"}
 	_, err := st.PutMemory(writeCtx, owner, first, recall.PutOpts{})
 	ck.NoError(err)
 	blocker, err := st.pool.Begin(hardDeadline)
 	ck.NoError(err)
 	defer func() { _ = blocker.Rollback(context.Background()) }()
-	_, err = blocker.Exec(hardDeadline, `SELECT id FROM conversations.memory WHERE owner_user_id=$1 AND name='held' FOR UPDATE`, owner)
+	_, err = blocker.Exec(hardDeadline, `SELECT id FROM conversations.memory WHERE owner_user_id=$1 AND subpath(path, -1)::text='held' FOR UPDATE`, owner)
 	ck.NoError(err)
 	done := make(chan error, 1)
 	go func() {
-		_, err := st.AppendMemory(writeCtx, owner, first.Path, first.Name, " do not commit", recall.Writer{})
+		_, err := st.AppendMemory(writeCtx, owner, first.Path, " do not commit", recall.Writer{})
 		done <- err
 	}()
 	// The blocker can see the guarded writer waiting on its row and already
@@ -339,11 +339,11 @@ func TestProtectedMemoryGuardedRowTimeoutReleasesNamespace(t *testing.T) {
 		t.Fatal("server failed to bound row wait")
 	}
 	var before string
-	ck.NoError(blocker.QueryRow(hardDeadline, `SELECT body FROM conversations.memory WHERE owner_user_id=$1 AND name='held'`, owner).Scan(&before))
+	ck.NoError(blocker.QueryRow(hardDeadline, `SELECT body FROM conversations.memory WHERE owner_user_id=$1 AND subpath(path, -1)::text='held'`, owner).Scan(&before))
 	ck.Eq(first.Body, before)
 	progress, progressCancel := context.WithTimeout(writeCtx, 2*time.Second)
 	defer progressCancel()
-	_, err = st.PutMemory(progress, owner, recall.Memory{Path: "p", Name: "other", Body: "progress"}, recall.PutOpts{})
+	_, err = st.PutMemory(progress, owner, recall.Memory{Path: "p.other", Body: "progress"}, recall.PutOpts{})
 	ck.NoError(err, "same owner can write a different row while blocker still holds the first")
 	// The statement setting applies for external/enlisted callers too and is
 	// local to the transaction, not carried into the next use of the connection.

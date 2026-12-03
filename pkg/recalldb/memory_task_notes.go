@@ -15,7 +15,12 @@ import (
 // Never resolve aliases or fall back from a missing descendant to its parent.
 // Restore passes these exact keys to SQL rather than re-parsing paths there.
 func taskNote(path string) (taskNoteKey, bool) {
-	labels := strings.Split(path, ".")
+	end := strings.LastIndexByte(path, '.')
+	if end < 0 {
+		return taskNoteKey{}, false
+	}
+	parent := path[:end]
+	labels := strings.Split(parent, ".")
 	for i := len(labels) - 1; i > 0; i-- {
 		if labels[i] != "tasks" {
 			continue
@@ -54,7 +59,7 @@ func renameEndpoint(a recall.Actor, path string) error {
 		return recall.ErrProtectedMemory
 	}
 	// A tree endpoint at the ledger root would detach all of its notes.
-	if _, note := taskNote(path); note || strings.HasSuffix(path, ".tasks") {
+	if _, note := taskNote(path + ".note"); note || strings.HasSuffix(path, ".tasks") {
 		return recall.ErrLifecycleConflict
 	}
 	return nil

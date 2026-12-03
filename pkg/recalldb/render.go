@@ -68,10 +68,11 @@ const renderProjectNamesLimit = 2000
 const renderDirectoryLimit = 500
 const renderIndexLimit = 2000
 
+// Exclude the reserved project slug auto-load from the directory.
 const directoryMemoryPredicate = `deleted_at IS NULL AND path <@ 'projects' AND nlevel(path) >= 2
- AND NOT path ~ 'projects.auto-load|shared.*'
- AND (published OR (name='identity' AND nlevel(path)=2))`
-const directoryTaskPredicate = `scope <@ 'projects' AND nlevel(scope) >= 2 AND NOT scope ~ 'projects.auto-load|shared.*'`
+ AND NOT path <@ 'projects.auto-load'
+ AND (published OR path ~ 'projects.*{1}.identity')`
+const directoryTaskPredicate = `scope <@ 'projects' AND nlevel(scope) >= 2 AND NOT scope <@ 'projects.auto-load'`
 
 // Seek strictly beyond the previous slug (not its next memory). Keep the
 // candidate bound even if an entire slug has expired, and probe its exact
@@ -106,25 +107,25 @@ const renderProjectNamesCTE = `WITH RECURSIVE memory_slugs(slug,n) AS (
 // Bound candidate rows before binary sort, hook extraction, and window
 // aggregation. The branch for the matched project has its own input budget.
 const renderBackgroundPredicate = `deleted_at IS NULL AND instruction_root IS NULL
- AND NOT (path ~ 'projects.*{1}' AND name='identity') AND NOT path ~ '*.tasks.*'
+ AND NOT path ~ 'projects.*{1}.identity' AND NOT path ~ '*.tasks.*'
  AND (path <@ 'user' OR path <@ 'projects')`
 
 const renderIndexSQL = `WITH sample AS MATERIALIZED (
- (SELECT id,path,name,valid_until FROM conversations.memory WHERE owner_user_id=$1 AND ` + renderBackgroundPredicate + `
- AND path >= 'user'::ltree AND path < 'user-'::ltree ORDER BY path,name LIMIT $4)
+ (SELECT id,path,valid_until FROM conversations.memory WHERE owner_user_id=$1 AND ` + renderBackgroundPredicate + `
+ AND path >= 'user'::ltree AND path < 'user-'::ltree ORDER BY path LIMIT $4)
  UNION ALL
- (SELECT id,path,name,valid_until FROM conversations.memory WHERE owner_user_id=$1 AND ` + renderBackgroundPredicate + `
- AND path >= $2::text::ltree AND path < ($2::text||'-')::ltree ORDER BY path,name LIMIT $4)
+ (SELECT id,path,valid_until FROM conversations.memory WHERE owner_user_id=$1 AND ` + renderBackgroundPredicate + `
+ AND path >= $2::text::ltree AND path < ($2::text||'-')::ltree ORDER BY path LIMIT $4)
 ), prefix AS MATERIALIZED (
- SELECT path,name,id,count(*) OVER() AS total FROM sample
+ SELECT path,id,count(*) OVER() AS total FROM sample
  WHERE (valid_until IS NULL OR valid_until>now())
- ORDER BY path::text COLLATE "C",name COLLATE "C",id LIMIT $3
+ ORDER BY path::text COLLATE "C",id LIMIT $3
 ), sampled AS (
  SELECT count(*) FILTER (WHERE path <@ 'user') >= $4 OR count(*) FILTER (WHERE NOT path <@ 'user') >= $4 AS capped FROM sample
 )
- SELECT left(p.path::text,10240),left(p.name,10240),left(split_part(m.body,chr(10),1),640),p.id::text,p.total,s.capped
+ SELECT left(p.path::text,10240),left(split_part(m.body,chr(10),1),640),p.id::text,p.total,s.capped
  FROM sampled s LEFT JOIN prefix p ON true LEFT JOIN LATERAL (SELECT body FROM conversations.memory WHERE id=p.id OFFSET 0) m ON true
- ORDER BY p.path::text COLLATE "C",p.name COLLATE "C",p.id`
+ ORDER BY p.path::text COLLATE "C",p.id`
 
 func (r renderReader) ProjectNames(ctx context.Context) (map[string]bool, error) {
 	ctx, done := r.queryContext(ctx)
@@ -154,10 +155,10 @@ func (r renderReader) ExistingProjects(ctx context.Context, candidates []string)
 	ctx, done := r.queryContext(ctx)
 	defer done()
 	rows, err := r.tx.Query(ctx, `SELECT slug FROM unnest($2::text[]) AS input(slug)
- WHERE EXISTS (SELECT 1 FROM conversations.memory WHERE owner_user_id=$1 AND deleted_at IS NULL
- AND (published OR (name='identity' AND nlevel(path)=2))
+ WHERE slug <> 'auto-load' AND (EXISTS (SELECT 1 FROM conversations.memory WHERE owner_user_id=$1 AND deleted_at IS NULL
+ AND (published OR path ~ 'projects.*{1}.identity')
  AND (valid_until IS NULL OR valid_until>now()) AND path <@ ('projects.'||slug)::ltree)
- OR EXISTS (SELECT 1 FROM conversations.tasks WHERE owner_user_id=$1 AND scope <@ ('projects.'||slug)::ltree)`, r.owner, candidates)
+ OR EXISTS (SELECT 1 FROM conversations.tasks WHERE owner_user_id=$1 AND scope <@ ('projects.'||slug)::ltree))`, r.owner, candidates)
 	if err != nil {
 		return nil, err
 	}
@@ -198,12 +199,12 @@ func (r renderReader) IndexDetails(ctx context.Context, project string) ([]recal
 	var count *int
 	var capped bool
 	for rows.Next() {
-		var path, name, hook, id *string
-		if err := rows.Scan(&path, &name, &hook, &id, &count, &capped); err != nil {
+		var path, hook, id *string
+		if err := rows.Scan(&path, &hook, &id, &count, &capped); err != nil {
 			return nil, nil, recall.ScanRemainder{}, err
 		}
 		if id != nil {
-			entries = append(entries, recall.IndexEntry{Path: *path, Name: *name, Hook: *hook})
+			entries = append(entries, recall.IndexEntry{Path: *path, Hook: *hook})
 			ids = append(ids, *id)
 		}
 	}
@@ -223,7 +224,7 @@ func (r renderReader) DirectoryDetails(ctx context.Context) ([]recall.DirEntry, 
   FROM sampled s LEFT JOIN (SELECT slug,count(*) OVER() AS total FROM names ORDER BY slug COLLATE "C" LIMIT $2) n ON true
   LEFT JOIN LATERAL (SELECT body FROM conversations.memory WHERE owner_user_id = $1 AND deleted_at IS NULL
     AND (valid_until IS NULL OR valid_until > now())
-    AND path = ('projects.' || n.slug)::ltree AND name = 'about' LIMIT 1) m ON true
+    AND path = ('projects.' || n.slug || '.about')::ltree LIMIT 1) m ON true
   ORDER BY n.slug COLLATE "C"`, r.owner, renderDirectoryLimit, renderDirectoryLimit+1)
 	if err != nil {
 		return nil, recall.ScanRemainder{}, err

@@ -26,14 +26,17 @@ func memoryFixture(t *testing.T) (*Store, string) {
 func writeTestMemory(t *testing.T, st *Store, owner string, m recall.Memory, opts recall.PutOpts) recall.Memory {
 	t.Helper()
 	out, err := st.PutMemory(humanMemoryContext(t.Context(), owner), owner, m, opts)
-	assert.NewAborting(t).NoError(err, "put %s/%s", m.Path, m.Name)
+	assert.NewAborting(t).NoError(err, "put %s", m.Path)
 	return out
 }
 
-func readTestMemory(t *testing.T, st *Store, owner, path, name string) recall.Memory {
+func readTestMemory(t *testing.T, st *Store, owner, path string, leaf ...string) recall.Memory {
 	t.Helper()
-	out, err := st.GetMemory(humanMemoryContext(t.Context(), owner), owner, path, name)
-	assert.NewAborting(t).NoError(err, "get %s/%s", path, name)
+	if len(leaf) == 1 {
+		path += "." + leaf[0]
+	}
+	out, err := st.GetMemory(humanMemoryContext(t.Context(), owner), owner, path)
+	assert.NewAborting(t).NoError(err, "get %s", path)
 	return out
 }
 
@@ -42,22 +45,22 @@ func TestMemoryBodyCapRefusesEveryWritePath(t *testing.T) {
 	st, owner := memoryFixture(t)
 	ctx := t.Context()
 	body := strings.Repeat("é", recall.MemoryBodyMaxBytes/2-1) + " !"
-	mem := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n", Body: body}, recall.PutOpts{})
+	mem := writeTestMemory(t, st, owner, recall.Memory{Path: "p.n", Body: body}, recall.PutOpts{})
 	c.Eq(recall.MemoryBodyMaxBytes, mem.Size, "exact cap accepted")
 	for _, tc := range []struct {
 		name  string
 		write func() error
 	}{
 		{"put", func() error {
-			_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "p", Name: "n", Body: body + "x"}, recall.PutOpts{})
+			_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "p.n", Body: body + "x"}, recall.PutOpts{})
 			return err
 		}},
 		{"edit", func() error {
-			_, err := st.EditMemory(humanMemoryContext(ctx, owner), owner, "p", "n", "!", "é", recall.Writer{})
+			_, err := st.EditMemory(humanMemoryContext(ctx, owner), owner, "p.n", "!", "é", recall.Writer{})
 			return err
 		}},
 		{"append", func() error {
-			_, err := st.AppendMemory(humanMemoryContext(ctx, owner), owner, "p", "n", "x", recall.Writer{})
+			_, err := st.AppendMemory(humanMemoryContext(ctx, owner), owner, "p.n", "x", recall.Writer{})
 			return err
 		}},
 	} {
@@ -72,17 +75,17 @@ func TestMemoryBodyCapRefusesEveryWritePath(t *testing.T) {
 			c.True(mem.UpdatedAt.Equal(out.UpdatedAt), "update time unchanged")
 		})
 	}
-	_, err := st.AppendMemory(humanMemoryContext(ctx, owner), owner, "p", "missing", body+"x", recall.Writer{})
+	_, err := st.AppendMemory(humanMemoryContext(ctx, owner), owner, "p.missing", body+"x", recall.Writer{})
 	c.ErrorIs(err, recall.ErrBodyTooLarge, "oversized first append refused before SQL")
 	c.True(strings.Contains(err.Error(), "meta.ref"), "pointer guidance: %v", err)
-	_, err = st.GetMemory(humanMemoryContext(ctx, owner), owner, "p", "missing")
+	_, err = st.GetMemory(humanMemoryContext(ctx, owner), owner, "p.missing")
 	c.ErrorIs(err, recall.ErrNotFound, "oversized first append created no row")
 }
 
 func TestMemoryPutIdenticalBodyVerifiesWithoutNewVersion(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	m := recall.Memory{Path: "p", Name: "n", Body: "body", Meta: json.RawMessage(`{"a": 1, "b": 2}`)}
+	m := recall.Memory{Path: "p.n", Body: "body", Meta: json.RawMessage(`{"a": 1, "b": 2}`)}
 	first := writeTestMemory(t, st, owner, m, recall.PutOpts{Writer: recall.Writer{ChildID: "c_First"}})
 	c.NotNil(first.VerifiedAt, "new entry confirmed")
 	_, err := st.pool.Exec(t.Context(), `UPDATE conversations.memory SET verified_at = $1 WHERE id = $2::uuid`, ago(time.Hour), first.ID)
@@ -99,7 +102,7 @@ func TestMemoryPutIdenticalBodyVerifiesWithoutNewVersion(t *testing.T) {
 func TestMemoryPutMetaChangeKeepsEmbedding(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	m := recall.Memory{Path: "p", Name: "n", Body: "body"}
+	m := recall.Memory{Path: "p.n", Body: "body"}
 	first := writeTestMemory(t, st, owner, m, recall.PutOpts{})
 	setEmbedding(t, st.pool, "conversations.memory", first.ID, "mx", "[1,2,3]")
 	m.Meta = json.RawMessage(`{"ref": "notes.md"}`)
@@ -118,7 +121,7 @@ func TestMemoryPutMetaChangeKeepsEmbedding(t *testing.T) {
 func TestMemoryPutCASRefusesStaleVersion(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	m := recall.Memory{Path: "p", Name: "n", Body: "one"}
+	m := recall.Memory{Path: "p.n", Body: "one"}
 	first := writeTestMemory(t, st, owner, m, recall.PutOpts{})
 	m.Body = "two"
 	writeTestMemory(t, st, owner, m, recall.PutOpts{ExpectVersion: &first.Version})
@@ -126,7 +129,7 @@ func TestMemoryPutCASRefusesStaleVersion(t *testing.T) {
 	_, err := st.PutMemory(humanMemoryContext(t.Context(), owner), owner, m, recall.PutOpts{ExpectVersion: &first.Version})
 	c.True(errors.Is(err, recall.ErrVersionMismatch) && strings.Contains(err.Error(), "have 2, want 1"), "stale: %v", err)
 	c.Eq("two", readTestMemory(t, st, owner, "p", "n").Body, "CAS failure preserves body")
-	m.Name = "missing"
+	m.Path = testSiblingKey(m.Path, "missing")
 	_, err = st.PutMemory(humanMemoryContext(t.Context(), owner), owner, m, recall.PutOpts{ExpectVersion: &first.Version})
 	c.True(errors.Is(err, recall.ErrVersionMismatch) && strings.Contains(err.Error(), "have 0, want 1"), "missing: %v", err)
 }
@@ -134,7 +137,7 @@ func TestMemoryPutCASRefusesStaleVersion(t *testing.T) {
 func TestMemoryPutExpectZeroRefusesExisting(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	m := recall.Memory{Path: "p", Name: "n", Body: "first"}
+	m := recall.Memory{Path: "p.n", Body: "first"}
 	zero := int64(0)
 	out := writeTestMemory(t, st, owner, m, recall.PutOpts{ExpectVersion: &zero})
 	c.Eq(int64(1), out.Version, "initial version")
@@ -211,10 +214,10 @@ func TestMemoryPutCASConcurrentWritersOneWins(t *testing.T) {
 	t.Run("same-version", func(t *testing.T) {
 		c := assert.NewAborting(t)
 		st, owner := memoryFixture(t)
-		first := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n"}, recall.PutOpts{})
+		first := writeTestMemory(t, st, owner, recall.Memory{Path: "p.n"}, recall.PutOpts{})
 		put := func(body string) func(context.Context) error {
 			return func(ctx context.Context) error {
-				_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "p", Name: "n", Body: body}, recall.PutOpts{ExpectVersion: &first.Version})
+				_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "p.n", Body: body}, recall.PutOpts{ExpectVersion: &first.Version})
 				return err
 			}
 		}
@@ -239,11 +242,11 @@ func TestMemoryPutCASConcurrentWritersOneWins(t *testing.T) {
 		// The blocked writer cannot see the uncommitted winner during its
 		// SELECT. Its INSERT has to wait for the unique-index conflict.
 		errs := blockedMemoryWrites(t, st, func(ctx context.Context, tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body) VALUES ($1::uuid, 'p', 'n', 'winner')`, owner)
+			_, err := tx.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, body) VALUES ($1::uuid, 'p.n'::ltree, 'winner')`, owner)
 			return err
 		}, func(ctx context.Context) error {
 			zero := int64(0)
-			_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "p", Name: "n", Body: "loser"}, recall.PutOpts{ExpectVersion: &zero})
+			_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, recall.Memory{Path: "p.n", Body: "loser"}, recall.PutOpts{ExpectVersion: &zero})
 			return err
 		})
 		c.ErrorIs(errs[0], recall.ErrExists, "map unique-index violation")
@@ -256,10 +259,10 @@ func TestMemoryPutCASConcurrentWritersOneWins(t *testing.T) {
 func TestMemoryEditReplacesUniqueMatch(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n", Body: "a Needle z"}, recall.PutOpts{})
+	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p.n", Body: "a Needle z"}, recall.PutOpts{})
 	setEmbedding(t, st.pool, "conversations.memory", m.ID, "mx", "[1,2,3]")
 	w := recall.Writer{ChildID: "c_Editor", ConversationID: uuid.NewString()}
-	out, err := st.EditMemory(humanMemoryContext(t.Context(), owner), owner, "p", "n", "Needle", "replacement", w)
+	out, err := st.EditMemory(humanMemoryContext(t.Context(), owner), owner, "p.n", "Needle", "replacement", w)
 	c.NoError(err, "edit")
 	c.Eq("a replacement z", out.Body, "exact replacement")
 	c.Eq(m.Version+1, out.Version, "version")
@@ -273,14 +276,14 @@ func TestMemoryEditReplacesUniqueMatch(t *testing.T) {
 func TestMemoryEditRefusesMissingAndAmbiguous(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n", Body: "one two two aaa"}, recall.PutOpts{})
+	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p.n", Body: "one two two aaa"}, recall.PutOpts{})
 	for _, tc := range []struct {
 		name, old, new string
 		want           error
 	}{
 		{"missing-row", "one", "new", recall.ErrNotFound}, {"n", "absent", "new", recall.ErrEditNoMatch}, {"n", "two", "new", recall.ErrEditAmbiguous}, {"n", "one", "one", recall.ErrEditNoop}, {"n", "aa", "new", recall.ErrEditAmbiguous},
 	} {
-		_, err := st.EditMemory(humanMemoryContext(t.Context(), owner), owner, "p", tc.name, tc.old, tc.new, recall.Writer{})
+		_, err := st.EditMemory(humanMemoryContext(t.Context(), owner), owner, "p."+tc.name, tc.old, tc.new, recall.Writer{})
 		c.True(errors.Is(err, tc.want), "edit %s %q: %v", tc.name, tc.old, err)
 	}
 	out := readTestMemory(t, st, owner, "p", "n")
@@ -291,11 +294,11 @@ func TestMemoryEditRefusesMissingAndAmbiguous(t *testing.T) {
 func TestMemoryEditRefusesEmptyMatch(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	for _, m := range []recall.Memory{{Path: "p", Name: "empty"}, {Path: "p", Name: "full", Body: "one"}} {
+	for _, m := range []recall.Memory{{Path: "p.empty"}, {Path: "p.full", Body: "one"}} {
 		first := writeTestMemory(t, st, owner, m, recall.PutOpts{})
-		_, err := st.EditMemory(humanMemoryContext(t.Context(), owner), owner, m.Path, m.Name, "", "new", recall.Writer{})
-		c.ErrorIs(err, recall.ErrEditEmptyMatch, "empty old_string on %s body", m.Name)
-		out := readTestMemory(t, st, owner, m.Path, m.Name)
+		_, err := st.EditMemory(humanMemoryContext(t.Context(), owner), owner, m.Path, "", "new", recall.Writer{})
+		c.ErrorIs(err, recall.ErrEditEmptyMatch, "empty old_string on %s body", recall.Leaf(m.Path))
+		out := readTestMemory(t, st, owner, m.Path)
 		c.Eq(first.Body, out.Body, "body unchanged")
 		c.Eq(first.Version, out.Version, "version unchanged")
 	}
@@ -304,10 +307,10 @@ func TestMemoryEditRefusesEmptyMatch(t *testing.T) {
 func TestMemoryEditConcurrentDisjointEditsBothLand(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n", Body: "one two"}, recall.PutOpts{})
+	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p.n", Body: "one two"}, recall.PutOpts{})
 	edit := func(old, new string) func(context.Context) error {
 		return func(ctx context.Context) error {
-			_, err := st.EditMemory(humanMemoryContext(ctx, owner), owner, "p", "n", old, new, recall.Writer{})
+			_, err := st.EditMemory(humanMemoryContext(ctx, owner), owner, "p.n", old, new, recall.Writer{})
 			return err
 		}
 	}
@@ -324,7 +327,7 @@ func TestMemoryAppendCreatesAndAppends(t *testing.T) {
 	st, owner := memoryFixture(t)
 	w := recall.Writer{ChildID: "c_Appender", ConversationID: uuid.NewString()}
 	for i, tc := range []struct{ text, body string }{{"first", "first"}, {"second\n", "first\nsecond\n"}, {"third", "first\nsecond\nthird"}} {
-		m, err := st.AppendMemory(humanMemoryContext(t.Context(), owner), owner, "p", "n", tc.text, w)
+		m, err := st.AppendMemory(humanMemoryContext(t.Context(), owner), owner, "p.n", tc.text, w)
 		c.NoError(err, "append %d", i)
 		c.Eq(tc.body, m.Body, "body")
 		c.Eq(int64(i+1), m.Version, "version")
@@ -334,7 +337,7 @@ func TestMemoryAppendCreatesAndAppends(t *testing.T) {
 	}
 	appendText := func(text string) func() error {
 		return func() error {
-			_, err := st.AppendMemory(humanMemoryContext(t.Context(), owner), owner, "p", "concurrent", text, w)
+			_, err := st.AppendMemory(humanMemoryContext(t.Context(), owner), owner, "p.concurrent", text, w)
 			return err
 		}
 	}
@@ -349,12 +352,12 @@ func TestMemoryAppendCreatesAndAppends(t *testing.T) {
 func TestMemoryVerifyTouchesOnlyVerifiedAt(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	first := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n", Body: "body", ValidUntil: ago(-time.Hour)}, recall.PutOpts{Writer: recall.Writer{ChildID: "c_Writer"}})
+	first := writeTestMemory(t, st, owner, recall.Memory{Path: "p.n", Body: "body", ValidUntil: ago(-time.Hour)}, recall.PutOpts{Writer: recall.Writer{ChildID: "c_Writer"}})
 	setEmbedding(t, st.pool, "conversations.memory", first.ID, "mx", "[1,2,3]")
 	_, err := st.pool.Exec(t.Context(), `UPDATE conversations.memory SET verified_at = NULL WHERE id = $1::uuid`, first.ID)
 	c.NoError(err, "seed unverified legacy state")
 	first = readTestMemory(t, st, owner, "p", "n")
-	out, err := st.VerifyMemory(humanMemoryContext(t.Context(), owner), owner, "p", "n")
+	out, err := st.VerifyMemory(humanMemoryContext(t.Context(), owner), owner, "p.n")
 	c.NoError(err, "verify")
 	c.NotNil(out.VerifiedAt, "verified_at set")
 	out.VerifiedAt = nil
@@ -362,7 +365,7 @@ func TestMemoryVerifyTouchesOnlyVerifiedAt(t *testing.T) {
 	var model string
 	c.NoError(st.pool.QueryRow(t.Context(), `SELECT embedding_model FROM conversations.memory WHERE id = $1::uuid AND embedding IS NOT NULL`, first.ID).Scan(&model), "embedding preserved")
 	c.Eq("mx", model, "model preserved")
-	_, err = st.VerifyMemory(humanMemoryContext(t.Context(), owner), owner, "p", "missing")
+	_, err = st.VerifyMemory(humanMemoryContext(t.Context(), owner), owner, "p.missing")
 	c.True(errors.Is(err, recall.ErrNotFound), "missing row: %v", err)
 }
 
@@ -370,7 +373,7 @@ func TestMemoryReadAtThrottled(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
 	ctx := t.Context()
-	first := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "n"}, recall.PutOpts{})
+	first := writeTestMemory(t, st, owner, recall.Memory{Path: "p.n"}, recall.PutOpts{})
 	c.Nil(first.ReadAt, "unset on put")
 	a := readTestMemory(t, st, owner, "p", "n")
 	c.NotNil(a.ReadAt, "first read refreshes timestamp")
@@ -400,8 +403,8 @@ func TestMemoryTreeOmitBody(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
 	line := strings.Repeat("日", 121)
-	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "long", Body: line + "\nsecondary"}, recall.PutOpts{})
-	writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "short", Body: "first\nsecond"}, recall.PutOpts{})
+	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p.long", Body: line + "\nsecondary"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.short", Body: "first\nsecond"}, recall.PutOpts{})
 	for _, omit := range []bool{false, true} {
 		rowsPage, err := st.MemoryTree(humanMemoryContext(t.Context(), owner), owner, "p", recall.TreeOpts{OmitBody: omit})
 		rows := rowsPage.Rows
@@ -422,39 +425,39 @@ func TestMemoryPathsCounts(t *testing.T) {
 	st, owner := memoryFixture(t)
 	other := insertUser(t, st.pool, "other")
 	for _, path := range []string{"p", "p.a", "p.a.b", "q"} {
-		writeTestMemory(t, st, owner, recall.Memory{Path: path, Name: "first"}, recall.PutOpts{})
+		writeTestMemory(t, st, owner, recall.Memory{Path: path + "." + "first"}, recall.PutOpts{})
 	}
-	latest := writeTestMemory(t, st, owner, recall.Memory{Path: "p.a", Name: "second"}, recall.PutOpts{})
-	writeTestMemory(t, st, other, recall.Memory{Path: "p.a", Name: "other"}, recall.PutOpts{})
-	writeTestMemory(t, st, owner, recall.Memory{Path: "p.a", Name: "gone"}, recall.PutOpts{})
-	c.NoError(st.DeleteMemory(humanMemoryContext(t.Context(), owner), owner, "p.a", "gone"), "tombstone")
+	latest := writeTestMemory(t, st, owner, recall.Memory{Path: "p.a.second"}, recall.PutOpts{})
+	writeTestMemory(t, st, other, recall.Memory{Path: "p.a.other"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.a.gone"}, recall.PutOpts{})
+	c.NoError(st.DeleteMemory(humanMemoryContext(t.Context(), owner), owner, "p.a.gone"), "tombstone")
 	rows, err := st.MemoryPaths(humanMemoryContext(t.Context(), owner), owner, "p", 1)
 	c.NoError(err, "paths")
 	c.Eq(2, len(rows), "excludes grandchild and other roots")
-	c.Eq("p", rows[0].Path, "root first")
-	c.Eq("p.a", rows[1].Path, "child second")
-	c.Eq(2, rows[1].Memories, "counts only own live rows")
+	c.Eq("p.a", rows[0].Path, "interior child first")
+	c.Eq("p.first", rows[1].Path, "direct memory second")
+	c.Eq(3, rows[0].Memories, "counts only own live rows")
 	c.Eq(0, rows[1].Tasks, "no shared task ledger")
-	c.True(latest.UpdatedAt.Equal(rows[1].UpdatedAt), "max live update time")
+	c.True(latest.UpdatedAt.Equal(rows[0].UpdatedAt), "max live update time")
 	all, err := st.MemoryPaths(humanMemoryContext(t.Context(), owner), owner, "", 0)
 	c.NoError(err, "empty prefix")
-	c.Eq(4, len(all), "all paths")
+	c.Eq(9, len(all), "all paths")
 }
 
 func TestMemoryMoveRefusesLiveTarget(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	src := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "source"}, recall.PutOpts{})
-	dst := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "target"}, recall.PutOpts{})
+	src := writeTestMemory(t, st, owner, recall.Memory{Path: "p.source"}, recall.PutOpts{})
+	dst := writeTestMemory(t, st, owner, recall.Memory{Path: "p.target"}, recall.PutOpts{})
 	for _, transfer := range []func() (recall.Memory, error){
 		func() (recall.Memory, error) {
-			return st.MoveMemory(humanMemoryContext(t.Context(), owner), owner, "p", "source", "p", "target", recall.Writer{}, nil)
+			return st.MoveMemory(humanMemoryContext(t.Context(), owner), owner, "p.source", "p.target", recall.Writer{}, nil)
 		},
 		func() (recall.Memory, error) {
-			return st.CopyMemory(humanMemoryContext(t.Context(), owner), owner, "p", "source", "p", "target", recall.Writer{})
+			return st.CopyMemory(humanMemoryContext(t.Context(), owner), owner, "p.source", "p.target", recall.Writer{})
 		},
 		func() (recall.Memory, error) {
-			return st.MoveMemory(humanMemoryContext(t.Context(), owner), owner, "p", "source", "p", "source", recall.Writer{}, nil)
+			return st.MoveMemory(humanMemoryContext(t.Context(), owner), owner, "p.source", "p.source", recall.Writer{}, nil)
 		},
 	} {
 		_, err := transfer()
@@ -468,19 +471,19 @@ func TestMemoryMoveAndCopy(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
 	ctx := t.Context()
-	m := recall.Memory{Path: "p", Name: "source", Body: "first", Meta: json.RawMessage(`{"label":"saved"}`), ValidUntil: ago(-time.Hour)}
+	m := recall.Memory{Path: "p.source", Body: "first", Meta: json.RawMessage(`{"label":"saved"}`), ValidUntil: ago(-time.Hour)}
 	writeTestMemory(t, st, owner, m, recall.PutOpts{})
 	m.Body = "updated"
 	writeTestMemory(t, st, owner, m, recall.PutOpts{})
-	_, err := st.pool.Exec(ctx, `UPDATE conversations.memory SET verified_at = $1 WHERE owner_user_id = $2::uuid AND name = 'source'`, ago(time.Hour), owner)
+	_, err := st.pool.Exec(ctx, `UPDATE conversations.memory SET verified_at = $1 WHERE owner_user_id = $2::uuid AND subpath(path, -1)::text= 'source'`, ago(time.Hour), owner)
 	c.NoError(err, "age source verification")
 	src := readTestMemory(t, st, owner, "p", "source")
 	w := recall.Writer{ChildID: "c_Transfer", ConversationID: uuid.NewString()}
-	copied, err := st.CopyMemory(humanMemoryContext(ctx, owner), owner, "p", "source", "q", "copied", w)
+	copied, err := st.CopyMemory(humanMemoryContext(ctx, owner), owner, "p.source", "q.copied", w)
 	c.NoError(err, "copy")
 	c.Eq(src.ID, readTestMemory(t, st, owner, "p", "source").ID, "source still live after copy")
 	c.Eq(int64(1), copied.Version, "copy starts at version 1")
-	moved, err := st.MoveMemory(humanMemoryContext(ctx, owner), owner, "p", "source", "q", "moved", w, nil)
+	moved, err := st.MoveMemory(humanMemoryContext(ctx, owner), owner, "p.source", "q.moved", w, nil)
 	c.NoError(err, "move")
 	c.Eq(src.Version+1, moved.Version, "move advances source version")
 	_, err = st.MemoryByID(humanMemoryContext(ctx, owner), owner, src.ID)
@@ -501,10 +504,10 @@ func TestMemoryDeleteTreeTombstones(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
 	other := insertUser(t, st.pool, "other")
-	root := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "root"}, recall.PutOpts{})
-	writeTestMemory(t, st, owner, recall.Memory{Path: "p.a", Name: "child"}, recall.PutOpts{})
-	writeTestMemory(t, st, owner, recall.Memory{Path: "pp", Name: "not-descendant"}, recall.PutOpts{})
-	writeTestMemory(t, st, other, recall.Memory{Path: "p", Name: "root"}, recall.PutOpts{})
+	root := writeTestMemory(t, st, owner, recall.Memory{Path: "p.root"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.a.child"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "pp.not-descendant"}, recall.PutOpts{})
+	writeTestMemory(t, st, other, recall.Memory{Path: "p.root"}, recall.PutOpts{})
 	ctx := t.Context()
 	zero, one, two, negative := int32(0), int32(1), int32(2), int32(-1)
 	for _, expected := range []*int32{nil, &negative} {
@@ -541,12 +544,12 @@ func TestMemoryDeleteByIDOwnerScoped(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
 	other := insertUser(t, st.pool, "other")
-	m := recall.Memory{Path: "p", Name: "n"}
+	m := recall.Memory{Path: "p.n"}
 	own := writeTestMemory(t, st, owner, m, recall.PutOpts{})
 	foreign := writeTestMemory(t, st, other, m, recall.PutOpts{})
 	keys, err := st.DeleteMemoriesByID(humanMemoryContext(t.Context(), owner), owner, []string{foreign.ID, "malformed", strings.ReplaceAll(own.ID, "-", ""), own.ID, uuid.NewString()})
 	c.NoError(err, "delete by ID")
-	c.EqDiff([]recall.MemoryKey{{Path: "p", Name: "n"}}, keys, "only own live row")
+	c.EqDiff([]recall.MemoryKey{{Path: "p.n"}}, keys, "only own live row")
 	c.Eq(foreign.ID, readTestMemory(t, st, other, "p", "n").ID, "other owner still live")
 	_, err = st.MemoryByID(humanMemoryContext(t.Context(), owner), owner, own.ID)
 	c.True(errors.Is(err, recall.ErrNotFound), "own row gone: %v", err)
@@ -556,7 +559,7 @@ func TestMemoryWriterRecorded(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
 	w := recall.Writer{ChildID: "c_Writer", ConversationID: uuid.NewString()}
-	m := recall.Memory{Path: "p", Name: "n", Body: "first"}
+	m := recall.Memory{Path: "p.n", Body: "first"}
 	first := writeTestMemory(t, st, owner, m, recall.PutOpts{Writer: w})
 	c.Eq(w.ChildID, first.UpdatedByChildID, "child writer")
 	c.Eq(w.ConversationID, first.UpdatedByConversationID, "conversation writer")
@@ -587,10 +590,10 @@ func assertMemorySearch(t *testing.T, st *Store, q recall.SearchQuery, want ...r
 			}
 			for _, m := range want {
 				hit, ok := byID[recall.HitID(recall.SourceMemory, m.ID)]
-				c.True(ok, "expected %s", m.Name)
-				c.True(m.UpdatedAt.Equal(hit.UpdatedAt) && hit.When.Equal(hit.UpdatedAt), "updated_at on %s", m.Name)
-				c.EqDeep(m.VerifiedAt, hit.VerifiedAt, "verified_at on %s", m.Name)
-				c.EqDeep(m.ValidUntil, hit.ValidUntil, "valid_until on %s", m.Name)
+				c.True(ok, "expected %s", recall.Leaf(m.Path))
+				c.True(m.UpdatedAt.Equal(hit.UpdatedAt) && hit.When.Equal(hit.UpdatedAt), "updated_at on %s", recall.Leaf(m.Path))
+				c.EqDeep(m.VerifiedAt, hit.VerifiedAt, "verified_at on %s", recall.Leaf(m.Path))
+				c.EqDeep(m.ValidUntil, hit.ValidUntil, "valid_until on %s", recall.Leaf(m.Path))
 			}
 			rowsPage, err := st.MemoryTree(humanMemoryContext(t.Context(), q.MemoryOwner), q.MemoryOwner, "p", recall.TreeOpts{})
 			rows := rowsPage.Rows
@@ -604,7 +607,7 @@ func assertMemorySearch(t *testing.T, st *Store, q recall.SearchQuery, want ...r
 
 func searchTestMemory(t *testing.T, st *Store, owner, name, meta string, expiry *time.Time) recall.Memory {
 	t.Helper()
-	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: name, Body: "quartermaster notes", Meta: json.RawMessage(meta), ValidUntil: expiry}, recall.PutOpts{})
+	m := writeTestMemory(t, st, owner, recall.Memory{Path: "p." + name, Body: "quartermaster notes", Meta: json.RawMessage(meta), ValidUntil: expiry}, recall.PutOpts{})
 	setEmbedding(t, st.pool, "conversations.memory", m.ID, "mx", "[1,2,3]")
 	return m
 }
@@ -641,11 +644,11 @@ func TestSearchMemoryVerifiedSince(t *testing.T) {
 	fallback.VerifiedAt = nil
 	_, err = st.pool.Exec(ctx, `UPDATE conversations.memory SET verified_at = $1 WHERE id = $2::uuid`, old, staleVerification.ID)
 	c.NoError(err, "age verification while keeping update recent")
-	confirmed, err = st.VerifyMemory(humanMemoryContext(ctx, owner), owner, "p", confirmed.Name)
+	confirmed, err = st.VerifyMemory(humanMemoryContext(ctx, owner), owner, "p."+recall.Leaf(confirmed.Path))
 	c.NoError(err, "confirm old memory")
 	q := recall.SearchQuery{MemoryOwner: owner, Text: "quartermaster", VerifiedSince: ago(time.Hour)}
 	t.Run("before-rewrite", func(t *testing.T) { assertMemorySearch(t, st, q, confirmed, fallback) })
-	rewritten := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: staleVerification.Name, Body: "quartermaster revised"}, recall.PutOpts{})
+	rewritten := writeTestMemory(t, st, owner, recall.Memory{Path: "p." + recall.Leaf(staleVerification.Path), Body: "quartermaster revised"}, recall.PutOpts{})
 	setEmbedding(t, st.pool, "conversations.memory", rewritten.ID, "mx", "[1,2,3]")
 	c.True(rewritten.VerifiedAt != nil && rewritten.VerifiedAt.After(*q.VerifiedSince), "rewrite refreshes verification")
 	t.Run("after-rewrite", func(t *testing.T) { assertMemorySearch(t, st, q, confirmed, fallback, rewritten) })
@@ -665,22 +668,22 @@ func TestMemoryLegacyOversizedBody(t *testing.T) {
 	defer func() { _ = tx.Rollback(ctx) }()
 	_, err = tx.Exec(ctx, `ALTER TABLE conversations.memory DISABLE TRIGGER memory_body_cap`)
 	c.NoError(err, "temporarily bypass cap for legacy fixture")
-	_, err = tx.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
-  VALUES ($1::uuid, 'legacy'::ltree, 'single', $2), ($1::uuid, 'legacy.sub'::ltree, 'tree', $2), ($1::uuid, 'repair'::ltree, 'shrink', $2)`, owner, body)
+	_, err = tx.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, body)
+  VALUES ($1::uuid, 'legacy.single'::ltree, $2), ($1::uuid, 'legacy.sub.tree'::ltree, $2), ($1::uuid, 'repair.shrink'::ltree, $2)`, owner, body)
 	c.NoError(err, "write legacy rows")
 	_, err = tx.Exec(ctx, `ALTER TABLE conversations.memory ENABLE TRIGGER memory_body_cap`)
 	c.NoError(err, "restore cap enforcement")
 	c.NoError(tx.Commit(ctx), "commit legacy fixture")
 
-	_, err = st.pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
-  VALUES ($1::uuid, 'legacy'::ltree, 'oversized-new', $2)`, owner, body)
+	_, err = st.pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, body)
+  VALUES ($1::uuid, 'legacy.oversized-new'::ltree, $2)`, owner, body)
 	var pgErr *pgconn.PgError
 	c.True(errors.As(err, &pgErr) && pgErr.Code == "23514", "database refuses new oversized body: %v", err)
 
 	var meta string
-	c.NoError(st.pool.QueryRow(ctx, `UPDATE conversations.memory SET body = body, meta = '{"raw": true}' WHERE owner_user_id = $1::uuid AND name = 'single' RETURNING meta::text`, owner).Scan(&meta), "raw UPDATE with unchanged oversized body")
+	c.NoError(st.pool.QueryRow(ctx, `UPDATE conversations.memory SET body = body, meta = '{"raw": true}' WHERE owner_user_id = $1::uuid AND subpath(path, -1)::text= 'single' RETURNING meta::text`, owner).Scan(&meta), "raw UPDATE with unchanged oversized body")
 	c.Eq(`{"raw": true}`, meta, "raw metadata update landed")
-	_, err = st.pool.Exec(ctx, `UPDATE conversations.memory SET body = body || 'x' WHERE owner_user_id = $1::uuid AND name = 'single'`, owner)
+	_, err = st.pool.Exec(ctx, `UPDATE conversations.memory SET body = body || 'x' WHERE owner_user_id = $1::uuid AND subpath(path, -1)::text= 'single'`, owner)
 	c.True(errors.As(err, &pgErr) && pgErr.Code == "23514", "database refuses changed oversized body: %v", err)
 
 	initialPage, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, "legacy", recall.TreeOpts{})
@@ -696,7 +699,7 @@ func TestMemoryLegacyOversizedBody(t *testing.T) {
 	c.NoError(err, "read second legacy memory by ID")
 	c.Eq(body, byID.Body, "legacy body readable by ID")
 	c.NotNil(byID.ReadAt, "ID read refreshed read_at")
-	verified, err := st.VerifyMemory(humanMemoryContext(ctx, owner), owner, "legacy", "single")
+	verified, err := st.VerifyMemory(humanMemoryContext(ctx, owner), owner, "legacy.single")
 	c.NoError(err, "verify legacy empty timestamp")
 	c.NotNil(verified.VerifiedAt, "legacy row confirmed")
 	c.Eq(read.Version, verified.Version, "verify leaves version alone")
@@ -704,16 +707,16 @@ func TestMemoryLegacyOversizedBody(t *testing.T) {
 	w := recall.Writer{}
 	_, err = st.PutMemory(humanMemoryContext(ctx, owner), owner, verified, recall.PutOpts{})
 	c.True(errors.Is(err, recall.ErrBodyTooLarge), "identical oversized put refused: %v", err)
-	_, err = st.EditMemory(humanMemoryContext(ctx, owner), owner, "legacy", "single", body, "y"+body[1:], w)
+	_, err = st.EditMemory(humanMemoryContext(ctx, owner), owner, "legacy.single", body, "y"+body[1:], w)
 	c.True(errors.Is(err, recall.ErrBodyTooLarge), "oversized edit refused: %v", err)
-	_, err = st.AppendMemory(humanMemoryContext(ctx, owner), owner, "legacy", "single", "extra", w)
+	_, err = st.AppendMemory(humanMemoryContext(ctx, owner), owner, "legacy.single", "extra", w)
 	c.True(errors.Is(err, recall.ErrBodyTooLarge), "oversized append refused: %v", err)
 	t.Run("move", func(t *testing.T) {
-		_, err := st.MoveMemory(humanMemoryContext(ctx, owner), owner, "legacy", "single", "destination", "moved", w, nil)
+		_, err := st.MoveMemory(humanMemoryContext(ctx, owner), owner, "legacy.single", "destination.moved", w, nil)
 		assert.NewAborting(t).ErrorIs(err, recall.ErrBodyTooLarge, "oversized move refused before SQL")
 	})
 	t.Run("copy", func(t *testing.T) {
-		_, err := st.CopyMemory(humanMemoryContext(ctx, owner), owner, "legacy", "single", "destination", "copied", w)
+		_, err := st.CopyMemory(humanMemoryContext(ctx, owner), owner, "legacy.single", "destination.copied", w)
 		assert.NewAborting(t).ErrorIs(err, recall.ErrBodyTooLarge, "oversized copy refused before SQL")
 	})
 	c.EqDeep(verified, readTestMemory(t, st, owner, "legacy", "single"), "refusals leave source unchanged")
@@ -722,12 +725,12 @@ func TestMemoryLegacyOversizedBody(t *testing.T) {
 	c.NoError(err, "inspect refused destinations")
 	c.Eq(0, len(dest), "no destination ever inserted")
 
-	repaired, err := st.EditMemory(humanMemoryContext(ctx, owner), owner, "repair", "shrink", body, body[1:], w)
+	repaired, err := st.EditMemory(humanMemoryContext(ctx, owner), owner, "repair.shrink", body, body[1:], w)
 	c.NoError(err, "edit can shrink a legacy body to the cap")
 	c.Eq(body[1:], repaired.Body, "shorter body")
 	c.Eq(int64(2), repaired.Version, "repair advances version")
 
-	c.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "legacy", "single"), "tombstone oversized row")
+	c.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "legacy.single"), "tombstone oversized row")
 	count, err := st.DeleteMemoryTree(humanMemoryContext(ctx, owner), owner, "legacy", new(int32(1)))
 	c.NoError(err, "tombstone oversized descendant")
 	c.Eq(int32(1), count.Deleted, "only the remaining descendant was live")
@@ -742,29 +745,29 @@ func TestMemoryLegacyChildPaths(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
 	ctx := t.Context()
-	_, err := st.pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
- VALUES ($1::uuid, 'child', 'root', 'quartermaster'), ($1::uuid, 'child.notes', 'legacy', 'quartermaster')`, owner)
+	_, err := st.pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, body)
+ VALUES ($1::uuid, 'child.root.note'::ltree, 'quartermaster'), ($1::uuid, 'child.notes.legacy'::ltree, 'quartermaster')`, owner)
 	c.NoError(err, "seed legacy child paths")
-	root := readTestMemory(t, st, owner, "child", "root")
+	root := readTestMemory(t, st, owner, "child.root.note")
 	legacy := readTestMemory(t, st, owner, "child.notes", "legacy")
 	for _, m := range []recall.Memory{root, legacy} {
 		_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, m, recall.PutOpts{})
 		c.ErrorIs(err, recall.ErrInvalidPath, "put rejects legacy write destination %s", m.Path)
-		_, err = st.AppendMemory(humanMemoryContext(ctx, owner), owner, m.Path, "missing", "new", recall.Writer{})
+		_, err = st.AppendMemory(humanMemoryContext(ctx, owner), owner, testSiblingKey(m.Path, "missing"), "new", recall.Writer{})
 		c.ErrorIs(err, recall.ErrInvalidPath, "append cannot create there")
-		_, err = st.CopyMemory(humanMemoryContext(ctx, owner), owner, m.Path, m.Name, m.Path, "copied", recall.Writer{})
+		_, err = st.CopyMemory(humanMemoryContext(ctx, owner), owner, m.Path, testSiblingKey(m.Path, "copied"), recall.Writer{})
 		c.ErrorIs(err, recall.ErrInvalidPath, "copy refuses legacy destination")
-		_, err = st.MoveMemory(humanMemoryContext(ctx, owner), owner, m.Path, m.Name, m.Path, "moved", recall.Writer{}, nil)
+		_, err = st.MoveMemory(humanMemoryContext(ctx, owner), owner, m.Path, testSiblingKey(m.Path, "moved"), recall.Writer{}, nil)
 		c.ErrorIs(err, recall.ErrInvalidPath, "move refuses legacy destination")
 	}
-	valid := writeTestMemory(t, st, owner, recall.Memory{Path: "child.c_Valid", Name: "new", Body: "quartermaster"}, recall.PutOpts{})
+	valid := writeTestMemory(t, st, owner, recall.Memory{Path: "child.c_Valid.new", Body: "quartermaster"}, recall.PutOpts{})
 	rowsPage, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, "child", recall.TreeOpts{})
 	rows := rowsPage.Rows
 	c.NoError(err, "bare child tree prefix")
 	c.Eq(3, len(rows), "lists both legacy entries and the new child")
 	paths, err := st.MemoryPaths(humanMemoryContext(ctx, owner), owner, "child", 0)
 	c.NoError(err, "bare child path prefix")
-	c.Eq(3, len(paths), "all three paths")
+	c.Eq(6, len(paths), "all three paths and their parent nodes")
 	for _, m := range []recall.Memory{root, legacy, valid} {
 		setEmbedding(t, st.pool, "conversations.memory", m.ID, "mx", "[1,2,3]")
 	}
@@ -772,18 +775,18 @@ func TestMemoryLegacyChildPaths(t *testing.T) {
 	t.Run("search-root", func(t *testing.T) { assertMemorySearch(t, st, q, root, legacy, valid) })
 	q.Under = "child.notes"
 	t.Run("search-legacy", func(t *testing.T) { assertMemorySearch(t, st, q, legacy) })
-	_, err = st.EditMemory(humanMemoryContext(ctx, owner), owner, legacy.Path, legacy.Name, "quartermaster", "revised", recall.Writer{})
+	_, err = st.EditMemory(humanMemoryContext(ctx, owner), owner, legacy.Path, "quartermaster", "revised", recall.Writer{})
 	c.NoError(err, "edit existing legacy entry")
-	appended, err := st.AppendMemory(humanMemoryContext(ctx, owner), owner, legacy.Path, legacy.Name, "extra", recall.Writer{})
+	appended, err := st.AppendMemory(humanMemoryContext(ctx, owner), owner, legacy.Path, "extra", recall.Writer{})
 	c.NoError(err, "append existing legacy entry")
 	c.Eq("revised\nextra", appended.Body, "body updated")
-	_, err = st.VerifyMemory(humanMemoryContext(ctx, owner), owner, legacy.Path, legacy.Name)
+	_, err = st.VerifyMemory(humanMemoryContext(ctx, owner), owner, legacy.Path)
 	c.NoError(err, "verify legacy entry")
-	_, err = st.CopyMemory(humanMemoryContext(ctx, owner), owner, legacy.Path, legacy.Name, valid.Path, "copied", recall.Writer{})
+	_, err = st.CopyMemory(humanMemoryContext(ctx, owner), owner, legacy.Path, testSiblingKey(valid.Path, "copied"), recall.Writer{})
 	c.NoError(err, "copy legacy source to valid destination")
-	_, err = st.MoveMemory(humanMemoryContext(ctx, owner), owner, root.Path, root.Name, valid.Path, "moved", recall.Writer{}, nil)
+	_, err = st.MoveMemory(humanMemoryContext(ctx, owner), owner, root.Path, testSiblingKey(valid.Path, "moved"), recall.Writer{}, nil)
 	c.NoError(err, "move legacy source to valid destination")
-	c.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, legacy.Path, legacy.Name), "delete legacy entry by key")
+	c.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, legacy.Path), "delete legacy entry by key")
 	n, err := st.DeleteMemoryTree(humanMemoryContext(ctx, owner), owner, "child", new(int32(3)))
 	c.NoError(err, "bare child deletion prefix")
 	c.Eq(int32(3), n.Deleted, "tombstoned remaining child entries")
@@ -793,7 +796,7 @@ func TestMemoryExpiryReplacementAndPreservation(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
 	ctx := t.Context()
-	m := recall.Memory{Path: "p", Name: "n", Body: "one", ValidUntil: ago(-time.Hour)}
+	m := recall.Memory{Path: "p.n", Body: "one", ValidUntil: ago(-time.Hour)}
 	first := writeTestMemory(t, st, owner, m, recall.PutOpts{})
 	ageVerification := func() *time.Time {
 		old := ago(time.Hour)
@@ -802,16 +805,16 @@ func TestMemoryExpiryReplacementAndPreservation(t *testing.T) {
 		return old
 	}
 	old := ageVerification()
-	edited, err := st.EditMemory(humanMemoryContext(ctx, owner), owner, m.Path, m.Name, "one", "two", recall.Writer{})
+	edited, err := st.EditMemory(humanMemoryContext(ctx, owner), owner, m.Path, "one", "two", recall.Writer{})
 	c.NoError(err, "edit")
 	c.EqDeep(first.ValidUntil, edited.ValidUntil, "edit preserves expiry")
 	c.True(edited.VerifiedAt != nil && edited.VerifiedAt.After(*old), "edit confirms")
 	old = ageVerification()
-	appended, err := st.AppendMemory(humanMemoryContext(ctx, owner), owner, m.Path, m.Name, "three", recall.Writer{})
+	appended, err := st.AppendMemory(humanMemoryContext(ctx, owner), owner, m.Path, "three", recall.Writer{})
 	c.NoError(err, "append")
 	c.EqDeep(first.ValidUntil, appended.ValidUntil, "append preserves expiry")
 	c.True(appended.VerifiedAt != nil && appended.VerifiedAt.After(*old), "append confirms")
-	verified, err := st.VerifyMemory(humanMemoryContext(ctx, owner), owner, m.Path, m.Name)
+	verified, err := st.VerifyMemory(humanMemoryContext(ctx, owner), owner, m.Path)
 	c.NoError(err, "verify")
 	c.EqDeep(first.ValidUntil, verified.ValidUntil, "verify preserves expiry")
 	old = ageVerification()
@@ -827,7 +830,7 @@ func TestMemoryDeleteTreePreservesConcurrentInsert(t *testing.T) {
 	st, owner := memoryFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	original := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "original"}, recall.PutOpts{})
+	original := writeTestMemory(t, st, owner, recall.Memory{Path: "p.original"}, recall.PutOpts{})
 	writer, err := st.pool.Begin(ctx)
 	c.NoError(err)
 	defer func() { _ = writer.Rollback(context.Background()) }()
@@ -836,15 +839,15 @@ func TestMemoryDeleteTreePreservesConcurrentInsert(t *testing.T) {
 	// The insert must commit after the SELECT snapshot, but before an
 	// incorrect second scan of the subtree would run.
 	done := waitForMemoryTreeDeleteLock(t, ctx, st, writer, owner, 1)
-	_, err = writer.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
-   VALUES ($1::uuid, 'p.child', 'concurrent', 'new')`, owner)
+	_, err = writer.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, body)
+   VALUES ($1::uuid, 'p.child.concurrent'::ltree, 'new')`, owner)
 	c.NoError(err)
 	c.NoError(writer.Commit(ctx))
 	got := <-done
 	c.NoError(got.err)
 	c.Eq(int32(1), got.Deleted)
 	c.Nil(got.ActualCount)
-	_, err = st.GetMemory(humanMemoryContext(ctx, owner), owner, "p", "original")
+	_, err = st.GetMemory(humanMemoryContext(ctx, owner), owner, "p.original")
 	c.ErrorIs(err, recall.ErrNotFound)
 	readTestMemory(t, st, owner, "p.child", "concurrent")
 }
@@ -852,15 +855,15 @@ func TestMemoryDeleteTreePreservesConcurrentInsert(t *testing.T) {
 func TestMemoryDeleteTreeRejectsConcurrentRemoval(t *testing.T) {
 	for _, tc := range []struct{ name, update string }{
 		{"tombstone", `UPDATE conversations.memory SET deleted_at = now() WHERE id = $1::uuid`},
-		{"move out", `UPDATE conversations.memory SET path = 'outside'::ltree WHERE id = $1::uuid`},
+		{"move out", `UPDATE conversations.memory SET path = 'outside.moved'::ltree WHERE id = $1::uuid`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := assert.NewAborting(t)
 			st, owner := memoryFixture(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			removed := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "selected"}, recall.PutOpts{})
-			sibling := writeTestMemory(t, st, owner, recall.Memory{Path: "p.child", Name: "sibling"}, recall.PutOpts{})
+			removed := writeTestMemory(t, st, owner, recall.Memory{Path: "p.selected"}, recall.PutOpts{})
+			sibling := writeTestMemory(t, st, owner, recall.Memory{Path: "p.child.sibling"}, recall.PutOpts{})
 			writer, err := st.pool.Begin(ctx)
 			c.NoError(err)
 			defer func() { _ = writer.Rollback(context.Background()) }()
@@ -875,7 +878,7 @@ func TestMemoryDeleteTreeRejectsConcurrentRemoval(t *testing.T) {
 			c.NotNil(got.ActualCount, "the sibling alone remains after the locked row stops matching")
 			c.Eq(int64(1), *got.ActualCount)
 			c.Eq(int32(0), got.Deleted)
-			c.Eq(sibling.ID, readTestMemory(t, st, owner, sibling.Path, sibling.Name).ID)
+			c.Eq(sibling.ID, readTestMemory(t, st, owner, sibling.Path).ID)
 		})
 	}
 }
@@ -937,10 +940,10 @@ func TestMemoryPathsIncludesTaskScopes(t *testing.T) {
 	add(other, "p.a.deep.ledger", 5)
 	add(other, "p.secret", 1)
 	add("", "p.unowned", 1)
-	writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "preview"}, recall.PutOpts{})
-	writeTestMemory(t, st, owner, recall.Memory{Path: "p.b", Name: "one"}, recall.PutOpts{})
-	writeTestMemory(t, st, owner, recall.Memory{Path: "p.b", Name: "two"}, recall.PutOpts{})
-	writeTestMemory(t, st, owner, recall.Memory{Path: "p.b.deeper", Name: "three"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.preview"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.b.one"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.b.two"}, recall.PutOpts{})
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.b.deeper.three"}, recall.PutOpts{})
 
 	type counts struct {
 		Path            string
@@ -957,47 +960,43 @@ func TestMemoryPathsIncludesTaskScopes(t *testing.T) {
 	}
 	legacy, err := st.MemoryPaths(humanMemoryContext(ctx, owner), owner, "p", 0)
 	a.NoError(err)
-	check(legacy, counts{"p", 1, 1}, counts{"p.a.deep.ledger", 0, 2}, counts{"p.a.deep.second", 0, 1}, counts{"p.b", 2, 2}, counts{"p.b.deeper", 1, 0})
+	check(legacy, counts{"p.a", 0, 3}, counts{"p.a.deep", 0, 3}, counts{"p.a.deep.ledger", 0, 2}, counts{"p.a.deep.second", 0, 1}, counts{"p.b", 3, 2}, counts{"p.b.deeper", 1, 0}, counts{"p.b.deeper.three", 1, 0}, counts{"p.b.one", 1, 0}, counts{"p.b.two", 1, 0}, counts{"p.preview", 1, 0})
 	legacy, err = st.MemoryPaths(humanMemoryContext(ctx, owner), owner, "p", 1)
 	a.NoError(err)
-	check(legacy, counts{"p", 1, 1}, counts{"p.b", 2, 2})
-	for _, composite := range []bool{false, true} {
-		// A page ending on a task-only group must have a resumable token.
-		o := recall.PathsOpts{Children: true, IncludeMemories: composite, Limit: 1}
-		first, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", o)
-		a.NoError(err)
-		check(first.Paths, counts{"p.a", 0, 3})
-		a.Len(first.Memories, 0)
-		a.NotEq("", first.NextPageToken)
-		o.PageToken = first.NextPageToken
-		_, err = st.MemoryPathsPage(humanMemoryContext(ctx, other), other, "p", o)
-		a.ErrorIs(err, recall.ErrTreePage)
-		next, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", o)
-		a.NoError(err)
-		check(next.Paths, counts{"p.b", 3, 2})
-		a.Len(next.Memories, 0)
-		if !composite {
-			a.Eq("", next.NextPageToken)
-			continue
-		}
-		a.NotEq("", next.NextPageToken)
-		o.PageToken = next.NextPageToken
-		last, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", o)
-		a.NoError(err)
-		a.Len(last.Paths, 0)
-		a.Len(last.Memories, 1)
-		a.Eq("preview", last.Memories[0].Name)
-		a.Eq("", last.NextPageToken)
-	}
+	check(legacy, counts{"p.a", 0, 3}, counts{"p.b", 3, 2}, counts{"p.preview", 1, 0})
+	o := recall.PathsOpts{Children: true, Limit: 1}
+	first, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", o)
+	a.NoError(err)
+	check(first.Paths, counts{"p.a", 0, 3})
+	a.NotEq("", first.NextPageToken)
+	o.PageToken = first.NextPageToken
+	_, err = st.MemoryPathsPage(humanMemoryContext(ctx, other), other, "p", o)
+	a.ErrorIs(err, recall.ErrTreePage)
+	next, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", o)
+	a.NoError(err)
+	check(next.Paths, counts{"p.b", 3, 2})
+	o.PageToken = next.NextPageToken
+	last, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", o)
+	a.NoError(err)
+	check(last.Paths, counts{"p.preview", 1, 0})
+	a.True(last.Paths[0].Memory)
+	a.Eq("", last.NextPageToken)
 	root, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "", recall.PathsOpts{Children: true})
 	a.NoError(err)
 	check(root.Paths, counts{"p", 4, 6})
-	first, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p.a", recall.PathsOpts{Limit: 1})
+	first, err = st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p.a", recall.PathsOpts{Limit: 1})
 	a.NoError(err)
-	check(first.Paths, counts{"p.a.deep.ledger", 0, 2})
+	check(first.Paths, counts{"p.a.deep", 0, 3})
 	a.NotEq("", first.NextPageToken)
-	next, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p.a", recall.PathsOpts{Limit: 1, PageToken: first.NextPageToken})
+	next, err = st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p.a", recall.PathsOpts{Limit: 1, PageToken: first.NextPageToken})
 	a.NoError(err)
-	check(next.Paths, counts{"p.a.deep.second", 0, 1})
-	a.Eq("", next.NextPageToken)
+	check(next.Paths, counts{"p.a.deep.ledger", 0, 2})
+	last, err = st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p.a", recall.PathsOpts{Limit: 1, PageToken: next.NextPageToken})
+	a.NoError(err)
+	check(last.Paths, counts{"p.a.deep.second", 0, 1})
+	a.Eq("", last.NextPageToken)
+}
+
+func testSiblingKey(path, leaf string) string {
+	return path[:strings.LastIndexByte(path, '.')+1] + leaf
 }

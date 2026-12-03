@@ -20,15 +20,15 @@ func TestMemoryTreePageOrderingAndLiveCursor(t *testing.T) {
 	st, owner := memoryFixture(t)
 	ctx := t.Context()
 	foreign := insertUser(t, st.pool, "foreign-tree-owner")
-	for _, key := range []recall.MemoryKey{{Path: "p.b", Name: "a"}, {Path: "p", Name: "z"}, {Path: "p.a", Name: "z"}, {Path: "p.a", Name: "a"}, {Path: "p_a", Name: "no"}} {
-		writeTestMemory(t, st, owner, recall.Memory{Path: key.Path, Name: key.Name}, recall.PutOpts{})
-		writeTestMemory(t, st, foreign, recall.Memory{Path: key.Path, Name: key.Name, Body: "foreign"}, recall.PutOpts{})
+	for _, key := range []recall.MemoryKey{{Path: "p.b.a"}, {Path: "p.z"}, {Path: "p.a.z"}, {Path: "p.a.a"}, {Path: "p_a.no"}} {
+		writeTestMemory(t, st, owner, recall.Memory{Path: key.Path}, recall.PutOpts{})
+		writeTestMemory(t, st, foreign, recall.Memory{Path: key.Path, Body: "foreign"}, recall.PutOpts{})
 	}
 	page, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, "p", recall.TreeOpts{Limit: 2})
 	c.NoError(err)
 	c.Len(page.Rows, 2)
-	c.Eq("p/z", page.Rows[0].Path+"/"+page.Rows[0].Name)
-	c.Eq("p.a/a", page.Rows[1].Path+"/"+page.Rows[1].Name)
+	c.Eq("p.a.a", page.Rows[0].Path)
+	c.Eq("p.a.z", page.Rows[1].Path)
 	c.NotEq("", page.NextPageToken)
 	corrupt, err := base64.RawURLEncoding.DecodeString(page.NextPageToken)
 	c.NoError(err)
@@ -50,13 +50,13 @@ func TestMemoryTreePageOrderingAndLiveCursor(t *testing.T) {
 	}
 	// The cursor row is tombstoned and recreated before the next page. The
 	// replacement at that same key is behind the cursor, not a duplicate.
-	c.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "p.a", "a"))
-	writeTestMemory(t, st, owner, recall.Memory{Path: "p.a", Name: "a"}, recall.PutOpts{})
+	c.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "p.a.z"))
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.a.z"}, recall.PutOpts{})
 	page, err = st.MemoryTree(humanMemoryContext(ctx, owner), owner, "p", recall.TreeOpts{PageToken: page.NextPageToken, Limit: 2})
 	c.NoError(err)
 	c.Len(page.Rows, 2)
-	c.Eq("p.a/z", page.Rows[0].Path+"/"+page.Rows[0].Name)
-	c.Eq("p.b/a", page.Rows[1].Path+"/"+page.Rows[1].Name)
+	c.Eq("p.b.a", page.Rows[0].Path)
+	c.Eq("p.z", page.Rows[1].Path)
 	c.Eq("", page.NextPageToken, "an exact final page has no continuation")
 }
 
@@ -64,8 +64,8 @@ func TestMemoryTreePageDefaultLimitAndByteBudget(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
 	ctx := t.Context()
-	_, err := st.pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
-		SELECT $1::uuid, 'p', to_char(n, 'FM000'), $2 FROM generate_series(1, 401) n`, owner, strings.Repeat("x", recall.MemoryBodyMaxBytes))
+	_, err := st.pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, body)
+		SELECT $1::uuid, (('p')::text || '.' || (to_char(n, 'FM000'))::text)::ltree, $2 FROM generate_series(1, 401) n`, owner, strings.Repeat("x", recall.MemoryBodyMaxBytes))
 	c.NoError(err)
 	for _, omit := range []bool{true, false} {
 		var names []string
@@ -82,7 +82,7 @@ func TestMemoryTreePageDefaultLimitAndByteBudget(t *testing.T) {
 				}
 			}
 			for _, m := range page.Rows {
-				names = append(names, m.Name)
+				names = append(names, recall.Leaf(m.Path))
 			}
 			if page.NextPageToken == "" {
 				break
@@ -117,7 +117,7 @@ func TestMemoryTreePageCombinesFilterBoundaries(t *testing.T) {
 		{"p.child.deep", "b-legacy-boundary", nil, &cutoff, nil, &old},
 		{"p_child", "no", &old, &old, nil, &old},
 	} {
-		m := writeTestMemory(t, st, owner, recall.Memory{Path: row.path, Name: row.name, ValidUntil: row.expires}, recall.PutOpts{})
+		m := writeTestMemory(t, st, owner, recall.Memory{Path: row.path + "." + row.name, ValidUntil: row.expires}, recall.PutOpts{})
 		_, err := st.pool.Exec(ctx, `UPDATE conversations.memory SET verified_at=$1, updated_at=$2, read_at=$3 WHERE id=$4::uuid`, row.verified, row.updated, row.read, m.ID)
 		c.NoError(err)
 	}
@@ -125,13 +125,13 @@ func TestMemoryTreePageCombinesFilterBoundaries(t *testing.T) {
 	page, err := st.MemoryTree(humanMemoryContext(ctx, owner), owner, "p", opts)
 	c.NoError(err)
 	c.Len(page.Rows, 1)
-	c.Eq("a-first", page.Rows[0].Name)
+	c.Eq("a-first", recall.Leaf(page.Rows[0].Path))
 	c.NotEq("", page.NextPageToken)
 	opts.PageToken = page.NextPageToken
 	page, err = st.MemoryTree(humanMemoryContext(ctx, owner), owner, "p", opts)
 	c.NoError(err)
 	c.Len(page.Rows, 1)
-	c.Eq("a-legacy", page.Rows[0].Name)
+	c.Eq("a-legacy", recall.Leaf(page.Rows[0].Path))
 	c.Nil(page.Rows[0].ReadAt, "listing does not mark read")
 	c.Eq("", page.NextPageToken)
 	// A cutoff 1ns after the stored boundary includes that microsecond.
@@ -146,7 +146,7 @@ func TestMemoryMoveExpectSourceIDDuringReplacement(t *testing.T) {
 	st, owner := memoryFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	old := writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "source", Body: "armed"}, recall.PutOpts{})
+	old := writeTestMemory(t, st, owner, recall.Memory{Path: "p.source", Body: "armed"}, recall.PutOpts{})
 	writer, err := st.pool.Begin(ctx)
 	c.NoError(err)
 	defer func() { _ = writer.Rollback(context.Background()) }()
@@ -154,7 +154,7 @@ func TestMemoryMoveExpectSourceIDDuringReplacement(t *testing.T) {
 	c.NoError(err)
 	done := make(chan error, 1)
 	go func() {
-		_, err := st.MoveMemory(humanMemoryContext(ctx, owner), owner, "p", "source", "p", "target", recall.Writer{}, &old.ID)
+		_, err := st.MoveMemory(humanMemoryContext(ctx, owner), owner, "p.source", "p.target", recall.Writer{}, &old.ID)
 		done <- err
 	}()
 	for {
@@ -174,14 +174,14 @@ func TestMemoryMoveExpectSourceIDDuringReplacement(t *testing.T) {
 	_, err = writer.Exec(ctx, `UPDATE conversations.memory SET deleted_at=now() WHERE id=$1::uuid`, old.ID)
 	c.NoError(err)
 	var replacement string
-	c.NoError(writer.QueryRow(ctx, `INSERT INTO conversations.memory (owner_user_id,path,name,body) VALUES ($1::uuid,'p','source','replacement') RETURNING id::text`, owner).Scan(&replacement))
+	c.NoError(writer.QueryRow(ctx, `INSERT INTO conversations.memory (owner_user_id,path,body) VALUES ($1::uuid, 'p.source'::ltree,'replacement') RETURNING id::text`, owner).Scan(&replacement))
 	c.NotEq(old.ID, replacement)
 	c.NoError(writer.Commit(ctx))
 	c.ErrorIs(<-done, recall.ErrSourceMismatch)
-	row, err := st.InspectMemory(humanMemoryContext(ctx, owner), owner, "p", "source")
+	row, err := st.InspectMemory(humanMemoryContext(ctx, owner), owner, "p.source")
 	c.NoError(err)
 	c.Eq(replacement, row.ID)
-	_, err = st.InspectMemory(humanMemoryContext(ctx, owner), owner, "p", "target")
+	_, err = st.InspectMemory(humanMemoryContext(ctx, owner), owner, "p.target")
 	c.ErrorIs(err, recall.ErrNotFound)
 }
 
@@ -195,19 +195,19 @@ func TestMemoryTreeOutlineSQLLimitOwnerDepthAndPreview(t *testing.T) {
 		owner, path string
 		n           int
 	}{{owner, "p.child", 2100}, {owner, "p.child.deep", 7}, {foreign, "p.child", 19}} {
-		_, err := st.pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id,path,name,body) SELECT $1::uuid,$2::ltree,to_char(n,'FM0000'),$3 FROM generate_series(1,$4) n`, scope.owner, scope.path, preview+"more\nhidden", scope.n)
+		_, err := st.pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id,path,body) SELECT $1::uuid, (($2::ltree)::text || '.' || (to_char(n,'FM0000'))::text)::ltree,$3 FROM generate_series(1,$4) n`, scope.owner, scope.path, preview+"more\nhidden", scope.n)
 		c.NoError(err)
 	}
-	writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "root"}, recall.PutOpts{})
-	rows, total, err := st.MemoryTreeOutline(humanMemoryContext(ctx, owner), owner, "p", 1)
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.root"}, recall.PutOpts{})
+	rows, total, err := st.MemoryTreeOutline(humanMemoryContext(ctx, owner), owner, "p", 2)
 	c.NoError(err)
 	c.Len(rows, recall.TreeMaxChars/10+1)
 	c.Eq(2101, total)
-	c.Eq("p", rows[0].Path)
-	c.Eq("root", rows[0].Name)
-	c.Eq("p.child", rows[1].Path)
-	c.Eq("0001", rows[1].Name)
-	c.Eq("2000", rows[len(rows)-1].Name)
+	c.Eq("p.child.0001", rows[0].Path)
+	c.Eq("0001", recall.Leaf(rows[0].Path))
+	c.Eq("p.child.0002", rows[1].Path)
+	c.Eq("0002", recall.Leaf(rows[1].Path))
+	c.Eq("2001", recall.Leaf(rows[len(rows)-1].Path))
 	c.Eq(preview, rows[1].Body)
 	c.Eq(len(preview+"more\nhidden"), rows[1].Size)
 }

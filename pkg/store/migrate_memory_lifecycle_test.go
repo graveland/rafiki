@@ -35,16 +35,18 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 			}
 		}
 		for _, path := range []string{"user.auto-load", "user.auto-load.deep", "projects.a.auto-load", "projects.a.auto-load.deep"} {
-			check("memory_instruction_no_expiry", `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until)
-             VALUES ($1,$2,'expiry','instruction',now()+interval '1 day')`, owner, path)
+			path += ".entry"
+			check("memory_instruction_no_expiry", `INSERT INTO conversations.memory(owner_user_id,path,body,valid_until)
+             VALUES ($1,$2,'instruction',now()+interval '1 day')`, owner, path)
 		}
-		_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until) VALUES
-        ($1,'user.auto-loader','expiry','ordinary',now()+interval '1 day'),($1,'User.auto-load','expiry','ordinary',now())`, owner)
+		_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,valid_until) VALUES
+        ($1,'user.auto-loader.expiry','ordinary',now()+interval '1 day'),($1,'User.auto-load.expiry','ordinary',now())`, owner)
 		a.NoError(err)
-		const proposal = `INSERT INTO conversations.memory(owner_user_id,path,name,body,pending_body,pending_by_kind,pending_at,review_generation) VALUES ($1,$2,'r','',$3,'child_agent',now(),nextval('conversations.memory_review_generation_seq')) RETURNING published,review_generation`
+		const proposal = `INSERT INTO conversations.memory(owner_user_id,path,body,pending_body,pending_by_kind,pending_at,review_generation) VALUES ($1,$2,'',$3,'child_agent',now(),nextval('conversations.memory_review_generation_seq')) RETURNING published,review_generation`
 		var last int64
 		for _, path := range []string{"user.auto-load", "user.auto-load.desc", "projects.a.auto-load", "projects.a.auto-load.desc", "User.auto-load", "projects.a.b.auto-load", "user.auto-loadx", "projects.auto-load"} {
-			if recall.ClassifyKey(path, "r") != recall.KeyInstruction {
+			path += ".entry"
+			if recall.ClassifyKey(path) != recall.KeyInstruction {
 				check("memory_pending_class", proposal, owner, path, "draft")
 				continue
 			}
@@ -55,25 +57,25 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 			a.True(generation > last)
 			last = generation
 		}
-		check("memory_pending_size", proposal, owner, "user.auto-load.cap", strings.Repeat("é", 8193))
-		_, err = db.Exec(ctx, proposal, owner, "user.auto-load.cap", strings.Repeat("é", 8192))
+		check("memory_pending_size", proposal, owner, "user.auto-load.cap.r", strings.Repeat("é", 8193))
+		_, err = db.Exec(ctx, proposal, owner, "user.auto-load.cap.r", strings.Repeat("é", 8192))
 		a.NoError(err)
-		check("memory_unpublished_has_pending", proposal, owner, "user.auto-load.empty", "")
-		const prefix = `INSERT INTO conversations.memory(owner_user_id,path,name,body,`
-		check("memory_pending_metadata", prefix+`pending_body,pending_at,review_generation) VALUES($1,'user.auto-load','x','live','draft',now(),1)`, owner)
-		check("memory_pending_metadata", prefix+`pending_by_child) VALUES($1,'user.auto-load','x','live','c-x')`, owner)
-		check("memory_pending_metadata", prefix+`pending_body,pending_by_kind,pending_at,review_generation,deleted_at) VALUES($1,'user.auto-load','x','live','draft','child_agent',now(),1,now())`, owner)
-		check("memory_review_generation", prefix+`pending_body,pending_by_kind,pending_at) VALUES($1,'user.auto-load','x','live','draft','top_level_agent',now())`, owner)
-		check("memory_approved_metadata", prefix+`review_generation,approved_at) VALUES($1,'user.auto-load','x','live',1,now())`, owner)
-		check("memory_delete_metadata", prefix+`deleted_at,deleted_by_user,delete_batch_id) VALUES($1,'ordinary','x','live',now(),$1,uuidv7())`, owner)
-		check("memory_delete_metadata", prefix+`deleted_by_kind,deleted_by_user,delete_batch_id) VALUES($1,'ordinary','x','live','human',$1,uuidv7())`, owner)
-		check("memory_pending_metadata", prefix+`pending_body,pending_by_kind,pending_by_child,pending_at,review_generation) VALUES($1,'user.auto-load','x','live','draft','top_level_agent','c-x',now(),1)`, owner)
-		check("memory_approved_metadata", prefix+`approved_by_user) VALUES($1,'user.auto-load','x','live',$1)`, owner)
-		const approval = prefix + `review_generation,approved_at,approved_by_user) VALUES($1,'user.auto-load','approved','live',1,now(),$2)`
+		check("memory_unpublished_has_pending", proposal, owner, "user.auto-load.empty.r", "")
+		const prefix = `INSERT INTO conversations.memory(owner_user_id,path,body,`
+		check("memory_pending_metadata", prefix+`pending_body,pending_at,review_generation) VALUES($1,'user.auto-load.x','live','draft',now(),1)`, owner)
+		check("memory_pending_metadata", prefix+`pending_by_child) VALUES($1,'user.auto-load.x','live','c-x')`, owner)
+		check("memory_pending_metadata", prefix+`pending_body,pending_by_kind,pending_at,review_generation,deleted_at) VALUES($1,'user.auto-load.x','live','draft','child_agent',now(),1,now())`, owner)
+		check("memory_review_generation", prefix+`pending_body,pending_by_kind,pending_at) VALUES($1,'user.auto-load.x','live','draft','top_level_agent',now())`, owner)
+		check("memory_approved_metadata", prefix+`review_generation,approved_at) VALUES($1,'user.auto-load.x','live',1,now())`, owner)
+		check("memory_delete_metadata", prefix+`deleted_at,deleted_by_user,delete_batch_id) VALUES($1,'ordinary.x','live',now(),$1,uuidv7())`, owner)
+		check("memory_delete_metadata", prefix+`deleted_by_kind,deleted_by_user,delete_batch_id) VALUES($1,'ordinary.x','live','human',$1,uuidv7())`, owner)
+		check("memory_pending_metadata", prefix+`pending_body,pending_by_kind,pending_by_child,pending_at,review_generation) VALUES($1,'user.auto-load.x','live','draft','top_level_agent','c-x',now(),1)`, owner)
+		check("memory_approved_metadata", prefix+`approved_by_user) VALUES($1,'user.auto-load.x','live',$1)`, owner)
+		const approval = prefix + `review_generation,approved_at,approved_by_user) VALUES($1,'user.auto-load.approved','live',1,now(),$2)`
 		check("memory_approval_owner", approval, owner, other)
 		_, err = db.Exec(ctx, approval, owner, owner)
 		a.NoError(err)
-		const tombstone = prefix + `deleted_at,deleted_by_kind,deleted_by_user,delete_batch_id) VALUES($1,'ordinary','x','live',now(),$2,$3,uuidv7())`
+		const tombstone = prefix + `deleted_at,deleted_by_kind,deleted_by_user,delete_batch_id) VALUES($1,'ordinary.x','live',now(),$2,$3,uuidv7())`
 		check("memory_delete_metadata", tombstone, owner, "unrecognized", owner)
 		check("memory_human_delete_owner", tombstone, owner, "human", other)
 		for _, kind := range []string{"human", "system", "child_agent", "top_level_agent"} {
@@ -85,12 +87,12 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 			a.NoError(err)
 		}
 		var destination string
-		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES ($1,'ordinary','destination','live') RETURNING id`, owner).Scan(&destination))
-		check("memory_restore_consumed_source", prefix+`restored_to_memory_id) VALUES($1,'ordinary','x','live',$2)`, owner, destination)
+		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) VALUES ($1,'ordinary.destination','live') RETURNING id`, owner).Scan(&destination))
+		check("memory_restore_consumed_source", prefix+`restored_to_memory_id) VALUES($1,'ordinary.x','live',$2)`, owner, destination)
 		check("memory_restore_consumed_source", `UPDATE conversations.memory SET deleted_at=now(),restored_to_memory_id=id WHERE id=$1`, destination)
-		check("memory_restored_to_memory_id_fkey", prefix+`deleted_at,restored_to_memory_id) VALUES($1,'ordinary','x','deleted',now(),uuidv7())`, owner)
-		check("memory_delete_metadata", prefix+`deleted_at,moved_to_memory_id) VALUES($1,'ordinary','x','live',now(),$2)`, owner, destination)
-		_, err = db.Exec(ctx, prefix+`deleted_at,moved_to_memory_id,deleted_by_kind,deleted_by_user,delete_batch_id) VALUES($1,'ordinary','source','live',now(),$2,'human',$1,uuidv7())`, owner, destination)
+		check("memory_restored_to_memory_id_fkey", prefix+`deleted_at,restored_to_memory_id) VALUES($1,'ordinary.x','deleted',now(),uuidv7())`, owner)
+		check("memory_delete_metadata", prefix+`deleted_at,moved_to_memory_id) VALUES($1,'ordinary.x','live',now(),$2)`, owner, destination)
+		_, err = db.Exec(ctx, prefix+`deleted_at,moved_to_memory_id,deleted_by_kind,deleted_by_user,delete_batch_id) VALUES($1,'ordinary.source','live',now(),$2,'human',$1,uuidv7())`, owner, destination)
 		a.NoError(err)
 		for _, paths := range [][2]string{{"a", "a"}, {"a", "a.b"}, {"a.b", "a"}} {
 			check("memory_rename_batch_disjoint", `INSERT INTO conversations.memory_rename_batch(owner_user_id,source,destination) VALUES($1,$2,$3)`, owner, paths[0], paths[1])
@@ -99,10 +101,10 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory_rename_batch(owner_user_id,source,destination) VALUES($1,'a','b') RETURNING id`, owner).Scan(&batch))
 		const member = `INSERT INTO conversations.memory_rename_member(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,post_move_generation) VALUES($1,$2,'task',uuidv7(),'a','b',2)`
 		check("memory_rename_member_owner_user_id_batch_id_fkey", member, other, batch)
-		const namedMember = `INSERT INTO conversations.memory_rename_member(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,post_move_generation,old_name,new_name) VALUES($1,$2,$3,uuidv7(),'a','b',2,$4,$5)`
-		check("memory_rename_member_keys", namedMember, owner, batch, "memory", nil, nil)
-		check("memory_rename_member_keys", namedMember, owner, batch, "task", "before", "after")
-		_, err = db.Exec(ctx, namedMember, owner, batch, "memory", "before", "after")
+		const namedMember = `INSERT INTO conversations.memory_rename_member(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,post_move_generation,prior_identity,post_move_review_generation) VALUES($1,$2,$3,uuidv7(),'a.before','b.after',2,$4,$5)`
+		check("memory_rename_member_keys", namedMember, owner, batch, "task", nil, 1)
+		check("memory_rename_member_keys", namedMember, owner, batch, "task", `{}`, 0)
+		_, err = db.Exec(ctx, namedMember, owner, batch, "memory", nil, 0)
 		a.NoError(err)
 		_, err = db.Exec(ctx, member, owner, batch)
 		a.NoError(err)
@@ -186,7 +188,7 @@ func TestMigrateMemoryLifecycle(t *testing.T) {
 	t.Run("down refuses every recorded lifecycle state", func(t *testing.T) {
 		a := assert.NewAborting(t)
 		db := testPool(t)
-		a.NoError(Migrate(ctx, db))
+		a.NoError(migrateTo(ctx, db, 84))
 		var owner string
 		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.users(username,token_sha256) VALUES ('owner','owner') RETURNING id`).Scan(&owner))
 		down, err := os.ReadFile("migrations/0084_memory_lifecycle.down.sql")

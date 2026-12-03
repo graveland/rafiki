@@ -36,13 +36,13 @@ func TestMemoryRenameAndRestoreTaskNotesStayRooted(t *testing.T) {
 	add(owner, "projects.b", "", "another")
 	add(foreign, "projects.foreign", "", "foreign-alias")
 	put := func(path, name string) recall.Memory {
-		m, err := s.PutMemory(human, owner, recall.Memory{Path: path, Name: name, Body: "note"}, recall.PutOpts{})
+		m, err := s.PutMemory(human, owner, recall.Memory{Path: path + "." + name, Body: "note"}, recall.PutOpts{})
 		c.NoError(err)
 		return m
 	}
 	note := put(source+".tasks."+nested.Handle, "resolution")
 	dead := put(note.Path, "deleted-before-move")
-	c.NoError(s.DeleteMemory(human, owner, dead.Path, dead.Name))
+	c.NoError(s.DeleteMemory(human, owner, dead.Path))
 	for _, pair := range [][2]string{{note.Path, "projects.b.tasks.1"}, {source + ".tasks", "projects.b.notes"}, {"projects.a.nested", "projects.b.tasks.1.extra"}} {
 		r, ch, err := s.MoveMemoryTreeLifecycle(agent, recall.MoveMemoryTreeSpec{Source: pair[0], Destination: pair[1]})
 		c.ErrorIs(err, recall.ErrLifecycleConflict)
@@ -58,7 +58,7 @@ func TestMemoryRenameAndRestoreTaskNotesStayRooted(t *testing.T) {
 	c.NoError(err)
 	c.Eq(int64(2), r.Tasks)
 	c.Eq(int64(1), r.Memories)
-	moved, err := s.GetMemory(human, owner, "projects.c.nested.tasks."+nested.Handle, note.Name)
+	moved, err := s.GetMemory(human, owner, "projects.c.nested.tasks."+nested.Handle+"."+recall.Leaf(note.Path))
 	c.NoError(err)
 	c.Eq(note.ID, moved.ID)
 	got, err := db.List(human, tasks.ListFilter{Ledger: new(ledger(owner, "projects.c.nested"))})
@@ -75,7 +75,7 @@ func TestMemoryRenameAndRestoreTaskNotesStayRooted(t *testing.T) {
 	targets := []recall.Memory{dead}
 	for _, path := range []string{"projects.foreign.tasks.1", "projects.c.nested.tasks.1.999"} {
 		m := put(path, "orphan")
-		c.NoError(s.DeleteMemory(human, owner, m.Path, m.Name))
+		c.NoError(s.DeleteMemory(human, owner, m.Path))
 		targets = append(targets, m)
 	}
 	for _, m := range targets {
@@ -83,20 +83,20 @@ func TestMemoryRenameAndRestoreTaskNotesStayRooted(t *testing.T) {
 		c.NoError(err)
 		c.Len(ch, 0)
 		c.Len(r.Conflicts, 1)
-		c.Eq(recall.MemoryConflict{Kind: recall.ConflictIneligible, ID: m.ID, MemoryKey: recall.MemoryKey{Path: m.Path, Name: m.Name}}, r.Conflicts[0])
+		c.Eq(recall.MemoryConflict{Kind: recall.ConflictIneligible, ID: m.ID, MemoryKey: recall.MemoryKey{Path: m.Path}}, r.Conflicts[0])
 	}
-	r, ch, err := s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: dead.ID, RestoreAs: &recall.MemoryKey{Path: "projects.b.tasks.1", Name: "stolen"}})
+	r, ch, err := s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: dead.ID, RestoreAs: &recall.MemoryKey{Path: "projects.b.tasks.1.stolen"}})
 	c.NoError(err)
 	c.Len(ch, 0)
 	c.Len(r.Conflicts, 1)
 	c.Eq(recall.ConflictIneligible, r.Conflicts[0].Kind)
-	c.NoError(s.DeleteMemory(human, owner, moved.Path, moved.Name))
-	r, ch, err = s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: moved.ID, RestoreAs: &recall.MemoryKey{Path: "ordinary", Name: "detached"}})
+	c.NoError(s.DeleteMemory(human, owner, moved.Path))
+	r, ch, err = s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: moved.ID, RestoreAs: &recall.MemoryKey{Path: "ordinary.detached"}})
 	c.NoError(err)
 	c.Len(ch, 0)
 	c.Len(r.Conflicts, 1)
 	c.Eq(recall.ConflictIneligible, r.Conflicts[0].Kind)
-	r, ch, err = s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: moved.ID, RestoreAs: &recall.MemoryKey{Path: moved.Path, Name: "new-name"}})
+	r, ch, err = s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: moved.ID, RestoreAs: &recall.MemoryKey{Path: moved.Path + "." + "new-name"}})
 	c.NoError(err)
 	c.Len(ch, 1)
 	c.Eq(int64(1), r.Memories)
@@ -109,7 +109,7 @@ func TestMemoryLifecycleOrdinaryTasksLabelAndUnrootedNotes(t *testing.T) {
 	ctx := humanMemoryContext(t.Context(), o)
 	db := tasksdb.NewPostgresStore(p)
 	put := func(path string) recall.Memory {
-		m, err := s.PutMemory(ctx, o, recall.Memory{Path: path, Name: "note", Body: "unchanged"}, recall.PutOpts{})
+		m, err := s.PutMemory(ctx, o, recall.Memory{Path: path + "." + "note", Body: "unchanged"}, recall.PutOpts{})
 		c.NoError(err)
 		return m
 	}
@@ -117,7 +117,7 @@ func TestMemoryLifecycleOrdinaryTasksLabelAndUnrootedNotes(t *testing.T) {
 	c.ErrorIs(err, recall.ErrLifecycleConflict)
 	for _, suffix := range []string{"ideas", "0", "01", "ideas.5"} {
 		ordinary := put("notes.tasks." + suffix)
-		c.NoError(s.DeleteMemory(ctx, o, ordinary.Path, ordinary.Name))
+		c.NoError(s.DeleteMemory(ctx, o, ordinary.Path))
 		restore, ch, err := s.RestoreMemoryLifecycle(ctx, recall.RestoreMemorySpec{ID: ordinary.ID})
 		c.NoError(err)
 		c.Eq(int64(1), restore.Memories)
@@ -126,7 +126,7 @@ func TestMemoryLifecycleOrdinaryTasksLabelAndUnrootedNotes(t *testing.T) {
 		c.NoError(err)
 		c.Eq(int64(1), move.Memories)
 		c.Len(ch, 2)
-		live, err := s.GetMemory(ctx, o, "archive.tasks."+suffix, ordinary.Name)
+		live, err := s.GetMemory(ctx, o, "archive.tasks."+suffix+"."+recall.Leaf(ordinary.Path))
 		c.NoError(err)
 		c.Eq(ordinary.ID, live.ID)
 	}
@@ -164,7 +164,7 @@ func TestMemoryLifecycleOrdinaryTasksLabelAndUnrootedNotes(t *testing.T) {
 			ck.Eq("", res.BatchID)
 			ck.Eq(int64(0), res.Memories)
 			ck.Len(res.Conflicts, 1)
-			ck.Eq(recall.MemoryConflict{Kind: recall.ConflictIneligible, ID: note.ID, MemoryKey: recall.MemoryKey{Path: note.Path, Name: note.Name}}, res.Conflicts[0])
+			ck.Eq(recall.MemoryConflict{Kind: recall.ConflictIneligible, ID: note.ID, MemoryKey: recall.MemoryKey{Path: note.Path}}, res.Conflicts[0])
 			ck.Eq(before, snapshot())
 		})
 	}
@@ -193,7 +193,7 @@ func TestMemoryRenameAgentRefusalsAndHumanPending(t *testing.T) {
 		c.Eq(int64(0), r.Memories)
 		c.Len(ch, 0)
 	}
-	_, err := p.Exec(human, `INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT $1::uuid,'projects.a.deep',g::text,'ordinary' FROM generate_series(1,25) g`, owner)
+	_, err := p.Exec(human, `INSERT INTO conversations.memory(owner_user_id,path,body) SELECT $1::uuid, (('projects.a.deep')::text || '.' || (g::text)::text)::ltree,'ordinary' FROM generate_series(1,25) g`, owner)
 	c.NoError(err)
 	db := tasksdb.NewPostgresStore(p)
 	_, err = db.Add(human, tasks.Ledger{OwnerUserID: owner, Scope: "projects.a.deep"}, "", []tasks.NewTask{{Content: "one task"}})
@@ -202,14 +202,14 @@ func TestMemoryRenameAgentRefusalsAndHumanPending(t *testing.T) {
 	c.NoError(err)
 	c.Len(ch, 0)
 	c.Eq(recall.ConflictCap, r.Conflicts[0].Kind)
-	existing, err := s.GetMemory(human, owner, "projects.a.deep", "1")
+	existing, err := s.GetMemory(human, owner, "projects.a.deep.1")
 	c.NoError(err)
 	c.Eq("ordinary", existing.Body)
-	for _, m := range []recall.Memory{{Path: "projects.a.auto-load", Name: "instruction", Body: "live"}, {Path: "projects.a.deep", Name: "extra", Body: "ordinary"}} {
+	for _, m := range []recall.Memory{{Path: "projects.a.auto-load.instruction", Body: "live"}, {Path: "projects.a.deep.extra", Body: "ordinary"}} {
 		_, err = s.PutMemory(human, owner, m, recall.PutOpts{})
 		c.NoError(err)
 	}
-	_, err = s.PutMemory(agent, owner, recall.Memory{Path: "projects.a.auto-load", Name: "instruction", Body: "pending"}, recall.PutOpts{})
+	_, err = s.PutMemory(agent, owner, recall.Memory{Path: "projects.a.auto-load.instruction", Body: "pending"}, recall.PutOpts{})
 	c.NoError(err)
 	r, ch, err = s.MoveMemoryTreeLifecycle(human, recall.MoveMemoryTreeSpec{Source: "projects.a", Destination: "projects.d", LiftCaps: true})
 	c.ErrorIs(err, recall.ErrPendingLocked)
@@ -226,14 +226,14 @@ func TestMemoryLifecycleRestoreStructuredPendingAndIneligible(t *testing.T) {
 	o := insertUser(t, p, "owner")
 	human := humanMemoryContext(t.Context(), o)
 	agent := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: o})
-	m, err := s.PutMemory(human, o, recall.Memory{Path: "user.auto-load", Name: "note", Body: "old"}, recall.PutOpts{})
+	m, err := s.PutMemory(human, o, recall.Memory{Path: "user.auto-load.note", Body: "old"}, recall.PutOpts{})
 	c.NoError(err)
-	c.NoError(s.DeleteMemory(human, o, m.Path, m.Name))
-	_, err = s.PutMemory(agent, o, recall.Memory{Path: m.Path, Name: m.Name, Body: "proposal"}, recall.PutOpts{})
+	c.NoError(s.DeleteMemory(human, o, m.Path))
+	_, err = s.PutMemory(agent, o, recall.Memory{Path: m.Path, Body: "proposal"}, recall.PutOpts{})
 	c.NoError(err)
-	expired, err := s.PutMemory(human, o, recall.Memory{Path: "ordinary", Name: "expired", Body: "old"}, recall.PutOpts{})
+	expired, err := s.PutMemory(human, o, recall.Memory{Path: "ordinary.expired", Body: "old"}, recall.PutOpts{})
 	c.NoError(err)
-	c.NoError(s.DeleteMemory(human, o, expired.Path, expired.Name))
+	c.NoError(s.DeleteMemory(human, o, expired.Path))
 	_, err = p.Exec(human, `UPDATE conversations.memory SET valid_until=now()-interval '1 day' WHERE id=$1`, expired.ID)
 	c.NoError(err)
 	for id, kind := range map[string]recall.MemoryConflictKind{m.ID: recall.ConflictPending, expired.ID: recall.ConflictIneligible} {
@@ -251,7 +251,7 @@ func TestMemoryLifecycleScaleAndTransactionTimeout(t *testing.T) {
 	o := insertUser(t, p, "owner")
 	human := humanMemoryContext(t.Context(), o)
 	const n = 5000
-	_, err := p.Exec(human, `INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT $1::uuid,'projects.old.notes',g::text,repeat('x',1000) FROM generate_series(1,$2::int) g`, o, n)
+	_, err := p.Exec(human, `INSERT INTO conversations.memory(owner_user_id,path,body) SELECT $1::uuid, (('projects.old.notes')::text || '.' || (g::text)::text)::ltree,repeat('x',1000) FROM generate_series(1,$2::int) g`, o, n)
 	c.NoError(err)
 	db := tasksdb.NewPostgresStore(p)
 	jobs := make([]tasks.NewTask, 100)
@@ -261,14 +261,14 @@ func TestMemoryLifecycleScaleAndTransactionTimeout(t *testing.T) {
 	_, err = db.Add(human, tasks.Ledger{OwnerUserID: o, Scope: "projects.old.ledger"}, "", jobs)
 	c.NoError(err)
 	// Attach three notes to every task, keeping 5000 memories total.
-	_, err = p.Exec(human, `UPDATE conversations.memory m SET path=('projects.old.ledger.tasks.'||t.handle::text)::ltree,created_at=clock_timestamp()
+	_, err = p.Exec(human, `UPDATE conversations.memory m SET path=('projects.old.ledger.tasks.'||t.handle::text||'.'||subpath(m.path,-1)::text)::ltree,created_at=clock_timestamp()
 	FROM conversations.tasks t CROSS JOIN generate_series(0,2) i
-	WHERE t.owner_user_id=$1 AND m.owner_user_id=$1 AND m.name=((t.handle::text)::int+i*100+1000)::text`, o)
+	WHERE t.owner_user_id=$1 AND m.owner_user_id=$1 AND subpath(m.path, -1)::text=((t.handle::text)::int+i*100+1000)::text`, o)
 	c.NoError(err)
 	assertRooted := func(scope string) {
 		var linked int
 		c.NoError(p.QueryRow(human, `SELECT count(*) FROM conversations.tasks t JOIN conversations.memory m
-		ON m.owner_user_id=t.owner_user_id AND m.path=(t.scope::text||'.tasks.'||t.handle::text)::ltree
+		ON m.owner_user_id=t.owner_user_id AND subpath(m.path,0,nlevel(m.path)-1)=(t.scope::text||'.tasks.'||t.handle::text)::ltree
 		WHERE t.owner_user_id=$1 AND t.scope=$2::ltree AND m.deleted_at IS NULL`, o, scope).Scan(&linked))
 		c.Eq(300, linked)
 	}
@@ -324,7 +324,7 @@ func TestMemoryLifecycleScaleAndTransactionTimeout(t *testing.T) {
 			c.Eq("400ms", configured)
 		}
 		for i := range 10 {
-			if _, err := tx.Exec(ctx, `UPDATE conversations.memory SET version=version+1 WHERE owner_user_id=$1::uuid AND name=$2`, o, fmt.Sprint(i+1)); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE conversations.memory SET version=version+1 WHERE owner_user_id=$1::uuid AND subpath(path, -1)::text=$2`, o, fmt.Sprint(i+1)); err != nil {
 				return err
 			}
 			attempted++
@@ -350,7 +350,7 @@ func TestMemoryLifecycleEmbeddingLockOrder(t *testing.T) {
 	human := humanMemoryContext(ctx, o)
 	const low = "00000000-0000-0000-0000-000000000001"
 	const high = "ffffffff-ffff-ffff-ffff-ffffffffffff"
-	_, err := p.Exec(ctx, `INSERT INTO conversations.memory(id,owner_user_id,path,name,body) VALUES($2,$1,'projects.a.deep','low','body'),($3,$1,'projects.a.deep','high','body')`, o, low, high)
+	_, err := p.Exec(ctx, `INSERT INTO conversations.memory(id,owner_user_id,path,body) VALUES($2, $1,'projects.a.deep.low','body'),($3, $1,'projects.a.deep.high','body')`, o, low, high)
 	c.NoError(err)
 	holder, err := p.Begin(ctx)
 	c.NoError(err)
@@ -360,7 +360,7 @@ func TestMemoryLifecycleEmbeddingLockOrder(t *testing.T) {
 	c.NoError(holder.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
 	a, b := make(chan error, 1), make(chan error, 1)
 	go func() {
-		a <- s.SetEmbeddings(ctx, "test", []recall.EmbedItem{{ID: high, Source: recall.SourceMemory, Text: "projects.a.deep/high\n\nbody"}, {ID: low, Source: recall.SourceMemory, Text: "projects.a.deep/low\n\nbody"}}, [][]float32{{1, 2, 3}, {4, 5, 6}})
+		a <- s.SetEmbeddings(ctx, "test", []recall.EmbedItem{{ID: high, Source: recall.SourceMemory, Text: "projects.a.deep.high\n\nbody"}, {ID: low, Source: recall.SourceMemory, Text: "projects.a.deep.low\n\nbody"}}, [][]float32{{1, 2, 3}, {4, 5, 6}})
 	}()
 	wait := func(n int) {
 		t.Helper()
@@ -399,7 +399,7 @@ func TestMemoryLifecycleEmbeddingLockOrder(t *testing.T) {
 	c.NoError(err)
 	defer func(tx pgx.Tx) { _ = tx.Rollback(context.Background()) }(holder)
 	c.NoError(holdMemoryRow(low)(ctx, holder))
-	items := []recall.EmbedItem{{ID: high, Source: recall.SourceMemory, Text: "projects.a.deep/high\n\nbody"}, {ID: low, Source: recall.SourceMemory, Text: "projects.a.deep/low\n\nbody"}}
+	items := []recall.EmbedItem{{ID: high, Source: recall.SourceMemory, Text: "projects.a.deep.high\n\nbody"}, {ID: low, Source: recall.SourceMemory, Text: "projects.a.deep.low\n\nbody"}}
 	vectors := [][]float32{{1, 2, 3}, {4, 5, 6}}
 	go func() { a <- s.SetEmbeddings(ctx, "test", items, vectors) }()
 	go func() {
@@ -413,9 +413,10 @@ func TestMemoryLifecycleEmbeddingLockOrder(t *testing.T) {
 	c.NoError(<-b)
 	// Pin the text fence independent of which contender won.
 	c.NoError(s.SetEmbeddings(ctx, "test", items, vectors))
-	var bad int
-	c.NoError(p.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE owner_user_id=$1::uuid AND (path<>'projects.b.deep' OR embedding IS NOT NULL)`, o).Scan(&bad))
-	c.Eq(0, bad)
+	var keys []string
+	c.NoError(p.QueryRow(ctx, `SELECT array_agg(path::text ORDER BY path) FROM conversations.memory
+        WHERE owner_user_id=$1::uuid AND embedding IS NULL`, o).Scan(&keys))
+	c.EqDeep([]string{"projects.b.deep.high", "projects.b.deep.low"}, keys)
 }
 
 func TestMemoryLifecycleServerTimeoutAndCommitDeadline(t *testing.T) {
@@ -423,7 +424,7 @@ func TestMemoryLifecycleServerTimeoutAndCommitDeadline(t *testing.T) {
 	c := assert.NewAborting(t)
 	o := insertUser(t, p, "owner")
 	ctx := humanMemoryContext(t.Context(), o)
-	m, err := s.PutMemory(ctx, o, recall.Memory{Path: "ordinary", Name: "original", Body: "kept"}, recall.PutOpts{})
+	m, err := s.PutMemory(ctx, o, recall.Memory{Path: "ordinary.original", Body: "kept"}, recall.PutOpts{})
 	c.NoError(err)
 	update := func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE conversations.memory SET version=version+1 WHERE id=$1`, m.ID)

@@ -17,9 +17,9 @@ import (
 )
 
 type renameMember struct {
-	ID, OldPath, NewPath, OldName, NewName string
-	Version, ReviewGeneration              int64
-	PriorMeta                              json.RawMessage
+	ID, OldPath, NewPath      string
+	Version, ReviewGeneration int64
+	PriorMeta                 json.RawMessage
 }
 
 type renameAudit struct {
@@ -27,8 +27,6 @@ type renameAudit struct {
 	ID       string          `json:"id"`
 	OldPath  string          `json:"oldpath"`
 	NewPath  string          `json:"newpath"`
-	OldName  *string         `json:"oldname"`
-	NewName  *string         `json:"newname"`
 	Revision int64           `json:"revision"`
 	Review   *int64          `json:"review"`
 	Meta     json.RawMessage `json:"meta"`
@@ -79,7 +77,7 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 			if err != nil {
 				return lifecycleNoRow(err)
 			}
-			rows, err := tx.Query(ctx, `SELECT member_id::text,old_path::text,new_path::text,old_name,new_name,post_move_generation,post_move_review_generation,prior_identity FROM conversations.memory_rename_member WHERE owner_user_id=$1::uuid AND batch_id=$2 AND member_kind='memory'`, owner, batch)
+			rows, err := tx.Query(ctx, `SELECT member_id::text,old_path::text,new_path::text,post_move_generation,post_move_review_generation,prior_identity FROM conversations.memory_rename_member WHERE owner_user_id=$1::uuid AND batch_id=$2 AND member_kind='memory'`, owner, batch)
 			if err != nil {
 				return err
 			}
@@ -218,19 +216,19 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 		excluded := make([]string, 0, len(ms))
 		for i := range ms {
 			m := &ms[i]
-			if !a.NamedHuman() && recall.ClassifyKey(m.Path, m.Name) != recall.KeyOrdinary {
-				return recall.ErrProtectedMemory
-			}
-			if err := guardKey(ctx, owner, m.Path, m.Name, m.pending != nil); err != nil {
+			if err := guardKey(ctx, owner, m.Path, m.pending != nil); err != nil {
 				return err
 			}
-			record := renameMember{ID: m.ID, OldPath: m.Path, NewPath: destination + strings.TrimPrefix(m.Path, source), OldName: m.Name, NewName: m.Name, Version: m.Version + 1, ReviewGeneration: m.generation}
-			if recall.ClassifyKey(m.Path, m.Name) == recall.KeyAnchor {
+			if !a.NamedHuman() && memoryClass(m.Path) != recall.KeyOrdinary {
+				return recall.ErrProtectedMemory
+			}
+			record := renameMember{ID: m.ID, OldPath: m.Path, NewPath: destination + strings.TrimPrefix(m.Path, source), Version: m.Version + 1, ReviewGeneration: m.generation}
+			if memoryClass(m.Path) == recall.KeyAnchor {
 				record.PriorMeta = m.Meta
 			}
 			if inverse {
 				prev, ok := members[m.ID]
-				if !ok || prev.Version != m.Version || prev.ReviewGeneration != m.generation || prev.NewPath != m.Path || prev.NewName != m.Name || prev.OldPath != record.NewPath || prev.OldName != m.Name {
+				if !ok || prev.Version != m.Version || prev.ReviewGeneration != m.generation || prev.NewPath != m.Path || prev.OldPath != record.NewPath {
 					r.Conflicts = []recall.MemoryConflict{{Kind: recall.ConflictDiverged}}
 					return nil
 				}
@@ -253,7 +251,7 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 		for i := range ms {
 			m := &ms[i]
 			var err error
-			m.Meta, err = anchors.validate(ctx, tx, owner, recall.MemoryKey{Path: m.Path, Name: m.Name}, m.Meta, excluded...)
+			m.Meta, err = anchors.validate(ctx, tx, owner, recall.MemoryKey{Path: m.Path}, m.Meta, excluded...)
 			if err != nil {
 				return err
 			}
@@ -269,7 +267,7 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 			for i, m := range ms {
 				ids[i], paths[i], metas[i] = m.ID, m.Path, m.Meta
 				v := move[i]
-				changes = append(changes, lifecycleChange("delete", v.OldPath, v.OldName, ""), lifecycleChange("move", m.Path, m.Name, m.Body))
+				changes = append(changes, lifecycleChange("delete", v.OldPath, ""), lifecycleChange("move", m.Path, m.Body))
 			}
 			tag, err := tx.Exec(ctx, `UPDATE conversations.memory m SET path=v.path::ltree,meta=v.meta,version=version+1,updated_at=clock_timestamp(),embedding=NULL,embedding_model=NULL
             FROM unnest($2::text[],$3::text[],$4::jsonb[]) v(id,path,meta) WHERE m.owner_user_id=$1::uuid AND m.id=v.id::uuid AND pending_body IS NULL AND deleted_at IS NULL`, owner, ids, paths, metas)
@@ -284,7 +282,7 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 		for i, m := range movedTasks {
 			next := destination + strings.TrimPrefix(m.Scope, source)
 			tIDs[i], tScopes[i], tRevisions[i] = m.ID, next, m.Revision
-			changes = append(changes, recall.Change{Kind: "task", Op: "delete", Path: m.Scope + ".tasks." + m.Handle, Name: m.Name}, recall.Change{Kind: "task", Op: tasks.NoticeUpdated, Path: next + ".tasks." + m.Handle, Name: m.Name, FirstLine: recall.ChangeFirstLine(m.Content)})
+			changes = append(changes, recall.Change{Kind: "task", Op: "delete", Path: m.Scope + ".tasks." + m.Handle}, recall.Change{Kind: "task", Op: tasks.NoticeUpdated, Path: next + ".tasks." + m.Handle, FirstLine: recall.ChangeFirstLine(m.Content)})
 		}
 		revisions, err := tasksdb.RenameScopesTx(ctx, tx, owner, tIDs, tScopes, tRevisions)
 		if err != nil {
@@ -293,13 +291,13 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 		if !inverse {
 			audit := make([]renameAudit, len(ms)+len(movedTasks))
 			for i, m := range move {
-				audit[i] = renameAudit{"memory", m.ID, m.OldPath, m.NewPath, &m.OldName, &m.NewName, m.Version, &m.ReviewGeneration, m.PriorMeta}
+				audit[i] = renameAudit{"memory", m.ID, m.OldPath, m.NewPath, m.Version, &m.ReviewGeneration, m.PriorMeta}
 			}
 			for i, m := range movedTasks {
-				audit[len(ms)+i] = renameAudit{"task", m.ID, m.Scope, tScopes[i], nil, nil, revisions[m.ID], nil, nil}
+				audit[len(ms)+i] = renameAudit{"task", m.ID, m.Scope, tScopes[i], revisions[m.ID], nil, nil}
 			}
-			_, err := tx.Exec(ctx, `INSERT INTO conversations.memory_rename_member(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,old_name,new_name,post_move_generation,post_move_review_generation,prior_identity)
-          SELECT $1::uuid,$2,v.kind,v.id::uuid,v.oldpath::ltree,v.newpath::ltree,v.oldname,v.newname,v.revision,coalesce(v.review,0),v.meta FROM jsonb_to_recordset($3::jsonb) v(kind text,id text,oldpath text,newpath text,oldname text,newname text,revision bigint,review bigint,meta jsonb)`, owner, batch, audit)
+			_, err := tx.Exec(ctx, `INSERT INTO conversations.memory_rename_member(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,post_move_generation,post_move_review_generation,prior_identity)
+          SELECT $1::uuid,$2,v.kind,v.id::uuid,v.oldpath::ltree,v.newpath::ltree,v.revision,coalesce(v.review,0),v.meta FROM jsonb_to_recordset($3::jsonb) v(kind text,id text,oldpath text,newpath text,revision bigint,review bigint,meta jsonb)`, owner, batch, audit)
 			if err != nil {
 				return err
 			}

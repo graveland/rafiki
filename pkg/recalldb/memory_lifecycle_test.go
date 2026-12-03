@@ -20,7 +20,7 @@ func TestMemoryLifecycleRestoreAndBatch(t *testing.T) {
 	var notices []recall.Change
 	obs, ok := recall.ObservedMemoryLifecycle(recall.Observing(s, func(ch recall.Change) { notices = append(notices, ch) }))
 	c.Eq(true, ok)
-	m, err := s.PutMemory(ctx, owner, recall.Memory{Path: "projects.p", Name: "ordinary", Body: "hello"}, recall.PutOpts{})
+	m, err := s.PutMemory(ctx, owner, recall.Memory{Path: "projects.p.ordinary", Body: "hello"}, recall.PutOpts{})
 	c.NoError(err)
 	id, err := s.PutProjectIdentity(ctx, recall.ProjectIdentity{Slug: "p", Dirs: []string{"*:/work/p"}})
 	c.NoError(err)
@@ -30,7 +30,7 @@ func TestMemoryLifecycleRestoreAndBatch(t *testing.T) {
 	c.Len(notices, 2)
 	for _, ch := range notices {
 		c.Eq("delete", ch.Op)
-		c.Eq(ch.Name == "identity", ch.HumanOnly())
+		c.Eq(recall.Leaf(ch.Path) == "identity", ch.HumanOnly())
 		c.Eq("", ch.FirstLine)
 	}
 	q := recall.MemoryTrashQuery{LifecyclePage: recall.LifecyclePage{Limit: 1}, BatchID: r.BatchID}
@@ -43,14 +43,14 @@ func TestMemoryLifecycleRestoreAndBatch(t *testing.T) {
 	c.NoError(err)
 	c.Len(next.Entries, 1)
 	c.Eq(false, next.Entries[0].ID == page.Entries[0].ID)
-	_, err = s.PutMemory(ctx, owner, recall.Memory{Path: m.Path, Name: m.Name, Body: "replacement"}, recall.PutOpts{})
+	_, err = s.PutMemory(ctx, owner, recall.Memory{Path: m.Path, Body: "replacement"}, recall.PutOpts{})
 	c.NoError(err)
 	out, err := obs.RestoreMemory(ctx, recall.RestoreMemorySpec{BatchID: r.BatchID})
 	c.NoError(err)
 	c.Len(out.Conflicts, 1)
 	c.Eq(recall.ConflictOccupied, out.Conflicts[0].Kind)
 	c.Len(notices, 2)
-	out, err = obs.RestoreMemory(ctx, recall.RestoreMemorySpec{BatchID: r.BatchID, SelectedIDs: []string{m.ID}, RestoreAs: &recall.MemoryKey{Path: m.Path, Name: "restored"}})
+	out, err = obs.RestoreMemory(ctx, recall.RestoreMemorySpec{BatchID: r.BatchID, SelectedIDs: []string{m.ID}, RestoreAs: &recall.MemoryKey{Path: testSiblingKey(m.Path, "restored")}})
 	c.NoError(err)
 	c.Eq(int64(1), out.Memories)
 	out, err = obs.RestoreMemory(ctx, recall.RestoreMemorySpec{ID: id.ID})
@@ -65,9 +65,9 @@ func TestMemoryLifecycleRejectedMovePlaceholder(t *testing.T) {
 	owner := insertUser(t, p, "owner")
 	human := humanMemoryContext(t.Context(), owner)
 	a := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner})
-	m, err := s.PutMemory(human, owner, recall.Memory{Path: "user", Name: "hello", Body: "text"}, recall.PutOpts{})
+	m, err := s.PutMemory(human, owner, recall.Memory{Path: "user.hello", Body: "text"}, recall.PutOpts{})
 	c.NoError(err)
-	dst, err := s.MoveMemory(a, owner, m.Path, m.Name, "user.auto-load", "draft", recall.Writer{}, nil)
+	dst, err := s.MoveMemory(a, owner, m.Path, "user.auto-load.draft", recall.Writer{}, nil)
 	c.NoError(err)
 	out, _, err := s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: m.ID})
 	c.NoError(err)
@@ -78,7 +78,7 @@ func TestMemoryLifecycleRejectedMovePlaceholder(t *testing.T) {
 	proof := recall.ReviewProof{ID: dst.ID, ExpectReviewGeneration: pending.Pending[0].ReviewGeneration, ExpectPendingSHA256: recall.MemorySHA256("text"), ExpectLiveSHA256: recall.MemorySHA256("")}
 	_, err = s.RejectMemory(human, proof)
 	c.NoError(err)
-	_, _, err = s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: dst.ID, RestoreAs: &recall.MemoryKey{Path: "user", Name: "renamed"}})
+	_, _, err = s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: dst.ID, RestoreAs: &recall.MemoryKey{Path: "user.renamed"}})
 	c.ErrorIs(err, recall.ErrInvalidInstruction)
 	out, _, err = s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: m.ID})
 	c.NoError(err)
@@ -90,7 +90,7 @@ func TestMemoryLifecycleNamespaceTimeout(t *testing.T) {
 	c := assert.NewAborting(t)
 	owner := insertUser(t, p, "owner")
 	ctx := humanMemoryContext(t.Context(), owner)
-	m, err := s.PutMemory(ctx, owner, recall.Memory{Path: "user", Name: "m", Body: "m"}, recall.PutOpts{})
+	m, err := s.PutMemory(ctx, owner, recall.Memory{Path: "user.m", Body: "m"}, recall.PutOpts{})
 	c.NoError(err)
 	holder, err := p.Begin(ctx)
 	c.NoError(err)
@@ -107,7 +107,7 @@ func TestMemoryLifecycleNamespaceTimeout(t *testing.T) {
 	_, _, err = s.DeleteMemoriesLifecycle(cancelled, []string{m.ID}, false)
 	c.ErrorIs(err, context.Canceled)
 	c.NoError(holder.Rollback(ctx))
-	_, err = s.GetMemory(ctx, owner, m.Path, m.Name)
+	_, err = s.GetMemory(ctx, owner, m.Path)
 	c.NoError(err)
 	r, _, err := s.DeleteMemoriesLifecycle(ctx, []string{m.ID}, false)
 	c.NoError(err)
@@ -128,7 +128,7 @@ func TestMemoryLifecycleLiftBudgetAndHiddenIDs(t *testing.T) {
 	const liftedMembers = 101
 	var ids []string
 	for i := range liftedMembers {
-		m, err := s.PutMemory(human, owner, recall.Memory{Path: "projects.p", Name: fmt.Sprint(i), Body: "x"}, recall.PutOpts{})
+		m, err := s.PutMemory(human, owner, recall.Memory{Path: "projects.p." + fmt.Sprint(i), Body: "x"}, recall.PutOpts{})
 		c.NoError(err)
 		ids = append(ids, m.ID)
 	}
@@ -162,15 +162,15 @@ func TestMemoryLifecycleRestoreRechecksRecreatedKey(t *testing.T) {
 	c := assert.NewAborting(t)
 	owner := insertUser(t, p, "owner")
 	ctx := humanMemoryContext(t.Context(), owner)
-	m, err := s.PutMemory(ctx, owner, recall.Memory{Path: "p", Name: "n", Body: "gone"}, recall.PutOpts{})
+	m, err := s.PutMemory(ctx, owner, recall.Memory{Path: "p.n", Body: "gone"}, recall.PutOpts{})
 	c.NoError(err)
-	c.NoError(s.DeleteMemory(ctx, owner, m.Path, m.Name))
+	c.NoError(s.DeleteMemory(ctx, owner, m.Path))
 	var result recall.LifecycleResult
 	errs := blockedMemoryWrites(t, s, func(ctx context.Context, tx pgx.Tx) error {
 		if err := LockMemoryNamespace(ctx, tx, owner); err != nil {
 			return err
 		}
-		_, err := s.PutMemoryTx(humanMemoryContext(ctx, owner), tx, owner, recall.Memory{Path: m.Path, Name: m.Name, Body: "replacement"}, recall.PutOpts{})
+		_, err := s.PutMemoryTx(humanMemoryContext(ctx, owner), tx, owner, recall.Memory{Path: m.Path, Body: "replacement"}, recall.PutOpts{})
 		return err
 	}, func(ctx context.Context) error {
 		var err error
@@ -187,24 +187,24 @@ func TestMemoryLifecycleRestoreAsPermanentlyConsumesSource(t *testing.T) {
 	c := assert.NewAborting(t)
 	owner := insertUser(t, p, "owner")
 	ctx := humanMemoryContext(t.Context(), owner)
-	src, err := s.PutMemory(ctx, owner, recall.Memory{Path: "p", Name: "original", Body: "audit"}, recall.PutOpts{})
+	src, err := s.PutMemory(ctx, owner, recall.Memory{Path: "p.original", Body: "audit"}, recall.PutOpts{})
 	c.NoError(err)
-	moved, err := s.MoveMemory(ctx, owner, src.Path, src.Name, "p", "moved", recall.Writer{}, nil)
+	moved, err := s.MoveMemory(ctx, owner, src.Path, "p.moved", recall.Writer{}, nil)
 	c.NoError(err)
-	c.NoError(s.DeleteMemory(ctx, owner, moved.Path, moved.Name))
+	c.NoError(s.DeleteMemory(ctx, owner, moved.Path))
 	var batch string
 	c.NoError(p.QueryRow(ctx, `SELECT delete_batch_id::text FROM conversations.memory WHERE id=$1::uuid`, src.ID).Scan(&batch))
-	spec := recall.RestoreMemorySpec{BatchID: batch, SelectedIDs: []string{src.ID}, RestoreAs: &recall.MemoryKey{Path: "outside", Name: "replacement"}}
+	spec := recall.RestoreMemorySpec{BatchID: batch, SelectedIDs: []string{src.ID}, RestoreAs: &recall.MemoryKey{Path: "outside.replacement"}}
 	r, changes, err := s.RestoreMemoryLifecycle(ctx, spec)
 	c.NoError(err)
 	c.Eq(int64(1), r.Memories)
 	c.Len(changes, 1)
-	dst, err := s.GetMemory(ctx, owner, "outside", "replacement")
+	dst, err := s.GetMemory(ctx, owner, "outside.replacement")
 	c.NoError(err)
 	c.True(dst.ID != src.ID)
 	var link, originalMove, auditBatch string
 	var kept bool
-	c.NoError(p.QueryRow(ctx, `SELECT restored_to_memory_id::text,moved_to_memory_id::text,delete_batch_id::text,deleted_at IS NOT NULL AND body='audit' AND path='p' AND name='original' FROM conversations.memory WHERE id=$1::uuid`, src.ID).Scan(&link, &originalMove, &auditBatch, &kept))
+	c.NoError(p.QueryRow(ctx, `SELECT restored_to_memory_id::text,moved_to_memory_id::text,delete_batch_id::text,deleted_at IS NOT NULL AND body='audit' AND path='p.original' FROM conversations.memory WHERE id=$1::uuid`, src.ID).Scan(&link, &originalMove, &auditBatch, &kept))
 	c.True(kept)
 	c.Eq(dst.ID, link)
 	c.Eq(moved.ID, originalMove)
@@ -215,10 +215,10 @@ func TestMemoryLifecycleRestoreAsPermanentlyConsumesSource(t *testing.T) {
 	for i := range 3 {
 		switch i {
 		case 1:
-			_, err = s.MoveMemory(ctx, owner, dst.Path, dst.Name, "further", "replacement", recall.Writer{}, nil)
+			_, err = s.MoveMemory(ctx, owner, dst.Path, "further.replacement", recall.Writer{}, nil)
 			c.NoError(err)
 		case 2:
-			c.NoError(s.DeleteMemory(ctx, owner, "further", "replacement"))
+			c.NoError(s.DeleteMemory(ctx, owner, "further.replacement"))
 		}
 		for _, retry := range []recall.RestoreMemorySpec{spec, {ID: src.ID}, {BatchID: batch}} {
 			r, ch, err := s.RestoreMemoryLifecycle(ctx, retry)
@@ -235,16 +235,16 @@ func TestMemoryLifecycleRestoreAsCommitRollbackKeepsSourceEligible(t *testing.T)
 	c := assert.NewAborting(t)
 	owner := insertUser(t, p, "owner")
 	ctx := humanMemoryContext(t.Context(), owner)
-	m, err := s.PutMemory(ctx, owner, recall.Memory{Path: "p", Name: "before", Body: "audit"}, recall.PutOpts{})
+	m, err := s.PutMemory(ctx, owner, recall.Memory{Path: "p.before", Body: "audit"}, recall.PutOpts{})
 	c.NoError(err)
-	c.NoError(s.DeleteMemory(ctx, owner, m.Path, m.Name))
+	c.NoError(s.DeleteMemory(ctx, owner, m.Path))
 	_, err = p.Exec(ctx, `CREATE FUNCTION conversations.fail_restore_link() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refuse restoration at commit'; END $$;
  CREATE CONSTRAINT TRIGGER fail_restore_link AFTER UPDATE ON conversations.memory DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.restored_to_memory_id IS NOT NULL) EXECUTE FUNCTION conversations.fail_restore_link()`)
 	c.NoError(err)
 	var notices []recall.Change
 	observed, ok := recall.ObservedMemoryLifecycle(recall.Observing(s, func(ch recall.Change) { notices = append(notices, ch) }))
 	c.True(ok)
-	spec := recall.RestoreMemorySpec{ID: m.ID, RestoreAs: &recall.MemoryKey{Path: "q", Name: "after"}}
+	spec := recall.RestoreMemorySpec{ID: m.ID, RestoreAs: &recall.MemoryKey{Path: "q.after"}}
 	r, err := observed.RestoreMemory(ctx, spec)
 	c.ErrorContains(err, "refuse restoration at commit")
 	c.Eq(int64(0), r.Memories)
@@ -252,7 +252,7 @@ func TestMemoryLifecycleRestoreAsCommitRollbackKeepsSourceEligible(t *testing.T)
 	var remains bool
 	c.NoError(p.QueryRow(ctx, `SELECT deleted_at IS NOT NULL AND restored_to_memory_id IS NULL FROM conversations.memory WHERE id=$1::uuid`, m.ID).Scan(&remains))
 	c.True(remains)
-	_, err = s.GetMemory(ctx, owner, "q", "after")
+	_, err = s.GetMemory(ctx, owner, "q.after")
 	c.ErrorIs(err, recall.ErrNotFound)
 	_, err = p.Exec(ctx, `DROP TRIGGER fail_restore_link ON conversations.memory`)
 	c.NoError(err)
@@ -269,20 +269,20 @@ func TestMemoryLifecycleLegacyTombstonesRemainNonrestorable(t *testing.T) {
 	human := humanMemoryContext(t.Context(), owner)
 	insert := func(owner, name string) string {
 		var id string
-		c.NoError(p.QueryRow(human, `INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at) VALUES($1,'p',$2,'legacy',now()) RETURNING id::text`, owner, name).Scan(&id))
+		c.NoError(p.QueryRow(human, `INSERT INTO conversations.memory(owner_user_id,path,body,deleted_at) VALUES($1, (('p')::text || '.' || ($2)::text)::ltree,'legacy',now()) RETURNING id::text`, owner, name).Scan(&id))
 		return id
 	}
 	legacy, foreign := insert(owner, "legacy"), insert(other, "foreign")
-	m, err := s.PutMemory(human, owner, recall.Memory{Path: "p", Name: "stamped", Body: "stamped body"}, recall.PutOpts{})
+	m, err := s.PutMemory(human, owner, recall.Memory{Path: "p.stamped", Body: "stamped body"}, recall.PutOpts{})
 	c.NoError(err)
-	c.NoError(s.DeleteMemory(human, owner, m.Path, m.Name))
+	c.NoError(s.DeleteMemory(human, owner, m.Path))
 	var batch string
 	c.NoError(p.QueryRow(human, `SELECT delete_batch_id::text FROM conversations.memory WHERE id=$1`, m.ID).Scan(&batch))
 	trash, err := s.ListMemoryTrash(human, recall.MemoryTrashQuery{})
 	c.NoError(err)
 	c.Len(trash.Entries, 1)
 	c.Eq(m.ID, trash.Entries[0].ID)
-	as := &recall.MemoryKey{Path: "p", Name: "replacement"}
+	as := &recall.MemoryKey{Path: "p.replacement"}
 	missing := uuid.NewString()
 	for _, id := range []string{legacy, foreign, missing} {
 		for _, spec := range []recall.RestoreMemorySpec{
@@ -299,7 +299,7 @@ func TestMemoryLifecycleLegacyTombstonesRemainNonrestorable(t *testing.T) {
 	c.NoError(err)
 	c.Eq(int64(1), r.Memories)
 	c.Len(changes, 1)
-	got, err := s.GetMemory(human, owner, m.Path, m.Name)
+	got, err := s.GetMemory(human, owner, m.Path)
 	c.NoError(err)
 	c.Eq(m.ID, got.ID)
 	c.Eq("stamped body", got.Body)

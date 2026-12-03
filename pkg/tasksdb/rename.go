@@ -137,7 +137,7 @@ func (ps *PostgresStore) UpdateWithResolution(ctx context.Context, l tasks.Ledge
 					return nil, tasks.ErrInvalidStatus
 				}
 				var id *string
-				if err := tx.QueryRow(ctx, `SELECT (SELECT id::text FROM conversations.memory WHERE owner_user_id=$1::uuid AND path=$2::ltree AND name='resolution' AND deleted_at IS NULL)`, l.OwnerUserID, l.Scope+".tasks."+t.Handle).Scan(&id); err != nil {
+				if err := tx.QueryRow(ctx, `SELECT (SELECT id::text FROM conversations.memory WHERE owner_user_id=$1::uuid AND path=$2::ltree AND deleted_at IS NULL)`, l.OwnerUserID, l.Scope+".tasks."+t.Handle+".resolution").Scan(&id); err != nil {
 					return nil, err
 				}
 				if id != nil {

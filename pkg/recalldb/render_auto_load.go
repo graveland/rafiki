@@ -11,15 +11,15 @@ import (
 )
 
 const renderInstructionScope = `owner_user_id=$1 AND deleted_at IS NULL AND instruction_root IS NOT NULL`
-const renderInstructionOrder = ` ORDER BY path::text COLLATE "C",name COLLATE "C",id`
+const renderInstructionOrder = ` ORDER BY path::text COLLATE "C",id`
 
 // Each root uses an equality seek in its eligible partial index. Instruction
 // expiry is prohibited by a validated constraint, not a runtime filter.
 func instructionSamples(visible, limit string) string {
-	return ` (SELECT id,path,name,true AS user_root FROM conversations.memory WHERE ` + renderInstructionScope + `
+	return ` (SELECT id,path,true AS user_root FROM conversations.memory WHERE ` + renderInstructionScope + `
  AND instruction_root='user.auto-load'::ltree AND ` + visible + renderInstructionOrder + ` LIMIT ` + limit + `)
  UNION ALL
- (SELECT id,path,name,false AS user_root FROM conversations.memory WHERE ` + renderInstructionScope + `
+ (SELECT id,path,false AS user_root FROM conversations.memory WHERE ` + renderInstructionScope + `
  AND instruction_root=$2::text::ltree AND ` + visible + renderInstructionOrder + ` LIMIT ` + limit + `)`
 }
 
@@ -67,14 +67,14 @@ func (r renderReader) Instructions(ctx context.Context, project string, pending 
 	var total *int
 	var capped bool
 	for rows.Next() {
-		var path, name, id *string
+		var path, id *string
 		var n *int
 		var body string
-		if err := rows.Scan(&path, &name, &id, &n, &body, &total, &capped); err != nil {
+		if err := rows.Scan(&path, &id, &n, &body, &total, &capped); err != nil {
 			return nil, recall.ScanRemainder{}, err
 		}
 		if id != nil {
-			out = append(out, recall.InstructionEntry{Path: *path, Name: *name, ID: *id, BodyBytes: *n, Body: body})
+			out = append(out, recall.InstructionEntry{Path: *path, ID: *id, BodyBytes: *n, Body: body})
 		}
 	}
 	return out, renderSampleRemainder(total, len(out), capped), rows.Err()
@@ -84,18 +84,18 @@ func (r renderReader) Instructions(ctx context.Context, project string, pending 
 func renderInstructionsSQL(body, visible, columns string) string {
 	return `WITH sample AS MATERIALIZED (` + instructionSamples(visible, "$6") + `
 ), prefix AS MATERIALIZED (
- SELECT path,name,id,user_root,count(*) OVER() AS total FROM sample
- ORDER BY user_root DESC,path::text COLLATE "C",name COLLATE "C",id LIMIT $3
+ SELECT path,id,user_root,count(*) OVER() AS total FROM sample
+ ORDER BY user_root DESC,path::text COLLATE "C",id LIMIT $3
 ), sized AS (
- SELECT p.path::text AS p,p.name,p.id,p.total,p.user_root,octet_length(` + body + `) AS n
+ SELECT p.path::text AS p,p.id,p.total,p.user_root,octet_length(` + body + `) AS n
  FROM prefix p JOIN LATERAL (SELECT ` + columns + ` FROM conversations.memory WHERE id=p.id OFFSET 0) m ON true
 ), totals AS (
  SELECT *,sum(n+2) OVER ord AS payload_bytes,row_number() OVER ord AS row_n
- FROM sized WINDOW ord AS (ORDER BY user_root DESC,p COLLATE "C",name COLLATE "C",id)
+ FROM sized WINDOW ord AS (ORDER BY user_root DESC,p COLLATE "C",id)
 ), sampled AS (
  SELECT count(*) FILTER (WHERE user_root) >= $6 OR count(*) FILTER (WHERE NOT user_root) >= $6 AS capped FROM sample
 )
- SELECT left(p,10240),left(t.name,10240),t.id::text,n,
+ SELECT left(p,10240),t.id::text,n,
  CASE WHEN row_n <= $5 AND payload_bytes <= $4 THEN ` + body + ` ELSE '' END,total,s.capped
  FROM sampled s LEFT JOIN totals t ON true LEFT JOIN LATERAL (SELECT ` + columns + ` FROM conversations.memory WHERE id=t.id OFFSET 0) m ON true
  ORDER BY row_n`
@@ -112,14 +112,14 @@ func (r renderReader) RenderPending(ctx context.Context, project string) ([]reca
 	ctx, done := r.queryContext(ctx)
 	defer done()
 	rows, err := r.tx.Query(ctx, `WITH sample AS MATERIALIZED (`+instructionSamples("pending_body IS NOT NULL", "$3")+`), selected AS MATERIALIZED (
- SELECT id,path,name FROM sample `+renderInstructionOrder+` LIMIT $3
+ SELECT id,path FROM sample `+renderInstructionOrder+` LIMIT $3
 )
- SELECT s.id::text,s.path::text,s.name,CASE WHEN octet_length(m.body)<=$4 THEN m.body ELSE '' END,
+ SELECT s.id::text,s.path::text,CASE WHEN octet_length(m.body)<=$4 THEN m.body ELSE '' END,
  octet_length(m.body),m.pending_body,m.review_generation,m.pending_by_kind,
  coalesce(m.pending_by_child,''),coalesce(m.pending_in_conversation::text,''),m.pending_at
  FROM selected s JOIN LATERAL (SELECT body,pending_body,review_generation,pending_by_kind,pending_by_child,pending_in_conversation,pending_at
  FROM conversations.memory WHERE id=s.id OFFSET 0) m ON true
- ORDER BY s.path::text COLLATE "C",s.name COLLATE "C",s.id`, r.owner, root, recall.MaxMemoryLifecyclePage, recall.AutoLoadBudgetBytes)
+ ORDER BY s.path::text COLLATE "C",s.id`, r.owner, root, recall.MaxMemoryLifecyclePage, recall.AutoLoadBudgetBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +129,7 @@ func (r renderReader) RenderPending(ctx context.Context, project string) ([]reca
 		var e recall.PendingMemory
 		var kind string
 		var liveBytes int
-		if err := rows.Scan(&e.ID, &e.Path, &e.Name, &e.LiveBody, &liveBytes, &e.PendingBody, &e.ReviewGeneration, &kind, &e.Proposer.ChildID, &e.Proposer.ConversationID, &e.PendingAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.Path, &e.LiveBody, &liveBytes, &e.PendingBody, &e.ReviewGeneration, &kind, &e.Proposer.ChildID, &e.Proposer.ConversationID, &e.PendingAt); err != nil {
 			return nil, err
 		}
 		if liveBytes != len(e.LiveBody) {
@@ -155,7 +155,7 @@ func (r renderReader) Identities(ctx context.Context) ([]recall.ProjectIdentity,
 	rows, err := r.tx.Query(ctx, `SELECT subpath(path,1,1)::text AS slug,
  CASE WHEN jsonb_typeof(meta)='object' AND octet_length(meta::text)<=$3 THEN jsonb_build_object('dirs',meta->'dirs','remotes',meta->'remotes') END
  FROM conversations.memory WHERE owner_user_id=$1 AND deleted_at IS NULL
- AND (valid_until IS NULL OR valid_until > now()) AND path ~ 'projects.*{1}' AND name='identity'
+ AND (valid_until IS NULL OR valid_until > now()) AND path ~ 'projects.*{1}.identity'
  ORDER BY subpath(path,1,1)::text COLLATE "C",id LIMIT $2`, r.owner, limit+1, 1<<20)
 	if err != nil {
 		return nil, err

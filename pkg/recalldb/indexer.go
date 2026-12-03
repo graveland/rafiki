@@ -262,7 +262,7 @@ func (s *Store) PendingEmbeds(ctx context.Context, model string, limit int) ([]r
 }
 
 func (s *Store) pendingMemoryEmbeds(ctx context.Context, model string, per int) ([]recall.EmbedItem, error) {
-	rows, err := s.pool.Query(ctx, `SELECT m.id::text, m.path::text, m.name, m.body
+	rows, err := s.pool.Query(ctx, `SELECT m.id::text, m.path::text, m.body
 		FROM conversations.memory m
 		WHERE (m.embedding IS NULL OR m.embedding_model IS DISTINCT FROM $1) AND m.deleted_at IS NULL AND m.published
 		ORDER BY m.updated_at
@@ -274,12 +274,12 @@ func (s *Store) pendingMemoryEmbeds(ctx context.Context, model string, per int) 
 	var out []recall.EmbedItem
 	for rows.Next() {
 		var it recall.EmbedItem
-		var path, name, body string
-		if err := rows.Scan(&it.ID, &path, &name, &body); err != nil {
+		var path, body string
+		if err := rows.Scan(&it.ID, &path, &body); err != nil {
 			return nil, err
 		}
 		it.Source = recall.SourceMemory
-		it.Text = path + "/" + name + "\n\n" + body
+		it.Text = path + "\n\n" + body
 		out = append(out, it)
 	}
 	return out, rows.Err()
@@ -393,7 +393,7 @@ func (s *Store) SetEmbeddings(ctx context.Context, model string, items []recall.
 		predicate := `id = $1::uuid`
 		args := []any{it.ID, vecText(vecs[i]), model}
 		if it.Source == recall.SourceMemory {
-			predicate += ` AND deleted_at IS NULL AND published AND (path::text || '/' || name || chr(10) || chr(10) || body) COLLATE "C" = $4`
+			predicate += ` AND deleted_at IS NULL AND published AND (path::text || chr(10) || chr(10) || body) COLLATE "C" = $4`
 			args = append(args, it.Text)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET embedding = $2::vector, embedding_model = $3 WHERE `+predicate, args...); err != nil {

@@ -16,166 +16,120 @@ import (
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/tasks"
+	"go.graveland.dev/rafiki/pkg/tasksdb"
 )
+
+func TestMemoryPathsNodes(t *testing.T) {
+	ck := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	ctx := humanMemoryContext(t.Context(), owner)
+	for _, path := range []string{"p.a", "p.a.b", "p.c.d"} {
+		writeTestMemory(t, st, owner, recall.Memory{Path: path}, recall.PutOpts{})
+	}
+	_, err := tasksdb.NewPostgresStore(st.pool).Add(ctx, tasks.Ledger{OwnerUserID: owner, Scope: "p.c.tasks"}, "", []tasks.NewTask{{Content: "work"}})
+	ck.NoError(err)
+	for _, o := range []recall.PathsOpts{{Children: true}, {Depth: 1}} {
+		page, err := st.MemoryPathsPage(ctx, owner, "p", o)
+		ck.NoError(err)
+		ck.Len(page.Paths, 2)
+		a, c := page.Paths[0], page.Paths[1]
+		ck.Eq("p.a", a.Path)
+		ck.True(a.Memory)
+		ck.Eq(2, a.Memories)
+		ck.Eq("p.c", c.Path)
+		ck.False(c.Memory)
+		ck.Eq(1, c.Memories)
+		ck.Eq(1, c.Tasks)
+	}
+	all, err := st.MemoryPaths(ctx, owner, "p", 0)
+	ck.NoError(err)
+	ck.Len(all, 5)
+	for i, path := range []string{"p.a", "p.a.b", "p.c", "p.c.d", "p.c.tasks"} {
+		ck.Eq(path, all[i].Path)
+		ck.False(all[i].UpdatedAt.IsZero())
+	}
+	root, err := st.MemoryPathsPage(ctx, owner, "", recall.PathsOpts{Children: true})
+	ck.NoError(err)
+	ck.Len(root.Paths, 1)
+	ck.Eq("p", root.Paths[0].Path)
+	ck.Eq(3, root.Paths[0].Memories)
+	deleted, err := st.DeleteMemoryTree(ctx, owner, "p", new(int32(root.Paths[0].Memories)))
+	ck.NoError(err)
+	ck.Eq(int32(3), deleted.Deleted)
+}
 
 func TestMemoryPathsPageChildrenAndLiveCursor(t *testing.T) {
 	ck := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	ctx := t.Context()
 	other := insertUser(t, st.pool, "other-path-page")
-	put := func(owner, path, name string) recall.Memory {
-		return writeTestMemory(t, st, owner, recall.Memory{Path: path, Name: name, Body: "preview\nfull body"}, recall.PutOpts{})
+	ctx := humanMemoryContext(t.Context(), owner)
+	put := func(path string) { writeTestMemory(t, st, owner, recall.Memory{Path: path}, recall.PutOpts{}) }
+	for _, p := range []string{"p.a.deep", "p.b.deep", "p.first", "p.last", "p-other.sibling"} {
+		put(p)
 	}
-	put(owner, "p.a", "direct")
-	deep := put(owner, "p.a.one.two", "deep")
-	put(owner, "p.b.only.deep", "other child")
-	put(owner, "p.b", "deleted")
-	ck.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "p.b", "deleted"))
-	put(owner, "p", "first")
-	put(owner, "p", "last")
-	put(owner, "p-other", "sibling")
-	put(other, "p.a.only", "foreign")
-	put(other, "foreign", "foreign root")
-
-	root, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "", recall.PathsOpts{Children: true, IncludeMemories: true})
-	ck.NoError(err)
-	ck.Len(root.Paths, 2)
-	ck.Eq("p", root.Paths[0].Path)
-	ck.Eq(5, root.Paths[0].Memories)
-	ck.Eq("p-other", root.Paths[1].Path)
-	ck.Empty(root.Memories)
-	pathsOnly, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", recall.PathsOpts{Children: true, Limit: 1})
-	ck.NoError(err)
-	ck.Empty(pathsOnly.Memories)
-
-	opts := recall.PathsOpts{Children: true, IncludeMemories: true, Limit: 1}
-	first, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
+	writeTestMemory(t, st, other, recall.Memory{Path: "p.hidden"}, recall.PutOpts{})
+	opts := recall.PathsOpts{Children: true, Limit: 1}
+	first, err := st.MemoryPathsPage(ctx, owner, "p", opts)
 	ck.NoError(err)
 	ck.Len(first.Paths, 1)
 	ck.Eq("p.a", first.Paths[0].Path)
-	ck.Eq(2, first.Paths[0].Memories)
-	ck.Eq(0, first.Paths[0].Tasks)
-	ck.Eq(deep.UpdatedAt, first.Paths[0].UpdatedAt)
-	ck.NotEq("", first.NextPageToken)
 	opts.PageToken = first.NextPageToken
 	corrupt, err := base64.RawURLEncoding.DecodeString(opts.PageToken)
 	ck.NoError(err)
 	corrupt[5] ^= 1
 	for _, bad := range []struct {
 		owner, prefix string
-		opts          recall.PathsOpts
+		o             recall.PathsOpts
 	}{
-		{other, "p", opts}, {owner, "", opts},
-		{owner, "p", recall.PathsOpts{Children: true, PageToken: opts.PageToken}},
-		{owner, "p", recall.PathsOpts{PageToken: opts.PageToken}},
-		{owner, "p", recall.PathsOpts{Children: true, IncludeMemories: true, PageToken: base64.RawURLEncoding.EncodeToString(corrupt)}},
-		{owner, "p", recall.PathsOpts{Children: true, Limit: 201}},
-		{owner, "p", recall.PathsOpts{Children: true, Depth: 1}},
-		{owner, "p", recall.PathsOpts{IncludeMemories: true}},
+		{owner, "q", opts}, {other, "p", opts}, {owner, "p", recall.PathsOpts{PageToken: opts.PageToken}},
+		{owner, "p", recall.PathsOpts{Children: true, PageToken: base64.RawURLEncoding.EncodeToString(corrupt)}},
+		{owner, "p", recall.PathsOpts{Children: true, Depth: 1}}, {owner, "p", recall.PathsOpts{Limit: 201}},
 	} {
-		_, err := st.MemoryPathsPage(humanMemoryContext(ctx, bad.owner), bad.owner, bad.prefix, bad.opts)
+		_, err := st.MemoryPathsPage(humanMemoryContext(t.Context(), bad.owner), bad.owner, bad.prefix, bad.o)
 		ck.ErrorIs(err, recall.ErrTreePage)
 	}
-	// Remove both candidate cursor anchors, then reinsert a row in that group.
-	ck.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "p.a", "direct"))
-	ck.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "p.a.one.two", "deep"))
-	put(owner, "p.a.new", "behind cursor")
-	put(owner, "p.c.only", "after cursor")
+	ck.NoError(st.DeleteMemory(ctx, owner, "p.a.deep"))
+	put("p.a.behind")
+	put("p.c.after")
 	opts.Limit = 3
-	second, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
+	second, err := st.MemoryPathsPage(ctx, owner, "p", opts)
 	ck.NoError(err)
-	ck.Len(second.Paths, 2)
+	ck.Len(second.Paths, 3)
 	ck.Eq("p.b", second.Paths[0].Path)
-	ck.Eq(1, second.Paths[0].Memories)
 	ck.Eq("p.c", second.Paths[1].Path)
-	ck.Len(second.Memories, 1)
-	ck.Eq("first", second.Memories[0].Name)
-	ck.Eq("preview", second.Memories[0].Body)
-	ck.Eq(len("preview\nfull body"), second.Memories[0].Size)
-	ck.NoError(st.DeleteMemory(humanMemoryContext(ctx, owner), owner, "p", "first"))
-	put(owner, "p", "first")
-	put(owner, "p", "second")
+	ck.Eq("p.first", second.Paths[2].Path)
+	ck.True(second.Paths[2].Memory)
+	ck.NoError(st.DeleteMemory(ctx, owner, "p.first"))
+	put("p.first")
+	put("p.second")
 	opts.PageToken = second.NextPageToken
-	last, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
+	last, err := st.MemoryPathsPage(ctx, owner, "p", opts)
 	ck.NoError(err)
-	ck.Empty(last.Paths)
-	ck.Len(last.Memories, 2)
-	ck.Eq("last", last.Memories[0].Name)
-	ck.Eq("second", last.Memories[1].Name)
+	ck.Len(last.Paths, 2)
+	ck.Eq("p.last", last.Paths[0].Path)
+	ck.Eq("p.second", last.Paths[1].Path)
 	ck.Eq("", last.NextPageToken)
 }
 
-func TestMemoryPathsPageCombinedCapAndMetadata(t *testing.T) {
+func TestMemoryPathsPageNodeCap(t *testing.T) {
 	ck := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
-	ctx := t.Context()
-	_, err := st.pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body, meta)
-		SELECT $1::uuid, ('p.depth_' || n::text || '.deep')::ltree, 'note', '', '{}'::jsonb
-		FROM generate_series(1, 199) n
-		UNION ALL SELECT $1::uuid, 'p'::ltree, 'note_' || n::text, 'body', jsonb_build_object('data', $2::text)
-		FROM generate_series(1, 3) n`, owner, strings.Repeat("x", 8192))
+	ctx := humanMemoryContext(t.Context(), owner)
+	_, err := st.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body)
+        SELECT $1::uuid, ('p.depth_'||n||'.deep.note')::ltree, '' FROM generate_series(1,199) n
+        UNION ALL SELECT $1::uuid, ('p.note_'||n)::ltree, 'body' FROM generate_series(1,3) n`, owner)
 	ck.NoError(err)
-	opts := recall.PathsOpts{Children: true, IncludeMemories: true}
-	first, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
+	first, err := st.MemoryPathsPage(ctx, owner, "p", recall.PathsOpts{Children: true})
 	ck.NoError(err)
-	ck.Len(first.Paths, 199)
-	ck.Len(first.Memories, 1)
-	ck.True(first.Memories[0].Truncated)
-	ck.Empty(first.Memories[0].Meta)
-	opts.PageToken = first.NextPageToken
-	last, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
+	ck.Len(first.Paths, 200)
+	ck.Eq("p.note_1", first.Paths[199].Path)
+	ck.True(first.Paths[199].Memory)
+	last, err := st.MemoryPathsPage(ctx, owner, "p", recall.PathsOpts{Children: true, PageToken: first.NextPageToken})
 	ck.NoError(err)
-	ck.Empty(last.Paths)
-	ck.Len(last.Memories, 2)
+	ck.Len(last.Paths, 2)
+	ck.Eq("p.note_3", last.Paths[1].Path)
 	ck.Eq("", last.NextPageToken)
-}
-
-func TestMemoryPathsPageContinuationAtSectionBoundary(t *testing.T) {
-	ck := assert.NewAborting(t)
-	st, owner := memoryFixture(t)
-	ctx := t.Context()
-	writeTestMemory(t, st, owner, recall.Memory{Path: "p.child.deep", Name: "note"}, recall.PutOpts{})
-	opts := recall.PathsOpts{Children: true, IncludeMemories: true, Limit: 1}
-	full, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
-	ck.NoError(err)
-	ck.Len(full.Paths, 1)
-	ck.Empty(full.Memories)
-	ck.Eq("", full.NextPageToken, "a full page alone does not imply a next page")
-	writeTestMemory(t, st, owner, recall.Memory{Path: "p", Name: "direct"}, recall.PutOpts{})
-	full, err = st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
-	ck.NoError(err)
-	ck.Len(full.Paths, 1)
-	ck.Empty(full.Memories)
-	ck.NotEq("", full.NextPageToken, "a direct row remains even though child paths ended")
-	opts.PageToken = full.NextPageToken
-	next, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
-	ck.NoError(err)
-	ck.Empty(next.Paths)
-	ck.Len(next.Memories, 1)
-	ck.Eq("direct", next.Memories[0].Name)
-	ck.Eq("", next.NextPageToken)
-}
-
-func TestMemoryPathsPageStoredPathsWithDepth(t *testing.T) {
-	ck := assert.NewAborting(t)
-	st, owner := memoryFixture(t)
-	ctx := t.Context()
-	for _, key := range []string{"p", "p.x", "p.x.one", "p.x-one", "p.x.one.deep"} {
-		writeTestMemory(t, st, owner, recall.Memory{Path: key, Name: "note"}, recall.PutOpts{})
-	}
-	legacy, err := st.MemoryPaths(humanMemoryContext(ctx, owner), owner, "p", 2)
-	ck.NoError(err)
-	var all []recall.PathCount
-	opts := recall.PathsOpts{Depth: 2, Limit: 1}
-	for range legacy {
-		page, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, "p", opts)
-		ck.NoError(err)
-		ck.Len(page.Paths, 1)
-		all = append(all, page.Paths...)
-		opts.PageToken = page.NextPageToken
-	}
-	ck.Eq("", opts.PageToken)
-	ck.EqDeep(legacy, all)
 }
 
 func TestMemoryPathsPageByteBudget(t *testing.T) {
@@ -186,10 +140,10 @@ func TestMemoryPathsPageByteBudget(t *testing.T) {
 	a := prefix + "." + strings.Repeat("a", 192)
 	b := prefix + "." + strings.Repeat("b", 192)
 	for _, path := range []string{a + ".deep", b + ".deep"} {
-		writeTestMemory(t, st, owner, recall.Memory{Path: path, Name: "note"}, recall.PutOpts{})
+		writeTestMemory(t, st, owner, recall.Memory{Path: path + "." + "note"}, recall.PutOpts{})
 	}
 	for _, name := range []string{"first", "other"} {
-		writeTestMemory(t, st, owner, recall.Memory{Path: a, Name: name, Body: "preview\nbody"}, recall.PutOpts{})
+		writeTestMemory(t, st, owner, recall.Memory{Path: a + "." + name, Body: "preview\nbody"}, recall.PutOpts{})
 	}
 	// The fixture paths are valid and long without depending on a specific
 	// PostgreSQL build's ltree index limits. Use the production paging path
@@ -216,38 +170,6 @@ func TestMemoryPathsPageByteBudget(t *testing.T) {
 	ck.StrContains(err.Error(), "path row exceeds the page byte budget")
 	ck.EqDeep(recall.PathsPage{}, refused)
 
-	// An expansion can stop after the path phase because its next preview
-	// will not fit. Its token still resumes at the first direct preview.
-	opts.IncludeMemories = true
-	previewBytes := 512 + 6*(len(a)+len("first")+len("preview")+len("{}"))
-	childBytes := 128 + 6*len(a+".deep")
-	first, err = st.memoryPathsPage(humanMemoryContext(ctx, owner), owner, a, opts, childBytes)
-	ck.NoError(err)
-	ck.Len(first.Paths, 1)
-	ck.Eq(a+".deep", first.Paths[0].Path)
-	ck.Empty(first.Memories)
-	ck.NotEq("", first.NextPageToken)
-	opts.PageToken = first.NextPageToken
-	refused, err = st.memoryPathsPage(humanMemoryContext(ctx, owner), owner, a, opts, previewBytes-1)
-	ck.ErrorIs(err, recall.ErrTreePage)
-	ck.StrContains(err.Error(), "memory preview exceeds the page byte budget")
-	ck.EqDeep(recall.PathsPage{}, refused)
-	mid, err := st.memoryPathsPage(humanMemoryContext(ctx, owner), owner, a, opts, previewBytes)
-	ck.NoError(err)
-	ck.Empty(mid.Paths)
-	ck.Len(mid.Memories, 1)
-	ck.Eq("first", mid.Memories[0].Name)
-	ck.Eq(previewBytes, treeRowBytes(mid.Memories[0]))
-	ck.NotEq("", mid.NextPageToken)
-	ck.NotEq(first.NextPageToken, mid.NextPageToken)
-	opts.PageToken = mid.NextPageToken
-	end, err = st.memoryPathsPage(humanMemoryContext(ctx, owner), owner, a, opts, previewBytes)
-	ck.NoError(err)
-	ck.Empty(end.Paths)
-	ck.Len(end.Memories, 1)
-	ck.Eq("other", end.Memories[0].Name)
-	ck.Eq(previewBytes, treeRowBytes(end.Memories[0]))
-	ck.Eq("", end.NextPageToken)
 }
 
 func TestMemoryPathsPageStatementTimeout(t *testing.T) {

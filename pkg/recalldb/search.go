@@ -76,7 +76,7 @@ func hitLimit(q recall.SearchQuery) int {
 
 // SearchBM25 returns one BM25-ranked hit list for src. to_bm25query always
 // gets the named index because WHERE filters are always present (the score
-// match predicate below) — the named form is what keeps the planner on the
+// match predicate below); the named form is what keeps the planner on the
 // bm25 index there. The score operator is this extension's negated BM25
 // score: matches are strictly negative, non-matches exactly 0, so ASC order
 // plus `< 0` yields best matches first.
@@ -151,7 +151,7 @@ func (s *Store) searchBM25Memory(ctx context.Context, q recall.SearchQuery, limi
 	}
 	var b sqlb
 	queryExpr := "m.body <@> to_bm25query(" + b.arg(q.Text) + ", '" + bm25IndexMemory + "')"
-	b.WriteString(`SELECT m.id::text, m.path::text, m.name, m.updated_at, m.verified_at, m.valid_until, m.body
+	b.WriteString(`SELECT m.id::text, m.path::text, m.updated_at, m.verified_at, m.valid_until, m.body
 		FROM conversations.memory m
 		WHERE m.owner_user_id = ` + b.arg(q.MemoryOwner) + `::uuid AND m.deleted_at IS NULL AND (m.published OR m.pending_body IS NULL)
 		  AND ` + queryExpr + ` < 0`)
@@ -167,7 +167,7 @@ func (s *Store) searchBM25Memory(ctx context.Context, q recall.SearchQuery, limi
 
 // SearchVector returns one embedding-distance-ranked list for src. Only rows
 // whose embedding_model equals model are eligible, and the model is written
-// as an escaped SQL LITERAL — never a bind parameter: the partial HNSW
+// as an escaped SQL LITERAL; never a bind parameter: the partial HNSW
 // index's predicate can only be proven implied by a literal, and a generic
 // prepared plan would silently seq-scan (pinned by
 // TestStoreSearchVectorUsesPartialIndex). dims is a literal too, because
@@ -261,7 +261,7 @@ func (s *Store) searchVectorMemory(ctx context.Context, q recall.SearchQuery, mo
 	}
 	var b sqlb
 	dims := strconv.Itoa(len(vec))
-	b.WriteString(`SELECT m.id::text, m.path::text, m.name, m.updated_at, m.verified_at, m.valid_until, m.body
+	b.WriteString(`SELECT m.id::text, m.path::text, m.updated_at, m.verified_at, m.valid_until, m.body
 		FROM conversations.memory m
 		WHERE m.embedding_model = ` + quoteLiteral(model) + `
 		  AND m.embedding IS NOT NULL
@@ -325,15 +325,14 @@ func scanMemoryHits(rows pgxRows, text string) ([]recall.Hit, error) {
 	var out []recall.Hit
 	for i := 0; rows.Next(); i++ {
 		var h recall.Hit
-		var id, path, name, body string
-		if err := rows.Scan(&id, &path, &name, &h.UpdatedAt, &h.VerifiedAt, &h.ValidUntil, &body); err != nil {
+		var id, path, body string
+		if err := rows.Scan(&id, &path, &h.UpdatedAt, &h.VerifiedAt, &h.ValidUntil, &body); err != nil {
 			return nil, err
 		}
 		h.Source = recall.SourceMemory
 		h.When = h.UpdatedAt
 		h.ID = recall.HitID(recall.SourceMemory, id)
 		h.Path = path
-		h.Name = name
 		h.Snippet = recall.Snippet(body, text)
 		h.Rank = i + 1
 		out = append(out, h)

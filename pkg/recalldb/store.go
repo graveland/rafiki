@@ -56,7 +56,7 @@ func (s *Store) InstalledExtensions(ctx context.Context) (textsearch, vector boo
 // installedExtensions reports, per NAME, whether this database has it. Each
 // name is answered independently against pg_extension, so nothing is
 // positional (a caller cannot get the two recall flags crossed) and a name the
-// server does not ship answers false rather than erroring — the whole point of
+// server does not ship answers false rather than erroring; the whole point of
 // the probe, and what makes it testable with an extension this repo knows
 // nothing about.
 func (s *Store) installedExtensions(ctx context.Context, names ...string) (map[string]bool, error) {
@@ -182,21 +182,21 @@ func parseID(id string) (string, bool) {
 
 // --- memories ---
 
-const memoryKey = `owner_user_id = $1::uuid AND path = $2::ltree AND name = $3 AND deleted_at IS NULL`
+const memoryKey = `owner_user_id = $1::uuid AND path = $2::ltree AND deleted_at IS NULL`
 
 const memoryColumns = memoryColumnsBeforeBody + `body` + memoryColumnsAfterBody
 
-const memoryColumnsBeforeBody = `id::text, owner_user_id::text, path::text, name, `
+const memoryColumnsBeforeBody = `id::text, owner_user_id::text, path::text, `
 const memoryColumnsAfterBody = `, meta` + memoryColumnsAfterMeta
 const memoryColumnsAfterMeta = `, created_at, updated_at, version, verified_at, valid_until, read_at,
  coalesce(updated_by_child_id, ''), coalesce(updated_by_conversation_id::text, ''), octet_length(body)`
 
 const memoryInsert = `INSERT INTO conversations.memory AS m
- (owner_user_id, path, name, body, meta, valid_until, verified_at, version,
+ (owner_user_id, path, body, meta, valid_until, verified_at, version,
   updated_by_child_id, updated_by_conversation_id)
- VALUES ($1::uuid, $2::ltree, $3, $4, $5::jsonb, $6, now(), $7, nullif($8, ''), nullif($9, '')::uuid)`
+ VALUES ($1::uuid, $2::ltree, $3, $4::jsonb, $5, now(), $6, nullif($7, ''), nullif($8, '')::uuid)`
 
-const memoryConflict = ` ON CONFLICT (owner_user_id, path, name) WHERE deleted_at IS NULL`
+const memoryConflict = ` ON CONFLICT (owner_user_id, path) WHERE deleted_at IS NULL`
 
 // Metadata is compared in its stored JSONB form, not by JSON key ordering or whitespace.
 const memoryChanged = `(m.body, m.meta, m.valid_until) IS DISTINCT FROM (excluded.body, excluded.meta, excluded.valid_until)`
@@ -212,14 +212,33 @@ const memoryUpsert = memoryInsert + memoryConflict + ` DO UPDATE SET
  embedding_model = CASE WHEN m.body IS DISTINCT FROM excluded.body THEN NULL ELSE m.embedding_model END
  WHERE m.pending_body IS NULL`
 
-func validMemoryKey(owner, path, name string) error {
+func validMemoryKey(owner, path string) error {
 	if owner == "" {
 		return recall.ErrNoOwner
 	}
-	if err := recall.ValidPath(path); err != nil {
+	err := recall.ValidWritePath(path)
+	if err != nil && !legacyChildKey(path) {
 		return err
 	}
-	return recall.ValidName(name)
+	return nil
+}
+
+// Existing child entries with noncanonical child IDs are addressable, but
+// cannot be created or used as new destinations.
+func legacyChildKey(path string) bool {
+	return strings.HasPrefix(path, "child.") && strings.Count(path, ".") >= 2 && recall.Leaf(path) != "auto-load" && recall.ValidPath(path) == nil
+}
+
+// Only writable keys reach the domain classifier. Addressable child entries
+// outside the write grammar are ordinary and cannot match a protected root.
+func memoryClass(path string) recall.KeyClass {
+	if recall.ValidWritePath(path) == nil {
+		return recall.ClassifyKey(path)
+	}
+	if legacyChildKey(path) {
+		return recall.KeyOrdinary
+	}
+	return recall.KeyReserved
 }
 
 func checkMemorySize(n int) error {
@@ -241,7 +260,7 @@ func writeMemory(ctx context.Context, db memoryQuerier, query, owner string, m r
 		m.Meta = []byte("{}")
 	}
 	out, err := scanMemory(db.QueryRow(ctx, query+` RETURNING `+memoryColumns+`, coalesce(old.version = new.version, false)`,
-		owner, m.Path, m.Name, m.Body, m.Meta, m.ValidUntil, m.Version, w.ChildID, w.ConversationID), true)
+		owner, m.Path, m.Body, m.Meta, m.ValidUntil, m.Version, w.ChildID, w.ConversationID), true)
 	// This upsert can return zero rows only when its conflict predicate
 	// refuses an actual pending row, even on a stale missing-row snapshot.
 	if query == memoryUpsert && errors.Is(err, recall.ErrNotFound) {
@@ -286,24 +305,24 @@ func (s *Store) memoryTx(ctx context.Context, fn func(pgx.Tx) (recall.Memory, er
 }
 
 // GetMemory reads a live memory and refreshes its read timestamp if stale.
-func (s *Store) GetMemory(ctx context.Context, owner, path, name string) (recall.Memory, error) {
-	return s.memoryAtKey(ctx, true, owner, path, name)
+func (s *Store) GetMemory(ctx context.Context, owner, path string) (recall.Memory, error) {
+	return s.memoryAtKey(ctx, true, owner, path)
 }
 
 // InspectMemory reads a live memory without updating it.
-func (s *Store) InspectMemory(ctx context.Context, owner, path, name string) (recall.Memory, error) {
-	return s.memoryAtKey(ctx, false, owner, path, name)
+func (s *Store) InspectMemory(ctx context.Context, owner, path string) (recall.Memory, error) {
+	return s.memoryAtKey(ctx, false, owner, path)
 }
 
-func (s *Store) memoryAtKey(ctx context.Context, bump bool, owner, path, name string) (recall.Memory, error) {
-	if err := validMemoryKey(owner, path, name); err != nil {
+func (s *Store) memoryAtKey(ctx context.Context, bump bool, owner, path string) (recall.Memory, error) {
+	if err := validMemoryKey(owner, path); err != nil {
 		return recall.Memory{}, err
 	}
 	a, err := memoryReadActor(ctx, owner)
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	switch recall.ClassifyKey(path, name) {
+	switch memoryClass(path) {
 	case recall.KeyReserved:
 		return recall.Memory{}, recall.ErrReservedPath
 	case recall.KeyAnchor:
@@ -311,12 +330,12 @@ func (s *Store) memoryAtKey(ctx context.Context, bump bool, owner, path, name st
 			return recall.Memory{}, recall.ErrProtectedMemory
 		}
 	case recall.KeyInstruction:
-		if agentInstruction(ctx, path, name) {
-			return s.readEffectiveInstruction(ctx, bump, owner, path, name)
+		if agentInstruction(ctx, path) {
+			return s.readEffectiveInstruction(ctx, bump, owner, path)
 		}
-		return s.readMemory(ctx, bump, memoryKey+` AND published`, owner, path, name)
+		return s.readMemory(ctx, bump, memoryKey+` AND published`, owner, path)
 	}
-	return s.readMemory(ctx, bump, memoryKey, owner, path, name)
+	return s.readMemory(ctx, bump, memoryKey, owner, path)
 }
 
 // MemoryByID reads a live memory by ID and refreshes its read timestamp if stale.
@@ -387,12 +406,27 @@ func subtreePredicate(b *sqlb, column, owner, prefix string, depth int) string {
 
 // pathSources projects each source in the same namespace without joining rows
 // on path: multiple memories and tasks at one path must not multiply counts.
-func pathSources(b *sqlb, owner, prefix string, depth int) string {
+func pathSources(b *sqlb, owner, prefix string) string {
 	return `(SELECT path, updated_at, id, false AS is_task FROM conversations.memory WHERE ` + b.String() + `
-		UNION ALL SELECT scope, updated_at, id, true FROM conversations.tasks WHERE ` + subtreePredicate(b, "scope", owner, prefix, depth) + `) AS entries`
+		UNION ALL SELECT scope, updated_at, id, true FROM conversations.tasks WHERE ` + subtreePredicate(b, "scope", owner, prefix, 0) + `) AS entries`
 }
 
-// MemoryPaths counts live memories and task rows on each stored path under prefix.
+// pathNodes expands only the requested levels. Deeper entries still contribute
+// to the subtree counts of the returned nodes.
+func pathNodes(b *sqlb, sources, prefix string, depth int) string {
+	start := "1"
+	if prefix != "" {
+		start = `nlevel(` + b.arg(prefix) + `::ltree) + 1`
+	}
+	end := "nlevel(path)"
+	if depth > 0 {
+		end = `least(nlevel(path), ` + start + ` - 1 + ` + b.arg(int64(depth)) + `::bigint)`
+	}
+	return sources + ` CROSS JOIN LATERAL generate_series(` + start + `, ` + end + `) AS levels(n)
+        CROSS JOIN LATERAL (SELECT subpath(entries.path, 0, n::integer) AS node) AS nodes`
+}
+
+// MemoryPaths counts visible live memories and task rows at or below each node.
 func (s *Store) MemoryPaths(ctx context.Context, owner, prefix string, depth int) ([]recall.PathCount, error) {
 	a, err := memoryReadActor(ctx, owner)
 	if err != nil {
@@ -403,10 +437,10 @@ func (s *Store) MemoryPaths(ctx context.Context, owner, prefix string, depth int
 			return nil, err
 		}
 	}
-	b := visibleMemorySubtree(owner, prefix, depth, a.NamedHuman())
-	sources := pathSources(b, owner, prefix, depth)
-	rows, err := s.pool.Query(ctx, `SELECT path::text, count(*) FILTER (WHERE NOT is_task), count(*) FILTER (WHERE is_task), max(updated_at)
-		FROM `+sources+` GROUP BY path ORDER BY entries.path`, b.args...)
+	b := visibleMemorySubtree(owner, prefix, 0, a.NamedHuman())
+	nodes := pathNodes(b, pathSources(b, owner, prefix), prefix, depth)
+	rows, err := s.pool.Query(ctx, `SELECT node::text, bool_or(NOT is_task AND path = node), count(*) FILTER (WHERE NOT is_task), count(*) FILTER (WHERE is_task), max(updated_at)
+		FROM `+nodes+` GROUP BY node ORDER BY node`, b.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -414,7 +448,7 @@ func (s *Store) MemoryPaths(ctx context.Context, owner, prefix string, depth int
 	var out []recall.PathCount
 	for rows.Next() {
 		var p recall.PathCount
-		if err := rows.Scan(&p.Path, &p.Memories, &p.Tasks, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.Path, &p.Memory, &p.Memories, &p.Tasks, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -435,7 +469,7 @@ func scanMemory(row pgxRow, write ...bool) (recall.Memory, error) {
 }
 
 func memoryScanDest(m *recall.Memory) []any {
-	return []any{&m.ID, &m.OwnerUserID, &m.Path, &m.Name, &m.Body, &m.Meta, &m.CreatedAt, &m.UpdatedAt,
+	return []any{&m.ID, &m.OwnerUserID, &m.Path, &m.Body, &m.Meta, &m.CreatedAt, &m.UpdatedAt,
 		&m.Version, &m.VerifiedAt, &m.ValidUntil, &m.ReadAt, &m.UpdatedByChildID, &m.UpdatedByConversationID, &m.Size}
 }
 

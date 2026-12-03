@@ -23,7 +23,7 @@ import (
 
 const (
 	memoryPreviewColumns = memoryColumnsBeforeBody + `left(split_part(body, chr(10), 1), 120)` + memoryColumnsAfterBody
-	memoryTreeOrder      = ` ORDER BY memory.path, memory.name`
+	memoryTreeOrder      = ` ORDER BY memory.path`
 	treePageBytes        = 16 << 20
 )
 
@@ -127,7 +127,7 @@ func (s *Store) MemoryTree(ctx context.Context, owner, path string, o recall.Tre
 }
 
 func treeRowBytes(m recall.Memory) int {
-	return 512 + 6*(len(m.Path)+len(m.Name)+len(m.Body)+len(m.Meta)+len(m.UpdatedByChildID))
+	return 512 + 6*(len(m.Path)+len(m.Body)+len(m.Meta)+len(m.UpdatedByChildID))
 }
 
 func cutUTF8(s string, limit int) string {
@@ -146,8 +146,8 @@ func (s *Store) memoryTreeUnpaged(ctx context.Context, owner, path string, o rec
 		columns = memoryPreviewColumns
 	}
 	b := visibleMemorySubtree(owner, path, o.Depth, showAnchors)
-	// The unqualified ORDER BY uses the projected path::text, then name.
-	rows, err := s.pool.Query(ctx, `SELECT `+columns+` FROM conversations.memory WHERE `+b.String()+` ORDER BY path, name`, b.args...)
+	// The unqualified ORDER BY uses the projected path::text.
+	rows, err := s.pool.Query(ctx, `SELECT `+columns+` FROM conversations.memory WHERE `+b.String()+` ORDER BY path`, b.args...)
 	if err != nil {
 		return recall.TreePage{}, err
 	}
@@ -212,15 +212,15 @@ func (s *Store) treeCursor(ctx context.Context, owner, token string, scope [sha2
 	}
 	// A move inserts a new ID, and deletes leave a tombstone. The owner-scoped
 	// anchor still provides its original ordering key after either mutation.
-	var path, name string
-	err = s.pool.QueryRow(ctx, `SELECT path::text, name FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid`+memoryAnchorFilter(showAnchors), owner, uuid.UUID(data[41:treeCursorPayload]).String()).Scan(&path, &name)
+	var path string
+	err = s.pool.QueryRow(ctx, `SELECT path::text FROM conversations.memory WHERE owner_user_id = $1::uuid AND id = $2::uuid`+memoryAnchorFilter(showAnchors), owner, uuid.UUID(data[41:treeCursorPayload]).String()).Scan(&path)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return time.Time{}, badToken
 	}
 	if err != nil {
 		return time.Time{}, err
 	}
-	b.WriteString(` AND (path, name) > (` + b.arg(path) + `::ltree, ` + b.arg(name) + `::text)`)
+	b.WriteString(` AND path > ` + b.arg(path) + `::ltree`)
 	return asOf, nil
 }
 
@@ -241,7 +241,7 @@ func treeSubtree(owner, path string, depth int, showAnchors bool) (*sqlb, error)
 
 // MemoryTreeOutline returns enough previews to fill the agent's character
 // budget and counts all matches in the same statement snapshot. A rendered
-// line is longer than ten runes even without its path, name or preview.
+// line is longer than ten runes even without its path or preview.
 func (s *Store) MemoryTreeOutline(ctx context.Context, owner, path string, depth int) ([]recall.Memory, int, error) {
 	a, err := memoryReadActor(ctx, owner)
 	if err != nil {
@@ -251,7 +251,7 @@ func (s *Store) MemoryTreeOutline(ctx context.Context, owner, path string, depth
 	if err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.pool.Query(ctx, `SELECT path::text, name, left(split_part(body, chr(10), 1), 120), octet_length(body), version, count(*) OVER () FROM conversations.memory WHERE `+b.String()+memoryTreeOrder+` LIMIT `+b.arg(recall.TreeMaxChars/10+1), b.args...)
+	rows, err := s.pool.Query(ctx, `SELECT path::text, left(split_part(body, chr(10), 1), 120), octet_length(body), version, count(*) OVER () FROM conversations.memory WHERE `+b.String()+memoryTreeOrder+` LIMIT `+b.arg(recall.TreeMaxChars/10+1), b.args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -260,7 +260,7 @@ func (s *Store) MemoryTreeOutline(ctx context.Context, owner, path string, depth
 	var total int
 	for rows.Next() {
 		var m recall.Memory
-		if err := rows.Scan(&m.Path, &m.Name, &m.Body, &m.Size, &m.Version, &total); err != nil {
+		if err := rows.Scan(&m.Path, &m.Body, &m.Size, &m.Version, &total); err != nil {
 			return nil, 0, err
 		}
 		out = append(out, m)

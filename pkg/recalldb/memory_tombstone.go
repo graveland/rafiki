@@ -14,20 +14,20 @@ import (
 )
 
 // MoveMemory tombstones the source and inserts the destination atomically.
-func (s *Store) MoveMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w recall.Writer, expectSourceID *string) (recall.Memory, error) {
-	return s.transferMemory(ctx, owner, fromPath, fromName, toPath, toName, w, true, expectSourceID)
+func (s *Store) MoveMemory(ctx context.Context, owner, fromPath, toPath string, w recall.Writer, expectSourceID *string) (recall.Memory, error) {
+	return s.transferMemory(ctx, owner, fromPath, toPath, w, true, expectSourceID)
 }
 
 // CopyMemory inserts the destination without changing the source.
-func (s *Store) CopyMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w recall.Writer) (recall.Memory, error) {
-	return s.transferMemory(ctx, owner, fromPath, fromName, toPath, toName, w, false, nil)
+func (s *Store) CopyMemory(ctx context.Context, owner, fromPath, toPath string, w recall.Writer) (recall.Memory, error) {
+	return s.transferMemory(ctx, owner, fromPath, toPath, w, false, nil)
 }
 
-func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w recall.Writer, move bool, expectSourceID *string) (recall.Memory, error) {
-	if err := guardKey(ctx, owner, fromPath, fromName, false); err != nil {
+func (s *Store) transferMemory(ctx context.Context, owner, fromPath, toPath string, w recall.Writer, move bool, expectSourceID *string) (recall.Memory, error) {
+	if err := guardKey(ctx, owner, fromPath, false); err != nil {
 		return recall.Memory{}, err
 	}
-	if err := guardKey(ctx, owner, toPath, toName, false); err != nil {
+	if err := guardKey(ctx, owner, toPath, false); err != nil {
 		return recall.Memory{}, err
 	}
 	if err := recall.ValidWritePath(toPath); err != nil {
@@ -42,7 +42,7 @@ func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, t
 		}
 	}
 	return s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
-		src, err := lockMemory(ctx, tx, owner, fromPath, fromName)
+		src, err := lockMemory(ctx, tx, owner, fromPath)
 		if expectSourceID != nil && (errors.Is(err, recall.ErrNotFound) || (err == nil && src.ID != expected.String())) {
 			return recall.Memory{}, recall.ErrSourceMismatch
 		}
@@ -52,10 +52,10 @@ func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, t
 		if src.pending != nil {
 			return recall.Memory{}, recall.ErrPendingLocked
 		}
-		if move && agentInstruction(ctx, fromPath, fromName) {
+		if move && agentInstruction(ctx, fromPath) {
 			return recall.Memory{}, recall.ErrProtectedMemory
 		}
-		dst, err := lockMemory(ctx, tx, owner, toPath, toName)
+		dst, err := lockMemory(ctx, tx, owner, toPath)
 		switch {
 		case err == nil && dst.pending != nil:
 			return recall.Memory{}, recall.ErrPendingLocked
@@ -65,11 +65,11 @@ func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, t
 			return recall.Memory{}, err
 		}
 		next := src.Memory
-		next.Path, next.Name, next.Version = toPath, toName, 1
+		next.Path, next.Version = toPath, 1
 		if move {
 			next.Version = src.Version + 1
 		}
-		if agentInstruction(ctx, toPath, toName) {
+		if agentInstruction(ctx, toPath) {
 			// Transferring text does not copy authoring metadata onto a proposal.
 			next.Meta = nil
 		}
@@ -77,7 +77,7 @@ func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, t
 			return recall.Memory{}, err
 		}
 		var current lockedMemory
-		if move && recall.ClassifyKey(fromPath, fromName) == recall.KeyAnchor {
+		if move && memoryClass(fromPath) == recall.KeyAnchor {
 			// The source mapping is vacated by this same move.
 			current.ID = src.ID
 		}
@@ -87,7 +87,7 @@ func (s *Store) transferMemory(ctx context.Context, owner, fromPath, fromName, t
 		}
 		if move {
 			// Cite a pending destination too: restoration must not duplicate a move
-			// while the destination still occupies the name.
+			// while the destination still occupies the key.
 			if err := StampMemoryTombstone(ctx, tx, owner, src.ID, uuid.NewString(), out.ID); err != nil {
 				return recall.Memory{}, err
 			}
@@ -117,27 +117,27 @@ func stampMemoryTombstones(ctx context.Context, tx pgx.Tx, owner string, ids []s
 }
 
 // DeleteMemory deletes a key immediately or proposes its deletion.
-func (s *Store) DeleteMemory(ctx context.Context, owner, path, name string) error {
-	_, err := s.DeleteMemoryWithReview(ctx, owner, path, name)
+func (s *Store) DeleteMemory(ctx context.Context, owner, path string) error {
+	_, err := s.DeleteMemoryWithReview(ctx, owner, path)
 	return err
 }
 
 var _ recall.MemoryDeleteReviewer = (*Store)(nil)
 
 // DeleteMemoryWithReview returns the disposition of this committed operation.
-func (s *Store) DeleteMemoryWithReview(ctx context.Context, owner, path, name string) (recall.ReviewDisposition, error) {
-	if err := guardKey(ctx, owner, path, name, false); err != nil {
+func (s *Store) DeleteMemoryWithReview(ctx context.Context, owner, path string) (recall.ReviewDisposition, error) {
+	if err := guardKey(ctx, owner, path, false); err != nil {
 		return recall.ReviewNone, err
 	}
 	out, err := s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
-		m, err := lockMemory(ctx, tx, owner, path, name)
+		m, err := lockMemory(ctx, tx, owner, path)
 		if err != nil {
 			return recall.Memory{}, err
 		}
 		if m.pending != nil {
 			return recall.Memory{}, recall.ErrPendingLocked
 		}
-		if agentInstruction(ctx, path, name) {
+		if agentInstruction(ctx, path) {
 			m.Body = ""
 			return proposeMemory(ctx, tx, owner, m.Memory, m.ID)
 		}
@@ -171,7 +171,8 @@ func treeEndpoint(a recall.Actor, path string) error {
 	if a.NamedHuman() {
 		return nil
 	}
-	if a.Kind != recall.ActorTopLevelAgent || strings.Count(path, ".") < 2 || recall.ClassifyKey(path, "") != recall.KeyOrdinary {
+	if a.Kind != recall.ActorTopLevelAgent || strings.Count(path, ".") < 2 || memoryClass(path+".entry") != recall.KeyOrdinary ||
+		memoryClass(path) == recall.KeyAnchor {
 		return recall.ErrProtectedMemory
 	}
 	return nil
@@ -210,7 +211,7 @@ func (s *Store) deleteMemoryTree(ctx context.Context, owner, path string, expect
 		result, err := tx.Query(ctx, `WITH initial AS MATERIALIZED (
 			SELECT count(*) AS n FROM (`+countQuery+`) candidates
 		), locked AS (
-			SELECT id::text,path::text,name,pending_body IS NOT NULL AS pending
+			SELECT id::text,path::text,pending_body IS NOT NULL AS pending
 			FROM conversations.memory WHERE `+b.String()+`
 			AND (SELECT n=`+expectArg+` AND (`+liftArg+`::boolean OR n<=`+capArg+`) FROM initial)
 			ORDER BY conversations.memory.id FOR UPDATE
@@ -221,14 +222,14 @@ func (s *Store) deleteMemoryTree(ctx context.Context, owner, path string, expect
 		var count int64
 		var rows []lockedDeleteRow
 		for result.Next() {
-			var id, path, name *string
+			var id, path *string
 			var pending *bool
-			if err := result.Scan(&count, &id, &path, &name, &pending); err != nil {
+			if err := result.Scan(&count, &id, &path, &pending); err != nil {
 				result.Close()
 				return err
 			}
 			if id != nil {
-				rows = append(rows, lockedDeleteRow{*id, *path, *name, *pending})
+				rows = append(rows, lockedDeleteRow{*id, *path, *pending})
 			}
 		}
 		if err := result.Err(); err != nil {
@@ -312,7 +313,7 @@ func (s *Store) deleteMemories(ctx context.Context, owner string, ids []string, 
 			// Never wait on a hidden row: even a lock timeout on a hidden ID would
 			// distinguish it from an unknown or foreign ID. The owner lock fences
 			// classification and membership until the ordinary rows are acquired.
-			rows, err := tx.Query(ctx, `SELECT path::text,name FROM conversations.memory WHERE `+predicate, owner, valid)
+			rows, err := tx.Query(ctx, `SELECT path::text FROM conversations.memory WHERE `+predicate, owner, valid)
 			if err != nil {
 				return err
 			}
@@ -324,7 +325,7 @@ func (s *Store) deleteMemories(ctx context.Context, owner string, ids []string, 
 				return recall.ErrProtectedMemory
 			}
 			for _, key := range keys {
-				if recall.ClassifyKey(key.Path, key.Name) != recall.KeyOrdinary {
+				if recall.ValidWritePath(key.Path) != nil || recall.ClassifyKey(key.Path) != recall.KeyOrdinary {
 					return recall.ErrProtectedMemory
 				}
 			}
@@ -354,12 +355,11 @@ func (s *Store) deleteMemories(ctx context.Context, owner string, ids []string, 
 type lockedDeleteRow struct {
 	ID      string
 	Path    string
-	Name    string
 	Pending bool
 }
 
 func lockDeleteRows(ctx context.Context, tx pgx.Tx, predicate string, args ...any) ([]lockedDeleteRow, error) {
-	rows, err := tx.Query(ctx, `SELECT id::text,path::text,name,pending_body IS NOT NULL FROM conversations.memory WHERE `+predicate+` ORDER BY id FOR UPDATE`, args...)
+	rows, err := tx.Query(ctx, `SELECT id::text,path::text,pending_body IS NOT NULL FROM conversations.memory WHERE `+predicate+` ORDER BY id FOR UPDATE`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +374,7 @@ func deleteGuardedRows(ctx context.Context, tx pgx.Tx, owner string, a recall.Ac
 	// and an unknown ID have the same outward refusal even beside a pending row.
 	if !a.NamedHuman() {
 		for _, row := range rows {
-			if recall.ClassifyKey(row.Path, row.Name) != recall.KeyOrdinary {
+			if recall.ValidWritePath(row.Path) != nil || recall.ClassifyKey(row.Path) != recall.KeyOrdinary {
 				return "", nil, recall.ErrProtectedMemory
 			}
 		}
@@ -382,7 +382,7 @@ func deleteGuardedRows(ctx context.Context, tx pgx.Tx, owner string, a recall.Ac
 	keys := make([]recall.MemoryKey, 0, len(rows))
 	ids := make([]string, 0, len(rows))
 	for _, row := range rows {
-		key := recall.MemoryKey{Path: row.Path, Name: row.Name}
+		key := recall.MemoryKey{Path: row.Path}
 		if err := GuardMemoryMutation(ctx, owner, key, row.Pending); err != nil {
 			return "", nil, err
 		}

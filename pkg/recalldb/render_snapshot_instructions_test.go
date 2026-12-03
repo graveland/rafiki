@@ -19,16 +19,16 @@ func TestAutoLoadSnapshotPinsIdentityAndPublishedRows(t *testing.T) {
 	ck := assert.NewAborting(t)
 	ctx := t.Context()
 	owner := insertUser(t, pool, uuid.NewString())
-	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta,valid_until)
- VALUES ($1,'projects.demo','identity','anchor','{"dirs":["*:/demo"]}',NULL),
- ($1,'user.stale','expired','expired','{}',now()-interval '1 second'),
- ($1,'projects.demo.auto-load','live','old body','{}',NULL)`, owner)
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,meta,valid_until)
+ VALUES ($1, 'projects.demo.identity'::ltree,'anchor','{"dirs":["*:/demo"]}',NULL),
+ ($1, 'user.stale.expired'::ltree,'expired','{}',now()-interval '1 second'),
+ ($1, 'projects.demo.auto-load.live'::ltree,'old body','{}',NULL)`, owner)
 	ck.NoError(err)
 	ck.NoError(s.WithRenderSnapshot(ctx, owner, func(r RenderReader) error {
 		ids, err := r.Identities(ctx)
 		ck.NoError(err)
 		ck.Eq("demo", ids[0].Slug)
-		_, err = pool.Exec(ctx, `UPDATE conversations.memory SET body='new body' WHERE owner_user_id=$1 AND name='live'`, owner)
+		_, err = pool.Exec(ctx, `UPDATE conversations.memory SET body='new body' WHERE owner_user_id=$1 AND subpath(path, -1)::text='live'`, owner)
 		ck.NoError(err)
 		rows, more, err := r.Instructions(ctx, "demo", false)
 		ck.NoError(err)
@@ -39,7 +39,7 @@ func TestAutoLoadSnapshotPinsIdentityAndPublishedRows(t *testing.T) {
 		ck.ErrorIs(err, recall.ErrNoOwner)
 		return nil
 	}))
-	_, err = pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT $1,'user.auto-load','test-'||i,'text'
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) SELECT $1, (('user.auto-load')::text || '.' || ('test-'||i)::text)::ltree,'text'
  FROM generate_series(1,$2) i`, owner, recall.InstructionScanLimit+6)
 	ck.NoError(err)
 	ck.NoError(s.WithRenderSnapshot(ctx, owner, func(r RenderReader) error {
@@ -48,10 +48,10 @@ func TestAutoLoadSnapshotPinsIdentityAndPublishedRows(t *testing.T) {
 		ck.Eq(recall.ScanRemainder{Count: 2}, more)
 		ck.Eq(recall.InstructionScanLimit+recall.InstructionNoticeKeys, len(rows))
 		got := recall.Render(recall.RenderInput{Instructions: rows, InstructionMore: more})
-		ck.StrContains(got.AutoLoadText, rows[recall.InstructionScanLimit].Name)
+		ck.StrContains(got.AutoLoadText, recall.Leaf(rows[recall.InstructionScanLimit].Path))
 		ck.StrContains(got.AutoLoadText, "2 more instructions omitted")
 		ck.Eq(7, got.Stats.AutoLoadOmitted)
-		ck.Eq("user.auto-load", rows[0].Path)
+		ck.Eq("user.auto-load.test-1", rows[0].Path)
 		return nil
 	}))
 }
@@ -61,13 +61,13 @@ func TestAutoLoadBoundedSamplesAndAnchorPresence(t *testing.T) {
 	ck := assert.NewAborting(t)
 	ctx := t.Context()
 	owner := insertUser(t, pool, uuid.NewString())
-	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta,pending_body,pending_by_kind,pending_at,review_generation) VALUES
- ($1,'projects.aa-anchor','identity','','{"dirs":["*:/anchor"]}',NULL,NULL,NULL,0),
- ($1,'projects.aa-hidden.auto-load','pending','','{}','secret','top_level_agent',now(),1)`, owner)
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,meta,pending_body,pending_by_kind,pending_at,review_generation) VALUES
+ ($1, 'projects.aa-anchor.identity'::ltree,'','{"dirs":["*:/anchor"]}',NULL,NULL,NULL,0),
+ ($1, 'projects.aa-hidden.auto-load.pending'::ltree,'','{}','secret','top_level_agent',now(),1)`, owner)
 	ck.NoError(err)
 	n := renderSourceLimit * 3
 	for _, p := range []string{"user.auto-load", "user"} {
-		_, err = pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT $1,$2,'n-'||lpad(i::text,6,'0'),'body' FROM generate_series(1,$3) i`, owner, p, n)
+		_, err = pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) SELECT $1, (($2)::text || '.' || ('n-'||lpad(i::text,6,'0'))::text)::ltree,'body' FROM generate_series(1,$3) i`, owner, p, n)
 		ck.NoError(err)
 	}
 	_, err = pool.Exec(ctx, `INSERT INTO conversations.tasks(owner_user_id,scope,ordinal,handle,content) SELECT $1,('projects.z'||lpad(i::text,6,'0'))::ltree,1,'1','task' FROM generate_series(1,$2) i`, owner, n)
@@ -103,7 +103,7 @@ func TestAutoLoadQueriesLimitRowsBeforeAggregation(t *testing.T) {
 	ck := assert.NewAborting(t)
 	for _, tc := range []struct{ name, sql, limit string }{
 		{"instructions", renderInstructionsSQL("body", "published", "body"), renderInstructionOrder + " LIMIT $6"},
-		{"index", renderIndexSQL, "ORDER BY path,name LIMIT $4"},
+		{"index", renderIndexSQL, "ORDER BY path LIMIT $4"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ck := assert.NewAborting(t)
@@ -123,10 +123,10 @@ func TestAutoLoadDirectorySeeksPastLargeAndExpiredProjects(t *testing.T) {
 	ck := assert.NewAborting(t)
 	ctx := t.Context()
 	owner := insertUser(t, pool, uuid.NewString())
-	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until)
- SELECT $1::uuid,'projects.aa-large'::ltree,'n'||i,'a',NULL FROM generate_series(1,5000) i
- UNION ALL SELECT $1::uuid,'projects.bb-expired'::ltree,'n'||i,'a',now()-interval '1 day' FROM generate_series(1,5000) i
- UNION ALL SELECT $1::uuid,'projects.zz-after'::ltree,'about','still here',NULL`, owner)
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,valid_until)
+ SELECT $1::uuid, (('projects.aa-large'::ltree)::text || '.' || ('n'||i)::text)::ltree,'a',NULL FROM generate_series(1,5000) i
+ UNION ALL SELECT $1::uuid,('projects.bb-expired.n'||i)::ltree,'a',now()-interval '1 day' FROM generate_series(1,5000) i
+ UNION ALL SELECT $1::uuid,'projects.zz-after.about'::ltree,'still here',NULL`, owner)
 	ck.NoError(err)
 	// Confirm the actual query's plan uses the two seek dimensions, not a
 	// row-by-row walk over the large or expired slug. Analyze the fixture so
@@ -158,17 +158,17 @@ func TestAutoLoadPublishedSeekExcludesPendingAndBackgroundJunk(t *testing.T) {
 	// More than the old candidate cap, before the published sentinel in both
 	// root ranges. The SQL fixture matches actual held-create row shape.
 	for _, root := range []string{"user.auto-load", "projects.demo.auto-load"} {
-		_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,pending_body,pending_by_kind,pending_at,review_generation)
-   SELECT $1,$2,'a'||lpad(i::text,6,'0'),'','held','top_level_agent',now(),nextval('conversations.memory_review_generation_seq') FROM generate_series(1,4101) i`, owner, root)
+		_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,pending_body,pending_by_kind,pending_at,review_generation)
+   SELECT $1, (($2)::text || '.' || ('a'||lpad(i::text,6,'0'))::text)::ltree,'','held','top_level_agent',now(),nextval('conversations.memory_review_generation_seq') FROM generate_series(1,4101) i`, owner, root)
 		ck.NoError(err)
 	}
-	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until) VALUES
- ($1,'user.auto-load','zz-user','owned directive',NULL),($1,'projects.demo.auto-load','zz-project','project directive',NULL),
- ($1,'user.zz','ordinary','user hook',NULL),($1,'projects.demo.zz','ordinary','project hook',NULL)`, owner)
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,valid_until) VALUES
+ ($1, 'user.auto-load.zz-user'::ltree,'owned directive',NULL),($1, 'projects.demo.auto-load.zz-project'::ltree,'project directive',NULL),
+ ($1, 'user.zz.ordinary'::ltree,'user hook',NULL),($1, 'projects.demo.zz.ordinary'::ltree,'project hook',NULL)`, owner)
 	ck.NoError(err)
 	for _, root := range []string{"user.tasks", "projects.demo.tasks"} {
-		_, err = pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body)
-  SELECT $1,$2,'t'||i,'noise' FROM generate_series(1,4101) i`, owner, root)
+		_, err = pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body)
+  SELECT $1, (($2)::text || '.' || ('t'||i)::text)::ltree,'noise' FROM generate_series(1,4101) i`, owner, root)
 		ck.NoError(err)
 	}
 	_, err = pool.Exec(ctx, `ANALYZE conversations.memory`)
@@ -230,11 +230,11 @@ func TestAutoLoadUnaffectedByBoundedBackgroundExpiry(t *testing.T) {
 	ck := assert.NewAborting(t)
 	ctx := t.Context()
 	owner := insertUser(t, pool, uuid.NewString())
-	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,valid_until)
- SELECT $1,'user.aa','expire'||i,'expired background',now()-interval '1 day' FROM generate_series(1,4101) i`, owner)
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,valid_until)
+ SELECT $1, (('user.aa')::text || '.' || ('expire'||i)::text)::ltree,'expired background',now()-interval '1 day' FROM generate_series(1,4101) i`, owner)
 	ck.NoError(err)
-	_, err = pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES
- ($1,'user.zz','background','background past cap'),($1,'user.auto-load.zz','policy','unaffected directive')`, owner)
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) VALUES
+ ($1, 'user.zz.background'::ltree,'background past cap'),($1, 'user.auto-load.zz.policy'::ltree,'unaffected directive')`, owner)
 	ck.NoError(err)
 	ck.NoError(s.WithRenderSnapshot(ctx, owner, func(r RenderReader) error {
 		ind, _, extra, err := r.IndexDetails(ctx, "")

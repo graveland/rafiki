@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -59,7 +58,7 @@ func (s *Store) ListMemoryTrash(ctx context.Context, q recall.MemoryTrashQuery) 
 			return recall.MemoryTrashPage{}, recall.ErrTreePage
 		}
 	}
-	rows, err := s.pool.Query(ctx, `SELECT id::text,path::text,name,coalesce(delete_batch_id::text,''),deleted_at,coalesce(deleted_by_kind,''),coalesce(deleted_by_user::text,''),moved_to_memory_id IS NOT NULL
+	rows, err := s.pool.Query(ctx, `SELECT id::text,path::text,coalesce(delete_batch_id::text,''),deleted_at,coalesce(deleted_by_kind,''),coalesce(deleted_by_user::text,''),moved_to_memory_id IS NOT NULL
  FROM conversations.memory WHERE owner_user_id=$1::uuid AND deleted_at IS NOT NULL AND delete_batch_id IS NOT NULL AND restored_to_memory_id IS NULL AND ($2::uuid IS NULL OR delete_batch_id=$2) AND id>$3 ORDER BY id LIMIT $4`, a.OwnerUserID, batch, seek.ID, limit+1)
 	if err != nil {
 		return recall.MemoryTrashPage{}, err
@@ -74,7 +73,7 @@ func (s *Store) ListMemoryTrash(ctx context.Context, q recall.MemoryTrashQuery) 
 			break
 		}
 		var r recall.MemoryTrashEntry
-		if err := rows.Scan(&r.ID, &r.Path, &r.Name, &r.BatchID, &r.DeletedAt, &r.DeletedBy.Kind, &r.DeletedBy.OwnerUserID, &r.MoveTombstone); err != nil {
+		if err := rows.Scan(&r.ID, &r.Path, &r.BatchID, &r.DeletedAt, &r.DeletedBy.Kind, &r.DeletedBy.OwnerUserID, &r.MoveTombstone); err != nil {
 			return recall.MemoryTrashPage{}, err
 		}
 		out.Entries = append(out.Entries, r)
@@ -157,13 +156,13 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 		}
 		// Capture occupation, pending, linked-move and task-note membership in
 		// one bounded statement against the exact post-restore keys.
-		ids, paths, names := make([]string, len(ms)), make([]string, len(ms)), make([]string, len(ms))
+		ids, paths := make([]string, len(ms)), make([]string, len(ms))
 		scopes, handles := make([]string, len(ms)), make([]string, len(ms))
 		noteValid := make([]bool, len(ms))
 		for i, m := range ms {
-			ids[i], paths[i], names[i] = m.ID, m.Path, m.Name
+			ids[i], paths[i] = m.ID, m.Path
 			if spec.RestoreAs != nil {
-				paths[i], names[i] = spec.RestoreAs.Path, spec.RestoreAs.Name
+				paths[i] = spec.RestoreAs.Path
 			}
 			old, wasNote := taskNote(m.Path)
 			next, isNote := taskNote(paths[i])
@@ -182,11 +181,11 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
           AND (b.created_at>=gone.deleted_at OR b.undone_at>=gone.deleted_at OR
             (b.created_at>=gone.created_at AND NOT EXISTS (SELECT 1 FROM conversations.memory_rename_member mm
               WHERE mm.owner_user_id=tm.owner_user_id AND mm.batch_id=tm.batch_id AND mm.member_kind='memory' AND mm.member_id=gone.id)))) )
-        FROM unnest($2::text[],$3::text[],$4::text[],$5::text[],$6::text[]) WITH ORDINALITY v(id,path,name,scope,handle,ordinal)
+        FROM unnest($2::text[],$3::text[],$4::text[],$5::text[]) WITH ORDINALITY v(id,path,scope,handle,ordinal)
         JOIN conversations.memory gone ON gone.id=v.id::uuid AND gone.owner_user_id=$1::uuid
-        LEFT JOIN conversations.memory live ON live.owner_user_id=$1::uuid AND live.path=v.path::ltree AND live.name=v.name AND live.deleted_at IS NULL
+        LEFT JOIN conversations.memory live ON live.owner_user_id=$1::uuid AND live.path=v.path::ltree AND live.deleted_at IS NULL
         LEFT JOIN conversations.memory moved ON moved.owner_user_id=$1::uuid AND moved.id=gone.moved_to_memory_id AND moved.deleted_at IS NULL
-        LEFT JOIN conversations.tasks t ON t.owner_user_id=$1::uuid AND t.scope=nullif(v.scope,'')::ltree AND t.handle=nullif(v.handle,'')::ltree ORDER BY v.ordinal`, owner, ids, paths, names, scopes, handles)
+        LEFT JOIN conversations.tasks t ON t.owner_user_id=$1::uuid AND t.scope=nullif(v.scope,'')::ltree AND t.handle=nullif(v.handle,'')::ltree ORDER BY v.ordinal`, owner, ids, paths, scopes, handles)
 		if err != nil {
 			return err
 		}
@@ -201,13 +200,13 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 		anchors := newIdentityBatch()
 		for i := range ms {
 			m := &ms[i]
-			if err := guardKey(ctx, owner, m.Path, m.Name, m.pending != nil); err != nil {
+			if err := guardKey(ctx, owner, m.Path, m.pending != nil); err != nil {
 				return err
 			}
-			wasPlaceholder := m.Body == "" && m.generation != 0 && recall.ClassifyKey(m.Path, m.Name) == recall.KeyInstruction
+			wasPlaceholder := m.Body == "" && m.generation != 0 && memoryClass(m.Path) == recall.KeyInstruction
 			if spec.RestoreAs != nil {
-				m.rekey = m.Path != spec.RestoreAs.Path || m.Name != spec.RestoreAs.Name
-				m.Path, m.Name = spec.RestoreAs.Path, spec.RestoreAs.Name
+				m.rekey = m.Path != spec.RestoreAs.Path
+				m.Path = spec.RestoreAs.Path
 			}
 			if err := validateLifecycleDestination(ctx, owner, m.lockedMemory); err != nil {
 				return err
@@ -223,7 +222,7 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 				r.Conflicts = append(r.Conflicts, lifecycleConflict(recall.ConflictIneligible, *m))
 				continue
 			}
-			key := recall.MemoryKey{Path: m.Path, Name: m.Name}
+			key := recall.MemoryKey{Path: m.Path}
 			occupied, pending, moveLive := check[i].Occupied, check[i].Pending, check[i].MoveLive
 			if pending || occupied || moveLive || keys[key] {
 				kind := recall.ConflictOccupied
@@ -249,7 +248,7 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 			// path or audit. Inverse needs that evidence even when the replacement
 			// is outside both endpoints, or itself moved or tombstoned later.
 			if m.rekey {
-				restored, err := writeMemory(ctx, tx, memoryInsert, owner, recall.Memory{Path: m.Path, Name: m.Name, Body: m.Body, Meta: m.Meta, ValidUntil: m.ValidUntil, Version: m.Version + 1}, recall.Writer{})
+				restored, err := writeMemory(ctx, tx, memoryInsert, owner, recall.Memory{Path: m.Path, Body: m.Body, Meta: m.Meta, ValidUntil: m.ValidUntil, Version: m.Version + 1}, recall.Writer{})
 				if err != nil {
 					return err
 				}
@@ -261,13 +260,13 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 				if tag.RowsAffected() != 1 {
 					return recall.ErrLifecycleConflict
 				}
-				changes = append(changes, lifecycleChange("restore", m.Path, m.Name, m.Body))
+				changes = append(changes, lifecycleChange("restore", m.Path, m.Body))
 				continue
 			}
 
 			inplace = append(inplace, m.ID)
 			metas = append(metas, m.Meta)
-			changes = append(changes, lifecycleChange("restore", m.Path, m.Name, m.Body))
+			changes = append(changes, lifecycleChange("restore", m.Path, m.Body))
 		}
 		if len(inplace) > 0 {
 			tag, err := tx.Exec(ctx, `UPDATE conversations.memory m SET meta=v.meta,deleted_at=NULL,deleted_by_kind=NULL,deleted_by_user=NULL,delete_batch_id=NULL,moved_to_memory_id=NULL,approved_at=NULL,approved_by_user=NULL,version=version+1,updated_at=clock_timestamp(),updated_by_child_id=NULL,updated_by_conversation_id=NULL,embedding=NULL,embedding_model=NULL
@@ -293,18 +292,18 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 }
 
 func lifecycleConflict(kind recall.MemoryConflictKind, m lifecycleMemory) recall.MemoryConflict {
-	return recall.MemoryConflict{Kind: kind, ID: m.ID, MemoryKey: recall.MemoryKey{Path: m.Path, Name: m.Name}}
+	return recall.MemoryConflict{Kind: kind, ID: m.ID, MemoryKey: recall.MemoryKey{Path: m.Path}}
 }
 
 func validateLifecycleDestination(ctx context.Context, owner string, m lockedMemory) error {
 	if err := recall.ValidWritePath(m.Path); err != nil {
 		return err
 	}
-	if err := guardKey(ctx, owner, m.Path, m.Name, m.pending != nil); err != nil {
+	if err := guardKey(ctx, owner, m.Path, m.pending != nil); err != nil {
 		return err
 	}
 	a := recall.ActorFromContext(ctx)
-	class := recall.ClassifyKey(m.Path, m.Name)
+	class := memoryClass(m.Path)
 	if class != recall.KeyOrdinary && !a.NamedHuman() {
 		return recall.ErrProtectedMemory
 	}
@@ -321,10 +320,10 @@ func newIdentityBatch() identityBatch {
 }
 func (b identityBatch) validate(ctx context.Context, tx pgx.Tx, owner string, key recall.MemoryKey, meta json.RawMessage, exclude ...string) (json.RawMessage, error) {
 	normalized, err := ValidateIdentityMetaTx(ctx, tx, owner, key, meta, exclude...)
-	if err != nil || recall.ClassifyKey(key.Path, key.Name) != recall.KeyAnchor {
+	if err != nil || memoryClass(key.Path) != recall.KeyAnchor {
 		return normalized, err
 	}
-	id, _, err := identityMeta(strings.TrimPrefix(key.Path, "projects."), normalized)
+	id, _, err := identityMeta(projectAnchorSlug(key.Path), normalized)
 	if err != nil {
 		return nil, err
 	}
@@ -343,8 +342,8 @@ func (b identityBatch) validate(ctx context.Context, tx pgx.Tx, owner string, ke
 	return normalized, nil
 }
 
-func lifecycleChange(op, path, name, body string) recall.Change {
-	return recall.Change{Kind: "memory", Op: op, Path: path, Name: name, FirstLine: recall.ChangeFirstLine(body)}
+func lifecycleChange(op, path, body string) recall.Change {
+	return recall.Change{Kind: "memory", Op: op, Path: path, FirstLine: recall.ChangeFirstLine(body)}
 }
 
 const lifecycleTransactionBudget = 30 * time.Second

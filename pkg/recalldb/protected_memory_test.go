@@ -32,7 +32,7 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	var changes []recall.Change
 	obs := recall.Observing(st, func(change recall.Change) { changes = append(changes, change) })
 	review := obs.(recall.MemoryReviewStore)
-	rule := recall.Memory{Path: "user.auto-load", Name: "rules", Body: "publishedtext", Meta: []byte(`{"flag":true}`)}
+	rule := recall.Memory{Path: "user.auto-load.rules", Body: "publishedtext", Meta: []byte(`{"flag":true}`)}
 	put := func(ctx context.Context, m recall.Memory, o recall.PutOpts) recall.Memory {
 		out, err := obs.PutMemory(ctx, owner, m, o)
 		c.NoError(err)
@@ -72,13 +72,13 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	c.Eq(live.Body, receipt.Body)
 	c.EqDeep(live.Meta, receipt.Meta)
 	c.Eq(1, len(changes))
-	for _, read := range []func(context.Context, string, string, string) (recall.Memory, error){obs.GetMemory, obs.InspectMemory} {
-		effective, err := read(a, owner, rule.Path, rule.Name)
+	for _, read := range []func(context.Context, string, string) (recall.Memory, error){obs.GetMemory, obs.InspectMemory} {
+		effective, err := read(a, owner, rule.Path)
 		c.NoError(err)
 		c.Eq(proposed.Body, effective.Body)
 		c.Eq(recall.ReviewNone, effective.WriteReviewDisposition(), "effective read is not a proposal receipt")
 		c.True(effective.ReadAt == nil, "reading pending text must not update read_at")
-		got, err := read(h, owner, rule.Path, rule.Name)
+		got, err := read(h, owner, rule.Path)
 		c.NoError(err)
 		c.Eq(live.Body, got.Body)
 		c.Eq(recall.ReviewNone, got.WriteReviewDisposition(), "human read is not a proposal receipt")
@@ -89,16 +89,16 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	c.Eq(recall.ReviewNone, got.WriteReviewDisposition())
 	c.True(got.ReadAt == nil)
 	placeholder := proposed
-	placeholder.Name = "placeholder"
+	placeholder.Path = testSiblingKey(placeholder.Path, "placeholder")
 	pendingOnly := put(a, placeholder, recall.PutOpts{})
 	c.Eq("", pendingOnly.Body)
 	c.Eq(1, len(changes))
 	_, err = obs.MemoryByID(a, owner, pendingOnly.ID)
 	c.ErrorIs(err, recall.ErrNotFound)
-	_, err = obs.InspectMemory(h, owner, rule.Path, placeholder.Name)
+	_, err = obs.InspectMemory(h, owner, placeholder.Path)
 	c.ErrorIs(err, recall.ErrNotFound)
-	c.ErrorIs(obs.DeleteMemory(a, owner, rule.Path, placeholder.Name), recall.ErrPendingLocked)
-	tree, err := st.MemoryTree(a, owner, rule.Path, recall.TreeOpts{})
+	c.ErrorIs(obs.DeleteMemory(a, owner, placeholder.Path), recall.ErrPendingLocked)
+	tree, err := st.MemoryTree(a, owner, "user.auto-load", recall.TreeOpts{})
 	c.NoError(err)
 	c.Eq(2, len(tree.Rows))
 	for _, row := range tree.Rows {
@@ -151,15 +151,15 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	for _, ctx := range []context.Context{a, h} {
 		_, err = obs.PutMemory(ctx, owner, rule, recall.PutOpts{})
 		c.ErrorIs(err, recall.ErrPendingLocked)
-		_, err = obs.EditMemory(ctx, owner, rule.Path, rule.Name, live.Body, "edit", recall.Writer{})
+		_, err = obs.EditMemory(ctx, owner, rule.Path, live.Body, "edit", recall.Writer{})
 		c.ErrorIs(err, recall.ErrPendingLocked)
-		_, err = obs.AppendMemory(ctx, owner, rule.Path, rule.Name, "append", recall.Writer{})
+		_, err = obs.AppendMemory(ctx, owner, rule.Path, "append", recall.Writer{})
 		c.ErrorIs(err, recall.ErrPendingLocked)
-		_, err = obs.VerifyMemory(ctx, owner, rule.Path, rule.Name)
+		_, err = obs.VerifyMemory(ctx, owner, rule.Path)
 		c.ErrorIs(err, recall.ErrPendingLocked)
-		_, err = obs.CopyMemory(ctx, owner, rule.Path, rule.Name, "p", "out", recall.Writer{})
+		_, err = obs.CopyMemory(ctx, owner, rule.Path, "p.out", recall.Writer{})
 		c.ErrorIs(err, recall.ErrPendingLocked)
-		c.ErrorIs(obs.DeleteMemory(ctx, owner, rule.Path, rule.Name), recall.ErrPendingLocked)
+		c.ErrorIs(obs.DeleteMemory(ctx, owner, rule.Path), recall.ErrPendingLocked)
 	}
 	badLive := p
 	badLive.ExpectLiveSHA256 = recall.MemorySHA256(live.Body + " ")
@@ -200,20 +200,20 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	c.Eq(3, len(changes))
 	c.Eq("proposalsecret", changes[2].FirstLine)
 	type reviewedDelete interface {
-		DeleteMemoryWithReview(context.Context, string, string, string) (recall.ReviewDisposition, error)
+		DeleteMemoryWithReview(context.Context, string, string) (recall.ReviewDisposition, error)
 	}
 	d := obs.(reviewedDelete)
-	outcome, err := d.DeleteMemoryWithReview(a, owner, rule.Path, rule.Name)
+	outcome, err := d.DeleteMemoryWithReview(a, owner, rule.Path)
 	c.NoError(err)
 	c.Eq(recall.ReviewPending, outcome)
 	c.Eq(3, len(changes))
-	outcome, err = d.DeleteMemoryWithReview(h, owner, rule.Path, rule.Name)
+	outcome, err = d.DeleteMemoryWithReview(h, owner, rule.Path)
 	c.ErrorIs(err, recall.ErrPendingLocked)
 	c.Eq(recall.ReviewNone, outcome)
 	c.Eq(3, len(changes))
-	_, err = obs.GetMemory(a, owner, rule.Path, rule.Name)
+	_, err = obs.GetMemory(a, owner, rule.Path)
 	c.ErrorIs(err, recall.ErrNotFound)
-	got, err = obs.GetMemory(h, owner, rule.Path, rule.Name)
+	got, err = obs.GetMemory(h, owner, rule.Path)
 	c.NoError(err)
 	c.Eq(proposed.Body, got.Body)
 	page, err = review.ListPendingMemories(h, recall.LifecyclePage{})
@@ -228,12 +228,12 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	var stamped int
 	c.NoError(st.pool.QueryRow(h, `SELECT count(*) FROM conversations.memory WHERE id=$1::uuid AND deleted_at IS NOT NULL AND deleted_by_kind='human' AND deleted_by_user=owner_user_id AND approved_by_user=owner_user_id AND delete_batch_id=$2::uuid`, live.ID, deleted.BatchID).Scan(&stamped))
 	c.Eq(1, stamped)
-	outcome, err = d.DeleteMemoryWithReview(h, owner, rule.Path, placeholder.Name)
+	outcome, err = d.DeleteMemoryWithReview(h, owner, placeholder.Path)
 	c.NoError(err)
 	c.Eq(recall.ReviewNone, outcome)
 	c.Eq(5, len(changes))
-	c.Eq(placeholder.Name, changes[4].Name)
-	outcome, err = d.DeleteMemoryWithReview(h, owner, rule.Path, placeholder.Name)
+	c.Eq(placeholder.Path, changes[4].Path)
+	outcome, err = d.DeleteMemoryWithReview(h, owner, placeholder.Path)
 	c.ErrorIs(err, recall.ErrNotFound)
 	c.Eq(recall.ReviewNone, outcome)
 	c.Eq(5, len(changes))
@@ -245,7 +245,7 @@ func TestProtectedMemoryConcurrentPuts(t *testing.T) {
 	h := humanMemoryContext(t.Context(), owner)
 	a := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner})
 	for _, key := range []string{"published", "fresh"} {
-		m := recall.Memory{Path: "projects.repo.auto-load.rules", Name: key, Body: "old"}
+		m := recall.Memory{Path: "projects.repo.auto-load.rules." + key, Body: "old"}
 		if key == "published" {
 			_, err := st.PutMemory(h, owner, m, recall.PutOpts{})
 			c.NoError(err)
@@ -275,32 +275,32 @@ func TestProjectIdentityConcurrentKeysAndTransitions(t *testing.T) {
 	id := recall.ProjectIdentity{Slug: "first", Dirs: []string{"*:/path/to/../repo"}, Remotes: []string{"git@github.com:org/repo.git"}}
 	first, err := review.PutProjectIdentity(h, id)
 	c.NoError(err)
-	c.Eq("projects.first", first.Path)
+	c.Eq("projects.first.identity", first.Path)
 	c.Eq(first.Path, notice.Path)
-	_, err = st.InspectMemory(a, owner, first.Path, first.Name)
+	_, err = st.InspectMemory(a, owner, first.Path)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
-	_, err = st.VerifyMemory(a, owner, first.Path, first.Name)
+	_, err = st.VerifyMemory(a, owner, first.Path)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
 	_, err = review.PutProjectIdentity(a, id)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
-	_, err = st.CopyMemory(a, owner, first.Path, first.Name, "p", "copied", recall.Writer{})
+	_, err = st.CopyMemory(a, owner, first.Path, "p.copied", recall.Writer{})
 	c.ErrorIs(err, recall.ErrProtectedMemory)
-	_, err = st.CopyMemory(h, owner, first.Path, first.Name, "projects.dupe", "identity", recall.Writer{})
+	_, err = st.CopyMemory(h, owner, first.Path, "projects.dupe.identity", recall.Writer{})
 	c.ErrorIs(err, recall.ErrInvalidProjectIdentity)
-	second, err := st.MoveMemory(h, owner, first.Path, first.Name, "projects.second", "identity", recall.Writer{}, &first.ID)
+	second, err := st.MoveMemory(h, owner, first.Path, "projects.second.identity", recall.Writer{}, &first.ID)
 	c.NoError(err)
 	var replaced bool
 	c.NoError(st.pool.QueryRow(h, `SELECT moved_to_memory_id=$2::uuid AND deleted_by_kind='human' AND deleted_by_user=owner_user_id AND delete_batch_id IS NOT NULL FROM conversations.memory WHERE id=$1::uuid`, first.ID, second.ID).Scan(&replaced))
 	c.True(replaced)
-	out, err := st.MoveMemory(h, owner, second.Path, second.Name, "ordinary", "mapping", recall.Writer{}, &second.ID)
+	out, err := st.MoveMemory(h, owner, second.Path, "ordinary.mapping", recall.Writer{}, &second.ID)
 	c.NoError(err)
-	_, err = st.MoveMemory(a, owner, out.Path, out.Name, "projects.denied", "identity", recall.Writer{}, nil)
+	_, err = st.MoveMemory(a, owner, out.Path, "projects.denied.identity", recall.Writer{}, nil)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
-	_, err = st.PutMemory(h, owner, recall.Memory{Path: "projects.malformed", Name: "identity", Meta: []byte(`{"dirs":[null]}`)}, recall.PutOpts{})
+	_, err = st.PutMemory(h, owner, recall.Memory{Path: "projects.malformed.identity", Meta: []byte(`{"dirs":[null]}`)}, recall.PutOpts{})
 	c.ErrorIs(err, recall.ErrInvalidProjectIdentity)
-	_, err = st.CopyMemory(h, owner, out.Path, out.Name, "projects.valid", "identity", recall.Writer{})
+	_, err = st.CopyMemory(h, owner, out.Path, "projects.valid.identity", recall.Writer{})
 	c.NoError(err)
-	c.NoError(st.DeleteMemory(h, owner, "projects.valid", "identity"))
+	c.NoError(st.DeleteMemory(h, owner, "projects.valid.identity"))
 	// Concurrent candidates are different live-key rows, so the live-key
 	// uniqueness constraint and per-row locks cannot serialize their mappings.
 	for _, duplicate := range []string{"dirs", "remotes"} {
@@ -328,17 +328,17 @@ func TestProtectedMemoryTransfersAndEmbeddingFence(t *testing.T) {
 	a := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner})
 	var changes []recall.Change
 	obs := recall.Observing(st, func(change recall.Change) { changes = append(changes, change) })
-	p := recall.Memory{Path: "work", Name: "a", Body: "transfer", Meta: []byte(`{"custom":true}`)}
+	p := recall.Memory{Path: "work.a", Body: "transfer", Meta: []byte(`{"custom":true}`)}
 	src, err := obs.PutMemory(h, owner, p, recall.PutOpts{})
 	c.NoError(err)
-	copied, err := obs.CopyMemory(a, owner, "work", "a", "projects.repo.auto-load", "copy", recall.Writer{})
+	copied, err := obs.CopyMemory(a, owner, "work.a", "projects.repo.auto-load.copy", recall.Writer{})
 	c.NoError(err)
 	c.Eq(recall.ReviewPending, copied.WriteReviewDisposition())
 	c.Eq("", copied.Body)
 	c.Eq(1, len(changes))
-	_, err = obs.CopyMemory(a, owner, "work", "a", copied.Path, copied.Name, recall.Writer{})
+	_, err = obs.CopyMemory(a, owner, "work.a", copied.Path, recall.Writer{})
 	c.ErrorIs(err, recall.ErrPendingLocked)
-	moved, err := obs.MoveMemory(a, owner, "work", "a", "user.auto-load", "moved", recall.Writer{}, &src.ID)
+	moved, err := obs.MoveMemory(a, owner, "work.a", "user.auto-load.moved", recall.Writer{}, &src.ID)
 	c.NoError(err)
 	c.Eq(recall.ReviewPending, moved.WriteReviewDisposition())
 	c.Eq("", moved.Body)
@@ -348,39 +348,37 @@ func TestProtectedMemoryTransfersAndEmbeddingFence(t *testing.T) {
 	var stamp bool
 	c.NoError(st.pool.QueryRow(a, `SELECT moved_to_memory_id=$2::uuid AND deleted_by_kind='top_level_agent' AND deleted_by_user=owner_user_id AND delete_batch_id IS NOT NULL FROM conversations.memory WHERE id=$1::uuid`, src.ID, moved.ID).Scan(&stamp))
 	c.True(stamp)
-	p.Path, p.Name = "user.auto-load", "live"
+	p.Path = "user.auto-load.live"
 	live, err := obs.PutMemory(h, owner, p, recall.PutOpts{})
 	c.NoError(err)
-	_, err = obs.MoveMemory(a, owner, live.Path, live.Name, "work", "back", recall.Writer{}, nil)
+	_, err = obs.MoveMemory(a, owner, live.Path, "work.back", recall.Writer{}, nil)
 	c.ErrorIs(err, recall.ErrProtectedMemory)
-	out, err := obs.CopyMemory(a, owner, live.Path, live.Name, "work", "back", recall.Writer{})
+	out, err := obs.CopyMemory(a, owner, live.Path, "work.back", recall.Writer{})
 	c.NoError(err)
 	c.Eq(live.Body, out.Body)
-	p.Name = "expire"
-	p.Path = "work"
+	p.Path = "work.expire"
 	p.ValidUntil = new(time.Now())
 	_, err = st.PutMemory(h, owner, p, recall.PutOpts{})
 	c.NoError(err)
-	_, err = st.CopyMemory(h, owner, p.Path, p.Name, live.Path, "no-expiry", recall.Writer{})
+	_, err = st.CopyMemory(h, owner, p.Path, testSiblingKey(live.Path, "no-expiry"), recall.Writer{})
 	c.ErrorIs(err, recall.ErrInvalidInstruction)
-	_, err = st.CopyMemory(a, owner, p.Path, p.Name, live.Path, "no-expiry", recall.Writer{})
+	_, err = st.CopyMemory(a, owner, p.Path, testSiblingKey(live.Path, "no-expiry"), recall.Writer{})
 	c.ErrorIs(err, recall.ErrInvalidInstruction)
-	p.Name = "case"
-	p.Path = "User.auto-load"
+	p.Path = "User.auto-load.case"
 	p.ValidUntil = nil
 	ordinary, err := st.PutMemory(a, owner, p, recall.PutOpts{})
 	c.NoError(err)
 	c.Eq(recall.ReviewNone, ordinary.WriteReviewDisposition())
 	// A live input fetched before a proposal is still valid; fabricated pending
 	// bytes and embeds spanning a subsequently approved live change are not.
-	old := recall.EmbedItem{ID: live.ID, Source: recall.SourceMemory, Text: live.Path + "/" + live.Name + "\n\n" + live.Body}
-	edit, err := obs.EditMemory(a, owner, live.Path, live.Name, live.Body, "different", recall.Writer{})
+	old := recall.EmbedItem{ID: live.ID, Source: recall.SourceMemory, Text: live.Path + "\n\n" + live.Body}
+	edit, err := obs.EditMemory(a, owner, live.Path, live.Body, "different", recall.Writer{})
 	c.NoError(err)
 	c.Eq(live.Body, edit.Body)
 	c.Eq(recall.ReviewPending, edit.WriteReviewDisposition())
 	fabricated := old
-	fabricated.Text = live.Path + "/" + live.Name + "\n\ndifferent"
-	blank := recall.EmbedItem{ID: copied.ID, Source: recall.SourceMemory, Text: copied.Path + "/" + copied.Name + "\n\n"}
+	fabricated.Text = live.Path + "\n\ndifferent"
+	blank := recall.EmbedItem{ID: copied.ID, Source: recall.SourceMemory, Text: copied.Path + "\n\n"}
 	vec := [][]float32{{1, 0, 0}}
 	c.NoError(st.SetEmbeddings(a, "reject", []recall.EmbedItem{fabricated}, vec))
 	c.NoError(st.SetEmbeddings(a, "reject", []recall.EmbedItem{blank}, vec))
@@ -402,11 +400,11 @@ func TestProtectedMemoryTransfersAndEmbeddingFence(t *testing.T) {
 	c.NoError(st.SetEmbeddings(a, "reject", []recall.EmbedItem{old}, vec))
 	c.NoError(st.pool.QueryRow(a, `SELECT count(*) FROM conversations.memory WHERE embedding_model IS NOT NULL`).Scan(&n))
 	c.Eq(0, n)
-	appended, err := obs.AppendMemory(a, owner, live.Path, live.Name, "line", recall.Writer{})
+	appended, err := obs.AppendMemory(a, owner, live.Path, "line", recall.Writer{})
 	c.NoError(err)
 	c.Eq("different", appended.Body)
 	c.Eq(recall.ReviewPending, appended.WriteReviewDisposition())
-	effective, err := obs.GetMemory(a, owner, live.Path, live.Name)
+	effective, err := obs.GetMemory(a, owner, live.Path)
 	c.NoError(err)
 	c.Eq("different\nline", effective.Body)
 }
@@ -415,7 +413,7 @@ func TestProtectedMemoryWaitsForActualPendingState(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
 	h := humanMemoryContext(t.Context(), owner)
-	m := recall.Memory{Path: "user.auto-load.race", Name: "rule", Body: "same text"}
+	m := recall.Memory{Path: "user.auto-load.race.rule", Body: "same text"}
 	live, err := st.PutMemory(h, owner, m, recall.PutOpts{})
 	c.NoError(err)
 	// The blocker does not take the namespace lock (it acts as a DB fixture).
@@ -427,7 +425,7 @@ func TestProtectedMemoryWaitsForActualPendingState(t *testing.T) {
 		_, err := st.PutMemory(humanMemoryContext(ctx, owner), owner, m, recall.PutOpts{})
 		return err
 	}, func(ctx context.Context) error {
-		_, err := st.VerifyMemory(humanMemoryContext(ctx, owner), owner, m.Path, m.Name)
+		_, err := st.VerifyMemory(humanMemoryContext(ctx, owner), owner, m.Path)
 		return err
 	})
 	for _, err := range errs {

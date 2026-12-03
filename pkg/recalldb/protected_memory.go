@@ -60,7 +60,7 @@ func memoryReadActor(ctx context.Context, owner string) (recall.Actor, error) {
 
 // Mirror ClassifyKey for the exact anchor. All predicates use a single memory
 // relation (which may be aliased). Place this before paging and aggregation.
-const excludeMemoryAnchor = ` AND NOT (path ~ 'projects.*{1}' AND name = 'identity')`
+const excludeMemoryAnchor = ` AND NOT path ~ 'projects.*{1}.identity'`
 
 func memoryAnchorFilter(showAnchors bool) string {
 	if showAnchors {
@@ -83,14 +83,14 @@ func memoryMutationActor(ctx context.Context, owner string) (recall.Actor, error
 // already locked actual row. Computed destinations use the same classifier;
 // callers must also enforce operation-specific class/cap/content rules.
 func GuardMemoryMutation(ctx context.Context, owner string, key recall.MemoryKey, pending bool) error {
-	if err := validMemoryKey(owner, key.Path, key.Name); err != nil {
+	if err := validMemoryKey(owner, key.Path); err != nil {
 		return err
 	}
 	a, err := memoryMutationActor(ctx, owner)
 	if err != nil {
 		return err
 	}
-	switch recall.ClassifyKey(key.Path, key.Name) {
+	switch memoryClass(key.Path) {
 	case recall.KeyReserved:
 		return recall.ErrReservedPath
 	case recall.KeyAnchor:
@@ -98,7 +98,7 @@ func GuardMemoryMutation(ctx context.Context, owner string, key recall.MemoryKey
 			return recall.ErrProtectedMemory
 		}
 	case recall.KeyInstruction:
-		if !a.NamedHuman() && !agentInstruction(ctx, key.Path, key.Name) {
+		if !a.NamedHuman() && !agentInstruction(ctx, key.Path) {
 			return recall.ErrProtectedMemory
 		}
 	}
@@ -108,9 +108,9 @@ func GuardMemoryMutation(ctx context.Context, owner string, key recall.MemoryKey
 	return nil
 }
 
-func agentInstruction(ctx context.Context, path, name string) bool {
+func agentInstruction(ctx context.Context, path string) bool {
 	a := recall.ActorFromContext(ctx)
-	return recall.ClassifyKey(path, name) == recall.KeyInstruction && (a.Kind == recall.ActorTopLevelAgent || a.Kind == recall.ActorChildAgent)
+	return memoryClass(path) == recall.KeyInstruction && (a.Kind == recall.ActorTopLevelAgent || a.Kind == recall.ActorChildAgent)
 }
 
 const pendingColumns = `, pending_body, review_generation`
@@ -130,7 +130,7 @@ func scanLockedMemory(row pgx.Row) (lockedMemory, error) {
 	return m, nil
 }
 
-func (s *Store) readEffectiveInstruction(ctx context.Context, bump bool, owner, path, name string) (recall.Memory, error) {
+func (s *Store) readEffectiveInstruction(ctx context.Context, bump bool, owner, path string) (recall.Memory, error) {
 	const columns = memoryColumns + pendingColumns
 	query := `SELECT ` + columns + ` FROM conversations.memory WHERE ` + memoryKey
 	if bump {
@@ -139,7 +139,7 @@ func (s *Store) readEffectiveInstruction(ctx context.Context, bump bool, owner, 
 		 AND published AND pending_body IS NULL AND (read_at IS NULL OR read_at < now() - interval '1 hour') RETURNING *
 		) SELECT ` + columns + ` FROM bumped UNION ALL ` + query + ` AND NOT EXISTS (SELECT 1 FROM bumped)`
 	}
-	m, err := scanLockedMemory(s.pool.QueryRow(ctx, query, owner, path, name))
+	m, err := scanLockedMemory(s.pool.QueryRow(ctx, query, owner, path))
 	if err != nil {
 		return recall.Memory{}, err
 	}
@@ -153,8 +153,8 @@ func (s *Store) readEffectiveInstruction(ctx context.Context, bump bool, owner, 
 	return m.Memory, nil
 }
 
-func lockMemory(ctx context.Context, tx pgx.Tx, owner, path, name string) (lockedMemory, error) {
-	return scanLockedMemory(tx.QueryRow(ctx, `SELECT `+memoryColumns+pendingColumns+` FROM conversations.memory WHERE `+memoryKey+` FOR UPDATE`, owner, path, name))
+func lockMemory(ctx context.Context, tx pgx.Tx, owner, path string) (lockedMemory, error) {
+	return scanLockedMemory(tx.QueryRow(ctx, `SELECT `+memoryColumns+pendingColumns+` FROM conversations.memory WHERE `+memoryKey+` FOR UPDATE`, owner, path))
 }
 
 func (s *Store) guardedMemoryTx(ctx context.Context, owner string, fn func(pgx.Tx) (recall.Memory, error)) (recall.Memory, error) {
@@ -170,8 +170,8 @@ func (s *Store) guardedMemoryTx(ctx context.Context, owner string, fn func(pgx.T
 	return out, MapGuardedMemoryError(ctx, err)
 }
 
-func guardKey(ctx context.Context, owner, path, name string, pending bool) error {
-	return GuardMemoryMutation(ctx, owner, recall.MemoryKey{Path: path, Name: name}, pending)
+func guardKey(ctx context.Context, owner, path string, pending bool) error {
+	return GuardMemoryMutation(ctx, owner, recall.MemoryKey{Path: path}, pending)
 }
 
 // PutMemory writes on the live key, or proposes an instruction change.
@@ -182,13 +182,13 @@ func (s *Store) PutMemory(ctx context.Context, owner string, m recall.Memory, op
 // PutMemoryTx is PutMemory in a caller-owned READ COMMITTED transaction. The
 // caller must already hold LockMemoryNamespace, and observe only after commit.
 func (s *Store) PutMemoryTx(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory, opts recall.PutOpts) (recall.Memory, error) {
-	if err := guardKey(ctx, owner, m.Path, m.Name, false); err != nil {
+	if err := guardKey(ctx, owner, m.Path, false); err != nil {
 		return recall.Memory{}, err
 	}
 	if err := recall.ValidWritePath(m.Path); err != nil {
 		return recall.Memory{}, err
 	}
-	current, err := lockMemory(ctx, tx, owner, m.Path, m.Name)
+	current, err := lockMemory(ctx, tx, owner, m.Path)
 	missing := errors.Is(err, recall.ErrNotFound)
 	if err != nil && !missing {
 		return recall.Memory{}, err
@@ -222,10 +222,10 @@ func (s *Store) PutMemoryTx(ctx context.Context, tx pgx.Tx, owner string, m reca
 }
 
 func saveMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory, current lockedMemory, query string, w recall.Writer) (recall.Memory, error) {
-	class := recall.ClassifyKey(m.Path, m.Name)
+	class := memoryClass(m.Path)
 	switch class {
 	case recall.KeyAnchor:
-		meta, err := ValidateIdentityMetaTx(ctx, tx, owner, recall.MemoryKey{Path: m.Path, Name: m.Name}, m.Meta, current.ID)
+		meta, err := ValidateIdentityMetaTx(ctx, tx, owner, recall.MemoryKey{Path: m.Path}, m.Meta, current.ID)
 		if err != nil {
 			return recall.Memory{}, err
 		}
@@ -234,7 +234,7 @@ func saveMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory, c
 		if m.Body == "" || m.ValidUntil != nil {
 			return recall.Memory{}, recall.ErrInvalidInstruction
 		}
-		if agentInstruction(ctx, m.Path, m.Name) {
+		if agentInstruction(ctx, m.Path) {
 			if len(m.Meta) != 0 {
 				want := current.Meta
 				if len(want) == 0 {
@@ -259,9 +259,9 @@ func proposeMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory
 	var row pgx.Row
 	if id == "" {
 		row = tx.QueryRow(ctx, `INSERT INTO conversations.memory
-   (owner_user_id,path,name,body,pending_body,pending_by_kind,pending_by_child,pending_in_conversation,pending_at,review_generation)
-   VALUES ($1::uuid,$2::ltree,$3,'',$4,$5,nullif($6,''),nullif($7,'')::uuid,now(),nextval('conversations.memory_review_generation_seq')) RETURNING `+memoryColumns,
-			owner, m.Path, m.Name, m.Body, string(actor.Kind), actor.ChildID, actor.ConversationID)
+   (owner_user_id,path,body,pending_body,pending_by_kind,pending_by_child,pending_in_conversation,pending_at,review_generation)
+   VALUES ($1::uuid,$2::ltree,'',$3,$4,nullif($5,''),nullif($6,'')::uuid,now(),nextval('conversations.memory_review_generation_seq')) RETURNING `+memoryColumns,
+			owner, m.Path, m.Body, string(actor.Kind), actor.ChildID, actor.ConversationID)
 	} else {
 		row = tx.QueryRow(ctx, `UPDATE conversations.memory SET pending_body=$3,pending_by_kind=$4,pending_by_child=nullif($5,''),pending_in_conversation=nullif($6,'')::uuid,
    pending_at=now(),review_generation=nextval('conversations.memory_review_generation_seq')
@@ -277,8 +277,8 @@ func proposeMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory
 }
 
 // EditMemory replaces one exact match in the locked live memory.
-func (s *Store) EditMemory(ctx context.Context, owner, path, name, oldString, newString string, w recall.Writer) (recall.Memory, error) {
-	return s.mutateMemory(ctx, owner, path, name, w, func(m *recall.Memory, missing bool) error {
+func (s *Store) EditMemory(ctx context.Context, owner, path, oldString, newString string, w recall.Writer) (recall.Memory, error) {
+	return s.mutateMemory(ctx, owner, path, w, func(m *recall.Memory, missing bool) error {
 		if missing {
 			return recall.ErrNotFound
 		}
@@ -304,8 +304,8 @@ func (s *Store) EditMemory(ctx context.Context, owner, path, name, oldString, ne
 }
 
 // AppendMemory appends to the locked memory, or makes a new one when absent.
-func (s *Store) AppendMemory(ctx context.Context, owner, path, name, text string, w recall.Writer) (recall.Memory, error) {
-	return s.mutateMemory(ctx, owner, path, name, w, func(m *recall.Memory, missing bool) error {
+func (s *Store) AppendMemory(ctx context.Context, owner, path, text string, w recall.Writer) (recall.Memory, error) {
+	return s.mutateMemory(ctx, owner, path, w, func(m *recall.Memory, missing bool) error {
 		separator := ""
 		if !missing && !strings.HasSuffix(m.Body, "\n") {
 			separator = "\n"
@@ -318,12 +318,12 @@ func (s *Store) AppendMemory(ctx context.Context, owner, path, name, text string
 	})
 }
 
-func (s *Store) mutateMemory(ctx context.Context, owner, path, name string, w recall.Writer, edit func(*recall.Memory, bool) error) (recall.Memory, error) {
-	if err := guardKey(ctx, owner, path, name, false); err != nil {
+func (s *Store) mutateMemory(ctx context.Context, owner, path string, w recall.Writer, edit func(*recall.Memory, bool) error) (recall.Memory, error) {
+	if err := guardKey(ctx, owner, path, false); err != nil {
 		return recall.Memory{}, err
 	}
 	return s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
-		cur, err := lockMemory(ctx, tx, owner, path, name)
+		cur, err := lockMemory(ctx, tx, owner, path)
 		missing := errors.Is(err, recall.ErrNotFound)
 		if err != nil && !missing {
 			return recall.Memory{}, err
@@ -336,7 +336,7 @@ func (s *Store) mutateMemory(ctx context.Context, owner, path, name string, w re
 			if err := recall.ValidWritePath(path); err != nil {
 				return recall.Memory{}, err
 			}
-			m = recall.Memory{Path: path, Name: name, Version: 1}
+			m = recall.Memory{Path: path, Version: 1}
 		}
 		if err := edit(&m, missing); err != nil {
 			return recall.Memory{}, err
@@ -346,19 +346,19 @@ func (s *Store) mutateMemory(ctx context.Context, owner, path, name string, w re
 }
 
 // VerifyMemory confirms the live body without creating or resolving a proposal.
-func (s *Store) VerifyMemory(ctx context.Context, owner, path, name string) (recall.Memory, error) {
-	if err := guardKey(ctx, owner, path, name, false); err != nil {
+func (s *Store) VerifyMemory(ctx context.Context, owner, path string) (recall.Memory, error) {
+	if err := guardKey(ctx, owner, path, false); err != nil {
 		return recall.Memory{}, err
 	}
 	return s.guardedMemoryTx(ctx, owner, func(tx pgx.Tx) (recall.Memory, error) {
-		m, err := lockMemory(ctx, tx, owner, path, name)
+		m, err := lockMemory(ctx, tx, owner, path)
 		if err != nil {
 			return recall.Memory{}, err
 		}
 		if m.pending != nil {
 			return recall.Memory{}, recall.ErrPendingLocked
 		}
-		return scanMemory(tx.QueryRow(ctx, `UPDATE conversations.memory SET verified_at=now() WHERE `+memoryKey+` AND pending_body IS NULL RETURNING `+memoryColumns, owner, path, name))
+		return scanMemory(tx.QueryRow(ctx, `UPDATE conversations.memory SET verified_at=now() WHERE `+memoryKey+` AND pending_body IS NULL RETURNING `+memoryColumns, owner, path))
 	})
 }
 
@@ -388,10 +388,11 @@ func (s *Store) ListPendingMemories(ctx context.Context, page recall.LifecyclePa
 	if limit < 1 || limit > recall.MaxMemoryLifecyclePage {
 		return recall.PendingMemoryPage{}, recall.ErrTreePage
 	}
-	rows, err := s.pool.Query(ctx, `SELECT id::text,path::text,name,body,pending_body,review_generation,
+	rows, err := s.pool.Query(ctx, `SELECT id::text,path::text,body,pending_body,review_generation,
    pending_by_kind,coalesce(pending_by_child,''),coalesce(pending_in_conversation::text,''),pending_at
    FROM conversations.memory WHERE owner_user_id=$1::uuid AND deleted_at IS NULL AND pending_body IS NOT NULL
-   AND id>$2::uuid ORDER BY id LIMIT $3`, a.OwnerUserID, cursor, limit+1)
+   AND ($2::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR path > (SELECT path FROM conversations.memory WHERE id=$2::uuid AND owner_user_id=$1::uuid))
+   ORDER BY path LIMIT $3`, a.OwnerUserID, cursor, limit+1)
 	if err != nil {
 		return recall.PendingMemoryPage{}, err
 	}
@@ -400,7 +401,7 @@ func (s *Store) ListPendingMemories(ctx context.Context, page recall.LifecyclePa
 	for rows.Next() {
 		var r recall.PendingMemory
 		r.Proposer.OwnerUserID = a.OwnerUserID
-		if err := rows.Scan(&r.ID, &r.Path, &r.Name, &r.LiveBody, &r.PendingBody, &r.ReviewGeneration, &r.Proposer.Kind, &r.Proposer.ChildID, &r.Proposer.ConversationID, &r.PendingAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Path, &r.LiveBody, &r.PendingBody, &r.ReviewGeneration, &r.Proposer.Kind, &r.Proposer.ChildID, &r.Proposer.ConversationID, &r.PendingAt); err != nil {
 			return recall.PendingMemoryPage{}, err
 		}
 		if len(out.Pending) == limit {
@@ -441,7 +442,7 @@ func (s *Store) decideMemory(ctx context.Context, p recall.ReviewProof, approve 
 		if err != nil {
 			return recall.Memory{}, err
 		}
-		if recall.ClassifyKey(row.Path, row.Name) != recall.KeyInstruction || row.pending == nil || row.generation != p.ExpectReviewGeneration ||
+		if recall.ValidWritePath(row.Path) != nil || memoryClass(row.Path) != recall.KeyInstruction || row.pending == nil || row.generation != p.ExpectReviewGeneration ||
 			recall.MemorySHA256(row.Body) != p.ExpectLiveSHA256 || recall.MemorySHA256(*row.pending) != p.ExpectPendingSHA256 {
 			return recall.Memory{}, recall.ErrStaleReview
 		}
