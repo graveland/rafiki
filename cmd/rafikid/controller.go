@@ -511,7 +511,9 @@ type Controller struct {
 	// heartbeats tracks long-running children's working spells, so each
 	// spell's scheduled check-in can name its elapsed time. See
 	// heartbeat_sweep.go.
-	heartbeats heartbeatState
+	heartbeats        heartbeatState
+	workerSilence     workerSilenceState
+	startupProbeLimit time.Duration // zero uses production default
 	// heartbeatInterval is how long a child must be continuously working
 	// before its parent gets a check-in push. Zero disables the feature.
 	heartbeatInterval time.Duration
@@ -1256,6 +1258,9 @@ func (c *Controller) childHooks(childID string) (func(*rafikiv1.Event), func(chi
 // whatever happens to be current then.
 func (c *Controller) installChildHooks(spec *child.SpawnSpec, kind string) (claudeGen uint64) {
 	spec.NativeSink, spec.OnMeta, spec.OnSubagent = c.childHooks(spec.ChildID)
+	if kind == protocol.KindClaude || kind == protocol.KindFundi {
+		spec.OnWorkerProgress = c.workerProgress
+	}
 	// A script child's raw output is published as coalesced durable ScriptOutput
 	// events (script_output.go). Every other kind leaves the hook nil — its
 	// output keeps the old paths and nothing else changes.
@@ -2716,8 +2721,8 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 			if sandboxOwnedChild == "" {
 				return
 			}
-			// Every failure below means the child never ran, so its sandbox goes
-			// with it rather than waiting for the reaper. WithoutCancel: teardown
+			// Best-effort sandbox teardown on a refused spawn is not proof that
+			// executor-hosted work never ran or cannot continue. WithoutCancel: teardown
 			// must still run when the spawn's own context was cancelled.
 			c.removeSandboxesOwnedBy(context.WithoutCancel(ctx), sandboxOwnedChild)
 		}()
@@ -2776,6 +2781,9 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 				Message: fmt.Sprintf("name %q was taken concurrently; retry", req.Name)}
 		}
 		if err != nil {
+			if errors.Is(err, darajapool.ErrLaunchMayHaveStarted) {
+				return protocol.SpawnResponseData{}, &connectapi.ControllerError{Code: protocol.ErrSpawnFailed, Message: fmt.Sprintf("child %s: remote launch may have started; inspect the retained child before retrying", childID), Err: err}
+			}
 			return protocol.SpawnResponseData{}, spawnRunnerError(err)
 		}
 	}
@@ -2822,6 +2830,12 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 
 	ch, err := child.Spawn(ctx, spec)
 	if err != nil {
+		c.wsLabelsMu.Lock()
+		retained := c.wsLabels[childID].darajaIntent != nil
+		c.wsLabelsMu.Unlock()
+		if retained {
+			return protocol.SpawnResponseData{}, &connectapi.ControllerError{Code: protocol.ErrSpawnFailed, Message: fmt.Sprintf("child %s: remote launch may have started; inspect the retained child before retrying", childID), Err: err}
+		}
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
 			Code:    protocol.ErrSpawnFailed,
 			Message: err.Error(),
@@ -3078,7 +3092,7 @@ func (c *Controller) activateLiveChild(
 	select {
 	case <-ch.Idle():
 	case <-ch.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(c.startupProbeWait()):
 		stalled = true
 		slog.Warn("child did not become idle after spawn", "childId", childID)
 	}
@@ -3175,6 +3189,7 @@ func (c *Controller) activateLiveChild(
 			c.noticeStartupProbeTimeout(childID, ch)
 		}
 
+		c.syncWorkerSilence(childID, ch, ch.Status())
 		go c.monitorChild(childID, ch)
 
 		return protocol.SpawnResponseData{
@@ -3357,6 +3372,8 @@ func (c *Controller) activateLiveChild(
 	if stalled {
 		c.noticeStartupProbeTimeout(childID, ch)
 	}
+	c.releaseVolatileSettles(childID)
+	c.syncWorkerSilence(childID, ch, ch.Status())
 	go c.monitorChild(childID, ch)
 
 	return protocol.SpawnResponseData{
@@ -4317,12 +4334,9 @@ func (c *Controller) ownsChildRow(snap childstore.Snapshot) bool {
 	return owner == "" || owner == c.daemonID
 }
 
-// abortSpawn unwinds a new spawn before it has an accepted initial record,
-// leaving no half-spawned child behind. It is the teardown Close and Kill
-// perform, minus the tombstone — there is no row to tombstone, which is
-// exactly why the spawn is being refused. Any process already launched is
-// terminated, both the in-memory store and the process map drop the child, and
-// the executor/daraja/inbox state taken for it is released so nothing dangles.
+// abortSpawn releases temporary resources. A remotely attempted launch may
+// have run despite failure to install a wrapper; retain its intent as an
+// inspectable exited placeholder, not a receipt that the executor stopped.
 func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	if ch != nil {
 		if _, err := ch.Shutdown(5*time.Second, 5*time.Second); err != nil {
@@ -4362,7 +4376,11 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 		sess := childstore.SessionFromRecord(*rec)
 		sess.Status = protocol.StatusExited
 		sess.Labels[childstore.DarajaIntentLabel] = "true"
+		sess.Labels[darajaInitialIntentLabel] = "true"
 		c.st.Insert(sess)
+		if err := c.writeRecord(childID); err != nil {
+			slog.Warn("persist unresolved fresh launch", "childId", childID, "error", err)
+		}
 		c.noticeDarajaUncertain(sess.Snapshot(), "launch did not finish installing its local wrapper")
 	}
 	// A refused spawn never reaches handleChildExit, so the acknowledgement
@@ -5373,6 +5391,7 @@ func (c *Controller) monitorChild(childID string, ch *child.Child) {
 func (c *Controller) drainChildStatus(childID string, ch *child.Child) {
 	for _, t := range ch.DrainTransitions() {
 		c.handleStatusChange(childID, t.To, t.From)
+		c.syncWorkerSilence(childID, ch, t.To)
 	}
 }
 
@@ -5450,6 +5469,7 @@ func (c *Controller) handleStatusChange(childID string, newStatus, prev protocol
 		// monitorChild's status path and must not be held up by a database
 		// round trip.
 		go c.drainInbox(c.inbox, childID)
+		c.releaseVolatileSettles(childID)
 		c.heartbeats.stopWorking(childID)
 		// The spell is over: its check-in deadline must not outlive it (the
 		// fire-time status re-check is the belt; this cancellation is the
@@ -5660,6 +5680,7 @@ func (c *Controller) handleChildRenamed(childID, newName, previous string) {
 const renameCheckTimeout = 5 * time.Second
 
 func (c *Controller) handleChildExit(childID string, ch *child.Child) {
+	c.syncWorkerSilence(childID, ch, protocol.StatusExited)
 	res := ch.ExitResult()
 	recCode, exitSignal := recordedExit(res)
 	now := time.Now()

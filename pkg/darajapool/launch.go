@@ -78,6 +78,10 @@ func (r LaunchResult) NewRunner(pool *Pool) *Runner {
 	return newRunner(pool, r.childID, r.digest)
 }
 
+// ErrLaunchMayHaveStarted marks uncertainty after invoking Admin.Launch.
+// A refusal before invocation never carries it.
+var ErrLaunchMayHaveStarted = errors.New("remote launch may have started")
+
 // Launch mints a one-shot ticket, asks the chosen executor's AdminService to
 // start a daraja, and blocks until that daraja's reverse dial lands in Pool.
 // Alongside the connect signal the wait polls AdminService.Status every
@@ -94,7 +98,13 @@ func (r LaunchResult) NewRunner(pool *Pool) *Runner {
 // Launch would force the other caller onto the wrong one. Launch only does
 // the mechanical part both callers need identically: ticket,
 // AdminService.Launch, wait for the reverse dial.
-func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
+func Launch(ctx context.Context, p LaunchParams) (_ LaunchResult, err error) {
+	invoked := false
+	defer func() {
+		if err != nil && invoked && p.BeforeLaunch != nil {
+			err = fmt.Errorf("%w: %w", ErrLaunchMayHaveStarted, err)
+		}
+	}()
 	if p.ExecPool == nil || p.Pool == nil || p.Registry == nil {
 		return LaunchResult{}, errors.New("darajapool: Launch requires ExecPool, Pool and Registry")
 	}
@@ -123,7 +133,7 @@ func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
 	}
 
 	var abort func()
-	if p.ManagedRelaunch {
+	if p.ManagedRelaunch || p.BeforeLaunch != nil {
 		abort = sync.OnceFunc(func() {
 			p.Pool.abortLaunch(p.ChildID, ticket, digest)
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
@@ -167,11 +177,15 @@ func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
 		DialAddr: p.DialAddr,
 		Ticket:   ticket,
 	}
+	if err := ctx.Err(); err != nil {
+		return LaunchResult{}, err
+	}
 	if p.BeforeLaunch != nil {
 		if err := p.BeforeLaunch(ctx, digest); err != nil {
 			return LaunchResult{}, err
 		}
 	}
+	invoked = true
 	launchResp, err := adminCLI.Launch(ctx, connect.NewRequest(launchReq))
 	if connect.CodeOf(err) == connect.CodeAlreadyExists {
 		// The executor still tracks a daraja for this child. If it is

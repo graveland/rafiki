@@ -135,6 +135,9 @@ func (c *Controller) agentRunner(req protocol.SpawnRequest, childID string, auto
 // relaunch supplies its snapshot and the artifact read before launch; nil
 // artifact on a relaunch means there is no known saved row.
 func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnRequest, childID string, autoResume bool, ownerName, ownerUserID string, snap *childstore.Snapshot, forkFromNodeID string, artifact *recall.MemoryBlock, warnOut ...*[]string) (child.Runner, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	switch req.Kind {
 	case protocol.KindFundi:
 		ro, err := c.agentRuntimeOptionsFor(req, childID, autoResume, ownerName, ownerUserID, credentialOwnerUserID(ownerUserID, snap), forkFromNodeID, warnOut...)
@@ -233,7 +236,8 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 		Spec:            spec,
 	})
 	if err != nil {
-		if snap != nil && snap.Labels[childstore.DarajaIntentLabel] == "true" {
+		if snap != nil && errors.Is(err, darajapool.ErrLaunchMayHaveStarted) {
+			c.darajaNoticeBindings.Delete(childID)
 			c.noticeDarajaUncertain(*snap, "remote launch intent remains unverified after launch failed")
 		}
 		return nil, fmt.Errorf("launch daraja on executor %s: %w", exec.ID, err)
@@ -242,8 +246,8 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	// needs THIS child's executor client to run them on. The binding is
 	// registered exactly as a fundi child's is, so exit release, loss handling
 	// and job notices apply unchanged: the same map, the same teardown. It is
-	// registered only AFTER a successful launch — a failed launch leaves no
-	// process and no row, so nothing would ever release it.
+	// registered only AFTER a successful launch. A failed RPC can leave a
+	// durable intent, but must not hold a workspace tool binding.
 	runner := &darajaClaudeRunner{Runner: result.NewRunner(c.darajaPool), mcpConfigured: mcp}
 	bind := func() {
 		c.bindClaudeWorkspaceTools(req, childID, exec, executorOwner{Name: ownerName, UserID: ownerUserID})
@@ -252,7 +256,11 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 		bind()
 		c.stashDarajaBinding(childID, exec.ID, result.Pgid)
 	} else {
-		runner.abortUnwrapped = result.Abort
+		runner.abortUnwrapped = func() {
+			result.Abort()
+			c.darajaNoticeBindings.Delete(childID)
+			c.noticeDarajaUncertain(*snap, "remote launch did not finish installing its local wrapper")
+		}
 		runner.bindWrapped = bind
 	}
 	return runner, nil

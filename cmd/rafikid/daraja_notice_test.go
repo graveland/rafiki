@@ -3,8 +3,10 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
+	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"strings"
 	"testing"
 	"time"
@@ -277,6 +279,15 @@ func TestLifecycleLocalTransientResumeNotice(t *testing.T) {
 	ck.NoError(err)
 	ck.Len(pending, 1)
 	ck.StrContains(pending[0].Text, "not a terminal outcome")
+	idle := rec
+	idle.OwnerUserID = f.owner
+	idle.SpawnedAt = time.Now()
+	idle.Labels = map[string]string{childstore.LabelParent: parent}
+	ck.NoError(f.store.Upsert(t.Context(), idle))
+	f.ctrl.recoveryResumeFailed(rec, errors.New("after idle"))
+	pending, err = inboxdb.New(f.pool).Pending(t.Context(), parent)
+	ck.NoError(err)
+	ck.Len(pending, 2, "idle write must re-arm a real new failure")
 	rows, err := f.store.List(t.Context())
 	ck.NoError(err)
 	for _, row := range rows {
@@ -317,4 +328,30 @@ func TestLifecycleStartupProbeTimeoutIsSpecificAndQuiet(t *testing.T) {
 	ck.StrContains(cap.batches()[0].fragments[0], "may still be working")
 	clk.Advance(time.Minute)
 	ck.Len(cap.batches(), 1, "no second alert for the same missed startup response")
+}
+
+func TestDarajaUnsentCommitAcknowledgementLossReleasesFreshName(t *testing.T) {
+	f := newForkFixture(t)
+	c := f.ctrl
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	c.children = lostDarajaIntentCommitAck{f.store}
+	const id = "never-dispatched"
+	req := protocol.SpawnRequest{Kind: protocol.KindClaude, Name: "reuse-unsent", RowLabels: map[string]string{}}
+	err := c.beforeDarajaLaunch(req, id, f.owner, "executor", nil)(ctx, [sha256.Size]byte{})
+	ck.True(err != nil)
+	closed, err := f.store.IsClosed(ctx, id)
+	ck.NoError(err)
+	ck.True(closed, "a proven unsent reservation must not hold the name")
+	c.children = f.store
+	ck.NoError(c.beforeDarajaLaunch(req, "retry-unsent", f.owner, "executor", nil)(ctx, [sha256.Size]byte{}))
+}
+
+type lostDarajaIntentCommitAck struct{ *childstoredb.Store }
+
+func (d lostDarajaIntentCommitAck) CommitDarajaIntent(ctx context.Context, rec childstore.ChildRecord, prior string, fresh bool) error {
+	if err := d.Store.CommitDarajaIntent(ctx, rec, prior, fresh); err != nil {
+		return err
+	}
+	return errors.New("synthetic missing DB commit acknowledgement before RPC")
 }

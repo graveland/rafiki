@@ -118,8 +118,9 @@ observation can arrive before or after the ordinary result or exit fragment;
 none of the wrapper outcome, process code, or stop attempt proves that a
 respawning remote execution stopped. If the durable settle insert fails, the
 ordinary event buffer can still deliver it live without replay durability.
-Prompt-mode settle fallback respects a budget hold, but its volatile queue
-is capped at 64 fragments per parent and does not survive a daemon restart.
+Prompt-mode settle fallback respects a budget hold. Its volatile queue is
+capped at 64 fragments per parent and can drain after an idle resume on the
+same daemon. Close discards it, and it does not survive a daemon restart.
 
 The durable notice and its dedup entry commit together. Live wakeup (plus a
 roughly five-second reconciliation poll) is part of the memory-watch refresh
@@ -134,9 +135,11 @@ before observation, continued outage, or an unavailable recipient can lose a
 notice. There is no delivery guarantee.
 
 A managed executor host launch requires a random generation committed before
-its launch RPC. It is not a stop receipt. After a crash with an unfinalized
-intent the daemon shows the child for inspection, but does not automatically
-start another host for it. In-host Claude process restarts are part of the same
+its launch RPC. It is not a stop receipt. After a failed attempt that may have sent the RPC, the daemon exposes an
+unresolved child for inspection or close, including after restart. It never
+automatically relaunches that intent. A definite pre-RPC failure can be
+retried. Closing releases the sibling name, not the execution boundary; verify
+stop and side effects before starting replacement work. In-host Claude process restarts are part of the same
 host launch. An incomplete first spawn is not resumable from its intent alone.
 
 The coordinator should use its normal authority to inspect the child
@@ -150,12 +153,29 @@ remote process tree or necessarily cover detached work. Escalate only that
 specific missing evidence or unavailable operation; keep the assignment held
 if stop cannot be verified. Never fabricate a stop receipt.
 
-The startup readiness probe has a defined five-second deadline. A missed
-response may generate one specific notification per start, not a claim that the
-child stopped. After startup, a connected child's status and recent output
-cannot distinguish a quiet tool/provider wait from stuck execution. There is no
-generic no-progress timer for `notify=result`; inspect status, recent events,
-results and the ledger, rather than treating elapsed time as a failure.
+The startup readiness probe has a five-second deadline. A missed response can
+produce one specific notification, not a claim of death. Ready-on-spawn
+runtimes do not wait for a response they are not expected to send.
+
+A DB-backed daemon can also notify the direct parent when a managed Fundi or
+Claude child using `notify=result` reports working but **no model output or
+tool milestone has been observed** for ten minutes. The daemon measures known
+turn activity at child-output ingress, not heartbeat age. New observed work
+or a new active spell starts a new interval; unchanged silence does not send
+another notice. Known UI/batch/compaction waits are not counted. A disconnected
+relay is excluded; a changed connection restarts the interval when sampled.
+If a budget hold is seen at the check, no new notice is generated. The notice
+is a timestamped, non-steering prompt, deduped while one for that worker is
+pending or unconfirmed; recipient ownership, idle, lease and budget gates
+still apply. The timer is in-memory; a failed DB enqueue logs and does not
+wake the parent out of band.
+
+A silent tool or provider can be healthy; a loop emitting output may still
+be stuck. This signal does not detect script, native thread or detached job
+progress. It cannot establish a stop or authorize reassignment. If the
+coordinator needs a stronger guarantee, use operation-specific deadlines or
+an explicit progress checkpoint from the worker, and inspect the child,
+executor and tasks within normal authority.
 
 Small non-lift deletes of `projects` and `projects.<slug>` emit exact per-key
 notices from the committed receipt; anchor keys are human-only. Other small

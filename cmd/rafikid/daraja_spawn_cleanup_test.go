@@ -28,25 +28,28 @@ import (
 	"go.graveland.dev/rafiki/pkg/executor"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/upgradeconn"
 	"go.graveland.dev/rafiki/pkg/users"
 )
 
 func TestDarajaSpawnCancellationReapsLaunchedProcess(t *testing.T) {
-	for _, blocked := range []bool{false, true} {
-		mode := "committed"
-		if blocked {
-			mode = "persistence-refused"
-		}
-		t.Run(mode, func(t *testing.T) { testDarajaSpawnIntent(t, blocked) })
+	for _, mode := range []string{"committed", "persistence-refused", "lost-ack"} {
+		t.Run(mode, func(t *testing.T) { testDarajaSpawnIntent(t, mode) })
 	}
 }
 
-func testDarajaSpawnIntent(t *testing.T, blocked bool) {
+func testDarajaSpawnIntent(t *testing.T, mode string) {
+	blocked := mode == "persistence-refused"
 	ck := assert.NewAborting(t)
 	f := newForkFixture(t)
 	ctrl := f.ctrl
+	parent := spawnTestChild(t, ctrl, nil)
+	ck.NoError(ctrl.st.Update(parent, func(s *childstore.Session) {
+		s.ExecutorSet = []string{childstore.ExecutorSetAll}
+		s.Labels["owner"] = "spawn-test"
+	}))
 	root := t.TempDir()
 	bin := filepath.Join(root, "test-daraja")
 	ck.NoError(os.WriteFile(bin, []byte("#!/bin/sh\nexec /bin/sleep 60\n"), 0700))
@@ -64,7 +67,7 @@ func testDarajaSpawnIntent(t *testing.T, blocked bool) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	started := make(chan string, 1)
-	hooks := &relaunchTestAdmin{AdminServer: admin, pool: remote, addr: addr, afterFirst: cancel, started: started,
+	hooks := &relaunchTestAdmin{AdminServer: admin, pool: remote, addr: addr, afterFirst: cancel, started: started, lostAck: mode == "lost-ack",
 		beforeLaunch: func(ctx context.Context, id string) error {
 			rows, err := f.store.List(ctx)
 			if err != nil {
@@ -100,10 +103,15 @@ func testDarajaSpawnIntent(t *testing.T, blocked bool) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("executor did not connect")
 	}
+
 	if blocked {
 		f.pool.Close()
 	}
-	_, err = ctrl.Spawn(ctx, protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: root, NoSession: true}, users.Identity{Username: "spawn-test"})
+	req := protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: root, NoSession: true, ParentChildID: parent, Name: "remote-worker"}
+	if blocked {
+		req.Name = ""
+	}
+	_, err = ctrl.Spawn(ctx, req, users.Identity{Username: "spawn-test"})
 	if blocked {
 		ck.StrContains(controllerError(t, err).Message, "commit remote launch intent")
 		select {
@@ -113,13 +121,38 @@ func testDarajaSpawnIntent(t *testing.T, blocked bool) {
 		}
 		return
 	}
-	ck.Eq("spawn: context canceled", controllerError(t, err).Message)
+	ck.StrContains(controllerError(t, err).Message, "remote launch may have started")
 	select {
 	case id := <-started:
 		status, err := admin.Status(t.Context(), connect.NewRequest(&adminpb.StatusRequest{ChildId: id}))
 		ck.NoError(err)
 		ck.True(status.Msg.GetKnown(), "real admin server must have registered the process")
-		ck.False(status.Msg.GetRunning(), "failed child.Spawn leaked the executor process")
+		ck.False(status.Msg.GetRunning(), "best-effort exact reap should stop the fixture; it is not remote stop proof")
+		snap, ok := ctrl.st.Get(id)
+		ck.True(ok, "failed fresh attempt must be listed")
+		ck.Eq(protocol.StatusExited, snap.Status)
+		ck.Eq("true", snap.Labels[childstore.DarajaIntentLabel])
+		_, live := ctrl.cm.Get(id)
+		ck.False(live)
+		_, bound := ctrl.darajaNoticeBindings.Load(id)
+		ck.False(bound)
+		_, stashed := ctrl.takeWorkspaceLabels(id)
+		ck.False(stashed)
+		ctrl.mcpTokensMu.RLock()
+		token := ctrl.mcpTokensByChild[id]
+		ctrl.mcpTokensMu.RUnlock()
+		ck.Eq("", token)
+		pending, err := inboxdb.New(f.pool).Pending(t.Context(), parent)
+		ck.NoError(err)
+		ck.Len(pending, 1)
+		ck.StrContains(pending[0].Text, "may still be live")
+		ck.NoError(ctrl.Close(id))
+		closed, err := f.store.IsClosed(t.Context(), id)
+		ck.NoError(err)
+		ck.True(closed)
+		// Same name, different id: ensure the sibling unique index is released.
+		_, err = ctrl.Spawn(t.Context(), req, users.Identity{Username: "spawn-test"})
+		ck.NoError(err)
 	default:
 		t.Fatal("real Admin.Launch was not reached")
 	}

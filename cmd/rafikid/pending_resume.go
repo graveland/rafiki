@@ -274,6 +274,10 @@ func (c *Controller) launchClaimedRecoveryResume(pr pendingResume) {
 // not become a terminal row: the next boot can retry it.
 func (c *Controller) runRecoveryResume(pr pendingResume) {
 	id := pr.rec.ChildID
+	// Recheck the current placeholder, not the older deferred boot record.
+	if snap, ok := c.st.Get(id); ok && snap.Labels[childstore.DarajaIntentLabel] == "true" {
+		return
+	}
 	rctx, cancel := context.WithTimeout(c.baseCtx, 60*time.Second)
 	defer cancel()
 
@@ -358,6 +362,10 @@ func (c *Controller) recoveryResumeFailed(rec childstore.ChildRecord, err error)
 	}
 	if !childstore.IsDaraja(rec.Labels) {
 		c.tryDarajaNotice(rec.ChildID, "", "", inbox.LifecycleLocalResumeFailure, 2)
+	}
+	if snap, ok := c.st.Get(rec.ChildID); ok && snap.Labels[childstore.DarajaIntentLabel] == "true" {
+		slog.Warn("auto-resume failed with unresolved remote intent; requires coordinator action", "childId", rec.ChildID, "error", err)
+		return
 	}
 	slog.Warn("auto-resume failed; preserving restart eligibility", "childId", rec.ChildID, "error", err)
 }

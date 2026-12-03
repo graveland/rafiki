@@ -952,12 +952,22 @@ func (c *Controller) releaseHeldInbox(rootID string) {
 		}
 
 		c.replayInbox(ctx, id)
-		c.heldSettleMu.Lock()
-		pending := c.heldSettles[id]
-		delete(c.heldSettles, id)
-		c.heldSettleMu.Unlock()
-		c.deliverOrphans(id, pending)
+		c.releaseVolatileSettles(id)
 	}
+}
+
+// A budget clear while the parent is exited cannot deliver. The next idle
+// activation on this daemon is also a release opportunity.
+func (c *Controller) releaseVolatileSettles(id string) {
+	ch, live := c.cm.Get(id)
+	if !live || ch.Status() != protocol.StatusIdle || !c.ownsRefreshRecipient(id) {
+		return
+	}
+	c.heldSettleMu.Lock()
+	pending := c.heldSettles[id]
+	delete(c.heldSettles, id)
+	c.heldSettleMu.Unlock()
+	c.deliverOrphans(id, pending)
 }
 
 // sweepInbox deletes terminal rows older than inboxRetention. Run as a

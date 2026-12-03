@@ -1,11 +1,17 @@
 package main
 
 import (
+	"connectrpc.com/connect"
 	"context"
+	"crypto/sha256"
+	"go.graveland.dev/rafiki/pkg/darajapb"
+	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
+	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -317,4 +323,110 @@ func issueDarajaTestCredential(t *testing.T, pool *darajapool.Pool, childID stri
 	ck.NotEq("", cred)
 	ck.True(pool.Reg().CheckCredential(cred, childID), "fixture credential was not admitted")
 	return cred
+}
+
+// Pause the real disconnect callback after pool removal; replace the relay
+// before releasing it. The sentinel after the production hook joins it.
+func TestDarajaProductionDisconnectBindingAndReconnectRace(t *testing.T) {
+	for _, mode := range []string{"same-generation", "new-generation", "missing-binding", "stays-offline"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newForkFixture(t)
+			c := f.ctrl
+			ck := assert.NewAborting(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			const id, parent = "remote", "parent"
+			f.child(t, parent, "", "", "", "")
+			reg := darajapool.NewRegistry()
+			pool := darajapool.New(reg)
+			h := httptest.NewServer(pool.UpgradeHandler())
+			defer h.Close()
+			c.WireDaraja(pool, reg, strings.TrimPrefix(h.URL, "http://"))
+			a := &generationTestAdmin{pool: pool, addr: strings.TrimPrefix(h.URL, "http://")}
+			defer a.wg.Wait()
+			defer a.conns.Range(func(k, _ any) bool { _ = k.(net.Conn).Close(); return true })
+			hp, hh := darajapbconnect.NewDarajaServiceHandler(disconnectTestHost{})
+			mux := http.NewServeMux()
+			mux.Handle(hp, hh)
+			oldTicket, err := reg.MintTicket(id)
+			ck.NoError(err)
+			oldDigest := sha256.Sum256([]byte(oldTicket))
+			req := protocol.SpawnRequest{Kind: protocol.KindClaude, RowLabels: map[string]string{childstore.LabelParent: parent}}
+			ck.NoError(c.beforeDarajaLaunch(req, id, "", "executor", nil)(ctx, oldDigest))
+			ws, _ := c.takeWorkspaceLabels(id)
+			sess := childstore.SessionFromRecord(*ws.darajaIntent)
+			c.st.Insert(sess)
+			// The real generic callback runs first; block it, letting the test
+			// choose the current relay by the time the digest-aware hook runs.
+			removed, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			pool.OnDisconnect(func(string) {
+				once.Do(func() {
+					close(removed)
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+				})
+			})
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			observed := make(chan [sha256.Size]byte, 2)
+			pool.OnLaunchDisconnect(func(_ string, d [sha256.Size]byte) { observed <- d })
+			peer, err := a.connectRelay(ctx, id, upgradeconn.SchemeTicket, oldTicket, mux)
+			ck.NoError(err)
+			ck.NoError(peer.conn.Close())
+			select {
+			case <-removed:
+			case <-ctx.Done():
+				t.Fatal("old relay not removed")
+			}
+			switch mode {
+			case "same-generation":
+				_, err = a.connectRelay(ctx, id, upgradeconn.SchemeBearer, peer.credential, mux)
+				ck.NoError(err)
+			case "new-generation":
+				tk, err := reg.MintTicket(id)
+				ck.NoError(err)
+				snap, _ := c.st.Get(id)
+				ck.NoError(c.beforeDarajaLaunch(req, id, "", "executor", &snap)(ctx, sha256.Sum256([]byte(tk))))
+				_, err = a.connectRelay(ctx, id, upgradeconn.SchemeTicket, tk, mux)
+				ck.NoError(err)
+			case "missing-binding":
+				c.darajaNoticeBindings.Delete(id)
+			}
+			close(release)
+			select {
+			case d := <-observed:
+				ck.Eq(oldDigest, d)
+			case <-ctx.Done():
+				t.Fatal("production callback never returned")
+			}
+			snap, _ := c.st.Get(id)
+			items, err := inboxdb.New(f.pool).Pending(ctx, parent)
+			ck.NoError(err)
+			if mode == "stays-offline" {
+				ck.Eq("unreachable", snap.Labels[darajaStateLabel])
+				ck.Len(items, 1)
+				ck.StrContains(items[0].Text, "may have since reconnected")
+			} else {
+				ck.Eq("", snap.Labels[darajaStateLabel])
+				ck.Empty(items)
+			}
+		})
+	}
+}
+
+type disconnectTestHost struct {
+	darajapbconnect.UnimplementedDarajaServiceHandler
+}
+
+func (disconnectTestHost) Relay(ctx context.Context, _ *connect.BidiStream[darajapb.RelayRequest, darajapb.RelayResponse]) error {
+	<-ctx.Done()
+	return ctx.Err()
 }

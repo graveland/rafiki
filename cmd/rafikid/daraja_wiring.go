@@ -94,8 +94,9 @@ func (c *Controller) onDarajaLaunchDisconnect(childID string, digest [sha256.Siz
 	// Reconnect may have won before the old relay's callback got here.
 	if _, err := c.darajaPool.ClientFor(childID); err == nil {
 		c.onDarajaConnect(childID)
+		return
 	}
-	c.queueDarajaNotice(childID, launch, "the relay disconnected", false)
+	c.queueDarajaNotice(childID, launch, "the relay was disconnected when checked (it may have since reconnected; check current status)", false)
 }
 
 func (c *Controller) onDarajaDisconnect(childID string) {

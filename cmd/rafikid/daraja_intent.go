@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -63,6 +64,19 @@ func (c *Controller) beforeDarajaLaunch(req protocol.SpawnRequest, id, owner, ex
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		if err := db.CommitDarajaIntent(ctx, rec, prior, snap == nil); err != nil {
+			// The DB can lose the commit acknowledgement. No RPC was invoked,
+			// so retire only our exact fresh reservation if it landed.
+			if snap == nil && !errors.Is(err, childstore.ErrNameTaken) {
+				if discard, ok := db.(interface {
+					CancelUnsentDarajaIntent(context.Context, childstore.ChildRecord) error
+				}); ok {
+					repair, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+					defer stop()
+					if cleanupErr := discard.CancelUnsentDarajaIntent(repair, rec); cleanupErr != nil {
+						slog.Warn("could not confirm cleanup of an unsent remote launch reservation", "childId", id, "error", cleanupErr)
+					}
+				}
+			}
 			return fmt.Errorf("commit remote launch intent: %w", err)
 		}
 		c.darajaNoticeBindings.Store(id, darajaNoticeBinding{launch.String(), digest})
@@ -85,6 +99,13 @@ func (c *Controller) beforeDarajaLaunch(req protocol.SpawnRequest, id, owner, ex
 		}
 		return nil
 	}
+}
+
+func (c *Controller) startupProbeWait() time.Duration {
+	if c.startupProbeLimit > 0 {
+		return c.startupProbeLimit
+	}
+	return 5 * time.Second
 }
 
 func (c *Controller) noticeStartupProbeTimeout(id string, ch *child.Child) {

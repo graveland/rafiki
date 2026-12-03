@@ -172,3 +172,24 @@ func TestLifecycleOutageFallbackWaitsForBudgetRelease(t *testing.T) {
 	c.releaseHeldInbox(id)
 	waitLifecycleFrame(t, ch, "wrapper exit during outage")
 }
+
+func TestLifecycleVolatileSettlementSurvivesParentResume(t *testing.T) {
+	c, _ := budgetHoldController(t)
+	ck := assert.NewAborting(t)
+	id := spawnTestChild(t, c, nil)
+	c.breaches.mark(id)
+	c.deliverOrphans(id, []inbox.Inbound{{ChildID: id, Mode: inbox.ModePrompt, Source: subagentEventSource, Text: "held while parent exits"}})
+	_, err := c.Kill(t.Context(), id, 0, 0)
+	ck.NoError(err)
+	c.breaches.clear(id)
+	c.releaseHeldInbox(id) // parent exited: leave the fragment held
+	_, err = c.Resume(t.Context(), id, "")
+	ck.NoError(err)
+	ch, ok := c.cm.Get(id)
+	ck.True(ok)
+	waitLifecycleFrame(t, ch, "held while parent exits")
+	c.heldSettleMu.Lock()
+	n := len(c.heldSettles[id])
+	c.heldSettleMu.Unlock()
+	ck.Eq(0, n)
+}

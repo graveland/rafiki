@@ -31,6 +31,16 @@ func (s *Store) CommitDarajaIntent(ctx context.Context, rec childstore.ChildReco
 	return err
 }
 
+// CancelUnsentDarajaIntent releases an exact fresh reservation after a
+// failed commit acknowledgement, before Admin.Launch could be invoked.
+func (s *Store) CancelUnsentDarajaIntent(ctx context.Context, rec childstore.ChildRecord) error {
+	_, err := s.pool.Exec(ctx, `UPDATE conversations.child SET closed_at=now()
+ WHERE child_id=$1 AND closed_at IS NULL AND status='spawning'
+ AND coalesce(daemon_id,'')=$2 AND owner_user_id IS NOT DISTINCT FROM $3
+ AND labels->>'rafiki/daraja-notice-launch'=$4 AND labels->>'rafiki/daraja-initial-intent'='true'`, rec.ChildID, rec.DaemonID, nullString(rec.OwnerUserID), rec.Labels[childstore.DarajaLaunchLabel])
+	return err
+}
+
 // QueueDarajaNotice commits the inbox row and string dedup label together.
 // Boot observations use the uncertainty bit but skip old exited rows without
 // work. The independent wrapper outcome bit cannot be masked by a disconnect.
@@ -71,4 +81,33 @@ func (s *Store) QueueDarajaNotice(ctx context.Context, id, daemon, launch, body 
 		return false, inbox.ErrStaleLifecycleObservation
 	}
 	return false, err
+}
+
+// QueueWorkerSilence uses the lifecycle queue's prompt-only delivery gates.
+// Serialize against each worker's row, then take a fresh snapshot for dedup.
+func (s *Store) QueueWorkerSilence(ctx context.Context, id, daemon, launch, body string) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	var current string
+	err = tx.QueryRow(ctx, `SELECT child_id FROM conversations.child WHERE child_id=$1 FOR UPDATE`, id).Scan(&current)
+	if err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO conversations.agent_inbox(id,child_id,mode,source,coalesce_key,body)
+ SELECT uuidv7()::text,p.child_id,'prompt',$4,'worker-silence:' || c.child_id,$5
+ FROM conversations.child c JOIN conversations.child p ON p.child_id=c.parent_id AND p.child_id<>c.child_id
+ WHERE c.child_id=$1 AND coalesce(c.daemon_id,'')=$2 AND c.closed_at IS NULL AND p.closed_at IS NULL
+ AND coalesce(c.labels->>'rafiki/daraja-notice-launch','')=$3 AND p.owner_user_id IS NOT DISTINCT FROM c.owner_user_id
+ AND c.notify_policy='result' AND c.status IN ('running','streaming','tool_running')
+ AND NOT EXISTS (SELECT 1 FROM conversations.agent_inbox i WHERE i.child_id=p.child_id AND i.source=$4 AND i.coalesce_key='worker-silence:' || c.child_id AND i.state IN ('pending','sent'))`, id, daemon, launch, inbox.DarajaNoticeSource, body)
+	if err != nil {
+		return false, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
