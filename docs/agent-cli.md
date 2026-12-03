@@ -1122,9 +1122,21 @@ attempts per observation); recovery can surface uncertainty it sees again, but
 may miss a transient disconnect. Neither wrapper settlement nor the absence
 of a notice is evidence that the remote launch stopped.
 
+If a fresh managed remote launch may have started, the error names the retained
+child. Inspect it before retrying. The daemon will not automatically relaunch an
+unresolved intent. Closing it frees the name, not the remote execution boundary.
+A definite refusal before the launch RPC can be retried if there is no prior
+unresolved attempt.
+
 A missed five-second startup readiness probe can produce a separate status
-notice; it does not mean the child stopped. Once startup is over, silence from
-a connected child is not a stall signal. Inspect status, logs and the ledger.
+notice. After startup, an eligible working Fundi or Claude child using
+`notify=result` can generate a timestamped parent notice after ten minutes
+without observed model output or a tool milestone. There is at most one per
+unchanged interval, not a recurring heartbeat. It follows the same-owner
+direct-parent and normal inbox budget gates. Known UI, batch, and compaction
+waits and disconnected relays do not count. The notice does not track script,
+native thread, or detached work. A silent tool or provider may still be working:
+inspect current status, logs and the ledger rather than inferring a stall or stop.
 
 The parent coordinator manages its child and tasks using normal authority.
 Without an eligible parent, whoever is coordinating the work should check

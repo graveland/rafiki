@@ -4734,8 +4734,8 @@ lease gates. A busy or budget-held parent keeps the notice pending; an exited
 but resumable parent cannot receive it until it resumes and is eligible for
 delivery.
 
-Queueing is best-effort, with one attempt and at most two retries per
-observation. A later uncertainty event, restart or ownership adoption can
+Queueing a launch, exit, close or transient-resume notice is best-effort,
+with one attempt and at most two retries per observation. A later uncertainty event, restart or ownership adoption can
 surface launch uncertainty again, and the exited-assignment sweep can revisit
 uncertain closes with held work. Recovery does not replay every event: a
 transient disconnect lost before observation may never surface. A notice is
@@ -4743,15 +4743,30 @@ not a stop receipt and grants no additional authority; its absence is never
 evidence that the remote launch stopped.
 
 A managed Daraja host launch requires a UUID intent committed before the launch
-RPC. It identifies an attempt, not a successful start or a stop. Recovery can
-show an unfinalized intent for inspection without automatically starting another
-host. A missed five-second startup readiness probe can produce a separate
-notice; after startup, connected silence is not a general stall or death signal.
+RPC. It identifies an attempt, not a successful start or a stop. If a fresh
+launch may have started, the spawn error identifies the retained child for
+inspection, including when the RPC succeeds but wrapper installation fails.
+Recovery does not automatically relaunch an unresolved intent. Closing releases
+the child name, not the remote execution boundary. A definite pre-RPC refusal
+can be retried only if there is no unresolved prior attempt.
+
+A missed five-second startup readiness probe can produce a separate notice.
+After startup, for an actively working managed Fundi or Claude child using
+`notify=result`, ten minutes without observed model output or tool milestones
+can produce a timestamped, non-steering prompt to the same-owner direct parent.
+There is at most one per unchanged interval; observed work or a new working
+spell re-arms it. Known UI, batch, and compaction waits are excluded. A sampled
+relay disconnect, changed connection, or worker budget hold resets the interval.
+Normal recipient ownership, idle, lease and budget gates still apply. A pending
+or unconfirmed advisory for the same worker suppresses another enqueue. A failed
+advisory enqueue is logged; it does not wake the parent out of band. The timer
+is in memory. This is a report of what the daemon observed, not proof of a stall,
+stop, or death. It does not witness script, native thread, or detached work.
 See [assignments on remote exit and close](memory-lifecycle.md#assignments-on-remote-exit-and-close).
 
 The parent coordinator manages the child and its tasks using its existing
-child, task and executor authority. Without an eligible parent, whoever is coordinating
-the work should inspect `rafiki list` and the task ledger directly. The ledger
+child, task and executor authority. Without an eligible parent, whoever is
+coordinating the work should inspect `rafiki list` and the task ledger directly. The ledger
 is authoritative for which assignments are still held, even after a child
 leaves the list. Before releasing or reassigning work, establish that the
 prior execution boundary has stopped and cannot resume, and reconcile any side
