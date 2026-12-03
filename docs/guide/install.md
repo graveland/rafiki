@@ -45,6 +45,20 @@ runtime requires on `PATH`). Docker (or OrbStack) is needed only for the
    [Deploying rafiki for real](deployment.md#postgresql).
 4. Migrate the schema.
 5. LLM providers: Anthropic / OpenRouter keys, a local Ollama, or any OpenAI-compatible endpoint, written to `providers.toml` (plus optional recall summaries and embeddings).
+   If setup writes a registry for another provider and you have no Anthropic API
+   key, it also adds a keyless native `anthropic` route to keep Claude login
+   working. This route uses the public Anthropic endpoint and passes through
+   the caller's Claude credential; it does not become the fundi default or
+   provide a key for daemon-authenticated requests. With no providers selected,
+   ordinary setup leaves the registry absent and uses the built-in routing.
+   To upgrade a setup-owned registry, rerun setup. Setup does not rewrite a
+   custom registry you choose to keep. If it lacks a native `anthropic` entry,
+   native Claude requests (including Claude login) are refused until you add
+   `[providers.anthropic]` with `kind = "anthropic"` and the intended endpoint.
+   If another provider has that name, rename it and update its references
+   before adding the native entry. Leave `api_key_env` unset for Claude login
+   only; the daemon warns that the public route has no API key, but login
+   passthrough still works.
 6. Daemon service, bound to loopback unless you answer yes to network access.
 7. Your admin user and profile.
 8. The local executor.

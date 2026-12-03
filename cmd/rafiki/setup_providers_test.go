@@ -116,7 +116,7 @@ func TestProvidersStepOpenRouterOnly(t *testing.T) {
 	res, err := f.run(nil)
 	c.NoError(err, "providers step")
 	c.True(res.Changed, "a written file and env change must report Changed")
-	c.EqDeep([]string{"openrouter"}, res.Providers, "configured providers")
+	c.EqDeep([]string{"anthropic", "openrouter"}, res.Providers, "configured providers")
 	c.Eq("openrouter", res.Default, "default provider")
 
 	c.Eq("openrouter", f.parse().DefaultProvider, "default_provider in the file")
@@ -175,6 +175,7 @@ func TestProvidersStepForeignFileKeptUnderNonInteractive(t *testing.T) {
 	c.Eq(hand, string(f.fileBytes()), "a kept file must be left byte-identical")
 	c.Empty(f.backups(), "keep must not create a backup")
 	c.Eq("", f.st.Providers.FileSHA256, "keep must not record a hash")
+	c.StrContains(f.out.String(), claudeLoginRouteWarning, "explain how to restore Claude login without changing the foreign file")
 	c.StrContains(f.out.String(), "openrouter: anthropic-openrouter", "a per-provider summary line is missing:\n")
 }
 
@@ -204,10 +205,13 @@ func TestProvidersStepOwnedKeepsSummariesAndEmbeddings(t *testing.T) {
 	c.NoError(os.WriteFile(f.path, b, 0o644), "write owned file")
 	f.st.Providers.FileSHA256 = sha256Hex(b)
 
-	_, err = f.run(map[string]string{openrouterAPIKeyEnv: "sk-x"})
+	res, err := f.run(map[string]string{openrouterAPIKeyEnv: "sk-x"})
 	c.NoError(err, "providers step")
-
-	c.Eq(string(b), string(f.fileBytes()), "an owned file with unchanged answers must be byte-identical")
+	c.True(res.Changed, "a legacy owned registry gains the Claude login route")
+	owned.Providers["anthropic"] = providers.Provider{Kind: providers.KindAnthropic}
+	want, err := renderProviders(owned)
+	c.NoError(err)
+	c.Eq(string(want), string(f.fileBytes()), "the login route is the only change")
 	set := f.parse()
 	c.Require().NotNil(set.Summaries, "summaries preserved")
 	c.Eq("openrouter/z-ai/glm-5.3-flash", set.Summaries.Model, "summaries model")
@@ -277,7 +281,7 @@ func TestProvidersStepOllamaAnswering(t *testing.T) {
 
 	res, err := f.run(nil)
 	c.NoError(err, "providers step")
-	c.EqDeep([]string{"ollama"}, res.Providers, "ollama configured")
+	c.EqDeep([]string{"anthropic", "ollama"}, res.Providers, "ollama configured")
 
 	p, ok := f.parse().Providers["ollama"]
 	c.True(ok, "ollama provider present")
@@ -335,6 +339,7 @@ func TestProvidersStepOwnedKeepsSummariesModel(t *testing.T) {
 				DefaultProvider: "openrouter",
 				Providers: map[string]providers.Provider{
 					"openrouter": {Kind: providers.KindAnthropicOpenRouter, APIKeyEnv: openrouterAPIKeyEnv},
+					"anthropic":  {Kind: providers.KindAnthropic},
 				},
 				Summaries: &providers.SummariesConfig{Model: model, MaxSegmentTokens: 4321},
 			}
@@ -376,7 +381,7 @@ func TestSetupProvidersOffersResponsesKinds(t *testing.T) {
 		// unchanged key is never re-validated (no network on a re-run).
 		res, err := f.run(map[string]string{openaiAPIKeyEnv: "sk-openai"})
 		c.NoError(err, "providers step")
-		c.EqDeep([]string{responsesProviderName}, res.Providers, "configured providers")
+		c.EqDeep([]string{"anthropic", responsesProviderName}, res.Providers, "configured providers")
 		c.Eq(responsesProviderName, res.Default, "the only provider is the default")
 
 		set := f.parse()
@@ -396,6 +401,7 @@ func TestSetupProvidersOffersResponsesKinds(t *testing.T) {
 		owned := &providers.Set{
 			DefaultProvider: responsesProviderName,
 			Providers: map[string]providers.Provider{
+				"anthropic":           {Kind: providers.KindAnthropic},
 				responsesProviderName: {Kind: providers.KindOpenAIResponses, BaseURL: "https://api.openai.com/v1", APIKeyEnv: openaiAPIKeyEnv},
 				chatgptProviderName:   {Kind: providers.KindOpenAIResponsesChatGPT},
 			},
@@ -450,7 +456,7 @@ func TestSetupValidateResponsesKey(t *testing.T) {
 // re-run byte-identically: reusing the name would move a key-less endpoint to a
 // backup and silently retype a keyed one to the new kind.
 func TestSetupProvidersNeverClobbersANameTakenByAnotherKind(t *testing.T) {
-	for _, name := range []string{responsesProviderName, chatgptProviderName} {
+	for _, name := range []string{responsesProviderName, chatgptProviderName, "anthropic"} {
 		t.Run(name, func(t *testing.T) {
 			c := assert.NewAborting(t)
 			f := newProvidersFixture(t)
@@ -459,6 +465,9 @@ func TestSetupProvidersNeverClobbersANameTakenByAnotherKind(t *testing.T) {
 				Providers: map[string]providers.Provider{
 					name: {Kind: providers.KindOpenAI, BaseURL: "http://127.0.0.1:9/v1", APIKeyEnv: "CUSTOM_KEY"},
 				},
+			}
+			if name != "anthropic" {
+				owned.Providers["anthropic"] = providers.Provider{Kind: providers.KindAnthropic}
 			}
 			b, err := renderProviders(owned)
 			c.NoError(err, "render owned file")
@@ -476,6 +485,14 @@ func TestSetupProvidersNeverClobbersANameTakenByAnotherKind(t *testing.T) {
 			c.Eq("http://127.0.0.1:9/v1", set.Providers[name].BaseURL, "base_url preserved")
 			c.Eq("CUSTOM_KEY", set.Providers[name].APIKeyEnv, "api_key_env preserved")
 			c.NotStrContains(f.out.String(), "each user runs", "no subscription provider may be added from a name collision:\n")
+			if name == "anthropic" {
+				c.StrContains(f.out.String(), claudeLoginRouteWarning, "visible remediation for the native name collision")
+				c.NoError(f.cmd.Flags().Set(keyAnthropicFlag, "synthetic-native-key"))
+				_, err = f.run(nil)
+				c.Error(err, "do not replace or retype the custom anthropic entry with an explicit key flag")
+				c.StrContains(err.Error(), "names a non-native provider")
+				c.Eq(string(b), string(f.fileBytes()))
+			}
 		})
 	}
 }

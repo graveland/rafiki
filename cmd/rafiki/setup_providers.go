@@ -20,6 +20,9 @@ import (
 	"go.graveland.dev/rafiki/pkg/providers"
 )
 
+// claudeLoginRouteWarning describes the fail-closed native route without migrating user config.
+const claudeLoginRouteWarning = `    warning: native Claude requests (including Claude login) are disabled for this registry; to enable them, free the name anthropic if needed and add [providers.anthropic] with kind = "anthropic" and the intended endpoint`
+
 // noProviderNote is printed when the operator selects no provider at all.
 const noProviderNote = "    note: no LLM provider: claude-kind agents run on your Claude login, while fundi agents, recall summaries and reviews need one (an OpenRouter or Anthropic key, a local Ollama, an OpenAI Responses endpoint, or a ChatGPT-subscription login; re-run rafiki setup to add one)"
 
@@ -82,6 +85,8 @@ func isBuiltinProvider(name string) bool {
 // write over it.
 func isBuiltinEntry(name string, p providers.Provider) bool {
 	switch name {
+	case "anthropic":
+		return p.Kind == providers.KindAnthropic
 	case responsesProviderName:
 		return p.Kind == providers.KindOpenAIResponses
 	case chatgptProviderName:
@@ -158,12 +163,15 @@ func runProvidersStep(ctx context.Context, w *wizard, r runner, out io.Writer, s
 
 	// ── per provider.
 	if containsString(chosen, "anthropic") {
+		if p := providerAt(base, "anthropic"); p != nil && p.Kind != providers.KindAnthropic {
+			return res, fmt.Errorf("cannot configure an Anthropic API key: anthropic names a non-native provider; rename it in providers.toml before configuring native Anthropic")
+		}
 		key, err := resolveValidKey(ctx, w, out, "anthropic", keyAnthropicFlag, anthropicAPIKeyEnv, savedEnv)
 		if err != nil {
 			return res, err
 		}
 		if key == "" {
-			fmt.Fprintln(out, "    anthropic: no key; not configured")
+			fmt.Fprintln(out, "    anthropic: no API key; not available for daemon-key requests")
 		} else {
 			vars[anthropicAPIKeyEnv] = key
 			set.Providers["anthropic"] = providers.Provider{Kind: providers.KindAnthropic, APIKeyEnv: anthropicAPIKeyEnv}
@@ -258,9 +266,8 @@ func runProvidersStep(ctx context.Context, w *wizard, r runner, out io.Writer, s
 
 	// ── fallback: anthropic falls back to openrouter when both are written,
 	// mirroring providers.Default() so a keyed install loses nothing.
-	if _, an := set.Providers["anthropic"]; an {
+	if p, an := set.Providers["anthropic"]; an && p.Kind == providers.KindAnthropic {
 		if _, or := set.Providers["openrouter"]; or {
-			p := set.Providers["anthropic"]
 			p.Fallback = []string{"openrouter"}
 			set.Providers["anthropic"] = p
 		}
@@ -275,6 +282,15 @@ func runProvidersStep(ctx context.Context, w *wizard, r runner, out io.Writer, s
 
 	// ── write.
 	set.DefaultProvider = def
+	// The wizard already requires a Claude login for setup. Preserve its native
+	// passthrough route without offering a keyless public entry as a fundi or
+	// summary default, and without attaching daemon credentials or failover.
+	if _, ok := set.Providers["anthropic"]; !ok {
+		set.Providers["anthropic"] = providers.Provider{Kind: providers.KindAnthropic}
+		fmt.Fprintln(out, "    anthropic: using your Claude login for passthrough (no Anthropic API key configured)")
+	} else {
+		warnUnavailableClaudeRoute(out, set)
+	}
 	b, err := renderProviders(set)
 	if err != nil {
 		return res, err
@@ -290,7 +306,7 @@ func runProvidersStep(ctx context.Context, w *wizard, r runner, out io.Writer, s
 	}
 
 	res.Changed = changed || envChanged
-	res.Providers = ordered
+	res.Providers = orderedProviderNames(set)
 	res.Default = def
 	res.OllamaModel = ollamaModel
 	for _, name := range ordered {
@@ -345,6 +361,11 @@ func menuSaved(base *providers.Set) []string {
 	var out []string
 	for _, n := range []string{"anthropic", "openrouter", responsesProviderName, chatgptProviderName, "ollama"} {
 		if p, ok := base.Providers[n]; ok && isBuiltinEntry(n, p) {
+			// Setup's keyless public route is not a saved selection of the
+			// menu's Anthropic API-key provider.
+			if n == "anthropic" && p.APIKeyEnv == "" && p.BaseURL == "" {
+				continue
+			}
 			out = append(out, n)
 		}
 	}
@@ -404,6 +425,7 @@ func keepForeignProvidersFile(ctx context.Context, out io.Writer, path string, b
 		fmt.Fprintf(out, "    embeddings: %s (%d dims)\n", set.Embeddings.Model, set.Embeddings.Dimensions)
 	}
 
+	warnUnavailableClaudeRoute(out, set)
 	vars := map[string]string{}
 	for _, env := range referencedKeyEnvs(set) {
 		var key string
@@ -430,6 +452,12 @@ func keepForeignProvidersFile(ctx context.Context, out io.Writer, path string, b
 	res.Providers = set.Names()
 	res.Default = set.DefaultProvider
 	return res, nil
+}
+
+func warnUnavailableClaudeRoute(out io.Writer, set *providers.Set) {
+	if p, ok := set.Get("anthropic"); !ok || p.Kind != providers.KindAnthropic {
+		fmt.Fprintln(out, claudeLoginRouteWarning)
+	}
 }
 
 // referencedKeyEnvs returns every distinct non-empty api_key_env the file
@@ -963,7 +991,7 @@ func chooseSummaries(w *wizard, set *providers.Set, base *providers.Set, ollamaM
 	}
 
 	choices := []choice{{Value: "skip", Label: "skip — no conversation summaries"}}
-	if _, ok := set.Providers["anthropic"]; ok {
+	if p, ok := set.Providers["anthropic"]; ok && p.Kind == providers.KindAnthropic {
 		choices = append(choices, choice{Value: "anthropic/claude-haiku-4-5", Label: "anthropic/claude-haiku-4-5"})
 	}
 	if _, ok := set.Providers["openrouter"]; ok {

@@ -25,6 +25,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/installstate"
 	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/profile"
+	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/secretbox"
 
 	"github.com/multigres/testkit/assert"
@@ -464,6 +465,40 @@ func TestSetupKeyValidIsWritten(t *testing.T) {
 	pb, err := os.ReadFile(paths.ProvidersFile())
 	c.NoError(err, "read providers.toml")
 	c.StrContains(string(pb), `default_provider = "openrouter"`, "an openrouter-only install must default to openrouter:\n")
+}
+
+// Run the actual wizard flow with the default Claude profile and one keyed
+// fundi provider. The native route must not depend on the ambient key.
+func TestSetupKeepsClaudeLoginWithOtherProvider(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit=%t", explicit), func(t *testing.T) {
+			c := assert.NewAborting(t)
+			f := newSetupFixture(t)
+			t.Setenv(anthropicAPIKeyEnv, "")
+			t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+			if explicit {
+				t.Setenv(paths.Providers, filepath.Join(t.TempDir(), "explicit.toml"))
+			}
+			f.setFlag(keyOpenRouterFlag, "synthetic-router-key")
+			checks := stubKeyServerCounting(t, http.StatusOK)
+			c.NoError(f.runSetup(), "run setup without an Anthropic key")
+			c.Eq(int64(1), checks.Load(), "validate only the OpenRouter key")
+			set, err := providers.LoadConfigured()
+			c.NoError(err, "load the registry the daemon will read")
+			native, ok := set.Get("anthropic")
+			c.True(ok, "the native Messages route must be explicitly configured")
+			c.Eq(providers.KindAnthropic, native.Kind)
+			c.Eq("", native.BaseURL, "use the native public endpoint")
+			c.Eq("", native.APIKeyEnv, "do not bind an ambient API key")
+			c.Empty(native.Fallback, "no automatic OpenRouter fallback on the login route")
+			c.NotStrContains(f.serviceEnvBytes(), anthropicAPIKeyEnv)
+			c.Eq("openrouter", set.DefaultProvider)
+			p, model, err := set.Split("bare-model")
+			c.NoError(err, "resolve an unqualified fundi model")
+			c.Eq("openrouter", p.Name)
+			c.Eq("bare-model", model)
+		})
+	}
 }
 
 // An implicit setup with no providers succeeds without creating a registry.
