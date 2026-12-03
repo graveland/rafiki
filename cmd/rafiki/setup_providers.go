@@ -124,16 +124,16 @@ func runProvidersStep(ctx context.Context, w *wizard, r runner, out io.Writer, s
 			state = providersFileMissing
 			cur = nil
 		} else {
-			return keepForeignProvidersFile(ctx, out, path, w, savedEnv)
+			return keepForeignProvidersFile(ctx, out, path, cur, w, savedEnv)
 		}
 	}
 
 	// ── the defaults a re-run starts from: the file setup owns, else nothing.
 	var base *providers.Set
 	if state == providersFileOwned {
-		base, err = providers.Parse(cur)
+		base, err = parseSetupProvidersFile(path, cur)
 		if err != nil {
-			return res, fmt.Errorf("%s: %w", path, err)
+			return res, err
 		}
 	}
 
@@ -209,8 +209,11 @@ func runProvidersStep(ctx context.Context, w *wizard, r runner, out io.Writer, s
 		}
 	}
 
-	// ── zero providers: no file (an owned one moves to its backup), no default.
+	// ── Only implicit setup may finish without a registry.
 	if len(set.Providers) == 0 {
+		if explicitProvidersFile(path) {
+			return res, fmt.Errorf("%s=%q requires a registry with at least one provider; configure a provider or unset %s", paths.Providers, path, paths.Providers)
+		}
 		fmt.Fprintln(out, noProviderNote)
 		if state == providersFileOwned {
 			bp, err := backupProvidersFile(path, time.Now())
@@ -376,11 +379,11 @@ func menuDetected(w *wizard, st *installstate.State, savedEnv map[string]string)
 // keepForeignProvidersFile validates a file setup does not own, prints one line
 // per provider, and prompts for (and stores) the key of every api_key_env it
 // references. It never writes providers.toml.
-func keepForeignProvidersFile(ctx context.Context, out io.Writer, path string, w *wizard, savedEnv map[string]string) (providersResult, error) {
+func keepForeignProvidersFile(ctx context.Context, out io.Writer, path string, b []byte, w *wizard, savedEnv map[string]string) (providersResult, error) {
 	var res providersResult
-	set, err := providers.Load(path)
+	set, err := parseSetupProvidersFile(path, b)
 	if err != nil {
-		return res, fmt.Errorf("%s: %w", path, err)
+		return res, err
 	}
 	for _, name := range set.Names() {
 		p := set.Providers[name]

@@ -21,7 +21,7 @@ import (
 )
 
 // providersFixture isolates everything runProvidersStep can touch — the
-// profile/config dirs, providers.toml (via RAFIKI_PROVIDERS), Ollama (a closed
+// profile/config dirs, providers.toml, Ollama (a closed
 // port), and the key-validation endpoints (a local 200 server) — so no test
 // reaches real state.
 type providersFixture struct {
@@ -39,9 +39,9 @@ func newProvidersFixture(t *testing.T) *providersFixture {
 	c := assert.NewAborting(t)
 	isolateProfiles(t)
 
-	dir := t.TempDir()
-	path := filepath.Join(dir, "providers.toml")
-	t.Setenv("RAFIKI_PROVIDERS", path)
+	t.Setenv(paths.Providers, "")
+	path := paths.ProvidersFile()
+	c.NoError(os.MkdirAll(filepath.Dir(path), 0o700), "create config directory")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	// ServiceEnvFile() honours RAFIKI_ENV_FILE first; blank it so a key never
 	// reaches a developer's real service.env.
@@ -527,4 +527,63 @@ func TestSetupReserveProviderName(t *testing.T) {
 			c.StrContains(out.String(), tc.note, "the note must say why the name moved:\n")
 		})
 	}
+}
+
+func TestProvidersStepKeepsOnlyUsableExplicitRegistry(t *testing.T) {
+	for _, owned := range []bool{false, true} {
+		mode := "foreign"
+		if owned {
+			mode = "owned"
+		}
+		t.Run(mode, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			f := newProvidersFixture(t)
+			t.Setenv(paths.Providers, f.path)
+			const legacy = "default_provider = 'local'\n[providers.local]\nkind = 'openai'\n"
+			c.NoError(os.WriteFile(f.path, []byte(legacy), 0o600), "fixture")
+			if owned {
+				f.st.Providers.FileSHA256 = sha256Hex([]byte(legacy))
+			}
+			_, err := f.run(nil)
+			c.Error(err, "explicit setup must not accept this file")
+			c.StrContains(err.Error(), "requires base_url", "same rule as daemon")
+			c.Eq(legacy, string(f.fileBytes()), "existing configuration is intact")
+			if !owned {
+				t.Setenv(paths.Providers, "")
+				_, err = f.run(nil)
+				c.NoError(err, "implicit legacy configuration still accepted")
+				t.Setenv(paths.Providers, f.path)
+				c.NoError(os.WriteFile(f.path, []byte(legacy+"base_url = 'http://127.0.0.1:1/v1'\n"), 0o600), "valid fixture")
+				_, err = f.run(nil)
+				c.NoError(err, "valid explicit configuration accepted")
+			}
+		})
+	}
+}
+
+func TestProvidersStepRequiresProviderForExplicitPath(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newProvidersFixture(t)
+	t.Setenv(paths.Providers, f.path)
+	_, err := f.run(nil)
+	c.Error(err, "cannot succeed without the required file")
+	c.StrContains(err.Error(), "configure a provider or unset RAFIKI_PROVIDERS", "remediation")
+}
+
+func TestWriteProvidersFileValidatesExplicitBytesBeforeWrite(t *testing.T) {
+	c := assert.NewAborting(t)
+	path := filepath.Join(t.TempDir(), "config", "providers.toml")
+	t.Setenv(paths.Providers, path)
+	const invalid = "default_provider = 'local'\n[providers.local]\nkind = 'openai'\nbase_url = 'relative'\n"
+	_, err := writeProvidersFile(path, []byte(invalid))
+	c.Error(err, "setup must not write unusable bytes")
+	c.StrContains(err.Error(), "base_url must be an absolute HTTP(S) URL", "same rule as daemon")
+	_, err = os.Stat(filepath.Dir(path))
+	c.Eq(true, os.IsNotExist(err), "validation precedes filesystem writes")
+	const valid = "default_provider = 'local'\n[providers.local]\nkind = 'openai'\nbase_url = 'https://example.test/v1'\n"
+	changed, err := writeProvidersFile(path, []byte(valid))
+	c.NoError(err, "valid explicit write")
+	c.Eq(true, changed, "file was written")
+	_, err = providers.LoadExplicit(path)
+	c.NoError(err, "daemon accepts written file")
 }

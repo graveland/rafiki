@@ -88,12 +88,12 @@ func TestParseRejects(t *testing.T) {
 		{
 			name: "default_provider names nothing",
 			toml: "default_provider = \"nope\"\n[providers.x]\nkind = \"anthropic\"\n",
-			want: "default_provider \"nope\"",
+			want: "default_provider is not a defined provider",
 		},
 		{
 			name: "fallback names nothing",
 			toml: "default_provider = \"x\"\n[providers.x]\nkind = \"anthropic\"\nfallback = [\"ghost\"]\n",
-			want: "fallback target \"ghost\"",
+			want: "fallback target is not a defined provider",
 		},
 		{
 			name: "no providers at all",
@@ -113,22 +113,22 @@ func TestParseRejects(t *testing.T) {
 		{
 			name: "declared model with no id",
 			toml: "default_provider = \"x\"\n[providers.x]\nkind = \"anthropic\"\n[providers.x.models.qwen]\ncontext_window = 16384\n",
-			want: "models.qwen: id is required",
+			want: "models declaration id is required",
 		},
 		{
 			name: "only on a non-openrouter provider",
 			toml: "default_provider = \"x\"\n[providers.x]\nkind = \"anthropic\"\n[providers.x.models.qwen]\nid = \"m\"\nonly = [\"fireworks\"]\n",
-			want: "models.qwen: only requires kind \"anthropic-openrouter\", not \"anthropic\"",
+			want: "models declaration only requires kind anthropic-openrouter",
 		},
 		{
 			name: "only on an openai provider",
 			toml: "default_provider = \"x\"\n[providers.x]\nkind = \"openai\"\nbase_url = \"http://localhost:8000\"\n[providers.x.models.g]\nid = \"m\"\nonly = [\"fireworks\"]\n",
-			want: "models.g: only requires kind \"anthropic-openrouter\", not \"openai\"",
+			want: "models declaration only requires kind anthropic-openrouter",
 		},
 		{
 			name: "empty only slug",
 			toml: "default_provider = \"x\"\n[providers.x]\nkind = \"anthropic-openrouter\"\n[providers.x.models.g]\nid = \"z-ai/glm-5.3-flash\"\nonly = [\"together\", \"\"]\n",
-			want: "models.g: only must not contain an empty provider slug",
+			want: "models declaration only must not contain an empty provider slug",
 		},
 	}
 	for _, tc := range cases {
@@ -293,12 +293,12 @@ dimensions = 1536
 		{
 			name: "dimensions zero",
 			toml: strings.ReplaceAll(embeddings, "dimensions = 1536", ""),
-			want: "[embeddings] dimensions must be 1..16000, got 0",
+			want: "[embeddings] dimensions must be 1..16000",
 		},
 		{
 			name: "dimensions too large",
 			toml: strings.ReplaceAll(embeddings, "dimensions = 1536", "dimensions = 16001"),
-			want: "[embeddings] dimensions must be 1..16000, got 16001",
+			want: "[embeddings] dimensions must be 1..16000",
 		},
 		{
 			name: "relative url",
@@ -350,7 +350,7 @@ kind = "anthropic"
 		{
 			name: "negative max_segment_tokens",
 			toml: "[summaries]\nmodel = 'anthropic/claude-haiku-4-5'\nmax_segment_tokens = -1\n",
-			want: "[summaries] max_segment_tokens must be >= 0, got -1",
+			want: "[summaries] max_segment_tokens must be >= 0",
 		},
 	}
 	for _, tc := range cases {
@@ -366,7 +366,7 @@ kind = "anthropic"
 // The ChatGPT-subscription kind owns its endpoint and its credential: a key in
 // the environment would shadow the owner's login, via_executor would put the
 // bearer on someone else's host, and a base_url would point at a different
-// service. Each is refused by name so the fix is in the editor, not a
+// service. Each diagnostic names the field to fix in the editor, not a
 // 401 from a request that looked configured.
 func TestValidateChatGPTKindRefusesAPIKeyEnv(t *testing.T) {
 	c := assert.NewCollecting(t)
@@ -377,7 +377,7 @@ kind = "openai-responses-chatgpt"
 api_key_env = "OPENAI_API_KEY"
 `))
 	c.Require().Error(err, "Parse accepted api_key_env on kind openai-responses-chatgpt")
-	c.Eq("providers: provider \"chatgpt\": kind \"openai-responses-chatgpt\" authenticates with the owner's ChatGPT login (rafiki providers login chatgpt); remove api_key_env", err.Error(), "error")
+	c.Eq("providers: openai-responses-chatgpt uses the owner's ChatGPT login; remove api_key_env", err.Error(), "error")
 }
 
 func TestValidateChatGPTKindRefusesViaExecutor(t *testing.T) {
@@ -391,7 +391,7 @@ selector = "pool"
 proxy = "http://127.0.0.1:8080"
 `))
 	c.Require().Error(err, "Parse accepted via_executor on kind openai-responses-chatgpt")
-	c.Eq("providers: provider \"chatgpt\": kind \"openai-responses-chatgpt\" does not support via_executor (the credential never leaves the daemon)", err.Error(), "error")
+	c.Eq("providers: openai-responses-chatgpt does not support via_executor (the credential never leaves the daemon)", err.Error(), "error")
 }
 
 func TestValidateChatGPTKindRefusesBaseURL(t *testing.T) {
@@ -403,7 +403,7 @@ kind = "openai-responses-chatgpt"
 base_url = "https://example.test/v1"
 `))
 	c.Require().Error(err, "Parse accepted base_url on kind openai-responses-chatgpt")
-	c.Eq("providers: provider \"chatgpt\": kind \"openai-responses-chatgpt\" has a fixed base_url; remove it", err.Error(), "error")
+	c.Eq("providers: openai-responses-chatgpt has a fixed base_url; remove it", err.Error(), "error")
 }
 
 // The api-key Responses kind is an ordinary endpoint: it may be reached

@@ -59,7 +59,7 @@ func TestProviderRegistryStartup(t *testing.T) {
 		{name: "missing", want: "file not found"},
 		{name: "standalone fundi missing", want: "file not found", args: []string{"fundi", "--model", "anthropic/claude-test"}},
 		{name: "malformed", contents: "default_provider = [\"" + secret, want: "invalid TOML"},
-		{name: "invalid", contents: "[providers.anthropic]\nkind = '" + secret + "'\n", want: "invalid provider configuration"},
+		{name: "invalid", contents: "default_provider = 'anthropic'\n[providers.anthropic]\nkind = '" + secret + "'\n", want: "unknown kind"},
 		{name: "bad endpoint", contents: "default_provider = 'anthropic'\n[providers.anthropic]\nkind = 'anthropic'\nbase_url = 'ftp://" + secret + "'\n", want: "base_url must be an absolute HTTP(S) URL"},
 		{name: "unreadable", contents: valid, makeSpecial: func(path string) error { return os.Chmod(path, 0) }, want: "cannot open file for reading"},
 		{name: "directory", makeSpecial: func(path string) error { return os.Mkdir(path, 0o700) }, want: "not a regular file"},
@@ -122,13 +122,14 @@ func TestProviderRegistryStartup(t *testing.T) {
 			if tc.name == "implicit malformed" {
 				dir := filepath.Join(configDir, "rafiki")
 				ck.NoError(os.Mkdir(dir, 0o700), "make implicit config directory")
-				ck.NoError(os.WriteFile(filepath.Join(dir, "providers.toml"), []byte("default_provider = ["), 0o600), "write malformed implicit registry")
+				ck.NoError(os.WriteFile(filepath.Join(dir, "providers.toml"), []byte("default_provider = [\""+secret), 0o600), "write malformed implicit registry")
 			}
 			env := append([]string{"XDG_CONFIG_HOME=" + configDir, "RAFIKI_CONFIG=" + filepath.Join(configDir, "rafikid.toml"),
 				"RAFIKI_PROVIDERS=" + path}, proxyEnv...)
 			d := bootDaemonDB(t, "provider-registry-startup", env...)
 			t.Cleanup(func() { _ = os.RemoveAll(d.homeDir) })
 			ck.StrContains(d.stderr.String(), tc.log, "registry selection")
+			ck.NotStrContains(d.stderr.String(), secret, "startup diagnostics redact registry contents")
 			d.stopDaemonNoRemove()
 			// Successful starts retain the existing catalog warm, which can
 			// attempt a CONNECT but cannot get past our loopback deny witness.

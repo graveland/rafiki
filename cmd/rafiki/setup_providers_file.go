@@ -14,6 +14,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/providers"
 )
 
@@ -42,11 +43,35 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// readSetupProvidersFile applies the daemon's regular-file policy to the
+// explicitly selected path, while leaving implicit file handling unchanged.
+func readSetupProvidersFile(path string) ([]byte, error) {
+	if explicitProvidersFile(path) {
+		return providers.ReadExplicit(path)
+	}
+	return os.ReadFile(path)
+}
+
+func explicitProvidersFile(path string) bool {
+	return path != "" && path == paths.Get(paths.Providers)
+}
+
+func parseSetupProvidersFile(path string, b []byte) (*providers.Set, error) {
+	if explicitProvidersFile(path) {
+		return providers.ParseExplicit(path, b)
+	}
+	set, err := providers.Parse(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return set, nil
+}
+
 // classifyProvidersFile reads path and classifies it against recordedSHA.
 // current is the file's bytes (nil when missing). A read error other than
 // not-exist is returned.
 func classifyProvidersFile(path, recordedSHA string) (state providersFileState, current []byte, err error) {
-	b, err := os.ReadFile(path)
+	b, err := readSetupProvidersFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return providersFileMissing, nil, nil
@@ -164,7 +189,7 @@ func backupName(path string, now time.Time, n int) string {
 // "-1", "-2", … appended before ".bak" (up to 100). It never overwrites, and
 // returns the backup path.
 func backupProvidersFile(path string, now time.Time) (string, error) {
-	b, err := os.ReadFile(path)
+	b, err := readSetupProvidersFile(path)
 	if err != nil {
 		return "", err
 	}
@@ -198,7 +223,12 @@ func backupProvidersFile(path string, now time.Time) (string, error) {
 // dir + Chmod 0o644 + os.Rename), creating the dir 0o700 if needed. If the
 // file already holds exactly b, it writes nothing and returns changed=false.
 func writeProvidersFile(path string, b []byte) (changed bool, err error) {
-	if cur, readErr := os.ReadFile(path); readErr == nil && bytes.Equal(cur, b) {
+	if explicitProvidersFile(path) {
+		if _, err := providers.ParseExplicit(path, b); err != nil {
+			return false, err
+		}
+	}
+	if cur, readErr := readSetupProvidersFile(path); readErr == nil && bytes.Equal(cur, b) {
 		return false, nil
 	} else if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		return false, readErr

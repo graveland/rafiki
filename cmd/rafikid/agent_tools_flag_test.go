@@ -42,7 +42,8 @@ func TestAgentToolAllowlistFlagsRoundTrip(t *testing.T) {
 	// The cobra face must know both flags as well. parseAgentFlags is built on
 	// newAgentFlagSet, so this Lookup is the only thing that fails when a flag
 	// is registered in one flag set but not the other.
-	cmd := newFundiCmd()
+	cmd, _, err := newRootCmd().Find([]string{"fundi"})
+	c.Require().NoError(err, "find fundi command")
 	for _, name := range []string{"tools", "no-builtin-tools"} {
 		c.NotNil(cmd.Flags().Lookup(name), "`rafikid fundi` does not define --%s; the flag is registered in only one of the two flag sets", name)
 	}

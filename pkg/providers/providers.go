@@ -225,13 +225,13 @@ func (e EmbeddingsConfig) APIKey() string {
 func (e EmbeddingsConfig) validate() error {
 	u, err := url.Parse(e.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("providers: [embeddings] url must be an absolute http(s) URL, got %q", e.URL)
+		return errors.New("providers: [embeddings] url must be an absolute http(s) URL")
 	}
 	if e.Model == "" {
 		return errors.New("providers: [embeddings] model is required")
 	}
 	if e.Dimensions < 1 || e.Dimensions > 16000 {
-		return fmt.Errorf("providers: [embeddings] dimensions must be 1..16000, got %d", e.Dimensions)
+		return errors.New("providers: [embeddings] dimensions must be 1..16000")
 	}
 	return nil
 }
@@ -248,7 +248,7 @@ func (s SummariesConfig) validate() error {
 		return errors.New("providers: [summaries] model is required")
 	}
 	if s.MaxSegmentTokens < 0 {
-		return fmt.Errorf("providers: [summaries] max_segment_tokens must be >= 0, got %d", s.MaxSegmentTokens)
+		return errors.New("providers: [summaries] max_segment_tokens must be >= 0")
 	}
 	return nil
 }
@@ -281,12 +281,28 @@ func (s *Set) Names() []string {
 	return out
 }
 
-// Parse decodes and validates providers.toml content.
+// registryDecodeError keeps the parse category distinct without exposing the
+// decoder's error, which can contain registry text even in its key path.
+type registryDecodeError struct{ line int }
+
+func (e registryDecodeError) Error() string {
+	if e.line > 0 {
+		return fmt.Sprintf("providers: parse: invalid TOML at line %d", e.line)
+	}
+	return "providers: parse: invalid TOML or field type"
+}
+
+// Parse decodes and validates providers.toml content. Diagnostics must not
+// include any text from the file, including user-controlled TOML key names.
 func Parse(b []byte) (*Set, error) {
 	var set Set
 	md, err := toml.Decode(string(b), &set)
 	if err != nil {
-		return nil, fmt.Errorf("providers: parse: %w", err)
+		var pe toml.ParseError
+		if errors.As(err, &pe) {
+			return nil, registryDecodeError{line: pe.Position.Line}
+		}
+		return nil, registryDecodeError{}
 	}
 	// A typo'd key is silently ignored by every TOML decoder, which for a
 	// routing config means a provider that quietly behaves as its zero value.
@@ -294,17 +310,9 @@ func Parse(b []byte) (*Set, error) {
 	// (e.g. extras.<name>.<knob>) are correctly consumed by map[string]any but
 	// still surface in Undecoded, so deeper paths are filtered out here and
 	// checked by Validate instead.
-	if und := md.Undecoded(); len(und) > 0 {
-		keys := make([]string, 0, len(und))
-		for _, k := range und {
-			if strings.Count(k.String(), ".") > 2 {
-				continue
-			}
-			keys = append(keys, k.String())
-		}
-		if len(keys) > 0 {
-			sort.Strings(keys)
-			return nil, fmt.Errorf("providers: unknown key(s): %s", strings.Join(keys, ", "))
+	for _, k := range md.Undecoded() {
+		if strings.Count(k.String(), ".") <= 2 {
+			return nil, errors.New("providers: unknown key(s); check field names against the provider registry schema")
 		}
 	}
 	for name, p := range set.Providers {
@@ -356,7 +364,8 @@ func Default() *Set {
 	}
 }
 
-// Validate enforces every rule that must hold before any request is routed.
+// Validate checks the shared registry schema, without the extra endpoint
+// requirements for explicit registries. Its errors must not quote input.
 func (s *Set) Validate() error {
 	if len(s.Providers) == 0 {
 		return errors.New("providers: no providers defined")
@@ -367,14 +376,14 @@ func (s *Set) Validate() error {
 	for _, name := range s.Names() {
 		p := s.Providers[name]
 		if !nameRE.MatchString(name) {
-			return fmt.Errorf("providers: invalid provider name %q (want [a-z0-9][a-z0-9_-]*, no slashes)", name)
+			return errors.New("providers: invalid provider name (want [a-z0-9][a-z0-9_-]*, no slashes)")
 		}
 		switch p.Kind {
 		case KindAnthropic, KindAnthropicOpenRouter, KindOpenAI, KindOpenAIResponses, KindOpenAIResponsesChatGPT:
 		case "":
-			return fmt.Errorf("providers: provider %q: kind is required", name)
+			return errors.New("providers: providers entry: kind is required")
 		default:
-			return fmt.Errorf("providers: provider %q: unknown kind %q", name, p.Kind)
+			return errors.New("providers: providers entry: unknown kind; use a supported provider kind")
 		}
 		// The ChatGPT-subscription kind owns its endpoint and its credential:
 		// the endpoint is fixed (chatgpt.com/backend-api/codex) and the
@@ -383,35 +392,35 @@ func (s *Set) Validate() error {
 		// of those facts, so each is refused rather than ignored.
 		if p.Kind == KindOpenAIResponsesChatGPT {
 			if p.APIKeyEnv != "" {
-				return fmt.Errorf("providers: provider %q: kind %q authenticates with the owner's ChatGPT login (rafiki providers login %s); remove api_key_env", name, p.Kind, name)
+				return errors.New("providers: openai-responses-chatgpt uses the owner's ChatGPT login; remove api_key_env")
 			}
 			if p.ViaExecutor != nil {
-				return fmt.Errorf("providers: provider %q: kind %q does not support via_executor (the credential never leaves the daemon)", name, p.Kind)
+				return errors.New("providers: openai-responses-chatgpt does not support via_executor (the credential never leaves the daemon)")
 			}
 			if p.BaseURL != "" {
-				return fmt.Errorf("providers: provider %q: kind %q has a fixed base_url; remove it", name, p.Kind)
+				return errors.New("providers: openai-responses-chatgpt has a fixed base_url; remove it")
 			}
 		}
 		// SetExtraFields replaces the whole map, so a user-supplied "provider"
 		// key would delete the cache guard's provider.ignore silently. Refusing
 		// it here is the only version of this that fails loudly.
 		if _, bad := p.Extras["provider"]; bad {
-			return fmt.Errorf("providers: provider %q: extras.provider is reserved (it would overwrite routing preferences and the cache guard's ejections)", name)
+			return errors.New("providers: providers entry: extras.provider is reserved (it would overwrite routing preferences and the cache guard's ejections)")
 		}
 		for _, fb := range p.Fallback {
 			if _, ok := s.Providers[fb]; !ok {
-				return fmt.Errorf("providers: provider %q: fallback target %q is not a defined provider", name, fb)
+				return errors.New("providers: providers entry: fallback target is not a defined provider")
 			}
 		}
 		if p.ViaExecutor != nil {
 			if p.ViaExecutor.Proxy == "" {
-				return fmt.Errorf("providers: provider %q: via_executor.proxy is required", name)
+				return errors.New("providers: providers entry: via_executor.proxy is required")
 			}
 			if p.ViaExecutor.Selector == "" {
-				return fmt.Errorf("providers: provider %q: via_executor.selector is required", name)
+				return errors.New("providers: providers entry: via_executor.selector is required")
 			}
 			if p.BaseURL == "" {
-				return fmt.Errorf("providers: provider %q: via_executor requires base_url (it is the request's target URL either way)", name)
+				return errors.New("providers: providers entry: via_executor requires base_url (it is the request's target URL either way)")
 			}
 		}
 		decls := make([]string, 0, len(p.Models))
@@ -422,24 +431,24 @@ func (s *Set) Validate() error {
 		for _, decl := range decls {
 			m := p.Models[decl]
 			if m.ID == "" {
-				return fmt.Errorf("providers: provider %q: models.%s: id is required", name, decl)
+				return errors.New("providers: providers entry: models declaration id is required")
 			}
 			// A provider pin is an OpenRouter routing instruction (the request
 			// body's "provider".only); on any other kind it would be silently
 			// meaningless, so refuse it rather than let a config look like it
 			// constrains routing when nothing reads it.
 			if len(m.Only) > 0 && p.Kind != KindAnthropicOpenRouter {
-				return fmt.Errorf("providers: provider %q: models.%s: only requires kind %q, not %q", name, decl, KindAnthropicOpenRouter, p.Kind)
+				return errors.New("providers: providers entry: models declaration only requires kind anthropic-openrouter")
 			}
 			for _, slug := range m.Only {
 				if strings.TrimSpace(slug) == "" {
-					return fmt.Errorf("providers: provider %q: models.%s: only must not contain an empty provider slug", name, decl)
+					return errors.New("providers: providers entry: models declaration only must not contain an empty provider slug")
 				}
 			}
 		}
 	}
 	if _, ok := s.Providers[s.DefaultProvider]; !ok {
-		return fmt.Errorf("providers: default_provider %q is not a defined provider (have: %s)", s.DefaultProvider, strings.Join(s.Names(), ", "))
+		return errors.New("providers: default_provider is not a defined provider")
 	}
 	if s.Embeddings != nil {
 		if err := s.Embeddings.validate(); err != nil {

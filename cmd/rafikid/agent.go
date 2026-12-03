@@ -208,34 +208,28 @@ func prefillFromFlag(s string) ([]protocol.PrefillRead, error) {
 	return entries, nil
 }
 
-// runAgentWithFlags is the post-flag-parsing body, shared by both the
-// cobra path (newFundiCmd.RunE) and the in-process daemon path
-// (agentRuntimeOptionsFor → parseAgentFlags → toRuntimeOptions).
-//
-// Exit codes: 0 or the reader's clean EOF/graceful-shutdown path, 1 for a
-// setup or run error, 2 for a thinking-budget validation error.
-func runAgentWithFlags(f agentFlags) int {
-
+// runAgentWithFlags validates startup inputs before entering the standalone runtime.
+func runAgentWithFlags(f agentFlags, start func(agentFlags, *providers.Set, string, int64) int) (int, error) {
 	thinkingBudget, err := fundi.ThinkingBudgetFor(f.thinking)
 	if err != nil {
 		slog.Error("agent: invalid --thinking", "error", err)
-		return 2
+		return 2, nil
 	}
 
 	cwd, err := os.Getwd()
 	if err != nil {
-		slog.Error("agent: getwd", "error", err)
-		return 1
+		return 1, fmt.Errorf("agent: getwd: %w", err)
 	}
 
-	// The standalone CLI is a separate process and has no daemon to hand it
-	// a loaded provider registry; load the file itself.
 	prov, err := providers.LoadConfigured()
 	if err != nil {
-		slog.Error("agent: load providers", "error", err)
-		return 1
+		return 1, fmt.Errorf("agent: load providers: %w", err)
 	}
+	return start(f, prov, cwd, thinkingBudget), nil
+}
 
+// runAgentRuntime owns the standalone process's signals, MCP and DB.
+func runAgentRuntime(f agentFlags, prov *providers.Set, cwd string, thinkingBudget int64) int {
 	// ctx is the Engine's BaseCtx: a SIGINT/SIGTERM here cancels any turn in
 	// flight, per the engine lifecycle fix in pkg/fundi/engine.go.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

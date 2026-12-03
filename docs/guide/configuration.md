@@ -215,14 +215,19 @@ loopback.
 Set `RAFIKI_PROVIDERS` to make a particular `providers.toml` mandatory. If the
 path is missing, cannot be read as a regular file, or contains invalid provider
 configuration, `rafikid` exits before opening listeners or starting work. It
-does not fall back to public defaults. Startup errors for this override omit
-TOML values because the registry can contain credentials.
+does not fall back to public defaults. Any provider `base_url` supplied in an
+explicit registry must be an absolute HTTP(S) URL with a host, and `kind =
+"openai"` requires `base_url`. `rafiki setup` applies the same checks when
+keeping or writing the explicit registry. If setup would leave the explicit
+path without a registry, configure at least one provider or unset the override.
 
 When `RAFIKI_PROVIDERS` is unset or empty, the daemon instead checks
 `$XDG_CONFIG_HOME/rafiki/providers.toml` (normally
 `~/.config/rafiki/providers.toml`). A missing file uses the built-in Anthropic
 and OpenRouter registry. An invalid or unreadable file at this implicit path
-still logs an error and uses the built-ins.
+logs an error and uses the built-ins. The implicit path does not apply the
+additional `base_url` checks above. In both modes, registry load errors omit
+TOML keys and values supplied by the file because they can contain credentials.
 
 ## Anthropic-compatible providers
 

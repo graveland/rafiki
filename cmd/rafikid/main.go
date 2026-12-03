@@ -146,6 +146,12 @@ $RAFIKI_MCP_CONFIG override the instructions/skills/mcp paths above.
 }
 
 func newRootCmd() *cobra.Command {
+	return newRootCmdWithRuntimes(runDaemonRuntime, runAgentRuntime)
+}
+
+// Runtime callbacks are the boundary before state, database, MCP and network
+// initialization. Command tests substitute callbacks without starting either runtime.
+func newRootCmdWithRuntimes(daemon func(runDaemonOpts, *providers.Set) error, agent func(agentFlags, *providers.Set, string, int64) int) *cobra.Command {
 	var configPath string
 	var listenAddr string
 	var dbDSN string
@@ -169,7 +175,7 @@ func newRootCmd() *cobra.Command {
 				DB:       dbDSN,
 				Dev:      dev,
 				LogLevel: logLevel,
-			})
+			}, daemon)
 		},
 	}
 
@@ -179,7 +185,7 @@ func newRootCmd() *cobra.Command {
 	root.Flags().BoolVar(&dev, "dev", false, "dev mode: auto-migrate the schema")
 	root.Flags().StringVar(&logLevel, "log-level", "", "log level: debug|info|warn|error (overrides RAFIKI_LOG_LEVEL; default info)")
 
-	root.AddCommand(newFundiCmd())
+	root.AddCommand(newFundiCmd(agent))
 	root.AddCommand(newAgentCmd())
 	root.AddCommand(newMigrateCmd())
 	root.AddCommand(newDbCmd())
@@ -190,7 +196,7 @@ func newRootCmd() *cobra.Command {
 	return root
 }
 
-func newFundiCmd() *cobra.Command {
+func newFundiCmd(start func(agentFlags, *providers.Set, string, int64) int) *cobra.Command {
 	var f agentFlags
 
 	cmd := &cobra.Command{
@@ -209,7 +215,10 @@ Claude Code. Normally spawned by the rafiki daemon rather than invoked directly.
 				return fmt.Errorf(`--model is required and must be provider-qualified, e.g. "anthropic/sonnet-latest" or "deepseek/deepseek-chat"`)
 			}
 
-			code := runAgentWithFlags(f)
+			code, err := runAgentWithFlags(f, start)
+			if err != nil {
+				return err
+			}
 			if code != 0 {
 				os.Exit(code)
 			}
@@ -320,10 +329,9 @@ type runDaemonOpts struct {
 	LogLevel string
 }
 
-// runDaemon is the daemon's main loop, extracted from the old main() body.
-// It owns everything from flag parsing onward and never returns on success
-// (it blocks until signalled).
-func runDaemon(opts runDaemonOpts) error {
+// runDaemon configures logging and loads any explicit registry before handing
+// off to the runtime. A nil set defers implicit registry selection to the runtime.
+func runDaemon(opts runDaemonOpts, start func(runDaemonOpts, *providers.Set) error) error {
 	level, err := resolveLogLevel(opts.LogLevel)
 	if err != nil {
 		return err
@@ -345,6 +353,10 @@ func runDaemon(opts runDaemonOpts) error {
 		}
 	}
 
+	return start(opts, prov)
+}
+
+func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// XDG locations, NOT ~/.pi — that is pi's own directory, and a daemon must
 	// not write its runtime state into another program's config directory.
 	// (Historically this also prevented a socket collision with pi-controller.)
@@ -541,7 +553,7 @@ func runDaemon(opts runDaemonOpts) error {
 		slog.Warn("core skills sync failed; corpus left as-is", "error", err)
 	}
 
-	// Preserve the historical fallback for the implicit XDG path only.
+	// Only the implicit XDG path may fall back to the built-in registry.
 	var registryErr error
 	if prov == nil {
 		prov, registryErr = providers.Load(paths.ProvidersFile())
