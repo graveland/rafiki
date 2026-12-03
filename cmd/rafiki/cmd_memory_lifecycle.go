@@ -132,8 +132,8 @@ func memoryConflicts(outcome string, conflicts []*pb.MemoryConflict) error {
 	for _, c := range conflicts {
 		kind := strings.ToLower(strings.TrimPrefix(c.GetKind().String(), "MEMORY_CONFLICT_KIND_"))
 		fmt.Fprintf(&b, "\n  %s", kind)
-		if c.GetPath() != "" || c.GetName() != "" {
-			fmt.Fprintf(&b, " %s", quoteMemoryDisplay(c.GetPath()+"/"+c.GetName()))
+		if c.GetPath() != "" {
+			fmt.Fprintf(&b, " %s", quoteMemoryDisplay(c.GetPath()))
 		}
 		if c.GetId() != "" {
 			fmt.Fprintf(&b, " (%s)", quoteMemoryDisplay(c.GetId()))
@@ -185,7 +185,7 @@ func newMemoryPendingCmd() *cobra.Command {
 			tb := table.New(w, table.Options{Color: color})
 			tb.Header(dimHeader(color, "ID", "KEY", "CHANGE", "GENERATION", "PENDING SHA256", "LIVE SHA256")...)
 			for _, p := range resp.GetPending() {
-				tb.Row(p.GetId(), quoteMemoryDisplay(p.GetPath()+"/"+p.GetName()), memoryProposalKind(p), strconv.FormatInt(p.GetReviewGeneration(), 10), p.GetPendingSha256(), p.GetLiveSha256())
+				tb.Row(p.GetId(), quoteMemoryDisplay(p.GetPath()), memoryProposalKind(p), strconv.FormatInt(p.GetReviewGeneration(), 10), p.GetPendingSha256(), p.GetLiveSha256())
 			}
 			if err := tb.Render(); err != nil {
 				return err
@@ -362,7 +362,7 @@ func confirmMemoryDecision(out io.Writer, in io.Reader, tty, yes bool, verb stri
 // escapes, so the confirmation shows what the digests cover.
 func memoryDecisionPreview(pending *pb.PendingMemory) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Proposal %s: %s (generation %d)\n", pending.GetId(), quoteMemoryDisplay(pending.GetPath()+"/"+pending.GetName()), pending.GetReviewGeneration())
+	fmt.Fprintf(&b, "Proposal %s: %s (generation %d)\n", pending.GetId(), quoteMemoryDisplay(pending.GetPath()), pending.GetReviewGeneration())
 	fmt.Fprintf(&b, "  Live:    %s\n", quoteMemoryDisplay(pending.GetLiveBody()))
 	body := quoteMemoryDisplay(pending.GetPendingBody())
 	if pending.GetPendingDelete() {
@@ -426,9 +426,9 @@ func newMemoryTrashCmd() *cobra.Command {
 				return emitProto(w, resp, mode)
 			}
 			tb := table.New(w, table.Options{Color: color})
-			tb.Header(dimHeader(color, "ID", "PATH", "NAME", "BATCH", "DELETED AT", "MOVE SOURCE")...)
+			tb.Header(dimHeader(color, "ID", "PATH", "BATCH", "DELETED AT", "MOVE SOURCE")...)
 			for _, row := range resp.GetEntries() {
-				tb.Row(row.GetId(), quoteMemoryDisplay(row.GetPath()), quoteMemoryDisplay(row.GetName()), row.GetBatchId(), formatSavedAt(row.GetDeletedAt()), strconv.FormatBool(row.GetMoveTombstone()))
+				tb.Row(row.GetId(), quoteMemoryDisplay(row.GetPath()), row.GetBatchId(), formatSavedAt(row.GetDeletedAt()), strconv.FormatBool(row.GetMoveTombstone()))
 			}
 			if err := tb.Render(); err != nil {
 				return err
@@ -443,7 +443,7 @@ func newMemoryTrashCmd() *cobra.Command {
 func newMemoryRestoreCmd() *cobra.Command {
 	var batch, as string
 	var selected []string
-	cmd := &cobra.Command{Use: "restore ID [--as PATH/NAME] | restore --batch ID [--select ID]...", Short: "Restore a recorded tombstone or a batch atomically", Args: cobra.MaximumNArgs(1),
+	cmd := &cobra.Command{Use: "restore ID [--as PATH] | restore --batch ID [--select ID]...", Short: "Restore a recorded tombstone or a batch atomically", Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			req := &pb.RestoreMemoryRequest{}
 			if cmd.Flags().Changed("batch") {
@@ -463,11 +463,10 @@ func newMemoryRestoreCmd() *cobra.Command {
 				}
 				req.Target = &pb.RestoreMemoryRequest_Id{Id: args[0]}
 				if cmd.Flags().Changed("as") {
-					path, name, ok := strings.Cut(as, "/")
-					if !ok || path == "" || name == "" {
-						return fmt.Errorf("--as must be PATH/NAME")
+					if err := recall.ValidWritePath(as); err != nil {
+						return fmt.Errorf("--as: %w", err)
 					}
-					req.RestoreAsPath, req.RestoreAsName = &path, &name
+					req.RestoreAsPath = &as
 				}
 			}
 			mode, _, err := outputOpts(cmd)
@@ -481,10 +480,14 @@ func newMemoryRestoreCmd() *cobra.Command {
 			if err := memoryConflicts("nothing restored", resp.GetConflicts()); err != nil {
 				return memoryLifecycleRefusal(cmd, mode, resp, err)
 			}
-			return memoryLifecycleReceipt(cmd, mode, resp, fmt.Sprintf("restored %d memories", resp.GetRestored()), resp.GetBatchId())
+			receipt := fmt.Sprintf("restored %d memories", resp.GetRestored())
+			if req.RestoreAsPath != nil {
+				receipt += " to " + req.GetRestoreAsPath()
+			}
+			return memoryLifecycleReceipt(cmd, mode, resp, receipt, resp.GetBatchId())
 		}}
 	cmd.Flags().StringVar(&batch, "batch", "", "restore a recorded delete batch")
-	cmd.Flags().StringVar(&as, "as", "", "restore one memory under a different PATH/NAME")
+	cmd.Flags().StringVar(&as, "as", "", "restore one memory under a different PATH")
 	cmd.Flags().StringArrayVar(&selected, "select", nil, "restore only this ID from the batch (repeatable)")
 	return cmd
 }

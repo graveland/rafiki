@@ -182,18 +182,18 @@ func TestTreeBrowserLiveDeleteTreeRefreshesSurvivingLedgerDescendant(t *testing.
 	task := treeTaskRow("1", "pending")
 	s := &treeTaskTestControl{first: []*rafikiv1.TaskRow{task}}
 	s.rows = []*rafikiv1.MemoryRow{
-		{Id: "direct", Path: treeTestLedger, Name: "direct-note"},
-		{Id: "outline", Path: treeTestLedger + ".tasks.1", Name: "task-note"},
+		{Id: "direct", Path: treeTestLedger + "." + "direct-note"},
+		{Id: "outline", Path: treeTestLedger + ".tasks.1" + "." + "task-note"},
 	}
 	c := openTreeTaskTest(t, s)
 	b := c.tree
 	runTreeTestCmd(c, treeKey(c, 'j'))
 	ck.Eq("1", b.current().taskRef)
 	ck.StrContains(b.detailView(80, 30), "task-note")
-	ck.True(b.selectLine(treeSelection{path: treeTestLedger, id: "direct"}))
+	ck.True(b.selectLine(treeSelection{path: treeTestLedger + ".direct-note"}))
 	ck.True(b.selectLine(treeSelection{path: treeTestLedger}))
 	runTreeTestCmd(c, treeKey(c, 'f'))
-	ck.True(b.selectLine(treeSelection{path: treeTestLedger, id: "direct"}), "descendant filter includes the direct memory")
+	ck.True(b.selectLine(treeSelection{path: treeTestLedger + ".direct-note", id: "direct"}), "descendant filter includes the direct memory")
 	ck.True(b.selectLine(treeSelection{path: treeTestLedger, taskRef: "1"}))
 	runTreeTestCmd(c, treeKey(c, 'l'))
 	ck.StrContains(b.detailView(80, 30), "task-note")
@@ -214,8 +214,8 @@ func TestTreeBrowserLiveDeleteTreeRefreshesSurvivingLedgerDescendant(t *testing.
 	s.rows = nil // An ancestor delete removes memories, not tasks.
 	applyChange("delete_tree")
 	ck.Eq("1", b.current().taskRef, "ledger stays open and selected")
-	ck.Empty(b.nodes[treeTestLedger].level.leaves, "remove cached direct memory from the surviving descendant")
-	ck.False(b.selectLine(treeSelection{path: treeTestLedger, id: "direct"}), "remove deleted memories from the filtered list")
+	ck.Nil(b.nodes[treeTestLedger+".direct-note"], "remove cached direct memory from the surviving descendant")
+	ck.False(b.selectLine(treeSelection{path: treeTestLedger + ".direct-note", id: "direct"}), "remove deleted memories from the filtered list")
 	ck.Empty(b.taskMemories, "remove deleted notes from the visible task detail")
 	ck.Len(s.listCalls, 1, "memory deletion does not reload unchanged task rows")
 }

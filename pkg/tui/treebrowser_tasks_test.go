@@ -106,7 +106,7 @@ func TestTreeBrowserFrontierFirst(t *testing.T) {
 	ck := assert.NewAborting(t)
 	first, second := treeTaskRow("1", "pending"), treeTaskRow("2", "pending")
 	s := &treeTaskTestControl{first: []*rafikiv1.TaskRow{first, second}, frontier: []*rafikiv1.TaskRow{second}}
-	s.rows = []*rafikiv1.MemoryRow{{Id: "note", Path: treeTestLedger + ".tasks.2", Name: "resolution", Body: "not a preview"}}
+	s.rows = []*rafikiv1.MemoryRow{{Id: "note", Path: treeTestLedger + ".tasks.2" + "." + "resolution", Body: "not a preview"}}
 	c := openTreeTaskTest(t, s)
 	runTreeTestCmd(c, treeKey(c, 'j'))
 	ck.Eq("2", c.tree.current().taskRef)

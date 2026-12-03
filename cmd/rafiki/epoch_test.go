@@ -42,11 +42,13 @@ func TestClientSendsEpochAndRejectsAnOldDaemon(t *testing.T) {
 	c.Eq(strconv.Itoa(protocol.Epoch), gotReq, "every request must carry the epoch")
 	c.Error(err, "a daemon that omits the response epoch must be rejected")
 	c.StrContains(err.Error(),
-		"daemon speaks rafiki protocol none; this client speaks 4 — upgrade the daemon",
+		"daemon speaks rafiki protocol none; this client speaks "+strconv.Itoa(protocol.Epoch),
 		"old-daemon error")
+	c.StrContains(err.Error(), "upgrade the daemon")
 
+	futureEpoch := strconv.Itoa(protocol.Epoch + 1)
 	futureDaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set(protocol.EpochHeader, "5")
+		w.Header().Set(protocol.EpochHeader, futureEpoch)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer futureDaemon.Close()
@@ -55,10 +57,11 @@ func TestClientSendsEpochAndRejectsAnOldDaemon(t *testing.T) {
 	if resp != nil {
 		_ = resp.Body.Close()
 	}
-	c.Error(err, "a daemon speaking epoch 5 must be rejected")
+	c.Error(err, "a daemon speaking a future epoch must be rejected")
 	c.StrContains(err.Error(),
-		"daemon speaks rafiki protocol 5; this client speaks 4 — upgrade the daemon",
+		"daemon speaks rafiki protocol "+futureEpoch+"; this client speaks "+strconv.Itoa(protocol.Epoch),
 		"wrong-epoch error")
+	c.StrContains(err.Error(), "upgrade the daemon")
 }
 
 // TestClientDoesNotMaskAProtocolMismatchError pins the one exception to the

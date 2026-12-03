@@ -78,14 +78,14 @@ func TestCmdMemoryPutReadsStdin(t *testing.T) {
 	put := func(body, file string) (*rafikiv1.PutMemoryRequest, error) {
 		cmd := &cobra.Command{}
 		cmd.SetIn(strings.NewReader("piped body\n"))
-		return memoryPutRequest(cmd, "proj/notes", "note1", body, file, "")
+		return memoryPutRequest(cmd, "proj.notes.note1", body, file, "")
 	}
 
 	req, err := put("", "")
 	c.Require().NoError(err, "put from stdin")
 	c.Eq("piped body\n", req.GetBody(), "stdin body")
-	if req.GetPath() != "proj/notes" || req.GetName() != "note1" {
-		t.Errorf("path/name = %q/%q, want the arguments", req.GetPath(), req.GetName())
+	if req.GetPath() != "proj.notes.note1" {
+		t.Errorf("path = %q, want the full key", req.GetPath())
 	}
 
 	req, err = put("explicit body", "")
@@ -99,17 +99,17 @@ func TestCmdMemoryPutReadsStdin(t *testing.T) {
 	// An empty piped body is refused rather than saved silently.
 	cmd := &cobra.Command{}
 	cmd.SetIn(strings.NewReader(""))
-	if _, err := memoryPutRequest(cmd, "p", "n", "", "", ""); err == nil {
+	if _, err := memoryPutRequest(cmd, "p.n", "", "", ""); err == nil {
 		t.Error("empty body accepted")
 	}
 
 	// --meta must be valid JSON before any dial.
 	cmd = &cobra.Command{}
 	cmd.SetIn(strings.NewReader("b"))
-	if _, err := memoryPutRequest(cmd, "p", "n", "b", "", "{oops"); err == nil {
+	if _, err := memoryPutRequest(cmd, "p.n", "b", "", "{oops"); err == nil {
 		t.Error("invalid --meta accepted")
 	}
-	req, err = memoryPutRequest(cmd, "p", "n", "b", "", `{"k":1}`)
+	req, err = memoryPutRequest(cmd, "p.n", "b", "", `{"k":1}`)
 	c.Require().NoError(err, "put --meta")
 	c.Eq(`{"k":1}`, req.GetMetaJson(), "meta_json")
 }
@@ -120,7 +120,7 @@ func TestCmdMemoryPutReadsStdin(t *testing.T) {
 func TestCmdRecallTableRendersHits(t *testing.T) {
 	c := assert.NewCollecting(t)
 	hits := []*rafikiv1.RecallHit{
-		{Id: "m:1", Source: "memory", When: timestamppb.New(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)), Path: "proj/notes", Name: "pin"},
+		{Id: "m:1", Source: "memory", When: timestamppb.New(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)), Path: "proj.notes.pin"},
 		{Id: "w:2", Source: "window", When: timestamppb.New(time.Date(2026, 1, 3, 3, 4, 5, 0, time.UTC)), Repo: "rafiki", ConversationName: "fix bug", Snippet: "needle"},
 	}
 	var buf bytes.Buffer
@@ -129,7 +129,7 @@ func TestCmdRecallTableRendersHits(t *testing.T) {
 	for _, col := range []string{"ID", "SOURCE", "WHEN", "WHERE", "SNIPPET"} {
 		c.StrContains(out, col, "table missing column")
 	}
-	c.StrContains(out, "proj/notes/pin", "memory WHERE")
+	c.StrContains(out, "proj.notes.pin", "memory WHERE")
 	c.StrContains(out, "rafiki·fix bug", "conversation WHERE")
 
 	buf.Reset()

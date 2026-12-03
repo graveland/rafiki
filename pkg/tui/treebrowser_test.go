@@ -18,6 +18,7 @@ import (
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/recall"
 )
 
 type treeTestControl struct {
@@ -25,7 +26,6 @@ type treeTestControl struct {
 	paths         []*rafikiv1.MemoryPath
 	pathsErr      error
 	pathErrors    map[string]error
-	pathsOnly     func(*rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse
 	pathCalls     []*rafikiv1.MemoryPathsRequest
 	pathPage      func(*rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse
 	rows          []*rafikiv1.MemoryRow
@@ -56,19 +56,13 @@ type treeTestControl struct {
 func (s *treeTestControl) MemoryPaths(_ context.Context, req *connect.Request[rafikiv1.MemoryPathsRequest]) (*connect.Response[rafikiv1.MemoryPathsResponse], error) {
 	s.pathCalls = append(s.pathCalls, req.Msg)
 	if !req.Msg.GetChildren() || req.Msg.GetLimit() != 200 || req.Msg.GetDepth() != 0 {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("expected bounded composite children request"))
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("expected bounded child-node request"))
 	}
 	if s.pathsErr != nil {
 		return nil, s.pathsErr
 	}
 	if err := s.pathErrors[req.Msg.GetPageToken()]; err != nil {
 		return nil, err
-	}
-	if !req.Msg.GetIncludeMemories() {
-		if s.pathsOnly == nil {
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("expected composite preview request"))
-		}
-		return connect.NewResponse(s.pathsOnly(req.Msg)), nil
 	}
 	if s.pathPage != nil {
 		return connect.NewResponse(s.pathPage(req.Msg)), nil
@@ -80,8 +74,8 @@ func (s *treeTestControl) MemoryPaths(_ context.Context, req *connect.Request[ra
 		}
 	}
 	for _, row := range s.rows {
-		if row.GetPath() == req.Msg.GetPrefix() {
-			resp.Memories = append(resp.Memories, row)
+		if treeParent(row.GetPath()) == req.Msg.GetPrefix() {
+			resp.Paths = append(resp.Paths, &rafikiv1.MemoryPath{Path: row.GetPath(), Memory: true, Memories: 1})
 		}
 	}
 	return connect.NewResponse(resp), nil
@@ -158,7 +152,7 @@ func treeKey(c *Cockpit, code rune) tea.Cmd {
 func TestTreeBrowserBuildsNodesFromPaths(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	updated := timestamppb.Now()
-	s := &treeTestControl{paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 3, UpdatedAt: updated}, {Path: "work.api", Memories: 3}, {Path: "work.api.notes", Memories: 2}}, rows: []*rafikiv1.MemoryRow{{Id: "api", Path: "work.api", Name: "details"}, {Id: "notes", Path: "work.api.notes"}}}
+	s := &treeTestControl{paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 3, UpdatedAt: updated}, {Path: "work.api", Memories: 3}, {Path: "work.api.notes", Memories: 2}}, rows: []*rafikiv1.MemoryRow{{Id: "api", Path: "work.api.details"}, {Id: "notes", Path: "work.api.notes"}}}
 	c := openTreeTestCockpit(t, s)
 	ck.Eq("work", c.tree.current().path, "virtual parent returned by server")
 	ck.Eq(int64(3), c.tree.current().node.total, "authoritative whole-subtree count")
@@ -178,7 +172,7 @@ func TestTreeBrowserBuildsNodesFromPaths(t *testing.T) {
 	ck.Eq(3, len(s.pathCalls), "one root and two expansion calls")
 	ck.Eq(0, len(s.outlines), "no separate MemoryTree calls in all mode")
 	ck.Require().Eq(4, len(c.tree.rows), "three paths and direct leaf")
-	ck.Eq("api", c.tree.rows[3].id, "direct leaf follows child path")
+	ck.Eq("work.api.details", c.tree.rows[3].path, "direct leaf follows child path")
 	ck.StrContains(c.View().Content, "Memory tree", "full-screen view")
 	ck.False(c.viewing() != "", "no hidden agent is the displayed child")
 	ck.Eq("", c.ta.Value(), "browser keys do not enter the prompt")
@@ -249,13 +243,13 @@ func TestTreeBrowserDeleteSubtreeStaleCount(t *testing.T) {
 
 func TestTreeBrowserDeleteMarkedSendsOneRequest(t *testing.T) {
 	ck := assert.NewCollecting(t)
-	s := &treeTestControl{paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 2}}, rows: []*rafikiv1.MemoryRow{{Path: "work", Name: "a", Id: "a"}, {Path: "work", Name: "b", Id: "b"}}}
+	s := &treeTestControl{paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 2}}, rows: []*rafikiv1.MemoryRow{{Path: "work.a", Id: "a"}, {Path: "work.b", Id: "b"}}}
 	c := openTreeTestCockpit(t, s)
 	c.Update(treeKey(c, 'l')())
 	treeKey(c, 'j')
-	treeKey(c, tea.KeySpace)
+	runTreeTestCmd(c, treeKey(c, tea.KeySpace))
 	treeKey(c, 'j')
-	treeKey(c, tea.KeySpace)
+	runTreeTestCmd(c, treeKey(c, tea.KeySpace))
 	ck.Nil(treeKey(c, 'X'), "no RPC to open confirmation")
 	ck.StrContains(c.View().Content, "delete 2 marked memories? y/n", "count shown")
 	treeKey(c, 'n')
@@ -381,8 +375,8 @@ func TestTreeBrowserBusyDropsEditReadAndCloseDropsMutationReply(t *testing.T) {
 	_, next = c.Update(verifyResult)
 	ck.Nil(next, "old mutation reply cannot refresh reopened browser")
 	ck.Require().Eq(1, len(s.verifies), "one verify RPC")
-	ck.Eq("work", s.verifies[0].GetPath(), "selected path verified")
-	ck.Eq("a", s.verifies[0].GetName(), "selected name verified")
+	ck.Eq("work.a", s.verifies[0].GetPath(), "selected path verified")
+
 }
 
 func TestTreeBrowserMoveFilterAndCloseKeys(t *testing.T) {
@@ -391,17 +385,17 @@ func TestTreeBrowserMoveFilterAndCloseKeys(t *testing.T) {
 	s.moveSource = "a"
 	treeKey(c, 'm')
 	ck.Require().NotNil(c.treePrompt, "move asks for destination")
-	c.treePrompt.input.SetValue("archive/item")
+	c.treePrompt.input.SetValue("archive.item")
 	cmd := treeKey(c, tea.KeyEnter)
 	ck.Require().NotNil(cmd, "move issued")
 	_, refresh := c.Update(cmd())
 	c.Update(refresh())
 	ck.Require().Eq(1, len(s.moves), "one move submitted")
 	move := s.moves[0]
-	ck.Eq("work", move.GetFromPath(), "selected source path")
-	ck.Eq("a", move.GetFromName(), "selected source name")
-	ck.Eq("archive", move.GetToPath(), "typed destination path")
-	ck.Eq("item", move.GetToName(), "typed destination name")
+	ck.Eq("work.a", move.GetFromPath(), "selected source path")
+
+	ck.Eq("archive.item", move.GetToPath(), "typed destination path")
+
 	ck.Require().NotNil(move.ExpectSourceId, "move guard explicitly present")
 	ck.Eq("a", move.GetExpectSourceId(), "move guard from selected memory")
 	ck.Eq(1, s.moved, "guarded move succeeds when identity matches")
@@ -435,8 +429,12 @@ func TestTreeBrowserMoveFilterAndCloseKeys(t *testing.T) {
 func treeMemoryIDs(b *treeBrowser) []string {
 	var ids []string
 	for _, row := range b.rows {
-		if row.memory != nil {
-			ids = append(ids, row.id)
+		if row.hasMemory() {
+			id := row.id
+			if id == "" {
+				id = recall.Leaf(row.path)
+			}
+			ids = append(ids, id)
 		}
 	}
 	return ids
@@ -451,13 +449,13 @@ func TestTreeBrowserPagesCompositeLevelsOnMovement(t *testing.T) {
 			for i := range paths {
 				paths[i] = &rafikiv1.MemoryPath{Path: fmt.Sprintf("p%03d", i), Memories: 7}
 			}
-			full := make([]*rafikiv1.MemoryRow, memoryTreePageSize)
+			full := make([]*rafikiv1.MemoryPath, memoryTreePageSize)
 			for i := range full {
-				full[i] = &rafikiv1.MemoryRow{Id: fmt.Sprintf("m%03d", i), Name: fmt.Sprintf("m%03d", i)}
+				full[i] = &rafikiv1.MemoryPath{Path: fmt.Sprintf("m%03d", i), Memory: true, Memories: 1}
 			}
 			s := &treeTestControl{pathPage: func(q *rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse {
 				if q.GetPrefix() == "p000" {
-					return &rafikiv1.MemoryPathsResponse{Memories: []*rafikiv1.MemoryRow{{Id: "child", Path: "p000"}}}
+					return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "p000." + "child", Memory: true, Memories: 1}}}
 				}
 				switch q.GetPageToken() {
 				case "":
@@ -465,14 +463,14 @@ func TestTreeBrowserPagesCompositeLevelsOnMovement(t *testing.T) {
 				case first:
 					return &rafikiv1.MemoryPathsResponse{NextPageToken: second}
 				default:
-					return &rafikiv1.MemoryPathsResponse{Memories: full}
+					return &rafikiv1.MemoryPathsResponse{Paths: full}
 				}
 			}}
 			c := openTreeTestCockpit(t, s)
 			ck.Eq(1, len(s.pathCalls), "one root open")
 			c.Update(treeKey(c, 'l')())
 			ck.Nil(treeKey(c, 'j'), "navigate into the expanded branch before walking root siblings")
-			ck.Eq("child", c.tree.current().id, "move reaches nested leaf")
+			ck.Eq("p000.child", c.tree.current().path, "move reaches nested leaf")
 			for range size - searchPrefetch - 2 {
 				ck.Nil(treeKey(c, 'j'), "outside root prefetch window")
 			}
@@ -493,7 +491,7 @@ func TestTreeBrowserPagesCompositeLevelsOnMovement(t *testing.T) {
 			for range searchPrefetch + memoryTreePageSize + 2 {
 				ck.Nil(treeKey(c, 'j'), "terminal token prevents further request")
 			}
-			ck.Eq("m199", c.tree.current().id, "cursor reaches last leaf")
+			ck.Eq("m199", c.tree.current().path, "cursor reaches last leaf")
 			ck.False(strings.Contains(c.View().Content, " more"), "no N-more rows, even when scrolled")
 		})
 	}
@@ -518,12 +516,12 @@ func TestTreeBrowserFilterModes(t *testing.T) {
 				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("filter missing"))
 			}
 			if q.GetPageToken() == "" {
-				return &rafikiv1.MemoryTreeResponse{FiltersApplied: true, Memories: []*rafikiv1.MemoryRow{{Id: mode, Path: "work", Name: mode}}, NextPageToken: "next:" + mode}, nil
+				return &rafikiv1.MemoryTreeResponse{FiltersApplied: true, Memories: []*rafikiv1.MemoryRow{{Id: mode, Path: "work" + "." + mode}}, NextPageToken: "next:" + mode}, nil
 			}
 			if q.GetPageToken() != "next:"+mode {
 				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("wrong continuation"))
 			}
-			return &rafikiv1.MemoryTreeResponse{FiltersApplied: true, Memories: []*rafikiv1.MemoryRow{{Id: mode + "-deep", Path: "work.folded.deep", Name: mode + "-deep", VerifiedAt: timestamppb.Now(), ReadAt: timestamppb.Now()}}}, nil
+			return &rafikiv1.MemoryTreeResponse{FiltersApplied: true, Memories: []*rafikiv1.MemoryRow{{Id: mode + "-deep", Path: "work.folded.deep" + "." + mode + "-deep", VerifiedAt: timestamppb.Now(), ReadAt: timestamppb.Now()}}}, nil
 		},
 	}
 	c := openTreeTestCockpit(t, s)
@@ -587,7 +585,7 @@ func TestTreeBrowserFilterTransitionsDropSupersededPages(t *testing.T) {
 			if q.GetExpiredOnly() {
 				return &rafikiv1.MemoryTreeResponse{FiltersApplied: true, Memories: []*rafikiv1.MemoryRow{{Id: "old", Path: q.GetPath()}}, NextPageToken: "old-" + q.GetPath()}, nil
 			}
-			return &rafikiv1.MemoryTreeResponse{FiltersApplied: true, Memories: []*rafikiv1.MemoryRow{{Id: q.GetPath() + "-result", Path: q.GetPath() + ".folded", Name: "match"}}}, nil
+			return &rafikiv1.MemoryTreeResponse{FiltersApplied: true, Memories: []*rafikiv1.MemoryRow{{Id: q.GetPath() + "-result", Path: q.GetPath() + ".folded" + "." + "match"}}}, nil
 		},
 	}
 	c := openTreeTestCockpit(t, s)
@@ -635,25 +633,24 @@ func TestTreeBrowserFilterTransitionsDropSupersededPages(t *testing.T) {
 	ck.Eq(0, len(s.expected)+len(s.bulk)+len(s.moves), "no read navigation issues mutations")
 }
 
-func TestTreeBrowserTruncatedPreviewFetchesFullDetailSeparately(t *testing.T) {
+func TestTreeBrowserMemoryNodeFetchesFullDetailSeparately(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	body := "actual complete legacy body\n" + strings.Repeat("x", 20000)
 	s := &treeTestControl{
 		paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 1}},
-		rows:  []*rafikiv1.MemoryRow{{Id: "a", Path: "work", Name: "legacy", Body: "preview only", Truncated: true, Size: int32(len(body))}},
-		fresh: &rafikiv1.MemoryRow{Id: "a", Path: "work", Name: "legacy", Body: body, Size: int32(len(body))},
+		rows:  []*rafikiv1.MemoryRow{{Id: "a", Path: "work.legacy", Body: "preview only", Truncated: true, Size: int32(len(body))}},
+		fresh: &rafikiv1.MemoryRow{Id: "a", Path: "work.legacy", Body: body, Size: int32(len(body))},
 	}
 	c := openTreeTestCockpit(t, s)
 	c.Update(treeKey(c, 'l')())
 	treeKey(c, 'j')
-	ck.StrContains(c.View().Content, "Truncated preview", "legacy outline labeled as truncated")
-	ck.StrContains(c.View().Content, fmt.Sprintf("Size: %d bytes", len(body)), "reports full byte size")
+	ck.StrContains(c.View().Content, "work.legacy", "selection shows the key before loading detail")
 	ck.Eq(0, s.gets, "selection alone does not fetch detail")
 	c.Update(treeKey(c, tea.KeyEnter)())
 	ck.Eq(1, s.gets, "explicit open uses GetMemory")
 	ck.Eq(body, c.tree.opened.GetBody(), "full detail installed")
 	ck.False(strings.Contains(c.View().Content, "Truncated preview"), "full detail uses no preview label")
-	ck.True(c.tree.current().memory.GetTruncated(), "full body never replaces cached outline")
+	ck.Nil(c.tree.current().memory, "full body is not cached in the node listing")
 }
 
 func TestTreeBrowserMoveRejectsReplacementWithoutRetry(t *testing.T) {
@@ -662,7 +659,7 @@ func TestTreeBrowserMoveRejectsReplacementWithoutRetry(t *testing.T) {
 	s.moveSource = "a"
 	treeKey(c, 'm')
 	ck.Require().NotNil(c.treePrompt, "move captures selected row")
-	c.treePrompt.input.SetValue("archive/item")
+	c.treePrompt.input.SetValue("archive.item")
 	s.moveSource = "replacement"
 	cmd := treeKey(c, tea.KeyEnter)
 	ck.Require().NotNil(cmd, "submit move")
@@ -711,7 +708,7 @@ func TestTreeBrowserRepeatedPageTokenStops(t *testing.T) {
 		if q.GetPrefix() == "" {
 			return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 2}}}
 		}
-		return &rafikiv1.MemoryPathsResponse{Memories: []*rafikiv1.MemoryRow{{Id: "partial", Path: "work"}}, NextPageToken: "cycle"}
+		return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work." + "partial", Memory: true, Memories: 1}}, NextPageToken: "cycle"}
 	}}
 	c := openTreeTestCockpit(t, s)
 	c.Update(treeKey(c, tea.KeyEnter)())
@@ -740,13 +737,12 @@ func TestTreeBrowserChildLevelContinuesFromPathsThroughLeaves(t *testing.T) {
 		switch q.GetPageToken() {
 		case "":
 			return &rafikiv1.MemoryPathsResponse{
-				Paths:    []*rafikiv1.MemoryPath{{Path: "work.virtual", Memories: 49}, {Path: "work.deep.invalid"}, {Path: "workshop.foreign"}},
-				Memories: []*rafikiv1.MemoryRow{{Id: "one", Path: "work"}, {Id: "wrong-parent", Path: ""}}, NextPageToken: "leaf-phase",
+				Paths: []*rafikiv1.MemoryPath{{Path: "work.virtual", Memories: 49}, {Path: "work.deep.invalid"}, {Path: "workshop.foreign"}, {Path: "work.one", Memory: true, Memories: 1}, {Path: "wrong-parent", Memory: true, Memories: 1}}, NextPageToken: "leaf-phase",
 			}
 		case "leaf-phase":
-			return &rafikiv1.MemoryPathsResponse{Memories: []*rafikiv1.MemoryRow{{Id: "two", Path: "work"}}, NextPageToken: "tail"}
+			return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work." + "two", Memory: true, Memories: 1}}, NextPageToken: "tail"}
 		default:
-			return &rafikiv1.MemoryPathsResponse{Memories: []*rafikiv1.MemoryRow{{Id: "three", Path: "work"}}}
+			return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work." + "three", Memory: true, Memories: 1}}}
 		}
 	}}
 	c := openTreeTestCockpit(t, s)
@@ -762,10 +758,10 @@ func TestTreeBrowserChildLevelContinuesFromPathsThroughLeaves(t *testing.T) {
 	ck.Nil(treeKey(c, 'j'), "same level's leaf cannot duplicate the pending RPC")
 	_, next = c.Update(more())
 	ck.Nil(next, "leaf continuation with another token does not chain")
-	ck.Eq("one", c.tree.current().id, "append preserves selected ID")
+	ck.Eq("work.one", c.tree.current().path, "append preserves selected path")
 	more = treeKey(c, 'j')
 	ck.Require().NotNil(more, "moving onto a leaf at the end continues the same level")
-	ck.Eq("two", c.tree.current().id, "selection remains in child level")
+	ck.Eq("work.two", c.tree.current().path, "selection remains in child level")
 	_, next = c.Update(more())
 	ck.Nil(next, "terminal page dispatches nothing")
 	ck.EqDeep([]string{"one", "two", "three"}, treeMemoryIDs(c.tree), "leaf pages append in wire order")
@@ -784,10 +780,10 @@ func TestTreeBrowserDropsContinuationAfterCollapseAndReopen(t *testing.T) {
 			return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 2}}}
 		}
 		if q.GetPageToken() == "" {
-			return &rafikiv1.MemoryPathsResponse{Memories: []*rafikiv1.MemoryRow{{Id: "first", Path: "work"}}, NextPageToken: "next"}
+			return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work." + "first", Memory: true, Memories: 1}}, NextPageToken: "next"}
 		}
 		continuations++
-		return &rafikiv1.MemoryPathsResponse{Memories: []*rafikiv1.MemoryRow{{Id: fmt.Sprintf("reply-%d", continuations), Path: "work"}}}
+		return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work." + fmt.Sprintf("reply-%d", continuations), Memory: true, Memories: 1}}}
 	}}
 	c := openTreeTestCockpit(t, s)
 	c.Update(treeKey(c, 'l')())
@@ -852,124 +848,22 @@ func TestTreeBrowserRootFailureStaysVisibleWithLoadedRows(t *testing.T) {
 	ck.False(strings.Contains(c.View().Content, "Root listing incomplete"), "fresh listing clears warning")
 }
 
-func TestTreeBrowserTimeModesPagePathsWithoutHiddenPreviews(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	paths := make([]*rafikiv1.MemoryPath, memoryTreePageSize)
-	for i := range paths {
-		paths[i] = &rafikiv1.MemoryPath{Path: fmt.Sprintf("p%03d", i)}
-	}
-	s := &treeTestControl{
-		pathPage: func(q *rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse {
-			switch {
-			case q.GetPrefix() == "p199":
-				return &rafikiv1.MemoryPathsResponse{
-					Paths:    []*rafikiv1.MemoryPath{{Path: "p199.child"}},
-					Memories: []*rafikiv1.MemoryRow{{Id: "visible-in-all", Path: "p199"}}, NextPageToken: "direct-only",
-				}
-			case q.GetPageToken() == "":
-				return &rafikiv1.MemoryPathsResponse{Paths: paths, NextPageToken: "ambiguous-composite"}
-			default:
-				return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "p200"}}, Memories: []*rafikiv1.MemoryRow{{Id: "root-memory"}}}
-			}
-		},
-		pathsOnly: func(q *rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse {
-			if q.GetPageToken() == "" {
-				return &rafikiv1.MemoryPathsResponse{Paths: paths, NextPageToken: "paths-next"}
-			}
-			return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "p200"}}}
-		},
-	}
+func TestTreeBrowserFilteredModeKeepsNodeContinuation(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := &treeTestControl{pathPage: func(q *rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse {
+		if q.GetPageToken() == "" {
+			return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 1}}, NextPageToken: "next-node"}
+		}
+		return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "user", Memories: 1}}}
+	}}
 	c := openTreeTestCockpit(t, s)
-	c.Update(treeKey(c, 'f')())
-	for range len(paths) - searchPrefetch - 2 {
-		ck.Nil(treeKey(c, 'j'), "outside threshold stays quiet")
-	}
-	more := treeKey(c, 'j')
-	ck.Require().NotNil(more, "qualifying move can find more child paths")
-	ck.Nil(treeKey(c, 'j'), "one pending paths-only query")
-	_, after := c.Update(more())
-	ck.Nil(after, "prefix replay never drains")
-	ck.Eq(memoryTreePageSize, len(c.tree.rows), "already loaded paths not duplicated")
-	more = treeKey(c, 'j')
-	ck.Require().NotNil(more, "next movement continues paths-only walk")
-	_, after = c.Update(more())
-	ck.Nil(after, "paths-only completion never drains")
-	ck.Require().Eq(3, len(s.pathCalls), "one composite root and two paths-only calls")
-	for i, token := range []string{"", "paths-next"} {
-		q := s.pathCalls[i+1]
-		ck.False(q.GetIncludeMemories(), "time mode cannot fetch hidden direct previews")
-		ck.Eq("", q.GetPrefix(), "root level")
-		ck.Eq(token, q.GetPageToken(), "paths-only token never borrows composite token")
-	}
-	ck.Eq(memoryTreePageSize+1, len(c.tree.rows), "legitimate child navigation completed")
-	for range searchPrefetch {
-		ck.Nil(treeKey(c, 'j'), "known terminal paths-only walk needs no more reads")
-	}
-	ck.Eq("p200", c.tree.current().path, "new path can be selected")
-	for range 2 {
-		c.Update(treeKey(c, 'f')())
-	}
-	ck.Nil(treeKey(c, 'f'), "cycle back to All")
-	more = treeKey(c, 'k')
-	ck.Require().NotNil(more, "All resumes composite pages")
-	c.Update(more())
-	ck.Eq("ambiguous-composite", s.pathCalls[3].GetPageToken(), "All reuses its own cursor")
-	ck.True(s.pathCalls[3].GetIncludeMemories(), "All requests previews")
-	ck.Eq(memoryTreePageSize+2, len(c.tree.rows), "All merges paths without duplicates and installs preview")
-
-	c.Update(treeKey(c, 'l')())
-	c.Update(treeKey(c, 'f')())
-	ck.Nil(treeKey(c, 'j'), "known direct phase at the selected child level issues no path RPC")
-	ck.Eq("p199.child", c.tree.current().path, "child path, not a hidden preview")
-	ck.Eq(5, len(s.pathCalls), "no direct phase or redundant paths-only query")
-}
-
-func TestTreeBrowserPathsOnlyFailureStaysVisibleWithLoadedRows(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	const token = "more-paths-only"
-	s := &treeTestControl{
-		pathErrors: map[string]error{token: connect.NewError(connect.CodeUnavailable, errors.New("child paths unavailable"))},
-		pathPage: func(q *rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse {
-			if q.GetPrefix() == "" {
-				return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work"}}}
-			}
-			return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work.a"}}, NextPageToken: "composite-next"}
-		},
-		pathsOnly: func(*rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse {
-			return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "work.a"}, {Path: "work.b"}}, NextPageToken: token}
-		},
-	}
-	c := openTreeTestCockpit(t, s)
-	c.Update(treeKey(c, 'l')())
-	c.Update(treeKey(c, 'f')())
-	first := treeKey(c, 'j')
-	ck.Require().NotNil(first, "time mode can page visible child paths")
-	_, after := c.Update(first())
-	ck.Nil(after, "paths-only first page does not chain")
-	more := treeKey(c, 'j')
-	ck.Require().NotNil(more, "move to newly loaded path requests one continuation")
-	ck.Eq("work.b", c.tree.current().path, "paths-only page contributed an accepted row")
-	_, after = c.Update(more())
-	ck.Nil(after, "failed paths-only continuation does not auto-retry")
-	ck.StrContains(c.notice, "child paths unavailable", "real continuation error surfaces")
-	ck.Require().Eq(4, len(s.pathCalls), "root, composite child, paths-only first and failed continuation")
-	q := s.pathCalls[3]
-	ck.False(q.GetIncludeMemories(), "continuation excludes direct previews")
-	ck.Eq("work", q.GetPrefix(), "owning child level")
-	ck.Eq(token, q.GetPageToken(), "paths-only continuation token")
-
-	c.noticeUntil = time.Now().Add(-time.Minute)
-	c.Update(tickMsg{})
-	ck.Eq("", c.notice, "transient notice expired")
-	ck.Eq(treeExpired, c.tree.mode, "still in a time mode")
-	view := c.View().Content
-	ck.StrContains(view, "!- work", "owning path remains marked incomplete")
-	ck.Eq("work.b", c.tree.current().path, "accepted paths-only row keeps its cursor")
-	ck.StrContains(view, "+ b", "accepted paths-only row remains visible")
-	ck.Nil(treeKey(c, 'j'), "qualifying edge key cannot retry the failed token")
-	ck.Eq(4, len(s.pathCalls), "no retry on response, tick, or later movement")
-	ck.Nil(treeKey(c, 'h'), "return to owning path without fetching")
-	ck.StrContains(c.View().Content, "Memory listing incomplete; refresh in All mode", "owning path explains how to refresh")
+	runTreeTestCmd(c, treeKey(c, 'f'))
+	cmd := treeKey(c, 'j')
+	ck.NotNil(cmd)
+	runTreeTestCmd(c, cmd)
+	ck.Len(s.pathCalls, 2)
+	ck.Eq("next-node", s.pathCalls[1].GetPageToken())
+	ck.Len(c.tree.rows, 2)
 }
 
 func TestTreeBrowserPrefetchUsesOnlyCursorLevelSiblings(t *testing.T) {
@@ -986,7 +880,7 @@ func TestTreeBrowserPrefetchUsesOnlyCursorLevelSiblings(t *testing.T) {
 			}
 			paths := make([]*rafikiv1.MemoryPath, count)
 			for i := range paths {
-				paths[i] = &rafikiv1.MemoryPath{Path: fmt.Sprintf("p%02d", i)}
+				paths[i] = &rafikiv1.MemoryPath{Path: fmt.Sprintf("p%02d", i), Memories: 1}
 			}
 			s := &treeTestControl{pathPage: func(q *rafikiv1.MemoryPathsRequest) *rafikiv1.MemoryPathsResponse {
 				if q.GetPageToken() != "" {
@@ -995,12 +889,12 @@ func TestTreeBrowserPrefetchUsesOnlyCursorLevelSiblings(t *testing.T) {
 				if q.GetPrefix() == "" {
 					return &rafikiv1.MemoryPathsResponse{Paths: paths, NextPageToken: "root-next"}
 				}
-				return &rafikiv1.MemoryPathsResponse{Memories: []*rafikiv1.MemoryRow{{Id: "child-leaf", Path: "p00"}}, NextPageToken: childToken}
+				return &rafikiv1.MemoryPathsResponse{Paths: []*rafikiv1.MemoryPath{{Path: "p00.child-leaf", Memory: true, Memories: 1}}, NextPageToken: childToken}
 			}}
 			c := openTreeTestCockpit(t, s)
 			c.Update(treeKey(c, 'l')())
 			more := treeKey(c, 'j')
-			ck.Eq("child-leaf", c.tree.current().id, "cursor on leaf")
+			ck.Eq("p00.child-leaf", c.tree.current().path, "cursor on leaf")
 			if childToken == "" {
 				ck.Nil(more, "terminal child cannot borrow the nearby root token")
 			} else {
@@ -1058,4 +952,74 @@ func TestTreeBrowserDropsAllContinuationAcrossFilterSwitch(t *testing.T) {
 	ck.NotNil(c.tree.nodes["reply2"], "current All continuation reaches the tree")
 	ck.Require().Eq(3, len(s.pathCalls), "only root and the two explicit continuations")
 	ck.Eq("root-next", s.pathCalls[2].GetPageToken(), "retry uses original opaque token")
+}
+
+func TestTreeBrowserNodeBothMemoryAndPrefix(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a := assert.NewAborting(t)
+	s := &treeTestControl{
+		paths: []*rafikiv1.MemoryPath{
+			{Path: "work", Memories: 3}, {Path: "work.notes", Memory: true, Memories: 3},
+			{Path: "work.notes.one", Memory: true, Memories: 1}, {Path: "work.notes.two", Memory: true, Memories: 1},
+		},
+		fresh: &rafikiv1.MemoryRow{Path: "work.notes", Id: "parent", Body: "parent memory"},
+	}
+	c := openTreeTestCockpit(t, s)
+	runTreeTestCmd(c, treeKey(c, tea.KeyRight))
+	treeKey(c, 'j')
+	a.Eq("work.notes", c.tree.current().path)
+	a.Len(c.tree.rows, 2)
+	runTreeTestCmd(c, treeKey(c, tea.KeyEnter))
+	a.Eq("parent memory", c.tree.opened.GetBody())
+	a.Len(s.pathCalls, 2, "opening did not expand")
+	runTreeTestCmd(c, treeKey(c, tea.KeyRight))
+	a.Eq("work.notes", s.pathCalls[2].GetPrefix())
+	a.Eq("parent memory", c.tree.opened.GetBody(), "expanding keeps the selected memory open")
+	a.Len(c.tree.rows, 4, "one row for the parent plus two descendants")
+	treeKey(c, 'D')
+	a.Eq(int64(3), c.treeAsk.count, "subtree guard includes the node's own memory")
+}
+
+func TestTreeBrowserNoSlashInRows(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a := assert.NewAborting(t)
+	const key = "child.noncanonical.x"
+	s := &treeTestControl{
+		paths: []*rafikiv1.MemoryPath{{Path: "child", Memories: 1}, {Path: "child.noncanonical", Memories: 1}},
+		rows:  []*rafikiv1.MemoryRow{{Id: "legacy", Path: key, Body: "legacy body"}},
+	}
+	c := openTreeTestCockpit(t, s)
+	for range 2 {
+		runTreeTestCmd(c, treeKey(c, tea.KeyRight))
+		treeKey(c, 'j')
+	}
+	a.Eq(key, c.tree.current().path)
+	a.StrContains(c.tree.rowText(c.tree.current()), "x")
+	a.NotStrContains(c.tree.rowText(c.tree.current()), "/")
+	a.StrContains(c.tree.detailView(80, 20), key)
+	runTreeTestCmd(c, treeKey(c, tea.KeyEnter))
+	a.Eq("legacy body", c.tree.opened.GetBody())
+	treeKey(c, 'd')
+	a.StrContains(c.treeAsk.prompt(), key)
+	runTreeTestCmd(c, treeKey(c, 'y'))
+	a.EqDeep([][]string{{"legacy"}}, s.bulk)
+}
+
+func TestNewMemoryPromptRefusesSlash(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a := assert.NewAborting(t)
+	s := &treeTestControl{}
+	c := openTreeTestCockpit(t, s)
+	treeKey(c, 'n')
+	c.treePrompt.input.SetValue("projects.rafiki/note")
+	a.Nil(treeKey(c, tea.KeyEnter))
+	a.StrContains(c.notice, "dots, not slashes")
+	a.NotNil(c.treePrompt)
+	c.treePrompt.input.SetValue("projects.rafiki")
+	a.Nil(treeKey(c, tea.KeyEnter))
+	a.StrContains(c.notice, "namespace")
+	a.Len(s.put, 0)
 }

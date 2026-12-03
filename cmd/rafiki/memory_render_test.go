@@ -27,8 +27,8 @@ func TestMemoryRenderCLIPreviewProfiles(t *testing.T) {
 		return connect.NewResponse(&pb.RenderMemoryResponse{
 			Text: " byte-exact\n", Stats: &pb.MemoryRenderStats{AutoLoadBudgetBytes: 32768, OmittedCount: 5},
 			Candidates: []*pb.MemoryProjectCandidate{{Slug: "project", Rule: "mapping", Detail: "fixture\x1b[2K"}},
-			Entries:    []*pb.MemoryRenderEntry{{Path: "user.auto-load", Name: memoryCLIEscapedName, Section: "auto-load", Bytes: 15, Omitted: true}},
-			Pending:    []*pb.PendingMemory{{Path: "user.auto-load", Name: "pending-only" + memoryCLIEscapedName, Id: "proposal", PendingBody: "pending-metadata"}},
+			Entries:    []*pb.MemoryRenderEntry{{Path: "user.auto-load" + "." + memoryCLIEscapedName, Section: "auto-load", Bytes: 15, Omitted: true}},
+			Pending:    []*pb.PendingMemory{{Path: "user.auto-load.pending-only" + memoryCLIEscapedName, Id: "proposal", PendingBody: "pending-metadata"}},
 		}), nil
 	})
 	t.Setenv(paths.ExecutorName, "real-executor")
@@ -59,7 +59,7 @@ func TestMemoryRenderCLIPreviewProfiles(t *testing.T) {
 		if tc.pending {
 			c.True(strings.HasPrefix(out, "Hypothetical approval preview; no changes saved."))
 			c.StrContains(out, "\n|  byte-exact\n")
-			c.StrContains(out, `user.auto-load/policy\x1b[2K\u202e spoof`)
+			c.StrContains(out, `user.auto-load.policy\x1b[2K\u202e spoof`)
 			c.NotStrContains(out, "\x1b")
 			c.NotStrContains(out, "\u202e")
 			c.StrContains(out, "Total omissions counted: 5 (more may exist)")
@@ -199,7 +199,7 @@ func TestMemoryRenderCLIEscapesDiagnosticsButNotRawRender(t *testing.T) {
 	stub, dir := memoryRenderPromptFixtureWithReply(t, 5, func(req *pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error) {
 		resp := &pb.RenderMemoryResponse{Text: unsafe, Stats: &pb.MemoryRenderStats{AutoLoadBudgetBytes: 32768, TotalBytes: int64(len(unsafe))}}
 		if req.GetIncludePending() {
-			resp.Pending = []*pb.PendingMemory{{Id: "proposal", Path: "user.auto-load", Name: `actual "quoted" \x1b`, PendingBody: unsafe}}
+			resp.Pending = []*pb.PendingMemory{{Id: "proposal", Path: "user.auto-load" + "." + `actual "quoted" \x1b`, PendingBody: unsafe}}
 		}
 		return connect.NewResponse(resp), nil
 	})
@@ -224,7 +224,7 @@ func TestMemoryRenderCLIEscapesDiagnosticsButNotRawRender(t *testing.T) {
 			c.StrContains(out, fmt.Sprintf("\nTotal bytes: %d / 0\n", len(unsafe)))
 			c.NotStrContains(out, "\nPending:")
 		} else {
-			c.True(strings.HasSuffix(out, "\n"+`Pending: "user.auto-load/actual \"quoted\" \\x1b" ("proposal", save)`+"\n"))
+			c.True(strings.HasSuffix(out, "\n"+`Pending: "user.auto-load.actual \"quoted\" \\x1b" ("proposal", save)`+"\n"))
 			c.NotStrContains(out, "\nTotal bytes:")
 		}
 		c.NotStrContains(out, "\nPending: \"fake/path\"")

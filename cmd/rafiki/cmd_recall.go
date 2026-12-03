@@ -159,14 +159,11 @@ func emitRecallHits(w io.Writer, hits []*rafikiv1.RecallHit, mode outputMode, us
 	}
 }
 
-// recallWhere renders the WHERE cell: a memory's path/name, else a
+// recallWhere renders the WHERE cell: a memory's full key, else a
 // conversation's repo·name (repo omitted when unknown), else "-".
 func recallWhere(h *rafikiv1.RecallHit) string {
 	if h.GetPath() != "" {
-		if h.GetName() == "" {
-			return h.GetPath()
-		}
-		return h.GetPath() + "/" + h.GetName()
+		return h.GetPath()
 	}
 	name := h.GetConversationName()
 	if name == "" {

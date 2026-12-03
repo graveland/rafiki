@@ -2268,11 +2268,11 @@ func (c *Cockpit) treeReadCmd(q treeRead) tea.Cmd {
 		switch q.kind {
 		case treePaths:
 			resp, err := client.MemoryPaths(ctx, connect.NewRequest(&rafikiv1.MemoryPathsRequest{
-				Prefix: q.path, Children: true, IncludeMemories: !q.pathsOnly, Limit: memoryTreePageSize, PageToken: q.token,
+				Prefix: q.path, Children: true, Limit: memoryTreePageSize, PageToken: q.token,
 			}))
 			r.err = err
 			if err == nil {
-				r.paths, r.leaves, r.next = resp.Msg.GetPaths(), resp.Msg.GetMemories(), resp.Msg.GetNextPageToken()
+				r.paths, r.next = resp.Msg.GetPaths(), resp.Msg.GetNextPageToken()
 			}
 		case treeFiltered:
 			wire := &rafikiv1.MemoryTreeRequest{
@@ -2306,11 +2306,11 @@ func (c *Cockpit) treeReadCmd(q treeRead) tea.Cmd {
 				r.leaves, r.next = resp.Msg.GetMemories(), resp.Msg.GetNextPageToken()
 			}
 		case treeDetail:
-			resp, err := client.GetMemory(ctx, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: q.path, Name: q.name}))
+			resp, err := client.GetMemory(ctx, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: q.path}))
 			r.err = err
 			if err == nil {
 				r.memory = resp.Msg.GetMemory()
-				if r.memory.GetId() != q.id {
+				if r.memory.GetId() == "" || r.memory.GetPath() != q.path || q.id != "" && r.memory.GetId() != q.id {
 					r.err = fmt.Errorf("memory was replaced; press r to refresh")
 				}
 			}
@@ -2352,6 +2352,9 @@ func (c *Cockpit) applyTreeRead(msg treeReadMsg) tea.Cmd {
 	if msg.result.request.edit && !c.treeBusy && !c.treeDraft.busy && c.treeDraft.edit == nil && c.treePrompt == nil && c.treeAsk == nil {
 		row := msg.result.memory
 		return tea.Batch(follow, c.startTreeEditor(treeEdit{base: row, body: row.GetBody()}))
+	}
+	if q.action != "" && !c.treeBusy && !c.treeDraft.busy && !c.treeDraft.discardAsk && c.treeDraft.fresh == nil && c.treePrompt == nil && c.treeAsk == nil && c.tree.panel == nil {
+		return tea.Batch(follow, c.treeMemoryAction(q.action, c.tree.current()))
 	}
 	return follow
 }
@@ -2557,10 +2560,12 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 		switch {
 		case line.task != nil:
 			req = b.taskDetail()
-		case line.node != nil && b.filtering():
+		case k == "enter" && line.node != nil && b.filtering():
 			req = b.openFilter(now, false)
-		default:
+		case k == "enter" && line.hasMemory():
 			req = b.open(false)
+		default:
+			req = b.expand()
 		}
 		if n := line.node; n != nil {
 			if n.expanded && b.ledgers[line.path] != nil && (!n.tasks.loaded || n.tasks.failed || n.tasks.stale) && n.tasks.pending == 0 {
@@ -2583,7 +2588,7 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 		if c.treeDraft.edit != nil {
 			return c.reopenTreeEdit(*c.treeDraft.edit)
 		}
-		if line.memory != nil && b.opened.GetId() == line.id {
+		if line.hasMemory() && b.opened != nil {
 			return c.startTreeEditor(treeEdit{base: b.opened, body: b.opened.GetBody()})
 		}
 		req = b.open(true)
@@ -2592,17 +2597,21 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			c.setNotice("save or discard the retained memory draft first")
 			return nil
 		}
-		if line.path == "" {
-			return c.promptTree("new key", "New memory (path/name): ", "")
+		prefix := line.path
+		if line.hasMemory() && !line.node.expandable() {
+			prefix = treeParent(prefix)
 		}
-		return c.promptTree("new name", "Memory name: ", "")
+		if prefix != "" {
+			prefix += "."
+		}
+		return c.promptTree("new key", "New memory path: ", prefix)
 	case "u":
 		if c.treeDraft.edit != nil {
 			c.setNotice("save or discard the retained memory draft first")
 			return nil
 		}
-		if line.memory != nil {
-			if b.opened.GetId() == line.id {
+		if line.hasMemory() {
+			if b.opened != nil {
 				return c.promptTreeExpiry(b.opened, "")
 			}
 			req = b.open(false)
@@ -2615,23 +2624,12 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			return c.promptTree("task scope", "Project ledger path: ", "")
 		}
 		return c.promptTreeRootTask(line.path)
-	case "m":
-		if line.memory != nil {
-			return c.promptTree("move", "Move to path/name: ", line.path+"/"+line.memory.GetName())
-		}
 	case "v":
-		if line.memory != nil {
+		if line.hasMemory() {
 			return c.mutateTreeSelection(line, "verify")
 		}
-	case "d":
-		if line.filtered && !b.pruneReady() {
-			c.setNotice("filtered listing is incomplete; finish the read or refresh before deleting")
-			return nil
-		}
-		if line.memory != nil {
-			one := line
-			c.treeAsk = &treeAsk{one: &one}
-		}
+	case "m", "d", "space":
+		return c.treeMemoryAction(k, line)
 	case "D":
 		if b.meta != "" {
 			c.setNotice("use Space and X to prune metadata matches, or clear the predicate to delete a subtree")
@@ -2639,14 +2637,6 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		if line.node != nil && line.path != "" {
 			c.treeAsk = &treeAsk{path: line.path, count: line.node.total}
-		}
-	case "space":
-		if line.memory != nil {
-			if _, marked := b.marked[line.id]; marked {
-				delete(b.marked, line.id)
-			} else {
-				b.marked[line.id] = line.treeSelection
-			}
 		}
 	case "X":
 		if b.filtering() && !b.pruneReady() {
@@ -2672,8 +2662,11 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 			}
 			slices.Sort(ids)
 			visible := 0
-			for _, row := range b.rows {
-				if _, marked := b.marked[row.id]; marked {
+			for _, id := range ids {
+				mark := b.marked[id]
+				if slices.ContainsFunc(b.rows, func(row treeLine) bool {
+					return row.hasMemory() && row.path == mark.path && (row.id == "" || row.id == id)
+				}) {
 					visible++
 				}
 			}
@@ -2723,12 +2716,46 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 	return extra
 }
 
+// Resolve UUIDs from an explicit detail read before offering ID-guarded actions.
+func (c *Cockpit) treeMemoryAction(action string, line treeLine) tea.Cmd {
+	b := c.tree
+	if !line.hasMemory() {
+		return nil
+	}
+	if action == "d" && line.filtered && !b.pruneReady() {
+		c.setNotice("filtered listing is incomplete; finish the read or refresh before deleting")
+		return nil
+	}
+	if line.id == "" && b.opened.GetPath() == line.path {
+		line.id = b.opened.GetId()
+	}
+	if line.id == "" {
+		q := b.open(false)
+		q.action = action
+		return c.treeReadCmd(*q)
+	}
+	switch action {
+	case "d":
+		c.treeAsk = &treeAsk{one: &line}
+	case "m":
+		cmd := c.promptTree("move", "Move to memory path: ", line.path)
+		c.treePrompt.target = line
+		return cmd
+	case "space":
+		if _, marked := b.marked[line.id]; marked {
+			delete(b.marked, line.id)
+		} else {
+			b.marked[line.id] = line.treeSelection
+		}
+	}
+	return nil
+}
+
 func (c *Cockpit) mutateTreeSelection(line treeLine, verb string) tea.Cmd {
 	client := c.client
-	name := line.memory.GetName()
 	return c.treeMutation(func(ctx context.Context) treeMutationResult {
 		if verb == "verify" {
-			_, err := client.VerifyMemory(ctx, connect.NewRequest(&rafikiv1.VerifyMemoryRequest{Path: line.path, Name: name}))
+			_, err := client.VerifyMemory(ctx, connect.NewRequest(&rafikiv1.VerifyMemoryRequest{Path: line.path}))
 			return treeMutationResult{err: err, notice: "memory verified"}
 		}
 		resp, err := client.DeleteMemories(ctx, connect.NewRequest(&rafikiv1.DeleteMemoriesRequest{Ids: []string{line.id}}))
@@ -2741,7 +2768,7 @@ func (c *Cockpit) mutateTreeSelection(line treeLine, verb string) tea.Cmd {
 		if resp.Msg.GetDeleted() == 0 {
 			return treeMutationResult{err: fmt.Errorf("memory changed; press r to refresh")}
 		}
-		return treeMutationResult{retire: []string{line.id}, notice: "memory deleted"}
+		return treeMutationResult{retire: []string{line.id}, notice: "deleted " + line.path}
 	})
 }
 
@@ -2795,7 +2822,7 @@ func (c *Cockpit) handleTreePrompt(msg tea.KeyPressMsg) tea.Cmd {
 			return c.submitTreeMeta(p)
 		case "task scope":
 			scope := strings.TrimSpace(p.input.Value())
-			if err := recall.ValidWritePath(scope); err != nil {
+			if err := recall.ValidLedgerScope(scope); err != nil {
 				c.treePrompt = p
 				c.setNotice(err.Error())
 				return nil
@@ -2812,33 +2839,34 @@ func (c *Cockpit) handleTreePrompt(msg tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
+func validTreeMemoryPath(path string) error {
+	if strings.Contains(path, "/") {
+		return errors.New("memory paths use dots, not slashes (/)")
+	}
+	return recall.ValidWritePath(path)
+}
+
 func (c *Cockpit) submitTreeKey(p *treePrompt) tea.Cmd {
 	line := p.target
-	path, name := line.path, p.input.Value()
-	if p.kind != "new name" {
-		path, name, _ = strings.Cut(name, "/")
-	}
-	if err := recall.ValidWritePath(path); err != nil {
-		c.setNotice(err.Error())
-		return nil
-	}
-	if err := recall.ValidName(name); err != nil {
+	path := p.input.Value()
+	if err := validTreeMemoryPath(path); err != nil {
+		c.treePrompt = p
 		c.setNotice(err.Error())
 		return nil
 	}
 	if p.kind != "move" {
-		return c.startTreeEditor(treeEdit{base: &rafikiv1.MemoryRow{Path: path, Name: name}, create: true})
+		return c.startTreeEditor(treeEdit{base: &rafikiv1.MemoryRow{Path: path}, create: true})
 	}
 	client := c.client
 	return c.treeMutation(func(ctx context.Context) treeMutationResult {
 		_, err := client.MoveMemory(ctx, connect.NewRequest(&rafikiv1.MoveMemoryRequest{
-			FromPath: line.path, FromName: line.memory.GetName(), ToPath: path, ToName: name,
+			FromPath: line.path, ToPath: path,
 			ExpectSourceId: &line.id,
 		}))
 		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
 			return treeMutationResult{err: fmt.Errorf("memory move source changed; press r to refresh")}
 		}
-		return treeMutationResult{err: err, retire: []string{line.id}, notice: "memory moved"}
+		return treeMutationResult{err: err, retire: []string{line.id}, notice: "moved " + line.path + " to " + path}
 	})
 }
 

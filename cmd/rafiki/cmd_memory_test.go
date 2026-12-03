@@ -49,7 +49,7 @@ func TestMemoryCLIFlags(t *testing.T) {
 		err := root.Execute()
 		return out.String(), err
 	}
-	out, err := run("put", "project", "note", "--body", "body", "--meta", `{"x":1}`, "--expect-version", "1", "--expect-memory-id", "test-id", "--valid-until", "2027-01-02T03:04:05Z", "-J")
+	out, err := run("put", "project.note", "--body", "body", "--meta", `{"x":1}`, "--expect-version", "1", "--expect-memory-id", "test-id", "--valid-until", "2027-01-02T03:04:05Z", "-J")
 	ck.NoError(err, "%s", out)
 	guard := (<-stub.requests).(memoryCLIWrite)
 	ck.Eq("PutMemoryGuarded", guard.method)
@@ -62,20 +62,20 @@ func TestMemoryCLIFlags(t *testing.T) {
 	var saved pb.PutMemoryResponse
 	ck.NoError(protojson.Unmarshal([]byte(out), &saved))
 	ck.Eq(int64(7), saved.GetMemory().GetVersion())
-	_, err = run("put", "project", "note", "--body", "body", "--expect-version", "0")
+	_, err = run("put", "project.note", "--body", "body", "--expect-version", "0")
 	ck.NoError(err)
 	create := (<-stub.requests).(memoryCLIWrite)
 	ck.Eq("PutMemoryGuarded", create.method)
 	ck.NotNil(create.req.ExpectVersion)
 	ck.Eq(int64(0), create.req.GetExpectVersion())
-	_, err = run("put", "project", "note", "--body", "body", "--expect-version", "7")
+	_, err = run("put", "project.note", "--body", "body", "--expect-version", "7")
 	ck.NoError(err)
 	versionOnly, ok := (<-stub.requests).(memoryCLIWrite)
 	ck.True(ok, "version-only writes must not use the legacy route")
 	ck.Eq("PutMemoryGuarded", versionOnly.method)
 	ck.Eq(int64(7), versionOnly.req.GetExpectVersion())
 	ck.Nil(versionOnly.req.ExpectMemoryId)
-	_, err = run("put", "project", "note", "--body", "body")
+	_, err = run("put", "project.note", "--body", "body")
 	ck.NoError(err)
 	put = (<-stub.requests).(*pb.PutMemoryRequest)
 	ck.Eq((*int64)(nil), put.ExpectVersion)
@@ -104,7 +104,7 @@ func TestMemoryCLIFlags(t *testing.T) {
 	for i, name := range []string{"first", "second"} {
 		var row pb.MemoryRow
 		ck.NoError(protojson.Unmarshal(memoryList[i], &row))
-		ck.Eq(name, row.GetName())
+		ck.Eq("child."+name, row.GetPath())
 		if i == 0 {
 			ck.True(row.GetTruncated())
 			ck.Eq(int32(3200011), row.GetSize())
@@ -122,11 +122,10 @@ func TestMemoryCLIFlags(t *testing.T) {
 	var pathPage pb.MemoryPathsResponse
 	ck.NoError(protojson.Unmarshal([]byte(out), &pathPage))
 	ck.Eq("next", pathPage.GetNextPageToken())
-	_, err = run("edit", "child.legacy", "note", "--old", "delete this", "--new=", "-j")
+	_, err = run("edit", "child.legacy.note", "--old", "delete this", "--new=", "-j")
 	ck.NoError(err)
 	edit := (<-stub.requests).(*pb.EditMemoryRequest)
-	ck.Eq("child.legacy", edit.GetPath())
-	ck.Eq("note", edit.GetName())
+	ck.Eq("child.legacy.note", edit.GetPath())
 	ck.Eq("delete this", edit.GetOldString())
 	ck.Eq("", edit.GetNewString())
 	_, err = run("rm", "child")
@@ -166,11 +165,11 @@ func TestMemoryCLIFlags(t *testing.T) {
 		argv     []string
 		expected proto.Message
 	}{
-		{[]string{"mv", "from.path", "from-name", "to.path", "to-name"}, &pb.MoveMemoryRequest{FromPath: "from.path", FromName: "from-name", ToPath: "to.path", ToName: "to-name"}},
-		{[]string{"mv", "from.path", "from-name", "to.path", "to-name", "--expect-source-id=01234567-89ab-cdef-0123-456789abcdef"}, &pb.MoveMemoryRequest{FromPath: "from.path", FromName: "from-name", ToPath: "to.path", ToName: "to-name", ExpectSourceId: new("01234567-89ab-cdef-0123-456789abcdef")}},
-		{[]string{"cp", "other.path", "other-name", "copy.path", "copy-name"}, &pb.CopyMemoryRequest{FromPath: "other.path", FromName: "other-name", ToPath: "copy.path", ToName: "copy-name"}},
-		{[]string{"append", "path", "name", "body"}, &pb.AppendMemoryRequest{Path: "path", Name: "name", Text: "body"}},
-		{[]string{"verify", "verify.path", "verify-name"}, &pb.VerifyMemoryRequest{Path: "verify.path", Name: "verify-name"}},
+		{[]string{"mv", "from.path.from-name", "to.path.to-name"}, &pb.MoveMemoryRequest{FromPath: "from.path.from-name", ToPath: "to.path.to-name"}},
+		{[]string{"mv", "from.path.from-name", "to.path.to-name", "--expect-source-id=01234567-89ab-cdef-0123-456789abcdef"}, &pb.MoveMemoryRequest{FromPath: "from.path.from-name", ToPath: "to.path.to-name", ExpectSourceId: new("01234567-89ab-cdef-0123-456789abcdef")}},
+		{[]string{"cp", "other.path.other-name", "copy.path.copy-name"}, &pb.CopyMemoryRequest{FromPath: "other.path.other-name", ToPath: "copy.path.copy-name"}},
+		{[]string{"append", "path.name", "body"}, &pb.AppendMemoryRequest{Path: "path.name", Text: "body"}},
+		{[]string{"verify", "verify.path.verify-name"}, &pb.VerifyMemoryRequest{Path: "verify.path.verify-name"}},
 		{[]string{"paths", "my.prefix", "--depth=2"}, &pb.MemoryPathsRequest{Prefix: "my.prefix", Depth: 2}},
 	} {
 		out, err := run(tc.argv...)
@@ -202,7 +201,7 @@ func (s *memoryCLIStub) PutMemory(_ context.Context, req *connect.Request[pb.Put
 }
 
 func memoryCLIResponse(req *pb.PutMemoryRequest) *connect.Response[pb.PutMemoryResponse] {
-	return connect.NewResponse(&pb.PutMemoryResponse{Memory: &pb.MemoryRow{Path: req.GetPath(), Name: req.GetName(), Version: 7}})
+	return connect.NewResponse(&pb.PutMemoryResponse{Memory: &pb.MemoryRow{Path: req.GetPath(), Version: 7}})
 }
 
 func (s *memoryCLIStub) MemoryTree(_ context.Context, req *connect.Request[pb.MemoryTreeRequest]) (*connect.Response[pb.MemoryTreeResponse], error) {
@@ -212,7 +211,7 @@ func (s *memoryCLIStub) MemoryTree(_ context.Context, req *connect.Request[pb.Me
 		if req.Msg.GetPageToken() != "" {
 			name, next = "second", ""
 		}
-		row := &pb.MemoryRow{Name: name}
+		row := &pb.MemoryRow{Path: "child." + name}
 		if next != "" {
 			row.Body, row.Truncated, row.Size, row.TruncationHint = "first line", true, 3200011, "Open with GetMemory"
 		}
@@ -339,14 +338,14 @@ func TestMemoryRenderPromptFallsBackOnLongLookupError(t *testing.T) {
 		if req.GetFacts() != nil || len(req.GetFactsError()) > 1024 || req.GetFactsError() == "" {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("expected bounded lookup failure"))
 		}
-		return connect.NewResponse(&pb.RenderMemoryResponse{Text: "Project: none (user memories only).\n\nuser/note: user hook"}), nil
+		return connect.NewResponse(&pb.RenderMemoryResponse{Text: "Project: none (user memories only).\n\nuser.note: user hook"}), nil
 	})
 	private := "/private/" + strings.Repeat("path-component/", 150) + "dummy-secret"
 	out, stderr, err := runMemoryRenderPrompt(dir, func(context.Context, string) (*pb.MemoryProjectFacts, error) {
 		return nil, &os.PathError{Op: "stat", Path: private, Err: os.ErrNotExist}
 	})
 	ck.NoError(err)
-	ck.Eq("Project: none (user memories only).\n\nuser/note: user hook", out)
+	ck.Eq("Project: none (user memories only).\n\nuser.note: user hook", out)
 	ck.Eq("", stderr)
 	ck.Eq("could not gather workspace project facts", (<-stub.requests).GetFactsError())
 }
@@ -388,8 +387,8 @@ esac
 
 func TestMemoryRenderPromptFallsBackOnTooManyRemotes(t *testing.T) {
 	ck := assert.NewAborting(t)
-	const userBlock = "Project: none (user memories only).\n\nuser/note: user hook"
-	const projectBlock = "Project: sample\n\nuser/note: user hook\nproject/note: project hook"
+	const userBlock = "Project: none (user memories only).\n\nuser.note: user hook"
+	const projectBlock = "Project: sample\n\nuser.note: user hook\nproject.note: project hook"
 	const remoteURL = "https://example.test/sample.git"
 	const maxRemotes = 1024
 	stub, dir := memoryRenderPromptFixtureWithReply(t, 2, func(req *pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error) {
@@ -445,8 +444,8 @@ func TestMemoryRenderPromptFallsBackOnTooManyRemotes(t *testing.T) {
 }
 
 func TestMemoryRenderPromptFallsBackOnInvalidUTF8(t *testing.T) {
-	const userBlock = "Project: none (user memories only).\n\nuser/note: user hook"
-	const projectBlock = "Project: sample\n\nuser/note: user hook\nproject/note: project hook"
+	const userBlock = "Project: none (user memories only).\n\nuser.note: user hook"
+	const projectBlock = "Project: sample\n\nuser.note: user hook\nproject.note: project hook"
 	const remoteURL = "https://example.test/sample.git"
 	const diagnostic = "workspace project facts contain invalid UTF-8"
 	reply := func(req *pb.RenderMemoryRequest) (*connect.Response[pb.RenderMemoryResponse], error) {

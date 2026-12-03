@@ -42,7 +42,7 @@ reads the index.`,
 
 func newMemoryTreeCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "tree <path>",
+		Use:   "tree <prefix>",
 		Short: "List your memories under a dot-separated path",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -118,16 +118,16 @@ func memoryTimeFlag(cmd *cobra.Command, flag string) (*timestamppb.Timestamp, er
 
 func newMemoryGetCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "get <path> <name>",
+		Use:   "get <path>",
 		Short: "Print one memory's body",
-		Args:  cobra.ExactArgs(2),
+		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ep, err := newConnectEndpoint(cmd)
 			if err != nil {
 				return err
 			}
 			resp, err := ep.control().GetMemory(cmdCtx(cmd),
-				connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: args[0], Name: args[1]}))
+				connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: args[0]}))
 			if err != nil {
 				return diagnoseConnectError(err, ep.describe)
 			}
@@ -150,14 +150,14 @@ func newMemoryGetCmd() *cobra.Command {
 func newMemoryPutCmd() *cobra.Command {
 	var body, file, meta string
 	cmd := &cobra.Command{
-		Use:   "put <path> <name> [--body TEXT | --file PATH | stdin]",
+		Use:   "put <path> [--body TEXT | --file PATH | stdin]",
 		Short: "Save a memory; the body comes from --body, --file, or stdin",
-		Args:  cobra.ExactArgs(2),
+		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, _, err := outputOpts(cmd); err != nil {
 				return err
 			}
-			req, err := memoryPutRequest(cmd, args[0], args[1], body, file, meta)
+			req, err := memoryPutRequest(cmd, args[0], body, file, meta)
 			if err != nil {
 				return err
 			}
@@ -193,7 +193,7 @@ func newMemoryPutCmd() *cobra.Command {
 // memoryPutRequest builds the put request, resolving the body the way preset
 // put resolves its spec file: --body wins, then --file ("-" = stdin), else
 // stdin. Extracted so body resolution is testable without a daemon.
-func memoryPutRequest(cmd *cobra.Command, path, name, body, file, meta string) (*rafikiv1.PutMemoryRequest, error) {
+func memoryPutRequest(cmd *cobra.Command, path, body, file, meta string) (*rafikiv1.PutMemoryRequest, error) {
 	if body != "" && file != "" {
 		return nil, fmt.Errorf("--body and --file are mutually exclusive")
 	}
@@ -224,11 +224,16 @@ func memoryPutRequest(cmd *cobra.Command, path, name, body, file, meta string) (
 	if meta != "" && !json.Valid([]byte(meta)) {
 		return nil, fmt.Errorf("--meta is not valid JSON")
 	}
-	req := &rafikiv1.PutMemoryRequest{Path: path, Name: name, Body: body, MetaJson: meta}
+	req := &rafikiv1.PutMemoryRequest{Path: path, Body: body, MetaJson: meta}
 	if cmd.Flags().Changed("expect-version") {
 		version, err := cmd.Flags().GetInt64("expect-version")
 		if err != nil {
 			return nil, err
+		}
+		if version == 0 {
+			if err := recall.ValidWritePath(path); err != nil {
+				return nil, err
+			}
 		}
 		req.ExpectVersion = &version
 	}
@@ -252,23 +257,23 @@ func memoryPutRequest(cmd *cobra.Command, path, name, body, file, meta string) (
 
 func newMemoryDeleteCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "delete <path> <name>",
+		Use:   "delete <path>",
 		Short: "Remove one of your memories from recall results (tombstoned, not destroyed)",
-		Args:  cobra.ExactArgs(2),
+		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ep, err := newConnectEndpoint(cmd)
 			if err != nil {
 				return err
 			}
 			resp, err := ep.control().DeleteMemory(cmdCtx(cmd),
-				connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: args[0], Name: args[1]}))
+				connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: args[0]}))
 			if err != nil {
 				return singleMemoryMutationRPCError(err, ep.describe, inspectMemoryKey)
 			}
 			if resp.Msg.GetReviewDisposition() == rafikiv1.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING {
 				return printMemoryStaged(cmd.OutOrStdout())
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s/%s\n", args[0], args[1])
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s\n", args[0])
 			return err
 		},
 	}
@@ -375,20 +380,20 @@ func memoryStatusCells(m *rafikiv1.RecallStatusResponse) [][2]string {
 }
 
 // emitMemoryRows writes tree's output in the resolved mode: a table of PATH,
-// NAME, UPDATED and the body's first line, or the wire rows as JSON.
+// UPDATED and the body's first line, or the wire rows as JSON.
 func emitMemoryRows(w io.Writer, rows []*rafikiv1.MemoryRow, mode outputMode, useColor bool) error {
 	switch mode {
 	case outputJSON, outputJSONL:
 		return emitProtoRows(w, rows, mode)
 	default:
 		tb := table.New(w, table.Options{Color: useColor})
-		tb.Header(dimHeader(useColor, "PATH", "NAME", "UPDATED", "BODY")...)
+		tb.Header(dimHeader(useColor, "PATH", "UPDATED", "BODY")...)
 		for _, r := range rows {
 			preview := firstLineOf(r.GetBody(), 80)
 			if r.GetTruncated() {
 				preview = fmt.Sprintf("%s [truncated, %d bytes; use rafiki memory get]", preview, r.GetSize())
 			}
-			tb.Row(r.GetPath(), r.GetName(), formatSavedAt(r.GetUpdatedAt()), preview)
+			tb.Row(r.GetPath(), formatSavedAt(r.GetUpdatedAt()), preview)
 		}
 		return tb.Render()
 	}
@@ -428,7 +433,7 @@ func emitMemoryMutation(cmd *cobra.Command, resp memoryMutationResponse, verb st
 		return printMemoryStaged(cmd.OutOrStdout())
 	}
 	row := resp.GetMemory()
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s %s/%s\n", verb, row.GetPath(), row.GetName())
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", verb, row.GetPath())
 	return err
 }
 
@@ -469,9 +474,13 @@ func newMemoryPathsCmd() *cobra.Command {
 				return emitProtoRows(w, resp.Msg.GetPaths(), mode)
 			}
 			tb := table.New(w, table.Options{Color: color})
-			tb.Header(dimHeader(color, "PATH", "MEMORIES", "TASKS", "UPDATED")...)
+			tb.Header(dimHeader(color, "PATH", "MEMORY", "MEMORIES", "TASKS", "UPDATED")...)
 			for _, p := range resp.Msg.GetPaths() {
-				tb.Row(p.GetPath(), strconv.Itoa(int(p.GetMemories())), strconv.Itoa(int(p.GetTasks())), formatSavedAt(p.GetUpdatedAt()))
+				marker := "-"
+				if p.GetMemory() {
+					marker = "yes"
+				}
+				tb.Row(p.GetPath(), marker, strconv.Itoa(int(p.GetMemories())), strconv.Itoa(int(p.GetTasks())), formatSavedAt(p.GetUpdatedAt()))
 			}
 			if err := tb.Render(); err != nil {
 				return err
@@ -516,9 +525,9 @@ func memoryMutationCmd[Request, Response any, Result interface {
 
 func newMemoryEditCmd() *cobra.Command {
 	var oldString, newString string
-	cmd := memoryMutationCmd("edit <path> <name> --old TEXT --new TEXT", "Replace one exact, unique substring", "edited", 2, inspectMemoryKey,
+	cmd := memoryMutationCmd("edit <path> --old TEXT --new TEXT", "Replace one exact, unique substring", "edited", 1, inspectMemoryKey,
 		func(args []string) *rafikiv1.EditMemoryRequest {
-			return &rafikiv1.EditMemoryRequest{Path: args[0], Name: args[1], OldString: oldString, NewString: newString}
+			return &rafikiv1.EditMemoryRequest{Path: args[0], OldString: oldString, NewString: newString}
 		},
 		rafikiv1connect.ControlClient.EditMemory)
 	cmd.Flags().StringVar(&oldString, "old", "", "text to replace (must occur exactly once)")
@@ -529,26 +538,26 @@ func newMemoryEditCmd() *cobra.Command {
 }
 
 func newMemoryAppendCmd() *cobra.Command {
-	return memoryMutationCmd("append <path> <name> <text>", "Append text to a memory", "appended", 3, inspectMemoryKey,
+	return memoryMutationCmd("append <path> <text>", "Append text to a memory", "appended", 2, inspectMemoryKey,
 		func(args []string) *rafikiv1.AppendMemoryRequest {
-			return &rafikiv1.AppendMemoryRequest{Path: args[0], Name: args[1], Text: args[2]}
+			return &rafikiv1.AppendMemoryRequest{Path: args[0], Text: args[1]}
 		},
 		rafikiv1connect.ControlClient.AppendMemory)
 }
 
 func newMemoryVerifyCmd() *cobra.Command {
-	return memoryMutationCmd("verify <path> <name>", "Confirm a memory is still accurate", "verified", 2, inspectMemoryKey,
+	return memoryMutationCmd("verify <path>", "Confirm a memory is still accurate", "verified", 1, inspectMemoryKey,
 		func(args []string) *rafikiv1.VerifyMemoryRequest {
-			return &rafikiv1.VerifyMemoryRequest{Path: args[0], Name: args[1]}
+			return &rafikiv1.VerifyMemoryRequest{Path: args[0]}
 		},
 		rafikiv1connect.ControlClient.VerifyMemory)
 }
 
 func newMemoryMoveCmd() *cobra.Command {
 	var sourceID string
-	cmd := memoryMutationCmd("mv <from-path> <from-name> <to-path> <to-name>", "Move a memory to an unused key", "moved to", 4, inspectTransferKeys,
+	cmd := memoryMutationCmd("mv <from-path> <to-path>", "Move a memory to an unused key", "moved to", 2, inspectTransferKeys,
 		func(args []string) *rafikiv1.MoveMemoryRequest {
-			req := &rafikiv1.MoveMemoryRequest{FromPath: args[0], FromName: args[1], ToPath: args[2], ToName: args[3]}
+			req := &rafikiv1.MoveMemoryRequest{FromPath: args[0], ToPath: args[1]}
 			if sourceID != "" {
 				req.ExpectSourceId = &sourceID
 			}
@@ -556,21 +565,23 @@ func newMemoryMoveCmd() *cobra.Command {
 		},
 		rafikiv1connect.ControlClient.MoveMemory)
 	cmd.Flags().StringVar(&sourceID, "expect-source-id", "", "only move the displayed source memory UUID")
-	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
+	cmd.PreRunE = func(cmd *cobra.Command, args []string) error {
 		if cmd.Flags().Changed("expect-source-id") && sourceID == "" {
 			return fmt.Errorf("--expect-source-id must not be empty when supplied")
 		}
-		return nil
+		return recall.ValidWritePath(args[1])
 	}
 	return cmd
 }
 
 func newMemoryCopyCmd() *cobra.Command {
-	return memoryMutationCmd("cp <from-path> <from-name> <to-path> <to-name>", "Copy a memory to an unused key", "copied to", 4, inspectTransferKeys,
+	cmd := memoryMutationCmd("cp <from-path> <to-path>", "Copy a memory to an unused key", "copied to", 2, inspectTransferKeys,
 		func(args []string) *rafikiv1.CopyMemoryRequest {
-			return &rafikiv1.CopyMemoryRequest{FromPath: args[0], FromName: args[1], ToPath: args[2], ToName: args[3]}
+			return &rafikiv1.CopyMemoryRequest{FromPath: args[0], ToPath: args[1]}
 		},
 		rafikiv1connect.ControlClient.CopyMemory)
+	cmd.PreRunE = func(_ *cobra.Command, args []string) error { return recall.ValidWritePath(args[1]) }
+	return cmd
 }
 
 func newMemoryRemoveCmd() *cobra.Command {

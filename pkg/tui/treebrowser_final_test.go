@@ -86,8 +86,8 @@ func TestTreeBrowserMetadataPrune(t *testing.T) {
 	for _, legacy := range []string{"", "first", "continuation"} {
 		t.Run("legacy="+legacy, func(t *testing.T) {
 			ck := assert.NewAborting(t)
-			match := &pb.MemoryRow{Id: "match", Name: "match", Path: "work.folded"}
-			other := &pb.MemoryRow{Id: "other", Name: "other", Path: "work"}
+			match := &pb.MemoryRow{Id: "match", Path: "work.folded.match"}
+			other := &pb.MemoryRow{Id: "other", Path: "work.other"}
 			const predicate = `{"tag":"prune"}`
 			s := &treeTestControl{paths: []*pb.MemoryPath{{Path: "work", Memories: 2}}, rows: []*pb.MemoryRow{other}}
 			s.page = func(q *pb.MemoryTreeRequest) (*pb.MemoryTreeResponse, error) {
@@ -293,7 +293,7 @@ func TestTreeBrowserGuardedWritesRefuseLegacyDaemon(t *testing.T) {
 	for _, kind := range []string{"body", "expiry", "create"} {
 		t.Run(kind, func(t *testing.T) {
 			ck := assert.NewAborting(t)
-			base := &pb.MemoryRow{Id: "original", Version: 1, Path: "work", Name: "note", Body: "original"}
+			base := &pb.MemoryRow{Id: "original", Version: 1, Path: "work.note", Body: "original"}
 			s := &legacyTreeMemoryServer{live: &pb.MemoryRow{Id: "replacement", Version: 1, Body: "replacement"}}
 			_, handler := rafikiv1connect.NewControlHandler(s)
 			mux := http.NewServeMux()
@@ -307,7 +307,7 @@ func TestTreeBrowserGuardedWritesRefuseLegacyDaemon(t *testing.T) {
 				edit.body = base.GetBody()
 				edit.expiry = &treeExpiry{value: timestamppb.New(time.Unix(2000000000, 0))}
 			case "create":
-				edit.base = &pb.MemoryRow{Path: base.Path, Name: base.Name}
+				edit.base = &pb.MemoryRow{Path: base.Path}
 				edit.create = true
 			}
 			c.Update(c.saveTreeEdit(edit)())

@@ -263,7 +263,7 @@ func (c *Cockpit) refreshStaleTree(msg treeLiveTick, now time.Time) tea.Cmd {
 				cmds = append(cmds, c.refreshTreePage(treeRead{kind: treePaths, path: path}))
 			} else {
 				n.expanded = false
-				n.level.retirePending()
+				n.level.treePage.retirePending()
 				n.tasks.retirePending()
 			}
 		}
@@ -286,7 +286,7 @@ func (c *Cockpit) refreshStaleTree(msg treeLiveTick, now time.Time) tea.Cmd {
 	}
 	line := b.current()
 	if line.task != nil && live.affects(line.path+".tasks."+line.taskRef, true) ||
-		line.memory != nil && (b.opened != nil || b.reading) && live.affects(line.path, false) {
+		line.hasMemory() && (b.opened != nil || b.reading) && live.affects(line.path, false) {
 		cmds = append(cmds, c.refreshTreeDetail())
 	}
 	clear(live.paths)
@@ -326,8 +326,6 @@ func (c *Cockpit) refreshTreePage(q treeRead) tea.Cmd {
 		p = &n.level.treePage
 		if q.kind == treeTasks {
 			p = &n.tasks.treePage
-		} else if p.pending == 0 {
-			n.level.pathsOnly.retirePending()
 		}
 	}
 	// Keep the in-flight request's sequence so its snapshot can paint.
@@ -336,7 +334,6 @@ func (c *Cockpit) refreshTreePage(q treeRead) tea.Cmd {
 		p.dirty = true
 		return nil
 	}
-	q.pathsOnly = false
 	return c.treeReadCmd(b.replacePage(p, q))
 }
 
@@ -353,7 +350,10 @@ func (c *Cockpit) refreshTreeDetail() tea.Cmd {
 	if line.task != nil {
 		q.path = line.path + ".tasks." + line.taskRef
 	} else {
-		q.kind, q.path, q.name, q.id = treeDetail, line.path, line.memory.GetName(), line.id
+		q.kind, q.path, q.id = treeDetail, line.path, line.id
+		if b.opened.GetPath() == line.path {
+			q.id = b.opened.GetId()
+		}
 	}
 	return c.treeReadCmd(q)
 }

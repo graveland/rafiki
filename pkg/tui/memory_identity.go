@@ -44,7 +44,7 @@ func (c *Cockpit) readMemoryIdentity(slug string) tea.Cmd {
 	p, client := c.tree.panel, c.client
 	p.identitySlug = slug
 	return c.memoryPanelCmd(false, func(ctx context.Context) func() tea.Cmd {
-		r, err := client.GetMemory(ctx, connect.NewRequest(&pb.GetMemoryRequest{Path: "projects." + slug, Name: "identity"}))
+		r, err := client.GetMemory(ctx, connect.NewRequest(&pb.GetMemoryRequest{Path: "projects." + slug + ".identity"}))
 		return func() tea.Cmd {
 			value := memoryIdentityMappings{Dirs: []string{}, Remotes: []string{}}
 			if err != nil && connect.CodeOf(err) != connect.CodeNotFound {
@@ -269,7 +269,7 @@ func memoryRenderLines(p *memoryPanel, width int) []string {
 		if e.GetOmitted() {
 			omitted = " (omitted)"
 		}
-		rows = append(rows, memoryPanelWrap(fmt.Sprintf("%s %s/%s: %d B%s", e.GetSection(), e.GetPath(), e.GetName(), e.GetBytes(), omitted), width)...)
+		rows = append(rows, memoryPanelWrap(fmt.Sprintf("%s %s: %d B%s", e.GetSection(), e.GetPath(), e.GetBytes(), omitted), width)...)
 	}
 	return rows
 }
@@ -296,7 +296,7 @@ func (c *Cockpit) openMemoryTreeMove(line treeLine) tea.Cmd {
 	p := &memoryPanel{mode: "move"}
 	c.tree.panel = p
 	return c.promptMemoryField("Move "+line.path+" to subtree: ", "", func(dest string) tea.Cmd {
-		if recall.ValidWritePath(dest) != nil || dest == line.path || strings.HasPrefix(dest, line.path+".") || strings.HasPrefix(line.path, dest+".") {
+		if recall.ValidLedgerScope(dest) != nil || dest == line.path || strings.HasPrefix(dest, line.path+".") || strings.HasPrefix(line.path, dest+".") {
 			p.status = "Destination must be a valid, non-overlapping subtree"
 			return nil
 		}

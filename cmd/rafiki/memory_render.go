@@ -300,12 +300,12 @@ func printMemoryRenderDiagnostics(out io.Writer, result *rafikiv1.RenderMemoryRe
 			if e.GetOmitted() {
 				status = "omitted"
 			}
-			fmt.Fprintf(&b, "Entry: %s %s: %d bytes (%s)\n", quoteMemoryDisplay(e.GetSection()), quoteMemoryDisplay(e.GetPath()+"/"+e.GetName()), e.GetBytes(), status)
+			fmt.Fprintf(&b, "Entry: %s %s: %d bytes (%s)\n", quoteMemoryDisplay(e.GetSection()), quoteMemoryDisplay(e.GetPath()), e.GetBytes(), status)
 		}
 	}
 	if includePending {
 		for _, p := range result.GetPending() {
-			fmt.Fprintf(&b, "Pending: %s (%s, %s)\n", quoteMemoryDisplay(p.GetPath()+"/"+p.GetName()), quoteMemoryDisplay(p.GetId()), memoryProposalKind(p))
+			fmt.Fprintf(&b, "Pending: %s (%s, %s)\n", quoteMemoryDisplay(p.GetPath()), quoteMemoryDisplay(p.GetId()), memoryProposalKind(p))
 		}
 	}
 	_, err := io.WriteString(out, b.String())

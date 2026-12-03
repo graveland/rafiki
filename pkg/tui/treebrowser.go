@@ -51,25 +51,11 @@ func (p *treePage) finish(r *treeReadResult) {
 
 type treeLevel struct {
 	treePage
-	children      []string
-	leaves        []*rafikiv1.MemoryRow
-	pathsOnly     treePage
-	pathsComplete bool
-}
-
-func (l *treeLevel) retirePending() {
-	l.treePage.retirePending()
-	l.pathsOnly.retirePending()
-}
-
-func (l *treeLevel) incomplete(mode treeFilter) bool {
-	if mode == treeAll {
-		return l.failed
-	}
-	return !l.pathsComplete && (l.pathsOnly.failed || l.failed)
+	children []string
 }
 
 type treeNode struct {
+	memory    bool
 	total     int64
 	taskTotal int32
 	tasks     treeTaskLevel
@@ -78,9 +64,21 @@ type treeNode struct {
 	level     treeLevel
 }
 
+func (n *treeNode) expandable() bool {
+	if n == nil {
+		return false
+	}
+	own := int64(0)
+	if n.memory {
+		own = 1
+	}
+	return n.total > own || n.taskTotal > 0
+}
+
 type treeFilterView struct {
-	query treeRead
-	level treeLevel
+	query   treeRead
+	level   treeLevel
+	matches []*rafikiv1.MemoryRow
 }
 
 type treeSelection struct {
@@ -98,6 +96,10 @@ type treeLine struct {
 	filtered bool
 }
 
+func (l treeLine) hasMemory() bool {
+	return l.memory != nil || l.node != nil && l.node.memory
+}
+
 type treeReadKind int
 
 const (
@@ -109,15 +111,15 @@ const (
 )
 
 type treeRead struct {
-	kind                    treeReadKind
-	gen, seq                uint64
-	path, name, id          string
-	edit, expiry, pathsOnly bool
-	meta                    string
-	mode                    treeFilter
-	cutoff                  time.Time
-	token                   string
-	replace                 bool
+	kind             treeReadKind
+	gen, seq         uint64
+	path, id, action string
+	edit, expiry     bool
+	meta             string
+	mode             treeFilter
+	cutoff           time.Time
+	token            string
+	replace          bool
 }
 
 type treeReadResult struct {
@@ -236,9 +238,6 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 		return false
 	}
 	page := &level.treePage
-	if q.pathsOnly {
-		page = &level.pathsOnly
-	}
 	if page.pending == 0 || page.pending != q.seq {
 		return false
 	}
@@ -257,7 +256,9 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 	}
 	if q.replace {
 		*page = treePage{}
-		level.leaves = nil
+		if q.kind == treeFiltered {
+			b.filtered.matches = nil
+		}
 		if q.kind == treePaths {
 			keep := make(map[string]bool, len(r.paths))
 			for _, row := range r.paths {
@@ -268,7 +269,7 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 					b.removeBranch(child)
 				}
 			}
-			level.children, level.pathsOnly, level.pathsComplete = nil, treePage{}, false
+			level.children = nil
 		}
 	}
 	if r.next != "" {
@@ -278,9 +279,6 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 		page.seen[r.next] = true
 	}
 	page.loaded, page.failed, page.next = true, false, r.next
-	if q.kind == treePaths && (r.next == "" || (!q.pathsOnly && len(r.leaves) != 0)) {
-		level.pathsComplete = true
-	}
 	for _, p := range r.paths {
 		path := p.GetPath()
 		if path == "" || treeParent(path) != q.path {
@@ -293,12 +291,18 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 		} else if !q.replace {
 			continue
 		}
-		n.total, n.taskTotal, n.updated = int64(p.GetMemories()), p.GetTasks(), p.GetUpdatedAt()
+		n.total, n.taskTotal, n.updated, n.memory = int64(p.GetMemories()), p.GetTasks(), p.GetUpdatedAt(), p.GetMemory()
+		if !n.expandable() {
+			n.expanded = false
+			n.level.treePage.retirePending()
+			n.level.stale = true
+			n.tasks.retirePending()
+		}
 		level.children = append(level.children, path)
 	}
 	for _, m := range r.leaves {
-		if !q.pathsOnly && m.GetId() != "" && (m.GetPath() == q.path || (q.kind == treeFiltered && strings.HasPrefix(m.GetPath(), q.path+"."))) {
-			level.leaves = append(level.leaves, m)
+		if q.kind == treeFiltered && m.GetId() != "" && (m.GetPath() == q.path || (q.kind == treeFiltered && strings.HasPrefix(m.GetPath(), q.path+"."))) {
+			b.filtered.matches = append(b.filtered.matches, m)
 		}
 	}
 	b.rebuild()
@@ -341,7 +345,7 @@ func (b *treeBrowser) prepareFilterChange() {
 		if path == "" && !n.level.loaded {
 			continue
 		}
-		n.level.retirePending()
+		n.level.treePage.retirePending()
 		if path != "" && !n.level.loaded {
 			n.expanded = false
 		}
@@ -421,20 +425,13 @@ func (b *treeBrowser) rebuild() {
 			n := b.nodes[path]
 			b.rows = append(b.rows, treeLine{treeSelection: treeSelection{path: path}, node: n, level: level})
 			if f := b.filtered; f != nil && f.query.path == path {
-				for _, m := range f.level.leaves {
+				for _, m := range f.matches {
 					b.rows = append(b.rows, treeLine{treeSelection: treeSelection{path: m.GetPath(), id: m.GetId()}, memory: m, level: &f.level, filtered: true})
 				}
 			}
 			if n.expanded {
 				b.taskLines(path, n)
 				walk(&n.level)
-			}
-		}
-		if !b.filtering() {
-			for _, m := range level.leaves {
-				if b.query == "" || strings.Contains(strings.ToLower(m.GetPath()), b.query) {
-					b.rows = append(b.rows, treeLine{treeSelection: treeSelection{path: m.GetPath(), id: m.GetId()}, memory: m, level: level})
-				}
 			}
 		}
 	}
@@ -449,36 +446,43 @@ func (b *treeBrowser) rebuild() {
 			}
 		}
 	}
-	if b.current().treeSelection != selected {
+	if b.current().treeSelection != selected || (b.opened != nil || b.reading) && !b.current().hasMemory() && b.current().task == nil {
 		b.clearDetail()
 	}
 }
 
 func (b *treeBrowser) open(edit bool) *treeRead {
 	line := b.current()
-	if line.node != nil && !edit {
-		if line.node.expanded || b.mode != treeAll {
-			return nil
-		}
-		n := line.node
-		n.expanded = true
-		b.rebuild()
-		if n.level.stale {
-			q := b.replacePage(&n.level.treePage, treeRead{kind: treePaths, path: line.path})
-			return &q
-		}
-		if !n.level.loaded {
-			q := b.requestPage(&n.level.treePage, treeRead{kind: treePaths, path: line.path})
-			return &q
-		}
+	if !line.hasMemory() {
 		return nil
 	}
-	if line.memory == nil {
-		return nil
+	id := line.id
+	if b.opened.GetPath() == line.path {
+		id = b.opened.GetId()
 	}
 	b.clearDetail()
 	b.reading = true
-	return &treeRead{kind: treeDetail, gen: b.gen, seq: b.detailSeq, path: line.path, name: line.memory.GetName(), id: line.id, edit: edit}
+	return &treeRead{kind: treeDetail, gen: b.gen, seq: b.detailSeq, path: line.path, id: id, edit: edit}
+}
+
+func (b *treeBrowser) expand() *treeRead {
+	line := b.current()
+	n := line.node
+	if !n.expandable() || n.expanded {
+		return nil
+	}
+	n.expanded = true
+	b.rebuild()
+	q := treeRead{kind: treePaths, path: line.path}
+	if n.level.stale {
+		q = b.replacePage(&n.level.treePage, q)
+		return &q
+	}
+	if !n.level.loaded {
+		q = b.requestPage(&n.level.treePage, q)
+		return &q
+	}
+	return nil
 }
 
 func (b *treeBrowser) fold() {
@@ -494,7 +498,7 @@ func (b *treeBrowser) fold() {
 			line.node.expanded = false
 			for path, n := range b.nodes {
 				if path == line.path || strings.HasPrefix(path, line.path+".") {
-					n.level.retirePending()
+					n.level.treePage.retirePending()
 					n.tasks.retirePending()
 					if !n.level.loaded {
 						n.expanded = false
@@ -511,10 +515,10 @@ func (b *treeBrowser) fold() {
 			b.clearDetail()
 			return
 		}
-	} else if line.memory == nil {
-		parent = treeParent(parent)
 	} else if line.filtered {
 		parent = b.filtered.query.path
+	} else {
+		parent = treeParent(parent)
 	}
 	if parent != "" && b.selectLine(treeSelection{path: parent}) {
 		b.clearDetail()
@@ -539,19 +543,6 @@ func (b *treeBrowser) move(delta int) *treeRead {
 		q = b.filtered.query
 	} else if line.node != nil {
 		q.path = treeParent(line.path)
-		if b.filtering() {
-			if level.pathsComplete {
-				return b.prefetchTasks(line)
-			}
-			// Composite tokens are opaque and bound to include_memories. A
-			// full path page can hide the transition to previews, so use a
-			// separate paths-only cursor and deduplicate the shared prefix.
-			q.pathsOnly = true
-			page = &level.pathsOnly
-			if page.loaded || page.failed {
-				available = page.next
-			}
-		}
 	}
 	if !prefetchLevel(available, page.pending != 0, b.cursor, len(b.rows), func(i int) bool {
 		return b.rows[i].level == level
@@ -567,9 +558,25 @@ func (b *treeBrowser) pruneReady() bool {
 	return f != nil && f.level.loaded && !f.level.failed && f.level.pending == 0
 }
 
+func (b *treeBrowser) lineMarked(line treeLine) bool {
+	if !line.hasMemory() {
+		return false
+	}
+	if line.id != "" {
+		_, ok := b.marked[line.id]
+		return ok
+	}
+	for _, mark := range b.marked {
+		if mark.path == line.path {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *treeBrowser) filteredMemoryIDs() map[string]bool {
-	ids := make(map[string]bool, len(b.filtered.level.leaves))
-	for _, row := range b.filtered.level.leaves {
+	ids := make(map[string]bool, len(b.filtered.matches))
+	for _, row := range b.filtered.matches {
 		ids[row.GetId()] = true
 	}
 	return ids

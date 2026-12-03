@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -38,7 +39,7 @@ func (p *treePrompt) update(msg tea.Msg) tea.Cmd {
 
 func (a *treeAsk) prompt() string {
 	if a.one != nil {
-		return fmt.Sprintf("delete %s/%s? d or y = yes, any other key cancels", a.one.path, a.one.memory.GetName())
+		return fmt.Sprintf("delete %s? d or y = yes, any other key cancels", a.one.path)
 	}
 	if a.ids != nil {
 		if a.hidden != 0 {
@@ -59,7 +60,7 @@ func (c *Cockpit) treeView() string {
 		return c.memoryPanelView(width, height)
 	}
 	header := "Memory tree | " + b.pendingBadge()
-	if b.nodes[""].level.incomplete(b.mode) {
+	if b.nodes[""].level.failed {
 		header += " | Root listing incomplete"
 	}
 	header += " | filter: " + b.mode.String()
@@ -125,7 +126,7 @@ func (c *Cockpit) treeFooter() []string {
 		lines = []string{styleMeta.Render("Working…  Esc closes the browser")}
 	default:
 		if edit := c.treeDraft.edit; edit != nil {
-			lines = append(lines, styleWarn.Render(sanitizeControlChars("Unsaved draft: e reopen / q discard | "+edit.base.GetPath()+"/"+edit.base.GetName())))
+			lines = append(lines, styleWarn.Render(sanitizeControlChars("Unsaved draft: e reopen / q discard | "+edit.base.GetPath())))
 		}
 		if c.tree.current().task != nil {
 			lines = append(lines, "e content  s status  N name  b blockers  c release  x drop  + child  a show/hide finished")
@@ -133,7 +134,7 @@ func (c *Cockpit) treeFooter() []string {
 			lines = append(lines, "a show/hide completed and dropped task subtrees")
 		}
 		lines = append(lines,
-			"Enter open  ← fold  e edit  n new  m move  v verify  d delete  D subtree",
+			"Enter open  → expand  ← fold  e edit  n new  m move  v verify  d delete  D subtree",
 			"u expiry  w writer transcript  F metadata  A root task  T name project ledger",
 			"P review  S trash  B render preview  I project identity  M move tree  U reverse move",
 			"Space mark  X delete marked  f filter  / path  PgUp/PgDn read  r refresh  esc/"+c.keys.TreeToggle.Help().Key+" close")
@@ -160,27 +161,26 @@ func (b *treeBrowser) rowText(line treeLine) string {
 		}
 		return indent + mark + taskGlyph(t.GetStatus()) + " " + t.GetHandle() + " " + sanitizeControlChars(strings.SplitN(title, "\n", 2)[0])
 	}
-	if line.memory != nil {
-		mark := " "
-		if _, marked := b.marked[line.id]; marked {
+	label := recall.Leaf(line.path)
+	fold := " "
+	if line.node.expandable() {
+		fold = "+"
+		if line.node.expanded {
+			fold = "-"
+		}
+		if line.node.level.failed || line.node.tasks.failed {
+			fold = "!" + fold
+		}
+	}
+	if line.hasMemory() {
+		mark := "•"
+		if b.lineMarked(line) {
 			mark = "*"
 		}
-		name := line.memory.GetName()
-		if line.filtered {
-			indent = strings.Repeat("  ", strings.Count(b.filtered.query.path, "."))
-			if line.path != b.filtered.query.path {
-				name = strings.TrimPrefix(line.path, b.filtered.query.path+".") + "/" + name
-			}
-		}
-		return indent + "  " + mark + " " + sanitizeControlChars(name)
+		fold += mark
 	}
-	label := line.path[strings.LastIndexByte(line.path, '.')+1:]
-	fold := "+"
-	if line.node.expanded {
-		fold = "-"
-	}
-	if line.node.level.incomplete(b.mode) || line.node.tasks.failed {
-		fold = "!" + fold
+	if line.node == nil || !line.node.expandable() {
+		return fmt.Sprintf("%s%s %s", indent, fold, label)
 	}
 	text := fmt.Sprintf("%s%s %s (%d)", indent, fold, label, line.node.total)
 	if n := line.node.taskTotal; n > 0 {
@@ -208,7 +208,7 @@ func (b *treeBrowser) railView(width, height int) string {
 		switch {
 		case b.nodes[""].level.pending != 0:
 			return "Loading memories…"
-		case b.nodes[""].level.incomplete(b.mode):
+		case b.nodes[""].level.failed:
 			return "Memory listing incomplete; press r to refresh"
 		case b.query != "":
 			return "No matching paths"
@@ -279,12 +279,15 @@ func (b *treeBrowser) detailView(width, height int) string {
 		} else if b.opened == nil {
 			body = "Outline preview (Enter to read full body)\n" + body
 		}
-		text = fmt.Sprintf("%s/%s\nVersion: %d | Size: %d bytes\nCreated: %s\nUpdated: %s\nVerified: %s\nValid until: %s\nRead: %s\nLast writer: %s\nMeta:\n%s\n\n%s",
-			m.GetPath(), m.GetName(), m.GetVersion(), m.GetSize(), treeTimestamp(m.GetCreatedAt()),
+		text = fmt.Sprintf("%s\nVersion: %d | Size: %d bytes\nCreated: %s\nUpdated: %s\nVerified: %s\nValid until: %s\nRead: %s\nLast writer: %s\nMeta:\n%s\n\n%s",
+			m.GetPath(), m.GetVersion(), m.GetSize(), treeTimestamp(m.GetCreatedAt()),
 			treeTimestamp(m.GetUpdatedAt()), treeTimestamp(m.GetVerifiedAt()), treeTimestamp(m.GetValidUntil()),
 			treeTimestamp(m.GetReadAt()), writer, meta, body)
 	case line.node != nil:
 		text = fmt.Sprintf("%s\n%d memories in subtree\nLast update: %s", line.path, line.node.total, treeTimestamp(line.node.updated))
+		if line.hasMemory() {
+			text += "\nEnter to read memory"
+		}
 		if n := line.node; n.taskTotal > 0 {
 			text += fmt.Sprintf("\n%d tasks in subtree", n.taskTotal)
 			if rollup := taskRollup(b.ledgers[line.path]); rollup != "" {
@@ -298,9 +301,9 @@ func (b *treeBrowser) detailView(width, height int) string {
 			}
 		}
 		switch {
-		case line.node.level.pending != 0 || line.node.level.pathsOnly.pending != 0:
+		case line.node.level.pending != 0:
 			text += "\nLoading memories…"
-		case line.node.level.incomplete(b.mode):
+		case line.node.level.failed:
 			text += "\nMemory listing incomplete; refresh in All mode"
 		}
 		if f := b.filtered; f != nil && f.query.path == line.path {
@@ -310,7 +313,7 @@ func (b *treeBrowser) detailView(width, height int) string {
 			case f.level.failed:
 				text += "\nSubtree listing incomplete; press r to refresh"
 			case f.level.loaded && f.level.next == "":
-				text += fmt.Sprintf("\n%d matching memories in subtree", len(f.level.leaves))
+				text += fmt.Sprintf("\n%d matching memories in subtree", len(f.matches))
 			}
 		}
 	default:
@@ -342,7 +345,7 @@ func (b *treeBrowser) taskDetailText(task *rafikiv1.TaskRow) string {
 		text += " loading…"
 	}
 	for _, row := range b.taskMemories {
-		text += "\n" + row.GetPath() + "/" + row.GetName()
+		text += "\n" + row.GetPath()
 	}
 	if b.taskMemoriesNext {
 		text += "\nMore outlines in the task's memory subtree"

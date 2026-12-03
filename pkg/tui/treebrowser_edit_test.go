@@ -37,12 +37,21 @@ func (s *treeTestControl) PutMemoryGuarded(_ context.Context, wire *connect.Requ
 	return connect.NewResponse(&rafikiv1.PutMemoryResponse{}), nil
 }
 
-func (s *treeTestControl) GetMemory(context.Context, *connect.Request[rafikiv1.GetMemoryRequest]) (*connect.Response[rafikiv1.GetMemoryResponse], error) {
+func (s *treeTestControl) GetMemory(_ context.Context, req *connect.Request[rafikiv1.GetMemoryRequest]) (*connect.Response[rafikiv1.GetMemoryResponse], error) {
 	s.gets++
 	if s.getErr != nil {
 		return nil, s.getErr
 	}
-	return connect.NewResponse(&rafikiv1.GetMemoryResponse{Memory: s.fresh}), nil
+	row := s.fresh
+	if row == nil {
+		for _, candidate := range s.rows {
+			if candidate.GetPath() == req.Msg.GetPath() {
+				row = candidate
+				break
+			}
+		}
+	}
+	return connect.NewResponse(&rafikiv1.GetMemoryResponse{Memory: row}), nil
 }
 
 func treeEditorScript(t *testing.T) {
@@ -90,7 +99,7 @@ func TestTreeBrowserEditorTempFileRemoved(t *testing.T) {
 
 func treeEditFixture(t *testing.T, conflict bool) (*Cockpit, *treeTestControl, *rafikiv1.MemoryRow) {
 	t.Helper()
-	row := &rafikiv1.MemoryRow{Id: "a", Path: "work", Name: "a", Version: 4, Body: "old", MetaJson: `{"key":true}`, ValidUntil: timestamppb.New(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))}
+	row := &rafikiv1.MemoryRow{Id: "a", Path: "work.a", Version: 4, Body: "old", MetaJson: `{"key":true}`, ValidUntil: timestamppb.New(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))}
 	s := &treeTestControl{conflict: conflict, paths: []*rafikiv1.MemoryPath{{Path: "work", Memories: 1}}, rows: []*rafikiv1.MemoryRow{row}, fresh: row}
 	c := openTreeTestCockpit(t, s)
 	c.Update(treeKey(c, 'l')())
@@ -129,7 +138,7 @@ func TestTreeBrowserEditConflictOffersChoices(t *testing.T) {
 			ck := assert.NewCollecting(t)
 			writeTreeEditorScript(t, "exit 0")
 			c, s, row := treeEditFixture(t, true)
-			s.fresh = &rafikiv1.MemoryRow{Id: "a", Path: "work", Name: "a", Version: 5, Body: "newer", MetaJson: `{"new":true}`}
+			s.fresh = &rafikiv1.MemoryRow{Id: "a", Path: "work.a", Version: 5, Body: "newer", MetaJson: `{"new":true}`}
 			c.Update(c.saveTreeEdit(treeEdit{base: row, body: "draft"})())
 			ck.StrContains(c.View().Content, "o overwrite / r reload / e edit again", "stale version asks for a choice")
 			ck.Eq(1, len(s.put), "only the first write before answering")
@@ -188,8 +197,7 @@ func TestTreeBrowserNewSendsExplicitZeroVersion(t *testing.T) {
 	ck.Require().NotNil(s.put[0].ExpectVersion, "create-only guard is present")
 	ck.Eq(int64(0), *s.put[0].ExpectVersion, "new memory requires absence")
 	ck.Nil(s.put[0].ExpectMemoryId, "new memory has no prior incarnation")
-	ck.Eq("work", s.put[0].GetPath(), "selected path")
-	ck.Eq("new-name", s.put[0].GetName(), "name from modal paste")
+	ck.Eq("work.new-name", s.put[0].GetPath(), "full path from modal paste")
 	ck.Eq("", c.ta.Value(), "modal paste never reaches agent input")
 }
 
@@ -230,7 +238,7 @@ func TestTreeBrowserSaveFailuresRetainDraft(t *testing.T) {
 				body = strings.Repeat("x", 16385)
 			}
 			if tt.create {
-				base = &rafikiv1.MemoryRow{Path: "work", Name: "a"}
+				base = &rafikiv1.MemoryRow{Path: "work.a"}
 			}
 			s.putErr = connect.NewError(tt.code, errors.New(tt.message))
 			if tt.deleted {
@@ -254,7 +262,7 @@ func TestTreeBrowserSaveFailuresRetainDraft(t *testing.T) {
 func TestTreeBrowserEscapeConflictKeepsDraft(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c, s, base := treeEditFixture(t, true)
-	s.fresh = &rafikiv1.MemoryRow{Id: "a", Path: "work", Name: "a", Version: 5, Body: "newer"}
+	s.fresh = &rafikiv1.MemoryRow{Id: "a", Path: "work.a", Version: 5, Body: "newer"}
 	c.Update(c.saveTreeEdit(treeEdit{base: base, body: "draft"})())
 	ck.Nil(treeKey(c, tea.KeyEscape), "esc dismisses conflict without saving")
 	ck.NotNil(c.tree, "esc stays in browser while dismissing conflict")
@@ -434,7 +442,7 @@ func TestTreeBrowserEditAgainIgnoresOneAddedNewline(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	writeTreeEditorScript(t, `printf '\n' >> "$1"`)
 	c, s, base := treeEditFixture(t, true)
-	s.fresh = &rafikiv1.MemoryRow{Id: "a", Path: "work", Name: "a", Version: 5, Body: "newer"}
+	s.fresh = &rafikiv1.MemoryRow{Id: "a", Path: "work.a", Version: 5, Body: "newer"}
 	c.Update(c.saveTreeEdit(treeEdit{base: base, body: "draft"})())
 	_, cmd := c.Update(completeTestTreeEditor(t, treeKey(c, 'e')().(treeEditorLaunch)))
 	batch, ok := cmd().(tea.BatchMsg)
@@ -450,7 +458,7 @@ func TestTreeBrowserDraftFooterKeepsRegularKeyHints(t *testing.T) {
 	c, _, base := treeEditFixture(t, false)
 	c.treeDraft.edit = &treeEdit{base: base, body: "draft"}
 	view := c.View().Content
-	for _, hint := range []string{"e reopen / q discard", "work/a", "Enter open", "d delete", "D subtree", "X delete marked", "f filter"} {
+	for _, hint := range []string{"e reopen / q discard", "work.a", "Enter open", "d delete", "D subtree", "X delete marked", "f filter"} {
 		ck.StrContains(view, hint, "initial view names the available controls")
 	}
 }

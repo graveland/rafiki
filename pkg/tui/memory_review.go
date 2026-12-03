@@ -250,7 +250,7 @@ func (c *Cockpit) memoryReviewKey(k string) tea.Cmd {
 			if k == "x" {
 				verb = "Reject"
 			}
-			p.confirm = fmt.Sprintf("%s %s/%s generation %d? y/n", verb, item.GetPath(), item.GetName(), item.GetReviewGeneration())
+			p.confirm = fmt.Sprintf("%s %s generation %d? y/n", verb, item.GetPath(), item.GetReviewGeneration())
 			p.commit = func() tea.Cmd { return c.decideMemory(item, k == "a") }
 		}
 		return nil
@@ -273,7 +273,7 @@ func (c *Cockpit) memoryReviewKey(k string) tea.Cmd {
 
 func memoryReviewDiff(item *rafikiv1.PendingMemory, width int) []string {
 	live, proposed := item.GetLiveBody(), item.GetPendingBody()
-	out := memoryVisibleRows(item.GetPath()+"/"+item.GetName(), width)
+	out := memoryVisibleRows(item.GetPath(), width)
 	out = append(out, fmt.Sprintf("Generation %d | live %d B → proposed %d B", item.GetReviewGeneration(), len(live), len(proposed)))
 	escapedLive, liveCount := memoryVisibleText(live)
 	_, proposedCount := memoryVisibleText(proposed)
@@ -460,7 +460,7 @@ func (c *Cockpit) memoryPanelView(width, height int) string {
 			keys = "↑/↓ select (↓ at end: more)  Enter diff  r refresh  Esc back"
 			cursor = p.cursor
 			for i, row := range b.pending {
-				body = append(body, memoryPanelRow(i == cursor, row.GetPath()+"/"+row.GetName()))
+				body = append(body, memoryPanelRow(i == cursor, row.GetPath()))
 			}
 			if b.pendingError != "" {
 				body = append(body, b.pendingError)

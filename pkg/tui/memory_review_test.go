@@ -151,7 +151,7 @@ func memoryPanelFixture(t *testing.T, s *memoryPanelControl) *Cockpit {
 }
 
 func memoryProposal(id string, gen int64, live, next string) *pb.PendingMemory {
-	return &pb.PendingMemory{Id: id, Path: "user.auto-load", Name: id, LiveBody: live, PendingBody: next, ReviewGeneration: gen, LiveSha256: fmt.Sprintf("%x", sha256.Sum256([]byte(live))), PendingSha256: fmt.Sprintf("%x", sha256.Sum256([]byte(next)))}
+	return &pb.PendingMemory{Id: id, Path: "user.auto-load" + "." + id, LiveBody: live, PendingBody: next, ReviewGeneration: gen, LiveSha256: fmt.Sprintf("%x", sha256.Sum256([]byte(live))), PendingSha256: fmt.Sprintf("%x", sha256.Sum256([]byte(next)))}
 }
 
 func TestMemoryReviewExactProofAndStaleDecision(t *testing.T) {
@@ -204,7 +204,7 @@ func TestMemoryReviewRefreshDiscardsDelayedListAndLockedSaveRetainsDraft(t *test
 	c.Update(late)
 	a.StrContains(c.View().Content, "No pending changes")
 	treeKey(c, tea.KeyEscape)
-	edit := treeEdit{base: &pb.MemoryRow{Id: "row", Version: 5, Path: "user.auto-load", Name: "rule"}, body: "draft content"}
+	edit := treeEdit{base: &pb.MemoryRow{Id: "row", Version: 5, Path: "user.auto-load.rule"}, body: "draft content"}
 	runTreeTestCmd(c, c.saveTreeEdit(edit))
 	a.Eq("draft content", c.treeDraft.edit.body)
 	a.Nil(c.treeDraft.fresh, "pending lock is not a version conflict or rebase offer")
@@ -242,7 +242,7 @@ func TestMemoryLifecycleUnavailableIsNotEmpty(t *testing.T) {
 
 func TestMemoryLifecycleTrashSelectionAndRestoreConflict(t *testing.T) {
 	a := assert.NewAborting(t)
-	s := &memoryPanelControl{trash: []*pb.MemoryTrashEntry{{Id: "one", Path: "user", Name: "before", BatchId: "batch", MoveTombstone: true}, {Id: "two", Path: "user", Name: "other", BatchId: "batch"}}, restoreResult: &pb.RestoreMemoryResponse{Conflicts: []*pb.MemoryConflict{{Kind: pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_OCCUPIED, Path: "user", Name: "before"}}}}
+	s := &memoryPanelControl{trash: []*pb.MemoryTrashEntry{{Id: "one", Path: "user.before", BatchId: "batch", MoveTombstone: true}, {Id: "two", Path: "user.other", BatchId: "batch"}}, restoreResult: &pb.RestoreMemoryResponse{Conflicts: []*pb.MemoryConflict{{Kind: pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_OCCUPIED, Path: "user.before"}}}}
 	c := memoryPanelFixture(t, s)
 	runTreeTestCmd(c, treeKey(c, 'S'))
 	a.StrContains(c.View().Content, "move source")
@@ -256,15 +256,14 @@ func TestMemoryLifecycleTrashSelectionAndRestoreConflict(t *testing.T) {
 	runTreeTestCmd(c, cmd)
 	a.EqDeep([]string{"one"}, s.restores[0].GetSelectedIds())
 	a.Eq("batch", s.restores[0].GetBatchId())
-	a.StrContains(c.View().Content, "occupied: user/before")
+	a.StrContains(c.View().Content, "occupied: user.before")
 	a.Len(c.tree.panel.trash, 2, "atomic refusal leaves rows and marks")
 	treeKey(c, 'a')
-	c.treePrompt.input.SetValue("user.auto-load/new")
+	c.treePrompt.input.SetValue("user.auto-load.new")
 	treeKey(c, tea.KeyEnter)
 	runTreeTestCmd(c, treeKey(c, 'y'))
 	a.Eq("one", s.restores[1].GetId())
-	a.Eq("user.auto-load", s.restores[1].GetRestoreAsPath())
-	a.Eq("new", s.restores[1].GetRestoreAsName())
+	a.Eq("user.auto-load.new", s.restores[1].GetRestoreAsPath())
 	treeKey(c, tea.KeySpace) // Clear selection, then choose entire batch.
 	treeKey(c, 'R')
 	runTreeTestCmd(c, treeKey(c, 'y'))
@@ -289,7 +288,7 @@ func TestMemoryLifecycleRestoreReloadsTrashAndLiveIDs(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a := assert.NewAborting(t)
 			const sourceID = "tombstone-id"
-			original := &pb.MemoryTrashEntry{Id: sourceID, Path: "user", Name: "original", BatchId: "batch"}
+			original := &pb.MemoryTrashEntry{Id: sourceID, Path: "user.original", BatchId: "batch"}
 			s := &memoryPanelControl{
 				trash:         []*pb.MemoryTrashEntry{original},
 				restoreResult: &pb.RestoreMemoryResponse{Restored: 1, BatchId: "batch"},
@@ -297,12 +296,12 @@ func TestMemoryLifecycleRestoreReloadsTrashAndLiveIDs(t *testing.T) {
 			c := memoryPanelFixture(t, s)
 			runTreeTestCmd(c, treeKey(c, 'S'))
 			runTreeTestCmd(c, treeKey(c, tea.KeyEnter))
-			live := &pb.MemoryRow{Id: sourceID, Path: "user", Name: "original"}
+			live := &pb.MemoryRow{Id: sourceID, Path: "user.original"}
 			if as {
 				treeKey(c, 'a')
-				c.treePrompt.input.SetValue("user/different")
+				c.treePrompt.input.SetValue("user.different")
 				treeKey(c, tea.KeyEnter)
-				live.Id, live.Name = "new-live-id", "different"
+				live.Id, live.Path = "new-live-id", "user.different"
 			} else {
 				treeKey(c, 's')
 			}
@@ -319,10 +318,9 @@ func TestMemoryLifecycleRestoreReloadsTrashAndLiveIDs(t *testing.T) {
 			a.Eq("batch", s.trashRequests[2].GetBatchId())
 			a.Eq("", s.trashRequests[2].GetPageToken())
 			a.Eq(sourceID, s.restores[0].GetId())
-			a.StrContains(c.View().Content, "Restored 1 memories")
+			a.StrContains(c.View().Content, "Restored user.original")
 			a.StrContains(c.View().Content, "Trash list unavailable")
 			a.False(strings.Contains(c.View().Content, "Trash is empty"))
-			a.False(strings.Contains(c.View().Content, "user/original"))
 			for _, key := range []rune{'s', 'a', 'R', 'y'} {
 				a.Nil(treeKey(c, key), "do not offer targets from a failed relist")
 			}
@@ -335,7 +333,7 @@ func TestMemoryLifecycleRestoreReloadsTrashAndLiveIDs(t *testing.T) {
 			treeKey(c, tea.KeyEscape)
 			a.Eq("user", c.tree.current().path, "live tree was reloaded independently")
 			runTreeTestCmd(c, treeKey(c, 'l'))
-			a.EqDeep([]string{live.GetId()}, treeMemoryIDs(c.tree), "render the ID returned by the live snapshot, not the restore target")
+			a.EqDeep([]string{strings.TrimPrefix(live.GetPath(), "user.")}, treeMemoryIDs(c.tree), "render the ID returned by the live snapshot, not the restore target")
 		})
 	}
 }
@@ -418,7 +416,7 @@ func TestMemoryLifecycleRenderCandidateLine(t *testing.T) {
 
 func TestMemoryLifecycleIdentityReplacesAndRetainsRejectedInput(t *testing.T) {
 	a := assert.NewAborting(t)
-	s := &memoryPanelControl{treeTestControl: treeTestControl{paths: []*pb.MemoryPath{{Path: "projects"}, {Path: "projects.alpha"}}}}
+	s := &memoryPanelControl{treeTestControl: treeTestControl{paths: []*pb.MemoryPath{{Path: "projects", Memories: 1}, {Path: "projects.alpha", Memories: 1}}}}
 	c := memoryPanelFixture(t, s)
 	runTreeTestCmd(c, treeKey(c, 'l'))
 	treeKey(c, 'j')
@@ -443,7 +441,7 @@ func TestMemoryLifecycleIdentityReplacesAndRetainsRejectedInput(t *testing.T) {
 
 func TestMemoryLifecycleMovePreviewAndInverse(t *testing.T) {
 	a := assert.NewAborting(t)
-	s := &memoryPanelControl{treeTestControl: treeTestControl{paths: []*pb.MemoryPath{{Path: "projects"}, {Path: "projects.alpha", Memories: 2, Tasks: 3}, {Path: "projects.alpha.unloaded", Memories: 6, Tasks: 7}}}, moveResult: &pb.MoveMemoryTreeResponse{ActualCount: new(int64(0))}}
+	s := &memoryPanelControl{treeTestControl: treeTestControl{paths: []*pb.MemoryPath{{Path: "projects", Memories: 2, Tasks: 3}, {Path: "projects.alpha", Memories: 2, Tasks: 3}, {Path: "projects.alpha.unloaded", Memories: 6, Tasks: 7}}}, moveResult: &pb.MoveMemoryTreeResponse{ActualCount: new(int64(0))}}
 	c := memoryPanelFixture(t, s)
 	runTreeTestCmd(c, treeKey(c, 'l'))
 	treeKey(c, 'j')
@@ -500,7 +498,7 @@ func TestMemoryLifecycleMovePartialSnapshotOmitsTaskOnlyLedger(t *testing.T) {
 	const dest = "projects.beta"
 	const ledger = source + ".tasks-only"
 	s := &memoryPanelControl{treeTestControl: treeTestControl{paths: []*pb.MemoryPath{
-		{Path: "projects"}, {Path: source, Memories: 1},
+		{Path: "projects", Memories: 1}, {Path: source, Memories: 1},
 	}}}
 	c := memoryPanelFixture(t, s)
 	runTreeTestCmd(c, treeKey(c, 'l'))
@@ -670,7 +668,7 @@ func TestMemoryReviewSelectedRowIsHighlighted(t *testing.T) {
 	runTreeTestCmd(c, treeKey(c, 'P'))
 	row := func(id string) string {
 		for _, line := range strings.Split(c.View().Content, "\n") {
-			if strings.Contains(ansi.Strip(line), "user.auto-load/"+id) {
+			if strings.Contains(ansi.Strip(line), "user.auto-load."+id) {
 				return line
 			}
 		}
@@ -679,9 +677,9 @@ func TestMemoryReviewSelectedRowIsHighlighted(t *testing.T) {
 	}
 	selected, other := row("first"), row("second")
 	a.StrContains(selected, "\x1b[", "the cursor row carries a style, not a bare marker")
-	a.StrContains(ansi.Strip(selected), "> user.auto-load/first")
+	a.StrContains(ansi.Strip(selected), "> user.auto-load.first")
 	a.NotStrContains(other, "\x1b[", "an unselected row is plain")
-	a.StrContains(ansi.Strip(other), "  user.auto-load/second")
+	a.StrContains(ansi.Strip(other), "  user.auto-load.second")
 	treeKey(c, tea.KeyDown)
 	a.StrContains(row("second"), "\x1b[", "the highlight follows the cursor")
 	a.NotStrContains(row("first"), "\x1b[")

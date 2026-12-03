@@ -62,7 +62,7 @@ func memoryTrashRow(row *pb.MemoryTrashEntry, cursor, marked bool) string {
 	if marked {
 		badge = "[x] "
 	}
-	label := badge + row.GetPath() + "/" + row.GetName()
+	label := badge + row.GetPath()
 	if t := treeTimestamp(row.GetDeletedAt()); t != "" {
 		label += " · " + t
 	}
@@ -88,7 +88,7 @@ func (c *Cockpit) memoryTrashKey(k string) tea.Cmd {
 		return nil
 	}
 	item := p.trash[p.cursor]
-	key := item.GetPath() + "/" + item.GetName()
+	key := item.GetPath()
 	switch k {
 	case "up", "k":
 		p.conflicts = ""
@@ -131,13 +131,12 @@ func (c *Cockpit) memoryTrashKey(k string) tea.Cmd {
 		}
 		c.askMemoryRestore(req, label)
 	case "a":
-		return c.promptMemoryField("Restore "+key+" as path/name: ", key, func(value string) tea.Cmd {
-			path, name, ok := strings.Cut(value, "/")
-			if !ok || path == "" || name == "" {
-				p.status = "Enter both path and name"
+		return c.promptMemoryField("Restore "+key+" as memory path: ", key, func(value string) tea.Cmd {
+			if err := validTreeMemoryPath(value); err != nil {
+				p.status = err.Error()
 				return nil
 			}
-			c.askMemoryRestore(&pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_Id{Id: item.GetId()}, RestoreAsPath: &path, RestoreAsName: &name}, "Restore "+key+" as "+value)
+			c.askMemoryRestore(&pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_Id{Id: item.GetId()}, RestoreAsPath: &value}, "Restore "+key+" as "+value)
 			return nil
 		})
 	}
@@ -168,6 +167,9 @@ func (c *Cockpit) askMemoryRestore(req *pb.RestoreMemoryRequest, label string) {
 					return nil
 				}
 				p.status = fmt.Sprintf("Restored %d memories", r.Msg.GetRestored())
+				if req.GetId() != "" {
+					p.status = "Restored " + strings.TrimPrefix(label, "Restore ")
+				}
 				return tea.Batch(c.readMemoryTrash(false), c.treeReadCmd(c.tree.refresh()))
 			}
 		})
@@ -178,9 +180,6 @@ func memoryConflictLines(conflicts []*pb.MemoryConflict) string {
 	var rows []string
 	for _, conflict := range conflicts {
 		key := conflict.GetPath()
-		if name := conflict.GetName(); name != "" {
-			key += "/" + name
-		}
 		if key == "" {
 			key = conflict.GetId()
 		}

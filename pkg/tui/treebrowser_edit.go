@@ -68,7 +68,7 @@ func (c *Cockpit) RecoverMemoryDraft() (string, error) {
 		if value == "" {
 			value = "(clear)"
 		}
-		body = fmt.Sprintf("Memory: %s/%s\nExpected ID: %s\nExpected version: %d\nValid until: %s\n", edit.base.GetPath(), edit.base.GetName(), edit.base.GetId(), edit.base.GetVersion(), value)
+		body = fmt.Sprintf("Memory: %s\nExpected ID: %s\nExpected version: %d\nValid until: %s\n", edit.base.GetPath(), edit.base.GetId(), edit.base.GetVersion(), value)
 	}
 	state := paths.StateDir()
 	if err := os.MkdirAll(state, 0700); err == nil {
@@ -225,7 +225,7 @@ func (c *Cockpit) saveTreeEdit(edit treeEdit) tea.Cmd {
 		defer cancel()
 		r := treeSaveResult{attempt: attempt}
 		_, err := client.PutMemoryGuarded(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{
-			Path: base.GetPath(), Name: base.GetName(), Body: edit.body,
+			Path: base.GetPath(), Body: edit.body,
 			MetaJson: base.GetMetaJson(), ValidUntil: validUntil, ExpectVersion: &version, ExpectMemoryId: id,
 		}))
 		if err == nil {
@@ -242,7 +242,7 @@ func (c *Cockpit) saveTreeEdit(edit treeEdit) tea.Cmd {
 		}
 		r.failure = trimRPCError(err)
 		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
-			fresh, readErr := client.GetMemory(ctx, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: base.GetPath(), Name: base.GetName()}))
+			fresh, readErr := client.GetMemory(ctx, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: base.GetPath()}))
 			if readErr != nil {
 				r.failure += "; reload failed: " + trimRPCError(readErr)
 			} else if r.fresh = fresh.Msg.GetMemory(); r.fresh == nil {

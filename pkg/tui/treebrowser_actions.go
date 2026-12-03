@@ -43,7 +43,7 @@ type treeWriterResult struct {
 func (c *Cockpit) readTreeWriter() tea.Cmd {
 	b := c.tree
 	row := b.opened
-	if row == nil || row.GetId() != b.current().id {
+	if row == nil || row.GetPath() != b.current().path {
 		c.setNotice("open the memory to read its last writer")
 		return nil
 	}
