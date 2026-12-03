@@ -816,7 +816,7 @@ func (p *Pool) connectClientForProxy(executorID string, provider bool) (executor
 		return nil, fmt.Errorf("executor %s: %w", executorID, ErrDraining)
 	}
 	if provider && !lc.providerRelay {
-		return nil, fmt.Errorf("executor %s must be upgraded for provider relay redirect protection", executorID)
+		return nil, fmt.Errorf("executor %s: %w", executorID, providerhttp.ErrRelayUpgradeRequired)
 	}
 	return lc.client.inner, nil
 }

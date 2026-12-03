@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/llm/llmtest"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/providers"
@@ -155,4 +156,20 @@ base_url = "http://localhost:3"
 		t.Fatalf("send: %v", err)
 	}
 	ck.False(len(calls) != 2 || calls[1] != "other:m", "calls = %v, want the caller's [other] to win over the configured [backup]", calls)
+}
+
+func TestProviderRelayUpgradeRefusalDoesNotFailOverOrTripBreaker(t *testing.T) {
+	c := assert.NewAborting(t)
+	set := providers.Default()
+	var calls []string
+	client, err := NewClient(WithProviders(set), WithBreaker(time.Minute),
+		WithProviderSender("anthropic", recordingSender{name: "native", calls: &calls, err: providerhttp.ErrRelayUpgradeRequired}),
+		WithProviderSender("openrouter", recordingSender{name: "fallback", calls: &calls}))
+	c.NoError(err)
+	for range 2 {
+		_, err = client.send(t.Context(), SendMeta{}, &msg.Request{Model: "anthropic/test", MaxTokens: 1}, nil)
+		c.ErrorContains(err, providerhttp.ErrRelayUpgradeRequired.Error())
+		c.False(client.Breaker("anthropic").Open(), "a capability refusal says nothing about provider health")
+	}
+	c.EqDeep([]string{"native:test", "native:test"}, calls)
 }

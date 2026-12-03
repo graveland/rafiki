@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/batch"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/llm/llmtest"
@@ -257,4 +258,22 @@ func TestUsageLimitErrorNotRetried(t *testing.T) {
 		c.NotStrContains(text, forbidden, "error text must not contain %q", forbidden)
 	}
 	c.False(strings.HasPrefix(text, "batch: "), "error text must not look like a parked batch")
+}
+
+func TestContinueWithRetry_RelayUpgradeRefusalIsTerminal(t *testing.T) {
+	c := assert.NewAborting(t)
+	// The wrapper text would ordinarily match the legacy heuristic.
+	refusal := fmt.Errorf("executor EOF: %w", providerhttp.ErrRelayUpgradeRequired)
+	attempts := 0
+	conv := newMemConv(t, &conditionalSender{fn: func() (*msg.Response, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, refusal
+		}
+		return llmtest.FromAnthropicJSON(respEndTurn), nil
+	}})
+	seedUser(t, conv)
+	_, err := continueWithRetry(t.Context(), conv)
+	c.True(errors.Is(err, providerhttp.ErrRelayUpgradeRequired), "typed refusal reaches the caller")
+	c.Eq(1, attempts)
 }

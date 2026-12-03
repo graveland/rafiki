@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
 )
@@ -23,7 +24,7 @@ func isRetryable(err error, ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	if err == nil {
+	if err == nil || providerhttp.IsTerminal(err) {
 		return false
 	}
 

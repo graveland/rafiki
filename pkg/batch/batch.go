@@ -19,11 +19,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"sort"
 	"sync"
 	"time"
+
+	"go.graveland.dev/rafiki/internal/providerhttp"
 )
 
 // Error is the only error type the Batcher delivers for a failed parked call.
@@ -84,6 +87,8 @@ type Options struct {
 	// The Store stamps row times with its own clock; tests that exercise
 	// recovery inject the same fake clock into both.
 	Now func() time.Time
+	// Logger receives redacted operator diagnostics. Default slog.Default().
+	Logger *slog.Logger
 }
 
 // Batcher parks Messages-API calls in the provider Batch API and delivers
@@ -102,6 +107,10 @@ type Batcher struct {
 	// row) or after the registration (and then finds the waiter).
 	mu      sync.Mutex
 	waiters map[string][]chan parkOutcome
+
+	// Start owns these timestamps, one per operation, to bound log volume.
+	lastSubmitRedirectWarn time.Time
+	lastListRedirectWarn   time.Time
 }
 
 // parkOutcome is what a waiter receives: the raw response body, or the plain
@@ -122,6 +131,9 @@ func New(store Store, api *OpenRouter, opts Options) *Batcher {
 	}
 	if opts.Poll <= 0 {
 		opts.Poll = DefaultPoll
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
 	}
 	now := opts.Now
 	if now == nil {
@@ -371,6 +383,12 @@ func (b *Batcher) flushQueued(ctx context.Context) {
 
 // submitFailed classifies a failed POST by what it PROVES about the batch.
 func (b *Batcher) submitFailed(ctx context.Context, group []Row, err error) {
+	if errors.Is(err, providerhttp.ErrUnsafeRedirect) {
+		// The original endpoint already received the POST. A refusal to
+		// follow its redirect does not prove it rejected the batch.
+		b.warnBlockedRedirect(ctx, &b.lastSubmitRedirectWarn, "batch submit redirect blocked; outcome unknown, awaiting reconciliation; correct the configured endpoint (do not resubmit)")
+		return
+	}
 	var he *httpStatusError
 	if !errors.As(err, &he) {
 		// Transport error with no response: the POST may have created the
@@ -619,6 +637,9 @@ func (b *Batcher) listRecent(ctx context.Context, cutoff time.Time) ([]Batch, bo
 	for page := 0; page < maxListPages; page++ {
 		list, err := b.api.List(ctx, after, batchListLimit)
 		if err != nil {
+			if errors.Is(err, providerhttp.ErrUnsafeRedirect) {
+				b.warnBlockedRedirect(ctx, &b.lastListRedirectWarn, "batch reconciliation listing redirect blocked; submissions remain pending; correct the configured endpoint (do not resubmit)")
+			}
 			return nil, false
 		}
 		recent = append(recent, list.Data...)
@@ -634,6 +655,16 @@ func (b *Batcher) listRecent(ctx context.Context, cutoff time.Time) ([]Batch, bo
 		}
 	}
 	return recent, true
+}
+
+// Log only a fixed message; never include the redirect, request or batch data.
+func (b *Batcher) warnBlockedRedirect(ctx context.Context, last *time.Time, message string) {
+	now := b.now()
+	if !last.IsZero() && now.Sub(*last) < time.Minute {
+		return
+	}
+	*last = now
+	b.opts.Logger.WarnContext(ctx, message)
 }
 
 // containsCustomID reports whether a batch's results carry the custom_id.

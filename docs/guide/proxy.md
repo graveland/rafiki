@@ -49,7 +49,11 @@ directly if your gateway redirects to another host, scheme or port. Batch,
 embedding and ChatGPT issuer requests use the same rule. For `via_executor`
 providers, upgrade the executor along with the daemon: the daemon refuses
 to send a provider request to executors that do not advertise this protection.
-Generic MCP proxy redirect behavior does not change.
+Generic MCP proxy redirect behavior does not change. A missing executor
+capability does not retry or switch to a fallback provider. A blocked batch
+submit redirect leaves its outcome unknown: correct the configured endpoint
+so reconciliation can run, rather than resubmitting. Daemon warnings report
+blocked submission or reconciliation without exposing the redirect URL.
 
 Unlike the raw face, `llm.Client` uses registry addresses: `anthropic/claude-x`
 and `anthropic/opus-latest` select the named `anthropic` provider even when

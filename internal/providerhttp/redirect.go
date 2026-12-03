@@ -13,6 +13,14 @@ import (
 // ErrUnsafeRedirect is terminal: a redirect cannot change origin or add URL credentials.
 var ErrUnsafeRedirect = errors.New("provider redirect would leave the configured origin or change URL credentials")
 
+// ErrRelayUpgradeRequired means a same-epoch executor lacks provider redirect protection.
+var ErrRelayUpgradeRequired = errors.New("must be upgraded for provider relay redirect protection")
+
+// IsTerminal reports policy refusals that cannot retry or fall back.
+func IsTerminal(err error) bool {
+	return errors.Is(err, ErrUnsafeRedirect) || errors.Is(err, ErrRelayUpgradeRequired)
+}
+
 // CheckRedirect allows ordinary HTTP redirect semantics only at the original
 // origin. Checking Authorization alone is insufficient: x-api-key and a
 // replayable request body can both cross origins under net/http's defaults.

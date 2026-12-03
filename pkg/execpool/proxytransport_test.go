@@ -4,9 +4,13 @@ package execpool
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +19,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/executor"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 
@@ -258,7 +263,7 @@ func TestProviderProxyTransportRequiresRedirectProtectionOnLiveConnection(t *tes
 	c.Eq(int32(0), legacy.proxyCalls.Load(), "legacy replacement received no RPC")
 
 	_, err = hc.Post("http://relay.invalid/messages", "text/plain", strings.NewReader("synthetic prompt"))
-	c.ErrorContains(err, "must be upgraded for provider relay redirect protection")
+	c.True(errors.Is(err, providerhttp.ErrRelayUpgradeRequired), "legacy peer returns the typed refusal")
 	c.Eq(int32(0), legacy.proxyCalls.Load(), "old same-epoch peer never receives a provider RPC")
 
 	generic := &http.Client{Transport: NewProxyTransport(p, id, "test"), Timeout: 5 * time.Second}
@@ -281,4 +286,63 @@ func (r *onFirstRelayRead) Read(p []byte) (int, error) {
 		f()
 	}
 	return r.Reader.Read(p)
+}
+
+func TestProviderProxyTransportBlocksForeignRedirectEndToEnd(t *testing.T) {
+	for _, socket := range []bool{false, true} {
+		for _, status := range []int{302, 307} {
+			t.Run(fmt.Sprintf("unix=%t/status=%d", socket, status), func(t *testing.T) {
+				c := assert.NewCollecting(t)
+				var upstreamCalls, foreignCalls atomic.Int32
+				foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { foreignCalls.Add(1); w.WriteHeader(204) }))
+				defer foreign.Close()
+				target := foreign.URL + "/foreign?synthetic-location"
+				origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/foreign" {
+						foreignCalls.Add(1)
+						w.WriteHeader(204)
+						return
+					}
+					upstreamCalls.Add(1)
+					data, _ := io.ReadAll(r.Body)
+					if string(data) != "synthetic-prompt" || r.Header.Get("x-api-key") != "synthetic-key" {
+						t.Error("original provider must receive the intact synthetic request")
+					}
+					if r.Header.Get(providerhttp.RelayHeader) != "" {
+						t.Error("RPC marker leaked upstream")
+					}
+					w.Header().Set("Location", target)
+					w.WriteHeader(status)
+				}))
+				base := ""
+				if socket {
+					path := filepath.Join(t.TempDir(), "provider.sock")
+					l, err := net.Listen("unix", path)
+					c.Require().NoError(err)
+					origin.Listener.Close()
+					origin.Listener = l
+					base = "unix://" + path
+				}
+				origin.Start()
+				defer origin.Close()
+				if !socket {
+					base = origin.URL
+				}
+				p, id := proxyPoolFixture(t, map[string]string{"test": base})
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://relay.invalid/v1/messages", strings.NewReader("synthetic-prompt"))
+				c.Require().NoError(err)
+				req.Header.Set("x-api-key", "synthetic-key")
+				resp, err := NewProviderProxyTransport(p, id, "test").RoundTrip(req)
+				if resp != nil {
+					resp.Body.Close()
+				}
+				c.True(errors.Is(err, providerhttp.ErrUnsafeRedirect), "the real daemon and executor must negotiate the provider marker")
+				if err != nil {
+					c.NotStrContains(err.Error(), "synthetic-location")
+				}
+				c.Eq(int32(1), upstreamCalls.Load())
+				c.Eq(int32(0), foreignCalls.Load(), "neither redirect dial nor replay")
+			})
+		}
+	}
 }

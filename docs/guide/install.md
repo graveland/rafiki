@@ -16,6 +16,11 @@ is expected for a subscription-only native entry. For a custom gateway, check it
 previously relied on `ANTHROPIC_API_KEY`. See the [registry and credential migration
 steps](configuration.md#anthropic-compatible-providers).
 
+**Providers routed via an executor (`via_executor`):** upgrade the daemon and
+those executors together. The daemon refuses provider requests to an executor
+that cannot enforce redirect protection; generic MCP and Docker proxying
+remain available.
+
 **Self-managed installs** (the `install.sh` route, and source builds) update with
 `rafiki upgrade`: it downloads the latest release, verifies its signature against
 keys built into the binary, replaces `rafiki` and `rafikid` in place, then runs
