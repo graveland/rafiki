@@ -67,24 +67,26 @@ func (c *Controller) wakeDarajaNotices() {
 
 // Called by the durable-inbox wake worker after budget seeding. Delivery
 // still runs through the usual prompt-mode budget, readiness and lease gates.
-func (c *Controller) deliverDarajaNotices(ctx context.Context, ids []string) {
+func (c *Controller) deliverLifecycleNotices(ctx context.Context, ids []string) {
 	if c.pool == nil || c.inbox == nil || len(ids) == 0 {
 		return
 	}
-	rows, err := c.pool.Query(ctx, `SELECT DISTINCT child_id FROM conversations.agent_inbox
- WHERE child_id=ANY($1) AND state='pending' AND source=$2`, ids, inbox.DarajaNoticeSource)
+	rows, err := c.pool.Query(ctx, `SELECT DISTINCT child_id, source FROM conversations.agent_inbox
+ WHERE child_id=ANY($1) AND state='pending' AND source=ANY($2)`, ids, []string{inbox.DarajaNoticeSource, inbox.WorkerSilenceSource})
 	if err != nil {
 		return
 	}
-	var recipients []string
+	type recipient struct{ id, source string }
+	var recipients []recipient
 	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			recipients = append(recipients, id)
+		var dst recipient
+		if rows.Scan(&dst.id, &dst.source) == nil {
+			recipients = append(recipients, dst)
 		}
 	}
 	rows.Close()
-	for _, id := range recipients {
+	for _, dst := range recipients {
+		id := dst.id
 		if !c.ownsRefreshRecipient(id) {
 			continue
 		}
@@ -93,7 +95,7 @@ func (c *Controller) deliverDarajaNotices(ctx context.Context, ids []string) {
 			continue
 		}
 		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_ = c.inbox.Deliver(attempt, id, inbox.DarajaNoticeSource)
+		_ = c.inbox.Deliver(attempt, id, dst.source)
 		cancel()
 	}
 }

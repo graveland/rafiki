@@ -102,7 +102,7 @@ func (s *Store) QueueWorkerSilence(ctx context.Context, id, daemon, launch, body
  WHERE c.child_id=$1 AND coalesce(c.daemon_id,'')=$2 AND c.closed_at IS NULL AND p.closed_at IS NULL
  AND coalesce(c.labels->>'rafiki/daraja-notice-launch','')=$3 AND p.owner_user_id IS NOT DISTINCT FROM c.owner_user_id
  AND c.notify_policy='result' AND c.status IN ('running','streaming','tool_running')
- AND NOT EXISTS (SELECT 1 FROM conversations.agent_inbox i WHERE i.child_id=p.child_id AND i.source=$4 AND i.coalesce_key='worker-silence:' || c.child_id AND i.state IN ('pending','sent'))`, id, daemon, launch, inbox.DarajaNoticeSource, body)
+ AND NOT EXISTS (SELECT 1 FROM conversations.agent_inbox i WHERE i.child_id=p.child_id AND i.source=$4 AND i.coalesce_key='worker-silence:' || c.child_id AND i.state IN ('pending','sent'))`, id, daemon, launch, inbox.WorkerSilenceSource, body)
 	if err != nil {
 		return false, err
 	}

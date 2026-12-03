@@ -1096,7 +1096,7 @@ queued uncertainty or transient-resume notice even when the worker uses
 queue. Enqueue failures are retried twice; live delivery needs the serving
 parent's idle/budget/lease gates, or a later resume or budget release for
 pending replay. Delivery is not guaranteed. A quiet managed Fundi or Claude worker can also
-produce a one-shot, factual observation of ten minutes without observed
+produce at most one factual observation per turn after ten minutes without observed
 output/tool milestones while working, not a stop determination. Ordinary exit/result settlement
 is separate and describes the observed wrapper, not proof of remote stop. See
 [the coordinator notice and individual task recovery procedure](memory-lifecycle.md#assignments-on-remote-exit-and-close)

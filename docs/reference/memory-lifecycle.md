@@ -160,11 +160,13 @@ runtimes do not wait for a response they are not expected to send.
 A DB-backed daemon can also notify the direct parent when a managed Fundi or
 Claude child using `notify=result` reports working but **no model output or
 tool milestone has been observed** for ten minutes. The daemon measures known
-turn activity at child-output ingress, not heartbeat age. New observed work
-or a new active spell starts a new interval; unchanged silence does not send
-another notice. Known UI/batch/compaction waits are not counted. A disconnected
+turn activity at child-output ingress, not heartbeat age. Before the first advisory, new observed work restarts the interval.
+There is at most one advisory per turn, even if work later resumes or that
+turn enters and leaves a known UI, batch, or compaction wait. Those waits
+pause the measurement; returning to work starts a fresh interval. A disconnected
 relay is excluded; a changed connection restarts the interval when sampled.
-If a budget hold is seen at the check, no new notice is generated. The notice
+If a budget hold is seen at the check, no new notice is generated, and clearing
+a hold restarts the interval. The notice
 is a timestamped, non-steering prompt, deduped while one for that worker is
 pending or unconfirmed; recipient ownership, idle, lease and budget gates
 still apply. The timer is in-memory; a failed DB enqueue logs and does not

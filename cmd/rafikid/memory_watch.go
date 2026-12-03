@@ -284,7 +284,7 @@ func (c *Controller) reconcileLifecycleRefresh(ctx context.Context, st lifecycle
 	for len(children) != 0 && ctx.Err() == nil {
 		n := min(128, len(children))
 		notices, stop := context.WithTimeout(ctx, 4*time.Second)
-		c.deliverDarajaNotices(notices, children[:n])
+		c.deliverLifecycleNotices(notices, children[:n])
 		stop()
 		check, cancel := context.WithTimeout(ctx, 2*time.Second)
 		ids, err := st.PendingLifecycleRefresh(check, children[:n])

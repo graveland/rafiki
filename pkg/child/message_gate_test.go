@@ -334,12 +334,14 @@ func TestClaudeChildTurnEndIsReleasedByTheResponseReport(t *testing.T) {
 	ck := assert.NewAborting(t)
 	stub := newResettableStubRunner()
 	got := make(chan *rafikiv1.Event, 8)
+	progress := make(chan *Child, 1)
 	ch, err := Spawn(context.Background(), SpawnSpec{
-		ChildID:    "c_gate_report",
-		Cwd:        t.TempDir(),
-		Runner:     stub,
-		Provider:   ClaudeProvider{},
-		NativeSink: func(ev *rafikiv1.Event) { got <- ev },
+		ChildID:          "c_gate_report",
+		Cwd:              t.TempDir(),
+		Runner:           stub,
+		Provider:         ClaudeProvider{},
+		NativeSink:       func(ev *rafikiv1.Event) { got <- ev },
+		OnWorkerProgress: func(ch *Child) { progress <- ch },
 	})
 	ck.NoError(err, "spawn")
 	t.Cleanup(func() { _, _ = ch.Shutdown(time.Second, time.Second) })
@@ -365,6 +367,13 @@ func TestClaudeChildTurnEndIsReleasedByTheResponseReport(t *testing.T) {
 	case ev := <-got:
 		t.Fatalf("event %T delivered before its response was reported", ev.GetPayload())
 	default:
+	}
+
+	select {
+	case worker := <-progress:
+		ck.True(worker == ch, "pre-gate progress attributed to the live wrapper")
+	default:
+		t.Fatal("plain assistant output did not count as progress while its capture gate was held")
 	}
 
 	ch.MessagePersisted("msg_1") // the capture report for that response

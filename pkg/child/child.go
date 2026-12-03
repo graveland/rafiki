@@ -349,8 +349,9 @@ type Child struct {
 	preShutdownStatus protocol.Status
 	// metaMu protects meta, sm and transitions to allow Status()/Metadata()
 	// concurrent reads.
-	metaMu sync.Mutex
-	meta   SnifferMetadata
+	metaMu               sync.Mutex
+	workerWindowRevision uint64 // guarded by metaMu
+	meta                 SnifferMetadata
 	// transitions is the queue of status changes the state machine has made but
 	// nobody has consumed yet, appended under metaMu — the lock that already
 	// guards the SM, so a transition and its record are one atomic step — and
@@ -541,6 +542,19 @@ func (c *Child) Status() protocol.Status {
 	return c.sm.Current()
 }
 
+// WorkerProgressActive excludes planned waits from a worker's observation interval.
+func WorkerProgressActive(st protocol.Status) bool {
+	return st == protocol.StatusRunning || st == protocol.StatusStreaming || st == protocol.StatusToolRunning
+}
+
+// WorkerObservationState fences an observer even before the daemon drains a
+// wait/end followed by another working status. The pair is sampled atomically.
+func (c *Child) WorkerObservationState() (protocol.Status, uint64) {
+	c.metaMu.Lock()
+	defer c.metaMu.Unlock()
+	return c.sm.Current(), c.workerWindowRevision
+}
+
 // PreShutdownStatus returns the status the child had before BeginShutdown
 // transitioned it to shutting_down. Calling this is meaningless on a child
 // for which BeginShutdown was never called — it returns the zero value of
@@ -567,7 +581,11 @@ func (c *Child) recordTransition(changed bool, prev protocol.Status) {
 	if !changed {
 		return
 	}
-	c.transitions = append(c.transitions, Transition{From: prev, To: c.sm.Current()})
+	next := c.sm.Current()
+	if WorkerProgressActive(prev) != WorkerProgressActive(next) {
+		c.workerWindowRevision++
+	}
+	c.transitions = append(c.transitions, Transition{From: prev, To: next})
 	// The select/default is DEADLOCK-critical, not merely drop-avoiding. This
 	// runs with metaMu held, and the only possible receiver's drain
 	// (DrainTransitions) must take metaMu to empty the queue. A blocking send on

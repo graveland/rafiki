@@ -900,8 +900,8 @@ step failing after the spawn says which: both conversations exist, and the
 printed `rafiki close`/`rafiki rename`/`rafiki route set` line finishes the
 switch by hand (re-running the whole switch would spawn a SECOND fork).
 
-For managed Fundi and Claude workers, `notify=result` still allows a one-shot
-notice when the daemon has observed no model output or tool milestone for ten
+For managed Fundi and Claude workers, `notify=result` still allows at most one
+notice per turn when the daemon has observed no model output or tool milestone for ten
 minutes while the child is working. The notice respects parent budget holds
 and does not mean the work stopped. If an executor launch fails after it may
 have started, inspect the retained child before replacing it. Closing makes its

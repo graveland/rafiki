@@ -3,7 +3,10 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"testing"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/sched"
+	"go.graveland.dev/rafiki/pkg/store"
 )
 
 func TestLifecycleStartupNoticeThroughActivation(t *testing.T) {
@@ -96,6 +100,19 @@ func TestLifecycleWorkerSilenceFollowsRealProgressAndBudget(t *testing.T) {
 		}
 		return nil
 	})
+	// A known wait suspends the same turn and discards elapsed time.
+	emit := func(frame, status string) {
+		ck.NoError(ch.Send([]byte("__emit_event:" + frame)))
+		ck.Eventually(time.Second, "worker status reached "+status, func() error {
+			c.workerSilence.mu.Lock()
+			defer c.workerSilence.mu.Unlock()
+			worker, ok := c.st.Get(id)
+			if spell := c.workerSilence.spells[id]; !ok || string(worker.Status) != status || spell == nil || spell.active != child.WorkerProgressActive(worker.Status) {
+				return fmt.Errorf("status=%s", worker.Status)
+			}
+			return nil
+		})
+	}
 	pending := func() []string {
 		rows, err := q.Pending(ctx, parent)
 		ck.NoError(err)
@@ -111,8 +128,20 @@ func TestLifecycleWorkerSilenceFollowsRealProgressAndBudget(t *testing.T) {
 	rows := pending()
 	ck.Len(rows, 1)
 	ck.StrContains(rows[0], "no model output or tool milestone was observed")
+	// Neither ordinary delivery nor an explicit steer may interrupt a busy
+	// Fundi coordinator, even before its budget is held.
+	ck.NoError(c.st.Update(parent, func(s *childstore.Session) { s.Kind = protocol.KindFundi }))
+	c.st.SetStatus(parent, protocol.StatusRunning)
+	ck.False(c.steersWhenBusy(parent, inbox.WorkerSilenceSource))
+	c.deliverLifecycleNotices(ctx, []string{parent})
+	ck.True(errors.Is(c.inbox.DeliverSteer(ctx, parent, inbox.WorkerSilenceSource), errInboxDeferred))
+	ck.Len(pending(), 1)
+	ck.False(hasFrame(parentCh, "steer", "no model output"))
+	ck.False(hasFrame(parentCh, "prompt", "no model output"))
+	ck.NoError(c.st.Update(parent, func(s *childstore.Session) { s.Kind = protocol.KindClaude }))
+	c.st.SetStatus(parent, protocol.StatusIdle)
 	c.breaches.mark(parent)
-	c.deliverDarajaNotices(ctx, []string{parent})
+	c.deliverLifecycleNotices(ctx, []string{parent})
 	ck.Len(pending(), 1)
 	ck.False(hasFrame(parentCh, "prompt", "no model output"))
 	c.breaches.clear(parent)
@@ -121,21 +150,12 @@ func TestLifecycleWorkerSilenceFollowsRealProgressAndBudget(t *testing.T) {
 	clk.Advance(3 * workerSilenceLimit)
 	ck.Empty(pending(), "same silence never repeats")
 	ck.NoError(ch.Send([]byte(`__emit_event:{"type":"tool_execution_end","toolCallId":"synthetic"}`)))
-	ck.Eventually(time.Second, "real progress re-armed silence", func() error {
-		c.workerSilence.mu.Lock()
-		defer c.workerSilence.mu.Unlock()
-		if c.workerSilence.spells[id].sent {
-			return fmt.Errorf("not re-armed")
-		}
-		return nil
-	})
-	clk.Advance(workerSilenceLimit)
-	ck.Len(pending(), 1)
-	// Further observations cannot stack parent wakes while one is pending.
-	queued, err := f.store.QueueWorkerSilence(ctx, id, c.daemonID, "", "duplicate")
-	ck.NoError(err)
-	ck.False(queued)
-	ck.Len(pending(), 1)
+	emit(`{"type":"batch_wait_start"}`, string(protocol.StatusBatchWait))
+	clk.Advance(2 * workerSilenceLimit)
+	ck.Empty(pending())
+	emit(`{"type":"batch_wait_end"}`, string(protocol.StatusStreaming))
+	clk.Advance(2 * workerSilenceLimit)
+	ck.Empty(pending(), "progress and a wait do not create a second advisory in the same turn")
 	// End and begin a genuine new spell without a progress frame. This is a
 	// separate stale-timer fence from the output-based re-arm above.
 	c.releaseHeldInbox(parent)
@@ -157,6 +177,106 @@ func TestLifecycleWorkerSilenceFollowsRealProgressAndBudget(t *testing.T) {
 		}
 		return nil
 	})
-	clk.Advance(workerSilenceLimit)
+	// Suppress the first deadline while paused, then measure a fresh window.
+	clk.Advance(workerSilenceLimit / 2)
+	emit(`{"type":"batch_wait_start"}`, string(protocol.StatusBatchWait))
+	clk.Advance(3 * workerSilenceLimit)
+	ck.Empty(pending())
+	emit(`{"type":"batch_wait_end"}`, string(protocol.StatusStreaming))
+	clk.Advance(workerSilenceLimit - time.Second)
+	ck.Empty(pending())
+	clk.Advance(time.Second)
 	ck.Len(pending(), 1)
+	queued, err := f.store.QueueWorkerSilence(ctx, id, c.daemonID, "", "duplicate")
+	ck.NoError(err)
+	ck.False(queued)
+	ck.Len(pending(), 1)
+	// Retire and replace the actual wrapper with another instance of the same
+	// child ID; simulate progress/timer already in flight for the old one.
+	c.workerSilence.mu.Lock()
+	old := c.workerSilence.spells[id]
+	oldTicket := old.ticket
+	c.workerSilence.mu.Unlock()
+	_, err = c.Kill(ctx, id, 0, 0)
+	ck.NoError(err)
+	replacement, err := child.Spawn(ctx, spec)
+	ck.NoError(err)
+	base, _ := c.st.Get(id)
+	_, err = c.activateLiveChild(id, replacement, fakePiBin(t), protocol.SpawnRequest{}, &base, true, "", "")
+	ck.NoError(err)
+	ck.NoError(replacement.Send([]byte(`__emit_event:{"type":"agent_start"}`)))
+	ck.Eventually(time.Second, "replacement spell", func() error {
+		c.workerSilence.mu.Lock()
+		defer c.workerSilence.mu.Unlock()
+		if spell := c.workerSilence.spells[id]; spell == nil || spell.ch != replacement {
+			return fmt.Errorf("replacement not armed")
+		}
+		return nil
+	})
+	clk.Advance(workerSilenceLimit / 2)
+	c.workerProgress(ch)
+	c.checkWorkerSilence(id, parent, old, oldTicket)
+	c.workerSilence.mu.Lock()
+	deadline := c.workerSilence.spells[id].until
+	c.workerSilence.mu.Unlock()
+	ck.True(deadline.Equal(clk.Now().Add(workerSilenceLimit/2)), "retired wrapper must not extend replacement window")
+	ck.True(errors.Is(old.ctx.Err(), context.Canceled))
+	// Outage at the replacement's deadline must not bypass the durable queue.
+	deadlineText := "As of " + clk.Now().Add(workerSilenceLimit/2).UTC().Format(time.RFC3339)
+	f.pool.Close()
+	clk.Advance(workerSilenceLimit / 2)
+	c.workerSilence.mu.Lock()
+	attempted := c.workerSilence.spells[id].sent
+	c.workerSilence.mu.Unlock()
+	ck.True(attempted, "deadline exercised the outage")
+	ck.False(hasFrame(parentCh, "prompt", deadlineText), "DB failure must not inject the replacement advisory live")
+}
+
+func TestLifecycleWorkerSilenceDurableScopeAndLease(t *testing.T) {
+	f := newForkFixture(t)
+	c := f.ctrl
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	parent := spawnTestChild(t, c, nil)
+	pch, ok := c.cm.Get(parent)
+	ck.True(ok)
+	c.inbox = c.newInboxQueue(inboxdb.New(f.pool))
+	c.openScheduleGate(ctx)
+	for _, tc := range []struct {
+		id, parent, owner, policy string
+		want                      bool
+	}{
+		{"valid", parent, "", protocol.NotifyResult, true},
+		{"foreign", parent, f.owner, protocol.NotifyResult, false},
+		{"no-parent", "", "", protocol.NotifyResult, false},
+		{"not-quiet", parent, "", "", false},
+	} {
+		labels := map[string]string{}
+		if tc.parent != "" {
+			labels[childstore.LabelParent] = tc.parent
+		}
+		ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{ChildID: tc.id, OwnerUserID: tc.owner, DaemonID: c.daemonID, Status: string(protocol.StatusStreaming), Kind: protocol.KindClaude, SpawnedAt: time.Now(), Labels: labels, NotifyPolicy: tc.policy}))
+		queued, err := f.store.QueueWorkerSilence(ctx, tc.id, c.daemonID, "", "scoped silence")
+		ck.NoError(err)
+		ck.Eq(tc.want, queued, tc.id)
+	}
+	ck.NoError(c.st.Update(parent, func(s *childstore.Session) { s.Kind = protocol.KindFundi }))
+	ck.True(errors.Is(c.inbox.Deliver(ctx, parent, inbox.WorkerSilenceSource), errInboxDeferred), "Fundi parent without a lease cannot receive an advisory")
+	ck.False(hasFrame(pch, "prompt", "scoped silence"))
+	c.leases = store.NewLeases(f.pool)
+	lease, acquired, err := c.leases.Acquire(ctx, f.conversation(t), c.daemonID, time.Minute)
+	ck.NoError(err)
+	ck.True(acquired)
+	c.trackLease(parent, lease)
+	ck.NoError(c.inbox.Deliver(ctx, parent, inbox.WorkerSilenceSource))
+	waitLifecycleFrame(t, pch, "scoped silence")
+	c.releaseLease(parent)
+	// Silence is not routed to a closed durable parent even if the worker row remains.
+	ck.NoError(f.store.Delete(ctx, parent))
+	ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{ChildID: "after-close", DaemonID: c.daemonID, Status: string(protocol.StatusStreaming), Kind: protocol.KindClaude, SpawnedAt: time.Now(), Labels: map[string]string{childstore.LabelParent: parent}, NotifyPolicy: protocol.NotifyResult}))
+	queued, err := f.store.QueueWorkerSilence(ctx, "after-close", c.daemonID, "", "closed parent")
+	ck.NoError(err)
+	ck.False(queued)
+	// Do not let fixture teardown rewrite the closed row as a fake Fundi child.
+	ck.NoError(c.st.Update(parent, func(s *childstore.Session) { s.Kind = protocol.KindClaude }))
 }

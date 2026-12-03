@@ -313,7 +313,11 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 	}
 
 	snap, ok := c.st.Get(b.ChildID)
-	if b.Source == inbox.DarajaNoticeSource {
+	// This source never bypasses idle or budget through DeliverSteer.
+	if b.Source == inbox.WorkerSilenceSource && b.Mode != inbox.ModePrompt {
+		return false, errInboxDeferred
+	}
+	if b.Source == inbox.DarajaNoticeSource || b.Source == inbox.WorkerSilenceSource {
 		c.schedGate.mu.Lock()
 		ready := c.schedGate.open
 		c.schedGate.mu.Unlock()
@@ -951,6 +955,7 @@ func (c *Controller) releaseHeldInbox(rootID string) {
 			continue // an exited child's queue is replayed on resume
 		}
 
+		c.resetWorkerSilenceAfterHold(id)
 		c.replayInbox(ctx, id)
 		c.releaseVolatileSettles(id)
 	}

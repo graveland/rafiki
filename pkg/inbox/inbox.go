@@ -26,6 +26,9 @@ import (
 // fragments so boot/budget hold and retry cannot bypass a separate debounce.
 const DarajaNoticeSource = "daraja-state"
 
+// WorkerSilenceSource is a durable, prompt-only progress observation.
+const WorkerSilenceSource = "worker-silence"
+
 type LifecycleObservation int
 
 const (
