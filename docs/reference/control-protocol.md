@@ -209,10 +209,9 @@ the credential, and it reverse-proxies the daemon's whole proxy face.
 ### The protocol epoch
 
 The wire carries a version so a stale peer fails loudly instead of silently
-exchanging fields the two sides no longer agree on. `protocol.Epoch` is the
-value — **4** today, and a peer that sends no header is an epoch-1 peer
-(`pkg/protocol/epoch.go`; the constant is bumped on every wire-breaking
-change). It rides the HTTP header **`Rafiki-Protocol`** (`protocol.EpochHeader`).
+exchanging incompatible fields. `protocol.Epoch` is **5**, and a peer that
+sends no header is an epoch-1 peer (`pkg/protocol/epoch.go`; the constant is
+bumped on every wire-breaking change). It rides the HTTP header **`Rafiki-Protocol`** (`protocol.EpochHeader`).
 
 **Connect (control plane).** Every client request carries `Rafiki-Protocol: 5`
 — the Go client transport sets it in `bearerTransport` (`cmd/rafiki/connectclient.go`),
@@ -256,7 +255,7 @@ the client surfaces that more specific message as-is.
 **Executor and daraja upgrade links.** The dialing side sets the header on the
 HTTP Upgrade request (`upgradeconn.Dial`); `upgradeconn.Handler` refuses a
 mismatch with a **plain 400** and a body naming both epochs ("rafiki protocol
-mismatch: this side speaks 4, peer sent none"). It runs BEFORE `authorize`:
+mismatch: this side speaks 5, peer sent none"). It runs BEFORE `authorize`:
 pure, no side effects, and a plain status that never hijacks — so a peer never
 spends a one-shot ticket or enroll token on an exchange the far side cannot
 finish. The 400 is terminal for the client (the existing 400/401/403-terminal

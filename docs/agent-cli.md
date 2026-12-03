@@ -1352,7 +1352,7 @@ rafiki memory reject ID --generation N --pending-sha256 SHA --live-sha256 SHA
 rafiki memory identity put SLUG [--dir ENTRY]... [--remote REMOTE]...
 rafiki memory trash [--batch ID] [--page-size N] [--page-token TOKEN]
 rafiki memory restore ID [--as <path>]
-rafiki memory restore --batch ID [--select ID]... [--as <path>]
+rafiki memory restore --batch ID [--select ID]...
 rafiki memory move-tree FROM TO [--expect-count N] [--lift-caps]
 rafiki memory move-tree --undo BATCH [--lift-caps]
 rafiki memory backfill --since DURATION|RFC3339 --max-cost USD   # admin credential
@@ -1424,9 +1424,9 @@ rafiki memory status
   restore`** a row or batch; no selection on a batch means the whole batch.
   **`memory move-tree`** renames a subtree; use the rename receipt's batch ID
   for `--undo`. An inverse of more than 25 memories and tasks combined needs
-  its own `--lift-caps`; it never inherits the forward lift. Restoring to a
-  different key with `--as <path>` requires exactly one selected row. It
-  creates a new live ID and consumes the old
+  its own `--lift-caps`; it never inherits the forward lift. Use `--as <path>`
+  only with `restore ID`, not with `--batch` even if only one row is selected.
+  Restoring to a different key creates a new live ID and consumes the old
   tombstone; restoring in place keeps the ID but clears old deletion, move,
   approval and writer attribution. Task notes must remain on the same task;
   restore cannot revive a note whose task was moved or replaced. Rename
