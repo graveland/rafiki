@@ -113,6 +113,41 @@ func TestMigrate0086RefusesRootOnlyInstructionRow(t *testing.T) {
 	check0086Refusal(t, []string{"auto-load"}, "Invalid name rows: 0; live collision rows: 0; invalid namespace rows: 1.")
 }
 
+func TestMigrate0086RefusesUnmigratableRenameMemberNames(t *testing.T) {
+	for _, tc := range []struct{ field, oldName, newName string }{
+		{"old_name", "a.b", "valid"},
+		{"new_name", "valid", "a.b"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			ctx := t.Context()
+			db, owner := memory0085Fixture(t)
+			var batch, member string
+			a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body)
+				VALUES($1,'p.x','valid','body') RETURNING id`, owner).Scan(&member))
+			a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory_rename_batch(owner_user_id,source,destination)
+				VALUES($1,'q','p') RETURNING id`, owner).Scan(&batch))
+			_, err := db.Exec(ctx, `INSERT INTO conversations.memory_rename_member
+				(owner_user_id,batch_id,member_kind,member_id,old_path,new_path,old_name,new_name,post_move_generation)
+				VALUES($1,$2,'memory',$3,'q.x','p.x',$4,$5,2)`, owner, batch, member, tc.oldName, tc.newName)
+			a.NoError(err)
+			state := func() (memory, audit string) {
+				t.Helper()
+				a.NoError(db.QueryRow(ctx, `SELECT to_jsonb(m)::text, to_jsonb(r)::text
+					FROM conversations.memory m JOIN conversations.memory_rename_member r
+					ON r.owner_user_id=m.owner_user_id AND r.member_id=m.id
+					WHERE m.owner_user_id=$1 AND m.id=$2 AND r.batch_id=$3`, owner, member, batch).Scan(&memory, &audit))
+				return memory, audit
+			}
+			beforeMemory, beforeAudit := state()
+			assert0086Refusal(t, Migrate(ctx, db), "Invalid name rows: 1; live collision rows: 0; invalid namespace rows: 0.")
+			afterMemory, afterAudit := state()
+			a.Eq(beforeMemory, afterMemory)
+			a.Eq(beforeAudit, afterAudit)
+		})
+	}
+}
+
 func check0086Refusal(t *testing.T, names []string, counts string) {
 	a := assert.NewAborting(t)
 	ctx := t.Context()
@@ -121,7 +156,16 @@ func check0086Refusal(t *testing.T, names []string, counts string) {
 		_, err := db.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at) VALUES($1,'x',$2,'body',now())`, owner, name)
 		a.NoError(err)
 	}
-	err := Migrate(ctx, db)
+	assert0086Refusal(t, Migrate(ctx, db), counts)
+	for _, name := range names {
+		var key string
+		a.NoError(db.QueryRow(ctx, `SELECT path::text FROM conversations.memory WHERE owner_user_id=$1 AND name=$2`, owner, name).Scan(&key))
+		a.Eq("x", key)
+	}
+}
+
+func assert0086Refusal(t *testing.T, err error, counts string) {
+	t.Helper()
 	var pg *pgconn.PgError
 	if !errors.As(err, &pg) {
 		t.Fatalf("expected migration refusal, got %v", err)
@@ -129,11 +173,6 @@ func check0086Refusal(t *testing.T, names []string, counts string) {
 	want := "migration 0086 refused: stop all memory writers and renderers; an operator must rename or delete the offending memory rows (including tombstones) before retrying. No rows were changed. "
 	if pg.Message != want+counts {
 		t.Fatalf("unexpected refusal: %s", pg.Message)
-	}
-	for _, name := range names {
-		var key string
-		a.NoError(db.QueryRow(ctx, `SELECT path::text FROM conversations.memory WHERE owner_user_id=$1 AND name=$2`, owner, name).Scan(&key))
-		a.Eq("x", key)
 	}
 }
 

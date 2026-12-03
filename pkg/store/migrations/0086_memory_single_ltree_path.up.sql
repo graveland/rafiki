@@ -79,7 +79,7 @@ CREATE INDEX memory_render_instruction_pending ON conversations.memory
 -- are still filtered at snapshot time after bounded sampling.
 CREATE INDEX memory_render_background ON conversations.memory (owner_user_id,path)
     WHERE deleted_at IS NULL AND instruction_root IS NULL
-      AND NOT path ~ 'projects.*{1}.identity' AND NOT path ~ '*.tasks.*'
+      AND NOT path ~ 'projects.*{1}.identity' AND NOT path ~ '*.tasks.*{1,}'
       AND (path <@ 'user' OR path <@ 'projects');
 
 -- Directory traversal seeks to the next distinct slug. An exact slug then

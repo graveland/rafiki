@@ -244,3 +244,20 @@ func TestDirectoryListsSharedSlugExcludesAutoLoadSlug(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestRenderBackgroundIncludesTasksLeafButNotDescendants(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := t.Context()
+	a := assert.NewAborting(t)
+	owner := insertUser(t, pool, uuid.NewString())
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) VALUES
+		($1,'user.tasks','background hook'),($1,'user.tasks.2','task note')`, owner)
+	a.NoError(err)
+	a.NoError(s.WithRenderSnapshot(ctx, owner, func(r RenderReader) error {
+		entries, more, err := r.Index(ctx, "")
+		a.NoError(err)
+		a.False(more)
+		a.EqDeep([]recall.IndexEntry{{Path: "user.tasks", Hook: "background hook"}}, entries)
+		return nil
+	}))
+}

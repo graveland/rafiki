@@ -107,7 +107,7 @@ const renderProjectNamesCTE = `WITH RECURSIVE memory_slugs(slug,n) AS (
 // Bound candidate rows before binary sort, hook extraction, and window
 // aggregation. The branch for the matched project has its own input budget.
 const renderBackgroundPredicate = `deleted_at IS NULL AND instruction_root IS NULL
- AND NOT path ~ 'projects.*{1}.identity' AND NOT path ~ '*.tasks.*'
+ AND NOT path ~ 'projects.*{1}.identity' AND NOT path ~ '*.tasks.*{1,}'
  AND (path <@ 'user' OR path <@ 'projects')`
 
 const renderIndexSQL = `WITH sample AS MATERIALIZED (
