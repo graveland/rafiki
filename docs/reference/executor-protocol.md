@@ -1727,7 +1727,9 @@ server — so an operator upgrades the laptop rather than debugging a config.
 If Connect returns a wrapped EOF while sending Start, the daemon makes one
 bounded receive to recover the status without resending Start. EOF alone,
 disconnects, and timeouts are not version-gap evidence. The dial context can
-cancel startup; once started, the stream outlives that context.
+cancel startup; if cancellation wins at handoff, the daemon returns no
+session and closes the request side after Send returns so HTTP/2 can end the
+stream. A successfully handed-off stream outlives the dial context.
 
 ## Installing over ssh
 

@@ -60,9 +60,10 @@ func (s *delayedAppendStore) ChildrenSince(context.Context, time.Time) (map[stri
 // A child's durable events must reach subscribers in ORDINAL order, not merely
 // with distinct ordinals.
 //
-// Ordinal allocation is serialized (eventlogdb takes a per-child advisory lock)
-// but the publish that follows it is a separate step, so a publisher descheduled
-// between the two lets a later append publish first. Every cursor-based consumer
+// eventlogdb allocates via a single atomic INSERT arbitrated by the primary
+// key. Only the controller's publish lock orders append and bus publish
+// together: without it, a publisher descheduled after its INSERT lets a later
+// append publish first. Every cursor-based consumer
 // then sees the earlier event at or below its cursor and drops it as already
 // delivered — connectapi's delivery.live does it, and so does the cockpit's
 // session. A dropped user_message is a message that never appears in the

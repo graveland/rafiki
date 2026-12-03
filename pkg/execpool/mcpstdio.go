@@ -68,6 +68,11 @@ func (t *MCPStdioTransport) noteExited(status, tail string) {
 // Connection over its stdio. A spawn failure surfaces here, synchronously, as
 // the dial error — the caller learns why before it begins its handshake.
 func (t *MCPStdioTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	return t.connect(ctx, nil)
+}
+
+// beforeHandoff is a test seam for the race between Started and cancellation.
+func (t *MCPStdioTransport) connect(ctx context.Context, beforeHandoff func(context.Context)) (mcp.Connection, error) {
 	if t.pool == nil {
 		return nil, fmt.Errorf("execpool: mcp server %q: no executor pool", t.name)
 	}
@@ -81,20 +86,30 @@ func (t *MCPStdioTransport) Connect(ctx context.Context) (mcp.Connection, error)
 	// process exits — never because a handshake's ctx expired.
 	sctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stream := client.MCPStdio(sctx)
+	abort := func() {
+		cancel()
+		// After response headers, HTTP/2 can be blocked reading the request
+		// pipe and won't observe cancellation until that read unblocks.
+		// Close the request only after Send has returned (same stream side).
+		_ = stream.CloseRequest()
+	}
 
 	// The caller can cancel startup, including a blocked Send, but a
 	// successfully started stream must outlive the caller's dial context.
 	stop := context.AfterFunc(ctx, cancel)
 	first, err := t.start(ctx, stream, mcpStdioStartTimeout)
+	if err == nil && first.GetStarted() != nil && beforeHandoff != nil {
+		beforeHandoff(sctx)
+	}
 	if !stop() && !errors.Is(err, ctx.Err()) {
 		err = errors.Join(err, ctx.Err())
 	}
 	if err != nil {
-		cancel()
+		abort()
 		return nil, t.dialError(err)
 	}
 	if first.GetStarted() == nil {
-		cancel()
+		abort()
 		return nil, fmt.Errorf("execpool: mcp server %q: first response message was not started", t.name)
 	}
 	slog.Debug("execpool: mcp server started", "server", t.name, "executor", t.executorID,

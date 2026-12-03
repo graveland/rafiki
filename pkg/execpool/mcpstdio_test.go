@@ -215,13 +215,66 @@ func TestMCPStdioStartPreservesTransportAndTimeout(t *testing.T) {
 	}
 }
 
-type mcpStartFailureHandler struct {
+type mcpStartHandler struct {
 	*stubHandler
-	fail func() error
+	run func(context.Context, *connect.BidiStream[executorpb.MCPStdioRequest, executorpb.MCPStdioResponse]) error
 }
 
-func (h *mcpStartFailureHandler) MCPStdio(context.Context, *connect.BidiStream[executorpb.MCPStdioRequest, executorpb.MCPStdioResponse]) error {
-	return h.fail()
+func (h *mcpStartHandler) MCPStdio(ctx context.Context, stream *connect.BidiStream[executorpb.MCPStdioRequest, executorpb.MCPStdioResponse]) error {
+	return h.run(ctx, stream)
+}
+
+func TestMCPStdioTransportRejectsCancelAtStartedHandoff(t *testing.T) {
+	c := assert.NewAborting(t)
+	const executorID = "exec-canceled"
+	p := New(newFakeStore(executorID))
+	p.healthInterval = time.Hour
+	closed := make(chan struct{})
+	handler := &mcpStartHandler{
+		stubHandler: &stubHandler{executorID: executorID},
+		run: func(ctx context.Context, stream *connect.BidiStream[executorpb.MCPStdioRequest, executorpb.MCPStdioResponse]) error {
+			if _, err := stream.Receive(); err != nil {
+				return err
+			}
+			if err := stream.Send(&executorpb.MCPStdioResponse{
+				Msg: &executorpb.MCPStdioResponse_Started{Started: &executorpb.MCPStdioStarted{Pid: 42}},
+			}); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			close(closed)
+			return ctx.Err()
+		},
+	}
+	c.NoError(joinViaUpgrade(t, p, handler), "join")
+	waitFor(t, 5*time.Second, "executor to join", func() bool { return len(p.Live()) == 1 })
+	watchdog, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancel(watchdog)
+	defer cancel()
+	tr := NewMCPStdioTransport(p, executorID, "fixture")
+	atHandoff := false
+	conn, err := tr.connect(ctx, func(streamCtx context.Context) {
+		atHandoff = true
+		// The real Started was read, but Connect hasn't disarmed AfterFunc.
+		cancel()
+		select {
+		case <-streamCtx.Done(): // proves the callback fired before handoff
+		case <-watchdog.Done():
+			t.Fatal("dial cancellation did not reach the detached stream context")
+		}
+	})
+	if conn != nil {
+		_ = conn.Close()
+		t.Fatal("Connect returned a live connection for a canceled startup stream")
+	}
+	c.True(atHandoff, "startup must have received the real Started response")
+	c.True(errors.Is(err, context.Canceled), "Connect must report caller cancellation: %v", err)
+	select {
+	case <-closed:
+	case <-watchdog.Done():
+		t.Fatal("executor stream did not close after dial cancellation")
+	}
 }
 
 func TestMCPStdioTransportDoesNotMislabelLinkFailures(t *testing.T) {
@@ -236,9 +289,9 @@ func TestMCPStdioTransportDoesNotMislabelLinkFailures(t *testing.T) {
 			p := New(newFakeStore(executorID))
 			p.healthInterval = time.Hour
 			linked := make(chan net.Conn, 1)
-			handler := &mcpStartFailureHandler{
+			handler := &mcpStartHandler{
 				stubHandler: &stubHandler{executorID: executorID},
-				fail: func() error {
+				run: func(context.Context, *connect.BidiStream[executorpb.MCPStdioRequest, executorpb.MCPStdioResponse]) error {
 					if disconnect {
 						_ = (<-linked).Close() // Drop the link before a status can be sent.
 					}

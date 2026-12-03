@@ -7,10 +7,10 @@ import "sync"
 // publishLocks serializes publication per child, so one child's durable events
 // reach subscribers in ORDINAL order.
 //
-// Ordinal order is not the same thing as ordinal allocation. eventlogdb
-// allocates under a per-child advisory lock, but the publish that follows it is
-// a separate step, and a publisher descheduled between the two lets a LATER
-// append publish first. Every cursor-based consumer then sees the earlier event
+// eventlogdb allocates an ordinal in a single atomic INSERT, with concurrent
+// attempts arbitrated by the primary key. That doesn't order the separate bus
+// publish: without publishLocks covering both steps, a publisher descheduled
+// after its INSERT lets a LATER append publish first. Every cursor-based consumer then sees the earlier event
 // at or below its cursor and drops it as already delivered — connectapi's
 // delivery.live does exactly that, and so does the cockpit's session cursor. A
 // dropped user_message is a message that never reaches the transcript and a
