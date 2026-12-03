@@ -25,6 +25,8 @@ import (
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/pymodules"
+	"go.graveland.dev/rafiki/pkg/quota"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/tags"
 	"go.graveland.dev/rafiki/pkg/tasks"
@@ -46,14 +48,6 @@ func (s *mcpStubUsers) Authenticate(_ context.Context, token string) (users.Iden
 		return users.Identity{}, users.ErrNotFound
 	}
 	return id, nil
-}
-
-// mcpStubQuota is a quota source for tests that need quota_status to
-// materialize: a real *quota.Store is non-nil only over a pool.
-type mcpStubQuota struct{}
-
-func (mcpStubQuota) RateLimitStatus(context.Context) (tools.QuotaStatus, bool, error) {
-	return tools.QuotaStatus{}, false, nil
 }
 
 func discardLogger() *slog.Logger {
@@ -371,26 +365,49 @@ func TestMCPFaceExposesTheExpectedToolNames(t *testing.T) {
 	c.NotContains(names, "quota_status", "DB-less face (nil quota store) materialized quota_status; the blueprint's decline rule must fire")
 }
 
-// The complete surface — every blueprint, quota_status included — materializes
-// when its source exists, so the DB-less declines above cannot hide a
-// blueprint that stopped materializing for some other reason.
-func TestMCPFaceMaterializesTheFullSetWhenAQuotaSourceExists(t *testing.T) {
-	face, ledger := mcpFaceFixture(t)
-	face.controller().recall = &recallRuntime{st: &fakeRecallStore{}}
-	opts := tools.ToolOpts{
-		Agents:        newUserSpawner(face.controller(), users.Identity{UserID: "u-alice", Username: "alice"}),
-		Tasks:         ledger,
-		Quota:         mcpStubQuota{},
-		Conversations: newMCPConversationReader(face.controller(), users.Identity{UserID: "u-alice"}),
-	}
-	if rb := newRecallBinding(face.controller(), users.Identity{UserID: "u-alice"}, ""); rb != nil {
-		opts.Recall = rb
-	}
+// Run the actual bearer-authenticated mount. Only the backing stores are
+// fixtures: quota is advertised on a non-nil store (not queried here), and
+// the recall store records which actor the bound tool executes as.
+func mcpQuotaInventory(t *testing.T, token string, actor recall.Actor) []string {
+	t.Helper()
+	c := assert.NewAborting(t)
+	face, _ := mcpFaceFixture(t)
+	ctrl := face.controller()
+	registerMCPChild(t, ctrl, "u-alice", "c_child")
+	st := &ingressMemoryStore{live: "fixture-live", pending: "fixture-proposal"}
+	ctrl.recall = &recallRuntime{st: st}
+	face.quota = &quota.Store{} // non-nil source enables quota_status; no DB call during tools/list
+	auth := ingressMemoryAuth(ctrl, "u-alice")
+	mux := http.NewServeMux()
+	h := &server.Handler{}
+	h.MCPPath, h.MCP = face.Routes()
+	h.Mount(mux, auth.Middleware)
+	sid := mcpHandshake(t, mux, token)
+	code, _, msgs := mcpPost(t, mux, sid, token, mcpListToolsBody)
+	c.Eq(http.StatusOK, code)
+	var listing struct{ Tools []struct{ Name string } }
+	raw, err := json.Marshal(mcpResponseFor(t, msgs, 2))
+	c.NoError(err)
+	c.NoError(json.Unmarshal(raw, &listing))
 	var names []string
-	for _, tool := range mcpToolset(opts, discardLogger()) {
-		names = append(names, tool.Name())
+	for _, tool := range listing.Tools {
+		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
+	code, _, msgs = mcpPost(t, mux, sid, token, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_get","arguments":{"path":"user.auto-load","name":"rule","actor":"human"}}}`)
+	c.Eq(http.StatusOK, code)
+	text, isErr := mcpResultText(t, msgs, 3)
+	c.False(isErr)
+	c.StrContains(text, "fixture-proposal", "an agent uses the effective view, not the human inspection view")
+	c.Eq(actor, st.lastActor(), "tool must use the mounted ingress actor, not its arguments")
+	return names
+}
+
+// The complete top-level agent surface — quota_status included — materializes
+// when its sources exist. Top-level agent authority comes from a user bearer
+// on the MCP ingress, not from an empty in-process child ID.
+func TestMCPFaceMaterializesTheFullSetWhenAQuotaSourceExists(t *testing.T) {
+	names := mcpQuotaInventory(t, proxyUserToken, recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: "u-alice"})
 	want := []string{
 		"agent_kill",
 		"agent_list",
@@ -979,39 +996,19 @@ func TestMCPFaceDescriptionsDoNotDeferToTheNativeSubagentTool(t *testing.T) {
 	}
 }
 
-// TestChildTokenGetsTheUserToolSet: a per-child token identity binds a
-// controllerSpawner scoped to the child's own subtree, and the surface is the
-// same tool set a user credential gets — scope comes from
-// controllerSpawner.authorize, never a per-tool allowlist. The exact names are
-// the assertion of record (test/integration/mcp_test.go).
+// TestChildTokenGetsTheUserToolSet pins the shared tool inventory plus the
+// mounted child-only tools; the child's actor still comes from its per-child
+// credential even when that child has no parent.
 func TestChildTokenGetsTheUserToolSet(t *testing.T) {
 	c := assert.NewAborting(t)
-	face, _ := mcpFaceFixture(t)
-	// The DB-less fixture's *quota.Store is nil, so quota_status declines by
-	// its own rule; stub the reader for the full-set assertion, exactly as
-	// TestMCPFaceMaterializesTheFullSetWhenAQuotaSourceExists does. The
-	// conversation reader is set unconditionally, exactly as getServer does:
-	// a child-attributed identity carries the OWNER's user id, so the reader
-	// binds that owner's scope.
-	face.controller().recall = &recallRuntime{st: &fakeRecallStore{}}
-	opts := tools.ToolOpts{
-		Agents:        newControllerSpawner(face.controller(), "c-child"),
-		Tasks:         face.controller().tasks,
-		Quota:         mcpStubQuota{},
-		Conversations: newMCPConversationReader(face.controller(), users.Identity{UserID: "u-owner"}),
-	}
-	if rb := newRecallBinding(face.controller(), users.Identity{UserID: "u-owner"}, ""); rb != nil {
-		opts.Recall = rb
-	}
-	var names []string
-	for _, tool := range mcpToolset(opts, discardLogger()) {
-		names = append(names, tool.Name())
-	}
-	slices.Sort(names)
+	names := mcpQuotaInventory(t, proxyChildToken, recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: "u-alice", ChildID: "c_child"})
 	want := []string{
 		"agent_kill",
 		"agent_list",
 		"agent_models",
+		"agent_note",
+		"agent_report",
+		"agent_result",
 		"agent_route",
 		"agent_send",
 		"agent_set_budget",
@@ -1051,13 +1048,6 @@ func TestChildTokenGetsTheUserToolSet(t *testing.T) {
 	}
 	c.EqDiff(want, names, "child-token tool set")
 
-	// The identity, not just the spawner, drives the binding: a
-	// ProvenanceChildToken request through getServer must materialize a
-	// server (its only decline here would be the DB-less quota one, never a
-	// credential refusal).
-	r := httptest.NewRequest(http.MethodPost, mcpFacePath, nil)
-	ctx := server.WithIdentity(r.Context(), &server.Identity{UserID: "u-owner", ChildID: "c-child", Via: server.ProvenanceChildToken})
-	c.NotNil(face.getServer(r.WithContext(ctx)), "a ProvenanceChildToken identity got no server from getServer")
 }
 
 // TestSiblingCannotUseSiblingSession pins the (UserID, ChildID) rekey: two
