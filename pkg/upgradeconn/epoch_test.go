@@ -58,15 +58,17 @@ func TestUpgradeEpochMismatchIsAPlain400AndNeverHijacks(t *testing.T) {
 		},
 		func(conn *Conn, _ struct{}) { conn.Close() })
 
+	wrongEpoch := strconv.Itoa(protocol.Epoch - 1)
 	for _, tc := range []struct {
 		name  string
 		epoch string
 		peer  string
 	}{
 		{"missing header is epoch 1", "", "none"},
-		{"wrong value", "2", "2"},
+		{"wrong value", wrongEpoch, wrongEpoch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
 			resp := rawUpgradeRequest(t, addr, tc.epoch)
 			defer resp.Body.Close()
 			c.Eq(http.StatusBadRequest, resp.StatusCode, "status")
@@ -117,7 +119,7 @@ func TestDialRejectsA101WithTheWrongEpoch(t *testing.T) {
 	var ref *Refused
 	c.Require().True(errors.As(err, &ref), "want *Refused, got %v", err)
 	c.Eq(http.StatusBadRequest, ref.Status, "status: 400 is terminal for the reconnect loops")
-	c.StrContains(ref.Reason, "rafiki protocol mismatch: this side speaks 4", "reason")
+	c.StrContains(ref.Reason, "rafiki protocol mismatch: this side speaks "+strconv.Itoa(protocol.Epoch)+", peer sent none", "reason")
 }
 
 // TestDialSendsTheEpoch pins that the epoch is set inside Dial, so no caller

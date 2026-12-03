@@ -30,7 +30,6 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 // protocol_mismatch, and the response STILL carries the daemon's own epoch so a
 // client can always read it.
 func TestRequireEpochRefusesMissingAndWrongValues(t *testing.T) {
-	c := assert.NewAborting(t)
 	srv := httptest.NewServer(RequireEpoch(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})))
@@ -48,15 +47,17 @@ func TestRequireEpochRefusesMissingAndWrongValues(t *testing.T) {
 		}),
 	}, srv.URL)
 
+	wrongEpoch := strconv.Itoa(protocol.Epoch - 1)
 	for _, tc := range []struct {
 		name  string
 		epoch string
 		peer  string
 	}{
 		{"missing header is epoch 1", "", "none"},
-		{"wrong value", "2", "2"},
+		{"wrong value", wrongEpoch, wrongEpoch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
 			req := connect.NewRequest(&rafikiv1.ListModelsRequest{})
 			if tc.epoch != "" {
 				req.Header().Set(protocol.EpochHeader, tc.epoch)
@@ -64,7 +65,7 @@ func TestRequireEpochRefusesMissingAndWrongValues(t *testing.T) {
 			_, err := client.ListModels(context.Background(), req)
 			c.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "code")
 			c.Eq(protocol.ErrProtocolMismatch, rpcreason.Reason(err), "reason")
-			c.StrContains(err.Error(), "this daemon speaks rafiki protocol 4", "message")
+			c.StrContains(err.Error(), "this daemon speaks rafiki protocol "+strconv.Itoa(protocol.Epoch)+";", "message")
 			c.StrContains(err.Error(), "peer sent "+tc.peer, "message names the peer")
 			c.Eq(strconv.Itoa(protocol.Epoch), last.Get(protocol.EpochHeader),
 				"a refusal must still carry the daemon's epoch")
@@ -95,7 +96,7 @@ func TestRequireEpochStreamRefusalIsLegible(t *testing.T) {
 	c.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err),
 		"the stream refusal must carry failed_precondition, not a bare HTTP status")
 	c.Eq(protocol.ErrProtocolMismatch, rpcreason.Reason(err), "reason")
-	c.StrContains(err.Error(), "this daemon speaks rafiki protocol 4", "message names the daemon's epoch")
+	c.StrContains(err.Error(), "this daemon speaks rafiki protocol "+strconv.Itoa(protocol.Epoch)+";", "message names the daemon's epoch")
 	c.StrContains(err.Error(), "peer sent none", "message names the peer")
 }
 
