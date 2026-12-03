@@ -153,7 +153,8 @@ Project matching takes the first applicable rule in this release:
    you already use if the remotes disagree. Malformed network remotes are
    skipped without hiding valid matches. The interactive preview and top-level
    prompt report one `Memory problems` line without the remote names or URLs.
-   File URLs and local paths are ignored quietly.
+   File URLs, local paths, and Git remote-helper URLs (`<transport>::<address>`)
+   are ignored quietly.
 6. **Directory name (rule 6):** Use the main checkout's basename in Git, or the
    working directory's basename outside Git.
 

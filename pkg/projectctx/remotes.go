@@ -8,8 +8,8 @@ import (
 )
 
 // RemoteKey classifies a remote fact. An empty URL means the producer knew the
-// remote was unusable but withheld its contents. Neither files nor local paths
-// are matching evidence or errors.
+// remote was unusable but withheld its contents. File URLs, local paths and
+// Git remote-helper URLs are neither matching evidence nor errors.
 func RemoteKey(remote Remote) (parts []string, malformed bool) {
 	if remote.URL == "" {
 		return nil, true
@@ -34,6 +34,9 @@ func classifyRemoteURL(raw string) (clean string, parts []string, malformed bool
 // host or repository component is invalid. Paths with a slash before the SCP
 // separator (and file/drive-letter forms) are deliberately ignored.
 func networkRemote(raw string) bool {
+	if gitRemoteHelperURL(raw) {
+		return false
+	}
 	if scheme, _, ok := strings.Cut(raw, "://"); ok && !strings.ContainsAny(scheme, ":/\\") {
 		switch strings.ToLower(strings.TrimSpace(scheme)) {
 		case "ssh", "git", "https", "http":
@@ -56,6 +59,21 @@ func networkRemote(raw string) bool {
 		return first >= 0 && raw[separator+first] == ':'
 	}
 	return false
+}
+
+// Git recognizes <transport>::<address> before URL or SCP syntax. Only
+// scheme characters can precede the double colon; the address is opaque.
+func gitRemoteHelperURL(raw string) bool {
+	transport, rest, ok := strings.Cut(raw, ":")
+	if !ok || transport == "" || !strings.HasPrefix(rest, ":") {
+		return false
+	}
+	for _, c := range transport {
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '+' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func scpSeparator(raw string) int {
