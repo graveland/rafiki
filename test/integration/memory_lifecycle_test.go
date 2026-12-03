@@ -1238,14 +1238,53 @@ func TestMemoryLifecycleAdmissionPreflight(t *testing.T) {
 	ck.True(len(sql) > 1, "missing documented preflight SQL fence")
 	query, _, found := strings.Cut(sql[len(sql)-1], "\n```")
 	ck.True(found, "unterminated documented preflight SQL fence")
-	// Recreate exactly the legacy schema, with no daemon/renderers ever started.
-	// Only this scratch fixture rewrites migration bookkeeping.
-	down, err := os.ReadFile(filepath.Join(repoRoot, "pkg/store/migrations/0084_memory_lifecycle.down.sql"))
-	ck.NoError(err)
-	_, err = pool.Exec(ctx, string(down))
-	ck.NoError(err)
-	_, err = pool.Exec(ctx, `DELETE FROM public.rafiki_schema_migrations WHERE version=84`)
-	ck.NoError(err)
+	type migrationState struct {
+		max                                    int
+		v84, v85, pendingColumn, assigneeIndex bool
+	}
+	assertState := func(t *testing.T, want migrationState) {
+		t.Helper()
+		ck := assert.NewAborting(t)
+		var got migrationState
+		ck.NoError(pool.QueryRow(ctx, `SELECT max(version),
+    EXISTS(SELECT 1 FROM public.rafiki_schema_migrations WHERE version=84),
+    EXISTS(SELECT 1 FROM public.rafiki_schema_migrations WHERE version=85),
+    EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='conversations' AND table_name='memory' AND column_name='pending_body'),
+    to_regclass('conversations.tasks_unfinished_assignee_idx') IS NOT NULL
+  FROM public.rafiki_schema_migrations`).Scan(&got.max, &got.v84, &got.v85, &got.pendingColumn, &got.assigneeIndex))
+		ck.Eq(want, got, "migration state (max, versions 84/85, pending column, task index)")
+	}
+	legacy := migrationState{max: 83}
+	current := migrationState{max: 85, v84: true, v85: true, pendingColumn: true, assigneeIndex: true}
+	// Recreate the contiguous legacy schema in reverse migration order, with
+	// no daemon/renderers ever started. Only this scratch fixture rewrites
+	// migration bookkeeping; a down file alone does not update it.
+	rewind := func(t *testing.T) {
+		t.Helper()
+		ck := assert.NewAborting(t)
+		tx, err := pool.Begin(ctx)
+		ck.NoError(err)
+		defer func() { _ = tx.Rollback(ctx) }()
+		for _, m := range []struct {
+			version int
+			file    string
+		}{
+			{85, "0085_unfinished_task_assignees.down.sql"},
+			{84, "0084_memory_lifecycle.down.sql"},
+		} {
+			down, err := os.ReadFile(filepath.Join(repoRoot, "pkg/store/migrations", m.file))
+			ck.NoError(err)
+			_, err = tx.Exec(ctx, string(down))
+			ck.NoError(err)
+			tag, err := tx.Exec(ctx, `DELETE FROM public.rafiki_schema_migrations WHERE version=$1`, m.version)
+			ck.NoError(err)
+			ck.Eq(int64(1), tag.RowsAffected())
+		}
+		ck.NoError(tx.Commit(ctx))
+		assertState(t, legacy)
+	}
+	assertState(t, current)
+	rewind(t)
 	for _, tc := range []struct {
 		path, name          string
 		tombstone, expiring bool
@@ -1263,6 +1302,7 @@ func TestMemoryLifecycleAdmissionPreflight(t *testing.T) {
 	} {
 		t.Run(tc.path+"/"+tc.name, func(t *testing.T) {
 			ck := assert.NewAborting(t)
+			assertState(t, legacy)
 			id := uuid.NewString()
 			_, err := pool.Exec(ctx, `INSERT INTO conversations.memory(id,owner_user_id,path,name,body,deleted_at,valid_until)
        VALUES($1,$2,$3::ltree,$4,'legacy synthetic body',CASE WHEN $5 THEN now() END,CASE WHEN $6 THEN now()+interval '1 day' END)`, id, owner, tc.path, tc.name, tc.tombstone, tc.expiring)
@@ -1288,10 +1328,8 @@ func TestMemoryLifecycleAdmissionPreflight(t *testing.T) {
 			err = store.Migrate(ctx, pool)
 			if class == recall.KeyOrdinary {
 				ck.NoError(err)
-				_, err = pool.Exec(ctx, string(down))
-				ck.NoError(err)
-				_, err = pool.Exec(ctx, `DELETE FROM public.rafiki_schema_migrations WHERE version=84`)
-				ck.NoError(err)
+				assertState(t, current)
+				rewind(t)
 				return
 			}
 			var pgErr *pgconn.PgError
@@ -1305,17 +1343,15 @@ func TestMemoryLifecycleAdmissionPreflight(t *testing.T) {
 			default:
 				ck.StrContains(pgErr.Message, "0 legacy instruction row(s) and 1 legacy identity anchor row(s)")
 			}
-			var version, column, intact bool
-			ck.NoError(pool.QueryRow(ctx, `SELECT
-       EXISTS(SELECT 1 FROM public.rafiki_schema_migrations WHERE version=84),
-       EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='conversations' AND table_name='memory' AND column_name='pending_body'),
-       EXISTS(SELECT 1 FROM conversations.memory WHERE id=$1 AND body='legacy synthetic body' AND (deleted_at IS NOT NULL)=$2 AND (valid_until IS NOT NULL)=$3)`, id, tc.tombstone, tc.expiring).Scan(&version, &column, &intact))
-			ck.False(version)
-			ck.False(column)
+			assertState(t, legacy)
+			var intact bool
+			ck.NoError(pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.memory
+       WHERE id=$1 AND body='legacy synthetic body' AND (deleted_at IS NOT NULL)=$2 AND (valid_until IS NOT NULL)=$3)`, id, tc.tombstone, tc.expiring).Scan(&intact))
 			ck.True(intact)
 		})
 	}
 	ck.NoError(store.Migrate(ctx, pool))
+	assertState(t, current)
 }
 
 func TestMemoryLifecycleAdmissionTaskResolutionClass(t *testing.T) {
