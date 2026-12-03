@@ -40,6 +40,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -232,6 +233,13 @@ func runSDKScript(t *testing.T, py, source string, env []string, args ...string)
 
 // ─── 1. transport, without a daemon ──────────────────────────────────────────
 
+func renderPythonSDKFixture(source string) string {
+	return strings.NewReplacer(
+		"%SDKDIR%", filepath.Join(repoRoot, "sdk", "python"),
+		"%PROTOCOL_EPOCH%", strconv.Itoa(protocol.Epoch),
+	).Replace(source)
+}
+
 // sdkTransportDriver is a fake Connect server plus assertions: unary retry on
 // the 503-unavailable body (twice, then success), no retry on
 // permission_denied, the enveloped Receive stream (work first, stop last,
@@ -262,7 +270,7 @@ class H(BaseHTTPRequestHandler):
         # Every response carries the protocol epoch, as the real daemon's
         # RequireEpoch gate does; the SDK now refuses a response without it.
         super().send_response(*a, **k)
-        self.send_header("Rafiki-Protocol", "4")
+        self.send_header("Rafiki-Protocol", "%PROTOCOL_EPOCH%")
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -643,7 +651,7 @@ run()
 func TestPythonSDK_TransportRetry(t *testing.T) {
 	t.Parallel()
 	py := sdkPython(t)
-	runSDKScript(t, py, strings.ReplaceAll(sdkTransportDriver, "%SDKDIR%", filepath.Join(repoRoot, "sdk", "python")), sdkDriverEnv(t, "", ""))
+	runSDKScript(t, py, renderPythonSDKFixture(sdkTransportDriver), sdkDriverEnv(t, "", ""))
 }
 
 // ─── 1b. MCP OAuth verbs, without a daemon ────────────────────────────────
@@ -674,7 +682,7 @@ class H(BaseHTTPRequestHandler):
 
     def send_response(self, *a, **k):
         super().send_response(*a, **k)
-        self.send_header("Rafiki-Protocol", "4")
+        self.send_header("Rafiki-Protocol", "%PROTOCOL_EPOCH%")
 
     def _json(self, obj, status=200):
         body = json.dumps(obj).encode()
@@ -749,7 +757,7 @@ def run():
         path, headers, body = STATE["requests"][-1]
         assert path == "/rafiki.v1.Control/BeginMcpLogin", path
         assert headers.get("Connect-Protocol-Version") == "1", headers
-        assert headers.get("Rafiki-Protocol") == "4", headers
+        assert headers.get("Rafiki-Protocol") == "%PROTOCOL_EPOCH%", headers
         assert body == {
             "configPath": "/srv/app/.mcp.json",
             "server": "linear",
@@ -826,7 +834,7 @@ func TestPythonSDKMcpOAuthVerbs(t *testing.T) {
 	t.Parallel()
 	py := sdkPython(t)
 	runSDKScript(t, py,
-		strings.ReplaceAll(sdkMcpOAuthDriver, "%SDKDIR%", filepath.Join(repoRoot, "sdk", "python")),
+		renderPythonSDKFixture(sdkMcpOAuthDriver),
 		sdkDriverEnv(t, "", ""))
 }
 

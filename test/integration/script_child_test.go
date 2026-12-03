@@ -345,7 +345,7 @@ def call(method, body):
                      body=json.dumps(body).encode(),
                      headers={"Content-Type": "application/json",
                               "Connect-Protocol-Version": "1",
-                              "Rafiki-Protocol": "4"})
+                              "Rafiki-Protocol": "%PROTOCOL_EPOCH%"})
         resp = conn.getresponse()
         data = resp.read()
         if resp.status != 200:
@@ -416,7 +416,7 @@ def run_driver():
                  body=b"\x00" + len(req_payload).to_bytes(4, "big") + req_payload,
                  headers={"Content-Type": "application/connect+json",
                           "Connect-Protocol-Version": "1",
-                          "Rafiki-Protocol": "4"})
+                          "Rafiki-Protocol": "%PROTOCOL_EPOCH%"})
     resp = conn.getresponse()
     if resp.status != 200:
         with open(probe, "a") as f:
@@ -771,8 +771,8 @@ func TestScriptChildEndToEnd(t *testing.T) {
 	token, configDir := scriptUser(t, d)
 	opClient := faceClient(t, d, token)
 
-	putPymodule(t, d, configDir, "script_driver_it", scriptDriverCode)
-	putPymodule(t, d, configDir, "script_denier_it", scriptDenierCode)
+	putPymodule(t, d, configDir, "script_driver_it", strings.ReplaceAll(scriptDriverCode, "%PROTOCOL_EPOCH%", strconv.Itoa(protocol.Epoch)))
+	putPymodule(t, d, configDir, "script_denier_it", strings.ReplaceAll(scriptDenierCode, "%PROTOCOL_EPOCH%", strconv.Itoa(protocol.Epoch)))
 
 	// The parent seat: a fundi child the report and the settle fragment are
 	// pushed into. Its turns run on the fake-LLM seat.
