@@ -303,10 +303,9 @@ func TestClosedLineageSearchCarriesClosedAt(t *testing.T) {
 // the caller's scope), before and after Close.
 //
 // It deliberately does NOT assert a cost figure: the rollup (subtreeSpend ->
-// insights.SubtreeCost) prices a turn through the daemon's model catalog, whose
-// snapshot is fetched from OpenRouter. This harness blanks OPENROUTER_API_KEY
-// (noRealProviderEnv), so the catalog is empty and every seeded turn prices at
-// 0 — a priced-turn assertion would pass for the wrong reason.
+// insights.SubtreeCost) prices turns through the daemon's model catalog. The
+// generic harness seeds a model for resolution, not prices for these turns;
+// this fixture pins the lineage selector, not pricing.
 //
 // The selector's own live+closed union is the OWNERLESS path's, pinned by
 // TestSubtreeSelectorIncludesClosedDescendants (cmd/rafikid) and

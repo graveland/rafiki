@@ -139,6 +139,24 @@ type daemon struct {
 	proxyURL string
 }
 
+// daemonFixtureEnv keeps anthropic/sonnet-latest on the real resolver without
+// requiring a developer cache or an OpenRouter fetch. Keep the catalog separate
+// from state so wiping state does not drop the model. A closed loopback proxy
+// blocks nonlocal Go HTTP(S) even for keyless senders; loopback fakes bypass it.
+func daemonFixtureEnv(t *testing.T, homeDir string) []string {
+	t.Helper()
+	cacheHome := filepath.Join(homeDir, "cache")
+	writeTestCatalog(t, cacheHome, "anthropic/claude-sonnet-4.6", 200_000)
+	return append(noRealProviderEnv(),
+		"XDG_CACHE_HOME="+cacheHome,
+		"XDG_CONFIG_HOME="+homeDir,
+		"RAFIKI_PROVIDERS=",
+		"HTTP_PROXY=http://127.0.0.1:0",
+		"HTTPS_PROXY=http://127.0.0.1:0",
+		"NO_PROXY=localhost,127.0.0.1,::1",
+	)
+}
+
 // bootDaemon starts the binary with a fresh temp HOME and a test DSN. It waits
 // for the socket to appear before returning.
 func bootDaemon(t *testing.T) *daemon {
@@ -204,10 +222,8 @@ func bootDaemon(t *testing.T) *daemon {
 		"RAFIKI_PPROF_LISTEN=off",
 		"RAFIKI_DAEMON_ID="+daemonID,
 	)
-	// No real provider credentials, whatever the developer's .env exports: a
-	// key changes daemon behaviour (an OPENROUTER_API_KEY wires the live
-	// OpenRouter provider directory, which then refuses made-up slugs).
-	cmd.Env = append(cmd.Env, noRealProviderEnv()...)
+	// Seed the catalog and isolate the daemon from the developer's providers.
+	cmd.Env = append(cmd.Env, daemonFixtureEnv(t, homeDir)...)
 	// Uncomment to stream daemon logs during debugging:
 	// cmd.Stderr = os.Stderr
 

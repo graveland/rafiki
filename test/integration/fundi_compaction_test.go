@@ -264,10 +264,10 @@ func (s *compactionSeat) dump() string {
 
 // ─── daemon fixtures ─────────────────────────────────────────────────────────
 
-// writeCompactionCatalog writes the daemon's on-disk model catalog snapshot at
-// <cacheHome>/rafiki/openrouter_catalog.json with one fresh entry, so the
-// proactive trigger sees modelID's window without any network fetch.
-func writeCompactionCatalog(t *testing.T, cacheHome, modelID string, window int) {
+// writeTestCatalog writes the daemon's on-disk model catalog snapshot at
+// <cacheHome>/rafiki/openrouter_catalog.json with one fresh entry, allowing
+// catalog-backed resolution or context-window checks without a network fetch.
+func writeTestCatalog(t *testing.T, cacheHome, modelID string, window int) {
 	t.Helper()
 	dir := filepath.Join(cacheHome, "rafiki")
 	assert.NewAborting(t).NoError(os.MkdirAll(dir, 0o755), "mkdir cache dir")
@@ -559,7 +559,7 @@ func TestCompactionFundiChildCompactsAndKeepsAnswering(t *testing.T) {
 	marker := uniqueSuffix()
 	seat := newCompactionSeat(t, marker)
 	cacheHome := t.TempDir()
-	writeCompactionCatalog(t, cacheHome, compactionModel, compactionWindow)
+	writeTestCatalog(t, cacheHome, compactionModel, compactionWindow)
 	providers := writeCompactionProviders(t, seat.srv.URL)
 
 	d := bootDaemonDB(t, nextDaemonID(), compactionEnv(providers, cacheHome)...)
@@ -612,7 +612,7 @@ func TestCompactionFundiDisplayShowsTailOnce(t *testing.T) {
 	marker := uniqueSuffix()
 	seat := newCompactionSeat(t, marker)
 	cacheHome := t.TempDir()
-	writeCompactionCatalog(t, cacheHome, compactionModel, compactionWindow)
+	writeTestCatalog(t, cacheHome, compactionModel, compactionWindow)
 	providers := writeCompactionProviders(t, seat.srv.URL)
 
 	d := bootDaemonDB(t, nextDaemonID(), compactionEnv(providers, cacheHome)...)
@@ -666,7 +666,7 @@ func testCompactionRestartResumes(t *testing.T, prefill bool) {
 	seat := newCompactionSeat(t, marker)
 	seat.blockOnSummary = true
 	cacheHome := t.TempDir()
-	writeCompactionCatalog(t, cacheHome, compactionModel, compactionWindow)
+	writeTestCatalog(t, cacheHome, compactionModel, compactionWindow)
 	providers := writeCompactionProviders(t, seat.srv.URL)
 
 	cwd := t.TempDir()
@@ -742,7 +742,7 @@ func TestCompactionFundiOverflowNetRecovers(t *testing.T) {
 	seat.realUsageInput = 10
 	seat.overflowAtRows = 5
 	cacheHome := t.TempDir()
-	writeCompactionCatalog(t, cacheHome, compactionModel, compactionWindow)
+	writeTestCatalog(t, cacheHome, compactionModel, compactionWindow)
 	providers := writeCompactionProviders(t, seat.srv.URL)
 
 	d := bootDaemonDB(t, nextDaemonID(), compactionEnv(providers, cacheHome)...)
@@ -937,7 +937,7 @@ func TestSlashCompactAndClearOnFundiChild(t *testing.T) {
 	seat := newCompactionSeat(t, marker)
 	seat.realUsageInput = 1_000 // never trips the proactive trigger
 	cacheHome := t.TempDir()
-	writeCompactionCatalog(t, cacheHome, compactionModel, compactionWindow)
+	writeTestCatalog(t, cacheHome, compactionModel, compactionWindow)
 	providers := writeCompactionProviders(t, seat.srv.URL)
 
 	d := bootDaemonDB(t, nextDaemonID(), compactionEnv(providers, cacheHome)...)

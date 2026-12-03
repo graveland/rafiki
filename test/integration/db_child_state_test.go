@@ -164,7 +164,7 @@ func bootDaemonDB(t *testing.T, daemonID string, extraEnv ...string) *daemon {
 	)
 	// No real provider credentials by default (see bootDaemon); a test that
 	// needs a key passes it in extraEnv, which appends last and wins.
-	cmd.Env = append(cmd.Env, noRealProviderEnv()...)
+	cmd.Env = append(cmd.Env, daemonFixtureEnv(t, homeDir)...)
 	cmd.Env = append(cmd.Env, extraEnv...)
 
 	if err := cmd.Start(); err != nil {
@@ -224,6 +224,11 @@ func TestDBChildState_RestartSurvivesWipedStateDir(t *testing.T) {
 
 	// 1. Start daemon, spawn a fundi child.
 	d1 := bootDaemonDB(t, daemonID)
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("first daemon stderr:\n%s", d1.stderr.String())
+		}
+	})
 	childID := d1.spawnChild(t)
 
 	// Send a message to create a conversation.
@@ -239,14 +244,7 @@ func TestDBChildState_RestartSurvivesWipedStateDir(t *testing.T) {
 
 	// 4. Restart with the same daemon id and home dir.
 	cmd := exec.Command(daemonBinary())
-	cmd.Env = append(os.Environ(),
-		"HOME="+d1.homeDir,
-		"XDG_RUNTIME_DIR="+d1.homeDir,
-		"XDG_STATE_HOME="+d1.homeDir,
-		"XDG_DATA_HOME="+d1.homeDir,
-		"RAFIKI_DB="+os.Getenv("RAFIKI_TEST_DSN"),
-		"RAFIKI_DAEMON_ID="+daemonID,
-	)
+	cmd.Env = d1.proc.Environ()
 	ck.NoError(cmd.Start(), "start second daemon")
 	d2 := &daemon{
 		socketPath: d1.socketPath,
@@ -552,14 +550,7 @@ func TestDBChildState_ResumesAfterDaemonCrash(t *testing.T) {
 
 	// Restart with the same daemon id and home dir.
 	cmd := exec.Command(daemonBinary())
-	cmd.Env = append(os.Environ(),
-		"HOME="+d1.homeDir,
-		"XDG_RUNTIME_DIR="+d1.homeDir,
-		"XDG_STATE_HOME="+d1.homeDir,
-		"XDG_DATA_HOME="+d1.homeDir,
-		"RAFIKI_DB="+dsn,
-		"RAFIKI_DAEMON_ID="+daemonID,
-	)
+	cmd.Env = d1.proc.Environ()
 	ck.NoError(cmd.Start(), "start second daemon")
 	d2 := &daemon{socketPath: d1.socketPath, proc: cmd, homeDir: d1.homeDir}
 	t.Cleanup(func() {
@@ -681,15 +672,7 @@ func TestDBChildState_InboxReplaysUnconfirmedMessageAfterCrash(t *testing.T) {
 	// Restart with the same daemon id and home dir — the recovery path under
 	// test.
 	cmd := exec.Command(daemonBinary())
-	cmd.Env = append(os.Environ(),
-		"HOME="+d1.homeDir,
-		"XDG_RUNTIME_DIR="+d1.homeDir,
-		"XDG_STATE_HOME="+d1.homeDir,
-		"XDG_DATA_HOME="+d1.homeDir,
-		"RAFIKI_DB="+dsn,
-		"RAFIKI_DAEMON_ID="+daemonID,
-	)
-	cmd.Env = append(cmd.Env, noRealCreds...)
+	cmd.Env = d1.proc.Environ()
 	stderr2 := &stderrBuf{}
 	cmd.Stderr = stderr2
 	c.NoError(cmd.Start(), "start second daemon")
