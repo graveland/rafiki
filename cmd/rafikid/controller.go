@@ -5666,9 +5666,7 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	// MarkExited sets Status, ExitedAt, ExitCode, ExitSignal, and ExitedRing
 	// atomically under one sess.mu hold so a concurrent Snapshot() cannot
 	// observe Status=Exited with ExitedRing still nil.
-	if snap.Labels["rafiki/daraja-pgid"] != "" && !res.Abandoned && res.ExitCode >= 0 {
-		// Daraja reports -1 if its relay wait or shutdown lost contact.
-		// Abandon can synthesize 0/"killed"; never infer proof from its code.
+	if darajaExitProven(snap, res) {
 		_, _ = c.st.SetLabels(childID, map[string]string{darajaExitConfirmedLabel: "true"}, nil)
 	}
 	c.st.MarkExited(childID, now, recCode, exitSignal, ringSnapshot, renderEvents)

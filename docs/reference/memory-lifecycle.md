@@ -84,8 +84,9 @@ be marked exited without overwriting a newer row. Unclassified recovery errors
 retain restart eligibility. The sweep skips live children, executor-loss
 relaunches, pending or active resumes, and open rows owned by another daemon.
 A daraja disconnect, offline executor or closed local placeholder does not
-prove the remote process stopped. Remote assignments are held without a
-known process exit; restart does not recover missing remote exit evidence.
+prove the remote process stopped. A connected script’s acknowledged exit can be recorded; a Claude process
+exit is not terminal proof for its respawning host. Remote assignments are
+held without terminal evidence; restart does not recover missing evidence.
 The task transaction rechecks ownership, exit status and live leases.
 Refusals, rollbacks and
 pending proposals do not publish content notices.

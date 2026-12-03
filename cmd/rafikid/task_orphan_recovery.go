@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/tasks"
@@ -17,6 +18,14 @@ import (
 
 // Written only by the remote child exit monitor; cleared on relaunch.
 const darajaExitConfirmedLabel = "rafiki/daraja-exit-confirmed"
+
+// Only the non-respawning script's acknowledged outcome proves that its
+// hosted work cannot run again. A Claude Exited event covers one process,
+// not its respawning host; even Shutdown does not fence a racing Restart.
+// The runner reports -1 when it lost contact, and abandon synthesizes 0/killed.
+func darajaExitProven(snap childstore.Snapshot, res child.ShutdownResult) bool {
+	return snap.Kind == protocol.KindScript && snap.Labels["rafiki/daraja-pgid"] != "" && !res.Abandoned && res.ExitCode >= 0
+}
 
 // The claim and pending-map check must be atomic with takeResumablePending.
 func (c *Controller) claimExitedTaskWork(childID string) bool {

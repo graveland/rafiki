@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/clock"
 	"go.graveland.dev/rafiki/pkg/connectapi"
@@ -380,6 +381,25 @@ func TestTaskOrphanFundiLeaseRefusalRetriedOnRestart(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestTaskOrphanDarajaExitProofExcludesRespawnAndAbandon(t *testing.T) {
+	ck := assert.NewAborting(t)
+	for _, tc := range []struct {
+		kind   string
+		result child.ShutdownResult
+		want   bool
+	}{
+		{protocol.KindScript, child.ShutdownResult{ExitCode: 0}, true},
+		{protocol.KindScript, child.ShutdownResult{ExitCode: 1}, true},
+		{protocol.KindScript, child.ShutdownResult{ExitCode: -1}, false},
+		{protocol.KindScript, child.ShutdownResult{ExitCode: 0, Signal: "killed", Abandoned: true}, false},
+		{protocol.KindClaude, child.ShutdownResult{ExitCode: 0}, false},
+		{protocol.KindClaude, child.ShutdownResult{ExitCode: 0, ByShutdown: true}, false},
+	} {
+		snap := childstore.Snapshot{Kind: tc.kind, Labels: map[string]string{"rafiki/daraja-pgid": "12345"}}
+		ck.Eq(tc.want, darajaExitProven(snap, tc.result), "%s %+v", tc.kind, tc.result)
+	}
 }
 
 // An authentic process exit is sweepable across restart. The locally
