@@ -511,6 +511,22 @@ type memoryPathsInput struct {
 	Depth  int    `json:"depth"`
 }
 
+type memoryPathsToolLimitError struct {
+	bound *recall.MemoryPathsLimitError
+	depth int
+}
+
+func (e *memoryPathsToolLimitError) Error() string {
+	hint := "Narrow the prefix."
+	if e.depth != 1 {
+		hint = "Narrow the prefix or set a smaller positive depth."
+	}
+	return fmt.Sprintf("memory_paths: listing exceeds the limit of %d nodes and %d bytes. %s", e.bound.MaxNodes, e.bound.MaxBytes, hint) +
+		" If the parent listing is too large, memory_delete_tree reports the actual live count on an expect_count mismatch, without deleting anything, when the target is within the delete cap."
+}
+
+func (e *memoryPathsToolLimitError) Unwrap() error { return e.bound }
+
 func memoryPathsBlueprint() Tool {
 	return memoryBlueprint[memoryPathsInput]{name: "memory_paths",
 		description: "List one line per path node, without bodies. Each line shows the path, a * after the path if the node is itself a live memory, and memory and task ledger counts at or below that node. The listing returns an error, not partial results, if it exceeds the node or byte limit. Narrow the prefix or use a smaller positive depth.",
@@ -522,7 +538,7 @@ func memoryPathsBlueprint() Tool {
 			paths, err := b.MemoryPaths(ctx, in.Prefix, in.Depth)
 			var bound *recall.MemoryPathsLimitError
 			if errors.As(err, &bound) {
-				return ToolResult{}, fmt.Errorf("memory_paths: %w (use depth 1 for immediate children). If the parent listing is too large to confirm a delete, memory_delete_tree reports the actual live count on an expect_count mismatch, without deleting anything, when the target is within the delete cap", err)
+				return ToolResult{}, &memoryPathsToolLimitError{bound: bound, depth: in.Depth}
 			}
 			if err != nil {
 				return memoryToolStoreError("memory_paths", in.Prefix, err)

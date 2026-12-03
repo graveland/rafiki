@@ -217,15 +217,26 @@ func (b memoryPathsBinding) MemoryPaths(context.Context, string, int) ([]recall.
 }
 
 func TestMemoryPathsToolExplainsUnpagedLimit(t *testing.T) {
-	ck := assert.NewAborting(t)
-	fake := memoryPathsBinding{err: &recall.MemoryPathsLimitError{MaxNodes: recall.TreePageLimit, MaxBytes: 16 << 20}}
-	tool, err := memoryPathsBlueprint().(Materializer).Materialize(ToolOpts{Recall: fake})
-	ck.NoError(err)
-	out, err := tool.Execute(t.Context(), ToolInput(`{"prefix":"p","depth":1}`))
-	ck.ErrorIs(err, recall.ErrTreePage)
-	ck.Eq("", out.Text)
-	ck.StrContains(err.Error(), "narrow the prefix, lower depth")
-	ck.StrContains(err.Error(), "reports the actual live count on an expect_count mismatch")
+	const countHint = " If the parent listing is too large, memory_delete_tree reports the actual live count on an expect_count mismatch, without deleting anything, when the target is within the delete cap."
+	for _, tc := range []struct {
+		name, input, hint string
+	}{
+		{"depth omitted", `{"prefix":"p"}`, "Narrow the prefix or set a smaller positive depth."},
+		{"depth one", `{"prefix":"p","depth":1}`, "Narrow the prefix."},
+		{"depth three", `{"prefix":"p","depth":3}`, "Narrow the prefix or set a smaller positive depth."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			bound := &recall.MemoryPathsLimitError{MaxNodes: 200, MaxBytes: 16776704}
+			tool, err := memoryPathsBlueprint().(Materializer).Materialize(ToolOpts{Recall: memoryPathsBinding{err: bound}})
+			ck.NoError(err)
+			out, err := tool.Execute(t.Context(), ToolInput(tc.input))
+			ck.ErrorIs(err, recall.ErrTreePage)
+			ck.Eq(bound, ck.ErrorAs[*recall.MemoryPathsLimitError](err))
+			ck.Eq("", out.Text)
+			ck.Eq("memory_paths: listing exceeds the limit of 200 nodes and 16776704 bytes. "+tc.hint+countHint, err.Error())
+		})
+	}
 }
 
 func TestMemoryPathsToolMarksMemoryNodes(t *testing.T) {

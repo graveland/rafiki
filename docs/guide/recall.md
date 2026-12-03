@@ -100,11 +100,13 @@ memories and task rows at or below it separately, and reports the latest
 `--depth N` to bound the levels listed. `--children`, a positive
 `--page-size`, or `--page-token` requests one page, not an automatic walk.
 Without these options the CLI follows all pages (up to 200 nodes and a
-16 MiB budget per page). The unpaged `memory_paths` tool returns an error,
-not a partial listing, if the complete result exceeds those limits. Narrow
-the prefix, lower depth, or use the paged CLI or API. Re-run the same query with the displayed
+16 MiB budget per page). Re-run an explicitly paged query with the displayed
 `--page-token` to load the next page. In paged mode, `-j` and `-J` return the
 whole page with its continuation token when there is a next page.
+
+The `memory_paths` agent tool has no paging options. If the complete listing
+exceeds those limits, it returns an error instead of partial results. Narrow
+the prefix or set a smaller positive depth (if depth is not already 1).
 
 To remove a subtree, use the selected row's aggregate from `memory paths
 --children` on its parent. Its `memories` count includes every live memory at and below the selected
