@@ -17,16 +17,28 @@ type ProjectCandidate struct {
 	Slug, Detail string
 }
 
+// MalformedRemoteProblem is safe to render and log without any remote metadata.
+const MalformedRemoteProblem = "ignored malformed Git remote configuration"
+
 // ResolveProjectIdentity gathers evidence for all rules before choosing the first winner.
 func ResolveProjectIdentity(f projectctx.Facts, existing map[string]bool, identities []ProjectIdentity) (ProjectMatch, []ProjectCandidate) {
 	m := ProjectMatch{Rule: RuleNone}
 	dirs := []ProjectCandidate{}
 	links := []ProjectCandidate{}
 	keys := make(map[string]bool, len(f.Remotes))
+	validRemotes := make([]repoRemote, 0, len(f.Remotes))
+	malformed := false
 	for _, r := range f.Remotes {
-		if parts, ok := CanonicalRemoteKey(r.URL); ok {
-			keys[strings.Join(parts, "/")] = true
+		parts, bad := projectctx.RemoteKey(r)
+		malformed = malformed || bad
+		if len(parts) != 0 {
+			key := strings.Join(parts, "/")
+			keys[key] = true
+			validRemotes = append(validRemotes, repoRemote{r.Name, key, SlugFromName(parts[len(parts)-1])})
 		}
+	}
+	if malformed {
+		m.addProblem(MalformedRemoteProblem)
 	}
 	cwd := filepath.Clean(f.Cwd)
 	for _, raw := range identities {
@@ -84,7 +96,7 @@ func ResolveProjectIdentity(f projectctx.Facts, existing map[string]bool, identi
 	if marker, ok := resolveMarker(markers, &m); ok {
 		candidates[2] = ProjectCandidate{RuleMarker, marker.Slug, marker.File + " in " + marker.Dir}
 	}
-	candidates[4].Slug, candidates[4].Detail = resolveRepoName(f.Remotes, existing, &m)
+	candidates[4].Slug, candidates[4].Detail = resolveRepoName(validRemotes, existing, &m)
 	dir := f.Cwd
 	if f.InGit {
 		dir = f.MainCheckout
@@ -126,7 +138,7 @@ func RemoteRepoSlugs(remotes []projectctx.Remote) []string {
 	seen := make(map[string]bool, len(remotes))
 	var out []string
 	for _, r := range remotes {
-		if parts, ok := CanonicalRemoteKey(r.URL); ok {
+		if parts, _ := projectctx.RemoteKey(r); len(parts) != 0 {
 			slug := SlugFromName(parts[len(parts)-1])
 			if !seen[slug] {
 				out = append(out, slug)

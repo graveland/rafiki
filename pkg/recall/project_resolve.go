@@ -2,7 +2,6 @@ package recall
 
 import (
 	"fmt"
-	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,48 +12,7 @@ import (
 
 // CanonicalRemoteKey returns the repository path without host or userinfo.
 func CanonicalRemoteKey(raw string) ([]string, bool) {
-	if raw == "" || strings.ContainsAny(raw, "\\\x00\r\n\t ") || strings.ContainsRune("/.~", rune(raw[0])) {
-		return nil, false
-	}
-	var path string
-	if _, _, ok := strings.Cut(raw, "://"); ok {
-		u, err := url.Parse(raw)
-		if err != nil || u.Hostname() == "" {
-			return nil, false
-		}
-		switch strings.ToLower(u.Scheme) {
-		case "ssh", "git", "https", "http":
-			path = u.EscapedPath()
-		default:
-			return nil, false
-		}
-	} else {
-		// A slash before the separator makes this a local path, not scp syntax.
-		separator := strings.IndexAny(raw, ":/[")
-		if separator >= 0 && raw[separator] == '[' {
-			if end := strings.IndexByte(raw[separator:], ']'); end >= 0 {
-				separator += end + 1
-			}
-		}
-		if separator <= 0 || separator >= len(raw) || raw[separator] != ':' || strings.HasSuffix(raw[:separator], "@") {
-			return nil, false
-		}
-		if (separator == 1 && !strings.Contains(raw[:separator], "@")) || strings.EqualFold(raw[:separator], "file") || strings.ContainsAny(raw[:separator], "?#") {
-			return nil, false
-		}
-		path = raw[separator+1:]
-	}
-	path = strings.TrimSuffix(strings.TrimRight(strings.ToLower(path), "/"), ".git")
-	var parts []string
-	for part := range strings.SplitSeq(path, "/") {
-		if part == "." || part == ".." || strings.ContainsAny(part, ":@?#") {
-			return nil, false
-		}
-		if part != "" {
-			parts = append(parts, part)
-		}
-	}
-	return parts, len(parts) != 0
+	return projectctx.CanonicalRemoteKey(raw)
 }
 
 const maxLabelBytes = 256
@@ -99,7 +57,13 @@ func ResolveProject(f projectctx.Facts, existing map[string]bool) ProjectMatch {
 	if marker, ok := resolveMarker(f.Markers, &m); ok {
 		return m.choose(marker.Slug, RuleMarker, marker.File+" in "+marker.Dir)
 	}
-	if slug, key := resolveRepoName(f.Remotes, existing, &m); slug != "" {
+	var remotes []repoRemote
+	for _, r := range f.Remotes {
+		if parts, ok := CanonicalRemoteKey(r.URL); ok {
+			remotes = append(remotes, repoRemote{r.Name, strings.Join(parts, "/"), SlugFromName(parts[len(parts)-1])})
+		}
+	}
+	if slug, key := resolveRepoName(remotes, existing, &m); slug != "" {
 		return m.choose(slug, RuleRepoName, key)
 	}
 	dir := f.Cwd
@@ -173,23 +137,19 @@ func resolveMarker(markers []projectctx.Marker, m *ProjectMatch) (projectctx.Mar
 	return projectctx.Marker{}, false
 }
 
-func resolveRepoName(remotes []projectctx.Remote, existing map[string]bool, m *ProjectMatch) (string, string) {
-	type candidate struct{ name, key string }
-	bySlug := make(map[string]candidate)
+type repoRemote struct{ name, key, slug string }
+
+func resolveRepoName(remotes []repoRemote, existing map[string]bool, m *ProjectMatch) (string, string) {
+	bySlug := make(map[string]repoRemote)
 	var slugs []string
 	for _, remote := range remotes {
-		parts, ok := CanonicalRemoteKey(remote.URL)
-		if !ok {
-			continue
-		}
-		slug := SlugFromName(parts[len(parts)-1])
-		key := strings.Join(parts, "/")
+		slug, key := remote.slug, remote.key
 		prev, found := bySlug[slug]
 		if !found {
 			slugs = append(slugs, slug)
 		}
-		if !found || remote.Name < prev.name || (remote.Name == prev.name && key < prev.key) {
-			bySlug[slug] = candidate{remote.Name, key}
+		if !found || remote.name < prev.name || (remote.name == prev.name && key < prev.key) {
+			bySlug[slug] = remote
 		}
 	}
 	if len(slugs) == 0 {

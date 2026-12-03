@@ -150,7 +150,10 @@ Project matching takes the first applicable rule in this release:
 4. **Linked remote (rule 4):** Match a canonical remote associated with an
    identity anchor.
 5. **Repository name (rule 5):** Derive a slug from Git remotes, preferring one
-   you already use if the remotes disagree.
+   you already use if the remotes disagree. Malformed network remotes are
+   skipped without hiding valid matches. The interactive preview and top-level
+   prompt report one `Memory problems` line without the remote names or URLs.
+   File URLs and local paths are ignored quietly.
 6. **Directory name (rule 6):** Use the main checkout's basename in Git, or the
    working directory's basename outside Git.
 

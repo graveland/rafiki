@@ -15,6 +15,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
+	"google.golang.org/protobuf/proto"
 
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
@@ -34,6 +35,8 @@ func TestProjectFactsReadsWorkdir(t *testing.T) {
 		{"init"},
 		{"config", "rafiki.project", "configured"},
 		{"remote", "add", "origin", "https://token:secret@example.org/org/repo.git?key=secret#secret"},
+		{"remote", "add", "broken", "https://private-user:private-password@broken.invalid:bad-port/private-path?key=private-token"},
+		{"remote", "add", "local", "file://file-host.invalid/path@file-secret"},
 	} {
 		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = repo
@@ -65,9 +68,16 @@ func TestProjectFactsReadsWorkdir(t *testing.T) {
 			c.Eq(repo, msg.GetGitToplevel())
 			c.Eq(repo, msg.GetMainCheckout())
 			c.Eq("configured", msg.GetGitConfigProject())
-			c.Require().Eq(1, len(msg.GetRemotes()))
-			c.Eq("origin", msg.Remotes[0].GetName())
-			c.Eq("https://example.org/org/repo.git", msg.Remotes[0].GetUrl())
+			c.Require().Eq(2, len(msg.GetRemotes()))
+			c.Eq("", msg.Remotes[0].GetName())
+			c.Eq("", msg.Remotes[0].GetUrl())
+			c.Eq("origin", msg.Remotes[1].GetName())
+			c.Eq("https://example.org/org/repo.git", msg.Remotes[1].GetUrl())
+			wire, err := proto.Marshal(msg)
+			c.Require().NoError(err)
+			for _, marker := range []string{"secret", "file-host", "broken.invalid", "private-user", "private-password", "private-path", "private-token"} {
+				c.NotStrContains(string(wire), marker)
+			}
 			c.Require().Eq(1, len(msg.GetMarkers()))
 			c.Eq(workdir, msg.Markers[0].GetDir())
 			c.Eq("CLAUDE.md", msg.Markers[0].GetFile())

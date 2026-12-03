@@ -2,8 +2,8 @@ package projectctx
 
 // Facts is what project matching reads from a working directory. It is gathered
 // where the directory lives (an executor, or the CLI's own host). Remote URLs
-// shed userinfo, query strings and fragments; ambiguous credential boundaries
-// cause the remote to be omitted.
+// shed credentials, query strings and fragments. Malformed network remotes
+// are represented by a single empty Remote; file/local remotes are omitted.
 type Facts struct {
 	MachineName      string // Actual executor machine label; empty means wildcard mappings only.
 	Cwd              string
@@ -18,7 +18,7 @@ type Facts struct {
 // Remote is one git remote, sorted by Name in Facts.Remotes.
 type Remote struct {
 	Name string
-	URL  string
+	URL  string // empty for an unusable remote whose URL was withheld
 }
 
 // Marker is the first `rafiki-project: <slug>` line in the first 64 KiB

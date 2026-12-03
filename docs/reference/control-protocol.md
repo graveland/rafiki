@@ -1121,8 +1121,12 @@ it does not inspect the working directory or validate that `cwd` is absolute
 or remote URLs are free of credentials. `rafiki memory render` gathers facts
 locally with a three-second timeout. It makes `cwd` absolute, gathers Git
 checkout facts and ordered project markers, and strips credentials from remote
-URLs or omits ambiguous remotes before sending them. SDK callers must avoid
-sending credentials in their facts. At most four markers, 1,024 remotes,
+URLs before sending them. The CLI and executor omit file/local remotes and
+represent any malformed network remotes by one empty remote record (both name
+and URL absent). The renderer treats a remote with no usable URL as a content
+problem when the URL is absent or has invalid network syntax; it does not echo
+remote metadata. Older renderers simply ignore the empty record. SDK callers
+must avoid sending credentials in their facts. At most four markers, 1,024 remotes,
 and 512 KiB of aggregate fact string data are accepted (counted in bytes,
 not characters). Excess facts are refused with `InvalidArgument` before
 opening the snapshot, without echoing the inputs. The CLI discards the entire

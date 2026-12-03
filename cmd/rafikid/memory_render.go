@@ -5,7 +5,9 @@ package main
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
+	"slices"
 
 	"connectrpc.com/connect"
 	"go.graveland.dev/rafiki/pkg/connectapi"
@@ -107,6 +109,9 @@ func (c *Controller) renderMemoryBlock(ctx context.Context, owner string, facts 
 	})
 	if err != nil {
 		return recall.RenderResult{}, recall.ProjectMatch{}, err
+	}
+	if slices.Contains(in.Match.Problems, recall.MalformedRemoteProblem) {
+		slog.WarnContext(ctx, recall.MalformedRemoteProblem)
 	}
 	result := recall.Render(in)
 	result.Candidates, result.Pending = candidates, pending

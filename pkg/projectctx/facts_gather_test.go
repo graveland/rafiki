@@ -336,6 +336,7 @@ func TestLoadFactsOmitsAmbiguousRemoteCredentials(t *testing.T) {
 		c.NotStrContains(remote.URL, "fragment-sensitive")
 	}
 	c.EqDeep([]Remote{
+		{}, // all rejected network remotes collapse to one redacted record
 		{"anchor", "https://host.example/group/repo.git"},
 		{"plain", "https://host.example/group/repo.git"},
 		{"scp", "git@host.example:group/repo.git"},

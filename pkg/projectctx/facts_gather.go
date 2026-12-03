@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -82,14 +81,21 @@ func loadGitFacts(ctx context.Context, f *Facts) error {
 	if err != nil && !gitExitCode(err, 1) {
 		return err
 	}
+	malformed := false
 	for record := range strings.SplitSeq(remotes, "\x00") {
 		key, rawURL, ok := strings.Cut(record, "\n")
 		if ok {
 			name := strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".url")
-			if clean := sanitizeRemoteURL(rawURL); clean != "" {
+			clean, _, bad := classifyRemoteURL(rawURL)
+			malformed = malformed || bad
+			if clean != "" {
 				f.Remotes = append(f.Remotes, Remote{Name: name, URL: clean})
 			}
 		}
+	}
+	if malformed {
+		// Preserve presence of an unusable network remote, but none of its data.
+		f.Remotes = append(f.Remotes, Remote{})
 	}
 	slices.SortStableFunc(f.Remotes, func(a, b Remote) int { return strings.Compare(a.Name, b.Name) })
 	return nil
@@ -161,45 +167,6 @@ func skipFactsGitEnv(entry string) bool {
 func gitExitCode(err error, code int) bool {
 	var exit *exec.ExitError
 	return errors.As(err, &exit) && exit.ExitCode() == code
-}
-
-func sanitizeRemoteURL(raw string) string {
-	if scheme, rest, ok := strings.Cut(raw, "://"); ok {
-		end := strings.IndexAny(rest, "/?#")
-		if end < 0 {
-			end = len(rest)
-		}
-		// A raw @ after the authority is ambiguous: a malformed password may
-		// have ended the authority early. Do not forward any part of that URL.
-		if strings.ContainsRune(rest[end:], '@') {
-			return ""
-		}
-		if at := strings.LastIndexByte(rest[:end], '@'); at >= 0 {
-			raw = scheme + "://" + rest[at+1:]
-		}
-		if u, err := url.Parse(raw); err != nil || u.Host == "" && !strings.EqualFold(scheme, "file") {
-			return ""
-		}
-		// Matching needs the repository path, not URL metadata that may hold
-		// tokens. Keep the escaped path verbatim.
-		if end := strings.IndexAny(raw, "?#"); end >= 0 {
-			return raw[:end]
-		}
-	} else if strings.ContainsRune(raw, ':') && strings.ContainsAny(raw, "?#") {
-		// SCP paths treat these as literal characters, but they can also hide
-		// credentials. Omit ambiguous remotes rather than forwarding a secret.
-		return ""
-	} else if colon, at := strings.IndexByte(raw, ':'), strings.IndexByte(raw, '@'); colon >= 0 && colon < at &&
-		!strings.ContainsRune(raw[:colon], '/') {
-		// This can be a password before the host in scp-like syntax. A slash
-		// before the last @ makes the host boundary ambiguous.
-		lastAt := strings.LastIndexByte(raw, '@')
-		if strings.ContainsRune(raw[:lastAt], '/') {
-			return ""
-		}
-		return raw[lastAt+1:]
-	}
-	return raw
 }
 
 const markerByteLimit = 64 << 10

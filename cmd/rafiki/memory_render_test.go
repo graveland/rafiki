@@ -5,6 +5,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -235,4 +237,35 @@ func TestMemoryRenderCLIEscapesDiagnosticsButNotRawRender(t *testing.T) {
 		c.Eq(unsafe, out)
 	}
 	c.Len(stub.requests, 5)
+}
+
+func TestMemoryRenderCLIGathersSanitizedMalformedRemote(t *testing.T) {
+	c := assert.NewAborting(t)
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	cwd := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"remote", "add", "malformed", "https://private-user:private-password@broken.invalid/org/../repo?key=private-token"},
+		{"remote", "add", "local", "relative/path:with-colon"},
+		{"remote", "add", "alternate", "https://valid-user:valid-password@valid.invalid/org/repo?key=valid-token"},
+	} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = cwd
+		c.NoError(cmd.Run(), "prepare Git facts fixture")
+	}
+	facts, err := gatherMemoryProjectFacts(t.Context(), cwd)
+	c.NoError(err)
+	wire, err := proto.Marshal(facts)
+	c.NoError(err)
+	decoded := new(pb.MemoryProjectFacts)
+	c.NoError(proto.Unmarshal(wire, decoded))
+	c.Eq(2, len(decoded.GetRemotes()))
+	c.Eq("", decoded.Remotes[0].GetName())
+	c.Eq("", decoded.Remotes[0].GetUrl())
+	c.Eq("alternate", decoded.Remotes[1].GetName())
+	c.Eq("https://valid.invalid/org/repo", decoded.Remotes[1].GetUrl())
+	for _, marker := range []string{"broken.invalid", "private-", "valid-user", "valid-password", "valid-token", "relative/path"} {
+		c.NotStrContains(string(wire), marker)
+	}
 }

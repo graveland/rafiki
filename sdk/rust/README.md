@@ -718,7 +718,10 @@ fact gathering fails to render only `user.*` with a diagnostic. Use `section`
 returns `invalid_argument` for more than four markers, 1,024 remotes, 512 KiB of
 aggregate fact string data. `facts_error` is truncated to 1 KiB of valid
 UTF-8, not rejected; use a non-sensitive diagnostic because the bounded text
-is returned in the response.
+is returned in the response. On updated daemons, malformed network remotes
+are skipped while valid facts still match. The response reports one sanitized
+problem for the rejected remotes; file and local paths are ignored quietly.
+Never put credential-bearing URLs in SDK requests.
 
 On a guarded daemon, `section = "auto-load"` selects just the instruction
 text. Set `facts.machine_name` to the executor's machine name (not its ID)
