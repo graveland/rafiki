@@ -403,9 +403,9 @@ func mcpQuotaInventory(t *testing.T, token string, actor recall.Actor) []string 
 	return names
 }
 
-// The complete top-level agent surface — quota_status included — materializes
-// when its sources exist. Top-level agent authority comes from a user bearer
-// on the MCP ingress, not from an empty in-process child ID.
+// Pin the complete top-level inventory for this non-lifecycle store, including
+// quota_status. The real-daemon integration list covers lifecycle-only tools.
+// Top-level agent authority comes from the MCP user bearer, not an empty child ID.
 func TestMCPFaceMaterializesTheFullSetWhenAQuotaSourceExists(t *testing.T) {
 	names := mcpQuotaInventory(t, proxyUserToken, recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: "u-alice"})
 	want := []string{
@@ -683,12 +683,33 @@ func TestMCPFaceRecallToolsFollowRecallRuntime(t *testing.T) {
 // while the SDK handler has not returned. Checking after mcpHandshake would
 // pass even with a late bind, and trying to hit the window over TCP is flaky.
 func TestMCPFaceBindsSessionBeforePublishingInitialize(t *testing.T) {
+	for _, tt := range []struct {
+		name, token, foreignToken string
+		owner                     principal
+	}{
+		{"user", "tok-alice", "tok-bob", principal{UserID: "u-alice"}},
+		{"child", "tok-child", "tok-alice", principal{UserID: "u-alice", ChildID: "c_order"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assertMCPInitializeOwnership(t, tt.token, tt.foreignToken, tt.owner)
+		})
+	}
+}
+
+func assertMCPInitializeOwnership(t *testing.T, token, foreignToken string, owner principal) {
+	t.Helper()
 	c := assert.NewAborting(t)
 	face, _ := mcpFaceFixture(t)
 	tokenAuth := server.NewUserTokenAuth(&mcpStubUsers{tokens: map[string]users.Identity{
 		"tok-alice": {UserID: "u-alice", Username: "alice"},
 		"tok-bob":   {UserID: "u-bob", Username: "bob"},
 	}}, "child-secret", time.Second)
+	if owner.ChildID != "" {
+		registerMCPChild(t, face.controller(), owner.UserID, owner.ChildID)
+		tokenAuth.SetChildTokenLookup(func(candidate string) (string, string, bool) {
+			return owner.ChildID, owner.UserID, candidate == token
+		})
+	}
 	mux := http.NewServeMux()
 	h := &server.Handler{}
 	h.MCPPath, h.MCP = face.Routes()
@@ -696,17 +717,17 @@ func TestMCPFaceBindsSessionBeforePublishingInitialize(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, mcpFacePath, strings.NewReader(mcpInitializeBody))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("Authorization", "Bearer tok-alice")
+	req.Header.Set("Authorization", "Bearer "+token)
 	w := &mcpInitializeObserver{ResponseRecorder: httptest.NewRecorder()}
 	w.onWrite = func(sid string) {
 		w.sid = sid
-		w.bound = face.sessionOwnedBy(sid, principal{UserID: "u-alice"})
+		w.bound = face.sessionOwnedBy(sid, owner)
 	}
 	mux.ServeHTTP(w, req)
 	c.Eq(http.StatusOK, w.Code)
 	c.NotEq("", w.sid, "initialize must publish a session ID")
 	c.True(w.bound, "session owner was not bound when the initialize result was written")
-	code, _, _ := mcpPost(t, mux, w.sid, "tok-alice", mcpInitializedBody)
+	code, _, _ := mcpPost(t, mux, w.sid, token, mcpInitializedBody)
 	c.Eq(http.StatusAccepted, code)
 	remove := func(token string) int {
 		req := httptest.NewRequest(http.MethodDelete, mcpFacePath, nil)
@@ -716,11 +737,11 @@ func TestMCPFaceBindsSessionBeforePublishingInitialize(t *testing.T) {
 		mux.ServeHTTP(rec, req)
 		return rec.Code
 	}
-	c.Eq(http.StatusForbidden, remove("tok-bob"), "a foreign caller cannot tear down the session")
-	c.True(face.sessionOwnedBy(w.sid, principal{UserID: "u-alice"}))
-	c.Eq(http.StatusNoContent, remove("tok-alice"), "the owner can tear down the session")
+	c.Eq(http.StatusForbidden, remove(foreignToken), "a foreign caller cannot tear down the session")
+	c.True(face.sessionOwnedBy(w.sid, owner))
+	c.Eq(http.StatusNoContent, remove(token), "the owner can tear down the session")
 	c.False(face.sessionKnown(w.sid), "teardown must remove the binding")
-	code, _, _ = mcpPost(t, mux, w.sid, "tok-alice", mcpListToolsBody)
+	code, _, _ = mcpPost(t, mux, w.sid, token, mcpListToolsBody)
 	c.Eq(http.StatusNotFound, code, "a closed session is not usable by its former owner")
 }
 

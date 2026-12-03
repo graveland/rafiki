@@ -842,13 +842,19 @@ Messages proxy takes the recorder route.
 
 Run automated synthetic acceptance in an OS-isolated network namespace (for
 example Docker `--network none`), with the daemon, recorder, fake upstream and
-scratch database sharing only loopback. Verify that loopback is the only
-interface and there are no usable IPv4 or IPv6 default routes before starting
-any fixtures. Point `RAFIKI_TEST_DSN` at disposable loopback PostgreSQL and
-put `rg` (ripgrep) on the isolated runner's PATH. When the DSN is present, the
-suite fails outside the isolated namespace; no opt-in is needed. For final
-acceptance, set `RAFIKI_REQUIRE_PROTECTED_MEMORY=1` so that missing the DSN
-also fails instead of skipping. A deny HTTP(S) proxy can witness and reject
+scratch database sharing only loopback. The preflight requires Linux with
+exactly one interface (`lo`), readable `/proc/net/route` and
+`/proc/net/ipv6_route`, no non-loopback routes, and no usable default route.
+It fails closed even in network-none setups with DOWN, addressless fallback
+interfaces or an unreadable or absent IPv6 route table. Point `RAFIKI_TEST_DSN`
+at disposable loopback PostgreSQL and put `rg` (ripgrep) on the isolated
+runner's PATH. When the DSN is present, the memory lifecycle tests fail at
+preflight outside this supported namespace; they do not skip. For final
+acceptance, set `RAFIKI_REQUIRE_PROTECTED_MEMORY=1` so a missing DSN also fails
+instead of skipping. Use `go test -race -count=1 ./test/integration -run '^TestMemoryLifecycle'`
+for the lifecycle selection, or a fresh Go test-result cache when the runner
+uses a broader gate: a cached pass cannot verify the current network namespace.
+A deny HTTP(S) proxy can witness and reject
 attempted CONNECTs, but DNS, proxy-bypassing transports and subprocesses can
 ignore proxy environment variables. For the separately authorised manual
 matrix, enforce the scratch network boundary at the OS level: allow only the
