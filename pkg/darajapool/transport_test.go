@@ -69,13 +69,14 @@ func TestInvertedClientBindsSocketBeforeServingConcurrentCalls(t *testing.T) {
 	go func() {
 		defer close(serverDone)
 		(&http2.Server{}).ServeConn(peer, &http2.ServeConnOpts{Context: ctx, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/relay" {
+			switch r.URL.Path {
+			case "/relay":
 				close(firstActive)
 				select {
 				case <-finishFirst:
 				case <-ctx.Done():
 				}
-			} else if r.URL.Path == "/health" {
+			case "/health":
 				healthEntered <- struct{}{}
 				select {
 				case <-finishHealth:

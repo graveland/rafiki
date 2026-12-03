@@ -90,7 +90,7 @@ func (s *Store) QueueWorkerSilence(ctx context.Context, id, daemon, launch, noti
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	// Lock in a separate statement so the dedup read has a fresh snapshot
 	// even after waiting for another enqueuer's commit.
 	if _, err := tx.Exec(ctx, `SELECT child_id FROM conversations.child WHERE child_id=$1 FOR UPDATE`, id); err != nil {

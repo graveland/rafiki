@@ -96,7 +96,7 @@ func TestTaskOrphanRecoveryAfterTimeoutAndRestart(t *testing.T) {
 	c.NoError(err)
 	holder, err := f.pool.Begin(ctx)
 	c.NoError(err)
-	defer holder.Rollback(context.Background())
+	defer func(tx pgx.Tx) { _ = tx.Rollback(context.Background()) }(holder)
 	c.NoError(recalldb.LockMemoryNamespace(ctx, holder, f.owner))
 	errc := make(chan error, 1)
 	attempt, stop := context.WithTimeout(ctx, 2*time.Second)
@@ -141,7 +141,7 @@ func TestTaskOrphanRecoveryAfterTimeoutAndRestart(t *testing.T) {
 	// durable check, not just by the initial page query.
 	holder, err = f.pool.Begin(ctx)
 	c.NoError(err)
-	defer holder.Rollback(context.Background())
+	defer func(tx pgx.Tx) { _ = tx.Rollback(context.Background()) }(holder)
 	c.NoError(recalldb.LockMemoryNamespace(ctx, holder, f.owner))
 	go func() { _, err := f.ctrl.sweepExitedAssignments(ctx, "leased"); errc <- err }()
 	wait()

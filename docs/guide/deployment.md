@@ -1001,9 +1001,11 @@ same database with 0084 retained:
    the 0600 file and the independent record from old-writer and agent access;
    use storage with equivalent access control for copies. Do not attach the
    inventory to tickets or logs: owner IDs, keys and hashes are private even
-   without plaintext bodies or metadata. The capture includes every owner's
-   live protected rows, pending placeholders and all protected tombstones,
-   not a page or a render-limited view. Do not admit old writers if capture fails.
+   without plaintext bodies or metadata. Keys are stored in clear text, and
+   unsalted hashes can let someone with the file guess short bodies. The
+   capture includes every owner's live protected rows, pending placeholders
+   and all protected tombstones, not a page or a render-limited view. Do not
+   admit old writers if capture fails.
 3. After stopping **every old writer** and with new writers and all renderers
    still stopped, compare against a complete fresh snapshot of that same
    database. Use the same guarded executable as for capture, and supply the
@@ -1018,6 +1020,13 @@ same database with 0084 retained:
    has been enabled or the writer fence proved. Any other exit means keep it
    disabled. With 0084 retained, `rafikid migrate` **does not rerun** its legacy
    preflight. It cannot replace this comparison.
+
+   Routine reads that update `read_at`, indexing that updates `embedding`
+   or `embedding_model`, and schema changes that alter the fingerprinted
+   row shape can all produce `changed` rows. The check deliberately does
+   not suppress these changes or classify them separately from content
+   changes: every reported row needs owner review. The trade-off is extra
+   manual review and a maintenance command that must track the memory schema.
 4. Every reported addition, change or removal requires the named owning human
    to inspect the entry (and the verified backup where needed) and explicitly
    re-author it as a guarded human write or remove it from use, with rendering
@@ -1046,7 +1055,14 @@ The database cannot distinguish a pre-guard write from a legitimate human
 write. The comparison detects differences in stored row state between captures;
 it is not an audit log and cannot detect transient writes that left identical
 state, authenticate operator decisions, or prevent an operator bypassing the
-procedure. Do not use it to justify simultaneous old writers and renderers.
+procedure. It covers protected rows only, not ordinary memory or task
+ledgers. The primary identity check cannot distinguish a physical restore
+or promoted replica that retains the same cluster and database identifiers;
+verify independently that this is the intended database. Capture assumes
+`ltree` operators are in `public` and holds the complete inventory in memory
+without a row cap or its own statement timeout. Cancel if needed and treat
+an incomplete capture as a refusal. Do not use the check to justify
+simultaneous old writers and renderers.
 
 Binary rollback does not require schema rollback. A separate, explicitly
 approved schema rollback keeps all writers/renderers stopped and reverses

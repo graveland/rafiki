@@ -262,7 +262,7 @@ func TestMemoryLifecycleMountedNamespaceTimeoutAndLargeCleanup(t *testing.T) {
 	ck.NoError(err)
 	holder, err := f.pool.Begin(ctx)
 	ck.NoError(err)
-	defer holder.Rollback(context.Background())
+	defer func() { _ = holder.Rollback(context.Background()) }()
 	ck.NoError(recalldb.LockMemoryNamespace(ctx, holder, f.owner))
 	req := &pb.DeleteMemoryTreeRequest{Path: "user.cleanup", ExpectCount: new(int32(5000)), LiftCaps: new(true)}
 	_, err = client.DeleteMemoryTree(ctx, memoryBearer(proxyUserToken, req))

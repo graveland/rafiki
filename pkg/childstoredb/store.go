@@ -371,7 +371,7 @@ func (s *Store) MarkRecoveryExited(ctx context.Context, rec childstore.ChildReco
 	if err != nil {
 		return false, false, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	var id string
 	err = tx.QueryRow(ctx, `SELECT child_id FROM conversations.child
 		WHERE child_id=$1 AND closed_at IS NULL AND updated_at=$2 AND status=$3

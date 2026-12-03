@@ -397,7 +397,7 @@ func TestMemoryLifecycleEmbeddingLockOrder(t *testing.T) {
 	// Re-lock low and contend both writers before releasing the barrier.
 	holder, err = p.Begin(ctx)
 	c.NoError(err)
-	defer holder.Rollback(context.Background())
+	defer func() { _ = holder.Rollback(context.Background()) }()
 	c.NoError(holdMemoryRow(low)(ctx, holder))
 	items := []recall.EmbedItem{{ID: high, Source: recall.SourceMemory, Text: "projects.a.deep/high\n\nbody"}, {ID: low, Source: recall.SourceMemory, Text: "projects.a.deep/low\n\nbody"}}
 	vectors := [][]float32{{1, 2, 3}, {4, 5, 6}}
