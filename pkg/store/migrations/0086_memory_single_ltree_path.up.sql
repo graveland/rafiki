@@ -16,15 +16,23 @@ BEGIN
         SELECT owner_user_id, deleted_at,
                CASE WHEN name COLLATE "C" ~ '^[A-Za-z0-9_-][A-Za-z0-9_-]{0,255}$' THEN path || text2ltree(name) END AS path
         FROM conversations.memory
+    ), audit_keys AS (
+        SELECT CASE WHEN old_name COLLATE "C" ~ '^[A-Za-z0-9_-][A-Za-z0-9_-]{0,255}$' THEN old_path || text2ltree(old_name) END AS old_key,
+               CASE WHEN new_name COLLATE "C" ~ '^[A-Za-z0-9_-][A-Za-z0-9_-]{0,255}$' THEN new_path || text2ltree(new_name) END AS new_key
+        FROM conversations.memory_rename_member WHERE member_kind = 'memory'
     ), collisions AS (
         SELECT count(*) AS members FROM keys WHERE deleted_at IS NULL AND path IS NOT NULL
         GROUP BY owner_user_id, path HAVING count(*) > 1
     )
     SELECT (SELECT coalesce(sum(members), 0) FROM collisions),
-           (SELECT count(*) FROM keys WHERE path IS NOT NULL AND NOT (nlevel(path) >= 2 AND NOT (path ~ 'projects|child.*{1}') AND subpath(path, -1)::text <> 'auto-load'))
+           (SELECT count(*) FROM keys WHERE path IS NOT NULL AND NOT (nlevel(path) >= 2 AND NOT (path ~ 'projects|child.*{1}') AND subpath(path, -1)::text <> 'auto-load')) +
+           (SELECT count(*) FROM audit_keys WHERE EXISTS (
+               SELECT 1 FROM (VALUES (old_key), (new_key)) AS endpoint(path)
+               WHERE NOT (nlevel(path) >= 2 AND NOT (path ~ 'projects|child.*{1}') AND subpath(path, -1)::text <> 'auto-load')
+           ))
     INTO live_collisions, invalid_keys;
     IF invalid_names <> 0 OR live_collisions <> 0 OR invalid_keys <> 0 THEN
-        RAISE EXCEPTION 'migration 0086 refused: stop all memory writers and renderers; an operator must rename or delete the offending memory rows (including tombstones) before retrying. No rows were changed. Invalid name rows: %; live collision rows: %; invalid namespace rows: %.',
+        RAISE EXCEPTION 'migration 0086 refused: stop all memory writers and renderers; an operator must rename or delete the offending memory rows (including tombstones) or correct their rename audit rows before retrying. No rows were changed. Invalid name rows: %; live collision rows: %; invalid namespace rows: %.',
             invalid_names, live_collisions, invalid_keys;
     END IF;
 END $$;

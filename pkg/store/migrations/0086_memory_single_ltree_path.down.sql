@@ -3,6 +3,12 @@ LOCK TABLE conversations.memory_rename_member IN ACCESS EXCLUSIVE MODE;
 
 DO $$
 BEGIN
+    IF EXISTS (SELECT 1 FROM conversations.memory WHERE nlevel(path) < 2) OR EXISTS (
+        SELECT 1 FROM conversations.memory_rename_member
+        WHERE member_kind = 'memory' AND (nlevel(old_path) < 2 OR nlevel(new_path) < 2)
+    ) THEN
+        RAISE EXCEPTION 'migration 0086 down refused: split key has an empty parent';
+    END IF;
     IF EXISTS (
         SELECT 1 FROM conversations.memory WHERE deleted_at IS NULL
         GROUP BY owner_user_id, subpath(path, 0, nlevel(path) - 1), subpath(path, -1)::text
