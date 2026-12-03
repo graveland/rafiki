@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/msg"
 )
 
@@ -32,7 +33,7 @@ var RetryBackoffs = []time.Duration{500 * time.Millisecond, 2 * time.Second, 5 *
 // itself errored before yielding a response); err is that call's error, if any.
 func ClassifyFailure(statusCode int, err error) bool {
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, providerhttp.ErrUnsafeRedirect) {
 			return false
 		}
 		return true // transport/timeout errors (no HTTP status) are retryable
@@ -106,7 +107,7 @@ func retryable(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, providerhttp.ErrUnsafeRedirect) {
 		return false
 	}
 	var apiErr *msg.APIError

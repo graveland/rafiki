@@ -18,6 +18,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/msg/responses"
 	"go.graveland.dev/rafiki/pkg/providers"
@@ -147,7 +148,7 @@ func newResponsesSender(p providers.Provider, key string, rt http.RoundTripper) 
 		baseURL:           strings.TrimRight(base, "/"),
 		codec:             responses.Codec{Mode: responses.ModeAPI},
 		tokens:            StaticToken(key),
-		client:            &http.Client{Transport: headerCaptureTransport{base: rt}},
+		client:            &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: headerCaptureTransport{base: rt}},
 		streamIdleTimeout: defaultResponsesStreamIdleTimeout,
 		maxLineBytes:      responsesMaxLineBytes,
 	}, nil
@@ -177,7 +178,7 @@ func NewChatGPTResponsesSender(p providers.Provider, ts TokenSource, facts Model
 			DevMessage: chatGPTInstructionsAsDeveloperMessage,
 		},
 		tokens:            ts,
-		client:            &http.Client{Transport: headerCaptureTransport{base: rt}, Jar: jar},
+		client:            &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: headerCaptureTransport{base: rt}, Jar: jar},
 		streamIdleTimeout: defaultResponsesStreamIdleTimeout,
 		maxLineBytes:      responsesMaxLineBytes,
 	}, nil
@@ -288,7 +289,7 @@ func (s *responsesSender) post(ctx context.Context, req *msg.Request, opts msg.E
 		if err != nil {
 			return nil, nil, err
 		}
-		resp, derr := s.client.Do(httpReq)
+		resp, derr := providerhttp.Do(s.client, httpReq)
 		if derr != nil {
 			return nil, nil, fmt.Errorf("llm: openai-responses: post responses: %w", derr)
 		}

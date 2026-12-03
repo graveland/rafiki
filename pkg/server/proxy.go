@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/net/http2"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/anthropicreq"
 	"go.graveland.dev/rafiki/pkg/capture"
 	"go.graveland.dev/rafiki/pkg/claudethread"
@@ -385,7 +386,7 @@ func NewMessagesProxy(store *capture.CaptureStore, auth Authenticator, apiKey, u
 	} else {
 		logger.Warn("proxy: h2 transport configure failed; no upstream keepalive pings", "error", err)
 	}
-	httpClient := &http.Client{Transport: transport}
+	httpClient := &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: transport}
 	p := &MessagesProxy{auth: auth, apiKey: apiKey, upstreamURL: upstreamURL, defaultModel: defaultModel, catalog: catalog, httpClient: httpClient, logger: logger, tracer: noopTracer()}
 	if store != nil {
 		p.store = store // avoid a typed-nil interface: nil *CaptureStore = capture-less
@@ -480,7 +481,7 @@ func (p *MessagesProxy) buildAndDo(ctx context.Context, url, key, path string, b
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		return client.Do(up)
 	}
-	return p.httpClient.Do(up)
+	return providerhttp.Do(p.httpClient, up)
 }
 
 // doOpenRouter rewrites the request's model to its OpenRouter equivalent and
@@ -2256,7 +2257,7 @@ func (p *MessagesProxy) ServeHello(w http.ResponseWriter, r *http.Request) {
 	if b := r.Header.Get("anthropic-beta"); b != "" {
 		up.Header.Set("anthropic-beta", b)
 	}
-	resp, err := p.httpClient.Do(up)
+	resp, err := providerhttp.Do(p.httpClient, up)
 	if err != nil {
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		return

@@ -44,7 +44,11 @@ func (c *Controller) checkClaudeModelRoutable(req protocol.SpawnRequest) error {
 	// cannot yet resolve them. Do not confuse other OpenRouter vendor ids
 	// (including ordinary tilde ids) with native tier aliases.
 	if !native {
-		if local, ok := routing.StripNativeAnthropicPrefix(strings.TrimPrefix(req.Model, "~")); ok {
+		base, _, specErr := routing.ParseModel(req.Model)
+		if specErr != nil {
+			return claudeModelRefusal("model %q: %v", req.Model, specErr)
+		}
+		if local, ok := routing.StripNativeAnthropicPrefix(strings.TrimPrefix(base, "~")); ok {
 			if _, tier := routing.LatestTier(routing.VendorAnthropic, local); tier {
 				return claudeModelRefusal("model %q: %v", req.Model, server.ErrAnthropicNotConfigured)
 			}

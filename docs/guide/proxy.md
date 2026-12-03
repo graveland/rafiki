@@ -36,8 +36,16 @@ The raw face refuses a native route if the registry lacks a `[providers.anthropi
 entry with `kind = "anthropic"`. This includes caller-auth passthrough, token
 counting and the native connectivity probe. The built-in registry includes
 that entry. Passthrough trusts that entry’s final URL with the caller’s OAuth
-credential. Redirects are rejected, not followed or relayed. See the
-[OAuth trust boundary](configuration.md#anthropic-compatible-providers).
+credential. For OAuth passthrough, the native Messages and Count Tokens
+handlers reject redirects without following them or relaying `Location`. See
+the [OAuth trust boundary](configuration.md#anthropic-compatible-providers).
+
+Other requests from the raw proxy faces and `llm.Client` provider senders
+follow redirects only at the original scheme, hostname and effective port.
+A blocked redirect is an error, not a reason to resend the prompt via failover.
+Same-origin `301`/`302`/`303` retain Go’s normal POST-to-GET behavior;
+`307`/`308` may resend the body to the same origin. Configure the final URL
+directly if your gateway redirects to another host, scheme or port.
 
 Unlike the raw face, `llm.Client` uses registry addresses: `anthropic/claude-x`
 and `anthropic/opus-latest` select the named `anthropic` provider even when

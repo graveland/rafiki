@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/msg"
 	msganthropic "go.graveland.dev/rafiki/pkg/msg/anthropic"
 	"go.graveland.dev/rafiki/pkg/msg/openaichat"
@@ -102,7 +103,7 @@ func newAnthropicSender(p providers.Provider, base, key string, rt http.RoundTri
 		baseURL: strings.TrimRight(base, "/"),
 		headers: headers,
 		auth:    apiKeyAuth("X-Api-Key", key),
-		client:  &http.Client{Transport: headerCaptureTransport{base: sessionTransport(rt, p.SessionHeader)}},
+		client:  &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: headerCaptureTransport{base: sessionTransport(rt, p.SessionHeader)}},
 		codec:   anthropicCodec(),
 	}, nil
 }
@@ -131,7 +132,7 @@ func newOpenRouterSender(p providers.Provider, base, key string, rt http.RoundTr
 		baseURL: strings.TrimRight(base, "/"),
 		headers: headers,
 		auth:    apiKeyAuth("X-Api-Key", key),
-		client:  &http.Client{Transport: headerCaptureTransport{base: sessionTransport(rt, sessionHeader)}},
+		client:  &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: headerCaptureTransport{base: sessionTransport(rt, sessionHeader)}},
 		codec:   anthropicCodec(),
 	}, nil
 }
@@ -155,7 +156,7 @@ func NewAnthropicBearerSender(baseURL, token string, rt http.RoundTripper) Sende
 		baseURL: strings.TrimRight(baseURL, "/"),
 		headers: headers,
 		auth:    auth,
-		client:  &http.Client{Transport: headerCaptureTransport{base: rt}},
+		client:  &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: headerCaptureTransport{base: rt}},
 		codec:   anthropicCodec(),
 	}
 }
@@ -188,7 +189,7 @@ func newOpenAISender(p providers.Provider, key string, rt http.RoundTripper) (*h
 		headers:       headers,
 		auth:          auth,
 		sessionHeader: p.SessionHeader,
-		client:        &http.Client{Transport: headerCaptureTransport{base: rt}},
+		client:        &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: headerCaptureTransport{base: rt}},
 		codec:         openAIChatCodec(),
 	}, nil
 }
@@ -281,7 +282,7 @@ func (s *httpSender) do(ctx context.Context, req *msg.Request, opts msg.EncodeOp
 	if id, ok := sessionIDFromContext(ctx); ok && s.sessionHeader != "" {
 		httpReq.Header.Set(s.sessionHeader, id)
 	}
-	resp, err := s.client.Do(httpReq)
+	resp, err := providerhttp.Do(s.client, httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("llm: %s: post %s: %w", s.codec.dialect, s.codec.path, err)
 	}

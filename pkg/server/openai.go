@@ -19,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/capture"
 	"go.graveland.dev/rafiki/pkg/errclass"
 	"go.graveland.dev/rafiki/pkg/routing"
@@ -70,7 +71,7 @@ func NewChatCompletionsProxy(cs *capture.CaptureStore, auth Authenticator, upstr
 	}
 	return &ChatCompletionsProxy{
 		store: ps, auth: auth, upstreams: ups, routes: routes, defaultUp: defaultUpstream,
-		httpClient: &http.Client{Transport: &http.Transport{
+		httpClient: &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			ResponseHeaderTimeout: 60 * time.Second,
 		}},
@@ -142,7 +143,7 @@ func (p *ChatCompletionsProxy) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		upReq.Header.Set("x-session-id", sid) // OpenRouter session pinning
 	}
 
-	resp, err := p.httpClient.Do(upReq)
+	resp, err := providerhttp.Do(p.httpClient, upReq)
 	if err != nil {
 		recordSpanError(r.Context(), err.Error())
 		p.failTurn(r, cr, err.Error())

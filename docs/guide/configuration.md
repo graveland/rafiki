@@ -242,7 +242,9 @@ relays redirects and never falls back to public Anthropic or OpenRouter.
 Set the final base URL directly, without a query string or fragment, if the
 endpoint redirects. Only use an outbound proxy you trust to carry this
 traffic; one that terminates TLS can also read the credential. Without an
-explicit `base_url`, a native entry uses `https://api.anthropic.com`.
+explicit `base_url`, a native entry uses `https://api.anthropic.com`. Other
+raw-provider and library sender requests allow redirects only to the original
+scheme, host and effective port; see [redirect handling](proxy.md#model-selection).
 
 A `[providers.anthropic]` entry may declare a `base_url` pointing at any
 Anthropic Messages API-compatible endpoint. It governs the **proxy face**
@@ -267,7 +269,22 @@ passthrough, make sure the selected registry contains
 generate a keyless native entry for subscription use. To update an existing
 registry manually for first-party subscription use, add that entry without a
 `base_url` or `api_key_env`; keep your existing `default_provider`. A missing
-entry or a different kind under that name disables native routing.
+entry or a different kind under that name disables native routing. The
+startup warning about a public native endpoint with no `api_key_env` is
+expected for subscription-only use. OAuth can use this route; a fundi or
+other daemon-authenticated send may get a 401 without API credentials.
+A custom endpoint that intentionally accepts keyless requests needs no key.
+
+If `RAFIKI_PROVIDERS` names an explicit file, setup still refuses a selection
+with zero providers. For a subscription-only explicit registry, create the
+minimal file yourself:
+
+```toml
+default_provider = "anthropic"
+
+[providers.anthropic]
+kind = "anthropic"
+```
 
 **Upgrading an Anthropic gateway:** set `api_key_env` to the variable that
 actually holds the gateway key and populate it in the daemon service
