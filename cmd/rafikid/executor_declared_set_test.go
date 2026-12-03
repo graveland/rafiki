@@ -112,7 +112,7 @@ func TestEphemeralReplacementNeverMakesAnAmbiguousSetImplicit(t *testing.T) {
 	ck.Require().NoError(err)
 	ck.EqDeep([]string{"E1", "E2"}, snap.ExecutorSet, "both ephemeral members")
 
-	c.execPool = &fakePool{live: []execpool.LiveExecutor{eph("E2")}}
+	c.execPool.(*fakePool).setLive([]execpool.LiveExecutor{eph("E2")})
 	be := newBoundExecutor(snap.ChildID, c.binderFor(protocol.SpawnRequest{WorkspaceMode: "ephemeral"}, executorOwner{}))
 	_, _, err = resolveImplicit(be)
 	ck.Require().Error(err, "E1 is lost; the call still names its target")
@@ -240,7 +240,7 @@ func TestSessionExecutorSpawnStoresAllAndSurvivesEviction(t *testing.T) {
 	ck.EqDeep([]string{allSet}, snap.ExecutorSet, "the session executor is never frozen into the set")
 	ck.Eq("sess-01", snap.Labels[homeExecutorLabel], "it is the child's home")
 
-	c.execPool = &fakePool{live: []execpool.LiveExecutor{durable}}
+	c.execPool.(*fakePool).setLive([]execpool.LiveExecutor{durable})
 	ck.EqDeep([]string{"D"}, reachFor(t, c, snap.ChildID, protocol.SpawnRequest{}), "after eviction the child still reaches its other executors")
 }
 
@@ -358,7 +358,7 @@ func TestSessionPlacedChildsWorkerSurvivesEviction(t *testing.T) {
 	ck.Require().NoError(err, "default worker spawn")
 	ck.EqDeep([]string{allSet}, worker.ExecutorSet, "the worker never stores the session id")
 
-	c.execPool = &fakePool{live: []execpool.LiveExecutor{durable}}
+	c.execPool.(*fakePool).setLive([]execpool.LiveExecutor{durable})
 	ck.EqDeep([]string{"D"}, reachFor(t, c, worker.ChildID, protocol.SpawnRequest{}), "after eviction the worker still reaches the other executor")
 }
 
@@ -379,7 +379,7 @@ func TestLegacySessionParentsDefaultWorkerNeverStoresTheSessionID(t *testing.T) 
 	ck.Require().NoError(err, "default worker of a legacy session parent")
 	ck.EqDeep([]string{"D"}, worker.ExecutorSet, "only the durable member is stored")
 
-	c.execPool = &fakePool{live: []execpool.LiveExecutor{sess}}
+	c.execPool.(*fakePool).setLive([]execpool.LiveExecutor{sess})
 	_, err = spawnFundi(t, c, protocol.SpawnRequest{ParentChildID: "c_legacy"})
 	ck.Require().Error(err, "a parent that reaches only the session executor cannot hand it on")
 	ck.StrContains(err.Error(), "session executor", "the refusal says why")

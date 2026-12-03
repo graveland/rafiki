@@ -403,7 +403,7 @@ func TestEphemeralSpawnKeepsEveryEphemeralMember(t *testing.T) {
 	ck.Require().NoError(err)
 	ck.EqDeep([]string{"E1", "E2"}, snap.ExecutorSet, "an ephemeral child never gets a single home")
 
-	c.execPool = &fakePool{live: []execpool.LiveExecutor{eph("E2"), pinned}}
+	c.execPool.(*fakePool).setLive([]execpool.LiveExecutor{eph("E2"), pinned})
 	b := c.binderFor(protocol.SpawnRequest{WorkspaceMode: "ephemeral"}, executorOwner{})
 	got, err := b.ChooseFor(snap.ChildID)
 	ck.Require().NoError(err)

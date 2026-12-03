@@ -28,7 +28,7 @@ func TestChooseForIgnoresTheSpawnersCurrentSet(t *testing.T) {
 	ck.Require().NoError(err)
 
 	// Only B is live, and the spawner now addresses only A.
-	c.execPool = &fakePool{live: []execpool.LiveExecutor{machineExec("B", "b", nil)}}
+	c.execPool.(*fakePool).setLive([]execpool.LiveExecutor{machineExec("B", "b", nil)})
 	ck.NoError(c.st.SetExecutorSet("c_parent", []string{"A"}))
 
 	withParent := c.binderFor(protocol.SpawnRequest{ParentChildID: "c_parent"}, executorOwner{})
