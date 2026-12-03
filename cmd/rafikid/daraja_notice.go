@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/protocol"
+)
+
+const darajaNoticeLaunchLabel = "rafiki/daraja-notice-launch"
+
+func (c *Controller) noticeDarajaUncertain(snap childstore.Snapshot, observed string) {
+	if snap.Labels["rafiki/daraja-pgid"] == "" || snap.Labels[darajaExitConfirmedLabel] == "true" || !c.ownsChildRow(snap) {
+		return
+	}
+	c.queueDarajaNotice(snap.ChildID, snap.Labels[darajaNoticeLaunchLabel], observed, false)
+}
+
+func (c *Controller) queueDarajaNotice(id, launch, observed string, closed bool) {
+	c.tryDarajaNotice(id, launch, observed, closed, 2)
+}
+
+func (c *Controller) tryDarajaNotice(id, launch, observed string, closed bool, retries int) {
+	db, ok := c.children.(interface {
+		QueueDarajaNotice(context.Context, string, string, string, string, bool) (bool, error)
+	})
+	if !ok || c.stopping.Load() {
+		return
+	}
+	body := fmt.Sprintf("Remote child %s: %s. The old execution may still be live or able to resume. Any unfinished assignments were not automatically released. Inspect the child and task ledger; verify the execution boundary stopped and cannot resume, then check results and side effects before releasing or reassigning work. Use your normal child/task authority; escalate only a specific action you cannot verify or perform.", id, observed)
+	ctx, cancel := context.WithTimeout(c.baseCtx, 2*time.Second)
+	defer cancel()
+	queued, err := db.QueueDarajaNotice(ctx, id, c.daemonID, launch, body, closed)
+	if err != nil {
+		slog.Warn("queue remote child notice", "childId", id, "error", err)
+		if retries > 0 && c.baseCtx.Err() == nil {
+			key := fmt.Sprintf("daraja-notice:%s:%t", id, closed)
+			c.at(key, c.now().Add(time.Second), func() { c.tryDarajaNotice(id, launch, observed, closed, retries-1) })
+		}
+		return
+	}
+	if queued {
+		c.wakeDarajaNotices()
+	}
+}
+
+func (c *Controller) wakeDarajaNotices() {
+	select {
+	case c.watchRefreshWake <- struct{}{}:
+	default:
+	}
+}
+
+// Called by the durable-inbox wake worker after budget seeding. Delivery
+// still runs through the usual prompt-mode budget, readiness and lease gates.
+func (c *Controller) deliverDarajaNotices(ctx context.Context, ids []string) {
+	if c.pool == nil || c.inbox == nil || len(ids) == 0 {
+		return
+	}
+	rows, err := c.pool.Query(ctx, `SELECT DISTINCT child_id FROM conversations.agent_inbox
+ WHERE child_id=ANY($1) AND state='pending' AND source=$2`, ids, inbox.DarajaNoticeSource)
+	if err != nil {
+		return
+	}
+	var recipients []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			recipients = append(recipients, id)
+		}
+	}
+	rows.Close()
+	for _, id := range recipients {
+		if !c.ownsRefreshRecipient(id) {
+			continue
+		}
+		snap, ok := c.st.Get(id)
+		if !ok || snap.Status != protocol.StatusIdle {
+			continue
+		}
+		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = c.inbox.Deliver(attempt, id, inbox.DarajaNoticeSource)
+		cancel()
+	}
+}

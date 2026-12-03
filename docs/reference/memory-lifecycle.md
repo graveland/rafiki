@@ -98,17 +98,22 @@ assignment keeps its assignee and state across restart and close, possibly
 indefinitely. This is intentional: releasing it prematurely could assign the
 same work to two workers.
 
-To recover an individual task, an authorized operator must independently
-verify that the entire affected execution boundary, including detached jobs,
-is stopped and cannot resume. Use trusted executor or supervisor evidence,
-not a process ID alone. If that cannot be established, leave the assignment
-alone. Once verified, check the work's results and side effects, and re-read
-the authorized ledger to confirm the task is still assigned to that stopped
-child. With competing resumption and task changes quiesced, use
-`rafiki tasks status REF completed --ledger LEDGER` if the task is already
-done, or `rafiki tasks release REF --ledger LEDGER` if the remaining work can
-safely be reassigned. Do not change database labels to make the sweep release
-it. There is no automatic timeout or bulk recovery for uncertain assignments.
+The direct parent coordinator receives a queued executor notice when the
+remote launch state is uncertain, even with `notify=result`. The notice names
+the child and says unfinished assignments were not automatically released;
+it is not a terminal settlement. After restart the daemon can also surface a
+closed remote child with held work. There is at most one notice for a launch's
+uncertainty and one for its uncertain close. An idle parent can be woken;
+a busy or budget-held parent keeps the notice queued for normal delivery.
+
+The parent coordinator should inspect the child and the task ledger using its
+normal subtree and ledger authority. Before releasing or reassigning work,
+verify the complete execution boundary stopped and cannot resume, and check
+results and side effects. Then complete or release individual tasks with the
+normal task tools. If a specific required action is outside the coordinator's
+authority (for example, checking outside the executor boundary it can inspect),
+escalate that action, not the ordinary child lifecycle. If stop cannot be
+verified, keep the assignment held. Never fabricate a stop receipt.
 
 Small non-lift deletes of `projects` and `projects.<slug>` emit exact per-key
 notices from the committed receipt; anchor keys are human-only. Other small

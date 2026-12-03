@@ -183,7 +183,11 @@ func buildInjectionFrame(b inbox.Batch, frameID, deliveryUUID string) (json.RawM
 	if b.Source != "" {
 		// Coerce cannot fail: it folds an unrepresentable source into the
 		// charset, so there is no error arm to take here.
-		wrapped, err := inject.Render(inject.Coerce(b.Source), body)
+		source := b.Source
+		if source == inbox.DarajaNoticeSource {
+			source = string(inject.KindExecutor)
+		}
+		wrapped, err := inject.Render(inject.Coerce(source), body)
 		if err != nil {
 			// Unreachable, and deliberately not fatal: deliver the text
 			// unwrapped rather than wedge this child's queue forever.
@@ -309,6 +313,15 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 	}
 
 	snap, ok := c.st.Get(b.ChildID)
+	if b.Source == inbox.DarajaNoticeSource {
+		c.schedGate.mu.Lock()
+		ready := c.schedGate.open
+		c.schedGate.mu.Unlock()
+		if !ready || !ok || snap.Status != protocol.StatusIdle || !c.ownsRefreshRecipient(b.ChildID) {
+			return false, errInboxDeferred
+		}
+	}
+
 	if ok && snap.Kind == protocol.KindScript {
 		// Deferred, not consumed and not written: a script child has no stdin
 		// protocol, and its rows are the Receive stream's to pull. The

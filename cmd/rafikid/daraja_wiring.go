@@ -76,6 +76,7 @@ func (c *Controller) onDarajaDisconnect(childID string) {
 		// ErrNotFound anyway — best effort, don't log.
 		return
 	}
+	c.noticeDarajaUncertain(snap, "the relay disconnected")
 	if snap.Labels[darajaStateLabel] != "" {
 		// Already marked. Don't write a duplicate.
 		return

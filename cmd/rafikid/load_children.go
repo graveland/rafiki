@@ -320,6 +320,9 @@ func (c *Controller) loadChildren(ctx context.Context) {
 		case foreignLapsed:
 			adopted++
 		}
+		if (own == ownedByMe || (own == unclaimed && c.daemonID == "")) && rec.Labels["rafiki/daraja-pgid"] != "" && rec.Labels[darajaExitConfirmedLabel] != "true" {
+			c.queueDarajaNotice(rec.ChildID, rec.Labels[darajaNoticeLaunchLabel], "daemon restart left its remote launch state unverified; it may be waiting for its executor or a resume", false)
+		}
 		if c.recoverOneWithStop(rec, live, func(stopped childstore.ChildRecord) {
 			if scriptNeedsRestartSettle(rec, own) {
 				// Wait for the parent's lineage to load. Keep the observed
@@ -500,6 +503,9 @@ func (c *Controller) recoverOneWithStop(rec childstore.ChildRecord, live map[str
 		sess.Status = protocol.StatusExited
 		c.st.Insert(sess)
 		return false
+	}
+	if own == foreignLapsed && rec.Labels["rafiki/daraja-pgid"] != "" {
+		c.queueDarajaNotice(rec.ChildID, rec.Labels[darajaNoticeLaunchLabel], "its remote launch is unverified after daemon ownership changed", false)
 	}
 	plan := recoveryAction(rec)
 	switch plan {

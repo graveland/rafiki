@@ -71,7 +71,10 @@ ON CONFLICT (child_id) DO UPDATE SET
     max_cost          = EXCLUDED.max_cost,
     max_children      = EXCLUDED.max_children,
     config            = EXCLUDED.config,
-    labels            = EXCLUDED.labels,
+    labels            = EXCLUDED.labels - 'rafiki/daraja-notice-mask' || CASE
+      WHEN coalesce(conversations.child.labels->>'rafiki/daraja-notice-launch','') = coalesce(EXCLUDED.labels->>'rafiki/daraja-notice-launch','')
+      THEN jsonb_strip_nulls(jsonb_build_object('rafiki/daraja-notice-mask', conversations.child.labels->'rafiki/daraja-notice-mask'))
+      ELSE '{}'::jsonb END,
     result            = EXCLUDED.result,
     pending_question  = EXCLUDED.pending_question,
     last_turn_error   = EXCLUDED.last_turn_error,

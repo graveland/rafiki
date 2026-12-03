@@ -342,6 +342,9 @@ func (c *Controller) runRecoveryResume(pr pendingResume) {
 // A missing Claude session token with confirmed captured history is a
 // structural refusal, not a general ErrNotResumable classification.
 func (c *Controller) recoveryResumeFailed(rec childstore.ChildRecord, err error) {
+	if snap, ok := c.st.Get(rec.ChildID); ok {
+		c.noticeDarajaUncertain(snap, "automatic resume did not complete")
+	}
 	c.dropLease(rec.ChildID)
 	if rec.Labels["rafiki/daraja-pgid"] == "" {
 		// Local threads cannot still be running when the local parent failed

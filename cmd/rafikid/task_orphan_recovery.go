@@ -186,6 +186,9 @@ func (c *Controller) reconcileExitedAssignments(lifetime context.Context, after 
 			}
 			id := candidate.Assignee
 			after = id
+			if candidate.UncertainClosed {
+				c.queueDarajaNotice(id, "", "the daemon record was closed without a remote stop receipt", true)
+			}
 			if !candidate.Exited {
 				continue
 			}

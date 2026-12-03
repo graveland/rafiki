@@ -21,6 +21,10 @@ import (
 	"time"
 )
 
+// DarajaNoticeSource separates recovery notices from executor progress
+// fragments so boot/budget hold and retry cannot bypass a separate debounce.
+const DarajaNoticeSource = "daraja-state"
+
 // Mode is how an inbound message reaches a running agent.
 type Mode int
 

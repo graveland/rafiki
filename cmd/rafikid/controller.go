@@ -3211,6 +3211,9 @@ func (c *Controller) activateLiveChild(
 	delete(resumeLabels, "rafiki/session-error")
 	delete(resumeLabels, darajaStateLabel)
 	delete(resumeLabels, darajaExitConfirmedLabel)
+	if resumeLabels["rafiki/daraja-pgid"] != "" {
+		resumeLabels[darajaNoticeLaunchLabel] = strconv.FormatInt(now.UnixNano(), 10)
+	}
 	if snap.ConfigDir != "" {
 		resumeLabels["rafiki/config_dir"] = snap.ConfigDir
 	}
@@ -4496,6 +4499,8 @@ func (c *Controller) Close(childID string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := c.children.Delete(ctx, childID); err != nil {
 			slog.Warn("delete child row", "childId", childID, "error", err)
+		} else if snap.Labels["rafiki/daraja-pgid"] != "" && snap.Labels[darajaExitConfirmedLabel] != "true" {
+			c.queueDarajaNotice(childID, "", "the daemon record was closed without a remote stop receipt", true)
 		}
 		// A closed child's schedules go with it: tombstone every open job so a
 		// stale timer finds a closed row rather than firing for a child that no
@@ -4700,6 +4705,8 @@ func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID s
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			if err := c.children.Delete(ctx, s.ChildID); err != nil {
 				slog.Warn("delete child row", "childId", s.ChildID, "error", err)
+			} else if s.Labels["rafiki/daraja-pgid"] != "" && s.Labels[darajaExitConfirmedLabel] != "true" {
+				c.queueDarajaNotice(s.ChildID, "", "the daemon record was closed without a remote stop receipt", true)
 			}
 			if c.schedules != nil {
 				if err := c.schedules.CloseForChild(ctx, s.ChildID); err != nil {
@@ -5827,6 +5834,8 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	mark, selfKilled := c.selfKilled.take(childID)
 	d := selfKillDispositionFor(mark, selfKilled && exitCausedByShutdown(res))
 	switch {
+	case snap.Labels["rafiki/daraja-pgid"] != "" && !darajaExitProven(snap, res):
+		c.noticeDarajaUncertain(snap, "the local wrapper stopped observing the remote launch")
 	case d.suppressParent:
 		c.checkTaskResidue(childID)
 	default:

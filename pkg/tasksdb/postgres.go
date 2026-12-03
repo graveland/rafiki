@@ -428,8 +428,9 @@ AND NOT EXISTS (SELECT 1 FROM conversations.conversation_lease l WHERE l.convers
 // ExitAssignmentCandidate is a distinct unfinished assignee and its current
 // durable eligibility. Non-exited candidates still advance the page cursor.
 type ExitAssignmentCandidate struct {
-	Assignee string
-	Exited   bool
+	Assignee        string
+	Exited          bool
+	UncertainClosed bool
 }
 
 // ExitedWithAssignments seeks one distinct assignee per step in the partial
@@ -443,7 +444,9 @@ func (ps *PostgresStore) ExitedWithAssignments(ctx context.Context, after, daemo
 			SELECT t.assignee FROM conversations.tasks t WHERE t.assignee>page.assignee
 			AND t.status IN ('pending','in_progress','blocked') ORDER BY t.assignee LIMIT 1
 		) next WHERE page.n<$3
-	) SELECT p.assignee, EXISTS (SELECT 1 FROM conversations.child c WHERE c.child_id=p.assignee AND `+eligibleExited+`)
+	) SELECT p.assignee, EXISTS (SELECT 1 FROM conversations.child c WHERE c.child_id=p.assignee AND `+eligibleExited+`),
+     EXISTS (SELECT 1 FROM conversations.child c WHERE c.child_id=p.assignee AND c.closed_at IS NOT NULL
+       AND coalesce(c.labels->>'rafiki/daraja-pgid','')<>'' AND c.labels->>'rafiki/daraja-exit-confirmed' IS DISTINCT FROM 'true')
 	FROM page p WHERE p.n>0 ORDER BY p.n`, after, daemon, limit)
 	if err != nil {
 		return nil, err
