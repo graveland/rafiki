@@ -15,6 +15,9 @@ import (
 	"go.graveland.dev/rafiki/pkg/tasksdb"
 )
 
+// Written only by the remote child exit monitor; cleared on relaunch.
+const darajaExitConfirmedLabel = "rafiki/daraja-exit-confirmed"
+
 // The claim and pending-map check must be atomic with takeResumablePending.
 func (c *Controller) claimExitedTaskWork(childID string) bool {
 	if c.stopping.Load() {
@@ -109,7 +112,10 @@ func (c *Controller) notifyExitedTaskLedger(childID string, n tasks.Notice) {
 	}
 }
 
-const exitedTaskPage = 16
+const (
+	exitedTaskPage         = 16
+	exitedTaskPagesPerTick = 8
+)
 
 func (c *Controller) armExitedTaskSweep(ctx context.Context, after string, when time.Time) {
 	if _, ok := c.tasks.(*tasksdb.PostgresStore); !ok {
@@ -153,31 +159,36 @@ func (c *Controller) reconcileExitedAssignments(lifetime context.Context, after 
 	}
 	ctx, cancel := context.WithTimeout(lifetime, 10*time.Second)
 	defer cancel()
-	ids, err := db.ExitedWithAssignments(ctx, after, c.daemonID, exitedTaskPage)
-	if err != nil {
-		if lifetime.Err() == nil {
-			slog.Warn("scan exited task assignments failed", "error", err)
-		}
-		return after
-	}
-	for _, candidate := range ids {
+	for range exitedTaskPagesPerTick {
 		if ctx.Err() != nil {
-			return after
+			break
 		}
-		id := candidate.Assignee
-		after = id
-		if !candidate.Exited {
-			continue
+		ids, err := db.ExitedWithAssignments(ctx, after, c.daemonID, exitedTaskPage)
+		if err != nil {
+			if lifetime.Err() == nil {
+				slog.Warn("scan exited task assignments failed", "error", err)
+			}
+			break
 		}
-		item, stop := context.WithTimeout(ctx, 3*time.Second)
-		_, err := c.sweepExitedAssignments(item, id)
-		stop()
-		if err != nil && lifetime.Err() == nil {
-			slog.Debug("exited task assignment still pending", "childId", id, "error", err)
+		for _, candidate := range ids {
+			if ctx.Err() != nil {
+				return after
+			}
+			id := candidate.Assignee
+			after = id
+			if !candidate.Exited {
+				continue
+			}
+			item, stop := context.WithTimeout(ctx, 3*time.Second)
+			_, err := c.sweepExitedAssignments(item, id)
+			stop()
+			if err != nil && lifetime.Err() == nil {
+				slog.Debug("exited task assignment still pending", "childId", id, "error", err)
+			}
 		}
-	}
-	if len(ids) < exitedTaskPage {
-		return ""
+		if len(ids) < exitedTaskPage {
+			return "" // one traversal per tick; never revisit the same page
+		}
 	}
 	return after
 }

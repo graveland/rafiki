@@ -113,28 +113,37 @@ func TestMemoryLifecycleOrdinaryTasksLabelAndUnrootedNotes(t *testing.T) {
 		c.NoError(err)
 		return m
 	}
-	ordinary := put("notes.tasks.ideas")
-	c.NoError(s.DeleteMemory(ctx, o, ordinary.Path, ordinary.Name))
-	restore, ch, err := s.RestoreMemoryLifecycle(ctx, recall.RestoreMemorySpec{ID: ordinary.ID})
-	c.NoError(err)
-	c.Eq(int64(1), restore.Memories)
-	c.Len(ch, 1)
-	move, ch, err := s.MoveMemoryTreeLifecycle(ctx, recall.MoveMemoryTreeSpec{Source: "notes.tasks.ideas", Destination: "archive.tasks.ideas"})
-	c.NoError(err)
-	c.Eq(int64(1), move.Memories)
-	c.Len(ch, 2)
-	live, err := s.GetMemory(ctx, o, "archive.tasks.ideas", ordinary.Name)
-	c.NoError(err)
-	c.Eq(ordinary.ID, live.ID)
+	_, _, err := s.MoveMemoryTreeLifecycle(ctx, recall.MoveMemoryTreeSpec{Source: "notes.tasks", Destination: "archive.tasks"})
+	c.ErrorIs(err, recall.ErrLifecycleConflict)
+	for _, suffix := range []string{"ideas", "0", "01", "ideas.5"} {
+		ordinary := put("notes.tasks." + suffix)
+		c.NoError(s.DeleteMemory(ctx, o, ordinary.Path, ordinary.Name))
+		restore, ch, err := s.RestoreMemoryLifecycle(ctx, recall.RestoreMemorySpec{ID: ordinary.ID})
+		c.NoError(err)
+		c.Eq(int64(1), restore.Memories)
+		c.Len(ch, 1)
+		move, ch, err := s.MoveMemoryTreeLifecycle(ctx, recall.MoveMemoryTreeSpec{Source: "notes.tasks." + suffix, Destination: "archive.tasks." + suffix})
+		c.NoError(err)
+		c.Eq(int64(1), move.Memories)
+		c.Len(ch, 2)
+		live, err := s.GetMemory(ctx, o, "archive.tasks."+suffix, ordinary.Name)
+		c.NoError(err)
+		c.Eq(ordinary.ID, live.ID)
+	}
 
 	for _, tc := range []struct{ name, path, scope, owner string }{
 		{"foreign", "projects.foreign.tasks.1", "projects.foreign", foreign},
 		{"missing", "projects.missing.tasks.1.999", "projects.missing", o},
+		{"nested-label", "projects.nested.tasks.5.tasks.ideas", "projects.nested", o},
 		{"reused", "projects.reused.tasks.1", "projects.reused", o},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ck := assert.NewAborting(t)
 			note := put(tc.path)
+			second := put(tc.path + ".extra")
+			if second.ID < note.ID {
+				note = second // the receipt intentionally caps unrooted notes at the first UUID
+			}
 			// The task is either foreign, is not the requested exact handle,
 			// or was allocated after the note (e.g. the prior task moved away).
 			_, err := db.Add(ctx, tasks.Ledger{OwnerUserID: tc.owner, Scope: tc.scope}, "", []tasks.NewTask{{Name: "task", Content: "task"}})
@@ -303,13 +312,17 @@ func TestMemoryLifecycleScaleAndTransactionTimeout(t *testing.T) {
 	c.Eq(int64(n), restored.Memories)
 	assertRooted("projects.old.ledger")
 	assertStatements(2, 0) // one tree-delete update and one restore update
+	var hasTransactionTimeout bool
+	c.NoError(p.QueryRow(human, `SELECT current_setting('transaction_timeout', true) IS NOT NULL`).Scan(&hasTransactionTimeout))
 	attempted := 0
 	err = s.lifecycleTxBounded(human, o, 400*time.Millisecond, func(ctx context.Context, tx pgx.Tx) error {
-		var configured string
-		if err := tx.QueryRow(ctx, `SHOW transaction_timeout`).Scan(&configured); err != nil {
-			return err
+		if hasTransactionTimeout {
+			var configured string
+			if err := tx.QueryRow(ctx, `SHOW transaction_timeout`).Scan(&configured); err != nil {
+				return err
+			}
+			c.Eq("400ms", configured)
 		}
-		c.Eq("400ms", configured)
 		for i := range 10 {
 			if _, err := tx.Exec(ctx, `UPDATE conversations.memory SET version=version+1 WHERE owner_user_id=$1::uuid AND name=$2`, o, fmt.Sprint(i+1)); err != nil {
 				return err
@@ -381,11 +394,25 @@ func TestMemoryLifecycleEmbeddingLockOrder(t *testing.T) {
 		c.NoError(p.QueryRow(ctx, `SELECT embedding::text FROM conversations.memory WHERE id=$1`, id).Scan(&vector))
 		c.Eq(want, vector)
 	}
+	// Re-lock low and contend both writers before releasing the barrier.
+	holder, err = p.Begin(ctx)
+	c.NoError(err)
+	defer holder.Rollback(context.Background())
+	c.NoError(holdMemoryRow(low)(ctx, holder))
+	items := []recall.EmbedItem{{ID: high, Source: recall.SourceMemory, Text: "projects.a.deep/high\n\nbody"}, {ID: low, Source: recall.SourceMemory, Text: "projects.a.deep/low\n\nbody"}}
+	vectors := [][]float32{{1, 2, 3}, {4, 5, 6}}
+	go func() { a <- s.SetEmbeddings(ctx, "test", items, vectors) }()
 	go func() {
 		_, _, err := s.MoveMemoryTreeLifecycle(human, recall.MoveMemoryTreeSpec{Source: "projects.a.deep", Destination: "projects.b.deep"})
 		b <- err
 	}()
+	wait(2)
+	c.NoError(holder.QueryRow(ctx, `SELECT id::text FROM conversations.memory WHERE id=$1 FOR UPDATE NOWAIT`, high).Scan(&held))
+	c.NoError(holder.Rollback(ctx))
+	c.NoError(<-a)
 	c.NoError(<-b)
+	// Pin the text fence independent of which contender won.
+	c.NoError(s.SetEmbeddings(ctx, "test", items, vectors))
 	var bad int
 	c.NoError(p.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE owner_user_id=$1::uuid AND (path<>'projects.b.deep' OR embedding IS NOT NULL)`, o).Scan(&bad))
 	c.Eq(0, bad)
@@ -407,24 +434,32 @@ func TestMemoryLifecycleServerTimeoutAndCommitDeadline(t *testing.T) {
 		c.NoError(p.QueryRow(ctx, `SELECT version FROM conversations.memory WHERE id=$1`, m.ID).Scan(&version))
 		c.Eq(m.Version, version)
 	}
-	var server error
-	err = s.lifecycleTxWithTimeouts(ctx, o, 5*time.Second, 150*time.Millisecond, func(ctx context.Context, tx pgx.Tx) error {
-		if err := update(ctx, tx); err != nil {
-			return err
+	t.Run("server transaction timeout", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		var version int
+		c.NoError(p.QueryRow(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&version))
+		if version < 170000 {
+			t.Skip("server-side transaction_timeout requires PostgreSQL 17+")
 		}
-		// Let the server terminate an idle transaction before the client's
-		// deadline. Read the server error with a context carrying no deadline.
-		if _, err := p.Exec(ctx, `SELECT pg_sleep(0.25)`); err != nil {
-			return err
-		}
-		_, server = tx.Exec(context.WithoutCancel(ctx), `SELECT 1`)
-		return server
+		var server error
+		err := s.lifecycleTxWithTimeouts(ctx, o, 5*time.Second, 150*time.Millisecond, func(ctx context.Context, tx pgx.Tx) error {
+			if err := update(ctx, tx); err != nil {
+				return err
+			}
+			// Let the server terminate an idle transaction before the client's
+			// deadline. Read the server error with a context carrying no deadline.
+			if _, err := p.Exec(ctx, `SELECT pg_sleep(0.25)`); err != nil {
+				return err
+			}
+			_, server = tx.Exec(context.WithoutCancel(ctx), `SELECT 1`)
+			return server
+		})
+		var pgErr *pgconn.PgError
+		c.True(errors.As(server, &pgErr), "wanted server PgError, got %v", server)
+		c.Eq("25P04", pgErr.Code)
+		c.ErrorIs(err, recall.ErrMemoryWriteTimeout)
+		unchanged()
 	})
-	var pgErr *pgconn.PgError
-	c.True(errors.As(server, &pgErr), "wanted server PgError, got %v", server)
-	c.Eq("25P04", pgErr.Code)
-	c.ErrorIs(err, recall.ErrMemoryWriteTimeout)
-	unchanged()
 
 	_, err = p.Exec(ctx, `CREATE FUNCTION delay_memory_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
 		PERFORM pg_sleep(2); RETURN NULL;
@@ -435,8 +470,9 @@ func TestMemoryLifecycleServerTimeoutAndCommitDeadline(t *testing.T) {
 	err = s.lifecycleTxWithTimeouts(ctx, o, 400*time.Millisecond, 0, update)
 	c.ErrorIs(err, context.DeadlineExceeded)
 	c.True(!errors.Is(err, recall.ErrMemoryWriteTimeout), "commit error must not claim a known refusal")
-	// This test controls a deferred trigger, so it can ensure the cancelled
-	// commit rolled back. A caller generally cannot know that from the error.
+	// pgx v5.9.2 asyncClose sends a CancelRequest when its default context
+	// deadline handler interrupts socket I/O. The deferred trigger holds this
+	// COMMIT long enough to cancel; a real caller cannot infer that outcome.
 	var version int64
 	c.NoError(p.QueryRow(ctx, `SELECT version FROM conversations.memory WHERE id=$1 FOR UPDATE`, m.ID).Scan(&version))
 	c.Eq(m.Version, version)

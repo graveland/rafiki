@@ -5,7 +5,6 @@ package recalldb
 import (
 	"context"
 	"errors"
-	"math"
 	"strings"
 
 	"github.com/google/uuid"
@@ -198,33 +197,59 @@ func (s *Store) deleteMemoryTree(ctx context.Context, owner, path string, expect
 			return recall.ErrProtectedMemory
 		}
 		b := memorySubtree(owner, path, 0)
-		var count int64
+		// Count and lock in the same statement snapshot. Counting remains cheap
+		// on refusal and takes no row locks. The locking scan cannot admit later
+		// inserts; READ COMMITTED rechecks the predicate after a row-lock wait.
+		countQuery := `SELECT 1 FROM conversations.memory WHERE ` + b.String()
 		if !a.NamedHuman() {
-			if err := tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM conversations.memory WHERE `+b.String()+` LIMIT 26) limited`, b.args...).Scan(&count); err != nil {
+			countQuery += ` LIMIT 26`
+		}
+		expectArg := b.arg(int64(*expected))
+		capArg := b.arg(int64(lifecycleCap))
+		liftArg := b.arg(lift)
+		result, err := tx.Query(ctx, `WITH initial AS MATERIALIZED (
+			SELECT count(*) AS n FROM (`+countQuery+`) candidates
+		), locked AS (
+			SELECT id::text,path::text,name,pending_body IS NOT NULL AS pending
+			FROM conversations.memory WHERE `+b.String()+`
+			AND (SELECT n=`+expectArg+` AND (`+liftArg+`::boolean OR n<=`+capArg+`) FROM initial)
+			ORDER BY conversations.memory.id FOR UPDATE
+		) SELECT initial.n, locked.* FROM initial LEFT JOIN locked ON true`, b.args...)
+		if err != nil {
+			return err
+		}
+		var count int64
+		var rows []lockedDeleteRow
+		for result.Next() {
+			var id, path, name *string
+			var pending *bool
+			if err := result.Scan(&count, &id, &path, &name, &pending); err != nil {
+				result.Close()
 				return err
 			}
-			if count > lifecycleCap {
-				return recall.ErrLifecycleConflict
+			if id != nil {
+				rows = append(rows, lockedDeleteRow{*id, *path, *name, *pending})
 			}
-		} else if err := tx.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE `+b.String(), b.args...).Scan(&count); err != nil {
+		}
+		if err := result.Err(); err != nil {
 			return err
+		}
+		if !a.NamedHuman() && count > lifecycleCap {
+			return recall.ErrLifecycleConflict
 		}
 		if count != int64(*expected) {
 			r.ActualCount = &count
 			return nil
 		}
-		if count > math.MaxInt32 {
-			return recall.ErrDeleteCountOutOfRange
-		}
 		if !lift && count > lifecycleCap {
 			return recall.ErrLifecycleConflict
 		}
-		rows, err := lockDeleteRows(ctx, tx, b.String(), b.args...)
-		if err != nil {
-			return err
-		}
-		if int64(len(rows)) != count {
-			return recall.ErrLifecycleConflict
+		if locked := int64(len(rows)); locked != count {
+			if !a.NamedHuman() {
+				return recall.ErrLifecycleConflict
+			}
+			r.ActualCount = &locked
+			return nil
 		}
 		r.BatchID, keys, err = deleteGuardedRows(ctx, tx, owner, a, rows)
 		if err == nil {

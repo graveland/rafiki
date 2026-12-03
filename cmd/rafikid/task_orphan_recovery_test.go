@@ -6,13 +6,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/clock"
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/darajapool"
+	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/recalldb"
@@ -181,27 +186,45 @@ func TestTaskOrphanDurableDeclinedAndFailedBootRecovery(t *testing.T) {
 	db := tasksdb.NewPostgresStore(f.pool)
 	f.ctrl.tasks, f.ctrl.daemonID, f.ctrl.leases = db, "mine", store.NewLeases(f.pool)
 	ledger := tasks.Ledger{OwnerUserID: f.owner, Scope: "projects.boot"}
+	clk := clock.NewFakeClock(time.Now())
+	f.ctrl.sched.Stop()
+	f.ctrl.clk, f.ctrl.sched = clk, sched.New(clk, 0)
+	t.Cleanup(f.ctrl.sched.Stop)
+	f.ctrl.execPoolConn = &execpool.Pool{}
+	f.ctrl.darajaPool = &darajapool.Pool{}
+	var lease store.Lease
 	for _, row := range []struct{ id, daemon, kind, conv string }{
 		{"script", "mine", protocol.KindScript, ""},
 		{"declined", "other", protocol.KindClaude, ""},
 		{"failed", "mine", protocol.KindClaude, f.conversation(t)},
 		{"foreign", "live", protocol.KindScript, ""},
+		{"remote-script", "mine", protocol.KindScript, ""},
+		{"remote-claude", "mine", protocol.KindClaude, ""},
 		{"leased", "mine", protocol.KindScript, f.conversation(t)},
 	} {
+		labels := map[string]string{"rafiki/daemon": row.daemon}
+		if row.id == "remote-script" || row.id == "remote-claude" {
+			labels["rafiki/daraja-pgid"] = "12345"
+			labels["rafiki/executor"] = "offline-executor"
+		}
 		ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{ChildID: row.id, OwnerUserID: f.owner,
-			DaemonID: row.daemon, Labels: map[string]string{"rafiki/daemon": row.daemon}, Kind: row.kind,
+			DaemonID: row.daemon, Labels: labels, Kind: row.kind,
 			Status: string(protocol.StatusShuttingDown), SpawnedAt: time.Now(), ConversationID: row.conv}))
 		_, err := db.Add(ctx, ledger, "", []tasks.NewTask{{Name: row.id, Content: "unfinished"}})
 		ck.NoError(err)
 		_, err = db.Claim(ctx, ledger, row.id, row.id)
 		ck.NoError(err)
 		if row.id == "leased" {
-			_, ok, err := f.ctrl.leases.Acquire(ctx, row.conv, "other", time.Minute)
+			var ok bool
+			lease, ok, err = f.ctrl.leases.Acquire(ctx, row.conv, "other", time.Minute)
 			ck.NoError(err)
 			ck.True(ok)
 		}
 	}
 	_, err := f.pool.Exec(ctx, `UPDATE conversations.child SET updated_at=now()-interval '1 day' WHERE child_id='declined'`)
+	ck.NoError(err)
+	_, err = f.pool.Exec(ctx, `UPDATE conversations.conversation SET driven_by='client', external_ref='failed'
+	WHERE id=(SELECT conversation_id FROM conversations.child WHERE child_id='failed')`)
 	ck.NoError(err)
 	f.ctrl.loadChildren(ctx) // failed has history but no resume token; no provider or child launch.
 	ck.Eventually(4*time.Second, "failed auto-resume durably exits", func() error {
@@ -214,6 +237,15 @@ func TestTaskOrphanDurableDeclinedAndFailedBootRecovery(t *testing.T) {
 		}
 		return nil
 	})
+	status := func(id string) string {
+		var got string
+		ck.NoError(f.pool.QueryRow(ctx, `SELECT status FROM conversations.child WHERE child_id=$1`, id).Scan(&got))
+		return got
+	}
+	for _, id := range []string{"leased", "remote-script", "remote-claude", "foreign"} {
+		ck.Eq(string(protocol.StatusShuttingDown), status(id), id)
+	}
+	ck.Eq(1, f.ctrl.pendingCount())
 	// Prove that the first controller didn't need to survive until the sweep.
 	restart := newTestController(t)
 	restart.tasks, restart.daemonID = db, "mine"
@@ -227,14 +259,171 @@ func TestTaskOrphanDurableDeclinedAndFailedBootRecovery(t *testing.T) {
 	}
 	rows, err := db.List(ctx, tasks.ListFilter{Ledger: &ledger})
 	ck.NoError(err)
-	ck.Len(rows, 5)
+	ck.Len(rows, 7)
 	for _, row := range rows {
-		if row.Name == "foreign" || row.Name == "leased" {
+		if row.Name == "foreign" || row.Name == "leased" || row.Name == "remote-script" || row.Name == "remote-claude" {
 			ck.Eq(row.Name, row.Assignee)
 			ck.Eq(tasks.StatusInProgress, row.Status)
 		} else {
 			ck.Eq("", row.Assignee)
 			ck.Eq(tasks.StatusPending, row.Status)
+		}
+	}
+	ck.NoError(f.ctrl.leases.Release(ctx, lease))
+	clk.Advance(time.Minute)
+	ck.Eq(string(protocol.StatusExited), status("leased"))
+	restart.reconcileExitedAssignments(ctx, "")
+	restart.reconcileExitedAssignments(ctx, "")
+	ck.Len(sub.changes, 1)
+	ck.Eq("leased", (<-sub.changes).WriterChildID)
+}
+
+// The first boot cannot complete the lookup (DB error). Correcting that error
+// lets a new controller re-walk the same durable row and classify the missing
+// token. The assignment must survive the first boot, not the confirmed stop.
+func TestTaskOrphanTransientClaudeResumeIsRetriedOnRestart(t *testing.T) {
+	f := newForkFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	const id = "retry-claude"
+	db := tasksdb.NewPostgresStore(f.pool)
+	f.ctrl.tasks, f.ctrl.daemonID = db, "mine"
+	ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{ChildID: id, DaemonID: "mine", OwnerUserID: f.owner,
+		Kind: protocol.KindClaude, Status: string(protocol.StatusIdle), SpawnedAt: time.Now()}))
+	ledger := tasks.Ledger{OwnerUserID: f.owner, Scope: "projects.retry"}
+	_, err := db.Add(ctx, ledger, "", []tasks.NewTask{{Name: "job", Content: "unfinished"}})
+	ck.NoError(err)
+	_, err = db.Claim(ctx, ledger, "job", id)
+	ck.NoError(err)
+	// Use a closed pool for the runtime's history lookup, leaving the child
+	// and task stores alive so a misclassification could durably mark the row.
+	badPool, err := pgxpool.NewWithConfig(ctx, f.pool.Config())
+	ck.NoError(err)
+	badPool.Close()
+	f.ctrl.pool = badPool
+	f.ctrl.loadChildren(ctx)
+	ck.Eventually(4*time.Second, "first resume attempt finished", func() error {
+		if f.ctrl.spawnClaims.isClaimed(id) {
+			return errors.New("still claimed")
+		}
+		return nil
+	})
+	current := func() string {
+		var status string
+		ck.NoError(f.pool.QueryRow(ctx, `SELECT status FROM conversations.child WHERE child_id=$1`, id).Scan(&status))
+		return status
+	}
+	assertAssignment := func(want tasks.Status) {
+		rows, err := db.List(ctx, tasks.ListFilter{Ledger: &ledger})
+		ck.NoError(err)
+		ck.Len(rows, 1)
+		ck.Eq(want, rows[0].Status)
+	}
+	ck.Eq(string(protocol.StatusIdle), current())
+	f.ctrl.reconcileExitedAssignments(ctx, "")
+	assertAssignment(tasks.StatusInProgress)
+	_, err = f.pool.Exec(ctx, `INSERT INTO conversations.conversation(origin_entrypoint,driven_by,external_ref) VALUES ('test','client',$1)`, id)
+	ck.NoError(err)
+	restart := newTestController(t)
+	restart.pool, restart.children, restart.tasks, restart.daemonID = f.pool, f.store, db, "mine"
+	restart.loadChildren(ctx)
+	ck.Eventually(4*time.Second, "second boot definitively refused", func() error {
+		if got := current(); got != string(protocol.StatusExited) {
+			return fmt.Errorf("status = %s", got)
+		}
+		return nil
+	})
+	restart.reconcileExitedAssignments(ctx, "")
+	assertAssignment(tasks.StatusPending)
+}
+
+// Lease acquisition fails inside the asynchronous fundi build rather than
+// at child.Spawn. Its pre-ready exit must not overwrite the recoverable row.
+func TestTaskOrphanFundiLeaseRefusalRetriedOnRestart(t *testing.T) {
+	f := newForkFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	const id = "retry-fundi"
+	conversation := f.conversation(t)
+	_, err := f.pool.Exec(ctx, `UPDATE conversations.conversation SET external_ref=$1 WHERE id=$2`, id, conversation)
+	ck.NoError(err)
+	f.ctrl.daemonID, f.ctrl.leases = "mine", store.NewLeases(f.pool)
+	req := baseRequest()
+	row := childstore.ChildRecord{ChildID: id, DaemonID: "mine", OwnerUserID: f.owner,
+		Kind: protocol.KindFundi, Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+		SessionID: conversation, ConversationID: conversation, Cwd: t.TempDir(), Provider: "anthropic", Model: strings.TrimPrefix(req.Model, "anthropic/")}
+	ck.NoError(f.store.Upsert(ctx, row))
+	lease, ok, err := f.ctrl.leases.Acquire(ctx, conversation, "other", time.Minute)
+	ck.NoError(err)
+	ck.True(ok)
+	status := func() (got string) {
+		ck.NoError(f.pool.QueryRow(ctx, `SELECT status FROM conversations.child WHERE child_id=$1`, id).Scan(&got))
+		return got
+	}
+	f.ctrl.loadChildren(ctx)
+	ck.Eventually(8*time.Second, "first resume attempt finished", func() error {
+		if f.ctrl.spawnClaims.isClaimed(id) {
+			return errors.New("still claimed")
+		}
+		return nil
+	})
+	ck.Eq(string(protocol.StatusIdle), status())
+	_, registered := f.ctrl.cm.Get(id)
+	ck.False(registered)
+	ck.NoError(f.ctrl.leases.Release(ctx, lease))
+	restart := newTestController(t)
+	restart.pool, restart.children, restart.convs, restart.daemonID, restart.leases = f.pool, f.store, f.ctrl.convs, "mine", f.ctrl.leases
+	restart.loadChildren(ctx)
+	ck.Eventually(8*time.Second, "second boot acquired lease and registered a live child", func() error {
+		if _, registered := restart.cm.Get(id); !restart.holdsLease(id) || !registered {
+			return errors.New("no resumed engine")
+		}
+		return nil
+	})
+}
+
+// An authentic process exit is sweepable across restart. The locally
+// abandoned relay wait (-1) is not, even if the child was subsequently closed.
+func TestTaskOrphanDarajaRequiresKnownExitOutcome(t *testing.T) {
+	f := newForkFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	db := tasksdb.NewPostgresStore(f.pool)
+	f.ctrl.tasks, f.ctrl.daemonID = db, "mine"
+	ledger := tasks.Ledger{OwnerUserID: f.owner, Scope: "projects.daraja"}
+	for _, tc := range []struct {
+		id   string
+		code *int
+	}{{"confirmed", new(0)}, {"unreachable", new(-1)}, {"closed-without-proof", new(0)}} {
+		labels := map[string]string{"rafiki/daraja-pgid": "12345"}
+		if tc.id == "confirmed" {
+			labels[darajaExitConfirmedLabel] = "true"
+		}
+		ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{ChildID: tc.id, DaemonID: "mine", OwnerUserID: f.owner,
+			Labels: labels, Kind: protocol.KindScript,
+			Status: string(protocol.StatusExited), ExitCode: tc.code, SpawnedAt: time.Now()}))
+		_, err := db.Add(ctx, ledger, "", []tasks.NewTask{{Name: tc.id, Content: "unfinished"}})
+		ck.NoError(err)
+		_, err = db.Claim(ctx, ledger, tc.id, tc.id)
+		ck.NoError(err)
+	}
+	_, err := f.pool.Exec(ctx, `UPDATE conversations.child SET closed_at=clock_timestamp(), exit_signal='killed' WHERE child_id='closed-without-proof'`)
+	ck.NoError(err)
+	sub, stop := f.ctrl.treeSubscriptions.subscribeActor(recall.Actor{Kind: recall.ActorHuman, OwnerUserID: f.owner}, ledger.Scope)
+	defer stop()
+	f.ctrl.reconcileExitedAssignments(ctx, "")
+	f.ctrl.reconcileExitedAssignments(ctx, "")
+	ck.Len(sub.changes, 1)
+	ck.Eq("confirmed", (<-sub.changes).WriterChildID)
+	rows, err := db.List(ctx, tasks.ListFilter{Ledger: &ledger})
+	ck.NoError(err)
+	ck.Len(rows, 3)
+	for _, row := range rows {
+		if row.Name == "confirmed" {
+			ck.Eq(tasks.StatusPending, row.Status)
+		} else {
+			ck.Eq(tasks.StatusInProgress, row.Status)
+			ck.Eq(row.Name, row.Assignee)
 		}
 	}
 }
@@ -292,7 +481,8 @@ func TestTaskOrphanScanPagesByUnfinishedAssigneeIncludingIneligible(t *testing.T
 	db := tasksdb.NewPostgresStore(f.pool)
 	f.ctrl.tasks, f.ctrl.daemonID = db, "mine"
 	ledger := tasks.Ledger{OwnerUserID: f.owner, Scope: "projects.page"}
-	jobs := make([]tasks.NewTask, exitedTaskPage+2)
+	const preceding = 3 * exitedTaskPage
+	jobs := make([]tasks.NewTask, preceding+2)
 	for i := range jobs {
 		jobs[i] = tasks.NewTask{Name: fmt.Sprintf("task-%02d", i), Content: "test"}
 	}
@@ -300,17 +490,41 @@ func TestTaskOrphanScanPagesByUnfinishedAssigneeIncludingIneligible(t *testing.T
 	ck.NoError(err)
 	for i, job := range jobs {
 		id := job.Name
-		if i == exitedTaskPage+1 {
+		if i == preceding+1 {
 			id = jobs[0].Name
 		} // a second in-progress row for the same assignee
 		_, err := db.Claim(ctx, ledger, job.Name, id)
 		ck.NoError(err)
 	}
-	last := jobs[exitedTaskPage].Name
+	for _, job := range jobs[:preceding/2] {
+		ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{ChildID: job.Name, OwnerUserID: f.owner,
+			Kind: protocol.KindScript, Status: string(protocol.StatusIdle), DaemonID: "mine", SpawnedAt: time.Now()}))
+	}
+	last := jobs[preceding].Name
 	ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{ChildID: last, OwnerUserID: f.owner, Kind: protocol.KindScript, Status: string(protocol.StatusExited), DaemonID: "mine", SpawnedAt: time.Now()}))
-	first := f.ctrl.reconcileExitedAssignments(ctx, "")
-	ck.Eq(jobs[exitedTaskPage-1].Name, first)
-	ck.Eq("", f.ctrl.reconcileExitedAssignments(ctx, first))
+	// Capture the production query rather than testing a similar seek in isolation.
+	_, err = f.pool.Exec(ctx, `INSERT INTO conversations.tasks (scope,handle,ordinal,content,status,assignee)
+		SELECT 'history',g::text::ltree,g,'finished','completed', 'task-'||g FROM generate_series(1,20000) g;
+		ANALYZE conversations.tasks`)
+	ck.NoError(err)
+	trace := &exitedQueryTrace{}
+	cfg := f.pool.Config()
+	cfg.ConnConfig.Tracer = trace
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	ck.NoError(err)
+	defer traced.Close()
+	page, err := tasksdb.NewPostgresStore(traced).ExitedWithAssignments(ctx, "", "mine", exitedTaskPage)
+	ck.NoError(err)
+	ck.Len(page, exitedTaskPage)
+	ck.True(strings.HasPrefix(trace.sql, "WITH RECURSIVE"), "expected actual production query, got %q", trace.sql)
+	planRows, err := f.pool.Query(ctx, "EXPLAIN (ANALYZE, COSTS OFF) "+trace.sql, "", "mine", exitedTaskPage)
+	ck.NoError(err)
+	planLines, err := pgx.CollectRows(planRows, pgx.RowTo[string])
+	ck.NoError(err)
+	plan := strings.Join(planLines, "\n")
+	ck.True(strings.Contains(plan, "using tasks_unfinished_assignee_idx") && !strings.Contains(plan, "using tasks_assignee_idx"), "expected partial index in production recursive seek:\n%s", plan)
+	ck.Eq(jobs[exitedTaskPage-1].Name, page[exitedTaskPage-1].Assignee)
+	ck.Eq("", f.ctrl.reconcileExitedAssignments(ctx, ""))
 	rows, err := db.List(ctx, tasks.ListFilter{Ledger: &ledger})
 	ck.NoError(err)
 	for _, row := range rows {
@@ -322,3 +536,13 @@ func TestTaskOrphanScanPagesByUnfinishedAssigneeIncludingIneligible(t *testing.T
 		}
 	}
 }
+
+// This pool is used for exactly one query; pgx invokes the tracer inline.
+type exitedQueryTrace struct{ sql string }
+
+func (q *exitedQueryTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	q.sql = d.SQL
+	return ctx
+}
+
+func (*exitedQueryTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}

@@ -3210,6 +3210,7 @@ func (c *Controller) activateLiveChild(
 	resumeLabels["rafiki/kind"] = spawnKindLabel(snap.Kind)
 	delete(resumeLabels, "rafiki/session-error")
 	delete(resumeLabels, darajaStateLabel)
+	delete(resumeLabels, darajaExitConfirmedLabel)
 	if snap.ConfigDir != "" {
 		resumeLabels["rafiki/config_dir"] = snap.ConfigDir
 	}
@@ -3436,6 +3437,8 @@ func resumeRequestFromSnapshot(snap childstore.Snapshot, apiKey string) protocol
 	return req
 }
 
+var errClaudeResumeTokenMissing = errors.New("captured Claude history has no resume token")
+
 // checkClaudeResumeToken refuses a claude resume that would start a brand-new
 // session under a child that already has captured history. A claude child
 // resumes by --resume <session id>; with no id there is nothing to name, claude
@@ -3449,6 +3452,7 @@ func checkClaudeResumeToken(snap childstore.Snapshot, hasHistory bool) error {
 	}
 	return &connectapi.ControllerError{
 		Code: protocol.ErrNotResumable,
+		Err:  errClaudeResumeTokenMissing,
 		Message: "claude child has a captured conversation but no recorded session id, so a resume would " +
 			"start a new session inside the old conversation; forget it and spawn a new child instead",
 	}
@@ -3674,9 +3678,21 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	}
 
 	if kind == protocol.KindClaude {
-		hasHistory := snap.SessionID == "" && c.conversationIDForChild(snap) != ""
-		if err := checkClaudeResumeToken(snap, hasHistory); err != nil {
-			return protocol.SpawnResponseData{}, err
+		// A recovered remote generation cannot safely resume as a local
+		// subprocess if executor routing was disabled after its launch.
+		if snap.Labels["rafiki/daraja-pgid"] != "" && !c.claudeExecutorRouted() {
+			return protocol.SpawnResponseData{}, &connectapi.ControllerError{
+				Code: protocol.ErrNotResumable, Message: "cannot resume an executor-hosted Claude child without executor routing",
+			}
+		}
+		if snap.SessionID == "" {
+			id, err := c.lookupChildConversation(ctx, snap)
+			if err != nil {
+				return protocol.SpawnResponseData{}, fmt.Errorf("look up Claude resume history: %w", err)
+			}
+			if err := checkClaudeResumeToken(snap, id != ""); err != nil {
+				return protocol.SpawnResponseData{}, err
+			}
 		}
 		// The row carries the mode RESOLVED at spawn and a resume never
 		// re-resolves it, so this is the only place that notices a mode this
@@ -3781,6 +3797,27 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 			Message: err.Error(),
 		}
 	}
+	if autoResume && kind == protocol.KindFundi {
+		// The runner builds asynchronously. Don't register/persist an exit of
+		// a replacement which never completed its bootstrap (e.g. DB/lease
+		// refusal). Once bootstrap succeeds, the normal monitor owns exits.
+		select {
+		case <-ch.Idle():
+		case <-ch.Done():
+			// Idle may also be closed; a just-started engine can already
+			// have reached a definitive turn failure (e.g. resume cap).
+			select {
+			case <-ch.Idle():
+			default:
+				_, _ = ch.Shutdown(0, 0) // close stdin of the exited runner
+				return protocol.SpawnResponseData{}, errors.New("fundi recovery exited before bootstrap")
+			}
+		case <-ctx.Done():
+			_, _ = ch.Shutdown(time.Second, time.Second)
+			return protocol.SpawnResponseData{}, ctx.Err()
+		}
+	}
+
 	if daraja != nil {
 		daraja.bindWrapped()
 		daraja.bindWrapped, daraja.abortUnwrapped = nil, nil
@@ -5629,6 +5666,11 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	// MarkExited sets Status, ExitedAt, ExitCode, ExitSignal, and ExitedRing
 	// atomically under one sess.mu hold so a concurrent Snapshot() cannot
 	// observe Status=Exited with ExitedRing still nil.
+	if snap.Labels["rafiki/daraja-pgid"] != "" && !res.Abandoned && res.ExitCode >= 0 {
+		// Daraja reports -1 if its relay wait or shutdown lost contact.
+		// Abandon can synthesize 0/"killed"; never infer proof from its code.
+		_, _ = c.st.SetLabels(childID, map[string]string{darajaExitConfirmedLabel: "true"}, nil)
+	}
 	c.st.MarkExited(childID, now, recCode, exitSignal, ringSnapshot, renderEvents)
 
 	// A dead child's per-child MCP secret stops resolving (the proxy face

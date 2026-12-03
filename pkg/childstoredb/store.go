@@ -340,7 +340,8 @@ func (s *Store) AdoptObservedOwnership(ctx context.Context, rec childstore.Child
 }
 
 // MarkRecoveryExited records an abandoned launch without upserting a snapshot.
-// A newer write, ownership transfer or close makes the work obsolete. An exact
+// ANY newer write (even a non-lifecycle update to this row), ownership
+// transfer or close makes the observed generation obsolete. An exact
 // surviving generation with a live lease is retried after the lease has lapsed.
 func (s *Store) MarkRecoveryExited(ctx context.Context, rec childstore.ChildRecord, daemonID string) (marked, retry bool, err error) {
 	tx, err := s.pool.Begin(ctx)

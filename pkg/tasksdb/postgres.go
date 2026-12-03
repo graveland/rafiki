@@ -417,7 +417,11 @@ func (ps *PostgresStore) OrphanExitedAssigned(ctx context.Context, assignee, dae
 
 // Closed children cannot resume and are not adopted on restart. Any daemon
 // may reconcile those retained tombstones, still excluding a live lease.
-const eligibleExited = `c.status='exited' AND (c.closed_at IS NOT NULL OR
+// For daraja, a relay disconnect or an abandoned wait can look like an exit
+// locally, but only a concrete process outcome is evidence for reassignment.
+const eligibleExited = `c.status='exited'
+AND (coalesce(c.labels->>'rafiki/daraja-pgid','')='' OR c.labels->>'rafiki/daraja-exit-confirmed'='true')
+AND (c.closed_at IS NOT NULL OR
  (coalesce(c.daemon_id,'')=$2 AND coalesce(c.labels->>'rafiki/daemon', $2)=$2))
 AND NOT EXISTS (SELECT 1 FROM conversations.conversation_lease l WHERE l.conversation_id=c.conversation_id AND l.expires_at>clock_timestamp())`
 

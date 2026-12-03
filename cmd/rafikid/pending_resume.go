@@ -201,7 +201,8 @@ func (c *Controller) launchRecoveryResume(rec childstore.ChildRecord, own owners
 	// exactly this). An adopted row's original daemon may still be alive —
 	// foreignLapsed for a claude row is proven by nothing but a stale
 	// updated_at — and two claude processes on one session would interleave
-	// writes. It loads exited and stays dead, same as before this existed.
+	// writes. It loads exited; the caller durably marks a confirmed
+	// stopped launch, but not an unproven remote process.
 	if rec.Kind == protocol.KindClaude && own != ownedByMe {
 		slog.Info("claude child recovered from another daemon; not auto-resumed",
 			"childId", rec.ChildID, "previousDaemonId", rec.DaemonID, "ownership", own.String())
@@ -232,8 +233,8 @@ func (c *Controller) launchRecoveryResume(rec childstore.ChildRecord, own owners
 // The goroutine releases it.
 //
 // During the boot walk a busy claim is conservatively treated as a keep: it
-// can be a concurrent launch, and recovery must not race it. The exited-task
-// sweep also takes claims but does not start until that walk has finished.
+// can be a concurrent launch or a stopped-row mark. The periodic task
+// sweep starts after the walk; stop marks and their retries also take claims.
 func (c *Controller) spawnRecoveryResume(pr pendingResume) bool {
 	id := pr.rec.ChildID
 	if c.stopping.Load() {
@@ -269,9 +270,8 @@ func (c *Controller) launchClaimedRecoveryResume(pr pendingResume) {
 // own goroutine in production and directly in a test, which is why the claim and
 // its release stay in the caller.
 //
-// BOTH terminal failure branches end the child's native thread children: the boot
-// reconcile SPARED them because this resume was keeping the parent, and a failure
-// here says it is not keeping it after all (endNativeChildrenOfFailedResume).
+// A definitive refusal can end the old launch. An unclassified error does
+// not become a terminal row: the next boot can retry it.
 func (c *Controller) runRecoveryResume(pr pendingResume) {
 	id := pr.rec.ChildID
 	rctx, cancel := context.WithTimeout(c.baseCtx, 60*time.Second)
@@ -285,10 +285,7 @@ func (c *Controller) runRecoveryResume(pr pendingResume) {
 		// OnConversationResolved resets them).
 		c.releaseInboxOnExit(id)
 		if _, err := c.resumeClaimed(rctx, id, "", false); err != nil {
-			slog.Warn("auto-resume failed; child stays exited", "childId", id, "error", err)
-			c.dropLease(id)
-			c.markRecoveryStoppedClaimed(pr.rec)
-			c.endNativeChildrenOfFailedResume(id)
+			c.recoveryResumeFailed(pr.rec, err)
 			return
 		}
 		// The nudge rides the durable inbox: a child that dies again
@@ -325,28 +322,12 @@ func (c *Controller) runRecoveryResume(pr pendingResume) {
 				"childId", id, "error", err)
 			return
 		}
-		slog.Warn("auto-resume failed; child stays exited", "childId", id, "error", err)
-		c.dropLease(id)
-		c.markRecoveryStoppedClaimed(pr.rec)
-		c.endNativeChildrenOfFailedResume(id)
+		c.recoveryResumeFailed(pr.rec, err)
 		return
 	}
-	// A success return does not prove THIS daemon owns the child: the
-	// in-process engine build runs on its own goroutine (Runner.Start
-	// returns before Build completes), and activateLiveChild's
-	// Idle-or-5s-timeout select cannot tell "became idle" apart from
-	// "the build already failed, including on a refused lease". Every
-	// child row is visible to every daemon (loadChildren lists the whole
-	// table), so a walked row may belong to another daemon that is live
-	// RIGHT NOW; without this check a lease refusal there still replays
-	// as though it succeeded, flipping the OTHER daemon's live child's
-	// 'sent' rows to 'pending' and stranding them.
-	//
-	// The gate applies only when leasing is actually in play — the same
-	// condition OnConversationResolved itself uses to decide whether to
-	// acquire at all. A daemon with no identity (c.daemonID == "") never
-	// tracks a lease for anything and is already unfenced by design in
-	// that case (see NewController), so it has nothing to gate on.
+	// Readiness is not the authority to replay. Lease ownership can still
+	// change after the engine has acquired it during bootstrap. This gate
+	// applies when leasing is enabled for this daemon identity.
 	if c.daemonID != "" && !c.holdsLease(id) {
 		slog.Warn("auto-resume reported success without holding this child's lease; "+
 			"not replaying its inbox", "childId", id)
@@ -356,6 +337,23 @@ func (c *Controller) runRecoveryResume(pr pendingResume) {
 	defer cancel2()
 	c.registerSchedules(rctx2, id, true)
 	c.replayInbox(rctx2, id)
+}
+
+// A missing Claude session token with confirmed captured history is a
+// structural refusal, not a general ErrNotResumable classification.
+func (c *Controller) recoveryResumeFailed(rec childstore.ChildRecord, err error) {
+	c.dropLease(rec.ChildID)
+	if rec.Labels["rafiki/daraja-pgid"] == "" {
+		// Local threads cannot still be running when the local parent failed
+		// to launch. Preserve the parent's boot retry separately.
+		defer c.endNativeChildrenOfFailedResume(rec.ChildID)
+	}
+	if errors.Is(err, errClaudeResumeTokenMissing) && rec.Labels["rafiki/daraja-pgid"] == "" {
+		slog.Warn("auto-resume definitively refused", "childId", rec.ChildID, "error", err)
+		c.markRecoveryStoppedClaimed(rec)
+		return
+	}
+	slog.Warn("auto-resume failed; preserving restart eligibility", "childId", rec.ChildID, "error", err)
 }
 
 // sweepPendingResumes resumes every pending child whose executor requirement

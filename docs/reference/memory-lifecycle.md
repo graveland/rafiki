@@ -11,7 +11,10 @@ invalid, missing, foreign or protected entry without distinguishing those cases.
 The historical bare store interface counts submitted IDs instead. Child agents
 cannot delete or rename trees. Top-level MCP agents may only do so below a
 root at depth three or deeper, never in shared or protected namespaces. A pending
-proposal blocks the whole write. Check counts again before acting on a mismatch.
+proposal blocks the whole write. A named human receives `actual_count` with
+nothing deleted if a selected member is concurrently removed before its lock;
+rows inserted after the selection snapshot are not selected. Recount and ask
+for fresh confirmation on a mismatch; do not retry automatically.
 
 Trash has an owner- and batch-bound continuation. Restore accepts a row or a
 batch (optionally selecting members); restore-as requires exactly one row.
@@ -49,7 +52,9 @@ numeric path that looks like a task note is conservatively treated as one:
 older rows have no explicit marker distinguishing a note from such a collision. Restore refuses a task note if
 its original association no longer exists or the task has moved since the
 delete. Restore-as may give a note a different name for the same task, but
-cannot detach it or attach it to another task.
+cannot detach it or attach it to another task. For an unrooted-note rename
+refusal, the structured receipt names only the first offending key in row-ID
+order. It is not an exhaustive list; a refusal writes and notifies nothing.
 
 Owner namespace lock comes first, then any ledger locks, then row locks in UUID
 order (across both relations); the embedding indexer also takes memory row
@@ -73,12 +78,16 @@ lock but has no resolution field. The in-memory task ledger does not open a
 PostgreSQL connection. A short child-exit task sweep cannot wait indefinitely
 behind a lifecycle write. The daemon revisits durable exited-child rows with
 unfinished assignments in bounded pages at startup and periodically, after the
-recovery walk. Confirmed stopped children whose recovery was declined or
-failed are marked exited without overwriting a newer launch. The sweep skips
-live children, executor-loss relaunches, pending or
-active resumes, and open rows owned by another daemon. Closed rows remain
-eligible after a redeploy because they cannot resume. The task transaction
-rechecks ownership, exit status and live leases. Refusals, rollbacks and
+recovery walk. Each pass advances across up to eight 16-assignee pages within
+its ten-second budget. A confirmed local stop or definitive local refusal can
+be marked exited without overwriting a newer row. Unclassified recovery errors
+retain restart eligibility. The sweep skips live children, executor-loss
+relaunches, pending or active resumes, and open rows owned by another daemon.
+A daraja disconnect, offline executor or closed local placeholder does not
+prove the remote process stopped. Remote assignments are held without a
+known process exit; restart does not recover missing remote exit evidence.
+The task transaction rechecks ownership, exit status and live leases.
+Refusals, rollbacks and
 pending proposals do not publish content notices.
 Small non-lift deletes of `projects` and `projects.<slug>` emit exact per-key
 notices from the committed receipt; anchor keys are human-only. Other small
