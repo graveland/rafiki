@@ -900,13 +900,6 @@ step failing after the spawn says which: both conversations exist, and the
 printed `rafiki close`/`rafiki rename`/`rafiki route set` line finishes the
 switch by hand (re-running the whole switch would spawn a SECOND fork).
 
-For managed Fundi and Claude workers, `notify=result` still allows at most one
-notice per turn when the daemon has observed no model output or tool milestone for ten
-minutes while the child is working. The notice respects parent budget holds
-and does not mean the work stopped. If an executor launch fails after it may
-have started, inspect the retained child before replacing it. Closing makes its
-name available but does not prove the old executor stopped.
-
 ## `rafiki executor install` / `uninstall`
 
 Put a rafiki executor on a machine reachable over ssh, or take one away:
@@ -1065,6 +1058,21 @@ Anthropic id and the daemon's key otherwise, mirroring `rafiki claude
 local-subprocess fallback has no passthrough support at all (its env
 construction can only ever append to the daemon's own inherited environment,
 never unset a variable it already carries).
+
+### Managed workers: quiet-parent notices and launch refusals
+
+On a DB-backed daemon an eligible Fundi or Claude worker using `notify=result`
+can wake its direct parent **at most once per turn** after ten minutes with no
+observed model output or tool milestone. Before that advisory, new observed
+work restarts the interval. The notice respects parent budget holds and does
+not mean the work stopped. See [remote assignments and quiet-worker
+notices](reference/memory-lifecycle.md#assignments-on-remote-exit-and-close).
+
+A managed launch failure saying the reservation status is uncertain includes
+its child ID and confirms that no launch RPC was sent. The reservation may
+hold the name and only appear after daemon recovery; inspect and close it if
+present before retrying. A different error, reporting that the launch may
+have started, requires checking the execution boundary before replacing work.
 
 ### `rafiki daraja launch`
 

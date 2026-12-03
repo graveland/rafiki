@@ -395,6 +395,8 @@ class Client:
         """Spawn a child; returns its id. ``prompt``, when given, is sent as
         the child's first message (a spawn alone starts no work — fundi
         children idle until prompted, script children run their module).
+        A managed Daraja error reporting an uncertain reservation includes the
+        allocated child id and confirms that no launch RPC was sent.
 
         ``script`` is the ScriptSpec for kind="script": a dict
         ``{"repo": ..., "script": ..., "modules": [...], "args": [...]}`` or

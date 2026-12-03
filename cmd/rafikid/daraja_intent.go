@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
@@ -64,20 +65,31 @@ func (c *Controller) beforeDarajaLaunch(req protocol.SpawnRequest, id, owner, ex
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		if err := db.CommitDarajaIntent(ctx, rec, prior, snap == nil); err != nil {
-			// The DB can lose the commit acknowledgement. No RPC was invoked,
-			// so retire only our exact fresh reservation if it landed.
-			if snap == nil && !errors.Is(err, childstore.ErrNameTaken) {
+			// A sibling-name conflict is a definitive refusal, handled by Spawn.
+			if errors.Is(err, childstore.ErrNameTaken) {
+				return err
+			}
+			slog.Warn("commit remote launch intent failed before RPC", "childId", id, "error", err)
+			message := "commit remote launch intent failed; no launch RPC was sent"
+			if snap == nil {
+				// Cleanup can retire only our exact fresh reservation. Its own error
+				// leaves us unable to say whether there is a durable row to publish.
+				cleanupErr := errors.New("unsent reservation cleanup unavailable")
 				if discard, ok := db.(interface {
 					CancelUnsentDarajaIntent(context.Context, childstore.ChildRecord) error
 				}); ok {
 					repair, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-					defer stop()
-					if cleanupErr := discard.CancelUnsentDarajaIntent(repair, rec); cleanupErr != nil {
-						slog.Warn("could not confirm cleanup of an unsent remote launch reservation", "childId", id, "error", cleanupErr)
-					}
+					cleanupErr = discard.CancelUnsentDarajaIntent(repair, rec)
+					stop()
+				}
+				if cleanupErr != nil {
+					slog.Warn("could not confirm cleanup of an unsent remote launch reservation", "childId", id, "error", cleanupErr)
+					message = fmt.Sprintf("child %s: remote launch reservation status uncertain; no launch RPC was sent. The reservation may hold the name and may not appear until daemon recovery; inspect and close it if present before retrying", id)
 				}
 			}
-			return fmt.Errorf("commit remote launch intent: %w", err)
+			// Keep the original cause for local classification, not in the caller's
+			// message (store errors can contain connection details).
+			return &connectapi.ControllerError{Code: protocol.ErrSpawnFailed, Message: message, Err: err}
 		}
 		c.darajaNoticeBindings.Store(id, darajaNoticeBinding{launch.String(), digest})
 		if snap != nil {

@@ -1341,6 +1341,14 @@ child table, including closed rows in that existence check. Owner is not
 part of the check. Each pass deletes at most 250 rows with a two-second SQL
 statement timeout.
 
+If a managed Daraja spawn cannot confirm either its pre-launch reservation
+commit or cleanup, the spawn error names the allocated child ID, says the
+reservation status is uncertain, and confirms that no launch RPC was sent.
+The possible reservation can hold the name without appearing in the current
+child list until daemon recovery. This is distinct from a failure after the
+launch RPC may have started work. See [remote assignment
+recovery](memory-lifecycle.md#assignments-on-remote-exit-and-close).
+
 A daraja abort restarts with the MCP configuration fixed when its host was
 launched, not the daemon's current proxy settings. Claude's operator-only
 `extra_args` can narrow or override tools outside the daemon's managed MCP

@@ -142,8 +142,12 @@ retried. Closing releases the sibling name, not the execution boundary; verify
 stop and side effects before starting replacement work. In-host Claude process restarts are part of the same
 host launch. An incomplete first spawn is not resumable from its intent alone.
 If the database loses both a fresh reservation's commit acknowledgement and
-confirmation of its cleanup, the reservation may hold the name without appearing
-in the current daemon's list until boot reloads it. A lost relaunch compare-and-swap
+confirmation of its cleanup, the spawn error names the allocated child ID,
+says that the reservation status is uncertain, and confirms no launch RPC
+was sent. The reservation may hold the name without appearing in the current
+daemon's list until boot reloads it. Inspect and close it if present before
+retrying. The daemon does not create a live in-memory child or publish a
+remote-start observation from an unconfirmed database write. A lost relaunch compare-and-swap
 acknowledgement may also leave the daemon with an old launch key: further resumes
 may be refused until boot reloads the durable intent. Neither case authorizes an
 automatic retry or proves stop.

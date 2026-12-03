@@ -360,6 +360,11 @@ Code subagent's child id are `invalid_argument` with reason
 the parent to address instead); nothing in this crate special-cases that per
 verb, so match the reason.
 
+For a managed Daraja spawn, an error stating that the reservation status is
+uncertain includes the allocated child ID and means no launch RPC was sent.
+The reservation may still hold the name until daemon recovery. Inspect and
+close it if it becomes visible before retrying with the same name.
+
 A daemon authenticating several users isolates agents per owner: a non-admin
 token gets `permission_denied` naming the child for any id it does not own
 (foreign and unknown ids answer identically, so ids cannot be probed), and

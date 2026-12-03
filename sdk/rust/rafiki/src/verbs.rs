@@ -245,6 +245,8 @@ impl Client {
         Ok(())
     }
 
+    /// Spawn a child. A managed Daraja error reporting an uncertain reservation
+    /// includes the allocated child ID and confirms that no launch RPC was sent.
     pub async fn spawn(&self, req: &pb::SpawnRequest) -> Result<pb::SpawnResponse, Error> {
         self.unary("Spawn", req).await
     }

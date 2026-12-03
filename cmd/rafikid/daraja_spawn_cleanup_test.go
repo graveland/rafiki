@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/adminpb"
 	"go.graveland.dev/rafiki/pkg/adminpb/adminpbconnect"
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/daraja"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
@@ -35,13 +37,13 @@ import (
 )
 
 func TestDarajaSpawnCancellationReapsLaunchedProcess(t *testing.T) {
-	for _, mode := range []string{"committed", "persistence-refused", "lost-ack"} {
+	for _, mode := range []string{"committed", "persistence-refused", "commit-and-cleanup-failed", "lost-ack"} {
 		t.Run(mode, func(t *testing.T) { testDarajaSpawnIntent(t, mode) })
 	}
 }
 
 func testDarajaSpawnIntent(t *testing.T, mode string) {
-	blocked := mode == "persistence-refused"
+	blocked := mode == "persistence-refused" || mode == "commit-and-cleanup-failed"
 	ck := assert.NewAborting(t)
 	f := newForkFixture(t)
 	ctrl := f.ctrl
@@ -67,8 +69,10 @@ func testDarajaSpawnIntent(t *testing.T, mode string) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	started := make(chan string, 1)
+	var launchCalls atomic.Int32
 	hooks := &relaunchTestAdmin{AdminServer: admin, pool: remote, addr: addr, afterFirst: cancel, started: started, lostAck: mode == "lost-ack",
 		beforeLaunch: func(ctx context.Context, id string) error {
+			launchCalls.Add(1)
 			rows, err := f.store.List(ctx)
 			if err != nil {
 				return err
@@ -104,21 +108,58 @@ func testDarajaSpawnIntent(t *testing.T, mode string) {
 		t.Fatal("executor did not connect")
 	}
 
+	var failure *freshDarajaReservationFault
 	if blocked {
-		f.pool.Close()
+		failure = &freshDarajaReservationFault{Store: f.store, loseCleanup: mode == "commit-and-cleanup-failed"}
+		ctrl.children = failure
 	}
 	req := protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: root, NoSession: true, ParentChildID: parent, Name: "remote-worker"}
-	if blocked {
-		req.Name = ""
-	}
 	_, err = ctrl.Spawn(ctx, req, users.Identity{Username: "spawn-test"})
 	if blocked {
-		ck.StrContains(controllerError(t, err).Message, "commit remote launch intent")
-		select {
-		case <-started:
-			t.Fatal("executor started despite refused intent")
-		default:
+		ce := controllerError(t, err)
+		ck.Eq(protocol.ErrSpawnFailed, ce.Code)
+		ck.StrContains(ce.Message, "no launch RPC was sent")
+		ck.False(strings.Contains(ce.Message, "may have started"))
+		ck.False(strings.Contains(ce.Message, "synthetic database"), "storage details must not reach callers")
+		ck.Eq(int32(0), launchCalls.Load(), "pre-RPC refusal reached actual Admin.Launch handler")
+		id := failure.id
+		ck.NotEq("", id)
+		ck.True(failure.cleanupCalled)
+		_, visible := ctrl.st.Get(id)
+		ck.False(visible, "unconfirmed reservation is not a live placeholder")
+		_, bound := ctrl.darajaNoticeBindings.Load(id)
+		ck.False(bound)
+		pending, err := inboxdb.New(f.pool).Pending(t.Context(), parent)
+		ck.NoError(err)
+		ck.Empty(pending, "pre-RPC refusal is not a remote execution observation")
+		holder, _, found, err := f.store.NameHolder(t.Context(), "", parent, req.Name)
+		ck.NoError(err)
+		if !failure.loseCleanup {
+			ck.StrContains(ce.Message, "commit remote launch intent failed")
+			ck.False(strings.Contains(ce.Message, "reservation status uncertain"))
+			ck.False(found, "definite refusal cannot hold the name")
+			return
 		}
+		ck.StrContains(ce.Message, id)
+		ck.StrContains(ce.Message, "reservation status uncertain")
+		ck.StrContains(ce.Message, "may not appear until daemon recovery")
+		ck.True(found)
+		ck.Eq(id, holder, "durable row still holds the name")
+		// Boot reloads the actual row, but never auto-launches an unresolved intent.
+		recovered := newTestController(t)
+		recovered.children = f.store
+		recovered.daemonID = ctrl.daemonID
+		recovered.loadChildren(t.Context())
+		snap, ok := recovered.st.Get(id)
+		ck.True(ok)
+		ck.Eq(protocol.StatusExited, snap.Status)
+		_, running := recovered.cm.Get(id)
+		ck.False(running, "recovery must not relaunch the unresolved reservation")
+		ck.Eq(int32(0), launchCalls.Load())
+		ck.NoError(recovered.Close(id))
+		_, _, found, err = f.store.NameHolder(t.Context(), "", parent, req.Name)
+		ck.NoError(err)
+		ck.False(found)
 		return
 	}
 	ck.StrContains(controllerError(t, err).Message, "remote launch may have started")
@@ -156,6 +197,33 @@ func testDarajaSpawnIntent(t *testing.T, mode string) {
 	default:
 		t.Fatal("real Admin.Launch was not reached")
 	}
+}
+
+// Simulate both a definite rejection and a committed reservation whose
+// acknowledgement and subsequent cleanup are lost, without a real outage.
+type freshDarajaReservationFault struct {
+	*childstoredb.Store
+	loseCleanup   bool
+	id            string
+	cleanupCalled bool
+}
+
+func (f *freshDarajaReservationFault) CommitDarajaIntent(ctx context.Context, rec childstore.ChildRecord, prior string, fresh bool) error {
+	f.id = rec.ChildID
+	if f.loseCleanup {
+		if err := f.Store.CommitDarajaIntent(ctx, rec, prior, fresh); err != nil {
+			return err
+		}
+	}
+	return errors.New("synthetic database rejected or lost the acknowledgement")
+}
+
+func (f *freshDarajaReservationFault) CancelUnsentDarajaIntent(ctx context.Context, rec childstore.ChildRecord) error {
+	f.cleanupCalled = true
+	if f.loseCleanup {
+		return errors.New("synthetic database cleanup acknowledgement failure")
+	}
+	return f.Store.CancelUnsentDarajaIntent(ctx, rec)
 }
 
 func TestDarajaRelaunchCancellationReapsLaunchedProcess(t *testing.T) {
