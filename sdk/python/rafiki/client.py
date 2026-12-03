@@ -1140,9 +1140,10 @@ class Client:
         """Save or replace a memory at the full key ``path`` under the caller's
         owner. ``meta`` is any JSON-serialisable object (default ``{}``).
         A body over 16,384 bytes returns InvalidArgument. Use ``meta["ref"]``
-        to point to a larger document. Paths rooted at ``shared`` return
-        ``invalid_argument``. Puts under ``child`` require
-        ``child.c_<id>.<leaf>`` or a deeper key.
+        to point to a larger document. A put returns ``invalid_argument`` for a
+        single-label key, ``projects.<slug>``, ``child.<id>``, any key ending in
+        the label ``auto-load``, or any key starting with the label ``shared``.
+        Puts under ``child`` require ``child.c_<id>.<leaf>`` or a deeper key.
         A put replaces the live row in place, sets expiry (None clears it), and refreshes
         verification. An identical put leaves the update timestamp unchanged.
         Pass ``expect_memory_id`` with the read version to refuse a missing or
@@ -1242,7 +1243,8 @@ class Client:
         """Fetch one page, never automatically following the token.
 
         Each row is a path node: ``memory`` marks a live key at that exact
-        node, and ``memories`` and ``tasks`` count rows at or below it.
+        node, including unpublished instruction entries awaiting review.
+        ``memories`` and ``tasks`` count rows at or below it.
         ``children=True`` lists only immediate children. Pass
         ``next_page_token`` to continue; an empty token ends the listing.
         A page read that times out raises ``ConnectError`` with code

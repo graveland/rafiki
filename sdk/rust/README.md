@@ -631,8 +631,10 @@ The daemon returns `invalid_argument` for explicit memory keys, watch prefixes,
 and recall `under` filters rooted at the exact label `shared`.
 
 A put with a body over 16,384 bytes returns `InvalidArgument`; use `meta.ref`
-to point to a larger document. Puts under `child` require
-`child.c_<id>.<leaf>` or a deeper key. A put updates the live row in place,
+to point to a larger document. A put returns `invalid_argument` for a
+single-label key, `projects.<slug>`, `child.<id>`, any key ending in the
+label `auto-load`, or any key starting with the label `shared`. Puts under
+`child` require `child.c_<id>.<leaf>` or a deeper key. A put updates the live row in place,
 sets expiry, and refreshes verification. An identical put leaves the update
 timestamp unchanged.
 For `Client::put_memory_guarded` (`PutMemoryGuarded`), set
@@ -661,9 +663,11 @@ missing or replaced source with `failed_precondition`.
 
 `Client::memory_paths_page` sends one `MemoryPathsRequest`. Set `children`
 to list immediate child nodes. Each row in `paths` reports counts at and
-below the node. `memory: true` marks a live key at the node itself, even
-when that node has descendants. Use that row's `path` to read the body with
-`GetMemory`. Repeat the query with `page_token` from `next_page_token`;
+below the node. `memory: true` marks a live memory key at the node itself,
+even when that node has descendants. An unpublished instruction entry
+awaiting review also has `memory: true`, but `GetMemory` returns `not_found`
+for its path until the entry is approved. Repeat the query with `page_token`
+from `next_page_token`;
 an empty token ends the walk. For subtree deletion, use the target node's
 `memories` count, not the number of loaded rows. A mismatch requires fresh
 user confirmation.

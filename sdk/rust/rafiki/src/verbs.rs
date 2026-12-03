@@ -46,8 +46,9 @@ impl Client {
     }
 
     /// Read one page of path nodes without following its continuation.
-    /// `memory` marks a live key at that exact node; `memories` and `tasks`
-    /// count rows at or below it. Set `children` for immediate children only,
+    /// `memory` marks a live key at that exact node, including unpublished
+    /// instruction entries awaiting review. `memories` and `tasks` count rows
+    /// at or below it. Set `children` for immediate children only,
     /// or a positive `limit` to page a depth-bounded or unlimited listing.
     /// A timed-out page returns Connect `deadline_exceeded` with
     /// `memory path page timed out`. An expired caller deadline on an
@@ -201,8 +202,11 @@ impl Client {
         self.unary("MemoryTree", req).await
     }
 
-    /// Set `path` to the full dot-separated memory key. Paths rooted at the
-    /// exact label `shared` are refused with `invalid_argument`.
+    /// Set `path` to the full dot-separated memory key. A put returns
+    /// `invalid_argument` for a single-label key, `projects.<slug>`,
+    /// `child.<id>`, any key ending in the label `auto-load`, or any key
+    /// starting with the label `shared`. Puts under `child` require
+    /// `child.c_<id>.<leaf>` or a deeper key.
     /// Requires `expect_version`. Explicit `Some(0)` with no ID creates only.
     /// A positive version alone cannot detect replacement at the same version;
     /// also pass `expect_memory_id` to bind a write to the fetched row. An older

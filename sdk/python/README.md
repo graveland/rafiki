@@ -174,7 +174,7 @@ from contextlib import closing
 
 with closing(c.watch_tree("infra")) as changes:
     for change in changes:
-        print(change.op, change.path, change.name)
+        print(change.op, change.path)
         break  # closing the generator cancels the stream
 # Refresh the tree after reconnecting; changes are not replayed.
 row = c.memory_put("infra.notes", "body", meta={"tag": "x"}, expect_version=0, valid_until=dt)
@@ -319,8 +319,11 @@ watch subscription, even when no change has arrived. `watch_tree` yields only
 change events.
 
 A put with a body over 16,384 bytes returns `InvalidArgument`; use `meta.ref`
-to point to a larger document. Put, move/copy destinations, and append
-creation under `child` require `child.c_<id>.<leaf>` or a deeper key.
+to point to a larger document. A put returns `invalid_argument` for a
+single-label key, `projects.<slug>`, `child.<id>`, any key ending in the
+label `auto-load`, or any key starting with the label `shared`. Put,
+move/copy destinations, and append creation under `child` require
+`child.c_<id>.<leaf>` or a deeper key.
 Omitting both preconditions is unconditional. `expect_version=0` requires an
 unused key, and a positive version must match. Pass `expect_memory_id=row.id`
 with `expect_version=row.version` when saving a fetched row. A missing or
@@ -348,9 +351,10 @@ live, not a snapshot. A move with `expect_source_id` fails with
 
 Use `memory_paths_page(prefix, children=True)` to list immediate child nodes.
 Each row in `page.paths` reports counts at and below the node. A row with
-`memory=True` is itself a live key, even if it has descendants. To read its
-body, use `memory_get(row.path)`. Repeat the query with `page.next_page_token`
-until the token is empty. For subtree deletion, use the target node's
+`memory=True` marks a live memory key, even if it has descendants. An
+unpublished instruction entry awaiting review also has `memory=True`, but
+`memory_get(row.path)` returns `not_found` until the entry is approved.
+Repeat the query with `page.next_page_token` until the token is empty. For subtree deletion, use the target node's
 `memories` count, not the number of loaded rows. A mismatch requires fresh
 user confirmation.
 A timed-out page raises `ConnectError` with code `deadline_exceeded` and
