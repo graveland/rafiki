@@ -22,20 +22,27 @@ import (
 
 type prefaceGateConn struct {
 	net.Conn
-	once      sync.Once
-	writing   chan struct{}
-	proceed   chan struct{}
-	ctx       context.Context
-	deadlines []time.Time
+	once          sync.Once
+	writing       chan struct{}
+	proceed       chan struct{}
+	ctx           context.Context
+	deadlineMu    sync.Mutex
+	writeDeadline time.Time
+	prefaceBound  time.Time
 }
 
 func (c *prefaceGateConn) SetWriteDeadline(deadline time.Time) error {
-	c.deadlines = append(c.deadlines, deadline)
+	c.deadlineMu.Lock()
+	c.writeDeadline = deadline
+	c.deadlineMu.Unlock()
 	return c.Conn.SetWriteDeadline(deadline)
 }
 
 func (c *prefaceGateConn) Write(b []byte) (int, error) {
 	c.once.Do(func() {
+		c.deadlineMu.Lock()
+		c.prefaceBound = c.writeDeadline
+		c.deadlineMu.Unlock()
 		close(c.writing)
 		select {
 		case <-c.proceed:
@@ -121,9 +128,11 @@ func TestInvertedClientBindsSocketBeforeServingConcurrentCalls(t *testing.T) {
 		t.Fatal("client did not finish binding")
 	}
 	ck.NoError(c.err)
-	ck.Len(pipe.deadlines, 2, "preface deadline must be installed and then cleared")
-	ck.False(pipe.deadlines[0].IsZero(), "preface must have a bound")
-	ck.True(pipe.deadlines[1].IsZero(), "the preface deadline must not leak to RPC writes")
+	pipe.deadlineMu.Lock()
+	prefaceBound, finalDeadline := pipe.prefaceBound, pipe.writeDeadline
+	pipe.deadlineMu.Unlock()
+	ck.False(prefaceBound.IsZero(), "preface must start with a bound")
+	ck.True(finalDeadline.IsZero(), "the preface deadline must not leak to RPC writes")
 	_, native := c.client.Transport.(*http.ClientConn)
 	ck.True(native, "avoid the x/net Reserve/state-hook lock inversion")
 	type result struct {
@@ -175,7 +184,10 @@ type prefaceErrorConn struct {
 
 func (c *prefaceErrorConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
-	c.writes <- err
+	select {
+	case c.writes <- err:
+	default:
+	}
 	return n, err
 }
 
@@ -238,8 +250,12 @@ func TestInvertedClientFailsAfterLossWithoutRedialAndReportsOneDisconnect(t *tes
 	})
 	socket, _, err := dialUpgrade(t, ln.Addr().String(), ticketHeader(id, ticket))
 	ck.NoError(err)
-	serveTestDaraja(t, socket)
+	peerDone := serveTestDaraja(t, socket)
 	waitLive(t, pool, id)
+	holder, err := pool.RelayFor(id)
+	ck.NoError(err)
+	events, unsub := holder.subscribeLive()
+	defer unsub()
 	client, err := pool.ClientFor(id)
 	ck.NoError(err)
 	pool.mu.RLock()
@@ -257,6 +273,25 @@ func TestInvertedClientFailsAfterLossWithoutRedialAndReportsOneDisconnect(t *tes
 	case <-time.After(2 * time.Second):
 		t.Fatal("live handler did not observe peer loss")
 	}
+	select {
+	case <-peerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("inverted HTTP/2 peer did not return")
+	}
+	ck.True(errors.Is(holder.ctx.Err(), context.Canceled), "relay holder context still alive")
+	// Join this relay's subscriber, not unrelated process-global goroutines.
+	deadline := time.After(2 * time.Second)
+drain:
+	for {
+		select {
+		case _, ok := <-events:
+			if !ok {
+				break drain
+			}
+		case <-deadline:
+			t.Fatal("relay subscription leaked after serve returned")
+		}
+	}
 	ck.Len(disconnects, 1)
 	ck.Eq(sha256.Sum256([]byte(ticket)), <-disconnects)
 	_, err = pool.ClientFor(id)
@@ -271,4 +306,31 @@ func TestInvertedClientFailsAfterLossWithoutRedialAndReportsOneDisconnect(t *tes
 	}
 	ck.Empty(pool.Live())
 	ck.Empty(disconnects, "post-loss calls generated another disconnect")
+}
+
+func TestInvertedClientSocketDialerHandsOffExactlyOnce(t *testing.T) {
+	ck := assert.NewAborting(t)
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	dial := upgradedSocketDialer(conn)
+	const calls = 8
+	got := make(chan net.Conn, calls)
+	for range calls {
+		go func() {
+			c, err := dial(t.Context(), "tcp", "unused:80")
+			if (c == nil) != (err != nil) {
+				t.Error("socket handoff success/error inconsistent")
+			}
+			got <- c
+		}()
+	}
+	handedOff := 0
+	for range calls {
+		if c := <-got; c != nil {
+			ck.True(c == conn)
+			handedOff++
+		}
+	}
+	ck.Eq(1, handedOff)
 }

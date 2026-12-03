@@ -89,7 +89,7 @@ func waitLive(t *testing.T, pool *Pool, childID string) {
 // real daraja does after its upgrade. Without it the pool's relay stream open
 // (startIn) never completes, installLive never runs, and the child never
 // appears in Live().
-func serveTestDaraja(t *testing.T, upConn *upgradeconn.Conn) {
+func serveTestDaraja(t *testing.T, upConn *upgradeconn.Conn) <-chan struct{} {
 	t.Helper()
 	path, handler := darajapbconnect.NewDarajaServiceHandler(stubDaraja{})
 	mux := http.NewServeMux()
@@ -104,6 +104,7 @@ func serveTestDaraja(t *testing.T, upConn *upgradeconn.Conn) {
 		upConn.Close()
 		<-done
 	})
+	return done
 }
 
 // TestPoolConnectionStaysUp verifies that after a successful upgrade with a

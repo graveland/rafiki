@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
@@ -470,6 +471,18 @@ func (p *Pool) serveWithPrefaceLimit(conn net.Conn, identity relayIdentity, pref
 
 // ─── inverted HTTP/2 client ─────────────────────────────────────────────────
 
+// The reverse peer already dialed and authenticated this socket. Even if a
+// future transport tries again, never start a second HTTP/2 preface on it.
+func upgradedSocketDialer(conn net.Conn) func(context.Context, string, string) (net.Conn, error) {
+	var handedOff atomic.Bool
+	return func(context.Context, string, string) (net.Conn, error) {
+		if !handedOff.CompareAndSwap(false, true) {
+			return nil, errors.New("darajapool: upgraded socket was already handed off")
+		}
+		return conn, nil
+	}
+}
+
 // clientForConn binds HTTP/2 to the one already-upgraded connection. A
 // pooled Transport may request a second dial while its first dial is still
 // being published to the pool, even though the first connection is healthy.
@@ -483,7 +496,7 @@ func clientForConn(conn net.Conn, prefaceLimit time.Duration) (*http.Client, err
 	tr := &http.Transport{
 		Protocols:   protocols,
 		HTTP2:       &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 10 * time.Second},
-		DialContext: func(context.Context, string, string) (net.Conn, error) { return conn, nil },
+		DialContext: upgradedSocketDialer(conn),
 	}
 	// NewClientConn writes the preface eagerly. Keep a non-reading upgraded
 	// peer from stalling before serve reaches the relay-start deadline.

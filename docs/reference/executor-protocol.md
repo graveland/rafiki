@@ -2267,3 +2267,11 @@ child that needs its container for the checkout *and* its operator's laptop for
 browser-based auth or secrets is a second **workspace** binding — `read` and
 `bash` on two machines. That is a real, undesigned problem. It is not presence,
 and reviving `TierPresence` is not how to solve it.
+
+### Daraja relay HTTP/2 availability
+
+The daemon binds one native unencrypted HTTP/2 client connection to each
+already-authenticated Daraja Upgrade socket. Building the daemon with
+`nethttpomithttp2` or starting it with `GODEBUG=http2client=0` disables this
+relay path. Such a daemon cannot establish Daraja relays; there is no HTTP/1
+fallback. Keep native HTTP/2 enabled on Daraja-serving daemons.
