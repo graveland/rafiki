@@ -56,9 +56,12 @@ func TestTaskResolutionMountedMCPAtomicWithSingleConnection(t *testing.T) {
 	ck.Eq("renamed", rows[0].Name)
 	ck.Eq(tasks.StatusCompleted, rows[0].Status)
 	ck.Eq(2, len(f.ctrl.watchQueue))
-	for _, want := range []string{"memory", "task"} {
+	for _, want := range []struct{ kind, path string }{
+		{"memory", l.Scope + ".tasks.1.resolution"},
+		{"task", l.Scope + ".tasks.1"},
+	} {
 		ch := <-f.ctrl.watchQueue
-		ck.Eq(want, ch.Kind)
-		ck.Eq(l.Scope+".tasks.1", ch.Path)
+		ck.Eq(want.kind, ch.Kind)
+		ck.Eq(want.path, ch.Path)
 	}
 }
