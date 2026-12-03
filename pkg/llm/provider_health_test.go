@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/routing"
 
@@ -173,4 +175,33 @@ func TestRepetitionScoresTextAndThinking(t *testing.T) {
 	ok := repetition(&msg.Response{Content: []msg.Block{msg.Text{Text: varied.String()}}})
 	c.Require().NotNil(ok, "ordinary long output must be scored")
 	c.Greater(0.2, *ok, "ordinary output must score above the degeneracy threshold, got %v", *ok)
+}
+
+func TestPinnedProviderPolicyRefusalsDoNotBan(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		ban  bool
+	}{
+		{"blocked redirect", providerhttp.ErrUnsafeRedirect, false},
+		{"legacy relay", providerhttp.ErrRelayUpgradeRequired, false},
+		{"actual transport failure", errors.New("connection reset"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewCollecting(t)
+			g, sink := pinTestGuard(t)
+			now := time.Now()
+			ref := turnRef{convID: "synthetic-conversation"}
+			g.Observe(now, routing.Observation{Model: guardModel, Provider: "DeepInfra", Conversation: ref.convID})
+			slug, ok := g.PinFor(now, ref.convID, guardModel)
+			c.Require().True(ok, "the test starts with an actual pin")
+			for range 4 {
+				g.Observe(now, failureObservation(ref, providerDecision{pin: slug, model: guardModel}, fmt.Errorf("send: %w", tc.err)))
+			}
+			_, banned := sink.find(routing.ReasonUnavailable)
+			c.Eq(tc.ban, banned, "only an actual transport failure can ban the pin")
+			_, ok = g.PinFor(now, ref.convID, guardModel)
+			c.Eq(!tc.ban, ok, "policy errors must not eject the pin")
+		})
+	}
 }

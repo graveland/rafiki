@@ -52,8 +52,14 @@ to send a provider request to executors that do not advertise this protection.
 Generic MCP proxy redirect behavior does not change. A missing executor
 capability does not retry or switch to a fallback provider. A blocked batch
 submit redirect leaves its outcome unknown: correct the configured endpoint
-so reconciliation can run, rather than resubmitting. Daemon warnings report
-blocked submission or reconciliation without exposing the redirect URL.
+so reconciliation can run, rather than resubmitting manually. The batcher
+only requeues after a successful listing provides evidence that no matching
+batch landed (an empty candidate window is sufficient only after the grace
+period). If the POST endpoint keeps redirecting, those evidence-backed
+retries may repeat against the configured original origin and the caller
+may stay parked until the endpoint is corrected. The redirect target never
+receives the prompt or credentials. Daemon warnings report blocked submission
+or reconciliation at most once per minute per operation and omit the URL.
 
 Unlike the raw face, `llm.Client` uses registry addresses: `anthropic/claude-x`
 and `anthropic/opus-latest` select the named `anthropic` provider even when

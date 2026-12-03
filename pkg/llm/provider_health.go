@@ -13,6 +13,7 @@ import (
 	"errors"
 	"strings"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/routing"
 )
@@ -105,13 +106,17 @@ func clipFailureDetail(err error) string {
 //	*msg.APIError Kind ErrRateLimit, unpinned                → FailureNotProvider (cannot attribute)
 //	*msg.APIError Kind ErrNoEligible                         → FailureNoEligible
 //	*msg.APIError Kind ErrUsageLimit, ErrPromptTooLarge, ErrOther → FailureNotProvider
-//	context.DeadlineExceeded, or any non-APIError error (transport) → FailureTransient
+//	local provider policy refusal                           → FailureNotProvider
+//	context.DeadlineExceeded, or other transport error     → FailureTransient
 //
 // The zero kind, FailureNone, is the fail-safe: an observation that forgot to
 // classify an error can never ban a provider.
 func failureKind(err error, pinned bool) routing.FailureKind {
 	if err == nil {
 		return routing.FailureNone
+	}
+	if providerhttp.IsTerminal(err) {
+		return routing.FailureNotProvider
 	}
 	var apiErr *msg.APIError
 	if !errors.As(err, &apiErr) {
