@@ -294,7 +294,7 @@ func (b *treeBrowser) applyRead(r *treeReadResult) bool {
 		n.total, n.taskTotal, n.updated, n.memory = int64(p.GetMemories()), p.GetTasks(), p.GetUpdatedAt(), p.GetMemory()
 		if !n.expandable() {
 			n.expanded = false
-			n.level.treePage.retirePending()
+			n.level.retirePending()
 			n.level.stale = true
 			n.tasks.retirePending()
 		}
@@ -345,7 +345,7 @@ func (b *treeBrowser) prepareFilterChange() {
 		if path == "" && !n.level.loaded {
 			continue
 		}
-		n.level.treePage.retirePending()
+		n.level.retirePending()
 		if path != "" && !n.level.loaded {
 			n.expanded = false
 		}
@@ -498,7 +498,7 @@ func (b *treeBrowser) fold() {
 			line.node.expanded = false
 			for path, n := range b.nodes {
 				if path == line.path || strings.HasPrefix(path, line.path+".") {
-					n.level.treePage.retirePending()
+					n.level.retirePending()
 					n.tasks.retirePending()
 					if !n.level.loaded {
 						n.expanded = false

@@ -88,7 +88,7 @@ func TestMemoryEditToolHandlesEmptyMatch(t *testing.T) {
 
 type memoryReadRecorder struct {
 	RecallBinding
-	path, name    string
+	path          string
 	offset, limit int
 }
 

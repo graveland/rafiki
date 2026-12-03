@@ -263,7 +263,7 @@ func (c *Cockpit) refreshStaleTree(msg treeLiveTick, now time.Time) tea.Cmd {
 				cmds = append(cmds, c.refreshTreePage(treeRead{kind: treePaths, path: path}))
 			} else {
 				n.expanded = false
-				n.level.treePage.retirePending()
+				n.level.retirePending()
 				n.tasks.retirePending()
 			}
 		}

@@ -105,7 +105,11 @@ func TestMigrate0086(t *testing.T) {
 	a.NoError(err)
 	tx, err := db.Begin(ctx)
 	a.NoError(err)
-	defer tx.Rollback(ctx)
+	defer func() {
+		if err := tx.Rollback(ctx); !errors.Is(err, pgx.ErrTxClosed) {
+			a.NoError(err)
+		}
+	}()
 	_, err = tx.Exec(ctx, string(down))
 	a.NoError(err)
 	for i, v := range rows {
@@ -183,7 +187,11 @@ func TestMigrate0086DownRefusesEmptyRenameMemberParent(t *testing.T) {
 			a.NoError(err)
 			tx, err := db.Begin(ctx)
 			a.NoError(err)
-			defer tx.Rollback(ctx)
+			defer func() {
+				if err := tx.Rollback(ctx); !errors.Is(err, pgx.ErrTxClosed) {
+					a.NoError(err)
+				}
+			}()
 			_, err = tx.Exec(ctx, string(down))
 			pg := a.ErrorAs[*pgconn.PgError](err)
 			a.Eq("P0001", pg.Code)
