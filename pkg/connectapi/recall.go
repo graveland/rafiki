@@ -365,13 +365,12 @@ func (s *Server) DeleteMemory(
 		return nil, err
 	}
 	path := req.Msg.GetPath()
-	if err := recall.ValidWritePath(path); err != nil {
-		return nil, recallError(err)
-	}
 	var disposition recall.ReviewDisposition
+	// Guard reviewable keys only. The store validates existing keys, including
+	// child keys that cannot be used as destinations.
 	if reviewer, ok := m.(RecallDeleteReviewer); ok {
 		disposition, err = reviewer.DeleteMemoryWithReview(ctx, path)
-	} else if recall.ClassifyKey(path) != recall.KeyOrdinary {
+	} else if recall.ValidWritePath(path) == nil && recall.ClassifyKey(path) != recall.KeyOrdinary {
 		err = ErrMemoryGuardUnavailable
 	} else {
 		err = m.DeleteMemory(ctx, path)

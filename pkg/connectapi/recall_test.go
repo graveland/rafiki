@@ -735,3 +735,85 @@ func TestMemoryPathsHandlerMapsMemoryFlag(t *testing.T) {
 	ck.False(resp.Msg.Paths[1].GetMemory())
 	ck.Eq(int32(3), resp.Msg.Paths[1].GetTasks())
 }
+
+type existingMemoryManager struct {
+	RecallManager
+	path string
+}
+
+func (m *existingMemoryManager) access(path string) (recall.Memory, error) {
+	m.path = path
+	if path == "child.old.fact" {
+		return recall.Memory{Path: path, Version: 2}, nil
+	}
+	return recall.Memory{}, recall.ValidWritePath(path)
+}
+
+func (m *existingMemoryManager) DeleteMemory(_ context.Context, path string) error {
+	_, err := m.access(path)
+	return err
+}
+
+func (m *existingMemoryManager) EditMemory(_ context.Context, path, _, _ string) (recall.Memory, error) {
+	return m.access(path)
+}
+
+func (m *existingMemoryManager) AppendMemory(_ context.Context, path, _ string) (recall.Memory, error) {
+	return m.access(path)
+}
+
+func (m *existingMemoryManager) VerifyMemory(_ context.Context, path string) (recall.Memory, error) {
+	return m.access(path)
+}
+
+func TestMemoryHandlersDelegateExistingKeyValidation(t *testing.T) {
+	s := NewServer(nil)
+	fake := &existingMemoryManager{}
+	s.SetRecallManager(fake)
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name string
+		run  func(path string) error
+	}{
+		{"delete", func(path string) error {
+			_, err := s.DeleteMemory(ctx, connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: path}))
+			return err
+		}},
+		{"edit", func(path string) error {
+			_, err := s.EditMemory(ctx, connect.NewRequest(&rafikiv1.EditMemoryRequest{Path: path, OldString: "before", NewString: "after"}))
+			return err
+		}},
+		{"append", func(path string) error {
+			_, err := s.AppendMemory(ctx, connect.NewRequest(&rafikiv1.AppendMemoryRequest{Path: path, Text: "more"}))
+			return err
+		}},
+		{"verify", func(path string) error {
+			_, err := s.VerifyMemory(ctx, connect.NewRequest(&rafikiv1.VerifyMemoryRequest{Path: path}))
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ck.NoError(tc.run("child.old.fact"))
+			ck.Eq("child.old.fact", fake.path)
+
+			err := tc.run("user.auto-load")
+			ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+			ck.ErrorContains(err, "namespace")
+			ck.Eq("user.auto-load", fake.path, "the backend validates namespace keys")
+		})
+	}
+}
+
+func TestDeleteMemoryRequiresReviewAwareManagerForProtectedKeys(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := NewServer(nil)
+	fake := &existingMemoryManager{}
+	s.SetRecallManager(fake)
+	for _, path := range []string{"user.auto-load.entry", "projects.demo.identity"} {
+		_, err := s.DeleteMemory(t.Context(), connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: path}))
+		ck.Eq(connect.CodeUnavailable, connect.CodeOf(err))
+		ck.ErrorIs(err, ErrMemoryGuardUnavailable)
+		ck.Eq("", fake.path)
+	}
+}

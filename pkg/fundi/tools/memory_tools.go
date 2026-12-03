@@ -324,16 +324,15 @@ func (t *memoryDeleteTool) Execute(ctx context.Context, input ToolInput) (ToolRe
 	if err := ctx.Err(); err != nil {
 		return ToolResult{}, err
 	}
-	if err := recall.ValidWritePath(in.Path); err != nil {
-		return memoryToolStoreError("memory_delete", in.Path, err)
-	}
 	var disposition recall.ReviewDisposition
 	var err error
+	// Guard reviewable keys only. The store validates existing keys, including
+	// child keys that cannot be used as destinations.
 	if reviewer, ok := t.recall.(interface {
 		MemoryDeleteWithReview(context.Context, string) (recall.ReviewDisposition, error)
 	}); ok {
 		disposition, err = reviewer.MemoryDeleteWithReview(ctx, in.Path)
-	} else if recall.ClassifyKey(in.Path) != recall.KeyOrdinary {
+	} else if recall.ValidWritePath(in.Path) == nil && recall.ClassifyKey(in.Path) != recall.KeyOrdinary {
 		err = errors.New("protected memory backend not wired")
 	} else {
 		err = t.recall.MemoryDelete(ctx, in.Path)
@@ -460,9 +459,6 @@ func memoryEditBlueprint() Tool {
 			if in.NewString == nil {
 				return ToolResult{}, errors.New("memory_edit: new_string is required (use an empty string to remove the match)")
 			}
-			if err := recall.ValidWritePath(in.Path); err != nil {
-				return memoryToolStoreError(name, in.Path, err)
-			}
 			m, err := b.MemoryEdit(ctx, in.Path, in.OldString, *in.NewString)
 			return memoryChangeResult(name, "edited", in.Path, m, err)
 		},
@@ -486,9 +482,6 @@ func memoryAppendBlueprint() Tool {
 			if in.Text == "" {
 				return ToolResult{}, errors.New("memory_append: text is required")
 			}
-			if err := recall.ValidWritePath(in.Path); err != nil {
-				return memoryToolStoreError(name, in.Path, err)
-			}
 			m, err := b.MemoryAppend(ctx, in.Path, in.Text)
 			return memoryChangeResult(name, "appended to", in.Path, m, err)
 		},
@@ -503,9 +496,6 @@ func memoryVerifyBlueprint() Tool {
 		run: func(ctx context.Context, b RecallBinding, in memoryGetInput) (ToolResult, error) {
 			if err := requireMemoryKey(name, in); err != nil {
 				return ToolResult{}, err
-			}
-			if err := recall.ValidWritePath(in.Path); err != nil {
-				return memoryToolStoreError(name, in.Path, err)
 			}
 			m, err := b.MemoryVerify(ctx, in.Path)
 			if err != nil {

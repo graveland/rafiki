@@ -228,3 +228,73 @@ func TestMemoryPathsToolMarksMemoryNodes(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq("p.a*  2 memories  0 tasks  updated 2026-12-03T12:00:00Z\np.c  1 memories  3 tasks  updated 2026-12-03T12:00:00Z", out.Text)
 }
+
+type existingMemoryBinding struct {
+	RecallBinding
+	path string
+}
+
+func (b *existingMemoryBinding) access(path string) (recall.Memory, error) {
+	b.path = path
+	if path == "child.old.fact" {
+		return recall.Memory{Path: path, Version: 2}, nil
+	}
+	return recall.Memory{}, recall.ValidWritePath(path)
+}
+
+func (b *existingMemoryBinding) MemoryDelete(_ context.Context, path string) error {
+	_, err := b.access(path)
+	return err
+}
+
+func (b *existingMemoryBinding) MemoryEdit(_ context.Context, path, _, _ string) (recall.Memory, error) {
+	return b.access(path)
+}
+
+func (b *existingMemoryBinding) MemoryAppend(_ context.Context, path, _ string) (recall.Memory, error) {
+	return b.access(path)
+}
+
+func (b *existingMemoryBinding) MemoryVerify(_ context.Context, path string) (recall.Memory, error) {
+	return b.access(path)
+}
+
+func TestMemoryToolsDelegateExistingKeyValidation(t *testing.T) {
+	for _, tc := range []struct {
+		bp   Materializer
+		args string
+	}{
+		{MemoryDeleteBlueprint{}, ""},
+		{memoryEditBlueprint().(Materializer), `,"old_string":"before","new_string":"after"`},
+		{memoryAppendBlueprint().(Materializer), `,"text":"more"`},
+		{memoryVerifyBlueprint().(Materializer), ""},
+	} {
+		fake := &existingMemoryBinding{}
+		tool, err := tc.bp.Materialize(ToolOpts{Recall: fake})
+		assert.NewAborting(t).NoError(err)
+		t.Run(tool.Name(), func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			out, err := tool.Execute(t.Context(), ToolInput(`{"path":"child.old.fact"`+tc.args+`}`))
+			ck.NoError(err)
+			ck.Eq("child.old.fact", fake.path)
+			ck.StrContains(out.Text, "child.old.fact")
+
+			_, err = tool.Execute(t.Context(), ToolInput(`{"path":"user.auto-load"`+tc.args+`}`))
+			ck.ErrorIs(err, recall.ErrInvalidPath)
+			ck.StrContains(err.Error(), "namespace")
+			ck.Eq("user.auto-load", fake.path, "the backend validates namespace keys")
+		})
+	}
+}
+
+func TestMemoryDeleteRequiresReviewAwareBindingForProtectedKeys(t *testing.T) {
+	ck := assert.NewAborting(t)
+	fake := &existingMemoryBinding{}
+	tool, err := MemoryDeleteBlueprint{}.Materialize(ToolOpts{Recall: fake})
+	ck.NoError(err)
+	for _, input := range []string{`{"path":"user.auto-load.entry"}`, `{"path":"projects.demo.identity"}`} {
+		_, err = tool.Execute(t.Context(), ToolInput(input))
+		ck.ErrorContains(err, "protected memory backend not wired")
+		ck.Eq("", fake.path)
+	}
+}
