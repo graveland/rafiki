@@ -78,6 +78,8 @@ func (s *memoryLifecycleCLIStub) RestoreMemory(_ context.Context, r *connect.Req
 	switch r.Msg.GetId() {
 	case "deadline":
 		return nil, connect.NewError(connect.CodeDeadlineExceeded, errors.New("fixture deadline"))
+	case "canceled":
+		return nil, connect.NewError(connect.CodeCanceled, errors.New("fixture canceled"))
 	case "internal":
 		return nil, connect.NewError(connect.CodeInternal, errors.New("fixture internal"))
 	case "unknown":
@@ -383,6 +385,7 @@ func TestMemoryLifecycleCLIAmbiguousMutation(t *testing.T) {
 		code connect.Code
 	}{
 		{"deadline", connect.CodeDeadlineExceeded},
+		{"canceled", connect.CodeCanceled},
 		{"internal", connect.CodeInternal},
 		{"unknown", connect.CodeUnknown},
 		{"unavailable", connect.CodeUnavailable},
@@ -402,6 +405,62 @@ func TestMemoryLifecycleCLIAmbiguousMutation(t *testing.T) {
 		})
 	}
 	c.ErrorContains(memoryMutationRPCError(connect.NewError(connect.CodeUnavailable, errors.New("connection reset")), "fixture"), "inspect current state")
+}
+
+func TestMemoryCLISingleKeyMutationErrors(t *testing.T) {
+	version := int64(2)
+	for _, tc := range []struct {
+		name, procedure string
+		args            []string
+		want            proto.Message
+	}{
+		{"put", rafikiv1connect.ControlPutMemoryProcedure, []string{"put", "user", "key", "--body", "text"}, &pb.PutMemoryRequest{Path: "user", Name: "key", Body: "text"}},
+		{"guarded_put", rafikiv1connect.ControlPutMemoryGuardedProcedure, []string{"put", "user", "key", "--body", "text", "--expect-version", "2"}, &pb.PutMemoryRequest{Path: "user", Name: "key", Body: "text", ExpectVersion: &version}},
+		{"single_delete", rafikiv1connect.ControlDeleteMemoryProcedure, []string{"delete", "user", "key"}, &pb.DeleteMemoryRequest{Path: "user", Name: "key"}},
+		{"edit", rafikiv1connect.ControlEditMemoryProcedure, []string{"edit", "user", "key", "--old", "old", "--new", "new"}, &pb.EditMemoryRequest{Path: "user", Name: "key", OldString: "old", NewString: "new"}},
+		{"move", rafikiv1connect.ControlMoveMemoryProcedure, []string{"mv", "user", "key", "other", "copy"}, &pb.MoveMemoryRequest{FromPath: "user", FromName: "key", ToPath: "other", ToName: "copy"}},
+		{"copy", rafikiv1connect.ControlCopyMemoryProcedure, []string{"cp", "user", "key", "other", "copy"}, &pb.CopyMemoryRequest{FromPath: "user", FromName: "key", ToPath: "other", ToName: "copy"}},
+		{"append", rafikiv1connect.ControlAppendMemoryProcedure, []string{"append", "user", "key", "text"}, &pb.AppendMemoryRequest{Path: "user", Name: "key", Text: "text"}},
+		{"verify", rafikiv1connect.ControlVerifyMemoryProcedure, []string{"verify", "user", "key"}, &pb.VerifyMemoryRequest{Path: "user", Name: "key"}},
+	} {
+		for _, status := range []connect.Code{connect.CodeInternal, connect.CodeUnavailable, connect.CodeFailedPrecondition} {
+			t.Run(tc.name+"/"+status.String(), func(t *testing.T) {
+				c := assert.NewAborting(t)
+				requests := make(chan proto.Message, 8)
+				procedures := make(chan string, 8)
+				wireErr := connect.NewError(status, errors.New("fixture "+status.String()))
+				if status == connect.CodeFailedPrecondition {
+					wireErr = rpcreason.Attach(wireErr, protocol.ErrMemoryPendingLocked)
+				}
+				inject := connect.UnaryInterceptorFunc(func(connect.UnaryFunc) connect.UnaryFunc {
+					return func(_ context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+						procedures <- req.Spec().Procedure
+						requests <- req.Any().(proto.Message)
+						return nil, wireErr
+					}
+				})
+				route, h := rafikiv1connect.NewControlHandler(rafikiv1connect.UnimplementedControlHandler{}, connect.WithInterceptors(inject))
+				serveMemoryLifecycleCLI(t, route, h)
+				out, _, err := execMemoryCLI(append([]string{"-j"}, tc.args...)...)
+				c.ErrorContains(err, "fixture "+status.String())
+				c.Eq(status, connect.CodeOf(err))
+				c.True(connect.IsWireError(err), "must exercise a server-sent Connect error")
+				if status == connect.CodeFailedPrecondition {
+					c.Eq("failed_precondition: fixture failed_precondition", err.Error())
+					c.Eq(protocol.ErrMemoryPendingLocked, rpcreason.Reason(err))
+				} else {
+					c.ErrorContains(err, "outcome is unknown")
+					c.ErrorContains(err, "inspect current state")
+					c.ErrorContains(err, "before retrying")
+				}
+				c.Eq("", out, "no success JSON on RPC error")
+				expectMemoryCLIRequest(t, requests, tc.want)
+				c.Len(procedures, 1, "no replay, refetch or fallback")
+				c.Eq(tc.procedure, <-procedures)
+				c.Len(requests, 0)
+			})
+		}
+	}
 }
 
 func TestMemoryLifecycleCLIPlain404IsNotAnAmbiguousWrite(t *testing.T) {

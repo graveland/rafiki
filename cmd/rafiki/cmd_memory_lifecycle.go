@@ -33,7 +33,15 @@ func memoryLifecycleRPCError(err error, endpoint string) error {
 }
 
 func memoryMutationRPCError(err error, endpoint string) error {
-	diagnosed := memoryLifecycleRPCError(err, endpoint)
+	return adviseOnUncertainMemoryWrite(err, memoryLifecycleRPCError(err, endpoint))
+}
+
+func singleMemoryMutationRPCError(err error, endpoint string) error {
+	return adviseOnUncertainMemoryWrite(err, diagnoseConnectError(err, endpoint))
+}
+
+// Keep each command's existing diagnostics for known refusals.
+func adviseOnUncertainMemoryWrite(err, diagnosed error) error {
 	code := connect.CodeOf(err)
 	if code == connect.CodeUnimplemented {
 		// Connect maps the old mux's plain HTTP 404 to non-wire Unimplemented.

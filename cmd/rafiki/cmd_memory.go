@@ -176,7 +176,7 @@ func newMemoryPutCmd() *cobra.Command {
 				return fmt.Errorf("upgrade the daemon for guarded memory writes: %w", err)
 			}
 			if err != nil {
-				return diagnoseConnectError(err, ep.describe)
+				return singleMemoryMutationRPCError(err, ep.describe)
 			}
 			return emitMemoryMutation(cmd, resp.Msg, "saved")
 		},
@@ -263,7 +263,7 @@ func newMemoryDeleteCmd() *cobra.Command {
 			resp, err := ep.control().DeleteMemory(cmdCtx(cmd),
 				connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: args[0], Name: args[1]}))
 			if err != nil {
-				return diagnoseConnectError(err, ep.describe)
+				return singleMemoryMutationRPCError(err, ep.describe)
 			}
 			if resp.Msg.GetReviewDisposition() == rafikiv1.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING {
 				return printMemoryStaged(cmd.OutOrStdout())
@@ -508,7 +508,7 @@ func memoryMutationCmd[Request, Response any, Result interface {
 		}
 		resp, err := call(ep.control(), cmdCtx(cmd), connect.NewRequest(build(args)))
 		if err != nil {
-			return diagnoseConnectError(err, ep.describe)
+			return singleMemoryMutationRPCError(err, ep.describe)
 		}
 		return emitMemoryMutation(cmd, Result(resp.Msg), verb)
 	}}

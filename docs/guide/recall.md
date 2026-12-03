@@ -43,8 +43,8 @@ combined number of memories and tasks. Both prefixes must be ordinary paths
 at least three labels deep; the destination must be empty and disjoint from
 the source. The entire move is refused if any member is a protected memory
 or has a pending memory proposal. The tool can move at most 25 memories and
-tasks combined, with no cap lift or inverse. The CLI also exposes conditional puts, path listings
-and atomic memory mutations:
+tasks combined, with no cap lift or inverse. The CLI also exposes conditional
+puts, path listings and atomic memory mutations:
 
 ```bash
 rafiki recall "payment retry logic" --repo rafiki --limit 20

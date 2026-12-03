@@ -1208,9 +1208,11 @@ including the empty string. Memory refusals below share Connect `FailedPrecondit
 The error message is canonical; the detail contains no key, owner, proposed
 body, or backend text. Guarded memory writes bound each database lock wait to
 5 seconds and each statement to 15 seconds, transaction-locally. The namespace
-lock also has a 5-second bound, subject to an earlier caller deadline; these are
-not an overall transaction deadline. A database or namespace-acquisition timeout
-returns `Unavailable` with `guarded memory write timed out; retry explicitly`,
+lock also has a 5-second bound, subject to an earlier caller deadline. Bulk and
+tree delete, restore, and both directions of tree rename have an additional
+30-second total transaction budget (see below). A database or
+namespace-acquisition timeout returns `Unavailable` with
+`guarded memory write timed out; retry explicitly`,
 without SQL or host details. Caller cancellation and deadline expiry instead
 return `Canceled` and `DeadlineExceeded`. Do not automatically replay mutations;
 inspect current state first when a connection or commit outcome is ambiguous.

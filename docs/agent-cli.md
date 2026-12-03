@@ -1393,9 +1393,9 @@ rafiki memory status
   delete, restore, and forward and inverse moves have a 30-second transaction
   budget. Count and structured conflict refusals exit nonzero, with diagnostics
   on stderr and the original protobuf JSON receipt on stdout in `-j`/`-J` modes.
-  The CLI does not replay ambiguous mutations. After a connection failure,
-  cancellation, timeout, or an `Internal`, `Unknown`, or `Unavailable` response,
-  inspect current state before retrying.
+  The CLI does not replay ambiguous mutations, including single-key writes.
+  After a connection failure, cancellation, timeout, or an `Internal`,
+  `Unknown`, or `Unavailable` response, inspect current state before retrying.
   See the [recall guide](guide/recall.md#review-and-lifecycle) for the credential
   and lifecycle rules.
 - **`memory status`** reads the index: conversation/window/summary/memory
