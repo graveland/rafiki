@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package integration_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/multigres/testkit/assert"
+
+	"go.graveland.dev/rafiki/pkg/installstate"
+	"go.graveland.dev/rafiki/pkg/providers"
+)
+
+func TestMemoryLifecycleSetupRegistryPermitsClaudeOAuth(t *testing.T) {
+	// Guard the namespace before executing setup or creating any listener.
+	lifecycleScratch(t)
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	witness := newLifecycleEgressWitness(t, false)
+
+	// Seed a legacy setup-owned registry with a different, keyless default.
+	// Noninteractive setup keeps this entry without contacting its endpoint.
+	home := t.TempDir()
+	config := filepath.Join(home, "rafiki")
+	registry := filepath.Join(config, "providers.toml")
+	ck.NoError(os.MkdirAll(config, 0o700))
+	seed := []byte(`default_provider = "local"
+[providers.local]
+kind = "openai"
+base_url = "http://127.0.0.1:1/v1"
+`)
+	ck.NoError(os.WriteFile(registry, seed, 0o600))
+	ck.NoError(os.WriteFile(filepath.Join(config, installstate.FileName), fmt.Appendf(nil,
+		"version = %d\nchannel = \"source\"\n[providers]\nfile_sha256 = \"%x\"\n", installstate.SchemaVersion, sha256.Sum256(seed)), 0o600))
+	ck.NoError(os.WriteFile(filepath.Join(config, "service.env"), []byte("RAFIKI_DB="+os.Getenv("RAFIKI_TEST_DSN")+"\n"), 0o600))
+
+	// Run the real CLI through registry generation and migration, but stop at
+	// the first systemd operation. PATH contains only our service stub and rg;
+	// there is no Claude executable, shell profile or real service manager.
+	bin := t.TempDir()
+	rg, err := exec.LookPath("rg")
+	ck.NoError(err)
+	ck.NoError(os.Symlink(rg, filepath.Join(bin, "rg")))
+	const stop = "scratch setup stops before installing the service"
+	ck.NoError(os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nprintf '%s\\n' '"+stop+"' >&2\nexit 42\n"), 0o700))
+	setup := exec.CommandContext(ctx, cliBinary(), "-P", "default", "setup", "--non-interactive")
+	setup.Dir = home
+	setup.Env = []string{"PATH=" + bin, "HOME=" + home, "XDG_CONFIG_HOME=" + home,
+		"XDG_DATA_HOME=" + home, "XDG_STATE_HOME=" + home, "XDG_RUNTIME_DIR=" + home,
+		"XDG_CACHE_HOME=" + home, "SHELL=/bin/false", "OTEL_SDK_DISABLED=true"}
+	setup.Env = append(setup.Env, witness.env()...)
+	out, err := setup.CombinedOutput()
+	ck.Error(err, "stub must prevent service installation")
+	ck.StrContains(string(out), stop)
+	data, err := os.ReadFile(registry)
+	ck.NoError(err)
+	set, err := providers.Parse(data)
+	ck.NoError(err)
+	native, ok := set.Get("anthropic")
+	ck.True(ok, "setup must emit an explicit native Anthropic route")
+	ck.Eq(providers.KindAnthropic, native.Kind)
+	ck.Eq("", native.APIKeyEnv)
+	ck.Eq("", native.BaseURL)
+	ck.Empty(native.Fallback)
+	ck.Eq("local", set.DefaultProvider)
+
+	const oauth = "Bearer synthetic-setup-oauth"
+	const beta = "oauth-2025-04-20"
+	const prompt = "synthetic setup OAuth probe"
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		a := assert.NewCollecting(t)
+		a.Eq(oauth, r.Header.Get("Authorization"))
+		a.Eq(beta, r.Header.Get("anthropic-beta"))
+		a.Eq("", r.Header.Get("x-api-key"))
+		a.Eq("", r.Header.Get("X-Rafiki-Token"))
+		body, err := io.ReadAll(r.Body)
+		a.NoError(err)
+		a.StrContains(string(body), prompt)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_setup","type":"message","role":"assistant","content":[],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	t.Cleanup(up.Close)
+	// Preserve the real setup bytes, changing only the native base URL from
+	// its public default to the explicitly trusted loopback test endpoint.
+	const section = "[providers.anthropic]\n"
+	ck.Eq(1, strings.Count(string(data), section))
+	local := strings.Replace(string(data), section, section+fmt.Sprintf("base_url = %q\n", up.URL), 1)
+	ck.NoError(os.WriteFile(registry, []byte(local), 0o600))
+	env := append(telemetryConfigEnv(t), "RAFIKI_PROVIDERS="+registry, "RAFIKI_PROXY_KINDS=claude",
+		"ANTHROPIC_API_KEY=synthetic-ambient-daemon-key", "ANTHROPIC_AUTH_TOKEN=", "OPENAI_API_KEY=",
+		"GEMINI_API_KEY=", "OTEL_SDK_DISABLED=true", "XDG_CACHE_HOME="+t.TempDir())
+	d := bootDaemonDB(t, nextDaemonID(), append(env, witness.env()...)...)
+	t.Cleanup(func() { d.stopDaemonNoRemove(); _ = os.RemoveAll(d.homeDir) })
+	token := d.createMCPUser(t)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.proxyURL+"/v1/messages",
+		strings.NewReader(fmt.Sprintf(`{"model":%q,"max_tokens":8,"messages":[{"role":"user","content":%q}]}`, proxyRecordModelJSON, prompt)))
+	ck.NoError(err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("anthropic-version", "2023-06-01")
+	req.Header.Set("anthropic-beta", beta)
+	req.Header.Set("Authorization", oauth)
+	req.Header.Set("X-Rafiki-Token", token)
+	resp, err := (&http.Client{Transport: &http.Transport{}}).Do(req)
+	ck.NoError(err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	ck.NoError(err)
+	ck.Eq(http.StatusOK, resp.StatusCode, "%s", body)
+	ck.StrContains(string(body), `"id":"msg_setup"`)
+	ck.Eq(int32(1), calls.Load(), "exactly one native upstream exchange")
+}
