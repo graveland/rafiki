@@ -61,6 +61,8 @@ type LaunchParams struct {
 	Timeout time.Duration
 	// ManagedRelaunch opts into exact-generation cleanup before a wrapper owns the host.
 	ManagedRelaunch bool
+	// BeforeLaunch runs after preflight and before an RPC can start work.
+	BeforeLaunch func(context.Context, [sha256.Size]byte) error
 }
 
 type LaunchResult struct {
@@ -164,6 +166,11 @@ func Launch(ctx context.Context, p LaunchParams) (LaunchResult, error) {
 		Spec:     p.Spec,
 		DialAddr: p.DialAddr,
 		Ticket:   ticket,
+	}
+	if p.BeforeLaunch != nil {
+		if err := p.BeforeLaunch(ctx, digest); err != nil {
+			return LaunchResult{}, err
+		}
 	}
 	launchResp, err := adminCLI.Launch(ctx, connect.NewRequest(launchReq))
 	if connect.CodeOf(err) == connect.CodeAlreadyExists {

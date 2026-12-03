@@ -222,6 +222,7 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	spec := &darajapb.ChildSpec{Kind: darajapb.Kind_KIND_CLAUDE, Claude: params}
 	result, err := darajapool.Launch(c.controlContext(), darajapool.LaunchParams{
 		ManagedRelaunch: snap != nil,
+		BeforeLaunch:    c.beforeDarajaLaunch(req, childID, ownerUserID, exec.ID, snap),
 		ExecPool:        c.execPoolConn,
 		Pool:            c.darajaPool,
 		Registry:        c.darajaReg,
@@ -232,6 +233,9 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 		Spec:            spec,
 	})
 	if err != nil {
+		if snap != nil && snap.Labels[childstore.DarajaIntentLabel] == "true" {
+			c.noticeDarajaUncertain(*snap, "remote launch intent remains unverified after launch failed")
+		}
 		return nil, fmt.Errorf("launch daraja on executor %s: %w", exec.ID, err)
 	}
 	// A rafiki-mode child's workspace tools are served by the MCP face, which

@@ -158,3 +158,17 @@ func TestSweepClearingABreachReleasesTheHeldWakes(t *testing.T) {
 	ck.True(hasFrame(ch, "prompt", "worker finished"), "the held wake was not released by the sweep")
 	ck.Empty(pendingTexts(t, st, childID), "nothing may stay pending")
 }
+
+func TestLifecycleOutageFallbackWaitsForBudgetRelease(t *testing.T) {
+	c, _ := budgetHoldController(t)
+	id := spawnTestChild(t, c, nil)
+	ck := assert.NewAborting(t)
+	ch, ok := c.cm.Get(id)
+	ck.True(ok)
+	c.breaches.mark(id)
+	c.deliverOrphans(id, []inbox.Inbound{{ChildID: id, Mode: inbox.ModePrompt, Source: subagentEventSource, Text: "wrapper exit during outage"}})
+	ck.False(hasFrame(ch, "prompt", "wrapper exit during outage"))
+	c.breaches.clear(id)
+	c.releaseHeldInbox(id)
+	waitLifecycleFrame(t, ch, "wrapper exit during outage")
+}

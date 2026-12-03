@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -30,7 +31,7 @@ func (c *Controller) WireDaraja(pool *darajapool.Pool, reg *darajapool.Registry,
 	c.darajaPool = pool
 	c.darajaDialAddr = dialAddr
 	pool.OnConnect(c.onDarajaConnect)
-	pool.OnDisconnect(c.onDarajaDisconnect)
+	pool.OnLaunchDisconnect(c.onDarajaLaunchDisconnect)
 	pool.OnLost(func(childID string) { c.darajaLost.Store(childID, struct{}{}) })
 }
 
@@ -69,6 +70,34 @@ func (c *Controller) onDarajaConnect(childID string) {
 // onDarajaDisconnect fires when a daraja drops its connection for childID. It
 // sets the unreachable label so rafiki list/get shows the child's true
 // connectivity state rather than silently lying about streaming.
+func (c *Controller) onDarajaLaunchDisconnect(childID string, digest [sha256.Size]byte) {
+	if digest == ([sha256.Size]byte{}) { // test seam; real connections always have a digest
+		c.onDarajaDisconnect(childID)
+		return
+	}
+	value, ok := c.darajaNoticeBindings.Load(childID)
+	if !ok {
+		return
+	}
+	if value.(darajaNoticeBinding).digest != digest {
+		slog.Warn("daraja: stale disconnect observation; a newer intent owns the row", "childId", childID)
+		return
+	}
+	launch := value.(darajaNoticeBinding).launch
+	// A disconnect can beat the initial wrapper install, so route the
+	// observation by the committed intent, not the in-memory row.
+	_ = c.st.Update(childID, func(s *childstore.Session) {
+		if s.Labels[darajaNoticeLaunchLabel] == launch {
+			s.Labels[darajaStateLabel] = "unreachable"
+		}
+	})
+	// Reconnect may have won before the old relay's callback got here.
+	if _, err := c.darajaPool.ClientFor(childID); err == nil {
+		c.onDarajaConnect(childID)
+	}
+	c.queueDarajaNotice(childID, launch, "the relay disconnected", false)
+}
+
 func (c *Controller) onDarajaDisconnect(childID string) {
 	snap, ok := c.st.Get(childID)
 	if !ok {

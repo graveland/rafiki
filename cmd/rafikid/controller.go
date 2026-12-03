@@ -481,7 +481,9 @@ type Controller struct {
 	coster subtreeCoster
 
 	// breaches bounds the budget sweep to one steer per breach.
-	breaches budgetBreaches
+	breaches     budgetBreaches
+	heldSettleMu sync.Mutex
+	heldSettles  map[string][]inbox.Inbound // volatile, bounded outage fallback only
 
 	// schedules is the durable schedule table. Nil on a DB-less daemon: the
 	// schedule tools decline and no fire timer is ever armed. See schedules.go.
@@ -726,7 +728,8 @@ type Controller struct {
 	// Runner's grace window (Pool.OnLost). handleChildExit takes the entry and
 	// relaunches the child, so a host that vanished mid-session heals once its
 	// executor is back instead of leaving the child exited.
-	darajaLost sync.Map
+	darajaLost           sync.Map
+	darajaNoticeBindings sync.Map // childID -> darajaNoticeBinding (in-process only)
 
 	// lastRecentSource records which branch GetRecent took ("db", "live",
 	// "exited"). Test seam: the branches are otherwise indistinguishable when
@@ -749,7 +752,8 @@ type workspaceLabels struct {
 	// process group's pid from the Launch result, recorded as
 	// rafiki/daraja-pgid. Zero for every fundi tool-binding use of this
 	// struct.
-	pgid int32
+	pgid         int32
+	darajaIntent *childstore.ChildRecord
 }
 
 // NewController constructs a Controller. Call loadOrphans() after construction
@@ -2767,6 +2771,10 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	var runner child.Runner
 	if !localClaude {
 		runner, err = c.agentRunnerFor(ctx, req, childID, false, ownerName, owner.UserID, nil, forkFromNodeID, nil, &spawnWarnings)
+		if errors.Is(err, childstore.ErrNameTaken) {
+			return protocol.SpawnResponseData{}, &connectapi.ControllerError{Code: protocol.ErrAlreadyExists,
+				Message: fmt.Sprintf("name %q was taken concurrently; retry", req.Name)}
+		}
 		if err != nil {
 			return protocol.SpawnResponseData{}, spawnRunnerError(err)
 		}
@@ -2860,6 +2868,9 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		// the child's first moment, so a resume rebuilds the same home.
 		if wl.homeExecutorID != "" {
 			initLabels[homeExecutorLabel] = wl.homeExecutorID
+		}
+		if wl.darajaIntent != nil {
+			initLabels[darajaNoticeLaunchLabel] = wl.darajaIntent.Labels[darajaNoticeLaunchLabel]
 		}
 		if wl.pgid != 0 {
 			initLabels["rafiki/daraja-pgid"] = strconv.Itoa(int(wl.pgid))
@@ -3066,6 +3077,7 @@ func (c *Controller) activateLiveChild(
 	stalled := false
 	select {
 	case <-ch.Idle():
+	case <-ch.Done():
 	case <-time.After(5 * time.Second):
 		stalled = true
 		slog.Warn("child did not become idle after spawn", "childId", childID)
@@ -3159,6 +3171,9 @@ func (c *Controller) activateLiveChild(
 		// A child that reaches idle just after the timeout expires is likewise
 		// now reported correctly rather than left as spawning.
 		c.drainChildStatus(childID, ch)
+		if stalled {
+			c.noticeStartupProbeTimeout(childID, ch)
+		}
 
 		go c.monitorChild(childID, ch)
 
@@ -3211,9 +3226,7 @@ func (c *Controller) activateLiveChild(
 	delete(resumeLabels, "rafiki/session-error")
 	delete(resumeLabels, darajaStateLabel)
 	delete(resumeLabels, darajaExitConfirmedLabel)
-	if resumeLabels["rafiki/daraja-pgid"] != "" {
-		resumeLabels[darajaNoticeLaunchLabel] = strconv.FormatInt(now.UnixNano(), 10)
-	}
+	delete(resumeLabels, childstore.DarajaIntentLabel)
 	if snap.ConfigDir != "" {
 		resumeLabels["rafiki/config_dir"] = snap.ConfigDir
 	}
@@ -3341,6 +3354,9 @@ func (c *Controller) activateLiveChild(
 		}},
 	})
 
+	if stalled {
+		c.noticeStartupProbeTimeout(childID, ch)
+	}
 	go c.monitorChild(childID, ch)
 
 	return protocol.SpawnResponseData{
@@ -3683,7 +3699,11 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	if kind == protocol.KindClaude {
 		// A recovered remote generation cannot safely resume as a local
 		// subprocess if executor routing was disabled after its launch.
-		if snap.Labels["rafiki/daraja-pgid"] != "" && !c.claudeExecutorRouted() {
+		if snap.Labels[darajaInitialIntentLabel] == "true" {
+			return protocol.SpawnResponseData{}, &connectapi.ControllerError{Code: protocol.ErrNotResumable,
+				Message: "initial remote launch unverified; inspect the child and verify the execution boundary before starting replacement work"}
+		}
+		if childstore.IsDaraja(snap.Labels) && !c.claudeExecutorRouted() {
 			return protocol.SpawnResponseData{}, &connectapi.ControllerError{
 				Code: protocol.ErrNotResumable, Message: "cannot resume an executor-hosted Claude child without executor routing",
 			}
@@ -3884,6 +3904,9 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 		}
 	}
 
+	if snap.Labels[darajaInitialIntentLabel] == "true" || (childstore.IsDaraja(snap.Labels) && (snap.Kind != protocol.KindClaude || !c.claudeExecutorRouted())) {
+		return protocol.SpawnResponseData{}, &connectapi.ControllerError{Code: protocol.ErrNotResumable, Message: "cannot respawn this remote child in the current runtime"}
+	}
 	// Reconstruct the same SpawnRequest Resume feeds to resolveSpawnPlan
 	// (rather than a separately hand-built one) so every kind — not just
 	// "pi" — resolves through the correct dispatch branch, and so no field
@@ -4306,6 +4329,7 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 			slog.Warn("abort spawn: shutdown", "childId", childID, "errorType", fmt.Sprintf("%T", err))
 		}
 	}
+	snap, hadRow := c.st.Get(childID)
 	c.st.Delete(childID)
 	// The id is abandoned for good, so its telemetry state goes with it — the
 	// caller may already have queued a spawn/operator link for it.
@@ -4318,6 +4342,7 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	}
 	c.forgetBoundExecutor(childID)
 	binding, _ := c.takeWorkspaceLabels(childID)
+	c.darajaNoticeBindings.Delete(childID)
 	if c.darajaReg != nil {
 		c.darajaReg.Forget(childID)
 	}
@@ -4328,6 +4353,18 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 		c.darajaPool.DropReplay(childID)
 	}
 	c.dropInboxForForgotten(childID, "spawn aborted")
+	if binding.darajaIntent != nil || (hadRow && snap.Labels[darajaNoticeLaunchLabel] != "") {
+		rec := binding.darajaIntent
+		if rec == nil {
+			row := childstore.RecordFromSnapshot(snap)
+			rec = &row
+		}
+		sess := childstore.SessionFromRecord(*rec)
+		sess.Status = protocol.StatusExited
+		sess.Labels[childstore.DarajaIntentLabel] = "true"
+		c.st.Insert(sess)
+		c.noticeDarajaUncertain(sess.Snapshot(), "launch did not finish installing its local wrapper")
+	}
 	// A refused spawn never reaches handleChildExit, so the acknowledgement
 	// generation installChildHooks minted before child.Spawn is retired here —
 	// with the instance when there is one, and by "current" only when the
@@ -4499,7 +4536,7 @@ func (c *Controller) Close(childID string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := c.children.Delete(ctx, childID); err != nil {
 			slog.Warn("delete child row", "childId", childID, "error", err)
-		} else if snap.Labels["rafiki/daraja-pgid"] != "" && snap.Labels[darajaExitConfirmedLabel] != "true" {
+		} else if childstore.IsDaraja(snap.Labels) && snap.Labels[darajaExitConfirmedLabel] != "true" {
 			c.queueDarajaNotice(childID, "", "the daemon record was closed without a remote stop receipt", true)
 		}
 		// A closed child's schedules go with it: tombstone every open job so a
@@ -4705,7 +4742,7 @@ func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID s
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			if err := c.children.Delete(ctx, s.ChildID); err != nil {
 				slog.Warn("delete child row", "childId", s.ChildID, "error", err)
-			} else if s.Labels["rafiki/daraja-pgid"] != "" && s.Labels[darajaExitConfirmedLabel] != "true" {
+			} else if childstore.IsDaraja(s.Labels) && s.Labels[darajaExitConfirmedLabel] != "true" {
 				c.queueDarajaNotice(s.ChildID, "", "the daemon record was closed without a remote stop receipt", true)
 			}
 			if c.schedules != nil {
@@ -5833,19 +5870,34 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	// unresolved tasks is itself worth surfacing, self-initiated or not.
 	mark, selfKilled := c.selfKilled.take(childID)
 	d := selfKillDispositionFor(mark, selfKilled && exitCausedByShutdown(res))
-	switch {
-	case snap.Labels["rafiki/daraja-pgid"] != "" && !darajaExitProven(snap, res):
-		c.noticeDarajaUncertain(snap, "the local wrapper stopped observing the remote launch")
-	case d.suppressParent:
+	uncertain := childstore.IsDaraja(snap.Labels) && !darajaExitProven(snap, res)
+	if d.suppressParent {
 		c.checkTaskResidue(childID)
-	default:
+	} else {
 		// A script child's settle is its exit, with the semantics the kind
 		// implies: exit 0 settles done, anything else failed, and the
 		// fragment carries the stored SetResult — or, when the script never
 		// called SetResult, the last 4 KiB of its stderr. Every other kind
 		// keeps the plain "exited" reason with no tail.
 		reason, tail := scriptSettleFor(snap.Kind, res, stderr)
+		if uncertain {
+			observed := fmt.Sprintf("exit code %d", res.ExitCode)
+			if res.Signal != "" {
+				observed = "signal " + res.Signal
+			}
+			if res.Abandoned {
+				observed = "wait abandoned, outcome unknown"
+			}
+			reason = fmt.Sprintf("wrapper exited (%s; %s); the remote execution may still be live or able to resume", reason, observed)
+			tail = lastStderrTail(stderr, claudeLaunchStderrBytes)
+		}
 		c.notifySubagentSettled(childID, reason, tail, d.excludeMCPUser)
+	}
+	if binding, ok := c.darajaNoticeBindings.Load(childID); ok && binding.(darajaNoticeBinding).launch == snap.Labels[darajaNoticeLaunchLabel] {
+		c.darajaNoticeBindings.CompareAndDelete(childID, binding)
+	}
+	if uncertain && c.ownsChildRow(snap) {
+		c.tryDarajaNotice(childID, snap.Labels[darajaNoticeLaunchLabel], "its local wrapper exited; this is not a remote stop receipt", inbox.LifecycleWrapperExit, 2)
 	}
 
 	// Drop any buffered events aimed at this child. It will never transition

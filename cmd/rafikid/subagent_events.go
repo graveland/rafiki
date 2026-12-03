@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/tasks"
@@ -102,6 +103,11 @@ func (c *Controller) notifySubagentSettled(childID, reason, stderrTail, excludeM
 	snap, ok := c.st.Get(childID)
 	if !ok {
 		return
+	}
+	if childstore.IsDaraja(snap.Labels) {
+		if _, ok := c.lifecycleParent(snap); !ok {
+			return
+		}
 	}
 	// The settle fragment carries the child's final result (Connect SetResult)
 	// rendered through renderJSONPayload when it has one — a JSON string shown
@@ -215,4 +221,15 @@ func (c *Controller) checkTaskResidue(childID string) {
 	// anyway; the ledger is the authoritative view of what is actually left.
 	slog.Info("agent settled again with unresolved tasks",
 		"childId", childID, "unresolved", len(unresolved))
+}
+
+// The in-memory fallback matches the direct lineage/owner boundary of the
+// durable lifecycle queue. No parent (or a closed parent) is not an audience.
+func (c *Controller) lifecycleParent(snap childstore.Snapshot) (string, bool) {
+	parent, ok := c.st.ParentOf(snap.ChildID)
+	if !ok || parent == snap.ChildID {
+		return "", false
+	}
+	recipient, found := c.st.Get(parent)
+	return parent, found && recipient.OwnerUserID == snap.OwnerUserID
 }

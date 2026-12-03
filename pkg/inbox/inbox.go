@@ -17,6 +17,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -24,6 +25,18 @@ import (
 // DarajaNoticeSource separates recovery notices from executor progress
 // fragments so boot/budget hold and retry cannot bypass a separate debounce.
 const DarajaNoticeSource = "daraja-state"
+
+type LifecycleObservation int
+
+const (
+	LifecycleUncertain LifecycleObservation = 1 << iota
+	LifecycleClosed
+	LifecycleWrapperExit
+	LifecycleLocalResumeFailure
+	LifecycleBoot
+)
+
+var ErrStaleLifecycleObservation = errors.New("lifecycle observation names an older or uncommitted launch")
 
 // Mode is how an inbound message reaches a running agent.
 type Mode int

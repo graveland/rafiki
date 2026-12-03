@@ -98,22 +98,64 @@ assignment keeps its assignee and state across restart and close, possibly
 indefinitely. This is intentional: releasing it prematurely could assign the
 same work to two workers.
 
-The direct parent coordinator receives a queued executor notice when the
-remote launch state is uncertain, even with `notify=result`. The notice names
-the child and says unfinished assignments were not automatically released;
-it is not a terminal settlement. After restart the daemon can also surface a
-closed remote child with held work. There is at most one notice for a launch's
-uncertainty and one for its uncertain close. An idle parent can be woken;
-a busy or budget-held parent keeps the notice queued for normal delivery.
+A database-backed daemon can queue a lifecycle notice for an open, same-owner
+**direct** parent (including an ownerless direct lineage), even with
+`notify=result`. It reports remote uncertainty, an unverified wrapper exit or
+close, or a transient local auto-resume failure. A local failure does not mark
+the child terminal or change its retry eligibility. The daemon records one
+uncertainty, one separate wrapper-exit observation, and one uncertain close per
+remote host launch. Boot ignores historical exited rows without unfinished
+assignments unless they have an unresolved launch intent.
 
-The parent coordinator should inspect the child and the task ledger using its
-normal subtree and ledger authority. Before releasing or reassigning work,
-verify the complete execution boundary stopped and cannot resume, and check
-results and side effects. Then complete or release individual tasks with the
-normal task tools. If a specific required action is outside the coordinator's
-authority (for example, checking outside the executor boundary it can inspect),
-escalate that action, not the ordinary child lifecycle. If stop cannot be
-verified, keep the assignment held. Never fabricate a stop receipt.
+The ordinary exit settlement is separate: the parent gets the observed outcome
+with the stored result, or the applicable stderr tail. Connected top-level MCP
+sessions of the worker's owner still get the ordinary settle notification, not
+a coordinator inbox notice. There is no coordinator inbox without direct
+lineage, or across owners or to a closed parent. Self-kill still suppresses the
+ordinary settle for the initiating audience where that outcome is already
+known; it does not suppress independent remote uncertainty. An uncertainty
+observation can arrive before or after the ordinary result or exit fragment;
+none of the wrapper outcome, process code, or stop attempt proves that a
+respawning remote execution stopped. If the durable settle insert fails, the
+ordinary event buffer can still deliver it live without replay durability.
+Prompt-mode settle fallback respects a budget hold, but its volatile queue
+is capped at 64 fragments per parent and does not survive a daemon restart.
+
+The durable notice and its dedup entry commit together. Live wakeup (plus a
+roughly five-second reconciliation poll) is part of the memory-watch refresh
+loop, after budget seeding. It needs an idle parent on its serving daemon and,
+for a leased fundi parent, that daemon's lease. A busy parent is rechecked; a
+budget-held prompt stays pending until the hold clears. An exited parent can
+replay notices on resume; if it never resumes, or closes, a queued notice may
+never be delivered. Script coordinators pull available inbox rows via `Receive`.
+On enqueue failure the daemon makes up to two delayed retries; a later boot or
+the closed-assignment sweep can re-observe qualifying uncertainty, but a crash
+before observation, continued outage, or an unavailable recipient can lose a
+notice. There is no delivery guarantee.
+
+A managed executor host launch requires a random generation committed before
+its launch RPC. It is not a stop receipt. After a crash with an unfinalized
+intent the daemon shows the child for inspection, but does not automatically
+start another host for it. In-host Claude process restarts are part of the same
+host launch. An incomplete first spawn is not resumable from its intent alone.
+
+The coordinator should use its normal authority to inspect the child
+(`agent_list`, `agent_view`), its assigned work (`task_list`), and any executor
+or jobs it can access, and manage the child with ordinary subtree operations.
+Before releasing or reassigning, verify the execution boundary stopped and
+cannot resume, and check results and side effects. Then complete or release
+individual tasks. Kill and close alone are not independent verification.
+Executor connection status and workspace/job tools do not expose a complete
+remote process tree or necessarily cover detached work. Escalate only that
+specific missing evidence or unavailable operation; keep the assignment held
+if stop cannot be verified. Never fabricate a stop receipt.
+
+The startup readiness probe has a defined five-second deadline. A missed
+response may generate one specific notification per start, not a claim that the
+child stopped. After startup, a connected child's status and recent output
+cannot distinguish a quiet tool/provider wait from stuck execution. There is no
+generic no-progress timer for `notify=result`; inspect status, recent events,
+results and the ledger, rather than treating elapsed time as a failure.
 
 Small non-lift deletes of `projects` and `projects.<slug>` emit exact per-key
 notices from the committed receipt; anchor keys are human-only. Other small

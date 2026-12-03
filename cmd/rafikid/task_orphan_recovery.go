@@ -52,7 +52,7 @@ func (c *Controller) markRecoveryStopped(rec childstore.ChildRecord) {
 // Only terminal recovery paths call this; an exited placeholder is not proof
 // of death. A daraja process may have survived this daemon's restart.
 func (c *Controller) markRecoveryStoppedClaimed(rec childstore.ChildRecord) {
-	if c.stopping.Load() || rec.Status == string(protocol.StatusExited) || rec.Labels["rafiki/daraja-pgid"] != "" {
+	if c.stopping.Load() || rec.Status == string(protocol.StatusExited) || childstore.IsDaraja(rec.Labels) {
 		return
 	}
 	snap, present := c.st.Get(rec.ChildID)
@@ -105,7 +105,7 @@ func (c *Controller) sweepExitedAssignments(ctx context.Context, childID string)
 		return rows, err
 	}
 	// A non-durable store cannot establish durable stop proof for daraja.
-	if snap, ok := c.st.Get(childID); ok && (!c.ownsChildRow(snap) || snap.Labels["rafiki/daraja-pgid"] != "") {
+	if snap, ok := c.st.Get(childID); ok && (!c.ownsChildRow(snap) || childstore.IsDaraja(snap.Labels)) {
 		return nil, nil
 	}
 	return tasks.Notifying(c.tasks, func(n tasks.Notice) { c.notifyExitedTaskLedger(childID, n) }).OrphanAssigned(ctx, childID)

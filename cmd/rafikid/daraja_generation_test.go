@@ -37,7 +37,7 @@ const u1ExecutorID = "test-daraja-executor"
 func setupDarajaRelaunchTest(t *testing.T) (*Controller, *generationTestAdmin, string, string) {
 	t.Helper()
 	ck := assert.NewAborting(t)
-	ctrl := newTestController(t)
+	ctrl := newForkFixture(t).ctrl
 	root := t.TempDir()
 	bin := filepath.Join(root, "test-daraja")
 	ck.NoError(os.WriteFile(bin, []byte("#!/bin/sh\nexec /bin/sleep 60\n"), 0700))
@@ -79,6 +79,7 @@ func setupDarajaRelaunchTest(t *testing.T) (*Controller, *generationTestAdmin, s
 	}
 	const id = "c_retry_daraja"
 	ctrl.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Cwd: root, Status: protocol.StatusExited, SessionID: "old-session", Labels: map[string]string{"rafiki/executor": u1ExecutorID, "owner": "relaunch-test"}, ExecutorSet: []string{u1ExecutorID}})
+	assert.NewAborting(t).NoError(ctrl.writeRecord(id))
 	return ctrl, relay, root, id
 }
 

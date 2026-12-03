@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -33,8 +34,19 @@ import (
 )
 
 func TestDarajaSpawnCancellationReapsLaunchedProcess(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		mode := "committed"
+		if blocked {
+			mode = "persistence-refused"
+		}
+		t.Run(mode, func(t *testing.T) { testDarajaSpawnIntent(t, blocked) })
+	}
+}
+
+func testDarajaSpawnIntent(t *testing.T, blocked bool) {
 	ck := assert.NewAborting(t)
-	ctrl := newTestController(t)
+	f := newForkFixture(t)
+	ctrl := f.ctrl
 	root := t.TempDir()
 	bin := filepath.Join(root, "test-daraja")
 	ck.NoError(os.WriteFile(bin, []byte("#!/bin/sh\nexec /bin/sleep 60\n"), 0700))
@@ -52,7 +64,19 @@ func TestDarajaSpawnCancellationReapsLaunchedProcess(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	started := make(chan string, 1)
-	hooks := &relaunchTestAdmin{AdminServer: admin, pool: remote, addr: addr, afterFirst: cancel, started: started}
+	hooks := &relaunchTestAdmin{AdminServer: admin, pool: remote, addr: addr, afterFirst: cancel, started: started,
+		beforeLaunch: func(ctx context.Context, id string) error {
+			rows, err := f.store.List(ctx)
+			if err != nil {
+				return err
+			}
+			for _, row := range rows {
+				if row.ChildID == id && row.Labels[darajaNoticeLaunchLabel] != "" && row.Labels[childstore.DarajaIntentLabel] == "true" {
+					return nil
+				}
+			}
+			return errors.New("launch RPC ran before intent committed")
+		}}
 	defer hooks.wg.Wait()
 	defer hooks.conns.Range(func(k, _ any) bool { _ = k.(net.Conn).Close(); return true })
 	mux := http.NewServeMux()
@@ -76,7 +100,19 @@ func TestDarajaSpawnCancellationReapsLaunchedProcess(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("executor did not connect")
 	}
+	if blocked {
+		f.pool.Close()
+	}
 	_, err = ctrl.Spawn(ctx, protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: root, NoSession: true}, users.Identity{Username: "spawn-test"})
+	if blocked {
+		ck.StrContains(controllerError(t, err).Message, "commit remote launch intent")
+		select {
+		case <-started:
+			t.Fatal("executor started despite refused intent")
+		default:
+		}
+		return
+	}
 	ck.Eq("spawn: context canceled", controllerError(t, err).Message)
 	select {
 	case id := <-started:
@@ -97,7 +133,7 @@ func TestDarajaRelaunchCancellationReapsLaunchedProcess(t *testing.T) {
 
 func testDarajaRelaunchCleanup(t *testing.T, mode string) {
 	ck := assert.NewAborting(t)
-	ctrl := newTestController(t)
+	ctrl := newForkFixture(t).ctrl
 	root := t.TempDir()
 	bin := filepath.Join(root, "test-daraja")
 	ck.NoError(os.WriteFile(bin, []byte("#!/bin/sh\nexec /bin/sleep 60\n"), 0700))
@@ -147,6 +183,7 @@ func testDarajaRelaunchCleanup(t *testing.T, mode string) {
 	}
 	const id = "c_retry_daraja"
 	ctrl.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Cwd: root, Status: protocol.StatusExited, SessionID: "old-session", Labels: map[string]string{"rafiki/executor": execID, "owner": "relaunch-test"}, ExecutorSet: []string{execID}})
+	ck.NoError(ctrl.writeRecord(id))
 	queued, err := ctrl.inboxStore.Accept(t.Context(), inbox.Inbound{ChildID: id, Text: "preserved queued work"})
 	ck.NoError(err)
 	spawnCtx := reqCtx
@@ -232,17 +269,23 @@ func testDarajaRelaunchCleanup(t *testing.T, mode string) {
 // the real executor to stop the process on each successful retry.
 type relaunchTestAdmin struct {
 	*executor.AdminServer
-	pool       *darajapool.Pool
-	addr       string
-	afterFirst func()
-	started    chan<- string
-	lostAck    bool
-	once       sync.Once
-	conns      sync.Map
-	wg         sync.WaitGroup
+	pool         *darajapool.Pool
+	addr         string
+	afterFirst   func()
+	beforeLaunch func(context.Context, string) error
+	started      chan<- string
+	lostAck      bool
+	once         sync.Once
+	conns        sync.Map
+	wg           sync.WaitGroup
 }
 
 func (a *relaunchTestAdmin) Launch(ctx context.Context, req *connect.Request[adminpb.LaunchRequest]) (*connect.Response[adminpb.LaunchResponse], error) {
+	if a.beforeLaunch != nil {
+		if err := a.beforeLaunch(ctx, req.Msg.GetChildId()); err != nil {
+			return nil, err
+		}
+	}
 	resp, err := a.AdminServer.Launch(ctx, req)
 	if err != nil {
 		return nil, err

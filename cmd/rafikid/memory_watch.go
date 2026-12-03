@@ -103,6 +103,7 @@ func (b *treeSubscriptions) publishBatch(changes []recall.Change) {
 	}
 }
 
+// This also starts live delivery of committed child lifecycle notices.
 func (c *Controller) startMemoryWatches(ctx context.Context, st memwatch.Store) {
 	c.watches = st
 	c.watchQueue = make(chan recall.Change, watchQueueCapacity)

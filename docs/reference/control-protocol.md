@@ -1090,11 +1090,16 @@ The other ledger subcommands are `status REF STATUS`, `drop REF REASON`,
 `Close` does not prove a remote executor stopped. With no durable proof that
 the old daraja launch stopped and cannot resume, its unfinished task assignments
 remain intact, possibly indefinitely, including after restart or close. The
-same-owner direct parent can receive a durable uncertainty notice even when
-the worker uses `notify=result`. Use
+same-owner direct parent (including ownerless direct lineage) can receive a
+queued uncertainty or transient-resume notice even when the worker uses
+`notify=result`. Parentless, closed-parent, and cross-owner cases have no such
+queue. Enqueue failures are retried twice; live delivery needs the serving
+parent's idle/budget/lease gates, or a later resume or budget release for
+pending replay. Delivery is not guaranteed. Ordinary exit/result settlement
+is separate and describes the observed wrapper, not proof of remote stop. See
 [the coordinator notice and individual task recovery procedure](memory-lifecycle.md#assignments-on-remote-exit-and-close)
-before releasing or completing such a task; the task mutation does not itself
-verify the remote stop.
+before releasing or completing an uncertain assignment; the mutation does not
+verify remote stop.
 For `ledgers`, the positional argument or `--ledger` is a discovery prefix,
 not an exact ledger selector.
 

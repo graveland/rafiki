@@ -73,7 +73,10 @@ ON CONFLICT (child_id) DO UPDATE SET
     config            = EXCLUDED.config,
     labels            = EXCLUDED.labels - 'rafiki/daraja-notice-mask' || CASE
       WHEN coalesce(conversations.child.labels->>'rafiki/daraja-notice-launch','') = coalesce(EXCLUDED.labels->>'rafiki/daraja-notice-launch','')
-      THEN jsonb_strip_nulls(jsonb_build_object('rafiki/daraja-notice-mask', conversations.child.labels->'rafiki/daraja-notice-mask'))
+      THEN CASE WHEN EXCLUDED.status='idle' AND NOT (EXCLUDED.labels ? 'rafiki/daraja-notice-launch')
+        THEN jsonb_strip_nulls(jsonb_build_object('rafiki/daraja-notice-mask',
+            ((conversations.child.labels->>'rafiki/daraja-notice-mask')::int & ~8)::text))
+        ELSE jsonb_strip_nulls(jsonb_build_object('rafiki/daraja-notice-mask', conversations.child.labels->>'rafiki/daraja-notice-mask')) END
       ELSE '{}'::jsonb END,
     result            = EXCLUDED.result,
     pending_question  = EXCLUDED.pending_question,
@@ -95,6 +98,13 @@ ON CONFLICT (child_id) DO UPDATE SET
 // was stamped stays tombstoned.
 const upsertLiveSQL = upsertSQL + `
 WHERE conversations.child.closed_at IS NULL`
+
+// Full row writes can only update the committed launch under the same owner.
+const upsertManagedSQL = upsertSQL + `
+WHERE conversations.child.closed_at IS NULL
+  AND conversations.child.daemon_id IS NOT DISTINCT FROM EXCLUDED.daemon_id
+  AND conversations.child.owner_user_id IS NOT DISTINCT FROM EXCLUDED.owner_user_id
+  AND conversations.child.labels->>'rafiki/daraja-notice-launch' = EXCLUDED.labels->>'rafiki/daraja-notice-launch'`
 
 // Upsert writes rec, creating the row or updating it in place.
 //
@@ -130,6 +140,17 @@ WHERE conversations.child.closed_at IS NULL`
 // both pass a check and both write. Re-upserting a row with its own name is not
 // a conflict — ON CONFLICT (child_id) updates in place.
 func (s *Store) Upsert(ctx context.Context, rec childstore.ChildRecord) error {
+	sql := upsertSQL + ` WHERE NOT (conversations.child.labels ? 'rafiki/daraja-notice-launch')`
+	if rec.RefuseIfClosed {
+		sql = upsertLiveSQL
+	}
+	if rec.Labels[childstore.DarajaLaunchLabel] != "" {
+		sql = upsertManagedSQL
+	}
+	return s.writeChild(ctx, rec, sql)
+}
+
+func (s *Store) writeChild(ctx context.Context, rec childstore.ChildRecord, sql string) error {
 	config, err := json.Marshal(rec.Config)
 	if err != nil {
 		return fmt.Errorf("childstoredb: marshal config: %w", err)
@@ -143,10 +164,6 @@ func (s *Store) Upsert(ctx context.Context, rec childstore.ChildRecord) error {
 		return fmt.Errorf("childstoredb: marshal labels: %w", err)
 	}
 
-	sql := upsertSQL
-	if rec.RefuseIfClosed {
-		sql = upsertLiveSQL
-	}
 	tag, err := s.pool.Exec(ctx, sql,
 		rec.ChildID, nullString(rec.ConversationID), nullString(rec.OwnerUserID),
 		rec.Kind, rec.Name, rec.Cwd, rec.ConfigDir,
@@ -166,7 +183,10 @@ func (s *Store) Upsert(ctx context.Context, rec childstore.ChildRecord) error {
 		}
 		return fmt.Errorf("childstoredb: upsert %s: %w", rec.ChildID, err)
 	}
-	if rec.RefuseIfClosed && tag.RowsAffected() == 0 {
+	if tag.RowsAffected() == 0 {
+		if !rec.RefuseIfClosed || rec.Labels[childstore.DarajaLaunchLabel] != "" {
+			return fmt.Errorf("childstoredb: child write fenced for %s", rec.ChildID)
+		}
 		// The conflict row exists and DO UPDATE's WHERE refused it: the row is
 		// closed, and this write left it exactly as it found it.
 		return fmt.Errorf("childstoredb: upsert %s: %w", rec.ChildID, childstore.ErrClosed)
@@ -452,7 +472,7 @@ func (s *Store) List(ctx context.Context) ([]childstore.ChildRecord, error) {
 				return nil, fmt.Errorf("childstoredb: decode workspace project for %s: %w", rec.ChildID, err)
 			}
 		}
-		if err := json.Unmarshal(labelsJSON, &rec.Labels); err != nil {
+		if err := decodeChildLabels(labelsJSON, &rec.Labels); err != nil {
 			return nil, fmt.Errorf("childstoredb: decode labels for %s: %w", rec.ChildID, err)
 		}
 		if len(rec.Labels) == 0 {
@@ -484,4 +504,25 @@ func nullTime(t time.Time) any {
 		return nil
 	}
 	return t
+}
+
+func decodeChildLabels(raw []byte, out *map[string]string) error {
+	if err := json.Unmarshal(raw, out); err != nil {
+		var labels map[string]json.RawMessage
+		if json.Unmarshal(raw, &labels) != nil {
+			return err
+		}
+		const mask = "rafiki/daraja-notice-mask"
+		var bits int
+		if labels[mask] == nil || json.Unmarshal(labels[mask], &bits) != nil {
+			return err
+		}
+		labels[mask] = json.RawMessage(fmt.Sprintf("%q", fmt.Sprint(bits)))
+		corrected, marshalErr := json.Marshal(labels)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		return json.Unmarshal(corrected, out)
+	}
+	return nil
 }

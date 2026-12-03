@@ -10,6 +10,14 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
+const DarajaLaunchLabel = "rafiki/daraja-notice-launch"
+const DarajaIntentLabel = "rafiki/daraja-launch-intent"
+
+// IsDaraja recognizes pre-RPC intents as well as historical launched rows.
+func IsDaraja(labels map[string]string) bool {
+	return labels[DarajaLaunchLabel] != "" || labels["rafiki/daraja-pgid"] != ""
+}
+
 // ChildRecord is one child's durable state: the flat columns of
 // conversations.child plus the config blob.
 //

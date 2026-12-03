@@ -420,7 +420,7 @@ func (ps *PostgresStore) OrphanExitedAssigned(ctx context.Context, assignee, dae
 // For daraja, a relay disconnect or an abandoned wait can look like an exit
 // locally, but only a concrete process outcome is evidence for reassignment.
 const eligibleExited = `c.status='exited'
-AND (coalesce(c.labels->>'rafiki/daraja-pgid','')='' OR c.labels->>'rafiki/daraja-exit-confirmed'='true')
+AND (coalesce(nullif(c.labels->>'rafiki/daraja-notice-launch',''),c.labels->>'rafiki/daraja-pgid','')='' OR c.labels->>'rafiki/daraja-exit-confirmed'='true')
 AND (c.closed_at IS NOT NULL OR
  (coalesce(c.daemon_id,'')=$2 AND coalesce(c.labels->>'rafiki/daemon', $2)=$2))
 AND NOT EXISTS (SELECT 1 FROM conversations.conversation_lease l WHERE l.conversation_id=c.conversation_id AND l.expires_at>clock_timestamp())`
@@ -446,7 +446,7 @@ func (ps *PostgresStore) ExitedWithAssignments(ctx context.Context, after, daemo
 		) next WHERE page.n<$3
 	) SELECT p.assignee, EXISTS (SELECT 1 FROM conversations.child c WHERE c.child_id=p.assignee AND `+eligibleExited+`),
      EXISTS (SELECT 1 FROM conversations.child c WHERE c.child_id=p.assignee AND c.closed_at IS NOT NULL
-       AND coalesce(c.labels->>'rafiki/daraja-pgid','')<>'' AND c.labels->>'rafiki/daraja-exit-confirmed' IS DISTINCT FROM 'true')
+       AND coalesce(nullif(c.labels->>'rafiki/daraja-notice-launch',''),c.labels->>'rafiki/daraja-pgid','')<>'' AND c.labels->>'rafiki/daraja-exit-confirmed' IS DISTINCT FROM 'true')
 	FROM page p WHERE p.n>0 ORDER BY p.n`, after, daemon, limit)
 	if err != nil {
 		return nil, err

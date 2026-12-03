@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
@@ -106,7 +107,7 @@ func shouldAutoResume(rec childstore.ChildRecord) bool {
 // A DARAJA-hosted script does not die with its daemon: daraja keeps the
 // process on the executor, keeps re-dialing while the daemon is down, and the
 // script's own SDK calls fail Unavailable during the gap. Its
-// rafiki/daraja-pgid label (stamped at launch, like claude's) is the marker;
+// A daraja intent or legacy PGID label marks remote hosting;
 // such a row is loaded as exited (the same posture a daraja-hosted claude
 // gets), NOT settled — settling "failed (daemon restarted)" toward the parent
 // would be a lie about a process that may still be running.
@@ -115,7 +116,7 @@ func scriptNeedsRestartSettle(rec childstore.ChildRecord, own ownership) bool {
 		rec.Status != "" &&
 		rec.Status != string(protocol.StatusExited) &&
 		own != foreignLive &&
-		rec.Labels["rafiki/daraja-pgid"] == ""
+		!childstore.IsDaraja(rec.Labels)
 }
 
 // ownership is recovery's answer to "may this daemon run this child".
@@ -207,6 +208,11 @@ func recoveryOwnership(rec childstore.ChildRecord, me string, live map[string]bo
 // same executor when IsLive returns true. An unknown mode is pinned, matching
 // workspaceModeOrPinned.
 func recoveryAction(rec childstore.ChildRecord) recoveryPlan {
+	// The daemon may have died after sending Launch but before installing the
+	// wrapper. Do not automatically start another process for this intent.
+	if rec.Labels[childstore.DarajaIntentLabel] == "true" {
+		return planStayExited
+	}
 	if !shouldAutoResume(rec) {
 		return planStayExited
 	}
@@ -320,8 +326,8 @@ func (c *Controller) loadChildren(ctx context.Context) {
 		case foreignLapsed:
 			adopted++
 		}
-		if (own == ownedByMe || (own == unclaimed && c.daemonID == "")) && rec.Labels["rafiki/daraja-pgid"] != "" && rec.Labels[darajaExitConfirmedLabel] != "true" {
-			c.queueDarajaNotice(rec.ChildID, rec.Labels[darajaNoticeLaunchLabel], "daemon restart left its remote launch state unverified; it may be waiting for its executor or a resume", false)
+		if (own == ownedByMe || (own == unclaimed && c.daemonID == "")) && childstore.IsDaraja(rec.Labels) && rec.Labels[darajaExitConfirmedLabel] != "true" {
+			c.tryDarajaNotice(rec.ChildID, rec.Labels[darajaNoticeLaunchLabel], "daemon restart left its remote launch state unverified", inbox.LifecycleBoot, 2)
 		}
 		if c.recoverOneWithStop(rec, live, func(stopped childstore.ChildRecord) {
 			if scriptNeedsRestartSettle(rec, own) {
@@ -504,8 +510,8 @@ func (c *Controller) recoverOneWithStop(rec childstore.ChildRecord, live map[str
 		c.st.Insert(sess)
 		return false
 	}
-	if own == foreignLapsed && rec.Labels["rafiki/daraja-pgid"] != "" {
-		c.queueDarajaNotice(rec.ChildID, rec.Labels[darajaNoticeLaunchLabel], "its remote launch is unverified after daemon ownership changed", false)
+	if own == foreignLapsed && childstore.IsDaraja(rec.Labels) {
+		c.tryDarajaNotice(rec.ChildID, rec.Labels[darajaNoticeLaunchLabel], "its remote launch is unverified after daemon ownership changed", inbox.LifecycleBoot, 2)
 	}
 	plan := recoveryAction(rec)
 	switch plan {

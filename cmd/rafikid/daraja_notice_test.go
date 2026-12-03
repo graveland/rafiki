@@ -3,10 +3,15 @@
 package main
 
 import (
+	"crypto/sha256"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/darajapool"
 	"go.graveland.dev/rafiki/pkg/execpool"
@@ -56,6 +61,24 @@ func TestDarajaCoordinatorNoticeSurvivesBootAndBudgetHold(t *testing.T) {
 	ck.NoError(err)
 	ck.Len(pending, 1, "only the same-owner direct parent gets one notice even for notify=result")
 	ck.Eq(inbox.DarajaNoticeSource, pending[0].Source)
+	rows, err := f.store.List(ctx)
+	ck.NoError(err)
+	for _, row := range rows {
+		if row.ChildID == worker {
+			ck.Eq("1", row.Labels["rafiki/daraja-notice-mask"])
+		}
+	}
+	// Real second boot, with its own childstore and pending resume state.
+	second := newTestController(t)
+	second.children, second.pool, second.tasks, second.daemonID = f.store, f.pool, db, "mine"
+	second.execPoolConn, second.darajaPool = &execpool.Pool{}, &darajapool.Pool{}
+	second.loadChildren(ctx)
+	ck.Eq(1, second.pendingCount())
+	_, loaded := second.st.Get(worker)
+	ck.True(loaded)
+	pending, err = qdb.Pending(ctx, parent)
+	ck.NoError(err)
+	ck.Len(pending, 1)
 
 	// A new controller (no delivery state from the first boot) reads the
 	// durable queue and sends through the normal frame-building/write path.
@@ -69,7 +92,8 @@ func TestDarajaCoordinatorNoticeSurvivesBootAndBudgetHold(t *testing.T) {
 	ck.NoError(err)
 	ck.Len(held, 1)
 	restart.breaches.clear(parent)
-	restart.deliverDarajaNotices(ctx, []string{parent})
+	restart.releaseHeldInbox(parent)
+	waitLifecycleFrame(t, ch, worker)
 	ck.True(hasFrame(ch, "prompt", worker))
 	ck.True(hasFrame(ch, "prompt", "may still be live"))
 	ck.True(hasFrame(ch, "prompt", "not automatically released"))
@@ -78,6 +102,10 @@ func TestDarajaCoordinatorNoticeSurvivesBootAndBudgetHold(t *testing.T) {
 	// snapshot that predates the marker must not create another notice.
 	_, err = f.pool.Exec(ctx, `DELETE FROM conversations.agent_inbox WHERE child_id=$1`, parent)
 	ck.NoError(err)
+	// Historical exited rows with no work do not create boot notices.
+	historical := childstore.ChildRecord{ChildID: "historical", OwnerUserID: f.owner, DaemonID: "mine", Kind: protocol.KindScript, Status: string(protocol.StatusExited), SpawnedAt: time.Now(), Labels: map[string]string{childstore.LabelParent: parent, "rafiki/daraja-pgid": "12345"}}
+	ck.NoError(f.store.Upsert(ctx, historical))
+	second.loadChildren(ctx)
 	ck.NoError(f.ctrl.writeRecord(worker))
 	f.ctrl.onDarajaDisconnect(worker)
 	pending, err = qdb.Pending(ctx, parent)
@@ -86,10 +114,207 @@ func TestDarajaCoordinatorNoticeSurvivesBootAndBudgetHold(t *testing.T) {
 	ck.NoError(f.ctrl.Close(worker))
 	restart.reconcileExitedAssignments(ctx, "")
 	restart.deliverDarajaNotices(ctx, []string{parent})
-	ck.True(hasFrame(ch, "prompt", "closed without a remote stop receipt"))
+	waitLifecycleFrame(t, ch, "closed without a remote stop receipt")
 	work, err := db.List(ctx, tasks.ListFilter{Ledger: &ledger})
 	ck.NoError(err)
 	ck.Len(work, 1)
 	ck.Eq(worker, work[0].Assignee)
 	ck.Eq(tasks.StatusInProgress, work[0].Status)
+}
+
+func TestDarajaIntentFencesRecoveryAndObservations(t *testing.T) {
+	f := newForkFixture(t)
+	c := f.ctrl
+	c.daemonID = "mine"
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	const parent, id = "ownerless-parent", "ownerless-worker"
+	f.child(t, parent, "", "", "", "")
+	// The parent is exited but not closed; this notice must persist for replay.
+	_, err := f.pool.Exec(ctx, `UPDATE conversations.child SET status='exited' WHERE child_id=$1`, parent)
+	ck.NoError(err)
+	req := protocol.SpawnRequest{Kind: protocol.KindClaude, Notify: protocol.NotifyResult, RowLabels: map[string]string{childstore.LabelParent: parent}}
+	ck.NoError(c.beforeDarajaLaunch(req, id, "", "executor", nil)(ctx, [sha256.Size]byte{}))
+	binding, _ := c.takeWorkspaceLabels(id)
+	rec := *binding.darajaIntent
+	first := rec.Labels[darajaNoticeLaunchLabel]
+	_, err = uuid.Parse(first)
+	ck.NoError(err)
+	ck.True(c.beforeDarajaLaunch(req, id, "", "executor", nil)(ctx, [sha256.Size]byte{}) != nil, "fresh collision must refuse")
+	queued, err := f.store.QueueDarajaNotice(ctx, id, "mine", first, "first", inbox.LifecycleUncertain)
+	ck.NoError(err)
+	ck.True(queued)
+	// Simulate the pre-fix numeric mask found during rollout.
+	_, err = f.pool.Exec(ctx, `UPDATE conversations.child SET labels=labels || '{"rafiki/daraja-notice-mask": 1}' WHERE child_id=$1`, id)
+	ck.NoError(err)
+	_, err = f.store.List(ctx)
+	ck.NoError(err)
+	sess := childstore.SessionFromRecord(rec)
+	sess.Status = protocol.StatusExited
+	c.st.Insert(sess)
+	snap := sess.Snapshot()
+	stale := snap
+	stale.OwnerUserID = f.owner
+	ck.True(c.beforeDarajaLaunch(req, id, f.owner, "executor", &stale)(ctx, [sha256.Size]byte{}) != nil, "owner CAS")
+	stale = snap
+	stale.Labels = copyLabels(snap.Labels)
+	stale.Labels[darajaNoticeLaunchLabel] = "not-current"
+	ck.True(c.beforeDarajaLaunch(req, id, "", "executor", &stale)(ctx, [sha256.Size]byte{}) != nil, "generation CAS")
+	ck.NoError(c.beforeDarajaLaunch(req, id, "", "executor", &snap)(ctx, [sha256.Size]byte{}))
+	second := snap.Labels[darajaNoticeLaunchLabel]
+	ck.False(first == second)
+	// Crash at the RPC boundary: no activation write after the new intent.
+	// The old bit must not mask recovery, nor may boot start a second wrapper.
+	c.loadChildren(ctx)
+	ck.Eq(0, c.pendingCount())
+	ck.Eq(0, len(c.cm.LiveIDs()))
+	pending, err := inboxdb.New(f.pool).Pending(ctx, parent)
+	ck.NoError(err)
+	ck.Len(pending, 2)
+	queued, err = f.store.QueueDarajaNotice(ctx, id, "mine", first, "old wrapper", inbox.LifecycleWrapperExit)
+	ck.True(errors.Is(err, inbox.ErrStaleLifecycleObservation))
+	ck.False(queued)
+	// Close wins over stale intents, which cannot reopen the row.
+	ck.NoError(f.store.Delete(ctx, id))
+	ck.True(c.beforeDarajaLaunch(req, id, "", "executor", &snap)(ctx, [sha256.Size]byte{}) != nil, "close CAS")
+	ck.True(f.store.Upsert(ctx, childstore.RecordFromSnapshot(snap)) != nil, "late managed upsert must not reopen a closed row")
+	queued, err = f.store.QueueDarajaNotice(ctx, id, "mine", second, "closed", inbox.LifecycleClosed)
+	ck.NoError(err)
+	ck.True(queued)
+	ck.NoError(f.store.Delete(ctx, parent))
+	f.child(t, "after-parent-close", parent, parent, "", "")
+	queued, err = f.store.QueueDarajaNotice(ctx, "after-parent-close", "", "", "closed parent", inbox.LifecycleLocalResumeFailure)
+	ck.NoError(err)
+	ck.False(queued)
+}
+
+func TestDarajaQuietWrapperExitPreservesResultDuringNoticeFailure(t *testing.T) {
+	for _, mode := range []string{"disconnect", "db-outage", "no-db", "parent-closed"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newForkFixture(t)
+			ck := assert.NewAborting(t)
+			c, clk, cap := killNoticeFixture(t)
+			parent := spawnTestChild(t, c, nil)
+			id := spawnTestChildWithParent(t, c, parent)
+			_, err := c.st.SetLabels(id, map[string]string{"rafiki/daraja-pgid": "777"}, nil)
+			ck.NoError(err)
+			ck.NoError(c.st.Update(id, func(s *childstore.Session) {
+				s.NotifyPolicy = protocol.NotifyResult
+				s.Result = `"synthetic work product"`
+			}))
+			c.children = f.store
+			if mode == "disconnect" || mode == "parent-closed" {
+				ck.NoError(c.writeRecord(parent))
+				ck.NoError(c.writeRecord(id))
+				c.onDarajaDisconnect(id)
+			}
+			if mode == "no-db" {
+				c.children = nil
+			}
+			if mode == "db-outage" {
+				// Closed pool fails both child-row writes and the notice insert. Attach
+				// the same durable accepter to exercise the normal orphan fallback.
+				f.pool.Close()
+				c.evbuf.SetAccepter(c.newInboxQueue(inboxdb.New(f.pool)))
+			}
+			if mode == "parent-closed" {
+				_, err := c.Kill(t.Context(), parent, 0, 0)
+				ck.NoError(err)
+				ck.NoError(c.Close(parent))
+			}
+			_, err = c.Kill(t.Context(), id, 0, 0)
+			ck.NoError(err)
+			clk.Advance(6 * time.Second)
+			batches := cap.batches()
+			if mode == "parent-closed" {
+				ck.Empty(batches)
+				return
+			}
+			ck.Len(batches, 1)
+			joined := strings.Join(batches[0].fragments, " ")
+			ck.StrContains(joined, "wrapper exited")
+			ck.StrContains(joined, "exit code 0")
+			ck.StrContains(joined, "synthetic work product")
+			ck.StrContains(joined, "may still be live")
+			if mode == "disconnect" {
+				pending, err := inboxdb.New(f.pool).Pending(t.Context(), parent)
+				ck.NoError(err)
+				ck.Len(pending, 2, "an earlier disconnect must not consume the wrapper observation bit")
+			}
+		})
+	}
+}
+
+func TestDarajaParentlessExitReachesOperatorMCP(t *testing.T) {
+	c := newTestController(t)
+	ck := assert.NewAborting(t)
+	owner := users.Identity{UserID: uniqueForkName("operator")}
+	ss := newSettleSession(t, "info")
+	mcpSettlements.Add(owner.UserID, ss.ss)
+	t.Cleanup(func() { mcpSettlements.Remove(owner.UserID, ss.ss) })
+	id := spawnOwnedChild(t, c, owner)
+	_, err := c.st.SetLabels(id, map[string]string{"rafiki/daraja-pgid": "12"}, nil)
+	ck.NoError(err)
+	_, err = c.Kill(t.Context(), id, 0, 0)
+	ck.NoError(err)
+	got := waitFor(t, ss.got)
+	ck.StrContains(got, "wrapper exited")
+	ck.StrContains(got, "may still be live")
+}
+
+func TestLifecycleLocalTransientResumeNotice(t *testing.T) {
+	f := newForkFixture(t)
+	ck := assert.NewAborting(t)
+	f.ctrl.daemonID = ""
+	const id, parent = "local-worker", "local-parent"
+	f.child(t, parent, "", "", f.owner, "")
+	f.child(t, id, parent, parent, f.owner, "")
+	rec := childstore.ChildRecord{ChildID: id, Kind: protocol.KindFundi, Status: string(protocol.StatusIdle)}
+	for range 2 {
+		f.ctrl.recoveryResumeFailed(rec, errors.New("synthetic transient failure"))
+	}
+	pending, err := inboxdb.New(f.pool).Pending(t.Context(), parent)
+	ck.NoError(err)
+	ck.Len(pending, 1)
+	ck.StrContains(pending[0].Text, "not a terminal outcome")
+	rows, err := f.store.List(t.Context())
+	ck.NoError(err)
+	for _, row := range rows {
+		if row.ChildID == id {
+			ck.Eq(string(protocol.StatusIdle), row.Status)
+			return
+		}
+	}
+	t.Fatal("missing retryable worker")
+}
+
+func waitLifecycleFrame(t *testing.T, ch *child.Child, text string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for !hasFrame(ch, "prompt", text) {
+		if time.Now().After(deadline) {
+			t.Fatalf("missing lifecycle prompt: %s", text)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestLifecycleStartupProbeTimeoutIsSpecificAndQuiet(t *testing.T) {
+	c, clk, cap := killNoticeFixture(t)
+	parent := spawnTestChild(t, c, nil)
+	id := spawnTestChildWithParent(t, c, parent)
+	ck := assert.NewAborting(t)
+	ck.NoError(c.st.Update(id, func(s *childstore.Session) { s.NotifyPolicy = protocol.NotifyResult }))
+	live, ok := c.cm.Get(id)
+	ck.True(ok)
+	c.noticeStartupProbeTimeout(id, live) // Ready already: no false alarm.
+	clk.Advance(6 * time.Second)
+	ck.Empty(cap.batches())
+	c.noticeStartupProbeTimeout(id, &child.Child{}) // Neither ready nor exited at the deadline.
+	clk.Advance(6 * time.Second)
+	ck.Len(cap.batches(), 1)
+	ck.StrContains(cap.batches()[0].fragments[0], "did not answer its startup readiness probe")
+	ck.StrContains(cap.batches()[0].fragments[0], "may still be working")
+	clk.Advance(time.Minute)
+	ck.Len(cap.batches(), 1, "no second alert for the same missed startup response")
 }

@@ -213,14 +213,15 @@ func (c *Controller) darajaScriptRunner(req protocol.SpawnRequest, childID, owne
 	c.sweepMCPTokensIfDue()
 
 	result, err := darajapool.Launch(c.baseCtx, darajapool.LaunchParams{
-		ExecPool:   c.execPoolConn,
-		Pool:       c.darajaPool,
-		Registry:   c.darajaReg,
-		DialAddr:   c.darajaDialAddr,
-		ExecutorID: exec.ID,
-		ChildID:    childID,
-		Cwd:        req.Cwd,
-		Spec:       spec,
+		BeforeLaunch: c.beforeDarajaLaunch(req, childID, ownerUserID, exec.ID, nil),
+		ExecPool:     c.execPoolConn,
+		Pool:         c.darajaPool,
+		Registry:     c.darajaReg,
+		DialAddr:     c.darajaDialAddr,
+		ExecutorID:   exec.ID,
+		ChildID:      childID,
+		Cwd:          req.Cwd,
+		Spec:         spec,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("launch daraja on executor %s: %w", exec.ID, err)

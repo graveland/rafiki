@@ -638,7 +638,33 @@ func (c *Controller) flushInboxSourceSteer(childID, source string, orphans []inb
 // second frame builder with a hardcoded mode would silently downgrade it to a
 // prompt exactly when the news was urgent enough to interrupt a turn.
 func (c *Controller) deliverOrphans(childID string, orphans []inbox.Inbound) {
-	for _, b := range inbox.Coalesce(orphans, c.inboxBatch) {
+	if len(orphans) == 0 {
+		return
+	}
+	// Serialize storing an outage fallback with budget-release draining, so a
+	// release cannot run just before a held fragment becomes visible to it.
+	c.heldSettleMu.Lock()
+	var deliver []inbox.Inbound
+	_, halted := c.budgetHalted(childID)
+	for _, in := range orphans {
+		if halted && in.Mode == inbox.ModePrompt && in.Source == subagentEventSource {
+			if c.heldSettles == nil {
+				c.heldSettles = make(map[string][]inbox.Inbound)
+			}
+			pending := c.heldSettles[childID]
+			const maxHeld = 64
+			if len(pending) == maxHeld {
+				copy(pending, pending[1:])
+				pending = pending[:maxHeld-1]
+				slog.Warn("eventbuf: oldest non-durable settlement evicted from budget hold", "childId", childID)
+			}
+			c.heldSettles[childID] = append(pending, in)
+		} else {
+			deliver = append(deliver, in)
+		}
+	}
+	c.heldSettleMu.Unlock()
+	for _, b := range inbox.Coalesce(deliver, c.inboxBatch) {
 		// No delivery uuid: an orphan has no row, so an echo could name
 		// nothing. It is delivered and forgotten.
 		frame, err := buildInjectionFrame(b, "", "")
@@ -806,6 +832,9 @@ func (c *Controller) releaseInboxOnExit(childID string) {
 // asking "what happened to the prompt I sent" gets an answer with an ordinal
 // rather than a log line that has already rotated away.
 func (c *Controller) dropInboxForForgotten(childID, reason string) {
+	c.heldSettleMu.Lock()
+	delete(c.heldSettles, childID)
+	c.heldSettleMu.Unlock()
 	if c.inbox == nil {
 		return
 	}
@@ -921,7 +950,13 @@ func (c *Controller) releaseHeldInbox(rootID string) {
 		if snap, ok := c.st.Get(id); !ok || snap.Status == protocol.StatusExited {
 			continue // an exited child's queue is replayed on resume
 		}
+
 		c.replayInbox(ctx, id)
+		c.heldSettleMu.Lock()
+		pending := c.heldSettles[id]
+		delete(c.heldSettles, id)
+		c.heldSettleMu.Unlock()
+		c.deliverOrphans(id, pending)
 	}
 }
 

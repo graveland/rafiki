@@ -346,15 +346,18 @@ func (c *Controller) recoveryResumeFailed(rec childstore.ChildRecord, err error)
 		c.noticeDarajaUncertain(snap, "automatic resume did not complete")
 	}
 	c.dropLease(rec.ChildID)
-	if rec.Labels["rafiki/daraja-pgid"] == "" {
+	if !childstore.IsDaraja(rec.Labels) {
 		// Local threads cannot still be running when the local parent failed
 		// to launch. Preserve the parent's boot retry separately.
 		defer c.endNativeChildrenOfFailedResume(rec.ChildID)
 	}
-	if errors.Is(err, errClaudeResumeTokenMissing) && rec.Labels["rafiki/daraja-pgid"] == "" {
+	if errors.Is(err, errClaudeResumeTokenMissing) && !childstore.IsDaraja(rec.Labels) {
 		slog.Warn("auto-resume definitively refused", "childId", rec.ChildID, "error", err)
 		c.markRecoveryStoppedClaimed(rec)
 		return
+	}
+	if !childstore.IsDaraja(rec.Labels) {
+		c.tryDarajaNotice(rec.ChildID, "", "", inbox.LifecycleLocalResumeFailure, 2)
 	}
 	slog.Warn("auto-resume failed; preserving restart eligibility", "childId", rec.ChildID, "error", err)
 }

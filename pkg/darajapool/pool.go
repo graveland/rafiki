@@ -75,13 +75,14 @@ type Pool struct {
 	// pair; teardown stops holders outside Pool.mu.
 	replay map[string][]fanEvent
 
-	onConnectMu    sync.Mutex
-	onConnect      map[uint64]func(childID string)
-	nextOnConnect  uint64
-	onDisconnectMu sync.Mutex
-	onDisconnect   []func(childID string)
-	onLostMu       sync.Mutex
-	onLost         []func(childID string)
+	onConnectMu        sync.Mutex
+	onConnect          map[uint64]func(childID string)
+	nextOnConnect      uint64
+	onDisconnectMu     sync.Mutex
+	onDisconnect       []func(childID string)
+	onLaunchDisconnect []func(string, [sha256.Size]byte)
+	onLostMu           sync.Mutex
+	onLost             []func(childID string)
 }
 
 // New creates a Pool backed by the given Registry.
@@ -218,7 +219,7 @@ func (p *Pool) disconnect(childID string, lc *liveConn) {
 	gone := p.removeLive(childID, lc)
 	lc.shutdown()
 	if gone {
-		p.FireDisconnect(childID)
+		p.fireDisconnect(childID, lc.digest)
 	}
 }
 
@@ -329,12 +330,26 @@ func (p *Pool) FireConnect(childID string) {
 // FireDisconnect fires all registered OnDisconnect callbacks for childID.
 // Only exported for testing — callers outside the package should exercise
 // the real connection path (HandleConn / UpgradeHandler) instead.
-func (p *Pool) FireDisconnect(childID string) {
+func (p *Pool) FireDisconnect(childID string) { p.fireDisconnect(childID, [sha256.Size]byte{}) }
+
+// OnLaunchDisconnect attributes the observation to the exact disconnected
+// relay even if a new launch replaces it before the callback is invoked.
+func (p *Pool) OnLaunchDisconnect(fn func(string, [sha256.Size]byte)) {
+	p.onDisconnectMu.Lock()
+	defer p.onDisconnectMu.Unlock()
+	p.onLaunchDisconnect = append(p.onLaunchDisconnect, fn)
+}
+
+func (p *Pool) fireDisconnect(childID string, digest [sha256.Size]byte) {
 	p.onDisconnectMu.Lock()
 	fns := p.onDisconnect
+	launchFns := p.onLaunchDisconnect
 	p.onDisconnectMu.Unlock()
 	for _, fn := range fns {
 		fn(childID)
+	}
+	for _, fn := range launchFns {
+		fn(childID, digest)
 	}
 }
 
@@ -446,12 +461,7 @@ func (p *Pool) serve(conn *upgradeconn.Conn, identity relayIdentity) {
 	// be the one above: a second removeLive here would always find the entry
 	// already gone and the callback would never fire.
 	if gone {
-		p.onDisconnectMu.Lock()
-		fns := p.onDisconnect
-		p.onDisconnectMu.Unlock()
-		for _, fn := range fns {
-			fn(childID)
-		}
+		p.fireDisconnect(childID, lc.digest)
 	}
 }
 
