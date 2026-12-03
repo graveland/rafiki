@@ -1214,10 +1214,22 @@ assert row.version == 1, row
 assert c.memory_put("sdk", "note", "sdkmemoryfixture", meta={"test": True},
                     expect_memory_id=row.id, expect_version=row.version).id == row.id
 from unittest.mock import patch
-with patch.object(c, "_call", wraps=c._call) as call:
+with patch.object(c._conn, "call", wraps=c._conn.call) as call:
     assert c.memory_put("sdk", "note", "sdkmemoryfixture", meta={"test": True},
                         expect_version=row.version).id == row.id
-    assert call.call_args.args[0] == "PutMemoryGuarded", call.call_args
+    call.assert_called_once()
+    method, payload, _ = call.call_args.args
+    assert method == "PutMemoryGuarded", method
+    assert payload["expectVersion"] == str(row.version) and "expectMemoryId" not in payload, payload
+    assert call.call_args.kwargs["retry_unavailable"] is False, call.call_args
+try:
+    c.memory_put("sdk", "note", "stale update", expect_version=row.version + 1)
+except ConnectError as exc:
+    assert exc.code == "failed_precondition", exc
+else:
+    raise AssertionError("version-only put accepted a stale version")
+unchanged = c.memory_get("sdk", "note")
+assert (unchanged.id, unchanged.version, unchanged.body) == (row.id, row.version, row.body), unchanged
 try:
     c.memory_put("sdk", "note", "duplicate", expect_version=0)
 except ConnectError as exc:

@@ -68,12 +68,45 @@ func TestMemoryRPCPagedInspectionAndAdmission(t *testing.T) {
 	req.PageToken = page.GetNextPageToken()
 	_, err = call(foreign, req)
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "other owner cannot continue this page")
-	page, err = call(owner, req)
-	ck.NoError(err, "child and user share the owner query")
+	_, err = call(owner, req)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "same owner, different visibility class")
+	changed := proto.CloneOf(req)
+	changed.UnreadSince = nil
+	_, err = call(childToken, changed)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "filter changed")
+	req.Limit = 2
+	page, err = call(childToken, req)
+	ck.NoError(err, "same child may resize the page")
 	ck.Len(page.GetMemories(), 1)
 	ck.Eq(second.GetId(), page.GetMemories()[0].GetId())
 	ck.Eq("", page.GetNextPageToken())
 	ck.Nil(page.GetMemories()[0].GetReadAt())
+	// A real identity anchor under the queried prefix is visible only on Control
+	// as a named human. Use an ordinary first row as the cursor boundary.
+	anchor := putPagingIdentity(t, d, owner, "demo")
+	ordinary := put(owner, "projects.demo", "first", stale)
+	visibility := &pb.MemoryTreeRequest{Path: "projects.demo", Limit: 1}
+	visible, err := call(owner, visibility)
+	ck.NoError(err)
+	ck.Len(visible.GetMemories(), 1)
+	ck.Eq(ordinary.GetId(), visible.GetMemories()[0].GetId())
+	ck.NotEq("", visible.GetNextPageToken())
+	visibility.PageToken = visible.GetNextPageToken()
+	_, err = call(foreign, visibility)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "different human owner")
+	_, err = call(childToken, visibility)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "human cursor refused to same-owner child")
+	visible, err = call(owner, visibility)
+	ck.NoError(err)
+	ck.Len(visible.GetMemories(), 1)
+	ck.Eq(anchor.GetId(), visible.GetMemories()[0].GetId())
+	ck.Eq("", visible.GetNextPageToken())
+	visibility.PageToken = ""
+	visible, err = call(childToken, visibility)
+	ck.NoError(err)
+	ck.Len(visible.GetMemories(), 1)
+	ck.Eq(ordinary.GetId(), visible.GetMemories()[0].GetId())
+	ck.Eq("", visible.GetNextPageToken(), "anchor is absent from child results")
 	for _, bad := range []*pb.MemoryTreeRequest{
 		{Path: "paged", PageToken: "bad"}, {Path: "paged", Limit: 201},
 		{Path: "paged", UnverifiedSince: &timestamppb.Timestamp{Seconds: 253402300800}},
@@ -290,6 +323,15 @@ func TestMemoryMCPOutlineSQLCountOwnerAndDepth(t *testing.T) {
 	ck.True(strings.HasSuffix(text, fmt.Sprintf("(%d more memories under outline; call memory_tree on a narrower path or use memory_paths)", 2101-kept)))
 }
 
+func putPagingIdentity(t *testing.T, d *daemon, owner, slug string) *pb.MemoryRow {
+	t.Helper()
+	res, err := d.connectClient().PutProjectIdentity(t.Context(), authorize(owner, connect.NewRequest(&pb.PutProjectIdentityRequest{
+		Slug: slug, Dirs: []string{"*:/fixture/demo"},
+	})))
+	assert.NewAborting(t).NoError(err)
+	return res.Msg.GetMemory()
+}
+
 func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck := assert.NewAborting(t)
 	d, dumps := bootMCPChildDaemon(t)
@@ -346,10 +388,19 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.Eq(deep.GetUpdatedAt().AsTime(), branch.GetUpdatedAt().AsTime())
 	ck.NotEq("", first.GetNextPageToken())
 	req.PageToken = first.GetNextPageToken()
-	_, err = call(foreign, req)
-	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	_, err = call(owner, req)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "same owner, different visibility class")
+	for _, changed := range []*pb.MemoryPathsRequest{
+		{Prefix: "p.a", Children: true, IncludeMemories: true},
+		{Prefix: "p", Children: true},
+		{Prefix: "p", Depth: 1},
+	} {
+		changed.PageToken = req.PageToken
+		_, err = call(childToken, changed)
+		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "cursor cannot change query: %v", changed)
+	}
 	req.Limit = 2
-	second, err := call(owner, req)
+	second, err := call(childToken, req)
 	ck.NoError(err)
 	ck.Len(second.GetPaths(), 1)
 	ck.Eq("p.b", second.GetPaths()[0].GetPath())
@@ -358,7 +409,7 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.Eq("preview", second.GetMemories()[0].GetBody())
 	ck.NotEq("", second.GetNextPageToken())
 	req.PageToken = second.GetNextPageToken()
-	end, err := call(owner, req)
+	end, err := call(childToken, req)
 	ck.NoError(err)
 	ck.Empty(end.GetPaths())
 	ck.Len(end.GetMemories(), 1)
@@ -375,12 +426,37 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.Eq(direct.GetId(), mixed.GetMemories()[0].GetId())
 	ck.NotEq("", mixed.GetNextPageToken())
 	req.PageToken = mixed.GetNextPageToken()
+	_, err = call(foreign, req)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "different human owner")
+	_, err = call(childToken, req)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "human cursor refused to same-owner child")
 	leafPage, err := call(owner, req)
 	ck.NoError(err)
 	ck.Empty(leafPage.GetPaths())
 	ck.Len(leafPage.GetMemories(), 1)
 	ck.Eq(last.GetId(), leafPage.GetMemories()[0].GetId())
 	ck.Eq("", leafPage.GetNextPageToken())
+
+	anchor := putPagingIdentity(t, d, owner, "demo")
+	note := put(owner, "projects.demo", "note")
+	put(owner, "projects.demo.notes", "nested")
+	for _, actor := range []struct {
+		token string
+		ids   []string
+	}{{owner, []string{anchor.GetId(), note.GetId()}}, {childToken, []string{note.GetId()}}} {
+		level, err := call(actor.token, &pb.MemoryPathsRequest{Prefix: "projects", Children: true})
+		ck.NoError(err)
+		ck.Len(level.GetPaths(), 1)
+		ck.Eq("projects.demo", level.GetPaths()[0].GetPath())
+		ck.Eq(int32(len(actor.ids)+1), level.GetPaths()[0].GetMemories(), "anchor affects the human aggregate only")
+		leaves, err := call(actor.token, &pb.MemoryPathsRequest{Prefix: "projects.demo", Children: true, IncludeMemories: true})
+		ck.NoError(err)
+		ck.Len(leaves.GetMemories(), len(actor.ids))
+		for i, id := range actor.ids {
+			ck.Eq(id, leaves.GetMemories()[i].GetId())
+		}
+		ck.Eq("", leaves.GetNextPageToken())
+	}
 
 	legacy, err := call(owner, &pb.MemoryPathsRequest{Prefix: "p"})
 	ck.NoError(err)

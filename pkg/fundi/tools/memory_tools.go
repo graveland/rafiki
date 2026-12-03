@@ -589,7 +589,7 @@ func memoryDeleteTreeBlueprint() Tool {
 		ExpectCount *int32 `json:"expect_count"`
 	}
 	return memoryBlueprint[args]{name: name,
-		description: "Tombstone every live memory at or below a path. Call memory_paths with prefix set to the target path and omit depth. It returns counts per stored path, so sum all counts at and below the target and pass the total as expect_count. A mismatch deletes nothing and returns the actual live count.",
+		description: "Tombstone every live memory at or below a path. Child credentials cannot use this tool. A top-level agent needs an ordinary path at least three labels deep and may delete at most 25 live memories, with no cap lift. Protected or pending entries are refused without deletion; an over-cap request does not disclose the actual count. Call memory_paths with prefix set to the target path and omit depth. It returns counts per stored path, so sum all counts at and below the target and pass the total as expect_count. A mismatch deletes nothing and returns the actual live count.",
 		schema: Schema{Type: "object", Properties: []SchemaProperty{
 			{Name: "path", Type: "string", Description: "Path of the subtree to delete."},
 			{Name: "expect_count", Type: "integer", Description: "Expected live memory count, explicitly including zero."},

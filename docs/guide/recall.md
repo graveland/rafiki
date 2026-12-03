@@ -34,7 +34,12 @@ Use `memory_put` for whole replacements, `memory_edit` for exact replacements
 within an entry, and `memory_append` for running notes. Use `memory_verify`
 to confirm an entry is still true, `memory_move` and `memory_copy` to organize
 entries, and `memory_delete` or `memory_delete_tree` to tombstone one entry or
-a subtree. These tools are shared by fundi and the agent MCP face.
+a subtree. These tools are shared by fundi and the agent MCP face, but
+`memory_delete_tree` refuses child credentials. A top-level MCP session with
+a user credential can delete only at an ordinary prefix at least three labels
+deep, with at most 25 live memories and no cap lift. Supply the live
+`expect_count` explicitly. An over-cap refusal does not return a count;
+protected or pending entries prevent deletion.
 
 The MCP-only `memory_move_tree` tool is available to top-level sessions
 with a user credential, not child credentials. Pass `source` and

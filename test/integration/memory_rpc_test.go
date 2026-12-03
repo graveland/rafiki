@@ -19,6 +19,8 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/recall"
 )
 
 func TestMemoryRPCAdmission(t *testing.T) {
@@ -122,14 +124,6 @@ func TestMemoryRPCAdmission(t *testing.T) {
 			_, err := c.MoveMemory(ctx, authorize(tok, connect.NewRequest(&pb.MoveMemoryRequest{FromPath: "rpc", FromName: "copy", ToPath: "rpc", ToName: "moved"})))
 			return err
 		}},
-		{"DeleteMemoryTree", func(tok string) error {
-			_, err := c.DeleteMemoryTree(ctx, authorize(tok, connect.NewRequest(&pb.DeleteMemoryTreeRequest{Path: "rpc", ExpectCount: new(int32(2))})))
-			return err
-		}},
-		{"DeleteMemories", func(tok string) error {
-			_, err := c.DeleteMemories(ctx, authorize(tok, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: []string{"ignored"}})))
-			return err
-		}},
 	}
 	for _, tc := range calls {
 		t.Run(tc.name, func(t *testing.T) {
@@ -138,6 +132,124 @@ func TestMemoryRPCAdmission(t *testing.T) {
 			ck.NoError(tc.call(childToken), "per-child secret admitted")
 		})
 	}
+	seed := func(t *testing.T, owner, path, name string) string {
+		t.Helper()
+		res, err := c.PutMemory(ctx, authorize(owner, connect.NewRequest(&pb.PutMemoryRequest{Path: path, Name: name, Body: "ordinary fixture"})))
+		assert.NewAborting(t).NoError(err)
+		return res.Msg.GetMemory().GetId()
+	}
+	get := func(owner, path, name string) (*connect.Response[pb.GetMemoryResponse], error) {
+		return c.GetMemory(ctx, authorize(owner, connect.NewRequest(&pb.GetMemoryRequest{Path: path, Name: name})))
+	}
+	t.Run("DeleteMemoryTree", func(t *testing.T) {
+		a := assert.NewAborting(t)
+		const path = "rpc.delete.tree"
+		ids := []string{seed(t, token, path, "first"), seed(t, token, path+".nested", "second")}
+		foreign := seed(t, other, path, "first")
+		stream, err := c.WatchTree(ctx, authorize(token, connect.NewRequest(&pb.WatchTreeRequest{Prefix: path})))
+		a.NoError(err)
+		defer stream.Close()
+		a.Eq("1", stream.ResponseHeader().Get(protocol.WatchTreeReadyHeader))
+		remove := func(caller string) (*connect.Response[pb.DeleteMemoryTreeResponse], error) {
+			return c.DeleteMemoryTree(ctx, authorize(caller, connect.NewRequest(&pb.DeleteMemoryTreeRequest{Path: path, ExpectCount: new(int32(2))})))
+		}
+		for _, caller := range []string{bootToken, childToken} {
+			res, err := remove(caller)
+			a.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+			a.Nil(res)
+			for _, key := range [][2]string{{path, "first"}, {path + ".nested", "second"}} {
+				_, err := get(token, key[0], key[1])
+				a.NoError(err)
+			}
+		}
+		// A committed update must be the first event, not a denied delete notification.
+		putRecallMemory(t, c, ctx, token, path, "first", "watch barrier")
+		a.True(stream.Receive(), "watch stream ended: %v", stream.Err())
+		a.Eq("first", stream.Msg().GetName())
+		a.Eq("watch barrier", stream.Msg().GetFirstLine())
+		res, err := remove(token)
+		a.NoError(err)
+		a.Nil(res.Msg.ActualCount)
+		a.Eq(int32(2), res.Msg.GetDeleted())
+		batch := res.Msg.GetBatchId()
+		a.NotEq("", batch)
+		trash, err := c.ListMemoryTrash(ctx, authorize(token, connect.NewRequest(&pb.ListMemoryTrashRequest{BatchId: &batch})))
+		a.NoError(err)
+		a.Len(trash.Msg.GetEntries(), 2)
+		seen := make(map[string]bool)
+		for _, entry := range trash.Msg.GetEntries() {
+			seen[entry.GetId()] = true
+		}
+		for _, id := range ids {
+			a.True(seen[id], "row %s was not in the resulting batch", id)
+		}
+		untouched, err := get(other, path, "first")
+		a.NoError(err)
+		a.Eq(foreign, untouched.Msg.GetMemory().GetId())
+	})
+	t.Run("DeleteMemories", func(t *testing.T) {
+		a := assert.NewAborting(t)
+		const path = "rpc.bulk"
+		id := seed(t, token, path, "note")
+		foreign := seed(t, other, path, "note")
+		sibling := seed(t, token, path, "sibling")
+		remove := func(caller string, ids []string, lift bool) (*connect.Response[pb.DeleteMemoriesResponse], error) {
+			return c.DeleteMemories(ctx, authorize(caller, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: ids, LiftCaps: &lift})))
+		}
+		same := []string{id, id}
+		_, err := remove(bootToken, same, false)
+		a.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+		res, err := remove(childToken, same, false)
+		a.NoError(err)
+		a.Eq(int32(1), res.Msg.GetDeleted(), "duplicate IDs count once")
+		batch := res.Msg.GetBatchId()
+		a.NotEq("", batch)
+		pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+		defer pool.Close()
+		var actor, ownerID, deletedBy, storedBatch string
+		a.NoError(pool.QueryRow(ctx, `SELECT deleted_by_kind, owner_user_id::text, deleted_by_user::text, delete_batch_id::text
+			FROM conversations.memory WHERE id=$1::uuid AND deleted_at IS NOT NULL`, id).Scan(&actor, &ownerID, &deletedBy, &storedBatch))
+		a.Eq(string(recall.ActorChildAgent), actor)
+		a.NotEq("", ownerID)
+		a.Eq(ownerID, deletedBy)
+		a.Eq(batch, storedBatch)
+		anchor := putPagingIdentity(t, d, token, "bulk")
+		for _, bad := range []string{"ignored", uuid.NewString(), foreign, id, anchor.GetId()} {
+			res, err := remove(childToken, []string{sibling, bad}, false)
+			a.Nil(res)
+			var ce *connect.Error
+			a.True(errors.As(err, &ce), "expected denial, got %v", err)
+			a.Eq(connect.CodePermissionDenied, ce.Code())
+			a.Eq(recall.ErrProtectedMemory.Error(), ce.Message())
+			untouched, err := get(token, path, "sibling")
+			a.NoError(err)
+			a.Eq(sibling, untouched.Msg.GetMemory().GetId())
+		}
+		untouched, err := get(other, path, "note")
+		a.NoError(err)
+		a.Eq(foreign, untouched.Msg.GetMemory().GetId())
+		makeIDs := func(prefix string, n int) []string {
+			ids := make([]string, n)
+			for i := range ids {
+				ids[i] = seed(t, token, path, fmt.Sprintf("%s-%02d", prefix, i))
+			}
+			return ids
+		}
+		res, err = remove(childToken, makeIDs("bounded", 25), false)
+		a.NoError(err)
+		a.Eq(int32(25), res.Msg.GetDeleted())
+		over := makeIDs("over", 26)
+		_, err = remove(childToken, over, false)
+		a.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
+		_, err = remove(childToken, over, true)
+		a.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+		// Strict membership makes this exact success prove all 26 survived both refusals.
+		res, err = remove(token, over, true)
+		a.NoError(err)
+		a.Eq(int32(26), res.Msg.GetDeleted())
+		a.NotEq("", res.Msg.GetBatchId())
+	})
+
 	ck.Eq("edited", childEdit.GetBody())
 	ck.Eq(child, childEdit.GetUpdatedByChildId())
 	got, err := c.GetMemory(ctx, authorize(other, connect.NewRequest(&pb.GetMemoryRequest{Path: "rpc", Name: "note"})))
@@ -372,18 +484,69 @@ func TestMemoryMCPTools(t *testing.T) {
 	ck.Eq(term+"\nedited as user\ntail\ncopy update", moved.GetBody())
 	ck.Eq(fmt.Sprintf("mcp  2 memories  0 tasks  updated %s", moved.GetUpdatedAt().AsTime().UTC().Format(time.RFC3339)), mcpOK(t, sess, "memory_paths", map[string]any{"prefix": "mcp"}))
 	ck.Eq("(no paths under missing)", mcpOK(t, sess, "memory_paths", map[string]any{"prefix": "missing"}))
-	for _, bad := range []map[string]any{{"path": "mcp"}, {"path": "mcp", "expect_count": nil}, {"path": "mcp", "expect_count": -1}} {
-		res, text := mcpCallTool(t, sess, "memory_delete_tree", bad)
+	const deletionPath = "mcp.delete.case"
+	for _, name := range []string{"first", "second"} {
+		putRecallMemory(t, c, ctx, tok, deletionPath, name, "live")
+		putRecallMemory(t, c, ctx, other, deletionPath, name, "foreign")
+	}
+	assertLive := func(token, path, name, body string) {
+		t.Helper()
+		res, err := c.GetMemory(ctx, authorize(token, connect.NewRequest(&pb.GetMemoryRequest{Path: path, Name: name})))
+		ck.NoError(err)
+		ck.Eq(body, res.Msg.GetMemory().GetBody())
+	}
+	for _, bad := range []map[string]any{{"path": deletionPath}, {"path": deletionPath, "expect_count": nil}, {"path": deletionPath, "expect_count": -1}} {
+		res, text := mcpCallTool(t, user, "memory_delete_tree", bad)
 		ck.True(res.IsError, "invalid confirmation accepted: %s", text)
+		ck.StrContains(text, recall.ErrExpectedCount.Error())
 	}
+	res, text := mcpCallTool(t, sess, "memory_delete_tree", map[string]any{"path": deletionPath, "expect_count": 2})
+	ck.True(res.IsError, "child accepted: %s", text)
+	ck.StrContains(text, recall.ErrInvalidScope.Error())
 	deleteTree := func(n int) string {
-		return mcpOK(t, sess, "memory_delete_tree", map[string]any{"path": "mcp", "expect_count": n})
+		return mcpOK(t, user, "memory_delete_tree", map[string]any{"path": deletionPath, "expect_count": n})
 	}
-	ck.Eq("count mismatch under mcp: expected 0, actual 2 live memories; nothing deleted", deleteTree(0))
-	ck.Eq("deleted 2 memories under mcp", deleteTree(2))
-	ck.Eq("count mismatch under mcp: expected 1, actual 0 live memories; nothing deleted", deleteTree(1))
-	ck.Eq("deleted 0 memories under mcp", deleteTree(0))
-	ck.Eq("no memories under mcp", mcpOK(t, sess, "memory_tree", map[string]any{"path": "mcp"}))
+	ck.Eq("count mismatch under mcp.delete.case: expected 0, actual 2 live memories; nothing deleted", deleteTree(0))
+	assertLive(tok, deletionPath, "first", "live")
+	assertLive(tok, deletionPath, "second", "live")
+	ck.Eq("deleted 2 memories under mcp.delete.case", deleteTree(2))
+	ck.Eq("count mismatch under mcp.delete.case: expected 1, actual 0 live memories; nothing deleted", deleteTree(1))
+	ck.Eq("deleted 0 memories under mcp.delete.case", deleteTree(0))
+	ck.Eq("no memories under mcp.delete.case", mcpOK(t, sess, "memory_tree", map[string]any{"path": deletionPath}))
+	assertLive(other, deletionPath, "first", "foreign")
+	assertLive(other, deletionPath, "second", "foreign")
+
+	res, text = mcpCallTool(t, user, "memory_delete_tree", map[string]any{"path": "empty", "expect_count": 1})
+	ck.True(res.IsError, "shallow delete accepted: %s", text)
+	ck.StrContains(text, recall.ErrProtectedMemory.Error())
+	assertLive(tok, "empty", "note", "")
+	shallow, err := c.DeleteMemoryTree(ctx, authorize(tok, connect.NewRequest(&pb.DeleteMemoryTreeRequest{Path: "empty", ExpectCount: new(int32(1))})))
+	ck.NoError(err)
+	ck.Eq(int32(1), shallow.Msg.GetDeleted(), "Control user is a named human, unlike MCP")
+
+	const capPath = "mcp.delete.cap"
+	for i := range 26 {
+		putRecallMemory(t, c, ctx, tok, capPath, fmt.Sprintf("row-%02d", i), "over cap")
+	}
+	for _, count := range []int{0, 26} {
+		res, text = mcpCallTool(t, user, "memory_delete_tree", map[string]any{"path": capPath, "expect_count": count})
+		ck.True(res.IsError, "over-cap deletion accepted or leaked mismatch: %s", text)
+		ck.StrContains(text, recall.ErrLifecycleConflict.Error())
+		ck.NotStrContains(text, "actual")
+		ck.NotStrContains(text, "26")
+	}
+	for i := range 26 {
+		assertLive(tok, capPath, fmt.Sprintf("row-%02d", i), "over cap")
+	}
+
+	const protectedPath = "projects.demo.auto-load"
+	putRecallMemory(t, c, ctx, tok, protectedPath, "instruction", "live protected")
+	// auto-load roots themselves are protected; confirm a refusal against a
+	// real row as well as against the shallow ordinary fixture above.
+	res, text = mcpCallTool(t, user, "memory_delete_tree", map[string]any{"path": protectedPath, "expect_count": 1})
+	ck.True(res.IsError, "protected deletion accepted: %s", text)
+	ck.StrContains(text, recall.ErrProtectedMemory.Error())
+	assertLive(tok, protectedPath, "instruction", "live protected")
 	ck.Eq("foreign", checkRow(other, "note").GetBody())
 	ck.Eq("foreign copy", checkRow(other, "copy").GetBody())
 }
