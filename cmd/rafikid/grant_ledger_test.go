@@ -13,6 +13,10 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
+// These tests exercise delegation, not alias lookup. A concrete model makes
+// agent bootstrap independent of the external model catalog.
+const grantLedgerModel = "anthropic/claude-sonnet-4-5"
+
 // A spawn refused for its executor set must leave the task ledger untouched:
 // the refusal happens before the child exists, so nothing may be assigned.
 func TestRefusedSpawnLeavesTheTaskUnassigned(t *testing.T) {
@@ -29,7 +33,7 @@ func TestRefusedSpawnLeavesTheTaskUnassigned(t *testing.T) {
 
 	sp := newControllerSpawner(c, "c_parent")
 	_, err := sp.Spawn(ctx, tools.SpawnSpec{
-		Prompt: "x", Cwd: t.TempDir(), Model: "anthropic/sonnet-latest",
+		Prompt: "x", Cwd: t.TempDir(), Model: grantLedgerModel,
 		Task: "1", ExecutorSelector: "env=nowhere",
 	})
 	ck.Error(err, "the spawn must be refused")
@@ -139,7 +143,7 @@ func TestSpawnRefusesAnUnknownTaskHandle(t *testing.T) {
 
 	sp := newControllerSpawner(c, "c_parent")
 	got, err := sp.Spawn(ctx, tools.SpawnSpec{
-		Prompt: "x", Cwd: t.TempDir(), Model: "anthropic/sonnet-latest",
+		Prompt: "x", Cwd: t.TempDir(), Model: grantLedgerModel,
 		Task: "2.1",
 	})
 
@@ -163,7 +167,7 @@ func TestSpawnWithAKnownTaskHandleAssignsIt(t *testing.T) {
 
 	sp := newControllerSpawner(c, "c_parent")
 	got, err := sp.Spawn(ctx, tools.SpawnSpec{
-		Prompt: "x", Cwd: t.TempDir(), Model: "anthropic/sonnet-latest", Task: "1",
+		Prompt: "x", Cwd: t.TempDir(), Model: grantLedgerModel, Task: "1",
 	})
 
 	ck.Require().NoError(err, "a known handle must spawn")
@@ -177,7 +181,7 @@ func TestSpawnWithoutATaskIgnoresTheLedger(t *testing.T) {
 	sp := newControllerSpawner(c, "c_parent")
 
 	_, err := sp.Spawn(context.Background(), tools.SpawnSpec{
-		Prompt: "x", Cwd: t.TempDir(), Model: "anthropic/sonnet-latest",
+		Prompt: "x", Cwd: t.TempDir(), Model: grantLedgerModel,
 	})
 
 	assert.NewCollecting(t).NoError(err, "no task handle means nothing to validate")
@@ -202,7 +206,7 @@ func TestSpawnAcceptsANestedTaskHandle(t *testing.T) {
 
 	sp := newControllerSpawner(c, "c_parent")
 	got, err := sp.Spawn(ctx, tools.SpawnSpec{
-		Prompt: "x", Cwd: t.TempDir(), Model: "anthropic/sonnet-latest", Task: "1.1",
+		Prompt: "x", Cwd: t.TempDir(), Model: grantLedgerModel, Task: "1.1",
 	})
 
 	ck.Require().NoError(err, "a nested handle must spawn")
