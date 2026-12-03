@@ -486,31 +486,6 @@ and only a non-`enqueued` status prints anything. `--no-review` is the
 explicit no-op spelling of the default, for scripts that pass a fixed flag
 set.
 
-Closing a Daraja child does not prove its remote execution stopped. Ordinary
-exit/result settlement reports the observed wrapper outcome. Separately, a
-DB-backed daemon can queue a nonterminal uncertainty notice for the same-owner
-direct parent (including ownerless direct lineage), even with `notify=result`.
-No such notice is queued for a top-level child or across owners, or if the
-direct parent is missing or closed. A committed notice stays pending while the
-parent is busy or budget-held; for an exited but resumable parent it waits until
-that parent resumes and can receive it. Queueing is best-effort (at most three
-attempts per observation); recovery can surface uncertainty it sees again, but
-may miss a transient disconnect. Neither wrapper settlement nor the absence
-of a notice is evidence that the remote launch stopped.
-
-A missed five-second startup readiness probe can produce a separate status
-notice; it does not mean the child stopped. Once startup is over, silence from
-a connected child is not a stall signal. Inspect status, logs and the ledger.
-
-The parent coordinator manages its child and tasks using normal authority.
-Without an eligible parent, whoever is coordinating the work should check
-`rafiki list` and the task ledger directly; the ledger shows which assignments
-are still held even if the child no longer appears in the list. Unfinished
-assignments are not automatically released on uncertainty. Do not release or
-reassign work until the prior launch is verified stopped and unable to resume
-and its side effects are reconciled. Escalate only a necessary action beyond
-that authority. See [assignments on remote exit and close](reference/memory-lifecycle.md#assignments-on-remote-exit-and-close).
-
 ## Environment variables
 
 | Variable | Read by | Effect |
@@ -1132,6 +1107,33 @@ UDS-only daemons refuse with a clear diagnostic.
 
 Output format: `child_id=<id> pid=<n> pgid=<n> connected_at=<RFC3339>`
 on stdout; errors go to stderr.
+
+### Closing Daraja children and recovering held assignments
+
+Closing a Daraja child does not prove its remote execution stopped. Ordinary
+exit/result settlement reports the observed wrapper outcome. Separately, a
+DB-backed daemon can queue a nonterminal uncertainty notice for the same-owner
+direct parent (including ownerless direct lineage), even with `notify=result`.
+No such notice is queued for a top-level child or across owners, or if the
+direct parent is missing or closed. A committed notice stays pending while the
+parent is busy or budget-held; for an exited but resumable parent it waits until
+that parent resumes and can receive it. Queueing is best-effort (at most three
+attempts per observation); recovery can surface uncertainty it sees again, but
+may miss a transient disconnect. Neither wrapper settlement nor the absence
+of a notice is evidence that the remote launch stopped.
+
+A missed five-second startup readiness probe can produce a separate status
+notice; it does not mean the child stopped. Once startup is over, silence from
+a connected child is not a stall signal. Inspect status, logs and the ledger.
+
+The parent coordinator manages its child and tasks using normal authority.
+Without an eligible parent, whoever is coordinating the work should check
+`rafiki list` and the task ledger directly; the ledger shows which assignments
+are still held even if the child no longer appears in the list. Unfinished
+assignments are not automatically released on uncertainty. Do not release or
+reassign work until the prior launch is verified stopped and unable to resume
+and its side effects are reconciled. Escalate only a necessary action beyond
+that authority. See [assignments on remote exit and close](reference/memory-lifecycle.md#assignments-on-remote-exit-and-close).
 
 ## `rafiki skills`
 
