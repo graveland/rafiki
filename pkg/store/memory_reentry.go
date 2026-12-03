@@ -18,8 +18,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+const memoryReentryFormat = 2
+
 type protectedRow struct {
-	Owner, ID, Path, Name             string
+	Owner, ID, Path                   string
 	Version, Generation               int64
 	Deleted                           bool
 	BodySHA256, MetaSHA256, RowSHA256 string
@@ -43,7 +45,7 @@ func CaptureMemoryReentry(ctx context.Context, pool *pgxpool.Pool) (MemoryReentr
 	var out MemoryReentrySnapshot
 	// Do not propagate driver/SQL errors: a server error can include row values
 	// or sensitive connection information.
-	failure := errors.New("protected inventory capture failed; check the intended PostgreSQL primary, migration 0084 and maintenance-role access; keep rendering disabled")
+	failure := errors.New("protected inventory capture failed; check the intended PostgreSQL primary, migration 0086 and maintenance-role access; keep rendering disabled")
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return out, failure
@@ -65,13 +67,13 @@ func CaptureMemoryReentry(ctx context.Context, pool *pgxpool.Pool) (MemoryReentr
 	// Hash exact UTF-8 text, canonical stored JSONB text, and all remaining
 	// persisted fields in PostgreSQL. The last hash includes lifecycle stamps,
 	// attribution, pending digest, validation timestamps and derived fields.
-	rows, err := tx.Query(ctx, `SELECT owner_user_id::text, id::text, path::text, name, version, review_generation, deleted_at IS NOT NULL,
+	rows, err := tx.Query(ctx, `SELECT owner_user_id::text, id::text, path::text, version, review_generation, deleted_at IS NOT NULL,
    encode(sha256(convert_to(body,'UTF8')),'hex'),
    encode(sha256(convert_to(meta::text,'UTF8')),'hex'),
    encode(sha256(convert_to(((to_jsonb(m) - ARRAY['body','meta','pending_body']) ||
      jsonb_build_object('pending_sha256',encode(sha256(convert_to(pending_body,'UTF8')),'hex')))::text,'UTF8')),'hex')
  FROM conversations.memory m
- WHERE path <@ 'user.auto-load' OR path ~ 'projects.*{1}.auto-load.*' OR (path ~ 'projects.*{1}' AND name='identity')
+ WHERE path ~ 'user.auto-load.*{1,}' OR path ~ 'projects.*{1}.auto-load.*{1,}' OR path ~ 'projects.*{1}.identity'
  ORDER BY owner_user_id,id`)
 	if err != nil {
 		return out, failure
@@ -79,7 +81,7 @@ func CaptureMemoryReentry(ctx context.Context, pool *pgxpool.Pool) (MemoryReentr
 	out.Rows = make([]protectedRow, 0)
 	for rows.Next() {
 		var r protectedRow
-		if err := rows.Scan(&r.Owner, &r.ID, &r.Path, &r.Name, &r.Version, &r.Generation, &r.Deleted, &r.BodySHA256, &r.MetaSHA256, &r.RowSHA256); err != nil {
+		if err := rows.Scan(&r.Owner, &r.ID, &r.Path, &r.Version, &r.Generation, &r.Deleted, &r.BodySHA256, &r.MetaSHA256, &r.RowSHA256); err != nil {
 			rows.Close()
 			return MemoryReentrySnapshot{}, failure
 		}
@@ -88,7 +90,7 @@ func CaptureMemoryReentry(ctx context.Context, pool *pgxpool.Pool) (MemoryReentr
 	if rows.Err() != nil || tx.Commit(ctx) != nil {
 		return MemoryReentrySnapshot{}, failure
 	}
-	out.Format, out.Count = 1, len(out.Rows)
+	out.Format, out.Count = memoryReentryFormat, len(out.Rows)
 	if !out.valid() {
 		return MemoryReentrySnapshot{}, failure
 	}
@@ -107,7 +109,7 @@ func isReentrySHA(s string) bool {
 
 func (s MemoryReentrySnapshot) valid() bool {
 	cluster, err := strconv.ParseUint(s.Cluster, 10, 64)
-	if s.Format != 1 || err != nil || cluster == 0 || s.Database == "" || s.DatabaseOID == 0 || s.Rows == nil || len(s.Rows) != s.Count {
+	if s.Format != memoryReentryFormat || err != nil || cluster == 0 || s.Database == "" || s.DatabaseOID == 0 || s.Rows == nil || len(s.Rows) != s.Count {
 		return false
 	}
 	prev := ""
@@ -168,7 +170,13 @@ func ReadMemoryReentryBaseline(path, digest string) (MemoryReentrySnapshot, erro
 		return out, failure
 	}
 	data, err := io.ReadAll(f)
-	if err != nil || reentrySHA(data) != digest || json.Unmarshal(data, &out) != nil || !out.valid() {
+	if err != nil || reentrySHA(data) != digest || json.Unmarshal(data, &out) != nil {
+		return MemoryReentrySnapshot{}, failure
+	}
+	if out.Format != 0 && out.Format != memoryReentryFormat {
+		return MemoryReentrySnapshot{}, errors.New("protected baseline format is unsupported; keep rendering disabled and require review of every current protected entry")
+	}
+	if !out.valid() {
 		return MemoryReentrySnapshot{}, failure
 	}
 	// The writer emits one canonical document; reject duplicate JSON fields,

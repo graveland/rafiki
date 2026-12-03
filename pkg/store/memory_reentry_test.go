@@ -16,7 +16,7 @@ func TestMemoryReentryProtectsCompleteSnapshot(t *testing.T) {
 	ctx := t.Context()
 	a := assert.NewAborting(t)
 	db := testPool(t)
-	a.NoError(migrateTo(ctx, db, 84))
+	a.NoError(migrateTo(ctx, db, 86))
 	exec := func(query string, args ...any) { _, err := db.Exec(ctx, query, args...); a.NoError(err) }
 	user := func(name string) string {
 		var id string
@@ -24,21 +24,21 @@ func TestMemoryReentryProtectsCompleteSnapshot(t *testing.T) {
 		return id
 	}
 	one, two := user("first"), user("second")
-	insert := func(owner, path, name string, deleted bool) string {
+	insert := func(owner, path string, deleted bool) string {
 		var id string
-		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta,deleted_at)
-   VALUES ($1,$2,$3,'private-body-é','{"private-field":"private-meta"}',CASE WHEN $4::boolean THEN now() END) RETURNING id::text`, owner, path, name, deleted).Scan(&id))
+		a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,meta,deleted_at)
+   VALUES ($1,$2,'private-body-é','{"private-field":"private-meta"}',CASE WHEN $3::boolean THEN now() END) RETURNING id::text`, owner, path, deleted).Scan(&id))
 		return id
 	}
-	instruction := insert(one, "user.auto-load", "instruction", false)
-	anchor := insert(two, "projects.a", "identity", false)
-	tombstone := insert(one, "projects.b", "identity", true)
-	removed := insert(two, "projects.test.auto-load.more", "remove", true)
-	ordinary := insert(two, "projects.test.nested", "identity", false)
+	instruction := insert(one, "user.auto-load.instruction", false)
+	anchor := insert(two, "projects.a.identity", false)
+	tombstone := insert(one, "projects.b.identity", true)
+	removed := insert(two, "projects.test.auto-load.more.remove", true)
+	ordinary := insert(two, "projects.x.gotchas.identity", false)
 	const pendingText = "private-pending"
 	var pending string
-	a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,pending_body,pending_at,pending_by_kind,review_generation)
-   VALUES ($1,'projects.pending.auto-load','pending','',$2,now(),'top_level_agent',nextval('conversations.memory_review_generation_seq')) RETURNING id::text`, one, pendingText).Scan(&pending))
+	a.NoError(db.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,pending_body,pending_at,pending_by_kind,review_generation)
+   VALUES ($1,'projects.pending.auto-load.pending','',$2,now(),'top_level_agent',nextval('conversations.memory_review_generation_seq')) RETURNING id::text`, one, pendingText).Scan(&pending))
 	capture := func() MemoryReentrySnapshot {
 		s, err := CaptureMemoryReentry(ctx, db)
 		a.NoError(err)
@@ -46,13 +46,20 @@ func TestMemoryReentryProtectsCompleteSnapshot(t *testing.T) {
 	}
 	baseline := capture()
 	a.Eq(5, baseline.Count)
+	a.Eq(memoryReentryFormat, baseline.Format)
+	wantPaths := map[string]string{
+		instruction: "user.auto-load.instruction", anchor: "projects.a.identity", tombstone: "projects.b.identity",
+		removed: "projects.test.auto-load.more.remove", pending: "projects.pending.auto-load.pending",
+	}
 	for _, row := range baseline.Rows {
-		a.False(row.ID == ordinary)
+		a.Eq(wantPaths[row.ID], row.Path)
+		delete(wantPaths, row.ID)
 		if row.ID == instruction {
 			a.Eq(reentrySHA([]byte("private-body-é")), row.BodySHA256)
 			a.Eq(reentrySHA([]byte(`{"private-field": "private-meta"}`)), row.MetaSHA256)
 		}
 	}
+	a.Empty(wantPaths)
 	path := filepath.Join(t.TempDir(), "baseline.json")
 	sum, err := WriteMemoryReentryBaseline(path, baseline)
 	a.NoError(err)
@@ -63,6 +70,7 @@ func TestMemoryReentryProtectsCompleteSnapshot(t *testing.T) {
 	a.Error(err)
 	raw, err := os.ReadFile(path)
 	a.NoError(err)
+	a.NotStrContains(string(raw), `"Name":`)
 	for _, secret := range []string{"private-body", "private-meta", "private-field", pendingText} {
 		a.False(strings.Contains(string(raw), secret))
 	}
@@ -73,8 +81,8 @@ func TestMemoryReentryProtectsCompleteSnapshot(t *testing.T) {
 	changes, err := CompareMemoryReentry(baseline, capture())
 	a.NoError(err)
 	a.Len(changes, 0)
-	// Simulate old-writer changes without relying on bumps to version or date.
-	newAnchor := insert(two, "projects.added", "identity", false)
+	// Mutate protected rows without relying on bumps to version or date.
+	newAnchor := insert(two, "projects.added.identity", false)
 	exec(`UPDATE conversations.memory SET body='replacement' WHERE id=$1`, instruction)
 	exec(`UPDATE conversations.memory SET meta='{"dirs":["private-new-meta"]}' WHERE id=$1`, anchor)
 	exec(`UPDATE conversations.memory SET deleted_at=deleted_at+interval '1 second' WHERE id=$1`, tombstone)
@@ -101,9 +109,9 @@ func TestMemoryReentryProtectsCompleteSnapshot(t *testing.T) {
 func TestMemoryReentryRefusesMissingDuplicateCorruptOrIncompleteBaseline(t *testing.T) {
 	a := assert.NewAborting(t)
 	path := filepath.Join(t.TempDir(), "baseline")
-	row := protectedRow{Owner: "519f4165-839c-4eba-bf57-993e2d028e9f", ID: "0f09db0b-4d2a-47b8-8fce-15c7fdabc8e0", Path: "user.auto-load", Name: "test"}
+	row := protectedRow{Owner: "519f4165-839c-4eba-bf57-993e2d028e9f", ID: "0f09db0b-4d2a-47b8-8fce-15c7fdabc8e0", Path: "user.auto-load.test"}
 	row.BodySHA256, row.MetaSHA256, row.RowSHA256 = reentrySHA(nil), reentrySHA(nil), reentrySHA(nil)
-	single := MemoryReentrySnapshot{Format: 1, Cluster: "123", Database: "scratch", DatabaseOID: 42, Count: 1, Rows: []protectedRow{row}}
+	single := MemoryReentrySnapshot{Format: memoryReentryFormat, Cluster: "123", Database: "scratch", DatabaseOID: 42, Count: 1, Rows: []protectedRow{row}}
 	raw, err := json.Marshal(single)
 	a.NoError(err)
 	digest := reentrySHA(raw)
@@ -115,11 +123,11 @@ func TestMemoryReentryRefusesMissingDuplicateCorruptOrIncompleteBaseline(t *test
 	a.NoError(err)
 	for _, probe := range []struct{ name, contents, digest string }{
 		{"no seal", string(raw), ""},
-		{"modified", strings.Replace(string(raw), `"test"`, `"other"`, 1), digest},
+		{"modified", strings.Replace(string(raw), `"user.auto-load.test"`, `"user.auto-load.other"`, 1), digest},
 		{"truncated", string(raw[:len(raw)-1]), reentrySHA(raw[:len(raw)-1])},
 		{"duplicate row", string(dupRaw), reentrySHA(dupRaw)},
 		{"duplicate field", `{"Count":0,` + string(raw[1:]), reentrySHA([]byte(`{"Count":0,` + string(raw[1:])))},
-		{"missing rows", `{"Format":1,"Cluster":"123","Database":"scratch","DatabaseOID":42,"Count":0}`, reentrySHA([]byte(`{"Format":1,"Cluster":"123","Database":"scratch","DatabaseOID":42,"Count":0}`))},
+		{"missing rows", `{"Format":2,"Cluster":"123","Database":"scratch","DatabaseOID":42,"Count":0}`, reentrySHA([]byte(`{"Format":2,"Cluster":"123","Database":"scratch","DatabaseOID":42,"Count":0}`))},
 	} {
 		t.Run(probe.name, func(t *testing.T) {
 			a := assert.NewAborting(t)
@@ -132,4 +140,15 @@ func TestMemoryReentryRefusesMissingDuplicateCorruptOrIncompleteBaseline(t *test
 	a.NoError(os.Chmod(path, 0644))
 	_, err = ReadMemoryReentryBaseline(path, digest)
 	a.Error(err)
+}
+
+func TestMemoryReentryRefusesFormatOneBaseline(t *testing.T) {
+	a := assert.NewAborting(t)
+	path := filepath.Join(t.TempDir(), "baseline")
+	// An authentic empty inventory is also incompatible across formats.
+	raw := []byte(`{"Format":1,"Cluster":"123","Database":"scratch","DatabaseOID":42,"Count":0,"Rows":[]}`)
+	a.NoError(os.WriteFile(path, raw, 0600))
+	_, err := ReadMemoryReentryBaseline(path, reentrySHA(raw))
+	a.ErrorContains(err, "protected baseline format is unsupported")
+	a.ErrorContains(err, "review of every current protected entry")
 }
