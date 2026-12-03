@@ -84,6 +84,7 @@ func TestProviderLoginFailureRedactsThroughControlIngress(t *testing.T) {
 			creds := newProviderCreds(t.Context(), store, engine, "", chatGPTProviderSet)
 			// Even an unexpected success must not start a public directory fetch.
 			creds.modelsURL = issuer.URL + "/models"
+			creds.modelsClient = issuer.Client()
 			t.Cleanup(creds.Wait)
 			srv := connectapi.NewServer(nil)
 			srv.SetProviderLoginBackend(creds)

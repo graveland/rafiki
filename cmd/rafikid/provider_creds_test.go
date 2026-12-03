@@ -475,6 +475,20 @@ api_key_env = "ANTHROPIC_API_KEY"
 	return func() *providers.Set { return set }
 }
 
+// fixtureModelsTransport answers in-process and never delegates to a network
+// transport. Tests that exercise directory responses can override the client.
+type fixtureModelsTransport struct {
+	requests chan *http.Request
+}
+
+func (f *fixtureModelsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	select {
+	case f.requests <- req.Clone(req.Context()):
+	default:
+	}
+	return &http.Response{StatusCode: http.StatusNotModified, Body: http.NoBody}, nil
+}
+
 // testCreds builds the machinery under test with a cancellable daemon context
 // (so the idle sweep exits) and a millisecond retry delay (so the
 // ErrNotPersisted retry is not a one-second sleep).
@@ -487,6 +501,8 @@ func testCreds(t *testing.T, store providercreds.Store, iss *fakeIssuer, why str
 		auth = iss.engine()
 	}
 	p := newProviderCreds(ctx, store, auth, why, testProviderSet(t))
+	p.modelsURL = "http://127.0.0.1/models"
+	p.modelsClient = &http.Client{Transport: &fixtureModelsTransport{requests: make(chan *http.Request, 1)}}
 	p.retryDelay = time.Millisecond
 	return p
 }
@@ -927,6 +943,14 @@ func TestProviderLoginBindsLoginToOwnerAndStoresCredential(t *testing.T) {
 	store := newFakeCredStore()
 	iss := newFakeIssuer(t)
 	p := testCreds(t, store, iss, "")
+	// Fail before completing a login if the fixture could fall back to a real client.
+	if p.modelsClient == nil {
+		t.Fatal("testCreds must install an in-process model directory transport")
+	}
+	transport, ok := p.modelsClient.Transport.(*fixtureModelsTransport)
+	if !ok {
+		t.Fatal("testCreds must install an in-process model directory transport")
+	}
 
 	begin, err := p.BeginProviderLogin(context.Background(), testOwner, testProvider)
 	c.NoError(err, "BeginProviderLogin")
@@ -956,6 +980,16 @@ func TestProviderLoginBindsLoginToOwnerAndStoresCredential(t *testing.T) {
 	c.Eq("acct_1", stored.AccountID, "stored account id")
 	c.Eq("rotated-refresh", stored.RefreshToken, "stored refresh token")
 	c.Eq(1, store.putCount(), "a completed login is the one path that uses Put")
+
+	select {
+	case req := <-transport.requests:
+		c.Eq("http://127.0.0.1/models", req.URL.Scheme+"://"+req.URL.Host+req.URL.Path, "post-login directory fetch must use the fixture endpoint")
+		c.Eq(http.MethodGet, req.Method)
+		c.Eq("Bearer new-access", req.Header.Get("Authorization"))
+		c.Eq("acct_1", req.Header.Get(chatGPTAccountHeader))
+	case <-time.After(5 * time.Second):
+		t.Fatal("post-login directory fetch did not reach the fixture transport")
+	}
 
 	// A login is single use: replaying the callback answers NotFound too.
 	_, _, err = p.CompleteProviderLogin(context.Background(), testOwner, begin.LoginID, query)
