@@ -988,6 +988,16 @@ fresh session to recover from text already in a saved artifact.
 
 ### Binary rollback and guarded re-entry
 
+`rafikid db memory-reentry capture` writes a JSON baseline with `Format` set
+to `2` and records each protected row's key as its full `path` without a
+separate name field. The protected set covers instruction entries strictly
+below `user.auto-load` and `projects.<slug>.auto-load`, plus the project
+anchors `projects.<slug>.identity`. `memory-reentry check` rejects format 1
+with a `protected baseline format is unsupported` error. Baselines are bound
+to the database and schema and cannot be carried across migration 0086.
+Capture a fresh baseline on the same database and schema that `check` will
+use, after applying 0086 if the cutover crosses it.
+
 This is a manual cutover, not a daemon startup check. Prefer the guarded
 build with rendering disabled. Before any old writer is allowed against the
 same database with 0084 retained:
