@@ -30,8 +30,9 @@ import (
 // analyze and cannot be imported from here.
 
 type analyzeFakeSender struct {
-	calls   int
-	scripts []func(*msg.Request) (*msg.Response, error)
+	calls       int
+	scripts     []func(*msg.Request) (*msg.Response, error)
+	forcedTools []string
 }
 
 func (s *analyzeFakeSender) Send(_ context.Context, req *msg.Request, _ msg.EncodeOptions) (*msg.Response, error) {
@@ -40,6 +41,7 @@ func (s *analyzeFakeSender) Send(_ context.Context, req *msg.Request, _ msg.Enco
 		i = len(s.scripts) - 1
 	}
 	s.calls++
+	s.forcedTools = append(s.forcedTools, req.ForceTool)
 	return s.scripts[i](req)
 }
 
@@ -100,10 +102,11 @@ func testAnalyzeClient(t *testing.T, sender llm.Sender) *llm.Client {
 	t.Helper()
 	// WithDefaultModel is required: the client invents no default model, and
 	// Profile.Defaults() deliberately leaves DetectorModel/DraftModel unset, so
-	// a zero-value Profile resolves its model from this default.
+	// a zero-value Profile resolves its model from this default. Keep it
+	// concrete: a fake sender does not stub catalog lookups for -latest.
 	c, err := llm.NewClient(
 		llm.WithProviderSender("anthropic", sender),
-		llm.WithDefaultModel("anthropic/haiku-latest"),
+		llm.WithDefaultModel("claude-haiku-4-5"),
 	)
 	assert.NewAborting(t).NoError(err, "NewClient")
 	return c
@@ -625,6 +628,24 @@ func TestRunAnalyzeAlwaysEmitsTerminalEventOnCancelledContext(t *testing.T) {
 	}
 }
 
+// requireSuccessfulAnalyze reports the reason before callers inspect the
+// summary: an item/draft failure can still produce a terminal summary.
+func requireSuccessfulAnalyze(t *testing.T, events []agentcli.AnalyzeEvent) *agentcli.Summary {
+	t.Helper()
+	for _, ev := range events {
+		if ev.Kind == agentcli.EventError {
+			t.Fatalf("unexpected analyze error: %v", ev.Err)
+		}
+		if ev.Kind == agentcli.EventProgress && ev.Progress.State == agentcli.StateFailed {
+			t.Fatalf("unexpected failed analyze progress for %q: %s", ev.Progress.ConversationID, ev.Progress.Detail)
+		}
+	}
+	if len(events) == 0 || events[len(events)-1].Kind != agentcli.EventSummary || events[len(events)-1].Summary == nil {
+		t.Fatalf("missing terminal analyze summary: %+v", events)
+	}
+	return events[len(events)-1].Summary
+}
+
 // TestAnalyzeFoldsDraftUsageIntoTotals covers Fix 5: Draft's LLM usage
 // (input/output tokens, cost) must be folded into Summary.Totals alongside
 // Detect's, and recorded on the ranked finding's own Draft — not silently
@@ -646,9 +667,8 @@ func TestAnalyzeFoldsDraftUsageIntoTotals(t *testing.T) {
 		Profile:         &analyze.Profile{DetectorModel: "claude-haiku-4-5"},
 	})
 	c.Require().NoError(err, "Analyze")
-	events := drainEvents(ch)
-	summary := events[len(events)-1].Summary
-	c.Require().NotNil(summary, "no Summary event")
+	summary := requireSuccessfulAnalyze(t, drainEvents(ch))
+	c.EqDeep([]string{"report_findings", "propose_skill_edit"}, sender.forcedTools, "sender call sequence")
 	if len(summary.Ranked) != 1 || summary.Ranked[0].Draft == nil {
 		t.Fatalf("want exactly 1 ranked finding with a Draft attached, got %+v", summary.Ranked)
 	}

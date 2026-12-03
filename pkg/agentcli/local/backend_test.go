@@ -289,10 +289,9 @@ func TestAnalyzeNilPoolCorpusStillWorks(t *testing.T) {
 
 	ch, err := b.Analyze(context.Background(), agentcli.AnalyzeRequest{CorpusDir: dir})
 	c.NoError(err, "Analyze (corpus, nil pool)")
-	events := drainEvents(ch)
-	for _, ev := range events {
-		c.NotEq(agentcli.EventError, ev.Kind, "unexpected EventError: %v", ev.Err)
-	}
-	summary := events[len(events)-1].Summary
-	c.False(summary == nil || summary.Analyzed != 1, "Summary = %+v, want Analyzed=1", summary)
+	summary := requireSuccessfulAnalyze(t, drainEvents(ch))
+	c.Eq(1, summary.Population, "corpus population")
+	c.Eq(1, summary.Analyzed, "analyzed corpus items")
+	c.Eq(0, summary.Failed, "failed corpus items")
+	c.EqDeep([]string{"report_findings"}, sender.forcedTools, "sender call sequence")
 }

@@ -226,14 +226,16 @@ func TestMarkRemovedTwiceKeepsFirstTimestamp(t *testing.T) {
 	r := newRow(t, owner(t))
 	insert(t, s, r)
 
-	first := time.Now().Add(-time.Minute).UTC()
+	// PostgreSQL timestamptz stores microseconds, so use exactly representable instants.
+	first := time.Date(2026, time.January, 2, 3, 4, 5, 123456000, time.UTC)
+	second := first.Add(time.Minute)
 	c.NoError(s.MarkRemoved(ctx, r.ID, first), "first MarkRemoved")
 	got, _, err := s.Get(ctx, r.ID)
 	c.NoError(err, "get after first")
 	c.True(got.RemovedAt != nil && got.RemovedAt.Equal(first), "removed_at = %v, want %v", got.RemovedAt, first)
 
 	// A second call with a later time must not move the tombstone.
-	c.NoError(s.MarkRemoved(ctx, r.ID, time.Now()), "second MarkRemoved")
+	c.NoError(s.MarkRemoved(ctx, r.ID, second), "second MarkRemoved")
 	got, _, err = s.Get(ctx, r.ID)
 	c.NoError(err, "get after second")
 	c.True(got.RemovedAt != nil && got.RemovedAt.Equal(first), "removed_at moved to %v, want %v", got.RemovedAt, first)

@@ -435,25 +435,10 @@ func TestEffectiveLSPConfigPrecedence(t *testing.T) {
 	})
 }
 
-// TestLSPAndToolsWebHelpersSharedAcrossCallSites is the regression guard for
-// finding 15 itself: it proves runAgent (agent.go) and toRuntimeOptions
-// (agent_runtime.go) resolve LSPConfig/ToolsWeb through the same two helpers,
-// rather than through hand-copied implementations that merely happen to agree
-// today. A behavioural test cannot cover this on its own — toRuntimeOptions is
-// callable from a test but runAgent is not (it is a signal- and stdin-driven
-// CLI entrypoint returning an exit code), so the daemon half can be asserted
-// on outputs and the standalone half can only be asserted structurally.
-//
-// This walks the AST rather than grepping the source text: a textual check for
-// the call expression breaks on a local variable rename, on gofmt wrapping the
-// call across lines, or on an added argument, none of which reintroduce the
-// duplication this is meant to catch.
+// Both the standalone fundi runtime and the daemon must use the same helpers,
+// not copies of the resolution rules that merely happen to agree today.
 func TestLSPAndToolsWebHelpersSharedAcrossCallSites(t *testing.T) {
 	c := assert.NewCollecting(t)
-	// resolveModelDefaults/resolveAllowlistOption were added to this list after
-	// the same class of drift recurred: runAgentWithFlags shipped without the
-	// model-declared skills/MCP/context-files resolution that toRuntimeOptions
-	// had, so `rafikid fundi` silently ignored every one of those alias fields.
 	wantCalls := []string{
 		"effectiveLSPConfig",
 		"toolsWebValue",
@@ -462,23 +447,11 @@ func TestLSPAndToolsWebHelpersSharedAcrossCallSites(t *testing.T) {
 	}
 
 	for file, fn := range map[string]string{
-		"agent.go":         "runAgentWithFlags",
+		"agent.go":         "runAgentRuntime",
 		"agent_runtime.go": "toRuntimeOptions",
 	} {
-		parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
-		c.Require().NoError(err, "parse %s", file)
-
-		var body *ast.FuncDecl
-		for _, decl := range parsed.Decls {
-			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Name.Name == fn {
-				body = fd
-				break
-			}
-		}
-		c.Require().NotNil(body, "%s: no func %s; this test needs updating alongside the rename", file, fn)
-
 		called := map[string]bool{}
-		ast.Inspect(body, func(n ast.Node) bool {
+		ast.Inspect(parseFuncBody(t, file, fn), func(n ast.Node) bool {
 			if call, ok := n.(*ast.CallExpr); ok {
 				if ident, ok := call.Fun.(*ast.Ident); ok {
 					called[ident.Name] = true
@@ -488,9 +461,40 @@ func TestLSPAndToolsWebHelpersSharedAcrossCallSites(t *testing.T) {
 		})
 
 		for _, want := range wantCalls {
-			c.False(!called[want], "%s: %s does not call %s; finding 15's duplicated resolution logic is back", file, fn, want)
+			c.True(called[want], "%s: %s must call shared helper %s", file, fn, want)
 		}
 	}
+}
+
+// Pin the stock root used by main, not just the injected startup test seam:
+// the callback handed to the fundi command must be the runtime checked above.
+func TestDefaultCLIUsesStandaloneRuntime(t *testing.T) {
+	c := assert.NewAborting(t)
+	body := parseFuncBody(t, "main.go", "newRootCmd")
+	c.Len(body.List, 1, "stock root must delegate to newRootCmdWithRuntimes")
+	ret, ok := body.List[0].(*ast.ReturnStmt)
+	c.True(ok, "newRootCmd must return newRootCmdWithRuntimes(...)")
+	c.Len(ret.Results, 1, "newRootCmd return expressions")
+	call, ok := ret.Results[0].(*ast.CallExpr)
+	c.True(ok, "newRootCmd must return a call")
+	factory, ok := call.Fun.(*ast.Ident)
+	c.True(ok && factory.Name == "newRootCmdWithRuntimes", "stock root factory")
+	c.Len(call.Args, 2, "daemon and fundi runtime arguments")
+	runtime, ok := call.Args[1].(*ast.Ident)
+	c.True(ok && runtime.Name == "runAgentRuntime", "stock fundi callback must be runAgentRuntime")
+}
+
+func parseFuncBody(t *testing.T, file, name string) *ast.BlockStmt {
+	t.Helper()
+	parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+	assert.NewAborting(t).NoError(err, "parse %s", file)
+	for _, decl := range parsed.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == name {
+			return fn.Body
+		}
+	}
+	t.Fatalf("%s: no func %s; update this test alongside the rename", file, name)
+	return nil
 }
 
 func TestAssembleSkillDirsOmitsTheDefaultConfigDir(t *testing.T) {

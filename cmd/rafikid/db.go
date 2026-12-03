@@ -18,7 +18,7 @@ import (
 func newDbCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "db",
-		Short: "Operate on rafikid's database on this host: psql, backup, restore",
+		Short: "Operate on rafikid's database on this host: psql, backup, restore, memory-reentry",
 		Long: `Verbs that reach rafikid's database from the machine rafikid runs on.
 
 A database has no remote face here: RAFIKI_DB names either a server this host

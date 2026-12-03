@@ -100,14 +100,31 @@ func TestRenderStatsKeepsContentAndStructure(t *testing.T) {
 
 func TestRenderSearchKeepsContentAndStructure(t *testing.T) {
 	c := assert.NewCollecting(t)
-	out := renderToString(t, func(w *bytes.Buffer) { _ = RenderSearch(w, sampleRenderSearch()) })
+	rows := sampleRenderSearch()
+	out := renderToString(t, func(w *bytes.Buffer) { _ = RenderSearch(w, rows) })
 	for _, want := range []string{
 		"Conversations (1)", "conv-abc", "alice", "reviewer", "claude-sonnet-5",
-		"2024-05-17 20:40", "900", "72.7%", "why do the stats disagree",
+		"900", "72.7%", "why do the stats disagree",
 	} {
 		c.StrContains(out, want, "search output missing")
 	}
 	c.True(hasOwnLine(out, "Conversations (1)"), "expected the count line standalone above the table:\n%s", out)
+	col := tableColumnIndex(t, out, "CREATED AT")
+	c.Eq(rows[0].CreatedAt.Local().Format("2006-01-02 15:04"), tableCells(t, out, rows[0].ID)[col], "CREATED AT cell")
+}
+
+func TestRenderSearchConvertsCreatedAtToLocalTime(t *testing.T) {
+	// Keep this top-level test serial: time.Local is process-wide. Use a
+	// fixed offset so this doesn't depend on TZ or installed zoneinfo.
+	original := time.Local
+	t.Cleanup(func() { time.Local = original })
+	time.Local = time.FixedZone("test UTC-06", -6*60*60)
+
+	rows := sampleRenderSearch()
+	rows[0].CreatedAt = time.Date(2024, time.May, 18, 2, 40, 0, 0, time.UTC)
+	out := renderToString(t, func(w *bytes.Buffer) { _ = RenderSearch(w, rows) })
+	col := tableColumnIndex(t, out, "CREATED AT")
+	assert.NewAborting(t).Eq("2024-05-17 20:40", tableCells(t, out, rows[0].ID)[col], "localized CREATED AT cell")
 }
 
 // A finished conversation shows its closed time in the CLOSED column; an open

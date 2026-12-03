@@ -80,7 +80,8 @@ func TestMigrate0080BackfillsScopeAndHandles(t *testing.T) {
 	for _, r := range tasks.AssignHandles(originals) {
 		handles[r.ID] = r.Handle
 	}
-	a.NoError(Migrate(ctx, pool))
+	// Keep the whole-row and down-migration checks on 0080's schema, not head.
+	a.NoError(migrateTo(ctx, pool, 80))
 	for _, w := range want {
 		var scope, handle, owner, old string
 		a.NoError(pool.QueryRow(ctx, `SELECT scope::text,handle::text,owner_user_id::text,
