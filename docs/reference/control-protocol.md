@@ -955,7 +955,7 @@ call at all — and is described under "Owner isolation between users" below.
 | `MemoryPaths` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | List stored paths under `prefix` (empty = owner root), to `depth` (0 = unlimited). Opt in to paging or immediate child aggregates, optionally mixed with direct previews. See [Memory path pages](#memory-path-pages). |
 | `MoveMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Atomically copy the source to an unused destination and tombstone it. Optional `expect_source_id` is a UUID checked against the locked live source; a different or missing source returns `CodeFailedPrecondition` without moving anything. A malformed or empty supplied ID and invalid destinations return `CodeInvalidArgument`. Without the guard, a missing source returns `CodeNotFound`. An occupied destination returns `CodeAlreadyExists`. |
 | `CopyMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Copy the source to an unused destination, leaving the source intact. A missing source is `CodeNotFound`, an invalid destination is `CodeInvalidArgument`, and an occupied destination is `CodeAlreadyExists`. |
-| `DeleteMemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Child credentials receive `PermissionDenied`; the coarse owner-scoped policy is not a grant to delete a tree. Requires a non-empty valid `path` and explicit nonnegative `expect_count` (zero allowed); otherwise `CodeInvalidArgument`. In one transaction, select and lock the caller's live (not tombstoned) rows at or below the path. On a count match, tombstone exactly those rows by ID and return `deleted`. Concurrent inserts outside the selection are not counted or removed. If the request reaches count comparison and the count differs, `deleted` is zero and `actual_count` is present, even when zero; this is a normal RPC response. An over-cap non-human caller is refused before count comparison and receives no `actual_count`. Successful zero deletion has no `actual_count`. The mismatch count is `int64` to represent live counts above the `int32` confirmation range. Guarded same-owner writes serialize on the owner namespace lock. See [Bulk delete admission](#bulk-delete-admission). The count is not a revision token: it cannot detect a same-count change committed before the operation. |
+| `DeleteMemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Child credentials receive `PermissionDenied`; the coarse owner-scoped policy is not a grant to delete a tree. Requires a non-empty valid `path` and explicit nonnegative `expect_count` (zero allowed); otherwise `CodeInvalidArgument`. In one transaction, select and lock the caller's live (not tombstoned) rows at or below the path. On a count match, tombstone exactly those rows by ID and return `deleted`. Concurrent inserts outside the selection are not counted or removed. If count comparison finds a mismatch, or a selected row is removed during lock acquisition for a named-human request, `deleted` is zero and `actual_count` is present, even when zero; this is a normal RPC response and does not alter any rows. A non-human request whose locked selection shrinks is refused without a rechecked count. An over-cap non-human caller is refused before count comparison and receives no `actual_count`. Successful zero deletion has no `actual_count`. The mismatch count is `int64` to represent live counts above the `int32` confirmation range. Guarded same-owner writes serialize on the owner namespace lock. See [Bulk delete admission](#bulk-delete-admission). The count is not a revision token: it cannot detect a same-count change committed before the operation. |
 | `DeleteMemories` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Tombstone the caller's live entries among the supplied IDs and return the number removed. With the lifecycle adapter, missing (including already deleted), malformed, or foreign IDs refuse the entire batch even for a named human. Agents receive the same refusal for protected IDs. See [Bulk delete admission](#bulk-delete-admission) for caps and lift. |
 | `ListPendingMemories` | unary · namedUser | exempt — strict named owner in handler | Page that owner's pending proposals, with both exact bodies and the proof needed to decide. |
 | `ApproveMemory` / `RejectMemory` | unary · namedUser | exempt — strict named owner in handler | Approve or reject one exact proposal. A stale proof must be refreshed and confirmed again, not retried. |
@@ -1338,7 +1338,13 @@ A cap refusal from `DeleteMemories` or `DeleteMemoryTree` is a Connect
 A non-human tree delete checks the cap before comparing `expect_count`, so an
 over-cap request never returns `actual_count`. A named-human tree delete
 compares the count first and can get a count mismatch even above the unlifted
-cap. An over-cap `MoveMemoryTree` returns a normal response with a typed
+cap. If a selected row is tombstoned or moved out while the delete waits for
+row locks, the delete writes nothing: a named human receives `actual_count`
+from the locked selection, and a non-human caller receives
+`FailedPrecondition` (`memory_lifecycle_conflict`) without that count. Inserts
+outside the original selection are not deleted. Require fresh explicit
+confirmation on mismatch; never replay the operation automatically.
+An over-cap `MoveMemoryTree` returns a normal response with a typed
 `MEMORY_CONFLICT_KIND_CAP` entry in `conflicts`, not a Connect error; nothing
 moves.
 
@@ -4702,3 +4708,21 @@ waits for the executor-connection sweep instead of failing outright. A script
 child is settled `failed (daemon restarted)` rather than resumed — its exit is
 its result. Manual `Resume` stays explicit and interactive: it never
 re-submits an interrupted turn.
+
+### Recovering held remote assignments
+
+The daemon only releases unfinished tasks automatically when it can reliably
+prove that the assignee's old launch has stopped and cannot resume. For an
+uncertain Daraja launch, restart and close do not clear the assignments; they
+may remain held indefinitely. A disconnect, missing executor status, a
+reusable PID/PGID, an attempted reap, or an exit notification that can precede
+respawn is not proof. Do not infer a stop from the child disappearing from the
+agent list or from a shutdown response that can race a restart.
+
+An authorized operator must independently identify and verify the complete old
+execution boundary, including descendants and any restart mechanism: it must
+be stopped and unable to resume. If that cannot be established, leave the
+assignments held. Then inspect and reconcile side effects already made by the
+old launch. Review each affected task in its owner-scoped ledger and explicitly
+release unfinished work or complete work verified finished, one task at a time.
+Do not bulk-clear assignments or reassign work based only on daemon state.

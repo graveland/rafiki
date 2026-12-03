@@ -604,7 +604,7 @@ func newMemoryRemoveCmd() *cobra.Command {
 				return memoryLifecycleRefusal(cmd, mode, resp.Msg, err)
 			}
 			if resp.Msg.ActualCount != nil {
-				err := fmt.Errorf("count mismatch: expected %d, actual %d live memories; nothing deleted", expectCount, *resp.Msg.ActualCount)
+				err := fmt.Errorf("count mismatch: expected %d, actual %d live memories; nothing deleted; list the subtree again and confirm a fresh count before retrying", expectCount, *resp.Msg.ActualCount)
 				return memoryLifecycleRefusal(cmd, mode, resp.Msg, err)
 			}
 			return memoryLifecycleReceipt(cmd, mode, resp.Msg, fmt.Sprintf("deleted %d memories", resp.Msg.GetDeleted()), resp.Msg.GetBatchId())

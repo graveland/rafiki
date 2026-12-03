@@ -124,7 +124,13 @@ func (s *memoryLifecycleCLIStub) DeleteMemoryTree(_ context.Context, r *connect.
 		return connect.NewResponse(&pb.DeleteMemoryTreeResponse{Deleted: 1}), nil
 	}
 	s.requests <- r.Msg
-	if r.Msg.GetPath() == "pending" {
+	switch r.Msg.GetPath() {
+	case "count-mismatch":
+		zero := int64(0)
+		return connect.NewResponse(&pb.DeleteMemoryTreeResponse{ActualCount: &zero}), nil
+	case "count-withheld":
+		return nil, rpcreason.Attach(connect.NewError(connect.CodeFailedPrecondition, errors.New("memory lifecycle conflict")), protocol.ErrMemoryLifecycleConflict)
+	case "pending":
 		return connect.NewResponse(&pb.DeleteMemoryTreeResponse{Conflicts: []*pb.MemoryConflict{{Kind: pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_PENDING, Path: "user.auto-load", Name: memoryCLIEscapedName}}}), nil
 	}
 	return connect.NewResponse(&pb.DeleteMemoryTreeResponse{Deleted: 1, BatchId: "deleted"}), nil
@@ -343,6 +349,43 @@ func TestMemoryLifecycleCLIRefusalsKeepStructuredReceipts(t *testing.T) {
 	out, _, err := execMemoryCLI("rm", "-r", "pending", "--expect-count", "1")
 	c.ErrorContains(err, "nothing deleted")
 	c.Eq("", out)
+}
+
+func TestMemoryCLITreeDeleteRequiresFreshConfirmation(t *testing.T) {
+	stub := setupMemoryLifecycleCLI(t, false)
+	c := assert.NewAborting(t)
+	one := int32(1)
+	for _, mode := range []string{"", "-j", "-J"} {
+		args := []string{"rm", "-r", "count-mismatch", "--expect-count", "1"}
+		if mode != "" {
+			args = append(args, mode)
+		}
+		out, _, err := execMemoryCLI(args...)
+		c.ErrorContains(err, "expected 1, actual 0 live memories; nothing deleted")
+		c.ErrorContains(err, "list the subtree again and confirm a fresh count before retrying")
+		if mode == "" {
+			c.Eq("", out)
+		} else {
+			msg := &pb.DeleteMemoryTreeResponse{}
+			c.NoError(protojson.Unmarshal([]byte(out), msg))
+			c.True(msg.ActualCount != nil)
+			c.Eq(int64(0), msg.GetActualCount())
+			c.Eq(int32(0), msg.GetDeleted())
+			c.Eq("", msg.GetBatchId())
+		}
+		expectMemoryCLIRequest(t, stub.requests, &pb.DeleteMemoryTreeRequest{Path: "count-mismatch", ExpectCount: &one})
+		c.Len(stub.requests, 0, "no implicit listing, count acceptance, or retry")
+	}
+
+	out, _, err := execMemoryCLI("-j", "rm", "-r", "count-withheld", "--expect-count", "1")
+	c.ErrorContains(err, "memory lifecycle conflict")
+	c.True(connect.IsWireError(err))
+	c.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
+	c.Eq(protocol.ErrMemoryLifecycleConflict, rpcreason.Reason(err))
+	c.NotStrContains(err.Error(), "actual")
+	c.Eq("", out, "no synthetic count or receipt on a wire refusal")
+	expectMemoryCLIRequest(t, stub.requests, &pb.DeleteMemoryTreeRequest{Path: "count-withheld", ExpectCount: &one})
+	c.Len(stub.requests, 0)
 }
 
 func TestMemoryLifecycleCLIReviewEscapesAndStagedReceipts(t *testing.T) {

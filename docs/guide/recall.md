@@ -100,9 +100,11 @@ memory counts for all returned stored paths at and below that target. The agent 
 per-stored-path counts, not child aggregates. `--expect-count` (tool:
 `expect_count`) is mandatory,
 including when the expected count is zero. The daemon locks and counts the live
-rows, then tombstones exactly those rows in one transaction. Concurrent inserts
-not counted by the selection survive. A mismatch reports the actual count and
-removes nothing. Confirm the new count explicitly before retrying. Tombstones
+rows, then tombstones exactly those rows in one transaction. Inserts outside
+that selection survive. If a selected row is removed while the delete waits
+for the lock, the delete makes no changes. A named-human caller gets the
+rechecked count; a non-human caller gets a conflict without that count. List
+the subtree again and explicitly confirm a fresh count before retrying. Tombstones
 are retained. Recorded delete batches can be inspected and restored as
 described below. Count confirmation is not a snapshot token: a same-count change
 committed before deletion cannot be detected.

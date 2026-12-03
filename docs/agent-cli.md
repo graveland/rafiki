@@ -478,6 +478,12 @@ here. `min_turns` gates when a job DEQUEUES, not at accept, so a
 below-threshold job is skipped silently (no analysis row); `--force`
 re-analyzes conversations that already carry analysis.
 
+Closing a Daraja child does not prove its remote execution stopped. If the
+old launch cannot be proven stopped and unable to resume, its unfinished
+assignments are not automatically released, even after close. They may remain
+held indefinitely. See [recovering held remote assignments](reference/control-protocol.md#recovering-held-remote-assignments)
+before any manual task change.
+
 `rafiki close --review` is the same submission keyed off a close: after each
 close succeeds, that conversation is handed to the review worker with the
 stage left unspecified (the wire default, detect). It is best-effort by
@@ -1356,7 +1362,11 @@ rafiki memory status
 - **`memory delete`** tombstones one ordinary memory. An agent change to an
   instruction key can instead yield a pending receipt. **`memory rm -r`**
   tombstones live memories only if `--expect-count` matches; it does not
-  remove task rows. `--lift-caps` explicitly requests a named-human override.
+  remove task rows. If a selected row is removed concurrently, a named human
+  gets a count mismatch and the command deletes nothing. List the subtree again
+  and confirm a fresh count before retrying; the CLI never retries for you.
+  Inserts outside the original selection are not deleted. `--lift-caps`
+  explicitly requests a named-human override.
 - **`memory render`** previews the interactive profile by default;
   `--preview-child` simulates a child. Repeat `--preview-tool` in either
   profile to set an explicit subset (`--preview-tool=` alone means no tools).
