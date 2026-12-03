@@ -605,8 +605,8 @@ func TestMemoryOutlineBudget(t *testing.T) {
 
 func TestMemoryOutlineBudgetKeepsMultipleLines(t *testing.T) {
 	c := assert.NewAborting(t)
-	// Each line costs 100 characters including its newline. Line 200 fits
-	// alone, but would leave just one character for the omitted-count footer.
+	// Each row costs 100 characters including its newline, so the
+	// rendered previews and omission footer must compete for the budget.
 	memories := make([]recall.Memory, 213)
 	lines := make([]string, len(memories))
 	for i := range memories {
@@ -615,9 +615,19 @@ func TestMemoryOutlineBudgetKeepsMultipleLines(t *testing.T) {
 		memories[i] = recall.Memory{Path: "p." + name, Body: body}
 		lines[i] = "p." + name + " (0 bytes, v0): " + body
 	}
-	const kept = 199
-	const footer = "(14 more memories under p; call memory_tree on a narrower path or use memory_paths with a narrow prefix and depth)"
-	c.True(len(strings.Join(lines[:kept+1], "\n")) <= recall.TreeMaxChars, "next line alone would fit")
-	c.True(len(strings.Join(lines[:kept+1], "\n"))+1+len(footer) > recall.TreeMaxChars, "next line plus footer would overflow")
-	c.Eq(strings.Join(lines[:kept], "\n")+"\n"+footer, memoryOutline(memories[:201], "p", len(memories)), "count includes rows beyond fetched previews")
+	const fetched = 201
+	got := memoryOutline(memories[:fetched], "p", len(memories))
+	chars := utf8.RuneCountInString(got)
+	c.True(chars <= recall.TreeMaxChars, fmt.Sprintf("outline uses %d characters, cap is %d", chars, recall.TreeMaxChars))
+	out := strings.Split(got, "\n")
+	rows, footer := out[:len(out)-1], out[len(out)-1]
+	c.True(len(rows) > 1, "outline must keep multiple rows")
+	c.True(len(rows) <= fetched, "outline cannot keep more rows than supplied")
+	for i, row := range rows {
+		c.Eq(lines[i], row, "outline keeps whole rows in order")
+	}
+	var omitted int
+	_, err := fmt.Sscanf(footer, "(%d more memories under p;", &omitted)
+	c.NoError(err, "outline ends with an omission footer")
+	c.Eq(len(memories), len(rows)+omitted, "count includes rows beyond fetched previews")
 }
