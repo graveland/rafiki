@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -79,13 +80,18 @@ func cliCmd(t *testing.T, d *daemon, args ...string) *exec.Cmd {
 // exactly like cliCmd.
 func cliCmdIn(t *testing.T, d *daemon, configDir string, args ...string) *exec.Cmd {
 	t.Helper()
+	return cliCmdContextIn(context.Background(), t, d, configDir, args...)
+}
+
+func cliCmdContextIn(ctx context.Context, t *testing.T, d *daemon, configDir string, args ...string) *exec.Cmd {
+	t.Helper()
 	if configDir == "" {
 		configDir = t.TempDir()
 	}
 	if d != nil {
 		writeCliProfile(t, configDir, d.socketPath)
 	}
-	cmd := exec.Command(cliBinary(), args...)
+	cmd := exec.CommandContext(ctx, cliBinary(), args...)
 	// XDG_STATE_HOME too: `rafiki create` records the model it spawned into
 	// the client state file, so an un-isolated run writes a remembered model
 	// into the DEVELOPER's real preferences from a test daemon's fixture.

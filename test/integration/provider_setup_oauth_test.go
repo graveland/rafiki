@@ -56,8 +56,12 @@ base_url = "http://127.0.0.1:1/v1"
 	ck.NoError(os.Symlink(rg, filepath.Join(bin, "rg")))
 	const stop = "scratch setup stops before installing the service"
 	ck.NoError(os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nprintf '%s\\n' '"+stop+"' >&2\nexit 42\n"), 0o700))
-	setup := exec.CommandContext(ctx, cliBinary(), "-P", "default", "setup", "--non-interactive")
+	_ = daemonBinary() // setup execs its sibling rafikid for migration; track those build inputs too.
+
+	setup := cliCmdContextIn(ctx, t, nil, home, "-P", "default", "setup", "--non-interactive")
 	setup.Dir = home
+	// setup can install software and persist shell config; give it an
+	// allowlisted environment, not the ordinary CLI fixture inheritance.
 	setup.Env = []string{"PATH=" + bin, "HOME=" + home, "XDG_CONFIG_HOME=" + home,
 		"XDG_DATA_HOME=" + home, "XDG_STATE_HOME=" + home, "XDG_RUNTIME_DIR=" + home,
 		"XDG_CACHE_HOME=" + home, "SHELL=/bin/false", "OTEL_SDK_DISABLED=true"}
