@@ -23,6 +23,8 @@ import (
 // fakePool stands in for *execpool.Pool so selection is testable without a
 // listener, a database or a dialling executor.
 type fakePool struct {
+	// Change live via setLive once background goroutines can read the pool.
+	liveMu  sync.Mutex
 	live    []execpool.LiveExecutor
 	tickets *execpool.TicketRegistry
 	// evicted records each id Evict was called for, so a test can assert a
@@ -71,7 +73,20 @@ type wsRelease struct {
 	workspaceID string
 }
 
-func (f *fakePool) Live() []execpool.LiveExecutor { return f.live }
+func (f *fakePool) Live() []execpool.LiveExecutor {
+	f.liveMu.Lock()
+	defer f.liveMu.Unlock()
+	return f.live
+}
+
+// setLive replaces the live snapshot without changing the pool that owns the
+// child's workspaces. Do not mutate the contents of a published snapshot.
+func (f *fakePool) setLive(live []execpool.LiveExecutor) {
+	f.liveMu.Lock()
+	defer f.liveMu.Unlock()
+	f.live = live
+}
+
 func (f *fakePool) ClientFor(id string) (tools.ExecutorClient, error) {
 	return &stubExecutorClient{}, nil
 }

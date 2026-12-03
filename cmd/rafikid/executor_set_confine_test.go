@@ -68,7 +68,9 @@ func TestChooseForStaysInsideReachable(t *testing.T) {
 		snap, err := spawnFundi(t, c, protocol.SpawnRequest{ParentChildID: "c_parent", Executors: []string{"A", "B"}})
 		ck.Require().NoError(err)
 		ck.NoError(c.st.SetExecutorSet(snap.ChildID, []string{"A", "B", "C"}))
-		c.execPool = &fakePool{live: live}
+		// Simulate executor loss without replacing the pool: the spawned
+		// child's asynchronous teardown may still be releasing workspaces.
+		c.execPool.(*fakePool).setLive(live)
 
 		b := c.binderFor(protocol.SpawnRequest{ParentChildID: "c_parent"}, executorOwner{})
 		reach, err := b.Reachable(snap.ChildID)
