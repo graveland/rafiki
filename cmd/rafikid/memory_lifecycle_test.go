@@ -408,7 +408,7 @@ func TestMemoryLifecycleRefreshSurvivesProcessDeath(t *testing.T) {
 	ck.NoError(err)
 	tx, err := f.pool.Begin(ctx)
 	ck.NoError(err)
-	defer tx.Rollback(context.Background())
+	defer func() { _ = tx.Rollback(context.Background()) }()
 	ck.NoError(memwatchdb.EnlistLifecycleRefresh(ctx, tx, f.owner, "writer", []recall.Change{{Kind: "memory", Path: "projects.crash.notes", Name: "entry"}}))
 	var recipients []string
 	ck.NoError(tx.QueryRow(ctx, `SELECT array_agg(child_id ORDER BY child_id) FROM conversations.agent_inbox`).Scan(&recipients))

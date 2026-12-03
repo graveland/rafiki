@@ -2,10 +2,10 @@ package recalldb
 
 import (
 	"context"
-	"github.com/jackc/pgx/v5"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/tasks"

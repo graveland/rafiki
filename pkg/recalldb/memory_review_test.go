@@ -354,7 +354,7 @@ func TestMemoryLifecycleEmbeddingLockOrder(t *testing.T) {
 	c.NoError(err)
 	holder, err := p.Begin(ctx)
 	c.NoError(err)
-	defer holder.Rollback(context.Background())
+	defer func() { _ = holder.Rollback(context.Background()) }()
 	c.NoError(holdMemoryRow(low)(ctx, holder))
 	var pid int
 	c.NoError(holder.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid))

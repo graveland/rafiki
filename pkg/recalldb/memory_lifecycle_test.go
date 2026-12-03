@@ -94,7 +94,7 @@ func TestMemoryLifecycleNamespaceTimeout(t *testing.T) {
 	c.NoError(err)
 	holder, err := p.Begin(ctx)
 	c.NoError(err)
-	defer holder.Rollback(context.Background())
+	defer func() { _ = holder.Rollback(context.Background()) }()
 	c.NoError(LockMemoryNamespace(ctx, holder, owner))
 	_, _, err = s.DeleteMemoriesLifecycle(ctx, []string{m.ID}, false)
 	c.ErrorIs(err, recall.ErrMemoryWriteTimeout)
@@ -141,7 +141,7 @@ func TestMemoryLifecycleLiftBudgetAndHiddenIDs(t *testing.T) {
 	// Even row lock contention must not identify an otherwise-hidden anchor.
 	holder, err := p.Begin(human)
 	c.NoError(err)
-	defer holder.Rollback(context.Background())
+	defer func() { _ = holder.Rollback(context.Background()) }()
 	c.NoError(holdMemoryRow(anchor.ID)(human, holder))
 	bounded, stop := context.WithTimeout(a, 500*time.Millisecond)
 	defer stop()

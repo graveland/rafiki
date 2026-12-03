@@ -1,13 +1,9 @@
 package main
 
 import (
-	"connectrpc.com/connect"
 	"context"
 	"crypto/sha256"
 	"errors"
-	"go.graveland.dev/rafiki/pkg/darajapb"
-	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
-	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,12 +12,15 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/darajapb"
+	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
 	"go.graveland.dev/rafiki/pkg/darajapool"
+	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/upgradeconn"
-
-	"github.com/multigres/testkit/assert"
 )
 
 // var _ strings.Builder = strings.Builder{} — import guard against unused dep.
