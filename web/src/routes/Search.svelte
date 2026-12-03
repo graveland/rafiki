@@ -179,7 +179,7 @@
       kind: 'recall',
       id: hit.id,
       source: hit.source,
-      title: hit.title !== '' ? hit.title : hit.name,
+      title: hit.title !== '' ? hit.title : hit.path.slice(hit.path.lastIndexOf('.') + 1),
       snippet: hit.snippet,
       conversationId: hit.conversationId,
       conversationName: hit.conversationName,
