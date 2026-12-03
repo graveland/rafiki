@@ -3861,7 +3861,9 @@ exists somewhere). A missing credential is `CodeNotFound` as well, for
 `DeleteProviderCredential` and for a completion that finds nothing stored. The
 mapping is `providerLoginError` (`pkg/connectapi/provider_login.go`): an error
 the daemon already coded keeps its code, and an uncoded one is redacted to
-`CodeInternal`.
+`CodeInternal`. For callback validation and code exchange failures, the daemon
+logs only bounded categories. It does not include the raw callback query,
+issuer-supplied error text or response body, or an exchange or redirect URL.
 
 **Tokens never leave the daemon**: no response field on this plane carries an
 access or refresh token, the credential is stored encrypted (AES-256-GCM,

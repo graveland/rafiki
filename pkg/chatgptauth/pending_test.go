@@ -239,7 +239,7 @@ func TestCompleteIdPError(t *testing.T) {
 		"error=access_denied&error_description=user+said+no")
 	c.Error(err, "Complete with an issuer refusal")
 	c.StrContains(err.Error(), "access_denied")
-	c.StrContains(err.Error(), "user said no")
+	c.NotStrContains(err.Error(), "user said no")
 }
 
 func TestBeginReplacesSameOwnerProvider(t *testing.T) {

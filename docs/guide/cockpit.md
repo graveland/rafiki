@@ -233,7 +233,11 @@ matching evidence, omissions and entry sizes. `/` selects a local checkout,
 `m` sets the machine name used to match directory mappings, `c` cycles
 interactive, child and child-without-tools profiles, and `t` sets an explicit
 subset for the child profile. `p` switches between published text and an
-authorized prospective approval preview. Prospective text stays in the browser;
+authorized prospective approval preview. The cockpit verifies advanced renderer
+support before requesting prospective text, a child profile, or a machine-specific
+mapping. Without acknowledgment it shows no preview for that mode; published
+interactive preview still works without those options.
+Prospective text stays in the browser;
 it is not copied to the input prompt or included in running or resumed agents.
 Use a fresh session for corrected memory. Byte counts come from the daemon,
 not from the wrapped terminal display.

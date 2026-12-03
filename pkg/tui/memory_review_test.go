@@ -39,6 +39,8 @@ type memoryPanelControl struct {
 	moveErr                           error
 	prospectiveText                   string
 	previews                          []*pb.RenderMemoryRequest
+	previewProbes                     []*pb.RenderMemoryRequest
+	previewSupport                    string
 	identity                          *pb.PutProjectIdentityRequest
 	identityErr                       error
 }
@@ -95,7 +97,28 @@ func (s *memoryPanelControl) MoveMemoryTree(_ context.Context, r *connect.Reques
 	return connect.NewResponse(s.moveResult), nil
 }
 func (s *memoryPanelControl) RenderMemory(_ context.Context, r *connect.Request[pb.RenderMemoryRequest]) (*connect.Response[pb.RenderMemoryResponse], error) {
+	if r.Msg.GetSection() == "auto-load" {
+		s.previewProbes = append(s.previewProbes, r.Msg)
+		switch s.previewSupport {
+		case "selector-refused":
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("not a supported selector"))
+		case "selector-ignored":
+			return connect.NewResponse(&pb.RenderMemoryResponse{Text: "unacknowledged probe body"}), nil
+		default:
+			return connect.NewResponse(&pb.RenderMemoryResponse{
+				Text: "probe body must never be displayed", Stats: &pb.MemoryRenderStats{AutoLoadBudgetBytes: 2048},
+			}), nil
+		}
+	}
 	s.previews = append(s.previews, r.Msg)
+	if s.previewSupport != "" {
+		// The legacy empty selector succeeds and silently ignores the opt-ins.
+		stats := &pb.MemoryRenderStats{AutoLoadBudgetBytes: 2048}
+		if s.previewSupport == "render-unacknowledged" && (r.Msg.GetIncludePending() || r.Msg.GetPreviewProfile() != nil) {
+			stats.AutoLoadBudgetBytes = 0
+		}
+		return connect.NewResponse(&pb.RenderMemoryResponse{Text: "legacy live body", Stats: stats}), nil
+	}
 	text := "猫\n"
 	if r.Msg.IncludePending {
 		text = "新\n"
@@ -103,7 +126,7 @@ func (s *memoryPanelControl) RenderMemory(_ context.Context, r *connect.Request[
 			text = s.prospectiveText
 		}
 	}
-	return connect.NewResponse(&pb.RenderMemoryResponse{Text: text, Stats: &pb.MemoryRenderStats{TotalBytes: int64(len(text)), BudgetBytes: 8}}), nil
+	return connect.NewResponse(&pb.RenderMemoryResponse{Text: text, Stats: &pb.MemoryRenderStats{TotalBytes: int64(len(text)), BudgetBytes: 8, AutoLoadBudgetBytes: 2048}}), nil
 }
 func (s *memoryPanelControl) GetMemory(context.Context, *connect.Request[pb.GetMemoryRequest]) (*connect.Response[pb.GetMemoryResponse], error) {
 	return connect.NewResponse(&pb.GetMemoryResponse{Memory: &pb.MemoryRow{MetaJson: `{"dirs":["*: /old"],"remotes":["org/old"]}`}}), nil
@@ -333,6 +356,55 @@ func TestMemoryLifecycleRenderDoesNotInstallDelayedMode(t *testing.T) {
 	runTreeTestCmd(c, treeKey(c, 'c'))
 	a.NotNil(s.previews[3].GetPreviewProfile().GetToolSubset())
 	a.Len(s.previews[3].GetPreviewProfile().GetToolSubset().GetNames(), 0)
+	a.Len(s.previewProbes, 3)
+	a.StrContains(c.View().Content, "child (no tools)")
+	a.NotStrContains(c.View().Content, "probe body must never be displayed")
+}
+
+func TestMemoryLifecycleRenderRefusesUnacknowledgedPreview(t *testing.T) {
+	for _, name := range []string{"selector-refused", "selector-ignored", "render-unacknowledged"} {
+		t.Run(name, func(t *testing.T) {
+			a := assert.NewCollecting(t)
+			s := &memoryPanelControl{previewSupport: name}
+			c := memoryPanelFixture(t, s)
+			runTreeTestCmd(c, treeKey(c, 'B'))
+			a.StrContains(c.View().Content, "Published only | interactive")
+			a.StrContains(c.View().Content, "legacy live body", "ordinary preview still works")
+			refusal := "Could not verify advanced memory preview support"
+			if name == "render-unacknowledged" {
+				refusal = "The daemon did not acknowledge the advanced memory preview"
+			}
+			assertRefused := func() {
+				view := c.View().Content
+				a.StrContains(view, refusal)
+				for _, falsePreview := range []string{"Prospective approval (preview only)", "Published only | child", "child (no tools)", "legacy live body", "probe body"} {
+					a.NotStrContains(view, falsePreview)
+				}
+				a.Nil(treeKey(c, 'y'), "a preview refusal cannot arm a decision")
+			}
+			runTreeTestCmd(c, treeKey(c, 'p'))
+			assertRefused()
+			runTreeTestCmd(c, treeKey(c, 'p'))
+			a.StrContains(c.View().Content, "legacy live body", "can return to published interactive mode")
+			runTreeTestCmd(c, treeKey(c, 'c'))
+			assertRefused()
+			runTreeTestCmd(c, treeKey(c, 'c'))
+			assertRefused()
+			a.Eq(0, s.decideCalls, "preview failures must never trigger a review mutation")
+			a.Len(s.previewProbes, 3)
+			for _, probe := range s.previewProbes {
+				a.Eq("auto-load", probe.GetSection())
+				a.False(probe.GetIncludePending())
+				a.Nil(probe.GetPreviewProfile())
+				a.Nil(probe.GetFacts())
+			}
+			if name == "render-unacknowledged" {
+				a.Len(s.previews, 5)
+			} else {
+				a.Len(s.previews, 2, "do not send advanced requests without a verified probe")
+			}
+		})
+	}
 }
 
 func TestMemoryLifecycleRenderCandidateLine(t *testing.T) {

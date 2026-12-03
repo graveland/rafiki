@@ -182,10 +182,25 @@ func (c *Cockpit) readMemoryPreview() tea.Cmd {
 				req.FactsError = "local project facts unavailable; showing user-only preview"
 			}
 		}
+		needsProbe := req.GetIncludePending() || req.GetPreviewProfile() != nil || req.GetFacts().GetMachineName() != ""
+		if needsProbe {
+			// Same-epoch daemons can ignore additive fields and still send a
+			// successful ordinary render with a nonzero budget. Like the CLI,
+			// require a selector they can't ignore, without opting into data.
+			probe, err := client.RenderMemory(ctx, connect.NewRequest(&pb.RenderMemoryRequest{Section: "auto-load"}))
+			if err != nil || probe.Msg.GetStats().GetAutoLoadBudgetBytes() <= 0 {
+				return func() tea.Cmd {
+					p.status = "Could not verify advanced memory preview support; check the daemon or switch to published interactive mode"
+					return nil
+				}
+			}
+		}
 		r, err := client.RenderMemory(ctx, connect.NewRequest(req))
 		return func() tea.Cmd {
 			if err != nil {
 				p.status = memoryPanelError("Render preview", err)
+			} else if needsProbe && r.Msg.GetStats().GetAutoLoadBudgetBytes() <= 0 {
+				p.status = "The daemon did not acknowledge the advanced memory preview"
 			} else {
 				p.render = r.Msg
 			}
@@ -217,6 +232,11 @@ func memoryPreviewFacts(ctx context.Context, cwd string) (*pb.MemoryProjectFacts
 }
 
 func memoryRenderLines(p *memoryPanel, width int) []string {
+	r := p.render
+	if r == nil {
+		// Desired selectors are not evidence of what the daemon rendered.
+		return nil
+	}
 	mode := "Published only"
 	if p.prospective {
 		mode = "Prospective approval (preview only)"
@@ -227,10 +247,6 @@ func memoryRenderLines(p *memoryPanel, width int) []string {
 	}
 	if p.renderProfile == "child" && p.tools != nil {
 		rows = append(rows, memoryPanelWrap("Child tools: "+strings.Join(p.tools.Names, ", "), width)...)
-	}
-	r := p.render
-	if r == nil {
-		return rows
 	}
 	s := r.GetStats()
 	rows = append(rows, memoryPanelWrap("Project: "+r.GetProject()+" | "+r.GetRule(), width)...)

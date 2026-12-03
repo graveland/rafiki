@@ -115,16 +115,18 @@ func (e *Engine) Complete(ctx context.Context, ownerUserID, loginID, callbackQue
 
 	q, err := url.ParseQuery(callbackQuery)
 	if err != nil {
-		return "", Tokens{}, fmt.Errorf("chatgptauth: malformed login callback query: %w", err)
+		return "", Tokens{}, errors.New("chatgptauth: malformed login callback query")
 	}
-	// The issuer's own refusal, verbatim (truncated). It is an answer, not an
-	// outage: the user declined, or the grant was refused.
-	if idpErr := q.Get("error"); idpErr != "" {
-		msg := "chatgptauth: the issuer refused the login: " + truncate(idpErr, errorTextLimit)
-		if desc := q.Get("error_description"); desc != "" {
-			msg += ": " + truncate(desc, errorTextLimit)
-		}
-		return "", Tokens{}, errors.New(msg)
+	// Callback keys and values are untrusted. Name only known categories;
+	// neither the supplied error code nor its description is safe to print.
+	switch q.Get("error") {
+	case "":
+	case "access_denied":
+		return "", Tokens{}, errors.New("chatgptauth: the issuer refused the login (access_denied)")
+	case "server_error", "temporarily_unavailable":
+		return "", Tokens{}, errors.New("chatgptauth: the login issuer is unavailable")
+	default:
+		return "", Tokens{}, errors.New("chatgptauth: the issuer refused the login")
 	}
 	// Constant-time: state is the anti-CSRF binding between Begin and
 	// Complete, and the callback is reachable by anything that can reach the
@@ -142,13 +144,35 @@ func (e *Engine) Complete(ctx context.Context, ownerUserID, loginID, callbackQue
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, e.http)
 	tok, err := e.cfg.Exchange(ctx, code, oauth2.VerifierOption(pend.verifier))
 	if err != nil {
-		return "", Tokens{}, fmt.Errorf("chatgptauth: authorization code exchange failed: %w", providerhttp.RedactError(err))
+		return "", Tokens{}, safeExchangeError(err)
 	}
 	t, err = tokensFrom(tok)
 	if err != nil {
 		return "", Tokens{}, err
 	}
 	return pend.provider, t, nil
+}
+
+// safeExchangeError discards the original cause. OAuth and HTTP errors can
+// include the issuer's response body or a malformed redirect URL before the
+// origin guard even runs. Only wrap known safe sentinels.
+func safeExchangeError(err error) error {
+	const prefix = "chatgptauth: authorization code exchange failed: "
+	for _, safe := range []error{providerhttp.ErrUnsafeRedirect, context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, safe) {
+			return fmt.Errorf("%s%w", prefix, safe)
+		}
+	}
+	var refused *oauth2.RetrieveError
+	if errors.As(err, &refused) && refused.Response != nil {
+		switch status := refused.Response.StatusCode; {
+		case status >= 400 && status < 500:
+			return errors.New(prefix + "issuer rejected the request")
+		case status >= 500 && status < 600:
+			return errors.New(prefix + "issuer unavailable")
+		}
+	}
+	return errors.New(prefix + "could not obtain a usable token response")
 }
 
 // tokensFrom converts an x/oauth2 token from the code exchange.
