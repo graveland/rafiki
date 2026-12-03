@@ -359,6 +359,15 @@ func TestAppendIsOneStatement(t *testing.T) {
 // parallel: every append races for the same MAX+1, and the unique index plus the
 // retry must still give each event exactly one ordinal, with none dropped.
 func TestAppendStormOnAWidePool(t *testing.T) {
+	appendStorm(t, 1)
+}
+
+func TestAppendStormAcrossTwoPools(t *testing.T) {
+	appendStorm(t, 2)
+}
+
+func appendStorm(t *testing.T, pools int) {
+	t.Helper()
 	c := assert.NewAborting(t)
 	dsn := os.Getenv("RAFIKI_TEST_DSN")
 	if dsn == "" {
@@ -367,23 +376,32 @@ func TestAppendStormOnAWidePool(t *testing.T) {
 	ctx := context.Background()
 	cfg, err := pgxpool.ParseConfig(dsn)
 	c.NoError(err, "parse")
-	cfg.MaxConns = 64
+	cfg.MaxConns = int32(64 / pools)
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	c.NoError(err, "connect")
 	t.Cleanup(pool.Close)
 	c.NoError(store.Migrate(ctx, pool), "migrate")
+	stores := []*eventlogdb.Store{eventlogdb.New(pool)}
+	for range pools - 1 {
+		other, err := pgxpool.NewWithConfig(ctx, cfg.Copy())
+		c.NoError(err, "connect independent pool")
+		t.Cleanup(other.Close)
+		stores = append(stores, eventlogdb.New(other))
+	}
 	child := "c_" + ulid.Make().String()
 	t.Cleanup(func() { _, _ = pool.Exec(ctx, `DELETE FROM conversations.event_log WHERE child_id = $1`, child) })
 
-	s := eventlogdb.New(pool)
 	const publishers = 200
 	const each = 6
 	var wg sync.WaitGroup
+	start := make(chan struct{})
 	errs := make(chan error, publishers)
-	for range publishers {
+	for i := range publishers {
+		s := stores[i%len(stores)]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			<-start
 			for range each {
 				if _, err := s.Append(ctx, child, statusEvent(child, "streaming")); err != nil {
 					errs <- err
@@ -392,6 +410,7 @@ func TestAppendStormOnAWidePool(t *testing.T) {
 			}
 		}()
 	}
+	close(start)
 	wg.Wait()
 	close(errs)
 	for err := range errs {

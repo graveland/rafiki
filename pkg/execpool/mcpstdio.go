@@ -4,6 +4,7 @@ package execpool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -81,14 +82,13 @@ func (t *MCPStdioTransport) Connect(ctx context.Context) (mcp.Connection, error)
 	sctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stream := client.MCPStdio(sctx)
 
-	if err := stream.Send(&executorpb.MCPStdioRequest{
-		Msg: &executorpb.MCPStdioRequest_Start{Start: &executorpb.MCPStdioStart{Name: t.name}},
-	}); err != nil {
-		cancel()
-		return nil, t.dialError(err)
+	// The caller can cancel startup, including a blocked Send, but a
+	// successfully started stream must outlive the caller's dial context.
+	stop := context.AfterFunc(ctx, cancel)
+	first, err := t.start(ctx, stream, mcpStdioStartTimeout)
+	if !stop() && !errors.Is(err, ctx.Err()) {
+		err = errors.Join(err, ctx.Err())
 	}
-
-	first, err := receiveWithTimeout(stream, mcpStdioStartTimeout)
 	if err != nil {
 		cancel()
 		return nil, t.dialError(err)
@@ -187,14 +187,42 @@ func mcpExitStatus(code int, signal string) string {
 	return fmt.Sprintf("exit code %d", code)
 }
 
-// receiveWithTimeout is one Receive bounded by a deadline, so a wedged executor
-// fails a dial instead of hanging it. A timeout is reported as a version gap:
-// an executor that cannot answer at all is either wedged or older than this
-// RPC.
-func receiveWithTimeout(
-	stream *connect.BidiStreamForClient[executorpb.MCPStdioRequest, executorpb.MCPStdioResponse],
-	timeout time.Duration,
-) (*executorpb.MCPStdioResponse, error) {
+type mcpStdioStarter interface {
+	Send(*executorpb.MCPStdioRequest) error
+	Receive() (*executorpb.MCPStdioResponse, error)
+}
+
+func (t *MCPStdioTransport) start(ctx context.Context, stream mcpStdioStarter, timeout time.Duration) (*executorpb.MCPStdioResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sendErr := stream.Send(&executorpb.MCPStdioRequest{
+		Msg: &executorpb.MCPStdioRequest_Start{Start: &executorpb.MCPStdioStart{Name: t.name}},
+	})
+	if sendErr != nil && !errors.Is(sendErr, io.EOF) {
+		return nil, sendErr
+	}
+
+	// Connect can report wrapped EOF from Send when the peer has already
+	// rejected the RPC. Read the status before cancelling the stream; EOF
+	// alone is not a version gap. A failed Send never becomes a successful
+	// start, nor do we resend Start (which may already have reached the peer).
+	first, recvErr := receiveMCPStdioStart(ctx, stream, timeout)
+	if sendErr == nil {
+		return first, recvErr
+	}
+	if connect.IsWireError(recvErr) || connect.CodeOf(recvErr) != connect.CodeUnknown {
+		return nil, recvErr
+	}
+	if recvErr != nil {
+		return nil, fmt.Errorf("%w (receiving startup status: %w)", sendErr, recvErr)
+	}
+	return nil, sendErr
+}
+
+// The caller cancels the stream on failure, unblocking a pending Receive. The
+// buffered result lets that goroutine exit even if the dial already returned.
+func receiveMCPStdioStart(ctx context.Context, stream mcpStdioStarter, timeout time.Duration) (*executorpb.MCPStdioResponse, error) {
 	type result struct {
 		msg *executorpb.MCPStdioResponse
 		err error
@@ -204,13 +232,15 @@ func receiveWithTimeout(
 		msg, err := stream.Receive()
 		ch <- result{msg: msg, err: err}
 	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case r := <-ch:
 		return r.msg, r.err
-	case <-time.After(timeout):
-		// Unblock the pending Receive so the goroutine does not leak.
-		_ = stream.CloseResponse()
-		return nil, fmt.Errorf("no start from the executor within %v (is it wedged, or older than MCPStdio?)", timeout)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, fmt.Errorf("no start from the executor within %v: %w", timeout, context.DeadlineExceeded)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -55,7 +56,10 @@ func New(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
 }
 
-const maxAppendAttempts = 16
+const (
+	maxAppendAttempts = 64
+	maxAppendBackoff  = 64 * time.Millisecond
+)
 
 // Append assigns the next per-child ordinal to ev and returns it.
 //
@@ -64,12 +68,10 @@ const maxAppendAttempts = 16
 // transaction. Two concurrent appends for one child can both compute the same
 // MAX+1; (child_id, ordinal) is unique, so the loser gets a 23505 and retries.
 //
-// A collision costs one more statement, and the window is the length of one
-// INSERT, so even a wide pool of publishers on one child resolves within the
-// retry budget (TestAppendStormOnAWidePool). The append used to be a
-// transaction holding a per-child advisory lock across a read and a write;
-// that window was long enough for a storm to exhaust the budget and drop
-// events, and the lock cost two more round trips per event.
+// Retry only a confirmed ordinal collision, which aborted the INSERT. Never
+// replay a transport failure: the server may already have committed the row.
+// Jitter spreads competing writers over fresh snapshots without changing the
+// uncontended path. The budget mitigates contention, not arbitrary starvation.
 func (s *Store) Append(ctx context.Context, childID string, ev *rafikiv1.Event) (int32, error) {
 	if eventlog.TierOf(ev) != eventlog.TierDurable {
 		return 0, fmt.Errorf("eventlog: refusing to append ephemeral event %q", eventlog.TypeName(ev))
@@ -81,20 +83,45 @@ func (s *Store) Append(ctx context.Context, childID string, ev *rafikiv1.Event) 
 	if err != nil {
 		return 0, fmt.Errorf("eventlog: marshal: %w", err)
 	}
-	var lastErr error
-	for range maxAppendAttempts {
-		ord, err := s.appendOnce(ctx, childID, eventlog.TypeName(ev), payload)
+	typeName := eventlog.TypeName(ev)
+	return appendWithRetry(ctx, func() (int32, error) {
+		return s.appendOnce(ctx, childID, typeName, payload)
+	})
+}
+
+func appendWithRetry(ctx context.Context, attempt func() (int32, error)) (int32, error) {
+	backoff := time.Millisecond
+	for n := 1; ; n++ {
+		if err := ctx.Err(); err != nil {
+			return 0, fmt.Errorf("eventlog: append: %w", err)
+		}
+		ord, err := attempt()
 		if err == nil {
 			return ord, nil
 		}
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			lastErr = err
-			continue
+		if !isOrdinalCollision(err) {
+			return 0, fmt.Errorf("eventlog: append: %w", err)
 		}
-		return 0, fmt.Errorf("eventlog: append: %w", err)
+		if n == maxAppendAttempts {
+			return 0, fmt.Errorf("eventlog: append: contention after %d attempts: %w", n, err)
+		}
+		// Independent jitter in [backoff/2, backoff) avoids lockstep retries.
+		timer := time.NewTimer(backoff/2 + rand.N(backoff/2))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return 0, fmt.Errorf("eventlog: append: %w", ctx.Err())
+		case <-timer.C:
+		}
+		backoff = min(2*backoff, maxAppendBackoff)
 	}
-	return 0, fmt.Errorf("eventlog: append: contention after %d attempts: %w", maxAppendAttempts, lastErr)
+}
+
+func isOrdinalCollision(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505" &&
+		pgErr.SchemaName == "conversations" && pgErr.TableName == "event_log" &&
+		pgErr.ConstraintName == "event_log_pkey"
 }
 
 // appendOnce performs one insert attempt: a single statement, atomic on its own.

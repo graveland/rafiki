@@ -1154,9 +1154,8 @@ func (c *Controller) publishEvent(childID string, ev *rafikiv1.Event) {
 		cancel()
 		endSpan(ord, err)
 		if err != nil {
-			// Best-effort, and deliberately so: a log write must never stop a
-			// turn. The consequence is a hole in one child's ordinal sequence,
-			// which a resuming consumer sees as a gap rather than as silence.
+			// Best-effort: a log write must never stop a turn. A rejected
+			// insert consumes no ordinal; an unrecorded event cannot replay.
 			//
 			// The ordinal is CLEARED rather than left as it came. A capture-built
 			// event carries its CONVERSATION ordinal (eventconv.EventsFromNodes),

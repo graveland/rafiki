@@ -1724,6 +1724,10 @@ answering for a failure on a different session.
 **An executor too old to serve it says so.** An `Unimplemented` answer to
 `MCPStdio` is reported as a version gap naming the executor — not as a broken MCP
 server — so an operator upgrades the laptop rather than debugging a config.
+If Connect returns a wrapped EOF while sending Start, the daemon makes one
+bounded receive to recover the status without resending Start. EOF alone,
+disconnects, and timeouts are not version-gap evidence. The dial context can
+cancel startup; once started, the stream outlives that context.
 
 ## Installing over ssh
 

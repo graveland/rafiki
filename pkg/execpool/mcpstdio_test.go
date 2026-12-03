@@ -4,12 +4,20 @@ package execpool
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"go.graveland.dev/rafiki/pkg/executor"
+	"go.graveland.dev/rafiki/pkg/executorpb"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -40,9 +48,12 @@ func TestMCPStdioTransportRoundTrip(t *testing.T) {
 
 	tr := NewMCPStdioTransport(p, executorID, "fixture")
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-client"}, nil)
-	session, err := client.Connect(context.Background(), tr, nil)
+	dialCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	session, err := client.Connect(dialCtx, tr, nil)
 	c.Require().NoError(err, "Connect")
 	defer session.Close()
+	cancel() // The established session must outlive the dial context.
 
 	tools, err := session.ListTools(context.Background(), nil)
 	c.Require().NoError(err, "ListTools")
@@ -123,4 +134,134 @@ func TestMCPStdioTransportReportsAVersionGap(t *testing.T) {
 	c.StrContains(err.Error(), "does not implement MCPStdio", "error")
 	c.StrContains(err.Error(), "older than this daemon", "error names the cause")
 	c.StrContains(err.Error(), executorID, "error names the executor")
+}
+
+type mcpStartStub struct {
+	send func(*executorpb.MCPStdioRequest) error
+	recv func() (*executorpb.MCPStdioResponse, error)
+}
+
+func (s mcpStartStub) Send(req *executorpb.MCPStdioRequest) error     { return s.send(req) }
+func (s mcpStartStub) Receive() (*executorpb.MCPStdioResponse, error) { return s.recv() }
+
+// Force Connect's documented error sequence without relying on HTTP/2 timing.
+func TestMCPStdioStartRecoversStatusAfterWrappedSendEOF(t *testing.T) {
+	c := assert.NewAborting(t)
+	tr := NewMCPStdioTransport(nil, "exec-old", "fixture")
+	status := connect.NewError(connect.CodeUnimplemented, errors.New("method missing"))
+	calls := 0
+	stream := mcpStartStub{
+		send: func(req *executorpb.MCPStdioRequest) error {
+			calls++
+			c.Eq("fixture", req.GetStart().GetName())
+			return connect.NewError(connect.CodeUnknown, fmt.Errorf("write envelope: %w", io.EOF))
+		},
+		recv: func() (*executorpb.MCPStdioResponse, error) { return nil, status },
+	}
+	_, err := tr.start(t.Context(), stream, time.Second)
+	c.True(errors.Is(err, status), "Receive status must win over Send EOF: %v", err)
+	c.Eq(1, calls, "must not resend Start")
+	c.StrContains(tr.dialError(err).Error(), "executor exec-old does not implement MCPStdio")
+}
+
+func TestMCPStdioStartPreservesTransportAndTimeout(t *testing.T) {
+	for _, kind := range []string{"eof", "cancel", "timeout", "non-EOF send"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := assert.NewAborting(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				tr := NewMCPStdioTransport(nil, "exec-mcp", "fixture")
+				sendErr := fmt.Errorf("write envelope: %w", io.EOF)
+				if kind == "non-EOF send" {
+					sendErr = net.ErrClosed
+				}
+				release := make(chan struct{})
+				defer close(release)
+				receives := 0
+				stream := mcpStartStub{
+					send: func(*executorpb.MCPStdioRequest) error { return sendErr },
+					recv: func() (*executorpb.MCPStdioResponse, error) {
+						receives++
+						switch kind {
+						case "cancel":
+							cancel()
+							<-release
+						case "timeout":
+							<-release
+						}
+						return nil, io.EOF
+					},
+				}
+				start := time.Now()
+				_, err := tr.start(ctx, stream, time.Second)
+				synctest.Wait()
+				c.True(errors.Is(err, sendErr), "lost send failure: %v", err)
+				c.False(strings.Contains(tr.dialError(err).Error(), "does not implement MCPStdio"), "transport failure mislabeled: %v", err)
+				switch kind {
+				case "cancel":
+					c.True(errors.Is(err, context.Canceled), "lost cancellation: %v", err)
+					c.Eq(time.Duration(0), time.Since(start))
+				case "timeout":
+					c.True(errors.Is(err, context.DeadlineExceeded), "lost timeout: %v", err)
+					c.Eq(time.Second, time.Since(start))
+				case "eof":
+					c.Eq(1, receives)
+				case "non-EOF send":
+					c.Eq(0, receives)
+				}
+			})
+		})
+	}
+}
+
+type mcpStartFailureHandler struct {
+	*stubHandler
+	fail func() error
+}
+
+func (h *mcpStartFailureHandler) MCPStdio(context.Context, *connect.BidiStream[executorpb.MCPStdioRequest, executorpb.MCPStdioResponse]) error {
+	return h.fail()
+}
+
+func TestMCPStdioTransportDoesNotMislabelLinkFailures(t *testing.T) {
+	for _, disconnect := range []bool{false, true} {
+		name := "unavailable"
+		if disconnect {
+			name = "disconnected"
+		}
+		t.Run(name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			const executorID = "exec-failing"
+			p := New(newFakeStore(executorID))
+			p.healthInterval = time.Hour
+			linked := make(chan net.Conn, 1)
+			handler := &mcpStartFailureHandler{
+				stubHandler: &stubHandler{executorID: executorID},
+				fail: func() error {
+					if disconnect {
+						_ = (<-linked).Close() // Drop the link before a status can be sent.
+					}
+					return connect.NewError(connect.CodeUnavailable, errors.New("executor unavailable"))
+				},
+			}
+			conn, err := joinViaUpgradeConn(t, p, handler)
+			c.NoError(err, "join")
+			linked <- conn
+			waitFor(t, 5*time.Second, "executor to join", func() bool { return len(p.Live()) == 1 })
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			tr := NewMCPStdioTransport(p, executorID, "fixture")
+			_, err = tr.Connect(ctx)
+			c.Error(err, "connected despite failed startup")
+			c.False(strings.Contains(err.Error(), "older than this daemon"), "link failure mislabeled: %v", err)
+			if disconnect {
+				c.False(errors.Is(err, context.DeadlineExceeded), "disconnect should fail without waiting for timeout: %v", err)
+				c.False(strings.Contains(err.Error(), "executor unavailable"), "received server status after link closed: %v", err)
+			} else {
+				c.Eq(connect.CodeUnavailable, connect.CodeOf(err))
+				c.StrContains(err.Error(), "executor unavailable")
+			}
+		})
+	}
 }
