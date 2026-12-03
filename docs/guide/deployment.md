@@ -828,7 +828,13 @@ base_url = "http://127.0.0.1:<recorder-port>"
 ```
 
 Use the recorder's announced port as `base_url` and explicitly set
-`RAFIKI_PROVIDERS` to that file. Confirm the startup log says
+`RAFIKI_PROVIDERS` to that file. When `RAFIKI_PROVIDERS` names a file, a
+missing, unreadable, or invalid registry stops startup instead of falling
+back to public defaults. Clear `OPENROUTER_API_KEY` from the scratch daemon's
+environment and scratch service configuration; this capture does not use
+OpenRouter credentials. Removing that key is credential hygiene, not a
+substitute for correct registry endpoints or OS-level egress controls.
+Confirm the startup log says
 `msg="provider registry loaded" providers=[anthropic]`: the set must be
 **exactly** `[anthropic]`, not merely include it (the public defaults also
 include `openrouter`). Stop if this check fails. Use an Anthropic model so its

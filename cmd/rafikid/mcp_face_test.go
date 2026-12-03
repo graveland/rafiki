@@ -662,6 +662,66 @@ func TestMCPFaceRecallToolsFollowRecallRuntime(t *testing.T) {
 	}
 }
 
+// Observe the binding when the initialize result reaches the response writer,
+// while the SDK handler has not returned. Checking after mcpHandshake would
+// pass even with a late bind, and trying to hit the window over TCP is flaky.
+func TestMCPFaceBindsSessionBeforePublishingInitialize(t *testing.T) {
+	c := assert.NewAborting(t)
+	face, _ := mcpFaceFixture(t)
+	tokenAuth := server.NewUserTokenAuth(&mcpStubUsers{tokens: map[string]users.Identity{
+		"tok-alice": {UserID: "u-alice", Username: "alice"},
+		"tok-bob":   {UserID: "u-bob", Username: "bob"},
+	}}, "child-secret", time.Second)
+	mux := http.NewServeMux()
+	h := &server.Handler{}
+	h.MCPPath, h.MCP = face.Routes()
+	h.Mount(mux, tokenAuth.Middleware)
+	req := httptest.NewRequest(http.MethodPost, mcpFacePath, strings.NewReader(mcpInitializeBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer tok-alice")
+	w := &mcpInitializeObserver{ResponseRecorder: httptest.NewRecorder()}
+	w.onWrite = func(sid string) {
+		w.sid = sid
+		w.bound = face.sessionOwnedBy(sid, principal{UserID: "u-alice"})
+	}
+	mux.ServeHTTP(w, req)
+	c.Eq(http.StatusOK, w.Code)
+	c.NotEq("", w.sid, "initialize must publish a session ID")
+	c.True(w.bound, "session owner was not bound when the initialize result was written")
+	code, _, _ := mcpPost(t, mux, w.sid, "tok-alice", mcpInitializedBody)
+	c.Eq(http.StatusAccepted, code)
+	remove := func(token string) int {
+		req := httptest.NewRequest(http.MethodDelete, mcpFacePath, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set(mcpSessionHeader, w.sid)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	c.Eq(http.StatusForbidden, remove("tok-bob"), "a foreign caller cannot tear down the session")
+	c.True(face.sessionOwnedBy(w.sid, principal{UserID: "u-alice"}))
+	c.Eq(http.StatusNoContent, remove("tok-alice"), "the owner can tear down the session")
+	c.False(face.sessionKnown(w.sid), "teardown must remove the binding")
+	code, _, _ = mcpPost(t, mux, w.sid, "tok-alice", mcpListToolsBody)
+	c.Eq(http.StatusNotFound, code, "a closed session is not usable by its former owner")
+}
+
+type mcpInitializeObserver struct {
+	*httptest.ResponseRecorder
+	onWrite func(string)
+	sid     string
+	bound   bool
+}
+
+func (w *mcpInitializeObserver) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite(w.Header().Get(mcpSessionHeader))
+		w.onWrite = nil
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
 // TestMCPFaceRejectsASessionIDPresentedByAnotherCaller pins the per-session
 // identity binding. The SDK's own hijack guard never fires on this mount:
 // sessInfo.userID is captured only from auth.TokenInfoFromContext, which only

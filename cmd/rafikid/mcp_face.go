@@ -188,15 +188,6 @@ func (f *mcpFace) Routes() (string, http.Handler) {
 			// The session is gone either way: closed (204) or never existed.
 			// Only requests that passed the ownership check reach here.
 			f.forgetSession(sid)
-		} else if sid == "" {
-			// A new session is named only in the initialize response
-			// (streamable.go:1263-1265) and the id does not exist when
-			// getServer runs, so the binding is recorded here, after the
-			// handler has returned. Nobody can present the id before this
-			// response reaches them.
-			if newSID := w.Header().Get(mcpSessionHeader); newSID != "" {
-				f.bindSession(newSID, p)
-			}
 		}
 	})
 }
@@ -664,6 +655,21 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 		ServerOptions:   settlementHooksFor(owner, track),
 		RegisterSession: settlementRegistrationFor(owner, track),
 		Version:         f.version,
+	})
+	// Bind successful initialize before the SDK writes the result. The client
+	// can read the SSE result and send notifications/initialized before the
+	// HTTP handler returns; binding on return leaves a window for a false 404.
+	p := principal{UserID: id.UserID, ChildID: id.ChildID}
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			result, err := next(ctx, method, req)
+			if init, ok := req.(*mcp.ServerRequest[*mcp.InitializeParams]); ok && err == nil {
+				if sid := init.Session.ID(); sid != "" {
+					f.bindSession(sid, p)
+				}
+			}
+			return result, err
+		}
 	})
 	if opts.ClaudeShapedWorkspace {
 		srv.AddReceivingMiddleware(f.bashPosts.middleware(id.ChildID, mcpBashProgressInterval, ctrl.noteMCPLostBashHandoff))

@@ -4038,9 +4038,11 @@ deliberately unchanged, and a user token that also carries `X-Rafiki-Session`
 stays `ProvenanceUser` — provenance is a property of the credential, not the
 header — so hand-configured clients keep working. Each MCP session is bound
 to the full principal that initialized it — user id AND child id, with an
-empty child id denoting the interactive user — and a
-later request presenting a session id owned by another caller — or an unknown
-one — is refused with 403 before dispatch. Keying on the user id alone would
+empty child id denoting the interactive user — before the successful initialize
+result is written. A later request presenting another caller's session id is
+refused with 403 before dispatch, including DELETE; the owner can close it
+and subsequent requests with that id return 404. An unknown id also gets 404.
+Keying on the user id alone would
 be a sibling-escalation path once children hold credentials: two children of
 one owner share a user id, so child B presenting child A's session id would
 execute against A's bound spawner. The face keeps this map itself
