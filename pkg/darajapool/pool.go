@@ -396,11 +396,17 @@ func (p *Pool) removeLive(childID string, lc *liveConn) bool {
 // serve runs after authorize upgraded the request, with childID already
 // resolved and the fresh credential already riding the 101.
 func (p *Pool) serve(conn *upgradeconn.Conn, identity relayIdentity) {
+	p.serveWithPrefaceLimit(conn, identity, prefaceWriteLimit)
+}
+
+const prefaceWriteLimit = 5 * time.Second
+
+func (p *Pool) serveWithPrefaceLimit(conn net.Conn, identity relayIdentity, prefaceLimit time.Duration) {
 	defer conn.Close()
 	childID := identity.childID
 
 	// Wrap the upgraded connection into an HTTP/2 client so we can talk to daraja.
-	httpClient, err := clientForConn(conn)
+	httpClient, err := clientForConn(conn, prefaceLimit)
 	if err != nil {
 		slog.Warn("darajapool: http client for conn failed", "childId", childID, "error", err)
 		return
@@ -415,11 +421,11 @@ func (p *Pool) serve(conn *upgradeconn.Conn, identity relayIdentity) {
 	}
 
 	// Connection death is learned from the relay stream failing (onDone
-	// below), backstopped by the http2.Transport's own ReadIdleTimeout/
-	// PingTimeout — never from a second goroutine reading conn directly.
+	// below), backstopped by health pings on the bound HTTP/2 ClientConn
+	// (SendPingTimeout/PingTimeout), never by reading conn in a second goroutine.
 	// net/http's connReader stays in "hijacked" state for as long as this
 	// handler runs (i.e. the connection's whole life), and a second reader
-	// racing the http2.Transport's own internal reader on it panics with
+	// racing the bound ClientConn's reader on it panics with
 	// "invalid Body.Read call. After hijacked, the original Request must not
 	// be used".
 	relayCtx, relayCancel := context.WithCancel(context.Background())
@@ -468,7 +474,7 @@ func (p *Pool) serve(conn *upgradeconn.Conn, identity relayIdentity) {
 // pooled Transport may request a second dial while its first dial is still
 // being published to the pool, even though the first connection is healthy.
 // The peer owns every dial: fail on genuine link loss, not on a pool miss.
-func clientForConn(conn net.Conn) (*http.Client, error) {
+func clientForConn(conn net.Conn, prefaceLimit time.Duration) (*http.Client, error) {
 	// Use net/http directly, not x/net/http2.ClientConn. The compatibility
 	// wrapper calls Reserve under its own mutex, but Reserve can invoke the
 	// wrapper's synchronous state hook, which takes that same mutex.
@@ -481,7 +487,7 @@ func clientForConn(conn net.Conn) (*http.Client, error) {
 	}
 	// NewClientConn writes the preface eagerly. Keep a non-reading upgraded
 	// peer from stalling before serve reaches the relay-start deadline.
-	if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	if err := conn.SetWriteDeadline(time.Now().Add(prefaceLimit)); err != nil {
 		return nil, err
 	}
 	cc, err := tr.NewClientConn(context.Background(), "http", "daraja:80")

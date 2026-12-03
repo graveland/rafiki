@@ -4,23 +4,34 @@ package darajapool
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/darajapb"
 	"golang.org/x/net/http2"
 )
 
 type prefaceGateConn struct {
 	net.Conn
-	once    sync.Once
-	writing chan struct{}
-	proceed chan struct{}
-	ctx     context.Context
+	once      sync.Once
+	writing   chan struct{}
+	proceed   chan struct{}
+	ctx       context.Context
+	deadlines []time.Time
+}
+
+func (c *prefaceGateConn) SetWriteDeadline(deadline time.Time) error {
+	c.deadlines = append(c.deadlines, deadline)
+	return c.Conn.SetWriteDeadline(deadline)
 }
 
 func (c *prefaceGateConn) Write(b []byte) (int, error) {
@@ -44,6 +55,9 @@ func TestInvertedClientBindsSocketBeforeServingConcurrentCalls(t *testing.T) {
 	pipe := &prefaceGateConn{Conn: nc, writing: make(chan struct{}), proceed: make(chan struct{}), ctx: ctx}
 	firstActive := make(chan struct{})
 	finishFirst := make(chan struct{})
+	const n = 8
+	healthEntered := make(chan struct{}, n)
+	finishHealth := make(chan struct{})
 	serverDone := make(chan struct{})
 	go func() {
 		defer close(serverDone)
@@ -52,6 +66,12 @@ func TestInvertedClientBindsSocketBeforeServingConcurrentCalls(t *testing.T) {
 				close(firstActive)
 				select {
 				case <-finishFirst:
+				case <-ctx.Done():
+				}
+			} else if r.URL.Path == "/health" {
+				healthEntered <- struct{}{}
+				select {
+				case <-finishHealth:
 				case <-ctx.Done():
 				}
 			}
@@ -64,7 +84,7 @@ func TestInvertedClientBindsSocketBeforeServingConcurrentCalls(t *testing.T) {
 		err    error
 	}
 	ready := make(chan built, 1)
-	go func() { c, err := clientForConn(pipe); ready <- built{c, err} }()
+	go func() { c, err := clientForConn(pipe, prefaceWriteLimit); ready <- built{c, err} }()
 	call := func(c *http.Client, path string) (string, error) {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://daraja"+path, nil)
 		r, err := c.Do(req)
@@ -101,6 +121,9 @@ func TestInvertedClientBindsSocketBeforeServingConcurrentCalls(t *testing.T) {
 		t.Fatal("client did not finish binding")
 	}
 	ck.NoError(c.err)
+	ck.Len(pipe.deadlines, 2, "preface deadline must be installed and then cleared")
+	ck.False(pipe.deadlines[0].IsZero(), "preface must have a bound")
+	ck.True(pipe.deadlines[1].IsZero(), "the preface deadline must not leak to RPC writes")
 	_, native := c.client.Transport.(*http.ClientConn)
 	ck.True(native, "avoid the x/net Reserve/state-hook lock inversion")
 	type result struct {
@@ -114,11 +137,138 @@ func TestInvertedClientBindsSocketBeforeServingConcurrentCalls(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("first request did not reach peer")
 	}
-	body, err := call(c.client, "/health")
-	ck.NoError(err)
-	ck.Eq("/health", body)
+	health := make(chan result, n)
+	for range n {
+		go func() { b, err := call(c.client, "/health"); health <- result{b, err} }()
+	}
+	for range n {
+		select {
+		case <-healthEntered:
+		case early := <-health:
+			t.Fatalf("health finished before all calls entered on the shared socket: %v", early)
+		case <-ctx.Done():
+			t.Fatal("concurrent health calls did not all reach the peer while relay was active")
+		}
+	}
+	close(finishHealth)
+	for range n {
+		select {
+		case got := <-health:
+			ck.NoError(got.err)
+			ck.Eq("/health", got.body)
+		case <-ctx.Done():
+			t.Fatal("health call did not finish")
+		}
+	}
 	close(finishFirst)
 	got := <-first
 	ck.NoError(got.err)
 	ck.Eq("/relay", got.body)
+}
+
+// Record the actual I/O error, not just the requested deadline: the
+// other end of the pipe never reads a byte of the client's preface.
+type prefaceErrorConn struct {
+	net.Conn
+	writes chan error
+}
+
+func (c *prefaceErrorConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.writes <- err
+	return n, err
+}
+
+func TestInvertedClientClosesNonReadingPeerAtPrefaceDeadline(t *testing.T) {
+	ck := assert.NewAborting(t)
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	defer raw.Close()
+	ck.NoError(peer.SetWriteDeadline(time.Now().Add(3 * time.Second)))
+	conn := &prefaceErrorConn{Conn: raw, writes: make(chan error, 1)}
+	pool := New(NewRegistry())
+	// A preface failure happens before live registration, not a disconnect
+	// of a live generation.
+	connected := make(chan string, 1)
+	defer pool.OnConnect(func(id string) { connected <- id })()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pool.serveWithPrefaceLimit(conn, relayIdentity{childID: "non-reader"}, 40*time.Millisecond)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve wedged before relay startup; preface write deadline did not fire")
+	}
+	select {
+	case err := <-conn.writes:
+		ck.True(errors.Is(err, os.ErrDeadlineExceeded), "actual blocked preface error: %v", err)
+	default:
+		t.Fatal("serve never tried writing the HTTP/2 preface")
+	}
+	ck.Empty(connected)
+	// Write, rather than Read, so a missing close cannot accidentally unblock
+	// a lurking preface writer.
+	_, err := peer.Write([]byte("probe closed socket"))
+	ck.True(errors.Is(err, io.ErrClosedPipe), "serve did not close the failed socket: %v", err)
+}
+
+func TestInvertedClientFailsAfterLossWithoutRedialAndReportsOneDisconnect(t *testing.T) {
+	ck := assert.NewAborting(t)
+	reg := NewRegistry()
+	pool := New(reg)
+	const id = "relay-loss"
+	ticket, err := reg.MintTicket(id)
+	ck.NoError(err)
+	// Join the real HTTP upgrade handler so both the callback count and
+	// absence of a late reconnect have a definite synchronization point.
+	upgrades := pool.UpgradeHandler()
+	handlerDone := make(chan struct{})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ck.NoError(err)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { defer close(handlerDone); upgrades.ServeHTTP(w, r) })}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	disconnects := make(chan [sha256.Size]byte, 2)
+	pool.OnLaunchDisconnect(func(child string, digest [sha256.Size]byte) {
+		if child == id {
+			disconnects <- digest
+		}
+	})
+	socket, _, err := dialUpgrade(t, ln.Addr().String(), ticketHeader(id, ticket))
+	ck.NoError(err)
+	serveTestDaraja(t, socket)
+	waitLive(t, pool, id)
+	client, err := pool.ClientFor(id)
+	ck.NoError(err)
+	pool.mu.RLock()
+	_, bound := pool.conns[id].httpCli.Transport.(*http.ClientConn)
+	pool.mu.RUnlock()
+	ck.True(bound, "saved client must be bound to a socket, not a re-dialing transport")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	health, err := client.Health(ctx, connect.NewRequest(&darajapb.HealthRequest{}))
+	ck.NoError(err)
+	ck.True(health.Msg.GetRunning())
+	ck.NoError(socket.Close())
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("live handler did not observe peer loss")
+	}
+	ck.Len(disconnects, 1)
+	ck.Eq(sha256.Sum256([]byte(ticket)), <-disconnects)
+	_, err = pool.ClientFor(id)
+	ck.True(errors.Is(err, ErrDarajaLost), "pool retained dead relay: %v", err)
+	for range 3 {
+		callCtx, stop := context.WithTimeout(t.Context(), time.Second)
+		_, err = client.Health(callCtx, connect.NewRequest(&darajapb.HealthRequest{}))
+		ck.True(err != nil, "saved client succeeded after peer loss")
+		ck.NoError(callCtx.Err(), "loss only returned because of the RPC deadline")
+		ck.False(connect.CodeOf(err) == connect.CodeDeadlineExceeded, "loss was not a prompt connection error")
+		stop()
+	}
+	ck.Empty(pool.Live())
+	ck.Empty(disconnects, "post-loss calls generated another disconnect")
 }
