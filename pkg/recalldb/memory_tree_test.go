@@ -1000,3 +1000,32 @@ func TestMemoryPathsIncludesTaskScopes(t *testing.T) {
 func testSiblingKey(path, leaf string) string {
 	return path[:strings.LastIndexByte(path, '.')+1] + leaf
 }
+
+func TestMemoryLegacyChildBulkDelete(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	h := humanMemoryContext(t.Context(), owner)
+	a := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner})
+	const byID = "child.old.fact"
+	const byTree = "child.old.sub.fact"
+	_, err := st.pool.Exec(h, `INSERT INTO conversations.memory (owner_user_id, path, body)
+ VALUES ($1::uuid, $2::ltree, 'bulk'), ($1::uuid, $3::ltree, 'tree')`, owner, byID, byTree)
+	c.NoError(err)
+	m := readTestMemory(t, st, owner, byID)
+	keys, err := st.DeleteMemoriesByID(a, owner, []string{m.ID})
+	c.NoError(err)
+	c.EqDeep([]recall.MemoryKey{{Path: byID}}, keys)
+	result, err := st.DeleteMemoryTree(a, owner, "child.old.sub", new(int32(1)))
+	c.NoError(err)
+	c.Eq(int32(1), result.Deleted)
+
+	for _, key := range []string{"user.auto-load.rule", "projects.one.identity"} {
+		protected := writeTestMemory(t, st, owner, recall.Memory{Path: key, Body: "protected"}, recall.PutOpts{})
+		_, err := st.DeleteMemoriesByID(a, owner, []string{protected.ID})
+		c.ErrorIs(err, recall.ErrProtectedMemory, key)
+		_, err = st.DeleteMemoryTree(a, owner, key, new(int32(1)))
+		c.ErrorIs(err, recall.ErrProtectedMemory, key)
+	}
+	_, err = st.DeleteMemoryTree(a, owner, "child.c_valid", new(int32(0)))
+	c.ErrorIs(err, recall.ErrProtectedMemory, "namespace endpoint")
+}

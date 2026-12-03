@@ -325,7 +325,7 @@ func (s *Store) deleteMemories(ctx context.Context, owner string, ids []string, 
 				return recall.ErrProtectedMemory
 			}
 			for _, key := range keys {
-				if recall.ValidWritePath(key.Path) != nil || recall.ClassifyKey(key.Path) != recall.KeyOrdinary {
+				if memoryClass(key.Path) != recall.KeyOrdinary {
 					return recall.ErrProtectedMemory
 				}
 			}
@@ -374,7 +374,7 @@ func deleteGuardedRows(ctx context.Context, tx pgx.Tx, owner string, a recall.Ac
 	// and an unknown ID have the same outward refusal even beside a pending row.
 	if !a.NamedHuman() {
 		for _, row := range rows {
-			if recall.ValidWritePath(row.Path) != nil || recall.ClassifyKey(row.Path) != recall.KeyOrdinary {
+			if memoryClass(row.Path) != recall.KeyOrdinary {
 				return "", nil, recall.ErrProtectedMemory
 			}
 		}

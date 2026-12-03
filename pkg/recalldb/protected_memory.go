@@ -442,7 +442,7 @@ func (s *Store) decideMemory(ctx context.Context, p recall.ReviewProof, approve 
 		if err != nil {
 			return recall.Memory{}, err
 		}
-		if recall.ValidWritePath(row.Path) != nil || memoryClass(row.Path) != recall.KeyInstruction || row.pending == nil || row.generation != p.ExpectReviewGeneration ||
+		if memoryClass(row.Path) != recall.KeyInstruction || row.pending == nil || row.generation != p.ExpectReviewGeneration ||
 			recall.MemorySHA256(row.Body) != p.ExpectLiveSHA256 || recall.MemorySHA256(*row.pending) != p.ExpectPendingSHA256 {
 			return recall.Memory{}, recall.ErrStaleReview
 		}
