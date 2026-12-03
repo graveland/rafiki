@@ -40,14 +40,22 @@ func TestProjectSlugs(t *testing.T) {
 	c := assert.NewCollecting(t)
 	for input, want := range map[string]string{
 		"": "", "Foo.JS": "foo-js", "A_é B": "a_---b", "Auto-Load": "auto-load-repo",
-		"shared": "shared-repo", strings.Repeat("A", 260): strings.Repeat("a", 256),
+		strings.Repeat("A", 260): strings.Repeat("a", 256),
 	} {
 		c.Eq(want, SlugFromName(input))
 	}
-	for _, bad := range []string{"", "shared", "auto-load", "foo.js", strings.Repeat("a", 257)} {
+	for _, bad := range []string{"", "auto-load", "foo.js", strings.Repeat("a", 257)} {
 		c.ErrorIs(ValidSlug(bad), ErrInvalidPath)
 	}
 	c.NoError(ValidSlug("Foo_2-js"))
+}
+
+func TestSlugSharedIsOrdinary(t *testing.T) {
+	c := assert.NewAborting(t)
+	c.Eq("shared", SlugFromName("shared"))
+	c.NoError(ValidSlug("shared"))
+	c.Eq("auto-load-repo", SlugFromName("auto-load"))
+	c.ErrorIs(ValidSlug("auto-load"), ErrInvalidPath)
 }
 
 func TestResolveProject(t *testing.T) {
@@ -85,8 +93,8 @@ func TestResolveProject(t *testing.T) {
 			ProjectMatch{"checkout", RuleBasename, "/Checkout", nil}},
 		{"cwd basename", projectctx.Facts{Cwd: "/some/Working.Dir"}, nil,
 			ProjectMatch{"working-dir", RuleBasename, "/some/Working.Dir", nil}},
-		{"reserved derived slug", projectctx.Facts{Remotes: []projectctx.Remote{{Name: "origin", URL: "https://example.org/org/shared.git"}}}, nil,
-			ProjectMatch{"shared-repo", RuleRepoName, "org/shared", nil}},
+		{"shared derived slug", projectctx.Facts{Remotes: []projectctx.Remote{{Name: "origin", URL: "https://example.org/org/shared.git"}}}, nil,
+			ProjectMatch{"shared", RuleRepoName, "org/shared", nil}},
 		{"no match at root", projectctx.Facts{Cwd: "/"}, nil,
 			ProjectMatch{Rule: RuleNone, Problems: []string{"no project could be derived from /"}}},
 	} {

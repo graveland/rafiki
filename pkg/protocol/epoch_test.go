@@ -16,13 +16,13 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// TestEpochIsFourAndHeaderName pins the epoch value and header name: the wire
-// is epoch 4, and both the daemon and the clients key the gate on this exact
+// TestEpochIsFiveAndHeaderName pins the epoch value and header name: the wire
+// is epoch 5, and both the daemon and the clients key the gate on this exact
 // header spelling. A change here is a wire-breaking change and must be
 // deliberate.
-func TestEpochIsFourAndHeaderName(t *testing.T) {
+func TestEpochIsFiveAndHeaderName(t *testing.T) {
 	c := assert.NewAborting(t)
-	c.Eq(4, protocol.Epoch, "protocol.Epoch")
+	c.Eq(5, protocol.Epoch, "protocol.Epoch")
 	c.Eq("Rafiki-Protocol", protocol.EpochHeader, "protocol.EpochHeader")
 	c.Eq("protocol_mismatch", protocol.ErrProtocolMismatch, "protocol.ErrProtocolMismatch")
 }
@@ -32,7 +32,7 @@ func TestEpochIsFourAndHeaderName(t *testing.T) {
 // third-party, so the pgx-free client can import it. The epoch constant lives
 // here rather than in a transport package precisely so this stays true.
 //
-// The set is the package's whole non-test import set today — frame.go's
+// The set is the package's whole non-test import set today: frame.go's
 // bufio/bytes/errors/io plus types.go's encoding/json and time. Every entry is
 // stdlib; the test fails the moment a third-party package (connectrpc, pgx,
 // net/http) is added.

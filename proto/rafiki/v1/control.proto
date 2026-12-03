@@ -2097,14 +2097,15 @@ message RecallHit {
   string conversation_id = 5; string conversation_name = 6;
   string repo = 7; string kind = 8;
   int32 ordinal_from = 9; int32 ordinal_to = 10;
-  string path = 11; string name = 12;
+  string path = 11;
   string title = 13; double score = 14;
 
   google.protobuf.Timestamp updated_at = 16;
   google.protobuf.Timestamp verified_at = 17;
   google.protobuf.Timestamp valid_until = 18;
 
-  reserved 4;
+  reserved 4, 12;
+  reserved "name";
 }
 
 message RecallRequest {
@@ -2139,7 +2140,6 @@ message RecallContextResponse { string text = 1; }
 message MemoryRow {
   string id = 1;
   string path = 2;
-  string name = 3;
   string body = 4;
   string meta_json = 5;
   google.protobuf.Timestamp created_at = 8;
@@ -2154,12 +2154,14 @@ message MemoryRow {
   bool truncated = 17; // A paged tree row could not fit in full.
   string truncation_hint = 18; // How to retrieve the full row.
 
-  reserved 6, 7;
+  reserved 6, 7, 3;
+  reserved "name";
 }
 // GetMemory inspects a live memory without changing read_at.
 message GetMemoryRequest {
   string path = 1;
-  string name = 2;
+  reserved 2;
+  reserved "name";
 }
 message GetMemoryResponse { MemoryRow memory = 1; }
 message MemoryProjectRemote {
@@ -2240,11 +2242,12 @@ message MemoryProjectCandidate {
 
 message MemoryRenderEntry {
   string path = 1;
-  string name = 2;
   string id = 3;
   string section = 4; // auto-load, index, or directory.
   int64 bytes = 5;
   bool omitted = 6;
+  reserved 2;
+  reserved "name";
 }
 
 message MemoryTreeRequest {
@@ -2275,20 +2278,22 @@ message WatchTreeRequest {
 message TreeChange {
   string kind = 1;
   string path = 2;
-  string name = 3;
   string op = 4;
   string writer_child_id = 5;
   string first_line = 6;
   google.protobuf.Timestamp at = 7;
+  reserved 3;
+  reserved "name";
 }
 message PutMemoryRequest {
   string path = 1;
-  string name = 2;
   string body = 3;
   string meta_json = 4; // must be valid JSON; empty means "{}"
   optional int64 expect_version = 5; // absent = no version check; 0 = must not exist
   google.protobuf.Timestamp valid_until = 6; // absent clears expiration
   optional string expect_memory_id = 7; // Live memory UUID; checked together with expect_version.
+  reserved 2;
+  reserved "name";
 }
 message PutMemoryResponse {
   MemoryRow memory = 1;
@@ -2296,7 +2301,8 @@ message PutMemoryResponse {
 }
 message DeleteMemoryRequest {
   string path = 1;
-  string name = 2;
+  reserved 2;
+  reserved "name";
 }
 message DeleteMemoryResponse {
   optional MemoryReviewDisposition review_disposition = 1;
@@ -2305,9 +2311,10 @@ message DeleteMemoryResponse {
 
 message EditMemoryRequest {
   string path = 1;
-  string name = 2;
   string old_string = 3;
   string new_string = 4;
+  reserved 2;
+  reserved "name";
 }
 message EditMemoryResponse {
   MemoryRow memory = 1;
@@ -2315,8 +2322,9 @@ message EditMemoryResponse {
 }
 message AppendMemoryRequest {
   string path = 1;
-  string name = 2;
   string text = 3;
+  reserved 2;
+  reserved "name";
 }
 message AppendMemoryResponse {
   MemoryRow memory = 1;
@@ -2324,30 +2332,31 @@ message AppendMemoryResponse {
 }
 message VerifyMemoryRequest {
   string path = 1;
-  string name = 2;
+  reserved 2;
+  reserved "name";
 }
 message VerifyMemoryResponse { MemoryRow memory = 1; }
 message MemoryPathsRequest {
   string prefix = 1;
   int32 depth = 2; // Legacy depth (0 = unlimited). Must be 0 in children mode.
-  bool children = 3; // Distinct immediate paths with whole-subtree counts.
+  bool children = 3; // Immediate child nodes of prefix with subtree counts.
   int32 limit = 4; // 1 through 200 opts into paging; default 200 with children or a token.
   string page_token = 5; // Opaque continuation for the same query.
-  bool include_memories = 6; // Children mode only: also return previews directly at prefix.
+  reserved 6;
+  reserved "include_memories";
 }
 message MemoryPathsResponse {
   repeated MemoryPath paths = 1;
-  repeated MemoryRow memories = 2; // Direct previews; paths precede these in the combined page.
   string next_page_token = 3;
-  reserved 4;
-  reserved "remaining_count";
+  reserved 4, 2;
+  reserved "remaining_count", "memories";
 }
 message MoveMemoryRequest {
   string from_path = 1;
-  string from_name = 2;
   string to_path = 3;
-  string to_name = 4;
   optional string expect_source_id = 5; // Refuse if the live source is not this memory ID.
+  reserved 2, 4;
+  reserved "from_name", "to_name";
 }
 message MoveMemoryResponse {
   MemoryRow memory = 1;
@@ -2356,9 +2365,9 @@ message MoveMemoryResponse {
 }
 message CopyMemoryRequest {
   string from_path = 1;
-  string from_name = 2;
   string to_path = 3;
-  string to_name = 4;
+  reserved 2, 4;
+  reserved "from_name", "to_name";
 }
 message CopyMemoryResponse {
   MemoryRow memory = 1;
@@ -2402,7 +2411,6 @@ enum MemoryActorKind {
 message PendingMemory {
   string id = 1;
   string path = 2;
-  string name = 3;
   string live_body = 4;
   string pending_body = 5;
   bool pending_delete = 6;
@@ -2413,6 +2421,8 @@ message PendingMemory {
   string pending_by_child = 11;
   string pending_in_conversation = 12;
   google.protobuf.Timestamp pending_at = 13;
+  reserved 3;
+  reserved "name";
 }
 message ListPendingMemoriesRequest {
   int32 limit = 1; // 1–50; zero uses 50.
@@ -2456,13 +2466,14 @@ message PutProjectIdentityResponse { MemoryRow memory = 1; }
 message MemoryTrashEntry {
   string id = 1;
   string path = 2;
-  string name = 3;
   string batch_id = 4;
   google.protobuf.Timestamp deleted_at = 5;
   MemoryActorKind deleted_by_kind = 6;
   string deleted_by_user = 7;
   // This row is the source tombstone of a move; a live destination can block restore.
   bool move_tombstone = 8;
+  reserved 3;
+  reserved "name";
 }
 message ListMemoryTrashRequest {
   int32 limit = 1; // 1–50; zero uses 50.
@@ -2479,8 +2490,9 @@ message RestoreMemoryRequest {
     string batch_id = 2;
   }
   repeated string selected_ids = 3; // Batch only; empty selects the entire batch.
-  optional string restore_as_path = 4; // Both path and name required; single selected item only.
-  optional string restore_as_name = 5;
+  optional string restore_as_path = 4; // Full memory key; single selected item only.
+  reserved 5;
+  reserved "restore_as_name";
 }
 message RestoreMemoryResponse {
   int64 restored = 1;
@@ -2514,13 +2526,17 @@ message MemoryConflict {
   MemoryConflictKind kind = 1;
   string id = 2; // The affected owner-scoped row, if any.
   string path = 3;
-  string name = 4;
+  reserved 4;
+  reserved "name";
 }
+// Each MemoryPath is one path node: memories and tasks count at or below it,
+// and updated_at is the latest at or below it.
 message MemoryPath {
   string path = 1;
   int32 memories = 2;
   int32 tasks = 3;
   google.protobuf.Timestamp updated_at = 4;
+  bool memory = 5; // A live memory's key is exactly this node.
 }
 
 message RecallBackfillRequest {

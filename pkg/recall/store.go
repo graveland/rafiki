@@ -149,33 +149,32 @@ type TreePage struct {
 
 // PathsOpts controls a path index page. The zero value keeps the legacy listing.
 type PathsOpts struct {
-	Depth           int
-	Children        bool
-	IncludeMemories bool
-	Limit           int
-	PageToken       string
+	Depth     int
+	Children  bool
+	Limit     int
+	PageToken string
 }
 
 func (o PathsOpts) Paged() bool {
-	return o.Children || o.IncludeMemories || o.Limit != 0 || o.PageToken != ""
+	return o.Children || o.Limit != 0 || o.PageToken != ""
 }
 
 type PathsPage struct {
 	Paths         []PathCount
-	Memories      []Memory
 	NextPageToken string
 }
 
-// PathCount is one distinct path under a prefix.
+// PathCount describes one path node. Counts and UpdatedAt cover the node and its descendants.
 type PathCount struct {
 	Path      string
+	Memory    bool // A live memory's key is exactly this node.
 	Memories  int
 	Tasks     int
 	UpdatedAt time.Time
 }
 
 // MemoryKey identifies a memory within one owner's tree.
-type MemoryKey struct{ Path, Name string }
+type MemoryKey struct{ Path string }
 
 // Memory is one curated memory document.
 type Memory struct {
@@ -184,7 +183,6 @@ type Memory struct {
 	ID                      string
 	OwnerUserID             string
 	Path                    string
-	Name                    string
 	Body                    string
 	Meta                    json.RawMessage // "{}" when absent
 	CreatedAt               time.Time
@@ -241,18 +239,18 @@ type Status struct {
 type Store interface {
 	// memories (owner-scoped; tombstones never returned)
 	PutMemory(ctx context.Context, ownerUserID string, m Memory, o PutOpts) (Memory, error)
-	GetMemory(ctx context.Context, ownerUserID, path, name string) (Memory, error)
-	InspectMemory(ctx context.Context, ownerUserID, path, name string) (Memory, error)
+	GetMemory(ctx context.Context, ownerUserID, path string) (Memory, error)
+	InspectMemory(ctx context.Context, ownerUserID, path string) (Memory, error)
 	MemoryTree(ctx context.Context, ownerUserID, path string, o TreeOpts) (TreePage, error)
 	MemoryTreeOutline(ctx context.Context, ownerUserID, path string, depth int) ([]Memory, int, error)
-	DeleteMemory(ctx context.Context, ownerUserID, path, name string) error
-	EditMemory(ctx context.Context, ownerUserID, path, name, oldString, newString string, w Writer) (Memory, error)
-	AppendMemory(ctx context.Context, ownerUserID, path, name, text string, w Writer) (Memory, error)
-	VerifyMemory(ctx context.Context, ownerUserID, path, name string) (Memory, error)
+	DeleteMemory(ctx context.Context, ownerUserID, path string) error
+	EditMemory(ctx context.Context, ownerUserID, path, oldString, newString string, w Writer) (Memory, error)
+	AppendMemory(ctx context.Context, ownerUserID, path, text string, w Writer) (Memory, error)
+	VerifyMemory(ctx context.Context, ownerUserID, path string) (Memory, error)
 	MemoryPaths(ctx context.Context, ownerUserID, prefix string, depth int) ([]PathCount, error)
 	MemoryPathsPage(ctx context.Context, ownerUserID, prefix string, opts PathsOpts) (PathsPage, error)
-	MoveMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer, expectSourceID *string) (Memory, error)
-	CopyMemory(ctx context.Context, ownerUserID, fromPath, fromName, toPath, toName string, w Writer) (Memory, error)
+	MoveMemory(ctx context.Context, ownerUserID, fromPath, toPath string, w Writer, expectSourceID *string) (Memory, error)
+	CopyMemory(ctx context.Context, ownerUserID, fromPath, toPath string, w Writer) (Memory, error)
 	DeleteMemoryTree(ctx context.Context, ownerUserID, path string, expectCount *int32) (DeleteTreeResult, error)
 	DeleteMemoriesByID(ctx context.Context, ownerUserID string, ids []string) ([]MemoryKey, error)
 

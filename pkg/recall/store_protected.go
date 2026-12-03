@@ -17,7 +17,7 @@ func (m Memory) WriteReviewDisposition() ReviewDisposition { return m.ReviewDisp
 // MemoryDeleteReviewer is the optional receipt capability for single-key delete.
 // A nil error with ReviewPending means the deletion was proposed, not applied.
 type MemoryDeleteReviewer interface {
-	DeleteMemoryWithReview(ctx context.Context, owner, path, name string) (ReviewDisposition, error)
+	DeleteMemoryWithReview(ctx context.Context, owner, path string) (ReviewDisposition, error)
 }
 
 // MemoryReviewStore is the optional review/identity persistence capability.

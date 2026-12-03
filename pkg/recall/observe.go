@@ -14,7 +14,6 @@ type Change struct {
 	Kind          string
 	OwnerUserID   string
 	Path          string
-	Name          string
 	Op            string
 	WriterChildID string
 	FirstLine     string
@@ -31,7 +30,7 @@ func (ch Change) HumanOnly() bool {
 	if ch.Op == OpDeleteTree {
 		return TreeDeleteNeedsMemberNotices(ch.Path)
 	}
-	return ClassifyKey(ch.Path, ch.Name) == KeyAnchor
+	return ClassifyKey(ch.Path) == KeyAnchor
 }
 
 func TreeDeleteNeedsMemberNotices(path string) bool {
@@ -50,7 +49,7 @@ func ObserveMemoryTreeDeletion(publish func(Change), owner, path, writerChild st
 	if TreeDeleteNeedsMemberNotices(path) && int64(len(committedKeys)) == deletedCount {
 		ch.Op = "delete"
 		for _, key := range committedKeys {
-			ch.Path, ch.Name = key.Path, key.Name
+			ch.Path = key.Path
 			publish(ch)
 		}
 		return
@@ -111,13 +110,13 @@ func ChangeFirstLine(body string) string {
 	return line
 }
 
-func (s *observingStore) report(owner, path, name, op, child, body string, at time.Time) {
-	s.fn(Change{Kind: "memory", OwnerUserID: owner, Path: path, Name: name, Op: op, WriterChildID: child, FirstLine: ChangeFirstLine(body), At: at})
+func (s *observingStore) report(owner, path, op, child, body string, at time.Time) {
+	s.fn(Change{Kind: "memory", OwnerUserID: owner, Path: path, Op: op, WriterChildID: child, FirstLine: ChangeFirstLine(body), At: at})
 }
 
 func (s *observingStore) write(owner, op string, w Writer, m Memory, err error) (Memory, error) {
 	if err == nil && !m.Unchanged && m.WriteReviewDisposition() != ReviewPending {
-		s.report(owner, m.Path, m.Name, op, w.ChildID, m.Body, time.Now())
+		s.report(owner, m.Path, op, w.ChildID, m.Body, time.Now())
 	}
 	return m, err
 }
@@ -127,58 +126,58 @@ func (s *observingStore) PutMemory(ctx context.Context, owner string, m Memory, 
 	return s.write(owner, "put", o.Writer, out, err)
 }
 
-func (s *observingStore) EditMemory(ctx context.Context, owner, path, name, oldString, newString string, w Writer) (Memory, error) {
-	m, err := s.Store.EditMemory(ctx, owner, path, name, oldString, newString, w)
+func (s *observingStore) EditMemory(ctx context.Context, owner, path, oldString, newString string, w Writer) (Memory, error) {
+	m, err := s.Store.EditMemory(ctx, owner, path, oldString, newString, w)
 	return s.write(owner, "edit", w, m, err)
 }
 
-func (s *observingStore) AppendMemory(ctx context.Context, owner, path, name, text string, w Writer) (Memory, error) {
-	m, err := s.Store.AppendMemory(ctx, owner, path, name, text, w)
+func (s *observingStore) AppendMemory(ctx context.Context, owner, path, text string, w Writer) (Memory, error) {
+	m, err := s.Store.AppendMemory(ctx, owner, path, text, w)
 	return s.write(owner, "append", w, m, err)
 }
 
-func (s *observingStore) MoveMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w Writer, expectSourceID *string) (Memory, error) {
-	m, err := s.Store.MoveMemory(ctx, owner, fromPath, fromName, toPath, toName, w, expectSourceID)
+func (s *observingStore) MoveMemory(ctx context.Context, owner, fromPath, toPath string, w Writer, expectSourceID *string) (Memory, error) {
+	m, err := s.Store.MoveMemory(ctx, owner, fromPath, toPath, w, expectSourceID)
 	if err == nil {
 		at := time.Now()
-		s.report(owner, fromPath, fromName, "delete", w.ChildID, "", at)
+		s.report(owner, fromPath, "delete", w.ChildID, "", at)
 		if m.WriteReviewDisposition() != ReviewPending {
-			s.report(owner, m.Path, m.Name, "move", w.ChildID, m.Body, at)
+			s.report(owner, m.Path, "move", w.ChildID, m.Body, at)
 		}
 	}
 	return m, err
 }
 
-func (s *observingStore) CopyMemory(ctx context.Context, owner, fromPath, fromName, toPath, toName string, w Writer) (Memory, error) {
-	m, err := s.Store.CopyMemory(ctx, owner, fromPath, fromName, toPath, toName, w)
+func (s *observingStore) CopyMemory(ctx context.Context, owner, fromPath, toPath string, w Writer) (Memory, error) {
+	m, err := s.Store.CopyMemory(ctx, owner, fromPath, toPath, w)
 	return s.write(owner, "copy", w, m, err)
 }
 
-func (s *observingStore) DeleteMemory(ctx context.Context, owner, path, name string) error {
-	_, err := s.DeleteMemoryWithReview(ctx, owner, path, name)
+func (s *observingStore) DeleteMemory(ctx context.Context, owner, path string) error {
+	_, err := s.DeleteMemoryWithReview(ctx, owner, path)
 	return err
 }
 
 var _ MemoryDeleteReviewer = (*observingStore)(nil)
 
-func (s *observingStore) DeleteMemoryWithReview(ctx context.Context, owner, path, name string) (ReviewDisposition, error) {
+func (s *observingStore) DeleteMemoryWithReview(ctx context.Context, owner, path string) (ReviewDisposition, error) {
 	var outcome ReviewDisposition
 	var err error
 	if backend, ok := s.Store.(MemoryDeleteReviewer); ok {
-		outcome, err = backend.DeleteMemoryWithReview(ctx, owner, path, name)
+		outcome, err = backend.DeleteMemoryWithReview(ctx, owner, path)
 	} else {
 		// Legacy stores can delete ordinary memory but cannot give a reliable
 		// receipt or implement the protected mutation contract.
-		if ClassifyKey(path, name) != KeyOrdinary {
+		if ClassifyKey(path) != KeyOrdinary {
 			return ReviewNone, ErrProtectedMemory
 		}
-		err = s.Store.DeleteMemory(ctx, owner, path, name)
+		err = s.Store.DeleteMemory(ctx, owner, path)
 	}
 	if err != nil {
 		return ReviewNone, err
 	}
 	if outcome == ReviewNone {
-		s.report(owner, path, name, "delete", writerChildFrom(ctx), "", time.Now())
+		s.report(owner, path, "delete", writerChildFrom(ctx), "", time.Now())
 	}
 	return outcome, nil
 }
@@ -340,7 +339,7 @@ func EnlistedMemoryObserver(st Store) (func(context.Context, []Memory), bool) {
 func MemoryDeleteChanges(keys []MemoryKey) []Change {
 	changes := make([]Change, 0, len(keys))
 	for _, k := range keys {
-		changes = append(changes, Change{Kind: "memory", Op: "delete", Path: k.Path, Name: k.Name})
+		changes = append(changes, Change{Kind: "memory", Op: "delete", Path: k.Path})
 	}
 	return changes
 }

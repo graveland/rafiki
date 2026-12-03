@@ -5641,7 +5641,6 @@ class RecallHit:
     ordinal_from: int = 0
     ordinal_to: int = 0
     path: str = ""
-    name: str = ""
     title: str = ""
     score: float = 0.0
     updated_at: Optional[datetime.datetime] = None
@@ -5672,8 +5671,6 @@ class RecallHit:
             out["ordinalTo"] = self.ordinal_to
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         if self.title != "":
             out["title"] = self.title
         if self.score != 0.0:
@@ -5721,9 +5718,6 @@ class RecallHit:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         _v = _d.get("title")
         if _v is not None:
             obj.title = _v
@@ -5885,7 +5879,6 @@ class RecallContextResponse:
 class MemoryRow:
     id: str = ""
     path: str = ""
-    name: str = ""
     body: str = ""
     meta_json: str = ""
     created_at: Optional[datetime.datetime] = None
@@ -5906,8 +5899,6 @@ class MemoryRow:
             out["id"] = self.id
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         if self.body != "":
             out["body"] = self.body
         if self.meta_json != "":
@@ -5944,9 +5935,6 @@ class MemoryRow:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         _v = _d.get("body")
         if _v is not None:
             obj.body = _v
@@ -5991,14 +5979,11 @@ class MemoryRow:
 @dataclasses.dataclass
 class GetMemoryRequest:
     path: str = ""
-    name: str = ""
 
     def to_dict(self) -> dict:
         out = {}
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "GetMemoryRequest":
@@ -6006,9 +5991,6 @@ class GetMemoryRequest:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         return obj
 
 @dataclasses.dataclass
@@ -6394,7 +6376,6 @@ class MemoryProjectCandidate:
 @dataclasses.dataclass
 class MemoryRenderEntry:
     path: str = ""
-    name: str = ""
     id: str = ""
     section: str = ""
     bytes: int = 0
@@ -6404,8 +6385,6 @@ class MemoryRenderEntry:
         out = {}
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         if self.id != "":
             out["id"] = self.id
         if self.section != "":
@@ -6421,9 +6400,6 @@ class MemoryRenderEntry:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         _v = _d.get("id")
         if _v is not None:
             obj.id = _v
@@ -6553,7 +6529,6 @@ class WatchTreeRequest:
 class TreeChange:
     kind: str = ""
     path: str = ""
-    name: str = ""
     op: str = ""
     writer_child_id: str = ""
     first_line: str = ""
@@ -6565,8 +6540,6 @@ class TreeChange:
             out["kind"] = self.kind
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         if self.op != "":
             out["op"] = self.op
         if self.writer_child_id != "":
@@ -6585,9 +6558,6 @@ class TreeChange:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         _v = _d.get("op")
         if _v is not None:
             obj.op = _v
@@ -6605,7 +6575,6 @@ class TreeChange:
 @dataclasses.dataclass
 class PutMemoryRequest:
     path: str = ""
-    name: str = ""
     body: str = ""
     meta_json: str = ""
     expect_version: Optional[int] = None
@@ -6616,8 +6585,6 @@ class PutMemoryRequest:
         out = {}
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         if self.body != "":
             out["body"] = self.body
         if self.meta_json != "":
@@ -6635,9 +6602,6 @@ class PutMemoryRequest:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         _v = _d.get("body")
         if _v is not None:
             obj.body = _v
@@ -6681,14 +6645,11 @@ class PutMemoryResponse:
 @dataclasses.dataclass
 class DeleteMemoryRequest:
     path: str = ""
-    name: str = ""
 
     def to_dict(self) -> dict:
         out = {}
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "DeleteMemoryRequest":
@@ -6696,9 +6657,6 @@ class DeleteMemoryRequest:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         return obj
 
 @dataclasses.dataclass
@@ -6727,7 +6685,6 @@ class DeleteMemoryResponse:
 @dataclasses.dataclass
 class EditMemoryRequest:
     path: str = ""
-    name: str = ""
     old_string: str = ""
     new_string: str = ""
 
@@ -6735,8 +6692,6 @@ class EditMemoryRequest:
         out = {}
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         if self.old_string != "":
             out["oldString"] = self.old_string
         if self.new_string != "":
@@ -6748,9 +6703,6 @@ class EditMemoryRequest:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         _v = _d.get("oldString")
         if _v is not None:
             obj.old_string = _v
@@ -6785,15 +6737,12 @@ class EditMemoryResponse:
 @dataclasses.dataclass
 class AppendMemoryRequest:
     path: str = ""
-    name: str = ""
     text: str = ""
 
     def to_dict(self) -> dict:
         out = {}
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         if self.text != "":
             out["text"] = self.text
         return out
@@ -6803,9 +6752,6 @@ class AppendMemoryRequest:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         _v = _d.get("text")
         if _v is not None:
             obj.text = _v
@@ -6837,14 +6783,11 @@ class AppendMemoryResponse:
 @dataclasses.dataclass
 class VerifyMemoryRequest:
     path: str = ""
-    name: str = ""
 
     def to_dict(self) -> dict:
         out = {}
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "VerifyMemoryRequest":
@@ -6852,9 +6795,6 @@ class VerifyMemoryRequest:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         return obj
 
 @dataclasses.dataclass
@@ -6881,7 +6821,6 @@ class MemoryPathsRequest:
     children: bool = False
     limit: int = 0
     page_token: str = ""
-    include_memories: bool = False
 
     def to_dict(self) -> dict:
         out = {}
@@ -6895,8 +6834,6 @@ class MemoryPathsRequest:
             out["limit"] = self.limit
         if self.page_token != "":
             out["pageToken"] = self.page_token
-        if self.include_memories != False:
-            out["includeMemories"] = self.include_memories
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryPathsRequest":
@@ -6916,23 +6853,17 @@ class MemoryPathsRequest:
         _v = _d.get("pageToken")
         if _v is not None:
             obj.page_token = _v
-        _v = _d.get("includeMemories")
-        if _v is not None:
-            obj.include_memories = _v
         return obj
 
 @dataclasses.dataclass
 class MemoryPathsResponse:
     paths: list[MemoryPath] = dataclasses.field(default_factory=list)
-    memories: list[MemoryRow] = dataclasses.field(default_factory=list)
     next_page_token: str = ""
 
     def to_dict(self) -> dict:
         out = {}
         if self.paths:
             out["paths"] = [x.to_dict() for x in self.paths]
-        if self.memories:
-            out["memories"] = [x.to_dict() for x in self.memories]
         if self.next_page_token != "":
             out["nextPageToken"] = self.next_page_token
         return out
@@ -6942,9 +6873,6 @@ class MemoryPathsResponse:
         _v = _d.get("paths")
         if _v is not None:
             obj.paths = [MemoryPath.from_dict(x) for x in _v]
-        _v = _d.get("memories")
-        if _v is not None:
-            obj.memories = [MemoryRow.from_dict(x) for x in _v]
         _v = _d.get("nextPageToken")
         if _v is not None:
             obj.next_page_token = _v
@@ -6953,21 +6881,15 @@ class MemoryPathsResponse:
 @dataclasses.dataclass
 class MoveMemoryRequest:
     from_path: str = ""
-    from_name: str = ""
     to_path: str = ""
-    to_name: str = ""
     expect_source_id: Optional[str] = None
 
     def to_dict(self) -> dict:
         out = {}
         if self.from_path != "":
             out["fromPath"] = self.from_path
-        if self.from_name != "":
-            out["fromName"] = self.from_name
         if self.to_path != "":
             out["toPath"] = self.to_path
-        if self.to_name != "":
-            out["toName"] = self.to_name
         if self.expect_source_id is not None:
             out["expectSourceId"] = self.expect_source_id
         return out
@@ -6977,15 +6899,9 @@ class MoveMemoryRequest:
         _v = _d.get("fromPath")
         if _v is not None:
             obj.from_path = _v
-        _v = _d.get("fromName")
-        if _v is not None:
-            obj.from_name = _v
         _v = _d.get("toPath")
         if _v is not None:
             obj.to_path = _v
-        _v = _d.get("toName")
-        if _v is not None:
-            obj.to_name = _v
         _v = _d.get("expectSourceId")
         if _v is not None:
             obj.expect_source_id = _v
@@ -7023,20 +6939,14 @@ class MoveMemoryResponse:
 @dataclasses.dataclass
 class CopyMemoryRequest:
     from_path: str = ""
-    from_name: str = ""
     to_path: str = ""
-    to_name: str = ""
 
     def to_dict(self) -> dict:
         out = {}
         if self.from_path != "":
             out["fromPath"] = self.from_path
-        if self.from_name != "":
-            out["fromName"] = self.from_name
         if self.to_path != "":
             out["toPath"] = self.to_path
-        if self.to_name != "":
-            out["toName"] = self.to_name
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "CopyMemoryRequest":
@@ -7044,15 +6954,9 @@ class CopyMemoryRequest:
         _v = _d.get("fromPath")
         if _v is not None:
             obj.from_path = _v
-        _v = _d.get("fromName")
-        if _v is not None:
-            obj.from_name = _v
         _v = _d.get("toPath")
         if _v is not None:
             obj.to_path = _v
-        _v = _d.get("toName")
-        if _v is not None:
-            obj.to_name = _v
         return obj
 
 @dataclasses.dataclass
@@ -7198,7 +7102,6 @@ class DeleteMemoriesResponse:
 class PendingMemory:
     id: str = ""
     path: str = ""
-    name: str = ""
     live_body: str = ""
     pending_body: str = ""
     pending_delete: bool = False
@@ -7216,8 +7119,6 @@ class PendingMemory:
             out["id"] = self.id
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         if self.live_body != "":
             out["liveBody"] = self.live_body
         if self.pending_body != "":
@@ -7248,9 +7149,6 @@ class PendingMemory:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         _v = _d.get("liveBody")
         if _v is not None:
             obj.live_body = _v
@@ -7489,7 +7387,6 @@ class PutProjectIdentityResponse:
 class MemoryTrashEntry:
     id: str = ""
     path: str = ""
-    name: str = ""
     batch_id: str = ""
     deleted_at: Optional[datetime.datetime] = None
     deleted_by_kind: str = "MEMORY_ACTOR_KIND_UNSPECIFIED"
@@ -7502,8 +7399,6 @@ class MemoryTrashEntry:
             out["id"] = self.id
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         if self.batch_id != "":
             out["batchId"] = self.batch_id
         if self.deleted_at is not None:
@@ -7524,9 +7419,6 @@ class MemoryTrashEntry:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         _v = _d.get("batchId")
         if _v is not None:
             obj.batch_id = _v
@@ -7602,7 +7494,6 @@ class RestoreMemoryRequest:
     batch_id: Optional[str] = None
     selected_ids: list[str] = dataclasses.field(default_factory=list)
     restore_as_path: Optional[str] = None
-    restore_as_name: Optional[str] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -7610,8 +7501,6 @@ class RestoreMemoryRequest:
             out["selectedIds"] = [x for x in self.selected_ids]
         if self.restore_as_path is not None:
             out["restoreAsPath"] = self.restore_as_path
-        if self.restore_as_name is not None:
-            out["restoreAsName"] = self.restore_as_name
         _set_target = [x for x in (self.id, self.batch_id) if x is not None]
         if len(_set_target) > 1:
             raise ValueError("RestoreMemoryRequest: at most one arm of oneof 'target' may be set")
@@ -7635,9 +7524,6 @@ class RestoreMemoryRequest:
         _v = _d.get("restoreAsPath")
         if _v is not None:
             obj.restore_as_path = _v
-        _v = _d.get("restoreAsName")
-        if _v is not None:
-            obj.restore_as_name = _v
         return obj
 
 @dataclasses.dataclass
@@ -7762,7 +7648,6 @@ class MemoryConflict:
     kind: str = "MEMORY_CONFLICT_KIND_UNSPECIFIED"
     id: str = ""
     path: str = ""
-    name: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -7772,8 +7657,6 @@ class MemoryConflict:
             out["id"] = self.id
         if self.path != "":
             out["path"] = self.path
-        if self.name != "":
-            out["name"] = self.name
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryConflict":
@@ -7787,9 +7670,6 @@ class MemoryConflict:
         _v = _d.get("path")
         if _v is not None:
             obj.path = _v
-        _v = _d.get("name")
-        if _v is not None:
-            obj.name = _v
         return obj
 
 @dataclasses.dataclass
@@ -7798,6 +7678,7 @@ class MemoryPath:
     memories: int = 0
     tasks: int = 0
     updated_at: Optional[datetime.datetime] = None
+    memory: bool = False
 
     def to_dict(self) -> dict:
         out = {}
@@ -7809,6 +7690,8 @@ class MemoryPath:
             out["tasks"] = self.tasks
         if self.updated_at is not None:
             out["updatedAt"] = _ts_out(self.updated_at)
+        if self.memory != False:
+            out["memory"] = self.memory
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "MemoryPath":
@@ -7825,6 +7708,9 @@ class MemoryPath:
         _v = _d.get("updatedAt")
         if _v is not None:
             obj.updated_at = _ts_in(_v, "updatedAt")
+        _v = _d.get("memory")
+        if _v is not None:
+            obj.memory = _v
         return obj
 
 @dataclasses.dataclass

@@ -157,7 +157,7 @@ func (f *summarizerFakeStore) PutMemory(context.Context, string, Memory, PutOpts
 	return Memory{}, nil
 }
 
-func (f *summarizerFakeStore) GetMemory(context.Context, string, string, string) (Memory, error) {
+func (f *summarizerFakeStore) GetMemory(context.Context, string, string) (Memory, error) {
 	f.unused("GetMemory")
 	return Memory{}, nil
 }
@@ -167,22 +167,22 @@ func (f *summarizerFakeStore) MemoryTree(context.Context, string, string, TreeOp
 	return TreePage{}, nil
 }
 
-func (f *summarizerFakeStore) DeleteMemory(context.Context, string, string, string) error {
+func (f *summarizerFakeStore) DeleteMemory(context.Context, string, string) error {
 	f.unused("DeleteMemory")
 	return nil
 }
 
-func (f *summarizerFakeStore) EditMemory(context.Context, string, string, string, string, string, Writer) (Memory, error) {
+func (f *summarizerFakeStore) EditMemory(context.Context, string, string, string, string, Writer) (Memory, error) {
 	f.unused("EditMemory")
 	return Memory{}, nil
 }
 
-func (f *summarizerFakeStore) AppendMemory(context.Context, string, string, string, string, Writer) (Memory, error) {
+func (f *summarizerFakeStore) AppendMemory(context.Context, string, string, string, Writer) (Memory, error) {
 	f.unused("AppendMemory")
 	return Memory{}, nil
 }
 
-func (f *summarizerFakeStore) VerifyMemory(context.Context, string, string, string) (Memory, error) {
+func (f *summarizerFakeStore) VerifyMemory(context.Context, string, string) (Memory, error) {
 	f.unused("VerifyMemory")
 	return Memory{}, nil
 }
@@ -196,12 +196,12 @@ func (f *summarizerFakeStore) MemoryPaths(context.Context, string, string, int) 
 	return nil, nil
 }
 
-func (f *summarizerFakeStore) MoveMemory(context.Context, string, string, string, string, string, Writer, *string) (Memory, error) {
+func (f *summarizerFakeStore) MoveMemory(context.Context, string, string, string, Writer, *string) (Memory, error) {
 	f.unused("MoveMemory")
 	return Memory{}, nil
 }
 
-func (f *summarizerFakeStore) CopyMemory(context.Context, string, string, string, string, string, Writer) (Memory, error) {
+func (f *summarizerFakeStore) CopyMemory(context.Context, string, string, string, Writer) (Memory, error) {
 	f.unused("CopyMemory")
 	return Memory{}, nil
 }

@@ -33,11 +33,11 @@ func renderInstructions(match ProjectMatch, input []InstructionEntry, more ScanR
 	for _, r := range rows {
 		n, fits := instructionFits(r, instructionPayloadLimit-b.Len())
 		skip := omitted != 0 || !fits
-		entries = append(entries, RenderEntry{r.Path, r.Name, r.ID, "auto-load", n, skip})
+		entries = append(entries, RenderEntry{r.Path, r.ID, "auto-load", n, skip})
 		if skip {
 			omitted++
 			if len(keys) < InstructionNoticeKeys {
-				keys = append(keys, clipRenderBytes(escapeRenderLine(r.Path), 220)+"/"+clipRenderBytes(escapeRenderLine(r.Name), 100))
+				keys = append(keys, clipRenderBytes(escapeRenderLine(r.Path), 321))
 			}
 			continue
 		}
@@ -74,12 +74,12 @@ func UserBlockLowerBound(user []InstructionEntry) int {
 	// At least the heading, the shortest possible child project line, and
 	// the shorter version of the directions always survive intact. Replace
 	// <slug> with a one-byte slug for the smallest possible length.
-	base := len("# Memory\nProject: x.\n\n") + len(memoryDirections) - len("<slug>") + 1
+	base := len("# Memory\nProject: x.\n\n") + len(strings.ReplaceAll(memoryDirections, "<slug>", "x"))
 	base += min(0, len(nonAutoloadBackgroundDirection)-len(backgroundDirection))
 	const maxHeader = len(instructionHeaderPrefix+", projects..auto-load)") + maxLabelBytes
 	remaining := instructionPayloadLimit - maxHeader
 	for _, row := range sortedInstructions(user) {
-		if row.Path != "user.auto-load" && !strings.HasPrefix(row.Path, "user.auto-load.") {
+		if !strings.HasPrefix(row.Path, "user.auto-load.") || ClassifyKey(row.Path) != KeyInstruction {
 			break
 		}
 		size, fits := instructionFits(row, remaining)
@@ -107,7 +107,7 @@ func sortedInstructions(input []InstructionEntry) []InstructionEntry {
 			}
 			return 1
 		}
-		return cmp.Or(cmp.Compare(a.Path, b.Path), cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+		return cmp.Compare(a.Path, b.Path)
 	})
 	return rows
 }

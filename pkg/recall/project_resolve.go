@@ -17,7 +17,7 @@ func CanonicalRemoteKey(raw string) ([]string, bool) {
 
 const maxLabelBytes = 256
 
-func reservedProjectSlug(s string) bool { return s == "auto-load" || s == "shared" }
+func reservedProjectSlug(s string) bool { return s == "auto-load" }
 
 // SlugFromName converts a name to a project path label.
 func SlugFromName(name string) string {

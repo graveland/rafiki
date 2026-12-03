@@ -3121,8 +3121,6 @@ pub struct RecallHit {
     pub ordinal_to: i32,
     #[prost(string, tag = "11")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "12")]
-    pub name: ::prost::alloc::string::String,
     #[prost(string, tag = "13")]
     pub title: ::prost::alloc::string::String,
     #[prost(double, tag = "14")]
@@ -3191,8 +3189,6 @@ pub struct MemoryRow {
     pub id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "3")]
-    pub name: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]
     pub body: ::prost::alloc::string::String,
     #[prost(string, tag = "5")]
@@ -3227,8 +3223,6 @@ pub struct MemoryRow {
 pub struct GetMemoryRequest {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub name: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetMemoryResponse {
@@ -3364,8 +3358,6 @@ pub struct MemoryProjectCandidate {
 pub struct MemoryRenderEntry {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub name: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub id: ::prost::alloc::string::String,
     /// auto-load, index, or directory.
@@ -3426,8 +3418,6 @@ pub struct TreeChange {
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "3")]
-    pub name: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]
     pub op: ::prost::alloc::string::String,
     #[prost(string, tag = "5")]
@@ -3441,8 +3431,6 @@ pub struct TreeChange {
 pub struct PutMemoryRequest {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub name: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub body: ::prost::alloc::string::String,
     /// must be valid JSON; empty means "{}"
@@ -3469,8 +3457,6 @@ pub struct PutMemoryResponse {
 pub struct DeleteMemoryRequest {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub name: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteMemoryResponse {
@@ -3484,8 +3470,6 @@ pub struct DeleteMemoryResponse {
 pub struct EditMemoryRequest {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub name: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub old_string: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]
@@ -3502,8 +3486,6 @@ pub struct EditMemoryResponse {
 pub struct AppendMemoryRequest {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub name: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub text: ::prost::alloc::string::String,
 }
@@ -3518,8 +3500,6 @@ pub struct AppendMemoryResponse {
 pub struct VerifyMemoryRequest {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub name: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct VerifyMemoryResponse {
@@ -3533,7 +3513,7 @@ pub struct MemoryPathsRequest {
     /// Legacy depth (0 = unlimited). Must be 0 in children mode.
     #[prost(int32, tag = "2")]
     pub depth: i32,
-    /// Distinct immediate paths with whole-subtree counts.
+    /// Immediate child nodes of prefix with subtree counts.
     #[prost(bool, tag = "3")]
     pub children: bool,
     /// 1 through 200 opts into paging; default 200 with children or a token.
@@ -3542,17 +3522,11 @@ pub struct MemoryPathsRequest {
     /// Opaque continuation for the same query.
     #[prost(string, tag = "5")]
     pub page_token: ::prost::alloc::string::String,
-    /// Children mode only: also return previews directly at prefix.
-    #[prost(bool, tag = "6")]
-    pub include_memories: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryPathsResponse {
     #[prost(message, repeated, tag = "1")]
     pub paths: ::prost::alloc::vec::Vec<MemoryPath>,
-    /// Direct previews; paths precede these in the combined page.
-    #[prost(message, repeated, tag = "2")]
-    pub memories: ::prost::alloc::vec::Vec<MemoryRow>,
     #[prost(string, tag = "3")]
     pub next_page_token: ::prost::alloc::string::String,
 }
@@ -3560,12 +3534,8 @@ pub struct MemoryPathsResponse {
 pub struct MoveMemoryRequest {
     #[prost(string, tag = "1")]
     pub from_path: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub from_name: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub to_path: ::prost::alloc::string::String,
-    #[prost(string, tag = "4")]
-    pub to_name: ::prost::alloc::string::String,
     /// Refuse if the live source is not this memory ID.
     #[prost(string, optional, tag = "5")]
     pub expect_source_id: ::core::option::Option<::prost::alloc::string::String>,
@@ -3584,12 +3554,8 @@ pub struct MoveMemoryResponse {
 pub struct CopyMemoryRequest {
     #[prost(string, tag = "1")]
     pub from_path: ::prost::alloc::string::String,
-    #[prost(string, tag = "2")]
-    pub from_name: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub to_path: ::prost::alloc::string::String,
-    #[prost(string, tag = "4")]
-    pub to_name: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CopyMemoryResponse {
@@ -3644,8 +3610,6 @@ pub struct PendingMemory {
     pub id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "3")]
-    pub name: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]
     pub live_body: ::prost::alloc::string::String,
     #[prost(string, tag = "5")]
@@ -3746,8 +3710,6 @@ pub struct MemoryTrashEntry {
     pub id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "3")]
-    pub name: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]
     pub batch_id: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "5")]
@@ -3783,11 +3745,9 @@ pub struct RestoreMemoryRequest {
     /// Batch only; empty selects the entire batch.
     #[prost(string, repeated, tag = "3")]
     pub selected_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Both path and name required; single selected item only.
+    /// Full memory key; single selected item only.
     #[prost(string, optional, tag = "4")]
     pub restore_as_path: ::core::option::Option<::prost::alloc::string::String>,
-    #[prost(string, optional, tag = "5")]
-    pub restore_as_name: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(oneof = "restore_memory_request::Target", tags = "1, 2")]
     pub target: ::core::option::Option<restore_memory_request::Target>,
 }
@@ -3854,9 +3814,9 @@ pub struct MemoryConflict {
     pub id: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub path: ::prost::alloc::string::String,
-    #[prost(string, tag = "4")]
-    pub name: ::prost::alloc::string::String,
 }
+/// Each MemoryPath is one path node: memories and tasks count at or below it,
+/// and updated_at is the latest at or below it.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryPath {
     #[prost(string, tag = "1")]
@@ -3867,6 +3827,9 @@ pub struct MemoryPath {
     pub tasks: i32,
     #[prost(message, optional, tag = "4")]
     pub updated_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// A live memory's key is exactly this node.
+    #[prost(bool, tag = "5")]
+    pub memory: bool,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct RecallBackfillRequest {

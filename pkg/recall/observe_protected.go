@@ -46,7 +46,7 @@ func (s *observingStore) ApproveMemory(ctx context.Context, p ReviewProof) (Revi
 		if result.Memory != nil {
 			_, _ = s.write(a.OwnerUserID, "put", Writer{}, *result.Memory, nil)
 		} else if prev.ID != "" {
-			s.report(a.OwnerUserID, prev.Path, prev.Name, "delete", "", "", time.Now())
+			s.report(a.OwnerUserID, prev.Path, "delete", "", "", time.Now())
 		}
 	}
 	return result, err

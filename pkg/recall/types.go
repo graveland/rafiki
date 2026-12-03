@@ -46,7 +46,6 @@ type Hit struct {
 	OrdinalFrom      int
 	OrdinalTo        int
 	Path             string
-	Name             string
 	Title            string
 	Rank             int     // 1-based rank within its source list (set by Store)
 	Score            float64 // fused RRF score (set by Search)

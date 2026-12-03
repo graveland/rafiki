@@ -56,18 +56,20 @@ const (
 	KeyReserved
 )
 
-// ClassifyKey classifies an already validated key. The SQL instruction CHECK
-// matches these exact, case-sensitive roots, including each root itself.
-func ClassifyKey(path, name string) KeyClass {
-	first, rest, _ := strings.Cut(path, ".")
-	second, rest, _ := strings.Cut(rest, ".")
-	third, _, _ := strings.Cut(rest, ".")
+// ClassifyKey classifies a syntactically valid path. Instruction keys are strict
+// descendants of user.auto-load or projects.<slug>.auto-load.
+func ClassifyKey(path string) KeyClass {
+	labels := strings.Split(path, ".")
 	switch {
-	case first == "shared":
+	case labels[0] == "shared":
 		return KeyReserved
-	case (first == "user" && second == "auto-load") || (first == "projects" && second != "" && third == "auto-load"):
+	case isMemoryNamespace(labels):
+		return KeyReserved
+	case len(labels) >= 3 && labels[0] == "user" && labels[1] == "auto-load":
 		return KeyInstruction
-	case first == "projects" && second != "" && rest == "" && name == "identity":
+	case len(labels) >= 4 && labels[0] == "projects" && labels[2] == "auto-load":
+		return KeyInstruction
+	case len(labels) == 3 && labels[0] == "projects" && labels[2] == "identity":
 		return KeyAnchor
 	default:
 		return KeyOrdinary
@@ -231,7 +233,7 @@ type MemoryTrashPage struct {
 type RestoreMemorySpec struct {
 	ID, BatchID string
 	SelectedIDs []string
-	RestoreAs   *MemoryKey
+	RestoreAs   *MemoryKey // Full memory key; single selected item only.
 }
 
 type MoveMemoryTreeSpec struct {

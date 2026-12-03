@@ -11,7 +11,7 @@ import (
 )
 
 // ErrSearchUnavailable is returned INSTEAD of searching when the database has
-// no bm25 access method — an install without the pg_textsearch extension (an
+// no bm25 access method; an install without the pg_textsearch extension (an
 // embedded one has neither pg_textsearch nor vector). Every search source is
 // BM25-backed, so there is nothing to degrade to: the caller gets this
 // sentinel rather than the SQL error an index-less search would raise. Memory
@@ -244,7 +244,7 @@ func formatHit(h Hit) string {
 	date := h.When.UTC().Format("2006-01-02")
 	switch h.Source {
 	case SourceMemory:
-		line := fmt.Sprintf("%s  %-7s  %s/%s  %s  %q", h.ID, h.Source, h.Path, h.Name, date, h.Snippet)
+		line := fmt.Sprintf("%s  %-7s  %s  %s  %q", h.ID, h.Source, h.Path, date, h.Snippet)
 		now := time.Now()
 		line += " · updated " + memoryAge(now, h.UpdatedAt)
 		if h.VerifiedAt != nil {
