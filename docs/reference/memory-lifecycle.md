@@ -1,5 +1,15 @@
 # Memory lifecycle
 
+A memory key is one full ltree path, unique among an owner's live entries
+(`memory_live_key` on `owner_user_id, path`). The final label is the display
+name (`recall.Leaf` in Go, `subpath(path, -1)` in SQL); there is no separate
+name column. A node may hold a memory and have descendants. Single-label
+roots, `projects.<slug>`, `child.<id>`, and keys ending in `auto-load` cannot
+hold a memory (`memory_key_shape` and `recall.ValidWritePath`). Instruction
+entries are strict descendants of `user.auto-load` or
+`projects.<slug>.auto-load`, as enforced by `instruction_root` and
+`recall.ClassifyKey`.
+
 Deletes are transactional soft deletes. Each operation stamps one batch UUID,
 writer kind and owner, including move-source tombstones and approved deletes.
 There is no purge operation or purge job. Legacy unstamped tombstones stay
@@ -15,10 +25,13 @@ root at depth three or deeper, never in shared or protected namespaces. A pendin
 proposal blocks the whole write. A named human receives `actual_count` with
 nothing deleted if a selected member is concurrently removed before its lock;
 rows inserted after the selection snapshot are not selected. Recount and ask
-for fresh confirmation on a mismatch; do not retry automatically.
+for fresh confirmation on a mismatch; do not retry automatically. For tree
+delete, list the target's parent at depth 1 with `MemoryPaths` and use the
+matching node's `memories` as `expect_count`. This counts live memories at
+and below the target, not tasks; the listing never includes the prefix node.
 
 Trash has an owner- and batch-bound continuation. Restore accepts a row or a
-batch (optionally selecting members); restore-as requires exactly one row.
+batch (optionally selecting members); restore-as requires exactly one row and a full destination path.
 Restore never overwrites. A move-source tombstone cannot be restored while its
 linked destination is live. A rejected never-published placeholder is not
 restorable. Restore is a new human write, not a replay of prior approval; old

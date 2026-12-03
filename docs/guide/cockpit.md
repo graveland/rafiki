@@ -199,7 +199,7 @@ draft and asks you to upgrade, without trying the legacy write route.
 | `u` | Set a selected memory's expiry using an RFC3339 timestamp with a time zone; submit blank to clear |
 | `w` | From opened memory details, read the last writer's transcript; Esc returns to the memory |
 | `q` | Ask to discard a retained draft |
-| `m`, `v` | Move the selected memory to `path/name`, or verify it |
+| `m`, `v` | Move the selected memory to a full dotted path, or verify it |
 | `d` | Delete the selected memory by ID: asks first; `d` or `y` confirms, any other key cancels |
 | `D` | Ask to delete the selected path's entire subtree, including hidden rows |
 | `Space`, `X` | Mark or unmark a memory; ask to delete all marked memories in one request |
@@ -259,7 +259,7 @@ SCP-style remotes or canonical keys such as `org/repo`.
 be restored. In `S`, Enter opens the selected row’s delete
 batch; move down at the end for another page. `s` restores one row, `R`
 restores the batch (Space marks a subset inside it), and `a` restores the
-selected row as a different `path/name`. Confirm with `y`. A conflict leaves
+selected row at a different full dotted path. Confirm with `y`. A conflict leaves
 the batch unchanged; choose another destination or a smaller selection. The
 cockpit reloads trash after a restore and does not offer cached targets if
 that refresh fails. In-place restore keeps the memory ID; restore-as may use
@@ -283,8 +283,9 @@ commit.
 A refused or unavailable privileged view is not an empty list.
 
 **All** starts with the owner root. Opening the browser or expanding an
-unloaded path fetches one page of up to 200 entries: child paths first, then
-memories stored directly at that level. Folded levels keep pages already
+unloaded path fetches one page of up to 200 immediate child nodes in path
+order. A node can hold a memory and also have children; opening the memory
+fetches its body separately. Folded levels keep pages already
 loaded. Moving the cursor within ten visible rows of the last loaded row at
 its own level fetches one more page if one is available. A navigation key at
 the edge can qualify too. Other levels do not advance, and a page arriving
@@ -298,15 +299,11 @@ descendants: **expired** (at or past the validity deadline), **unverified**
 **unread** (never read or more than 90 days ago). Open a path to change scope;
 moving the cursor or opening a matching memory does not change scope. Move
 near the end of the shown matches to fetch the next page. Each page uses the
-same time cutoff. Navigating path rows in time modes fetches only paths, not
-hidden direct previews. Switching between All and a time mode on a long level
-may retrieve pages of paths you have already seen before new paths appear.
-Each qualifying navigation key fetches at most one page, and rows never appear
-twice. Press `r` in a time mode to restart the selected subtree
-query. The `/` path substring narrows already loaded paths and keeps their
+same time cutoff. Each qualifying navigation key fetches at most one page.
+Press `r` in a time mode to restart the selected subtree query. The `/` path substring narrows already loaded paths and keeps their
 ancestors for navigation; clear it to browse unlisted branches. It does not
 limit which descendants the server checks for the time filter. If there is
-no selected path, `n` asks for `path/name`.
+no selected path, `n` asks for a full dotted path.
 
 `F` queries metadata containment on the server, e.g. `{"tag":"prune"}`. It
 combines with the time filter, covers folded descendants, and uses the same

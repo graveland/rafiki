@@ -1332,15 +1332,15 @@ rafiki recall context <hit-id> [--before N] [--after N] [--max-chars N]
 rafiki memory tree <path> [--depth N] [--omit-body] [--page-size N]
                           [--expired-only] [--unverified-since RFC3339] [--unread-since RFC3339]
 rafiki memory paths [prefix] [--depth N] [--children] [--page-size N] [--page-token TOKEN]
-rafiki memory mv <from-path> <from-name> <to-path> <to-name> [--expect-source-id UUID]
-rafiki memory cp <from-path> <from-name> <to-path> <to-name>
-rafiki memory get <path> <name>
-rafiki memory put <path> <name> [--body TEXT | --file PATH | stdin] [--meta JSON_OBJECT]
+rafiki memory mv <from-path> <to-path> [--expect-source-id UUID]
+rafiki memory cp <from-path> <to-path>
+rafiki memory get <path>
+rafiki memory put <path> [--body TEXT | --file PATH | stdin] [--meta JSON_OBJECT]
                                [--expect-version N] [--expect-memory-id UUID] [--valid-until RFC3339]
-rafiki memory edit <path> <name> --old TEXT --new TEXT
-rafiki memory append <path> <name> <text>
-rafiki memory verify <path> <name>
-rafiki memory delete <path> <name>
+rafiki memory edit <path> --old TEXT --new TEXT
+rafiki memory append <path> <text>
+rafiki memory verify <path>
+rafiki memory delete <path>
 rafiki memory rm -r <path> --expect-count N [--lift-caps]
 rafiki memory render [--cwd DIR] [--section auto-load|index|all] [--stats] [--include-pending]
                      [--preview-child] [--preview-tool TOOL]... [--format text|prompt]
@@ -1351,8 +1351,8 @@ rafiki memory approve ID --generation N --pending-sha256 SHA --live-sha256 SHA
 rafiki memory reject ID --generation N --pending-sha256 SHA --live-sha256 SHA
 rafiki memory identity put SLUG [--dir ENTRY]... [--remote REMOTE]...
 rafiki memory trash [--batch ID] [--page-size N] [--page-token TOKEN]
-rafiki memory restore ID [--as PATH/NAME]
-rafiki memory restore --batch ID [--select ID]...
+rafiki memory restore ID [--as <path>]
+rafiki memory restore --batch ID [--select ID]... [--as <path>]
 rafiki memory move-tree FROM TO [--expect-count N] [--lift-caps]
 rafiki memory move-tree --undo BATCH [--lift-caps]
 rafiki memory backfill --since DURATION|RFC3339 --max-cost USD   # admin credential
@@ -1360,7 +1360,7 @@ rafiki memory status
 ```
 
 - **`recall`** prints `ID`, `SOURCE`, `WHEN`, `WHERE`, `SNIPPET` — one line
-  per hit, never full text. WHERE is a memory's `path/name`, else a
+  per hit, never full text. WHERE is a memory's full `path`, else a
   conversation's `repo·name`. `-o json` prints the hit array as-is and
   `-o jsonl` one hit per line. `--source` is repeatable and accepts
   `memory`, `summary` and `window`; anything else the daemon refuses.
@@ -1370,11 +1370,10 @@ rafiki memory status
   prints plain text in every output mode; cobra resolves the literal word
   `context` as the subcommand, so it is never read as a query.
 - **`memory put`** resolves the body from `--body`, else `--file` (`-` reads
-  stdin), else piped stdin; `--meta` must be a JSON object. A path is 1+
-  dot-separated labels (`[A-Za-z0-9_-]`, 1 to 256 characters each). Puts
-  starting with `child` require `c_` plus ASCII letters or digits as the
-  second label; reads, trees, and deletes still accept bare `child` and
-  legacy child paths. The daemon rejects bodies larger than 16,384 bytes
+  stdin), else piped stdin; `--meta` must be a JSON object. Pass the full
+  dot-separated key, including the display name as the last label. See
+  [Recall and memory](guide/recall.md) for key validation and reservations.
+  The daemon rejects bodies larger than 16,384 bytes
   with `InvalidArgument`; store a short description and point to the full
   document with `--meta '{"ref":"..."}'`. `--valid-until` sets the expiry;
   omitting it clears any existing expiry. `--expect-version 0` is create-only.
@@ -1388,8 +1387,10 @@ rafiki memory status
   without rewriting the body.
 - **`memory delete`** tombstones one ordinary memory. An agent change to an
   instruction key can instead yield a pending receipt. **`memory rm -r`**
-  tombstones live memories only if `--expect-count` matches; it does not
-  remove task rows. If a selected row is removed concurrently, a named human
+  tombstones live memories only if `--expect-count` matches. List the target's
+  parent with `memory paths --children` and take the matching row's memory
+  count, not its task count or the number of listed rows. It does not remove
+  task rows. If a selected row is removed concurrently, a named human
   gets a count mismatch and the command deletes nothing. List the subtree again
   and confirm a fresh count before retrying; the CLI never retries for you.
   Inserts outside the original selection are not deleted. `--lift-caps`
@@ -1424,7 +1425,8 @@ rafiki memory status
   **`memory move-tree`** renames a subtree; use the rename receipt's batch ID
   for `--undo`. An inverse of more than 25 memories and tasks combined needs
   its own `--lift-caps`; it never inherits the forward lift. Restoring to a
-  different key with `--as` creates a new live ID and consumes the old
+  different key with `--as <path>` requires exactly one selected row. It
+  creates a new live ID and consumes the old
   tombstone; restoring in place keeps the ID but clears old deletion, move,
   approval and writer attribution. Task notes must remain on the same task;
   restore cannot revive a note whose task was moved or replaced. Rename

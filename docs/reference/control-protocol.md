@@ -214,18 +214,18 @@ value — **4** today, and a peer that sends no header is an epoch-1 peer
 (`pkg/protocol/epoch.go`; the constant is bumped on every wire-breaking
 change). It rides the HTTP header **`Rafiki-Protocol`** (`protocol.EpochHeader`).
 
-**Connect (control plane).** Every client request carries `Rafiki-Protocol: 4`
+**Connect (control plane).** Every client request carries `Rafiki-Protocol: 5`
 — the Go client transport sets it in `bearerTransport` (`cmd/rafiki/connectclient.go`),
 unconditionally, token or not, and `rafiki-py` sets it in its own transport.
 The daemon gates every `/rafiki.v1.` request with `pkg/server.RequireEpoch`,
 applied at the OUTERMOST layer of BOTH mounts (before authentication, so the
 authentication-exempt `Login` service is gated too — the `Login` route carries
 no interceptors but still speaks the current wire). The gate sets
-`Rafiki-Protocol: 4` on the response unconditionally (refusals included, so a
+`Rafiki-Protocol: 5` on the response unconditionally (refusals included, so a
 client can always read the daemon's epoch) and passes a request through only
 when its header is exactly the daemon's epoch. A missing or different value is
 a Connect error — code `failed_precondition` (HTTP 400), `ErrorInfo` reason
-`protocol_mismatch`, message "this daemon speaks rafiki protocol 4; upgrade
+`protocol_mismatch`, message "this daemon speaks rafiki protocol 5; upgrade
 your rafiki client (peer sent none)". A stream is refused with the SAME code,
 message and reason, but in the form the caller's protocol expects: a Connect
 streaming request (`Content-Type: application/connect+`) gets the enveloped
@@ -233,7 +233,7 @@ HTTP-200 end-of-stream error, so a connect-go streaming client surfaces the
 `failed_precondition` and the message instead of a bare `internal: HTTP status
 400 Bad Request` (its streaming client ignores the body of a non-200 response);
 a unary request keeps the HTTP-400 JSON form. Every refusal — stream or unary —
-still carries `Rafiki-Protocol: 4`.
+still carries `Rafiki-Protocol: 5`.
 
 **Executor provider relay capability.** `Rafiki-Provider-Relay: 1` is optional
 Connect metadata on the executor’s existing `Describe` response and a marker
@@ -247,7 +247,7 @@ or prompts. Upgrade both ends when using `via_executor` providers. See
 Python SDK both check the response's `Rafiki-Protocol`: a response without it
 (an old daemon) or with another value fails with a **terminal**
 `failed_precondition` (reason `protocol_mismatch`) — "daemon speaks rafiki
-protocol N; this client speaks 4 — upgrade the daemon". It is never surfaced as
+protocol N; this client speaks 5 - upgrade the daemon". It is never surfaced as
 `unavailable`, which would read as "is rafikid running?" and make an
 Unavailable-retrying caller (the cockpit's stream loop included) retry an old
 daemon forever. The daemon's own `protocol_mismatch` refusal is never masked —
@@ -940,19 +940,19 @@ call at all — and is described under "Owner isolation between users" below.
 | `GetPreset` | unary · anyCaller | exempt — read-only, non-scoped facts; no owner dimension (anyCaller) | One preset: the latest live version's row by default, every version live and deleted with `history`; `CodeNotFound` when no version exists |
 | `PutPreset` | unary · childScoped | exempt — presets resolve against the connection's owner | Save a new version of a preset — insert-only, never an overwrite. The name must be `<name>` or `<group>:<role>` and the spec must validate (kind, thinking level off|low|medium|high|xhigh, budgets >= 0, known tool names, label keys mirroring the spawn path's rules — `[A-Za-z0-9_./-]` only, never `owner` or a `rafiki/`/`fundi/` key); a user credential, or the per-child secret of a TOP-LEVEL child (stamped as the writer); a parented child is refused `CodePermissionDenied` (`connectPresets.authoringChild`) and every other child shape by the provenance gate ("Who may call what") |
 | `DeletePreset` | unary · childScoped | exempt — presets resolve against the connection's owner | Stamp `deleted_at` on every live version of one preset's name — the only mutation a preset row ever undergoes; the history keeps the rows. Admitted like `PutPreset` |
-| `Recall` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Hybrid search (BM25 + vector, RRF-fused) over memories, conversation summaries and windows. `meta_json` accepts a JSON object for memory metadata containment; empty or JSON null means no metadata filter, arrays and scalars are `CodeInvalidArgument`. `query` is required (`CodeInvalidArgument` otherwise); `sources` filters to some of `memory`/`summary`/`window` (empty = all three, an unknown name `CodeInvalidArgument`); `under` is an ltree path prefix for memories, `repo` a basename filter for conversation sources; `since`/`until` are `Timestamp`s bounding hit activity (**unset or the epoch = unbounded**); `limit` 0 means the default (10), clamped to 50. Hits carry `id` (`m:`/`s:`/`w:`-prefixed: the key `RecallContext` expands), `source`, `snippet`, `when` (a `Timestamp`), conversation identity/repo/kind, ordinal span, memory path/name, summary title and the fused `score`. **A database without `pg_textsearch` cannot search**: it answers `CodeUnavailable` (`recall.ErrSearchUnavailable`, "recall search needs the pg_textsearch extension, which this database does not have") before the store is reached, the same way the in-process `recall` tool does |
+| `Recall` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Hybrid search (BM25 + vector, RRF-fused) over memories, conversation summaries and windows. `meta_json` accepts a JSON object for memory metadata containment; empty or JSON null means no metadata filter, arrays and scalars are `CodeInvalidArgument`. `query` is required (`CodeInvalidArgument` otherwise); `sources` filters to some of `memory`/`summary`/`window` (empty = all three, an unknown name `CodeInvalidArgument`); `under` is an ltree path prefix for memories, `repo` a basename filter for conversation sources; `since`/`until` are `Timestamp`s bounding hit activity (**unset or the epoch = unbounded**); `limit` 0 means the default (10), clamped to 50. Hits carry `id` (`m:`/`s:`/`w:`-prefixed: the key `RecallContext` expands), `source`, `snippet`, `when` (a `Timestamp`), conversation identity/repo/kind, ordinal span, full memory path, summary title and the fused `score`. **A database without `pg_textsearch` cannot search**: it answers `CodeUnavailable` (`recall.ErrSearchUnavailable`, "recall search needs the pg_textsearch extension, which this database does not have") before the store is reached, the same way the in-process `recall` tool does |
 | `RecallContext` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Expand one hit id: a window (`w:`) renders its message span plus `before`/`after` neighbouring messages (the wire takes 0 as "the window's own span"; the 3-each default is the fundi `recall_context` tool's substitution, not this verb's); a summary (`s:`) renders title + summary with its conversation header; a memory (`m:`) renders its live body, not proposed text. An exact project identity anchor (`projects.<slug>/identity`) appears by ID only to its named human owner; foreign and hidden IDs look absent. Only a child credential refreshes its read timestamp when the row has no pending proposal and the timestamp is unset or older than an hour. `max_chars` caps the text with **0 = uncapped** (the 8000 default is likewise the tool's substitution). An empty `id` is `CodeInvalidArgument`; a well-formed but unknown id is `CodeNotFound`; a malformed one (no `m:`/`s:`/`w:` prefix) falls through to `CodeInternal`. Not gated on the recall extension, unlike `Recall`: it expands an id the caller already holds, so it answers normally where search is off |
-| `GetMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | One of the CALLER'S own memories by `(path, name)`, body and meta included. For an agent reading an instruction key, staged text replaces the live body in this view, and a staged deletion looks absent. Named humans see the live view; agent access to an identity anchor by key is `PermissionDenied`. Does not refresh the stored read timestamp. Bare `child` and legacy child paths are accepted. Memories are always owner-scoped to the caller's own user id; an admin gets no one else's |
+| `GetMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | One of the CALLER'S own memories by its full `path`, body and meta included. For an agent reading an instruction key, staged text replaces the live body in this view, and a staged deletion looks absent. Named humans see the live view; agent access to an identity anchor by key is `PermissionDenied`. Does not refresh the stored read timestamp. Memories are always owner-scoped to the caller's own user id; an admin gets no one else's |
 | `MemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Owner-scoped memories under `path`, to `depth` (0 = unlimited). Opt in to bounded paging with `limit`; requests without paging or filters retain the full listing. Does not refresh read timestamps. See [Memory tree pages](#memory-tree-pages). `omit_body` returns at most the first 120 characters of the first line, with `size` still reporting full body bytes. Bare `child` and legacy child paths are accepted as prefixes; the agent tool always uses previews and caps its outline at 20,000 characters, retaining whole lines and reporting the exact omitted count |
 | `RenderMemory` | unary · userOnly | exempt: snapshot uses the caller's own user ID | Render a top-level memory block from caller-supplied project facts without accessing the caller's filesystem. See [Memory block rendering](#memory-block-rendering). |
 | `WatchTree` | server stream · ownerScoped | exempt: streams only the caller's owner's own tree | Live `TreeChange` messages for `prefix` and its descendants, or the whole owner tree if empty. Requires an owner; accepts syntactically valid legacy prefixes including bare `child`. The daemon admits a complete matching visible lifecycle batch into the subscriber's 256-event buffer or disconnects with `ResourceExhausted`; resnapshot before relying on the view. The stream is live and daemon-local, with no replay. After successful subscription the server flushes `Rafiki-Watch-Ready: 1` even if there are no changes. A refused subscription lacks this header; HTTP 200 and a streaming content type alone do not establish readiness. The header is optional for compatibility with older daemons. |
-| `PutMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Save or replace a memory at `(path, name)` under the caller's own user id, even for an admin. `path` must be dot-separated labels matching `[A-Za-z0-9_-]{1,256}`. **Intentional tightenings of the prior write validation policy:** (1) the `body` is capped at 16 KiB (16,384 bytes); use `meta.ref` to point to a larger document; (2) on writes under `child`, the second path label must match `c_[A-Za-z0-9]+`; (3) `meta_json` must be a JSON object, with empty input or JSON null treated as `{}`. These tightenings apply to all callers and return `CodeInvalidArgument`; the wire format and protocol epoch are unchanged. An invalid path or empty owner also returns `CodeInvalidArgument`. A put replaces the live row in place, sets `valid_until` (omission clears it), and refreshes verification. Omit both preconditions for an unconditional put. `expect_version: 0` requires absence (`CodeAlreadyExists` if live); a positive version must match (`CodeFailedPrecondition` otherwise). An optional `expect_memory_id` must be a UUID from the fetched row (`CodeInvalidArgument` if empty or malformed). The ID and version are checked under the same row lock. A missing or different ID returns `CodeFailedPrecondition`, even if the version would match. An identical put does not change the version or update timestamp. Instruction puts with empty text or expiry, or an agent metadata change, return `InvalidArgument`; agent writes to identity anchors return `PermissionDenied`. |
+| `PutMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Save or replace a memory at its full `path` under the caller's own user id, even for an admin. An invalid key or empty owner returns `CodeInvalidArgument`. The body is capped at 16 KiB (16,384 bytes); use `meta.ref` to point to a larger document. `meta_json` must be a JSON object; empty input or JSON null is treated as `{}`. A put replaces the live row in place, sets `valid_until` (omission clears it), and refreshes verification. Omit both preconditions for an unconditional put. `expect_version: 0` requires absence (`CodeAlreadyExists` if live); a positive version must match (`CodeFailedPrecondition` otherwise). An optional `expect_memory_id` must be a UUID from the fetched row (`CodeInvalidArgument` if empty or malformed). The ID and version are checked under the same row lock. A missing or different ID returns `CodeFailedPrecondition`, even if the version would match. An identical put does not change the version or update timestamp. Instruction puts with empty text or expiry, or an agent metadata change, return `InvalidArgument`; agent writes to identity anchors return `PermissionDenied`. |
 | `PutMemoryGuarded` | unary · ownerScoped | exempt: same owner binding as `PutMemory` | Reuses `PutMemoryRequest` and `PutMemoryResponse`. Requires `expect_version`. Explicit zero with no `expect_memory_id` creates atomically or returns `AlreadyExists`. A positive version must match, as must the row UUID if supplied, under the same row lock; otherwise the write returns `FailedPrecondition`. Version-only CAS cannot detect a replacement at the same version. A missing version or invalid guard returns `InvalidArgument`. |
-| `DeleteMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Tombstone (`deleted_at`) one of the caller's memories at `(path, name)`; an agent deleting a published instruction stages the deletion instead. An existing proposal locks the key. Bare `child` and legacy child paths are accepted. An unknown name is `CodeNotFound`. Never a hard delete |
+| `DeleteMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Tombstone (`deleted_at`) one of the caller's memories at its full `path`; an agent deleting a published instruction stages the deletion instead. An existing proposal locks the key. An absent key returns `CodeNotFound`. Never a hard delete |
 | `EditMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Atomically replace one non-empty, unique exact substring at an existing key (`CodeNotFound` if absent). Empty match, missing match, ambiguous match, no-op and oversized results answer `CodeInvalidArgument`. |
-| `AppendMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Append text, separating it with a newline when the existing body does not end in one, or create the entry if absent. Child destination validation applies only on creation. |
+| `AppendMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Append text, separating it with a newline when the existing body does not end in one, or create the entry if absent. Write-path validation applies when creating an absent key. |
 | `VerifyMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Refresh `verified_at` only, without changing body, version, update time or writer (`CodeNotFound` if absent). Verifying an instruction is not a proposal; an existing proposal blocks verification atomically with `memory_pending_locked`. |
-| `MemoryPaths` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | List stored paths under `prefix` (empty = owner root), to `depth` (0 = unlimited). Opt in to paging or immediate child aggregates, optionally mixed with direct previews. See [Memory path pages](#memory-path-pages). |
+| `MemoryPaths` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | List nodes strictly below `prefix` (empty = owner root), with subtree aggregates. Use `depth` to limit levels (0 = unlimited), or opt into immediate child nodes and paging. See [Memory path pages](#memory-path-pages). |
 | `MoveMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Atomically copy the source to an unused destination and tombstone it. Optional `expect_source_id` is a UUID checked against the locked live source; a different or missing source returns `CodeFailedPrecondition` without moving anything. A malformed or empty supplied ID and invalid destinations return `CodeInvalidArgument`. Without the guard, a missing source returns `CodeNotFound`. An occupied destination returns `CodeAlreadyExists`. |
 | `CopyMemory` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Copy the source to an unused destination, leaving the source intact. A missing source is `CodeNotFound`, an invalid destination is `CodeInvalidArgument`, and an occupied destination is `CodeAlreadyExists`. |
 | `DeleteMemoryTree` | unary · ownerScoped | exempt: recallOwner binds the caller's owner's non-admin identity | Child credentials receive `PermissionDenied`; the coarse owner-scoped policy is not a grant to delete a tree. Requires a non-empty valid `path` and explicit nonnegative `expect_count` (zero allowed); otherwise `CodeInvalidArgument`. In one transaction, select and lock the caller's live (not tombstoned) rows at or below the path. On a count match, tombstone exactly those rows by ID and return `deleted`. Concurrent inserts outside the selection are not counted or removed. If count comparison finds a mismatch, or a selected row is removed during lock acquisition for a named-human request, `deleted` is zero and `actual_count` is present, even when zero; this is a normal RPC response and does not alter any rows. A non-human request whose locked selection shrinks is refused without a rechecked count. An over-cap non-human caller is refused before count comparison and receives no `actual_count`. Successful zero deletion has no `actual_count`. The mismatch count is `int64` to represent live counts above the `int32` confirmation range. Guarded same-owner writes serialize on the owner namespace lock. See [Bulk delete admission](#bulk-delete-admission). The count is not a revision token: it cannot detect a same-count change committed before the operation. |
@@ -1022,11 +1022,32 @@ call at all — and is described under "Owner isolation between users" below.
 | `SyncPath` | unary · childScoped | exempt — sandboxCaller resolves the owner from the credential; the Controller enforces | Copy a tree (or a single file) between two executors: `src`/`dst` are `SyncEndpoint{executor, path}`, read with `ReadTree` and written with `WriteTree`, relayed through the daemon without buffering the tree. Both paths must be absolute and clean and both executors reachable and tree-sync capable. `overwrite` replaces the destination and is allowed ONLY when the DESTINATION executor's ROW says `isolation=container` (`pathSyncer.SyncPath`, `cmd/rafikid/path_sync.go`) — never the executor's self-report. `max_bytes` is the caller's cap on the tar STREAM (headers and padding included), while the returned `bytes` is regular-file content; the field is `optional` and a present value must be > 0. Returns `files`/`bytes`. Do NOT use this verb (or `rafiki sandbox sync`) to copy a repository DIRECTORY — its `.git` carries config, hooks and alternates the source planted, which would land at the destination; use `SyncRepo` (`rafiki sandbox sync-repo`) instead |
 | `SyncRepo` | unary · childScoped | exempt — sandboxCaller resolves the owner from the credential; the Controller enforces | Move one git branch between two executors as a bundle: the destination's refs are the exclusions, the source writes a bundle into its scratch directory, the bundle is relayed with the same tree-sync path, and the destination fetches it — a bundle carries objects and refs only, and every git call the executor makes runs under `gitHardening` and a fixed environment, so the source's config and hooks are never read or run; a fetch never touches the working tree of an EXISTING repository (a repository that does not exist is created with the branch checked out). `src`/`dst` are `SyncEndpoint{executor, path}` where `path` is the repository directory; `branch` is required and must not start with `-`; `force` allows a non-fast-forward rewrite (a checked-out branch is still refused). There is no `overwrite` — re-seeding an existing repository is an incremental fetch. Returns `old_oid`/`new_oid`/`created_repo`/`up_to_date`; `up_to_date` is reported only when the destination's BRANCH is already at the source's tip (git refusing an empty bundle because the tip sits on a DIFFERENT branch does not count — the daemon retries with a full bundle to create the branch). Source and destination must differ |
 
-For a write that must enforce a precondition across daemon builds, call
-`PutMemoryGuarded`. Older epoch-4 daemons can
-ignore guard fields on legacy `PutMemory`; they return `Unimplemented` on the
-new route before mutating anything. Never fall back to `PutMemory` after that
-refusal. Existing `PutMemory` callers keep their wire contract.
+### Memory keys
+
+A memory's full ltree `path` is its only key; its final label is its display
+name. See [Recall and memory](../guide/recall.md) for the label grammar,
+reserved namespaces, and the distinction between existing keys and write
+paths. The store validates existing keys, so a `child.<noncanonical>.x` can
+be read, edited, appended to, verified, deleted, or used as a move/copy
+source. Creation and destinations must satisfy `recall.ValidWritePath`.
+
+For a guarded write, call `PutMemoryGuarded`. Do not fall back to
+`PutMemory` on route refusal.
+
+Epoch 5 reserves the following memory field numbers and their corresponding
+protobuf names in `proto/rafiki/v1/control.proto`. Requests and returned memory
+rows carry the full path, not a separate memory name.
+
+| Message | Reserved numbers for the memory key change |
+|---|---|
+| `RecallHit` | 12 (name) |
+| `MemoryRow`, `TreeChange`, `PendingMemory`, `MemoryTrashEntry` | 3 (name) |
+| `MemoryRenderEntry`, `GetMemoryRequest`, `PutMemoryRequest`, `DeleteMemoryRequest`, `EditMemoryRequest`, `AppendMemoryRequest`, `VerifyMemoryRequest` | 2 (name) |
+| `MemoryConflict` | 4 (name) |
+| `MoveMemoryRequest`, `CopyMemoryRequest` | 2 and 4 (source and destination names); use `from_path` and `to_path` |
+| `RestoreMemoryRequest` | 5 (restore destination name); use `restore_as_path` |
+| `MemoryPathsRequest` | 6 (direct memory previews flag) |
+| `MemoryPathsResponse` | 2 (direct memory previews list) |
 
 ### Task ledgers
 
@@ -1254,7 +1275,7 @@ excluded from trash and refused in every restore mode. Missing, foreign and
 unstamped targets all return `NotFound`; a selection in a batch is atomic.
 `RestoreMemory`
 requires exactly one `id` or `batch_id`; `selected_ids` narrows a batch (empty
-selects the whole batch). Supply both `restore_as_path` and `restore_as_name`
+selects the whole batch). Supply `restore_as_path` as a full key
 only for a single selected row. An in-place restore keeps its ID, clears
 `deleted_at`, `delete_batch_id`, `deleted_by_kind`, `deleted_by_user`, the move
 link (`moved_to_memory_id`), prior approval attribution (`approved_at`,
@@ -1381,7 +1402,7 @@ with a pending proposal. Do not run a mixed-version fleet or run pre-guard write
 against a database whose auto-load is rendered.
 
 Migration `0084` counts legacy instruction-class rows (at or beneath `user.auto-load`
-and `projects.<slug>.auto-load`) and exact `projects.<slug>/identity` anchors across
+and `projects.<slug>.auto-load`) and exact identity anchors (path `projects.<slug>` with leaf `identity`) across
 all owners, including tombstones. If either count is nonzero, it refuses before
 changing the schema; the diagnostic reports counts, not row contents. The specific
 instruction-expiry diagnostic takes precedence if that check also fails. On refusal,
@@ -1447,8 +1468,8 @@ filter or continuation token uses 200. Zero without filters or a token keeps
 the original unpaged listing for clients that cannot continue a page. The CLI
 and Python SDK send an explicit size (default 200). An empty `path` selects the
 owner root in paged mode. Positive `depth` includes the requested path and
-that many levels below it. Paged results sort by ltree path, then name. The
-next page starts strictly after the last emitted `(path, name)` key.
+that many levels below it. Paged results sort by ltree path. The next
+page starts strictly after the last emitted path.
 
 A conservative 16 MiB wire budget can shorten a page. A row too large to fit
 alone stays in the walk with `truncated: true`, the full `size` in bytes, a
@@ -1473,7 +1494,7 @@ the same `meta_json` string for continuation. For these four predicates, a
 successful response sets `filters_applied: true` on every filtered page,
 including empty pages. Unfiltered pages and older daemons omit the marker.
 Clients must require it on each page used to select memories for deletion;
-epoch 4 alone does not prove the daemon applied a filter. Equality is not stale; a present Unix epoch is a
+the protocol epoch alone does not prove the daemon applied a filter. Equality is not stale; a present Unix epoch is a
 cutoff, not an omitted filter. The expiry clock stays fixed across pages, but
 rows are live, not from a transaction snapshot spanning requests. A mutation
 can make a row after the cursor enter or leave the remaining results; inserts
@@ -1487,31 +1508,35 @@ as its previews, not from a Control page.
 
 ### Memory path pages
 
-`MemoryPathsRequest` with only `prefix` and `depth` retains the complete
-stored-path index. Each row counts live memories and task rows stored at that
-path. A positive `limit` opts into paging the stored-path index. Set
-`children` with `depth=0` instead to group both sources by immediate child of
-`prefix`. For example, `prefix=work` returns `work.infra` if the only matching
-row is at `work.infra.postgres`, even if it is a task with no memory at that
-path. Each child reports its full dot path, its whole subtree's live memory
-and task counts separately, and the latest `updated_at` across both sources.
-The empty prefix lists the owner's top-level groups.
+`MemoryPaths` lists path nodes strictly below `prefix` (empty selects the
+owner root). A positive `depth` limits the levels returned; zero allows all
+levels. Set `children=true` with `depth=0` for only the immediate child nodes.
+For example, `prefix=work` in children mode returns `work.infra` even if
+its only entry is a task at `work.infra.postgres`. Each node reports:
 
-For a node expansion or root open, send **one** `MemoryPaths` request with
-`children=true`, `include_memories=true`, `limit=200`, and no `page_token`.
-Paths sort first in ltree order. Direct memories at the selected prefix
-follow in name order, with first-line `body` previews of up to 120 characters
-and `size` reporting full body bytes. Oversized metadata (more than 8 KiB in
-its stored JSON text form) is omitted with `truncated` and a hint to use
-`GetMemory`. Combine `paths` and `memories` in that order, without additional
-reads. The combined page is at most `limit` rows and is subject to the 16 MiB
-wire budget. A row too large to fit alone is refused rather than skipped.
+- `path`: its full dotted path, in ltree sort order.
+- `memory` (field 5): whether a visible live memory has exactly this key.
+  A node can also have children.
+- `memories` and `tasks`: separate subtree counts, including the node itself.
+- `updated_at`: the latest update across both sources at or below the node.
+
+The response carries `paths` and `next_page_token`. Use `GetMemory` for a
+specific node's body. With no paging options the listing is unpaged; for root
+open or expansion, use `children=true`, `limit=200`, and no `page_token`.
+The page has at most `limit` nodes and is subject to a 16 MiB wire budget.
+A node too large to fit alone is refused rather than skipped.
+
+For `DeleteMemoryTree.expect_count`, list the target's **parent** at depth 1
+(or in children mode) and read the matching node's `memories`. The listing
+never includes its prefix node. Do not sum overlapping subtrees or include
+`tasks` in the confirmation count.
+
 A paged read that exceeds its five-second deadline or PostgreSQL statement
 timeout returns `CodeDeadlineExceeded` with `memory path page timed out`.
 An unpaged read whose caller deadline expires returns `CodeDeadlineExceeded`
 with `context deadline exceeded`. Caller cancellation returns `CodeCanceled`
 in either mode. Children or a non-empty token defaults a zero limit to 200; limits
-outside 0 through 200, `include_memories` without `children`, and nonzero
+outside 0 through 200 and nonzero
 `depth` in children mode are invalid.
 
 A non-empty `next_page_token` is the only signal that more results are
@@ -1525,7 +1550,7 @@ is no pagination footer.
 
 Pages after the first see current data; changes before the cursor are not
 revisited. Tokens are opaque and bound to the owner, query (prefix, depth,
-mode and whether previews are included), and caller visibility class. A named
+and mode), and caller visibility class. A named
 Control user can see project identity anchors; agents and children cannot.
 Tokens cannot cross these two visibility classes, even for the same owner.
 Tokens are independent of page size and valid on the issuing daemon process.
@@ -1538,12 +1563,12 @@ deletion, show the selected children-mode `MemoryPath.memories` and, once the
 user confirms, send it as `DeleteMemoryTree.expect_count` with that row's
 `path`. The aggregate covers the whole child subtree, even if it has no
 memories directly at that path. No extra listing is needed. Loaded path or
-preview row counts are not substitutes. The empty owner root is not a deletion
+memory preview row counts are not substitutes. The empty owner root is not a deletion
 target. If the response contains `actual_count`, nothing was deleted. Show the
 new count and require fresh explicit confirmation before retrying; do not retry
 automatically. A same-count change is not detected.
 
-`TreeChange` carries `kind` (`memory` or `task`), `path`, `name`, `op`,
+`TreeChange` carries `kind` (`memory` or `task`), `path`, `op`,
 `writer_child_id` (empty for a user), `first_line`, and `at` (a protobuf
 timestamp). `first_line` is at most 120 runes; memory deletions leave it
 empty. Memory operations include `put`, `edit`, `append`, `delete`, `move`,
@@ -1554,12 +1579,12 @@ at each new path. A refused or rolled-back
 transaction sends no changes.
 
 An unlifted subtree deletion normally sends one `delete_tree` change at the
-root with an empty name; same-owner prefixes above, at, or below the root
+root; same-owner prefixes above, at, or below the root
 match. Unlifted deletion rooted at exactly `projects` or `projects.<slug>`
 instead sends one `delete` per committed key with no aggregate; it matches
 prefixes at or above each key. Delete-by-ID batches and lifted tree deletions
 also send exact key-only deletes on `WatchTree` (empty `first_line`, no batch
-count). An exact `projects.<slug>/identity` change is visible only to the
+count). An exact `projects.<slug>.identity` change is visible only to the
 named human owner, not child or top-level-agent subscribers. A named-user
 Control bearer has the human view; the same bearer on MCP is a top-level
 agent. Ownerless or unbound callers cannot subscribe. If a legacy backend
@@ -2676,7 +2701,7 @@ or legacy `import:` row is the caller's to delete. `SetSkillEnabled` flips
 that same row's flag. Both refuse a shared row (core or global) to a
 non-admin user credential with `CodePermissionDenied` — only an admin or the
 local unix socket (nil identity) may change it — and a user row is its
-owner's. An unknown name is `CodeNotFound` in both. A successful write pushes
+owner's. An absent key returns `CodeNotFound` in both. A successful write pushes
 the corpus to the executors.
 
 Authentication and admission are the same policy gate as every other Control
@@ -4320,18 +4345,18 @@ transport error, and never a successful result carrying the text.
 | `preset_delete` | Delete one preset by name — every live version is stamped deleted and the history is kept; a later `preset_put` under the same name starts a new version line |
 | `recall` | Search past conversations and saved memories by keyword and meaning. Returns one line per hit (`m:` memory, `s:` summary, `w:` window). `meta`, `verified_since` (RFC3339), and `exclude_expired` filter only memory hits. Conversation results cover what the credential can see; memories are always the caller's own. Child callers use the owner's non-admin identity for this tool group. The whole group declines when there is no recall store |
 | `recall_context` | Expand one recall hit: a window returns the surrounding messages (tool results collapsed to size markers), a summary its full text and conversation id, a memory its full body |
-| `memory_put` | Replace a memory at `path/name` and return its version. Omit `expect_version` for an unconditional put; `0` requires absence and a positive value must match the current version. Identical body, meta and `valid_until` only refresh verification. Omitting `valid_until` clears any expiry |
-| `memory_get` | Read one memory's full body, metadata, version, size, and timestamps; a missing path/name is a tool error |
+| `memory_put` | Replace a memory at its full `path` and return its version. Omit `expect_version` for an unconditional put; `0` requires absence and a positive value must match the current version. Identical body, meta and `valid_until` only refresh verification. Omitting `valid_until` clears any expiry |
+| `memory_get` | Read one memory's full body, metadata, version, size, and timestamps; an absent key is a tool error |
 | `memory_read` | Read numbered lines of one memory, starting at 1 and returning up to 200 lines by default. An empty body returns `(empty memory)` |
 | `memory_edit` | Replace one unique, non-empty exact match under a row lock |
 | `memory_append` | Append text, creating the memory if it is absent |
 | `memory_verify` | Record that a memory is still true without changing its body or version |
-| `memory_paths` | List paths (including task ledgers) and memory/task counts, without bodies. Use a prefix or depth to shorten root listings |
+| `memory_paths` | List nodes strictly below a prefix, including task-only branches, with subtree memory/task counts. An asterisk after a path marks an exact memory key. Use `depth` to limit levels |
 | `memory_tree` | Outline a subtree with first lines, sizes and versions; never fetch full bodies; whole lines up to 20,000 characters including the exact omitted-count footer |
-| `memory_move` | Move a memory to an unoccupied path/name, tombstoning its source |
-| `memory_copy` | Copy a memory to an unoccupied path/name, keeping its source |
+| `memory_move` | Move a memory to an unoccupied full path, tombstoning its source |
+| `memory_copy` | Copy a memory to an unoccupied full path, keeping its source |
 | `memory_delete` | Tombstone one memory and remove it from recall results |
-| `memory_delete_tree` | Refused to child credentials. A top-level MCP session using a user credential needs an ordinary prefix at least three labels deep, with at most 25 live memories and no cap lift. Protected or pending entries are refused without deletion. List first with `memory_paths`, then supply the live `expect_count` explicitly. An initial count mismatch reports the actual count and tombstones nothing; an over-cap agent request refuses before comparison. If the selection shrinks while locking, a non-human request is refused with `FailedPrecondition` (`memory_lifecycle_conflict`), no actual count, and no tombstones |
+| `memory_delete_tree` | Refused to child credentials. A top-level MCP session using a user credential needs an ordinary prefix at least three labels deep, with at most 25 live memories and no cap lift. Protected or pending entries are refused without deletion. List the target's parent with `memory_paths` at depth 1 and supply the matching node's `memories` as `expect_count`. An initial count mismatch reports the actual count and tombstones nothing; an over-cap agent request refuses before comparison. If the selection shrinks while locking, a non-human request is refused with `FailedPrecondition` (`memory_lifecycle_conflict`), no actual count, and no tombstones |
 | `memory_move_tree` | Top-level MCP sessions authenticated with a user credential only. Supply `source`, `destination`, and optionally `expect_count` (a nonnegative integer; counts memories plus tasks). Both prefixes must be ordinary paths at depth three or deeper, and the destination must be empty and disjoint from the source. The same reserved `child`, exact `<ledger>.tasks`, and numeric task-note endpoints as `MoveMemoryTree` are refused. A protected memory or pending memory proposal anywhere in the source subtree refuses the entire move. Maximum 25 combined memories and tasks. No cap lift or inverse |
 
 The time filters on `conversation_search`, `conversation_query` and `recall`

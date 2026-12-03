@@ -1,8 +1,8 @@
 # Recall and memory
 
 The daemon indexes what it captures into a searchable recall index: every
-captured conversation contributes **windows** — ~3200-char slices of dialogue
-with tool-call arguments compacted in — and, when a summaries model is
+captured conversation contributes **windows** - ~3200-char slices of dialogue
+with tool-call arguments compacted in - and, when a summaries model is
 configured, rolling **summaries**. Tool results are never indexed (they
 appear only as size markers in context expansion); neither are the daemon's
 own LLM conversations (`recall.ExcludedEntrypoints`). A spawned child may be
@@ -29,6 +29,11 @@ exact omitted count when truncated. A prefix too long for the footer itself
 is abbreviated there. `memory_read` reads numbered lines; `memory_get` returns the whole body
 and metadata, including version, size and any recorded expiry, verification,
 read time or writer child ID.
+
+A memory's key is its full dot-separated ltree `path`, such as
+`projects.rafiki.auth`. The last label is its display name; everything before
+it is the parent path. A key can also be a parent: `projects.rafiki.gotchas`
+and `projects.rafiki.gotchas.dial-timeout` can both hold memories.
 
 Use `memory_put` for whole replacements, `memory_edit` for exact replacements
 within an entry, and `memory_append` for running notes. Use `memory_verify`
@@ -57,15 +62,15 @@ rafiki recall context w:9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d --before 5
 rafiki memory paths projects --depth 2
 rafiki memory paths projects --children --page-size 20
 rafiki memory tree projects --omit-body
-rafiki memory put projects.rafiki auth --body "tokens ride the transport" --expect-version 0
-rafiki memory edit projects.rafiki auth --old "the transport" --new "Connect"
-rafiki memory append projects.rafiki auth "Use the profile token."
-rafiki memory verify projects.rafiki auth
-rafiki memory cp projects.rafiki auth projects.archive auth
-rafiki memory mv projects.archive auth projects.archive control
-rafiki memory rm -r projects.archive --expect-count 2
-rafiki memory get projects.rafiki auth
-rafiki memory delete projects.rafiki auth
+rafiki memory put projects.rafiki.auth --body "tokens ride the transport" --expect-version 0
+rafiki memory edit projects.rafiki.auth --old "the transport" --new "Connect"
+rafiki memory append projects.rafiki.auth "Use the profile token."
+rafiki memory verify projects.rafiki.auth
+rafiki memory cp projects.rafiki.auth projects.archive.auth
+rafiki memory mv projects.archive.auth projects.archive.control
+rafiki memory rm -r projects.archive --expect-count 1
+rafiki memory get projects.rafiki.auth
+rafiki memory delete projects.rafiki.auth
 rafiki memory status
 ```
 
@@ -88,10 +93,11 @@ refuses the unknown route before writing; neither client falls back to legacy
 JSON containment and refuses filtered pruning unless every page acknowledges
 the requested filters.
 
-`rafiki memory paths --children` lists immediate child paths, including paths
-that have memories or task ledgers only deeper down. Each row reports separate
-counts of live memories and task rows across that child's subtree. Without
-`--children`, counts are for each stored path itself. `--children`, a positive
+`rafiki memory paths` lists nodes strictly below the prefix. Each row indicates
+whether a live memory is stored at that exact node (`memory`), counts live
+memories and task rows at or below it separately, and reports the latest
+`updated_at` in its subtree. Use `--children` for immediate children only or
+`--depth N` to bound the levels listed. `--children`, a positive
 `--page-size`, or `--page-token` requests one page, not an automatic walk. Re-run the same query with the displayed
 `--page-token` to load the next page. In paged mode, `-j` and `-J` return the
 whole page with its continuation token when there is a next page.
@@ -99,10 +105,10 @@ whole page with its continuation token when there is a next page.
 To remove a subtree, use the selected row's aggregate from `memory paths
 --children` on its parent. Its `memories` count includes every live memory at and below the selected
 path, even if memories exist only deeper down. Task rows are not deleted. The browser uses the
-same aggregate without an extra listing. For agents, call `memory_paths` with
-`prefix` set to the target and no depth limit, then sum only the live
-memory counts for all returned stored paths at and below that target. The agent tool reports
-per-stored-path counts, not child aggregates. `--expect-count` (tool:
+same aggregate. For agents, call `memory_paths` with `prefix` set to the
+**parent** of the target and `depth: 1`, then take `memories` from the row whose
+path is the target. The listing never includes the prefix itself. Do not add
+counts across rows: nested subtrees overlap. `--expect-count` (tool:
 `expect_count`) is mandatory,
 including when the expected count is zero. The daemon locks and counts the live
 rows, then tombstones exactly those rows in one transaction. Inserts outside
@@ -124,14 +130,26 @@ error on stderr. `actualCount`, when present, is a string, including `"0"`.
 On a successful tree delete `actualCount` is absent, and `deleted` can be
 omitted for zero.
 
-Conversation-derived hits follow the credential — an admin's `rafiki recall`
-sees every user's conversations, a user's only their own — while memories
+Conversation-derived hits follow the credential - an admin's `rafiki recall`
+sees every user's conversations, a user's only their own - while memories
 are always the caller's own, admin included. Reading, listing or changing
 saved memories requires a user owner, so those operations are unavailable on a
 token-less local Unix-socket profile.
 
-The case-sensitive root `shared` is reserved. Do not use it or its descendants
-for memory keys, memory watches, or `rafiki recall --under`.
+The case-sensitive root `shared` is reserved for future cross-user sharing.
+Do not use it or its descendants for memory keys, memory watches, or
+`rafiki recall --under`. `projects.shared` is an ordinary project.
+
+Each label must be 1 to 256 ASCII letters, digits, underscores, or hyphens.
+Spaces, slashes, and Unicode are not allowed, and dots separate labels rather
+than appearing inside one. A single label, `projects.<slug>`, `child.<id>`,
+and any path ending in `auto-load` are namespaces, not memory keys.
+`recall.ValidWritePath` enforces the write grammar, including the requirement
+that under `child` the second label match `c_[A-Za-z0-9]+`. The database's
+`memory_key_shape` CHECK also refuses namespace keys. Existing-key operations
+are validated by the store: an existing `child.<noncanonical>.x` remains
+addressable for get, edit, append, verify, delete, or as a move/copy source.
+It is not a valid creation or destination key.
 
 ## The memory block
 
@@ -266,8 +284,9 @@ ownership, the operation's authority and conditional writes; CLI flags never
 grant privilege. The review gate applies to memory-tool writes; it does
 not isolate code running as the same OS user from that user’s credentials.
 
-`user.auto-load` and `projects.<slug>.auto-load` and their descendants are
-instruction paths. They cannot expire. An agent's change to an instruction
+Instruction entries are strict descendants of `user.auto-load` or
+`projects.<slug>.auto-load`; the roots themselves cannot hold a memory.
+Instruction entries cannot expire. An agent's change to an instruction
 stages one proposal. A direct agent `memory_get` or `memory_read` sees the effective proposed
 text (not found for a proposed delete); human ordinary reads, search,
 embedding and new prompts never expose the proposal. While a proposal exists, **no other
@@ -290,7 +309,7 @@ rafiki memory reject ID --generation N --pending-sha256 SHA --live-sha256 SHA
 rafiki memory identity put sample --dir 'laptop:/work/sample' --remote 'example/sample'
 rafiki memory identity put sample              # clear all associations
 rafiki memory trash --batch BATCH
-rafiki memory restore ID --as projects.sample/notes
+rafiki memory restore ID --as projects.sample.notes
 rafiki memory restore --batch BATCH --select ID1 --select ID2
 rafiki memory move-tree projects.sample projects.renamed --expect-count 12
 rafiki memory move-tree --undo BATCH
@@ -307,7 +326,7 @@ refused before any decision: nothing is sent and nothing is retried.
 
 Passing `--generation`, `--pending-sha256` and `--live-sha256` instead binds
 the decision to an earlier review and never prompts; use it for scripts that
-capture proof from `rafiki memory pending -j`. Supply all three or none — a
+capture proof from `rafiki memory pending -j`. Supply all three or none - a
 partial proof is an error. A proposed delete and an identical-body proposal
 are both explicit review decisions. If the proof is stale, fetch and review
 again before choosing; the CLI never refreshes the proof and reapplies a
@@ -387,7 +406,7 @@ migration is complete and the guarded daemon is ready to serve; do not mix
 old writers or renderers with upgraded ones. The writer fence is operational,
 not an automatic guarantee of the schema.
 
-On the target database, use a **read-only aggregate** preflight that includes
+On a database awaiting migration 0084, use a **read-only aggregate** preflight that includes
 all owners and tombstones; it must not read bodies or alter any rows:
 
 ```sql
@@ -607,13 +626,13 @@ model = "openrouter/<model>"
 `rafiki setup` writes `providers.toml` and owns it while it is unchanged since
 setup wrote it (the SHA-256 is kept in `install.toml`); a re-run rewrites an
 owned file only when its answers change. Once you edit the file, setup leaves it
-alone — it validates it and asks for the keys it references, and offers to
+alone - it validates it and asks for the keys it references, and offers to
 replace it (backing the old file up as `providers.toml.<timestamp>.bak`). Keys
 are never written to `providers.toml`; they live in `service.env`.
 
 Without `[embeddings]` search is keyword-only (BM25); without `[summaries]`
 there are no conversation summaries. Historical conversations are never
-summarized automatically — the summarizer only touches conversations active
+summarized automatically - the summarizer only touches conversations active
 after it first ran; use `rafiki memory backfill --since DURATION|RFC3339
 --max-cost USD` (admin credential) to arm a budgeted backfill of older ones.
 
@@ -625,20 +644,20 @@ them first. The daemon probes what is actually installed at startup and
 degrades instead of failing:
 
 - **No `pg_textsearch`** (always the case on an `embedded` install today):
-  recall search is off. `Recall` answers Connect `Unavailable` — "recall search
-  needs the pg_textsearch extension, which this database does not have" — and
+  recall search is off. `Recall` answers Connect `Unavailable` - "recall search
+  needs the pg_textsearch extension, which this database does not have" - and
   `RecallBackfill` refuses the same way (after its authority and budget checks),
   the recall indexer and summarizer do not run, and memory put/get/tree/delete
   work normally. Those two verbs are the only ones gated: expanding a hit id you
   already hold (`RecallContext`) still works, because it reads one entry and
-  never searches — and so do the memory verbs and `RecallStatus`.
+  never searches - and so do the memory verbs and `RecallStatus`.
 - **No `vector`**: recall is BM25-only; embeddings are skipped even if
   `[embeddings]` is configured.
 
 **Order matters on a database you provide.** The migration chooses the schema's
 shape once, so `vector` and `pg_textsearch` must exist before the first
 `rafikid migrate`. Create them afterwards and the tables keep what that first
-run chose — `bytea` embedding columns, no bm25 indexes — because migrations
+run chose - `bytea` embedding columns, no bm25 indexes - because migrations
 never re-run, while the startup probe now reports the extension present, so the
 degradation above no longer applies and search fails at query time instead.
 Nothing converts such an install automatically: it needs `ALTER TABLE ... ALTER

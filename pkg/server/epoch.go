@@ -16,7 +16,7 @@ import (
 )
 
 // connectPathPrefix is the URL prefix of every Connect service the daemon
-// serves — Control, Login, and any future /rafiki.v1.* service. Only these
+// serves: Control, Login, and any future /rafiki.v1.* service. Only these
 // paths carry the epoch; the MCP face, /healthz and the executor/daraja
 // upgrade routes are not Connect and are left untouched.
 const connectPathPrefix = "/rafiki.v1."
@@ -27,15 +27,15 @@ const connectPathPrefix = "/rafiki.v1."
 // credential-less caller is exactly who Login exists to serve, but it must
 // still speak the current wire.
 //
-// For a /rafiki.v1.* request it sets Rafiki-Protocol: 4 on the response
+// For a /rafiki.v1.* request it sets Rafiki-Protocol: 5 on the response
 // unconditionally (refusals included, so a client can always read the
 // daemon's epoch) and passes the request through only when its own
 // Rafiki-Protocol header is exactly the daemon's epoch. A missing header is an
 // epoch-1 peer; anything else is a peer this daemon cannot talk to.
 //
-// The refusal is a Connect error — code failed_precondition (HTTP 400),
-// ErrorInfo reason protocol_mismatch — so a stale client fails with a legible
-// message instead of exchanging fields the two sides no longer agree on.
+// The refusal is a Connect error with code failed_precondition (HTTP 400) and
+// ErrorInfo reason protocol_mismatch, so a stale client fails with a legible
+// message instead of exchanging fields with incompatible semantics.
 func RequireEpoch(next http.Handler) http.Handler {
 	want := strconv.Itoa(protocol.Epoch)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -59,8 +59,8 @@ func RequireEpoch(next http.Handler) http.Handler {
 // message; forcing the unary JSON form there would reach a connect-go streaming
 // client as a bare "internal: HTTP status 400 Bad Request", because its
 // validateResponse turns any non-200 into an error WITHOUT reading the body. A
-// unary (or unknown-protocol) request keeps the connect unary JSON form — code
-// failed_precondition at HTTP 400 — which every other client reads the code,
+// unary (or unknown-protocol) request keeps the connect unary JSON form with code
+// failed_precondition at HTTP 400, which every other client reads the code,
 // message and reason off. Either way the code, the message and the ErrorInfo
 // reason are identical.
 func writeEpochRefusal(w http.ResponseWriter, r *http.Request) {

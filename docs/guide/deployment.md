@@ -37,7 +37,7 @@ Executors can therefore sit behind NAT or inside a VM with no inbound ports.
 `rafikid` refuses to start without `RAFIKI_DB`: history, cost accounting, the
 task ledger, user identity, the executor plane and conversation leases all live
 in the database, so there is no database-less mode. (The `embedded` mode is a
-single-machine install — `rafikid` runs its own PostgreSQL there; see [Installing
+single-machine install - `rafikid` runs its own PostgreSQL there; see [Installing
 rafiki](install.md#the-embedded-database). A server deployment uses a real
 database, below.)
 
@@ -49,29 +49,29 @@ database, below.)
   Both are untrusted extensions, and `pg_textsearch` must be in
   `shared_preload_libraries`. The recall migration creates them when the server
   has them available, but that needs superuser and the daemon's role does not
-  need to be, and in production should not be, one — so have a superuser
+  need to be, and in production should not be, one - so have a superuser
   `CREATE EXTENSION` both before `rafikid migrate`. Without `pg_textsearch` the
-  daemon runs and memory put/get/tree/delete work, but recall search is off —
+  daemon runs and memory put/get/tree/delete work, but recall search is off -
   `Recall` and `RecallBackfill` answer Connect `Unavailable` ("recall search
   needs the pg_textsearch extension, which this database does not have") and the
   recall indexer and summarizer do not run. Without `vector` alone, recall
   search is BM25-only and embeddings are skipped.
 - **They must exist BEFORE the first `rafikid migrate`.** The recall migration
-  picks the schema's shape once — `vector` embedding columns and the three bm25
+  picks the schema's shape once - `vector` embedding columns and the three bm25
   indexes where the extensions are present, `bytea` placeholders and no bm25
-  indexes where they are not — and nothing re-runs it later. Install `vector` or
+  indexes where they are not - and nothing re-runs it later. Install `vector` or
   `pg_textsearch` after that first migrate and the startup probe reports them
   present, so the daemon does not take the degraded path, while the tables keep
   the old shape: recall search then fails at query time. Nothing converts such
   an install automatically: it needs `ALTER TABLE ... ALTER COLUMN embedding
   TYPE vector` on each of `memory`, `conversation_window` and
   `conversation_summary`, plus the three bm25 `CREATE INDEX` statements, run by
-  hand — the exact DDL is in `pkg/store/migrations/0036_recall.up.sql` — or a
+  hand - the exact DDL is in `pkg/store/migrations/0036_recall.up.sql` - or a
   database migrated from empty.
 - **rafiki needs no TimescaleDB; the migrations create ordinary tables.** A
-  database that still holds TimescaleDB's three tables —
+  database that still holds TimescaleDB's three tables -
   `conversations.conversation_turn`, `openrouter.broadcast` and
-  `conversations.raw_http_request` — is converted by migration `0068`. That is a
+  `conversations.raw_http_request` - is converted by migration `0068`. That is a
   stop-the-daemon step with its own backup, disk, pre-flight and rollback story:
   see [Removing TimescaleDB](#removing-timescaledb).
 - **The daemon owns the schema.** `rafikid migrate` brings the database to the
@@ -113,7 +113,7 @@ without it only names the database it would replace.
 - **The archive can still carry `CREATE EXTENSION timescaledb`.** A dump taken
   while the SOURCE still had the extension installed contains that statement, so
   a target database without it needs the extension files on that server and a
-  role allowed to create it — an existing database is no different from a fresh
+  role allowed to create it - an existing database is no different from a fresh
   one here. A dump taken after the extension was dropped carries no Timescale
   object at all.
 
@@ -121,7 +121,7 @@ without it only names the database it would replace.
 definitions and the extension's own catalog, so it restores only into a server
 that has `timescaledb` installed, at the same extension version, and only with
 the extension's hooks around `pg_restore`. `rafikid db restore` no longer runs
-them — the previous release's does, and that is the simplest rollback. By hand it
+them - the previous release's does, and that is the simplest rollback. By hand it
 is `pg_restore`'s own flags with the two calls bracketing them, as a superuser
 against the target database (the hooks are superuser-only), and with the post
 call in a shell `trap` so that it runs even when `pg_restore` fails or you
@@ -157,16 +157,16 @@ exit $rc
 
 `--single-transaction` is what makes a failed restore leave the database as it
 was; `--clean --if-exists` drops what the archive replaces, and the `trap` is
-what keeps the database usable afterwards — it covers a dropped ssh session too,
+what keeps the database usable afterwards - it covers a dropped ssh session too,
 which is why `HUP` is in it. Run `rafikid migrate` against the restored database
-next — that is the step that makes its tables ordinary.
+next - that is the step that makes its tables ordinary.
 
 **Ownership is the connecting role's, decided rather than constant.** `pg_restore
 --no-owner` makes that role the owner of everything it creates, so a superuser
 restore does not pass it: the archive's `OWNER TO` statements put the original
 owners back, which for an in-place restore is the daemon's unprivileged role. A
 dump restored by a superuser *with* `--no-owner` hands the whole schema to the
-superuser, and the daemon then gets `permission denied` on its first query —
+superuser, and the daemon then gets `permission denied` on its first query -
 during an incident. If the archive names a role this server does not have, the
 restore fails whole rather than reassigning.
 
@@ -189,8 +189,8 @@ reason, and `--force` is the acknowledgement.
 rafiki no longer uses TimescaleDB. The migrations create ordinary tables, and
 `0068` converted the three hypertables an older database still had. None of this
 is needed to run rafiki: once the tables are ordinary, the extension has nothing
-left to manage, and the daemon logs one WARN per start — and `rafikid migrate`
-one after migrating — while `timescaledb` or `timescaledb_toolkit` is installed,
+left to manage, and the daemon logs one WARN per start - and `rafikid migrate`
+one after migrating - while `timescaledb` or `timescaledb_toolkit` is installed,
 naming the statements in the second half of this section.
 
 #### Converting the tables (`0068`)
@@ -199,8 +199,8 @@ naming the statements in the second half of this section.
 each of the three tables in turn and holds every lock until its one transaction
 commits, so a daemon left running blocks the migration and loses whatever it
 writes afterwards. TimescaleDB's background job scheduler keeps running once the
-daemon stops; it can only cause a retryable deadlock. Readers delay it too — a
-Grafana or FDW query on `conversations.v_turn` — so run it where that wait is
+daemon stops; it can only cause a retryable deadlock. Readers delay it too - a
+Grafana or FDW query on `conversations.v_turn` - so run it where that wait is
 affordable, or fail fast: `PGOPTIONS='-c lock_timeout=30s' rafikid migrate --db
 "$RAFIKI_DB"` aborts and rolls back rather than queueing behind a long query.
 
@@ -217,7 +217,7 @@ where `RAFIKI_DB` points. **This dump is a PRE-`0068` dump**: this release's
 `rafikid db restore` cannot put it back, because it no longer runs TimescaleDB's
 hooks. Rolling back means the previous release's `rafikid db restore --force`
 (which still brackets the restore) or the hand procedure under
-[Backups](#backups) — rehearse exactly that, before you migrate. A backup you
+[Backups](#backups) - rehearse exactly that, before you migrate. A backup you
 have not restored is not a rollback.
 
 **Check what the conversion does not carry.** `0068` recreates a table's rows,
@@ -226,7 +226,7 @@ else: `DROP TABLE` does not fail on a trigger, and a column ACL, a table
 reloption, row security, a non-default replica identity, a publication
 membership, a comment on an index or a constraint, and a sequence ACL are not
 carried at all. Run this against the three tables and deal with whatever comes
-back before migrating — re-apply it by hand afterwards, or move the object out of
+back before migrating - re-apply it by hand afterwards, or move the object out of
 the way:
 
 ```sql
@@ -278,9 +278,9 @@ SELECT 'sequence ACL', t.relname, s.relname
 
 `table ACL` is the one row that is information rather than loss: `0068` regrants
 the table's ACL verbatim. The rest is destroyed by the conversion. The
-`_timescaledb` filter excludes any trigger TimescaleDB installs itself — an older
+`_timescaledb` filter excludes any trigger TimescaleDB installs itself - an older
 install's `ts_insert_blocker`, for instance, whose function lives in
-`_timescaledb_functions` — so anything the query does return was added by hand.
+`_timescaledb_functions` - so anything the query does return was added by hand.
 Keep a `\d+` of each of the three as well: it is the cheapest before-and-after
 diff.
 
@@ -293,7 +293,7 @@ indexes are rebuilt after the rows load; and every byte of the copy and of each
 index build is WAL-logged too. No arithmetic on the current sizes is a safe bound,
 because the expansion is not bounded by them. Measure instead.
 
-Measure each table's uncompressed footprint — what it takes now, plus what its
+Measure each table's uncompressed footprint - what it takes now, plus what its
 compressed chunks need when they are expanded back into ordinary heap and TOAST.
 `hypertable_compression_stats` reports no rows for a table that has never been
 compressed, so that term is zero there:
@@ -313,13 +313,13 @@ SELECT format('%I.%I', h.hypertable_schema, h.hypertable_name) AS relation,
 ```
 
 That over-counts a compressed table by its compressed footprint, because the two
-terms overlap — the direction to be wrong in. Add the three up, then add the new
+terms overlap - the direction to be wrong in. Add the three up, then add the new
 indexes (built after the rows are loaded) and the WAL those copies and builds
 write.
 
 **Then size the volume from the rehearsal's measured peak, not from that sum.**
-Sample the destination through the run — `pg_database_size(current_database())`
-once a minute, or the volume's own high-water mark — and use that number with
+Sample the destination through the run - `pg_database_size(current_database())`
+once a minute, or the volume's own high-water mark - and use that number with
 headroom on top. The sum above is the estimate you check the rehearsal against; a
 figure from another install is not a measurement of yours.
 
@@ -330,11 +330,11 @@ conversations.raw_http_request` before the backup makes the dump, the rehearsal
 and the conversion all cheap.
 
 **Migrate.** `rafikid migrate --db "$RAFIKI_DB"`. `0068` is one transaction, so a
-failure — a lock timeout, a row count that does not match, a volume that filled —
+failure - a lock timeout, a row count that does not match, a volume that filled -
 rolls the whole of it back and leaves the three tables exactly as they were. The
 rollback writes no second copy: it logs an abort record and unlinks the
 relfilenodes the copy created, so it gives that space back. The hazard is the copy
-itself — a WAL volume that fills during it PANICs the server, and crash
+itself - a WAL volume that fills during it PANICs the server, and crash
 recovery then needs the space back before it can finish; a data volume that
 fills stops the copy with an ordinary error, which rolls the migration back.
 That is what the measured peak and its headroom are for, and what the backup is
@@ -352,8 +352,8 @@ dropped, a dump carries no Timescale object at all.
 
 #### Dropping the extension
 
-Optional. An installed extension is harmless once the tables are ordinary — the
-daemon only warns — so leaving it in place is a supported end state.
+Optional. An installed extension is harmless once the tables are ordinary - the
+daemon only warns - so leaving it in place is a supported end state.
 
 **Keep the right backup.** The dump from the step above is the one to hold on to.
 Every dump taken while `timescaledb` was installed carries
@@ -365,7 +365,7 @@ one more after the drop if you want an archive that needs nothing of TimescaleDB
 the daemon's role deliberately is not one; the server may also hold hypertables
 that are not rafiki's. `DROP EXTENSION` without `CASCADE` REFUSES while any
 dependent object remains and names what it found, so the drop is blocked rather
-than destructive — `DROP EXTENSION timescaledb CASCADE` is the destructive form,
+than destructive - `DROP EXTENSION timescaledb CASCADE` is the destructive form,
 and nothing here uses it. The checks below tell you whether the drop will be
 blocked, and what it would name.
 
@@ -386,7 +386,7 @@ done
 
 The filter is `datallowconn` and nothing else, so **`template1` is in that list**:
 it is a database like any other for this purpose, `pg_extension` answers for it,
-and an image-built cluster routinely has `timescaledb` installed there — the
+and an image-built cluster routinely has `timescaledb` installed there - the
 `timescaledb-ha` image's own initdb does exactly that. Anything installed in
 `template1` is copied into every database created from it afterwards, so leaving
 it out hides the extension from precisely the databases that will inherit it.
@@ -407,7 +407,7 @@ database that has it, and the wrong order has a specific cost:
   and restart.
 - **Installed but NOT preloaded** (you removed the preload entry first): in every
   such database, `DROP EXTENSION timescaledb_toolkit` and every other DDL
-  statement — `rafikid migrate` included — FATALs with `extension "timescaledb"
+  statement - `rafikid migrate` included - FATALs with `extension "timescaledb"
   must be preloaded`. `DROP EXTENSION timescaledb` itself still works.
 - **The way back**, without a restart: in each affected database run
   `DROP EXTENSION timescaledb;` first and drop the toolkit after it. Or put
@@ -435,13 +435,13 @@ DROP EXTENSION timescaledb;
 `timescaledb_toolkit` is absent on many installs; when that first statement
 reports it does not exist, skip it and run the second. Neither extension declares
 a dependency on the other in `pg_depend`, so this order is caution rather than a
-requirement — but it is the safe order, and the order the daemon's WARN prints.
+requirement - but it is the safe order, and the order the daemon's WARN prints.
 
 **Stop the daemon before the drop.** The drop takes the extension's schemas
 (`_timescaledb_functions` among them) out from under any query already running,
 and a pooled connection whose cached plan names one of them fails with
 `schema "_timescaledb_functions" does not exist` (SQLSTATE 3F000) until it
-reconnects — that is a `recall indexer` WARN in the daemon log, not corruption,
+reconnects - that is a `recall indexer` WARN in the daemon log, not corruption,
 and it clears on its own once the drop finishes. Stopping the daemon first makes
 the window impossible; restarting it afterwards is worth doing anyway, because
 its connections predate the drop.
@@ -584,22 +584,22 @@ server deployment has to get right:
 
 - **The schema first.** `rafikid migrate` must reach migration 0067
   (`conversations.mcp_credential`, `conversations.mcp_endpoint`) before a daemon
-  of this release starts — it is already the upgrade step, and skipping it lands
+  of this release starts - it is already the upgrade step, and skipping it lands
   the login verbs on missing tables. The migration only ADDS two tables and their
   indexes, so a previous-release daemon keeps running against the migrated
   schema: no stop-the-world, just don't skip it.
 - **One secrets key, shared.** `RAFIKI_SECRETS_KEY` seals MCP client secrets and
-  access/refresh tokens exactly as it seals provider logins — one AES-256-GCM
+  access/refresh tokens exactly as it seals provider logins - one AES-256-GCM
   ciphertext per grant, bound to its owner and canonical resource, so it cannot
   be opened for another user or moved to another server. Every daemon serving
   the same database needs the same key; replacing the value makes every stored
   grant unreadable and everyone logs in again. There is no MCP-specific key.
 - **Reach: the MCP server AND its OAuth endpoints.** The daemon, not the client
   and not the executor, contacts the configured MCP endpoint plus whatever
-  discovery points at — protected-resource metadata, authorization-server
+  discovery points at - protected-resource metadata, authorization-server
   metadata, dynamic client registration, the token endpoint, and revocation. All
   of them must be reachable from the daemon host.
-- **Public HTTPS is the default; the opt-in is the operator's — for servers you
+- **Public HTTPS is the default; the opt-in is the operator's - for servers you
   log into.** Only an entry with a stored grant dials through the guarded
   client: that destination must resolve to a public unicast address, a cleartext
   `http://` URL is refused, and the daemon's own `HTTP_PROXY`/`HTTPS_PROXY` are
@@ -607,14 +607,14 @@ server deployment has to get right:
   check would not see the address reached). An internal MCP server you log into
   therefore needs its exact host in `[mcp_oauth] allow_hosts` (or its range in
   `allow_cidrs`), and an `http://` one additionally needs the host in
-  `allow_http_hosts` — see [Configuration](configuration.md#mcp-oauth) for all
+  `allow_http_hosts` - see [Configuration](configuration.md#mcp-oauth) for all
   three lists and the bounds. That file is the only thing that can widen the
   policy: a project `.mcp.json`, a flag passed to `rafiki mcp login`, and a
   server's own metadata cannot.
 - **Logging in does not re-route your other MCP servers.** An entry with an
   explicit `Authorization` header, an entry with no stored grant (a public or
   unauthenticated server, or one using other custom headers), and every stdio
-  and `via_executor` entry keep the transport they had before —
+  and `via_executor` entry keep the transport they had before -
   `DefaultTransport` and the daemon's proxy environment included. Two rules with
   two scopes: the exact-endpoint header containment covers EVERY direct-`url`
   entry that carries configured headers (a static `X-Api-Key` or a hand-set
@@ -624,7 +624,7 @@ server deployment has to get right:
   `server <name> needs a login` hint, because the passive handler is attached to
   every direct-`url` entry that names no `Authorization` of its own. One case
   gets no hint: a connection with no authenticated owner (a token-less local
-  caller). Its entry dials unauthenticated, and a 401 on it stays a 401 — there
+  caller). Its entry dials unauthenticated, and a 401 on it stays a 401 - there
   is nobody for `rafiki mcp login` to store a grant for, so the daemon does not
   pretend a login would help.
 - **The config file must exist on the daemon host.** `rafiki mcp login` resolves
@@ -636,15 +636,15 @@ server deployment has to get right:
   `rafiki mcp login` from a project directory names a path that exists only
   there unless the daemon has the same tree.
 - **The login callback is on the user's machine, at a fixed port.** The CLI
-  serves `127.0.0.1:1456` at `/mcp/oauth/callback` — the redirect URI the login
+  serves `127.0.0.1:1456` at `/mcp/oauth/callback` - the redirect URI the login
   registered, so the port cannot move and a user needs it free. The URL is
   always printed, and the redirect URL can always be pasted back; `--no-browser`
   only skips opening a browser, which is the flow for a browser on another
   machine (clipboard the URL across, paste the redirect back into the
   terminal). Nothing is relayed through the daemon.
 - **Without the key, this feature is unavailable and nothing else degrades.**
-  The capability needs the daemon's credential store — the database, which
-  `rafikid` cannot start without — and `RAFIKI_SECRETS_KEY`, so the key is the
+  The capability needs the daemon's credential store - the database, which
+  `rafikid` cannot start without - and `RAFIKI_SECRETS_KEY`, so the key is the
   part an operator supplies. Without it the daemon logs the fact once (`MCP
   OAuth is unavailable` with the reason), the three login verbs answer
   `Unavailable`, and children dial exactly as before: a static-header or
@@ -666,7 +666,7 @@ server deployment has to get right:
 - **Logout is authoritative; upstream revocation is best effort.** `rafiki mcp
   logout` drops every endpoint binding to the grant locally first, advancing a
   fence so an older in-flight login cannot recreate it, and only then offers the
-  token back to the authorization server — one attempt per grant, bounded at
+  token back to the authorization server - one attempt per grant, bounded at
   5s, which is how long the logout call itself can block; it is skipped when the
   issuer advertises no revocation endpoint. A failed revocation changes nothing:
   the local invalidation already stands, and the child's next request gets the
@@ -675,7 +675,7 @@ server deployment has to get right:
   keep their static headers (their argv, environment and credentials live on the
   executor machine), stdio servers keep their own credential management,
   standalone `rafikid fundi` is unchanged, and a `claude` child authenticates
-  with Claude Code on its own host — a headless child cannot run that login for
+  with Claude Code on its own host - a headless child cannot run that login for
   anyone. Rafiki's own `/mcp` face stays a bearer-only agent-control surface and
   advertises no protected-resource metadata: this is outbound OAuth, not a new
   authorization server.
@@ -702,13 +702,13 @@ response codes and the deploy-order rule for notify tokens are in
 ## Upgrading
 
 1. Upgrade the **daemon** first, and run `rafikid migrate` before starting it
-   (a production daemon does not migrate itself — only `--dev` does). Migration
+   (a production daemon does not migrate itself - only `--dev` does). Migration
    0067, the MCP OAuth credential tables, is part of this step: a daemon serving
    `rafiki mcp login` needs it. If the database still has TimescaleDB's three
    tables, `0068` makes this a stop-the-daemon migration with its own disk and
-   backup requirements — see [Removing TimescaleDB](#removing-timescaledb).
+   backup requirements - see [Removing TimescaleDB](#removing-timescaledb).
    Setting `RAFIKI_SECRETS_KEY` and logging into a
-   server does not change which destinations your other MCP servers may reach —
+   server does not change which destinations your other MCP servers may reach -
    only an entry with a stored grant dials through the guarded client.
 2. Then upgrade executors and clients. The wire protocol carries an epoch that
    is bumped on every breaking change; a mismatched peer is refused loudly
@@ -738,12 +738,12 @@ order that matters:
 1. Truncate the debugging tables you do not need in the backup
    (`conversations.raw_http_request`), then `pg_dump -Fc` with the daemon
    stopped (`rafikid db backup --format dump <path>` is the same dump, when the
-   daemon host has a matching `pg_dump`). **The dump is the rollback** — a
+   daemon host has a matching `pg_dump`). **The dump is the rollback** - a
    migration that rewrites data has no down path worth trusting.
 2. Rehearse the restore (into a fresh database, or in place as `rafikid db
    restore --force <path>`), migrate, `rafikid tree check`, repeat until clean.
 3. On the real database: stop every daemon writing to it, `rafikid migrate`
-   (capture the log — the backfill's own validity signal is a line only it
+   (capture the log - the backfill's own validity signal is a line only it
    prints), `rafikid tree check` (must exit 0), `VACUUM FULL` the rewritten table
    if the migration changed its `fillfactor`, then start the new daemon.
 4. After go-live the same `rafikid tree check` is the health probe and must exit
@@ -769,8 +769,21 @@ Claude native-memory setting is not a substitute. Migration 0085 creates a
 non-concurrent partial index on `conversations.tasks` for unfinished assigned
 tasks. Keep task writers stopped through index creation.
 
-With the fleet stopped, this read-only aggregate preflight uses the same key
-predicates as the migration. It counts all owners and includes tombstones;
+Migration `0086_memory_single_ltree_path` rewrites every memory row, including
+its tombstones, to a single ltree key and clears stored memory embeddings for
+reindexing. Stop every daemon and every memory writer and renderer before
+applying it, and keep them stopped until it completes. Its transactional
+preflight refuses without changing any rows if a row has a name that is not
+an allowed ltree label, if the joined key would be a namespace, or if two
+live rows of the same owner would have the same joined key. Label and
+namespace checks include tombstones; the label check also covers memory
+rename audit entries. On refusal, keep all processes stopped. The operator
+must rename or delete offending rows in the pre-migration database before
+retrying. A soft delete cannot clear a refusal that also checks tombstones.
+Run the migration through `rafikid migrate`, not SQL autocommit.
+
+With the fleet stopped, use this read-only aggregate preflight on a database
+awaiting migration 0084. It uses that migration's key predicates. It counts all owners and includes tombstones;
 it does not print names, owners, or bodies.
 
 ```sql
