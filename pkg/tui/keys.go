@@ -97,6 +97,8 @@ type keyMap struct {
 	Fork        key.Binding
 	Tag         key.Binding
 	SwitchModel key.Binding
+	MarkRead    key.Binding
+	MarkAllRead key.Binding
 
 	// Any pane: return to input.
 	Escape key.Binding
@@ -270,6 +272,15 @@ func defaultKeyMap() keyMap {
 		// letters are the read-only rail actions. Like f, an over-window
 		// history asks before it compacts.
 		SwitchModel: key.NewBinding(key.WithKeys("M"), key.WithHelp("M", "switch model")),
+		// a acknowledges: it clears the selected agent's badge and every
+		// descendant's without opening anything. Lowercase like the other rail
+		// verbs, and it costs the textarea nothing because the rail swallows
+		// every unmatched key while it holds focus.
+		MarkRead: key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "mark read")),
+		// Capital A is the whole fleet, the bulk form of the same verb -- the
+		// same lowercase-for-one, capital-for-the-heavier-action shape as R
+		// (rename) and M (switch model).
+		MarkAllRead: key.NewBinding(key.WithKeys("A"), key.WithHelp("A", "mark all read")),
 
 		Escape: key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back to input")),
 	}

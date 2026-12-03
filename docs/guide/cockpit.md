@@ -129,6 +129,8 @@ unaffected — it still stops the turn.
 |---|---|
 | `↑` / `↓` | Move the cursor — the conversation pane previews the highlighted agent, live: once the cursor rests, that agent's own event stream takes over (the previously open one resumes when you come back) |
 | `⏎` | Open the selected agent and return to the input box |
+| `a` | Mark the selected agent and every subagent under it as read, clearing their attention badges without opening them |
+| `A` | Mark every agent as read |
 | `esc` | Back to the input box, leaving focus where it was |
 
 Siblings under one parent are ordered by state, then by name: working agents
@@ -520,6 +522,13 @@ blocking on you, an error, a child exiting) — an agent merely working shows a
 glyph and no badge. Retries aren't badged (automatic retry means a
 recoverable stream error isn't your problem), but the `⟳` glyph keeps one
 from looking identical to progress.
+
+Opening an agent clears its badge, and a badge is only cleared up to the
+ordinal actually delivered to the transcript — scrolling back to reread does
+not re-badge. When you don't intend to read a family, `a` on the rail marks the
+selected agent and every subagent under it as read, and `A` does the same for
+the whole rail; a later event badges again as usual. Both clear the underlying
+rows, so a folded parent's badge cannot reappear when it is unfolded.
 
 ## The status line and footer
 

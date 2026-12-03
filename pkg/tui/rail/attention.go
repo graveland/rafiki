@@ -138,10 +138,66 @@ func (r *Rail) countAttention(n *Node, ev *rafikiv1.Event) {
 func (r *Rail) MarkRead(childID string, upTo int32) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	n, ok := r.nodes[childID]
+	if n, ok := r.nodes[childID]; ok {
+		r.markReadLocked(n, upTo)
+	}
+}
+
+// MarkReadSubtree clears the attention badge on childID and every descendant.
+//
+// This is the manual form of MarkRead, and it deliberately differs in what
+// "read" means: upTo is the highest ordinal the rail knows exists (Node.Latest),
+// not one actually delivered to a focus session, because the user is saying "I
+// know, stop telling me" without opening anything. A later event still badges
+// as usual; a replay at or below the new watermark cannot re-badge.
+//
+// Every underlying node is cleared, not the row Fold returns: Fold sums a
+// collapsed row's descendants' Attention into a COPY, so clearing only the
+// selected row would leave the hidden children's badges to reappear the moment
+// the row is unfolded.
+func (r *Rail) MarkReadSubtree(childID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	root, ok := r.nodes[childID]
 	if !ok {
 		return
 	}
+	children := make(map[string][]*Node, len(r.nodes))
+	for _, n := range r.nodes {
+		if n.ParentID != "" {
+			children[n.ParentID] = append(children[n.ParentID], n)
+		}
+	}
+	// The visited set bounds the walk even if a malformed parent chain ever
+	// expressed a cycle; the daemon's lineage rules make one impossible.
+	seen := map[string]bool{root.ChildID: true}
+	stack := []*Node{root}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		r.markReadLocked(n, n.Latest)
+		for _, c := range children[n.ChildID] {
+			if !seen[c.ChildID] {
+				seen[c.ChildID] = true
+				stack = append(stack, c)
+			}
+		}
+	}
+}
+
+// MarkAllRead clears every row's badge: the fleet-wide form of
+// MarkReadSubtree, for when the whole rail is noise rather than one family.
+func (r *Rail) MarkAllRead() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, n := range r.nodes {
+		r.markReadLocked(n, n.Latest)
+	}
+}
+
+// markReadLocked is the one read-acknowledgement rule: advance the seen
+// watermark, never backwards, and clear the badge. Callers already hold r.mu.
+func (r *Rail) markReadLocked(n *Node, upTo int32) {
 	if n.HasSeen && upTo < n.Seen {
 		return
 	}

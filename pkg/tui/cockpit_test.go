@@ -446,6 +446,52 @@ func TestHopClearsAnExistingUnreadBadgeOnAnAlreadyLoadedChild(t *testing.T) {
 	}
 }
 
+// TestMarkReadKeyClearsTheSelectedFamily pins the rail key: 'a' acknowledges the
+// selected agent and its subagents, and leaves every other tree alone.
+func TestMarkReadKeyClearsTheSelectedFamily(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := newTestCockpit("")
+	defer c.shutdown()
+	kid := summaryFor("c_kid", "kid", 0)
+	kid.Labels = map[string]string{rail.ParentLabel: "c_root"}
+	c.rail.Seed([]*rafikiv1.ChildSummary{
+		summaryFor("c_root", "root", 0),
+		kid,
+		summaryFor("c_other", "other", 0),
+	})
+	c.rail.Apply(turnEndFor("c_root", 1))
+	c.rail.Apply(turnEndFor("c_kid", 1))
+	c.rail.Apply(turnEndFor("c_other", 1))
+	c.focus = focusRail
+	c.selected = "c_root"
+
+	press(c, "a")
+
+	for _, id := range []string{"c_root", "c_kid"} {
+		n, _ := c.rail.Get(id)
+		ck.Eq(0, n.Attention, "%s attention", id)
+	}
+	if n, _ := c.rail.Get("c_other"); n.Attention != 1 {
+		t.Errorf("c_other attention = %d, want 1: marking one family read must not touch another", n.Attention)
+	}
+}
+
+// TestMarkAllReadKeyClearsTheWholeRail pins capital A.
+func TestMarkAllReadKeyClearsTheWholeRail(t *testing.T) {
+	c := railWith(t, "c_a", "c_b")
+	defer c.shutdown()
+	c.rail.Apply(turnEndFor("c_a", 1))
+	c.rail.Apply(turnEndFor("c_b", 1))
+
+	press(c, "A")
+
+	for _, id := range []string{"c_a", "c_b"} {
+		if n, _ := c.rail.Get(id); n.Attention != 0 {
+			t.Errorf("%s attention = %d, want 0 after A", id, n.Attention)
+		}
+	}
+}
+
 func TestLRUEvictsTheOldestButNeverTheFocused(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := newTestCockpit("c_0")

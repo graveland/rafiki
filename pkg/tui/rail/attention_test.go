@@ -152,6 +152,88 @@ func TestMarkReadClearsTheBadge(t *testing.T) {
 	c.Eq(1, attentionOf(t, r, "c_1"), "attention")
 }
 
+// TestMarkReadSubtreeClearsTheWholeFamily pins the manual acknowledgement: the
+// selected row AND every descendant lose their badge, and nothing else does.
+func TestMarkReadSubtreeClearsTheWholeFamily(t *testing.T) {
+	ck := assert.NewAborting(t)
+	r := rail.New()
+	r.Seed([]*rafikiv1.ChildSummary{
+		summary("c_root", "root", "", "idle", 0),
+		summary("c_kid", "kid", "c_root", "idle", 0),
+		summary("c_grandkid", "grandkid", "c_kid", "idle", 0),
+		summary("c_other", "other", "", "idle", 0),
+	})
+	for _, id := range []string{"c_root", "c_kid", "c_grandkid", "c_other"} {
+		r.Apply(turnEnd(id, 1))
+	}
+
+	r.MarkReadSubtree("c_root")
+
+	for _, id := range []string{"c_root", "c_kid", "c_grandkid"} {
+		ck.Eq(0, attentionOf(t, r, id), "%s attention", id)
+	}
+	ck.Eq(1, attentionOf(t, r, "c_other"), "an unrelated tree must keep its badge")
+}
+
+// TestMarkReadSubtreeCoversFoldedDescendants is the trap Fold creates: a
+// collapsed row's Attention is a sum over a COPY, so a subtree mark that cleared
+// only the visible row would leave the hidden children's badges to reappear on
+// unfold.
+func TestMarkReadSubtreeCoversFoldedDescendants(t *testing.T) {
+	ck := assert.NewAborting(t)
+	r := rail.New()
+	r.Seed([]*rafikiv1.ChildSummary{
+		summary("c_root", "root", "", "idle", 0),
+		summary("c_kid", "kid", "c_root", "idle", 0),
+	})
+	r.Apply(turnEnd("c_kid", 1))
+
+	folded := rail.Fold(r.Nodes(), map[string]bool{"c_root": true})
+	ck.Require().Len(folded, 1, "a folded root hides its kid")
+	ck.Eq(1, folded[0].Attention, "the folded root reports its subtree's badge")
+
+	r.MarkReadSubtree("c_root")
+
+	folded = rail.Fold(r.Nodes(), map[string]bool{"c_root": true})
+	ck.Eq(0, folded[0].Attention, "unfolding must not resurrect a badge the mark cleared")
+}
+
+// TestMarkReadSubtreeAdvancesTheWatermark: a replay at or below what was marked
+// must not re-badge, while a genuinely new event still does.
+func TestMarkReadSubtreeAdvancesTheWatermark(t *testing.T) {
+	ck := assert.NewAborting(t)
+	r := rail.New()
+	r.Seed([]*rafikiv1.ChildSummary{
+		summary("c_root", "root", "", "idle", 0),
+		summary("c_kid", "kid", "c_root", "idle", 0),
+	})
+	r.Apply(turnEnd("c_kid", 3))
+	r.MarkReadSubtree("c_root")
+
+	r.Apply(turnEnd("c_kid", 3)) // replay
+	ck.Eq(0, attentionOf(t, r, "c_kid"), "a replayed event must not re-badge")
+	r.Apply(turnEnd("c_kid", 4)) // new
+	ck.Eq(1, attentionOf(t, r, "c_kid"), "a later event must still badge")
+}
+
+func TestMarkAllReadClearsEveryTree(t *testing.T) {
+	ck := assert.NewAborting(t)
+	r := rail.New()
+	r.Seed([]*rafikiv1.ChildSummary{
+		summary("c_root", "root", "", "idle", 0),
+		summary("c_kid", "kid", "c_root", "idle", 0),
+		summary("c_other", "other", "", "idle", 0),
+	})
+	r.Apply(turnEnd("c_kid", 1))
+	r.Apply(turnEnd("c_other", 1))
+
+	r.MarkAllRead()
+
+	for _, id := range []string{"c_root", "c_kid", "c_other"} {
+		ck.Eq(0, attentionOf(t, r, id), "%s attention", id)
+	}
+}
+
 func TestNextAttentionSkipsQuietChildren(t *testing.T) {
 	c := assert.NewAborting(t)
 	r := rail.New()

@@ -59,6 +59,8 @@ func TestDefaultKeyMapBindsWhatTheFooterClaims(t *testing.T) {
 		{"help", "ctrl+g", k.Help},
 		{"send", "enter", k.Send},
 		{"abort", "ctrl+x", k.Abort},
+		{"markRead", "a", k.MarkRead},
+		{"markAllRead", "A", k.MarkAllRead},
 	} {
 		found := false
 		for _, key := range tc.b.Keys() {

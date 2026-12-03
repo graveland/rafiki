@@ -1994,6 +1994,17 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return c, c.endSelected()
 		case key.Matches(msg, k.Resume):
 			return c, c.resumeSelected()
+		case key.Matches(msg, k.MarkRead):
+			// Manual acknowledgement: clear the selected family's badges without
+			// opening anything. No confirmation -- unlike x it destroys no work,
+			// and a badge is cheap to re-earn from the next event.
+			if c.selected != "" {
+				c.rail.MarkReadSubtree(c.selected)
+			}
+			return c, nil
+		case key.Matches(msg, k.MarkAllRead):
+			c.rail.MarkAllRead()
+			return c, nil
 		case key.Matches(msg, k.EditBudget):
 			id := c.selected
 			if id == "" {
@@ -4606,6 +4617,8 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.NewAgent, "Create an agent."},
 		entry{k.EndAgent, "Stop the agent; on an exited one, close it (the transcript is kept). It asks first, and the question stays until you answer."},
 		entry{k.Resume, "Resume an exited agent."},
+		entry{k.MarkRead, "Mark the agent and every subagent under it as read, clearing their badges without opening them."},
+		entry{k.MarkAllRead, "Mark every agent as read."},
 		entry{k.EditBudget, "Set the agent's cost budget."},
 		entry{k.Rename, "Rename the agent."},
 		entry{k.Fork, "Fork the agent: a new conversation borrowing its history; both keep running."},
