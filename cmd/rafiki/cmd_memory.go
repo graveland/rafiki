@@ -176,7 +176,7 @@ func newMemoryPutCmd() *cobra.Command {
 				return fmt.Errorf("upgrade the daemon for guarded memory writes: %w", err)
 			}
 			if err != nil {
-				return singleMemoryMutationRPCError(err, ep.describe)
+				return singleMemoryMutationRPCError(err, ep.describe, inspectMemoryKey)
 			}
 			return emitMemoryMutation(cmd, resp.Msg, "saved")
 		},
@@ -263,7 +263,7 @@ func newMemoryDeleteCmd() *cobra.Command {
 			resp, err := ep.control().DeleteMemory(cmdCtx(cmd),
 				connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: args[0], Name: args[1]}))
 			if err != nil {
-				return singleMemoryMutationRPCError(err, ep.describe)
+				return singleMemoryMutationRPCError(err, ep.describe, inspectMemoryKey)
 			}
 			if resp.Msg.GetReviewDisposition() == rafikiv1.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING {
 				return printMemoryStaged(cmd.OutOrStdout())
@@ -494,7 +494,7 @@ func memoryMutationCmd[Request, Response any, Result interface {
 	*Response
 	memoryMutationResponse
 }](
-	use, short, verb string, argc int,
+	use, short, verb string, argc int, inspection string,
 	build func([]string) *Request,
 	call func(rafikiv1connect.ControlClient, context.Context, *connect.Request[Request]) (*connect.Response[Response], error),
 ) *cobra.Command {
@@ -508,7 +508,7 @@ func memoryMutationCmd[Request, Response any, Result interface {
 		}
 		resp, err := call(ep.control(), cmdCtx(cmd), connect.NewRequest(build(args)))
 		if err != nil {
-			return singleMemoryMutationRPCError(err, ep.describe)
+			return singleMemoryMutationRPCError(err, ep.describe, inspection)
 		}
 		return emitMemoryMutation(cmd, Result(resp.Msg), verb)
 	}}
@@ -516,7 +516,7 @@ func memoryMutationCmd[Request, Response any, Result interface {
 
 func newMemoryEditCmd() *cobra.Command {
 	var oldString, newString string
-	cmd := memoryMutationCmd("edit <path> <name> --old TEXT --new TEXT", "Replace one exact, unique substring", "edited", 2,
+	cmd := memoryMutationCmd("edit <path> <name> --old TEXT --new TEXT", "Replace one exact, unique substring", "edited", 2, inspectMemoryKey,
 		func(args []string) *rafikiv1.EditMemoryRequest {
 			return &rafikiv1.EditMemoryRequest{Path: args[0], Name: args[1], OldString: oldString, NewString: newString}
 		},
@@ -529,7 +529,7 @@ func newMemoryEditCmd() *cobra.Command {
 }
 
 func newMemoryAppendCmd() *cobra.Command {
-	return memoryMutationCmd("append <path> <name> <text>", "Append text to a memory", "appended", 3,
+	return memoryMutationCmd("append <path> <name> <text>", "Append text to a memory", "appended", 3, inspectMemoryKey,
 		func(args []string) *rafikiv1.AppendMemoryRequest {
 			return &rafikiv1.AppendMemoryRequest{Path: args[0], Name: args[1], Text: args[2]}
 		},
@@ -537,7 +537,7 @@ func newMemoryAppendCmd() *cobra.Command {
 }
 
 func newMemoryVerifyCmd() *cobra.Command {
-	return memoryMutationCmd("verify <path> <name>", "Confirm a memory is still accurate", "verified", 2,
+	return memoryMutationCmd("verify <path> <name>", "Confirm a memory is still accurate", "verified", 2, inspectMemoryKey,
 		func(args []string) *rafikiv1.VerifyMemoryRequest {
 			return &rafikiv1.VerifyMemoryRequest{Path: args[0], Name: args[1]}
 		},
@@ -546,7 +546,7 @@ func newMemoryVerifyCmd() *cobra.Command {
 
 func newMemoryMoveCmd() *cobra.Command {
 	var sourceID string
-	cmd := memoryMutationCmd("mv <from-path> <from-name> <to-path> <to-name>", "Move a memory to an unused key", "moved to", 4,
+	cmd := memoryMutationCmd("mv <from-path> <from-name> <to-path> <to-name>", "Move a memory to an unused key", "moved to", 4, inspectTransferKeys,
 		func(args []string) *rafikiv1.MoveMemoryRequest {
 			req := &rafikiv1.MoveMemoryRequest{FromPath: args[0], FromName: args[1], ToPath: args[2], ToName: args[3]}
 			if sourceID != "" {
@@ -566,7 +566,7 @@ func newMemoryMoveCmd() *cobra.Command {
 }
 
 func newMemoryCopyCmd() *cobra.Command {
-	return memoryMutationCmd("cp <from-path> <from-name> <to-path> <to-name>", "Copy a memory to an unused key", "copied to", 4,
+	return memoryMutationCmd("cp <from-path> <from-name> <to-path> <to-name>", "Copy a memory to an unused key", "copied to", 4, inspectTransferKeys,
 		func(args []string) *rafikiv1.CopyMemoryRequest {
 			return &rafikiv1.CopyMemoryRequest{FromPath: args[0], FromName: args[1], ToPath: args[2], ToName: args[3]}
 		},

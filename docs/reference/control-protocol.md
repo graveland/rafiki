@@ -1213,9 +1213,14 @@ tree delete, restore, and both directions of tree rename have an additional
 30-second total transaction budget (see below). A database or
 namespace-acquisition timeout returns `Unavailable` with
 `guarded memory write timed out; retry explicitly`,
-without SQL or host details. Caller cancellation and deadline expiry instead
-return `Canceled` and `DeadlineExceeded`. Do not automatically replay mutations;
-inspect current state first when a connection or commit outcome is ambiguous.
+without SQL or host details. Caller cancellation or deadline expiry can
+surface as `Canceled` or `DeadlineExceeded`. The lifecycle budget can also
+expire during commit and surface as `DeadlineExceeded` even if the caller's
+own deadline has not expired. Neither status proves rollback: if commit was
+attempted, inspect current state before retrying. The CLI does not replay
+mutations automatically. Ingress can refuse credentials with plain HTTP 401
+or 403 before the handler runs; Connect maps these to non-wire
+`Unauthenticated` and `PermissionDenied`, respectively.
 
 Responses contain only a live `memory` if one remains (absent
 on tombstoning); approval also returns `batch_id` when approving a deletion.
@@ -1296,9 +1301,11 @@ to the earlier caller deadline. The five-second checkout and lock bounds and
 enforce `transaction_timeout` on the server. An internal budget expiration
 before entering commit is a refusal mapped to bare `Unavailable` via
 `ErrMemoryWriteTimeout` (`guarded memory write timed out; retry explicitly`).
-The status `Unavailable` by itself does not prove rollback, and an I/O error
-during commit can leave the outcome unknown. Inspect state before explicitly
-retrying; do not automatically replay mutations.
+The daemon may still attempt rollback on a separate, bounded context after
+cancellation or budget expiry. `Unavailable` by itself does not prove rollback;
+cancellation, deadline expiry, or an I/O failure during commit can leave the
+outcome unknown. Inspect state before explicitly retrying; do not automatically
+replay mutations.
 
 New endpoints fail `Unavailable` until their separate typed backends are
 installed. A requested lift never falls back to a legacy delete handler. For

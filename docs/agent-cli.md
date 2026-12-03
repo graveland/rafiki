@@ -1396,6 +1396,9 @@ rafiki memory status
   The CLI does not replay ambiguous mutations, including single-key writes.
   After a connection failure, cancellation, timeout, or an `Internal`,
   `Unknown`, or `Unavailable` response, inspect current state before retrying.
+  For single-key writes use `memory get`; for `mv` and `cp` check both the
+  source and destination keys. A plain HTTP 401 or 403 from ingress is a
+  credential refusal before the mutation handler, not an uncertain write.
   See the [recall guide](guide/recall.md#review-and-lifecycle) for the credential
   and lifecycle rules.
 - **`memory status`** reads the index: conversation/window/summary/memory

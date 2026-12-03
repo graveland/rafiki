@@ -33,21 +33,34 @@ func memoryLifecycleRPCError(err error, endpoint string) error {
 }
 
 func memoryMutationRPCError(err error, endpoint string) error {
-	return adviseOnUncertainMemoryWrite(err, memoryLifecycleRPCError(err, endpoint))
+	return adviseOnUncertainMemoryWrite(err, memoryLifecycleRPCError(err, endpoint),
+		"with 'rafiki memory pending', 'rafiki memory trash', or 'rafiki memory tree'")
 }
 
-func singleMemoryMutationRPCError(err error, endpoint string) error {
-	return adviseOnUncertainMemoryWrite(err, diagnoseConnectError(err, endpoint))
+const (
+	inspectMemoryKey    = "with 'rafiki memory get' for the key"
+	inspectTransferKeys = "with 'rafiki memory get' for both source and destination keys"
+)
+
+func singleMemoryMutationRPCError(err error, endpoint, inspection string) error {
+	return adviseOnUncertainMemoryWrite(err, diagnoseConnectError(err, endpoint),
+		inspection+", and check 'rafiki memory pending' or 'rafiki memory trash' as applicable")
 }
 
 // Keep each command's existing diagnostics for known refusals.
-func adviseOnUncertainMemoryWrite(err, diagnosed error) error {
+func adviseOnUncertainMemoryWrite(err, diagnosed error, inspection string) error {
 	code := connect.CodeOf(err)
 	if code == connect.CodeUnimplemented {
 		// Connect maps the old mux's plain HTTP 404 to non-wire Unimplemented.
 		return diagnosed
 	}
 	wire := connect.IsWireError(err)
+	if !wire && (code == connect.CodeUnauthenticated || code == connect.CodePermissionDenied) {
+		// Plain HTTP 401/403 from ingress refuse the request before the
+		// mutation handler. Other HTTP or transport failures (including
+		// non-wire Internal and Unavailable) do not establish that.
+		return diagnosed
+	}
 	if wire && code == connect.CodeUnavailable {
 		// The generic connection diagnostic can discard the underlying Connect error.
 		// Keep the daemon's code and details alongside the mutation-specific advice.
@@ -61,7 +74,7 @@ func adviseOnUncertainMemoryWrite(err, diagnosed error) error {
 			return diagnosed
 		}
 	}
-	return fmt.Errorf("memory mutation outcome is unknown; inspect current state with 'rafiki memory pending', 'rafiki memory trash', or 'rafiki memory tree' before retrying: %w", diagnosed)
+	return fmt.Errorf("memory mutation outcome is unknown; inspect current state %s before retrying: %w", inspection, diagnosed)
 }
 
 // All new verbs validate their arguments before resolving a profile or dialing.

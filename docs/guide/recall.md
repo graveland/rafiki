@@ -340,9 +340,11 @@ request deadline. PostgreSQL 17 and later also enforce a transaction timeout.
 The CLI does not automatically replay an ambiguous mutation. If the
 connection fails, the request is canceled or times out, or the daemon returns
 `Internal`, `Unknown`, or `Unavailable`, do not assume the mutation rolled
-back. Inspect current state with `memory pending`, `memory trash`, or `memory
-tree` before retrying. For an uncertain move, inspect both endpoint trees and
-trash.
+back. Before retrying, use `memory get` for a single-key write, checking both
+keys for `memory mv` or `memory cp`. Check `memory pending` or `memory trash`
+as applicable. For an uncertain tree move, inspect both endpoint trees and
+trash. A plain HTTP 401 or 403 from ingress refuses the request before the
+mutation handler: correct the credential rather than inspecting for a write.
 
 ## Protected-memory cutover and rollback
 

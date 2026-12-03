@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -452,6 +453,10 @@ func TestMemoryCLISingleKeyMutationErrors(t *testing.T) {
 					c.ErrorContains(err, "outcome is unknown")
 					c.ErrorContains(err, "inspect current state")
 					c.ErrorContains(err, "before retrying")
+					c.ErrorContains(err, "'rafiki memory get'")
+					if tc.name == "move" || tc.name == "copy" {
+						c.ErrorContains(err, "both source and destination keys")
+					}
 				}
 				c.Eq("", out, "no success JSON on RPC error")
 				expectMemoryCLIRequest(t, requests, tc.want)
@@ -479,4 +484,67 @@ func TestMemoryLifecycleCLIPlain404IsNotAnAmbiguousWrite(t *testing.T) {
 	c.Eq("", stderr)
 	c.Len(requests, 1)
 	c.Eq(rafikiv1connect.ControlRestoreMemoryProcedure, <-requests)
+}
+
+func TestMemoryCLIMutationNonWireErrors(t *testing.T) {
+	for _, cmd := range []struct {
+		name, procedure string
+		args            []string
+	}{
+		{"put", rafikiv1connect.ControlPutMemoryProcedure, []string{"put", "user", "key", "--body", "fixture-private-memory-body"}},
+		{"restore", rafikiv1connect.ControlRestoreMemoryProcedure, []string{"restore", "fixture-id"}},
+	} {
+		for _, tc := range []struct {
+			name      string
+			httpCode  int // zero aborts after reading the request, without sending a response
+			code      connect.Code
+			uncertain bool
+		}{
+			{"plain_401", http.StatusUnauthorized, connect.CodeUnauthenticated, false},
+			{"plain_403", http.StatusForbidden, connect.CodePermissionDenied, false},
+			{"plain_400", http.StatusBadRequest, connect.CodeInternal, true},
+			{"plain_503", http.StatusServiceUnavailable, connect.CodeUnavailable, true},
+			{"dropped_response", 0, 0, true},
+		} {
+			t.Run(cmd.name+"/"+tc.name, func(t *testing.T) {
+				c := assert.NewAborting(t)
+				requests := make(chan string, 8)
+				serveMemoryLifecycleCLI(t, "/rafiki.v1.Control/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if _, err := io.Copy(io.Discard, r.Body); err != nil {
+						t.Error(err)
+					}
+					requests <- r.URL.Path
+					if tc.httpCode == 0 {
+						panic(http.ErrAbortHandler)
+					}
+					http.Error(w, "fixture-private-http-body", tc.httpCode)
+				}))
+				out, stderr, err := execMemoryCLI(append([]string{"-j"}, cmd.args...)...)
+				if tc.uncertain {
+					c.ErrorContains(err, "outcome is unknown")
+					c.ErrorContains(err, "before retrying")
+					if cmd.name == "put" {
+						c.ErrorContains(err, "'rafiki memory get'")
+					}
+				} else {
+					c.ErrorContains(err, http.StatusText(tc.httpCode))
+					c.NotStrContains(err.Error(), "outcome is unknown")
+					c.NotStrContains(err.Error(), "inspect current state")
+				}
+				if tc.code != 0 {
+					c.Eq(tc.code, connect.CodeOf(err))
+				}
+				if tc.httpCode == http.StatusUnauthorized {
+					c.ErrorContains(err, "rafiki login")
+				}
+				c.True(!connect.IsWireError(err), "fixture must not send a Connect error")
+				c.NotStrContains(err.Error(), "fixture-private-")
+				c.NotStrContains(err.Error(), "rfk_tok")
+				c.Eq("", out, "no JSON receipt on a transport error")
+				c.Eq("", stderr, "Cobra returns the diagnostic without printing it")
+				c.Len(requests, 1, "no replay, refetch, or fallback")
+				c.Eq(cmd.procedure, <-requests)
+			})
+		}
+	}
 }
