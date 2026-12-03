@@ -325,7 +325,7 @@ func TestMemoryLifecycleRenderDoesNotInstallDelayedMode(t *testing.T) {
 	c.Update(old)
 	a.Eq(false, s.previews[0].GetIncludePending())
 	a.Eq(true, s.previews[1].GetIncludePending())
-	a.StrContains(c.View().Content, "Prospective approval")
+	a.StrContains(c.View().Content, "Prospective approval (preview only)")
 	a.StrContains(c.View().Content, "4 / 8 B")
 	a.StrContains(c.View().Content, "新")
 	a.False(strings.Contains(c.View().Content, "猫"))
@@ -333,6 +333,14 @@ func TestMemoryLifecycleRenderDoesNotInstallDelayedMode(t *testing.T) {
 	runTreeTestCmd(c, treeKey(c, 'c'))
 	a.NotNil(s.previews[3].GetPreviewProfile().GetToolSubset())
 	a.Len(s.previews[3].GetPreviewProfile().GetToolSubset().GetNames(), 0)
+}
+
+func TestMemoryLifecycleRenderCandidateLine(t *testing.T) {
+	a := assert.NewAborting(t)
+	p := &memoryPanel{render: &pb.RenderMemoryResponse{Candidates: []*pb.MemoryProjectCandidate{
+		{Rule: "remote", Slug: "alpha", Detail: "matched org/repo"},
+	}}}
+	a.StrContains(strings.Join(memoryRenderLines(p, 100), "\n"), "remote: alpha; matched org/repo")
 }
 
 func TestMemoryLifecycleIdentityReplacesAndRetainsRejectedInput(t *testing.T) {
@@ -368,7 +376,7 @@ func TestMemoryLifecycleMovePreviewAndInverse(t *testing.T) {
 	treeKey(c, 'j')
 	preview := func() { treeKey(c, 'M'); c.treePrompt.input.SetValue("projects.beta"); treeKey(c, tea.KeyEnter) }
 	preview()
-	a.StrContains(c.View().Content, "2 memories + 3 tasks")
+	a.StrContains(strings.Join(strings.Fields(c.View().Content), " "), "(2 memories + 3 tasks): partial estimate.")
 	a.StrContains(c.View().Content, "Partial, unverified client estimate")
 	a.StrContains(c.View().Content, "task-only ledgers")
 	a.StrContains(strings.Join(strings.Fields(c.View().Content), " "), "not a daemon dry-run")

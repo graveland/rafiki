@@ -71,6 +71,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/chatgptauth"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/llm"
@@ -1594,7 +1595,7 @@ func (p *providerCreds) refreshModels(ctx context.Context, owner, provider strin
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := providerhttp.Do(providerhttp.Guarded(client), req)
 	if err != nil {
 		slog.Warn("provider models: fetch failed",
 			"owner", owner, "provider", provider, "error", err)

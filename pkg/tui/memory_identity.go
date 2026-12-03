@@ -219,7 +219,7 @@ func memoryPreviewFacts(ctx context.Context, cwd string) (*pb.MemoryProjectFacts
 func memoryRenderLines(p *memoryPanel, width int) []string {
 	mode := "Published only"
 	if p.prospective {
-		mode = "Prospective approval — preview only"
+		mode = "Prospective approval (preview only)"
 	}
 	rows := memoryPanelWrap(mode+" | "+p.renderProfile+"\nLocal cwd: "+p.cwd, width)
 	if p.machine != "" {
@@ -245,7 +245,7 @@ func memoryRenderLines(p *memoryPanel, width int) []string {
 	rows = append(rows, memoryWrapEscaped(visible, width)...)
 	rows = append(rows, "", "Project matching candidates:")
 	for _, candidate := range r.GetCandidates() {
-		rows = append(rows, memoryPanelWrap(candidate.GetRule()+": "+candidate.GetSlug()+" — "+candidate.GetDetail(), width)...)
+		rows = append(rows, memoryPanelWrap(candidate.GetRule()+": "+candidate.GetSlug()+"; "+candidate.GetDetail(), width)...)
 	}
 	rows = append(rows, "", "Entry sizes:")
 	for _, e := range r.GetEntries() {
@@ -365,7 +365,7 @@ func (c *Cockpit) askMemoryTreeMove(req *pb.MoveMemoryTreeRequest, from, to stri
 		return nil
 	}
 	if forward {
-		p.confirm = preview + " — partial estimate. e use estimate as the count guard; Esc cancels"
+		p.confirm = preview + ": partial estimate. e use estimate as the count guard; Esc cancels"
 		p.confirmKey, p.commit = "e", arm
 	} else {
 		arm()
