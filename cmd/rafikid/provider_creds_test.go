@@ -1271,7 +1271,22 @@ func TestProviderLoginReplacesCachedToken(t *testing.T) {
 	c := assert.NewAborting(t)
 	store := newFakeCredStore()
 	iss := newFakeIssuer(t)
-	p := testCreds(t, store, iss, "")
+	p := newProviderCreds(t.Context(), store, iss.engine(), "", testProviderSet(t))
+	t.Cleanup(p.Wait)
+
+	// The background fetch can populate the cache with the new token before
+	// Complete returns. Wait for its request and check which account it used,
+	// rather than requiring the cache to be empty at an arbitrary instant.
+	modelHeaders := make(chan http.Header, 1)
+	p.modelsURL = "http://127.0.0.1/models"
+	p.modelsClient = &http.Client{Transport: modelsTestTransport(func(req *http.Request) (*http.Response, error) {
+		select {
+		case modelHeaders <- req.Header.Clone():
+			return &http.Response{StatusCode: http.StatusNotModified, Body: http.NoBody}, nil
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	})}
 
 	// A previous account's token, cached and healthy.
 	p.cachePut(testKey, cachedAccess{
@@ -1279,9 +1294,10 @@ func TestProviderLoginReplacesCachedToken(t *testing.T) {
 		accountID: "acct_previous",
 		expiry:    time.Now().Add(time.Hour),
 	}, p.generation(testKey))
-	if _, ok := p.cached(testKey); !ok {
-		c.Fail("fixture: the previous token must be cached")
-	}
+	cached, ok := p.cached(testKey)
+	c.True(ok, "fixture: the previous token must be cached")
+	c.Eq("previous-account-access", cached.token)
+	c.Eq("acct_previous", cached.accountID)
 
 	begin, err := p.BeginProviderLogin(context.Background(), testOwner, testProvider)
 	c.NoError(err, "BeginProviderLogin")
@@ -1292,8 +1308,12 @@ func TestProviderLoginReplacesCachedToken(t *testing.T) {
 	c.NoError(err, "CompleteProviderLogin")
 	c.Eq("acct_1", accountID, "account id")
 
-	if _, ok := p.cached(testKey); ok {
-		c.Fail("a login must evict the previous account's cached token")
+	select {
+	case headers := <-modelHeaders:
+		c.Eq("Bearer new-access", headers.Get("Authorization"), "background fetch must not use the previous cached token")
+		c.Eq("acct_1", headers.Get(chatGPTAccountHeader), "background fetch must use the new account")
+	case <-time.After(5 * time.Second):
+		t.Fatal("background model fetch did not reach the test transport")
 	}
 	tok, headers, err := p.TokenSourceFor(testOwner, testProvider).Token(context.Background(), false)
 	c.NoError(err, "Token after the login")
