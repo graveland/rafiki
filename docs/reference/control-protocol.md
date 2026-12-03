@@ -4297,7 +4297,7 @@ transport error, and never a successful result carrying the text.
 | `memory_move` | Move a memory to an unoccupied path/name, tombstoning its source |
 | `memory_copy` | Copy a memory to an unoccupied path/name, keeping its source |
 | `memory_delete` | Tombstone one memory and remove it from recall results |
-| `memory_delete_tree` | List first with `memory_paths`, then supply the live `expect_count` explicitly. If count comparison is reached, a mismatch reports the actual count and tombstones nothing; an over-cap agent request refuses before comparison |
+| `memory_delete_tree` | List first with `memory_paths`, then supply the live `expect_count` explicitly. An initial count mismatch reports the actual count and tombstones nothing; an over-cap agent request refuses before comparison. If the selection shrinks while locking, a non-human request is refused with `FailedPrecondition` (`memory_lifecycle_conflict`), no actual count, and no tombstones |
 | `memory_move_tree` | Top-level MCP sessions authenticated with a user credential only. Supply `source`, `destination`, and optionally `expect_count` (a nonnegative integer; counts memories plus tasks). Both prefixes must be ordinary paths at depth three or deeper, and the destination must be empty and disjoint from the source. The same reserved `child`, exact `<ledger>.tasks`, and numeric task-note endpoints as `MoveMemoryTree` are refused. A protected memory or pending memory proposal anywhere in the source subtree refuses the entire move. Maximum 25 combined memories and tasks. No cap lift or inverse |
 
 The time filters on `conversation_search`, `conversation_query` and `recall`
@@ -4719,16 +4719,29 @@ reusable PID/PGID, an attempted reap, or an exit notification that can precede
 respawn is not proof. Do not infer a stop from the child disappearing from the
 agent list or from a shutdown response that can race a restart.
 
-When a DB-backed daemon records launch or close uncertainty, it can enqueue a
-nonterminal notice in the same-owner direct parent's durable inbox even with
-`notify=result`. Normal prompt delivery can wake an idle parent that the
-daemon owns; a busy or budget-held parent keeps the notice queued. The notice
-is not a stop receipt and grants no additional authority. See
+When a DB-backed daemon observes launch or close uncertainty, it can enqueue a
+nonterminal notice for the same-owner direct parent even with `notify=result`.
+There is no direct-parent notice for a top-level child or one whose direct
+parent is missing or closed. Once committed to the inbox, the notice is durable.
+Normal prompt delivery can wake an idle parent that the daemon owns. A busy or
+budget-held parent keeps the notice pending; an exited but resumable parent
+cannot receive it until it resumes and is eligible for delivery.
+
+Queueing is best-effort, with one attempt and at most two retries per
+observation. A later uncertainty event, restart or ownership adoption can
+surface launch uncertainty again, and the exited-assignment sweep can revisit
+uncertain closes with held work. Recovery does not replay every event: a
+transient disconnect lost before observation may never surface. A notice is
+not a stop receipt and grants no additional authority; its absence is never
+evidence that the remote launch stopped. See
 [assignments on remote exit and close](memory-lifecycle.md#assignments-on-remote-exit-and-close).
 
 The parent coordinator manages the child and its tasks using its existing
-child and task authority. Before releasing or reassigning work, establish
-that the prior execution boundary has stopped and cannot resume, and reconcile
-any side effects it already made. If that evidence is missing, keep the
-assignment held rather than risk duplicate work. Escalate only a specific
-necessary action that the coordinator cannot perform safely within its authority.
+child and task authority. Without an eligible parent, whoever is coordinating
+the work should inspect `rafiki list` and the task ledger directly. The ledger
+is authoritative for which assignments are still held, even after a child
+leaves the list. Before releasing or reassigning work, establish that the
+prior execution boundary has stopped and cannot resume, and reconcile any side
+effects it already made. If that evidence is missing, keep the assignment held
+rather than risk duplicate work. Escalate only a specific necessary action
+that the coordinator cannot perform safely within its authority.

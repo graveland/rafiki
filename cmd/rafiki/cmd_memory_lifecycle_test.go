@@ -536,6 +536,8 @@ func TestMemoryCLIMutationNonWireErrors(t *testing.T) {
 	}{
 		{"put", rafikiv1connect.ControlPutMemoryProcedure, []string{"put", "user", "key", "--body", "fixture-private-memory-body"}},
 		{"restore", rafikiv1connect.ControlRestoreMemoryProcedure, []string{"restore", "fixture-id"}},
+		{"mv", rafikiv1connect.ControlMoveMemoryProcedure, []string{"mv", "user", "fixture-private-source", "other", "fixture-private-destination"}},
+		{"cp", rafikiv1connect.ControlCopyMemoryProcedure, []string{"cp", "user", "fixture-private-source", "other", "fixture-private-destination"}},
 	} {
 		for _, tc := range []struct {
 			name      string
@@ -566,13 +568,18 @@ func TestMemoryCLIMutationNonWireErrors(t *testing.T) {
 				if tc.uncertain {
 					c.ErrorContains(err, "outcome is unknown")
 					c.ErrorContains(err, "before retrying")
-					if cmd.name == "put" {
+					switch cmd.name {
+					case "put":
 						c.ErrorContains(err, "'rafiki memory get'")
+					case "mv", "cp":
+						c.ErrorContains(err, "'rafiki memory get'")
+						c.ErrorContains(err, "both source and destination keys")
 					}
 				} else {
 					c.ErrorContains(err, http.StatusText(tc.httpCode))
 					c.NotStrContains(err.Error(), "outcome is unknown")
 					c.NotStrContains(err.Error(), "inspect current state")
+					c.NotStrContains(err.Error(), "rafiki memory get")
 				}
 				if tc.code != 0 {
 					c.Eq(tc.code, connect.CodeOf(err))

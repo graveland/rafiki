@@ -478,16 +478,6 @@ here. `min_turns` gates when a job DEQUEUES, not at accept, so a
 below-threshold job is skipped silently (no analysis row); `--force`
 re-analyzes conversations that already carry analysis.
 
-Closing a Daraja child does not prove its remote execution stopped. When a
-DB-backed daemon detects an uncertain launch or close, it can queue a durable
-executor notice for the same-owner direct parent, even with `notify=result`.
-The notice is not a terminal settlement; it stays queued while the parent is
-busy or budget-held. Unfinished assignments are not automatically released.
-The parent manages its child and tasks using normal authority. Do not release
-or reassign work until the prior launch is verified stopped and unable to
-resume and its side effects are reconciled. Escalate only a necessary action
-beyond that authority. See [assignments on remote exit and close](reference/memory-lifecycle.md#assignments-on-remote-exit-and-close).
-
 `rafiki close --review` is the same submission keyed off a close: after each
 close succeeds, that conversation is handed to the review worker with the
 stage left unspecified (the wire default, detect). It is best-effort by
@@ -495,6 +485,25 @@ design — a review failure prints a stderr note and never fails the close,
 and only a non-`enqueued` status prints anything. `--no-review` is the
 explicit no-op spelling of the default, for scripts that pass a fixed flag
 set.
+
+Closing a Daraja child does not prove its remote execution stopped. A
+DB-backed daemon can queue a nonterminal notice for the same-owner direct
+parent, even with `notify=result`. No direct-parent notice is queued for a
+top-level child or one whose direct parent is missing or closed. A committed
+notice stays pending while the parent is busy or budget-held; for an exited
+but resumable parent it waits until that parent resumes and can receive it.
+Queueing is best-effort (at most three attempts per observation); recovery
+can surface uncertainty it sees again, but may miss a transient disconnect.
+Never take the absence of a notice as evidence that the remote launch stopped.
+
+The parent coordinator manages its child and tasks using normal authority.
+Without an eligible parent, whoever is coordinating the work should check
+`rafiki list` and the task ledger directly; the ledger shows which assignments
+are still held even if the child no longer appears in the list. Unfinished
+assignments are not automatically released on uncertainty. Do not release or
+reassign work until the prior launch is verified stopped and unable to resume
+and its side effects are reconciled. Escalate only a necessary action beyond
+that authority. See [assignments on remote exit and close](reference/memory-lifecycle.md#assignments-on-remote-exit-and-close).
 
 ## Environment variables
 
