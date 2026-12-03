@@ -32,10 +32,21 @@ type memoryLifecycleCLIStub struct {
 	rafikiv1connect.UnimplementedControlHandler
 	requests chan proto.Message
 	legacy   bool
+	// pendingPages replaces the fixture pending list when set; the empty key
+	// is the first page.
+	pendingPages map[string]*pb.ListPendingMemoriesResponse
+	rejectOK     bool
 }
 
 func (s *memoryLifecycleCLIStub) ListPendingMemories(_ context.Context, r *connect.Request[pb.ListPendingMemoriesRequest]) (*connect.Response[pb.ListPendingMemoriesResponse], error) {
 	s.requests <- r.Msg
+	if s.pendingPages != nil {
+		page, ok := s.pendingPages[r.Msg.GetPageToken()]
+		if !ok {
+			return connect.NewResponse(&pb.ListPendingMemoriesResponse{}), nil
+		}
+		return connect.NewResponse(page), nil
+	}
 	if r.Msg.GetPageToken() == "escaped" {
 		return connect.NewResponse(&pb.ListPendingMemoriesResponse{Pending: []*pb.PendingMemory{
 			{Id: "same", Path: "user.auto-load", Name: memoryCLIEscapedName, LiveBody: "same\n\x1b[2K", PendingBody: "same\n\x1b[2K"},
@@ -50,6 +61,9 @@ func (s *memoryLifecycleCLIStub) ApproveMemory(_ context.Context, r *connect.Req
 }
 func (s *memoryLifecycleCLIStub) RejectMemory(_ context.Context, r *connect.Request[pb.RejectMemoryRequest]) (*connect.Response[pb.RejectMemoryResponse], error) {
 	s.requests <- r.Msg
+	if s.rejectOK {
+		return connect.NewResponse(&pb.RejectMemoryResponse{}), nil
+	}
 	return nil, rpcreason.Attach(connect.NewError(connect.CodeFailedPrecondition, errors.New("stale")), protocol.ErrMemoryStaleReview)
 }
 func (s *memoryLifecycleCLIStub) PutProjectIdentity(_ context.Context, r *connect.Request[pb.PutProjectIdentityRequest]) (*connect.Response[pb.PutProjectIdentityResponse], error) {
@@ -204,6 +218,130 @@ func TestMemoryLifecycleCLIReview(t *testing.T) {
 	c.Eq("", out)
 	expectMemoryCLIRequest(t, stub.requests, &pb.RejectMemoryRequest{Id: p.GetId(), ExpectReviewGeneration: 42, ExpectPendingSha256: p.GetPendingSha256(), ExpectLiveSha256: p.GetLiveSha256()})
 	c.Len(stub.requests, 0, "must not refetch or retry stale proof")
+}
+
+func pendingLifecycleRow(id string, generation int64, live, proposed string) *pb.PendingMemory {
+	return &pb.PendingMemory{Id: id, Path: "user.auto-load", Name: id, LiveBody: live, PendingBody: proposed, ReviewGeneration: generation,
+		LiveSha256: recall.MemorySHA256(live), PendingSha256: recall.MemorySHA256(proposed)}
+}
+
+func TestMemoryLifecycleCLIReviewByID(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := setupMemoryLifecycleCLI(t, false)
+	row := pendingLifecycleRow("proposal", 7, "prior\n", "edited\n")
+	stub.pendingPages = map[string]*pb.ListPendingMemoriesResponse{
+		"":    {Pending: []*pb.PendingMemory{pendingLifecycleRow("other", 1, "x", "y")}, NextPageToken: "two"},
+		"two": {Pending: []*pb.PendingMemory{row}},
+	}
+	out, stderr, err := execMemoryCLI("approve", "proposal", "--yes")
+	c.NoError(err)
+	c.Eq("", stderr)
+	c.Eq("approved proposal proposal (batch approved-delete)\n", out)
+	expectMemoryCLIRequest(t, stub.requests, &pb.ListPendingMemoriesRequest{})
+	expectMemoryCLIRequest(t, stub.requests, &pb.ListPendingMemoriesRequest{PageToken: "two"})
+	expectMemoryCLIRequest(t, stub.requests, &pb.ApproveMemoryRequest{Id: "proposal", ExpectReviewGeneration: 7, ExpectPendingSha256: row.GetPendingSha256(), ExpectLiveSha256: row.GetLiveSha256()})
+	c.Len(stub.requests, 0, "one decision, no retry or refetch")
+
+	stub.pendingPages = map[string]*pb.ListPendingMemoriesResponse{"": {Pending: []*pb.PendingMemory{row}}}
+	stub.rejectOK = true
+	out, stderr, err = execMemoryCLI("reject", "proposal", "-y")
+	c.NoError(err)
+	c.Eq("", stderr)
+	c.Eq("rejected proposal proposal\n", out)
+	expectMemoryCLIRequest(t, stub.requests, &pb.ListPendingMemoriesRequest{})
+	expectMemoryCLIRequest(t, stub.requests, &pb.RejectMemoryRequest{Id: "proposal", ExpectReviewGeneration: 7, ExpectPendingSha256: row.GetPendingSha256(), ExpectLiveSha256: row.GetLiveSha256()})
+	c.Len(stub.requests, 0)
+}
+
+func TestMemoryLifecycleCLIReviewByIDRefusesUnverifiableProof(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := setupMemoryLifecycleCLI(t, false)
+	stub.pendingPages = map[string]*pb.ListPendingMemoriesResponse{"": {Pending: []*pb.PendingMemory{pendingLifecycleRow("other", 1, "x", "y")}}}
+	out, _, err := execMemoryCLI("approve", "missing", "--yes")
+	c.ErrorContains(err, `no pending proposal with id "missing"`)
+	c.ErrorContains(err, "rafiki memory pending")
+	c.Eq("", out)
+	expectMemoryCLIRequest(t, stub.requests, &pb.ListPendingMemoriesRequest{})
+	c.Len(stub.requests, 0, "an unknown ID never reaches the mutation")
+
+	// A body that no longer hashes to the digest the daemon listed is refused
+	// before the decision: only a fetched, self-consistent proof is sent.
+	stub.pendingPages = map[string]*pb.ListPendingMemoriesResponse{"": {Pending: []*pb.PendingMemory{{
+		Id: "tampered", Path: "user.auto-load", Name: "tampered", LiveBody: "live\n", PendingBody: "changed\n", ReviewGeneration: 3,
+		LiveSha256: recall.MemorySHA256("live\n"), PendingSha256: recall.MemorySHA256("other\n"),
+	}}}}
+	out, _, err = execMemoryCLI("reject", "tampered", "--yes")
+	c.ErrorContains(err, "proof does not match its text")
+	c.ErrorContains(err, "review again")
+	c.Eq("", out)
+	expectMemoryCLIRequest(t, stub.requests, &pb.ListPendingMemoriesRequest{})
+	c.Len(stub.requests, 0)
+}
+
+func TestMemoryLifecycleCLIReviewPartialProofFlags(t *testing.T) {
+	stub := setupMemoryLifecycleCLI(t, false)
+	for _, args := range [][]string{
+		{"approve", "id", "--generation", "2"},
+		{"approve", "id", "--generation", "2", "--pending-sha256", strings.Repeat("a", 64)},
+		{"reject", "id", "--live-sha256", strings.Repeat("a", 64)},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			c := assert.NewAborting(t)
+			out, _, err := execMemoryCLI(args...)
+			c.ErrorContains(err, "or none of them")
+			c.Eq("", out)
+			c.Len(stub.requests, 0, "partial proof never dials")
+		})
+	}
+}
+
+func TestMemoryLifecycleCLIReviewByIDNeedsTerminalOrYes(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := setupMemoryLifecycleCLI(t, false)
+	stub.pendingPages = map[string]*pb.ListPendingMemoriesResponse{"": {Pending: []*pb.PendingMemory{pendingLifecycleRow("id", 1, "a", "b")}}}
+	out, _, err := execMemoryCLI("approve", "id")
+	c.ErrorContains(err, "without --yes (no interactive terminal)")
+	c.Eq("", out)
+	c.Len(stub.requests, 0, "a non-interactive refusal reads nothing and decides nothing")
+}
+
+func TestMemoryDecisionConfirmation(t *testing.T) {
+	c := assert.NewAborting(t)
+	pending := pendingLifecycleRow("id", 4, "prior\n", "edited\n")
+	var out bytes.Buffer
+	confirmed, err := confirmMemoryDecision(&out, strings.NewReader("y\n"), true, false, "approve", pending)
+	c.NoError(err)
+	c.True(confirmed)
+	c.StrContains(out.String(), `Proposal id: "user.auto-load/id" (generation 4)`)
+	c.StrContains(out.String(), `Live:    "prior\n"`)
+	c.StrContains(out.String(), `Pending: "edited\n"`)
+
+	for _, answer := range []string{"n\n", "\n", "", "maybe\n"} {
+		out.Reset()
+		confirmed, err = confirmMemoryDecision(&out, strings.NewReader(answer), true, false, "approve", pending)
+		c.NoError(err)
+		c.False(confirmed, "answer %q must not decide", answer)
+	}
+
+	out.Reset()
+	if _, err := confirmMemoryDecision(&out, strings.NewReader("y\n"), false, false, "reject", pending); err == nil {
+		t.Fatal("a non-terminal without --yes must refuse")
+	}
+	c.Eq("", out.String(), "a refusal prints no prompt")
+
+	out.Reset()
+	confirmed, err = confirmMemoryDecision(&out, strings.NewReader("n\n"), true, true, "reject", pending)
+	c.NoError(err)
+	c.True(confirmed, "--yes skips the prompt")
+	c.Eq("", out.String(), "--yes never prompts")
+
+	out.Reset()
+	deleting := pendingLifecycleRow("gone", 5, "old\n", "")
+	deleting.PendingDelete = true
+	confirmed, err = confirmMemoryDecision(&out, strings.NewReader("y\n"), true, false, "approve", deleting)
+	c.NoError(err)
+	c.True(confirmed)
+	c.StrContains(out.String(), "Pending: (delete)")
 }
 
 func TestMemoryLifecycleCLIRequests(t *testing.T) {

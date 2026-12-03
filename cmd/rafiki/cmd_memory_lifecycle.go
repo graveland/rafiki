@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/rpcreason"
 	"go.graveland.dev/rafiki/pkg/table"
 )
@@ -211,27 +213,80 @@ func newMemoryReviewCmd(approve bool) *cobra.Command {
 	}
 	var generation int64
 	var pendingSHA, liveSHA string
-	cmd := &cobra.Command{Use: verb + " ID --generation N --pending-sha256 SHA --live-sha256 SHA", Short: "Decide a reviewed proposal using its exact proof", Args: cobra.ExactArgs(1),
+	var yes bool
+	cmd := &cobra.Command{
+		Use:   verb + " ID [--generation N --pending-sha256 SHA --live-sha256 SHA] [--yes]",
+		Short: "Decide a reviewed proposal, by ID or with its exact proof",
+		Long: verb + ` a pending instruction proposal.
+
+With no proof flags the pending list is read for that ID, its two digests are
+verified against its text, and the proposal is shown for a y/N confirmation.
+--yes skips the confirmation for non-interactive use; without a terminal and
+without --yes the command refuses rather than deciding silently.
+
+Supplying all three proof flags from 'rafiki memory pending' binds the decision
+to the exact generation and bodies that were reviewed, and never prompts.`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if args[0] == "" || generation <= 0 {
-				return fmt.Errorf("ID must not be empty and --generation must be positive")
+			id := args[0]
+			if id == "" {
+				return fmt.Errorf("ID must not be empty")
 			}
-			if !memorySHA256(pendingSHA) || !memorySHA256(liveSHA) {
-				return fmt.Errorf("--pending-sha256 and --live-sha256 must each be 64 lowercase hex characters from memory pending")
+			proofFlags := 0
+			for _, name := range []string{"generation", "pending-sha256", "live-sha256"} {
+				if cmd.Flags().Changed(name) {
+					proofFlags++
+				}
+			}
+			if proofFlags != 0 && proofFlags != 3 {
+				return fmt.Errorf("supply all of --generation, --pending-sha256 and --live-sha256, or none of them to read the proof from 'rafiki memory pending'")
 			}
 			mode, _, err := outputOpts(cmd)
 			if err != nil {
 				return err
 			}
-			receipt := done + " proposal " + args[0]
+			expectGeneration, expectPending, expectLive := generation, pendingSHA, liveSHA
+			if proofFlags == 3 {
+				if generation <= 0 {
+					return fmt.Errorf("--generation must be positive")
+				}
+				if !memorySHA256(pendingSHA) || !memorySHA256(liveSHA) {
+					return fmt.Errorf("--pending-sha256 and --live-sha256 must each be 64 lowercase hex characters from memory pending")
+				}
+			} else {
+				// A non-interactive caller must opt in with --yes; never decide
+				// silently, and never spend an RPC on a decision we will refuse.
+				if !yes && !isStdinTTY() {
+					return fmt.Errorf("refusing to %s proposal %s without --yes (no interactive terminal)", verb, id)
+				}
+				// The proof a decision sends is read from what the daemon says is
+				// pending NOW, never reused from an earlier review.
+				pending, err := fetchPendingProposal(cmd, id)
+				if err != nil {
+					return err
+				}
+				if pending.GetReviewGeneration() <= 0 || pending.GetLiveSha256() != recall.MemorySHA256(pending.GetLiveBody()) || pending.GetPendingSha256() != recall.MemorySHA256(pending.GetPendingBody()) {
+					return fmt.Errorf("proposal %s proof does not match its text; run 'rafiki memory pending' and review again", id)
+				}
+				confirmed, err := confirmMemoryDecision(cmd.ErrOrStderr(), cmd.InOrStdin(), isStdinTTY(), yes, verb, pending)
+				if err != nil {
+					return err
+				}
+				if !confirmed {
+					fmt.Fprintln(cmd.ErrOrStderr(), "Aborted.")
+					return nil
+				}
+				expectGeneration, expectPending, expectLive = pending.GetReviewGeneration(), pending.GetPendingSha256(), pending.GetLiveSha256()
+			}
+			receipt := done + " proposal " + id
 			if approve {
-				resp, err := callMemoryLifecycle(cmd, &pb.ApproveMemoryRequest{Id: args[0], ExpectReviewGeneration: generation, ExpectPendingSha256: pendingSHA, ExpectLiveSha256: liveSHA}, true, rafikiv1connect.ControlClient.ApproveMemory)
+				resp, err := callMemoryLifecycle(cmd, &pb.ApproveMemoryRequest{Id: id, ExpectReviewGeneration: expectGeneration, ExpectPendingSha256: expectPending, ExpectLiveSha256: expectLive}, true, rafikiv1connect.ControlClient.ApproveMemory)
 				if err != nil {
 					return err
 				}
 				return memoryLifecycleReceipt(cmd, mode, resp, receipt, resp.GetBatchId())
 			}
-			resp, err := callMemoryLifecycle(cmd, &pb.RejectMemoryRequest{Id: args[0], ExpectReviewGeneration: generation, ExpectPendingSha256: pendingSHA, ExpectLiveSha256: liveSHA}, true, rafikiv1connect.ControlClient.RejectMemory)
+			resp, err := callMemoryLifecycle(cmd, &pb.RejectMemoryRequest{Id: id, ExpectReviewGeneration: expectGeneration, ExpectPendingSha256: expectPending, ExpectLiveSha256: expectLive}, true, rafikiv1connect.ControlClient.RejectMemory)
 			if err != nil {
 				return err
 			}
@@ -240,10 +295,81 @@ func newMemoryReviewCmd(approve bool) *cobra.Command {
 	cmd.Flags().Int64Var(&generation, "generation", 0, "review generation from memory pending")
 	cmd.Flags().StringVar(&pendingSHA, "pending-sha256", "", "pending digest from memory pending")
 	cmd.Flags().StringVar(&liveSHA, "live-sha256", "", "live digest from memory pending")
-	for _, flag := range []string{"generation", "pending-sha256", "live-sha256"} {
-		_ = cmd.MarkFlagRequired(flag)
-	}
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "skip the confirmation prompt (ID-only decisions)")
 	return cmd
+}
+
+// memoryPendingFetchPages bounds the paging search for one ID. Reaching it is
+// reported as a truncated search, never as "no such proposal" — the list may
+// simply be longer than one CLI invocation should walk.
+const memoryPendingFetchPages = 100
+
+// fetchPendingProposal pages the authorized pending list until id is found.
+// It never consults a cache: a decision's proof has to describe the proposal
+// the daemon is serving now.
+func fetchPendingProposal(cmd *cobra.Command, id string) (*pb.PendingMemory, error) {
+	token := ""
+	for page := 0; page < memoryPendingFetchPages; page++ {
+		resp, err := callMemoryLifecycle(cmd, &pb.ListPendingMemoriesRequest{PageToken: token}, false, rafikiv1connect.ControlClient.ListPendingMemories)
+		if err != nil {
+			return nil, err
+		}
+		for _, pending := range resp.GetPending() {
+			if pending.GetId() == id {
+				return pending, nil
+			}
+		}
+		next := resp.GetNextPageToken()
+		if next == "" || next == token {
+			return nil, fmt.Errorf("no pending proposal with id %q; run 'rafiki memory pending'", id)
+		}
+		token = next
+	}
+	return nil, fmt.Errorf("proposal %q is not in the first %d pages of pending changes; run 'rafiki memory pending'", id, memoryPendingFetchPages)
+}
+
+// confirmMemoryDecision shows the proposal and asks y/N. A terminal and an
+// input reader are parameters rather than calls to isStdinTTY and os.Stdin so
+// the rule is testable: `go test` has no terminal, so an internal check would
+// make every prompting case SKIP — and a suite that silently skips looks
+// exactly like one that passes. A non-terminal without --yes REFUSES; EOF is
+// never read as a silent no for a decision an operator meant to make.
+func confirmMemoryDecision(out io.Writer, in io.Reader, tty, yes bool, verb string, pending *pb.PendingMemory) (bool, error) {
+	if yes {
+		return true, nil
+	}
+	if !tty {
+		return false, fmt.Errorf("refusing to %s proposal %s without --yes (no interactive terminal)", verb, pending.GetId())
+	}
+	if _, err := fmt.Fprintln(out, memoryDecisionPreview(pending)); err != nil {
+		return false, err
+	}
+	if _, err := fmt.Fprintf(out, "%s proposal %s? [y/N]: ", strings.ToUpper(verb[:1])+verb[1:], pending.GetId()); err != nil {
+		return false, err
+	}
+	line, err := bufio.NewReader(in).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	confirmed, warned := parseKillAnswer(strings.TrimSpace(strings.ToLower(line)))
+	if warned {
+		fmt.Fprintln(out, "(treating as no)")
+	}
+	return confirmed, nil
+}
+
+// memoryDecisionPreview quotes exact bytes, including whitespace and terminal
+// escapes, so the confirmation shows what the digests cover.
+func memoryDecisionPreview(pending *pb.PendingMemory) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Proposal %s: %s (generation %d)\n", pending.GetId(), quoteMemoryDisplay(pending.GetPath()+"/"+pending.GetName()), pending.GetReviewGeneration())
+	fmt.Fprintf(&b, "  Live:    %s\n", quoteMemoryDisplay(pending.GetLiveBody()))
+	body := quoteMemoryDisplay(pending.GetPendingBody())
+	if pending.GetPendingDelete() {
+		body = "(delete)"
+	}
+	fmt.Fprintf(&b, "  Pending: %s", body)
+	return b.String()
 }
 
 func memorySHA256(s string) bool {

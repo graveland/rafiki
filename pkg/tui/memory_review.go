@@ -327,8 +327,10 @@ func memoryExactLines(text string) []string {
 
 // Unlike transcript sanitization, review must expose hidden bytes, not strip
 // or normalize them. Escape the opening delimiter too so stored printable
-// text cannot impersonate one of our escape markers. LF and TAB are visible
-// layout markers but do not contribute to the non-printing warning count.
+// text cannot impersonate one of our escape markers. A normal LF renders as a
+// real line break and a normal TAB as one space: they are layout, not hidden
+// bytes, and marking every one of them made ordinary prose unreadable. Neither
+// contributes to the non-printing warning count.
 func memoryVisibleText(text string) (string, int) {
 	var b strings.Builder
 	count := 0
@@ -342,12 +344,14 @@ func memoryVisibleText(text string) (string, int) {
 		case r == '\r':
 			b.WriteString("⟨CR⟩")
 		case r == '\n':
-			b.WriteString("⟨LF⟩\n")
+			b.WriteByte('\n')
 			continue
 		case r == '\x1b':
 			b.WriteString("⟨ESC⟩")
 		case r == '\t':
-			b.WriteString("⟨TAB⟩")
+			// A single space, not a real tab: ansi width math counts a tab as
+			// zero cells, which would desynchronise wrapping and clipping.
+			b.WriteByte(' ')
 			continue
 		case !unicode.IsPrint(r) || unicode.In(r, unicode.Cf, unicode.Mn, unicode.Me, unicode.Other_Default_Ignorable_Code_Point):
 			fmt.Fprintf(&b, "⟨U+%04X⟩", r)
@@ -530,10 +534,13 @@ func (c *Cockpit) memoryPanelView(width, height int) string {
 	return strings.Join(lines, "\n")
 }
 
+// memoryPanelRow renders one selectable row. The cursor row carries the same
+// reverse-video badge the tree rail uses, because a bare marker left the
+// selection invisible on a one-item list, where up/down change nothing.
 func memoryPanelRow(on bool, label string) string {
-	prefix := "  "
+	label = strings.ReplaceAll(sanitizeControlChars(label), "\n", " ")
 	if on {
-		prefix = "› "
+		return styleFocusBadge.Render("> " + label)
 	}
-	return prefix + strings.ReplaceAll(sanitizeControlChars(label), "\n", " ")
+	return "  " + label
 }

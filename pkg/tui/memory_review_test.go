@@ -12,6 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"connectrpc.com/connect"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/multigres/testkit/assert"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -545,8 +546,11 @@ func TestMemoryReviewEscapesNonPrintingText(t *testing.T) {
 	}
 	c := memoryPanelFixture(t, s)
 	assertVisible := func(view, label string) {
-		for _, escape := range []string{"⟨TAB⟩⟨LF⟩", "⟨U+E0041⟩", "⟨U+202E⟩", "⟨ESC⟩[8m", "⟨CR⟩", "⟨U+200B⟩", "⟨U+0085⟩", "⟨U+0000⟩", "⟨U+2066⟩", "⟨U+FEFF⟩", "⟨U+27E8⟩CR⟩"} {
+		for _, escape := range []string{"⟨U+E0041⟩", "⟨U+202E⟩", "⟨ESC⟩[8m", "⟨CR⟩", "⟨U+200B⟩", "⟨U+0085⟩", "⟨U+0000⟩", "⟨U+2066⟩", "⟨U+FEFF⟩", "⟨U+27E8⟩CR⟩"} {
 			a.StrContains(view, escape)
+		}
+		for _, ordinary := range []string{"⟨TAB⟩", "⟨LF⟩"} {
+			a.NotStrContains(view, ordinary, "ordinary layout is displayed, not marked")
 		}
 		a.StrContains(view, label+" contains 9 non-printing characters")
 		for _, hidden := range []rune{'\U000E0041', '\u202e', '\r', '\u200b', '\u0085', '\x00', '\u2066', '\ufeff'} {
@@ -560,8 +564,8 @@ func TestMemoryReviewEscapesNonPrintingText(t *testing.T) {
 	treeKey(c, tea.KeyEscape)
 	treeKey(c, 'j')
 	treeKey(c, tea.KeyEnter)
-	a.StrContains(c.View().Content, "− foo⟨CR⟩⟨LF⟩")
-	a.StrContains(c.View().Content, "+ foo⟨LF⟩")
+	a.StrContains(c.View().Content, "− foo⟨CR⟩")
+	a.StrContains(c.View().Content, "+ foo")
 	a.StrContains(c.View().Content, "\nLive text contains 1 non-printing character\n")
 	a.False(strings.Contains(c.View().Content, "Proposed text contains"), "ordinary LF does not warn")
 	treeKey(c, tea.KeyEscape)
@@ -648,6 +652,39 @@ func TestMemoryReviewNonStaleErrorRefreshesWithoutRetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMemoryVisibleTextKeepsOrdinaryLayout(t *testing.T) {
+	a := assert.NewAborting(t)
+	visible, count := memoryVisibleText("a\tb\n\nc\r\n")
+	a.Eq("a b\n\nc⟨CR⟩\n", visible, "TAB is a space, LF a real break, CR still marked")
+	a.Eq(1, count, "only the CR is non-printing")
+	a.EqDeep([]string{"a b", "", "c⟨CR⟩"}, memoryWrapEscaped(strings.TrimSuffix(visible, "\n"), 40),
+		"intentional blank lines survive and no phantom row follows the final LF")
+}
+
+func TestMemoryReviewSelectedRowIsHighlighted(t *testing.T) {
+	a := assert.NewAborting(t)
+	s := &memoryPanelControl{pending: []*pb.PendingMemory{memoryProposal("first", 1, "a", "b"), memoryProposal("second", 1, "c", "d")}}
+	c := memoryPanelFixture(t, s)
+	runTreeTestCmd(c, treeKey(c, 'P'))
+	row := func(id string) string {
+		for _, line := range strings.Split(c.View().Content, "\n") {
+			if strings.Contains(ansi.Strip(line), "user.auto-load/"+id) {
+				return line
+			}
+		}
+		t.Fatalf("row for %s is not on screen", id)
+		return ""
+	}
+	selected, other := row("first"), row("second")
+	a.StrContains(selected, "\x1b[", "the cursor row carries a style, not a bare marker")
+	a.StrContains(ansi.Strip(selected), "> user.auto-load/first")
+	a.NotStrContains(other, "\x1b[", "an unselected row is plain")
+	a.StrContains(ansi.Strip(other), "  user.auto-load/second")
+	treeKey(c, tea.KeyDown)
+	a.StrContains(row("second"), "\x1b[", "the highlight follows the cursor")
+	a.NotStrContains(row("first"), "\x1b[")
 }
 
 func TestMemoryReviewPendingPagesOnMovement(t *testing.T) {

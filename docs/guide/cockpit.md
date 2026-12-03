@@ -215,11 +215,13 @@ draft and asks you to upgrade, without trying the legacy write route.
 **Pending review.** The badge is read from the named owner’s pending list.
 Proposals do not broadcast a tree event; press `r` to check for new changes
 (or open `P`). A `+` after the count means more pages: move down at the end to
-fetch one. Select a row and press Enter to read its live-versus-proposed diff.
-A proposed deletion strikes out the live text; identical bytes still need an
-explicit decision. The diff and render preview show visible escapes for
-non-printing characters, including Unicode format characters. Ordinary `⟨LF⟩`
-and `⟨TAB⟩` markers do not count toward the warning, but `⟨CR⟩` does. The
+fetch one. The cursor row is drawn with the same reverse-video highlight as
+the tree rail. Select a row and press Enter to read its live-versus-proposed
+diff. A proposed deletion strikes out the live text; identical bytes still need
+an explicit decision. The diff and render preview escape abnormal characters —
+`⟨CR⟩`, escape bytes, invalid UTF-8 and invisible Unicode formatting — while an
+ordinary line feed is a normal line break and an ordinary tab is a space, and
+neither counts toward the warning. The
 cockpit checks both bodies against the listed SHA-256 digests before offering
 a decision. Press `a` to approve or `x` to reject, then `y` to confirm.
 A stale decision refreshes the list without retrying: reopen the diff before

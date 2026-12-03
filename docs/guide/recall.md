@@ -283,6 +283,8 @@ be restored from trash if there is no live destination or other conflict.
 ```bash
 rafiki memory pending                         # live and proposed text; exact proof
 rafiki memory pending -j                      # canonical protobuf JSON, including proof
+rafiki memory approve ID                      # read it, verify it, confirm y/N
+rafiki memory reject ID --yes                 # decide the current proof non-interactively
 rafiki memory approve ID --generation N --pending-sha256 SHA --live-sha256 SHA
 rafiki memory reject ID --generation N --pending-sha256 SHA --live-sha256 SHA
 rafiki memory identity put sample --dir 'laptop:/work/sample' --remote 'example/sample'
@@ -296,10 +298,20 @@ rafiki memory move-tree --undo LARGE_BATCH --lift-caps
 rafiki memory rm -r projects.archive --expect-count 40 --lift-caps
 ```
 
-Copy the ID, generation and both digests from the same `pending` result you
-reviewed. A proposed delete and an identical-body proposal are both explicit
-review decisions. If the proof is stale, fetch and review again before
-choosing; the CLI never refreshes the proof and reapplies a decision for you.
+With only the ID, `approve` and `reject` read the pending list (paging until
+the ID is found), verify both digests against the text they just read, print
+the proposal, and ask for a `y/N` confirmation. Without a terminal they
+refuse unless `--yes` is given, so a script must opt in explicitly. An ID that
+is not currently pending, or a proof that no longer matches its text, is
+refused before any decision: nothing is sent and nothing is retried.
+
+Passing `--generation`, `--pending-sha256` and `--live-sha256` instead binds
+the decision to an earlier review and never prompts; use it for scripts that
+capture proof from `rafiki memory pending -j`. Supply all three or none — a
+partial proof is an error. A proposed delete and an identical-body proposal
+are both explicit review decisions. If the proof is stale, fetch and review
+again before choosing; the CLI never refreshes the proof and reapplies a
+decision for you.
 `pending` and `trash` return one page. To continue, use `--page-token` with the
 same filters (JSON and JSONL retain the continuation and the whole page).
 

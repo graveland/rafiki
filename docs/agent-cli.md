@@ -1345,6 +1345,8 @@ rafiki memory rm -r <path> --expect-count N [--lift-caps]
 rafiki memory render [--cwd DIR] [--section auto-load|index|all] [--stats] [--include-pending]
                      [--preview-child] [--preview-tool TOOL]... [--format text|prompt]
 rafiki memory pending [--page-size N] [--page-token TOKEN]
+rafiki memory approve ID [--yes]
+rafiki memory reject ID [--yes]
 rafiki memory approve ID --generation N --pending-sha256 SHA --live-sha256 SHA
 rafiki memory reject ID --generation N --pending-sha256 SHA --live-sha256 SHA
 rafiki memory identity put SLUG [--dir ENTRY]... [--remote REMOTE]...
@@ -1407,11 +1409,16 @@ rafiki memory status
   the CLI emits anything to stdout. Thus a hook with a known executor adds no
   text against an older Phase 1a daemon; use a stable upgraded endpoint.
 - **`memory pending`** lists one page of proposals and their review proofs.
-  A named human can use the ID, generation and two digests from the same
-  reviewed result with **`memory approve`** or **`memory reject`**. Refresh and
-  review again if the proof is stale; the CLI will not retry it. **`memory
-  identity put`** replaces both association lists without compare-and-swap
-  (last successful write wins); omit both flags to clear them.
+  With only an ID, **`memory approve`** and **`memory reject`** page the pending
+  list until that ID is found, verify both digests against the text just read,
+  print the proposal, and ask for a `y/N` confirmation; `--yes` skips the
+  prompt and is required when stdin is not a terminal. An ID that is not
+  pending, or a proof that no longer matches its text, is refused before
+  anything is sent. Supplying all three proof flags from a previous
+  `memory pending` binds that review instead and never prompts; a partial proof
+  is an error. Refresh and review again if the proof is stale; the CLI will not
+  retry it. **`memory identity put`** replaces both association lists without
+  compare-and-swap (last successful write wins); omit both flags to clear them.
 - **`memory trash`** lists recorded tombstones. A named human can **`memory
   restore`** a row or batch; no selection on a batch means the whole batch.
   **`memory move-tree`** renames a subtree; use the rename receipt's batch ID
