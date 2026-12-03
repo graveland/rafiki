@@ -105,17 +105,17 @@ func (m connectRecall) RecallContext(ctx context.Context, id string, before, aft
 
 // GetMemory inspects one of the caller's memories. The owner is resolved from
 // ctx, never a request field, so an admin's get reaches only their own rows.
-func (m connectRecall) GetMemory(ctx context.Context, path, name string) (recall.Memory, error) {
+func (m connectRecall) GetMemory(ctx context.Context, path string) (recall.Memory, error) {
 	ctx = m.c.bindControlMemoryActor(ctx)
 	rt, err := m.runtime()
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryKeyAccess(ctx, rt.st, path, name); err != nil {
+	if err := memoryKeyAccess(ctx, rt.st, path); err != nil {
 		return recall.Memory{}, err
 	}
 	actor := recall.ActorFromContext(ctx)
-	return rt.st.InspectMemory(ctx, actor.OwnerUserID, path, name)
+	return rt.st.InspectMemory(ctx, actor.OwnerUserID, path)
 }
 
 // MemoryTree lists the caller's memories under a path.
@@ -143,26 +143,29 @@ func (m connectRecall) PutMemory(ctx context.Context, mem recall.Memory, opts re
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryMutationAccess(ctx, rt.st, mem.Path, mem.Name); err != nil {
+	if err := recall.ValidWritePath(mem.Path); err != nil {
+		return recall.Memory{}, err
+	}
+	if err := memoryMutationAccess(ctx, rt.st, mem.Path); err != nil {
 		return recall.Memory{}, err
 	}
 	opts.Writer = actorMemoryWriter(ctx)
 	return rt.st.PutMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, mem, opts)
 }
 
-// DeleteMemory tombstones the caller's memory at (path, name).
-func (m connectRecall) DeleteMemory(ctx context.Context, path, name string) error {
-	_, err := m.DeleteMemoryWithReview(ctx, path, name)
+// DeleteMemory tombstones the caller's memory at path.
+func (m connectRecall) DeleteMemory(ctx context.Context, path string) error {
+	_, err := m.DeleteMemoryWithReview(ctx, path)
 	return err
 }
 
-func (m connectRecall) DeleteMemoryWithReview(ctx context.Context, path, name string) (recall.ReviewDisposition, error) {
+func (m connectRecall) DeleteMemoryWithReview(ctx context.Context, path string) (recall.ReviewDisposition, error) {
 	ctx = m.c.bindControlMemoryActor(ctx)
 	rt, err := m.runtime()
 	if err != nil {
 		return recall.ReviewNone, err
 	}
-	return deleteMemoryWithReview(ctx, rt.st, path, name)
+	return deleteMemoryWithReview(ctx, rt.st, path)
 }
 
 // Backfill arms the summary backfill. Admin-only: any other caller reads as
@@ -232,40 +235,40 @@ func (m connectRecall) Status(ctx context.Context) (connectapi.RecallStatus, err
 	return out, nil
 }
 
-func (m connectRecall) EditMemory(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error) {
+func (m connectRecall) EditMemory(ctx context.Context, path, oldString, newString string) (recall.Memory, error) {
 	ctx = m.c.bindControlMemoryActor(ctx)
 	rt, err := m.runtime()
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryMutationAccess(ctx, rt.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, path); err != nil {
 		return recall.Memory{}, err
 	}
-	return rt.st.EditMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, path, name, oldString, newString, actorMemoryWriter(ctx))
+	return rt.st.EditMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, path, oldString, newString, actorMemoryWriter(ctx))
 }
 
-func (m connectRecall) AppendMemory(ctx context.Context, path, name, text string) (recall.Memory, error) {
+func (m connectRecall) AppendMemory(ctx context.Context, path, text string) (recall.Memory, error) {
 	ctx = m.c.bindControlMemoryActor(ctx)
 	rt, err := m.runtime()
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryMutationAccess(ctx, rt.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, path); err != nil {
 		return recall.Memory{}, err
 	}
-	return rt.st.AppendMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, path, name, text, actorMemoryWriter(ctx))
+	return rt.st.AppendMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, path, text, actorMemoryWriter(ctx))
 }
 
-func (m connectRecall) VerifyMemory(ctx context.Context, path, name string) (recall.Memory, error) {
+func (m connectRecall) VerifyMemory(ctx context.Context, path string) (recall.Memory, error) {
 	ctx = m.c.bindControlMemoryActor(ctx)
 	rt, err := m.runtime()
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryMutationAccess(ctx, rt.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, path); err != nil {
 		return recall.Memory{}, err
 	}
-	return rt.st.VerifyMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, path, name)
+	return rt.st.VerifyMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, path)
 }
 
 func (m connectRecall) MemoryPaths(ctx context.Context, prefix string, opts recall.PathsOpts) (recall.PathsPage, error) {
@@ -282,34 +285,40 @@ func (m connectRecall) MemoryPaths(ctx context.Context, prefix string, opts reca
 	return recall.PathsPage{Paths: paths}, err
 }
 
-func (m connectRecall) MoveMemory(ctx context.Context, fromPath, fromName, toPath, toName string, expectSourceID *string) (recall.Memory, error) {
+func (m connectRecall) MoveMemory(ctx context.Context, fromPath, toPath string, expectSourceID *string) (recall.Memory, error) {
 	ctx = m.c.bindControlMemoryActor(ctx)
 	rt, err := m.runtime()
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryMutationAccess(ctx, rt.st, fromPath, fromName); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, fromPath); err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryMutationAccess(ctx, rt.st, toPath, toName); err != nil {
+	if err := recall.ValidWritePath(toPath); err != nil {
 		return recall.Memory{}, err
 	}
-	return rt.st.MoveMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, fromPath, fromName, toPath, toName, actorMemoryWriter(ctx), expectSourceID)
+	if err := memoryMutationAccess(ctx, rt.st, toPath); err != nil {
+		return recall.Memory{}, err
+	}
+	return rt.st.MoveMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, fromPath, toPath, actorMemoryWriter(ctx), expectSourceID)
 }
 
-func (m connectRecall) CopyMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
+func (m connectRecall) CopyMemory(ctx context.Context, fromPath, toPath string) (recall.Memory, error) {
 	ctx = m.c.bindControlMemoryActor(ctx)
 	rt, err := m.runtime()
 	if err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryMutationAccess(ctx, rt.st, fromPath, fromName); err != nil {
+	if err := memoryMutationAccess(ctx, rt.st, fromPath); err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryMutationAccess(ctx, rt.st, toPath, toName); err != nil {
+	if err := recall.ValidWritePath(toPath); err != nil {
 		return recall.Memory{}, err
 	}
-	return rt.st.CopyMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, fromPath, fromName, toPath, toName, actorMemoryWriter(ctx))
+	if err := memoryMutationAccess(ctx, rt.st, toPath); err != nil {
+		return recall.Memory{}, err
+	}
+	return rt.st.CopyMemory(ctx, recall.ActorFromContext(ctx).OwnerUserID, fromPath, toPath, actorMemoryWriter(ctx))
 }
 
 func (m connectRecall) DeleteMemoryTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error) {

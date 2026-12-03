@@ -256,7 +256,6 @@ func TestTaskChangeReachesTreeWatchers(t *testing.T) {
 	a.Eq("task", first.Kind)
 	a.Eq(ledger.OwnerUserID, first.OwnerUserID)
 	a.Eq("projects.demo.tasks.1", first.Path)
-	a.Eq("first", first.Name)
 	a.Eq(tasks.NoticeAdded, first.Op)
 	a.Eq("c_writer", first.WriterChildID)
 	a.Eq(strings.Repeat("日", 120), first.FirstLine)
@@ -327,7 +326,6 @@ func TestTaskOrphanProjectSweepReachesTreeWatchers(t *testing.T) {
 	change := <-sub.changes
 	a.Eq("projects.orphan.tasks.1", change.Path)
 	a.Eq(tasks.NoticeUpdated, change.Op)
-	a.Eq("ready", change.Name)
 	a.Eq(res.ChildID, change.WriterChildID)
 	rows, err := ctrl.tasks.Frontier(ctx, ledger, nil, 0)
 	a.NoError(err)

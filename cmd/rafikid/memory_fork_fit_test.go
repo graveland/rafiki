@@ -38,7 +38,7 @@ context_window = 4096
 	input := int64(3000)
 	_, err = eventLogStore(f.pool).Append(ctx, source, &pb.Event{Payload: &pb.Event_TurnEnd{TurnEnd: &pb.TurnEnd{Usage: &pb.Usage{InputTokens: &input}}}})
 	ck.NoError(err)
-	_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES($1,'projects.demo.auto-load','dest',$2)`, f.owner, strings.Repeat("destination instructions\n", 260))
+	_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) VALUES($1,'projects.demo.auto-load.dest',$2)`, f.owner, strings.Repeat("destination instructions\n", 260))
 	ck.NoError(err)
 	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: memoryBlockRepo(t), ForkFrom: &protocol.ForkFrom{ChildID: source}}
 	_, err = f.ctrl.Spawn(ctx, req, users.Identity{UserID: f.owner})
@@ -94,7 +94,7 @@ context_window = 4096
 			if tc.projectOnly {
 				path = "projects.demo.auto-load"
 			}
-			_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES($1,$2,'dest',$3)`, f.owner, path, strings.Repeat("instruction token bytes\n", 260))
+			_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) VALUES($1,$2,$3)`, f.owner, path+".dest", strings.Repeat("instruction token bytes\n", 260))
 			ck.NoError(err)
 			env := newSandboxEnv(t)
 			env.pool.live = []execpool.LiveExecutor{sandboxLauncher("launcher", "box", f.owner), spawnedExecutor("exec-created", f.owner)}
@@ -202,7 +202,7 @@ context_window=4096
 				_, err = f.pool.Exec(ctx, `UPDATE conversations.child SET kind='claude' WHERE child_id=$1`, src)
 				ck.NoError(err)
 			}
-			_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES($1,'user.auto-load','dest',$2)`, f.owner, strings.Repeat("instruction token bytes\n", 260))
+			_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) VALUES($1,'user.auto-load.dest',$2)`, f.owner, strings.Repeat("instruction token bytes\n", 260))
 			ck.NoError(err)
 			req := protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: memoryBlockRepo(t), ForkFrom: &protocol.ForkFrom{ChildID: src}}
 			if tc.artifact {

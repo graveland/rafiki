@@ -56,7 +56,7 @@ func (s *ingressMemoryStore) PutMemory(ctx context.Context, owner string, m reca
 	if s.pending != "" {
 		return recall.Memory{}, recall.ErrPendingLocked
 	}
-	if fixtureAgentInstruction(a, m.Path, m.Name) {
+	if fixtureAgentInstruction(a, m.Path) {
 		s.pending = m.Body
 		m.Unchanged = true
 	} else {
@@ -69,7 +69,7 @@ func (s *ingressMemoryStore) PutMemory(ctx context.Context, owner string, m reca
 	return m, nil
 }
 
-func (s *ingressMemoryStore) GetMemory(ctx context.Context, owner, path, name string) (recall.Memory, error) {
+func (s *ingressMemoryStore) GetMemory(ctx context.Context, owner, path string) (recall.Memory, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := recall.ActorFromContext(ctx)
@@ -78,13 +78,13 @@ func (s *ingressMemoryStore) GetMemory(ctx context.Context, owner, path, name st
 		return recall.Memory{}, recall.ErrInvalidScope
 	}
 	body := s.live
-	if s.pending != "" && fixtureAgentInstruction(a, path, name) {
+	if s.pending != "" && fixtureAgentInstruction(a, path) {
 		body = s.pending
 	}
-	return recall.Memory{ID: "memory", Path: path, Name: name, Body: body, Version: s.version}, nil
+	return recall.Memory{ID: "memory", Path: path, Body: body, Version: s.version}, nil
 }
-func (s *ingressMemoryStore) InspectMemory(ctx context.Context, owner, path, name string) (recall.Memory, error) {
-	return s.GetMemory(ctx, owner, path, name)
+func (s *ingressMemoryStore) InspectMemory(ctx context.Context, owner, path string) (recall.Memory, error) {
+	return s.GetMemory(ctx, owner, path)
 }
 
 func (s *ingressMemoryStore) ListPendingMemories(ctx context.Context, _ recall.LifecyclePage) (recall.PendingMemoryPage, error) {
@@ -103,8 +103,8 @@ func (s *ingressMemoryStore) lastActor() recall.Actor {
 	return s.seen[len(s.seen)-1]
 }
 
-func fixtureAgentInstruction(a recall.Actor, path, name string) bool {
-	return (a.Kind == recall.ActorChildAgent || a.Kind == recall.ActorTopLevelAgent) && recall.ClassifyKey(path, name) == recall.KeyInstruction
+func fixtureAgentInstruction(a recall.Actor, path string) bool {
+	return (a.Kind == recall.ActorChildAgent || a.Kind == recall.ActorTopLevelAgent) && recall.ClassifyKey(path) == recall.KeyInstruction
 }
 
 const protectedIngressPath = "user.auto-load"
@@ -158,12 +158,12 @@ func TestProtectedMemoryMountedIngress(t *testing.T) {
 	auth := ingressMemoryAuth(c, "owner")
 	client, mux := ingressMemoryMount(t, c, auth, face)
 	put := func(token, body string) *connect.Request[pb.PutMemoryRequest] {
-		return memoryBearer(token, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "rule", Body: body})
+		return memoryBearer(token, &pb.PutMemoryRequest{Path: protectedIngressPath + ".rule", Body: body})
 	}
 	// Ordinary writes still traverse the same binding on the declaration-only base.
 	st.pending = ""
 	cas := put(proxyChildToken, "before")
-	cas.Msg.Path = "ordinary"
+	cas.Msg.Path = "ordinary.rule"
 	right := int64(4)
 	cas.Msg.ExpectVersion = &right
 	res, err := client.PutMemoryGuarded(t.Context(), cas)
@@ -176,7 +176,7 @@ func TestProtectedMemoryMountedIngress(t *testing.T) {
 	st.pending = "proposal" // Review fixture; the real store drives staging below.
 	st.mu.Unlock()
 	for _, token := range []string{proxyChildToken, proxyUserToken} {
-		got, err := client.GetMemory(t.Context(), memoryBearer(token, &pb.GetMemoryRequest{Path: protectedIngressPath, Name: "rule"}))
+		got, err := client.GetMemory(t.Context(), memoryBearer(token, &pb.GetMemoryRequest{Path: protectedIngressPath + ".rule"}))
 		ck.NoError(err)
 		want := "before"
 		if token == proxyChildToken {
@@ -197,7 +197,7 @@ func TestProtectedMemoryMountedIngress(t *testing.T) {
 		kind  recall.ActorKind
 	}{{proxyUserToken, recall.ActorTopLevelAgent}, {proxyChildToken, recall.ActorChildAgent}} {
 		sid := mcpHandshake(t, mux, test.token)
-		code, _, msgs := mcpPost(t, mux, sid, test.token, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_get","arguments":{"path":"user.auto-load","name":"rule","actor":"human"}}}`)
+		code, _, msgs := mcpPost(t, mux, sid, test.token, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_get","arguments":{"path":"user.auto-load.rule","actor":"human"}}}`)
 		ck.Eq(http.StatusOK, code)
 		text, isErr := mcpResultText(t, msgs, 3)
 		ck.False(isErr)
@@ -230,13 +230,13 @@ func TestProtectedMemoryUnwiredStoreFailsClosed(t *testing.T) {
 	st := &fakeConnectRecallStore{}
 	m := connectRecallWith(st)
 	ctx := server.WithIdentity(t.Context(), &server.Identity{UserID: "owner", Via: server.ProvenanceUser})
-	_, err := m.PutMemory(ctx, recall.Memory{Path: protectedIngressPath, Name: "rule", Body: "unsafe"}, recall.PutOpts{})
+	_, err := m.PutMemory(ctx, recall.Memory{Path: protectedIngressPath + ".rule", Body: "unsafe"}, recall.PutOpts{})
 	ck.ErrorIs(err, connectapi.ErrMemoryGuardUnavailable)
 	ck.Eq("", st.putOwner, "no protected write reached the unguarded store")
-	_, err = m.PutMemory(ctx, recall.Memory{Path: "projects.demo", Name: "note", Body: "ordinary"}, recall.PutOpts{})
+	_, err = m.PutMemory(ctx, recall.Memory{Path: "projects.demo.note", Body: "ordinary"}, recall.PutOpts{})
 	ck.NoError(err, "preserve ordinary writes")
 	poison := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorHuman, OwnerUserID: "owner"})
-	_, err = m.PutMemory(poison, recall.Memory{Path: protectedIngressPath, Name: "rule"}, recall.PutOpts{})
+	_, err = m.PutMemory(poison, recall.Memory{Path: protectedIngressPath + ".rule"}, recall.PutOpts{})
 	ck.ErrorIs(err, recall.ErrInvalidScope)
 }
 
@@ -289,17 +289,17 @@ func TestProtectedMemoryInProcessBinding(t *testing.T) {
 	ctx = context.WithValue(ctx, tools.ConversationIDKey{}, "fundi-conversation")
 	put, err := (tools.MemoryPutBlueprint{}).Materialize(tools.ToolOpts{Recall: b})
 	ck.NoError(err)
-	out, err := put.Execute(ctx, tools.ToolInput(`{"path":"ordinary","name":"rule","body":"in-process","expect_version":9}`))
+	out, err := put.Execute(ctx, tools.ToolInput(`{"path":"ordinary.rule","body":"in-process","expect_version":9}`))
 	ck.NoError(err)
-	ck.Eq("saved memory ordinary/rule (version 10)", out.Text, "stub returned no authoritative receipt")
+	ck.Eq("saved memory ordinary.rule (version 10)", out.Text, "stub returned no authoritative receipt")
 	ck.Eq(recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: "owner", ChildID: "c_parentless", ConversationID: "fundi-conversation"}, st.lastActor())
-	body, err := b.MemoryRead(ctx, "ordinary", "rule", 0, 0)
+	body, err := b.MemoryRead(ctx, "ordinary.rule", 0, 0)
 	ck.NoError(err)
 	ck.StrContains(body, "in-process")
 	_, err = b.MemoryDeleteTree(ctx, "ordinary", nil)
 	ck.ErrorIs(err, recall.ErrInvalidScope)
 	bad := newRecallBinding(c, users.Identity{}, "c_ownerless")
-	_, err = bad.MemoryGet(ctx, protectedIngressPath, "rule")
+	_, err = bad.MemoryGet(ctx, protectedIngressPath+".rule")
 	ck.ErrorIs(err, recall.ErrInvalidScope)
 }
 
@@ -312,13 +312,13 @@ func TestProtectedMemoryDeleteRequiresReceiptCapability(t *testing.T) {
 	}
 	m := connectRecallWith(reviewOnlyStore{fakeConnectRecallStore: st})
 	ctx := server.WithIdentity(t.Context(), &server.Identity{UserID: "owner", Via: server.ProvenanceUser})
-	_, err := m.DeleteMemoryWithReview(ctx, protectedIngressPath, "rule")
+	_, err := m.DeleteMemoryWithReview(ctx, protectedIngressPath+".rule")
 	ck.ErrorIs(err, connectapi.ErrMemoryGuardUnavailable)
 	ck.Eq("", st.deleted)
-	disposition, err := m.DeleteMemoryWithReview(ctx, "ordinary", "rule")
+	disposition, err := m.DeleteMemoryWithReview(ctx, "ordinary.rule")
 	ck.NoError(err)
 	ck.Eq(recall.ReviewNone, disposition)
-	ck.Eq("ordinary/rule", st.deleted)
+	ck.Eq("ordinary.rule", st.deleted)
 }
 
 func TestProtectedMemoryRealReviewMount(t *testing.T) {
@@ -335,7 +335,7 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	sub, stop := f.ctrl.treeSubscriptions.subscribeActor(recall.Actor{Kind: recall.ActorHuman, OwnerUserID: f.owner}, protectedIngressPath)
 	defer stop()
 	put := func(token, body string) (*connect.Response[pb.PutMemoryResponse], error) {
-		return client.PutMemory(ctx, memoryBearer(token, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "rule", Body: body}))
+		return client.PutMemory(ctx, memoryBearer(token, &pb.PutMemoryRequest{Path: protectedIngressPath + ".rule", Body: body}))
 	}
 	_, err := put(proxyUserToken, "before")
 	ck.NoError(err)
@@ -350,7 +350,7 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	}
 	checkEvent("before")
 	wrong := int64(99)
-	_, err = client.PutMemoryGuarded(ctx, memoryBearer(proxyChildToken, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "rule", Body: "stale", ExpectVersion: &wrong}))
+	_, err = client.PutMemoryGuarded(ctx, memoryBearer(proxyChildToken, &pb.PutMemoryRequest{Path: protectedIngressPath + ".rule", Body: "stale", ExpectVersion: &wrong}))
 	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
 	proposed, err := put(proxyChildToken, "after")
 	ck.NoError(err)
@@ -393,36 +393,36 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	// Each row-returning mutation must report the real receipt. Seed distinct
 	// published keys so staging one cannot explain the next outcome.
 	for _, key := range []string{"edit", "append"} {
-		_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: key, Body: "live"}))
+		_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: protectedIngressPath + "." + key, Body: "live"}))
 		ck.NoError(err)
 		checkEvent("live")
 	}
-	edited, err := client.EditMemory(ctx, memoryBearer(proxyChildToken, &pb.EditMemoryRequest{Path: protectedIngressPath, Name: "edit", OldString: "live", NewString: "proposed"}))
+	edited, err := client.EditMemory(ctx, memoryBearer(proxyChildToken, &pb.EditMemoryRequest{Path: protectedIngressPath + ".edit", OldString: "live", NewString: "proposed"}))
 	ck.NoError(err)
 	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, edited.Msg.GetReviewDisposition())
 	ck.Eq("live", edited.Msg.GetMemory().GetBody())
-	appended, err := client.AppendMemory(ctx, memoryBearer(proxyChildToken, &pb.AppendMemoryRequest{Path: protectedIngressPath, Name: "append", Text: " extra"}))
+	appended, err := client.AppendMemory(ctx, memoryBearer(proxyChildToken, &pb.AppendMemoryRequest{Path: protectedIngressPath + ".append", Text: " extra"}))
 	ck.NoError(err)
 	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, appended.Msg.GetReviewDisposition())
 	ck.Eq("live", appended.Msg.GetMemory().GetBody())
-	_, err = client.VerifyMemory(ctx, memoryBearer(proxyUserToken, &pb.VerifyMemoryRequest{Path: protectedIngressPath, Name: "edit"}))
+	_, err = client.VerifyMemory(ctx, memoryBearer(proxyUserToken, &pb.VerifyMemoryRequest{Path: protectedIngressPath + ".edit"}))
 	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
-	_, err = client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "ordinary", Name: "to-move", Body: "carry"}))
+	_, err = client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "ordinary.to-move", Body: "carry"}))
 	ck.NoError(err)
-	moved, err := client.MoveMemory(ctx, memoryBearer(proxyChildToken, &pb.MoveMemoryRequest{FromPath: "ordinary", FromName: "to-move", ToPath: protectedIngressPath, ToName: "moved"}))
+	moved, err := client.MoveMemory(ctx, memoryBearer(proxyChildToken, &pb.MoveMemoryRequest{FromPath: "ordinary.to-move", ToPath: protectedIngressPath + ".moved"}))
 	ck.NoError(err)
 	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, moved.Msg.GetReviewDisposition())
 	ck.Eq("", moved.Msg.GetMemory().GetBody())
 	// A transfer's outcome comes from the committed destination receipt.
 	// Copying out of a published instruction is an ordinary live write.
 	outward, err := client.CopyMemory(ctx, memoryBearer(proxyChildToken, &pb.CopyMemoryRequest{
-		FromPath: protectedIngressPath, FromName: "rule", ToPath: "ordinary", ToName: "copy",
+		FromPath: protectedIngressPath + ".rule", ToPath: "ordinary.copy",
 	}))
 	ck.NoError(err)
 	ck.Nil(outward.Msg.ReviewDisposition)
 	ck.Eq("after", outward.Msg.GetMemory().GetBody())
 	inward, err := client.CopyMemory(ctx, memoryBearer(proxyChildToken, &pb.CopyMemoryRequest{
-		FromPath: "ordinary", FromName: "copy", ToPath: protectedIngressPath, ToName: "staged-copy",
+		FromPath: "ordinary.copy", ToPath: protectedIngressPath + ".staged-copy",
 	}))
 	ck.NoError(err)
 	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, inward.Msg.GetReviewDisposition())
@@ -430,13 +430,13 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	b := newRecallBinding(f.ctrl, users.Identity{UserID: f.owner}, "c_child")
 	copyTool, err := (tools.MemoryPutBlueprint{}).Materialize(tools.ToolOpts{Recall: b})
 	ck.NoError(err)
-	out, err := copyTool.Execute(ctx, tools.ToolInput(`{"path":"user.auto-load","name":"other","body":"private proposal"}`))
+	out, err := copyTool.Execute(ctx, tools.ToolInput(`{"path":"user.auto-load.other","body":"private proposal"}`))
 	ck.NoError(err)
 	ck.Eq(recall.PendingReviewReminder, out.Text)
-	deleted, err := client.DeleteMemory(ctx, memoryBearer(proxyChildToken, &pb.DeleteMemoryRequest{Path: protectedIngressPath, Name: "rule"}))
+	deleted, err := client.DeleteMemory(ctx, memoryBearer(proxyChildToken, &pb.DeleteMemoryRequest{Path: protectedIngressPath + ".rule"}))
 	ck.NoError(err)
 	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, deleted.Msg.GetReviewDisposition())
-	live, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: protectedIngressPath, Name: "rule"}))
+	live, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: protectedIngressPath + ".rule"}))
 	ck.NoError(err)
 	ck.Eq("after", live.Msg.GetMemory().GetBody())
 	select {
@@ -444,10 +444,10 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 		t.Fatalf("staged create or delete announced: %+v", ch)
 	default:
 	}
-	_, err = client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "live-delete", Body: "live"}))
+	_, err = client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: protectedIngressPath + ".live-delete", Body: "live"}))
 	ck.NoError(err)
 	checkEvent("live")
-	applied, err := client.DeleteMemory(ctx, memoryBearer(proxyUserToken, &pb.DeleteMemoryRequest{Path: protectedIngressPath, Name: "live-delete"}))
+	applied, err := client.DeleteMemory(ctx, memoryBearer(proxyUserToken, &pb.DeleteMemoryRequest{Path: protectedIngressPath + ".live-delete"}))
 	ck.NoError(err)
 	ck.Nil(applied.Msg.ReviewDisposition)
 	checkEvent("")
@@ -458,8 +458,8 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	}
 	identity, err := client.PutProjectIdentity(ctx, memoryBearer(proxyUserToken, &pb.PutProjectIdentityRequest{Slug: "demo", Remotes: []string{"org/demo"}}))
 	ck.NoError(err)
-	ck.Eq("projects.demo", identity.Msg.GetMemory().GetPath())
-	ck.Eq("identity", identity.Msg.GetMemory().GetName())
+	ck.Eq("projects.demo.identity", identity.Msg.GetMemory().GetPath())
+	ck.Eq("identity", recall.Leaf(identity.Msg.GetMemory().GetPath()))
 	// The mounted route reaches the real store's canonical refusals.
 	checkRefusal := func(err error, code connect.Code, message string) {
 		t.Helper()
@@ -469,17 +469,17 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 		ck.Eq(message, reply.Message())
 		ck.Eq(0, len(reply.Details()))
 	}
-	_, err = client.GetMemory(ctx, memoryBearer(proxyChildToken, &pb.GetMemoryRequest{Path: "projects.demo", Name: "identity"}))
+	_, err = client.GetMemory(ctx, memoryBearer(proxyChildToken, &pb.GetMemoryRequest{Path: "projects.demo.identity"}))
 	checkRefusal(err, connect.CodePermissionDenied, recall.ErrProtectedMemory.Error())
-	_, err = client.PutMemory(ctx, memoryBearer(proxyChildToken, &pb.PutMemoryRequest{Path: "projects.demo", Name: "identity", Body: "do not write"}))
+	_, err = client.PutMemory(ctx, memoryBearer(proxyChildToken, &pb.PutMemoryRequest{Path: "projects.demo.identity", Body: "do not write"}))
 	checkRefusal(err, connect.CodePermissionDenied, recall.ErrProtectedMemory.Error())
-	_, err = client.PutMemory(ctx, memoryBearer(proxyChildToken, &pb.PutMemoryRequest{Path: protectedIngressPath, Name: "bad", Body: ""}))
+	_, err = client.PutMemory(ctx, memoryBearer(proxyChildToken, &pb.PutMemoryRequest{Path: protectedIngressPath + ".bad", Body: ""}))
 	checkRefusal(err, connect.CodeInvalidArgument, recall.ErrInvalidInstruction.Error())
-	ordinary, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "ordinary", Name: "bulk", Body: "kept"}))
+	ordinary, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "ordinary.bulk", Body: "kept"}))
 	ck.NoError(err)
 	_, err = client.DeleteMemories(ctx, memoryBearer(proxyChildToken, &pb.DeleteMemoriesRequest{Ids: []string{ordinary.Msg.GetMemory().GetId(), identity.Msg.GetMemory().GetId()}}))
 	checkRefusal(err, connect.CodePermissionDenied, recall.ErrProtectedMemory.Error())
-	kept, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "ordinary", Name: "bulk"}))
+	kept, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "ordinary.bulk"}))
 	ck.NoError(err)
 	ck.Eq("kept", kept.Msg.GetMemory().GetBody())
 
@@ -557,7 +557,7 @@ func TestProtectedMemoryByIDMountedActors(t *testing.T) {
 	ck := assert.NewAborting(t)
 	put := func(token, path, body string) string {
 		t.Helper()
-		out, err := client.PutMemory(ctx, memoryBearer(token, &pb.PutMemoryRequest{Path: path, Name: "rule", Body: body}))
+		out, err := client.PutMemory(ctx, memoryBearer(token, &pb.PutMemoryRequest{Path: path + ".rule", Body: body}))
 		ck.NoError(err)
 		return recall.HitID(recall.SourceMemory, out.Msg.GetMemory().GetId())
 	}
@@ -577,8 +577,8 @@ func TestProtectedMemoryByIDMountedActors(t *testing.T) {
 	}
 	text, err := control(proxyUserToken, anchor)
 	ck.NoError(err)
-	ck.StrContains(text, "projects.demo/identity")
-	view, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "projects.demo", Name: "identity"}))
+	ck.StrContains(text, "projects.demo.identity")
+	view, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "projects.demo.identity"}))
 	ck.NoError(err)
 	ck.Nil(view.Msg.GetMemory().GetReadAt(), "human expansion is read-only")
 	_, err = control(otherToken, anchor)
@@ -593,7 +593,7 @@ func TestProtectedMemoryByIDMountedActors(t *testing.T) {
 		_, err := control(proxyChildToken, id)
 		ck.Eq(unknown.Error(), err.Error(), "hidden IDs must be indistinguishable from missing IDs")
 	}
-	view, err = client.GetMemory(ctx, memoryBearer(proxyChildToken, &pb.GetMemoryRequest{Path: protectedIngressPath, Name: "rule"}))
+	view, err = client.GetMemory(ctx, memoryBearer(proxyChildToken, &pb.GetMemoryRequest{Path: protectedIngressPath + ".rule"}))
 	ck.NoError(err)
 	ck.Eq("pending instruction", view.Msg.GetMemory().GetBody(), "key GET is effective, by-ID expansion is live")
 	ck.Nil(view.Msg.GetMemory().GetReadAt(), "pending keys cannot be updated even by the read timestamp bump")
@@ -601,7 +601,7 @@ func TestProtectedMemoryByIDMountedActors(t *testing.T) {
 	text, err = control(proxyChildToken, ordinary)
 	ck.NoError(err)
 	ck.StrContains(text, "own ordinary text")
-	view, err = client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "ordinary", Name: "rule"}))
+	view, err = client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "ordinary.rule"}))
 	ck.NoError(err)
 	ck.NotNil(view.Msg.GetMemory().GetReadAt(), "child expansion of an unproposed key still refreshes the read timestamp")
 	for _, token := range []string{proxyUserToken, proxyChildToken} {
@@ -669,7 +669,7 @@ func TestProtectedMemoryAnchorMountedVisibility(t *testing.T) {
 	human, child, other := watch(proxyUserToken), watch(proxyChildToken), watch(foreignToken)
 	put := func(token, path, name, body, meta string) *pb.MemoryRow {
 		t.Helper()
-		r, err := client.PutMemory(ctx, memoryBearer(token, &pb.PutMemoryRequest{Path: path, Name: name, Body: body, MetaJson: meta}))
+		r, err := client.PutMemory(ctx, memoryBearer(token, &pb.PutMemoryRequest{Path: path + "." + name, Body: body, MetaJson: meta}))
 		ck.NoError(err)
 		return r.Msg.GetMemory()
 	}
@@ -683,7 +683,7 @@ func TestProtectedMemoryAnchorMountedVisibility(t *testing.T) {
 		name, body string
 	}{{human, "identity", marker}, {human, "note", ordinary.GetBody()}, {child, "note", ordinary.GetBody()}, {other, "note", foreignOrdinary.GetBody()}} {
 		ck.True(v.s.Receive(), "stream failed: %v", v.s.Err())
-		ck.Eq(v.name, v.s.Msg().GetName())
+		ck.Eq(v.name, recall.Leaf(v.s.Msg().GetPath()))
 		ck.Eq(v.body, v.s.Msg().GetFirstLine())
 	}
 	// BM25-only first, then a query with no BM25 matches and one installed
@@ -717,7 +717,7 @@ func TestProtectedMemoryAnchorMountedVisibility(t *testing.T) {
 				ck.Eq("", tree.Msg.GetNextPageToken())
 			}
 		}
-		paths, err := client.MemoryPaths(ctx, memoryBearer(token, &pb.MemoryPathsRequest{Prefix: "projects"}))
+		paths, err := client.MemoryPaths(ctx, memoryBearer(token, &pb.MemoryPathsRequest{Prefix: "projects", Children: true}))
 		ck.NoError(err)
 		wantPath := "projects.bb"
 		if token == foreignToken {
@@ -730,13 +730,14 @@ func TestProtectedMemoryAnchorMountedVisibility(t *testing.T) {
 			ck.Len(paths.Msg.GetPaths(), 1)
 			ck.Eq(wantPath, paths.Msg.GetPaths()[0].GetPath())
 		}
-		direct, err := client.MemoryPaths(ctx, memoryBearer(token, &pb.MemoryPathsRequest{Prefix: path, Children: true, IncludeMemories: true, Limit: 1}))
+		direct, err := client.MemoryPaths(ctx, memoryBearer(token, &pb.MemoryPathsRequest{Prefix: path, Children: true, Limit: 1}))
 		ck.NoError(err)
 		if human {
-			ck.Len(direct.Msg.GetMemories(), 1)
-			ck.Eq(anchor.GetId(), direct.Msg.GetMemories()[0].GetId())
+			ck.Len(direct.Msg.GetPaths(), 1)
+			ck.Eq(anchor.GetPath(), direct.Msg.GetPaths()[0].GetPath())
+			ck.True(direct.Msg.GetPaths()[0].GetMemory())
 		} else {
-			ck.Len(direct.Msg.GetMemories(), 0)
+			ck.Len(direct.Msg.GetPaths(), 0)
 			ck.Eq("", direct.Msg.GetNextPageToken())
 		}
 	}
@@ -782,7 +783,7 @@ func TestProtectedMemoryProjectTreeDeletePartitionsCommittedNotices(t *testing.T
 			client, _ := ingressMemoryMount(t, f.ctrl, ingressMemoryAuth(f.ctrl, f.owner), nil)
 			put := func(path, name string) {
 				t.Helper()
-				_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: path, Name: name, Body: "must not be in delete notice"}))
+				_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: path + "." + name, Body: "must not be in delete notice"}))
 				ck.NoError(err)
 			}
 			var count int32
@@ -814,8 +815,8 @@ func TestProtectedMemoryProjectTreeDeletePartitionsCommittedNotices(t *testing.T
 			_, err := client.DeleteMemoryTree(ctx, memoryBearer(proxyUserToken, &pb.DeleteMemoryTreeRequest{Path: root, ExpectCount: &count}))
 			if tc.rollback {
 				ck.Eq(connect.CodeInternal, connect.CodeOf(err))
-				for _, key := range []recall.MemoryKey{{Path: root, Name: "identity"}, {Path: near, Name: "ordinary"}} {
-					_, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: key.Path, Name: key.Name}))
+				for _, key := range []recall.MemoryKey{{Path: root + ".identity"}, {Path: near + ".ordinary"}} {
+					_, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: key.Path}))
 					ck.NoError(err, "commit failure left the row live")
 				}
 			} else {
@@ -832,31 +833,31 @@ func TestProtectedMemoryProjectTreeDeletePartitionsCommittedNotices(t *testing.T
 			}
 			wantHuman := map[string]string{}
 			if tc.anchor && !tc.rollback {
-				wantHuman["identity"] = root
+				wantHuman["identity"] = root + ".identity"
 			}
 			if tc.ordinary && !tc.rollback {
-				wantHuman["ordinary"] = near
+				wantHuman["ordinary"] = near + ".ordinary"
 			}
 			for range len(wantHuman) {
 				ch := next(human)
 				ck.Eq("delete", ch.GetOp())
 				ck.Eq("", ch.GetFirstLine())
-				ck.Eq(wantHuman[ch.GetName()], ch.GetPath())
-				delete(wantHuman, ch.GetName())
+				ck.Eq(wantHuman[recall.Leaf(ch.GetPath())], ch.GetPath())
+				delete(wantHuman, recall.Leaf(ch.GetPath()))
 			}
 			if tc.ordinary && !tc.rollback {
 				for _, stream := range []*connect.ServerStreamForClient[pb.TreeChange]{child, childNarrow} {
 					ch := next(stream)
 					ck.Eq("delete", ch.GetOp())
-					ck.Eq(near, ch.GetPath())
-					ck.Eq("ordinary", ch.GetName())
+					ck.Eq(near+".ordinary", ch.GetPath())
+					ck.Eq("ordinary", recall.Leaf(ch.GetPath()))
 					ck.Eq("", ch.GetFirstLine())
 				}
 			}
 			for _, stream := range []*connect.ServerStreamForClient[pb.TreeChange]{human, child, childNarrow, childUnrelated} {
 				ch := next(stream)
 				ck.Eq("put", ch.GetOp())
-				ck.Eq("barrier-"+tc.name, ch.GetName())
+				ck.Eq("barrier-"+tc.name, recall.Leaf(ch.GetPath()))
 			}
 		})
 	}
@@ -871,11 +872,11 @@ func TestProtectedMemoryRecallStatusCountsAllLiveRows(t *testing.T) {
 	f.ctrl.st.Insert(&childstore.Session{ChildID: "c_child", OwnerUserID: f.owner, Kind: protocol.KindFundi})
 	client, _ := ingressMemoryMount(t, f.ctrl, ingressMemoryAuth(f.ctrl, f.owner), nil)
 	other := insertOwnerUser(t, f.pool, "other-status-owner", false)
-	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at) VALUES
-  ($1,'projects.demo','identity','anchor',NULL),
-  ($1,'user.notes','ordinary','first',NULL),
-  ($2,'user.notes','ordinary','second',NULL),
-  ($2,'user.notes','tombstone','excluded',now())`, f.owner, other)
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,deleted_at) VALUES
+  ($1,'projects.demo.identity','anchor',NULL),
+  ($1,'user.notes.ordinary','first',NULL),
+  ($2,'user.notes.ordinary','second',NULL),
+  ($2,'user.notes.tombstone','excluded',now())`, f.owner, other)
 	ck.NoError(err)
 	status := &pb.RecallStatusRequest{}
 	human, err := client.RecallStatus(ctx, memoryBearer(proxyUserToken, status))
@@ -905,11 +906,11 @@ func TestProtectedMemoryMountedWriteTimeoutsAreRedacted(t *testing.T) {
 	client, _ := ingressMemoryMount(t, f.ctrl, ingressMemoryAuth(f.ctrl, f.owner), nil)
 	put := func(name string) {
 		t.Helper()
-		_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "user.notes", Name: name, Body: "before"}))
+		_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "user.notes" + "." + name, Body: "before"}))
 		ck.NoError(err)
 	}
 	appendBody := func(ctx context.Context, name string) error {
-		_, err := client.AppendMemory(ctx, memoryBearer(proxyUserToken, &pb.AppendMemoryRequest{Path: "user.notes", Name: name, Text: " after"}))
+		_, err := client.AppendMemory(ctx, memoryBearer(proxyUserToken, &pb.AppendMemoryRequest{Path: "user.notes" + "." + name, Text: " after"}))
 		return err
 	}
 	refuse := func(err error) {
@@ -924,7 +925,7 @@ func TestProtectedMemoryMountedWriteTimeoutsAreRedacted(t *testing.T) {
 	blocker, err := f.pool.Begin(ctx)
 	ck.NoError(err)
 	defer func() { _ = blocker.Rollback(context.Background()) }()
-	_, err = blocker.Exec(ctx, `SELECT id FROM conversations.memory WHERE name='row-lock' FOR UPDATE`)
+	_, err = blocker.Exec(ctx, `SELECT id FROM conversations.memory WHERE path='user.notes.row-lock' FOR UPDATE`)
 	ck.NoError(err)
 	done := make(chan error, 1)
 	abortCtx, abort := context.WithCancel(ctx)
@@ -962,17 +963,17 @@ func TestProtectedMemoryMountedWriteTimeoutsAreRedacted(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	var body string
-	ck.NoError(blocker.QueryRow(ctx, `SELECT body FROM conversations.memory WHERE name='row-lock'`).Scan(&body))
+	ck.NoError(blocker.QueryRow(ctx, `SELECT body FROM conversations.memory WHERE path='user.notes.row-lock'`).Scan(&body))
 	ck.Eq("before", body)
 	put("statement-timeout") // unrelated same-owner write, blocker still holds the first row
 	ck.NoError(blocker.Rollback(ctx))
 	_, err = f.pool.Exec(ctx, `CREATE FUNCTION conversations.fixture_slow_memory() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(25); RETURN NEW; END $$;
-  CREATE TRIGGER fixture_slow_memory BEFORE UPDATE OF body ON conversations.memory FOR EACH ROW WHEN (OLD.name='statement-timeout') EXECUTE FUNCTION conversations.fixture_slow_memory()`)
+  CREATE TRIGGER fixture_slow_memory BEFORE UPDATE OF body ON conversations.memory FOR EACH ROW WHEN (OLD.path='user.notes.statement-timeout') EXECUTE FUNCTION conversations.fixture_slow_memory()`)
 	ck.NoError(err)
 	// The server-side 15s timer, not the outer caller deadline, cancels this
 	// actual guarded write and leaves the live row unchanged.
 	refuse(appendBody(ctx, "statement-timeout"))
-	ck.NoError(f.pool.QueryRow(ctx, `SELECT body FROM conversations.memory WHERE name='statement-timeout'`).Scan(&body))
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT body FROM conversations.memory WHERE path='user.notes.statement-timeout'`).Scan(&body))
 	ck.Eq("before", body)
 	put("progress-after-statement-timeout")
 }

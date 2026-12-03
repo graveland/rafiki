@@ -78,17 +78,17 @@ func TestMemoryLifecycleMountedLiftPartitionsReceipts(t *testing.T) {
 			f.ctrl.watchRefreshWake = make(chan struct{}, 1)
 			f.ctrl.watchQueue = make(chan recall.Change, watchQueueCapacity)
 			for range cap(f.ctrl.watchQueue) {
-				f.ctrl.watchQueue <- recall.Change{Name: "prefilled"}
+				f.ctrl.watchQueue <- recall.Change{Path: "prefilled"}
 			}
 			raw := recalldb.New(f.pool)
 			f.ctrl.recall = &recallRuntime{render: raw, st: recall.Observing(raw, f.ctrl.publishTreeChange)}
 			client, _ := mountedMemoryLifecycle(t, f, nil)
 			const root = "projects.demo"
-			_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT $1::uuid,'projects.demo.notes','m-'||g,'body' FROM generate_series(1,$2::int) g`, f.owner, tc.ordinary)
+			_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) SELECT $1::uuid,text2ltree('projects.demo.notes.m-'||g),'body' FROM generate_series(1,$2::int) g`, f.owner, tc.ordinary)
 			ck.NoError(err)
 			count := tc.ordinary
 			if tc.anchor {
-				_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES($1::uuid,'projects.demo','identity','private')`, f.owner)
+				_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) VALUES($1::uuid,'projects.demo.identity','private')`, f.owner)
 				ck.NoError(err)
 				count++
 			}
@@ -126,12 +126,12 @@ func TestMemoryLifecycleMountedLiftPartitionsReceipts(t *testing.T) {
 				ck.NoError(err)
 				ck.True(len(trash.Msg.GetEntries()) > 0)
 			}
-			_, err = client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: root + ".notes", Name: "barrier", Body: "end"}))
+			_, err = client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: root + ".notes" + ".barrier", Body: "end"}))
 			ck.NoError(err)
 			n := tc.ordinary
 			if tc.rollback || tc.inboxFailure {
 				var live int
-				ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE deleted_at IS NULL AND name <> 'barrier'`).Scan(&live))
+				ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE deleted_at IS NULL AND path <> 'projects.demo.notes.barrier'`).Scan(&live))
 				ck.Eq(count, live)
 				n = 0
 				count = 0
@@ -147,17 +147,17 @@ func TestMemoryLifecycleMountedLiftPartitionsReceipts(t *testing.T) {
 					ch := w.s.Msg()
 					ck.Eq("delete", ch.GetOp())
 					ck.Eq("", ch.GetFirstLine())
-					ck.False(seen[ch.GetName()])
-					seen[ch.GetName()] = true
-					if ch.GetName() == "identity" {
+					ck.False(seen[recall.Leaf(ch.GetPath())])
+					seen[recall.Leaf(ch.GetPath())] = true
+					if recall.Leaf(ch.GetPath()) == "identity" {
 						ck.True(w.anchor)
-						ck.Eq(root, ch.GetPath())
+						ck.Eq(root+".identity", ch.GetPath())
 					} else {
-						ck.Eq(root+".notes", ch.GetPath())
+						ck.True(strings.HasPrefix(ch.GetPath(), root+".notes."))
 					}
 				}
 				ck.True(w.s.Receive(), "%v", w.s.Err())
-				ck.Eq("barrier", w.s.Msg().GetName())
+				ck.Eq("barrier", recall.Leaf(w.s.Msg().GetPath()))
 			}
 			ck.Eq(watchQueueCapacity, len(f.ctrl.watchQueue))
 			wantWake := 1
@@ -166,7 +166,7 @@ func TestMemoryLifecycleMountedLiftPartitionsReceipts(t *testing.T) {
 			}
 			ck.Eq(wantWake, len(f.ctrl.watchRefreshWake))
 			for range cap(f.ctrl.watchQueue) {
-				ck.Eq("prefilled", (<-f.ctrl.watchQueue).Name)
+				ck.Eq("prefilled", (<-f.ctrl.watchQueue).Path)
 			}
 			store := inboxStore(f.pool)
 			for _, id := range []string{"matched", "unrelated", "foreign", "exited", "closed"} {
@@ -215,13 +215,13 @@ func TestMemoryLifecycleMountedCredentialsAndMCP(t *testing.T) {
 	f.ctrl.st.Insert(&childstore.Session{ChildID: "c_child", OwnerUserID: f.owner, Kind: protocol.KindFundi})
 	face := newMCPFace(discardLogger(), nil, "test")
 	client, mux := mountedMemoryLifecycle(t, f, face)
-	ordinary, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "projects.src.deep", Name: "ordinary", Body: "body"}))
+	ordinary, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "projects.src.deep.ordinary", Body: "body"}))
 	ck.NoError(err)
-	anchor, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "projects.src", Name: "identity", Body: "private"}))
+	anchor, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "projects.src.identity", Body: "private"}))
 	ck.NoError(err)
 	other := insertOwnerUser(t, f.pool, "another", false)
 	var foreign string
-	ck.NoError(f.pool.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES($1::uuid,'user.notes','foreign','text') RETURNING id::text`, other).Scan(&foreign))
+	ck.NoError(f.pool.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) VALUES($1::uuid,'user.notes.foreign','text') RETURNING id::text`, other).Scan(&foreign))
 	var safe string
 	for _, id := range []string{anchor.Msg.GetMemory().GetId(), uuid.NewString(), foreign, "invalid"} {
 		_, err = client.DeleteMemories(ctx, memoryBearer(proxyChildToken, &pb.DeleteMemoriesRequest{Ids: []string{ordinary.Msg.GetMemory().GetId(), id}}))
@@ -246,7 +246,7 @@ func TestMemoryLifecycleMountedCredentialsAndMCP(t *testing.T) {
 		result, failed := mcpResultText(t, messages, 4)
 		ck.False(failed, "%s", result)
 	}
-	_, err = client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "projects.dst.deep", Name: "ordinary"}))
+	_, err = client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "projects.dst.deep.ordinary"}))
 	ck.NoError(err)
 }
 
@@ -258,7 +258,7 @@ func TestMemoryLifecycleMountedNamespaceTimeoutAndLargeCleanup(t *testing.T) {
 	raw := recalldb.New(f.pool)
 	f.ctrl.recall = &recallRuntime{render: raw, st: recall.Observing(raw, f.ctrl.publishTreeChange)}
 	client, _ := mountedMemoryLifecycle(t, f, nil)
-	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT $1::uuid,'user.cleanup','m-'||g,'temporary' FROM generate_series(1,5000) g`, f.owner)
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) SELECT $1::uuid,text2ltree('user.cleanup.m-'||g),'temporary' FROM generate_series(1,5000) g`, f.owner)
 	ck.NoError(err)
 	holder, err := f.pool.Begin(ctx)
 	ck.NoError(err)
@@ -293,7 +293,7 @@ func TestMemoryLifecycleMountedLargeRenameInverseRestoreAndWatchOverflow(t *test
 		ck.NoError(err)
 	}
 	const n = treeSubscriberCapacity + 1
-	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT $1::uuid,CASE WHEN g=1 THEN 'projects.old.narrow'::ltree ELSE 'projects.old.rest'::ltree END,'m-'||g,'secret' FROM generate_series(1,$2::int) g`, f.owner, n)
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) SELECT $1::uuid,text2ltree((CASE WHEN g=1 THEN 'projects.old.narrow.m-' ELSE 'projects.old.rest.m-' END)||g),'secret' FROM generate_series(1,$2::int) g`, f.owner, n)
 	ck.NoError(err)
 	open := func(prefix string) *connect.ServerStreamForClient[pb.TreeChange] {
 		s, err := client.WatchTree(ctx, memoryBearer(proxyUserToken, &pb.WatchTreeRequest{Prefix: prefix}))
@@ -310,7 +310,7 @@ func TestMemoryLifecycleMountedLargeRenameInverseRestoreAndWatchOverflow(t *test
 	ck.Eq(connect.CodeResourceExhausted, connect.CodeOf(broad.Err()))
 	ck.True(narrow.Receive())
 	ck.Eq("delete", narrow.Msg().GetOp())
-	ck.Eq("m-1", narrow.Msg().GetName())
+	ck.Eq("m-1", recall.Leaf(narrow.Msg().GetPath()))
 	inverse := &pb.MoveMemoryTreeRequest{InverseBatchId: moved.Msg.GetBatchId()}
 	refused, err := client.MoveMemoryTree(ctx, memoryBearer(proxyUserToken, inverse))
 	ck.NoError(err)
@@ -345,11 +345,11 @@ func TestMemoryLifecycleWatchHardFullHasNoPartialBatch(t *testing.T) {
 	full, stop := bus.subscribeActor(actor, "projects")
 	defer stop()
 	for range treeSubscriberCapacity {
-		bus.publish(recall.Change{OwnerUserID: "owner", Path: "projects.p", Name: "previous"})
+		bus.publish(recall.Change{OwnerUserID: "owner", Path: "projects.p.previous"})
 	}
 	exact, cancel := bus.subscribeActor(actor, "projects.p.narrow")
 	defer cancel()
-	batch := []recall.Change{{OwnerUserID: "owner", Path: "projects.p.narrow", Name: "a"}, {OwnerUserID: "owner", Path: "projects.p.narrow", Name: "b"}}
+	batch := []recall.Change{{OwnerUserID: "owner", Path: "projects.p.narrow.a"}, {OwnerUserID: "owner", Path: "projects.p.narrow.b"}}
 	done := make(chan struct{})
 	go func() { bus.publishBatch(batch); close(done) }()
 	<-done
@@ -361,11 +361,11 @@ func TestMemoryLifecycleWatchHardFullHasNoPartialBatch(t *testing.T) {
 	}
 	ck.Eq(treeSubscriberCapacity, len(full.changes))
 	for range treeSubscriberCapacity {
-		ck.Eq("previous", (<-full.changes).Name)
+		ck.Eq("projects.p.previous", (<-full.changes).Path)
 	}
 	ck.Eq(2, len(exact.changes))
-	ck.Eq("a", (<-exact.changes).Name)
-	ck.Eq("b", (<-exact.changes).Name)
+	ck.Eq("projects.p.narrow.a", (<-exact.changes).Path)
+	ck.Eq("projects.p.narrow.b", (<-exact.changes).Path)
 }
 
 // Kill the process at the commit/wake seam; no Go cleanup or observer runs.
@@ -399,7 +399,7 @@ func TestMemoryLifecycleRefreshSurvivesProcessDeath(t *testing.T) {
 		_, err := w.Add(ctx, f.owner, id, prefix)
 		ck.NoError(err)
 	}
-	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body) VALUES($1::uuid,'projects.crash.notes','entry','private')`, f.owner)
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body) VALUES($1::uuid,'projects.crash.notes.entry','private')`, f.owner)
 	ck.NoError(err)
 	// A nonempty writer is only possible at the enlistment boundary here:
 	// a named human at the public lifecycle ingress has no child ID. Use a
@@ -409,7 +409,7 @@ func TestMemoryLifecycleRefreshSurvivesProcessDeath(t *testing.T) {
 	tx, err := f.pool.Begin(ctx)
 	ck.NoError(err)
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	ck.NoError(memwatchdb.EnlistLifecycleRefresh(ctx, tx, f.owner, "writer", []recall.Change{{Kind: "memory", Path: "projects.crash.notes", Name: "entry"}}))
+	ck.NoError(memwatchdb.EnlistLifecycleRefresh(ctx, tx, f.owner, "writer", []recall.Change{{Kind: "memory", Path: "projects.crash.notes.entry"}}))
 	var recipients []string
 	ck.NoError(tx.QueryRow(ctx, `SELECT array_agg(child_id ORDER BY child_id) FROM conversations.agent_inbox`).Scan(&recipients))
 	ck.EqDeep([]string{"peer"}, recipients)
@@ -461,14 +461,14 @@ func TestMemoryLifecycleMountedMoveWarningsAndSafeMCPError(t *testing.T) {
 		ck.NoError(raw.PutMemoryBlock(ctx, recall.MemoryBlock{ChildID: id, OwnerUserID: f.owner, RendererVersion: recall.RendererVersion, Project: project, Rule: recall.RuleNone, Digest: make([]byte, 32)}))
 	}
 	addLive("old")
-	_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "projects.old.notes", Name: "entry", Body: "kept"}))
+	_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "projects.old.notes.entry", Body: "kept"}))
 	ck.NoError(err)
 	sid := mcpHandshake(t, mux, proxyUserToken)
 	_, _, messages := mcpPost(t, mux, sid, proxyUserToken, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_move_tree","arguments":{"source":"projects.old","destination":"projects.new.notes"}}}`)
 	text, failed := mcpResultText(t, messages, 4)
 	ck.True(failed)
 	ck.Eq(recall.ErrProtectedMemory.Error(), text)
-	_, err = client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "projects.old.notes", Name: "entry"}))
+	_, err = client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: "projects.old.notes.entry"}))
 	ck.NoError(err)
 	move := func(spec *pb.MoveMemoryTreeRequest) *pb.MoveMemoryTreeResponse {
 		r, err := client.MoveMemoryTree(ctx, memoryBearer(proxyUserToken, spec))
@@ -491,7 +491,7 @@ func TestMemoryLifecycleMountedMoveWarningsAndSafeMCPError(t *testing.T) {
 	ck.Len(inverse.GetWarnings(), 1)
 
 	const orphan = "projects.old.tasks.7"
-	put, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: orphan, Name: "note", Body: "must stay put"}))
+	put, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: orphan + ".note", Body: "must stay put"}))
 	ck.NoError(err)
 	refused, err := client.MoveMemoryTree(ctx, memoryBearer(proxyUserToken, &pb.MoveMemoryTreeRequest{Source: "projects.old", Destination: "projects.new"}))
 	ck.NoError(err)
@@ -500,7 +500,7 @@ func TestMemoryLifecycleMountedMoveWarningsAndSafeMCPError(t *testing.T) {
 	ck.Len(refused.Msg.GetConflicts(), 1)
 	conflict := refused.Msg.GetConflicts()[0]
 	ck.Eq(pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_INELIGIBLE, conflict.GetKind())
-	ck.Eq(orphan, conflict.GetPath())
-	ck.Eq("note", conflict.GetName())
+	ck.Eq(orphan+".note", conflict.GetPath())
+	ck.Eq("note", recall.Leaf(conflict.GetPath()))
 	ck.Eq(put.Msg.GetMemory().GetId(), conflict.GetId())
 }

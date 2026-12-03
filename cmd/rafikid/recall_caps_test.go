@@ -164,7 +164,7 @@ func TestRecallSearchOffStartRecallWiresStoreWithoutIndexer(t *testing.T) {
 // is exercised against a recording fake.
 func TestRecallSearchOffMemoryToolsStillWork(t *testing.T) {
 	c := assert.NewAborting(t)
-	fs := &fakeConnectRecallStore{memories: []recall.Memory{{Path: "proj", Name: "note"}}}
+	fs := &fakeConnectRecallStore{memories: []recall.Memory{{Path: "proj.note"}}}
 	rt := &recallRuntime{st: fs, searchOff: true}
 	ctx := server.WithIdentity(context.Background(), &server.Identity{
 		UserID: "u-bob", Via: server.ProvenanceUser,
@@ -172,26 +172,26 @@ func TestRecallSearchOffMemoryToolsStillWork(t *testing.T) {
 	m := connectRecall{c: &Controller{recall: rt}}
 
 	// The Connect face.
-	mem, err := m.PutMemory(ctx, recall.Memory{Path: "proj", Name: "note", Body: "b"}, recall.PutOpts{})
+	mem, err := m.PutMemory(ctx, recall.Memory{Path: "proj.note", Body: "b"}, recall.PutOpts{})
 	c.NoError(err, "PutMemory with search off")
 	c.Eq("u-bob", fs.putOwner, "PutMemory owner")
 	c.Eq("m-id", mem.ID, "PutMemory result")
-	got, err := m.GetMemory(ctx, "proj", "note")
+	got, err := m.GetMemory(ctx, "proj.note")
 	c.NoError(err, "GetMemory with search off")
-	c.Eq("note", got.Name, "GetMemory result")
+	c.Eq("proj.note", got.Path, "GetMemory result")
 	tree, err := m.MemoryTree(ctx, "proj", recall.TreeOpts{Depth: 2})
 	c.NoError(err, "MemoryTree with search off")
 	c.Len(tree.Rows, 1, "MemoryTree rows")
-	c.NoError(m.DeleteMemory(ctx, "proj", "note"), "DeleteMemory with search off")
-	c.Eq("proj/note", fs.deleted, "DeleteMemory reached the store")
+	c.NoError(m.DeleteMemory(ctx, "proj.note"), "DeleteMemory with search off")
+	c.Eq("proj.note", fs.deleted, "DeleteMemory reached the store")
 
 	// The in-process tool face (the fundi child's binding), same runtime shape.
 	b := bindingWith(fs, users.Identity{UserID: "u-bob"})
 	b.searchOff = true
-	_, err = b.MemoryPutOpts(ctx, "proj", "note2", "body", nil, nil, recall.PutOpts{})
+	_, err = b.MemoryPutOpts(ctx, "proj.note2", "body", nil, nil, recall.PutOpts{})
 	c.NoError(err, "binding MemoryPut with search off")
 	c.Eq("u-bob", fs.putOwner, "binding MemoryPut owner")
-	c.NoError(b.MemoryDelete(ctx, "proj", "note2"), "binding MemoryDelete with search off")
+	c.NoError(b.MemoryDelete(ctx, "proj.note2"), "binding MemoryDelete with search off")
 }
 
 // TestRecallSearchOffBackfillChecksAuthorityAndBudgetFirst pins the ORDER of

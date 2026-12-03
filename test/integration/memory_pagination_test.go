@@ -37,7 +37,7 @@ func TestMemoryRPCPagedInspectionAndAdmission(t *testing.T) {
 	stale := cutoff.Add(-time.Hour)
 	put := func(token, path, name string, verifyAt time.Time) *pb.MemoryRow {
 		res, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{
-			Path: path, Name: name, Body: "first\nsecond", ValidUntil: timestamppb.New(stale),
+			Path: path + "." + name, Body: "first\nsecond", ValidUntil: timestamppb.New(stale),
 		})))
 		ck.NoError(err)
 		row := res.Msg.GetMemory()
@@ -46,9 +46,9 @@ func TestMemoryRPCPagedInspectionAndAdmission(t *testing.T) {
 		return row
 	}
 	first := put(owner, "paged", "first", stale)
-	second := put(owner, "paged.branch.deep", "second", stale)
+	second := put(owner, "paged.zbranch.deep", "second", stale)
 	put(owner, "paged", "excluded", cutoff)
-	foreignRow := put(foreign, "paged.branch.deep", "second", stale)
+	foreignRow := put(foreign, "paged.zbranch.deep", "second", stale)
 	call := func(token string, req *pb.MemoryTreeRequest) (*pb.MemoryTreeResponse, error) {
 		resp, err := client.MemoryTree(ctx, authorize(token, connect.NewRequest(req)))
 		if err != nil {
@@ -115,10 +115,10 @@ func TestMemoryRPCPagedInspectionAndAdmission(t *testing.T) {
 		_, err = call(owner, bad)
 		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
 	}
-	_, err = client.GetMemory(ctx, authorize(bootToken, connect.NewRequest(&pb.GetMemoryRequest{Path: "paged", Name: "first"})))
+	_, err = client.GetMemory(ctx, authorize(bootToken, connect.NewRequest(&pb.GetMemoryRequest{Path: "paged.first"})))
 	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
 	get := func(token, path, name string) *pb.MemoryRow {
-		res, err := client.GetMemory(ctx, authorize(token, connect.NewRequest(&pb.GetMemoryRequest{Path: path, Name: name})))
+		res, err := client.GetMemory(ctx, authorize(token, connect.NewRequest(&pb.GetMemoryRequest{Path: path + "." + name})))
 		ck.NoError(err)
 		return res.Msg.GetMemory()
 	}
@@ -128,13 +128,13 @@ func TestMemoryRPCPagedInspectionAndAdmission(t *testing.T) {
 		return got
 	}
 	ck.Nil(get(childToken, "paged", "first").GetReadAt(), "Control returns the unset timestamp")
-	ck.Eq(foreignRow.GetId(), get(foreign, "paged.branch.deep", "second").GetId())
+	ck.Eq(foreignRow.GetId(), get(foreign, "paged.zbranch.deep", "second").GetId())
 	ck.Nil(readAt(first.GetId()), "Control GetMemory wrote nothing")
 	ck.Nil(readAt(second.GetId()), "Control MemoryTree wrote nothing")
 	_, err = client.RecallContext(ctx, authorize(owner, connect.NewRequest(&pb.RecallContextRequest{Id: "m:" + first.GetId()})))
 	ck.NoError(err)
 	ck.Nil(readAt(first.GetId()), "user RecallContext is inspection")
-	_, err = client.GetMemory(ctx, connect.NewRequest(&pb.GetMemoryRequest{Path: "paged", Name: "first"}))
+	_, err = client.GetMemory(ctx, connect.NewRequest(&pb.GetMemoryRequest{Path: "paged.first"}))
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "anonymous unix caller has no memory owner")
 	_, err = client.RecallContext(ctx, connect.NewRequest(&pb.RecallContextRequest{Id: "m:" + first.GetId()}))
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
@@ -151,7 +151,7 @@ func TestMemoryRPCPagedInspectionAndAdmission(t *testing.T) {
 		_, err := pool.Exec(ctx, `UPDATE conversations.memory SET read_at=$1 WHERE id=$2::uuid`, stale, first.GetId())
 		ck.NoError(err)
 		ck.Eq(stale, get(owner, "paged", "first").GetReadAt().AsTime(), "Control leaves a stale timestamp untouched")
-		args := map[string]any{"path": "paged", "name": "first"}
+		args := map[string]any{"path": "paged.first"}
 		if tool == "recall_context" {
 			args = map[string]any{"id": "m:" + first.GetId()}
 		}
@@ -171,18 +171,18 @@ func TestMemoryRPCMoveExpectSourceID(t *testing.T) {
 	ctx := t.Context()
 	client := d.connectClient()
 	put := func(token, body string) *pb.MemoryRow {
-		res, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{Path: "moves", Name: "src", Body: body})))
+		res, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{Path: "moves.src", Body: body})))
 		ck.NoError(err)
 		return res.Msg.GetMemory()
 	}
 	armed := put(owner, "old")
 	foreign := put(writer, "foreign")
-	_, err := client.DeleteMemory(ctx, authorize(owner, connect.NewRequest(&pb.DeleteMemoryRequest{Path: "moves", Name: "src"})))
+	_, err := client.DeleteMemory(ctx, authorize(owner, connect.NewRequest(&pb.DeleteMemoryRequest{Path: "moves.src"})))
 	ck.NoError(err)
 	replacement := put(owner, "replacement")
 	ck.NotEq(armed.GetId(), replacement.GetId())
 	move := func(id string) (*pb.MoveMemoryResponse, error) {
-		res, err := client.MoveMemory(ctx, authorize(owner, connect.NewRequest(&pb.MoveMemoryRequest{FromPath: "moves", FromName: "src", ToPath: "moves", ToName: "dst", ExpectSourceId: &id})))
+		res, err := client.MoveMemory(ctx, authorize(owner, connect.NewRequest(&pb.MoveMemoryRequest{FromPath: "moves.src", ToPath: "moves.dst", ExpectSourceId: &id})))
 		if err != nil {
 			return nil, err
 		}
@@ -206,7 +206,7 @@ func TestMemoryPaginationProtoRoundTrip(t *testing.T) {
 	req := &pb.MemoryTreeRequest{Path: "p", Depth: 2, OmitBody: true, Limit: 200, PageToken: "opaque", ExpiredOnly: true,
 		UnverifiedSince: &timestamppb.Timestamp{}, UnreadSince: &timestamppb.Timestamp{Seconds: 42, Nanos: 1234}}
 	resp := &pb.MemoryTreeResponse{Memories: []*pb.MemoryRow{{Id: "row"}}, NextPageToken: "next"}
-	move := &pb.MoveMemoryRequest{FromPath: "p", FromName: "n", ToPath: "q", ToName: "n", ExpectSourceId: new("")}
+	move := &pb.MoveMemoryRequest{FromPath: "p.n", ToPath: "q.n", ExpectSourceId: new("")}
 	for _, m := range []proto.Message{req, resp, move, &pb.MoveMemoryRequest{}} {
 		data, err := proto.Marshal(m)
 		ck.NoError(err)
@@ -234,7 +234,7 @@ func seedOversizedMemory(t *testing.T, exemplarID, path, name string) int {
 	_, err = tx.Exec(ctx, `ALTER TABLE conversations.memory DISABLE TRIGGER memory_body_cap`)
 	ck.NoError(err)
 	body := "first line\n" + strings.Repeat("é", 1600000)
-	tag, err := tx.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id,path,name,body) SELECT owner_user_id,$2::ltree,$3,$4 FROM conversations.memory WHERE id=$1::uuid`, exemplarID, path, name, body)
+	tag, err := tx.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id,path,body) SELECT owner_user_id,$2::ltree,$3 FROM conversations.memory WHERE id=$1::uuid`, exemplarID, path+"."+name, body)
 	ck.NoError(err)
 	ck.Eq(int64(1), tag.RowsAffected())
 	_, err = tx.Exec(ctx, `ALTER TABLE conversations.memory ENABLE TRIGGER memory_body_cap`)
@@ -249,12 +249,12 @@ func TestMemoryRPCLegacyCallerAndOversizedPage(t *testing.T) {
 	token := d.createMCPUser(t)
 	ctx := t.Context()
 	c := d.connectClient()
-	seed, err := c.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{Path: "legacy_page", Name: "a", Body: "small"})))
+	seed, err := c.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{Path: "legacy_page.a", Body: "small"})))
 	ck.NoError(err)
 	size := seedOversizedMemory(t, seed.Msg.GetMemory().GetId(), "legacy_page", "b")
 	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
 	defer pool.Close()
-	_, err = pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id,path,name,body) SELECT owner_user_id,'legacy_page',to_char(n,'FM000'),'tail' FROM conversations.memory CROSS JOIN generate_series(1,201) n WHERE id=$1::uuid`, seed.Msg.GetMemory().GetId())
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id,path,body) SELECT owner_user_id,text2ltree('legacy_page.'||to_char(n,'FM000')),'tail' FROM conversations.memory CROSS JOIN generate_series(1,201) n WHERE id=$1::uuid`, seed.Msg.GetMemory().GetId())
 	ck.NoError(err)
 	call := func(req *pb.MemoryTreeRequest) *pb.MemoryTreeResponse {
 		res, err := c.MemoryTree(ctx, authorize(token, connect.NewRequest(req)))
@@ -267,7 +267,7 @@ func TestMemoryRPCLegacyCallerAndOversizedPage(t *testing.T) {
 	ck.Eq(size, len(old.GetMemories()[202].GetBody()))
 	ck.False(old.GetMemories()[202].GetTruncated())
 	// Move a tail row after the legacy row so the marked page has a continuation.
-	_, err = c.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{Path: "legacy_page", Name: "c", Body: "after"})))
+	_, err = c.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{Path: "legacy_page.c", Body: "after"})))
 	ck.NoError(err)
 	req := &pb.MemoryTreeRequest{Path: "legacy_page", Limit: 200}
 	page := call(req)
@@ -277,7 +277,7 @@ func TestMemoryRPCLegacyCallerAndOversizedPage(t *testing.T) {
 	page = call(req)
 	ck.Len(page.GetMemories(), 3)
 	big := page.GetMemories()[2]
-	ck.Eq("b", big.GetName())
+	ck.Eq("legacy_page.b", big.GetPath())
 	ck.True(big.GetTruncated())
 	ck.Eq(int32(size), big.GetSize())
 	ck.Eq("first line", big.GetBody())
@@ -286,9 +286,9 @@ func TestMemoryRPCLegacyCallerAndOversizedPage(t *testing.T) {
 	req.PageToken = page.GetNextPageToken()
 	page = call(req)
 	ck.Len(page.GetMemories(), 1)
-	ck.Eq("c", page.GetMemories()[0].GetName())
+	ck.Eq("legacy_page.c", page.GetMemories()[0].GetPath())
 	ck.Eq("", page.GetNextPageToken())
-	full, err := c.GetMemory(ctx, authorize(token, connect.NewRequest(&pb.GetMemoryRequest{Path: "legacy_page", Name: "b"})))
+	full, err := c.GetMemory(ctx, authorize(token, connect.NewRequest(&pb.GetMemoryRequest{Path: "legacy_page.b"})))
 	ck.NoError(err)
 	ck.Eq(size, len(full.Msg.GetMemory().GetBody()))
 	ck.False(full.Msg.GetMemory().GetTruncated())
@@ -305,21 +305,21 @@ func TestMemoryMCPOutlineSQLCountOwnerAndDepth(t *testing.T) {
 	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
 	defer pool.Close()
 	for _, who := range []string{token, foreign} {
-		seed, err := c.PutMemory(ctx, authorize(who, connect.NewRequest(&pb.PutMemoryRequest{Path: "outline", Name: "anchor", Body: "start"})))
+		seed, err := c.PutMemory(ctx, authorize(who, connect.NewRequest(&pb.PutMemoryRequest{Path: "outline.anchor", Body: "start"})))
 		ck.NoError(err)
 		path, n := "outline.child", 2100
 		if who == foreign {
 			n = 13
 		}
-		_, err = pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id,path,name,body) SELECT owner_user_id,$2::ltree,to_char(n,'FM0000'),$3 FROM conversations.memory CROSS JOIN generate_series(1,$4) n WHERE id=$1::uuid`, seed.Msg.GetMemory().GetId(), path, strings.Repeat("界", 130)+"\nHIDDEN", n)
+		_, err = pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id,path,body) SELECT owner_user_id,text2ltree($2||'.'||to_char(n,'FM0000')),$3 FROM conversations.memory CROSS JOIN generate_series(1,$4) n WHERE id=$1::uuid`, seed.Msg.GetMemory().GetId(), path, strings.Repeat("界", 130)+"\nHIDDEN", n)
 		ck.NoError(err)
 	}
 	putRecallMemory(t, c, ctx, token, "outline.child.deep", "excluded", "deep")
-	text := mcpOK(t, sess, "memory_tree", map[string]any{"path": "outline", "depth": 1})
+	text := mcpOK(t, sess, "memory_tree", map[string]any{"path": "outline", "depth": 2})
 	kept := strings.Count(text, "\n")
 	ck.True(utf8.RuneCountInString(text) <= 20000)
-	ck.StrContains(text, "outline/anchor")
-	ck.StrContains(text, "outline.child/0001 (397 bytes, v1): "+strings.Repeat("界", 120)+"\n")
+	ck.StrContains(text, "outline.anchor")
+	ck.StrContains(text, "outline.child.0001 (397 bytes, v1): "+strings.Repeat("界", 120)+"\n")
 	ck.True(strings.HasSuffix(text, fmt.Sprintf("(%d more memories under outline; call memory_tree on a narrower path or use memory_paths)", 2101-kept)))
 }
 
@@ -342,7 +342,7 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ctx := t.Context()
 	put := func(token, path, name string) *pb.MemoryRow {
 		res, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{
-			Path: path, Name: name, Body: "preview\nfull",
+			Path: path + "." + name, Body: "preview\nfull",
 		})))
 		ck.NoError(err)
 		return res.Msg.GetMemory()
@@ -350,8 +350,8 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	put(owner, "p.a.deep", "first")
 	deep := put(owner, "p.a.deep.deeper", "second")
 	put(owner, "p.b.only", "third")
-	direct := put(owner, "p", "a")
-	last := put(owner, "p", "b")
+	put(owner, "p", "a")
+	put(owner, "p", "b")
 	put(foreign, "p.a.foreign", "private")
 	put(foreign, "foreign.only", "private root")
 	call := func(token string, req *pb.MemoryPathsRequest) (*pb.MemoryPathsResponse, error) {
@@ -364,7 +364,7 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	childToken, bootToken := env.envValue("RAFIKI_MCP_TOKEN"), env.envValue("ANTHROPIC_AUTH_TOKEN")
 	ck.NotEq("", childToken)
 	ck.NotEq("", bootToken)
-	req := &pb.MemoryPathsRequest{Children: true, IncludeMemories: true, Limit: 1}
+	req := &pb.MemoryPathsRequest{Children: true, Limit: 1}
 	_, err := call(bootToken, req)
 	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
 	_, err = client.MemoryPaths(ctx, connect.NewRequest(req))
@@ -380,10 +380,10 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	first, err := call(childToken, req)
 	ck.NoError(err)
 	ck.Len(first.GetPaths(), 1)
-	ck.Empty(first.GetMemories())
+	ck.True(first.GetPaths()[0].GetMemory())
 	branch := first.GetPaths()[0]
 	ck.Eq("p.a", branch.GetPath())
-	ck.Eq(int32(2), branch.GetMemories())
+	ck.Eq(int32(3), branch.GetMemories())
 	ck.Eq(int32(0), branch.GetTasks())
 	ck.Eq(deep.GetUpdatedAt().AsTime(), branch.GetUpdatedAt().AsTime())
 	ck.NotEq("", first.GetNextPageToken())
@@ -391,8 +391,7 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	_, err = call(owner, req)
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "same owner, different visibility class")
 	for _, changed := range []*pb.MemoryPathsRequest{
-		{Prefix: "p.a", Children: true, IncludeMemories: true},
-		{Prefix: "p", Children: true},
+		{Prefix: "p.a", Children: true},
 		{Prefix: "p", Depth: 1},
 	} {
 		changed.PageToken = req.PageToken
@@ -404,67 +403,43 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.NoError(err)
 	ck.Len(second.GetPaths(), 1)
 	ck.Eq("p.b", second.GetPaths()[0].GetPath())
-	ck.Len(second.GetMemories(), 1)
-	ck.Eq(direct.GetId(), second.GetMemories()[0].GetId())
-	ck.Eq("preview", second.GetMemories()[0].GetBody())
-	ck.NotEq("", second.GetNextPageToken())
-	req.PageToken = second.GetNextPageToken()
-	end, err := call(childToken, req)
-	ck.NoError(err)
-	ck.Empty(end.GetPaths())
-	ck.Len(end.GetMemories(), 1)
-	ck.Eq(last.GetId(), end.GetMemories()[0].GetId())
-	ck.Eq("", end.GetNextPageToken())
+	ck.True(second.GetPaths()[0].GetMemory())
+	ck.Eq(int32(2), second.GetPaths()[0].GetMemories())
+	ck.Eq("", second.GetNextPageToken())
 
-	// One tokenless expansion can return paths and leaves together. The
-	// token continues from the last leaf, not the last path in that page.
-	req.Limit, req.PageToken = 3, ""
-	mixed, err := call(owner, req)
+	req.Limit, req.PageToken = 1, ""
+	humanFirst, err := call(owner, req)
 	ck.NoError(err)
-	ck.Len(mixed.GetPaths(), 2)
-	ck.Len(mixed.GetMemories(), 1)
-	ck.Eq(direct.GetId(), mixed.GetMemories()[0].GetId())
-	ck.NotEq("", mixed.GetNextPageToken())
-	req.PageToken = mixed.GetNextPageToken()
+	req.PageToken = humanFirst.GetNextPageToken()
+	ck.NotEq("", req.PageToken)
 	_, err = call(foreign, req)
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "different human owner")
 	_, err = call(childToken, req)
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "human cursor refused to same-owner child")
-	leafPage, err := call(owner, req)
-	ck.NoError(err)
-	ck.Empty(leafPage.GetPaths())
-	ck.Len(leafPage.GetMemories(), 1)
-	ck.Eq(last.GetId(), leafPage.GetMemories()[0].GetId())
-	ck.Eq("", leafPage.GetNextPageToken())
 
-	anchor := putPagingIdentity(t, d, owner, "demo")
-	note := put(owner, "projects.demo", "note")
+	putPagingIdentity(t, d, owner, "demo")
+	put(owner, "projects.demo", "note")
 	put(owner, "projects.demo.notes", "nested")
 	for _, actor := range []struct {
 		token string
-		ids   []string
-	}{{owner, []string{anchor.GetId(), note.GetId()}}, {childToken, []string{note.GetId()}}} {
+		keys  []string
+	}{{owner, []string{"projects.demo.identity", "projects.demo.note", "projects.demo.notes"}}, {childToken, []string{"projects.demo.note", "projects.demo.notes"}}} {
 		level, err := call(actor.token, &pb.MemoryPathsRequest{Prefix: "projects", Children: true})
 		ck.NoError(err)
 		ck.Len(level.GetPaths(), 1)
 		ck.Eq("projects.demo", level.GetPaths()[0].GetPath())
-		ck.Eq(int32(len(actor.ids)+1), level.GetPaths()[0].GetMemories(), "anchor affects the human aggregate only")
-		leaves, err := call(actor.token, &pb.MemoryPathsRequest{Prefix: "projects.demo", Children: true, IncludeMemories: true})
+		ck.False(level.GetPaths()[0].GetMemory())
+		ck.Eq(int32(len(actor.keys)), level.GetPaths()[0].GetMemories(), "anchor affects the human aggregate only")
+		leaves, err := call(actor.token, &pb.MemoryPathsRequest{Prefix: "projects.demo", Children: true})
 		ck.NoError(err)
-		ck.Len(leaves.GetMemories(), len(actor.ids))
-		for i, id := range actor.ids {
-			ck.Eq(id, leaves.GetMemories()[i].GetId())
+		ck.Len(leaves.GetPaths(), len(actor.keys))
+		for i, key := range actor.keys {
+			ck.Eq(key, leaves.GetPaths()[i].GetPath())
+			ck.Eq(key != "projects.demo.notes", leaves.GetPaths()[i].GetMemory())
 		}
 		ck.Eq("", leaves.GetNextPageToken())
 	}
 
-	legacy, err := call(owner, &pb.MemoryPathsRequest{Prefix: "p"})
-	ck.NoError(err)
-	ck.Len(legacy.GetPaths(), 4)
-	ck.Eq("p", legacy.GetPaths()[0].GetPath())
-	ck.Eq(int32(2), legacy.GetPaths()[0].GetMemories())
-	ck.Eq("", legacy.GetNextPageToken())
-	ck.Empty(legacy.GetMemories())
 	remove := func(path string, confirmed int32) *pb.DeleteMemoryTreeResponse {
 		res, err := client.DeleteMemoryTree(ctx, authorize(owner, connect.NewRequest(&pb.DeleteMemoryTreeRequest{
 			Path: path, ExpectCount: &confirmed,
@@ -473,23 +448,21 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 		return res.Msg
 	}
 	get := func(token, path, name string) error {
-		_, err := client.GetMemory(ctx, authorize(token, connect.NewRequest(&pb.GetMemoryRequest{Path: path, Name: name})))
+		_, err := client.GetMemory(ctx, authorize(token, connect.NewRequest(&pb.GetMemoryRequest{Path: path + "." + name})))
 		return err
 	}
 
-	// The selected child row gives a valid count even with no direct memories.
-	deepOnly := second.GetPaths()[0]
-	ck.Eq(int32(1), deepOnly.GetMemories())
-	deleted := remove(deepOnly.GetPath(), deepOnly.GetMemories())
+	selected := second.GetPaths()[0]
+	deleted := remove(selected.GetPath(), selected.GetMemories())
 	ck.Nil(deleted.ActualCount)
-	ck.Eq(deepOnly.GetMemories(), deleted.GetDeleted())
+	ck.Eq(selected.GetMemories(), deleted.GetDeleted())
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(get(owner, "p.b.only", "third")))
 
 	// The live count changed after the listing. A mismatch removes nothing.
 	put(owner, "p.a.deep.new", "added after browsing")
 	mismatch := remove(branch.GetPath(), branch.GetMemories())
 	ck.NotNil(mismatch.ActualCount)
-	ck.Eq(int64(3), mismatch.GetActualCount())
+	ck.Eq(int64(4), mismatch.GetActualCount())
 	ck.Eq(int32(0), mismatch.GetDeleted())
 	ck.NoError(get(owner, "p.a.deep", "first"))
 	ck.NoError(get(owner, "p.a.deep.deeper", "second"))
@@ -498,10 +471,10 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	// Only a new, explicitly confirmed request uses the returned count.
 	deleted = remove(branch.GetPath(), int32(mismatch.GetActualCount()))
 	ck.Nil(deleted.ActualCount)
-	ck.Eq(int32(3), deleted.GetDeleted())
+	ck.Eq(int32(4), deleted.GetDeleted())
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(get(owner, "p.a.deep.new", "added after browsing")))
 	ck.NoError(get(foreign, "p.a.foreign", "private"))
-	ck.NoError(get(owner, "p", "a"))
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(get(owner, "p", "a")))
 }
 
 func TestMemoryRPCPutExpectMemoryID(t *testing.T) {
@@ -516,7 +489,7 @@ func TestMemoryRPCPutExpectMemoryID(t *testing.T) {
 			write = client.PutMemoryGuarded
 		}
 		res, err := write(ctx, authorize(owner, connect.NewRequest(&pb.PutMemoryRequest{
-			Path: "draft", Name: "note", Body: body, MetaJson: meta,
+			Path: "draft.note", Body: body, MetaJson: meta,
 			ExpectMemoryId: id, ExpectVersion: version, ValidUntil: expiry,
 		})))
 		if err != nil {
@@ -526,7 +499,7 @@ func TestMemoryRPCPutExpectMemoryID(t *testing.T) {
 	}
 	base, err := put("original", `{"source":"old"}`, nil, nil, nil)
 	ck.NoError(err)
-	_, err = client.DeleteMemory(ctx, authorize(owner, connect.NewRequest(&pb.DeleteMemoryRequest{Path: "draft", Name: "note"})))
+	_, err = client.DeleteMemory(ctx, authorize(owner, connect.NewRequest(&pb.DeleteMemoryRequest{Path: "draft.note"})))
 	ck.NoError(err)
 	expiry := timestamppb.New(time.Unix(1800000000, 0))
 	replacement, err := put("replacement", `{"source":"new"}`, nil, nil, expiry)
@@ -538,7 +511,7 @@ func TestMemoryRPCPutExpectMemoryID(t *testing.T) {
 	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "a same-version replacement must reject a stale draft")
 	_, err = put("wrong version", "", &current.Id, new(current.Version+1), nil)
 	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "a matching ID still requires the version to match")
-	got, err := client.GetMemory(ctx, authorize(owner, connect.NewRequest(&pb.GetMemoryRequest{Path: "draft", Name: "note"})))
+	got, err := client.GetMemory(ctx, authorize(owner, connect.NewRequest(&pb.GetMemoryRequest{Path: "draft.note"})))
 	ck.NoError(err)
 	ck.True(proto.Equal(current, got.Msg.GetMemory()), "the replacement and its metadata must stay intact")
 	_, err = put("stale draft", "", new(string), nil, nil)
@@ -552,7 +525,7 @@ func TestMemoryRPCMetaTreeFilter(t *testing.T) {
 	ctx := t.Context()
 	client := d.connectClient()
 	put := func(token, path, meta string) {
-		_, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{Path: path, Name: "n", Body: "body", MetaJson: meta})))
+		_, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&pb.PutMemoryRequest{Path: path + ".n", Body: "body", MetaJson: meta})))
 		ck.NoError(err)
 	}
 	const filter = `{"tag":{"prune":true}}`
@@ -575,12 +548,12 @@ func TestMemoryRPCMetaTreeFilter(t *testing.T) {
 		page, err := call(filter, "", 1)
 		ck.NoError(err)
 		ck.Len(page.GetMemories(), 1)
-		ck.Eq("branch.a", page.GetMemories()[0].GetPath())
+		ck.Eq("branch.a.n", page.GetMemories()[0].GetPath())
 		ck.NotEq("", page.GetNextPageToken())
 		page, err = call(filter, page.GetNextPageToken(), 1)
 		ck.NoError(err)
 		ck.Len(page.GetMemories(), 1)
-		ck.Eq("branch.z.deep", page.GetMemories()[0].GetPath())
+		ck.Eq("branch.z.deep.n", page.GetMemories()[0].GetPath())
 		ck.Eq("", page.GetNextPageToken())
 	})
 	t.Run("invalid", func(t *testing.T) {

@@ -69,14 +69,14 @@ type fakeRecallStore struct {
 	msgFrom  int
 	msgTo    int
 
-	memories                   []recall.Memory
-	memory                     recall.Memory
-	getOwner, getPath, getName string
-	treeOpts                   recall.TreeOpts
-	putOpts                    recall.PutOpts
-	putMemory                  recall.Memory
-	putOwner                   string
-	putWriter                  recall.Writer
+	memories          []recall.Memory
+	memory            recall.Memory
+	getOwner, getPath string
+	treeOpts          recall.TreeOpts
+	putOpts           recall.PutOpts
+	putMemory         recall.Memory
+	putOwner          string
+	putWriter         recall.Writer
 }
 
 func (f *fakeRecallStore) SearchBM25(ctx context.Context, q recall.SearchQuery, src recall.Source) ([]recall.Hit, error) {
@@ -108,8 +108,8 @@ func (f *fakeRecallStore) Messages(ctx context.Context, scope recall.Scope, conv
 	return f.messages, nil
 }
 
-func (f *fakeRecallStore) GetMemory(_ context.Context, owner, path, name string) (recall.Memory, error) {
-	f.getOwner, f.getPath, f.getName = owner, path, name
+func (f *fakeRecallStore) GetMemory(_ context.Context, owner, path string) (recall.Memory, error) {
+	f.getOwner, f.getPath = owner, path
 	return f.memory, nil
 }
 
@@ -164,7 +164,7 @@ func TestRecallBindingMemoryOwnerAlwaysCaller(t *testing.T) {
 		t.Fatalf("Recall: %v", err)
 	}
 	c.Eq("u-admin", fs.searchOwner, "search MemoryOwner")
-	_, err := b.MemoryPutOpts(t.Context(), "proj.r", "note", "body", nil, nil, recall.PutOpts{})
+	_, err := b.MemoryPutOpts(t.Context(), "proj.r.note", "body", nil, nil, recall.PutOpts{})
 	c.NoError(err, "MemoryPut")
 	c.Eq("u-admin", fs.putOwner, "PutMemory owner")
 }
@@ -175,7 +175,7 @@ func TestRecallBindingRecordsMemoryWriter(t *testing.T) {
 	ctrl := &Controller{recall: &recallRuntime{st: fs}}
 	b := newRecallBinding(ctrl, users.Identity{UserID: "u-owner"}, "c_Writer")
 	ctx := context.WithValue(t.Context(), tools.ConversationIDKey{}, "conv-id")
-	_, err := b.MemoryPutOpts(ctx, "proj", "note", "body", nil, nil, recall.PutOpts{})
+	_, err := b.MemoryPutOpts(ctx, "proj.note", "body", nil, nil, recall.PutOpts{})
 	c.NoError(err, "put")
 	c.Eq(recall.Writer{ChildID: "c_Writer", ConversationID: "conv-id"}, fs.putWriter, "writer from binding and context")
 }
@@ -303,35 +303,35 @@ func TestMemoryTreeToolNeverReturnsBodies(t *testing.T) {
 	c := assert.NewAborting(t)
 	b := bindingWith(&fakeRecallStore{}, users.Identity{UserID: "u-bob"})
 	fs := b.st.(*fakeRecallStore)
-	fs.memories = []recall.Memory{{Path: "child.old", Name: "note", Body: "first\nsecond", Size: 12, Version: 2}}
+	fs.memories = []recall.Memory{{Path: "child.old.note", Body: "first\nsecond", Size: 12, Version: 2}}
 	tool, err := tools.MemoryTreeBlueprint{}.Materialize(tools.ToolOpts{Recall: b})
 	c.NoError(err, "materialize")
 	out, err := tool.Execute(t.Context(), tools.ToolInput(`{"path":"child","depth":2}`))
 	c.NoError(err, "execute")
 	c.EqDeep(recall.TreeOpts{Depth: 2, OmitBody: true}, fs.treeOpts, "outline requested from store")
-	c.Eq("child.old/note (12 bytes, v2): first", out.Text, "only the first line is shown")
+	c.Eq("child.old.note (12 bytes, v2): first", out.Text, "only the first line is shown")
 }
 
 func TestMemoryReadLineRange(t *testing.T) {
 	c := assert.NewAborting(t)
 	fs := &fakeRecallStore{memory: recall.Memory{Body: "one\ntwo\n\nfour\n"}}
 	b := bindingWith(fs, users.Identity{UserID: "u-bob"})
-	read, err := b.MemoryRead(t.Context(), "child.old", "note", 2, 2)
+	read, err := b.MemoryRead(t.Context(), "child.old.note", 2, 2)
 	c.NoError(err, "read range")
 	c.Eq("     2\ttwo\n     3\t\n(lines 2-3 of 4)", read, "numbered range with trailer")
-	c.Eq([3]string{"u-bob", "child.old", "note"}, [3]string{fs.getOwner, fs.getPath, fs.getName}, "owner and legacy key reach GetMemory")
-	read, err = b.MemoryRead(t.Context(), "child.old", "note", 0, 0)
+	c.Eq([2]string{"u-bob", "child.old.note"}, [2]string{fs.getOwner, fs.getPath}, "owner and legacy key reach GetMemory")
+	read, err = b.MemoryRead(t.Context(), "child.old.note", 0, 0)
 	c.NoError(err, "read defaults")
 	c.Eq("     1\tone\n     2\ttwo\n     3\t\n     4\tfour", read, "whole body with real lines only")
-	read, err = b.MemoryRead(t.Context(), "child.old", "note", 5, 2)
+	read, err = b.MemoryRead(t.Context(), "child.old.note", 5, 2)
 	c.NoError(err)
 	c.Eq("(line offset 5 out of range; 4 lines total)", read)
 	fs.memory.Body = strings.Repeat("line\n", 201)
-	read, err = b.MemoryRead(t.Context(), "child.old", "note", 0, 0)
+	read, err = b.MemoryRead(t.Context(), "child.old.note", 0, 0)
 	c.NoError(err, "read default limit")
 	c.StrContains(read, "   200\tline\n(lines 1-200 of 201)", "default limit trailer")
 	fs.memory.Body = ""
-	read, err = b.MemoryRead(t.Context(), "child.old", "note", 0, 0)
+	read, err = b.MemoryRead(t.Context(), "child.old.note", 0, 0)
 	c.NoError(err, "read empty body")
 	c.Eq("(empty memory)", read)
 }
@@ -342,7 +342,7 @@ func TestRecallMemoryBindingOptions(t *testing.T) {
 	b := newRecallBinding(&Controller{recall: &recallRuntime{st: fs}}, users.Identity{UserID: "u-bob"}, "c_Writer")
 	when := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	var createOnly int64
-	_, err := b.MemoryPutOpts(t.Context(), "proj", "note", "body", nil, &when, recall.PutOpts{ExpectVersion: &createOnly})
+	_, err := b.MemoryPutOpts(t.Context(), "proj.note", "body", nil, &when, recall.PutOpts{ExpectVersion: &createOnly})
 	c.NoError(err, "put options")
 	c.Eq(&createOnly, fs.putOpts.ExpectVersion, "version passed to store")
 	c.Eq(&when, fs.putMemory.ValidUntil, "expiry passed to store")
@@ -572,22 +572,22 @@ func TestLLMCompleterPricesResponsesModelByCatalogID(t *testing.T) {
 
 func TestMemoryOutlineBudget(t *testing.T) {
 	c := assert.NewAborting(t)
-	const base = "p/n (0 bytes, v0): "
+	const base = "p.n (0 bytes, v0): "
 	const tail = "; call memory_tree on a narrower path or use memory_paths)"
 	footer := func(n int, path string) string { return fmt.Sprintf("(%d more memories under %s%s", n, path, tail) }
 	longPrefix := strings.Repeat("abcdefghij.", 1000) + "p"
-	row := recall.Memory{Path: "p", Name: "n"}
+	row := recall.Memory{Path: "p.n"}
 	row.Body = strings.Repeat("界", recall.TreeMaxChars-len(base))
 	c.Eq(base+row.Body, memoryOutline([]recall.Memory{row}, "p", 1), "exact character boundary needs no footer")
 	row.Body += "界"
 	c.Eq(footer(1, "p"), memoryOutline([]recall.Memory{row}, "p", 1), "oversized line never sliced")
 	// Every line overflows; return only the footer with the full omitted count.
-	row.Path = longPrefix
+	row.Path = longPrefix + ".n"
 	c.Eq(footer(3, longPrefix), memoryOutline([]recall.Memory{row, row, row}, longPrefix, 3))
 	// With a shorter prefix, the first line plus the footer exactly fits.
 	longPrefix = longPrefix[:9001]
-	row.Path = longPrefix
-	baseLong := longPrefix + "/n (0 bytes, v0): "
+	row.Path = longPrefix + ".n"
+	baseLong := longPrefix + ".n (0 bytes, v0): "
 	f := footer(2, longPrefix)
 	row.Body = strings.Repeat("界", recall.TreeMaxChars-len(baseLong)-1-len(f))
 	rows := []recall.Memory{row, row, row}
@@ -611,9 +611,9 @@ func TestMemoryOutlineBudgetKeepsMultipleLines(t *testing.T) {
 	lines := make([]string, len(memories))
 	for i := range memories {
 		name := fmt.Sprintf("%03d", i)
-		body := strings.Repeat("x", 99-len("p/000 (0 bytes, v0): "))
-		memories[i] = recall.Memory{Path: "p", Name: name, Body: body}
-		lines[i] = "p/" + name + " (0 bytes, v0): " + body
+		body := strings.Repeat("x", 99-len("p.000 (0 bytes, v0): "))
+		memories[i] = recall.Memory{Path: "p." + name, Body: body}
+		lines[i] = "p." + name + " (0 bytes, v0): " + body
 	}
 	const kept = 199
 	const footer = "(14 more memories under p; call memory_tree on a narrower path or use memory_paths)"

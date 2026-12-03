@@ -51,7 +51,7 @@ func (s taskResolutionStore) UpdateTaskResolution(ctx context.Context, l tasks.L
 	var committed []recall.Memory
 	positions := make(map[string]int)
 	rows, err := s.db.UpdateWithResolution(ctx, l, changes, func(tx pgx.Tx, t tasks.Task, body string) error {
-		m, err := s.c.recall.render.PutMemoryTx(ctx, tx, l.OwnerUserID, recall.Memory{Path: l.Scope + ".tasks." + t.Handle, Name: "resolution", Body: body}, recall.PutOpts{Writer: actorMemoryWriter(ctx)})
+		m, err := s.c.recall.render.PutMemoryTx(ctx, tx, l.OwnerUserID, recall.Memory{Path: l.Scope + ".tasks." + t.Handle + ".resolution", Body: body}, recall.PutOpts{Writer: actorMemoryWriter(ctx)})
 		if err == nil {
 			if i, ok := positions[m.ID]; ok {
 				if !m.Unchanged {

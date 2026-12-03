@@ -55,8 +55,14 @@ func actorMemoryWriter(ctx context.Context) recall.Writer {
 	return recall.Writer{ChildID: a.ChildID, ConversationID: a.ConversationID}
 }
 
-func memoryKeyAccess(ctx context.Context, st recall.Store, path, name string) error {
-	if recall.ClassifyKey(path, name) == recall.KeyOrdinary {
+// Classification is only needed for the fallback guard. The store owns
+// existing-key validation, including noncanonical child IDs.
+func protectedMemoryKey(path string) bool {
+	return recall.ValidWritePath(path) == nil && recall.ClassifyKey(path) != recall.KeyOrdinary
+}
+
+func memoryKeyAccess(ctx context.Context, st recall.Store, path string) error {
+	if !protectedMemoryKey(path) {
 		return nil
 	}
 	if recall.ActorFromContext(ctx).Kind == recall.ActorInvalid {
@@ -66,7 +72,7 @@ func memoryKeyAccess(ctx context.Context, st recall.Store, path, name string) er
 }
 
 // The protected store and observer arrive together. In their absence don't
-// execute a protected operation against the historical unguarded backend.
+// execute a protected operation against an unguarded backend.
 func requireGuardedMemory(st recall.Store) error {
 	if _, ok := st.(connectapi.MemoryReviewHandler); !ok {
 		return connectapi.ErrMemoryGuardUnavailable
@@ -87,13 +93,12 @@ func wireConnectMemory(s *connectapi.Server, c *Controller) {
 	}
 }
 
-// Protected row writes require the receipt accessor as well as the guarded
-// store. Older ordinary writers can keep returning their legacy row shape.
-func memoryMutationAccess(ctx context.Context, st recall.Store, path, name string) error {
-	if err := memoryKeyAccess(ctx, st, path, name); err != nil {
+// Protected row writes require the receipt accessor as well as the guarded store.
+func memoryMutationAccess(ctx context.Context, st recall.Store, path string) error {
+	if err := memoryKeyAccess(ctx, st, path); err != nil {
 		return err
 	}
-	if recall.ClassifyKey(path, name) != recall.KeyOrdinary {
+	if protectedMemoryKey(path) {
 		if _, ok := any(recall.Memory{}).(interface {
 			WriteReviewDisposition() recall.ReviewDisposition
 		}); !ok {
@@ -103,19 +108,19 @@ func memoryMutationAccess(ctx context.Context, st recall.Store, path, name strin
 	return nil
 }
 
-func deleteMemoryWithReview(ctx context.Context, st recall.Store, path, name string) (recall.ReviewDisposition, error) {
-	if err := memoryKeyAccess(ctx, st, path, name); err != nil {
+func deleteMemoryWithReview(ctx context.Context, st recall.Store, path string) (recall.ReviewDisposition, error) {
+	if err := memoryKeyAccess(ctx, st, path); err != nil {
 		return recall.ReviewNone, err
 	}
 	a := recall.ActorFromContext(ctx)
 	ctx = recall.WithWriterChild(ctx, a.ChildID)
 	if reviewer, ok := st.(interface {
-		DeleteMemoryWithReview(context.Context, string, string, string) (recall.ReviewDisposition, error)
+		DeleteMemoryWithReview(context.Context, string, string) (recall.ReviewDisposition, error)
 	}); ok {
-		return reviewer.DeleteMemoryWithReview(ctx, a.OwnerUserID, path, name)
+		return reviewer.DeleteMemoryWithReview(ctx, a.OwnerUserID, path)
 	}
-	if recall.ClassifyKey(path, name) != recall.KeyOrdinary {
+	if protectedMemoryKey(path) {
 		return recall.ReviewNone, connectapi.ErrMemoryGuardUnavailable
 	}
-	return recall.ReviewNone, st.DeleteMemory(ctx, a.OwnerUserID, path, name)
+	return recall.ReviewNone, st.DeleteMemory(ctx, a.OwnerUserID, path)
 }

@@ -464,11 +464,11 @@ func TestEmbeddedPostgresMigratesAndServes(t *testing.T) {
 		memBody = "the embedded server keeps memories and searches them through the bm25 index"
 	)
 	_, err = client.PutMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.PutMemoryRequest{
-		Path: memPath, Name: memName, Body: memBody,
+		Path: memPath + "." + memName, Body: memBody,
 	})))
 	c.NoError(err, "PutMemory on the embedded server")
 	got, err := client.GetMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.GetMemoryRequest{
-		Path: memPath, Name: memName,
+		Path: memPath + "." + memName,
 	})))
 	c.NoError(err, "GetMemory on the embedded server")
 	c.Eq(memBody, got.Msg.GetMemory().GetBody(), "the memory body did not round-trip")
@@ -487,7 +487,7 @@ func TestEmbeddedPostgresMigratesAndServes(t *testing.T) {
 			return fmt.Errorf("Recall: %w", err)
 		}
 		for _, h := range resp.Msg.GetHits() {
-			if h.GetPath() == memPath && h.GetName() == memName {
+			if h.GetPath() == memPath+"."+memName {
 				return nil
 			}
 		}
@@ -789,8 +789,8 @@ func TestEmbeddedPostgresBackupRestoreRoundTrip(t *testing.T) {
 	c.NoError(pool.QueryRow(ctx, `INSERT INTO conversations.users (username, token_sha256)
 		VALUES ($1, $2) RETURNING id`, username, "embedded-backup-roundtrip").Scan(&ownerID),
 		"insert the memory's owner")
-	_, err = pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
-		VALUES ($1, 'embedded_pg', $2, $3)`, ownerID, memName, memBody)
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, body)
+		VALUES ($1, $2::ltree, $3)`, ownerID, "embedded_pg."+memName, memBody)
 	c.NoError(err, "write the memory")
 
 	// ── back up a running server ─────────────────────────────────────────
@@ -806,7 +806,7 @@ func TestEmbeddedPostgresBackupRestoreRoundTrip(t *testing.T) {
 	// ── delete the row, restore, read it back ────────────────────────────
 	pool = open()
 	_, err = pool.Exec(ctx, `DELETE FROM conversations.memory
-		WHERE owner_user_id = $1 AND name = $2`, ownerID, memName)
+		WHERE owner_user_id = $1 AND path = $2::ltree`, ownerID, "embedded_pg."+memName)
 	c.NoError(err, "delete the memory")
 	c.Eq(int64(0), queryInt(t, pool, "count the memory before the restore",
 		`SELECT count(*) FROM conversations.memory WHERE owner_user_id = $1`, ownerID),
@@ -818,7 +818,7 @@ func TestEmbeddedPostgresBackupRestoreRoundTrip(t *testing.T) {
 	pool = open()
 	var body string
 	c.NoError(pool.QueryRow(ctx, `SELECT body FROM conversations.memory
-		WHERE owner_user_id = $1 AND name = $2`, ownerID, memName).Scan(&body),
+		WHERE owner_user_id = $1 AND path = $2::ltree`, ownerID, "embedded_pg."+memName).Scan(&body),
 		"read the memory back after the restore")
 	c.Eq(memBody, body, "the row a physical restore brings back must be the one the backup wrote")
 
@@ -907,8 +907,8 @@ func TestDbBackupRestoreRoundTripOnAServerWithTimescaleInstalled(t *testing.T) {
 	c.NoError(scratch.QueryRow(ctx, `INSERT INTO conversations.users (username, token_sha256)
 		VALUES ($1, $2) RETURNING id`, username, "timescale-backup-roundtrip").Scan(&ownerID),
 		"insert the memory's owner")
-	_, err = scratch.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
-		VALUES ($1, 'timescale_pg', $2, $3)`, ownerID, memName, memBody)
+	_, err = scratch.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, body)
+		VALUES ($1, $2::ltree, $3)`, ownerID, "timescale_pg."+memName, memBody)
 	c.NoError(err, "write the memory")
 
 	// RAFIKI_DB carries the scratch DSN as well as --db: a flag this test
@@ -923,7 +923,7 @@ func TestDbBackupRestoreRoundTripOnAServerWithTimescaleInstalled(t *testing.T) {
 	c.FileExists(backupPath, "db backup must write the file it was given")
 
 	_, err = scratch.Exec(ctx, `DELETE FROM conversations.memory
-		WHERE owner_user_id = $1 AND name = $2`, ownerID, memName)
+		WHERE owner_user_id = $1 AND path = $2::ltree`, ownerID, "timescale_pg."+memName)
 	c.NoError(err, "delete the memory")
 	c.Eq(int64(0), queryInt(t, scratch, "count the memory before the restore",
 		`SELECT count(*) FROM conversations.memory WHERE owner_user_id = $1`, ownerID),
@@ -941,7 +941,7 @@ func TestDbBackupRestoreRoundTripOnAServerWithTimescaleInstalled(t *testing.T) {
 
 	var body string
 	c.NoError(readback.QueryRow(ctx, `SELECT body FROM conversations.memory
-		WHERE owner_user_id = $1 AND name = $2`, ownerID, memName).Scan(&body),
+		WHERE owner_user_id = $1 AND path = $2::ltree`, ownerID, "timescale_pg."+memName).Scan(&body),
 		"read the memory back after the restore")
 	c.Eq(memBody, body, "the row a dump restore brings back must be the one the backup wrote")
 
@@ -1162,8 +1162,8 @@ func TestEmbeddedPostgresDumpRoundTripUsesTheBundledClients(t *testing.T) {
 	c.NoError(pool.QueryRow(ctx, `INSERT INTO conversations.users (username, token_sha256)
 		VALUES ($1, $2) RETURNING id`, username, "embedded-dump-roundtrip").Scan(&ownerID),
 		"insert the memory's owner")
-	_, err = pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
-		VALUES ($1, 'embedded_pg', $2, $3)`, ownerID, memName, memBody)
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, body)
+		VALUES ($1, $2::ltree, $3)`, ownerID, "embedded_pg."+memName, memBody)
 	c.NoError(err, "write the memory")
 
 	// No --format and no --force: a dump needs neither. The default must be the
@@ -1177,7 +1177,7 @@ func TestEmbeddedPostgresDumpRoundTripUsesTheBundledClients(t *testing.T) {
 	c.NoError(err, "read the archive")
 	c.True(len(head) > 5 && string(head[:5]) == "PGDMP", "the archive must be a pg_dump custom archive")
 
-	_, err = pool.Exec(ctx, `DELETE FROM conversations.memory WHERE owner_user_id = $1 AND name = $2`, ownerID, memName)
+	_, err = pool.Exec(ctx, `DELETE FROM conversations.memory WHERE owner_user_id = $1 AND path = $2::ltree`, ownerID, "embedded_pg."+memName)
 	c.NoError(err, "delete the memory")
 	c.Eq(int64(0), queryInt(t, pool, "count the memory before the restore",
 		`SELECT count(*) FROM conversations.memory WHERE owner_user_id = $1`, ownerID),
@@ -1195,7 +1195,7 @@ func TestEmbeddedPostgresDumpRoundTripUsesTheBundledClients(t *testing.T) {
 	defer pool.Close()
 	var body string
 	c.NoError(pool.QueryRow(ctx, `SELECT body FROM conversations.memory
-		WHERE owner_user_id = $1 AND name = $2`, ownerID, memName).Scan(&body),
+		WHERE owner_user_id = $1 AND path = $2::ltree`, ownerID, "embedded_pg."+memName).Scan(&body),
 		"read the memory back after the restore")
 	c.Eq(memBody, body, "the row a dump restore brings back must be the one the dump took")
 }
@@ -1251,7 +1251,7 @@ func TestEmbeddedPostgresDaemonReconnectsAfterAPhysicalBackup(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		_, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.PutMemoryRequest{
-			Path: memPath, Name: memName, Body: memBody,
+			Path: memPath + "." + memName, Body: memBody,
 		})))
 		return err
 	}
@@ -1265,7 +1265,7 @@ func TestEmbeddedPostgresDaemonReconnectsAfterAPhysicalBackup(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		got, err := client.GetMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.GetMemoryRequest{
-			Path: memPath, Name: memName,
+			Path: memPath + "." + memName,
 		})))
 		if err != nil {
 			return err
@@ -1358,8 +1358,8 @@ func TestDbRestoreIntoAFreshDatabaseWithoutTheExtension(t *testing.T) {
 	var ownerID string
 	c.NoError(source.QueryRow(ctx, `INSERT INTO conversations.users (username, token_sha256)
 		VALUES ('bk-fresh', 'fresh') RETURNING id`).Scan(&ownerID), "insert the memory's owner")
-	_, err = source.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
-		VALUES ($1, 'timescale_pg', $2, $3)`, ownerID, memName, memBody)
+	_, err = source.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, body)
+		VALUES ($1, $2::ltree, $3)`, ownerID, "timescale_pg."+memName, memBody)
 	c.NoError(err, "write the memory")
 
 	env := append(os.Environ(), "RAFIKI_DB="+sourceDSN)
@@ -1387,7 +1387,7 @@ func TestDbRestoreIntoAFreshDatabaseWithoutTheExtension(t *testing.T) {
 	// restored schema is whole — every object the archive holds came back.
 	var body string
 	c.NoError(target.QueryRow(ctx, `SELECT body FROM conversations.memory
-		WHERE owner_user_id = $1 AND name = $2`, ownerID, memName).Scan(&body),
+		WHERE owner_user_id = $1 AND path = $2::ltree`, ownerID, "timescale_pg."+memName).Scan(&body),
 		"read the memory back from the fresh database")
 	c.Eq(memBody, body, "the row the backup wrote must be the row the fresh database holds")
 	c.Eq(int64(1), queryInt(t, target, "the extension the archive created",
@@ -1460,8 +1460,8 @@ func TestDbRestoreKeepsObjectOwnershipForTheDaemonRole(t *testing.T) {
 	var ownerID string
 	c.NoError(source.QueryRow(ctx, `INSERT INTO conversations.users (username, token_sha256)
 		VALUES ('own', 'own') RETURNING id`).Scan(&ownerID), "insert the memory's owner")
-	_, err = source.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
-		VALUES ($1, 'ownership', 'owned', $2)`, ownerID, memBody)
+	_, err = source.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, body)
+		VALUES ($1, 'ownership.owned', $2)`, ownerID, memBody)
 	c.NoError(err, "write the memory")
 	for _, stmt := range []string{
 		"ALTER SCHEMA conversations OWNER TO " + role,
@@ -1499,7 +1499,7 @@ func TestDbRestoreKeepsObjectOwnershipForTheDaemonRole(t *testing.T) {
 	c.NoError(err, "connect as %s", role)
 	t.Cleanup(app.Close)
 	var body string
-	c.NoError(app.QueryRow(ctx, `SELECT body FROM conversations.memory WHERE name = 'owned'`).Scan(&body),
+	c.NoError(app.QueryRow(ctx, `SELECT body FROM conversations.memory WHERE path = 'ownership.owned'`).Scan(&body),
 		"the daemon's own role must be able to read the restored table")
 	c.Eq(memBody, body, "the restored row must be the one the backup wrote")
 }

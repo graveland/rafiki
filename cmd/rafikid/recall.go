@@ -312,7 +312,7 @@ func (b *recallBinding) expandContext(ctx context.Context, hitID string, before,
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("%s/%s\n\n%s", m.Path, m.Name, m.Body), nil
+		return fmt.Sprintf("%s\n\n%s", m.Path, m.Body), nil
 	}
 	return "", fmt.Errorf("recall: bad hit id %q", hitID)
 }
@@ -335,30 +335,33 @@ func (b *recallBinding) bindActor(ctx context.Context) context.Context {
 	return recall.WithActor(ctx, actor)
 }
 
-func (b *recallBinding) MemoryPutOpts(ctx context.Context, path, name, body string, meta json.RawMessage, validUntil *time.Time, opts recall.PutOpts) (recall.Memory, error) {
+func (b *recallBinding) MemoryPutOpts(ctx context.Context, path, body string, meta json.RawMessage, validUntil *time.Time, opts recall.PutOpts) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryMutationAccess(ctx, b.st, path, name); err != nil {
+	if err := recall.ValidWritePath(path); err != nil {
 		return recall.Memory{}, err
 	}
-	if len(meta) == 0 && recall.ClassifyKey(path, name) != recall.KeyInstruction {
+	if err := memoryMutationAccess(ctx, b.st, path); err != nil {
+		return recall.Memory{}, err
+	}
+	if len(meta) == 0 && recall.ClassifyKey(path) != recall.KeyInstruction {
 		meta = json.RawMessage("{}")
 	}
 	opts.Writer = actorMemoryWriter(ctx)
 	return b.st.PutMemory(ctx, b.owner, recall.Memory{
-		Path: path, Name: name, Body: body, Meta: meta, ValidUntil: validUntil,
+		Path: path, Body: body, Meta: meta, ValidUntil: validUntil,
 	}, opts)
 }
 
-func (b *recallBinding) MemoryGet(ctx context.Context, path, name string) (recall.Memory, error) {
+func (b *recallBinding) MemoryGet(ctx context.Context, path string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryKeyAccess(ctx, b.st, path, name); err != nil {
+	if err := memoryKeyAccess(ctx, b.st, path); err != nil {
 		return recall.Memory{}, err
 	}
-	return b.st.GetMemory(ctx, b.owner, path, name)
+	return b.st.GetMemory(ctx, b.owner, path)
 }
 
-func (b *recallBinding) MemoryRead(ctx context.Context, path, name string, offset, limit int) (string, error) {
-	m, err := b.MemoryGet(ctx, path, name)
+func (b *recallBinding) MemoryRead(ctx context.Context, path string, offset, limit int) (string, error) {
+	m, err := b.MemoryGet(ctx, path)
 	if err != nil {
 		return "", err
 	}
@@ -393,47 +396,32 @@ func (b *recallBinding) MemoryRead(ctx context.Context, path, name string, offse
 	return strings.TrimSuffix(out.String(), "\n"), nil
 }
 
-func (b *recallBinding) MemoryEdit(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error) {
+func (b *recallBinding) MemoryEdit(ctx context.Context, path, oldString, newString string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryMutationAccess(ctx, b.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, path); err != nil {
 		return recall.Memory{}, err
 	}
-	return b.st.EditMemory(ctx, b.owner, path, name, oldString, newString, actorMemoryWriter(ctx))
+	return b.st.EditMemory(ctx, b.owner, path, oldString, newString, actorMemoryWriter(ctx))
 }
 
-func (b *recallBinding) MemoryAppend(ctx context.Context, path, name, text string) (recall.Memory, error) {
+func (b *recallBinding) MemoryAppend(ctx context.Context, path, text string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryMutationAccess(ctx, b.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, path); err != nil {
 		return recall.Memory{}, err
 	}
-	return b.st.AppendMemory(ctx, b.owner, path, name, text, actorMemoryWriter(ctx))
+	return b.st.AppendMemory(ctx, b.owner, path, text, actorMemoryWriter(ctx))
 }
 
-func (b *recallBinding) MemoryVerify(ctx context.Context, path, name string) (recall.Memory, error) {
+func (b *recallBinding) MemoryVerify(ctx context.Context, path string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryMutationAccess(ctx, b.st, path, name); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, path); err != nil {
 		return recall.Memory{}, err
 	}
-	return b.st.VerifyMemory(ctx, b.owner, path, name)
+	return b.st.VerifyMemory(ctx, b.owner, path)
 }
 
-func (b *recallBinding) MemoryPaths(ctx context.Context, prefix string, depth int) (string, error) {
-	ctx = b.bindActor(ctx)
-	paths, err := b.st.MemoryPaths(ctx, b.owner, prefix, depth)
-	if err != nil {
-		return "", err
-	}
-	if len(paths) == 0 {
-		if prefix == "" {
-			prefix = "root"
-		}
-		return fmt.Sprintf("(no paths under %s)", prefix), nil
-	}
-	var out strings.Builder
-	for _, p := range paths {
-		fmt.Fprintf(&out, "%s  %d memories  %d tasks  updated %s\n", p.Path, p.Memories, p.Tasks, p.UpdatedAt.UTC().Format(time.RFC3339))
-	}
-	return strings.TrimSuffix(out.String(), "\n"), nil
+func (b *recallBinding) MemoryPaths(ctx context.Context, prefix string, depth int) ([]recall.PathCount, error) {
+	return b.st.MemoryPaths(b.bindActor(ctx), b.owner, prefix, depth)
 }
 
 func (b *recallBinding) MemoryTree(ctx context.Context, path string, depth int) (string, error) {
@@ -465,7 +453,7 @@ func memoryOutline(ms []recall.Memory, path string, total int) string {
 	var outline strings.Builder
 	var chars, keptBytes, kept int
 	for i, m := range ms {
-		line := fmt.Sprintf("%s/%s (%d bytes, v%d): %s", m.Path, m.Name, m.Size, m.Version, strings.ReplaceAll(m.Body, "\r", `\r`))
+		line := fmt.Sprintf("%s (%d bytes, v%d): %s", m.Path, m.Size, m.Version, strings.ReplaceAll(m.Body, "\r", `\r`))
 		if i > 0 {
 			line = "\n" + line
 		}
@@ -487,35 +475,41 @@ func memoryOutline(ms []recall.Memory, path string, total int) string {
 	return outline.String()[:keptBytes] + "\n" + footer(total-kept)
 }
 
-func (b *recallBinding) MemoryMove(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
+func (b *recallBinding) MemoryMove(ctx context.Context, fromPath, toPath string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryMutationAccess(ctx, b.st, fromPath, fromName); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, fromPath); err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryMutationAccess(ctx, b.st, toPath, toName); err != nil {
+	if err := recall.ValidWritePath(toPath); err != nil {
 		return recall.Memory{}, err
 	}
-	return b.st.MoveMemory(ctx, b.owner, fromPath, fromName, toPath, toName, actorMemoryWriter(ctx), nil)
+	if err := memoryMutationAccess(ctx, b.st, toPath); err != nil {
+		return recall.Memory{}, err
+	}
+	return b.st.MoveMemory(ctx, b.owner, fromPath, toPath, actorMemoryWriter(ctx), nil)
 }
 
-func (b *recallBinding) MemoryCopy(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error) {
+func (b *recallBinding) MemoryCopy(ctx context.Context, fromPath, toPath string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
-	if err := memoryMutationAccess(ctx, b.st, fromPath, fromName); err != nil {
+	if err := memoryMutationAccess(ctx, b.st, fromPath); err != nil {
 		return recall.Memory{}, err
 	}
-	if err := memoryMutationAccess(ctx, b.st, toPath, toName); err != nil {
+	if err := recall.ValidWritePath(toPath); err != nil {
 		return recall.Memory{}, err
 	}
-	return b.st.CopyMemory(ctx, b.owner, fromPath, fromName, toPath, toName, actorMemoryWriter(ctx))
+	if err := memoryMutationAccess(ctx, b.st, toPath); err != nil {
+		return recall.Memory{}, err
+	}
+	return b.st.CopyMemory(ctx, b.owner, fromPath, toPath, actorMemoryWriter(ctx))
 }
 
-func (b *recallBinding) MemoryDelete(ctx context.Context, path, name string) error {
-	_, err := b.MemoryDeleteWithReview(ctx, path, name)
+func (b *recallBinding) MemoryDelete(ctx context.Context, path string) error {
+	_, err := b.MemoryDeleteWithReview(ctx, path)
 	return err
 }
 
-func (b *recallBinding) MemoryDeleteWithReview(ctx context.Context, path, name string) (recall.ReviewDisposition, error) {
-	return deleteMemoryWithReview(b.bindActor(ctx), b.st, path, name)
+func (b *recallBinding) MemoryDeleteWithReview(ctx context.Context, path string) (recall.ReviewDisposition, error) {
+	return deleteMemoryWithReview(b.bindActor(ctx), b.st, path)
 }
 
 func (b *recallBinding) MemoryDeleteTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error) {

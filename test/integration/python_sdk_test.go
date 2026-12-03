@@ -1194,7 +1194,7 @@ func TestPythonSDKMemoryRoundTrip(t *testing.T) {
 	py := sdkPython(t)
 	d, _ := bootMCPChildDaemon(t)
 	token := d.createMCPUser(t)
-	seed, err := d.connectClient().PutMemory(t.Context(), authorize(token, connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "sdk_legacy", Name: "after", Body: "small"})))
+	seed, err := d.connectClient().PutMemory(t.Context(), authorize(token, connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "sdk_legacy.after", Body: "small"})))
 	assert.NewAborting(t).NoError(err)
 	size := seedOversizedMemory(t, seed.Msg.GetMemory().GetId(), "sdk_legacy", "aaa")
 	env := append(sdkDriverEnv(t, "", ""), "MEMORY_TEST_URL="+d.proxyURL, "MEMORY_TEST_TOKEN="+token, fmt.Sprintf("MEMORY_TEST_SIZE=%d", size))
@@ -1209,13 +1209,13 @@ c = Client(os.environ["MEMORY_TEST_URL"], token=os.environ["MEMORY_TEST_TOKEN"])
 task = c.add_tasks("sdk_project.tasks", [NewTaskItem(name="initial", content="before")])[0]
 changed = c.set_task_content("sdk_project.tasks", task.handle, "after\nsecond line")
 assert changed.content == "after\nsecond line" and changed.name == task.name, changed
-row = c.memory_put("sdk", "note", "sdkmemoryfixture", meta={"test": True}, expect_version=0)
+row = c.memory_put("sdk.note", "sdkmemoryfixture", meta={"test": True}, expect_version=0)
 assert row.version == 1, row
-assert c.memory_put("sdk", "note", "sdkmemoryfixture", meta={"test": True},
+assert c.memory_put("sdk.note", "sdkmemoryfixture", meta={"test": True},
                     expect_memory_id=row.id, expect_version=row.version).id == row.id
 from unittest.mock import patch
 with patch.object(c._conn, "call", wraps=c._conn.call) as call:
-    assert c.memory_put("sdk", "note", "sdkmemoryfixture", meta={"test": True},
+    assert c.memory_put("sdk.note", "sdkmemoryfixture", meta={"test": True},
                         expect_version=row.version).id == row.id
     call.assert_called_once()
     method, payload, _ = call.call_args.args
@@ -1223,63 +1223,63 @@ with patch.object(c._conn, "call", wraps=c._conn.call) as call:
     assert payload["expectVersion"] == str(row.version) and "expectMemoryId" not in payload, payload
     assert call.call_args.kwargs["retry_unavailable"] is False, call.call_args
 try:
-    c.memory_put("sdk", "note", "stale update", expect_version=row.version + 1)
+    c.memory_put("sdk.note", "stale update", expect_version=row.version + 1)
 except ConnectError as exc:
     assert exc.code == "failed_precondition", exc
 else:
     raise AssertionError("version-only put accepted a stale version")
-unchanged = c.memory_get("sdk", "note")
+unchanged = c.memory_get("sdk.note")
 assert (unchanged.id, unchanged.version, unchanged.body) == (row.id, row.version, row.body), unchanged
 try:
-    c.memory_put("sdk", "note", "duplicate", expect_version=0)
+    c.memory_put("sdk.note", "duplicate", expect_version=0)
 except ConnectError as exc:
     assert exc.code == "already_exists", exc
 else:
     raise AssertionError("explicit expect_version=0 was not enforced")
-assert c.memory_get("sdk", "note").id == row.id
+assert c.memory_get("sdk.note").id == row.id
 try:
-    c.memory_put("sdk", "note", "unconditional?", expect_memory_id="")
+    c.memory_put("sdk.note", "unconditional?", expect_memory_id="")
 except ConnectError as exc:
     assert exc.code == "invalid_argument", exc
 else:
     raise AssertionError("explicit empty expect_memory_id was treated as omission")
-assert c.memory_get("sdk", "note").read_at is None
-assert c.memory_edit("sdk", "note", "fixture", "revised").version == 2
-assert c.memory_append("sdk", "note", "tail").version == 3
-assert c.memory_verify("sdk", "note").version == 3
+assert c.memory_get("sdk.note").read_at is None
+assert c.memory_edit("sdk.note", "fixture", "revised").version == 2
+assert c.memory_append("sdk.note", "tail").version == 3
+assert c.memory_verify("sdk.note").version == 3
 assert c.memory_paths("sdk")[0].memories == 1
 assert c.memory_tree("sdk", omit_body=True)[0].body == "sdkmemoryrevised"
-copy = c.memory_copy("sdk", "note", "sdk.archive", "copy")
-paths = c.memory_paths_page("sdk", children=True, include_memories=True, limit=1)
+copy = c.memory_copy("sdk.note", "sdk.archive.copy")
+paths = c.memory_paths_page("sdk", children=True, limit=1)
 assert [(p.path, p.memories) for p in paths.paths] == [("sdk.archive", 1)], paths
-assert not paths.memories and paths.next_page_token, paths
-last_paths = c.memory_paths_page("sdk", children=True, include_memories=True, page_token=paths.next_page_token)
-assert not last_paths.paths and [m.id for m in last_paths.memories] == [row.id], last_paths
+assert not paths.paths[0].memory and paths.next_page_token, paths
+last_paths = c.memory_paths_page("sdk", children=True, page_token=paths.next_page_token)
+assert [(p.path, p.memory) for p in last_paths.paths] == [(row.path, True)], last_paths
 assert not last_paths.next_page_token, last_paths
 cutoff = datetime(2099, 1, 1, tzinfo=timezone.utc)
 page = c.memory_tree_page("sdk", limit=1, unverified_since=cutoff, unread_since=cutoff)
-assert [m.id for m in page.memories] == [row.id] and page.next_page_token, page
+assert [m.id for m in page.memories] == [copy.id] and page.next_page_token, page
 last = c.memory_tree_page("sdk", limit=1, page_token=page.next_page_token, unverified_since=cutoff, unread_since=cutoff)
-assert [m.id for m in last.memories] == [copy.id] and not last.next_page_token, last
-assert [m.id for m in c.memory_tree("sdk", limit=1, unverified_since=cutoff, unread_since=cutoff, meta={"test": True})] == [row.id, copy.id]
+assert [m.id for m in last.memories] == [row.id] and not last.next_page_token, last
+assert [m.id for m in c.memory_tree("sdk", limit=1, unverified_since=cutoff, unread_since=cutoff, meta={"test": True})] == [copy.id, row.id]
 assert not c.memory_tree("sdk", meta={"test": False})
 assert not c.memory_tree("sdk", expired_only=True)
 try:
-    c.memory_move("sdk", "note", "sdk.archive", "moved", expect_source_id=copy.id)
+    c.memory_move("sdk.note", "sdk.archive.moved", expect_source_id=copy.id)
 except ConnectError as exc:
     assert exc.code == "failed_precondition", exc
 else:
     raise AssertionError("SDK dropped the source guard")
-moved = c.memory_move("sdk", "note", "sdk.archive", "moved", expect_source_id=row.id)
+moved = c.memory_move("sdk.note", "sdk.archive.moved", expect_source_id=row.id)
 assert moved.body == "sdkmemoryrevised\ntail", moved
-moved = c.memory_move("sdk.archive", "moved", "sdk.archive", "renamed")
-assert moved.name == "renamed", moved
+moved = c.memory_move("sdk.archive.moved", "sdk.archive.renamed")
+assert moved.path == "sdk.archive.renamed", moved
 legacy = c.memory_tree("sdk_legacy", limit=1)
-assert [m.name for m in legacy] == ["aaa", "after"], legacy
+assert [m.path for m in legacy] == ["sdk_legacy.aaa", "sdk_legacy.after"], legacy
 assert legacy[0].truncated and legacy[0].size == int(os.environ["MEMORY_TEST_SIZE"]), legacy
 assert legacy[0].body == "first line" and "GetMemory" in legacy[0].truncation_hint
 assert not legacy[1].truncated
-assert len(c.memory_get("sdk_legacy", "aaa").body.encode()) == legacy[0].size
+assert len(c.memory_get("sdk_legacy.aaa").body.encode()) == legacy[0].size
 assert c.memory_delete_ids([copy.id]) == 1
 try:
     c.memory_delete_tree("sdk")
@@ -1319,8 +1319,8 @@ url, token = os.environ["MEMORY_TEST_URL"], os.environ["MEMORY_TEST_TOKEN"]
 reader, writer = Client(url, token=token), Client(url, token=token)
 root = "sdk.watch"
 leaf = root + ".notes"
-writer.memory_put(leaf, "first", "before", expect_version=0)
-writer.memory_put(leaf, "second", "before", expect_version=0)
+writer.memory_put(leaf + ".first", "before", expect_version=0)
+writer.memory_put(leaf + ".second", "before", expect_version=0)
 
 # WatchTree flushes headers after registering the subscription. Use that
 # readiness boundary rather than sleeping or racing the first write.
@@ -1334,7 +1334,7 @@ def after_headers(request, **kwargs):
         assert mismatch.deleted == 0 and mismatch.actual_count == 2, mismatch
         deleted = writer.memory_delete_tree(root, expect_count=2)
         assert deleted.deleted == 2, deleted
-        writer.memory_put(leaf, "after", "first line\nsecond line", expect_version=0)
+        writer.memory_put(leaf + ".after", "first line\nsecond line", expect_version=0)
     except BaseException:
         response.close()
         raise
@@ -1346,12 +1346,12 @@ signal.alarm(15)
 with closing(reader.watch_tree(leaf)) as changes:
     removed = next(changes)
     assert isinstance(removed, TreeChange), removed
-    assert (removed.kind, removed.op, removed.path, removed.name, removed.first_line) == (
-        "memory", "delete_tree", root, "", ""
+    assert (removed.kind, removed.op, removed.path, removed.first_line) == (
+        "memory", "delete_tree", root, ""
     ), removed
     restored = next(changes)
-    assert (restored.op, restored.path, restored.name, restored.first_line) == (
-        "put", leaf, "after", "first line"
+    assert (restored.op, restored.path, restored.first_line) == (
+        "put", leaf + ".after", "first line"
     ), restored
     assert removed.at is not None and restored.at is not None
 `, "%SDKDIR%", filepath.Join(repoRoot, "sdk", "python")), env)

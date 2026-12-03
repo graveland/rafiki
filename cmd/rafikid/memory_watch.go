@@ -178,10 +178,7 @@ func (c *Controller) deliverMemoryWatch(lifetime context.Context, ch recall.Chan
 	if writer == "" {
 		writer = "user"
 	}
-	key := ch.Path + "/" + ch.Name
-	if ch.Kind == "task" && ch.Name == "" {
-		key = ch.Path
-	}
+	key := ch.Path
 	fragment := fmt.Sprintf("%s %s %s by %s: %s", ch.Kind, ch.Op, key, writer, ch.FirstLine)
 	for _, childID := range children {
 		if childID != ch.WriterChildID && c.jobDeliverable(childID) {

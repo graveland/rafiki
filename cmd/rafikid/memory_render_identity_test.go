@@ -56,27 +56,27 @@ func TestMemoryRenderMountedMappingOnlyIdentity(t *testing.T) {
 				} else {
 					meta, err := json.Marshal(map[string][]string{"dirs": id.Dirs, "remotes": id.Remotes})
 					ck.NoError(err)
-					_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta)
-     VALUES ($1,$2,'identity','',$3)`, f.owner, "projects."+id.Slug, meta)
+					_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,meta)
+     VALUES ($1,$2,'',$3)`, f.owner, "projects."+id.Slug+".identity", meta)
 					ck.NoError(err)
 				}
 				var unpublished bool
 				ck.NoError(f.pool.QueryRow(ctx, `SELECT body='' AND NOT published FROM conversations.memory
-    WHERE owner_user_id=$1 AND path=$2::text::ltree AND name='identity' AND deleted_at IS NULL`, f.owner, "projects."+id.Slug).Scan(&unpublished))
+    WHERE owner_user_id=$1 AND path=$2::text::ltree AND deleted_at IS NULL`, f.owner, "projects."+id.Slug+".identity").Scan(&unpublished))
 				ck.True(unpublished, "mapping-only fixture must really exercise unpublished anchors")
 			}
 			seed(recall.ProjectIdentity{Slug: "machine-policy", Dirs: []string{"fixture-machine:/native/work"}})
 			seed(recall.ProjectIdentity{Slug: "remote-policy", Remotes: []string{"org/nested/linked"}})
 			seed(recall.ProjectIdentity{Slug: "wildcard-policy", Dirs: []string{"*:/native/work"}})
 			for _, slug := range []string{"machine-policy", "remote-policy", "wildcard-policy"} {
-				_, err := f.ctrl.recall.st.PutMemory(human, f.owner, recall.Memory{Path: "projects." + slug + ".auto-load", Name: "rule", Body: "instruction for " + slug}, recall.PutOpts{})
+				_, err := f.ctrl.recall.st.PutMemory(human, f.owner, recall.Memory{Path: "projects." + slug + ".auto-load.rule", Body: "instruction for " + slug}, recall.PutOpts{})
 				ck.NoError(err)
 			}
 			foreign := insertOwnerUser(t, f.pool, uniqueForkName("mapping-foreign"), false)
-			_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta,valid_until,deleted_at) VALUES
-   ($1,'projects.aa-expired','identity','','{"dirs":["fixture-machine:/native/work/sub"]}',now()-interval '1 minute',NULL),
-   ($1,'projects.aa-deleted','identity','','{"dirs":["fixture-machine:/native/work/sub"]}',NULL,now()),
-   ($2,'projects.aa-foreign','identity','','{"dirs":["fixture-machine:/native/work/sub"]}',NULL,NULL)`, f.owner, foreign)
+			_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,meta,valid_until,deleted_at) VALUES
+   ($1,'projects.aa-expired.identity','','{"dirs":["fixture-machine:/native/work/sub"]}',now()-interval '1 minute',NULL),
+   ($1,'projects.aa-deleted.identity','','{"dirs":["fixture-machine:/native/work/sub"]}',NULL,now()),
+   ($2,'projects.aa-foreign.identity','','{"dirs":["fixture-machine:/native/work/sub"]}',NULL,NULL)`, f.owner, foreign)
 			ck.NoError(err)
 
 			// Real Connect encoding and the daemon's route composer/auth middleware:
@@ -122,10 +122,10 @@ func TestMemoryRenderSkipsMalformedAndOversizedIdentity(t *testing.T) {
 	f := memoryBlockFixture(t)
 	ck := assert.NewAborting(t)
 	ctx := t.Context()
-	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta) VALUES
- ($1,'projects.bad-shape','identity','','{"dirs":"do not leak malformed text"}'),
- ($1,'projects.oversized','identity','',jsonb_build_object('dirs',jsonb_build_array(repeat('peer secret',100000)))),
- ($1,'projects.good','identity','','{"dirs":["*:/working"]}')`, f.owner)
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,meta) VALUES
+ ($1,'projects.bad-shape.identity','','{"dirs":"do not leak malformed text"}'),
+ ($1,'projects.oversized.identity','',jsonb_build_object('dirs',jsonb_build_array(repeat('peer secret',100000)))),
+ ($1,'projects.good.identity','','{"dirs":["*:/working"]}')`, f.owner)
 	ck.NoError(err)
 	out, match, err := f.ctrl.renderMemoryBlock(ctx, f.owner, projectctx.Facts{Cwd: "/working"}, nil, nil, memoryRenderProfile{TopLevel: true})
 	ck.NoError(err)
@@ -147,11 +147,11 @@ func TestMemoryRenderMalformedRemote(t *testing.T) {
 	f := memoryBlockFixture(t)
 	ctx := t.Context()
 	actor := recall.Actor{Kind: recall.ActorHuman, OwnerUserID: f.owner}
-	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta)
-	VALUES ($1,'projects.remote-policy','identity','','{"remotes":["org/nested/linked"]}')`, f.owner)
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,meta)
+	VALUES ($1,'projects.remote-policy.identity','','{"remotes":["org/nested/linked"]}')`, f.owner)
 	ck.NoError(err)
 	_, err = f.ctrl.recall.st.PutMemory(recall.WithActor(ctx, actor), f.owner, recall.Memory{
-		Path: "projects.remote-policy.auto-load", Name: "rule", Body: "linked remote instructions",
+		Path: "projects.remote-policy.auto-load.rule", Body: "linked remote instructions",
 	}, recall.PutOpts{})
 	ck.NoError(err)
 

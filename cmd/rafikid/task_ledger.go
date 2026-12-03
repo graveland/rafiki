@@ -49,8 +49,8 @@ func (c *Controller) publishTaskTreeChange(writerChildID string, n tasks.Notice)
 	for _, t := range n.Tasks {
 		c.publishTreeChange(recall.Change{
 			Kind: "task", OwnerUserID: n.Ledger.OwnerUserID,
-			Path: n.Ledger.Scope + ".tasks." + t.Handle, Name: t.Name,
-			Op: n.Kind, WriterChildID: writerChildID, FirstLine: recall.ChangeFirstLine(t.Content), At: at,
+			Path: n.Ledger.Scope + ".tasks." + t.Handle,
+			Op:   n.Kind, WriterChildID: writerChildID, FirstLine: recall.ChangeFirstLine(t.Content), At: at,
 		})
 	}
 }

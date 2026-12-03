@@ -228,16 +228,16 @@ func TestMemoryLifecycleAdmission(t *testing.T) {
 	ck.NoError(err)
 	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "note", "human-live-body")
 	putRecallMemory(t, h.c, h.ctx, h.other, lifecyclePath, "note", "other-live-body")
-	_, err = h.c.PutMemory(h.ctx, authorize(child, connect.NewRequest(&pb.PutMemoryRequest{Path: "user.notes", Name: "ordinary", Body: "ordinary child write"})))
+	_, err = h.c.PutMemory(h.ctx, authorize(child, connect.NewRequest(&pb.PutMemoryRequest{Path: "user.notes.ordinary", Body: "ordinary child write"})))
 	ck.NoError(err)
 	controlProposal := "protected-control-" + uniqueSuffix()
-	putReq := &pb.PutMemoryRequest{Path: lifecyclePath, Name: "note", Body: controlProposal}
-	delReq := &pb.DeleteMemoryRequest{Path: lifecyclePath, Name: "note"}
+	putReq := &pb.PutMemoryRequest{Path: lifecyclePath + ".note", Body: controlProposal}
+	delReq := &pb.DeleteMemoryRequest{Path: lifecyclePath + ".note"}
 	_, err = h.c.PutMemory(h.ctx, connect.NewRequest(putReq))
 	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%v", err)
 	_, err = h.c.DeleteMemory(h.ctx, connect.NewRequest(delReq))
 	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%v", err)
-	_, err = h.c.MoveMemory(h.ctx, connect.NewRequest(&pb.MoveMemoryRequest{FromPath: lifecyclePath, FromName: "note", ToPath: "user.notes", ToName: "escaped"}))
+	_, err = h.c.MoveMemory(h.ctx, connect.NewRequest(&pb.MoveMemoryRequest{FromPath: lifecyclePath + ".note", ToPath: "user.notes.escaped"}))
 	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%v", err)
 	ck.Len(h.pending(t, h.token), 0)
 	checkChildPending := func(wantDelete bool) *pb.PendingMemory {
@@ -262,7 +262,7 @@ func TestMemoryLifecycleAdmission(t *testing.T) {
 	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, del.Msg.GetReviewDisposition())
 	h.reject(t, checkChildPending(true))
 
-	ordinary, err := h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: "user.notes", Name: "ordinary"})))
+	ordinary, err := h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: "user.notes.ordinary"})))
 	ck.NoError(err)
 	ordinaryID := ordinary.Msg.GetMemory().GetId()
 	for _, caller := range []string{"", child} {
@@ -273,14 +273,14 @@ func TestMemoryLifecycleAdmission(t *testing.T) {
 		_, err = h.c.DeleteMemories(h.ctx, authorize(caller, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: []string{ordinaryID}, LiftCaps: new(true)})))
 		ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%v", err)
 	}
-	_, err = h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: "user.moved", Name: "ordinary"})))
+	_, err = h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: "user.moved.ordinary"})))
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
 	// The owner-bound child must succeed lift-free on the same unchanged ID.
 	deleted, err := h.c.DeleteMemories(h.ctx, authorize(child, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: []string{ordinaryID}, LiftCaps: new(false)})))
 	ck.NoError(err)
 	ck.Eq(int32(1), deleted.Msg.GetDeleted())
 	// A user token identifies an agent on MCP, but a human on Control.
-	mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "memory_put", map[string]any{"path": lifecyclePath, "name": "note", "body": "top-level proposal"})
+	mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "memory_put", map[string]any{"path": lifecyclePath + ".note", "body": "top-level proposal"})
 	p := h.onePending(t)
 	ck.Eq(pb.MemoryActorKind_MEMORY_ACTOR_KIND_TOP_LEVEL_AGENT, p.GetPendingByKind())
 	ck.Eq("human-live-body", p.GetLiveBody())
@@ -300,7 +300,7 @@ func TestMemoryLifecycleAdmission(t *testing.T) {
 	}
 	_, err = h.approve(h.other, p)
 	memoryReason(t, err, protocol.ErrMemoryStaleReview)
-	_, err = h.c.VerifyMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.VerifyMemoryRequest{Path: lifecyclePath, Name: "note"})))
+	_, err = h.c.VerifyMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.VerifyMemoryRequest{Path: lifecyclePath + ".note"})))
 	memoryReason(t, err, protocol.ErrMemoryPendingLocked)
 	ids := make([]string, 26)
 	for i := range ids {
@@ -449,7 +449,7 @@ func TestMemoryLifecycleAdmissionMountedBulk(t *testing.T) {
 	h := newLifecycleHarness(t)
 	ck := assert.NewAborting(t)
 	putRecallMemory(t, h.c, h.ctx, h.token, "user.notes", "lift", "ordinary named lift positive")
-	row, err := h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: "user.notes", Name: "lift"})))
+	row, err := h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: "user.notes.lift"})))
 	ck.NoError(err)
 	id := row.Msg.GetMemory().GetId()
 	_, err = h.c.DeleteMemories(h.ctx, connect.NewRequest(&pb.DeleteMemoriesRequest{Ids: []string{id}, LiftCaps: new(false)}))
@@ -476,12 +476,12 @@ func TestMemoryLifecycleAdmissionHumanProtectedMoveDelete(t *testing.T) {
 	const source, dest = "source", "destination"
 	marker := "human-control-move-" + uniqueSuffix()
 	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, source, marker)
-	moved, err := h.c.MoveMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.MoveMemoryRequest{FromPath: lifecyclePath, FromName: source, ToPath: lifecyclePath, ToName: dest})))
+	moved, err := h.c.MoveMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.MoveMemoryRequest{FromPath: lifecyclePath + "." + source, ToPath: lifecyclePath + "." + dest})))
 	ck.NoError(err)
 	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_UNSPECIFIED, moved.Msg.GetReviewDisposition())
 	ck.Eq(marker, moved.Msg.GetMemory().GetBody())
 	get := func(name string) (*connect.Response[pb.GetMemoryResponse], error) {
-		return h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: lifecyclePath, Name: name})))
+		return h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: lifecyclePath + "." + name})))
 	}
 	_, err = get(source)
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(err))
@@ -490,7 +490,7 @@ func TestMemoryLifecycleAdmissionHumanProtectedMoveDelete(t *testing.T) {
 	ck.Eq(marker, live.Msg.GetMemory().GetBody())
 	ck.Len(h.pending(t, h.token), 0)
 	ck.StrContains(h.block(t, h.spawn(t, h.token, "claude")).Body, marker)
-	deleted, err := h.c.DeleteMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.DeleteMemoryRequest{Path: lifecyclePath, Name: dest})))
+	deleted, err := h.c.DeleteMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.DeleteMemoryRequest{Path: lifecyclePath + "." + dest})))
 	ck.NoError(err)
 	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_UNSPECIFIED, deleted.Msg.GetReviewDisposition())
 	_, err = get(dest)
@@ -529,7 +529,7 @@ func TestMemoryLifecycleFreshResume(t *testing.T) {
 			ck.NotEq("", childToken)
 			child := mcpConnect(t, h.d.proxyURL, childToken)
 			put := func(name, body string) {
-				mcpOK(t, child, "memory_put", map[string]any{"path": lifecyclePath, "name": name, "body": body})
+				mcpOK(t, child, "memory_put", map[string]any{"path": lifecyclePath + "." + name, "body": body})
 			}
 			put("note", approved)
 			p := h.onePending(t)
@@ -640,14 +640,14 @@ func TestMemoryLifecycleFreshResume(t *testing.T) {
 			ck.StrContains(resumed, old.Body)
 			ck.NotStrContains(resumed, approved)
 			ck.EqDeep(old, h.block(t, snapshot))
-			mcpOK(t, child, "memory_delete", map[string]any{"path": lifecyclePath, "name": "note"})
+			mcpOK(t, child, "memory_delete", map[string]any{"path": lifecyclePath + ".note"})
 			del := h.onePending(t)
 			ck.True(del.GetPendingDelete())
 			ck.Eq(approved, del.GetLiveBody())
 			check(spawn(h.token, "claude"))
 			_, err = h.approve(h.token, del)
 			ck.NoError(err)
-			_, err = h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: lifecyclePath, Name: "note"})))
+			_, err = h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: lifecyclePath + ".note"})))
 			ck.Eq(connect.CodeNotFound, connect.CodeOf(err))
 			ck.NotStrContains(h.block(t, spawn(h.token, "claude")).Body, approved)
 			put("placeholder", "unpublished proposal")
@@ -714,7 +714,7 @@ func TestMemoryLifecycleFreshResumeAfterRestart(t *testing.T) {
 			ck := assert.NewAborting(t)
 			h := newLifecycleHarness(t)
 			marker := "restart-approved-" + uniqueSuffix()
-			mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "memory_put", map[string]any{"path": lifecyclePath, "name": "note", "body": marker})
+			mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "memory_put", map[string]any{"path": lifecyclePath + ".note", "body": marker})
 			_, err := h.approve(h.token, h.onePending(t))
 			ck.NoError(err)
 			child := h.spawn(t, h.token, "claude", func(r *pb.SpawnRequest) { r.AppendSystemPrompt = "restart operator appendix" })
@@ -773,7 +773,7 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "note", live)
 	sess := mcpConnect(t, h.d.proxyURL, h.token)
 	stage := func() {
-		mcpOK(t, sess, "memory_put", map[string]any{"path": lifecyclePath, "name": "note", "body": proposed})
+		mcpOK(t, sess, "memory_put", map[string]any{"path": lifecyclePath + ".note", "body": proposed})
 	}
 	ctx, cancel := context.WithTimeout(h.ctx, 35*time.Second)
 	defer cancel()
@@ -832,7 +832,7 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 	ck.StrContains(byID(first), live)
 	ck.NotStrContains(byID(first), proposed)
 	// Pending deletion keeps the live id and does not emit a watch event.
-	mcpOK(t, sess, "memory_delete", map[string]any{"path": lifecyclePath, "name": "note"})
+	mcpOK(t, sess, "memory_delete", map[string]any{"path": lifecyclePath + ".note"})
 	del := h.onePending(t)
 	ck.True(del.GetPendingDelete())
 	ck.Eq(first.GetId(), del.GetId())
@@ -867,7 +867,7 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 		t.Helper()
 		for _, stream := range []*connect.ServerStreamForClient[pb.TreeChange]{humanStream, childStream} {
 			ck.True(stream.Receive(), "stream ended: %v", stream.Err())
-			ck.Eq(name, stream.Msg().GetName())
+			ck.Eq(name, recall.Leaf(stream.Msg().GetPath()))
 			ck.Eq(line, stream.Msg().GetFirstLine())
 		}
 	}
@@ -893,13 +893,13 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 		t.Fatalf("no child inbox memory event for %s", want)
 		return nil
 	}
-	barrierKey := lifecyclePath + "/watch-barrier"
+	barrierKey := lifecyclePath + ".watch-barrier"
 	ck.EqDeep([]string{barrierKey}, inboxKeys(barrierKey))
 	ack, err := h.approve(h.token, second)
 	ck.NoError(err)
 	ck.Eq(proposed, ack.Msg.GetMemory().GetBody())
 	next("note", proposed)
-	noteKey := lifecyclePath + "/note"
+	noteKey := lifecyclePath + ".note"
 	ck.EqDeep([]string{barrierKey, noteKey}, inboxKeys(noteKey))
 	ck.StrContains(byID(second), proposed)
 	search(1)
@@ -922,7 +922,7 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 	ck.Eq(model, embedding())
 	// Approving a delete publishes the tombstone; staging it must retain
 	// both live text and the installed vector until the review commits.
-	mcpOK(t, sess, "memory_delete", map[string]any{"path": lifecyclePath, "name": "note"})
+	mcpOK(t, sess, "memory_delete", map[string]any{"path": lifecyclePath + ".note"})
 	approvedDelete := h.onePending(t)
 	ck.True(approvedDelete.GetPendingDelete())
 	ck.StrContains(byID(approvedDelete), proposed)
@@ -930,7 +930,7 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 	search(1)
 	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "before-delete", "deletion barrier")
 	next("before-delete", "deletion barrier")
-	deleteBarrierKey := lifecyclePath + "/before-delete"
+	deleteBarrierKey := lifecyclePath + ".before-delete"
 	ck.EqDeep([]string{barrierKey, noteKey, deleteBarrierKey}, inboxKeys(deleteBarrierKey))
 	_, err = h.approve(h.token, approvedDelete)
 	ck.NoError(err)
@@ -952,9 +952,9 @@ func TestMemoryLifecycleAdmissionMixedWriter(t *testing.T) {
 	h := newLifecycleHarness(t, "RAFIKI_DISABLE_MEMORY_AUTOLOAD=1")
 	const live, proposal, overwritten = "guarded synthetic text", "pending synthetic text", "preguard synthetic text"
 	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "note", live)
-	mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "memory_put", map[string]any{"path": lifecyclePath, "name": "note", "body": proposal})
+	mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "memory_put", map[string]any{"path": lifecyclePath + ".note", "body": proposal})
 	p := h.onePending(t)
-	_, err := h.c.PutMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.PutMemoryRequest{Path: lifecyclePath, Name: "note", Body: overwritten})))
+	_, err := h.c.PutMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.PutMemoryRequest{Path: lifecyclePath + ".note", Body: overwritten})))
 	memoryReason(t, err, protocol.ErrMemoryPendingLocked)
 	before, err := h.c.RenderMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.RenderMemoryRequest{})))
 	ck.NoError(err)
@@ -966,10 +966,10 @@ func TestMemoryLifecycleAdmissionMixedWriter(t *testing.T) {
 	// these SQL statements, not an old daemon. Rendering stays disabled.
 	const changed = `(m.body, m.meta, m.valid_until) IS DISTINCT FROM (excluded.body, excluded.meta, excluded.valid_until)`
 	tag, err := h.pool.Exec(h.ctx, `INSERT INTO conversations.memory AS m
- (owner_user_id, path, name, body, meta, valid_until, verified_at, version,
+ (owner_user_id, path, body, meta, valid_until, verified_at, version,
   updated_by_child_id, updated_by_conversation_id)
- VALUES ($1::uuid, $2::ltree, $3, $4, $5::jsonb, $6, now(), $7, nullif($8, ''), nullif($9, '')::uuid)
- ON CONFLICT (owner_user_id, path, name) WHERE deleted_at IS NULL DO UPDATE SET
+ VALUES ($1::uuid, $2::ltree, $3, $4::jsonb, $5, now(), $6, nullif($7, ''), nullif($8, '')::uuid)
+ ON CONFLICT (owner_user_id, path) WHERE deleted_at IS NULL DO UPDATE SET
  body = excluded.body, meta = excluded.meta, valid_until = excluded.valid_until,
  version = CASE WHEN `+changed+` THEN m.version + 1 ELSE m.version END,
  updated_at = CASE WHEN `+changed+` THEN now() ELSE m.updated_at END,
@@ -978,7 +978,7 @@ func TestMemoryLifecycleAdmissionMixedWriter(t *testing.T) {
  updated_by_conversation_id = CASE WHEN `+changed+` THEN excluded.updated_by_conversation_id ELSE m.updated_by_conversation_id END,
  embedding = CASE WHEN m.body IS DISTINCT FROM excluded.body THEN NULL ELSE m.embedding END,
  embedding_model = CASE WHEN m.body IS DISTINCT FROM excluded.body THEN NULL ELSE m.embedding_model END`,
-		h.owner, lifecyclePath, "note", overwritten, "{}", nil, 1, "", "")
+		h.owner, lifecyclePath+".note", overwritten, "{}", nil, 1, "", "")
 	ck.NoError(err)
 	ck.Eq(int64(1), tag.RowsAffected())
 	now := h.onePending(t)
@@ -988,18 +988,18 @@ func TestMemoryLifecycleAdmissionMixedWriter(t *testing.T) {
 	memoryReason(t, err, protocol.ErrMemoryStaleReview)
 	// The same old store's verify and delete mutations (memoryKey expanded;
 	// omit verify's RETURNING projection, which does not affect the write).
-	const oldKey = `owner_user_id = $1::uuid AND path = $2::ltree AND name = $3 AND deleted_at IS NULL`
-	_, err = h.c.VerifyMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.VerifyMemoryRequest{Path: lifecyclePath, Name: "note"})))
+	const oldKey = `owner_user_id = $1::uuid AND path = $2::ltree AND deleted_at IS NULL`
+	_, err = h.c.VerifyMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.VerifyMemoryRequest{Path: lifecyclePath + ".note"})))
 	memoryReason(t, err, protocol.ErrMemoryPendingLocked)
 	var priorVerify time.Time
-	ck.NoError(h.pool.QueryRow(h.ctx, `SELECT verified_at FROM conversations.memory WHERE `+oldKey, h.owner, lifecyclePath, "note").Scan(&priorVerify))
-	tag, err = h.pool.Exec(h.ctx, `UPDATE conversations.memory SET verified_at = now() WHERE `+oldKey, h.owner, lifecyclePath, "note")
+	ck.NoError(h.pool.QueryRow(h.ctx, `SELECT verified_at FROM conversations.memory WHERE `+oldKey, h.owner, lifecyclePath+".note").Scan(&priorVerify))
+	tag, err = h.pool.Exec(h.ctx, `UPDATE conversations.memory SET verified_at = now() WHERE `+oldKey, h.owner, lifecyclePath+".note")
 	ck.NoError(err)
 	ck.Eq(int64(1), tag.RowsAffected())
 	var newVerify time.Time
-	ck.NoError(h.pool.QueryRow(h.ctx, `SELECT verified_at FROM conversations.memory WHERE `+oldKey, h.owner, lifecyclePath, "note").Scan(&newVerify))
+	ck.NoError(h.pool.QueryRow(h.ctx, `SELECT verified_at FROM conversations.memory WHERE `+oldKey, h.owner, lifecyclePath+".note").Scan(&newVerify))
 	ck.True(newVerify.After(priorVerify))
-	_, err = h.pool.Exec(h.ctx, `UPDATE conversations.memory SET deleted_at = now() WHERE `+oldKey, h.owner, lifecyclePath, "note")
+	_, err = h.pool.Exec(h.ctx, `UPDATE conversations.memory SET deleted_at = now() WHERE `+oldKey, h.owner, lifecyclePath+".note")
 	// This old delete hits the new CHECK; the upsert and verify did not.
 	var pgErr *pgconn.PgError
 	ck.True(errors.As(err, &pgErr), "old delete should hit the pending metadata check: %v", err)
@@ -1027,7 +1027,7 @@ func TestMemoryLifecycleTaskRename(t *testing.T) {
 		const decision = "committed task decision"
 		mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "task_update", map[string]any{"ledger": from, "changes": []map[string]any{{"handle": original.GetHandle(), "status": "completed", "resolution": decision}}})
 		get := func(path string) (*connect.Response[pb.GetMemoryResponse], error) {
-			return h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: path + ".tasks." + original.GetHandle(), Name: "resolution"})))
+			return h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: path + ".tasks." + original.GetHandle() + ".resolution"})))
 		}
 		old, err := get(from)
 		ck.NoError(err)
@@ -1121,7 +1121,7 @@ func TestMemoryLifecycleTaskRename(t *testing.T) {
 		ck.NoError(err)
 		ck.Eq(int64(26), restored.Msg.GetRestored())
 		for i := range 26 {
-			row, err := h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: path, Name: fmt.Sprintf("row-%d", i)})))
+			row, err := h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: path + "." + fmt.Sprintf("row-%d", i)})))
 			ck.NoError(err)
 			ck.Eq(fmt.Sprintf("scratch note %d", i), row.Msg.GetMemory().GetBody())
 		}
@@ -1136,7 +1136,7 @@ func TestMemoryLifecycleTaskRenameRestoreAsConsumed(t *testing.T) {
 	marker := "restore-as-" + uniqueSuffix()
 	get := func(path, name string) (*connect.Response[pb.GetMemoryResponse], error) {
 		t.Helper()
-		return h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: path, Name: name})))
+		return h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: path + "." + name})))
 	}
 	putRecallMemory(t, h.c, h.ctx, h.token, srcPath, srcName, marker)
 	putRecallMemory(t, h.c, h.ctx, h.token, srcPath, controlName, "same-key body")
@@ -1176,7 +1176,7 @@ func TestMemoryLifecycleTaskRenameRestoreAsConsumed(t *testing.T) {
 		t.Helper()
 		return h.c.RestoreMemory(h.ctx, authorize(h.token, connect.NewRequest(req)))
 	}
-	as := &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_BatchId{BatchId: batch}, SelectedIds: []string{srcID}, RestoreAsPath: new(dstPath), RestoreAsName: new(dstName)}
+	as := &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_BatchId{BatchId: batch}, SelectedIds: []string{srcID}, RestoreAsPath: new(dstPath + "." + dstName)}
 	restored, err := restore(as)
 	ck.NoError(err)
 	ck.Eq(int64(1), restored.Msg.GetRestored())
@@ -1211,7 +1211,7 @@ func TestMemoryLifecycleTaskRenameRestoreAsConsumed(t *testing.T) {
 	ck.Eq("same-key body", same.Msg.GetMemory().GetBody())
 	checkTrash()
 	// Even without a live destination the original can never restore again.
-	_, err = h.c.DeleteMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.DeleteMemoryRequest{Path: dstPath, Name: dstName})))
+	_, err = h.c.DeleteMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.DeleteMemoryRequest{Path: dstPath + "." + dstName})))
 	ck.NoError(err)
 	_, err = restore(as)
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
@@ -1255,7 +1255,7 @@ func TestMemoryLifecycleAdmissionPreflight(t *testing.T) {
 		ck.Eq(want, got, "migration state (max, versions 84/85, pending column, task index)")
 	}
 	legacy := migrationState{max: 83}
-	current := migrationState{max: 85, v84: true, v85: true, pendingColumn: true, assigneeIndex: true}
+	current := migrationState{max: 86, v84: true, v85: true, pendingColumn: true, assigneeIndex: true}
 	// Recreate the contiguous legacy schema in reverse migration order, with
 	// no daemon/renderers ever started. Only this scratch fixture rewrites
 	// migration bookkeeping; a down file alone does not update it.
@@ -1269,6 +1269,7 @@ func TestMemoryLifecycleAdmissionPreflight(t *testing.T) {
 			version int
 			file    string
 		}{
+			{86, "0086_memory_single_ltree_path.down.sql"},
 			{85, "0085_unfinished_task_assignees.down.sql"},
 			{84, "0084_memory_lifecycle.down.sql"},
 		} {
@@ -1313,7 +1314,7 @@ func TestMemoryLifecycleAdmissionPreflight(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			class := recall.ClassifyKey(tc.path, tc.name)
+			class := recall.ClassifyKey(tc.path + "." + tc.name)
 			var expiring, instructions, anchors int64
 			ck.NoError(pool.QueryRow(ctx, query).Scan(&expiring, &instructions, &anchors))
 			wantCount := func(match bool) int64 {
@@ -1362,21 +1363,21 @@ func TestMemoryLifecycleAdmissionTaskResolutionClass(t *testing.T) {
 	ck.NoError(err)
 	ck.Len(added.Msg.GetTasks(), 1)
 	task := added.Msg.GetTasks()[0]
-	// The dangerous key would be projects.tasks.auto-load/<name>. The
+	// The dangerous key would be projects.tasks.auto-load.resolution. The
 	// caller can name a task auto-load but cannot choose its path handle.
 	ck.Eq("1", task.GetHandle())
 	path := ledger + ".tasks." + task.GetHandle()
-	ck.Eq(recall.KeyOrdinary, recall.ClassifyKey(path, "resolution"))
+	ck.Eq(recall.KeyOrdinary, recall.ClassifyKey(path+".resolution"))
 	sess := mcpConnect(t, h.d.proxyURL, h.token)
 	update := func(handle string) map[string]any {
 		return map[string]any{"ledger": ledger, "changes": []map[string]any{{"handle": handle, "status": "completed", "resolution": "synthetic ordinary resolution"}}}
 	}
 	mcpOK(t, sess, "task_update", update("auto-load"))
-	mem, err := h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: path, Name: "resolution"})))
+	mem, err := h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: path + ".resolution"})))
 	ck.NoError(err)
 	ck.Eq("synthetic ordinary resolution", mem.Msg.GetMemory().GetBody())
 	ck.Len(h.pending(t, h.token), 0)
-	_, err = h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: "projects.tasks.auto-load", Name: "resolution"})))
+	_, err = h.c.GetMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.GetMemoryRequest{Path: "projects.tasks.auto-load.resolution"})))
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(err))
 	_, err = h.c.AddTasks(h.ctx, authorize(h.token, connect.NewRequest(&pb.AddTasksRequest{Ledger: "projects.demo.auto-load", Items: []*pb.NewTaskItem{{Content: "refused protected ledger"}}})))
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "%v", err)
@@ -1384,7 +1385,7 @@ func TestMemoryLifecycleAdmissionTaskResolutionClass(t *testing.T) {
 
 func memoryGetTurns(t *testing.T) string {
 	t.Helper()
-	const tool = `{"id":"tool","type":"message","role":"assistant","model":"claude-x","stop_reason":"tool_use","content":[{"type":"tool_use","id":"memory-tool","name":"memory_get","input":{"path":"user.notes","name":"ordinary"}}],"usage":{"input_tokens":10,"output_tokens":4}}`
+	const tool = `{"id":"tool","type":"message","role":"assistant","model":"claude-x","stop_reason":"tool_use","content":[{"type":"tool_use","id":"memory-tool","name":"memory_get","input":{"path":"user.notes.ordinary"}}],"usage":{"input_tokens":10,"output_tokens":4}}`
 	const done = `{"id":"done","type":"message","role":"assistant","model":"claude-x","stop_reason":"end_turn","content":[{"type":"text","text":"fundi memory done"}],"usage":{"input_tokens":10,"output_tokens":4}}`
 	path := filepath.Join(t.TempDir(), "memory-turns.ndjson")
 	assert.NewAborting(t).NoError(os.WriteFile(path, []byte(tool+"\n"+done+"\n"), 0600))
@@ -1425,7 +1426,7 @@ func TestMemoryLifecyclePreviewHook(t *testing.T) {
 	ck := assert.NewAborting(t)
 	h := newLifecycleHarness(t)
 	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "note", "approved hook marker")
-	mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "memory_put", map[string]any{"path": lifecyclePath, "name": "note", "body": "unapproved hook marker"})
+	mcpOK(t, mcpConnect(t, h.d.proxyURL, h.token), "memory_put", map[string]any{"path": lifecyclePath + ".note", "body": "unapproved hook marker"})
 	before := h.onePending(t)
 	dir := t.TempDir()
 	run := func(args ...string) ([]byte, error) {

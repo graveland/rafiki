@@ -51,7 +51,7 @@ func TestDBMemoryReentryCommand(t *testing.T) {
 	a.NoError(err)
 	a.StrContains(out, "Rendering was not enabled")
 	_, err = db.Exec(t.Context(), `WITH owner AS (INSERT INTO conversations.users(username,token_sha256) VALUES ('reentry','test') RETURNING id)
- INSERT INTO conversations.memory(owner_user_id,path,name,body) SELECT id,'user.auto-load','private-key','private-body' FROM owner`)
+ INSERT INTO conversations.memory(owner_user_id,path,body) SELECT id,'user.auto-load.private-key','private-body' FROM owner`)
 	a.NoError(err)
 	out, err = run("check", path, "--sha256", sha)
 	a.ErrorContains(err, "every difference has explicit owner review")

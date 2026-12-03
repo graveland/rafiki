@@ -35,7 +35,7 @@ func (m watchMatches) Match(context.Context, string, string) ([]string, error) {
 }
 
 func fixtureChange() recall.Change {
-	return recall.Change{Kind: "memory", OwnerUserID: "u1", Path: "p.q", Name: "n", Op: "put", WriterChildID: "c_w1", FirstLine: "first", At: time.Now()}
+	return recall.Change{Kind: "memory", OwnerUserID: "u1", Path: "p.q.n", Op: "put", WriterChildID: "c_w1", FirstLine: "first", At: time.Now()}
 }
 
 func TestWatchDeliversToMatchingChildNotWriter(t *testing.T) {
@@ -151,7 +151,7 @@ func TestRecallRuntimeStoreIsObserved(t *testing.T) {
 	defer stop()
 	caller := server.WithIdentity(ctx, &server.Identity{UserID: owner, Via: server.ProvenanceUser})
 	adapter := connectRecall{c: c}
-	m := recall.Memory{Path: "project", Name: "n", Body: "user write"}
+	m := recall.Memory{Path: "project.n", Body: "user write"}
 	_, err := adapter.PutMemory(caller, m, recall.PutOpts{})
 	ck.NoError(err)
 	_, err = adapter.PutMemory(caller, m, recall.PutOpts{})
@@ -159,7 +159,7 @@ func TestRecallRuntimeStoreIsObserved(t *testing.T) {
 	binding := newRecallBinding(c, users.Identity{UserID: owner}, "c_writer")
 	tool, err := (tools.MemoryPutBlueprint{}).Materialize(tools.ToolOpts{Recall: binding})
 	ck.NoError(err)
-	_, err = tool.Execute(ctx, tools.ToolInput(`{"path":"project","name":"n","body":"child write"}`))
+	_, err = tool.Execute(ctx, tools.ToolInput(`{"path":"project.n","body":"child write"}`))
 	ck.NoError(err)
 	ck.Len(sub.changes, 2, "verification-only upsert does not notify")
 	first, second := <-sub.changes, <-sub.changes
@@ -249,7 +249,7 @@ func TestWatchTreeMountedSubtreeRecipients(t *testing.T) {
 			_ = stream.ResponseHeader()
 
 			ch := fixtureChange()
-			ch.Op, ch.Path, ch.Name, ch.OwnerUserID = recall.OpDeleteTree, "child.legacy-name", "", "u2"
+			ch.Op, ch.Path, ch.OwnerUserID = recall.OpDeleteTree, "child.legacy-name", "u2"
 			c.publishTreeChange(ch) // Foreign owner, same root.
 			ch.OwnerUserID = "u1"
 			ch.Path = prefix + "x" // Adjacent label, not a subtree overlap.
@@ -266,7 +266,6 @@ func TestWatchTreeMountedSubtreeRecipients(t *testing.T) {
 			ck.Eq(ch.Path, stream.Msg().GetPath())
 			ck.Eq(recall.OpDeleteTree, stream.Msg().GetOp())
 			ck.Eq("", stream.Msg().GetFirstLine(), "foreign owner must not be delivered")
-			ck.Eq("", stream.Msg().GetName())
 		})
 	}
 }
@@ -328,7 +327,7 @@ func TestWatchObservedWritesReachWorkerAndInbox(t *testing.T) {
 		clk.Advance(6 * time.Second)
 	}
 	for _, name := range []string{"first", "second"} {
-		_, err := adapter.PutMemory(caller, recall.Memory{Path: watched, Name: name, Body: name}, recall.PutOpts{})
+		_, err := adapter.PutMemory(caller, recall.Memory{Path: watched + "." + name, Body: name}, recall.PutOpts{})
 		ck.NoError(err)
 		awaitPush()
 	}
@@ -361,7 +360,7 @@ func TestWatchAnchorNeverReachesChildQueueOrInbox(t *testing.T) {
 	c.watchQueue = make(chan recall.Change, 4)
 	c.watches = watchMatches{children: []string{"c_w2"}}
 	anchor := fixtureChange()
-	anchor.Path, anchor.Name, anchor.FirstLine = "projects.demo", "identity", "private anchor preview"
+	anchor.Path, anchor.FirstLine = "projects.demo.identity", "private anchor preview"
 	c.publishTreeChange(anchor)
 	ck.Len(c.watchQueue, 0, "anchor must never enter shared child watch queue")
 	c.deliverMemoryWatch(t.Context(), anchor)
@@ -370,7 +369,7 @@ func TestWatchAnchorNeverReachesChildQueueOrInbox(t *testing.T) {
 	// The matching child still receives ordinary events below the same project;
 	// never use a broad projects.* filter for individual rows.
 	recall.ObserveMemoryTreeDeletion(c.publishTreeChange, anchor.OwnerUserID, anchor.Path, anchor.WriterChildID, 2, []recall.MemoryKey{
-		{Path: anchor.Path, Name: anchor.Name}, {Path: anchor.Path, Name: "note"},
+		{Path: anchor.Path}, {Path: "projects.demo.note"},
 	})
 	ck.Len(c.watchQueue, 1, "only the ordinary member reaches the worker")
 	c.deliverMemoryWatch(t.Context(), <-c.watchQueue)
@@ -378,7 +377,7 @@ func TestWatchAnchorNeverReachesChildQueueOrInbox(t *testing.T) {
 	ck.Len(capture.batches(), 1)
 	ck.EqDiff([]string{"memory delete projects.demo/note by c_w1: "}, capture.batches()[0].fragments)
 	aggregate := anchor
-	aggregate.Name, aggregate.FirstLine, aggregate.Op = "", "", recall.OpDeleteTree
+	aggregate.FirstLine, aggregate.Op = "", recall.OpDeleteTree
 	c.publishTreeChange(aggregate)
 	ck.Len(c.watchQueue, 0, "even an empty subtree notice reveals an anchor-only deletion")
 }

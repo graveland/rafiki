@@ -28,12 +28,12 @@ func TestMemoryBlockDarajaMapsAdmittedMachineAndResolvedWorkdir(t *testing.T) {
 	const machine = "bound-machine"
 	const requested = "/remote/alias"
 	const resolved = "/native/workdir/sub"
-	_, err := f.pool.Exec(t.Context(), `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta) VALUES
- ($1,'projects.admitted','identity','anchor','{"dirs":["bound-machine:/native/workdir"]}'),
- ($1,'projects.wildcard','identity','anchor','{"dirs":["*:/native/workdir"]}'),
- ($1,'projects.peer','identity','anchor','{"dirs":["untrusted-peer:/native/workdir/sub"]}'),
- ($1,'projects.id','identity','anchor','{"dirs":["launch-executor:/native/workdir/sub"]}'),
- ($1,'projects.requested','identity','anchor','{"dirs":["*:/remote/alias"]}')`, f.owner)
+	_, err := f.pool.Exec(t.Context(), `INSERT INTO conversations.memory(owner_user_id,path,body,meta) VALUES
+ ($1,'projects.admitted.identity','anchor','{"dirs":["bound-machine:/native/workdir"]}'),
+ ($1,'projects.wildcard.identity','anchor','{"dirs":["*:/native/workdir"]}'),
+ ($1,'projects.peer.identity','anchor','{"dirs":["untrusted-peer:/native/workdir/sub"]}'),
+ ($1,'projects.id.identity','anchor','{"dirs":["launch-executor:/native/workdir/sub"]}'),
+ ($1,'projects.requested.identity','anchor','{"dirs":["*:/remote/alias"]}')`, f.owner)
 	ck.NoError(err)
 	for _, tc := range []struct{ name, label, want string }{{"label", machine, "admitted"}, {"no label", "", "wildcard"}} {
 		t.Run(tc.name, func(t *testing.T) {

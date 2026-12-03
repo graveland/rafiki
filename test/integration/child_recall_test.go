@@ -52,7 +52,7 @@ func authorize[T any](token string, req *connect.Request[T]) *connect.Request[T]
 func recallHitNames(hits []*rafikiv1.RecallHit) []string {
 	names := make([]string, 0, len(hits))
 	for _, h := range hits {
-		names = append(names, h.GetName())
+		names = append(names, recall.Leaf(h.GetPath()))
 	}
 	return names
 }
@@ -62,9 +62,9 @@ func recallHitNames(hits []*rafikiv1.RecallHit) []string {
 func putRecallMemory(t *testing.T, client rafikiv1connect.ControlClient, ctx context.Context, token, path, name, body string) {
 	t.Helper()
 	_, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.PutMemoryRequest{
-		Path: path, Name: name, Body: body,
+		Path: path + "." + name, Body: body,
 	})))
-	assert.NewAborting(t).NoError(err, "PutMemory(%s/%s) as %s", path, name, token)
+	assert.NewAborting(t).NoError(err, "PutMemory(%s.%s)", path, name)
 }
 
 // createRecallUser mints a user directly in the store, bypassing CreateUser
@@ -273,18 +273,18 @@ func TestChildRecallWritesAreTheOwners(t *testing.T) {
 	putRecallMemory(t, client, ctx, mcpToken, path, name, body)
 
 	_, err := client.PutMemory(ctx, authorize(mcpToken, connect.NewRequest(&rafikiv1.PutMemoryRequest{
-		Path: path, Name: name, Body: strings.Repeat("x", recall.MemoryBodyMaxBytes+1),
+		Path: path + "." + name, Body: strings.Repeat("x", recall.MemoryBodyMaxBytes+1),
 	})))
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "oversized PutMemory is a caller fault")
 	ck.True(strings.Contains(err.Error(), "meta.ref"), "oversized PutMemory suggests a reference: %v", err)
 
 	// The OWNER's credential reads the child's memory back.
-	ownerResp, err := client.GetMemory(ctx, authorize(tokenA, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: path, Name: name})))
+	ownerResp, err := client.GetMemory(ctx, authorize(tokenA, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: path + "." + name})))
 	ck.NoError(err, "owner GetMemory of the child's memory")
 	ck.Eq(body, ownerResp.Msg.GetMemory().GetBody(), "owner GetMemory body")
 
 	// A different user's credential does not.
-	_, err = client.GetMemory(ctx, authorize(tokenB, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: path, Name: name})))
+	_, err = client.GetMemory(ctx, authorize(tokenB, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: path + "." + name})))
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "a different user's GetMemory of the child's memory = %v, want %v", err, connect.CodeNotFound)
 }
 
@@ -393,19 +393,23 @@ func TestMemoryLegacyChildPathsOnControl(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	const legacyPath, name, body = "child.notes", "legacy", "still readable"
-	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, name, body)
- VALUES ($1::uuid, $2::ltree, $3, $4)`, owner, legacyPath, name, body)
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.memory (owner_user_id, path, body)
+ VALUES ($1::uuid, $2::ltree, $3)`, owner, legacyPath+"."+name, body)
 	ck.NoError(err, "seed legacy key")
 
 	client := d.connectClient()
 	get := func(path, name string) (*connect.Response[rafikiv1.GetMemoryResponse], error) {
-		return client.GetMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: path, Name: name})))
+		return client.GetMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: path + "." + name})))
 	}
 	for _, path := range []string{"child", legacyPath} {
-		_, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: path, Name: "new", Body: "invalid destination"})))
+		_, err := client.PutMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: path + ".new", Body: "invalid destination"})))
 		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "new put at %q: %v", path, err)
 		_, err = get(path, "new")
-		ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "refused put created no row at %q: %v", path, err)
+		want := connect.CodeNotFound
+		if path == "child" {
+			want = connect.CodeInvalidArgument
+		}
+		ck.Eq(want, connect.CodeOf(err), "lookup after refused put at %q: %v", path, err)
 	}
 	got, err := get(legacyPath, name)
 	ck.NoError(err, "get legacy key")
@@ -414,7 +418,7 @@ func TestMemoryLegacyChildPathsOnControl(t *testing.T) {
 	ck.NoError(err, "list bare child prefix")
 	ck.Eq(1, len(tree.Msg.GetMemories()), "one legacy entry in tree")
 	ck.Eq(got.Msg.GetMemory().GetId(), tree.Msg.GetMemories()[0].GetId(), "tree includes the legacy key")
-	_, err = client.DeleteMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: legacyPath, Name: name})))
+	_, err = client.DeleteMemory(ctx, authorize(token, connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: legacyPath + "." + name})))
 	ck.NoError(err, "delete legacy key")
 	_, err = get(legacyPath, name)
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "legacy entry tombstoned: %v", err)

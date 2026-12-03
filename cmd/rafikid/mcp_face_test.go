@@ -394,7 +394,7 @@ func mcpQuotaInventory(t *testing.T, token string, actor recall.Actor) []string 
 		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
-	code, _, msgs = mcpPost(t, mux, sid, token, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_get","arguments":{"path":"user.auto-load","name":"rule","actor":"human"}}}`)
+	code, _, msgs = mcpPost(t, mux, sid, token, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_get","arguments":{"path":"user.auto-load.rule","actor":"human"}}}`)
 	c.Eq(http.StatusOK, code)
 	text, isErr := mcpResultText(t, msgs, 3)
 	c.False(isErr)

@@ -22,17 +22,17 @@ func TestMemoryRenderPublishedAndProspective(t *testing.T) {
 	ck := assert.NewAborting(t)
 	other := insertOwnerUser(t, f.pool, "other-preview", true)
 	ctx := t.Context()
-	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,pending_body,pending_by_kind,pending_at,review_generation) VALUES
- ($1,'user.auto-load','keep','published user body',NULL,NULL,NULL,0),
- ($1,'user.auto-load','delete','published until removed','','child_agent',now(),1),
- ($1,'user.auto-load','new','','prospective user body','child_agent',now(),2),
- ($1,'projects.demo.auto-load','change','published project body','prospective project body','top_level_agent',now(),3),
- ($1,'projects.other.auto-load','mismatch','unmatched body',NULL,NULL,NULL,0),
- ($2,'user.auto-load','private','other private body',NULL,NULL,NULL,0)`, f.owner, other)
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,pending_body,pending_by_kind,pending_at,review_generation) VALUES
+ ($1,'user.auto-load.keep','published user body',NULL,NULL,NULL,0),
+ ($1,'user.auto-load.delete','published until removed','','child_agent',now(),1),
+ ($1,'user.auto-load.new','','prospective user body','child_agent',now(),2),
+ ($1,'projects.demo.auto-load.change','published project body','prospective project body','top_level_agent',now(),3),
+ ($1,'projects.other.auto-load.mismatch','unmatched body',NULL,NULL,NULL,0),
+ ($2,'user.auto-load.private','other private body',NULL,NULL,NULL,0)`, f.owner, other)
 	ck.NoError(err)
-	_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,meta) VALUES
- ($1,'projects.demo','identity','not an index hook','{"dirs":["host:/native"]}'),
- ($2,'projects.other','identity','not an index hook','{"dirs":["host:/native"]}')`, f.owner, other)
+	_, err = f.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body,meta) VALUES
+ ($1,'projects.demo.identity','not an index hook','{"dirs":["host:/native"]}'),
+ ($2,'projects.other.identity','not an index hook','{"dirs":["host:/native"]}')`, f.owner, other)
 	ck.NoError(err)
 	s := connectapi.NewServer(nil)
 	s.SetRecallManager(connectRecall{c: f.ctrl})
@@ -92,8 +92,8 @@ func TestMemoryRenderPublishedAndProspective(t *testing.T) {
 	// leaves the live body untouched, approval publishes new bytes, removal
 	// stamps a tombstone. This lane has no write adapter on its branch.
 	_, err = f.pool.Exec(ctx, `UPDATE conversations.memory SET pending_body=NULL,pending_at=NULL,pending_by_kind=NULL,
- body=CASE WHEN name='new' THEN 'prospective user body' ELSE body END,
- deleted_at=CASE WHEN name='delete' THEN now() ELSE deleted_at END
+ body=CASE WHEN path='user.auto-load.new' THEN 'prospective user body' ELSE body END,
+ deleted_at=CASE WHEN path='user.auto-load.delete' THEN now() ELSE deleted_at END
  WHERE owner_user_id=$1 AND pending_body IS NOT NULL`, f.owner)
 	ck.NoError(err)
 	settled := render(f.owner, "all", true, nil)

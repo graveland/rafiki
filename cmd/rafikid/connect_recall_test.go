@@ -72,16 +72,16 @@ func (f *fakeConnectRecallStore) PutMemory(_ context.Context, ownerUserID string
 	return m, nil
 }
 
-func (f *fakeConnectRecallStore) InspectMemory(_ context.Context, _, path, name string) (recall.Memory, error) {
-	return recall.Memory{ID: "m-id", Path: path, Name: name, Body: "body"}, nil
+func (f *fakeConnectRecallStore) InspectMemory(_ context.Context, _, path string) (recall.Memory, error) {
+	return recall.Memory{ID: "m-id", Path: path, Body: "body"}, nil
 }
 
 func (f *fakeConnectRecallStore) MemoryTree(_ context.Context, _, _ string, _ recall.TreeOpts) (recall.TreePage, error) {
 	return recall.TreePage{Rows: f.memories}, nil
 }
 
-func (f *fakeConnectRecallStore) DeleteMemory(_ context.Context, _, path, name string) error {
-	f.deleted = path + "/" + name
+func (f *fakeConnectRecallStore) DeleteMemory(_ context.Context, _, path string) error {
+	f.deleted = path
 	return nil
 }
 
@@ -220,7 +220,7 @@ func TestConnectPutMemoryRecordsWriter(t *testing.T) {
 	c := assert.NewAborting(t)
 	fs := &fakeConnectRecallStore{}
 	m := connectRecallWith(fs)
-	mem := recall.Memory{Path: "proj", Name: "note", Body: "body"}
+	mem := recall.Memory{Path: "proj.note", Body: "body"}
 	childCtx := server.WithIdentity(t.Context(), &server.Identity{UserID: "u-owner", Via: server.ProvenanceChildToken, ChildID: "c_Writer"})
 	_, err := m.PutMemory(context.WithValue(childCtx, tools.ConversationIDKey{}, "conv-id"), mem, recall.PutOpts{})
 	c.NoError(err, "child put")
