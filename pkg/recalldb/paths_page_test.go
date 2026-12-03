@@ -49,12 +49,12 @@ func TestMemoryPathsNodes(t *testing.T) {
 		ck.Eq(path, all[i].Path)
 		ck.False(all[i].UpdatedAt.IsZero())
 	}
-	root, err := st.MemoryPathsPage(ctx, owner, "", recall.PathsOpts{Children: true})
+	root, err := st.MemoryPaths(ctx, owner, "", 1)
 	ck.NoError(err)
-	ck.Len(root.Paths, 1)
-	ck.Eq("p", root.Paths[0].Path)
-	ck.Eq(3, root.Paths[0].Memories)
-	deleted, err := st.DeleteMemoryTree(ctx, owner, "p", new(int32(root.Paths[0].Memories)))
+	ck.Len(root, 1)
+	ck.Eq("p", root[0].Path)
+	ck.Eq(3, root[0].Memories)
+	deleted, err := st.DeleteMemoryTree(ctx, owner, "p", new(int32(root[0].Memories)))
 	ck.NoError(err)
 	ck.Eq(int32(3), deleted.Deleted)
 }
@@ -132,6 +132,31 @@ func TestMemoryPathsPageNodeCap(t *testing.T) {
 	ck.Eq("", last.NextPageToken)
 }
 
+func TestMemoryPathsUnpagedNodeLimit(t *testing.T) {
+	ck := assert.NewAborting(t)
+	st, owner := memoryFixture(t)
+	ctx := humanMemoryContext(t.Context(), owner)
+	_, err := st.pool.Exec(ctx, `INSERT INTO conversations.memory(owner_user_id,path,body)
+        SELECT $1::uuid, ('p.siblings.note_'||n)::ltree, 'body' FROM generate_series(1,$2::int) n`, owner, recall.TreePageLimit)
+	ck.NoError(err)
+	complete, err := st.MemoryPaths(ctx, owner, "p.siblings", 1)
+	ck.NoError(err)
+	ck.Len(complete, recall.TreePageLimit)
+	writeTestMemory(t, st, owner, recall.Memory{Path: "p.siblings.extra", Body: "extra"}, recall.PutOpts{})
+	refused, err := st.MemoryPaths(ctx, owner, "p.siblings", 1)
+	ck.Nil(refused)
+	ck.ErrorIs(err, recall.ErrTreePage)
+	bound := ck.ErrorAs[*recall.MemoryPathsLimitError](err)
+	ck.Eq(recall.TreePageLimit, bound.MaxNodes)
+	ck.Eq(pathsPageBytes, bound.MaxBytes)
+	ck.StrContains(err.Error(), "narrow the prefix, lower depth, or use the paged listing")
+	parent, err := st.MemoryPaths(ctx, owner, "p", 1)
+	ck.NoError(err)
+	ck.Len(parent, 1)
+	ck.Eq("p.siblings", parent[0].Path)
+	ck.Eq(recall.TreePageLimit+1, parent[0].Memories)
+}
+
 func TestMemoryPathsPageByteBudget(t *testing.T) {
 	ck := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
@@ -149,6 +174,17 @@ func TestMemoryPathsPageByteBudget(t *testing.T) {
 	// PostgreSQL build's ltree index limits. Use the production paging path
 	// with a smaller byte budget so a few rows can hit its limits.
 	pathBytes := 128 + 6*len(a)
+	for _, budget := range []int{pathBytes - 1, pathBytes, 2 * pathBytes} {
+		page, err := st.memoryPathListing(humanMemoryContext(ctx, owner), owner, prefix, recall.PathsOpts{Depth: 1}, budget, false)
+		if budget < 2*pathBytes {
+			ck.Eq(budget, ck.ErrorAs[*recall.MemoryPathsLimitError](err).MaxBytes)
+			ck.EqDeep(recall.PathsPage{}, page)
+		} else {
+			ck.NoError(err)
+			ck.Len(page.Paths, 2)
+			ck.Eq("", page.NextPageToken)
+		}
+	}
 	whole, err := st.MemoryPathsPage(humanMemoryContext(ctx, owner), owner, prefix, recall.PathsOpts{Children: true})
 	ck.NoError(err)
 	ck.Len(whole.Paths, 2)

@@ -58,12 +58,24 @@ func pathsPageError(ctx context.Context, err error) error {
 	return err
 }
 
+const pathsPageBytes = treePageBytes - 512 // Envelope and cursor.
+
+// MemoryPaths returns a complete node listing or refuses if it cannot fit in one page.
+func (s *Store) MemoryPaths(ctx context.Context, owner, prefix string, depth int) ([]recall.PathCount, error) {
+	page, err := s.memoryPathListing(ctx, owner, prefix, recall.PathsOpts{Depth: depth}, pathsPageBytes, false)
+	return page.Paths, err
+}
+
 // MemoryPathsPage returns one bounded page of memory and task path nodes.
 func (s *Store) MemoryPathsPage(ctx context.Context, owner, prefix string, o recall.PathsOpts) (recall.PathsPage, error) {
-	return s.memoryPathsPage(ctx, owner, prefix, o, treePageBytes-512)
+	return s.memoryPathsPage(ctx, owner, prefix, o, pathsPageBytes)
 }
 
 func (s *Store) memoryPathsPage(ctx context.Context, owner, prefix string, o recall.PathsOpts, budget int) (recall.PathsPage, error) {
+	return s.memoryPathListing(ctx, owner, prefix, o, budget, true)
+}
+
+func (s *Store) memoryPathListing(ctx context.Context, owner, prefix string, o recall.PathsOpts, budget int, paged bool) (recall.PathsPage, error) {
 	if o.Limit < 0 || o.Limit > recall.TreePageLimit {
 		return recall.PathsPage{}, fmt.Errorf("%w: limit must be between 0 and %d", recall.ErrTreePage, recall.TreePageLimit)
 	}
@@ -105,6 +117,7 @@ func (s *Store) memoryPathsPage(ctx context.Context, owner, prefix string, o rec
 	}
 	ctx, cancel := context.WithTimeout(ctx, treePageTimeout)
 	defer cancel()
+	maxBytes := budget
 	var page recall.PathsPage
 	err = withTreePageSnapshot(ctx, s.pool, treePageTimeout, func(tx pgx.Tx) error {
 		last, more, err := readPathGroups(ctx, tx, owner, prefix, o, b, cursor, limit, &budget, &page, showAnchors)
@@ -113,6 +126,12 @@ func (s *Store) memoryPathsPage(ctx context.Context, owner, prefix string, o rec
 		}
 
 		if more {
+			if !paged {
+				return &recall.MemoryPathsLimitError{MaxNodes: limit, MaxBytes: maxBytes}
+			}
+			if len(page.Paths) == 0 {
+				return fmt.Errorf("%w: path row exceeds the page byte budget", recall.ErrTreePage)
+			}
 			page.NextPageToken = encodePathsCursor(last, scope)
 		}
 		return nil
@@ -165,9 +184,6 @@ func readPathGroups(ctx context.Context, tx pgx.Tx, owner, prefix string, o reca
 		}
 		size := 128 + 6*len(p.Path)
 		if size > *budget {
-			if len(page.Paths) == 0 {
-				return pathsCursor{}, false, fmt.Errorf("%w: path row exceeds the page byte budget", recall.ErrTreePage)
-			}
 			rows.Close()
 			return last, true, rows.Err()
 		}

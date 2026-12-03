@@ -29,6 +29,10 @@ for fresh confirmation on a mismatch; do not retry automatically. For tree
 delete, list the target's parent at depth 1 with `MemoryPaths` and use the
 matching node's `memories` as `expect_count`. This counts live memories at
 and below the target, not tasks; the listing never includes the prefix node.
+If the parent listing exceeds 200 nodes or the 16 MiB page budget, unpaged
+`MemoryPaths` returns `InvalidArgument` without any rows. Use paged children
+mode to find the target. For a target within the delete cap, a mismatched
+`expect_count` returns the actual live count without deleting anything.
 
 Trash has an owner- and batch-bound continuation. Restore accepts a row or a
 batch (optionally selecting members); restore-as requires exactly one row and a full destination path.

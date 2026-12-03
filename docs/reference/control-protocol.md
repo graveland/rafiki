@@ -1523,7 +1523,10 @@ The response carries `paths` and `next_page_token`. Use `GetMemory` for a
 specific node's body. With no paging options the listing is unpaged; for root
 open or expansion, use `children=true`, `limit=200`, and no `page_token`.
 The page has at most `limit` nodes and is subject to a 16 MiB wire budget.
-A node too large to fit alone is refused rather than skipped.
+A node too large to fit alone is refused rather than skipped. The unpaged
+listing returns `CodeInvalidArgument` and no rows if the complete listing
+exceeds 200 nodes or the same byte budget. Narrow the prefix, lower depth,
+or send a positive `limit` and follow `next_page_token`.
 
 For `DeleteMemoryTree.expect_count`, list the target's **parent** at depth 1
 (or in children mode) and read the matching node's `memories`. The listing
@@ -1532,8 +1535,9 @@ never includes its prefix node. Do not sum overlapping subtrees or include
 
 A paged read that exceeds its five-second deadline or PostgreSQL statement
 timeout returns `CodeDeadlineExceeded` with `memory path page timed out`.
-An unpaged read whose caller deadline expires returns `CodeDeadlineExceeded`
-with `context deadline exceeded`. Caller cancellation returns `CodeCanceled`
+An unpaged read that exceeds the same deadline or statement timeout returns
+`CodeDeadlineExceeded` with `context deadline exceeded`. Caller cancellation
+returns `CodeCanceled`
 in either mode. Children or a non-empty token defaults a zero limit to 200; limits
 outside 0 through 200 and nonzero
 `depth` in children mode are invalid.

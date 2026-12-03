@@ -513,13 +513,17 @@ type memoryPathsInput struct {
 
 func memoryPathsBlueprint() Tool {
 	return memoryBlueprint[memoryPathsInput]{name: "memory_paths",
-		description: "List one line per path node, without bodies. Each line shows the path, a * after the path if the node is itself a live memory, and memory and task ledger counts at or below that node. Set a prefix or depth to shorten a root listing.",
+		description: "List one line per path node, without bodies. Each line shows the path, a * after the path if the node is itself a live memory, and memory and task ledger counts at or below that node. The listing returns an error, not partial results, if it exceeds the node or byte limit. Narrow the prefix or use a smaller positive depth.",
 		schema: Schema{Type: "object", Properties: []SchemaProperty{
 			{Name: "prefix", Type: "string", Description: "Path prefix to list; omit for all paths."},
 			{Name: "depth", Type: "integer", Description: "How deep under the prefix to list; 0 = unlimited."},
 		}},
 		run: func(ctx context.Context, b RecallBinding, in memoryPathsInput) (ToolResult, error) {
 			paths, err := b.MemoryPaths(ctx, in.Prefix, in.Depth)
+			var bound *recall.MemoryPathsLimitError
+			if errors.As(err, &bound) {
+				return ToolResult{}, fmt.Errorf("memory_paths: %w (use depth 1 for immediate children). If the parent listing is too large to confirm a delete, memory_delete_tree reports the actual live count on an expect_count mismatch, without deleting anything, when the target is within the delete cap", err)
+			}
 			if err != nil {
 				return memoryToolStoreError("memory_paths", in.Prefix, err)
 			}

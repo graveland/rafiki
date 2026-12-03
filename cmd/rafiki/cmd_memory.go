@@ -462,20 +462,33 @@ func newMemoryPathsCmd() *cobra.Command {
 			if len(args) != 0 {
 				req.Prefix = args[0]
 			}
-			resp, err := ep.control().MemoryPaths(cmdCtx(cmd), connect.NewRequest(req))
-			if err != nil {
-				return diagnoseConnectError(err, ep.describe)
+			if !paged {
+				req.Limit = recall.TreePageLimit
+			}
+			ctx, client := cmdCtx(cmd), ep.control()
+			result := &rafikiv1.MemoryPathsResponse{}
+			for {
+				resp, err := client.MemoryPaths(ctx, connect.NewRequest(req))
+				if err != nil {
+					return diagnoseConnectError(err, ep.describe)
+				}
+				result.Paths = append(result.Paths, resp.Msg.GetPaths()...)
+				result.NextPageToken = resp.Msg.GetNextPageToken()
+				if paged || result.NextPageToken == "" {
+					break
+				}
+				req.PageToken = result.NextPageToken
 			}
 			w := cmd.OutOrStdout()
 			if mode == outputJSON || mode == outputJSONL {
 				if paged {
-					return emitProto(w, resp.Msg, mode)
+					return emitProto(w, result, mode)
 				}
-				return emitProtoRows(w, resp.Msg.GetPaths(), mode)
+				return emitProtoRows(w, result.GetPaths(), mode)
 			}
 			tb := table.New(w, table.Options{Color: color})
 			tb.Header(dimHeader(color, "PATH", "MEMORY", "MEMORIES", "TASKS", "UPDATED")...)
-			for _, p := range resp.Msg.GetPaths() {
+			for _, p := range result.GetPaths() {
 				marker := "-"
 				if p.GetMemory() {
 					marker = "yes"
@@ -485,7 +498,7 @@ func newMemoryPathsCmd() *cobra.Command {
 			if err := tb.Render(); err != nil {
 				return err
 			}
-			if next := resp.Msg.GetNextPageToken(); next != "" {
+			if next := result.GetNextPageToken(); next != "" {
 				_, err := fmt.Fprintf(w, "Next page: repeat with --page-token %s\n", next)
 				return err
 			}

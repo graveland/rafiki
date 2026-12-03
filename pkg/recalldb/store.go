@@ -426,36 +426,6 @@ func pathNodes(b *sqlb, sources, prefix string, depth int) string {
         CROSS JOIN LATERAL (SELECT subpath(entries.path, 0, n::integer) AS node) AS nodes`
 }
 
-// MemoryPaths counts visible live memories and task rows at or below each node.
-func (s *Store) MemoryPaths(ctx context.Context, owner, prefix string, depth int) ([]recall.PathCount, error) {
-	a, err := memoryReadActor(ctx, owner)
-	if err != nil {
-		return nil, err
-	}
-	if prefix != "" {
-		if err := recall.ValidPath(prefix); err != nil {
-			return nil, err
-		}
-	}
-	b := visibleMemorySubtree(owner, prefix, 0, a.NamedHuman())
-	nodes := pathNodes(b, pathSources(b, owner, prefix), prefix, depth)
-	rows, err := s.pool.Query(ctx, `SELECT node::text, bool_or(NOT is_task AND path = node), count(*) FILTER (WHERE NOT is_task), count(*) FILTER (WHERE is_task), max(updated_at)
-		FROM `+nodes+` GROUP BY node ORDER BY node`, b.args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []recall.PathCount
-	for rows.Next() {
-		var p recall.PathCount
-		if err := rows.Scan(&p.Path, &p.Memory, &p.Memories, &p.Tasks, &p.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
-}
-
 func scanMemory(row pgxRow, write ...bool) (recall.Memory, error) {
 	var m recall.Memory
 	dest := memoryScanDest(&m)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -147,7 +148,20 @@ type TreePage struct {
 	NextPageToken string
 }
 
-// PathsOpts controls a path index page. The zero value keeps the legacy listing.
+// MemoryPathsLimitError reports that the complete node listing does not fit
+// within the row and byte limits of a single page.
+type MemoryPathsLimitError struct {
+	MaxNodes int
+	MaxBytes int
+}
+
+func (e *MemoryPathsLimitError) Error() string {
+	return fmt.Sprintf("memory paths exceed the unpaged limit of %d nodes and %d bytes; narrow the prefix, lower depth, or use the paged listing", e.MaxNodes, e.MaxBytes)
+}
+
+func (e *MemoryPathsLimitError) Unwrap() error { return ErrTreePage }
+
+// PathsOpts controls a path index listing. The zero value requests an unpaged listing.
 type PathsOpts struct {
 	Depth     int
 	Children  bool

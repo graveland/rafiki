@@ -98,7 +98,11 @@ whether a live memory is stored at that exact node (`memory`), counts live
 memories and task rows at or below it separately, and reports the latest
 `updated_at` in its subtree. Use `--children` for immediate children only or
 `--depth N` to bound the levels listed. `--children`, a positive
-`--page-size`, or `--page-token` requests one page, not an automatic walk. Re-run the same query with the displayed
+`--page-size`, or `--page-token` requests one page, not an automatic walk.
+Without these options the CLI follows all pages (up to 200 nodes and a
+16 MiB budget per page). The unpaged `memory_paths` tool returns an error,
+not a partial listing, if the complete result exceeds those limits. Narrow
+the prefix, lower depth, or use the paged CLI or API. Re-run the same query with the displayed
 `--page-token` to load the next page. In paged mode, `-j` and `-J` return the
 whole page with its continuation token when there is a next page.
 

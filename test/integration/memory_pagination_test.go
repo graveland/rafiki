@@ -320,7 +320,7 @@ func TestMemoryMCPOutlineSQLCountOwnerAndDepth(t *testing.T) {
 	ck.True(utf8.RuneCountInString(text) <= 20000)
 	ck.StrContains(text, "outline.anchor")
 	ck.StrContains(text, "outline.child.0001 (397 bytes, v1): "+strings.Repeat("界", 120)+"\n")
-	ck.True(strings.HasSuffix(text, fmt.Sprintf("(%d more memories under outline; call memory_tree on a narrower path or use memory_paths)", 2101-kept)))
+	ck.True(strings.HasSuffix(text, fmt.Sprintf("(%d more memories under outline; call memory_tree on a narrower path or use memory_paths with a narrow prefix and depth)", 2101-kept)))
 }
 
 func putPagingIdentity(t *testing.T, d *daemon, owner, slug string) *pb.MemoryRow {

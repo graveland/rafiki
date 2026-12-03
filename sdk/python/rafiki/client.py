@@ -1230,8 +1230,10 @@ class Client:
     def memory_paths(self, prefix: str = "", *, depth: int = 0) -> "list[_gen.control_pb.MemoryPath]":
         """List nodes under ``prefix`` with live memory and task counts for each subtree.
 
-        An expired caller deadline returns ``deadline_exceeded`` without a
-        page timeout message.
+        If the complete listing exceeds 200 nodes or the 16 MiB page budget,
+        raises ``ConnectError`` with code ``invalid_argument`` and no partial
+        rows. Narrow the prefix, lower depth, or use ``memory_paths_page``.
+        A timeout returns ``deadline_exceeded`` without a page timeout message.
         """
         req = _gen.control_pb.MemoryPathsRequest(prefix=prefix, depth=depth)
         return self._call("MemoryPaths", req, _gen.control_pb.MemoryPathsResponse).paths

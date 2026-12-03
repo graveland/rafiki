@@ -122,6 +122,27 @@ func TestMemoryCLIFlags(t *testing.T) {
 	var pathPage pb.MemoryPathsResponse
 	ck.NoError(protojson.Unmarshal([]byte(out), &pathPage))
 	ck.Eq("next", pathPage.GetNextPageToken())
+	out, err = run("paths", "project", "--depth=2", "-j")
+	ck.NoError(err)
+	ck.Len(stub.requests, 2)
+	firstPaths := (<-stub.requests).(*pb.MemoryPathsRequest)
+	nextPaths := (<-stub.requests).(*pb.MemoryPathsRequest)
+	ck.Eq(int32(recall.TreePageLimit), firstPaths.GetLimit())
+	ck.Eq(int32(2), firstPaths.GetDepth())
+	ck.Eq("project", firstPaths.GetPrefix())
+	ck.Eq("opaque", nextPaths.GetPageToken())
+	nextPaths.PageToken = ""
+	ck.True(proto.Equal(firstPaths, nextPaths))
+	var pathListing struct {
+		Rows []json.RawMessage `json:"rows"`
+	}
+	ck.NoError(json.Unmarshal([]byte(out), &pathListing))
+	ck.Len(pathListing.Rows, 2)
+	for i, path := range []string{"project.a", "project.b"} {
+		var row pb.MemoryPath
+		ck.NoError(protojson.Unmarshal(pathListing.Rows[i], &row))
+		ck.Eq(path, row.GetPath())
+	}
 	_, err = run("edit", "child.legacy.note", "--old", "delete this", "--new=", "-j")
 	ck.NoError(err)
 	edit := (<-stub.requests).(*pb.EditMemoryRequest)
@@ -170,7 +191,7 @@ func TestMemoryCLIFlags(t *testing.T) {
 		{[]string{"cp", "other.path.other-name", "copy.path.copy-name"}, &pb.CopyMemoryRequest{FromPath: "other.path.other-name", ToPath: "copy.path.copy-name"}},
 		{[]string{"append", "path.name", "body"}, &pb.AppendMemoryRequest{Path: "path.name", Text: "body"}},
 		{[]string{"verify", "verify.path.verify-name"}, &pb.VerifyMemoryRequest{Path: "verify.path.verify-name"}},
-		{[]string{"paths", "my.prefix", "--depth=2"}, &pb.MemoryPathsRequest{Prefix: "my.prefix", Depth: 2}},
+		{[]string{"paths", "my.prefix", "--depth=2"}, &pb.MemoryPathsRequest{Prefix: "my.prefix", Depth: 2, Limit: recall.TreePageLimit}},
 	} {
 		out, err := run(tc.argv...)
 		ck.NoError(err, "%s", out)
@@ -259,6 +280,15 @@ func (s *memoryCLIStub) MemoryPaths(_ context.Context, req *connect.Request[pb.M
 	page := &pb.MemoryPathsResponse{}
 	if req.Msg.GetChildren() && req.Msg.GetPageToken() == "visible" {
 		page.NextPageToken = "next"
+	}
+	if !req.Msg.GetChildren() && req.Msg.GetPrefix() == "project" {
+		switch req.Msg.GetPageToken() {
+		case "":
+			page.Paths = []*pb.MemoryPath{{Path: "project.a"}}
+			page.NextPageToken = "opaque"
+		case "opaque":
+			page.Paths = []*pb.MemoryPath{{Path: "project.b"}}
+		}
 	}
 	return connect.NewResponse(page), nil
 }

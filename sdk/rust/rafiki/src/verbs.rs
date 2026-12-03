@@ -51,8 +51,10 @@ impl Client {
     /// at or below it. Set `children` for immediate children only,
     /// or a positive `limit` to page a depth-bounded or unlimited listing.
     /// A timed-out page returns Connect `deadline_exceeded` with
-    /// `memory path page timed out`. An expired caller deadline on an
-    /// unpaged request has the same code without the page timeout message.
+    /// `memory path page timed out`. An unpaged timeout has the same code
+    /// without the page timeout message. Without paging options, exceeding
+    /// 200 nodes or the 16 MiB page budget returns `invalid_argument` without
+    /// partial rows. Narrow the prefix, lower depth, or set a positive `limit`.
     pub async fn memory_paths_page(
         &self,
         req: &pb::MemoryPathsRequest,

@@ -672,8 +672,10 @@ an empty token ends the walk. For subtree deletion, use the target node's
 `memories` count, not the number of loaded rows. A mismatch requires fresh
 user confirmation.
 A timed-out page returns Connect `deadline_exceeded` with message
-`memory path page timed out`. An expired caller deadline on an unpaged
-`MemoryPathsRequest` has the same code without the page timeout message.
+`memory path page timed out`. An unpaged timeout has the same code without
+the page timeout message. An unpaged request exceeding 200 nodes or the
+16 MiB page budget returns `invalid_argument` and no partial rows. Narrow
+the prefix, lower depth, or set a positive `limit`.
 
 The hand-written Control client calls the memory edit, append, verify, path
 listing, move, copy, and bulk or subtree tombstone RPCs. The generated request

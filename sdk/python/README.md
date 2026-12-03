@@ -358,8 +358,11 @@ Repeat the query with `page.next_page_token` until the token is empty. For subtr
 `memories` count, not the number of loaded rows. A mismatch requires fresh
 user confirmation.
 A timed-out page raises `ConnectError` with code `deadline_exceeded` and
-message `memory path page timed out`. An expired caller deadline on unpaged
-`memory_paths` has the same code without the page timeout message.
+message `memory path page timed out`. A timeout on unpaged `memory_paths`
+has the same code without the page timeout message. Unpaged `memory_paths`
+raises `ConnectError` with `invalid_argument` and returns no rows if the
+complete result exceeds 200 nodes or the 16 MiB page budget. Narrow the
+prefix, lower depth, or use `memory_paths_page`.
 
 ## Time and the protocol epoch
 

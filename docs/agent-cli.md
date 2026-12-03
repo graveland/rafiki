@@ -1385,6 +1385,10 @@ rafiki memory status
 - **`memory edit`** replaces one exact, unique match; **`memory append`** adds
   text to the body; **`memory verify`** refreshes the verification timestamp
   without rewriting the body.
+- **`memory paths`** follows all pages by default, each with up to 200 nodes
+  and a 16 MiB budget. `--children`, a positive `--page-size`, or
+  `--page-token` requests a single page. Follow the token with the same
+  selection to continue.
 - **`memory delete`** tombstones one ordinary memory. An agent change to an
   instruction key can instead yield a pending receipt. **`memory rm -r`**
   tombstones live memories only if `--expect-count` matches. List the target's

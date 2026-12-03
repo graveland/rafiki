@@ -445,7 +445,7 @@ func abbreviateMemoryPath(path string, maxChars int) string {
 }
 
 func memoryOutline(ms []recall.Memory, path string, total int) string {
-	const tail = "; call memory_tree on a narrower path or use memory_paths)"
+	const tail = "; call memory_tree on a narrower path or use memory_paths with a narrow prefix and depth)"
 	footer := func(omitted int) string {
 		head := fmt.Sprintf("(%d more memories under ", omitted)
 		return head + abbreviateMemoryPath(path, recall.TreeMaxChars-len(head)-len(tail)) + tail

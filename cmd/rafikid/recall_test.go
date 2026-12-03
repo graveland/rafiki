@@ -573,7 +573,7 @@ func TestLLMCompleterPricesResponsesModelByCatalogID(t *testing.T) {
 func TestMemoryOutlineBudget(t *testing.T) {
 	c := assert.NewAborting(t)
 	const base = "p.n (0 bytes, v0): "
-	const tail = "; call memory_tree on a narrower path or use memory_paths)"
+	const tail = "; call memory_tree on a narrower path or use memory_paths with a narrow prefix and depth)"
 	footer := func(n int, path string) string { return fmt.Sprintf("(%d more memories under %s%s", n, path, tail) }
 	longPrefix := strings.Repeat("abcdefghij.", 1000) + "p"
 	row := recall.Memory{Path: "p.n"}
@@ -616,7 +616,7 @@ func TestMemoryOutlineBudgetKeepsMultipleLines(t *testing.T) {
 		lines[i] = "p." + name + " (0 bytes, v0): " + body
 	}
 	const kept = 199
-	const footer = "(14 more memories under p; call memory_tree on a narrower path or use memory_paths)"
+	const footer = "(14 more memories under p; call memory_tree on a narrower path or use memory_paths with a narrow prefix and depth)"
 	c.True(len(strings.Join(lines[:kept+1], "\n")) <= recall.TreeMaxChars, "next line alone would fit")
 	c.True(len(strings.Join(lines[:kept+1], "\n"))+1+len(footer) > recall.TreeMaxChars, "next line plus footer would overflow")
 	c.Eq(strings.Join(lines[:kept], "\n")+"\n"+footer, memoryOutline(memories[:201], "p", len(memories)), "count includes rows beyond fetched previews")

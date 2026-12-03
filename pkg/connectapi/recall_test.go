@@ -586,6 +586,16 @@ func (f memoryPathsFailure) MemoryPaths(context.Context, string, recall.PathsOpt
 	return recall.PathsPage{}, f.err
 }
 
+func TestMemoryPathsMapsUnpagedLimit(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := new(Server)
+	s.SetRecallManager(memoryPathsFailure{err: &recall.MemoryPathsLimitError{MaxNodes: recall.TreePageLimit, MaxBytes: 16 << 20}})
+	res, err := s.MemoryPaths(t.Context(), connect.NewRequest(&rafikiv1.MemoryPathsRequest{Prefix: "p", Depth: 1}))
+	ck.Nil(res)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	ck.StrContains(err.Error(), "narrow the prefix, lower depth, or use the paged listing")
+}
+
 func TestMemoryPathsDeadlineAndCancellationCodes(t *testing.T) {
 	for _, tt := range []struct {
 		name      string

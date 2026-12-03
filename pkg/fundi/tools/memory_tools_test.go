@@ -117,7 +117,7 @@ func TestMemoryToolDescriptions(t *testing.T) {
 		"memory_edit":        "Replace old_string with new_string inside one memory's body, atomically on the server. Fails if old_string is missing or appears more than once; include more context to make it unique. Prefer this over memory_put for changing part of an existing memory.",
 		"memory_append":      "Append text to a memory, creating it if absent. Use for logs and running lists; it never conflicts with other writers.",
 		"memory_verify":      "Record that a memory is still true without changing it. Re-verify entries before relying on old ones.",
-		"memory_paths":       "List one line per path node, without bodies. Each line shows the path, a * after the path if the node is itself a live memory, and memory and task ledger counts at or below that node. Set a prefix or depth to shorten a root listing.",
+		"memory_paths":       "List one line per path node, without bodies. Each line shows the path, a * after the path if the node is itself a live memory, and memory and task ledger counts at or below that node. The listing returns an error, not partial results, if it exceeds the node or byte limit. Narrow the prefix or use a smaller positive depth.",
 		"memory_tree":        "List the memories under a path: first line, size and version of each, never full bodies. Use memory_read for a body.",
 		"memory_delete_tree": "Tombstone every live memory at or below a path. Only a top-level MCP session authenticated with a user credential can use this tool. Child MCP sessions and fundi agents, even parentless ones, are refused. The caller needs an ordinary path at least three labels deep and may delete at most 25 live memories, with no cap lift. Protected or pending entries are refused without deletion; an over-cap request does not disclose the actual count. Call memory_paths with prefix set to the target's parent path and depth set to 1. Read expect_count from the memories count on the row whose path is exactly the target. Use that one row, not a sum. A mismatch deletes nothing and returns the actual live count.",
 	}
@@ -209,10 +209,23 @@ func TestMemoryToolSchemasHaveNoName(t *testing.T) {
 type memoryPathsBinding struct {
 	RecallBinding
 	paths []recall.PathCount
+	err   error
 }
 
 func (b memoryPathsBinding) MemoryPaths(context.Context, string, int) ([]recall.PathCount, error) {
-	return b.paths, nil
+	return b.paths, b.err
+}
+
+func TestMemoryPathsToolExplainsUnpagedLimit(t *testing.T) {
+	ck := assert.NewAborting(t)
+	fake := memoryPathsBinding{err: &recall.MemoryPathsLimitError{MaxNodes: recall.TreePageLimit, MaxBytes: 16 << 20}}
+	tool, err := memoryPathsBlueprint().(Materializer).Materialize(ToolOpts{Recall: fake})
+	ck.NoError(err)
+	out, err := tool.Execute(t.Context(), ToolInput(`{"prefix":"p","depth":1}`))
+	ck.ErrorIs(err, recall.ErrTreePage)
+	ck.Eq("", out.Text)
+	ck.StrContains(err.Error(), "narrow the prefix, lower depth")
+	ck.StrContains(err.Error(), "reports the actual live count on an expect_count mismatch")
 }
 
 func TestMemoryPathsToolMarksMemoryNodes(t *testing.T) {
