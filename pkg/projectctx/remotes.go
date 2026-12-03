@@ -49,14 +49,21 @@ func networkRemote(raw string) bool {
 	if separator >= 0 && separator < len(raw) && raw[separator] == ':' {
 		return separator != 1 && !strings.EqualFold(raw[:separator], "file") && !strings.ContainsRune(raw[:separator], '\\')
 	}
-	// A broken bracketed host can hide the SCP separator from the parser.
-	return separator >= 0 && separator < len(raw) && raw[separator] == '[' && strings.ContainsRune(raw[separator:], ':')
+	// A broken bracketed host can hide the SCP separator, but a colon
+	// after a path separator is not evidence of an SCP remote.
+	if separator >= 0 && separator < len(raw) && raw[separator] == '[' {
+		first := strings.IndexAny(raw[separator:], ":/\\")
+		return first >= 0 && raw[separator+first] == ':'
+	}
+	return false
 }
 
 func scpSeparator(raw string) int {
-	separator := strings.IndexAny(raw, ":/[")
+	separator := strings.IndexAny(raw, ":/\\[")
 	if separator >= 0 && raw[separator] == '[' {
-		if end := strings.IndexByte(raw[separator:], ']'); end >= 0 {
+		// Only skip a closing bracket in the same component. A bracket in
+		// a later path component must not hide the earlier path separator.
+		if end := strings.IndexAny(raw[separator:], "]/\\"); end >= 0 && raw[separator+end] == ']' {
 			separator += end + 1
 		}
 	}
