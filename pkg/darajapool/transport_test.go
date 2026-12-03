@@ -101,6 +101,8 @@ func TestInvertedClientBindsSocketBeforeServingConcurrentCalls(t *testing.T) {
 		t.Fatal("client did not finish binding")
 	}
 	ck.NoError(c.err)
+	_, native := c.client.Transport.(*http.ClientConn)
+	ck.True(native, "avoid the x/net Reserve/state-hook lock inversion")
 	type result struct {
 		body string
 		err  error

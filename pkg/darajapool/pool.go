@@ -16,7 +16,6 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
 	"go.graveland.dev/rafiki/pkg/upgradeconn"
-	"golang.org/x/net/http2"
 )
 
 // ErrDarajaLost is returned by ClientFor when no daraja is connected for childID.
@@ -470,13 +469,22 @@ func (p *Pool) serve(conn *upgradeconn.Conn, identity relayIdentity) {
 // being published to the pool, even though the first connection is healthy.
 // The peer owns every dial: fail on genuine link loss, not on a pool miss.
 func clientForConn(conn net.Conn) (*http.Client, error) {
-	tr := &http2.Transport{ReadIdleTimeout: 15 * time.Second, PingTimeout: 10 * time.Second}
+	// Use net/http directly, not x/net/http2.ClientConn. The compatibility
+	// wrapper calls Reserve under its own mutex, but Reserve can invoke the
+	// wrapper's synchronous state hook, which takes that same mutex.
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	tr := &http.Transport{
+		Protocols:   protocols,
+		HTTP2:       &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 10 * time.Second},
+		DialContext: func(context.Context, string, string) (net.Conn, error) { return conn, nil },
+	}
 	// NewClientConn writes the preface eagerly. Keep a non-reading upgraded
 	// peer from stalling before serve reaches the relay-start deadline.
 	if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return nil, err
 	}
-	cc, err := tr.NewClientConn(conn)
+	cc, err := tr.NewClientConn(context.Background(), "http", "daraja:80")
 	if err != nil {
 		return nil, err
 	}
