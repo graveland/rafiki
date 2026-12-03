@@ -83,13 +83,33 @@ its ten-second budget. A confirmed local stop or definitive local refusal can
 be marked exited without overwriting a newer row. Unclassified recovery errors
 retain restart eligibility. The sweep skips live children, executor-loss
 relaunches, pending or active resumes, and open rows owned by another daemon.
-A daraja disconnect, offline executor or closed local placeholder does not
-prove the remote process stopped. A connected script’s acknowledged exit can be recorded; a Claude process
-exit is not terminal proof for its respawning host. Remote assignments are
-held without terminal evidence; restart does not recover missing evidence.
 The task transaction rechecks ownership, exit status and live leases.
-Refusals, rollbacks and
-pending proposals do not publish content notices.
+Refusals, rollbacks and pending proposals do not publish content notices.
+
+### Assignments on remote exit and close
+
+Automatic release requires durable evidence that the old launch stopped and
+cannot resume. An acknowledged exit of a non-respawning daraja script can be
+recorded. A Claude process exit or shutdown response does not prove that its
+host cannot respawn or restart. Disconnect, missing executor status, a recycled
+process group ID, and an attempted reap are not proof. `rafiki close` finalizes
+the daemon record; it is not a remote stop receipt. An uncertain remote
+assignment keeps its assignee and state across restart and close, possibly
+indefinitely. This is intentional: releasing it prematurely could assign the
+same work to two workers.
+
+To recover an individual task, an authorized operator must independently
+verify that the entire affected execution boundary, including detached jobs,
+is stopped and cannot resume. Use trusted executor or supervisor evidence,
+not a process ID alone. If that cannot be established, leave the assignment
+alone. Once verified, check the work's results and side effects, and re-read
+the authorized ledger to confirm the task is still assigned to that stopped
+child. With competing resumption and task changes quiesced, use
+`rafiki tasks status REF completed --ledger LEDGER` if the task is already
+done, or `rafiki tasks release REF --ledger LEDGER` if the remaining work can
+safely be reassigned. Do not change database labels to make the sweep release
+it. There is no automatic timeout or bulk recovery for uncertain assignments.
+
 Small non-lift deletes of `projects` and `projects.<slug>` emit exact per-key
 notices from the committed receipt; anchor keys are human-only. Other small
 non-lift tree deletes keep the aggregate root notice. For lifted operations

@@ -104,7 +104,8 @@ func (c *Controller) sweepExitedAssignments(ctx context.Context, childID string)
 		}
 		return rows, err
 	}
-	if snap, ok := c.st.Get(childID); ok && !c.ownsChildRow(snap) {
+	// A non-durable store cannot establish durable stop proof for daraja.
+	if snap, ok := c.st.Get(childID); ok && (!c.ownsChildRow(snap) || snap.Labels["rafiki/daraja-pgid"] != "") {
 		return nil, nil
 	}
 	return tasks.Notifying(c.tasks, func(n tasks.Notice) { c.notifyExitedTaskLedger(childID, n) }).OrphanAssigned(ctx, childID)

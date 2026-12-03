@@ -402,6 +402,28 @@ func TestTaskOrphanDarajaExitProofExcludesRespawnAndAbandon(t *testing.T) {
 	}
 }
 
+func TestTaskOrphanDarajaWithoutDurableStoreStaysAssigned(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctrl.tasks = tasks.NewMemoryStore()
+	const id = "remote-script"
+	ctrl.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindScript, Status: protocol.StatusExited,
+		Labels: map[string]string{"rafiki/daraja-pgid": "12345", darajaExitConfirmedLabel: "true"}})
+	ledger := tasks.Ledger{Scope: "projects.daraja"}
+	_, err := ctrl.tasks.Add(t.Context(), ledger, "", []tasks.NewTask{{Name: "work", Content: "assigned"}})
+	ck.NoError(err)
+	_, err = ctrl.tasks.Claim(t.Context(), ledger, "work", id)
+	ck.NoError(err)
+	released, err := ctrl.sweepExitedAssignments(t.Context(), id)
+	ck.NoError(err)
+	ck.Len(released, 0)
+	rows, err := ctrl.tasks.List(t.Context(), tasks.ListFilter{Ledger: &ledger})
+	ck.NoError(err)
+	ck.Len(rows, 1)
+	ck.Eq(id, rows[0].Assignee)
+	ck.Eq(tasks.StatusInProgress, rows[0].Status)
+}
+
 // An authentic process exit is sweepable across restart. The locally
 // abandoned relay wait (-1) is not, even if the child was subsequently closed.
 func TestTaskOrphanDarajaRequiresKnownExitOutcome(t *testing.T) {
@@ -420,19 +442,37 @@ func TestTaskOrphanDarajaRequiresKnownExitOutcome(t *testing.T) {
 			labels[darajaExitConfirmedLabel] = "true"
 		}
 		ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{ChildID: tc.id, DaemonID: "mine", OwnerUserID: f.owner,
-			Labels: labels, Kind: protocol.KindScript,
+			Labels: labels, Kind: protocol.KindScript, ExitSignal: "killed",
 			Status: string(protocol.StatusExited), ExitCode: tc.code, SpawnedAt: time.Now()}))
 		_, err := db.Add(ctx, ledger, "", []tasks.NewTask{{Name: tc.id, Content: "unfinished"}})
 		ck.NoError(err)
 		_, err = db.Claim(ctx, ledger, tc.id, tc.id)
 		ck.NoError(err)
 	}
-	_, err := f.pool.Exec(ctx, `UPDATE conversations.child SET closed_at=clock_timestamp(), exit_signal='killed' WHERE child_id='closed-without-proof'`)
+	// Closing the local row can revoke the credential and remove the
+	// resumable placeholder; neither proves its old execution stopped.
+	f.ctrl.loadChildren(ctx)
+	ck.NoError(f.ctrl.Close("closed-without-proof"))
+	closed, err := f.store.IsClosed(ctx, "closed-without-proof")
 	ck.NoError(err)
-	sub, stop := f.ctrl.treeSubscriptions.subscribeActor(recall.Actor{Kind: recall.ActorHuman, OwnerUserID: f.owner}, ledger.Scope)
+	ck.True(closed)
+
+	// A fresh controller must not depend on the pre-close live store. Test
+	// both the mutation's own fence and the periodic sweep's eligibility.
+	restart := newTestController(t)
+	restart.children, restart.tasks, restart.daemonID = f.store, db, "mine"
+	restart.loadChildren(ctx)
+	_, loaded := restart.st.Get("closed-without-proof")
+	ck.False(loaded)
+	sub, stop := restart.treeSubscriptions.subscribeActor(recall.Actor{Kind: recall.ActorHuman, OwnerUserID: f.owner}, ledger.Scope)
 	defer stop()
-	f.ctrl.reconcileExitedAssignments(ctx, "")
-	f.ctrl.reconcileExitedAssignments(ctx, "")
+	for _, id := range []string{"unreachable", "closed-without-proof"} {
+		rows, err := restart.sweepExitedAssignments(ctx, id)
+		ck.NoError(err)
+		ck.Len(rows, 0)
+	}
+	restart.reconcileExitedAssignments(ctx, "")
+	restart.reconcileExitedAssignments(ctx, "")
 	ck.Len(sub.changes, 1)
 	ck.Eq("confirmed", (<-sub.changes).WriterChildID)
 	rows, err := db.List(ctx, tasks.ListFilter{Ledger: &ledger})
