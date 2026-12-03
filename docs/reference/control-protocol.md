@@ -4719,10 +4719,9 @@ reusable PID/PGID, an attempted reap, or an exit notification that can precede
 respawn is not proof. Do not infer a stop from the child disappearing from the
 agent list or from a shutdown response that can race a restart.
 
-An authorized operator must independently identify and verify the complete old
-execution boundary, including descendants and any restart mechanism: it must
-be stopped and unable to resume. If that cannot be established, leave the
-assignments held. Then inspect and reconcile side effects already made by the
-old launch. Review each affected task in its owner-scoped ledger and explicitly
-release unfinished work or complete work verified finished, one task at a time.
-Do not bulk-clear assignments or reassign work based only on daemon state.
+The parent coordinator manages the child and its tasks using its existing
+child and task authority. Before releasing or reassigning work, establish
+that the prior execution boundary has stopped and cannot resume, and reconcile
+any side effects it already made. If that evidence is missing, keep the
+assignment held rather than risk duplicate work. Escalate only a specific
+necessary action that the coordinator cannot perform safely within its authority.

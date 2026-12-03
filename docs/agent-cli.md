@@ -478,11 +478,10 @@ here. `min_turns` gates when a job DEQUEUES, not at accept, so a
 below-threshold job is skipped silently (no analysis row); `--force`
 re-analyzes conversations that already carry analysis.
 
-Closing a Daraja child does not prove its remote execution stopped. If the
-old launch cannot be proven stopped and unable to resume, its unfinished
-assignments are not automatically released, even after close. They may remain
-held indefinitely. See [recovering held remote assignments](reference/control-protocol.md#recovering-held-remote-assignments)
-before any manual task change.
+Closing a Daraja child does not prove its remote execution stopped. The parent
+coordinator manages its child and assignments using normal child and task
+authority. Do not reassign work while the prior launch may still be executing
+or able to resume. See [recovering held remote assignments](reference/control-protocol.md#recovering-held-remote-assignments).
 
 `rafiki close --review` is the same submission keyed off a close: after each
 close succeeds, that conversation is handed to the review worker with the
