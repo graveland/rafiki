@@ -610,11 +610,15 @@ type ChildSummary struct {
 	// Result is the script child's final result (Connect SetResult): verbatim
 	// JSON, omitted when the child has not set one. See childstore.Session.Result.
 	Result string `json:"result,omitempty"`
-	// Routing is the child's resolved routing spec (routing.Spec.String()),
-	// mirrored from childstore.Session.Routing — the same value the daemon
-	// recorded on the session at spawn. Empty when the spawn carried and
-	// resolved to no spec. Session.Model, unlike this field, is the base id:
-	// the spec lives only here and in the rafiki/routing label.
+	// Routing is the child's DECLARED routing spec (routing.Spec.String()),
+	// mirrored from childstore.Session.Routing — the value recorded at spawn
+	// (spawn bracket merged with the preset's) and rewritten by a steer. Empty
+	// when the child declared none. The routing policy's live row is NOT part of
+	// this value: it is resolved per request, so copying this field onto
+	// another child carries the declaration, not today's policy. (A child
+	// spawned before policy became live may still carry policy keys in it;
+	// those are copied verbatim.) Session.Model, unlike this field, is the base
+	// id: the spec lives only here and in the rafiki/routing label.
 	Routing string `json:"routing,omitempty"`
 	// DisplayState/WaitingOn/DisplayMsg are the child's operator-facing display
 	// state: what the child is doing right now, computed by the daemon from the

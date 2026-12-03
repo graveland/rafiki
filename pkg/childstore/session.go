@@ -82,10 +82,14 @@ type Session struct {
 	Tools          []string
 	NoTools        bool
 	NoBuiltinTools bool
-	// Routing is the child's resolved routing spec (routing.Spec.String()),
-	// recorded at spawn and carried across resume verbatim — it resolves
-	// ONCE, like the preset (see SpawnRequest.Routing). Empty = no spec.
-	// Model carries the base id; the spec lives only here.
+	// Routing is the child's DECLARED routing spec (routing.Spec.String()):
+	// the spawn's bracket merged with its preset's, plus every later steer, all
+	// resolved ONCE and carried across resume verbatim. The routing policy is
+	// deliberately NOT part of it — policy rows are resolved live on every
+	// request (RoutingFor on the proxy face, the fundi child's routing source),
+	// so an operator's `rafiki providers route set` can fix a running child.
+	// Empty = no declared spec. Model carries the base id; the spec lives only
+	// here and in the rafiki/routing label.
 	Routing      string
 	Extensions   []string
 	NoExtensions bool

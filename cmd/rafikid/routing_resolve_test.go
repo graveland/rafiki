@@ -29,6 +29,19 @@ func routingPolicy(t *testing.T, rows ...routepolicy.Row) *routepolicy.Policy {
 	return p
 }
 
+// effectiveVia resolves the spec a child spawned by req would carry on its
+// next request: its DECLARED spec merged over the live policy rows. It is the
+// same closure the fundi engine reads (liveRoutingSource), over a session row
+// carrying exactly what resolveVia returned.
+func effectiveVia(t *testing.T, c *Controller, req protocol.SpawnRequest) string {
+	t.Helper()
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_effective", Kind: protocol.KindFundi, Status: protocol.StatusIdle,
+		Model: req.Model, Routing: req.Routing,
+	})
+	return c.liveRoutingSource("c_effective", req.Model, req.Routing)().String()
+}
+
 // routingPreset is a fundi preset whose model carries (or not) a bracketed
 // routing spec.
 func routingPreset(name, model string) presets.Record {
@@ -41,7 +54,8 @@ func routingPreset(name, model string) presets.Record {
 // Controller.Spawn performs — capture the pre-preset model, applyPreset,
 // resolveRouting — without forking a child. Every stored-spec assertion below
 // is against the request this returns, which is what Spawn writes to the
-// session verbatim.
+// session verbatim (the DECLARED spec; the policy is resolved per request, see
+// effectiveVia).
 func resolveVia(t *testing.T, c *Controller, owner string, req protocol.SpawnRequest) (protocol.SpawnRequest, error) {
 	t.Helper()
 	spawnModel := req.Model
@@ -69,7 +83,8 @@ func TestRoutingSpawnSpecBeatsPreset(t *testing.T) {
 		Model:  "openrouter/z-ai/glm-5.3[sort=throughput]",
 	})
 	ck.Require().NoError(err, "resolveRouting")
-	ck.Eq("sort=throughput,quant=fp8+", req.Routing, "spawn sort must beat preset sort; policy quant fills the gap")
+	ck.Eq("sort=throughput", req.Routing, "the STORED spec is the spawn+preset declaration only — policy is live")
+	ck.Eq("sort=throughput,quant=fp8+", effectiveVia(t, c, req), "the policy fills the quant on every request")
 	ck.Eq("openrouter/z-ai/glm-5.3", req.Model, "Model must be the applied model's base id")
 }
 
@@ -91,9 +106,10 @@ func TestRoutingPresetSpecApplies(t *testing.T) {
 	ck.Eq("openrouter/x", req.Model, "Model must be the preset model's base id")
 }
 
-// TestRoutingPolicyFillsGaps pins the policy leg: with no spawn/preset spec
-// the policy row's spec is the whole stored value, and with a spawn spec the
-// policy contributes only the keys the spawn left unset.
+// TestRoutingPolicyFillsGaps pins the policy leg: with no spawn/preset spec the
+// stored DECLARED spec is empty and the policy row supplies the whole effective
+// spec; with a spawn spec the policy contributes only the keys the spawn left
+// unset. The policy is resolved per request, never stored.
 func TestRoutingPolicyFillsGaps(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := newTestController(t)
@@ -105,7 +121,8 @@ func TestRoutingPolicyFillsGaps(t *testing.T) {
 		Model: "openrouter/z-ai/glm-5.3-flash",
 	})
 	ck.Require().NoError(err, "resolveRouting (plain model)")
-	ck.Eq("quant=fp8+", req.Routing, "policy-only spec")
+	ck.Eq("", req.Routing, "a policy-only spec is not stored on the session")
+	ck.Eq("quant=fp8+", effectiveVia(t, c, req), "policy-only effective spec")
 
 	req, err = resolveVia(t, c, "owner-1", protocol.SpawnRequest{
 		Kind:  protocol.KindFundi,
@@ -113,7 +130,8 @@ func TestRoutingPolicyFillsGaps(t *testing.T) {
 		Model: "openrouter/z-ai/glm-5.3-flash[only=together]",
 	})
 	ck.Require().NoError(err, "resolveRouting (spec on model)")
-	ck.Eq("quant=fp8+,only=together", req.Routing, "policy fills the keys the spawn spec leaves unset")
+	ck.Eq("only=together", req.Routing, "the stored spec is the spawn's own declaration")
+	ck.Eq("quant=fp8+,only=together", effectiveVia(t, c, req), "policy fills the keys the spawn spec leaves unset")
 }
 
 // TestRoutingPolicyLineGovernsTildeAlias pins the whole spawn-side chain over
@@ -136,7 +154,8 @@ func TestRoutingPolicyLineGovernsTildeAlias(t *testing.T) {
 		Model: "openrouter/~openai/gpt-latest",
 	})
 	ck.Require().NoError(err, "resolveRouting")
-	ck.Eq("sort=price,quant=fp8+", req.Routing, "the openai/* row must govern the ~openai alias")
+	ck.Eq("", req.Routing, "the tilde-alias line's spec is live, not stored")
+	ck.Eq("sort=price,quant=fp8+", effectiveVia(t, c, req), "the openai/* row must govern the ~openai alias")
 	ck.Eq("openrouter/~openai/gpt-latest", req.Model, "Model must stay the alias base id as spawned")
 }
 
@@ -155,7 +174,8 @@ func TestRoutingDataFlagsSurviveSpawnSpec(t *testing.T) {
 		Model: "m[only=a]",
 	})
 	ck.Require().NoError(err, "resolveRouting")
-	ck.Eq("only=a,zdr", req.Routing, "policy zdr must survive the spawn's only")
+	ck.Eq("only=a", req.Routing, "the policy's zdr is live, not stored")
+	ck.Eq("only=a,zdr", effectiveVia(t, c, req), "policy zdr must survive the spawn's only")
 
 	// The spawn-level leg of the monotone rule: a spec's own zdr holds with
 	// NO policy row behind it at all (wave-3 review finding 3).
@@ -167,6 +187,7 @@ func TestRoutingDataFlagsSurviveSpawnSpec(t *testing.T) {
 	})
 	ck.Require().NoError(err, "resolveRouting (spawn zdr, empty policy)")
 	ck.Eq("zdr", req0.Routing, "the spawn's zdr stands alone")
+	ck.Eq("zdr", effectiveVia(t, c0, req0), "and is the whole effective spec")
 }
 
 // TestRoutingModelIsBaseId proves the stored session carries the BASE id: the
@@ -302,8 +323,9 @@ func TestRoutingDeclOnlyNotInSpec(t *testing.T) {
 		Model: "openrouter/z-ai/glm-5.3-flash",
 	})
 	ck.Require().NoError(err, "resolveRouting")
-	ck.Eq("quant=fp8+", req.Routing, "the declaration's only must not leak into the stored spec")
-	ck.False(strings.Contains(req.Routing, "only="), "stored spec must not contain only=")
+	ck.Eq("", req.Routing, "the declaration's only must not leak into the stored spec")
+	ck.Eq("quant=fp8+", effectiveVia(t, c, req), "the policy row supplies the effective spec, the pin does not")
+	ck.False(strings.Contains(effectiveVia(t, c, req), "only="), "effective spec must not contain only=")
 }
 
 // spawnRoutingChild spawns a claude child (fake-pi.sh, as spawnTestChild does)
@@ -374,8 +396,8 @@ func TestRoutingAlreadyResolvedRequestIsKept(t *testing.T) {
 	ck.Eq("openrouter/z-ai/glm-5.3", got.Model, "Model untouched")
 
 	// A bracketed model with Routing set is still parsed fresh (the marker
-	// alone is not trusted) — and the policy row for the line still fills the
-	// gaps, exactly as any fresh spawn resolves.
+	// alone is not trusted) — and the policy row for the line fills the gaps
+	// on the request, exactly as any fresh spawn resolves.
 	got, err = c.resolveRouting("openrouter/z-ai/glm-5.3[only=a]", nil, protocol.SpawnRequest{
 		Kind:    protocol.KindFundi,
 		Cwd:     "/tmp/w",
@@ -383,7 +405,8 @@ func TestRoutingAlreadyResolvedRequestIsKept(t *testing.T) {
 		Routing: "stale",
 	})
 	ck.Require().NoError(err, "resolveRouting")
-	ck.Eq("sort=latency,only=a", got.Routing, "a bracketed model is a fresh spawn: re-resolved, policy still fills")
+	ck.Eq("only=a", got.Routing, "a bracketed model is a fresh spawn: the declaration is re-resolved, policy not stored")
+	ck.Eq("sort=latency,only=a", effectiveVia(t, c, got), "policy still fills the effective spec")
 }
 
 // TestRoutingForPrefersStoredSession pins the proxy-face resolver: a child
@@ -507,7 +530,8 @@ func TestRoutingPolicyResolvesThroughDecl(t *testing.T) {
 		Model: "openrouter/glm-flash@together",
 	})
 	ck.Require().NoError(err, "resolveRouting")
-	ck.Eq("nodata", req.Routing, "the line row must apply to the declaration-spawned child")
+	ck.Eq("", req.Routing, "the line row is live, not stored")
+	ck.Eq("nodata", effectiveVia(t, c, req), "the line row must apply to the declaration-spawned child")
 	ck.Eq("openrouter/glm-flash@together", req.Model, "req.Model stays the applied base id")
 }
 
@@ -577,8 +601,8 @@ func TestRoutingBatchRefusalThroughDecl(t *testing.T) {
 // TestRoutingForOrsPolicyDataFlags pins RoutingFor's monotone flow: the
 // stored spec wins per key and is never REWRITTEN by a policy edit, but a
 // policy row's data flags OR on top — a `*` nodata added AFTER the spawn
-// governs that child's later requests (canonical order: sort, quant, only,
-// nodata, zdr).
+// governs that child's later requests (canonical order: sort, quant, prefer,
+// only, exclude, nodata, zdr).
 func TestRoutingForOrsPolicyDataFlags(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := newTestController(t)

@@ -80,11 +80,17 @@ spec > the preset's spec > the routing-policy row for the model line > the
 global `*` row. Per key the more specific level wins when set; `nodata`, `zdr`
 and `exclude` are **monotone** — set at any level they hold, nothing clears
 them.
-Resolution happens ONCE, in `Controller.Spawn`, and the merged spec is stored
-on the child's session: `rafiki get <child>` reports it (`routing`), resume
-never re-resolves it, and a policy edit after the spawn never rewrites a
-running child. Everything downstream sees the base id plus the stored spec —
-brackets are never re-parsed.
+The spawn and preset specs are the child's **declared** spec: merged ONCE in
+`Controller.Spawn`, stored on the child's session, reported by `rafiki get
+<child>` (`routing`), and never re-resolved on resume. Everything downstream
+sees the base id plus the declared spec — brackets are never re-parsed.
+
+The routing-policy rows are deliberately NOT part of that stored value. They
+are resolved on every request — the proxy face and every in-process fundi
+child merge the CURRENT rows under the declared spec (declared wins per key;
+`nodata`/`zdr`/`exclude` are monotone) — so `rafiki providers route set` is a
+live fix: a row written, or a key changed, after a spawn reaches a running
+child's next request. See "Routing policy" below.
 
 A spec is inspectable and steerable without a respawn:
 
@@ -137,12 +143,24 @@ rafiki providers route delete 'z-ai/glm-5.3'
 Per-model-line routing defaults stored in the daemon
 (`openrouter.route_policy`, `pkg/routepolicy`). Resolution is per key: a row
 fills the keys a spawn/preset spec leaves unset (a spawn's `[...]` beats a
-preset's, which beats these rows), and `nodata`/`zdr` ALWAYS hold — they OR
-into whatever the spec says and reach running children too, so a row set
-after a spawn governs that child's later requests. Reading the rows is open to
-any caller; writing (set, delete) requires a user credential or the local
-socket. A `set` appends and takes effect immediately — no restart; a
-`delete` appends a tombstone.
+preset's, which beats these rows), and `nodata`/`zdr`/`exclude` ALWAYS hold —
+they OR into whatever the spec says. The rows are resolved on EVERY request,
+never captured at spawn: the proxy face and a running fundi child both merge
+the current rows under the child's declared spec, so a row set — or a key
+changed, including `sort=` — after a spawn governs that child's later
+requests. That is the point of the feature: a broken provider or setting is
+fixed live, without a respawn. (A steer, below, is stored on the child and
+still wins per key.) The live read applies to in-process fundi children, the
+ones the daemon hosts; a manually run `rafikid fundi` carries only its
+declared `--routing` spec.
+
+A child spawned before this live behaviour existed may carry policy keys in
+its stored declared spec (they were merged at spawn then). Those baked keys
+still win per key, so a later `sort=`/`quant=`/`prefer=` row change cannot
+reach such a child — `rafiki route set <child> <spec>` (a steer) or a respawn
+does. `exclude`/`nodata`/`zdr` additions still land, because they union. Reading the rows is open to any caller; writing (set,
+delete) requires a user credential or the local socket. A `set` appends and
+takes effect immediately — no restart; a `delete` appends a tombstone.
 
 A policy line is a **glob over the model line**: the id is first reduced to
 its line (a leading `<provider>/` is stripped from a three-segment id, and a

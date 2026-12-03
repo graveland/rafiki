@@ -511,14 +511,14 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 		}
 		return true, "agent tree budget exhausted on " + root
 	}
-	// liveRoutingSource makes this child's llm.Client read its CURRENT stored
-	// routing spec on every request, so an operator's steering write
-	// (Controller.SetChildRouting) reaches the next request instead of being
-	// frozen at spawn. childID is closed over here, like CurrentMaxCost above,
-	// and not read from any argument. This is the single builder for spawn,
-	// resume AND startup recovery (see loadChildren), so all three get the live
-	// reader.
-	ro.RoutingSource = c.liveRoutingSource(childID, f.routing)
+	// liveRoutingSource makes this child's llm.Client resolve its routing spec on
+	// every request: the DECLARED spec (steerable via Controller.SetChildRouting)
+	// merged over the routing policy's CURRENT row, so both a steer AND a
+	// `rafiki providers route set` edit reach the next request instead of being
+	// frozen at spawn. childID is closed over here, like CurrentMaxCost above.
+	// This is the single builder for spawn, resume AND startup recovery (see
+	// loadChildren), so all three get the live reader.
+	ro.RoutingSource = c.liveRoutingSource(childID, f.model, f.routing)
 
 	// The fork node was resolved ONCE, before this call: at spawn from the
 	// request, on a resume from the stored record. It is never re-resolved
@@ -1124,18 +1124,30 @@ func inlineSkillBody(store skills.Store, materialize skillFileMaterializer) func
 }
 
 // liveRoutingSource returns the closure a fundi child's llm.Client reads on
-// every request (fundi.Config.RoutingSource → llm.WithRoutingSource): it
-// resolves the child's CURRENT stored routing spec, which
-// Controller.SetChildRouting rewrites when an operator steers the child, and
-// falls back to the spawn-time spec spawnRouting when the row is gone, the
-// stored spec is empty, or it no longer parses. A steer therefore lands on the
-// child's NEXT request instead of being frozen at spawn.
+// every request (fundi.Config.RoutingSource → llm.WithRoutingSource): the
+// child's DECLARED routing spec merged over the routing policy's CURRENT row
+// for its model line.
+//
+// The declared spec is the one stored on the session — the spawn's, its
+// preset's and every steer's, which Controller.SetChildRouting rewrites — so a
+// steer lands on the NEXT request. The policy is resolved again here on EVERY
+// call, never frozen at spawn: `rafiki providers route set` is an operator's
+// live fix for a broken provider or setting, and it must reach a child that is
+// already running (a changed sort, a new exclude). Declarations win per key;
+// the policy fills the gaps and its data flags/exclusions are monotone
+// (routing.Spec.Merge).
+//
+// model is the applied, provider-qualified model id the child was launched
+// with ("openrouter/~z-ai/glm-flash-latest"), translated once through the same
+// helper the spawn used so both resolve the same policy line. The fallback
+// spawnRouting is used when the row is gone, the stored spec is empty, or it
+// no longer parses.
 //
 // The string→Spec parse is cached, so an unchanged value is not re-parsed on
 // every request, and the fallback warnings are emitted once per failure mode,
 // never per request. The mutex makes concurrent reads (a retrying/streaming
 // client) and a racing steer safe.
-func (c *Controller) liveRoutingSource(childID, spawnRouting string) func() routing.Spec {
+func (c *Controller) liveRoutingSource(childID, model, spawnRouting string) func() routing.Spec {
 	spawnSpec, spawnErr := routing.ParseSpec(spawnRouting)
 	if spawnErr != nil {
 		// spawnRouting is empty or unparseable: fall back to the zero spec. This
@@ -1157,35 +1169,41 @@ func (c *Controller) liveRoutingSource(childID, spawnRouting string) func() rout
 		mu.Lock()
 		defer mu.Unlock()
 
-		snap, ok := c.st.Get(childID)
-		if !ok {
-			if !warnedRow {
-				warnedRow = true
-				slog.Warn("child row missing while resolving live routing; using the spawn-time spec",
-					"child", childID)
+		declared := spawnSpec
+		if snap, ok := c.st.Get(childID); ok {
+			switch snap.Routing {
+			case "":
+				// The row declares nothing: the spawn-time spec (normally empty
+				// too — this is the fallback slot) stands, and the policy fills
+				// everything it leaves unset.
+			case lastStr:
+				declared = lastSpec
+			default:
+				spec, err := routing.ParseSpec(snap.Routing)
+				if err != nil {
+					// Corruption only: keep the last GOOD stored spec rather
+					// than the original spawn spec, so a steer that parsed
+					// succeeds is not discarded by a later bad write.
+					if lastStr != "" {
+						declared = lastSpec
+					}
+					if !warnedBad {
+						warnedBad = true
+						slog.Warn("child's stored routing spec does not parse; keeping the last good spec",
+							"child", childID, "spec", snap.Routing, "error", err)
+					}
+				} else {
+					lastStr = snap.Routing
+					lastSpec = spec
+					declared = spec
+				}
 			}
-			return spawnSpec
+		} else if !warnedRow {
+			warnedRow = true
+			slog.Warn("child row missing while resolving live routing; using the spawn-time spec",
+				"child", childID)
 		}
-		// An empty stored spec means the child has no spec: use the spawn-time
-		// one, matching the once-parsed Routing's empty-means-default behaviour.
-		if snap.Routing == "" {
-			return spawnSpec
-		}
-		if snap.Routing == lastStr {
-			return lastSpec
-		}
-		spec, err := routing.ParseSpec(snap.Routing)
-		if err != nil {
-			if !warnedBad {
-				warnedBad = true
-				slog.Warn("child's stored routing spec does not parse; using the spawn-time spec",
-					"child", childID, "spec", snap.Routing, "error", err)
-			}
-			return spawnSpec
-		}
-		lastStr = snap.Routing
-		lastSpec = spec
-		return spec
+		return declared.Merge(c.routingPolicySpec(model))
 	}
 }
 
@@ -1253,10 +1271,11 @@ func (f agentFlags) toRuntimeOptions(cwd string, pool *pgxpool.Pool, hasExecutor
 		NoSkills:             noSkills,
 		Tools:                f.tools,
 		NoBuiltinTools:       f.noBuiltinTools,
-		// The daemon's once-resolved routing spec, carried verbatim into
+		// The child's declared routing spec, carried verbatim into
 		// RuntimeOptions.Routing (→ Config.Routing → llm.WithRouting).
 		// agentRuntimeOptionsFor adds RuntimeOptions.RoutingSource, which overrides
-		// this static value with the child's live stored spec.
+		// this static value with the declared spec merged over the LIVE routing
+		// policy (so a policy edit reaches a running child).
 		Routing:            f.routing,
 		NoContextFiles:     f.noContextFiles,
 		ContextFilesBudget: defaults.ContextFilesTokens,

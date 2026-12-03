@@ -142,11 +142,13 @@ type RuntimeOptions struct {
 	FakeTurns      string
 	Providers      *providers.Set
 	APIKeyOverride string
-	// Routing is the resolved canonical routing spec (routing.Spec.String())
-	// the daemon stamped at spawn. Carried verbatim into Config.Routing →
-	// llm.WithRouting; parsed once in clientOptions (a parse failure is a
-	// config validation error). Empty = no spec: the client's pre-spec
-	// provider-routing behaviour.
+	// Routing is the child's DECLARED canonical routing spec
+	// (routing.Spec.String()) — the spawn bracket merged with its preset's,
+	// plus every steer, resolved once by the daemon. The routing policy is NOT
+	// part of it: policy rows are resolved live per request. Carried verbatim
+	// into Config.Routing → llm.WithRouting; parsed once in clientOptions (a
+	// parse failure is a config validation error). Empty = no declared spec:
+	// the client's pre-spec provider-routing behaviour.
 	Routing string
 
 	// ForkFromNodeID is carried verbatim into Config.ForkFromNodeID: the node
@@ -156,9 +158,11 @@ type RuntimeOptions struct {
 
 	// RoutingSource, when non-nil, is carried into Config.RoutingSource and
 	// overrides Routing: the engine's llm.Client resolves the spec LIVE on
-	// every request (llm.WithRoutingSource), so an operator's steering write
-	// reaches the child's next request rather than being frozen at spawn. The
-	// daemon sets it for in-process fundi children; nil keeps Routing.
+	// every request (llm.WithRoutingSource), merging the child's declared spec
+	// with the routing policy's current row — so a steer AND a
+	// `rafiki providers route set` edit reach the child's next request rather
+	// than being frozen at spawn. The daemon sets it for in-process fundi
+	// children; nil keeps Routing.
 	RoutingSource func() routing.Spec
 
 	// Catalog is the daemon's shared model catalog, passed to the child's

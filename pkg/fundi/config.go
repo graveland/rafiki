@@ -158,21 +158,24 @@ type Config struct {
 	// can never land on a provider the caller did not address.
 	APIKeyOverride string
 
-	// Routing is the resolved canonical routing spec (routing.Spec.String(),
-	// e.g. "sort=price,nodata") the daemon resolved ONCE at spawn and stamped
-	// on this child. clientOptions parses it (a parse failure is a config
-	// validation error — a child that cannot state its routing must not start
-	// half-configured) and hands the spec to the engine's llm.Client via
-	// llm.WithRouting. Empty = no spec: the client keeps the pre-spec
-	// provider-routing behaviour byte-for-byte.
+	// Routing is the DECLARED canonical routing spec (routing.Spec.String(),
+	// e.g. "sort=price,nodata"): the spawn bracket merged with its preset's,
+	// resolved once by the daemon and stamped on this child. The routing policy
+	// is not part of it (it is resolved live per request). clientOptions parses
+	// it (a parse failure is a config validation error — a child that cannot
+	// state its routing must not start half-configured) and hands the spec to
+	// the engine's llm.Client via llm.WithRouting. Empty = no declared spec:
+	// the client keeps the pre-spec provider-routing behaviour byte-for-byte.
 	Routing string
 
 	// RoutingSource, when non-nil, overrides Routing: clientOptions hands it to
 	// the engine's llm.Client via llm.WithRoutingSource, so the client resolves
-	// the spec LIVE on every request. The daemon sets it for in-process fundi
-	// children so an operator's steering write reaches the child's next request
-	// instead of being frozen at spawn. nil (standalone `rafikid fundi`, and
-	// any caller with only a static spec) keeps the once-parsed Routing.
+	// the spec LIVE on every request — declared spec merged with the routing
+	// policy's current row. The daemon sets it for in-process fundi children so
+	// an operator's steer AND a `rafiki providers route set` edit reach the
+	// child's next request instead of being frozen at spawn. nil (standalone
+	// `rafikid fundi`, and any caller with only a static spec) keeps the
+	// once-parsed Routing.
 	RoutingSource func() routing.Spec
 
 	// Catalog is the shared model catalog handed to the engine's llm.Client
@@ -550,9 +553,9 @@ func (c Config) clientOptions() ([]llm.ClientOption, error) {
 		opts = append(opts, llm.WithSpanParent(c.SpanParent))
 	}
 
-	// The once-resolved routing spec, before the FakeTurns early-return below:
-	// a --fake-turns child must end up with the caller's spec just as it ends
-	// up with the caller's catalog and batcher (it does not reach the
+	// The declared routing spec, before the FakeTurns early-return below: a
+	// --fake-turns child must end up with the caller's spec just as it ends up
+	// with the caller's catalog and batcher (it does not reach the
 	// provider-routing code through the fake sender, but the client carries it
 	// the same way a real child would). Parse failure is a config validation
 	// error: the spec was canonical at spawn, so a spec that no longer parses
@@ -560,8 +563,9 @@ func (c Config) clientOptions() ([]llm.ClientOption, error) {
 	// child with silently-dropped routing.
 	//
 	// A non-nil RoutingSource WINS over the static Routing: it is the daemon's
-	// live reader of the child's stored spec, so the child follows an operator
-	// steer from its next request on.
+	// live reader — the declared spec merged with the routing policy's current
+	// row — so the child follows an operator steer AND a `rafiki providers
+	// route set` edit from its next request on.
 	if c.RoutingSource != nil {
 		opts = append(opts, llm.WithRoutingSource(c.RoutingSource))
 	} else if c.Routing != "" {

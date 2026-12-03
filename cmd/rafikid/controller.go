@@ -294,12 +294,15 @@ type Controller struct {
 	tracerProvider trace.TracerProvider
 
 	// routePolicy is the daemon's in-memory routing-policy view (routepolicy.
-	// Policy), consulted by resolveRouting at spawn — it fills the gaps the
-	// spawn/preset specs leave — and by RoutingFor, the proxy face's per-
-	// session resolver. Set once at startup via SetRoutePolicy; nil means no
-	// policy is loaded (a database-less daemon, or a failed startup load,
-	// which is logged and absorbed): resolution degrades to spawn+preset
-	// only, never a refusal to start.
+	// Policy), resolved on EVERY request: the proxy face's RoutingFor and every
+	// in-process fundi child's live routing source merge the current rows under
+	// the child's declared spec, so a row written now fixes a child that is
+	// already running. resolveRouting also reads it at spawn — only for the
+	// :batch refusal, since the policy is never stored on the session. Set once
+	// at startup via SetRoutePolicy; nil means no policy is loaded (a
+	// database-less daemon, or a failed startup load, which is logged and
+	// absorbed): resolution degrades to the child's declared spec only, never a
+	// refusal to start.
 	routePolicy *routepolicy.Policy
 
 	// reviewQ is the conversation-review worker's bounded queue. Non-nil
@@ -827,12 +830,13 @@ func catalogPricer(cat *routing.ModelCatalog, set *providers.Set) insights.Price
 	}
 }
 
-// SetRoutePolicy records the daemon's routing-policy view, consulted by
-// resolveRouting at spawn and by RoutingFor on the proxy face. Called once at
-// startup, before the socket accepts anything — mirrors SetCatalog. A nil
-// policy is refused and leaves the field nil (the same rule connectapi's
-// Set*Manager setters enforce): an absent policy must stay "absent", degrading
-// resolution to spawn+preset only, never a nil-panicking *routepolicy.Policy.
+// SetRoutePolicy records the daemon's routing-policy view, resolved per request
+// by RoutingFor on the proxy face and by every in-process child's live routing
+// source. Called once at startup, before the socket accepts anything — mirrors
+// SetCatalog. A nil policy is refused and leaves the field nil (the same rule
+// connectapi's Set*Manager setters enforce): an absent policy must stay
+// "absent", degrading resolution to the child's declared spec only, never a
+// nil-panicking *routepolicy.Policy.
 func (c *Controller) SetRoutePolicy(p *routepolicy.Policy) {
 	if p == nil {
 		return
@@ -2398,11 +2402,13 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		modelAlias = presetAlias
 	}
 
-	// Routing resolves ONCE, immediately after the preset it merges under:
-	// the spawn/preset specs are parsed out of Model (brackets stripped into
-	// the base id), the policy row fills the gaps, and the merged spec rides
-	// req.Routing from here on — stored on the session, plumbed to the child,
-	// labelled, and kept verbatim across resume. Never re-resolved.
+	// Routing resolves ONCE, immediately after the preset it merges under: the
+	// spawn/preset specs are parsed out of Model (brackets stripped into the
+	// base id) and their DECLARED merge rides req.Routing from here on — stored
+	// on the session, plumbed to the child, labelled, and kept verbatim across
+	// resume. The routing policy is deliberately NOT folded in: it is resolved
+	// on every request (RoutingFor, the fundi child's live source), so a
+	// `rafiki providers route set` edit reaches a child that is already running.
 	req, err = c.resolveRouting(spawnModel, routingPreset, req)
 	if err != nil {
 		return protocol.SpawnResponseData{}, err
