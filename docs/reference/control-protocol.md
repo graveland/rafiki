@@ -1456,8 +1456,11 @@ bounded first-line preview, and a `truncation_hint` directing the caller to
 `GetMemory`. Oversized metadata may also be omitted from that preview.
 Continue with `next_page_token` as `page_token` until empty, even if the page
 is shorter than requested. A token is opaque and bound to the owner, prefix,
-depth, filters and body projection; only the page size can change. Invalid tokens,
-negative depth, invalid limits and malformed timestamps return `CodeInvalidArgument`.
+depth, filters, body projection, and caller visibility class. A named Control
+user can see project identity anchors; agents and children cannot. Tokens
+cannot cross these two visibility classes, even for the same owner. Only the
+page size can change. Invalid tokens, negative depth, invalid limits and
+malformed timestamps return `CodeInvalidArgument`.
 
 Filters combine with AND over the requested subtree before applying the page
 limit. `expired_only` matches a non-null `valid_until` at or before the first
@@ -1521,10 +1524,13 @@ to child paths and memory leaves, including paged `MemoryTree` views. There
 is no pagination footer.
 
 Pages after the first see current data; changes before the cursor are not
-revisited. Tokens are opaque, owner- and query-bound (prefix, depth, mode and
-whether previews are included), independent of page size, and valid on the
-issuing daemon process. On token refusal after restart or failover, refresh
-the node from the beginning. No snapshot is kept between requests.
+revisited. Tokens are opaque and bound to the owner, query (prefix, depth,
+mode and whether previews are included), and caller visibility class. A named
+Control user can see project identity anchors; agents and children cannot.
+Tokens cannot cross these two visibility classes, even for the same owner.
+Tokens are independent of page size and valid on the issuing daemon process.
+On token refusal after restart or failover, refresh the node from the
+beginning. No snapshot is kept between requests.
 
 The path index is not filtered by staleness. Use paged `MemoryTree` for a
 filtered listing of the entire selected subtree. For confirmation of a subtree
