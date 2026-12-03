@@ -85,29 +85,41 @@ func (s *Store) QueueDarajaNotice(ctx context.Context, id, daemon, launch, body 
 
 // QueueWorkerSilence uses the lifecycle queue's prompt-only delivery gates.
 // Serialize against each worker's row, then take a fresh snapshot for dedup.
-func (s *Store) QueueWorkerSilence(ctx context.Context, id, daemon, launch, body string) (bool, error) {
+func (s *Store) QueueWorkerSilence(ctx context.Context, id, daemon, launch, noticeID, body string) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	var current string
-	err = tx.QueryRow(ctx, `SELECT child_id FROM conversations.child WHERE child_id=$1 FOR UPDATE`, id).Scan(&current)
-	if err != nil {
+	// Lock in a separate statement so the dedup read has a fresh snapshot
+	// even after waiting for another enqueuer's commit.
+	if _, err := tx.Exec(ctx, `SELECT child_id FROM conversations.child WHERE child_id=$1 FOR UPDATE`, id); err != nil {
 		return false, err
 	}
-	tag, err := tx.Exec(ctx, `INSERT INTO conversations.agent_inbox(id,child_id,mode,source,coalesce_key,body)
- SELECT uuidv7()::text,p.child_id,'prompt',$4,'worker-silence:' || c.child_id,$5
+	var queued, lag bool
+	err = tx.QueryRow(ctx, `WITH eligible AS (
+ SELECT p.child_id AS recipient, c.status
  FROM conversations.child c JOIN conversations.child p ON p.child_id=c.parent_id AND p.child_id<>c.child_id
  WHERE c.child_id=$1 AND coalesce(c.daemon_id,'')=$2 AND c.closed_at IS NULL AND p.closed_at IS NULL
  AND coalesce(c.labels->>'rafiki/daraja-notice-launch','')=$3 AND p.owner_user_id IS NOT DISTINCT FROM c.owner_user_id
- AND c.notify_policy='result' AND c.status IN ('running','streaming','tool_running')
- AND NOT EXISTS (SELECT 1 FROM conversations.agent_inbox i WHERE i.child_id=p.child_id AND i.source=$4 AND i.coalesce_key='worker-silence:' || c.child_id AND i.state IN ('pending','sent'))`, id, daemon, launch, inbox.WorkerSilenceSource, body)
+ AND c.notify_policy='result'
+ AND NOT EXISTS (SELECT 1 FROM conversations.agent_inbox i WHERE i.id=$6 OR
+   (i.child_id=p.child_id AND i.source=$4 AND i.coalesce_key='worker-silence:' || c.child_id AND i.state IN ('pending','sent')))
+ ), inserted AS (
+ INSERT INTO conversations.agent_inbox(id,child_id,mode,source,coalesce_key,body)
+ SELECT $6,recipient,'prompt',$4,'worker-silence:' || $1,$5 FROM eligible
+ WHERE status IN ('running','streaming','tool_running')
+ ON CONFLICT (id) DO NOTHING RETURNING id
+ ) SELECT EXISTS (SELECT 1 FROM inserted),
+ EXISTS (SELECT 1 FROM eligible WHERE status NOT IN ('running','streaming','tool_running'))`, id, daemon, launch, inbox.WorkerSilenceSource, body, noticeID).Scan(&queued, &lag)
 	if err != nil {
 		return false, err
+	}
+	if lag {
+		return false, inbox.ErrWorkerSilenceStatusLag
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() == 1, nil
+	return queued, nil
 }

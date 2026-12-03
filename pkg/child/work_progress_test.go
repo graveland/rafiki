@@ -23,3 +23,20 @@ func TestWorkerProgressObservesOnlyWorkerOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerProgressGateSkipsClassifier(t *testing.T) {
+	calls := 0
+	c := &Child{onWorkerProgress: func(*Child) { calls++ }, shouldObserveWorkerProgress: func(*Child) bool { return false }}
+	frame := []byte(`{"type":"assistant","message":{"content":"eligible content"}}`)
+	if allocs := testing.AllocsPerRun(100, func() { c.observeWorkerProgress(frame) }); allocs != 0 {
+		t.Fatalf("disabled observer allocated %.1f times per frame (JSON was decoded)", allocs)
+	}
+	if calls != 0 {
+		t.Fatal("disabled observation classified progress")
+	}
+	c.shouldObserveWorkerProgress = func(*Child) bool { return true }
+	c.observeWorkerProgress(frame)
+	if calls != 1 {
+		t.Fatal("enabled observation did not report progress")
+	}
+}

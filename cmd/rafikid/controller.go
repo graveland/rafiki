@@ -1260,6 +1260,7 @@ func (c *Controller) installChildHooks(spec *child.SpawnSpec, kind string) (clau
 	spec.NativeSink, spec.OnMeta, spec.OnSubagent = c.childHooks(spec.ChildID)
 	if kind == protocol.KindClaude || kind == protocol.KindFundi {
 		spec.OnWorkerProgress = c.workerProgress
+		spec.ShouldObserveWorkerProgress = c.observesWorkerProgress
 	}
 	// A script child's raw output is published as coalesced durable ScriptOutput
 	// events (script_output.go). Every other kind leaves the hook nil — its

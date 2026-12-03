@@ -4,6 +4,7 @@ import (
 	"connectrpc.com/connect"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
@@ -328,7 +329,7 @@ func issueDarajaTestCredential(t *testing.T, pool *darajapool.Pool, childID stri
 // Pause the real disconnect callback after pool removal; replace the relay
 // before releasing it. The sentinel after the production hook joins it.
 func TestDarajaProductionDisconnectBindingAndReconnectRace(t *testing.T) {
-	for _, mode := range []string{"same-generation", "new-generation", "missing-binding", "stays-offline"} {
+	for _, mode := range []string{"same-generation", "new-generation", "new-intent-no-relay", "missing-binding", "stays-offline"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newForkFixture(t)
 			c := f.ctrl
@@ -390,13 +391,18 @@ func TestDarajaProductionDisconnectBindingAndReconnectRace(t *testing.T) {
 			case "same-generation":
 				_, err = a.connectRelay(ctx, id, upgradeconn.SchemeBearer, peer.credential, mux)
 				ck.NoError(err)
-			case "new-generation":
+			case "new-generation", "new-intent-no-relay":
 				tk, err := reg.MintTicket(id)
 				ck.NoError(err)
 				snap, _ := c.st.Get(id)
 				ck.NoError(c.beforeDarajaLaunch(req, id, "", "executor", &snap)(ctx, sha256.Sum256([]byte(tk))))
-				_, err = a.connectRelay(ctx, id, upgradeconn.SchemeTicket, tk, mux)
-				ck.NoError(err)
+				if mode == "new-generation" {
+					_, err = a.connectRelay(ctx, id, upgradeconn.SchemeTicket, tk, mux)
+					ck.NoError(err)
+				} else {
+					_, err = pool.ClientFor(id)
+					ck.True(errors.Is(err, darajapool.ErrDarajaLost), "new intent must not have a relay")
+				}
 			case "missing-binding":
 				c.darajaNoticeBindings.Delete(id)
 			}
@@ -417,6 +423,18 @@ func TestDarajaProductionDisconnectBindingAndReconnectRace(t *testing.T) {
 			} else {
 				ck.Eq("", snap.Labels[darajaStateLabel])
 				ck.Empty(items)
+				if mode == "new-intent-no-relay" {
+					rows, err := f.store.List(ctx)
+					ck.NoError(err)
+					for _, row := range rows {
+						if row.ChildID == id {
+							ck.Eq(snap.Labels[darajaNoticeLaunchLabel], row.Labels[darajaNoticeLaunchLabel])
+							ck.Eq("", row.Labels["rafiki/daraja-notice-mask"], "stale relay must not consume successor uncertainty")
+							return
+						}
+					}
+					t.Fatal("missing committed successor intent")
+				}
 			}
 		})
 	}

@@ -141,6 +141,12 @@ automatically relaunches that intent. A definite pre-RPC failure can be
 retried. Closing releases the sibling name, not the execution boundary; verify
 stop and side effects before starting replacement work. In-host Claude process restarts are part of the same
 host launch. An incomplete first spawn is not resumable from its intent alone.
+If the database loses both a fresh reservation's commit acknowledgement and
+confirmation of its cleanup, the reservation may hold the name without appearing
+in the current daemon's list until boot reloads it. A lost relaunch compare-and-swap
+acknowledgement may also leave the daemon with an old launch key: further resumes
+may be refused until boot reloads the durable intent. Neither case authorizes an
+automatic retry or proves stop.
 
 The coordinator should use its normal authority to inspect the child
 (`agent_list`, `agent_view`), its assigned work (`task_list`), and any executor
@@ -169,8 +175,12 @@ If a budget hold is seen at the check, no new notice is generated, and clearing
 a hold restarts the interval. The notice
 is a timestamped, non-steering prompt, deduped while one for that worker is
 pending or unconfirmed; recipient ownership, idle, lease and budget gates
-still apply. The timer is in-memory; a failed DB enqueue logs and does not
-wake the parent out of band.
+still apply. Tool milestones are start and completion: the managed Fundi runtime
+has no trustworthy incremental tool-output event on this path, so silent tools
+can still trigger the advisory. The timer is in-memory. On an enqueue error or
+lagging persisted status, the daemon retries once after a second only while the
+same observation is current. New progress cancels the retry; there is no
+out-of-band prompt on database failure.
 
 A silent tool or provider can be healthy; a loop emitting output may still
 be stuck. This signal does not detect script, native thread or detached job

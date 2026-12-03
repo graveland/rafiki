@@ -13,6 +13,7 @@ import (
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/clock"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -187,7 +188,7 @@ func TestLifecycleWorkerSilenceFollowsRealProgressAndBudget(t *testing.T) {
 	ck.Empty(pending())
 	clk.Advance(time.Second)
 	ck.Len(pending(), 1)
-	queued, err := f.store.QueueWorkerSilence(ctx, id, c.daemonID, "", "duplicate")
+	queued, err := f.store.QueueWorkerSilence(ctx, id, c.daemonID, "", "test-duplicate", "duplicate")
 	ck.NoError(err)
 	ck.False(queued)
 	ck.Len(pending(), 1)
@@ -226,7 +227,7 @@ func TestLifecycleWorkerSilenceFollowsRealProgressAndBudget(t *testing.T) {
 	f.pool.Close()
 	clk.Advance(workerSilenceLimit / 2)
 	c.workerSilence.mu.Lock()
-	attempted := c.workerSilence.spells[id].sent
+	attempted := c.workerSilence.spells[id].observation != nil
 	c.workerSilence.mu.Unlock()
 	ck.True(attempted, "deadline exercised the outage")
 	ck.False(hasFrame(parentCh, "prompt", deadlineText), "DB failure must not inject the replacement advisory live")
@@ -256,7 +257,7 @@ func TestLifecycleWorkerSilenceDurableScopeAndLease(t *testing.T) {
 			labels[childstore.LabelParent] = tc.parent
 		}
 		ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{ChildID: tc.id, OwnerUserID: tc.owner, DaemonID: c.daemonID, Status: string(protocol.StatusStreaming), Kind: protocol.KindClaude, SpawnedAt: time.Now(), Labels: labels, NotifyPolicy: tc.policy}))
-		queued, err := f.store.QueueWorkerSilence(ctx, tc.id, c.daemonID, "", "scoped silence")
+		queued, err := f.store.QueueWorkerSilence(ctx, tc.id, c.daemonID, "", "test-"+tc.id, "scoped silence")
 		ck.NoError(err)
 		ck.Eq(tc.want, queued, tc.id)
 	}
@@ -274,9 +275,113 @@ func TestLifecycleWorkerSilenceDurableScopeAndLease(t *testing.T) {
 	// Silence is not routed to a closed durable parent even if the worker row remains.
 	ck.NoError(f.store.Delete(ctx, parent))
 	ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{ChildID: "after-close", DaemonID: c.daemonID, Status: string(protocol.StatusStreaming), Kind: protocol.KindClaude, SpawnedAt: time.Now(), Labels: map[string]string{childstore.LabelParent: parent}, NotifyPolicy: protocol.NotifyResult}))
-	queued, err := f.store.QueueWorkerSilence(ctx, "after-close", c.daemonID, "", "closed parent")
+	queued, err := f.store.QueueWorkerSilence(ctx, "after-close", c.daemonID, "", "test-closed", "closed parent")
 	ck.NoError(err)
 	ck.False(queued)
 	// Do not let fixture teardown rewrite the closed row as a fake Fundi child.
 	ck.NoError(c.st.Update(parent, func(s *childstore.Session) { s.Kind = protocol.KindClaude }))
+}
+
+func TestLifecycleWorkerSilenceRetriesOnlyCurrentObservation(t *testing.T) {
+	for _, mode := range []string{"status-lag", "db-error", "new-progress", "persistent-error", "lost-ack"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newForkFixture(t)
+			c := f.ctrl
+			ck := assert.NewAborting(t)
+			ctx := t.Context()
+			clk := clock.NewFakeClock(time.Now())
+			c.clk = clk
+			c.sched = sched.New(clk, time.Second)
+			db := &workerSilenceFault{Store: f.store, mode: mode}
+			c.children = db
+			parent := spawnTestChild(t, c, nil)
+			const id = "quiet-retry"
+			spec := child.SpawnSpec{ChildID: id, Cwd: t.TempDir(), PiBinary: fakePiBin(t), Env: []string{"FAKE_PI_SESSION_ID=" + f.conversation(t)}}
+			c.installChildHooks(&spec, protocol.KindFundi)
+			ch, err := child.Spawn(ctx, spec)
+			ck.NoError(err)
+			c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindFundi, NotifyPolicy: protocol.NotifyResult, Labels: map[string]string{childstore.LabelParent: parent}, Status: protocol.StatusSpawning, StartedAt: time.Now()})
+			c.cm.Add(id, ch)
+			_, err = c.activateLiveChild(id, ch, fakePiBin(t), protocol.SpawnRequest{Kind: protocol.KindFundi}, nil, true, "", "")
+			ck.NoError(err)
+			ck.False(c.observesWorkerProgress(ch), "idle child should skip progress decoding")
+			ck.NoError(ch.Send([]byte(`__emit_event:{"type":"agent_start"}`)))
+			ck.Eventually(time.Second, "working observer armed", func() error {
+				if !c.observesWorkerProgress(ch) {
+					return fmt.Errorf("missing active progress observer")
+				}
+				return nil
+			})
+			setStatus := func(status protocol.Status) {
+				_, err := f.pool.Exec(ctx, `UPDATE conversations.child SET status=$2 WHERE child_id=$1`, id, status)
+				ck.NoError(err)
+			}
+			if mode == "status-lag" {
+				setStatus(protocol.StatusIdle)
+			}
+			clk.Advance(workerSilenceLimit)
+			ck.Len(db.ids, 1)
+			q := inboxdb.New(f.pool)
+			pending, err := q.Pending(ctx, parent)
+			ck.NoError(err)
+			if mode == "lost-ack" {
+				ck.Len(pending, 1)
+				ck.NoError(q.MarkConsumed(ctx, []string{pending[0].ID}))
+			} else {
+				ck.Empty(pending)
+			}
+			if mode == "status-lag" {
+				setStatus(protocol.StatusStreaming)
+			}
+			if mode == "new-progress" {
+				ck.NoError(ch.Send([]byte(`__emit_event:{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"resumed"}]}}`)))
+				ck.Eventually(time.Second, "cancel stale observation", func() error {
+					c.workerSilence.mu.Lock()
+					defer c.workerSilence.mu.Unlock()
+					if c.workerSilence.spells[id].observation != nil {
+						return fmt.Errorf("retry still current")
+					}
+					return nil
+				})
+			}
+			clk.Advance(workerSilenceRetryDelay)
+			if mode == "new-progress" {
+				ck.Len(db.ids, 1)
+			} else {
+				ck.Len(db.ids, 2)
+				ck.Eq(db.ids[0], db.ids[1], "retry changed the idempotency key")
+			}
+			pending, err = q.Pending(ctx, parent)
+			ck.NoError(err)
+			if mode == "db-error" || mode == "status-lag" {
+				ck.Len(pending, 1)
+			} else {
+				ck.Empty(pending)
+			}
+			if mode == "persistent-error" {
+				clk.Advance(3 * workerSilenceRetryDelay)
+				ck.Len(db.ids, 2)
+				ck.False(c.observesWorkerProgress(ch), "exhausted turn must stop decoding")
+			}
+		})
+	}
+}
+
+type workerSilenceFault struct {
+	*childstoredb.Store
+	mode string
+	ids  []string // scheduler calls are observed after FakeClock.Advance returns
+}
+
+func (s *workerSilenceFault) QueueWorkerSilence(ctx context.Context, id, daemon, gen, notice, body string) (bool, error) {
+	s.ids = append(s.ids, notice)
+	first := len(s.ids) == 1
+	if s.mode == "persistent-error" || first && (s.mode == "db-error" || s.mode == "new-progress") {
+		return false, errors.New("injected enqueue failure")
+	}
+	queued, err := s.Store.QueueWorkerSilence(ctx, id, daemon, gen, notice, body)
+	if err == nil && first && s.mode == "lost-ack" {
+		return false, errors.New("injected lost enqueue acknowledgement")
+	}
+	return queued, err
 }

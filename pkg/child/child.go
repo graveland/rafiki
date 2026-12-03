@@ -58,6 +58,9 @@ type SpawnSpec struct {
 	NativeSink func(*rafikiv1.Event)
 	// OnWorkerProgress receives actual stdout work events before capture gates.
 	OnWorkerProgress func(*Child)
+	// ShouldObserveWorkerProgress gates the optional classifier before JSON
+	// decoding. Nil enables the hook whenever OnWorkerProgress is installed.
+	ShouldObserveWorkerProgress func(*Child) bool
 
 	// OnMeta, when non-nil, is called each time the sniffer learns session or
 	// model metadata from a stdout frame.
@@ -331,16 +334,17 @@ type Child struct {
 	// production writer, and Shutdown its only reader.
 	abandonAfter time.Duration
 
-	sm               *StateMachine
-	provider         ProtocolProvider
-	nativeSink       func(*rafikiv1.Event)
-	onWorkerProgress func(*Child)
-	gate             *messageGate
-	onMeta           func(SnifferMetadata)
-	onSubagent       func(SubagentObservation)
-	onUserReplay     func(string)
-	onAssistantMsg   func(string)
-	onScriptOutput   func(stream, line string, terminated bool)
+	sm                          *StateMachine
+	provider                    ProtocolProvider
+	nativeSink                  func(*rafikiv1.Event)
+	onWorkerProgress            func(*Child)
+	shouldObserveWorkerProgress func(*Child) bool
+	gate                        *messageGate
+	onMeta                      func(SnifferMetadata)
+	onSubagent                  func(SubagentObservation)
+	onUserReplay                func(string)
+	onAssistantMsg              func(string)
+	onScriptOutput              func(stream, line string, terminated bool)
 	// preShutdownStatus is the status before BeginShutdown was called, captured
 	// so handleChildExit can record the child's real pre-exit state (idle,
 	// streaming, etc.) rather than "shutting_down" which is an artifact of the
@@ -442,30 +446,31 @@ func Spawn(ctx context.Context, spec SpawnSpec) (*Child, error) {
 	}
 
 	c := &Child{
-		ID:               spec.ChildID,
-		spec:             spec,
-		runner:           r,
-		stdin:            stdin,
-		stdout:           stdout,
-		stderr:           stderr,
-		cmdCh:            make(chan []byte, 16),
-		ready:            make(chan struct{}),
-		done:             make(chan struct{}),
-		processDone:      make(chan struct{}),
-		bus:              bus.New[[]byte](bus.Options{}),
-		ring:             ring.New(ring.Options{}),
-		sm:               sm,
-		provider:         prov,
-		nativeSink:       spec.NativeSink,
-		onWorkerProgress: spec.OnWorkerProgress,
-		onMeta:           spec.OnMeta,
-		onSubagent:       spec.OnSubagent,
-		onUserReplay:     spec.OnUserReplay,
-		onAssistantMsg:   spec.OnAssistantMessage,
-		onScriptOutput:   spec.OnScriptOutput,
-		transitionCh:     make(chan struct{}, 1),
-		idle:             make(chan struct{}),
-		abandonAfter:     abandonTimeout,
+		ID:                          spec.ChildID,
+		spec:                        spec,
+		runner:                      r,
+		stdin:                       stdin,
+		stdout:                      stdout,
+		stderr:                      stderr,
+		cmdCh:                       make(chan []byte, 16),
+		ready:                       make(chan struct{}),
+		done:                        make(chan struct{}),
+		processDone:                 make(chan struct{}),
+		bus:                         bus.New[[]byte](bus.Options{}),
+		ring:                        ring.New(ring.Options{}),
+		sm:                          sm,
+		provider:                    prov,
+		nativeSink:                  spec.NativeSink,
+		onWorkerProgress:            spec.OnWorkerProgress,
+		shouldObserveWorkerProgress: spec.ShouldObserveWorkerProgress,
+		onMeta:                      spec.OnMeta,
+		onSubagent:                  spec.OnSubagent,
+		onUserReplay:                spec.OnUserReplay,
+		onAssistantMsg:              spec.OnAssistantMessage,
+		onScriptOutput:              spec.OnScriptOutput,
+		transitionCh:                make(chan struct{}, 1),
+		idle:                        make(chan struct{}),
+		abandonAfter:                abandonTimeout,
 	}
 
 	if _, ok := prov.(messageGated); ok && spec.NativeSink != nil {
@@ -959,9 +964,8 @@ func (c *Child) readStdout() {
 		// BusFrames/publishBus below still see and publish every frame, so live
 		// subscribers keep getting every delta.
 		c.resetProviderIfDue()
-		if c.onWorkerProgress != nil && isWorkerProgress(line) {
-			c.onWorkerProgress(c)
-		}
+		c.observeWorkerProgress(line)
+
 		if !isMessageUpdate(line) {
 			c.ring.Append(line, ts)
 		}

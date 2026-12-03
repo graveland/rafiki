@@ -29,6 +29,10 @@ const DarajaNoticeSource = "daraja-state"
 // WorkerSilenceSource is a durable, prompt-only progress observation.
 const WorkerSilenceSource = "worker-silence"
 
+// ErrWorkerSilenceStatusLag is retryable: scope and dedup passed, but the
+// working state observed by the controller is not yet visible in the row.
+var ErrWorkerSilenceStatusLag = errors.New("worker silence: working status not persisted")
+
 type LifecycleObservation int
 
 const (

@@ -4,6 +4,12 @@ package child
 
 import "encoding/json"
 
+func (c *Child) observeWorkerProgress(line []byte) {
+	if c.onWorkerProgress != nil && (c.shouldObserveWorkerProgress == nil || c.shouldObserveWorkerProgress(c)) && isWorkerProgress(line) {
+		c.onWorkerProgress(c)
+	}
+}
+
 // isWorkerProgress recognizes positive evidence at stdout ingress. It does
 // not count keepalive/status/replay frames or native Task thread output.
 func isWorkerProgress(line []byte) bool {
@@ -22,6 +28,8 @@ func isWorkerProgress(line []byte) bool {
 		return false
 	}
 	switch f.Type {
+	// The managed Fundi emitter produces start/end, not incremental
+	// tool_execution_update records with a verifiable new-output delta.
 	case "tool_execution_start", "tool_execution_end":
 		return f.ToolID != ""
 	case "assistant", "user", "message_update", "message_end":
