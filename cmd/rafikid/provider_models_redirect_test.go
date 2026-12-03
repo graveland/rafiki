@@ -4,11 +4,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,10 +23,18 @@ import (
 func TestOwnerModelsFetchRedirectPolicy(t *testing.T) {
 	const bearer, account, etag = "synthetic-bearer", "synthetic-account", `"synthetic-etag"`
 	const privatePath, privateQuery = "/synthetic-private-path", "synthetic-private-query"
-	for _, name := range []string{"different-port", "same-origin"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		callbackErr  error
+	}{
+		{name: "different-port", reason: providerhttp.ErrUnsafeRedirect.Error()},
+		{name: "malformed-location", reason: "HTTP request failed"},
+		{name: "canceled", reason: "request canceled", callbackErr: context.Canceled},
+		{name: "timed-out", reason: "request timed out", callbackErr: os.ErrDeadlineExceeded},
+		{name: "same-origin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ck := assert.NewCollecting(t)
-			cross := name == "different-port"
 			var first, final, foreign, leaked atomic.Int32
 			foreignOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				foreign.Add(1)
@@ -36,8 +46,13 @@ func TestOwnerModelsFetchRedirectPolicy(t *testing.T) {
 			}))
 			defer foreignOrigin.Close()
 			location := "/final"
-			if cross {
+			switch tc.name {
+			case "different-port":
 				location = foreignOrigin.URL + privatePath + "?q=" + privateQuery
+			case "malformed-location":
+				location = foreignOrigin.URL + privatePath + "%zz?q=" + privateQuery
+			case "canceled", "timed-out":
+				location += "?q=" + privateQuery
 			}
 			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer "+bearer || r.Header.Get(chatGPTAccountHeader) != account || r.Header.Get("If-None-Match") != etag {
@@ -85,7 +100,7 @@ func TestOwnerModelsFetchRedirectPolicy(t *testing.T) {
 				Jar:     jar,
 				CheckRedirect: func(*http.Request, []*http.Request) error {
 					callbacks++
-					return nil
+					return tc.callbackErr
 				},
 			}
 			var logs bytes.Buffer
@@ -100,16 +115,22 @@ func TestOwnerModelsFetchRedirectPolicy(t *testing.T) {
 			ck.Eq(int32(1), first.Load(), "one initial request")
 			ck.Eq(int32(0), foreign.Load(), "no foreign request")
 			ck.Eq(int32(0), leaked.Load(), "no foreign credential headers")
-			if cross {
-				ck.Eq(1, attempts, "no retry or fallback on refusal")
-				ck.Eq(0, callbacks, "policy runs before caller callback")
+			if tc.reason != "" {
+				ck.Eq(1, attempts, "no retry or fallback on fetch failure")
+				if tc.callbackErr == nil {
+					ck.Eq(0, callbacks, "unsafe or malformed Location never reaches the caller callback")
+				} else {
+					ck.Eq(1, callbacks)
+				}
 				ck.Eq(int32(0), final.Load())
 				ck.Eq(etag, stored.ModelsETag)
 				ck.Eq(chatGPTModelsJSON, string(stored.ModelsJSON))
-				ck.StrContains(logs.String(), providerhttp.ErrUnsafeRedirect.Error())
+				logged := logs.String()
+				ck.StrContains(logged, "provider models: fetch failed")
 				for _, marker := range []string{foreignOrigin.URL, privatePath, privateQuery, bearer, account} {
-					ck.False(strings.Contains(logs.String(), marker), "no target URL or credentials in refusal logs")
+					ck.False(strings.Contains(logged, marker), "fetch log disclosed a synthetic URL or credential marker")
 				}
+				ck.StrContains(logged, `reason="`+tc.reason+`"`)
 			} else {
 				ck.Eq(2, attempts)
 				ck.Eq(1, callbacks)

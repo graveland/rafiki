@@ -1598,7 +1598,7 @@ func (p *providerCreds) refreshModels(ctx context.Context, owner, provider strin
 	resp, err := providerhttp.Do(providerhttp.Guarded(client), req)
 	if err != nil {
 		slog.Warn("provider models: fetch failed",
-			"owner", owner, "provider", provider, "error", err)
+			"owner", owner, "provider", provider, "reason", modelFetchFailureReason(err))
 		return
 	}
 	defer resp.Body.Close()
@@ -1647,6 +1647,22 @@ func (p *providerCreds) refreshModels(ctx context.Context, owner, provider strin
 	// generation is re-checked here too, closing the window between the test
 	// above and the write.
 	p.rememberFetchedModels(key, dir, gen)
+}
+
+// Do errors can quote an upstream Location that net/http could not parse,
+// before the redirect guard runs. Never log their text.
+func modelFetchFailureReason(err error) string {
+	var timeout interface{ Timeout() bool }
+	switch {
+	case errors.Is(err, providerhttp.ErrUnsafeRedirect):
+		return providerhttp.ErrUnsafeRedirect.Error()
+	case errors.Is(err, context.Canceled):
+		return "request canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return "request timed out"
+	default:
+		return "HTTP request failed"
+	}
 }
 
 // ─── Provider login backend ──────────────────────────────────────────────────

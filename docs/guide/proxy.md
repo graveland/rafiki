@@ -47,8 +47,10 @@ Same-origin `301`/`302`/`303` retain Go’s normal POST-to-GET behavior;
 `307`/`308` may resend the body to the same origin. Configure the final URL
 directly if your gateway redirects to another host, scheme or port. Batch,
 embedding, ChatGPT issuer requests, and ChatGPT model directory fetches use
-the same rule. A refused directory redirect is logged without its destination
-and leaves the cached directory in place. For `via_executor`
+the same rule. Model directory request failures leave the cached directory
+in place. The daemon logs a fixed reason for a blocked redirect, timeout,
+cancellation or other request failure, without logging the URL or raw error.
+For `via_executor`
 providers, upgrade the executor along with the daemon: the daemon refuses
 to send a provider request to executors that do not advertise this protection.
 Generic MCP proxy redirect behavior does not change. A missing executor
