@@ -204,10 +204,9 @@ func newSetupFixture(t *testing.T) *setupFixture {
 	t.Cleanup(func() { os.RemoveAll(runDir) })
 	t.Setenv("XDG_RUNTIME_DIR", runDir)
 	t.Setenv("XDG_STATE_HOME", filepath.Join(runDir, "state"))
-	// Point setup's providers.toml at the scratch dir: paths.Get(paths.Providers)
-	// reads RAFIKI_PROVIDERS first, and a developer's exported value would send
-	// the step's writes to their real file.
-	t.Setenv("RAFIKI_PROVIDERS", filepath.Join(runDir, "providers.toml"))
+	// Use isolateProfiles' scratch XDG config. Blank the override so the
+	// default fixture tests implicit setup without touching a real registry.
+	t.Setenv(paths.Providers, "")
 	// A key exported in the developer's shell is ADOPTED into service.env (the
 	// daemon's real precedence puts the environment above the file), which would
 	// make every seeded fixture depend on that shell. Empty it: no value is not
@@ -467,13 +466,29 @@ func TestSetupKeyValidIsWritten(t *testing.T) {
 	c.StrContains(string(pb), `default_provider = "openrouter"`, "an openrouter-only install must default to openrouter:\n")
 }
 
-// TestSetupNoProviderPrintsNote: with no provider, the operator sees the exact note.
+// An implicit setup with no providers succeeds without creating a registry.
 func TestSetupNoProviderPrintsNote(t *testing.T) {
 	c := assert.NewAborting(t)
 	f := newSetupFixture(t)
 
-	c.NoError(f.runSetup(), "setup with no provider")
+	c.NoError(f.runSetup(), "implicit setup with no provider")
 	c.StrContains(f.out.String(), noProviderNote, "the no-provider note is missing or altered:\n")
+	_, err := os.Stat(paths.ProvidersFile())
+	c.True(os.IsNotExist(err), "implicit no-provider setup must not write a registry: %v", err)
+}
+
+func TestSetupNoProviderRefusesExplicitRegistry(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSetupFixture(t)
+	path := filepath.Join(t.TempDir(), "required.toml")
+	t.Setenv(paths.Providers, path)
+
+	err := f.runSetup()
+	c.Error(err, "an explicitly selected registry requires a provider")
+	c.StrContains(err.Error(), "configure a provider or unset RAFIKI_PROVIDERS", "actionable refusal")
+	c.NotStrContains(f.out.String(), noProviderNote, "do not report implicit setup success")
+	_, err = os.Stat(path)
+	c.True(os.IsNotExist(err), "setup must not write an empty registry: %v", err)
 }
 
 // TestSetupExposeDefaultsToLoopback: without --expose the proxy binds loopback.
