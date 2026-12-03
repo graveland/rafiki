@@ -92,6 +92,9 @@ func cliCmdContextIn(ctx context.Context, t *testing.T, d *daemon, configDir str
 		writeCliProfile(t, configDir, d.socketPath)
 	}
 	cmd := exec.CommandContext(ctx, cliBinary(), args...)
+	// A setup/migrate descendant can retain stdout/stderr after the CLI
+	// exits or is killed. Bound the wait for those pipes to close as well.
+	cmd.WaitDelay = 2 * time.Second
 	// XDG_STATE_HOME too: `rafiki create` records the model it spawned into
 	// the client state file, so an un-isolated run writes a remembered model
 	// into the DEVELOPER's real preferences from a test daemon's fixture.
@@ -108,6 +111,42 @@ func cliCmdContextIn(ctx context.Context, t *testing.T, d *daemon, configDir str
 		"XDG_CONFIG_HOME="+configDir,
 	)
 	return cmd
+}
+
+func TestCLIContextBoundsInheritedOutput(t *testing.T) {
+	ck := assert.NewAborting(t)
+	read, hold, err := os.Pipe()
+	ck.NoError(err)
+	defer read.Close()
+	defer hold.Close()
+
+	// The descendant inherits the captured output and cannot exit until we
+	// close fd 3's writer. The shell itself exits normally. A context deadline
+	// alone cannot make CombinedOutput return once the shell has exited.
+	cmd := cliCmdContextIn(t.Context(), t, nil, "")
+	cmd.Path = "/bin/sh"
+	cmd.Args = []string{"sh", "-c", `(read -r _ <&3 || :) & printf 'parent exiting\n'`}
+	cmd.Env = []string{}
+	cmd.ExtraFiles = []*os.File{read}
+	type outcome struct {
+		out []byte
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		out, err := cmd.CombinedOutput()
+		done <- outcome{out, err}
+	}()
+	select {
+	case result := <-done:
+		ck.ErrorIs(result.err, exec.ErrWaitDelay)
+		ck.Eq("parent exiting\n", string(result.out))
+	case <-time.After(15 * time.Second):
+		// Unblock the helper and join it even if WaitDelay was removed.
+		_ = hold.Close()
+		result := <-done
+		t.Fatalf("CombinedOutput waited for the descendant to release the pipe: %v; output: %q", result.err, result.out)
+	}
 }
 
 // subprocessEnv is the environment for a subprocess a test starts (rafikid,

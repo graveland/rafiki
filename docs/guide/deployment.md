@@ -858,14 +858,30 @@ RAFIKI_REQUIRE_PROTECTED_MEMORY=1 go test -race -count=1 ./test/integration -run
 ```
 
 Run **one composite final gate** against the same reviewed, immutable integration
-HEAD: unfiltered `make check` inside verified network-none Linux with disposable
-loopback PostgreSQL 18, real `rg`, `RAFIKI_REQUIRE_DB=1`,
-`RAFIKI_REQUIRE_PROTECTED_MEMORY=1`, and a fresh `GOCACHE`; then
-`PNPM_CONFIG_OFFLINE=true CARGO_NET_OFFLINE=true make check-web check-sdk-rust`
-on macOS at exactly that HEAD. A cached pass cannot verify the current namespace.
-Do not bypass the isolation preflight or select tests out of the gate. The Go/Python
-leg exercises Linux, not Darwin-specific Go runtime behavior; the web/Rust legs
-remain on macOS.
+HEAD:
+
+1. Run unfiltered `make check` inside verified network-none Linux with disposable
+   loopback PostgreSQL 18. Use a fresh archive or checkout **without `.env`**;
+   `make test` sources `.env` after inheriting the runner environment, so a host
+   `.env` can override the synthetic `RAFIKI_TEST_DSN`. Set the DSN explicitly
+   to the disposable database and set both `RAFIKI_REQUIRE_DB=1` and
+   `RAFIKI_REQUIRE_PROTECTED_MEMORY=1`. Use only synthetic credentials; do not
+   expose host credentials or a real Claude executable to the runner.
+2. For that Linux run, provision real `rg` (ripgrep) and `golangci-lint` on PATH,
+   a pre-populated, read-only `GOMODCACHE`, and a fresh writable `GOCACHE`. Set
+   `GOFLAGS=-mod=readonly GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local`. A cached
+   test pass cannot verify the current namespace. Provision an executable
+   Python with `pytest` and `httpx` from `sdk/python/uv.lock`; point
+   `RAFIKI_TEST_SDK_PYTHON` to that executable (or an executable wrapper).
+   Alternatively, make the matching pre-synced SDK test venv available to `uv`
+   in the runner and set `UV_OFFLINE=1`. The verbose `test-sdk-python` output
+   inside `make check` must show `TestPythonSDKUnitTests` passing; a Python SDK
+   skip is a **failed gate**, even if `make check` exits zero.
+3. Run `PNPM_CONFIG_OFFLINE=true CARGO_NET_OFFLINE=true make check-web check-sdk-rust`
+   on macOS at exactly that HEAD, using pre-populated dependency caches.
+
+Do not bypass the isolation preflight or select tests out of the gate. The
+Go/Python leg exercises Linux, not Darwin-specific Go runtime behavior.
 A deny HTTP(S) proxy can witness and reject
 attempted CONNECTs, but DNS, proxy-bypassing transports and subprocesses can
 ignore proxy environment variables. For the separately authorised manual
