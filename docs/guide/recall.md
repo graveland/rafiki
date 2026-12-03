@@ -313,10 +313,14 @@ members unless you repeat
 `--select`; it refuses atomically on conflict and never overwrites a live key.
 A single-move source tombstone cannot be restored while its destination is
 still live. A task note must still belong to the same task in the same ledger
-and owner, identified by its full numeric handle, not an alias. Restore
-refuses orphaned notes and notes whose task moved after deletion, even if the
-old handle was reused. `--as` can rename a note but cannot detach it or attach
-it to another task.
+and owner, identified by its full hierarchical numeric handle, not an alias.
+A canonical task-note path starts with `<ledger>.tasks.<handle>`: handle
+components are positive decimal integers without leading zeros. Paths that
+match this shape are treated as notes because there is no marker to tell them
+apart. Ordinary nonnumeric paths such as `notes.tasks.ideas` remain eligible
+to move or restore under the ordinary rules. Restore refuses orphaned notes
+and notes whose task moved after deletion, even if the old handle was reused.
+`--as` can rename a note but cannot detach it or attach it to another task.
 
 A tree rename counts memories and tasks together for `--expect-count`
 (including explicit zero); a mismatch changes nothing. `rm -r` and forward
@@ -326,17 +330,21 @@ cap, but transaction and wire limits still apply. The daemon checks the lift
 inside the mutation transaction. Tree undo uses the rename receipt's
 batch ID and refuses a diverged tree; a trash batch and a rename batch are
 not interchangeable. Neither endpoint may be `child` or a descendant (even
-for an offline child), or at or below a ledger's `tasks` label. Move the whole
-ledger to keep its notes attached to the same tasks.
+for an offline child), an exact `<ledger>.tasks` path, or a numeric task-note
+path. Move the whole ledger to keep its notes attached to the same tasks.
+A note that would lose its task association refuses the whole move; the
+conflict identifies the offending memory.
 
-A successful rename may warn about live agents still using the source slug
-only when the effective source is exactly `projects.<slug>`, not a nested
-path. For undo, this is the forward move's destination. Resume can still use
-a saved prompt for the old slug.
+After a successful nonempty rename, the daemon may warn about same-owner
+live agents still using the source slug only when the effective source is
+exactly `projects.<slug>`, not a nested path. For undo, this is the forward
+move's destination. Resume can still use a saved prompt for the old slug.
 
 Bulk and tree delete, restore, and forward and inverse rename have a 30-second
-total transaction budget, including checkout and commit, subject to an earlier
-request deadline. PostgreSQL 17 and later also enforce a transaction timeout.
+transaction budget, from checkout through the commit attempt, subject to an
+earlier request deadline. Rollback cleanup can take up to five additional
+seconds on a separate context. PostgreSQL 17 and later also enforce a
+transaction timeout.
 The CLI does not automatically replay an ambiguous mutation. If the
 connection fails, the request is canceled or times out, or the daemon returns
 `Internal`, `Unknown`, or `Unavailable`, do not assume the mutation rolled

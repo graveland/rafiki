@@ -1386,13 +1386,17 @@ rafiki memory status
   tombstone; restoring in place keeps the ID but clears old deletion, move,
   approval and writer attribution. Task notes must remain on the same task;
   restore cannot revive a note whose task was moved or replaced. Rename
-  endpoints cannot be `child` or its descendants, or at or below a ledger's
-  `tasks` label. Move the whole ledger to carry its task notes. A move may
-  warn about live agents only if its effective source is exactly
-  `projects.<slug>` (the forward destination when undoing). Bulk and tree
-  delete, restore, and forward and inverse moves have a 30-second transaction
-  budget. Count and structured conflict refusals exit nonzero, with diagnostics
-  on stderr and the original protobuf JSON receipt on stdout in `-j`/`-J` modes.
+  endpoints cannot be `child` or its descendants, an exact `<ledger>.tasks`
+  path, or a numeric task-note path. Ordinary nonnumeric paths such as
+  `notes.tasks.ideas` are not reserved by this rule. Move the whole ledger
+  to carry its task notes. After a successful nonempty move, the daemon may
+  warn about same-owner live agents using the old slug only if the effective
+  source is exactly `projects.<slug>` (the forward destination when undoing).
+  Bulk and tree delete, restore, and forward and inverse moves have a 30-second
+  transaction budget through the commit attempt; rollback cleanup can add
+  up to five seconds. Count and structured conflict refusals exit nonzero, with
+  diagnostics on stderr and the original protobuf JSON receipt on stdout in
+  `-j`/`-J` modes.
   The CLI does not replay ambiguous mutations, including single-key writes.
   After a connection failure, cancellation, timeout, or an `Internal`,
   `Unknown`, or `Unavailable` response, inspect current state before retrying.
