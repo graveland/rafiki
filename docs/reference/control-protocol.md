@@ -4719,13 +4719,20 @@ reusable PID/PGID, an attempted reap, or an exit notification that can precede
 respawn is not proof. Do not infer a stop from the child disappearing from the
 agent list or from a shutdown response that can race a restart.
 
-When a DB-backed daemon observes launch or close uncertainty, it can enqueue a
-nonterminal notice for the same-owner direct parent even with `notify=result`.
-There is no direct-parent notice for a top-level child or one whose direct
-parent is missing or closed. Once committed to the inbox, the notice is durable.
-Normal prompt delivery can wake an idle parent that the daemon owns. A busy or
-budget-held parent keeps the notice pending; an exited but resumable parent
-cannot receive it until it resumes and is eligible for delivery.
+Ordinary exit/result settlement describes the observed wrapper outcome, not
+whether the remote execution stopped. Connected MCP sessions of the worker's
+owner can receive ordinary settlement live, not a durable coordinator notice.
+Separately, a DB-backed daemon can enqueue a nonterminal notice for an uncertain
+launch, wrapper exit or close, or a transient local auto-resume failure. It
+can do so even with `notify=result`, but only for the same-owner direct parent
+(including ownerless direct lineage). No such notice is queued for a top-level
+child, across owners, or if the direct parent is missing or closed.
+
+Once committed to the inbox, the notice is durable. Normal prompt delivery
+can wake an idle parent on its serving daemon, subject to budget and applicable
+lease gates. A busy or budget-held parent keeps the notice pending; an exited
+but resumable parent cannot receive it until it resumes and is eligible for
+delivery.
 
 Queueing is best-effort, with one attempt and at most two retries per
 observation. A later uncertainty event, restart or ownership adoption can
@@ -4733,11 +4740,17 @@ surface launch uncertainty again, and the exited-assignment sweep can revisit
 uncertain closes with held work. Recovery does not replay every event: a
 transient disconnect lost before observation may never surface. A notice is
 not a stop receipt and grants no additional authority; its absence is never
-evidence that the remote launch stopped. See
-[assignments on remote exit and close](memory-lifecycle.md#assignments-on-remote-exit-and-close).
+evidence that the remote launch stopped.
+
+A managed Daraja host launch requires a UUID intent committed before the launch
+RPC. It identifies an attempt, not a successful start or a stop. Recovery can
+show an unfinalized intent for inspection without automatically starting another
+host. A missed five-second startup readiness probe can produce a separate
+notice; after startup, connected silence is not a general stall or death signal.
+See [assignments on remote exit and close](memory-lifecycle.md#assignments-on-remote-exit-and-close).
 
 The parent coordinator manages the child and its tasks using its existing
-child and task authority. Without an eligible parent, whoever is coordinating
+child, task and executor authority. Without an eligible parent, whoever is coordinating
 the work should inspect `rafiki list` and the task ledger directly. The ledger
 is authoritative for which assignments are still held, even after a child
 leaves the list. Before releasing or reassigning work, establish that the
