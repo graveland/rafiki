@@ -23,6 +23,8 @@ var (
 	// ErrOpenRouterNotConfigured refuses an OpenRouter model when the proxy has
 	// no OpenRouter key.
 	ErrOpenRouterNotConfigured = errors.New("openrouter not configured for model")
+	// ErrAnthropicNotConfigured refuses a native request without a native upstream.
+	ErrAnthropicNotConfigured = errors.New("native Anthropic Messages route requires [providers.anthropic] with kind=anthropic")
 )
 
 // RouteModel decides where the proxy sends model, which must already be

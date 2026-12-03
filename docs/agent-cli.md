@@ -358,6 +358,13 @@ Anthropic entry uses `ANTHROPIC_API_KEY`). Use `name/model` for a configured
 provider, or a bare model ID for `default_provider`. An OpenRouter ID such as
 `vendor/model` must be prefixed with its registry name (`openrouter/vendor/model`)
 in direct mode, or sent via the proxy.
+
+**A proxy URL is not a network boundary.** Only the `anthropic` and
+`openrouter` registry senders are replaced by the bearer proxy sender. Other
+providers, including a different `default_provider` or a fallback to another
+provider, can contact their configured endpoints directly using their own
+credentials. Use a registry containing only the two proxy-routed names if
+Analyze must not send directly to a configured provider.
 Both paths refuse an unusable explicit `RAFIKI_PROVIDERS` file; `--compact`
 needs no registry or upstream.
 

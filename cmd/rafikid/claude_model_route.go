@@ -25,10 +25,18 @@ import (
 // resolve yet (an alias against a cold catalog) is admitted: the catalog may be
 // warm by the first turn, and the proxy remains the authority.
 func (c *Controller) checkClaudeModelRoutable(req protocol.SpawnRequest) error {
-	if req.Kind != protocol.KindClaude || req.Model == "" {
+	if req.Kind != protocol.KindClaude {
 		return nil
 	}
 	if url, _ := c.proxyEndpoint(); url == "" || !proxyRoutesKind(req.Kind) {
+		return nil
+	}
+	_, native := faceAnthropic(c.providers)
+	// With no explicit model Claude Code chooses a native bare alias.
+	if req.Model == "" {
+		if !native {
+			return claudeModelRefusal("%v", server.ErrAnthropicNotConfigured)
+		}
 		return nil
 	}
 	resolved, err := routing.ResolveModel(c.catalog, "", req.Model)
@@ -41,9 +49,12 @@ func (c *Controller) checkClaudeModelRoutable(req protocol.SpawnRequest) error {
 	}
 	passthrough := proxyenv.PassthroughAuthFor(mode, req.Model)
 	_, key := faceOpenRouter(c.providers)
-	_, err = server.RouteModel(resolved, passthrough, key != "")
+	route, err := server.RouteModel(resolved, passthrough, key != "")
 	switch {
 	case err == nil:
+		if route == server.RouteAnthropic && !native {
+			return claudeModelRefusal("model %q: %v", req.Model, server.ErrAnthropicNotConfigured)
+		}
 		return nil
 	case errors.Is(err, server.ErrPassthroughNonAnthropic):
 		return claudeModelRefusal("model %q is not an Anthropic model, and passthrough auth bills your Claude subscription, which the proxy will not route to OpenRouter; set passthrough_auth=off or use an Anthropic model", req.Model)

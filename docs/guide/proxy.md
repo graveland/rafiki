@@ -32,6 +32,18 @@ a slash-free name is a model alias or an error (the refusal names the
 provider-qualified spelling). The daemon ships no built-in per-line provider
 pin.
 
+The raw face refuses a native route if the registry lacks a `[providers.anthropic]`
+entry with `kind = "anthropic"`. This includes caller-auth passthrough, token
+counting and the native connectivity probe. The built-in registry includes
+that entry.
+
+Unlike the raw face, `llm.Client` uses registry addresses: `anthropic/claude-x`
+and `anthropic/opus-latest` select the named `anthropic` provider even when
+`default_provider` differs. A missing named provider is an error. The legacy
+`~anthropic/claude-<tier>-latest` catalog alias is not a registry address: when
+resolved to a bare Anthropic id, it still uses `default_provider`. Spell the
+explicit `anthropic/<tier>-latest` address to select the Anthropic provider.
+
 A **child's** model (`llm.Conversation`, which every `fundi` child and the
 daemon's own jobs run on) takes the same names plus one more: a
 `<provider>/gpt-<tier>-latest` for a provider of kind `openai-responses` /

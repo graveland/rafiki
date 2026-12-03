@@ -243,10 +243,17 @@ internal client, and direct `rafikid agent analyze` take their credentials from
 the provider's `api_key_env`. Internal senders also honor `session_header`.
 The built-in native provider names `ANTHROPIC_API_KEY`. To use a third-party
 gateway, name its credential variable explicitly; the ambient Anthropic key
-is not substituted for it. If no native `anthropic` entry exists, internal
-model addressing follows the registry, while the raw Messages face retains
-its public Anthropic route (caller auth for passthrough, otherwise the built-in
-`ANTHROPIC_API_KEY`).
+is not substituted for it. If no native `anthropic` entry exists, the raw
+Messages face refuses native models, including caller-auth passthrough, without
+contacting an upstream.
+Internal generation follows its registry address.
+
+**Upgrading an Anthropic gateway:** set `api_key_env` to the variable that
+actually holds the gateway key and populate it in the daemon service
+environment. If the gateway used to take its key from `ANTHROPIC_API_KEY`
+regardless of `api_key_env`, migrate the key to the named variable before
+restarting. An explicitly keyless gateway uses `base_url` and omits
+`api_key_env`; an unset named variable produces a startup warning.
 
 The daemon's OpenRouter slash-model, failover and chat routes use the
 `[providers.openrouter]` entry only if its kind is `anthropic-openrouter` and

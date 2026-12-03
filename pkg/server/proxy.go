@@ -455,7 +455,7 @@ func (p *MessagesProxy) buildAndDo(ctx context.Context, url, key, path string, b
 		up.Header.Set("Authorization", "Bearer "+key)
 	case cred != "":
 		up.Header.Set("Authorization", cred)
-	default:
+	case key != "":
 		up.Header.Set("x-api-key", key)
 	}
 	if v := r.Header.Get("anthropic-version"); v != "" {
@@ -1116,6 +1116,11 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 		// doOpenRouter forwards slash ids untranslated.
 		resp, err = p.doOpenRouter(r.Context(), path, req, r, cr.convID)
 		return resp, "openrouter", err, false
+	}
+	if p.upstreamURL == "" {
+		p.failTurn(r, cr, ErrAnthropicNotConfigured.Error())
+		http.Error(w, ErrAnthropicNotConfigured.Error(), http.StatusBadGateway)
+		return nil, "", nil, true
 	}
 	if passthrough {
 		// No breaker and no failover: every fallback path this function owns
@@ -2218,6 +2223,10 @@ func (p *MessagesProxy) ServeCountTokens(w http.ResponseWriter, r *http.Request)
 // unreachable is the correct answer — and records the pair when request
 // recording is on.
 func (p *MessagesProxy) ServeHello(w http.ResponseWriter, r *http.Request) {
+	if p.upstreamURL == "" {
+		http.Error(w, ErrAnthropicNotConfigured.Error(), http.StatusBadGateway)
+		return
+	}
 	start := time.Now()
 	body, _ := io.ReadAll(r.Body) // a probe carries no body; read anyway so recording sees any bytes
 	up, err := http.NewRequestWithContext(r.Context(), r.Method, p.upstreamURL+r.URL.Path, bytes.NewReader(body))

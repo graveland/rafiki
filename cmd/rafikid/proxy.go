@@ -263,8 +263,15 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	pool := opts.Pool
 	defaultModel := resolveDefaultModel(opts.Config)
 	set := providersOrDefault(opts.Providers)
-	anthropic := faceAnthropic(set)
-	anthropicKey := anthropic.APIKey()
+	var anthropicKey string
+	if anthropic, ok := faceAnthropic(set); ok {
+		anthropicKey = anthropic.APIKey()
+		if anthropicKey == "" && !anthropic.Keyless() {
+			logger.Warn("native Anthropic key is unset; set the configured variable in the daemon environment, or omit api_key_env for a keyless gateway; caller auth passthrough is unaffected", "api_key_env", anthropic.APIKeyEnv)
+		} else if anthropic.Keyless() && messagesUpstreamURL(set) == "https://api.anthropic.com" {
+			logger.Warn("native Anthropic public endpoint has no api_key_env; configure a key for non-passthrough requests, or set base_url for a keyless gateway")
+		}
+	}
 	openrouterURL, openrouterKey := faceOpenRouter(set)
 
 	// The daemon's one conversation store, in scope here because this function
@@ -586,21 +593,20 @@ func resolveDefaultModel(cfg Config) string {
 	return paths.Get(paths.DefaultModel)
 }
 
-// faceAnthropic supplies the raw Anthropic Messages route independently of
-// internal model addressing. It keeps Claude passthrough available even in a
-// registry with no native Anthropic sender. A different provider kind cannot
-// supply a raw Anthropic Messages endpoint or its credential.
-func faceAnthropic(set *providers.Set) providers.Provider {
-	if p, ok := providersOrDefault(set).Get("anthropic"); ok && p.Kind == providers.KindAnthropic {
-		return p
-	}
-	p, _ := providers.Default().Get("anthropic")
-	return p
+// faceAnthropic returns the registry's native Messages provider. A custom
+// registry may disable this route by omitting the entry or using another kind.
+func faceAnthropic(set *providers.Set) (providers.Provider, bool) {
+	p, ok := providersOrDefault(set).Get("anthropic")
+	return p, ok && p.Kind == providers.KindAnthropic
 }
 
-// messagesUpstreamURL returns the Anthropic Messages base URL without trailing slashes.
+// messagesUpstreamURL returns the native base URL, or an empty URL for a
+// disabled route. Only a configured native entry gets the public URL default.
 func messagesUpstreamURL(set *providers.Set) string {
-	p := faceAnthropic(set)
+	p, ok := faceAnthropic(set)
+	if !ok {
+		return ""
+	}
 	if p.BaseURL == "" {
 		return "https://api.anthropic.com"
 	}

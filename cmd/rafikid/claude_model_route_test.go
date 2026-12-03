@@ -113,19 +113,34 @@ func TestSpawnRefusesAnUnroutableClaudeModel(t *testing.T) {
 	ck.Eq(before, len(c.st.List()), "a refused spawn registers no child")
 }
 
-// The proxy routes by the shape of the resolved id, not through the provider
-// registry: "anthropic/<id>" is stripped to a bare Anthropic id by
-// routing.ResolveModel. A providers.toml with no "anthropic" provider must not
-// make the check refuse what the proxy serves.
-func TestClaudeSpawnAdmitsAnAnthropicIDWithNoAnthropicProvider(t *testing.T) {
-	c := proxiedClaude(t, "")
-	c.providers = &providers.Set{
-		DefaultProvider: "ollama",
-		Providers: map[string]providers.Provider{
-			"ollama":     {Name: "ollama", Kind: providers.KindOpenAI},
-			"openrouter": {Name: "openrouter", Kind: providers.KindAnthropicOpenRouter},
-		},
-	}
+func TestClaudeSpawnRefusesUnavailableNativeRegistryRoute(t *testing.T) {
+	for _, wrongKind := range []bool{false, true} {
+		c := proxiedClaude(t, "synthetic-router-key")
+		t.Setenv("ANTHROPIC_API_KEY", "synthetic-ambient-key")
+		c.providers = providers.Default()
+		c.providers.DefaultProvider = "openrouter"
+		delete(c.providers.Providers, "anthropic")
+		if wrongKind {
+			c.providers.Providers["anthropic"] = providers.Provider{Name: "anthropic", Kind: providers.KindAnthropicOpenRouter}
+		}
+		ck := assert.NewCollecting(t)
+		for _, model := range []string{"claude-opus-4-8", "anthropic/claude-opus-4-8", ""} {
+			for _, auth := range []string{"on", "off"} {
+				ck.ErrorContains(c.checkClaudeModelRoutable(claudeReq(model, auth)), "native Anthropic Messages route requires", "wrongKind=%t model=%q auth=%q", wrongKind, model, auth)
+			}
+		}
+		ck.NoError(c.checkClaudeModelRoutable(claudeReq("openai/gpt-5", "off")), "configured direct slash route remains available")
 
-	assert.NewCollecting(t).NoError(c.checkClaudeModelRoutable(claudeReq("anthropic/claude-opus-5-5", "")), "admit")
+		// Exercise the real spawn admission before child creation as well.
+		// The fixture has no live executor, and PATH cannot resolve a Claude binary.
+		t.Setenv("PATH", t.TempDir())
+		spawner := selectFixture(t, "")
+		spawner.providers, spawner.proxyURL, spawner.proxyToken = c.providers, c.proxyURL, c.proxyToken
+		before := len(spawner.st.List())
+		req := claudeReq("anthropic/claude-opus-4-8", "on")
+		req.Cwd = t.TempDir()
+		_, err := spawner.Spawn(t.Context(), req, users.Identity{})
+		ck.ErrorContains(err, "native Anthropic Messages route requires")
+		ck.Eq(before, len(spawner.st.List()), "refusal creates no child")
+	}
 }

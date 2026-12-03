@@ -2,15 +2,14 @@
 
 package main
 
-// The proxy face's /v1/messages upstream comes from the same provider config
-// the senders read. Two branches, both pinned here:
+// The raw /v1/messages route uses the native entry from the provider registry:
 //
 //   - a configured [providers.anthropic] base_url WINS, so an operator pointing
 //     rafiki at an Anthropic-compatible endpoint gets that endpoint for the face
 //     every claude child talks through — not just for fundi children, whose
 //     sender already honoured it;
-//   - no declared base_url falls back to the literal public API, so an operator
-//     who declares none sees byte-identical behaviour to before this existed.
+//   - a native entry with no base_url uses the public API;
+//   - a custom registry with no native entry leaves the route disabled.
 //
 // The integration half lives in test/integration (TestClaudeDeliveryCapture*),
 // where a daemon booted with a providers.toml naming a local fake actually
@@ -52,9 +51,9 @@ func TestMessagesUpstreamURL(t *testing.T) {
 			set:  nil,
 			want: "https://api.anthropic.com",
 		},
-		"a registry with no anthropic entry falls back": {
+		"a registry with no anthropic entry disables native forwarding": {
 			set:  &providers.Set{Providers: map[string]providers.Provider{"other": {Name: "other"}}},
-			want: "https://api.anthropic.com",
+			want: "",
 		},
 		// An empty string is "not declared", not "the empty URL": forwarding to
 		// "" would be a request with no scheme, which every caller would see as a

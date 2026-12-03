@@ -7,6 +7,11 @@ runs `rafiki service refresh`, which migrates the database, then restarts the da
 services (interrupting live agents; they recover on restart). Run `rafiki service refresh` yourself
 after upgrading any other way. If the migration fails nothing is restarted.
 
+**Custom Anthropic gateway:** before restarting, check the provider’s
+`api_key_env` and migrate the key in the daemon service environment if it
+previously relied on `ANTHROPIC_API_KEY`. See the [credential migration
+steps](configuration.md#anthropic-compatible-providers).
+
 **Self-managed installs** (the `install.sh` route, and source builds) update with
 `rafiki upgrade`: it downloads the latest release, verifies its signature against
 keys built into the binary, replaces `rafiki` and `rafikid` in place, then runs

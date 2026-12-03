@@ -137,3 +137,40 @@ func TestKindVendorNamesAreRoutingVendors(t *testing.T) {
 		ck.Eq(tc.vendor, got, "%q's vendor", string(tc.kind))
 	}
 }
+
+// Check the actual dispatch and wire model with synthetic senders: the raw
+// Messages resolver's prefix stripping must not re-address a registry model.
+func TestConversationDispatchesExplicitAnthropicUnderOtherDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, want string
+		missing           bool
+	}{
+		{"explicit concrete", "anthropic/claude-opus-4-8", "anthropic:claude-opus-4-8", false},
+		{"explicit tier", "anthropic/opus-latest", "anthropic:claude-opus-4-8", false},
+		{"catalog tilde alias leaves routing to the default", "~anthropic/claude-opus-latest", "work:claude-opus-4-8", false},
+		{"explicit missing", "anthropic/claude-opus-4-8", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			set := latestFixtureSet()
+			var calls []string
+			opts := []ClientOption{WithProviders(set), WithCatalog(latestFixtureCatalog(t)), WithProviderSender("work", recordingSender{name: "work", calls: &calls})}
+			if !tc.missing {
+				set.Providers["anthropic"] = providers.Provider{Name: "anthropic", Kind: providers.KindAnthropic}
+				opts = append(opts, WithProviderSender("anthropic", recordingSender{name: "anthropic", calls: &calls}))
+			}
+			c, err := NewClient(opts...)
+			ck.NoError(err)
+			conv, err := c.Conversation(t.Context(), NewConversation("", "test"), Model(tc.model))
+			ck.NoError(err)
+			_, err = conv.Send(t.Context(), UserText("synthetic"))
+			if tc.missing {
+				ck.ErrorContains(err, "unknown provider")
+				ck.Len(calls, 0, "absent provider never forwards to the default")
+			} else {
+				ck.NoError(err)
+				ck.EqDeep([]string{tc.want}, calls)
+			}
+		})
+	}
+}
