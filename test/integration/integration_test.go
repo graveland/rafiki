@@ -141,8 +141,9 @@ type daemon struct {
 
 // daemonFixtureEnv keeps anthropic/sonnet-latest on the real resolver without
 // requiring a developer cache or an OpenRouter fetch. Keep the catalog separate
-// from state so wiping state does not drop the model. A closed loopback proxy
-// blocks nonlocal Go HTTP(S) even for keyless senders; loopback fakes bypass it.
+// from state so wiping state does not drop the model. The closed loopback proxy
+// covers Go clients using ProxyFromEnvironment, not transports that ignore it.
+// Loopback fakes still work; network-none is the gate's actual egress boundary.
 func daemonFixtureEnv(t *testing.T, homeDir string) []string {
 	t.Helper()
 	cacheHome := filepath.Join(homeDir, "cache")
@@ -151,6 +152,7 @@ func daemonFixtureEnv(t *testing.T, homeDir string) []string {
 		"XDG_CACHE_HOME="+cacheHome,
 		"XDG_CONFIG_HOME="+homeDir,
 		"RAFIKI_PROVIDERS=",
+		"RAFIKI_CONFIG=",
 		"HTTP_PROXY=http://127.0.0.1:0",
 		"HTTPS_PROXY=http://127.0.0.1:0",
 		"NO_PROXY=localhost,127.0.0.1,::1",

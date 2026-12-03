@@ -36,10 +36,8 @@ func telemetryFakeTurns(t *testing.T) string {
 	return path
 }
 
-// telemetryConfigEnv isolates the daemon from the developer's real config. The
-// test suite's daemons do not set XDG_CONFIG_HOME, so an ambient rafikid.toml
-// (or RAFIKI_CONFIG) would otherwise be read; both are pinned at a scratch
-// directory whose config file does not exist, which means "defaults".
+// telemetryConfigEnv selects defaults in a scratch directory, including for
+// direct subprocess launches outside the common daemon harness.
 func telemetryConfigEnv(t *testing.T) []string {
 	t.Helper()
 	dir := t.TempDir()

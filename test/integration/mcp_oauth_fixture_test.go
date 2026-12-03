@@ -939,8 +939,7 @@ allow_http_hosts = ["127.0.0.1"]
 	path := filepath.Join(dir, "rafikid.toml")
 	c.NoError(os.WriteFile(path, []byte(cfg), 0o600), "write rafikid.toml")
 	return []string{
-		// The suite's daemons otherwise inherit the developer's XDG_CONFIG_HOME
-		// (unset → ~/.config), so an ambient rafikid.toml would be read.
+		// Explicitly select this fixture when overriding the harness defaults.
 		"XDG_CONFIG_HOME=" + dir,
 		"RAFIKI_CONFIG=" + path,
 	}

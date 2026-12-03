@@ -889,16 +889,7 @@ func restartDaemon(t *testing.T, old *daemon, daemonID string, extraEnv ...strin
 	t.Helper()
 	c := assert.NewAborting(t)
 	cmd := exec.Command(daemonBinary())
-	cmd.Env = subprocessEnv(
-		"HOME="+old.homeDir,
-		"XDG_RUNTIME_DIR="+old.homeDir,
-		"XDG_STATE_HOME="+old.homeDir,
-		"XDG_DATA_HOME="+old.homeDir,
-		"RAFIKI_DB="+os.Getenv("RAFIKI_TEST_DSN"),
-		"RAFIKI_DAEMON_ID="+daemonID,
-		"RAFIKI_PROXY_LISTEN=127.0.0.1:0",
-		"RAFIKI_PPROF_LISTEN=off",
-	)
+	cmd.Env = append(old.proc.Environ(), "RAFIKI_DAEMON_ID="+daemonID)
 	cmd.Env = append(cmd.Env, extraEnv...)
 	stderr := &stderrBuf{}
 	cmd.Stderr = stderr

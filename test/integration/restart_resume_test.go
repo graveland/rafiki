@@ -35,6 +35,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -65,11 +66,19 @@ type blockingFakeLLM struct {
 
 func newBlockingFakeLLM(t *testing.T) *blockingFakeLLM {
 	t.Helper()
+	return newObservedFakeLLM(t, nil)
+}
+
+func newObservedFakeLLM(t *testing.T, observe func(*http.Request)) *blockingFakeLLM {
+	t.Helper()
 	f := &blockingFakeLLM{release: make(chan struct{}), arrived: make(chan struct{}, 64)}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/messages" || r.Method != http.MethodPost {
 			http.NotFound(w, r)
 			return
+		}
+		if observe != nil {
+			observe(r)
 		}
 		f.requests.Add(1)
 		select {
@@ -123,18 +132,10 @@ base_url = %q
 func restartResumeDaemon(t *testing.T, d1 *daemon, id, providersPath string, extraEnv ...string) *daemon {
 	t.Helper()
 	cmd := exec.Command(daemonBinary())
-	cmd.Env = append(os.Environ(),
-		"HOME="+d1.homeDir,
-		"XDG_RUNTIME_DIR="+d1.homeDir,
-		"XDG_STATE_HOME="+d1.homeDir,
-		"XDG_DATA_HOME="+d1.homeDir,
-		"RAFIKI_DB="+os.Getenv("RAFIKI_TEST_DSN"),
-		"RAFIKI_EXECUTORS_ENABLED=0",
-		"RAFIKI_PROVIDERS="+providersPath,
-		"RAFIKI_PROXY_LISTEN=127.0.0.1:0",
-		"RAFIKI_PPROF_LISTEN=off",
-		"RAFIKI_DAEMON_ID="+id,
-	)
+	cmd.Env = append(d1.proc.Environ(), "RAFIKI_DAEMON_ID="+id)
+	if providersPath != "" {
+		cmd.Env = append(cmd.Env, "RAFIKI_PROVIDERS="+providersPath)
+	}
 	cmd.Env = append(cmd.Env, extraEnv...)
 	stderr := &stderrBuf{}
 	cmd.Stderr = stderr
@@ -572,4 +573,93 @@ func TestDBChildState_AutoResumesClaudeChildren(t *testing.T) {
 	ck.NoError(err, "read idle child stdin")
 	ck.Empty(strings.TrimSpace(idleStdin),
 		"the idle child's relaunch must send no prompt")
+}
+
+// A persisted idle row alone cannot prove that a successor built a usable
+// engine. Drive a real turn on the same latest-model child across each restart.
+func TestDaemonRestartKeepsFixtureEnv(t *testing.T) {
+	c := assert.NewAborting(t)
+	ambient := filepath.Join(t.TempDir(), "invalid-ambient.toml")
+	c.NoError(os.WriteFile(ambient, []byte("ambient_canary = true\n"), 0o600))
+	t.Setenv("RAFIKI_CONFIG", ambient)
+	t.Setenv("ANTHROPIC_API_KEY", "integration-canary-anthropic")
+	t.Setenv("OPENROUTER_API_KEY", "integration-canary-openrouter")
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	for _, resumeHelper := range []bool{false, true} {
+		name := "restartDaemon"
+		if resumeHelper {
+			name = "restartResumeDaemon"
+		}
+		t.Run(name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			type request struct {
+				model string
+				auth  bool
+				err   error
+			}
+			requests := make(chan request, 8)
+			fake := newObservedFakeLLM(t, func(r *http.Request) {
+				var body struct{ Model string }
+				err := json.NewDecoder(r.Body).Decode(&body)
+				select {
+				case requests <- request{body.Model, r.Header.Get("X-Api-Key") != "" || r.Header.Get("Authorization") != "", err}:
+				default:
+				}
+			})
+			close(fake.release)
+			providers := filepath.Join(t.TempDir(), "providers.toml")
+			c.NoError(os.WriteFile(providers, fmt.Appendf(nil, `default_provider = "anthropic"
+[providers.anthropic]
+kind = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+base_url = %q
+`, fake.srv.URL), 0o600))
+			id := nextDaemonID()
+			d1 := bootDaemonDB(t, id, "RAFIKI_PROVIDERS="+providers)
+			checkEnv := func(d *daemon, config string) {
+				t.Helper()
+				env := d.proc.Environ()
+				for _, want := range []string{"RAFIKI_CONFIG=" + config, "ANTHROPIC_API_KEY=", "OPENROUTER_API_KEY=", "XDG_CACHE_HOME=" + filepath.Join(d1.homeDir, "cache"), "HTTPS_PROXY=http://127.0.0.1:0"} {
+					c.True(slices.Contains(env, want), "wrong fixture env for %s", strings.SplitN(want, "=", 2)[0])
+				}
+			}
+			checkEnv(d1, "")
+			childID := spawnResumeChild(t, d1, "anthropic/sonnet-latest")
+			turn := func(d *daemon, prompt string) {
+				t.Helper()
+				if got := waitForStatusNoFail(t, d, childID, "idle", 10*time.Second); got == nil || got.GetStatus() != "idle" {
+					t.Fatalf("%s child not idle: %v\n%s", prompt, got, d.stderr.tail(6000))
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				_, err := d.control(t).SendFrame(ctx, connect.NewRequest(&rafikiv1.SendFrameRequest{
+					ChildId: childID, FrameJson: fmt.Sprintf(`{"type":"prompt","message":%q}`, prompt),
+				}))
+				c.NoError(err, "%s SendFrame", prompt)
+				select {
+				case got := <-requests:
+					c.NoError(got.err, "%s decode fake provider request", prompt)
+					c.Eq("claude-sonnet-4-6", got.model, "%s resolved model", prompt)
+					c.False(got.auth, "%s fake provider received a credential", prompt)
+				case <-ctx.Done():
+					t.Fatalf("no %s request at loopback provider\n%s", prompt, d.stderr.tail(6000))
+				}
+				waitForStatus(t, d, childID, "idle", 15*time.Second)
+			}
+			turn(d1, "before restart")
+			c.NoError(d1.proc.Process.Signal(syscall.SIGTERM), "stop first daemon")
+			c.NoError(d1.proc.Wait(), "wait for first daemon")
+			config := filepath.Join(t.TempDir(), "explicit.toml")
+			c.NoError(os.WriteFile(config, []byte("# explicit daemon config\n"), 0o600))
+			var d2 *daemon
+			if resumeHelper {
+				d2 = restartResumeDaemon(t, d1, id, providers, "RAFIKI_CONFIG="+config)
+			} else {
+				d2 = restartDaemon(t, d1, id, "RAFIKI_CONFIG="+config)
+			}
+			checkEnv(d2, config)
+			turn(d2, "after restart")
+			c.Eq(int64(2), fake.requests.Load(), "one provider request per turn")
+		})
+	}
 }
