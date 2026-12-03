@@ -5,7 +5,6 @@ package darajapool
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,7 +12,6 @@ import (
 	"net/http"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
@@ -467,21 +465,24 @@ func (p *Pool) serve(conn *upgradeconn.Conn, identity relayIdentity) {
 
 // ─── inverted HTTP/2 client ─────────────────────────────────────────────────
 
-// clientForConn returns an http.Client that speaks HTTP/2 over exactly this
-// already-established connection. Daraja side: the connection was DIALLED BY
-// THE EXECUTOR (daraja), so roles invert.
+// clientForConn binds HTTP/2 to the one already-upgraded connection. A
+// pooled Transport may request a second dial while its first dial is still
+// being published to the pool, even though the first connection is healthy.
+// The peer owns every dial: fail on genuine link loss, not on a pool miss.
 func clientForConn(conn net.Conn) (*http.Client, error) {
-	var handedOver atomic.Bool
-	tr := &http2.Transport{
-		AllowHTTP: true,
-		DialTLSContext: func(context.Context, string, string, *tls.Config) (net.Conn, error) {
-			if handedOver.Swap(true) {
-				return nil, errors.New("darajapool: transport requested a second connection; the daraja connection is gone")
-			}
-			return conn, nil
-		},
-		ReadIdleTimeout: 15 * time.Second,
-		PingTimeout:     10 * time.Second,
+	tr := &http2.Transport{ReadIdleTimeout: 15 * time.Second, PingTimeout: 10 * time.Second}
+	// NewClientConn writes the preface eagerly. Keep a non-reading upgraded
+	// peer from stalling before serve reaches the relay-start deadline.
+	if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return nil, err
 	}
-	return &http.Client{Transport: tr}, nil
+	cc, err := tr.NewClientConn(conn)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetWriteDeadline(time.Time{}); err != nil {
+		_ = cc.Close()
+		return nil, err
+	}
+	return &http.Client{Transport: cc}, nil
 }
