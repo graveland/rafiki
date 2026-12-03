@@ -60,7 +60,7 @@ func (s *Store) ListMemoryTrash(ctx context.Context, q recall.MemoryTrashQuery) 
 		}
 	}
 	rows, err := s.pool.Query(ctx, `SELECT id::text,path::text,name,coalesce(delete_batch_id::text,''),deleted_at,coalesce(deleted_by_kind,''),coalesce(deleted_by_user::text,''),moved_to_memory_id IS NOT NULL
- FROM conversations.memory WHERE owner_user_id=$1::uuid AND deleted_at IS NOT NULL AND restored_to_memory_id IS NULL AND ($2::uuid IS NULL OR delete_batch_id=$2) AND id>$3 ORDER BY id LIMIT $4`, a.OwnerUserID, batch, seek.ID, limit+1)
+ FROM conversations.memory WHERE owner_user_id=$1::uuid AND deleted_at IS NOT NULL AND delete_batch_id IS NOT NULL AND restored_to_memory_id IS NULL AND ($2::uuid IS NULL OR delete_batch_id=$2) AND id>$3 ORDER BY id LIMIT $4`, a.OwnerUserID, batch, seek.ID, limit+1)
 	if err != nil {
 		return recall.MemoryTrashPage{}, err
 	}
@@ -139,8 +139,10 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 		return r, nil, recall.ErrLifecycleConflict
 	}
 	err = s.lifecycleTx(ctx, owner, func(ctx context.Context, tx pgx.Tx) error {
+		// Legacy unstamped rows are ineligible even by ID or restore-as.
+		// Exclude them in the same owner-scoped lookup as missing/foreign rows.
 		rows, err := tx.Query(ctx, `SELECT `+lifecycleMemoryColumns+` FROM conversations.memory
- WHERE owner_user_id=$1::uuid AND deleted_at IS NOT NULL AND restored_to_memory_id IS NULL
+ WHERE owner_user_id=$1::uuid AND deleted_at IS NOT NULL AND delete_batch_id IS NOT NULL AND restored_to_memory_id IS NULL
  AND ((NOT $2 AND id=$3) OR ($2 AND delete_batch_id=$3)) AND (cardinality($4::text[])=0 OR id=ANY($4::text[]::uuid[]))
  ORDER BY id FOR UPDATE`, owner, group, target, selected)
 		if err != nil {
@@ -252,7 +254,7 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 					return err
 				}
 				tag, err := tx.Exec(ctx, `UPDATE conversations.memory SET restored_to_memory_id=$3::uuid
-      WHERE owner_user_id=$1::uuid AND id=$2::uuid AND deleted_at IS NOT NULL AND restored_to_memory_id IS NULL`, owner, m.ID, restored.ID)
+      WHERE owner_user_id=$1::uuid AND id=$2::uuid AND deleted_at IS NOT NULL AND delete_batch_id IS NOT NULL AND restored_to_memory_id IS NULL`, owner, m.ID, restored.ID)
 				if err != nil {
 					return err
 				}

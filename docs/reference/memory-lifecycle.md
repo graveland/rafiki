@@ -2,7 +2,8 @@
 
 Deletes are transactional soft deletes. Each operation stamps one batch UUID,
 writer kind and owner, including move-source tombstones and approved deletes.
-There is no purge operation or purge job. A legacy tombstone can have no batch.
+There is no purge operation or purge job. Legacy unstamped tombstones stay
+in storage, but are excluded from trash and ineligible for all restore modes.
 
 The actor comes from authenticated ingress, not the request. Named humans can
 list their own trash, restore, or explicitly lift the normal 25-row limit.
@@ -29,7 +30,8 @@ new live row ID and retains the original tombstone at its old key, with its
 original deletion audit and any original move link intact. The source's
 separate restore link permanently consumes it: it is no longer listed in
 restorable trash, and restoring it again is refused even if the replacement
-later moves or is deleted. This also applies to legacy unstamped tombstones.
+later moves or is deleted. Missing, foreign and unstamped targets all return
+not found; a batch selection containing one is refused atomically.
 The restore response remains a count, batch and conflicts; look up the
 requested destination key for the new ID.
 

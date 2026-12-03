@@ -1249,8 +1249,10 @@ client's changes to either list. The response is the live `memory`.
 `ListMemoryTrash` can filter by `batch_id`; entries contain key and row ID, delete
 batch ID, `deleted_at` (`Timestamp`), deletion actor kind/user ID, and `move_tombstone`.
 A move-source tombstone can conflict on restore while its destination is live;
-false means no recorded move destination. Legacy unstamped tombstones have no
-batch ID but can be restored by row ID if otherwise eligible. `RestoreMemory`
+false means no recorded move destination. Legacy unstamped tombstones are
+excluded from trash and refused in every restore mode. Missing, foreign and
+unstamped targets all return `NotFound`; a selection in a batch is atomic.
+`RestoreMemory`
 requires exactly one `id` or `batch_id`; `selected_ids` narrows a batch (empty
 selects the whole batch). Supply both `restore_as_path` and `restore_as_name`
 only for a single selected row. An in-place restore keeps its ID, clears

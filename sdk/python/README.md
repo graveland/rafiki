@@ -622,6 +622,8 @@ in the SDK. `restore_memory(id=…)` targets one row; `restore_memory(batch_id=�
 selected_ids=…)` targets an entire batch or a subset. Restore-as needs both
 `restore_as_path` and `restore_as_name` and a single target. A nonempty
 `conflicts` receipt means nothing was restored; there is no automatic retry.
+Legacy unstamped deletions are absent from trash and return not found on
+restore, including restore-as or a selection in a stamped batch.
 
 `move_memory_tree(source, destination, expect_count=…, lift_caps=…)` returns
 memory and task counts, a batch ID, conflicts, any `actual_count` mismatch,

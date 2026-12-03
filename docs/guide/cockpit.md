@@ -247,7 +247,8 @@ the current mappings before replacing them. Directories use
 `machine:/absolute/path` or `*:/absolute/path`; remotes accept URLs,
 SCP-style remotes or canonical keys such as `org/repo`.
 
-**Trash and tree moves.** In `S`, Enter opens the selected row’s delete
+**Trash and tree moves.** Trash omits legacy unstamped deletions, which cannot
+be restored. In `S`, Enter opens the selected row’s delete
 batch; move down at the end for another page. `s` restores one row, `R`
 restores the batch (Space marks a subset inside it), and `a` restores the
 selected row as a different `path/name`. Confirm with `y`. A conflict leaves

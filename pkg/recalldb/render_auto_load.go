@@ -171,7 +171,7 @@ func (r renderReader) Identities(ctx context.Context) ([]recall.ProjectIdentity,
 		}
 		used += len(data)
 		if len(out) == limit || used > bytesLimit {
-			return nil, errors.New("project identity snapshot exceeds render limits")
+			return nil, errors.New("project identity snapshot exceeds render limits (512 anchors or 8 MiB of mapping data); temporarily set RAFIKI_DISABLE_MEMORY_AUTOLOAD=1 and have the owner inspect and prune their identity anchors before re-enabling")
 		}
 		id := recall.ProjectIdentity{Slug: slug}
 		if err := json.Unmarshal(data, &id); err != nil {

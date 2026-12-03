@@ -759,7 +759,7 @@ typed `Result<pb::*Response, Error>`:
 | `approve_memory`, `reject_memory` | Pass the reviewed row's ID, exact `i64` review generation, and both SHA-256 strings verbatim. The response's live row may be `None`. |
 | `put_project_identity` | Replace both sets of project directory/remote mappings; empty sets clear them. |
 | `list_memory_trash` | Page through owner trash, optionally filtered by batch. Timestamps remain protobuf timestamps. |
-| `restore_memory` | Set `restore_memory_request::Target::Id` or `Target::BatchId`. Selection applies to a batch; restore-as requires one row and both fields. Inspect `conflicts`: a conflicting batch restores nothing. |
+| `restore_memory` | Set `restore_memory_request::Target::Id` or `Target::BatchId`. Selection applies to a batch; restore-as requires one row and both fields. Inspect `conflicts`: a conflicting batch restores nothing. Legacy unstamped deletions are absent from trash and return not found on restore. |
 | `move_memory_tree` | Send source and destination, or only an inverse batch ID for undo. Inspect conflicts, count mismatch, batch ID, counts and warnings. |
 | `delete_memory_tree`, `delete_memories` | Full deletion receipts; inspect conflicts and any mismatch rather than treating a zero deletion count as success. |
 

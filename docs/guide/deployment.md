@@ -758,14 +758,16 @@ and 49 s for the check, about 2 minutes of downtime, 63 MB peak RSS.
 
 ## Protected memory cutover and rollback
 
-Migration 0084 is a stopped-writer **and** stopped-renderer cutover. Stop all
+Migrations 0084 and 0085 use a stopped-writer **and** stopped-renderer cutover. Stop all
 `rafikid` processes, task and memory writers (including direct database jobs),
 and consumers that render from the database, including session hooks. Keep
 those paths stopped until migration succeeds and the guarded daemon is ready.
 Rehearse with a verified backup first. There is no supported mixed-version
 rollout: an old writer can overwrite a live body even while a review is pending.
 The stop order is the fence; a migration success, SDK capability probe, or
-Claude native-memory setting is not a substitute.
+Claude native-memory setting is not a substitute. Migration 0085 creates a
+non-concurrent partial index on `conversations.tasks` for unfinished assigned
+tasks. Keep task writers stopped through index creation.
 
 With the fleet stopped, this read-only aggregate preflight uses the same key
 predicates as the migration. It counts all owners and includes tombstones;
@@ -880,8 +882,11 @@ HEAD:
 3. Run `PNPM_CONFIG_OFFLINE=true CARGO_NET_OFFLINE=true make check-web check-sdk-rust`
    on macOS at exactly that HEAD, using pre-populated dependency caches.
 
-Do not bypass the isolation preflight or select tests out of the gate. The
-Go/Python leg exercises Linux, not Darwin-specific Go runtime behavior.
+A bare `make check` with `RAFIKI_TEST_DSN` set on macOS or any other
+nonisolated host fails lifecycle isolation preflight by design; the tests do
+not skip on those hosts. Do not bypass the preflight, unset the DSN, or select
+tests out of the gate. The composite gate covers Go runtime behavior on Linux,
+not on Darwin.
 A deny HTTP(S) proxy can witness and reject
 attempted CONNECTs, but DNS, proxy-bypassing transports and subprocesses can
 ignore proxy environment variables. For the separately authorised manual
@@ -968,16 +973,92 @@ hook and preview render); proposals, guards, and approval still work. Running
 children are unchanged and a resume retains its saved launch bytes. Start a
 fresh session to recover from text already in a saved artifact.
 
-For a binary rollback, stop all new writers and renderers first and keep
-full-body rendering off, including hooks, before any old writer is allowed.
-Preserve pending and recorded lifecycle state. The down migration refuses live
-protected keys and recorded lifecycle state, including pending/review records,
-stamped ordinary deletions, and rename batches. A manual down does not update
-migration bookkeeping; it is not a routine recovery procedure. If it refuses,
-keep the guarded build with rendering off or obtain a separate operator
-decision, which may require restoring a verified backup. Never clear lifecycle
-state or purge tombstones to force a downgrade. Old protected tombstones also
-block a later upgrade's preflight.
+### Binary rollback and guarded re-entry
+
+This is a manual cutover, not a daemon startup check. Prefer the guarded
+build with rendering disabled. Before any old writer is allowed against the
+same database with 0084 retained:
+
+1. Stop **all** old and new writers and renderers, including hooks, jobs,
+   and any direct database writer. Keep full-body rendering off for the whole
+   rollback and reconciliation. Preserve pending and recorded lifecycle state.
+2. Take a verified backup and capture the pre-rollback inventory with the
+   guarded executable on the database host. Use a trusted, non-shared directory
+   (0700), a new absolute file path, and a maintenance-role `RAFIKI_DB` DSN
+   for the intended, already-running PostgreSQL primary (an explicit socket DSN
+   for embedded, not `embedded`). The role needs unfiltered `SELECT` on
+   `conversations.memory`, schema usage, and `EXECUTE` on
+   `pg_catalog.pg_control_system()` to bind the inventory to the database.
+   The command does not start PostgreSQL, run migrations, or write to the DB.
+
+   ```sh
+   umask 077
+   rafikid db memory-reentry capture "$baseline"
+   ```
+
+   Record the emitted SHA-256 separately in the trusted cutover record,
+   alongside the database, rollback event and guarded executable used. Protect
+   the 0600 file and the independent record from old-writer and agent access;
+   use storage with equivalent access control for copies. Do not attach the
+   inventory to tickets or logs: owner IDs, keys and hashes are private even
+   without plaintext bodies or metadata. The capture includes every owner's
+   live protected rows, pending placeholders and all protected tombstones,
+   not a page or a render-limited view. Do not admit old writers if capture fails.
+3. After stopping **every old writer** and with new writers and all renderers
+   still stopped, compare against a complete fresh snapshot of that same
+   database. Use the same guarded executable as for capture, and supply the
+   digest from the independent cutover record, not one computed from the file
+   you are checking.
+
+   ```sh
+   rafikid db memory-reentry check "$baseline" --sha256 "$recorded_digest"
+   ```
+
+   Exit zero means the protected row fingerprints match, not that rendering
+   has been enabled or the writer fence proved. Any other exit means keep it
+   disabled. With 0084 retained, `rafikid migrate` **does not rerun** its legacy
+   preflight. It cannot replace this comparison.
+4. Every reported addition, change or removal requires the named owning human
+   to inspect the entry (and the verified backup where needed) and explicitly
+   re-author it as a guarded human write or remove it from use, with rendering
+   still disabled. Keep old writers stopped. If necessary, start only guarded
+   writers with `RAFIKI_DISABLE_MEMORY_AUTOLOAD=1` for the owner to reconcile
+   their entries. Fence agent access, automatic writers and unrelated human
+   writes in this window; admit only the named owners performing reconciliation.
+   Resolve pending proposals explicitly under the existing guards. For a removed entry the owner either re-authors it or explicitly
+   confirms it stays removed. Historical tombstones must stay inert; record
+   the owner's decision not to restore them. Never purge the audit trail or
+   automatically approve or adopt old content. If the named owner or needed
+   evidence is unavailable, keep rendering off.
+5. A missing, corrupt, incomplete or untrusted baseline is **not** a clean
+   comparison. Capture a separate inventory labeled untrusted, and require
+   that same explicit owner review and disposition for **every** current
+   protected row. Account for missing history with the backup, if available;
+   do not use the untrusted inventory as the pre-rollback baseline. Once all
+   refusals have been resolved, stop the guarded writers again, retain the
+   original evidence, and record the owners' dispositions and a separate
+   approved post-review inventory and digest. `check` that approved checkpoint
+   against the still-fenced database before enabling rendering. Only the
+   operator may authorize re-enable, after the clean comparison or documented
+   owner reconciliation and final comparison. No old writer may return.
+
+The database cannot distinguish a pre-guard write from a legitimate human
+write. The comparison detects differences in stored row state between captures;
+it is not an audit log and cannot detect transient writes that left identical
+state, authenticate operator decisions, or prevent an operator bypassing the
+procedure. Do not use it to justify simultaneous old writers and renderers.
+
+Binary rollback does not require schema rollback. A separate, explicitly
+approved schema rollback keeps all writers/renderers stopped and reverses
+0085 first (drop only its task index), then attempts 0084. The 0084 down
+refuses live protected keys and recorded lifecycle state, including pending,
+review, stamped ordinary deletions and rename records. Transactionally pair
+any down with its migration bookkeeping; running the raw down alone does not
+update it. Do not clear state to force a downgrade after a refusal. If 0084 is
+actually rolled down and its bookkeeping removed, its next up preflight does
+run and refuses protected rows including tombstones. This is a different
+recovery, possibly requiring a verified backup; do not treat it as the
+same-database retained-schema comparison.
 
 To roll back the Claude-specific cutover, disable the global Rafiki hook in the
 affected profile and restore its previous native-memory setting, including

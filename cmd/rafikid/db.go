@@ -27,8 +27,8 @@ data directory. That is why these verbs belong to rafikid, and why the rafiki
 client's own "rafiki db" passthrough forwards to them instead of dialling.
 
 Subcommands: psql (open a client on the database), backup (write a dump, or a
-physical copy of the embedded data directory), restore (put one back — it needs
---force, because it destroys what the backup covers).`,
+physical copy of the embedded data directory), restore (put one back; --force is required because it destroys what the backup
+covers), and memory-reentry (protected-memory rollback inventory and check).`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -42,6 +42,7 @@ physical copy of the embedded data directory), restore (put one back — it need
 	cmd.AddCommand(newDbPsqlCmd())
 	cmd.AddCommand(newDbBackupCmd())
 	cmd.AddCommand(newDbRestoreCmd())
+	cmd.AddCommand(newDbMemoryReentryCmd())
 
 	return cmd
 }

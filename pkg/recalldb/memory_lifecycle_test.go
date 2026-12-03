@@ -227,24 +227,7 @@ func TestMemoryLifecycleRestoreAsPermanentlyConsumesSource(t *testing.T) {
 			c.Len(ch, 0)
 		}
 	}
-	// A genuinely legacy tombstone has no earlier batch or move metadata. It
-	// still consumes like any other tombstone; its replacement gets a new ID.
-	var legacy string
-	c.NoError(p.QueryRow(ctx, `INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at) VALUES($1::uuid,'p','legacy','keep',now()) RETURNING id::text`, owner).Scan(&legacy))
-	r, _, err = s.RestoreMemoryLifecycle(ctx, recall.RestoreMemorySpec{ID: legacy, RestoreAs: &recall.MemoryKey{Path: "p", Name: "legacy-copy"}})
-	c.NoError(err)
-	c.Eq(int64(1), r.Memories)
-	legacyCopy, err := s.GetMemory(ctx, owner, "p", "legacy-copy")
-	c.NoError(err)
-	c.True(legacyCopy.ID != legacy)
-	// Restore at the same key preserves that row's ID.
-	c.NoError(s.DeleteMemory(ctx, owner, legacyCopy.Path, legacyCopy.Name))
-	r, _, err = s.RestoreMemoryLifecycle(ctx, recall.RestoreMemorySpec{ID: legacyCopy.ID})
-	c.NoError(err)
-	c.Eq(int64(1), r.Memories)
-	same, err := s.GetMemory(ctx, owner, legacyCopy.Path, legacyCopy.Name)
-	c.NoError(err)
-	c.Eq(legacyCopy.ID, same.ID)
+
 }
 
 func TestMemoryLifecycleRestoreAsCommitRollbackKeepsSourceEligible(t *testing.T) {
@@ -277,4 +260,50 @@ func TestMemoryLifecycleRestoreAsCommitRollbackKeepsSourceEligible(t *testing.T)
 	c.NoError(err)
 	c.Eq(int64(1), r.Memories)
 	c.Len(notices, 1)
+}
+
+func TestMemoryLifecycleLegacyTombstonesRemainNonrestorable(t *testing.T) {
+	s, p := testStore(t)
+	c := assert.NewAborting(t)
+	owner, other := insertUser(t, p, "owner"), insertUser(t, p, "other")
+	human := humanMemoryContext(t.Context(), owner)
+	insert := func(owner, name string) string {
+		var id string
+		c.NoError(p.QueryRow(human, `INSERT INTO conversations.memory(owner_user_id,path,name,body,deleted_at) VALUES($1,'p',$2,'legacy',now()) RETURNING id::text`, owner, name).Scan(&id))
+		return id
+	}
+	legacy, foreign := insert(owner, "legacy"), insert(other, "foreign")
+	m, err := s.PutMemory(human, owner, recall.Memory{Path: "p", Name: "stamped", Body: "stamped body"}, recall.PutOpts{})
+	c.NoError(err)
+	c.NoError(s.DeleteMemory(human, owner, m.Path, m.Name))
+	var batch string
+	c.NoError(p.QueryRow(human, `SELECT delete_batch_id::text FROM conversations.memory WHERE id=$1`, m.ID).Scan(&batch))
+	trash, err := s.ListMemoryTrash(human, recall.MemoryTrashQuery{})
+	c.NoError(err)
+	c.Len(trash.Entries, 1)
+	c.Eq(m.ID, trash.Entries[0].ID)
+	as := &recall.MemoryKey{Path: "p", Name: "replacement"}
+	missing := uuid.NewString()
+	for _, id := range []string{legacy, foreign, missing} {
+		for _, spec := range []recall.RestoreMemorySpec{
+			{ID: id}, {ID: id, RestoreAs: as}, {BatchID: id},
+			{BatchID: batch, SelectedIDs: []string{m.ID, id}}, {BatchID: batch, SelectedIDs: []string{id}, RestoreAs: as},
+		} {
+			r, changes, err := s.RestoreMemoryLifecycle(human, spec)
+			c.ErrorIs(err, recall.ErrNotFound)
+			c.Eq(int64(0), r.Memories)
+			c.Len(changes, 0)
+		}
+	}
+	r, changes, err := s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{BatchID: batch, SelectedIDs: []string{m.ID}})
+	c.NoError(err)
+	c.Eq(int64(1), r.Memories)
+	c.Len(changes, 1)
+	got, err := s.GetMemory(human, owner, m.Path, m.Name)
+	c.NoError(err)
+	c.Eq(m.ID, got.ID)
+	c.Eq("stamped body", got.Body)
+	var retained int
+	c.NoError(p.QueryRow(human, `SELECT count(*) FROM conversations.memory WHERE id IN ($1,$2) AND deleted_at IS NOT NULL AND delete_batch_id IS NULL AND restored_to_memory_id IS NULL AND body='legacy'`, legacy, foreign).Scan(&retained))
+	c.Eq(2, retained)
 }

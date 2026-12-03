@@ -307,7 +307,8 @@ entries. Paths use
 remotes or host-free canonical keys. Associations resolve projects for your
 own memories only.
 
-Restore in place uses the original key and retains the original ID, but
+Legacy unstamped deletions are not listed in trash and cannot be restored by
+ID, by batch selection or with `--as`. Restore in place uses the original key and retains the original ID, but
 clears the deletion timestamp, batch ID, deletion actor kind and user, any
 move-destination link, prior approval timestamp and approver, and the last
 writer's child and conversation IDs. It records no separate durable restore
@@ -411,14 +412,19 @@ operator work; toggling native memory does not fence database writers.
 full-body consumption, identity matching and pending preview; index rendering
 remains available. Already-running and resumed eligible children retain their
 saved prompt artifacts. Use a fresh session for corrected text; restarting or
-resuming a child is not a purge or rewrite of its saved prompt. For rollback,
-stop the new writers and renderers first and turn off full-body rendering
-before permitting **any** old writer. Preserve pending and lifecycle state.
-The down migration refuses live protected rows and any recorded lifecycle
-state, including pending, review, rename, and stamped ordinary deletes. A
-manually applied down does not update migration bookkeeping; don't treat it
-as an automatic rollback. A verified backup restore or a separately approved
-operator decision may be required to recover safely.
+resuming a child is not a purge or rewrite of its saved prompt. Rendering
+refuses the owner's entire identity snapshot if it exceeds 512 live anchors
+or 8 MiB of projected mapping data. To recover, temporarily start guarded
+writers with auto-load disabled and have that owner inspect and prune their
+identity anchors. No partial set of mappings is used.
+
+Before permitting **any** old writer, follow the stopped-writer/stopped-renderer
+[rollback and re-entry procedure](deployment.md#binary-rollback-and-guarded-re-entry).
+Record the protected-row baseline before old writers run and check it after
+stopping them. Migration 0084's preflight does not run again if 0084 is
+retained. Keep rendering disabled until every difference has been reviewed and
+resolved by the owning human. Without a trustworthy baseline, require explicit
+owner review of every current protected entry.
 
 ## Project task ledgers
 
