@@ -364,7 +364,8 @@ func (s *Store) VerifyMemory(ctx context.Context, owner, path string) (recall.Me
 
 var _ recall.MemoryReviewStore = (*Store)(nil)
 
-// ListPendingMemories is owner-scoped keyset pagination by immutable row ID.
+// ListPendingMemories lists the owner's pending proposals in path order. A
+// page token is a row ID that resolves to the exclusive starting path.
 func (s *Store) ListPendingMemories(ctx context.Context, page recall.LifecyclePage) (recall.PendingMemoryPage, error) {
 	a := recall.ActorFromContext(ctx)
 	if !a.NamedHuman() {
@@ -377,22 +378,30 @@ func (s *Store) ListPendingMemories(ctx context.Context, page recall.LifecyclePa
 	if limit == 0 {
 		limit = recall.MaxMemoryLifecyclePage
 	}
-	cursor := uuid.Nil
-	if page.PageToken != "" {
-		var err error
-		cursor, err = uuid.Parse(page.PageToken)
-		if err != nil {
-			return recall.PendingMemoryPage{}, recall.ErrTreePage
-		}
-	}
 	if limit < 1 || limit > recall.MaxMemoryLifecyclePage {
 		return recall.PendingMemoryPage{}, recall.ErrTreePage
+	}
+	var afterPath *string
+	if page.PageToken != "" {
+		cursor, err := uuid.Parse(page.PageToken)
+		if err != nil || cursor == uuid.Nil {
+			return recall.PendingMemoryPage{}, recall.ErrTreePage
+		}
+		var path string
+		err = s.pool.QueryRow(ctx, `SELECT path::text FROM conversations.memory WHERE owner_user_id=$1::uuid AND id=$2::uuid`, a.OwnerUserID, cursor).Scan(&path)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return recall.PendingMemoryPage{}, recall.ErrTreePage
+		}
+		if err != nil {
+			return recall.PendingMemoryPage{}, err
+		}
+		afterPath = &path
 	}
 	rows, err := s.pool.Query(ctx, `SELECT id::text,path::text,body,pending_body,review_generation,
    pending_by_kind,coalesce(pending_by_child,''),coalesce(pending_in_conversation::text,''),pending_at
    FROM conversations.memory WHERE owner_user_id=$1::uuid AND deleted_at IS NULL AND pending_body IS NOT NULL
-   AND ($2::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR path > (SELECT path FROM conversations.memory WHERE id=$2::uuid AND owner_user_id=$1::uuid))
-   ORDER BY path LIMIT $3`, a.OwnerUserID, cursor, limit+1)
+   AND ($2::ltree IS NULL OR path > $2::ltree)
+   ORDER BY path LIMIT $3`, a.OwnerUserID, afterPath, limit+1)
 	if err != nil {
 		return recall.PendingMemoryPage{}, err
 	}

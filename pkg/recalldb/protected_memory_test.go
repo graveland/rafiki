@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/recall"
@@ -130,6 +131,12 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	c.NoError(err)
 	c.Eq(1, len(second.Pending))
 	c.Eq("", second.NextPageToken)
+	for _, token := range []string{uuid.NewString(), uuid.Nil.String()} {
+		bad, err := review.ListPendingMemories(h, recall.LifecyclePage{Limit: 1, PageToken: token})
+		c.ErrorIs(err, recall.ErrTreePage)
+		c.Len(bad.Pending, 0)
+		c.Eq("", bad.NextPageToken)
+	}
 	page.Pending = append(page.Pending, second.Pending...)
 	var p, q recall.ReviewProof
 	for _, candidate := range page.Pending {
