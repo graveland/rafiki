@@ -76,6 +76,7 @@ it('ctxLabel renders millions as M', () => {
 
 it('injectedLabel names the kind the same way the TUI does', () => {
   expect(injectedLabel('jobs')).toBe('job')
+  expect(injectedLabel('worker-silence')).toBe('worker silence')
   expect(injectedLabel('daemon-restart')).toBe('daemon restart')
   expect(injectedLabel('undelivered')).toBe('interrupted messages')
   expect(injectedLabel('notify:github')).toBe('notification')

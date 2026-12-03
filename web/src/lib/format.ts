@@ -72,6 +72,8 @@ export function injectedLabel(kind: string): string {
       return 'subagent'
     case 'subagents-heartbeat':
       return 'heartbeat'
+    case 'worker-silence':
+      return 'worker silence'
     case 'jobs':
       return 'job'
     case 'daemon-restart':

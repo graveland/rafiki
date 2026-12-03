@@ -18,8 +18,9 @@ impl Client {
     /// set. A conversation-keyed read is authorized by the same server-derived
     /// scope every conversation verb uses, never by a child relationship, so a
     /// conversation outside it is indistinguishable from an unknown one.
-    /// Read durable transcript events. Injected kinds (e.g. `worker-silence`)
-    /// are preserved as strings, not interpreted as worker state.
+    ///
+    /// Injected kinds such as `worker-silence` are preserved as strings,
+    /// not interpreted as worker state.
     pub async fn get_history(
         &self,
         req: &pb::GetHistoryRequest,
@@ -213,7 +214,8 @@ impl Client {
     /// One open of the daemon's event feed. A quiet stream ends with
     /// [`Error::is_idle`] and nothing re-opens it; [`Client::follow_events`]
     /// is the feed that resumes itself.
-    /// Stream events without interpreting their injected kind strings.
+    ///
+    /// Injected kind strings are passed through without interpretation.
     pub async fn stream_events(
         &self,
         req: &pb::StreamEventsRequest,

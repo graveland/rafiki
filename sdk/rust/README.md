@@ -347,15 +347,6 @@ empty message), matching `delete_provider_credential` rather than `()`. No token
 client secret or callback code ever appears in a response — the daemon holds
 every credential.
 
-### Quiet-worker advisories
-
-`StreamEvents` and `GetHistory` preserve `worker-silence` as the injected
-block's kind, separate from user-authored content. It reports a factual
-interval without observed progress, not a death or stop determination, and
-does not reassign work. It is a durable, non-steering prompt; a budget-held
-parent receives no wake until the hold clears. Older and newer kind names
-are strings, not a closed decoder enum.
-
 ## Errors: nothing is retried
 
 Every failure is an `Error` carrying a Connect `Code` (snake_case on the wire,
@@ -495,6 +486,16 @@ rafiki = { git = "https://github.com/graveland/rafiki.git", tag = "…", feature
 Two ordinal spaces exist and must never be mixed: `GetHistory` events are
 `conversation_message` ordinals, the event feed's `Event.ordinal` is the
 event-log ordinal.
+
+### Quiet-worker advisories
+
+`StreamEvents` and `GetHistory` preserve `worker-silence` as the injected
+block's kind, separate from user-authored content. Injected kind names are
+strings, not a closed decoder enum.
+
+The advisory reports an interval without observed progress, not a death or
+stop determination. It does not reassign work. It is a durable, non-steering
+prompt; a budget-held parent receives no wake until the hold clears.
 
 ## Generated types: `make proto`
 
