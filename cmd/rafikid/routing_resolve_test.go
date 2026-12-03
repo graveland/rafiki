@@ -502,20 +502,20 @@ func TestRoutingBatchSpecRefused(t *testing.T) {
 	ck.StrContains(ce.Message, "z-ai/glm-5.3-flash:batch", "the refusal names the model: %s", ce.Message)
 }
 
-// TestRoutingPolicyResolvesThroughDecl pins the translated-id policy lookup:
+// TestRoutingPolicyResolvesThroughNamedProviderDecl pins the translated-id policy lookup:
 // a policy line is keyed by the REAL OpenRouter id, but the applied model may
-// name a providers.toml declared model — the row must reach such a child (a
+// name a declaration on a custom-named provider — the row must reach it (a
 // nodata row that silently missed them was a data-policy gap). The
 // declaration's own `only` pin still never folds into the stored spec, and
 // req.Model stays the applied base id.
-func TestRoutingPolicyResolvesThroughDecl(t *testing.T) {
+func TestRoutingPolicyResolvesThroughNamedProviderDecl(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := newTestController(t)
 	c.providers = &providers.Set{
-		DefaultProvider: "openrouter",
+		DefaultProvider: "or-west",
 		Providers: map[string]providers.Provider{
-			"openrouter": {
-				Name: "openrouter", Kind: providers.KindAnthropicOpenRouter,
+			"or-west": {
+				Name: "or-west", Kind: providers.KindAnthropicOpenRouter,
 				Models: map[string]providers.ModelDecl{
 					"glm-flash@together": {ID: "z-ai/glm-5.3-flash", Only: []string{"together"}},
 				},
@@ -527,12 +527,12 @@ func TestRoutingPolicyResolvesThroughDecl(t *testing.T) {
 	req, err := resolveVia(t, c, "owner-1", protocol.SpawnRequest{
 		Kind:  protocol.KindFundi,
 		Cwd:   "/tmp/w",
-		Model: "openrouter/glm-flash@together",
+		Model: "or-west/glm-flash@together",
 	})
 	ck.Require().NoError(err, "resolveRouting")
 	ck.Eq("", req.Routing, "the line row is live, not stored")
 	ck.Eq("nodata", effectiveVia(t, c, req), "the line row must apply to the declaration-spawned child")
-	ck.Eq("openrouter/glm-flash@together", req.Model, "req.Model stays the applied base id")
+	ck.Eq("or-west/glm-flash@together", req.Model, "req.Model stays the applied base id")
 }
 
 // TestRoutingBatchPolicyRowAppliesThroughSuffix pins modelLineOf's :batch

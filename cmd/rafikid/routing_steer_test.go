@@ -17,6 +17,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/routepolicy"
 	"go.graveland.dev/rafiki/pkg/routing"
 
 	"github.com/multigres/testkit/assert"
@@ -104,6 +105,39 @@ func TestSetChildRoutingChildMayNotChangeStoredOnly(t *testing.T) {
 	_, err := c.SetChildRouting(context.Background(), "c_mid", "c_leaf", "prefer=fireworks")
 	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(connectapi.ConnectErr(err)), "child may not change an operator only=")
 	ck.Eq("only=deepinfra", storedRouting(t, c, "c_leaf"), "stored spec unchanged")
+}
+
+func TestSetChildRoutingChildMaySteerWithPolicyOnlyPin(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := routingTree(t)
+	policy := routingPolicy(t, routepolicy.Row{ModelLine: "z-ai/glm-5.3", Spec: "only=deepinfra"})
+	c.SetRoutePolicy(policy)
+	const model = "openrouter/z-ai/glm-5.3"
+	req, err := c.resolveRouting(model, nil, protocol.SpawnRequest{Kind: protocol.KindFundi, Model: model})
+	ck.NoError(err, "resolve spawn routing")
+	ck.Eq("", req.Routing, "policy must not be baked into the stored spec")
+	setStoredRouting(t, c, "c_leaf", req.Routing)
+	live := c.liveRoutingSource("c_leaf", req.Model, req.Routing)
+	checkEffective := func(want string) {
+		t.Helper()
+		ck.Eq(want, live().String(), "fundi routing")
+		ck.Eq(want, c.RoutingFor("c_leaf", req.Model).String(), "proxy routing")
+	}
+	checkEffective("only=deepinfra")
+
+	const delta = "sort=latency,exclude=openinference"
+	got, err := c.SetChildRouting(context.Background(), "c_mid", "c_leaf", delta)
+	ck.NoError(err, "a policy-only pin must not block a child steer")
+	ck.Eq(delta, got, "steer returns the declared spec, not the policy pin")
+	checkEffective("sort=latency,only=deepinfra,exclude=openinference")
+
+	for _, forbidden := range []string{"only=fireworks", "only="} {
+		_, err := c.SetChildRouting(context.Background(), "c_mid", "c_leaf", forbidden)
+		ck.Eq(connect.CodePermissionDenied, connect.CodeOf(connectapi.ConnectErr(err)), forbidden)
+	}
+	ck.Eq(delta, storedRouting(t, c, "c_leaf"), "child cannot set or clear the pin")
+	ck.NoError(policy.Load([]routepolicy.Row{{ModelLine: "z-ai/glm-5.3", Spec: "only=together"}}), "reload policy")
+	checkEffective("sort=latency,only=together,exclude=openinference")
 }
 
 func TestSetChildRoutingChildPreservesStoredNoDataAndZDR(t *testing.T) {

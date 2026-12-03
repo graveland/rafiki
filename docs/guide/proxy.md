@@ -146,9 +146,11 @@ client-side, with a missing measurement sorting last. `rafiki route set
 <child> <spec>` merges a bracket-free delta over a running child's stored
 spec — per key, over what the child already carries — and the child obeys it
 on its next request. From an agent, the same steering is the `agent_route`
-tool (agent id + spec), bounded to the caller's own subtree; `only=` in a
-delta is operator-only, so a child may set `prefer`, `sort` and `quant` but
-never pin.
+tool (agent id + spec), bounded to the caller's own subtree. A child may
+set `prefer`, `sort` and `quant` and add `exclude`, but cannot set or clear
+`only`. An `only` key in the stored spec (even an explicit clear) blocks all
+child steering of that target. A pin supplied only by live policy still
+applies on every request but does not block child steering of other fields.
 
 Below every spec level sits a **pin** (a providers.toml model declaration's
 `only`): used only when no spec level set `only`. A pin and an operator
@@ -186,20 +188,23 @@ preset's, which beats these rows), and `nodata`/`zdr`/`exclude` ALWAYS hold —
 they OR into whatever the spec says. The rows are resolved on EVERY request,
 never captured at spawn: the proxy face and a running fundi child both merge
 the current rows under the child's declared spec, so a row set — or a key
-changed, including `sort=` — after a spawn governs that child's later
-requests. That is the point of the feature: a broken provider or setting is
-fixed live, without a respawn. (A steer, below, is stored on the child and
-still wins per key.) The live read applies to in-process fundi children, the
-ones the daemon hosts; a manually run `rafikid fundi` carries only its
-declared `--routing` spec.
+changed, including `sort=` — after a spawn governs later requests where the
+child has not declared that key (and monotone additions still merge in). A
+steer is stored on the child and also wins per key. The live read applies to
+in-process fundi children, the ones the daemon hosts; a manually run
+`rafikid fundi` carries only its declared `--routing` spec.
 
 A child spawned before this live behaviour existed may carry policy keys in
 its stored declared spec (they were merged at spawn then). Those baked keys
 still win per key, so a later `sort=`/`quant=`/`prefer=` row change cannot
-reach such a child — `rafiki route set <child> <spec>` (a steer) or a respawn
-does. `exclude`/`nodata`/`zdr` additions still land, because they union. Reading the rows is open to any caller; writing (set,
-delete) requires a user credential or the local socket. A `set` appends and
-takes effect immediately — no restart; a `delete` appends a tombstone.
+replace those values. `rafiki route set <child> <spec>` can override a baked
+value where the merge rules allow, but it cannot remove the stored key to
+hand it back to live policy. Start a fresh child without declaring that key
+in the spawn or preset to use the live value again; resuming the old child
+keeps the stored spec. `exclude`/`nodata`/`zdr` additions still merge in.
+Reading the rows is open to any caller; writing (set, delete) requires a user
+credential or the local socket. A `set` appends and takes effect immediately
+— no restart; a `delete` appends a tombstone.
 
 A policy line is a **glob over the model line**: the id is first reduced to
 its line (a leading `<provider>/` is stripped from a three-segment id, and a

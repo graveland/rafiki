@@ -2733,17 +2733,24 @@ tombstone, then the adapter (`cmd/rafikid/connect_routes.go`) reloads the
 in-memory `routepolicy.Policy` from `Store.Active`, so the very next request
 resolves by the new rows. `ListRoutes` is anyCaller — routing defaults name
 providers, not users — and reads the reloaded view. `ChildSummary.routing`
-reports a child's RESOLVED spec in canonical form (`routing.Spec.String()`),
-empty when none; the summary's `model` stays the base id. The resolution ran
-ONCE in `Controller.Spawn` (`resolveRouting`): the spawn spec merged over the
-preset spec over the policy row for the (alias-translated, `:batch`-stripped)
-base id, stored on the session — a policy edit never rewrites a running
-child's STORED spec, and resume reads that value back verbatim. The policy's
-data flags and `exclude` are monotone, though: on every proxied request
-`RoutingFor` ORs the model line's live row on top of the stored spec (stored
-wins per key, `nodata`/`zdr` always hold and `exclude` unions), so a row set
-after the spawn — e.g. a `*` `nodata`, or a line `exclude=` — governs that
-child's later requests by design.
+reports the child's stored **declared** spec in canonical form
+(`routing.Spec.String()`), empty when none; the summary's `model` stays the
+base id. At spawn, `resolveRouting` merges the spawn spec over the preset
+spec and stores the result, without policy. Resume reads the stored spec
+back verbatim. On every request, the OpenRouter proxy face (`RoutingFor`)
+and daemon-hosted fundi children (`liveRoutingSource`) merge every key of the
+current policy under the stored spec. The stored spec wins per key except
+that `nodata` and `zdr` are ORed and `exclude` is unioned. Policy edits thus
+reach running children on their next request without rewriting their stored
+spec.
+
+Children spawned before live policy resolution may still carry policy keys
+baked into their stored spec. Those keys have stored-spec precedence, so a
+policy edit cannot replace a baked value (live `nodata`, `zdr`, and `exclude`
+additions still merge in). A steer can override a baked value where the
+merge rules allow, but cannot remove the stored key to hand it back to live
+policy. A fresh spawn that leaves the key undeclared can do that; resuming the
+existing child retains it.
 
 `SetRouting` is the one sanctioned exception to "a spec is resolved once": an
 EXPLICIT, authority-checked write of a child's stored spec, never a re-resolve
@@ -2751,13 +2758,16 @@ of policy. `delta` is parsed with the same grammar and merged OVER the stored
 spec (`delta.Merge(stored)` — the delta is the more specific level, so a key it
 names wins and every stored key it leaves out survives); the result is written
 back in canonical form and persisted with the child's record, so it survives a
-daemon restart and governs the child's next `RoutingFor` / `resolveRouting`
-answer. For an in-process fundi child that next request is live: the daemon
-wires `fundi.Config.RoutingSource` (→ `llm.WithRoutingSource`), so the child's
-`llm.Client` re-reads its stored spec on every request instead of using the
-value frozen at spawn — a request already in flight keeps the spec it started
-with. A delta can CLEAR a list key — `prefer=`, `only=` and `quant=` with an
-empty value parse to the non-nil-empty "cleared" signal — but `exclude=` has no
+daemon restart. The next proxied request or in-process fundi request
+(`fundi.Config.RoutingSource` → `llm.WithRoutingSource`) reads the updated
+stored spec and merges it over the current policy; a request already in
+flight keeps the spec it started with. Child credentials cannot set or clear
+`only` and cannot steer a child whose stored spec contains `only` (even an
+explicit clear). A pin supplied only by live policy still applies to requests
+but does not block child steering of other fields.
+
+A delta can CLEAR a list key — `prefer=`, `only=` and `quant=` with an empty
+value parse to the non-nil-empty "cleared" signal — but `exclude=` has no
 cleared form (it is a ban, and `Merge` unions it), and `sort` has none either
 (`sort=` is a parse error; `sort=balanced` is the decision to send no sort).
 Every provider slug the merged spec names is
