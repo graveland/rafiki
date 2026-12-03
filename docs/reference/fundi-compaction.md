@@ -113,8 +113,28 @@ in a row are two distinct roots, because a clear root's seed mixes in the node i
 was cut from (`convtree.RootSeed`) — otherwise the second `/clear` would find the
 first clear's node and graft the new history under it. The row must carry content
 because an empty working set cannot be continued (`Continue` refuses one) and the
-next prompt has nothing to merge into. `Engine.runSlash` then publishes a native
-`CompactionBoundary{trigger:"clear"}`.
+next prompt has nothing to merge into. `Engine.runSlash` then rebuilds the
+system prompt and publishes a native `CompactionBoundary{trigger:"clear"}`.
+
+The prompt rebuild is the other half of a fundi `/clear`. A conversation's
+system prompt is fixed at spawn (`llm.System`) for prefix-cache stability, so an
+edited `CLAUDE.md`/`AGENTS.md` or user-global instructions file would otherwise
+reach only the next spawn. A clear starts a fresh root, so the next request
+shares no prefix and changing the prompt cannot bust a live cache: the engine
+calls `EngineConfig.RefreshSystemPrompt` (wired by `BuildRuntime`), which
+re-reads the workspace's project tier — over the executor's
+`ProjectContext`/`ProjectSkills` RPC when there is one, from `cwd` when the
+process is its own workspace — re-discovers skills, and installs the result with
+`Conversation.SetSystemText`. Only the file-derived sections change: identity,
+memory, recall/wait/outcome and the workspace block are whatever spawn
+computed (`Config.systemPromptConfig`). The `skill` tool's inventory is rebuilt
+to match — dropped when the fresh inventory is empty, and added back when skills
+return, gated on the spawn-time `--no-skills`/`--tools` decision rather than on
+whether the tool is registered right now, so a clear can never widen a spawn
+refusal. The rebuild is bounded (`clearRefreshTimeout`) and abortable — `e.cancel`
+is installed for its duration and a steer arriving meanwhile is buffered and
+requeued, exactly as for `/compact`'s summary call. A failed or aborted refresh
+is reported and keeps the previous prompt rather than failing the clear.
 
 A claude `/clear` shares `kind='clear'` but its row is the real first message of
 the new head; readers tell them apart with `conv.IsClearBoundary` (kind AND the

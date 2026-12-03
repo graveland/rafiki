@@ -38,6 +38,14 @@ const repairTimeout = 10 * time.Second
 // arrive and ending the child is what matters. See fatal().
 const fatalEmitTimeout = 2 * time.Second
 
+// clearRefreshTimeout bounds the /clear system-prompt rebuild. The rebuild reads
+// the workspace's project tier over an executor RPC, and a stuck executor must
+// not wedge the turn queue: on timeout the previous prompt stays installed and
+// the failure is reported. Generous next to the two cheap reads involved,
+// because a first-use workspace provision can be slower than a steady-state
+// call.
+const clearRefreshTimeout = 30 * time.Second
+
 // streamFlushInterval is the coalescing cadence for streamed message_update
 // frames: at most one flush per interval, regardless of how many stream events
 // arrive. Each frame carries the WHOLE accumulated message (see events' doc),
@@ -168,6 +176,17 @@ type EngineConfig struct {
 	// to its budget-tree predicate so a child breached only through an
 	// ancestor's budget stops working too. Nil means never halted.
 	Halted func() (bool, string)
+
+	// RefreshSystemPrompt, when non-nil, rebuilds the system prompt after a
+	// /clear has moved the conversation to a fresh root, and the engine
+	// installs the returned text with Conversation.SetSystemText. It is how a
+	// running agent picks up an edited CLAUDE.md/AGENTS.md, a changed
+	// user-global instructions file, or a new skills inventory: the prompt
+	// was frozen at spawn for prefix-cache stability, and a /clear ends that
+	// by starting a new root. It runs on the engine's turn worker and may do
+	// I/O (the workspace's project tier lives on its executor). Nil keeps the
+	// spawn-time prompt, which is what the standalone engine and tests want.
+	RefreshSystemPrompt func(ctx context.Context) (string, error)
 }
 
 // Engine is the agent runtime: it turns inbound prompt/steer/abort frames into
@@ -215,6 +234,9 @@ type Engine struct {
 	// halted, when non-nil, is consulted by stopReason BEFORE the cost
 	// guardrail. See EngineConfig.Halted.
 	halted func() (bool, string)
+	// refreshSystemPrompt, when non-nil, rebuilds the system prompt on a
+	// /clear. See EngineConfig.RefreshSystemPrompt.
+	refreshSystemPrompt func(ctx context.Context) (string, error)
 	// kind is the kind of the provider state.ModelID is served by. See
 	// EngineConfig.Kind.
 	kind providers.Kind
@@ -334,8 +356,12 @@ func NewEngine(cfg EngineConfig, fe *Frontend) (*Engine, error) {
 		maxCost:        cfg.MaxCost,
 		currentMaxCost: cfg.CurrentMaxCost,
 		halted:         cfg.Halted,
-		kind:           cfg.Kind,
-		contextWindow:  cfg.ContextWindow,
+		// See EngineConfig.RefreshSystemPrompt; runSlash installs the returned
+		// text on the conversation, which is the one thing a /clear may
+		// legitimately change about a live prompt.
+		refreshSystemPrompt: cfg.RefreshSystemPrompt,
+		kind:                cfg.Kind,
+		contextWindow:       cfg.ContextWindow,
 		state: StateData{
 			SessionID:   conv.ID,
 			SessionName: cfg.Name,
@@ -849,7 +875,9 @@ func (e *Engine) runTurnGuarded(q queued) (ok bool) {
 // in flight, which holds the conversation lease and the working set. /exit
 // never reaches here (the daemon kills the child), and a prompt carrying
 // attachments is never a command. Neither command produces a turn, so neither
-// reports turnEnded.
+// reports turnEnded. /clear additionally rebuilds the system prompt through
+// EngineConfig.RefreshSystemPrompt — see that field for why a fresh root is the
+// one moment a live prompt may change.
 func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 	if len(images) > 0 {
 		return false
@@ -896,6 +924,45 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 			slog.Error("agent: /clear failed", "conversation", e.conv.ID, "error", err)
 			e.fe.Emit(map[string]any{"type": "agent_error", "error": err.Error()})
 			return true
+		}
+		// The prompt was frozen at spawn for prefix-cache stability; the clear
+		// just started a new root, so a rebuild cannot bust a live cache and is
+		// the only chance a running agent gets to see an edited CLAUDE.md or a
+		// new skills inventory. A failure is reported but does NOT undo the
+		// boundary: the conversation is already cleared, and keeping the
+		// previous prompt is strictly better than failing the command.
+		//
+		// The rebuild reads the workspace over an executor RPC, so it is bounded
+		// and abortable exactly like /compact's summary call: e.cancel is
+		// installed for the duration (a steer arriving meanwhile is buffered and
+		// requeued) and a timeout keeps a stuck executor from wedging the queue.
+		if e.refreshSystemPrompt != nil {
+			rctx, refreshCancel := context.WithTimeout(e.baseCtx, clearRefreshTimeout)
+			e.mu.Lock()
+			e.cancel = refreshCancel
+			e.mu.Unlock()
+
+			prompt, refreshErr := e.refreshSystemPrompt(rctx)
+			refreshAborted := refreshErr != nil && errors.Is(refreshErr, context.Canceled)
+
+			e.mu.Lock()
+			e.cancel = nil
+			orphanedSteers := e.steerBuf
+			e.steerBuf = nil
+			e.mu.Unlock()
+			refreshCancel()
+
+			switch {
+			case refreshAborted:
+				slog.Info("agent: /clear prompt rebuild aborted; keeping the spawn-time prompt", "conversation", e.conv.ID)
+			case refreshErr != nil:
+				slog.Error("agent: /clear cleared the conversation but could not rebuild its system prompt; keeping the spawn-time prompt",
+					"conversation", e.conv.ID, "error", refreshErr)
+				e.fe.Emit(map[string]any{"type": "agent_error", "error": "clear: rebuild system prompt: " + refreshErr.Error()})
+			default:
+				e.conv.SetSystemText(prompt)
+			}
+			e.requeueSteers(orphanedSteers)
 		}
 		e.em.ClearBoundary()
 		return true

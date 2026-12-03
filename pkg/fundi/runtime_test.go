@@ -2,6 +2,7 @@ package fundi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -61,6 +62,7 @@ func TestBuildRuntimeConstructsEngine(t *testing.T) {
 	c.NoError(err, "BuildRuntime")
 	defer shutdown()
 	c.NotNil(eng, "BuildRuntime returned a nil engine")
+	c.False(eng.refreshSystemPrompt == nil, "BuildRuntime must wire the /clear prompt rebuild")
 }
 
 // TestResolveContentUsesProjectContextOverride is the regression guard this
@@ -830,4 +832,170 @@ func TestCanReportFollowsTheAgentResultTool(t *testing.T) {
 	without.Register(waitTestTool((tools.AgentReportBlueprint{}).Name()))
 	c.False(canReport(without),
 		"agent_report alone is a mid-flight note, not the turn-end signal, so it must not open the section")
+}
+
+// A /clear must ask the LIVE project source, not replay the spawn-time
+// snapshot: that is the whole point of re-reading CLAUDE.md for a running
+// agent. The stale marker must not survive the refresh.
+func TestResolveFreshContentUsesLiveProjectContext(t *testing.T) {
+	c := assert.NewCollecting(t)
+	isolateHome(t)
+	stale := "SPAWN_TIME_INSTRUCTIONS"
+	opts := RuntimeOptions{
+		Cwd:            t.TempDir(),
+		NoSkills:       true,
+		ProjectContext: &stale,
+		RefreshProjectContext: func(context.Context) (string, []skills.SkillMeta, error) {
+			return "EDITED_INSTRUCTIONS", nil, nil
+		},
+	}
+
+	got, _, err := resolveFreshContent(context.Background(), opts)
+	c.Require().NoError(err, "resolveFreshContent")
+	c.StrContains(got, "EDITED_INSTRUCTIONS", "the live project tier must be used")
+	c.NotStrContains(got, "SPAWN_TIME_INSTRUCTIONS", "the spawn-time snapshot must not survive a refresh")
+}
+
+// A failed refresh is reported, never silently replaced with an empty tier: the
+// caller keeps the previous prompt instead of dropping every instruction file.
+func TestResolveFreshContentFailsWhenTheLiveReadFails(t *testing.T) {
+	c := assert.NewCollecting(t)
+	isolateHome(t)
+	opts := RuntimeOptions{
+		Cwd:      t.TempDir(),
+		NoSkills: true,
+		RefreshProjectContext: func(context.Context) (string, []skills.SkillMeta, error) {
+			return "", nil, errors.New("executor unreachable")
+		},
+	}
+	_, _, err := resolveFreshContent(context.Background(), opts)
+	c.Require().Error(err, "a failed live read must fail the refresh")
+	c.StrContains(err.Error(), "executor unreachable", "the cause must survive: %v", err)
+}
+
+// A process that IS its own workspace reads its own cwd's project tier. Without
+// this an in-process agent's CLAUDE.md was invisible, and a /clear could not
+// fetch it either.
+func TestResolveContentInProcessWorkspaceReadsItsCwd(t *testing.T) {
+	c := assert.NewCollecting(t)
+	isolateHome(t)
+	cwd := t.TempDir()
+	c.Require().NoError(os.WriteFile(filepath.Join(cwd, "AGENTS.md"), []byte("LOCAL_WORKSPACE_MARKER"), 0o644), "write AGENTS.md")
+
+	got, _, err := resolveContent(RuntimeOptions{Cwd: cwd, NoSkills: true, InProcessWorkspace: true})
+	c.Require().NoError(err, "resolveContent")
+	c.StrContains(got, "LOCAL_WORKSPACE_MARKER", "an in-process workspace must read its own project tier")
+}
+
+// End to end through BuildRuntime: a /clear re-reads the workspace's
+// instruction files and the next turn runs on the version that exists NOW. This
+// is the wiring guard for the whole feature — the spawn-time prompt must not be
+// what a cleared agent keeps running on.
+func TestBuildRuntimeClearRereadsCLAUDEFromItsWorkspace(t *testing.T) {
+	c := assert.NewCollecting(t)
+	isolateHome(t)
+	cwd := t.TempDir()
+	mustWriteFile(t, filepath.Join(cwd, "CLAUDE.md"), "BEFORE_MARKER")
+
+	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn, sampleEndTurn)}
+	opts := fakeRuntimeOptions(t, cwd)
+	opts.NoContextFiles = false
+	opts.InProcessWorkspace = true
+	opts.FakeTurns = ""
+	opts.ProviderSenders = map[string]llm.Sender{"anthropic": rec}
+
+	fe := NewFrontend(strings.NewReader(""), io.Discard, nil)
+	eng, shutdown, err := BuildRuntime(context.Background(), fe, opts)
+	c.Require().NoError(err, "BuildRuntime")
+	defer shutdown()
+
+	// Before the clear the spawn-time prompt is the one in use.
+	eng.HandlePrompt("first")
+	eng.Wait()
+	c.StrContains(rec.last(), "BEFORE_MARKER", "the spawn prompt must carry the file as it was at spawn")
+
+	// Edit the instruction file, then clear: the next turn must see the edit.
+	mustWriteFile(t, filepath.Join(cwd, "CLAUDE.md"), "AFTER_MARKER")
+	eng.HandlePrompt("/clear")
+	eng.Wait()
+	eng.HandlePrompt("second")
+	eng.Wait()
+
+	last := rec.last()
+	c.StrContains(last, "AFTER_MARKER", "the post-clear turn must run on the re-read instruction file")
+	c.NotStrContains(last, "BEFORE_MARKER", "the spawn-time context must not survive the clear")
+}
+
+// The skill tool's inventory is rebuilt beside the prompt, so the model can
+// never be told about a skill the tool cannot load (or lose one it was told
+// about). An empty fresh inventory drops the tool entirely, matching the
+// build-time rule that a skill tool over nothing is not offered — and a later
+// clear with skills again must ADD IT BACK, because the permission gate is the
+// spawn-time --no-skills/--tools decision, not whether the tool happens to be
+// registered at that moment.
+func TestRefreshSkillToolKeepsTheInventoryInStep(t *testing.T) {
+	c := assert.NewCollecting(t)
+	dir := t.TempDir()
+	onePath := filepath.Join(dir, "one", "SKILL.md")
+	twoPath := filepath.Join(dir, "two", "SKILL.md")
+	mustWriteFile(t, onePath, "---\nname: one\ndescription: one\n---\nONE_BODY")
+	mustWriteFile(t, twoPath, "---\nname: two\ndescription: two\n---\nTWO_BODY")
+	one := skills.SkillMeta{Name: "one", Description: "one", Path: onePath, Dir: filepath.Dir(onePath)}
+	two := skills.SkillMeta{Name: "two", Description: "two", Path: twoPath, Dir: filepath.Dir(twoPath)}
+
+	reg := tools.NewRegistry()
+	tool, err := (tools.SkillBlueprint{}).Materialize(tools.ToolOpts{Skills: []skills.SkillMeta{one}})
+	c.Require().NoError(err, "materialize the spawn-time skill tool")
+	reg.Register(tool)
+
+	refreshSkillTool(reg, tools.ToolOpts{}, RuntimeOptions{}, []skills.SkillMeta{two})
+	out, err := reg.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"two"}`))
+	c.Require().NoError(err, "the refreshed inventory must load the new skill")
+	c.StrContains(out.Text, "TWO_BODY", "body of the new skill")
+	_, err = reg.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"one"}`))
+	c.Require().Error(err, "a skill dropped from the inventory must not still load")
+	c.StrContains(err.Error(), "unknown skill", "the error must name the miss: %v", err)
+
+	refreshSkillTool(reg, tools.ToolOpts{}, RuntimeOptions{}, nil)
+	c.False(reg.Retains("skill"), "an empty fresh inventory must drop the skill tool")
+
+	// The removal is not irrevocable: skills can come back, and a permitted
+	// child must regain the tool.
+	refreshSkillTool(reg, tools.ToolOpts{}, RuntimeOptions{}, []skills.SkillMeta{one})
+	out, err = reg.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"one"}`))
+	c.Require().NoError(err, "a permitted child regains the skill tool when skills return")
+	c.StrContains(out.Text, "ONE_BODY", "body of the skill added back")
+
+	// A spawn-time refusal stays a refusal: --no-skills and a --tools allowlist
+	// that excludes skill are decisions a clear must not widen.
+	refreshSkillTool(reg, tools.ToolOpts{}, RuntimeOptions{NoSkills: true}, []skills.SkillMeta{two})
+	_, err = reg.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"two"}`))
+	c.Require().Error(err, "--no-skills must survive a clear")
+	refreshSkillTool(reg, tools.ToolOpts{}, RuntimeOptions{Tools: "read,bash"}, []skills.SkillMeta{two})
+	_, err = reg.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"two"}`))
+	c.Require().Error(err, "a --tools allowlist without skill must survive a clear")
+}
+
+// An in-process workspace that ALSO has a live project source (the daemon sets
+// one only when there is an executor, so the two do not co-occur today) must
+// prefer the live source: the whole point of the refresh is that the workspace
+// machine answers, never a local stand-in for it.
+func TestResolveFreshContentPrefersTheLiveSourceOverTheLocalWorkspace(t *testing.T) {
+	c := assert.NewCollecting(t)
+	isolateHome(t)
+	cwd := t.TempDir()
+	mustWriteFile(t, filepath.Join(cwd, "CLAUDE.md"), "LOCAL_CWD_MARKER")
+	opts := RuntimeOptions{
+		Cwd:                cwd,
+		NoSkills:           true,
+		InProcessWorkspace: true,
+		RefreshProjectContext: func(context.Context) (string, []skills.SkillMeta, error) {
+			return "LIVE_EXECUTOR_MARKER", nil, nil
+		},
+	}
+
+	got, _, err := resolveFreshContent(context.Background(), opts)
+	c.Require().NoError(err, "resolveFreshContent")
+	c.StrContains(got, "LIVE_EXECUTOR_MARKER", "the live project source must win")
+	c.NotStrContains(got, "LOCAL_CWD_MARKER", "a local cwd read must not be used when a live source answered")
 }

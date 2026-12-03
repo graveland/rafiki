@@ -959,6 +959,9 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 		project := info.Project
 		ro.ProjectContext = &project
 		ro.RemoteSkills = info.ProjectSkills
+		// The same machine answers a /clear's rebuild, so an instruction edit
+		// made since spawn reaches the running agent instead of its next one.
+		ro.RefreshProjectContext = be.RefreshProjectContext
 		ro.ExecutorTools = info.ExecutorTools
 		ro.Workspace = info.Workspace
 

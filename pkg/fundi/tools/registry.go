@@ -603,6 +603,17 @@ func (r *Registry) Retains(name string) bool {
 	return ok
 }
 
+// Remove unregisters the named tool if it is present. It exists for a runtime
+// that rebuilds a DYNAMIC tool inventory (the skill tool after a /clear) and
+// finds it now has nothing to offer, so tools[] and the prompt cannot disagree.
+// A static tool is added at build time and never removed.
+func (r *Registry) Remove(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.defs, name)
+	delete(r.fns, name)
+}
+
 // Execute runs the named tool. An unknown name is a returned error, not a
 // panic — agentloop converts it to an is_error tool result the model can see.
 //

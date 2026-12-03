@@ -2,6 +2,7 @@ package fundi
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -232,4 +233,110 @@ func TestSlashStartupResumeSkipsAfterClear(t *testing.T) {
 
 	c.Eq(int32(0), bs.calls.Load(), "resume after /clear called the model")
 	c.Eq(-1, indexOf(frameTypes(t, out.String()), "agent_start"), "resume after /clear started a turn")
+}
+
+// systemRecordingSender records the system prompt each request carries, beside
+// the scripted response the engine actually runs on.
+type systemRecordingSender struct {
+	inner   llm.Sender
+	mu      sync.Mutex
+	systems []string
+}
+
+func (s *systemRecordingSender) record(req *msg.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var parts []string
+	for _, b := range req.System {
+		parts = append(parts, b.Text)
+	}
+	s.systems = append(s.systems, strings.Join(parts, "\n"))
+}
+
+func (s *systemRecordingSender) last() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.systems) == 0 {
+		return ""
+	}
+	return s.systems[len(s.systems)-1]
+}
+
+func (s *systemRecordingSender) Send(ctx context.Context, req *msg.Request, opts msg.EncodeOptions) (*msg.Response, error) {
+	s.record(req)
+	return s.inner.Send(ctx, req, opts)
+}
+
+func (s *systemRecordingSender) Stream(ctx context.Context, req *msg.Request, opts msg.EncodeOptions) (msg.StreamDecoder, error) {
+	s.record(req)
+	return s.inner.Stream(ctx, req, opts)
+}
+
+// A /clear is the one moment a running agent may change its system prompt: the
+// conversation just started a fresh root, so rebuilt context files cannot bust
+// a live prompt cache. The turn AFTER the clear must carry the rebuilt prompt.
+func TestSlashClearRebuildsTheSystemPrompt(t *testing.T) {
+	c := assert.NewCollecting(t)
+	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn)}
+	eng, _ := newTestEngineWithConfig(t, fakeToolSet{}, rec, func(cfg *EngineConfig) {
+		cfg.ConvOpts = append(cfg.ConvOpts, llm.SystemText("SPAWN_TIME_PROMPT"))
+		cfg.RefreshSystemPrompt = func(context.Context) (string, error) { return "CLEAR_REBUILT_PROMPT", nil }
+	})
+	seedFourRows(t, eng)
+
+	eng.HandlePrompt("/clear")
+	eng.Wait()
+	eng.HandlePrompt("go")
+	eng.Wait()
+
+	c.Eq("CLEAR_REBUILT_PROMPT", rec.last(), "the turn after /clear must run on the rebuilt prompt")
+}
+
+// A failed rebuild does not undo the clear and does not silently run on a
+// half-built prompt: the previous prompt stands, and the operator is told.
+func TestSlashClearKeepsTheSpawnPromptWhenRebuildFails(t *testing.T) {
+	c := assert.NewCollecting(t)
+	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn)}
+	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, rec, func(cfg *EngineConfig) {
+		cfg.ConvOpts = append(cfg.ConvOpts, llm.SystemText("SPAWN_TIME_PROMPT"))
+		cfg.RefreshSystemPrompt = func(context.Context) (string, error) {
+			return "", errors.New("executor unreachable")
+		}
+	})
+	seedFourRows(t, eng)
+
+	eng.HandlePrompt("/clear")
+	eng.Wait()
+	eng.HandlePrompt("go")
+	eng.Wait()
+
+	c.Eq("SPAWN_TIME_PROMPT", rec.last(), "a failed rebuild must leave the previous prompt in place")
+	c.StrContains(out.String(), "clear: rebuild system prompt: executor unreachable", "the failure must be reported")
+}
+
+// The rebuild reads the workspace over an executor RPC, so an operator's abort
+// must cancel it instead of leaving the queue wedged behind a stuck executor.
+// The conversation is already cleared, so the previous prompt stays.
+func TestSlashClearRefreshIsAbortable(t *testing.T) {
+	c := assert.NewCollecting(t)
+	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn)}
+	started := make(chan struct{})
+	eng, _ := newTestEngineWithConfig(t, fakeToolSet{}, rec, func(cfg *EngineConfig) {
+		cfg.ConvOpts = append(cfg.ConvOpts, llm.SystemText("SPAWN_TIME_PROMPT"))
+		cfg.RefreshSystemPrompt = func(ctx context.Context) (string, error) {
+			close(started)
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+	})
+	seedFourRows(t, eng)
+
+	eng.HandlePrompt("/clear")
+	<-started
+	eng.HandleAbort()
+	eng.Wait()
+
+	eng.HandlePrompt("go")
+	eng.Wait()
+	c.Eq("SPAWN_TIME_PROMPT", rec.last(), "an aborted rebuild must leave the previous prompt in place")
 }

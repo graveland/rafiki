@@ -5,7 +5,9 @@ import (
 	"errors"
 	"testing"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/skills"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -59,4 +61,65 @@ func TestAgentRuntimeOptionsNoExecutorLeavesProjectContextNil(t *testing.T) {
 	if ro.ProjectContext != nil {
 		t.Errorf("ProjectContext = %v, want nil for a child with no executor", *ro.ProjectContext)
 	}
+}
+
+// RefreshProjectContext is what lets a /clear pick up an edited CLAUDE.md: it
+// must re-read from the executor rather than answer from the spawn-time cache,
+// and publish the result so a resume does not fall back to the old text.
+func TestBoundExecutorRefreshProjectContextReplacesTheStaleSnapshot(t *testing.T) {
+	ck := assert.NewAborting(t)
+	_, _, be, _ := homeFixture(t, "a", "b")
+	be.setHome("b")
+
+	// Seed the stale snapshot a real spawn would have loaded.
+	be.projectMu.Lock()
+	be.projectExecutor, be.projectText, be.projectLoaded = "b", "SPAWN_TIME_INSTRUCTIONS", true
+	be.projectReady = true
+	be.projectMu.Unlock()
+	var published []string
+	be.onProjectContext = func(p *childstore.WorkspaceProjectContext, switched bool) {
+		ck.False(switched, "a refresh is not a workspace move")
+		published = append(published, p.Text)
+	}
+
+	got, _, err := be.RefreshProjectContext(context.Background())
+	ck.Require().NoError(err, "RefreshProjectContext")
+	ck.Eq("b:ctx", got, "the refresh must re-read from the executor, not replay the cache")
+	ck.Eq("b:ctx", be.projectText, "the cached snapshot must be updated")
+	ck.EqDeep([]string{"b:ctx"}, published, "the refreshed snapshot must be published")
+}
+
+// A bootstrap read that started before a /clear refresh must not apply its
+// (older) result over the refreshed snapshot, and must report the winner. This
+// is the generation guard's whole job: without it a late read can clobber the
+// prompt's source and, on the late path, steer the child with stale text.
+func TestSupersededProjectReadCannotClobberARefresh(t *testing.T) {
+	ck := assert.NewAborting(t)
+	_, _, be, _ := homeFixture(t, "a")
+	be.setHome("a")
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	result := make(chan string, 1)
+	go func() {
+		text, _ := be.loadWorkspaceProject(context.Background(), "a", true,
+			func(context.Context) (string, []skills.SkillMeta, error) {
+				close(started)
+				<-release
+				return "STALE_BOOTSTRAP", nil, nil
+			})
+		result <- text
+	}()
+	<-started
+
+	// What RefreshProjectContext does: bump the generation before its read, then
+	// install the newer snapshot.
+	be.projectMu.Lock()
+	be.projectGen++
+	be.projectText, be.projectLoaded = "FRESH_REFRESH", true
+	be.projectMu.Unlock()
+	close(release)
+
+	ck.Eq("FRESH_REFRESH", <-result, "a superseded read must report the winner")
+	ck.Eq("FRESH_REFRESH", be.projectText, "a superseded read must not clobber the refreshed snapshot")
 }

@@ -189,8 +189,10 @@ func MaxTokens(n int64) ConvOption { return func(c *convConfig) { c.maxTokens = 
 
 // System sets the system prompt blocks. Prompt-cache breakpoints are
 // applied internally at request assembly per the conversation's CachePolicy —
-// callers never set cache_control themselves. System is immutable for the
-// conversation's life.
+// callers never set cache_control themselves. The prompt is fixed for the
+// conversation's life EXCEPT for a fresh-root restart, which may replace it
+// with SetSystem: breaking the cached prefix mid-conversation is a cost, but
+// after a /clear there is no prefix left to break.
 func System(blocks []msg.Text) ConvOption {
 	return func(c *convConfig) { c.system = blocks }
 }
@@ -198,6 +200,25 @@ func System(blocks []msg.Text) ConvOption {
 // SystemText is the single-block convenience form of System.
 func SystemText(s string) ConvOption {
 	return System([]msg.Text{{Text: s}})
+}
+
+// SetSystem replaces the conversation's system prompt blocks. It exists for a
+// conversation that has just been restarted at a fresh root (a /clear): the
+// next request shares no prefix with the previous one, so changing the prompt
+// cannot bust a live prompt cache — and it is the only way an edited
+// CLAUDE.md/AGENTS.md or a new skills inventory reaches a running agent.
+//
+// Never call it mid-conversation: the prompt is part of the cached prefix, and
+// changing it there silently turns every subsequent request into a cache miss.
+// Like every other Conversation method it is not safe concurrently with a send
+// (a Conversation is owned by one goroutine at a time).
+func (conv *Conversation) SetSystem(blocks []msg.Text) {
+	conv.cfg.system = slicesCloneText(blocks)
+}
+
+// SetSystemText is the single-block convenience form of SetSystem.
+func (conv *Conversation) SetSystemText(s string) {
+	conv.SetSystem([]msg.Text{{Text: s}})
 }
 
 // WithTrimPolicy sets the prompt-too-large trim policy (default: keep the

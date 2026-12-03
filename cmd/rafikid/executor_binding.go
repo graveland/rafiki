@@ -157,7 +157,11 @@ type boundExecutor struct {
 	projectQueued                               bool
 	projectLoaded                               bool
 	projectText                                 string
-	onProjectContext                            func(*childstore.WorkspaceProjectContext, bool)
+	// projectGen orders project reads: a /clear refresh increments it BEFORE
+	// its RPC, and a bootstrap read that started at an older generation must
+	// not apply its result over the newer snapshot (see loadWorkspaceProject).
+	projectGen       uint64
+	onProjectContext func(*childstore.WorkspaceProjectContext, bool)
 
 	mu       sync.Mutex
 	bindings map[string]*binding // executor id → live binding
@@ -1858,6 +1862,62 @@ func (b *boundExecutor) ProjectContext(ctx context.Context) (string, error) {
 	return b.loadSpawnProject(ctx)
 }
 
+// RefreshProjectContext re-reads the workspace's project tier from the machine
+// holding it and adopts the result, so a /clear can rebuild the system prompt
+// from CLAUDE.md/AGENTS.md (and the project skill list) as they are NOW rather
+// than the snapshot taken at spawn.
+//
+// It deliberately bypasses loadSpawnProject's one-shot cache: the RPC is the
+// point. A failed read leaves the last good snapshot in place and returns the
+// error, which lets the caller keep the spawn-time prompt rather than start
+// from nothing.
+//
+// A refresh outranks any bootstrap read already in flight: it bumps projectGen
+// BEFORE its RPC, so a loadWorkspaceProject that started at an older generation
+// discards its result instead of clobbering this newer snapshot (and, on its
+// late path, steering the child with stale instructions).
+func (b *boundExecutor) RefreshProjectContext(ctx context.Context) (string, []skills.SkillMeta, error) {
+	b.projectMu.Lock()
+	b.projectGen++
+	gen := b.projectGen
+	b.projectMu.Unlock()
+
+	r, err := callProject(ctx, b, readWorkspaceProject)
+	if err != nil {
+		return "", nil, err
+	}
+	id := b.projectSource()
+	if id == "" {
+		id = b.homeExecutor()
+	}
+	b.projectMu.Lock()
+	if b.projectGen != gen {
+		// A newer refresh won while this one was in flight. Return its result
+		// rather than overwriting it; a clear is serialized, so this is a guard
+		// for future callers, not a path taken today.
+		text, remote, loaded := b.projectText, slices.Clone(b.projectSkills), b.projectLoaded
+		b.projectMu.Unlock()
+		if !loaded {
+			return "", nil, errors.New("project context refresh superseded before it landed")
+		}
+		return text, remote, nil
+	}
+	b.projectText, b.projectSkills = r.text, r.skills
+	b.projectExecutor, b.projectLoaded = id, true
+	// A refresh is the authoritative publication: suppress a late bootstrap
+	// read's own publishProject (which would carry stale text and a steer).
+	b.projectPublished = true
+	publish := b.projectReady && b.onProjectContext != nil
+	b.projectMu.Unlock()
+	if publish {
+		// switched=false: this is the same workspace re-read, not a move, so
+		// the callback updates the stored snapshot without steering the child
+		// with its own instructions.
+		b.onProjectContext(&childstore.WorkspaceProjectContext{Executor: id, Text: r.text}, false)
+	}
+	return r.text, r.skills, nil
+}
+
 func (b *boundExecutor) workspaceProject() *childstore.WorkspaceProjectContext {
 	b.projectMu.Lock()
 	defer b.projectMu.Unlock()
@@ -1938,21 +1998,33 @@ func (b *boundExecutor) loadWorkspaceProject(ctx context.Context, id string, lat
 		}
 		flight := make(chan struct{})
 		b.projectFlight = flight
+		gen := b.projectGen
 		b.projectMu.Unlock()
 
 		text, remote, err := read(ctx)
 		b.projectMu.Lock()
-		if err == nil {
+		// A /clear refresh that started while this read was in flight wins: it
+		// owns the newer generation, its result is already installed in the
+		// prompt, and applying this older read would clobber the snapshot and
+		// (on the late path) steer the child with stale instructions.
+		superseded := b.projectGen != gen
+		if err == nil && !superseded {
 			if late || b.projectExecutor != id {
 				b.projectWorkspace = ""
 			}
 			b.projectLoaded, b.projectText, b.projectExecutor = true, text, id
 			b.projectSkills, b.projectLate = remote, late
 		}
+		if superseded && b.projectLoaded {
+			// Report what actually won rather than the read we are discarding.
+			text = b.projectText
+		}
 		b.projectFlight = nil
 		close(flight)
 		b.projectMu.Unlock()
-		b.publishProject()
+		if !superseded {
+			b.publishProject()
+		}
 		return text, err
 	}
 }

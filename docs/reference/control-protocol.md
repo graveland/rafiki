@@ -3238,7 +3238,7 @@ regardless.
 
 | command | claude | fundi | script |
 |---|---|---|---|
-| `/clear` | mark the conversation and arm the session-id guard, then forward the text as a user message | queue the text; the engine appends a `clear` root through `conv.Handle.Append`, which starts a fresh working set and writes no horizon | `InvalidArgument` |
+| `/clear` | mark the conversation and arm the session-id guard, then forward the text as a user message | queue the text; the engine appends a `clear` root through `conv.Handle.Append` (fresh working set, no horizon), then rebuilds the system prompt from the workspace's current instruction files and skills | `InvalidArgument` |
 | `/compact [text]` | forward the text as a user message | queue the text; the engine runs a manual compaction (`text` = extra summary instructions) | `InvalidArgument` |
 | `/exit` | `Kill` | `Kill` | `Kill` |
 | `/model <id>` | restart the process on `<id>` with `--resume` (same child id and session); queues nothing | `InvalidArgument` (the cockpit forks instead) | `InvalidArgument` |
@@ -3272,6 +3272,14 @@ switching between such ids, and fork otherwise.
 For a fundi child the daemon does no side effect: the queued prompt reaches
 `Engine.runSlash` (`pkg/fundi/engine.go`), which runs it against the
 conversation instead of starting a turn (`docs/reference/fundi-compaction.md`).
+`/clear` additionally rebuilds the system prompt there, because the prompt is
+fixed at spawn for prefix-cache stability and a clear's fresh root is the one
+moment changing it cannot bust a live cache: `EngineConfig.RefreshSystemPrompt`
+re-reads the workspace's project tier and skills (`Config.systemPromptConfig`
+keeps every spawn-time section) and installs the result with
+`Conversation.SetSystemText`. The rebuild is bounded (`clearRefreshTimeout`) and
+abortable like `/compact`'s summary call. A failed or aborted refresh is
+reported and keeps the previous prompt; it never fails the clear.
 
 `/clear` on a claude child marks the child's main conversation
 (`conversation.clear_pending`, migration 0049) and arms the session-id guard for

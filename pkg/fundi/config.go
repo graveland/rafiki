@@ -266,6 +266,11 @@ type Config struct {
 	// Optional.
 	Halted func() (bool, string)
 
+	// RefreshSystemPrompt is handed straight to
+	// EngineConfig.RefreshSystemPrompt: the /clear rebuild of the system
+	// prompt. BuildRuntime supplies it; nil keeps the spawn-time prompt.
+	RefreshSystemPrompt func(ctx context.Context) (string, error)
+
 	// AutoResume asks the engine to call agentloop.Resume before accepting
 	// any inbound prompts — see EngineConfig.AutoResume.
 	AutoResume bool
@@ -371,20 +376,7 @@ func (c Config) BuildEngine(ctx context.Context, fe *Frontend) (*Engine, func(),
 		llm.Model(c.Model),
 		llm.ThinkingBudget(c.ThinkingBudget),
 		llm.WithName(c.Name),
-		llm.SystemText(BuildSystemPrompt(SysPromptConfig{
-			Base:            defaultBasePrompt,
-			Override:        c.SystemPromptOverride,
-			Append:          c.AppendSystemPrompt,
-			MemoryBlock:     c.MemoryBlock,
-			ContextFiles:    c.ContextFiles,
-			SkillsInventory: c.SkillsInventory,
-			Recall:          c.Recall,
-			Wait:            c.Wait,
-			Outcome:         c.Outcome,
-			Cwd:             c.Cwd,
-			ModelID:         c.Model,
-			Workspace:       c.Workspace,
-		})),
+		llm.SystemText(BuildSystemPrompt(c.systemPromptConfig())),
 		// Proactive compaction: when the child's context nears the model's
 		// window, summarise older history rather than let the request overflow.
 		// modelID is the provider-local id — the same value prefillContextWindow
@@ -427,6 +419,8 @@ func (c Config) BuildEngine(ctx context.Context, fe *Frontend) (*Engine, func(),
 		MaxCost:        c.MaxCost,
 		CurrentMaxCost: c.CurrentMaxCost,
 		Halted:         c.Halted,
+
+		RefreshSystemPrompt: c.RefreshSystemPrompt,
 	}, fe)
 	if err != nil {
 		return nil, nil, fmt.Errorf("agent: build engine: %w", err)
@@ -480,6 +474,29 @@ func (c Config) BuildEngine(ctx context.Context, fe *Frontend) (*Engine, func(),
 	eng.Start()
 
 	return eng, shutdown, nil
+}
+
+// systemPromptConfig is the ONE place Config's prompt inputs become a
+// SysPromptConfig. BuildEngine renders it at spawn; BuildRuntime's /clear
+// refresh copies the Config, swaps the two file-derived sections
+// (ContextFiles, SkillsInventory), and renders it again — so a rebuild can
+// only change what was re-read, never the identity, memory, recall, wait or
+// environment sections computed at spawn.
+func (c Config) systemPromptConfig() SysPromptConfig {
+	return SysPromptConfig{
+		Base:            defaultBasePrompt,
+		Override:        c.SystemPromptOverride,
+		Append:          c.AppendSystemPrompt,
+		MemoryBlock:     c.MemoryBlock,
+		ContextFiles:    c.ContextFiles,
+		SkillsInventory: c.SkillsInventory,
+		Recall:          c.Recall,
+		Wait:            c.Wait,
+		Outcome:         c.Outcome,
+		Cwd:             c.Cwd,
+		ModelID:         c.Model,
+		Workspace:       c.Workspace,
+	}
 }
 
 // Validate checks everything that can fail before any client, pool or network

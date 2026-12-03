@@ -21,6 +21,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/paths"
+	"go.graveland.dev/rafiki/pkg/projectctx"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/rawtrace"
@@ -94,6 +95,15 @@ type RuntimeOptions struct {
 	// answered" and must be used verbatim, so an executor-backed child with an
 	// empty workspace never silently falls back to the daemon's files.
 	ProjectContext *string
+	// RefreshProjectContext, when non-nil, re-reads that project tier (plus
+	// the project skill list) from the machine holding the workspace on demand.
+	// BuildRuntime calls it when a /clear rebuilds the system prompt, so an
+	// edited CLAUDE.md/AGENTS.md reaches a running agent instead of only its
+	// next spawn. A failed read is returned to the caller, which keeps the
+	// spawn-time prompt rather than starting from a half-known one. nil means
+	// ProjectContext is the only source — the standalone CLI, or a child with
+	// no executor.
+	RefreshProjectContext func(ctx context.Context) (string, []skills.SkillMeta, error)
 	// RemoteSkills, when non-nil, is the project-tier skills already fetched
 	// from the child's executor. They are merged into the local discovery result
 	// with project shadowing user. nil means no executor — all skills are local.
@@ -452,12 +462,22 @@ func resolveContent(opts RuntimeOptions) (contextFiles string, discovered []skil
 		// daemon's own filesystem is never a stand-in for it (see the field
 		// doc). Treat that as an empty project tier rather than falling back
 		// to loadContextFiles' own "read opts.Cwd on this machine" behavior,
-		// which is only correct for a caller that IS the workspace machine
-		// (e.g. the executor answering its own ProjectContext RPC).
+		// which is only correct for a caller that IS the workspace machine.
 		projectTier := opts.ProjectContext
 		if projectTier == nil {
-			empty := ""
-			projectTier = &empty
+			if opts.InProcessWorkspace {
+				// The standalone process IS the workspace machine, so its cwd's
+				// project tier is real rather than the daemon's own disk. Read
+				// it here so spawn and /clear agree on what this agent sees.
+				local, lerr := projectctx.LoadProjectContext(opts.Cwd)
+				if lerr != nil {
+					return "", nil, fmt.Errorf("runtime: load project context: %w", lerr)
+				}
+				projectTier = &local
+			} else {
+				empty := ""
+				projectTier = &empty
+			}
 		}
 		contextFiles, err = loadContextFiles(opts.Cwd, projectTier, opts.ContextFilesBudget)
 		if err != nil {
@@ -495,6 +515,54 @@ func resolveContent(opts RuntimeOptions) (contextFiles string, discovered []skil
 	}
 
 	return contextFiles, discovered, nil
+}
+
+// resolveFreshContent is resolveContent for a /clear: it asks the live project
+// source for the workspace's instruction files as they are NOW, then
+// re-discovers the local and daemon tiers. This is the one difference between
+// spawn and refresh; everything else reuses the same resolver, so the two
+// cannot drift.
+func resolveFreshContent(ctx context.Context, opts RuntimeOptions) (string, []skills.SkillMeta, error) {
+	ro := opts
+	if opts.RefreshProjectContext != nil && (!opts.NoContextFiles || !opts.NoSkills) {
+		text, remote, err := opts.RefreshProjectContext(ctx)
+		if err != nil {
+			return "", nil, fmt.Errorf("runtime: refresh project context: %w", err)
+		}
+		ro.ProjectContext = &text
+		ro.RemoteSkills = remote
+	}
+	// InProcessWorkspace is handled inside resolveContent, where the process is
+	// its own workspace and reads its cwd directly.
+	return resolveContent(ro)
+}
+
+// refreshSkillTool keeps the `skill` tool's inventory in step with a system
+// prompt rebuilt by /clear. It is gated on the SPAWN-TIME permission — discovery
+// enabled and the built-in allowlist retaining `skill` — never on whether the
+// tool happens to be registered right now: an empty inventory at spawn leaves
+// the permitted tool absent, and a later clear must be able to add it, just as
+// it must be able to drop one whose skills disappeared. A clear must not widen
+// `--no-skills`/`--tools`, which the permission check is what enforces.
+func refreshSkillTool(registry *tools.Registry, toolOpts tools.ToolOpts, opts RuntimeOptions, discovered []skills.SkillMeta) {
+	name := (tools.SkillBlueprint{}).Name()
+	if opts.NoSkills || !opts.AllowsBuiltin(name) {
+		return
+	}
+	to := toolOpts
+	to.Skills = discovered
+	t, err := (tools.SkillBlueprint{}).Materialize(to)
+	if err != nil {
+		// The old inventory stays in place: a skill tool that answers from a
+		// slightly stale list is better than none at all.
+		slog.Warn("runtime: rebuild skill tool on /clear failed; keeping its previous inventory", "error", err)
+		return
+	}
+	if t == nil {
+		registry.Remove(name)
+		return
+	}
+	registry.Register(t)
 }
 
 // FoldSkills combines skill tiers into one inventory. Later tiers shadow
@@ -975,6 +1043,24 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		MaxCost:                opts.MaxCost,
 		CurrentMaxCost:         opts.CurrentMaxCost,
 		Halted:                 opts.Halted,
+	}
+
+	// /clear rebuilds the prompt from the workspace as it is at that moment.
+	// The boundary has already moved the conversation to a fresh root, so this
+	// cannot bust a live prompt cache; without it an edited CLAUDE.md would
+	// only ever reach the agent's NEXT spawn. Only the file-derived sections
+	// change — cfg.systemPromptConfig carries everything else (identity,
+	// memory, recall/wait/outcome, workspace) exactly as spawn computed it.
+	cfg.RefreshSystemPrompt = func(refreshCtx context.Context) (string, error) {
+		freshFiles, freshSkills, err := resolveFreshContent(refreshCtx, opts)
+		if err != nil {
+			return "", err
+		}
+		refreshSkillTool(registry, toolOpts, opts, freshSkills)
+		fresh := cfg
+		fresh.ContextFiles = freshFiles
+		fresh.SkillsInventory = skills.SkillsInventory(freshSkills)
+		return BuildSystemPrompt(fresh.systemPromptConfig()), nil
 	}
 
 	eng, engShutdown, err := cfg.BuildEngine(ctx, fe)

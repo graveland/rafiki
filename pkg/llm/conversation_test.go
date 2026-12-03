@@ -1207,3 +1207,37 @@ func TestConversationRecordsNullBreakpointsForANonAnthropicPrimary(t *testing.T)
 		conv.ID).Scan(&breakpoints), "read cache_breakpoints")
 	ck.Nil(breakpoints, "a provider that never places markers must record NULL, not []")
 }
+
+// A conversation's system prompt is frozen at creation for prefix-cache
+// stability, but a fresh-root restart (/clear) may replace it: the next request
+// shares no prefix with the previous one, so SetSystem is the one legal way an
+// edited context file reaches a running agent. The assembled request — not the
+// option — is what a send actually carries, so assert on that.
+func TestSetSystemReplacesThePromptForTheNextRequest(t *testing.T) {
+	ck := assert.NewAborting(t)
+	client, err := NewClient(
+		WithProviderSender("anthropic", &scriptedSender{}),
+		WithDefaultModel("claude-x"),
+	)
+	ck.NoError(err, "NewClient")
+	conv, err := client.Conversation(context.Background(),
+		NewConversation("", "test"), SystemText("SPAWN_TIME"))
+	ck.Require().NoError(err, "Conversation")
+
+	before := conv.assemble(nil, sendConfig{})
+	ck.Require().Len(before.System, 1, "spawn-time system blocks")
+	ck.Eq("SPAWN_TIME", before.System[0].Text, "spawn-time prompt")
+
+	conv.SetSystemText("CLEARED_AND_REBUILT")
+	after := conv.assemble(nil, sendConfig{})
+	ck.Require().Len(after.System, 1, "rebuilt system blocks")
+	ck.Eq("CLEARED_AND_REBUILT", after.System[0].Text, "the next request must carry the rebuilt prompt")
+
+	// The install copies, so a caller mutating its own slice cannot rewrite a
+	// prompt that has already been handed to the conversation.
+	blocks := []msg.Text{{Text: "MUTABLE"}}
+	conv.SetSystem(blocks)
+	blocks[0].Text = "MUTATED"
+	got := conv.assemble(nil, sendConfig{})
+	ck.Eq("MUTABLE", got.System[0].Text, "SetSystem must own its copy")
+}
