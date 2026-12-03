@@ -348,12 +348,12 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 		return res.Msg.GetMemory()
 	}
 	put(owner, "p.a.deep", "first")
-	deep := put(owner, "p.a.deep.deeper", "second")
 	put(owner, "p.b.only", "third")
 	put(owner, "p", "a")
 	put(owner, "p", "b")
+	deep := put(owner, "p.a.deep.deeper", "second")
 	put(foreign, "p.a.foreign", "private")
-	put(foreign, "foreign.only", "private root")
+	put(foreign, "foreign.only", "private-root")
 	call := func(token string, req *pb.MemoryPathsRequest) (*pb.MemoryPathsResponse, error) {
 		resp, err := client.MemoryPaths(ctx, authorize(token, connect.NewRequest(req)))
 		if err != nil {
@@ -459,20 +459,20 @@ func TestMemoryRPCPagedChildrenAdmission(t *testing.T) {
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(get(owner, "p.b.only", "third")))
 
 	// The live count changed after the listing. A mismatch removes nothing.
-	put(owner, "p.a.deep.new", "added after browsing")
+	put(owner, "p.a.deep.new", "added-after-browsing")
 	mismatch := remove(branch.GetPath(), branch.GetMemories())
 	ck.NotNil(mismatch.ActualCount)
 	ck.Eq(int64(4), mismatch.GetActualCount())
 	ck.Eq(int32(0), mismatch.GetDeleted())
 	ck.NoError(get(owner, "p.a.deep", "first"))
 	ck.NoError(get(owner, "p.a.deep.deeper", "second"))
-	ck.NoError(get(owner, "p.a.deep.new", "added after browsing"))
+	ck.NoError(get(owner, "p.a.deep.new", "added-after-browsing"))
 
 	// Only a new, explicitly confirmed request uses the returned count.
 	deleted = remove(branch.GetPath(), int32(mismatch.GetActualCount()))
 	ck.Nil(deleted.ActualCount)
 	ck.Eq(int32(4), deleted.GetDeleted())
-	ck.Eq(connect.CodeNotFound, connect.CodeOf(get(owner, "p.a.deep.new", "added after browsing")))
+	ck.Eq(connect.CodeNotFound, connect.CodeOf(get(owner, "p.a.deep.new", "added-after-browsing")))
 	ck.NoError(get(foreign, "p.a.foreign", "private"))
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(get(owner, "p", "a")))
 }

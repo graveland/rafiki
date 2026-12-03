@@ -48,7 +48,7 @@ func TestWatchDeliversToMatchingChildNotWriter(t *testing.T) {
 	ck.Len(batches, 1)
 	ck.Eq("c_w2", batches[0].childID)
 	ck.Eq("memory", batches[0].source)
-	ck.EqDiff([]string{"memory put p.q/n by c_w1: first"}, batches[0].fragments)
+	ck.EqDiff([]string{"memory put p.q.n by c_w1: first"}, batches[0].fragments)
 }
 
 func TestWatchSkipsExitedChild(t *testing.T) {
@@ -71,7 +71,7 @@ func TestWatchCoalescesRepeatedWrites(t *testing.T) {
 	clk.Advance(6 * time.Second)
 	batches := cap.batches()
 	ck.Len(batches, 1)
-	ck.EqDiff([]string{"memory edit p.q/n by user: second"}, batches[0].fragments)
+	ck.EqDiff([]string{"memory edit p.q.n by user: second"}, batches[0].fragments)
 }
 
 func TestWatchPublishQueueOverflow(t *testing.T) {
@@ -338,9 +338,9 @@ func TestWatchObservedWritesReachWorkerAndInbox(t *testing.T) {
 	batches := capture.batches()
 	ck.Len(batches, 3, "two puts and one subtree deletion")
 	ck.Eq("memory", batches[0].source)
-	ck.EqDiff([]string{"memory put project.notes/first by user: first"}, batches[0].fragments)
+	ck.EqDiff([]string{"memory put project.notes.first by user: first"}, batches[0].fragments)
 	ck.Eq("memory", batches[2].source)
-	ck.EqDiff([]string{"memory delete_tree project/ by user: "}, batches[2].fragments)
+	ck.EqDiff([]string{"memory delete_tree project by user: "}, batches[2].fragments)
 
 	call("memory_unwatch", input)
 	ck.Eq(`[]`, call("memory_watches", `{}`))
@@ -368,16 +368,16 @@ func TestWatchAnchorNeverReachesChildQueueOrInbox(t *testing.T) {
 	ck.Len(capture.batches(), 0, "worker must refuse direct anchor delivery too")
 	// The matching child still receives ordinary events below the same project;
 	// never use a broad projects.* filter for individual rows.
-	recall.ObserveMemoryTreeDeletion(c.publishTreeChange, anchor.OwnerUserID, anchor.Path, anchor.WriterChildID, 2, []recall.MemoryKey{
+	recall.ObserveMemoryTreeDeletion(c.publishTreeChange, anchor.OwnerUserID, "projects.demo", anchor.WriterChildID, 2, []recall.MemoryKey{
 		{Path: anchor.Path}, {Path: "projects.demo.note"},
 	})
 	ck.Len(c.watchQueue, 1, "only the ordinary member reaches the worker")
 	c.deliverMemoryWatch(t.Context(), <-c.watchQueue)
 	clk.Advance(6 * time.Second)
 	ck.Len(capture.batches(), 1)
-	ck.EqDiff([]string{"memory delete projects.demo/note by c_w1: "}, capture.batches()[0].fragments)
+	ck.EqDiff([]string{"memory delete projects.demo.note by c_w1: "}, capture.batches()[0].fragments)
 	aggregate := anchor
-	aggregate.FirstLine, aggregate.Op = "", recall.OpDeleteTree
+	aggregate.Path, aggregate.FirstLine, aggregate.Op = "projects.demo", "", recall.OpDeleteTree
 	c.publishTreeChange(aggregate)
 	ck.Len(c.watchQueue, 0, "even an empty subtree notice reveals an anchor-only deletion")
 }

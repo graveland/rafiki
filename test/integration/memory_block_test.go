@@ -65,7 +65,7 @@ func TestMemoryBlockCLIUsesGitConfig(t *testing.T) {
 	ck.Eq(owner, block.OwnerUserID)
 	ck.Eq("demo", block.Project)
 	ck.Eq(recall.RuleGitConfig, block.Rule)
-	ck.StrContains(block.Body, "projects.demo/about: demo hook")
+	ck.StrContains(block.Body, "projects.demo.about: demo hook")
 	ck.NotStrContains(block.Body, "body stays out of the index")
 }
 

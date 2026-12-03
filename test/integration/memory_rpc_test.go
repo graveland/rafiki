@@ -696,7 +696,8 @@ func TestConnectMemoryPathsNodes(t *testing.T) {
 	ck.Len(list("notes"), 2)
 }
 
-// Keep the namespace regression in the focused Memory/Recall test selection.
-func TestMemoryAgentNamespace(t *testing.T) {
-	t.Run("namespace writes", TestAgentWriteToNamespaceKeyRefused)
+// Keep both agent regressions in the focused Memory/Recall test selection.
+func TestMemoryAgentWrites(t *testing.T) {
+	t.Run("TestAgentAutoLoadEntriesAreIndependent", TestAgentAutoLoadEntriesAreIndependent)
+	t.Run("TestAgentWriteToNamespaceKeyRefused", TestAgentWriteToNamespaceKeyRefused)
 }

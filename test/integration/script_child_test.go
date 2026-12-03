@@ -207,7 +207,7 @@ func putPymodule(t *testing.T, d *daemon, configDir, name, code string) {
 	t.Helper()
 	c := assert.NewAborting(t)
 	fixture := filepath.Join(t.TempDir(), name+".py")
-	c.NoError(os.WriteFile(fixture, []byte(code), 0o600), "write %s fixture", name)
+	c.NoError(os.WriteFile(fixture, []byte(strings.ReplaceAll(code, "%PROTOCOL_EPOCH%", strconv.Itoa(protocol.Epoch))), 0o600), "write %s fixture", name)
 	var stderr strings.Builder
 	cmd := cliCmdIn(t, d, configDir, "py", "put", name, "--file", fixture)
 	cmd.Stderr = &stderr
@@ -771,8 +771,8 @@ func TestScriptChildEndToEnd(t *testing.T) {
 	token, configDir := scriptUser(t, d)
 	opClient := faceClient(t, d, token)
 
-	putPymodule(t, d, configDir, "script_driver_it", strings.ReplaceAll(scriptDriverCode, "%PROTOCOL_EPOCH%", strconv.Itoa(protocol.Epoch)))
-	putPymodule(t, d, configDir, "script_denier_it", strings.ReplaceAll(scriptDenierCode, "%PROTOCOL_EPOCH%", strconv.Itoa(protocol.Epoch)))
+	putPymodule(t, d, configDir, "script_driver_it", scriptDriverCode)
+	putPymodule(t, d, configDir, "script_denier_it", scriptDenierCode)
 
 	// The parent seat: a fundi child the report and the settle fragment are
 	// pushed into. Its turns run on the fake-LLM seat.
