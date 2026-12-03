@@ -165,7 +165,7 @@ func (s *Store) RestoreMemoryLifecycle(ctx context.Context, spec recall.RestoreM
 			}
 			old, wasNote := taskNote(m.Path)
 			next, isNote := taskNote(paths[i])
-			noteValid[i] = (!wasNote && !isNote) || (wasNote && isNote && old == next && next.handle != "")
+			noteValid[i] = (!wasNote && !isNote) || (wasNote && isNote && old == next)
 			if isNote && noteValid[i] {
 				scopes[i], handles[i] = next.scope, next.handle
 			}
@@ -352,13 +352,17 @@ func (s *Store) lifecycleTx(parent context.Context, owner string, write func(con
 }
 
 func (s *Store) lifecycleTxBounded(parent context.Context, owner string, budget time.Duration, write func(context.Context, pgx.Tx) error) error {
+	return s.lifecycleTxWithTimeouts(parent, owner, budget, budget, write)
+}
+
+func (s *Store) lifecycleTxWithTimeouts(parent context.Context, owner string, clientBudget, serverBudget time.Duration, write func(context.Context, pgx.Tx) error) error {
 	if _, err := memoryMutationActor(parent, owner); err != nil {
 		return err
 	}
 	// The watchdog spans checkout, all statements, and commit. On PG 17+ the
 	// server also terminates any transaction that outlives the budget, including
 	// a connection whose client went away before it could send rollback.
-	ctx, cancel := context.WithTimeout(parent, budget)
+	ctx, cancel := context.WithTimeout(parent, clientBudget)
 	defer cancel()
 	tx, err := tasksdb.BeginNamespaceWrite(ctx, s.pool)
 	if err != nil {
@@ -370,7 +374,7 @@ func (s *Store) lifecycleTxBounded(parent context.Context, owner string, budget 
 		_ = tx.Rollback(cleanup)
 	}()
 	if _, err = tx.Exec(ctx, `SELECT CASE WHEN current_setting('transaction_timeout',true) IS NOT NULL
- THEN set_config('transaction_timeout',$1,true) END`, budget.String()); err == nil {
+ THEN set_config('transaction_timeout',$1,true) END`, serverBudget.String()); err == nil {
 		if err = LockMemoryNamespace(ctx, tx, owner); err == nil {
 			err = write(ctx, tx)
 		}
@@ -387,6 +391,8 @@ func (s *Store) lifecycleTxBounded(parent context.Context, owner string, budget 
 		}
 		return MapGuardedMemoryError(parent, err)
 	}
+	// Once Commit is called, a deadline or lost response may conceal a
+	// committed write. Preserve the error without known-refusal mapping.
 	return tx.Commit(ctx)
 }
 

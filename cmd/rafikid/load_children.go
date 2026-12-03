@@ -320,15 +320,15 @@ func (c *Controller) loadChildren(ctx context.Context) {
 		case foreignLapsed:
 			adopted++
 		}
-		// A locally hosted script child dies with its daemon. Collect the
-		// non-terminal script rows here and settle them AFTER the walk: the
-		// settle fragment is pushed to the child's PARENT, and ParentOf needs
-		// the parent's own row in the store, which only recoverOne's earlier
-		// iteration guarantees once every row has been walked.
-		if scriptNeedsRestartSettle(rec, own) {
-			scriptSettles = append(scriptSettles, rec)
-		}
-		if c.recoverOne(ctx, rec, live) {
+		if c.recoverOneWithStop(rec, live, func(stopped childstore.ChildRecord) {
+			if scriptNeedsRestartSettle(rec, own) {
+				// Wait for the parent's lineage to load. Keep the observed
+				// revision, including any adoption done by recoverOneWithStop.
+				scriptSettles = append(scriptSettles, stopped)
+				return
+			}
+			c.markRecoveryStopped(stopped)
+		}) {
 			resuming[rec.ChildID] = struct{}{}
 		}
 	}
@@ -355,6 +355,9 @@ func (c *Controller) loadChildren(ctx context.Context) {
 		slog.Info("settling locally hosted script child whose daemon restarted",
 			"childId", rec.ChildID, "previousDaemonId", rec.DaemonID)
 		c.notifySubagentSettled(rec.ChildID, "failed (daemon restarted)", "", "")
+		// Do not suppress the above recovery on a crash before settlement
+		// was queued. Only now make the stopped script's tasks sweepable.
+		c.markRecoveryStopped(rec)
 	}
 
 	// The walk is complete: unblock the executor-connect sweeps, then sweep
@@ -400,7 +403,11 @@ func nativeRecoverySession(rec childstore.ChildRecord) *childstore.Session {
 // point: the store was just written with StatusExited for every row that is not
 // native (the row is a placeholder until the resume takes over), so the
 // reconcile that runs after the walk must be told which of those exits are real.
-func (c *Controller) recoverOne(ctx context.Context, rec childstore.ChildRecord, live map[string]bool) (resuming bool) {
+func (c *Controller) recoverOne(_ context.Context, rec childstore.ChildRecord, live map[string]bool) bool {
+	return c.recoverOneWithStop(rec, live, c.markRecoveryStopped)
+}
+
+func (c *Controller) recoverOneWithStop(rec childstore.ChildRecord, live map[string]bool, stopped func(childstore.ChildRecord)) (resuming bool) {
 	// NATIVE FIRST, before any ownership, adoption, orphan-signal, lease or
 	// executor logic: a native thread child is a Claude Code Task subagent that
 	// runs inside its parent's process, so there is nothing here to run, resume,
@@ -487,8 +494,12 @@ func (c *Controller) recoverOne(ctx context.Context, rec childstore.ChildRecord,
 	}
 	// Adopting means the row becomes OURS on disk, not just in this scan —
 	// see adoptOwnership for the close-gate bug this fixes.
-	if own == foreignLapsed && c.children != nil {
-		c.adoptOwnership(&rec)
+	if own == foreignLapsed && c.children != nil && !c.adoptOwnership(&rec) {
+		// A newer owner or lease won after List. Do not act on the stale row.
+		sess := childstore.SessionFromRecord(rec)
+		sess.Status = protocol.StatusExited
+		c.st.Insert(sess)
+		return false
 	}
 	plan := recoveryAction(rec)
 	switch plan {
@@ -541,6 +552,7 @@ func (c *Controller) recoverOne(ctx context.Context, rec childstore.ChildRecord,
 		// resetUnconfirmedOnOwnership's doc comment) because nothing here
 		// delivers anything, and there is no engine running yet to race.
 		c.releaseInboxOnExit(rec.ChildID)
+		stopped(rec)
 		return false
 	}
 
@@ -558,7 +570,11 @@ func (c *Controller) recoverOne(ctx context.Context, rec childstore.ChildRecord,
 	// the per-kind resume shape live in pending_resume.go. Its answer is ours:
 	// it declines a claude row it cannot prove is ours, and that row's threads
 	// ended with it.
-	return c.launchRecoveryResume(rec, own)
+	if c.launchRecoveryResume(rec, own) {
+		return true
+	}
+	stopped(rec)
+	return false
 }
 
 // adoptOwnership transfers a foreign-lapsed row to this daemon.
@@ -580,16 +596,31 @@ func (c *Controller) recoverOne(ctx context.Context, rec childstore.ChildRecord,
 // Best-effort by design: a failed stamp costs a warn and the row is
 // re-adopted on the next boot. It must never block the resume that may
 // follow, and it must never fail the boot.
-func (c *Controller) adoptOwnership(rec *childstore.ChildRecord) {
+func (c *Controller) adoptOwnership(rec *childstore.ChildRecord) bool {
 	if c.daemonID == "" {
-		return
+		return true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := c.children.AdoptOwnership(ctx, rec.ChildID, c.daemonID); err != nil {
+	var err error
+	if observed, ok := c.children.(interface {
+		AdoptObservedOwnership(context.Context, childstore.ChildRecord, string) (time.Time, error)
+	}); ok {
+		var updated time.Time
+		updated, err = observed.AdoptObservedOwnership(ctx, *rec, c.daemonID)
+		if err == nil {
+			if updated.IsZero() {
+				return false
+			}
+			rec.UpdatedAt, rec.DaemonID = updated, c.daemonID
+		}
+	} else {
+		err = c.children.AdoptOwnership(ctx, rec.ChildID, c.daemonID)
+	}
+	if err != nil {
 		slog.Warn("adopt: stamp ownership on foreign-lapsed row",
 			"childId", rec.ChildID, "previousDaemonId", rec.DaemonID, "error", err)
-		return
+		return true // Preserve best-effort adoption; a stale exit write cannot win.
 	}
 	if rec.Labels == nil {
 		rec.Labels = make(map[string]string, 1)
@@ -597,4 +628,5 @@ func (c *Controller) adoptOwnership(rec *childstore.ChildRecord) {
 	// The local placeholder must carry the new label too: Close reads the
 	// local snapshot, not the row.
 	rec.Labels["rafiki/daemon"] = c.daemonID
+	return true
 }

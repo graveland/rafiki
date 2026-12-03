@@ -326,6 +326,58 @@ func (s *Store) AdoptOwnership(ctx context.Context, childID, daemonID string) er
 	return nil
 }
 
+// AdoptObservedOwnership is boot recovery's compare-and-swap form of adoption.
+// Its returned revision is the only adopted generation recovery may mark exited.
+func (s *Store) AdoptObservedOwnership(ctx context.Context, rec childstore.ChildRecord, daemonID string) (time.Time, error) {
+	var updated time.Time
+	err := s.pool.QueryRow(ctx, adoptSQL+` AND updated_at=$3 AND coalesce(daemon_id,'')=$4
+	AND NOT EXISTS (SELECT 1 FROM conversations.conversation_lease l WHERE l.conversation_id=child.conversation_id AND l.expires_at>clock_timestamp())
+	RETURNING updated_at`, rec.ChildID, daemonID, rec.UpdatedAt, rec.DaemonID).Scan(&updated)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	return updated, err
+}
+
+// MarkRecoveryExited records an abandoned launch without upserting a snapshot.
+// A newer write, ownership transfer or close makes the work obsolete. An exact
+// surviving generation with a live lease is retried after the lease has lapsed.
+func (s *Store) MarkRecoveryExited(ctx context.Context, rec childstore.ChildRecord, daemonID string) (marked, retry bool, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	defer tx.Rollback(ctx)
+	var id string
+	err = tx.QueryRow(ctx, `SELECT child_id FROM conversations.child
+		WHERE child_id=$1 AND closed_at IS NULL AND updated_at=$2 AND status=$3
+		AND coalesce(daemon_id,'')=$4 AND coalesce(labels->>'rafiki/daemon',$4)=$4 FOR UPDATE`,
+		rec.ChildID, rec.UpdatedAt, rec.Status, rec.DaemonID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil // superseded (including an already committed attempt)
+	}
+	if err != nil {
+		return false, false, err
+	}
+	// Use a fresh snapshot after waiting for the child lock. We never take an
+	// owner namespace or task lock here; the sweep will recheck all fences.
+	tag, err := tx.Exec(ctx, `UPDATE conversations.child c SET status='exited',last_status=c.status,
+		exited_at=clock_timestamp(),pid=NULL,daemon_id=nullif($2,''),labels=CASE WHEN $2='' THEN c.labels
+		ELSE c.labels || jsonb_build_object('rafiki/daemon',$2::text) END,updated_at=clock_timestamp()
+		WHERE c.child_id=$1 AND NOT EXISTS (SELECT 1 FROM conversations.conversation_lease l
+		WHERE l.conversation_id=c.conversation_id AND l.expires_at>clock_timestamp())`, id, daemonID)
+	if err != nil {
+		return false, false, err
+	}
+	if tag.RowsAffected() == 0 {
+		return false, true, nil
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, false, err
+	}
+	return true, false, nil
+}
+
 const listSQL = `
 SELECT child_id, COALESCE(conversation_id::text, ''), COALESCE(owner_user_id::text, ''),
        kind, COALESCE(name,''), COALESCE(cwd,''), COALESCE(config_dir,''),

@@ -239,7 +239,8 @@ func (s *Store) MoveMemoryTreeLifecycle(ctx context.Context, spec recall.MoveMem
 				}
 			}
 			if err := validateMovedNote(m.Path, record.NewPath, source, destination, m.CreatedAt, noteMembers); err != nil {
-				return err
+				r.Conflicts = []recall.MemoryConflict{lifecycleConflict(recall.ConflictIneligible, *m)}
+				return nil
 			}
 			m.Path = record.NewPath
 			if err := validateLifecycleDestination(ctx, owner, m.lockedMemory); err != nil {

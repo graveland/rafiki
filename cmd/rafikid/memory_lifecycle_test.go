@@ -455,11 +455,12 @@ func TestMemoryLifecycleMountedMoveWarningsAndSafeMCPError(t *testing.T) {
 	f.ctrl.recall = &recallRuntime{render: raw, st: recall.Observing(raw, f.ctrl.publishTreeChange)}
 	face := newMCPFace(discardLogger(), nil, "test")
 	client, mux := mountedMemoryLifecycle(t, f, face)
-	for _, project := range []string{"old", "new"} {
+	addLive := func(project string) {
 		id := "c_" + project
 		f.ctrl.st.Insert(&childstore.Session{ChildID: id, OwnerUserID: f.owner, Kind: protocol.KindFundi, Status: protocol.StatusIdle})
 		ck.NoError(raw.PutMemoryBlock(ctx, recall.MemoryBlock{ChildID: id, OwnerUserID: f.owner, RendererVersion: recall.RendererVersion, Project: project, Rule: recall.RuleNone, Digest: make([]byte, 32)}))
 	}
+	addLive("old")
 	_, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: "projects.old.notes", Name: "entry", Body: "kept"}))
 	ck.NoError(err)
 	sid := mcpHandshake(t, mux, proxyUserToken)
@@ -479,6 +480,27 @@ func TestMemoryLifecycleMountedMoveWarningsAndSafeMCPError(t *testing.T) {
 	ck.Len(internal.GetWarnings(), 0)
 	root := move(&pb.MoveMemoryTreeRequest{Source: "projects.old", Destination: "projects.new"})
 	ck.Len(root.GetWarnings(), 1)
+	// Only the destination is live; inverse must not warn about it.
 	inverse := move(&pb.MoveMemoryTreeRequest{InverseBatchId: root.GetBatchId()})
+	ck.Len(inverse.GetWarnings(), 0)
+	root = move(&pb.MoveMemoryTreeRequest{Source: "projects.old", Destination: "projects.new"})
+	ck.Len(root.GetWarnings(), 1)
+	f.ctrl.st.Delete("c_old")
+	addLive("new")
+	inverse = move(&pb.MoveMemoryTreeRequest{InverseBatchId: root.GetBatchId()})
 	ck.Len(inverse.GetWarnings(), 1)
+
+	const orphan = "projects.old.tasks.7"
+	put, err := client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: orphan, Name: "note", Body: "must stay put"}))
+	ck.NoError(err)
+	refused, err := client.MoveMemoryTree(ctx, memoryBearer(proxyUserToken, &pb.MoveMemoryTreeRequest{Source: "projects.old", Destination: "projects.new"}))
+	ck.NoError(err)
+	ck.Eq(int64(0), refused.Msg.GetMovedMemories())
+	ck.Len(refused.Msg.GetWarnings(), 0)
+	ck.Len(refused.Msg.GetConflicts(), 1)
+	conflict := refused.Msg.GetConflicts()[0]
+	ck.Eq(pb.MemoryConflictKind_MEMORY_CONFLICT_KIND_INELIGIBLE, conflict.GetKind())
+	ck.Eq(orphan, conflict.GetPath())
+	ck.Eq("note", conflict.GetName())
+	ck.Eq(put.Msg.GetMemory().GetId(), conflict.GetId())
 }

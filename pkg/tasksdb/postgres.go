@@ -421,15 +421,30 @@ const eligibleExited = `c.status='exited' AND (c.closed_at IS NOT NULL OR
  (coalesce(c.daemon_id,'')=$2 AND coalesce(c.labels->>'rafiki/daemon', $2)=$2))
 AND NOT EXISTS (SELECT 1 FROM conversations.conversation_lease l WHERE l.conversation_id=c.conversation_id AND l.expires_at>clock_timestamp())`
 
-// ExitedWithAssignments is a keyset page of durable work, not a claim. The
-// next sweep revisits still-assigned rows after errors and process restarts.
-func (ps *PostgresStore) ExitedWithAssignments(ctx context.Context, after, daemon string, limit int) ([]string, error) {
-	rows, err := ps.pool.Query(ctx, `SELECT c.child_id FROM conversations.child c WHERE c.child_id>$1 AND `+eligibleExited+`
- AND EXISTS (SELECT 1 FROM conversations.tasks WHERE assignee=c.child_id AND status IN ('pending','in_progress','blocked')) ORDER BY c.child_id LIMIT $3`, after, daemon, limit)
+// ExitAssignmentCandidate is a distinct unfinished assignee and its current
+// durable eligibility. Non-exited candidates still advance the page cursor.
+type ExitAssignmentCandidate struct {
+	Assignee string
+	Exited   bool
+}
+
+// ExitedWithAssignments seeks one distinct assignee per step in the partial
+// unfinished-assignee index. At most limit child/lease lookups are needed even
+// if the entire page consists of ineligible assignees or one child has many
+// tasks. The result is a hint, never a claim.
+func (ps *PostgresStore) ExitedWithAssignments(ctx context.Context, after, daemon string, limit int) ([]ExitAssignmentCandidate, error) {
+	rows, err := ps.pool.Query(ctx, `WITH RECURSIVE page(assignee,n) AS (
+		VALUES($1::text,0) UNION ALL
+		SELECT next.assignee,page.n+1 FROM page CROSS JOIN LATERAL (
+			SELECT t.assignee FROM conversations.tasks t WHERE t.assignee>page.assignee
+			AND t.status IN ('pending','in_progress','blocked') ORDER BY t.assignee LIMIT 1
+		) next WHERE page.n<$3
+	) SELECT p.assignee, EXISTS (SELECT 1 FROM conversations.child c WHERE c.child_id=p.assignee AND `+eligibleExited+`)
+	FROM page p WHERE p.n>0 ORDER BY p.n`, after, daemon, limit)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[ExitAssignmentCandidate])
 }
 
 func (ps *PostgresStore) orphanAssigned(ctx context.Context, assignee string, daemon *string) ([]tasks.Task, error) {

@@ -41,9 +41,12 @@ position. `MoveMemoryTree` on Control requires a named user; the MCP
 recreate it after commit. The advisory applies only when the effective source
 is exactly a project root (`projects.<slug>`), including when undoing a rename.
 Rename refuses either endpoint in the `child` ledger namespace, even for an
-offline child, or inside `<ledger>.tasks`. A full ledger move keeps its task
-notes on the same task. Notes use the exact owner, ledger and hierarchical
-numeric handle, never a mutable task alias. Restore refuses a task note if
+offline child, or at `<ledger>.tasks` or a numeric task-note path. A full
+ledger move keeps its notes on the same task. Notes use the exact owner,
+ledger and hierarchical numeric handle, never a mutable task alias. Ordinary
+nonnumeric memory paths such as `notes.tasks.ideas` can move or restore. A
+numeric path that looks like a task note is conservatively treated as one:
+older rows have no explicit marker distinguishing a note from such a collision. Restore refuses a task note if
 its original association no longer exists or the task has moved since the
 delete. Restore-as may give a note a different name for the same task, but
 cannot detach it or attach it to another task.
@@ -52,8 +55,11 @@ Owner namespace lock comes first, then any ledger locks, then row locks in UUID
 order (across both relations); the embedding indexer also takes memory row
 locks in UUID order. Pool checkout and lock waits are bounded to five seconds;
 statements are bounded to 15 seconds. Bulk/tree delete, rename, inverse and
-restore each have a 30-second total operation budget. Supported PostgreSQL
-versions also enforce the transaction limit on the server. During a lifecycle
+restore each have a 30-second budget spanning checkout, statements and the
+commit attempt, followed if needed by up to five seconds of rollback cleanup.
+Supported PostgreSQL versions also enforce a transaction limit on the server.
+A pre-commit timeout is a known refusal; an error during commit can leave the
+outcome uncertain. During a lifecycle
 write, other writes by the same owner may wait or time out. Other owners have
 independent namespace locks. Run a large rename when same-owner writers are
 quiet; after a timeout or uncertain response, inspect both endpoints and trash
@@ -67,7 +73,9 @@ lock but has no resolution field. The in-memory task ledger does not open a
 PostgreSQL connection. A short child-exit task sweep cannot wait indefinitely
 behind a lifecycle write. The daemon revisits durable exited-child rows with
 unfinished assignments in bounded pages at startup and periodically, after the
-recovery walk. It skips live children, executor-loss relaunches, pending or
+recovery walk. Confirmed stopped children whose recovery was declined or
+failed are marked exited without overwriting a newer launch. The sweep skips
+live children, executor-loss relaunches, pending or
 active resumes, and open rows owned by another daemon. Closed rows remain
 eligible after a redeploy because they cannot resume. The task transaction
 rechecks ownership, exit status and live leases. Refusals, rollbacks and

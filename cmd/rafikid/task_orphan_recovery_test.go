@@ -4,14 +4,19 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/clock"
+	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/recalldb"
+	"go.graveland.dev/rafiki/pkg/sched"
 	"go.graveland.dev/rafiki/pkg/store"
 	"go.graveland.dev/rafiki/pkg/tasks"
 	"go.graveland.dev/rafiki/pkg/tasksdb"
@@ -113,6 +118,16 @@ func TestTaskOrphanRecoveryAfterTimeoutAndRestart(t *testing.T) {
 		}
 	}
 	wait()
+	assertBusy := func(err error) {
+		var ce *connectapi.ControllerError
+		c.True(errors.As(err, &ce))
+		c.Eq(protocol.ErrNotResumable, ce.Code)
+		c.Eq("child lifecycle operation already in progress: exited", ce.Message)
+	}
+	_, err = f.ctrl.Resume(ctx, "exited", "")
+	assertBusy(err)
+	_, err = f.ctrl.RespawnChild(ctx, "exited", "")
+	assertBusy(err)
 	c.ErrorIs(<-errc, context.DeadlineExceeded)
 	c.NoError(holder.Rollback(ctx))
 
@@ -155,6 +170,155 @@ func TestTaskOrphanRecoveryAfterTimeoutAndRestart(t *testing.T) {
 		} else {
 			c.Eq(tasks.StatusInProgress, row.Status)
 			c.Eq(row.Name, row.Assignee)
+		}
+	}
+}
+
+func TestTaskOrphanDurableDeclinedAndFailedBootRecovery(t *testing.T) {
+	f := newForkFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	db := tasksdb.NewPostgresStore(f.pool)
+	f.ctrl.tasks, f.ctrl.daemonID, f.ctrl.leases = db, "mine", store.NewLeases(f.pool)
+	ledger := tasks.Ledger{OwnerUserID: f.owner, Scope: "projects.boot"}
+	for _, row := range []struct{ id, daemon, kind, conv string }{
+		{"script", "mine", protocol.KindScript, ""},
+		{"declined", "other", protocol.KindClaude, ""},
+		{"failed", "mine", protocol.KindClaude, f.conversation(t)},
+		{"foreign", "live", protocol.KindScript, ""},
+		{"leased", "mine", protocol.KindScript, f.conversation(t)},
+	} {
+		ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{ChildID: row.id, OwnerUserID: f.owner,
+			DaemonID: row.daemon, Labels: map[string]string{"rafiki/daemon": row.daemon}, Kind: row.kind,
+			Status: string(protocol.StatusShuttingDown), SpawnedAt: time.Now(), ConversationID: row.conv}))
+		_, err := db.Add(ctx, ledger, "", []tasks.NewTask{{Name: row.id, Content: "unfinished"}})
+		ck.NoError(err)
+		_, err = db.Claim(ctx, ledger, row.id, row.id)
+		ck.NoError(err)
+		if row.id == "leased" {
+			_, ok, err := f.ctrl.leases.Acquire(ctx, row.conv, "other", time.Minute)
+			ck.NoError(err)
+			ck.True(ok)
+		}
+	}
+	_, err := f.pool.Exec(ctx, `UPDATE conversations.child SET updated_at=now()-interval '1 day' WHERE child_id='declined'`)
+	ck.NoError(err)
+	f.ctrl.loadChildren(ctx) // failed has history but no resume token; no provider or child launch.
+	ck.Eventually(4*time.Second, "failed auto-resume durably exits", func() error {
+		var n int
+		if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.child WHERE status='exited' AND child_id IN ('script','declined','failed')`).Scan(&n); err != nil {
+			return err
+		}
+		if n != 3 {
+			return fmt.Errorf("only %d of 3 expected rows exited", n)
+		}
+		return nil
+	})
+	// Prove that the first controller didn't need to survive until the sweep.
+	restart := newTestController(t)
+	restart.tasks, restart.daemonID = db, "mine"
+	sub, stop := restart.treeSubscriptions.subscribeActor(recall.Actor{Kind: recall.ActorHuman, OwnerUserID: f.owner}, ledger.Scope)
+	defer stop()
+	restart.reconcileExitedAssignments(ctx, "")
+	restart.reconcileExitedAssignments(ctx, "")
+	ck.Len(sub.changes, 3)
+	for _, id := range []string{"declined", "failed", "script"} {
+		ck.Eq(id, (<-sub.changes).WriterChildID)
+	}
+	rows, err := db.List(ctx, tasks.ListFilter{Ledger: &ledger})
+	ck.NoError(err)
+	ck.Len(rows, 5)
+	for _, row := range rows {
+		if row.Name == "foreign" || row.Name == "leased" {
+			ck.Eq(row.Name, row.Assignee)
+			ck.Eq(tasks.StatusInProgress, row.Status)
+		} else {
+			ck.Eq("", row.Assignee)
+			ck.Eq(tasks.StatusPending, row.Status)
+		}
+	}
+}
+
+func TestTaskOrphanStaleBootObservationDoesNotMarkNewLaunch(t *testing.T) {
+	f := newForkFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	f.ctrl.daemonID = "mine"
+	row := childstore.ChildRecord{ChildID: "child", DaemonID: "mine", OwnerUserID: f.owner, Kind: protocol.KindScript, Status: string(protocol.StatusShuttingDown), SpawnedAt: time.Now()}
+	ck.NoError(f.store.Upsert(ctx, row))
+	rows, err := f.store.List(ctx)
+	ck.NoError(err)
+	ck.Len(rows, 1)
+	// Keep the same owner and status, but write a newer generation.
+	_, err = f.pool.Exec(ctx, `UPDATE conversations.child SET updated_at=updated_at+interval '1 second' WHERE child_id='child'`)
+	ck.NoError(err)
+	ck.True(!f.ctrl.recoverOne(ctx, rows[0], nil))
+	newRows, err := f.store.List(ctx)
+	ck.NoError(err)
+	ck.Len(newRows, 1)
+	ck.Eq(row.Status, newRows[0].Status)
+	ck.True(newRows[0].UpdatedAt.Equal(rows[0].UpdatedAt.Add(time.Second)))
+}
+
+func TestTaskOrphanSweepRearmsBeforePanickingWork(t *testing.T) {
+	clk := clock.NewFakeClock(time.Unix(0, 0))
+	ctrl := &Controller{clk: clk, sched: sched.New(clk, 0)}
+	defer ctrl.sched.Stop()
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	calls := 0
+	ctrl.scheduleExitedTaskSweep(ctx, clk.Now(), func() {
+		calls++
+		if calls == 1 {
+			panic("synthetic sweep panic")
+		}
+	})
+	clk.Advance(0)
+	ck := assert.NewAborting(t)
+	ck.Eq(1, calls)
+	ck.Len(ctrl.sched.Pending(), 1)
+	clk.Advance(time.Minute)
+	ck.Eq(2, calls)
+	stop()
+	clk.Advance(time.Minute)
+	ck.Eq(2, calls)
+	ck.Len(ctrl.sched.Pending(), 0)
+}
+
+func TestTaskOrphanScanPagesByUnfinishedAssigneeIncludingIneligible(t *testing.T) {
+	f := newForkFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	db := tasksdb.NewPostgresStore(f.pool)
+	f.ctrl.tasks, f.ctrl.daemonID = db, "mine"
+	ledger := tasks.Ledger{OwnerUserID: f.owner, Scope: "projects.page"}
+	jobs := make([]tasks.NewTask, exitedTaskPage+2)
+	for i := range jobs {
+		jobs[i] = tasks.NewTask{Name: fmt.Sprintf("task-%02d", i), Content: "test"}
+	}
+	_, err := db.Add(ctx, ledger, "", jobs)
+	ck.NoError(err)
+	for i, job := range jobs {
+		id := job.Name
+		if i == exitedTaskPage+1 {
+			id = jobs[0].Name
+		} // a second in-progress row for the same assignee
+		_, err := db.Claim(ctx, ledger, job.Name, id)
+		ck.NoError(err)
+	}
+	last := jobs[exitedTaskPage].Name
+	ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{ChildID: last, OwnerUserID: f.owner, Kind: protocol.KindScript, Status: string(protocol.StatusExited), DaemonID: "mine", SpawnedAt: time.Now()}))
+	first := f.ctrl.reconcileExitedAssignments(ctx, "")
+	ck.Eq(jobs[exitedTaskPage-1].Name, first)
+	ck.Eq("", f.ctrl.reconcileExitedAssignments(ctx, first))
+	rows, err := db.List(ctx, tasks.ListFilter{Ledger: &ledger})
+	ck.NoError(err)
+	for _, row := range rows {
+		if row.Name == last {
+			ck.Eq(tasks.StatusPending, row.Status)
+			ck.Eq("", row.Assignee)
+		} else {
+			ck.Eq(tasks.StatusInProgress, row.Status)
 		}
 	}
 }

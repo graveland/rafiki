@@ -1,0 +1,1 @@
+DROP INDEX conversations.tasks_unfinished_assignee_idx;

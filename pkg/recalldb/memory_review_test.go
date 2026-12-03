@@ -4,11 +4,13 @@ package recalldb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/tasks"
@@ -62,8 +64,8 @@ func TestMemoryRenameAndRestoreTaskNotesStayRooted(t *testing.T) {
 	got, err := db.List(human, tasks.ListFilter{Ledger: new(ledger(owner, "projects.c.nested"))})
 	c.NoError(err)
 	c.Eq(nested.ID, got[1].ID)
-	// A canonical handle owned only by someone else, a mutable alias, or a
-	// missing nested handle never resolves or falls back to a parent task.
+	// A numeric handle owned only by someone else, or a missing nested
+	// handle, never resolves or falls back to a parent task.
 	// Even recreating the old ledger with the same hierarchical handle
 	// cannot give this tombstone to a different task.
 	add(owner, source, "", "replacement-parent")
@@ -71,7 +73,7 @@ func TestMemoryRenameAndRestoreTaskNotesStayRooted(t *testing.T) {
 	c.Eq(nested.Handle, replacement.Handle)
 	c.True(nested.ID != replacement.ID)
 	targets := []recall.Memory{dead}
-	for _, path := range []string{"projects.foreign.tasks.1", "projects.c.nested.tasks.mutable-alias", "projects.c.nested.tasks.1.999"} {
+	for _, path := range []string{"projects.foreign.tasks.1", "projects.c.nested.tasks.1.999"} {
 		m := put(path, "orphan")
 		c.NoError(s.DeleteMemory(human, owner, m.Path, m.Name))
 		targets = append(targets, m)
@@ -81,7 +83,7 @@ func TestMemoryRenameAndRestoreTaskNotesStayRooted(t *testing.T) {
 		c.NoError(err)
 		c.Len(ch, 0)
 		c.Len(r.Conflicts, 1)
-		c.Eq(recall.ConflictIneligible, r.Conflicts[0].Kind)
+		c.Eq(recall.MemoryConflict{Kind: recall.ConflictIneligible, ID: m.ID, MemoryKey: recall.MemoryKey{Path: m.Path, Name: m.Name}}, r.Conflicts[0])
 	}
 	r, ch, err := s.RestoreMemoryLifecycle(human, recall.RestoreMemorySpec{ID: dead.ID, RestoreAs: &recall.MemoryKey{Path: "projects.b.tasks.1", Name: "stolen"}})
 	c.NoError(err)
@@ -98,6 +100,65 @@ func TestMemoryRenameAndRestoreTaskNotesStayRooted(t *testing.T) {
 	c.NoError(err)
 	c.Len(ch, 1)
 	c.Eq(int64(1), r.Memories)
+}
+
+func TestMemoryLifecycleOrdinaryTasksLabelAndUnrootedNotes(t *testing.T) {
+	s, p := testStore(t)
+	c := assert.NewAborting(t)
+	o, foreign := insertUser(t, p, "owner"), insertUser(t, p, "foreign")
+	ctx := humanMemoryContext(t.Context(), o)
+	db := tasksdb.NewPostgresStore(p)
+	put := func(path string) recall.Memory {
+		m, err := s.PutMemory(ctx, o, recall.Memory{Path: path, Name: "note", Body: "unchanged"}, recall.PutOpts{})
+		c.NoError(err)
+		return m
+	}
+	ordinary := put("notes.tasks.ideas")
+	c.NoError(s.DeleteMemory(ctx, o, ordinary.Path, ordinary.Name))
+	restore, ch, err := s.RestoreMemoryLifecycle(ctx, recall.RestoreMemorySpec{ID: ordinary.ID})
+	c.NoError(err)
+	c.Eq(int64(1), restore.Memories)
+	c.Len(ch, 1)
+	move, ch, err := s.MoveMemoryTreeLifecycle(ctx, recall.MoveMemoryTreeSpec{Source: "notes.tasks.ideas", Destination: "archive.tasks.ideas"})
+	c.NoError(err)
+	c.Eq(int64(1), move.Memories)
+	c.Len(ch, 2)
+	live, err := s.GetMemory(ctx, o, "archive.tasks.ideas", ordinary.Name)
+	c.NoError(err)
+	c.Eq(ordinary.ID, live.ID)
+
+	for _, tc := range []struct{ name, path, scope, owner string }{
+		{"foreign", "projects.foreign.tasks.1", "projects.foreign", foreign},
+		{"missing", "projects.missing.tasks.1.999", "projects.missing", o},
+		{"reused", "projects.reused.tasks.1", "projects.reused", o},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			note := put(tc.path)
+			// The task is either foreign, is not the requested exact handle,
+			// or was allocated after the note (e.g. the prior task moved away).
+			_, err := db.Add(ctx, tasks.Ledger{OwnerUserID: tc.owner, Scope: tc.scope}, "", []tasks.NewTask{{Name: "task", Content: "task"}})
+			ck.NoError(err)
+			snapshot := func() string {
+				var state string
+				ck.NoError(p.QueryRow(ctx, `SELECT jsonb_build_array(
+				(SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM conversations.memory m),
+				(SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM conversations.tasks t),
+				(SELECT jsonb_agg(to_jsonb(b) ORDER BY id) FROM conversations.memory_rename_batch b),
+				(SELECT count(*) FROM conversations.memory_rename_member))::text`).Scan(&state))
+				return state
+			}
+			before := snapshot()
+			res, ch, err := s.MoveMemoryTreeLifecycle(ctx, recall.MoveMemoryTreeSpec{Source: tc.scope, Destination: tc.scope + "-new"})
+			ck.NoError(err)
+			ck.Len(ch, 0)
+			ck.Eq("", res.BatchID)
+			ck.Eq(int64(0), res.Memories)
+			ck.Len(res.Conflicts, 1)
+			ck.Eq(recall.MemoryConflict{Kind: recall.ConflictIneligible, ID: note.ID, MemoryKey: recall.MemoryKey{Path: note.Path, Name: note.Name}}, res.Conflicts[0])
+			ck.Eq(before, snapshot())
+		})
+	}
 }
 
 func TestMemoryRenameAgentRefusalsAndHumanPending(t *testing.T) {
@@ -190,18 +251,49 @@ func TestMemoryLifecycleScaleAndTransactionTimeout(t *testing.T) {
 	}
 	_, err = db.Add(human, tasks.Ledger{OwnerUserID: o, Scope: "projects.old.ledger"}, "", jobs)
 	c.NoError(err)
+	// Attach three notes to every task, keeping 5000 memories total.
+	_, err = p.Exec(human, `UPDATE conversations.memory m SET path=('projects.old.ledger.tasks.'||t.handle::text)::ltree,created_at=clock_timestamp()
+	FROM conversations.tasks t CROSS JOIN generate_series(0,2) i
+	WHERE t.owner_user_id=$1 AND m.owner_user_id=$1 AND m.name=((t.handle::text)::int+i*100+1000)::text`, o)
+	c.NoError(err)
+	assertRooted := func(scope string) {
+		var linked int
+		c.NoError(p.QueryRow(human, `SELECT count(*) FROM conversations.tasks t JOIN conversations.memory m
+		ON m.owner_user_id=t.owner_user_id AND m.path=(t.scope::text||'.tasks.'||t.handle::text)::ltree
+		WHERE t.owner_user_id=$1 AND t.scope=$2::ltree AND m.deleted_at IS NULL`, o, scope).Scan(&linked))
+		c.Eq(300, linked)
+	}
+	_, err = p.Exec(human, `CREATE TABLE lifecycle_statements (rel text);
+	CREATE FUNCTION count_lifecycle_statement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+		INSERT INTO lifecycle_statements VALUES (TG_TABLE_NAME); RETURN NULL;
+	END $$;
+	CREATE TRIGGER count_memory_updates AFTER UPDATE ON conversations.memory FOR EACH STATEMENT EXECUTE FUNCTION count_lifecycle_statement();
+	CREATE TRIGGER count_task_updates AFTER UPDATE ON conversations.tasks FOR EACH STATEMENT EXECUTE FUNCTION count_lifecycle_statement()`)
+	c.NoError(err)
+	assertStatements := func(mem, task int) {
+		var memories, tasks int
+		c.NoError(p.QueryRow(human, `SELECT count(*) FILTER (WHERE rel='memory'), count(*) FILTER (WHERE rel='tasks') FROM lifecycle_statements`).Scan(&memories, &tasks))
+		c.Eq(mem, memories)
+		c.Eq(task, tasks)
+		_, err := p.Exec(human, `TRUNCATE lifecycle_statements`)
+		c.NoError(err)
+	}
 	started := time.Now()
 	r, _, err := s.MoveMemoryTreeLifecycle(human, recall.MoveMemoryTreeSpec{Source: "projects.old", Destination: "projects.new", LiftCaps: true})
 	t.Logf("rename %d memories + %d tasks: %s", n, len(jobs), time.Since(started))
 	c.NoError(err)
 	c.Eq(int64(n), r.Memories)
 	c.Eq(int64(len(jobs)), r.Tasks)
+	assertRooted("projects.new.ledger")
+	assertStatements(1, 1)
 	started = time.Now()
 	back, _, err := s.MoveMemoryTreeLifecycle(human, recall.MoveMemoryTreeSpec{InverseBatchID: r.BatchID, LiftCaps: true})
 	t.Logf("inverse: %s", time.Since(started))
 	c.NoError(err)
 	c.Eq(int64(n), back.Memories)
 	c.Eq(int64(len(jobs)), back.Tasks)
+	assertRooted("projects.old.ledger")
+	assertStatements(1, 1)
 	deleted, _, err := s.DeleteMemoryTreeLifecycle(human, "projects.old", new(int32(n)), true)
 	c.NoError(err)
 	started = time.Now()
@@ -209,6 +301,8 @@ func TestMemoryLifecycleScaleAndTransactionTimeout(t *testing.T) {
 	t.Logf("restore %d memories: %s", n, time.Since(started))
 	c.NoError(err)
 	c.Eq(int64(n), restored.Memories)
+	assertRooted("projects.old.ledger")
+	assertStatements(2, 0) // one tree-delete update and one restore update
 	attempted := 0
 	err = s.lifecycleTxBounded(human, o, 400*time.Millisecond, func(ctx context.Context, tx pgx.Tx) error {
 		var configured string
@@ -280,15 +374,70 @@ func TestMemoryLifecycleEmbeddingLockOrder(t *testing.T) {
 	// A reverse-order embedding writer would already hold high by now.
 	var held string
 	c.NoError(holder.QueryRow(ctx, `SELECT id::text FROM conversations.memory WHERE id=$1 FOR UPDATE NOWAIT`, high).Scan(&held))
+	c.NoError(holder.Rollback(ctx))
+	c.NoError(<-a)
+	for id, want := range map[string]string{high: "[1,2,3]", low: "[4,5,6]"} {
+		var vector string
+		c.NoError(p.QueryRow(ctx, `SELECT embedding::text FROM conversations.memory WHERE id=$1`, id).Scan(&vector))
+		c.Eq(want, vector)
+	}
 	go func() {
 		_, _, err := s.MoveMemoryTreeLifecycle(human, recall.MoveMemoryTreeSpec{Source: "projects.a.deep", Destination: "projects.b.deep"})
 		b <- err
 	}()
-	wait(2)
-	c.NoError(holder.Rollback(ctx))
-	c.NoError(<-a)
 	c.NoError(<-b)
 	var bad int
 	c.NoError(p.QueryRow(ctx, `SELECT count(*) FROM conversations.memory WHERE owner_user_id=$1::uuid AND (path<>'projects.b.deep' OR embedding IS NOT NULL)`, o).Scan(&bad))
 	c.Eq(0, bad)
+}
+
+func TestMemoryLifecycleServerTimeoutAndCommitDeadline(t *testing.T) {
+	s, p := testStore(t)
+	c := assert.NewAborting(t)
+	o := insertUser(t, p, "owner")
+	ctx := humanMemoryContext(t.Context(), o)
+	m, err := s.PutMemory(ctx, o, recall.Memory{Path: "ordinary", Name: "original", Body: "kept"}, recall.PutOpts{})
+	c.NoError(err)
+	update := func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE conversations.memory SET version=version+1 WHERE id=$1`, m.ID)
+		return err
+	}
+	unchanged := func() {
+		var version int64
+		c.NoError(p.QueryRow(ctx, `SELECT version FROM conversations.memory WHERE id=$1`, m.ID).Scan(&version))
+		c.Eq(m.Version, version)
+	}
+	var server error
+	err = s.lifecycleTxWithTimeouts(ctx, o, 5*time.Second, 150*time.Millisecond, func(ctx context.Context, tx pgx.Tx) error {
+		if err := update(ctx, tx); err != nil {
+			return err
+		}
+		// Let the server terminate an idle transaction before the client's
+		// deadline. Read the server error with a context carrying no deadline.
+		if _, err := p.Exec(ctx, `SELECT pg_sleep(0.25)`); err != nil {
+			return err
+		}
+		_, server = tx.Exec(context.WithoutCancel(ctx), `SELECT 1`)
+		return server
+	})
+	var pgErr *pgconn.PgError
+	c.True(errors.As(server, &pgErr), "wanted server PgError, got %v", server)
+	c.Eq("25P04", pgErr.Code)
+	c.ErrorIs(err, recall.ErrMemoryWriteTimeout)
+	unchanged()
+
+	_, err = p.Exec(ctx, `CREATE FUNCTION delay_memory_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+		PERFORM pg_sleep(2); RETURN NULL;
+	END $$;
+	CREATE CONSTRAINT TRIGGER delay_memory_commit AFTER UPDATE ON conversations.memory
+	DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION delay_memory_commit()`)
+	c.NoError(err)
+	err = s.lifecycleTxWithTimeouts(ctx, o, 400*time.Millisecond, 0, update)
+	c.ErrorIs(err, context.DeadlineExceeded)
+	c.True(!errors.Is(err, recall.ErrMemoryWriteTimeout), "commit error must not claim a known refusal")
+	// This test controls a deferred trigger, so it can ensure the cancelled
+	// commit rolled back. A caller generally cannot know that from the error.
+	var version int64
+	c.NoError(p.QueryRow(ctx, `SELECT version FROM conversations.memory WHERE id=$1 FOR UPDATE`, m.ID).Scan(&version))
+	c.Eq(m.Version, version)
 }

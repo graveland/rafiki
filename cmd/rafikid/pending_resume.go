@@ -231,9 +231,9 @@ func (c *Controller) launchRecoveryResume(rec childstore.ChildRecord, own owners
 // settle fragment) is rejected as "child has exited" — see validateSendTarget.
 // The goroutine releases it.
 //
-// It reports whether the child is being resumed. Only a stopping daemon answers
-// false: a claim already held means another resume (or the spawn itself) is in
-// flight for this id, which is a child that IS coming back.
+// During the boot walk a busy claim is conservatively treated as a keep: it
+// can be a concurrent launch, and recovery must not race it. The exited-task
+// sweep also takes claims but does not start until that walk has finished.
 func (c *Controller) spawnRecoveryResume(pr pendingResume) bool {
 	id := pr.rec.ChildID
 	if c.stopping.Load() {
@@ -244,7 +244,7 @@ func (c *Controller) spawnRecoveryResume(pr pendingResume) bool {
 		return false
 	}
 	if !c.spawnClaims.tryClaim(id) {
-		slog.Warn("resume already in progress; not auto-resuming", "childId", id)
+		slog.Warn("child lifecycle operation in progress; not auto-resuming", "childId", id)
 		return true
 	}
 	c.launchClaimedRecoveryResume(pr)
@@ -287,6 +287,7 @@ func (c *Controller) runRecoveryResume(pr pendingResume) {
 		if _, err := c.resumeClaimed(rctx, id, "", false); err != nil {
 			slog.Warn("auto-resume failed; child stays exited", "childId", id, "error", err)
 			c.dropLease(id)
+			c.markRecoveryStoppedClaimed(pr.rec)
 			c.endNativeChildrenOfFailedResume(id)
 			return
 		}
@@ -326,6 +327,7 @@ func (c *Controller) runRecoveryResume(pr pendingResume) {
 		}
 		slog.Warn("auto-resume failed; child stays exited", "childId", id, "error", err)
 		c.dropLease(id)
+		c.markRecoveryStoppedClaimed(pr.rec)
 		c.endNativeChildrenOfFailedResume(id)
 		return
 	}

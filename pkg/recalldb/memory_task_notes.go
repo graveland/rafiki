@@ -10,24 +10,25 @@ import (
 	"go.graveland.dev/rafiki/pkg/tasksdb"
 )
 
-// The last interior tasks label belongs to the most specific ledger. Numeric
-// labels then form one stable hierarchical handle; never resolve mutable task
-// aliases or fall back from a missing descendant handle to its parent.
-func taskNote(path string) (key taskNoteKey, reserved bool) {
+// The last qualifying tasks label belongs to the most specific ledger. Only
+// a numeric handle makes this a note; ordinary nonnumeric paths stay ordinary.
+// Never resolve aliases or fall back from a missing descendant to its parent.
+// Restore passes these exact keys to SQL rather than re-parsing paths there.
+func taskNote(path string) (taskNoteKey, bool) {
 	labels := strings.Split(path, ".")
 	for i := len(labels) - 1; i > 0; i-- {
 		if labels[i] != "tasks" {
 			continue
 		}
-		key.scope = strings.Join(labels[:i], ".")
 		end := i + 1
-		for end < len(labels) && strings.Trim(labels[end], "0123456789") == "" && labels[end] != "" {
+		for end < len(labels) && labels[end] != "" && labels[end][0] != '0' && strings.Trim(labels[end], "0123456789") == "" {
 			end++
 		}
-		key.handle = strings.Join(labels[i+1:end], ".")
-		return key, true
+		if end > i+1 {
+			return taskNoteKey{strings.Join(labels[:i], "."), strings.Join(labels[i+1:end], ".")}, true
+		}
 	}
-	return key, false
+	return taskNoteKey{}, false
 }
 
 type taskNoteKey struct{ scope, handle string }
@@ -52,7 +53,8 @@ func renameEndpoint(a recall.Actor, path string) error {
 	if pathWithin(path, "child") {
 		return recall.ErrProtectedMemory
 	}
-	if _, reserved := taskNote(path); reserved {
+	// A tree endpoint at the ledger root would detach all of its notes.
+	if _, note := taskNote(path); note || strings.HasSuffix(path, ".tasks") {
 		return recall.ErrLifecycleConflict
 	}
 	return nil

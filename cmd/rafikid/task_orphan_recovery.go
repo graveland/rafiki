@@ -6,33 +6,83 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/tasks"
 	"go.graveland.dev/rafiki/pkg/tasksdb"
 )
 
-func (c *Controller) sweepExitedAssignments(ctx context.Context, childID string) ([]tasks.Task, error) {
+// The claim and pending-map check must be atomic with takeResumablePending.
+func (c *Controller) claimExitedTaskWork(childID string) bool {
 	if c.stopping.Load() {
-		return nil, nil
+		return false
 	}
-	// An executor-loss exit is headed for relaunch, not reassignment.
 	if _, relaunch := c.darajaLost.Load(childID); relaunch {
-		return nil, nil
+		return false
 	}
-	// Like takeResumablePending, inspect the pending map and take the claim
-	// under the same mutex. Never claim a pending child: that could make its
-	// one executor-connect wake skip the entry and leave it stranded.
 	c.pendingResumes.mu.Lock()
+	defer c.pendingResumes.mu.Unlock()
 	_, pending := c.pendingResumes.m[childID]
-	claimed := !pending && c.spawnClaims.tryClaim(childID)
-	c.pendingResumes.mu.Unlock()
-	if !claimed {
+	return !pending && c.spawnClaims.tryClaim(childID)
+}
+
+func (c *Controller) markRecoveryStopped(rec childstore.ChildRecord) {
+	if !c.claimExitedTaskWork(rec.ChildID) {
+		return
+	}
+	defer c.spawnClaims.release(rec.ChildID)
+	c.markRecoveryStoppedClaimed(rec)
+}
+
+// Only terminal recovery paths call this; an exited placeholder is not proof
+// of death. A daraja process may have survived this daemon's restart.
+func (c *Controller) markRecoveryStoppedClaimed(rec childstore.ChildRecord) {
+	if c.stopping.Load() || rec.Status == string(protocol.StatusExited) || rec.Labels["rafiki/daraja-pgid"] != "" {
+		return
+	}
+	snap, present := c.st.Get(rec.ChildID)
+	if !present || snap.Status != protocol.StatusExited ||
+		(snap.Labels["rafiki/daemon"] != "" && snap.Labels["rafiki/daemon"] != rec.DaemonID) {
+		return
+	}
+	writer, ok := c.children.(interface {
+		MarkRecoveryExited(context.Context, childstore.ChildRecord, string) (marked, retry bool, err error)
+	})
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.baseCtx, 3*time.Second)
+	defer cancel()
+	marked, retry, err := writer.MarkRecoveryExited(ctx, rec, c.daemonID)
+	if marked && c.daemonID != "" {
+		// The durable mark can adopt the exact foreign-lapsed observation
+		// if the earlier best-effort adoption failed. Match Close's fence.
+		_ = c.st.Update(rec.ChildID, func(s *childstore.Session) {
+			if s.Labels == nil {
+				s.Labels = make(map[string]string)
+			}
+			s.Labels["rafiki/daemon"] = c.daemonID
+		})
+	}
+	if err != nil && c.baseCtx.Err() == nil {
+		slog.Warn("record stopped child during recovery", "childId", rec.ChildID, "error", err)
+	}
+	if retry || err != nil {
+		// Keep the original revision on retries. Never overwrite a later
+		// launch, other owner or close, even after a lost DB response.
+		c.at("recovery:exited:"+rec.ChildID, c.now().Add(time.Minute), func() { c.markRecoveryStopped(rec) })
+	}
+}
+
+func (c *Controller) sweepExitedAssignments(ctx context.Context, childID string) ([]tasks.Task, error) {
+	if !c.claimExitedTaskWork(childID) {
 		return nil, nil
 	}
 	defer c.spawnClaims.release(childID)
-	if snap, ok := c.st.Get(childID); ok && (snap.Status != protocol.StatusExited || !c.ownsChildRow(snap)) {
+	if snap, ok := c.st.Get(childID); ok && snap.Status != protocol.StatusExited {
 		return nil, nil
 	}
 	if db, ok := c.tasks.(*tasksdb.PostgresStore); ok {
@@ -41,6 +91,9 @@ func (c *Controller) sweepExitedAssignments(ctx context.Context, childID string)
 			tasks.NotifyOrphaned(rows, func(n tasks.Notice) { c.notifyExitedTaskLedger(childID, n) })
 		}
 		return rows, err
+	}
+	if snap, ok := c.st.Get(childID); ok && !c.ownsChildRow(snap) {
+		return nil, nil
 	}
 	return tasks.Notifying(c.tasks, func(n tasks.Notice) { c.notifyExitedTaskLedger(childID, n) }).OrphanAssigned(ctx, childID)
 }
@@ -59,18 +112,40 @@ func (c *Controller) notifyExitedTaskLedger(childID string, n tasks.Notice) {
 const exitedTaskPage = 16
 
 func (c *Controller) armExitedTaskSweep(ctx context.Context, after string, when time.Time) {
-	if _, ok := c.tasks.(*tasksdb.PostgresStore); !ok || ctx.Err() != nil {
+	if _, ok := c.tasks.(*tasksdb.PostgresStore); !ok {
 		return
 	}
-	c.at("sweep:exited-tasks", when, func() {
-		next := c.reconcileExitedAssignments(ctx, after)
-		c.armExitedTaskSweep(ctx, next, c.now().Add(time.Minute))
+	// The independent scheduled successor is armed before entering DB work.
+	// Keep the previous cursor on panic; if a callback hangs unusually long,
+	// its successors keep the schedule alive without overlapping the pass.
+	c.scheduleExitedTaskSweep(ctx, when, func() {
+		after = c.reconcileExitedAssignments(ctx, after)
 	})
 }
 
-// Bounded independently of corpus size. Advance past failures this pass so a
-// single busy owner cannot permanently hide later rows. A new pass starts
-// from the beginning, including after daemon restart.
+func (c *Controller) scheduleExitedTaskSweep(ctx context.Context, when time.Time, work func()) {
+	var mu sync.Mutex
+	var arm func(time.Time)
+	arm = func(when time.Time) {
+		if ctx.Err() != nil {
+			return
+		}
+		c.at("sweep:exited-tasks", when, func() {
+			if ctx.Err() != nil {
+				return
+			}
+			arm(c.now().Add(time.Minute))
+			if mu.TryLock() {
+				defer mu.Unlock()
+				work()
+			}
+		})
+	}
+	arm(when)
+}
+
+// Advance past failures this pass so a busy owner cannot permanently hide
+// later rows. A new pass starts from the beginning, including after restart.
 func (c *Controller) reconcileExitedAssignments(lifetime context.Context, after string) string {
 	db, ok := c.tasks.(*tasksdb.PostgresStore)
 	if !ok || c.stopping.Load() {
@@ -85,9 +160,14 @@ func (c *Controller) reconcileExitedAssignments(lifetime context.Context, after 
 		}
 		return after
 	}
-	for _, id := range ids {
+	for _, candidate := range ids {
 		if ctx.Err() != nil {
 			return after
+		}
+		id := candidate.Assignee
+		after = id
+		if !candidate.Exited {
+			continue
 		}
 		item, stop := context.WithTimeout(ctx, 3*time.Second)
 		_, err := c.sweepExitedAssignments(item, id)
@@ -95,7 +175,6 @@ func (c *Controller) reconcileExitedAssignments(lifetime context.Context, after 
 		if err != nil && lifetime.Err() == nil {
 			slog.Debug("exited task assignment still pending", "childId", id, "error", err)
 		}
-		after = id
 	}
 	if len(ids) < exitedTaskPage {
 		return ""

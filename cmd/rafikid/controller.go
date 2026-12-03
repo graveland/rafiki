@@ -3456,13 +3456,14 @@ func checkClaudeResumeToken(snap childstore.Snapshot, hasHistory bool) error {
 
 // childClaimSet is a per-childID mutual-exclusion set guarding the
 // check-then-act window shared by Controller.Resume and
-// Controller.RespawnChild: both read the exited snapshot, fork a real OS
+// Controller.RespawnChild. Both read the exited snapshot, fork a real OS
 // process (child.Spawn — real wall-clock time, up to a 5s idle-wait), and
 // only then delete-and-replace the store record for the same childID. Two
 // concurrent callers for the same childID (a client retry, two attached
 // clients, or a resume racing an intercepted new_session/switch_session) can
 // both pass the status check before either mutates the record, producing two
-// live processes sharing one ref.
+// live processes sharing one ref. Exit reconciliation shares the claim to
+// avoid releasing assignments while the child is coming back.
 //
 // A map[string]*sync.Mutex was considered and rejected: entries would have to
 // live forever, because a mutex can never be safely deleted while another
@@ -3486,7 +3487,7 @@ type childClaimSet struct {
 
 // tryClaim attempts to claim id for the calling goroutine. It returns true
 // iff this call now has exclusive ownership of id; a false return means
-// another Resume/RespawnChild for the same id is already in flight and the
+// another lifecycle operation for the same id is already in flight and the
 // caller must not proceed (report a clear error to its caller instead of
 // blocking — blocking would just turn a client bug/retry into a hang for the
 // duration of a spawn).
@@ -3620,13 +3621,13 @@ func (c *Controller) resumeInternal(ctx context.Context, childID string, apiKey 
 	//
 	// A losing concurrent caller gets ErrNotResumable immediately rather than
 	// blocking: from its perspective the child genuinely is not resumable
-	// right now (a resume for it is already in flight), and blocking for the
+	// right now (a lifecycle operation for it is already in flight), and blocking for the
 	// duration of a spawn would just convert a client bug/retry into a
 	// confusing hang instead of an actionable error.
 	if !c.spawnClaims.tryClaim(childID) {
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
 			Code:    protocol.ErrNotResumable,
-			Message: "resume already in progress for child: " + childID,
+			Message: "child lifecycle operation already in progress: " + childID,
 		}
 	}
 	defer c.spawnClaims.release(childID)
@@ -3824,7 +3825,7 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	if !c.spawnClaims.tryClaim(childID) {
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
 			Code:    protocol.ErrNotResumable,
-			Message: "respawn already in progress for child: " + childID,
+			Message: "child lifecycle operation already in progress: " + childID,
 		}
 	}
 	defer c.spawnClaims.release(childID)
