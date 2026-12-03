@@ -178,13 +178,12 @@ func TestTaskUpdateResolutionWritesMemory(t *testing.T) {
 	out, err := reg.Execute(t.Context(), "task_update", body)
 	a.NoError(err)
 	a.StrContains(out.Text, "1.1 ☑ child work")
-	a.Eq("projects.demo.tasks.1.1", binding.putPath)
-	a.Eq("resolution", binding.putName)
+	a.Eq("projects.demo.tasks.1.1.resolution", binding.putPath)
 	a.Eq("First line\nDetails", binding.putBody)
 	out, err = reg.Execute(t.Context(), "task_update", json.RawMessage(`{"ledger":"projects.demo","changes":[{"handle":"1","resolution":"Parent note"}]}`))
 	a.NoError(err)
 	a.StrContains(out.Text, "1 ☐ parent")
-	a.Eq("projects.demo.tasks.1", binding.putPath)
+	a.Eq("projects.demo.tasks.1.resolution", binding.putPath)
 	a.Eq("Parent note", binding.putBody)
 }
 

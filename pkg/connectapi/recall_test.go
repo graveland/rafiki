@@ -58,7 +58,7 @@ func (f *fakeRecall) RecallContext(_ context.Context, _ string, _, _, _ int) (st
 	return f.text, nil
 }
 
-func (f *fakeRecall) GetMemory(_ context.Context, _, _ string) (recall.Memory, error) {
+func (f *fakeRecall) GetMemory(_ context.Context, _ string) (recall.Memory, error) {
 	if f.getErr != nil {
 		return recall.Memory{}, f.getErr
 	}
@@ -82,7 +82,7 @@ func (f *fakeRecall) PutMemory(_ context.Context, m recall.Memory, opts recall.P
 	return f.mem, nil
 }
 
-func (f *fakeRecall) DeleteMemory(_ context.Context, _, _ string) error { return f.delErr }
+func (f *fakeRecall) DeleteMemory(_ context.Context, _ string) error { return f.delErr }
 
 func (f *fakeRecall) Backfill(_ context.Context, since time.Time, _ float64) error {
 	f.gotBackfillSince = since
@@ -121,7 +121,7 @@ func TestRecallUnavailableWhenUnwired(t *testing.T) {
 			return err
 		}},
 		{"GetMemory", func() error {
-			_, err := s.GetMemory(context.Background(), connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: "a", Name: "b"}))
+			_, err := s.GetMemory(context.Background(), connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: "a.b"}))
 			return err
 		}},
 		{"MemoryTree", func() error {
@@ -129,11 +129,11 @@ func TestRecallUnavailableWhenUnwired(t *testing.T) {
 			return err
 		}},
 		{"PutMemory", func() error {
-			_, err := s.PutMemory(context.Background(), connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a", Name: "b"}))
+			_, err := s.PutMemory(context.Background(), connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a.b"}))
 			return err
 		}},
 		{"DeleteMemory", func() error {
-			_, err := s.DeleteMemory(context.Background(), connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: "a", Name: "b"}))
+			_, err := s.DeleteMemory(context.Background(), connect.NewRequest(&rafikiv1.DeleteMemoryRequest{Path: "a.b"}))
 			return err
 		}},
 		{"RecallBackfill", func() error {
@@ -173,7 +173,7 @@ func TestRecallErrorMapping(t *testing.T) {
 			fn: func(s *Server, f *fakeRecall, mgrErr error) error {
 				f.getErr = mgrErr
 				_, err := s.GetMemory(context.Background(),
-					connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: "a", Name: "b"}))
+					connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: "a.b"}))
 				return err
 			},
 		},
@@ -184,7 +184,7 @@ func TestRecallErrorMapping(t *testing.T) {
 			wantErr: recall.ErrReservedPath,
 			fn: func(s *Server, f *fakeRecall, mgrErr error) error {
 				f.putErr = mgrErr
-				_, err := s.PutMemory(context.Background(), connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "shared.x", Name: "b"}))
+				_, err := s.PutMemory(context.Background(), connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a.b"}))
 				return err
 			},
 		},
@@ -207,7 +207,7 @@ func TestRecallErrorMapping(t *testing.T) {
 			fn: func(s *Server, f *fakeRecall, mgrErr error) error {
 				f.putErr = mgrErr
 				_, err := s.PutMemory(context.Background(),
-					connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "bad path", Name: "b"}))
+					connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a.b"}))
 				return err
 			},
 		},
@@ -219,7 +219,7 @@ func TestRecallErrorMapping(t *testing.T) {
 			fn: func(s *Server, f *fakeRecall, mgrErr error) error {
 				f.putErr = mgrErr
 				_, err := s.PutMemory(context.Background(),
-					connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a", Name: "b"}))
+					connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a.b"}))
 				return err
 			},
 		},
@@ -231,7 +231,7 @@ func TestRecallErrorMapping(t *testing.T) {
 			fn: func(s *Server, f *fakeRecall, mgrErr error) error {
 				f.putErr = mgrErr
 				_, err := s.PutMemory(context.Background(),
-					connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a", Name: "b"}))
+					connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a.b"}))
 				return err
 			},
 		},
@@ -254,7 +254,7 @@ func TestRecallErrorMapping(t *testing.T) {
 			fn: func(s *Server, f *fakeRecall, mgrErr error) error {
 				f.getErr = mgrErr
 				_, err := s.GetMemory(context.Background(),
-					connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: "a", Name: "b"}))
+					connect.NewRequest(&rafikiv1.GetMemoryRequest{Path: "a.b"}))
 				return err
 			},
 		},
@@ -458,17 +458,17 @@ func TestRecallUnknownSourceRejected(t *testing.T) {
 func TestRecallPutMemoryMetaJson(t *testing.T) {
 	c := assert.NewCollecting(t)
 	s := &Server{}
-	f := &fakeRecall{mem: recall.Memory{Path: "a", Name: "b", Meta: json.RawMessage(`{"k":1}`)}}
+	f := &fakeRecall{mem: recall.Memory{Path: "a.b", Meta: json.RawMessage(`{"k":1}`)}}
 	s.SetRecallManager(f)
 
 	if _, err := s.PutMemory(context.Background(),
-		connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a", Name: "b", Body: "x"})); err != nil {
+		connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a.b", Body: "x"})); err != nil {
 		t.Fatalf("put without meta_json: %v", err)
 	}
 	c.Eq("{}", string(f.gotPut.Meta), "absent meta_json arrived as")
 
 	if _, err := s.PutMemory(context.Background(),
-		connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a", Name: "b", MetaJson: "{oops"})); err == nil {
+		connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a.b", MetaJson: "{oops"})); err == nil {
 		t.Fatalf("put with invalid meta_json: accepted")
 	} else if connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Errorf("invalid meta_json: got code %v, want InvalidArgument", connect.CodeOf(err))
@@ -476,7 +476,7 @@ func TestRecallPutMemoryMetaJson(t *testing.T) {
 	c.Eq(1, f.puts, "manager reached")
 
 	resp, err := s.PutMemory(context.Background(),
-		connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a", Name: "b", MetaJson: `{"k":1}`}))
+		connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a.b", MetaJson: `{"k":1}`}))
 	c.Require().NoError(err, "put with meta_json")
 	c.Eq(`{"k":1}`, string(f.gotPut.Meta), "meta_json drifted")
 	c.Eq(`{"k":1}`, resp.Msg.GetMemory().GetMetaJson(), "response meta_json =")
@@ -547,11 +547,11 @@ func TestPutMemoryExpectVersionPresence(t *testing.T) {
 	f := &fakeRecall{}
 	s.SetRecallManager(f)
 	ctx := context.Background()
-	_, err := s.PutMemory(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{}))
+	_, err := s.PutMemory(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a.b"}))
 	ck.NoError(err)
 	ck.Eq((*int64)(nil), f.gotExpectVersion)
 	zero := int64(0)
-	_, err = s.PutMemory(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{ExpectVersion: &zero}))
+	_, err = s.PutMemory(ctx, connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: "a.b", ExpectVersion: &zero}))
 	ck.NoError(err)
 	ck.NotNil(f.gotExpectVersion)
 	ck.Eq(int64(0), *f.gotExpectVersion)
@@ -688,4 +688,50 @@ func TestRecallWriteTimeoutWireErrorsAreCanonical(t *testing.T) {
 		ck.Eq(tc.cause.Error(), wire.Message())
 		ck.Len(wire.Details(), 0)
 	}
+}
+
+func TestPutMemoryRefusesNamespaceKey(t *testing.T) {
+	ck := assert.NewAborting(t)
+	const key = "projects.rafiki.auto-load"
+	s := NewServer(nil)
+	storeErr := recall.ValidWritePath(key)
+	ck.ErrorIs(storeErr, recall.ErrInvalidPath)
+	f := &fakeRecall{putErr: storeErr}
+	s.SetRecallManager(f)
+	_, err := s.PutMemory(t.Context(), connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: key, Body: "text"}))
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	ck.Eq(0, f.puts, "reject a namespace before falling through to an ordinary write")
+
+	_, err = s.PutMemory(t.Context(), connect.NewRequest(&rafikiv1.PutMemoryRequest{Path: key + ".entry", Body: "text"}))
+	ck.Eq(1, f.puts, "valid keys reach the store")
+	ck.Eq(key+".entry", f.gotPut.Path)
+	ck.Nil(f.gotPut.Meta, "an instruction does not receive default metadata")
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "store validation errors map to InvalidArgument too")
+}
+
+type memoryPathsManager struct {
+	RecallManager
+	paths []recall.PathCount
+}
+
+func (m memoryPathsManager) MemoryPaths(context.Context, string, recall.PathsOpts) (recall.PathsPage, error) {
+	return recall.PathsPage{Paths: m.paths}, nil
+}
+
+func TestMemoryPathsHandlerMapsMemoryFlag(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := NewServer(nil)
+	s.SetRecallManager(memoryPathsManager{paths: []recall.PathCount{
+		{Path: "p.a", Memory: true, Memories: 2},
+		{Path: "p.c", Memories: 1, Tasks: 3},
+	}})
+	resp, err := s.MemoryPaths(t.Context(), connect.NewRequest(&rafikiv1.MemoryPathsRequest{Prefix: "p"}))
+	ck.NoError(err)
+	ck.Len(resp.Msg.Paths, 2)
+	ck.Eq("p.a", resp.Msg.Paths[0].GetPath())
+	ck.True(resp.Msg.Paths[0].GetMemory())
+	ck.Eq(int32(2), resp.Msg.Paths[0].GetMemories())
+	ck.Eq("p.c", resp.Msg.Paths[1].GetPath())
+	ck.False(resp.Msg.Paths[1].GetMemory())
+	ck.Eq(int32(3), resp.Msg.Paths[1].GetTasks())
 }

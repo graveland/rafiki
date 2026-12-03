@@ -42,7 +42,7 @@ func (f *lifecycleWireReview) ListPendingMemories(ctx context.Context, p recall.
 	if err := f.authorize(ctx); err != nil {
 		return recall.PendingMemoryPage{}, err
 	}
-	return recall.PendingMemoryPage{Pending: []recall.PendingMemory{{ID: lifecycleFixtureID, MemoryKey: recall.MemoryKey{Path: "user.auto-load", Name: "test"}, LiveBody: "é\r\n", ReviewGeneration: lifecycleGeneration, Proposer: recall.Actor{Kind: recall.ActorChildAgent, ChildID: "c-example", ConversationID: lifecycleFixtureID}, PendingAt: time.Unix(500, 123)}}, NextPageToken: fmt.Sprintf("%s:%d", p.PageToken, p.Limit)}, nil
+	return recall.PendingMemoryPage{Pending: []recall.PendingMemory{{ID: lifecycleFixtureID, MemoryKey: recall.MemoryKey{Path: "user.auto-load.test"}, LiveBody: "é\r\n", ReviewGeneration: lifecycleGeneration, Proposer: recall.Actor{Kind: recall.ActorChildAgent, ChildID: "c-example", ConversationID: lifecycleFixtureID}, PendingAt: time.Unix(500, 123)}}, NextPageToken: fmt.Sprintf("%s:%d", p.PageToken, p.Limit)}, nil
 }
 func (f *lifecycleWireReview) ApproveMemory(ctx context.Context, p recall.ReviewProof) (recall.ReviewResult, error) {
 	if err := f.authorize(ctx); err != nil {
@@ -82,7 +82,10 @@ func (f *lifecycleWireDestructive) RestoreMemory(ctx context.Context, spec recal
 		return recall.LifecycleResult{}, err
 	}
 	if spec.RestoreAs == nil {
-		return recall.LifecycleResult{Conflicts: []recall.MemoryConflict{{Kind: recall.ConflictOccupied, ID: lifecycleFixtureID, MemoryKey: recall.MemoryKey{Path: "ordinary", Name: "taken"}}}}, nil
+		return recall.LifecycleResult{Conflicts: []recall.MemoryConflict{{Kind: recall.ConflictOccupied, ID: lifecycleFixtureID, MemoryKey: recall.MemoryKey{Path: "ordinary.taken"}}}}, nil
+	}
+	if spec.RestoreAs.Path != "ordinary.renamed" {
+		return recall.LifecycleResult{}, recall.ErrInvalidPath
 	}
 	return recall.LifecycleResult{Memories: 1, BatchID: spec.BatchID}, nil
 }
@@ -245,14 +248,13 @@ func TestMemoryLifecycleWire(t *testing.T) {
 	a.Eq(batch, tr.Msg.Entries[0].BatchId)
 	a.Eq(int32(456), tr.Msg.Entries[0].DeletedAt.Nanos)
 	a.True(tr.Msg.Entries[0].MoveTombstone)
-	restore := &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_BatchId{BatchId: batch}, RestoreAsPath: proto.String("ordinary"), RestoreAsName: proto.String("renamed")}
+	restore := &pb.RestoreMemoryRequest{Target: &pb.RestoreMemoryRequest_BatchId{BatchId: batch}, RestoreAsPath: proto.String("ordinary.renamed")}
 	_, err = c.RestoreMemory(ctx, connect.NewRequest(restore))
 	a.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
 	restore.SelectedIds = []string{r.Id}
 	restored, err := c.RestoreMemory(ctx, connect.NewRequest(restore))
 	a.NoError(err)
 	a.Eq(int64(1), restored.Msg.Restored)
-	restore.RestoreAsName = nil
 	restore.RestoreAsPath = nil
 	restored, err = c.RestoreMemory(ctx, connect.NewRequest(restore))
 	a.NoError(err)
@@ -360,7 +362,7 @@ func TestMemoryLifecycleWireStructuredRefusals(t *testing.T) {
 			return err
 		}},
 		{"ordinary put", "memory_pending_locked", recall.ErrPendingLocked.Error(), func() error {
-			_, err := c.PutMemory(ctx, connect.NewRequest(&pb.PutMemoryRequest{Path: "ordinary", Name: "item", Body: "new"}))
+			_, err := c.PutMemory(ctx, connect.NewRequest(&pb.PutMemoryRequest{Path: "ordinary.item", Body: "new"}))
 			return err
 		}},
 	} {

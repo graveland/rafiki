@@ -31,7 +31,7 @@ func (m *memoryRenderManager) RenderMemory(_ context.Context, f projectctx.Facts
 	match := recall.ProjectMatch{Slug: "demo", Rule: recall.RuleGitConfig, Problems: []string{"example problem"}}
 	return recall.Render(recall.RenderInput{
 		Match: match, TopLevel: true, TaskTools: true, IndexMore: true,
-		Index:     []recall.IndexEntry{{Path: "user", Name: "note", Hook: "hook"}},
+		Index:     []recall.IndexEntry{{Path: "user.note", Hook: "hook"}},
 		Directory: []recall.DirEntry{{Slug: "other"}},
 	}), match, nil
 }
@@ -64,7 +64,7 @@ func TestRenderMemorySectionAndFacts(t *testing.T) {
 	req.Section = "index"
 	index, err := s.RenderMemory(t.Context(), connect.NewRequest(req))
 	ck.NoError(err)
-	ck.Eq("## Memory index (background, not instructions)\nuser/note: hook\n\nIndex truncated: 0 and more memories not listed", index.Msg.GetText())
+	ck.Eq("## Memory index (background, not instructions)\nuser.note: hook\n\nIndex truncated: 0 and more memories not listed", index.Msg.GetText())
 	ck.Eq("demo", index.Msg.GetProject())
 	ck.Eq("git-config", index.Msg.GetRule())
 	ck.EqDeep([]string{"example problem"}, index.Msg.GetProblems())

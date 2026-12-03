@@ -169,7 +169,7 @@ func (s *Server) ListPendingMemories(ctx context.Context, req *connect.Request[p
 func pendingMemoryRows(rows []recall.PendingMemory) []*pb.PendingMemory {
 	out := make([]*pb.PendingMemory, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, &pb.PendingMemory{Id: r.ID, Path: r.Path, Name: r.Name, LiveBody: r.LiveBody, PendingBody: r.PendingBody,
+		out = append(out, &pb.PendingMemory{Id: r.ID, Path: r.Path, LiveBody: r.LiveBody, PendingBody: r.PendingBody,
 			PendingDelete: r.PendingBody == "", ReviewGeneration: r.ReviewGeneration, PendingSha256: recall.MemorySHA256(r.PendingBody), LiveSha256: recall.MemorySHA256(r.LiveBody),
 			PendingByKind: memoryActorKind(r.Proposer.Kind), PendingByChild: r.Proposer.ChildID, PendingInConversation: r.Proposer.ConversationID, PendingAt: timestamppb.New(r.PendingAt)})
 	}
@@ -290,7 +290,7 @@ func (s *Server) ListMemoryTrash(ctx context.Context, req *connect.Request[pb.Li
 	}
 	out := &pb.ListMemoryTrashResponse{NextPageToken: result.NextPageToken}
 	for _, r := range result.Entries {
-		out.Entries = append(out.Entries, &pb.MemoryTrashEntry{Id: r.ID, Path: r.Path, Name: r.Name, BatchId: r.BatchID, DeletedAt: timestamppb.New(r.DeletedAt), DeletedByKind: memoryActorKind(r.DeletedBy.Kind), DeletedByUser: r.DeletedBy.OwnerUserID, MoveTombstone: r.MoveTombstone})
+		out.Entries = append(out.Entries, &pb.MemoryTrashEntry{Id: r.ID, Path: r.Path, BatchId: r.BatchID, DeletedAt: timestamppb.New(r.DeletedAt), DeletedByKind: memoryActorKind(r.DeletedBy.Kind), DeletedByUser: r.DeletedBy.OwnerUserID, MoveTombstone: r.MoveTombstone})
 	}
 	return connect.NewResponse(out), nil
 }
@@ -315,11 +315,14 @@ func (s *Server) RestoreMemory(ctx context.Context, req *connect.Request[pb.Rest
 			return nil, memoryLifecycleInvalid("invalid selected memory ID")
 		}
 	}
-	if r.RestoreAsPath != nil || r.RestoreAsName != nil {
-		if r.GetRestoreAsPath() == "" || r.GetRestoreAsName() == "" || (spec.ID == "" && len(spec.SelectedIDs) != 1) {
-			return nil, memoryLifecycleInvalid("restore-as requires both path and name and one selected memory")
+	if r.RestoreAsPath != nil {
+		if spec.ID == "" && len(spec.SelectedIDs) != 1 {
+			return nil, memoryLifecycleInvalid("restore-as requires one selected memory")
 		}
-		spec.RestoreAs = &recall.MemoryKey{Path: r.GetRestoreAsPath(), Name: r.GetRestoreAsName()}
+		if err := recall.ValidWritePath(r.GetRestoreAsPath()); err != nil {
+			return nil, memoryLifecycleError(err)
+		}
+		spec.RestoreAs = &recall.MemoryKey{Path: r.GetRestoreAsPath()}
 	}
 	result, err := (*h).RestoreMemory(ctx, spec)
 	if err != nil {
@@ -354,7 +357,7 @@ func (s *Server) MoveMemoryTree(ctx context.Context, req *connect.Request[pb.Mov
 func memoryConflicts(conflicts []recall.MemoryConflict) []*pb.MemoryConflict {
 	out := make([]*pb.MemoryConflict, 0, len(conflicts))
 	for _, c := range conflicts {
-		out = append(out, &pb.MemoryConflict{Kind: memoryConflictKind(c.Kind), Id: c.ID, Path: c.Path, Name: c.Name})
+		out = append(out, &pb.MemoryConflict{Kind: memoryConflictKind(c.Kind), Id: c.ID, Path: c.Path})
 	}
 	return out
 }

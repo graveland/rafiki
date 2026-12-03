@@ -26,16 +26,16 @@ type RecallManager interface {
 	RenderMemory(ctx context.Context, facts projectctx.Facts, factsErr error) (recall.RenderResult, recall.ProjectMatch, error)
 	Recall(ctx context.Context, q recall.SearchQuery, limit int) ([]recall.Hit, error)
 	RecallContext(ctx context.Context, id string, before, after, maxChars int) (string, error)
-	GetMemory(ctx context.Context, path, name string) (recall.Memory, error)
+	GetMemory(ctx context.Context, path string) (recall.Memory, error)
 	MemoryTree(ctx context.Context, path string, opts recall.TreeOpts) (recall.TreePage, error)
 	PutMemory(ctx context.Context, m recall.Memory, opts recall.PutOpts) (recall.Memory, error)
-	DeleteMemory(ctx context.Context, path, name string) error
-	EditMemory(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error)
-	AppendMemory(ctx context.Context, path, name, text string) (recall.Memory, error)
-	VerifyMemory(ctx context.Context, path, name string) (recall.Memory, error)
+	DeleteMemory(ctx context.Context, path string) error
+	EditMemory(ctx context.Context, path, oldString, newString string) (recall.Memory, error)
+	AppendMemory(ctx context.Context, path, text string) (recall.Memory, error)
+	VerifyMemory(ctx context.Context, path string) (recall.Memory, error)
 	MemoryPaths(ctx context.Context, prefix string, opts recall.PathsOpts) (recall.PathsPage, error)
-	MoveMemory(ctx context.Context, fromPath, fromName, toPath, toName string, expectSourceID *string) (recall.Memory, error)
-	CopyMemory(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
+	MoveMemory(ctx context.Context, fromPath, toPath string, expectSourceID *string) (recall.Memory, error)
+	CopyMemory(ctx context.Context, fromPath, toPath string) (recall.Memory, error)
 	DeleteMemoryTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error)
 	DeleteMemories(ctx context.Context, ids []string) (int, error)
 	Backfill(ctx context.Context, since time.Time, maxCostUSD float64) error
@@ -43,9 +43,9 @@ type RecallManager interface {
 }
 
 // RecallDeleteReviewer reports the committed outcome of a single delete.
-// The legacy RecallManager signature cannot carry a proposal receipt.
+// The base RecallManager delete does not carry a proposal receipt.
 type RecallDeleteReviewer interface {
-	DeleteMemoryWithReview(context.Context, string, string) (recall.ReviewDisposition, error)
+	DeleteMemoryWithReview(context.Context, string) (recall.ReviewDisposition, error)
 }
 
 func memoryProposalDisposition(m recall.Memory) *rafikiv1.MemoryReviewDisposition {
@@ -272,7 +272,7 @@ func (s *Server) GetMemory(
 	if err != nil {
 		return nil, err
 	}
-	mem, err := m.GetMemory(ctx, req.Msg.GetPath(), req.Msg.GetName())
+	mem, err := m.GetMemory(ctx, req.Msg.GetPath())
 	if err != nil {
 		return nil, recallError(err)
 	}
@@ -323,7 +323,11 @@ func (s *Server) PutMemory(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	if meta == nil && recall.ClassifyKey(req.Msg.GetPath(), req.Msg.GetName()) != recall.KeyInstruction {
+	path := req.Msg.GetPath()
+	if err := recall.ValidWritePath(path); err != nil {
+		return nil, recallError(err)
+	}
+	if meta == nil && recall.ClassifyKey(path) != recall.KeyInstruction {
 		meta = json.RawMessage("{}")
 	}
 	validUntil, err := optionalRecallTime(req.Msg.GetValidUntil(), "valid_until")
@@ -331,8 +335,7 @@ func (s *Server) PutMemory(
 		return nil, err
 	}
 	mem, err := m.PutMemory(ctx, recall.Memory{
-		Path: req.Msg.GetPath(),
-		Name: req.Msg.GetName(),
+		Path: path,
 		Body: req.Msg.GetBody(),
 		Meta: meta, ValidUntil: validUntil,
 	}, recall.PutOpts{ExpectVersion: req.Msg.ExpectVersion, ExpectMemoryID: req.Msg.ExpectMemoryId})
@@ -361,14 +364,17 @@ func (s *Server) DeleteMemory(
 	if err != nil {
 		return nil, err
 	}
-	path, name := req.Msg.GetPath(), req.Msg.GetName()
+	path := req.Msg.GetPath()
+	if err := recall.ValidWritePath(path); err != nil {
+		return nil, recallError(err)
+	}
 	var disposition recall.ReviewDisposition
 	if reviewer, ok := m.(RecallDeleteReviewer); ok {
-		disposition, err = reviewer.DeleteMemoryWithReview(ctx, path, name)
-	} else if recall.ClassifyKey(path, name) != recall.KeyOrdinary {
+		disposition, err = reviewer.DeleteMemoryWithReview(ctx, path)
+	} else if recall.ClassifyKey(path) != recall.KeyOrdinary {
 		err = ErrMemoryGuardUnavailable
 	} else {
-		err = m.DeleteMemory(ctx, path, name)
+		err = m.DeleteMemory(ctx, path)
 	}
 	if err != nil {
 		return nil, recallError(err)
@@ -458,7 +464,6 @@ func recallHit(h recall.Hit) *rafikiv1.RecallHit {
 		OrdinalFrom:      int32(h.OrdinalFrom),
 		OrdinalTo:        int32(h.OrdinalTo),
 		Path:             h.Path,
-		Name:             h.Name,
 		Title:            h.Title,
 		Score:            h.Score,
 	}
@@ -482,7 +487,6 @@ func memoryRow(m recall.Memory) *rafikiv1.MemoryRow {
 		UpdatedByConversationId: m.UpdatedByConversationID, Size: int32(m.Size),
 		Id:        m.ID,
 		Path:      m.Path,
-		Name:      m.Name,
 		Body:      m.Body,
 		MetaJson:  string(meta),
 		CreatedAt: timestamppb.New(m.CreatedAt),
@@ -495,7 +499,7 @@ func (s *Server) EditMemory(ctx context.Context, req *connect.Request[rafikiv1.E
 	if err != nil {
 		return nil, err
 	}
-	result, err := m.EditMemory(ctx, req.Msg.GetPath(), req.Msg.GetName(), req.Msg.GetOldString(), req.Msg.GetNewString())
+	result, err := m.EditMemory(ctx, req.Msg.GetPath(), req.Msg.GetOldString(), req.Msg.GetNewString())
 	if err != nil {
 		return nil, recallError(err)
 	}
@@ -507,7 +511,7 @@ func (s *Server) AppendMemory(ctx context.Context, req *connect.Request[rafikiv1
 	if err != nil {
 		return nil, err
 	}
-	result, err := m.AppendMemory(ctx, req.Msg.GetPath(), req.Msg.GetName(), req.Msg.GetText())
+	result, err := m.AppendMemory(ctx, req.Msg.GetPath(), req.Msg.GetText())
 	if err != nil {
 		return nil, recallError(err)
 	}
@@ -519,7 +523,7 @@ func (s *Server) VerifyMemory(ctx context.Context, req *connect.Request[rafikiv1
 	if err != nil {
 		return nil, err
 	}
-	result, err := m.VerifyMemory(ctx, req.Msg.GetPath(), req.Msg.GetName())
+	result, err := m.VerifyMemory(ctx, req.Msg.GetPath())
 	if err != nil {
 		return nil, recallError(err)
 	}
@@ -532,7 +536,7 @@ func (s *Server) MemoryPaths(ctx context.Context, req *connect.Request[rafikiv1.
 		return nil, err
 	}
 	opts := recall.PathsOpts{
-		Depth: int(req.Msg.GetDepth()), Children: req.Msg.GetChildren(), IncludeMemories: req.Msg.GetIncludeMemories(),
+		Depth: int(req.Msg.GetDepth()), Children: req.Msg.GetChildren(),
 		Limit: int(req.Msg.GetLimit()), PageToken: req.Msg.GetPageToken(),
 	}
 	page, err := m.MemoryPaths(ctx, req.Msg.GetPrefix(), opts)
@@ -549,12 +553,8 @@ func (s *Server) MemoryPaths(ctx context.Context, req *connect.Request[rafikiv1.
 			return nil, recallError(err)
 		}
 	}
-	memories := make([]*rafikiv1.MemoryRow, 0, len(page.Memories))
-	for _, row := range page.Memories {
-		memories = append(memories, memoryRow(row))
-	}
 	return connect.NewResponse(&rafikiv1.MemoryPathsResponse{
-		Paths: memoryPathRows(page.Paths), Memories: memories,
+		Paths:         memoryPathRows(page.Paths),
 		NextPageToken: page.NextPageToken,
 	}), nil
 }
@@ -564,7 +564,7 @@ func (s *Server) MoveMemory(ctx context.Context, req *connect.Request[rafikiv1.M
 	if err != nil {
 		return nil, err
 	}
-	result, err := m.MoveMemory(ctx, req.Msg.GetFromPath(), req.Msg.GetFromName(), req.Msg.GetToPath(), req.Msg.GetToName(), req.Msg.ExpectSourceId)
+	result, err := m.MoveMemory(ctx, req.Msg.GetFromPath(), req.Msg.GetToPath(), req.Msg.ExpectSourceId)
 	if err != nil {
 		return nil, recallError(err)
 	}
@@ -576,7 +576,7 @@ func (s *Server) CopyMemory(ctx context.Context, req *connect.Request[rafikiv1.C
 	if err != nil {
 		return nil, err
 	}
-	result, err := m.CopyMemory(ctx, req.Msg.GetFromPath(), req.Msg.GetFromName(), req.Msg.GetToPath(), req.Msg.GetToName())
+	result, err := m.CopyMemory(ctx, req.Msg.GetFromPath(), req.Msg.GetToPath())
 	if err != nil {
 		return nil, recallError(err)
 	}
@@ -664,7 +664,7 @@ func recallTimestamp(t *time.Time) *timestamppb.Timestamp {
 func memoryPathRows(paths []recall.PathCount) []*rafikiv1.MemoryPath {
 	out := make([]*rafikiv1.MemoryPath, 0, len(paths))
 	for _, p := range paths {
-		out = append(out, &rafikiv1.MemoryPath{Path: p.Path, Memories: int32(p.Memories), Tasks: int32(p.Tasks), UpdatedAt: timestamppb.New(p.UpdatedAt)})
+		out = append(out, &rafikiv1.MemoryPath{Path: p.Path, Memory: p.Memory, Memories: int32(p.Memories), Tasks: int32(p.Tasks), UpdatedAt: timestamppb.New(p.UpdatedAt)})
 	}
 	return out
 }

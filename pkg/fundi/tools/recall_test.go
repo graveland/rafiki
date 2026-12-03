@@ -33,25 +33,25 @@ type fakeRecallBinding struct {
 	ctxOut      string
 	ctxErr      error
 
-	putPath, putName, putBody string
-	putMeta                   json.RawMessage
-	putExpiry                 *time.Time
-	putVersion                *int64
-	putMemoryID               *string
-	putRec                    recall.Memory
-	putErr                    error
+	putPath, putBody string
+	putMeta          json.RawMessage
+	putExpiry        *time.Time
+	putVersion       *int64
+	putMemoryID      *string
+	putRec           recall.Memory
+	putErr           error
 
-	getPath, getName string
-	getRec           recall.Memory
-	getErr           error
+	getPath string
+	getRec  recall.Memory
+	getErr  error
 
 	treePath  string
 	treeDepth int
 	treeOut   string
 	treeErr   error
 
-	delPath, delName string
-	delErr           error
+	delPath string
+	delErr  error
 }
 
 func (f *fakeRecallBinding) Recall(_ context.Context, q RecallQuery) (string, error) {
@@ -72,8 +72,8 @@ func (f *fakeRecallBinding) Context(_ context.Context, hitID string, before, aft
 	return f.ctxOut, nil
 }
 
-func (f *fakeRecallBinding) MemoryPutOpts(_ context.Context, path, name, body string, meta json.RawMessage, expiry *time.Time, opts recall.PutOpts) (recall.Memory, error) {
-	f.putPath, f.putName, f.putBody, f.putMeta = path, name, body, meta
+func (f *fakeRecallBinding) MemoryPutOpts(_ context.Context, path, body string, meta json.RawMessage, expiry *time.Time, opts recall.PutOpts) (recall.Memory, error) {
+	f.putPath, f.putBody, f.putMeta = path, body, meta
 	f.putExpiry, f.putVersion, f.putMemoryID = expiry, opts.ExpectVersion, opts.ExpectMemoryID
 	if f.putErr != nil {
 		return recall.Memory{}, f.putErr
@@ -81,8 +81,8 @@ func (f *fakeRecallBinding) MemoryPutOpts(_ context.Context, path, name, body st
 	return f.putRec, nil
 }
 
-func (f *fakeRecallBinding) MemoryGet(_ context.Context, path, name string) (recall.Memory, error) {
-	f.getPath, f.getName = path, name
+func (f *fakeRecallBinding) MemoryGet(_ context.Context, path string) (recall.Memory, error) {
+	f.getPath = path
 	return f.getRec, f.getErr
 }
 
@@ -94,8 +94,8 @@ func (f *fakeRecallBinding) MemoryTree(_ context.Context, path string, depth int
 	return f.treeOut, nil
 }
 
-func (f *fakeRecallBinding) MemoryDelete(_ context.Context, path, name string) error {
-	f.delPath, f.delName = path, name
+func (f *fakeRecallBinding) MemoryDelete(_ context.Context, path string) error {
+	f.delPath = path
 	return f.delErr
 }
 
@@ -229,14 +229,13 @@ func TestRecallToolRequiresQuery(t *testing.T) {
 }
 
 // Each required field of memory_put refuses on its own, naming the field.
-func TestMemoryToolPutRequiresPathNameBody(t *testing.T) {
+func TestMemoryToolPutRequiresPathBody(t *testing.T) {
 	tool, err := MemoryPutBlueprint{}.Materialize(ToolOpts{Recall: &fakeRecallBinding{}})
 	assert.NewAborting(t).False(err != nil || tool == nil, "Materialize: tool=%v err=%v", tool, err)
 	for _, tc := range []struct{ in, want string }{
 		{`{}`, "memory_put: path is required"},
-		{`{"name":"x","body":"b"}`, "memory_put: path is required"},
-		{`{"path":"p","body":"b"}`, "memory_put: name is required"},
-		{`{"path":"p","name":"x"}`, "memory_put: body is required"},
+		{`{"body":"b"}`, "memory_put: path is required"},
+		{`{"path":"p.x"}`, "memory_put: body is required"},
 	} {
 		_, err := tool.Execute(context.Background(), ToolInput(tc.in))
 		if err == nil {
@@ -255,15 +254,15 @@ func TestMemoryToolGetNotFoundWrapsSentinel(t *testing.T) {
 	c := assert.NewCollecting(t)
 	getTool, err := MemoryGetBlueprint{}.Materialize(ToolOpts{Recall: &fakeRecallBinding{getErr: recall.ErrNotFound}})
 	c.Require().False(err != nil || getTool == nil, "Materialize: tool=%v err=%v", getTool, err)
-	_, err = getTool.Execute(context.Background(), ToolInput(`{"path":"projects.rafiki","name":"nope"}`))
+	_, err = getTool.Execute(context.Background(), ToolInput(`{"path":"projects.rafiki.nope"}`))
 	c.Require().False(err == nil || !errors.Is(err, recall.ErrNotFound), "Execute(nope) = %v, want an error wrapping recall.ErrNotFound", err)
-	c.Eq("memory_get: no memory projects.rafiki/nope", err.Error(), "error")
+	c.Eq("memory_get: no memory projects.rafiki.nope", err.Error(), "error")
 
 	delTool, err := MemoryDeleteBlueprint{}.Materialize(ToolOpts{Recall: &fakeRecallBinding{delErr: recall.ErrNotFound}})
 	c.Require().False(err != nil || delTool == nil, "Materialize: tool=%v err=%v", delTool, err)
-	_, err = delTool.Execute(context.Background(), ToolInput(`{"path":"a.b","name":"nope"}`))
+	_, err = delTool.Execute(context.Background(), ToolInput(`{"path":"a.b.nope"}`))
 	c.Require().False(err == nil || !errors.Is(err, recall.ErrNotFound), "memory_delete Execute(nope) = %v, want an error wrapping recall.ErrNotFound", err)
-	c.Eq("memory_delete: no memory a.b/nope", err.Error(), "error")
+	c.Eq("memory_delete: no memory a.b.nope", err.Error(), "error")
 }
 
 // An invalid path is the domain's own sentence: it names the offending label
@@ -273,7 +272,7 @@ func TestMemoryToolInvalidPathPassesThrough(t *testing.T) {
 	invalid := fmt.Errorf("x: %w", recall.ErrInvalidPath)
 	tool, err := MemoryPutBlueprint{}.Materialize(ToolOpts{Recall: &fakeRecallBinding{putErr: invalid}})
 	c.Require().False(err != nil || tool == nil, "Materialize: tool=%v err=%v", tool, err)
-	_, err = tool.Execute(context.Background(), ToolInput(`{"path":"projects.a b","name":"x","body":"b"}`))
+	_, err = tool.Execute(context.Background(), ToolInput(`{"path":"projects.a b.x","body":"b"}`))
 	c.Require().False(!errors.Is(err, recall.ErrInvalidPath) || !strings.Contains(err.Error(), "memory_put: "), "Execute = %v, want memory_put-prefixed error wrapping recall.ErrInvalidPath", err)
 	c.NotStrContains(err.Error(), recall.ErrNotFound.Error(), "error")
 }
@@ -282,24 +281,24 @@ func TestMemoryToolPutForwardsAndReports(t *testing.T) {
 	c := assert.NewCollecting(t)
 	fixed := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
 	rec := recall.Memory{
-		ID: "mem-1", Path: "projects.rafiki", Name: "dial-timeout", Body: "b",
+		ID: "mem-1", Path: "projects.rafiki.dial-timeout", Body: "b",
 		Meta: json.RawMessage(`{"k":"v"}`), CreatedAt: fixed, UpdatedAt: fixed,
 	}
 	fake := &fakeRecallBinding{putRec: rec, getRec: rec}
 	put, err := MemoryPutBlueprint{}.Materialize(ToolOpts{Recall: fake})
 	c.Require().False(err != nil || put == nil, "Materialize: tool=%v err=%v", put, err)
 	res, err := put.Execute(context.Background(), ToolInput(
-		`{"path":"projects.rafiki","name":"dial-timeout","body":"b","meta":{"k":"v"}}`))
+		`{"path":"projects.rafiki.dial-timeout","body":"b","meta":{"k":"v"}}`))
 	c.Require().NoError(err, "Execute")
-	if fake.putPath != "projects.rafiki" || fake.putName != "dial-timeout" || fake.putBody != "b" {
-		t.Errorf("put forwarded = %q/%q/%q, want path, name and body intact", fake.putPath, fake.putName, fake.putBody)
+	if fake.putPath != "projects.rafiki.dial-timeout" || fake.putBody != "b" {
+		t.Errorf("put forwarded = (%q, %q), want path and body intact", fake.putPath, fake.putBody)
 	}
 	c.Eq(`{"k":"v"}`, string(fake.putMeta), "meta forwarded = %s, want the raw object", fake.putMeta)
-	c.Eq("saved memory projects.rafiki/dial-timeout (version 0)", res.Text, "result")
+	c.Eq("saved memory projects.rafiki.dial-timeout (version 0)", res.Text, "result")
 
 	get, err := MemoryGetBlueprint{}.Materialize(ToolOpts{Recall: fake})
 	c.Require().False(err != nil || get == nil, "Materialize(get): tool=%v err=%v", get, err)
-	res, err = get.Execute(context.Background(), ToolInput(`{"path":"projects.rafiki","name":"dial-timeout"}`))
+	res, err = get.Execute(context.Background(), ToolInput(`{"path":"projects.rafiki.dial-timeout"}`))
 	c.Require().NoError(err, "get Execute")
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(res.Text), &obj); err != nil {
@@ -311,7 +310,7 @@ func TestMemoryToolPutForwardsAndReports(t *testing.T) {
 
 	tree, err := MemoryTreeBlueprint{}.Materialize(ToolOpts{Recall: fake})
 	c.Require().False(err != nil || tree == nil, "Materialize(tree): tool=%v err=%v", tree, err)
-	fake.treeOut = "projects.rafiki/dial-timeout"
+	fake.treeOut = "projects.rafiki.dial-timeout"
 	res, err = tree.Execute(context.Background(), ToolInput(`{"path":"projects.rafiki"}`))
 	c.Require().NoError(err, "tree Execute")
 	if res.Text != fake.treeOut || fake.treePath != "projects.rafiki" || fake.treeDepth != 0 {
@@ -320,11 +319,11 @@ func TestMemoryToolPutForwardsAndReports(t *testing.T) {
 
 	del, err := MemoryDeleteBlueprint{}.Materialize(ToolOpts{Recall: fake})
 	c.Require().False(err != nil || del == nil, "Materialize(del): tool=%v err=%v", del, err)
-	res, err = del.Execute(context.Background(), ToolInput(`{"path":"a.b","name":"x"}`))
+	res, err = del.Execute(context.Background(), ToolInput(`{"path":"a.b.x"}`))
 	c.Require().NoError(err, "delete Execute")
-	c.Eq("deleted memory a.b/x", res.Text, "delete result")
-	if fake.delPath != "a.b" || fake.delName != "x" {
-		t.Errorf("delete forwarded = %q/%q, want path and name", fake.delPath, fake.delName)
+	c.Eq("deleted memory a.b.x", res.Text, "delete result")
+	if fake.delPath != "a.b.x" {
+		t.Errorf("delete forwarded = %q, want a.b.x", fake.delPath)
 	}
 }
 

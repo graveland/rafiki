@@ -18,17 +18,17 @@ import (
 type RecallBinding interface {
 	Recall(ctx context.Context, q RecallQuery) (string, error) // formatted one-line hits
 	Context(ctx context.Context, hitID string, before, after, maxChars int) (string, error)
-	MemoryPutOpts(ctx context.Context, path, name, body string, meta json.RawMessage, validUntil *time.Time, opts recall.PutOpts) (recall.Memory, error)
-	MemoryGet(ctx context.Context, path, name string) (recall.Memory, error)
+	MemoryPutOpts(ctx context.Context, path, body string, meta json.RawMessage, validUntil *time.Time, opts recall.PutOpts) (recall.Memory, error)
+	MemoryGet(ctx context.Context, path string) (recall.Memory, error)
 	MemoryTree(ctx context.Context, path string, depth int) (string, error) // formatted outline
-	MemoryDelete(ctx context.Context, path, name string) error
-	MemoryRead(ctx context.Context, path, name string, offset, limit int) (string, error)
-	MemoryEdit(ctx context.Context, path, name, oldString, newString string) (recall.Memory, error)
-	MemoryAppend(ctx context.Context, path, name, text string) (recall.Memory, error)
-	MemoryVerify(ctx context.Context, path, name string) (recall.Memory, error)
-	MemoryPaths(ctx context.Context, prefix string, depth int) (string, error)
-	MemoryMove(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
-	MemoryCopy(ctx context.Context, fromPath, fromName, toPath, toName string) (recall.Memory, error)
+	MemoryDelete(ctx context.Context, path string) error
+	MemoryRead(ctx context.Context, path string, offset, limit int) (string, error)
+	MemoryEdit(ctx context.Context, path, oldString, newString string) (recall.Memory, error)
+	MemoryAppend(ctx context.Context, path, text string) (recall.Memory, error)
+	MemoryVerify(ctx context.Context, path string) (recall.Memory, error)
+	MemoryPaths(ctx context.Context, prefix string, depth int) ([]recall.PathCount, error)
+	MemoryMove(ctx context.Context, fromPath, toPath string) (recall.Memory, error)
+	MemoryCopy(ctx context.Context, fromPath, toPath string) (recall.Memory, error)
 	MemoryDeleteTree(ctx context.Context, path string, expectCount *int32) (recall.DeleteTreeResult, error)
 }
 

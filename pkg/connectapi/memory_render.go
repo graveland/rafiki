@@ -111,7 +111,7 @@ func (s *Server) RenderMemory(ctx context.Context, req *connect.Request[rafikiv1
 		response.Candidates = append(response.Candidates, &rafikiv1.MemoryProjectCandidate{Rule: string(c.Rule), Slug: c.Slug, Detail: c.Detail})
 	}
 	for _, e := range result.Entries {
-		response.Entries = append(response.Entries, &rafikiv1.MemoryRenderEntry{Path: e.Path, Name: e.Name, Id: e.ID, Section: e.Section, Bytes: int64(e.Bytes), Omitted: e.Omitted})
+		response.Entries = append(response.Entries, &rafikiv1.MemoryRenderEntry{Path: e.Path, Id: e.ID, Section: e.Section, Bytes: int64(e.Bytes), Omitted: e.Omitted})
 	}
 	if opts.IncludePending {
 		response.Pending = pendingMemoryRows(result.Pending)

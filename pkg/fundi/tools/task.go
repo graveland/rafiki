@@ -332,8 +332,8 @@ func (t *taskUpdateTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 		// Persist the resolution before marking completion so a failed memory
 		// write does not silently leave a completed task with no decision.
 		if ch.Resolution != nil {
-			path := ledger.Scope + ".tasks." + ch.Handle
-			if _, err := t.recall.MemoryPutOpts(ctx, path, "resolution", *ch.Resolution, nil, nil, recall.PutOpts{}); err != nil {
+			path := ledger.Scope + ".tasks." + ch.Handle + ".resolution"
+			if _, err := t.recall.MemoryPutOpts(ctx, path, *ch.Resolution, nil, nil, recall.PutOpts{}); err != nil {
 				return ToolResult{}, fmt.Errorf("task_update: resolution: %w", err)
 			}
 		}

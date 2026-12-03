@@ -5,6 +5,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,12 +20,12 @@ func TestMemoryPutToolPassesExpectVersion(t *testing.T) {
 	tool, err := MemoryPutBlueprint{}.Materialize(ToolOpts{Recall: fake})
 	c.NoError(err, "materialize")
 	c.StrContains(tool.Description(), "omitting valid_until clears any expiry", "whole replacement description")
-	_, err = tool.Execute(t.Context(), ToolInput(`{"path":"proj","name":"fact","body":"text"}`))
+	_, err = tool.Execute(t.Context(), ToolInput(`{"path":"proj.fact","body":"text"}`))
 	c.NoError(err, "unconditional put")
 	c.Nil(fake.putVersion, "omitted version")
 	c.Nil(fake.putMemoryID, "omitted ID")
 	c.Nil(fake.putExpiry, "omitted expiry")
-	result, err := tool.Execute(t.Context(), ToolInput(`{"path":"proj","name":"fact","body":"text","expect_version":0,"expect_memory_id":"","valid_until":"2026-12-01T12:00:00Z"}`))
+	result, err := tool.Execute(t.Context(), ToolInput(`{"path":"proj.fact","body":"text","expect_version":0,"expect_memory_id":"","valid_until":"2026-12-01T12:00:00Z"}`))
 	c.NoError(err, "explicit preconditions")
 	c.NotNil(fake.putMemoryID, "explicit empty ID")
 	c.Eq("", *fake.putMemoryID)
@@ -32,7 +33,7 @@ func TestMemoryPutToolPassesExpectVersion(t *testing.T) {
 	c.Eq(int64(0), *fake.putVersion, "explicit zero")
 	c.NotNil(fake.putExpiry, "explicit expiry")
 	c.Eq("2026-12-01T12:00:00Z", fake.putExpiry.Format(time.RFC3339), "parsed expiry")
-	c.Eq("saved memory proj/fact (version 1)", result.Text, "result includes stored version")
+	c.Eq("saved memory proj.fact (version 1)", result.Text, "result includes stored version")
 }
 
 func TestRecallToolPassesStalenessFilters(t *testing.T) {
@@ -57,7 +58,7 @@ func TestMemoryGetToolIncludesCurrentFields(t *testing.T) {
 	}}
 	tool, err := MemoryGetBlueprint{}.Materialize(ToolOpts{Recall: fake})
 	c.NoError(err, "materialize")
-	in := ToolInput(`{"path":"child.old","name":"fact"}`)
+	in := ToolInput(`{"path":"child.old.fact"}`)
 	result, err := tool.Execute(t.Context(), in)
 	c.NoError(err, "get legacy entry")
 	var fields map[string]any
@@ -80,7 +81,7 @@ func TestMemoryEditToolHandlesEmptyMatch(t *testing.T) {
 	c := assert.NewAborting(t)
 	tool, err := memoryEditBlueprint().(Materializer).Materialize(ToolOpts{Recall: &fakeRecallBinding{}})
 	c.NoError(err, "materialize")
-	_, err = tool.Execute(t.Context(), ToolInput(`{"path":"child.old","name":"fact","old_string":"","new_string":"replacement"}`))
+	_, err = tool.Execute(t.Context(), ToolInput(`{"path":"child.old.fact","old_string":"","new_string":"replacement"}`))
 	c.ErrorIs(err, recall.ErrEditEmptyMatch, "empty old_string is refused before the binding")
 	c.StrContains(err.Error(), "old_string must not be empty", "error names the field")
 }
@@ -91,8 +92,8 @@ type memoryReadRecorder struct {
 	offset, limit int
 }
 
-func (m *memoryReadRecorder) MemoryRead(_ context.Context, path, name string, offset, limit int) (string, error) {
-	m.path, m.name, m.offset, m.limit = path, name, offset, limit
+func (m *memoryReadRecorder) MemoryRead(_ context.Context, path string, offset, limit int) (string, error) {
+	m.path, m.offset, m.limit = path, offset, limit
 	return "numbered lines", nil
 }
 
@@ -101,10 +102,9 @@ func TestMemoryReadToolPassesLineRange(t *testing.T) {
 	fake := &memoryReadRecorder{}
 	tool, err := memoryReadBlueprint().(Materializer).Materialize(ToolOpts{Recall: fake})
 	c.NoError(err, "materialize")
-	out, err := tool.Execute(t.Context(), ToolInput(`{"path":"child.old","name":"fact","offset":2,"limit":3}`))
+	out, err := tool.Execute(t.Context(), ToolInput(`{"path":"child.old.fact","offset":2,"limit":3}`))
 	c.NoError(err, "read range")
-	c.Eq("child.old", fake.path, "path")
-	c.Eq("fact", fake.name, "name")
+	c.Eq("child.old.fact", fake.path, "path")
 	c.Eq(2, fake.offset, "offset")
 	c.Eq(3, fake.limit, "limit")
 	c.Eq("numbered lines", out.Text, "result text")
@@ -117,9 +117,9 @@ func TestMemoryToolDescriptions(t *testing.T) {
 		"memory_edit":        "Replace old_string with new_string inside one memory's body, atomically on the server. Fails if old_string is missing or appears more than once; include more context to make it unique. Prefer this over memory_put for changing part of an existing memory.",
 		"memory_append":      "Append text to a memory, creating it if absent. Use for logs and running lists; it never conflicts with other writers.",
 		"memory_verify":      "Record that a memory is still true without changing it. Re-verify entries before relying on old ones.",
-		"memory_paths":       "List the paths under a prefix with how many memories each holds, without bodies. Includes task ledgers; set a prefix or depth to shorten a root listing. Look here before choosing a path for a new memory, so facts land where others already keep them.",
+		"memory_paths":       "List one line per path node, without bodies. Each line shows the path, a * after the path if the node is itself a live memory, and memory and task ledger counts at or below that node. Set a prefix or depth to shorten a root listing.",
 		"memory_tree":        "List the memories under a path: first line, size and version of each, never full bodies. Use memory_read for a body.",
-		"memory_delete_tree": "Tombstone every live memory at or below a path. Only a top-level MCP session authenticated with a user credential can use this tool. Child MCP sessions and fundi agents, even parentless ones, are refused. The caller needs an ordinary path at least three labels deep and may delete at most 25 live memories, with no cap lift. Protected or pending entries are refused without deletion; an over-cap request does not disclose the actual count. Call memory_paths with prefix set to the target path and omit depth. It returns counts per stored path, so sum all counts at and below the target and pass the total as expect_count. A mismatch deletes nothing and returns the actual live count.",
+		"memory_delete_tree": "Tombstone every live memory at or below a path. Only a top-level MCP session authenticated with a user credential can use this tool. Child MCP sessions and fundi agents, even parentless ones, are refused. The caller needs an ordinary path at least three labels deep and may delete at most 25 live memories, with no cap lift. Protected or pending entries are refused without deletion; an over-cap request does not disclose the actual count. Call memory_paths with prefix set to the target path and omit depth. Read expect_count from the target node's own memories count in memory_paths. Use that one row, not a sum. A mismatch deletes nothing and returns the actual live count.",
 	}
 	for _, tool := range MemoryBlueprints() {
 		desc := tool.Description()
@@ -141,13 +141,13 @@ type proposalDeleteBinding struct {
 	err error
 }
 
-func (b proposalDeleteBinding) MemoryDeleteWithReview(context.Context, string, string) (recall.ReviewDisposition, error) {
+func (b proposalDeleteBinding) MemoryDeleteWithReview(context.Context, string) (recall.ReviewDisposition, error) {
 	return recall.ReviewPending, b.err
 }
 
 func TestProtectedMemoryToolReceipt(t *testing.T) {
 	ck := assert.NewAborting(t)
-	input := ToolInput(`{"path":"user.auto-load","name":"fact"}`)
+	input := ToolInput(`{"path":"user.auto-load.fact"}`)
 	for _, err := range []error{nil, recall.ErrPendingLocked} {
 		tool, buildErr := (MemoryDeleteBlueprint{}).Materialize(ToolOpts{Recall: proposalDeleteBinding{err: err}})
 		ck.NoError(buildErr)
@@ -161,4 +161,70 @@ func TestProtectedMemoryToolReceipt(t *testing.T) {
 			ck.Eq(recall.PendingReviewReminder, out.Text)
 		}
 	}
+}
+
+func TestMemoryToolSchemasHaveNoName(t *testing.T) {
+	type schema struct {
+		Properties map[string]*schema `json:"properties"`
+		Required   []string           `json:"required"`
+		Items      *schema            `json:"items"`
+	}
+	for _, bp := range MemoryBlueprints() {
+		t.Run(bp.Name(), func(t *testing.T) {
+			var input schema
+			if err := json.Unmarshal(bp.InputSchema().JSON(), &input); err != nil {
+				t.Fatal(err)
+			}
+			var walk func(*schema)
+			walk = func(node *schema) {
+				if node == nil {
+					return
+				}
+				for field, child := range node.Properties {
+					switch field {
+					case "name", "from_name", "to_name":
+						t.Errorf("unexpected property %q", field)
+					}
+					walk(child)
+				}
+				walk(node.Items)
+			}
+			walk(&input)
+			keys := []string{"path"}
+			switch bp.Name() {
+			case "memory_copy", "memory_move":
+				keys = []string{"from_path", "to_path"}
+			case "memory_paths":
+				keys = nil // The prefix is optional for a root listing.
+			}
+			for _, key := range keys {
+				if input.Properties[key] == nil || !slices.Contains(input.Required, key) {
+					t.Errorf("missing required property %q", key)
+				}
+			}
+		})
+	}
+}
+
+type memoryPathsBinding struct {
+	RecallBinding
+	paths []recall.PathCount
+}
+
+func (b memoryPathsBinding) MemoryPaths(context.Context, string, int) ([]recall.PathCount, error) {
+	return b.paths, nil
+}
+
+func TestMemoryPathsToolMarksMemoryNodes(t *testing.T) {
+	ck := assert.NewAborting(t)
+	when := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	fake := memoryPathsBinding{paths: []recall.PathCount{
+		{Path: "p.a", Memory: true, Memories: 2, UpdatedAt: when},
+		{Path: "p.c", Memories: 1, Tasks: 3, UpdatedAt: when},
+	}}
+	tool, err := memoryPathsBlueprint().(Materializer).Materialize(ToolOpts{Recall: fake})
+	ck.NoError(err)
+	out, err := tool.Execute(t.Context(), ToolInput(`{"prefix":"p"}`))
+	ck.NoError(err)
+	ck.Eq("p.a*  2 memories  0 tasks  updated 2026-12-03T12:00:00Z\np.c  1 memories  3 tasks  updated 2026-12-03T12:00:00Z", out.Text)
 }

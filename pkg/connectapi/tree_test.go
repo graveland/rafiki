@@ -47,7 +47,7 @@ func TestWatchTreeMapsChangeAndCancelsSubscription(t *testing.T) {
 		owner, _ := ctx.Value(watchOwnerKey{}).(string)
 		opened <- call{owner, prefix}
 		ch := make(chan recall.Change, 1)
-		ch <- recall.Change{OwnerUserID: "owner", Path: "p.q", Kind: "memory", Name: "n", Op: "put", WriterChildID: "c_w", FirstLine: "hello", At: at}
+		ch <- recall.Change{OwnerUserID: "owner", Path: "p.q.n", Kind: "memory", Op: "put", WriterChildID: "c_w", FirstLine: "hello", At: at}
 		return TreeSubscription{Changes: ch, Cancel: func() { close(canceled) }}, nil
 	}))
 	s.SetTreeWatcher(nil) // A nil setter never replaces the installed watcher.
@@ -62,9 +62,8 @@ func TestWatchTreeMapsChangeAndCancelsSubscription(t *testing.T) {
 	ck.Eq("1", stream.ResponseHeader().Get(protocol.WatchTreeReadyHeader))
 	ck.Eq(call{"owner", "p"}, <-opened, "passes request context and prefix")
 	m := stream.Msg()
-	ck.Eq("p.q", m.GetPath())
+	ck.Eq("p.q.n", m.GetPath())
 	ck.Eq("memory", m.GetKind())
-	ck.Eq("n", m.GetName())
 	ck.Eq("put", m.GetOp())
 	ck.Eq("c_w", m.GetWriterChildId())
 	ck.Eq("hello", m.GetFirstLine())

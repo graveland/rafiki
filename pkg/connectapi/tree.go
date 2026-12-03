@@ -70,7 +70,7 @@ func (s *Server) WatchTree(ctx context.Context, req *connect.Request[rafikiv1.Wa
 		case <-sub.Dropped:
 			return overflow()
 		case ch := <-sub.Changes:
-			if err := stream.Send(&rafikiv1.TreeChange{Kind: ch.Kind, Path: ch.Path, Name: ch.Name, Op: ch.Op,
+			if err := stream.Send(&rafikiv1.TreeChange{Kind: ch.Kind, Path: ch.Path, Op: ch.Op,
 				WriterChildId: ch.WriterChildID, FirstLine: ch.FirstLine, At: timestamppb.New(ch.At)}); err != nil {
 				return err
 			}
