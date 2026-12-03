@@ -4750,18 +4750,31 @@ Recovery does not automatically relaunch an unresolved intent. Closing releases
 the child name, not the remote execution boundary. A definite pre-RPC refusal
 can be retried only if there is no unresolved prior attempt.
 
+An uncertain pre-launch reservation is different: the spawn error gives the
+allocated child ID and confirms no launch RPC was sent. The reservation may
+hold the name without appearing until daemon recovery. Inspect and close it
+if present before retrying.
+
 A missed five-second startup readiness probe can produce a separate notice.
-After startup, for an actively working managed Fundi or Claude child using
-`notify=result`, ten minutes without observed model output or tool milestones
-can produce a timestamped, non-steering prompt to the same-owner direct parent.
-There is at most one per unchanged interval; observed work or a new working
-spell re-arms it. Known UI, batch, and compaction waits are excluded. A sampled
-relay disconnect, changed connection, or worker budget hold resets the interval.
-Normal recipient ownership, idle, lease and budget gates still apply. A pending
-or unconfirmed advisory for the same worker suppresses another enqueue. A failed
-advisory enqueue is logged; it does not wake the parent out of band. The timer
-is in memory. This is a report of what the daemon observed, not proof of a stall,
-stop, or death. It does not witness script, native thread, or detached work.
+After startup, a DB-backed daemon can queue a timestamped, non-steering
+`worker-silence` prompt to the open same-owner direct parent of a managed Fundi
+or Claude child using `notify=result`, after ten minutes of active work with
+no observed model output or tool milestone. This is an injected kind in live
+events and history. There is at most one advisory per active turn: before it,
+observed progress restarts the interval. Known UI, batch, and compaction waits
+pause measurement; returning to active work starts a fresh interval but does
+not reset the turn's cap. Disconnected relays do not count; a sampled reconnect
+or an observed worker budget hold resets measurement, not the cap. Recipient
+ownership, idle, lease, and budget gates still apply.
+
+The timer is in memory. A pending or unconfirmed advisory for the same worker
+suppresses another enqueue. While the observation remains current, the daemon
+allows one retry for an enqueue error and one for otherwise-eligible persisted
+status lag, after one second and at most three attempts total. Attempts reuse a
+stable inbox row ID to avoid duplicate delivery if a commit acknowledgment is
+lost. New progress can cancel a pending retry. Exhausted retries are logged;
+there is no out-of-band wake. This reports observed silence, not a stall, stop,
+or death. It does not witness scripts, native threads, or detached work.
 See [assignments on remote exit and close](memory-lifecycle.md#assignments-on-remote-exit-and-close).
 
 The parent coordinator manages the child and its tasks using its existing

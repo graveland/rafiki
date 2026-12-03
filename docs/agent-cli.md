@@ -1125,18 +1125,25 @@ of a notice is evidence that the remote launch stopped.
 If a fresh managed remote launch may have started, the error names the retained
 child. Inspect it before retrying. The daemon will not automatically relaunch an
 unresolved intent. Closing it frees the name, not the remote execution boundary.
-A definite refusal before the launch RPC can be retried if there is no prior
-unresolved attempt.
+If the error instead says the reservation status is uncertain, it names the
+allocated child ID and confirms that no launch RPC was sent. The reservation
+may hold the name without appearing until daemon recovery. Inspect and close
+it if present before retrying. A definite pre-RPC refusal can be retried if
+there is no unresolved reservation or earlier launch attempt.
 
 A missed five-second startup readiness probe can produce a separate status
-notice. After startup, an eligible working Fundi or Claude child using
-`notify=result` can generate a timestamped parent notice after ten minutes
-without observed model output or a tool milestone. There is at most one per
-unchanged interval, not a recurring heartbeat. It follows the same-owner
-direct-parent and normal inbox budget gates. Known UI, batch, and compaction
-waits and disconnected relays do not count. The notice does not track script,
-native thread, or detached work. A silent tool or provider may still be working:
-inspect current status, logs and the ledger rather than inferring a stall or stop.
+notice. After startup, a DB-backed daemon can queue a timestamped
+`worker-silence` advisory for an eligible working Fundi or Claude child using
+`notify=result` after ten minutes without observed model output or a tool
+milestone. Only an open same-owner direct parent is eligible; delivery follows
+normal inbox idle, lease, and budget gates. There is at most one advisory per
+active turn. Before the first advisory, observed progress restarts the clock;
+known UI, batch, and compaction waits pause it, and returning to work starts a
+fresh interval. Neither progress nor a wait resets the turn's advisory cap.
+Disconnected relays do not count. Enqueue retries are bounded; failed writes
+do not trigger an out-of-band wake. The advisory does not track script, native
+thread, or detached work. A silent tool or provider may still be working:
+inspect status, logs, and the ledger rather than inferring a stall or stop.
 
 The parent coordinator manages its child and tasks using normal authority.
 Without an eligible parent, whoever is coordinating the work should check
