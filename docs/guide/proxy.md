@@ -196,7 +196,8 @@ serve a banned host. Data policy is the exception in the other direction:
 
 No concrete model ids are hardcoded: `<tier>-latest` names name tiers and the
 catalog is the source of truth, so an unresolvable name errors instead of
-falling back to a stale id. Slash ids require `OPENROUTER_API_KEY`.
+falling back to a stale id. Slash ids on the daemon face require an `openrouter` registry entry of kind
+`anthropic-openrouter` with a resolved key (`OPENROUTER_API_KEY` in the built-in registry).
 
 OpenAI tiers come from the catalog's own `~openai/gpt-<tier>-latest` entries;
 the concrete model is the newest `openai/gpt-<version>-<tier>` by created

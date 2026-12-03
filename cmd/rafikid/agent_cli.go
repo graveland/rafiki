@@ -25,6 +25,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/profile"
 	"go.graveland.dev/rafiki/pkg/providers"
+	"go.graveland.dev/rafiki/pkg/routing"
 	"go.graveland.dev/rafiki/pkg/store"
 	"go.graveland.dev/rafiki/pkg/table"
 )
@@ -501,7 +502,7 @@ func registerAnalyzeFlags(fs *pflag.FlagSet) {
 	fs.String("out", "", "write per-conversation JSON+markdown artifacts to this directory")
 	fs.String("repo", "", "repo root to resolve current skill files from, for --draft edits")
 	fs.Bool("no-store", false, "don't persist analysis rows (still ranks/drafts in-memory)")
-	fs.String("proxy-url", os.Getenv("RAFIKI_URL"), "route LLM calls through this rafiki proxy URL instead of ANTHROPIC_API_KEY")
+	fs.String("proxy-url", os.Getenv("RAFIKI_URL"), "route LLM calls through this rafiki proxy URL instead of sending directly")
 	fs.String("proxy-token", os.Getenv("RAFIKI_TOKEN"), "bearer token for --proxy-url")
 }
 
@@ -526,7 +527,7 @@ func parseAnalyzeArgs(args []string) (analyzeArgs, error) {
 	out := fs.String("out", "", "write per-conversation JSON+markdown artifacts to this directory")
 	repo := fs.String("repo", "", "repo root to resolve current skill files from, for --draft edits")
 	noStore := fs.Bool("no-store", false, "don't persist analysis rows (still ranks/drafts in-memory)")
-	proxyURL := fs.String("proxy-url", os.Getenv("RAFIKI_URL"), "route LLM calls through this rafiki proxy URL instead of ANTHROPIC_API_KEY")
+	proxyURL := fs.String("proxy-url", os.Getenv("RAFIKI_URL"), "route LLM calls through this rafiki proxy URL instead of sending directly")
 	proxyTok := fs.String("proxy-token", os.Getenv("RAFIKI_TOKEN"), "bearer token for --proxy-url")
 	indent := fs.BoolP("json", "j", false, "JSON output, indented")
 	compactJSON := fs.BoolP("json-compact", "J", false, "JSON output, compact")
@@ -710,20 +711,10 @@ func resolveProfile(analyzerDir, profileName, model string, needModel bool) (*an
 	return &p, nil
 }
 
-// isSlashOrTildeModelID reports whether model uses OpenRouter-native id
-// syntax (a "provider/model" slash id, or a "~"-prefixed catalog alias) —
-// ids that direct-to-Anthropic can never serve, only a rafiki proxy can.
-func isSlashOrTildeModelID(model string) bool {
-	return strings.Contains(model, "/") || strings.HasPrefix(model, "~")
-}
-
-// checkModelServable fails fast when proxied is false (a bare
-// ANTHROPIC_API_KEY, no rafiki proxy) but the profile's DetectorModel,
-// RankModel, or DraftModel is a slash/tilde OpenRouter-native id: direct
-// Anthropic cannot serve those ids at all, so every per-conversation
-// Detect/Draft call would otherwise fail identically. Caught here, before any
-// per-conversation work, rather than as a wall of identical failures.
-func checkModelServable(p *analyze.Profile, proxied bool) error {
+// checkModelServable validates direct model addresses before any conversation
+// work. The proxy has its own resolver; direct Analyze addresses providers by
+// registry name and must not treat a bare OpenRouter ID as a provider address.
+func checkModelServable(p *analyze.Profile, set *providers.Set, proxied bool) error {
 	if proxied {
 		return nil
 	}
@@ -732,25 +723,39 @@ func checkModelServable(p *analyze.Profile, proxied bool) error {
 		{"rank_model", p.RankModel},
 		{"draft_model", p.DraftModel},
 	} {
-		if isSlashOrTildeModelID(f.model) {
-			return fmt.Errorf("agent analyze: %s %q needs OpenRouter routing, which direct-to-Anthropic can't provide; configure --proxy-url/--proxy-token (or RAFIKI_URL/RAFIKI_TOKEN)", f.name, f.model)
+		if err := checkDirectAnalyzeModel(set, f.model); err != nil {
+			return fmt.Errorf("agent analyze: %s: %w", f.name, err)
 		}
 	}
 	return nil
 }
 
-// checkModelsServable is checkModelServable's --compare counterpart: it
-// preflights every model in the sweep against proxied, rather than a single
-// profile's DetectorModel, so an unservable model fails before any
-// per-conversation work rather than mid-sweep.
-func checkModelsServable(models []string, proxied bool) error {
+func checkModelsServable(models []string, set *providers.Set, proxied bool) error {
 	if proxied {
 		return nil
 	}
 	for _, m := range models {
-		if isSlashOrTildeModelID(m) {
-			return fmt.Errorf("agent analyze --compare: model %q needs OpenRouter routing, which direct-to-Anthropic can't provide; configure --proxy-url/--proxy-token (or RAFIKI_URL/RAFIKI_TOKEN)", m)
+		if err := checkDirectAnalyzeModel(set, m); err != nil {
+			return fmt.Errorf("agent analyze --compare: %w", err)
 		}
+	}
+	return nil
+}
+
+func checkDirectAnalyzeModel(set *providers.Set, model string) error {
+	if model == "" {
+		return nil
+	}
+	base, _, err := routing.ParseModel(model)
+	if err != nil {
+		return err
+	}
+	p, _, err := set.Split(base)
+	if err != nil {
+		return fmt.Errorf("%w; use a configured provider prefix or --proxy-url/--proxy-token", err)
+	}
+	if p.Kind == providers.KindAnthropic && !p.Keyless() && p.APIKey() == "" {
+		return fmt.Errorf("provider %q requires %s, which is unset", p.Name, p.APIKeyEnv)
 	}
 	return nil
 }
@@ -789,13 +794,9 @@ func compareRunsJSON(runs []agentcli.CompareRun) []compareRunJSON {
 // the historical behaviour of defaulting to haiku.
 const cliDefaultModel = "anthropic/haiku-latest"
 
-// resolveUpstream builds the llm.Client Analyze runs against, per the
-// brief's upstream rules: a rafiki proxy (--proxy-url/-token or
-// RAFIKI_URL/RAFIKI_TOKEN) wins when set, registered as BOTH
-// anthropic and openrouter (the proxy does the OpenRouter routing itself);
-// else ANTHROPIC_API_KEY for the native Anthropic sender.
-// Returns the registry snapshot for pricing and whether the resolved upstream
-// is proxied, for checkModelServable's slash/tilde preflight.
+// resolveUpstream builds Analyze's client from one registry snapshot. A
+// configured rafiki proxy takes precedence and authenticates by bearer token;
+// direct mode uses the registry senders, including their own api_key_env.
 func resolveUpstream(proxyURL, proxyToken string) (*llm.Client, *providers.Set, bool, error) {
 	if proxyURL != "" {
 		// The proxy target is rafiki's own /v1/messages, which authenticates
@@ -817,21 +818,11 @@ func resolveUpstream(proxyURL, proxyToken string) (*llm.Client, *providers.Set, 
 		)
 		return client, prov, true, err
 	}
-	key := os.Getenv("ANTHROPIC_API_KEY")
-	if key == "" {
-		return nil, nil, false, errors.New("agent analyze: no --proxy-url/RAFIKI_URL configured and ANTHROPIC_API_KEY unset")
-	}
 	prov, err := providers.LoadConfigured()
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("load providers: %w", err)
 	}
-	opts := []llm.ClientOption{llm.WithProviders(prov), llm.WithDefaultModel(cliDefaultModel)}
-	if sender, err := nativeAnthropicSender(prov, key); err != nil {
-		return nil, nil, false, fmt.Errorf("anthropic sender: %w", err)
-	} else if sender != nil {
-		opts = append(opts, llm.WithProviderSender("anthropic", sender))
-	}
-	client, err := llm.NewClient(opts...)
+	client, err := llm.NewClient(llm.WithProviders(prov), llm.WithDefaultModel(cliDefaultModel))
 	return client, prov, false, err
 }
 
@@ -931,7 +922,7 @@ func runAnalyze(a analyzeArgs) error {
 			return err
 		}
 		if len(a.Compare) > 0 {
-			if err := checkModelsServable(a.Compare, proxied); err != nil {
+			if err := checkModelsServable(a.Compare, providerSet, proxied); err != nil {
 				return err
 			}
 			// agentcli.Compare clones the base profile and overrides only
@@ -939,7 +930,7 @@ func runAnalyze(a analyzeArgs) error {
 			// from the base profile and are never checked by
 			// checkModelsServable (which only preflights the sweep list), so
 			// they need their own preflight here.
-			if err := checkModelServable(profile, proxied); err != nil {
+			if err := checkModelServable(profile, providerSet, proxied); err != nil {
 				return err
 			}
 			// a.StopAfter is "" (full pipeline, draft included), "detect", or
@@ -952,7 +943,7 @@ func runAnalyze(a analyzeArgs) error {
 			if a.StopAfter == "" && profile.DraftModel == "" {
 				return errors.New("agent analyze --compare: a run through the draft stage needs a draft model; set draft_model in the profile or pass --model")
 			}
-		} else if err := checkModelServable(profile, proxied); err != nil {
+		} else if err := checkModelServable(profile, providerSet, proxied); err != nil {
 			return err
 		}
 	}

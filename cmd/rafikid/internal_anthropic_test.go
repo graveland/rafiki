@@ -28,19 +28,26 @@ func (f internalAnthropicTransport) RoundTrip(r *http.Request) (*http.Response, 
 // subprocess isolates the DefaultTransport replacement from other tests and
 // from startProxyFace's asynchronous catalog warm. The transport rejects all
 // external destinations before dialing, even when this test is run on a host.
-func TestInternalAnthropicEndpoint(t *testing.T) {
-	const child = "RAFIKI_TEST_INTERNAL_ANTHROPIC_ENDPOINT"
+func inProviderTestProcess(t *testing.T) bool {
+	t.Helper()
+	const child = "RAFIKI_TEST_PROVIDER_PROCESS"
 	c := assert.NewAborting(t)
 	if os.Getenv(child) != "1" {
 		exe, err := os.Executable()
 		c.NoError(err)
-		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestInternalAnthropicEndpoint$", "-test.v")
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^"+t.Name()+"$", "-test.v")
 		cmd.Env = append(os.Environ(), child+"=1")
 		out, err := cmd.CombinedOutput()
 		c.NoError(err, "%s", out)
+		return false
+	}
+	return true
+}
+
+func TestInternalAnthropicEndpoint(t *testing.T) {
+	if !inProviderTestProcess(t) {
 		return
 	}
-
 	const nativeKey = "synthetic-native-key"
 	const otherKey = "synthetic-registry-key"
 	t.Setenv("OPENROUTER_API_KEY", "")
@@ -71,16 +78,22 @@ func TestInternalAnthropicEndpoint(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, kind, base, session, key, router string
+		absent, noAmbient                      bool
 	}{
-		{name: "configured", kind: "anthropic", base: fake.URL + "/gateway/", session: "X-Test-Session", key: nativeKey},
+		{name: "configured", kind: "anthropic", base: fake.URL + "/gateway/", session: "X-Test-Session", key: otherKey},
 		{name: "unspecified registry", key: nativeKey},
-		{name: "empty base URL", kind: "anthropic", key: nativeKey},
+		{name: "empty base URL", kind: "anthropic", key: otherKey},
+		{name: "anthropic absent", kind: "anthropic", absent: true},
+		{name: "nonnative direct without ambient key", kind: "anthropic-openrouter", base: fake.URL + "/gateway/", session: "X-Test-Session", key: otherKey, router: "rafiki", noAmbient: true},
 		{name: "non-native kind at anthropic name", kind: "anthropic-openrouter", base: fake.URL + "/gateway/", session: "X-Test-Session", key: otherKey, router: "rafiki"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := assert.NewAborting(t)
 			path := filepath.Join(t.TempDir(), "providers.toml")
 			t.Setenv("RAFIKI_PROVIDERS", "")
+			if tc.noAmbient {
+				t.Setenv("ANTHROPIC_API_KEY", "")
+			}
 			var set *providers.Set
 			if tc.kind != "" {
 				t.Setenv("RAFIKI_PROVIDERS", path)
@@ -91,6 +104,12 @@ base_url = %q
 session_header = %q
 api_key_env = "RAFIKI_TEST_REGISTRY_KEY"
 `, tc.kind, tc.base, tc.session)
+				if tc.absent {
+					toml = `default_provider = "other"
+[providers.other]
+kind = "anthropic"
+`
+				}
 				c.NoError(os.WriteFile(path, []byte(toml), 0600))
 				var err error
 				set, err = providers.Load(path)
@@ -116,6 +135,14 @@ api_key_env = "RAFIKI_TEST_REGISTRY_KEY"
 					c.NoError(err)
 					ctx := llm.WithSessionID(t.Context(), "synthetic-session")
 					_, err = conv.Send(ctx, llm.UserText("synthetic probe"))
+					if tc.absent {
+						if err == nil {
+							t.Fatal("missing provider unexpectedly served a request")
+						}
+						c.StrContains(err.Error(), "unknown provider")
+						c.Eq(0, len(seen), "no request for missing provider")
+						return
+					}
 					select {
 					case got := <-seen:
 						if tc.base == "" {
@@ -139,6 +166,7 @@ api_key_env = "RAFIKI_TEST_REGISTRY_KEY"
 					default:
 						t.Fatalf("no LLM request observed: %v", err)
 					}
+					c.Eq(0, len(seen), "exactly one outbound request per send")
 				})
 			}
 		})

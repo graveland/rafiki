@@ -238,14 +238,23 @@ to that face) as well as the in-process senders; a trailing slash is trimmed, as
 the senders trim it, and with no `base_url` declared the face forwards to
 `https://api.anthropic.com` exactly as before.
 
-The Messages face keeps `ANTHROPIC_API_KEY` for requests not using passthrough
-auth, regardless of `api_key_env`. The face's internal client (used by recall
-summaries) and direct `rafikid agent analyze` also use `ANTHROPIC_API_KEY` for
-the native sender, but take its transport settings, including `session_header`,
-from the registry. If the `anthropic` entry is assigned a different `kind`,
-these internal clients use that kind's registry sender and credentials rather
-than overriding it with the native credential. The Messages face's own
-authentication rules are unchanged.
+The native Messages route (unless using caller auth passthrough), the face's
+internal client, and direct `rafikid agent analyze` take their credentials from
+the provider's `api_key_env`. Internal senders also honor `session_header`.
+The built-in native provider names `ANTHROPIC_API_KEY`. To use a third-party
+gateway, name its credential variable explicitly; the ambient Anthropic key
+is not substituted for it. If no native `anthropic` entry exists, internal
+model addressing follows the registry, while the raw Messages face retains
+its public Anthropic route (caller auth for passthrough, otherwise the built-in
+`ANTHROPIC_API_KEY`).
+
+The daemon's OpenRouter slash-model, failover and chat routes use the
+`[providers.openrouter]` entry only if its kind is `anthropic-openrouter` and
+its `api_key_env` supplies a key. They use its `base_url` (default:
+`https://openrouter.ai/api`). A missing or differently typed entry does not
+enable these routes, even with `OPENROUTER_API_KEY` set. The built-in registry
+still uses `OPENROUTER_API_KEY`. The internal client also uses the registry,
+not a face-specific override.
 
 ## OpenAI Responses providers
 

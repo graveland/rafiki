@@ -262,15 +262,10 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	logger := opts.Logger
 	pool := opts.Pool
 	defaultModel := resolveDefaultModel(opts.Config)
-	anthropicKey := paths.Get("ANTHROPIC_API_KEY")
-	openrouterKey := paths.Get("OPENROUTER_API_KEY")
-	if anthropicKey == "" {
-		// A keyless daemon is a supported setup: claude children forward
-		// their own Claude login (passthrough auth). Only requests routed to
-		// anthropic WITHOUT passthrough auth need this key.
-		logger.Info("no ANTHROPIC_API_KEY in the daemon's environment; requests routed to anthropic without passthrough auth will fail upstream (claude children using passthrough auth are unaffected)",
-			"env_file", paths.ServiceEnvFile())
-	}
+	set := providersOrDefault(opts.Providers)
+	anthropic := faceAnthropic(set)
+	anthropicKey := anthropic.APIKey()
+	openrouterURL, openrouterKey := faceOpenRouter(set)
 
 	// The daemon's one conversation store, in scope here because this function
 	// also mounts the Connect plane below. Nil (tests) leaves every store and
@@ -290,13 +285,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	// no-ops on a nil receiver.
 	quotaStore := quota.NewStore(pool)
 
-	set := providersOrDefault(opts.Providers)
 	llmOpts := []llm.ClientOption{llm.WithProviders(set), llm.WithLogger(logger)}
-	if sender, err := nativeAnthropicSender(set, anthropicKey); err != nil {
-		return nil, fmt.Errorf("build anthropic sender: %w", err)
-	} else if sender != nil {
-		llmOpts = append(llmOpts, llm.WithProviderSender("anthropic", sender))
-	}
 	if defaultModel != "" {
 		llmOpts = append(llmOpts, llm.WithDefaultModel(defaultModel))
 	}
@@ -310,14 +299,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 		llmOpts = append(llmOpts, llm.WithConvStore(convs))
 	}
 	if openrouterKey != "" {
-		openrouterSender, err := llm.SenderForKey(providers.Provider{Name: "openrouter", Kind: providers.KindAnthropicOpenRouter}, openrouterKey, nil)
-		if err != nil {
-			return nil, fmt.Errorf("build openrouter sender: %w", err)
-		}
-		llmOpts = append(llmOpts,
-			llm.WithProviderSender("openrouter", openrouterSender),
-			llm.WithBreaker(15*time.Minute),
-		)
+		llmOpts = append(llmOpts, llm.WithBreaker(15*time.Minute))
 	}
 	if opts.Tracer != nil {
 		llmOpts = append(llmOpts, llm.WithTracerProvider(opts.Tracer))
@@ -343,7 +325,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 
 	auth := server.ContextAuthenticator{}
 	messages := server.NewMessagesProxy(captureStore, auth, anthropicKey,
-		messagesUpstreamURL(opts.Providers), defaultModel, client.Catalog(), logger)
+		messagesUpstreamURL(set), defaultModel, client.Catalog(), logger)
 	// The SAME registry the client's senders were built from, so a turn it
 	// prices is the turn they sent: without it costFields looks a
 	// provider-local id up raw, and a Responses-kind model's row (recorded bare,
@@ -351,7 +333,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	// for a turn that spent real money.
 	messages.SetProviders(set)
 	if openrouterKey != "" {
-		messages.SetFallback(openrouterKey, "https://openrouter.ai/api", client.Breaker("anthropic"))
+		messages.SetFallback(openrouterKey, openrouterURL, client.Breaker("anthropic"))
 	}
 	if opts.RawTrace != nil {
 		messages.SetRawTrace(opts.RawTrace, opts.RawTraceAll)
@@ -385,7 +367,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 			routes = append(routes, server.OpenAIRoute{Prefix: r.Prefix, Upstream: r.Upstream})
 		}
 		chat = server.NewChatCompletionsProxy(captureStore, auth,
-			[]server.OpenAIUpstream{{Name: "openrouter", BaseURL: "https://openrouter.ai/api/v1", APIKey: openrouterKey}},
+			[]server.OpenAIUpstream{{Name: "openrouter", BaseURL: openrouterURL + "/v1", APIKey: openrouterKey}},
 			routes, "openrouter", logger)
 		if metrics != nil {
 			chat.SetMetrics(metrics)
@@ -604,53 +586,42 @@ func resolveDefaultModel(cfg Config) string {
 	return paths.Get(paths.DefaultModel)
 }
 
-// anthropicDefaultBaseURL is the Messages face's upstream when the operator
-// has not declared one.
-const anthropicDefaultBaseURL = "https://api.anthropic.com"
-
-// messagesUpstreamURL is the base URL the proxy face forwards /v1/messages to:
-// the configured "anthropic" provider's base_url when it is set, and the
-// public Anthropic API otherwise.
-//
-// The trailing slash is trimmed exactly as every sender trims it
-// (pkg/llm's senders do `strings.TrimRight(base, "/")`), because the face
-// appends "/v1/messages" to the result: without this, `base_url =
-// "https://gw/anthropic/"` would reach a sender as ".../anthropic/v1/messages"
-// and this face as ".../anthropic//v1/messages" — the same one-declaration,
-// two-meanings split this function exists to end.
-//
-// RULING (task 3.1 review): the CREDENTIAL is deliberately NOT resolved
-// through the provider here. The face sends ANTHROPIC_API_KEY (p.apiKey) on
-// non-passthrough request it forwards. That is also the key the face's
-// internal client uses for native Anthropic. Resolving the face's key
-// through the provider would change credential behaviour for every request on
-// this face, which is outside this change — an operator pointing the face at a
-// gateway puts the key in ANTHROPIC_API_KEY, and that is stated in the docs.
-// Only the URL moved.
-//
-// set is the operator's registry (nil = the built-in defaults, whose anthropic
-// entry declares no base_url), so an operator who declares none sees exactly
-// the URL they saw before.
-func messagesUpstreamURL(set *providers.Set) string {
-	if p, ok := providersOrDefault(set).Get("anthropic"); ok && p.BaseURL != "" {
-		return strings.TrimRight(p.BaseURL, "/")
+// faceAnthropic supplies the raw Anthropic Messages route independently of
+// internal model addressing. It keeps Claude passthrough available even in a
+// registry with no native Anthropic sender. A different provider kind cannot
+// supply a raw Anthropic Messages endpoint or its credential.
+func faceAnthropic(set *providers.Set) providers.Provider {
+	if p, ok := providersOrDefault(set).Get("anthropic"); ok && p.Kind == providers.KindAnthropic {
+		return p
 	}
-	return anthropicDefaultBaseURL
+	p, _ := providers.Default().Get("anthropic")
+	return p
 }
 
-// nativeAnthropicSender overrides only the native Anthropic credential, not
-// transport options such as base_url or session_header. If an operator reuses
-// the name for another kind, leave its sender (and credentials) to the registry.
-// An absent entry retains the legacy native sender without changing the registry.
-func nativeAnthropicSender(set *providers.Set, key string) (llm.Sender, error) {
-	p, ok := set.Get("anthropic")
-	if !ok {
-		p, _ = providers.Default().Get("anthropic")
+// messagesUpstreamURL returns the Anthropic Messages base URL without trailing slashes.
+func messagesUpstreamURL(set *providers.Set) string {
+	p := faceAnthropic(set)
+	if p.BaseURL == "" {
+		return "https://api.anthropic.com"
 	}
-	if p.Kind != providers.KindAnthropic {
-		return nil, nil
+	return strings.TrimRight(p.BaseURL, "/")
+}
+
+// faceOpenRouter resolves the named OpenRouter HTTP upstream. Both the
+// endpoint and the credential must belong to that registry entry.
+func faceOpenRouter(set *providers.Set) (baseURL, key string) {
+	p, ok := providersOrDefault(set).Get("openrouter")
+	if !ok || p.Kind != providers.KindAnthropicOpenRouter {
+		return "", ""
 	}
-	return llm.SenderForKey(p, key, nil)
+	key = p.APIKey()
+	if key == "" {
+		return "", ""
+	}
+	if p.BaseURL == "" {
+		return "https://openrouter.ai/api", key
+	}
+	return strings.TrimRight(p.BaseURL, "/"), key
 }
 
 // providersOrDefault returns set when non-nil, otherwise providers.Default().

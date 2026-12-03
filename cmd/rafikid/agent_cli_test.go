@@ -17,6 +17,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/analyze"
 	"go.graveland.dev/rafiki/pkg/insights"
 	"go.graveland.dev/rafiki/pkg/llm"
+	"go.graveland.dev/rafiki/pkg/providers"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -154,8 +155,18 @@ func TestResolveProfileFromAnalyzerDir(t *testing.T) {
 func TestDirectUpstreamRejectsSlashModel(t *testing.T) {
 	c := assert.NewAborting(t)
 	p := &analyze.Profile{DetectorModel: "deepseek/deepseek-v4-pro"}
-	c.Error(checkModelServable(p, false), "slash ids cannot be served direct-to-Anthropic; must fail fast") /* proxied */
-	c.NoError(checkModelServable(p, true), "proxied slash id must be allowed")
+	c.Error(checkModelServable(p, providers.Default(), false), "slash ids cannot be served direct-to-Anthropic; must fail fast") /* proxied */
+	c.NoError(checkModelServable(p, providers.Default(), true), "proxied slash id must be allowed")
+}
+
+func TestDirectUpstreamPreflightsSelectedRegistryProvider(t *testing.T) {
+	c := assert.NewAborting(t)
+	set := providers.Default()
+	set.Providers["local"] = providers.Provider{Name: "local", Kind: providers.KindOpenAI, BaseURL: "http://127.0.0.1:1"}
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	c.NoError(checkModelsServable([]string{"local/models/test[sort=price]"}, set, false))
+	c.Error(checkModelsServable([]string{"anthropic/claude-haiku-4-5"}, set, false))
+	c.NoError(checkModelServable(&analyze.Profile{DetectorModel: "local/models/test"}, set, false))
 }
 
 // TestResolveProfileCompactNeedsNoModel: the compact stage makes no LLM

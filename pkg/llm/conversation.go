@@ -277,6 +277,12 @@ func (c *Client) Conversation(ctx context.Context, opts ...ConvOption) (*Convers
 	if err != nil {
 		return nil, fmt.Errorf("llm: %w", err)
 	}
+	// The shared Messages resolver removes the native prefix for the raw HTTP
+	// face. The registry client must retain that explicit address when a
+	// bare model would select a different default provider.
+	if _, explicit := routing.StripNativeAnthropicPrefix(requested); explicit && c.set.DefaultProvider != "anthropic" {
+		resolved = routing.NativeAnthropicPrefix + resolved
+	}
 	cfg.model = resolved
 
 	if c.capture == nil {

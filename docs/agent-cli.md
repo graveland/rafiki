@@ -352,12 +352,12 @@ draft):
 
 **Upstream:** a rafiki proxy (`--proxy-url`/`--proxy-token`, or
 `RAFIKI_URL`/`RAFIKI_TOKEN`) wins if set and uses only the proxy bearer token
-for that request. Otherwise `ANTHROPIC_API_KEY` is required; the native
-Anthropic sender uses `[providers.anthropic].base_url` and `session_header`
-when configured, with the public Anthropic URL as the default. The direct path
-only preflights concrete Anthropic ids — any OpenRouter-native id (a `provider/model`
-slash id, or a `~`-prefixed catalog alias) fails fast with an actionable
-error *before* any per-conversation work starts, rather than mid-batch.
+for requests routed through the proxy. Otherwise the direct client uses the
+registry provider's endpoint, dialect and `api_key_env` (the built-in native
+Anthropic entry uses `ANTHROPIC_API_KEY`). Use `name/model` for a configured
+provider, or a bare model ID for `default_provider`. An OpenRouter ID such as
+`vendor/model` must be prefixed with its registry name (`openrouter/vendor/model`)
+in direct mode, or sent via the proxy.
 Both paths refuse an unusable explicit `RAFIKI_PROVIDERS` file; `--compact`
 needs no registry or upstream.
 
