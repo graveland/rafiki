@@ -148,6 +148,15 @@ func TestLifecycleWorkerSilenceFollowsRealProgressAndBudget(t *testing.T) {
 	c.breaches.clear(parent)
 	c.releaseHeldInbox(parent)
 	waitLifecycleFrame(t, parentCh, "no model output")
+	ck.True(hasFrame(parentCh, "prompt", `<rafiki-event source="worker-silence">`), "injected prompt must carry its declared kind")
+	// Check the actual turn cap as well as the queue: row-ID idempotency and
+	// pending/sent suppression could both hide a duplicate attempt.
+	ck.False(c.observesWorkerProgress(ch), "notified turn must not re-arm from output")
+	c.workerSilence.mu.Lock()
+	spell := c.workerSilence.spells[id]
+	notified := spell != nil && spell.sent
+	c.workerSilence.mu.Unlock()
+	ck.True(notified, "the current turn spent its advisory cap")
 	clk.Advance(3 * workerSilenceLimit)
 	ck.Empty(pending(), "same silence never repeats")
 	ck.NoError(ch.Send([]byte(`__emit_event:{"type":"tool_execution_end","toolCallId":"synthetic"}`)))
@@ -157,6 +166,10 @@ func TestLifecycleWorkerSilenceFollowsRealProgressAndBudget(t *testing.T) {
 	emit(`{"type":"batch_wait_end"}`, string(protocol.StatusStreaming))
 	clk.Advance(2 * workerSilenceLimit)
 	ck.Empty(pending(), "progress and a wait do not create a second advisory in the same turn")
+	c.workerSilence.mu.Lock()
+	stillCapped := c.workerSilence.spells[id] == spell && spell.sent
+	c.workerSilence.mu.Unlock()
+	ck.True(stillCapped, "same turn after progress and wait must retain the spent cap")
 	// End and begin a genuine new spell without a progress frame. This is a
 	// separate stale-timer fence from the output-based re-arm above.
 	c.releaseHeldInbox(parent)
@@ -283,7 +296,7 @@ func TestLifecycleWorkerSilenceDurableScopeAndLease(t *testing.T) {
 }
 
 func TestLifecycleWorkerSilenceRetriesOnlyCurrentObservation(t *testing.T) {
-	for _, mode := range []string{"status-lag", "db-error", "new-progress", "persistent-error", "lost-ack"} {
+	for _, mode := range []string{"error-lag-success", "status-lag", "db-error", "new-progress", "persistent-error", "lost-ack"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newForkFixture(t)
 			c := f.ctrl
@@ -316,7 +329,7 @@ func TestLifecycleWorkerSilenceRetriesOnlyCurrentObservation(t *testing.T) {
 				_, err := f.pool.Exec(ctx, `UPDATE conversations.child SET status=$2 WHERE child_id=$1`, id, status)
 				ck.NoError(err)
 			}
-			if mode == "status-lag" {
+			if mode == "status-lag" || mode == "error-lag-success" {
 				setStatus(protocol.StatusIdle)
 			}
 			clk.Advance(workerSilenceLimit)
@@ -351,9 +364,18 @@ func TestLifecycleWorkerSilenceRetriesOnlyCurrentObservation(t *testing.T) {
 				ck.Len(db.ids, 2)
 				ck.Eq(db.ids[0], db.ids[1], "retry changed the idempotency key")
 			}
+			if mode == "error-lag-success" {
+				ck.True(errors.Is(db.lastErr, inbox.ErrWorkerSilenceStatusLag), "second attempt must reach real lagging DB row: %v", db.lastErr)
+				setStatus(protocol.StatusStreaming)
+				clk.Advance(workerSilenceRetryDelay)
+				ck.Len(db.ids, 3)
+				ck.Eq(db.ids[0], db.ids[2])
+				clk.Advance(3 * workerSilenceRetryDelay)
+				ck.Len(db.ids, 3)
+			}
 			pending, err = q.Pending(ctx, parent)
 			ck.NoError(err)
-			if mode == "db-error" || mode == "status-lag" {
+			if mode == "db-error" || mode == "status-lag" || mode == "error-lag-success" {
 				ck.Len(pending, 1)
 			} else {
 				ck.Empty(pending)
@@ -369,17 +391,19 @@ func TestLifecycleWorkerSilenceRetriesOnlyCurrentObservation(t *testing.T) {
 
 type workerSilenceFault struct {
 	*childstoredb.Store
-	mode string
-	ids  []string // scheduler calls are observed after FakeClock.Advance returns
+	mode    string
+	lastErr error
+	ids     []string // scheduler calls are observed after FakeClock.Advance returns
 }
 
 func (s *workerSilenceFault) QueueWorkerSilence(ctx context.Context, id, daemon, gen, notice, body string) (bool, error) {
 	s.ids = append(s.ids, notice)
 	first := len(s.ids) == 1
-	if s.mode == "persistent-error" || first && (s.mode == "db-error" || s.mode == "new-progress") {
+	if s.mode == "persistent-error" || first && (s.mode == "db-error" || s.mode == "new-progress" || s.mode == "error-lag-success") {
 		return false, errors.New("injected enqueue failure")
 	}
 	queued, err := s.Store.QueueWorkerSilence(ctx, id, daemon, gen, notice, body)
+	s.lastErr = err
 	if err == nil && first && s.mode == "lost-ack" {
 		return false, errors.New("injected lost enqueue acknowledgement")
 	}

@@ -41,6 +41,8 @@ const (
 	KindSubagent Kind = "subagents"
 	// KindHeartbeat is a periodic "still working" check-in to a parent.
 	KindHeartbeat Kind = "subagents-heartbeat"
+	// KindWorkerSilence reports a lack of observed progress, not a stopped worker.
+	KindWorkerSilence Kind = "worker-silence"
 	// KindJob reports a background bash job's exit.
 	KindJob Kind = "jobs"
 	// KindJobHandoff carries a job handoff whose MCP request was canceled.
@@ -226,6 +228,8 @@ func Label(k Kind) string {
 		return "subagent"
 	case KindHeartbeat:
 		return "heartbeat"
+	case KindWorkerSilence:
+		return "worker silence"
 	case KindJob:
 		return "job"
 	case KindJobHandoff:

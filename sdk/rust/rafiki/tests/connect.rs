@@ -999,3 +999,69 @@ async fn note_sends_both_arguments_verbatim() {
     assert_eq!(empty.child_id, "c_third");
     assert_eq!(empty.text, "");
 }
+
+#[tokio::test]
+async fn worker_silence_kind_survives_history_and_stream() {
+    let body = "No model output observed; inspect the worker before acting.";
+    let mut notice = event("parent", 1);
+    notice.payload = Some(pb::event::Payload::UserMessage(pb::UserMessage {
+        injected: vec![pb::ContentBlock {
+            index: 1,
+            injected_kind: "worker-silence".into(),
+            block: Some(pb::content_block::Block::Text(pb::TextBlock {
+                text: body.into(),
+            })),
+        }],
+        ..Default::default()
+    }));
+    let history = pb::GetHistoryResponse {
+        events: vec![notice.clone()],
+    }
+    .encode_to_vec();
+    let stub: Stub = Arc::new(move |req: Request<Incoming>| {
+        let history = history.clone();
+        Box::pin(async move {
+            assert!(req.uri().path().ends_with("/GetHistory"));
+            Ok(with_epoch(Response::new(full(history))))
+        })
+    });
+    let client = Client::new(&serve(stub).await, None).expect("history client");
+    let mut events = client
+        .get_history(&pb::GetHistoryRequest {
+            child_id: "parent".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("history reply")
+        .events;
+    assert_eq!(events.len(), 1);
+    let url = serve(stream_stub(frames_body(vec![
+        envelop(0, &notice.encode_to_vec()),
+        end_of_stream("{}"),
+    ])))
+    .await;
+    let client = Client::new(&url, None).expect("stream client");
+    let stream = client
+        .stream_events(&pb::StreamEventsRequest::default(), Duration::from_secs(5))
+        .await
+        .expect("stream_events");
+    futures_util::pin_mut!(stream);
+    events.push(stream.next().await.expect("event").expect("decoded event"));
+    assert!(stream.next().await.is_none());
+    for event in events {
+        let Some(pb::event::Payload::UserMessage(message)) = event.payload else {
+            panic!("expected user-message event");
+        };
+        assert!(message.content.is_empty());
+        assert_eq!(message.injected.len(), 1);
+        let block = &message.injected[0];
+        assert_eq!(block.injected_kind, "worker-silence");
+        assert_eq!(block.index, 1);
+        assert_eq!(
+            block.block,
+            Some(pb::content_block::Block::Text(pb::TextBlock {
+                text: body.into()
+            }))
+        );
+    }
+}

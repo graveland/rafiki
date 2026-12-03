@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"go.graveland.dev/rafiki/pkg/inject"
 )
 
 // DarajaNoticeSource separates recovery notices from executor progress
@@ -27,7 +29,7 @@ import (
 const DarajaNoticeSource = "daraja-state"
 
 // WorkerSilenceSource is a durable, prompt-only progress observation.
-const WorkerSilenceSource = "worker-silence"
+const WorkerSilenceSource = string(inject.KindWorkerSilence)
 
 // ErrWorkerSilenceStatusLag is retryable: scope and dedup passed, but the
 // working state observed by the controller is not yet visible in the row.

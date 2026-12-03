@@ -586,7 +586,9 @@ class Client:
         after_ordinal: "int | None" = None,
     ) -> "list":
         """One page of a conversation's transcript as durable events, oldest
-        first, each carrying ``ts`` (its row's created_at). The conversation is
+        first, each carrying ``ts`` (its row's created_at). Injected block
+        kinds, such as the factual ``worker-silence`` advisory, are preserved
+        as opaque strings. The conversation is
         named by a child id or directly by ``conversation_id`` (the ``id`` of a
         :meth:`list_conversations` or :meth:`conversation_search` row):
         exactly one of the two, ``ValueError`` otherwise, before any call.

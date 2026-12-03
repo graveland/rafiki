@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -18,7 +19,6 @@ import (
 
 const workerSilenceLimit = 10 * time.Minute
 const workerSilenceRetryDelay = time.Second
-const workerSilenceAttempts = 2
 
 type workerSilenceState struct {
 	mu     sync.Mutex
@@ -39,10 +39,25 @@ type workerSpell struct {
 }
 
 type silenceObservation struct {
-	at       time.Time
-	attempts int
-	ctx      context.Context
-	cancel   context.CancelFunc
+	at           time.Time
+	errorRetried bool
+	lagRetried   bool
+	ctx          context.Context
+	cancel       context.CancelFunc
+}
+
+// One retry for each failure class, at most three total attempts for one
+// observation. A later attempt in the other class cannot restore a spent slot.
+func (o *silenceObservation) takeRetry(err error) bool {
+	spent := &o.errorRetried
+	if errors.Is(err, inbox.ErrWorkerSilenceStatusLag) {
+		spent = &o.lagRetried
+	}
+	if *spent {
+		return false
+	}
+	*spent = true
+	return true
 }
 
 func (s *workerSpell) cancelObservation() bool {
@@ -212,7 +227,6 @@ func (c *Controller) checkWorkerSilence(id, parent string, s *workerSpell, ticke
 		obs = &silenceObservation{at: now, ctx: ctx, cancel: cancel}
 		s.observation = obs
 	}
-	obs.attempts++
 	noticeID := s.noticeID
 	c.workerSilence.mu.Unlock()
 
@@ -227,7 +241,7 @@ func (c *Controller) checkWorkerSilence(id, parent string, s *workerSpell, ticke
 	if c.workerSilence.spells[id] != s || s.observation != obs || s.ticket != ticket {
 		return
 	}
-	if err != nil && obs.attempts < workerSilenceAttempts && obs.ctx.Err() == nil && !c.stopping.Load() {
+	if err != nil && obs.ctx.Err() == nil && !c.stopping.Load() && obs.takeRetry(err) {
 		// The next check revalidates the actual worker, pause/reconnect, budget,
 		// and generation. Genuine progress cancels the context and this timer.
 		c.at(workerSilenceKey(id), c.now().Add(workerSilenceRetryDelay), func() { c.checkWorkerSilence(id, parent, s, ticket) })

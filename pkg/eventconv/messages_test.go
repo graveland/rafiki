@@ -11,6 +11,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/eventconv"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/store"
 
@@ -457,4 +458,17 @@ func TestUserMessageFromOrdinaryReminderStillInjected(t *testing.T) {
 	c.Require().Len(injected, 1, "the reminder is injected")
 	c.Eq("foo", injected[0].GetText().GetText(), "the body, wrapper removed")
 	c.Eq("claude-reminder", injected[0].GetInjectedKind(), "its kind rides the block")
+}
+
+func TestWorkerSilenceInjectedKindSurvivesHistorySplit(t *testing.T) {
+	ck := assert.NewAborting(t)
+	wrapped, err := inject.Render(inject.KindWorkerSilence, "No model output observed")
+	ck.NoError(err)
+	ev := eventconv.EventsFromNodes("parent", []*conv.Node{textNode(0, conv.OriginFundi, wrapped)})[0]
+	user := ev.GetUserMessage()
+	ck.Empty(user.GetContent())
+	ck.Len(user.GetInjected(), 1)
+	ck.Eq("worker-silence", user.GetInjected()[0].GetInjectedKind())
+	ck.Eq("No model output observed", user.GetInjected()[0].GetText().GetText())
+	ck.Eq("worker silence", inject.Label(inject.KindWorkerSilence))
 }

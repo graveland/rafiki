@@ -583,7 +583,7 @@ deltas, tool events, errors) keeps its emit-time `ts`. Behaviour this implies:
 text blocks nobody typed — Claude Code's `<system-reminder>` context, and the
 messages rafiki's own daemon injects. They are split out of `content` with the
 wrapper removed, and each carries `injected_kind` (pkg/inject's vocabulary:
-`jobs`, `daemon-restart`, `subagents`, `budget`, `memory`, `note`, `notify:<source>`, ...), which
+`jobs`, `daemon-restart`, `subagents`, `budget`, `memory`, `note`, `worker-silence`, `notify:<source>`, ...), which
 is what lets a client draw a restart differently from a job exit. The split is
 additive — new fields, no protocol epoch bump — so a client that ignores them
 shows the user's own text without the reminders. Every block in both lists keeps
@@ -1097,7 +1097,10 @@ queue. Enqueue failures are retried twice; live delivery needs the serving
 parent's idle/budget/lease gates, or a later resume or budget release for
 pending replay. Delivery is not guaranteed. A quiet managed Fundi or Claude worker can also
 produce at most one factual observation per turn after ten minutes without observed
-output/tool milestones while working, not a stop determination. Ordinary exit/result settlement
+output/tool milestones while working, not a stop determination. `worker-silence`
+is a durable non-steering prompt held when the parent is over budget. The daemon
+allows one retry for each failure class (enqueue error and durable status lag),
+only while the observation is current. Ordinary exit/result settlement
 is separate and describes the observed wrapper, not proof of remote stop. See
 [the coordinator notice and individual task recovery procedure](memory-lifecycle.md#assignments-on-remote-exit-and-close)
 before releasing or completing an uncertain assignment; the mutation does not

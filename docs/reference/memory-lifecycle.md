@@ -182,9 +182,10 @@ pending or unconfirmed; recipient ownership, idle, lease and budget gates
 still apply. Tool milestones are start and completion: the managed Fundi runtime
 has no trustworthy incremental tool-output event on this path, so silent tools
 can still trigger the advisory. The timer is in-memory. On an enqueue error or
-lagging persisted status, the daemon retries once after a second only while the
-same observation is current. New progress cancels the retry; there is no
-out-of-band prompt on database failure.
+lagging persisted status, the daemon allows one retry per failure class after a
+second, at most three attempts total, only while the same observation is
+current. New progress cancels a pending retry. If the retry for a class is
+exhausted, the daemon logs the failure and sends no out-of-band prompt.
 
 A silent tool or provider can be healthy; a loop emitting output may still
 be stuck. This signal does not detect script, native thread or detached job

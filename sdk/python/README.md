@@ -372,6 +372,15 @@ exchanging fields the two sides no longer agree on. The epoch is bumped on any
 wire-breaking change (see "The protocol epoch" in
 `docs/reference/control-protocol.md`); this SDK's build pins the current value.
 
+### Quiet-worker advisories
+
+`StreamEvents` and `GetHistory` preserve `worker-silence` as the injected
+block's kind, separate from user-authored content. It reports a factual
+interval without observed progress, not a death or stop determination, and
+does not reassign work. It is a durable, non-steering prompt; a budget-held
+parent receives no wake until the hold clears. Older and newer kind names
+are strings, not a closed decoder enum.
+
 ## Errors and the retry rule
 
 Every failure raises `ConnectError(code, message, status, reason)` — the code is
