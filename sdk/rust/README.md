@@ -59,7 +59,7 @@ the URL. For `http://` it is plain TCP to `addr`. A unix-socket endpoint is
 ## The token is attached in the transport
 
 Every request — unary and streaming alike — carries `Connect-Protocol-Version:
-1`, `Rafiki-Protocol: 4` and, when a token was given, `Authorization: Bearer
+1`, `Rafiki-Protocol: 5` and, when a token was given, `Authorization: Bearer
 <token>`. That happens in ONE place, the request builder both codecs go
 through, and never at an individual call site: a token attached per call is a
 token some call forgets, and the stream the cockpit holds would be the one
@@ -622,14 +622,19 @@ aws-lc-rs and native-tls.
 
 ## Control memory requests
 
+A memory key is a full dot-separated path, such as `infra.notes`. Set
+`GetMemoryRequest.path` or `PutMemoryRequest.path` to that full key. For
+moves and copies, set `from_path` and `to_path` to full keys, for example
+`infra.notes` and `infra.archive.notes`.
+
 The daemon returns `invalid_argument` for explicit memory keys, watch prefixes,
 and recall `under` filters rooted at the exact label `shared`.
 
 A put with a body over 16,384 bytes returns `InvalidArgument`; use `meta.ref`
-to point to a larger document. Puts under `child` require `child.c_<id>`,
-while reads, tree listings, and deletes still accept bare `child` and legacy
-child paths. A put updates the live row in place, clears any expiry, and
-refreshes verification. An identical put leaves the update timestamp unchanged.
+to point to a larger document. Puts under `child` require
+`child.c_<id>.<leaf>` or a deeper key. A put updates the live row in place,
+sets expiry, and refreshes verification. An identical put leaves the update
+timestamp unchanged.
 For `Client::put_memory_guarded` (`PutMemoryGuarded`), set
 `expect_memory_id: Some(row.id)` and `expect_version: Some(row.version)` in the
 `PutMemoryRequest`. A missing or replaced row returns `failed_precondition`
@@ -654,13 +659,14 @@ daemons can omit the acknowledgment even on a successful filtered request.
 Use `MoveMemoryRequest.expect_source_id: Some(id)` to refuse a
 missing or replaced source with `failed_precondition`.
 
-`Client::memory_paths_page` sends one `MemoryPathsRequest`. Paths report
-separate counts for live memories and task rows. With `children`
-and `include_memories` set, it returns up to 200 child paths and direct
-memory previews combined, paths first. Repeat the query with `page_token`
-from `next_page_token` to fetch one more page. An empty token ends the walk.
-For subtree deletion, the target child row's `memories` is the expected count,
-not the number of loaded rows. A mismatch requires fresh user confirmation.
+`Client::memory_paths_page` sends one `MemoryPathsRequest`. Set `children`
+to list immediate child nodes. Each row in `paths` reports counts at and
+below the node. `memory: true` marks a live key at the node itself, even
+when that node has descendants. Use that row's `path` to read the body with
+`GetMemory`. Repeat the query with `page_token` from `next_page_token`;
+an empty token ends the walk. For subtree deletion, use the target node's
+`memories` count, not the number of loaded rows. A mismatch requires fresh
+user confirmation.
 A timed-out page returns Connect `deadline_exceeded` with message
 `memory path page timed out`. An expired caller deadline on an unpaged
 `MemoryPathsRequest` has the same code without the page timeout message.
@@ -759,7 +765,7 @@ typed `Result<pb::*Response, Error>`:
 | `approve_memory`, `reject_memory` | Pass the reviewed row's ID, exact `i64` review generation, and both SHA-256 strings verbatim. The response's live row may be `None`. |
 | `put_project_identity` | Replace both sets of project directory/remote mappings; empty sets clear them. |
 | `list_memory_trash` | Page through owner trash, optionally filtered by batch. Timestamps remain protobuf timestamps. |
-| `restore_memory` | Set `restore_memory_request::Target::Id` or `Target::BatchId`. Selection applies to a batch; restore-as requires one row and both fields. Inspect `conflicts`: a conflicting batch restores nothing. Legacy unstamped deletions are absent from trash and return not found on restore. |
+| `restore_memory` | Set `restore_memory_request::Target::Id` or `Target::BatchId`. Selection applies to a batch; set `restore_as_path` to a full destination key when restoring one row under a different key. Inspect `conflicts`: a conflicting batch restores nothing. Legacy unstamped deletions are absent from trash and return not found on restore. |
 | `move_memory_tree` | Send source and destination, or only an inverse batch ID for undo. Inspect conflicts, count mismatch, batch ID, counts and warnings. |
 | `delete_memory_tree`, `delete_memories` | Full deletion receipts; inspect conflicts and any mismatch rather than treating a zero deletion count as success. |
 

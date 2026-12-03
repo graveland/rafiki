@@ -27,10 +27,12 @@ fn error_response(status: u16, code: Code, message: &str) -> Response<TestBody> 
         .unwrap()
 }
 
+type RecordedRequest = (String, Vec<u8>);
+
 #[derive(Default, Clone)]
 struct Wire {
     replies: Arc<Mutex<VecDeque<Response<TestBody>>>>,
-    requests: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
 }
 
 impl Wire {
@@ -133,7 +135,7 @@ async fn review_and_identity_round_trip() {
     wire.ok(pb::RejectMemoryResponse::default());
     let identity_reply = pb::PutProjectIdentityResponse {
         memory: Some(pb::MemoryRow {
-            name: "identity".into(),
+            path: "projects.demo.identity".into(),
             ..Default::default()
         }),
     };
@@ -210,8 +212,7 @@ async fn trash_restore_move_and_delete_round_trip() {
     let conflict = pb::RestoreMemoryResponse {
         conflicts: vec![pb::MemoryConflict {
             kind: pb::MemoryConflictKind::Occupied as i32,
-            path: "user.work".into(),
-            name: "note".into(),
+            path: "user.work.note".into(),
             id: "other".into(),
         }],
         ..Default::default()
@@ -221,8 +222,7 @@ async fn trash_restore_move_and_delete_round_trip() {
     let restore_batch = pb::RestoreMemoryRequest {
         target: Some(Target::BatchId("b".into())),
         selected_ids: vec!["m".into()],
-        restore_as_path: Some("user.work".into()),
-        restore_as_name: Some("new".into()),
+        restore_as_path: Some("user.work.new".into()),
     };
     let restored = pb::RestoreMemoryResponse {
         restored: 1,

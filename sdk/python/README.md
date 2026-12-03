@@ -155,17 +155,18 @@ seats = c.list_presets("review:")         # latest live row per name
 seat  = c.get_preset("review:reviewer")   # not_found raises ConnectError
 c.put_preset({"name": "review:reviewer", "kind": "fundi", "model": "...", "skills": []})
 
+# Memory keys are full dot-separated paths, such as "infra.notes".
 # Recall and memories (owner-scoped: reads and writes act as the caller's
 # owner, and a child credential is bound to its owner's rows, never an admin's).
 hits = c.recall("what did we decide", sources=["memory", "summary"])  # owner's memories + conversations
 hits = c.recall("when did we ship", since=dt, until=dt)  # datetime bounds; None = unbounded
 text = c.recall_context(hits[0].id)       # expand a "m:"/"s:"/"w:" hit id
-mem  = c.memory_get("infra", "notes")     # not_found raises ConnectError
+mem  = c.memory_get("infra.notes")     # not_found raises ConnectError
 rows = c.memory_tree("infra", depth=2, omit_body=True)  # collects all pages
 page = c.memory_tree_page("infra", limit=200, expired_only=True)
 if page.next_page_token:
     page = c.memory_tree_page("infra", limit=200, expired_only=True, page_token=page.next_page_token)
-paths = c.memory_paths("infra", depth=2)  # live-memory and task counts by path
+paths = c.memory_paths("infra", depth=2)  # subtree counts; node.memory marks a live key at that node
 
 # Watch live changes in the caller's owner tree. Omit the prefix to watch all paths.
 # Subtree deletions also reach prefixes below the deleted root.
@@ -176,12 +177,12 @@ with closing(c.watch_tree("infra")) as changes:
         print(change.op, change.path, change.name)
         break  # closing the generator cancels the stream
 # Refresh the tree after reconnecting; changes are not replayed.
-row = c.memory_put("infra", "notes", "body", meta={"tag": "x"}, expect_version=0, valid_until=dt)
-row = c.memory_edit("infra", "notes", "body", "new text")  # exact, unique match
-row = c.memory_append("infra", "notes", "a second line")
-row = c.memory_verify("infra", "notes")  # refresh verification only
-copy = c.memory_copy("infra", "notes", "infra.archive", "copy")
-row = c.memory_move("infra", "notes", "infra.archive", "notes", expect_source_id=row.id)
+row = c.memory_put("infra.notes", "body", meta={"tag": "x"}, expect_version=0, valid_until=dt)
+row = c.memory_edit("infra.notes", "body", "new text")  # exact, unique match
+row = c.memory_append("infra.notes", "a second line")
+row = c.memory_verify("infra.notes")  # refresh verification only
+copy = c.memory_copy("infra.notes", "infra.archive.copy")
+row = c.memory_move("infra.notes", "infra.archive.notes", expect_source_id=row.id)
 count = c.memory_delete_ids([copy.id])
 outcome = c.memory_delete_tree("infra.archive", expect_count=1)  # list first
 # actual_count is None on success, otherwise it is the live count (even 0).
@@ -319,8 +320,7 @@ change events.
 
 A put with a body over 16,384 bytes returns `InvalidArgument`; use `meta.ref`
 to point to a larger document. Put, move/copy destinations, and append
-creation under `child` require `child.c_<id>`. Reads, listings, deletes, edits,
-appends to existing rows, verification, and move/copy sources accept legacy paths.
+creation under `child` require `child.c_<id>.<leaf>` or a deeper key.
 Omitting both preconditions is unconditional. `expect_version=0` requires an
 unused key, and a positive version must match. Pass `expect_memory_id=row.id`
 with `expect_version=row.version` when saving a fetched row. A missing or
@@ -346,11 +346,13 @@ daemons can omit the acknowledgment even on a successful filtered request. Pages
 live, not a snapshot. A move with `expect_source_id` fails with
 `failed_precondition` rather than moving a replacement row.
 
-Use `memory_paths_page(prefix, children=True, include_memories=True)` for
-one node expansion. Append `page.paths` first, then direct previews in
-`page.memories`, up to 200 combined. Pass `page.next_page_token` only to
-request the next page; an empty token ends the walk. For subtree deletion, use the target child row's `memories` as the expected
-count, not the number of loaded rows. A mismatch requires fresh user confirmation.
+Use `memory_paths_page(prefix, children=True)` to list immediate child nodes.
+Each row in `page.paths` reports counts at and below the node. A row with
+`memory=True` is itself a live key, even if it has descendants. To read its
+body, use `memory_get(row.path)`. Repeat the query with `page.next_page_token`
+until the token is empty. For subtree deletion, use the target node's
+`memories` count, not the number of loaded rows. A mismatch requires fresh
+user confirmation.
 A timed-out page raises `ConnectError` with code `deadline_exceeded` and
 message `memory path page timed out`. An expired caller deadline on unpaged
 `memory_paths` has the same code without the page timeout message.
@@ -366,7 +368,7 @@ an unset field is `None`, which is the sentinel callers pass to mean
 stored protos, so no epoch-int arithmetic is needed on either side.
 
 The client also carries the **protocol epoch**: every request sends the
-`Rafiki-Protocol` header and every response is checked for it, so a stale daemon
+`Rafiki-Protocol: 5` header and every response is checked for it, so a stale daemon
 or a stale client fails with a clear "upgrade" message instead of silently
 exchanging fields the two sides no longer agree on. The epoch is bumped on any
 wire-breaking change (see "The protocol epoch" in
@@ -619,8 +621,9 @@ both mapping lists; pass empty lists to clear them.
 batch. Continue each listing with the returned `next_page_token` on the same
 query. Trash `deleted_at` and proposal `pending_at` use `datetime` as elsewhere
 in the SDK. `restore_memory(id=…)` targets one row; `restore_memory(batch_id=…,
-selected_ids=…)` targets an entire batch or a subset. Restore-as needs both
-`restore_as_path` and `restore_as_name` and a single target. A nonempty
+selected_ids=…)` targets an entire batch or a subset. Set `restore_as_path`
+to a full destination key, such as `infra.archive.notes`, to restore a single
+row under that key. A nonempty
 `conflicts` receipt means nothing was restored; there is no automatic retry.
 Legacy unstamped deletions are absent from trash and return not found on
 restore, including restore-as or a selection in a stamped batch.
@@ -689,7 +692,7 @@ contain the proposed text; any memory row it returns is not the proposal.
 ```python
 from rafiki import control_pb
 
-receipt = c.memory_append_result("user.auto-load", "instructions", "new instruction")
+receipt = c.memory_append_result("user.auto-load.instructions", "new instruction")
 if receipt.review_disposition == control_pb.MemoryReviewDisposition.MEMORY_REVIEW_DISPOSITION_PENDING:
     print("Saved. This entry takes effect only after the user approves it; tell the user.")
 ```

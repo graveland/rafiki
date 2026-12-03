@@ -45,13 +45,13 @@ impl Client {
         self.unary("ListConversations", req).await
     }
 
-    /// Read one path-index page without following its continuation. Set
-    /// `children` for subtree aggregates of live memories and task rows,
-    /// and `include_memories` for direct previews in the same page. Otherwise set a positive `limit` to opt
-    /// in to paging the original stored-path index. A timed-out page read
-    /// returns Connect `deadline_exceeded` with `memory path page timed out`.
-    /// An expired caller deadline on an unpaged request has the same code
-    /// without the page timeout message.
+    /// Read one page of path nodes without following its continuation.
+    /// `memory` marks a live key at that exact node; `memories` and `tasks`
+    /// count rows at or below it. Set `children` for immediate children only,
+    /// or a positive `limit` to page a depth-bounded or unlimited listing.
+    /// A timed-out page returns Connect `deadline_exceeded` with
+    /// `memory path page timed out`. An expired caller deadline on an
+    /// unpaged request has the same code without the page timeout message.
     pub async fn memory_paths_page(
         &self,
         req: &pb::MemoryPathsRequest,
@@ -138,7 +138,8 @@ impl Client {
     }
 
     /// Restore by memory ID or batch atomically. Inspect the typed conflicts
-    /// in the receipt; the call is not retried.
+    /// in the receipt; the call is not retried. `restore_as_path` is the
+    /// full destination key and requires exactly one selected memory.
     pub async fn restore_memory(
         &self,
         req: &pb::RestoreMemoryRequest,
@@ -156,7 +157,8 @@ impl Client {
     }
 
     /// Delete a subtree after confirming its count (`Some(0)` confirms zero).
-    /// Inspect `actual_count` and `conflicts` before treating it as a deletion.
+    /// Use the target node's `memories` count. Inspect `actual_count` and
+    /// `conflicts` before treating it as a deletion.
     pub async fn delete_memory_tree(
         &self,
         req: &pb::DeleteMemoryTreeRequest,
@@ -199,7 +201,8 @@ impl Client {
         self.unary("MemoryTree", req).await
     }
 
-    /// Paths rooted at the exact label `shared` are refused with `invalid_argument`.
+    /// Set `path` to the full dot-separated memory key. Paths rooted at the
+    /// exact label `shared` are refused with `invalid_argument`.
     /// Requires `expect_version`. Explicit `Some(0)` with no ID creates only.
     /// A positive version alone cannot detect replacement at the same version;
     /// also pass `expect_memory_id` to bind a write to the fetched row. An older

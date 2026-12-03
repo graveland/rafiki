@@ -64,7 +64,7 @@ async fn unary_success() {
     let (path, content_type, epoch, child_id) = &seen[0];
     assert_eq!(path, "/rafiki.v1.Control/GetHistory");
     assert_eq!(content_type, "application/proto");
-    assert_eq!(epoch, "4");
+    assert_eq!(epoch, "5");
     assert_eq!(child_id, "c_1", "the request message encodes");
 }
 
@@ -128,27 +128,31 @@ async fn list_conversations_round_trips_the_page() {
 }
 
 #[tokio::test]
-async fn memory_paths_page_round_trips_one_composite_page() {
+async fn memory_paths_page_sends_node_query() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let recorded = seen.clone();
     let stub: Stub = Arc::new(move |req: Request<Incoming>| {
         let recorded = recorded.clone();
         Box::pin(async move {
-            assert_eq!(req.uri().path(), "/rafiki.v1.Control/MemoryPaths");
+            let path = req.uri().path().to_string();
+            let epoch = header_of(&req, "rafiki-protocol");
             let body = req.into_body().collect().await.expect("request").to_bytes();
-            let request = pb::MemoryPathsRequest::decode(body).expect("request protobuf");
-            recorded.lock().expect("lock").push(request);
+            recorded.lock().expect("lock").push((path, epoch, body));
             let reply = pb::MemoryPathsResponse {
-                paths: vec![pb::MemoryPath {
-                    path: "p.a".to_string(),
-                    memories: 3,
-                    ..Default::default()
-                }],
-                memories: vec![pb::MemoryRow {
-                    path: "p".to_string(),
-                    name: "note".to_string(),
-                    ..Default::default()
-                }],
+                paths: vec![
+                    pb::MemoryPath {
+                        path: "user.work".to_string(),
+                        memory: true,
+                        memories: 3,
+                        tasks: 2,
+                        ..Default::default()
+                    },
+                    pb::MemoryPath {
+                        path: "user.other".to_string(),
+                        tasks: 1,
+                        ..Default::default()
+                    },
+                ],
                 next_page_token: "next".to_string(),
             };
             Ok(with_epoch(Response::new(full(reply.encode_to_vec()))))
@@ -157,19 +161,27 @@ async fn memory_paths_page_round_trips_one_composite_page() {
     let url = serve(stub).await;
     let client = Client::new(&url, None).expect("client");
     let request = pb::MemoryPathsRequest {
-        prefix: "p".to_string(),
+        prefix: "user".to_string(),
         children: true,
-        include_memories: true,
         limit: 2,
         page_token: "previous".to_string(),
         ..Default::default()
     };
     let page = client.memory_paths_page(&request).await.expect("page");
-    assert_eq!(page.paths[0].path, "p.a");
+    assert_eq!(page.paths.len(), 2);
+    assert_eq!(page.paths[0].path, "user.work");
+    assert!(page.paths[0].memory);
     assert_eq!(page.paths[0].memories, 3);
-    assert_eq!(page.memories[0].name, "note");
+    assert_eq!(page.paths[0].tasks, 2);
+    assert!(!page.paths[1].memory);
     assert_eq!(page.next_page_token, "next");
-    assert_eq!(*seen.lock().expect("lock"), vec![request]);
+    let seen = seen.lock().expect("lock");
+    assert_eq!(seen.len(), 1);
+    let (path, epoch, body) = &seen[0];
+    assert_eq!(path, "/rafiki.v1.Control/MemoryPaths");
+    assert_eq!(epoch.as_deref(), Some("5"));
+    // Only prefix (1), children (3), limit (4), and page token (5) are sent.
+    assert_eq!(&body[..], b"\x0a\x04user\x18\x01\x20\x02\x2a\x08previous");
 }
 
 #[tokio::test]
@@ -190,7 +202,7 @@ async fn unary_without_the_epoch_header_is_a_protocol_mismatch() {
         .expect_err("a stale daemon");
     assert!(err.is_protocol_mismatch(), "{err}");
     assert!(
-        err.message.contains("this client speaks 4"),
+        err.message.contains("this client speaks 5"),
         "our own message, not the daemon's: {}",
         err.message
     );
@@ -200,7 +212,7 @@ async fn unary_without_the_epoch_header_is_a_protocol_mismatch() {
 #[tokio::test]
 async fn the_daemons_own_protocol_mismatch_is_not_masked() {
     let daemon_message =
-        "this daemon speaks rafiki protocol 4; upgrade your rafiki client (peer sent none)";
+        "this daemon speaks rafiki protocol 5; upgrade your rafiki client (peer sent none)";
     let stub: Stub = Arc::new(move |_req: Request<Incoming>| {
         Box::pin(async move {
             // ErrorInfo{reason: "protocol_mismatch"} as a Connect error body.
@@ -581,7 +593,7 @@ async fn a_connect_error_without_the_epoch_header_is_a_protocol_mismatch() {
 /// the one behind.
 #[tokio::test]
 async fn a_newer_daemon_says_upgrade_this_client() {
-    let url = serve(fixed(200, "", Some("5"))).await;
+    let url = serve(fixed(200, "", Some("6"))).await;
     let client = Client::new(&url, None).expect("a client");
     let err = client
         .get_history(&pb::GetHistoryRequest::default())
@@ -593,7 +605,7 @@ async fn a_newer_daemon_says_upgrade_this_client() {
         "{}",
         err.message
     );
-    assert!(err.message.contains("protocol 5"), "{}", err.message);
+    assert!(err.message.contains("protocol 6"), "{}", err.message);
 }
 
 /// A unary timeout leaves the call's outcome unknown, so it is

@@ -12,7 +12,7 @@ import pytest
 
 import rafiki.client as sdk_client
 from rafiki import Client, ConnectError, RafikiMemoryReviewWarning, control_pb as pb
-from rafiki.connect import EPOCH, EPOCH_HEADER
+from rafiki.connect import EPOCH_HEADER
 
 
 @pytest.fixture
@@ -22,6 +22,7 @@ def wire(monkeypatch, request):
 
     class Stub(BaseHTTPRequestHandler):
         def do_POST(self):
+            assert self.headers[EPOCH_HEADER] == "5"
             assert self.headers["Authorization"] == f"Bearer {token}"
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append((self.path, payload))
@@ -31,7 +32,7 @@ def wire(monkeypatch, request):
                 self.close_connection = True
                 return
             self.send_response(status)
-            self.send_header(EPOCH_HEADER, EPOCH)
+            self.send_header(EPOCH_HEADER, "5")
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps(body).encode())
@@ -54,12 +55,24 @@ PENDING_SHA = "a" * 64
 LIVE_SHA = "b" * 64
 WHEN = "2026-12-02T12:13:14.125Z"
 TIME = datetime.datetime(2026, 12, 2, 12, 13, 14, 125000, tzinfo=datetime.timezone.utc)
-OCCUPIED = {"kind": "MEMORY_CONFLICT_KIND_OCCUPIED", "id": "other", "path": "user.work", "name": "note"}
+OCCUPIED = {"kind": "MEMORY_CONFLICT_KIND_OCCUPIED", "id": "other", "path": "user.work.note"}
 PROOF = dict(expect_review_generation=GEN, expect_pending_sha256=PENDING_SHA, expect_live_sha256=LIVE_SHA)
 
 
 def assert_requests(seen, expected):
     assert seen == [(f"/rafiki.v1.Control/{rpc}", request) for rpc, request in expected]
+
+
+def test_memory_paths_page_sends_node_query(wire):
+    c, seen, reply = wire
+    reply.append((200, {"paths": [{"path": "user.work", "memory": True, "memories": 3, "tasks": 2},
+                                  {"path": "user.other", "tasks": 1}], "nextPageToken": "next"}))
+    page = c.memory_paths_page("user", children=True, limit=2, page_token="previous")
+    assert page.paths == [pb.MemoryPath(path="user.work", memory=True, memories=3, tasks=2),
+                          pb.MemoryPath(path="user.other", tasks=1)]
+    assert page.next_page_token == "next"
+    assert_requests(seen, [("MemoryPaths", {"prefix": "user", "children": True,
+                                            "limit": 2, "pageToken": "previous"})])
 
 
 def test_review_and_identity_wire(wire):
@@ -70,7 +83,7 @@ def test_review_and_identity_wire(wire):
                             "pendingByKind": "MEMORY_ACTOR_KIND_CHILD_AGENT"}], "nextPageToken": "next"}),
         (200, {"batchId": "batch"}),
         (200, {}),
-        (200, {"memory": {"path": "projects.demo", "name": "identity"}}),
+        (200, {"memory": {"path": "projects.demo.identity"}}),
     ])
     page = c.list_pending_memories(limit=1, page_token="previous")
     assert page.next_page_token == "next"
@@ -82,7 +95,7 @@ def test_review_and_identity_wire(wire):
     assert c.approve_memory(row.id, **proof) == pb.ApproveMemoryResponse(batch_id="batch")
     assert c.reject_memory(row.id, **proof).memory is None
     identity = c.put_project_identity("demo", dirs=["box:/home/demo"], remotes=["team/demo"])
-    assert identity.memory.name == "identity"
+    assert identity.memory.path == "projects.demo.identity"
     expected_proof = {"id": "m", "expectReviewGeneration": str(GEN),
                       "expectPendingSha256": PENDING_SHA, "expectLiveSha256": LIVE_SHA}
     assert_requests(seen, [
@@ -113,7 +126,7 @@ def test_trash_restore_move_and_delete_wire(wire):
         c.restore_memory(id="m", batch_id="b")
     conflict = c.restore_memory(id="m")
     assert conflict.restored == 0 and conflict.conflicts == [pb.MemoryConflict.from_dict(OCCUPIED)]
-    restored = c.restore_memory(batch_id="b", selected_ids=["m"], restore_as_path="user.work", restore_as_name="new")
+    restored = c.restore_memory(batch_id="b", selected_ids=["m"], restore_as_path="user.work.new")
     assert restored == pb.RestoreMemoryResponse(restored=1, batch_id="b")
     assert c.move_memory_tree("user.work", "user.other", expect_count=0, lift_caps=False).actual_count == 0
     inverse = c.move_memory_tree(inverse_batch_id="older")
@@ -124,7 +137,7 @@ def test_trash_restore_move_and_delete_wire(wire):
     assert_requests(seen, [
         ("ListMemoryTrash", {"batchId": "b", "pageToken": "previous", "limit": 2}),
         ("RestoreMemory", {"id": "m"}),
-        ("RestoreMemory", {"batchId": "b", "selectedIds": ["m"], "restoreAsPath": "user.work", "restoreAsName": "new"}),
+        ("RestoreMemory", {"batchId": "b", "selectedIds": ["m"], "restoreAsPath": "user.work.new"}),
         ("MoveMemoryTree", {"source": "user.work", "destination": "user.other", "expectCount": "0", "liftCaps": False}),
         ("MoveMemoryTree", {"inverseBatchId": "older"}),
         ("DeleteMemoryTree", {"path": "user.work", "expectCount": 0, "liftCaps": False}),
@@ -301,41 +314,41 @@ def test_child_credential_does_not_gain_authority_from_child_profile(wire):
 
 REVIEW_REMINDER = "Saved. This entry takes effect only after the user approves it; tell the user."
 PENDING = "MEMORY_REVIEW_DISPOSITION_PENDING"
-INSTRUCTION = "user.auto-load"
-ORDINARY = "user.work"
+INSTRUCTION = "user.auto-load.m"
+ORDINARY = "user.work.m"
 PROPOSAL = "unapproved proposal text"
-KEY = {"path": INSTRUCTION, "name": "m"}
-TRANSFER = {"fromPath": ORDINARY, "fromName": "m", "toPath": INSTRUCTION, "toName": "m"}
+KEY = {"path": INSTRUCTION}
+TRANSFER = {"fromPath": ORDINARY, "toPath": INSTRUCTION}
 
 
 @pytest.mark.parametrize("full_receipt", [False, True], ids=["legacy", "receipt"])
 @pytest.mark.parametrize("outcome", ["pending", "absent", "live", "disconnect", "unavailable"])
 @pytest.mark.parametrize("verb,args,kwargs,rpc,payload,response_cls", [
-    pytest.param("put", (INSTRUCTION, "m", PROPOSAL), {"meta": {"tag": "x"}, "valid_until": TIME},
+    pytest.param("put", (INSTRUCTION, PROPOSAL), {"meta": {"tag": "x"}, "valid_until": TIME},
                  "PutMemory", {**KEY, "body": PROPOSAL, "metaJson": '{"tag": "x"}', "validUntil": "2026-12-02T12:13:14.125000Z"},
                  pb.PutMemoryResponse, id="put"),
-    pytest.param("put", (INSTRUCTION, "m", PROPOSAL), {"expect_version": 0},
+    pytest.param("put", (INSTRUCTION, PROPOSAL), {"expect_version": 0},
                  "PutMemoryGuarded", {**KEY, "body": PROPOSAL, "expectVersion": "0"},
                  pb.PutMemoryResponse, id="put-guarded-create"),
-    pytest.param("put", (INSTRUCTION, "m", PROPOSAL), {"expect_version": GEN},
+    pytest.param("put", (INSTRUCTION, PROPOSAL), {"expect_version": GEN},
                  "PutMemoryGuarded", {**KEY, "body": PROPOSAL, "expectVersion": str(GEN)},
                  pb.PutMemoryResponse, id="put-version-only"),
-    pytest.param("put", (INSTRUCTION, "m", PROPOSAL), {"expect_version": GEN, "expect_memory_id": "id"},
+    pytest.param("put", (INSTRUCTION, PROPOSAL), {"expect_version": GEN, "expect_memory_id": "id"},
                  "PutMemoryGuarded", {**KEY, "body": PROPOSAL, "expectVersion": str(GEN), "expectMemoryId": "id"},
                  pb.PutMemoryResponse, id="put-guarded-update"),
-    pytest.param("edit", (INSTRUCTION, "m", "old", PROPOSAL), {},
+    pytest.param("edit", (INSTRUCTION, "old", PROPOSAL), {},
                  "EditMemory", {**KEY, "oldString": "old", "newString": PROPOSAL},
                  pb.EditMemoryResponse, id="edit"),
-    pytest.param("append", (INSTRUCTION, "m", PROPOSAL), {},
+    pytest.param("append", (INSTRUCTION, PROPOSAL), {},
                  "AppendMemory", {**KEY, "text": PROPOSAL}, pb.AppendMemoryResponse, id="append"),
-    pytest.param("delete", (INSTRUCTION, "m"), {}, "DeleteMemory", KEY, pb.DeleteMemoryResponse, id="delete"),
-    pytest.param("move", (ORDINARY, "m", INSTRUCTION, "m"), {"expect_source_id": "id"},
+    pytest.param("delete", (INSTRUCTION,), {}, "DeleteMemory", KEY, pb.DeleteMemoryResponse, id="delete"),
+    pytest.param("move", (ORDINARY, INSTRUCTION), {"expect_source_id": "id"},
                  "MoveMemory", {**TRANSFER, "expectSourceId": "id"}, pb.MoveMemoryResponse, id="move-in"),
-    pytest.param("move", (ORDINARY, "m", INSTRUCTION, "m"), {},
+    pytest.param("move", (ORDINARY, INSTRUCTION), {},
                  "MoveMemory", TRANSFER, pb.MoveMemoryResponse, id="move-unguarded"),
-    pytest.param("copy", (ORDINARY, "m", INSTRUCTION, "m"), {},
+    pytest.param("copy", (ORDINARY, INSTRUCTION), {},
                  "CopyMemory", TRANSFER, pb.CopyMemoryResponse, id="copy-in"),
-    pytest.param("copy", (INSTRUCTION, "m", ORDINARY, "m"), {},
+    pytest.param("copy", (INSTRUCTION, ORDINARY), {},
                  "CopyMemory", {**TRANSFER, "fromPath": INSTRUCTION, "toPath": ORDINARY},
                  pb.CopyMemoryResponse, id="copy-out"),
 ])
@@ -351,7 +364,7 @@ def test_memory_mutation_receipts(wire, verb, args, kwargs, rpc, payload, respon
     body, expected = {}, {}
     row = None
     if verb != "delete":
-        live = {"id": "id", "path": payload.get("toPath", INSTRUCTION), "name": "m", "body": "live text"}
+        live = {"id": "id", "path": payload.get("toPath", INSTRUCTION), "body": "live text"}
         body["memory"] = live
         row = expected["memory"] = pb.MemoryRow.from_dict(live)
     if disposition is not None:
@@ -393,7 +406,7 @@ def test_guarded_put_does_not_fall_back_on_old_daemon(wire, method):
     c, seen, reply = wire
     reply.append((404, {"code": "unimplemented", "message": "unknown procedure"}))
     with pytest.raises(ConnectError) as exc:
-        getattr(c, method)(INSTRUCTION, "m", PROPOSAL, expect_version=0)
+        getattr(c, method)(INSTRUCTION, PROPOSAL, expect_version=0)
     assert exc.value.code == "unimplemented"
     assert_requests(seen, [("PutMemoryGuarded", {**KEY, "body": PROPOSAL, "expectVersion": "0"})])
 
@@ -403,7 +416,7 @@ def test_legacy_pending_warning_does_not_echo_caller_source(wire):
     reply.append((200, {"reviewDisposition": PENDING}))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", RafikiMemoryReviewWarning)
-        assert c.memory_append(INSTRUCTION, "m", "literal private proposal") is None
+        assert c.memory_append(INSTRUCTION, "literal private proposal") is None
     warning, = caught
     rendered = warnings.formatwarning(warning.message, warning.category, warning.filename, warning.lineno)
     assert f"RafikiMemoryReviewWarning: {REVIEW_REMINDER}" in rendered
@@ -419,20 +432,20 @@ def test_default_review_warning_filter_shows_first_pending_call_per_verb(wire, m
     with monkeypatch.context() as patch, warnings.catch_warnings(record=True) as caught:
         patch.setattr(sdk_client, "__warningregistry__", {}, raising=False)
         warnings.simplefilter("default", RafikiMemoryReviewWarning)
-        c.memory_put(INSTRUCTION, "m1", PROPOSAL)
+        c.memory_put("user.auto-load.m1", PROPOSAL)
         assert len(caught) == 1
-        c.memory_put(INSTRUCTION, "m2", PROPOSAL, expect_version=0)
+        c.memory_put("user.auto-load.m2", PROPOSAL, expect_version=0)
         assert len(caught) == 1
-        c.memory_append(INSTRUCTION, "m3", PROPOSAL)
+        c.memory_append("user.auto-load.m3", PROPOSAL)
         assert len(caught) == 2
-        c.memory_append(INSTRUCTION, "m4", PROPOSAL)
+        c.memory_append("user.auto-load.m4", PROPOSAL)
         assert len(caught) == 2
     assert [(w.category, str(w.message)) for w in caught] == [(RafikiMemoryReviewWarning, REVIEW_REMINDER)] * 2
     assert_requests(seen, [
-        ("PutMemory", {**KEY, "name": "m1", "body": PROPOSAL}),
-        ("PutMemoryGuarded", {**KEY, "name": "m2", "body": PROPOSAL, "expectVersion": "0"}),
-        ("AppendMemory", {**KEY, "name": "m3", "text": PROPOSAL}),
-        ("AppendMemory", {**KEY, "name": "m4", "text": PROPOSAL}),
+        ("PutMemory", {"path": "user.auto-load.m1", "body": PROPOSAL}),
+        ("PutMemoryGuarded", {"path": "user.auto-load.m2", "body": PROPOSAL, "expectVersion": "0"}),
+        ("AppendMemory", {"path": "user.auto-load.m3", "text": PROPOSAL}),
+        ("AppendMemory", {"path": "user.auto-load.m4", "text": PROPOSAL}),
     ])
 
 
@@ -442,18 +455,18 @@ def test_warning_filter_error_is_after_the_mutation(wire):
     with warnings.catch_warnings():
         warnings.simplefilter("error", RafikiMemoryReviewWarning)
         with pytest.raises(RafikiMemoryReviewWarning) as exc:
-            c.memory_delete(INSTRUCTION, "m")
+            c.memory_delete(INSTRUCTION)
         assert str(exc.value) == REVIEW_REMINDER
         assert_requests(seen, [("DeleteMemory", KEY)])
-        receipt = c.memory_delete_result(INSTRUCTION, "m2")
+        receipt = c.memory_delete_result("user.auto-load.m2")
         assert receipt.review_disposition == PENDING
-    assert_requests(seen, [("DeleteMemory", KEY), ("DeleteMemory", {**KEY, "name": "m2"})])
+    assert_requests(seen, [("DeleteMemory", KEY), ("DeleteMemory", {"path": "user.auto-load.m2"})])
 
 
 # Pin the same single-attempt behavior for the remaining SDK memory writes.
 @pytest.mark.parametrize("failure", ["disconnect", "unavailable"])
 @pytest.mark.parametrize("invoke,probes,rpc", [
-    pytest.param(lambda c: c.memory_verify("user.work", "m"), (), "VerifyMemory", id="verify"),
+    pytest.param(lambda c: c.memory_verify(ORDINARY), (), "VerifyMemory", id="verify"),
     pytest.param(lambda c: c.approve_memory("m", **PROOF), (), "ApproveMemory", id="approve"),
     pytest.param(lambda c: c.reject_memory("m", **PROOF), (), "RejectMemory", id="reject"),
     pytest.param(lambda c: c.put_project_identity("demo", dirs=[], remotes=[]), (), "PutProjectIdentity", id="put-identity"),
@@ -496,7 +509,7 @@ def test_direct_lifecycle_reads_surface_unwired_once(wire, method, rpc):
 
 @pytest.mark.parametrize("reason,invoke,rpc", [
     ("memory_stale_review", lambda c: c.approve_memory("m", **PROOF), "ApproveMemory"),
-    ("memory_pending_locked", lambda c: c.memory_append("user.work", "m", "more"), "AppendMemory"),
+    ("memory_pending_locked", lambda c: c.memory_append(ORDINARY, "more"), "AppendMemory"),
     ("memory_lifecycle_conflict", lambda c: c.restore_memory(id="m"), "RestoreMemory"),
 ])
 def test_lifecycle_failure_reads_error_info_not_message(wire, reason, invoke, rpc):

@@ -1028,10 +1028,10 @@ class Client:
         req = _gen.control_pb.ListLedgersRequest(under=under)
         return self._call("ListLedgers", req, _gen.control_pb.ListLedgersResponse).ledgers
 
-    def memory_get(self, path: str, name: str) -> _gen.control_pb.MemoryRow:
-        """One of the caller's saved memories; an unknown path/name raises
+    def memory_get(self, path: str) -> _gen.control_pb.MemoryRow:
+        """One of the caller's saved memories; an unknown key raises
         ConnectError not_found. Does not refresh its stored read timestamp."""
-        req = _gen.control_pb.GetMemoryRequest(path=path, name=name)
+        req = _gen.control_pb.GetMemoryRequest(path=path)
         return self._call("GetMemory", req, _gen.control_pb.GetMemoryResponse).memory
 
     def watch_tree(self, prefix: str = "") -> "Iterator[_gen.control_pb.TreeChange]":
@@ -1132,17 +1132,17 @@ class Client:
             token = page.next_page_token
 
     def memory_put(
-        self, path: str, name: str, body: str, meta=None, *,
+        self, path: str, body: str, meta=None, *,
         expect_version: "int | None" = None,
         expect_memory_id: "str | None" = None,
         valid_until: "datetime.datetime | None" = None,
     ) -> _gen.control_pb.MemoryRow:
-        """Save or replace a memory at ``(path, name)`` under the caller's
+        """Save or replace a memory at the full key ``path`` under the caller's
         owner. ``meta`` is any JSON-serialisable object (default ``{}``).
         A body over 16,384 bytes returns InvalidArgument. Use ``meta["ref"]``
         to point to a larger document. Paths rooted at ``shared`` return
         ``invalid_argument``. Puts under ``child`` require
-        ``child.c_<id>``; reads, listings, and deletes accept legacy paths.
+        ``child.c_<id>.<leaf>`` or a deeper key.
         A put replaces the live row in place, sets expiry (None clears it), and refreshes
         verification. An identical put leaves the update timestamp unchanged.
         Pass ``expect_memory_id`` with the read version to refuse a missing or
@@ -1152,21 +1152,21 @@ class Client:
         falling back on older daemons; the guarded RPC requires a version.
         Use :meth:`memory_put_result` to inspect the review disposition."""
         result = self.memory_put_result(
-            path, name, body, meta, expect_version=expect_version,
+            path, body, meta, expect_version=expect_version,
             expect_memory_id=expect_memory_id, valid_until=valid_until,
         )
         _warn_if_memory_pending(result.review_disposition)
         return result.memory
 
     def memory_put_result(
-        self, path: str, name: str, body: str, meta=None, *,
+        self, path: str, body: str, meta=None, *,
         expect_version: "int | None" = None,
         expect_memory_id: "str | None" = None,
         valid_until: "datetime.datetime | None" = None,
     ) -> _gen.control_pb.PutMemoryResponse:
         """Save as in :meth:`memory_put`, returning the full receipt without a warning."""
         req = _gen.control_pb.PutMemoryRequest(
-            path=path, name=name, body=body, meta_json="" if meta is None else json.dumps(meta),
+            path=path, body=body, meta_json="" if meta is None else json.dumps(meta),
             expect_version=expect_version, expect_memory_id=expect_memory_id, valid_until=valid_until,
         )
         method = "PutMemory"
@@ -1174,60 +1174,60 @@ class Client:
             method = "PutMemoryGuarded"
         return self._call_memory_once(method, req, _gen.control_pb.PutMemoryResponse)
 
-    def memory_delete(self, path: str, name: str) -> None:
+    def memory_delete(self, path: str) -> None:
         """Tombstone one of the caller's memories.
 
         Use :meth:`memory_delete_result` to inspect the review disposition.
         """
-        result = self.memory_delete_result(path, name)
+        result = self.memory_delete_result(path)
         _warn_if_memory_pending(result.review_disposition)
 
     def memory_delete_result(
-        self, path: str, name: str,
+        self, path: str,
     ) -> _gen.control_pb.DeleteMemoryResponse:
         """Mutate as in :meth:`memory_delete`, returning the full receipt without a warning."""
-        req = _gen.control_pb.DeleteMemoryRequest(path=path, name=name)
+        req = _gen.control_pb.DeleteMemoryRequest(path=path)
         return self._call_memory_once("DeleteMemory", req, _gen.control_pb.DeleteMemoryResponse)
 
-    def memory_edit(self, path: str, name: str, old_string: str, new_string: str) -> _gen.control_pb.MemoryRow:
+    def memory_edit(self, path: str, old_string: str, new_string: str) -> _gen.control_pb.MemoryRow:
         """Replace one exact, unique substring atomically.
 
         Use :meth:`memory_edit_result` to inspect the review disposition.
         """
-        result = self.memory_edit_result(path, name, old_string, new_string)
+        result = self.memory_edit_result(path, old_string, new_string)
         _warn_if_memory_pending(result.review_disposition)
         return result.memory
 
     def memory_edit_result(
-        self, path: str, name: str, old_string: str, new_string: str,
+        self, path: str, old_string: str, new_string: str,
     ) -> _gen.control_pb.EditMemoryResponse:
         """Mutate as in :meth:`memory_edit`, returning the full receipt without a warning."""
-        req = _gen.control_pb.EditMemoryRequest(path=path, name=name, old_string=old_string, new_string=new_string)
+        req = _gen.control_pb.EditMemoryRequest(path=path, old_string=old_string, new_string=new_string)
         return self._call_memory_once("EditMemory", req, _gen.control_pb.EditMemoryResponse)
 
-    def memory_append(self, path: str, name: str, text: str) -> _gen.control_pb.MemoryRow:
+    def memory_append(self, path: str, text: str) -> _gen.control_pb.MemoryRow:
         """Append text atomically, creating the memory if absent.
 
         Use :meth:`memory_append_result` to inspect the review disposition.
         """
-        result = self.memory_append_result(path, name, text)
+        result = self.memory_append_result(path, text)
         _warn_if_memory_pending(result.review_disposition)
         return result.memory
 
     def memory_append_result(
-        self, path: str, name: str, text: str,
+        self, path: str, text: str,
     ) -> _gen.control_pb.AppendMemoryResponse:
         """Mutate as in :meth:`memory_append`, returning the full receipt without a warning."""
-        req = _gen.control_pb.AppendMemoryRequest(path=path, name=name, text=text)
+        req = _gen.control_pb.AppendMemoryRequest(path=path, text=text)
         return self._call_memory_once("AppendMemory", req, _gen.control_pb.AppendMemoryResponse)
 
-    def memory_verify(self, path: str, name: str) -> _gen.control_pb.MemoryRow:
+    def memory_verify(self, path: str) -> _gen.control_pb.MemoryRow:
         """Refresh verification without changing the body or version."""
-        req = _gen.control_pb.VerifyMemoryRequest(path=path, name=name)
+        req = _gen.control_pb.VerifyMemoryRequest(path=path)
         return self._call_memory_once("VerifyMemory", req, _gen.control_pb.VerifyMemoryResponse).memory
 
     def memory_paths(self, prefix: str = "", *, depth: int = 0) -> "list[_gen.control_pb.MemoryPath]":
-        """List stored paths with counts of live memories and task rows under ``prefix``.
+        """List nodes under ``prefix`` with live memory and task counts for each subtree.
 
         An expired caller deadline returns ``deadline_exceeded`` without a
         page timeout message.
@@ -1237,60 +1237,60 @@ class Client:
 
     def memory_paths_page(
         self, prefix: str = "", *, depth: int = 0, children: bool = False,
-        include_memories: bool = False, limit: int = 200, page_token: str = "",
+        limit: int = 200, page_token: str = "",
     ) -> _gen.control_pb.MemoryPathsResponse:
         """Fetch one page, never automatically following the token.
 
-        ``children=True`` groups immediate child paths and counts live memories
-        and task rows separately across each subtree. With ``include_memories=True``, direct memory
-        previews follow the paths in the same page. Pass ``next_page_token``
-        to fetch another page. An empty token means there is no next page.
+        Each row is a path node: ``memory`` marks a live key at that exact
+        node, and ``memories`` and ``tasks`` count rows at or below it.
+        ``children=True`` lists only immediate children. Pass
+        ``next_page_token`` to continue; an empty token ends the listing.
         A page read that times out raises ``ConnectError`` with code
         ``deadline_exceeded`` and message ``memory path page timed out``.
         """
         req = _gen.control_pb.MemoryPathsRequest(
-            prefix=prefix, depth=depth, children=children, include_memories=include_memories,
+            prefix=prefix, depth=depth, children=children,
             limit=200 if limit == 0 else limit, page_token=page_token,
         )
         return self._call("MemoryPaths", req, _gen.control_pb.MemoryPathsResponse)
 
     def memory_move(
-        self, from_path: str, from_name: str, to_path: str, to_name: str,
+        self, from_path: str, to_path: str,
         *, expect_source_id: "str | None" = None,
     ) -> _gen.control_pb.MemoryRow:
         """Move a memory to an unused destination, optionally guarding its source UUID.
 
         Use :meth:`memory_move_result` to inspect the review disposition.
         """
-        result = self.memory_move_result(from_path, from_name, to_path, to_name, expect_source_id=expect_source_id)
+        result = self.memory_move_result(from_path, to_path, expect_source_id=expect_source_id)
         _warn_if_memory_pending(result.review_disposition)
         return result.memory
 
     def memory_move_result(
-        self, from_path: str, from_name: str, to_path: str, to_name: str,
+        self, from_path: str, to_path: str,
         *, expect_source_id: "str | None" = None,
     ) -> _gen.control_pb.MoveMemoryResponse:
         """Move as in :meth:`memory_move`, returning the full receipt without a warning."""
         req = _gen.control_pb.MoveMemoryRequest(
-            from_path=from_path, from_name=from_name, to_path=to_path, to_name=to_name,
+            from_path=from_path, to_path=to_path,
             expect_source_id=expect_source_id,
         )
         return self._call_memory_once("MoveMemory", req, _gen.control_pb.MoveMemoryResponse)
 
-    def memory_copy(self, from_path: str, from_name: str, to_path: str, to_name: str) -> _gen.control_pb.MemoryRow:
+    def memory_copy(self, from_path: str, to_path: str) -> _gen.control_pb.MemoryRow:
         """Copy a memory to an unused destination.
 
         Use :meth:`memory_copy_result` to inspect the review disposition.
         """
-        result = self.memory_copy_result(from_path, from_name, to_path, to_name)
+        result = self.memory_copy_result(from_path, to_path)
         _warn_if_memory_pending(result.review_disposition)
         return result.memory
 
     def memory_copy_result(
-        self, from_path: str, from_name: str, to_path: str, to_name: str,
+        self, from_path: str, to_path: str,
     ) -> _gen.control_pb.CopyMemoryResponse:
         """Mutate as in :meth:`memory_copy`, returning the full receipt without a warning."""
-        req = _gen.control_pb.CopyMemoryRequest(from_path=from_path, from_name=from_name, to_path=to_path, to_name=to_name)
+        req = _gen.control_pb.CopyMemoryRequest(from_path=from_path, to_path=to_path)
         return self._call_memory_once("CopyMemory", req, _gen.control_pb.CopyMemoryResponse)
 
     def memory_delete_tree(
@@ -1298,7 +1298,7 @@ class Client:
     ) -> _gen.control_pb.DeleteMemoryTreeResponse:
         """Tombstone a subtree after confirming its live count (including zero).
 
-        Use the target child row's aggregate from ``memory_paths_page(children=True)``.
+        Use the target node's ``memories`` count, not a sum of descendant counts.
         Inspect ``actual_count`` (None when absent) and ``conflicts`` before
         treating the receipt as a deletion. Only named humans may lift caps.
         """
@@ -1369,19 +1369,19 @@ class Client:
 
     def restore_memory(
         self, *, id: str | None = None, batch_id: str | None = None,
-        selected_ids: Iterable[str] = (), restore_as_path: str | None = None, restore_as_name: str | None = None,
+        selected_ids: Iterable[str] = (), restore_as_path: str | None = None,
     ) -> _gen.control_pb.RestoreMemoryResponse:
         """Restore a memory or batch atomically; return any conflicts without retrying.
 
         Choose exactly one target. Selection applies only to batches; an
-        empty selection restores the whole batch. Restore-as must give both
-        path and name and target only one memory.
+        empty selection restores the whole batch. ``restore_as_path`` is the
+        full destination key and requires exactly one selected memory.
         """
         if (id is None) == (batch_id is None):
             raise ValueError("restore requires exactly one of id and batch_id")
         req = _gen.control_pb.RestoreMemoryRequest(
             id=id, batch_id=batch_id, selected_ids=list(selected_ids),
-            restore_as_path=restore_as_path, restore_as_name=restore_as_name,
+            restore_as_path=restore_as_path,
         )
         return self._call_memory_once("RestoreMemory", req, _gen.control_pb.RestoreMemoryResponse)
 
