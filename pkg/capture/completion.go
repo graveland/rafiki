@@ -106,6 +106,13 @@ func (s *CaptureStore) CompleteCapturedTurn(ctx context.Context, c TurnCompletio
 		}
 	}
 
+	// Keep the window open across the entire append transaction and its
+	// retries, not just across the Finalize hook. A commit the server finishes
+	// after this call has returned is outside the window; the cache's expiry
+	// bounds that case.
+	if s.usageWrite != nil {
+		defer s.usageWrite(c.ConversationID)()
+	}
 	err = retryDB(ctx, "completeCapturedTurn", func(ctx context.Context) error {
 		h := s.handle(c.ConversationID)
 		plan := conv.Append{ParentID: emptyParent}
@@ -168,11 +175,11 @@ func (s *CaptureStore) CompleteCapturedTurn(ctx context.Context, c TurnCompletio
         response_message_id=NULLIF($13,''), thread_id=$14::uuid,
         request_head_id=$15::uuid, response_ordinal=$16,
         prefix_content=CASE WHEN $17 THEN $18::jsonb ELSE prefix_content END, cache_breakpoints=$19
-    WHERE id=$1::uuid AND created_at=$2 AND status <> 'complete'`,
+    WHERE id=$1::uuid AND created_at=$2 AND status <> 'complete' AND conversation_id=$20::uuid`,
 				c.TurnID, c.CreatedAt, nullifyBytes(conv.StorableJSON(c.Response)), nullify(c.StopReason), nullify(c.Upstream),
 				c.InputTokens, c.OutputTokens, c.CacheReadTokens, c.CacheCreationTokens, c.LatencyMS, c.Model,
 				nullify(c.ServedProvider), chainKey, nullUUID(threadID), head, respOrd, changed,
-				conv.StorableJSON(envelope), bps)
+				conv.StorableJSON(envelope), bps, c.ConversationID)
 			if err != nil {
 				return err
 			}
@@ -279,15 +286,19 @@ func (s *CaptureStore) turnCompleted(ctx context.Context, turnID string, created
 // saw an error on the way back, so the call IS recorded and downgrading it would
 // produce the very disagreement this rewrite exists to prevent.
 func (s *CaptureStore) FailCompletedTurn(ctx context.Context, r TurnResult, errMsg string) error {
+	if s.usageWrite != nil {
+		defer s.usageWrite(r.ConversationID)()
+	}
 	return retryDB(ctx, "failCompletedTurn", func(ctx context.Context) error {
 		tag, err := s.pool.Exec(ctx, `UPDATE conversations.conversation_turn SET
         status='error', error=$3, stop_reason=$4, upstream=$5,
         input_tokens=$6, output_tokens=$7, cache_read_tokens=$8, cache_creation_tokens=$9, latency_ms=$10,
         model=COALESCE(NULLIF($11,''), model), served_provider=$12
-    WHERE id=$1::uuid AND created_at=$2 AND status <> 'complete'`,
+    WHERE id=$1::uuid AND created_at=$2 AND status <> 'complete'
+      AND ($13::uuid IS NULL OR conversation_id=$13::uuid)`,
 			r.TurnID, r.CreatedAt, errMsg, nullify(r.StopReason), nullify(r.Upstream),
 			r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheCreationTokens, r.LatencyMS, r.Model,
-			nullify(r.ServedProvider))
+			nullify(r.ServedProvider), nullUUID(r.ConversationID))
 		if err != nil {
 			return err
 		}

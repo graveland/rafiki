@@ -221,6 +221,9 @@ type faceOptions struct {
 	// with every in-daemon llm.Client and the capture store so a node one of
 	// them appends is cached for all. Nil = each builds its own (tests).
 	ConvStore *conv.Store
+
+	// UsageWrite is shared by HTTP capture and the face's internal LLM client.
+	UsageWrite capture.UsageWriteHook
 }
 
 // startProxyFace binds the proxy face and serves it.
@@ -279,7 +282,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 
 	var captureStore *capture.CaptureStore
 	if pool != nil {
-		captureStore = capture.NewCaptureStore(pool)
+		captureStore = capture.NewCaptureStore(pool).WithUsageWriteHook(opts.UsageWrite)
 		if convs != nil {
 			captureStore = captureStore.WithConv(convs)
 		}
@@ -298,7 +301,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 		llmOpts = append(llmOpts, llm.WithCatalog(opts.Catalog))
 	}
 	if pool != nil {
-		llmOpts = append(llmOpts, llm.WithStore(pool))
+		llmOpts = append(llmOpts, llm.WithStore(pool), llm.WithUsageWriteHook(opts.UsageWrite))
 	}
 	if convs != nil {
 		llmOpts = append(llmOpts, llm.WithConvStore(convs))

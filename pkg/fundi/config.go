@@ -10,6 +10,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"go.graveland.dev/rafiki/pkg/agentloop"
+	"go.graveland.dev/rafiki/pkg/capture"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -192,6 +193,9 @@ type Config struct {
 	// cache to share) does. That nil is honoured by OMITTING the option below,
 	// never by passing it to llm.WithConvStore, which refuses nil outright.
 	ConvStore *conv.Store
+
+	// UsageWrite observes the child's Postgres turn writes; nil for standalone callers.
+	UsageWrite capture.UsageWriteHook
 
 	// LLMErrors, when non-nil, is told about every failed upstream call the
 	// engine's llm.Client makes (llm.WithErrorObserver). The daemon uses it to
@@ -553,6 +557,9 @@ func (c Config) clientOptions() ([]llm.ClientOption, error) {
 	// llm.WithConvStore(nil) is a programming error, not "use the default".
 	if c.ConvStore != nil {
 		opts = append(opts, llm.WithConvStore(c.ConvStore))
+	}
+	if c.UsageWrite != nil {
+		opts = append(opts, llm.WithUsageWriteHook(c.UsageWrite))
 	}
 	if c.LLMErrors != nil {
 		opts = append(opts, llm.WithErrorObserver(c.LLMErrors))

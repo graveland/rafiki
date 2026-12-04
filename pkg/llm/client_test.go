@@ -715,3 +715,37 @@ func TestFallbackFailureIsNotAttributedToThePin(t *testing.T) {
 		t.Errorf("PinFor = (%q, %v), want (deepinfra, true): one transient is not a ban", slug, ok)
 	}
 }
+
+// WithUsageWriteHook must reach the client's capture store: every usage write
+// a Send makes (the turn intent and its completion) opens a window keyed by
+// the conversation, and closes it.
+func TestUsageWriteHookBracketsSendCapture(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	pool := convTestPool(t)
+	ctx := context.Background()
+
+	sender := &scriptedSender{scripts: []func(*msg.Request) (*msg.Response, error){
+		func(*msg.Request) (*msg.Response, error) {
+			return cannedMessage(usageJSON("gpt-6.1-sol")), nil
+		},
+	}}
+	var opened, closed []string
+	c, err := NewClient(
+		WithProviders(responsesProviderSet(t)),
+		WithProviderSender("oa", sender),
+		WithStore(pool),
+		WithUsageWriteHook(func(id string) func() {
+			opened = append(opened, id)
+			return func() { closed = append(closed, id) }
+		}),
+		WithLogger(testLogger(t)),
+	)
+	ck.Require().NoError(err)
+	conv, err := c.Conversation(ctx, NewConversation("", "test"), Model("oa/gpt-6.1-sol"))
+	ck.Require().NoError(err, "Conversation")
+	if _, err := conv.Send(ctx, UserText("hi")); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	ck.EqDeep([]string{conv.ID, conv.ID}, opened, "turn intent and completion each open a window for the conversation")
+	ck.EqDeep(opened, closed, "every window is closed")
+}

@@ -63,7 +63,7 @@ type ConversationUsage struct {
 }
 
 // UsageByConversation returns the selected conversations' token sums per
-// (conversation, model), unpriced, in one round trip.
+// (conversation, model), unpriced, in a single database snapshot.
 //
 // This is the raw form of CostsByConversation: one row per conversation per
 // model, so a caller can price each conversation separately, sum a subtree, or
@@ -73,6 +73,10 @@ type ConversationUsage struct {
 func (i *Insights) UsageByConversation(ctx context.Context, sel SubtreeSelector) ([]ConversationUsage, error) {
 	if sel.empty() {
 		return nil, nil
+	}
+
+	if i.usage != nil {
+		return i.cachedUsage(ctx, sel)
 	}
 
 	// uuidsOnly, same as CostsByConversation: $1::uuid[] rejects the whole

@@ -199,7 +199,7 @@ func (c *Client) parkSend(ctx context.Context, span trace.Span, meta SendMeta, p
 	setUsageAttrs(span, resp)
 	warnNewExt(c.logger, resp)
 	if ref.capturing {
-		c.completeTurn(ctx, ref.turnID, ref.createdAt, resp, p.primary, latency)
+		c.completeTurn(ctx, ref, resp, p.primary, latency)
 	}
 	c.recordRawTrace(ctx, meta, ref.turnID, p.req, resp, 200, p.primary, latency, nil, hdrs)
 	return resp, nil

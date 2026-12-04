@@ -49,6 +49,7 @@ type Pricer func(model string) (routing.ModelPricing, bool)
 type Insights struct {
 	pool   *pgxpool.Pool
 	pricer Pricer
+	usage  *UsageCache
 }
 
 // New returns an Insights backed by pool. It is unpriced until WithPricer is set.

@@ -139,12 +139,6 @@ type Controller struct {
 	// budget.
 	lineage childstore.LineageSource
 
-	// closedUsage memoises the usage rows of a CLOSED lineage member, keyed by
-	// child id. A closed child never changes, so subtree spend reads it once
-	// instead of re-querying a subtree's closed members on every sweep and every
-	// list. Never filled for an open member — see usageForMembers.
-	closedUsage closedUsageMemo
-
 	// forks is the child store's fork view: the durable row (closed children
 	// included) a fork or a tag reads a source's owner, kind and conversation
 	// from, and the parent chain ancestorsOf walks. Wired once at startup from
@@ -478,7 +472,8 @@ type Controller struct {
 	// than *insights.Insights so the admission logic is testable without a
 	// database — the number's correctness is insights' problem, what the
 	// controller does with it is this package's.
-	coster subtreeCoster
+	coster     subtreeCoster
+	usageCache *insights.UsageCache
 
 	// breaches bounds the budget sweep to one steer per breach.
 	breaches     budgetBreaches
@@ -795,7 +790,7 @@ func (c *Controller) SetCatalog(cat *routing.ModelCatalog) {
 		// own turn_end stream, even though every turn was captured. Priced here
 		// rather than in NewController because the catalog does not exist yet.
 		if c.pool != nil {
-			c.coster = insights.New(c.pool).WithPricer(catalogPricer(cat, c.providers))
+			c.coster = c.newCoster()
 		}
 	}
 }

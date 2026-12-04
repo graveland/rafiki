@@ -190,9 +190,7 @@ func (c *Controller) checkConcurrency(req protocol.SpawnRequest) error {
 // from insights.
 type subtreeCoster interface {
 	// UsageByConversation returns the selection's token sums per (conversation,
-	// model), unpriced, in one round trip. Subtree spend reads it rather than a
-	// pre-priced total so a closed member's rows can be memoised and the union
-	// priced once.
+	// model), unpriced. Display and budgets price the same cached token counts.
 	UsageByConversation(ctx context.Context, sel insights.SubtreeSelector) ([]insights.ConversationUsage, error)
 	// PriceUsage prices those rows through the SAME pricer this coster prices
 	// its SQL rollups with, so "what does this subtree cost" cannot acquire a

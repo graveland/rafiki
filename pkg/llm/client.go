@@ -64,8 +64,9 @@ type Client struct {
 	routingSource func() routing.Spec
 	modelGate     *ModelGate
 
-	rawTrace rawTraceRecorder       // nil when disabled
-	guard    *routing.ProviderGuard // nil = disabled (RAFIKI_PROVIDER_GUARD=off)
+	usageWrite capture.UsageWriteHook
+	rawTrace   rawTraceRecorder       // nil when disabled
+	guard      *routing.ProviderGuard // nil = disabled (RAFIKI_PROVIDER_GUARD=off)
 
 	// spanParent, when non-nil, supplies the parent for a span started from a
 	// context that carries none. See WithSpanParent.
@@ -85,6 +86,12 @@ type rawTraceRecorder interface {
 }
 
 type ClientOption func(*Client)
+
+// WithUsageWriteHook observes writes by the client's Postgres capture store.
+// Without WithStore the client does not capture usage.
+func WithUsageWriteHook(hook capture.UsageWriteHook) ClientOption {
+	return func(c *Client) { c.usageWrite = hook }
+}
 
 // WithProviders installs the provider registry. Required: without it there is
 // no way to resolve a model id to a sender.
@@ -282,7 +289,7 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 		}
 	}
 	if c.pool != nil {
-		c.capture = capture.NewCaptureStore(c.pool)
+		c.capture = capture.NewCaptureStore(c.pool).WithUsageWriteHook(c.usageWrite)
 	}
 	// No option is the ONLY way to reach this private store: WithConvStore
 	// refuses nil, so a caller either shares its store or builds one here —
@@ -561,7 +568,7 @@ func (c *Client) sendOnce(ctx context.Context, meta SendMeta, req *msg.Request, 
 	warnNewExt(c.logger, resp)
 
 	if ref.capturing {
-		c.completeTurn(ctx, ref.turnID, ref.createdAt, resp, servedBy, latency)
+		c.completeTurn(ctx, ref, resp, servedBy, latency)
 	}
 	// Raw trace: non-streaming success path.
 	c.recordRawTrace(ctx, meta, ref.turnID, p.req, resp, 200, servedBy, latency, nil, hdrs)
@@ -1118,7 +1125,7 @@ func (c *Client) sendStreamingAttempt(ctx context.Context, meta SendMeta, req *m
 	c.observeProvider(ref, p.decision, p.req, p.primary, resp)
 	warnNewExt(c.logger, resp)
 	if ref.capturing {
-		c.completeTurn(ctx, ref.turnID, ref.createdAt, resp, p.primary, latency)
+		c.completeTurn(ctx, ref, resp, p.primary, latency)
 	}
 	c.recordRawTrace(ctx, meta, ref.turnID, p.req, resp, 200, p.primary, latency, nil, hdrs)
 	return resp, true, delivered, p.decision, nil
@@ -1637,7 +1644,7 @@ func (c *Client) breakpointMessages(req *msg.Request, primary string) []int {
 
 // completeTurn records the response; on a completion/marshal failure the turn
 // is failed rather than stranded pending (mirrors the routing core).
-func (c *Client) completeTurn(ctx context.Context, turnID string, createdAt time.Time, resp *msg.Response, upstream string, latencyMS int) {
+func (c *Client) completeTurn(ctx context.Context, ref turnRef, resp *msg.Response, upstream string, latencyMS int) {
 	var cErr error
 	reason := "complete-turn failed: "
 	respJSON, mErr := msganthropic.ResponseJSON(resp)
@@ -1645,7 +1652,7 @@ func (c *Client) completeTurn(ctx context.Context, turnID string, createdAt time
 		cErr, reason = mErr, "capture serialization failed: "
 		c.logger.Warn("capture: marshal response failed", "error", mErr)
 	} else if cErr = c.capture.CompleteTurn(ctx, capture.TurnResult{
-		TurnID: turnID, CreatedAt: createdAt, Model: resp.Model, Response: respJSON,
+		TurnID: ref.turnID, CreatedAt: ref.createdAt, ConversationID: ref.convID, Model: resp.Model, Response: respJSON,
 		StopReason: resp.StopReasonWire(), Upstream: upstream,
 		// OpenRouter's non-standard top-level "provider" field names the actual
 		// backend that served the turn ("Together", "Parasail", …); "" for a
@@ -1660,7 +1667,7 @@ func (c *Client) completeTurn(ctx context.Context, turnID string, createdAt time
 		c.logger.Warn("capture: complete-turn write failed", "error", cErr)
 	}
 	if cErr != nil {
-		if ferr := c.capture.FailTurn(ctx, turnID, createdAt, reason+cErr.Error()); ferr != nil {
+		if ferr := c.capture.FailTurn(ctx, ref.turnID, ref.createdAt, reason+cErr.Error()); ferr != nil {
 			c.logger.Warn("capture: fail-turn fallback write failed", "error", ferr)
 		}
 	}

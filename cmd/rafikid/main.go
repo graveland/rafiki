@@ -771,6 +771,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// every fundi child's llm.Client go through the same cache the proxy face
 	// captures into.
 	ctrl.setConvStore(convs)
+	ctrl.enableUsageCache()
 	ctrl.wireEventBuffer()
 	ctrl.SetCatalog(catalog)
 	ctrl.SetProviderGuard(guard)
@@ -827,6 +828,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 		Listen:       opts.Listen,
 		Catalog:      catalog,
 		ConvStore:    convs,
+		UsageWrite:   ctrl.usageWriteHook(),
 		RawTrace:     rawTrace,
 		RawTraceAll:  rawTraceAll,
 		Users:        userStore,

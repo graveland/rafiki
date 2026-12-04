@@ -596,6 +596,7 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	// llm.WithConvStore; nil (a Controller built without a pool) keeps the
 	// client's own.
 	ro.ConvStore = c.convs
+	ro.UsageWrite = c.usageWriteHook()
 
 	// Failed upstream calls of this child's llm.Client, counted by class.
 	ro.LLMErrors = c.llmErrors

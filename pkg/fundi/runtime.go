@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"go.graveland.dev/rafiki/pkg/agentloop"
+	"go.graveland.dev/rafiki/pkg/capture"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/fundi/lsp"
 	"go.graveland.dev/rafiki/pkg/fundi/lspadapter"
@@ -196,6 +197,9 @@ type RuntimeOptions struct {
 	// (Controller.convs); handing the same pointer to every child makes the
 	// cache daemon-wide, not per-child.
 	ConvStore *conv.Store
+
+	// UsageWrite observes the child's Postgres turn writes; nil for standalone callers.
+	UsageWrite capture.UsageWriteHook
 
 	// LLMErrors is told about every failed upstream call the child's llm.Client
 	// makes; the daemon's is the failure counter. nil observes nothing.
@@ -1026,6 +1030,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		ProviderSenders:        opts.ProviderSenders,
 		Catalog:                opts.Catalog,
 		ConvStore:              opts.ConvStore,
+		UsageWrite:             opts.UsageWrite,
 		LLMErrors:              opts.LLMErrors,
 		Batcher:                opts.Batcher,
 		ProviderGuard:          opts.ProviderGuard,

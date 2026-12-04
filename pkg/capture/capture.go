@@ -25,16 +25,30 @@ import (
 )
 
 type CaptureStore struct {
-	pool  *pgxpool.Pool
-	lease store.Lease
-	convs *conv.Store
-	memo  *captureMemo
+	pool       *pgxpool.Pool
+	lease      store.Lease
+	convs      *conv.Store
+	memo       *captureMemo
+	usageWrite UsageWriteHook
 	// resolveThreadFn is a test seam; nil means resolveThread.
 	resolveThreadFn func(ctx context.Context, session, convID, turnID, prevMessageID string, isSubagent bool) (string, error)
 }
 
 func NewCaptureStore(pool *pgxpool.Pool) *CaptureStore {
 	return &CaptureStore{pool: pool, convs: conv.NewStore(store.NewConvBackend(pool), conv.Options{}), memo: newCaptureMemo()}
+}
+
+// UsageWriteHook starts an invalidation window for a conversation's usage.
+// An empty conversation ID means the writer does not know which entry to dirty.
+// The returned function ends the window, even if the write did not succeed.
+type UsageWriteHook func(conversationID string) func()
+
+// WithUsageWriteHook returns a copy of s that brackets usage writes with hook.
+// Lease- and conversation-store-specific copies retain the same hook.
+func (s *CaptureStore) WithUsageWriteHook(hook UsageWriteHook) *CaptureStore {
+	cp := *s
+	cp.usageWrite = hook
+	return &cp
 }
 
 // WithLease returns a copy of s whose message writes are guarded by l. A zero
@@ -430,6 +444,9 @@ func (s *CaptureStore) InsertTurnIntent(ctx context.Context, t TurnIntent) (turn
 	if protocol == "" {
 		protocol = string(store.ProtocolAnthropic)
 	}
+	if s.usageWrite != nil {
+		defer s.usageWrite(t.ConversationID)()
+	}
 	err = s.pool.QueryRow(ctx,
 		`INSERT INTO conversations.conversation_turn (id, conversation_id, ordinal, status, model, source, author_user_id, author_kind, prefix_hash, protocol, request_head_id, request_trim_from, request_trim_to, pinned_provider)
 		 VALUES (COALESCE($9::uuid, uuidv7()),$1,$2,'pending',$3,$4,$5::uuid,$6,$7,$8,$10::uuid,$11,$12,$13) RETURNING id::text, created_at`,
@@ -464,9 +481,8 @@ func (s *CaptureStore) InsertTurnIntent(ctx context.Context, t TurnIntent) (turn
 type TurnResult struct {
 	TurnID    string
 	CreatedAt time.Time
-	// ConversationID, when set, lets CompleteTurn skip the conversation model
-	// backfill once the store knows the model is already set. Empty keeps the
-	// backfill on every call.
+	// ConversationID scopes the write and its cache invalidation. Empty
+	// keys the write by turn alone and invalidates all cached usage.
 	ConversationID      string
 	Model               string // served model from the response; empty keeps the intent model
 	Response            []byte
@@ -481,16 +497,20 @@ type TurnResult struct {
 }
 
 func (s *CaptureStore) CompleteTurn(ctx context.Context, r TurnResult) error {
+	if s.usageWrite != nil {
+		defer s.usageWrite(r.ConversationID)()
+	}
 	return retryDB(ctx, "completeTurn", func(ctx context.Context) error {
 		tag, err := s.pool.Exec(ctx,
 			`UPDATE conversations.conversation_turn
 			    SET status='complete', response=$3, stop_reason=$4, upstream=$5,
 			        input_tokens=$6, output_tokens=$7, cache_read_tokens=$8, cache_creation_tokens=$9, latency_ms=$10,
 			        model=COALESCE(NULLIF($11,''), model), served_provider=$12
-			  WHERE id=$1::uuid AND created_at=$2`,
+			  WHERE id=$1::uuid AND created_at=$2
+			    AND ($13::uuid IS NULL OR conversation_id=$13::uuid)`,
 			r.TurnID, r.CreatedAt, nullifyBytes(conv.StorableJSON(r.Response)), nullify(r.StopReason), nullify(r.Upstream),
 			r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheCreationTokens, r.LatencyMS, r.Model,
-			nullify(r.ServedProvider))
+			nullify(r.ServedProvider), nullUUID(r.ConversationID))
 		if err != nil {
 			return err
 		}
@@ -523,6 +543,8 @@ func (s *CaptureStore) CompleteTurn(ctx context.Context, r TurnResult) error {
 	})
 }
 
+// FailTurn changes only status and error, which are not part of the usage
+// rollup. FailCompletedTurn is the failure path that changes usage.
 func (s *CaptureStore) FailTurn(ctx context.Context, turnID string, createdAt time.Time, errMsg string) error {
 	return retryDB(ctx, "failTurn", func(ctx context.Context) error {
 		tag, err := s.pool.Exec(ctx,

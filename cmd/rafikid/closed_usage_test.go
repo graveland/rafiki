@@ -319,57 +319,12 @@ func TestSubtreeSpendMatchesSubtreeCost(t *testing.T) {
 		ck.LessOrEqual(1e-12, math.Abs(got-want),
 			"pass %d: subtree spend = %v, SubtreeCost over the live+lineage union = %v", pass, got, want)
 	}
-	ck.Eq(2, coster.calls, "one usage read per spend (the closed member is not re-read)")
+	ck.Eq(2, coster.calls, "one batched usage read per spend")
 }
 
-// The memo is filled on the first read of a CLOSED member and never again; an
-// OPEN member is read every time. Two spend calls therefore issue two usage
-// reads, and only the first names the closed member — while its rows still reach
-// the total on both.
-func TestClosedUsageMemoFilledOnceNeverForOpen(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	rootConv := "11111111-1111-1111-1111-111111111111"
-	openConv := "22222222-2222-2222-2222-222222222222"
-	closedConv := "33333333-3333-3333-3333-333333333333"
-	// The closed member spent five times the others, so a memo that dropped its
-	// rows is visible in the total, not just in the selector.
-	closedTokens := int64(5000)
-	coster := &countingUsageCoster{tokens: map[string]int64{closedConv: closedTokens}}
-	c := &Controller{st: childstore.New(), coster: coster}
-	c.lineage = &fakeLineageSource{rows: []childstore.LineageRow{
-		lineageRow("c_root", "", "", rootConv, false),
-		lineageRow("c_open", "c_root", "c_root", openConv, false),
-		lineageRow("c_closed", "c_root", "c_root", closedConv, true),
-	}}
-	want := usdOf(defaultTokens) + usdOf(defaultTokens) + usdOf(closedTokens)
-
-	for pass := 0; pass < 2; pass++ {
-		spent, err := c.subtreeSpend(context.Background(), "c_root")
-		ck.Require().NoError(err, "subtree spend, pass %d", pass)
-		ck.LessOrEqual(1e-12, math.Abs(spent-want),
-			"pass %d: spend = %v, want %v — the closed member's rows must reach the total from the memo too",
-			pass, spent, want)
-	}
-
-	ck.Eq(2, coster.calls, "one usage read per spend call")
-	ck.Eq(1, countOccurrences(coster.selectors[0].ConversationIDs, closedConv), "the closed member is read once (pass 0)")
-	ck.Eq(0, countOccurrences(coster.selectors[1].ConversationIDs, closedConv), "the closed member is NOT read again (pass 1)")
-	ck.Eq(1, countOccurrences(coster.selectors[0].ConversationIDs, openConv), "an open member is read on pass 0")
-	ck.Eq(1, countOccurrences(coster.selectors[1].ConversationIDs, openConv), "and on pass 1: an open member is never memoised")
-}
-
-// A CLOSED native member's memo can go stale while an OPEN parent's fresh read of
-// the same conversation is exact, and the fresh row must win.
-//
-// A Claude Code Task subagent's row is native: its conversation_id is the thread's
-// branch conversation. Close it, resume the parent, and Claude Code re-enters the
-// same thread — EnsureThreadChild refuses the closed row and the turn is captured
-// into "<parent>:<thread>" anyway. Both members own that one conversation: the
-// native by UUID, the parent by its `<child>:` prefix arm. The native sits FIRST
-// in the lineage read (the query has no ORDER BY, so position is what decides a
-// first-seen dedupe), so a memo that outranked the fresh row would freeze the
-// branch at its close-time total and under-count the parent's budget.
-func TestClosedNativeMemoNeverOutranksAFreshRow(t *testing.T) {
+// A resumed parent can add turns to a closed native child's conversation.
+// Both members select it, but spend must include the current total only once.
+func TestClosedNativeSpendIncludesLateCompletion(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	pool := openTestPool(t)
 	ctx := context.Background()
@@ -393,16 +348,11 @@ func TestClosedNativeMemoNeverOutranksAFreshRow(t *testing.T) {
 		lineageRow(parent, "", "", "", false),
 	}}
 
-	// Pass 1 memoises the closed native at the branch's ONE turn.
+	// First read sees one turn in the branch.
 	first, err := c.subtreeSpend(ctx, parent)
 	ck.Require().NoError(err, "first spend")
 	ck.LessOrEqual(1e-12, math.Abs(first-2*oneTestTurnUSD),
 		"the opening total is the parent's conversation plus the branch: %v", first)
-	memoised, ok := c.closedUsage.get(native)
-	ck.Require().True(ok, "the closed native member is memoised")
-	ck.Require().Len(memoised, 1, "one branch conversation")
-	ck.Eq(int64(1000), memoised[0].In, "the memo holds the branch as it stood at close time")
-
 	// The parent is resumed and the thread spends again: a second turn in the SAME
 	// branch conversation, which only the parent's `<child>:` prefix arm reaches now
 	// that the native row is closed.
@@ -413,23 +363,6 @@ func TestClosedNativeMemoNeverOutranksAFreshRow(t *testing.T) {
 	ck.LessOrEqual(1e-12, math.Abs(got-3*oneTestTurnUSD),
 		"spend = %v, want %v: the memoised closed native must not displace the parent's fresh row for the branch conversation",
 		got, 3*oneTestTurnUSD)
-}
-
-// An empty child id is refused: the key is what ties a row set to its member, so
-// a blank one would let one member's rows answer for every empty-id member.
-func TestClosedUsageMemoRefusesAnEmptyChildID(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	var memo closedUsageMemo
-	rows := []insights.ConversationUsage{{ConversationID: "conv-1", Model: "test/model"}}
-
-	memo.put("", rows)
-	_, ok := memo.get("")
-	ck.False(ok, "a blank child id must never be memoised")
-
-	memo.put("c_closed", rows)
-	got, ok := memo.get("c_closed")
-	ck.True(ok, "a real child id is memoised")
-	ck.Eq(1, len(got), "and keeps its own rows")
 }
 
 // K script children under ONE root cost one lineage read and one usage read for

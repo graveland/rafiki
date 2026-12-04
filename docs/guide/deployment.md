@@ -37,6 +37,13 @@ Executors can therefore sit behind NAT or inside a VM with no inbound ports.
 
 ## PostgreSQL
 
+`rafikid` caches per-conversation token totals in memory for spend displays and
+subtree budget checks. Its own usage writes invalidate the cache at once. Writes
+from another daemon, DB-backed standalone fundi or direct SQL do not: the
+daemon serves the cached total for up to five minutes after it was read, so
+spend and budget checks can lag such a write by that long. Restart the daemon
+to see an offline usage correction immediately.
+
 `rafikid` refuses to start without `RAFIKI_DB`: history, cost accounting, the
 task ledger, user identity, the executor plane and conversation leases all live
 in the database, so there is no database-less mode. (The `embedded` mode is a
