@@ -32,13 +32,16 @@ a slash-free name is a model alias or an error (the refusal names the
 provider-qualified spelling). The daemon ships no built-in per-line provider
 pin.
 
-The raw face refuses a native route if the registry lacks a `[providers.anthropic]`
-entry with `kind = "anthropic"`. This includes caller-auth passthrough, token
-counting and the native connectivity probe. The built-in registry includes
-that entry. Passthrough trusts that entry’s final URL with the caller’s OAuth
-credential. For OAuth passthrough, the native Messages and Count Tokens
-handlers reject redirects without following them or relaying `Location`. See
-the [OAuth trust boundary](configuration.md#anthropic-compatible-providers).
+The raw face uses the registry's native `[providers.anthropic]` entry when it
+is declared with `kind = "anthropic"`. A registry that declares no native
+entry (or declares another kind under that name) falls back to the built-in
+native provider, so a custom registry that only names other providers keeps
+the public route, caller-auth passthrough, token counting and the native
+connectivity probe working. Passthrough trusts the effective native entry’s
+final URL with the caller’s OAuth credential. For OAuth passthrough, the
+native Messages and Count Tokens handlers reject redirects without following
+them or relaying `Location`. See the
+[OAuth trust boundary](configuration.md#anthropic-compatible-providers).
 
 Other requests from the raw proxy faces and `llm.Client` provider senders
 follow redirects only at the original scheme, hostname and effective port.

@@ -113,41 +113,36 @@ func TestSpawnRefusesAnUnroutableClaudeModel(t *testing.T) {
 	ck.Eq(before, len(c.st.List()), "a refused spawn registers no child")
 }
 
-func TestClaudeSpawnRefusesUnavailableNativeRegistryRoute(t *testing.T) {
-	for _, wrongKind := range []bool{false, true} {
+// A custom registry that names no native provider still gets the built-in
+// native route, exactly as it did before the registry gained an opinion about
+// it. An entry under that name of another kind is not a usable native
+// endpoint, so the default takes over there too.
+func TestClaudeSpawnAdmitsAnAnthropicIDWithNoAnthropicProvider(t *testing.T) {
+	for _, name := range []string{"absent", "wrong kind"} {
 		c := proxiedClaude(t, "synthetic-router-key")
 		t.Setenv("ANTHROPIC_API_KEY", "synthetic-ambient-key")
 		c.providers = providers.Default()
 		c.providers.DefaultProvider = "openrouter"
 		delete(c.providers.Providers, "anthropic")
-		if wrongKind {
+		if name == "wrong kind" {
 			c.providers.Providers["anthropic"] = providers.Provider{Name: "anthropic", Kind: providers.KindAnthropicOpenRouter}
 		}
 		ck := assert.NewCollecting(t)
 		for _, model := range []string{"claude-opus-4-8", "anthropic/claude-opus-4-8", ""} {
 			for _, auth := range []string{"on", "off"} {
-				ck.ErrorContains(c.checkClaudeModelRoutable(claudeReq(model, auth)), "native Anthropic Messages route requires", "wrongKind=%t model=%q auth=%q", wrongKind, model, auth)
+				ck.NoError(c.checkClaudeModelRoutable(claudeReq(model, auth)), "%s model=%q auth=%q", name, model, auth)
 			}
 		}
 		ck.NoError(c.checkClaudeModelRoutable(claudeReq("openai/gpt-5", "off")), "configured direct slash route remains available")
-
-		// Exercise the real spawn admission before child creation as well.
-		// The fixture has no live executor, and PATH cannot resolve a Claude binary.
-		t.Setenv("PATH", t.TempDir())
-		spawner := selectFixture(t, "")
-		spawner.providers, spawner.proxyURL, spawner.proxyToken = c.providers, c.proxyURL, c.proxyToken
-		before := len(spawner.st.List())
-		req := claudeReq("anthropic/claude-opus-4-8", "on")
-		req.Cwd = t.TempDir()
-		_, err := spawner.Spawn(t.Context(), req, users.Identity{})
-		ck.ErrorContains(err, "native Anthropic Messages route requires")
-		ck.Eq(before, len(spawner.st.List()), "refusal creates no child")
 	}
 }
 
-func TestClaudeSpawnRefusesNativeTierWithColdCatalog(t *testing.T) {
-	c := proxiedClaude(t, "synthetic-router-key") // nil catalog
+// A native tier spelling requires the native route even when the catalog cannot
+// resolve it yet. The built-in native provider supplies that route whether the
+// registry names an anthropic entry or not.
+func TestClaudeSpawnAdmitsNativeTierWithColdCatalog(t *testing.T) {
 	ck := assert.NewAborting(t)
+	c := proxiedClaude(t, "synthetic-router-key") // nil catalog
 	for _, model := range []string{"anthropic/opus-latest", "~anthropic/claude-opus-latest", "anthropic/opus-latest[sort=price]", "anthropic/claude-opus-latest[nodata]", "~anthropic/claude-opus-latest[sort=price]"} {
 		ck.NoError(c.checkClaudeModelRoutable(claudeReq(model, "on")), "native route exists; catalog may still warm")
 	}
@@ -155,7 +150,7 @@ func TestClaudeSpawnRefusesNativeTierWithColdCatalog(t *testing.T) {
 	delete(c.providers.Providers, "anthropic")
 	c.providers.DefaultProvider = "openrouter"
 	for _, model := range []string{"anthropic/opus-latest", "~anthropic/claude-opus-latest", "anthropic/opus-latest[sort=price]", "anthropic/claude-opus-latest[nodata]", "~anthropic/claude-opus-latest[sort=price]"} {
-		ck.ErrorContains(c.checkClaudeModelRoutable(claudeReq(model, "on")), "native Anthropic Messages route requires")
+		ck.NoError(c.checkClaudeModelRoutable(claudeReq(model, "on")), "built-in native provider keeps the route")
 	}
 	ck.NoError(c.checkClaudeModelRoutable(claudeReq("~anthropic/non-tier-model", "off")), "ordinary slash model uses OpenRouter")
 }

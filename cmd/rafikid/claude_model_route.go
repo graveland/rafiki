@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"strings"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -26,33 +25,11 @@ import (
 // resolve yet (an alias against a cold catalog) is admitted: the catalog may be
 // warm by the first turn, and the proxy remains the authority.
 func (c *Controller) checkClaudeModelRoutable(req protocol.SpawnRequest) error {
-	if req.Kind != protocol.KindClaude {
+	if req.Kind != protocol.KindClaude || req.Model == "" {
 		return nil
 	}
 	if url, _ := c.proxyEndpoint(); url == "" || !proxyRoutesKind(req.Kind) {
 		return nil
-	}
-	_, native := faceAnthropic(c.providers)
-	// With no explicit model Claude Code chooses a native bare alias.
-	if req.Model == "" {
-		if !native {
-			return claudeModelRefusal("%v", server.ErrAnthropicNotConfigured)
-		}
-		return nil
-	}
-	// Native tier spellings require the native route even when the catalog
-	// cannot yet resolve them. Do not confuse other OpenRouter vendor ids
-	// (including ordinary tilde ids) with native tier aliases.
-	if !native {
-		base, _, specErr := routing.ParseModel(req.Model)
-		if specErr != nil {
-			return claudeModelRefusal("model %q: %v", req.Model, specErr)
-		}
-		if local, ok := routing.StripNativeAnthropicPrefix(strings.TrimPrefix(base, "~")); ok {
-			if _, tier := routing.LatestTier(routing.VendorAnthropic, local); tier {
-				return claudeModelRefusal("model %q: %v", req.Model, server.ErrAnthropicNotConfigured)
-			}
-		}
 	}
 	resolved, err := routing.ResolveModel(c.catalog, "", req.Model)
 	if err != nil {
@@ -64,12 +41,9 @@ func (c *Controller) checkClaudeModelRoutable(req protocol.SpawnRequest) error {
 	}
 	passthrough := proxyenv.PassthroughAuthFor(mode, req.Model)
 	_, key := faceOpenRouter(c.providers)
-	route, err := server.RouteModel(resolved, passthrough, key != "")
+	_, err = server.RouteModel(resolved, passthrough, key != "")
 	switch {
 	case err == nil:
-		if route == server.RouteAnthropic && !native {
-			return claudeModelRefusal("model %q: %v", req.Model, server.ErrAnthropicNotConfigured)
-		}
 		return nil
 	case errors.Is(err, server.ErrPassthroughNonAnthropic):
 		return claudeModelRefusal("model %q is not an Anthropic model, and passthrough auth bills your Claude subscription, which the proxy will not route to OpenRouter; set passthrough_auth=off or use an Anthropic model", req.Model)

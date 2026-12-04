@@ -263,16 +263,12 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	pool := opts.Pool
 	defaultModel := resolveDefaultModel(opts.Config)
 	set := providersOrDefault(opts.Providers)
-	var anthropicKey string
-	if anthropic, ok := faceAnthropic(set); ok {
-		anthropicKey = anthropic.APIKey()
-		if anthropicKey == "" && !anthropic.Keyless() {
-			logger.Warn("native Anthropic key is unset; set the configured variable in the daemon environment, or omit api_key_env for a keyless gateway; caller auth passthrough is unaffected", "api_key_env", anthropic.APIKeyEnv)
-		} else if anthropic.Keyless() && messagesUpstreamURL(set) == "https://api.anthropic.com" {
-			logger.Warn("native Anthropic public endpoint has no api_key_env; configure a key for non-passthrough requests, or set base_url for a keyless gateway")
-		}
-	} else {
-		logger.Warn("native Anthropic Messages and Claude subscription passthrough are disabled; to enable them add [providers.anthropic] with kind=anthropic to the provider registry (no key required for passthrough)")
+	anthropic := faceAnthropic(set)
+	anthropicKey := anthropic.APIKey()
+	if anthropicKey == "" && !anthropic.Keyless() {
+		logger.Warn("native Anthropic key is unset; set the configured variable in the daemon environment, or omit api_key_env for a keyless gateway; caller auth passthrough is unaffected", "api_key_env", anthropic.APIKeyEnv)
+	} else if anthropic.Keyless() && messagesUpstreamURL(set) == "https://api.anthropic.com" {
+		logger.Warn("native Anthropic public endpoint has no api_key_env; configure a key for non-passthrough requests, or set base_url for a keyless gateway")
 	}
 	openrouterURL, openrouterKey := faceOpenRouter(set)
 
@@ -595,20 +591,23 @@ func resolveDefaultModel(cfg Config) string {
 	return paths.Get(paths.DefaultModel)
 }
 
-// faceAnthropic returns the registry's native Messages provider. A custom
-// registry may disable this route by omitting the entry or using another kind.
-func faceAnthropic(set *providers.Set) (providers.Provider, bool) {
-	p, ok := providersOrDefault(set).Get("anthropic")
-	return p, ok && p.Kind == providers.KindAnthropic
+// faceAnthropic returns the registry's native Messages provider. A registry
+// that declares no native entry under that name (or declares one of another
+// kind) falls back to the built-in native provider, so a custom registry that
+// only names other providers keeps the default Messages route: the public
+// endpoint, or ANTHROPIC_API_KEY for non-passthrough requests.
+func faceAnthropic(set *providers.Set) providers.Provider {
+	if p, ok := providersOrDefault(set).Get("anthropic"); ok && p.Kind == providers.KindAnthropic {
+		return p
+	}
+	p, _ := providers.Default().Get("anthropic")
+	return p
 }
 
-// messagesUpstreamURL returns the native base URL, or an empty URL for a
-// disabled route. Only a configured native entry gets the public URL default.
+// messagesUpstreamURL returns the native base URL. A native entry with no
+// base_url, and a registry with no native entry, use the public API.
 func messagesUpstreamURL(set *providers.Set) string {
-	p, ok := faceAnthropic(set)
-	if !ok {
-		return ""
-	}
+	p := faceAnthropic(set)
 	if p.BaseURL == "" {
 		return "https://api.anthropic.com"
 	}

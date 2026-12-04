@@ -258,22 +258,23 @@ internal client, and direct `rafikid agent analyze` take their credentials from
 the provider's `api_key_env`. Internal senders also honor `session_header`.
 The built-in native provider names `ANTHROPIC_API_KEY`. To use a third-party
 gateway, name its credential variable explicitly; the ambient Anthropic key
-is not substituted for it. If no native `anthropic` entry exists, the raw
-Messages face refuses native models, including caller-auth passthrough, without
-contacting an upstream.
-Internal generation follows its registry address.
+is not substituted for it. A registry with no native `anthropic` entry (or one
+that names a different kind there) falls back to the built-in native provider,
+so the raw Messages face keeps its public route for native models, including
+caller-auth passthrough. Internal generation follows its registry address.
 
 **Upgrading a custom registry:** if you use Claude Code or subscription
-passthrough, make sure the selected registry contains
-`[providers.anthropic]` with `kind = "anthropic"` before restarting. Setup can
+passthrough against a third-party gateway, declare `[providers.anthropic]` with
+`kind = "anthropic"` and the gateway's `base_url` before restarting. Setup can
 generate a keyless native entry for subscription use. To update an existing
 registry manually for first-party subscription use, add that entry without a
-`base_url` or `api_key_env`; keep your existing `default_provider`. A missing
-entry or a different kind under that name disables native routing. The
-startup warning about a public native endpoint with no `api_key_env` is
-expected for subscription-only use. OAuth can use this route; a fundi or
-other daemon-authenticated send may get a 401 without API credentials.
-A custom endpoint that intentionally accepts keyless requests needs no key.
+`base_url` or `api_key_env`; keep your existing `default_provider`. Leaving the
+entry out keeps the built-in public route, which is right for a subscription
+but wrong for a gateway. The startup warning about a public native endpoint
+with no `api_key_env` is expected for subscription-only use. OAuth can use this
+route; a fundi or other daemon-authenticated send may get a 401 without API
+credentials. A custom endpoint that intentionally accepts keyless requests
+needs no key.
 
 If `RAFIKI_PROVIDERS` names an explicit file, setup still refuses a selection
 with zero providers. For a subscription-only explicit registry, create the

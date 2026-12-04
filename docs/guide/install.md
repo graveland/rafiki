@@ -7,13 +7,14 @@ runs `rafiki service refresh`, which migrates the database, then restarts the da
 services (interrupting live agents; they recover on restart). Run `rafiki service refresh` yourself
 after upgrading any other way. If the migration fails nothing is restarted.
 
-**Custom provider registry:** before restarting, verify it has a native
-`[providers.anthropic]` entry with `kind = "anthropic"` if you use Claude Code
-through the daemon, including subscription passthrough. Setup can generate
-a keyless entry, or you can add it manually. A warning about no `api_key_env`
-is expected for a subscription-only native entry. For a custom gateway, check its
-`api_key_env` and migrate the key in the daemon service environment if it
-previously relied on `ANTHROPIC_API_KEY`. See the [registry and credential migration
+**Custom provider registry:** a registry that names no native
+`[providers.anthropic]` entry keeps the built-in public route, so subscription
+passthrough and native models keep working after an upgrade. If you use Claude
+Code through a custom gateway, declare the entry with `kind = "anthropic"` and
+the gateway's `base_url`, and check its `api_key_env`: migrate the key in the
+daemon service environment if it previously relied on `ANTHROPIC_API_KEY`. A
+warning about no `api_key_env` is expected for a subscription-only native
+entry. See the [registry and credential migration
 steps](configuration.md#anthropic-compatible-providers).
 
 **Providers routed via an executor (`via_executor`):** upgrade the daemon and

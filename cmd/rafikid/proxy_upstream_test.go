@@ -9,7 +9,9 @@ package main
 //     every claude child talks through — not just for fundi children, whose
 //     sender already honoured it;
 //   - a native entry with no base_url uses the public API;
-//   - a custom registry with no native entry leaves the route disabled.
+//   - a registry with no native entry falls back to the built-in native
+//     provider, so a custom registry that only names other providers keeps the
+//     public Messages route (and passthrough) working.
 //
 // The integration half lives in test/integration (TestClaudeDeliveryCapture*),
 // where a daemon booted with a providers.toml naming a local fake actually
@@ -51,9 +53,18 @@ func TestMessagesUpstreamURL(t *testing.T) {
 			set:  nil,
 			want: "https://api.anthropic.com",
 		},
-		"a registry with no anthropic entry disables native forwarding": {
+		"a registry with no anthropic entry falls back to the built-in native provider": {
 			set:  &providers.Set{Providers: map[string]providers.Provider{"other": {Name: "other"}}},
-			want: "",
+			want: "https://api.anthropic.com",
+		},
+		// A differently-typed entry under the native route's name is not a
+		// declaration of an Anthropic-compatible endpoint: never forward to its
+		// base_url, which speaks another dialect.
+		"a non-native kind at the anthropic name falls back to the built-in": {
+			set: &providers.Set{Providers: map[string]providers.Provider{
+				"anthropic": {Name: "anthropic", Kind: providers.KindAnthropicOpenRouter, BaseURL: "http://127.0.0.1:9/wrong"},
+			}},
+			want: "https://api.anthropic.com",
 		},
 		// An empty string is "not declared", not "the empty URL": forwarding to
 		// "" would be a request with no scheme, which every caller would see as a

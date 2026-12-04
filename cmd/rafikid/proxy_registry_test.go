@@ -134,10 +134,27 @@ func TestProxyFaceRegistryOpenRouter(t *testing.T) {
 	}
 }
 
-// Drive the mounted face with both auth modes, so refusing by accident at the
-// auth layer or after a failed dial does not satisfy the regression.
-func TestProxyFaceRefusesUnavailableNativeRegistryRoute(t *testing.T) {
-	if !inProviderProcessWithDenyWitness(t) {
+// A registry that names no native provider keeps the built-in public route:
+// the face attempts the default upstream instead of refusing the request. The
+// deny proxy fails the attempt before any real dial, and its count is the
+// witness that the request left the handler.
+func TestProxyFaceFallsBackToBuiltInNativeRoute(t *testing.T) {
+	var denied atomic.Int32
+	deny := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		denied.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer deny.Close()
+	// Set the proxy in the PARENT so the subprocess starts with it: the HTTP
+	// package caches ProxyFromEnvironment on first use, and a value set inside
+	// the child after that point is ignored.
+	for _, name := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"} {
+		t.Setenv(name, deny.URL)
+	}
+	t.Setenv("NO_PROXY", "127.0.0.1")
+	t.Setenv("no_proxy", "127.0.0.1")
+	if !inProviderTestProcess(t) {
+		assert.NewCollecting(t).Greater(int32(0), denied.Load(), "a native request was attempted")
 		return
 	}
 	// A regressed path may classify the intentionally denied CONNECT as a
@@ -145,63 +162,29 @@ func TestProxyFaceRefusesUnavailableNativeRegistryRoute(t *testing.T) {
 	routing.RetryBackoffs = nil
 	t.Setenv("ANTHROPIC_API_KEY", "synthetic-ambient-key")
 	t.Setenv("OPENROUTER_API_KEY", "")
-	// Block catalog metadata at its separate default transport so the CONNECT
-	// witness below only sees attempts made by the mounted face handlers.
-	rt := &http.Transport{}
-	defer rt.CloseIdleConnections()
-	http.DefaultTransport = internalAnthropicTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Hostname() == "127.0.0.1" {
-			return rt.RoundTrip(r)
-		}
-		return nil, fmt.Errorf("test denied catalog traffic")
-	})
-	var wrongCalls atomic.Int32
-	wrong := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		wrongCalls.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer wrong.Close()
-	for _, name := range []string{"absent", "wrong kind"} {
-		t.Run(name, func(t *testing.T) {
-			c := assert.NewCollecting(t)
-			set := &providers.Set{DefaultProvider: "local", Providers: map[string]providers.Provider{
-				"local": {Name: "local", Kind: providers.KindOpenAI, BaseURL: wrong.URL},
-			}}
-			if name == "wrong kind" {
-				set.Providers["anthropic"] = providers.Provider{Name: "anthropic", Kind: providers.KindAnthropicOpenRouter, BaseURL: wrong.URL}
-			}
-			face, err := startProxyFace(t.Context(), faceOptions{Providers: set, Listen: "127.0.0.1:0", Logger: slog.New(slog.DiscardHandler), Users: fakeUserStore{token: "rfk_sentinel", id: users.Identity{UserID: "test-user"}}})
-			c.Require().NoError(err)
-			defer face.Close(t.Context())
-			for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens", "/api/hello"} {
-				for _, passthrough := range []bool{false, true} {
-					method := http.MethodPost
-					if path == "/api/hello" {
-						method = http.MethodHead
-					}
-					req, err := http.NewRequestWithContext(t.Context(), method, face.URL+path, strings.NewReader(`{"model":"claude-haiku-4-5","max_tokens":2,"messages":[{"role":"user","content":"synthetic"}]}`))
-					c.Require().NoError(err)
-					req.Header.Set("Content-Type", "application/json")
-					if passthrough {
-						req.Header.Set("X-Rafiki-Token", "rfk_sentinel")
-						req.Header.Set("Authorization", "Bearer synthetic-caller-oauth")
-					} else {
-						req.Header.Set("Authorization", "Bearer "+face.Token)
-					}
-					resp, err := http.DefaultClient.Do(req)
-					c.Require().NoError(err)
-					body, err := io.ReadAll(resp.Body)
-					resp.Body.Close()
-					c.NoError(err)
-					c.Eq(http.StatusBadGateway, resp.StatusCode, "%s passthrough=%t", path, passthrough)
-					if method != http.MethodHead {
-						c.StrContains(string(body), "native Anthropic Messages route requires", "%s passthrough=%t", path, passthrough)
-					}
-				}
-			}
-			c.Eq(int32(0), wrongCalls.Swap(0), "no request to a mismatched dialect")
-		})
-	}
+	// Catalog metadata is not part of this observation; fail it locally so the
+	// deny proxy sees only the generation attempt.
+	cat := routing.NewModelCatalog(&http.Client{Transport: internalAnthropicTransport(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("test denies catalog request")
+	})}, 0, slog.New(slog.DiscardHandler))
+	c := assert.NewCollecting(t)
+	set := &providers.Set{DefaultProvider: "local", Providers: map[string]providers.Provider{
+		"local": {Name: "local", Kind: providers.KindOpenAI, BaseURL: "http://127.0.0.1:1"},
+	}}
+	face, err := startProxyFace(t.Context(), faceOptions{Providers: set, Catalog: cat, Listen: "127.0.0.1:0", Logger: slog.New(slog.DiscardHandler)})
+	c.Require().NoError(err)
+	defer face.Close(t.Context())
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, face.URL+"/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5","max_tokens":2,"messages":[{"role":"user","content":"synthetic"}]}`))
+	c.Require().NoError(err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+face.Token)
+	resp, err := http.DefaultClient.Do(req)
+	c.Require().NoError(err)
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	c.NoError(err)
+	c.Eq(http.StatusBadGateway, resp.StatusCode, "the denied dial surfaces as a failed upstream")
+	c.NotStrContains(string(body), "native Anthropic Messages route", "must attempt the built-in route, not refuse it")
 }
 
 func TestProxyFaceWarnsForMissingConfiguredNativeKey(t *testing.T) {
@@ -329,24 +312,4 @@ func TestProxyFacePassthroughOnlyTrustsConfiguredEndpoint(t *testing.T) {
 	}
 	c.Eq(int32(4), targetCalls.Load(), "one request to the configured endpoint per call")
 	c.Eq(int32(0), redirectedCalls.Load(), "redirect target must not be contacted")
-}
-
-func TestProxyFaceWarnsIfCustomRegistryDisablesNativeRoute(t *testing.T) {
-	for _, kind := range []providers.Kind{"", providers.KindAnthropicOpenRouter} {
-		var logs syncBuffer
-		set := providers.Default()
-		set.DefaultProvider = "openrouter"
-		delete(set.Providers, "anthropic")
-		if kind != "" {
-			set.Providers["anthropic"] = providers.Provider{Name: "anthropic", Kind: kind}
-		}
-		logger := slog.New(slog.NewTextHandler(&logs, nil))
-		cat := routing.NewModelCatalog(&http.Client{Transport: internalAnthropicTransport(func(*http.Request) (*http.Response, error) { return nil, fmt.Errorf("test denies catalog request") })}, 0, logger)
-		face, err := startProxyFace(t.Context(), faceOptions{Providers: set, Listen: "127.0.0.1:0", Logger: logger, Catalog: cat})
-		c := assert.NewAborting(t)
-		c.NoError(err)
-		face.Close(t.Context())
-		c.StrContains(logs.String(), "level=WARN msg=\"native Anthropic Messages and Claude subscription passthrough are disabled")
-		c.StrContains(logs.String(), "add [providers.anthropic] with kind=anthropic")
-	}
 }
