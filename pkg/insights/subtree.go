@@ -79,10 +79,20 @@ func (i *Insights) UsageByConversation(ctx context.Context, sel SubtreeSelector)
 	// ARRAY on one malformed element, so a single non-UUID session id in the
 	// batched selector must degrade to "row unreachable", never fail the
 	// rollup.
+	// Aggregate inside each selected conversation. Grouping after the join
+	// lets a generic plan scan the entire turn table and sort the matching
+	// turns on disk. The correlated aggregate can use conversation_turn_conv_idx
+	// and keeps only one conversation's model groups in memory at a time.
 	rows, err := i.pool.Query(ctx,
-		`SELECT c.id::text, coalesce(c.external_ref,''), coalesce(t.model,''), `+tokenSums+` `+statsFrom+`
-		 WHERE `+refMatch+`
-		 GROUP BY c.id, c.external_ref, t.model`,
+		`SELECT c.id::text, coalesce(c.external_ref,''), usage.*
+		 FROM conversations.conversation c
+		 CROSS JOIN LATERAL (
+		     SELECT coalesce(t.model,''), `+tokenSums+`
+		     FROM conversations.conversation_turn t
+		     WHERE t.conversation_id = c.id
+		     GROUP BY t.model
+		 ) usage
+		 WHERE `+refMatch,
 		uuidsOnly(sel.ConversationIDs), nonNilStrings(sel.ExternalRefs),
 		nonNilStrings(sel.ExternalRefPrefixes))
 	if err != nil {
