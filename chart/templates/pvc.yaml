@@ -1,0 +1,17 @@
+{{- if and (include "rafiki.embedded" .) (not .Values.postgres.embedded.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "rafiki.fullname" . }}-data
+  labels: {{- include "rafiki.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.postgres.embedded.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.postgres.embedded.persistence.size }}
+{{- end }}

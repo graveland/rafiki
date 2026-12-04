@@ -305,6 +305,24 @@ check-web: ## Typecheck, lint and test the web UI (needs node + pnpm + protoc).
 check-sdk-rust: ## Test, lint and format-check the Rust SDK (needs cargo).
 	cd sdk/rust && cargo fmt --check && cargo test --locked --all-features && cargo clippy --locked --all-targets --all-features -- -D warnings
 
+CHART_DIR := chart
+CHART_CI_VALUES := $(sort $(wildcard $(CHART_DIR)/ci/*-values.yaml))
+
+.PHONY: check-chart
+check-chart: ## Lint the Helm chart and render it with every chart/ci/*-values.yaml (needs helm).
+	@set -e; for v in $(CHART_CI_VALUES); do \
+	  echo "helm lint $$v"; helm lint $(CHART_DIR) -f $$v; \
+	  helm template rafiki $(CHART_DIR) -n rafiki -f $$v >/dev/null; \
+	done
+
+.PHONY: chart-template
+chart-template: ## Render the Helm chart to stdout (VALUES=path/to/values.yaml, default chart/ci/full-values.yaml; needs helm).
+	@helm template rafiki $(CHART_DIR) -n rafiki -f $(or $(VALUES),$(CHART_DIR)/ci/full-values.yaml)
+
+.PHONY: chart-package
+chart-package: check-chart ## Package the Helm chart into dist/ (needs helm).
+	helm package $(CHART_DIR) --destination dist
+
 # Opt-in, and deliberately NOT part of `check` or `check-sdk-rust`: it needs
 # cargo, Go and a migrated database, and it starts a real daemon. One command
 # reproduces the live-daemon suite from a clean checkout — see

@@ -1,0 +1,2672 @@
+{
+  "title": "rafiki history",
+  "uid": "rafiki-conversations",
+  "tags": [
+    "rafiki",
+    "conversations",
+    "llm"
+  ],
+  "timezone": "browser",
+  "time": {
+    "from": "now-14d",
+    "to": "now"
+  },
+  "refresh": "",
+  "schemaVersion": 39,
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Postgres",
+        "multi": false,
+        "name": "pg",
+        "options": [],
+        "query": "grafana-postgresql-datasource",
+        "refresh": 1,
+        "regex": "/.*rafiki.*/",
+        "skipUrlSync": false,
+        "type": "datasource"
+      },
+      {
+        "name": "owner",
+        "label": "Owner",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "${pg}"
+        },
+        "query": "SELECT DISTINCT owner_username FROM conversations.v_turn WHERE owner_username IS NOT NULL ORDER BY 1",
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "refresh": 2
+      },
+      {
+        "name": "entrypoint",
+        "label": "Entrypoint",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "${pg}"
+        },
+        "query": "SELECT DISTINCT origin_entrypoint FROM conversations.v_turn ORDER BY 1",
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "refresh": 2
+      },
+      {
+        "name": "source",
+        "label": "Source",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "${pg}"
+        },
+        "query": "SELECT DISTINCT source FROM conversations.v_turn ORDER BY 1",
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "refresh": 2
+      },
+      {
+        "name": "model",
+        "label": "Model",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "${pg}"
+        },
+        "query": "SELECT DISTINCT model FROM conversations.v_turn ORDER BY 1",
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "refresh": 2
+      },
+      {
+        "name": "upstream",
+        "label": "Upstream",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "${pg}"
+        },
+        "query": "SELECT DISTINCT upstream FROM conversations.v_turn ORDER BY 1",
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "refresh": 2
+      },
+      {
+        "name": "driven_by",
+        "label": "Driven by",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "${pg}"
+        },
+        "query": "SELECT DISTINCT driven_by FROM conversations.v_turn WHERE driven_by IS NOT NULL AND driven_by <> '(unattributed)' ORDER BY 1",
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Overview",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Conversations",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 1
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${pg}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "refId": "A",
+          "rawSql": "SELECT count(DISTINCT conversation_id) AS \"Conversations\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Turns",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 4,
+        "y": 1
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${pg}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "refId": "A",
+          "rawSql": "SELECT count(*) AS \"Turns\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Total tokens",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 8,
+        "y": 1
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${pg}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "refId": "A",
+          "rawSql": "SELECT sum(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) AS \"Tokens\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Estimated spend",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 12,
+        "y": 1
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${pg}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "refId": "A",
+          "rawSql": "SELECT sum(input_usd + output_usd + cache_read_usd + cache_write_usd) AS \"Est. spend\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Error rate",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 16,
+        "y": 1
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${pg}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "refId": "A",
+          "rawSql": "SELECT 100.0 * count(*) FILTER (WHERE status = 'error') / nullif(count(*), 0) AS \"Error rate\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Cache-read ratio",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 20,
+        "y": 1
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${pg}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 80
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "format": "table",
+          "rawQuery": true,
+          "refId": "A",
+          "rawSql": "SELECT 100.0 * sum(cache_read_tokens)\n       / nullif(sum(input_tokens + cache_read_tokens + cache_creation_tokens), 0) AS \"Cache read ratio\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "text",
+      "title": "About this data",
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 0,
+        "y": 5
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "Cost is estimated at **current** OpenRouter list prices (synced daily), not the price at the time of the turn \u2014 historical figures re-price if a rate changes. Models the catalog cannot resolve appear as **unpriced** in the per-model table rather than $0. Source: `conversations.v_turn` on the rafiki database, queried directly (not via postgres_fdw). Datasource: `pg-rafiki` \u2192 `conversations.v_turn` on the rafiki database."
+      }
+    },
+    {
+      "id": 9,
+      "type": "row",
+      "title": "Spend & burn",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 10
+      },
+      "panels": [
+        {
+          "id": 10,
+          "type": "timeseries",
+          "title": "Spend per day by model (top 7 + Other)",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 11
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "currencyUSD",
+              "custom": {
+                "stacking": {
+                  "mode": "normal"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "WITH top AS (\n  SELECT model\n  FROM conversations.v_turn\n  WHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\n  GROUP BY model\n  ORDER BY sum(input_usd + output_usd + cache_read_usd + cache_write_usd) DESC\n  LIMIT 7\n)\nSELECT $__timeGroupAlias(created_at, '1d'),\n       CASE WHEN model IN (SELECT model FROM top) THEN model ELSE 'Other' END AS metric,\n       sum(input_usd + output_usd + cache_read_usd + cache_write_usd) AS value\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1, 2\nORDER BY 1"
+            }
+          ]
+        },
+        {
+          "id": 11,
+          "type": "timeseries",
+          "title": "Tokens per day by kind",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 11
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "stacking": {
+                  "mode": "normal"
+                }
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "input"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "blue"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "output"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "purple"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "cache_read"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "green"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "cache_creation"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "orange"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1d'), 'input' AS metric, sum(input_tokens) AS value\nFROM conversations.v_turn WHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nUNION ALL\nSELECT $__timeGroupAlias(created_at, '1d'), 'output', sum(output_tokens)\nFROM conversations.v_turn WHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nUNION ALL\nSELECT $__timeGroupAlias(created_at, '1d'), 'cache_read', sum(cache_read_tokens)\nFROM conversations.v_turn WHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nUNION ALL\nSELECT $__timeGroupAlias(created_at, '1d'), 'cache_creation', sum(cache_creation_tokens)\nFROM conversations.v_turn WHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nORDER BY 1"
+            }
+          ]
+        },
+        {
+          "id": 12,
+          "type": "barchart",
+          "title": "Top owners by spend",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 19
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "currencyUSD",
+              "color": {
+                "mode": "fixed",
+                "fixedColor": "blue"
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT owner_username AS \"Owner\",\n       sum(input_usd + output_usd + cache_read_usd + cache_write_usd) AS \"Spend\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nORDER BY \"Spend\" DESC\nLIMIT 20"
+            }
+          ]
+        },
+        {
+          "id": 13,
+          "type": "table",
+          "title": "Per-model breakdown",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 19
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Unpriced"
+                },
+                "properties": [
+                  {
+                    "id": "custom.cellOptions",
+                    "value": {
+                      "type": "color-text"
+                    }
+                  },
+                  {
+                    "id": "mappings",
+                    "value": [
+                      {
+                        "type": "value",
+                        "options": {
+                          "true": {
+                            "text": "yes",
+                            "color": "orange"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT model AS \"Model\",\n       count(*) AS \"Turns\",\n       sum(input_tokens + cache_read_tokens + cache_creation_tokens) AS \"Input tokens\",\n       sum(output_tokens) AS \"Output tokens\",\n       sum(input_usd + output_usd + cache_read_usd + cache_write_usd) AS \"Spend\",\n       sum(input_usd + output_usd + cache_read_usd + cache_write_usd) / nullif(count(*), 0) AS \"$/turn\",\n       bool_or(unpriced) AS \"Unpriced\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nORDER BY \"Turns\" DESC"
+            }
+          ]
+        },
+        {
+          "id": 14,
+          "type": "stat",
+          "title": "Cache savings",
+          "gridPos": {
+            "h": 4,
+            "w": 24,
+            "x": 0,
+            "y": 27
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "currencyUSD"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT sum(cache_saved_usd) AS \"Saved by prompt cache\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "row",
+      "title": "Adoption",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 31
+      },
+      "panels": [
+        {
+          "id": 16,
+          "type": "timeseries",
+          "title": "Conversations started per day by entrypoint",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 32
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1d'),\n       origin_entrypoint AS metric,\n       count(DISTINCT conversation_id) AS value\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1, 2\nORDER BY 1"
+            }
+          ]
+        },
+        {
+          "id": 17,
+          "type": "timeseries",
+          "title": "Distinct active owners per day",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 32
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1d'),\n       count(DISTINCT owner_username) AS \"Active owners\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nORDER BY 1"
+            }
+          ]
+        },
+        {
+          "id": 18,
+          "type": "barchart",
+          "title": "Turns per owner",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 40
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": {
+                "mode": "fixed",
+                "fixedColor": "blue"
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT owner_username AS \"Owner\", count(*) AS \"Turns\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nORDER BY \"Turns\" DESC\nLIMIT 20"
+            }
+          ]
+        },
+        {
+          "id": 19,
+          "type": "table",
+          "title": "Recent conversations",
+          "gridPos": {
+            "h": 10,
+            "w": 12,
+            "x": 12,
+            "y": 40
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT conversation_id::text AS \"Conversation\",\n       owner_username AS \"Owner\",\n       origin_entrypoint AS \"Entrypoint\",\n       count(*) AS \"Turns\",\n       sum(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) AS \"Tokens\",\n       sum(input_usd + output_usd + cache_read_usd + cache_write_usd) AS \"Spend\",\n       min(created_at) AS \"Started\",\n       max(created_at) AS \"Last activity\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1, 2, 3\nORDER BY \"Last activity\" DESC\nLIMIT 100"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "row",
+      "title": "Reliability",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 51
+      },
+      "panels": [
+        {
+          "id": 21,
+          "type": "timeseries",
+          "title": "Turn status over time",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 52
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "stacking": {
+                  "mode": "normal"
+                }
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "complete"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "green"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "error"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "red"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "pending"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "yellow"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1h'),\n       status AS metric,\n       count(*) AS value\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1, 2\nORDER BY 1"
+            }
+          ]
+        },
+        {
+          "id": 22,
+          "type": "timeseries",
+          "title": "Latency percentiles",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 52
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ms"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1h'),\n       percentile_cont(0.5)  WITHIN GROUP (ORDER BY latency_ms) AS \"p50\",\n       percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS \"p95\",\n       percentile_cont(0.99) WITHIN GROUP (ORDER BY latency_ms) AS \"p99\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at) AND latency_ms IS NOT NULL\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nORDER BY 1"
+            }
+          ]
+        },
+        {
+          "id": 23,
+          "type": "timeseries",
+          "title": "Upstream share over time",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 60
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "stacking": {
+                  "mode": "percent"
+                }
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "anthropic"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "blue"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "openrouter"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "purple"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1d'),\n       upstream AS metric,\n       count(*) AS value\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1, 2\nORDER BY 1"
+            }
+          ]
+        },
+        {
+          "id": 24,
+          "type": "stat",
+          "title": "Stuck pending > 1h",
+          "gridPos": {
+            "h": 8,
+            "w": 6,
+            "x": 12,
+            "y": 60
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "red",
+                    "value": 1
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT count(*) AS \"Stuck pending > 1h\"\nFROM conversations.v_turn\nWHERE status = 'pending' AND created_at < now() - interval '1 hour'\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+            }
+          ]
+        },
+        {
+          "id": 25,
+          "type": "barchart",
+          "title": "Stop reason mix",
+          "gridPos": {
+            "h": 8,
+            "w": 6,
+            "x": 18,
+            "y": 60
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": {
+                "mode": "fixed",
+                "fixedColor": "blue"
+              },
+              "custom": {
+                "axisScale": "log"
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT coalesce(stop_reason, '(none)') AS \"Stop reason\", count(*) AS \"Turns\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nORDER BY \"Turns\" DESC"
+            }
+          ]
+        },
+        {
+          "id": 26,
+          "type": "table",
+          "title": "Top error messages",
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 68
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT left(error, 120) AS \"Error\",\n       model AS \"Model\",\n       upstream AS \"Upstream\",\n       count(*) AS \"Count\",\n       max(created_at) AS \"Last seen\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at) AND status = 'error' AND error IS NOT NULL\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1, 2, 3\nORDER BY \"Count\" DESC\nLIMIT 25"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "row",
+      "title": "Prefix cache",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 76
+      },
+      "panels": [
+        {
+          "id": 28,
+          "type": "timeseries",
+          "title": "Cache read vs creation over time",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 77
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "cache_read"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "green"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "cache_creation"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "mode": "fixed",
+                      "fixedColor": "orange"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1h'), 'cache_read' AS metric, sum(cache_read_tokens) AS value\nFROM conversations.v_turn WHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nUNION ALL\nSELECT $__timeGroupAlias(created_at, '1h'), 'cache_creation', sum(cache_creation_tokens)\nFROM conversations.v_turn WHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nORDER BY 1"
+            }
+          ]
+        },
+        {
+          "id": 29,
+          "type": "timeseries",
+          "title": "Cache hit ratio over time",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 77
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1h'),\n       100.0 * sum(cache_read_tokens)\n       / nullif(sum(input_tokens + cache_read_tokens + cache_creation_tokens), 0) AS \"Cache hit ratio\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nORDER BY 1"
+            }
+          ]
+        },
+        {
+          "id": 30,
+          "type": "barchart",
+          "title": "Cache ratio by source",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 85
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "color": {
+                "mode": "fixed",
+                "fixedColor": "blue"
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT source AS \"Source\",\n       100.0 * sum(cache_read_tokens)\n       / nullif(sum(input_tokens + cache_read_tokens + cache_creation_tokens), 0) AS \"Cache hit ratio\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at) AND source IS NOT NULL\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1\nORDER BY \"Cache hit ratio\" DESC"
+            }
+          ]
+        },
+        {
+          "id": 31,
+          "type": "table",
+          "title": "Prefix-hash drift",
+          "gridPos": {
+            "h": 10,
+            "w": 12,
+            "x": 12,
+            "y": 85
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT conversation_id::text AS \"Conversation\",\n       owner_username AS \"Owner\",\n       count(DISTINCT prefix_hash) AS \"Distinct prefixes\",\n       count(*) AS \"Turns\",\n       sum(cache_creation_tokens) AS \"Cache writes\",\n       min(created_at) AS \"Started\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at) AND prefix_hash IS NOT NULL\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1, 2\nHAVING count(DISTINCT prefix_hash) > 1\nORDER BY \"Distinct prefixes\" DESC, \"Cache writes\" DESC\nLIMIT 50"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 32,
+      "type": "row",
+      "title": "Analysis",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 95
+      },
+      "panels": [
+        {
+          "id": 33,
+          "type": "table",
+          "title": "Findings by axis, topic and status",
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 96
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT f.axis AS \"Axis\",\n       f.topic_key AS \"Topic\",\n       coalesce(f.skill_name, '') AS \"Skill\",\n       f.status AS \"Status\",\n       count(*) AS \"Findings\",\n       sum(f.expected_savings_tokens) AS \"Est. savings (tokens)\"\nFROM conversations.v_finding f\nWHERE $__timeFilter(f.created_at)\nGROUP BY 1, 2, 3, 4\nORDER BY \"Findings\" DESC, \"Est. savings (tokens)\" DESC\nLIMIT 100"
+            }
+          ]
+        },
+        {
+          "id": 34,
+          "type": "table",
+          "title": "Analyses run vs failed",
+          "gridPos": {
+            "h": 6,
+            "w": 24,
+            "x": 0,
+            "y": 104
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Cost"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "currencyUSD"
+                  }
+                ]
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "refId": "A",
+              "rawSql": "SELECT status AS \"Status\",\n       count(*) AS \"Analyses\",\n       sum(input_tokens) AS \"Input tokens\",\n       sum(output_tokens) AS \"Output tokens\",\n       sum(cost_usd) AS \"Cost\"\nFROM conversations.v_analysis\nWHERE $__timeFilter(created_at)\nGROUP BY 1\nORDER BY \"Analyses\" DESC"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 96
+      },
+      "id": 35,
+      "panels": [
+        {
+          "id": 36,
+          "type": "stat",
+          "title": "Unpriced turns",
+          "gridPos": {
+            "h": 4,
+            "w": 4,
+            "x": 0,
+            "y": 97
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  }
+                ]
+              },
+              "color": {
+                "mode": "thresholds"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT count(*) FILTER (WHERE unpriced) AS \"Unpriced turns\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+            }
+          ],
+          "description": "Turns whose model the price catalog could not resolve. Their cost counts as zero, so spend is understated by exactly these turns."
+        },
+        {
+          "id": 37,
+          "type": "stat",
+          "title": "Unpriced share",
+          "gridPos": {
+            "h": 4,
+            "w": 4,
+            "x": 4,
+            "y": 97
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT 100.0 * count(*) FILTER (WHERE unpriced) / nullif(count(*), 0) AS \"Unpriced share\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+            }
+          ],
+          "description": ""
+        },
+        {
+          "id": 38,
+          "type": "stat",
+          "title": "Cost per turn",
+          "gridPos": {
+            "h": 4,
+            "w": 4,
+            "x": 8,
+            "y": 97
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "currencyUSD"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT sum(input_usd + output_usd + cache_read_usd + cache_write_usd) / nullif(count(*), 0) AS \"Cost per turn\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+            }
+          ],
+          "description": ""
+        },
+        {
+          "id": 39,
+          "type": "stat",
+          "title": "Cache savings share",
+          "gridPos": {
+            "h": 4,
+            "w": 4,
+            "x": 12,
+            "y": 97
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT 100.0 * sum(cache_saved_usd) / nullif(sum(cache_saved_usd) + sum(input_usd + output_usd + cache_read_usd + cache_write_usd), 0) AS \"Saved\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+            }
+          ],
+          "description": "What the prompt cache saved as a share of what the same turns would have cost uncached."
+        },
+        {
+          "id": 40,
+          "type": "stat",
+          "title": "Spend with no cache",
+          "gridPos": {
+            "h": 4,
+            "w": 4,
+            "x": 16,
+            "y": 97
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "currencyUSD"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT sum(input_usd + output_usd + cache_read_usd + cache_write_usd) + sum(cache_saved_usd) AS \"Without cache\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+            }
+          ],
+          "description": "Actual spend plus what the cache saved."
+        },
+        {
+          "id": 41,
+          "type": "stat",
+          "title": "Spend",
+          "gridPos": {
+            "h": 4,
+            "w": 4,
+            "x": 20,
+            "y": 97
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "currencyUSD"
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT sum(input_usd + output_usd + cache_read_usd + cache_write_usd) AS \"Spend\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)"
+            }
+          ],
+          "description": ""
+        },
+        {
+          "id": 42,
+          "type": "timeseries",
+          "title": "Cost per turn by model (top 6)",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 101
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "stacking": {
+                  "mode": "normal"
+                }
+              },
+              "unit": "currencyUSD"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "WITH top AS (\n  SELECT model FROM conversations.v_turn\n  WHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\n  GROUP BY model ORDER BY sum(input_usd + output_usd + cache_read_usd + cache_write_usd) DESC LIMIT 6\n)\nSELECT $__timeGroupAlias(created_at, '1d'),\n       model AS metric,\n       sum(input_usd + output_usd + cache_read_usd + cache_write_usd) / nullif(count(*), 0) AS value\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\n  AND model IN (SELECT model FROM top)\nGROUP BY 1, 2 ORDER BY 1"
+            }
+          ],
+          "description": "Daily mean cost of a turn."
+        },
+        {
+          "id": 43,
+          "type": "timeseries",
+          "title": "Spend vs cache savings per day",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 101
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "stacking": {
+                  "mode": "normal"
+                }
+              },
+              "unit": "currencyUSD"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1d'),\n       sum(input_usd + output_usd + cache_read_usd + cache_write_usd) AS \"spend\",\n       sum(cache_saved_usd) AS \"saved by cache\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1 ORDER BY 1"
+            }
+          ],
+          "description": ""
+        },
+        {
+          "id": 44,
+          "type": "barchart",
+          "title": "Spend by entrypoint",
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 109
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "fixed",
+                "fixedColor": "blue"
+              },
+              "unit": "currencyUSD"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT origin_entrypoint AS \"Entrypoint\", sum(input_usd + output_usd + cache_read_usd + cache_write_usd) AS \"Spend\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1 ORDER BY 2 DESC"
+            }
+          ],
+          "description": ""
+        },
+        {
+          "id": 45,
+          "type": "barchart",
+          "title": "Spend by driver",
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 109
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "fixed",
+                "fixedColor": "blue"
+              },
+              "unit": "currencyUSD"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT coalesce(driven_by, '(none)') AS \"Driven by\", sum(input_usd + output_usd + cache_read_usd + cache_write_usd) AS \"Spend\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1 ORDER BY 2 DESC"
+            }
+          ],
+          "description": "Who the spend belongs to: the operator, a parent agent, or a schedule."
+        },
+        {
+          "id": 46,
+          "type": "barchart",
+          "title": "Spend: human vs agent authored",
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 109
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "fixed",
+                "fixedColor": "blue"
+              },
+              "unit": "currencyUSD"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT author_kind AS \"Author\", sum(input_usd + output_usd + cache_read_usd + cache_write_usd) AS \"Spend\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1 ORDER BY 2 DESC"
+            }
+          ],
+          "description": ""
+        },
+        {
+          "id": 47,
+          "type": "table",
+          "title": "Spend by model and kind of cost",
+          "gridPos": {
+            "h": 9,
+            "w": 12,
+            "x": 0,
+            "y": 117
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "currencyUSD"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT model AS \"Model\",\n       sum(input_usd) AS \"Input\",\n       sum(output_usd) AS \"Output\",\n       sum(cache_read_usd) AS \"Cache read\",\n       sum(cache_write_usd) AS \"Cache write\",\n       sum(input_usd + output_usd + cache_read_usd + cache_write_usd) AS \"Total\",\n       sum(cache_saved_usd) AS \"Saved by cache\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1 ORDER BY \"Total\" DESC"
+            }
+          ],
+          "description": "Where the money goes for each model."
+        },
+        {
+          "id": 48,
+          "type": "table",
+          "title": "Most expensive conversations",
+          "gridPos": {
+            "h": 9,
+            "w": 12,
+            "x": 12,
+            "y": 117
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Spend"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "currencyUSD"
+                  }
+                ]
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT t.conversation_id::text AS \"Conversation\",\n       coalesce(c.name, '') AS \"Name\",\n       t.owner_username AS \"Owner\",\n       t.origin_entrypoint AS \"Entrypoint\",\n       count(*) AS \"Turns\",\n       sum(t.input_tokens + t.output_tokens + t.cache_read_tokens + t.cache_creation_tokens) AS \"Tokens\",\n       sum(t.input_usd + t.output_usd + t.cache_read_usd + t.cache_write_usd) AS \"Spend\"\nFROM conversations.v_turn t\nLEFT JOIN conversations.v_conversation c ON c.id = t.conversation_id\nWHERE $__timeFilter(t.created_at)\n  AND t.owner_username     IN ($owner)\n  AND t.origin_entrypoint  IN ($entrypoint)\n  AND t.source             IN ($source)\n  AND t.model              IN ($model)\n  AND t.upstream           IN ($upstream)\n  AND t.driven_by          IN ($driven_by)\nGROUP BY 1, 2, 3, 4 ORDER BY \"Spend\" DESC LIMIT 25"
+            }
+          ],
+          "description": "The conversations behind the spend."
+        }
+      ],
+      "title": "Cost depth",
+      "type": "row"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 97
+      },
+      "id": 49,
+      "panels": [
+        {
+          "id": 50,
+          "type": "table",
+          "title": "Latency by model",
+          "gridPos": {
+            "h": 9,
+            "w": 24,
+            "x": 0,
+            "y": 98
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": "p50|p95|p99"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "ms"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 0
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Output tok/s (median)"
+                },
+                "properties": [
+                  {
+                    "id": "decimals",
+                    "value": 1
+                  }
+                ]
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT model AS \"Model\",\n       count(*) AS \"Turns\",\n       percentile_cont(0.5)  WITHIN GROUP (ORDER BY latency_ms) AS \"p50\",\n       percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS \"p95\",\n       percentile_cont(0.99) WITHIN GROUP (ORDER BY latency_ms) AS \"p99\",\n       percentile_cont(0.5)  WITHIN GROUP (ORDER BY output_tokens / nullif(latency_ms / 1000.0, 0)) AS \"Output tok/s (median)\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at) AND status = 'complete' AND latency_ms > 0\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1 HAVING count(*) >= 5 ORDER BY \"Turns\" DESC"
+            }
+          ],
+          "description": "Completed turns only. Latency is the full stream duration; tokens per second is output tokens over it."
+        },
+        {
+          "id": 51,
+          "type": "timeseries",
+          "title": "p95 latency by upstream",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 107
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "stacking": {
+                  "mode": "normal"
+                }
+              },
+              "unit": "ms"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1h'),\n       upstream AS metric,\n       percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS value\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at) AND status = 'complete' AND latency_ms > 0\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1, 2 ORDER BY 1"
+            }
+          ],
+          "description": ""
+        },
+        {
+          "id": 52,
+          "type": "timeseries",
+          "title": "Output tokens per second by model (median, daily)",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 107
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "stacking": {
+                  "mode": "normal"
+                }
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "WITH top AS (\n  SELECT model FROM conversations.v_turn\n  WHERE $__timeFilter(created_at) AND status = 'complete'\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\n  GROUP BY model ORDER BY count(*) DESC LIMIT 6\n)\nSELECT $__timeGroupAlias(created_at, '1d'),\n       model AS metric,\n       percentile_cont(0.5) WITHIN GROUP (ORDER BY output_tokens / nullif(latency_ms / 1000.0, 0)) AS value\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at) AND status = 'complete' AND latency_ms > 0\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\n  AND model IN (SELECT model FROM top)\nGROUP BY 1, 2 ORDER BY 1"
+            }
+          ],
+          "description": "Generation speed, a proxy for provider health and load."
+        }
+      ],
+      "title": "Latency",
+      "type": "row"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 98
+      },
+      "id": 53,
+      "panels": [
+        {
+          "id": 54,
+          "type": "stat",
+          "title": "Out of credit or key refused",
+          "gridPos": {
+            "h": 5,
+            "w": 6,
+            "x": 0,
+            "y": 99
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "red",
+                    "value": 1
+                  }
+                ]
+              },
+              "color": {
+                "mode": "thresholds"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT count(*) AS \"Turns\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at) AND status = 'error' AND error IS NOT NULL\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\n  AND CASE\n    WHEN error ILIKE '%append response failed%' OR error ILIKE '%decompose request failed%'\n      OR error ILIKE '%capture:%' OR error ILIKE '%capture parse failed%' THEN 'capture_failed'\n    WHEN error ILIKE '%credit balance is too low%' OR error ILIKE '%insufficient_quota%'\n      OR error ILIKE '%usage_limit_reached%' OR error ILIKE '%exceeded your current quota%'\n      OR error ILIKE '%insufficient credits%' OR error ILIKE '%requires more credits%'\n      OR error ILIKE '%billing_error%' OR error ILIKE '%payment_required%'\n      OR error ~* '(^|[^0-9])402([^0-9]|$)' THEN 'usage_limit'\n    WHEN error ILIKE '%authentication_error%' OR error ILIKE '%invalid x-api-key%'\n      OR error ~* '(^|[^0-9])40[13]([^0-9]|$)' THEN 'auth'\n    WHEN error ILIKE '%rate_limit%' OR error ~* '(^|[^0-9])429([^0-9]|$)' THEN 'rate_limit'\n    WHEN error ILIKE '%overloaded%' OR error ~* '(^|[^0-9])529([^0-9]|$)' THEN 'overloaded'\n    WHEN error ILIKE '%prompt is too long%' THEN 'prompt_too_large'\n    WHEN error ILIKE '%canceled%' OR error ILIKE '%client disconnected%' THEN 'client_canceled'\n    WHEN error ILIKE '%timeout%' OR error ILIKE '%api_error%' OR error ~* '(^|[^0-9])5[0-9][0-9]([^0-9]|$)' THEN 'transient'\n    ELSE 'other'\n  END IN ('usage_limit', 'auth')"
+            }
+          ],
+          "description": "Turns that failed because the account is out of credit or the key was refused. The agents stop until someone intervenes."
+        },
+        {
+          "id": 55,
+          "type": "stat",
+          "title": "Capture failures",
+          "gridPos": {
+            "h": 5,
+            "w": 6,
+            "x": 6,
+            "y": 99
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  }
+                ]
+              },
+              "color": {
+                "mode": "thresholds"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT count(*) AS \"Turns\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at) AND status = 'error' AND error IS NOT NULL\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\n  AND CASE\n    WHEN error ILIKE '%append response failed%' OR error ILIKE '%decompose request failed%'\n      OR error ILIKE '%capture:%' OR error ILIKE '%capture parse failed%' THEN 'capture_failed'\n    WHEN error ILIKE '%credit balance is too low%' OR error ILIKE '%insufficient_quota%'\n      OR error ILIKE '%usage_limit_reached%' OR error ILIKE '%exceeded your current quota%'\n      OR error ILIKE '%insufficient credits%' OR error ILIKE '%requires more credits%'\n      OR error ILIKE '%billing_error%' OR error ILIKE '%payment_required%'\n      OR error ~* '(^|[^0-9])402([^0-9]|$)' THEN 'usage_limit'\n    WHEN error ILIKE '%authentication_error%' OR error ILIKE '%invalid x-api-key%'\n      OR error ~* '(^|[^0-9])40[13]([^0-9]|$)' THEN 'auth'\n    WHEN error ILIKE '%rate_limit%' OR error ~* '(^|[^0-9])429([^0-9]|$)' THEN 'rate_limit'\n    WHEN error ILIKE '%overloaded%' OR error ~* '(^|[^0-9])529([^0-9]|$)' THEN 'overloaded'\n    WHEN error ILIKE '%prompt is too long%' THEN 'prompt_too_large'\n    WHEN error ILIKE '%canceled%' OR error ILIKE '%client disconnected%' THEN 'client_canceled'\n    WHEN error ILIKE '%timeout%' OR error ILIKE '%api_error%' OR error ~* '(^|[^0-9])5[0-9][0-9]([^0-9]|$)' THEN 'transient'\n    ELSE 'other'\n  END = 'capture_failed'"
+            }
+          ],
+          "description": "The turn reached the daemon but recording it failed (for example an ordinal collision). The provider is not at fault."
+        },
+        {
+          "id": 56,
+          "type": "barchart",
+          "title": "Errors by class",
+          "gridPos": {
+            "h": 5,
+            "w": 12,
+            "x": 12,
+            "y": 99
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "fixed",
+                "fixedColor": "blue"
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT CASE\n    WHEN error ILIKE '%append response failed%' OR error ILIKE '%decompose request failed%'\n      OR error ILIKE '%capture:%' OR error ILIKE '%capture parse failed%' THEN 'capture_failed'\n    WHEN error ILIKE '%credit balance is too low%' OR error ILIKE '%insufficient_quota%'\n      OR error ILIKE '%usage_limit_reached%' OR error ILIKE '%exceeded your current quota%'\n      OR error ILIKE '%insufficient credits%' OR error ILIKE '%requires more credits%'\n      OR error ILIKE '%billing_error%' OR error ILIKE '%payment_required%'\n      OR error ~* '(^|[^0-9])402([^0-9]|$)' THEN 'usage_limit'\n    WHEN error ILIKE '%authentication_error%' OR error ILIKE '%invalid x-api-key%'\n      OR error ~* '(^|[^0-9])40[13]([^0-9]|$)' THEN 'auth'\n    WHEN error ILIKE '%rate_limit%' OR error ~* '(^|[^0-9])429([^0-9]|$)' THEN 'rate_limit'\n    WHEN error ILIKE '%overloaded%' OR error ~* '(^|[^0-9])529([^0-9]|$)' THEN 'overloaded'\n    WHEN error ILIKE '%prompt is too long%' THEN 'prompt_too_large'\n    WHEN error ILIKE '%canceled%' OR error ILIKE '%client disconnected%' THEN 'client_canceled'\n    WHEN error ILIKE '%timeout%' OR error ILIKE '%api_error%' OR error ~* '(^|[^0-9])5[0-9][0-9]([^0-9]|$)' THEN 'transient'\n    ELSE 'other'\n  END AS \"Class\", count(*) AS \"Turns\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at) AND status = 'error' AND error IS NOT NULL\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1 ORDER BY 2 DESC"
+            }
+          ],
+          "description": "Classified from the stored error text with the provider's own wording; the live metric rafiki_llm_errors_total classifies from the typed error and is exact."
+        },
+        {
+          "id": 57,
+          "type": "timeseries",
+          "title": "Errors by class per day",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 104
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                },
+                "fillOpacity": 40
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1d'),\n       CASE\n    WHEN error ILIKE '%append response failed%' OR error ILIKE '%decompose request failed%'\n      OR error ILIKE '%capture:%' OR error ILIKE '%capture parse failed%' THEN 'capture_failed'\n    WHEN error ILIKE '%credit balance is too low%' OR error ILIKE '%insufficient_quota%'\n      OR error ILIKE '%usage_limit_reached%' OR error ILIKE '%exceeded your current quota%'\n      OR error ILIKE '%insufficient credits%' OR error ILIKE '%requires more credits%'\n      OR error ILIKE '%billing_error%' OR error ILIKE '%payment_required%'\n      OR error ~* '(^|[^0-9])402([^0-9]|$)' THEN 'usage_limit'\n    WHEN error ILIKE '%authentication_error%' OR error ILIKE '%invalid x-api-key%'\n      OR error ~* '(^|[^0-9])40[13]([^0-9]|$)' THEN 'auth'\n    WHEN error ILIKE '%rate_limit%' OR error ~* '(^|[^0-9])429([^0-9]|$)' THEN 'rate_limit'\n    WHEN error ILIKE '%overloaded%' OR error ~* '(^|[^0-9])529([^0-9]|$)' THEN 'overloaded'\n    WHEN error ILIKE '%prompt is too long%' THEN 'prompt_too_large'\n    WHEN error ILIKE '%canceled%' OR error ILIKE '%client disconnected%' THEN 'client_canceled'\n    WHEN error ILIKE '%timeout%' OR error ILIKE '%api_error%' OR error ~* '(^|[^0-9])5[0-9][0-9]([^0-9]|$)' THEN 'transient'\n    ELSE 'other'\n  END AS metric,\n       count(*) AS value\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at) AND status = 'error' AND error IS NOT NULL\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1, 2 ORDER BY 1"
+            }
+          ],
+          "description": ""
+        },
+        {
+          "id": 58,
+          "type": "timeseries",
+          "title": "Error rate by upstream per day",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 104
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "stacking": {
+                  "mode": "normal"
+                }
+              },
+              "unit": "percent"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1d'),\n       upstream AS metric,\n       100.0 * count(*) FILTER (WHERE status = 'error') / nullif(count(*), 0) AS value\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1, 2 ORDER BY 1"
+            }
+          ],
+          "description": ""
+        },
+        {
+          "id": 59,
+          "type": "table",
+          "title": "Errors by class, upstream and model",
+          "gridPos": {
+            "h": 9,
+            "w": 24,
+            "x": 0,
+            "y": 112
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT CASE\n    WHEN error ILIKE '%append response failed%' OR error ILIKE '%decompose request failed%'\n      OR error ILIKE '%capture:%' OR error ILIKE '%capture parse failed%' THEN 'capture_failed'\n    WHEN error ILIKE '%credit balance is too low%' OR error ILIKE '%insufficient_quota%'\n      OR error ILIKE '%usage_limit_reached%' OR error ILIKE '%exceeded your current quota%'\n      OR error ILIKE '%insufficient credits%' OR error ILIKE '%requires more credits%'\n      OR error ILIKE '%billing_error%' OR error ILIKE '%payment_required%'\n      OR error ~* '(^|[^0-9])402([^0-9]|$)' THEN 'usage_limit'\n    WHEN error ILIKE '%authentication_error%' OR error ILIKE '%invalid x-api-key%'\n      OR error ~* '(^|[^0-9])40[13]([^0-9]|$)' THEN 'auth'\n    WHEN error ILIKE '%rate_limit%' OR error ~* '(^|[^0-9])429([^0-9]|$)' THEN 'rate_limit'\n    WHEN error ILIKE '%overloaded%' OR error ~* '(^|[^0-9])529([^0-9]|$)' THEN 'overloaded'\n    WHEN error ILIKE '%prompt is too long%' THEN 'prompt_too_large'\n    WHEN error ILIKE '%canceled%' OR error ILIKE '%client disconnected%' THEN 'client_canceled'\n    WHEN error ILIKE '%timeout%' OR error ILIKE '%api_error%' OR error ~* '(^|[^0-9])5[0-9][0-9]([^0-9]|$)' THEN 'transient'\n    ELSE 'other'\n  END AS \"Class\",\n       upstream AS \"Upstream\",\n       model AS \"Model\",\n       count(*) AS \"Turns\",\n       max(created_at) AS \"Last seen\",\n       left(max(error), 140) AS \"Example\"\nFROM conversations.v_turn\nWHERE $__timeFilter(created_at) AND status = 'error' AND error IS NOT NULL\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\nGROUP BY 1, 2, 3 ORDER BY \"Turns\" DESC LIMIT 30"
+            }
+          ],
+          "description": ""
+        }
+      ],
+      "title": "Failures by class",
+      "type": "row"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 99
+      },
+      "id": 60,
+      "panels": [
+        {
+          "id": 61,
+          "type": "barchart",
+          "title": "Conversations by status",
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 100
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "fixed",
+                "fixedColor": "blue"
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT status AS \"Status\", count(*) AS \"Conversations\"\nFROM conversations.v_conversation\nWHERE $__timeFilter(created_at)\n  AND owner_username IN ($owner)\nGROUP BY 1 ORDER BY 2 DESC"
+            }
+          ],
+          "description": ""
+        },
+        {
+          "id": 62,
+          "type": "barchart",
+          "title": "Conversations by persona",
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 100
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "fixed",
+                "fixedColor": "blue"
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT coalesce(persona, '(none)') AS \"Persona\", count(*) AS \"Conversations\"\nFROM conversations.v_conversation\nWHERE $__timeFilter(created_at)\n  AND owner_username IN ($owner)\nGROUP BY 1 ORDER BY 2 DESC"
+            }
+          ],
+          "description": ""
+        },
+        {
+          "id": 63,
+          "type": "barchart",
+          "title": "Turns per conversation",
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 100
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "fixed",
+                "fixedColor": "blue"
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT bucket AS \"Turns\", count(*) AS \"Conversations\" FROM (\n  SELECT CASE WHEN n = 1 THEN '1'\n              WHEN n <= 5 THEN '2-5'\n              WHEN n <= 20 THEN '6-20'\n              WHEN n <= 100 THEN '21-100'\n              WHEN n <= 500 THEN '101-500'\n              ELSE '500+' END AS bucket,\n         CASE WHEN n = 1 THEN 1 WHEN n <= 5 THEN 2 WHEN n <= 20 THEN 3 WHEN n <= 100 THEN 4 WHEN n <= 500 THEN 5 ELSE 6 END AS ord\n  FROM (\n    SELECT conversation_id, count(*) AS n\n    FROM conversations.v_turn\n    WHERE $__timeFilter(created_at)\n  AND owner_username     IN ($owner)\n  AND origin_entrypoint  IN ($entrypoint)\n  AND source             IN ($source)\n  AND model              IN ($model)\n  AND upstream           IN ($upstream)\n  AND driven_by          IN ($driven_by)\n    GROUP BY 1\n  ) per_conv\n) b GROUP BY bucket, ord ORDER BY ord"
+            }
+          ],
+          "description": "How long conversations run."
+        },
+        {
+          "id": 64,
+          "type": "timeseries",
+          "title": "Conversations started per day by driver",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 108
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "stacking": {
+                  "mode": "normal",
+                  "group": "A"
+                },
+                "fillOpacity": 40
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT $__timeGroupAlias(created_at, '1d'),\n       coalesce(driven_by, '(none)') AS metric,\n       count(*) AS value\nFROM conversations.v_conversation\nWHERE $__timeFilter(created_at)\n  AND owner_username IN ($owner)\nGROUP BY 1, 2 ORDER BY 1"
+            }
+          ],
+          "description": ""
+        },
+        {
+          "id": 65,
+          "type": "table",
+          "title": "Longest-running conversations",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 108
+          },
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${pg}"
+          },
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Span"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "${pg}"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "refId": "A",
+              "rawSql": "SELECT id::text AS \"Conversation\",\n       coalesce(name, '') AS \"Name\",\n       owner_username AS \"Owner\",\n       status AS \"Status\",\n       created_at AS \"Started\",\n       extract(epoch FROM updated_at - created_at) AS \"Span\"\nFROM conversations.v_conversation\nWHERE $__timeFilter(created_at)\n  AND owner_username IN ($owner)\nORDER BY updated_at - created_at DESC LIMIT 15"
+            }
+          ],
+          "description": ""
+        }
+      ],
+      "title": "Conversations",
+      "type": "row"
+    }
+  ]
+}

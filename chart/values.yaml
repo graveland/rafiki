@@ -1,0 +1,148 @@
+image:
+  # Published by .github/workflows/daemon-image.yml: :latest and :sha-<short>
+  # on every push to main, plus :vX.Y.Z, :vX.Y and (from 1.0) :vX on a release tag.
+  repository: ghcr.io/graveland/rafiki
+  # Defaults to the chart's appVersion; one of the two must be set.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Stable identity of this daemon: the holder recorded on its conversation
+# leases. It must survive rollouts and be unique per running daemon, so it has
+# no default. Any short unique string works, e.g. a ULID.
+daemonId: ""
+
+postgres:
+  # external: the DSN comes from the RAFIKI_DB key of the environment Secret.
+  #   Any libpq parameter may ride in it (sslmode, connect_timeout, ...).
+  #   The server needs PostgreSQL 18+, the vector and pg_textsearch extensions
+  #   (pg_textsearch in shared_preload_libraries), and a superuser for the first
+  #   migration, because both extensions are untrusted.
+  # embedded: rafikid runs its own PostgreSQL on a PersistentVolumeClaim. The
+  #   first start downloads the server tree from github.com once.
+  mode: external
+  embedded:
+    persistence:
+      size: 20Gi
+      storageClass: ""
+      existingClaim: ""
+
+# The daemon's environment, loaded with envFrom. Keys: RAFIKI_DB (external mode
+# only), RAFIKI_CONTROL_TOKEN, RAFIKI_SERVE_TOKEN, RAFIKI_SECRETS_KEY, the
+# provider API key variables named in providersToml, and
+# RAFIKI_OIDC_CLIENT_SECRET when oidc is on.
+secrets:
+  existingSecret: ""
+
+# Renders the environment Secret (and the optional oidc and mcp files) from an
+# External Secrets Operator store instead of secrets.existingSecret.
+externalSecrets:
+  enabled: false
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: ""
+  # ENV_NAME: {key, property}
+  env: {}
+  #  ANTHROPIC_API_KEY: {key: rafiki, property: anthropic_api_key}
+  # Builds RAFIKI_DB (external mode). dsnTemplate is an ESO template over
+  # .username and .password, passed through verbatim.
+  db:
+    dsnTemplate: ""
+    #  postgresql://{{ .username | urlquery }}:{{ .password | urlquery }}@pg:5432/rafiki?sslmode=require
+    username: {key: "", property: username}
+    password: {key: "", property: password}
+
+# TLS for the control listener (:8036) is mandatory: set one of these.
+tls:
+  existingSecret: ""   # a kubernetes.io/tls Secret
+  certManager:
+    enabled: false
+    issuerRef: {kind: ClusterIssuer, name: ""}
+
+# Public name executors and clients reach the control listener at.
+controlHost: ""
+
+# Executors and clients dial the control listener; broadcast is the
+# unauthenticated-by-token public listener.
+broadcast:
+  enabled: false
+  host: ""
+
+# providers.toml REPLACES rafikid's built-in provider defaults, so every
+# provider in use is spelled out here.
+providersToml: |
+  default_provider = "anthropic"
+
+  [providers.anthropic]
+  kind = "anthropic"
+  api_key_env = "ANTHROPIC_API_KEY"
+  fallback = ["openrouter"]
+
+  [providers.openrouter]
+  kind = "anthropic-openrouter"
+  api_key_env = "OPENROUTER_API_KEY"
+
+# Contents of rafikid.toml (RAFIKI_CONFIG). Empty mounts no file. Decoded
+# strictly: an unknown key fails startup. Example:
+#   [telemetry]
+#   endpoint = "http://tempo.tempo.svc:4318"
+#   protocol = "http/protobuf"
+#   content  = "off"
+rafikidToml: ""
+
+oidc:
+  # Empty issuer disables OIDC login.
+  issuer: ""
+  clientId: ""
+  # Reads client_id from the secret store instead (needs externalSecrets.enabled).
+  clientIdRemoteRef: {key: "", property: ""}
+  clientSecretEnv: RAFIKI_OIDC_CLIENT_SECRET
+  emailDomains: []
+
+# MCP servers (RAFIKI_MCP_CONFIG). It usually carries bearer tokens, so it is
+# always a Secret. Give one of: an existing Secret with key mcp.json, the
+# document itself, or an External Secrets template.
+mcp:
+  existingSecret: ""
+  config: ""
+  externalSecret:
+    template: ""
+    data: []   # [{secretKey, key, property}]
+
+# Record every upstream request body (RAFIKI_RECORD_REQUESTS). The table grows
+# by gigabytes a week; enable only while debugging a provider interaction.
+recordRequests: false
+
+resources:
+  requests: {cpu: 250m, memory: 1536Mi}
+  limits: {memory: 1536Mi}
+
+podSecurityContext:
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Gateway API exposure. Off: the Services are ClusterIP and you bring your own
+# ingress.
+gateway:
+  enabled: false
+  className: ""
+  # Broadcast terminates TLS at the gateway with a Secret that may live in
+  # another namespace; a ReferenceGrant is rendered there when it does.
+  broadcastTLS: {name: "", namespace: ""}
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  labels: {}
+
+# Grafana dashboards, one ConfigMap per file, labelled for the Grafana sidecar.
+dashboards:
+  enabled: false
+  label: {grafana_dashboard: "1"}

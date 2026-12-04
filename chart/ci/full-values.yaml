@@ -1,0 +1,30 @@
+image: {repository: example.invalid/rafiki, tag: v0.0.0}
+daemonId: TESTDAEMON
+controlHost: rafiki.example.com
+tls: {certManager: {enabled: true, issuerRef: {kind: ClusterIssuer, name: le}}}
+broadcast: {enabled: true, host: broadcast.example.com}
+gateway: {enabled: true, className: cilium, broadcastTLS: {name: wild, namespace: cert-manager}}
+externalSecrets:
+  enabled: true
+  secretStoreRef: {kind: ClusterSecretStore, name: vault}
+  env:
+    ANTHROPIC_API_KEY: {key: rafiki, property: anthropic_api_key}
+    RAFIKI_CONTROL_TOKEN: {key: rafiki, property: control_token}
+  db:
+    dsnTemplate: 'postgresql://{{ .username | urlquery }}:{{ .password | urlquery }}@pg:5432/rafiki?sslmode=require'
+    username: {key: proddb/rafiki, property: username}
+    password: {key: proddb/rafiki, property: password}
+oidc:
+  issuer: https://idp.example.com
+  clientIdRemoteRef: {key: rafiki/openid, property: client_id}
+  emailDomains: [example.com]
+mcp:
+  externalSecret:
+    template: '{"mcpServers":{"x":{"url":"https://x/mcp","headers":{"Authorization":"Bearer {{ .tok }}"}}}}'
+    data: [{secretKey: tok, key: rafiki, property: tok}]
+rafikidToml: |
+  [telemetry]
+  endpoint = "http://tempo:4318"
+serviceMonitor: {enabled: true, labels: {release: monitoring}}
+dashboards: {enabled: true}
+recordRequests: true

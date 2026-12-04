@@ -1,0 +1,12 @@
+{{- if and .Values.tls.certManager.enabled (not .Values.tls.existingSecret) }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "rafiki.fullname" . }}-control
+  labels: {{- include "rafiki.labels" . | nindent 4 }}
+spec:
+  dnsNames:
+    - {{ required "controlHost is required for tls.certManager" .Values.controlHost }}
+  issuerRef: {{- toYaml .Values.tls.certManager.issuerRef | nindent 4 }}
+  secretName: {{ include "rafiki.tlsSecret" . }}
+{{- end }}

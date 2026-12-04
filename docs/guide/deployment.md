@@ -6,8 +6,11 @@ socket. This page is for the other shape: a daemon on a server (a VM or
 Kubernetes) that several people, executors and integrations reach over the
 network.
 
-There is no `rafiki setup` for this and no published Helm chart (one is
-planned). You run the pieces yourself; this page lists what they need.
+There is no `rafiki setup` for this. On Kubernetes, the Helm chart in
+[`chart/`](../../chart/README.md) deploys the daemon, with either an
+external PostgreSQL or `postgres.mode=embedded` (the daemon's own server on a
+PersistentVolumeClaim). Elsewhere you run the pieces yourself; this page lists
+what they need.
 
 ## The pieces
 

@@ -1,0 +1,193 @@
+{{- $embedded := include "rafiki.embedded" . }}
+{{- $image := include "rafiki.image" . }}
+{{- $name := include "rafiki.fullname" . }}
+{{- $stateRoot := "/var/lib/rafiki" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: {{- include "rafiki.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {{- include "rafiki.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "rafiki.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        # Recreate + one replica: the old pod is gone before this runs, and
+        # rafikid does not start until it exits 0. The daemon migrates only
+        # with --dev, so this is the schema's only owner.
+        - name: migrate
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["migrate"]
+          env:
+            {{- if $embedded }}
+            - name: RAFIKI_DB
+              value: embedded
+            {{- include "rafiki.xdgEnv" . | nindent 12 }}
+            {{- else }}
+            - name: RAFIKI_DB
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rafiki.envSecret" . }}
+                  key: RAFIKI_DB
+            {{- end }}
+          {{- if $embedded }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ $stateRoot }}
+          {{- end }}
+      containers:
+        - name: rafikid
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8035
+            - name: control
+              containerPort: 8036
+            {{- if .Values.broadcast.enabled }}
+            - name: broadcast
+              containerPort: 4335
+            {{- end }}
+          envFrom:
+            - secretRef:
+                name: {{ include "rafiki.envSecret" . }}
+          env:
+            {{- if $embedded }}
+            # Explicit env wins over envFrom, so a stray RAFIKI_DB in the
+            # Secret cannot redirect an embedded install.
+            - name: RAFIKI_DB
+              value: embedded
+            {{- include "rafiki.xdgEnv" . | nindent 12 }}
+            {{- end }}
+            - name: RAFIKI_CONTROL_LISTEN
+              value: "tcp::8036"
+            - name: RAFIKI_CONTROL_TLS_CERT
+              value: /etc/rafiki/tls/tls.crt
+            - name: RAFIKI_CONTROL_TLS_KEY
+              value: /etc/rafiki/tls/tls.key
+            {{- if .Values.broadcast.enabled }}
+            - name: RAFIKI_BROADCAST_LISTEN
+              value: ":4335"
+            {{- end }}
+            {{- if .Values.recordRequests }}
+            - name: RAFIKI_RECORD_REQUESTS
+              value: "1"
+            {{- end }}
+            # Executors reach the daemon at /executor/connect on the control
+            # listener, upgraded out of HTTP/1.1. This flag is what mounts it.
+            - name: RAFIKI_EXECUTORS_ENABLED
+              value: "1"
+            - name: RAFIKI_EXECUTOR_BINARIES
+              value: {{ if $embedded }}{{ $stateRoot }}/cache{{ else }}/home/rafiki/.cache/rafiki{{ end }}/executor-binaries/dev
+            - name: RAFIKI_PROVIDERS
+              value: /etc/rafiki/providers.toml
+            {{- if include "rafiki.mcpEnabled" . }}
+            - name: RAFIKI_MCP_CONFIG
+              value: /etc/rafiki/mcp.json
+            {{- end }}
+            {{- if .Values.rafikidToml }}
+            - name: RAFIKI_CONFIG
+              value: /etc/rafiki/rafikid.toml
+            {{- end }}
+            # A restarted daemon reclaims its own conversation leases through
+            # this id; the pod filesystem is ephemeral, so it cannot be
+            # generated. Unique per running daemon.
+            - name: RAFIKI_DAEMON_ID
+              value: {{ required "daemonId is required" .Values.daemonId | quote }}
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/rafiki/tls
+              readOnly: true
+            - name: config
+              mountPath: /etc/rafiki/providers.toml
+              subPath: providers.toml
+              readOnly: true
+            {{- if .Values.rafikidToml }}
+            - name: config
+              mountPath: /etc/rafiki/rafikid.toml
+              subPath: rafikid.toml
+              readOnly: true
+            {{- end }}
+            {{- if include "rafiki.oidcEnabled" . }}
+            # oidc.toml has no path override: the daemon reads it from
+            # <ConfigDir>, the rafiki user's ~/.config/rafiki.
+            - name: oidc
+              mountPath: /home/rafiki/.config/rafiki/oidc.toml
+              subPath: oidc.toml
+              readOnly: true
+            {{- end }}
+            {{- if include "rafiki.mcpEnabled" . }}
+            - name: mcp
+              mountPath: /etc/rafiki/mcp.json
+              subPath: mcp.json
+              readOnly: true
+            {{- end }}
+            {{- if $embedded }}
+            - name: data
+              mountPath: {{ $stateRoot }}
+            {{- else }}
+            # The whole <CacheDir>: the image creates it root-owned, and an
+            # emptyDir (0777) makes every cache file writable by the daemon.
+            - name: cache
+              mountPath: /home/rafiki/.cache/rafiki
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ include "rafiki.tlsSecret" . }}
+        - name: config
+          configMap:
+            name: {{ $name }}-config
+        {{- if include "rafiki.oidcEnabled" . }}
+        - name: oidc
+          {{- if include "rafiki.oidcFromSecret" . }}
+          secret:
+            secretName: {{ $name }}-oidc
+          {{- else }}
+          configMap:
+            name: {{ $name }}-oidc
+          {{- end }}
+        {{- end }}
+        {{- if include "rafiki.mcpEnabled" . }}
+        - name: mcp
+          secret:
+            secretName: {{ include "rafiki.mcpSecret" . }}
+        {{- end }}
+        {{- if $embedded }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-data" $name) .Values.postgres.embedded.persistence.existingClaim }}
+        {{- else }}
+        - name: cache
+          emptyDir:
+            sizeLimit: 1Gi
+        {{- end }}

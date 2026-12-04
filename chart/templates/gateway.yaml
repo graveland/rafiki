@@ -1,0 +1,99 @@
+{{- if .Values.gateway.enabled }}
+{{- $name := include "rafiki.fullname" . }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ $name }}-control
+  labels: {{- include "rafiki.labels" . | nindent 4 }}
+spec:
+  gatewayClassName: {{ required "gateway.className" .Values.gateway.className }}
+  listeners:
+    - name: control
+      protocol: TLS
+      port: 443
+      hostname: {{ required "controlHost is required for gateway.enabled" .Values.controlHost }}
+      tls:
+        mode: Passthrough
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1alpha2
+kind: TLSRoute
+metadata:
+  name: {{ $name }}-control
+  labels: {{- include "rafiki.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $name }}-control
+  hostnames:
+    - {{ .Values.controlHost }}
+  rules:
+    - backendRefs:
+        - name: {{ $name }}-control
+          port: 8036
+{{- if .Values.broadcast.enabled }}
+{{- $tls := .Values.gateway.broadcastTLS }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ $name }}-broadcast
+  labels: {{- include "rafiki.labels" . | nindent 4 }}
+spec:
+  gatewayClassName: {{ .Values.gateway.className }}
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: {{ required "broadcast.host" .Values.broadcast.host }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: {{ required "gateway.broadcastTLS.name" $tls.name }}
+            {{- if and $tls.namespace (ne $tls.namespace .Release.Namespace) }}
+            namespace: {{ $tls.namespace }}
+            {{- end }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $name }}-broadcast
+  labels: {{- include "rafiki.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $name }}-broadcast
+  hostnames:
+    - {{ .Values.broadcast.host }}
+  rules:
+    - backendRefs:
+        - name: {{ $name }}-broadcast
+          port: 80
+{{- if and $tls.namespace (ne $tls.namespace .Release.Namespace) }}
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: {{ $name }}-allow-cert-ref
+  namespace: {{ $tls.namespace }}
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      namespace: {{ .Release.Namespace }}
+  to:
+    - group: ""
+      kind: Secret
+      name: {{ $tls.name }}
+{{- end }}
+{{- end }}
+{{- end }}

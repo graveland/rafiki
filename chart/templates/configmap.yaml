@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rafiki.fullname" . }}-config
+  labels: {{- include "rafiki.labels" . | nindent 4 }}
+data:
+  providers.toml: |
+    {{- .Values.providersToml | nindent 4 }}
+  {{- if .Values.rafikidToml }}
+  rafikid.toml: |
+    {{- .Values.rafikidToml | nindent 4 }}
+  {{- end }}
+{{- if and (include "rafiki.oidcEnabled" .) (not (include "rafiki.oidcFromSecret" .)) }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rafiki.fullname" . }}-oidc
+  labels: {{- include "rafiki.labels" . | nindent 4 }}
+data:
+  oidc.toml: |
+    issuer            = {{ .Values.oidc.issuer | quote }}
+    client_id         = {{ required "oidc.clientId or oidc.clientIdRemoteRef is required" .Values.oidc.clientId | quote }}
+    client_secret_env = {{ .Values.oidc.clientSecretEnv | quote }}
+    email_domains     = [{{ range $i, $d := .Values.oidc.emailDomains }}{{ if $i }}, {{ end }}{{ $d | quote }}{{ end }}]
+{{- end }}

@@ -1,0 +1,5 @@
+image: {repository: example.invalid/rafiki, tag: v0.0.0}
+daemonId: TESTDAEMON
+controlHost: rafiki.example.com
+secrets: {existingSecret: rafiki-env}
+tls: {existingSecret: rafiki-tls}
