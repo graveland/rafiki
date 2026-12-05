@@ -1410,3 +1410,62 @@ func TestSearchRailRendersThroughTheView(t *testing.T) {
 	v = c.View().Content
 	ck.StrContains(v, "kid", "the expanded child is drawn")
 }
+
+func searchRune(r rune) tea.KeyPressMsg { return tea.KeyPressMsg{Code: r, Text: string(r)} }
+
+// While search is taking a query, a plain letter that is also a row verb is
+// query text; esc ends the typing and the same letter then runs the verb, and
+// `/` returns to typing.
+func TestSearchRailForkKeyIsTextOnlyWhileTyping(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	closed := searchListing("conv-closed", "old work", 0)
+	closed.ChildId = "c_old"
+	closed.Model = "anthropic/m"
+	closed.State = rafikiv1.ConversationState_CONVERSATION_STATE_CLOSED
+	fake := &searchFakeClient{pages: map[string]*rafikiv1.ListConversationsResponse{
+		"|": searchPageResp(closed),
+	}}
+	c := searchCockpit(t, fake)
+	ck.Require().True(c.searchTyping, "search opens taking a query")
+
+	c.Update(searchRune('f'))
+	ck.Eq("f", c.search.query, "f typed while editing the query")
+	ck.Nil(c.form, "f typed while editing must not open the fork form")
+	searchTickNow(t, c)
+
+	c.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	ck.True(c.searchOpen, "esc with a query only stops typing")
+	ck.False(c.searchTyping, "esc stops typing")
+
+	c.Update(searchRune('x'))
+	ck.Eq("f", c.search.query, "a plain key outside typing mode does not edit the query")
+
+	c.Update(searchRune('/'))
+	ck.True(c.searchTyping, "/ resumes typing")
+	c.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+
+	c.Update(searchRune('f'))
+	ck.Require().NotNil(c.form, "f on a search row opens the fork form")
+	ck.Require().NotNil(c.form.forkFrom, "the form is a fork")
+	ck.Eq("c_old", c.form.forkFrom.ChildID, "fork source is the row's agent, closed or not")
+	ck.Eq("anthropic/m", c.form.inputs[fieldModel].Value(), "the model seeds from the row")
+	ck.False(c.searchOpen, "search closes so the spawn's hop can focus the fork")
+}
+
+// A conversation with no linked agent has nothing the daemon can name as a
+// fork source: say so instead of opening a form that cannot submit.
+func TestSearchRailForkOfAConversationWithNoAgentSaysSo(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	fake := &searchFakeClient{pages: map[string]*rafikiv1.ListConversationsResponse{
+		"|": searchPageResp(searchListing("conv-orphan", "orphan", 0)),
+	}}
+	c := searchCockpit(t, fake)
+	c.Update(searchRune('q'))
+	searchTickNow(t, c)
+	c.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	ck.Require().False(c.searchTyping, "setup: typing stopped")
+
+	c.Update(searchRune('f'))
+	ck.Nil(c.form, "no form for an unlinked conversation")
+	ck.True(c.searchOpen, "search stays open")
+}

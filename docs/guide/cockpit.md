@@ -162,6 +162,14 @@ agent rail is back exactly as you left it.
 - **Type** to filter by content (a BM25 match over the conversation's text);
   with no query it lists recent conversations. Typing is debounced, so one
   request goes out per pause rather than per keystroke. `backspace` edits.
+  Search opens in typing mode, where every printable key is query text.
+  `esc` stops typing (with nothing typed it leaves search instead), and
+  `/` starts typing again.
+- **`f`** (outside typing mode) forks the conversation under the cursor: the
+  create form opens with that conversation's agent as the fork source and its
+  model prefilled, and search closes, keeping its results for the next `^S`.
+  Closed and exited agents fork the same as live ones. A conversation no agent
+  links to cannot be forked and says so.
 - **`⇥`** cycles the sort (recent, created, relevance); `⇧⇥` leaves for the input.
 - **`↑`/`↓`, `PgUp`/`PgDn`, `home`/`end`** move the cursor; the transcript pane
   shows the conversation under it, read-only.

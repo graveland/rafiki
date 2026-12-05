@@ -521,6 +521,12 @@ type Cockpit struct {
 	// focusRail -- the rail column is still what is drawn -- and esc gives the
 	// keys back to the search list.
 	searchReading bool
+	// searchTyping is search's query-edit mode. While it is set every printable
+	// key extends the query, so a row verb on a plain letter (`f`) could never
+	// be typed; while it is clear those keys are the row verbs and `/` returns
+	// to editing. Opening search starts in editing, so ^S then typing still
+	// searches.
+	searchTyping bool
 	// searchConv is the conversation the search cursor rests on and searchSeq
 	// counts its changes: the debounced transcript fetch is armed under a seq
 	// and a stale one is ignored, exactly like the agent rail's preview.
@@ -2878,8 +2884,10 @@ func (c *Cockpit) submitTreeKey(p *treePrompt) tea.Cmd {
 // rail does: up/down step the cursor, PgUp/PgDn page it, home/end jump to the
 // first and last loaded row, → opens a row's child conversations and ← folds
 // it or climbs to its parent. ⏎ switches to the conversation (see
-// searchEnter). Printable text and backspace edit the query, tab cycles the
-// sort, and esc or ^R or ^S leave search mode (restoring the agent rail
+// searchEnter). In typing mode (the state search opens in) printable text and
+// backspace edit the query, ⏎ still switches to the row, and esc ends it; outside it plain keys are row
+// verbs (`f` forks) and `/` resumes typing. Tab cycles the sort, and esc (with
+// nothing being typed) or ^R or ^S leave search mode (restoring the agent rail
 // exactly as it was).
 //
 // The agent rail's own cursor motion (the attention hops) is SWALLOWED here
@@ -2889,7 +2897,15 @@ func (c *Cockpit) submitTreeKey(p *treePrompt) tea.Cmd {
 func (c *Cockpit) handleSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
 	k := c.keys
 	switch {
-	case key.Matches(msg, k.SearchToggle), key.Matches(msg, k.ToggleRail), key.Matches(msg, k.Escape):
+	case key.Matches(msg, k.SearchToggle), key.Matches(msg, k.ToggleRail):
+		return c, c.closeSearchTo(c.searchFrom), true
+	case key.Matches(msg, k.Escape):
+		// While editing, esc stops editing so the row verbs work; with nothing
+		// typed there is no query to keep, so it leaves search as it always did.
+		if c.searchTyping && c.search.query != "" {
+			c.searchTyping = false
+			return c, nil, true
+		}
 		return c, c.closeSearchTo(c.searchFrom), true
 	case key.Matches(msg, k.SelectUp):
 		return c, c.searchMove(-1), true
@@ -2917,13 +2933,50 @@ func (c *Cockpit) handleSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool
 		// one compositional key is the sort, and shift+tab still leaves for the
 		// input through cyclePane.
 		return c, c.searchChanged(c.search.cycleSort()), true
-	case msg.String() == "backspace":
+	case c.searchTyping && msg.String() == "backspace":
 		return c, c.searchBackspace(), true
 	}
-	if msg.Text != "" {
-		return c, c.searchType(msg.Text), true
+	if c.searchTyping {
+		if msg.Text != "" {
+			return c, c.searchType(msg.Text), true
+		}
+		return c, nil, false
+	}
+	switch {
+	case msg.String() == "/":
+		c.searchTyping = true
+		return c, nil, true
+	case key.Matches(msg, k.Fork):
+		return c, c.searchFork(), true
 	}
 	return c, nil, false
+}
+
+// searchFork opens the create form as a fork of the conversation under the
+// cursor, through the agent that owns it. A closed or exited agent forks as
+// well as a live one: the daemon reads the fork source from the stored child
+// row, so no conversation needs to be reopened first. A conversation no agent
+// links to has nothing the daemon can name as a source, and says so rather
+// than opening a form that cannot submit.
+func (c *Cockpit) searchFork() tea.Cmd {
+	row := c.search.cursorRow()
+	if row == nil {
+		return nil
+	}
+	l := row.l
+	if l.GetChildId() == "" {
+		c.setNotice("no agent is linked to this conversation, so it cannot be forked")
+		return nil
+	}
+	// Search closes first: the spawn that follows hops to the new agent, and
+	// that hop reads viewing(), which answers "none" while search is up. The
+	// results are kept, so reopening search shows them again.
+	closed := c.closeSearchTo(c.searchFrom)
+	c.form = newSpawnForm()
+	c.form.setForkFrom(l.GetChildId())
+	c.form.inputs[fieldModel].SetValue(l.GetModel())
+	c.form.refreshSuggestions(c.models[c.form.kind()], c.modelView)
+	return tea.Batch(closed, c.fetchModelsCmd(c.form.kind()), textinput.Blink)
 }
 
 // handleSearchReadKey is the keymap while the keys are in a browsed
@@ -3008,6 +3061,7 @@ func (c *Cockpit) openSearch() tea.Cmd {
 	c.searchFrom = c.focus
 	c.searchOpen = true
 	c.searchReading = false
+	c.searchTyping = true
 	cmds := []tea.Cmd{c.setFocus(focusRail), c.syncSearchPreview(true)}
 	if req := c.search.resumeTop(); req != nil {
 		cmds = append(cmds, c.searchPageCmd(*req))
@@ -3026,6 +3080,7 @@ func (c *Cockpit) closeSearchTo(p focusPane) tea.Cmd {
 	}
 	c.searchOpen = false
 	c.searchReading = false
+	c.searchTyping = false
 	c.searchSeq++
 	return c.setFocus(p)
 }
@@ -4545,8 +4600,16 @@ func (c *Cockpit) footerHints() string {
 	switch {
 	case c.searchOpen && c.focus == focusRail && c.searchReading:
 		bs = []key.Binding{k.ScrollLineUp, k.ScrollPageUp, k.ScrollTop, k.ScrollBottom, k.Escape}
+	case c.searchOpen && c.focus == focusRail && c.searchTyping:
+		bs = []key.Binding{
+			key.NewBinding(key.WithHelp("esc", "stop typing")),
+			k.SelectUp, k.SelectDown, k.Commit, k.NextPane,
+		}
 	case c.searchOpen && c.focus == focusRail:
-		bs = []key.Binding{k.SelectUp, k.SelectDown, k.ScrollPageUp, k.FoldLeft, k.FoldRight, k.Commit, k.NextPane, k.Escape}
+		bs = []key.Binding{
+			key.NewBinding(key.WithHelp("/", "type")), k.Fork,
+			k.SelectUp, k.SelectDown, k.ScrollPageUp, k.FoldLeft, k.FoldRight, k.Commit, k.NextPane, k.Escape,
+		}
 	case c.focus == focusRail:
 		bs = []key.Binding{k.SelectUp, k.SelectDown, k.FoldLeft, k.FoldRight, k.Commit, k.NewAgent, k.EndAgent, k.Resume, k.Rename, k.Escape}
 	default:
@@ -4620,7 +4683,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		// Keep detail and memory above the longer search entry on short screens.
 		entry{k.ExpandArgs, "Cycle the level of detail: collapsed, then tool-call arguments and results in full, then the notices the daemon and the agent's harness inject in full as well."},
 		entry{k.TreeToggle, "Open the memory tree browser. Browse paths, open memories, and edit or manage them; esc or ^Z goes back."},
-		entry{k.SearchToggle, "Switch the rail between the agent list and the conversation search. Type to search, move as in the agent rail, ⏎ to switch to the conversation (a closed one opens read-only), tab to cycle the sort; esc or ^S again goes back."},
+		entry{k.SearchToggle, "Switch the rail between the agent list and the conversation search. Type to search; esc stops typing, then plain keys are row verbs (f forks the row's conversation) and / types again. Move as in the agent rail, ⏎ to switch to the conversation (a closed one opens read-only), tab to cycle the sort; esc or ^S again goes back."},
 		entry{k.Help, "Show or hide this page."},
 		entry{k.ToggleTime, "Cycle the timing shown in the transcript: a divider at least five minutes after the last divider plus each turn's duration, then a time on every message in place of the dividers, then none."},
 		entry{k.ToggleImages, "Show or hide image thumbnails. Needs a terminal with Kitty graphics."},
@@ -4649,7 +4712,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.MarkAllRead, "Mark every agent as read."},
 		entry{k.EditBudget, "Set the agent's cost budget."},
 		entry{k.Rename, "Rename the agent."},
-		entry{k.Fork, "Fork the agent: a new conversation borrowing its history; both keep running."},
+		entry{k.Fork, "Fork the agent: a new conversation borrowing its history; both keep running. Works on a search row too, closed or exited agents included."},
 		entry{k.Tag, "Tag the agent's last completed turn, making the point forkable by name."},
 		entry{k.SwitchModel, "Switch the agent's model (or type /model [id]): spawns a fork on the model you pick, closes the old conversation, keeps the name. Change the name first to branch instead — the old conversation keeps running."},
 		entry{k.Escape, "Leave the rail without opening anything."},
