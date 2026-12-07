@@ -247,6 +247,87 @@ func TestDarajaQuietWrapperExitPreservesResultDuringNoticeFailure(t *testing.T) 
 	}
 }
 
+// An agent-driven kill of a remote child closes the relay and ends the wrapper;
+// both are the kill's own doing and must not queue lifecycle notices. Without
+// the mark the same sequence queues the disconnect and the wrapper exit. Both
+// disconnect entry points are covered: the pool's launch-bound callback and
+// the digest-less seam.
+func TestDarajaAgentKillQueuesNoLifecycleNotices(t *testing.T) {
+	for _, launchPath := range []bool{true, false} {
+		for _, marked := range []bool{true, false} {
+			name := "seam/"
+			if launchPath {
+				name = "launch/"
+			}
+			if marked {
+				name += "agent-kill"
+			} else {
+				name += "foreign"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newForkFixture(t)
+				ck := assert.NewAborting(t)
+				c, clk, cap := killNoticeFixture(t)
+				parent := spawnTestChild(t, c, nil)
+				id := spawnTestChildWithParent(t, c, parent)
+				_, err := c.st.SetLabels(id, map[string]string{"rafiki/daraja-pgid": "777"}, nil)
+				ck.NoError(err)
+				ck.NoError(c.st.Update(id, func(s *childstore.Session) { s.NotifyPolicy = protocol.NotifyResult }))
+				c.children = f.store
+				ck.NoError(c.writeRecord(parent))
+				ck.NoError(c.writeRecord(id))
+				if marked {
+					c.selfKilled.set(id, killMark{parent: true})
+				}
+				if launchPath {
+					digest := sha256.Sum256([]byte(id))
+					c.darajaPool = darajapool.New(nil)
+					c.darajaNoticeBindings.Store(id, darajaNoticeBinding{launch: "", digest: digest})
+					c.onDarajaLaunchDisconnect(id, digest)
+				} else {
+					c.onDarajaDisconnect(id)
+				}
+				_, err = c.Kill(t.Context(), id, 0, 0)
+				ck.NoError(err)
+				clk.Advance(6 * time.Second)
+				pending, err := inboxdb.New(f.pool).Pending(t.Context(), parent)
+				ck.NoError(err)
+				if marked {
+					ck.Len(pending, 0, "a completed agent kill is already acknowledged to its caller")
+					ck.Empty(cap.batches())
+					return
+				}
+				ck.Len(pending, 2, "disconnect and wrapper exit both notify without a kill mark")
+			})
+		}
+	}
+}
+
+// A marked kill acknowledges the remote stop only when the runner observed an
+// exit. A daraja runner whose relay was unreachable reports (-1, "") without
+// its Shutdown RPC ever reaching the remote host, so the wrapper exit notice
+// must still fire: the disconnect notice was already suppressed by the mark.
+func TestKillAcknowledgedNeedsAnObservedExit(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	for _, tc := range []struct {
+		name   string
+		marked bool
+		res    child.ShutdownResult
+		want   bool
+	}{
+		{"remote exit after stop request", true, child.ShutdownResult{ByShutdown: true, ExitCode: 0}, true},
+		{"remote handled SIGTERM", true, child.ShutdownResult{ByShutdown: true, ExitCode: sigtermExitCode}, true},
+		{"remote killed by signal", true, child.ShutdownResult{ByShutdown: true, ExitCode: -1, Signal: "killed"}, true},
+		{"passive clean exit", true, child.ShutdownResult{ExitCode: 0}, true},
+		{"relay unreachable", true, child.ShutdownResult{ByShutdown: true, ExitCode: -1}, false},
+		{"abandoned wait", true, child.ShutdownResult{ByShutdown: true, Abandoned: true, ExitCode: -1}, false},
+		{"crash racing the kill", true, child.ShutdownResult{ExitCode: 2}, false},
+		{"unmarked", false, child.ShutdownResult{ByShutdown: true, ExitCode: 0}, false},
+	} {
+		ck.Eq(tc.want, killAcknowledged(tc.marked, tc.res), tc.name)
+	}
+}
+
 func TestDarajaParentlessExitReachesOperatorMCP(t *testing.T) {
 	c := newTestController(t)
 	ck := assert.NewAborting(t)

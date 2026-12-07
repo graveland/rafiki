@@ -51,6 +51,14 @@ func (s *selfKillStore) set(childID string, mark killMark) {
 	s.m[childID] = mark
 }
 
+// has reports whether childID is marked, leaving the mark for take.
+func (s *selfKillStore) has(childID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.m[childID]
+	return ok
+}
+
 // take reports whether childID was marked, clearing the mark.
 func (s *selfKillStore) take(childID string) (killMark, bool) {
 	s.mu.Lock()
@@ -77,6 +85,17 @@ func (s *selfKillStore) take(childID string) (killMark, bool) {
 // "was this a clean death" but "did MY kill do this".
 func exitCausedByShutdown(res child.ShutdownResult) bool {
 	return res.ByShutdown || (res.Signal == "" && res.ExitCode == 0)
+}
+
+// killAcknowledged reports whether a marked kill ended with a stop the killer's
+// own tool call already confirmed, so a daraja lifecycle notice would only echo
+// it. Beyond exitCausedByShutdown it needs an exit the runner actually
+// observed: an abandoned wait, or the (-1, "") sentinel a daraja runner reports
+// when the relay was unreachable and its Shutdown RPC never reached the remote
+// host, says nothing about whether the remote execution stopped.
+func killAcknowledged(selfKilled bool, res child.ShutdownResult) bool {
+	return selfKilled && exitCausedByShutdown(res) && !res.Abandoned &&
+		(res.ExitCode >= 0 || res.Signal != "")
 }
 
 // selfKillDisposition is the exit-time meaning of a consumed self-kill mark:

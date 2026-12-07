@@ -5887,6 +5887,12 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	mark, selfKilled := c.selfKilled.take(childID)
 	d := selfKillDispositionFor(mark, selfKilled && exitCausedByShutdown(res))
 	uncertain := childstore.IsDaraja(snap.Labels) && !darajaExitProven(snap, res)
+	// A kill the agent surface drove, whose shutdown observed the exit, is the
+	// stop the caller already saw acknowledged by its own tool call; a wrapper
+	// exit notice would only echo it. An abandoned wait, an unreachable relay,
+	// a crash or a foreign signal racing the kill is still uncertain and still
+	// notifies.
+	killAcked := killAcknowledged(selfKilled, res)
 	if d.suppressParent {
 		c.checkTaskResidue(childID)
 	} else {
@@ -5912,7 +5918,7 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	if binding, ok := c.darajaNoticeBindings.Load(childID); ok && binding.(darajaNoticeBinding).launch == snap.Labels[darajaNoticeLaunchLabel] {
 		c.darajaNoticeBindings.CompareAndDelete(childID, binding)
 	}
-	if uncertain && c.ownsChildRow(snap) {
+	if uncertain && !killAcked && c.ownsChildRow(snap) {
 		c.tryDarajaNotice(childID, snap.Labels[darajaNoticeLaunchLabel], "its local wrapper exited; this is not a remote stop receipt", inbox.LifecycleWrapperExit, 2)
 	}
 

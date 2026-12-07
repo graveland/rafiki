@@ -96,6 +96,11 @@ func (c *Controller) onDarajaLaunchDisconnect(childID string, digest [sha256.Siz
 		c.onDarajaConnect(childID)
 		return
 	}
+	// A kill closes the relay itself. The exit handler still notifies if the
+	// kill turns out not to have completed cleanly.
+	if c.selfKilled.has(childID) {
+		return
+	}
 	c.queueDarajaNotice(childID, launch, "the relay was disconnected when checked (it may have since reconnected; check current status)", false)
 }
 
@@ -106,7 +111,9 @@ func (c *Controller) onDarajaDisconnect(childID string) {
 		// ErrNotFound anyway — best effort, don't log.
 		return
 	}
-	c.noticeDarajaUncertain(snap, "the relay disconnected")
+	if !c.selfKilled.has(childID) {
+		c.noticeDarajaUncertain(snap, "the relay disconnected")
+	}
 	if snap.Labels[darajaStateLabel] != "" {
 		// Already marked. Don't write a duplicate.
 		return
