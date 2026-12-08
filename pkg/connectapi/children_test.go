@@ -187,6 +187,27 @@ func TestGetChildRejectsEmptyID(t *testing.T) {
 	assert.NewCollecting(t).Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "code")
 }
 
+// TestChildSummaryCarriesMaxChildren pins the live-descendant cap onto the
+// wire. A zero cap is a real value ("may not spawn"), so it must arrive as a
+// set field holding 0, never as an absent one.
+func TestChildSummaryCarriesMaxChildren(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	zero, three := 0, 3
+	s := connectapi.NewServer(nil)
+	s.SetChildLister(&fakeLister{all: []protocol.ChildSummary{
+		{ChildID: "c_zero", MaxChildren: &zero},
+		{ChildID: "c_three", MaxChildren: &three},
+	}})
+
+	resp, err := s.ListChildren(context.Background(),
+		connect.NewRequest(&rafikiv1.ListChildrenRequest{}))
+	ck.Require().NoError(err, "ListChildren")
+	ck.Require().Len(resp.Msg.GetChildren(), 2, "children")
+	ck.Require().NotNil(resp.Msg.GetChildren()[0].MaxChildren, "a zero cap must still be set on the wire")
+	ck.Eq(0, resp.Msg.GetChildren()[0].GetMaxChildren(), "MaxChildren(c_zero)")
+	ck.Eq(3, resp.Msg.GetChildren()[1].GetMaxChildren(), "MaxChildren(c_three)")
+}
+
 // TestChildSummaryCarriesDisplayState pins the operator display tuple onto the
 // wire: the daemon's protocol.ChildSummary display fields must all reach the
 // client's proto ChildSummary.
@@ -486,7 +507,7 @@ func TestSendKillSetBudgetStillRefuseSibling(t *testing.T) {
 	c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "Kill of a readable sibling = %v, want", err)
 	c.Eq("", lc.killedID, "a refused Kill reached the lifecycle")
 
-	_, err = s.SetBudget(ctx, connect.NewRequest(&rafikiv1.SetBudgetRequest{ChildId: "c_sib", MaxCost: 1}))
+	_, err = s.SetBudget(ctx, connect.NewRequest(budgetRequest("c_sib", f64p(1), nil)))
 	c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "SetBudget on a readable sibling = %v, want", err)
 	c.Eq("", lc.budgetChildID, "a refused SetBudget reached the lifecycle")
 }

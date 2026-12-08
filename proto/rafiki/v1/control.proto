@@ -392,6 +392,9 @@ message ChildSummary {
   // a client reconstructing the spawn a child came from (the cockpit's model
   // switch) re-declares this resolved mode rather than leaving it unset.
   string workspace_tools = 30;
+  // max_children is the child's live-descendant cap. The daemon always sets
+  // it, and 0 is a real value meaning the child may not spawn.
+  optional int32 max_children = 31;
 }
 
 // ListScope picks which agents a child credential's ListChildren returns.
@@ -674,22 +677,27 @@ message CloseResponse {
   repeated string descendant_ids = 2;
 }
 
-// SetBudgetRequest changes a child's MaxCost. From a user credential it is
+// SetBudgetRequest changes a child's budget. From a user credential it is
 // OPERATOR authority: no lineage check (any child at any depth may be
 // targeted) and no remaining-budget check against a parent's grant. From a
 // per-child credential it is the agent_set_budget rule: a direct child only,
-// bounded by the caller's own remaining grant. max_cost is plain
-// double, not optional -- unlike ChildSummary.max_cost, 0 here is an
-// actively requested value ("make unlimited"), never an absent-field
-// sentinel.
+// bounded by the caller's own remaining grant.
+//
+// At least one of the two fields must be present; an absent field is left
+// unchanged. max_cost 0 means unlimited. max_children 0 means the child may
+// not spawn, and a negative value is refused.
 message SetBudgetRequest {
   string child_id = 1;
-  double max_cost = 2;
+  optional double max_cost = 2;
+  optional int32 max_children = 3;
 }
 
 message SetBudgetResponse {
   string child_id = 1;
-  double max_cost = 2;
+  // max_cost and max_children are each set only when the request carried
+  // that field, and hold the value now stored.
+  optional double max_cost = 2;
+  optional int32 max_children = 3;
 }
 
 // RenameRequest renames a live child and every conversation linked to it

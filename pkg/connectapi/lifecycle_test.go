@@ -13,6 +13,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -32,7 +33,8 @@ type fakeLifecycle struct {
 	closeErr      error
 
 	budgetChildID string
-	budgetMaxCost float64
+	budgetChange  protocol.BudgetChange
+	budgetCalls   int
 	budgetErr     error
 	renameChildID string
 	renameName    string
@@ -73,9 +75,10 @@ func (f *fakeLifecycle) Close(_ context.Context, childID string) error {
 	return f.closeErr
 }
 
-func (f *fakeLifecycle) SetBudget(_ context.Context, childID string, maxCost float64) error {
+func (f *fakeLifecycle) SetBudget(_ context.Context, childID string, change protocol.BudgetChange) error {
 	f.budgetChildID = childID
-	f.budgetMaxCost = maxCost
+	f.budgetChange = change
+	f.budgetCalls++
 	return f.budgetErr
 }
 

@@ -210,3 +210,47 @@ func TestStore_SetMaxCost_NotFound(t *testing.T) {
 	err := s.SetMaxCost("missing", 5.0)
 	assert.NewAborting(t).False(err != childstore.ErrNotFound, "SetMaxCost on missing id: got %v, want ErrNotFound", err)
 }
+
+// TestSetBudgetAppliesOnlyGivenFields pins the partial-update contract: a nil
+// field is left exactly as stored, and an explicit zero is a real value on
+// both (0 cost is unlimited, 0 children is "may not spawn").
+func TestSetBudgetAppliesOnlyGivenFields(t *testing.T) {
+	ck := assert.NewAborting(t)
+	cost := func(v float64) *float64 { return &v }
+	children := func(v int) *int { return &v }
+
+	s := childstore.New()
+	s.Insert(newSess("c_1", "a", "/x"))
+	ck.NoError(s.SetBudget("c_1", cost(10), children(4)), "seed")
+
+	// Cost only: the cap stays.
+	ck.NoError(s.SetBudget("c_1", cost(20), nil), "cost only")
+	snap, _ := s.Get("c_1")
+	ck.Eq(20.0, snap.MaxCost, "MaxCost after a cost-only change")
+	ck.Eq(4, snap.MaxChildren, "MaxChildren must survive a cost-only change")
+
+	// Children only: the cost stays.
+	ck.NoError(s.SetBudget("c_1", nil, children(7)), "children only")
+	snap, _ = s.Get("c_1")
+	ck.Eq(20.0, snap.MaxCost, "MaxCost must survive a children-only change")
+	ck.Eq(7, snap.MaxChildren, "MaxChildren after a children-only change")
+
+	// Both.
+	ck.NoError(s.SetBudget("c_1", cost(3), children(1)), "both")
+	snap, _ = s.Get("c_1")
+	ck.Eq(3.0, snap.MaxCost, "MaxCost after both")
+	ck.Eq(1, snap.MaxChildren, "MaxChildren after both")
+
+	// Explicit zeros are stored, not treated as absent.
+	ck.NoError(s.SetBudget("c_1", cost(0), children(0)), "explicit zeros")
+	snap, _ = s.Get("c_1")
+	ck.Eq(0.0, snap.MaxCost, "an explicit 0 cost must be stored")
+	ck.Eq(0, snap.MaxChildren, "an explicit 0 children must be stored")
+}
+
+func TestSetBudget_NotFound(t *testing.T) {
+	s := childstore.New()
+	cost := 5.0
+	err := s.SetBudget("missing", &cost, nil)
+	assert.NewAborting(t).False(err != childstore.ErrNotFound, "SetBudget on missing id: got %v, want ErrNotFound", err)
+}

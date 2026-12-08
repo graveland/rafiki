@@ -80,7 +80,7 @@ func runBudgetSet(cmd *cobra.Command, args []string) error {
 
 	resp, err := client.SetBudget(ctx, connect.NewRequest(&rafikiv1.SetBudgetRequest{
 		ChildId: childID,
-		MaxCost: maxCost,
+		MaxCost: &maxCost,
 	}))
 	if err != nil {
 		return diagnoseConnectError(err, ep.describe)

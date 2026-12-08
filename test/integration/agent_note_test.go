@@ -50,6 +50,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/protobuf/proto"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -836,7 +837,7 @@ func TestAgentNoteHeldUnderABudgetBreach(t *testing.T) {
 
 	// A cap far under the spend already recorded: the next sweep breaches it.
 	_, err := client.SetBudget(ctx, authorize(userToken, connect.NewRequest(
-		&rafikiv1.SetBudgetRequest{ChildId: childB, MaxCost: 1})))
+		&rafikiv1.SetBudgetRequest{ChildId: childB, MaxCost: proto.Float64(1)})))
 	ck.NoError(err, "SetBudget(child B, 1)")
 	waitNoteBudgetHalt(t, d, client, childB, 150*time.Second)
 
@@ -859,7 +860,7 @@ func TestAgentNoteHeldUnderABudgetBreach(t *testing.T) {
 
 	// Raise it: the held row is released and the note wakes the recipient.
 	_, err = client.SetBudget(ctx, authorize(userToken, connect.NewRequest(
-		&rafikiv1.SetBudgetRequest{ChildId: childB, MaxCost: 1000})))
+		&rafikiv1.SetBudgetRequest{ChildId: childB, MaxCost: proto.Float64(1000)})))
 	ck.NoError(err, "SetBudget(child B, 1000)")
 	waitAgentNote(t, ctx, client, childB, [][]string{{"from owner-note-budget-a", marker}})
 }

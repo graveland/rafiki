@@ -433,7 +433,7 @@ func TestScheduleBudgetRaiseReleasesOneFramePerHeldJob(t *testing.T) {
 	}
 	c.breaches.mark("c_w1")
 	_ = c.st.Update("c_w1", func(s *childstore.Session) { s.MaxCost = 10 })
-	ck.Require().NoError(c.applyBudgetChange("c_w1", 100))
+	ck.Require().NoError(c.applyBudgetChange("c_w1", maxCostChange(100)))
 
 	clk.Advance(6 * time.Second)
 
@@ -490,7 +490,7 @@ func TestScheduleHeldOneShotDeliversOnResumeAfterRaiseWhileExited(t *testing.T) 
 	// child, so the held one-shot is not delivered here.
 	c.st.SetStatus("c_w1", protocol.StatusExited)
 	_ = c.st.Update("c_w1", func(s *childstore.Session) { s.MaxCost = 10 })
-	ck.Require().NoError(c.applyBudgetChange("c_w1", 100))
+	ck.Require().NoError(c.applyBudgetChange("c_w1", maxCostChange(100)))
 	clk.Advance(6 * time.Second)
 	ck.Len(fragmentsContaining(cap, "were held"), 0, "release skips an exited child")
 

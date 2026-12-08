@@ -12,7 +12,7 @@ import pytest
 
 import rafiki.client as sdk_client
 from rafiki import Client, ConnectError, RafikiMemoryReviewWarning, control_pb as pb
-from rafiki.connect import EPOCH_HEADER
+from rafiki.connect import EPOCH, EPOCH_HEADER
 
 
 @pytest.fixture
@@ -22,7 +22,7 @@ def wire(monkeypatch, request):
 
     class Stub(BaseHTTPRequestHandler):
         def do_POST(self):
-            assert self.headers[EPOCH_HEADER] == "5"
+            assert self.headers[EPOCH_HEADER] == EPOCH
             assert self.headers["Authorization"] == f"Bearer {token}"
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append((self.path, payload))
@@ -32,7 +32,7 @@ def wire(monkeypatch, request):
                 self.close_connection = True
                 return
             self.send_response(status)
-            self.send_header(EPOCH_HEADER, "5")
+            self.send_header(EPOCH_HEADER, EPOCH)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps(body).encode())

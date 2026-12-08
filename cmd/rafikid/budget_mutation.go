@@ -11,10 +11,11 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
-// SetChildBudget changes childID's MaxCost. It is the single authority point
-// for this whole feature — every caller (today: controllerSpawner.SetBudget,
-// which backs the agent_set_budget tool) goes through this method rather
-// than writing childstore directly.
+// SetChildBudget applies a partial budget change to childID. It is the single
+// authority point for this whole feature: every caller (controllerSpawner
+// .SetBudget, which backs the agent_set_budget tool, and connectLifecycle
+// .SetBudget for a per-child credential) goes through this method rather than
+// writing childstore directly.
 //
 // callerChildID must be childID's DIRECT parent per stored lineage
 // (childstore.Store.ParentOf) — never trusted from an argument, matching how
@@ -34,12 +35,17 @@ import (
 // has left. A lower has no check at all: a coordinator may always tighten
 // its own grant, and if the new cap already sits below current spend, the
 // next budget sweep (or the child's own live cost guardrail) breaches
-// it normally — no special case is needed here for that.
-func (c *Controller) SetChildBudget(ctx context.Context, callerChildID, childID string, newCap float64) error {
-	if newCap < 0 {
-		return limitError(
-			"set budget refused: max-cost cannot be negative (asked for $%.2f). Pass 0 to make it unlimited, or a positive amount",
-			newCap)
+// it normally, so no special case is needed here for that. Both checks apply
+// only when the change carries a max_cost; a max_children-only change moves
+// no money.
+//
+// There is no capacity check on max_children. checkConcurrency counts every
+// LIVE descendant of the spawner, so raising a child's cap can never take the
+// caller's own subtree past the caller's cap: the new descendants are the
+// caller's descendants too, and its own gate still counts them.
+func (c *Controller) SetChildBudget(ctx context.Context, callerChildID, childID string, change protocol.BudgetChange) error {
+	if err := validateBudgetChange(change); err != nil {
+		return err
 	}
 
 	parentOfTarget, ok := c.st.ParentOf(childID)
@@ -54,41 +60,76 @@ func (c *Controller) SetChildBudget(ctx context.Context, callerChildID, childID 
 		return fmt.Errorf("agent %s is not registered", childID)
 	}
 
-	if delta := budgetRaiseDelta(target.MaxCost, newCap); delta > 0 {
-		caller, ok := c.st.Get(callerChildID)
-		if !ok {
-			return fmt.Errorf("agent %s is not registered", callerChildID)
-		}
-		if caller.MaxCost > 0 {
-			qctx, cancel := context.WithTimeout(ctx, budgetQueryTimeout)
-			spent, err := c.subtreeSpend(qctx, callerChildID)
-			cancel()
-			if err != nil {
-				return limitError(
-					"set budget refused: you have a $%.2f budget and your own spend could not be read (%v). A budget that cannot be checked is not enforced, so this fails closed",
-					caller.MaxCost, err)
+	if change.MaxCost != nil {
+		if delta := budgetRaiseDelta(target.MaxCost, *change.MaxCost); delta > 0 {
+			caller, ok := c.st.Get(callerChildID)
+			if !ok {
+				return fmt.Errorf("agent %s is not registered", callerChildID)
 			}
-			remaining := caller.MaxCost - spent
-			if delta > remaining {
-				return limitError(
-					"set budget refused: you asked to raise %s's budget by $%.2f but only $%.2f of your own $%.2f budget remains (already spent: $%.2f). Raise it by at most the remainder",
-					childID, delta, remaining, caller.MaxCost, spent)
+			if caller.MaxCost > 0 {
+				qctx, cancel := context.WithTimeout(ctx, budgetQueryTimeout)
+				spent, err := c.subtreeSpend(qctx, callerChildID)
+				cancel()
+				if err != nil {
+					return limitError(
+						"set budget refused: you have a $%.2f budget and your own spend could not be read (%v). A budget that cannot be checked is not enforced, so this fails closed",
+						caller.MaxCost, err)
+				}
+				remaining := caller.MaxCost - spent
+				if delta > remaining {
+					return limitError(
+						"set budget refused: you asked to raise %s's budget by $%.2f but only $%.2f of your own $%.2f budget remains (already spent: $%.2f). Raise it by at most the remainder",
+						childID, delta, remaining, caller.MaxCost, spent)
+				}
 			}
 		}
 	}
 
-	return c.applyBudgetChange(childID, newCap)
+	return c.applyBudgetChange(childID, change)
+}
+
+// validateBudgetChange refuses a change that names no field and any value that
+// cannot be stored. Both entry points call it FIRST, before any lookup or
+// write, so a refused change never half-applies.
+func validateBudgetChange(change protocol.BudgetChange) error {
+	if change.MaxCost == nil && change.MaxChildren == nil {
+		return limitError("set budget refused: pass max_cost, max_children or both")
+	}
+	if change.MaxCost != nil {
+		maxCost := *change.MaxCost
+		if maxCost < 0 || math.IsNaN(maxCost) || math.IsInf(maxCost, 0) {
+			return limitError(
+				"set budget refused: max-cost cannot be negative or non-finite (asked for %v). Pass 0 to make it unlimited, or a positive amount",
+				maxCost)
+		}
+	}
+	if change.MaxChildren != nil && *change.MaxChildren < 0 {
+		return limitError(
+			"set budget refused: max_children cannot be negative (asked for %d). Pass 0 to stop the agent spawning, or a positive count",
+			*change.MaxChildren)
+	}
+	return nil
 }
 
 // applyBudgetChange performs the write side of a budget mutation, shared by
 // SetChildBudget (agent-facing, lineage-gated) and SetChildBudgetAsOperator
 // (operator-facing, no lineage/remaining-budget check). Both callers have
-// already validated newCap as a non-negative finite value and resolved
-// childID to exist by the time this runs.
-func (c *Controller) applyBudgetChange(childID string, newCap float64) error {
-	wasBreached := c.budgetBreached(childID)
-	if err := c.st.SetMaxCost(childID, newCap); err != nil {
+// already validated the change and resolved childID to exist by the time this
+// runs.
+//
+// Every side effect below is about COST: the breach set, the display state's
+// budget reason, the held wakes and the resume notice. A max_children-only
+// change moves no money, so it writes the row and stops there.
+func (c *Controller) applyBudgetChange(childID string, change protocol.BudgetChange) error {
+	var wasBreached bool
+	if change.MaxCost != nil {
+		wasBreached = c.budgetBreached(childID)
+	}
+	if err := c.st.SetBudget(childID, change.MaxCost, change.MaxChildren); err != nil {
 		return fmt.Errorf("set budget: %w", err)
+	}
+	if change.MaxCost == nil {
+		return nil
 	}
 	c.breaches.clear(childID)
 	// The node is no longer halted by its own cap: recompute its display state.
@@ -98,7 +139,7 @@ func (c *Controller) applyBudgetChange(childID string, newCap float64) error {
 		// Held wakes first, so the raise notice queues behind what the child
 		// missed rather than ahead of it.
 		c.releaseHeldInbox(childID)
-		c.notifyBudgetRaised(childID, newCap)
+		c.notifyBudgetRaised(childID, *change.MaxCost)
 		// The tree is no longer halted: deliver the fires that were held while
 		// it was over budget, one fragment per job.
 		c.releaseHeldSchedules(childID)
@@ -106,17 +147,15 @@ func (c *Controller) applyBudgetChange(childID string, newCap float64) error {
 	return nil
 }
 
-// SetChildBudgetAsOperator changes childID's MaxCost with OPERATOR authority:
-// no lineage check (any child, at any depth, may be targeted — this backs
-// the Connect SetBudget RPC, which is a control-plane verb, not an
-// agent-facing tool) and no remaining-budget check (an operator is not
-// spending out of a parent's grant, so there is nothing to check the raise
-// against). Only the negative/non-finite cap rejection applies.
-func (c *Controller) SetChildBudgetAsOperator(ctx context.Context, childID string, newCap float64) error {
-	if newCap < 0 || math.IsNaN(newCap) || math.IsInf(newCap, 0) {
-		return limitError(
-			"set budget refused: max-cost cannot be negative or non-finite (asked for %v). Pass 0 to make it unlimited, or a positive amount",
-			newCap)
+// SetChildBudgetAsOperator applies a partial budget change to childID with
+// OPERATOR authority: no lineage check (any child, at any depth, may be
+// targeted, since this backs the Connect SetBudget RPC, a control-plane
+// verb, not an agent-facing tool) and no remaining-budget check (an operator
+// is not spending out of a parent's grant, so there is nothing to check the
+// raise against). Only the shared change validation applies.
+func (c *Controller) SetChildBudgetAsOperator(ctx context.Context, childID string, change protocol.BudgetChange) error {
+	if err := validateBudgetChange(change); err != nil {
+		return err
 	}
 	if _, ok := c.st.Get(childID); !ok {
 		return &connectapi.ControllerError{
@@ -124,7 +163,7 @@ func (c *Controller) SetChildBudgetAsOperator(ctx context.Context, childID strin
 			Message: fmt.Sprintf("agent %s is not registered", childID),
 		}
 	}
-	return c.applyBudgetChange(childID, newCap)
+	return c.applyBudgetChange(childID, change)
 }
 
 // budgetRaiseDelta returns how much MORE room newCap grants over oldCap.

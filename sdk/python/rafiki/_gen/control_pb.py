@@ -740,6 +740,7 @@ class ChildSummary:
     parent_child_id: str = ""
     in_subtree: Optional[bool] = None
     workspace_tools: str = ""
+    max_children: Optional[int] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -799,6 +800,8 @@ class ChildSummary:
             out["inSubtree"] = self.in_subtree
         if self.workspace_tools != "":
             out["workspaceTools"] = self.workspace_tools
+        if self.max_children is not None:
+            out["maxChildren"] = self.max_children
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ChildSummary":
@@ -887,6 +890,9 @@ class ChildSummary:
         _v = _d.get("workspaceTools")
         if _v is not None:
             obj.workspace_tools = _v
+        _v = _d.get("maxChildren")
+        if _v is not None:
+            obj.max_children = _int_in(_v)
         return obj
 
 @dataclasses.dataclass
@@ -1485,14 +1491,17 @@ class CloseResponse:
 @dataclasses.dataclass
 class SetBudgetRequest:
     child_id: str = ""
-    max_cost: float = 0.0
+    max_cost: Optional[float] = None
+    max_children: Optional[int] = None
 
     def to_dict(self) -> dict:
         out = {}
         if self.child_id != "":
             out["childId"] = self.child_id
-        if self.max_cost != 0.0:
+        if self.max_cost is not None:
             out["maxCost"] = _float_out(self.max_cost)
+        if self.max_children is not None:
+            out["maxChildren"] = self.max_children
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SetBudgetRequest":
@@ -1503,19 +1512,25 @@ class SetBudgetRequest:
         _v = _d.get("maxCost")
         if _v is not None:
             obj.max_cost = _float_in(_v)
+        _v = _d.get("maxChildren")
+        if _v is not None:
+            obj.max_children = _int_in(_v)
         return obj
 
 @dataclasses.dataclass
 class SetBudgetResponse:
     child_id: str = ""
-    max_cost: float = 0.0
+    max_cost: Optional[float] = None
+    max_children: Optional[int] = None
 
     def to_dict(self) -> dict:
         out = {}
         if self.child_id != "":
             out["childId"] = self.child_id
-        if self.max_cost != 0.0:
+        if self.max_cost is not None:
             out["maxCost"] = _float_out(self.max_cost)
+        if self.max_children is not None:
+            out["maxChildren"] = self.max_children
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SetBudgetResponse":
@@ -1526,6 +1541,9 @@ class SetBudgetResponse:
         _v = _d.get("maxCost")
         if _v is not None:
             obj.max_cost = _float_in(_v)
+        _v = _d.get("maxChildren")
+        if _v is not None:
+            obj.max_children = _int_in(_v)
         return obj
 
 @dataclasses.dataclass

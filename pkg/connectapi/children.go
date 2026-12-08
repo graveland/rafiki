@@ -71,6 +71,10 @@ func toProtoChild(c protocol.ChildSummary, elog eventlog.Store, ctx context.Cont
 		maxCost := *c.MaxCost
 		out.MaxCost = &maxCost
 	}
+	if c.MaxChildren != nil {
+		maxChildren := int32(*c.MaxChildren)
+		out.MaxChildren = &maxChildren
+	}
 	out.Result = c.Result
 	out.SessionFile = c.SessionFile
 	out.ExitSignal = c.ExitSignal
@@ -199,11 +203,12 @@ type ChildLifecycle interface {
 	// never be resumed again. The transcript is NOT deleted. Closing a live
 	// child is an error, not an implicit kill.
 	Close(ctx context.Context, childID string) error
-	// SetBudget changes childID's MaxCost with operator authority: no
-	// lineage check, no remaining-budget check against a parent's grant.
-	// Only a negative or non-finite cap is refused; 0 means unlimited and
-	// is an accepted, intentional value.
-	SetBudget(ctx context.Context, childID string, maxCost float64) error
+	// SetBudget applies a partial budget change to childID with operator
+	// authority: no lineage check, no remaining-budget check against a
+	// parent's grant. Only a negative or non-finite value is refused; 0 cost
+	// means unlimited and 0 children means it may not spawn, both accepted
+	// and intentional. At least one field must be set.
+	SetBudget(ctx context.Context, childID string, change protocol.BudgetChange) error
 	// Note queues a non-steering note from senderID to targetID in targetID's
 	// durable inbox, in prompt mode, under the "note" source. The handler has
 	// already refused a non-child caller, a self address, an oversized or

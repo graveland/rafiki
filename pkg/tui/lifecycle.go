@@ -186,9 +186,10 @@ func (c *Cockpit) setBudgetCmd(origin *budgetForm, childID, name string, maxCost
 		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
 		defer cancel()
 
+		cost := maxCost
 		_, err := c.client.SetBudget(ctx, connect.NewRequest(&rafikiv1.SetBudgetRequest{
 			ChildId: childID,
-			MaxCost: maxCost,
+			MaxCost: &cost,
 		}))
 		return budgetSetMsg{origin: origin, childID: childID, name: name, maxCost: maxCost, err: err}
 	}

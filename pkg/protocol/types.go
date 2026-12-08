@@ -525,6 +525,14 @@ const (
 	NotifyResult = "result"
 )
 
+// BudgetChange is a partial update to a child's budget. A nil field is left
+// as stored. MaxCost 0 means unlimited; MaxChildren 0 means the child may
+// not spawn.
+type BudgetChange struct {
+	MaxCost     *float64
+	MaxChildren *int
+}
+
 // NormalizeNotify resolves a spawn's notify value: "" and "all" are NotifyAll,
 // NotifyResult is itself, and any other value reports ok=false. This is the one
 // place the empty string is read as "all".
@@ -613,6 +621,10 @@ type ChildSummary struct {
 	// treats its own zero value as unlimited -- see grantedCost), so this is
 	// only ever set when the underlying cap is a real positive number.
 	MaxCost *float64 `json:"max_cost,omitempty"`
+	// MaxChildren is the child's live-descendant cap. The daemon always sets
+	// it, and 0 is a real value meaning the child may not spawn, so a reader
+	// must treat nil as "not reported", never as "no cap".
+	MaxChildren *int `json:"max_children,omitempty"`
 	// Result is the script child's final result (Connect SetResult): verbatim
 	// JSON, omitted when the child has not set one. See childstore.Session.Result.
 	Result string `json:"result,omitempty"`

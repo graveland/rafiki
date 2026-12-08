@@ -52,7 +52,7 @@ func TestUserSpawnerSetBudgetRefusesEveryParentedChild(t *testing.T) {
 	sp := newUserSpawner(c, users.Identity{UserID: "u_1", Username: "op"})
 	ctx := context.Background()
 
-	ck.Require().NoError(sp.SetBudget(ctx, "a_top", 25.00), "SetBudget on the top-level agent must succeed")
+	ck.Require().NoError(sp.SetBudget(ctx, "a_top", maxCostChange(25.00)), "SetBudget on the top-level agent must succeed")
 	snap, _ := c.st.Get("a_top")
 	ck.Require().Eq(25.00, snap.MaxCost, "a_top.MaxCost")
 
@@ -60,7 +60,7 @@ func TestUserSpawnerSetBudgetRefusesEveryParentedChild(t *testing.T) {
 		{"b_mid", "a_top"},
 		{"c_leaf", "b_mid"},
 	} {
-		err := sp.SetBudget(ctx, tc.target, 5.00)
+		err := sp.SetBudget(ctx, tc.target, maxCostChange(5.00))
 		if err == nil {
 			t.Errorf("SetBudget(%s) must refuse — it was spawned by %s", tc.target, tc.parent)
 			continue

@@ -1039,6 +1039,10 @@ pub struct ChildSummary {
     /// switch) re-declares this resolved mode rather than leaving it unset.
     #[prost(string, tag = "30")]
     pub workspace_tools: ::prost::alloc::string::String,
+    /// max_children is the child's live-descendant cap. The daemon always sets
+    /// it, and 0 is a real value meaning the child may not spawn.
+    #[prost(int32, optional, tag = "31")]
+    pub max_children: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListChildrenRequest {
@@ -1376,27 +1380,34 @@ pub struct CloseResponse {
     #[prost(string, repeated, tag = "2")]
     pub descendant_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
-/// SetBudgetRequest changes a child's MaxCost. From a user credential it is
+/// SetBudgetRequest changes a child's budget. From a user credential it is
 /// OPERATOR authority: no lineage check (any child at any depth may be
 /// targeted) and no remaining-budget check against a parent's grant. From a
 /// per-child credential it is the agent_set_budget rule: a direct child only,
-/// bounded by the caller's own remaining grant. max_cost is plain
-/// double, not optional -- unlike ChildSummary.max_cost, 0 here is an
-/// actively requested value ("make unlimited"), never an absent-field
-/// sentinel.
+/// bounded by the caller's own remaining grant.
+///
+/// At least one of the two fields must be present; an absent field is left
+/// unchanged. max_cost 0 means unlimited. max_children 0 means the child may
+/// not spawn, and a negative value is refused.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetBudgetRequest {
     #[prost(string, tag = "1")]
     pub child_id: ::prost::alloc::string::String,
-    #[prost(double, tag = "2")]
-    pub max_cost: f64,
+    #[prost(double, optional, tag = "2")]
+    pub max_cost: ::core::option::Option<f64>,
+    #[prost(int32, optional, tag = "3")]
+    pub max_children: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetBudgetResponse {
     #[prost(string, tag = "1")]
     pub child_id: ::prost::alloc::string::String,
-    #[prost(double, tag = "2")]
-    pub max_cost: f64,
+    /// max_cost and max_children are each set only when the request carried
+    /// that field, and hold the value now stored.
+    #[prost(double, optional, tag = "2")]
+    pub max_cost: ::core::option::Option<f64>,
+    #[prost(int32, optional, tag = "3")]
+    pub max_children: ::core::option::Option<i32>,
 }
 /// RenameRequest renames a live child and every conversation linked to it
 /// (the child's own conversation, plus claude threads keyed by external_ref).

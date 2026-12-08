@@ -74,7 +74,7 @@ func (emptyLifecycle) Kill(context.Context, string, time.Duration, time.Duration
 
 func (emptyLifecycle) Close(context.Context, string) error { return nil }
 
-func (emptyLifecycle) SetBudget(context.Context, string, float64) error { return nil }
+func (emptyLifecycle) SetBudget(context.Context, string, protocol.BudgetChange) error { return nil }
 
 func (emptyLifecycle) SetRouting(context.Context, string, string) (string, error) { return "", nil }
 

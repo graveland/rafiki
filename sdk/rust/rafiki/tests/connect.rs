@@ -13,7 +13,7 @@ use http::{HeaderValue, Request, Response};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use prost::Message as _;
-use rafiki::{pb, Client};
+use rafiki::{pb, Client, EPOCH};
 
 mod common;
 use common::*;
@@ -64,7 +64,7 @@ async fn unary_success() {
     let (path, content_type, epoch, child_id) = &seen[0];
     assert_eq!(path, "/rafiki.v1.Control/GetHistory");
     assert_eq!(content_type, "application/proto");
-    assert_eq!(epoch, "5");
+    assert_eq!(epoch, EPOCH);
     assert_eq!(child_id, "c_1", "the request message encodes");
 }
 
@@ -179,7 +179,7 @@ async fn memory_paths_page_sends_node_query() {
     assert_eq!(seen.len(), 1);
     let (path, epoch, body) = &seen[0];
     assert_eq!(path, "/rafiki.v1.Control/MemoryPaths");
-    assert_eq!(epoch.as_deref(), Some("5"));
+    assert_eq!(epoch.as_deref(), Some(EPOCH));
     // Only prefix (1), children (3), limit (4), and page token (5) are sent.
     assert_eq!(&body[..], b"\x0a\x04user\x18\x01\x20\x02\x2a\x08previous");
 }
@@ -202,7 +202,7 @@ async fn unary_without_the_epoch_header_is_a_protocol_mismatch() {
         .expect_err("a stale daemon");
     assert!(err.is_protocol_mismatch(), "{err}");
     assert!(
-        err.message.contains("this client speaks 5"),
+        err.message.contains(&format!("this client speaks {EPOCH}")),
         "our own message, not the daemon's: {}",
         err.message
     );
@@ -211,8 +211,10 @@ async fn unary_without_the_epoch_header_is_a_protocol_mismatch() {
 
 #[tokio::test]
 async fn the_daemons_own_protocol_mismatch_is_not_masked() {
+    // A daemon-authored sentence with no epoch of its own to go stale: the
+    // subject here is that the client surfaces it verbatim, not the number.
     let daemon_message =
-        "this daemon speaks rafiki protocol 5; upgrade your rafiki client (peer sent none)";
+        "this daemon speaks a newer rafiki protocol; upgrade your rafiki client (peer sent none)";
     let stub: Stub = Arc::new(move |_req: Request<Incoming>| {
         Box::pin(async move {
             // ErrorInfo{reason: "protocol_mismatch"} as a Connect error body.
@@ -593,7 +595,12 @@ async fn a_connect_error_without_the_epoch_header_is_a_protocol_mismatch() {
 /// the one behind.
 #[tokio::test]
 async fn a_newer_daemon_says_upgrade_this_client() {
-    let url = serve(fixed(200, "", Some("6"))).await;
+    let newer: &'static str = Box::leak(
+        (EPOCH.parse::<u32>().expect("a numeric epoch") + 1)
+            .to_string()
+            .into_boxed_str(),
+    );
+    let url = serve(fixed(200, "", Some(newer))).await;
     let client = Client::new(&url, None).expect("a client");
     let err = client
         .get_history(&pb::GetHistoryRequest::default())
@@ -605,7 +612,11 @@ async fn a_newer_daemon_says_upgrade_this_client() {
         "{}",
         err.message
     );
-    assert!(err.message.contains("protocol 6"), "{}", err.message);
+    assert!(
+        err.message.contains(&format!("protocol {newer}")),
+        "{}",
+        err.message
+    );
 }
 
 /// A unary timeout leaves the call's outcome unknown, so it is

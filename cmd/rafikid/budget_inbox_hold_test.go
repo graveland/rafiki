@@ -99,7 +99,7 @@ func TestWakeForABudgetHaltedChildIsHeldUntilTheBudgetIsRaised(t *testing.T) {
 	ck.NoError(ctrl.inbox.Deliver(ctx, childID, "budget-notice"), "a steer must pass the hold")
 	waitForChildFrame(t, ctrl, childID, "steer")
 
-	ck.NoError(ctrl.SetChildBudgetAsOperator(ctx, childID, 500), "SetChildBudgetAsOperator")
+	ck.NoError(ctrl.SetChildBudgetAsOperator(ctx, childID, maxCostChange(500)), "SetChildBudgetAsOperator")
 
 	waitForChildFrame(t, ctrl, childID, "prompt")
 	ck.True(hasFrame(ch, "prompt", "worker finished"), "the held wake was not delivered after the raise")
@@ -123,7 +123,7 @@ func TestRaisingACoordinatorsBudgetReleasesItsDescendantsHeldWakes(t *testing.T)
 	err = ctrl.inbox.Deliver(ctx, worker, subagentEventSource)
 	ck.True(errors.Is(err, errInboxBudgetHeld), "delivery under a breached ancestor = %v, want the held sentinel", err)
 
-	ck.NoError(ctrl.SetChildBudgetAsOperator(ctx, coord, 500), "SetChildBudgetAsOperator")
+	ck.NoError(ctrl.SetChildBudgetAsOperator(ctx, coord, maxCostChange(500)), "SetChildBudgetAsOperator")
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) && !hasFrame(ch, "prompt", "sibling finished") {

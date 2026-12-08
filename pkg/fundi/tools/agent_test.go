@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.graveland.dev/rafiki/pkg/protocol"
+
 	"github.com/multigres/testkit/assert"
 )
 
@@ -26,7 +28,7 @@ type fakeSpawner struct {
 	nextID    string
 	budgetSet []struct {
 		ChildID string
-		MaxCost float64
+		Change  protocol.BudgetChange
 	}
 	spawnErr     error
 	sendErr      error
@@ -100,14 +102,14 @@ func (f *fakeSpawner) Kill(_ context.Context, childID string) error {
 	return nil
 }
 
-func (f *fakeSpawner) SetBudget(_ context.Context, childID string, maxCost float64) error {
+func (f *fakeSpawner) SetBudget(_ context.Context, childID string, change protocol.BudgetChange) error {
 	if f.setBudgetErr != nil {
 		return f.setBudgetErr
 	}
 	f.budgetSet = append(f.budgetSet, struct {
 		ChildID string
-		MaxCost float64
-	}{childID, maxCost})
+		Change  protocol.BudgetChange
+	}{childID, change})
 	return nil
 }
 
@@ -506,9 +508,80 @@ func TestAgentSetBudgetPassesArgsThrough(t *testing.T) {
 	_, err := reg.Execute(ctx, "agent_set_budget", json.RawMessage(
 		`{"agent":"c_a","max_cost":25.5}`))
 	assert.NewAborting(t).NoError(err, "agent_set_budget")
-	if len(sp.budgetSet) != 1 || sp.budgetSet[0].ChildID != "c_a" || sp.budgetSet[0].MaxCost != 25.5 {
+	if len(sp.budgetSet) != 1 || sp.budgetSet[0].ChildID != "c_a" || sp.budgetSet[0].Change.MaxCost == nil || *sp.budgetSet[0].Change.MaxCost != 25.5 {
 		t.Fatalf("got %+v", sp.budgetSet)
 	}
+	if sp.budgetSet[0].Change.MaxChildren != nil {
+		t.Fatalf("an omitted max_children must stay nil, got %d", *sp.budgetSet[0].Change.MaxChildren)
+	}
+}
+
+// An omitted max_cost must reach the spawner as nil, never as 0: 0 is an
+// explicit "make unlimited", so collapsing the two would silently clear a cap
+// on every max_children-only call.
+func TestAgentSetBudgetOmittedCostIsNil(t *testing.T) {
+	sp := &fakeSpawner{}
+	reg, ctx := newAgentTools(t, sp)
+	_, err := reg.Execute(ctx, "agent_set_budget", json.RawMessage(`{"agent":"c_a","max_children":3}`))
+	assert.NewAborting(t).NoError(err, "agent_set_budget")
+	if len(sp.budgetSet) != 1 {
+		t.Fatalf("got %+v", sp.budgetSet)
+	}
+	if sp.budgetSet[0].Change.MaxCost != nil {
+		t.Fatalf("omitted max_cost must be nil, got %v", *sp.budgetSet[0].Change.MaxCost)
+	}
+}
+
+func TestAgentSetBudgetMaxChildrenOnly(t *testing.T) {
+	sp := &fakeSpawner{}
+	reg, ctx := newAgentTools(t, sp)
+	res, err := reg.Execute(ctx, "agent_set_budget", json.RawMessage(`{"agent":"c_a","max_children":3}`))
+	assert.NewAborting(t).NoError(err, "agent_set_budget")
+	if len(sp.budgetSet) != 1 || sp.budgetSet[0].Change.MaxChildren == nil || *sp.budgetSet[0].Change.MaxChildren != 3 {
+		t.Fatalf("got %+v", sp.budgetSet)
+	}
+	if !strings.Contains(res.Text, "c_a may now have up to 3 live descendants") {
+		t.Fatalf("result must report the new cap, got %q", res.Text)
+	}
+}
+
+// An explicit 0 max_cost is a real request (unlimited), so it must reach the
+// spawner as a non-nil pointer to 0 rather than being dropped as absent.
+func TestAgentSetBudgetExplicitZeroCostIsUnlimited(t *testing.T) {
+	sp := &fakeSpawner{}
+	reg, ctx := newAgentTools(t, sp)
+	res, err := reg.Execute(ctx, "agent_set_budget", json.RawMessage(`{"agent":"c_a","max_cost":0}`))
+	assert.NewAborting(t).NoError(err, "agent_set_budget")
+	if len(sp.budgetSet) != 1 || sp.budgetSet[0].Change.MaxCost == nil || *sp.budgetSet[0].Change.MaxCost != 0 {
+		t.Fatalf("got %+v", sp.budgetSet)
+	}
+	if !strings.Contains(res.Text, "c_a's budget is now unlimited") {
+		t.Fatalf("result must report unlimited, got %q", res.Text)
+	}
+}
+
+func TestAgentSetBudgetNeedsAtLeastOneField(t *testing.T) {
+	sp := &fakeSpawner{}
+	reg, ctx := newAgentTools(t, sp)
+	_, err := reg.Execute(ctx, "agent_set_budget", json.RawMessage(`{"agent":"c_a"}`))
+	assert.NewAborting(t).False(err == nil || !strings.Contains(err.Error(), "set at least one of max_cost, max_children"), "want the at-least-one refusal, got %v", err)
+	if len(sp.budgetSet) != 0 {
+		t.Fatalf("a refused call must not reach the spawner, got %+v", sp.budgetSet)
+	}
+}
+
+// Only agent is required: max_cost and max_children are both optional, so
+// either may be omitted and neither is demanded by the schema.
+func TestAgentSetBudgetSchemaRequiresOnlyAgent(t *testing.T) {
+	ck := assert.NewAborting(t)
+	schema := AgentSetBudgetBlueprint{}.InputSchema()
+	ck.EqDeep([]string{"agent"}, schema.Required, "Required")
+	props := map[string]bool{}
+	for _, p := range schema.Properties {
+		props[p.Name] = true
+	}
+	ck.True(props["max_cost"], "schema must offer max_cost")
+	ck.True(props["max_children"], "schema must offer max_children")
 }
 
 func TestAgentSetBudgetRequiresAnAgentID(t *testing.T) {

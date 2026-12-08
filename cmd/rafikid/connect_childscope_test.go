@@ -94,7 +94,7 @@ func (l *recordingLifecycle) Close(_ context.Context, childID string) error {
 	return nil
 }
 
-func (l *recordingLifecycle) SetBudget(_ context.Context, _ string, _ float64) error {
+func (l *recordingLifecycle) SetBudget(_ context.Context, _ string, _ protocol.BudgetChange) error {
 	return nil
 }
 

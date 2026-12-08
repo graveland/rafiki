@@ -11,11 +11,13 @@ import (
 	"connectrpc.com/connect"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
-// SetBudget changes a child's MaxCost: with operator authority for a user
-// credential, with agent_set_budget's rule for a per-child credential. See
-// SetBudgetRequest's comment in control.proto.
+// SetBudget applies a partial budget change to a child: max_cost, max_children
+// or both. It runs with operator authority for a user credential, and with
+// agent_set_budget's rule for a per-child credential. See SetBudgetRequest's
+// comment in control.proto.
 //
 // Errors go through ConnectErr: the code the daemon attached at the source IS
 // the classification, so the negative-cap rejection in cmd/rafikid/limits.go
@@ -31,10 +33,29 @@ func (s *Server) SetBudget(
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("child_id is required"))
 	}
-	maxCost := req.Msg.GetMaxCost()
-	if maxCost < 0 || math.IsNaN(maxCost) || math.IsInf(maxCost, 0) {
+	var change protocol.BudgetChange
+	if req.Msg.MaxCost != nil {
+		maxCost := req.Msg.GetMaxCost()
+		change.MaxCost = &maxCost
+	}
+	if req.Msg.MaxChildren != nil {
+		maxChildren := int(req.Msg.GetMaxChildren())
+		change.MaxChildren = &maxChildren
+	}
+	if change.MaxCost == nil && change.MaxChildren == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("max_cost cannot be negative, NaN, or infinite"))
+			errors.New("set at least one of max_cost, max_children"))
+	}
+	if change.MaxCost != nil {
+		maxCost := *change.MaxCost
+		if maxCost < 0 || math.IsNaN(maxCost) || math.IsInf(maxCost, 0) {
+			return nil, connect.NewError(connect.CodeInvalidArgument,
+				errors.New("max_cost cannot be negative, NaN, or infinite"))
+		}
+	}
+	if change.MaxChildren != nil && *change.MaxChildren < 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument,
+			errors.New("max_children cannot be negative; pass 0 to stop the child spawning"))
 	}
 	// childScoped: the subtree boundary runs first; the lifecycle then
 	// applies the child rule (direct parentage, remaining grant).
@@ -56,7 +77,7 @@ func (s *Server) SetBudget(
 		return nil, connect.NewError(connect.CodeUnavailable,
 			errors.New("child lifecycle not yet wired"))
 	}
-	if err := (*p).SetBudget(ctx, childID, maxCost); err != nil {
+	if err := (*p).SetBudget(ctx, childID, change); err != nil {
 		var ce *ControllerError
 		if !errors.As(err, &ce) {
 			// ConnectErr redacts this below; log the cause here or lose it.
@@ -64,8 +85,15 @@ func (s *Server) SetBudget(
 		}
 		return nil, ConnectErr(err)
 	}
-	return connect.NewResponse(&rafikiv1.SetBudgetResponse{
-		ChildId: childID,
-		MaxCost: maxCost,
-	}), nil
+	// The response echoes only the fields the request carried.
+	resp := &rafikiv1.SetBudgetResponse{ChildId: childID}
+	if change.MaxCost != nil {
+		maxCost := *change.MaxCost
+		resp.MaxCost = &maxCost
+	}
+	if change.MaxChildren != nil {
+		maxChildren := int32(*change.MaxChildren)
+		resp.MaxChildren = &maxChildren
+	}
+	return connect.NewResponse(resp), nil
 }

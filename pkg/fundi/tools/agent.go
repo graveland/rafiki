@@ -287,14 +287,16 @@ type AgentSpawner interface {
 	Send(ctx context.Context, spec SendSpec) (SendResult, error)
 	// Kill shuts a descendant down and waits for the exit to be recorded.
 	Kill(ctx context.Context, childID string) error
-	// SetBudget changes a child's MaxCost, in USD — the same units
-	// SpawnSpec.MaxCost already uses. 0 means unlimited. What may be
-	// re-budgeted is a property of the binding: a child-bound spawner
-	// accepts only its DIRECT child (not merely any descendant, unlike
-	// every other method on this interface); a user-bound spawner accepts
-	// only top-level children. In both cases the answer is read from stored
-	// lineage, never trusted from the argument.
-	SetBudget(ctx context.Context, childID string, maxCost float64) error
+	// SetBudget applies a partial budget change to a child: max_cost (in USD,
+	// the same units SpawnSpec.MaxCost already uses, where 0 means unlimited)
+	// and/or max_children (the live-descendant cap, where 0 means the child
+	// may not spawn). A nil field is left as stored, so at least one must be
+	// set. What may be re-budgeted is a property of the binding: a
+	// child-bound spawner accepts only its DIRECT child (not merely any
+	// descendant, unlike every other method on this interface); a user-bound
+	// spawner accepts only top-level children. In both cases the answer is
+	// read from stored lineage, never trusted from the argument.
+	SetBudget(ctx context.Context, childID string, change protocol.BudgetChange) error
 	// SetRouting merges a bracket-free routing-spec delta over childID's
 	// stored routing and returns the new canonical spec. Authority is a
 	// property of the binding, exactly as SetBudget's is: the child-bound

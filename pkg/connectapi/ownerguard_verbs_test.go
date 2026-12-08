@@ -106,7 +106,7 @@ func guardedVerbs() []guardedVerb {
 			return err
 		}, func(f *verbsFixture) bool { return f.history.gotID != "" }},
 		{"SetBudget", func(f *verbsFixture, id string) error {
-			_, err := f.s.SetBudget(context.Background(), connect.NewRequest(&rafikiv1.SetBudgetRequest{ChildId: id, MaxCost: 1}))
+			_, err := f.s.SetBudget(context.Background(), connect.NewRequest(budgetRequest(id, f64p(1), nil)))
 			return err
 		}, func(f *verbsFixture) bool { return f.lc.budgetChildID != "" }},
 		{"SetRouting", func(f *verbsFixture, id string) error {

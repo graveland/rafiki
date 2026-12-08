@@ -293,6 +293,10 @@ func snapshotToSummary(snap childstore.Snapshot, contextWindow func(model string
 		maxCost := snap.MaxCost
 		cs.MaxCost = &maxCost
 	}
+	// MaxChildren is always set: 0 is a real cap meaning the child may not
+	// spawn, so an unset field would be indistinguishable from it.
+	maxChildren := snap.MaxChildren
+	cs.MaxChildren = &maxChildren
 	if snap.Result != "" {
 		cs.Result = snap.Result
 	}
@@ -575,11 +579,11 @@ func (l connectLifecycle) Kill(ctx context.Context, childID string, shutdownTime
 // nil identity) and agent_set_budget's rule for a per-child credential:
 // SetChildBudget checks direct parentage and the caller's remaining grant,
 // so a child cannot lift its way past its own budget fence.
-func (l connectLifecycle) SetBudget(ctx context.Context, childID string, maxCost float64) error {
+func (l connectLifecycle) SetBudget(ctx context.Context, childID string, change protocol.BudgetChange) error {
 	if id := server.IdentityFromContext(ctx); id != nil && id.Via == server.ProvenanceChildToken {
-		return l.c.SetChildBudget(ctx, id.ChildID, childID, maxCost)
+		return l.c.SetChildBudget(ctx, id.ChildID, childID, change)
 	}
-	return l.c.SetChildBudgetAsOperator(ctx, childID, maxCost)
+	return l.c.SetChildBudgetAsOperator(ctx, childID, change)
 }
 
 // Rename is operator authority: the policy gate admits only a user credential

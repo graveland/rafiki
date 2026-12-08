@@ -137,13 +137,13 @@ func TestConnectLifecycleSetBudgetFromAChildFollowsTheAgentRule(t *testing.T) {
 	c.coster = fakeCoster{spend: 5} // $5 of c_d0's $10 left
 	l := connectLifecycle{c: c}
 
-	ck.NoError(l.SetBudget(childTokenCtx("c_d0"), "c_d1", 6), "raise within the caller's remaining grant")
-	ck.Error(l.SetBudget(childTokenCtx("c_d0"), "c_d1", 12), "raise past the caller's remaining grant")
-	ck.Error(l.SetBudget(childTokenCtx("c_d0"), "c_d2", 1), "a grandchild is not a direct child")
+	ck.NoError(l.SetBudget(childTokenCtx("c_d0"), "c_d1", maxCostChange(6)), "raise within the caller's remaining grant")
+	ck.Error(l.SetBudget(childTokenCtx("c_d0"), "c_d1", maxCostChange(12)), "raise past the caller's remaining grant")
+	ck.Error(l.SetBudget(childTokenCtx("c_d0"), "c_d2", maxCostChange(1)), "a grandchild is not a direct child")
 
 	user := server.WithIdentity(context.Background(),
 		&server.Identity{UserID: "u1", Via: server.ProvenanceUser})
-	ck.NoError(l.SetBudget(user, "c_d1", 12), "the operator is not bounded by the parent's grant")
+	ck.NoError(l.SetBudget(user, "c_d1", maxCostChange(12)), "the operator is not bounded by the parent's grant")
 	snap, _ := c.st.Get("c_d1")
 	ck.Eq(12.0, snap.MaxCost, "c_d1.MaxCost after the operator raise")
 }

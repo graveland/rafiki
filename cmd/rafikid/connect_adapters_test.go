@@ -488,3 +488,50 @@ func TestConnectConversationsQueryRequiresUserCredential(t *testing.T) {
 		t.Errorf("backend reached (name %q, scope %v), want untouched", fb.gotName, fb.gotScope)
 	}
 }
+
+// The summary always carries max_children, including a zero: "may not spawn"
+// is a real cap, and an unset field would be indistinguishable from it.
+func TestChildSummaryCarriesMaxChildren(t *testing.T) {
+	ck := assert.NewAborting(t)
+	snap := childstore.Snapshot{ChildID: "c_1", Status: protocol.StatusIdle, MaxChildren: 0}
+
+	cs := snapshotToSummary(snap, nil, nil)
+	ck.Require().NotNil(cs.MaxChildren, "a zero cap must still be set")
+	ck.Eq(0, *cs.MaxChildren, "MaxChildren")
+
+	snap.MaxChildren = 3
+	cs = snapshotToSummary(snap, nil, nil)
+	ck.Require().NotNil(cs.MaxChildren, "MaxChildren must be set")
+	ck.Eq(3, *cs.MaxChildren, "MaxChildren")
+}
+
+// connectLifecycle routes by provenance: a per-child credential goes through
+// SetChildBudget (direct child only, bounded by the caller's grant) with the
+// whole change intact, and nil identity goes through the operator path, which
+// reaches any depth.
+func TestConnectLifecycleSetBudgetRoutesChange(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx := context.Background()
+	c := limitsFixture(t, 3, 3, 3) // c_d0 -> c_d1 -> c_d2
+	_ = c.st.Update("c_d1", func(s *childstore.Session) {
+		s.MaxCost = 10.00
+		s.MaxChildren = 4
+	})
+	l := connectLifecycle{c: c}
+
+	cost, children := 6.00, 2
+	ck.NoError(l.SetBudget(childTokenCtx("c_d0"), "c_d1",
+		protocol.BudgetChange{MaxCost: &cost, MaxChildren: &children}),
+		"a child credential may change its own direct child")
+	snap, _ := c.st.Get("c_d1")
+	ck.Eq(6.00, snap.MaxCost, "the cost half of the change must reach the store")
+	ck.Eq(2, snap.MaxChildren, "the children half of the change must reach the store")
+
+	// Nil identity is the socket's operator: it reaches a grandchild, which
+	// the child path would refuse, proving the route.
+	grandchildren := 9
+	ck.NoError(l.SetBudget(ctx, "c_d2", protocol.BudgetChange{MaxChildren: &grandchildren}),
+		"nil identity must reach the operator path")
+	snap, _ = c.st.Get("c_d2")
+	ck.Eq(9, snap.MaxChildren, "c_d2.MaxChildren")
+}

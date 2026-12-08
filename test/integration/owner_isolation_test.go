@@ -23,6 +23,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -134,7 +135,7 @@ func TestConnectOwnerIsolationOnTheConnectPlane(t *testing.T) {
 			return err
 		}},
 		{"SetBudget", func() error {
-			_, err := client.SetBudget(ctx, authorize(tokenB, connect.NewRequest(&rafikiv1.SetBudgetRequest{ChildId: childA, MaxCost: 0})))
+			_, err := client.SetBudget(ctx, authorize(tokenB, connect.NewRequest(&rafikiv1.SetBudgetRequest{ChildId: childA, MaxCost: proto.Float64(0)})))
 			return err
 		}},
 		{"Send", func() error {

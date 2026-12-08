@@ -121,7 +121,7 @@ func TestSpawnerSetBudgetAllowsADirectChild(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := spawnerFixture(t)
 	sp := newControllerSpawner(c, "c_root") // c_mine is c_root's direct child
-	ck.NoError(sp.SetBudget(context.Background(), "c_mine", 25.00), "SetBudget on a direct child must succeed")
+	ck.NoError(sp.SetBudget(context.Background(), "c_mine", maxCostChange(25.00)), "SetBudget on a direct child must succeed")
 	snap, _ := c.st.Get("c_mine")
 	ck.Eq(25.00, snap.MaxCost, "c_mine.MaxCost")
 }
@@ -135,14 +135,14 @@ func TestSpawnerSetBudgetRefusesAGrandchildAndAStrangerAndSelf(t *testing.T) {
 	c := spawnerFixture(t)
 	sp := newControllerSpawner(c, "c_root")
 	for _, target := range []string{"c_grandchild", "c_stranger", "c_root", "c_nonexistent"} {
-		assert.NewCollecting(t).Error(sp.SetBudget(context.Background(), target, 5.00), "SetBudget(%s) must refuse — none of these are c_root's DIRECT child", target)
+		assert.NewCollecting(t).Error(sp.SetBudget(context.Background(), target, maxCostChange(5.00)), "SetBudget(%s) must refuse: none of these are c_root's DIRECT child", target)
 	}
 }
 
 func TestSpawnerSetBudgetRequiresAnAgentID(t *testing.T) {
 	c := spawnerFixture(t)
 	sp := newControllerSpawner(c, "c_mine")
-	assert.NewAborting(t).Error(sp.SetBudget(context.Background(), "", 5.00), "an empty agent id must be refused")
+	assert.NewAborting(t).Error(sp.SetBudget(context.Background(), "", maxCostChange(5.00)), "an empty agent id must be refused")
 }
 
 // --- owner-scoped READS (ownerReadBase's fixture: c_a/c_a1 and c_b/c_b1 are

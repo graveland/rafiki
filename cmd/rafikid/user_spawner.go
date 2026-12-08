@@ -172,12 +172,12 @@ func (s *userSpawner) Kill(ctx context.Context, childID string) error {
 	return nil
 }
 
-// SetBudget changes a TOP-LEVEL child's budget. Unlike controllerSpawner's
-// direct-child rule, the refusal here is any parented child at all — a
-// parented child's budget belongs to the agent that spawned it, and the
-// caller is told to go through that agent (or the top-level root of the
-// subtree) instead.
-func (s *userSpawner) SetBudget(ctx context.Context, childID string, maxCost float64) error {
+// SetBudget applies a partial budget change to a TOP-LEVEL child. Unlike
+// controllerSpawner's direct-child rule, the refusal here is any parented
+// child at all: a parented child's budget belongs to the agent that spawned
+// it, and the caller is told to go through that agent (or the top-level root
+// of the subtree) instead.
+func (s *userSpawner) SetBudget(ctx context.Context, childID string, change protocol.BudgetChange) error {
 	if childID == "" {
 		return errors.New("agent id is required")
 	}
@@ -186,7 +186,7 @@ func (s *userSpawner) SetBudget(ctx context.Context, childID string, maxCost flo
 			"agent %s was spawned by agent %s; change its budget through that agent, or set the budget of the top-level agent that owns the subtree",
 			childID, parent)
 	}
-	return s.c.SetChildBudgetAsOperator(ctx, childID, maxCost)
+	return s.c.SetChildBudgetAsOperator(ctx, childID, change)
 }
 
 // SetRouting steers any child's routing with OPERATOR authority: a user-bound

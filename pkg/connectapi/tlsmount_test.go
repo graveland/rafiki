@@ -93,7 +93,9 @@ func (l *identityLifecycle) Kill(context.Context, string, time.Duration, time.Du
 
 func (l *identityLifecycle) Close(context.Context, string) error { return nil }
 
-func (l *identityLifecycle) SetBudget(context.Context, string, float64) error { return nil }
+func (l *identityLifecycle) SetBudget(context.Context, string, protocol.BudgetChange) error {
+	return nil
+}
 
 func (l *identityLifecycle) Rename(context.Context, string, string) error { return nil }
 

@@ -144,7 +144,7 @@ func childUsableVerbs(client rafikiv1connect.ControlClient) []struct {
 			return err
 		}},
 		{"SetBudget", func(ctx context.Context, set func(h http.Header)) error {
-			req := connect.NewRequest(&rafikiv1.SetBudgetRequest{ChildId: "c_victim", MaxCost: 100})
+			req := connect.NewRequest(&rafikiv1.SetBudgetRequest{ChildId: "c_victim", MaxCost: f64ptr(100)})
 			set(req.Header())
 			_, err := client.SetBudget(ctx, req)
 			return err

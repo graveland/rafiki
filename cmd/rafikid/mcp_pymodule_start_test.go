@@ -34,8 +34,10 @@ func (s *recordingSpawner) View(context.Context, tools.ViewSpec) (string, error)
 func (s *recordingSpawner) Send(context.Context, tools.SendSpec) (tools.SendResult, error) {
 	return tools.SendResult{}, nil
 }
-func (s *recordingSpawner) Kill(context.Context, string) error               { return nil }
-func (s *recordingSpawner) SetBudget(context.Context, string, float64) error { return nil }
+func (s *recordingSpawner) Kill(context.Context, string) error { return nil }
+func (s *recordingSpawner) SetBudget(context.Context, string, protocol.BudgetChange) error {
+	return nil
+}
 func (s *recordingSpawner) SetRouting(context.Context, string, string) (string, error) {
 	return "", nil
 }

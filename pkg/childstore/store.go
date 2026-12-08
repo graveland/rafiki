@@ -217,6 +217,19 @@ func (s *Store) SetMaxCost(id string, maxCost float64) error {
 	return s.Update(id, func(sess *Session) { sess.MaxCost = maxCost })
 }
 
+// SetBudget applies both budget fields under one Update, so a reader never
+// sees a half-applied change. A nil field is left as stored.
+func (s *Store) SetBudget(id string, maxCost *float64, maxChildren *int) error {
+	return s.Update(id, func(sess *Session) {
+		if maxCost != nil {
+			sess.MaxCost = *maxCost
+		}
+		if maxChildren != nil {
+			sess.MaxChildren = *maxChildren
+		}
+	})
+}
+
 // SetRouting replaces id's stored routing spec with the canonical form after a
 // steering merge (routing.Spec.String()). Routing is not an indexed field, so
 // Update's lock-and-mutate is sufficient — the same shape as SetMaxCost. The

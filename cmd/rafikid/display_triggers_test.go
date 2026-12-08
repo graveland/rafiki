@@ -132,7 +132,7 @@ func TestDisplayTriggerBudgetBreachAndMutation(t *testing.T) {
 	a.Eq(protocol.DisplayWaiting, last.state, "an over-budget top-level child is waiting")
 	a.Eq(protocol.WaitingOnOperator, last.on, "waiting on the operator")
 
-	a.NoError(c.SetChildBudgetAsOperator(context.Background(), "c_1", 500.00), "raise the cap")
+	a.NoError(c.SetChildBudgetAsOperator(context.Background(), "c_1", maxCostChange(500.00)), "raise the cap")
 	c.drainDisplayRefresh()
 	last, ok = displayLastOf(c, "c_1")
 	a.Require().True(ok, "raising the cap publishes a display state")

@@ -66,12 +66,15 @@ const (
 		"tasks are swept to `orphaned` with the assignee retained, so you can see " +
 		"what it was holding — reassign them or drop them with a reason."
 
-	agentSetBudgetDescription = "Change the USD cost budget of an agent you spawned " +
-		"DIRECTLY (not a grandchild — ask the intermediate agent to change its own " +
-		"child's budget instead). Raising it is capped by your own remaining budget " +
-		"(asking for more than you have left — including asking for unlimited under a " +
-		"budgeted parent — is refused). Lowering it is unrestricted. You cannot change " +
-		"your own budget. Pass 0 for max_cost to make the target's budget unlimited."
+	agentSetBudgetDescription = "Change the cost budget and/or the live-descendant cap of an " +
+		"agent you spawned DIRECTLY (not a grandchild: ask the intermediate agent to " +
+		"change its own child's budget instead). At least one field is required, and an " +
+		"omitted field is left unchanged. Raising a cost is capped by your own remaining " +
+		"budget (asking for more than you have left, including asking for unlimited under " +
+		"a budgeted parent, is refused); lowering it is unrestricted. Lowering " +
+		"max_children below the agent's current live count kills nothing and refuses its " +
+		"next spawn. You cannot change your own budget. Pass 0 for max_cost to make the " +
+		"target's budget unlimited, or 0 for max_children to stop it spawning."
 )
 
 // agentIDSchema is the one property every steering verb shares.
@@ -83,7 +86,7 @@ func agentIDSchema(extra ...SchemaProperty) Schema {
 	props = append(props, extra...)
 	req := []string{"agent"}
 	for _, p := range extra {
-		if p.Name == "message" || p.Name == "max_cost" {
+		if p.Name == "message" {
 			req = append(req, p.Name)
 		}
 	}
@@ -369,10 +372,16 @@ type AgentSetBudgetBlueprint struct{}
 func (AgentSetBudgetBlueprint) Name() string        { return "agent_set_budget" }
 func (AgentSetBudgetBlueprint) Description() string { return agentSetBudgetDescription }
 func (AgentSetBudgetBlueprint) InputSchema() Schema {
-	return agentIDSchema(SchemaProperty{
-		Name: "max_cost", Type: "number",
-		Description: "New USD budget for the target agent's whole subtree. 0 means unlimited.",
-	})
+	return agentIDSchema(
+		SchemaProperty{
+			Name: "max_cost", Type: "number",
+			Description: "New USD budget for the target agent's whole subtree. 0 means unlimited. Omit to leave it unchanged.",
+		},
+		SchemaProperty{
+			Name: "max_children", Type: "integer",
+			Description: "New cap on the target's simultaneously live descendants. 0 means it may not spawn. Omit to leave it unchanged.",
+		},
+	)
 }
 
 func (AgentSetBudgetBlueprint) Execute(context.Context, ToolInput) (ToolResult, error) {
@@ -393,8 +402,9 @@ type agentSetBudgetTool struct {
 
 func (t *agentSetBudgetTool) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
 	var params struct {
-		Agent   string  `json:"agent"`
-		MaxCost float64 `json:"max_cost"`
+		Agent       string   `json:"agent"`
+		MaxCost     *float64 `json:"max_cost"`
+		MaxChildren *int     `json:"max_children"`
 	}
 	if err := input.Unmarshal(&params); err != nil {
 		return ToolResult{}, fmt.Errorf("agent_set_budget: invalid input: %w", err)
@@ -405,12 +415,27 @@ func (t *agentSetBudgetTool) Execute(ctx context.Context, input ToolInput) (Tool
 	if params.Agent == "" {
 		return ToolResult{}, errors.New("agent_set_budget: agent is required; use agent_list to find the id")
 	}
-	if err := t.agents.SetBudget(ctx, params.Agent, params.MaxCost); err != nil {
+	if params.MaxCost == nil && params.MaxChildren == nil {
+		return ToolResult{}, errors.New("agent_set_budget: set at least one of max_cost, max_children")
+	}
+	change := protocol.BudgetChange{MaxCost: params.MaxCost, MaxChildren: params.MaxChildren}
+	if err := t.agents.SetBudget(ctx, params.Agent, change); err != nil {
 		return ToolResult{}, fmt.Errorf("agent_set_budget: %w", err)
 	}
-	capStr := "unlimited"
-	if params.MaxCost > 0 {
-		capStr = fmt.Sprintf("$%.2f", params.MaxCost)
+	var lines []string
+	if params.MaxCost != nil {
+		capStr := "unlimited"
+		if *params.MaxCost > 0 {
+			capStr = fmt.Sprintf("$%.2f", *params.MaxCost)
+		}
+		lines = append(lines, fmt.Sprintf("%s's budget is now %s", params.Agent, capStr))
 	}
-	return NewTextResult(fmt.Sprintf("%s's budget is now %s\n", params.Agent, capStr)), nil
+	if params.MaxChildren != nil {
+		if *params.MaxChildren == 0 {
+			lines = append(lines, fmt.Sprintf("%s may no longer spawn", params.Agent))
+		} else {
+			lines = append(lines, fmt.Sprintf("%s may now have up to %d live descendants", params.Agent, *params.MaxChildren))
+		}
+	}
+	return NewTextResult(strings.Join(lines, "\n") + "\n"), nil
 }

@@ -405,19 +405,19 @@ func (s *controllerSpawner) Kill(ctx context.Context, childID string) error {
 	return nil
 }
 
-// SetBudget changes childID's budget. Unlike authorize (used by
-// View/Send/Kill, which permits ANY descendant), this requires DIRECT
-// parentage — enforced entirely inside Controller.SetChildBudget, which
-// takes both the caller's and the target's id and is the single authority
-// point for this whole feature. This method is deliberately thin: it does
-// not duplicate that ownership check, only the empty-id guard every other
-// steering verb's authorize() also applies, for the same error-message
+// SetBudget applies a partial budget change to childID. Unlike authorize
+// (used by View/Send/Kill, which permits ANY descendant), this requires
+// DIRECT parentage, enforced entirely inside Controller.SetChildBudget,
+// which takes both the caller's and the target's id and is the single
+// authority point for this whole feature. This method is deliberately thin:
+// it does not duplicate that ownership check, only the empty-id guard every
+// other steering verb's authorize() also applies, for the same error-message
 // quality (see errNotDescendant's sibling messages).
-func (s *controllerSpawner) SetBudget(ctx context.Context, childID string, maxCost float64) error {
+func (s *controllerSpawner) SetBudget(ctx context.Context, childID string, change protocol.BudgetChange) error {
 	if childID == "" {
 		return errors.New("agent id is required")
 	}
-	return s.c.SetChildBudget(ctx, s.selfID, childID, maxCost)
+	return s.c.SetChildBudget(ctx, s.selfID, childID, change)
 }
 
 // SetRouting steers childID's routing with CHILD authority: the caller is the
