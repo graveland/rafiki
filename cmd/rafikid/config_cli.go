@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"go.graveland.dev/rafiki/pkg/paths"
+	"go.graveland.dev/rafiki/pkg/rafikidconfig"
+)
+
+// Startup records the env file actually read, even if it changes XDG_CONFIG_HOME.
+var (
+	serviceEnvPath string
+	serviceEnvKeys map[string]bool
+	tomlEnvKeys    map[string]bool
+)
+
+func configEnvSet(keys []string) map[string]bool {
+	set := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		set[key] = true
+	}
+	return set
+}
+
+func injectDaemonConfig() error {
+	f, err := rafikidconfig.Load(paths.DaemonConfigFile())
+	if err != nil {
+		return err
+	}
+	keys, err := rafikidconfig.Inject(f, os.LookupEnv, os.Setenv)
+	if err != nil {
+		return err
+	}
+	tomlEnvKeys = configEnvSet(keys)
+	return nil
+}
+
+func warnDaemonConfig() {
+	path := paths.DaemonConfigFile()
+	if warning, err := rafikidconfig.CheckPermissions(path); err != nil {
+		slog.Warn("could not check rafikid.toml permissions", "path", path, "error", err)
+	} else if warning != "" {
+		slog.Warn(warning)
+	}
+	secrets := configEnvSet(rafikidconfig.Secrets)
+	seen := make(map[string]bool)
+	var vars []string
+	for _, setting := range rafikidconfig.Registry {
+		name := setting.Env
+		if serviceEnvKeys[name] && !secrets[name] && !seen[name] {
+			vars = append(vars, name)
+			seen[name] = true
+		}
+	}
+	if len(vars) > 0 {
+		sort.Strings(vars)
+		slog.Warn("settings in service.env have a home in rafikid.toml; run `rafikid config migrate` to move them", "vars", vars)
+	}
+}
+
+const (
+	sourceEnv     = "environment"
+	sourceService = "service.env"
+	sourceTOML    = "rafikid.toml"
+	sourceDefault = "default"
+)
+
+type daemonConfigRow struct {
+	Key    string `json:"key"`
+	Env    string `json:"env"`
+	Value  string `json:"value"`
+	Source string `json:"source"`
+}
+
+func daemonConfigSource(name string, set bool) string {
+	switch {
+	case !set:
+		return sourceDefault
+	case serviceEnvKeys[name]:
+		return sourceService
+	case tomlEnvKeys[name]:
+		return sourceTOML
+	default:
+		return sourceEnv
+	}
+}
+
+func daemonConfigRows() []daemonConfigRow {
+	rows := make([]daemonConfigRow, 0, len(rafikidconfig.Registry)+len(rafikidconfig.Secrets))
+	for _, setting := range rafikidconfig.Registry {
+		v, set := os.LookupEnv(setting.Env)
+		switch setting.Key {
+		case "database.mode":
+			if set && !isEmbedded(v) {
+				v = "external"
+			}
+		case "database.dsn":
+			if isEmbedded(v) {
+				set = false
+			} else if set {
+				v = redactConfigDSN(v, setting)
+			}
+		}
+		if !set {
+			v = "(" + setting.Default + ")"
+		}
+		rows = append(rows, daemonConfigRow{setting.Key, setting.Env, v, daemonConfigSource(setting.Env, set)})
+	}
+	secrets := append([]string(nil), rafikidconfig.Secrets...)
+	var providerKeys []string
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "RAFIKI_PROVIDER_") && strings.HasSuffix(name, "_API_KEY") {
+			providerKeys = append(providerKeys, name)
+		}
+	}
+	sort.Strings(providerKeys)
+	for _, name := range append(secrets, providerKeys...) {
+		_, set := os.LookupEnv(name)
+		v := "unset"
+		if set {
+			v = "set"
+		}
+		rows = append(rows, daemonConfigRow{name, name, v, daemonConfigSource(name, set)})
+	}
+	return rows
+}
+
+func redactConfigDSN(dsn string, setting rafikidconfig.Setting) string {
+	stripped, _, hadPassword, err := rafikidconfig.SplitDSNPassword(dsn)
+	if err != nil {
+		return "***" // A malformed DSN might still contain a password.
+	}
+	if _, err := setting.Render(stripped); err != nil {
+		return "***" // Also withhold DSNs containing an SSL key password.
+	}
+	if !hadPassword {
+		return stripped
+	}
+	// Display the marker separately from the stripped DSN regardless of where
+	// the password occurred (userinfo, query, or keyword assignment).
+	return stripped + " [password=***]"
+}
+
+func newConfigCmd() *cobra.Command {
+	config := &cobra.Command{Use: "config", Short: "Inspect and migrate daemon configuration"}
+	var jsonOutput bool
+	show := &cobra.Command{
+		Use: "show", Short: "Show daemon settings and where they come from", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			out := cmd.OutOrStdout()
+			rows := daemonConfigRows()
+			if jsonOutput {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(rows)
+			}
+			for _, row := range rows {
+				// Escape controls in multiline values without adding lines or
+				// emitting terminal control sequences.
+				v := row.Value
+				if strings.ContainsFunc(v, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+					v = strconv.Quote(v)
+				}
+				if _, err := fmt.Fprintf(out, "%s  %s  %s\n", row.Key, v, row.Source); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+	show.Flags().BoolVarP(&jsonOutput, "json", "j", false, "print JSON")
+	config.AddCommand(show, &cobra.Command{
+		Use: "migrate", Short: "Move registered settings from service.env to rafikid.toml", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			path := serviceEnvPath
+			if path == "" {
+				path = paths.ServiceEnvFile()
+			}
+			return migrateDaemonConfig(cmd.OutOrStdout(), path, paths.DaemonConfigFile())
+		},
+	})
+	return config
+}
+
+func envTOMLLiteral(s rafikidconfig.Setting, v string) (string, error) {
+	var value any
+	switch s.Kind {
+	case rafikidconfig.KindString:
+		if _, err := s.Render(v); err != nil {
+			return "", err
+		}
+		value = v
+	case rafikidconfig.KindStringList:
+		value = strings.Split(v, ",")
+	case rafikidconfig.KindBool:
+		// Preserve the readers' actual switch semantics, not ParseBool's.
+		switch s.Env {
+		case paths.ProviderGuard:
+			value = providerGuardEnabled(v)
+		case paths.ExecutorsEnabled:
+			if v == "" {
+				return "", errors.New("empty value uses the listener-dependent default; remove the assignment or choose an explicit value")
+			}
+			value = v != "0" && v != "false"
+		default:
+			value = v == "1"
+		}
+	case rafikidconfig.KindInt:
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return "", errors.New("expected an integer")
+		}
+		value = n
+	case rafikidconfig.KindFloat:
+		n, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return "", errors.New("expected a number")
+		}
+		value = n
+	case rafikidconfig.KindDuration:
+		if strings.HasSuffix(s.Env, "_MS") {
+			ms, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return "", errors.New("expected whole milliseconds")
+			}
+			v = strconv.FormatInt(ms, 10) + "ms"
+		}
+		if _, err := time.ParseDuration(v); err != nil {
+			return "", errors.New("expected a duration")
+		}
+		value = v
+	default:
+		return "", errors.New("unsupported setting kind")
+	}
+	return rafikidconfig.RenderTOML(value)
+}
+
+type configMove struct {
+	env, section string
+	kvs          []rafikidconfig.KV
+}
+
+func (m configMove) target() string {
+	keys := make([]string, 0, len(m.kvs))
+	for _, kv := range m.kvs {
+		keys = append(keys, m.section+"."+kv.Key)
+	}
+	return strings.Join(keys, ", ")
+}
+
+func migrateDaemonConfig(out io.Writer, envPath, configPath string) error {
+	vars, err := paths.ReadEnvFile(envPath)
+	if err != nil {
+		return err
+	}
+	var (
+		moves       []configMove
+		problems    []error
+		password    string
+		addPassword bool
+	)
+	for _, s := range rafikidconfig.Registry {
+		v, exists := vars[s.Env]
+		if !exists || s.Key == "database.dsn" {
+			continue
+		}
+		section, key, _ := strings.Cut(s.Key, ".")
+		move := configMove{env: s.Env, section: section}
+		if s.Key == "database.mode" {
+			move.kvs = []rafikidconfig.KV{{Key: key, Value: `"embedded"`}}
+			if !isEmbedded(v) {
+				dsn, pw, hasPassword, err := rafikidconfig.SplitDSNPassword(v)
+				if err != nil {
+					problems = append(problems, fmt.Errorf("%s: %w", s.Env, err))
+					continue
+				}
+				// Validate before writing any settings or printing DSN literals.
+				candidate := rafikidconfig.File{Database: rafikidconfig.DatabaseConfig{Mode: new("external"), DSN: &dsn}}
+				if err := candidate.Validate(); err != nil {
+					problems = append(problems, fmt.Errorf("%s: %w", s.Env, err))
+					continue
+				}
+				literal, err := rafikidconfig.RenderTOML(dsn)
+				if err != nil {
+					problems = append(problems, errors.New("RAFIKI_DB cannot be represented as a TOML string"))
+					continue
+				}
+				move.kvs = []rafikidconfig.KV{{Key: key, Value: `"external"`}, {Key: "dsn", Value: literal}}
+				if hasPassword {
+					if old, exists := vars["PGPASSWORD"]; strings.ContainsRune(pw, 0) {
+						problems = append(problems, errors.New("cannot migrate an RAFIKI_DB password containing a NUL byte to PGPASSWORD"))
+					} else if exists && old != pw {
+						problems = append(problems, errors.New("PGPASSWORD in service.env differs from the RAFIKI_DB password; refusing to overwrite it"))
+					} else if !exists && pw == "" {
+						problems = append(problems, errors.New("cannot migrate an explicit empty RAFIKI_DB password to PGPASSWORD"))
+					} else if !exists {
+						password, addPassword = pw, true
+					}
+				}
+			}
+		} else {
+			literal, err := envTOMLLiteral(s, v)
+			if err != nil {
+				problems = append(problems, fmt.Errorf("%s: %w", s.Env, err))
+				continue
+			}
+			move.kvs = []rafikidconfig.KV{{Key: key, Value: literal}}
+		}
+		for _, kv := range move.kvs {
+			existing, found, err := rafikidconfig.GetKey(configPath, move.section, kv.Key)
+			if err != nil {
+				problems = append(problems, err)
+			} else if found && existing != kv.Value {
+				problems = append(problems, fmt.Errorf("%s.%s conflict: rafikid.toml has %s; service.env has %s", move.section, kv.Key, existing, kv.Value))
+			}
+		}
+		moves = append(moves, move)
+	}
+	if err := errors.Join(problems...); err != nil {
+		return err
+	}
+	if len(moves) == 0 {
+		_, err := fmt.Fprintln(out, "nothing to migrate")
+		return err
+	}
+
+	// Leave the old assignments active until both the TOML and any separate
+	// password have been saved. If a write fails, the next run can retry.
+	notes := make(map[string]string, len(moves))
+	keys := make([]string, 0, len(moves))
+	for _, move := range moves {
+		changed, err := rafikidconfig.SetKeys(configPath, move.section, move.kvs)
+		if err != nil {
+			if changed {
+				return fmt.Errorf("published %s but could not confirm durability: %w", move.target(), err)
+			}
+			return fmt.Errorf("write %s: %w", move.target(), err)
+		}
+		keys = append(keys, move.env)
+		notes[move.env] = move.target()
+	}
+	if addPassword {
+		if _, err := paths.SetEnvFile(envPath, map[string]string{"PGPASSWORD": password}, "rafikid config migrate"); err != nil {
+			return fmt.Errorf("save PGPASSWORD in service.env: %w", err)
+		}
+	}
+	moved, err := paths.CommentOutEnvKeys(envPath, keys, func(k string) string {
+		return "moved to rafikid.toml " + notes[k]
+	})
+	if err != nil {
+		return fmt.Errorf("comment out migrated settings in service.env: %w", err)
+	}
+	for _, name := range moved {
+		if _, err := fmt.Fprintf(out, "%s -> %s\n", name, notes[name]); err != nil {
+			return err
+		}
+	}
+	return nil
+}

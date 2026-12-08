@@ -103,3 +103,20 @@ func TestResolveDSNEmbeddedUsesEmbedpg(t *testing.T) {
 	c.ErrorContains(err, "embedded database:", "error must be wrapped as an embedded-database failure, got: %v", err)
 	c.Eq(int32(1), hits.Load(), "want exactly one artifact request, got")
 }
+
+func TestEmbeddedSettingsFromEnv(t *testing.T) {
+	c := assert.NewAborting(t)
+	unsetConfigEnv(t, "RAFIKI_PG_SHARED_BUFFERS", "RAFIKI_PG_EFFECTIVE_CACHE_SIZE", "RAFIKI_PG_WORK_MEM", "RAFIKI_PG_MAINTENANCE_WORK_MEM", "RAFIKI_PG_RANDOM_PAGE_COST")
+	defaults := embeddedServer().Settings
+	c.Eq(embedpg.Setting{Name: "work_mem", Value: "16MB"}, defaults[2], "default work_mem")
+	c.Eq(embedpg.Setting{Name: "maintenance_work_mem", Value: "256MB"}, defaults[3], "default maintenance_work_mem")
+	c.Eq(embedpg.Setting{Name: "random_page_cost", Value: "1.1"}, defaults[4], "default random_page_cost")
+	t.Setenv("RAFIKI_PG_WORK_MEM", "24MB")
+	t.Setenv("RAFIKI_PG_RANDOM_PAGE_COST", "1.5")
+	c.EqDeep([]embedpg.Setting{
+		defaults[0], defaults[1],
+		{Name: "work_mem", Value: "24MB"},
+		defaults[3],
+		{Name: "random_page_cost", Value: "1.5"},
+	}, embeddedServer().Settings, "override only explicitly set tuning")
+}

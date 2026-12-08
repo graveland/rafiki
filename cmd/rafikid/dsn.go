@@ -17,6 +17,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/embedpg"
 	"go.graveland.dev/rafiki/pkg/installstate"
 	"go.graveland.dev/rafiki/pkg/paths"
+	"go.graveland.dev/rafiki/pkg/rafikidconfig"
 )
 
 // embeddedDSN is the RAFIKI_DB value that means "the rafikid-managed PostgreSQL
@@ -54,7 +55,18 @@ const embeddedSettingHint = "RAFIKI_DB=" + embeddedDSN
 // downloads, and initdbs), so a caller that must not change whether the install
 // is up — a physical backup — needs the struct and nothing more.
 func embeddedServer() embedpg.Server {
-	return newEmbeddedServer()
+	s := newEmbeddedServer()
+	ram, err := rafikidconfig.TotalMemory()
+	if err != nil {
+		slog.Warn("could not read total memory; using Postgres's default memory settings", "error", err)
+		ram = 0
+	}
+	settings := rafikidconfig.EmbeddedPGSettings(os.LookupEnv, ram)
+	s.Settings = make([]embedpg.Setting, 0, len(settings))
+	for _, setting := range settings {
+		s.Settings = append(s.Settings, embedpg.Setting{Name: setting.Name, Value: setting.Value})
+	}
+	return s
 }
 
 // resolveDSN turns a configured DSN into one pgx can dial. "embedded" starts

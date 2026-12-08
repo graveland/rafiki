@@ -35,6 +35,19 @@ what they need.
 Executors and clients always dial the daemon; the daemon never dials them.
 Executors can therefore sit behind NAT or inside a VM with no inbound ports.
 
+## Daemon configuration
+
+Put non-secret daemon settings in [`rafikid.toml`](../reference/rafikid-config.md)
+under `$XDG_CONFIG_HOME/rafiki` (usually `~/.config/rafiki`). The process
+environment takes precedence over `service.env`, then `rafikid.toml`, then
+the reader's default. Keep credentials such as `PGPASSWORD` in the process
+environment or `service.env`, never in TOML.
+
+Run `rafikid config show` (`-j` for JSON) to inspect values and their sources
+without printing credentials. Run `rafikid config migrate` to move registered
+settings out of `service.env`; if values conflict, resolve the differences and
+try again. Restart the daemon to apply configuration changes.
+
 ## PostgreSQL
 
 `rafikid` caches per-conversation token totals in memory for spend displays and

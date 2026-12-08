@@ -81,7 +81,12 @@ func main() {
 	// would have given it. That is safe because the real environment always
 	// wins: values the daemon sets explicitly when it spawns a child are
 	// already present and the file only fills gaps.
-	loadServiceEnv()
+	serviceEnvPath = paths.ServiceEnvFile()
+	serviceEnvKeys = configEnvSet(loadServiceEnv(serviceEnvPath))
+	if err := injectDaemonConfig(); err != nil {
+		slog.Error("rafikid.toml", "error", err)
+		os.Exit(1)
+	}
 
 	// Normalize single-dash long flags (-model → --model) for pflag compatibility.
 	// stdlib flag accepted both forms; pflag rejects the single-dash form as an
@@ -110,6 +115,7 @@ Subcommands:
             Spawned by the daemon; see 'rafikid fundi -h'.
   agent     DSN-backed insights CLI: stats|search|export|
             analyze|findings. See 'rafikid agent' with no verb.
+  config    Show daemon settings or migrate service.env settings to TOML.
   migrate   Apply the conversations schema migration chain.
   tree      Inspect the conversation tree; 'tree check' verifies its
             invariants.
@@ -187,6 +193,7 @@ func newRootCmdWithRuntimes(daemon func(runDaemonOpts, *providers.Set) error, ag
 
 	root.AddCommand(newFundiCmd(agent))
 	root.AddCommand(newAgentCmd())
+	root.AddCommand(newConfigCmd())
 	root.AddCommand(newMigrateCmd())
 	root.AddCommand(newDbCmd())
 	root.AddCommand(newTreeCmd())
@@ -357,6 +364,7 @@ func runDaemon(opts runDaemonOpts, start func(runDaemonOpts, *providers.Set) err
 }
 
 func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
+	warnDaemonConfig()
 	// XDG locations, NOT ~/.pi — that is pi's own directory, and a daemon must
 	// not write its runtime state into another program's config directory.
 	// (Historically this also prevented a socket collision with pi-controller.)
@@ -1636,8 +1644,7 @@ func parseLogLevel(s string) (slog.Level, error) {
 // reported, because the failure this replaces — configuration that looks
 // present and is not — is the expensive one. The applied names are logged (not
 // their values) so the log answers "did the daemon actually get the DSN".
-func loadServiceEnv() {
-	path := paths.ServiceEnvFile()
+func loadServiceEnv(path string) []string {
 	applied, warnings, err := paths.LoadEnvFile(path)
 	if err != nil {
 		slog.Error("could not read the environment file; continuing without it",
@@ -1649,6 +1656,7 @@ func loadServiceEnv() {
 	if len(applied) > 0 {
 		slog.Info("loaded environment file", "path", path, "vars", applied)
 	}
+	return applied
 }
 
 // normalizeArgsForPflag converts single-dash long flags (-model) to double-dash

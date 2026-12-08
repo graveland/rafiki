@@ -32,6 +32,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -123,6 +124,11 @@ func runRafikid(env []string, args ...string) (string, error) {
 // keeps the last value for a duplicate key).
 func bootEmbeddedDaemon(t *testing.T, d embeddedDirs, extraEnv ...string) *daemon {
 	t.Helper()
+	return bootEmbeddedDaemonWithEnv(t, d, d.env(), extraEnv...)
+}
+
+func bootEmbeddedDaemonWithEnv(t *testing.T, d embeddedDirs, env []string, extraEnv ...string) *daemon {
+	t.Helper()
 	c := assert.NewAborting(t)
 
 	// paths.RuntimeDir() is $XDG_RUNTIME_DIR/rafiki when that is absolute, so
@@ -133,7 +139,7 @@ func bootEmbeddedDaemon(t *testing.T, d embeddedDirs, extraEnv ...string) *daemo
 	stderr := &stderrBuf{}
 	cmd := exec.Command(daemonBinary())
 	cmd.Stderr = stderr
-	cmd.Env = append(d.env(),
+	cmd.Env = append(slices.Clone(env),
 		// Executors are the CONTAINER plane, and this test spawns a fundi child,
 		// which runs in-process. A pool with zero live executors would only add
 		// noise to a degraded-boot diagnosis.
@@ -1502,4 +1508,42 @@ func TestDbRestoreKeepsObjectOwnershipForTheDaemonRole(t *testing.T) {
 	c.NoError(app.QueryRow(ctx, `SELECT body FROM conversations.memory WHERE path = 'ownership.owned'`).Scan(&body),
 		"the daemon's own role must be able to read the restored table")
 	c.Eq(memBody, body, "the restored row must be the one the backup wrote")
+}
+
+func TestDaemonConfigEmbeddedWorkMem(t *testing.T) {
+	if os.Getenv("RAFIKI_TEST_EMBEDPG") != "1" {
+		t.Skip("RAFIKI_TEST_EMBEDPG=1 runs the embedded-postgres integration test")
+	}
+	c := assert.NewAborting(t)
+	dirs := newEmbeddedDirs(t)
+	t.Setenv("XDG_DATA_HOME", dirs.data)
+	t.Setenv("XDG_STATE_HOME", dirs.state)
+	t.Setenv("XDG_CACHE_HOME", dirs.cache)
+	server := embedpg.Default()
+	t.Cleanup(func() {
+		if stopEmbeddedServer(t, server) {
+			c.NoError(os.RemoveAll(dirs.root), "remove embedded test tree")
+		}
+	})
+	config := filepath.Join(dirs.root, "config")
+	env := slices.DeleteFunc(dirs.env(), func(entry string) bool {
+		return strings.HasPrefix(entry, "RAFIKI_DB=") || strings.HasPrefix(entry, "RAFIKI_PG_WORK_MEM=")
+	})
+	env = append(env, "XDG_CONFIG_HOME="+config, "RAFIKI_CONFIG=", "RAFIKI_ENV_FILE=")
+	writeDaemonTOML(t, config, "[database]\nmode = \"embedded\"\n")
+	out, err := runRafikid(env, "migrate")
+	c.NoError(err, "prepare schema: %v\n%s", err, out)
+	// Change the TOML only after migration has started the server with its
+	// default settings, so the subsequent daemon boot must apply the change.
+	writeDaemonTOML(t, config, "[database]\nmode = \"embedded\"\nwork_mem = \"24MB\"\n")
+	bootEmbeddedDaemonWithEnv(t, dirs, env, "RAFIKI_PROVIDERS=")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(server.BinDir, "bin", "psql"), "-X", "-At", "-v", "ON_ERROR_STOP=1", "-d", server.DSN(), "-c", "SHOW work_mem")
+	// Do not let a test runner's PGOPTIONS override the server-side setting
+	// being measured. Query the running server without invoking Ensure.
+	cmd.Env = append(env, "PGOPTIONS=")
+	result, err := cmd.CombinedOutput()
+	c.NoError(err, "SHOW work_mem: %v\n%s", err, result)
+	c.Eq("24MB", strings.TrimSpace(string(result)), "server work_mem from TOML")
 }
