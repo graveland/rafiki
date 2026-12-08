@@ -17,7 +17,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,13 +40,19 @@ type Server struct {
 	BaseURL  string       // release download base; DefaultBaseURL when empty
 	Client   *http.Client // http.DefaultClient when nil
 	Progress io.Writer    // download progress lines; nil = silent
-	// RestartStale decides what Ensure does when the running server was started
-	// from another tree than BinDir (a new build was downloaded under it). True
-	// restarts the server onto BinDir's tree; nil or false leaves it running and
-	// says so on Progress. Restarting drops every open connection, which is why
-	// the caller owns the decision.
+	// RestartStale decides whether Ensure may restart a running server whose
+	// binary or settings differ from those requested. Nil or false leaves it
+	// running and warns on Progress. Restarting drops every open connection.
 	RestartStale func() bool
+	// Settings are extra postgresql.conf settings written to rafiki.conf after
+	// the fixed ones, in order, as single-quoted strings. The caller is trusted
+	// to pass only tuning settings. The fixed listener, socket and preload
+	// settings cannot be overridden through this field.
+	Settings []Setting
 }
+
+// Setting is a named PostgreSQL tuning value.
+type Setting struct{ Name, Value string }
 
 // Default is the per-user install: binaries in the cache (re-fetchable), data
 // in the data dir (precious), the log in the state dir.
@@ -160,7 +168,7 @@ func (s Server) EnsureLocked(ctx context.Context) (string, error) {
 		if err := s.replaceStale(ctx); err != nil {
 			return "", err
 		}
-	} else if err := s.start(ctx); err != nil {
+	} else if err := s.startWithRollback(ctx, false); err != nil {
 		return "", err
 	}
 	return s.DSN(), nil
@@ -180,12 +188,18 @@ func (s Server) runningBinary() string {
 	return strings.TrimSpace(path)
 }
 
-// stale reports whether the running server was started from a different
-// postgres binary than this tree's. A new build is only ever downloaded into a
-// new directory, so without this a running server keeps its old binaries for as
-// long as it stays up, and a fix shipped in a new build never reaches it.
+// stale reports whether the running server used a different binary or config.
+// rafiki.conf may already have been rewritten while the server was running;
+// only the started copy records what was in effect when it came up.
 func (s Server) stale() bool {
-	running := s.runningBinary()
+	if s.binaryChanged(s.runningBinary()) {
+		return true
+	}
+	started, err := os.ReadFile(filepath.Join(s.DataDir, startedConfName))
+	return errors.Is(err, os.ErrNotExist) || (err == nil && string(started) != s.rafikiConfBody())
+}
+
+func (s Server) binaryChanged(running string) bool {
 	if running == "" {
 		return false
 	}
@@ -199,28 +213,137 @@ func (s Server) stale() bool {
 	return running != want
 }
 
-// replaceStale moves a running server onto this tree's binaries when it was
-// started from another one and RestartStale allows it; otherwise it only says so.
+// replaceStale restarts a running server with the requested binary and settings
+// when RestartStale allows it; otherwise it only warns.
 func (s Server) replaceStale(ctx context.Context) error {
 	if !s.stale() {
 		return nil
 	}
 	from := s.runningBinary()
+	binaryChanged := s.binaryChanged(from)
 	if s.RestartStale == nil || !s.RestartStale() {
 		if s.Progress != nil {
-			fmt.Fprintf(s.Progress, "embedded PostgreSQL is still running from %s; %s is installed. "+
-				"Restart the rafiki service (or stop the server) to move it onto the new build\n",
-				from, filepath.Join(s.BinDir, "bin", "postgres"))
+			if binaryChanged {
+				fmt.Fprintf(s.Progress, "embedded PostgreSQL is still running from %s; %s is installed. "+
+					"Restart the rafiki service (or stop the server) to move it onto the new build\n",
+					from, filepath.Join(s.BinDir, "bin", "postgres"))
+			} else {
+				fmt.Fprintln(s.Progress, "embedded PostgreSQL is running with settings other than rafiki.conf; restart the rafiki service (or stop the server) to apply them")
+			}
 		}
 		return nil
 	}
 	if s.Progress != nil {
-		fmt.Fprintf(s.Progress, "restarting embedded PostgreSQL onto %s (was %s)\n", s.BinDir, from)
+		if binaryChanged {
+			fmt.Fprintf(s.Progress, "restarting embedded PostgreSQL onto %s (was %s)\n", s.BinDir, from)
+		} else {
+			fmt.Fprintln(s.Progress, "embedded PostgreSQL settings changed; restarting it")
+		}
 	}
 	if err := s.StopLocked(ctx); err != nil {
 		return err
 	}
-	return s.start(ctx)
+	return s.startWithRollback(ctx, true)
+}
+
+// startWithRollback is called with the lock held and the desired config already
+// written. A stopped server is only retried when the config differs, while a
+// replacement also retries after a binary-only change.
+func (s Server) startWithRollback(ctx context.Context, replacing bool) error {
+	firstErr := s.start(ctx)
+	if firstErr == nil {
+		return nil
+	}
+	previous, err := os.ReadFile(filepath.Join(s.DataDir, startedConfName))
+	if errors.Is(err, os.ErrNotExist) {
+		return firstErr
+	}
+	if err != nil {
+		return errors.Join(firstErr, fmt.Errorf("embedpg: reading previous settings: %w", err))
+	}
+	// Physical restores may contain a started copy from another install. Do
+	// not put its socket path (or other different fixed settings) back.
+	if !s.canRestoreConf(string(previous)) {
+		return errors.Join(firstErr, errors.New("embedpg: previous rafiki.conf is not a generated config for this data directory; not restoring it"))
+	}
+	want := s.rafikiConfBody()
+	if !replacing && string(previous) == want {
+		return firstErr
+	}
+
+	// pg_ctl can fail to report readiness even when a postmaster is alive.
+	// Leave its config alone in that case. If the server is down, recover even
+	// if the caller cancelled after stopping it.
+	recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 70*time.Second)
+	defer cancel()
+	running, err := s.Status(recovery)
+	if err != nil {
+		return errors.Join(firstErr, err)
+	}
+	if running {
+		return firstErr
+	}
+	if err := writeConfFile(filepath.Join(s.DataDir, rafikiConfName), previous); err != nil {
+		return errors.Join(firstErr, fmt.Errorf("embedpg: restoring previous rafiki.conf: %w", err))
+	}
+	if err := s.start(recovery); err != nil {
+		return errors.Join(firstErr, err)
+	}
+	names := changedSettingNames(string(previous), want)
+	if names == "" {
+		return fmt.Errorf("embedpg: the first start failed; restarted with the previous rafiki.conf: %w", firstErr)
+	}
+	return fmt.Errorf("embedpg: the server did not start with the new settings (%s); restored the previous rafiki.conf and started on it: %w", names, firstErr)
+}
+
+// A saved tuning line must have the same shape as rafikiConfBody emits.
+var tuningLine = regexp.MustCompile(`^[a-z_]+ = '([^'\\\r\n\x00]|''|\\[\\nr])*'$`)
+
+func (s Server) canRestoreConf(body string) bool {
+	tail, ok := strings.CutPrefix(body, s.fixedRafikiConfBody())
+	if !ok {
+		return false
+	}
+	for tail != "" {
+		line, rest, found := strings.Cut(tail, "\n")
+		name, _, _ := strings.Cut(line, " = ")
+		if !found || !validSettingName(name) || !tuningLine.MatchString(line) {
+			return false
+		}
+		switch name {
+		case "include", "include_if_exists", "include_dir":
+			return false
+		}
+		tail = rest
+	}
+	return true
+}
+
+// changedSettingNames compares generated assignment lines by name, including
+// additions, removals and repeated names, without reporting values.
+func changedSettingNames(previous, desired string) string {
+	linesByName := func(body string) map[string][]string {
+		lines := make(map[string][]string)
+		for line := range strings.SplitSeq(body, "\n") {
+			if name, _, ok := strings.Cut(line, " = "); ok {
+				lines[name] = append(lines[name], line)
+			}
+		}
+		return lines
+	}
+	old, new := linesByName(previous), linesByName(desired)
+	var changed []string
+	for name, lines := range new {
+		if !slices.Equal(lines, old[name]) {
+			changed = append(changed, name)
+		}
+		delete(old, name)
+	}
+	for name := range old {
+		changed = append(changed, name)
+	}
+	slices.Sort(changed)
+	return strings.Join(changed, ", ")
 }
 
 // lockPollInterval is how long lockFile waits between non-blocking attempts at
@@ -256,14 +379,11 @@ func lockFile(ctx context.Context, f *os.File) error {
 // convenience: initdb starts a cluster, pg_ctl starts the postmaster, and that
 // postmaster outlives the command that started it — its environment stays
 // readable (ps eww, /proc/<pid>/environ) for as long as it runs, and it outlives
-// every command that touches it — nothing here stops it as a side effect of
-// anything. It IS stopped deliberately, by Server.StopLocked from the two
-// physical verbs (`db backup --format txz|tgz` and `db restore`), which is why
-// the environment still has to stay this narrow: the shutdown's own subprocess is
-// short-lived, the postmaster it talks to is not. By the time Ensure runs, rafikid has already been
-// started with RAFIKI_SECRETS_KEY and its provider API keys in its own
-// environment, so handing a child os.Environ() would keep those alive in the one
-// process that lives longest.
+// every command that touches it until an explicit stop or permitted restart.
+// By the time Ensure runs, rafikid has already been started with
+// RAFIKI_SECRETS_KEY and its provider API keys in its own environment, so
+// handing a child os.Environ() would keep those alive in the process that
+// lives longest.
 func command(ctx context.Context, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = execEnv()
@@ -479,10 +599,48 @@ func (s Server) prepareDataDir() error {
 // includeLine is the one line rafiki.conf is reachable through.
 const includeLine = "\ninclude 'rafiki.conf'\n"
 
-// writeRafikiConf writes the settings this package owns, overwriting whatever a
-// previous run (or a curious operator) left there.
+const (
+	rafikiConfName  = "rafiki.conf"
+	startedConfName = "rafiki.conf.started"
+)
+
+// writeRafikiConf writes the desired settings, not the running server's copy.
 func (s Server) writeRafikiConf() error {
-	body := "# Written by rafikid on every start; edits are overwritten.\n" +
+	for _, setting := range s.Settings {
+		if !validSettingName(setting.Name) {
+			return fmt.Errorf("embedpg: invalid or reserved PostgreSQL setting name %q", setting.Name)
+		}
+	}
+	if err := writeConfFile(filepath.Join(s.DataDir, rafikiConfName), []byte(s.rafikiConfBody())); err != nil {
+		return fmt.Errorf("embedpg: %w", err)
+	}
+	return nil
+}
+
+func validSettingName(name string) bool {
+	switch name {
+	case "", "listen_addresses", "port", "unix_socket_directories", "unix_socket_permissions", "shared_preload_libraries":
+		return false
+	}
+	for _, c := range name {
+		if c != '_' && (c < 'a' || c > 'z') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s Server) rafikiConfBody() string {
+	var body strings.Builder
+	body.WriteString(s.fixedRafikiConfBody())
+	for _, setting := range s.Settings {
+		fmt.Fprintf(&body, "%s = '%s'\n", setting.Name, quoteConf(setting.Value))
+	}
+	return body.String()
+}
+
+func (s Server) fixedRafikiConfBody() string {
+	return "# Written by rafikid on every start; edits are overwritten.\n" +
 		"listen_addresses = ''\n" +
 		"port = " + strconv.Itoa(Port) + "\n" +
 		"unix_socket_directories = '" + quoteConf(s.DataDir) + "'\n" +
@@ -495,25 +653,28 @@ func (s Server) writeRafikiConf() error {
 		// (build/embedpg), and rafiki.conf is rewritten on every start, so a data
 		// directory created before it was preloaded picks it up too.
 		"shared_preload_libraries = 'pg_textsearch'\n"
-
-	path := filepath.Join(s.DataDir, "rafiki.conf")
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		return fmt.Errorf("embedpg: %w", err)
-	}
-	// WriteFile's mode applies only when it creates the file; the file holds a
-	// path, so its permissions are pinned on every write.
-	if err := os.Chmod(path, 0o600); err != nil {
-		return fmt.Errorf("embedpg: %w", err)
-	}
-	return nil
 }
 
-// quoteConf quotes a value for a single-quoted postgresql.conf string. Both the
-// quote and the backslash are escapes inside one, so a data directory holding
-// either would otherwise be read as a different path.
+// writeConfFile replaces a config atomically with a fresh 0600 file.
+func writeConfFile(path string, body []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	_, werr := f.Write(body)
+	if err := errors.Join(werr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+var confEscapes = strings.NewReplacer(`\`, `\\`, "'", "''", "\n", `\n`, "\r", `\r`)
+
+// quoteConf escapes a single-quoted postgresql.conf value and keeps it on one
+// physical line for change reporting.
 func quoteConf(v string) string {
-	v = strings.ReplaceAll(v, `\`, `\\`)
-	return strings.ReplaceAll(v, "'", "''")
+	return confEscapes.Replace(v)
 }
 
 // ensureInclude makes postgresql.conf include rafiki.conf. initIfNeeded adds it
@@ -685,6 +846,12 @@ func (s Server) StopLocked(ctx context.Context) error {
 // (-w) up to 60 seconds. A failure is reported with the server's own log tail,
 // since pg_ctl itself usually says only that the server did not start.
 func (s Server) start(ctx context.Context) error {
+	// Read the actual config, not the desired body: a rollback starts with the
+	// restored file. The caller's lock keeps it stable through pg_ctl start.
+	body, err := os.ReadFile(filepath.Join(s.DataDir, rafikiConfName))
+	if err != nil {
+		return fmt.Errorf("embedpg: %w", err)
+	}
 	if err := os.MkdirAll(filepath.Dir(s.LogPath), 0o700); err != nil {
 		return fmt.Errorf("embedpg: %w", err)
 	}
@@ -695,6 +862,9 @@ func (s Server) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("embedpg: %s start failed: %w: %s\n%s",
 			pgctl, err, strings.TrimSpace(string(out)), tailLines(s.LogPath, 20))
+	}
+	if err := writeConfFile(filepath.Join(s.DataDir, startedConfName), body); err != nil {
+		return fmt.Errorf("embedpg: server started but recording its settings failed: %w", err)
 	}
 	return nil
 }

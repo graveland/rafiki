@@ -39,15 +39,23 @@ func TestStale(t *testing.T) {
 		t.Fatalf("write postgres: %v", err)
 	}
 
-	c.True(staleServer(t, "/cache/18.3.0/bin/postgres", tree).stale(), "another tree is stale")
-	c.False(staleServer(t, filepath.Join(tree, "bin", "postgres"), tree).stale(), "this tree is current")
-	c.False(Server{BinDir: tree, DataDir: t.TempDir()}.stale(), "an unreadable opts file is never stale: nothing to act on")
+	other := staleServer(t, "/cache/18.3.0/bin/postgres", tree)
+	writeStartedConf(t, other, other.rafikiConfBody())
+	c.True(other.stale(), "another tree is stale even when settings match")
+	current := staleServer(t, filepath.Join(tree, "bin", "postgres"), tree)
+	writeStartedConf(t, current, current.rafikiConfBody())
+	c.False(current.stale(), "this tree is current")
+	noOpts := Server{BinDir: tree, DataDir: t.TempDir()}
+	writeStartedConf(t, noOpts, noOpts.rafikiConfBody())
+	c.False(noOpts.stale(), "unreadable opts alone do not make the binary stale")
 
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(tree, link); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
-	c.False(staleServer(t, filepath.Join(link, "bin", "postgres"), tree).stale(), "the same tree through a symlink is current")
+	linked := staleServer(t, filepath.Join(link, "bin", "postgres"), tree)
+	writeStartedConf(t, linked, linked.rafikiConfBody())
+	c.False(linked.stale(), "the same tree through a symlink is current")
 }
 
 // Without permission to restart, a stale server is left running and the
@@ -73,6 +81,7 @@ func TestReplaceStaleIsSilentWhenCurrent(t *testing.T) {
 	tree := t.TempDir()
 	var progress bytes.Buffer
 	s := staleServer(t, filepath.Join(tree, "bin", "postgres"), tree)
+	writeStartedConf(t, s, s.rafikiConfBody())
 	s.Progress = &progress
 	s.RestartStale = func() bool { t.Fatal("asked whether to restart a current server"); return true }
 

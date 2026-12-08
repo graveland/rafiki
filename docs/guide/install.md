@@ -139,13 +139,17 @@ and never holds rafiki data. Embedded provisioning also sets the `rafiki` role's
 default on existing installs as well. `db psql` independently supplies the same
 session default (including for external databases); explicit DSN `options` can
 override it. `public` stays first so extension creation still uses that schema.
-A server keeps running the build it was started from, so a new build is picked up
-when `rafikid` next resolves the database with no daemon running — which is what a
-service restart after `rafiki upgrade` does: the new daemon finds the old server
-running from an older tree and restarts it onto the new one (a few seconds of
-downtime, and the point of shipping fixes in the server). A `rafikid` command run
-while the daemon is up never restarts the server under it; it prints that the old
-build is still running and to restart the service.
+A server keeps running the build and settings it was started with. When
+`rafikid` resolves the embedded database with no daemon listening, it restarts
+the server if either has changed. Restart the service after `rafiki upgrade`
+or an embedded tuning change. The restart drops open database connections. A
+`rafikid` command run while the daemon is up warns instead of restarting the
+server. The generated `rafiki.conf` is not an operator config file; `rafikid`
+rewrites it and records the settings from each successful start separately in
+`rafiki.conf.started`. If a new configuration prevents the server from
+starting, `rafikid` tries the last successful configuration for this data
+directory and still reports the startup error. Correct the rejected tuning
+before the next restart.
 
 Its extensions are managed for you. Each time `rafikid` resolves the embedded
 database it installs `vector` and `pg_textsearch` if they are missing and brings an

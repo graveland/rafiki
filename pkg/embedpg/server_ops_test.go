@@ -210,14 +210,17 @@ func TestLockReleaseIsIdempotent(t *testing.T) {
 	release2()
 }
 
-// The stop of a stopped cluster against the REAL pg_ctl, which is the only thing
-// that can prove the idempotence rule against the wording this package does not
-// match. Gated like the other real-server test: the first run downloads the
-// pinned binaries.
-func TestStopIsIdempotentOnARealCluster(t *testing.T) {
+func requireRealServer(t *testing.T) {
+	t.Helper()
 	if os.Getenv("RAFIKI_TEST_EMBEDPG") != "1" {
 		t.Skip("RAFIKI_TEST_EMBEDPG=1 runs this against a real embedded server (downloads the pinned binaries once)")
 	}
+}
+
+// realServer creates a short private socket path and reuses the test binary cache.
+func realServer(t *testing.T) Server {
+	t.Helper()
+	requireRealServer(t)
 	c := assert.NewAborting(t)
 
 	// os.UserCacheDir() must be read BEFORE XDG_CACHE_HOME is pointed at the
@@ -232,17 +235,27 @@ func TestStopIsIdempotentOnARealCluster(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(cache, "rafiki-test-embedpg"))
 
 	s := Default()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	if _, err := s.Ensure(ctx); err != nil {
-		t.Fatalf("Ensure: %v", err)
-	}
 	t.Cleanup(func() {
-		_ = s.Stop(context.Background())
+		if _, err := os.Stat(filepath.Join(s.DataDir, "PG_VERSION")); err == nil {
+			if err := s.Stop(context.Background()); err != nil {
+				t.Errorf("stop test server: %v", err)
+			}
+		}
 		if err := os.RemoveAll(root); err != nil {
 			t.Logf("remove %s: %v", root, err)
 		}
 	})
+	return s
+}
+
+// The pinned pg_ctl reports an already stopped cluster as a stop failure.
+func TestStopIsIdempotentOnARealCluster(t *testing.T) {
+	s := realServer(t)
+	c := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	_, err := s.Ensure(ctx)
+	c.NoError(err, "Ensure")
 
 	c.NoError(s.Stop(ctx), "stopping a running server")
 	c.NoError(s.Stop(ctx), "a stop of a stopped server must be success against the real pg_ctl")
