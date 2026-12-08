@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -16,15 +17,123 @@ import (
 
 // File is rafikid.toml.
 type File struct {
-	Telemetry telemetry.Config `toml:"telemetry"`
-	MCPOAuth  mcpoauth.Config  `toml:"mcp_oauth"`
+	Telemetry     telemetry.Config    `toml:"telemetry"`
+	MCPOAuth      mcpoauth.Config     `toml:"mcp_oauth"`
+	Database      DatabaseConfig      `toml:"database"`
+	Log           LogConfig           `toml:"log"`
+	Proxy         ProxyConfig         `toml:"proxy"`
+	Control       ControlConfig       `toml:"control"`
+	Executors     ExecutorsConfig     `toml:"executors"`
+	Debug         DebugConfig         `toml:"debug"`
+	Agents        AgentsConfig        `toml:"agents"`
+	Tools         ToolsConfig         `toml:"tools"`
+	Sandbox       SandboxConfig       `toml:"sandbox"`
+	Eventbuf      EventbufConfig      `toml:"eventbuf"`
+	Review        ReviewConfig        `toml:"review"`
+	Pymodule      PymoduleConfig      `toml:"pymodule"`
+	Conversations ConversationsConfig `toml:"conversations"`
+	Providers     ProvidersConfig     `toml:"providers"`
 }
 
-// Validate compiles the sections that can be checked without another file. A
-// malformed entry — a wildcard in allow_hosts, a malformed CIDR, a URL where a
-// host belongs — is refused here, which is what makes it a startup error rather
-// than a permission that silently matches nothing.
+type DatabaseConfig struct {
+	Mode               *string  `toml:"mode"`
+	DSN                *string  `toml:"dsn"`
+	SharedBuffers      *string  `toml:"shared_buffers"`
+	EffectiveCacheSize *string  `toml:"effective_cache_size"`
+	WorkMem            *string  `toml:"work_mem"`
+	MaintenanceWorkMem *string  `toml:"maintenance_work_mem"`
+	RandomPageCost     *float64 `toml:"random_page_cost"`
+}
+
+type LogConfig struct {
+	Level *string `toml:"level"`
+}
+
+type ProxyConfig struct {
+	Listen          *string   `toml:"listen"`
+	BroadcastListen *string   `toml:"broadcast_listen"`
+	ProviderGuard   *bool     `toml:"provider_guard"`
+	DefaultModel    *string   `toml:"default_model"`
+	Kinds           *[]string `toml:"kinds"`
+	ExternalURL     *string   `toml:"external_url"`
+	RecordRequests  *bool     `toml:"record_requests"`
+}
+
+type ControlConfig struct {
+	Listen  *string `toml:"listen"`
+	TLSCert *string `toml:"tls_cert"`
+	TLSKey  *string `toml:"tls_key"`
+}
+
+type ExecutorsConfig struct {
+	Enabled     *bool   `toml:"enabled"`
+	BinariesDir *string `toml:"binaries_dir"`
+}
+
+type DebugConfig struct {
+	PprofListen *string `toml:"pprof_listen"`
+}
+
+type AgentsConfig struct {
+	HeartbeatInterval     *time.Duration `toml:"heartbeat_interval"`
+	MaxDepth              *int64         `toml:"max_depth"`
+	DisableMemoryAutoload *bool          `toml:"disable_memory_autoload"`
+}
+
+type ToolsConfig struct {
+	BashRTK    *string `toml:"bash_rtk"`
+	Web        *bool   `toml:"web"`
+	LSPDisable *bool   `toml:"lsp_disable"`
+}
+
+type SandboxConfig struct {
+	Image               *string        `toml:"image"`
+	Network             *string        `toml:"network"`
+	TTL                 *time.Duration `toml:"ttl"`
+	MaxTTL              *time.Duration `toml:"max_ttl"`
+	MaxPerOwner         *int64         `toml:"max_per_owner"`
+	SweepInterval       *time.Duration `toml:"sweep_interval"`
+	ChildMaxMemoryBytes *int64         `toml:"child_max_memory_bytes"`
+	ChildMaxCPUs        *float64       `toml:"child_max_cpus"`
+	ChildMaxPIDs        *int64         `toml:"child_max_pids"`
+}
+
+type EventbufConfig struct {
+	Debounce            *time.Duration `toml:"debounce"`
+	MaxWait             *time.Duration `toml:"max_wait"`
+	MaxBytesPerFragment *int64         `toml:"max_bytes_per_fragment"`
+	MaxFragments        *int64         `toml:"max_fragments"`
+	MaxBytesPerFlush    *int64         `toml:"max_bytes_per_flush"`
+}
+
+type ReviewConfig struct {
+	Model        *string  `toml:"model"`
+	Profile      *string  `toml:"profile"`
+	BudgetUSD    *float64 `toml:"budget_usd"`
+	MaxBudgetUSD *float64 `toml:"max_budget_usd"`
+	MinTurns     *int64   `toml:"min_turns"`
+	AnalyzerDir  *string  `toml:"analyzer_dir"`
+}
+
+type PymoduleConfig struct {
+	SyncTimeout *time.Duration `toml:"sync_timeout"`
+	UV          *string        `toml:"uv"`
+	Python      *string        `toml:"python"`
+}
+
+type ConversationsConfig struct {
+	CacheBytes *int64 `toml:"cache_bytes"`
+}
+
+type ProvidersConfig struct {
+	ChatGPTClientVersion *string `toml:"chatgpt_client_version"`
+}
+
+// Validate checks the database configuration and compiles the MCP OAuth policy.
 func (f File) Validate() error {
+	if _, err := f.Database.envValue(); err != nil {
+		return err
+	}
 	if _, err := f.MCPOAuth.Policy(); err != nil {
 		return err
 	}
@@ -33,7 +142,7 @@ func (f File) Validate() error {
 
 // Load reads path. A missing file is not an error: it yields the zero File.
 // Any key the File does not declare is an error, so a typo fails startup, and
-// the [mcp_oauth] section is validated through Validate.
+// database and MCP OAuth constraints are checked through Validate.
 func Load(path string) (File, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -42,8 +151,12 @@ func Load(path string) (File, error) {
 		}
 		return File{}, err
 	}
+	return decodeFile(path, string(b))
+}
+
+func decodeFile(path, body string) (File, error) {
 	var f File
-	md, err := toml.Decode(string(b), &f)
+	md, err := toml.Decode(body, &f)
 	if err != nil {
 		return File{}, fmt.Errorf("%s: %w", path, err)
 	}

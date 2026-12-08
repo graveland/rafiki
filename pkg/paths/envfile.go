@@ -657,38 +657,116 @@ func SetEnvFile(path string, vars map[string]string, comment string) (SetResult,
 		res.Tightened = loosePerm
 	}
 
+	return res, replaceEnvFile(path, out, 0o600)
+}
+
+// ReadEnvFile parses assignments without applying them. The last assignment
+// wins for duplicate keys. A missing file returns an empty map.
+func ReadEnvFile(path string) (map[string]string, error) {
+	vars, _, _, err := readEnvFile(path)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(vars))
+	for _, v := range vars {
+		out[v.Key] = v.Value
+	}
+	return out, nil
+}
+
+// CommentOutEnvKeys comments out each matching assignment, including every
+// line of a multiline value. It returns each distinct key in first-match order.
+func CommentOutEnvKeys(path string, keys []string, note func(key string) string) ([]string, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	existing, err := os.ReadFile(path) //nolint:gosec // operator-supplied path
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err := parseEnvFile(bytes.NewReader(existing), path); err != nil {
+		return nil, err
+	}
+	lines := strings.Split(string(existing), "\n")
+	defs, unterminated := scanEnvDefs(lines)
+	if unterminated {
+		return nil, fmt.Errorf("%s: unterminated double-quoted value; refusing to rewrite", path)
+	}
+	wanted := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		wanted[k] = true
+	}
+	var changed []string
+	seen := make(map[string]bool, len(keys))
+	var out strings.Builder
+	next := 0
+	for _, d := range defs {
+		if !wanted[d.key] {
+			continue
+		}
+		msg := note(d.key)
+		if strings.ContainsAny(msg, "\r\n") {
+			return nil, fmt.Errorf("%s: comment for %s must be one line", path, d.key)
+		}
+		if !seen[d.key] {
+			changed = append(changed, d.key)
+			seen[d.key] = true
+		}
+		for ; next < d.start; next++ {
+			out.WriteString(lines[next] + "\n")
+		}
+		eol := "\n"
+		if strings.HasSuffix(lines[d.start], "\r") {
+			eol = "\r\n"
+		}
+		out.WriteString("# " + msg + eol)
+		for ; next <= d.end; next++ {
+			out.WriteString("# " + lines[next])
+			if next < len(lines)-1 {
+				out.WriteByte('\n')
+			}
+		}
+	}
+	if len(changed) == 0 {
+		return nil, nil
+	}
+	out.WriteString(strings.Join(lines[next:], "\n"))
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := replaceEnvFile(path, out.String(), fi.Mode().Perm()); err != nil {
+		return nil, err
+	}
+	return changed, nil
+}
+
+func replaceEnvFile(path, out string, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return res, err
+		return err
 	}
-	// The temp name must not look like an env file to parseEnvFile; an explicit
-	// ".envfile-*" prefix (not "*") keeps it clear of *.env / service.env.
+	// The temp name must not look like an env file.
 	tmp, err := os.CreateTemp(dir, ".envfile-*")
 	if err != nil {
-		return res, err
+		return err
 	}
-	tmpName := tmp.Name()
-	fail := func(err error) (SetResult, error) {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return res, err
-	}
+	defer os.Remove(tmp.Name()) //nolint:errcheck // rename removes this name on success
+	defer tmp.Close()           //nolint:errcheck // ensure cleanup on write failure
 	if _, err := tmp.WriteString(out); err != nil {
-		return fail(err)
+		return err
 	}
-	if err := tmp.Chmod(0o600); err != nil {
-		return fail(err)
+	if err := tmp.Chmod(mode); err != nil {
+		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		return fail(err)
+		return err
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return res, err
+		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return res, err
-	}
-	return res, nil
+	return os.Rename(tmp.Name(), path)
 }

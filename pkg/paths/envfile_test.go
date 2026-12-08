@@ -395,3 +395,57 @@ func TestMergeEnvFile_SeparatesFromAnUnterminatedLastLine(t *testing.T) {
 	}
 	c.False(back["EXISTING"] != "1" || back["NEW"] != "v", "appending to an unterminated file corrupted it: %v", back)
 }
+
+func TestCommentOutEnvKeys(t *testing.T) {
+	p := writeEnv(t, "# keep\r\nRAFIKI_TEST_MOVED=first\r\nRAFIKI_TEST_OTHER=unmoved\r\n"+
+		"export RAFIKI_TEST_MULTI=\"first\r\nRAFIKI_TEST_OTHER=not-an-assignment\r\nlast\"\r\n"+
+		"export RAFIKI_TEST_MOVED='second'")
+	c := assert.NewAborting(t)
+	c.NoError(os.Chmod(p, 0o640))
+	keys := []string{"RAFIKI_TEST_ABSENT", "RAFIKI_TEST_MULTI", "RAFIKI_TEST_MOVED"}
+	note := func(k string) string { return "moved to TOML: " + k }
+	changed, err := CommentOutEnvKeys(p, keys, note)
+	c.NoError(err)
+	c.EqDeep([]string{"RAFIKI_TEST_MOVED", "RAFIKI_TEST_MULTI"}, changed)
+	b, err := os.ReadFile(p)
+	c.NoError(err)
+	c.Eq("# keep\r\n# moved to TOML: RAFIKI_TEST_MOVED\r\n# RAFIKI_TEST_MOVED=first\r\nRAFIKI_TEST_OTHER=unmoved\r\n"+
+		"# moved to TOML: RAFIKI_TEST_MULTI\r\n# export RAFIKI_TEST_MULTI=\"first\r\n# RAFIKI_TEST_OTHER=not-an-assignment\r\n# last\"\r\n"+
+		"# moved to TOML: RAFIKI_TEST_MOVED\n# export RAFIKI_TEST_MOVED='second'", string(b))
+	fi, err := os.Stat(p)
+	c.NoError(err)
+	c.Eq(os.FileMode(0o640), fi.Mode().Perm())
+	for _, k := range append(keys, "RAFIKI_TEST_OTHER") {
+		t.Setenv(k, "")
+		c.NoError(os.Unsetenv(k))
+	}
+	applied, _, err := LoadEnvFile(p)
+	c.NoError(err)
+	c.EqDeep([]string{"RAFIKI_TEST_OTHER"}, applied)
+	c.Eq("unmoved", os.Getenv("RAFIKI_TEST_OTHER"))
+	changed, err = CommentOutEnvKeys(p, keys, note)
+	c.NoError(err)
+	c.Eq(0, len(changed))
+}
+
+func TestReadEnvFileWithoutApplying(t *testing.T) {
+	c := assert.NewAborting(t)
+	p := writeEnv(t, "RAFIKI_TEST_PARSE='first'\n"+
+		"export RAFIKI_TEST_PARSE=\"second\"\nRAFIKI_TEST_PARSE_MULTI=\"line one\nline two\"\nRAFIKI_TEST_PARSE_QUOTED='literal \\n'\n")
+	t.Setenv("RAFIKI_TEST_PARSE", "untouched")
+	t.Setenv("RAFIKI_TEST_PARSE_MULTI", "")
+	c.NoError(os.Unsetenv("RAFIKI_TEST_PARSE_MULTI"))
+	got, err := ReadEnvFile(p)
+	c.NoError(err)
+	c.EqDeep(map[string]string{
+		"RAFIKI_TEST_PARSE":        "second",
+		"RAFIKI_TEST_PARSE_MULTI":  "line one\nline two",
+		"RAFIKI_TEST_PARSE_QUOTED": `literal \n`,
+	}, got)
+	c.Eq("untouched", os.Getenv("RAFIKI_TEST_PARSE"))
+	_, exists := os.LookupEnv("RAFIKI_TEST_PARSE_MULTI")
+	c.True(!exists)
+	got, err = ReadEnvFile(filepath.Join(t.TempDir(), "absent"))
+	c.NoError(err)
+	c.EqDeep(map[string]string{}, got)
+}

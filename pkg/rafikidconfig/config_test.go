@@ -227,3 +227,29 @@ func mustParse(t *testing.T, raw string) *url.URL {
 	}
 	return u
 }
+
+func TestLoadRejectsWrongTypesAndInvalidDatabase(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"bool as string", "[proxy]\nrecord_requests = \"off\"\n", "record_requests"},
+		{"int as float", "[agents]\nmax_depth = 1.5\n", "max_depth"},
+		{"mixed string list", "[proxy]\nkinds = [\"claude\", 4]\n", "kinds"},
+		{"invalid duration", "[agents]\nheartbeat_interval = \"soon\"\n", "heartbeat_interval"},
+		{"dsn alone", "[database]\ndsn = \"postgres://user@host/db\"\n", "database.mode"},
+		{"invalid mode", "[database]\nmode = \"remote\"\n", "database.mode"},
+		{"external missing DSN", "[database]\nmode = \"external\"\n", "database.dsn"},
+		{"external empty DSN", "[database]\nmode = \"external\"\ndsn = \"\"\n", "database.dsn"},
+		{"embedded with DSN", "[database]\nmode = \"embedded\"\ndsn = \"postgres://user@host/db\"\n", "database.dsn"},
+		{"userinfo secret", "[database]\nmode = \"external\"\ndsn = \"postgres://user:test-secret@host/db\"\n", "PGPASSWORD"},
+		{"query secret", "[database]\nmode = \"external\"\ndsn = \"postgres://host/db?%70assword=test-secret\"\n", "PGPASSWORD"},
+		{"keyword secret", "[database]\nmode = \"external\"\ndsn = \"host=localhost password='test-secret'\"\n", "PGPASSWORD"},
+		{"TLS key secret", "[database]\nmode = \"external\"\ndsn = \"host=localhost sslpassword='test-secret'\"\n", "PGSSLPASSWORD"},
+		{"malformed DSN", "[database]\nmode = \"external\"\ndsn = \"host=localhost password='test-secret\"\n", "database.dsn"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := rafikidconfig.Load(write(t, tc.body))
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "test-secret") {
+				t.Fatalf("Load error = %v, want %q without DSN secrets", err, tc.want)
+			}
+		})
+	}
+}

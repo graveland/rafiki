@@ -1,0 +1,171 @@
+# rafikid.toml
+
+`rafikid.toml` configures the daemon. Its default location is
+`<config dir>/rafikid.toml` (normally `~/.config/rafiki/rafikid.toml`); set
+`RAFIKI_CONFIG` to use a different path. The file is optional. Unknown keys,
+wrong TOML types, and an invalid database mode/DSN combination are errors.
+
+For the env-backed settings below, precedence is:
+
+1. The process environment, including variables explicitly set to empty.
+2. `service.env` (fills gaps in the process environment).
+3. `rafikid.toml` (fills remaining gaps for settings present in the file).
+4. Each reader's own default.
+
+Separate flags and per-request settings still work as documented by their readers.
+Use TOML booleans for switches, strings such as `"4m"` for durations, and an
+array of strings for `proxy.kinds`. The boolean settings whose reader only tests
+for `1` do not set an env variable when configured as `false`.
+
+## `[database]`
+
+Use `mode = "embedded"` without a `dsn`, or `mode = "external"` with a DSN.
+Setting `dsn` without `mode` is an error. A DSN must not contain a password,
+including a URL password parameter or a `password=` keyword. Put the password
+in `PGPASSWORD` in the environment or `service.env` instead. Use
+`PGSSLPASSWORD` there for an encrypted TLS private key, not `sslpassword` in
+the DSN. The memory-based embedded defaults fall back to `128MB` shared buffers and `4GB` effective cache
+size when the RAM probe fails.
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `database.mode` | `RAFIKI_DB` | none: the daemon refuses to start | Select embedded or external PostgreSQL. |
+| `database.dsn` | `RAFIKI_DB` | none | Connection string for external PostgreSQL, without a password. |
+| `database.shared_buffers` | `RAFIKI_PG_SHARED_BUFFERS` | 15% of RAM, at most 2GB | Shared buffer memory for embedded PostgreSQL. |
+| `database.effective_cache_size` | `RAFIKI_PG_EFFECTIVE_CACHE_SIZE` | 50% of RAM | Planner estimate of cached data for embedded PostgreSQL. |
+| `database.work_mem` | `RAFIKI_PG_WORK_MEM` | 16MB | Working memory per sort or hash operation. |
+| `database.maintenance_work_mem` | `RAFIKI_PG_MAINTENANCE_WORK_MEM` | 256MB | Working memory for maintenance operations. |
+| `database.random_page_cost` | `RAFIKI_PG_RANDOM_PAGE_COST` | 1.1 | Planner cost of a random page read. |
+
+## `[log]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `log.level` | `RAFIKI_LOG_LEVEL` | info | Daemon log level: debug, info, warn, or error. |
+
+## `[proxy]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `proxy.listen` | `RAFIKI_PROXY_LISTEN` | :8035 | HTTP proxy bind address. |
+| `proxy.broadcast_listen` | `RAFIKI_BROADCAST_LISTEN` | disabled | OpenRouter broadcast webhook bind address; this listener does not authenticate callers. |
+| `proxy.provider_guard` | `RAFIKI_PROVIDER_GUARD` | on | Enable automated provider cache protection. |
+| `proxy.default_model` | `RAFIKI_DEFAULT_MODEL` | none | Fallback model for requests that do not name one. |
+| `proxy.kinds` | `RAFIKI_PROXY_KINDS` | claude | Agent kinds routed through the proxy. |
+| `proxy.external_url` | `RAFIKI_URL` | the daemon's own proxy face | External proxy URL for daemon-managed children. |
+| `proxy.record_requests` | `RAFIKI_RECORD_REQUESTS` | off | Capture raw request and response bodies for all sessions. |
+
+## `[control]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `control.listen` | `RAFIKI_CONTROL_LISTEN` | unix socket only | Optional TCP control bind address. |
+| `control.tls_cert` | `RAFIKI_CONTROL_TLS_CERT` | none (required with control.listen) | Path to the control listener's TLS certificate. |
+| `control.tls_key` | `RAFIKI_CONTROL_TLS_KEY` | none (required with control.listen) | Path to the control listener's TLS private key file. |
+
+## `[executors]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `executors.enabled` | `RAFIKI_EXECUTORS_ENABLED` | on unless control.listen is set | Enable the executor plane when a database is configured. |
+| `executors.binaries_dir` | `RAFIKI_EXECUTOR_BINARIES` | release download cache | Directory supplying executor binaries. |
+
+## `[debug]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `debug.pprof_listen` | `RAFIKI_PPROF_LISTEN` | 127.0.0.1:6060 (`off` disables) | Loopback pprof bind address, or off. |
+
+## `[agents]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `agents.heartbeat_interval` | `RAFIKI_HEARTBEAT_INTERVAL` | 4m (0 disables) | Time before an agent heartbeat; zero disables it. |
+| `agents.max_depth` | `RAFIKI_MAX_DEPTH` | 3 | Absolute spawn depth ceiling. |
+| `agents.disable_memory_autoload` | `RAFIKI_DISABLE_MEMORY_AUTOLOAD` | off | Disable memory autoload for agent sessions. |
+
+## `[tools]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `tools.bash_rtk` | `RAFIKI_BASH_RTK` | auto | Shell output compression: auto, on, or off. |
+| `tools.web` | `RAFIKI_TOOLS_WEB` | off | Enable web search and fetch tools. |
+| `tools.lsp_disable` | `RAFIKI_LSP_DISABLE` | off | Disable language-server tools. |
+
+## `[sandbox]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `sandbox.image` | `RAFIKI_SANDBOX_IMAGE` | ghcr.io/graveland/rafiki-sandbox:latest | Default sandbox container image. |
+| `sandbox.network` | `RAFIKI_SANDBOX_NETWORK` | egress | Default sandbox network mode: egress or none. |
+| `sandbox.ttl` | `RAFIKI_SANDBOX_TTL` | 168h | Default sandbox lifetime. |
+| `sandbox.max_ttl` | `RAFIKI_SANDBOX_MAX_TTL` | 720h | Maximum sandbox lifetime. |
+| `sandbox.max_per_owner` | `RAFIKI_SANDBOX_MAX_PER_OWNER` | 8 | Limit on sandboxes per owner. |
+| `sandbox.sweep_interval` | `RAFIKI_SANDBOX_SWEEP_INTERVAL` | 60s | Interval between sandbox expiry sweeps. |
+| `sandbox.child_max_memory_bytes` | `RAFIKI_SANDBOX_CHILD_MAX_MEMORY_BYTES` | 0 (no clamp) | Upper bound on child sandbox memory in bytes. |
+| `sandbox.child_max_cpus` | `RAFIKI_SANDBOX_CHILD_MAX_CPUS` | 0 (no clamp) | Upper bound on child sandbox CPU cores. |
+| `sandbox.child_max_pids` | `RAFIKI_SANDBOX_CHILD_MAX_PIDS` | 0 (no clamp) | Upper bound on child sandbox process count. |
+
+## `[eventbuf]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `eventbuf.debounce` | `RAFIKI_EVENTBUF_DEBOUNCE_MS` | 5s | Quiet interval before flushing a fragment; whole milliseconds only. |
+| `eventbuf.max_wait` | `RAFIKI_EVENTBUF_MAX_WAIT_MS` | 60s | Maximum delay before flushing a fragment; whole milliseconds only. |
+| `eventbuf.max_bytes_per_fragment` | `RAFIKI_EVENTBUF_MAX_BYTES_PER_FRAGMENT` | 8192 | Maximum bytes in an event fragment. |
+| `eventbuf.max_fragments` | `RAFIKI_EVENTBUF_MAX_FRAGMENTS` | 30 | Maximum fragments in a delivered batch. |
+| `eventbuf.max_bytes_per_flush` | `RAFIKI_EVENTBUF_MAX_BYTES_PER_FLUSH` | 65536 | Maximum bytes in a delivered batch. |
+
+## `[review]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `review.model` | `RAFIKI_REVIEW_MODEL` | none | Default model for conversation review. |
+| `review.profile` | `RAFIKI_REVIEW_PROFILE` | none | Default analyzer profile for review. |
+| `review.budget_usd` | `RAFIKI_REVIEW_BUDGET_USD` | 0 (no cap) | Default review budget in USD. |
+| `review.max_budget_usd` | `RAFIKI_REVIEW_MAX_BUDGET_USD` | no clamp | Operator ceiling on review budgets in USD. |
+| `review.min_turns` | `RAFIKI_REVIEW_MIN_TURNS` | 0 | Minimum conversation length in turns for review. |
+| `review.analyzer_dir` | `RAFIKI_ANALYZER_DIR` | none | Directory searched for analyzer profiles. |
+
+## `[pymodule]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `pymodule.sync_timeout` | `RAFIKI_PYMODULE_SYNC_TIMEOUT` | 5m | Timeout for a pymodule sync to one executor. |
+| `pymodule.uv` | `RAFIKI_PYMODULE_UV` | uv | Command for running uv. |
+| `pymodule.python` | `RAFIKI_PYMODULE_PYTHON` | python3 | Command for running Python. |
+
+## `[conversations]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `conversations.cache_bytes` | `RAFIKI_CONV_CACHE_BYTES` | 268435456 | Conversation node cache budget in bytes. |
+
+## `[providers]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `providers.chatgpt_client_version` | `RAFIKI_CHATGPT_CLIENT_VERSION` | 0.165.0 | Client version sent when fetching ChatGPT model entitlements. |
+
+## Native TOML sections
+
+- `[telemetry]` configures tracing and content export. See [Telemetry](telemetry.md).
+- `[mcp_oauth]` configures MCP OAuth network allowlists. See [MCP OAuth](mcp-oauth.md).
+
+## Environment only
+
+Keep `RAFIKI_SECRETS_KEY`, `RAFIKI_TOKEN`, `RAFIKI_BRAVE_API_KEY`, `PGPASSWORD`,
+and provider API keys out of `rafikid.toml`. Use the environment or `service.env`.
+
+These variables are not TOML settings:
+
+| Variable | Why it stays outside this file |
+| --- | --- |
+| `RAFIKI_CONFIG` | Locates `rafikid.toml` before it can be read. |
+| `RAFIKI_ENV_FILE` | Locates the service environment file loaded before the daemon config. |
+| `RAFIKI_PROVIDERS` | Selects the separate provider definitions file. |
+| `RAFIKI_INSTRUCTIONS` | Selects the separate instructions file. |
+| `RAFIKI_MCP_CONFIG` | Selects the separate MCP server configuration file. |
+| `RAFIKI_LSP_CONFIG` | Selects the separate language-server configuration file. |
+| `RAFIKI_SKILLS_DIRS` | Selects separate skill roots. |
+| `RAFIKI_DAEMON_ID` | Selects the daemon instance and its instance-specific paths. |
