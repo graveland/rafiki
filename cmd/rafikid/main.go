@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"go.graveland.dev/rafiki/pkg/chatgptauth"
@@ -89,6 +90,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := consumePGPassword(); err != nil {
+		slog.Error("could not apply PGPASSWORD to RAFIKI_DB", "error", err)
+		os.Exit(1)
+	}
+
 	// Normalize single-dash long flags (-model → --model) for pflag compatibility.
 	// stdlib flag accepted both forms; pflag rejects the single-dash form as an
 	// unknown shorthand. Spawn's caller-supplied ExtraArgs reach rafikid
@@ -152,6 +158,19 @@ $RAFIKI_MCP_CONFIG override the instructions/skills/mcp paths above.
 	return b.String()
 }
 
+// Keep DSNs read from the environment out of help output. DefValue is used
+// for display only; it does not change the flag's actual default value.
+func hideDBFlagDefault(cmd *cobra.Command) {
+	for _, set := range []*pflag.FlagSet{cmd.Flags(), cmd.PersistentFlags()} {
+		if flag := set.Lookup("db"); flag != nil {
+			flag.DefValue = ""
+		}
+	}
+	for _, sub := range cmd.Commands() {
+		hideDBFlagDefault(sub)
+	}
+}
+
 func newRootCmd() *cobra.Command {
 	return newRootCmdWithRuntimes(runDaemonRuntime, runAgentRuntime)
 }
@@ -201,6 +220,7 @@ func newRootCmdWithRuntimes(daemon func(runDaemonOpts, *providers.Set) error, ag
 	root.AddCommand(newUserCmd())
 	root.AddCommand(newProxyRecordCmd())
 
+	hideDBFlagDefault(root)
 	return root
 }
 

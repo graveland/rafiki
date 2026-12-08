@@ -693,11 +693,13 @@ func TestSetupInstallCapturesShellDaemonEnv(t *testing.T) {
 	f.fb.status = serviceStatus{Installed: false}
 	t.Setenv("RAFIKI_DEFAULT_MODEL", "some/model")
 	t.Setenv("RAFIKI_DB", "postgres://shell@elsewhere/other")
+	t.Setenv(paths.ProxyListen, ":1111")
 
 	c.NoError(f.runSetup(), "setup")
 
 	c.Eq("some/model", daemonConfigValues(t, paths.DefaultModel)[paths.DefaultModel])
 	c.Eq("", f.fb.installed.ExtraEnv[paths.DefaultModel])
+	c.Eq(setupProxyListenLoopback, daemonConfigValues(t, paths.ProxyListen)[paths.ProxyListen])
 	vars, err := readEnvFile(paths.ServiceEnvFile())
 	c.NoError(err, "readEnvFile")
 	c.Eq("", vars[paths.DB])
@@ -825,4 +827,37 @@ func TestSetupAdoptsSecretsKeyFromEnv(t *testing.T) {
 	c.Eq(exported, vars[secretbox.EnvKey], "the exported key must be the one written")
 	c.StrContains(f.out.String(), "adopted RAFIKI_SECRETS_KEY from the environment", "the operator must be told the key was adopted:\n")
 	c.NotStrContains(f.out.String(), "generated RAFIKI_SECRETS_KEY", "an adopted key is not a generated one:\n")
+}
+
+func TestSetupPGPasswordRule(t *testing.T) {
+	for _, tc := range []struct{ name, encoded, want string }{
+		{"replace with notice", "replacement-value", "replacement-value"},
+		{"reject empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			f := newSetupFixture(t)
+			f.seedServiceEnv(map[string]string{"PGPASSWORD": "original-value"})
+			f.setFlag("dsn", "postgres://postgres:"+tc.encoded+"@localhost/rafiki")
+			before, err := os.ReadFile(paths.DaemonConfigFile())
+			c.NoError(err)
+			err = f.runSetup()
+			vars, readErr := paths.ReadEnvFile(paths.ServiceEnvFile())
+			c.NoError(readErr)
+			if tc.want == "" {
+				c.Error(err)
+				c.StrContains(err.Error(), "empty DSN password")
+				c.Eq("original-value", vars["PGPASSWORD"])
+				after, err := os.ReadFile(paths.DaemonConfigFile())
+				c.NoError(err)
+				c.Eq(string(before), string(after))
+				return
+			}
+			c.NoError(err)
+			c.Eq(tc.want, vars["PGPASSWORD"])
+			c.StrContains(f.out.String(), "replacing a different PGPASSWORD")
+			c.NotStrContains(f.out.String(), "original-value")
+			c.NotStrContains(f.out.String(), tc.want)
+		})
+	}
 }

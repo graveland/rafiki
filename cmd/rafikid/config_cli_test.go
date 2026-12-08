@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/paths"
@@ -212,7 +213,6 @@ func TestConfigMigrateConflictsLeaveBothFilesUntouched(t *testing.T) {
 	for _, line := range []string{
 		`database.dsn conflict: rafikid.toml has "postgres://u@localhost/db"; service.env has "postgres://u@localhost/other"`,
 		"agents.max_depth conflict: rafikid.toml has 1; service.env has 2",
-		"refusing to overwrite it",
 	} {
 		c.StrContains(err.Error(), line, "conflict diagnostic")
 	}
@@ -246,4 +246,78 @@ func TestInjectDaemonConfigWarnsAboutPermissionsAndLegacySettings(t *testing.T) 
 	c.StrContains(log, "group or world writable (mode 0660)", "permissions warning")
 	c.StrContains(log, `vars="[RAFIKI_DB RAFIKI_LOG_LEVEL RAFIKI_PROXY_LISTEN]"`, "only registered non-secret names, sorted and deduplicated")
 	c.Eq(1, strings.Count(log, "settings in service.env have a home in rafikid.toml"), "one migration warning")
+}
+
+func TestConsumePGPassword(t *testing.T) {
+	const password = "a @:/'\\\n b"
+	for _, tc := range []struct{ name, dsn, want string }{
+		{"URL", "postgres://alice@localhost/app?sslmode=disable", password},
+		{"URL without userinfo", "postgres://localhost/app?user=alice&sslmode=disable", password},
+		{"keyword", "host=localhost user=alice dbname=app sslmode=disable", password},
+		{"explicit URL password", "postgres://alice:already@localhost/app?sslmode=disable", "already"},
+		{"query password", "postgres://alice@localhost/app?sslmode=disable&password=already", "already"},
+		{"keyword password", "host=localhost user=alice dbname=app sslmode=disable password='already'", "already"},
+		{"embedded", "embedded", ""},
+		{"unconfigured", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			old := pgPasswordSource
+			t.Cleanup(func() { pgPasswordSource = old })
+			t.Setenv(paths.DB, tc.dsn)
+			t.Setenv("PGPASSWORD", password)
+			c.NoError(consumePGPassword())
+			_, set := os.LookupEnv("PGPASSWORD")
+			c.False(set)
+			dsn := os.Getenv(paths.DB)
+			if tc.want != password {
+				c.Eq(tc.dsn, dsn, "preserve original DSN")
+			}
+			if tc.want == "" {
+				return
+			}
+			cfg, err := pgconn.ParseConfig(dsn)
+			c.NoError(err, "pgx parses folded DSN")
+			c.True(cfg.Password == tc.want, "pgx gets the expected password")
+			kw, err := parseConninfo(dsn)
+			c.NoError(err, "libpq tools parse folded DSN")
+			c.True(kw["password"] == tc.want, "libpq tools get the expected password")
+			root := newRootCmd()
+			root.SetArgs([]string{"db", "psql", "--help"})
+			var help bytes.Buffer
+			root.SetOut(&help)
+			c.NoError(root.Execute())
+			c.False(strings.Contains(help.String(), dsn), "help does not reveal the default DSN")
+		})
+	}
+}
+
+func TestConfigMigratePGPasswordRule(t *testing.T) {
+	for _, tc := range []struct{ name, userinfo, existing, want string }{
+		{"different", "u:replacement-value", "original-value", "replacement-value"},
+		{"same", "u:original-value", "original-value", "original-value"},
+		{"empty", "u:", "original-value", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			const toml = "[proxy]\nlisten = ':9999'\n"
+			env := "RAFIKI_DB=postgres://" + tc.userinfo + "@localhost/db\nPGPASSWORD=" + tc.existing + "\n"
+			configFixture(t, env, toml)
+			out, err := runConfigCmd("migrate")
+			if tc.want == "" {
+				c.Error(err)
+				c.StrContains(err.Error(), "empty DSN password")
+				c.Eq(env, readConfigBytes(t, paths.ServiceEnvFile()))
+				c.Eq(toml, readConfigBytes(t, paths.DaemonConfigFile()))
+				return
+			}
+			c.NoError(err)
+			c.Eq(tc.name == "different", strings.Contains(out, "replacing a different PGPASSWORD"))
+			c.NotStrContains(out, tc.existing)
+			c.NotStrContains(out, tc.want)
+			vars, err := paths.ReadEnvFile(paths.ServiceEnvFile())
+			c.NoError(err)
+			c.EqDeep(map[string]string{"PGPASSWORD": tc.want}, vars)
+		})
+	}
 }

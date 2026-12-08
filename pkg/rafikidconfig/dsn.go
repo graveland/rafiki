@@ -81,6 +81,28 @@ func splitDSNParameter(dsn, parameter string) (stripped, value string, ok bool, 
 	return u.String(), value, true, nil
 }
 
+// WithDSNPassword adds a password to a PostgreSQL URL or keyword DSN,
+// leaving an explicit DSN password (including an empty one) alone.
+func WithDSNPassword(dsn, password string) (string, error) {
+	_, _, hasPassword, err := SplitDSNPassword(dsn)
+	if err != nil {
+		return "", err
+	}
+	if hasPassword {
+		return dsn, nil
+	}
+	s := strings.TrimSpace(dsn)
+	if strings.HasPrefix(s, "postgres://") || strings.HasPrefix(s, "postgresql://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return "", errors.New("invalid PostgreSQL URL")
+		}
+		u.User = url.UserPassword(u.User.Username(), password)
+		return u.String(), nil
+	}
+	return s + " password='" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(password) + "'", nil
+}
+
 const dsnSpace = " \t\n\r\v\f"
 
 func splitKeywordParameter(dsn, parameter string) (stripped, value string, ok bool, err error) {

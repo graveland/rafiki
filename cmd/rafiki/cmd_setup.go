@@ -180,11 +180,11 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 	if err != nil {
 		return err
 	}
-	dbChanged, err := writeDaemonDB(dbRes.DSN)
+	dbChanged, err := writeDaemonDB(dbRes.DSN, out)
 	if err != nil {
 		return err
 	}
-	envChanged = dbChanged || dbRes.ConfigChanged
+	envChanged = envChanged || dbChanged || dbRes.ConfigChanged
 	keyRes, err := ensureSecretsKey(out)
 	if err != nil {
 		return err

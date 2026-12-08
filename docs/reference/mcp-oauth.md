@@ -217,3 +217,8 @@ streamable-HTTP fixture server wherever the wire matters:
 | `TestMcpOAuthWithoutAFactoryPreservesStandaloneBehaviour` | no factory: headers still sent, tools registered |
 | `TestMcpOAuthNilFactoryClientLeavesPrivateServersOffTheDestinationPolicy` | a nil client from the factory leaves the entry on `http.DefaultTransport`, so a private 127.0.0.1 server still dials with no `Authorization`; a client the factory DOES return becomes the transport and refuses |
 | `TestMcpOAuthRuntimeOptionThreadsTheFactory` (`pkg/fundi/runtime_test.go`) | `RuntimeOptions.MCPHTTP` is what reaches `ConnectMCP` |
+
+The configuration loader and daemon runtime share allowlist validation in
+`pkg/mcpoauthconfig`, which uses only the Go standard library. The OAuth
+engine and runtime network checks live in `pkg/mcpoauth`; the `rafiki` client
+does not link that package.

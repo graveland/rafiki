@@ -6,7 +6,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
+	"strings"
 	"syscall"
+
+	"go.graveland.dev/rafiki/pkg/paths"
 )
 
 // Runner abstracts a child's execution context: how it starts, how its three
@@ -70,13 +74,17 @@ func newProcessRunner(spec SpawnSpec) (*processRunner, error) {
 	if !spec.InheritProcessGroup {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
-	if len(spec.Env) > 0 {
-		if spec.EnvOverride {
-			cmd.Env = append([]string{}, spec.Env...)
-		} else {
-			cmd.Env = append(os.Environ(), spec.Env...)
-		}
+	// These subprocesses do not own the daemon database. An explicit empty
+	// environment must remain empty after stripping credentials.
+	cmd.Env = []string{}
+	if !spec.EnvOverride || len(spec.Env) == 0 {
+		cmd.Env = os.Environ()
 	}
+	cmd.Env = append(cmd.Env, spec.Env...)
+	cmd.Env = slices.DeleteFunc(cmd.Env, func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		return paths.IsDaemonDBEnvKey(key)
+	})
 	return &processRunner{cmd: cmd, inheritGroup: spec.InheritProcessGroup}, nil
 }
 

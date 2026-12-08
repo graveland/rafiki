@@ -4,7 +4,10 @@ package tools
 
 import (
 	"os"
+	"slices"
 	"strings"
+
+	"go.graveland.dev/rafiki/pkg/paths"
 )
 
 // EnvGet returns the value of key in an environ slice ("KEY=VALUE" entries,
@@ -81,5 +84,9 @@ func AgentEnv(base []string, childID string) []string {
 	if childID != "" {
 		markers = append(markers, "RAFIKI_CHILD_ID="+childID)
 	}
-	return MergeEnv(base, markers)
+	// Drop database credentials after applying the forwarded environment.
+	return slices.DeleteFunc(MergeEnv(base, markers), func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		return paths.IsDaemonDBEnvKey(name)
+	})
 }

@@ -28,7 +28,7 @@ type Config struct {
 	// check and again at dial time, so a name that answers 169.254.169.254 is
 	// reachable and the daemon cannot tell that apart from a legitimate internal
 	// address. That is the point of the entry: the operator named the host, and
-	// the host owns its own answers — but it means this is the widest of the two
+	// the host owns its own answers; but it means this is the widest of the two
 	// opt-ins. An operator who wants the daemon reachable only inside a range
 	// lists that range in AllowCIDRs (or the IP literal here) instead, which
 	// narrows the permission to addresses rather than to a name's DNS.

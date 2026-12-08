@@ -116,7 +116,7 @@ func setupDatabase(ctx context.Context, r runner, w *wizard, st installstate.DB,
 		// No docker, no probe: rafikid downloads and initialises the server on
 		// the first `migrate` below, which is where a failure surfaces.
 		st.Mode = installstate.DBModeEmbedded
-		changed, err := writeDaemonDB(embeddedDSN)
+		changed, err := writeDaemonDB(embeddedDSN, w.out)
 		if err != nil {
 			return st, dbResult{}, err
 		}
@@ -211,7 +211,7 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 			return st, dbResult{}, err
 		}
 		dsn := managedDSN(role, pw, port)
-		changed, err := writeDaemonDB(dsn)
+		changed, err := writeDaemonDB(dsn, w.out)
 		if err != nil {
 			return st, dbResult{}, err
 		}

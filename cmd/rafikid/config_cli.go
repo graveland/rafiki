@@ -22,9 +22,10 @@ import (
 
 // Startup records the env file actually read, even if it changes XDG_CONFIG_HOME.
 var (
-	serviceEnvPath string
-	serviceEnvKeys map[string]bool
-	tomlEnvKeys    map[string]bool
+	serviceEnvPath   string
+	serviceEnvKeys   map[string]bool
+	tomlEnvKeys      map[string]bool
+	pgPasswordSource string
 )
 
 func configEnvSet(keys []string) map[string]bool {
@@ -46,6 +47,31 @@ func injectDaemonConfig() error {
 	}
 	tomlEnvKeys = configEnvSet(keys)
 	return nil
+}
+
+// consumePGPassword keeps the database credential in the DSN that child
+// launchers already scrub, not in a separately inherited libpq variable.
+func consumePGPassword() error {
+	password, set := os.LookupEnv("PGPASSWORD")
+	if !set {
+		return nil
+	}
+	pgPasswordSource = daemonConfigSource("PGPASSWORD", true)
+	if err := os.Unsetenv("PGPASSWORD"); err != nil {
+		return err
+	}
+	dsn := os.Getenv(paths.DB)
+	if dsn == "" || isEmbedded(dsn) {
+		return nil
+	}
+	withPassword, err := rafikidconfig.WithDSNPassword(dsn, password)
+	if err != nil {
+		return err
+	}
+	if withPassword == dsn {
+		return nil
+	}
+	return os.Setenv(paths.DB, withPassword)
 }
 
 func warnDaemonConfig() {
@@ -134,7 +160,11 @@ func daemonConfigRows() []daemonConfigRow {
 		if set {
 			v = "set"
 		}
-		rows = append(rows, daemonConfigRow{name, name, v, daemonConfigSource(name, set)})
+		source := daemonConfigSource(name, set)
+		if name == "PGPASSWORD" && !set && pgPasswordSource != "" {
+			v, source = "set", pgPasswordSource
+		}
+		rows = append(rows, daemonConfigRow{name, name, v, source})
 	}
 	return rows
 }
@@ -205,7 +235,7 @@ func envTOMLLiteral(s rafikidconfig.Setting, v string) (string, error) {
 		}
 		value = v
 	case rafikidconfig.KindStringList:
-		value = strings.Split(v, ",")
+		value = rafikidconfig.ParseProxyKinds(v)
 	case rafikidconfig.KindBool:
 		// Preserve the readers' actual switch semantics, not ParseBool's.
 		switch s.Env {
@@ -287,10 +317,9 @@ func migrateDaemonConfig(out io.Writer, envPath, configPath string) error {
 		return err
 	}
 	var (
-		moves       []configMove
-		problems    []error
-		password    string
-		addPassword bool
+		moves    []configMove
+		problems []error
+		password rafikidconfig.PasswordUpdate
 	)
 	for _, s := range rafikidconfig.Registry {
 		v, exists := vars[s.Env]
@@ -320,14 +349,9 @@ func migrateDaemonConfig(out io.Writer, envPath, configPath string) error {
 				}
 				move.kvs = []rafikidconfig.KV{{Key: key, Value: `"external"`}, {Key: "dsn", Value: literal}}
 				if hasPassword {
-					if old, exists := vars["PGPASSWORD"]; strings.ContainsRune(pw, 0) {
-						problems = append(problems, errors.New("cannot migrate an RAFIKI_DB password containing a NUL byte to PGPASSWORD"))
-					} else if exists && old != pw {
-						problems = append(problems, errors.New("PGPASSWORD in service.env differs from the RAFIKI_DB password; refusing to overwrite it"))
-					} else if !exists && pw == "" {
-						problems = append(problems, errors.New("cannot migrate an explicit empty RAFIKI_DB password to PGPASSWORD"))
-					} else if !exists {
-						password, addPassword = pw, true
+					password, err = rafikidconfig.PlanPasswordUpdate(pw)
+					if err != nil {
+						problems = append(problems, err)
 					}
 				}
 			}
@@ -361,21 +385,17 @@ func migrateDaemonConfig(out io.Writer, envPath, configPath string) error {
 	// password have been saved. If a write fails, the next run can retry.
 	notes := make(map[string]string, len(moves))
 	keys := make([]string, 0, len(moves))
+	edits := make([]rafikidconfig.SectionEdit, 0, len(moves))
 	for _, move := range moves {
-		changed, err := rafikidconfig.SetKeys(configPath, move.section, move.kvs)
-		if err != nil {
-			if changed {
-				return fmt.Errorf("published %s but could not confirm durability: %w", move.target(), err)
-			}
-			return fmt.Errorf("write %s: %w", move.target(), err)
-		}
+		edits = append(edits, rafikidconfig.SectionEdit{Section: move.section, Keys: move.kvs})
 		keys = append(keys, move.env)
 		notes[move.env] = move.target()
 	}
-	if addPassword {
-		if _, err := paths.SetEnvFile(envPath, map[string]string{"PGPASSWORD": password}, "rafikid config migrate"); err != nil {
-			return fmt.Errorf("save PGPASSWORD in service.env: %w", err)
-		}
+	if _, err := rafikidconfig.SetSections(configPath, edits); err != nil {
+		return err
+	}
+	if _, err := password.Save(out, envPath, "rafikid config migrate"); err != nil {
+		return err
 	}
 	moved, err := paths.CommentOutEnvKeys(envPath, keys, func(k string) string {
 		return "moved to rafikid.toml " + notes[k]

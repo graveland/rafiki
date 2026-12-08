@@ -461,3 +461,18 @@ func TestReadEnvFileWithoutApplying(t *testing.T) {
 	c.NoError(err)
 	c.EqDeep(map[string]string{}, got)
 }
+
+func TestSetEnvFileEscapesDatabasePasswordNewlines(t *testing.T) {
+	c := assert.NewAborting(t)
+	file := filepath.Join(t.TempDir(), "service.env")
+	// The continuation must not become a second assignment.
+	const password = "line\r\nOTHER=injected\nend"
+	_, err := SetEnvFile(file, map[string]string{"PGPASSWORD": password, "UNRELATED": "keep"}, "credentials")
+	c.NoError(err)
+	body, err := os.ReadFile(file)
+	c.NoError(err)
+	c.StrContains(string(body), `PGPASSWORD="line\r\nOTHER=injected\nend"`)
+	vars, err := ReadEnvFile(file)
+	c.NoError(err)
+	c.EqDeep(map[string]string{"PGPASSWORD": password, "UNRELATED": "keep"}, vars)
+}

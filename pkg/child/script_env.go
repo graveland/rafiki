@@ -2,7 +2,11 @@
 
 package child
 
-import "strings"
+import (
+	"strings"
+
+	"go.graveland.dev/rafiki/pkg/paths"
+)
 
 // ScriptEnvStripPrefixes are the variable-name prefixes a script child's
 // process environment is stripped of, wherever that environment is built:
@@ -11,6 +15,7 @@ import "strings"
 //     (the control socket, the profile, the launch ticket, the per-child
 //     secret). The deliberate exception is RAFIKI_CHILD_CONNECT, the one
 //     channel the child is GIVEN, which is appended after the strip.
+//   - PGPASSWORD is stripped by exact name.
 //   - ANTHROPIC_* / OPENROUTER_* — LLM credentials the child has no business
 //     holding.
 //
@@ -33,11 +38,14 @@ import "strings"
 var ScriptEnvStripPrefixes = []string{"RAFIKI_", "ANTHROPIC_", "OPENROUTER_"}
 
 // ScriptEnvStripped reports whether an environment entry — a bare name or a
-// full "NAME=value" pair — carries one of ScriptEnvStripPrefixes.
+// full "NAME=value" pair, names PGPASSWORD or matches ScriptEnvStripPrefixes.
 func ScriptEnvStripped(e string) bool {
 	k := e
 	if i := strings.IndexByte(e, '='); i >= 0 {
 		k = e[:i]
+	}
+	if paths.IsDaemonDBEnvKey(k) {
+		return true
 	}
 	for _, p := range ScriptEnvStripPrefixes {
 		if strings.HasPrefix(k, p) {

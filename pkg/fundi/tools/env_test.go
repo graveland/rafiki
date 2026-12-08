@@ -147,3 +147,15 @@ func TestAgentEnvMarkersWinAndBaseSurvives(t *testing.T) {
 	_, has := envOf(AgentEnv([]string{"PATH=/p"}, ""))["RAFIKI_CHILD_ID"]
 	c.False(has, "empty child id must not set RAFIKI_CHILD_ID")
 }
+
+func TestAgentEnvStripsDatabaseCredentials(t *testing.T) {
+	c := assert.NewAborting(t)
+	base := []string{"PGPASSWORD=synthetic", "RAFIKI_DB=synthetic-dsn", "PATH=/bin"}
+	env := envOf(AgentEnv(base, "c_me"))
+	_, db := env["RAFIKI_DB"]
+	_, pw := env["PGPASSWORD"]
+	c.False(db)
+	c.False(pw)
+	c.Eq("/bin", env["PATH"])
+	c.Eq("c_me", env["RAFIKI_CHILD_ID"])
+}

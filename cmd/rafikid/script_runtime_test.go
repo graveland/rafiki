@@ -59,6 +59,7 @@ func TestScriptChildEnvStripsDaemonAndCredentialVariables(t *testing.T) {
 		"LANG=en_US.UTF-8",
 		// The daemon's own internals and every credential family.
 		"RAFIKI_DB=postgres://secret-dsn",
+		"PGPASSWORD=synthetic",
 		"RAFIKI_SOCKET=/var/run/daemon.sock",
 		"RAFIKI_TEST_DSN=postgres://secret-test-dsn",
 		"RAFIKI_PROFILE=work",
@@ -73,6 +74,7 @@ func TestScriptChildEnvStripsDaemonAndCredentialVariables(t *testing.T) {
 		"FORWARDED_VAR": "yes",
 		// A caller cannot use --forward-env to restore what the strip removed.
 		"ANTHROPIC_API_KEY": "sk-ant-smuggled",
+		"PGPASSWORD":        "synthetic-forwarded",
 		"RAFIKI_SOCKET":     "/evil.sock",
 		// A forwarded PYTHONPATH is dropped: the daemon's computed value is
 		// the only one.
@@ -84,7 +86,7 @@ func TestScriptChildEnvStripsDaemonAndCredentialVariables(t *testing.T) {
 		_, ok := env[keep]
 		c.True(ok, "%s must survive the strip", keep)
 	}
-	for _, banned := range []string{"RAFIKI_DB", "RAFIKI_SOCKET", "RAFIKI_TEST_DSN", "RAFIKI_PROFILE",
+	for _, banned := range []string{"RAFIKI_DB", "PGPASSWORD", "RAFIKI_SOCKET", "RAFIKI_TEST_DSN", "RAFIKI_PROFILE",
 		"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "OPENROUTER_API_KEY"} {
 		_, ok := env[banned]
 		c.False(ok, "%s leaked into a script child's environment", banned)

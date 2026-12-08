@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"reflect"
 	"strings"
@@ -54,7 +55,7 @@ func TestDaemonConfigDatabase(t *testing.T) {
 			if err != nil || !strings.Contains(string(body), "# RAFIKI_DB=") {
 				t.Fatal("legacy setting was not commented out")
 			}
-			if changed, err := writeDaemonDB(tc.input); err != nil || changed {
+			if changed, err := writeDaemonDB(tc.input, io.Discard); err != nil || changed {
 				t.Fatalf("repeat write: changed=%t err=%v", changed, err)
 			}
 		})
@@ -100,4 +101,14 @@ func TestDaemonConfigProxySettings(t *testing.T) {
 	if err != nil || len(env) != 0 {
 		t.Fatal("legacy listener still overrides TOML")
 	}
+}
+
+func setDaemonDB(dsn string) error {
+	_, err := writeDaemonDB(dsn, io.Discard)
+	return err
+}
+
+func setDaemonSetting(env, value string) error {
+	_, err := writeDaemonSetting(env, value)
+	return err
 }

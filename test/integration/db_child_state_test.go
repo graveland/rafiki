@@ -22,9 +22,12 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/rafikidconfig"
 	"go.graveland.dev/rafiki/pkg/rpcreason"
 	"go.graveland.dev/rafiki/pkg/store"
+	"strings"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -875,4 +878,42 @@ func TestDBChildState_InboxReplayDoesNotCrossDaemons(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+func TestDaemonServicePGPasswordStaysOutOfChild(t *testing.T) {
+	c := assert.NewAborting(t)
+	dsn := os.Getenv("RAFIKI_TEST_DSN")
+	if dsn == "" {
+		t.Skip("RAFIKI_TEST_DSN not set")
+	}
+	stripped, pw, hasPassword, err := rafikidconfig.SplitDSNPassword(dsn)
+	c.NoError(err)
+	if !hasPassword || pw == "" {
+		pw = "synthetic-pg-password"
+	}
+	t.Setenv("PGPASSWORD", "")
+	c.NoError(os.Unsetenv("PGPASSWORD"))
+	dir, dumps := t.TempDir(), t.TempDir()
+	env := filepath.Join(dir, "service.env")
+	_, err = paths.SetEnvFile(env, map[string]string{"PGPASSWORD": pw}, "integration fixture")
+	c.NoError(err)
+	d := bootDaemonDB(t, nextDaemonID(), "RAFIKI_DB="+stripped, "RAFIKI_ENV_FILE="+env,
+		"RAFIKI_PROXY_KINDS=claude", "CLAUDE_BINARY="+fakeClaudeBin(t), "FAKE_CLAUDE_DIR="+dumps)
+	t.Cleanup(func() { _ = os.RemoveAll(d.homeDir) })
+	id := spawnClaudeChild(t, d)
+	dump := waitClaudeDump(t, d, dumps, id)
+	for _, entry := range dump.env {
+		name, _, _ := strings.Cut(entry, "=")
+		if name == "PGPASSWORD" || name == paths.DB {
+			t.Errorf("child inherited %s", name)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, dsn)
+	c.NoError(err)
+	defer pool.Close()
+	var saved string
+	c.NoError(pool.QueryRow(ctx, "SELECT child_id FROM conversations.child WHERE child_id = $1", id).Scan(&saved), "daemon wrote its child row using the external database")
+	c.Eq(id, saved)
 }

@@ -24,6 +24,7 @@ func envMap(kv []string) map[string]string {
 func TestMCPServerEnvStripsWhatRafikiOwns(t *testing.T) {
 	t.Setenv("RAFIKI_DB", "postgres://user:pw@host/db")
 	t.Setenv("RAFIKI_TOKEN", "rt_secret")
+	t.Setenv("PGPASSWORD", "synthetic-db-password")
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
 	t.Setenv("OPENROUTER_API_KEY", "sk-or-secret")
 	t.Setenv("PATH", "/usr/bin")
@@ -31,7 +32,7 @@ func TestMCPServerEnvStripsWhatRafikiOwns(t *testing.T) {
 
 	got := envMap(mcpServerEnv(nil, nil))
 
-	for _, k := range []string{"RAFIKI_DB", "RAFIKI_TOKEN", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"} {
+	for _, k := range []string{"RAFIKI_DB", "PGPASSWORD", "RAFIKI_TOKEN", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"} {
 		v, ok := got[k]
 		c.False(ok, "%s reached the MCP server with value %q", k, v)
 	}

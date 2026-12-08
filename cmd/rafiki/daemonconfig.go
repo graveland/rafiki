@@ -2,59 +2,59 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"strings"
 
 	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/rafikidconfig"
 )
 
-// setDaemonDB records the database in rafikid.toml and moves an external
+// writeDaemonDB records the database in rafikid.toml and moves an external
 // DSN's password to service.env as PGPASSWORD.
-func setDaemonDB(dsn string) error {
-	_, err := writeDaemonDB(dsn)
-	return err
+func writeDaemonDB(dsn string, out io.Writer) (bool, error) {
+	cfg, envFile := paths.DaemonConfigFile(), paths.ServiceEnvFile()
+	keys, password, err := daemonDBEdit(cfg, dsn)
+	if err != nil {
+		return false, err
+	}
+	changed, err := rafikidconfig.SetKeys(cfg, "database", keys)
+	if err != nil {
+		return changed, err
+	}
+	secretChanged, err := password.Save(out, envFile, "rafiki daemon credentials")
+	changed = changed || secretChanged
+	if err != nil {
+		return changed, err
+	}
+	moved, err := commentMovedDaemonEnv(envFile, paths.DB)
+	return changed || len(moved) > 0, err
 }
 
-func writeDaemonDB(dsn string) (bool, error) {
-	cfg, envFile := paths.DaemonConfigFile(), paths.ServiceEnvFile()
-	var changed bool
+func daemonDBEdit(cfg, dsn string) ([]rafikidconfig.KV, rafikidconfig.PasswordUpdate, error) {
+	var update rafikidconfig.PasswordUpdate
 	if dsn == embeddedDSN {
 		if _, exists, err := rafikidconfig.GetKey(cfg, "database", "dsn"); err != nil {
-			return false, err
+			return nil, update, err
 		} else if exists {
-			return false, fmt.Errorf("%s: remove the database.dsn assignment and set database.mode to embedded before retrying", cfg)
+			return nil, update, fmt.Errorf("%s: remove the database.dsn assignment and set database.mode to embedded before retrying", cfg)
 		}
-		var err error
-		changed, err = rafikidconfig.SetKey(cfg, "database", "mode", `"embedded"`)
+		return []rafikidconfig.KV{{Key: "mode", Value: `"embedded"`}}, update, nil
+	}
+	stripped, password, hasPassword, err := splitDaemonDB(dsn)
+	if err != nil {
+		return nil, update, err
+	}
+	if hasPassword {
+		update, err = rafikidconfig.PlanPasswordUpdate(password)
 		if err != nil {
-			return changed, err
-		}
-	} else {
-		stripped, password, hasPassword, err := splitDaemonDB(dsn)
-		if err != nil {
-			return false, err
-		}
-		value, err := rafikidconfig.RenderTOML(stripped)
-		if err != nil {
-			return false, err
-		}
-		changed, err = rafikidconfig.SetKeys(cfg, "database", []rafikidconfig.KV{
-			{Key: "mode", Value: `"external"`},
-			{Key: "dsn", Value: value},
-		})
-		if err != nil {
-			return changed, err
-		}
-		if hasPassword {
-			res, err := paths.SetEnvFile(envFile, map[string]string{"PGPASSWORD": password}, "rafiki daemon credentials")
-			changed = changed || len(res.Added)+len(res.Replaced) > 0
-			if err != nil {
-				return changed, fmt.Errorf("save PGPASSWORD in %s: %w", envFile, err)
-			}
+			return nil, update, err
 		}
 	}
-	keys, err := commentMovedDaemonEnv(envFile, paths.DB)
-	return changed || len(keys) > 0, err
+	literal, err := rafikidconfig.RenderTOML(stripped)
+	if err != nil {
+		return nil, update, err
+	}
+	return []rafikidconfig.KV{{Key: "mode", Value: `"external"`}, {Key: "dsn", Value: literal}}, update, nil
 }
 
 // Validate the stripped DSN before it can appear in a conflict diagnostic.
@@ -82,7 +82,7 @@ func daemonSettingByKey(key string) (rafikidconfig.Setting, bool) {
 
 func daemonSettingByEnv(env string) (rafikidconfig.Setting, error) {
 	if env == paths.DB {
-		return rafikidconfig.Setting{}, fmt.Errorf("use setDaemonDB to write %s", env)
+		return rafikidconfig.Setting{}, fmt.Errorf("use writeDaemonDB to write %s", env)
 	}
 	for _, setting := range rafikidconfig.Registry {
 		if setting.Env == env {
@@ -97,17 +97,10 @@ func daemonSettingValue(setting rafikidconfig.Setting, value string) (any, error
 	case rafikidconfig.KindString:
 		return value, nil
 	case rafikidconfig.KindStringList:
-		return strings.Split(value, ","), nil
+		return rafikidconfig.ParseProxyKinds(value), nil
 	default:
 		return nil, fmt.Errorf("unsupported daemon setting kind for %s", setting.Key)
 	}
-}
-
-// setDaemonSetting records one registered setting and comments out the old
-// service.env assignments so they cannot override the TOML.
-func setDaemonSetting(env, value string) error {
-	_, err := writeDaemonSetting(env, value)
-	return err
 }
 
 func writeDaemonSetting(env, value string) (bool, error) {

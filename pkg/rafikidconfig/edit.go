@@ -77,6 +77,21 @@ func SetKeys(path, section string, kvs []KV) (changed bool, err error) {
 	if len(kvs) == 0 {
 		return false, nil
 	}
+	return SetSections(path, []SectionEdit{{Section: section, Keys: kvs}})
+}
+
+// SectionEdit groups single-line edits to a TOML section.
+type SectionEdit struct {
+	Section string
+	Keys    []KV
+}
+
+// SetSections validates and publishes a batch of edits with one atomic rename.
+// An edit refusal leaves every section untouched.
+func SetSections(path string, edits []SectionEdit) (changed bool, err error) {
+	if len(edits) == 0 {
+		return false, nil
+	}
 	target, err := resolveEditPath(path)
 	if err != nil {
 		return false, err
@@ -86,10 +101,12 @@ func SetKeys(path, section string, kvs []KV) (changed bool, err error) {
 		return false, err
 	}
 	out := body
-	for _, kv := range kvs {
-		out, err = editKey(path, out, section, kv.Key, kv.Value)
-		if err != nil {
-			return false, err
+	for _, edit := range edits {
+		for _, kv := range edit.Keys {
+			out, err = editKey(path, out, edit.Section, kv.Key, kv.Value)
+			if err != nil {
+				return false, err
+			}
 		}
 	}
 	if _, err := decodeFile(path, out); err != nil {

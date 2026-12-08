@@ -11,6 +11,7 @@ import (
 func TestIsReservedEnvKey(t *testing.T) {
 	c := assert.NewCollecting(t)
 	reserved := []string{
+		"PGPASSWORD",
 		"RAFIKI_DB",    // a DSN, credentials included
 		"RAFIKI_TOKEN", // the control-plane bearer
 		"RAFIKI_EXECUTOR_SELECTOR",

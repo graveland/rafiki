@@ -27,7 +27,10 @@ for `1` do not set an env variable when configured as `false`.
 
 Run `rafikid config migrate` to move registered settings from `service.env`
 to `rafikid.toml`. If the files disagree, resolve the reported conflicts and
-rerun the command.
+rerun the command. Setup, migration and service install put a password
+extracted from a DSN into `service.env`. They refuse an explicit empty
+password and warn before replacing a different saved `PGPASSWORD`, without
+printing either value.
 
 The command also lists registered variables set in its process environment,
 without printing their values. Under launchd or systemd, these can come from
@@ -36,12 +39,22 @@ rerun `rafiki service install`. For settings exported by your shell, remove
 the export after setting the equivalent TOML value so it no longer overrides
 TOML.
 
+Service units preserve non-empty `XDG_CONFIG_HOME`, `RAFIKI_CONFIG` and
+`RAFIKI_ENV_FILE` from the installing shell even when other shell capture is
+disabled, so the daemon reads the same files the installer wrote. Install
+refuses carriage returns or newlines in any of these path overrides.
+
 ## `[database]`
 
 Use `mode = "embedded"` without a `dsn`, or `mode = "external"` with a DSN.
 Setting `dsn` without `mode` is an error. A DSN must not contain a password,
 including a URL password parameter or a `password=` keyword. Put the password
-in `PGPASSWORD` in the environment or `service.env` instead. Use
+in `PGPASSWORD` in the environment or the private `service.env` instead.
+At startup, after resolving the environment and TOML, `rafikid` adds this
+password to the external `RAFIKI_DB` in memory only if the DSN does not
+already specify one. It then removes `PGPASSWORD` from its environment.
+Database credentials do not go into service units or child environments.
+Use
 `PGSSLPASSWORD` there for an encrypted TLS private key, not `sslpassword` in
 the DSN. The memory-based embedded defaults fall back to `128MB` shared buffers and `4GB` effective cache
 size when the RAM probe fails.

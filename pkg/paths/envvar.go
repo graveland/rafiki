@@ -289,6 +289,9 @@ func IsReservedEnvKey(k string) bool {
 		strings.HasPrefix(k, "PI_CONTROLLER_") {
 		return true
 	}
-	// The daemon owns its own provider credentials.
-	return k == "ANTHROPIC_API_KEY" || k == "OPENROUTER_API_KEY"
+	// The daemon owns its own provider and database credentials.
+	return k == "ANTHROPIC_API_KEY" || k == "OPENROUTER_API_KEY" || IsDaemonDBEnvKey(k)
 }
+
+// IsDaemonDBEnvKey names the environment variables that can carry the daemon database password.
+func IsDaemonDBEnvKey(k string) bool { return k == DB || k == "PGPASSWORD" }

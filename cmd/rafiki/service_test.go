@@ -547,6 +547,7 @@ func TestInstallDaemonServiceRecordsShellSettingsInTOML(t *testing.T) {
 		t.Setenv(key, value)
 	}
 	t.Setenv(paths.DB, "postgres://u:hunter2@localhost/rafiki")
+	t.Setenv(paths.ProxyKinds, " claude , ,fundi,,, ")
 	_, err := paths.SetEnvFile(envFile, want, "legacy settings")
 	c.NoError(err)
 
@@ -571,6 +572,9 @@ func TestInstallDaemonServiceConflictDoesNotWrite(t *testing.T) {
 	for _, tc := range []struct{ env, existing, shell, key, a, b string }{
 		{paths.DefaultModel, "old/model", "new/model", "proxy.default_model", "old/model", "new/model"},
 		{paths.DB, "postgres://u@old/db", "postgres://u:hunter2@new/db", "database.dsn", "postgres://u@old/db", "postgres://u@new/db"},
+		{paths.DB, "host=old user=u dbname=db", "host=new password='hunter2' user=u dbname=db", "database.dsn", "host=old user=u dbname=db", "host=new user=u dbname=db"},
+		{paths.DB, "embedded", "postgres://u:hunter2@new/db", "database.mode", "embedded", "external"},
+		{paths.DB, "postgres://u@old/db", "embedded", "database.mode", "external", "embedded"},
 	} {
 		t.Run(tc.env, func(t *testing.T) {
 			c := assert.NewAborting(t)
@@ -750,4 +754,68 @@ func TestReplaceUnitExecStartKeepsArguments(t *testing.T) {
 	c.Eq("[Service]\nExecStart=/new/rafiki executor serve --root \"/a b\"\nRestart=on-failure\n", string(got))
 	_, ok = replaceUnitExecStart([]byte("[Service]\n"), "/x")
 	c.False(ok, "a unit with no ExecStart must not be rewritten")
+}
+
+func TestInstallDaemonServiceBatchRefusalIsAtomic(t *testing.T) {
+	c := assert.NewAborting(t)
+	home, envFile := serviceEnvFixture(t)
+	config := paths.DaemonConfigFile()
+	const toml = "[proxy]\n'default_model' = 'some/model'\n"
+	c.NoError(os.MkdirAll(filepath.Dir(config), 0o700))
+	c.NoError(os.WriteFile(config, []byte(toml), 0o600))
+	const env = "RAFIKI_DB=postgres://u@old/db\n"
+	c.NoError(os.WriteFile(envFile, []byte(env), 0o600))
+	t.Setenv(paths.DB, "postgres://u:synthetic@new/db")
+	t.Setenv(paths.ProxyListen, ":8081")
+	t.Setenv(paths.DefaultModel, "some/model")
+	fb := &fakeServiceBackend{}
+	stubServiceBackend(t, fb)
+	err := installDaemonService(daemonServiceOptions{DaemonBinary: writeFakeDaemonBinary(t, home), CaptureShellEnv: true}, io.Discard)
+	c.Error(err)
+	c.StrContains(err.Error(), "proxy.default_model is not a single bare key assignment")
+	body, err := os.ReadFile(config)
+	c.NoError(err)
+	c.Eq(toml, string(body))
+	body, err = os.ReadFile(envFile)
+	c.NoError(err)
+	c.Eq(env, string(body))
+	c.Eq("", fb.installed.DaemonBinary)
+}
+
+func TestBuildServiceSpecCarriesConfigPathsAndRejectsNewlines(t *testing.T) {
+	c := assert.NewAborting(t)
+	home, _ := serviceEnvFixture(t)
+	opts := daemonServiceOptions{DaemonBinary: writeFakeDaemonBinary(t, home), PathEnv: "/usr/bin"}
+	for _, name := range []string{paths.EnvFile, paths.DaemonConfig, "XDG_CONFIG_HOME"} {
+		t.Setenv(name, filepath.Join(home, name))
+	}
+	for _, capture := range []bool{false, true} {
+		opts.CaptureShellEnv = capture
+		spec, err := buildServiceSpec(opts)
+		c.NoError(err)
+		for _, name := range []string{paths.EnvFile, paths.DaemonConfig, "XDG_CONFIG_HOME"} {
+			c.Eq(os.Getenv(name), spec.ExtraEnv[name])
+		}
+		for _, name := range []string{paths.EnvFile, paths.DaemonConfig, "XDG_CONFIG_HOME"} {
+			old := os.Getenv(name)
+			t.Setenv(name, "secret-looking\npath")
+			_, err := buildServiceSpec(opts)
+			c.Error(err)
+			c.StrContains(err.Error(), name+" contains a newline")
+			c.NotStrContains(err.Error(), "secret-looking")
+			t.Setenv(name, old)
+		}
+	}
+}
+
+func TestInstallReportWarnsWhenDatabaseConfigCannotBeRead(t *testing.T) {
+	c := assert.NewAborting(t)
+	_, envFile := serviceEnvFixture(t)
+	config := paths.DaemonConfigFile()
+	c.NoError(os.MkdirAll(envFile, 0o700)) // cannot read a directory as an env file
+	c.NoError(os.WriteFile(config, []byte("[database]\nmode = 'not-a-mode'\n"), 0o600))
+	report := installReport(serviceSpec{}, envFile, paths.MergeResult{}, nil)
+	c.StrContains(report, "Warning: could not read "+envFile)
+	c.StrContains(report, "Warning: could not read "+config)
+	c.NotStrContains(report, "No database configured")
 }

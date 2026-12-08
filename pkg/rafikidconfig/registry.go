@@ -157,12 +157,23 @@ func renderMillis(v any) (string, error) {
 	return strconv.FormatInt(d.Milliseconds(), 10), nil
 }
 
+// ParseProxyKinds matches the daemon's comma-list reader, dropping blank entries.
+func ParseProxyKinds(s string) []string {
+	kinds := []string{}
+	for part := range strings.SplitSeq(s, ",") {
+		if kind := strings.TrimSpace(part); kind != "" {
+			kinds = append(kinds, kind)
+		}
+	}
+	return kinds
+}
+
 func renderList(v any) (string, error) {
 	ss, ok := v.([]string)
 	if !ok {
 		return "", fmt.Errorf("expected string list, got %T", v)
 	}
-	return renderString(strings.Join(ss, ","))
+	return renderString(strings.Join(ParseProxyKinds(strings.Join(ss, ",")), ","))
 }
 
 func renderDBMode(v any) (string, error) {

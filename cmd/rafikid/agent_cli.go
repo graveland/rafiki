@@ -513,6 +513,7 @@ func registerAnalyzeFlags(fs *pflag.FlagSet) {
 func parseAnalyzeArgs(args []string) (analyzeArgs, error) {
 	fs := pflag.NewFlagSet("agent analyze", pflag.ContinueOnError)
 	db := fs.String("db", dbDSNDefault(), "postgres DSN (or RAFIKI_DB, then RAFIKI_TEST_DSN)")
+	fs.Lookup("db").DefValue = ""
 	corpus := fs.String("corpus", "", "run over exported *.json transcripts in this directory instead of a DSN population")
 	compare := fs.String("compare", "", "comma-separated model ids to sweep over --corpus, comparing detector output per model (requires --corpus)")
 	compactStage := fs.Bool("compact", false, "stop after the compact stage")
@@ -1160,6 +1161,7 @@ func agentFindingsCmd(args []string) error {
 		fs.PrintDefaults()
 	}
 	db := fs.String("db", dbDSNDefault(), "postgres DSN (or RAFIKI_DB, then RAFIKI_TEST_DSN)")
+	fs.Lookup("db").DefValue = ""
 	axis := fs.String("axis", "", "filter by axis (list mode only)")
 	skill := fs.String("skill", "", "filter by skill name (list mode only)")
 	status := fs.String("status", "", "filter by status (default: open; list mode only)")

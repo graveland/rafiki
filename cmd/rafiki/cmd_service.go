@@ -19,6 +19,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"go.graveland.dev/rafiki/pkg/paths"
+	"go.graveland.dev/rafiki/pkg/rafikidconfig"
 )
 
 // serviceBackend abstracts per-OS service management operations.
@@ -306,7 +307,7 @@ func installDaemonService(opts daemonServiceOptions, out io.Writer) error {
 	var res paths.MergeResult
 	var mergeErr error
 	if opts.CaptureShellEnv {
-		if err := installDaemonTOMLEnv(opts.SetupOwnsDBAndListen); err != nil {
+		if err := installDaemonTOMLEnv(opts.SetupOwnsDBAndListen, out); err != nil {
 			return err
 		}
 		res, mergeErr = paths.MergeEnvFile(envFile, spec.SecretEnv, "added by rafiki service install on "+time.Now().Format("2006-01-02"))
@@ -331,7 +332,7 @@ func installDaemonService(opts daemonServiceOptions, out io.Writer) error {
 }
 
 // installDaemonTOMLEnv checks all conflicts before writing any shell values.
-func installDaemonTOMLEnv(setupOwnsDBAndListen bool) error {
+func installDaemonTOMLEnv(setupOwnsDBAndListen bool, out io.Writer) error {
 	names := []string{paths.DB, paths.ProxyListen, paths.ProxyKinds, paths.URL, paths.DefaultModel}
 	if setupOwnsDBAndListen {
 		names = names[2:]
@@ -350,6 +351,9 @@ func installDaemonTOMLEnv(setupOwnsDBAndListen bool) error {
 	if err != nil {
 		return err
 	}
+	var edits []rafikidconfig.SectionEdit
+	var moved []string
+	var password rafikidconfig.PasswordUpdate
 	for _, name := range names {
 		value, set := shell[name]
 		if !set {
@@ -380,24 +384,46 @@ func installDaemonTOMLEnv(setupOwnsDBAndListen bool) error {
 				return err
 			}
 			key = setting.Key
+			if name == paths.ProxyKinds {
+				value = strings.Join(rafikidconfig.ParseProxyKinds(value), ",")
+			}
 		}
 		if exists && current != value {
 			return fmt.Errorf("%s: %s is %q in TOML but %s supplies %q; edit rafikid.toml or unset %s", file, key, current, name, value, name)
 		}
-	}
-	for _, name := range names {
-		if value, set := shell[name]; set {
-			if name == paths.DB {
-				err = setDaemonDB(value)
-			} else {
-				err = setDaemonSetting(name, value)
-			}
+		if name == paths.DB {
+			var keys []rafikidconfig.KV
+			keys, password, err = daemonDBEdit(file, shell[name])
 			if err != nil {
 				return err
 			}
+			edits = append(edits, rafikidconfig.SectionEdit{Section: "database", Keys: keys})
+		} else {
+			setting, _ := daemonSettingByKey(key)
+			v, err := daemonSettingValue(setting, value)
+			if err != nil {
+				return err
+			}
+			literal, err := rafikidconfig.RenderTOML(v)
+			if err != nil {
+				return err
+			}
+			section, field, _ := strings.Cut(key, ".")
+			edits = append(edits, rafikidconfig.SectionEdit{Section: section, Keys: []rafikidconfig.KV{{Key: field, Value: literal}}})
 		}
+		moved = append(moved, name)
 	}
-	return nil
+	if _, err := rafikidconfig.SetSections(file, edits); err != nil {
+		return err
+	}
+	envFile := paths.ServiceEnvFile()
+	if _, err := password.Save(out, envFile, "rafiki daemon credentials"); err != nil {
+		return err
+	}
+	_, err = paths.CommentOutEnvKeys(envFile, moved, func(key string) string {
+		return key + " is configured in rafikid.toml"
+	})
+	return err
 }
 
 // restartDaemonService restarts the installed daemon service. A thin wrapper
@@ -484,7 +510,7 @@ func sameBinary(a, b string) bool {
 // captured variable went, and what is still missing.
 //
 // Pure, and separate from the install itself, so the wording can be tested
-// without writing a unit file. Values are never printed — only names. The
+// without writing a unit file. Only variable names are printed, never their values. The
 // whole point of routing these to a 0600 file is that they do not end up
 // somewhere readable, and a terminal scrollback is readable.
 func installReport(spec serviceSpec, envFile string, res paths.MergeResult, mergeErr error) string {
@@ -546,14 +572,19 @@ func installReport(spec serviceSpec, envFile string, res paths.MergeResult, merg
 
 	// Legacy environment files can still supply the database when the
 	// installer did not write a TOML database setting.
-	fileVars, _ := readEnvFile(envFile)
-	if !slices.Contains(res.Defined, paths.DB) && fileVars[paths.DB] == "" {
-		cfg, err := readDaemonTOMLEnv(paths.DaemonConfigFile(), paths.DB)
-		if err == nil && cfg[paths.DB] == "" {
-			fmt.Fprintf(&b, "\nNo database configured in %s or %s. The daemon needs a database to start.\n"+
-				"Set database.mode in rafikid.toml or export %s and re-run `rafiki service install`.\n",
-				paths.DaemonConfigFile(), envFile, paths.DB)
-		}
+	fileVars, envErr := paths.ReadEnvFile(envFile)
+	configPath := paths.DaemonConfigFile()
+	cfg, configErr := readDaemonTOMLEnv(configPath, paths.DB)
+	if envErr != nil {
+		fmt.Fprintf(&b, "\nWarning: could not read %s to check the daemon's database configuration.\n", envFile)
+	}
+	if configErr != nil {
+		fmt.Fprintf(&b, "\nWarning: could not read %s to check the daemon's database configuration.\n", configPath)
+	}
+	if envErr == nil && configErr == nil && !slices.Contains(res.Defined, paths.DB) && fileVars[paths.DB] == "" && cfg[paths.DB] == "" {
+		fmt.Fprintf(&b, "\nNo database configured in %s or %s. The daemon needs a database to start.\n"+
+			"Set database.mode in rafikid.toml or export %s and re-run `rafiki service install`.\n",
+			paths.DaemonConfigFile(), envFile, paths.DB)
 	}
 
 	if len(spec.SkippedEnv) > 0 {
