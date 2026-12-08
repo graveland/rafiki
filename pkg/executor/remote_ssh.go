@@ -783,7 +783,7 @@ func (s *Server) RemoteServe(
 		Msg: &executorpb.RemoteServeResponse_Started{Started: &executorpb.RemoteServeStarted{Pid: int32(pid)}},
 	}); err != nil {
 		kill(child.TermGrace)
-		<-waitCh
+		<-waitCh //nolint:errcheck // Join the child reap but return the Started send error.
 		stdinW.Close()
 		stdoutR.Close()
 		stderrR.Close()

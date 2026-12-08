@@ -12,7 +12,11 @@ import (
 )
 
 func TestCheckPermissions(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rafikid.toml")
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "rafikid.toml")
 	if got, err := CheckPermissions(path); got != "" || err != nil {
 		t.Fatalf("missing config: warning %q, error %v", got, err)
 	}

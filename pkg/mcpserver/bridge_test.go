@@ -43,7 +43,9 @@ func bridgeSession(t *testing.T, opts Options) *mcp.ClientSession {
 	srv := New(opts)
 	ctx := t.Context()
 	done := make(chan error, 1)
-	t.Cleanup(func() { <-done })
+	t.Cleanup(func() {
+		<-done //nolint:errcheck // Join Run after test context cancellation; its shutdown error is not under test.
+	})
 	go func() { done <- srv.Run(ctx, st) }()
 	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil)
 	cs, err := client.Connect(ctx, ct, nil)

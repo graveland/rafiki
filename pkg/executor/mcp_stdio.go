@@ -270,6 +270,11 @@ func (r *mcpStderrRing) tail() string {
 	return strings.ToValidUTF8(string(b), "")
 }
 
+type mcpStdioStream interface {
+	Receive() (*executorpb.MCPStdioRequest, error)
+	Send(*executorpb.MCPStdioResponse) error
+}
+
 // mcpSink serializes sends on one stream. Connect's server-side BidiStream is
 // not documented as safe for concurrent Send, and the stdout pump, the stderr
 // pump and the exit frame all send.
@@ -279,7 +284,7 @@ func (r *mcpStderrRing) tail() string {
 // stdout write. The ring buffer is the record that survives.
 type mcpSink struct {
 	mu     sync.Mutex
-	stream *connect.BidiStream[executorpb.MCPStdioRequest, executorpb.MCPStdioResponse]
+	stream mcpStdioStream
 }
 
 func (s *mcpSink) send(msg *executorpb.MCPStdioResponse) error {
@@ -311,6 +316,15 @@ func (s *mcpSink) trySend(msg *executorpb.MCPStdioResponse) bool {
 func (s *Server) MCPStdio(
 	ctx context.Context,
 	stream *connect.BidiStream[executorpb.MCPStdioRequest, executorpb.MCPStdioResponse],
+) error {
+	return s.mcpStdio(ctx, stream, os.Pipe, (*exec.Cmd).Wait)
+}
+
+func (s *Server) mcpStdio(
+	ctx context.Context,
+	stream mcpStdioStream,
+	openPipe func() (*os.File, *os.File, error),
+	waitProcess func(*exec.Cmd) error,
 ) error {
 	first, err := stream.Receive()
 	if err != nil {
@@ -353,19 +367,19 @@ func (s *Server) MCPStdio(
 	// process wrote just before it died — and a dying server's last stderr
 	// line is exactly the diagnostic this feature exists to carry (the same
 	// reasoning as AdminServer.Launch's hand-built stderr pipe).
-	stdinR, stdinW, err := os.Pipe()
+	stdinR, stdinW, err := openPipe()
 	if err != nil {
 		budget.noteFailure(err.Error())
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stdin pipe: %w", name, err))
 	}
-	stdoutR, stdoutW, err := os.Pipe()
+	stdoutR, stdoutW, err := openPipe()
 	if err != nil {
 		stdinR.Close()
 		stdinW.Close()
 		budget.noteFailure(err.Error())
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stdout pipe: %w", name, err))
 	}
-	stderrR, stderrW, err := os.Pipe()
+	stderrR, stderrW, err := openPipe()
 	if err != nil {
 		stdinR.Close()
 		stdinW.Close()
@@ -412,7 +426,7 @@ func (s *Server) MCPStdio(
 	)
 	waitCh := make(chan error, 1)
 	go func() {
-		err := cmd.Wait()
+		err := waitProcess(cmd)
 		procMu.Lock()
 		reaped = true
 		procMu.Unlock()
@@ -471,7 +485,7 @@ func (s *Server) MCPStdio(
 		// nobody else's to close: leaving them would leak three fds per stream
 		// that failed at its first frame.
 		kill(child.TermGrace)
-		<-waitCh
+		<-waitCh //nolint:errcheck // Join the child reap but return the Started send error.
 		stdinW.Close()
 		stdoutR.Close()
 		stderrR.Close()
