@@ -33,6 +33,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"go.graveland.dev/rafiki/pkg/mcpoauthconfig"
 )
 
 // ErrInvalidURL reports a string that is not an absolute HTTP(S) URL in the
@@ -248,21 +250,6 @@ func defaultPortFor(scheme string) string {
 	return ""
 }
 
-// hostKeyForCompare normalizes a host for exact, case-insensitive comparison.
-//
-// IP literals go through netip and are unmapped, so ::ffff:10.0.0.1 and
-// 10.0.0.1 are one key — an allow_hosts entry written in the IPv4 spelling must
-// not be bypassed by the mapped one. A trailing dot on a DNS name is dropped
-// (example.com and example.com. resolve the same), and a bracketed IPv6 literal
-// is accepted.
 func hostKeyForCompare(host string) string {
-	h := strings.ToLower(host)
-	h = strings.TrimSuffix(h, ".")
-	if len(h) > 2 && strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		h = h[1 : len(h)-1]
-	}
-	if addr, err := parseAddr(h); err == nil {
-		return addr.String()
-	}
-	return h
+	return mcpoauthconfig.HostKey(host)
 }

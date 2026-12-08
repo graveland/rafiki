@@ -44,7 +44,7 @@ const (
 	// embeddedDSN is the RAFIKI_DB value that means "run your own PostgreSQL":
 	// rafikid recognises it and starts a private server under the data dir. It is
 	// not a connection string, so nothing here parses it — the client only ever
-	// hands it to rafikid (in the subprocess environment) and to service.env. The
+	// hands it to rafikid (in the subprocess environment) and to rafikid.toml. The
 	// sentinel is the MODE's own value (installstate.DBModeEmbedded), not a second
 	// literal, so the client and the daemon cannot drift apart on its spelling.
 	embeddedDSN = string(installstate.DBModeEmbedded)
@@ -52,9 +52,10 @@ const (
 
 // dbResult is the resolved database connection.
 type dbResult struct {
-	DSN  string
-	Mode installstate.DBMode
-	Port int
+	DSN           string
+	Mode          installstate.DBMode
+	Port          int
+	ConfigChanged bool
 }
 
 // Describe is the summary line's rendering of the resolved mode. The embedded
@@ -94,14 +95,8 @@ func setupDatabase(ctx context.Context, r runner, w *wizard, st installstate.DB,
 		mode = installstate.DBModeDSN
 	}
 	if mode == installstate.DBModeUnset {
-		// "Unset" means nothing in install.toml, which is NOT the same as
-		// nothing saved: a real RAFIKI_DB in service.env is a database this
-		// install already uses (one that predates db.mode, lost its
-		// install.toml, or was configured by hand). Defaulting that to
-		// embedded would rewrite a populated install's DSN away and leave its
-		// data behind, so an existing DSN is adopted as dsn mode instead — the
-		// file is not rewritten, and only a genuinely absent, empty or already
-		// `embedded` value takes the new default.
+		// If install.toml does not name a mode, adopt a saved external DSN
+		// rather than switching an established database to embedded.
 		if savedDSN != "" && savedDSN != embeddedDSN {
 			mode = installstate.DBModeDSN
 		} else {
@@ -121,10 +116,11 @@ func setupDatabase(ctx context.Context, r runner, w *wizard, st installstate.DB,
 		// No docker, no probe: rafikid downloads and initialises the server on
 		// the first `migrate` below, which is where a failure surfaces.
 		st.Mode = installstate.DBModeEmbedded
-		if _, err := paths.SetEnvFile(paths.ServiceEnvFile(), map[string]string{"RAFIKI_DB": embeddedDSN}, "rafiki embedded database"); err != nil {
+		changed, err := writeDaemonDB(embeddedDSN)
+		if err != nil {
 			return st, dbResult{}, err
 		}
-		return st, dbResult{DSN: embeddedDSN, Mode: installstate.DBModeEmbedded}, nil
+		return st, dbResult{DSN: embeddedDSN, Mode: installstate.DBModeEmbedded, ConfigChanged: changed}, nil
 	}
 	if err := ensureDocker(ctx, r, w, runtime.GOOS); err != nil {
 		return st, dbResult{}, err
@@ -155,7 +151,7 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 			return st, dbResult{}, fmt.Errorf("docker volume inspect %s: %w: %s", managedPGVolume, verr, strings.TrimSpace(string(vstderr)))
 		}
 		if volumeExists && savedDSN == "" {
-			return st, dbResult{}, fmt.Errorf("volume %s exists but its password is not in service.env; restore RAFIKI_DB there or pass --dsn", managedPGVolume)
+			return st, dbResult{}, fmt.Errorf("volume %s exists but no database connection is saved; configure database.dsn in rafikid.toml and PGPASSWORD in service.env, or pass --dsn", managedPGVolume)
 		}
 
 		port := st.Port
@@ -178,7 +174,14 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 			var savedRole string
 			savedRole, pw = dsnCredentials(savedDSN)
 			if pw == "" {
-				return st, dbResult{}, fmt.Errorf("volume %s exists but the saved RAFIKI_DB has no usable password; restore a valid RAFIKI_DB in service.env or pass --dsn", managedPGVolume)
+				fileEnv, err := readEnvFile(paths.ServiceEnvFile())
+				if err != nil {
+					return st, dbResult{}, err
+				}
+				pw = fileEnv["PGPASSWORD"]
+			}
+			if pw == "" {
+				return st, dbResult{}, fmt.Errorf("volume %s exists but no database password is saved; restore PGPASSWORD in service.env or pass --dsn", managedPGVolume)
 			}
 			if savedRole != "" {
 				role = savedRole
@@ -208,16 +211,17 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 			return st, dbResult{}, err
 		}
 		dsn := managedDSN(role, pw, port)
-		if _, err := paths.SetEnvFile(paths.ServiceEnvFile(), map[string]string{"RAFIKI_DB": dsn}, "rafiki managed database"); err != nil {
+		changed, err := writeDaemonDB(dsn)
+		if err != nil {
 			return st, dbResult{}, err
 		}
-		return st, dbResult{DSN: dsn, Mode: installstate.DBModeManaged, Port: port}, nil
+		return st, dbResult{DSN: dsn, Mode: installstate.DBModeManaged, Port: port, ConfigChanged: changed}, nil
 	}
 
 	switch status {
 	case "running":
 		if savedDSN == "" {
-			return st, dbResult{}, fmt.Errorf("%s is running but service.env has no RAFIKI_DB; add it or remove the container (its data is in volume %s)", managedPGContainer, managedPGVolume)
+			return st, dbResult{}, fmt.Errorf("%s is running but no database connection is saved; configure database.dsn in rafikid.toml or remove the container (its data is in volume %s)", managedPGContainer, managedPGVolume)
 		}
 		return st, dbResult{DSN: savedDSN, Mode: installstate.DBModeManaged, Port: st.Port}, nil
 	case "exited", "created":
@@ -228,7 +232,7 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 			return st, dbResult{}, err
 		}
 		if savedDSN == "" {
-			return st, dbResult{}, fmt.Errorf("%s is running but service.env has no RAFIKI_DB; add it or remove the container (its data is in volume %s)", managedPGContainer, managedPGVolume)
+			return st, dbResult{}, fmt.Errorf("%s is running but no database connection is saved; configure database.dsn in rafikid.toml or remove the container (its data is in volume %s)", managedPGContainer, managedPGVolume)
 		}
 		return st, dbResult{DSN: savedDSN, Mode: installstate.DBModeManaged, Port: st.Port}, nil
 	default:

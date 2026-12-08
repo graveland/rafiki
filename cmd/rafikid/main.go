@@ -33,6 +33,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/executorsdb"
 	"go.graveland.dev/rafiki/pkg/llm"
+	"go.graveland.dev/rafiki/pkg/mcpoauth"
 	"go.graveland.dev/rafiki/pkg/modelaliasdb"
 	"go.graveland.dev/rafiki/pkg/oidclogin"
 	"go.graveland.dev/rafiki/pkg/paths"
@@ -615,7 +616,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// never a permission that silently matches nothing. The policy is passed as
 	// the COMPILED section (zero value = public HTTPS only), never nil, so a
 	// later caller cannot widen it by omission.
-	mcpPolicy, policyErr := rcfg.MCPOAuth.Policy()
+	mcpPolicy, policyErr := mcpoauth.Config(rcfg.MCPOAuth).Policy()
 	if policyErr != nil {
 		// Unreachable through Load, which validates the same section; kept so a
 		// future load path cannot skip the check silently.

@@ -137,6 +137,15 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 	if err != nil {
 		return err
 	}
+	tomlEnv, err := readDaemonTOMLEnv(paths.DaemonConfigFile(), paths.DB, paths.ProxyListen)
+	if err != nil {
+		return err
+	}
+	for key, value := range tomlEnv {
+		if _, exists := savedEnv[key]; !exists {
+			savedEnv[key] = value
+		}
+	}
 	if err := saveStep(st, stepLoad); err != nil {
 		return err
 	}
@@ -155,9 +164,8 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 	fmt.Fprintf(out, "    ok (optional: %s)\n", joinOrNone(optional))
 
 	// envChanged accumulates across steps 3, 5 and 6: an already-installed
-	// daemon is restarted only when one of them actually rewrote service.env
-	// or providers.toml — a rewritten providers.toml also needs a restart, as
-	// the daemon reads it once at startup.
+	// daemon is restarted only when one of them actually rewrote a config
+	// file the daemon reads at startup.
 	envChanged := false
 	track := func(res paths.SetResult) {
 		if len(res.Added) > 0 || len(res.Replaced) > 0 {
@@ -172,11 +180,11 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 	if err != nil {
 		return err
 	}
-	setRes, err := paths.SetEnvFile(paths.ServiceEnvFile(), map[string]string{"RAFIKI_DB": dbRes.DSN}, "rafiki setup")
+	dbChanged, err := writeDaemonDB(dbRes.DSN)
 	if err != nil {
 		return err
 	}
-	track(setRes)
+	envChanged = dbChanged || dbRes.ConfigChanged
 	keyRes, err := ensureSecretsKey(out)
 	if err != nil {
 		return err
@@ -238,11 +246,11 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 	if cur := savedEnv["RAFIKI_PROXY_LISTEN"]; cur != "" && cur != setupProxyListenLoopback && cur != setupProxyListenAll {
 		fmt.Fprintf(out, "    note: keeping RAFIKI_PROXY_LISTEN=%s\n", cur)
 	} else {
-		setRes, err = paths.SetEnvFile(paths.ServiceEnvFile(), map[string]string{"RAFIKI_PROXY_LISTEN": listen}, "rafiki setup")
+		changed, err := writeDaemonSetting(paths.ProxyListen, listen)
 		if err != nil {
 			return err
 		}
-		track(setRes)
+		envChanged = envChanged || changed
 	}
 	st.Daemon.Expose = &expose
 	if expose {
@@ -264,12 +272,12 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 			fmt.Fprintln(out, "    ok (service left on the old binary)")
 			break
 		}
-		if err := installDaemonService(daemonServiceOptions{DaemonBinary: rafikidPath, CaptureShellEnv: true}, out); err != nil {
+		if err := installDaemonService(daemonServiceOptions{DaemonBinary: rafikidPath, CaptureShellEnv: true, SetupOwnsDBAndListen: true}, out); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "    ok (service reinstalled)")
 	case !svc.Installed:
-		if err := installDaemonService(daemonServiceOptions{CaptureShellEnv: true}, out); err != nil {
+		if err := installDaemonService(daemonServiceOptions{CaptureShellEnv: true, SetupOwnsDBAndListen: true}, out); err != nil {
 			return err
 		}
 		fmt.Fprintln(out, "    ok (service installed)")

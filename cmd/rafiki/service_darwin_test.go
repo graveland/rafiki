@@ -128,6 +128,10 @@ func TestRenderServiceConfig_NeverContainsADSN(t *testing.T) {
 	unit, secret, _ := captureDaemonEnv([]string{
 		"RAFIKI_DB=postgres://u:hunter2@localhost/rafiki",
 		"RAFIKI_DEFAULT_MODEL=anthropic/opus-latest",
+		"RAFIKI_PROXY_LISTEN=:8035",
+		"RAFIKI_PROXY_KINDS=claude,fundi",
+		"RAFIKI_URL=https://example.test",
+		"RAFIKI_SOCKET=/tmp/test.sock",
 	})
 	out, err := renderServiceConfig(serviceSpec{
 		DaemonBinary: "/usr/local/bin/rafikid",
@@ -138,10 +142,10 @@ func TestRenderServiceConfig_NeverContainsADSN(t *testing.T) {
 		SecretEnv:    secret,
 	}, launchdLabel)
 	c.Require().NoError(err, "renderServiceConfig")
-	for _, forbidden := range []string{"hunter2", "postgres://", "RAFIKI_DB"} {
+	for _, forbidden := range []string{"hunter2", "postgres://", "RAFIKI_DB", "RAFIKI_DEFAULT_MODEL", "RAFIKI_PROXY_LISTEN", "RAFIKI_PROXY_KINDS", "RAFIKI_URL"} {
 		c.NotStrContains(out, forbidden, "rendered plist contains")
 	}
-	c.StrContains(out, "RAFIKI_DEFAULT_MODEL", "a non-secret variable stopped being baked into the plist")
+	c.StrContains(out, "RAFIKI_SOCKET", "a non-secret variable stopped being baked into the plist")
 }
 
 // No captured environment must still render a valid plist — the pre-existing

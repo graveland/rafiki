@@ -77,6 +77,7 @@ func isolatedDBTest(t *testing.T) {
 	// service.env resolves through RAFIKI_ENV_FILE when it is set, which would
 	// point the test at the developer's real file regardless of the config home.
 	t.Setenv(paths.EnvFile, "")
+	t.Setenv(paths.DaemonConfig, "")
 }
 
 func TestSetupDBRunningContainerIsDone(t *testing.T) {
@@ -151,7 +152,7 @@ func TestSetupDBVolumeWithoutPasswordRefuses(t *testing.T) {
 	if err == nil {
 		t.Fatal("want a refusal, got nil")
 	}
-	if !strings.Contains(err.Error(), "its password is not in service.env") {
+	if !strings.Contains(err.Error(), "PGPASSWORD in service.env") {
 		t.Errorf("error %q must explain the missing password", err.Error())
 	}
 	for _, c := range r.runCalls {
@@ -199,7 +200,7 @@ func TestSetupDBVolumeWithUnusablePasswordRefuses(t *testing.T) {
 	if err == nil {
 		t.Fatal("want a refusal when the saved DSN has no usable password")
 	}
-	if !strings.Contains(err.Error(), "no usable password") {
+	if !strings.Contains(err.Error(), "no database password is saved") {
 		t.Errorf("error %q must explain the missing password", err.Error())
 	}
 	if findCall(r.runCalls, "docker", "run") != nil {
@@ -265,12 +266,13 @@ func TestSetupDBCreatePasswordNotInArgv(t *testing.T) {
 		t.Errorf("DSN %q must embed the password", res.DSN)
 	}
 
-	data, err := os.ReadFile(paths.ServiceEnvFile())
-	if err != nil {
-		t.Fatalf("service.env not written: %v", err)
+	env, err := readEnvFile(paths.ServiceEnvFile())
+	if err != nil || env["PGPASSWORD"] != pw || env[paths.DB] != "" {
+		t.Fatal("service.env should hold only the DB password")
 	}
-	if !strings.Contains(string(data), "RAFIKI_DB=") || !strings.Contains(string(data), res.DSN) {
-		t.Errorf("service.env must record RAFIKI_DB, got %q", data)
+	stripped := daemonConfigValues(t, paths.DB)[paths.DB]
+	if stripped == "" || strings.Contains(stripped, pw) {
+		t.Fatal("TOML should hold the password-free DSN")
 	}
 }
 
@@ -294,6 +296,15 @@ func TestSetupDBCreateArgvPreloadsWhatTheImageAndRafikiNeed(t *testing.T) {
 }
 
 func TestSetupDBVolumeWithPasswordReusesIt(t *testing.T) {
+	for _, name := range []string{"legacy DSN", "split credentials"} {
+		t.Run(name, func(t *testing.T) {
+			checkSetupDBVolumePassword(t, name == "split credentials")
+		})
+	}
+}
+
+func checkSetupDBVolumePassword(t *testing.T, split bool) {
+	t.Helper()
 	isolatedDBTest(t)
 	r := newFakeRunner()
 	r.scriptErr(stateInspectKey(), errExit())
@@ -306,6 +317,13 @@ func TestSetupDBVolumeWithPasswordReusesIt(t *testing.T) {
 	defer cancel()
 
 	saved := "postgres://postgres:secretpw@127.0.0.1:5432/rafiki?sslmode=disable"
+	if split {
+		if err := setDaemonDB(saved); err != nil {
+			t.Fatal(err)
+		}
+		saved = daemonConfigValues(t, paths.DB)[paths.DB]
+	}
+
 	_, res, err := setupDatabase(ctx, r, w, installstate.DB{Mode: installstate.DBModeManaged}, saved)
 	if err != nil {
 		t.Fatalf("setupDatabase: %v", err)
@@ -605,18 +623,8 @@ func TestSetupDatabaseDefaultsToEmbedded(t *testing.T) {
 		t.Errorf("Describe() = %q, want it to name the embedded server", got)
 	}
 
-	data, err := os.ReadFile(paths.ServiceEnvFile())
-	if err != nil {
-		t.Fatalf("service.env not written: %v", err)
-	}
-	// SetEnvFile quotes every value, so assert on what the file parses back to
-	// rather than on the raw bytes a reader would see.
-	env, err := readEnvFile(paths.ServiceEnvFile())
-	if err != nil {
-		t.Fatalf("readEnvFile: %v", err)
-	}
-	if env["RAFIKI_DB"] != embeddedDSN {
-		t.Errorf("service.env RAFIKI_DB = %q, want %q (file: %q)", env["RAFIKI_DB"], embeddedDSN, data)
+	if got := daemonConfigValues(t, paths.DB)[paths.DB]; got != embeddedDSN {
+		t.Errorf("TOML database = %q, want %q", got, embeddedDSN)
 	}
 }
 
@@ -691,8 +699,8 @@ func TestSetupDatabaseUnsetModeWithSavedEmbeddedStaysEmbedded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readEnvFile: %v", err)
 	}
-	if env["RAFIKI_DB"] != embeddedDSN {
-		t.Errorf("service.env RAFIKI_DB = %q, want %q", env["RAFIKI_DB"], embeddedDSN)
+	if env[paths.DB] != "" || daemonConfigValues(t, paths.DB)[paths.DB] != embeddedDSN {
+		t.Fatal("embedded setting was not moved to TOML")
 	}
 }
 

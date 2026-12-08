@@ -65,43 +65,16 @@ type serviceSpec struct {
 	SkippedEnv []string
 }
 
-// unitEnvVars are the rafiki variables that configure the DAEMON and are safe
-// to write into a service definition. captureDaemonEnv bakes them into the
-// launchd plist / systemd unit at install time.
-//
-// These are daemon-environment-only: `rafiki create --forward-env` forwards
-// the caller's environment to a child, but collectCallerEnv strips every
-// RAFIKI_* key first, so exporting them in an interactive shell does nothing
-// at all. launchd and systemd do not inherit a login shell either. The unit
-// and secretEnvVars' environment file are the only two places they can be set.
-//
-// Deliberately absent:
-//   - paths.ChildID — the daemon sets it per child and `rafikid agent` uses it
-//     as the default --ref, so pinning it service-wide would collide every
-//     child onto one conversation.
-//
-// paths.URL, paths.ProxyKinds and paths.ProxyListen ARE captured here: a URL,
-// a list of kinds and a bind address are not secrets, and having them in the
-// unit makes the routing visible to anyone reading the service definition.
-//
-// paths.EnvFile is here too, and for a related reason: it is a path override
-// for paths.ServiceEnvFile, not a credential. If it is absent from the unit,
-// an operator with $RAFIKI_ENV_FILE exported gets secrets written to that
-// custom path at install time while the daemon — which never sees the
-// installing shell's environment — falls back to the default
-// ~/.config/rafiki/service.env and finds nothing there. Baking it in keeps
-// the daemon resolving the same file the installer just wrote.
+// unitEnvVars are daemon settings safe to bake into a service definition.
+// Registered database and proxy settings are installed in rafikid.toml.
+// ChildID is not captured: the daemon sets it separately for each child.
 var unitEnvVars = []string{
 	paths.Socket,
 	paths.Instructions,
 	paths.SkillsDirsEnv,
 	paths.MCPConfig,
-	paths.DefaultModel,
 	paths.DefaultPreset,
 	paths.DefaultLabels,
-	paths.URL,
-	paths.ProxyKinds,
-	paths.ProxyListen,
 	paths.EnvFile,
 }
 
@@ -113,17 +86,10 @@ const (
 	openrouterAPIKeyEnv = "OPENROUTER_API_KEY"
 )
 
-// secretEnvVars are the daemon variables that must NOT be written into a unit
-// file: launchd plists and systemd units are world-readable (0644). They go to
-// paths.ServiceEnvFile instead, which MergeEnvFile creates 0600 and the daemon
-// reads at startup.
-//
-// paths.DB is here because a postgres DSN routinely carries a password. It
-// used to sit in the captured list — the same list whose comment already
-// excluded the API keys for exactly this reason — so the rule the code stated
-// was not the rule it followed.
+// secretEnvVars lists credentials merged into the private service.env, never
+// embedded in the world-readable unit. RAFIKI_DB goes in rafikid.toml, with
+// any password in service.env as PGPASSWORD.
 var secretEnvVars = []string{
-	paths.DB,
 	paths.Token,
 	anthropicAPIKeyEnv,
 	openrouterAPIKeyEnv,
@@ -133,10 +99,7 @@ var secretEnvVars = []string{
 // form) into the ones that belong in the unit, the ones that belong in the
 // environment file, and the ones it had to skip.
 //
-// Unset and empty variables are omitted rather than written through: an empty
-// RAFIKI_DB is not the same as an absent one to the daemon's "is persistence
-// configured" check, and writing one would turn a missing export into a
-// configured-but-broken DSN.
+// Unset and empty variables are omitted rather than written through.
 //
 // A unit value containing a newline is skipped, because no unit file can hold
 // one: systemd's Environment= is line-based, and a launchd plist would carry it
@@ -323,20 +286,16 @@ func runServiceInstall(cmd *cobra.Command, _ []string) error {
 	}, os.Stdout)
 }
 
-// daemonServiceOptions is what installDaemonService needs. CaptureShellEnv
-// carries the invoking shell's daemon settings into the unit and service.env,
-// since launchd and systemd run the daemon without a login shell. Both
-// `rafiki service install` and `rafiki setup` set it; setup writes its own
-// answers to service.env first, and the append-only merge never overrides them.
+// daemonServiceOptions controls which shell settings reach the service.
 type daemonServiceOptions struct {
-	DaemonBinary    string // "" = findDaemonBinary()
-	PathEnv         string // "" = buildPathEnv()
-	CaptureShellEnv bool
+	DaemonBinary         string // "" = findDaemonBinary()
+	PathEnv              string // "" = buildPathEnv()
+	CaptureShellEnv      bool
+	SetupOwnsDBAndListen bool // Setup's explicit answers outrank shell defaults.
 }
 
-// installDaemonService writes the daemon's service unit and, when
-// opts.CaptureShellEnv is set, merges this shell's secrets into service.env
-// first.
+// installDaemonService persists config before installing the unit, which can
+// start the daemon immediately.
 func installDaemonService(opts daemonServiceOptions, out io.Writer) error {
 	spec, err := buildServiceSpec(opts)
 	if err != nil {
@@ -347,17 +306,9 @@ func installDaemonService(opts daemonServiceOptions, out io.Writer) error {
 	var res paths.MergeResult
 	var mergeErr error
 	if opts.CaptureShellEnv {
-		// Write secrets to service.env BEFORE starting the daemon. b.Install below
-		// bootstraps the launchd job (RunAtLoad) or runs `systemctl enable --now`,
-		// either of which spawns the daemon immediately — and the daemon reads
-		// service.env once, at startup (loadServiceEnv, very early in
-		// cmd/rafikid/main.go). Merging after install would mean the freshly
-		// spawned daemon reads the file before this call ever writes it, so on a
-		// clean machine it comes up with no DSN: in-memory conversations, no
-		// per-turn cost, until the next restart. A merge failure still does not
-		// fail the install (see installReport's mergeErr handling below) — by
-		// writing first we get to report a failure AND still let the install
-		// proceed, rather than trading one for the other.
+		if err := installDaemonTOMLEnv(opts.SetupOwnsDBAndListen); err != nil {
+			return err
+		}
 		res, mergeErr = paths.MergeEnvFile(envFile, spec.SecretEnv, "added by rafiki service install on "+time.Now().Format("2006-01-02"))
 	}
 
@@ -375,6 +326,76 @@ func installDaemonService(opts daemonServiceOptions, out io.Writer) error {
 	fmt.Fprint(out, installReport(spec, envFile, res, mergeErr))
 	if installErr != nil {
 		return fmt.Errorf("install service: %w", installErr)
+	}
+	return nil
+}
+
+// installDaemonTOMLEnv checks all conflicts before writing any shell values.
+func installDaemonTOMLEnv(setupOwnsDBAndListen bool) error {
+	names := []string{paths.DB, paths.ProxyListen, paths.ProxyKinds, paths.URL, paths.DefaultModel}
+	if setupOwnsDBAndListen {
+		names = names[2:]
+	}
+	shell := make(map[string]string, len(names))
+	for _, name := range names {
+		if value := os.Getenv(name); value != "" {
+			shell[name] = value
+		}
+	}
+	if len(shell) == 0 {
+		return nil
+	}
+	file := paths.DaemonConfigFile()
+	configured, err := readDaemonTOMLEnv(file, names...)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		value, set := shell[name]
+		if !set {
+			continue
+		}
+		key := "database.mode"
+		current, exists := configured[name]
+		if name == paths.DB {
+			if value != embeddedDSN {
+				value, _, _, err = splitDaemonDB(value)
+				if err != nil {
+					return err
+				}
+			}
+			switch {
+			case value != embeddedDSN && current != embeddedDSN:
+				key = "database.dsn"
+			case exists && value != current:
+				if value != embeddedDSN {
+					value = "external"
+				} else {
+					current = "external"
+				}
+			}
+		} else {
+			setting, err := daemonSettingByEnv(name)
+			if err != nil {
+				return err
+			}
+			key = setting.Key
+		}
+		if exists && current != value {
+			return fmt.Errorf("%s: %s is %q in TOML but %s supplies %q; edit rafikid.toml or unset %s", file, key, current, name, value, name)
+		}
+	}
+	for _, name := range names {
+		if value, set := shell[name]; set {
+			if name == paths.DB {
+				err = setDaemonDB(value)
+			} else {
+				err = setDaemonSetting(name, value)
+			}
+			if err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -523,27 +544,16 @@ func installReport(spec serviceSpec, envFile string, res paths.MergeResult, merg
 			envFile, mergeErr, strings.Join(failed, ", "))
 	}
 
-	// The DSN is the one whose absence degrades silently: conversations revert
-	// to in-memory with no per-turn cost recorded, and the only visible symptom
-	// is a "mem-" session id where a UUIDv7 belongs. Warn only when it is in
-	// neither the shell nor the file — a DSN already in service.env is fine.
-	//
-	// res.Defined only carries keys the merge categorized, and with
-	// CaptureShellEnv=false no merge runs, so the file must be read directly:
-	// `rafiki setup` writes RAFIKI_DB there itself and the daemon loads it, and
-	// warning it is missing is false.
-	_, inShell := spec.SecretEnv[paths.DB]
-	inFile := slices.Contains(res.Defined, paths.DB)
-	if !inFile {
-		if fileVars, ferr := readEnvFile(envFile); ferr == nil {
-			_, inFile = fileVars[paths.DB]
+	// Legacy environment files can still supply the database when the
+	// installer did not write a TOML database setting.
+	fileVars, _ := readEnvFile(envFile)
+	if !slices.Contains(res.Defined, paths.DB) && fileVars[paths.DB] == "" {
+		cfg, err := readDaemonTOMLEnv(paths.DaemonConfigFile(), paths.DB)
+		if err == nil && cfg[paths.DB] == "" {
+			fmt.Fprintf(&b, "\nNo database configured in %s or %s. The daemon needs a database to start.\n"+
+				"Set database.mode in rafikid.toml or export %s and re-run `rafiki service install`.\n",
+				paths.DaemonConfigFile(), envFile, paths.DB)
 		}
-	}
-	if !inShell && !inFile {
-		fmt.Fprintf(&b, "\nNo %s in this shell's environment or in %s — agent\n"+
-			"conversations will be in-memory and no per-turn cost will be recorded.\n"+
-			"Export it (or source your .env) and re-run `rafiki service install`.\n",
-			paths.DB, envFile)
 	}
 
 	if len(spec.SkippedEnv) > 0 {
@@ -721,14 +731,16 @@ func buildServiceSpec(opts daemonServiceOptions) (serviceSpec, error) {
 		spec.ExtraEnv, spec.SecretEnv, skipped = captureDaemonEnv(os.Environ())
 		spec.SkippedEnv = skipped
 	} else {
-		// `rafiki setup` has already written every daemon setting to service.env,
-		// which the daemon applies at startup (loadServiceEnv), so it must not
-		// depend on the invoking shell. The one exception is paths.EnvFile: the
-		// path override still belongs in the unit for the reason unitEnvVars'
-		// doc comment gives — the daemon must resolve the same file setup wrote.
 		spec.ExtraEnv = make(map[string]string)
-		if v := os.Getenv(paths.EnvFile); v != "" {
-			spec.ExtraEnv[paths.EnvFile] = v
+	}
+	// Service managers do not inherit the installing shell's config paths.
+	// Preserve the overrides so the daemon opens the files we just wrote.
+	for _, name := range []string{paths.EnvFile, paths.DaemonConfig, "XDG_CONFIG_HOME"} {
+		if value := os.Getenv(name); value != "" {
+			if strings.ContainsAny(value, "\r\n") {
+				return spec, fmt.Errorf("%s contains a newline and cannot be written to a service unit", name)
+			}
+			spec.ExtraEnv[name] = value
 		}
 	}
 

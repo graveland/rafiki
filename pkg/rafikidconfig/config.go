@@ -11,28 +11,28 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"go.graveland.dev/rafiki/pkg/mcpoauth"
+	"go.graveland.dev/rafiki/pkg/mcpoauthconfig"
 	"go.graveland.dev/rafiki/pkg/telemetry"
 )
 
 // File is rafikid.toml.
 type File struct {
-	Telemetry     telemetry.Config    `toml:"telemetry"`
-	MCPOAuth      mcpoauth.Config     `toml:"mcp_oauth"`
-	Database      DatabaseConfig      `toml:"database"`
-	Log           LogConfig           `toml:"log"`
-	Proxy         ProxyConfig         `toml:"proxy"`
-	Control       ControlConfig       `toml:"control"`
-	Executors     ExecutorsConfig     `toml:"executors"`
-	Debug         DebugConfig         `toml:"debug"`
-	Agents        AgentsConfig        `toml:"agents"`
-	Tools         ToolsConfig         `toml:"tools"`
-	Sandbox       SandboxConfig       `toml:"sandbox"`
-	Eventbuf      EventbufConfig      `toml:"eventbuf"`
-	Review        ReviewConfig        `toml:"review"`
-	Pymodule      PymoduleConfig      `toml:"pymodule"`
-	Conversations ConversationsConfig `toml:"conversations"`
-	Providers     ProvidersConfig     `toml:"providers"`
+	Telemetry     telemetry.Config      `toml:"telemetry"`
+	MCPOAuth      mcpoauthconfig.Config `toml:"mcp_oauth"`
+	Database      DatabaseConfig        `toml:"database"`
+	Log           LogConfig             `toml:"log"`
+	Proxy         ProxyConfig           `toml:"proxy"`
+	Control       ControlConfig         `toml:"control"`
+	Executors     ExecutorsConfig       `toml:"executors"`
+	Debug         DebugConfig           `toml:"debug"`
+	Agents        AgentsConfig          `toml:"agents"`
+	Tools         ToolsConfig           `toml:"tools"`
+	Sandbox       SandboxConfig         `toml:"sandbox"`
+	Eventbuf      EventbufConfig        `toml:"eventbuf"`
+	Review        ReviewConfig          `toml:"review"`
+	Pymodule      PymoduleConfig        `toml:"pymodule"`
+	Conversations ConversationsConfig   `toml:"conversations"`
+	Providers     ProvidersConfig       `toml:"providers"`
 }
 
 type DatabaseConfig struct {
@@ -151,7 +151,7 @@ func (f File) Validate() error {
 	if _, err := f.Database.envValue(); err != nil {
 		return err
 	}
-	if _, err := f.MCPOAuth.Policy(); err != nil {
+	if _, err := f.MCPOAuth.Compile(); err != nil {
 		return err
 	}
 	return nil

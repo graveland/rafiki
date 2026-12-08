@@ -12,6 +12,7 @@ import (
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/mcpoauth"
+	"go.graveland.dev/rafiki/pkg/mcpoauthconfig"
 	"go.graveland.dev/rafiki/pkg/rafikidconfig"
 	"go.graveland.dev/rafiki/pkg/telemetry"
 )
@@ -99,7 +100,7 @@ allow_http_hosts = ["127.0.0.1"]
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	assert.NewCollecting(t).EqDeep(mcpoauth.Config{
+	assert.NewCollecting(t).EqDeep(mcpoauthconfig.Config{
 		AllowHosts:     []string{"127.0.0.1", "internal.example"},
 		AllowCIDRs:     []string{"10.0.0.0/8", "fd00::/8"},
 		AllowHTTPHosts: []string{"127.0.0.1"},
@@ -113,7 +114,7 @@ func TestMcpOAuthConfigDefaultsToEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	assert.NewCollecting(t).EqDeep(mcpoauth.Config{}, got.MCPOAuth, "no [mcp_oauth] section")
+	assert.NewCollecting(t).EqDeep(mcpoauthconfig.Config{}, got.MCPOAuth, "no [mcp_oauth] section")
 }
 
 // TestMcpOAuthConfigUnknownKeyFails keeps the decoder strict inside the section:
@@ -175,7 +176,7 @@ allow_http_hosts = ["::1"]
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	policy, err := got.MCPOAuth.Policy()
+	policy, err := mcpoauth.Config(got.MCPOAuth).Policy()
 	if err != nil {
 		t.Fatalf("Policy: %v", err)
 	}
@@ -193,7 +194,7 @@ allow_http_hosts = ["::1"]
 // TestMcpOAuthConfigPolicyIsPublicHTTPSOnly is the default's promise, checked
 // through the policy the daemon will actually use.
 func TestMcpOAuthConfigPolicyIsPublicHTTPSOnly(t *testing.T) {
-	policy, err := rafikidconfig.File{}.MCPOAuth.Policy()
+	policy, err := mcpoauth.Config(rafikidconfig.File{}.MCPOAuth).Policy()
 	if err != nil {
 		t.Fatalf("Policy: %v", err)
 	}

@@ -50,6 +50,9 @@ func serviceEnvFixture(t *testing.T) (home, envFile string) {
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	for _, name := range []string{paths.DaemonConfig, paths.EnvFile, paths.DB, paths.ProxyListen, paths.ProxyKinds, paths.URL, paths.DefaultModel, paths.Token, anthropicAPIKeyEnv, openrouterAPIKeyEnv} {
+		t.Setenv(name, "")
+	}
 	return home, filepath.Join(home, "config", "rafiki", "service.env")
 }
 
@@ -186,8 +189,7 @@ func TestCaptureDaemonEnv_PicksDaemonScopedVars(t *testing.T) {
 		"UNRELATED=x",
 	})
 	want := map[string]string{
-		"RAFIKI_SOCKET":        "/tmp/rafiki.sock",
-		"RAFIKI_DEFAULT_MODEL": "anthropic/opus-latest",
+		"RAFIKI_SOCKET": "/tmp/rafiki.sock",
 	}
 	assert.NewCollecting(t).True(maps.Equal(got, want), "got %v, want %v", got, want)
 }
@@ -202,21 +204,6 @@ func TestCaptureDaemonEnv_ExcludesChildID(t *testing.T) {
 	}
 	_, ok := secret["RAFIKI_CHILD_ID"]
 	assert.NewCollecting(t).False(ok, "RAFIKI_CHILD_ID was captured into service.env")
-}
-
-// The regression this whole change exists for. A DSN carries a password and
-// unit files are 0644, so RAFIKI_DB must be routed to service.env — which the
-// list it used to sit in already said, about the API keys, while capturing it.
-func TestCaptureDaemonEnv_RoutesTheDSNToSecrets(t *testing.T) {
-	c := assert.NewCollecting(t)
-	unit, secret, _ := captureDaemonEnv([]string{
-		"RAFIKI_DB=postgres://u:hunter2@localhost/rafiki",
-		"RAFIKI_DEFAULT_MODEL=anthropic/opus-latest",
-	})
-	_, ok := unit["RAFIKI_DB"]
-	c.False(ok, "RAFIKI_DB was captured into the world-readable unit")
-	c.Eq("postgres://u:hunter2@localhost/rafiki", secret["RAFIKI_DB"], "secret[RAFIKI_DB]")
-	c.Eq("anthropic/opus-latest", unit["RAFIKI_DEFAULT_MODEL"], "a non-secret variable stopped reaching the unit")
 }
 
 // Credentials and tokens all take the same route.
@@ -239,9 +226,9 @@ func TestCaptureDaemonEnv_RoutesCredentialsToSecrets(t *testing.T) {
 // rather than skipped.
 func TestCaptureDaemonEnv_SecretsAreNotNewlineRestricted(t *testing.T) {
 	c := assert.NewCollecting(t)
-	_, secret, skipped := captureDaemonEnv([]string{"RAFIKI_DB=postgres://u@h/db\n"})
+	_, secret, skipped := captureDaemonEnv([]string{"RAFIKI_TOKEN=token\n"})
 	c.Empty(skipped, "skipped")
-	c.NotEq("", secret["RAFIKI_DB"], "a secret with a newline was dropped")
+	c.NotEq("", secret[paths.Token], "a secret with a newline was dropped")
 }
 
 // RAFIKI_ENV_FILE is a path override for paths.ServiceEnvFile, not a secret,
@@ -257,28 +244,11 @@ func TestCaptureDaemonEnv_CapturesEnvFileOverrideIntoTheUnit(t *testing.T) {
 	c.False(ok, "RAFIKI_ENV_FILE was treated as a credential")
 }
 
-// RAFIKI_PROXY_LISTEN is an address, not a secret, so it belongs in the unit —
-// and until now install could not carry it across a reinstall at all.
-func TestCaptureDaemonEnv_CapturesProxyListenIntoTheUnit(t *testing.T) {
-	c := assert.NewCollecting(t)
-	unit, secret, _ := captureDaemonEnv([]string{"RAFIKI_PROXY_LISTEN=127.0.0.1:8035"})
-	c.Eq("127.0.0.1:8035", unit["RAFIKI_PROXY_LISTEN"], "unit[RAFIKI_PROXY_LISTEN]")
-	_, ok := secret["RAFIKI_PROXY_LISTEN"]
-	c.False(ok, "an address was treated as a credential")
-}
-
-// An empty value is not the same as an absent one: writing RAFIKI_DB=""
-// would turn a missing export into a configured-but-broken DSN. The rule
-// applies to both destinations, so both a secret (RAFIKI_DB) and a unit var
-// (RAFIKI_SOCKET) are exercised here — a regression that let an empty value
-// through to just one of the two maps would otherwise go undetected.
 func TestCaptureDaemonEnv_SkipsEmpty(t *testing.T) {
-	unit, secret, _ := captureDaemonEnv([]string{"RAFIKI_DB=", "RAFIKI_SOCKET="})
-	if _, ok := secret["RAFIKI_DB"]; ok {
-		t.Error("an empty secret value was captured")
+	unit, secret, _ := captureDaemonEnv([]string{"RAFIKI_TOKEN=", "RAFIKI_SOCKET="})
+	if len(secret) != 0 || len(unit) != 0 {
+		t.Fatal("empty variables were captured")
 	}
-	_, ok := unit["RAFIKI_SOCKET"]
-	assert.NewCollecting(t).False(ok, "an empty unit value was captured")
 }
 
 func TestSortedEnv_IsDeterministic(t *testing.T) {
@@ -333,22 +303,22 @@ func TestServiceTailIsRegistered(t *testing.T) {
 func TestInstallReport_ListsEachDestination(t *testing.T) {
 	c := assert.NewCollecting(t)
 	spec := serviceSpec{
-		ExtraEnv:  map[string]string{"RAFIKI_PROXY_KINDS": "pi,claude"},
-		SecretEnv: map[string]string{"RAFIKI_DB": "postgres://u@h/db", "ANTHROPIC_API_KEY": "sk-ant"},
+		ExtraEnv:  map[string]string{"RAFIKI_SOCKET": "pi,claude"},
+		SecretEnv: map[string]string{"OPENROUTER_API_KEY": "sk-or", "ANTHROPIC_API_KEY": "sk-ant"},
 	}
 	res := paths.MergeResult{
-		Added:    []string{"ANTHROPIC_API_KEY", "RAFIKI_DB"},
+		Added:    []string{"ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"},
 		Existing: []string{"RAFIKI_SAMPLE_SECRET"},
 		Defined:  []string{"RAFIKI_SAMPLE_SECRET"},
 	}
 
 	out := installReport(spec, "/cfg/service.env", res, nil)
 
-	for _, want := range []string{"RAFIKI_PROXY_KINDS", "ANTHROPIC_API_KEY", "RAFIKI_DB", "RAFIKI_SAMPLE_SECRET", "/cfg/service.env"} {
+	for _, want := range []string{"RAFIKI_SOCKET", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "RAFIKI_SAMPLE_SECRET", "/cfg/service.env"} {
 		c.StrContains(out, want, "report does not mention")
 	}
 	// The secret's VALUE must never be printed to a terminal or a scrollback.
-	for _, secret := range []string{"postgres://u@h/db", "sk-ant"} {
+	for _, secret := range []string{"sk-or", "sk-ant"} {
 		c.NotStrContains(out, secret, "report leaked a secret value")
 	}
 }
@@ -357,12 +327,12 @@ func TestInstallReport_ListsEachDestination(t *testing.T) {
 // exported, which is the confusing outcome this whole command exists to avoid.
 func TestInstallReport_FlagsAConflictingValue(t *testing.T) {
 	c := assert.NewCollecting(t)
-	spec := serviceSpec{SecretEnv: map[string]string{"RAFIKI_DB": "postgres://new@h/db"}}
-	res := paths.MergeResult{Conflict: []string{"RAFIKI_DB"}, Defined: []string{"RAFIKI_DB"}}
+	spec := serviceSpec{SecretEnv: map[string]string{"OPENROUTER_API_KEY": "sk-new"}}
+	res := paths.MergeResult{Conflict: []string{"OPENROUTER_API_KEY"}, Defined: []string{"OPENROUTER_API_KEY"}}
 
 	out := installReport(spec, "/cfg/service.env", res, nil)
 
-	c.Require().StrContains(out, "RAFIKI_DB", "report does not mention the conflicting key:\n")
+	c.Require().StrContains(out, "OPENROUTER_API_KEY", "report does not mention the conflicting key:\n")
 	c.StrContains(out, "differs", "report does not say the file's value differs from this shell's:\n")
 }
 
@@ -370,25 +340,25 @@ func TestInstallReport_FlagsAConflictingValue(t *testing.T) {
 // anywhere. A DSN already in service.env is not a problem to warn about.
 func TestInstallReport_NoDSNWarningWhenTheFileAlreadyHasOne(t *testing.T) {
 	spec := serviceSpec{SecretEnv: map[string]string{}} // nothing in this shell
-	res := paths.MergeResult{Defined: []string{"RAFIKI_DB"}}
+	res := paths.MergeResult{Defined: []string{paths.DB}}
 
-	assert.NewCollecting(t).NotStrContains(installReport(spec, "/cfg/service.env", res, nil), "in-memory", "warned about a missing DSN that service.env already defines:\n")
+	assert.NewCollecting(t).NotStrContains(installReport(spec, "/cfg/service.env", res, nil), "No database configured", "warned about a missing DSN that service.env already defines:\n")
 }
 
 func TestInstallReport_WarnsWhenNoDSNAnywhere(t *testing.T) {
 	out := installReport(serviceSpec{SecretEnv: map[string]string{}}, "/cfg/service.env", paths.MergeResult{}, nil)
-	assert.NewCollecting(t).StrContains(out, "in-memory", "no missing-DSN warning when neither the shell nor the file has one:\n")
+	assert.NewCollecting(t).StrContains(out, "No database configured", "no missing-DSN warning when neither the shell nor the file has one:\n")
 }
 
 // A service.env write failure must be loud but must not look like the install
 // itself failed — by then the unit is written and the service is running.
 func TestInstallReport_SurfacesAMergeError(t *testing.T) {
 	c := assert.NewCollecting(t)
-	spec := serviceSpec{SecretEnv: map[string]string{"RAFIKI_DB": "postgres://u@h/db"}}
+	spec := serviceSpec{SecretEnv: map[string]string{"OPENROUTER_API_KEY": "sk-or"}}
 	out := installReport(spec, "/cfg/service.env", paths.MergeResult{}, errors.New("permission denied"))
 
 	c.StrContains(out, "permission denied", "report does not surface the write error:\n")
-	c.StrContains(out, "RAFIKI_DB", "report does not name what failed to reach the file:\n")
+	c.StrContains(out, "OPENROUTER_API_KEY", "report does not name what failed to reach the file:\n")
 }
 
 // MergeEnvFile categorizes into Added/Existing/Conflict BEFORE it ever attempts
@@ -401,10 +371,10 @@ func TestInstallReport_SurfacesAMergeError(t *testing.T) {
 func TestInstallReport_MergeErrorOnlyNamesTheKeysThatFailed(t *testing.T) {
 	c := assert.NewCollecting(t)
 	spec := serviceSpec{SecretEnv: map[string]string{
-		"RAFIKI_DB":    "postgres://u@h/db",
-		"RAFIKI_TOKEN": "tok",
+		"OPENROUTER_API_KEY": "sk-or",
+		"RAFIKI_TOKEN":       "tok",
 	}}
-	res := paths.MergeResult{Existing: []string{"RAFIKI_TOKEN"}, Added: []string{"RAFIKI_DB"}}
+	res := paths.MergeResult{Existing: []string{"RAFIKI_TOKEN"}, Added: []string{"OPENROUTER_API_KEY"}}
 
 	out := installReport(spec, "/cfg/service.env", res, errors.New("disk full"))
 
@@ -415,7 +385,7 @@ func TestInstallReport_MergeErrorOnlyNamesTheKeysThatFailed(t *testing.T) {
 		}
 	}
 	c.Require().NotEq("", failedLine, "no failed-keys line in report:\n%s", out)
-	c.StrContains(failedLine, "RAFIKI_DB", "failed-keys line does not name the key that actually failed to write:\n")
+	c.StrContains(failedLine, "OPENROUTER_API_KEY", "failed-keys line does not name the key that actually failed to write:\n")
 	c.NotStrContains(failedLine, "RAFIKI_TOKEN", "failed-keys line wrongly claims an already-persisted key failed to reach the file:\n")
 }
 
@@ -424,8 +394,7 @@ func TestInstallReport_MergeErrorOnlyNamesTheKeysThatFailed(t *testing.T) {
 // immediately, and the daemon reads service.env exactly once, at startup. If
 // runServiceInstall merged secrets into service.env AFTER calling b.Install,
 // a freshly installed daemon on a clean machine would read the file before
-// this call ever wrote it and come up with no DSN — in-memory conversations,
-// no per-turn cost — until the next restart. This stubs runOSCmd (the seam
+// this call ever wrote it and fail to start without a database. This stubs runOSCmd (the seam
 // every backend's Install uses to actually start the daemon) and checks that
 // by the time ANY such command runs, service.env already holds the secret.
 func TestRunServiceInstall_WritesSecretsBeforeStartingTheDaemon(t *testing.T) {
@@ -496,7 +465,7 @@ func TestRunServiceInstall_PrintsReportEvenWhenInstallFails(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
 	t.Setenv("RAFIKI_ENV_FILE", "")
-	t.Setenv("RAFIKI_DB", "postgres://u:hunter2@localhost/rafiki")
+	t.Setenv(openrouterAPIKeyEnv, "hunter2")
 
 	orig := runOSCmd
 	defer func() { runOSCmd = orig }()
@@ -531,17 +500,14 @@ func TestRunServiceInstall_PrintsReportEvenWhenInstallFails(t *testing.T) {
 	out := buf.String()
 
 	c.Require().Error(installErr, "runServiceInstall: got nil error, want a failure — every launchctl/systemctl call was stubbed to fail")
-	c.StrContains(out, "RAFIKI_DB", "installReport output did not reach the operator on the Install-failure path:\n")
+	c.StrContains(out, openrouterAPIKeyEnv, "installReport output did not reach the operator on the Install-failure path:\n")
 	c.NotStrContains(out, "hunter2", "report leaked a secret VALUE, not just its name")
 	c.NotStrContains(out, "rafiki service installed", "success banner printed despite Install failing")
 }
 
 // ─── installDaemonService (the setup-facing seam) ───────────────────────────────
 
-// `rafiki setup` writes every daemon setting to service.env itself, so its
-// install must not depend on the invoking shell at all: with CaptureShellEnv
-// unset, a RAFIKI_DB and RAFIKI_PROXY_LISTEN exported in the shell must reach
-// neither the unit nor service.env.
+// With shell capture off, only config path overrides reach the unit.
 func TestInstallDaemonServiceWithoutShellEnvCapturesNothing(t *testing.T) {
 	c := assert.NewCollecting(t)
 	home, envFile := serviceEnvFixture(t)
@@ -559,45 +525,83 @@ func TestInstallDaemonServiceWithoutShellEnvCapturesNothing(t *testing.T) {
 	}, &out)
 	c.Require().NoError(err, "installDaemonService")
 
-	c.Empty(fb.installed.ExtraEnv, "ExtraEnv captured from the shell despite CaptureShellEnv=false")
+	c.EqDeep(map[string]string{"XDG_CONFIG_HOME": os.Getenv("XDG_CONFIG_HOME")}, fb.installed.ExtraEnv)
 	c.Empty(fb.installed.SecretEnv, "SecretEnv captured from the shell despite CaptureShellEnv=false")
 	if _, statErr := os.Stat(envFile); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Errorf("service.env was created with CaptureShellEnv=false: stat err = %v", statErr)
 	}
 }
 
-// With CaptureShellEnv the install behaves exactly as `rafiki service install`
-// always has: the address lands in the unit, the DSN in service.env.
-func TestInstallDaemonServiceWithShellEnvMatchesOldBehaviour(t *testing.T) {
-	c := assert.NewCollecting(t)
+func TestInstallDaemonServiceRecordsShellSettingsInTOML(t *testing.T) {
+	c := assert.NewAborting(t)
 	home, envFile := serviceEnvFixture(t)
-	t.Setenv("RAFIKI_ENV_FILE", "")
-	t.Setenv("RAFIKI_DB", "postgres://u:hunter2@localhost/rafiki")
-	t.Setenv("RAFIKI_PROXY_LISTEN", "127.0.0.1:1")
+	t.Setenv(paths.EnvFile, "")
+	want := map[string]string{
+		paths.DB:           "postgres://u@localhost/rafiki",
+		paths.ProxyListen:  "127.0.0.1:1",
+		paths.ProxyKinds:   "claude,fundi",
+		paths.URL:          "https://rafiki.example.test",
+		paths.DefaultModel: "some/model",
+	}
+	for key, value := range want {
+		t.Setenv(key, value)
+	}
+	t.Setenv(paths.DB, "postgres://u:hunter2@localhost/rafiki")
+	_, err := paths.SetEnvFile(envFile, want, "legacy settings")
+	c.NoError(err)
 
 	fb := &fakeServiceBackend{}
 	stubServiceBackend(t, fb)
-
 	var out bytes.Buffer
-	err := installDaemonService(daemonServiceOptions{
-		DaemonBinary:    writeFakeDaemonBinary(t, home),
-		PathEnv:         "/usr/bin",
-		CaptureShellEnv: true,
-	}, &out)
-	c.Require().NoError(err, "installDaemonService")
-
-	c.Eq("127.0.0.1:1", fb.installed.ExtraEnv["RAFIKI_PROXY_LISTEN"], "RAFIKI_PROXY_LISTEN did not reach the unit")
-	if _, ok := fb.installed.ExtraEnv["RAFIKI_DB"]; ok {
-		t.Error("RAFIKI_DB was baked into the world-readable unit")
+	c.NoError(installDaemonService(daemonServiceOptions{
+		DaemonBinary: writeFakeDaemonBinary(t, home), CaptureShellEnv: true,
+	}, &out))
+	for key, value := range want {
+		c.Eq(value, daemonConfigValues(t, key)[key])
+		_, baked := fb.installed.ExtraEnv[key]
+		c.False(baked, "%s appeared in the unit", key)
 	}
-	got, readErr := os.ReadFile(envFile)
-	c.Require().NoError(readErr, "service.env was not written")
-	c.StrContains(string(got), "RAFIKI_DB", "service.env does not hold the DSN")
+	got, err := readEnvFile(envFile)
+	c.NoError(err)
+	c.EqDeep(map[string]string{"PGPASSWORD": "hunter2"}, got)
+	c.NotStrContains(out.String(), "No database configured")
+}
+
+func TestInstallDaemonServiceConflictDoesNotWrite(t *testing.T) {
+	for _, tc := range []struct{ env, existing, shell, key, a, b string }{
+		{paths.DefaultModel, "old/model", "new/model", "proxy.default_model", "old/model", "new/model"},
+		{paths.DB, "postgres://u@old/db", "postgres://u:hunter2@new/db", "database.dsn", "postgres://u@old/db", "postgres://u@new/db"},
+	} {
+		t.Run(tc.env, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			home, envFile := serviceEnvFixture(t)
+			if tc.env == paths.DB {
+				c.NoError(setDaemonDB(tc.existing))
+			} else {
+				c.NoError(setDaemonSetting(tc.env, tc.existing))
+			}
+			t.Setenv(tc.env, tc.shell)
+			t.Setenv(paths.ProxyListen, ":8036")
+			fb := &fakeServiceBackend{}
+			stubServiceBackend(t, fb)
+			err := installDaemonService(daemonServiceOptions{
+				DaemonBinary: writeFakeDaemonBinary(t, home), CaptureShellEnv: true,
+			}, io.Discard)
+			c.Error(err)
+			for _, part := range []string{tc.key, tc.a, tc.b, "edit rafikid.toml", "unset " + tc.env} {
+				c.StrContains(err.Error(), part)
+			}
+			c.NotStrContains(err.Error(), "hunter2")
+			c.Eq("", fb.installed.DaemonBinary, "the service backend ran despite conflict")
+			c.Eq("", daemonConfigValues(t, paths.ProxyListen)[paths.ProxyListen])
+			_, statErr := os.Stat(envFile)
+			c.True(errors.Is(statErr, fs.ErrNotExist))
+		})
+	}
 }
 
 // RAFIKI_ENV_FILE is a path override, not a credential, and stays in the unit
-// even without shell capture — otherwise the daemon would resolve the default
-// service.env while setup wrote the custom path. See unitEnvVars' doc comment.
+// even without shell capture so the daemon can open the same service.env.
 func TestInstallDaemonServiceKeepsEnvFileOverride(t *testing.T) {
 	c := assert.NewCollecting(t)
 	home, _ := serviceEnvFixture(t)
@@ -636,10 +640,7 @@ func TestBuildPathEnvNoPiWarning(t *testing.T) {
 	c.NotStrContains(buf.String(), "pi", "buildPathEnv still warns about the retired `pi` kind:\n%s", buf.String())
 }
 
-// `rafiki setup` writes RAFIKI_DB to service.env itself and installs the daemon
-// with CaptureShellEnv=false, so no merge runs and res.Defined is empty. The
-// missing-DSN warning must read the file directly or it fires falsely on the one
-// install path that always has a DSN.
+// Legacy service.env can still supply RAFIKI_DB without shell capture.
 func TestInstallDaemonServiceNoWarningWhenEnvFileHasDSN(t *testing.T) {
 	c := assert.NewCollecting(t)
 	home, envFile := serviceEnvFixture(t)
@@ -657,7 +658,7 @@ func TestInstallDaemonServiceNoWarningWhenEnvFileHasDSN(t *testing.T) {
 		PathEnv:      "/usr/bin",
 	}, &out)
 	c.Require().NoError(err, "installDaemonService")
-	c.NotStrContains(out.String(), "in-memory", "warned about a DSN that service.env already defines:\n%s", out.String())
+	c.NotStrContains(out.String(), "No database configured", "warned about a DSN that service.env already defines:\n%s", out.String())
 }
 
 // The other half: when neither the shell nor service.env has the DSN, the
@@ -677,7 +678,7 @@ func TestInstallDaemonServiceWarnsWhenNoDSNAnywhere(t *testing.T) {
 		PathEnv:      "/usr/bin",
 	}, &out)
 	c.Require().NoError(err, "installDaemonService")
-	c.StrContains(out.String(), "in-memory", "no missing-DSN warning when neither the shell nor the file has it:\n%s", out.String())
+	c.StrContains(out.String(), "No database configured", "no missing-DSN warning when neither the shell nor the file has it:\n%s", out.String())
 }
 
 // ─── setup-facing service helpers ──────────────────────────────────────────────

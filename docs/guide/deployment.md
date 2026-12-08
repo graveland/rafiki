@@ -43,6 +43,14 @@ environment takes precedence over `service.env`, then `rafikid.toml`, then
 the reader's default. Keep credentials such as `PGPASSWORD` in the process
 environment or `service.env`, never in TOML.
 
+`rafiki service install` records exported `RAFIKI_DB`, `RAFIKI_PROXY_LISTEN`,
+`RAFIKI_PROXY_KINDS`, `RAFIKI_URL`, and `RAFIKI_DEFAULT_MODEL` in TOML. An
+external DSN's password goes to `service.env` as `PGPASSWORD`. A conflict
+with an existing TOML value stops the install before the unit is rewritten;
+edit `rafikid.toml` or unset the conflicting shell variable. An existing unit
+can still override TOML with settings baked into that unit. Before reinstalling,
+record any values you want to keep in TOML.
+
 Run `rafikid config show` (`-j` for JSON) to inspect values and their sources
 without printing credentials. Run `rafikid config migrate` to move registered
 settings out of `service.env`; if values conflict, resolve the differences and

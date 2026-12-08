@@ -55,7 +55,8 @@ runtime requires on `PATH`). Docker (or OrbStack) is needed only for the
    `rafiki-pg` Docker container (`--db-mode managed`), or `--dsn` for a
    bring-your-own postgres. A saved answer is replayed, so an existing install
    keeps the mode it was set up with, and a `RAFIKI_DB` already in `service.env`
-   is adopted rather than replaced by the default. A bring-your-own database
+   or a connection in `rafikid.toml` is adopted rather than replaced by the
+   default. A bring-your-own database
    needs `vector` and `pg_textsearch` created BEFORE this migrate — see
    [Deploying rafiki for real](deployment.md#postgresql).
 4. Migrate the schema.
@@ -260,8 +261,9 @@ interrupted restore, not a fresh install. Deal with both by hand before
 starting again.
 
 **Re-running.** Setup is safe to re-run: answers are saved in
-`~/.config/rafiki/install.toml`, with secrets (the database DSN and your API
-keys) in `service.env`/`executor.env` (0600). `rafiki setup --non-interactive`
+`~/.config/rafiki/install.toml`. Setup records the database mode, password-free
+DSN, and proxy listener in `rafikid.toml`. Secrets, including `PGPASSWORD` and
+provider keys, stay in `service.env`/`executor.env` (0600). `rafiki setup --non-interactive`
 replays it with no prompts; without a terminal, setup refuses to run unless that
 flag is given.
 

@@ -208,6 +208,8 @@ func newSetupFixture(t *testing.T) *setupFixture {
 	// Use isolateProfiles' scratch XDG config. Blank the override so the
 	// default fixture tests implicit setup without touching a real registry.
 	t.Setenv(paths.Providers, "")
+	t.Setenv(paths.DaemonConfig, "")
+	t.Setenv(paths.EnvFile, "")
 	// A key exported in the developer's shell is ADOPTED into service.env (the
 	// daemon's real precedence puts the environment above the file), which would
 	// make every seeded fixture depend on that shell. Empty it: no value is not
@@ -268,11 +270,9 @@ func newSetupFixture(t *testing.T) *setupFixture {
 		Daemon:   installstate.Daemon{Expose: &no},
 		Identity: installstate.Identity{User: "bob", Profile: "default"},
 	}), "installstate.Save")
-	f.seedServiceEnv(map[string]string{
-		"RAFIKI_DB":           constSetupDSN,
-		"RAFIKI_PROXY_LISTEN": setupProxyListenLoopback,
-		secretbox.EnvKey:      constSetupSecretsKey,
-	})
+	c.NoError(setDaemonDB(constSetupDSN))
+	c.NoError(setDaemonSetting(paths.ProxyListen, setupProxyListenLoopback))
+	f.seedServiceEnv(map[string]string{secretbox.EnvKey: constSetupSecretsKey, "PGPASSWORD": "secretpw"})
 	f.seedProfile("default", "sk-live")
 
 	// The happy subprocess answers: no scripted docker run, a successful
@@ -533,7 +533,7 @@ func TestSetupExposeDefaultsToLoopback(t *testing.T) {
 	f.seedServiceEnv(map[string]string{"RAFIKI_DB": constSetupDSN})
 
 	c.NoError(f.runSetup(), "setup")
-	c.StrContains(f.serviceEnvBytes(), "RAFIKI_PROXY_LISTEN=\"127.0.0.1:8035\"", "the default bind must be loopback:\n")
+	c.Eq(setupProxyListenLoopback, daemonConfigValues(t, paths.ProxyListen)[paths.ProxyListen])
 	c.NotStrContains(f.out.String(), "cleartext", "a loopback bind must not warn about cleartext:\n")
 }
 
@@ -546,7 +546,7 @@ func TestSetupExposeWarnsCleartext(t *testing.T) {
 	f.setFlag("non-interactive", "true")
 
 	c.NoError(f.runSetup(), "setup --expose")
-	c.StrContains(f.serviceEnvBytes(), "RAFIKI_PROXY_LISTEN=\":8035\"", "an exposed bind must be all-interfaces:\n")
+	c.Eq(setupProxyListenAll, daemonConfigValues(t, paths.ProxyListen)[paths.ProxyListen])
 	c.StrContains(f.out.String(), "cleartext", "exposing without the cleartext warning:\n")
 }
 
@@ -581,6 +581,7 @@ func TestSetupTokenNeverPrinted(t *testing.T) {
 func TestSetupIdentityDSNNotInArgv(t *testing.T) {
 	c := assert.NewAborting(t)
 	f := newSetupFixture(t)
+	f.seedServiceEnv(map[string]string{paths.DB: constSetupDSN})
 	f.seedProfile("default", "")
 	f.run.script([]string{f.rafikid, "user", "create", "bob", "--admin", "--token"},
 		"username: bob\ntoken: sk-created\n")
@@ -685,7 +686,7 @@ func TestSetupProvidersChangeRestartsDaemon(t *testing.T) {
 
 // TestSetupInstallCapturesShellDaemonEnv: launchd and systemd run the daemon
 // without a login shell, so a fresh service install carries the invoking shell's
-// daemon settings into the unit, while setup's own service.env answers stay.
+// daemon settings into TOML while keeping setup's explicit database answer.
 func TestSetupInstallCapturesShellDaemonEnv(t *testing.T) {
 	c := assert.NewAborting(t)
 	f := newSetupFixture(t)
@@ -695,10 +696,13 @@ func TestSetupInstallCapturesShellDaemonEnv(t *testing.T) {
 
 	c.NoError(f.runSetup(), "setup")
 
-	c.Eq("some/model", f.fb.installed.ExtraEnv["RAFIKI_DEFAULT_MODEL"])
+	c.Eq("some/model", daemonConfigValues(t, paths.DefaultModel)[paths.DefaultModel])
+	c.Eq("", f.fb.installed.ExtraEnv[paths.DefaultModel])
 	vars, err := readEnvFile(paths.ServiceEnvFile())
 	c.NoError(err, "readEnvFile")
-	c.Eq(constSetupDSN, vars["RAFIKI_DB"])
+	c.Eq("", vars[paths.DB])
+	c.Eq("secretpw", vars["PGPASSWORD"])
+	c.Eq("postgres://postgres@127.0.0.1:5432/rafiki?sslmode=disable", daemonConfigValues(t, paths.DB)[paths.DB])
 }
 
 // TestSetupReinstallsServicePointingAtAnotherBinary: an installed unit whose
@@ -714,7 +718,8 @@ func TestSetupReinstallsServicePointingAtAnotherBinary(t *testing.T) {
 	c.NoError(f.runSetup(), "setup")
 
 	c.Eq(f.rafikid, f.fb.installed.DaemonBinary)
-	c.Eq("some/model", f.fb.installed.ExtraEnv["RAFIKI_DEFAULT_MODEL"])
+	c.Eq("some/model", daemonConfigValues(t, paths.DefaultModel)[paths.DefaultModel])
+	c.Eq("", f.fb.installed.ExtraEnv[paths.DefaultModel])
 }
 
 // TestSetupLeavesServiceOnCurrentBinaryAlone: a unit already pointing at this

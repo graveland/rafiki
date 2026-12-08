@@ -195,6 +195,10 @@ func TestRenderUnit_NeverContainsADSN(t *testing.T) {
 	unit, secret, _ := captureDaemonEnv([]string{
 		"RAFIKI_DB=postgres://u:hunter2@localhost/rafiki",
 		"RAFIKI_DEFAULT_MODEL=anthropic/opus-latest",
+		"RAFIKI_PROXY_LISTEN=:8035",
+		"RAFIKI_PROXY_KINDS=claude,fundi",
+		"RAFIKI_URL=https://example.test",
+		"RAFIKI_SOCKET=/tmp/test.sock",
 	})
 	out, err := renderServiceConfig(serviceSpec{
 		DaemonBinary: "/usr/local/bin/rafikid",
@@ -207,12 +211,12 @@ func TestRenderUnit_NeverContainsADSN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderServiceConfig: %v", err)
 	}
-	for _, forbidden := range []string{"hunter2", "postgres://", "RAFIKI_DB"} {
+	for _, forbidden := range []string{"hunter2", "postgres://", "RAFIKI_DB", "RAFIKI_DEFAULT_MODEL", "RAFIKI_PROXY_LISTEN", "RAFIKI_PROXY_KINDS", "RAFIKI_URL"} {
 		if strings.Contains(out, forbidden) {
 			t.Errorf("rendered unit contains %q:\n%s", forbidden, out)
 		}
 	}
-	if !strings.Contains(out, "RAFIKI_DEFAULT_MODEL") {
+	if !strings.Contains(out, "RAFIKI_SOCKET") {
 		t.Error("a non-secret variable stopped being baked into the unit")
 	}
 }
