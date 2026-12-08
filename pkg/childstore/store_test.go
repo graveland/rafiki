@@ -189,28 +189,6 @@ func TestStore_ListSortedByStartedAtDesc(t *testing.T) {
 	}
 }
 
-func TestStore_SetMaxCost(t *testing.T) {
-	c := assert.NewAborting(t)
-	s := childstore.New()
-	s.Insert(newSess("c_1", "a", "/x"))
-
-	c.NoError(s.SetMaxCost("c_1", 12.5), "SetMaxCost")
-	snap, _ := s.Get("c_1")
-	c.Eq(12.5, snap.MaxCost, "MaxCost")
-
-	// 0 means unlimited, same convention as every other MaxCost write in
-	// this codebase — confirm it round-trips, not just non-zero values.
-	c.NoError(s.SetMaxCost("c_1", 0), "SetMaxCost(0)")
-	snap, _ = s.Get("c_1")
-	c.Eq(0, snap.MaxCost, "MaxCost")
-}
-
-func TestStore_SetMaxCost_NotFound(t *testing.T) {
-	s := childstore.New()
-	err := s.SetMaxCost("missing", 5.0)
-	assert.NewAborting(t).False(err != childstore.ErrNotFound, "SetMaxCost on missing id: got %v, want ErrNotFound", err)
-}
-
 // TestSetBudgetAppliesOnlyGivenFields pins the partial-update contract: a nil
 // field is left exactly as stored, and an explicit zero is a real value on
 // both (0 cost is unlimited, 0 children is "may not spawn").

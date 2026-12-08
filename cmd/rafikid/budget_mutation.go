@@ -44,6 +44,10 @@ import (
 // nothing else, and a spawn applies no ancestor-room clamp either
 // (grantedChildren), so a raised child can grow its parent's subtree past the
 // parent's cap. That is the same property a spawn-time grant already has.
+//
+// Authority is checked per call, not held as a lock: a parent agent can raise
+// its DIRECT child's max_children back after an operator lowered it (for
+// example from 0 to any value), with no bound.
 func (c *Controller) SetChildBudget(ctx context.Context, callerChildID, childID string, change protocol.BudgetChange) error {
 	if err := validateBudgetChange(change); err != nil {
 		return err

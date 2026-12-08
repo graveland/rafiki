@@ -208,15 +208,6 @@ func (s *Store) SetStatus(id string, newStatus protocol.Status) (prev protocol.S
 	return prev, true
 }
 
-// SetMaxCost changes id's stored budget. 0 means unlimited, matching every
-// other MaxCost convention in this package (Session.MaxCost, and
-// grantedCost in cmd/rafikid). MaxCost is not an indexed field (unlike Name,
-// Cwd, Status), so this needs no pivot pattern the way Rename/SetStatus do —
-// Update's lock-and-mutate is sufficient.
-func (s *Store) SetMaxCost(id string, maxCost float64) error {
-	return s.Update(id, func(sess *Session) { sess.MaxCost = maxCost })
-}
-
 // SetBudget applies both budget fields under one Update, so a reader never
 // sees a half-applied change. A nil field is left as stored.
 func (s *Store) SetBudget(id string, maxCost *float64, maxChildren *int) error {
@@ -232,7 +223,7 @@ func (s *Store) SetBudget(id string, maxCost *float64, maxChildren *int) error {
 
 // SetRouting replaces id's stored routing spec with the canonical form after a
 // steering merge (routing.Spec.String()). Routing is not an indexed field, so
-// Update's lock-and-mutate is sufficient — the same shape as SetMaxCost. The
+// Update's lock-and-mutate is sufficient — the same shape as SetBudget. The
 // caller has already merged and validated the spec; the store only records it.
 func (s *Store) SetRouting(id, routing string) error {
 	return s.Update(id, func(sess *Session) { sess.Routing = routing })

@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -65,6 +66,12 @@ func runBudgetSet(cmd *cobra.Command, args []string) error {
 	}
 	if childrenChanged && maxChildren < 0 {
 		return fmt.Errorf("--max-children cannot be negative")
+	}
+	// Narrowing an int above MaxInt32 would wrap: 0 for 4294967296 (a valid
+	// "may not spawn") and a negative value for 2147483648. Refuse it here,
+	// before the round trip, naming the column's bound.
+	if childrenChanged && maxChildren > math.MaxInt32 {
+		return fmt.Errorf("--max-children cannot exceed %d", math.MaxInt32)
 	}
 
 	ep, err := newConnectEndpoint(cmd)

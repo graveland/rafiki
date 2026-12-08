@@ -180,3 +180,23 @@ func TestBudgetSetUnlimitedWithAmountIsRefused(t *testing.T) {
 	c.StrContains(err.Error(), "--unlimited and an amount are exclusive", "error")
 	c.Empty(stub.setBudgetRequests(), "SetBudget reached the daemon")
 }
+
+// A cap above the stored 32-bit column would wrap on the narrowing cast
+// (4294967296 would become 0, a valid "may not spawn"), so it is refused before
+// any network call. The largest in-bound value still reaches the wire.
+func TestBudgetSetRejectsChildrenBeyondInt32(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := newBudgetHarness(t)
+
+	err := runBudgetSetCmd(t, "c_kid", "--max-children", "4294967296")
+	c.Error(err, "a --max-children above MaxInt32")
+	c.StrContains(err.Error(), "2147483647", "error must name the limit")
+	c.Empty(stub.setBudgetRequests(), "SetBudget reached the daemon")
+
+	// Positive control: the boundary itself is accepted and sent verbatim.
+	c.Require().NoError(runBudgetSetCmd(t, "c_kid", "--max-children", "2147483647"), "budget set at MaxInt32")
+	reqs := stub.setBudgetRequests()
+	c.Require().Len(reqs, 1, "SetBudget requests")
+	c.NotNil(reqs[0].MaxChildren, "max_children")
+	c.Eq(int32(2147483647), reqs[0].GetMaxChildren(), "max_children")
+}

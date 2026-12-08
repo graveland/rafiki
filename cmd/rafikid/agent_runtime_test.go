@@ -775,6 +775,7 @@ func TestAgentRunnerCurrentMaxCostReadsLiveStoreValue(t *testing.T) {
 
 	// Mutate the store directly, the way Controller.SetChildBudget does —
 	// the accessor must see it immediately, with nothing rebuilt.
-	ck.Require().NoError(c.st.SetMaxCost("c_live_budget", 500.00))
+	cost := 500.00
+	ck.Require().NoError(c.st.SetBudget("c_live_budget", &cost, nil))
 	ck.Eq(500.00, ro.CurrentMaxCost(), "CurrentMaxCost() after a store update")
 }
