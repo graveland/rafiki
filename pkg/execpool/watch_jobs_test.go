@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -207,6 +209,111 @@ func TestWatchJobsResubscribesAfterStreamEnds(t *testing.T) {
 	ck.Eq(2, fake.subscriptionCount(), "exactly one resubscription")
 }
 
+type watchJobsFailFirstOpen struct {
+	executorpbconnect.ExecutorServiceClient
+	failed bool
+}
+
+func (c *watchJobsFailFirstOpen) WatchJobs(ctx context.Context, req *connect.Request[executorpb.WatchJobsRequest]) (*connect.ServerStreamForClient[executorpb.WatchJobsResponse], error) {
+	if !c.failed {
+		c.failed = true
+		return nil, errors.New("injected failure before WatchJobs returned a stream")
+	}
+	return c.ExecutorServiceClient.WatchJobs(ctx, req)
+}
+
+type watchJobsHTTPClientFunc func(*http.Request) (*http.Response, error)
+
+func (f watchJobsHTTPClientFunc) Do(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestWatchJobsReplayStartAccountingAfterEarlyFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failInHTTP bool
+	}{
+		{name: "before stream"},
+		{name: "before server", failInHTTP: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			p := New(nil)
+			fake := &jobWatchFake{
+				onSubscribe: func(_ context.Context, _ int, stream *connect.ServerStream[executorpb.WatchJobsResponse]) error {
+					return sendJobReplay(stream)
+				},
+			}
+			_, h := executorpbconnect.NewExecutorServiceHandler(fake)
+			srv := httptest.NewServer(h)
+			t.Cleanup(srv.Close)
+
+			var httpCalls atomic.Int32
+			httpClient := watchJobsHTTPClientFunc(func(req *http.Request) (*http.Response, error) {
+				if httpCalls.Add(1) == 1 && tc.failInHTTP {
+					// Connect returns a stream, but the request never reaches the server.
+					return nil, errors.New("injected failure before reaching the server")
+				}
+				return srv.Client().Do(req)
+			})
+			client := executorpbconnect.NewExecutorServiceClient(httpClient, srv.URL)
+			if !tc.failInHTTP {
+				client = &watchJobsFailFirstOpen{ExecutorServiceClient: client}
+			}
+			lc := &liveConn{done: make(chan struct{}), client: &executorClient{inner: client}}
+			t.Cleanup(lc.shutdown)
+
+			var got []JobEvent
+			p.SetJobEventHandler(func(ev JobEvent) {
+				got = append(got, ev)
+				if ev.Kind == JobEventReplayComplete {
+					lc.shutdown()
+				}
+			})
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				p.watchJobs(watchTestExecutor, lc)
+			}()
+			select {
+			case <-finished:
+			case <-time.After(5 * time.Second):
+				t.Fatal("watcher did not retry the early failure and deliver a replay")
+			}
+
+			want := wantJobReplay()
+			wantHTTPCalls := int32(1)
+			if tc.failInHTTP {
+				want = append([]JobEvent{want[0]}, want...)
+				wantHTTPCalls++
+			}
+			ck.EqDeep(want, got, "only the pre-server failure emits a start without replay")
+			ck.Eq(wantHTTPCalls, httpCalls.Load(), "a pre-stream failure does not make an HTTP request")
+			calls := fake.subscriptionCount()
+			ck.Eq(1, calls, "only the successful attempt reaches the server")
+			ends := p.Stats().JobStreamEnds
+			ck.Eq(uint64(1), ends, "the early failure counts as a stream end")
+			markers := 0
+			for _, ev := range got {
+				if ev.Kind == JobEventReplayStart {
+					markers++
+				}
+			}
+			assertJobReplayStartCounts(t, calls, markers, ends)
+		})
+	}
+}
+
+func assertJobReplayStartCounts(t *testing.T, calls, markers int, ends uint64) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	// A stream can emit a marker even if its request never reaches the server.
+	// An attempt that fails before obtaining a stream counts as an end but
+	// emits no marker. Include the current stream, which has not ended yet.
+	ck.LessOrEqual(markers, calls, "every server subscription must have a ReplayStart")
+	ck.LessOrEqual(ends+1, uint64(markers), "at most one ReplayStart per watcher attempt, including the current stream")
+}
+
 // Exercise the replay and its live handoff through Pool.serve's inverted HTTP/2
 // connection. An interrupted subscription may deliver only a prefix, but a
 // retry must start over and deliver the entire replay in order.
@@ -265,13 +372,9 @@ func TestWatchJobsReplayOverInvertedTransport(t *testing.T) {
 				ck.Less(len(want), len(prefix), "abandoned attempt %d must be shorter than a complete replay", n+1)
 				ck.EqDeep(want[:len(prefix)], prefix, "abandoned attempt %d must be an ordered replay prefix", n+1)
 			}
-			// A client stream can announce ReplayStart before reaching the
-			// handler. Account for each prior attempt with the watcher's end
-			// counter rather than requiring a server call for every marker.
-			ck.Eq(p.Stats().JobStreamEnds+1, uint64(len(attempts)), "one ReplayStart per watcher attempt, including the open stream")
 			calls := fake.subscriptionCount()
 			ck.GreaterOrEqual(2, calls, "the scripted interruption must be retried")
-			ck.LessOrEqual(calls, len(attempts), "every server subscription must have a ReplayStart")
+			assertJobReplayStartCounts(t, calls, len(attempts), p.Stats().JobStreamEnds)
 			return
 		case <-deadline:
 			t.Fatalf("no replay-to-live handoff: trace %v, server subscriptions %d, stream ends %d", attempts, fake.subscriptionCount(), p.Stats().JobStreamEnds)
