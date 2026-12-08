@@ -288,7 +288,7 @@ func TestWatchJobsReplayStartAccountingAfterEarlyFailures(t *testing.T) {
 				wantHTTPCalls++
 			}
 			ck.EqDeep(want, got, "only the pre-server failure emits a start without replay")
-			ck.Eq(wantHTTPCalls, httpCalls.Load(), "a pre-stream failure does not make an HTTP request")
+			ck.Eq(wantHTTPCalls, httpCalls.Load(), "number of WatchJobs HTTP attempts, including any failed HTTP attempt")
 			calls := fake.subscriptionCount()
 			ck.Eq(1, calls, "only the successful attempt reaches the server")
 			ends := p.Stats().JobStreamEnds
