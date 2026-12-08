@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/convlist"
+	"go.graveland.dev/rafiki/pkg/insights"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/routing"
@@ -146,6 +148,47 @@ func TestListChildrenPricesResponsesModelByCatalogID(t *testing.T) {
 	if math.Abs(*got-10.5) > 1e-9 {
 		t.Errorf("CostUSD = %v, want 10.5 ($3/1M input for 1M in + $15/1M output for 0.5M out)", *got)
 	}
+}
+
+// The lister must use the priced coster installed by SetCatalog, not the
+// unpriced coster that exists when the controller constructs the lister.
+func TestConversationListPricesResponsesModelByCatalogID(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := scratchPool(t)
+	ctx := context.Background()
+
+	var convID string
+	c.NoError(pool.QueryRow(ctx, `
+INSERT INTO conversations.conversation (origin_entrypoint, driven_by, node_count)
+VALUES ('test', 'server', 1) RETURNING id::text`).Scan(&convID), "insert browsable conversation")
+	insertTurnForCost(t, pool, convID, "gpt-6.1-sol", 1_000_000, 500_000)
+
+	dir := t.TempDir()
+	ctrl := NewController(childstore.New(), filepath.Join(dir, "state"), filepath.Join(dir, "logs"),
+		filepath.Join(dir, "c.sock"), nil, pool, nil, false, ctx, nil, nil, nil,
+		mustParseProviders(t, responsesProvidersTOML))
+	t.Cleanup(ctrl.Stop)
+	checkCost := func(stage string, want float64) {
+		t.Helper()
+		rows, _, err := ctrl.ConversationList(ctx, insights.ScopeAll(), convlist.Filter{})
+		c.NoError(err, "%s: list conversations", stage)
+		c.Eq(1, len(rows), "%s: rows in scratch database", stage)
+		c.Eq(convID, rows[0].ID, "%s: listed conversation", stage)
+		c.True(math.Abs(rows[0].CostUSD-want) < 1e-9,
+			"%s: CostUSD = %v, want %v", stage, rows[0].CostUSD, want)
+	}
+	checkCost("before SetCatalog", 0)
+	ctrl.SetCatalog(seedResponsesCatalog())
+	checkCost("after SetCatalog", 10.5) // $3 input + $7.50 output
+
+	replacement := routing.NewModelCatalog(nil, time.Minute, slog.New(slog.DiscardHandler))
+	replacement.SeedForTest([]routing.CatalogEntry{
+		{ID: "openai/gpt-6.1-sol", Pricing: &routing.ModelPricing{
+			PromptUSD: 0.000006, CompletionUSD: 0.000030,
+		}},
+	})
+	ctrl.SetCatalog(replacement)
+	checkCost("after replacing the catalog", 21)
 }
 
 // TestSubtreeCostPricesQualifiedResponsesModelID pins the QUALIFIED-id arm at

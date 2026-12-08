@@ -371,11 +371,14 @@ func TestListMatchesReference(t *testing.T) {
 	after := base.Add(time.Minute)
 	before := base.Add(-time.Minute)
 	zero := 0
+	const exactRef, refPrefix = "c_reference_mid", "c_reference_sibling:"
 	root := listConversation(t, pool, listConvSeed{ownerID: owner, updatedAt: before})
-	mid := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: root, updatedAt: before})
+	mid := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: root, ref: exactRef, updatedAt: before})
 	low := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: mid, updatedAt: before})
 	leaf := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: low, name: "needle", cwd: "/needle", updatedAt: after})
-	sibling := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: root, name: "needle", updatedAt: after})
+	sibling := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: root, ref: refPrefix + "thread", name: "needle", updatedAt: after})
+	// An eligible child outside both restricted scopes must not contribute to root's count.
+	listConversation(t, pool, listConvSeed{ownerID: other, parentID: root, name: "needle"})
 	foreign := listConversation(t, pool, listConvSeed{ownerID: other, name: "needle"})
 	foreignChild := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: foreign, name: "needle"})
 	ledger := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: root, nodeCnt: &zero, name: "needle"})
@@ -397,13 +400,31 @@ func TestListMatchesReference(t *testing.T) {
 		listWindow(t, pool, independent, owner, token, 0)
 		listWindow(t, pool, another, owner, token, 0)
 	}
+	subtree := insights.ScopeSubtree(insights.SubtreeSelector{
+		ConversationIDs:     []string{root, low, leaf, foreignChild, ledger, ledgerChild, excluded, independent, another},
+		ExternalRefs:        []string{exactRef},
+		ExternalRefPrefixes: []string{refPrefix},
+	})
+	t.Run("subtree_ref_arms", func(t *testing.T) {
+		// Both list paths share Scope.Where, so assert the selected children
+		// independently of the reference query here.
+		c := assert.NewAborting(t)
+		rows, next, err := db.List(ctx, subtree, Filter{ParentConversationID: root})
+		c.NoError(err, "expand root")
+		c.Eq("", next, "next cursor")
+		got := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			got[row.ID] = true
+		}
+		c.EqDeep(map[string]bool{mid: true, sibling: true}, got, "children selected by exact ref and ref prefix")
+	})
 	scopes := []struct {
 		name  string
 		scope insights.Scope
 	}{
 		{"all", insights.ScopeAll()},
 		{"owner", insights.ScopeOwner(owner)},
-		{"subtree", insights.ScopeSubtree(insights.SubtreeSelector{ConversationIDs: []string{root, mid, low, leaf, sibling, foreignChild, ledger, ledgerChild, excluded, independent, another}})},
+		{"subtree", subtree},
 	}
 	parents := []struct{ name, id string }{
 		{"top", ""}, {"root", root}, {"foreign", foreign}, {"ledger", ledger},
@@ -450,8 +471,8 @@ func TestListMatchesReference(t *testing.T) {
 							for n := range got {
 								got[n].CostUSD = 0
 							}
-							// In the unfiltered top-level cases root must have only mid and sibling
-							// as children. Counting either ledger or excluded breaks row equality.
+							// Root has three eligible children in ScopeAll but only two
+							// under either restricted scope. Ledger and excluded never count.
 							c.EqDeep(want, got, "rows at cursor %q", f.Cursor)
 							c.Eq(wantNext, next, "next cursor")
 							if next == "" {
