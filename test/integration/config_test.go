@@ -5,7 +5,10 @@ package integration_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +42,13 @@ func TestDaemonConfigInjectsTOML(t *testing.T) {
 				env = append(env, "RAFIKI_MAX_DEPTH=2")
 			}
 			d := bootDaemonDB(t, nextDaemonID(), env...)
+			foundEnvWarning := false
+			for line := range strings.SplitSeq(d.stderr.tail(16_000), "\n") {
+				if strings.Contains(line, "settings from the daemon process environment") && strings.Contains(line, "RAFIKI_MAX_DEPTH") {
+					foundEnvWarning = true
+				}
+			}
+			c.Eq(name != "TOML", foundEnvWarning, "startup warns for process environment sources only")
 			// This harness leaves the work directory behind for restart tests.
 			t.Cleanup(d.stopDaemon)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -67,6 +77,72 @@ func TestDaemonConfigInjectsTOML(t *testing.T) {
 			} else {
 				c.NoError(err, "environment ceiling admits depth 2")
 				c.NotEq("", child, "spawn returned a child id")
+			}
+		})
+	}
+}
+
+func TestDaemonConfigInvalidFileDoesNotStopFundiSubprocess(t *testing.T) {
+	c := assert.NewAborting(t)
+	home := t.TempDir()
+	writeDaemonTOML(t, home, "[agents]\nmax_depth = 'invalid-type'\n")
+	env := append(subprocessEnv(), daemonFixtureEnv(t, home)...)
+	env = append(env, "HOME="+home, "RAFIKI_ENV_FILE=", "RAFIKI_DB=", "RAFIKI_CHILD_ID=c_config-test", "OTEL_SDK_DISABLED=true")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// Exercise the re-exec CLI and stdio protocol, not the in-process runner.
+	cmd := exec.CommandContext(ctx, daemonBinary(), "fundi", "--model=anthropic/claude-sonnet-4.6", "--fake-turns="+telemetryFakeTurns(t), "--no-skills", "--no-context-files")
+	cmd.Env, cmd.Dir = env, home
+	cmd.Stdin = strings.NewReader(`{"type":"get_state","id":"fundi-config-test"}` + "\n")
+	output, err := cmd.CombinedOutput()
+	c.NoError(err, "fundi must start with invalid TOML: %s", output)
+	c.StrContains(string(output), "fundi is using environment and defaults without rafikid.toml")
+	c.StrContains(string(output), `"id":"fundi-config-test"`)
+	c.StrContains(string(output), `"success":true`)
+	cmd = exec.CommandContext(ctx, daemonBinary())
+	cmd.Env, cmd.Dir = env, home
+	output, err = cmd.CombinedOutput()
+	c.Error(err, "normal daemon must still refuse invalid TOML")
+	c.StrContains(string(output), "rafikid.toml")
+	c.StrContains(string(output), "max_depth")
+}
+
+func TestDaemonConfigMigrationChecksInheritedPGPasswordBeforeFold(t *testing.T) {
+	for _, tc := range []struct {
+		name, external string
+		wantError      bool
+	}{
+		{"different", "other-synthetic-password", true},
+		{"empty override", "", true},
+		{"same", "synthetic-password-from-dsn", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			home := t.TempDir()
+			const toml = "[agents]\nmax_depth = 2\n"
+			const original = "RAFIKI_DB=postgres://alice:synthetic-password-from-dsn@localhost/db\nPGPASSWORD=older-saved-password\n"
+			writeDaemonTOML(t, home, toml)
+			config := filepath.Join(home, "rafiki", "rafikid.toml")
+			envPath := filepath.Join(home, "rafiki", "service.env")
+			c.NoError(os.WriteFile(envPath, []byte(original), 0600))
+			env := append(subprocessEnv(), daemonFixtureEnv(t, home)...)
+			env = slices.DeleteFunc(env, func(s string) bool { return strings.HasPrefix(s, "RAFIKI_DB=") })
+			env = append(env, "RAFIKI_ENV_FILE="+envPath, "PGPASSWORD="+tc.external)
+			output, err := runRafikid(env, "config", "migrate")
+			c.NotStrContains(output, "synthetic-password")
+			c.NotStrContains(output, "older-saved-password")
+			if tc.wantError {
+				c.Error(err)
+				c.StrContains(output, "process environment supplies a different PGPASSWORD")
+				body, readErr := os.ReadFile(envPath)
+				c.NoError(readErr)
+				c.True(string(body) == original, "service.env unchanged")
+				body, readErr = os.ReadFile(config)
+				c.NoError(readErr)
+				c.Eq(toml, string(body), "TOML unchanged")
+			} else {
+				c.NoError(err, "equal inherited value is compatible with migration")
+				c.StrContains(output, "replacing a different PGPASSWORD in service.env")
 			}
 		})
 	}

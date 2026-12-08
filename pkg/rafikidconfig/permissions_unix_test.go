@@ -62,3 +62,41 @@ func TestCheckPermissions(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckPermissionsWarnsOnReplaceableConfig(t *testing.T) {
+	linkDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(targetDir, "config.toml")
+	link := filepath.Join(linkDir, "rafikid.toml")
+	if err := os.WriteFile(target, []byte("[log]\nlevel = 'warn'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{linkDir, targetDir} {
+		if err := os.Chmod(dir, 0770); err != nil {
+			t.Fatal(err)
+		}
+		warning, err := CheckPermissions(link)
+		if err != nil || !strings.Contains(warning, "config parent directory "+dir) || !strings.Contains(warning, "allows replacement") {
+			t.Fatalf("replaceable config: %q, %v", warning, err)
+		}
+		if _, err := Load(link); err != nil {
+			t.Fatalf("advisory warning refused config: %v", err)
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	warning, err := checkPermissions(link, uint32(os.Geteuid())^1)
+	if err != nil || !strings.Contains(warning, "config parent directory "+targetDir+" is owned by uid") {
+		t.Fatalf("parent owner: %q, %v", warning, err)
+	}
+}

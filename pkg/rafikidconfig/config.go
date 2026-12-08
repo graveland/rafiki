@@ -148,6 +148,11 @@ type ProvidersConfig struct {
 
 // Validate checks the database configuration and compiles the MCP OAuth policy.
 func (f File) Validate() error {
+	if f.Proxy.ExternalURL != nil {
+		if _, err := renderProxyURL(*f.Proxy.ExternalURL); err != nil {
+			return fmt.Errorf("proxy.external_url: %w", err)
+		}
+	}
 	if _, err := f.Database.envValue(); err != nil {
 		return err
 	}

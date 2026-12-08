@@ -51,6 +51,8 @@ func splitDSNParameter(dsn, parameter string) (stripped, value string, ok bool, 
 	}
 	s := strings.TrimSpace(dsn)
 	if !strings.HasPrefix(s, "postgres://") && !strings.HasPrefix(s, "postgresql://") {
+		// Only the lowercase schemes are accepted by the daemon's DB reader.
+		// The keyword parser rejects URI punctuation in assignment names.
 		return splitKeywordParameter(dsn, parameter)
 	}
 	u, err := url.Parse(s)
@@ -60,6 +62,11 @@ func splitDSNParameter(dsn, parameter string) (stripped, value string, ok bool, 
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
 		return "", "", false, errors.New("invalid PostgreSQL URL query")
+	}
+	for key := range q {
+		if key != parameter && strings.EqualFold(key, parameter) {
+			return "", "", false, errors.New("DSN password parameter names must be lowercase")
+		}
 	}
 	if pw, hasPassword := u.User.Password(); parameter == "password" && hasPassword {
 		value, ok = pw, true
@@ -111,7 +118,7 @@ func splitKeywordParameter(dsn, parameter string) (stripped, value string, ok bo
 		start := s
 		key, val, found := strings.Cut(s, "=")
 		key = strings.TrimRight(key, dsnSpace)
-		if !found || key == "" || strings.ContainsAny(key, dsnSpace) {
+		if !found || key == "" || !validDSNKeyword(key) {
 			return "", "", false, errors.New("invalid DSN keyword assignment")
 		}
 		s = strings.TrimLeft(val, dsnSpace)
@@ -120,6 +127,9 @@ func splitKeywordParameter(dsn, parameter string) (stripped, value string, ok bo
 			return "", "", false, err
 		}
 		s = rest
+		if key != parameter && strings.EqualFold(key, parameter) {
+			return "", "", false, errors.New("DSN password parameter names must be lowercase")
+		}
 		if key == parameter {
 			value, ok = v, true
 		} else {
@@ -130,6 +140,12 @@ func splitKeywordParameter(dsn, parameter string) (stripped, value string, ok bo
 		return dsn, "", false, nil
 	}
 	return strings.Join(keep, " "), value, true, nil
+}
+
+func validDSNKeyword(key string) bool {
+	return !strings.ContainsFunc(key, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_')
+	})
 }
 
 func readKeywordValue(s string) (value, rest string, err error) {

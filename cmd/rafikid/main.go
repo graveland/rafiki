@@ -75,33 +75,38 @@ import (
 const modelCatalogTTL = time.Hour
 
 func main() {
-	// Load the environment file before anything reads configuration — that
-	// includes the XDG lookups below, since the file may legitimately set them.
-	//
-	// This runs ahead of cobra dispatch deliberately, so a hand-run
-	// `rafikid fundi` or `rafikid agent` gets the same environment the daemon
-	// would have given it. That is safe because the real environment always
-	// wins: values the daemon sets explicitly when it spawns a child are
-	// already present and the file only fills gaps.
-	serviceEnvPath = paths.ServiceEnvFile()
-	serviceEnvKeys = configEnvSet(loadServiceEnv(serviceEnvPath))
-	if err := injectDaemonConfig(); err != nil {
-		slog.Error("rafikid.toml", "error", err)
-		os.Exit(1)
-	}
-
-	if err := consumePGPassword(); err != nil {
-		slog.Error("could not apply PGPASSWORD to RAFIKI_DB", "error", err)
-		os.Exit(1)
-	}
-
-	// Normalize single-dash long flags (-model → --model) for pflag compatibility.
-	// stdlib flag accepted both forms; pflag rejects the single-dash form as an
-	// unknown shorthand. Spawn's caller-supplied ExtraArgs reach rafikid
-	// fundi through buildAgentArgv, so this is a wire-visible contract.
+	// Match Cobra's routing, including flags before the subcommand. Rebuild
+	// after injection so flag defaults use the resolved environment.
 	normalizeArgsForPflag()
-
 	root := newRootCmd()
+	target, _, _ := root.Find(os.Args[1:])
+	if target.CommandPath() == "rafikid proxy record" {
+		// The recorder must work even if the daemon's configuration is broken.
+		if err := os.Unsetenv("PGPASSWORD"); err != nil {
+			slog.Error("could not unset PGPASSWORD", "error", err)
+			os.Exit(1)
+		}
+	} else {
+		serviceEnvPath = paths.ServiceEnvFile()
+		serviceEnvKeys = configEnvSet(loadServiceEnv(serviceEnvPath))
+		if target.CommandPath() == "rafikid config migrate" && !serviceEnvKeys["PGPASSWORD"] {
+			inheritedPGPassword = rafikidconfig.InheritedPasswordOverride()
+		}
+		if err := injectDaemonConfig(); err != nil {
+			if target.Parent() != root || target.Name() != protocol.KindFundi {
+				slog.Error("rafikid.toml", "error", err)
+				os.Exit(1)
+			}
+			// A new subprocess can inherit settings from a running daemon whose
+			// on-disk config no longer parses. Do not reload any invalid settings.
+			slog.Warn("fundi is using environment and defaults without rafikid.toml", "error", err)
+		}
+		if err := consumePGPassword(); err != nil {
+			slog.Error("could not apply PGPASSWORD to RAFIKI_DB", "error", err)
+			os.Exit(1)
+		}
+		root = newRootCmd()
+	}
 
 	// Resolve the config paths once at startup for the help text.
 	root.Long = rootLong()

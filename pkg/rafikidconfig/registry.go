@@ -50,7 +50,7 @@ var Registry = []Setting{
 	{"proxy.provider_guard", "RAFIKI_PROVIDER_GUARD", KindBool, "on", "Enable automated provider cache protection.", renderOnOff},
 	{"proxy.default_model", "RAFIKI_DEFAULT_MODEL", KindString, "none", "Fallback model for requests that do not name one.", renderString},
 	{"proxy.kinds", "RAFIKI_PROXY_KINDS", KindStringList, "claude", "Agent kinds routed through the proxy.", renderList},
-	{"proxy.external_url", "RAFIKI_URL", KindString, "the daemon's own proxy face", "External proxy URL for daemon-managed children.", renderString},
+	{"proxy.external_url", "RAFIKI_URL", KindString, "the daemon's own proxy face", "External proxy URL for daemon-managed children.", renderProxyURL},
 	{"proxy.record_requests", "RAFIKI_RECORD_REQUESTS", KindBool, "off", "Capture raw request and response bodies for all sessions.", renderEnable},
 	{"control.listen", "RAFIKI_CONTROL_LISTEN", KindString, "unix socket only", "Optional TCP control bind address.", renderString},
 	{"control.tls_cert", "RAFIKI_CONTROL_TLS_CERT", KindString, "none (required with control.listen)", "Path to the control listener's TLS certificate.", renderString},
@@ -211,4 +211,14 @@ func renderDSN(v any) (string, error) {
 		return "", errors.New("remove the TLS key password from the DSN and set PGSSLPASSWORD instead")
 	}
 	return s, nil
+}
+
+// ServiceInstallCaptures reports which registry variables can be imported from
+// the installing shell. Empty values are not captured.
+func ServiceInstallCaptures(env string) bool {
+	switch env {
+	case "RAFIKI_DB", "RAFIKI_PROXY_LISTEN", "RAFIKI_PROXY_KINDS", "RAFIKI_URL", "RAFIKI_DEFAULT_MODEL":
+		return true
+	}
+	return false
 }

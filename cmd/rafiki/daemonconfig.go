@@ -45,7 +45,7 @@ func daemonDBEdit(cfg, dsn string) ([]rafikidconfig.KV, rafikidconfig.PasswordUp
 		return nil, update, err
 	}
 	if hasPassword {
-		update, err = rafikidconfig.PlanPasswordUpdate(password)
+		update, err = rafikidconfig.PlanPasswordUpdate(password, rafikidconfig.InheritedPasswordOverride())
 		if err != nil {
 			return nil, update, err
 		}
@@ -95,7 +95,7 @@ func daemonSettingByEnv(env string) (rafikidconfig.Setting, error) {
 func daemonSettingValue(setting rafikidconfig.Setting, value string) (any, error) {
 	switch setting.Kind {
 	case rafikidconfig.KindString:
-		return value, nil
+		return setting.Render(value)
 	case rafikidconfig.KindStringList:
 		return rafikidconfig.ParseProxyKinds(value), nil
 	default:

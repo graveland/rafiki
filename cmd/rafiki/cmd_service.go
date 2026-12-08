@@ -333,9 +333,12 @@ func installDaemonService(opts daemonServiceOptions, out io.Writer) error {
 
 // installDaemonTOMLEnv checks all conflicts before writing any shell values.
 func installDaemonTOMLEnv(setupOwnsDBAndListen bool, out io.Writer) error {
-	names := []string{paths.DB, paths.ProxyListen, paths.ProxyKinds, paths.URL, paths.DefaultModel}
-	if setupOwnsDBAndListen {
-		names = names[2:]
+	var names []string
+	for _, setting := range rafikidconfig.Registry {
+		if setting.Key != "database.dsn" && rafikidconfig.ServiceInstallCaptures(setting.Env) &&
+			!(setupOwnsDBAndListen && (setting.Env == paths.DB || setting.Env == paths.ProxyListen)) {
+			names = append(names, setting.Env)
+		}
 	}
 	shell := make(map[string]string, len(names))
 	for _, name := range names {
@@ -384,6 +387,9 @@ func installDaemonTOMLEnv(setupOwnsDBAndListen bool, out io.Writer) error {
 				return err
 			}
 			key = setting.Key
+			if _, err := daemonSettingValue(setting, value); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
 			if name == paths.ProxyKinds {
 				value = strings.Join(rafikidconfig.ParseProxyKinds(value), ",")
 			}

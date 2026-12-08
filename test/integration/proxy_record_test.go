@@ -730,3 +730,17 @@ func proxyRecordDigest(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])
 }
+
+func TestDaemonConfigProxyRecordIgnoresInvalidFile(t *testing.T) {
+	c := assert.NewAborting(t)
+	env := newRecorderEnv(t)
+	writeDaemonTOML(t, filepath.Join(env.home, ".config"), "[invalid_daemon_setting]\nnot_a_key = 1\n")
+	configDir := filepath.Join(env.home, ".config", "rafiki")
+	c.NoError(os.WriteFile(filepath.Join(configDir, "service.env"), []byte("PGPASSWORD=synthetic-fixture\nRAFIKI_DB=not-a-dsn\n"), 0600))
+	before := recordTreeNames(t, env.home)
+	upstream := newProxyRecordUpstream(t)
+	rec := startProxyRecordProcess(t, daemonBinary(), env, filepath.Join(t.TempDir(), "recordings"), upstream.URL)
+	c.StrContains(rec.stderr.String(), proxyRecordWarnPrefix)
+	c.NotStrContains(rec.stderr.String(), "loaded environment file")
+	c.EqDeep(before, recordTreeNames(t, env.home), "recorder creates no daemon config or state")
+}

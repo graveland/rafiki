@@ -6,8 +6,9 @@
 wrong TOML types, and an invalid database mode/DSN combination are errors.
 
 Keep the file owned by the daemon user and not writable by group or others.
-The daemon warns about a mismatched owner or group/world write permission but
-still loads the config. These settings select executables and the proxy
+Keep the parent directory protected as well. At startup the daemon warns if the
+file, its configured parent, or the resolved symlink target's parent is owned by
+another user or writable by group or others. This check is advisory. These settings select executables and the proxy
 endpoint that daemon-managed children are sent to.
 
 For the env-backed settings below, precedence is:
@@ -23,6 +24,14 @@ Durations must be TOML strings such as `"4m"` accepted by `time.ParseDuration`;
 integers and floats are rejected. The boolean settings whose reader only tests
 for `1` do not set an env variable when configured as `false`.
 
+Invalid TOML stops daemon startup. The `fundi` subprocess instead warns and
+uses its existing environment and defaults so an edit does not interrupt new
+launches from a running daemon. `rafikid proxy record` does not read daemon TOML
+or `service.env` and works independently of either file.
+
+`rafikid config show` reports values and sources for **this invocation**. It does
+not query a running daemon or read launchd/systemd unit values.
+
 ## Migrating existing settings
 
 Run `rafikid config migrate` to move registered settings from `service.env`
@@ -30,14 +39,25 @@ to `rafikid.toml`. If the files disagree, resolve the reported conflicts and
 rerun the command. Setup, migration and service install put a password
 extracted from a DSN into `service.env`. They refuse an explicit empty
 password and warn before replacing a different saved `PGPASSWORD`, without
-printing either value.
+printing either value. If the process already inherits a different `PGPASSWORD`
+(including an explicitly empty value), they refuse before writing and ask you
+to unset the override so the effective password cannot change by accident.
+Migration compares TOML literals textually: even `'warn'` and `"warn"` conflict.
 
-The command also lists registered variables set in its process environment,
-without printing their values. Under launchd or systemd, these can come from
-the service unit. To move settings from an existing unit to `rafikid.toml`,
-rerun `rafiki service install`. For settings exported by your shell, remove
-the export after setting the equivalent TOML value so it no longer overrides
-TOML.
+The daemon logs names of registered settings from its process environment at
+startup; these can include values baked into its unit. `config migrate` only
+sees the environment of the process invoking it and separately provides hints
+for that environment. `rafiki service install` imports only the nonempty
+`RAFIKI_DB`, `RAFIKI_PROXY_LISTEN`, `RAFIKI_PROXY_KINDS`, `RAFIKI_URL`, and
+`RAFIKI_DEFAULT_MODEL` variables exported by the installing shell. It does not
+read values from the old unit. Save any settings present only in the unit into
+TOML (or `service.env` for credentials) before reinstalling. Move other settings
+manually and remove the original environment overrides when ready.
+
+Use an HTTP(S) URL without userinfo for `proxy.external_url` (`RAFIKI_URL`). Put
+the proxy credential in `RAFIKI_TOKEN` rather than in the URL. `config show`
+withholds credential-bearing or invalid proxy URLs; migration and service
+install refuse them without printing the URL.
 
 Service units preserve non-empty `XDG_CONFIG_HOME`, `RAFIKI_CONFIG` and
 `RAFIKI_ENV_FILE` from the installing shell even when other shell capture is
@@ -54,8 +74,7 @@ At startup, after resolving the environment and TOML, `rafikid` adds this
 password to the external `RAFIKI_DB` in memory only if the DSN does not
 already specify one. It then removes `PGPASSWORD` from its environment.
 Database credentials do not go into service units or child environments.
-Use
-`PGSSLPASSWORD` there for an encrypted TLS private key, not `sslpassword` in
+Use `PGSSLPASSWORD` there for an encrypted TLS private key, not `sslpassword` in
 the DSN. The memory-based embedded defaults fall back to `128MB` shared buffers and `4GB` effective cache
 size when the RAM probe fails.
 

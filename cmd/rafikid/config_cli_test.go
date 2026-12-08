@@ -25,6 +25,9 @@ func configFixture(t *testing.T, env, toml string) {
 	t.Setenv(paths.EnvFile, "")
 	t.Setenv(paths.DaemonConfig, "")
 	oldPath, oldService, oldTOML := serviceEnvPath, serviceEnvKeys, tomlEnvKeys
+	oldPasswordSource, oldInherited := pgPasswordSource, inheritedPGPassword
+	pgPasswordSource, inheritedPGPassword = "", rafikidconfig.PasswordOverride{}
+	t.Cleanup(func() { pgPasswordSource, inheritedPGPassword = oldPasswordSource, oldInherited })
 	t.Cleanup(func() { serviceEnvPath, serviceEnvKeys, tomlEnvKeys = oldPath, oldService, oldTOML })
 	serviceEnvPath, serviceEnvKeys, tomlEnvKeys = "", nil, nil
 	c.NoError(os.MkdirAll(filepath.Dir(paths.DaemonConfigFile()), 0o700), "mkdir")
@@ -108,6 +111,10 @@ func TestConfigShowWithholdsUnsafeDSN(t *testing.T) {
 		"postgres://u:secret@localhost/db?password=%ZZ",
 		"postgres://u@localhost/db?ssl%70assword=secret",
 		"host=localhost sslpassword=secret",
+		"POSTGRES://u:secret@localhost/db?x=y",
+		"postgres:/u:secret@localhost/db?x=y",
+		"host=localhost PASSWORD=secret",
+		"postgres://localhost/db?PASSWORD=secret",
 	} {
 		t.Setenv("RAFIKI_DB", dsn)
 		out, err := runConfigCmd("show", "-j")
@@ -175,14 +182,16 @@ func TestConfigMigrateReportsProcessEnvironmentOnly(t *testing.T) {
 	t.Setenv("RAFIKI_DB", "postgres://u:env-password@localhost/db")
 	t.Setenv("RAFIKI_PROXY_LISTEN", "") // a present but empty environment value still wins
 	t.Setenv("RAFIKI_TOKEN", "env-secret")
+	t.Setenv("RAFIKI_CONTROL_LISTEN", ":9981")
 	serviceEnvKeys = configEnvSet(loadServiceEnv(paths.ServiceEnvFile()))
 	c.NoError(injectDaemonConfig(), "inject config")
 
 	out, err := runConfigCmd("migrate")
 	c.NoError(err, "migrate")
-	const hint = " is set in the process environment. Under launchd/systemd it can come from the service unit; rerun `rafiki service install` to move the unit setting to rafikid.toml.\n"
-	c.Eq("RAFIKI_DB"+hint+"RAFIKI_PROXY_LISTEN"+hint+"RAFIKI_MAX_DEPTH -> agents.max_depth\n", out,
-		"report each real environment name once, without values or hints for other sources")
+	c.Eq("RAFIKI_DB is set in this process environment and overrides rafikid.toml. Run `rafiki service install` from this environment to copy it to rafikid.toml. Persist any settings that exist only in the old unit before reinstalling.\n"+
+		"RAFIKI_PROXY_LISTEN is set in this process environment and overrides rafikid.toml. It is empty and service install will not copy it; check the reader's empty-value behavior before moving it manually.\n"+
+		"RAFIKI_CONTROL_LISTEN is set in this process environment and overrides rafikid.toml. Move it to rafikid.toml manually if wanted and remove the environment override.\n"+
+		"RAFIKI_MAX_DEPTH -> agents.max_depth\n", out, "report each real environment name once and give the appropriate remedy")
 	c.False(strings.Contains(readConfigBytes(t, paths.DaemonConfigFile()), "dsn"), "advice does not migrate the process DSN")
 }
 
@@ -237,6 +246,10 @@ func TestInjectDaemonConfigWarnsAboutPermissionsAndLegacySettings(t *testing.T) 
 	c.NoError(injectDaemonConfig(), "permissions are advisory")
 	c.Eq("1", os.Getenv("RAFIKI_MAX_DEPTH"), "inject from an insecurely permissioned file")
 	serviceEnvKeys = configEnvSet([]string{"RAFIKI_PROXY_LISTEN", "RAFIKI_LOG_LEVEL", "RAFIKI_DB", "PGPASSWORD", "RAFIKI_TOKEN"})
+	for key := range serviceEnvKeys {
+		t.Setenv(key, "synthetic")
+	}
+	t.Setenv("RAFIKI_CONTROL_LISTEN", "unit-value-never-printed")
 	var out bytes.Buffer
 	original := slog.Default()
 	defer slog.SetDefault(original)
@@ -246,6 +259,9 @@ func TestInjectDaemonConfigWarnsAboutPermissionsAndLegacySettings(t *testing.T) 
 	c.StrContains(log, "group or world writable (mode 0660)", "permissions warning")
 	c.StrContains(log, `vars="[RAFIKI_DB RAFIKI_LOG_LEVEL RAFIKI_PROXY_LISTEN]"`, "only registered non-secret names, sorted and deduplicated")
 	c.Eq(1, strings.Count(log, "settings in service.env have a home in rafikid.toml"), "one migration warning")
+	c.StrContains(log, "persist any unit-only settings before reinstalling the service")
+	c.StrContains(log, "RAFIKI_CONTROL_LISTEN")
+	c.NotStrContains(log, "unit-value-never-printed")
 }
 
 func TestConsumePGPassword(t *testing.T) {
@@ -262,8 +278,8 @@ func TestConsumePGPassword(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := assert.NewAborting(t)
-			old := pgPasswordSource
-			t.Cleanup(func() { pgPasswordSource = old })
+			old, oldInherited := pgPasswordSource, inheritedPGPassword
+			t.Cleanup(func() { pgPasswordSource, inheritedPGPassword = old, oldInherited })
 			t.Setenv(paths.DB, tc.dsn)
 			t.Setenv("PGPASSWORD", password)
 			c.NoError(consumePGPassword())
@@ -320,4 +336,32 @@ func TestConfigMigratePGPasswordRule(t *testing.T) {
 			c.EqDeep(map[string]string{"PGPASSWORD": tc.want}, vars)
 		})
 	}
+}
+
+func TestConfigDoesNotDisplayOrMigrateProxyUserinfo(t *testing.T) {
+	c := assert.NewAborting(t)
+	const url = "https://hidden-user:hidden-password@proxy.example"
+	const env = "RAFIKI_URL=" + url + "\n"
+	const toml = "[agents]\nmax_depth = 2\n"
+	configFixture(t, env, toml)
+	t.Setenv("RAFIKI_URL", url)
+	for _, args := range [][]string{{"show"}, {"show", "-j"}, {"migrate"}} {
+		out, err := runConfigCmd(args...)
+		if args[0] == "migrate" {
+			c.Error(err)
+			out += err.Error()
+			c.StrContains(out, "remove userinfo from the proxy URL")
+		} else {
+			c.NoError(err)
+			c.StrContains(out, "***")
+		}
+		c.NotStrContains(out, "hidden-user")
+		c.NotStrContains(out, "hidden-password")
+	}
+	c.Eq(env, readConfigBytes(t, paths.ServiceEnvFile()))
+	c.Eq(toml, readConfigBytes(t, paths.DaemonConfigFile()))
+	t.Setenv("RAFIKI_URL", "https://proxy.example/path")
+	out, err := runConfigCmd("show")
+	c.NoError(err)
+	c.StrContains(out, "https://proxy.example/path")
 }

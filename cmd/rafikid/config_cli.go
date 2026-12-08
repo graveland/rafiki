@@ -22,10 +22,11 @@ import (
 
 // Startup records the env file actually read, even if it changes XDG_CONFIG_HOME.
 var (
-	serviceEnvPath   string
-	serviceEnvKeys   map[string]bool
-	tomlEnvKeys      map[string]bool
-	pgPasswordSource string
+	serviceEnvPath      string
+	serviceEnvKeys      map[string]bool
+	tomlEnvKeys         map[string]bool
+	pgPasswordSource    string
+	inheritedPGPassword rafikidconfig.PasswordOverride
 )
 
 func configEnvSet(keys []string) map[string]bool {
@@ -81,20 +82,28 @@ func warnDaemonConfig() {
 	} else if warning != "" {
 		slog.Warn(warning)
 	}
-	secrets := configEnvSet(rafikidconfig.Secrets)
+	vars := daemonConfigNames(sourceService)
+	if len(vars) > 0 {
+		slog.Warn("settings in service.env have a home in rafikid.toml; run `rafikid config migrate` to move them", "vars", vars)
+	}
+	if names := daemonConfigNames(sourceEnv); len(names) > 0 {
+		slog.Warn("settings from the daemon process environment override rafikid.toml; persist any unit-only settings before reinstalling the service", "vars", names)
+	}
+}
+
+func daemonConfigNames(source string) []string {
 	seen := make(map[string]bool)
 	var vars []string
 	for _, setting := range rafikidconfig.Registry {
 		name := setting.Env
-		if serviceEnvKeys[name] && !secrets[name] && !seen[name] {
+		_, set := os.LookupEnv(name)
+		if daemonConfigSource(name, set) == source && !seen[name] {
 			vars = append(vars, name)
 			seen[name] = true
 		}
 	}
-	if len(vars) > 0 {
-		sort.Strings(vars)
-		slog.Warn("settings in service.env have a home in rafikid.toml; run `rafikid config migrate` to move them", "vars", vars)
-	}
+	sort.Strings(vars)
+	return vars
 }
 
 const (
@@ -132,6 +141,12 @@ func daemonConfigRows() []daemonConfigRow {
 		case "database.mode":
 			if set && !isEmbedded(v) {
 				v = "external"
+			}
+		case "proxy.external_url":
+			if set {
+				if _, err := setting.Render(v); err != nil {
+					v = "***"
+				}
 			}
 		case "database.dsn":
 			if isEmbedded(v) {
@@ -189,7 +204,7 @@ func newConfigCmd() *cobra.Command {
 	config := &cobra.Command{Use: "config", Short: "Inspect and migrate daemon configuration"}
 	var jsonOutput bool
 	show := &cobra.Command{
-		Use: "show", Short: "Show daemon settings and where they come from", Args: cobra.NoArgs,
+		Use: "show", Short: "Show settings resolved by this invocation, not a running daemon", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out := cmd.OutOrStdout()
 			rows := daemonConfigRows()
@@ -296,12 +311,18 @@ func printConfigEnvMigrationHints(out io.Writer) error {
 	// Print names only; the environment can contain credentials in RAFIKI_DB.
 	seen := make(map[string]bool)
 	for _, s := range rafikidconfig.Registry {
-		_, set := os.LookupEnv(s.Env)
+		value, set := os.LookupEnv(s.Env)
 		if seen[s.Env] || daemonConfigSource(s.Env, set) != sourceEnv {
 			continue
 		}
 		seen[s.Env] = true
-		if _, err := fmt.Fprintf(out, "%s is set in the process environment. Under launchd/systemd it can come from the service unit; rerun `rafiki service install` to move the unit setting to rafikid.toml.\n", s.Env); err != nil {
+		remedy := "Move it to rafikid.toml manually if wanted and remove the environment override."
+		if value == "" {
+			remedy = "It is empty and service install will not copy it; check the reader's empty-value behavior before moving it manually."
+		} else if rafikidconfig.ServiceInstallCaptures(s.Env) {
+			remedy = "Run `rafiki service install` from this environment to copy it to rafikid.toml. Persist any settings that exist only in the old unit before reinstalling."
+		}
+		if _, err := fmt.Fprintf(out, "%s is set in this process environment and overrides rafikid.toml. %s\n", s.Env, remedy); err != nil {
 			return err
 		}
 	}
@@ -349,7 +370,7 @@ func migrateDaemonConfig(out io.Writer, envPath, configPath string) error {
 				}
 				move.kvs = []rafikidconfig.KV{{Key: key, Value: `"external"`}, {Key: "dsn", Value: literal}}
 				if hasPassword {
-					password, err = rafikidconfig.PlanPasswordUpdate(pw)
+					password, err = rafikidconfig.PlanPasswordUpdate(pw, inheritedPGPassword)
 					if err != nil {
 						problems = append(problems, err)
 					}

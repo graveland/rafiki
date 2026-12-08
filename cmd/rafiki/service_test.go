@@ -819,3 +819,20 @@ func TestInstallReportWarnsWhenDatabaseConfigCannotBeRead(t *testing.T) {
 	c.StrContains(report, "Warning: could not read "+config)
 	c.NotStrContains(report, "No database configured")
 }
+
+func TestInstallDaemonServiceRefusesProxyURLUserinfo(t *testing.T) {
+	c := assert.NewAborting(t)
+	home, _ := serviceEnvFixture(t)
+	t.Setenv(paths.URL, "https://hidden-user:hidden-password@proxy.example")
+	t.Setenv(paths.DB, "embedded")
+	fb := &fakeServiceBackend{}
+	stubServiceBackend(t, fb)
+	err := installDaemonService(daemonServiceOptions{DaemonBinary: writeFakeDaemonBinary(t, home), CaptureShellEnv: true}, io.Discard)
+	c.Error(err)
+	c.StrContains(err.Error(), "remove userinfo")
+	c.NotStrContains(err.Error(), "hidden-user")
+	c.NotStrContains(err.Error(), "hidden-password")
+	c.Eq("", fb.installed.DaemonBinary)
+	_, err = os.Stat(paths.DaemonConfigFile())
+	c.True(errors.Is(err, fs.ErrNotExist))
+}

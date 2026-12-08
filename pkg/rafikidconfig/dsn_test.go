@@ -41,7 +41,7 @@ func TestSplitDSNPassword(t *testing.T) {
 
 func TestSplitDSNPasswordRejectsMalformedDSNsWithoutEchoingInput(t *testing.T) {
 	for _, s := range []string{
-		"nonsense", "=empty-key", "bad key=x", `host=h password='secret`, `host=h password=secret\`,
+		"nonsense", "=empty-key", "POSTGRES://u:secret@host/db?x=y", "PostgreSQL://u:secret@host/db?x=y", "postgres:/u:secret@host/db?x=y", "host=h PASSWORD=secret", "postgres://host/db?Password=secret", "bad key=x", `host=h password='secret`, `host=h password=secret\`,
 		"postgres://u:secret%ZZ@host/db", "postgres://host/db?password=secret%XX", "postgres://u:secret@[invalid/db",
 	} {
 		stripped, pw, ok, err := rafikidconfig.SplitDSNPassword(s)
