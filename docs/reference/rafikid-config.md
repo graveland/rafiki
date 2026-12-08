@@ -23,6 +23,19 @@ Durations must be TOML strings such as `"4m"` accepted by `time.ParseDuration`;
 integers and floats are rejected. The boolean settings whose reader only tests
 for `1` do not set an env variable when configured as `false`.
 
+## Migrating existing settings
+
+Run `rafikid config migrate` to move registered settings from `service.env`
+to `rafikid.toml`. If the files disagree, resolve the reported conflicts and
+rerun the command.
+
+The command also lists registered variables set in its process environment,
+without printing their values. Under launchd or systemd, these can come from
+the service unit. To move settings from an existing unit to `rafikid.toml`,
+rerun `rafiki service install`. For settings exported by your shell, remove
+the export after setting the equivalent TOML value so it no longer overrides
+TOML.
+
 ## `[database]`
 
 Use `mode = "embedded"` without a `dsn`, or `mode = "external"` with a DSN.

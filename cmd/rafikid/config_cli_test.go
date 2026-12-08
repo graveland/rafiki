@@ -162,7 +162,27 @@ RAFIKI_TOKEN=keep-this
 	c.StrContains(readConfigBytes(t, paths.DaemonConfigFile()), `level = "warn" # keep this comment`, "matching TOML left alone")
 	out, err = runConfigCmd("migrate")
 	c.NoError(err, "second migration")
-	c.Eq("nothing to migrate\n", out, "idempotent")
+	c.True(strings.HasSuffix(out, "nothing to migrate\n"), "idempotent even when an environment hint remains")
+}
+
+func TestConfigMigrateReportsProcessEnvironmentOnly(t *testing.T) {
+	c := assert.NewAborting(t)
+	configFixture(t, "RAFIKI_MAX_DEPTH=1\n", "[database]\nwork_mem = \"24MB\"\n")
+	for _, s := range rafikidconfig.Registry {
+		unsetConfigEnv(t, s.Env)
+	}
+	t.Setenv("RAFIKI_DB", "postgres://u:env-password@localhost/db")
+	t.Setenv("RAFIKI_PROXY_LISTEN", "") // a present but empty environment value still wins
+	t.Setenv("RAFIKI_TOKEN", "env-secret")
+	serviceEnvKeys = configEnvSet(loadServiceEnv(paths.ServiceEnvFile()))
+	c.NoError(injectDaemonConfig(), "inject config")
+
+	out, err := runConfigCmd("migrate")
+	c.NoError(err, "migrate")
+	const hint = " is set in the process environment. Under launchd/systemd it can come from the service unit; rerun `rafiki service install` to move the unit setting to rafikid.toml.\n"
+	c.Eq("RAFIKI_DB"+hint+"RAFIKI_PROXY_LISTEN"+hint+"RAFIKI_MAX_DEPTH -> agents.max_depth\n", out,
+		"report each real environment name once, without values or hints for other sources")
+	c.False(strings.Contains(readConfigBytes(t, paths.DaemonConfigFile()), "dsn"), "advice does not migrate the process DSN")
 }
 
 func TestConfigMigrateExternal(t *testing.T) {

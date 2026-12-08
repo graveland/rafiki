@@ -262,7 +262,26 @@ func (m configMove) target() string {
 	return strings.Join(keys, ", ")
 }
 
+func printConfigEnvMigrationHints(out io.Writer) error {
+	// Print names only; the environment can contain credentials in RAFIKI_DB.
+	seen := make(map[string]bool)
+	for _, s := range rafikidconfig.Registry {
+		_, set := os.LookupEnv(s.Env)
+		if seen[s.Env] || daemonConfigSource(s.Env, set) != sourceEnv {
+			continue
+		}
+		seen[s.Env] = true
+		if _, err := fmt.Fprintf(out, "%s is set in the process environment. Under launchd/systemd it can come from the service unit; rerun `rafiki service install` to move the unit setting to rafikid.toml.\n", s.Env); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func migrateDaemonConfig(out io.Writer, envPath, configPath string) error {
+	if err := printConfigEnvMigrationHints(out); err != nil {
+		return err
+	}
 	vars, err := paths.ReadEnvFile(envPath)
 	if err != nil {
 		return err
