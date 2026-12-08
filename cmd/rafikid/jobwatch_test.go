@@ -480,6 +480,55 @@ func TestJobEventReplayCompleteReportsGoneHandles(t *testing.T) {
 	ck.NotStrContains(frag, "h1", "the still-running handle must not be reported gone")
 }
 
+func TestJobEventAbandonedReplayReportsNothingAndResets(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		partial bool
+	}{
+		{name: "consecutive_starts"},
+		{name: "abandoned_partial_replay", partial: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			c, clk, cap, acks := jobEventFixture(t)
+			const executor = "exec-1"
+			h1 := jobRunningEvent(executor, "h1", "c_coord", "make check")
+			h2 := jobRunningEvent(executor, "h2", "c_coord", "npm test")
+
+			c.handleJobEvent(jobReplayStartEvent(executor))
+			c.handleJobEvent(h1)
+			c.handleJobEvent(h2)
+			c.handleJobEvent(replayCompleteEvent(executor))
+
+			c.handleJobEvent(jobReplayStartEvent(executor))
+			if tc.partial {
+				// h2 is seen only by the replay that never completes.
+				c.handleJobEvent(h2)
+			}
+			c.handleJobEvent(jobReplayStartEvent(executor))
+			clk.Advance(6 * time.Second)
+			ck.Empty(cap.batches(), "starting a retry must not reconcile the abandoned replay")
+
+			c.handleJobEvent(h1)
+			clk.Advance(6 * time.Second)
+			ck.Empty(cap.batches(), "the retry must not reconcile before ReplayComplete")
+
+			c.handleJobEvent(replayCompleteEvent(executor))
+			clk.Advance(6 * time.Second)
+			batches := cap.batches()
+			ck.Len(batches, 1, "only the completed retry may report a gone job")
+			ck.Eq("c_coord", batches[0].childID, "gone fragment owner")
+			ck.Eq(jobEventSource, batches[0].source, "gone fragment source")
+			ck.Len(batches[0].fragments, 1, "expected exactly one gone fragment")
+			frag := batches[0].fragments[0]
+			ck.StrContains(frag, "h2", "h2 is gone even if seen by the abandoned replay")
+			ck.StrContains(frag, "no longer on its executor", "the fragment must say the job is gone")
+			ck.NotStrContains(frag, "h1", "h1 was seen in the completed retry")
+			ck.Empty(acks.calls(), "gone notices must not ack a job exit")
+		})
+	}
+}
+
 // The first subscription after a daemon start has an empty running set, so its
 // ReplayComplete reports nothing gone. Reporting everything the executor did
 // NOT replay would spam every child on every reconnect.

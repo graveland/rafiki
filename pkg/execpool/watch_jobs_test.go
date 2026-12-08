@@ -207,6 +207,78 @@ func TestWatchJobsResubscribesAfterStreamEnds(t *testing.T) {
 	ck.Eq(2, fake.subscriptionCount(), "exactly one resubscription")
 }
 
+// Exercise the replay and its live handoff through Pool.serve's inverted HTTP/2
+// connection. An interrupted subscription may deliver only a prefix, but a
+// retry must start over and deliver the entire replay in order.
+func TestWatchJobsReplayOverInvertedTransport(t *testing.T) {
+	ck := assert.NewAborting(t)
+	p := New(newFakeStore(watchTestExecutor))
+	want := wantJobReplay()
+	live := JobEvent{ExecutorID: watchTestExecutor, Kind: JobEventRunning, Handle: "live-job", Owner: "c3", Command: "go test"}
+	fake := &jobWatchFake{
+		executorID: watchTestExecutor,
+		onSubscribe: func(ctx context.Context, n int, stream *connect.ServerStream[executorpb.WatchJobsResponse]) error {
+			if n == 1 {
+				if err := stream.Send(watchRunning("h1", "c1", "make check")); err != nil {
+					return err
+				}
+				return connect.NewError(connect.CodeUnavailable, errors.New("subscription ended during replay"))
+			}
+			if err := sendJobReplay(stream); err != nil {
+				return err
+			}
+			if err := stream.Send(watchRunning(live.Handle, live.Owner, live.Command)); err != nil {
+				return err
+			}
+			// Keep this subscription open until the test has checked the trace.
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}
+	got := make(chan JobEvent)
+	p.SetJobEventHandler(func(ev JobEvent) {
+		select {
+		case got <- ev:
+		case <-t.Context().Done():
+		}
+	})
+	ck.NoError(joinViaUpgrade(t, p, fake), "join")
+	t.Cleanup(func() { p.Evict(watchTestExecutor) })
+
+	var attempts [][]JobEvent
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case ev := <-got:
+			if ev.Kind == JobEventReplayStart {
+				attempts = append(attempts, nil)
+			}
+			ck.False(len(attempts) == 0, "event before first ReplayStart: %v", ev)
+			i := len(attempts) - 1
+			attempts[i] = append(attempts[i], ev)
+			if ev.Handle != live.Handle {
+				continue
+			}
+
+			ck.EqDeep(append(want, live), attempts[i], "completed replay and first live event")
+			for n, prefix := range attempts[:i] {
+				ck.Less(len(want), len(prefix), "abandoned attempt %d must be shorter than a complete replay", n+1)
+				ck.EqDeep(want[:len(prefix)], prefix, "abandoned attempt %d must be an ordered replay prefix", n+1)
+			}
+			// A client stream can announce ReplayStart before reaching the
+			// handler. Account for each prior attempt with the watcher's end
+			// counter rather than requiring a server call for every marker.
+			ck.Eq(p.Stats().JobStreamEnds+1, uint64(len(attempts)), "one ReplayStart per watcher attempt, including the open stream")
+			calls := fake.subscriptionCount()
+			ck.GreaterOrEqual(2, calls, "the scripted interruption must be retried")
+			ck.LessOrEqual(calls, len(attempts), "every server subscription must have a ReplayStart")
+			return
+		case <-deadline:
+			t.Fatalf("no replay-to-live handoff: trace %v, server subscriptions %d, stream ends %d", attempts, fake.subscriptionCount(), p.Stats().JobStreamEnds)
+		}
+	}
+}
+
 // When the connection closes, the watcher stops: no resubscription follows.
 func TestWatchJobsStopsWhenConnectionCloses(t *testing.T) {
 	ck := assert.NewAborting(t)
