@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -701,7 +702,10 @@ func TestServeInstallTicketWritesTheMarkerAfterRedemption(t *testing.T) {
 
 	cancel()
 	select {
-	case <-runErr:
+	case err := <-runErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Connect returned %v, want context.Canceled", err)
+		}
 	case <-time.After(10 * time.Second):
 		c.Fail("Connect never returned after the context was cancelled")
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os/exec"
 	"sync"
@@ -726,8 +727,15 @@ func waitOrphanDeath(t *testing.T, cmd *exec.Cmd) {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	select {
-	case <-done:
-		return
+	case err := <-done:
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("wait for pid %d: got %v, want exit by SIGTERM", cmd.Process.Pid, err)
+		}
+		status, ok := exitErr.Sys().(syscall.WaitStatus)
+		if !ok || !status.Signaled() || status.Signal() != syscall.SIGTERM {
+			t.Fatalf("pid %d: got %v, want exit by SIGTERM", cmd.Process.Pid, err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("pid %d survived the orphan signal", cmd.Process.Pid)
 	}

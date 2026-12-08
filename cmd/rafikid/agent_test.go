@@ -267,9 +267,11 @@ func TestStandaloneFatalToleratesAnAlreadyClosedStdin(t *testing.T) {
 	stdin := &countingCloser{err: os.ErrClosed}
 	hook, fired := standaloneFatal(stdin)
 
-	hook(errors.New("boom"))
+	want := errors.New("boom")
+	hook(want)
 	select {
-	case <-fired:
+	case got := <-fired:
+		assert.NewAborting(t).ErrorIs(got, want, "fatal error when stdin was already closed")
 	case <-time.After(5 * time.Second):
 		t.Fatal("standaloneFatal did not report the fatal error when stdin was already closed")
 	}

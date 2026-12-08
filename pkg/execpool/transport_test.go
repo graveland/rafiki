@@ -35,7 +35,8 @@ func TestServeInvertedStopsWhenContextIsCanceled(t *testing.T) {
 	cancel()
 
 	select {
-	case <-done:
+	case err := <-done:
+		assert.NewAborting(t).NoError(err, "ServeInverted shutdown")
 	case <-time.After(2 * time.Second):
 		t.Fatal("ServeInverted did not return within 2s of its context being canceled")
 	}

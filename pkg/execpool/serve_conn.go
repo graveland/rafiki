@@ -55,7 +55,7 @@ func (p *Pool) ServeConn(ctx context.Context, conn net.Conn) error {
 		// yet, and once a connection is HIJACKED net/http no longer tracks it,
 		// so srv.Close alone would leave the session running.
 		_ = srv.Close()
-		<-served
+		<-served //nolint:errcheck // Join Serve after Close; the listener only reports shutdown and ctx.Err is the result.
 		return ctx.Err()
 	case <-ln.Done():
 		_ = srv.Close()

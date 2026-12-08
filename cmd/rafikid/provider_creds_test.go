@@ -1949,7 +1949,10 @@ func TestProviderCredsShutdownDoesNotAbortAnInFlightRefresh(t *testing.T) {
 	close(release)
 
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Errorf("in-flight refresh during shutdown: %v", err)
+		}
 	case <-time.After(5 * time.Second):
 		c.Fail("the in-flight refresh never returned")
 	}
