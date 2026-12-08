@@ -3,10 +3,11 @@ package embedpg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
-
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +31,7 @@ func TestRafikiConfWritesSettingsInOrder(t *testing.T) {
 func TestRafikiConfRefusesReservedAndInvalidSettings(t *testing.T) {
 	for _, name := range []string{
 		"listen_addresses", "port", "unix_socket_directories", "unix_socket_permissions", "shared_preload_libraries",
+		"include", "include_if_exists", "include_dir",
 		"", "Work_mem", "work.mem", "work-mem", "work_mem2", "work_mem\nport",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -56,6 +58,9 @@ func TestRollbackRejectsIncompatibleStartedCopy(t *testing.T) {
 	c.False(s.canRestoreConf(foreign.rafikiConfBody()), "cannot restore another install's socket path")
 	c.False(s.canRestoreConf(body+"listen_addresses = '*'\n"), "cannot override fixed settings")
 	c.False(s.canRestoreConf(body+"work_mem = '8MB' port = '5433'\n"), "cannot restore a non-generated tuning line")
+	for _, name := range []string{"include", "include_if_exists", "include_dir"} {
+		c.False(s.canRestoreConf(body+name+" = 'other'\n"), "cannot restore %s directive", name)
+	}
 }
 
 func TestSettingsStaleComparesStartedCopy(t *testing.T) {
@@ -100,6 +105,156 @@ esac`)
 	c.StrContains(err.Error(), "work_mem = '24MB'")
 	c.StrContains(err.Error(), "work_mem = '8MB'")
 	c.Eq(previous, readSettingsFile(t, s, startedConfName), "failed attempts never change the started copy")
+}
+
+// Drive the rollback decision with pg_ctl exit codes, without a server or DSN.
+func TestRollbackAfterFailedStart(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sameConf   bool
+		replacing  bool
+		running    bool
+		foreign    bool
+		wantRetry  bool
+		wantStatus bool
+		message    string
+	}{
+		{name: "restore previous settings after restart", replacing: true, wantRetry: true, wantStatus: true,
+			message: "the server did not start with the new settings (work_mem); restored the previous rafiki.conf and started on it"},
+		{name: "restore previous settings from stopped", wantRetry: true, wantStatus: true,
+			message: "the server did not start with the new settings (work_mem); restored the previous rafiki.conf and started on it"},
+		{name: "stopped with same settings", sameConf: true},
+		{name: "postmaster already running", running: true, wantStatus: true},
+		{name: "incompatible saved copy", foreign: true,
+			message: "previous rafiki.conf is not a generated config for this data directory; not restoring it"},
+		{name: "binary-only retry", sameConf: true, replacing: true, wantRetry: true, wantStatus: true,
+			message: "the first start failed; started again with the same rafiki.conf"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := "exit 3"
+			if tc.running {
+				status = "exit 0"
+			}
+			s, log := fakePgCtl(t, `case "$1" in
+	status) `+status+` ;;
+	start)
+		if [ ! -e "$6/first.conf" ]; then
+			cp "$6/rafiki.conf" "$6/first.conf" || exit 99
+			echo 'first start diagnostic' >&2
+			exit 42
+		fi
+		cp "$6/rafiki.conf" "$6/retry.conf" ;;
+	*) exit 99 ;;
+	esac`)
+			c := assert.NewAborting(t)
+			c.NoError(os.MkdirAll(s.DataDir, 0o700))
+			s.Settings = []Setting{{Name: "work_mem", Value: "24MB"}}
+			c.NoError(s.writeRafikiConf())
+			desired := readSettingsFile(t, s, rafikiConfName)
+			previous := desired
+			if !tc.sameConf {
+				old := s
+				old.Settings = []Setting{{Name: "work_mem", Value: "8MB"}}
+				if tc.foreign {
+					old.DataDir += "-elsewhere"
+				}
+				previous = old.rafikiConfBody()
+			}
+			writeStartedConf(t, s, previous)
+			confPath := filepath.Join(s.DataDir, rafikiConfName)
+			before, err := os.Stat(confPath)
+			c.NoError(err)
+
+			err = s.startWithRollback(context.Background(), tc.replacing)
+
+			c.ErrorContains(err, "first start diagnostic")
+			var exitErr *exec.ExitError
+			c.True(errors.As(err, &exitErr), "the initial pg_ctl exit error must remain wrapped")
+			c.Eq(42, exitErr.ExitCode())
+			if tc.message != "" {
+				c.ErrorContains(err, tc.message)
+			}
+			c.Eq(desired, readSettingsFile(t, s, "first.conf"))
+			c.Eq(previous, readSettingsFile(t, s, startedConfName))
+			wantConfig := desired
+			wantVerbs := []string{"start"}
+			if tc.wantStatus {
+				wantVerbs = append(wantVerbs, "status")
+			}
+			if tc.wantRetry {
+				wantVerbs = append(wantVerbs, "start")
+				wantConfig = previous
+				c.Eq(previous, readSettingsFile(t, s, "retry.conf"))
+			}
+			assertPgCtlVerbs(t, log, wantVerbs...)
+			c.Eq(wantConfig, readSettingsFile(t, s, rafikiConfName))
+			if wantConfig == desired {
+				after, err := os.Stat(confPath)
+				c.NoError(err)
+				c.True(os.SameFile(before, after), "an unchanged config is not rewritten")
+			}
+		})
+	}
+}
+
+func assertPgCtlVerbs(t *testing.T, log string, want ...string) {
+	t.Helper()
+	var verbs []string
+	for _, call := range pgCtlCalls(t, log) {
+		verb, _, _ := strings.Cut(call, " ")
+		verbs = append(verbs, verb)
+	}
+	assert.NewAborting(t).EqDeep(want, verbs, "pg_ctl verb sequence")
+}
+
+func TestRollbackRecoversAfterStartCancellation(t *testing.T) {
+	s, log := fakePgCtl(t, `case "$1" in
+	status) exit 3 ;;
+	start)
+		if [ ! -e "$6/first-start" ]; then
+			: > "$6/first-start" || exit 99
+			exec /bin/sleep 60
+		fi
+		cp "$6/rafiki.conf" "$6/retry.conf" ;;
+	*) exit 99 ;;
+	esac`)
+	c := assert.NewAborting(t)
+	c.NoError(os.MkdirAll(s.DataDir, 0o700))
+	previous := s.rafikiConfBody()
+	writeStartedConf(t, s, previous)
+	s.Settings = []Setting{{Name: "work_mem", Value: "24MB"}}
+	c.NoError(s.writeRafikiConf())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// Cancel only once the first pg_ctl is in flight. exec sleep gives the Go
+	// subprocess cancellation a single process to kill, with no child holding pipes.
+	go func() {
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := os.Stat(filepath.Join(s.DataDir, "first-start")); err == nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	err := s.startWithRollback(ctx, false)
+
+	c.ErrorIs(err, context.Canceled)
+	var exitErr *exec.ExitError
+	c.True(errors.As(err, &exitErr), "the interrupted pg_ctl exit error must remain wrapped")
+	c.ErrorContains(err, "the first start was interrupted; restored the previous rafiki.conf and started on it")
+	c.NotStrContains(err.Error(), "did not start with the new settings")
+	assertPgCtlVerbs(t, log, "start", "status", "start")
+	c.Eq(previous, readSettingsFile(t, s, "retry.conf"))
+	c.Eq(previous, readSettingsFile(t, s, rafikiConfName))
+	c.Eq(previous, readSettingsFile(t, s, startedConfName))
 }
 
 func TestRealServerRestartsOntoChangedSettings(t *testing.T) {

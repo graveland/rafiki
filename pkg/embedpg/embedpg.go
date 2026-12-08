@@ -267,7 +267,8 @@ func (s Server) startWithRollback(ctx context.Context, replacing bool) error {
 		return errors.Join(firstErr, errors.New("embedpg: previous rafiki.conf is not a generated config for this data directory; not restoring it"))
 	}
 	want := s.rafikiConfBody()
-	if !replacing && string(previous) == want {
+	sameConf := string(previous) == want
+	if !replacing && sameConf {
 		return firstErr
 	}
 
@@ -283,17 +284,24 @@ func (s Server) startWithRollback(ctx context.Context, replacing bool) error {
 	if running {
 		return firstErr
 	}
-	if err := writeConfFile(filepath.Join(s.DataDir, rafikiConfName), previous); err != nil {
-		return errors.Join(firstErr, fmt.Errorf("embedpg: restoring previous rafiki.conf: %w", err))
+	if !sameConf {
+		if err := writeConfFile(filepath.Join(s.DataDir, rafikiConfName), previous); err != nil {
+			return errors.Join(firstErr, fmt.Errorf("embedpg: restoring previous rafiki.conf: %w", err))
+		}
 	}
 	if err := s.start(recovery); err != nil {
 		return errors.Join(firstErr, err)
 	}
-	names := changedSettingNames(string(previous), want)
-	if names == "" {
-		return fmt.Errorf("embedpg: the first start failed; restarted with the previous rafiki.conf: %w", firstErr)
+	reason := "the first start failed"
+	if errors.Is(firstErr, context.Canceled) || errors.Is(firstErr, context.DeadlineExceeded) {
+		reason = "the first start was interrupted"
+	} else if !sameConf {
+		reason = fmt.Sprintf("the server did not start with the new settings (%s)", changedSettingNames(string(previous), want))
 	}
-	return fmt.Errorf("embedpg: the server did not start with the new settings (%s); restored the previous rafiki.conf and started on it: %w", names, firstErr)
+	if sameConf {
+		return fmt.Errorf("embedpg: %s; started again with the same rafiki.conf: %w", reason, firstErr)
+	}
+	return fmt.Errorf("embedpg: %s; restored the previous rafiki.conf and started on it: %w", reason, firstErr)
 }
 
 // A saved tuning line must have the same shape as rafikiConfBody emits.
@@ -308,10 +316,6 @@ func (s Server) canRestoreConf(body string) bool {
 		line, rest, found := strings.Cut(tail, "\n")
 		name, _, _ := strings.Cut(line, " = ")
 		if !found || !validSettingName(name) || !tuningLine.MatchString(line) {
-			return false
-		}
-		switch name {
-		case "include", "include_if_exists", "include_dir":
 			return false
 		}
 		tail = rest
@@ -621,6 +625,9 @@ func validSettingName(name string) bool {
 	switch name {
 	case "", "listen_addresses", "port", "unix_socket_directories", "unix_socket_permissions", "shared_preload_libraries":
 		return false
+	case "include", "include_if_exists", "include_dir":
+		// PostgreSQL accepts these directives even with an equals sign.
+		return false
 	}
 	for _, c := range name {
 		if c != '_' && (c < 'a' || c > 'z') {
@@ -860,8 +867,13 @@ func (s Server) start(ctx context.Context) error {
 		"start", "-w", "-t", "60", "-D", s.DataDir, "-l", s.LogPath,
 	).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("embedpg: %s start failed: %w: %s\n%s",
+		// A killed pg_ctl can return an exit error rather than the context error.
+		startErr := fmt.Errorf("embedpg: %s start failed: %w: %s\n%s",
 			pgctl, err, strings.TrimSpace(string(out)), tailLines(s.LogPath, 20))
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(startErr, ctxErr) {
+			return errors.Join(startErr, ctxErr)
+		}
+		return startErr
 	}
 	if err := writeConfFile(filepath.Join(s.DataDir, startedConfName), body); err != nil {
 		return fmt.Errorf("embedpg: server started but recording its settings failed: %w", err)

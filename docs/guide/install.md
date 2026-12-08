@@ -146,9 +146,10 @@ or an embedded tuning change. The restart drops open database connections. A
 `rafikid` command run while the daemon is up warns instead of restarting the
 server. The generated `rafiki.conf` is not an operator config file; `rafikid`
 rewrites it and records the settings from each successful start separately in
-`rafiki.conf.started`. If a new configuration prevents the server from
-starting, `rafikid` tries the last successful configuration for this data
-directory and still reports the startup error. Correct the rejected tuning
+`rafiki.conf.started`. If a start with changed settings fails and the server
+is not running, `rafikid` can retry with the last successful configuration for
+this data directory. It still reports the original startup error and identifies
+an interrupted start separately from rejected settings. Correct rejected tuning
 before the next restart.
 
 Its extensions are managed for you. Each time `rafikid` resolves the embedded
