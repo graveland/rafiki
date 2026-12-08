@@ -82,3 +82,13 @@ func (s Scope) cond(a *argList, ownerCol, idCol, refCol string) string {
 		return ownerCol + " = " + a.next(s.ownerID) + "::uuid"
 	}
 }
+
+// Where renders s as a SQL boolean expression for a query in another package.
+// It appends any parameters to *args and numbers them from len(*args)+1, and
+// renders an invalid scope as the always-false "1=0", exactly as cond does.
+func (s Scope) Where(args *[]any, ownerCol, idCol, refCol string) string {
+	a := argList{args: *args}
+	where := s.cond(&a, ownerCol, idCol, refCol)
+	*args = a.args
+	return where
+}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-package insights
+package convlist
 
 import (
 	"encoding/base64"
@@ -24,7 +24,7 @@ type listCursorState struct {
 
 // encodeListCursor renders one page boundary. at is set for the recent and
 // created sorts, score for the relevance sort.
-func encodeListCursor(sort ListSort, parent, id string, at *time.Time, score *float64) string {
+func encodeListCursor(sort Sort, parent, id string, at *time.Time, score *float64) string {
 	b, err := json.Marshal(listCursorState{S: int(sort), P: parent, T: at, F: score, ID: id})
 	if err != nil {
 		// Marshalling this struct cannot fail, but an empty cursor is the
@@ -37,7 +37,7 @@ func encodeListCursor(sort ListSort, parent, id string, at *time.Time, score *fl
 // decodeListCursor parses raw and checks it against this request: it must
 // decode, carry the request's sort and parent, name a parseable row id, and
 // carry the field its sort keys on. Any failure is ErrBadCursor.
-func decodeListCursor(raw string, sort ListSort, parent string) (listCursorState, error) {
+func decodeListCursor(raw string, sort Sort, parent string) (listCursorState, error) {
 	var cs listCursorState
 	b, err := base64.RawURLEncoding.DecodeString(raw)
 	if err != nil {
@@ -59,11 +59,11 @@ func decodeListCursor(raw string, sort ListSort, parent string) (listCursorState
 		return cs, fmt.Errorf("%w: cursor row id %q is not a canonical uuid", ErrBadCursor, cs.ID)
 	}
 	switch sort {
-	case ListSortCreated, ListSortRecent:
+	case SortCreated, SortRecent:
 		if cs.T == nil {
 			return cs, fmt.Errorf("%w: cursor carries no timestamp", ErrBadCursor)
 		}
-	case ListSortRelevance:
+	case SortRelevance:
 		if cs.F == nil {
 			return cs, fmt.Errorf("%w: cursor carries no score", ErrBadCursor)
 		}

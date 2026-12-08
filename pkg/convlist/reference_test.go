@@ -1,153 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
-package insights
+package convlist
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
+	"testing"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/insights"
+	"go.graveland.dev/rafiki/pkg/recall"
 )
 
-// ListSort selects the row order of ListConversations.
-type ListSort int
-
-const (
-	ListSortRecent    ListSort = iota // updated_at DESC, id DESC (zero value = default)
-	ListSortCreated                   // created_at DESC, id DESC
-	ListSortRelevance                 // best BM25 score first; requires Query
-)
-
-// ListState is the lifecycle state of the agent linked to a conversation.
-type ListState string
-
-const (
-	ListStateOpen    ListState = "open"     // linked child has exited_at and closed_at unset
-	ListStateExited  ListState = "exited"   // linked child has exited_at set, closed_at unset
-	ListStateClosed  ListState = "closed"   // linked child has closed_at set
-	ListStateNoAgent ListState = "no_agent" // no child links to the conversation
-)
-
-// ListFilter narrows a conversation listing. Zero-value fields are ignored, so
-// an empty filter lists the top level of the scope, most recent first.
-type ListFilter struct {
-	Limit                int               // <= 0 → 50; clamped to 500
-	Cursor               string            // opaque next value from the previous page
-	Sort                 ListSort          // ListSortRecent when zero
-	ParentConversationID string            // "" = top level (parent IS NULL)
-	Query                string            // BM25 match over conversation_window text
-	States               []ListState       // empty = all
-	Kinds                []string          // empty = all; a non-empty list excludes no-agent rows
-	NameContains         string            // ILIKE on conversation name OR child name
-	CwdContains          string            // ILIKE on conversation cwd OR child cwd
-	Labels               map[string]string // child labels @> jsonb
-	Since, Until         *time.Time        // bounds on updated_at
-	Excluded             []string          // origin_entrypoint values never listed; caller passes recall.ExcludedEntrypoints
-}
-
-// ConversationListing is one row of ListConversations: the conversation, its
-// linked child (when one exists) and the aggregates the page needs.
-type ConversationListing struct {
-	ID    string
-	Name  string
-	Model string
-	Owner string // username, resolved through the users FK
-
-	CreatedAt    time.Time
-	LastActivity time.Time // conversation.updated_at
-	ClosedAt     *time.Time
-
-	Turns   int
-	CostUSD float64
-
-	ParentConversationID string // "" when the row is top level
-	ChildCount           int    // members of the visible set whose parent is this row
-
-	ChildID   string // "" when no child links to the conversation
-	ChildName string
-	Kind      string
-	State     ListState
-}
-
-// ErrBadCursor is returned when f.Cursor cannot serve this request: it does not
-// decode, or its sort or parent differs from the request's.
-var ErrBadCursor = errors.New("insights: cursor does not match this request")
-
-// ErrRelevanceNeedsQuery is returned when ListSortRelevance is requested
-// without a Query: there is nothing to score against.
-var ErrRelevanceNeedsQuery = errors.New("insights: relevance sort requires a query")
-
-// ErrContentSearchUnavailable is returned when a Query is requested on a
-// database whose conversation_window_bm25 index is missing (recall search is
-// off there).
-var ErrContentSearchUnavailable = errors.New("insights: content search is unavailable on this database")
-
-const (
-	defaultListLimit = 50
-	maxListLimit     = 500
-
-	// bm25WindowIndex is the index name handed to to_bm25query. It must be a
-	// literal: the function resolves the index at plan time.
-	bm25WindowIndex = "conversations.conversation_window_bm25"
-)
-
-// normalizeListSort maps any ListSort other than the named constants to
-// ListSortRecent, so a stray value behaves like the zero value.
-func normalizeListSort(s ListSort) ListSort {
-	switch s {
-	case ListSortCreated, ListSortRelevance:
-		return s
-	default:
-		return ListSortRecent
-	}
-}
-
-// strictUUID accepts the canonical hyphenated form in any case: the input is
-// lowercased before comparing against the parsed rendering, so an
-// upper-case-spelled uuid a human pastes is accepted, not silently treated as
-// malformed. uuid.Parse also takes urn-prefixed, braced and hyphenless
-// spellings that Postgres' ::uuid cast refuses, so a value admitted by the
-// parser alone would reach SQL and fail with SQLSTATE 22P02 instead of the
-// malformed answer; the comparison refuses those.
-func strictUUID(s string) bool {
-	id, err := uuid.Parse(s)
-	return err == nil && id.String() == strings.ToLower(s)
-}
-
-// ilikePattern renders v as an ILIKE pattern matching v literally: the three
-// pattern metacharacters are escaped, and every condition using the pattern
-// writes ESCAPE '\' so the match does not depend on the server's escape
-// default.
-func ilikePattern(v string) string {
-	var b strings.Builder
-	b.WriteByte('%')
-	for _, r := range v {
-		switch r {
-		case '\\', '%', '_':
-			b.WriteByte('\\')
-		}
-		b.WriteRune(r)
-	}
-	b.WriteByte('%')
-	return b.String()
-}
-
-// ListConversations lists one level of the conversation tree under scope.
-// The visible set is the matched set (every eligible conversation satisfying
-// f) plus every ancestor of a matched conversation, so a filter that hits a
-// grandchild still lists the grandfather path down to it. Rows returned are
-// the visible members whose parent is f.ParentConversationID ("", top level);
-// f.Cursor continues after the previous page's last row. The returned next
-// value is "" when the page is the last one.
-//
-// Turns and CostUSD are computed for the returned page only. ChildCount is the
-// number of visible members whose parent is the row, so it always equals what
-// an expansion with the same filter returns.
-func (i *Insights) ListConversations(ctx context.Context, scope Scope, f ListFilter) ([]ConversationListing, string, error) {
+// referenceList keeps the original recursive listing and lateral aggregates
+// as an independent SQL oracle. Its legacy cost field is not compared.
+func referenceList(ctx context.Context, db *Store, scope insights.Scope, f Filter) ([]Row, string, error) {
 	limit := f.Limit
 	if limit <= 0 {
 		limit = defaultListLimit
@@ -155,7 +25,7 @@ func (i *Insights) ListConversations(ctx context.Context, scope Scope, f ListFil
 		limit = maxListLimit
 	}
 	sort := normalizeListSort(f.Sort)
-	if sort == ListSortRelevance && f.Query == "" {
+	if sort == SortRelevance && f.Query == "" {
 		return nil, "", ErrRelevanceNeedsQuery
 	}
 
@@ -191,7 +61,7 @@ func (i *Insights) ListConversations(ctx context.Context, scope Scope, f ListFil
 
 	haveQuery := f.Query != ""
 	if haveQuery {
-		ok, err := i.bm25WindowAvailable(ctx)
+		ok, err := db.bm25WindowAvailable(ctx)
 		if err != nil {
 			return nil, "", err
 		}
@@ -204,12 +74,8 @@ func (i *Insights) ListConversations(ctx context.Context, scope Scope, f ListFil
 	// position in the SQL text: each clause below allocates its own
 	// arguments as the builder reaches it.
 	var a argList
-	scopeCond := scope.cond(&a, "c.owner_user_id", "c.id", "c.external_ref")
-	excluded := f.Excluded
-	if excluded == nil {
-		excluded = []string{}
-	}
-	exclArg := a.next(excluded)
+	scopeCond := scope.Where(&a.args, "c.owner_user_id", "c.id", "c.external_ref")
+	exclArg := a.next(recall.ExcludedEntrypoints)
 
 	elig := `
 	SELECT c.id AS id,
@@ -229,10 +95,10 @@ func (i *Insights) ListConversations(ctx context.Context, scope Scope, f ListFil
 	       coalesce(k1.closed_at, k2.closed_at) AS child_closed_at,
 	       coalesce(k1.exited_at, k2.exited_at) AS child_exited_at,
 	       CASE
-	           WHEN coalesce(k1.child_id, k2.child_id) IS NULL THEN '` + string(ListStateNoAgent) + `'
-	           WHEN coalesce(k1.closed_at, k2.closed_at) IS NOT NULL THEN '` + string(ListStateClosed) + `'
-	           WHEN coalesce(k1.exited_at, k2.exited_at) IS NOT NULL THEN '` + string(ListStateExited) + `'
-	           ELSE '` + string(ListStateOpen) + `'
+	           WHEN coalesce(k1.child_id, k2.child_id) IS NULL THEN '` + string(StateNoAgent) + `'
+	           WHEN coalesce(k1.closed_at, k2.closed_at) IS NOT NULL THEN '` + string(StateClosed) + `'
+	           WHEN coalesce(k1.exited_at, k2.exited_at) IS NOT NULL THEN '` + string(StateExited) + `'
+	           ELSE '` + string(StateOpen) + `'
 	       END AS state
 	FROM conversations.conversation c
 	LEFT JOIN conversations.users u ON u.id = c.owner_user_id
@@ -317,7 +183,7 @@ func (i *Insights) ListConversations(ctx context.Context, scope Scope, f ListFil
 	// up the parent chain so an ancestor-only row takes the best score among
 	// its matched descendants.
 	var visible string
-	if sort == ListSortRelevance {
+	if sort == SortRelevance {
 		visible = `,
 	walk AS (
 	    SELECT m.id AS node, m.parent_id AS up, m.id AS origin, m.score AS score
@@ -355,13 +221,13 @@ func (i *Insights) ListConversations(ctx context.Context, scope Scope, f ListFil
 		pageWhere = "parent_id = " + a.next(parent) + "::uuid"
 	}
 	switch sort {
-	case ListSortCreated:
+	case SortCreated:
 		if cursorAt != nil {
 			tArg := a.next(*cursorAt)
 			idArg := a.next(cursorID)
 			pageWhere += "\n  AND (created_at, id) < (" + tArg + ", " + idArg + "::uuid)"
 		}
-	case ListSortRelevance:
+	case SortRelevance:
 		if cursorScore != nil {
 			fArg := a.next(*cursorScore)
 			idArg := a.next(cursorID)
@@ -382,10 +248,10 @@ func (i *Insights) ListConversations(ctx context.Context, scope Scope, f ListFil
 	// keyset order by uuid.
 	outerOrder := ""
 	switch sort {
-	case ListSortCreated:
+	case SortCreated:
 		order = "created_at DESC, id DESC"
 		outerOrder = "p.created_at DESC, p.id DESC"
-	case ListSortRelevance:
+	case SortRelevance:
 		order = "score ASC, id ASC"
 		outerOrder = "p.score ASC, p.id ASC"
 	default:
@@ -437,18 +303,18 @@ LEFT JOIN LATERAL (
 ) cc ON true
 ORDER BY ` + outerOrder
 
-	rows, err := i.pool.Query(ctx, query, a.args...)
+	rows, err := db.pool.Query(ctx, query, a.args...)
 	if err != nil {
 		return nil, "", fmt.Errorf("list conversations: %w", err)
 	}
 	defer rows.Close()
 
-	out := make([]ConversationListing, 0, limit)
+	out := make([]Row, 0, limit)
 	// scores rides alongside out for the relevance sort only: the cursor
 	// needs the last returned row's score, which the listing does not carry.
 	scores := make([]float64, 0, limit)
 	for rows.Next() {
-		var l ConversationListing
+		var l Row
 		var state string
 		dest := []any{
 			&l.ID, &l.Name, &l.Model, &l.Owner,
@@ -459,13 +325,13 @@ ORDER BY ` + outerOrder
 			&state,
 		}
 		var score float64
-		if sort == ListSortRelevance {
+		if sort == SortRelevance {
 			dest = append(dest, &score)
 		}
 		if err := rows.Scan(dest...); err != nil {
 			return nil, "", fmt.Errorf("scan conversation listing: %w", err)
 		}
-		l.State = ListState(state)
+		l.State = State(state)
 		out = append(out, l)
 		scores = append(scores, score)
 	}
@@ -481,11 +347,11 @@ ORDER BY ` + outerOrder
 		var at *time.Time
 		var sc *float64
 		switch sort {
-		case ListSortCreated:
+		case SortCreated:
 			// The keyset compares the sort column: created_at here,
 			// updated_at for the recent sort.
 			at = &last.CreatedAt
-		case ListSortRelevance:
+		case SortRelevance:
 			sc = &scores[len(out)-1]
 		default:
 			at = &last.LastActivity
@@ -495,41 +361,108 @@ ORDER BY ` + outerOrder
 	return out, next, nil
 }
 
-// scoreColumn appends the trailing score output column for the relevance sort.
-func scoreColumn(sort ListSort) string {
-	if sort == ListSortRelevance {
-		return ",\n       p.score"
+func TestListMatchesReference(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+	db := New(pool, nil)
+	owner := listOwnerUser(t, pool, "reference-owner")
+	other := listOwnerUser(t, pool, "reference-other")
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	after := base.Add(time.Minute)
+	before := base.Add(-time.Minute)
+	zero := 0
+	root := listConversation(t, pool, listConvSeed{ownerID: owner, updatedAt: before})
+	mid := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: root, updatedAt: before})
+	low := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: mid, updatedAt: before})
+	leaf := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: low, name: "needle", cwd: "/needle", updatedAt: after})
+	sibling := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: root, name: "needle", updatedAt: after})
+	foreign := listConversation(t, pool, listConvSeed{ownerID: other, name: "needle"})
+	foreignChild := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: foreign, name: "needle"})
+	ledger := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: root, nodeCnt: &zero, name: "needle"})
+	ledgerChild := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: ledger, name: "needle"})
+	excluded := listConversation(t, pool, listConvSeed{ownerID: owner, parentID: root, entry: "recall-summary", name: "needle"})
+	independent := listConversation(t, pool, listConvSeed{ownerID: owner, name: "needle", updatedAt: after})
+	another := listConversation(t, pool, listConvSeed{ownerID: owner, name: "needle", updatedAt: after})
+	listChild(t, pool, listChildSeed{childID: "c_reference_open", convID: leaf, kind: "fundi", labels: map[string]string{"team": "infra"}})
+	listChild(t, pool, listChildSeed{childID: "c_reference_exited", convID: sibling, kind: "fundi", exitedAt: &after})
+	listChild(t, pool, listChildSeed{childID: "c_reference_closed", convID: independent, kind: "claude", closedAt: &after})
+	insertTurn(t, pool, leaf, seedTurn{ordinal: 0})
+	insertTurn(t, pool, sibling, seedTurn{ordinal: 0})
+	insertTurn(t, pool, sibling, seedTurn{ordinal: 1})
+	token := fmt.Sprintf("reference%d", time.Now().UnixNano())
+	bm25 := listBM25Ready(t, pool)
+	if bm25 {
+		listWindow(t, pool, leaf, owner, token, 0)
+		listWindow(t, pool, sibling, owner, token+" "+token, 0)
+		listWindow(t, pool, independent, owner, token, 0)
+		listWindow(t, pool, another, owner, token, 0)
 	}
-	return ""
-}
-
-// bm25WindowAvailable reports whether the BM25 index over conversation windows
-// exists on this database. Recall search installs it with the pg_textsearch
-// extension; an install without it cannot answer a Query.
-func (i *Insights) bm25WindowAvailable(ctx context.Context) (bool, error) {
-	var ok bool
-	err := i.pool.QueryRow(ctx,
-		"SELECT to_regclass('"+bm25WindowIndex+"') IS NOT NULL").Scan(&ok)
-	if err != nil {
-		return false, fmt.Errorf("probe %s: %w", bm25WindowIndex, err)
+	scopes := []struct {
+		name  string
+		scope insights.Scope
+	}{
+		{"all", insights.ScopeAll()},
+		{"owner", insights.ScopeOwner(owner)},
+		{"subtree", insights.ScopeSubtree(insights.SubtreeSelector{ConversationIDs: []string{root, mid, low, leaf, sibling, foreignChild, ledger, ledgerChild, excluded, independent, another}})},
 	}
-	return ok, nil
-}
-
-// Visible reports whether conversationID is inside scope. Unknown and
-// malformed ids answer identically: (false, nil).
-func (i *Insights) Visible(ctx context.Context, scope Scope, conversationID string) (bool, error) {
-	if !strictUUID(conversationID) {
-		return false, nil
+	parents := []struct{ name, id string }{
+		{"top", ""}, {"root", root}, {"foreign", foreign}, {"ledger", ledger},
 	}
-	var a argList
-	query := `SELECT EXISTS (
-	    SELECT 1 FROM conversations.conversation c
-	    WHERE c.id = ` + a.next(conversationID) + `::uuid
-	      AND ` + scope.cond(&a, "c.owner_user_id", "c.id", "c.external_ref") + `)`
-	var ok bool
-	if err := i.pool.QueryRow(ctx, query, a.args...).Scan(&ok); err != nil {
-		return false, fmt.Errorf("visible conversation: %w", err)
+	filters := []struct {
+		name   string
+		filter Filter
+	}{
+		{"none", Filter{}}, {"query", Filter{Query: token}},
+		{"state", Filter{States: []State{StateOpen, StateNoAgent}}},
+		{"kind", Filter{Kinds: []string{"fundi"}}},
+		{"name", Filter{NameContains: "needle"}}, {"cwd", Filter{CwdContains: "/needle"}},
+		{"labels", Filter{Labels: map[string]string{"team": "infra"}}},
+		{"since", Filter{Since: &base}}, {"until", Filter{Until: &base}},
 	}
-	return ok, nil
+	sorts := []struct {
+		name string
+		sort Sort
+	}{
+		{"recent", SortRecent}, {"created", SortCreated}, {"relevance", SortRelevance},
+	}
+	for _, s := range scopes {
+		for _, order := range sorts {
+			for _, p := range parents {
+				for _, test := range filters {
+					if order.sort == SortRelevance && test.filter.Query == "" {
+						continue
+					}
+					t.Run(s.name+"/"+order.name+"/"+p.name+"/"+test.name, func(t *testing.T) {
+						if test.filter.Query != "" && !bm25 {
+							t.Skip("BM25 index unavailable")
+						}
+						c := assert.NewAborting(t)
+						f := test.filter
+						f.Sort, f.ParentConversationID, f.Limit = order.sort, p.id, 2
+						for {
+							want, wantNext, err := referenceList(ctx, db, s.scope, f)
+							c.NoError(err, "reference list")
+							got, next, err := db.List(ctx, s.scope, f)
+							c.NoError(err, "list")
+							for n := range want {
+								want[n].CostUSD = 0
+							}
+							for n := range got {
+								got[n].CostUSD = 0
+							}
+							// In the unfiltered top-level cases root must have only mid and sibling
+							// as children. Counting either ledger or excluded breaks row equality.
+							c.EqDeep(want, got, "rows at cursor %q", f.Cursor)
+							c.Eq(wantNext, next, "next cursor")
+							if next == "" {
+								break
+							}
+							c.True(next != f.Cursor, "cursor must advance")
+							f.Cursor = next
+						}
+					})
+				}
+			}
+		}
+	}
 }

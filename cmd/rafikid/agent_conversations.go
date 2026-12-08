@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 
+	"go.graveland.dev/rafiki/pkg/convlist"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/insights"
-	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/users"
 )
 
@@ -127,39 +127,38 @@ func (r *conversationReader) ConversationList(ctx context.Context, q tools.Conve
 }
 
 // listFilterFromTool maps the tool layer's stringly list query onto
-// insights.ListFilter. The conversation_list tool validates sort and states
+// convlist.Filter. The conversation_list tool validates sort and states
 // against their vocabularies before the reader sees them, so the default arms
 // here are unreachable from a shipped tool; they fail loudly rather than
 // silently re-ordering rows or widening the state filter.
-func listFilterFromTool(q tools.ConversationListQuery) (insights.ListFilter, error) {
-	var sort insights.ListSort
+func listFilterFromTool(q tools.ConversationListQuery) (convlist.Filter, error) {
+	var sort convlist.Sort
 	switch q.Sort {
 	case "", "recent":
-		sort = insights.ListSortRecent
+		sort = convlist.SortRecent
 	case "created":
-		sort = insights.ListSortCreated
+		sort = convlist.SortCreated
 	case "relevance":
-		sort = insights.ListSortRelevance
+		sort = convlist.SortRelevance
 	default:
-		return insights.ListFilter{}, fmt.Errorf("conversation_list: unknown sort %q", q.Sort)
+		return convlist.Filter{}, fmt.Errorf("conversation_list: unknown sort %q", q.Sort)
 	}
-	states := make([]insights.ListState, 0, len(q.States))
+	states := make([]convlist.State, 0, len(q.States))
 	for _, s := range q.States {
-		switch insights.ListState(s) {
-		case insights.ListStateOpen, insights.ListStateExited,
-			insights.ListStateClosed, insights.ListStateNoAgent:
-			states = append(states, insights.ListState(s))
+		switch convlist.State(s) {
+		case convlist.StateOpen, convlist.StateExited,
+			convlist.StateClosed, convlist.StateNoAgent:
+			states = append(states, convlist.State(s))
 		default:
-			return insights.ListFilter{}, fmt.Errorf("conversation_list: unknown state %q", s)
+			return convlist.Filter{}, fmt.Errorf("conversation_list: unknown state %q", s)
 		}
 	}
-	return insights.ListFilter{
+	return convlist.Filter{
 		Limit: q.Limit, Cursor: q.Cursor, Sort: sort,
 		ParentConversationID: q.ParentConversationID, Query: q.Query,
 		States: states, Kinds: q.Kinds,
 		NameContains: q.NameContains, CwdContains: q.CwdContains,
 		Labels: q.Labels, Since: q.Since, Until: q.Until,
-		Excluded: recall.ExcludedEntrypoints,
 	}, nil
 }
 

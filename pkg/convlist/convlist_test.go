@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-package insights
+package convlist
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -13,15 +14,13 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
+
+	"go.graveland.dev/rafiki/pkg/insights"
+	"go.graveland.dev/rafiki/pkg/routing"
 )
 
-// listExcluded mirrors recall.ExcludedEntrypoints without importing pkg/recall:
-// pkg/insights stays free of that dependency, and every caller passes the list
-// the way these tests do.
-var listExcluded = []string{"recall-summary", "analyze"}
-
 // listOwnerUser creates the fixture owner: a conversations.users row with a
-// per-run unique name, returning the id a ScopeOwner bounds listings with.
+// per-run unique name, returning the id a insights.ScopeOwner bounds listings with.
 func listOwnerUser(t *testing.T, pool *pgxpool.Pool, label string) string {
 	t.Helper()
 	return ensureUser(t, pool, fmt.Sprintf("%s-%d", label, time.Now().UnixNano()))
@@ -159,14 +158,6 @@ VALUES ($1::uuid, 999, 'user', '"seed"') RETURNING id::text`, convID).Scan(&id)
 	return id
 }
 
-func listPricing(t *testing.T, pool *pgxpool.Pool, model string, prompt, completion, cacheRead float64) {
-	t.Helper()
-	_, err := pool.Exec(context.Background(), `
-INSERT INTO conversations.model_pricing (model_id, prompt_usd, completion_usd, cache_read_usd)
-VALUES ($1, $2, $3, $4)`, model, prompt, completion, cacheRead)
-	assert.NewAborting(t).NoError(err, "insert model_pricing fixture")
-}
-
 // listBM25Ready reports whether this database carries the BM25 index a Query
 // needs. Recall search installs it with pg_textsearch; tests that exercise the
 // query itself skip without it.
@@ -180,7 +171,7 @@ func listBM25Ready(t *testing.T, pool *pgxpool.Pool) bool {
 }
 
 // listIDs collects one listing into id strings.
-func listIDs(rows []ConversationListing) []string {
+func listIDs(rows []Row) []string {
 	out := make([]string, len(rows))
 	for i, r := range rows {
 		out[i] = r.ID
@@ -189,8 +180,8 @@ func listIDs(rows []ConversationListing) []string {
 }
 
 // listByID indexes one listing by conversation id.
-func listByID(rows []ConversationListing) map[string]ConversationListing {
-	out := make(map[string]ConversationListing, len(rows))
+func listByID(rows []Row) map[string]Row {
+	out := make(map[string]Row, len(rows))
 	for _, r := range rows {
 		out[r.ID] = r
 	}
@@ -208,9 +199,9 @@ func TestListConversationsTopLevelAndChildren(t *testing.T) {
 	root := listConversation(t, pool, listConvSeed{ownerID: owner, name: "root"})
 	kid := listConversation(t, pool, listConvSeed{ownerID: owner, name: "kid", parentID: root})
 	thread := listConversation(t, pool, listConvSeed{ownerID: owner, name: "thread", parentID: kid})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	top, next, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Excluded: listExcluded})
+	top, next, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{})
 	c.Require().NoError(err, "top-level list")
 	c.Eq("", next, "next on a single-row page")
 	c.Require().Len(top, 1, "top-level rows = %d, want the root only", len(top))
@@ -219,14 +210,14 @@ func TestListConversationsTopLevelAndChildren(t *testing.T) {
 	c.Eq("", top[0].ParentConversationID, "root ParentConversationID")
 	c.Eq("root", top[0].Name, "root Name")
 
-	kids, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{ParentConversationID: root, Excluded: listExcluded})
+	kids, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{ParentConversationID: root})
 	c.Require().NoError(err, "expand root")
 	c.Require().Len(kids, 1, "rows under root = %d, want the child conversation only", len(kids))
 	c.Eq(kid, kids[0].ID, "row under root")
 	c.Eq(1, kids[0].ChildCount, "kid ChildCount")
 	c.Eq(root, kids[0].ParentConversationID, "kid ParentConversationID")
 
-	threads, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{ParentConversationID: kid, Excluded: listExcluded})
+	threads, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{ParentConversationID: kid})
 	c.Require().NoError(err, "expand kid")
 	c.Require().Len(threads, 1, "rows under kid = %d, want the thread conversation only", len(threads))
 	c.Eq(thread, threads[0].ID, "row under kid")
@@ -253,9 +244,9 @@ func TestListConversationsExcludesEntrypointsAndLedgers(t *testing.T) {
 		ownerID: owner, name: "forked", nodeCnt: &zero,
 		forkFrom: listForkSource(t, pool, forkSrc),
 	})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	rows, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Excluded: listExcluded})
+	rows, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{})
 	c.Require().NoError(err, "list")
 	c.Require().Len(rows, 1, "listed rows = %d, want the forked conversation only", len(rows))
 	c.Eq(forked, rows[0].ID, "the sole listed row")
@@ -286,22 +277,22 @@ func TestListConversationsStates(t *testing.T) {
 	listChild(t, pool, listChildSeed{childID: "c-states-open", convID: openConv, kind: "fundi", name: "open child"})
 	listChild(t, pool, listChildSeed{childID: "c-states-exited", convID: exitedConv, kind: "fundi", name: "exited child", exitedAt: &past})
 	listChild(t, pool, listChildSeed{childID: closedRef, kind: "claude", name: "closed child", closedAt: &past})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	all, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Excluded: listExcluded})
+	all, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{})
 	c.Require().NoError(err, "list all states")
 	byID := listByID(all)
 	c.Require().Eq(4, len(byID), "listed rows = %d, want the four fixtures", len(byID))
-	c.Eq(ListStateOpen, byID[openConv].State, "open state")
-	c.Eq(ListStateExited, byID[exitedConv].State, "exited state")
-	c.Eq(ListStateClosed, byID[closedConv].State, "closed state")
-	c.Eq(ListStateNoAgent, byID[noAgentConv].State, "no-agent state")
+	c.Eq(StateOpen, byID[openConv].State, "open state")
+	c.Eq(StateExited, byID[exitedConv].State, "exited state")
+	c.Eq(StateClosed, byID[closedConv].State, "closed state")
+	c.Eq(StateNoAgent, byID[noAgentConv].State, "no-agent state")
 	c.Eq("c-states-open", byID[openConv].ChildID, "child linked by conversation_id")
 	c.Eq("fundi", byID[openConv].Kind, "kind of the conversation_id-linked child")
 	c.Eq(closedRef, byID[closedConv].ChildID, "child linked by external_ref")
 
-	asked, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{
-		States: []ListState{ListStateOpen, ListStateClosed}, Excluded: listExcluded,
+	asked, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{
+		States: []State{StateOpen, StateClosed},
 	})
 	c.Require().NoError(err, "list by states")
 	got := listIDs(asked)
@@ -320,28 +311,28 @@ func TestListConversationsMatchedDescendantKeepsAncestor(t *testing.T) {
 	root := listConversation(t, pool, listConvSeed{ownerID: owner, name: "root-plain"})
 	kid := listConversation(t, pool, listConvSeed{ownerID: owner, name: "kid-plain", parentID: root})
 	thread := listConversation(t, pool, listConvSeed{ownerID: owner, name: needle, parentID: kid})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	top, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{NameContains: needle, Excluded: listExcluded})
+	top, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{NameContains: needle})
 	c.Require().NoError(err, "top-level filtered list")
 	c.Require().Len(top, 1, "filtered top-level rows = %d, want the root as ancestor", len(top))
 	c.Eq(root, top[0].ID, "filtered top-level row")
 	c.Eq(1, top[0].ChildCount, "root ChildCount under the filter")
 
-	kids, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{NameContains: needle, ParentConversationID: root, Excluded: listExcluded})
+	kids, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{NameContains: needle, ParentConversationID: root})
 	c.Require().NoError(err, "expand root under the filter")
 	c.Require().Len(kids, 1, "filtered rows under root = %d, want the middle conversation", len(kids))
 	c.Eq(kid, kids[0].ID, "filtered row under root")
 	c.Eq(1, kids[0].ChildCount, "kid ChildCount under the filter")
 
-	threads, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{NameContains: needle, ParentConversationID: kid, Excluded: listExcluded})
+	threads, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{NameContains: needle, ParentConversationID: kid})
 	c.Require().NoError(err, "expand kid under the filter")
 	c.Require().Len(threads, 1, "filtered rows under kid = %d, want the match itself", len(threads))
 	c.Eq(thread, threads[0].ID, "filtered row under kid")
 	c.Eq(0, threads[0].ChildCount, "thread ChildCount under the filter")
 
 	// Without the filter the same levels list every conversation.
-	plain, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{ParentConversationID: root, Excluded: listExcluded})
+	plain, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{ParentConversationID: root})
 	c.Require().NoError(err, "unfiltered expand root")
 	c.Require().Len(plain, 1, "unfiltered rows under root = %d, want the middle conversation only (it is the only child of the root)", len(plain))
 	c.Eq(kid, plain[0].ID, "unfiltered row under root")
@@ -349,13 +340,13 @@ func TestListConversationsMatchedDescendantKeepsAncestor(t *testing.T) {
 
 // listPagingWalk pages through a listing with limit until next is empty,
 // returning every row id in walk order.
-func listPagingWalk(c *assert.C, ctx context.Context, ins *Insights, scope Scope, f ListFilter, limit int) []string {
+func listPagingWalk(c *assert.C, ctx context.Context, ins *Store, scope insights.Scope, f Filter, limit int) []string {
 	var got []string
 	cursor := f.Cursor
 	for i := 0; i < 10; i++ {
 		f.Cursor = cursor
 		f.Limit = limit
-		rows, next, err := ins.ListConversations(ctx, scope, f)
+		rows, next, err := ins.List(ctx, scope, f)
 		c.Require().NoError(err, "paging walk page %d", i)
 		for _, r := range rows {
 			got = append(got, r.ID)
@@ -389,7 +380,7 @@ func TestListConversationsPagingRecent(t *testing.T) {
 		listConversation(t, pool, listConvSeed{ownerID: owner, createdAt: shared, updatedAt: shared}),
 		listConversation(t, pool, listConvSeed{ownerID: owner, createdAt: shared, updatedAt: shared}),
 	)
-	ins := New(pool)
+	ins := New(pool, nil)
 
 	var expected []string
 	rows, err := pool.Query(ctx,
@@ -404,7 +395,7 @@ func TestListConversationsPagingRecent(t *testing.T) {
 	c.Require().NoError(rows.Err(), "oracle rows")
 	c.Require().Eq(9, len(expected), "oracle rows = %d, want the nine fixtures", len(expected))
 
-	got := listPagingWalk(c, ctx, ins, ScopeOwner(owner), ListFilter{Excluded: listExcluded, Sort: ListSortRecent}, 3)
+	got := listPagingWalk(c, ctx, ins, insights.ScopeOwner(owner), Filter{Sort: SortRecent}, 3)
 	c.EqDeep(expected, got, "walked order")
 }
 
@@ -427,10 +418,10 @@ func TestListConversationsRecentPagingSkipsARowThatMoves(t *testing.T) {
 		seeded = append(seeded, listConversation(t, pool, listConvSeed{ownerID: owner, createdAt: ts, updatedAt: ts}))
 	}
 	moves := seeded[0]
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	page1, cursor, err := ins.ListConversations(ctx, ScopeOwner(owner),
-		ListFilter{Excluded: listExcluded, Sort: ListSortRecent, Limit: 2})
+	page1, cursor, err := ins.List(ctx, insights.ScopeOwner(owner),
+		Filter{Sort: SortRecent, Limit: 2})
 	c.Require().NoError(err, "page 1")
 	c.EqDeep([]string{seeded[4], seeded[3]}, listIDs(page1), "page 1 holds the two newest")
 	c.Require().NotEq("", cursor, "page 1 must mint a cursor")
@@ -440,8 +431,8 @@ func TestListConversationsRecentPagingSkipsARowThatMoves(t *testing.T) {
 		`UPDATE conversations.conversation SET updated_at = now() WHERE id = $1::uuid`, moves)
 	c.Require().NoError(err, "bump the oldest row")
 
-	page2, next, err := ins.ListConversations(ctx, ScopeOwner(owner),
-		ListFilter{Excluded: listExcluded, Sort: ListSortRecent, Limit: 2, Cursor: cursor})
+	page2, next, err := ins.List(ctx, insights.ScopeOwner(owner),
+		Filter{Sort: SortRecent, Limit: 2, Cursor: cursor})
 	c.Require().NoError(err, "page 2")
 	c.EqDeep([]string{seeded[2], seeded[1]}, listIDs(page2),
 		"the row that moved above the cursor is not returned by the continuation")
@@ -450,7 +441,7 @@ func TestListConversationsRecentPagingSkipsARowThatMoves(t *testing.T) {
 	// The pass returns every row but the one that moved, and returns each of
 	// them exactly once.
 	seen := map[string]int{}
-	for _, r := range append(append([]ConversationListing{}, page1...), page2...) {
+	for _, r := range append(append([]Row{}, page1...), page2...) {
 		seen[r.ID]++
 	}
 	for id, n := range seen {
@@ -461,8 +452,8 @@ func TestListConversationsRecentPagingSkipsARowThatMoves(t *testing.T) {
 	c.False(skipped, "the row that gained activity must not be in this pass")
 
 	// Restarting from the top does return it, at the top.
-	restart, _, err := ins.ListConversations(ctx, ScopeOwner(owner),
-		ListFilter{Excluded: listExcluded, Sort: ListSortRecent, Limit: 2})
+	restart, _, err := ins.List(ctx, insights.ScopeOwner(owner),
+		Filter{Sort: SortRecent, Limit: 2})
 	c.Require().NoError(err, "restart")
 	c.EqDeep([]string{moves, seeded[4]}, listIDs(restart), "a restart from the top returns the moved row first")
 }
@@ -485,7 +476,7 @@ func TestListConversationsPagingCreated(t *testing.T) {
 		listConversation(t, pool, listConvSeed{ownerID: owner, createdAt: shared, updatedAt: shared}),
 		listConversation(t, pool, listConvSeed{ownerID: owner, createdAt: shared, updatedAt: shared}),
 	)
-	ins := New(pool)
+	ins := New(pool, nil)
 
 	var expected []string
 	rows, err := pool.Query(ctx,
@@ -500,7 +491,7 @@ func TestListConversationsPagingCreated(t *testing.T) {
 	c.Require().NoError(rows.Err(), "oracle rows")
 	c.Require().Eq(9, len(expected), "oracle rows = %d, want the nine fixtures", len(expected))
 
-	got := listPagingWalk(c, ctx, ins, ScopeOwner(owner), ListFilter{Excluded: listExcluded, Sort: ListSortCreated}, 3)
+	got := listPagingWalk(c, ctx, ins, insights.ScopeOwner(owner), Filter{Sort: SortCreated}, 3)
 	c.EqDeep(expected, got, "walked order")
 }
 
@@ -525,17 +516,17 @@ func TestListConversationsQuery(t *testing.T) {
 	listWindow(t, pool, twice, owner, "aa "+token+" "+token+" bb", 0)
 	listWindow(t, pool, once, owner, "aa "+token+" bb cc", 0)
 	listWindow(t, pool, other, owner, "nothing relevant here at all", 0)
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	rows, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Query: token, Excluded: listExcluded})
+	rows, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{Query: token})
 	c.Require().NoError(err, "query listing")
 	c.ElementsMatch([]string{twice, once}, listIDs(rows), "query matches")
 	for _, r := range rows {
 		c.NotEq(other, r.ID, "the conversation without the token listed")
 	}
 
-	rel, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{
-		Query: token, Sort: ListSortRelevance, Excluded: listExcluded,
+	rel, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{
+		Query: token, Sort: SortRelevance,
 	})
 	c.Require().NoError(err, "relevance listing")
 	c.Require().Len(rel, 2, "relevance rows = %d, want both matches", len(rel))
@@ -543,15 +534,15 @@ func TestListConversationsQuery(t *testing.T) {
 	c.Eq(once, rel[1].ID, "the window holding the token once sorts second")
 
 	// A relevance cursor pages by score: walk both rows through the cursor.
-	relWalk := listPagingWalk(c, ctx, ins, ScopeOwner(owner), ListFilter{
-		Query: token, Sort: ListSortRelevance, Excluded: listExcluded,
+	relWalk := listPagingWalk(c, ctx, ins, insights.ScopeOwner(owner), Filter{
+		Query: token, Sort: SortRelevance,
 	}, 1)
 	c.EqDeep([]string{twice, once}, relWalk, "relevance walk")
 
 	// Without the index the query refuses instead of returning wrong rows.
 	_, err = pool.Exec(ctx, "DROP INDEX conversations.conversation_window_bm25")
 	c.Require().NoError(err, "drop the bm25 index")
-	_, _, err = ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Query: token, Excluded: listExcluded})
+	_, _, err = ins.List(ctx, insights.ScopeOwner(owner), Filter{Query: token})
 	c.ErrorIs(err, ErrContentSearchUnavailable, "query without the bm25 index")
 }
 
@@ -560,27 +551,29 @@ func TestListConversationsQuery(t *testing.T) {
 func TestListConversationsRelevanceNeedsQuery(t *testing.T) {
 	c := assert.NewAborting(t)
 	pool := newTestPool(t)
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	_, _, err := ins.ListConversations(context.Background(), ScopeAll(), ListFilter{Sort: ListSortRelevance})
+	_, _, err := ins.List(context.Background(), insights.ScopeAll(), Filter{Sort: SortRelevance})
 	c.ErrorIs(err, ErrRelevanceNeedsQuery, "relevance sort without a query")
 }
 
 // TestListConversationsTurnsAndCost pins the page aggregates: Turns counts the
-// conversation's turns and CostUSD prices them through model_pricing, the same
-// two laterals Search uses.
+// conversation's turns and CostUSD prices them through the usage pricer.
 func TestListConversationsTurnsAndCost(t *testing.T) {
 	c := assert.NewAborting(t)
 	ctx := context.Background()
 	pool := newTestPool(t)
 	owner := listOwnerUser(t, pool, "cost")
 	conv := listConversation(t, pool, listConvSeed{ownerID: owner, name: "priced"})
-	listPricing(t, pool, "priced-model", 0.001, 0.002, 0.0005)
 	insertTurn(t, pool, conv, seedTurn{ordinal: 0, model: "priced-model", source: "claude", inTok: 100, outTok: 50, cacheRead: 10})
 	insertTurn(t, pool, conv, seedTurn{ordinal: 1, model: "priced-model", source: "claude", inTok: 100, outTok: 50, cacheRead: 10})
-	ins := New(pool)
+	ins := New(pool, func() Usage {
+		return insights.New(pool).WithPricer(func(model string) (routing.ModelPricing, bool) {
+			return routing.ModelPricing{PromptUSD: 0.001, CompletionUSD: 0.002, CacheReadUSD: 0.0005}, model == "priced-model"
+		})
+	})
 
-	rows, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Excluded: listExcluded})
+	rows, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{})
 	c.Require().NoError(err, "list")
 	c.Require().Len(rows, 1, "rows = %d, want the priced conversation", len(rows))
 	c.Eq(2, rows[0].Turns, "Turns")
@@ -598,21 +591,21 @@ func TestVisible(t *testing.T) {
 	owner := listOwnerUser(t, pool, "visible")
 	other := listOwnerUser(t, pool, "visible-other")
 	conv := listConversation(t, pool, listConvSeed{ownerID: owner, name: "mine"})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	ok, err := ins.Visible(ctx, ScopeOwner(owner), conv)
+	ok, err := ins.Visible(ctx, insights.ScopeOwner(owner), conv)
 	c.Require().NoError(err, "visible in scope")
 	c.True(ok, "an in-scope conversation must be visible")
 
-	ok, err = ins.Visible(ctx, ScopeOwner(other), conv)
+	ok, err = ins.Visible(ctx, insights.ScopeOwner(other), conv)
 	c.Require().NoError(err, "visible out of scope")
 	c.False(ok, "another owner's conversation must not be visible")
 
-	ok, err = ins.Visible(ctx, ScopeOwner(owner), "0b1e2f3a-1111-4222-8333-444455556666")
+	ok, err = ins.Visible(ctx, insights.ScopeOwner(owner), "0b1e2f3a-1111-4222-8333-444455556666")
 	c.Require().NoError(err, "visible unknown uuid")
 	c.False(ok, "an unknown uuid must not be visible")
 
-	ok, err = ins.Visible(ctx, ScopeOwner(owner), "not-a-uuid")
+	ok, err = ins.Visible(ctx, insights.ScopeOwner(owner), "not-a-uuid")
 	c.NoError(err, "visible malformed id")
 	c.False(ok, "a malformed id must not be visible")
 
@@ -625,14 +618,14 @@ func TestVisible(t *testing.T) {
 		strings.ReplaceAll(conv, "-", ""),
 		"urn:uuid:0b1e2f3a-1111-4222-8333-444455556666",
 	} {
-		ok, err = ins.Visible(ctx, ScopeOwner(owner), spelling)
+		ok, err = ins.Visible(ctx, insights.ScopeOwner(owner), spelling)
 		c.NoError(err, "visible non-canonical spelling %q", spelling)
 		c.False(ok, "non-canonical spelling %q must not be visible", spelling)
 	}
 
 	// A canonical uuid spelled in upper case is the same uuid: the case is
 	// normalised, so the id stays visible instead of silently vanishing.
-	ok, err = ins.Visible(ctx, ScopeOwner(owner), strings.ToUpper(conv))
+	ok, err = ins.Visible(ctx, insights.ScopeOwner(owner), strings.ToUpper(conv))
 	c.Require().NoError(err, "visible upper-case spelling")
 	c.True(ok, "an upper-case spelling of a visible id must stay visible")
 }
@@ -650,14 +643,14 @@ func TestListConversationsSharedConversationChildPickedOnce(t *testing.T) {
 	shared := listConversation(t, pool, listConvSeed{ownerID: owner, name: "shared", parentID: root})
 	listChild(t, pool, listChildSeed{childID: "c-bbb-shared", convID: shared, kind: "fundi", name: "second"})
 	listChild(t, pool, listChildSeed{childID: "c-aaa-shared", convID: shared, kind: "fundi", name: "first"})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	top, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Excluded: listExcluded})
+	top, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{})
 	c.Require().NoError(err, "top-level list")
 	c.Require().Len(top, 1, "top-level rows = %d, want the root once", len(top))
 	c.Eq(1, top[0].ChildCount, "root ChildCount with a twice-linked child")
 
-	kids, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{ParentConversationID: root, Excluded: listExcluded})
+	kids, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{ParentConversationID: root})
 	c.Require().NoError(err, "expand root")
 	c.Require().Len(kids, 1, "rows under root = %d, want the shared conversation once", len(kids))
 	c.Eq(shared, kids[0].ID, "row under root")
@@ -678,14 +671,14 @@ func TestListConversationsIlikeEscapesWildcards(t *testing.T) {
 	decoy := listConversation(t, pool, listConvSeed{ownerID: owner, name: fmt.Sprintf("fooxbar-%d", tok)})
 	pct := listConversation(t, pool, listConvSeed{ownerID: owner, name: fmt.Sprintf("50%%off-%d", tok)})
 	pctDecoy := listConversation(t, pool, listConvSeed{ownerID: owner, name: fmt.Sprintf("50Xoff-%d", tok)})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	got, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{NameContains: "foo_bar", Excluded: listExcluded})
+	got, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{NameContains: "foo_bar"})
 	c.Require().NoError(err, "name filter with an underscore")
 	c.EqDeep([]string{underscore}, listIDs(got), "foo_bar must match only the literal name")
 	c.NotContains(listIDs(got), decoy, "the underscore acted as a wildcard")
 
-	got, _, err = ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{NameContains: "50%off", Excluded: listExcluded})
+	got, _, err = ins.List(ctx, insights.ScopeOwner(owner), Filter{NameContains: "50%off"})
 	c.Require().NoError(err, "name filter with a percent")
 	c.EqDeep([]string{pct}, listIDs(got), "50%off must match only the literal name")
 	c.NotContains(listIDs(got), pctDecoy, "the percent acted as a wildcard")
@@ -712,9 +705,9 @@ func TestListConversationsOuterTiesBreakInUUIDOrder(t *testing.T) {
 	ts := time.Now().Add(-time.Hour).Truncate(time.Second)
 	listConversation(t, pool, listConvSeed{ownerID: owner, id: idLow, name: "tie-a", updatedAt: ts})
 	listConversation(t, pool, listConvSeed{ownerID: owner, id: idHigh, name: "tie-b", updatedAt: ts})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	got, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Excluded: listExcluded})
+	got, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{})
 	c.Require().NoError(err, "tied listing")
 	c.EqDeep([]string{idHigh, idLow}, listIDs(got), "ties must break by uuid descending")
 }
@@ -731,13 +724,13 @@ func TestListConversationsKindsFilter(t *testing.T) {
 	listConversation(t, pool, listConvSeed{ownerID: owner, name: "no-agent"})
 	listChild(t, pool, listChildSeed{childID: "c-kinds-fundi", convID: fundiConv, kind: "fundi"})
 	listChild(t, pool, listChildSeed{childID: "c-kinds-claude", convID: claudeConv, kind: "claude"})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	got, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Kinds: []string{"fundi"}, Excluded: listExcluded})
+	got, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{Kinds: []string{"fundi"}})
 	c.Require().NoError(err, "kinds filter fundi")
 	c.EqDeep([]string{fundiConv}, listIDs(got), "kinds fundi")
 
-	got, _, err = ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Kinds: []string{"fundi", "claude"}, Excluded: listExcluded})
+	got, _, err = ins.List(ctx, insights.ScopeOwner(owner), Filter{Kinds: []string{"fundi", "claude"}})
 	c.Require().NoError(err, "kinds filter both")
 	c.ElementsMatch([]string{fundiConv, claudeConv}, listIDs(got), "kinds fundi+claude must list both children and exclude the no-agent row")
 }
@@ -754,10 +747,10 @@ func TestListConversationsLabelsFilter(t *testing.T) {
 	bare := listConversation(t, pool, listConvSeed{ownerID: owner, name: "no labels"})
 	listChild(t, pool, listChildSeed{childID: "c-labels-a", convID: matched, kind: "fundi", labels: map[string]string{"rafiki/parent": "p-1"}})
 	listChild(t, pool, listChildSeed{childID: "c-labels-b", convID: other, kind: "fundi", labels: map[string]string{"other": "x"}})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	got, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{
-		Labels: map[string]string{"rafiki/parent": "p-1"}, Excluded: listExcluded,
+	got, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{
+		Labels: map[string]string{"rafiki/parent": "p-1"},
 	})
 	c.Require().NoError(err, "labels filter")
 	c.EqDeep([]string{matched}, listIDs(got), "labels containment must match only the child holding the pair")
@@ -777,13 +770,13 @@ func TestListConversationsCwdContainsArms(t *testing.T) {
 	childCwd := listConversation(t, pool, listConvSeed{ownerID: owner, name: "child cwd"})
 	listChild(t, pool, listChildSeed{childID: "c-cwd-child", convID: childCwd, kind: "fundi", cwd: fmt.Sprintf("/repo/beta-%d/work", tok)})
 	other := listConversation(t, pool, listConvSeed{ownerID: owner, name: "elsewhere", cwd: fmt.Sprintf("/elsewhere-%d", tok)})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	got, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{CwdContains: fmt.Sprintf("/repo/alpha-%d", tok), Excluded: listExcluded})
+	got, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{CwdContains: fmt.Sprintf("/repo/alpha-%d", tok)})
 	c.Require().NoError(err, "cwd filter, conversation arm")
 	c.EqDeep([]string{convCwd}, listIDs(got), "the conversation cwd arm")
 
-	got, _, err = ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{CwdContains: fmt.Sprintf("/repo/beta-%d", tok), Excluded: listExcluded})
+	got, _, err = ins.List(ctx, insights.ScopeOwner(owner), Filter{CwdContains: fmt.Sprintf("/repo/beta-%d", tok)})
 	c.Require().NoError(err, "cwd filter, child arm")
 	c.EqDeep([]string{childCwd}, listIDs(got), "the child cwd arm")
 	c.NotContains(listIDs(got), other, "an unrelated cwd must not match")
@@ -800,19 +793,19 @@ func TestListConversationsSinceUntilBounds(t *testing.T) {
 	first := listConversation(t, pool, listConvSeed{ownerID: owner, updatedAt: base})
 	middle := listConversation(t, pool, listConvSeed{ownerID: owner, updatedAt: base.Add(time.Hour)})
 	last := listConversation(t, pool, listConvSeed{ownerID: owner, updatedAt: base.Add(2 * time.Hour)})
-	ins := New(pool)
+	ins := New(pool, nil)
 
 	since := base.Add(30 * time.Minute)
-	got, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Since: &since, Excluded: listExcluded})
+	got, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{Since: &since})
 	c.Require().NoError(err, "since only")
 	c.ElementsMatch([]string{middle, last}, listIDs(got), "since must keep rows at and after the bound")
 
 	until := base.Add(90 * time.Minute)
-	got, _, err = ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Until: &until, Excluded: listExcluded})
+	got, _, err = ins.List(ctx, insights.ScopeOwner(owner), Filter{Until: &until})
 	c.Require().NoError(err, "until only")
 	c.ElementsMatch([]string{first, middle}, listIDs(got), "until must exclude the bound itself")
 
-	got, _, err = ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Since: &since, Until: &until, Excluded: listExcluded})
+	got, _, err = ins.List(ctx, insights.ScopeOwner(owner), Filter{Since: &since, Until: &until})
 	c.Require().NoError(err, "since and until")
 	c.EqDeep([]string{middle}, listIDs(got), "the combined window keeps only the middle row")
 }
@@ -829,9 +822,9 @@ func TestListConversationsNameMatchesChildName(t *testing.T) {
 	conv := listConversation(t, pool, listConvSeed{ownerID: owner, name: "plain conversation"})
 	listChild(t, pool, listChildSeed{childID: "c-childname", convID: conv, kind: "fundi", name: needle})
 	other := listConversation(t, pool, listConvSeed{ownerID: owner, name: "another conversation"})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	got, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{NameContains: needle, Excluded: listExcluded})
+	got, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{NameContains: needle})
 	c.Require().NoError(err, "name filter over the child arm")
 	c.EqDeep([]string{conv}, listIDs(got), "the child's name must match for its conversation")
 	c.NotContains(listIDs(got), other, "a conversation without the name must not match")
@@ -848,14 +841,14 @@ func TestListConversationsScopeExcludesOtherOwners(t *testing.T) {
 	ownerB := listOwnerUser(t, pool, "scope-b")
 	convA := listConversation(t, pool, listConvSeed{ownerID: ownerA, name: "a's"})
 	convB := listConversation(t, pool, listConvSeed{ownerID: ownerB, name: "b's"})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	got, _, err := ins.ListConversations(ctx, ScopeOwner(ownerA), ListFilter{Excluded: listExcluded})
+	got, _, err := ins.List(ctx, insights.ScopeOwner(ownerA), Filter{})
 	c.Require().NoError(err, "scoped listing")
 	c.EqDeep([]string{convA}, listIDs(got), "scope owner a")
 	c.NotContains(listIDs(got), convB, "another owner's conversation in the same database must never list")
 
-	got, _, err = ins.ListConversations(ctx, ScopeOwner(ownerB), ListFilter{Excluded: listExcluded})
+	got, _, err = ins.List(ctx, insights.ScopeOwner(ownerB), Filter{})
 	c.Require().NoError(err, "scoped listing, other owner")
 	c.EqDeep([]string{convB}, listIDs(got), "scope owner b")
 }
@@ -870,12 +863,12 @@ func TestListConversationsClosedOutranksExited(t *testing.T) {
 	past := time.Now().Add(-time.Hour)
 	conv := listConversation(t, pool, listConvSeed{ownerID: owner, name: "both stamps"})
 	listChild(t, pool, listChildSeed{childID: "c-both-stamps", convID: conv, kind: "fundi", exitedAt: &past, closedAt: &past})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	got, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Excluded: listExcluded})
+	got, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{})
 	c.Require().NoError(err, "list")
 	c.Require().Len(got, 1, "rows = %d, want the stamped conversation", len(got))
-	c.Eq(ListStateClosed, got[0].State, "closed_at must outrank exited_at")
+	c.Eq(StateClosed, got[0].State, "closed_at must outrank exited_at")
 }
 
 // TestListConversationsConversationArmWinsOverRefArm pins COALESCE(k1, k2):
@@ -888,9 +881,9 @@ func TestListConversationsConversationArmWinsOverRefArm(t *testing.T) {
 	conv := listConversation(t, pool, listConvSeed{ownerID: owner, name: "both arms", ref: "c-ref-child"})
 	listChild(t, pool, listChildSeed{childID: "c-conv-child", convID: conv, kind: "fundi", name: "by conversation"})
 	listChild(t, pool, listChildSeed{childID: "c-ref-child", kind: "claude", name: "by external_ref"})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	got, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Excluded: listExcluded})
+	got, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{})
 	c.Require().NoError(err, "list")
 	c.Require().Len(got, 1, "rows = %d, want the conversation once (both arms match)", len(got))
 	c.Eq("c-conv-child", got[0].ChildID, "the conversation_id arm must win")
@@ -907,9 +900,9 @@ func TestListConversationsLimitDefault(t *testing.T) {
 INSERT INTO conversations.conversation (owner_user_id, name, node_count, origin_entrypoint, driven_by)
 SELECT $1::uuid, 'row-' || g, 1, 'test', 'client' FROM generate_series(1, 51) g`, owner)
 	c.Require().NoError(err, "seed 51 rows")
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	rows, next, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Excluded: listExcluded})
+	rows, next, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{})
 	c.Require().NoError(err, "default listing")
 	c.Len(rows, 50, "the default limit must be 50")
 	c.NotEq("", next, "one row must remain for the next page")
@@ -926,9 +919,9 @@ func TestListConversationsLimitClampsToMax(t *testing.T) {
 INSERT INTO conversations.conversation (owner_user_id, name, node_count, origin_entrypoint, driven_by)
 SELECT $1::uuid, 'row-' || g, 1, 'test', 'client' FROM generate_series(1, 501) g`, owner)
 	c.Require().NoError(err, "seed 501 rows")
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	rows, next, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Limit: 1000, Excluded: listExcluded})
+	rows, next, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{Limit: 1000})
 	c.Require().NoError(err, "clamped listing")
 	c.Len(rows, 500, "a Limit above 500 must clamp to 500")
 	c.NotEq("", next, "one row must remain for the next page")
@@ -945,7 +938,7 @@ func TestListConversationsParentFilterIDSpellings(t *testing.T) {
 	owner := listOwnerUser(t, pool, "badparent")
 	root := listConversation(t, pool, listConvSeed{ownerID: owner, name: "top"})
 	kid := listConversation(t, pool, listConvSeed{ownerID: owner, name: "kid", parentID: root})
-	ins := New(pool)
+	ins := New(pool, nil)
 
 	for _, bad := range []string{
 		"not-a-uuid",
@@ -954,7 +947,7 @@ func TestListConversationsParentFilterIDSpellings(t *testing.T) {
 		"0b1e2f3a111142228333444455556666",
 		"0b1e2f3a-1111-4222-8333-444455556666",
 	} {
-		rows, next, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{ParentConversationID: bad, Excluded: listExcluded})
+		rows, next, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{ParentConversationID: bad})
 		c.NoError(err, "parent %q", bad)
 		c.Empty(rows, "parent %q must return no rows", bad)
 		c.Eq("", next, "parent %q must return no cursor", bad)
@@ -962,8 +955,8 @@ func TestListConversationsParentFilterIDSpellings(t *testing.T) {
 
 	// A canonical uuid in upper case is the same parent: the case is
 	// normalised, so a human-pasted id expands instead of listing nothing.
-	rows, next, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{
-		ParentConversationID: strings.ToUpper(root), Excluded: listExcluded,
+	rows, next, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{
+		ParentConversationID: strings.ToUpper(root),
 	})
 	c.Require().NoError(err, "upper-case parent spelling")
 	c.EqDeep([]string{kid}, listIDs(rows), "the upper-case parent spelling expands like the lower-case one")
@@ -989,18 +982,18 @@ func TestListConversationsParentCursorSpellingIsNormalised(t *testing.T) {
 			updatedAt: base.Add(time.Duration(i) * time.Minute),
 		})
 	}
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	first, next, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{
-		ParentConversationID: strings.ToUpper(root), Limit: 1, Excluded: listExcluded,
+	first, next, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{
+		ParentConversationID: strings.ToUpper(root), Limit: 1,
 	})
 	c.Require().NoError(err, "first page under the upper-case parent")
 	c.Require().Len(first, 1, "first page rows")
 	c.Require().NotEq("", next, "the first page must leave a next cursor")
 	c.Eq(root, first[0].ParentConversationID, "a row reports its parent in lower case")
 
-	second, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{
-		ParentConversationID: root, Cursor: next, Limit: 1, Excluded: listExcluded,
+	second, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{
+		ParentConversationID: root, Cursor: next, Limit: 1,
 	})
 	c.Require().NoError(err, "a cursor minted under one spelling must continue under the other")
 	c.Require().Len(second, 1, "second page rows")
@@ -1008,11 +1001,11 @@ func TestListConversationsParentCursorSpellingIsNormalised(t *testing.T) {
 
 	// The whole walk, spelled two ways, is the same walk: the lower-case
 	// walk is the oracle for the mixed one.
-	want := listPagingWalk(c, ctx, ins, ScopeOwner(owner), ListFilter{
-		ParentConversationID: root, Excluded: listExcluded,
+	want := listPagingWalk(c, ctx, ins, insights.ScopeOwner(owner), Filter{
+		ParentConversationID: root,
 	}, 2)
-	got := append([]string{first[0].ID}, listPagingWalk(c, ctx, ins, ScopeOwner(owner), ListFilter{
-		ParentConversationID: root, Cursor: next, Excluded: listExcluded,
+	got := append([]string{first[0].ID}, listPagingWalk(c, ctx, ins, insights.ScopeOwner(owner), Filter{
+		ParentConversationID: root, Cursor: next,
 	}, 1)...)
 	c.EqDeep(want, got, "a walk whose pages switch parent spelling must match the uniformly-spelled walk")
 }
@@ -1027,18 +1020,18 @@ func TestListConversationsCursorMismatchesRefused(t *testing.T) {
 	owner := listOwnerUser(t, pool, "cursorguard")
 	ts := time.Now().Add(-time.Hour)
 	listConversation(t, pool, listConvSeed{ownerID: owner, updatedAt: ts})
-	ins := New(pool)
+	ins := New(pool, nil)
 
 	at := ts
-	raw := encodeListCursor(ListSortRecent, "", "0b1e2f3a-1111-4222-8333-444455556666", &at, nil)
+	raw := encodeListCursor(SortRecent, "", "0b1e2f3a-1111-4222-8333-444455556666", &at, nil)
 
-	_, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{
-		Sort: ListSortCreated, Cursor: raw, Excluded: listExcluded,
+	_, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{
+		Sort: SortCreated, Cursor: raw,
 	})
 	c.ErrorIs(err, ErrBadCursor, "a recent cursor cannot page a created request")
 
-	_, _, err = ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{
-		ParentConversationID: owner, Cursor: raw, Excluded: listExcluded,
+	_, _, err = ins.List(ctx, insights.ScopeOwner(owner), Filter{
+		ParentConversationID: owner, Cursor: raw,
 	})
 	c.ErrorIs(err, ErrBadCursor, "a top-level cursor cannot page under a parent")
 }
@@ -1058,7 +1051,7 @@ func TestListConversationsPagingUnderParent(t *testing.T) {
 			ownerID: owner, name: fmt.Sprintf("kid-%d", i), parentID: root, updatedAt: ts,
 		})
 	}
-	ins := New(pool)
+	ins := New(pool, nil)
 
 	var expected []string
 	oracle, err := pool.Query(ctx, `
@@ -1074,10 +1067,10 @@ ORDER BY updated_at DESC, id DESC`, root)
 	c.Require().NoError(oracle.Err(), "oracle rows")
 	c.Require().Eq(5, len(expected), "oracle rows = %d, want the five children", len(expected))
 
-	got := listPagingWalk(c, ctx, ins, ScopeOwner(owner), ListFilter{ParentConversationID: root, Excluded: listExcluded}, 2)
+	got := listPagingWalk(c, ctx, ins, insights.ScopeOwner(owner), Filter{ParentConversationID: root}, 2)
 	c.EqDeep(expected, got, "paging under a parent must walk every child exactly once, in order")
 
-	top, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{Excluded: listExcluded})
+	top, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{})
 	c.Require().NoError(err, "top-level listing for the count")
 	c.Require().Len(top, 1, "top-level rows = %d, want the root", len(top))
 	c.Eq(len(expected), top[0].ChildCount, "ChildCount must equal what the expansion returns")
@@ -1107,16 +1100,16 @@ func TestListConversationsRelevanceAncestorScore(t *testing.T) {
 	listWindow(t, pool, best, owner, "aa "+token+" "+token+" bb", 0)
 	listWindow(t, pool, worse, owner, "aa "+token+" bb cc", 0)
 	listWindow(t, pool, rivalConv, owner, "aa "+token+" bb cc", 0)
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	got, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{
-		Query: token, Sort: ListSortRelevance, Excluded: listExcluded,
+	got, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{
+		Query: token, Sort: SortRelevance,
 	})
 	c.Require().NoError(err, "top-level relevance listing")
 	c.EqDeep([]string{root, rival}, listIDs(got), "the ancestor must sort with its best descendant's score, ahead of the weaker rival")
 
-	kids, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{
-		Query: token, Sort: ListSortRelevance, ParentConversationID: root, Excluded: listExcluded,
+	kids, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{
+		Query: token, Sort: SortRelevance, ParentConversationID: root,
 	})
 	c.Require().NoError(err, "expansion under the ancestor")
 	c.EqDeep([]string{best, worse}, listIDs(kids), "the descendants order by their own scores")
@@ -1134,17 +1127,89 @@ func TestListConversationsChildCountUnderFilter(t *testing.T) {
 	root := listConversation(t, pool, listConvSeed{ownerID: owner, name: "root"})
 	matching := listConversation(t, pool, listConvSeed{ownerID: owner, name: needle, parentID: root})
 	hidden := listConversation(t, pool, listConvSeed{ownerID: owner, name: "unmatched child", parentID: root})
-	ins := New(pool)
+	ins := New(pool, nil)
 
-	top, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{NameContains: needle, Excluded: listExcluded})
+	top, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{NameContains: needle})
 	c.Require().NoError(err, "filtered top-level listing")
 	c.Require().Len(top, 1, "filtered top-level rows = %d, want the root", len(top))
 	c.Eq(1, top[0].ChildCount, "ChildCount must exclude the child the filter drops")
 
-	kids, _, err := ins.ListConversations(ctx, ScopeOwner(owner), ListFilter{NameContains: needle, ParentConversationID: root, Excluded: listExcluded})
+	kids, _, err := ins.List(ctx, insights.ScopeOwner(owner), Filter{NameContains: needle, ParentConversationID: root})
 	c.Require().NoError(err, "filtered expansion")
 	c.Require().Len(kids, 1, "filtered rows under root = %d, want the match only", len(kids))
 	c.Eq(matching, kids[0].ID, "the matched child")
 	c.Eq(top[0].ChildCount, len(kids), "ChildCount must equal the expansion's row count")
 	c.NotContains(listIDs(kids), hidden, "the filtered-out child must not be returned")
+}
+
+type fakeUsage struct {
+	rows      []insights.ConversationUsage
+	selectors []insights.SubtreeSelector
+	priced    [][]insights.ConversationUsage
+	err       error
+}
+
+func (u *fakeUsage) UsageByConversation(_ context.Context, sel insights.SubtreeSelector) ([]insights.ConversationUsage, error) {
+	u.selectors = append(u.selectors, sel)
+	return u.rows, u.err
+}
+
+func (u *fakeUsage) PriceUsage(rows []insights.ConversationUsage) (float64, []string) {
+	u.priced = append(u.priced, rows)
+	var cost float64
+	for _, row := range rows {
+		cost += float64(row.CacheWrite) * 0.25
+	}
+	return cost, nil
+}
+
+func TestListCostIncludesCacheWriteAndUsesThePricer(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := newTestPool(t)
+	first := listConversation(t, pool, listConvSeed{name: "priced"})
+	second := listConversation(t, pool, listConvSeed{name: "also priced"})
+	lookahead := listConversation(t, pool, listConvSeed{name: "priced lookahead", updatedAt: time.Unix(1, 0)})
+	usage := &fakeUsage{rows: []insights.ConversationUsage{
+		{ConversationID: first, Model: "model-a", CacheWrite: 12},
+		{ConversationID: second, Model: "model-a", CacheWrite: 16},
+		{ConversationID: first, Model: "model-b", CacheWrite: 8},
+		{ConversationID: lookahead, Model: "model-a", CacheWrite: 100},
+	}}
+	resolved := 0
+	db := New(pool, func() Usage { resolved++; return usage })
+	rows, next, err := db.List(t.Context(), insights.ScopeAll(), Filter{Limit: 2, NameContains: "priced"})
+	c.NoError(err, "list")
+	c.True(next != "", "a lookahead row should produce a continuation")
+	c.Eq(1, resolved, "resolve usage once per list")
+	c.EqDeep([]insights.SubtreeSelector{{ConversationIDs: []string{second, first}}}, usage.selectors, "read usage only for returned page IDs")
+	c.EqDeep([][]insights.ConversationUsage{{usage.rows[1]}, {usage.rows[0], usage.rows[2]}}, usage.priced, "price each conversation separately")
+	c.Len(rows, 2, "priced page")
+	c.Eq(4.0, rows[0].CostUSD, "cost for second")
+	c.Eq(5.0, rows[1].CostUSD, "cost for first")
+}
+
+func TestListNilUsageListsAtZeroCost(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := newTestPool(t)
+	id := listConversation(t, pool, listConvSeed{})
+	insertTurn(t, pool, id, seedTurn{ordinal: 0, cacheCreate: 12})
+	db := New(pool, func() Usage { return nil })
+	rows, _, err := db.List(t.Context(), insights.ScopeAll(), Filter{})
+	c.NoError(err, "list without usage")
+	c.EqDeep([]string{id}, listIDs(rows), "list row without usage")
+	c.Eq(0.0, rows[0].CostUSD, "cost without usage")
+	c.Eq(1, rows[0].Turns, "turn count does not depend on the pricer")
+}
+
+func TestListUsageErrorFailsThePage(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := newTestPool(t)
+	listConversation(t, pool, listConvSeed{})
+	fail := errors.New("unavailable usage store")
+	db := New(pool, func() Usage { return &fakeUsage{err: fail} })
+	rows, next, err := db.List(t.Context(), insights.ScopeAll(), Filter{})
+	c.ErrorIs(err, fail, "propagate the usage error")
+	c.Eq("list conversations: usage: unavailable usage store", err.Error(), "usage error context")
+	c.EqDeep([]Row(nil), rows, "no partial page")
+	c.Eq("", next, "no continuation for a failed page")
 }

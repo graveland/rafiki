@@ -15,12 +15,12 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/convlist"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/insights"
 	"go.graveland.dev/rafiki/pkg/nativebus"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/quota"
-	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/skills"
 	"go.graveland.dev/rafiki/pkg/users"
@@ -1102,26 +1102,25 @@ func (a connectConversations) List(ctx context.Context, f connectapi.Conversatio
 	if err != nil {
 		return nil, "", err
 	}
-	states := make([]insights.ListState, 0, len(f.States))
+	states := make([]convlist.State, 0, len(f.States))
 	for _, s := range f.States {
-		states = append(states, insights.ListState(s))
+		states = append(states, convlist.State(s))
 	}
-	rows, next, err := a.c.ConversationList(ctx, scope, insights.ListFilter{
-		Limit: f.Limit, Cursor: f.Cursor, Sort: insights.ListSort(f.Sort),
+	rows, next, err := a.c.ConversationList(ctx, scope, convlist.Filter{
+		Limit: f.Limit, Cursor: f.Cursor, Sort: convlist.Sort(f.Sort),
 		ParentConversationID: f.ParentConversationID, Query: f.Query,
 		States: states, Kinds: f.Kinds,
 		NameContains: f.NameContains, CwdContains: f.CwdContains,
 		Labels: f.Labels, Since: f.Since, Until: f.Until,
-		Excluded: recall.ExcludedEntrypoints,
 	})
 	if err != nil {
 		// The three listing sentinels name a caller or environment mistake,
 		// not a daemon fault: they are coded here, before the redacting
 		// ConnectErr, and are not logged as failures.
 		switch {
-		case errors.Is(err, insights.ErrBadCursor), errors.Is(err, insights.ErrRelevanceNeedsQuery):
+		case errors.Is(err, convlist.ErrBadCursor), errors.Is(err, convlist.ErrRelevanceNeedsQuery):
 			return nil, "", connect.NewError(connect.CodeInvalidArgument, err)
-		case errors.Is(err, insights.ErrContentSearchUnavailable):
+		case errors.Is(err, convlist.ErrContentSearchUnavailable):
 			return nil, "", connect.NewError(connect.CodeFailedPrecondition, err)
 		}
 		logIfUncoded("connect: conversation list failed", err)

@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"log/slog"
+
+	"go.graveland.dev/rafiki/pkg/convlist"
 )
 
 // stampConversationParentSQL fills a child's root conversation with the root
@@ -17,7 +19,7 @@ import (
 // down from an eligible row and never reaches a child whose parent it cannot
 // list. A script child's task-ledger row is exactly that shape -- no messages,
 // no fork_from -- so a script coordinator's workers stay at top level.
-const stampConversationParentSQL = `
+var stampConversationParentSQL = `
 WITH me AS (
     SELECT ch.child_id,
            ch.parent_id,
@@ -38,7 +40,7 @@ UPDATE conversations.conversation c
   FROM me, parent, conversations.conversation pc
  WHERE c.id = me.conv_id
    AND pc.id = parent.conv_id
-   AND (pc.node_count > 0 OR pc.fork_from IS NOT NULL)
+   AND ` + convlist.EligibleSQL("pc") + `
    AND c.parent_conversation_id IS NULL
    AND parent.conv_id <> c.id`
 

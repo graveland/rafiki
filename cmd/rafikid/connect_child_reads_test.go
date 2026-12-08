@@ -16,8 +16,8 @@ import (
 	"go.graveland.dev/rafiki/pkg/agentcli/local"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/convlist"
 	"go.graveland.dev/rafiki/pkg/insights"
-	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/server"
 
 	"github.com/multigres/testkit/assert"
@@ -291,16 +291,16 @@ func TestChildConversationsOwnerOfAdminIsNotDaemonWide(t *testing.T) {
 // and answers from fields a test sets.
 type fakeListReads struct {
 	gotScope     insights.Scope
-	gotFilter    insights.ListFilter
+	gotFilter    convlist.Filter
 	gotVisibleID string
 
-	rows    []insights.ConversationListing
+	rows    []convlist.Row
 	next    string
 	err     error
 	visible bool
 }
 
-func (f *fakeListReads) ListConversations(_ context.Context, scope insights.Scope, flt insights.ListFilter) ([]insights.ConversationListing, string, error) {
+func (f *fakeListReads) List(_ context.Context, scope insights.Scope, flt convlist.Filter) ([]convlist.Row, string, error) {
 	f.gotScope = scope
 	f.gotFilter = flt
 	return f.rows, f.next, f.err
@@ -315,15 +315,13 @@ func (f *fakeListReads) Visible(_ context.Context, scope insights.Scope, convers
 // TestListConversationsAdapterMatchesTheConversationReadBoundary pins the
 // fourth conversation read onto the same boundary the other three use: a
 // child credential's List and Visible resolve childConversationScope (the
-// OWNER's corpus for an ownerful lineage, the subtree for an ownerless one),
-// and the daemon's own LLM conversations are excluded with no way for a
-// caller to change that.
+// OWNER's corpus for an ownerful lineage, the subtree for an ownerless one).
 func TestListConversationsAdapterMatchesTheConversationReadBoundary(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := limitsFixture(t, 3, 3) // c_d0 -> c_d1, neither with an owner
 	_ = c.st.Update("c_d1", func(s *childstore.Session) { s.SessionID = "01a0-worker" })
 	fb := &fakeListReads{}
-	c.listInsights = fb
+	c.lister = fb
 	a := connectConversations{c: c}
 	wantSel, err := c.subtreeSelector(context.Background(), "c_d0")
 	ck.Require().NoError(err, "subtree selector")
@@ -332,8 +330,6 @@ func TestListConversationsAdapterMatchesTheConversationReadBoundary(t *testing.T
 	_, _, err = a.List(childTokenCtx("c_d0"), connectapi.ConversationListFilter{})
 	ck.Require().NoError(err, "List")
 	ck.True(reflect.DeepEqual(want, fb.gotScope), "List scope = %+v", fb.gotScope)
-	ck.EqDeep(recall.ExcludedEntrypoints, fb.gotFilter.Excluded,
-		"List must exclude the daemon's own LLM conversations")
 
 	fb.gotScope = insights.Scope{}
 	_, err = a.Visible(childTokenCtx("c_d0"), "01a0-worker")
@@ -341,16 +337,14 @@ func TestListConversationsAdapterMatchesTheConversationReadBoundary(t *testing.T
 	ck.True(reflect.DeepEqual(want, fb.gotScope), "Visible scope = %+v", fb.gotScope)
 	ck.Eq("01a0-worker", fb.gotVisibleID, "Visible id")
 
-	// A user credential keeps scopeFor's answer, and the exclusion stays.
+	// A user credential keeps scopeFor's answer.
 	user := server.WithIdentity(context.Background(),
 		&server.Identity{UserID: "u1", Via: server.ProvenanceUser})
 	fb.gotScope = insights.Scope{}
-	fb.gotFilter = insights.ListFilter{}
+	fb.gotFilter = convlist.Filter{}
 	_, _, err = a.List(user, connectapi.ConversationListFilter{})
 	ck.Require().NoError(err, "List as a user")
 	ck.True(reflect.DeepEqual(insights.ScopeOwner("u1"), fb.gotScope), "user scope = %+v", fb.gotScope)
-	ck.EqDeep(recall.ExcludedEntrypoints, fb.gotFilter.Excluded,
-		"the exclusion must hold for a user credential too")
 }
 
 // TestListConversationsAdapterMapsTheListingSentinels pins which Connect code
@@ -365,13 +359,13 @@ func TestListConversationsAdapterMapsTheListingSentinels(t *testing.T) {
 		err  error
 		want connect.Code
 	}{
-		{"bad cursor", insights.ErrBadCursor, connect.CodeInvalidArgument},
-		{"relevance needs query", insights.ErrRelevanceNeedsQuery, connect.CodeInvalidArgument},
-		{"content search unavailable", insights.ErrContentSearchUnavailable, connect.CodeFailedPrecondition},
+		{"bad cursor", convlist.ErrBadCursor, connect.CodeInvalidArgument},
+		{"relevance needs query", convlist.ErrRelevanceNeedsQuery, connect.CodeInvalidArgument},
+		{"content search unavailable", convlist.ErrContentSearchUnavailable, connect.CodeFailedPrecondition},
 	} {
 		c := limitsFixture(t, 3, 3)
 		fb := &fakeListReads{err: tc.err}
-		c.listInsights = fb
+		c.lister = fb
 		a := connectConversations{c: c}
 		_, _, err := a.List(childTokenCtx("c_d0"), connectapi.ConversationListFilter{})
 		ck.Eq(tc.want, connect.CodeOf(err), "%s: err = %v, want code", tc.name, err)
@@ -379,7 +373,7 @@ func TestListConversationsAdapterMapsTheListingSentinels(t *testing.T) {
 }
 
 // TestListConversationsAdapterSortMappingPinsBothIotaBlocks pins the sort's
-// second hop: the adapter converts by numeric cast (insights.ListSort(f.Sort)),
+// second hop: the adapter converts by numeric cast (convlist.Sort(f.Sort)),
 // which is correct only while the connectapi and insights blocks agree, so a
 // reorder of either iota block fails here. (The first hop, proto enum to
 // connectapi, is pinned by name in pkg/connectapi.)
@@ -388,15 +382,15 @@ func TestListConversationsAdapterSortMappingPinsBothIotaBlocks(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		in   connectapi.ConversationListSort
-		want insights.ListSort
+		want convlist.Sort
 	}{
-		{"recent", connectapi.ConversationListSortRecent, insights.ListSortRecent},
-		{"created", connectapi.ConversationListSortCreated, insights.ListSortCreated},
-		{"relevance", connectapi.ConversationListSortRelevance, insights.ListSortRelevance},
+		{"recent", connectapi.ConversationListSortRecent, convlist.SortRecent},
+		{"created", connectapi.ConversationListSortCreated, convlist.SortCreated},
+		{"relevance", connectapi.ConversationListSortRelevance, convlist.SortRelevance},
 	} {
 		c := limitsFixture(t, 3, 3)
 		fb := &fakeListReads{}
-		c.listInsights = fb
+		c.lister = fb
 		a := connectConversations{c: c}
 		_, _, err := a.List(childTokenCtx("c_d0"), connectapi.ConversationListFilter{Sort: tc.in})
 		ck.Require().NoError(err, "%s: List", tc.name)
@@ -410,7 +404,7 @@ func TestListConversationsAdapterSortMappingPinsBothIotaBlocks(t *testing.T) {
 func TestListConversationsAdapterVisibleCodesAStoreError(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := limitsFixture(t, 3, 3)
-	c.listInsights = &fakeListReads{err: errors.New("pq: could not connect to host=db.internal")}
+	c.lister = &fakeListReads{err: errors.New("pq: could not connect to host=db.internal")}
 	a := connectConversations{c: c}
 
 	_, err := a.Visible(childTokenCtx("c_d0"), "01a0-worker")

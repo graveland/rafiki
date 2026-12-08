@@ -761,8 +761,12 @@ What a page contains, in order of the rules that decide it:
 5. **The page** is the visible set's members whose parent equals the requested
    parent, after the cursor, `limit + 1` rows read so that a non-empty
    `next_cursor` is known without a second query. Only the page's own rows carry
-   `turns` and `cost_usd` (the same turn aggregate and pricing join `Search`
-   uses).
+   `turns` and `cost_usd`. `turns` counts the conversation's turn rows. The
+   daemon's catalog pricer computes `cost_usd` from input, output, cache-read,
+   and cache-write tokens, using the same pricing as subtree spend and budgets.
+   In the default recent order, an unfiltered level reads from the parent
+   index, so page selection scales with page size rather than the total
+   conversation count.
 6. **`child_count`** is how many visible rows have this row as their parent, so
    it always equals what expanding the row with the same filters returns.
 
@@ -792,7 +796,7 @@ not repeated; what a pass can lose is an unseen row that moves. Such a
 conversation is simply not in that pass, and a restart from the top level returns
 it first. A client that needs a complete set in one pass should restart from the
 top rather than assume a cursor covers it. Pinned by
-`TestListConversationsRecentPagingSkipsARowThatMoves` (`pkg/insights`).
+`TestListConversationsRecentPagingSkipsARowThatMoves` (`pkg/convlist`).
 
 `RELEVANCE` without a `query` is `InvalidArgument`. A database without the
 `conversation_window_bm25` index (an embedded build, or one whose migrations

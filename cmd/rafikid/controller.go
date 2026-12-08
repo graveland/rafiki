@@ -39,6 +39,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/clock"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/conv"
+	"go.graveland.dev/rafiki/pkg/convlist"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapool"
 	"go.graveland.dev/rafiki/pkg/eventbuf"
@@ -318,12 +319,8 @@ type Controller struct {
 	// them. Nil exactly when pool is nil, same condition as reviewQ.
 	reviewInsights reviewReads
 
-	// listInsights answers the conversation-listing reads (ListConversations,
-	// Visible) exactly the way reviewInsights answers the review verbs': the
-	// methods live on *insights.Insights, not on the agentcli.Backend seam
-	// c.insights carries, so this field is the one place the Controller
-	// reaches them. Nil exactly when pool is nil.
-	listInsights conversationListReads
+	// lister answers conversation listing and visibility reads. Nil without a pool.
+	lister convlist.Lister
 
 	// stampedParents holds the children whose conversation parent link this
 	// daemon has settled, so writeRecordLastStatus's stamp costs no lookups on
@@ -1058,10 +1055,12 @@ func NewController(st *childstore.Store, stateDir, logsDir, socketPath string, d
 		// does not re-price anything, so the catalog's pricer is irrelevant
 		// here and this needs no SetCatalog rebuild.
 		c.reviewInsights = insights.New(pool)
-		// The conversation-listing reads' surface, wired for the same reason
-		// as reviewInsights: ListConversations and Visible live on
-		// *insights.Insights alone.
-		c.listInsights = insights.New(pool)
+		c.lister = convlist.New(pool, func() convlist.Usage {
+			if c.coster == nil {
+				return nil
+			}
+			return c.coster
+		})
 	}
 	return c
 }
@@ -1867,20 +1866,11 @@ func (c *Controller) ConversationSearch(ctx context.Context, scope insights.Scop
 	return rows, nil
 }
 
-// conversationListReads is the listing reads' seam, mirroring reviewReads:
-// the two methods live on *insights.Insights, and holding them behind an
-// interface keeps every test that builds a Controller without a database
-// compiling.
-type conversationListReads interface {
-	ListConversations(ctx context.Context, scope insights.Scope, f insights.ListFilter) ([]insights.ConversationListing, string, error)
-	Visible(ctx context.Context, scope insights.Scope, conversationID string) (bool, error)
-}
-
-func (c *Controller) ConversationList(ctx context.Context, scope insights.Scope, f insights.ListFilter) ([]insights.ConversationListing, string, error) {
-	if c.listInsights == nil {
+func (c *Controller) ConversationList(ctx context.Context, scope insights.Scope, f convlist.Filter) ([]convlist.Row, string, error) {
+	if c.lister == nil {
 		return nil, "", local.ErrNoPool
 	}
-	rows, next, err := c.listInsights.ListConversations(ctx, scope, f)
+	rows, next, err := c.lister.List(ctx, scope, f)
 	if err != nil {
 		return nil, "", translateInsightsErr(err)
 	}
@@ -1888,10 +1878,10 @@ func (c *Controller) ConversationList(ctx context.Context, scope insights.Scope,
 }
 
 func (c *Controller) ConversationVisible(ctx context.Context, scope insights.Scope, conversationID string) (bool, error) {
-	if c.listInsights == nil {
+	if c.lister == nil {
 		return false, translateInsightsErr(local.ErrNoPool)
 	}
-	ok, err := c.listInsights.Visible(ctx, scope, conversationID)
+	ok, err := c.lister.Visible(ctx, scope, conversationID)
 	if err != nil {
 		return false, translateInsightsErr(err)
 	}

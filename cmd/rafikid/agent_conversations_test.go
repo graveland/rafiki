@@ -13,9 +13,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/convlist"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/insights"
-	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/users"
 
 	"github.com/multigres/testkit/assert"
@@ -247,7 +247,7 @@ func TestConversationListToolExcludesDaemonsOwnConversations(t *testing.T) {
 	foreign := insertListFixture(t, pool, listFixture{ownerID: other, name: "foreign-" + uniq})
 	cleanupListFixtures(t, pool, []string{kept, summary, analyze, foreign}, nil, []string{owner, other})
 
-	ctrl := &Controller{pool: pool, listInsights: insights.New(pool)}
+	ctrl := &Controller{pool: pool, lister: convlist.New(pool, nil)}
 	reader := newControllerConversationReader(ctrl, owner)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -272,7 +272,7 @@ func TestConversationListToolAppliesTheLabelsFilter(t *testing.T) {
 	insertListChild(t, pool, childID, labelled, fmt.Sprintf(`{"team":%q}`, uniq))
 	cleanupListFixtures(t, pool, []string{labelled, bare}, []string{childID}, []string{owner})
 
-	ctrl := &Controller{pool: pool, listInsights: insights.New(pool)}
+	ctrl := &Controller{pool: pool, lister: convlist.New(pool, nil)}
 	reader := newControllerConversationReader(ctrl, owner)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -297,7 +297,7 @@ func TestConversationListToolAppliesTheCwdFilter(t *testing.T) {
 	elsewhere := insertListFixture(t, pool, listFixture{ownerID: owner, name: "cwd-other-" + uniq, cwd: "/elsewhere/" + uniq})
 	cleanupListFixtures(t, pool, []string{wanted, elsewhere}, nil, []string{owner})
 
-	ctrl := &Controller{pool: pool, listInsights: insights.New(pool)}
+	ctrl := &Controller{pool: pool, lister: convlist.New(pool, nil)}
 	reader := newControllerConversationReader(ctrl, owner)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -330,18 +330,16 @@ func TestListConversationsToolFilterMapsEveryField(t *testing.T) {
 	c.Require().NoError(err, "listFilterFromTool")
 	c.Eq(7, f.Limit, "Limit")
 	c.Eq("cur-1", f.Cursor, "Cursor")
-	c.Eq(insights.ListSortCreated, f.Sort, "Sort")
+	c.Eq(convlist.SortCreated, f.Sort, "Sort")
 	c.Eq("01a0-parent", f.ParentConversationID, "ParentConversationID")
 	c.Eq("deploy", f.Query, "Query")
-	c.EqDeep([]insights.ListState{insights.ListStateOpen, insights.ListStateNoAgent}, f.States, "States")
+	c.EqDeep([]convlist.State{convlist.StateOpen, convlist.StateNoAgent}, f.States, "States")
 	c.EqDeep([]string{"fundi"}, f.Kinds, "Kinds")
 	c.Eq("fix", f.NameContains, "NameContains")
 	c.Eq("/work", f.CwdContains, "CwdContains")
 	c.EqDeep(map[string]string{"team": "infra"}, f.Labels, "Labels")
 	c.True(f.Since != nil && f.Since.Equal(since), "Since = %v, want %v", f.Since, since)
 	c.True(f.Until != nil && f.Until.Equal(until), "Until = %v, want %v", f.Until, until)
-	c.EqDeep(recall.ExcludedEntrypoints, f.Excluded,
-		"the daemon's own LLM conversations must be excluded on both faces")
 
 	// A sort or state outside the vocabulary fails loudly rather than
 	// re-ordering or widening the answer.
