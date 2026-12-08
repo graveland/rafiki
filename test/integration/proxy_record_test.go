@@ -19,6 +19,7 @@ package integration_test
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -736,11 +737,22 @@ func TestDaemonConfigProxyRecordIgnoresInvalidFile(t *testing.T) {
 	env := newRecorderEnv(t)
 	writeDaemonTOML(t, filepath.Join(env.home, ".config"), "[invalid_daemon_setting]\nnot_a_key = 1\n")
 	configDir := filepath.Join(env.home, ".config", "rafiki")
-	c.NoError(os.WriteFile(filepath.Join(configDir, "service.env"), []byte("PGPASSWORD=synthetic-fixture\nRAFIKI_DB=not-a-dsn\n"), 0600))
+	c.NoError(os.WriteFile(filepath.Join(configDir, "service.env"), []byte("RECORDER_PROBE=from-service-env\nPGPASSWORD=synthetic-fixture\nRAFIKI_DB=not-a-dsn\n"), 0600))
 	before := recordTreeNames(t, env.home)
 	upstream := newProxyRecordUpstream(t)
-	rec := startProxyRecordProcess(t, daemonBinary(), env, filepath.Join(t.TempDir(), "recordings"), upstream.URL)
-	c.StrContains(rec.stderr.String(), proxyRecordWarnPrefix)
-	c.NotStrContains(rec.stderr.String(), "loaded environment file")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// Only print a marker, not environment values. In particular the invalid
+	// DSN must not be parsed and the operator's password must be inherited.
+	const session = `test "$RECORDER_PROBE" = from-service-env && test "$RAFIKI_DB" = not-a-dsn && test -n "$PGPASSWORD" && echo recorder-exec-ready`
+	cmd := exec.CommandContext(ctx, daemonBinary(), "proxy", "record",
+		"--listen", "127.0.0.1:0", "--upstream", upstream.URL,
+		"--record-dir", filepath.Join(t.TempDir(), "recordings"), "--exec", session)
+	cmd.Env = append(env.environ(), "PATH=/usr/bin:/bin")
+	output, err := cmd.CombinedOutput()
+	c.NoError(err, "recorder and wrapped command should exit successfully: %s", strings.ReplaceAll(string(output), "synthetic-fixture", "[redacted]"))
+	c.StrContains(string(output), proxyRecordWarnPrefix)
+	c.StrContains(string(output), "recorder-exec-ready")
+	c.NotStrContains(string(output), "synthetic-fixture")
 	c.EqDeep(before, recordTreeNames(t, env.home), "recorder creates no daemon config or state")
 }

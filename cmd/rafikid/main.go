@@ -75,20 +75,19 @@ import (
 const modelCatalogTTL = time.Hour
 
 func main() {
+	// Fill gaps in the process environment before dispatch, including for
+	// the operator's wrapped command in proxy record --exec.
+	serviceEnvPath = paths.ServiceEnvFile()
+	serviceEnvKeys = configEnvSet(loadServiceEnv(serviceEnvPath))
+
 	// Match Cobra's routing, including flags before the subcommand. Rebuild
 	// after injection so flag defaults use the resolved environment.
 	normalizeArgsForPflag()
 	root := newRootCmd()
 	target, _, _ := root.Find(os.Args[1:])
-	if target.CommandPath() == "rafikid proxy record" {
-		// The recorder must work even if the daemon's configuration is broken.
-		if err := os.Unsetenv("PGPASSWORD"); err != nil {
-			slog.Error("could not unset PGPASSWORD", "error", err)
-			os.Exit(1)
-		}
-	} else {
-		serviceEnvPath = paths.ServiceEnvFile()
-		serviceEnvKeys = configEnvSet(loadServiceEnv(serviceEnvPath))
+	// The recorder and its --exec child get ordinary environment inheritance.
+	// The recorder does not validate daemon TOML or interpret database settings.
+	if target.CommandPath() != "rafikid proxy record" {
 		if target.CommandPath() == "rafikid config migrate" && !serviceEnvKeys["PGPASSWORD"] {
 			inheritedPGPassword = rafikidconfig.InheritedPasswordOverride()
 		}

@@ -26,8 +26,10 @@ for `1` do not set an env variable when configured as `false`.
 
 Invalid TOML stops daemon startup. The `fundi` subprocess instead warns and
 uses its existing environment and defaults so an edit does not interrupt new
-launches from a running daemon. `rafikid proxy record` does not read daemon TOML
-or `service.env` and works independently of either file.
+launches from a running daemon. `rafikid proxy record` skips daemon TOML and
+does not resolve or rewrite database settings. Normal startup still loads
+`service.env` into the process environment, which the recorder’s `--exec`
+command inherits.
 
 `rafikid config show` reports values and sources for **this invocation**. It does
 not query a running daemon or read launchd/systemd unit values.
@@ -73,7 +75,7 @@ in `PGPASSWORD` in the environment or the private `service.env` instead.
 At startup, after resolving the environment and TOML, `rafikid` adds this
 password to the external `RAFIKI_DB` in memory only if the DSN does not
 already specify one. It then removes `PGPASSWORD` from its environment.
-Database credentials do not go into service units or child environments.
+Database credentials do not go into service units or daemon-managed child environments.
 Use `PGSSLPASSWORD` there for an encrypted TLS private key, not `sslpassword` in
 the DSN. The memory-based embedded defaults fall back to `128MB` shared buffers and `4GB` effective cache
 size when the RAM probe fails.
