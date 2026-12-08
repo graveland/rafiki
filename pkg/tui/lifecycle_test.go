@@ -292,8 +292,9 @@ func TestEditBudgetOpensModalPrefilled(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := railWith(t, "c_1", "c_2")
 	maxCost := 15.5
+	maxChildren := int32(3)
 	c.rail.Seed([]*rafikiv1.ChildSummary{
-		{ChildId: "c_1", Name: "alpha", Status: "idle", Labels: map[string]string{}, MaxCost: &maxCost},
+		{ChildId: "c_1", Name: "alpha", Status: "idle", Labels: map[string]string{}, MaxCost: &maxCost, MaxChildren: &maxChildren},
 		{ChildId: "c_2", Name: "beta", Status: "idle", Labels: map[string]string{}},
 	})
 	c.focus = focusRail
@@ -305,13 +306,16 @@ func TestEditBudgetOpensModalPrefilled(t *testing.T) {
 	ck.Eq("c_1", c.budgetForm.childID, "childID")
 	ck.Eq("alpha", c.budgetForm.childName, "childName")
 	ck.Eq("15.5", c.budgetForm.input.Value(), "prefilled value")
+	ck.Eq("3", c.budgetForm.children.Value(), "prefilled live-agent cap")
 
-	// For child without MaxCost (0 / unlimited), the field should be blank.
+	// For child without MaxCost (0 / unlimited), the cost field should be blank.
+	// Its cap is still prefilled: 0 is a real cap, not unset.
 	c.selected = "c_2"
 	c.budgetForm = nil
 	press(c, "b")
 	ck.Require().NotNil(c.budgetForm, "budgetForm is nil for c_2")
 	ck.Eq("", c.budgetForm.input.Value(), "prefilled value for unlimited child")
+	ck.Eq("0", c.budgetForm.children.Value(), "prefilled cap for a zero-cap child")
 }
 
 func TestBudgetFormRejectsNegativeAmount(t *testing.T) {
@@ -322,6 +326,9 @@ func TestBudgetFormRejectsNegativeAmount(t *testing.T) {
 	ck.Require().NotNil(c.budgetForm, "budgetForm is nil")
 
 	c.budgetForm.input.SetValue("-5.00")
+	if change, problem := c.budgetForm.params(c.currency); problem == "" || change.maxCost != nil {
+		t.Fatalf("negative cost parsed: change=%+v problem=%q", change, problem)
+	}
 	// Press enter on the modal
 	_, cmd := c.handleKey(tea.KeyPressMsg{Code: 13, Text: "enter"})
 	ck.Nil(cmd, "cmd returned on invalid negative budget, want nil")
@@ -333,15 +340,22 @@ func TestBudgetFormRejectsNegativeAmount(t *testing.T) {
 func TestBudgetFormAcceptsZeroAndBlankAsUnlimited(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := railWith(t, "c_1")
+	// A stored cap is what makes blank mean "clear it", as opposed to the
+	// unchanged case pinned below.
+	maxCost := 10.0
+	c.rail.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_1", Name: "c_1", Status: "idle", Labels: map[string]string{}, MaxCost: &maxCost},
+	})
 	c.selected = "c_1"
 
 	// 1. Blank field
 	press(c, "b")
 	ck.Require().NotNil(c.budgetForm, "budgetForm is nil")
 	c.budgetForm.input.SetValue("")
-	maxCost, problem := c.budgetForm.params(c.currency)
+	change, problem := c.budgetForm.params(c.currency)
 	ck.Eq("", problem, "unexpected problem for blank field")
-	ck.Eq(0, maxCost, "maxCost")
+	ck.Require().NotNil(change.maxCost, "blank field on a capped child is not a change")
+	ck.Eq(0.0, *change.maxCost, "maxCost")
 	_, cmd := c.handleKey(tea.KeyPressMsg{Code: 13, Text: "enter"})
 	ck.NotNil(cmd, "expected cmd returned on enter for blank field")
 	ck.True(c.budgetForm.busy, "busy should be true after submission")
@@ -350,9 +364,10 @@ func TestBudgetFormAcceptsZeroAndBlankAsUnlimited(t *testing.T) {
 	c.budgetForm = nil
 	press(c, "b")
 	c.budgetForm.input.SetValue("0")
-	maxCost, problem = c.budgetForm.params(c.currency)
+	change, problem = c.budgetForm.params(c.currency)
 	ck.Eq("", problem, "unexpected problem for explicit '0'")
-	ck.Eq(0, maxCost, "maxCost")
+	ck.Require().NotNil(change.maxCost, "explicit '0' on a capped child is not a change")
+	ck.Eq(0.0, *change.maxCost, "maxCost")
 	_, cmd = c.handleKey(tea.KeyPressMsg{Code: 13, Text: "enter"})
 	ck.NotNil(cmd, "expected cmd returned on enter for '0'")
 }
@@ -365,7 +380,8 @@ func TestApplyBudgetSetUpdatesRailAndDismissesModal(t *testing.T) {
 	ck.Require().NotNil(c.budgetForm, "budgetForm is nil")
 
 	origin := c.budgetForm
-	c.applyBudgetSet(budgetSetMsg{origin: origin, childID: "c_1", name: "c_1", maxCost: 42.0, err: nil})
+	set := 42.0
+	c.applyBudgetSet(budgetSetMsg{origin: origin, childID: "c_1", name: "c_1", change: budgetChange{maxCost: &set}, err: nil})
 	ck.Nil(c.budgetForm, "budgetForm not dismissed after successful applyBudgetSet")
 	node, ok := c.rail.Get("c_1")
 	ck.Require().True(ok, "c_1 missing from rail")
@@ -375,7 +391,8 @@ func TestApplyBudgetSetUpdatesRailAndDismissesModal(t *testing.T) {
 	// Test clearing budget (maxCost == 0)
 	press(c, "b")
 	origin = c.budgetForm
-	c.applyBudgetSet(budgetSetMsg{origin: origin, childID: "c_1", name: "c_1", maxCost: 0, err: nil})
+	cleared := 0.0
+	c.applyBudgetSet(budgetSetMsg{origin: origin, childID: "c_1", name: "c_1", change: budgetChange{maxCost: &cleared}, err: nil})
 	node, _ = c.rail.Get("c_1")
 	ck.Eq(0, node.MaxCost, "MaxCost")
 	ck.StrContains(c.notice, "budget cleared for c_1", "notice")
@@ -396,7 +413,8 @@ func TestBudgetFormFailureResetsBusyAndSurfacesError(t *testing.T) {
 
 	// Simulate RPC failure
 	rpcErr := errors.New("rpc error: code = InvalidArgument desc = budget exceeds parent")
-	c.applyBudgetSet(budgetSetMsg{origin: f, childID: "c_1", name: "c_1", maxCost: 10, err: rpcErr})
+	cost := 10.0
+	c.applyBudgetSet(budgetSetMsg{origin: f, childID: "c_1", name: "c_1", change: budgetChange{maxCost: &cost}, err: rpcErr})
 
 	ck.Require().NotNil(c.budgetForm, "modal should still be open after failure")
 	ck.False(f.busy, "busy should be false after failure so user can retry")
@@ -428,7 +446,8 @@ func TestBudgetFormCrossModalCorrelation(t *testing.T) {
 	ck.Require().False(formB == nil || formB == formA, "formB should be a new form for c_2")
 
 	// Now deliver A's delayed success message
-	c.applyBudgetSet(budgetSetMsg{origin: formA, childID: "c_1", name: "c_1", maxCost: 25.0, err: nil})
+	costA := 25.0
+	c.applyBudgetSet(budgetSetMsg{origin: formA, childID: "c_1", name: "c_1", change: budgetChange{maxCost: &costA}, err: nil})
 
 	// Form B should STILL be open
 	ck.Eq(formB, c.budgetForm, "c.budgetForm was dismissed or replaced, want formB to stay open")
@@ -439,16 +458,235 @@ func TestBudgetFormCrossModalCorrelation(t *testing.T) {
 
 	// Deliver A's delayed failure to test failure path with different active modal
 	formA.busy = true
-	c.applyBudgetSet(budgetSetMsg{origin: formA, childID: "c_1", name: "c_1", maxCost: 25.0, err: errors.New("fail")})
+	c.applyBudgetSet(budgetSetMsg{origin: formA, childID: "c_1", name: "c_1", change: budgetChange{maxCost: &costA}, err: errors.New("fail")})
 	// Form B must not receive form A's error
 	ck.Eq("", formB.err, "formB received formA's error")
 }
 
 func TestBudgetFormPlaceholderRenderWidth(t *testing.T) {
-	form := newBudgetForm("c_1", "worker", 0, nil)
-	rendered := form.view(80, 24, nil)
-	stripped := ansi.Strip(rendered)
+	form := newBudgetForm("c_1", "worker", 0, 0, nil)
+	stripped := ansi.Strip(form.view(80, 24, nil))
 	assert.NewCollecting(t).StrContains(stripped, "(unlimited)", "rendered view missing full placeholder '(unlimited)':\n")
+
+	form.children.SetValue("")
+	stripped = ansi.Strip(form.view(80, 24, nil))
+	assert.NewCollecting(t).StrContains(stripped, "(unchanged)", "rendered view missing full placeholder '(unchanged)':\n")
+}
+
+// The live-agent cap is ALWAYS prefilled, including 0: 0 is a real cap that
+// allows no spawns, not the blank that means unset.
+func TestBudgetFormPrefillsMaxChildren(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := railWith(t, "c_1")
+	three := int32(3)
+	c.rail.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_1", Name: "alpha", Status: "idle", Labels: map[string]string{}, MaxChildren: &three},
+	})
+	c.selected = "c_1"
+
+	press(c, "b")
+	ck.Require().NotNil(c.budgetForm, "budgetForm is nil")
+	ck.Eq("3", c.budgetForm.children.Value(), "prefilled live-agent cap")
+	ck.StrContains(ansi.Strip(c.budgetForm.view(80, 24, c.currency)), "max live agents", "view is missing the agents label")
+
+	c.rail.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_1", Name: "alpha", Status: "idle", Labels: map[string]string{}},
+	})
+	c.budgetForm = nil
+	press(c, "b")
+	ck.Require().NotNil(c.budgetForm, "budgetForm is nil for a zero-cap child")
+	ck.Eq("0", c.budgetForm.children.Value(), "prefilled cap for a zero-cap child")
+}
+
+// A cost-only edit must not carry a cap: sending it would rewrite a value the
+// operator did not touch.
+func TestBudgetFormCostOnlyChangeOmitsChildren(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := railWith(t, "c_1")
+	cost, kids := 10.0, int32(2)
+	c.rail.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_1", Name: "alpha", Status: "idle", Labels: map[string]string{}, MaxCost: &cost, MaxChildren: &kids},
+	})
+	c.selected = "c_1"
+
+	press(c, "b")
+	ck.Require().NotNil(c.budgetForm, "budgetForm is nil")
+	c.budgetForm.input.SetValue("20")
+	change, problem := c.budgetForm.params(c.currency)
+	ck.Eq("", problem, "problem")
+	ck.Require().NotNil(change.maxCost, "cost change is nil")
+	ck.Eq(20.0, *change.maxCost, "maxCost")
+	ck.Nil(change.maxChildren, "a cost-only edit carried the cap")
+}
+
+// A children-only edit must not carry a cost: the daemon's max_cost side
+// effects (breach reset, held inbox release, notify) must not fire for it.
+func TestBudgetFormChildrenOnlyChangeOmitsCost(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := railWith(t, "c_1")
+	cost, kids := 10.0, int32(2)
+	c.rail.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_1", Name: "alpha", Status: "idle", Labels: map[string]string{}, MaxCost: &cost, MaxChildren: &kids},
+	})
+	c.selected = "c_1"
+
+	press(c, "b")
+	ck.Require().NotNil(c.budgetForm, "budgetForm is nil")
+	c.budgetForm.children.SetValue("5")
+	change, problem := c.budgetForm.params(c.currency)
+	ck.Eq("", problem, "problem")
+	ck.Nil(change.maxCost, "a children-only edit carried the cost")
+	ck.Require().NotNil(change.maxChildren, "cap change is nil")
+	ck.Eq(int32(5), *change.maxChildren, "maxChildren")
+}
+
+// Opening the modal and pressing enter without editing anything must not call
+// the daemon: the request would carry no field, which the daemon refuses.
+func TestBudgetFormUnchangedClosesWithoutRPC(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := railWith(t, "c_1")
+	kids := int32(2)
+	c.rail.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_1", Name: "c_1", Status: "idle", Labels: map[string]string{}, MaxChildren: &kids},
+	})
+	c.selected = "c_1"
+
+	press(c, "b")
+	ck.Require().NotNil(c.budgetForm, "budgetForm is nil")
+	f := c.budgetForm
+	_, cmd := c.handleKey(keyMsg("enter"))
+	ck.Nil(cmd, "enter on an unchanged form issued an RPC")
+	ck.Nil(c.budgetForm, "modal stayed open on an unchanged form")
+	ck.False(f.busy, "busy set on an unchanged form")
+	ck.Eq("no budget change for c_1", c.notice, "notice")
+}
+
+func TestBudgetFormRejectsNegativeAndNonIntegerChildren(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := railWith(t, "c_1")
+	kids := int32(2)
+	c.rail.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_1", Name: "c_1", Status: "idle", Labels: map[string]string{}, MaxChildren: &kids},
+	})
+	c.selected = "c_1"
+
+	for _, raw := range []string{"-1", "2.5", "x", "1e3"} {
+		c.budgetForm = nil
+		press(c, "b")
+		ck.Require().NotNil(c.budgetForm, "budgetForm is nil for %q", raw)
+		f := c.budgetForm
+		f.children.SetValue(raw)
+		if change, problem := f.params(c.currency); problem == "" || change.maxChildren != nil {
+			t.Fatalf("cap %q parsed: change=%+v problem=%q", raw, change, problem)
+		}
+		_, cmd := c.handleKey(keyMsg("enter"))
+		ck.Nil(cmd, "enter on cap %q issued an RPC", raw)
+		ck.NotNil(c.budgetForm, "modal dismissed on cap %q", raw)
+		ck.StrContains(f.err, "max live agents", "error for cap %q does not name the field", raw)
+		ck.StrContains(f.err, raw, "error for cap %q does not quote the input", raw)
+		ck.False(f.busy, "busy is true on a validation error for cap %q", raw)
+	}
+}
+
+func TestBudgetFormBlankChildrenMeansUnchanged(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := railWith(t, "c_1")
+	cost, kids := 10.0, int32(2)
+	c.rail.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_1", Name: "alpha", Status: "idle", Labels: map[string]string{}, MaxCost: &cost, MaxChildren: &kids},
+	})
+	c.selected = "c_1"
+
+	press(c, "b")
+	ck.Require().NotNil(c.budgetForm, "budgetForm is nil")
+	c.budgetForm.input.SetValue("20")
+	c.budgetForm.children.SetValue("")
+	change, problem := c.budgetForm.params(c.currency)
+	ck.Eq("", problem, "problem")
+	ck.Nil(change.maxChildren, "a blank agents field carried a cap change")
+	ck.Require().NotNil(change.maxCost, "the cost change was dropped")
+	ck.Eq(20.0, *change.maxCost, "maxCost")
+}
+
+func TestBudgetFormTabMovesFocusAndPasteFollowsIt(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := railWith(t, "c_1")
+	cost, kids := 10.0, int32(2)
+	c.rail.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_1", Name: "alpha", Status: "idle", Labels: map[string]string{}, MaxCost: &cost, MaxChildren: &kids},
+	})
+	c.selected = "c_1"
+
+	press(c, "b")
+	ck.Require().NotNil(c.budgetForm, "budgetForm is nil")
+	f := c.budgetForm
+	ck.True(f.input.Focused(), "cost field not focused at open")
+	ck.False(f.children.Focused(), "agents field focused at open")
+
+	_, cmd := c.handleKey(keyMsg("tab"))
+	ck.NotNil(cmd, "tab returned no focus command")
+	ck.False(f.input.Focused(), "cost field still focused after tab")
+	ck.True(f.children.Focused(), "agents field not focused after tab")
+
+	f.children.SetValue("")
+	c.Update(tea.PasteMsg{Content: "7"})
+	ck.Eq("7", f.children.Value(), "the paste did not reach the focused agents field")
+	ck.Eq("10", f.input.Value(), "the paste leaked into the cost field")
+
+	_, cmd = c.handleKey(keyMsg("shift+tab"))
+	ck.NotNil(cmd, "shift+tab returned no focus command")
+	ck.True(f.input.Focused(), "cost field not focused after shift+tab")
+	ck.False(f.children.Focused(), "agents field still focused after shift+tab")
+
+	f.input.SetValue("")
+	c.Update(tea.PasteMsg{Content: "12"})
+	ck.Eq("12", f.input.Value(), "the paste did not reach the focused cost field")
+}
+
+// Every sent field must be applied, and a field that was not sent must be left
+// exactly as the daemon last reported it.
+func TestApplyBudgetSetUpdatesRailMaxChildren(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := railWith(t, "c_1")
+	cost, kids := 10.0, int32(2)
+	c.rail.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_1", Name: "c_1", Status: "idle", Labels: map[string]string{}, MaxCost: &cost, MaxChildren: &kids},
+	})
+	c.selected = "c_1"
+
+	press(c, "b")
+	ck.Require().NotNil(c.budgetForm, "budgetForm is nil")
+	origin := c.budgetForm
+	raised := int32(5)
+	c.applyBudgetSet(budgetSetMsg{origin: origin, childID: "c_1", name: "c_1", change: budgetChange{maxChildren: &raised}})
+	node, ok := c.rail.Get("c_1")
+	ck.Require().True(ok, "c_1 missing from rail")
+	ck.Eq(5, node.MaxChildren, "MaxChildren")
+	ck.Eq(10.0, node.MaxCost, "a children-only edit changed the displayed cost")
+	ck.Eq("live-agent cap set for c_1", c.notice, "notice")
+	ck.Nil(c.budgetForm, "budgetForm not dismissed after successful applyBudgetSet")
+
+	// A cost-only edit leaves the cap untouched, and the notice names only cost.
+	press(c, "b")
+	ck.Require().NotNil(c.budgetForm, "budgetForm is nil")
+	origin = c.budgetForm
+	raisedCost := 25.0
+	c.applyBudgetSet(budgetSetMsg{origin: origin, childID: "c_1", name: "c_1", change: budgetChange{maxCost: &raisedCost}})
+	node, _ = c.rail.Get("c_1")
+	ck.Eq(5, node.MaxChildren, "a cost-only edit changed the displayed cap")
+	ck.Eq(25.0, node.MaxCost, "MaxCost")
+	ck.Eq("budget set for c_1", c.notice, "notice")
+
+	// Both fields at once report both.
+	press(c, "b")
+	ck.Require().NotNil(c.budgetForm, "budgetForm is nil")
+	origin = c.budgetForm
+	bothCost, bothKids := 30.0, int32(7)
+	c.applyBudgetSet(budgetSetMsg{origin: origin, childID: "c_1", name: "c_1", change: budgetChange{maxCost: &bothCost, maxChildren: &bothKids}})
+	node, _ = c.rail.Get("c_1")
+	ck.Eq(7, node.MaxChildren, "MaxChildren")
+	ck.Eq(30.0, node.MaxCost, "MaxCost")
+	ck.Eq("budget set for c_1; live-agent cap set for c_1", c.notice, "notice")
 }
 
 // ── resume ───────────────────────────────────────────────────────────────────

@@ -2024,7 +2024,7 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if name == "" {
 				name = id
 			}
-			c.budgetForm = newBudgetForm(id, name, node.MaxCost, c.currency)
+			c.budgetForm = newBudgetForm(id, name, node.MaxCost, node.MaxChildren, c.currency)
 			return c, textinput.Blink
 		case key.Matches(msg, k.Rename):
 			node, ok := c.rail.Get(c.selected)
@@ -3458,9 +3458,7 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 	case c.form != nil:
 		return c.form.paste(content, c.models[c.form.kind()], c.modelView), true
 	case c.budgetForm != nil:
-		var cmd tea.Cmd
-		c.budgetForm.input, cmd = c.budgetForm.input.Update(tea.PasteMsg{Content: content})
-		return cmd, true
+		return c.budgetForm.paste(content), true
 	case c.renameForm != nil:
 		var cmd tea.Cmd
 		c.renameForm.input, cmd = c.renameForm.input.Update(tea.PasteMsg{Content: content})
@@ -4710,7 +4708,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.Resume, "Resume an exited agent."},
 		entry{k.MarkRead, "Mark the agent and every subagent under it as read, clearing their badges without opening them."},
 		entry{k.MarkAllRead, "Mark every agent as read."},
-		entry{k.EditBudget, "Set the agent's cost budget."},
+		entry{k.EditBudget, "Set the agent's cost budget and live-agent cap."},
 		entry{k.Rename, "Rename the agent."},
 		entry{k.Fork, "Fork the agent: a new conversation borrowing its history; both keep running. Works on a search row too, closed or exited agents included."},
 		entry{k.Tag, "Tag the agent's last completed turn, making the point forkable by name."},

@@ -175,28 +175,36 @@ type budgetSetMsg struct {
 	origin  *budgetForm
 	childID string
 	name    string
-	maxCost float64
+	change  budgetChange
 	err     error
 }
 
 // setBudgetCmd changes a child's budget with operator authority via the
-// Connect SetBudget RPC.
-func (c *Cockpit) setBudgetCmd(origin *budgetForm, childID, name string, maxCost float64) tea.Cmd {
+// Connect SetBudget RPC. Only the fields the operator changed are sent; the
+// daemon leaves an absent field as stored.
+func (c *Cockpit) setBudgetCmd(origin *budgetForm, childID, name string, change budgetChange) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
 		defer cancel()
 
-		cost := maxCost
-		_, err := c.client.SetBudget(ctx, connect.NewRequest(&rafikiv1.SetBudgetRequest{
-			ChildId: childID,
-			MaxCost: &cost,
-		}))
-		return budgetSetMsg{origin: origin, childID: childID, name: name, maxCost: maxCost, err: err}
+		req := &rafikiv1.SetBudgetRequest{ChildId: childID}
+		if change.maxCost != nil {
+			cost := *change.maxCost
+			req.MaxCost = &cost
+		}
+		if change.maxChildren != nil {
+			children := *change.maxChildren
+			req.MaxChildren = &children
+		}
+		_, err := c.client.SetBudget(ctx, connect.NewRequest(req))
+		return budgetSetMsg{origin: origin, childID: childID, name: name, change: change, err: err}
 	}
 }
 
 // applyBudgetSet reports the outcome and, on success, updates the rail's
-// displayed cap and dismisses the originating modal.
+// displayed cap and dismisses the originating modal. Only the changed fields
+// are applied: a children-only edit must not leave the rail showing a cost the
+// daemon never rewrote.
 func (c *Cockpit) applyBudgetSet(m budgetSetMsg) {
 	if m.err != nil {
 		c.setAlert("could not set budget for " + m.name + ": " + trimRPCError(m.err))
@@ -206,14 +214,28 @@ func (c *Cockpit) applyBudgetSet(m budgetSetMsg) {
 		}
 		return
 	}
-	c.rail.SetMaxCost(m.childID, m.maxCost)
+	if m.change.maxCost != nil {
+		c.rail.SetMaxCost(m.childID, *m.change.maxCost)
+	}
+	if m.change.maxChildren != nil {
+		c.rail.SetMaxChildren(m.childID, int(*m.change.maxChildren))
+	}
 	if c.budgetForm == m.origin {
 		c.budgetForm = nil
 	}
-	if m.maxCost == 0 {
-		c.setNotice("budget cleared for " + m.name)
-	} else {
-		c.setNotice("budget set for " + m.name)
+	var notices []string
+	if m.change.maxCost != nil {
+		if *m.change.maxCost == 0 {
+			notices = append(notices, "budget cleared for "+m.name)
+		} else {
+			notices = append(notices, "budget set for "+m.name)
+		}
+	}
+	if m.change.maxChildren != nil {
+		notices = append(notices, "live-agent cap set for "+m.name)
+	}
+	if len(notices) > 0 {
+		c.setNotice(strings.Join(notices, "; "))
 	}
 }
 

@@ -170,6 +170,37 @@ func TestSeedCarriesKind(t *testing.T) {
 	}
 }
 
+func TestRailCopiesMaxChildrenFromSummary(t *testing.T) {
+	c := assert.NewAborting(t)
+	r := rail.New()
+	three := int32(3)
+	r.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_1", Name: "team", Status: "idle", Labels: map[string]string{}, MaxChildren: &three},
+		{ChildId: "c_2", Name: "solo", Status: "idle", Labels: map[string]string{}},
+	})
+	n, ok := r.Get("c_1")
+	c.Require().True(ok, "c_1 not seeded")
+	c.Eq(3, n.MaxChildren, "MaxChildren")
+	// A summary with MaxChildren 0 is a real cap (may not spawn), not unset.
+	n2, ok := r.Get("c_2")
+	c.Require().True(ok, "c_2 not seeded")
+	c.Eq(0, n2.MaxChildren, "MaxChildren for a zero-cap child")
+
+	// A re-seed refreshes MaxChildren like MaxCost: daemon-authoritative.
+	one := int32(1)
+	r.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_1", Name: "team", Status: "idle", Labels: map[string]string{}, MaxChildren: &one},
+	})
+	n, _ = r.Get("c_1")
+	c.Eq(1, n.MaxChildren, "MaxChildren after re-seed")
+
+	// SetMaxChildren is a plain assignment, so a lower really lowers it.
+	r.SetMaxChildren("c_1", 0)
+	n, _ = r.Get("c_1")
+	c.Eq(0, n.MaxChildren, "MaxChildren after SetMaxChildren")
+	r.SetMaxChildren("c_unknown", 5)
+}
+
 func TestSetMaxCostAssignsDirectly(t *testing.T) {
 	c := assert.NewAborting(t)
 	r := rail.New()

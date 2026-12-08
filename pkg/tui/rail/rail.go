@@ -166,6 +166,12 @@ type Node struct {
 	// row is a plain snapshot with nothing to distinguish nil from unset.
 	MaxCost float64
 
+	// MaxChildren is this child's live-descendant cap, copied from
+	// ChildSummary.max_children. Unlike MaxCost it is a plain int rather than
+	// a pointer: there is no "unset" to tell apart, because 0 is a real value
+	// meaning the child may not spawn at all.
+	MaxChildren int
+
 	// CtxTokens is the context size implied by the last completed turn --
 	// InputTokens + CacheReadTokens + CacheWriteTokens, the prompt size the
 	// NEXT call will carry, same semantics as the compaction boundary's
@@ -327,6 +333,7 @@ func (r *Rail) seed(summaries []*rafikiv1.ChildSummary, refreshStatus bool) []No
 			existing.Kind = s.GetKind()
 			existing.WorkspaceTools = s.GetWorkspaceTools()
 			existing.MaxCost = s.GetMaxCost()
+			existing.MaxChildren = int(s.GetMaxChildren())
 			existing.ContextWindow = int(s.GetContextWindow())
 			if refreshStatus {
 				existing.Status = s.GetStatus()
@@ -354,6 +361,7 @@ func (r *Rail) seed(summaries []*rafikiv1.ChildSummary, refreshStatus bool) []No
 			// reconstructs a spawn from, so it must survive seeding.
 			WorkspaceTools: s.GetWorkspaceTools(),
 			MaxCost:        s.GetMaxCost(),
+			MaxChildren:    int(s.GetMaxChildren()),
 			ContextWindow:  int(s.GetContextWindow()),
 			DisplayState:   s.GetDisplayState(),
 			WaitingOn:      s.GetWaitingOn(),
@@ -654,6 +662,20 @@ func (r *Rail) SetMaxCost(childID string, maxCost float64) {
 		return
 	}
 	n.MaxCost = maxCost
+}
+
+// SetMaxChildren assigns childID's displayed live-agent cap directly. It is a
+// plain assignment for the same reason SetMaxCost is: it reflects an
+// authoritative operator write, and a lower must be able to actually lower
+// what is displayed.
+func (r *Rail) SetMaxChildren(childID string, n int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	node, ok := r.nodes[childID]
+	if !ok {
+		return
+	}
+	node.MaxChildren = n
 }
 
 // SetName replaces a child's displayed name after an operator rename.
