@@ -39,9 +39,17 @@ func (c *Controller) beforeDarajaLaunch(req protocol.SpawnRequest, id, owner, ex
 		if err != nil {
 			return fmt.Errorf("mint remote launch identity: %w", err)
 		}
+		notify, notifyOK := protocol.NormalizeNotify(req.Notify)
+		if !notifyOK {
+			return fmt.Errorf("notify %q is not one of %q, %q", req.Notify, protocol.NotifyAll, protocol.NotifyResult)
+		}
+		if notify == protocol.NotifyAll {
+			// The column stores the default as '' and its CHECK admits only '' and 'result'.
+			notify = ""
+		}
 		rec := childstore.ChildRecord{ChildID: id, OwnerUserID: owner, DaemonID: c.daemonID,
 			Name: req.Name, Cwd: req.Cwd, Kind: req.Kind, Status: string(protocol.StatusSpawning),
-			SpawnedAt: c.now(), WorkspaceMode: "pinned", NotifyPolicy: req.Notify,
+			SpawnedAt: c.now(), WorkspaceMode: "pinned", NotifyPolicy: notify,
 			Labels: copyLabels(req.RowLabels)}
 		var prior string
 		if snap != nil {
