@@ -39,10 +39,11 @@ import (
 // only when the change carries a max_cost; a max_children-only change moves
 // no money.
 //
-// There is no capacity check on max_children. checkConcurrency counts every
-// LIVE descendant of the spawner, so raising a child's cap can never take the
-// caller's own subtree past the caller's cap: the new descendants are the
-// caller's descendants too, and its own gate still counts them.
+// There is no capacity check on max_children. A cap bounds the agent's OWN
+// spawns: checkConcurrency consults the immediate spawner's stored cap and
+// nothing else, and a spawn applies no ancestor-room clamp either
+// (grantedChildren), so a raised child can grow its parent's subtree past the
+// parent's cap. That is the same property a spawn-time grant already has.
 func (c *Controller) SetChildBudget(ctx context.Context, callerChildID, childID string, change protocol.BudgetChange) error {
 	if err := validateBudgetChange(change); err != nil {
 		return err
@@ -107,6 +108,14 @@ func validateBudgetChange(change protocol.BudgetChange) error {
 		return limitError(
 			"set budget refused: max_children cannot be negative (asked for %d). Pass 0 to stop the agent spawning, or a positive count",
 			*change.MaxChildren)
+	}
+	// The stored column is a 32-bit int, and the tool path decodes into a
+	// plain int, so a value above MaxInt32 is refused here rather than
+	// failing when the row is persisted.
+	if change.MaxChildren != nil && *change.MaxChildren > math.MaxInt32 {
+		return limitError(
+			"set budget refused: max_children cannot exceed %d (asked for %d)",
+			math.MaxInt32, *change.MaxChildren)
 	}
 	return nil
 }

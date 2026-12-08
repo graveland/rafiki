@@ -206,3 +206,63 @@ func TestSetBudgetErrorBecomesInternal(t *testing.T) {
 	_, err := s.SetBudget(context.Background(), connect.NewRequest(budgetRequest("c_x", f64p(5), nil)))
 	assert.NewAborting(t).Eq(connect.CodeInternal, connect.CodeOf(err), "code")
 }
+
+// countingChildScope and countingOwnerGuard record whether a handler reached
+// the authority lookups, so a test can prove validation ran before them.
+type countingChildScope struct{ authorizeCalls int }
+
+func (c *countingChildScope) ChildID() string                                { return "c_caller" }
+func (c *countingChildScope) Authorize(string) error                         { c.authorizeCalls++; return nil }
+func (c *countingChildScope) AuthorizeRead(string) error                     { return nil }
+func (c *countingChildScope) OwnedChildren([]string) []protocol.ChildSummary { return nil }
+func (c *countingChildScope) Subtree([]string) []protocol.ChildSummary       { return nil }
+func (c *countingChildScope) ConversationInScope(string) bool                { return true }
+
+type countingOwnerGuard struct{ authorizeCalls int }
+
+func (g *countingOwnerGuard) Authorize(string) error       { g.authorizeCalls++; return nil }
+func (g *countingOwnerGuard) Owns(string) bool             { return true }
+func (g *countingOwnerGuard) OwnsConversation(string) bool { return true }
+
+// TestSetBudgetValidatesBeforeAuthorityLookups pins the handler's order: a
+// request the handler itself refuses never reaches the child-scope authorizer,
+// the owner guard or the lifecycle. The valid request at the end is the
+// positive control, so a broken wiring cannot make the zero-call assertions
+// pass vacuously.
+func TestSetBudgetValidatesBeforeAuthorityLookups(t *testing.T) {
+	c := assert.NewAborting(t)
+	for name, req := range map[string]*rafikiv1.SetBudgetRequest{
+		"neither field":         budgetRequest("c_target", nil, nil),
+		"negative max_cost":     budgetRequest("c_target", f64p(-1), nil),
+		"negative max_children": budgetRequest("c_target", nil, i32p(-1)),
+	} {
+		f := &fakeLifecycle{}
+		scope := &countingChildScope{}
+		guard := &countingOwnerGuard{}
+		s := connectapi.NewServer(nil)
+		s.SetChildLifecycle(f)
+		s.SetChildScopeSource(func(context.Context) connectapi.ChildScope { return scope })
+		s.SetOwnerGuardSource(func(context.Context) connectapi.OwnerGuard { return guard })
+
+		_, err := s.SetBudget(context.Background(), connect.NewRequest(req))
+		c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "%s: code", name)
+		c.Eq(0, scope.authorizeCalls, "%s: the child-scope authorizer must not run", name)
+		c.Eq(0, guard.authorizeCalls, "%s: the owner guard must not run", name)
+		c.Eq(0, f.budgetCalls, "%s: the lifecycle must not run", name)
+	}
+
+	// Positive control: the same wiring does reach both lookups for a valid
+	// request, so the counters above would have noticed.
+	f := &fakeLifecycle{}
+	scope := &countingChildScope{}
+	guard := &countingOwnerGuard{}
+	s := connectapi.NewServer(nil)
+	s.SetChildLifecycle(f)
+	s.SetChildScopeSource(func(context.Context) connectapi.ChildScope { return scope })
+	s.SetOwnerGuardSource(func(context.Context) connectapi.OwnerGuard { return guard })
+	_, err := s.SetBudget(context.Background(), connect.NewRequest(budgetRequest("c_target", f64p(5), nil)))
+	c.NoError(err, "valid request")
+	c.Eq(1, scope.authorizeCalls, "a valid request must reach the child-scope authorizer")
+	c.Eq(1, guard.authorizeCalls, "a valid request must reach the owner guard")
+	c.Eq(1, f.budgetCalls, "a valid request must reach the lifecycle")
+}
