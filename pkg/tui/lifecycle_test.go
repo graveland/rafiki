@@ -1180,3 +1180,67 @@ func TestSpawnWarningsShownInStatus(t *testing.T) {
 		ck.Eq("created c_new", c.notice, "a clean spawn says only what it made")
 	})
 }
+
+// budgetRequestClient captures the SetBudget request the modal builds and
+// echoes only the fields it carried, the way the daemon answers.
+type budgetRequestClient struct {
+	rafikiv1connect.ControlClient
+	req *rafikiv1.SetBudgetRequest
+}
+
+func (f *budgetRequestClient) SetBudget(_ context.Context, r *connect.Request[rafikiv1.SetBudgetRequest]) (*connect.Response[rafikiv1.SetBudgetResponse], error) {
+	f.req = r.Msg
+	resp := &rafikiv1.SetBudgetResponse{ChildId: r.Msg.ChildId}
+	if r.Msg.MaxCost != nil {
+		cost := *r.Msg.MaxCost
+		resp.MaxCost = &cost
+	}
+	if r.Msg.MaxChildren != nil {
+		children := *r.Msg.MaxChildren
+		resp.MaxChildren = &children
+	}
+	return connect.NewResponse(resp), nil
+}
+
+// TestSetBudgetCmdSendsOnlyChangedFields pins the WIRE request the modal
+// builds: an omitted field must stay absent (sending a zero cost would clear
+// the cap, and sending a zero children count would stop the child spawning).
+func TestSetBudgetCmdSendsOnlyChangedFields(t *testing.T) {
+	ck := assert.NewAborting(t)
+	cost := 2.5
+	cap := int32(7)
+	cases := []struct {
+		name         string
+		change       budgetChange
+		wantCost     *float64
+		wantChildren *int32
+	}{
+		{"children only", budgetChange{maxChildren: &cap}, nil, &cap},
+		{"cost only", budgetChange{maxCost: &cost}, &cost, nil},
+		{"both", budgetChange{maxCost: &cost, maxChildren: &cap}, &cost, &cap},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &budgetRequestClient{}
+			c := &Cockpit{client: client}
+
+			msg, ok := c.setBudgetCmd(nil, "c_1", "worker", tc.change)().(budgetSetMsg)
+			ck.Require().True(ok, "setBudgetCmd answered %T", msg)
+			ck.Require().NoError(msg.err, "setBudgetCmd")
+			ck.Require().NotNil(client.req, "SetBudget was not called")
+			ck.Eq("c_1", client.req.ChildId, "child id")
+			if tc.wantCost == nil {
+				ck.Nil(client.req.MaxCost, "an unchanged cost must be absent from the wire")
+			} else {
+				ck.Require().NotNil(client.req.MaxCost, "the changed cost must be present")
+				ck.Eq(*tc.wantCost, *client.req.MaxCost, "cost")
+			}
+			if tc.wantChildren == nil {
+				ck.Nil(client.req.MaxChildren, "an unchanged cap must be absent from the wire")
+			} else {
+				ck.Require().NotNil(client.req.MaxChildren, "the changed cap must be present")
+				ck.Eq(*tc.wantChildren, *client.req.MaxChildren, "children")
+			}
+		})
+	}
+}
