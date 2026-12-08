@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -106,101 +107,104 @@ func TestExecutorCallTimeoutClearsTheBashPromoteWindow(t *testing.T) {
 		"the margin over the bash max must be at least 10s")
 }
 
-// The events an executor sends arrive at the daemon's handler in order, on one
-// goroutine, with their fields intact. The FIRST event on a fresh subscription
-// is the synthetic ReplayStart watchJobs emits at each successful open, before
-// any replayed event.
-func TestWatchJobsDeliversEventsInOrder(t *testing.T) {
-	ck := assert.NewAborting(t)
-	p := New(newFakeStore("exec-jobs"))
-
-	got := make(chan JobEvent, 16)
-	p.SetJobEventHandler(func(ev JobEvent) { got <- ev })
-
-	fake := &jobWatchFake{executorID: "exec-jobs"}
-	fake.onSubscribe = func(ctx context.Context, _ int, stream *connect.ServerStream[executorpb.WatchJobsResponse]) error {
-		for _, msg := range []*executorpb.WatchJobsResponse{
-			watchRunning("h1", "c1", "make check"),
-			watchExited("h1", "c1", "make check", 7),
-			watchReplayComplete(),
-		} {
-			if err := stream.Send(msg); err != nil {
-				return err
-			}
-		}
-		<-ctx.Done() // hold the stream open past the ordering assertions
-		return ctx.Err()
+// Use a real Connect stream without pool admission or an inverted socket so
+// these tests control the subscription boundaries. The connection lifecycle
+// tests below exercise the watcher over the inverted transport.
+func jobWatchTestConn(t *testing.T, fake *jobWatchFake) *liveConn {
+	t.Helper()
+	_, h := executorpbconnect.NewExecutorServiceHandler(fake)
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	httpClient := srv.Client()
+	httpClient.Timeout = 5 * time.Second
+	lc := &liveConn{
+		done: make(chan struct{}),
+		client: &executorClient{
+			inner: executorpbconnect.NewExecutorServiceClient(httpClient, srv.URL),
+		},
 	}
-	ck.NoError(joinViaUpgrade(t, p, fake), "join")
-	waitFor(t, 5*time.Second, "executor to join", func() bool { return len(p.Live()) == 1 })
-
-	kinds := make([]JobEventKind, 0, 4)
-	for range 4 {
-		select {
-		case ev := <-got:
-			kinds = append(kinds, ev.Kind)
-			if ev.Kind == JobEventExited {
-				ck.Eq(7, ev.ExitCode, "exit code")
-				ck.Eq("h1", ev.Handle, "handle")
-				ck.Eq("c1", ev.Owner, "owner")
-				ck.Eq("exec-jobs", ev.ExecutorID, "executor id")
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for a job event")
-		}
-	}
-	ck.EqDeep([]JobEventKind{JobEventReplayStart, JobEventRunning, JobEventExited, JobEventReplayComplete}, kinds,
-		"events must arrive in order, led by the ReplayStart marker")
-
-	p.Evict("exec-jobs")
+	t.Cleanup(lc.shutdown)
+	return lc
 }
 
-// A stream the executor ends (a fall-behind subscriber is ended with
-// CodeUnavailable) is reconnected: a second subscription arrives and its events
-// are delivered. This is the one place a wait is allowed — it is reconnection,
-// not polling.
-func TestWatchJobsResubscribesAfterStreamEnds(t *testing.T) {
-	ck := assert.NewAborting(t)
-	p := New(newFakeStore("exec-jobs"))
+const watchTestExecutor = "exec-jobs"
 
-	got := make(chan JobEvent, 16)
-	p.SetJobEventHandler(func(ev JobEvent) { got <- ev })
-
-	fake := &jobWatchFake{executorID: "exec-jobs"}
-	fake.onSubscribe = func(ctx context.Context, n int, stream *connect.ServerStream[executorpb.WatchJobsResponse]) error {
-		if n == 1 {
-			// The executor ends the first subscription, as it does a lagging
-			// subscriber.
-			return connect.NewError(connect.CodeUnavailable, errors.New("subscriber fell behind"))
-		}
-		if err := stream.Send(watchExited("h2", "c1", "npm test", 3)); err != nil {
+func sendJobReplay(stream *connect.ServerStream[executorpb.WatchJobsResponse]) error {
+	for _, msg := range []*executorpb.WatchJobsResponse{
+		watchRunning("h1", "c1", "make check"),
+		watchExited("h2", "c2", "npm test", 7),
+		watchReplayComplete(),
+	} {
+		if err := stream.Send(msg); err != nil {
 			return err
 		}
-		<-ctx.Done()
-		return ctx.Err()
 	}
-	ck.NoError(joinViaUpgrade(t, p, fake), "join")
-	waitFor(t, 5*time.Second, "executor to join", func() bool { return len(p.Live()) == 1 })
+	return nil
+}
 
-	// The resubscribed stream leads with a ReplayStart marker; drain until the
-	// exit it carries arrives.
-	var exited *JobEvent
-	deadline := time.After(5 * time.Second)
-	for exited == nil {
-		select {
-		case ev := <-got:
-			if ev.Kind == JobEventExited {
-				e := ev
-				exited = &e
+func wantJobReplay() []JobEvent {
+	return []JobEvent{
+		{ExecutorID: watchTestExecutor, Kind: JobEventReplayStart},
+		{ExecutorID: watchTestExecutor, Kind: JobEventRunning, Handle: "h1", Owner: "c1", Command: "make check"},
+		{ExecutorID: watchTestExecutor, Kind: JobEventExited, Handle: "h2", Owner: "c2", Command: "npm test", ExitCode: 7},
+		{ExecutorID: watchTestExecutor, Kind: JobEventReplayComplete},
+	}
+}
+
+func TestWatchJobsDeliversEventsInOrder(t *testing.T) {
+	ck := assert.NewAborting(t)
+	p := New(nil)
+	lc := jobWatchTestConn(t, &jobWatchFake{
+		onSubscribe: func(_ context.Context, _ int, stream *connect.ServerStream[executorpb.WatchJobsResponse]) error {
+			return sendJobReplay(stream)
+		},
+	})
+
+	// Check the entire callback trace on one subscription, through EOF. A
+	// prefix of the retrying watcher's callback trace can mix two replays.
+	var got []JobEvent
+	received, err := p.subscribeJobs(watchTestExecutor, lc, func(ev JobEvent) { got = append(got, ev) })
+	ck.NoError(err, "clean stream end")
+	ck.True(received, "received replay events")
+	ck.EqDeep(wantJobReplay(), got, "one replay must arrive in order without duplicates or omissions")
+}
+
+func TestWatchJobsResubscribesAfterStreamEnds(t *testing.T) {
+	ck := assert.NewAborting(t)
+	p := New(nil)
+	fake := &jobWatchFake{
+		onSubscribe: func(_ context.Context, n int, stream *connect.ServerStream[executorpb.WatchJobsResponse]) error {
+			if n == 1 {
+				// Connect hands the watcher a stream before it reads the
+				// peer's status. The first attempt ends without replay data.
+				return connect.NewError(connect.CodeUnavailable, errors.New("subscription ended before replay"))
 			}
-		case <-deadline:
-			t.Fatal("no exit event arrived after the stream ended; the watcher did not resubscribe")
-		}
+			return sendJobReplay(stream)
+		},
 	}
-	ck.Eq("h2", exited.Handle, "handle from the resubscribed stream")
-	ck.Greater(1, fake.subscriptionCount(), "want a second subscription, got")
+	lc := jobWatchTestConn(t, fake)
+	var got []JobEvent
+	p.SetJobEventHandler(func(ev JobEvent) {
+		got = append(got, ev)
+		if ev.Kind == JobEventReplayComplete {
+			lc.shutdown()
+		}
+	})
 
-	p.Evict("exec-jobs")
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		p.watchJobs(watchTestExecutor, lc)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not deliver the retry's replay and stop")
+	}
+
+	want := append([]JobEvent{{ExecutorID: watchTestExecutor, Kind: JobEventReplayStart}}, wantJobReplay()...)
+	ck.EqDeep(want, got, "a failed attempt can emit a start, but only the retry delivers a complete replay")
+	ck.Eq(2, fake.subscriptionCount(), "exactly one resubscription")
 }
 
 // When the connection closes, the watcher stops: no resubscription follows.

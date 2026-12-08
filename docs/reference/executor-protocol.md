@@ -573,6 +573,12 @@ retained, **UNACKED** one, then `ReplayComplete`, then live events. A subscriber
 that cannot keep up is ended with `CodeUnavailable` rather than silently
 skipped, and its resubscribe replays everything unacked.
 
+The daemon emits a local `ReplayStart` marker when Connect returns a stream
+handle, before reading any response. A stream can end before `ReplayComplete`,
+including before its first job event. On retry, a fresh `ReplayStart` resets the
+replay's seen set; only `ReplayComplete` triggers reconciliation. The ordering
+contract applies to each stream, not to a fixed prefix across retries.
+
 `AckJobExits` (unary) tells the executor these finished jobs' exits have been
 delivered, so they stop being replayed and become eligible for byte-budget
 eviction. For live and recovering owners, the daemon waits for the event
