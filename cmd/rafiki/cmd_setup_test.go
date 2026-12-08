@@ -322,6 +322,78 @@ func (f *setupFixture) runSetup() error {
 	return runSetup(context.Background(), f.cmd, w, f.run, &f.out)
 }
 
+func TestSetupManagedPreflightLeavesNoSideEffects(t *testing.T) {
+	for _, tc := range []struct {
+		name, want, toml, env            string
+		volumeExists, stopped, inherited bool
+	}{
+		{name: "fresh inherited conflict", want: "different PGPASSWORD", inherited: true},
+		{name: "existing volume inherited conflict", want: "different PGPASSWORD", inherited: true, volumeExists: true,
+			env: "RAFIKI_DB=postgres://rafiki@localhost/rafiki\nPGPASSWORD=synthetic-saved\n"},
+		{name: "uneditable TOML", want: "not a single bare key assignment", toml: "[database]\n\"mode\" = \"embedded\"\n"},
+		{name: "uneditable service.env", want: "unterminated double-quoted value", env: "EXAMPLE=\"unfinished\n"},
+		{name: "explicit empty password", want: "explicit empty DSN password", volumeExists: true,
+			env: "RAFIKI_DB=postgres://rafiki:@localhost/rafiki\nPGPASSWORD=synthetic-saved\n"},
+		{name: "stopped container without a DSN", want: "no database connection is saved", stopped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSetupFixture(t)
+			f.setFlag("db-mode", "managed")
+			c := assert.NewAborting(t)
+			for _, path := range []string{paths.DaemonConfigFile(), paths.ServiceEnvFile(), installstate.Path()} {
+				c.NoError(os.Remove(path), "remove the fixture's prior install state")
+			}
+			f.run.script(healthInspectKey(), "healthy")
+			f.run.streams[runKey(initLogsKey())] = fakeStreamScript{lines: []string{initCompleteMarker, readyMarker}}
+			if tc.inherited {
+				t.Setenv("PGPASSWORD", "synthetic-override")
+			}
+			if tc.stopped {
+				f.run.script(stateInspectKey(), "exited\n")
+			} else {
+				f.run.scriptErr(stateInspectKey(), errExit())
+			}
+			volumeInspect := []string{"docker", "volume", "inspect", managedPGVolume}
+			if tc.volumeExists {
+				f.run.script(volumeInspect, "[]")
+			} else {
+				f.run.scriptFail(volumeInspect, errExit(), "No such volume")
+			}
+			for path, body := range map[string]string{paths.DaemonConfigFile(): tc.toml, paths.ServiceEnvFile(): tc.env} {
+				if body != "" {
+					c.NoError(os.MkdirAll(filepath.Dir(path), 0o700))
+					c.NoError(os.WriteFile(path, []byte(body), 0o600))
+				}
+			}
+			err := f.runSetup()
+			c.Error(err)
+			c.StrContains(err.Error(), tc.want)
+			c.NotStrContains(err.Error(), "synthetic-")
+			for _, call := range f.run.runCalls {
+				if len(call.argv) > 1 && call.argv[0] == "docker" {
+					switch call.argv[1] {
+					case "info", "inspect":
+					case "volume":
+						c.Eq("inspect", call.argv[2])
+					default:
+						t.Fatalf("Docker mutation attempted: %v", call.argv[:2])
+					}
+				}
+			}
+			c.Eq(0, len(f.run.streamCalls))
+			for path, body := range map[string]string{paths.DaemonConfigFile(): tc.toml, paths.ServiceEnvFile(): tc.env, installstate.Path(): ""} {
+				got, err := os.ReadFile(path)
+				if body == "" {
+					c.True(os.IsNotExist(err), "no new %s", path)
+				} else {
+					c.NoError(err)
+					c.Eq(body, string(got), "%s unchanged", path)
+				}
+			}
+		})
+	}
+}
+
 func (f *setupFixture) serviceEnvBytes() string {
 	b, _ := os.ReadFile(paths.ServiceEnvFile())
 	return string(b)

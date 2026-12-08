@@ -101,7 +101,7 @@ func main() {
 			slog.Warn("fundi is using environment and defaults without rafikid.toml", "error", err)
 		}
 		if err := consumePGPassword(); err != nil {
-			slog.Error("could not apply PGPASSWORD to RAFIKI_DB", "error", err)
+			slog.Error("could not remove PGPASSWORD from the environment", "error", err)
 			os.Exit(1)
 		}
 		root = newRootCmd()
@@ -295,11 +295,7 @@ analyze (LLM-driven skill-gap detector), findings (triage analysis output).`,
 	}
 
 	// Persistent flags shared by every agent subcommand.
-	def := os.Getenv("RAFIKI_DB")
-	if def == "" {
-		def = os.Getenv("RAFIKI_TEST_DSN")
-	}
-	cmd.PersistentFlags().String("db", def, "postgres DSN (or RAFIKI_DB, then RAFIKI_TEST_DSN)")
+	cmd.PersistentFlags().String("db", dbDSNDefault(), "postgres DSN (or RAFIKI_DB, then RAFIKI_TEST_DSN)")
 	cmd.PersistentFlags().BoolP("json", "j", false, "JSON output, indented")
 	cmd.PersistentFlags().BoolP("json-compact", "J", false, "JSON output, compact")
 
@@ -330,7 +326,7 @@ func newMigrateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			pool, err := pgxpool.New(ctx, dsn)
+			pool, err := openDatabasePool(ctx, dsn)
 			if err != nil {
 				return err
 			}
@@ -343,11 +339,7 @@ func newMigrateCmd() *cobra.Command {
 		},
 	}
 
-	def := os.Getenv("RAFIKI_DB")
-	if def == "" {
-		def = os.Getenv("RAFIKI_TEST_DSN")
-	}
-	cmd.Flags().StringVar(&dbDSN, "db", def, "postgres DSN (or RAFIKI_DB, then RAFIKI_TEST_DSN)")
+	cmd.Flags().StringVar(&dbDSN, "db", dbDSNDefault(), "postgres DSN (or RAFIKI_DB, then RAFIKI_TEST_DSN)")
 
 	return cmd
 }
@@ -481,7 +473,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 
 	pcfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		slog.Error("database DSN is invalid", "env", paths.DB, "error", err)
+		slog.Error("database DSN is invalid", "env", paths.DB, "error", databaseConfigError(err))
 		os.Exit(1)
 	}
 	if tp != nil {

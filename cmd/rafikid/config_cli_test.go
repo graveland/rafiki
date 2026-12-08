@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -264,33 +265,55 @@ func TestInjectDaemonConfigWarnsAboutPermissionsAndLegacySettings(t *testing.T) 
 	c.NotStrContains(log, "unit-value-never-printed")
 }
 
-func TestConsumePGPassword(t *testing.T) {
-	const password = "a @:/'\\\n b"
-	for _, tc := range []struct{ name, dsn, want string }{
-		{"URL", "postgres://alice@localhost/app?sslmode=disable", password},
-		{"URL without userinfo", "postgres://localhost/app?user=alice&sslmode=disable", password},
-		{"keyword", "host=localhost user=alice dbname=app sslmode=disable", password},
-		{"explicit URL password", "postgres://alice:already@localhost/app?sslmode=disable", "already"},
-		{"query password", "postgres://alice@localhost/app?sslmode=disable&password=already", "already"},
-		{"keyword password", "host=localhost user=alice dbname=app sslmode=disable password='already'", "already"},
-		{"embedded", "embedded", ""},
-		{"unconfigured", "", ""},
+func TestResolveDSNConsumesPrivatePGPassword(t *testing.T) {
+	const password = "synthetic @:/'\\\n b"
+	for _, tc := range []struct{ name, source, dsn, want string }{
+		{"URL from RAFIKI_DB", "env", "postgres://alice@localhost/app?sslmode=disable", password},
+		{"URL fallback without userinfo", "fallback", "postgres://localhost/app?user=alice&sslmode=disable", password},
+		{"keyword from flag", "flag", "host=localhost user=alice dbname=app sslmode=disable", password},
+		{"explicit URL password from flag", "flag", "postgres://alice:already@localhost/app?sslmode=disable", "already"},
+		{"query password from fallback", "fallback", "postgres://alice@localhost/app?sslmode=disable&password=already", "already"},
+		{"keyword password", "env", "host=localhost user=alice dbname=app sslmode=disable password='already'", "already"},
+		{"explicit empty keyword password", "flag", "host=localhost user=alice dbname=app sslmode=disable password=''", ""},
+		{"explicit empty URL password", "env", "postgres://alice:@localhost/app?sslmode=disable", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := assert.NewAborting(t)
-			old, oldInherited := pgPasswordSource, inheritedPGPassword
-			t.Cleanup(func() { pgPasswordSource, inheritedPGPassword = old, oldInherited })
-			t.Setenv(paths.DB, tc.dsn)
+			old, oldPassword := pgPasswordSource, pgPassword
+			t.Cleanup(func() { pgPasswordSource, pgPassword = old, oldPassword })
+			t.Setenv(paths.DB, "ignored-env-dsn")
+			t.Setenv("RAFIKI_TEST_DSN", "ignored-test-dsn")
+			switch tc.source {
+			case "env":
+				t.Setenv(paths.DB, tc.dsn)
+			case "fallback":
+				t.Setenv(paths.DB, "")
+				t.Setenv("RAFIKI_TEST_DSN", tc.dsn)
+			}
+			oldDB, oldTestDSN := os.Getenv(paths.DB), os.Getenv("RAFIKI_TEST_DSN")
 			t.Setenv("PGPASSWORD", password)
 			c.NoError(consumePGPassword())
 			_, set := os.LookupEnv("PGPASSWORD")
 			c.False(set)
-			dsn := os.Getenv(paths.DB)
-			if tc.want != password {
-				c.Eq(tc.dsn, dsn, "preserve original DSN")
+			c.Eq(oldDB, os.Getenv(paths.DB))
+			c.Eq(oldTestDSN, os.Getenv("RAFIKI_TEST_DSN"))
+
+			// Daemon startup and subcommand flags select their raw values before resolution.
+			flag := ""
+			if tc.source == "flag" {
+				flag = tc.dsn
 			}
-			if tc.want == "" {
-				return
+			db := dbDSNDefault()
+			if flag != "" || tc.source == "env" {
+				var err error
+				db, err = requireDSN(flag)
+				c.NoError(err)
+			}
+			c.Eq(tc.dsn, db)
+			dsn, err := resolveDSN(context.Background(), db)
+			c.NoError(err)
+			if tc.want != password {
+				c.Eq(tc.dsn, dsn, "preserve explicit password byte for byte")
 			}
 			cfg, err := pgconn.ParseConfig(dsn)
 			c.NoError(err, "pgx parses folded DSN")
@@ -303,9 +326,21 @@ func TestConsumePGPassword(t *testing.T) {
 			var help bytes.Buffer
 			root.SetOut(&help)
 			c.NoError(root.Execute())
-			c.False(strings.Contains(help.String(), dsn), "help does not reveal the default DSN")
+			c.False(strings.Contains(help.String(), dsn), "help does not reveal the resolved DSN")
 		})
 	}
+}
+
+func TestDatabaseConfigErrorDoesNotRevealPassword(t *testing.T) {
+	c := assert.NewAborting(t)
+	old := pgPassword
+	t.Cleanup(func() { pgPassword = old })
+	pgPassword = "' synthetic-secret suffix"
+	dsn, err := resolveDSN(context.Background(), "host=localhost port=not-a-port")
+	c.NoError(err)
+	_, err = openDatabasePool(context.Background(), dsn)
+	c.Error(err)
+	c.NotStrContains(err.Error(), "synthetic-secret")
 }
 
 func TestConfigMigratePGPasswordRule(t *testing.T) {

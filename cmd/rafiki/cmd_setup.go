@@ -146,9 +146,6 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 			savedEnv[key] = value
 		}
 	}
-	if err := saveStep(st, stepLoad); err != nil {
-		return err
-	}
 	fmt.Fprintf(out, "    ok (channel %s)\n", st.Channel)
 
 	// ── 2. prerequisites ────────────────────────────────────────────────────
@@ -158,9 +155,6 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 		return err
 	}
 	st.Optional = optional
-	if err := saveStep(st, stepPrereq); err != nil {
-		return err
-	}
 	fmt.Fprintf(out, "    ok (optional: %s)\n", joinOrNone(optional))
 
 	// envChanged accumulates across steps 3, 5 and 6: an already-installed
@@ -171,6 +165,11 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 		if len(res.Added) > 0 || len(res.Replaced) > 0 {
 			envChanged = true
 		}
+	}
+
+	rafikidPath, err := findDaemonBinary()
+	if err != nil {
+		return err
 	}
 
 	// ── 3. database ─────────────────────────────────────────────────────────
@@ -197,10 +196,6 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 
 	// ── 4. migrate ──────────────────────────────────────────────────────────
 	step(out, stepMigrate)
-	rafikidPath, err := findDaemonBinary()
-	if err != nil {
-		return err
-	}
 	if err := migrateDatabase(ctx, r, rafikidPath, dbRes.DSN, dbRes.Mode, out); err != nil {
 		return err
 	}

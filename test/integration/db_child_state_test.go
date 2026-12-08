@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -19,6 +20,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -27,9 +29,6 @@ import (
 	"go.graveland.dev/rafiki/pkg/rafikidconfig"
 	"go.graveland.dev/rafiki/pkg/rpcreason"
 	"go.graveland.dev/rafiki/pkg/store"
-	"strings"
-
-	"github.com/multigres/testkit/assert"
 )
 
 // ─── daemon harness: stderr capture and the proxy face's port ─────────────

@@ -50,7 +50,7 @@ func connectPool(ctx context.Context, db string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	return pgxpool.New(ctx, dsn)
+	return openDatabasePool(ctx, dsn)
 }
 
 // jsonMode maps the -j/-J flag pair onto the render mode shared with

@@ -26,6 +26,7 @@ var (
 	serviceEnvKeys      map[string]bool
 	tomlEnvKeys         map[string]bool
 	pgPasswordSource    string
+	pgPassword          string
 	inheritedPGPassword rafikidconfig.PasswordOverride
 )
 
@@ -50,29 +51,19 @@ func injectDaemonConfig() error {
 	return nil
 }
 
-// consumePGPassword keeps the database credential in the DSN that child
-// launchers already scrub, not in a separately inherited libpq variable.
+// consumePGPassword takes the libpq fallback out of the inherited environment.
+// resolveDSN applies it only to the external connection actually selected.
 func consumePGPassword() error {
 	password, set := os.LookupEnv("PGPASSWORD")
 	if !set {
 		return nil
 	}
-	pgPasswordSource = daemonConfigSource("PGPASSWORD", true)
 	if err := os.Unsetenv("PGPASSWORD"); err != nil {
 		return err
 	}
-	dsn := os.Getenv(paths.DB)
-	if dsn == "" || isEmbedded(dsn) {
-		return nil
-	}
-	withPassword, err := rafikidconfig.WithDSNPassword(dsn, password)
-	if err != nil {
-		return err
-	}
-	if withPassword == dsn {
-		return nil
-	}
-	return os.Setenv(paths.DB, withPassword)
+	pgPasswordSource = daemonConfigSource("PGPASSWORD", true)
+	pgPassword = password
+	return nil
 }
 
 func warnDaemonConfig() {

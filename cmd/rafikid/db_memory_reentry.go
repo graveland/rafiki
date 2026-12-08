@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spf13/cobra"
 	"go.graveland.dev/rafiki/pkg/store"
 )
@@ -48,7 +47,7 @@ func newDbMemoryReentryCmd() *cobra.Command {
 			if err != nil {
 				return errors.New("memory-reentry could not resolve the database DSN")
 			}
-			pool, err := pgxpool.New(ctx, dsn)
+			pool, err := openDatabasePool(ctx, dsn)
 			if err != nil {
 				return errors.New("memory-reentry could not open the configured database")
 			}

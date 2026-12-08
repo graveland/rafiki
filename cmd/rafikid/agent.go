@@ -257,7 +257,7 @@ func runAgentRuntime(f agentFlags, prov *providers.Set, cwd string, thinkingBudg
 			slog.Error("agent: open database", "error", err)
 			return 1
 		}
-		pool, err = pgxpool.New(ctx, db)
+		pool, err = openDatabasePool(ctx, db)
 		if err != nil {
 			slog.Error("agent: open database", "error", err)
 			return 1

@@ -92,30 +92,39 @@ func SetSections(path string, edits []SectionEdit) (changed bool, err error) {
 	if len(edits) == 0 {
 		return false, nil
 	}
-	target, err := resolveEditPath(path)
-	if err != nil {
+	target, body, out, mode, err := planSections(path, edits)
+	if err != nil || out == body {
 		return false, err
 	}
-	body, mode, err := readEditFile(target)
+	return replaceTOMLFile(target, out, mode)
+}
+
+// CheckKeys validates the same edit as SetKeys without writing it.
+func CheckKeys(path, section string, kvs []KV) error {
+	_, _, _, _, err := planSections(path, []SectionEdit{{Section: section, Keys: kvs}})
+	return err
+}
+
+func planSections(path string, edits []SectionEdit) (target, body, out string, mode os.FileMode, err error) {
+	target, err = resolveEditPath(path)
 	if err != nil {
-		return false, err
+		return
 	}
-	out := body
+	body, mode, err = readEditFile(target)
+	if err != nil {
+		return
+	}
+	out = body
 	for _, edit := range edits {
 		for _, kv := range edit.Keys {
 			out, err = editKey(path, out, edit.Section, kv.Key, kv.Value)
 			if err != nil {
-				return false, err
+				return
 			}
 		}
 	}
-	if _, err := decodeFile(path, out); err != nil {
-		return false, err
-	}
-	if out == body {
-		return false, nil
-	}
-	return replaceTOMLFile(target, out, mode)
+	_, err = decodeFile(path, out)
+	return
 }
 
 func editKey(path, body, section, key, value string) (string, error) {

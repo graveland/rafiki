@@ -570,13 +570,9 @@ func SetEnvFile(path string, vars map[string]string, comment string) (SetResult,
 		return res, err
 	}
 
-	lines := strings.Split(string(existing), "\n")
-	defs, unterminated := scanEnvDefs(lines)
-	if unterminated {
-		// A double-quoted value opened but never closed swallows the rest of the
-		// file, so any key "after" it is really inside the open quote. Refuse
-		// rather than rewrite a file we cannot read faithfully; write nothing.
-		return res, fmt.Errorf("%s: unterminated double-quoted value; refusing to rewrite", path)
+	lines, defs, err := envRewriteLines(path, existing)
+	if err != nil {
+		return res, err
 	}
 
 	// firstIdx keeps the EARLIEST line defining each key: LoadEnvFile fills gaps
@@ -676,6 +672,32 @@ func ReadEnvFile(path string) (map[string]string, error) {
 	return out, nil
 }
 
+// CheckEnvFileRewrite checks that the environment file can be parsed and edited.
+// A missing file is allowed; no file or directory is created.
+func CheckEnvFileRewrite(path string) error {
+	existing, err := os.ReadFile(path) //nolint:gosec // operator-supplied path
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, _, err := parseEnvFile(bytes.NewReader(existing), path); err != nil {
+		return err
+	}
+	_, _, err = envRewriteLines(path, existing)
+	return err
+}
+
+func envRewriteLines(path string, existing []byte) ([]string, []envLineDef, error) {
+	lines := strings.Split(string(existing), "\n")
+	defs, unterminated := scanEnvDefs(lines)
+	if unterminated {
+		return nil, nil, fmt.Errorf("%s: unterminated double-quoted value; refusing to rewrite", path)
+	}
+	return lines, defs, nil
+}
+
 // CommentOutEnvKeys comments out each matching assignment, including every
 // line of a multiline value. It returns each distinct key in first-match order.
 func CommentOutEnvKeys(path string, keys []string, note func(key string) string) ([]string, error) {
@@ -692,11 +714,11 @@ func CommentOutEnvKeys(path string, keys []string, note func(key string) string)
 	if _, _, err := parseEnvFile(bytes.NewReader(existing), path); err != nil {
 		return nil, err
 	}
-	lines := strings.Split(string(existing), "\n")
-	defs, unterminated := scanEnvDefs(lines)
-	if unterminated {
-		return nil, fmt.Errorf("%s: unterminated double-quoted value; refusing to rewrite", path)
+	lines, defs, err := envRewriteLines(path, existing)
+	if err != nil {
+		return nil, err
 	}
+
 	wanted := make(map[string]bool, len(keys))
 	for _, k := range keys {
 		wanted[k] = true

@@ -44,6 +44,8 @@ password and warn before replacing a different saved `PGPASSWORD`, without
 printing either value. If the process already inherits a different `PGPASSWORD`
 (including an explicitly empty value), they refuse before writing and ask you
 to unset the override so the effective password cannot change by accident.
+Managed setup checks the password and configuration edits before it creates
+a container or volume or writes its setup state.
 Migration compares TOML literals textually: even `'warn'` and `"warn"` conflict.
 
 The daemon logs names of registered settings from its process environment at
@@ -72,10 +74,15 @@ Use `mode = "embedded"` without a `dsn`, or `mode = "external"` with a DSN.
 Setting `dsn` without `mode` is an error. A DSN must not contain a password,
 including a URL password parameter or a `password=` keyword. Put the password
 in `PGPASSWORD` in the environment or the private `service.env` instead.
-At startup, after resolving the environment and TOML, `rafikid` adds this
-password to the external `RAFIKI_DB` in memory only if the DSN does not
-already specify one. It then removes `PGPASSWORD` from its environment.
-Database credentials do not go into service units or daemon-managed child environments.
+After loading `service.env` and `rafikid.toml`, `rafikid` removes `PGPASSWORD`
+from its environment and holds it only in process memory. It applies the
+password to the external DSN it actually uses: `--db`, `RAFIKI_DB` (including
+from TOML), or `RAFIKI_TEST_DSN` for subcommands that support that fallback.
+This works with PostgreSQL URLs and keyword DSNs. An explicit DSN password,
+even an empty one, takes precedence; the embedded server does not use it.
+Database credentials do not go into service units or agent-child environments.
+`psql`, `pg_dump`, and `pg_restore` still receive their connection credentials
+through the per-invocation libpq environment, not on the command line.
 Use `PGSSLPASSWORD` there for an encrypted TLS private key, not `sslpassword` in
 the DSN. The memory-based embedded defaults fall back to `128MB` shared buffers and `4GB` effective cache
 size when the RAM probe fails.

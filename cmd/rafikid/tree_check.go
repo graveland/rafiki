@@ -6,9 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spf13/cobra"
 
 	"go.graveland.dev/rafiki/pkg/store"
@@ -57,7 +55,7 @@ Exits non-zero when any check fails.`,
 			if err != nil {
 				return err
 			}
-			pool, err := pgxpool.New(ctx, dsn)
+			pool, err := openDatabasePool(ctx, dsn)
 			if err != nil {
 				return err
 			}
@@ -84,11 +82,7 @@ Exits non-zero when any check fails.`,
 		},
 	}
 
-	def := os.Getenv("RAFIKI_DB")
-	if def == "" {
-		def = os.Getenv("RAFIKI_TEST_DSN")
-	}
-	cmd.Flags().StringVar(&dbDSN, "db", def, "postgres DSN (or RAFIKI_DB, then RAFIKI_TEST_DSN)")
+	cmd.Flags().StringVar(&dbDSN, "db", dbDSNDefault(), "postgres DSN (or RAFIKI_DB, then RAFIKI_TEST_DSN)")
 
 	return cmd
 }

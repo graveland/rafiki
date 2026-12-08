@@ -25,6 +25,10 @@ import (
 // Package-wide, because the coupling is inside the request builder rather than
 // in any one test.
 func TestMain(m *testing.M) {
+	// Setup and service tests only see a password when a fixture sets one.
+	if err := os.Unsetenv("PGPASSWORD"); err != nil {
+		panic(err)
+	}
 	dir, err := os.MkdirTemp("", "rafiki-cli-state-")
 	if err != nil {
 		panic(err)

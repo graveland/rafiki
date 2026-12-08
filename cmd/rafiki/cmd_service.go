@@ -336,7 +336,7 @@ func installDaemonTOMLEnv(setupOwnsDBAndListen bool, out io.Writer) error {
 	var names []string
 	for _, setting := range rafikidconfig.Registry {
 		if setting.Key != "database.dsn" && rafikidconfig.ServiceInstallCaptures(setting.Env) &&
-			!(setupOwnsDBAndListen && (setting.Env == paths.DB || setting.Env == paths.ProxyListen)) {
+			(!setupOwnsDBAndListen || (setting.Env != paths.DB && setting.Env != paths.ProxyListen)) {
 			names = append(names, setting.Env)
 		}
 	}

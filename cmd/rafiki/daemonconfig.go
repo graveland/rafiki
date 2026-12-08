@@ -30,6 +30,19 @@ func writeDaemonDB(dsn string, out io.Writer) (bool, error) {
 	return changed || len(moved) > 0, err
 }
 
+// checkDaemonDB preflights the on-disk edit without leaving any files behind.
+func checkDaemonDB(dsn string) error {
+	cfg := paths.DaemonConfigFile()
+	keys, _, err := daemonDBEdit(cfg, dsn)
+	if err != nil {
+		return err
+	}
+	if err := rafikidconfig.CheckKeys(cfg, "database", keys); err != nil {
+		return err
+	}
+	return paths.CheckEnvFileRewrite(paths.ServiceEnvFile())
+}
+
 func daemonDBEdit(cfg, dsn string) ([]rafikidconfig.KV, rafikidconfig.PasswordUpdate, error) {
 	var update rafikidconfig.PasswordUpdate
 	if dsn == embeddedDSN {

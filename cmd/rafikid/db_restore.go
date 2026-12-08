@@ -436,7 +436,7 @@ var restoreConnectedSuperuser = connectedRoleIsSuperuser
 func connectedRoleIsSuperuser(ctx context.Context, dsn string) (bool, error) {
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
-		return false, fmt.Errorf("connecting to the server: %w", err)
+		return false, fmt.Errorf("connecting to the server: %w", databaseConfigError(err))
 	}
 	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
 	var superuser bool

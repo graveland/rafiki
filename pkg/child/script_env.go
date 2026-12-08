@@ -37,8 +37,8 @@ import (
 // credential.
 var ScriptEnvStripPrefixes = []string{"RAFIKI_", "ANTHROPIC_", "OPENROUTER_"}
 
-// ScriptEnvStripped reports whether an environment entry — a bare name or a
-// full "NAME=value" pair, names PGPASSWORD or matches ScriptEnvStripPrefixes.
+// ScriptEnvStripped reports whether an environment entry (a bare name or
+// a full "NAME=value" pair) names PGPASSWORD or matches ScriptEnvStripPrefixes.
 func ScriptEnvStripped(e string) bool {
 	k := e
 	if i := strings.IndexByte(e, '='); i >= 0 {

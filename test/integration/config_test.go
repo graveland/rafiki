@@ -147,3 +147,42 @@ func TestDaemonConfigMigrationChecksInheritedPGPasswordBeforeFold(t *testing.T) 
 		})
 	}
 }
+
+func TestDaemonConfigAppliesPrivatePGPasswordToSelectedPsqlDSN(t *testing.T) {
+	const fallbackPassword = "synthetic @:/'\\ value"
+	const passwdDSN = "postgres://rafiki@selected.invalid/fixture"
+	for _, tc := range []struct{ name, flag, db, testDB, want string }{
+		{"RAFIKI_DB", "", passwdDSN, "unused", fallbackPassword},
+		{"RAFIKI_TEST_DSN", "", "", passwdDSN, fallbackPassword},
+		{"keyword flag", "host=selected.invalid user=rafiki dbname=fixture", "unused", "unused", fallbackPassword},
+		{"explicit URL password", "postgres://rafiki:synthetic-explicit@selected.invalid/fixture", "unused", "unused", "synthetic-explicit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			home := t.TempDir()
+			client := `#!/bin/sh
+set -eu
+test "$PGPASSWORD" = "$FIXTURE_EXPECTED_PASSWORD"
+test "$PGHOST" = selected.invalid
+test "$PGDATABASE" = fixture
+test "$#" = 0
+printf '%s\n' 'fake psql verified'
+`
+			c.NoError(os.WriteFile(filepath.Join(home, "psql"), []byte(client), 0o700))
+			args := []string{"db", "psql"}
+			if tc.flag != "" {
+				args = append(args, "--db", tc.flag)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, daemonBinary(), args...)
+			cmd.Env = []string{"PATH=" + home, "HOME=" + home, "XDG_CONFIG_HOME=" + home,
+				"RAFIKI_DB=" + tc.db, "RAFIKI_TEST_DSN=" + tc.testDB,
+				"PGPASSWORD=" + fallbackPassword, "FIXTURE_EXPECTED_PASSWORD=" + tc.want}
+			output, err := cmd.CombinedOutput()
+			c.NoError(err)
+			c.True(strings.Contains(string(output), "fake psql verified"))
+			c.False(strings.Contains(string(output), "synthetic"), "the password must not be printed")
+		})
+	}
+}

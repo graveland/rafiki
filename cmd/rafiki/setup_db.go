@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -150,11 +151,14 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 		if verr != nil && !isNoSuchVolume(string(vstderr)) {
 			return st, dbResult{}, fmt.Errorf("docker volume inspect %s: %w: %s", managedPGVolume, verr, strings.TrimSpace(string(vstderr)))
 		}
-		if volumeExists && savedDSN == "" {
+		if volumeExists && (savedDSN == "" || savedDSN == embeddedDSN) {
 			return st, dbResult{}, fmt.Errorf("volume %s exists but no database connection is saved; configure database.dsn in rafikid.toml and PGPASSWORD in service.env, or pass --dsn", managedPGVolume)
 		}
 
 		port := st.Port
+		if port < 0 || port > 65535 {
+			return st, dbResult{}, fmt.Errorf("invalid managed database port %d", port)
+		}
 		if port == 0 {
 			p, err := freePort()
 			if err != nil {
@@ -171,16 +175,20 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 		role := managedPGUser
 		var pw string
 		if volumeExists {
-			var savedRole string
-			savedRole, pw = dsnCredentials(savedDSN)
-			if pw == "" {
-				fileEnv, err := readEnvFile(paths.ServiceEnvFile())
+			stripped, password, explicit, err := splitDaemonDB(savedDSN)
+			if err != nil {
+				return st, dbResult{}, err
+			}
+			savedRole := managedDSNRole(stripped)
+			pw = password
+			if !explicit {
+				fileEnv, err := paths.ReadEnvFile(paths.ServiceEnvFile())
 				if err != nil {
 					return st, dbResult{}, err
 				}
 				pw = fileEnv["PGPASSWORD"]
 			}
-			if pw == "" {
+			if pw == "" && !explicit {
 				return st, dbResult{}, fmt.Errorf("volume %s exists but no database password is saved; restore PGPASSWORD in service.env or pass --dsn", managedPGVolume)
 			}
 			if savedRole != "" {
@@ -194,6 +202,10 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 			pw = p
 		}
 
+		dsn := managedDSN(role, pw, port)
+		if err := checkDaemonDB(dsn); err != nil {
+			return st, dbResult{}, err
+		}
 		env := []string{"POSTGRES_USER=" + managedPGUser, "POSTGRES_PASSWORD=" + pw}
 		if _, stderr, rerr := r.Run(ctx, env, dockerRunArgs(port)...); rerr != nil {
 			return st, dbResult{}, fmt.Errorf("docker run %s: %s", managedPGContainer, strings.TrimSpace(string(stderr)))
@@ -210,7 +222,6 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 		if err := waitForHealthy(ctx, r); err != nil {
 			return st, dbResult{}, err
 		}
-		dsn := managedDSN(role, pw, port)
 		changed, err := writeDaemonDB(dsn, w.out)
 		if err != nil {
 			return st, dbResult{}, err
@@ -218,11 +229,16 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 		return st, dbResult{DSN: dsn, Mode: installstate.DBModeManaged, Port: port, ConfigChanged: changed}, nil
 	}
 
+	if status == "running" || status == "exited" || status == "created" {
+		if savedDSN == "" || savedDSN == embeddedDSN {
+			return st, dbResult{}, fmt.Errorf("%s exists but no database connection is saved; configure database.dsn in rafikid.toml or remove the container (its data is in volume %s)", managedPGContainer, managedPGVolume)
+		}
+		if err := checkDaemonDB(savedDSN); err != nil {
+			return st, dbResult{}, err
+		}
+	}
 	switch status {
 	case "running":
-		if savedDSN == "" {
-			return st, dbResult{}, fmt.Errorf("%s is running but no database connection is saved; configure database.dsn in rafikid.toml or remove the container (its data is in volume %s)", managedPGContainer, managedPGVolume)
-		}
 		return st, dbResult{DSN: savedDSN, Mode: installstate.DBModeManaged, Port: st.Port}, nil
 	case "exited", "created":
 		if _, stderr, serr := r.Run(ctx, nil, "docker", "start", managedPGContainer); serr != nil {
@@ -230,9 +246,6 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 		}
 		if err := waitForHealthy(ctx, r); err != nil {
 			return st, dbResult{}, err
-		}
-		if savedDSN == "" {
-			return st, dbResult{}, fmt.Errorf("%s is running but no database connection is saved; configure database.dsn in rafikid.toml or remove the container (its data is in volume %s)", managedPGContainer, managedPGVolume)
 		}
 		return st, dbResult{DSN: savedDSN, Mode: installstate.DBModeManaged, Port: st.Port}, nil
 	default:
@@ -389,20 +402,16 @@ func migrateDatabase(ctx context.Context, r runner, rafikidPath, dsn string, mod
 // over an existing volume keeps the role that volume was initialised with, and
 // its saved DSN is the only record of which role that is.
 func managedDSN(role, password string, port int) string {
-	return fmt.Sprintf("postgres://%s:%s@127.0.0.1:%d/rafiki?sslmode=disable", role, password, port)
+	return (&url.URL{Scheme: "postgres", User: url.UserPassword(role, password), Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Path: "/rafiki", RawQuery: "sslmode=disable"}).String()
 }
 
-// dsnCredentials extracts the role and password from a postgres DSN, so an
-// existing volume's container can be recreated against the same credentials —
-// the role included, since POSTGRES_USER never applies to a data dir that is
-// already initialised.
-func dsnCredentials(dsn string) (role, password string) {
+// managedDSNRole reads the role from the same URL form managedDSN writes.
+func managedDSNRole(dsn string) string {
 	u, err := url.Parse(dsn)
-	if err != nil || u.User == nil {
-		return "", ""
+	if err != nil {
+		return ""
 	}
-	pw, _ := u.User.Password()
-	return u.User.Username(), pw
+	return u.User.Username()
 }
 
 // isNoSuchVolume reports whether a docker volume inspect stderr means the

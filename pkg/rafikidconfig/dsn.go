@@ -144,7 +144,7 @@ func splitKeywordParameter(dsn, parameter string) (stripped, value string, ok bo
 
 func validDSNKeyword(key string) bool {
 	return !strings.ContainsFunc(key, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_')
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_'
 	})
 }
 

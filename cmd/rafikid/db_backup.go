@@ -276,7 +276,7 @@ func checkPgDumpVersion(ctx context.Context, pgDump, dsn string) error {
 var serverMajorVersion = func(ctx context.Context, dsn string) (int, error) {
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
-		return 0, fmt.Errorf("rafikid db backup: connecting to the server: %w", err)
+		return 0, fmt.Errorf("rafikid db backup: connecting to the server: %w", databaseConfigError(err))
 	}
 	defer conn.Close(context.WithoutCancel(ctx))
 

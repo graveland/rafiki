@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/embedpg"
 	"go.graveland.dev/rafiki/pkg/installstate"
@@ -72,15 +73,34 @@ func embeddedServer() embedpg.Server {
 // resolveDSN turns a configured DSN into one pgx can dial. "embedded" starts
 // the private server if it is not running (downloading its binaries on first
 // use, progress on stderr), creates its database if it is absent, and returns
-// its socket DSN; any other value is returned unchanged. It is the only place
+// its socket DSN. An external DSN gets the private password fallback only if
+// it lacks a password. This is the only place
 // "embedded" is interpreted, and the only place an embedded database is
 // created.
 func resolveDSN(ctx context.Context, dsn string) (string, error) {
 	if !isEmbedded(dsn) {
+		if dsn != "" && pgPassword != "" {
+			return rafikidconfig.WithDSNPassword(dsn, pgPassword)
+		}
 		return dsn, nil
 	}
 	_, resolved, err := resolveEmbedded(ctx)
 	return resolved, err
+}
+
+// databaseConfigError avoids pgx's best-effort DSN redaction. A parse error
+// can retain the original DSN, including passwords with escaped quotes.
+func databaseConfigError(err error) error {
+	var parseErr *pgconn.ParseConfigError
+	if errors.As(err, &parseErr) {
+		return errors.New("invalid PostgreSQL connection settings")
+	}
+	return err
+}
+
+func openDatabasePool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+	pool, err := pgxpool.New(ctx, dsn)
+	return pool, databaseConfigError(err)
 }
 
 // resolveEmbedded is the embedded half of resolveDSN: the server that answers to

@@ -34,11 +34,7 @@ func newUserCmd() *cobra.Command {
 	// Every verb opens the DSN itself, so one persistent flag covers the
 	// whole group.
 	var dbDSN string
-	def := os.Getenv("RAFIKI_DB")
-	if def == "" {
-		def = os.Getenv("RAFIKI_TEST_DSN")
-	}
-	cmd.PersistentFlags().StringVar(&dbDSN, "db", def, "postgres DSN (or RAFIKI_DB, then RAFIKI_TEST_DSN)")
+	cmd.PersistentFlags().StringVar(&dbDSN, "db", dbDSNDefault(), "postgres DSN (or RAFIKI_DB, then RAFIKI_TEST_DSN)")
 	cmd.AddCommand(newUserCreateCLICmd(&dbDSN), newUserUpdateCLICmd(&dbDSN), newUserSetTimezoneCLICmd(&dbDSN), newUserTokenCmd(&dbDSN))
 	return cmd
 }
@@ -53,7 +49,7 @@ func openUserStore(ctx context.Context, dsn string) (*pgxpool.Pool, users.Store,
 	if err != nil {
 		return nil, nil, err
 	}
-	pool, err := pgxpool.New(ctx, dsn)
+	pool, err := openDatabasePool(ctx, dsn)
 	if err != nil {
 		return nil, nil, err
 	}
