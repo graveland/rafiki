@@ -1206,7 +1206,6 @@ func (f *budgetRequestClient) SetBudget(_ context.Context, r *connect.Request[ra
 // builds: an omitted field must stay absent (sending a zero cost would clear
 // the cap, and sending a zero children count would stop the child spawning).
 func TestSetBudgetCmdSendsOnlyChangedFields(t *testing.T) {
-	ck := assert.NewAborting(t)
 	cost := 2.5
 	cap := int32(7)
 	cases := []struct {
@@ -1221,6 +1220,7 @@ func TestSetBudgetCmdSendsOnlyChangedFields(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
 			client := &budgetRequestClient{}
 			c := &Cockpit{client: client}
 

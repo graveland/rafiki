@@ -223,7 +223,7 @@ func (s *Store) SetBudget(id string, maxCost *float64, maxChildren *int) error {
 
 // SetRouting replaces id's stored routing spec with the canonical form after a
 // steering merge (routing.Spec.String()). Routing is not an indexed field, so
-// Update's lock-and-mutate is sufficient — the same shape as SetBudget. The
+// Update's lock-and-mutate is sufficient; the same shape as SetBudget. The
 // caller has already merged and validated the spec; the store only records it.
 func (s *Store) SetRouting(id, routing string) error {
 	return s.Update(id, func(sess *Session) { sess.Routing = routing })
