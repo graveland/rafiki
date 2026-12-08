@@ -375,11 +375,15 @@ an unset field is `None`, which is the sentinel callers pass to mean
 stored protos, so no epoch-int arithmetic is needed on either side.
 
 The client also carries the **protocol epoch**: every request sends the
-`Rafiki-Protocol: 5` header and every response is checked for it, so a stale daemon
+`Rafiki-Protocol: 6` header and every response is checked for it, so a stale daemon
 or a stale client fails with a clear "upgrade" message instead of silently
 exchanging fields the two sides no longer agree on. The epoch is bumped on any
 wire-breaking change (see "The protocol epoch" in
 `docs/reference/control-protocol.md`); this SDK's build pins the current value.
+Epoch 6 exists because `SetBudgetRequest.max_cost` became `optional`: an
+omitted field is left unchanged, and an explicit 0 still means unlimited, so an
+old client's explicit 0 cannot be told from "leave the cap alone". The same
+request carries an optional `max_children` (0 means the child may not spawn).
 
 ### Quiet-worker advisories
 

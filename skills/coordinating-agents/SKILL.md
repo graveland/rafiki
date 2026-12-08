@@ -255,7 +255,11 @@ cap on cheap work is how a degraded seat gets caught.
 
 - You may raise or lower a **direct** child's cap with `agent_set_budget`
   (absolute value, not a delta). Not a grandchild's; ask the intermediate
-  agent. Not your own — only your parent can raise yours.
+  agent. Not your own: only your parent can raise yours.
+- `agent_set_budget` takes `max_cost` and/or `max_children`, both optional;
+  omit a field to leave it unchanged. `max_children` 0 means the child may not
+  spawn, and lowering it below the child's live count kills nothing: the next
+  spawn under it is refused `at_capacity`.
 - A raise cannot exceed your own remaining budget.
 - If your own grant cannot cover the work ahead, say so now and proceed. You
   will be refused at some spawn; discovering that at the start is strictly

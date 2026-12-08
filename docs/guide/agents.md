@@ -154,7 +154,8 @@ tree:
 Reads widen to your owner while acts stay on your tree: `agent_list` and
 `agent_view` admit any agent your owner owns — your own subtree, or a sibling
 tree's — while `agent_send`, `agent_kill`, `agent_route` and
-`agent_set_budget` reach only your own descendants. Both checks read stored
+`agent_set_budget` reach only your own descendants; either ceiling can be
+changed after spawn (see Limits). Both checks read stored
 state from `childstore`, never a tool argument, since arguments come
 from a model that can be prompt-injected; a foreign owner, an unknown id and an
 agent with no owner all get the one identical refusal. Completion is a
@@ -302,7 +303,7 @@ never against a value in the request asking for them.
 |---|---|---|---|
 | **depth** | `--max-depth`, `agent_spawn(max_depth=…)` | `1` | `RAFIKI_MAX_DEPTH` (default `3`) |
 | **cost** | `--max-cost`, `agent_spawn(max_cost=…)` | unlimited | the parent's remaining budget |
-| **concurrency** | `--max-children`, `agent_spawn(max_children=…)` | `10` | — |
+| **concurrency** | `--max-children`, `agent_spawn(max_children=…)`, changed later with `agent_set_budget(max_children=…)` or `rafiki budget set <id> --max-children N` | `10` | not bounded |
 
 Depth is granted locally per hop (a coordinator granting `1` means its
 workers grant `0`) but bounded absolutely by `RAFIKI_MAX_DEPTH` regardless of
@@ -312,6 +313,14 @@ fine for a top-level interactive agent, wrong for a coordinator. A budget hit
 mid-flight is not a kill: unfinished tasks go `blocked`, live agents are
 steered once, and raising the budget resumes the work. Budget checks fail
 closed — if a budgeted agent's spend can't be read, the spawn is refused.
+
+Both ceilings can be changed after spawn: `agent_set_budget(max_cost=…,
+max_children=…)` from an agent, or `rafiki budget set <id> <amount>` and
+`rafiki budget set <id> --max-children N` from a shell. The TUI budget modal
+edits both. Each field is optional and an omitted one is left unchanged;
+`max_cost` 0 means unlimited and `max_children` 0 means the agent may not
+spawn. Lowering `max_children` below the live count kills nothing: the next
+spawn under it is refused `at_capacity`.
 
 ### Presets
 

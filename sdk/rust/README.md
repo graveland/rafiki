@@ -243,6 +243,13 @@ refused even when it may read it. A foreign owner, an unknown id and an agent
 whose lineage has no owner all answer the one identical `permission_denied`; a
 caller with no owner of its own keeps subtree-only reads.
 
+`set_budget` takes `child_id` plus optional `max_cost` and optional
+`max_children`; at least one of the two is required, and an omitted field is
+left unchanged. `max_cost` 0 is unlimited, `max_children` 0 means the child may
+not spawn, and a negative value of either is refused. Lowering `max_children`
+below the live count kills nothing: the next spawn under it is refused
+`at_capacity`. `ChildSummary.max_children` (31) reports the stored cap.
+
 `get_history` pages backwards: ask with `limit` for the newest N, then again
 with `before` set to the oldest `ts` you hold. A page never splits events that
 share a `ts`, so it can hold more than `limit`; an empty page is the start of
@@ -376,16 +383,19 @@ it (`Send` has no idempotency key; a resend can queue the message twice).
 
 A daemon speaking another wire epoch is refused on EVERY response, unary or
 stream (the stream's response headers included): a different
-`Rafiki-Protocol` is `failed_precondition` with reason `protocol_mismatch` —
-"daemon speaks rafiki protocol N; this client speaks 4 — upgrade the daemon",
-or "— upgrade this client" when N is the newer one. A MISSING header is a
+`Rafiki-Protocol` is `failed_precondition` with reason `protocol_mismatch`:
+"daemon speaks rafiki protocol N; this client speaks 6, upgrade the daemon",
+or "upgrade this client" when N is the newer one. A MISSING header is a
 mismatch only when a Connect server answered (a 200, or an error body naming a
 Connect code: a daemon from before the epoch). A non-200 that is neither came
 from something in front of the daemon — a reverse proxy's 502 while rafikid
 restarts — and is that status's error (`unavailable` for 502–504), so an outage
 stays retryable instead of looking terminal. The daemon's own
 `protocol_mismatch` refusal is passed through unchanged, since its message
-("upgrade your rafiki client") is the more specific one.
+("upgrade your rafiki client") is the more specific one. This client pins
+epoch 6, which exists because `SetBudgetRequest.max_cost` became `optional`:
+an omitted field is left unchanged and an explicit 0 is still unlimited, so an
+old client's explicit 0 cannot be told from "leave the cap alone".
 
 A response body, or one stream envelope, over 64 MiB is `resource_exhausted`;
 a length field is never trusted past that.

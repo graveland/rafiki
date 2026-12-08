@@ -209,30 +209,34 @@ the credential, and it reverse-proxies the daemon's whole proxy face.
 ### The protocol epoch
 
 The wire carries a version so a stale peer fails loudly instead of silently
-exchanging incompatible fields. `protocol.Epoch` is **5**, and a peer that
+exchanging incompatible fields. `protocol.Epoch` is **6**, and a peer that
 sends no header is an epoch-1 peer (`pkg/protocol/epoch.go`; the constant is
 bumped on every wire-breaking change). It rides the HTTP header **`Rafiki-Protocol`** (`protocol.EpochHeader`).
+Epoch 6 exists because `SetBudgetRequest.max_cost` became `optional`: an old
+client's explicit 0 (make the child unlimited) no longer appears on the wire,
+so a new daemon cannot tell it from "leave the cap alone". Refusing a stale
+peer is the only safe answer, and a same-epoch peer always sends its intent.
 
-**Connect (control plane).** Every client request carries `Rafiki-Protocol: 5`
-— the Go client transport sets it in `bearerTransport` (`cmd/rafiki/connectclient.go`),
+**Connect (control plane).** Every client request carries `Rafiki-Protocol: 6`:
+the Go client transport sets it in `bearerTransport` (`cmd/rafiki/connectclient.go`),
 unconditionally, token or not, and `rafiki-py` sets it in its own transport.
 The daemon gates every `/rafiki.v1.` request with `pkg/server.RequireEpoch`,
 applied at the OUTERMOST layer of BOTH mounts (before authentication, so the
 authentication-exempt `Login` service is gated too — the `Login` route carries
 no interceptors but still speaks the current wire). The gate sets
-`Rafiki-Protocol: 5` on the response unconditionally (refusals included, so a
+`Rafiki-Protocol: 6` on the response unconditionally (refusals included, so a
 client can always read the daemon's epoch) and passes a request through only
 when its header is exactly the daemon's epoch. A missing or different value is
-a Connect error — code `failed_precondition` (HTTP 400), `ErrorInfo` reason
-`protocol_mismatch`, message "this daemon speaks rafiki protocol 5; upgrade
+a Connect error: code `failed_precondition` (HTTP 400), `ErrorInfo` reason
+`protocol_mismatch`, message "this daemon speaks rafiki protocol 6; upgrade
 your rafiki client (peer sent none)". A stream is refused with the SAME code,
 message and reason, but in the form the caller's protocol expects: a Connect
 streaming request (`Content-Type: application/connect+`) gets the enveloped
 HTTP-200 end-of-stream error, so a connect-go streaming client surfaces the
 `failed_precondition` and the message instead of a bare `internal: HTTP status
 400 Bad Request` (its streaming client ignores the body of a non-200 response);
-a unary request keeps the HTTP-400 JSON form. Every refusal — stream or unary —
-still carries `Rafiki-Protocol: 5`.
+a unary request keeps the HTTP-400 JSON form. Every refusal, stream or unary,
+still carries `Rafiki-Protocol: 6`.
 
 **Executor provider relay capability.** `Rafiki-Provider-Relay: 1` is optional
 Connect metadata on the executor’s existing `Describe` response and a marker
@@ -245,8 +249,8 @@ or prompts. Upgrade both ends when using `via_executor` providers. See
 **Connect (client side).** The Go transport (`checkDaemonEpoch`) and the
 Python SDK both check the response's `Rafiki-Protocol`: a response without it
 (an old daemon) or with another value fails with a **terminal**
-`failed_precondition` (reason `protocol_mismatch`) — "daemon speaks rafiki
-protocol N; this client speaks 5 - upgrade the daemon". It is never surfaced as
+`failed_precondition` (reason `protocol_mismatch`): "daemon speaks rafiki
+protocol N; this client speaks 6, upgrade the daemon". It is never surfaced as
 `unavailable`, which would read as "is rafikid running?" and make an
 Unavailable-retrying caller (the cockpit's stream loop included) retry an old
 daemon forever. The daemon's own `protocol_mismatch` refusal is never masked —
@@ -255,8 +259,8 @@ the client surfaces that more specific message as-is.
 **Executor and daraja upgrade links.** The dialing side sets the header on the
 HTTP Upgrade request (`upgradeconn.Dial`); `upgradeconn.Handler` refuses a
 mismatch with a **plain 400** and a body naming both epochs ("rafiki protocol
-mismatch: this side speaks 5, peer sent none"). It runs BEFORE `authorize`:
-pure, no side effects, and a plain status that never hijacks — so a peer never
+mismatch: this side speaks 6, peer sent none"). It runs BEFORE `authorize`:
+pure, no side effects, and a plain status that never hijacks, so a peer never
 spends a one-shot ticket or enroll token on an exchange the far side cannot
 finish. The 400 is terminal for the client (the existing 400/401/403-terminal
 rule), so a stale executor fails at once rather than retrying forever. A 101
@@ -902,7 +906,7 @@ call at all — and is described under "Owner isolation between users" below.
 | `Spawn` | unary · childScoped | ownerGuarded | Create a child with budget, executor, and label options. `kind` selects the child: `fundi` (default), `claude`, or `script` — a saved pymodule run as the child's process (§"Script children" below). For `kind: script` the request carries `script` (`ScriptSpec{repo, script, modules, args}`); every fundi/claude-only field is refused on a script spawn, and `prefill` with them. `prefill` is honoured for `fundi` (pre-read into history) and `claude` (rendered into the system-prompt appendix as files to Read first). Fields 15–29 are operator-only (§"Spawn's operator-only fields" below); `notify` (34) and `workspace_tools` (36) are child-allowed. `workspace_tools` applies to `claude` children only: `"rafiki"` disallows Claude Code's built-in file and shell tools and serves rafiki's executor-routed ones over MCP instead, resolved ONCE at spawn and persisted on the child (a resume reads the row, so editing a preset never reaches a running child). An EMPTY value is the daemon's default for a claude child — rafiki mode wherever this daemon can serve it, the built-ins only where it cannot (no executor pool, or no MCP surface for this child) — while `"native"` and `"rafiki"` are PINS that are never re-made; `"native"` and empty both store as `""`, so the row records the resolved mode with no memory of which it was. A pin the daemon cannot honour is refused `CodeInvalidArgument` with the reason: a value outside that vocabulary, `"rafiki"` for any other kind, `"rafiki"` with no executor pool, and `"rafiki"` when this daemon would serve that child no MCP surface at all (no proxy URL, or claude outside `RAFIKI_PROXY_KINDS`). A preset may pin the mode (§"Presets"), and a pin outranks the default. A resume of a row carrying a mode this daemon can no longer serve is refused `CodeFailedPrecondition` rather than launched toolless (§"Child workspace tools"). `fork_from`/`from_tag` start the new child from a node of another child's history (§"Forks and tags" below). A `name` a live sibling already holds is refused `CodeAlreadyExists` naming the holder, before anything is started; only a tool spawn suffixes instead, and the `child_sibling_name_live` index refuses a lost race through the same code (§"Child names are unique among live siblings") |
 | `Kill` | unary · childScoped | ownerGuarded | Stop a child gracefully, escalating to SIGKILL if necessary. `shutdown_timeout`/`kill_timeout` (Durations) bound the graceful window and the SIGTERM→SIGKILL escalation; each unset or zero selects the daemon default (2 s / 2.5 s — a kill interrupts, it does not wait out a turn). `include_descendants` first stops every live descendant, all at once (the sweep costs the slowest child, not the sum; reported in `descendant_ids`), then the target; a descendant that cannot be stopped leaves the target alone. Off, the subtree is left running. `scope` (`DescendantScope`) supersedes the flag: `TARGET_ONLY`, `TARGET_AND_DESCENDANTS`, `DESCENDANTS_ONLY` (stops the descendants and leaves the target running, so the response's `exit_code`/`signal`/`duration`/`escalated` are unset) — `EXITED_DESCENDANTS_ONLY` is `InvalidArgument` here. `UNSPECIFIED` defers to `include_descendants`; an explicit `scope` the flag contradicts (`TARGET_ONLY` with `include_descendants=true`) is `InvalidArgument`. A daemon that predates `scope` ignores it, so a client that needs `DESCENDANTS_ONLY` against a possibly older daemon cannot be sure it was honoured. A Claude Code Task subagent's own child row is refused `invalid_argument` (reason `native_subagent`): it is a thread inside its parent's process, so kill the parent instead — which ends it |
 | `Close` | unary · childScoped | ownerGuarded | Finalize an exited child: it leaves the store and its `conversations.child` row is dropped. An error for a live child — closing is never an implicit kill. `include_descendants` closes every descendant first, deepest first, each of which must already be exited (reported in `descendant_ids`). A descendant that cannot be ended aborts before the parent is touched, so no child is orphaned; one already exited or gone is skipped. Native Task subagents are never listed as descendants: they end and close WITH their parent, which happens first and carries the same persist-before-tombstone failure rule (`invalid_argument` with reason `native_subagent` refuses Kill/Send/Resume on one; Close of a native child that is already exited is allowed). The daemon never refuses a parent for having descendants; the CLI and cockpit ask first. `scope` supersedes `include_descendants` as for `Kill`: `DESCENDANTS_ONLY` closes the descendants (each must already be exited) and leaves the target open; `EXITED_DESCENDANTS_ONLY` closes only the descendants that are exited AND have no live descendant beneath them (closing one above a live child would strand it), skips any row that went live since the daemon listed them, and never touches the target or a live row. `descendant_ids` reports what was closed |
-| `SetBudget` | unary · childScoped | ownerGuarded | Change one child's `max_cost` (0 = unlimited). A user credential acts with operator authority — any child, no lineage or remaining-grant check; a per-child credential gets `agent_set_budget`'s rule — a direct child only, bounded by the caller's own remaining grant |
+| `SetBudget` | unary · childScoped | ownerGuarded | Change one child's `max_cost` and/or `max_children`. The request is `{child_id, optional double max_cost, optional int32 max_children}`: at least one of the two is required (neither is `CodeInvalidArgument`, "set at least one of max_cost, max_children"); an absent field is left unchanged (an absent `max_cost` is not unlimited; send an explicit 0 for that); `max_cost` 0 means unlimited and `max_children` 0 means the child may not spawn; a negative value of either is `CodeInvalidArgument`. `SetBudgetResponse` echoes only the fields the request carried, each holding the value now stored. A user credential acts with operator authority on any child, with no lineage or remaining-grant check; a per-child credential gets `agent_set_budget`'s rule, a DIRECT child only, and a `max_cost` raise bounded by the caller's own remaining grant. `max_children` needs no capacity check, because the caller's own cap already counts every live descendant. Lowering `max_children` below the child's live count terminates nothing; the next spawn under it is refused `at_capacity` |
 | `Rename` | unary · userOnly | ownerGuarded | Set one live child's name and the name of every conversation linked to it (the child's own conversation, `external_ref = child_id` for a claude root thread, `child_id:<thread>` for subagent threads). `name` is trimmed and must be non-empty; an empty `child_id` or `name` is `CodeInvalidArgument`. A child that is not registered — unknown or already closed — is `CodeNotFound`. A child credential is refused by the policy gate; there is no MCP counterpart. A `name` a DIFFERENT live sibling holds is refused `CodeAlreadyExists` naming the holder (§"Child names are unique among live siblings"). Returns the stored name |
 | `Notify` | unary · userOnly | exempt — the owner is resolved from the connection identity; a user targets only its own top-level agents | Deliver a third-party notification to ONE of the caller owner's live top-level agents, named by `target`; no live top-level agent by that name is `CodeNotFound`. The owner comes from the connection — never a request field — and a nil identity (the unix socket) addresses the ownerless (`owner_user_id IS NULL`) children. An identity that is NOT nil (so not the unix socket) but carries an empty user id is refused `CodeInvalidArgument` before anything is looked up — it never resolves as the ownerless namespace. An empty or whitespace-only `target` is `CodeInvalidArgument`; every other rule — `source` matching `^[a-z0-9][a-z0-9._-]{0,63}$`, `key` empty or `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`, field names `^[a-zA-Z0-9_.-]{1,64}$`, values valid UTF-8 with no NUL byte and at most 4096 bytes, at most 32 fields, encoded JSON at most 16384 bytes — is the Controller's (`pkg/notify`) and is refused `CodeInvalidArgument`, never truncated. Those rules are not the whole ceiling: the RENDERED fragment (`<notification …>` element, fields JSON and closing tag) must also fit the event buffer's per-fragment cap, `RAFIKI_EVENTBUF_MAX_BYTES_PER_FRAGMENT` (default 8192). An oversize notification is `CodeInvalidArgument` naming both sizes — not a truncated frame (a notification cut before its closing tag is not one), and not `CodeUnavailable`, since a retry cannot shrink a fixed payload. The fragment is persisted (`eventbuf` source `notify:<source>`, prompt mode) BEFORE the call returns; a store failure is `CodeUnavailable` with nothing queued, so the gateway's sender retries instead of losing the event. A KILLED target still receives: Kill leaves the child's row live and its name held, so the notification is stored and stays pending until the child resumes; only closing a child drops its rows. Returns the delivered child's id. **The one procedure a `{notify}` token — `ProvenanceNotify` — may call**: it is admitted here by a branch ahead of the policy table, and every other procedure refuses it `CodePermissionDenied` at the gate. On the proxy face the answer a remote client actually sees is an HTTP `403` (`notify-scoped token may only call /rafiki.v1.Control/Notify`), because `UserTokenAuth.Middleware` runs before the gate; the gate's `CodePermissionDenied` is defence in depth behind it (see "The gate distinguishes four credential shapes") |
 | `SetRouting` | unary · childScoped | ownerGuarded | Merge a routing-spec delta over one child's stored spec, effective on its next OpenRouter request (§"Route policy"). `delta` is the bracket-free spec string (`prefer=fireworks`, `sort=throughput,quant=fp8+`); the merge is delta-over-stored per key (`routing.Spec.Merge`), so a key the delta names wins and every other stored key stays. An empty `child_id` or `delta` is `CodeInvalidArgument`, as is a parse failure or a provider slug the directory does not know. Authority: a user credential may set any key and target any child; a per-child credential is bounded to its own subtree and may set only `prefer`, `sort`, `quant` and `exclude` (excluding only tightens) — it may not set or change `only=`, and may not clear an operator's `only`/`exclude`/`nodata`/`zdr` (`CodePermissionDenied`). Returns the stored canonical spec after the merge |
@@ -3431,6 +3435,16 @@ empty for a top-level child. It is read from the `rafiki/parent` label
 `0076_child_lineage_columns` rewrote every stored pre-rename `fundi/parent` key
 to `rafiki/parent`, so rows written before the rename report it too.
 
+### Child max_children
+
+`ChildSummary.max_children` (31) is the child's live-descendant cap: the most
+agents that may exist live beneath it at once. It is always set, because 0 is a
+real value (the child may not spawn) and the row has no unset state. The cap is
+read from the child's stored row on every spawn (`checkConcurrency`,
+`cmd/rafikid/limits.go`), so a change takes effect on the next spawn with no
+cache to refresh. `SetBudget` changes it, and lowering it below the live count
+terminates nothing: the next spawn under it is refused `at_capacity`.
+
 ### Child workspace tools
 
 `SpawnRequest.workspace_tools` (36) and `PresetRow.workspace_tools` (24) carry
@@ -4314,7 +4328,7 @@ transport error, and never a successful result carrying the text.
 | `agent_view` | Transcript of one agent — prompts, replies, tool calls with their results; newest entries by default, paged/searched/expanded by cursor (`before`, `after`, `entry`, `find`; only `find`+`after` combine) on a stored conversation, newest page only for a live/exited child without one; a deliberate check, not a polling loop. A cursor names a row of the transcript, so one minted before a retract (`m:<ordinal>` of a row the head no longer reaches) refuses rather than silently returning its neighbours. A child caller reads its subtree AND its owner's other agents; a CLOSED agent has no live row, so `agent_view` cannot see it — read its conversation with `conversation_export` instead |
 | `agent_send` | Deliver a prompt to a running agent |
 | `agent_kill` | Shut an agent down and wait for the exit to be recorded |
-| `agent_set_budget` | Change a TOP-LEVEL agent's USD budget (the exception above) |
+| `agent_set_budget` | Change a TOP-LEVEL agent's `max_cost` and/or `max_children` (the exception above). Both are optional and at least one is required; an omitted field is left unchanged, so an omitted `max_cost` is not unlimited (send an explicit 0 for that). `max_cost` 0 means unlimited; `max_children` 0 means the agent may not spawn; a negative value of either is refused. A lowered `max_children` terminates nothing: the next spawn under it is refused `at_capacity` |
 | `agent_route` | Change where a child's model requests are served, on its next request: a bracket-free spec delta (`prefer=`, `sort=`, `quant=`) merged over the child's stored routing. A child caller steers only its own subtree and may not set `only=`; a user caller is an operator and may route any child at any depth |
 | `agent_models` | Query the daemon's model catalog with filter/sort; a bare call returns a summary, rows come from a narrowed query |
 | `agent_tag` | Create a tag — a named, scoped handle others in its scope may fork from — or move one by `tag_id` + `expect_node_id` (a stale expected node is `FailedPrecondition`); `replace` is a user credential's alone |
