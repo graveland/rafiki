@@ -5,16 +5,22 @@
 `RAFIKI_CONFIG` to use a different path. The file is optional. Unknown keys,
 wrong TOML types, and an invalid database mode/DSN combination are errors.
 
+Keep the file owned by the daemon user and not writable by group or others.
+The daemon warns about a mismatched owner or group/world write permission but
+still loads the config. These settings select executables and the proxy
+endpoint that daemon-managed children are sent to.
+
 For the env-backed settings below, precedence is:
 
 1. The process environment, including variables explicitly set to empty.
-2. `service.env` (fills gaps in the process environment).
+2. `service.env` (fills gaps in the process environment; first assignment wins).
 3. `rafikid.toml` (fills remaining gaps for settings present in the file).
 4. Each reader's own default.
 
 Separate flags and per-request settings still work as documented by their readers.
-Use TOML booleans for switches, strings such as `"4m"` for durations, and an
-array of strings for `proxy.kinds`. The boolean settings whose reader only tests
+Use TOML booleans for switches and an array of strings for `proxy.kinds`.
+Durations must be TOML strings such as `"4m"` accepted by `time.ParseDuration`;
+integers and floats are rejected. The boolean settings whose reader only tests
 for `1` do not set an env variable when configured as `false`.
 
 ## `[database]`

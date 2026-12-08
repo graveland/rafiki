@@ -74,10 +74,27 @@ type DebugConfig struct {
 	PprofListen *string `toml:"pprof_listen"`
 }
 
+// Duration is a time.Duration that decodes only from a TOML string.
+type Duration time.Duration
+
+// UnmarshalTOML parses a duration string using Go duration syntax.
+func (d *Duration) UnmarshalTOML(value any) error {
+	s, ok := value.(string)
+	if !ok {
+		return fmt.Errorf("expected a TOML duration string, got %T", value)
+	}
+	parsed, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	*d = Duration(parsed)
+	return nil
+}
+
 type AgentsConfig struct {
-	HeartbeatInterval     *time.Duration `toml:"heartbeat_interval"`
-	MaxDepth              *int64         `toml:"max_depth"`
-	DisableMemoryAutoload *bool          `toml:"disable_memory_autoload"`
+	HeartbeatInterval     *Duration `toml:"heartbeat_interval"`
+	MaxDepth              *int64    `toml:"max_depth"`
+	DisableMemoryAutoload *bool     `toml:"disable_memory_autoload"`
 }
 
 type ToolsConfig struct {
@@ -87,23 +104,23 @@ type ToolsConfig struct {
 }
 
 type SandboxConfig struct {
-	Image               *string        `toml:"image"`
-	Network             *string        `toml:"network"`
-	TTL                 *time.Duration `toml:"ttl"`
-	MaxTTL              *time.Duration `toml:"max_ttl"`
-	MaxPerOwner         *int64         `toml:"max_per_owner"`
-	SweepInterval       *time.Duration `toml:"sweep_interval"`
-	ChildMaxMemoryBytes *int64         `toml:"child_max_memory_bytes"`
-	ChildMaxCPUs        *float64       `toml:"child_max_cpus"`
-	ChildMaxPIDs        *int64         `toml:"child_max_pids"`
+	Image               *string   `toml:"image"`
+	Network             *string   `toml:"network"`
+	TTL                 *Duration `toml:"ttl"`
+	MaxTTL              *Duration `toml:"max_ttl"`
+	MaxPerOwner         *int64    `toml:"max_per_owner"`
+	SweepInterval       *Duration `toml:"sweep_interval"`
+	ChildMaxMemoryBytes *int64    `toml:"child_max_memory_bytes"`
+	ChildMaxCPUs        *float64  `toml:"child_max_cpus"`
+	ChildMaxPIDs        *int64    `toml:"child_max_pids"`
 }
 
 type EventbufConfig struct {
-	Debounce            *time.Duration `toml:"debounce"`
-	MaxWait             *time.Duration `toml:"max_wait"`
-	MaxBytesPerFragment *int64         `toml:"max_bytes_per_fragment"`
-	MaxFragments        *int64         `toml:"max_fragments"`
-	MaxBytesPerFlush    *int64         `toml:"max_bytes_per_flush"`
+	Debounce            *Duration `toml:"debounce"`
+	MaxWait             *Duration `toml:"max_wait"`
+	MaxBytesPerFragment *int64    `toml:"max_bytes_per_fragment"`
+	MaxFragments        *int64    `toml:"max_fragments"`
+	MaxBytesPerFlush    *int64    `toml:"max_bytes_per_flush"`
 }
 
 type ReviewConfig struct {
@@ -116,9 +133,9 @@ type ReviewConfig struct {
 }
 
 type PymoduleConfig struct {
-	SyncTimeout *time.Duration `toml:"sync_timeout"`
-	UV          *string        `toml:"uv"`
-	Python      *string        `toml:"python"`
+	SyncTimeout *Duration `toml:"sync_timeout"`
+	UV          *string   `toml:"uv"`
+	Python      *string   `toml:"python"`
 }
 
 type ConversationsConfig struct {

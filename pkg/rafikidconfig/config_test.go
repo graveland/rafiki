@@ -253,3 +253,22 @@ func TestLoadRejectsWrongTypesAndInvalidDatabase(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadDurationKeysRequireTOMLStrings(t *testing.T) {
+	for _, setting := range rafikidconfig.Registry {
+		if setting.Kind != rafikidconfig.KindDuration {
+			continue
+		}
+		t.Run(setting.Key, func(t *testing.T) {
+			section, key, _ := strings.Cut(setting.Key, ".")
+			prefix := "[" + section + "]\n" + key + " = "
+			c := assert.NewAborting(t)
+			_, err := rafikidconfig.Load(write(t, prefix+"'1.5s'\n"))
+			c.NoError(err)
+			for _, literal := range []string{"1500000000", "1.5", "'soon'"} {
+				_, err := rafikidconfig.Load(write(t, prefix+literal+"\n"))
+				c.True(err != nil && strings.Contains(err.Error(), setting.Key), "Load of %s = %s: %v", setting.Key, literal, err)
+			}
+		})
+	}
+}

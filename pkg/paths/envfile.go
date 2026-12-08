@@ -660,8 +660,8 @@ func SetEnvFile(path string, vars map[string]string, comment string) (SetResult,
 	return res, replaceEnvFile(path, out, 0o600)
 }
 
-// ReadEnvFile parses assignments without applying them. The last assignment
-// wins for duplicate keys. A missing file returns an empty map.
+// ReadEnvFile parses assignments without applying them. The first assignment
+// wins for duplicate keys, as in LoadEnvFile. A missing file returns an empty map.
 func ReadEnvFile(path string) (map[string]string, error) {
 	vars, _, _, err := readEnvFile(path)
 	if err != nil {
@@ -669,7 +669,9 @@ func ReadEnvFile(path string) (map[string]string, error) {
 	}
 	out := make(map[string]string, len(vars))
 	for _, v := range vars {
-		out[v.Key] = v.Value
+		if _, exists := out[v.Key]; !exists {
+			out[v.Key] = v.Value
+		}
 	}
 	return out, nil
 }

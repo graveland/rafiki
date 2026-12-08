@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 )
 
 // Inject sets the present settings whose environment variables are unset. It
@@ -39,7 +40,11 @@ func Inject(f File, lookup func(string) (string, bool), setenv func(k, v string)
 		if field.IsNil() {
 			continue
 		}
-		v, err := s.Render(field.Elem().Interface())
+		value := field.Elem().Interface()
+		if d, ok := value.(Duration); ok {
+			value = time.Duration(d)
+		}
+		v, err := s.Render(value)
 		if errors.Is(err, errSkip) {
 			continue
 		}

@@ -21,6 +21,8 @@ func TestSetKey(t *testing.T) {
 		{"missing", "", "[proxy]\nlisten = \":8001\"\n", true},
 		{"empty", "", "[proxy]\nlisten = \":8001\"\n", false},
 		{"existing section", "[proxy] # bind\ndefault_model = 'x'\n[log]\nlevel = 'info'", "[proxy] # bind\ndefault_model = 'x'\nlisten = \":8001\"\n[log]\nlevel = 'info'", false},
+		{"trailing comments", "[proxy]\ndefault_model = 'x' # model\n\n# log section\n[log]\nlevel = 'info'", "[proxy]\ndefault_model = 'x' # model\nlisten = \":8001\"\n\n# log section\n[log]\nlevel = 'info'", false},
+		{"empty section", "[proxy] # bind\r\n\r\n# log section\r\n[log]\r\nlevel = 'info'", "[proxy] # bind\r\nlisten = \":8001\"\r\n\r\n# log section\r\n[log]\r\nlevel = 'info'", false},
 		{"new section", "[log]\nlevel = 'info'", "[log]\nlevel = 'info'\n\n[proxy]\nlisten = \":8001\"\n", false},
 		{"retain comments and line endings", "# config\r\n[proxy]\r\n\tlisten='a#b'  # bind\r\n# end", "# config\r\n[proxy]\r\n\tlisten = \":8001\"  # bind\r\n# end", false},
 		{"multiline sibling", "[proxy]\ndefault_model = '''x\n[proxy]\nlisten = 'not an assignment'\n'''\n", "[proxy]\ndefault_model = '''x\n[proxy]\nlisten = 'not an assignment'\n'''\nlisten = \":8001\"\n", false},
@@ -110,4 +112,76 @@ func TestRenderTOML(t *testing.T) {
 	}
 	_, err := rafikidconfig.RenderTOML(struct{}{})
 	assert.NewCollecting(t).True(err != nil)
+}
+
+func TestSetKeysExternalDatabase(t *testing.T) {
+	const original = "[log]\nlevel = 'info'\n"
+	p := write(t, original)
+	c := assert.NewAborting(t)
+	kvs := []rafikidconfig.KV{{Key: "mode", Value: "'external'"}, {Key: "dsn", Value: "'postgres://user@db/mydb'"}}
+	for _, kv := range kvs {
+		changed, err := rafikidconfig.SetKey(p, "database", kv.Key, kv.Value)
+		c.True(err != nil && !changed)
+		body, err := os.ReadFile(p)
+		c.NoError(err)
+		c.Eq(original, string(body))
+	}
+	changed, err := rafikidconfig.SetKeys(p, "database", kvs)
+	c.NoError(err)
+	c.True(changed)
+	f, err := rafikidconfig.Load(p)
+	c.NoError(err)
+	c.True(f.Database.Mode != nil && f.Database.DSN != nil)
+	c.Eq("external", *f.Database.Mode)
+	c.Eq("postgres://user@db/mydb", *f.Database.DSN)
+	changed, err = rafikidconfig.SetKeys(p, "database", kvs)
+	c.NoError(err)
+	c.True(!changed)
+}
+
+func TestSetKeysDoesNotPublishInvalidBatch(t *testing.T) {
+	const original = "[proxy]\nlisten = 'before'\n"
+	p := write(t, original)
+	c := assert.NewAborting(t)
+	changed, err := rafikidconfig.SetKeys(p, "proxy", []rafikidconfig.KV{
+		{Key: "listen", Value: "'after'"},
+		{Key: "unknown", Value: "true"},
+	})
+	c.True(err != nil && !changed)
+	body, err := os.ReadFile(p)
+	c.NoError(err)
+	c.Eq(original, string(body))
+}
+
+func TestSetKeyPreservesSymlink(t *testing.T) {
+	for _, existing := range []string{"existing target", "missing target"} {
+		t.Run(existing, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			dir := t.TempDir()
+			target := filepath.Join(dir, "configs", "daemon.toml")
+			link := filepath.Join(dir, "rafikid.toml")
+			mode := os.FileMode(0o600)
+			if existing == "existing target" {
+				mode = 0o640
+				c.NoError(os.Mkdir(filepath.Dir(target), 0o700))
+				c.NoError(os.WriteFile(target, []byte("[proxy]\nlisten = 'before'\n"), mode))
+				c.NoError(os.Chmod(target, mode))
+			}
+			rel, err := filepath.Rel(dir, target)
+			c.NoError(err)
+			c.NoError(os.Symlink(rel, link))
+			changed, err := rafikidconfig.SetKey(link, "proxy", "listen", "'after'")
+			c.NoError(err)
+			c.True(changed)
+			gotLink, err := os.Readlink(link)
+			c.NoError(err)
+			c.Eq(rel, gotLink)
+			b, err := os.ReadFile(target)
+			c.NoError(err)
+			c.Eq("[proxy]\nlisten = 'after'\n", string(b))
+			fi, err := os.Stat(target)
+			c.NoError(err)
+			c.Eq(mode, fi.Mode().Perm())
+		})
+	}
 }

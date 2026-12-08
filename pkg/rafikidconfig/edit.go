@@ -63,32 +63,34 @@ func GetKey(path, section, key string) (value string, ok bool, err error) {
 // byte. The candidate must pass the same validation as Load before the file
 // is atomically replaced. Only a bare, single-line assignment is editable.
 func SetKey(path, section, key, value string) (bool, error) {
-	if err := checkLiteral(value); err != nil {
-		return false, err
+	return SetKeys(path, section, []KV{{Key: key, Value: value}})
+}
+
+// KV is a bare TOML key and its single-line TOML literal.
+type KV struct{ Key, Value string }
+
+// SetKeys applies edits to one section in order and validates the complete
+// candidate just as Load does before publishing it with a single rename.
+// A symlink is preserved and the target is updated. If the directory sync
+// fails after the rename, changed is true and err reports the durability error.
+func SetKeys(path, section string, kvs []KV) (changed bool, err error) {
+	if len(kvs) == 0 {
+		return false, nil
 	}
-	body, mode, err := readEditFile(path)
+	target, err := resolveEditPath(path)
 	if err != nil {
 		return false, err
 	}
-	loc, err := locateKey(path, body, section, key)
+	body, mode, err := readEditFile(target)
 	if err != nil {
 		return false, err
 	}
-	line := key + " = " + value
-	var out string
-	switch {
-	case loc.found:
-		out = body[:loc.start] + line + body[loc.valueEnd:]
-	case loc.insert >= 0:
-		eol := lineEnding(body)
-		out = terminateLine(body[:loc.insert], eol) + line + eol + body[loc.insert:]
-	default:
-		eol := lineEnding(body)
-		prefix := terminateLine(body, eol)
-		if body != "" && !strings.HasSuffix(prefix, eol+eol) {
-			prefix += eol
+	out := body
+	for _, kv := range kvs {
+		out, err = editKey(path, out, section, kv.Key, kv.Value)
+		if err != nil {
+			return false, err
 		}
-		out = prefix + "[" + section + "]" + eol + line + eol
 	}
 	if _, err := decodeFile(path, out); err != nil {
 		return false, err
@@ -96,36 +98,101 @@ func SetKey(path, section, key, value string) (bool, error) {
 	if out == body {
 		return false, nil
 	}
-	if err := replaceTOMLFile(path, out, mode); err != nil {
-		return false, err
-	}
-	return true, nil
+	return replaceTOMLFile(target, out, mode)
 }
 
-func replaceTOMLFile(path, out string, mode os.FileMode) error {
+func editKey(path, body, section, key, value string) (string, error) {
+	if err := checkLiteral(value); err != nil {
+		return "", fmt.Errorf("%s: %s.%s: %w", path, section, key, err)
+	}
+	loc, err := locateKey(path, body, section, key)
+	if err != nil {
+		return "", err
+	}
+	line := key + " = " + value
+	if loc.found {
+		return body[:loc.start] + line + body[loc.valueEnd:], nil
+	}
+	eol := lineEnding(body)
+	if loc.insert >= 0 {
+		return terminateLine(body[:loc.insert], eol) + line + eol + body[loc.insert:], nil
+	}
+	prefix := terminateLine(body, eol)
+	if body != "" && !strings.HasSuffix(prefix, eol+eol) {
+		prefix += eol
+	}
+	return prefix + "[" + section + "]" + eol + line + eol, nil
+}
+
+func resolveEditPath(path string) (string, error) {
+	// EvalSymlinks handles existing paths, including symlinked directories.
+	// Follow dangling final links too, since the config may not exist yet.
+	for range 40 {
+		resolved, err := filepath.EvalSymlinks(path)
+		if !os.IsNotExist(err) {
+			return resolved, err
+		}
+		fi, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			return path, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return path, nil
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+			if err != nil {
+				return "", err
+			}
+			target = dir + string(filepath.Separator) + target
+		}
+		path = target
+	}
+	return "", fmt.Errorf("%s: too many symlinks", path)
+}
+
+func replaceTOMLFile(path, out string, mode os.FileMode) (bool, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		return false, err
 	}
+	d, err := os.Open(dir) //nolint:gosec // operator-supplied config path
+	if err != nil {
+		return false, err
+	}
+	defer d.Close() //nolint:errcheck // directory opened for sync only
 	f, err := os.CreateTemp(dir, ".rafikid-toml-*")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer os.Remove(f.Name()) //nolint:errcheck // rename removes this name on success
 	defer f.Close()           //nolint:errcheck // ensure cleanup on write failure
 	if _, err := f.WriteString(out); err != nil {
-		return err
+		return false, err
 	}
 	if err := f.Chmod(mode); err != nil {
-		return err
+		return false, err
 	}
 	if err := f.Sync(); err != nil {
-		return err
+		return false, err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return false, err
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(f.Name(), path); err != nil {
+		return false, err
+	}
+	if err := d.Sync(); err != nil {
+		return true, fmt.Errorf("%s: config replaced but directory sync failed: %w", dir, err)
+	}
+	return true, nil
 }
 
 func readEditFile(path string) (string, os.FileMode, error) {
@@ -183,22 +250,20 @@ func locateKey(path, body, section, key string) (keyLocation, error) {
 		}
 		text := strings.TrimSpace(body[stmt.start:end])
 		if strings.HasPrefix(text, "[") {
-			if inSection {
-				loc.insert = stmt.start
-			}
 			inSection = false
 			if !strings.HasPrefix(text, "[[") {
 				var header map[string]any
 				if h, err := toml.Decode(text, &header); err == nil && h.IsDefined(section) && len(h.Keys()) == 1 && len(h.Keys()[0]) == 1 {
 					inSection = true
-					loc.insert = len(body)
+					loc.insert = min(stmt.end+1, len(body))
 				}
 			}
 			continue
 		}
-		if !inSection {
+		if !inSection || text == "" {
 			continue
 		}
+		loc.insert = min(stmt.end+1, len(body))
 		eq := strings.IndexByte(body[stmt.start:end], '=')
 		if eq < 0 || strings.TrimSpace(body[stmt.start:stmt.start+eq]) != key {
 			continue

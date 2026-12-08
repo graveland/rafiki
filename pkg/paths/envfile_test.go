@@ -431,20 +431,32 @@ func TestCommentOutEnvKeys(t *testing.T) {
 func TestReadEnvFileWithoutApplying(t *testing.T) {
 	c := assert.NewAborting(t)
 	p := writeEnv(t, "RAFIKI_TEST_PARSE='first'\n"+
-		"export RAFIKI_TEST_PARSE=\"second\"\nRAFIKI_TEST_PARSE_MULTI=\"line one\nline two\"\nRAFIKI_TEST_PARSE_QUOTED='literal \\n'\n")
+		"export RAFIKI_TEST_PARSE=\"second\"\nRAFIKI_TEST_PARSE_EMPTY=\nRAFIKI_TEST_PARSE_EMPTY=nonempty\nRAFIKI_TEST_PARSE_MULTI=\"line one\nline two\"\nRAFIKI_TEST_PARSE_QUOTED='literal \\n'\n")
 	t.Setenv("RAFIKI_TEST_PARSE", "untouched")
 	t.Setenv("RAFIKI_TEST_PARSE_MULTI", "")
 	c.NoError(os.Unsetenv("RAFIKI_TEST_PARSE_MULTI"))
 	got, err := ReadEnvFile(p)
 	c.NoError(err)
 	c.EqDeep(map[string]string{
-		"RAFIKI_TEST_PARSE":        "second",
+		"RAFIKI_TEST_PARSE":        "first",
 		"RAFIKI_TEST_PARSE_MULTI":  "line one\nline two",
+		"RAFIKI_TEST_PARSE_EMPTY":  "",
 		"RAFIKI_TEST_PARSE_QUOTED": `literal \n`,
 	}, got)
 	c.Eq("untouched", os.Getenv("RAFIKI_TEST_PARSE"))
 	_, exists := os.LookupEnv("RAFIKI_TEST_PARSE_MULTI")
 	c.True(!exists)
+	for k := range got {
+		t.Setenv(k, "")
+		c.NoError(os.Unsetenv(k))
+	}
+	_, _, err = LoadEnvFile(p)
+	c.NoError(err)
+	for k, want := range got {
+		value, exists := os.LookupEnv(k)
+		c.True(exists)
+		c.Eq(want, value)
+	}
 	got, err = ReadEnvFile(filepath.Join(t.TempDir(), "absent"))
 	c.NoError(err)
 	c.EqDeep(map[string]string{}, got)
