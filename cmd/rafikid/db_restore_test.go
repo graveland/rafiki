@@ -984,6 +984,23 @@ func TestRestoreDumpPutsArchiveInArgvNotTheDSN(t *testing.T) {
 	}
 }
 
+func TestRestoreDumpUsesProbeHostWhenDSNOmitsHost(t *testing.T) {
+	c := assert.NewAborting(t)
+	t.Setenv("PGHOST", "ambient-host")
+	_, envFile := fakePgRestoreDir(t)
+	stubRestoreGates(t)
+	var probeHost string
+	restoreConnectedSuperuser = func(_ context.Context, cfg *pgx.ConnConfig) (bool, error) {
+		probeHost = cfg.Host
+		return false, nil
+	}
+
+	archive := writeBytes(t, filepath.Join(t.TempDir(), "app.dump"), "PGDMP\x01\x0e\x00archive")
+	c.NoError(runRestore(t.Context(), "user=alice dbname=app sslmode=disable", archive, true, false, io.Discard))
+	c.True(filepath.IsAbs(probeHost), "probe must select a local socket, got %q", probeHost)
+	c.StrContains(string(mustRead(t, envFile)), "PGHOST="+probeHost+"\n")
+}
+
 // A restore of a REMOTE database with no pg_restore on PATH refuses in a
 // millisecond, before anything is resolved. The check is exercised on the dump
 // path itself, because the --force gate legitimately names an embedded target's

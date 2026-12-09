@@ -228,14 +228,15 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 	if err := precheckPGToolTLS("rafikid db backup", dsn); err != nil {
 		return err
 	}
-	if err := checkPgDumpVersion(ctx, pgDump, dsn); err != nil {
+	probeHost, err := checkPgDumpVersion(ctx, pgDump, dsn)
+	if err != nil {
 		return err
 	}
 
 	size, err := writeBackupFile(path, func(_ io.Writer, tmp string) error {
 		// The connection rides PG*; argv holds only the archive path, which is
 		// not a secret (it is what the operator typed).
-		inv, err := pgToolInvocation("rafikid db backup", pgDump, "pg_dump", configured, dsn,
+		inv, err := pgToolInvocationWithDefaultHost("rafikid db backup", pgDump, "pg_dump", configured, dsn, probeHost,
 			[]string{"-Fc", "-f", tmp}, os.Environ())
 		if err != nil {
 			return err
@@ -264,23 +265,24 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 	return nil
 }
 
-// checkPgDumpVersion refuses a pg_dump that cannot dump this server.
-func checkPgDumpVersion(ctx context.Context, pgDump, toolDSN string) error {
+// checkPgDumpVersion refuses a pg_dump that cannot dump this server and
+// returns the host selected by the version probe.
+func checkPgDumpVersion(ctx context.Context, pgDump, toolDSN string) (string, error) {
 	cmd := exec.CommandContext(ctx, pgDump, "--version")
 	cmd.Env = pgToolBaseEnv(os.Environ())
 	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("rafikid db backup: pg_dump --version: %w", err)
+		return "", fmt.Errorf("rafikid db backup: pg_dump --version: %w", err)
 	}
 	cfg, err := pgToolProbeConfig(toolDSN)
 	if err != nil {
-		return fmt.Errorf("rafikid db backup: connecting to the server: %w", err)
+		return "", fmt.Errorf("rafikid db backup: connecting to the server: %w", err)
 	}
 	serverMajor, err := serverMajorVersion(ctx, cfg)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return comparePgDumpVersion(string(out), serverMajor)
+	return cfg.Host, comparePgDumpVersion(string(out), serverMajor)
 }
 
 // serverMajorVersion reports the major release of the server cfg reaches. It is

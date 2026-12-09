@@ -400,7 +400,7 @@ func restoreDumpArchive(ctx context.Context, configured, path string, noOwner bo
 	// filename and not a flag.
 	args = append(args, "--", path)
 
-	inv, err := pgToolInvocation("rafikid db restore", pgRestore, "pg_restore", configured, dsn, args, os.Environ())
+	inv, err := pgToolInvocationWithDefaultHost("rafikid db restore", pgRestore, "pg_restore", configured, dsn, cfg.Host, args, os.Environ())
 	if err != nil {
 		return err
 	}

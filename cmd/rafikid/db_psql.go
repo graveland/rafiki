@@ -255,9 +255,18 @@ func pgToolProbeConfig(dsn string) (*pgx.ConnConfig, error) {
 // instead. The DSN reaches the program through env ONLY — argv carries the
 // arguments the caller wrote and nothing they did not.
 func pgToolInvocation(prefix, path, name, configured, dsn string, args, environ []string) (pgToolInv, error) {
+	return pgToolInvocationWithDefaultHost(prefix, path, name, configured, dsn, "", args, environ)
+}
+
+// Logical backup and restore use the probe's default host when conninfo does
+// not select one, so libpq never chooses its own default socket directory.
+func pgToolInvocationWithDefaultHost(prefix, path, name, configured, dsn, defaultHost string, args, environ []string) (pgToolInv, error) {
 	kw, err := parseConninfo(dsn)
 	if err != nil {
 		return pgToolInv{}, fmt.Errorf("%s: %w", prefix, err)
+	}
+	if defaultHost != "" && kw["host"] == "" && kw["hostaddr"] == "" {
+		kw["host"] = defaultHost
 	}
 
 	// Every inherited PG* variable is dropped first: an exported PGHOST from the

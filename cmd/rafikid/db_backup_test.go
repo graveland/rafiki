@@ -233,6 +233,23 @@ func TestDbBackupDumpPutsConnectionInEnvNotArgv(t *testing.T) {
 	}
 }
 
+func TestDbBackupDumpUsesProbeHostWhenDSNOmitsHost(t *testing.T) {
+	c := assert.NewAborting(t)
+	t.Setenv("PGHOST", "ambient-host")
+	_, envFile := fakePgDumpDir(t, "18.3")
+	stubServerMajor(t, 18)
+	var probeHost string
+	serverMajorVersion = func(_ context.Context, cfg *pgx.ConnConfig) (int, error) {
+		probeHost = cfg.Host
+		return 18, nil
+	}
+
+	path := filepath.Join(t.TempDir(), "app.dump")
+	c.NoError(runBackup(t.Context(), "user=alice dbname=app sslmode=disable", path, formatDump, false, io.Discard))
+	c.True(filepath.IsAbs(probeHost), "probe must select a local socket, got %q", probeHost)
+	c.StrContains(string(mustRead(t, envFile)), "PGHOST="+probeHost+"\n")
+}
+
 // pg_dump cannot dump a server newer than itself: the refusal names both
 // versions and writes nothing.
 func TestDbBackupRefusesOlderPgDump(t *testing.T) {
