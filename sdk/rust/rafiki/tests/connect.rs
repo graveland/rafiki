@@ -642,6 +642,40 @@ async fn a_unary_timeout_is_not_idle() {
     assert!(!err.is_idle(), "{err}");
 }
 
+#[tokio::test]
+async fn send_validates_the_effective_mode_of_a_successful_response() {
+    for (mode, valid) in [(0, false), (99, false), (1, true), (2, true), (3, true)] {
+        let seen = Seen::default();
+        let url = serve(recording_stub(
+            seen.clone(),
+            Arc::new(move |_| {
+                // prost omits the default zero on the wire; absence and an
+                // explicitly encoded UNSPECIFIED decode to the same value.
+                let response = pb::SendResponse {
+                    message_id: "accepted-row".into(),
+                    effective_mode: mode,
+                    ..Default::default()
+                };
+                Response::new(full(response.encode_to_vec()))
+            }),
+        ))
+        .await;
+        let client = Client::new(&url, None).expect("a client");
+        let result = client.send(&pb::SendRequest::default()).await;
+        if valid {
+            assert_eq!(result.expect("known mode").effective_mode, mode);
+        } else {
+            let err = result.expect_err("invalid effective mode");
+            assert_eq!(err.code, rafiki::Code::DataLoss, "{err}");
+            assert_eq!(err.http_status, Some(200));
+            assert!(err.message.contains("SendResponse.effective_mode"), "{err}");
+            assert!(err.message.contains("was accepted"), "{err}");
+            assert!(err.message.contains("do not retry blindly"), "{err}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1, "Send must not be retried");
+    }
+}
+
 // ─── MCP OAuth: the three additive verbs ────────────────────────────────────
 //
 // They are ordinary unary RPCs on the Control service, so the transport is the

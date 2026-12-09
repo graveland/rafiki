@@ -198,7 +198,8 @@ message SendRequest {
 }
 
 message SendResponse {
-  // Server-assigned id for the accepted message.
+  // Server-assigned inbox row id, empty when nothing was queued (for example,
+  // a fully handled slash command or a Claude ABORT).
   string message_id = 1;
   // One summary per step, in order: never a step's output, except echo.
   repeated StepSummary steps = 2;
@@ -1750,7 +1751,6 @@ service Control {
   rpc Report(ReportRequest) returns (ReportResponse);
   rpc Receive(ReceiveRequest) returns (stream ScriptMessage);
   rpc SetResult(SetResultRequest) returns (SetResultResponse);
-  // The former peer-message RPC and its message types are removed; use Send.
   // ─── Control-plane RPCs ─────────────────────────────────────────────────
   // The verb faces the framed protocol once served, moved over wholesale.
   rpc Resume(ResumeRequest) returns (ResumeResponse);

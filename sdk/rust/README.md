@@ -355,7 +355,10 @@ every credential.
 
 With a fundi or claude credential, `send` delivers an attributed agent message
 as a steer; user and script callers keep their existing send modes.
-`SendResponse.effective_mode` reports the mode chosen by the daemon.
+`SendResponse.effective_mode` reports the mode chosen by the daemon. An empty
+`message_id` means no row was queued, for example after a handled `/model` or
+`/exit`. An absent, unknown or unspecified mode in a successful response raises
+`Code::DataLoss`; the send was accepted, so do not retry it blindly.
 A fundi or claude child's `PROMPT` or `STEER` send to a script arrives on
 Control `Receive` as `STEER` with a `<rafiki-event source="message">`
 envelope containing the attributed text. A script expecting a plain prompt,
@@ -408,7 +411,9 @@ restarts — and is that status's error (`unavailable` for 502–504), so an out
 stays retryable instead of looking terminal. The daemon's own
 `protocol_mismatch` refusal is passed through unchanged, since its message
 ("upgrade your rafiki client") is the more specific one. This client pins
-epoch 7, which removes the `Control.Note` RPC. Epoch 6 made
+epoch 7, which removes the `Control.Note` RPC and adds the required
+`SendResponse.effective_mode` for distinguishing queued prompts from steers.
+Epoch 6 made
 `SetBudgetRequest.max_cost` `optional`: an omitted field is left unchanged and
 an explicit 0 is still unlimited, so an old client's explicit 0 cannot be told
 from "leave the cap alone".

@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use crate::{pb, Client, Error, Streaming};
+use crate::{pb, Client, Code, Error, Streaming};
 
 impl Client {
     /// One page of a conversation's transcript. Paging is `limit` + `before`:
@@ -236,9 +236,19 @@ impl Client {
 
     /// Send via the inbox. With a fundi or claude credential, PROMPT and STEER
     /// become attributed agent messages delivered as steers, and ABORT is refused.
-    /// User and script credentials keep their requested mode.
+    /// User and script credentials keep their requested mode. An empty
+    /// `message_id` means no row was queued, e.g. for a handled slash command.
     pub async fn send(&self, req: &pb::SendRequest) -> Result<pb::SendResponse, Error> {
-        self.unary("Send", req).await
+        let response: pb::SendResponse = self.unary("Send", req).await?;
+        match pb::SendMode::try_from(response.effective_mode) {
+            Ok(pb::SendMode::Prompt | pb::SendMode::Steer | pb::SendMode::Abort) => Ok(response),
+            Ok(pb::SendMode::Unspecified) | Err(_) => Err(Error::new(
+                Code::DataLoss,
+                "Invalid SendResponse.effective_mode: the successful response indicates Send \
+                 was accepted; do not retry blindly, as that may duplicate work.",
+            )
+            .with_status(200)),
+        }
     }
 
     /// Spawn a child. A managed Daraja error reporting an uncertain reservation

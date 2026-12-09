@@ -396,7 +396,9 @@ or a stale client fails with a clear "upgrade" message instead of silently
 exchanging fields the two sides no longer agree on. The epoch is bumped on any
 wire-breaking change (see "The protocol epoch" in
 `docs/reference/control-protocol.md`); this SDK's build pins the current value.
-Epoch 7 removes the `Control.Note` RPC. Epoch 6 made `SetBudgetRequest.max_cost`
+Epoch 7 removes the `Control.Note` RPC and adds `SendResponse.effective_mode`,
+which the SDK needs to distinguish queued prompts from steers. Epoch 6 made
+`SetBudgetRequest.max_cost`
 `optional`: an omitted field is left unchanged, and an explicit 0 still means
 unlimited, so an old client's explicit 0 cannot be told from "leave the cap
 alone". The same request carries an optional `max_children` (0 means the child
@@ -458,10 +460,14 @@ Streaming calls retry too, with their delivery contracts spelled out:
 - After a queued prompt (`send()` with a user or script credential, or
   `spawn()` with a prompt), `settled()`/`wait()` require a busy status after
   the send before counting idle, so they do not count idle before pickup.
-  Exited always settles. The SDK uses the daemon's effective send mode:
-  an agent send requested as `PROMPT` waits just like an explicit `STEER`,
-  without requiring a new turn. A wait after a steer observes child status,
+  Exited always settles. An empty inbox row ID (for example after a handled
+  `/model` or `/exit`) does not arm a new-turn wait. The SDK uses the daemon's
+  effective send mode: an agent send requested as `PROMPT` waits just like an
+  explicit `STEER`, without requiring a new turn. A wait after a steer observes child status,
   not message delivery, so it can return idle before the steer is picked up.
+  If a successful response has an absent, unknown or unspecified mode, `send()`
+  raises `ConnectError` (`data_loss`); the send was accepted, so do not retry
+  it blindly.
 - A close observed during the watch settles as `"closed"`. On reconnect,
   stream end or a quiet read deadline, the SDK rechecks `GetChild` and treats
   `not_found` as close after a successful initial lookup. An initial

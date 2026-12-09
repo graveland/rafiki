@@ -106,17 +106,23 @@ def test_wait_reopens_from_last_event_when_reconciliation_is_not_terminal(monkey
 
 
 @pytest.mark.parametrize(
-    "effective_mode, status_at_wait, expected_cursor, events",
+    "request_mode, text, row_id, effective_mode, status_at_wait, expected_cursor, events",
     [
-        pytest.param("STEER", "working", 6, [(8, "idle")], id="agent-mid-turn"),
-        pytest.param("STEER", "idle", None, [], id="agent-idle-before-pickup"),
+        pytest.param("PROMPT", "go", "r1", "STEER", "working", 6, [(8, "idle")], id="agent-mid-turn"),
+        pytest.param("PROMPT", "go", "r1", "STEER", "idle", None, [], id="agent-idle-before-pickup"),
         pytest.param(
-            "PROMPT", "idle", 5, [(6, "idle"), (7, "working"), (8, "idle")],
+            "PROMPT", "go", "r1", "PROMPT", "idle", 5, [(6, "idle"), (7, "working"), (8, "idle")],
             id="queued-user-or-script-prompt",
         ),
+        pytest.param("PROMPT", "/model claude-opus-4-6", "", "PROMPT", "idle", None, [], id="handled-model"),
+        pytest.param("PROMPT", "/exit", "", "PROMPT", "exited", None, [], id="handled-exit"),
+        pytest.param("STEER", "go", "r1", "STEER", "idle", None, [], id="explicit-steer"),
+        pytest.param("ABORT", "", "", "ABORT", "idle", None, [], id="handled-abort"),
     ],
 )
-def test_wait_uses_effective_send_mode(monkeypatch, effective_mode, status_at_wait, expected_cursor, events):
+def test_wait_uses_effective_send_mode(
+    monkeypatch, request_mode, text, row_id, effective_mode, status_at_wait, expected_cursor, events
+):
     headers = {EPOCH_HEADER: EPOCH}
     calls = []
     read_ordinals = []
@@ -132,15 +138,18 @@ def test_wait_uses_effective_send_mode(monkeypatch, effective_mode, status_at_wa
         calls.append(method)
         if method == "GetChild":
             # The same working target before send, regardless of sender.
-            status, ordinal = ("working", 5) if len(calls) == 1 else (status_at_wait, 6)
+            status, ordinal = ("working", 5) if len(calls) == 1 and request_mode == "PROMPT" else (status_at_wait, 6)
             return httpx.Response(200, headers=headers, json={"child": {
                 "childId": "c_x", "status": status, "latestOrdinal": ordinal,
             }})
         if method == "Send":
-            assert json.loads(request.content)["mode"] == "SEND_MODE_PROMPT"
-            return httpx.Response(200, headers=headers, json={
-                "messageId": "r1", "effectiveMode": "SEND_MODE_" + effective_mode,
-            })
+            payload = json.loads(request.content)
+            assert payload["mode"] == "SEND_MODE_" + request_mode
+            assert payload["blocks"][0]["text"].get("text", "") == text
+            body = {"effectiveMode": "SEND_MODE_" + effective_mode}
+            if row_id:
+                body["messageId"] = row_id
+            return httpx.Response(200, headers=headers, json=body)
         assert method == "StreamEvents"
         assert json.loads(request.content[5:])["cursor"]["ordinals"] == {"c_x": expected_cursor}
         return httpx.Response(200, headers=headers, stream=StatusStream())
@@ -148,7 +157,41 @@ def test_wait_uses_effective_send_mode(monkeypatch, effective_mode, status_at_wa
     with httpx.Client(transport=httpx.MockTransport(respond)) as wire:
         monkeypatch.setattr(httpx, "Client", lambda **options: wire)
         client = Client("/tmp/rafiki-wait-test.sock", max_attempts=1)
-        assert client.send("c_x", "go") == "r1"
-        assert client.wait(["c_x"], timeout=1) == {"c_x": "idle"}
-    assert calls == ["GetChild", "Send", "GetChild"] + (["StreamEvents"] if events else [])
+        assert client.send("c_x", text, mode=request_mode.lower()) == row_id
+        assert client.wait(["c_x"], timeout=1) == {"c_x": events[-1][1] if events else status_at_wait}
+    assert calls == (["GetChild"] if request_mode == "PROMPT" else []) + ["Send", "GetChild"] + (
+        ["StreamEvents"] if events else []
+    )
     assert read_ordinals == [ordinal for ordinal, _ in events]
+
+
+@pytest.mark.parametrize(
+    "mode_fields",
+    [
+        pytest.param({}, id="absent"),
+        pytest.param({"effectiveMode": "SEND_MODE_UNSPECIFIED"}, id="unspecified"),
+        pytest.param({"effectiveMode": "SEND_MODE_FUTURE"}, id="unknown-name"),
+        pytest.param({"effectiveMode": 99}, id="unknown-number"),
+    ],
+)
+def test_send_rejects_invalid_effective_mode_without_retry(monkeypatch, mode_fields):
+    calls = []
+
+    def respond(request):
+        method = request.url.path.rsplit("/", 1)[-1]
+        calls.append(method)
+        if method == "GetChild":
+            body = {"child": {"childId": "c_x", "status": "idle", "latestOrdinal": 5}}
+        else:
+            assert method == "Send"
+            body = {"messageId": "accepted-row", **mode_fields}
+        return httpx.Response(200, headers={EPOCH_HEADER: EPOCH}, json=body)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as wire:
+        monkeypatch.setattr(httpx, "Client", lambda **options: wire)
+        client = Client("/tmp/rafiki-wait-test.sock", max_attempts=3)
+        with pytest.raises(ConnectError, match=r"SendResponse\.effective_mode.*was accepted.*do not retry blindly") as exc:
+            client.send("c_x", "go")
+    assert exc.value.code == "data_loss"
+    assert exc.value.status == 200
+    assert calls == ["GetChild", "Send"]

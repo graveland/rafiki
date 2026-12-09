@@ -35,6 +35,7 @@ from typing import Iterable, Iterator, Literal
 from . import _gen
 from .connect import ConnectClient
 from .errors import (
+    CODE_DATA_LOSS,
     CODE_DEADLINE_EXCEEDED,
     CODE_NOT_FOUND,
     ClientSetupError,
@@ -558,7 +559,8 @@ class Client:
         return children
 
     def send(self, child_id: str, msg: str, *, mode: str = "prompt", attachments: "Iterable | None" = None) -> str:
-        """Send to a child via its inbox and return the durable inbox row id.
+        """Send to a child and return the durable inbox row id, or an empty
+        string if nothing was queued (e.g. a handled /exit or /model command).
         For user and script credentials, prompt queues, steer injects into a
         running turn, and abort cancels it (blocks ignored). For fundi or claude
         credentials, prompt and steer both deliver attributed agent messages
@@ -574,7 +576,15 @@ class Client:
         # us whether to arm the new-turn check: an agent PROMPT becomes STEER.
         floor = _latest_ordinal(self.get(child_id)) if req.mode == "SEND_MODE_PROMPT" else None
         response = self._call("Send", req, _gen.control_pb.SendResponse)
-        if floor is not None and response.effective_mode == "SEND_MODE_PROMPT":
+        effective_mode = response.effective_mode
+        if effective_mode not in ("SEND_MODE_PROMPT", "SEND_MODE_STEER", "SEND_MODE_ABORT"):
+            raise ConnectError(
+                CODE_DATA_LOSS,
+                "Invalid SendResponse.effective_mode: the successful response indicates Send "
+                "was accepted; do not retry blindly, as that may duplicate work.",
+                200,
+            )
+        if floor is not None and response.message_id and effective_mode == "SEND_MODE_PROMPT":
             self._prompt_floor[child_id] = floor
         return response.message_id
 

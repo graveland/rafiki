@@ -439,7 +439,6 @@ type ControlClient interface {
 	Report(context.Context, *connect.Request[v1.ReportRequest]) (*connect.Response[v1.ReportResponse], error)
 	Receive(context.Context, *connect.Request[v1.ReceiveRequest]) (*connect.ServerStreamForClient[v1.ScriptMessage], error)
 	SetResult(context.Context, *connect.Request[v1.SetResultRequest]) (*connect.Response[v1.SetResultResponse], error)
-	// The former peer-message RPC and its message types are removed; use Send.
 	// ─── Control-plane RPCs ─────────────────────────────────────────────────
 	// The verb faces the framed protocol once served, moved over wholesale.
 	Resume(context.Context, *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error)
@@ -2210,7 +2209,6 @@ type ControlHandler interface {
 	Report(context.Context, *connect.Request[v1.ReportRequest]) (*connect.Response[v1.ReportResponse], error)
 	Receive(context.Context, *connect.Request[v1.ReceiveRequest], *connect.ServerStream[v1.ScriptMessage]) error
 	SetResult(context.Context, *connect.Request[v1.SetResultRequest]) (*connect.Response[v1.SetResultResponse], error)
-	// The former peer-message RPC and its message types are removed; use Send.
 	// ─── Control-plane RPCs ─────────────────────────────────────────────────
 	// The verb faces the framed protocol once served, moved over wholesale.
 	Resume(context.Context, *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error)

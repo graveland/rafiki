@@ -212,8 +212,9 @@ The wire carries a version so a stale peer fails loudly instead of silently
 exchanging incompatible fields. `protocol.Epoch` is **7**, and a peer that
 sends no header is an epoch-1 peer (`pkg/protocol/epoch.go`; the constant is
 bumped on every wire-breaking change). It rides the HTTP header **`Rafiki-Protocol`** (`protocol.EpochHeader`).
-Epoch 7 removes the separate peer-message RPC. Agents send messages through
-`Send`; the SDKs no longer expose `note()`.
+Epoch 7 removes the separate peer-message RPC and adds the required successful
+response field `SendResponse.effective_mode`. Agents send messages through
+`Send`; the SDKs use the server-resolved mode, not the requested mode.
 
 **Connect (control plane).** Every client request carries `Rafiki-Protocol: 7`:
 the Go client transport sets it in `bearerTransport` (`cmd/rafiki/connectclient.go`),
@@ -334,9 +335,13 @@ re-list on a slow timer.
 #### `SendResponse.effective_mode`: the server-resolved send mode
 
 Every successful `Send` returns `effective_mode` (field 3, type `SendMode`),
-including successful Claude `ABORT` with no inbox row or `message_id`. User,
-UDS and script sends keep their requested mode. Agent `PROMPT` and `STEER`
-both return `STEER`; agent `ABORT` is refused.
+including sends that write no inbox row. An empty `message_id` means nothing
+was queued, as with a fully handled plain `PROMPT` such as `/model` or `/exit`,
+or a successful Claude `ABORT`. User, UDS and script sends keep their requested
+mode. Agent `PROMPT` and `STEER` both return `STEER`; agent `ABORT` is refused.
+An absent, unknown or `UNSPECIFIED` effective mode is a protocol violation.
+The SDKs report it after a successful response; do not retry blindly, as the
+send may already have taken effect.
 
 Clients that wait for turn settlement must use the returned mode, not the
 requested mode. Only a queued `PROMPT` warrants waiting for a new turn to
@@ -3318,9 +3323,16 @@ Connect `PROMPT` and `STEER` from either agent kind become a direct `STEER`
 inbox row with `Source == ""`. The text is already wrapped in
 `<rafiki-event source="message">` and `</rafiki-event>`, with a body of
 `from c_id ("name"): <text>` (or `from c_id: <text>` without a name) and
-continuation lines indented two spaces. The daemon puts the child ID bound to
-the caller first, outside the quoted display name, and escapes name characters
+two-space indentation after LF, CRLF, or CR. The daemon puts the caller-bound
+child ID first, outside the quoted display name, and escapes name characters
 such as quotes, backslashes, markup and controls as literal `\u`/`\U` escapes.
+The body is untrusted and otherwise unchanged: Unicode line separators such
+as U+0085, U+2028 and U+2029, apparent `from` lines and literal closing tags
+can appear in it. The transcript classifier matches the outer frame at both
+ends, so an embedded close does not truncate the stored block. Models and
+people may still mistake body text for another sender or the end of the frame.
+Neither indentation nor an injected display marker is an authentication or
+prompt-injection boundary; rely on enforced credentials for sensitive actions.
 
 Connect refuses an agent send with no text, images or steps with
 `InvalidArgument` after authorization; image-only and steps-only sends remain
@@ -3343,11 +3355,13 @@ Images from agent sends remain ordinary `UserMessage.content` blocks with no
 individual sender attribution, even beside an attributed text block. Do not
 infer image provenance from adjacency.
 
-There is no event buffering, note-size cap, or per-pair pending limit.
-The usual send budget and frame-size checks apply at acceptance. A running
-fundi turn receives the message as an injection; an idle fundi starts a new
-turn. Induced spend is charged to the recipient's lineage, not bounded by the
-sender's cap; an uncapped recipient lineage has no budget ceiling. Claude
+Agent messages go directly into the inbox, with no per-pair pending limit.
+Acceptance checks the recipient and ancestor budgets and, for fundi, the
+16 MiB encoded child frame limit. Claude and scripts have no corresponding
+child frame cap. A running fundi turn receives the message as an injection;
+an idle fundi starts a new turn. Induced spend is charged to the recipient's
+lineage, not bounded by the sender's cap; an uncapped recipient lineage has no
+budget ceiling. Claude
 handles timing within its own process. Slash commands are never interpreted
 in an agent message, and agents cannot interrupt even their own descendants
 via `ABORT` without using the separate lifecycle operation to kill them.
@@ -3433,14 +3447,14 @@ carries `where` (`StepSite`: `CHILD` runs on the target child's executor and
 workspace, `SENDER` on the caller's own) and exactly one of `read`, `bash`,
 `pymodule_run`. A `bash` step carries an optional `timeout` (a `Duration`;
 unset or zero selects the 30 s default, a value above 60 s is refused
-`invalid_argument`). For agent messages, an omitted `where` defaults to
-`SENDER`, not the target workspace used by older agent tool calls with an
-omitted site. An untouched call could now silently send a same-named file
-from the sender's workspace. `CHILD` is refused even for descendants: "a where=child step runs in the target agent's
-workspace; an agent may only use where=sender steps". A script child using
-`pkg/childsock` defaults to `CHILD` as before. For user or UDS Connect calls,
-an unspecified site is refused `invalid_argument`. An absent kind and steps
-with plain `ABORT` are also refused `invalid_argument`. The response carries
+`invalid_argument`). Connect requires an explicit `where` from every caller;
+an unspecified site is refused `invalid_argument`. For an agent sender,
+`CHILD` is refused even for descendants: "a where=child step runs in the target
+agent's workspace; an agent may only use where=sender steps". Defaults apply
+only on the `agent_send` tool path: agents default to `SENDER`, while users
+and scripts default to `CHILD`. On the tool path an agent that omits `where`
+can therefore read a same-named file from its own workspace. An absent kind
+and steps with plain `ABORT` are also refused `invalid_argument`. The response carries
 one `StepSummary` per step (index, tool, where, outcome, byte count, truncated
 flag), and never the output except for the requested `echo` prefix.
 The handler runs the steps through the wired `SendStepRunner`

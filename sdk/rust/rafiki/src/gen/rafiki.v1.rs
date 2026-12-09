@@ -806,7 +806,8 @@ pub struct SendRequest {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SendResponse {
-    /// Server-assigned id for the accepted message.
+    /// Server-assigned inbox row id, empty when nothing was queued (for example,
+    /// a fully handled slash command or a Claude ABORT).
     #[prost(string, tag = "1")]
     pub message_id: ::prost::alloc::string::String,
     /// One summary per step, in order: never a step's output, except echo.

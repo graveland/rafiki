@@ -1659,7 +1659,8 @@ func (x *SendRequest) GetSteps() []*SendStep {
 
 type SendResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Server-assigned id for the accepted message.
+	// Server-assigned inbox row id, empty when nothing was queued (for example,
+	// a fully handled slash command or a Claude ABORT).
 	MessageId string `protobuf:"bytes,1,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
 	// One summary per step, in order: never a step's output, except echo.
 	Steps []*StepSummary `protobuf:"bytes,2,rep,name=steps,proto3" json:"steps,omitempty"`
