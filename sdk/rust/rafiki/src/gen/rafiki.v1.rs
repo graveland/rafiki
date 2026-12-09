@@ -872,11 +872,9 @@ pub mod script_message {
         /// PROMPT or STEER; never ABORT here
         #[prost(enumeration = "super::SendMode", tag = "2")]
         pub mode: i32,
-        /// The durable row id this message was assembled from — exactly one
-        /// today, because a message carries one inbox row (the Receive stream
-        /// delivers a pulled batch row by row rather than coalescing it).
-        /// Repeated so a future batching change needs no wire change. This is
-        /// what a caller quotes when asking what a script received.
+        /// Original durable inbox row IDs in delivery order. Script Receive
+        /// delivers one row per message (including peer-originated sends);
+        /// the repeated field reserves room for batching without a wire change.
         #[prost(string, repeated, tag = "3")]
         pub message_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
         /// Non-text payloads attached by Send (an image pasted beside a question).

@@ -426,7 +426,7 @@ type Controller struct {
 	// instead of stranding whoever was waiting for it. Nil only in tests that
 	// build a Controller by hand and never send.
 	inbox      *inbox.Queue
-	peerLocks  publishLocks
+	peerLocks  keyedMutex
 	peerStates sync.Map // child ID -> *peerInboxState, protected by peerLocks
 
 	// inboxStore is the durable store behind inbox, kept because a

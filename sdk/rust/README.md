@@ -876,6 +876,6 @@ delivery receipt or a turn handle. The daemon batches after 2s quiet (10s
 ceiling); idle-observed deliveries charge each sender/target pair independently
 (burst 3, refill 1/min). Observed mid-turn deliveries are free; accepted holds
 survive restart, while timer and bucket state resets. Users/UDS, script senders
-and ancestor agents keep direct sends. A script recipient does not have a wake
-bucket; read all IDs and attachments from its debounced `Receive` batch. No
+and ancestor agents keep direct sends. Script recipients bypass debounce, batching and wake limits; `Receive`
+yields one ID and that row’s attachments per message. No
 wire schema change is needed.

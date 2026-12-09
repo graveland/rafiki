@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"strings"
 	"time"
 
 	"connectrpc.com/connect"
@@ -273,7 +272,7 @@ func (s *scriptStream) Recv(ctx context.Context) (*rafikiv1.ScriptMessage, error
 // before ending the stream.
 func (s *scriptStream) pollOnce(ctx context.Context) (*rafikiv1.ScriptMessage, bool, error) {
 	if len(s.pending) == 0 {
-		rows, err := s.c.pullScriptInbox(ctx, s.childID)
+		rows, err := s.c.inbox.Pull(ctx, s.childID)
 		if err != nil {
 			return nil, false, connect.NewError(connect.CodeInternal,
 				fmt.Errorf("pull inbox: %w", err))
@@ -283,7 +282,7 @@ func (s *scriptStream) pollOnce(ctx context.Context) (*rafikiv1.ScriptMessage, b
 	// Work first, stop last. The text rows AHEAD of an abort row are delivered
 	// before the abort's stop; the rows BEHIND it are discarded — a stop was
 	// requested, and text accepted after a stop is not defined work. With no
-	// abort in the batch, every pulled row is delivered; adjacent peer rows can batch.
+	// abort in the batch, every pulled row is delivered, one message per row.
 	work := s.pending
 	for i, row := range s.pending {
 		if row.Mode == inbox.ModeAbort {
@@ -293,33 +292,8 @@ func (s *scriptStream) pollOnce(ctx context.Context) (*rafikiv1.ScriptMessage, b
 	}
 	if len(work) > 0 {
 		row := work[0]
-		count := 1
-		ids := []string{row.ID}
-		if row.Source == inbox.PeerSource {
-			size, _ := promptFrameBytes(row)
-			var text strings.Builder
-			text.WriteString(row.Text)
-			for _, next := range work[1:] {
-				if next.Source != inbox.PeerSource {
-					break
-				}
-				n, err := promptFrameBytes(next)
-				if err != nil || size+n > protocol.MaxFrameBytes {
-					break
-				}
-				size += n
-				count++
-				ids = append(ids, next.ID)
-				text.WriteByte('\n')
-				text.WriteString(next.Text)
-				row.Attachments = append(row.Attachments, next.Attachments...)
-			}
-			row.Text = text.String()
-		}
-		s.pending = s.pending[count:]
-		out := textMessage(row)
-		out.GetText().MessageIds = ids
-		return out, false, nil
+		s.pending = s.pending[1:]
+		return textMessage(row), false, nil
 	}
 	if len(s.pending) > 0 {
 		// Only an abort row remains: an abort is delivered as the stop variant,

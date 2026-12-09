@@ -180,7 +180,16 @@ func buildInjectionFrame(b inbox.Batch, frameID, deliveryUUID string) (json.RawM
 	if b.Mode == inbox.ModeSteer {
 		kind = "steer"
 	}
-	body := strings.Join(b.Frags, "\n")
+	var body string
+	if b.Peer {
+		var err error
+		body, err = renderPeerMessage(b.Frags)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		body = strings.Join(b.Frags, "\n")
+	}
 	if b.Source != "" && !b.Peer {
 		// Coerce cannot fail: it folds an unrepresentable source into the
 		// charset, so there is no error arm to take here.
@@ -847,7 +856,7 @@ func (c *Controller) releaseInboxOnExit(childID string) {
 	if c.inbox == nil {
 		return
 	}
-	unlock := c.peerLocks.lock(childID)
+	unlock := c.lockPeerInbox(childID)
 	defer unlock()
 	c.cancelTimer(peerTimerKey(childID))
 	c.cancelTimer(peerKickKey(childID))

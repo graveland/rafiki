@@ -727,6 +727,12 @@ func (c *Controller) claudeDeliveryFor(b inbox.Batch) (deliveryUUID string, gen 
 		return "", 0, fmt.Errorf("inbox: mint a claude delivery uuid: %w", err)
 	}
 	text := strings.Join(b.Frags, "\n")
+	if b.Peer {
+		text, err = renderPeerMessage(b.Frags)
+		if err != nil {
+			return "", 0, err
+		}
+	}
 	cmd, _, _ := slashcmd.Parse(text)
 	clear := b.Mode == inbox.ModePrompt && len(b.Attachments) == 0 && cmd == slashcmd.Clear
 	gen, ok = c.claudeDeliveries.registerFor(nil, b.ChildID, u.String(), b.IDs[0], text, b.Attachments, clear, b.IDs[1:]...)

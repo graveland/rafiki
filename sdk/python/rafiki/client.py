@@ -1697,9 +1697,8 @@ class Client:
 
     def receive(self, child_id: "str | None" = None):
         """Yield the calling script child's inbox as it is delivered:
-        ``ScriptMessage.Text`` deliveries (text, prompt/steer mode, all durable
-        row IDs on ``message_ids``, attachments). Debounced peer deliveries
-        can contain multiple original rows; direct sends stay single-row and ``ScriptMessage.Stop``
+        ``ScriptMessage.Text`` deliveries (text, prompt/steer mode, one durable
+        row ID on ``message_ids`` and its attachments) and ``ScriptMessage.Stop``
         when the daemon stops the child — an inbox abort, the child entering
         shutting_down, or its exit. Each stop ENDS the stream, and the text
         rows ahead of an abort row in the same batch are delivered before it

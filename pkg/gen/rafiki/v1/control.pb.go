@@ -22339,11 +22339,9 @@ type ScriptMessage_Text struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Text  string                 `protobuf:"bytes,1,opt,name=text,proto3" json:"text,omitempty"`
 	Mode  SendMode               `protobuf:"varint,2,opt,name=mode,proto3,enum=rafiki.v1.SendMode" json:"mode,omitempty"` // PROMPT or STEER; never ABORT here
-	// The durable row id this message was assembled from — exactly one
-	// today, because a message carries one inbox row (the Receive stream
-	// delivers a pulled batch row by row rather than coalescing it).
-	// Repeated so a future batching change needs no wire change. This is
-	// what a caller quotes when asking what a script received.
+	// Original durable inbox row IDs in delivery order. Script Receive
+	// delivers one row per message (including peer-originated sends);
+	// the repeated field reserves room for batching without a wire change.
 	MessageIds []string `protobuf:"bytes,3,rep,name=message_ids,json=messageIds,proto3" json:"message_ids,omitempty"`
 	// Non-text payloads attached by Send (an image pasted beside a question).
 	Attachments   []*ImageBlock `protobuf:"bytes,4,rep,name=attachments,proto3" json:"attachments,omitempty"`

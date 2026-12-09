@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
@@ -103,13 +105,21 @@ func (c *Controller) peerState(id string) *peerInboxState {
 }
 
 func (c *Controller) routeAgentMessage(sender string, in *inbox.Inbound) {
+	// Script Receive is a program interface, not an LLM wake. Keep each
+	// attributed message on its own direct inbox row.
+	if snap, ok := c.st.Get(in.ChildID); ok && snap.Kind == protocol.KindScript {
+		return
+	}
 	if !c.st.IsDescendant(sender, in.ChildID) {
 		in.Source, in.Key = inbox.PeerSource, sender
 	}
 }
 
 func (c *Controller) acceptPeer(ctx context.Context, in inbox.Inbound) (string, error) {
-	unlock := c.peerLocks.lock(in.ChildID)
+	unlock, ok := c.peerLocks.lock(ctx, in.ChildID)
+	if !ok {
+		return "", ctx.Err()
+	}
 	defer unlock()
 	if err := c.validateSendTarget(in.ChildID); err != nil {
 		return "", err
@@ -176,23 +186,11 @@ func (c *Controller) recoverPeerInbox(id string) {
 }
 
 func (c *Controller) forgetPeerInbox(id string) {
-	unlock := c.peerLocks.lock(id)
+	unlock := c.lockPeerInbox(id)
 	defer unlock()
 	c.cancelTimer(peerTimerKey(id))
 	c.cancelTimer(peerKickKey(id))
 	c.peerStates.Delete(id)
-}
-
-func (c *Controller) pullScriptInbox(ctx context.Context, id string) ([]inbox.Inbound, error) {
-	unlock := c.peerLocks.lock(id)
-	defer unlock()
-	v, exists := c.peerStates.Load(id)
-	if !exists {
-		return c.inbox.Pull(ctx, id)
-	}
-	p := v.(*peerInboxState)
-	p.mature(c.now())
-	return c.inbox.PullWhere(ctx, id, func(row inbox.Inbound) bool { return row.Source != inbox.PeerSource || !p.waiting[row.ID] })
 }
 
 // flushPeers and acceptPeer serialize acceptance, window rollover and each
@@ -200,7 +198,7 @@ func (c *Controller) pullScriptInbox(ctx context.Context, id string) ([]inbox.In
 // each handoff in Queue. A notification can only wake the scheduler, not
 // confer permission to bypass a bucket: status is sampled inside the attempt.
 func (c *Controller) flushPeers(q *inbox.Queue, id string) {
-	unlock := c.peerLocks.lock(id)
+	unlock := c.lockPeerInbox(id)
 	defer unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -341,3 +339,28 @@ var peerSingleOverhead = func() int {
 	n, _ := promptFrameBytes(inbox.Inbound{Mode: inbox.ModeSteer, Source: inbox.PeerSource})
 	return n
 }()
+
+// renderPeerMessage receives intact rows from the trusted PeerSource path,
+// never an arbitrary conversation block or an already-joined stream. Only
+// strip the outer wrapper of each row. Delimiters in its body are literal.
+func renderPeerMessage(rows []string) (string, error) {
+	var body strings.Builder
+	for i, row := range rows {
+		if i != 0 {
+			body.WriteByte('\n')
+		}
+		kind, fragment, ok := inject.Classify(row)
+		if !ok || kind != inject.KindMessage {
+			fragment = row
+		} // retain unexpected stored bytes
+		body.WriteString(fragment)
+	}
+	return inject.Render(inject.KindMessage, body.String())
+}
+
+// Lifecycle and scheduler work must serialize, not skip a reset or a wake on
+// contention. Their database operations have their own deadlines.
+func (c *Controller) lockPeerInbox(id string) func() {
+	unlock, _ := c.peerLocks.lock(context.Background(), id)
+	return unlock
+}

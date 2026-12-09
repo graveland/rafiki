@@ -116,11 +116,6 @@ func (q *Queue) DeliverAll(ctx context.Context, childID string) error {
 // delivered over the wire are lost, exactly as they would be on a failed
 // claude frame write.
 func (q *Queue) Pull(ctx context.Context, childID string) ([]Inbound, error) {
-	return q.PullWhere(ctx, childID, nil)
-}
-
-// PullWhere leaves rows whose delivery window is still open pending.
-func (q *Queue) PullWhere(ctx context.Context, childID string, eligible func(Inbound) bool) ([]Inbound, error) {
 	if q.cfg.Store == nil {
 		return nil, nil
 	}
@@ -130,18 +125,6 @@ func (q *Queue) PullWhere(ctx context.Context, childID string, eligible func(Inb
 	rows, err := q.cfg.Store.Pending(ctx, childID)
 	if err != nil || len(rows) == 0 {
 		return rows, err
-	}
-	if eligible != nil {
-		filtered := rows[:0]
-		for _, r := range rows {
-			if eligible(r) {
-				filtered = append(filtered, r)
-			}
-		}
-		rows = filtered
-	}
-	if len(rows) == 0 {
-		return nil, nil
 	}
 	ids := make([]string, 0, len(rows))
 	for _, r := range rows {

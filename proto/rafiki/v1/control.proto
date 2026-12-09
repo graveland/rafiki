@@ -255,11 +255,9 @@ message ScriptMessage {
   message Text {
     string text = 1;
     SendMode mode = 2;  // PROMPT or STEER; never ABORT here
-    // The durable row id this message was assembled from — exactly one
-    // today, because a message carries one inbox row (the Receive stream
-    // delivers a pulled batch row by row rather than coalescing it).
-    // Repeated so a future batching change needs no wire change. This is
-    // what a caller quotes when asking what a script received.
+    // Original durable inbox row IDs in delivery order. Script Receive
+    // delivers one row per message (including peer-originated sends);
+    // the repeated field reserves room for batching without a wire change.
     repeated string message_ids = 3;
     // Non-text payloads attached by Send (an image pasted beside a question).
     repeated ImageBlock attachments = 4;
