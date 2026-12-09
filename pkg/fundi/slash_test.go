@@ -7,11 +7,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/routing"
 	"go.graveland.dev/rafiki/pkg/store"
 
 	"github.com/multigres/testkit/assert"
@@ -392,4 +394,47 @@ func TestSlashClearRefreshIsAbortable(t *testing.T) {
 	eng.HandlePrompt("go")
 	eng.Wait()
 	c.Eq("SPAWN_TIME_PROMPT", rec.last(), "an aborted rebuild must leave the previous prompt in place")
+}
+
+// Let the production refresh timer expire on synctest's clock. The error the
+// executor returns need not wrap DeadlineExceeded for this to be a failure.
+func TestSlashClearRefreshDeadlineIsNotAbort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := assert.NewAborting(t)
+		sink := &recordingSink{}
+		const reason = "executor did not finish refreshing"
+		var contextErr error
+		// Seed the catalog so startup warming does not do network I/O in the bubble.
+		cat := routing.NewModelCatalog(nil, time.Hour, nil)
+		cat.SeedForTest([]routing.CatalogEntry{{ID: "anthropic/claude-x"}})
+		client, err := llm.NewClient(llm.WithCatalog(cat), llm.WithProviderSender("anthropic", neverSender{}), llm.WithDefaultModel("claude-x"))
+		c.NoError(err)
+		out := &syncBuffer{}
+		eng, err := NewEngine(EngineConfig{
+			Client: client, Tools: fakeToolSet{}, Provider: "anthropic", ModelID: "claude-x",
+			ConvOpts:   []llm.ConvOption{llm.NewConversation("", "agent")},
+			NativeSink: sink,
+			RefreshSystemPrompt: func(ctx context.Context) (string, error) {
+				<-ctx.Done()
+				contextErr = ctx.Err()
+				return "", errors.New(reason)
+			},
+		}, NewFrontend(strings.NewReader(""), out, nil))
+		c.NoError(err)
+		eng.Start()
+		defer eng.Close()
+		seedFourRows(t, eng)
+
+		eng.HandlePrompt("/clear")
+		eng.Wait()
+
+		c.ErrorIs(contextErr, context.DeadlineExceeded, "the actual refresh context must expire")
+		c.Len(sink.events, 2, "deadline must publish one native error followed by the clear boundary")
+		c.Eq("agent_error", sink.events[0].GetError().GetCode())
+		const diagnostic = "clear: rebuild system prompt: " + reason
+		c.Eq(diagnostic, sink.events[0].GetError().GetMessage())
+		c.Eq("clear", sink.events[1].GetCompactionBoundary().GetTrigger())
+		c.EqDeep([]string{"maintenance_start", "agent_error", "maintenance_end"}, frameTypes(t, out.String()))
+		c.StrContains(out.String(), diagnostic, "the deadline must also be reported in the frame")
+	})
 }
