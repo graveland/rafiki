@@ -16,6 +16,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/users"
 )
 
 func requireAgentSendError(t *testing.T, err error, code, text string) {
@@ -220,4 +221,105 @@ func TestAgentSendIndentsContinuationLines(t *testing.T) {
 		ck.Eq(prefix+eol+"  "+forged, indentContinuationLines(prefix+eol+forged))
 		ck.Eq(prefix+"hello"+eol, indentContinuationLines(prefix+"hello"+eol), "no trailing indent")
 	}
+}
+
+// A user credential's send keeps the operator shape: a plain prompt row, an
+// empty step site defaulted to child, and no steps-only send.
+func TestUserSpawnerSendStaysPlain(t *testing.T) {
+	c := ownerReadBase(t)
+	st := sendTestQueue(c)
+	ctx := context.Background()
+	ck := assert.NewAborting(t)
+	runner := &sendTestRunner{}
+	sp := &userSpawner{c: c, owner: users.Identity{UserID: "u_admin", IsAdmin: true}, runner: runner}
+	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
+	ck.EqualError(err, "message is required")
+	ck.Empty(runner.steps, "non-agent steps alone must not run")
+	_, err = sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Message: "m", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
+	ck.NoError(err)
+	ck.Len(runner.steps, 1)
+	ck.Eq(protocol.StepSiteChild, runner.steps[0].Where)
+	ck.Eq("", runner.caller)
+	rows, err := st.Pending(ctx, "c_b")
+	ck.NoError(err)
+	ck.Len(rows, 1)
+	ck.Eq(inbox.ModePrompt, rows[0].Mode)
+	ck.Eq("m\n\nstep output", rows[0].Text)
+}
+
+// A sender whose stored row is native, of another kind, or absent is refused
+// with the one sender-classification error on the agent tool (which the child
+// MCP face also uses: getServer builds a controllerSpawner for a child
+// credential) and on Connect, before any step runs or row is queued, even for
+// a target the strict-subtree rule would admit.
+func TestAgentSendRefusesUnregisteredSenderOnEveryFace(t *testing.T) {
+	const refused = "sender is not a registered agent or script"
+	for _, sender := range []struct {
+		name, kind string
+		native     bool
+		missing    bool
+	}{
+		{name: "native", kind: protocol.KindClaude, native: true},
+		{name: "other kind", kind: "other"},
+		{name: "missing", missing: true},
+	} {
+		t.Run(sender.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			c := newTestController(t)
+			if !sender.missing {
+				addSendTestChild(c, "c_sender", "", sender.kind, "", sender.native)
+			}
+			addSendTestChild(c, "c_target", "", protocol.KindFundi, "c_sender", false)
+			st := sendTestQueue(c)
+			sp := newControllerSpawner(c, "c_sender")
+			runner := &sendTestRunner{}
+			sp.runner = runner
+			_, err := sp.Send(t.Context(), tools.SendSpec{ChildID: "c_target", Message: "m",
+				Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "probe"}}}})
+			requireAgentSendError(t, err, protocol.ErrPermissionDenied, refused)
+			ck.Empty(runner.steps, "no step may run for an unclassified sender")
+			asAgent, err := childScope{c: c, childID: "c_sender"}.AuthorizeSend("c_target", inbox.ModePrompt, nil)
+			ck.False(asAgent)
+			ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+			ck.StrContains(err.Error(), refused)
+			rows, err := st.Pending(t.Context(), "c_target")
+			ck.NoError(err)
+			ck.Empty(rows)
+		})
+	}
+}
+
+// A native Claude subagent row has no stdin of its own, so it is refused as a
+// Send target with reason native_subagent on the agent tool, the user MCP face
+// and the framed Controller.Send, before any send step runs.
+func TestAgentSendRefusesNativeSubagentTargetBeforeSteps(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := ownerReadBase(t)
+	addSendTestChild(c, "c_native", "", protocol.KindClaude, "c_a", true)
+	st := sendTestQueue(c)
+	steps := []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "probe"}}}
+	agent := newControllerSpawner(c, "c_a")
+	agentRunner := &sendTestRunner{}
+	agent.runner = agentRunner
+	_, err := agent.Send(t.Context(), tools.SendSpec{ChildID: "c_native", Message: "m", Steps: steps})
+	requireNativeSendRefusal(t, err)
+	ck.Empty(agentRunner.steps)
+	userRunner := &sendTestRunner{}
+	user := &userSpawner{c: c, owner: users.Identity{UserID: "u_admin", IsAdmin: true}, runner: userRunner}
+	_, err = user.Send(t.Context(), tools.SendSpec{ChildID: "c_native", Message: "m", Steps: steps})
+	requireNativeSendRefusal(t, err)
+	ck.Empty(userRunner.steps)
+	err = c.Send("c_native", []byte(`{"type":"prompt","message":"m"}`))
+	requireNativeSendRefusal(t, err)
+	rows, err := st.Pending(t.Context(), "c_native")
+	ck.NoError(err)
+	ck.Empty(rows)
+}
+
+func requireNativeSendRefusal(t *testing.T, err error) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	var ce *connectapi.ControllerError
+	ck.True(errors.As(err, &ce), "expected ControllerError, got %v", err)
+	ck.Eq(protocol.ErrNativeSubagent, ce.Code)
 }

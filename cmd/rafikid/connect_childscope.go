@@ -26,7 +26,7 @@ import (
 // stored parent chain for every authority decision, so a tool argument can
 // never widen it. Here the self id is closed over per REQUEST instead of per
 // tool binding, taken from the credential the mount's identity interceptor
-// resolved — never from a wire field. Target checks use the stored parent
+// resolved, never from a wire field. Target checks use the stored parent
 // chain, or the read boundary for reads and agent messages.
 
 // childScope implements connectapi.ChildScope for one per-child credential.

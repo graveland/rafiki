@@ -34,7 +34,7 @@ type AgentInfo struct {
 	Task string
 	// InSubtree is set only on an OWNER-scope list a child caller made: true
 	// for a row inside its own subtree, false for another of its owner's
-	// agents, which it may read and message but not kill. Nil everywhere else — a spawn
+	// agents, which it may read and message but not kill. Nil everywhere else: a spawn
 	// result, the settle digest, and every list a caller with no position in
 	// the tree makes — because "not in your subtree" would be a claim those
 	// callers cannot make.

@@ -445,6 +445,20 @@ func TestCoordinationPromptStatesTheWaitingRule(t *testing.T) {
 		"the waiting paragraph must not repeat the log-channel warning as if it were the rule")
 }
 
+// A claude child learns that agent_send reaches its owner's agents (parent and
+// siblings), that the act verbs stay on its own subtree, and how an attributed
+// message looks, so it does not read a peer's message as its operator's.
+func TestCoordinationPromptStatesAgentMessaging(t *testing.T) {
+	c := assert.NewCollecting(t)
+	c.StrContains(CoordinationPrompt, coordinationMessaging, "CoordinationPrompt must carry the messaging sentence")
+	for _, want := range []string{
+		`scope="owner"`, "parent and siblings", "agent_kill and agent_set_budget still need an agent you spawned",
+		`<rafiki-event source="message">`, `from c_<id> ("<name>"):`, "not proof",
+	} {
+		c.StrContains(coordinationMessaging, want, "coordinationMessaging")
+	}
+}
+
 // A rafiki workspace-tools child has rafiki's Claude-shaped MCP tools INSTEAD of
 // Claude Code's local-effect built-ins. Those built-ins would act on the launch
 // host without naming an executor, and the model cannot say afterwards which

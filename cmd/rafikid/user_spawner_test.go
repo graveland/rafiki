@@ -9,7 +9,6 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
-	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/users"
 
@@ -324,26 +323,4 @@ func TestUserSpawnRequestCarriesExecutors(t *testing.T) {
 	c := assert.NewCollecting(t)
 	got := userSpawnRequest("fundi", tools.SpawnSpec{Cwd: "/work", Executors: []string{"greyshift", "x_1"}})
 	c.EqDeep([]string{"greyshift", "x_1"}, got.Executors, "executors did not reach the framed request")
-}
-
-func TestUserSpawnerSendStaysPlain(t *testing.T) {
-	c := ownerReadBase(t)
-	st := sendTestQueue(c)
-	ctx := context.Background()
-	ck := assert.NewAborting(t)
-	runner := &sendTestRunner{}
-	sp := &userSpawner{c: c, runner: runner}
-	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
-	ck.EqualError(err, "message is required")
-	ck.Empty(runner.steps, "non-agent steps alone must not run")
-	_, err = sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Message: "m", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
-	ck.NoError(err)
-	ck.Len(runner.steps, 1)
-	ck.Eq(protocol.StepSiteChild, runner.steps[0].Where)
-	ck.Eq("", runner.caller)
-	rows, err := st.Pending(ctx, "c_b")
-	ck.NoError(err)
-	ck.Len(rows, 1)
-	ck.Eq(inbox.ModePrompt, rows[0].Mode)
-	ck.Eq("m\n\nstep output", rows[0].Text)
 }
