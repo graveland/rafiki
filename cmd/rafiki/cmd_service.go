@@ -357,6 +357,10 @@ func installDaemonTOMLEnv(setupOwnsDBAndListen bool, out io.Writer) error {
 	if err := paths.CheckEnvFileRewrite(envFile); err != nil {
 		return err
 	}
+	active, err := paths.ReadEnvFile(envFile)
+	if err != nil {
+		return err
+	}
 	configured, err := readDaemonTOMLEnv(file, names...)
 	if err != nil {
 		return err
@@ -369,14 +373,21 @@ func installDaemonTOMLEnv(setupOwnsDBAndListen bool, out io.Writer) error {
 		if !set {
 			continue
 		}
+		if saved, exists := active[name]; exists && !sameCapturedDaemonEnv(name, saved, value) {
+			return fmt.Errorf("%s: active %s conflicts with the installing shell; reconcile it in service.env or unset %s", envFile, name, name)
+		}
 		key := "database.mode"
 		current, exists := configured[name]
 		if name == paths.DB {
 			if value != embeddedDSN {
-				value, _, _, err = splitDaemonDB(value)
+				stripped, pw, hasPassword, err := splitDaemonDB(value)
 				if err != nil {
 					return err
 				}
+				if saved, exists := active["PGPASSWORD"]; hasPassword && exists && pw != saved {
+					return fmt.Errorf("%s: active PGPASSWORD conflicts with the password in the shell's RAFIKI_DB; reconcile PGPASSWORD in service.env or unset RAFIKI_DB", envFile)
+				}
+				value = stripped
 			}
 			switch {
 			case value != embeddedDSN && current != embeddedDSN:
@@ -436,6 +447,15 @@ func installDaemonTOMLEnv(setupOwnsDBAndListen bool, out io.Writer) error {
 		return key + " is configured in rafikid.toml"
 	})
 	return err
+}
+
+// Compare full assignments before stripping credentials from a DSN. Equal
+// database targets alone do not make two credentials interchangeable.
+func sameCapturedDaemonEnv(name, saved, shell string) bool {
+	if name == paths.ProxyKinds {
+		return slices.Equal(rafikidconfig.ParseProxyKinds(saved), rafikidconfig.ParseProxyKinds(shell))
+	}
+	return saved == shell
 }
 
 // restartDaemonService restarts the installed daemon service. A thin wrapper

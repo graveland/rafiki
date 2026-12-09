@@ -56,8 +56,13 @@ startup; these can include values baked into its unit. `config migrate` only
 sees the environment of the process invoking it and separately provides hints
 for that environment. `rafiki service install` imports only the nonempty
 `RAFIKI_DB`, `RAFIKI_PROXY_LISTEN`, `RAFIKI_PROXY_KINDS`, `RAFIKI_URL`, and
-`RAFIKI_DEFAULT_MODEL` variables exported by the installing shell. It does not
-read values from the old unit. Save any settings present only in the unit into
+`RAFIKI_DEFAULT_MODEL` variables exported by the installing shell. It refuses
+before changing configuration or the unit if any captured assignment conflicts
+with an active value in `service.env`, or if the shell DSN's password differs
+from a saved `PGPASSWORD`. Reconcile the file with the shell or unset the
+conflicting shell variable before retrying. Rewrites of `service.env` publish a
+private (0600) file, including when only commenting out migrated settings.
+The installer does not read values from the old unit. Save any settings present only in the unit into
 TOML (or `service.env` for credentials) before reinstalling. Move other settings
 manually and remove the original environment overrides when ready.
 

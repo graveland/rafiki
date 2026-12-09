@@ -546,10 +546,14 @@ func TestInstallDaemonServiceRecordsShellSettingsInTOML(t *testing.T) {
 	for key, value := range want {
 		t.Setenv(key, value)
 	}
-	t.Setenv(paths.DB, "postgres://u:hunter2@localhost/rafiki")
+	const suppliedDB = "postgres://u:hunter2@localhost/rafiki"
+	t.Setenv(paths.DB, suppliedDB)
 	t.Setenv(paths.ProxyKinds, " claude , ,fundi,,, ")
-	_, err := paths.SetEnvFile(envFile, want, "legacy settings")
+	legacy := maps.Clone(want)
+	legacy[paths.DB] = suppliedDB
+	_, err := paths.SetEnvFile(envFile, legacy, "legacy settings")
 	c.NoError(err)
+	c.NoError(os.Chmod(envFile, 0o644))
 
 	fb := &fakeServiceBackend{}
 	stubServiceBackend(t, fb)
@@ -565,6 +569,10 @@ func TestInstallDaemonServiceRecordsShellSettingsInTOML(t *testing.T) {
 	got, err := paths.ReadEnvFile(envFile)
 	c.NoError(err)
 	c.EqDeep(map[string]string{"PGPASSWORD": "hunter2"}, got)
+	fi, err := os.Stat(envFile)
+	c.NoError(err)
+	c.Eq(os.FileMode(0o600), fi.Mode().Perm())
+	c.NotStrContains(out.String(), "hunter2")
 	c.NotStrContains(out.String(), "No database configured")
 }
 
@@ -621,6 +629,50 @@ func TestInstallDaemonServiceUsesServiceEnvDaemonConfigPath(t *testing.T) {
 			c.NotStrContains(out.String(), "No database configured")
 			_, set := os.LookupEnv(key)
 			c.False(set, "install must not apply the service override to itself")
+		})
+	}
+}
+
+func TestInstallDaemonServiceActiveEnvConflictDoesNotWrite(t *testing.T) {
+	for _, tc := range []struct{ name, env, nameInError string }{
+		{"different database", "RAFIKI_DB=postgres://u:old-secret@old/db\nPGPASSWORD=stored-secret\n", paths.DB},
+		{"different inline password", "RAFIKI_DB=postgres://u:old-secret@new/db\n", paths.DB},
+		{"different stored password", "RAFIKI_DB=postgres://u:shell-secret@new/db\nPGPASSWORD=stored-secret\n", "PGPASSWORD"},
+		{"different stored password without legacy DSN", "PGPASSWORD=stored-secret\n", "PGPASSWORD"},
+		{"empty active database", "RAFIKI_DB=\n", paths.DB},
+		{"other captured setting", "RAFIKI_PROXY_LISTEN=:8035\n", paths.ProxyListen},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			home, envFile := serviceEnvFixture(t)
+			config := paths.DaemonConfigFile()
+			const toml = "# existing daemon config\n"
+			c.NoError(os.MkdirAll(filepath.Dir(config), 0o700))
+			c.NoError(os.WriteFile(config, []byte(toml), 0o600))
+			c.NoError(os.WriteFile(envFile, []byte(tc.env), 0o600))
+			c.NoError(os.Chmod(envFile, 0o640))
+			t.Setenv(paths.DB, "postgres://u:shell-secret@new/db")
+			t.Setenv(paths.ProxyListen, ":8036")
+			t.Setenv(paths.Token, "new-token-secret")
+			oldUnit := serviceSpec{DaemonBinary: "/existing/rafikid"}
+			fb := &fakeServiceBackend{installed: oldUnit}
+			stubServiceBackend(t, fb)
+			var out bytes.Buffer
+			err := installDaemonService(daemonServiceOptions{DaemonBinary: writeFakeDaemonBinary(t, home), CaptureShellEnv: true}, &out)
+			c.Error(err)
+			c.StrContains(err.Error(), "active "+tc.nameInError+" conflicts")
+			for _, secret := range []string{"shell-secret", "stored-secret", "old-secret", "new-token-secret"} {
+				c.NotStrContains(err.Error()+out.String(), secret)
+			}
+			for path, want := range map[string]string{config: toml, envFile: tc.env} {
+				got, err := os.ReadFile(path)
+				c.NoError(err)
+				c.Eq(want, string(got))
+			}
+			fi, err := os.Stat(envFile)
+			c.NoError(err)
+			c.Eq(os.FileMode(0o640), fi.Mode().Perm())
+			c.EqDeep(oldUnit, fb.installed)
 		})
 	}
 }
@@ -820,7 +872,7 @@ func TestInstallDaemonServiceBatchRefusalIsAtomic(t *testing.T) {
 	const toml = "[proxy]\n'default_model' = 'some/model'\n"
 	c.NoError(os.MkdirAll(filepath.Dir(config), 0o700))
 	c.NoError(os.WriteFile(config, []byte(toml), 0o600))
-	const env = "RAFIKI_DB=postgres://u@old/db\n"
+	const env = "RAFIKI_DB=postgres://u:synthetic@new/db\n"
 	c.NoError(os.WriteFile(envFile, []byte(env), 0o600))
 	t.Setenv(paths.DB, "postgres://u:synthetic@new/db")
 	t.Setenv(paths.ProxyListen, ":8081")

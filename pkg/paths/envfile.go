@@ -721,7 +721,8 @@ func envRewriteLines(path string, existing []byte) ([]string, []envLineDef, erro
 }
 
 // CommentOutEnvKeys comments out each matching assignment, including every
-// line of a multiline value. It returns each distinct key in first-match order.
+// line of a multiline value. A rewrite publishes a private (0600) file.
+// It returns each distinct key in first-match order.
 func CommentOutEnvKeys(path string, keys []string, note func(key string) string) ([]string, error) {
 	if len(keys) == 0 {
 		return nil, nil
@@ -780,11 +781,7 @@ func CommentOutEnvKeys(path string, keys []string, note func(key string) string)
 		return nil, nil
 	}
 	out.WriteString(strings.Join(lines[next:], "\n"))
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if err := replaceEnvFile(path, out.String(), fi.Mode().Perm()); err != nil {
+	if err := replaceEnvFile(path, out.String(), 0o600); err != nil {
 		return nil, err
 	}
 	return changed, nil

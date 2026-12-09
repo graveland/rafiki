@@ -414,7 +414,7 @@ func TestCommentOutEnvKeys(t *testing.T) {
 		"# moved to TOML: RAFIKI_TEST_MOVED\n# export RAFIKI_TEST_MOVED='second'", string(b))
 	fi, err := os.Stat(p)
 	c.NoError(err)
-	c.Eq(os.FileMode(0o640), fi.Mode().Perm())
+	c.Eq(os.FileMode(0o600), fi.Mode().Perm())
 	for _, k := range append(keys, "RAFIKI_TEST_OTHER") {
 		t.Setenv(k, "")
 		c.NoError(os.Unsetenv(k))
@@ -475,4 +475,21 @@ func TestSetEnvFileEscapesDatabasePasswordNewlines(t *testing.T) {
 	vars, err := ReadEnvFile(file)
 	c.NoError(err)
 	c.EqDeep(map[string]string{"PGPASSWORD": password, "UNRELATED": "keep"}, vars)
+}
+
+func TestSetEnvFilePublishesDatabasePasswordPrivately(t *testing.T) {
+	for _, mode := range []os.FileMode{0o640, 0o644} {
+		p := writeEnv(t, "UNRELATED=keep\n")
+		c := assert.NewAborting(t)
+		c.NoError(os.Chmod(p, mode))
+		res, err := SetEnvFile(p, map[string]string{"PGPASSWORD": "synthetic-password"}, "test credentials")
+		c.NoError(err)
+		c.Eq(mode, res.Tightened)
+		fi, err := os.Stat(p)
+		c.NoError(err)
+		c.Eq(os.FileMode(0o600), fi.Mode().Perm())
+		vars, err := ReadEnvFile(p)
+		c.NoError(err)
+		c.EqDeep(map[string]string{"PGPASSWORD": "synthetic-password", "UNRELATED": "keep"}, vars)
+	}
 }
