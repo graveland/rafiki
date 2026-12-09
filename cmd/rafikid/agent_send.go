@@ -4,6 +4,8 @@ package main
 
 import (
 	"fmt"
+	"strings"
+	"unicode"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/inbox"
@@ -46,5 +48,29 @@ func (c *Controller) authorizeAgentSend(senderID, target string, mode inbox.Mode
 // the stored sender. Unnamed senders are attributed by id alone.
 func (c *Controller) agentMessageText(senderID, text string) (string, error) {
 	row, _ := c.st.Get(senderID)
-	return inject.Render(inject.KindMessage, noteFragment(row.Name, senderID, text))
+	return inject.Render(inject.KindMessage, noteFragment(agentHeaderName(row.Name), senderID, text))
 }
+
+// agentHeaderName keeps ordinary names readable but encodes anything that could
+// be a header delimiter, markup or invisible control. Encode the backslash
+// itself too, so a literal escape spelling cannot collide with an encoded rune.
+func agentHeaderName(name string) string {
+	var b strings.Builder
+	runes := []rune(name)
+	for i, r := range runes {
+		switch {
+		case isHeaderWord(r), r == ' ', r == '-', r == '.':
+			b.WriteRune(r)
+		case r == '_' && i > 0 && i+1 < len(runes) &&
+			isHeaderWord(runes[i-1]) && isHeaderWord(runes[i+1]): // no intraword Markdown emphasis
+			b.WriteRune(r)
+		case r <= 0xffff:
+			fmt.Fprintf(&b, `\u%04X`, r)
+		default:
+			fmt.Fprintf(&b, `\U%08X`, r)
+		}
+	}
+	return b.String()
+}
+
+func isHeaderWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }

@@ -311,6 +311,14 @@ for msg in c.receive():                        # the inbox, streamed
     print(msg.text.text, msg.text.message_ids)
 ```
 
+**Script inbox compatibility:** When a fundi or claude child sends to a
+script, `receive()` yields a text message with mode `STEER` and a
+`<rafiki-event source="message">` envelope containing the attributed text,
+even if the sender requested `PROMPT`. Do not pass the entire text directly
+to a JSON or sentinel parser or assume only `PROMPT` carries commands; handle
+the envelope explicitly or use a plain user/script sender for that protocol.
+Script callers still send plain messages to their descendants.
+
 `note(child_id, text)` is the one child-credential verb that addresses an
 AGENT rather than the caller's own inbox or parent: a non-steering note to
 anything the caller may read (its subtree, or a sibling of the same owner),

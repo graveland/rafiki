@@ -56,7 +56,7 @@ func TestForkRoutingIDSurvivesEngineRebuild(t *testing.T) {
 				eng.Start()
 				t.Cleanup(eng.Close)
 				if streaming {
-					eng.runTurn("review", nil)
+					eng.runTurn(queued{text: "review"})
 				} else {
 					_, err = eng.conv.Send(ctx, llm.UserText("review"))
 					c.NoError(err)

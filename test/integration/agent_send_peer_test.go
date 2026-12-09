@@ -155,7 +155,7 @@ func TestAgentSendPeerRefusesAbortAndForeign(t *testing.T) {
 	defer cancel()
 	client := peerSendClient(d)
 	token := d.createMCPUser(t)
-	_, credential := ownerScopedCredentialChild(t, d, dumps, token, "send-refuse-a")
+	sender, credential := ownerScopedCredentialChild(t, d, dumps, token, "send-refuse-a")
 	sibling := ownerScopedSpawnFundi(t, ctx, client, token, "send-refuse-b")
 	_, otherToken := createRecallUser(t, pool, "send-other-"+nextDaemonID(), false)
 	foreign := ownerScopedSpawnFundi(t, ctx, client, otherToken, "send-refuse-foreign")
@@ -169,7 +169,30 @@ func TestAgentSendPeerRefusesAbortAndForeign(t *testing.T) {
 	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(foreignErr))
 	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(unknownErr))
 	ck.Eq(strings.ReplaceAll(foreignErr.Error(), foreign, unknown), unknownErr.Error())
-	ck.Empty(agentNoteInboxRows(t, pool, sibling, foreign, unknown), "refusals must not queue anything")
+	ownerless := ownerScopedSpawnFundi(t, ctx, d.connectClient(), "", "send-refuse-ownerless")
+	ck.Eq("", agentNoteOwner(t, pool, ownerless))
+	for _, id := range []string{foreign, unknown, ownerless} {
+		want := strings.ReplaceAll(foreignErr.Error(), foreign, id)
+		ck.Eq(want, peerSend(ctx, client, credential, id, "", rafikiv1.SendMode_SEND_MODE_PROMPT).Error())
+	}
+	err = peerSend(ctx, client, credential, sibling, "", rafikiv1.SendMode_SEND_MODE_PROMPT)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	ck.Eq("message is required", err.(*connect.Error).Message())
+	_, err = client.Send(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SendRequest{ChildId: sibling, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Steps: []*rafikiv1.SendStep{{Where: rafikiv1.StepSite_STEP_SITE_CHILD, Kind: &rafikiv1.SendStep_Read{Read: &rafikiv1.ReadStep{Path: "report.md"}}}}})))
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+	ck.Eq("a where=child step runs in the target agent's workspace; an agent may only use where=sender steps", err.(*connect.Error).Message())
+	sess := mcpConnect(t, d.proxyURL, credential)
+	for _, id := range []string{foreign, unknown, ownerless, sender} {
+		res, text := mcpCallTool(t, sess, "agent_send", map[string]any{"agent": id, "message": "hello"})
+		ck.True(res.IsError, "MCP send to %s succeeded: %s", id, text)
+		if id == sender {
+			ck.Eq("agent_send: an agent cannot send a message to itself", text)
+		} else {
+			ck.Eq("agent_send: "+strings.ReplaceAll(foreignErr.(*connect.Error).Message(), foreign, id), text)
+		}
+	}
+
+	ck.Empty(agentNoteInboxRows(t, pool, sibling, foreign, unknown, ownerless), "refusals must not queue anything")
 }
 
 // The first response is a tool call, not a final answer. The second request
@@ -286,4 +309,73 @@ func TestAgentSendPeerMidTurnTargetGetsItInTheTurn(t *testing.T) {
 	ck.StrContains(blocks[2].Text, want, "the next LLM request must include the attributed steer")
 	second()
 	assertPeerHistoryImage(t, waitPeerMessage(t, ctx, client, token, b, want, "message"), image)
+}
+
+func TestAgentSendPeerImageOnly(t *testing.T) {
+	t.Parallel()
+	d, dumps := agentNoteDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	client := peerSendClient(d)
+	token := d.createMCPUser(t)
+	const name = "image-only-a"
+	a, credential := ownerScopedCredentialChild(t, d, dumps, token, name)
+	target := ownerScopedSpawnFundi(t, ctx, client, token, "image-only-b")
+	image := peerSendImage(t)
+	// No text block at all.
+	_, err := client.Send(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SendRequest{ChildId: target, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Blocks: []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Image{Image: image}}}})))
+	assert.NewAborting(t).NoError(err)
+	assertPeerHistoryImage(t, waitPeerMessage(t, ctx, client, token, target, fmt.Sprintf("from %s (%s): ", name, a), "message"), image)
+}
+
+func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
+	t.Parallel()
+	if _, err := lookPython3(); err != nil {
+		t.Skip("python3 not available")
+	}
+	d, dumps := agentNoteDaemon(t)
+	token, configDir := scriptUser(t, d)
+	putPymodule(t, d, configDir, "agent_receive_probe", scriptSleeperCode)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	client := peerSendClient(d)
+	const name = "script-parent"
+	sender, credential := ownerScopedCredentialChild(t, d, dumps, token, name)
+	c := assert.NewAborting(t)
+	resp, err := client.Spawn(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SpawnRequest{
+		Cwd: t.TempDir(), Kind: "script", Script: &rafikiv1.SpawnRequest_ScriptSpec{Repo: "local", Script: "agent_receive_probe"},
+	})))
+	c.NoError(err)
+	id := resp.Msg.GetChildId()
+	err = peerSend(ctx, client, credential, id, "", rafikiv1.SendMode_SEND_MODE_ABORT)
+	c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "an agent cannot abort even its own descendant")
+	c.Eq("an agent may not abort another agent; send it a message instead", err.(*connect.Error).Message())
+	const body = `{"op":"go"}`
+	sent, err := client.Send(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SendRequest{ChildId: id, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Blocks: []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: body}}}}})))
+	c.NoError(err)
+	socket := scriptSocketPath(d, id)
+	for {
+		if _, err := os.Stat(socket); err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("script socket %s did not appear: %s", socket, d.stderr.tail(4000))
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	stream, err := childConnectClient(t, socket).Receive(ctx, connect.NewRequest(&rafikiv1.ReceiveRequest{}))
+	c.NoError(err)
+	defer func() { _ = stream.Close() }()
+	for stream.Receive() {
+		got := stream.Msg().GetText()
+		if got == nil {
+			continue
+		}
+		c.EqDeep([]string{sent.Msg.GetMessageId()}, got.GetMessageIds())
+		c.Eq(rafikiv1.SendMode_SEND_MODE_STEER, got.GetMode())
+		c.Eq(fmt.Sprintf("<rafiki-event source=\"message\">\nfrom %s (%s): %s\n</rafiki-event>", name, sender, body), got.GetText())
+		return
+	}
+	t.Fatalf("Receive ended without a text message: %v", stream.Err())
 }

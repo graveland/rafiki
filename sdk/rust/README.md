@@ -360,6 +360,16 @@ empty message), matching `delete_provider_credential` rather than `()`. No token
 client secret or callback code ever appears in a response — the daemon holds
 every credential.
 
+## Agent sends to scripts
+
+The daemon chooses send behavior by sender credential, not by target kind.
+A fundi or claude child's `PROMPT` or `STEER` send to a script arrives on
+Control `Receive` as `STEER` with a `<rafiki-event source="message">`
+envelope containing the attributed text. A script expecting a plain prompt,
+raw JSON, or a sentinel must handle the new mode and envelope or use a plain
+user/script sender for that protocol. User and script caller behavior is
+unchanged.
+
 ## Errors: nothing is retried
 
 Every failure is an `Error` carrying a Connect `Code` (snake_case on the wire,

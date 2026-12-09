@@ -571,3 +571,36 @@ func TestUserMessageFromClassifiesRelayedAgentMessage(t *testing.T) {
 		}
 	}
 }
+
+// Constructed from the recognized single-reminder fixtures, not a capture of
+// Claude receiving multiple sends. A boundary between blocks is unambiguous.
+func TestUserMessageFromMultipleClaudeRelayBlocks(t *testing.T) {
+	ck := assert.NewAborting(t)
+	relay := func(body string) string {
+		return strings.Replace(relayOnly, "Reply with exactly one word: also", body, 1)
+	}
+	const a = "from A (c_a): one"
+	const b = "from B (c_b): two"
+	first, err := inject.Render(inject.KindMessage, a)
+	ck.NoError(err)
+	second, err := inject.Render(inject.KindMessage, b)
+	ck.NoError(err)
+	blocks := []msg.Block{
+		msg.ToolResult{ToolUseID: "toolu_fixture", Content: []msg.Block{msg.Text{Text: "output\n\n" + relay(first)}}},
+		msg.Text{Text: relay("operator text")},
+		msg.Text{Text: relay(second)},
+	}
+	got := eventconv.UserMessageFrom(conv.OriginClaudeCode, msg.Message{Role: msg.User, Content: blocks})
+	ck.Len(got.GetContent(), 2)
+	ck.Eq("output", got.GetContent()[0].GetToolResult().GetContent()[0].GetText().GetText())
+	ck.Eq(int32(1), got.GetContent()[1].GetIndex())
+	ck.Eq("operator text", got.GetContent()[1].GetText().GetText())
+	ck.Len(got.GetInjected(), 2)
+	for i, body := range []string{a, b} {
+		cb := got.GetInjected()[i]
+		ck.Eq("message", cb.GetInjectedKind())
+		ck.Eq(int32(i*2), cb.GetIndex())
+		ck.Eq(body, cb.GetText().GetText())
+	}
+	ck.Eq("output\n\n"+relay(first), blocks[0].(msg.ToolResult).Content[0].(msg.Text).Text, "stored content is untouched")
+}

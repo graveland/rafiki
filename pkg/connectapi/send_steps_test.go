@@ -513,3 +513,16 @@ func TestSendParsesArgumentsBeforeScope(t *testing.T) {
 	ck.Eq(0, resolved)
 	ck.Eq(0, sc.calls)
 }
+
+func TestSendAgentMessageAllowsStepsWithoutText(t *testing.T) {
+	ck := assert.NewAborting(t)
+	acc := &fakeAccepter{}
+	s := connectapi.NewServer(nil)
+	s.SetInbox(acc)
+	s.SetSendStepRunner(&fakeSendStepRunner{render: "R"})
+	s.SetChildScopeSource(func(context.Context) connectapi.ChildScope { return &agentMessageSendScope{asAgent: true} })
+	_, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{ChildId: "peer", Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Steps: []*rafikiv1.SendStep{readStep(rafikiv1.StepSite_STEP_SITE_SENDER)}}))
+	ck.NoError(err)
+	ck.Eq(inbox.ModeSteer, acc.got.Mode)
+	ck.Eq("wrapped<R>", acc.got.Text)
+}

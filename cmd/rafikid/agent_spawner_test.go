@@ -407,3 +407,24 @@ func TestAgentSendTwoMessagesBothQueue(t *testing.T) {
 	ck.Len(rows, 2)
 	ck.EqDeep(want, []string{rows[0].Text, rows[1].Text})
 }
+
+func TestAgentSendSpawnerRefusesChildSiteBeforeRunner(t *testing.T) {
+	c := ownerReadBase(t)
+	st := sendTestQueue(c)
+	ctx := context.Background()
+	ck := assert.NewAborting(t)
+	sp := newControllerSpawner(c, "c_a")
+	runner := &sendTestRunner{}
+	sp.runner = runner
+	for _, target := range []string{"c_b", "c_a1"} {
+		_, err := sp.Send(ctx, tools.SendSpec{ChildID: target, Message: "m", Steps: []protocol.SendStep{{
+			Where: protocol.StepSiteChild, Read: &protocol.PrefillRead{Path: "report.md"},
+		}}})
+		ck.Error(err)
+		ck.Eq("a where=child step runs in the target agent's workspace; an agent may only use where=sender steps", err.Error())
+		ck.Empty(runner.steps, "runner called before refusal")
+		rows, err := st.Pending(ctx, target)
+		ck.NoError(err)
+		ck.Empty(rows, "refused send queued a row")
+	}
+}

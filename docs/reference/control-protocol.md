@@ -562,9 +562,11 @@ deltas, tool events, errors) keeps its emit-time `ts`. Behaviour this implies:
 
 - **One `UserMessage` per persisted user row**: the prompt, each drained steer
   batch, and each tool result. Steers drained together are persisted as ONE
-  merged row (their texts joined with `"\n"` in arrival order, attachments
-  carried alongside), so they publish as ONE event with that merged content. The
-  pi frames keep one `message_start`/`message_end` pair per steer.
+  row, with independent blocks in arrival order (each steer’s images first,
+  then its text). Each agent envelope can therefore be classified separately
+  on the live feed and in history. Steers that miss the final drain are
+  requeued unacked as one extra turn with the same block boundaries. The pi
+  frames keep one `message_start`/`message_end` pair per steer.
 - **Tool results publish in tool_use order**, each after its own insert, so a
   result waits only for earlier tools of the same batch. `ToolExecutionEnd` is
   still published the moment its tool finishes.
@@ -603,17 +605,20 @@ so a claude child's live `UserMessage` (`cmd/rafikid/capture_sink.go`), the
 Claude capture uses the stored origin, just as history and reference replay
 do. Already stored inline events replay as written.
 
-**A mid-turn relay is the user's own text, split out of the block that carried
-it.** Claude Code appends a message the user sent while a turn was running to
+**A recognized mid-turn relay is split out of the block that carried it.**
+Claude Code appends a message sent while a turn was running to
 the next content it returns — as the last text of a tool result's content, or as
 a top-level text block of its own — wrapped in `<system-reminder>` around a
 fixed opening ("The user sent a new message while you were working:") and a
-fixed trailer. That is a message a human typed, so
-`claudecode.Harness.SplitRelays` (`pkg/harness/claudecode/relay.go`) strips the
+fixed trailer. For display, `claudecode.Harness.SplitRelays` (`pkg/harness/claudecode/relay.go`) strips the
 wrapper: a top-level block becomes the user's own text, and a relay found inside
 a tool result is taken out of that result and `eventconv.UserMessageFrom` adds
 it to the `UserMessage`'s `content` as a text block carrying the TOOL RESULT's
 `index` (a result that held nothing but the relay loses its last content entry).
+A whole agent-message envelope appears in `injected` instead. The syntax
+heuristic does not authenticate the relay: identical text in tool output is
+indistinguishable. It does not infer boundaries between multiple messages
+packed into one relay body.
 It is DISPLAY only — the stored node and every request path keep the relay
 verbatim, in the block Claude Code put it in — and it is the one exception to
 "never moved, never role-promoted" (`CLAUDE.md`): `eventconv.UserMessageFrom`
@@ -3297,11 +3302,21 @@ Connect `PROMPT` and `STEER` from either agent kind become a direct `STEER`
 inbox row with `Source == ""`. The text is already wrapped in
 `<rafiki-event source="message">` and `</rafiki-event>`, with a body of
 `from <name> (<id>): <text>` and continuation lines indented two spaces.
-There is no event buffering or per-sender pending limit. The usual send
-budget and frame-size checks apply at acceptance. A running fundi turn
-receives the message as an injection; an idle fundi starts a new turn.
-Claude handles the timing of delivery within its own process. Slash commands
-are never interpreted in an agent message.
+The daemon uses the credential's actual child ID and encodes name characters
+that could introduce delimiters, markup, or controls as literal `\u`/`\U`
+escapes. Connect refuses a message with no text, images or steps with
+`InvalidArgument` after authorization; image-only and steps-only sends remain
+valid. A script target's `Receive` returns the same wrapped text with mode
+`STEER`; existing receivers that expect plain `PROMPT` must adapt.
+
+There is no event buffering, note-size cap, or per-pair pending limit.
+The usual send budget and frame-size checks apply at acceptance. A running
+fundi turn receives the message as an injection; an idle fundi starts a new
+turn. Induced spend is charged to the recipient's lineage, not bounded by the
+sender's cap; an uncapped recipient lineage has no budget ceiling. Claude
+handles timing within its own process. Slash commands are never interpreted
+in an agent message, and agents cannot interrupt even their own descendants
+via `ABORT` without using the separate lifecycle operation to kill them.
 
 ### Slash commands in a prompt
 
@@ -3385,7 +3400,9 @@ workspace, `SENDER` on the caller's own) and exactly one of `read`, `bash`,
 `pymodule_run`. A `bash` step carries an optional `timeout` (a `Duration`;
 unset or zero selects the 30 s default, a value above 60 s is refused
 `invalid_argument`). For agent messages, an omitted `where` defaults to
-`SENDER`; `CHILD` is refused: "a where=child step runs in the target agent's
+`SENDER`, not the target workspace used by older agent tool calls with an
+omitted site. An untouched call could now silently send a same-named file
+from the sender's workspace. `CHILD` is refused even for descendants: "a where=child step runs in the target agent's
 workspace; an agent may only use where=sender steps". A script child using
 `pkg/childsock` defaults to `CHILD` as before. For user or UDS Connect calls,
 an unspecified site is refused `invalid_argument`. An absent kind and steps

@@ -91,6 +91,12 @@ func (s *Server) Send(
 		}
 	}
 
+	// Check after child authorization so absent content cannot mask the shared
+	// unreadable-target refusal. Attachments and steps can stand on their own.
+	if asAgent && text == "" && len(attachments) == 0 && len(steps) == 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("message is required"))
+	}
+
 	// Send steps run BEFORE the message is queued, and their rendered output
 	// becomes part of the text the child reads. ABORT carries no content by
 	// design, so steps with it are a caller error rather than something to

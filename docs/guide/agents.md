@@ -87,6 +87,14 @@ script has no turns to corrupt, so a coordinating script waiting on its
 `Receive` stream hears its workers' settles after the debounce, not after
 the 60s `RAFIKI_EVENTBUF_MAX_WAIT_MS` ceiling.
 
+**Receive compatibility:** A fundi or claude sender's message arrives as a
+`STEER` with an attributed `<rafiki-event source="message">` body, even if
+the sender requested `PROMPT` and even if the sender is the script's parent.
+Scripts that match `PROMPT`, parse raw JSON, or compare a sentinel against
+the entire text must handle the envelope and mode explicitly, or have a user
+or script sender deliver the plain command. A script **sending** to its own
+descendant still uses the plain send path.
+
 Killing a script child signals its process group: the script's own
 subprocesses die with it. Its daemon-managed descendants (children it
 spawned through its socket) are NOT swept — the same boundary every kind
@@ -194,13 +202,28 @@ as `from <name> (<id>): <text>` inside a `message` event envelope. Continuation
 lines are indented two spaces. It reaches a running fundi turn, starts a new
 turn when fundi is idle, and leaves timing to Claude for claude recipients.
 
-Send steps run only in your own workspace (`where=sender`, the default for
-agent messages). The recipient sees their rendered output. Agent messages
-cannot abort a turn, run slash commands, or run `where=child` steps. The
-usual send budget and frame-size checks still apply; there is no per-sender
-pending limit. On Connect, `PROMPT` and `STEER` from a fundi or claude child
-credential both become agent messages. User and UDS sends remain plain,
+Send steps run only in your own workspace (`where=sender`). Older agent tool
+calls that omitted `where` used the target's workspace; those same calls now
+read or run in the sender's workspace and may pick up a different file with
+the same name. Prefer an explicit `where=sender`; ask the worker to send back
+its own file if that is what you need. Operator and script tool defaults stay
+`child`.
+
+Agents cannot send `ABORT`, run slash commands in a message, or run
+`where=child` steps, even against their own descendants. There is no agent
+operation to interrupt a worker without killing it; `agent_kill` still works
+within its existing scope. On Connect, `PROMPT` and `STEER` from agent
+credentials both become agent messages; user and UDS sends remain plain,
 as do script sends to descendants.
+
+**Spend and size:** A send can wake an idle recipient and buy a turn in
+another tree of the same owner. That spend counts toward the recipient's
+lineage, not the sender's budget (shared ancestors can still be charged).
+A cheap sender can therefore exhaust another tree's cap or drive spend with
+no budget ceiling in an uncapped tree. Recipient and ancestor budget checks
+still apply, but there is no note-style 4 KiB cap, debounce, or one-pending
+limit per sender/recipient pair. Fundi's 16 MiB encoded frame limit still
+applies; Claude and scripts have no corresponding child frame cap.
 
 ### Scheduling
 
