@@ -105,8 +105,7 @@ type claudeDeliveryRegistry struct {
 	// insts is the generation each live Child INSTANCE was launched under. The
 	// exit path needs it because it is handed a Child, not a generation, and
 	// "whatever is current now" is not the same thing: a client can Resume the
-	// child while the old exit is still finishing (MarkExited is near the top of
-	// handleChildExit, endLaunch near the bottom), and retiring the successor's
+	// child while an old teardown is still finishing, and retiring the successor's
 	// generation would silently stop every receipt for the resumed launch.
 	insts map[*child.Child]uint64
 	rows  map[claudeDeliveryKey]claudeDelivery
@@ -137,7 +136,7 @@ type claudeDeliveryRegistry struct {
 }
 
 // claudeAbortCarry keeps commands out of the ordinary resend and its
-// receipts. An unechoed clear can already have executed; only its row ID
+// receipts. A clear without a matched reset can already have executed; only its row ID
 // survives retirement for the uncertainty diagnostic.
 type claudeAbortCarry struct {
 	messages        []undelivered
@@ -242,22 +241,31 @@ func (r *claudeDeliveryRegistry) takeDelivery(childID string, gen uint64, delive
 	if !ok || (clear && !d.clear) {
 		return "", "", false
 	}
-	if clear {
-		delete(r.rows, k)
-		if d.receipted {
-			// Claim authority without publishing a second receipt.
-			return "", "", true
-		}
-		return d.rowID, "", true
-	}
 	if d.clear {
-		if d.receipted {
-			return "", "", false
+		// A retry can leave multiple tracked UUIDs for the same durable
+		// row. Echo once per outstanding row; a matched reset resolves all
+		// its already-registered candidates, not any other row or launch.
+		already := d.receipted
+		for key, candidate := range r.rows {
+			if key.childID != childID || key.gen != gen || !candidate.clear || candidate.rowID != d.rowID {
+				continue
+			}
+			already = already || candidate.receipted
+			if clear {
+				delete(r.rows, key)
+			} else {
+				r.rows[key] = claudeDelivery{rowID: d.rowID, clear: true, receipted: true}
+			}
 		}
-		// Echo proves acceptance, not a reset or capture membership. Keep
-		// only a small candidate until reset or retirement, even if another
-		// assistant frame appears before the reset.
-		r.rows[k] = claudeDelivery{rowID: d.rowID, clear: true, receipted: true}
+		if clear {
+			if carry, ok := r.carried[childID]; ok {
+				carry.uncertainClears = slices.DeleteFunc(carry.uncertainClears, func(row string) bool { return row == d.rowID })
+				r.carried[childID] = carry
+			}
+		}
+		if already {
+			return "", "", clear
+		}
 		return d.rowID, "", true
 	}
 	delete(r.rows, k)
@@ -402,7 +410,7 @@ func (r *claudeDeliveryRegistry) attach(ch *child.Child, gen uint64) {
 // the successor's generation (and any entries already registered under it)
 // survives; the same instance cannot be torn down twice, so a second call finds
 // nothing.
-func (r *claudeDeliveryRegistry) endLaunch(childID string, ch *child.Child) {
+func (r *claudeDeliveryRegistry) endLaunch(childID string, ch *child.Child) (uncertainClears []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	gen, ok := r.insts[ch]
@@ -413,8 +421,13 @@ func (r *claudeDeliveryRegistry) endLaunch(childID string, ch *child.Child) {
 	if r.gens[childID] != gen {
 		return
 	}
+	out := r.outstandingLocked(childID, gen)
 	if r.aborting[childID] {
-		r.carried[childID] = r.outstandingLocked(childID, gen)
+		carry := r.carried[childID]
+		carry.merge(out)
+		r.carried[childID] = carry
+	} else {
+		uncertainClears = out.uncertainClears
 	}
 	delete(r.gens, childID)
 	for k := range r.rows {
@@ -425,9 +438,11 @@ func (r *claudeDeliveryRegistry) endLaunch(childID string, ch *child.Child) {
 	r.retireAccepted(childID, gen)
 	delete(r.lastResponse, childID)
 	delete(r.reported, childID)
+	return uncertainClears
 }
 
-// outstandingLocked lists, oldest first, the messages gen's process was handed
+// outstandingLocked collects unmatched clear row IDs and lists, oldest first,
+// the ordinary messages gen's process was handed
 // and never carried into a request: deliveries written but not yet echoed, and
 // echoed ones with no assistant frame printed since. An echo followed by a new
 // response id means the request carrying the message went out, which is what
@@ -445,7 +460,7 @@ func (r *claudeDeliveryRegistry) outstandingLocked(childID string, gen uint64) c
 	}
 	var keys []claudeDeliveryKey
 	for k, d := range r.rows {
-		if k.childID == childID && k.gen == gen && !d.receipted {
+		if k.childID == childID && k.gen == gen && (d.clear || !d.receipted) {
 			keys = append(keys, k)
 		}
 	}
@@ -468,23 +483,57 @@ func (r *claudeDeliveryRegistry) outstandingLocked(childID string, gen uint64) c
 	return out
 }
 
+// Merge completed launches in teardown order. A retry of the same durable
+// row preserves its first position/body and any real acceptance receipt.
+func (c *claudeAbortCarry) merge(next claudeAbortCarry) {
+	positions := make(map[string]int, len(c.messages))
+	for i, m := range c.messages {
+		if m.rowID != "" {
+			positions[m.rowID] = i
+		}
+	}
+	for _, m := range next.messages {
+		if m.rowID != "" {
+			if i, duplicate := positions[m.rowID]; duplicate {
+				c.messages[i].receipted = c.messages[i].receipted || m.receipted
+				continue
+			}
+			positions[m.rowID] = len(c.messages)
+		}
+		c.messages = append(c.messages, m)
+	}
+	seen := make(map[string]bool, len(c.uncertainClears))
+	for _, row := range c.uncertainClears {
+		seen[row] = true
+	}
+	for _, row := range next.uncertainClears {
+		if !seen[row] {
+			c.uncertainClears = append(c.uncertainClears, row)
+			seen[row] = true
+		}
+	}
+}
+
 // beginAbort arms childID's launch teardown to keep what it finds
 // undelivered. Call it before signalling the process, and finish with exactly
 // one of takeCarried (the process died) or cancelAbort (the signal failed).
-func (r *claudeDeliveryRegistry) beginAbort(childID string) {
+func (r *claudeDeliveryRegistry) beginAbort(childID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.aborting == nil {
 		r.aborting = make(map[string]bool)
 		r.carried = make(map[string]claudeAbortCarry)
 	}
+	if r.aborting[childID] {
+		return false
+	}
 	r.aborting[childID] = true
-	delete(r.carried, childID)
+	return true
 }
 
-// cancelAbort disarms beginAbort and discards anything it carried.
-func (r *claudeDeliveryRegistry) cancelAbort(childID string) {
-	r.takeCarried(childID)
+// cancelAbort disarms beginAbort and returns any carry the caller will drop.
+func (r *claudeDeliveryRegistry) cancelAbort(childID string) claudeAbortCarry {
+	return r.takeCarried(childID)
 }
 
 // takeCarried disarms beginAbort and returns what the dead launch left
@@ -816,17 +865,32 @@ func pluralise(n int, noun string) string {
 
 // Publish outside the registry lock. Retirement removes the candidate once,
 // so late echoes or another retirement cannot issue a second disposition.
-func (c *Controller) reportInterruptedClaudeClears(childID string, rowIDs []string) {
+func (c *Controller) reportInterruptedClaudeClears(childID string, rowIDs []string, reason string) {
 	for _, rowID := range rowIDs {
+		if c.stopping.Load() {
+			slog.Warn("Claude /clear execution is unknown; not replayed during daemon shutdown", "childId", childID, "messageId", rowID)
+			continue
+		}
 		c.publishEvent(childID, &rafikiv1.Event{
 			ChildId: childID,
 			Ts:      timestamppb.Now(),
 			Payload: &rafikiv1.Event_Error{Error: &rafikiv1.ErrorEvent{
 				Code:    "claude_clear_outcome_unknown",
-				Message: fmt.Sprintf("Claude /clear (inbox row %s): execution is unknown after abort; the command was not replayed.", rowID),
+				Message: fmt.Sprintf("Claude /clear (inbox row %s): execution is unknown after %s; the command was not replayed.", rowID, reason),
 			}},
 		})
 	}
+}
+
+// Another caller may already be resuming after the exit. Log the discarded
+// carry rather than publish an Error that could settle its new turn.
+func (c *Controller) cancelClaudeAbort(childID string) {
+	carry := c.claudeDeliveries.cancelAbort(childID)
+	if len(carry.messages) == 0 && len(carry.uncertainClears) == 0 {
+		return
+	}
+	slog.Warn("cancelled Claude abort discarded carry; clear execution is unknown and commands were not replayed",
+		"childId", childID, "ordinaryMessages", len(carry.messages), "clearMessageIds", carry.uncertainClears)
 }
 
 // resendUndelivered queues what an abort threw away as one prompt for the

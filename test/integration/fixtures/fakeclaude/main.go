@@ -263,10 +263,19 @@ func (f *fixture) readLineLoop() {
 		}
 		text := contentText(in.Message.Content)
 		if mode := os.Getenv("FAKE_CLAUDE_ABORT_CLEAR"); mode != "" && text == "/clear" {
-			// Observe the actual stdin command, but withhold reset. The test
-			// decides whether an acceptance echo precedes the abort.
-			if mode == "echo" {
+			// Observe the actual stdin command. The selected mode controls
+			// what evidence arrives before abort or exit.
+			if mode != "unechoed" {
 				f.writeEcho(accepted{uuid: in.UUID, text: text, content: in.Message.Content})
+			}
+			if mode == "reset" {
+				f.mu.Lock()
+				old := f.sessionID
+				f.sessionID += "-cleared"
+				next := f.sessionID
+				f.mu.Unlock()
+				f.write(map[string]any{"type": "conversation_reset", "trigger": "clear", "user_message_uuid": in.UUID, "session_id": old})
+				f.write(map[string]any{"type": "system", "subtype": "init", "session_id": next})
 			}
 			record(map[string]any{"event": "clear_held", "uuid": in.UUID, "pid": os.Getpid()})
 			continue

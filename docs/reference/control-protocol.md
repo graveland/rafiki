@@ -446,13 +446,22 @@ gets its own receipt and a captured `UserMessage` whose `injected_kind` is
 mark a client drew for them ends with the aborted turn. A carried send the
 child never echoed has no receipt of its own, so the abort publishes one naming
 the original row once the resend is queued; otherwise the client's pending line
-for it would never resolve. A forwarded `/clear` whose delivery is retired by
-abort without an echo or matched reset is not included or receipted by this
-resend. The daemon reports `claude_clear_outcome_unknown` on the child's
-durable event stream, naming the original inbox row and saying execution is
-unknown and the command was not replayed. A genuine clear receipt is not
-replaced by that diagnostic. Abort does not clear the capture marker: it
-cannot prove whether Claude executed the command.
+for it would never resolve. A forwarded `/clear` retired without a matched
+reset is not included in an abort resend and earns no synthetic receipt. On
+abort or ordinary child exit the daemon reports `claude_clear_outcome_unknown`,
+saying execution is unknown and the command was not replayed. This can follow
+a genuine acceptance echo and does not revoke that receipt. A matched reset
+removes its candidate; absence of this diagnostic is not proof of completion.
+The daemon does not clear the capture marker on retirement.
+
+The row ID is in the `ErrorEvent.message` text, not a structured field. An
+optimistic pending line without a receipt may remain until child exit or a
+later `TurnEnd`, potentially indefinitely for an idle hosted child. The
+error can be replayed only if its event-log append succeeds; on append failure
+it is live-only. Daemon shutdown and discarded carries from failed aborts are
+logged instead of promising a replayable diagnostic. A failed abort may
+lose ordinary messages carried by a process that exited before the signal
+succeeded; this path does not send to a possibly unrelated replacement.
 A message that lands while the process is dying is carried too. A message whose
 request had already gone out is not resent. If the resume fails the prompt is
 left pending and the next delivery to the child sends it; a daraja-hosted child

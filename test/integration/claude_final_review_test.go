@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/eventlogdb"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -86,7 +87,7 @@ func TestClaudeMixedAbortRecoveryModelInput(t *testing.T) {
 
 func TestClaudeAbortDoesNotReplayClear(t *testing.T) {
 	for _, transport := range []string{"local", "daraja"} {
-		for _, echo := range []string{"unechoed", "echo"} {
+		for _, echo := range []string{"unechoed", "echo", "reset", "exit"} {
 			t.Run(transport+"/"+echo, func(t *testing.T) { testClaudeAbortRecoveryModelInput(t, transport, echo) })
 		}
 	}
@@ -97,7 +98,11 @@ func testClaudeAbortRecoveryModelInput(t *testing.T, transport, clearEcho string
 	ck := assert.NewAborting(t)
 	up := newCaptureUpstream(t)
 	finish := up.holdCompletion(0)
-	defer close(finish)
+	defer func() {
+		if finish != nil {
+			close(finish)
+		}
+	}()
 	credDir := t.TempDir()
 	dsn := requireExecutorDB(t)
 	pool := openPool(t, dsn)
@@ -162,8 +167,11 @@ func testClaudeAbortRecoveryModelInput(t *testing.T, transport, clearEcho string
 		ck.Require().NoError(err)
 		clearRow = resp.Msg.GetMessageId()
 		ck.Require().NotEq("", clearRow)
-		held := waitFakeEvent(t, dumps, "clear read without reset", func(e fakeEvent) bool { return e.Event == "clear_held" && e.Pid == first.Pid })
+		held := waitFakeEvent(t, dumps, "clear read", func(e fakeEvent) bool { return e.Event == "clear_held" && e.Pid == first.Pid })
 		ck.NotEq("", held.UUID)
+		if clearEcho == "reset" {
+			waitForChildSessionID(t, d.control(t), target, session+"-cleared", 5*time.Second)
+		}
 	}
 	peerRow, err := peerSendResponse(ctx, client, credential, target, peer, rafikiv1.SendMode_SEND_MODE_STEER, peerImage)
 	ck.Require().NoError(err)
@@ -173,6 +181,15 @@ func testClaudeAbortRecoveryModelInput(t *testing.T, transport, clearEcho string
 		// durable receipt so we do not race parsing the optional clear echo.
 		es := d.openEvents(t, childEventsSubject(target), nil, watermark)
 		es.waitEvent(t, deliveredEvent(target, peerRow.Msg.GetMessageId()), 5*time.Second)
+	}
+	if clearEcho == "exit" {
+		close(finish)
+		finish = nil
+		_, err := client.Kill(ctx, authorize(token, connect.NewRequest(&rafikiv1.KillRequest{ChildId: target})))
+		ck.Require().NoError(err)
+		waitForChildStatus(t, d.control(t), target, "exited", 5*time.Second)
+		assertClaudeClearRetirement(t, pool, target, watermark, clearRow, opRow.Msg.GetMessageId(), peerRow.Msg.GetMessageId(), clearEcho)
+		return
 	}
 	ck.Require().NoError(peerSend(ctx, client, token, target, "", rafikiv1.SendMode_SEND_MODE_ABORT))
 	expectRecoveryRequest(t, up, d, 1)
@@ -203,11 +220,24 @@ func testClaudeAbortRecoveryModelInput(t *testing.T, transport, clearEcho string
 		return
 	}
 	ck.False(strings.Contains(up.body(1), "/clear"), "no clear-as-model-text")
-	rows, err := eventlogdb.New(pool).Read(ctx, target, watermark, 100)
+	assertClaudeClearRetirement(t, pool, target, watermark, clearRow, opRow.Msg.GetMessageId(), peerRow.Msg.GetMessageId(), clearEcho)
+}
+
+func assertClaudeClearRetirement(t *testing.T, pool *pgxpool.Pool, target string, watermark int32, clearRow, opRow, peerRow, mode string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	reason := "abort"
+	if mode == "exit" {
+		reason = "child exit"
+	}
+	rows, err := eventlogdb.New(pool).Read(t.Context(), target, watermark, 100)
 	ck.Require().NoError(err)
 	diagnostics := 0
 	received := make(map[string]int)
 	for _, row := range rows {
+		if row.Ref != nil {
+			continue
+		} // only inline errors and receipts are relevant here
 		ev, err := row.Decode()
 		ck.Require().NoError(err)
 		if msg := ev.GetMessageDelivered(); msg != nil {
@@ -215,19 +245,21 @@ func testClaudeAbortRecoveryModelInput(t *testing.T, transport, clearEcho string
 		}
 		if failure := ev.GetError(); failure.GetCode() == "claude_clear_outcome_unknown" {
 			diagnostics++
-			ck.Eq("Claude /clear (inbox row "+clearRow+"): execution is unknown after abort; the command was not replayed.", failure.GetMessage())
+			ck.Eq("Claude /clear (inbox row "+clearRow+"): execution is unknown after "+reason+"; the command was not replayed.", failure.GetMessage())
 		}
 	}
-	ck.Eq(1, received[opRow.Msg.GetMessageId()], "operator receipt remains exactly once")
-	ck.Eq(1, received[peerRow.Msg.GetMessageId()], "peer receipt remains exactly once")
-	if clearEcho == "echo" {
-		ck.Eq(1, received[clearRow], "the real acceptance echo still earns one receipt")
-		ck.Eq(0, diagnostics, "the echoed clear was not carried")
-	} else {
+	ck.Eq(1, received[opRow], "operator receipt remains exactly once")
+	ck.Eq(1, received[peerRow], "peer receipt remains exactly once")
+	if mode == "unechoed" {
 		ck.Eq(0, received[clearRow], "no false clear receipt")
+	} else {
+		ck.Eq(1, received[clearRow], "one real clear receipt")
+	}
+	if mode == "reset" {
+		ck.Eq(0, diagnostics, "no diagnostic after witnessed reset")
+	} else {
 		ck.Eq(1, diagnostics, "one durable outcome-unknown diagnostic")
 	}
-
 }
 
 func expectRecoveryRequest(t *testing.T, up *captureUpstream, d *daemon, n int) {

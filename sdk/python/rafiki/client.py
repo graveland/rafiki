@@ -567,8 +567,9 @@ class Client:
         credentials, prompt and steer both deliver attributed agent messages
         as steers, and abort is refused. Claude /clear requires exact /clear
         text and no attachments, on an established, tracked session. Its row
-        ID is not completion. If abort retires an unechoed clear, the child
-        stream reports claude_clear_outcome_unknown, not a delivery receipt.
+        ID is not completion. If abort or child exit retires a clear without a matched reset, the
+        child stream can report claude_clear_outcome_unknown; no receipt is
+        synthesized, and a real echo receipt remains valid.
         ``attachments`` are extra blocks
         beside the text, each ``{"image": {"mediaType": ..., "data": bytes}}``
         or a generated ContentBlock."""

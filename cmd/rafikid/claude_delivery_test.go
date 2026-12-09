@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -859,7 +861,7 @@ func TestClaudeClearReceiptOrders(t *testing.T) {
 				echo()
 				echo()
 				spec.OnAssistantMessage("next-response")
-				ck.EqDeep(claudeAbortCarry{}, h.c.claudeDeliveries.retireOutstanding(id), "don't resend an echoed clear")
+				ck.EqDeep(claudeAbortCarry{uncertainClears: []string{row}}, h.c.claudeDeliveries.retireOutstanding(id), "echo is not reset")
 			case "echo then reset":
 				echo()
 				ck.EqDeep([]string{row}, receipts(h.drain()), "publish before the reset")
@@ -954,7 +956,7 @@ func TestClaudeClearResetAdmission(t *testing.T) {
 				if scenario == "retired generation" {
 					h.c.claudeDeliveries.beginLaunch(id)
 				} else {
-					ck.EqDeep(claudeAbortCarry{}, h.c.claudeDeliveries.retireOutstanding(id))
+					ck.EqDeep(claudeAbortCarry{uncertainClears: []string{"row"}}, h.c.claudeDeliveries.retireOutstanding(id))
 				}
 			}
 			ck.False(spec.OnClaudeReset(u, old))
@@ -991,4 +993,94 @@ func TestClaudeAbortCarrySeparatesAndDeduplicatesClearRows(t *testing.T) {
 	ck.EqDeep([]string{"clear-row"}, carry.uncertainClears, "one disposition per original row")
 	ck.EqDeep([]undelivered{{text: "first", rowID: "ordinary-first"}, {text: "last", rowID: "ordinary-last"}}, carry.messages)
 	ck.EqDeep(claudeAbortCarry{}, reg.retireOutstanding(id), "retired once")
+}
+
+func TestClaudeAbortCarryAccumulatesAcrossLaunches(t *testing.T) {
+	ck := assert.NewAborting(t)
+	var r claudeDeliveryRegistry
+	const id = "c_abort"
+	old, next := &child.Child{}, &child.Child{}
+	r.attach(old, r.beginLaunch(id))
+	ck.True(r.beginAbort(id))
+	img := []inbox.Attachment{{Data: []byte("image")}}
+	r.register(id, "1", "first", "first", img, false)
+	r.register(id, "2", "repeat", "retry", nil, false)
+	r.register(id, "3", "clear-a", "/clear", nil, true)
+	r.endLaunch(id, old)
+	nextGen := r.beginLaunch(id)
+	r.attach(next, nextGen)
+	ck.False(r.beginAbort(id), "a competing abort must not erase carry")
+	r.register(id, "4", "repeat", "retry", nil, false)
+	r.take(id, nextGen, "4")
+	r.register(id, "5", "last", "last", nil, false)
+	r.register(id, "6", "clear-a", "/clear", nil, true)
+	r.register(id, "7", "clear-b", "/clear", nil, true)
+	r.endLaunch(id, old) // stale instance must not retire the successor
+	ck.True(r.isCurrent(id, nextGen))
+	r.endLaunch(id, next)
+	ck.EqDeep(claudeAbortCarry{
+		messages:        []undelivered{{rowID: "first", text: "first", attachments: img}, {rowID: "repeat", text: "retry", receipted: true}, {rowID: "last", text: "last"}},
+		uncertainClears: []string{"clear-a", "clear-b"},
+	}, r.takeCarried(id), "both generations' carry is ordered and deduplicated")
+	ck.EqDeep(claudeAbortCarry{}, r.takeCarried(id), "take once")
+}
+
+func TestClaudeClearResetResolvesAlreadyRegisteredAliases(t *testing.T) {
+	ck := assert.NewAborting(t)
+	var r claudeDeliveryRegistry
+	const id = "c_clear"
+	gen := r.beginLaunch(id)
+	r.register(id, "first", "row", "/clear", nil, true)
+	r.register(id, "second", "row", "/clear", nil, true)
+	row, _, ok := r.take(id, gen, "first")
+	ck.True(ok)
+	ck.Eq("row", row)
+	_, _, ok = r.take(id, gen, "second")
+	ck.False(ok, "no duplicate acceptance receipt")
+	row, _, ok = r.takeDelivery(id, gen, "second", true)
+	ck.True(ok)
+	ck.Eq("", row)
+	ck.EqDeep(claudeAbortCarry{}, r.retireOutstanding(id), "witnessed reset must not later diagnose a registered alias")
+}
+
+func TestClaudeClearDiagnosticShutdownAndFailedAppend(t *testing.T) {
+	for _, stopping := range []bool{true, false} {
+		t.Run(fmt.Sprint(stopping), func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			h := newClaudeDeliveryHarness(t, "c_clear")
+			h.c.evlog = failingAppendStore{}
+			h.c.stopping.Store(stopping)
+			h.c.reportInterruptedClaudeClears("c_clear", []string{"row"}, "child exit")
+			evs := h.drain()
+			if stopping {
+				ck.Empty(evs, "shutdown must not promise a diagnostic event")
+				return
+			}
+			ck.Require().Len(evs, 1)
+			ck.Nil(evs[0].Ordinal, "failed append is live-only")
+			ck.Eq("claude_clear_outcome_unknown", evs[0].GetError().GetCode())
+		})
+	}
+}
+
+func TestClaudeCancelledAbortLogsDiscardedCarry(t *testing.T) {
+	ck := assert.NewAborting(t)
+	logs := &lockBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	h := newClaudeDeliveryHarness(t, "c_cancel")
+	_, inst := h.launch(t, "c_cancel")
+	r := &h.c.claudeDeliveries
+	ck.True(r.beginAbort("c_cancel"))
+	r.register("c_cancel", "1", "ordinary", "private prompt", nil, false)
+	r.register("c_cancel", "2", "clear-row", "/clear", nil, true)
+	r.endLaunch("c_cancel", inst)
+	h.c.cancelClaudeAbort("c_cancel")
+	h.c.cancelClaudeAbort("c_cancel")
+	ck.Eq(1, strings.Count(logs.String(), "discarded carry"))
+	ck.True(strings.Contains(logs.String(), "ordinaryMessages=1"))
+	ck.True(strings.Contains(logs.String(), "clear-row"))
+	ck.False(strings.Contains(logs.String(), "private prompt"))
+	ck.Empty(h.drain(), "do not settle a possible successor's turn")
 }

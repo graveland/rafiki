@@ -4425,7 +4425,9 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	// process never started (nothing else can hold a generation for an id that
 	// was minted moments ago).
 	if ch != nil {
-		c.claudeDeliveries.endLaunch(childID, ch)
+		for _, rowID := range c.claudeDeliveries.endLaunch(childID, ch) {
+			slog.Warn("Claude /clear execution is unknown after refused launch; not replayed", "childId", childID, "messageId", rowID)
+		}
 	} else {
 		c.claudeDeliveries.abandonLaunch(childID)
 	}
@@ -5107,9 +5109,17 @@ func (c *Controller) handleClaudeAbort(childID string) error {
 
 	// Armed before the signal so the launch's teardown keeps whatever the dying
 	// process was handed and never took into a request; see resendUndelivered.
-	c.claudeDeliveries.beginAbort(childID)
+	if !c.claudeDeliveries.beginAbort(childID) {
+		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "Claude abort already in progress"}
+	}
+	carrying := true
+	defer func() {
+		if !carrying {
+			return
+		}
+		c.cancelClaudeAbort(childID)
+	}()
 	if err := ch.Interrupt(); err != nil {
-		c.claudeDeliveries.cancelAbort(childID)
 		return fmt.Errorf("claude abort interrupt: %w", err)
 	}
 
@@ -5155,7 +5165,8 @@ func (c *Controller) handleClaudeAbort(childID string) error {
 	// Re-spawn resumed. apiKey "" is correct for claude (auth via CLAUDE_CONFIG_DIR,
 	// no --api-key); Resume uses snap.SessionID for kind == "claude".
 	lost := c.claudeDeliveries.takeCarried(childID)
-	c.reportInterruptedClaudeClears(childID, lost.uncertainClears)
+	carrying = false
+	c.reportInterruptedClaudeClears(childID, lost.uncertainClears, "abort")
 	if _, err := c.Resume(context.Background(), childID, ""); err != nil {
 		c.parkUndelivered(childID, lost.messages)
 		return fmt.Errorf("claude abort resume: %w", err)
@@ -5212,7 +5223,7 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	// better than a message the user believes arrived.
 	lost := c.claudeDeliveries.retireOutstanding(childID)
 	_, err = c.darajaPool.Restart(context.Background(), childID, spec, 3*time.Second)
-	c.reportInterruptedClaudeClears(childID, lost.uncertainClears)
+	c.reportInterruptedClaudeClears(childID, lost.uncertainClears, "abort")
 	c.resendUndelivered(childID, lost.messages)
 	if err != nil {
 		return fmt.Errorf("claude abort restart: %w", err)
@@ -5737,6 +5748,10 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 		co.Close()
 	}
 
+	// Retire and report before making the child resumable. An Error on this
+	// child ID must not settle the turn of a replacement that already started.
+	c.reportInterruptedClaudeClears(childID, c.claudeDeliveries.endLaunch(childID, ch), "child exit")
+
 	// MarkExited sets Status, ExitedAt, ExitCode, ExitSignal, and ExitedRing
 	// atomically under one sess.mu hold so a concurrent Snapshot() cannot
 	// observe Status=Exited with ExitedRing still nil.
@@ -5873,14 +5888,6 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 			Payload: &rafikiv1.Event_Error{Error: ev},
 		})
 	}
-
-	// No process is left to echo a delivery back, so this launch's outstanding
-	// receipts are retired here. Scoped to the generation THIS Child instance
-	// was launched under, not to whatever is current: MarkExited (near the top
-	// of this handler) makes the child resumable, so a client can Resume it
-	// while the rest of this runs — and retiring the successor's generation
-	// would silently stop every receipt for the resumed launch.
-	c.claudeDeliveries.endLaunch(childID, ch)
 
 	// Tell the parent its worker is gone. This runs before Forget (which
 	// clears batches aimed AT this child, not at its parent) and before

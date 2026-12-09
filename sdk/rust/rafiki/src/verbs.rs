@@ -240,8 +240,8 @@ impl Client {
     /// `message_id` means no row was queued, e.g. for a handled slash command.
     /// Claude `/clear` requires exact `/clear` text with no attachments, on an
     /// established, tracked session. Its row ID does not mean the command completed.
-    /// If abort retires an unechoed clear, the child stream emits
-    /// `claude_clear_outcome_unknown`, not a delivery receipt.
+    /// If abort or child exit retires a clear without a matched reset, the child stream can report
+    /// `claude_clear_outcome_unknown` without synthesizing a delivery receipt.
     pub async fn send(&self, req: &pb::SendRequest) -> Result<pb::SendResponse, Error> {
         let response: pb::SendResponse = self.unary("Send", req).await?;
         match pb::SendMode::try_from(response.effective_mode) {
