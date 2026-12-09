@@ -455,6 +455,42 @@ func TestConvBackendFetchReturnsTheStoredRendering(t *testing.T) {
 	c.Eq(stored, string(fetched[0].Content), "Content is the column's rendering")
 }
 
+func TestConvBackendHistoryRejectsCorruptRowWithDiagnostic(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := leasePool(t)
+	ctx := t.Context()
+	convID := cleanConversation(t, pool)
+	b := NewConvBackend(pool)
+	writer := conv.NewStore(b, conv.Options{}).Open(convID)
+	res, err := writer.Append(ctx, conv.Append{FromHead: true, Nodes: []conv.NewNode{
+		convNode(t, "user", "valid prompt"), convNode(t, "assistant", "corrupt reply"),
+	}})
+	c.NoError(err)
+	goodID, badID := res.Nodes[0].ID, res.Nodes[1].ID
+	_, err = pool.Exec(ctx, `UPDATE conversations.conversation_message SET content = '42'::jsonb WHERE id = $1`, badID)
+	c.NoError(err)
+
+	// Use a fresh reader so neither row is already in its node cache. Page
+	// is the ordinary GetHistory read, not the exact-reference replay path.
+	reader := conv.NewStore(b, conv.Options{})
+	page, err := reader.Page(ctx, convID, conv.PageQuery{})
+	c.True(page == nil, "corrupt history must not return a partial page")
+	c.ErrorContains(err, badID)
+	c.ErrorContains(err, "anthropic: decode content")
+	var cause *json.UnmarshalTypeError
+	c.True(errors.As(err, &cause), "history must wrap the original JSON decode error: %v", err)
+	c.Eq("number", cause.Value)
+
+	// The exact-reference reader intentionally retains the good row, but
+	// never exposes the partially decoded node or mistakes it for missing.
+	nodes, failures, err := reader.FetchNodes(ctx, convID, []string{goodID, badID})
+	c.NoError(err)
+	c.Len(nodes, 1)
+	c.NotNil(nodes[goodID])
+	c.Len(failures, 1)
+	c.ErrorContains(failures[badID], "anthropic: decode content")
+}
+
 func TestConvBackendWalkCrossesDerivedFrom(t *testing.T) {
 	c := assert.NewAborting(t)
 	pool := leasePool(t)

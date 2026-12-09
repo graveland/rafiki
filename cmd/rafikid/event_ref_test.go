@@ -4,9 +4,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -167,8 +167,12 @@ func TestEventRefReplayEqualsLive(t *testing.T) {
 		ck.Eq(int32(0), failed.Msg().GetOrdinal())
 		ck.False(failed.Receive())
 		ck.Eq(connect.CodeInternal, connect.CodeOf(failed.Err()))
-		ck.ErrorContains(failed.Err(), "cannot replay message for child "+thread+" at ordinal 1")
-		ck.False(strings.Contains(failed.Err().Error(), last.ID))
+		var wireErr *connect.Error
+		ck.True(errors.As(failed.Err(), &wireErr))
+		// Compare the entire wire message: neither the stored node ID nor
+		// any database/decoder cause may appear, including in error details.
+		ck.Eq("cannot replay message for child "+thread+" at ordinal 1", wireErr.Message())
+		ck.Len(wireErr.Details(), 0)
 		ck.Eq(2, backend.Counts()["Fetch"], "bad reference does not trigger an extra query")
 	}
 	_, err = pool.Exec(ctx, `UPDATE conversations.conversation_message SET content = '42'::jsonb WHERE conversation_id = $1 AND id = $2`, branchID, last.ID)

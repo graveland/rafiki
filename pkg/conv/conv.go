@@ -29,6 +29,9 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
+	"slices"
+	"strings"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/convtree"
@@ -149,10 +152,27 @@ type Commit struct {
 // FetchRowErrors reports individual rows that could not be decoded. Fetch
 // may return the remaining nodes with this error; other errors invalidate the
 // whole query. Exact replay can use the valid rows before the failing ordinal.
+// Keys are node IDs. The diagnostic is internal: do not send it to replay clients.
 type FetchRowErrors map[string]error
 
 func (e FetchRowErrors) Error() string {
-	return fmt.Sprintf("conv: could not decode %d fetched node(s)", len(e))
+	var text strings.Builder
+	fmt.Fprintf(&text, "conv: could not decode %d fetched node(s)", len(e))
+	for _, id := range slices.Sorted(maps.Keys(e)) {
+		fmt.Fprintf(&text, "; node %s: %v", id, e[id])
+	}
+	return text.String()
+}
+
+// Unwrap returns the underlying row errors in node-ID order.
+func (e FetchRowErrors) Unwrap() []error {
+	var causes []error
+	for _, id := range slices.Sorted(maps.Keys(e)) {
+		if cause := e[id]; cause != nil {
+			causes = append(causes, cause)
+		}
+	}
+	return causes
 }
 
 // Backend is the storage a Store sits in front of. Every method is
@@ -171,7 +191,8 @@ type Backend interface {
 	// other id outside the conversation is ErrNotFound rather than a truncated
 	// chain.
 	Walk(ctx context.Context, convID, fromID string, crossRoots bool) ([]Ref, error)
-	// Fetch may return successful rows alongside a FetchRowErrors.
+	// Fetch may return successful rows alongside a FetchRowErrors. Callers
+	// that need a complete read must discard the rows on any error.
 	Fetch(ctx context.Context, convID string, ids []string) ([]*Node, error)
 	Lookup(ctx context.Context, convID string, hashes []convtree.Hash) (map[convtree.Hash]Ref, error)
 	Roots(ctx context.Context, convID string) ([]*Node, error)                                      // parent-less placed nodes, ordinal DESC
