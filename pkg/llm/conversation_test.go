@@ -382,7 +382,7 @@ func TestConversationStoresPrefixOnChange(t *testing.T) {
 	}
 	ck.Require().Len(got, 2, "turns = %d, want 2", len(got))
 	ck.True(got[0].hasPrefix, "turn 1 prefix_content is NULL, want the request envelope stored")
-	ck.False(got[1].hasPrefix, "turn 2 prefix_content is set, want NULL (prefix unchanged from turn 1)")
+	ck.False(got[1].hasPrefix, "turn 2 prefix_content is set, want NULL (prefix an earlier turn holds content for this key)")
 	for i, r := range got {
 		if !r.hasBreakpoints {
 			t.Errorf("turn %d cache_breakpoints is NULL, want recorded", i+1)

@@ -108,6 +108,40 @@ func TestStoreReusesEarlierEnvelopeByPrefixKey(t *testing.T) {
 	c.Nil(store(other, true), "an intervening keyless row does not prevent reuse")
 }
 
+func TestStoreTurnPrefixRejectsMismatchedBreakpointsOnlyUpdate(t *testing.T) {
+	ctx := t.Context()
+	s, pool := newTestStore(t)
+	c := assert.NewAborting(t)
+	convID := newPrefixTestConversation(t, s, uuid.NewString())
+	body := []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]}`, uuid.NewString()))
+	req := reqOf(t, body)
+	key := keyOf(t, body)
+	first, firstAt := insertPrefixTestTurn(t, s, convID, req.PrefixHash(), key)
+	c.NoError(s.StoreTurnPrefix(ctx, convID, first, firstAt, key, req))
+
+	// The target's key differs from the caller's, but the caller's key has
+	// an earlier envelope. Both bad calls must take the breakpoints-only path.
+	otherKey := keyOf(t, []byte(`{"model":"other"}`))
+	wrongKeyTurn, wrongKeyAt := insertPrefixTestTurn(t, s, convID, "", otherKey)
+	sameKeyTurn, sameKeyAt := insertPrefixTestTurn(t, s, convID, req.PrefixHash(), key)
+	breakpoints := func(id string) *string {
+		var got *string
+		c.NoError(pool.QueryRow(ctx, `SELECT cache_breakpoints::text FROM conversations.conversation_turn WHERE id=$1`, id).Scan(&got))
+		return got
+	}
+	c.ErrorContains(s.StoreTurnPrefix(ctx, convID, wrongKeyTurn, wrongKeyAt, key, req), "no matching turn")
+	c.Nil(breakpoints(wrongKeyTurn), "wrong key must not write breakpoints")
+	c.ErrorContains(s.StoreTurnPrefix(ctx, convID, sameKeyTurn, sameKeyAt.Add(time.Second), key, req), "no matching turn")
+	c.Nil(breakpoints(sameKeyTurn), "stale timestamp must not write breakpoints")
+
+	c.NoError(s.StoreTurnPrefix(ctx, convID, sameKeyTurn, sameKeyAt, key, req))
+	got := breakpoints(sameKeyTurn)
+	c.NotNil(got)
+	c.Eq("[0]", *got)
+	_, stored := readStoredPrefix(t, pool, sameKeyTurn)
+	c.Nil(stored, "matching call only writes breakpoints")
+}
+
 func prefixPartFixture(t *testing.T, pool *pgxpool.Pool) (body []byte, refs [][]byte) {
 	t.Helper()
 	c := assert.NewAborting(t)

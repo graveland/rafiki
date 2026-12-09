@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS conversations.conversation_turn_prefix_content_idx;

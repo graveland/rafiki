@@ -365,7 +365,7 @@ func TestDecomposeRequest_PrefixUnchangedIsNull(t *testing.T) {
 	c.NoError(pool.QueryRow(ctx,
 		`SELECT prefix_content::text FROM conversations.conversation_turn WHERE id=$1 AND created_at=$2`, t2, c2).Scan(&pc), "read prefix_content")
 	if pc != nil {
-		t.Fatalf("prefix_content = %q, want NULL (prefix_key unchanged from previous turn)", *pc)
+		t.Fatalf("prefix_content = %q, want NULL (an earlier turn holds content for this key)", *pc)
 	}
 }
 
@@ -469,7 +469,7 @@ func TestDecomposeRequest_PrefixChangeReStores(t *testing.T) {
 	id3, c3 := decompose(reqC, hC)
 
 	c.NotNil(prefixOf(id1, c1), "turn 1 prefix_content is NULL, want stored (first turn)")
-	c.Nil(prefixOf(id2, c2), "turn 2 prefix_content stored, want NULL (unchanged from turn 1)")
+	c.Nil(prefixOf(id2, c2), "turn 2 prefix_content stored, want NULL (an earlier turn holds content for this key)")
 	pc3 := prefixOf(id3, c3)
 	c.NotNil(pc3, "turn 3 prefix_content is NULL, want re-stored (envelope changed after an unchanged run)")
 	c.StrContains(*pc3, `"U"`, "turn 3 prefix_content = %q, want the new tool \"U\" in the envelope", *pc3)
