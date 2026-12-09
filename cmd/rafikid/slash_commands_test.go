@@ -54,13 +54,20 @@ func slashFixture(t *testing.T) (*Controller, *acceptRecorder, *fakeClearMarker)
 
 func spawnFundiChild(t *testing.T, ctrl *Controller) string {
 	t.Helper()
+	// Keep the real in-process engine and latest-tier resolver, but supply
+	// the same synthetic model as daemonFixtureEnv in the integration suite.
+	ctrl.SetCatalog(seedTestCatalog(t, map[string]int{"anthropic/claude-sonnet-4.6": 200_000}))
 	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
 		Kind:      protocol.KindFundi,
 		Model:     "anthropic/sonnet-latest",
 		Cwd:       t.TempDir(),
 		NoSession: true,
 	}, users.Identity{})
-	assert.NewAborting(t).Require().NoError(err, "spawn fundi")
+	ck := assert.NewAborting(t)
+	ck.Require().NoError(err, "spawn fundi")
+	ch, ok := ctrl.cm.Get(res.ChildID)
+	ck.True(ok, "fundi child not registered after spawn")
+	ck.Eq(protocol.StatusIdle, ch.Status(), "fundi engine must start before testing slash commands")
 	return res.ChildID
 }
 

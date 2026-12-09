@@ -28,7 +28,7 @@ func argvLoggingClaude(t *testing.T) (script, log string) {
 	body := "#!/bin/bash\n" +
 		"echo \"$*\" >> " + log + "\n" +
 		"SID=fresh\n" +
-		"for a in \"$@\"; do if [ \"$prev\" = \"--resume\" ]; then SID=\"got-$a\"; fi; prev=\"$a\"; done\n" +
+		"for a in \"$@\"; do if [ \"$prev\" = \"--resume\" ]; then SID=$a; fi; prev=\"$a\"; done\n" +
 		"printf '%s\\n' \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"$SID\\\",\\\"model\\\":\\\"claude-opus-4-8\\\"}\"\n" +
 		"while IFS= read -r line; do :; done\n" +
 		"while true; do sleep 0.05; done\n"

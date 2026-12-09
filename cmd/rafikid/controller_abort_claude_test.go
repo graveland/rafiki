@@ -47,7 +47,11 @@ func TestIsAbortFrame(t *testing.T) {
 func newClaudeTestChild(t *testing.T, script string) (*Controller, string) {
 	t.Helper()
 	ctrl := newTestController(t)
+	return ctrl, spawnClaudeTestChild(t, ctrl, script)
+}
 
+func spawnClaudeTestChild(t *testing.T, ctrl *Controller, script string) string {
+	t.Helper()
 	req := protocol.SpawnRequest{
 		Kind:      "claude",
 		Cwd:       t.TempDir(),
@@ -61,75 +65,53 @@ func newClaudeTestChild(t *testing.T, script string) (*Controller, string) {
 	res, err := ctrl.Spawn(ctx, req, users.Identity{})
 	assert.NewAborting(t).NoError(err, "spawn claude")
 
-	// Wait for SessionID to be sniffed (the fake emits system/init immediately).
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if ch, ok := ctrl.cm.Get(res.ChildID); ok && ch.Metadata().SessionID != "" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	return ctrl, res.ChildID
+	// Process-up readiness does not establish a Claude session. Wait for the
+	// init from this process before exercising a command that must resume it.
+	awaitWithin(t, 5*time.Second, "initial Claude session id", func() bool {
+		ch, ok := ctrl.cm.Get(res.ChildID)
+		return ok && ch.Metadata().SessionID != ""
+	})
+	return res.ChildID
 }
 
 func TestHandleClaudeAbort_InterruptsAndResumes(t *testing.T) {
 	ck := assert.NewAborting(t)
-	// Fake claude: emits system/init, then loops reading stdin (blocking).
-	// Does NOT trap SIGINT — relies on default SIGINT termination so the test
-	// harness's externally-delivered SIGINT reliably kills the process.
-	// Honors --resume by reusing the session id arg.
-	dir := t.TempDir()
-	script := filepath.Join(dir, "fakeclaude.sh")
-	// The id is "fresh" on a cold spawn and "got-<arg>" only when --resume is
-	// threaded through. So asserting the resumed child reports "got-fresh" proves
-	// the abort path actually passed --resume <first session id>, not that the
-	// fake happened to default to the expected value.
-	body := "#!/bin/bash\n" +
-		"SID=fresh\n" +
-		"for a in \"$@\"; do if [ \"$prev\" = \"--resume\" ]; then SID=\"got-$a\"; fi; prev=\"$a\"; done\n" +
-		"printf '%s\\n' \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"$SID\\\",\\\"model\\\":\\\"claude-opus-4-8\\\"}\"\n" +
-		"while IFS= read -r line; do :; done\n" +
-		"while true; do sleep 0.05; done\n"
-	ck.NoError(os.WriteFile(script, []byte(body), 0o755), "write fake")
-
-	c, childID := newClaudeTestChild(t, script)
-
-	// Capture the live process PID before abort.
-	chBefore, ok := c.cm.Get(childID)
+	log := filepath.Join(t.TempDir(), "stdin.log")
+	c, childID := newClaudeTestChild(t, loggingClaudeScript(t, log))
+	before, ok := c.cm.Get(childID)
 	ck.True(ok, "child %s not live before abort", childID)
-	pidBefore := chBefore.PID()
 
 	ck.NoError(c.Send(childID, []byte(`{"type":"abort"}`)), "send abort")
+	assertResumedClaude(t, c, childID, before, log)
+}
 
-	// Child must still be live under the same childID (resumed), with a NEW pid,
-	// and must reach idle.
-	deadline := time.Now().Add(8 * time.Second)
-	var chAfter *child.Child
-	for time.Now().Before(deadline) {
-		if ch, ok := c.cm.Get(childID); ok && ch.PID() != pidBefore && ch.Status() == protocol.StatusIdle {
-			chAfter = ch
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+// Send(ABORT) is synchronous through replacement registration. Observe the
+// replacement's init and its argv, not an idle status that can be transient
+// when the abort also resends messages.
+func assertResumedClaude(t *testing.T, c *Controller, id string, before *child.Child, log string) *child.Child {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	after, ok := c.cm.Get(id)
+	ck.True(ok, "no replacement registered under child id %s", id)
+	ck.NotEq(before.PID(), after.PID(), "abort must replace the process")
+	select {
+	case <-before.Done():
+	default:
+		t.Fatal("the original process is still running after abort")
 	}
-	ck.NotNil(chAfter, "child was not resumed under the same childID after abort")
-	ck.NotEq(pidBefore, chAfter.PID(), "expected a new process after interrupt+resume")
-
-	// SessionID arrives on a later frame than the pid/status transition the loop
-	// above waits for, so it needs its own wait. Asserting it immediately made
-	// this test flaky under load: it would break out of the loop as soon as the
-	// child was idle with a new pid, then fail on a session id that had simply
-	// not been delivered yet ("resumed session id = \"\"").
-	var gotSession string
-	sessionDeadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(sessionDeadline) {
-		if gotSession = chAfter.Metadata().SessionID; gotSession != "" {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	awaitWithin(t, 5*time.Second, "replacement Claude init", func() bool {
+		return after.Metadata().SessionID != ""
+	})
+	args, err := os.ReadFile(log + ".resume")
+	ck.Require().NoError(err, "replacement records its --resume argument before emitting init")
+	ck.Eq("fresh\n", string(args), "--resume argument")
+	ck.Eq("fresh", after.Metadata().SessionID, "replacement must report the same session id")
+	select {
+	case <-after.Done():
+		t.Fatal("replacement exited after abort")
+	default:
 	}
-	ck.Eq("got-fresh", gotSession, "resumed session id")
+	return after
 }
 
 // TestBuildDarajaAbortSpec_UsesFreshSessionNotOriginalLaunch proves the whole
@@ -222,18 +204,24 @@ func TestBuildDarajaAbortSpec_CarriesArgvShapedRestartFields(t *testing.T) {
 	c.Eq(protocol.WorkspaceToolsRafiki, spec.Claude.WorkspaceTools, "WorkspaceTools")
 }
 
-// loggingClaudeScript is a fake claude that appends "<pid> <stdin line>" to log
-// for every line it reads and never echoes a user message, so a delivery to it
-// stays unacknowledged.
+// loggingClaudeScript logs "<pid> <stdin line>" without echoing any user
+// message, keeping the delivery unacknowledged. A resume reports the same
+// session id, and records the actual --resume argument before emitting init
+// so tests can distinguish resuming from a second cold spawn.
 func loggingClaudeScript(t *testing.T, log string) string {
 	t.Helper()
 	script := filepath.Join(t.TempDir(), "fakeclaude.sh")
 	body := "#!/bin/bash\n" +
-		"SID=fresh\n" +
-		"for a in \"$@\"; do if [ \"$prev\" = \"--resume\" ]; then SID=\"got-$a\"; fi; prev=\"$a\"; done\n" +
+		"SID=fresh\nprev=\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$prev\" = \"--resume\" ]; then\n" +
+		"    SID=$a\n" +
+		"    printf '%s\\n' \"$SID\" > '" + log + ".resume'\n" +
+		"  fi\n" +
+		"  prev=$a\n" +
+		"done\n" +
 		"printf '%s\\n' \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"$SID\\\",\\\"model\\\":\\\"claude-opus-4-8\\\"}\"\n" +
-		"while IFS= read -r line; do printf '%s %s\\n' \"$$\" \"$line\" >> '" + log + "'; done\n" +
-		"while true; do sleep 0.05; done\n"
+		"while IFS= read -r line; do printf '%s %s\\n' \"$$\" \"$line\" >> '" + log + "'; done\n"
 	assert.NewAborting(t).NoError(os.WriteFile(script, []byte(body), 0o755), "write fake")
 	return script
 }
@@ -263,8 +251,9 @@ func logLinesFrom(t *testing.T, log string, pid int) []string {
 func TestClaudeAbortResendsMessagesTheChildNeverTookIntoAContext(t *testing.T) {
 	ck := assert.NewAborting(t)
 	log := filepath.Join(t.TempDir(), "stdin.log")
-	ctrl, childID := newClaudeTestChild(t, loggingClaudeScript(t, log))
+	ctrl := newTestController(t)
 	ctrl.inbox = ctrl.newInboxQueue(inbox.NewMemory())
+	childID := spawnClaudeTestChild(t, ctrl, loggingClaudeScript(t, log))
 
 	before, ok := ctrl.cm.Get(childID)
 	ck.True(ok, "child %s not live", childID)
@@ -281,14 +270,7 @@ func TestClaudeAbortResendsMessagesTheChildNeverTookIntoAContext(t *testing.T) {
 
 	ck.NoError(ctrl.Send(childID, []byte(`{"type":"abort"}`)), "send abort")
 
-	var after *child.Child
-	awaitWithin(t, 8*time.Second, "child resumed under the same id", func() bool {
-		ch, ok := ctrl.cm.Get(childID)
-		if ok && ch.PID() != pidBefore && ch.Status() == protocol.StatusIdle {
-			after = ch
-		}
-		return after != nil
-	})
+	after := assertResumedClaude(t, ctrl, childID, before, log)
 
 	var got []string
 	awaitWithin(t, 5*time.Second, "the resumed process receives the undelivered messages", func() bool {
@@ -307,23 +289,19 @@ func TestClaudeAbortResendsMessagesTheChildNeverTookIntoAContext(t *testing.T) {
 func TestClaudeAbortWithNothingOutstandingSendsNothing(t *testing.T) {
 	ck := assert.NewAborting(t)
 	log := filepath.Join(t.TempDir(), "stdin.log")
-	ctrl, childID := newClaudeTestChild(t, loggingClaudeScript(t, log))
-	ctrl.inbox = ctrl.newInboxQueue(inbox.NewMemory())
+	ctrl := newTestController(t)
+	rec := &acceptRecorder{Store: inbox.NewMemory()}
+	ctrl.inbox = ctrl.newInboxQueue(rec)
+	childID := spawnClaudeTestChild(t, ctrl, loggingClaudeScript(t, log))
 
-	before, _ := ctrl.cm.Get(childID)
-	pidBefore := before.PID()
+	before, ok := ctrl.cm.Get(childID)
+	ck.True(ok, "child %s not live", childID)
 	ck.NoError(ctrl.Send(childID, []byte(`{"type":"abort"}`)), "send abort")
 
-	var after *child.Child
-	awaitWithin(t, 8*time.Second, "child resumed", func() bool {
-		ch, ok := ctrl.cm.Get(childID)
-		if ok && ch.PID() != pidBefore && ch.Status() == protocol.StatusIdle {
-			after = ch
-		}
-		return after != nil
-	})
-	time.Sleep(300 * time.Millisecond)
-	ck.Eq(0, len(logLinesFrom(t, log, after.PID())), "resumed child was sent an unrequested prompt")
+	after := assertResumedClaude(t, ctrl, childID, before, log)
+	// Any resend has to queue its row before the synchronous abort returns.
+	ck.Empty(rec.accepted(), "abort with no outstanding messages must queue nothing")
+	ck.Empty(logLinesFrom(t, log, after.PID()), "resumed child was sent an unrequested prompt")
 }
 
 // awaitWithin fails the test unless cond turns true within d.
