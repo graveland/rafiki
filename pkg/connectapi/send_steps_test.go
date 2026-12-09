@@ -13,6 +13,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
@@ -412,4 +413,116 @@ func TestSetSendStepRunnerNilIsRefused(t *testing.T) {
 	_, err = s.Send(context.Background(), connect.NewRequest(req))
 	c.Require().NoError(err, "Send after a real runner")
 	c.Eq("R", acc.got.Text, "text")
+}
+
+func (s sendStepsChildScope) AuthorizeSend(target string, _ inbox.Mode, _ []protocol.SendStep) (bool, error) {
+	return false, s.Authorize(target)
+}
+
+func (sendStepsChildScope) AgentMessage(text string) (string, error) { return text, nil }
+
+type agentMessageSendScope struct {
+	sendStepsChildScope
+	asAgent bool
+	calls   int
+	mode    inbox.Mode
+	steps   []protocol.SendStep
+}
+
+func (s *agentMessageSendScope) AuthorizeSend(_ string, mode inbox.Mode, steps []protocol.SendStep) (bool, error) {
+	s.calls++
+	s.mode, s.steps = mode, steps
+	return s.asAgent, nil
+}
+func (s *agentMessageSendScope) AgentMessage(text string) (string, error) {
+	return "wrapped<" + text + ">", nil
+}
+
+func TestSendAgentMessageBecomesSteerAndWrapped(t *testing.T) {
+	for _, row := range []struct {
+		wire rafikiv1.SendMode
+		mode inbox.Mode
+	}{
+		{rafikiv1.SendMode_SEND_MODE_PROMPT, inbox.ModePrompt}, {rafikiv1.SendMode_SEND_MODE_STEER, inbox.ModeSteer},
+	} {
+		t.Run(row.wire.String(), func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			acc := &fakeAccepter{}
+			s := connectapi.NewServer(nil)
+			s.SetInbox(acc)
+			runner := &fakeSendStepRunner{render: "R"}
+			s.SetSendStepRunner(runner)
+			sc := &agentMessageSendScope{asAgent: true, sendStepsChildScope: sendStepsChildScope{id: "caller"}}
+			s.SetChildScopeSource(func(context.Context) connectapi.ChildScope { return sc })
+			png := pngOf(t, 2, 2)
+			blocks := append(textBlocks("m"), &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_Image{
+				Image: &rafikiv1.ImageBlock{MediaType: "image/png", Data: png},
+			}})
+			_, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{
+				ChildId: "peer", Mode: row.wire, Blocks: blocks, Steps: []*rafikiv1.SendStep{readStep(rafikiv1.StepSite_STEP_SITE_SENDER)},
+			}))
+			ck.NoError(err)
+			ck.Eq(1, sc.calls)
+			ck.Eq(row.mode, sc.mode)
+			ck.Len(sc.steps, 1)
+			ck.Eq(protocol.StepSiteSender, sc.steps[0].Where)
+			ck.Eq("caller", runner.caller)
+			ck.Eq(inbox.ModeSteer, acc.got.Mode)
+			ck.Eq("wrapped<m\n\nR>", acc.got.Text)
+			ck.Len(acc.got.Attachments, 1, "mode normalization must retain attachments")
+			ck.Eq("image/png", acc.got.Attachments[0].MediaType)
+			ck.EqDiff(png, acc.got.Attachments[0].Data)
+		})
+	}
+}
+
+func TestSendProgramScopeUnchanged(t *testing.T) {
+	ck := assert.NewAborting(t)
+	acc := &fakeAccepter{}
+	s := connectapi.NewServer(nil)
+	s.SetInbox(acc)
+	sc := &agentMessageSendScope{}
+	s.SetChildScopeSource(func(context.Context) connectapi.ChildScope { return sc })
+	png := pngOf(t, 2, 2)
+	blocks := append(textBlocks("m"), &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_Image{
+		Image: &rafikiv1.ImageBlock{MediaType: "image/png", Data: png},
+	}})
+	_, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{ChildId: "worker", Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Blocks: blocks}))
+	ck.NoError(err)
+	ck.Eq(1, sc.calls)
+	ck.Eq(inbox.ModePrompt, acc.got.Mode)
+	ck.Eq("m", acc.got.Text)
+	ck.Len(acc.got.Attachments, 1)
+	ck.Eq("image/png", acc.got.Attachments[0].MediaType)
+	ck.EqDiff(png, acc.got.Attachments[0].Data)
+}
+
+func TestSendParsesArgumentsBeforeScope(t *testing.T) {
+	ck := assert.NewAborting(t)
+	s := connectapi.NewServer(nil)
+	sc := &agentMessageSendScope{}
+	resolved := 0
+	s.SetChildScopeSource(func(context.Context) connectapi.ChildScope { resolved++; return sc })
+	for _, req := range []*rafikiv1.SendRequest{
+		{ChildId: "peer", Mode: rafikiv1.SendMode(999)},
+		{ChildId: "peer", Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Steps: []*rafikiv1.SendStep{{}}},
+	} {
+		_, err := s.Send(context.Background(), connect.NewRequest(req))
+		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	}
+	ck.Eq(0, resolved)
+	ck.Eq(0, sc.calls)
+}
+
+func TestSendAgentMessageAllowsStepsWithoutText(t *testing.T) {
+	ck := assert.NewAborting(t)
+	acc := &fakeAccepter{}
+	s := connectapi.NewServer(nil)
+	s.SetInbox(acc)
+	s.SetSendStepRunner(&fakeSendStepRunner{render: "R"})
+	s.SetChildScopeSource(func(context.Context) connectapi.ChildScope { return &agentMessageSendScope{asAgent: true} })
+	_, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{ChildId: "peer", Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Steps: []*rafikiv1.SendStep{readStep(rafikiv1.StepSite_STEP_SITE_SENDER)}}))
+	ck.NoError(err)
+	ck.Eq(inbox.ModeSteer, acc.got.Mode)
+	ck.Eq("wrapped<R>", acc.got.Text)
 }

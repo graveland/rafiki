@@ -3,6 +3,7 @@
 package eventconv
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
@@ -137,8 +138,10 @@ func CompactionSummaryText(origin conv.Origin, m msg.Message) string {
 // anything.
 //
 // A message the user sent mid-turn, which Claude Code relayed inside a tool
-// result, is split out as the user's own content text, carrying the tool
-// result's index.
+// result, is split out carrying the tool result's index. Operator text stays
+// in content; a rafiki agent-message envelope goes in injected. This is a
+// display heuristic, not authenticated attribution: capture cannot distinguish
+// a reminder appended by Claude Code from identical text in tool output.
 func UserMessageFrom(origin conv.Origin, m msg.Message) *rafikiv1.UserMessage {
 	h := harness.For(origin)
 	m, relays := h.SplitRelays(m)
@@ -158,6 +161,12 @@ func UserMessageFrom(origin conv.Origin, m msg.Message) *rafikiv1.UserMessage {
 			Index: int32(r.Index),
 			Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: r.Text}},
 		}
+		if kind, body, ok := inject.Classify(r.Text); ok && kind == inject.KindMessage {
+			cb.GetText().Text = body
+			cb.InjectedKind = string(kind)
+			injected = append(injected, cb)
+			continue
+		}
 		at := len(content)
 		for i, c := range content {
 			if c.Index == cb.Index {
@@ -166,6 +175,11 @@ func UserMessageFrom(origin conv.Origin, m msg.Message) *rafikiv1.UserMessage {
 			}
 		}
 		content = slices.Insert(content, at, cb)
+	}
+	if len(relays) > 0 {
+		// The nested relays are added after the top-level blocks. Restore
+		// stored block order in the injected projection as well as content.
+		slices.SortStableFunc(injected, func(a, b *rafikiv1.ContentBlock) int { return cmp.Compare(a.Index, b.Index) })
 	}
 	return &rafikiv1.UserMessage{Content: content, Injected: injected}
 }

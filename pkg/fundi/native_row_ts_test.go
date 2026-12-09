@@ -17,8 +17,10 @@ import (
 	"go.graveland.dev/rafiki/pkg/eventconv"
 	"go.graveland.dev/rafiki/pkg/eventlog"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/store"
+	"google.golang.org/protobuf/proto"
 )
 
 type lockedSink struct {
@@ -100,14 +102,6 @@ func assistantEvents(evs []*rafikiv1.Event) []*rafikiv1.Event {
 	return out
 }
 
-func userText(ev *rafikiv1.Event) string {
-	var b strings.Builder
-	for _, blk := range ev.GetUserMessage().GetContent() {
-		b.WriteString(blk.GetText().GetText())
-	}
-	return b.String()
-}
-
 func assertSameTs(t *testing.T, what string, live, hist []*rafikiv1.Event) {
 	t.Helper()
 	c := assert.NewCollecting(t)
@@ -177,31 +171,64 @@ func TestNativeToolResultTsIsRowCreatedAt(t *testing.T) {
 	assertSameTs(t, "tool results", live, hist)
 }
 
-// Two steers drain together and persist as ONE merged row, so they publish as
-// ONE event carrying that row's content and created_at.
+// A mixed steer batch shares one row, but each input keeps its own content
+// and attribution on both the live feed and independently loaded history.
 func TestSteerEventsMatchPersistedRows(t *testing.T) {
-	var eng *Engine
-	ts := fakeToolSet{
-		"bash": func(context.Context, json.RawMessage) (string, error) {
-			eng.HandleSteer("one")
-			eng.HandleSteer("two")
-			return "ok", nil
-		},
+	for _, orphan := range []bool{false, true} {
+		t.Run(fmt.Sprintf("requeue=%t", orphan), func(t *testing.T) {
+			c := assert.NewAborting(t)
+			const a = "from Sender A (c_a): one"
+			const b = "from Sender B (c_b): two"
+			first, err := inject.Render(inject.KindMessage, a)
+			c.NoError(err)
+			second, err := inject.Render(inject.KindMessage, b)
+			c.NoError(err)
+			image := llm.UserImage{MediaType: "image/png", Data: []byte("fixture")}
+			batch := []queued{{ids: []string{"F1"}, text: first}, {ids: []string{"F2"}, text: "operator text", attachments: []llm.UserImage{image}}, {ids: []string{"F3"}, text: second}}
+			var eng *Engine
+			var sink *lockedSink
+			var history func() []*rafikiv1.Event
+			if orphan {
+				eng, sink, history = newRowEngine(t, fakeToolSet{}, sampleEndTurn)
+				eng.requeueSteers(batch)
+			} else {
+				ts := fakeToolSet{"bash": func(context.Context, json.RawMessage) (string, error) {
+					for _, q := range batch {
+						eng.HandleSteerWithAttachments(q.ids[0], q.text, q.attachments)
+					}
+					return "ok", nil
+				}}
+				eng, sink, history = newRowEngine(t, ts, sampleResp, sampleEndTurn)
+				eng.HandlePrompt("go")
+			}
+			eng.Wait()
+			live := userEvents(sink.snapshot(), false)
+			hist := userEvents(history(), false)
+			wantRows := 2
+			if orphan {
+				wantRows = 1
+			}
+			c.Len(hist, wantRows)
+			c.Len(live, wantRows)
+			assertSameTs(t, "user", live, hist)
+			got := live[wantRows-1].GetUserMessage()
+			c.True(proto.Equal(got, hist[wantRows-1].GetUserMessage()), "live %v != history %v", got, hist[wantRows-1])
+			content, injected := got.GetContent(), got.GetInjected()
+			c.Len(content, 2)
+			c.Len(injected, 2)
+			c.Eq(int32(0), injected[0].GetIndex())
+			c.Eq("message", injected[0].GetInjectedKind())
+			c.Eq(a, injected[0].GetText().GetText())
+			c.Eq(int32(1), content[0].GetIndex())
+			c.Eq(image.MediaType, content[0].GetImage().GetMediaType())
+			c.EqDeep(image.Data, content[0].GetImage().GetData())
+			c.Eq(int32(2), content[1].GetIndex())
+			c.Eq("operator text", content[1].GetText().GetText())
+			c.Eq(int32(3), injected[1].GetIndex())
+			c.Eq("message", injected[1].GetInjectedKind())
+			c.Eq(b, injected[1].GetText().GetText())
+		})
 	}
-	var sink *lockedSink
-	var history func() []*rafikiv1.Event
-	eng, sink, history = newRowEngine(t, ts, sampleResp, sampleEndTurn)
-	eng.HandlePrompt("go")
-	eng.Wait()
-
-	live := userEvents(sink.snapshot(), false)
-	hist := userEvents(history(), false)
-	c := assert.NewAborting(t)
-	c.Len(hist, 2, "prompt row + one merged steer row")
-	c.Len(live, 2, "one live event per persisted row")
-	c.Eq("one\ntwo", userText(live[1]), "merged steer content")
-	c.Eq(userText(hist[1]), userText(live[1]), "live content equals the stored row's")
-	assertSameTs(t, "user", live, hist)
 }
 
 func TestTurnStartTurnEndTsUnchanged(t *testing.T) {

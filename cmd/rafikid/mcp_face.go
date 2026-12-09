@@ -437,9 +437,9 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	// owner.UserID — the owner's conversation corpus, memory namespace and
 	// preset namespace. That is the deliberate binding for READS: a child
 	// reads its owner's whole conversation corpus, the same scope recall uses,
-	// so a sibling's transcript is in scope. ACTING stays narrow: the
-	// agent-control tools are subtree-scoped (newControllerSpawner), because
-	// steering, killing and spawning are bounded by the spawn tree.
+	// so a sibling's transcript is in scope. Agent messages use the same read
+	// boundary (excluding self); lifecycle operations stay subtree-scoped
+	// (newControllerSpawner).
 	isChild := id.Via == server.ProvenanceChildToken
 	// A request inside an existing session needs no tool server: the SDK reads
 	// only its protocol versions (see versionProbe). The nil answers stay

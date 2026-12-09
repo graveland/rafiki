@@ -34,7 +34,7 @@ type AgentInfo struct {
 	Task string
 	// InSubtree is set only on an OWNER-scope list a child caller made: true
 	// for a row inside its own subtree, false for another of its owner's
-	// agents, which it may read but not steer. Nil everywhere else — a spawn
+	// agents, which it may read and message but not kill. Nil everywhere else — a spawn
 	// result, the settle digest, and every list a caller with no position in
 	// the tree makes — because "not in your subtree" would be a claim those
 	// callers cannot make.
@@ -238,17 +238,16 @@ type SendResult struct {
 // answer is the default, so a caller that names no scope can never be handed
 // its owner's whole agent set by an ordinary zero value.
 //
-// The two scopes differ only in who is READING. Steering stays on the spawn
-// tree either way: an agent outside the caller's subtree appears on an owner
-// list marked read-only.
+// The two scopes change discovery, not authority. An owner-scope result
+// outside the caller's subtree is marked read-only: it may be read and
+// messaged, but cannot be killed by the caller.
 type ListScope string
 
 const (
 	// ListScopeSubtree lists the agents the caller spawned, and anything they
 	// spawned in turn.
 	ListScopeSubtree ListScope = "subtree"
-	// ListScopeOwner adds every other agent the caller's owner owns: readable,
-	// not steerable.
+	// ListScopeOwner adds every other agent the caller's owner owns.
 	ListScopeOwner ListScope = "owner"
 )
 
@@ -283,7 +282,7 @@ type AgentSpawner interface {
 	// by default, or the page/entry/search spec names. spec.Limit caps
 	// entries (find hits, for a search); 0 means the default.
 	View(ctx context.Context, spec ViewSpec) (string, error)
-	// Send delivers a prompt to a descendant, running spec.Steps first.
+	// Send delivers a message under the caller binding, running spec.Steps first.
 	Send(ctx context.Context, spec SendSpec) (SendResult, error)
 	// Kill shuts a descendant down and waits for the exit to be recorded.
 	Kill(ctx context.Context, childID string) error
@@ -325,8 +324,8 @@ const (
 		"anything they spawned in turn), with each one's id, name, model, current " +
 		"status, working directory and assigned task handle. The maintenance status means " +
 		"a queued /clear or /compact is running without a model turn. Pass scope=\"owner\" to " +
-		"add every other agent your owner owns: those are marked read-only — you " +
-		"can read them (agent_view, conversation_export) but not steer them. Use " +
+		"add every other agent your owner owns. A read-only marker means you can read " +
+		"and message the agent, but agent_kill still needs an agent you spawned (or that they spawned). Use " +
 		"this before agent_send or agent_kill to find the id you mean, or to look " +
 		"something up. Calling it in a loop to detect completion is unnecessary — " +
 		"you are notified when a subagent settles, and pinged periodically while " +
@@ -357,7 +356,7 @@ func (AgentListBlueprint) InputSchema() Schema {
 			Enum: []string{string(ListScopeSubtree), string(ListScopeOwner)},
 			Description: "subtree (default) lists the agents you spawned; owner also lists " +
 				"every other agent your owner owns, which you can read (agent_view, " +
-				"conversation_export) but not steer",
+				"conversation_export) and message (agent_send); agent_kill still needs an agent you spawned",
 		},
 		{
 			Name: "status", Type: "string",
@@ -454,9 +453,9 @@ func renderAgents(kids []AgentInfo, total int) string {
 		if k.Cwd != "" {
 			fmt.Fprintf(&sb, "  cwd=%s", k.Cwd)
 		}
-		// Only a pointer-to-FALSE marks a row: a caller that may read but not
-		// steer this agent gets told so, and a nil (every caller with no
-		// position in the tree) says nothing at all.
+		// Only a pointer-to-FALSE marks a row as outside the caller's
+		// subtree. Nil (no position in the tree or no owner-scope query)
+		// says nothing at all.
 		if k.InSubtree != nil && !*k.InSubtree {
 			sb.WriteString("  read-only")
 		}

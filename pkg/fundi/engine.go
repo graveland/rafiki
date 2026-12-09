@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"math"
 	"runtime/debug"
-	"strings"
 	"sync"
 	"time"
 
@@ -271,9 +270,8 @@ type Engine struct {
 
 // queued is one entry in the turn queue: the text, and the inbox frame ids it
 // discharges when it enters a turn. ids is a slice rather than a single id
-// because orphaned steers are rejoined into ONE requeued prompt (see runTurn's
-// tail), and every id in that join must be retired when the joined text
-// finally runs.
+// because orphaned steers share one requeued turn, and every id in that
+// batch must be retired when the turn runs.
 type queued struct {
 	ids  []string
 	text string
@@ -283,9 +281,11 @@ type queued struct {
 	attachments []llm.UserImage
 	// command marks an entry that arrived as a PROMPT frame, the only kind the
 	// daemon classifies as a slash command. A steer that fell back to a prompt
-	// while idle, and the orphaned-steer rejoin, are never commands: the daemon
+	// while idle, and the requeued steer batch, are never commands: the daemon
 	// does not interpret steer text, so neither may the engine.
 	command bool
+	// steers is set only for a requeued batch; keep its message boundaries.
+	steers []queued
 }
 
 // idSlice wraps a frame id for a queued entry. An empty id means "no inbox row
@@ -862,7 +862,7 @@ func (e *Engine) runTurnGuarded(q queued) (ok bool) {
 	if q.command && e.runSlash(q.text, q.attachments) {
 		return true
 	}
-	e.runTurn(q.text, q.attachments)
+	e.runTurn(q)
 	return true
 }
 
@@ -1095,7 +1095,7 @@ func (e *Engine) fatal(err error) {
 // agent's activity indicator. That order is the PI FRAMES' only: the durable
 // native UserMessage is published after the prompt's row is inserted (it
 // carries the row's created_at), which is after the native TurnStart.
-func (e *Engine) runTurn(text string, images []llm.UserImage) {
+func (e *Engine) runTurn(q queued) {
 	// Publish cancel BEFORE the Emit calls below: those write JSON to stdout
 	// and can block on a slow reader, and an abort landing in that window
 	// used to find cancel still nil and vanish silently (see HandleAbort).
@@ -1106,7 +1106,13 @@ func (e *Engine) runTurn(text string, images []llm.UserImage) {
 	e.cancel = cancel
 	e.mu.Unlock()
 
-	e.em.UserMessage(text)
+	var content []msg.Block
+	if len(q.steers) != 0 {
+		content = e.steerContent(q.steers)
+	} else {
+		e.em.UserMessage(q.text)
+		content = llm.UserContent(q.text, q.attachments)
+	}
 	e.em.AgentStart()
 
 	// A child that is already halted (it, or an ancestor, is over budget) must
@@ -1116,7 +1122,6 @@ func (e *Engine) runTurn(text string, images []llm.UserImage) {
 	var result *agentloop.Result
 	var err error
 	if stop, why := e.haltedNow(); stop {
-		content := llm.UserContent(text, images)
 		var row store.Appended
 		if row, err = e.conv.AppendUser(ctx, content); err == nil {
 			e.em.publishUserRow(e.conv.ID, content, row)
@@ -1124,7 +1129,7 @@ func (e *Engine) runTurn(text string, images []llm.UserImage) {
 		}
 	} else {
 		events, sendOpts := e.events()
-		result, err = agentloop.Run(ctx, e.conv, e.tools, events, llm.UserContent(text, images), sendOpts...)
+		result, err = agentloop.Run(ctx, e.conv, e.tools, events, content, sendOpts...)
 	}
 	// Read the abort signal BEFORE releasing the context: our own cancel() would
 	// otherwise make every failure look like an abort.
@@ -1190,26 +1195,18 @@ func (e *Engine) repairAfterAbort() int {
 	return repaired
 }
 
-// requeueSteers mirrors drainSteers: it joins steers that missed the last
-// PendingUser poll into ONE requeued prompt, so a multi-line steer batch becomes
-// one extra turn, not one turn per buffered line. The entry is never a slash
-// command (see queued.command).
+// requeueSteers keeps steers that missed the last PendingUser poll in one
+// extra turn, without merging the envelopes. The batch is not a slash command.
 func (e *Engine) requeueSteers(orphanedSteers []queued) {
-	if len(orphanedSteers) > 0 {
-		var texts, ids []string
-		var images []llm.UserImage
-		for _, q := range orphanedSteers {
-			texts = append(texts, q.text)
-			ids = append(ids, q.ids...)
-			images = append(images, q.attachments...)
-		}
-		// Requeued UNACKED, carrying every id from the join: this text has not
-		// entered a turn yet, and dropping the ids here would strand those
-		// inbox rows forever — nothing downstream can retire them once the
-		// text has moved on without them. Enqueued directly rather than
-		// through HandlePromptID, which carries only one id.
-		e.enqueue(queued{ids: ids, text: strings.Join(texts, "\n"), attachments: images})
+	if len(orphanedSteers) == 0 {
+		return
 	}
+	var ids []string
+	for _, q := range orphanedSteers {
+		ids = append(ids, q.ids...)
+	}
+	// Requeue unacked. The next turn's dequeue retires every id in the batch.
+	e.enqueue(queued{ids: ids, steers: orphanedSteers})
 }
 
 // priorConversationCost fetches the list-price cost of every completed turn
@@ -1609,22 +1606,21 @@ func (e *Engine) drainSteers() []msg.Block {
 	entries := e.steerBuf
 	e.steerBuf = nil
 	e.mu.Unlock()
-	if len(entries) == 0 {
-		return nil
-	}
-	var texts, ids []string
-	var images []llm.UserImage
+	var ids []string
 	for _, q := range entries {
-		texts = append(texts, q.text)
 		ids = append(ids, q.ids...)
-		images = append(images, q.attachments...)
 	}
 	e.consume(ids)
+	return e.steerContent(entries)
+}
+
+// steerContent builds independent text blocks so live and history can classify
+// each envelope. Keep each entry's images with its text, in arrival order.
+func (e *Engine) steerContent(entries []queued) []msg.Block {
+	var blocks []msg.Block
 	for _, q := range entries {
 		e.em.UserMessage(q.text)
+		blocks = append(blocks, llm.UserContent(q.text, q.attachments)...)
 	}
-	if len(images) > 0 {
-		return llm.UserContent(strings.Join(texts, "\n"), images)
-	}
-	return llm.UserText(strings.Join(texts, "\n"))
+	return blocks
 }

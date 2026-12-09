@@ -120,7 +120,7 @@ func TestSendStepsSpawnerAppendsRenderedBlock(t *testing.T) {
 
 	frame, result, err := buildSendFrame(context.Background(), ssRunner(ssWiringPool(t, "e-target"), snaps), "", tools.SendSpec{
 		ChildID: "t-1", Message: "msg", Steps: steps,
-	})
+	}, nil)
 	c.Require().NoError(err)
 	var got map[string]string
 	c.Require().NoError(json.Unmarshal(frame, &got))
@@ -131,7 +131,7 @@ func TestSendStepsSpawnerAppendsRenderedBlock(t *testing.T) {
 
 func TestSendStepsNoStepsLeavesFrameUntouched(t *testing.T) {
 	c := assert.NewCollecting(t)
-	frame, result, err := buildSendFrame(context.Background(), nil, "", tools.SendSpec{ChildID: "t-1", Message: "msg"})
+	frame, result, err := buildSendFrame(context.Background(), nil, "", tools.SendSpec{ChildID: "t-1", Message: "msg"}, nil)
 	c.Require().NoError(err)
 	var got map[string]string
 	c.Require().NoError(json.Unmarshal(frame, &got))

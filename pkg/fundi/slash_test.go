@@ -110,8 +110,8 @@ func TestSlashSteerTextIsNotACommand(t *testing.T) {
 	c.Empty(boundaryTriggers(sink), "a steer must never clear or compact")
 }
 
-// Orphaned steers are rejoined into one requeued prompt; that join must not be
-// interpreted as a command either.
+// Orphaned steers share one requeued turn, which must not be interpreted as
+// a command either.
 func TestSlashRequeuedSteersAreNotCommands(t *testing.T) {
 	c := assert.NewCollecting(t)
 	eng, _ := newTestEngineWithConfig(t, fakeToolSet{}, scriptedSender(t), nil)
@@ -119,8 +119,8 @@ func TestSlashRequeuedSteersAreNotCommands(t *testing.T) {
 	eng.mu.Lock()
 	defer eng.mu.Unlock()
 	c.Require().Len(eng.pending, 1, "pending after requeue")
-	c.False(eng.pending[0].command, "a rejoined steer batch is not a command")
-	c.EqDeep([]string{"a", "b"}, eng.pending[0].ids, "ids of every joined steer")
+	c.False(eng.pending[0].command, "a requeued steer batch is not a command")
+	c.EqDeep([]string{"a", "b"}, eng.pending[0].ids, "ids of every requeued steer")
 }
 
 // A prompt carrying attachments is a literal turn, never a command.

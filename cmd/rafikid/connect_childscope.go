@@ -11,23 +11,23 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/server"
 )
 
-// This file is the child credential's subtree authority for the Connect
+// This file is the child credential's target authority for the Connect
 // childScoped verbs — the handler-layer half of the policy gate
 // (connect_policy.go), which admits a ProvenanceChildToken caller on those
-// nine procedures but cannot see a target child id in a procedure name.
+// procedures but cannot see a target child id in a procedure name.
 //
 // The design is the fundi runtime's, transplanted one layer out:
 // controllerSpawner (agent_spawner.go) closes over ONE self id and reads the
 // stored parent chain for every authority decision, so a tool argument can
 // never widen it. Here the self id is closed over per REQUEST instead of per
 // tool binding, taken from the credential the mount's identity interceptor
-// resolved — never from a wire field — and every target check walks the same
-// childstore.IsDescendant chain. A caller that widens its own scope has to
-// forge stored state, not an argument.
+// resolved — never from a wire field. Target checks use the stored parent
+// chain, or the read boundary for reads and agent messages.
 
 // childScope implements connectapi.ChildScope for one per-child credential.
 type childScope struct {
@@ -57,6 +57,20 @@ func (s childScope) Authorize(target string) error {
 	return nil
 }
 
+func (s childScope) AuthorizeSend(target string, mode inbox.Mode, steps []protocol.SendStep) (bool, error) {
+	if !s.c.sendsAsAgent(s.childID) {
+		return false, s.Authorize(target)
+	}
+	if err := s.c.authorizeAgentSend(s.childID, target, mode, steps); err != nil {
+		return false, connectapi.ConnectErr(err)
+	}
+	return true, nil
+}
+
+func (s childScope) AgentMessage(text string) (string, error) {
+	return s.c.agentMessageText(s.childID, text)
+}
+
 // Subtree is controllerSpawner.List rendered as the summaries ListChildren
 // maps onto the wire: the caller's descendants only, statuses-filtered, cost
 // rollup and the SnapshotToSummary mapping shared with the operator list.
@@ -68,7 +82,7 @@ func (s childScope) Subtree(statuses []string) []protocol.ChildSummary {
 // AuthorizeRead is Authorize's read-side sibling: the same empty-id guard and
 // the same refusal shape, but the predicate is canReadChild — the caller's
 // subtree OR its owner's children — because reading another agent widens to the
-// owner while acting stays on the tree. A vanished caller refuses everything:
+// owner without widening lifecycle authority. A vanished caller refuses everything:
 // canReadChild resolves no owner for an id with no row, so only the (also
 // empty) subtree arm could ever admit, and IsDescendant demands a stored
 // ancestor.

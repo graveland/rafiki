@@ -2,6 +2,7 @@ package eventconv_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -516,4 +517,90 @@ func TestWorkerSilenceInjectedKindSurvivesHistorySplit(t *testing.T) {
 	ck.Eq("worker-silence", user.GetInjected()[0].GetInjectedKind())
 	ck.Eq("No model output observed", user.GetInjected()[0].GetText().GetText())
 	ck.Eq("worker silence", inject.Label(inject.KindWorkerSilence))
+}
+
+// A rafiki message can appear in a Claude reminder appended to a text block
+// or to a tool result. Its attribution survives either relay shape, but the
+// ordinary operator relay is still content.
+func TestUserMessageFromClassifiesRelayedAgentMessage(t *testing.T) {
+	const operator = "Reply with exactly one word: also"
+	const lead = "(Bash completed with no output)"
+	const body = "from Sender (c_sender): body\n  continuation"
+	wrap, err := inject.Render(inject.KindMessage, body)
+	assert.NewAborting(t).NoError(err)
+	for _, shape := range []string{"tool-result", "appended-text", "standalone-text"} {
+		for _, isAgent := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/agent=%t", shape, isAgent), func(t *testing.T) {
+				ck := assert.NewAborting(t)
+				text := relayRecorded
+				if shape == "standalone-text" {
+					text = relayOnly
+				}
+				if isAgent {
+					text = strings.Replace(text, operator, wrap, 1)
+				}
+				var block msg.Block = msg.Text{Text: text}
+				if shape == "tool-result" {
+					block = msg.ToolResult{ToolUseID: "toolu_fixture", Content: []msg.Block{msg.Text{Text: text}}}
+				}
+				um := eventconv.UserMessageFrom(conv.OriginClaudeCode, msg.Message{Role: msg.User, Content: []msg.Block{block}})
+				content := um.GetContent()
+				if shape != "standalone-text" {
+					ck.True(len(content) > 0, "leading content survives")
+					if shape == "tool-result" {
+						ck.Eq(lead, content[0].GetToolResult().GetContent()[0].GetText().GetText())
+					} else {
+						ck.Eq(lead, content[0].GetText().GetText())
+					}
+					content = content[1:]
+				}
+				if !isAgent {
+					ck.Empty(um.GetInjected())
+					ck.Len(content, 1)
+					ck.Eq(operator, content[0].GetText().GetText())
+					ck.Eq(int32(0), content[0].GetIndex())
+					return
+				}
+				ck.Empty(content)
+				injected := um.GetInjected()
+				ck.Len(injected, 1)
+				ck.Eq(int32(0), injected[0].GetIndex())
+				ck.Eq("message", injected[0].GetInjectedKind())
+				ck.Eq(body, injected[0].GetText().GetText())
+			})
+		}
+	}
+}
+
+// Constructed from the recognized single-reminder fixtures, not a capture of
+// Claude receiving multiple sends. A boundary between blocks is unambiguous.
+func TestUserMessageFromMultipleClaudeRelayBlocks(t *testing.T) {
+	ck := assert.NewAborting(t)
+	relay := func(body string) string {
+		return strings.Replace(relayOnly, "Reply with exactly one word: also", body, 1)
+	}
+	const a = "from A (c_a): one"
+	const b = "from B (c_b): two"
+	first, err := inject.Render(inject.KindMessage, a)
+	ck.NoError(err)
+	second, err := inject.Render(inject.KindMessage, b)
+	ck.NoError(err)
+	blocks := []msg.Block{
+		msg.ToolResult{ToolUseID: "toolu_fixture", Content: []msg.Block{msg.Text{Text: "output\n\n" + relay(first)}}},
+		msg.Text{Text: relay("operator text")},
+		msg.Text{Text: relay(second)},
+	}
+	got := eventconv.UserMessageFrom(conv.OriginClaudeCode, msg.Message{Role: msg.User, Content: blocks})
+	ck.Len(got.GetContent(), 2)
+	ck.Eq("output", got.GetContent()[0].GetToolResult().GetContent()[0].GetText().GetText())
+	ck.Eq(int32(1), got.GetContent()[1].GetIndex())
+	ck.Eq("operator text", got.GetContent()[1].GetText().GetText())
+	ck.Len(got.GetInjected(), 2)
+	for i, body := range []string{a, b} {
+		cb := got.GetInjected()[i]
+		ck.Eq("message", cb.GetInjectedKind())
+		ck.Eq(int32(i*2), cb.GetIndex())
+		ck.Eq(body, cb.GetText().GetText())
+	}
+	ck.Eq("output\n\n"+relay(first), blocks[0].(msg.ToolResult).Content[0].(msg.Text).Text, "stored content is untouched")
 }

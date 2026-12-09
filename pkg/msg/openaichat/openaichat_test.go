@@ -504,8 +504,7 @@ func mustJSON(c *assert.C, v any) string {
 
 // TestInjectedTextIsNotedInChatCompletions pins the note this dialect has no
 // harness convention for: a marked block is prefixed with InjectedTextNote, and
-// text already in the message is separated from it by a newline so the note
-// cannot run on from the user's own words. Unmarked text is unchanged.
+// adjacent user text is separated by a newline in the flattened wire string.
 func TestInjectedTextIsNotedInChatCompletions(t *testing.T) {
 	c := assert.NewAborting(t)
 
@@ -517,7 +516,7 @@ func TestInjectedTextIsNotedInChatCompletions(t *testing.T) {
 		{
 			name:    "marked first",
 			content: []msg.Block{msg.Text{Text: "R", Injected: true}, msg.Text{Text: "hi"}},
-			want:    msg.InjectedTextNote + "R" + "hi",
+			want:    msg.InjectedTextNote + "R\nhi",
 		},
 		{
 			name:    "marked after user text",
@@ -525,9 +524,18 @@ func TestInjectedTextIsNotedInChatCompletions(t *testing.T) {
 			want:    "hi\n" + msg.InjectedTextNote + "R",
 		},
 		{
-			name:    "unmarked",
-			content: []msg.Block{msg.Text{Text: "R"}, msg.Text{Text: "hi"}},
-			want:    "Rhi",
+			name:    "single block stays byte-identical",
+			content: []msg.Block{msg.Text{Text: " R\nhi "}},
+			want:    " R\nhi ",
+		},
+		{
+			name: "buffered operator and agent steers",
+			content: []msg.Block{
+				msg.Text{Text: "fix A"}, msg.Text{}, msg.Text{Text: "also B"},
+				msg.Text{Text: "agent message", Injected: true},
+				msg.Image{MediaType: "image/png", Data: []byte("dropped")}, msg.Text{Text: "also C"},
+			},
+			want: "fix A\nalso B\n" + msg.InjectedTextNote + "agent message\nalso C",
 		},
 	} {
 		req := &msg.Request{

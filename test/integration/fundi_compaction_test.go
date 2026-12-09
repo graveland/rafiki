@@ -829,12 +829,18 @@ func rowKindAt(t *testing.T, dsn, conversationID string, ordinal int) string {
 // pre-fill reads through the executor's read tool, so the child needs one.
 func startLocalExecutor(t *testing.T, d *daemon, dsn, root string) {
 	t.Helper()
+	startLocalExecutorWith(t, d, dsn, root, "", nil, nil)
+}
+
+func startLocalExecutorWith(t *testing.T, d *daemon, dsn, root, ownerID string, extraArgs, extraEnv []string) {
+	t.Helper()
 	c := assert.NewAborting(t)
 
 	pool := openPool(t, dsn)
 	store := executorsdb.NewPostgresStore(pool)
 	token, err := store.MintToken(context.Background(), executors.NewToken{
 		Labels:        map[string]string{"machine": "compaction-local"},
+		OwnerUserID:   ownerID,
 		Isolation:     "none",
 		WorkspaceMode: "pinned",
 		ExpiresAt:     time.Now().Add(time.Hour),
@@ -845,12 +851,13 @@ func startLocalExecutor(t *testing.T, d *daemon, dsn, root string) {
 	execSock := filepath.Join(d.homeDir, "rafiki", "executor.sock")
 	home := t.TempDir()
 	cred := filepath.Join(t.TempDir(), "cred")
-	cmd := exec.Command(cliBinary(), "executor", "serve",
+	args := []string{"executor", "serve",
 		"--connect-socket", execSock,
 		"--enroll-token", token,
 		"--credential-file", cred,
 		"--root", root,
-	)
+	}
+	cmd := exec.Command(cliBinary(), append(args, extraArgs...)...)
 	cmd.Env = subprocessEnv(
 		"HOME="+home,
 		"XDG_RUNTIME_DIR="+home,
@@ -858,6 +865,7 @@ func startLocalExecutor(t *testing.T, d *daemon, dsn, root string) {
 		"XDG_DATA_HOME="+home,
 		"XDG_CONFIG_HOME="+home,
 	)
+	cmd.Env = append(cmd.Env, extraEnv...)
 	stderr := &stderrBuf{}
 	cmd.Stderr = stderr
 	c.NoError(cmd.Start(), "start local executor")

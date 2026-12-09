@@ -83,6 +83,11 @@ const (
 	// shows it collapsed.
 	KindCompactionSummary Kind = "compaction-summary"
 
+	// KindMessage is a message one agent sent another with agent_send. The body
+	// names the sender, so the recipient can tell a peer from its operator and
+	// reply.
+	KindMessage Kind = "message"
+
 	// KindNotification is the FAMILY a third-party notification belongs to.
 	// Notifications are emitted under NotificationPrefix + their source
 	// ("notify:github"), because the source is also the coalescing group, so

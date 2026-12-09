@@ -154,7 +154,8 @@ func (s *userSpawner) Send(ctx context.Context, spec tools.SendSpec) (tools.Send
 	if _, ok := s.c.st.Get(spec.ChildID); !ok {
 		return tools.SendResult{}, fmt.Errorf("agent %s is not registered", spec.ChildID)
 	}
-	frame, result, err := buildSendFrame(ctx, s.steps(), "", spec)
+	spec.Steps = defaultSendSites(spec.Steps, protocol.StepSiteChild)
+	frame, result, err := buildSendFrame(ctx, s.steps(), "", spec, nil)
 	if err != nil {
 		return tools.SendResult{}, err
 	}

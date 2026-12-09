@@ -206,7 +206,8 @@ func translateAssistant(m msg.Message) ([]chatMessage, error) {
 }
 
 // translateUser produces one role:"tool" message per tool_result block plus, if
-// the message carries text, one user message. Tool messages come FIRST
+// the message carries text, one user message with its text blocks separated
+// by newlines. Tool messages come FIRST
 // regardless of block order: Chat Completions requires every role:"tool"
 // message to directly follow the assistant message whose tool_calls it answers,
 // and a user message sandwiched between them is an API error.
@@ -221,10 +222,13 @@ func translateUser(m msg.Message) ([]chatMessage, error) {
 	for _, b := range m.Content {
 		switch t := b.(type) {
 		case msg.Text:
+			if t.Text == "" && !t.Injected {
+				continue
+			}
+			if text.Len() > 0 {
+				text.WriteByte('\n')
+			}
 			if t.Injected {
-				if text.Len() > 0 {
-					text.WriteString("\n")
-				}
 				text.WriteString(msg.InjectedTextNote)
 			}
 			text.WriteString(t.Text)

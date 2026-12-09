@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package integration_test
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/multigres/testkit/assert"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+)
+
+func peerSendClient(d *daemon) rafikiv1connect.ControlClient {
+	return rafikiv1connect.NewControlClient(&http.Client{Transport: epochTransport{base: http.DefaultTransport}}, d.proxyURL)
+}
+
+func peerSend(ctx context.Context, client rafikiv1connect.ControlClient, token, target, text string, mode rafikiv1.SendMode, images ...*rafikiv1.ImageBlock) error {
+	blocks := []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: text}}}}
+	for _, image := range images {
+		blocks = append(blocks, &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_Image{Image: image}})
+	}
+	_, err := client.Send(ctx, authorize(token, connect.NewRequest(&rafikiv1.SendRequest{
+		ChildId: target, Mode: mode, Blocks: blocks,
+	})))
+	return err
+}
+
+func waitPeerMessage(t *testing.T, ctx context.Context, client rafikiv1connect.ControlClient, token, target, want, kind string) *rafikiv1.UserMessage {
+	t.Helper()
+	ticker := time.NewTicker(40 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		events, err := ownerScopedHistory(ctx, client, token, target)
+		if err == nil {
+			for _, ev := range events {
+				user := ev.GetUserMessage()
+				if user == nil {
+					continue
+				}
+				blocks := user.GetContent()
+				if kind != "" {
+					blocks = user.GetInjected()
+				}
+				for _, b := range blocks {
+					if b.GetInjectedKind() == kind && b.GetText().GetText() == want {
+						return user
+					}
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("message for %s: want kind %q and exact %d-byte body; last history error %v", target, kind, len(want), err)
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func peerSendImage(t *testing.T) *rafikiv1.ImageBlock {
+	t.Helper()
+	// A real, small PNG avoids triggering resize, so every hop must preserve the bytes.
+	data, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+	assert.NewAborting(t).NoError(err)
+	return &rafikiv1.ImageBlock{MediaType: "image/png", Data: data}
+}
+
+func assertPeerHistoryImage(t *testing.T, user *rafikiv1.UserMessage, want *rafikiv1.ImageBlock) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	var images []*rafikiv1.ImageBlock
+	for _, block := range user.GetContent() {
+		if img := block.GetImage(); img != nil {
+			images = append(images, img)
+		}
+	}
+	for _, block := range user.GetInjected() {
+		ck.Nil(block.GetImage(), "history must not attribute images by adjacent text")
+	}
+	ck.Len(images, 1, "history must carry the image beside the matching message")
+	ck.Eq(want.GetMediaType(), images[0].GetMediaType())
+	ck.EqDiff(want.GetData(), images[0].GetData())
+}
+
+func TestAgentSendPeerSiblingReceivesAttributedMessage(t *testing.T) {
+	t.Parallel()
+	d, dumps := agentNoteDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	client := peerSendClient(d)
+	token := d.createMCPUser(t)
+	const name = `c_display "lead"`
+	const display = `c_display \u0022lead\u0022`
+	a, credential := ownerScopedCredentialChild(t, d, dumps, token, name)
+	b := ownerScopedSpawnFundi(t, ctx, client, token, "send-peer-b")
+	text := uniqueMarker("peer") + " quick update"
+	assert.NewAborting(t).NoError(peerSend(ctx, client, credential, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT))
+	waitPeerMessage(t, ctx, client, token, b, fmt.Sprintf(`from %s ("%s"): %s`, a, display, text), "message")
+
+	// The same child credential and sibling also go through the mounted MCP
+	// face, whose sender binding must agree with the Connect scope.
+	mcpText := uniqueMarker("peer-mcp") + " same sender through MCP"
+	sess := mcpConnect(t, d.proxyURL, credential)
+	mcpOK(t, sess, "agent_send", map[string]any{"agent": b, "message": mcpText})
+	waitPeerMessage(t, ctx, client, token, b, fmt.Sprintf(`from %s ("%s"): %s`, a, display, mcpText), "message")
+}
+
+func TestAgentSendPeerMCPStepsOnly(t *testing.T) {
+	t.Parallel()
+	d, dumps := agentNoteDaemon(t, "RAFIKI_EXECUTORS_ENABLED=1", "RAFIKI_CONTROL_LISTEN=")
+	dsn := os.Getenv("RAFIKI_TEST_DSN")
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	ck := assert.NewAborting(t)
+	senderDir := t.TempDir()
+	bin := t.TempDir()
+	ck.NoError(os.Symlink(fakeClaudeBin(t), filepath.Join(bin, "claude")))
+	pool := openPool(t, dsn)
+	t.Cleanup(pool.Close)
+	owner, token := createRecallUser(t, pool, "send-mcp-steps-"+nextDaemonID(), false)
+	startLocalExecutorWith(t, d, dsn, senderDir, owner, []string{"--launch", "claude"}, []string{
+		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"FAKE_CLAUDE_DIR=" + dumps,
+	})
+	const name = "send-mcp-steps-a"
+	const file = "report.md"
+	marker := uniqueMarker("mcp-step-output")
+	ck.NoError(os.WriteFile(filepath.Join(senderDir, file), []byte(marker+"\n"), 0o600))
+	spawned := mcpOK(t, mcpConnect(t, d.proxyURL, token), "agent_spawn", map[string]any{
+		"name": name, "kind": "claude", "model": "anthropic/sonnet-latest", "cwd": senderDir,
+		"prompt": "Integration-test filler; the fake Claude child never answers it.",
+	})
+	sender := mcpFirstAgentID(t, spawned)
+	ck.NotEq("", sender, "agent_spawn returned no child ID")
+	credential := waitClaudeDump(t, d, dumps, sender).envValue("RAFIKI_MCP_TOKEN")
+	client := peerSendClient(d)
+	target := ownerScopedSpawnFundi(t, ctx, client, token, "send-mcp-steps-b")
+
+	// No message or where field: the mounted child tool must accept steps
+	// alone and run the relative read in the sender's workspace by default.
+	result := mcpOK(t, mcpConnect(t, d.proxyURL, credential), "agent_send", map[string]any{
+		"agent": target,
+		"steps": []map[string]any{{"read": map[string]any{"path": file}, "echo": true}},
+	})
+	ck.StrContains(result, "delivered to "+target)
+	ck.StrContains(result, "step 1 read (sender): ok,")
+	ck.StrContains(result, marker)
+
+	// Check the actual mode in the inbox, not an inference from the envelope.
+	var mode, body string
+	ck.NoError(pool.QueryRow(ctx, `SELECT mode, body FROM conversations.agent_inbox
+		WHERE child_id = $1 AND source = ''`, target).Scan(&mode, &body))
+	ck.Eq("steer", mode)
+	prefix := fmt.Sprintf("<rafiki-event source=\"message\">\nfrom %s (%q): ", sender, name)
+	attributed, ok := strings.CutPrefix(body, prefix)
+	ck.True(ok, "wrong sender envelope in %q", body)
+	attributed, ok = strings.CutSuffix(attributed, "\n</rafiki-event>")
+	ck.True(ok, "missing closing envelope in %q", body)
+	ck.True(strings.HasPrefix(attributed, "[rafiki steps "), "expected rendered steps alone, got %q", attributed)
+	ck.StrContains(attributed, " 1 read (sender): "+file+" ===\n")
+	ck.StrContains(attributed, fmt.Sprintf("%6d\t%s\n", 1, marker))
+	waitPeerMessage(t, ctx, client, token, target, fmt.Sprintf("from %s (%q): %s", sender, name, attributed), "message")
+}
+
+func TestAgentSendPeerLargeMessageIsUntruncated(t *testing.T) {
+	t.Parallel()
+	d, dumps := agentNoteDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	client := peerSendClient(d)
+	token := d.createMCPUser(t)
+	const name = "send-large-a"
+	a, credential := ownerScopedCredentialChild(t, d, dumps, token, name)
+	b := ownerScopedSpawnFundi(t, ctx, client, token, "send-large-b")
+	text := strings.Repeat("0123456789abcdef", 1280)
+	assert.NewAborting(t).NoError(peerSend(ctx, client, credential, b, text, rafikiv1.SendMode_SEND_MODE_STEER))
+	waitPeerMessage(t, ctx, client, token, b, fmt.Sprintf("from %s (%q): %s", a, name, text), "message")
+}
+
+func TestAgentSendPeerUserCredentialStaysPlain(t *testing.T) {
+	t.Parallel()
+	d, _ := agentNoteDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	client := peerSendClient(d)
+	token := d.createMCPUser(t)
+	b := ownerScopedSpawnFundi(t, ctx, client, token, "send-user-b")
+	text := uniqueMarker("operator") + " operator text"
+	image := peerSendImage(t)
+	assert.NewAborting(t).NoError(peerSend(ctx, client, token, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT, image))
+	assertPeerHistoryImage(t, waitPeerMessage(t, ctx, client, token, b, text, ""), image)
+}
+
+func TestAgentSendPeerRefusesAbortAndForeign(t *testing.T) {
+	t.Parallel()
+	dsn := os.Getenv("RAFIKI_TEST_DSN")
+	if dsn == "" {
+		t.Skip("RAFIKI_TEST_DSN not set")
+	}
+	d, dumps := agentNoteDaemon(t)
+	pool := openPool(t, dsn)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	client := peerSendClient(d)
+	token := d.createMCPUser(t)
+	sender, credential := ownerScopedCredentialChild(t, d, dumps, token, "send-refuse-a")
+	sibling := ownerScopedSpawnFundi(t, ctx, client, token, "send-refuse-b")
+	_, otherToken := createRecallUser(t, pool, "send-other-"+nextDaemonID(), false)
+	foreign := ownerScopedSpawnFundi(t, ctx, client, otherToken, "send-refuse-foreign")
+	unknown := "c_missing_" + nextDaemonID()
+	ck := assert.NewAborting(t)
+	err := peerSend(ctx, client, credential, sibling, "", rafikiv1.SendMode_SEND_MODE_ABORT)
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+	ck.Eq("an agent may not abort another agent; send it a message instead", err.(*connect.Error).Message())
+	foreignErr := peerSend(ctx, client, credential, foreign, "m", rafikiv1.SendMode_SEND_MODE_PROMPT)
+	unknownErr := peerSend(ctx, client, credential, unknown, "m", rafikiv1.SendMode_SEND_MODE_PROMPT)
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(foreignErr))
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(unknownErr))
+	ck.Eq(strings.ReplaceAll(foreignErr.Error(), foreign, unknown), unknownErr.Error())
+	ownerless := ownerScopedSpawnFundi(t, ctx, d.connectClient(), "", "send-refuse-ownerless")
+	ck.Eq("", agentNoteOwner(t, pool, ownerless))
+	for _, id := range []string{foreign, unknown, ownerless} {
+		want := strings.ReplaceAll(foreignErr.Error(), foreign, id)
+		ck.Eq(want, peerSend(ctx, client, credential, id, "", rafikiv1.SendMode_SEND_MODE_PROMPT).Error())
+	}
+	err = peerSend(ctx, client, credential, sibling, "", rafikiv1.SendMode_SEND_MODE_PROMPT)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+	ck.Eq("message is required", err.(*connect.Error).Message())
+	_, err = client.Send(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SendRequest{ChildId: sibling, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Steps: []*rafikiv1.SendStep{{Where: rafikiv1.StepSite_STEP_SITE_CHILD, Kind: &rafikiv1.SendStep_Read{Read: &rafikiv1.ReadStep{Path: "report.md"}}}}})))
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+	ck.Eq("a where=child step runs in the target agent's workspace; an agent may only use where=sender steps", err.(*connect.Error).Message())
+	sess := mcpConnect(t, d.proxyURL, credential)
+	// Steps-only requests reach the same scope checks, not the runner.
+	read := &rafikiv1.SendStep{Where: rafikiv1.StepSite_STEP_SITE_SENDER, Kind: &rafikiv1.SendStep_Read{Read: &rafikiv1.ReadStep{Path: "report.md"}}}
+	_, err = client.Send(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SendRequest{
+		ChildId: foreign, Mode: rafikiv1.SendMode_SEND_MODE_STEER, Steps: []*rafikiv1.SendStep{read},
+	})))
+	ck.Eq(foreignErr.Error(), err.Error())
+	toolSteps := []map[string]any{{"read": map[string]any{"path": "report.md"}}}
+	res, text := mcpCallTool(t, sess, "agent_send", map[string]any{"agent": foreign, "steps": toolSteps})
+	ck.True(res.IsError)
+	ck.Eq("agent_send: "+foreignErr.(*connect.Error).Message(), text)
+	for _, id := range []string{foreign, unknown, ownerless, sender} {
+		res, text := mcpCallTool(t, sess, "agent_send", map[string]any{"agent": id, "message": "hello"})
+		ck.True(res.IsError, "MCP send to %s succeeded: %s", id, text)
+		if id == sender {
+			ck.Eq("agent_send: an agent cannot send a message to itself", text)
+		} else {
+			ck.Eq("agent_send: "+strings.ReplaceAll(foreignErr.(*connect.Error).Message(), foreign, id), text)
+		}
+	}
+
+	ck.Empty(agentNoteInboxRows(t, pool, sibling, foreign, unknown, ownerless), "refusals must not queue anything")
+}
+
+// The first response is a tool call, not a final answer. The second request
+// must contain both its result and the incoming steer; the test holds that
+// response as well, so the turn cannot already have ended when we inspect it.
+func TestAgentSendPeerMidTurnTargetGetsItInTheTurn(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	type arrival struct {
+		number int32
+		body   string
+	}
+	arrived := make(chan arrival, 4)
+	releaseFirst, releaseSecond := make(chan struct{}), make(chan struct{})
+	firstOnce, secondOnce := sync.Once{}, sync.Once{}
+	first := func() { firstOnce.Do(func() { close(releaseFirst) }) }
+	second := func() { secondOnce.Do(func() { close(releaseSecond) }) }
+	var n atomic.Int32
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "bad request", 400)
+			return
+		}
+		call := n.Add(1)
+		if call <= 2 {
+			arrived <- arrival{call, string(body)}
+		}
+		block := `{"type":"text","text":"done"}`
+		stop := "end_turn"
+		var release <-chan struct{} = releaseSecond
+		if call == 1 {
+			release = releaseFirst
+			block = `{"type":"tool_use","id":"toolu_peer_fixture","name":"agent_list","input":{}}`
+			stop = "tool_use"
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		case <-ctx.Done():
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_peer_%d\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mini\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n", call)
+		_, _ = fmt.Fprintf(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":%s}\n\n", block)
+		_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+		_, _ = fmt.Fprintf(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":%q},\"usage\":{\"output_tokens\":5}}\n\n", stop)
+		_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	t.Cleanup(fake.Close)
+	d, dumps := agentNoteDaemon(t, "RAFIKI_PROVIDERS="+writeFakeSSEProviders(t, fake.URL))
+	t.Cleanup(first)
+	t.Cleanup(second)
+	client := peerSendClient(d)
+	token := d.createMCPUser(t)
+	const name = "send-busy-a"
+	a, credential := ownerScopedCredentialChild(t, d, dumps, token, name)
+	b := agentNoteFundi(t, ctx, client, token, "send-busy-b", "fakellm/mini")
+	ck := assert.NewAborting(t)
+	waitArrival := func() arrival {
+		select {
+		case req := <-arrived:
+			return req
+		case <-ctx.Done():
+			t.Fatalf("upstream request did not arrive\nstderr:\n%s", d.stderr.tail(4000))
+			return arrival{}
+		}
+	}
+	ck.NoError(peerSend(ctx, client, token, b, "start work", rafikiv1.SendMode_SEND_MODE_PROMPT))
+	ck.Eq(int32(1), waitArrival().number)
+	text := uniqueMarker("midturn") + " add this to the ongoing turn"
+	image := peerSendImage(t)
+	ck.NoError(peerSend(ctx, client, credential, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT, image))
+	first()
+	req := waitArrival()
+	ck.Eq(int32(2), req.number)
+	// Decode the actual Anthropic request. Look for independent image and
+	// attributed text blocks in its LAST user message, not incidental text in
+	// an earlier prompt or in the tool result.
+	var wire struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	ck.NoError(json.Unmarshal([]byte(req.body), &wire))
+	ck.True(len(wire.Messages) > 0, "second request carried no messages")
+	last := wire.Messages[len(wire.Messages)-1]
+	ck.Eq("user", last.Role)
+	var blocks []struct {
+		Type      string `json:"type"`
+		Text      string `json:"text"`
+		ToolUseID string `json:"tool_use_id"`
+		Source    struct {
+			MediaType string `json:"media_type"`
+			Data      []byte `json:"data"`
+		} `json:"source"`
+	}
+	ck.NoError(json.Unmarshal(last.Content, &blocks))
+	ck.Len(blocks, 3, "the next LLM request needs a tool result, image and attributed text")
+	ck.Eq("tool_result", blocks[0].Type)
+	ck.Eq("toolu_peer_fixture", blocks[0].ToolUseID, "the next request continues the same turn's tool call")
+	ck.Eq("image", blocks[1].Type)
+	ck.Eq(image.GetMediaType(), blocks[1].Source.MediaType)
+	ck.EqDiff(image.GetData(), blocks[1].Source.Data)
+	want := fmt.Sprintf("from %s (%q): %s", a, name, text)
+	ck.Eq("text", blocks[2].Type)
+	ck.StrContains(blocks[2].Text, want, "the next LLM request must include the attributed steer")
+	second()
+	assertPeerHistoryImage(t, waitPeerMessage(t, ctx, client, token, b, want, "message"), image)
+}
+
+func TestAgentSendPeerImageOnly(t *testing.T) {
+	t.Parallel()
+	d, dumps := agentNoteDaemon(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	client := peerSendClient(d)
+	token := d.createMCPUser(t)
+	const name = "image-only-a"
+	a, credential := ownerScopedCredentialChild(t, d, dumps, token, name)
+	target := ownerScopedSpawnFundi(t, ctx, client, token, "image-only-b")
+	image := peerSendImage(t)
+	// No text block at all.
+	_, err := client.Send(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SendRequest{ChildId: target, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Blocks: []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Image{Image: image}}}})))
+	assert.NewAborting(t).NoError(err)
+	assertPeerHistoryImage(t, waitPeerMessage(t, ctx, client, token, target, fmt.Sprintf("from %s (%q): ", a, name), "message"), image)
+}
+
+func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
+	t.Parallel()
+	if _, err := lookPython3(); err != nil {
+		t.Skip("python3 not available")
+	}
+	d, dumps := agentNoteDaemon(t)
+	token, configDir := scriptUser(t, d)
+	putPymodule(t, d, configDir, "agent_receive_probe", scriptSleeperCode)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	client := peerSendClient(d)
+	const name = "script-parent"
+	sender, credential := ownerScopedCredentialChild(t, d, dumps, token, name)
+	const peerName = "script-peer"
+	peer, peerCredential := ownerScopedCredentialChild(t, d, dumps, token, peerName)
+	c := assert.NewAborting(t)
+	resp, err := client.Spawn(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SpawnRequest{
+		Cwd: t.TempDir(), Kind: "script", Script: &rafikiv1.SpawnRequest_ScriptSpec{Repo: "local", Script: "agent_receive_probe"},
+	})))
+	c.NoError(err)
+	id := resp.Msg.GetChildId()
+	err = peerSend(ctx, client, credential, id, "", rafikiv1.SendMode_SEND_MODE_ABORT)
+	c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "an agent cannot abort even its own descendant")
+	c.Eq("an agent may not abort another agent; send it a message instead", err.(*connect.Error).Message())
+	const body = `{"op":"go"}`
+	want := make(map[string]string)
+	for _, from := range []struct{ id, name, token string }{{sender, name, credential}, {peer, peerName, peerCredential}} {
+		sent, err := client.Send(ctx, authorize(from.token, connect.NewRequest(&rafikiv1.SendRequest{
+			ChildId: id, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT,
+			Blocks: []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: body}}}},
+		})))
+		c.NoError(err)
+		want[sent.Msg.GetMessageId()] = fmt.Sprintf("<rafiki-event source=\"message\">\nfrom %s (%q): %s\n</rafiki-event>", from.id, from.name, body)
+	}
+	c.Len(want, 2, "parent and non-ancestor peer sends must have distinct ids")
+	socket := scriptSocketPath(d, id)
+	for {
+		if _, err := os.Stat(socket); err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("script socket %s did not appear: %s", socket, d.stderr.tail(4000))
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	stream, err := childConnectClient(t, socket).Receive(ctx, connect.NewRequest(&rafikiv1.ReceiveRequest{}))
+	c.NoError(err)
+	defer func() { _ = stream.Close() }()
+	for stream.Receive() {
+		got := stream.Msg().GetText()
+		if got == nil {
+			continue
+		}
+		c.Len(got.GetMessageIds(), 1)
+		messageID := got.GetMessageIds()[0]
+		text, ok := want[messageID]
+		c.True(ok, "unexpected inbox id %s", messageID)
+		c.Eq(rafikiv1.SendMode_SEND_MODE_STEER, got.GetMode())
+		c.Eq(text, got.GetText())
+		delete(want, messageID)
+		if len(want) == 0 {
+			return
+		}
+	}
+	t.Fatalf("Receive ended with %d expected messages missing: %v", len(want), stream.Err())
+}

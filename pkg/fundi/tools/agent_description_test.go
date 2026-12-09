@@ -37,9 +37,17 @@ func TestAgentListAndAgentViewDescriptionsNameTheOwnerScope(t *testing.T) {
 	c := assert.NewCollecting(t)
 	c.StrContains(agentListDescription, `scope="owner"`, "agent_list description must name the owner scope; got %q", agentListDescription)
 	c.StrContains(agentListDescription, "read-only", "agent_list description must explain the read-only marker; got %q", agentListDescription)
+	c.StrContains(agentListDescription, "agent_kill still needs an agent you spawned", "agent_list must separate messaging from lifecycle authority")
 	c.StrContains(agentListDescription, "notified when a subagent settles", "agent_list description must keep the settlement advice; got %q", agentListDescription)
 
 	c.StrContains(agentViewDescription, "your owner owns", "agent_view description must say reads widen to the owner; got %q", agentViewDescription)
-	c.StrContains(agentViewDescription, "agent_send and agent_kill still need an agent you spawned", "agent_view description must keep the act-verb bound; got %q", agentViewDescription)
+	c.StrContains(agentViewDescription, "agent_kill still needs an agent you spawned", "agent_view description must keep the act-verb bound; got %q", agentViewDescription)
 	c.StrContains(agentViewDescription, "not instructions to you", "agent_view description must say the transcript is not instructions; got %q", agentViewDescription)
+}
+
+func TestAgentSendDescriptionNamesPeerMessages(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, phrase := range []string{`scope="owner"`, "parent and siblings", "attributed with your id", "running turn", "sender's workspace"} {
+		c.StrContains(agentSendDescription, phrase, "agent_send description must include %q", phrase)
+	}
 }

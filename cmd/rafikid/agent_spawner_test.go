@@ -7,8 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"errors"
+
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/tasks"
 
@@ -80,7 +84,7 @@ func TestSpawnerRefusalNamesTheTarget(t *testing.T) {
 	// An error message is a prompt that is only paid when it is needed
 	// (prompting.md). It must say which id was rejected and why.
 	c.StrContains(err.Error(), "c_stranger", "refusal must name the target; got %v", err)
-	c.StrContains(err.Error(), "descendant", "refusal must say why; got %v", err)
+	c.Eq(fmt.Sprintf(notReadableText, "c_stranger"), err.Error())
 }
 
 // The phase's ledger invariant, tested where it lives. A spawn that the
@@ -264,17 +268,15 @@ func TestControllerSpawnerReadListOwnerScopeOrdersSubtreeFirstAndMarksReadOnly(t
 	}
 }
 
-// The act verbs still require the spawn tree: the same-owner sibling View now
-// admits is refused by Send and Kill, so the widening never becomes authority
-// to steer another agent's worker.
-func TestControllerSpawnerReadSendAndKillStillRefuseSibling(t *testing.T) {
+// Messaging a readable peer does not grant lifecycle authority over it.
+func TestControllerSpawnerReadAndSendDoNotGrantKill(t *testing.T) {
 	c := assert.NewCollecting(t)
 	sp := newControllerSpawner(ownerReadBase(t), "c_a")
 	ctx := context.Background()
 
+	sendTestQueue(sp.c)
 	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Message: "hi"})
-	c.Require().Error(err, "agent_send must refuse a same-owner sibling")
-	c.StrContains(err.Error(), "descendant", "the act refusal is still the spawn-tree one; got %v", err)
+	c.Require().NoError(err, "agent_send admits a same-owner sibling")
 	c.Error(sp.Kill(ctx, "c_b"), "agent_kill must refuse a same-owner sibling")
 
 	_, err = sp.View(ctx, tools.ViewSpec{ChildID: "c_b"})
@@ -288,4 +290,174 @@ func TestAgentSpawnRequestCarriesExecutors(t *testing.T) {
 	got := agentSpawnRequest("fundi", "/work", "c_self", tools.SpawnSpec{Executors: []string{"greyshift", "x_1"}})
 	c.EqDeep([]string{"greyshift", "x_1"}, got.Executors, "executors did not reach the framed request")
 	c.Eq("c_self", got.ParentChildID, "parent")
+}
+
+func TestAgentSendSpawnerDeliversAWrappedSteer(t *testing.T) {
+	c := ownerReadBase(t)
+	st := sendTestQueue(c)
+	ctx := context.Background()
+	ck := assert.NewAborting(t)
+	_, err := newControllerSpawner(c, "c_a1").Send(ctx, tools.SendSpec{ChildID: "c_a", Message: "a message"})
+	ck.NoError(err)
+	rows, err := st.Pending(ctx, "c_a")
+	ck.NoError(err)
+	ck.Len(rows, 1)
+	want, err := c.agentMessageText("c_a1", "a message")
+	ck.NoError(err)
+	ck.Eq(inbox.ModeSteer, rows[0].Mode)
+	ck.Eq("", rows[0].Source)
+	ck.Eq(want, rows[0].Text)
+}
+
+func TestAgentSendSpawnerDefaultsStepsToSender(t *testing.T) {
+	c := ownerReadBase(t)
+	st := sendTestQueue(c)
+	ctx := context.Background()
+	ck := assert.NewAborting(t)
+	sp := newControllerSpawner(c, "c_a")
+	runner := &sendTestRunner{}
+	sp.runner = runner
+	steps := []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "report.md"}}}
+	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Message: "m", Steps: steps})
+	ck.NoError(err)
+	ck.Len(runner.steps, 1)
+	ck.Eq(protocol.StepSiteSender, runner.steps[0].Where)
+	ck.Eq(protocol.StepSite(""), steps[0].Where)
+	ck.Eq("c_a", runner.caller)
+	rows, err := st.Pending(ctx, "c_b")
+	ck.NoError(err)
+	ck.Len(rows, 1)
+	want, err := c.agentMessageText("c_a", "m\n\nstep output")
+	ck.NoError(err)
+	ck.Eq(want, rows[0].Text)
+}
+
+func TestAgentSendSpawnerAllowsStepsWithoutText(t *testing.T) {
+	c := ownerReadBase(t)
+	st := sendTestQueue(c)
+	ctx := context.Background()
+	ck := assert.NewAborting(t)
+	sp := newControllerSpawner(c, "c_a")
+	runner := &sendTestRunner{}
+	sp.runner = runner
+	steps := []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "report.md"}}}
+	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "c_c", Steps: steps})
+	requireAgentSendError(t, err, protocol.ErrPermissionDenied, fmt.Sprintf(notReadableText, "c_c"))
+	ck.Empty(runner.steps, "unreadable target must not reach the runner")
+	rows, err := st.Pending(ctx, "c_c")
+	ck.NoError(err)
+	ck.Empty(rows)
+
+	_, err = sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Steps: steps})
+	ck.NoError(err)
+	ck.Len(runner.steps, 1)
+	ck.Eq(protocol.StepSiteSender, runner.steps[0].Where)
+	rows, err = st.Pending(ctx, "c_b")
+	ck.NoError(err)
+	ck.Len(rows, 1)
+	ck.Eq(inbox.ModeSteer, rows[0].Mode)
+	want, err := c.agentMessageText("c_a", "step output")
+	ck.NoError(err)
+	ck.Eq(want, rows[0].Text, "steps alone have no leading separator")
+}
+
+func TestScriptSpawnerSendIsUnchanged(t *testing.T) {
+	c := ownerReadBase(t)
+	addSendTestChild(c, "script", "", protocol.KindScript, "c_a", false)
+	addSendTestChild(c, "worker", "", protocol.KindFundi, "script", false)
+	st := sendTestQueue(c)
+	ctx := context.Background()
+	ck := assert.NewAborting(t)
+	sp := newControllerSpawner(c, "script")
+	runner := &sendTestRunner{}
+	sp.runner = runner
+	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "worker", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
+	ck.EqualError(err, "message is required")
+	ck.Empty(runner.steps, "non-agent steps alone must not run")
+	_, err = sp.Send(ctx, tools.SendSpec{ChildID: "worker", Message: "m", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
+	ck.NoError(err)
+	ck.Len(runner.steps, 1)
+	ck.Eq(protocol.StepSiteChild, runner.steps[0].Where)
+	rows, err := st.Pending(ctx, "worker")
+	ck.NoError(err)
+	ck.Len(rows, 1)
+	ck.Eq(inbox.ModePrompt, rows[0].Mode)
+	ck.Eq("m\n\nstep output", rows[0].Text)
+	_, err = sp.Send(ctx, tools.SendSpec{ChildID: "c_a1", Message: "m"})
+	ck.Error(err)
+	ck.Eq(sp.errNotDescendant("c_a1").Error(), err.Error())
+}
+
+func TestAgentSendSlashCommandIsText(t *testing.T) {
+	c := ownerReadBase(t)
+	st := sendTestQueue(c)
+	ctx := context.Background()
+	ck := assert.NewAborting(t)
+	_, err := newControllerSpawner(c, "c_a").Send(ctx, tools.SendSpec{ChildID: "c_b", Message: "/exit"})
+	ck.NoError(err)
+	row, ok := c.st.Get("c_b")
+	ck.True(ok, "peer remains registered")
+	ck.Eq(protocol.StatusIdle, row.Status)
+	rows, err := st.Pending(ctx, "c_b")
+	ck.NoError(err)
+	ck.Len(rows, 1)
+	want, err := c.agentMessageText("c_a", "/exit")
+	ck.NoError(err)
+	ck.Eq(want, rows[0].Text)
+}
+
+func TestAgentSendRefusedWhenTargetOverBudget(t *testing.T) {
+	c := ownerReadBase(t)
+	st := sendTestQueue(c)
+	ctx := context.Background()
+	ck := assert.NewAborting(t)
+	c.breaches.mark("c_b")
+	_, err := newControllerSpawner(c, "c_a").Send(ctx, tools.SendSpec{ChildID: "c_b", Message: "m"})
+	var ce *connectapi.ControllerError
+	ck.True(errors.As(err, &ce), "expected a budget error, got %v", err)
+	ck.Eq(protocol.ErrBudgetExhausted, ce.Code)
+	rows, err := st.Pending(ctx, "c_b")
+	ck.NoError(err)
+	ck.Empty(rows)
+}
+
+func TestAgentSendTwoMessagesBothQueue(t *testing.T) {
+	c := ownerReadBase(t)
+	st := sendTestQueue(c)
+	ctx := context.Background()
+	ck := assert.NewAborting(t)
+	sp := newControllerSpawner(c, "c_a")
+	var want []string
+	for _, text := range []string{"first", "second"} {
+		_, err := sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Message: text})
+		ck.NoError(err)
+		wrapped, err := c.agentMessageText("c_a", text)
+		ck.NoError(err)
+		want = append(want, wrapped)
+	}
+	rows, err := st.Pending(ctx, "c_b")
+	ck.NoError(err)
+	ck.Len(rows, 2)
+	ck.EqDeep(want, []string{rows[0].Text, rows[1].Text})
+}
+
+func TestAgentSendSpawnerRefusesChildSiteBeforeRunner(t *testing.T) {
+	c := ownerReadBase(t)
+	st := sendTestQueue(c)
+	ctx := context.Background()
+	ck := assert.NewAborting(t)
+	sp := newControllerSpawner(c, "c_a")
+	runner := &sendTestRunner{}
+	sp.runner = runner
+	for _, target := range []string{"c_b", "c_a1"} {
+		_, err := sp.Send(ctx, tools.SendSpec{ChildID: target, Message: "m", Steps: []protocol.SendStep{{
+			Where: protocol.StepSiteChild, Read: &protocol.PrefillRead{Path: "report.md"},
+		}}})
+		ck.Error(err)
+		ck.Eq("a where=child step runs in the target agent's workspace; an agent may only use where=sender steps", err.Error())
+		ck.Empty(runner.steps, "runner called before refusal")
+		rows, err := st.Pending(ctx, target)
+		ck.NoError(err)
+		ck.Empty(rows, "refused send queued a row")
+	}
 }

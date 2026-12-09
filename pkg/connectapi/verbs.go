@@ -39,11 +39,32 @@ func (s *Server) Send(
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("child_id is required"))
 	}
-	// childScoped: a per-child credential may steer only its own subtree, and
-	// the check runs before the message is accepted anywhere.
-	if sc := s.childScope(ctx); sc != nil {
-		if err := sc.Authorize(childID); err != nil {
+	var mode inbox.Mode
+	switch req.Msg.GetMode() {
+	case rafikiv1.SendMode_SEND_MODE_PROMPT:
+		mode = inbox.ModePrompt
+	case rafikiv1.SendMode_SEND_MODE_STEER:
+		mode = inbox.ModeSteer
+	case rafikiv1.SendMode_SEND_MODE_ABORT:
+		mode = inbox.ModeAbort
+	default:
+		return nil, connect.NewError(connect.CodeInvalidArgument,
+			errors.New("mode must be PROMPT, STEER or ABORT"))
+	}
+
+	steps, err := sendStepsFromWire(req.Msg.GetSteps())
+	if err != nil {
+		return nil, err
+	}
+	sc := s.childScope(ctx)
+	var asAgent bool
+	if sc != nil {
+		asAgent, err = sc.AuthorizeSend(childID, mode, steps)
+		if err != nil {
 			return nil, err
+		}
+		if asAgent {
+			mode = inbox.ModeSteer
 		}
 	}
 	// ownerGuard: a non-admin user credential acts only on children it owns;
@@ -60,19 +81,6 @@ func (s *Server) Send(
 			errors.New("inbox not yet wired"))
 	}
 
-	var mode inbox.Mode
-	switch req.Msg.GetMode() {
-	case rafikiv1.SendMode_SEND_MODE_PROMPT:
-		mode = inbox.ModePrompt
-	case rafikiv1.SendMode_SEND_MODE_STEER:
-		mode = inbox.ModeSteer
-	case rafikiv1.SendMode_SEND_MODE_ABORT:
-		mode = inbox.ModeAbort
-	default:
-		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("mode must be PROMPT, STEER or ABORT"))
-	}
-
 	var text string
 	var attachments []inbox.Attachment
 	if mode != inbox.ModeAbort {
@@ -83,6 +91,12 @@ func (s *Server) Send(
 		}
 	}
 
+	// Check after child authorization so absent content cannot mask the shared
+	// unreadable-target refusal. Attachments and steps can stand on their own.
+	if asAgent && text == "" && len(attachments) == 0 && len(steps) == 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("message is required"))
+	}
+
 	// Send steps run BEFORE the message is queued, and their rendered output
 	// becomes part of the text the child reads. ABORT carries no content by
 	// design, so steps with it are a caller error rather than something to
@@ -90,21 +104,17 @@ func (s *Server) Send(
 	// unchanged; an unwired runner fails closed (Unavailable) rather than
 	// delivering the message without the output the sender asked for.
 	var summaries []protocol.StepSummary
-	if len(req.Msg.GetSteps()) > 0 {
+	if len(steps) > 0 {
 		if mode == inbox.ModeAbort {
 			return nil, connect.NewError(connect.CodeInvalidArgument,
 				errors.New("steps cannot be sent with ABORT"))
-		}
-		steps, err := sendStepsFromWire(req.Msg.GetSteps())
-		if err != nil {
-			return nil, err
 		}
 		runner := s.sendStepRunner()
 		if runner == nil {
 			return nil, errSendStepsUnwired
 		}
 		callerID := ""
-		if sc := s.childScope(ctx); sc != nil {
+		if sc != nil {
 			callerID = sc.ChildID()
 		}
 		rendered, stepSummaries, err := runner.RunSendSteps(ctx, callerID, childID, steps)
@@ -116,6 +126,13 @@ func (s *Server) Send(
 			text = rendered
 		} else {
 			text = text + "\n\n" + rendered
+		}
+	}
+
+	if asAgent {
+		text, err = sc.AgentMessage(text)
+		if err != nil {
+			return nil, ConnectErr(err)
 		}
 	}
 

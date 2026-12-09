@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"fmt"
+	"strings"
+	"unicode"
+
+	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/inject"
+	"go.graveland.dev/rafiki/pkg/protocol"
+)
+
+// sendsAsAgent reports whether childID's sends are agent messages: its
+// stored row exists, is not a native thread child, and has kind fundi or
+// claude. Every other sender keeps the strict-subtree program path.
+func (c *Controller) sendsAsAgent(childID string) bool {
+	row, ok := c.st.Get(childID)
+	return ok && !row.Native && (row.Kind == protocol.KindFundi || row.Kind == protocol.KindClaude)
+}
+
+// authorizeAgentSend checks the address before the mode or step sites, so a
+// caller cannot distinguish unreadable targets by changing the payload.
+func (c *Controller) authorizeAgentSend(senderID, target string, mode inbox.Mode, steps []protocol.SendStep) error {
+	if target == "" {
+		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "agent id is required"}
+	}
+	if target == senderID {
+		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "an agent cannot send a message to itself"}
+	}
+	if !c.canReadChild(senderID, target) {
+		return &connectapi.ControllerError{Code: protocol.ErrPermissionDenied, Message: fmt.Sprintf(notReadableText, target)}
+	}
+	if mode == inbox.ModeAbort {
+		return &connectapi.ControllerError{Code: protocol.ErrPermissionDenied, Message: "an agent may not abort another agent; send it a message instead"}
+	}
+	for _, step := range steps {
+		if step.Where == protocol.StepSiteChild {
+			return &connectapi.ControllerError{Code: protocol.ErrPermissionDenied, Message: "a where=child step runs in the target agent's workspace; an agent may only use where=sender steps"}
+		}
+	}
+	return nil
+}
+
+// agentMessageText attributes the exact text, including any step output, to
+// the stored sender. Unnamed senders are attributed by id alone.
+func (c *Controller) agentMessageText(senderID, text string) (string, error) {
+	row, _ := c.st.Get(senderID)
+	// Put the credential-bound ID first, outside the untrusted display name.
+	header := "from " + senderID
+	if row.Name != "" {
+		header += ` ("` + agentHeaderName(row.Name) + `")`
+	}
+	return inject.Render(inject.KindMessage, indentContinuationLines(header+": "+text))
+}
+
+// agentHeaderName keeps ordinary names readable but encodes anything that could
+// be a header delimiter, markup or invisible control. Encode the backslash
+// itself too, so a literal escape spelling cannot collide with an encoded rune.
+func agentHeaderName(name string) string {
+	var b strings.Builder
+	runes := []rune(name)
+	for i, r := range runes {
+		switch {
+		case isHeaderWord(r), r == ' ', r == '-', r == '.':
+			b.WriteRune(r)
+		case r == '_' && i > 0 && i+1 < len(runes) &&
+			isHeaderWord(runes[i-1]) && isHeaderWord(runes[i+1]): // no intraword Markdown emphasis
+			b.WriteRune(r)
+		case r <= 0xffff:
+			fmt.Fprintf(&b, `\u%04X`, r)
+		default:
+			fmt.Fprintf(&b, `\U%08X`, r)
+		}
+	}
+	return b.String()
+}
+
+func isHeaderWord(r rune) bool {
+	// Modifier letters include punctuation lookalikes (e.g. U+02D0, ː).
+	return (unicode.IsLetter(r) && !unicode.Is(unicode.Lm, r)) || unicode.IsNumber(r)
+}

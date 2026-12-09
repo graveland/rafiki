@@ -13,6 +13,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/modelquery"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/tags"
@@ -80,7 +81,8 @@ func (s *controllerSpawner) authorize(target string) error {
 // no owner — with the one identical sentence.
 //
 // It is deliberately NOT authorize: reads widen to the owner, acts do not, so
-// View uses this while Send, Kill, SetBudget and SetRouting keep authorize.
+// View and agent messages share the read boundary. Kill, SetBudget and
+// SetRouting keep authorize.
 func (s *controllerSpawner) authorizeRead(target string) error {
 	if target == "" {
 		return errors.New("agent id is required")
@@ -356,13 +358,23 @@ func (s *controllerSpawner) View(ctx context.Context, spec tools.ViewSpec) (stri
 }
 
 func (s *controllerSpawner) Send(ctx context.Context, spec tools.SendSpec) (tools.SendResult, error) {
-	if err := s.authorize(spec.ChildID); err != nil {
-		return tools.SendResult{}, err
+	var wrap func(string) (string, error)
+	if !s.c.sendsAsAgent(s.selfID) {
+		if err := s.authorize(spec.ChildID); err != nil {
+			return tools.SendResult{}, err
+		}
+		spec.Steps = defaultSendSites(spec.Steps, protocol.StepSiteChild)
+	} else {
+		spec.Steps = defaultSendSites(spec.Steps, protocol.StepSiteSender)
+		if err := s.c.authorizeAgentSend(s.selfID, spec.ChildID, inbox.ModeSteer, spec.Steps); err != nil {
+			return tools.SendResult{}, err
+		}
+		wrap = func(text string) (string, error) { return s.c.agentMessageText(s.selfID, text) }
 	}
-	if spec.Message == "" {
+	if spec.Message == "" && (wrap == nil || len(spec.Steps) == 0) {
 		return tools.SendResult{}, errors.New("message is required")
 	}
-	frame, result, err := buildSendFrame(ctx, s.steps(), s.selfID, spec)
+	frame, result, err := buildSendFrame(ctx, s.steps(), s.selfID, spec, wrap)
 	if err != nil {
 		return tools.SendResult{}, err
 	}

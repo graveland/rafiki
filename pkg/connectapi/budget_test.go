@@ -11,6 +11,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
@@ -266,3 +267,9 @@ func TestSetBudgetValidatesBeforeAuthorityLookups(t *testing.T) {
 	c.Eq(1, guard.authorizeCalls, "a valid request must reach the owner guard")
 	c.Eq(1, f.budgetCalls, "a valid request must reach the lifecycle")
 }
+
+func (c *countingChildScope) AuthorizeSend(target string, _ inbox.Mode, _ []protocol.SendStep) (bool, error) {
+	return false, c.Authorize(target)
+}
+
+func (*countingChildScope) AgentMessage(text string) (string, error) { return text, nil }

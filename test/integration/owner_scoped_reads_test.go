@@ -3,8 +3,8 @@
 package integration_test
 
 // Owner-scoped agent reads, end to end against a REAL daemon: a per-child
-// credential reads every agent its OWNER owns, while acting on one stays on
-// the spawn tree.
+// credential reads every agent its OWNER owns. Agent messages can cross the
+// spawn tree within that read scope, but lifecycle authority cannot.
 //
 // The read boundary (ChildScope.AuthorizeRead, Controller.canReadChild), the
 // owner-scoped conversation scope (childConversationScope -> ScopeOwner) and
@@ -31,6 +31,7 @@ package integration_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -372,8 +373,9 @@ func TestOwnerScopedReadsForeignOwnerRefusedIdentically(t *testing.T) {
 
 // TestOwnerScopedReadsListChildrenScope: the scope parameter narrows a child
 // credential's list to its subtree by default, widens it to its owner on
-// demand with in_subtree marking what it may only read, and is a no-op for a
-// user credential (which has no position in the tree).
+// demand with in_subtree marking which targets are inside the spawn tree.
+// The scope parameter is a no-op for a user credential (which has no position
+// in the tree).
 //
 // A child of a DIFFERENT user is live on the same daemon throughout: without it
 // "the owner's set" and "every live agent" would be indistinguishable, and the
@@ -441,44 +443,76 @@ func TestOwnerScopedReadsListChildrenScope(t *testing.T) {
 	}
 }
 
-// TestOwnerScopedReadsStillCannotSteerSibling: the READ widening must not
-// reach the ACT verbs. A's Send to the sibling it can now read is still
-// PermissionDenied, with the act refusal — not the read one.
-//
-// Fails if Send is switched to AuthorizeRead, or if the read refusal text
-// leaks into the act path (which would mean the two boundaries had merged).
-func TestOwnerScopedReadsStillCannotSteerSibling(t *testing.T) {
+// TestOwnerScopedReadsAndSendDoNotWidenLifecycleAuthority exercises both
+// boundaries with one credential and one live sibling on the mounted route.
+func TestOwnerScopedReadsAndSendDoNotWidenLifecycleAuthority(t *testing.T) {
 	t.Parallel()
 	ck := assert.NewAborting(t)
-	d, dumps := bootMCPChildDaemon(t)
-	client := d.connectClient()
+	d, dumps := agentNoteDaemon(t)
+	client := peerSendClient(d)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	userToken := d.createMCPUser(t)
-	_, credentialA := ownerScopedCredentialChild(t, d, dumps, userToken, "owner-reads-steer-a")
-	childB := ownerScopedSpawnFundi(t, ctx, client, userToken, "owner-reads-steer-b")
+	const senderName = "owner-reads-act-a"
+	childA, credentialA := ownerScopedCredentialChild(t, d, dumps, userToken, senderName)
+	childB := ownerScopedSpawnFundi(t, ctx, client, userToken, "owner-reads-act-b")
 
-	_, err := client.Send(ctx, authorize(credentialA, connect.NewRequest(&rafikiv1.SendRequest{
-		ChildId: childB,
-		Mode:    rafikiv1.SendMode_SEND_MODE_PROMPT,
-		Blocks: []*rafikiv1.ContentBlock{{
-			Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: "you can read me, not steer me"}},
-		}},
-	})))
-	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
-		"A's Send to a readable sibling = %v, want %v", err, connect.CodePermissionDenied)
-	if err != nil {
+	read, err := client.GetChild(ctx, authorize(credentialA, connect.NewRequest(
+		&rafikiv1.GetChildRequest{ChildId: childB})))
+	ck.NoError(err, "A must be able to read its sibling B")
+	before := read.Msg.GetChild()
+	ck.Eq(childB, before.GetChildId())
+	ck.Eq("", before.GetParentChildId(), "B must be outside A's subtree")
+
+	text := uniqueMarker("owner-sibling-message")
+	ck.NoError(peerSend(ctx, client, credentialA, childB, text, rafikiv1.SendMode_SEND_MODE_STEER))
+	waitPeerMessage(t, ctx, client, credentialA, childB, fmt.Sprintf("from %s (%q): %s", childA, senderName, text), "message")
+
+	// Check the subtree refusal, not just the code: SetBudget in particular
+	// can also return PermissionDenied later from the direct-parent check.
+	wantSubtreeDenial := func(t *testing.T, err error) {
+		t.Helper()
+		ck := assert.NewAborting(t)
+		ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "act on sibling B: %v", err)
 		ck.True(strings.Contains(err.Error(), "not a descendant of yours"),
-			"the act refusal must be the subtree sentence; got %q", err.Error())
-		ck.False(strings.Contains(err.Error(), "not one you can read"),
-			"the READ refusal answered an ACT verb, so the two boundaries merged; got %q", err.Error())
+			"want the strict subtree refusal, got %v", err)
 	}
-
-	// The sibling is untouched: still live, and nothing was delivered to it.
-	ck.NotEq(string(protocol.StatusExited), getChild(t, client, childB).GetStatus(),
-		"the refused Send changed the sibling's status")
+	t.Run("SetBudget", func(t *testing.T) {
+		maxChildren := int32(1)
+		_, err := client.SetBudget(ctx, authorize(credentialA, connect.NewRequest(
+			&rafikiv1.SetBudgetRequest{ChildId: childB, MaxChildren: &maxChildren})))
+		wantSubtreeDenial(t, err)
+	})
+	t.Run("SetRouting", func(t *testing.T) {
+		_, err := client.SetRouting(ctx, authorize(credentialA, connect.NewRequest(
+			&rafikiv1.SetRoutingRequest{ChildId: childB, Delta: "sort=latency"})))
+		wantSubtreeDenial(t, err)
+	})
+	t.Run("Spawn", func(t *testing.T) {
+		// A may spawn, but B's readable ID must not let A place a new
+		// child under B. The daemon must bind the parent to A instead.
+		ck := assert.NewAborting(t)
+		spawn, err := client.Spawn(ctx, authorize(credentialA, connect.NewRequest(&rafikiv1.SpawnRequest{
+			Cwd:           t.TempDir(),
+			Name:          "owner-reads-act-grandchild",
+			Kind:          protocol.KindClaude,
+			Model:         "anthropic/sonnet-latest",
+			ParentChildId: childB,
+		})))
+		ck.NoError(err, "A must be able to spawn under its own position")
+		ck.NotEq("", spawn.Msg.GetChildId())
+		ck.Eq(childA, getChild(t, d.connectClient(), spawn.Msg.GetChildId()).GetParentChildId(),
+			"Spawn must ignore the requested sibling parent and bind to the caller")
+	})
+	t.Run("Kill", func(t *testing.T) {
+		_, err := client.Kill(ctx, authorize(credentialA, connect.NewRequest(
+			&rafikiv1.KillRequest{ChildId: childB})))
+		wantSubtreeDenial(t, err)
+	})
+	ck.NotEq(string(protocol.StatusExited), getChild(t, d.connectClient(), childB).GetStatus(),
+		"the denied Kill must leave B live")
 }
 
 // TestOwnerScopedReadsRecallParity: for one child credential, the conversation
