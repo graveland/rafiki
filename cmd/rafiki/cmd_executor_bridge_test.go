@@ -11,6 +11,7 @@ import (
 
 	"github.com/multigres/testkit/assert"
 
+	"go.graveland.dev/rafiki/internal/testuds"
 	"go.graveland.dev/rafiki/pkg/sandboxrelay"
 )
 
@@ -84,10 +85,7 @@ func TestExecutorBridgeSplicesUnixToTCP(t *testing.T) {
 	go func() { errCh <- sandboxrelay.Serve(ctx, dir, sandboxrelay.TCPDial(ln.Addr().String())) }()
 
 	socket := filepath.Join(dir, sandboxrelay.SocketName)
-	waitForBridgeSocket(t, socket)
-
-	var d net.Dialer
-	conn, err := d.Dial("unix", socket)
+	conn, err := testuds.DialWhenReady(socket, errCh)
 	c.NoError(err, "dial the bridged unix socket")
 	defer conn.Close()
 
@@ -106,17 +104,4 @@ func TestExecutorBridgeSplicesUnixToTCP(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the bridge relay did not return after ctx was cancelled")
 	}
-}
-
-// waitForBridgeSocket polls until the relay has bound <dir>/daemon.sock.
-func waitForBridgeSocket(t *testing.T, path string) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("bridge socket %s never appeared", path)
 }

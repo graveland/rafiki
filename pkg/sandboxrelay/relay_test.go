@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/multigres/testkit/assert"
+
+	"go.graveland.dev/rafiki/internal/testuds"
 )
 
 // shortDir creates a short-named temp dir under /tmp: a default TempDir path
@@ -28,73 +30,25 @@ func shortDir(t *testing.T) string {
 	return dir
 }
 
-// startRelayAt starts Serve on dir in the background and cancels it at cleanup.
-// It does not wait for the socket: callers that need it up use waitForSocket or
-// waitForEcho, and the stale-socket test must not mistake the old file for the
-// new listener.
-func startRelayAt(t *testing.T, dir string, dial DialFunc) (context.CancelFunc, <-chan error) {
+// startRelayAt starts Serve in a test-owned directory. Clients connect using
+// their real dial, not a separate readiness probe.
+func startRelayAt(t *testing.T, dir string, dial DialFunc) (string, context.CancelFunc, <-chan error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() { errCh <- Serve(ctx, dir, dial) }()
 	t.Cleanup(cancel)
-	return cancel, errCh
+	return filepath.Join(dir, SocketName), cancel, errCh
 }
 
-// startRelay starts Serve on a fresh dir and waits for the listener to appear.
 func startRelay(t *testing.T, dial DialFunc) (string, context.CancelFunc, <-chan error) {
 	t.Helper()
-	dir := shortDir(t)
-	cancel, errCh := startRelayAt(t, dir, dial)
-	waitForSocket(t, dir)
-	return dir, cancel, errCh
+	return startRelayAt(t, shortDir(t), dial)
 }
 
-// waitForSocket polls until <dir>/daemon.sock exists as a socket file.
-func waitForSocket(t *testing.T, dir string) string {
+func dialRelayWhenReady(t *testing.T, path string, stopped <-chan error) net.Conn {
 	t.Helper()
-	path := filepath.Join(dir, SocketName)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
-			return path
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("relay socket %s never appeared", path)
-	return ""
-}
-
-// waitForEcho polls until the relay at path accepts a connection and echoes a
-// probe, proving a live listener (not merely a leftover socket file).
-func waitForEcho(t *testing.T, path string) net.Conn {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		var d net.Dialer
-		conn, err := d.Dial("unix", path)
-		if err == nil {
-			_ = conn.SetDeadline(time.Now().Add(time.Second))
-			if _, err := conn.Write([]byte("probe")); err == nil {
-				buf := make([]byte, len("probe"))
-				if _, err := io.ReadFull(conn, buf); err == nil && string(buf) == "probe" {
-					_ = conn.SetDeadline(time.Time{})
-					return conn
-				}
-			}
-			_ = conn.Close()
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("relay at %s never echoed", path)
-	return nil
-}
-
-// dialRelay connects to the relay's unix socket.
-func dialRelay(t *testing.T, path string) net.Conn {
-	t.Helper()
-	var d net.Dialer
-	conn, err := d.Dial("unix", path)
+	conn, err := testuds.DialWhenReady(path, stopped)
 	if err != nil {
 		t.Fatalf("dial relay %s: %v", path, err)
 	}
@@ -147,8 +101,8 @@ func expectClosed(t *testing.T, conn net.Conn) {
 // Bytes must flow both ways through the splice.
 func TestRelaySplicesBothDirections(t *testing.T) {
 	c := assert.NewAborting(t)
-	dir, _, _ := startRelay(t, echoUpstream(t))
-	conn := dialRelay(t, filepath.Join(dir, SocketName))
+	path, _, stopped := startRelay(t, echoUpstream(t))
+	conn := dialRelayWhenReady(t, path, stopped)
 	defer conn.Close()
 
 	for _, msg := range []string{"ping", "pong"} {
@@ -164,8 +118,7 @@ func TestRelaySplicesBothDirections(t *testing.T) {
 
 // Eight concurrent connections each echo independently.
 func TestRelayServesConcurrentConnections(t *testing.T) {
-	dir, _, _ := startRelay(t, echoUpstream(t))
-	path := filepath.Join(dir, SocketName)
+	path, _, stopped := startRelay(t, echoUpstream(t))
 
 	const n = 8
 	var wg sync.WaitGroup
@@ -174,8 +127,7 @@ func TestRelayServesConcurrentConnections(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			var d net.Dialer
-			conn, err := d.Dial("unix", path)
+			conn, err := testuds.DialWhenReady(path, stopped)
 			if err != nil {
 				errs <- err
 				return
@@ -211,20 +163,39 @@ func TestRelayClosesUpstreamWhenClientCloses(t *testing.T) {
 	c.NoError(err)
 	defer ln.Close()
 
-	upstreamClosed := make(chan struct{})
+	upstreamClosed := make(chan error, 1)
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
+			upstreamClosed <- err
 			return
 		}
 		defer conn.Close()
-		buf := make([]byte, 1)
-		for {
-			if _, err := conn.Read(buf); err != nil {
-				close(upstreamClosed)
-				return
-			}
+		if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			upstreamClosed <- err
+			return
 		}
+		buf := make([]byte, 1)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			upstreamClosed <- fmt.Errorf("read first upstream byte: %w", err)
+			return
+		}
+		if string(buf) != "x" {
+			upstreamClosed <- fmt.Errorf("first upstream byte: got %q, want x", buf)
+			return
+		}
+		// Acknowledge the byte before the client closes, so the assertion
+		// cannot pass on a throwaway startup connection or a dead splice.
+		if _, err := conn.Write(buf); err != nil {
+			upstreamClosed <- err
+			return
+		}
+		_, err = conn.Read(buf)
+		if err != io.EOF {
+			upstreamClosed <- fmt.Errorf("expected upstream EOF after client close, got %v", err)
+			return
+		}
+		upstreamClosed <- nil
 	}()
 
 	addr := ln.Addr().String()
@@ -232,16 +203,23 @@ func TestRelayClosesUpstreamWhenClientCloses(t *testing.T) {
 		var d net.Dialer
 		return d.DialContext(ctx, "tcp", addr)
 	}
-	dir, _, _ := startRelay(t, dial)
-	conn := dialRelay(t, filepath.Join(dir, SocketName))
+	path, _, stopped := startRelay(t, dial)
+	conn := dialRelayWhenReady(t, path, stopped)
+	defer conn.Close()
 
 	// Prove the splice is live before closing.
+	c.NoError(conn.SetDeadline(time.Now().Add(3 * time.Second)))
 	_, err = conn.Write([]byte("x"))
 	c.NoError(err)
-	_ = conn.Close()
+	buf := make([]byte, 1)
+	_, err = io.ReadFull(conn, buf)
+	c.NoError(err)
+	c.Eq("x", string(buf))
+	c.NoError(conn.Close())
 
 	select {
-	case <-upstreamClosed:
+	case err := <-upstreamClosed:
+		c.NoError(err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("closing the client did not close the upstream connection")
 	}
@@ -267,8 +245,8 @@ func TestRelayClosesClientWhenUpstreamCloses(t *testing.T) {
 		var d net.Dialer
 		return d.DialContext(ctx, "tcp", addr)
 	}
-	dir, _, _ := startRelay(t, dial)
-	conn := dialRelay(t, filepath.Join(dir, SocketName))
+	path, _, stopped := startRelay(t, dial)
+	conn := dialRelayWhenReady(t, path, stopped)
 	defer conn.Close()
 
 	expectClosed(t, conn)
@@ -292,19 +270,19 @@ func TestRelayDialFailureClosesClientAndKeepsServing(t *testing.T) {
 		return echo(ctx)
 	}
 
-	dir, _, _ := startRelay(t, dial)
-	path := filepath.Join(dir, SocketName)
+	path, _, stopped := startRelay(t, dial)
 
 	// The first connection's dial fails: the relay must close the client.
-	first := dialRelay(t, path)
+	first := dialRelayWhenReady(t, path, stopped)
 	expectClosed(t, first)
 	_ = first.Close()
 
 	// The relay keeps serving: a later connection is spliced and echoes.
-	second := dialRelay(t, path)
+	second, err := net.DialTimeout("unix", path, 3*time.Second)
+	c.NoError(err)
 	defer second.Close()
 	_ = second.SetDeadline(time.Now().Add(3 * time.Second))
-	_, err := second.Write([]byte("still-alive"))
+	_, err = second.Write([]byte("still-alive"))
 	c.NoError(err)
 	buf := make([]byte, len("still-alive"))
 	_, err = io.ReadFull(second, buf)
@@ -316,8 +294,8 @@ func TestRelayDialFailureClosesClientAndKeepsServing(t *testing.T) {
 // returns.
 func TestRelayCtxCancelClosesActiveConns(t *testing.T) {
 	c := assert.NewAborting(t)
-	dir, cancel, errCh := startRelay(t, echoUpstream(t))
-	conn := dialRelay(t, filepath.Join(dir, SocketName))
+	path, cancel, errCh := startRelay(t, echoUpstream(t))
+	conn := dialRelayWhenReady(t, path, errCh)
 	defer conn.Close()
 
 	// Prove the splice is live before cancelling.
@@ -376,10 +354,16 @@ func TestRelayReplacesStaleSocketFile(t *testing.T) {
 	c.NoError(err)
 	c.True(fi.Mode()&os.ModeSocket != 0, "precondition: a stale socket file must exist at the path")
 
-	startRelayAt(t, dir, echoUpstream(t))
-
-	conn := waitForEcho(t, path)
+	_, _, stopped := startRelayAt(t, dir, echoUpstream(t))
+	conn := dialRelayWhenReady(t, path, stopped)
 	defer conn.Close()
+	c.NoError(conn.SetDeadline(time.Now().Add(3 * time.Second)))
+	_, err = conn.Write([]byte("probe"))
+	c.NoError(err)
+	buf := make([]byte, len("probe"))
+	_, err = io.ReadFull(conn, buf)
+	c.NoError(err)
+	c.Eq("probe", string(buf), "the replacement listener must splice to the new upstream")
 }
 
 // A non-shutdown accept failure must close every live pair and return the
@@ -415,7 +399,8 @@ func TestRelayAcceptFailureClosesLivePairsAndReturns(t *testing.T) {
 	go func() { errCh <- ServeListener(ctx, ln, dial) }()
 
 	// Establish a live pair and prove the splice works.
-	client := dialRelay(t, ln.Addr().String())
+	client, err := net.DialTimeout("unix", ln.Addr().String(), 3*time.Second)
+	c.NoError(err)
 	defer client.Close()
 	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
 	_, err = client.Write([]byte("x"))
