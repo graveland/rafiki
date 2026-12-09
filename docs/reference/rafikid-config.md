@@ -215,7 +215,7 @@ size when the RAM probe fails.
 
 | Key | Environment | Default | Description |
 | --- | --- | --- | --- |
-| `events.retention` | `RAFIKI_EVENT_RETENTION` | 24h (0 keeps events until close) | Age after which a live child's event_log rows are swept, keeping its latest row and its latest turn_end or compaction_boundary. |
+| `events.retention` | `RAFIKI_EVENT_RETENTION` | 24h (0 keeps events until close) | Age after which live non-script events are swept, keeping the ordinal head, latest fork-fit witness, and latest close event. Script history does not expire. |
 
 ## `[review]`
 

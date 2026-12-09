@@ -3,10 +3,31 @@
 package main
 
 import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 )
+
+// tombstoneChild commits the already-persisted snapshot's close and event
+// pruning before the caller publishes closure or forgets the snapshot. Any
+// error, including cancellation, leaves the in-memory child available.
+func (c *Controller) tombstoneChild(childID string) error {
+	if c.children == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.children.Delete(ctx, childID); err != nil {
+		slog.Warn("close: child not tombstoned", "childId", childID, "errorType", fmt.Sprintf("%T", err))
+		return fmt.Errorf("close %s: %w", childID, err)
+	}
+	return nil
+}
 
 // maxClosedAncestors bounds the chain a child_closed event carries. The tree is
 // shallow by construction (spawn depth is capped), and the bound exists only so
@@ -15,7 +36,8 @@ const maxClosedAncestors = 64
 
 // publishChildClosed announces a child that is about to leave the store.
 //
-// It MUST run BEFORE the store delete, and at every close site (Close, the
+// It runs after the owned row is tombstoned but before removing the in-memory
+// snapshot, and at every close site (Close, the
 // cascade's native children, CloseAllExited): the chain and labels it carries
 // are read from the snapshot, and after the delete there is nothing left to
 // read.
@@ -25,10 +47,9 @@ const maxClosedAncestors = 64
 // child in my scope?" against the childstore, which is exactly what a close
 // empties. pkg/eventlog's eventLineage is the other half of that contract.
 //
-// Durable, deliberately: the rail stream subscribes at that tier, so an
-// ephemeral close would reach nobody. A close publishes nothing else — the
-// child's log is not replayed to a fresh subscriber (see delivery.replay) — so
-// this is the only live notice membership can shrink.
+// Durable, deliberately: it reaches live rail subscribers and is retained
+// for explicit replay. The preceding prune retains the former head so this
+// append continues the ordinal sequence without reusing a cursor.
 func (c *Controller) publishChildClosed(childID string) {
 	snap, ok := c.st.Get(childID)
 	if !ok {

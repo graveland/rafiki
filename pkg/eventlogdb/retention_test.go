@@ -5,6 +5,7 @@ package eventlogdb_test
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -114,11 +115,13 @@ func TestSweepAppendContinuesOrdinals(t *testing.T) {
 
 func TestSweepDeletesClosedAndOrphaned(t *testing.T) {
 	f := newRetentionFixture(t)
-	closed := f.seed("closed", f.now, 3, -1, -1)
+	closed := f.seed("closed", f.now, 7, 1, 2)
+	_, err := f.pool.Exec(t.Context(), `UPDATE conversations.event_log SET type='child_closed' WHERE child_id=$1 AND ordinal IN (3,5)`, closed)
+	assert.NewAborting(t).NoError(err)
 	oldOrphan := f.seed("orphan", f.now.Add(-2*time.Hour), 3, -1, -1)
 	recentOrphan := f.seed("orphan", f.now, 3, -1, -1)
 	f.sweep(20)
-	f.checkOrdinals(closed, -1)
+	f.checkOrdinals(closed, -1, 2, 5, 6)
 	f.checkOrdinals(oldOrphan, -1)
 	f.checkOrdinals(recentOrphan, -1, 0, 1, 2)
 }
@@ -133,7 +136,7 @@ func TestSweepZeroCutoffKeepsLiveRows(t *testing.T) {
 	_, err := f.log.Sweep(t.Context(), time.Time{}, 20)
 	assert.NewAborting(t).NoError(err)
 	f.checkOrdinals(live, -1, 0, 1, 2)
-	f.checkOrdinals(closed, -1)
+	f.checkOrdinals(closed, -1, 2)
 	f.checkOrdinals(oldOrphan, -1)
 	f.checkOrdinals(recentOrphan, -1, 0, 1, 2)
 }
@@ -150,4 +153,94 @@ func TestReadAfterSweepStartsAtOldestKept(t *testing.T) {
 	id := f.seed("open", f.now.Add(-2*time.Hour), 10, 4, 6)
 	f.sweep(20)
 	f.checkOrdinals(id, 0, 6, 9)
+}
+
+func TestSweepMixedAgeAndNoDeletePages(t *testing.T) {
+	f := newRetentionFixture(t)
+	id := f.seed("open", f.now, 9, 2, -1)
+	ck := assert.NewAborting(t)
+	_, err := f.pool.Exec(t.Context(), `UPDATE conversations.event_log SET created_at=$2
+		WHERE child_id=$1 AND ordinal IN (2,3,5,8)`, id, f.now.Add(-2*time.Hour))
+	ck.NoError(err)
+	// The first page has no deletes and the last page contains the old head.
+	ck.Eq(int64(2), f.sweep(2))
+	f.checkOrdinals(id, -1, 0, 1, 2, 4, 6, 7, 8)
+	ck.Eq(int64(0), f.sweep(2))
+}
+
+func TestSweepWholeBacklog(t *testing.T) {
+	if testing.Short() {
+		t.Skip("2M-row sweep fixture")
+	}
+	f := newRetentionFixture(t)
+	ck := assert.NewAborting(t)
+	// Enough pages to expose repeated full scans, with recent closed rows,
+	// old live rows, an orphan range, and ordinal values spanning many pages.
+	const perChild = 10000
+	const children = 200
+	prefix := "c_test_" + ulid.Make().String()
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.child (child_id, kind, status, spawned_at, closed_at)
+		SELECT $1||lpad(i::text,3,'0'), 'fundi', 'exited', $2::timestamptz,
+		       CASE WHEN i % 2 = 0 THEN $2::timestamptz ELSE NULL END
+		FROM generate_series(1,$3::integer-1) i`, prefix, f.now, children)
+	ck.NoError(err)
+	_, err = f.pool.Exec(ctx, `INSERT INTO conversations.event_log (child_id, ordinal, type, payload, created_at)
+		SELECT $1||lpad(i::text,3,'0'), n,
+		       CASE WHEN n % 50 = 0 THEN 'turn_end' ELSE 'user_message' END, '{}',
+		       CASE WHEN i % 2 = 0 AND i <> $4 THEN $2::timestamptz ELSE $2::timestamptz - interval '2 hours' END
+		FROM generate_series(1,$4::integer) i CROSS JOIN generate_series(0,$3::integer-1) n`, prefix, f.now, perChild, children)
+	ck.NoError(err)
+	_, err = f.pool.Exec(ctx, `ANALYZE conversations.event_log`)
+	ck.NoError(err)
+	_, err = f.pool.Exec(ctx, `ANALYZE conversations.child`)
+	ck.NoError(err)
+	const batch = 10000
+	rows, err := f.pool.Query(ctx, "EXPLAIN (COSTS OFF) "+eventlogdb.SweepSQLForTest, prefix+"100", int32(23), f.now, batch, f.now.Add(-time.Hour), true)
+	ck.NoError(err)
+	var plan []string
+	for rows.Next() {
+		var line string
+		ck.NoError(rows.Scan(&line))
+		plan = append(plan, line)
+	}
+	ck.NoError(rows.Err())
+	text := strings.Join(plan, "\n")
+	t.Logf("sweep page plan:\n%s", text)
+	ck.StrContains(text, "Tid Scan on event_log")
+	ck.StrContains(text, "Index Scan using event_log_pkey")
+	ck.StrContains(text, "Index Scan Backward using event_log_pkey")
+	start := time.Now()
+	deleted, err := f.log.Sweep(ctx, f.now.Add(-time.Hour), batch)
+	ck.NoError(err)
+	ck.Eq(int64(perChild*children-2*(children-1)), deleted)
+	f.checkOrdinals(prefix+"002", -1, 9950, 9999)
+	f.checkOrdinals(prefix+"199", -1, 9950, 9999)
+	f.checkOrdinals(prefix+"200", -1)
+	t.Logf("whole sweep: examined %d rows, deleted %d in %s", perChild*children, deleted, time.Since(start))
+}
+
+func TestSweepDoesNotChaseNewAppends(t *testing.T) {
+	f := newRetentionFixture(t)
+	ck := assert.NewAborting(t)
+	id := f.seed("closed", f.now, 3, -1, -1)
+	// Each delete appends a fresh row for the same closed child. If the sweep
+	// chases those appends it will delete a former head and replace it forever.
+	_, err := f.pool.Exec(t.Context(), `CREATE FUNCTION append_after_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+		 INSERT INTO conversations.event_log(child_id, ordinal, type, payload)
+		 SELECT OLD.child_id, max(ordinal)+1, 'user_message', '{}'
+		   FROM conversations.event_log WHERE child_id=OLD.child_id;
+		 RETURN OLD;
+		END; $$;
+		CREATE TRIGGER append_after_delete AFTER DELETE ON conversations.event_log
+		FOR EACH ROW EXECUTE FUNCTION append_after_delete()`)
+	ck.NoError(err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	n, err := f.log.Sweep(ctx, f.now.Add(-time.Hour), 1)
+	ck.NoError(err)
+	ck.Eq(int64(3), n)
+	f.checkOrdinals(id, -1, 3, 4, 5)
 }

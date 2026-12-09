@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/eventlogdb"
 )
 
 // Store persists child records to conversations.child.
@@ -87,17 +88,19 @@ ON CONFLICT (child_id) DO UPDATE SET
     closed_at         = NULL,
     updated_at        = now()`
 
+const unmanagedChildFence = `NOT (conversations.child.labels ? 'rafiki/daraja-notice-launch')`
+
 // upsertLiveSQL is upsertSQL with the conflict update gated on the row still
 // being live. The WHERE belongs to the DO UPDATE action: a conflicting row that
 // fails it is left EXACTLY as it was — closed_at included — and the statement
-// reports zero rows, which Upsert turns into childstore.ErrClosed.
+// reports zero rows. Upsert distinguishes a tombstone from a managed fence.
 //
 // This is what makes a native thread child's birth safe against a concurrent
 // close: the caller's "is this row closed?" read and its write cannot be one
 // statement, so the WRITE is the authority. A row written after its tombstone
 // was stamped stays tombstoned.
 const upsertLiveSQL = upsertSQL + `
-WHERE conversations.child.closed_at IS NULL`
+WHERE conversations.child.closed_at IS NULL AND ` + unmanagedChildFence
 
 // Full row writes can only update the committed launch under the same owner.
 const upsertManagedSQL = upsertSQL + `
@@ -114,12 +117,10 @@ WHERE conversations.child.closed_at IS NULL
 // recovery and to rafiki list, with nothing to observe. Child ids are ULIDs and
 // are never reused, so this is defensive rather than a path anything takes.
 //
-// rec.RefuseIfClosed is the ONE exception, and it exists because an id CAN be
-// reused: a native thread child's id is <parent>:<thread>, deterministic, so a
-// closed row is a state the daemon really meets. With it set the conflict update
-// is gated on closed_at IS NULL (upsertLiveSQL) and a tombstoned row is left
-// untouched, answered childstore.ErrClosed. Every other caller keeps the
-// clear-on-write semantics it has always had.
+// With rec.RefuseIfClosed, snapshot writes cannot clear a tombstone, whether
+// they race close or address a deterministic native child id. The conflict
+// update is gated on closed_at IS NULL (upsertLiveSQL). The daraja launch
+// fence also refuses writes to closed rows.
 //
 // executor_set is deliberately absent from the conflict update: a fresh row
 // gets it from the INSERT and every later change goes through SetExecutorSet,
@@ -140,7 +141,7 @@ WHERE conversations.child.closed_at IS NULL
 // both pass a check and both write. Re-upserting a row with its own name is not
 // a conflict — ON CONFLICT (child_id) updates in place.
 func (s *Store) Upsert(ctx context.Context, rec childstore.ChildRecord) error {
-	sql := upsertSQL + ` WHERE NOT (conversations.child.labels ? 'rafiki/daraja-notice-launch')`
+	sql := upsertSQL + ` WHERE ` + unmanagedChildFence
 	if rec.RefuseIfClosed {
 		sql = upsertLiveSQL
 	}
@@ -187,9 +188,15 @@ func (s *Store) writeChild(ctx context.Context, rec childstore.ChildRecord, sql 
 		if !rec.RefuseIfClosed || rec.Labels[childstore.DarajaLaunchLabel] != "" {
 			return fmt.Errorf("childstoredb: child write fenced for %s", rec.ChildID)
 		}
-		// The conflict row exists and DO UPDATE's WHERE refused it: the row is
-		// closed, and this write left it exactly as it found it.
-		return fmt.Errorf("childstoredb: upsert %s: %w", rec.ChildID, childstore.ErrClosed)
+		// Distinguish a tombstone from a stale snapshot of a managed launch.
+		closed, err := s.IsClosed(ctx, rec.ChildID)
+		if err != nil {
+			return fmt.Errorf("childstoredb: check fenced child %s: %w", rec.ChildID, err)
+		}
+		if closed {
+			return fmt.Errorf("childstoredb: upsert %s: %w", rec.ChildID, childstore.ErrClosed)
+		}
+		return fmt.Errorf("childstoredb: child write fenced for %s", rec.ChildID)
 	}
 	return nil
 }
@@ -269,18 +276,18 @@ SELECT child_id, status
    AND closed_at IS NULL
  LIMIT 1`
 
-// Delete tombstones the child and removes its event rows in one transaction.
-// The event log is a catch-up buffer for live children; closed children never
-// replay. The child row keeps lineage for conversation history and cost.
-// A missing or already-closed child is not an error.
+// Delete tombstones the child and prunes its event buffer in one transaction.
+// Script records are never pruned. Other children keep their ordinal head,
+// latest fork-fit witness and latest close. A missing or closed child is not
+// an error.
 func (s *Store) Delete(ctx context.Context, childID string) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE conversations.child SET closed_at = now()
 		  WHERE child_id = $1 AND closed_at IS NULL`, childID); err != nil {
 			return fmt.Errorf("childstoredb: tombstone %s: %w", childID, err)
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM conversations.event_log WHERE child_id = $1`, childID); err != nil {
-			return fmt.Errorf("childstoredb: delete event log for %s: %w", childID, err)
+		if err := eventlogdb.PruneClosedChild(ctx, tx, childID); err != nil {
+			return fmt.Errorf("childstoredb: prune event log for %s: %w", childID, err)
 		}
 		return nil
 	})

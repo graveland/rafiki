@@ -945,6 +945,8 @@ func NewController(st *childstore.Store, stateDir, logsDir, socketPath string, d
 		}
 	}
 	clk := clock.RealClock()
+	events := eventLogStore(pool)
+	sweeper, _ := events.(eventSweeper)
 	c := &Controller{
 		st:                st,
 		cm:                newChildManager(),
@@ -969,7 +971,8 @@ func NewController(st *childstore.Store, stateDir, logsDir, socketPath string, d
 		providers:         prov,
 		heldLeases:        make(map[string]store.Lease),
 		native:            nativebus.New(),
-		evlog:             eventLogStore(pool),
+		evlog:             events,
+		eventSweeper:      sweeper,
 		inboxBatch:        inboxBatchConfig(),
 		sentFrames:        make(map[string]sentFrame),
 		rateWatch: rateLimitWatch{
@@ -4416,10 +4419,10 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	}
 }
 
-// Close finalizes an exited child: it removes the in-memory entry, tombstones
-// its conversations.child row and deletes its event_log rows. The child cannot
-// be resumed, reattached or continued. The transcript and usage survive in
-// conversation_message and conversation_turn.
+// Close finalizes an exited child: it tombstones the owned row and prunes its
+// replay buffer before announcing and removing the in-memory entry. Script
+// history and non-script replay anchors survive, as do transcripts and usage.
+// The child cannot be resumed, reattached or continued.
 //
 // The verb is spelled Forget
 // protocol is frozen (see docs/plans/2026-09-01-model-catalog-and-close-design.md
@@ -4510,6 +4513,12 @@ func (c *Controller) Close(childID string) error {
 		return err
 	}
 
+	if owns {
+		if err := c.tombstoneChild(childID); err != nil {
+			return err
+		}
+	}
+
 	// Revoke the daraja's ability to reconnect — the row is going away.
 	// Must run before st.Delete; once the row is gone the OnDisconnect handler
 	// (fired if the daraja was still connected) has no child to label. The
@@ -4543,8 +4552,8 @@ func (c *Controller) Close(childID string) error {
 	// After the store delete, so a message accepted concurrently cannot slip
 	// in behind the drop: validateSendTarget refuses an unknown child.
 	//
-	// Gated on ownsChildRow, the SAME authority the row-delete below already
-	// uses — not holdsLease, which is false for every legitimately forgotten
+	// Gated on ownsChildRow, the SAME authority the tombstone above
+	// uses, not holdsLease, which is false for every legitimately forgotten
 	// child (its lease was already released on exit) and would disable this
 	// drop entirely. loadChildren inserts every daemon's children into this
 	// daemon's local store as exited, including ones genuinely alive on
@@ -4559,9 +4568,7 @@ func (c *Controller) Close(childID string) error {
 	}
 	if c.children != nil && owns {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := c.children.Delete(ctx, childID); err != nil {
-			slog.Warn("delete child row", "childId", childID, "error", err)
-		} else if childstore.IsDaraja(snap.Labels) && snap.Labels[darajaExitConfirmedLabel] != "true" {
+		if childstore.IsDaraja(snap.Labels) && snap.Labels[darajaExitConfirmedLabel] != "true" {
 			c.queueDarajaNotice(childID, "", "the daemon record was closed without a remote stop receipt", true)
 		}
 		// A closed child's schedules go with it: tombstone every open job so a
@@ -4744,17 +4751,23 @@ func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID s
 			}
 		}
 		nativeClosed, err := c.closeNativeChildrenOf(s.ChildID)
+		closed = append(closed, nativeClosed...)
 		if err != nil {
-			slog.Warn("close-all-exited: native child not persisted", "childId", s.ChildID, "errorType", fmt.Sprintf("%T", err))
+			slog.Warn("close-all-exited: native child not finalized", "childId", s.ChildID, "errorType", fmt.Sprintf("%T", err))
 			failed++
 			continue
+		}
+		if ownedRow {
+			if err := c.tombstoneChild(s.ChildID); err != nil {
+				failed++
+				continue
+			}
 		}
 		c.publishChildClosed(s.ChildID)
 		c.st.Delete(s.ChildID)
 		// The row is gone for good; free whatever observer state a late event
 		// (or a send queued before the close) re-created for it.
 		c.trace.ChildGone(s.ChildID)
-		closed = append(closed, nativeClosed...)
 		// The other deletion path, and the one that leaks without this: a row
 		// for a child forgotten here is never pending-for-a-live-child again
 		// and never terminal, so the retention sweep can never reach it.
@@ -4765,9 +4778,7 @@ func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID s
 		}
 		if c.children != nil && ownedRow {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if err := c.children.Delete(ctx, s.ChildID); err != nil {
-				slog.Warn("delete child row", "childId", s.ChildID, "error", err)
-			} else if childstore.IsDaraja(s.Labels) && s.Labels[darajaExitConfirmedLabel] != "true" {
+			if childstore.IsDaraja(s.Labels) && s.Labels[darajaExitConfirmedLabel] != "true" {
 				c.queueDarajaNotice(s.ChildID, "", "the daemon record was closed without a remote stop receipt", true)
 			}
 			if c.schedules != nil {
@@ -4800,7 +4811,7 @@ func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID s
 		closed = append(closed, s.ChildID)
 	}
 	if failed > 0 {
-		return closed, fmt.Errorf("close-all-exited: %d child(ren) not persisted", failed)
+		return closed, fmt.Errorf("close-all-exited: %d child(ren) not finalized", failed)
 	}
 	return closed, nil
 }
@@ -6147,11 +6158,11 @@ func (c *Controller) writeRecordLastStatus(childID string, lastStatus string) er
 		if snap.Kind == protocol.KindFundi || snap.Native {
 			rec.ConversationID = snap.SessionID
 		}
-		// A native thread child's write must never clear a close tombstone: its
-		// id is deterministic, so the row an operator closed is one this daemon
-		// can still address (see childstore.ChildRecord.RefuseIfClosed). The
-		// database decides that, not the caller's IsClosed read.
-		rec.RefuseIfClosed = snap.Native
+		// A close commits before removing the in-memory entry. Late snapshot
+		// writers must not reopen a tombstone, even if they read the entry
+		// before it disappeared. Native ids can also be addressed by later
+		// turns, so the database is the authority in both cases.
+		rec.RefuseIfClosed = true
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err := c.children.Upsert(ctx, rec)
 		cancel()

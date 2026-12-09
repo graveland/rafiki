@@ -419,7 +419,7 @@ func TestUpsertRefuseIfClosedLeavesTheTombstone(t *testing.T) {
 	c.False(closed, "the general Upsert semantics are unchanged for every other caller")
 }
 
-func TestDeleteRemovesEventLogRows(t *testing.T) {
+func TestDeletePrunesEventLogRows(t *testing.T) {
 	ck := assert.NewAborting(t)
 	pool := testPool(t)
 	s := New(pool)
@@ -437,7 +437,9 @@ func TestDeleteRemovesEventLogRows(t *testing.T) {
 			ChildID: child, Kind: protocol.KindFundi, Status: string(protocol.StatusExited), SpawnedAt: time.Now(),
 		}))
 		_, err := pool.Exec(ctx, `INSERT INTO conversations.event_log (child_id, ordinal, type, payload)
-			SELECT $1, n, 'user_message', '{}' FROM generate_series(0,2) AS n`, child)
+			SELECT $1, n, CASE n WHEN 1 THEN 'turn_end' WHEN 2 THEN 'compaction_boundary'
+			WHEN 3 THEN 'child_closed' WHEN 4 THEN 'child_closed' ELSE 'user_message' END, '{}'
+			FROM generate_series(0,6) AS n`, child)
 		ck.NoError(err)
 	}
 	ck.NoError(s.Delete(ctx, id))
@@ -445,9 +447,9 @@ func TestDeleteRemovesEventLogRows(t *testing.T) {
 	closed, err := s.IsClosed(ctx, id)
 	ck.NoError(err)
 	ck.True(closed)
-	for child, want := range map[string]int{id: 0, other: 3} {
-		var count int
-		ck.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.event_log WHERE child_id=$1`, child).Scan(&count))
-		ck.Eq(want, count)
+	for child, want := range map[string][]int32{id: {2, 4, 6}, other: {0, 1, 2, 3, 4, 5, 6}} {
+		var got []int32
+		ck.NoError(pool.QueryRow(ctx, `SELECT array_agg(ordinal ORDER BY ordinal) FROM conversations.event_log WHERE child_id=$1`, child).Scan(&got))
+		ck.EqDeep(want, got)
 	}
 }

@@ -4,10 +4,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"go.graveland.dev/rafiki/pkg/eventlogdb"
 	"go.graveland.dev/rafiki/pkg/paths"
@@ -16,6 +19,8 @@ import (
 type eventSweeper interface {
 	Sweep(ctx context.Context, cutoff time.Time, batch int) (int64, error)
 }
+
+var _ eventSweeper = (*eventlogdb.Store)(nil)
 
 func readEventRetention() (time.Duration, error) {
 	value, ok := os.LookupEnv(paths.EventRetention)
@@ -48,7 +53,13 @@ func (c *Controller) runEventRetentionSweep(ctx context.Context) {
 	deleted, err := c.eventSweeper.Sweep(sctx, cutoff, 10000)
 	duration := time.Since(start)
 	if err != nil {
-		slog.Warn("event retention sweep failed", "deleted", deleted, "duration", duration, "errorType", fmt.Sprintf("%T", err))
+		var pgErr *pgconn.PgError
+		var sqlstate string
+		if errors.As(err, &pgErr) {
+			sqlstate = pgErr.Code
+		}
+		slog.Warn("event retention sweep failed", "deleted", deleted, "duration", duration,
+			"deadlineExceeded", errors.Is(err, context.DeadlineExceeded), "sqlstate", sqlstate)
 		return
 	}
 	slog.Info("event retention sweep complete", "deleted", deleted, "duration", duration)

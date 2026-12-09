@@ -59,10 +59,12 @@ func (c *Controller) forkMemoryFitContext(ctx context.Context, req protocol.Spaw
 	rec.ChildID = source
 	// The latest relevant event must be a turn with usage. Both /clear and
 	// compaction emit a compaction_boundary and invalidate older turn usage.
+	// Bound the scan for unclosed children. A closed source's retained witness
+	// can be separated from the head by an arbitrarily large ordinal gap.
 	err = c.pool.QueryRow(read, `SELECT ordinal,payload,created_at FROM conversations.event_log
  WHERE child_id=$1 AND type IN ('turn_end','compaction_boundary')
- AND ordinal >= (SELECT max(ordinal)-4095 FROM conversations.event_log WHERE child_id=$1)
- ORDER BY ordinal DESC LIMIT 1`, source).Scan(&rec.Ordinal, &rec.Payload, &rec.CreatedAt)
+ AND ($2 OR ordinal >= (SELECT max(ordinal)-4095 FROM conversations.event_log WHERE child_id=$1))
+ ORDER BY ordinal DESC LIMIT 1`, source, src.Closed).Scan(&rec.Ordinal, &rec.Payload, &rec.CreatedAt)
 	if err != nil {
 		return ctx
 	}

@@ -108,13 +108,9 @@ type ChildRecord struct {
 	// (stored as SQL NULL). See childstore.Session.LastTurnError.
 	LastTurnError string
 
-	// RefuseIfClosed makes the row write refuse a TOMBSTONED row instead of
-	// clearing its closed_at: the write is then childstore.ErrClosed and the row
-	// is left exactly as it was. It is set for native thread children only, whose
-	// id is deterministic (<parent>:<thread>) and can therefore address the row
-	// an operator closed — the one place the closed_at = NULL clear would
-	// resurrect durable state. Every other writer keeps the clear-on-write
-	// semantics: their ids are never reused.
+	// RefuseIfClosed prevents a snapshot write from clearing a tombstone,
+	// including a late write racing close and a write for a deterministic
+	// native thread id. A tombstoned row is left as it was.
 	RefuseIfClosed bool
 }
 

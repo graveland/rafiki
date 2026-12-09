@@ -583,7 +583,7 @@ func (c *Controller) nativeParentEnded(snap childstore.Snapshot, resuming map[st
 // to another daemon), and the store entry is still forgotten here, exactly as
 // the parent's own close forgets a foreign row locally.
 //
-// Fail-closed on a persist error, like the parent's: a child whose lineage
+// Fail-closed on a persist or tombstone error, like the parent's: a child whose lineage
 // could not be recorded must not silently drop out of its ancestors' spend, so
 // the child stays in the store and the caller gets the error. The ONE exception
 // is childstore.ErrClosed — the row is already tombstoned, so there is nothing
@@ -612,6 +612,11 @@ func (c *Controller) closeNativeChild(childID string) error {
 			}
 		}
 	}
+	if owns {
+		if err := c.tombstoneChild(childID); err != nil {
+			return err
+		}
+	}
 	// Before the delete, like every close site: the event carries the lineage a
 	// subscriber still drawing the row needs.
 	c.publishChildClosed(childID)
@@ -622,9 +627,6 @@ func (c *Controller) closeNativeChild(childID string) error {
 	if owns && c.children != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := c.children.Delete(ctx, childID); err != nil {
-			slog.Warn("delete native child row", "childId", childID, "error", err)
-		}
 		// A closed child's conversations are closed with it, exactly as Close does
 		// for a real child: this thread's own branch conversation, and any deeper
 		// thread that names it. Best effort — the row is already tombstoned.

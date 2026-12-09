@@ -774,7 +774,6 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 
 	ctrl := NewController(st, stateDir, logsDir, socketPath, dumper, pool, rawTrace, rawTraceAll, baseCtx, execStore, userStore, skillStore, prov)
 	ctrl.eventRetention = retention
-	ctrl.eventSweeper, _ = ctrl.evlog.(eventSweeper)
 	// The daemon id resolved above is the tracing resource's instance id; the
 	// Controller resolves its own copy in NewController, before it starts the
 	// goroutines that read it, so nothing is patched onto it after construction.
