@@ -243,6 +243,33 @@ the rows it adds afterwards need not match the restored schema. `rafikid db
 restore` refuses to start while a local daemon answers on its socket for that
 reason, and `--force` is the acknowledgement.
 
+### Compacting stored request prefixes
+
+After applying the prefix-parts migration, **upgrade every daemon writer on
+this database before starting compaction**. Upgraded daemons can stay running.
+`rafikid db compact-prefixes --dry-run` counts candidates without rewriting
+turns. Run `rafikid db compact-prefixes` to deduplicate legacy envelopes on
+completed turns and fill in missing comparison keys. It commits one batch at a
+time (`--batch` defaults to 200); rerunning after an interrupt skips keyed rows.
+
+Pending and error turns are left alone because they can receive late writes.
+JSON `null` envelopes stay keyless. A completed turn without an envelope stays
+keyless unless its most recent stored predecessor envelope is complete, keyed,
+and has the same routing prefix hash. The compactor checks reconstruction
+against the stored JSONB, not the original wire spelling: JSONB normalizes
+numbers, so live and backfilled comparison keys or part addresses can differ
+for otherwise equivalent content. The routing prefix hash is not changed.
+Reported bytes cover the rewritten `prefix_content` column only, not parts,
+indexes, or the space the operating system can reclaim.
+
+To return freed space to the operating system, stop every daemon using the
+database before the following table rewrite, which takes an exclusive lock
+and needs temporary disk space:
+
+```sh
+rafikid db psql -- -c 'VACUUM FULL conversations.conversation_turn'
+```
+
 ### Removing TimescaleDB
 
 rafiki no longer uses TimescaleDB. The migrations create ordinary tables, and

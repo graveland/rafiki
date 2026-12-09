@@ -18,7 +18,7 @@ import (
 func newDbCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "db",
-		Short: "Operate on rafikid's database on this host: psql, backup, restore, memory-reentry",
+		Short: "Operate on rafikid's database on this host: psql, backup, restore, memory-reentry, compact-prefixes",
 		Long: `Verbs that reach rafikid's database from the machine rafikid runs on.
 
 A database has no remote face here: RAFIKI_DB names either a server this host
@@ -28,7 +28,8 @@ client's own "rafiki db" passthrough forwards to them instead of dialling.
 
 Subcommands: psql (open a client on the database), backup (write a dump, or a
 physical copy of the embedded data directory), restore (put one back; --force is required because it destroys what the backup
-covers), and memory-reentry (protected-memory rollback inventory and check).`,
+covers), memory-reentry (protected-memory rollback inventory and check), and
+compact-prefixes (deduplicate stored request envelopes).`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -43,6 +44,7 @@ covers), and memory-reentry (protected-memory rollback inventory and check).`,
 	cmd.AddCommand(newDbBackupCmd())
 	cmd.AddCommand(newDbRestoreCmd())
 	cmd.AddCommand(newDbMemoryReentryCmd())
+	cmd.AddCommand(newDbCompactPrefixesCmd())
 
 	return cmd
 }

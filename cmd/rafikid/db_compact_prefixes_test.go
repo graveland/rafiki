@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/multigres/testkit/assert"
+
+	"go.graveland.dev/rafiki/pkg/prefixpart"
+)
+
+func compactFixture(t *testing.T) (*pgxpool.Pool, compactPrefixesOptions) {
+	t.Helper()
+	pool := openTestPool(t)
+	scope := uuid.NewString()
+	t.Cleanup(func() {
+		_, err := pool.Exec(context.Background(), `DELETE FROM conversations.conversation_turn WHERE conversation_id = $1`, scope)
+		assert.NewCollecting(t).NoError(err)
+	})
+	return pool, compactPrefixesOptions{batch: 200, conversationID: scope, progress: io.Discard}
+}
+
+func compactSeed(t *testing.T, pool *pgxpool.Pool, opts compactPrefixesOptions, offset int, status string, envelope []byte, key *string, hash string) string {
+	t.Helper()
+	id := uuid.NewString()
+	_, err := pool.Exec(t.Context(), `INSERT INTO conversations.conversation_turn
+		(id, conversation_id, ordinal, status, created_at, prefix_content, prefix_key, prefix_hash)
+		VALUES ($1, $2, 0, $3, $4, $5::jsonb, $6, $7)`, id, opts.conversationID, status,
+		time.Unix(int64(offset), 0), envelope, key, hash)
+	assert.NewAborting(t).NoError(err)
+	return id
+}
+
+type compactSnapshot struct {
+	raw    []byte
+	key    *string
+	status string
+	size   int64
+	tid    string
+}
+
+func compactRead(t *testing.T, pool *pgxpool.Pool, id string) compactSnapshot {
+	t.Helper()
+	var s compactSnapshot
+	assert.NewAborting(t).NoError(pool.QueryRow(t.Context(), `SELECT prefix_content, prefix_key, status,
+		coalesce(pg_column_size(prefix_content), 0), ctid::text FROM conversations.conversation_turn WHERE id = $1`, id).
+		Scan(&s.raw, &s.key, &s.status, &s.size, &s.tid))
+	return s
+}
+
+func compactTestEnvelope(t *testing.T, pool *pgxpool.Pool, model string) []byte {
+	t.Helper()
+	// Include numerics inside and outside a part, and a literal reference marker.
+	wire := fmt.Appendf(nil, `{"model":%q,"n":-0,"tools":[{"description":%q,"n":1e3,"exact":12345678901234567890}],"metadata":{"$part":%q}}`,
+		model, uuid.NewString()+strings.Repeat("x", 1500), uuid.NewString())
+	var raw []byte
+	c := assert.NewAborting(t)
+	c.NoError(pool.QueryRow(t.Context(), `SELECT $1::jsonb`, wire).Scan(&raw))
+	_, parts, err := prefixpart.Split(raw)
+	c.NoError(err)
+	hashes := make([][]byte, 0, len(parts))
+	for _, p := range parts {
+		hashes = append(hashes, p.Hash[:])
+	}
+	t.Cleanup(func() {
+		_, err := pool.Exec(context.Background(), `DELETE FROM conversations.prefix_part WHERE hash = ANY($1)`, hashes)
+		assert.NewCollecting(t).NoError(err)
+	})
+	return raw
+}
+
+func compactPartCount(t *testing.T, pool *pgxpool.Pool, raw []byte) int64 {
+	t.Helper()
+	c := assert.NewAborting(t)
+	_, parts, err := prefixpart.Split(raw)
+	c.NoError(err)
+	var n int64
+	for _, p := range parts {
+		var count int64
+		c.NoError(pool.QueryRow(t.Context(), `SELECT count(*) FROM conversations.prefix_part WHERE hash=$1`, p.Hash[:]).Scan(&count))
+		n += count
+	}
+	return n
+}
+
+func TestCompactPrefixesConvertsAndExpands(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool, opts := compactFixture(t)
+	opts.batch = 1
+	a, b := compactTestEnvelope(t, pool, "a"), compactTestEnvelope(t, pool, "b")
+	one := compactSeed(t, pool, opts, 1, "complete", a, nil, "hash-a")
+	two := compactSeed(t, pool, opts, 2, "complete", nil, nil, "hash-a")
+	three := compactSeed(t, pool, opts, 3, "complete", b, nil, "hash-b")
+	jsonNull := compactSeed(t, pool, opts, 4, "complete", []byte("null"), nil, "hash-b")
+	afterNull := compactSeed(t, pool, opts, 5, "complete", nil, nil, "hash-b")
+	noPredecessor := compactSeed(t, pool, opts, 0, "complete", nil, nil, "hash-a")
+	before := compactRead(t, pool, one).size + compactRead(t, pool, three).size
+	nulls := []string{jsonNull, afterNull, noPredecessor}
+	unchanged := make([]compactSnapshot, len(nulls))
+	for i, id := range nulls {
+		unchanged[i] = compactRead(t, pool, id)
+	}
+	stats, err := compactPrefixes(t.Context(), pool, opts)
+	c.NoError(err)
+	c.Eq(int64(3), stats.converted)
+	c.Eq(int64(4), stats.parts)
+	c.Eq(int64(3), stats.skipped)
+	c.Eq(before, stats.before)
+	c.Eq(compactRead(t, pool, one).size+compactRead(t, pool, three).size, stats.after)
+	for id, orig := range map[string][]byte{one: a, three: b} {
+		s := compactRead(t, pool, id)
+		c.Eq(false, bytes.Equal(orig, s.raw))
+		want, err := prefixpart.Canonical(orig)
+		c.NoError(err)
+		got, err := prefixpart.ExpandPrefix(t.Context(), pool, s.raw, true)
+		c.NoError(err)
+		c.EqDeep(want, got)
+		key, err := prefixpart.Key(orig)
+		c.NoError(err)
+		c.NotNil(s.key)
+		c.Eq(key, *s.key)
+	}
+	c.EqDeep(compactRead(t, pool, one).key, compactRead(t, pool, two).key)
+	c.Eq(false, *compactRead(t, pool, one).key == *compactRead(t, pool, three).key)
+	for i, id := range nulls {
+		c.EqDeep(unchanged[i], compactRead(t, pool, id))
+	}
+}
+
+func TestCompactPrefixesResumes(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool, opts := compactFixture(t)
+	a := compactTestEnvelope(t, pool, "resume")
+	first := compactSeed(t, pool, opts, 1, "complete", a, nil, "hash")
+	second := compactSeed(t, pool, opts, 2, "complete", a, nil, "hash")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	opts.batch, opts.afterBatch = 1, cancel
+	stats, err := compactPrefixes(ctx, pool, opts)
+	c.Eq(true, errors.Is(err, context.Canceled))
+	c.Eq(int64(1), stats.converted)
+	already := compactRead(t, pool, first)
+	c.NotNil(already.key)
+	c.Nil(compactRead(t, pool, second).key)
+	var progress bytes.Buffer
+	opts.afterBatch, opts.progress = nil, &progress
+	stats, err = compactPrefixes(t.Context(), pool, opts)
+	c.NoError(err)
+	c.Eq(int64(1), stats.converted)
+	c.Eq(int64(0), stats.parts)
+	c.StrContains(progress.String(), "1 already keyed rows")
+	c.EqDeep(already, compactRead(t, pool, first)) // ctid also detects a byte-identical update.
+	c.EqDeep(already.key, compactRead(t, pool, second).key)
+}
+
+func TestCompactPrefixesSkipsNewRows(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool, opts := compactFixture(t)
+	raw := compactTestEnvelope(t, pool, "new")
+	rewritten, parts, err := prefixpart.Split(raw)
+	c.NoError(err)
+	key, err := prefixpart.Key(raw)
+	c.NoError(err)
+	c.NoError(prefixpart.StoreParts(t.Context(), pool, parts))
+	id := compactSeed(t, pool, opts, 1, "complete", rewritten, &key, "hash")
+	before := compactRead(t, pool, id)
+	stats, err := compactPrefixes(t.Context(), pool, opts)
+	c.NoError(err)
+	c.Eq(compactPrefixesStats{}, stats)
+	c.EqDeep(before, compactRead(t, pool, id))
+}
+
+func TestCompactPrefixesSelfCheckRefuses(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool, opts := compactFixture(t)
+	a, b := compactTestEnvelope(t, pool, "valid"), compactTestEnvelope(t, pool, "bad")
+	first := compactSeed(t, pool, opts, 1, "complete", a, nil, "a")
+	bad := compactSeed(t, pool, opts, 2, "complete", b, nil, "b")
+	beforeFirst, beforeBad := compactRead(t, pool, first), compactRead(t, pool, bad)
+	original := compactPrefixesSplit
+	t.Cleanup(func() { compactPrefixesSplit = original })
+	compactPrefixesSplit = func(raw []byte) ([]byte, []prefixpart.Part, error) {
+		if bytes.Equal(raw, b) {
+			// The output expands cleanly but is not the source. Mutate the input,
+			// too, to detect a check against bytes captured only after the split.
+			copy(raw, `{"different":true}`)
+			return []byte(`{"different":true}`), nil, nil
+		}
+		return original(raw)
+	}
+	opts.storeParts = func(context.Context, prefixpart.Execer, []prefixpart.Part) error {
+		t.Error("StoreParts called before the whole batch passed its split proof")
+		return errors.New("premature store")
+	}
+	_, err := compactPrefixes(t.Context(), pool, opts)
+	c.NotNil(err)
+	c.StrContains(err.Error(), bad)
+	c.StrContains(err.Error(), "expanded bytes differ")
+	c.EqDeep(beforeFirst, compactRead(t, pool, first))
+	c.EqDeep(beforeBad, compactRead(t, pool, bad))
+	c.Eq(int64(0), compactPartCount(t, pool, a))
+}
+
+func TestCompactPrefixesRollsBackBatchOnUpdateError(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool, opts := compactFixture(t)
+	a, b := compactTestEnvelope(t, pool, "first"), compactTestEnvelope(t, pool, "last")
+	first := compactSeed(t, pool, opts, 1, "complete", a, nil, "a")
+	last := compactSeed(t, pool, opts, 2, "complete", b, nil, "b")
+	beforeFirst, beforeLast := compactRead(t, pool, first), compactRead(t, pool, last)
+	original := compactPrefixesSplit
+	t.Cleanup(func() { compactPrefixesSplit = original })
+	var lastRewrite []byte
+	compactPrefixesSplit = func(raw []byte) ([]byte, []prefixpart.Part, error) {
+		rewritten, parts, err := original(raw)
+		if bytes.Equal(raw, b) {
+			lastRewrite = rewritten
+		}
+		return rewritten, parts, err
+	}
+	opts.storeParts = func(ctx context.Context, x prefixpart.Execer, parts []prefixpart.Part) error {
+		if err := prefixpart.StoreParts(ctx, x, parts); err != nil {
+			return err
+		}
+		// Inject a database-side update failure after proof and part insertion.
+		lastRewrite[0] = '!'
+		return nil
+	}
+	stats, err := compactPrefixes(t.Context(), pool, opts)
+	c.NotNil(err)
+	c.StrContains(err.Error(), "invalid input syntax for type json")
+	c.Eq(compactPrefixesStats{}, stats)
+	c.EqDeep(beforeFirst, compactRead(t, pool, first))
+	c.EqDeep(beforeLast, compactRead(t, pool, last))
+	c.Eq(int64(0), compactPartCount(t, pool, a)+compactPartCount(t, pool, b))
+}
+
+func TestCompactPrefixesDryRunWritesNothing(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool, opts := compactFixture(t)
+	raw := compactTestEnvelope(t, pool, "dry")
+	with := compactSeed(t, pool, opts, 1, "complete", raw, nil, "hash")
+	without := compactSeed(t, pool, opts, 2, "complete", nil, nil, "hash")
+	beforeWith, beforeWithout := compactRead(t, pool, with), compactRead(t, pool, without)
+	var progress bytes.Buffer
+	opts.dryRun, opts.progress = true, &progress
+	stats, err := compactPrefixes(t.Context(), pool, opts)
+	c.NoError(err)
+	c.Eq(compactPrefixesStats{}, stats)
+	c.StrContains(progress.String(), "1 complete envelopes, 1 complete rows without an envelope")
+	c.EqDeep(beforeWith, compactRead(t, pool, with))
+	c.EqDeep(beforeWithout, compactRead(t, pool, without))
+	c.Eq(int64(0), compactPartCount(t, pool, raw))
+}
+
+func TestCompactPrefixesStoresDeduplicatedPartsOnce(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool, opts := compactFixture(t)
+	a, b := compactTestEnvelope(t, pool, "a"), compactTestEnvelope(t, pool, "b")
+	one := compactSeed(t, pool, opts, 1, "complete", a, nil, "a")
+	compactSeed(t, pool, opts, 2, "complete", b, nil, "b")
+	compactSeed(t, pool, opts, 3, "complete", a, nil, "a")
+	calls := 0
+	opts.storeParts = func(ctx context.Context, x prefixpart.Execer, parts []prefixpart.Part) error {
+		calls++
+		c.Eq(4, len(parts))
+		c.Nil(compactRead(t, pool, one).key)
+		return prefixpart.StoreParts(ctx, x, parts)
+	}
+	stats, err := compactPrefixes(t.Context(), pool, opts)
+	c.NoError(err)
+	c.Eq(1, calls)
+	c.Eq(int64(3), stats.converted)
+	c.Eq(int64(4), stats.parts)
+}
+
+func TestCompactPrefixesRechecksStatusAndExcludesLegacyLateWrites(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool, opts := compactFixture(t)
+	a, b := compactTestEnvelope(t, pool, "eligible"), compactTestEnvelope(t, pool, "late")
+	eligible := compactSeed(t, pool, opts, 1, "complete", a, nil, "a")
+	pending := compactSeed(t, pool, opts, 2, "pending", b, nil, "b")
+	late := compactSeed(t, pool, opts, 3, "error", nil, nil, "b")
+	racing := compactSeed(t, pool, opts, 4, "complete", a, nil, "a")
+	missing := compactSeed(t, pool, opts, 5, "complete", nil, nil, "a")
+	pendingMissing := compactSeed(t, pool, opts, 2, "pending", nil, nil, "a")
+	errorMissing := compactSeed(t, pool, opts, 2, "error", nil, nil, "a")
+	mismatched := compactSeed(t, pool, opts, 2, "complete", nil, nil, "b")
+	unchanged := make(map[string]compactSnapshot)
+	for _, id := range []string{pending, pendingMissing, errorMissing, mismatched, missing} {
+		unchanged[id] = compactRead(t, pool, id)
+	}
+	opts.storeParts = func(ctx context.Context, x prefixpart.Execer, parts []prefixpart.Part) error {
+		_, err := pool.Exec(ctx, `UPDATE conversations.conversation_turn SET prefix_content = $2::jsonb WHERE id = $1`, late, b)
+		if err != nil {
+			return err
+		}
+		_, err = pool.Exec(ctx, `UPDATE conversations.conversation_turn SET status = 'error', prefix_content = $2::jsonb WHERE id = $1`, racing, b)
+		if err != nil {
+			return err
+		}
+		return prefixpart.StoreParts(ctx, x, parts)
+	}
+	stats, err := compactPrefixes(t.Context(), pool, opts)
+	c.NoError(err)
+	c.Eq(int64(1), stats.converted)
+	c.NotNil(compactRead(t, pool, eligible).key)
+	for id, before := range unchanged {
+		c.EqDeep(before, compactRead(t, pool, id))
+	}
+	for _, id := range []string{late, racing} {
+		s := compactRead(t, pool, id)
+		c.EqDeep(b, s.raw)
+		c.Nil(s.key)
+	}
+	c.Eq(int64(0), compactPartCount(t, pool, b))
+}
+
+func TestCompactPrefixesConcurrentRunsAndLiveWriter(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool, opts := compactFixture(t)
+	a := compactTestEnvelope(t, pool, "shared")
+	live := compactSeed(t, pool, opts, 1, "complete", a, nil, "before")
+	legacy := compactSeed(t, pool, opts, 2, "complete", a, nil, "before")
+	rewritten, parts, err := prefixpart.Split(a)
+	c.NoError(err)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ready := make(chan struct{}, 2)
+	start := make(chan struct{})
+	opts.storeParts = func(ctx context.Context, x prefixpart.Execer, parts []prefixpart.Part) error {
+		ready <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-start:
+			return prefixpart.StoreParts(ctx, x, parts)
+		}
+	}
+	type result struct {
+		stats compactPrefixesStats
+		err   error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			stats, err := compactPrefixes(ctx, pool, opts)
+			results <- result{stats, err}
+		}()
+	}
+	defer func() {
+		cancel()
+		for range 2 {
+			<-results
+		}
+	}()
+	for range 2 {
+		select {
+		case <-ctx.Done():
+			c.NoError(ctx.Err(), "both compactions must reach the part insert")
+		case <-ready:
+		}
+	}
+	// Model the upgraded writer committing parts and the final turn row in
+	// one transaction, while both backfill batches hold older candidate reads.
+	liveKey := "live-key"
+	c.NoError(pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if err := prefixpart.StoreParts(ctx, tx, parts); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE conversations.conversation_turn SET prefix_content=$2::jsonb, prefix_key=$3 WHERE id=$1`, live, rewritten, liveKey)
+		return err
+	}))
+	before := compactRead(t, pool, live)
+	close(start)
+	first, second := <-results, <-results
+	// Keep the deferred drain valid on both success and early failure.
+	results <- first
+	results <- second
+	c.NoError(first.err)
+	c.NoError(second.err)
+	c.Eq(int64(1), first.stats.converted+second.stats.converted)
+	c.Eq(int64(0), first.stats.parts+second.stats.parts)
+	c.NotNil(compactRead(t, pool, legacy).key)
+	c.EqDeep(before, compactRead(t, pool, live))
+}
