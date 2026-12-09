@@ -8,95 +8,231 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 )
 
+const (
+	prefixLookupIndex = "conversations.conversation_turn_prefix_content_idx"
+	createPrefixIndex = `CREATE INDEX conversation_turn_prefix_content_idx ON conversations.conversation_turn `
+	prefixLookupKeys  = `(conversation_id, prefix_key, created_at DESC, id DESC)`
+	broadPrefixWhere  = ` WHERE prefix_content IS NOT NULL`
+	narrowPrefixWhere = broadPrefixWhere + ` AND prefix_key IS NOT NULL`
+	broadPrefixIndex  = createPrefixIndex + prefixLookupKeys + broadPrefixWhere
+	narrowPrefixIndex = createPrefixIndex + prefixLookupKeys + narrowPrefixWhere
+)
+
 func TestMigrate0088PrefixLookupIndex(t *testing.T) {
-	const index = "conversations.conversation_turn_prefix_content_idx"
-	for _, start := range []string{"fresh", "stamped_0087", "stamped_0087_with_broad_index"} {
-		t.Run(start, func(t *testing.T) {
+	for _, start := range []struct{ name, existing string }{
+		{name: "fresh"},
+		{name: "stamped_0087"},
+		{name: "stamped_0087_with_broad_index", existing: broadPrefixIndex},
+		{name: "stamped_0087_with_narrow_index", existing: narrowPrefixIndex},
+	} {
+		t.Run(start.name, func(t *testing.T) {
 			ctx := t.Context()
 			c := assert.NewAborting(t)
 			pool := testPool(t)
-			if start != "fresh" {
+			var before uint32
+			if start.name != "fresh" {
 				c.NoError(migrateTo(ctx, pool, 87))
-				var version int
-				c.NoError(pool.QueryRow(ctx, `SELECT max(version) FROM `+migrationsTable).Scan(&version))
-				c.Eq(87, version)
-				var absent bool
-				c.NoError(pool.QueryRow(ctx, `SELECT to_regclass($1) IS NULL`, index).Scan(&absent))
-				c.True(absent, "0087 must not create the index")
-				if start == "stamped_0087_with_broad_index" {
-					_, err := pool.Exec(ctx, `CREATE INDEX conversation_turn_prefix_content_idx
-						ON conversations.conversation_turn (conversation_id, prefix_key, created_at DESC, id DESC)
-						WHERE prefix_content IS NOT NULL`)
+				c.Eq(uint32(0), prefixIndexOID(t, pool), "0087 must not create the index")
+				if start.existing != "" {
+					_, err := pool.Exec(ctx, start.existing)
 					c.NoError(err)
+					before = prefixIndexOID(t, pool)
 				}
 			}
 			c.NoError(Migrate(ctx, pool))
-			var name string
+			var name, predicate, def string
 			c.NoError(pool.QueryRow(ctx, `SELECT name FROM `+migrationsTable+` WHERE version=88`).Scan(&name))
 			c.Eq("prefix_lookup_index", name)
-			var oid, after uint32
-			var predicate, def string
-			c.NoError(pool.QueryRow(ctx, `SELECT indexrelid, pg_get_expr(indpred, indrelid), pg_get_indexdef(indexrelid)
-				FROM pg_index WHERE indexrelid = $1::regclass`, index).Scan(&oid, &predicate, &def))
+			oid := prefixIndexOID(t, pool)
+			c.NoError(pool.QueryRow(ctx, `SELECT pg_get_expr(indpred, indrelid), pg_get_indexdef(indexrelid)
+				FROM pg_index WHERE indexrelid=$1`, oid).Scan(&predicate, &def))
 			c.Eq("((prefix_content IS NOT NULL) AND (prefix_key IS NOT NULL))", predicate)
-			c.StrContains(def, "(conversation_id, prefix_key, created_at DESC, id DESC)")
+			c.StrContains(def, prefixLookupKeys)
+			switch start.existing {
+			case narrowPrefixIndex:
+				c.Eq(before, oid, "keep the existing narrow index")
+			case broadPrefixIndex:
+				c.True(before != oid, "replace the broad index")
+			}
 
-			// Execute the DDL again, not merely the version-skipping runner.
+			// Run the actual SQL again with different deparser settings.
 			up, err := os.ReadFile("migrations/0088_prefix_lookup_index.up.sql")
 			c.NoError(err)
-			_, err = pool.Exec(ctx, string(up))
-			c.NoError(err)
-			c.NoError(pool.QueryRow(ctx, `SELECT to_regclass($1)::oid`, index).Scan(&after))
-			c.Eq(oid, after, "a second application must not rebuild the index")
-
-			// Check usability for a parameterized lookup, even when the planner
-			// cannot see the key value. Avoid cost comparisons on an empty DB.
 			tx, err := pool.Begin(ctx)
 			c.NoError(err)
 			defer func() { _ = tx.Rollback(ctx) }()
-			_, err = tx.Exec(ctx, `SET LOCAL enable_seqscan = off;
-				SET LOCAL plan_cache_mode = force_generic_plan;
-				PREPARE prefix_lookup (uuid, text, timestamptz, uuid) AS
-				SELECT prefix_content FROM conversations.conversation_turn
-				WHERE conversation_id=$1 AND prefix_key=$2 AND prefix_content IS NOT NULL
-				AND (created_at, id) <= ($3, $4)
-				ORDER BY created_at DESC, id DESC LIMIT 1;
-				PREPARE prefix_exists (uuid, text, timestamptz, uuid) AS
-				SELECT EXISTS (SELECT 1 FROM conversations.conversation_turn
-				WHERE conversation_id=$1 AND prefix_key=$2 AND prefix_content IS NOT NULL
-				AND (created_at, id) < ($3, $4))`)
+			_, err = tx.Exec(ctx, `SET LOCAL search_path = conversations, public; SET LOCAL quote_all_identifiers = on;`+string(up))
 			c.NoError(err)
-			id := uuid.NewString()
-			for _, stmt := range []string{"prefix_lookup", "prefix_exists"} {
-				rows, err := tx.Query(ctx, `EXPLAIN (COSTS OFF) EXECUTE `+stmt+` ('`+id+`', 'test', '2026-01-01', '`+id+`')`)
-				c.NoError(err)
-				defer rows.Close()
-				var plan []string
-				for rows.Next() {
-					var line string
-					c.NoError(rows.Scan(&line))
-					plan = append(plan, line)
-				}
-				c.NoError(rows.Err())
-				c.StrContains(strings.Join(plan, "\n"), "using conversation_turn_prefix_content_idx", stmt)
-			}
-			c.NoError(tx.Rollback(ctx))
+			var path, quotes string
+			c.NoError(tx.QueryRow(ctx, `SELECT current_setting('search_path'), current_setting('quote_all_identifiers')`).Scan(&path, &quotes))
+			c.Eq("conversations, public", path)
+			c.Eq("on", quotes)
+			c.NoError(tx.Commit(ctx))
+			c.Eq(oid, prefixIndexOID(t, pool), "a second application must not rebuild the index")
 
+			if start.name == "fresh" {
+				checkPrefixIndexPlans(t, pool)
+			}
+			assertData := seedPrefixMigrationData(t, pool)
 			down, err := os.ReadFile("migrations/0088_prefix_lookup_index.down.sql")
 			c.NoError(err)
 			for range 2 {
 				_, err = pool.Exec(ctx, string(down))
 				c.NoError(err)
 			}
-			var lookupOnly bool
-			c.NoError(pool.QueryRow(ctx, `SELECT to_regclass($1) IS NULL
-				AND to_regclass('conversations.prefix_part') IS NOT NULL
-				AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='conversations'
-				AND table_name='conversation_turn' AND column_name='prefix_key')`, index).Scan(&lookupOnly))
-			c.True(lookupOnly, "0088 down must remove only the index")
+			c.Eq(uint32(0), prefixIndexOID(t, pool), "0088 down removes the index")
+			assertData()
 		})
 	}
+}
+
+func TestMigrate0088RejectsIncompatiblePrefixLookupIndex(t *testing.T) {
+	for _, bad := range []struct{ name, ddl string }{
+		{"wrong_table", `CREATE TABLE conversations.other_turn (LIKE conversations.conversation_turn);
+			CREATE INDEX conversation_turn_prefix_content_idx ON conversations.other_turn ` + prefixLookupKeys + broadPrefixWhere},
+		{"wrong_keys", createPrefixIndex + `(conversation_id, created_at DESC, id DESC)` + broadPrefixWhere},
+		{"wrong_access_method", createPrefixIndex + `USING brin (conversation_id, prefix_key, created_at, id)` + broadPrefixWhere},
+		{"wrong_order", createPrefixIndex + `(conversation_id, prefix_key, created_at, id DESC)` + broadPrefixWhere},
+		{"wrong_null_order", createPrefixIndex + `(conversation_id, prefix_key, created_at DESC NULLS LAST, id DESC)` + narrowPrefixWhere},
+		{"unique", `CREATE UNIQUE INDEX conversation_turn_prefix_content_idx ON conversations.conversation_turn ` + prefixLookupKeys + narrowPrefixWhere},
+		{"wrong_predicate", createPrefixIndex + prefixLookupKeys + ` WHERE prefix_key IS NOT NULL`},
+		{"included_column", createPrefixIndex + prefixLookupKeys + ` INCLUDE (ordinal)` + narrowPrefixWhere},
+		{"storage_options", createPrefixIndex + prefixLookupKeys + ` WITH (fillfactor=80)` + broadPrefixWhere},
+		{"exclusion", `ALTER TABLE conversations.conversation_turn ADD CONSTRAINT conversation_turn_prefix_content_idx
+			EXCLUDE USING btree (conversation_id WITH =, prefix_key WITH =, created_at DESC WITH =, id DESC WITH =)
+			WHERE (prefix_content IS NOT NULL)`},
+		{"wrong_collation", createPrefixIndex + `(conversation_id, prefix_key COLLATE "C", created_at DESC, id DESC)` + narrowPrefixWhere},
+		{"wrong_opclass", createPrefixIndex + `(conversation_id, prefix_key text_pattern_ops, created_at DESC, id DESC)` + narrowPrefixWhere},
+		{"not_an_index", `CREATE TABLE conversations.conversation_turn_prefix_content_idx ()`},
+		// Only the disposable scratch database's superuser adjusts validity.
+		{"invalid", narrowPrefixIndex + `; UPDATE pg_index SET indisvalid=false
+			WHERE indexrelid='conversations.conversation_turn_prefix_content_idx'::regclass`},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			ctx := t.Context()
+			c := assert.NewAborting(t)
+			pool := testPool(t)
+			c.NoError(migrateTo(ctx, pool, 87))
+			assertData := seedPrefixMigrationData(t, pool)
+			_, err := pool.Exec(ctx, bad.ddl)
+			c.NoError(err)
+			before := prefixIndexOID(t, pool)
+			c.True(before != 0)
+			c.ErrorContains(Migrate(ctx, pool), "migrate 0088_prefix_lookup_index: ERROR: incompatible definition for reserved index name "+prefixLookupIndex)
+			c.Eq(before, prefixIndexOID(t, pool), "refusal preserves the existing relation")
+			assertVersion87(t, pool)
+			assertData()
+		})
+	}
+}
+
+func TestMigrate0088RollsBackBroadIndexReplacement(t *testing.T) {
+	ctx := t.Context()
+	c := assert.NewAborting(t)
+	pool := testPool(t)
+	c.NoError(migrateTo(ctx, pool, 87))
+	assertData := seedPrefixMigrationData(t, pool)
+	_, err := pool.Exec(ctx, broadPrefixIndex+`; ALTER TABLE `+migrationsTable+`
+		ADD CONSTRAINT refuse_0088 CHECK (version <> 88)`)
+	c.NoError(err)
+	before := prefixIndexOID(t, pool)
+	c.ErrorContains(Migrate(ctx, pool), `migrate 0088_prefix_lookup_index: record:`)
+	assertVersion87(t, pool)
+	c.Eq(before, prefixIndexOID(t, pool), "failure to stamp 88 restores the original broad index")
+	var predicate string
+	c.NoError(pool.QueryRow(ctx, `SELECT pg_get_expr(indpred, indrelid) FROM pg_index WHERE indexrelid=$1`, before).Scan(&predicate))
+	c.Eq("(prefix_content IS NOT NULL)", predicate)
+	assertData()
+	_, err = pool.Exec(ctx, `ALTER TABLE `+migrationsTable+` DROP CONSTRAINT refuse_0088`)
+	c.NoError(err)
+	c.NoError(Migrate(ctx, pool))
+	c.True(before != prefixIndexOID(t, pool), "retry replaces the broad index")
+	assertData()
+}
+
+func prefixIndexOID(t *testing.T, pool *pgxpool.Pool) uint32 {
+	t.Helper()
+	var oid uint32
+	assert.NewAborting(t).NoError(pool.QueryRow(t.Context(), `SELECT coalesce(to_regclass($1)::oid, 0)`, prefixLookupIndex).Scan(&oid))
+	return oid
+}
+
+func assertVersion87(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	c := assert.NewAborting(t)
+	var version int
+	c.NoError(pool.QueryRow(t.Context(), `SELECT max(version) FROM `+migrationsTable).Scan(&version))
+	c.Eq(87, version)
+}
+
+// Seed unique rows in the scratch database, which testPool drops in t.Cleanup.
+func seedPrefixMigrationData(t *testing.T, pool *pgxpool.Pool) func() {
+	t.Helper()
+	ctx := t.Context()
+	c := assert.NewAborting(t)
+	key := uuid.NewString()
+	hash := []byte(key)
+	content := `{"system":"` + uuid.NewString() + `"}`
+	var convID, turnID string
+	c.NoError(pool.QueryRow(ctx, `INSERT INTO conversations.conversation (origin_entrypoint, driven_by)
+		VALUES ('claude', 'client') RETURNING id`).Scan(&convID))
+	c.NoError(pool.QueryRow(ctx, `INSERT INTO conversations.conversation_turn (conversation_id, ordinal, prefix_key, prefix_content)
+		VALUES ($1, 0, $2, $3::jsonb) RETURNING id`, convID, key, content).Scan(&turnID))
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.prefix_part (hash, content, bytes) VALUES ($1, $2::jsonb, $3)`, hash, content, len(content))
+	c.NoError(err)
+	return func() {
+		t.Helper()
+		var intact bool
+		c.NoError(pool.QueryRow(ctx, `SELECT conversation_id=$2 AND prefix_key=$3 AND prefix_content=$4::jsonb
+			AND EXISTS (SELECT 1 FROM conversations.prefix_part WHERE hash=$5 AND content=$4::jsonb AND bytes=$6)
+			FROM conversations.conversation_turn WHERE id=$1`, turnID, convID, key, content, hash, len(content)).Scan(&intact))
+		c.True(intact, "turn and part data must remain intact")
+	}
+}
+
+func checkPrefixIndexPlans(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	ctx := t.Context()
+	c := assert.NewAborting(t)
+	var version string
+	c.NoError(pool.QueryRow(ctx, `SHOW server_version`).Scan(&version))
+	t.Logf("checking generic-plan index use on PostgreSQL %s", version)
+	// The planner can only choose an eligible index. Remove the competing
+	// conversation index inside a rolled-back transaction to limit cost-based
+	// variation; this does not claim the same plan on all versions or datasets.
+	tx, err := pool.Begin(ctx)
+	c.NoError(err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, `DROP INDEX conversations.conversation_turn_conv_idx;
+		SET LOCAL enable_seqscan = off;
+		SET LOCAL plan_cache_mode = force_generic_plan;
+		PREPARE prefix_lookup (uuid, text, timestamptz, uuid) AS
+		SELECT prefix_content FROM conversations.conversation_turn
+		WHERE conversation_id=$1 AND prefix_key=$2 AND prefix_content IS NOT NULL
+		AND (created_at, id) <= ($3, $4)
+		ORDER BY created_at DESC, id DESC LIMIT 1;
+		PREPARE prefix_exists (uuid, text, timestamptz, uuid) AS
+		SELECT EXISTS (SELECT 1 FROM conversations.conversation_turn
+		WHERE conversation_id=$1 AND prefix_key=$2 AND prefix_content IS NOT NULL
+		AND (created_at, id) < ($3, $4))`)
+	c.NoError(err)
+	id := uuid.NewString()
+	for _, stmt := range []string{"prefix_lookup", "prefix_exists"} {
+		rows, err := tx.Query(ctx, `EXPLAIN (ANALYZE, COSTS OFF) EXECUTE `+stmt+` ('`+id+`', 'test', '2026-01-01', '`+id+`')`)
+		c.NoError(err)
+		defer rows.Close()
+		var plan []string
+		for rows.Next() {
+			var line string
+			c.NoError(rows.Scan(&line))
+			plan = append(plan, line)
+		}
+		c.NoError(rows.Err())
+		c.StrContains(strings.Join(plan, "\n"), "using conversation_turn_prefix_content_idx", stmt)
+	}
+	c.NoError(tx.Rollback(ctx))
 }
