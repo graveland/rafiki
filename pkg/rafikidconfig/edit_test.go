@@ -70,6 +70,14 @@ func TestSetKeyPreservesStatementBoundaries(t *testing.T) {
 			suffix: "  # right-hand comment\n[control]\nlisten = 'leave this alone'\n",
 		},
 		{
+			name:    "escaped quote before opening bracket",
+			section: "proxy", key: "listen", literal: "':8001'",
+			// The opening bracket is string data, not array nesting.
+			prefix: "[proxy]\n" + `default_model = "a\"["` + " # keep exact bytes\n",
+			old:    "listen = 'before'", replacement: "listen = ':8001'",
+			suffix: " # keep\n[control]\nlisten = 'unchanged'\n",
+		},
+		{
 			name:    "escaped basic strings and array comments",
 			section: "proxy", key: "listen", literal: "':8001'",
 			prefix: "[control]\nlisten = 'leave this alone'\n[proxy]\n" + `default_model = "\"# not a comment ] } { ["` + "\n" +
