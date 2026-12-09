@@ -206,3 +206,82 @@ func TestInboxSweepRedactsReconciliationError(t *testing.T) {
 	ck.StrContains(got, "deadlineExceeded=false")
 	ck.False(strings.Contains(got, "private-inbox-sentinel"))
 }
+
+func TestInboxSweepRedactsRecoveredDropAppendError(t *testing.T) {
+	ck := assert.NewAborting(t)
+	logs := captureLogs(t)
+	pool := scratchPool(t)
+	db := inboxdb.New(pool)
+	ctx := t.Context()
+	c := newTestController(t)
+	c.inbox = c.newInboxQueue(db)
+	c.evlog = eventlogdb.New(pool)
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.child (child_id, kind, status, spawned_at, closed_at)
+ VALUES ('redact_append','fundi','exited',now(),now());
+ CREATE FUNCTION fail_drop_append() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+   RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'private-drop-append-sentinel';
+ END; $$;
+ CREATE TRIGGER fail_drop_append BEFORE INSERT ON conversations.event_log
+ FOR EACH ROW EXECUTE FUNCTION fail_drop_append()`)
+	ck.NoError(err)
+	in, err := db.Accept(ctx, inbox.Inbound{ChildID: "redact_append", Text: "private-drop-prompt-sentinel"})
+	ck.NoError(err)
+	live, cancel := c.native.Subscribe(in.ChildID)
+	defer cancel()
+
+	c.sweepInbox(ctx)
+	got := logs.String()
+	ck.StrContains(got, `msg="event log append" childId=redact_append type=error sqlstate=P0002 deadlineExceeded=false canceled=false`)
+	ck.StrContains(got, "childId=redact_append count=1")
+	ck.False(strings.Contains(got, "private-drop-"))
+	var state string
+	ck.NoError(pool.QueryRow(ctx, `SELECT state FROM conversations.agent_inbox WHERE id=$1`, in.ID).Scan(&state))
+	ck.Eq("dropped", state)
+	rows, err := c.evlog.Read(ctx, in.ChildID, -1, 10)
+	ck.NoError(err)
+	ck.Len(rows, 0)
+	select {
+	case ev := <-live:
+		ck.Nil(ev.Ordinal)
+		ck.Eq("inbox_dropped", ev.GetError().GetCode())
+		ck.Eq("1 undelivered message(s) dropped: child forgotten", ev.GetError().GetMessage())
+	case <-time.After(time.Second):
+		t.Fatal("no live inbox_dropped event after failed append")
+	}
+}
+
+func TestInboxSweepRedactsTerminalTTLErrorAndStillRepairs(t *testing.T) {
+	ck := assert.NewAborting(t)
+	logs := captureLogs(t)
+	pool := scratchPool(t)
+	db := inboxdb.New(pool)
+	ctx := t.Context()
+	c := newTestController(t)
+	c.inbox = c.newInboxQueue(db)
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.child (child_id, kind, status, spawned_at, closed_at)
+ VALUES ('repair_after_ttl','fundi','exited',now(),now());
+ CREATE FUNCTION fail_terminal_ttl() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+   RAISE EXCEPTION USING ERRCODE = 'P0003', MESSAGE = 'private-terminal-ttl-sentinel';
+ END; $$;
+ CREATE TRIGGER fail_terminal_ttl BEFORE DELETE ON conversations.agent_inbox
+ FOR EACH ROW EXECUTE FUNCTION fail_terminal_ttl()`)
+	ck.NoError(err)
+	old, err := db.Accept(ctx, inbox.Inbound{ChildID: "unrelated", Text: "test"})
+	ck.NoError(err)
+	_, err = pool.Exec(ctx, `UPDATE conversations.agent_inbox SET state='consumed', accepted_at=$2 WHERE id=$1`, old.ID, time.Now().Add(-2*inboxRetention))
+	ck.NoError(err)
+	recovered, err := db.Accept(ctx, inbox.Inbound{ChildID: "repair_after_ttl", Text: "test"})
+	ck.NoError(err)
+
+	c.sweepInbox(ctx)
+	got := logs.String()
+	ck.StrContains(got, `msg="inbox: sweep failed" sqlstate=P0003 deadlineExceeded=false canceled=false`)
+	ck.False(strings.Contains(got, "private-terminal-ttl-sentinel"))
+	var state string
+	ck.NoError(pool.QueryRow(ctx, `SELECT state FROM conversations.agent_inbox WHERE id=$1`, old.ID).Scan(&state))
+	ck.Eq("consumed", state)
+	ck.NoError(pool.QueryRow(ctx, `SELECT state FROM conversations.agent_inbox WHERE id=$1`, recovered.ID).Scan(&state))
+	ck.Eq("dropped", state)
+}

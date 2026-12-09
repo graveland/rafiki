@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -1033,7 +1032,7 @@ func (c *Controller) sweepInbox(parent context.Context) {
 		return
 	}
 	if err != nil {
-		slog.Warn("inbox: sweep failed", "error", err)
+		warnDBFailure("inbox: sweep failed", err)
 	} else if n > 0 {
 		slog.Debug("inbox: swept terminal rows", "count", n)
 	}
@@ -1041,12 +1040,6 @@ func (c *Controller) sweepInbox(parent context.Context) {
 	repairCtx, cancelRepair := context.WithTimeout(parent, 30*time.Second)
 	defer cancelRepair()
 	if err := c.reconcileClosedInbox(repairCtx); err != nil && parent.Err() == nil {
-		var pgErr *pgconn.PgError
-		var sqlstate string
-		if errors.As(err, &pgErr) {
-			sqlstate = pgErr.Code
-		}
-		slog.Warn("inbox: closed queue reconciliation failed",
-			"deadlineExceeded", errors.Is(err, context.DeadlineExceeded), "sqlstate", sqlstate)
+		warnDBFailure("inbox: closed queue reconciliation failed", err)
 	}
 }

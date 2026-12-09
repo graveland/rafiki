@@ -1183,8 +1183,7 @@ func (c *Controller) publishEventWithRef(childID string, ev *rafikiv1.Event, ref
 			// cockpit's session, and the message it carries vanishes with no
 			// error anywhere. Ordinal-less, it is delivered and applied.
 			ev.Ordinal = nil
-			slog.Warn("event log append", "childId", childID,
-				"type", eventlog.TypeName(ev), "error", err)
+			warnDBFailure("event log append", err, "childId", childID, "type", eventlog.TypeName(ev))
 		} else {
 			ev.Ordinal = &ord
 		}
