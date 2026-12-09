@@ -3,10 +3,12 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -122,7 +124,17 @@ func TestMigrate0088RejectsIncompatiblePrefixLookupIndex(t *testing.T) {
 			c.NoError(err)
 			before := prefixIndexOID(t, pool)
 			c.True(before != 0)
-			c.ErrorContains(Migrate(ctx, pool), "migrate 0088_prefix_lookup_index: ERROR: incompatible definition for reserved index name "+prefixLookupIndex)
+			refusal := requirePrefixIndexRefusal(t, pool)
+			switch bad.name {
+			case "not_an_index":
+				c.Eq("The existing relation is not an index.", refusal.Detail)
+			case "exclusion":
+				c.True(strings.HasSuffix(refusal.Detail, " [indisvalid=true, indisready=true, indislive=true, indisexclusion=true]"),
+					"exclusion must be visible in DETAIL: %q", refusal.Detail)
+			default:
+				c.True(strings.HasSuffix(refusal.Detail, " [indisvalid=true, indisready=true, indislive=true, indisexclusion=false]"),
+					"expected index flags in DETAIL: %q", refusal.Detail)
+			}
 			c.Eq(before, prefixIndexOID(t, pool), "refusal preserves the existing relation")
 			assertVersion87(t, pool)
 			assertData()
@@ -151,7 +163,10 @@ func TestMigrate0088ReportsInvalidPrefixLookupIndex(t *testing.T) {
 	builder, err := pgx.ConnectConfig(ctx, cfg)
 	c.NoError(err)
 	defer func() { _ = builder.Close(ctx) }()
-	_, err = builder.Exec(ctx, strings.Replace(narrowPrefixIndex, "CREATE INDEX", "CREATE INDEX CONCURRENTLY", 1))
+	// Fail promptly even if the server never applies lock_timeout.
+	buildCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	_, err = builder.Exec(buildCtx, strings.Replace(narrowPrefixIndex, "CREATE INDEX", "CREATE INDEX CONCURRENTLY", 1))
+	cancel()
 	var buildErr *pgconn.PgError
 	c.True(errors.As(err, &buildErr), "expected CREATE INDEX CONCURRENTLY to fail with a PostgreSQL error, got %v", err)
 	c.Eq("55P03", buildErr.Code, "the concurrent build must hit lock_timeout")
@@ -166,11 +181,7 @@ func TestMigrate0088ReportsInvalidPrefixLookupIndex(t *testing.T) {
 	c.False(ready)
 	c.True(live)
 
-	err = Migrate(ctx, pool)
-	c.ErrorContains(err, "migrate 0088_prefix_lookup_index: ERROR: incompatible definition for reserved index name "+prefixLookupIndex)
-	var refusal *pgconn.PgError
-	c.True(errors.As(err, &refusal), "expected a PostgreSQL migration error, got %v", err)
-	c.Eq("P0001", refusal.Code)
+	refusal := requirePrefixIndexRefusal(t, pool)
 	c.StrContains(refusal.Detail, createPrefixIndex+"USING btree "+prefixLookupKeys+
 		" WHERE ((prefix_content IS NOT NULL) AND (prefix_key IS NOT NULL))")
 	c.StrContains(refusal.Detail, "indisvalid=false")
@@ -179,6 +190,53 @@ func TestMigrate0088ReportsInvalidPrefixLookupIndex(t *testing.T) {
 	c.Eq(before, prefixIndexOID(t, pool), "refusal preserves the invalid index")
 	assertVersion87(t, pool)
 	assertData()
+}
+
+func TestMigrate0088ReportsReadyButInvalidPrefixLookupIndex(t *testing.T) {
+	ctx := t.Context()
+	c := assert.NewAborting(t)
+	pool := testPool(t)
+	c.NoError(migrateTo(ctx, pool, 87))
+	assertData := seedPrefixMigrationData(t, pool)
+	_, err := pool.Exec(ctx, narrowPrefixIndex)
+	c.NoError(err)
+	before := prefixIndexOID(t, pool)
+	c.True(before != 0)
+
+	// Model a failure in concurrent validation without racing concurrent DDL.
+	// testPool creates a private disposable database, dropped after this cleanup.
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := pool.Exec(cleanupCtx, `UPDATE pg_catalog.pg_index SET indisvalid=true WHERE indexrelid=$1`, before)
+		if err != nil {
+			t.Errorf("restore scratch index validity: %v", err)
+		}
+	})
+	var valid, ready, live bool
+	c.NoError(pool.QueryRow(ctx, `UPDATE pg_catalog.pg_index SET indisvalid=false WHERE indexrelid=$1
+		RETURNING indisvalid, indisready, indislive`, before).Scan(&valid, &ready, &live))
+	c.False(valid)
+	c.True(ready)
+	c.True(live)
+
+	refusal := requirePrefixIndexRefusal(t, pool)
+	c.True(strings.HasSuffix(refusal.Detail, " [indisvalid=false, indisready=true, indislive=true, indisexclusion=false]"),
+		"validity and readiness must report their own values: %q", refusal.Detail)
+	c.Eq(before, prefixIndexOID(t, pool), "refusal preserves the invalid index")
+	assertVersion87(t, pool)
+	assertData()
+}
+
+func requirePrefixIndexRefusal(t *testing.T, pool *pgxpool.Pool) *pgconn.PgError {
+	t.Helper()
+	c := assert.NewAborting(t)
+	err := Migrate(t.Context(), pool)
+	c.ErrorContains(err, "migrate 0088_prefix_lookup_index: ERROR: incompatible definition for reserved index name "+prefixLookupIndex)
+	var refusal *pgconn.PgError
+	c.True(errors.As(err, &refusal), "expected a PostgreSQL migration error, got %v", err)
+	c.Eq("P0001", refusal.Code)
+	return refusal
 }
 
 func TestMigrate0088RollsBackBroadIndexReplacement(t *testing.T) {
