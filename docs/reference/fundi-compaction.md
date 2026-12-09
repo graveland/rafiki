@@ -38,15 +38,18 @@ least `minCompactableRows` (4) working rows (`pkg/llm/compact_policy.go`):
   `SummaryMaxTokens + 4000` so the summary call's own output and prompt fit
   beneath it (`withDefaults`).
 - **Manual (`/compact [instructions]`).** A slash-command prompt reaches
-  `Engine.runSlash`, which calls `Conversation.Compact` with trigger `"manual"`:
+  `Engine.runSlash`, which calls `Conversation.CompactDetailed` with trigger `"manual"`:
   no threshold, no suppression check, still gated on `minCompactableRows` and on
   a configured policy. It runs in the turn queue (strictly after any turn in
   flight, which holds the lease), builds its send options exactly as a turn does
   so the summary call keeps the cached prefix, and produces no turn. It is
   abortable like a turn (`runSlash` publishes `Engine.cancel`), and steers that
   arrive meanwhile are buffered and requeued afterwards. Any text
-  after the command is appended to the summary prompt. A failure is logged and
-  surfaced as an `agent_error` frame; too few rows is a logged no-op.
+  after the command is appended to the summary prompt. A non-abort error is
+  logged and surfaced as an `agent_error` frame and native error event before
+  idle; too few rows is a logged no-op. The detailed method reports whether the attempt
+  emitted compaction activity; `Conversation.Compact` retains its original
+  `(bool, error)` result for callers that only need to know what was written.
 - **Reactive (overflow).** If the API rejects the request as too large
   (`isPromptTooLarge`, an input-size error) and compaction is available, rafiki
   gets exactly ONE chance to compact and retry on the compacted history before
@@ -133,8 +136,13 @@ return, gated on the spawn-time `--no-skills`/`--tools` decision rather than on
 whether the tool is registered right now, so a clear can never widen a spawn
 refusal. The rebuild is bounded (`clearRefreshTimeout`) and abortable — `e.cancel`
 is installed for its duration and a steer arriving meanwhile is buffered and
-requeued, exactly as for `/compact`'s summary call. A failed or aborted refresh
-is reported and keeps the previous prompt rather than failing the clear.
+requeued, exactly as for `/compact`'s summary call. A failed clear leaves the
+working set intact and skips the refresh. A failed refresh keeps the committed
+clear boundary and the previous prompt. For either failure, fundi publishes
+one native error to the durable event sink and writes an `agent_error` frame
+before maintenance returns to idle.
+Aborting the refresh keeps the clear boundary and the previous prompt without
+an error event.
 
 A claude `/clear` shares `kind='clear'` but its row is the real first message of
 the new head; readers tell them apart with `conv.IsClearBoundary` (kind AND the

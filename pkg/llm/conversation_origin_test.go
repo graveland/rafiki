@@ -96,7 +96,7 @@ func TestOriginCompactionTailKeepsSourceOrigin(t *testing.T) {
 		textRow(2, msg.User, "c"),
 		textRow(3, msg.Assistant, "d"))
 
-	ok, _, err := conv.Compact(ctx, "")
+	ok, err := conv.Compact(ctx, "")
 	c.Require().NoError(err)
 	c.True(ok, "Compact reported nothing written")
 

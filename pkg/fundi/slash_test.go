@@ -68,6 +68,9 @@ func TestSlashCompactAndClearPromptsRunWithoutATurn(t *testing.T) {
 	c.EqDeep([]string{"compaction_start", "compaction_end", "maintenance_start", "maintenance_end"}, slashActivityFrames(types),
 		"clear activity is balanced and follows the preceding compact")
 	c.EqDeep([]string{"manual", "clear"}, boundaryTriggers(sink), "native boundaries in order")
+	for _, ev := range sink.events {
+		c.Nil(ev.GetError(), "successful maintenance emits no native error")
+	}
 
 	hist, err := eng.conv.History(context.Background())
 	c.Require().NoError(err)
@@ -353,7 +356,9 @@ func TestSlashClearRefreshIsAbortable(t *testing.T) {
 	c := assert.NewCollecting(t)
 	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn)}
 	started := make(chan struct{})
-	eng, _ := newTestEngineWithConfig(t, fakeToolSet{}, rec, func(cfg *EngineConfig) {
+	sink := &recordingSink{}
+	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, rec, func(cfg *EngineConfig) {
+		cfg.NativeSink = sink
 		cfg.ConvOpts = append(cfg.ConvOpts, llm.SystemText("SPAWN_TIME_PROMPT"))
 		cfg.RefreshSystemPrompt = func(ctx context.Context) (string, error) {
 			close(started)
@@ -364,9 +369,16 @@ func TestSlashClearRefreshIsAbortable(t *testing.T) {
 	seedFourRows(t, eng)
 
 	eng.HandlePrompt("/clear")
-	<-started
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the refresh never started")
+	}
 	eng.HandleAbort()
 	eng.Wait()
+	c.EqDeep([]string{"maintenance_start", "maintenance_end"}, frameTypes(t, out.String()))
+	c.Require().Len(sink.events, 1, "abort leaves only the committed clear boundary")
+	c.Eq("clear", sink.events[0].GetCompactionBoundary().GetTrigger())
 
 	eng.HandlePrompt("go")
 	eng.Wait()

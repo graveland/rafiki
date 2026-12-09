@@ -896,9 +896,9 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 		e.cancel = cancel
 		e.mu.Unlock()
 
-		// Only the tool definitions matter for the cached prefix: Compact drops
+		// Only the tool definitions matter for the cached prefix: compaction drops
 		// the stream and batch hooks a turn's options would add.
-		done, attempted, err := e.conv.Compact(ctx, args, llm.WithTools(e.tools.Definitions()))
+		done, attempted, err := e.conv.CompactDetailed(ctx, args, llm.WithTools(e.tools.Definitions()))
 		aborted := errors.Is(ctx.Err(), context.Canceled)
 
 		e.mu.Lock()
@@ -934,7 +934,7 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 		defer e.fe.Emit(map[string]any{"type": "maintenance_end"})
 		if err := e.conv.Clear(e.baseCtx); err != nil {
 			slog.Error("agent: /clear failed", "conversation", e.conv.ID, "error", err)
-			e.fe.Emit(map[string]any{"type": "agent_error", "error": err.Error()})
+			e.emitMaintenanceError(err)
 			return true
 		}
 		// The prompt was frozen at spawn for prefix-cache stability; the clear
@@ -970,7 +970,7 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 			case refreshErr != nil:
 				slog.Error("agent: /clear cleared the conversation but could not rebuild its system prompt; keeping the spawn-time prompt",
 					"conversation", e.conv.ID, "error", refreshErr)
-				e.fe.Emit(map[string]any{"type": "agent_error", "error": "clear: rebuild system prompt: " + refreshErr.Error()})
+				e.emitMaintenanceError(fmt.Errorf("clear: rebuild system prompt: %w", refreshErr))
 			default:
 				e.conv.SetSystemText(prompt)
 			}
@@ -1506,6 +1506,12 @@ func (e *Engine) onCompaction(ev llm.CompactionEvent) {
 
 func (e *Engine) emitManualCompactError(err error) {
 	slog.Error("agent: /compact failed", "conversation", e.conv.ID, "error", err)
+	e.emitMaintenanceError(err)
+}
+
+// Publish to the native sink before writing any terminal frames. A framed
+// maintenance_end or compaction_end can move the child to idle immediately.
+func (e *Engine) emitMaintenanceError(err error) {
 	e.em.publishError(err)
 	e.fe.Emit(map[string]any{"type": "agent_error", "error": err.Error()})
 }
