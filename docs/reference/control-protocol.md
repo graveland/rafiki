@@ -352,12 +352,15 @@ settlement semantics do not guarantee a newly idle recipient has picked it up.
 
 `message_delivered` is a durable event with one field: `message_id`, the INBOX
 ROW id the client sent — the same id `SendResponse.message_id` returned when
-the prompt was accepted. It says the child's harness took the message into a
-turn or began a correlated Claude `/clear`. It is a receipt, not a result:
+the send was accepted by the daemon. For ordinary Claude input, a matching
+replay echo signals harness acceptance into a turn. For `/clear`, the first
+matching echo or correlated reset earns the receipt; an echo can arrive before
+or without a reset. Abort redelivery can also receipt an original unechoed row
+when the replacement prompt is queued, as described below. Acceptance is not
+execution or command completion:
 
 - **Not proof the model read it**, and **not a durability guarantee for the
-  message**. A crash between the receipt and the turn it announced loses that
-  turn exactly as it would without the event.
+  message**. A receipt does not make an interrupted turn recoverable.
 - **No inbox-state transition.** The row is consumed, retracted or redelivered
   exactly as it would have been: nothing about delivery, retries, or the
   capture message gate consults this event, and it is never fed through the
@@ -376,15 +379,18 @@ never a turn boundary. Pinned by `TestMessageDeliveredReplay`
 (`pkg/connectapi`) and `TestMessageDeliveredIsDurableAndNamed`
 (`pkg/eventlog`).
 
-**Who produces it.** One producer, and it is a `claude` child's own stdout. The
-daemon launches every headless claude child with `--replay-user-messages`
-(`claudeargv.ReplayUserMessages`), which makes the binary re-emit each user
-message it accepts into a turn as
+**Who produces it.** The daemon normally resolves receipts from the `claude`
+child's stdout. It launches every headless Claude child with
+`--replay-user-messages` (`claudeargv.ReplayUserMessages`), which makes the
+binary re-emit each user message it accepts into a turn as
 `{"type":"user","message":{…},"uuid":"<the uuid it was handed>","isReplay":true,…}`.
 The daemon mints a fresh UUIDv7 for the message, writes it on the outbound
 frame, and remembers `uuid → inbox row id` in memory
-(`cmd/rafikid/claude_delivery.go`); the echo resolves that entry and publishes
-the receipt naming the row.
+(`cmd/rafikid/claude_delivery.go`). The echo resolves that entry for ordinary
+input. For a clear candidate a correlated `conversation_reset` can resolve it
+as well: the first of echo or reset publishes the receipt naming the row,
+and an echo leaves the reset eligible to authorize the session change without
+publishing a second receipt.
 
 - **The echo bypasses the capture message gate on purpose.** A claude child's
   `AssistantMessage`/`UserMessage` events are held behind the response row the
@@ -438,10 +444,13 @@ gets its own receipt and a captured `UserMessage` whose `injected_kind` is
 mark a client drew for them ends with the aborted turn. A carried send the
 child never echoed has no receipt of its own, so the abort publishes one naming
 the original row once the resend is queued; otherwise the client's pending line
-for it would never resolve. A message that lands
-while the process is dying is carried too. A message whose request had already
-gone out is not resent. If the resume fails the prompt is left pending and the
-next delivery to the child sends it; a daraja-hosted child takes the same path
+for it would never resolve. An unechoed `/clear` carried this way reaches the
+harness as literal text inside the `undelivered` envelope, not as a slash
+command. The original row can be receipted without the clear executing; see
+[Slash commands](#slash-commands) for the capture consequence. A message that
+lands while the process is dying is carried too. A message whose request had
+already gone out is not resent. If the resume fails the prompt is left pending
+and the next delivery to the child sends it; a daraja-hosted child takes the same path
 through its restart. An abort with nothing outstanding sends nothing.
 
 The narrowness is real and client-visible: a client that sends a coalesced batch,
@@ -3404,18 +3413,41 @@ session, `system/init` naming the new session, and a matching empty zero-turn
 success result. A matching echo or reset, whichever comes first, publishes
 one `message_delivered` receipt. An echo alone neither authorizes a session
 change nor links the row to a captured assistant response. The return from
-`Send`, the receipt, and the init alone are not completion. The sequence is replayed from `clear_reset.jsonl` through
-both local and Daraja launches. A binary that omits this evidence does not get
-an inferred completion; use a bounded wait. SDK wait observes child status,
-not completion of a specific row if other work is concurrently settling.
+`Send`, the receipt, and the init alone are not completion. The sequence is
+replayed from `clear_reset.jsonl` through both local and Daraja launches. A
+binary that omits this evidence does not get an inferred completion; use a
+bounded wait. SDK wait observes child status, not completion of a specific row
+if other work is concurrently settling.
 
-Abort and `/clear` are not atomic. A hosted abort can select the old token
-before a witnessed new init is drained, then end the replacement when it
-reports the old token. If abort retires the delivery before the old process
-emits the reset, the reset cannot authorize the new init and the child can
-end with the old token still recorded. An overlapping abort can therefore
-leave the child exited, cost a consumed prompt, or bill a call on pre-clear
-history. These limits do not apply to serial clear settlement.
+A hypothetical late old-session result after the witnessed new init (before
+clear tracking disarms) is kept as raw output only. Its original stop reason,
+any authentication error emitted from that result, and its state transition
+are suppressed. Its last-call usage and cumulative cost delta can instead
+appear on the clear's `TurnEnd`, leaving the context-size display showing the
+old prompt size; if the cumulative counter resets, rebaselining can lose the
+old cost delta from `TurnEnd` accounting. This does not discard usage already
+recorded by proxy capture. Neither recorded clear sequence shows a late result
+in this window.
+
+Abort and `/clear` are not atomic. Hosted abort has two overlap cases:
+
+- If the old process's reset is claimed before abort snapshots session A,
+  but its witnessed init B arrives afterward, the daemon can record B while
+  the restart still uses A. The replacement's init reporting A can then end
+  the child with `rafiki/session-error` and B still recorded.
+- If abort retires the delivery UUID before the old process emits the reset,
+  the reset cannot authorize init B. The child can end with
+  `rafiki/session-error` and A still recorded.
+
+A normally drained local abort applies old stdout (including metadata hooks)
+before `Resume` reads the recorded token. The residual local risk is an
+abandoned reap: a late old-process init can still adopt B after the replacement
+has started on A, because adoption has no launch-generation check. This can
+also end the child with `rafiki/session-error`. A continuity refusal can be
+transient while an init awaits acceptance; retry after it is recorded. None of
+these cases allow relaunch on an unaccepted token, but successful continuation
+is not guaranteed. An overlapping abort can leave the child exited, lose a
+consumed prompt, or bill a call on pre-clear history.
 
 `/model` is an operator command: a child credential is refused
 (`permission_denied`), so an agent cannot move a conversation to another model.
@@ -3454,8 +3486,11 @@ reported and keeps the previous prompt; it never fails the clear.
 before forwarding, so the next request can reach capture without racing stdout.
 That flag does not authorize a session change. Only a reset claimed against a
 current launch's queued clear permits the new init to replace the saved session
-id. The reset publishes `message_delivered` once, without linking the row to
-the next model request. Ordinary Claude deliveries still use their replay echo.
+id. The first matching echo or reset publishes `message_delivered` once,
+without linking the row to the next model request. If an abort carries an
+unechoed `/clear` as literal `undelivered` text, the receipt does not mean a
+clear ran. `conversation.clear_pending` can remain set until a later request
+without `previous_message_id` consumes it.
 
 Because the command layer sits inside `Controller.Send`, a spawn's initial
 `prompt` is classified too: `agent_spawn` with `prompt: "/exit"` kills the child
