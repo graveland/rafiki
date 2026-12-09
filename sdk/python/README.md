@@ -777,6 +777,8 @@ delivery receipt or a turn handle. The daemon batches after 2s quiet (10s
 ceiling); idle-observed deliveries charge each sender/target pair independently
 (burst 3, refill 1/min). Observed mid-turn deliveries are free; accepted holds
 survive restart, while timer and bucket state resets. Users/UDS, script senders
-and ancestor agents keep direct sends. Script recipients bypass debounce, batching and wake limits; `Receive`
+and ancestor agents keep direct sends. An authorized peer owned by a different
+daemon is unavailable here. Oversized messages fail before queueing: fundi
+counts the frame's newline and Claude peer sends reserve replay headroom. Script recipients bypass debounce, batching and wake limits; `Receive`
 yields one ID and that row’s attachments per message. No
 wire schema change is needed.

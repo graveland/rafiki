@@ -353,7 +353,7 @@ type blockedJobInboxRead struct {
 	started, release chan struct{}
 }
 
-func (s blockedJobInboxRead) Pending(ctx context.Context, _ string) ([]inbox.Inbound, error) {
+func (s blockedJobInboxRead) PendingOrdinary(ctx context.Context, _ string, _ *string) ([]inbox.Inbound, error) {
 	select {
 	case s.started <- struct{}{}:
 	default:
@@ -1136,17 +1136,11 @@ func TestDeliverInboxRefusesAFramePastTheLimit(t *testing.T) {
 	ck.Require().NoError(err, "Accept")
 	rows, err := st.Pending(ctx, "c_big")
 	ck.Require().NoError(err, "Pending")
-	batches := inbox.Coalesce(rows, inbox.BatchConfig{MaxFragments: 30, MaxBytesPerFlush: 65536})
-	ck.Require().Len(batches, 1, "batches")
-
-	c := &Controller{st: childstore.New(), cm: newChildManager(),
-		inbox: inbox.NewQueue(inbox.QueueConfig{Store: st})}
+	ck.Len(rows, 1)
+	c := newTestController(t)
 	c.st.Insert(&childstore.Session{ChildID: "c_big", Kind: protocol.KindFundi, Status: protocol.StatusIdle})
-
-	awaitAck, err := c.deliverInbox(ctx, batches[0])
-	ck.NoError(err, "a refused batch is handled, not an error the queue must keep retrying")
-	ck.False(awaitAck, "nothing was written, so nothing will ack it")
-
+	c.inbox = c.newInboxQueue(st)
+	ck.NoError(c.inbox.Deliver(ctx, "c_big", ""), "retire under the queue lock without re-entering it")
 	rows, err = st.Pending(ctx, "c_big")
 	ck.Require().NoError(err, "Pending")
 	ck.Empty(rows, "the refused row must be terminal, not pending")

@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/clock"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
@@ -334,23 +335,34 @@ func TestPeerAdmissionDistinguishesAuthorizedForeignFromLocalRecovery(t *testing
 	ctrl.sched = sched.New(f, time.Second)
 	t.Cleanup(ctrl.sched.Stop)
 	ctrl.schedGate.open = true
-	add := func(id, owner, daemon string, status protocol.Status) {
-		ctrl.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, OwnerUserID: owner, Status: status,
-			Labels: map[string]string{"rafiki/daemon": daemon}})
-		_, err := pool.Exec(ctx, `INSERT INTO conversations.child (child_id,kind,status,spawned_at,daemon_id,labels)
-     VALUES($1,'claude',$2,now(),$3,jsonb_build_object('rafiki/daemon',$3::text))`, id, string(status), daemon)
-		ck.NoError(err)
+	same, other := seedControllerUser(t, pool, "peer-same"), seedControllerUser(t, pool, "peer-other")
+	ck.NoError(ctrl.st.Update("c_a", func(s *childstore.Session) { s.OwnerUserID = same }))
+	ctrl.children = childstoredb.New(pool)
+	add := func(id, owner, daemon, label string, status protocol.Status) {
+		labels := map[string]string{}
+		if label != "" {
+			labels["rafiki/daemon"] = label
+		}
+		ck.NoError(ctrl.children.Upsert(ctx, childstore.ChildRecord{ChildID: id, Kind: protocol.KindClaude,
+			OwnerUserID: owner, DaemonID: daemon, Status: string(status), SpawnedAt: time.Now(), Labels: labels}))
 	}
-	add("foreign-same-owner", "u1", "theirs", protocol.StatusRunning)
-	add("foreign-other-owner", "u2", "theirs", protocol.StatusRunning)
-	add("local-recovering", "u1", "mine", protocol.StatusExited)
+	add("foreign-same-owner", same, "theirs", "theirs", protocol.StatusRunning)
+	add("foreign-without-label", same, "theirs", "", protocol.StatusRunning)
+	add("foreign-other-owner", other, "theirs", "theirs", protocol.StatusRunning)
+	add("local-recovering", same, "mine", "mine", protocol.StatusExited)
+	ctrl.loadChildren(ctx)
+	for _, id := range []string{"foreign-same-owner", "foreign-without-label", "foreign-other-owner"} {
+		snap, ok := ctrl.st.Get(id)
+		ck.True(ok)
+		ck.Eq(protocol.StatusExited, snap.Status, "production loader's placeholder for a foreign running row")
+	}
 	sp := newControllerSpawner(ctrl, "c_a")
 	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "foreign-same-owner", Message: "don't strand"})
 	requireAgentSendError(t, err, protocol.ErrUnavailable, "peer messages must be sent through the target's daemon")
 	api := &connectapi.Server{}
 	api.SetChildScopeSource(ctrl.childScopeFor)
 	api.SetInbox(connectAccepter{c: ctrl})
-	cctx := server.WithIdentity(ctx, &server.Identity{UserID: "u1", Via: server.ProvenanceChildToken, ChildID: "c_a"})
+	cctx := server.WithIdentity(ctx, &server.Identity{UserID: same, Via: server.ProvenanceChildToken, ChildID: "c_a"})
 	send := func(id string) (*connect.Response[rafikiv1.SendResponse], error) {
 		return api.Send(cctx, connect.NewRequest(&rafikiv1.SendRequest{ChildId: id, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT,
 			Blocks: []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: "keep"}}}},
@@ -358,9 +370,11 @@ func TestPeerAdmissionDistinguishesAuthorizedForeignFromLocalRecovery(t *testing
 	}
 	_, err = send("foreign-same-owner")
 	ck.Eq(connect.CodeUnavailable, connect.CodeOf(err))
+	_, err = send("foreign-without-label")
+	ck.Eq(connect.CodeUnavailable, connect.CodeOf(err), "the daemon_id column alone is a positive ownership marker")
 	_, err = send("foreign-other-owner")
 	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "routing diagnostic must follow authorization")
-	for _, id := range []string{"foreign-same-owner", "foreign-other-owner"} {
+	for _, id := range []string{"foreign-same-owner", "foreign-without-label", "foreign-other-owner"} {
 		rows, err := db.Pending(ctx, id)
 		ck.NoError(err)
 		ck.Empty(rows)

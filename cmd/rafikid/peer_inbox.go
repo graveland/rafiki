@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
@@ -72,13 +73,15 @@ func (p *peerInboxState) mature(now time.Time) {
 	}
 }
 
-func (p *peerInboxState) admit(id string, now time.Time) {
+func (p *peerInboxState) admit(id string, now time.Time) (rolled bool) {
+	rolled = !p.due.IsZero() && !now.Before(p.due)
 	p.mature(now)
 	if p.first.IsZero() {
 		p.first = now
 	}
 	p.waiting[id] = true
 	p.due = earlierPeerTime(now.Add(peerQuiet), p.first.Add(peerCeiling))
+	return rolled
 }
 
 func earlierPeerTime(a, b time.Time) time.Time {
@@ -121,12 +124,24 @@ func (c *Controller) acceptPeer(ctx context.Context, in inbox.Inbound) (string, 
 		return "", ctx.Err()
 	}
 	defer unlock()
+	target, _ := c.st.Get(in.ChildID)
+	// Routing is checked only after the caller's owner/subtree authorization.
+	// An exited recovery placeholder does not say whether a foreign process
+	// is alive. Neither recorded daemon marker may name a foreign daemon.
+	if !c.ownsChildRow(target) || target.DaemonID != "" && target.DaemonID != c.daemonID {
+		return "", &connectapi.ControllerError{Code: protocol.ErrUnavailable, Message: "peer messages must be sent through the target's daemon"}
+	}
 	if err := c.validateSendTarget(in.ChildID); err != nil {
 		return "", err
 	}
-	target, _ := c.st.Get(in.ChildID)
-	if !c.ownsChildRow(target) {
-		return "", &connectapi.ControllerError{Code: protocol.ErrUnavailable, Message: "peer messages must be sent through the target's daemon"}
+	if target.Kind == protocol.KindClaude {
+		n, err := claudePeerRowBytes(in)
+		if err != nil {
+			return "", err
+		}
+		if n > claudePeerPayloadLimit {
+			return "", sendSizeError(in.ChildID, n, claudePeerPayloadLimit)
+		}
 	}
 	// The standalone memory inbox cannot make a durable-acceptance promise.
 	if _, volatile := c.inboxStore.(*inbox.Memory); volatile {
@@ -149,18 +164,21 @@ func (c *Controller) acceptPeer(ctx context.Context, in inbox.Inbound) (string, 
 	}
 	p := c.peerState(in.ChildID)
 	now := c.now()
-	p.admit(id, now)
-	// Script targets normally take the direct path. A stray peer-source script
-	// row (for example, from before that routing rule) belongs to Receive.
-	if target.Kind != protocol.KindScript {
-		// Leave the refill timer alone. A separate kick recalculates the
-		// earliest live deadline, including an older window that just matured.
-		c.kickPeerInbox(in.ChildID)
+	rolled := p.admit(id, now)
+	if target.Kind != protocol.KindScript && !c.stopping.Load() {
+		q := c.inbox
+		c.at(peerQuietKey(in.ChildID), p.due, func() { c.flushPeers(q, in.ChildID) })
+		if rolled {
+			// An admission can win the lock at the ceiling before the old
+			// timer fires. Don't make the newly mature rows wait again.
+			c.kickPeerInbox(in.ChildID)
+		}
 	}
 	return id, nil
 }
 
 func peerTimerKey(id string) string { return "peer-inbox:" + id }
+func peerQuietKey(id string) string { return "peer-quiet:" + id }
 func peerKickKey(id string) string  { return "peer-kick:" + id }
 
 // Use a separate scheduler key so a status transition never overwrites a
@@ -192,6 +210,7 @@ func (c *Controller) forgetPeerInbox(id string) {
 	defer unlock()
 	c.cancelTimer(peerTimerKey(id))
 	c.cancelTimer(peerKickKey(id))
+	c.cancelTimer(peerQuietKey(id))
 	c.peerStates.Delete(id)
 }
 
@@ -226,33 +245,55 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 	// work in one callback even when recovery has a very large backlog.
 	for range 32 {
 		next = time.Time{}
-		pending = false
-		more, err := q.DeliverPeer(ctx, id, func(rows []inbox.Inbound) ([]string, bool, error) {
+		now := c.now()
+		p.mature(now)
+		snap, ok := c.st.Get(id)
+		busy := peerMidTurn(snap.Status)
+		allowed := ok && c.ownsRefreshRecipient(id) && (busy || snap.Status == protocol.StatusIdle)
+		if !busy && allowed {
+			_, halted := c.budgetHalted(id)
+			allowed = !halted
+		}
+		var quiet, held []string
+		if allowed {
+			for row := range p.waiting {
+				quiet = append(quiet, row)
+			}
+			if !busy {
+				for sender := range p.credits {
+					if b := p.credit(sender, now); b.tokens == 0 {
+						held = append(held, sender)
+						next = earlierPeerTime(next, b.next)
+					}
+				}
+			}
+		}
+		pending = !allowed || len(quiet) > 0 || len(held) > 0
+		more, err := q.DeliverPeer(ctx, id, quiet, held, allowed, func(rows []inbox.Inbound) ([]string, bool, error) {
 			pending = true
 			if err := ctx.Err(); err != nil {
 				return nil, false, err
 			}
-			snap, ok := c.st.Get(id)
-			if !ok || !c.ownsRefreshRecipient(id) {
+			if !c.ownsRefreshRecipient(id) {
 				return nil, false, nil
 			}
-			now := c.now()
-			p.mature(now)
-			next = p.due
-			busy := peerMidTurn(snap.Status)
-			if !busy {
-				// No new turn while booting or halted. Activation or budget release
-				// schedules another attempt; an elapsed quiet window is not a poll.
-				if snap.Status != protocol.StatusIdle {
-					return nil, false, nil
+			current, _ := c.st.Get(id)
+			if current.Kind != snap.Kind || peerMidTurn(current.Status) != busy || !busy && current.Status != protocol.StatusIdle {
+				// Held-sender exclusion belongs to the status at selection.
+				// Re-read on a changed live status rather than handing a batch
+				// selected as free to an already-observed idle recipient.
+				if peerMidTurn(current.Status) || current.Status == protocol.StatusIdle {
+					next = c.now()
 				}
+				return nil, false, nil
+			}
+			if !busy {
 				if _, halted := c.budgetHalted(id); halted {
 					return nil, false, nil
 				}
 			}
-			b, senders, refill, err := peerBatch(id, rows, p, now, busy)
-			next = earlierPeerTime(next, refill)
-			if err != nil || len(b.IDs) == 0 {
+			b, senders, err := peerBatch(id, rows, snap.Kind)
+			if err != nil {
 				return nil, false, err
 			}
 			ack, err := c.deliverInbox(ctx, b)
@@ -261,7 +302,7 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 			}
 			if !busy {
 				for sender := range senders {
-					p.debit(sender, now)
+					p.debit(sender, c.now())
 				}
 			}
 			return b.IDs, ack, nil
@@ -298,43 +339,71 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 // Each selected frame preserves the order of the rows it contains. Idle
 // partitioning may skip an exhausted sender, but never an earlier row from
 // the same sender. No generic Coalesce path (even with caps turned off).
-func peerBatch(id string, rows []inbox.Inbound, p *peerInboxState, now time.Time, busy bool) (inbox.Batch, map[string]bool, time.Time, error) {
+func peerBatch(id string, rows []inbox.Inbound, kind string) (inbox.Batch, map[string]bool, error) {
 	b := inbox.Batch{ChildID: id, Mode: inbox.ModeSteer, Peer: true}
 	contributors := make(map[string]bool)
-	var next time.Time
-	size := peerSingleOverhead
+	size, echoSize := peerSingleOverhead, 0
 	for _, r := range rows {
-		if p.waiting[r.ID] {
-			continue
-		}
-		if !busy && !contributors[r.Key] {
-			credit := p.credit(r.Key, now)
-			if credit.tokens == 0 {
-				next = earlierPeerTime(next, credit.next)
-				continue
+		if kind == protocol.KindClaude {
+			cost, err := claudePeerRowBytes(r)
+			if err != nil {
+				return b, nil, err
 			}
-		}
-		n, err := promptFrameBytes(r)
-		if err != nil {
-			return b, nil, next, err
-		}
-		n -= peerSingleOverhead
-		if len(b.IDs) > 0 {
-			n += 2
-		} // escaped joining LF
-		if size+n > protocol.MaxFrameBytes {
-			if len(b.IDs) == 0 {
-				return b, nil, next, errors.New("admitted peer message exceeds frame cap")
+			// Older daemons did not check the replay budget at admission.
+			// Keep delivering those already accepted singles in isolation.
+			if len(b.IDs) > 0 && echoSize+cost > claudePeerPayloadLimit {
+				break
 			}
-			break
+			echoSize += cost
+		} else {
+			n, err := promptFrameBytes(r)
+			if err != nil {
+				return b, nil, err
+			}
+			n -= peerSingleOverhead
+			if len(b.IDs) > 0 {
+				n += 2 // escaped joining LF
+			}
+			if size+n > protocol.MaxFrameBytes {
+				if len(b.IDs) > 0 {
+					break
+				}
+				if size+n != protocol.MaxFrameBytes+1 {
+					return b, nil, errors.New("admitted peer message exceeds frame cap")
+				}
+				// Isolate a previously admitted exact payload-limit row.
+				// deliverInbox can recover it using a shorter JSON spelling.
+			}
+			size += n
 		}
-		size += n
 		b.IDs = append(b.IDs, r.ID)
 		b.Frags = append(b.Frags, r.Text)
 		b.Attachments = append(b.Attachments, r.Attachments...)
 		contributors[r.Key] = true
 	}
-	return b, contributors, next, nil
+	return b, contributors, nil
+}
+
+// The recorded replay repeats the encoded user content and adds metadata.
+// Leave fixed headroom for that metadata and ordinary JSON formatting; this is
+// not a guarantee about arbitrary re-encoding or future undocumented fields.
+const claudePeerPayloadLimit = protocol.MaxFrameBytes - 64*1024
+
+func claudePeerRowBytes(r inbox.Inbound) (int, error) {
+	const uuid = "00000000-0000-0000-0000-000000000000"
+	raw, err := buildInjectionFrame(inbox.Batch{Mode: inbox.ModeSteer, Peer: true,
+		Frags: []string{r.Text}, Attachments: r.Attachments}, "", uuid)
+	if err != nil {
+		return 0, err
+	}
+	out := (child.ClaudeProvider{}).EncodeOutbound(raw)
+	if out == nil {
+		return 0, errors.New("could not encode Claude peer message")
+	}
+	// Sum standalone costs: UUIDs, duplicate wrappers and image/text array
+	// scaffolding upper-bound merging. Allow a text block even when input
+	// used a string, and a comma and escaped LF for each row.
+	return protocol.FrameBytes(out) + len(`[{"type":"text","text":}]`) + 3, nil
 }
 
 // The size of a frame with no payload. Attachment field/comma differences

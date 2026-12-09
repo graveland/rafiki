@@ -4,7 +4,9 @@ package inbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -55,16 +57,41 @@ func (m *Memory) Accept(_ context.Context, in Inbound) (Inbound, error) {
 }
 
 func (m *Memory) Pending(_ context.Context, childID string) ([]Inbound, error) {
+	return m.pending(childID, func(*Inbound) bool { return true }), nil
+}
+
+func (m *Memory) PendingOrdinary(_ context.Context, childID string, source *string) ([]Inbound, error) {
+	return m.pending(childID, func(r *Inbound) bool {
+		return r.Source != PeerSource && (source == nil || r.Source == *source)
+	}), nil
+}
+
+func (m *Memory) PendingPeers(_ context.Context, childID string, quietIDs, heldSenders []string) ([]Inbound, error) {
+	rows := m.pending(childID, func(r *Inbound) bool {
+		return r.Source == PeerSource && !slices.Contains(quietIDs, r.ID) && !slices.Contains(heldSenders, r.Key)
+	})
+	var n int
+	for i, r := range rows {
+		a, _ := json.Marshal(r.Attachments)
+		n += len(r.Text) + len(a)
+		if i > 0 && (n > PeerPageBytes || i == PeerPageRows) {
+			return rows[:i], nil
+		}
+	}
+	return rows, nil
+}
+
+func (m *Memory) pending(childID string, match func(*Inbound) bool) []Inbound {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []Inbound
 	for id, r := range m.rows {
-		if r.ChildID == childID && m.st[id] == StatePending {
+		if r.ChildID == childID && m.st[id] == StatePending && match(r) {
 			out = append(out, *r)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return m.ord[out[i].ID] < m.ord[out[j].ID] })
-	return out, nil
+	return out
 }
 
 func (m *Memory) MarkSent(_ context.Context, ids []string) error {

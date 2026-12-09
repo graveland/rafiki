@@ -1,0 +1,4 @@
+DROP INDEX conversations.agent_inbox_pending_peer_sender;
+DROP INDEX conversations.agent_inbox_pending_source;
+DROP INDEX conversations.agent_inbox_pending_ordinary;
+ALTER TABLE conversations.agent_inbox DROP COLUMN peer_payload_bytes;

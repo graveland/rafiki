@@ -859,12 +859,8 @@ func (c *Child) supervise() {
 					"frame_type", frameType(frame))
 				continue
 			}
-			if _, err := c.stdin.Write(out); err != nil {
-				slog.Warn("stdin write failed", "child", c.ID, "error", err)
-				goto cleanup
-			}
-			if _, err := c.stdin.Write([]byte{'\n'}); err != nil {
-				slog.Warn("stdin newline write failed", "child", c.ID, "error", err)
+			if err := protocol.WriteFrame(c.stdin, out); err != nil {
+				slog.Warn("stdin frame write failed", "child", c.ID, "error", err)
 				goto cleanup
 			}
 			// Publish any provider-synthesized echo (e.g. the user message for a

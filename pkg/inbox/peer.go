@@ -2,12 +2,23 @@
 
 package inbox
 
-import "context"
+import (
+	"context"
+
+	"go.graveland.dev/rafiki/pkg/protocol"
+)
 
 // PeerSource marks lossless agent messaging. The row's Key holds the verified
 // sender ID, not a coalescing key. Only DeliverPeer may dispatch it; the
 // ordinary notification coalescer has lossy replacement and byte caps.
 const PeerSource = "!agent-message"
+
+// Bound each handoff's read, not the pending queue or number of messages
+// admitted. The byte budget is on stored payload, not the runtime's JSONL.
+const (
+	PeerPageRows  = 128
+	PeerPageBytes = 2 * protocol.MaxFrameBytes
+)
 
 type peerWrite struct {
 	ids []string
@@ -30,7 +41,7 @@ func (q *Queue) finishPeerWrite(ctx context.Context, childID string, w peerWrite
 // delivery, Consume, Reset and Drop. selectAndDeliver hands off zero or one
 // batch per call. A failed post-enqueue row transition is retried without
 // issuing another frame. That fence is launch-local, not a new crash receipt.
-func (q *Queue) DeliverPeer(ctx context.Context, childID string, selectAndDeliver func([]Inbound) ([]string, bool, error)) (bool, error) {
+func (q *Queue) DeliverPeer(ctx context.Context, childID string, quietIDs, heldSenders []string, eligible bool, selectAndDeliver func([]Inbound) ([]string, bool, error)) (bool, error) {
 	unlock := q.locks.lock(childID)
 	defer unlock()
 	if v, ok := q.peerWrites.Load(childID); ok {
@@ -38,15 +49,12 @@ func (q *Queue) DeliverPeer(ctx context.Context, childID string, selectAndDelive
 			return false, err
 		}
 	}
-	rows, err := q.cfg.Store.Pending(ctx, childID)
+	if !eligible {
+		return false, nil
+	}
+	peers, err := q.cfg.Store.PendingPeers(ctx, childID, quietIDs, heldSenders)
 	if err != nil {
 		return false, err
-	}
-	peers := rows[:0]
-	for _, r := range rows {
-		if r.Source == PeerSource {
-			peers = append(peers, r)
-		}
 	}
 	if len(peers) == 0 {
 		return false, nil

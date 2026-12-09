@@ -146,18 +146,9 @@ func (q *Queue) deliver(ctx context.Context, childID string, source *string, ste
 	unlock := q.locks.lock(childID)
 	defer unlock()
 
-	rows, err := q.cfg.Store.Pending(ctx, childID)
+	rows, err := q.cfg.Store.PendingOrdinary(ctx, childID, source)
 	if err != nil {
 		return err
-	}
-	{
-		filtered := rows[:0:0]
-		for _, r := range rows {
-			if r.Source != PeerSource && (source == nil || r.Source == *source) {
-				filtered = append(filtered, r)
-			}
-		}
-		rows = filtered
 	}
 	if len(rows) == 0 {
 		return nil

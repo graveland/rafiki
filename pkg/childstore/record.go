@@ -366,7 +366,8 @@ func SessionFromRecord(rec ChildRecord) *Session {
 		ExtraArgs:          rec.Config.ExtraArgs,
 		RecordRequests:     rec.Config.RecordRequests,
 
-		Labels: rec.Labels,
+		Labels:   rec.Labels,
+		DaemonID: rec.DaemonID,
 
 		Result:          rec.Result,
 		PendingQuestion: rec.PendingQuestion,

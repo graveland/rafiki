@@ -201,6 +201,8 @@ type Session struct {
 	// before the rename too. "fundi/" stays reserved so no user label can be
 	// renamed into the daemon's namespace. See docs/MIGRATING.md.
 	Labels map[string]string
+	// DaemonID is the persisted ownership marker observed when loading a row.
+	DaemonID string
 
 	// SlashCommands is the claude child's advertised slash-command list (names),
 	// captured from its init frame. Empty for pi children.
@@ -336,6 +338,8 @@ type Snapshot struct {
 	// Labels holds arbitrary user-defined and auto-derived key=value metadata.
 	// This is a defensive copy; callers may mutate it freely.
 	Labels map[string]string
+	// DaemonID is the persisted ownership marker observed when loading a row.
+	DaemonID string
 
 	// SlashCommands is the claude child's advertised slash-command list (names),
 	// captured from its init frame. Empty for pi children.
@@ -420,6 +424,7 @@ func (s *Session) Snapshot() Snapshot {
 		ExitedRing:       s.ExitedRing,
 		ExitedRenderRing: s.ExitedRenderRing,
 		Labels:           copyLabels(s.Labels),
+		DaemonID:         s.DaemonID,
 		SlashCommands:    copyStrings(s.SlashCommands),
 		Result:           s.Result,
 		PendingQuestion:  s.PendingQuestion,

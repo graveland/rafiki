@@ -163,6 +163,12 @@ type Store interface {
 	// by ID so the order is total and reproducible.
 	Pending(ctx context.Context, childID string) ([]Inbound, error)
 
+	// PendingOrdinary excludes peer rows at the store, optionally matching an exact source.
+	PendingOrdinary(ctx context.Context, childID string, source *string) ([]Inbound, error)
+	// PendingPeers returns a bounded ordered prefix after excluding quiet row
+	// IDs and exhausted sender keys. The first eligible row is always returned.
+	PendingPeers(ctx context.Context, childID string, quietIDs, heldSenders []string) ([]Inbound, error)
+
 	// MarkSent moves rows to StateSent. Called after a successful write to a
 	// child that will confirm consumption.
 	MarkSent(ctx context.Context, ids []string) error

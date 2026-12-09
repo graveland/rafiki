@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -173,6 +174,10 @@ func inboundFromFrame(childID string, frame json.RawMessage) (inbox.Inbound, boo
 // permanently stalled inbox, and every writer today passes a constant that
 // needs no coercion at all.
 func buildInjectionFrame(b inbox.Batch, frameID, deliveryUUID string) (json.RawMessage, error) {
+	return encodeInjectionFrame(b, frameID, deliveryUUID, true)
+}
+
+func encodeInjectionFrame(b inbox.Batch, frameID, deliveryUUID string, escapeHTML bool) (json.RawMessage, error) {
 	if b.Mode == inbox.ModeAbort {
 		return json.RawMessage(`{"type":"abort"}`), nil
 	}
@@ -210,13 +215,23 @@ func buildInjectionFrame(b inbox.Batch, frameID, deliveryUUID string) (json.RawM
 	// Attachments ride the frame beside the text. Omitted when empty so every
 	// existing frame is byte-identical to what it was, which keeps a fundi
 	// child built before this change parsing them unchanged.
-	out, err := json.Marshal(struct {
+	frame := struct {
 		Type         string             `json:"type"`
 		ID           string             `json:"id,omitempty"`
 		DeliveryUUID string             `json:"delivery_uuid,omitempty"`
 		Message      string             `json:"message"`
 		Attachments  []inbox.Attachment `json:"attachments,omitempty"`
-	}{kind, frameID, deliveryUUID, body, b.Attachments})
+	}{kind, frameID, deliveryUUID, body, b.Attachments}
+	if !escapeHTML {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(frame); err != nil {
+			return nil, err
+		}
+		return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+	}
+	out, err := json.Marshal(frame)
 	if err != nil {
 		return nil, fmt.Errorf("inbox: marshal injection frame: %w", err)
 	}
@@ -263,39 +278,7 @@ func promptFrameBytes(in inbox.Inbound) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return len(frame), nil
-}
-
-// rejectBatch retires rows the child can never be given, and says so on the
-// child's own event stream.
-//
-// Not silent, and not a Drop: only this batch goes, so a message stuck behind
-// it is still delivered. The event is the durable record — a direct sender
-// already got ErrPayloadTooLarge at accept, but a row can also arrive from the
-// event buffer or from a daemon that predates the check, and this is the one
-// place an operator hears about that.
-func (c *Controller) rejectBatch(b inbox.Batch, reason string) error {
-	if c.inbox == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	n, err := c.inbox.Reject(ctx, b.ChildID, b.IDs, reason)
-	if err != nil {
-		return fmt.Errorf("inbox: reject oversized batch: %w", err)
-	}
-	if n == 0 {
-		return nil
-	}
-	c.publishEvent(b.ChildID, &rafikiv1.Event{
-		ChildId: b.ChildID,
-		Ts:      timestamppb.Now(),
-		Payload: &rafikiv1.Event_Error{Error: &rafikiv1.ErrorEvent{
-			Code:    "inbox_too_large",
-			Message: fmt.Sprintf("%d message(s) dropped: %s", n, reason),
-		}},
-	})
-	return nil
+	return protocol.FrameBytes(frame), nil
 }
 
 // deliverInbox writes one batch to its child and reports whether an ack is
@@ -431,27 +414,42 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 		return false, err
 	}
 
+	if limit := c.childFrameLimit(b.ChildID); limit > 0 && b.Peer && len(b.IDs) == 1 && protocol.FrameBytes(frame) == limit+1 {
+		// A pre-fix peer row could pass admission at exactly the old
+		// payload-only limit. Preserve the row and the entire message by
+		// spelling the trusted envelope's angle brackets without JSON HTML
+		// escaping; this is child JSONL, not HTML. Recheck the real size below.
+		frame, err = encodeInjectionFrame(b, frameID, deliveryUUID, false)
+		if err != nil {
+			return false, err
+		}
+	}
+
 	// Never write a frame the child's reader will refuse. Without this the
 	// frame is written, the reader discards it (or, on a build predating that,
 	// dies), the child never acks, and releaseInboxOnExit returns the rows to
 	// pending — so every resume replays the same message and kills the next
 	// child too. Retiring exactly this batch keeps the child alive and leaves
 	// everything queued behind it deliverable.
-	if limit := c.childFrameLimit(b.ChildID); limit > 0 && len(frame) > limit {
+	if limit := c.childFrameLimit(b.ChildID); limit > 0 && protocol.FrameBytes(frame) > limit {
 		if b.Peer {
 			return false, errors.New("peer batch exceeds recipient frame limit")
 		}
 		reason := fmt.Sprintf("message is %d bytes; the agent accepts at most %d per message",
-			len(frame), limit)
+			protocol.FrameBytes(frame), limit)
 		slog.Warn("inbox: refusing an oversized message", "childId", b.ChildID,
-			"rows", len(b.IDs), "bytes", len(frame), "limit", limit)
+			"rows", len(b.IDs), "bytes", protocol.FrameBytes(frame), "limit", limit)
 		if deliveryUUID != "" {
 			c.claudeDeliveries.drop(b.ChildID, deliveryGen, deliveryUUID)
 		}
-		if err := c.rejectBatch(b, reason); err != nil {
-			return false, err
-		}
-		return false, nil
+		return false, &inbox.RejectDelivery{Reason: reason, After: func() {
+			c.publishEvent(b.ChildID, &rafikiv1.Event{
+				ChildId: b.ChildID, Ts: timestamppb.Now(),
+				Payload: &rafikiv1.Event_Error{Error: &rafikiv1.ErrorEvent{
+					Code: "inbox_too_large", Message: fmt.Sprintf("%d message(s) dropped: %s", len(b.IDs), reason),
+				}},
+			})
+		}}
 	}
 
 	// Record the frame BEFORE the write. The ack arrives on the child's own
@@ -546,6 +544,15 @@ func (c *Controller) forgetFrames(childID string) {
 	}
 }
 
+func sendSizeError(childID string, n, limit int) error {
+	return &connectapi.ControllerError{
+		Code: protocol.ErrPayloadTooLarge,
+		Message: fmt.Sprintf("message would be %d bytes; agent %s accepts at most %d bytes "+
+			"per message. Nothing was queued — send fewer or smaller attachments, or split "+
+			"the prompt into several messages", n, childID, limit),
+	}
+}
+
 // acceptAndDeliver persists a message and attempts immediate delivery.
 //
 // A delivery failure is NOT the caller's error: the message is durably
@@ -574,13 +581,12 @@ func (c *Controller) acceptAndDeliver(ctx context.Context, in inbox.Inbound) (st
 			if limit == 0 {
 				limit = protocol.MaxFrameBytes
 			}
-			if n, err := promptFrameBytes(in); err == nil && n > limit {
-				return "", &connectapi.ControllerError{
-					Code: protocol.ErrPayloadTooLarge,
-					Message: fmt.Sprintf("message would be %d bytes; agent %s accepts at most %d bytes "+
-						"per message. Nothing was queued — send fewer or smaller attachments, or split "+
-						"the prompt into several messages", n, in.ChildID, limit),
-				}
+			n, err := promptFrameBytes(in)
+			if err != nil {
+				return "", err
+			}
+			if n > limit {
+				return "", sendSizeError(in.ChildID, n, limit)
 			}
 		}
 	}

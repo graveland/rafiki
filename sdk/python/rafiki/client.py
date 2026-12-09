@@ -566,7 +566,10 @@ class Client:
         running turn, and abort cancels it (blocks ignored). For fundi or claude
         credentials, prompt and steer both deliver attributed agent messages
         as steers, and abort is refused. An ID for a debounced or held peer
-        send confirms durable acceptance, not delivery. Claude /clear requires exact /clear
+        send confirms durable acceptance, not delivery. Oversized messages are
+        refused before queueing (Fundi frames count the newline; Claude peer
+        messages reserve replay headroom). An authorized peer on another
+        daemon is unavailable here. Claude /clear requires exact /clear
         text and no attachments, on an established, tracked session. Its row
         ID is not completion. If abort or child exit retires a clear without a matched reset, the
         child stream can report claude_clear_outcome_unknown; no receipt is

@@ -15,7 +15,7 @@ import (
 )
 
 // MaxFrameBytes is the protocol-wide per-frame size cap. Every frame reader
-// enforces it, so no writer may emit a frame this large or larger — response
+// enforces it, including the terminating LF, so no writer may emit a larger frame — response
 // payloads that aggregate history (GetRecent) must be trimmed to fit.
 const MaxFrameBytes = 16 << 20
 
@@ -116,6 +116,9 @@ func (f *FrameReader) ReadFrame() ([]byte, error) {
 		return nil, err
 	}
 }
+
+// FrameBytes counts a payload and its line terminator as read by FrameReader.
+func FrameBytes(payload []byte) int { return len(payload) + 1 }
 
 // WriteFrame writes one JSONL frame: payload followed by '\n'.
 // payload must not itself contain '\n'.

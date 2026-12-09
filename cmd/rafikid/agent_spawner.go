@@ -389,6 +389,14 @@ func (s *controllerSpawner) Send(ctx context.Context, spec tools.SendSpec) (tool
 	if asAgent && s.c.inbox != nil {
 		in, _ := inboundFromFrame(spec.ChildID, frame) // buildSendFrame produced an attributed steer
 		s.c.routeAgentMessage(s.selfID, &in)
+		if in.Source != inbox.PeerSource {
+			// The old Controller.Send path detached inbox work, not the
+			// authorization or steps. Preserve that boundary: cancellation
+			// after Accept must not leave an idle descendant without a wake.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+		}
 		id, err := s.c.acceptAndDeliver(ctx, in)
 		if err != nil {
 			return tools.SendResult{}, err

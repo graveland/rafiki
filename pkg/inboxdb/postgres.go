@@ -32,8 +32,8 @@ RETURNING accepted_at`
 // the same statement that inserts. An AFTER-insert check could not unaccept
 // a committed row. A local active recovery claim may still present exited.
 const acceptPeerSQL = `
-INSERT INTO conversations.agent_inbox (id, child_id, mode, source, coalesce_key, body, attachments, accepted_at)
-SELECT $1, c.child_id, $3, $4, $5, $6, $7,
+INSERT INTO conversations.agent_inbox (id, child_id, mode, source, coalesce_key, body, attachments, peer_payload_bytes, accepted_at)
+SELECT $1, c.child_id, $3, $4, $5, $6, $7, $9,
        GREATEST(clock_timestamp(), (
          SELECT i.accepted_at + interval '1 microsecond' FROM conversations.agent_inbox i
          WHERE i.child_id = c.child_id AND i.state = 'pending'
@@ -54,6 +54,50 @@ SELECT id, child_id, mode, source, coalesce_key, body, attachments, accepted_at
   FROM conversations.agent_inbox
  WHERE child_id = $1 AND state = 'pending'
  ORDER BY accepted_at ASC, id ASC`
+
+const pendingOrdinarySQL = `
+SELECT id, child_id, mode, source, coalesce_key, body, attachments, accepted_at
+  FROM conversations.agent_inbox
+ WHERE child_id = $1 AND state = 'pending' AND source <> '!agent-message'`
+
+const pendingPeerWhere = `child_id = $1 AND state = 'pending' AND source = '!agent-message'`
+
+// Limit before detoasting payloads. With exhausted senders, seek from one
+// distinct sender key to the next using the sender index, then take bounded
+// prefixes from eligible senders only. An arbitrarily deep held sender does
+// not hide a later row from another sender behind its payloads or index range.
+const peerCandidatesSQL = `
+ SELECT id, accepted_at FROM conversations.agent_inbox
+ WHERE ` + pendingPeerWhere + ` AND id <> ALL($2::text[])
+ ORDER BY accepted_at, id LIMIT $3`
+
+const peerSenderCandidatesSQL = `
+ WITH RECURSIVE senders(key) AS (
+   (SELECT coalesce_key FROM conversations.agent_inbox WHERE ` + pendingPeerWhere + ` ORDER BY coalesce_key LIMIT 1)
+   UNION ALL
+   SELECT n.coalesce_key FROM senders s CROSS JOIN LATERAL (
+     SELECT coalesce_key FROM conversations.agent_inbox WHERE ` + pendingPeerWhere + ` AND coalesce_key > s.key ORDER BY coalesce_key LIMIT 1
+   ) n
+ )
+ SELECT r.id, r.accepted_at FROM (SELECT key FROM senders WHERE key <> ALL($3::text[])) s
+ CROSS JOIN LATERAL (
+   SELECT id, accepted_at FROM conversations.agent_inbox
+   WHERE ` + pendingPeerWhere + ` AND coalesce_key = s.key AND id <> ALL($2::text[])
+   ORDER BY accepted_at, id LIMIT $4
+ ) r
+ ORDER BY r.accepted_at, r.id LIMIT $4`
+
+func peerPageSQL(candidates, budget string) string {
+	return `WITH candidates AS MATERIALIZED (` + candidates + `),
+ sizes AS (
+   SELECT c.id, row_number() OVER w AS n,
+          sum(coalesce(i.peer_payload_bytes::bigint, (` + budget + `::bigint + 1))) OVER w AS bytes
+   FROM candidates c JOIN conversations.agent_inbox i USING (id)
+   WINDOW w AS (ORDER BY c.accepted_at, c.id)
+ ), page AS MATERIALIZED (SELECT id, n FROM sizes WHERE n = 1 OR bytes <= ` + budget + `)
+ SELECT i.id, child_id, mode, source, coalesce_key, body, attachments, accepted_at
+ FROM page JOIN conversations.agent_inbox i USING (id) ORDER BY page.n`
+}
 
 // markSentSQL refuses to move anything that is not pending. A row already
 // consumed must never go back to sent: the ack has landed, the message is in
@@ -142,7 +186,14 @@ func (s *Store) accept(ctx context.Context, in inbox.Inbound, sql string, extra 
 	}
 	in.ID = id
 	var acceptedAt time.Time
-	args := append([]any{in.ID, in.ChildID, in.Mode.String(), in.Source, in.Key, in.Text, attachmentsJSON(in.Attachments)}, extra...)
+	atts := attachmentsJSON(in.Attachments)
+	args := append([]any{in.ID, in.ChildID, in.Mode.String(), in.Source, in.Key, in.Text, atts}, extra...)
+	if sql == acceptPeerSQL {
+		encoded, _ := atts.([]byte)
+		// jsonb output can add whitespace to the compact JSON from Go. A
+		// small per-attachment allowance bounds that fixed schema overhead.
+		args = append(args, len(in.Text)+len(encoded)+16*len(in.Attachments))
+	}
 	if err := s.pool.QueryRow(ctx, sql, args...).Scan(&acceptedAt); err != nil {
 		if sql == acceptPeerSQL && errors.Is(err, pgx.ErrNoRows) {
 			return inbox.Inbound{}, ErrPeerTargetChanged
@@ -154,7 +205,30 @@ func (s *Store) accept(ctx context.Context, in inbox.Inbound, sql string, extra 
 }
 
 func (s *Store) Pending(ctx context.Context, childID string) ([]inbox.Inbound, error) {
-	rows, err := s.pool.Query(ctx, pendingSQL, childID)
+	return s.pending(ctx, pendingSQL, childID)
+}
+
+func (s *Store) PendingOrdinary(ctx context.Context, childID string, source *string) ([]inbox.Inbound, error) {
+	const order = ` ORDER BY accepted_at, id`
+	if source == nil {
+		return s.pending(ctx, pendingOrdinarySQL+order, childID)
+	}
+	return s.pending(ctx, pendingOrdinarySQL+` AND source = $2`+order, childID, *source)
+}
+
+func (s *Store) PendingPeers(ctx context.Context, childID string, quietIDs, heldSenders []string) ([]inbox.Inbound, error) {
+	if quietIDs == nil {
+		quietIDs = []string{}
+	}
+	if len(heldSenders) == 0 {
+		// Keep parameter positions contiguous in both statements.
+		return s.pending(ctx, peerPageSQL(peerCandidatesSQL, "$4"), childID, quietIDs, inbox.PeerPageRows, inbox.PeerPageBytes)
+	}
+	return s.pending(ctx, peerPageSQL(peerSenderCandidatesSQL, "$5"), childID, quietIDs, heldSenders, inbox.PeerPageRows, inbox.PeerPageBytes)
+}
+
+func (s *Store) pending(ctx context.Context, sql string, args ...any) ([]inbox.Inbound, error) {
+	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("inbox: pending: %w", err)
 	}

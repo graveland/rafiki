@@ -246,7 +246,9 @@ impl Client {
     /// A concurrent second local Claude abort is refused while the first owns
     /// recovery.
     /// Submit a message. A returned inbox ID is acceptance, not delivery.
-    /// Non-ancestor peers can be debounced or held for a wake token.
+    /// Non-ancestor peers can be debounced or held for a wake token. An authorized peer
+    /// owned by a different daemon is unavailable here. Oversized frames fail before
+    /// queueing: fundi counts the newline and Claude peers reserve replay headroom.
     pub async fn send(&self, req: &pb::SendRequest) -> Result<pb::SendResponse, Error> {
         let response: pb::SendResponse = self.unary("Send", req).await?;
         match pb::SendMode::try_from(response.effective_mode) {

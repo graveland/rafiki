@@ -642,5 +642,6 @@ func (c *Controller) adoptOwnership(rec *childstore.ChildRecord) bool {
 	// The local placeholder must carry the new label too: Close reads the
 	// local snapshot, not the row.
 	rec.Labels["rafiki/daemon"] = c.daemonID
+	rec.DaemonID = c.daemonID
 	return true
 }
