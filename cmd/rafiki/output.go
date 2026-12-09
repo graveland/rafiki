@@ -361,7 +361,7 @@ func colorStatus(status string, useColor bool) string {
 	switch status {
 	case "idle":
 		return cyan(status)
-	case "streaming", "running", "tool_running", "compacting":
+	case "streaming", "running", "tool_running", "compacting", "maintenance":
 		return green(status)
 	case "batch_wait":
 		return blue(status)

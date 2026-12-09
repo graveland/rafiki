@@ -1,6 +1,8 @@
 package child_test
 
 import (
+	"bufio"
+	"os"
 	"testing"
 
 	"go.graveland.dev/rafiki/pkg/child"
@@ -152,4 +154,51 @@ func TestStateMachine_DefensivePopOnEmptyStack(t *testing.T) {
 	before := sm.Current()
 	sm.OnPiEvent("compaction_end")
 	assert.NewAborting(t).Eq(before, sm.Current(), "defensive pop changed state")
+}
+
+func TestStateMachine_MaintenanceActivity(t *testing.T) {
+	ck := assert.NewAborting(t)
+	sm := child.NewStateMachine()
+	sm.OnFirstResponse()
+	changed, _ := sm.OnPiEvent("maintenance_start")
+	ck.True(changed)
+	ck.Eq(protocol.StatusMaintenance, sm.Current())
+	changed, _ = sm.OnPiEvent("maintenance_end")
+	ck.True(changed)
+	ck.Eq(protocol.StatusIdle, sm.Current())
+
+	sm.OnPiEvent("agent_start")
+	sm.OnPiEvent("maintenance_start")
+	sm.OnPiEvent("maintenance_end")
+	ck.Eq(protocol.StatusStreaming, sm.Current(), "clear activity does not end a real turn")
+}
+
+// A Claude child's /clear keeps its own status path: the recorded stream (a
+// turn, the conversation_reset, the fresh session's init and result) drives
+// the state machine through the Claude provider, and no maintenance status is
+// ever entered, so a Claude /clear changes nothing for status consumers.
+func TestStateMachine_ClaudeClearReportsNoMaintenance(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, err := os.Open("testdata/claude/clear_reset.jsonl")
+	ck.NoError(err)
+	defer f.Close()
+	sm := child.NewStateMachine()
+	sm.OnFirstResponse()
+	parser := child.ClaudeProvider{}.Fresh()
+	var seen []protocol.Status
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 1<<20), 1<<20)
+	for scanner.Scan() {
+		for _, ev := range parser.Parse(scanner.Bytes()).Events {
+			if changed, _ := sm.OnPiEvent(ev.Type); changed {
+				seen = append(seen, sm.Current())
+			}
+		}
+	}
+	ck.NoError(scanner.Err())
+	ck.NotEmpty(seen, "the recorded stream must move the status at all")
+	for _, st := range seen {
+		ck.True(st != protocol.StatusMaintenance, "claude /clear entered %s: %v", st, seen)
+	}
+	ck.Eq(protocol.StatusIdle, sm.Current(), "the clear leaves the child idle: %v", seen)
 }

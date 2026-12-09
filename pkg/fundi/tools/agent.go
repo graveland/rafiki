@@ -20,7 +20,7 @@ type AgentInfo struct {
 	ChildID string
 	Name    string
 	Model   string
-	Status  string // spawning|idle|streaming|running|tool_running|compacting|blocked_ui|shutting_down|exited
+	Status  string // spawning|idle|streaming|running|tool_running|compacting|maintenance|batch_wait|blocked_ui|shutting_down|exited
 	// Kind is the child protocol ("claude"); empty means the fundi runtime
 	// default. See docs/plans/2026-09-05-daraja-proxy-identity-design.md,
 	// Piece 4.
@@ -323,7 +323,8 @@ type AgentSpawner interface {
 const (
 	agentListDescription = "List the agents you have spawned (your subagents and " +
 		"anything they spawned in turn), with each one's id, name, model, current " +
-		"status, working directory and assigned task handle. Pass scope=\"owner\" to " +
+		"status, working directory and assigned task handle. The maintenance status means " +
+		"a queued /clear or /compact is running without a model turn. Pass scope=\"owner\" to " +
 		"add every other agent your owner owns: those are marked read-only — you " +
 		"can read them (agent_view, conversation_export) but not steer them. Use " +
 		"this before agent_send or agent_kill to find the id you mean, or to look " +

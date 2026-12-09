@@ -146,6 +146,17 @@ func (sm *StateMachine) OnPiEvent(eventType string) (changed bool, prev protocol
 			sm.transition(protocol.StatusStreaming)
 		}
 
+	case "maintenance_start":
+		// A queued command runs between turns; it never interrupts one.
+		if sm.current == protocol.StatusIdle {
+			sm.transition(protocol.StatusMaintenance)
+		}
+
+	case "maintenance_end":
+		if sm.current == protocol.StatusMaintenance {
+			sm.transition(protocol.StatusIdle)
+		}
+
 	case "compaction_start":
 		// Claude re-announces compacting on a heartbeat; only the first
 		// announcement enters the modal state.

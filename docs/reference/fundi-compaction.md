@@ -134,7 +134,18 @@ whether the tool is registered right now, so a clear can never widen a spawn
 refusal. The rebuild is bounded (`clearRefreshTimeout`) and abortable — `e.cancel`
 is installed for its duration and a steer arriving meanwhile is buffered and
 requeued, exactly as for `/compact`'s summary call. A failed or aborted refresh
-is reported and keeps the previous prompt rather than failing the clear.
+keeps the previous prompt rather than failing the clear.
+
+The whole fundi `/clear` runs inside a `maintenance_start`/`maintenance_end`
+frame pair, so the child's status reads `maintenance` → `idle` with no model
+turn. A failed clear, or a failed refresh, publishes a durable native `Error`
+event and the `agent_error` frame before `maintenance_end` can return the child
+to idle (`Engine.emitMaintenanceError`); a refresh failure's `Error` precedes the
+clear's `CompactionBoundary`. An aborted refresh publishes no error. Abort is
+read from the refresh context (`rctx.Err()`), not the returned error: an
+executor RPC may return an error that does not wrap `context.Canceled`, and a
+cancellation error from a context that is still live, or a deadline, is a
+failure.
 
 A claude `/clear` shares `kind='clear'` but its row is the real first message of
 the new head; readers tell them apart with `conv.IsClearBoundary` (kind AND the
@@ -257,7 +268,18 @@ A compaction is observable two ways:
   and pops it on the second, so the child's status shows `compacting` for the
   duration (`pkg/child/state.go`). On a successful end the emitter also
   publishes a native `CompactionBoundary` event carrying the trigger and the
-  pre/post token counts.
+  pre/post token counts. A queued `/compact` that returns before entering the
+  summary attempt (no compaction policy, too few rows, a history read error)
+  emits `maintenance_start` and `maintenance_end` instead (`maintenance` →
+  `idle`), with no boundary and no model turn. A manual `/compact` failure,
+  before or during the attempt, publishes one durable native `Error` and one
+  `agent_error` frame before the return to idle; abort publishes none, and
+  automatic compaction keeps its log-only failure path.
+  `llm.Conversation.CompactDetailed` reports `written, attempted, err` so the
+  engine knows which bracket applies; `CompactionEvent.Err` and `.Aborted`
+  carry an attempted compaction's outcome to the observer, and its `Trigger` is
+  `"threshold"`, `"overflow"` or `"manual"`. `Conversation.Compact` keeps its
+  `(bool, error)` signature.
 - **Reattach.** `eventconv.EventsFromNodes` synthesises the same
   `CompactionBoundary` from the stored `compaction_summary` row, so a client
   backfilling history renders the boundary as the same divider it saw live.

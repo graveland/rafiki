@@ -174,6 +174,19 @@ it('ordinal max-tracked and unset ordinal ignored', async () => {
   expect(children.get('c_1')?.status).toBe('idle')
 })
 
+// The Agents table and transcript badge render a row's status text verbatim,
+// so a status this UI has no case for still shows as itself.
+it.each(['maintenance', 'some_future_status'])('status %s reaches the row verbatim', async (state) => {
+  fake.summaries = [summary({ childId: 'c_1', latestOrdinal: 0 })]
+  fake.scripts = [{ events: [statusEvent('c_1', state, 1)] }]
+
+  startRail()
+  await flush()
+
+  expect(children.get('c_1')?.status).toBe(state)
+  expect(latest.get('c_1')).toBe(1)
+})
+
 it('childRenamed updates the row name', async () => {
   fake.summaries = [summary({ childId: 'c_1' })]
   fake.scripts = [{ events: [renamedEvent('c_1', 'shiny', 3)] }]

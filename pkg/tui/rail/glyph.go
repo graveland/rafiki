@@ -74,6 +74,8 @@ func Glyph(n Node) string {
 		return "⚒"
 	case "compacting":
 		return "⊛"
+	case "maintenance":
+		return "⊖"
 	case "batch_wait":
 		// U+29D6, single column. Not ⏳/⌛: those are double-width, and ⏳
 		// already means "message pending delivery".

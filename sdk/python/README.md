@@ -447,7 +447,10 @@ Streaming calls retry too, with their delivery contracts spelled out:
 - After this client sends a child a prompt (`send()`, or `spawn()` with a
   prompt), `settled()`/`wait()` settle it on the turn that prompt started — a
   busy status after the send, then idle — never on the idle it reports before
-  picking the prompt up. Exited always settles.
+  picking the prompt up. Exited always settles. A queued fundi `/clear`, or a
+  `/compact` with nothing to summarise, runs no model turn: its busy status is
+  `maintenance`, then idle. A command's idle is not proof it succeeded; a
+  failure arrives as an `error` event before that idle.
 - A close observed during the watch settles as `"closed"`. On reconnect,
   stream end or a quiet read deadline, the SDK rechecks `GetChild` and treats
   `not_found` as close after a successful initial lookup. An initial

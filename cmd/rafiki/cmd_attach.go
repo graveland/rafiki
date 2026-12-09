@@ -82,6 +82,7 @@ func isAttachable(ch completionChild) bool {
 		protocol.StatusStreaming,
 		protocol.StatusToolRunning,
 		protocol.StatusCompacting,
+		protocol.StatusMaintenance,
 		protocol.StatusBatchWait,
 		protocol.StatusBlockedUI:
 		return true

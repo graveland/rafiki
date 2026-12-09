@@ -1035,7 +1035,8 @@ func TestCompactManualSummarisesBelowThreshold(t *testing.T) {
 	var trigger string
 	conv.OnCompaction(func(ev CompactionEvent) { trigger = ev.Trigger })
 
-	ok, err := conv.Compact(ctx, "keep the schema")
+	ok, attempted, err := conv.CompactDetailed(ctx, "keep the schema")
+	ck.True(attempted, "summary attempt entered")
 	ck.Require().NoError(err)
 	ck.True(ok, "Compact reported nothing written")
 	ck.Eq("manual", trigger, "trigger")
@@ -1055,16 +1056,30 @@ func TestCompactManualNeedsPolicyAndRows(t *testing.T) {
 
 	bare, err := c.Conversation(ctx, NewConversation("", "test"))
 	ck.Require().NoError(err)
-	_, err = bare.Compact(ctx, "")
+	var phases []CompactionPhase
+	observe := func(ev CompactionEvent) { phases = append(phases, ev.Phase) }
+	bare.OnCompaction(observe)
+	_, attempted, err := bare.CompactDetailed(ctx, "")
+	ck.False(attempted, "disabled compaction must not enter the summary attempt")
 	ck.ErrorIs(err, ErrCompactionDisabled, "Compact without a policy")
+	ck.Empty(phases, "disabled compaction must not emit compaction frames")
+	written, err := bare.Compact(ctx, "")
+	ck.ErrorIs(err, ErrCompactionDisabled, "legacy method preserves the error")
+	ck.False(written, "disabled compaction writes nothing")
 
 	short, err := c.Conversation(ctx, NewConversation("", "test"),
 		WithCompaction(CompactionPolicy{ContextWindowFn: func() int { return 1_000_000 }}))
 	ck.Require().NoError(err)
 	seedRows(t, short, textRow(0, msg.User, "a"))
-	ok, err := short.Compact(ctx, "")
+	short.OnCompaction(observe)
+	ok, attempted, err := short.CompactDetailed(ctx, "")
+	ck.False(attempted, "too few rows must not enter the summary attempt")
 	ck.NoError(err, "too few rows is not an error")
 	ck.False(ok, "too few rows must write nothing")
+	written, err = short.Compact(ctx, "")
+	ck.NoError(err, "legacy method preserves the no-op")
+	ck.False(written, "too few rows must write nothing")
+	ck.Empty(phases, "too few rows must not emit compaction frames")
 }
 
 // Clear restarts the working set at the boundary row and keeps every earlier row.

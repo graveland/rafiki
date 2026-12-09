@@ -63,8 +63,11 @@ STOP_TIMEOUT_SLACK = datetime.timedelta(seconds=30)
 # The states that mean "settled": a fundi child sits idle between turns
 # (agent_settled is pi's true-idle event; the daemon maps it to idle), and
 # exited is terminal. Everything else (spawning, streaming, running,
-# tool_running, compacting, blocked_ui, shutting_down) is still working --
-# "running" is a script child's steady state between spawn and exit.
+# tool_running, compacting, maintenance, batch_wait, blocked_ui,
+# shutting_down) is not settled -- "running" is a script child's steady state
+# between spawn and exit, and "maintenance" is a queued fundi /clear or
+# summary-less /compact, which is the busy status a wait() on that command
+# counts before its idle.
 SETTLED_STATES = ("idle", "exited")
 
 # CLOSED_STATE is the settle a CLOSE reports, and it is deliberately not a

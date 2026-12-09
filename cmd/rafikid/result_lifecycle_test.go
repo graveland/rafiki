@@ -158,3 +158,30 @@ func TestResultSurvivesManualCompaction(t *testing.T) {
 	snap, _ = c.st.Get("c_fundi")
 	ck.Eq("", snap.Result, "a real turn start still clears the result")
 }
+
+// TestMaintenanceIsNotATurn pins the maintenance status as observable activity
+// that is not a model turn: idle → maintenance → idle keeps the unread result,
+// question and error, arms no heartbeat, and sends the spawner no settle.
+func TestMaintenanceIsNotATurn(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, clk, cap := prResultFixture(t)
+	prInsertChild(t, c, "c_fundi", protocol.KindFundi)
+	const result = `{"unread":true}`
+	ck.NoError(c.st.Update("c_fundi", func(s *childstore.Session) {
+		s.Result = result
+		s.PendingQuestion = "unanswered"
+		s.LastTurnError = "previous failure"
+	}))
+
+	c.handleStatusChange("c_fundi", protocol.StatusMaintenance, protocol.StatusIdle)
+	_, tracked := c.heartbeats.since("c_fundi")
+	ck.False(tracked, "maintenance must not start a heartbeat spell")
+	c.handleStatusChange("c_fundi", protocol.StatusIdle, protocol.StatusMaintenance)
+	clk.Advance(6 * time.Second)
+
+	snap, _ := c.st.Get("c_fundi")
+	ck.Eq(result, snap.Result)
+	ck.Eq("unanswered", snap.PendingQuestion)
+	ck.Eq("previous failure", snap.LastTurnError)
+	ck.Empty(cap.batches(), "maintenance does not send a turn-end notification")
+}

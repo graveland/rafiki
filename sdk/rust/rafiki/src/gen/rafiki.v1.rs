@@ -205,15 +205,17 @@ pub mod content_block_delta {
         InputJson(::prost::alloc::string::String),
     }
 }
-/// AgentStatus.state is one of protocol.Status's ten values, exactly:
-/// "spawning", "idle", "streaming", "running", "tool_running",
-/// "compacting", "batch_wait", "blocked_ui", "shutting_down", "exited". It is
+/// AgentStatus.state is one of protocol.Status's eleven values, exactly:
+/// "spawning", "idle", "streaming", "running", "tool_running", "compacting",
+/// "maintenance", "batch_wait", "blocked_ui", "shutting_down", "exited". It is
 /// a string rather than an enum so a new daemon status does not require
 /// regenerating every client, but the set is CLOSED — do not invent values
 /// here. Note that pi's distinction between "this run ended" and "truly idle"
 /// is expressed as a transition back to "idle"; there is no separate settled
 /// event. "running" is a script child whose process is alive: scripts have no
 /// turns, so they never report idle/streaming — output never moves the status.
+/// "maintenance" brackets queued fundi slash-command work outside a model turn
+/// (a /clear, or a /compact that returns before attempting a summary).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AgentStatus {
     #[prost(string, tag = "1")]

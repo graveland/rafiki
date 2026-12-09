@@ -166,6 +166,7 @@ func TestCompletionPredicate_AttachAttachableStates(t *testing.T) {
 		{"streaming", true},
 		{"tool_running", true},
 		{"compacting", true},
+		{"maintenance", true},
 		{"blocked_ui", true},
 		{"spawning", false},
 		{"shutting_down", false},

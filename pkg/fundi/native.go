@@ -127,11 +127,11 @@ func (e *Emitter) publishTurnStart() {
 	e.publishNative(&rafikiv1.TurnStart{})
 }
 
-// publishError publishes a FAILED TURN as a durable native error event. It is
-// the native-plane counterpart of the framed agent_error, which reaches only
+// publishError publishes a failed turn or maintenance command as a durable
+// native error event. It is the counterpart of the framed agent_error, which reaches only
 // whatever is attached to the child's stdout — a Connect StreamEvents
 // subscriber saw nothing at all for a failed fundi turn until this existed.
-// runTurn's non-abort error arm is the only caller: an abort is not a loop
+// Callers report non-abort errors only: an abort is not a loop
 // failure and publishes nothing, matching the framed plane (which also stays
 // silent on abort), and the fatal paths (startupResume, prefill) end the
 // child, whose child_exited lifecycle event is the record a subscriber gets.

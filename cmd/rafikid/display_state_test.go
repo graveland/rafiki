@@ -35,6 +35,7 @@ func TestComputeDisplayStateNotIdleIsWorking(t *testing.T) {
 		protocol.StatusStreaming,
 		protocol.StatusToolRunning,
 		protocol.StatusCompacting,
+		protocol.StatusMaintenance,
 		protocol.StatusBatchWait,
 		protocol.StatusRunning,
 		protocol.StatusBlockedUI,

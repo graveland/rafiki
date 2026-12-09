@@ -28,9 +28,14 @@ const (
 	// no turns, so they never report idle/streaming. Set once at spawn for
 	// kind=script, never touched by output, replaced only by exited. It is a
 	// working status for every consumer that asks "is it working".
-	StatusRunning      Status = "running"
-	StatusToolRunning  Status = "tool_running"
-	StatusCompacting   Status = "compacting"
+	StatusRunning     Status = "running"
+	StatusToolRunning Status = "tool_running"
+	StatusCompacting  Status = "compacting"
+	// StatusMaintenance brackets a queued fundi /clear, or a fundi /compact
+	// that returns before attempting a summary: command work outside a model
+	// turn. It is not idle, but it arms no heartbeat and its return to idle
+	// does not wake the spawner.
+	StatusMaintenance  Status = "maintenance"
 	StatusBatchWait    Status = "batch_wait"
 	StatusBlockedUI    Status = "blocked_ui"
 	StatusShuttingDown Status = "shutting_down"

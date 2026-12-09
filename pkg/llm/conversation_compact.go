@@ -28,7 +28,7 @@ import (
 // appended under a fresh root and only the head moves. A failed attempt leaves
 // no partial state; an End event is still emitted so observers stay balanced
 // with the Start event (with zero tokens on failure).
-func (conv *Conversation) compact(ctx context.Context, span trace.Span, history []*convpkg.Node, scfg sendConfig, trigger, instructions string) (bool, error) {
+func (conv *Conversation) compact(ctx context.Context, span trace.Span, history []*convpkg.Node, scfg sendConfig, trigger, instructions string) (_ bool, attemptErr error) {
 	// The summary request carries the pre-compaction history, so it routes as
 	// that history does; the request after it is built from the fresh root.
 	conv.routeFor(history)
@@ -40,7 +40,7 @@ func (conv *Conversation) compact(ctx context.Context, span trace.Span, history 
 	var stored msg.Message
 	defer func() {
 		if conv.onCompact != nil {
-			conv.onCompact(CompactionEvent{Phase: CompactionEnd, Trigger: trigger, PreTokens: pre, PostTokens: post, Succeeded: succeeded, Summary: stored})
+			conv.onCompact(CompactionEvent{Phase: CompactionEnd, Trigger: trigger, PreTokens: pre, PostTokens: post, Succeeded: succeeded, Summary: stored, Err: attemptErr, Aborted: ctx.Err() == context.Canceled})
 		}
 	}()
 
@@ -188,17 +188,29 @@ func (conv *Conversation) compact(ctx context.Context, span trace.Span, history 
 var ErrCompactionDisabled = errors.New("llm: compaction is not configured for this conversation")
 
 // Compact summarises the working set now, whatever the thresholds say, with
-// trigger "manual". opts must carry the same send options a real turn uses
-// (tools, system prompt, thinking) so the summary call hits the cached prefix.
-// instructions, when non-empty, is appended to the summary prompt.
-//
-// ok=false with a nil error means nothing was written: fewer than
-// minCompactableRows working rows, or a summary that failed or was truncated
-// (the Warn is logged by compact). It does not touch the proactive-retry
-// suppression a failed threshold attempt sets.
+// trigger "manual". It returns (false, nil) if there are fewer than four
+// working rows, none can be sent, or the summary is truncated or absent.
+// Send and store failures return an error. See [Conversation.CompactDetailed]
+// for send options and attempt reporting.
 func (conv *Conversation) Compact(ctx context.Context, instructions string, opts ...SendOption) (bool, error) {
+	written, _, err := conv.CompactDetailed(ctx, instructions, opts...)
+	return written, err
+}
+
+// CompactDetailed summarises the working set just like Compact. Pass the
+// same send options a turn uses for the cached prefix (tools, system prompt,
+// thinking). Non-empty instructions are appended to the summary prompt.
+//
+// written reports whether a summary was stored. False with a nil error means
+// fewer than four working rows, no requestable rows, or a truncated or absent
+// summary. Send and store failures return an error.
+//
+// attempted reports whether compaction entered the summary attempt (and
+// hence emitted Start/End to any observer), even if the attempt failed or
+// wrote nothing. A manual command does not arm proactive-retry suppression.
+func (conv *Conversation) CompactDetailed(ctx context.Context, instructions string, opts ...SendOption) (written, attempted bool, err error) {
 	if conv.cfg.compaction == nil {
-		return false, ErrCompactionDisabled
+		return false, false, ErrCompactionDisabled
 	}
 	scfg := sendConfig{maxTokens: conv.cfg.maxTokens}
 	for _, opt := range opts {
@@ -213,12 +225,13 @@ func (conv *Conversation) Compact(ctx context.Context, instructions string, opts
 
 	history, err := conv.loadHistory(ctx)
 	if err != nil {
-		return false, fmt.Errorf("llm: %w", err)
+		return false, false, fmt.Errorf("llm: %w", err)
 	}
 	if len(history) < minCompactableRows {
-		return false, nil
+		return false, false, nil
 	}
-	return conv.compact(ctx, span, history, scfg, "manual", instructions)
+	written, err = conv.compact(ctx, span, history, scfg, "manual", instructions)
+	return written, true, err
 }
 
 // Clear restarts the working set at a fresh boundary row: nothing is deleted or

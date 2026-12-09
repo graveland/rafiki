@@ -157,8 +157,7 @@ func (e *Emitter) CompactionEnd(ev llm.CompactionEvent) {
 }
 
 // ClearBoundary publishes the native CompactionBoundary, trigger "clear", for a
-// /clear that wrote its boundary row. No pi frames: nothing is being summarised,
-// so the child never shows the `compacting` status.
+// /clear. The worker emits maintenance status separately; no summary is attempted.
 func (e *Emitter) ClearBoundary() {
 	e.publishNative(&rafikiv1.CompactionBoundary{Trigger: "clear"})
 }

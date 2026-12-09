@@ -82,7 +82,7 @@ func TestSeedAcceptsEveryLiveStatus(t *testing.T) {
 	}
 	r := rail.New()
 	r.Seed(sums)
-	c.Eq(9, r.Len(), "Len = %d, want 9; LiveStatuses = %v", r.Len(), rail.LiveStatuses())
+	c.Eq(len(sums), r.Len(), "seed must admit every live status: %v", rail.LiveStatuses())
 }
 
 // A script child sits at "running" -- never "streaming"; its whole life is one

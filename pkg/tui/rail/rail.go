@@ -25,14 +25,14 @@ const ParentLabel = "rafiki/parent"
 // proxy synthesized from a captured thread, rather than a child rafiki spawned.
 const NativeSubagentLabel = "rafiki/native-subagent"
 
-// LiveStatuses is every protocol.Status except "exited" -- nine values, of
-// which "running" is a script child's steady state between spawn and exit.
+// LiveStatuses is every protocol.Status except "exited". "running" is a
+// script child's steady state between spawn and exit.
 // The rail seeds from an unfiltered ListChildren (exited rows included); this
 // list is the set of states a row can be in while its child is up.
 func LiveStatuses() []string {
 	return []string{
 		"spawning", "idle", "streaming", "running", "tool_running",
-		"compacting", "batch_wait", "blocked_ui", "shutting_down",
+		"compacting", "maintenance", "batch_wait", "blocked_ui", "shutting_down",
 	}
 }
 
@@ -47,7 +47,7 @@ func LiveStatuses() []string {
 // already been submitted, so it must not spin.
 func Working(status string) bool {
 	switch status {
-	case "streaming", "running", "tool_running", "compacting":
+	case "streaming", "running", "tool_running", "compacting", "maintenance":
 		return true
 	}
 	return false

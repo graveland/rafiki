@@ -27,12 +27,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 
+	"go.graveland.dev/rafiki/pkg/eventlogdb"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/executorsdb"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -99,6 +101,7 @@ func (r *seatRequest) firstText() string {
 type compactionSeat struct {
 	srv            *httptest.Server
 	summaryText    string
+	failSummary    atomic.Bool
 	blockOnSummary bool
 	overflowAtRows int
 	// realUsageInput is the input_tokens an ordinary reply reports. It drives
@@ -142,6 +145,12 @@ func (s *compactionSeat) handle(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if req.isCompaction {
+		if s.failSummary.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"injected summary failure"}}`)
+			return
+		}
 		// The summary call is NON-streaming: llm.compact clears the stream
 		// handler, so this response must be a plain JSON Message, not SSE.
 		s.replyJSON(w, "<analysis>a</analysis><summary>"+s.summaryText+"</summary>", compactionUsageInput)
@@ -921,12 +930,12 @@ func waitHeadKind(t *testing.T, dsn, conversationID, kind string) convNode {
 	}
 }
 
-// TestSlashCompactAndClearOnFundiChild drives /compact then /clear through a
+// TestFundiChildSlashCompactAndClear drives /compact then /clear through a
 // real daemon: /compact makes one summary request and makes a compaction_summary
 // row the root of the working path without a turn; /clear makes a kind='clear'
 // row the root, after which the next turn's request carries none of the earlier
 // text, while the full history still shows every prompt.
-func TestSlashCompactAndClearOnFundiChild(t *testing.T) {
+func TestFundiChildSlashCompactAndClear(t *testing.T) {
 	ck := assert.NewAborting(t)
 	dsn := os.Getenv("RAFIKI_TEST_DSN")
 	if dsn == "" {
@@ -943,7 +952,53 @@ func TestSlashCompactAndClearOnFundiChild(t *testing.T) {
 	d := bootDaemonDB(t, nextDaemonID(), compactionEnv(providers, cacheHome)...)
 	childID := spawnCompactionChild(t, d, t.TempDir(), nil)
 	waitForStatus(t, d, childID, "idle", 30*time.Second)
+	py, unavailable := findSDKPython(t)
+	if unavailable != "" {
+		t.Logf("Python driver unavailable; running all Go assertions: %s", unavailable)
+	}
+	client := d.control(t)
+	pool := openPool(t, dsn)
+	defer pool.Close()
+	log := eventlogdb.New(pool)
 	cs := openCompactionStream(t, d, childID)
+	sendSlash := func(command, activity string) {
+		before := eventWatermark(t, client, childID)
+		if py != "" {
+			sdkSendAndWaitSlash(t, py, d, childID, command, activity)
+		} else {
+			sendPromptRow(t, client, childID, command)
+		}
+		idle := agentStatusEvent(childID, "idle")
+		_, cs.idx = cs.es.waitEventAfter(t, cs.idx, func(ev *rafikiv1.Event) bool {
+			return ev.Ordinal != nil && *ev.Ordinal > before && idle(ev)
+		}, 10*time.Second)
+		after := eventWatermark(t, client, childID)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		rows, err := log.Read(ctx, childID, before, 1000)
+		ck.NoError(err, "read durable event log for %s", command)
+		var statuses []string
+		for _, row := range rows {
+			if row.Ordinal > after {
+				break
+			}
+			switch row.Type {
+			case "turn_start", "turn_end":
+				t.Fatalf("%s published unexpected durable %s at ordinal %d", command, row.Type, row.Ordinal)
+			case "agent_status":
+				ev, err := row.Decode()
+				ck.NoError(err, "decode status for %s", command)
+				statuses = append(statuses, ev.GetAgentStatus().GetState())
+			}
+		}
+		ck.EqDeep([]string{activity, "idle"}, statuses, "%s durable status order", command)
+		t.Logf("%s durable statuses: %v (no turn events)", command, statuses)
+	}
+
+	// A fresh conversation has too little history to summarise; admission
+	// still queues a PROMPT and it must settle without calling the model.
+	sendSlash("/compact", "maintenance")
+	ck.Eq(0, seat.requestCount(), "a no-op /compact must not call the model")
 
 	for i := 1; i <= 3; i++ {
 		before := seat.requestCount()
@@ -954,14 +1009,46 @@ func TestSlashCompactAndClearOnFundiChild(t *testing.T) {
 	ck.Eq(0, seat.compactionCount(), "no compaction before /compact:\n%s", seat.dump())
 	convID := resumeConversationID(t, dsn, childID)
 
+	// Force the real provider sender through its HTTP error path, after the
+	// command has started compaction. The next command retries successfully.
+	beforeFailure := eventWatermark(t, client, childID)
+	oldHead := headNode(t, dsn, convID)
+	seat.failSummary.Store(true)
+	beforeRequests := seat.requestCount()
+	sendSlash("/compact", "compacting")
+	seat.failSummary.Store(false)
+	ck.Eq(beforeRequests+1, seat.requestCount(), "failed attempt made exactly one real HTTP request")
+	ck.EqDeep(oldHead, headNode(t, dsn, convID), "failed attempt did not move the head")
+	rows, err := log.Read(t.Context(), childID, beforeFailure, 100)
+	ck.NoError(err)
+	var failureOrdinals []int32
+	var idleOrdinal int32
+	for _, row := range rows {
+		ev, err := row.Decode()
+		ck.NoError(err)
+		if ev.GetError() != nil {
+			ck.Eq("agent_error", ev.GetError().GetCode())
+			ck.StrContains(ev.GetError().GetMessage(), "injected summary failure")
+			failureOrdinals = append(failureOrdinals, row.Ordinal)
+		}
+		if ev.GetAgentStatus().GetState() == "idle" {
+			idleOrdinal = row.Ordinal
+		}
+		ck.Nil(ev.GetCompactionBoundary(), "failure must not publish a boundary")
+	}
+	ck.Require().Eq(1, len(failureOrdinals), "one durable error")
+	ck.True(failureOrdinals[0] < idleOrdinal, "error must precede idle: %d vs %d", failureOrdinals[0], idleOrdinal)
+	t.Logf("failed summary's agent_error ordinal %d preceded idle %d", failureOrdinals[0], idleOrdinal)
+
 	requestsBefore := seat.requestCount()
-	promptCompactionChild(t, d, childID, "c1", "/compact")
+	sendSlash("/compact", "compacting")
 	waitRootKind(t, dsn, convID, "compaction_summary")
 	cs.waitBoundary(t)
-	ck.Eq(1, seat.compactionCount(), "/compact must make exactly one summary request:\n%s", seat.dump())
+	ck.Eq(2, seat.compactionCount(), "one failed and one successful summary request:\n%s", seat.dump())
 	ck.Eq(requestsBefore+1, seat.requestCount(), "/compact must not run a turn:\n%s", seat.dump())
 
-	promptCompactionChild(t, d, childID, "c2", "/clear")
+	sendSlash("/clear", "maintenance")
+	ck.Eq(requestsBefore+1, seat.requestCount(), "/clear must not run a model turn")
 	clear := waitHeadKind(t, dsn, convID, "clear")
 	ck.Eq("clear", clear.Kind, "the head must be the clear row")
 	ck.Eq("", clear.ParentID, "the clear row is a root: it starts the new path (parent_id must be NULL)")

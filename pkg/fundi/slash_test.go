@@ -7,11 +7,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/routing"
 	"go.graveland.dev/rafiki/pkg/store"
 
 	"github.com/multigres/testkit/assert"
@@ -65,12 +67,29 @@ func TestSlashCompactAndClearPromptsRunWithoutATurn(t *testing.T) {
 	types := frameTypes(t, out.String())
 	c.Require().GreaterOrEqual(0, indexOf(types, "compaction_end"), "no compaction frames; got %v", types)
 	c.Eq(-1, indexOf(types, "agent_start"), "a slash command must not start a turn; got %v", types)
+	c.EqDeep([]string{"compaction_start", "compaction_end", "maintenance_start", "maintenance_end"}, slashActivityFrames(types),
+		"clear activity is balanced and follows the preceding compact")
 	c.EqDeep([]string{"manual", "clear"}, boundaryTriggers(sink), "native boundaries in order")
+	for _, ev := range sink.events {
+		c.Nil(ev.GetError(), "successful maintenance emits no native error")
+	}
 
 	hist, err := eng.conv.History(context.Background())
 	c.Require().NoError(err)
 	c.Require().Len(hist, 1, "working set after /clear")
 	c.True(conv.IsClearBoundary(hist[0]), "working set is the clear boundary")
+}
+
+// slashActivityFrames selects frames that bracket a queued command's work.
+func slashActivityFrames(types []string) []string {
+	var picked []string
+	for _, typ := range types {
+		switch typ {
+		case "compaction_start", "compaction_end", "maintenance_start", "maintenance_end", "agent_error":
+			picked = append(picked, typ)
+		}
+	}
+	return picked
 }
 
 // The daemon never classifies steer text, so the engine must not either: a steer
@@ -120,10 +139,24 @@ func TestSlashCompactWithoutPolicyEmitsAgentError(t *testing.T) {
 	eng.HandlePrompt("/compact")
 	eng.Wait()
 
-	c.GreaterOrEqual(0, indexOf(frameTypes(t, out.String()), "agent_error"), "no agent_error frame:\n%s", out.String())
+	c.EqDeep([]string{"maintenance_start", "agent_error", "maintenance_end"}, slashActivityFrames(frameTypes(t, out.String())),
+		"disabled /compact must report its error before settling, with exactly one activity pair")
 }
 
 // ctxBlockingSender holds every call until its context is cancelled.
+// The sender fails only when invoked, so this exercises an attempted summary,
+// not a policy/history early return. The mounted test exercises an HTTP error.
+func TestSlashCompactAttemptErrorPrecedesEnd(t *testing.T) {
+	c := assert.NewAborting(t)
+	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, scriptedSender(t), compactionPolicyOpt)
+	seedFourRows(t, eng)
+	eng.HandlePrompt("/compact")
+	eng.Wait()
+	c.EqDeep([]string{"compaction_start", "agent_error", "compaction_end"},
+		slashActivityFrames(frameTypes(t, out.String())), "exactly one error before end")
+	c.StrContains(out.String(), "scripted turns exhausted")
+}
+
 type ctxBlockingSender struct {
 	started chan struct{}
 	once    sync.Once
@@ -177,6 +210,8 @@ func TestSlashCompactIsAbortable(t *testing.T) {
 	c.Eq(-1, indexOf(frameTypes(t, out.String()), "agent_error"), "an abort is not an error:\n%s", out.String())
 	eng.HandleAbort() // release the steer's turn so the engine can shut down
 	eng.Wait()
+	c.EqDeep([]string{"compaction_start", "compaction_end"}, slashActivityFrames(frameTypes(t, out.String())),
+		"aborted summary attempt must emit exactly one compaction pair")
 }
 
 func TestEndsAtBoundary(t *testing.T) {
@@ -292,26 +327,36 @@ func TestSlashClearRebuildsTheSystemPrompt(t *testing.T) {
 	c.Eq("CLEAR_REBUILT_PROMPT", rec.last(), "the turn after /clear must run on the rebuilt prompt")
 }
 
-// A failed rebuild does not undo the clear and does not silently run on a
-// half-built prompt: the previous prompt stands, and the operator is told.
+// A cancellation error returned by the executor while the refresh context
+// is still live is a real rebuild failure, not an operator abort.
 func TestSlashClearKeepsTheSpawnPromptWhenRebuildFails(t *testing.T) {
 	c := assert.NewCollecting(t)
 	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn)}
+	sink := &recordingSink{}
 	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, rec, func(cfg *EngineConfig) {
+		cfg.NativeSink = sink
 		cfg.ConvOpts = append(cfg.ConvOpts, llm.SystemText("SPAWN_TIME_PROMPT"))
-		cfg.RefreshSystemPrompt = func(context.Context) (string, error) {
-			return "", errors.New("executor unreachable")
+		cfg.RefreshSystemPrompt = func(ctx context.Context) (string, error) {
+			if ctx.Err() != nil {
+				t.Errorf("unexpectedly canceled refresh context: %v", ctx.Err())
+			}
+			return "", context.Canceled
 		}
 	})
 	seedFourRows(t, eng)
 
 	eng.HandlePrompt("/clear")
 	eng.Wait()
+	const diagnostic = "clear: rebuild system prompt: context canceled"
+	c.StrContains(out.String(), diagnostic, "the failure must be reported")
+	c.Require().Len(sink.events, 2, "expected one native error followed by the clear boundary")
+	c.Eq(diagnostic, sink.events[0].GetError().GetMessage(), "the live-context failure reaches the durable plane")
+	c.EqDeep([]string{"maintenance_start", "agent_error", "maintenance_end"}, slashActivityFrames(frameTypes(t, out.String())),
+		"the failure stays visible before clear activity settles")
+
 	eng.HandlePrompt("go")
 	eng.Wait()
-
 	c.Eq("SPAWN_TIME_PROMPT", rec.last(), "a failed rebuild must leave the previous prompt in place")
-	c.StrContains(out.String(), "clear: rebuild system prompt: executor unreachable", "the failure must be reported")
 }
 
 // The rebuild reads the workspace over an executor RPC, so an operator's abort
@@ -321,22 +366,75 @@ func TestSlashClearRefreshIsAbortable(t *testing.T) {
 	c := assert.NewCollecting(t)
 	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn)}
 	started := make(chan struct{})
-	eng, _ := newTestEngineWithConfig(t, fakeToolSet{}, rec, func(cfg *EngineConfig) {
+	sink := &recordingSink{}
+	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, rec, func(cfg *EngineConfig) {
+		cfg.NativeSink = sink
 		cfg.ConvOpts = append(cfg.ConvOpts, llm.SystemText("SPAWN_TIME_PROMPT"))
 		cfg.RefreshSystemPrompt = func(ctx context.Context) (string, error) {
 			close(started)
 			<-ctx.Done()
-			return "", ctx.Err()
+			// Simulate an RPC layer that does not preserve the context error.
+			return "", errors.New("executor request interrupted")
 		}
 	})
 	seedFourRows(t, eng)
 
 	eng.HandlePrompt("/clear")
-	<-started
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the refresh never started")
+	}
 	eng.HandleAbort()
 	eng.Wait()
+	c.EqDeep([]string{"maintenance_start", "maintenance_end"}, frameTypes(t, out.String()))
+	c.Require().Len(sink.events, 1, "abort leaves only the committed clear boundary")
+	c.Eq("clear", sink.events[0].GetCompactionBoundary().GetTrigger())
 
 	eng.HandlePrompt("go")
 	eng.Wait()
 	c.Eq("SPAWN_TIME_PROMPT", rec.last(), "an aborted rebuild must leave the previous prompt in place")
+}
+
+// Let the production refresh timer expire on synctest's clock. The error the
+// executor returns need not wrap DeadlineExceeded for this to be a failure.
+func TestSlashClearRefreshDeadlineIsNotAbort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := assert.NewAborting(t)
+		sink := &recordingSink{}
+		const reason = "executor did not finish refreshing"
+		var contextErr error
+		// Seed the catalog so startup warming does not do network I/O in the bubble.
+		cat := routing.NewModelCatalog(nil, time.Hour, nil)
+		cat.SeedForTest([]routing.CatalogEntry{{ID: "anthropic/claude-x"}})
+		client, err := llm.NewClient(llm.WithCatalog(cat), llm.WithProviderSender("anthropic", neverSender{}), llm.WithDefaultModel("claude-x"))
+		c.NoError(err)
+		out := &syncBuffer{}
+		eng, err := NewEngine(EngineConfig{
+			Client: client, Tools: fakeToolSet{}, Provider: "anthropic", ModelID: "claude-x",
+			ConvOpts:   []llm.ConvOption{llm.NewConversation("", "agent")},
+			NativeSink: sink,
+			RefreshSystemPrompt: func(ctx context.Context) (string, error) {
+				<-ctx.Done()
+				contextErr = ctx.Err()
+				return "", errors.New(reason)
+			},
+		}, NewFrontend(strings.NewReader(""), out, nil))
+		c.NoError(err)
+		eng.Start()
+		defer eng.Close()
+		seedFourRows(t, eng)
+
+		eng.HandlePrompt("/clear")
+		eng.Wait()
+
+		c.ErrorIs(contextErr, context.DeadlineExceeded, "the actual refresh context must expire")
+		c.Len(sink.events, 2, "deadline must publish one native error followed by the clear boundary")
+		c.Eq("agent_error", sink.events[0].GetError().GetCode())
+		const diagnostic = "clear: rebuild system prompt: " + reason
+		c.Eq(diagnostic, sink.events[0].GetError().GetMessage())
+		c.Eq("clear", sink.events[1].GetCompactionBoundary().GetTrigger())
+		c.EqDeep([]string{"maintenance_start", "agent_error", "maintenance_end"}, frameTypes(t, out.String()))
+		c.StrContains(out.String(), diagnostic, "the deadline must also be reported in the frame")
+	})
 }

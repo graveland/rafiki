@@ -103,3 +103,37 @@ def test_wait_reopens_from_last_event_when_reconciliation_is_not_terminal(monkey
         monkeypatch.setattr("rafiki.connect.time.sleep", lambda _: None)
         assert client.wait(["c_x"]) == {"c_x": "closed"}
     assert calls == ["GetChild", "StreamEvents", "GetChild", "StreamEvents"]
+
+
+@pytest.mark.parametrize("command", ["/clear", "/compact"])
+def test_wait_settles_queued_maintenance_command(monkeypatch, command):
+    """A queued fundi /clear (or a /compact with nothing to summarise) runs no
+    model turn: its only busy status is maintenance, and wait() must count it
+    as the busy half of the settle rather than hang on the floor."""
+    calls = []
+    headers = {EPOCH_HEADER: EPOCH}
+
+    def respond(request):
+        method = request.url.path.rsplit("/", 1)[-1]
+        calls.append(method)
+        if method == "GetChild":
+            return httpx.Response(200, headers=headers, json={"child": {
+                "childId": "c_x", "status": "idle", "latestOrdinal": 5,
+            }})
+        if method == "Send":
+            payload = json.loads(request.content)
+            assert payload["mode"] == "SEND_MODE_PROMPT"
+            assert payload["blocks"][0]["text"]["text"] == command
+            return httpx.Response(200, headers=headers, json={"messageId": "row"})
+        assert method == "StreamEvents"
+        assert json.loads(request.content[5:])["cursor"]["ordinals"] == {"c_x": 5}
+        stream = b"".join(envelope({"childId": "c_x", "ordinal": ordinal, "agentStatus": {"state": state}})
+                          for ordinal, state in [(6, "maintenance"), (7, "idle")])
+        return httpx.Response(200, headers=headers, content=stream)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as wire:
+        monkeypatch.setattr(httpx, "Client", lambda **options: wire)
+        client = Client("/tmp/rafiki-wait-test.sock", max_attempts=1)
+        assert client.send("c_x", command) == "row"
+        assert client.wait(["c_x"], timeout=1) == {"c_x": "idle"}
+    assert calls == ["GetChild", "Send", "GetChild", "StreamEvents"]

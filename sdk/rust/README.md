@@ -32,6 +32,12 @@ while let Some(item) = events.next().await {
 }
 ```
 
+An `AgentStatus` event's `state` is one of eleven strings: `spawning`, `idle`,
+`streaming`, `running`, `tool_running`, `compacting`, `maintenance`,
+`batch_wait`, `blocked_ui`, `shutting_down`, `exited`. `maintenance` brackets a
+queued fundi `/clear`, or a `/compact` with nothing to summarise: the child
+publishes `maintenance` then `idle` and no model-turn events, and a failure is
+an `Error` event before that `idle`. Treat an unrecognised state as not idle.
 
 `Close` gives the exit handler time to finish before trying to finalize the
 child. A live child, an unfinished exit, or a competing lifecycle operation

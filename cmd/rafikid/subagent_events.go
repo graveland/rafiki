@@ -33,6 +33,11 @@ const subagentEventSource = string(inject.KindSubagent)
 // the provider Batch API, not finished — so the idle transition after
 // delivery must still fire the settle notification, and parent heartbeats
 // keep reporting elapsed time while it waits.
+//
+// maintenance is deliberately absent: queued context maintenance (a fundi
+// /clear, or a /compact that never attempts a summary) is observable activity,
+// not a model turn, so it must not arm turn heartbeats, clear an unread result
+// or wake the spawner on its return to idle.
 func isWorkingStatus(s protocol.Status) bool {
 	switch s {
 	case protocol.StatusRunning, protocol.StatusStreaming, protocol.StatusToolRunning,

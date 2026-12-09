@@ -20,7 +20,7 @@ type CompactionPolicy struct {
 	SummaryMaxTokens int64      // 0 → 16_000
 }
 
-// CompactionPhase marks the start or end of a compaction, for observers.
+// CompactionPhase marks the progress of a compaction, for observers.
 type CompactionPhase string
 
 const (
@@ -31,7 +31,7 @@ const (
 // CompactionEvent reports a compaction boundary to an observer.
 type CompactionEvent struct {
 	Phase      CompactionPhase
-	Trigger    string // "threshold" or "overflow"
+	Trigger    string // "threshold", "overflow", or "manual"
 	PreTokens  int    // set on CompactionEnd: tokens the summary replaced
 	PostTokens int    // set on CompactionEnd: estimated tokens of the new working set
 	// Succeeded reports whether this event marks a compaction that actually
@@ -41,6 +41,10 @@ type CompactionEvent struct {
 	// a sender may legitimately report a zero usage figure, so PreTokens > 0 is
 	// not a success signal.
 	Succeeded bool
+	// Err and Aborted describe how an attempted compaction ended. A no-op
+	// can be unsuccessful without an error.
+	Err     error
+	Aborted bool
 	// Summary is the summary message the compaction stored, set on a
 	// successful CompactionEnd only. An observer that shows the summary renders
 	// it from this message, so a live view and a history read of the stored row

@@ -896,9 +896,9 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 		e.cancel = cancel
 		e.mu.Unlock()
 
-		// Only the tool definitions matter for the cached prefix: Compact drops
+		// Only the tool definitions matter for the cached prefix: compaction drops
 		// the stream and batch hooks a turn's options would add.
-		done, err := e.conv.Compact(ctx, args, llm.WithTools(e.tools.Definitions()))
+		done, attempted, err := e.conv.CompactDetailed(ctx, args, llm.WithTools(e.tools.Definitions()))
 		aborted := errors.Is(ctx.Err(), context.Canceled)
 
 		e.mu.Lock()
@@ -908,21 +908,37 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 		e.mu.Unlock()
 		cancel()
 
+		if !attempted {
+			// No compaction frames were emitted, so nothing else moves the
+			// child off idle. Bracket the command with maintenance so a
+			// queued-command waiter observes it, and report any error inside
+			// the bracket so it precedes the return to idle.
+			e.fe.Emit(map[string]any{"type": "maintenance_start"})
+			defer e.fe.Emit(map[string]any{"type": "maintenance_end"})
+		}
 		switch {
 		case err != nil && aborted:
 			slog.Info("agent: /compact aborted", "conversation", e.conv.ID)
 		case err != nil:
-			slog.Error("agent: /compact failed", "conversation", e.conv.ID, "error", err)
-			e.fe.Emit(map[string]any{"type": "agent_error", "error": err.Error()})
+			// An attempted summary reported its error from onCompaction,
+			// before compaction_end could publish idle.
+			if !attempted {
+				e.emitManualCompactError(err)
+			}
 		case !done:
 			slog.Info("agent: /compact wrote nothing", "conversation", e.conv.ID)
 		}
 		e.requeueSteers(orphanedSteers)
 		return true
 	case slashcmd.Clear:
+		// Publish activity on the worker, not at admission, so a waiter
+		// observes a queued clear without it opening a turn or moving ahead of
+		// in-flight work. The deferred end also balances the error paths.
+		e.fe.Emit(map[string]any{"type": "maintenance_start"})
+		defer e.fe.Emit(map[string]any{"type": "maintenance_end"})
 		if err := e.conv.Clear(e.baseCtx); err != nil {
 			slog.Error("agent: /clear failed", "conversation", e.conv.ID, "error", err)
-			e.fe.Emit(map[string]any{"type": "agent_error", "error": err.Error()})
+			e.emitMaintenanceError(err)
 			return true
 		}
 		// The prompt was frozen at spawn for prefix-cache stability; the clear
@@ -943,7 +959,10 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 			e.mu.Unlock()
 
 			prompt, refreshErr := e.refreshSystemPrompt(rctx)
-			refreshAborted := refreshErr != nil && errors.Is(refreshErr, context.Canceled)
+			// The executor may return an RPC error that does not wrap
+			// context.Canceled. Read the context before our own cleanup cancels
+			// it; a deadline or cancellation error from a live context is a failure.
+			refreshAborted := refreshErr != nil && errors.Is(rctx.Err(), context.Canceled)
 
 			e.mu.Lock()
 			e.cancel = nil
@@ -958,7 +977,7 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 			case refreshErr != nil:
 				slog.Error("agent: /clear cleared the conversation but could not rebuild its system prompt; keeping the spawn-time prompt",
 					"conversation", e.conv.ID, "error", refreshErr)
-				e.fe.Emit(map[string]any{"type": "agent_error", "error": "clear: rebuild system prompt: " + refreshErr.Error()})
+				e.emitMaintenanceError(fmt.Errorf("clear: rebuild system prompt: %w", refreshErr))
 			default:
 				e.conv.SetSystemText(prompt)
 			}
@@ -1482,18 +1501,34 @@ func (e *Engine) onCompaction(ev llm.CompactionEvent) {
 	case llm.CompactionStart:
 		e.em.CompactionStart()
 	case llm.CompactionEnd:
-		// A failed attempt writes nothing and is otherwise invisible: the
-		// child's own llm.Client logger is ERROR-level, so the Warn pkg/llm
-		// emits on a failed compaction is dropped. Surface it here at ERROR so
-		// the daemon's log carries it (the DB remains the ground-truth
-		// diagnostic: a successful compaction leaves the head on a tail row
-		// under a compaction_summary root).
-		if !ev.Succeeded {
+		// A manual attempt settles at CompactionEnd, so report its error
+		// before that frame can publish idle. Automatic attempts keep the
+		// log-only path: the turn that triggered them reports its own outcome.
+		if ev.Trigger == "manual" && ev.Err != nil && !ev.Aborted {
+			e.emitManualCompactError(ev.Err)
+		} else if !ev.Succeeded {
+			// A failed attempt writes nothing and is otherwise invisible: the
+			// child's own llm.Client logger is ERROR-level, so the Warn pkg/llm
+			// emits on a failed compaction is dropped. Surface it here at ERROR
+			// so the daemon's log carries it.
 			slog.Error("compaction attempt failed; history unchanged",
 				"trigger", ev.Trigger)
 		}
 		e.em.CompactionEnd(ev)
 	}
+}
+
+func (e *Engine) emitManualCompactError(err error) {
+	slog.Error("agent: /compact failed", "conversation", e.conv.ID, "error", err)
+	e.emitMaintenanceError(err)
+}
+
+// emitMaintenanceError publishes to the native sink before writing any
+// framed output: a framed maintenance_end or compaction_end can move the child
+// to idle immediately, and the durable error must already precede it.
+func (e *Engine) emitMaintenanceError(err error) {
+	e.em.publishError(err)
+	e.fe.Emit(map[string]any{"type": "agent_error", "error": err.Error()})
 }
 
 // recoverEmit contains a panic raised inside one of the observation callbacks
