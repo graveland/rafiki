@@ -204,6 +204,25 @@ func (b *Buffer) Push(childID, source, key, fragment string) {
 	b.notify(childID)
 }
 
+// PushOrphan queues a prompt fragment for normal buffered delivery without
+// touching the store. The caller owns any retry of durable acceptance.
+func (b *Buffer) PushOrphan(childID, source, key, fragment string) {
+	if !validSource(childID, source, "PushOrphan") {
+		return
+	}
+	b.mu.Lock()
+	b.addOrphanLocked(inbox.Inbound{
+		ChildID: childID,
+		Mode:    inbox.ModePrompt,
+		Source:  source,
+		Key:     key,
+		Text:    truncate(fragment, b.cfg.MaxBytesPerFrag),
+	})
+	b.armLocked(childID, source)
+	b.mu.Unlock()
+	b.notify(childID)
+}
+
 // PushDurable is Push for a caller that must know the fragment is stored
 // before it answers its own sender. It persists through the accepter and,
 // on failure, returns the error WITHOUT falling back to an in-memory orphan
@@ -420,10 +439,14 @@ func (b *Buffer) accept(childID, source, key, fragment string, mode inbox.Mode) 
 	}
 
 	b.mu.Lock()
-	pk := b.keyLocked(bufKey{childID, source})
+	b.addOrphanLocked(in)
+	b.mu.Unlock()
+}
+
+func (b *Buffer) addOrphanLocked(in inbox.Inbound) {
+	pk := b.keyLocked(bufKey{in.ChildID, in.Source})
 	pk.orphans = append(pk.orphans, in)
 	pk.dirty = true
-	b.mu.Unlock()
 }
 
 // keyLocked returns (creating if needed) the scheduling state for bk. Caller

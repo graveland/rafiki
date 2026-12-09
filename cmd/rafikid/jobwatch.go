@@ -18,10 +18,15 @@ import (
 // rather than interleaved with subagent settles or budget warnings.
 const jobEventSource = string(inject.KindJob)
 
-// jobAckTimeout bounds one AckJobExits call. An ack is idempotent on the
+// jobAckTimeout bounds each durable accept and AckJobExits call. An ack is idempotent on the
 // executor and an unacked exit is replayed on the next subscribe, so a lost
 // ack costs a duplicate event, not a lost notification.
-const jobAckTimeout = 5 * time.Second
+const (
+	jobAckTimeout        = 5 * time.Second
+	jobExitRetryInitial  = 250 * time.Millisecond
+	jobExitRetryMaxDelay = 5 * time.Second
+	jobExitRetryBudget   = 30 * time.Second
+)
 
 // jobRef is what the daemon remembers about a job it believes is running: who
 // started it (to route the news) and what command it ran (to name it in the
@@ -47,7 +52,8 @@ type jobAckSeam interface {
 // It replaces the poll loop wholesale: the executor PUSHES running/exited
 // events and a ReplayComplete marker, and the daemon keeps just enough state —
 // which handles it believes are running — to tell a job that finished from one
-// an executor restart lost. No timer, no JobOutput poll, no per-job goroutine.
+// an executor restart lost. A failed inbox write starts a bounded retry off
+// the watch goroutine; job status itself is never polled.
 //
 // Replay phase is tracked explicitly because the same Running/Exited kinds
 // arrive BOTH during a subscription's replay and live afterwards. Only events
@@ -91,17 +97,7 @@ func (c *Controller) handleJobEvent(ev execpool.JobEvent) {
 		// The job is no longer running for its owner: recompute after the unlock.
 		c.refreshDisplayState(ev.Owner)
 
-		// An exit is eligible for acknowledgement only after durable acceptance,
-		// unless there is no recipient. Recovery placeholders can receive inbox
-		// rows even though they cannot receive a frame yet.
-		if c.hasJobExitRecipient(ev.Owner) {
-			if err := c.persistJobExit(ev); err != nil {
-				slog.Warn("job exit not accepted; leaving it unacknowledged for replay",
-					"executor", ev.ExecutorID, "handle", ev.Handle, "childId", ev.Owner, "error", err)
-				return
-			}
-		}
-		c.ackJobExit(ev.ExecutorID, ev.Handle)
+		c.deliverJobExit(ev)
 
 	case execpool.JobEventReplayComplete:
 		// Every handle still believed running that was NOT seen during THIS
@@ -152,19 +148,71 @@ func (c *Controller) hasJobExitRecipient(owner string) bool {
 	return ok && (snap.Status != protocol.StatusExited || snap.RecoveryPlaceholder)
 }
 
-func (c *Controller) persistJobExit(ev execpool.JobEvent) error {
+func (c *Controller) deliverJobExit(ev execpool.JobEvent) {
+	ctx := c.controlContext()
+	if !c.hasJobExitRecipient(ev.Owner) {
+		c.ackJobExit(ctx, ev)
+		return
+	}
+	fragment := c.jobExitNotice(ev)
+	if c.evbuf != nil && len(fragment) > c.evbuf.MaxBytesPerFrag() {
+		// Omit a long command rather than truncating the exit code or handle.
+		short := ev
+		short.Command = "..."
+		fragment = c.jobExitNotice(short)
+	}
+	if err := c.persistJobExit(ctx, ev, fragment); err != nil {
+		if c.jobDeliverable(ev.Owner) {
+			// The orphan and the durable row can be delivered separately.
+			// A repeated exit notice is harmless: it reports the same job result.
+			c.evbuf.PushOrphan(ev.Owner, jobEventSource, ev.Handle, fragment)
+		}
+		go c.retryJobExit(ctx, ev, fragment, err)
+		return
+	}
+	c.ackJobExit(ctx, ev)
+}
+
+func (c *Controller) persistJobExit(ctx context.Context, ev execpool.JobEvent, fragment string) error {
 	if c.evbuf == nil {
 		return errors.New("no event buffer configured")
 	}
-	ctx, cancel := context.WithTimeout(c.controlContext(), jobAckTimeout)
+	ctx, cancel := context.WithTimeout(ctx, jobAckTimeout)
 	defer cancel()
-	fragment := c.jobExitNotice(ev)
-	if len(fragment) > c.evbuf.MaxBytesPerFrag() {
-		// Omit a long command rather than truncating the exit code or handle.
-		ev.Command = "..."
-		fragment = c.jobExitNotice(ev)
-	}
 	return c.evbuf.PushDurable(ctx, ev.Owner, jobEventSource, ev.Handle, fragment)
+}
+
+func (c *Controller) retryJobExit(base context.Context, ev execpool.JobEvent, fragment string, lastErr error) {
+	ctx, cancel := context.WithTimeout(base, jobExitRetryBudget)
+	defer cancel()
+	for delay := jobExitRetryInitial; ctx.Err() == nil; delay = min(delay*2, jobExitRetryMaxDelay) {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		// The child may have closed or stopped while the store was unavailable.
+		if !c.hasJobExitRecipient(ev.Owner) {
+			c.ackJobExit(ctx, ev)
+			return
+		}
+		if err := c.persistJobExit(ctx, ev, fragment); err == nil {
+			if ctx.Err() == nil {
+				c.ackJobExit(ctx, ev)
+				return
+			}
+			break
+		} else {
+			lastErr = err
+		}
+	}
+	slog.Warn("job exit retry stopped; leaving it unacknowledged for replay",
+		"executor", ev.ExecutorID, "handle", ev.Handle, "childId", ev.Owner,
+		"reason", ctx.Err(), "error", lastErr)
 }
 
 // jobExitNotice is the fragment for a finished job.
@@ -294,15 +342,15 @@ func (c *Controller) jobDeliverable(owner string) bool {
 // ackJobExit tells the executor a job exit is delivered, logging a failure at
 // Warn. Never fatal: the next subscribe replays the unacked exit, and the
 // duplicate collapses on the key while the first fragment is still pending.
-func (c *Controller) ackJobExit(executorID, handle string) {
-	if c.jobAcks == nil {
+func (c *Controller) ackJobExit(ctx context.Context, ev execpool.JobEvent) {
+	if c.jobAcks == nil || ctx.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.controlContext(), jobAckTimeout)
+	ctx, cancel := context.WithTimeout(ctx, jobAckTimeout)
 	defer cancel()
-	if err := c.jobAcks.AckJobExits(ctx, executorID, []string{handle}); err != nil {
+	if err := c.jobAcks.AckJobExits(ctx, ev.ExecutorID, []string{ev.Handle}); err != nil {
 		slog.Warn("could not ack a job exit; the executor will replay it on the next subscribe",
-			"executor", executorID, "handle", handle, "error", err)
+			"executor", ev.ExecutorID, "handle", ev.Handle, "childId", ev.Owner, "error", err)
 	}
 }
 

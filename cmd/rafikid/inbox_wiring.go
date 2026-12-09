@@ -588,6 +588,11 @@ func (c *Controller) acceptAndDeliver(ctx context.Context, in inbox.Inbound) (st
 // flushInboxSource is eventbuf's FlushFn: the buffer decided it is time, the
 // rows decide what goes.
 func (c *Controller) flushInboxSource(childID, source string, orphans []inbox.Inbound) {
+	if source == jobEventSource {
+		// A store outage must not delay the live job-exit fallback on a read.
+		c.deliverOrphans(childID, orphans)
+		orphans = nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if c.inbox != nil {
@@ -609,6 +614,17 @@ func (c *Controller) flushInboxSource(childID, source string, orphans []inbox.In
 // durable write failed) are upgraded the same way so a database blip cannot turn
 // the steer back into a message that waits for a turn that never ends.
 func (c *Controller) flushInboxSourceSteer(childID, source string, orphans []inbox.Inbound) {
+	steered := make([]inbox.Inbound, len(orphans))
+	for i, o := range orphans {
+		if o.Source != "" && o.Mode == inbox.ModePrompt {
+			o.Mode = inbox.ModeSteer
+		}
+		steered[i] = o
+	}
+	if source == jobEventSource {
+		c.deliverOrphans(childID, steered)
+		steered = nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if c.inbox != nil {
@@ -622,13 +638,7 @@ func (c *Controller) flushInboxSourceSteer(childID, source string, orphans []inb
 			}
 		}
 	}
-	steered := make([]inbox.Inbound, len(orphans))
-	for i, o := range orphans {
-		if o.Source != "" && o.Mode == inbox.ModePrompt {
-			o.Mode = inbox.ModeSteer
-		}
-		steered[i] = o
-	}
+
 	c.deliverOrphans(childID, steered)
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
@@ -155,11 +156,7 @@ func TestRecoveryPlaceholderAcceptsJobExitBeforeAck(t *testing.T) {
 
 	order := &orderLog{}
 	acks.log = order
-	fail := true
 	c.evbuf.SetAccepter(jobAcceptFunc(func(ctx context.Context, in inbox.Inbound) (string, error) {
-		if fail {
-			return "", errors.New("inbox unavailable")
-		}
 		id, err := (notifyAccepter{c: c}).Accept(ctx, in)
 		if err == nil {
 			order.add("accepted:" + in.Key)
@@ -167,21 +164,115 @@ func TestRecoveryPlaceholderAcceptsJobExitBeforeAck(t *testing.T) {
 		return id, err
 	}))
 
-	ev := jobExitedEvent("exec-1", "h1", childID, "make check", 0)
 	c.handleJobEvent(jobReplayStartEvent("exec-1"))
-	c.handleJobEvent(ev)
-	ck.Empty(acks.calls(), "a failed durable write must leave the exit unacked")
-	c.handleJobEvent(replayCompleteEvent("exec-1"))
-
-	fail = false
-	c.handleJobEvent(jobReplayStartEvent("exec-1"))
-	c.handleJobEvent(ev)
+	c.handleJobEvent(jobExitedEvent("exec-1", "h1", childID, "echo done", 0))
 	ck.EqDeep([]string{"accepted:h1", "ack:exec-1|h1"}, order.all(),
 		"a recovering owner must have its exit persisted before the ack")
 	rows, err := c.inboxStore.Pending(t.Context(), childID)
 	ck.NoError(err)
 	ck.Len(rows, 1)
 	ck.Eq("h1", rows[0].Key)
+}
+
+func TestJobEventRetriesFailedAcceptForLiveOwner(t *testing.T) {
+	testJobExitRetry(t, false)
+}
+
+func TestRecoveryPlaceholderRetriesFailedJobExitAccept(t *testing.T) {
+	testJobExitRetry(t, true)
+}
+
+func testJobExitRetry(t *testing.T, recovering bool) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		c, clk, delivered, acks := jobEventFixture(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c.baseCtx = ctx
+		const childID = "c_coord"
+		ck := assert.NewAborting(t)
+		if recovering {
+			c.st.SetStatus(childID, protocol.StatusExited)
+			ck.NoError(c.st.Update(childID, func(s *childstore.Session) { s.RecoveryPlaceholder = true }))
+		}
+		order := &orderLog{}
+		acks.log = order
+		attempts := 0
+		allowAccept := make(chan struct{})
+		c.evbuf.SetAccepter(jobAcceptFunc(func(ctx context.Context, in inbox.Inbound) (string, error) {
+			attempts++
+			if attempts == 1 {
+				return "", errors.New("inbox unavailable")
+			}
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-allowAccept:
+			}
+			id, err := (notifyAccepter{c: c}).Accept(ctx, in)
+			if err == nil {
+				order.add("accepted:" + in.Key)
+			}
+			return id, err
+		}))
+
+		ev := jobExitedEvent("exec-1", "h1", childID, "echo done", 0)
+		c.handleJobEvent(ev)
+		clk.Advance(6 * time.Second)
+		if recovering {
+			ck.Empty(delivered.batches(), "a placeholder must not receive an in-memory notice")
+		} else {
+			ck.EqDeep([]capturedBatch{{childID, jobEventSource, []string{c.jobExitNotice(ev)}}}, delivered.batches(),
+				"the live owner must receive the fallback before the durable retry succeeds")
+		}
+		time.Sleep(time.Second) // Virtual time: enter the first retry without unblocking its accept.
+		synctest.Wait()
+		ck.Eq(2, attempts, "retry without waiting for a new subscription")
+		ck.Empty(acks.calls(), "the exit must remain unacked while acceptance is blocked")
+		close(allowAccept)
+		synctest.Wait()
+		ck.EqDeep([]string{"accepted:h1", "ack:exec-1|h1"}, order.all())
+		rows, err := c.inboxStore.Pending(t.Context(), childID)
+		ck.NoError(err)
+		ck.Len(rows, 1)
+		ck.Eq("h1", rows[0].Key)
+		ck.Eq(jobEventSource, rows[0].Source)
+		ck.Eq(inbox.ModePrompt, rows[0].Mode)
+	})
+}
+
+func TestJobEventRetryStopsOnShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, _, acks := jobEventFixture(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c.baseCtx = ctx
+		attempts := 0
+		var stopped bool
+		c.evbuf.SetAccepter(jobAcceptFunc(func(ctx context.Context, _ inbox.Inbound) (string, error) {
+			attempts++
+			if attempts == 1 {
+				return "", errors.New("inbox unavailable")
+			}
+			<-ctx.Done()
+			stopped = errors.Is(ctx.Err(), context.Canceled)
+			return "", ctx.Err()
+		}))
+
+		c.handleJobEvent(jobExitedEvent("exec-1", "h1", "c_coord", "echo done", 0))
+		time.Sleep(time.Second) // Virtual time: start a retry and block it in Accept.
+		synctest.Wait()
+		ck := assert.NewAborting(t)
+		ck.Eq(2, attempts)
+		cancel()
+		synctest.Wait()
+		ck.True(stopped, "shutdown must cancel the in-flight accept")
+		time.Sleep(time.Minute) // Virtual time: expose any retries scheduled after shutdown.
+		synctest.Wait()
+		ck.Eq(2, attempts)
+		ck.Empty(acks.calls())
+		// synctest also requires every goroutine in the bubble to exit.
+	})
 }
 
 // An exit for a child that can no longer receive the news (it exited) is still

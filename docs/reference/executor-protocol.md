@@ -575,22 +575,24 @@ skipped, and its resubscribe replays everything unacked.
 
 `AckJobExits` (unary) tells the executor these finished jobs' exits have been
 delivered, so they stop being replayed and become eligible for byte-budget
-eviction. The daemon calls it only AFTER the exit's fragment has been handed to
-the event buffer, which persists it to the durable inbox — **push before ack**,
-never the reverse. An unacked finished
-job is replayed on every subscribe and is NEVER evicted, so a crash between the
-two costs a duplicate event (which the inbox coalesces while the first fragment
-is still pending), never a lost
-notification. A job the agent killed is acked at kill time by the executor
-itself (`jobRegistry.kill`), so its exit publishes no event to ack.
+eviction. For live and recovering owners, the daemon waits for the event
+buffer to confirm durable inbox acceptance before acknowledging the exit.
+If acceptance fails, the daemon immediately queues an in-memory notice for a
+live child and retries the durable accept off the watch worker with bounded
+exponential backoff. The ack waits for a successful retry. Retries stop on
+daemon shutdown or when the retry budget runs out. The executor never evicts
+an unacked exit; replay on the next subscription is the backstop. Pending
+durable rows coalesce by source and handle for each child. If the in-memory
+notice has already been delivered, the child may hear the same job result again.
+A job the agent killed is acked at kill time by the executor itself
+(`jobRegistry.kill`), so its exit publishes no event to ack.
 
 **Recovering and terminal owners.** The first watch subscription waits for
 `Pool.HoldJobEventsUntil` so replay starts after the recovery walk has loaded
 its children. A child awaiting recovery can still accept an exit into its
 durable inbox, even when its snapshot reads `exited` and no runner is ready.
-If the inbox write fails, the daemon leaves the exit unacknowledged for the
-next subscription. Exits for unknown, closed or terminal owners are acked
-without an inbox write.
+Failed accepts are retried without an in-memory notice for the placeholder.
+Exits for unknown, closed or terminal owners are acked without an inbox write.
 
 ### Provision
 
