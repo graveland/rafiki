@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/oklog/ulid/v2"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -416,4 +417,37 @@ func TestUpsertRefuseIfClosedLeavesTheTombstone(t *testing.T) {
 	closed, err = s.IsClosed(ctx, id)
 	c.Require().NoError(err, "is closed after the ordinary write")
 	c.False(closed, "the general Upsert semantics are unchanged for every other caller")
+}
+
+func TestDeleteRemovesEventLogRows(t *testing.T) {
+	ck := assert.NewAborting(t)
+	pool := testPool(t)
+	s := New(pool)
+	ctx := t.Context()
+	id := "c_test_" + ulid.Make().String()
+	other := "c_test_" + ulid.Make().String()
+	for _, child := range []string{id, other} {
+		t.Cleanup(func() {
+			_, err := pool.Exec(context.Background(), `DELETE FROM conversations.event_log WHERE child_id=$1`, child)
+			ck.NoError(err)
+			_, err = pool.Exec(context.Background(), `DELETE FROM conversations.child WHERE child_id=$1`, child)
+			ck.NoError(err)
+		})
+		ck.NoError(s.Upsert(ctx, childstore.ChildRecord{
+			ChildID: child, Kind: protocol.KindFundi, Status: string(protocol.StatusExited), SpawnedAt: time.Now(),
+		}))
+		_, err := pool.Exec(ctx, `INSERT INTO conversations.event_log (child_id, ordinal, type, payload)
+			SELECT $1, n, 'user_message', '{}' FROM generate_series(0,2) AS n`, child)
+		ck.NoError(err)
+	}
+	ck.NoError(s.Delete(ctx, id))
+	ck.NoError(s.Delete(ctx, id))
+	closed, err := s.IsClosed(ctx, id)
+	ck.NoError(err)
+	ck.True(closed)
+	for child, want := range map[string]int{id: 0, other: 3} {
+		var count int
+		ck.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.event_log WHERE child_id=$1`, child).Scan(&count))
+		ck.Eq(want, count)
+	}
 }

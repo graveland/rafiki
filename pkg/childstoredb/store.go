@@ -269,25 +269,21 @@ SELECT child_id, status
    AND closed_at IS NULL
  LIMIT 1`
 
-// Delete stamps closed_at on a child row — the close tombstone. Idempotent: a
-// missing or already-closed row is not an error.
-//
-// The row is kept rather than removed so history stays explainable. Lineage
-// lives in labels ("rafiki/parent"), and conversation_turn outlives the child,
-// so a hard delete left every closed conversation permanently unclassifiable —
-// coordinator or subagent, nobody can tell afterwards. Nothing references this
-// table by foreign key, so the old DELETE cascaded nothing and cost only that
-// context. Same rule as users.
-//
-// Every reader must filter closed rows out; List (below) is the one that
-// matters, because it drives recovery.
+// Delete tombstones the child and removes its event rows in one transaction.
+// The event log is a catch-up buffer for live children; closed children never
+// replay. The child row keeps lineage for conversation history and cost.
+// A missing or already-closed child is not an error.
 func (s *Store) Delete(ctx context.Context, childID string) error {
-	if _, err := s.pool.Exec(ctx,
-		`UPDATE conversations.child SET closed_at = now()
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE conversations.child SET closed_at = now()
 		  WHERE child_id = $1 AND closed_at IS NULL`, childID); err != nil {
-		return fmt.Errorf("childstoredb: delete %s: %w", childID, err)
-	}
-	return nil
+			return fmt.Errorf("childstoredb: tombstone %s: %w", childID, err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM conversations.event_log WHERE child_id = $1`, childID); err != nil {
+			return fmt.Errorf("childstoredb: delete event log for %s: %w", childID, err)
+		}
+		return nil
+	})
 }
 
 // IsClosed reports whether childID's row exists with a close tombstone. A

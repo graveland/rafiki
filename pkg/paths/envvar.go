@@ -27,6 +27,9 @@ const (
 	// disables the feature entirely.
 	HeartbeatInterval = "RAFIKI_HEARTBEAT_INTERVAL"
 
+	// EventRetention controls the age limit of the durable event catch-up buffer.
+	EventRetention = "RAFIKI_EVENT_RETENTION"
+
 	// DefaultModel supplies the model for rafikid's own proxy face
 	// (cmd/rafikid/proxy.go). CLIENT-side it is retired: `rafiki create` takes
 	// its default from the resolved profile's `model`, because one global

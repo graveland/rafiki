@@ -424,7 +424,9 @@ type Controller struct {
 	gateLookup func(childID string) (heldEventReleaser, bool)
 
 	// evlog is the durable event log.
-	evlog eventlog.Store
+	evlog          eventlog.Store
+	eventSweeper   eventSweeper
+	eventRetention time.Duration
 
 	// inbox is the durable queue every turn-bound message rides: a prompt, a
 	// steer or an abort is persisted before it is written to a child, so a
@@ -4414,11 +4416,10 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	}
 }
 
-// Close finalizes an exited child: it leaves the in-memory store and its
-// conversations.child row, and can never be resumed, reattached or continued
-// again. Its TRANSCRIPT is not deleted — no foreign key references
-// conversations.child, so conversation_message, event_log and conversation_turn
-// all survive and stay readable through `rafiki history`.
+// Close finalizes an exited child: it removes the in-memory entry, tombstones
+// its conversations.child row and deletes its event_log rows. The child cannot
+// be resumed, reattached or continued. The transcript and usage survive in
+// conversation_message and conversation_turn.
 //
 // The verb is spelled Forget
 // protocol is frozen (see docs/plans/2026-09-01-model-catalog-and-close-design.md

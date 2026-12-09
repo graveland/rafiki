@@ -41,26 +41,32 @@ func heartbeatKey(childID string) string { return "heartbeat:" + childID }
 // itself is free, but the work is not — sweepBudgets runs a subtreeSpend query
 // per over-budget subtree, so the DB load scales with 1/interval.
 const (
-	budgetSweepInterval      = time.Minute
-	inboxSweepInterval       = time.Minute
-	memoryBlockSweepInterval = time.Minute
+	budgetSweepInterval         = time.Minute
+	inboxSweepInterval          = time.Minute
+	memoryBlockSweepInterval    = time.Minute
+	eventRetentionSweepInterval = 24 * time.Hour
 )
 
 // Scheduler keys for the periodic jobs. Fixed strings so re-arming replaces
 // the pending job rather than stacking a second one.
 const (
-	budgetSweepKey      = "sweep:budgets"
-	inboxSweepKey       = "sweep:inbox"
-	memoryBlockSweepKey = "sweep:memory-blocks"
+	budgetSweepKey         = "sweep:budgets"
+	inboxSweepKey          = "sweep:inbox"
+	memoryBlockSweepKey    = "sweep:memory-blocks"
+	eventRetentionSweepKey = "sweep:event-retention"
 )
 
 // startPeriodicSweeps arms the self-re-arming scheduler jobs. The memory
 // block sweep does one bounded pass at startup; budgets and inbox start after
-// one interval. Each job stops re-arming when the daemon context is canceled.
+// one interval and event retention starts after one hour. Each job stops
+// re-arming when the daemon context is canceled.
 func (c *Controller) startPeriodicSweeps(ctx context.Context) {
 	c.at(budgetSweepKey, c.now().Add(budgetSweepInterval), func() { c.runBudgetSweep(ctx) })
 	c.at(inboxSweepKey, c.now().Add(inboxSweepInterval), func() { c.runInboxSweep(ctx) })
 	c.at(memoryBlockSweepKey, c.now(), func() { c.runMemoryBlockSweep(ctx) })
+	if c.eventSweeper != nil {
+		c.at(eventRetentionSweepKey, c.now().Add(time.Hour), func() { c.runEventRetentionSweep(ctx) })
+	}
 	c.armExitedTaskSweep(ctx, "", c.now())
 }
 

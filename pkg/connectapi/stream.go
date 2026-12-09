@@ -201,15 +201,12 @@ const replayPageSize = 1000
 
 // delivery is one stream's ordered hand-off from the durable log to the live
 // bus. Replay and the live loop share seen, the highest durable ordinal this
-// stream has EXAMINED per child — delivered, or read and filtered out — which
-// starts at the client's cursor. Every child's log ordinals are gap-free
-// (eventlog.Store.Append), so a live durable event at or below seen was
-// already delivered by replay, and one beyond seen+1 means the bus dropped
-// this subscriber's copies in between (pkg/bus drops rather than block a
-// turn): the missing range is read back from the log first. Tracking what was
-// examined rather than sent is what keeps a type-filtered stream, whose
-// delivered ordinals are never contiguous, from reading the log on every
-// event.
+// stream has examined (delivered or filtered out), starting at the cursor.
+// Ordinals are allocated gap-free, but retention can remove old rows. A
+// cursor outside the retention window replays from the oldest kept row, like
+// a time floor. Keeping the highest ordinal preserves contiguous new appends.
+// A live event at or below seen is a duplicate; one beyond seen+1 triggers
+// a read of any retained events in the gap before live delivery continues.
 type delivery struct {
 	stream eventSink
 	filter eventlog.Filter
@@ -225,9 +222,8 @@ type delivery struct {
 // through the log, because a child born during a disconnect is in no cursor —
 // provided the lineage still knows it. That admits a child that spawned and
 // exited inside the gap (an exited child keeps its row until it is closed)
-// and never a closed one, whose log outlives it: the rails send a 24h floor on
-// every reconnect, and a closed child's replayed child_spawned would otherwise
-// resurrect its row. Without a floor only the named children replay:
+// and never a closed one, whose log is deleted at close. Without a floor
+// only the named children replay:
 // unbounded would mean every child the caller can see, from its first event.
 func (d *delivery) replay(ctx context.Context, cursor *rafikiv1.EventCursor) error {
 	if d.elog == nil {

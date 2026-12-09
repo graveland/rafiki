@@ -289,7 +289,7 @@ clear message instead of misbehaving.
 
 | Tier | Contents | Cursor | Resumable |
 |---|---|---|---|
-| Durable | Persisted messages, lifecycle events (`child_spawned`, `child_exited`), turns, tool executions, UI acceptance receipts (`message_delivered`) | Per-child gap-free `ordinal` | Yes, exactly |
+| Durable | Persisted messages, lifecycle events (`child_spawned`, `child_exited`), turns, tool executions, UI acceptance receipts (`message_delivered`) | Per-child `ordinal` | Yes, for retained events |
 | Ephemeral | Live content deltas (`content_block_delta`) | None | No, by design |
 
 `StreamEvents` uses `EventSubject` predicates, `EventTier`, and `EventCursor` (per-child ordinals).
@@ -297,7 +297,7 @@ clear message instead of misbehaving.
 #### Replay and the hand-off to live
 
 A stream that carries a cursor replays from the durable log, then follows the
-live bus. The two are one ordered sequence per child, never a gap or a repeat:
+live bus. Retained events are delivered in ordinal order without repeats:
 
 - **Subscribe first.** The live subscription opens before replay reads the log,
   so an event published mid-replay waits in it rather than being lost.
@@ -305,13 +305,11 @@ live bus. The two are one ordered sequence per child, never a gap or a repeat:
   ordinal it has *examined* for each child (delivered, or read and filtered
   out), starting at the cursor. A live durable event at or below it is a copy
   replay already delivered and is dropped.
-- **Gaps are backfilled.** A child's log ordinals are gap-free, so a live
-  event beyond the mark plus one means the bus dropped this subscriber's
-  copies in between (`pkg/bus` drops for a slow subscriber rather than block a
-  turn); the missing range is read back from the log first. Counting events a
-  type filter rejected as examined is what keeps a filtered stream, whose
-  delivered ordinals are never contiguous, from reading the log on every
-  event.
+- **Gaps are backfilled from retained rows.** Ordinals are allocated gap-free,
+  and retention keeps the highest ordinal of every unclosed child with a row.
+  An event beyond the mark plus one triggers a read of any retained events in
+  the gap. Counting filtered-out events as examined keeps a filtered stream
+  from reading the log on every event.
 - **What replays.** A child named in `ordinals` replays after its ordinal; a
   `child` subject the cursor does not name replays from its first event. With
   a `floor`, every other child the subject admits replays from its first
@@ -4742,10 +4740,18 @@ polling. The child's producer publishes to the bus and appends to the ring in
 a single critical section, so per-child event order is preserved across
 subscribers and replay.
 
-The durable store is `conversations.event_log`: a per-child gap-free ordinal
-sequence starting at 0 (§2.3, "Two event tiers"), which is what
-`StreamEvents`' cursor replays from and what makes at-least-once replay
-exact.
+The durable store, `conversations.event_log`, is a catch-up buffer, not a
+transcript. Closing a child deletes its event rows with the close tombstone.
+The daily sweep removes rows left behind for closed children and expires rows
+for children with no record. For unclosed children, it removes rows older
+than `[events] retention` (`RAFIKI_EVENT_RETENTION`, default `24h`), except
+for the highest ordinal (so new appends remain contiguous) and the latest
+`turn_end` or `compaction_boundary` (used by the fork fit check). A cursor
+older than the retained history replays from the first retained row after its
+ordinal, subject to any time floor. Setting retention to `0` keeps unclosed
+children's rows until close and still expires orphan rows after `24h`.
+Transcript, history and cost are read from the conversation corpus. Commands
+that replay events, such as `rafiki logs`, only see retained rows.
 
 ### Disk persistence
 

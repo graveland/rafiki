@@ -211,6 +211,12 @@ size when the RAM probe fails.
 | `eventbuf.max_fragments` | `RAFIKI_EVENTBUF_MAX_FRAGMENTS` | 30 | Maximum fragments in a delivered batch. |
 | `eventbuf.max_bytes_per_flush` | `RAFIKI_EVENTBUF_MAX_BYTES_PER_FLUSH` | 65536 | Maximum bytes in a delivered batch. |
 
+## `[events]`
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `events.retention` | `RAFIKI_EVENT_RETENTION` | 24h (0 keeps events until close) | Age after which a live child's event_log rows are swept, keeping its latest row and its latest turn_end or compaction_boundary. |
+
 ## `[review]`
 
 | Key | Environment | Default | Description |

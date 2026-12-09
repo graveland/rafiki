@@ -60,6 +60,7 @@ var registrySamples = []registrySample{
 	{"eventbuf.max_bytes_per_fragment", "RAFIKI_EVENTBUF_MAX_BYTES_PER_FRAGMENT", int64(768), "768"},
 	{"eventbuf.max_fragments", "RAFIKI_EVENTBUF_MAX_FRAGMENTS", int64(16), "16"},
 	{"eventbuf.max_bytes_per_flush", "RAFIKI_EVENTBUF_MAX_BYTES_PER_FLUSH", int64(1024), "1024"},
+	{"events.retention", "RAFIKI_EVENT_RETENTION", 36 * time.Hour, "36h"},
 	{"review.model", "RAFIKI_REVIEW_MODEL", "gpt-test", "gpt-test"},
 	{"review.profile", "RAFIKI_REVIEW_PROFILE", "rank", "rank"},
 	{"review.budget_usd", "RAFIKI_REVIEW_BUDGET_USD", 0.025, "0.025"},
@@ -100,6 +101,9 @@ func sampleTOML(t *testing.T, sample registrySample) string {
 	v := sample.v
 	if d, ok := v.(time.Duration); ok {
 		v = d.String()
+		if sample.key == "events.retention" {
+			v = "36h"
+		}
 	}
 	lit, err := rafikidconfig.RenderTOML(v)
 	assert.NewAborting(t).NoError(err)

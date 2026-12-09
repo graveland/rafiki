@@ -29,6 +29,7 @@ type File struct {
 	Tools         ToolsConfig           `toml:"tools"`
 	Sandbox       SandboxConfig         `toml:"sandbox"`
 	Eventbuf      EventbufConfig        `toml:"eventbuf"`
+	Events        EventsConfig          `toml:"events"`
 	Review        ReviewConfig          `toml:"review"`
 	Pymodule      PymoduleConfig        `toml:"pymodule"`
 	Conversations ConversationsConfig   `toml:"conversations"`
@@ -121,6 +122,10 @@ type EventbufConfig struct {
 	MaxBytesPerFragment *int64    `toml:"max_bytes_per_fragment"`
 	MaxFragments        *int64    `toml:"max_fragments"`
 	MaxBytesPerFlush    *int64    `toml:"max_bytes_per_flush"`
+}
+
+type EventsConfig struct {
+	Retention *Duration `toml:"retention"`
 }
 
 type ReviewConfig struct {

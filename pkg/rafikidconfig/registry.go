@@ -78,6 +78,7 @@ var Registry = []Setting{
 	{"eventbuf.max_bytes_per_fragment", "RAFIKI_EVENTBUF_MAX_BYTES_PER_FRAGMENT", KindInt, "8192", "Maximum bytes in an event fragment.", renderInt},
 	{"eventbuf.max_fragments", "RAFIKI_EVENTBUF_MAX_FRAGMENTS", KindInt, "30", "Maximum fragments in a delivered batch.", renderInt},
 	{"eventbuf.max_bytes_per_flush", "RAFIKI_EVENTBUF_MAX_BYTES_PER_FLUSH", KindInt, "65536", "Maximum bytes in a delivered batch.", renderInt},
+	{"events.retention", "RAFIKI_EVENT_RETENTION", KindDuration, "24h (0 keeps events until close)", "Age after which a live child's event_log rows are swept, keeping its latest row and its latest turn_end or compaction_boundary.", renderRetentionDuration},
 	{"review.model", "RAFIKI_REVIEW_MODEL", KindString, "none", "Default model for conversation review.", renderString},
 	{"review.profile", "RAFIKI_REVIEW_PROFILE", KindString, "none", "Default analyzer profile for review.", renderString},
 	{"review.budget_usd", "RAFIKI_REVIEW_BUDGET_USD", KindFloat, "0 (no cap)", "Default review budget in USD.", renderFloat},
@@ -144,6 +145,14 @@ func renderDuration(v any) (string, error) {
 		return "", fmt.Errorf("expected duration, got %T", v)
 	}
 	return d.String(), nil
+}
+
+func renderRetentionDuration(v any) (string, error) {
+	value, err := renderDuration(v)
+	if hours, ok := strings.CutSuffix(value, "h0m0s"); ok {
+		return hours + "h", err
+	}
+	return value, err
 }
 
 func renderMillis(v any) (string, error) {
