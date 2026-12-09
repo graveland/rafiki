@@ -317,3 +317,20 @@ func TestInheritProcessGroupChildIsStillSignallable(t *testing.T) {
 		t.Fatal("child survived SIGTERM; an inherited-group child is not signallable")
 	}
 }
+
+func TestProcessRunnerStripsTLSDatabaseCredential(t *testing.T) {
+	t.Setenv("PGSSLPASSWORD", "tls-inherited-marker")
+	for _, explicit := range []bool{false, true} {
+		c := assert.NewAborting(t)
+		runner, err := newProcessRunner(SpawnSpec{
+			PiBinary: "/bin/sh", EnvOverride: explicit,
+			Env: []string{"PGSSLPASSWORD=tls-forwarded-marker", "KEEP=present"},
+		})
+		c.NoError(err)
+		environ := strings.Join(runner.cmd.Env, "\n")
+		c.NotStrContains(environ, "PGSSLPASSWORD")
+		c.NotStrContains(environ, "tls-inherited-marker")
+		c.NotStrContains(environ, "tls-forwarded-marker")
+		c.StrContains(environ, "KEEP=present")
+	}
+}

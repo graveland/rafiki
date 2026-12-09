@@ -875,6 +875,10 @@ func fakePgRestoreDir(t *testing.T) (argvFile, envFile string) {
 printf '%s\n' "$@" > "$FAKE_PGRESTORE_ARGV"
 printf 'PGHOST=%s\nPGDATABASE=%s\nPGUSER=%s\nPGPASSWORD=%s\n' \
 	"$PGHOST" "$PGDATABASE" "$PGUSER" "$PGPASSWORD" > "$FAKE_PGRESTORE_ENV"
+if [ -n "$PGSERVICEFILE" ]; then
+    printf 'PGSERVICEFILE=%s\n' "$PGSERVICEFILE" >> "$FAKE_PGRESTORE_ENV"
+    /bin/cat "$PGSERVICEFILE" >> "$FAKE_PGRESTORE_ENV" || exit 1
+fi
 exit 0
 `
 	if err := os.WriteFile(filepath.Join(dir, "pg_restore"), []byte(script), 0o755); err != nil {
@@ -928,6 +932,8 @@ func waitForPath(t *testing.T, path string, within time.Duration) {
 // command documents — --single-transaction included, which is what makes a failed
 // restore leave the database as it was.
 func TestRestoreDumpPutsArchiveInArgvNotTheDSN(t *testing.T) {
+	privateDBCredentials(t, "", "tls-client-marker")
+	t.Setenv("PGSERVICE", "")
 	c := assert.NewAborting(t)
 	argvFile, envFile := fakePgRestoreDir(t)
 	stubRestoreGates(t)
@@ -946,7 +952,7 @@ func TestRestoreDumpPutsArchiveInArgvNotTheDSN(t *testing.T) {
 		"--single-transaction", archive} {
 		c.StrContains(argv, want, "pg_restore argv must carry %q, got: %s", want, argv)
 	}
-	for _, bad := range []string{"s3cret", "db.example", "alice"} {
+	for _, bad := range []string{"s3cret", "tls-client-marker", "db.example", "alice"} {
 		c.NotStrContains(argv, bad, "pg_restore argv must not carry %q, got: %s", bad, argv)
 	}
 	// The archive path comes last, behind `--`: a filename is not a flag.
@@ -963,6 +969,8 @@ func TestRestoreDumpPutsArchiveInArgvNotTheDSN(t *testing.T) {
 	c.StrContains(stderr.String(), archive, "the report must name the archive, got: %s", stderr.String())
 	c.StrContains(stderr.String(), "format "+formatDump, "the report must name the format, got: %s", stderr.String())
 	c.NotStrContains(stderr.String(), "s3cret", "the report must not echo the DSN, got: %s", stderr.String())
+	c.NotStrContains(stderr.String(), "tls-client-marker")
+	assertTLSServiceFileCleaned(t, string(env))
 }
 
 // A restore of a REMOTE database with no pg_restore on PATH refuses in a

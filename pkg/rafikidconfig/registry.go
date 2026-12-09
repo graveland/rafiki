@@ -33,7 +33,7 @@ type Setting struct {
 }
 
 // Secrets are daemon variables that never appear in rafikid.toml.
-var Secrets = []string{"RAFIKI_SECRETS_KEY", "RAFIKI_TOKEN", "RAFIKI_BRAVE_API_KEY", "PGPASSWORD"}
+var Secrets = []string{"RAFIKI_SECRETS_KEY", "RAFIKI_TOKEN", "RAFIKI_BRAVE_API_KEY", "PGPASSWORD", "PGSSLPASSWORD"}
 
 // Registry lists env-backed settings in injection order.
 var Registry = []Setting{

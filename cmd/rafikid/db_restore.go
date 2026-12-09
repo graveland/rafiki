@@ -404,7 +404,12 @@ func restoreDumpArchive(ctx context.Context, configured, path string, noOwner bo
 	// unsupported archive version is the only place it is explained. stdout stays
 	// clean, so a script's output is unaffected.
 	run := exec.CommandContext(ctx, inv.path, inv.argv[1:]...)
-	run.Env = inv.env
+	env, cleanup, err := inv.preparePGToolEnv()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	run.Env = env
 	run.Stdout = io.Discard
 	run.Stderr = stderr
 	if rerr := run.Run(); rerr != nil {

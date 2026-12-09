@@ -40,6 +40,10 @@ fi
 printf '%s\n' "$@" > "$FAKE_PGDUMP_ARGV"
 printf 'PGHOST=%s\nPGDATABASE=%s\nPGUSER=%s\nPGPASSWORD=%s\n' \
 	"$PGHOST" "$PGDATABASE" "$PGUSER" "$PGPASSWORD" > "$FAKE_PGDUMP_ENV"
+if [ -n "$PGSERVICEFILE" ]; then
+    printf 'PGSERVICEFILE=%s\n' "$PGSERVICEFILE" >> "$FAKE_PGDUMP_ENV"
+    /bin/cat "$PGSERVICEFILE" >> "$FAKE_PGDUMP_ENV" || exit 1
+fi
 prev=""
 out=""
 for a in "$@"; do
@@ -171,6 +175,8 @@ func TestDbBackupPhysicalRefusesConfiguredDSN(t *testing.T) {
 // through PG* only, argv holds nothing the operator did not write, and the file
 // is where the command said it would be.
 func TestDbBackupDumpPutsConnectionInEnvNotArgv(t *testing.T) {
+	privateDBCredentials(t, "", "tls-client-marker")
+	t.Setenv("PGSERVICE", "")
 	argvFile, envFile := fakePgDumpDir(t, "18.3")
 	stubServerMajor(t, 18)
 
@@ -195,7 +201,7 @@ func TestDbBackupDumpPutsConnectionInEnvNotArgv(t *testing.T) {
 	for _, want := range []string{"-Fc", "-f", ".partial-"} {
 		c.StrContains(string(argv), want, "pg_dump argv must carry %q, got: %s", want, argv)
 	}
-	for _, bad := range []string{"s3cret", "db.example", "alice"} {
+	for _, bad := range []string{"s3cret", "tls-client-marker", "db.example", "alice"} {
 		c.NotStrContains(string(argv), bad, "pg_dump argv must not carry %q, got: %s", bad, argv)
 	}
 
@@ -211,6 +217,8 @@ func TestDbBackupDumpPutsConnectionInEnvNotArgv(t *testing.T) {
 	c.StrContains(stderr.String(), final, "stderr must name the finished file, got: %s", stderr.String())
 	c.StrContains(stderr.String(), "format "+formatDump, "stderr must name the format, got: %s", stderr.String())
 	c.NotStrContains(stderr.String(), ".partial-", "stderr must not name the temporary file, got: %s", stderr.String())
+	c.NotStrContains(stderr.String(), "tls-client-marker")
+	assertTLSServiceFileCleaned(t, string(env))
 }
 
 // pg_dump cannot dump a server newer than itself: the refusal names both

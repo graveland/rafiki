@@ -294,4 +294,4 @@ func IsReservedEnvKey(k string) bool {
 }
 
 // IsDaemonDBEnvKey names the environment variables that can carry the daemon database password.
-func IsDaemonDBEnvKey(k string) bool { return k == DB || k == "PGPASSWORD" }
+func IsDaemonDBEnvKey(k string) bool { return k == DB || k == "PGPASSWORD" || k == "PGSSLPASSWORD" }

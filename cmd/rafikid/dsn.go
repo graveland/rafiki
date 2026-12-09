@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/user"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgservicefile"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -73,19 +76,67 @@ func embeddedServer() embedpg.Server {
 // resolveDSN turns a configured DSN into one pgx can dial. "embedded" starts
 // the private server if it is not running (downloading its binaries on first
 // use, progress on stderr), creates its database if it is absent, and returns
-// its socket DSN. An external DSN gets the private password fallback only if
-// it lacks a password. This is the only place
+// its socket DSN. An external DSN gets private credential fallbacks below
+// its inline and service-file settings. This is the only place
 // "embedded" is interpreted, and the only place an embedded database is
 // created.
 func resolveDSN(ctx context.Context, dsn string) (string, error) {
 	if !isEmbedded(dsn) {
-		if dsn != "" && pgPassword != "" {
-			return rafikidconfig.WithDSNPassword(dsn, pgPassword)
-		}
-		return dsn, nil
+		return externalDSNCredentials(dsn)
 	}
 	_, resolved, err := resolveEmbedded(ctx)
 	return resolved, err
+}
+
+func externalDSNCredentials(dsn string) (string, error) {
+	if dsn == "" || (pgPassword == "" && pgSSLPassword == "") {
+		return dsn, nil
+	}
+	params, err := rafikidconfig.RuntimeDSNParameters(dsn)
+	if err != nil {
+		return "", err
+	}
+	password, sslPassword := pgPassword, pgSSLPassword
+	if _, explicit := params["password"]; explicit {
+		password = ""
+	}
+	if _, explicit := params["sslpassword"]; explicit {
+		sslPassword = ""
+	}
+	if password == "" && sslPassword == "" {
+		return dsn, nil
+	}
+	service, set := params["service"]
+	if !set {
+		service = os.Getenv("PGSERVICE")
+		set = service != ""
+	}
+	if set {
+		file, set := params["servicefile"]
+		if !set {
+			file = os.Getenv("PGSERVICEFILE")
+			if file == "" {
+				if u, err := user.Current(); err == nil {
+					file = filepath.Join(u.HomeDir, ".pg_service.conf")
+				}
+			}
+		}
+		services, err := pgservicefile.ReadServicefile(file)
+		if err != nil {
+			return "", errors.New("could not read PostgreSQL service file")
+		}
+		selected, err := services.GetService(service)
+		if err != nil {
+			return "", errors.New("could not find PostgreSQL service in service file")
+		}
+		if _, set := selected.Settings["password"]; set {
+			password = ""
+		}
+		if _, set := selected.Settings["sslpassword"]; set {
+			sslPassword = ""
+		}
+	}
+	return rafikidconfig.AddDSNCredentials(dsn, password, sslPassword)
 }
 
 // databaseConfigError avoids pgx's best-effort DSN redaction. A parse error

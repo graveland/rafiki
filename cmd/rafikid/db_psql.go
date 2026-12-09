@@ -3,17 +3,21 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
+
+	"go.graveland.dev/rafiki/pkg/paths"
 )
 
 // newDbPsqlCmd opens psql on whatever database rafikid is configured for,
@@ -23,12 +27,19 @@ import (
 // ships (pgClientPath).
 func newDbPsqlCmd() *cobra.Command {
 	cmd := &cobra.Command{
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			db, _ := cmd.Flags().GetString("db")
+			if isEmbedded(db) {
+				return dbSignalContext(cmd, args)
+			}
+			return nil // Foreground psql handles terminal interrupts itself.
+		},
 		Use:   "psql [-- psql args...]",
 		Short: "Open psql on rafikid's database (RAFIKI_DB, including the embedded one)",
 		Long: `Opens psql against rafikid's database, resolving RAFIKI_DB=embedded first so
 the private server is running before the client connects.
 
-The connection is passed to psql in the PG* environment variables, never on its
+The connection is passed to psql through PG* settings, never on its
 command line: psql's argv is visible in the process table to every user on the
 machine, and a DSN may hold a password. Inherited PG* variables are dropped, so
 what psql connects to is exactly what --db (or RAFIKI_DB) named.
@@ -66,7 +77,10 @@ Everything after "--" is handed to psql unchanged.`,
 				return err
 			}
 			fmt.Fprintln(os.Stderr, inv.target)
-			return execProcess(inv.path, inv.argv, inv.env)
+			if inv.sslPassword == "" {
+				return execProcess(inv.path, inv.argv, inv.env)
+			}
+			return runPsqlWithTLSPassword(cmd.Context(), inv)
 		},
 	}
 
@@ -85,10 +99,11 @@ var execProcess = syscall.Exec
 // that connection goes. psql and pg_dump share it because the rule that matters
 // — the DSN rides PG*, never argv — is the same for both.
 type pgToolInv struct {
-	path   string   // absolute program path from exec.LookPath
-	argv   []string // the program's name followed by args, unchanged; NEVER any DSN part
-	env    []string // environ minus every PG* variable, plus the connection's PG* variables
-	target string   // one line naming where the program will connect
+	path        string   // absolute program path from exec.LookPath
+	argv        []string // the program's name followed by args, unchanged; NEVER any DSN part
+	env         []string // environ minus every PG* variable, plus the connection's PG* variables
+	target      string   // one line naming where the program will connect
+	sslPassword string   // only materialized for the duration of the client run
 }
 
 // psqlMissing is the whole remedy an operator needs, in the error itself, for a
@@ -213,7 +228,7 @@ func pgToolInvocation(prefix, path, name, configured, dsn string, args, environ 
 	// values are appended after, so each mapped keyword wins.
 	env := make([]string, 0, len(environ)+len(kw))
 	for _, kv := range environ {
-		if strings.HasPrefix(kv, "PG") {
+		if key, _, _ := strings.Cut(kv, "="); strings.HasPrefix(key, "PG") || paths.IsDaemonDBEnvKey(key) {
 			continue
 		}
 		env = append(env, kv)
@@ -227,7 +242,7 @@ func pgToolInvocation(prefix, path, name, configured, dsn string, args, environ 
 		// pgx pool settings are not libpq parameters and mean nothing to a libpq
 		// client; a DSN carrying them is still usable, so they are skipped, not
 		// refused.
-		if strings.HasPrefix(k, "pool_") {
+		if strings.HasPrefix(k, "pool_") || k == "sslpassword" {
 			continue
 		}
 		envName, ok := pgEnv[k]
@@ -250,7 +265,65 @@ func pgToolInvocation(prefix, path, name, configured, dsn string, args, environ 
 	argv = append(argv, name)
 	argv = append(argv, args...)
 
-	return pgToolInv{path: path, argv: argv, env: env, target: pgToolTarget(prefix, configured, kw)}, nil
+	return pgToolInv{path: path, argv: argv, env: env, target: pgToolTarget(prefix, configured, kw), sslPassword: kw["sslpassword"]}, nil
+}
+
+// preparePGToolEnv gives libpq the TLS key passphrase via a private temporary
+// service file. libpq itself does not recognize PGSSLPASSWORD. The file contains
+// only sslpassword, so the invocation's other PG* settings remain authoritative.
+func (inv pgToolInv) preparePGToolEnv() ([]string, func(), error) {
+	if inv.sslPassword == "" {
+		return inv.env, func() {}, nil
+	}
+	// libpq reads a 1024-byte line buffer and strips trailing ASCII whitespace.
+	const key = "sslpassword="
+	pw := inv.sslPassword
+	if strings.ContainsAny(pw, "\x00\r\n") || strings.TrimRight(pw, " \t\v\f") != pw || len(key)+len(pw)+1 >= 1023 {
+		return nil, nil, errors.New("TLS key passphrase cannot be represented in a libpq service file")
+	}
+	f, err := os.CreateTemp("", "rafiki-libpq-*.conf") // 0600
+	if err != nil {
+		return nil, nil, fmt.Errorf("create private libpq service file: %w", err)
+	}
+	cleanup := func() { _ = os.Remove(f.Name()) }
+	_, writeErr := f.WriteString("[rafiki]\n" + key + pw + "\n")
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("write private libpq service file: %w", err)
+	}
+	return append(inv.env, "PGSERVICE=rafiki", "PGSERVICEFILE="+f.Name()), cleanup, nil
+}
+
+// With a service file, keep a parent to remove it when psql exits. Both
+// processes stay in the foreground group, so the terminal delivers Ctrl-C
+// directly to psql (which cancels its query rather than exiting).
+func runPsqlWithTLSPassword(ctx context.Context, inv pgToolInv) error {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(signals)
+	env, cleanup, err := inv.preparePGToolEnv()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	cmd := exec.CommandContext(ctx, inv.path, inv.argv[1:]...)
+	cmd.Env = env
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case sig := <-signals:
+			if sig != os.Interrupt {
+				_ = cmd.Process.Signal(sig)
+			}
+		}
+	}
 }
 
 // pgToolTarget is the one line printed before exec, so the operator knows which

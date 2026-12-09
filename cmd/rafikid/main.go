@@ -100,8 +100,8 @@ func main() {
 			// on-disk config no longer parses. Do not reload any invalid settings.
 			slog.Warn("fundi is using environment and defaults without rafikid.toml", "error", err)
 		}
-		if err := consumePGPassword(); err != nil {
-			slog.Error("could not remove PGPASSWORD from the environment", "error", err)
+		if err := consumePGCredentials(); err != nil {
+			slog.Error("could not isolate database credentials", "error", err)
 			os.Exit(1)
 		}
 		root = newRootCmd()

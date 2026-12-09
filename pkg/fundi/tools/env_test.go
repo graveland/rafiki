@@ -150,10 +150,12 @@ func TestAgentEnvMarkersWinAndBaseSurvives(t *testing.T) {
 
 func TestAgentEnvStripsDatabaseCredentials(t *testing.T) {
 	c := assert.NewAborting(t)
-	base := []string{"PGPASSWORD=synthetic", "RAFIKI_DB=synthetic-dsn", "PATH=/bin"}
+	base := []string{"PGPASSWORD=synthetic", "PGSSLPASSWORD=synthetic-tls", "RAFIKI_DB=synthetic-dsn", "PATH=/bin"}
 	env := envOf(AgentEnv(base, "c_me"))
 	_, db := env["RAFIKI_DB"]
 	_, pw := env["PGPASSWORD"]
+	_, tls := env["PGSSLPASSWORD"]
+	c.False(tls)
 	c.False(db)
 	c.False(pw)
 	c.Eq("/bin", env["PATH"])

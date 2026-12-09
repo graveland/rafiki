@@ -536,6 +536,8 @@ func TestInstallDaemonServiceRecordsShellSettingsInTOML(t *testing.T) {
 	c := assert.NewAborting(t)
 	home, envFile := serviceEnvFixture(t)
 	t.Setenv(paths.EnvFile, "")
+	const tlsMarker = "tls-service-marker"
+	t.Setenv("PGSSLPASSWORD", tlsMarker)
 	want := map[string]string{
 		paths.DB:           "postgres://u@localhost/rafiki",
 		paths.ProxyListen:  "127.0.0.1:1",
@@ -553,6 +555,8 @@ func TestInstallDaemonServiceRecordsShellSettingsInTOML(t *testing.T) {
 	legacy[paths.DB] = suppliedDB
 	_, err := paths.SetEnvFile(envFile, legacy, "legacy settings")
 	c.NoError(err)
+	_, err = paths.SetEnvFile(envFile, map[string]string{"PGSSLPASSWORD": tlsMarker}, "TLS credential")
+	c.NoError(err)
 	c.NoError(os.Chmod(envFile, 0o644))
 
 	fb := &fakeServiceBackend{}
@@ -568,7 +572,14 @@ func TestInstallDaemonServiceRecordsShellSettingsInTOML(t *testing.T) {
 	}
 	got, err := paths.ReadEnvFile(envFile)
 	c.NoError(err)
-	c.EqDeep(map[string]string{"PGPASSWORD": "hunter2"}, got)
+	c.EqDeep(map[string]string{"PGPASSWORD": "hunter2", "PGSSLPASSWORD": tlsMarker}, got)
+	_, baked := fb.installed.ExtraEnv["PGSSLPASSWORD"]
+	c.False(baked)
+	config, err := os.ReadFile(paths.DaemonConfigFile())
+	c.NoError(err)
+	c.NotStrContains(string(config), tlsMarker)
+	c.NotStrContains(string(config), "hunter2")
+	c.NotStrContains(out.String(), tlsMarker)
 	fi, err := os.Stat(envFile)
 	c.NoError(err)
 	c.Eq(os.FileMode(0o600), fi.Mode().Perm())

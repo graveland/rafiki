@@ -88,16 +88,26 @@ Setting `dsn` without `mode` is an error. A DSN must not contain a password,
 including a URL password parameter or a `password=` keyword. Put the password
 in `PGPASSWORD` in the environment or the private `service.env` instead.
 After loading `service.env` and `rafikid.toml`, `rafikid` removes `PGPASSWORD`
-from its environment and holds it only in process memory. It applies the
-password to the external DSN it actually uses: `--db`, `RAFIKI_DB` (including
-from TOML), or `RAFIKI_TEST_DSN` for subcommands that support that fallback.
-This works with PostgreSQL URLs and keyword DSNs. An explicit DSN password,
-even an empty one, takes precedence; the embedded server does not use it.
-Database credentials do not go into service units or agent-child environments.
-`psql`, `pg_dump`, and `pg_restore` still receive their connection credentials
-through the per-invocation libpq environment, not on the command line.
-Use `PGSSLPASSWORD` there for an encrypted TLS private key, not `sslpassword` in
-the DSN. The memory-based embedded defaults fall back to `128MB` shared buffers and `4GB` effective cache
+and `PGSSLPASSWORD` from its environment. It applies them only to the selected
+external connection: `--db`, `RAFIKI_DB` (including from TOML), or
+`RAFIKI_TEST_DSN` for subcommands that support that fallback. For pgx, an
+explicit DSN setting (even empty) wins over the selected PostgreSQL service
+file, and both take precedence over the environment fallback. The embedded
+server does not use these fallbacks. Database credentials do not go into
+service units or agent-child environments. `proxy record --exec` is a
+diagnostic exception: it skips database configuration and inherits the
+environment, so do not supply database secrets to that invocation.
+
+Put an encrypted TLS private key's passphrase in `PGSSLPASSWORD` in the private
+`service.env`, not `sslpassword` in TOML. `psql`, `pg_dump`, and `pg_restore`
+receive the connection settings without adding secrets to their command lines.
+Because libpq does not read `PGSSLPASSWORD` directly, rafikid gives these clients
+a temporary 0600 service file with only the TLS key passphrase and removes it
+when the client exits. The passphrase must fit on one libpq service-file line,
+without line breaks or trailing whitespace. For DSNs that select an existing
+service by name, use libpq clients directly with that service.
+
+The memory-based embedded defaults fall back to `128MB` shared buffers and `4GB` effective cache
 size when the RAM probe fails.
 
 | Key | Environment | Default | Description |
@@ -228,7 +238,7 @@ size when the RAM probe fails.
 ## Environment only
 
 Keep `RAFIKI_SECRETS_KEY`, `RAFIKI_TOKEN`, `RAFIKI_BRAVE_API_KEY`, `PGPASSWORD`,
-and provider API keys out of `rafikid.toml`. Use the environment or `service.env`.
+`PGSSLPASSWORD`, and provider API keys out of `rafikid.toml`. Use the environment or `service.env`.
 
 These variables are not TOML settings:
 

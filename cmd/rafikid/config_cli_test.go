@@ -352,7 +352,7 @@ func TestResolveDSNConsumesPrivatePGPassword(t *testing.T) {
 			}
 			oldDB, oldTestDSN := os.Getenv(paths.DB), os.Getenv("RAFIKI_TEST_DSN")
 			t.Setenv("PGPASSWORD", password)
-			c.NoError(consumePGPassword())
+			c.NoError(consumePGCredentials())
 			_, set := os.LookupEnv("PGPASSWORD")
 			c.False(set)
 			c.Eq(oldDB, os.Getenv(paths.DB))

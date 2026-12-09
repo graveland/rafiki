@@ -239,7 +239,12 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 		}
 		fmt.Fprintln(stderr, inv.target)
 		cmd := exec.CommandContext(ctx, inv.path, inv.argv[1:]...)
-		cmd.Env = inv.env
+		env, cleanup, err := inv.preparePGToolEnv()
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		cmd.Env = env
 		// pg_dump -f writes the archive to the file; anything it says goes to our
 		// stderr, so the operator sees WHY a dump failed, and stdout stays clean.
 		cmd.Stdout = io.Discard

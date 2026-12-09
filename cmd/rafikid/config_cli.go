@@ -27,6 +27,8 @@ var (
 	tomlEnvKeys         map[string]bool
 	pgPasswordSource    string
 	pgPassword          string
+	pgSSLPassword       string
+	pgSSLPasswordSource string
 	inheritedPGPassword rafikidconfig.PasswordOverride
 )
 
@@ -51,18 +53,24 @@ func injectDaemonConfig() error {
 	return nil
 }
 
-// consumePGPassword takes the libpq fallback out of the inherited environment.
-// resolveDSN applies it only to the external connection actually selected.
-func consumePGPassword() error {
-	password, set := os.LookupEnv("PGPASSWORD")
+// consumePGCredentials keeps libpq fallbacks out of the inherited environment.
+func consumePGCredentials() error {
+	if err := consumePGCredential("PGPASSWORD", &pgPassword, &pgPasswordSource); err != nil {
+		return err
+	}
+	return consumePGCredential("PGSSLPASSWORD", &pgSSLPassword, &pgSSLPasswordSource)
+}
+
+func consumePGCredential(name string, value, source *string) error {
+	password, set := os.LookupEnv(name)
 	if !set {
 		return nil
 	}
-	if err := os.Unsetenv("PGPASSWORD"); err != nil {
-		return err
+	if err := os.Unsetenv(name); err != nil {
+		return fmt.Errorf("could not remove %s from the environment: %w", name, err)
 	}
-	pgPasswordSource = daemonConfigSource("PGPASSWORD", true)
-	pgPassword = password
+	*source = daemonConfigSource(name, true)
+	*value = password
 	return nil
 }
 
@@ -170,8 +178,13 @@ func daemonConfigRows() []daemonConfigRow {
 			v = "set"
 		}
 		source := daemonConfigSource(name, set)
-		if name == "PGPASSWORD" && !set && pgPasswordSource != "" {
-			v, source = "set", pgPasswordSource
+		if !set {
+			switch {
+			case name == "PGPASSWORD" && pgPasswordSource != "":
+				v, source = "set", pgPasswordSource
+			case name == "PGSSLPASSWORD" && pgSSLPasswordSource != "":
+				v, source = "set", pgSSLPasswordSource
+			}
 		}
 		rows = append(rows, daemonConfigRow{name, name, v, source})
 	}
