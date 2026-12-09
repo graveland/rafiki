@@ -33,42 +33,61 @@ func (f eventSweepFunc) Sweep(ctx context.Context, cutoff time.Time, batch int) 
 	return f(ctx, cutoff, batch)
 }
 
-func TestEventRetentionSweepRearms(t *testing.T) {
+func TestEventRetentionSweepsOnStartupAndRestartThenRearms(t *testing.T) {
 	ck := assert.NewAborting(t)
-	ctrl := newTestController(t)
 	clk := clock.NewFakeClock(time.Now())
-	ctrl.clk = clk
-	ctrl.sched = sched.New(clk, time.Second)
-	ctrl.eventRetention = 36 * time.Hour
+	const retention = 36 * time.Hour
 	var cutoffs []time.Time
-	ctrl.eventSweeper = eventSweepFunc(func(_ context.Context, cutoff time.Time, batch int) (int64, error) {
-		ck.Eq(10000, batch)
-		armed := false
-		for _, e := range ctrl.sched.Pending() {
-			if e.Key == eventRetentionSweepKey {
-				armed = true
+	boot := func() func() {
+		ctrl := newTestController(t)
+		ctrl.clk = clk
+		ctrl.sched = sched.New(clk, time.Second)
+		ctrl.eventRetention = retention
+		ctrl.eventSweeper = eventSweepFunc(func(_ context.Context, cutoff time.Time, batch int) (int64, error) {
+			ck.Eq(10000, batch)
+			armed := false
+			for _, e := range ctrl.sched.Pending() {
+				if e.Key == eventRetentionSweepKey {
+					ck.True(e.Deadline.Equal(clk.Now().Add(24 * time.Hour)))
+					armed = true
+				}
 			}
+			ck.True(armed, "sweep must already be re-armed")
+			cutoffs = append(cutoffs, cutoff)
+			return 0, nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		ctrl.startPeriodicSweeps(ctx)
+		return func() {
+			cancel()
+			ctrl.sched.Stop()
 		}
-		ck.True(armed, "sweep must already be re-armed")
-		cutoffs = append(cutoffs, cutoff)
-		return 0, nil
-	})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	ctrl.startPeriodicSweeps(ctx)
-	clk.Advance(59 * time.Minute)
-	ck.Empty(cutoffs)
-	clk.Advance(time.Minute)
-	first := clk.Now().Add(-36 * time.Hour)
-	ck.EqDeep([]time.Time{first}, cutoffs)
-	clk.Advance(24 * time.Hour)
-	ck.EqDeep([]time.Time{first, first.Add(24 * time.Hour)}, cutoffs)
-	cancel()
-	clk.Advance(24 * time.Hour)
-	ck.Eq(2, len(cutoffs))
-	for _, e := range ctrl.sched.Pending() {
-		ck.False(e.Key == eventRetentionSweepKey)
 	}
+	first := clk.Now().Add(-retention)
+	stop := boot()
+	ck.Empty(cutoffs, "startup must register, not run the sweep inline")
+	clk.Advance(0)
+	ck.EqDeep([]time.Time{first}, cutoffs)
+	clk.Advance(10 * time.Minute)
+	ck.EqDeep([]time.Time{first}, cutoffs)
+	stop()
+
+	// A new controller and scheduler must fire even though the previous daemon
+	// stayed up less than an hour. The store-level restart test pins checkpoint
+	// resumption independently from the daemon's scheduling.
+	stop = boot()
+	ck.EqDeep([]time.Time{first}, cutoffs)
+	clk.Advance(0)
+	second := first.Add(10 * time.Minute)
+	ck.EqDeep([]time.Time{first, second}, cutoffs)
+	clk.Advance(24*time.Hour - time.Second)
+	ck.EqDeep([]time.Time{first, second}, cutoffs)
+	clk.Advance(time.Second)
+	ck.EqDeep([]time.Time{first, second, second.Add(24 * time.Hour)}, cutoffs)
+	stop()
+	clk.Advance(24 * time.Hour)
+	ck.Eq(3, len(cutoffs))
 }
 
 func TestEventRetentionZeroDisablesAgeRule(t *testing.T) {

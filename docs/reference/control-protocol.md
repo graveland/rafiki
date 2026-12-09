@@ -4757,9 +4757,10 @@ for conversational children. Close examines at most 1,000 event rows in the
 same transaction as the tombstone. It keeps the page's highest ordinal, latest
 `turn_end` or `compaction_boundary`, and latest `child_closed`, when present.
 Keeping these page anchors protects the corresponding global anchors without
-scanning the rest of the child's history during close. The daily sweep removes
-leftover rows for closed children, including extra page anchors, and expires
-orphan rows. Migration 0090 creates a singleton sweep checkpoint in the
+scanning the rest of the child's history during close. The daemon schedules
+an event sweep in the background at startup and re-arms it every 24 hours.
+The sweep removes leftover rows for closed children, including extra page
+anchors, and expires orphan rows. Migration 0090 creates a singleton sweep checkpoint in the
 database, without rewriting the event log. Each page commits its deletes and
 last examined key together, even on a page of retained script events. A
 later sweep resumes an interrupted pass, including after restart. The pass

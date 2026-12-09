@@ -121,7 +121,8 @@ locally (the owner's own saved modules only; no git repos, no venvs).
 
 The daemon fans out events to subscribers and lets them replay retained
 rows of `conversations.event_log` from a cursor. For conversational children,
-old events expire. Close prunes at most one page, and the daily sweep reduces
+old events expire. Close prunes at most one page, and the sweep, scheduled at
+startup and every 24 hours thereafter, reduces
 the closed log to the highest ordinal, latest `turn_end` or
 `compaction_boundary`, and latest `child_closed` when present. A sweep that
 runs out of time resumes at its saved position, even after restart. The conversation

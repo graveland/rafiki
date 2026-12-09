@@ -56,16 +56,17 @@ const (
 	eventRetentionSweepKey = "sweep:event-retention"
 )
 
-// startPeriodicSweeps arms the self-re-arming scheduler jobs. Memory blocks
-// and inbox get a bounded pass at startup; budgets start after one interval
-// and event retention starts after one hour. Each job stops
-// re-arming when the daemon context is canceled.
+// startPeriodicSweeps arms the scheduler jobs after daemon wiring and recovery.
+// Memory blocks, inbox and event retention start in background callbacks at
+// startup; budgets start after one interval. Event retention can resume a
+// checkpoint even if the daemon never stays up for a full interval. Each job
+// stops re-arming when the daemon context is canceled.
 func (c *Controller) startPeriodicSweeps(ctx context.Context) {
 	c.at(budgetSweepKey, c.now().Add(budgetSweepInterval), func() { c.runBudgetSweep(ctx) })
 	c.at(inboxSweepKey, c.now(), func() { c.runInboxSweep(ctx) })
 	c.at(memoryBlockSweepKey, c.now(), func() { c.runMemoryBlockSweep(ctx) })
 	if c.eventSweeper != nil {
-		c.at(eventRetentionSweepKey, c.now().Add(time.Hour), func() { c.runEventRetentionSweep(ctx) })
+		c.at(eventRetentionSweepKey, c.now(), func() { c.runEventRetentionSweep(ctx) })
 	}
 	c.armExitedTaskSweep(ctx, "", c.now())
 }
