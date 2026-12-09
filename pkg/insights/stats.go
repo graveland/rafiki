@@ -107,7 +107,7 @@ type PrefixStats struct {
 	TurnsWithPrefix      int64   `json:"turns_with_prefix"`
 	ReuseRatio           float64 `json:"reuse_ratio"`           // turns-with-prefix / distinct-prefixes
 	CrossUserPrefixes    int64   `json:"cross_user_prefixes"`   // prefixes reused across more than one owner
-	DriftedConversations int64   `json:"drifted_conversations"` // conversations whose prefix_hash changed across turns
+	DriftedConversations int64   `json:"drifted_conversations"` // conversations with multiple prefix_keys, or multiple prefix_hashes if unkeyed
 }
 
 // statsScope is a shared WHERE clause plus its args over the turn⋈conversation
@@ -126,6 +126,10 @@ type statsScope struct {
 const statsFrom = `FROM conversations.conversation_turn t
 	JOIN conversations.conversation c ON c.id = t.conversation_id
 	LEFT JOIN conversations.users u ON u.id = c.owner_user_id`
+
+// Keyed rows compare by key. Legacy rows compare by hash in a separate
+// namespace so their comparison values never equal a key.
+const prefixCmp = "coalesce(t.prefix_key, 'h:' || t.prefix_hash)"
 
 // pathForDrivenBy labels a driven_by value with the Path string used in
 // per-path result maps ("proxy"/"direct"); unknown values pass through so an
@@ -221,8 +225,8 @@ func (i *Insights) compute(ctx context.Context, sc statsScope) (*Stats, error) {
 // prefix reuse — in ONE pass over the filtered turn population. NULL
 // handling worth calling out: distinct owners coalesces NULL to ” so the
 // count matches the per-owner rows (which display NULL as ”); percentile_cont
-// ignores NULL latency rows like any aggregate; count(DISTINCT prefix_hash)
-// ignores NULLs.
+// ignores NULL latency rows like any aggregate; distinct prefix counts
+// ignore turns without a key or hash.
 func (i *Insights) scalars(ctx context.Context, sc statsScope, s *Stats) error {
 	args := append(slices.Clone(sc.args), cacheWasteInputThreshold)
 	threshold := fmt.Sprintf("$%d", len(args))
@@ -239,8 +243,8 @@ func (i *Insights) scalars(ctx context.Context, sc statsScope, s *Stats) error {
 		        coalesce(percentile_cont(0.99) WITHIN GROUP (ORDER BY t.latency_ms), 0),
 		        count(t.id) FILTER (WHERE `+wasted+`),
 		        coalesce(sum(t.input_tokens) FILTER (WHERE `+wasted+`), 0),
-		        count(DISTINCT t.prefix_hash),
-		        count(t.id) FILTER (WHERE t.prefix_hash IS NOT NULL)
+		        count(DISTINCT `+prefixCmp+`),
+		        count(t.id) FILTER (WHERE t.prefix_key IS NOT NULL OR t.prefix_hash IS NOT NULL)
 		 `+statsFrom+` WHERE `+sc.where, args...).Scan(
 		append(append([]any{
 			&s.Volume.Conversations, &s.Volume.Turns,
@@ -366,12 +370,13 @@ func (i *Insights) cost(ctx context.Context, sc statsScope, s *Stats) error {
 // prefixGrouped computes the prefix facets that need grouped subqueries:
 // drift and (globally) cross-user reuse.
 func (i *Insights) prefixGrouped(ctx context.Context, sc statsScope, s *Stats) error {
-	// Conversations whose prefix_hash changed across turns (prefix drift).
+	// Use hashes for drift only when the conversation has no keyed turns in scope.
 	if err := i.pool.QueryRow(ctx,
 		`SELECT count(*) FROM (
 		   SELECT t.conversation_id `+statsFrom+`
-		   WHERE `+sc.where+` AND t.prefix_hash IS NOT NULL
-		   GROUP BY t.conversation_id HAVING count(DISTINCT t.prefix_hash) > 1
+		   WHERE `+sc.where+` AND (t.prefix_key IS NOT NULL OR t.prefix_hash IS NOT NULL)
+		   GROUP BY t.conversation_id HAVING CASE WHEN count(t.prefix_key) > 0
+		       THEN count(DISTINCT t.prefix_key) ELSE count(DISTINCT t.prefix_hash) END > 1
 		 ) drift`, sc.args...).Scan(&s.Prefix.DriftedConversations); err != nil {
 		return fmt.Errorf("stats: prefix drift: %w", err)
 	}
@@ -380,9 +385,9 @@ func (i *Insights) prefixGrouped(ctx context.Context, sc statsScope, s *Stats) e
 	if sc.global {
 		if err := i.pool.QueryRow(ctx,
 			`SELECT count(*) FROM (
-			   SELECT t.prefix_hash `+statsFrom+`
-			   WHERE `+sc.where+` AND t.prefix_hash IS NOT NULL
-			   GROUP BY t.prefix_hash HAVING count(DISTINCT c.owner_user_id) > 1
+			   SELECT `+prefixCmp+` `+statsFrom+`
+			   WHERE `+sc.where+` AND (t.prefix_key IS NOT NULL OR t.prefix_hash IS NOT NULL)
+			   GROUP BY `+prefixCmp+` HAVING count(DISTINCT c.owner_user_id) > 1
 			 ) x`, sc.args...).Scan(&s.Prefix.CrossUserPrefixes); err != nil {
 			return fmt.Errorf("stats: cross-user prefix: %w", err)
 		}

@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"go.graveland.dev/rafiki/pkg/prefixpart"
 )
 
 // TranscriptTurn is one message in an exported conversation, annotated with the
@@ -220,17 +222,23 @@ func (i *Insights) turnMetricsByOrdinal(ctx context.Context, conversationID stri
 // skills actually invoked in the transcript.
 func (i *Insights) availableSkills(ctx context.Context, conversationID string, invoked map[string]struct{}) ([]string, error) {
 	var prefix []byte
+	var split bool
 	err := i.pool.QueryRow(ctx, `
-		SELECT prefix_content FROM conversations.conversation_turn
+		SELECT prefix_content, prefix_key IS NOT NULL FROM conversations.conversation_turn
 		 WHERE conversation_id = $1::uuid AND prefix_content IS NOT NULL
-		 ORDER BY created_at DESC, id DESC LIMIT 1`, conversationID).Scan(&prefix)
+		 ORDER BY created_at DESC, id DESC LIMIT 1`, conversationID).Scan(&prefix, &split)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("export: load prefix_content: %w", err)
 	}
 
 	catalog := map[string]struct{}{}
 	if len(prefix) > 0 {
-		for _, name := range skillListingNames(prefix) {
+		// Unkeyed envelopes can contain literal objects that resemble part references.
+		expanded, err := prefixpart.ExpandPrefix(ctx, i.pool, prefix, split)
+		if err != nil {
+			return nil, fmt.Errorf("export: expand prefix_content: %w", err)
+		}
+		for _, name := range skillListingNames(expanded) {
 			catalog[name] = struct{}{}
 		}
 	}

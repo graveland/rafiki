@@ -98,7 +98,7 @@ type PrefixStats struct {
 	TurnsWithPrefix      int64   `json:"turns_with_prefix"`
 	ReuseRatio           float64 `json:"reuse_ratio"`           // turns-with-prefix / distinct-prefixes
 	CrossUserPrefixes    int64   `json:"cross_user_prefixes"`   // prefixes reused across more than one owner
-	DriftedConversations int64   `json:"drifted_conversations"` // conversations whose prefix_hash changed across turns
+	DriftedConversations int64   `json:"drifted_conversations"` // conversations with multiple prefix_keys, or multiple prefix_hashes if unkeyed
 }
 
 // statsScope is a shared WHERE clause plus its args over the turn⋈conversation
