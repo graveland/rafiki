@@ -87,13 +87,16 @@ discipline: static content before dynamic, deterministic tool ordering, breakpoi
 `Conversation` builder enforces these rules. The library makes it harder to get caching wrong than right.
 
 Insights measures prefix drift by comparing `prefix_key` values within a conversation. If any turn in scope has a key,
-unkeyed turns are ignored for drift; otherwise Insights compares legacy `prefix_hash` values. The routing
-`ProviderGuard` still uses the unchanged `prefix_hash`.
+unkeyed turns are ignored for drift; otherwise Insights compares legacy `prefix_hash` values. Volatile request fields
+can change those hashes and cause false drift even when the cacheable prefix is unchanged. The routing `ProviderGuard`
+still uses the unchanged `prefix_hash`.
 
 Distinct-prefix and reuse metrics group each turn by its key if present, or by its legacy hash in a separate namespace.
-In a mixed population during rollout, the same prefix can count as two distinct prefixes, understating reuse, including
-cross-user reuse. Keys preserve numeric spellings, so wire JSON and backfilled JSONB can produce different keys for
-equivalent numbers (such as `1e3` and `1000`), reporting false drift.
+When keyed and unkeyed turns coexist, the same prefix can count as two distinct prefixes, understating reuse, including
+cross-user reuse. This can persist after backfill: it skips pending and error turns and leaves turns without stored prefix
+content unkeyed if they have no safe predecessor from which to inherit a key. Keys preserve numeric spellings, so wire
+JSON and backfilled JSONB can produce different keys for equivalent numbers (such as `1e3` and `1000`), reporting false
+drift.
 
 ---
 
