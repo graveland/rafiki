@@ -24,12 +24,17 @@ import (
 func compactFixture(t *testing.T) (*pgxpool.Pool, compactPrefixesOptions) {
 	t.Helper()
 	pool := openTestPool(t)
+	return pool, compactScope(t, pool)
+}
+
+func compactScope(t *testing.T, pool *pgxpool.Pool) compactPrefixesOptions {
+	t.Helper()
 	scope := uuid.NewString()
 	t.Cleanup(func() {
 		_, err := pool.Exec(context.Background(), `DELETE FROM conversations.conversation_turn WHERE conversation_id = $1`, scope)
 		assert.NewCollecting(t).NoError(err)
 	})
-	return pool, compactPrefixesOptions{batch: 200, conversationID: scope, progress: io.Discard}
+	return compactPrefixesOptions{batch: 200, conversationID: scope, progress: io.Discard}
 }
 
 func compactSeed(t *testing.T, pool *pgxpool.Pool, opts compactPrefixesOptions, offset int, status string, envelope []byte, key *string, hash any) string {
@@ -430,6 +435,40 @@ func TestCompactPrefixesReadBackRejectsConflictingPart(t *testing.T) {
 	c.Eq(int64(1), compactPartCount(t, pool, bad))
 }
 
+func TestCompactPrefixesReadBackRejectsChangedStoredEnvelope(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool, opts := compactFixture(t)
+	raw := compactTestEnvelope(t, pool, "source")
+	id := compactSeed(t, pool, opts, 1, "complete", raw, nil, "hash")
+	before := compactRead(t, pool, id)
+	ctx := t.Context()
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		rows, err := selectCompactPrefixRows(ctx, tx, compactEnvelopes, compactPrefixCursor{}, opts.conversationID, opts.batch)
+		c.NoError(err)
+		c.Eq(1, len(rows))
+		parts, err := proveCompactPrefixes(rows)
+		c.NoError(err)
+		c.NoError(prefixpart.StoreParts(ctx, tx, parts))
+		var stats compactPrefixesStats
+		c.NoError(updateCompactPrefixRows(ctx, tx, rows, &stats))
+		c.Eq(int64(1), stats.converted)
+
+		// Change only an inline field, leaving the key and real part references
+		// intact. Expanding the proposed rewrite would still match the source.
+		tag, err := tx.Exec(ctx, `UPDATE conversations.conversation_turn
+			SET prefix_content = jsonb_set(prefix_content, '{model}', '"different"'::jsonb, false)
+			WHERE id = $1 AND created_at = $2`, rows[0].id, rows[0].createdAt)
+		c.NoError(err)
+		c.Eq(int64(1), tag.RowsAffected())
+		return verifyCompactPrefixRows(ctx, tx, rows, &stats)
+	})
+	c.NotNil(err)
+	c.StrContains(err.Error(), id)
+	c.StrContains(err.Error(), "stored prefix proof: expanded bytes differ")
+	c.EqDeep(before, compactRead(t, pool, id))
+	c.Eq(int64(0), compactPartCount(t, pool, raw))
+}
+
 func TestCompactPrefixesDoesNotOverwriteChangedSource(t *testing.T) {
 	c := assert.NewAborting(t)
 	pool, opts := compactFixture(t)
@@ -501,6 +540,52 @@ func TestCompactPrefixesMissingUsesNearestStoredEnvelopeInTimeOrder(t *testing.T
 	c.EqDeep(&key, compactRead(t, pool, ids[0]).key)
 	for _, id := range []string{ids[1], ids[2], after, nullHash} {
 		c.Nil(compactRead(t, pool, id).key)
+	}
+}
+
+func TestCompactPrefixesMissingIsolatesInterleavedConversations(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool, a := compactFixture(t)
+	b := compactScope(t, pool)
+	key, hash := uuid.NewString(), uuid.NewString()
+	// A seeds its walk from before its bounds. B has an in-range unkeyed
+	// barrier. Time ranges overlap and every hash matches, so only the
+	// conversation boundary keeps A's key away from B's targets.
+	compactSeed(t, pool, a, 20, "complete", []byte(`{}`), &key, hash)
+	aFirst := compactSeed(t, pool, a, 40, "complete", nil, nil, hash)
+	aLast := compactSeed(t, pool, a, 80, "complete", nil, nil, hash)
+	bFirst := compactSeed(t, pool, b, 10, "complete", nil, nil, hash)
+	bMiddle := compactSeed(t, pool, b, 25, "complete", nil, nil, hash)
+	barrier := compactSeed(t, pool, b, 30, "complete", []byte(`{}`), nil, hash)
+	bLast := compactSeed(t, pool, b, 50, "complete", nil, nil, hash)
+	unchanged := make(map[string]compactSnapshot)
+	for _, id := range []string{bFirst, bMiddle, barrier, bLast} {
+		unchanged[id] = compactRead(t, pool, id)
+	}
+
+	ctx := t.Context()
+	c.NoError(pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		// Read only our fixtures from the shared test database, then run a
+		// single inheritance batch spanning both conversations.
+		aRows, err := selectCompactPrefixRows(ctx, tx, compactMissing, compactPrefixCursor{}, a.conversationID, a.batch)
+		c.NoError(err)
+		bRows, err := selectCompactPrefixRows(ctx, tx, compactMissing, compactPrefixCursor{}, b.conversationID, b.batch)
+		c.NoError(err)
+		c.Eq(2, len(aRows))
+		c.Eq(3, len(bRows))
+		var stats compactPrefixesStats
+		c.NoError(inheritCompactPrefixes(ctx, tx, append(aRows, bRows...), &stats))
+		c.Eq(int64(2), stats.converted)
+		c.Eq(int64(3), stats.skipped)
+		return nil
+	}))
+	for _, id := range []string{aFirst, aLast} {
+		s := compactRead(t, pool, id)
+		c.EqDeep(&key, s.key)
+		c.Nil(s.raw)
+	}
+	for id, before := range unchanged {
+		c.EqDeep(before, compactRead(t, pool, id))
 	}
 }
 

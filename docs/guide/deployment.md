@@ -245,14 +245,14 @@ reason, and `--force` is the acknowledgement.
 
 ### Compacting stored request prefixes
 
-Apply the prefix-parts migration before running compaction. **Every daemon
-reader and writer sharing the database must be upgraded before split writes or
-backfill.** All readers must understand split prefixes before the first writer
-starts storing them. If the upgrade also enables split writes at startup, stop
-all old daemons before starting any upgraded daemon. Upgraded daemons can stay
-online during compaction. A schema downgrade is refused while keyed stored
-prefixes exist; do not roll back by pointing an older binary at the database.
-Use a verified pre-split backup if you need to return to the older format.
+Stop every daemon sharing the database and any running compactor before
+running `rafikid migrate` through `0088`. The `0088` prefix lookup index build
+takes a `SHARE` lock on `conversations.conversation_turn` that blocks capture
+and compactor writes for the duration of the build. **Upgrade all readers
+before allowing any writer to store split prefixes or running the backfill.**
+If the same binary starts writing split prefixes at startup, replace all old
+daemon binaries before starting any upgraded daemon. Start the upgraded daemons
+after migration; they can stay online during compaction.
 
 `rafikid db compact-prefixes --dry-run` counts candidates without rewriting
 turns or reading large envelope payloads. Run `rafikid db compact-prefixes`
@@ -265,8 +265,16 @@ be several times the on-disk size. Start with a smaller batch, such as
 `--batch 1` to minimize memory use. A single large envelope still has to fit
 in memory. The command reads, reconstructs, and verifies each rewritten
 envelope and writes replacement rows and parts. Allow time and disk space
-for that work and the WAL it generates. Inheritance can also revisit older
-rows at the start of each batch in a long run with no stored envelopes.
+for that work and the WAL it generates. Writing inherited keys also rewrites
+turn rows and their index entries, even when no envelope is stored, and
+generates WAL. Inheritance can revisit older rows in each batch across long
+gaps between stored envelopes. Synthetic query plans are not a runtime
+estimate for your database: sparse candidates can require scanning many rows,
+and UUIDs that do not follow time can widen the inheritance scan. The planner
+can also choose a slower inheritance join when few candidates remain. Monitor
+compactor progress, database latency, free disk space, WAL generation, and
+replication lag (if applicable). Stop and resume the compactor if the load
+exceeds your operating limits.
 An embedded run holds a use claim for its duration, so a PostgreSQL binary
 or tuning restart must wait until compaction releases it.
 
@@ -286,6 +294,14 @@ status, envelope type (`jsonb_typeof(prefix_content)`), and key presence with a
 read-only query on a protected backup or copy. Do not share raw envelope data
 or delete, clear, or re-key the row or any part to bypass the failure. Resolve
 the underlying data issue before rerunning; a rerun skips committed keyed rows.
+
+For a schema downgrade, stop all daemons and the compactor and use
+`READ COMMITTED`. Apply the down migrations in order: `0089` if applied,
+then `0088`, then the guarded `0087`. The `0087` downgrade refuses to run
+while keyed stored envelopes exist, because older readers cannot reconstruct
+split prefixes. Do not bypass the guard or point an older binary at the
+split data. Use a verified pre-split backup if you need to return to the
+older format and the guard refuses the downgrade.
 
 Ordinary autovacuum makes dead row and TOAST space reusable without stopping
 the daemon. To return freed space to the operating system, stop every daemon
