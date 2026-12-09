@@ -378,7 +378,11 @@ func (f *fixture) messages(history []accepted) []map[string]any {
 		if a.midTurn {
 			text = midTurnPreamble + text + midTurnSuffix
 		}
-		out = append(out, map[string]any{"role": "user", "content": text})
+		var content any = text
+		if os.Getenv("FAKE_CLAUDE_PRESERVE_TEST_IMAGES") == "1" && !a.midTurn && len(a.content) > 0 && a.content[0] == '[' {
+			content = a.content
+		}
+		out = append(out, map[string]any{"role": "user", "content": content})
 	}
 	return out
 }

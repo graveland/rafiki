@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,13 +16,15 @@ import (
 	"go.graveland.dev/rafiki/pkg/slashcmd"
 )
 
+const claudeClearMarkTimeout = 5 * time.Second
+
 func isClaudeClear(text string) bool {
 	cmd, _, _ := slashcmd.Parse(text)
 	return cmd == slashcmd.Clear
 }
 
 func validClaudeClear(mode inbox.Mode, text string, attachments []inbox.Attachment) bool {
-	return mode == inbox.ModePrompt && len(attachments) == 0 && strings.TrimSpace(text) == "/clear"
+	return mode == inbox.ModePrompt && len(attachments) == 0 && text == "/clear"
 }
 
 func invalidClaudeClear(reason string) error {
@@ -84,7 +85,7 @@ func (c *Controller) deliverClaudeClear(ctx context.Context, b inbox.Batch) erro
 				return err
 			}
 			if c.clearMarker != nil {
-				markCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				markCtx, cancel := context.WithTimeout(ctx, claudeClearMarkTimeout)
 				defer cancel()
 				return c.clearMarker.MarkClearPending(markCtx, b.ChildID)
 			}

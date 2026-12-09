@@ -1499,7 +1499,7 @@ only) restarts the child on another Anthropic model, see
 any turn in flight, producing no turn of their own (`/compact`'s text is extra
 summary instructions); see `docs/reference/fundi-compaction.md`.
 
-Claude `/clear` requires an established, tracked session and a text-only prompt.
+Claude `/clear` requires an established, tracked session and a text-only prompt whose text is exactly `/clear`.
 The row ID is not a completion receipt. Verify the deployed Claude Code build
 against the [clear stream-json contract](reference/control-protocol.md#slash-commands-in-a-prompt);
 if it changes session without that witness, the daemon stops the child and

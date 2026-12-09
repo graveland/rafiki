@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
 	"time"
 
 	"github.com/multigres/testkit/assert"
@@ -165,4 +166,88 @@ func (s *activationWrites) Upsert(ctx context.Context, rec childstore.ChildRecor
 	s.tokens = append(s.tokens, rec.SessionID)
 	s.mu.Unlock()
 	return s.Store.Upsert(ctx, rec)
+}
+
+// Freeze an old snapshot inside its Upsert. Confirm the writer actually
+// excludes the concurrent adoption's upsert until the stale write completes.
+func TestClaudeRecordWriteOrdersClearAdoption(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := &Controller{st: childstore.New()}
+	const id = "c_write"
+	c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, SessionID: "A"})
+	dst := &orderedTokenWrites{started: make(chan struct{}), release: make(chan struct{})}
+	c.children = dst
+	spec := child.SpawnSpec{ChildID: id}
+	c.installChildHooks(&spec, protocol.KindClaude)
+	oldDone := make(chan error, 1)
+	go func() { oldDone <- c.writeRecord(id) }()
+	<-dst.started
+	locked := 0
+	for i := range c.claudeRecordLocks {
+		if c.claudeRecordLocks[i].TryLock() {
+			c.claudeRecordLocks[i].Unlock()
+		} else {
+			locked++
+		}
+	}
+	ck.Eq(1, locked, "stale upsert must hold the record writer lock")
+	metaDone := make(chan struct{})
+	go func() { spec.OnMeta(child.SnifferMetadata{SessionID: "B", ClearFrom: "A"}); close(metaDone) }()
+	awaitWithin(t, time.Second, "hook adopted B even while old write is blocked", func() bool { return mustSnapshot(t, c, id).SessionID == "B" })
+	if locked == 0 {
+		<-metaDone
+	} // mutant: force the stale commit to complete LAST
+	close(dst.release)
+	ck.NoError(<-oldDone)
+	<-metaDone
+	ck.Eq("B", dst.token, "stale status upsert cannot restore A on disk")
+}
+
+type orderedTokenWrites struct {
+	childstore.ChildStore
+	started, release chan struct{}
+	mu               sync.Mutex
+	token            string
+}
+
+func (s *orderedTokenWrites) Upsert(_ context.Context, rec childstore.ChildRecord) error {
+	if rec.SessionID == "A" {
+		close(s.started)
+		<-s.release
+	}
+	s.mu.Lock()
+	s.token = rec.SessionID
+	s.mu.Unlock()
+	return nil
+}
+
+func TestClaudeLateGenerationMetadataIsNotAuthority(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	const id = "c_replaced"
+	c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, SessionID: "A"})
+	old, next := child.SpawnSpec{ChildID: id}, child.SpawnSpec{ChildID: id}
+	c.installChildHooks(&old, protocol.KindClaude)
+	c.installChildHooks(&next, protocol.KindClaude)
+	old.OnMeta(child.SnifferMetadata{SessionID: "retired", ClearFrom: "A"})
+	ck.Eq("A", mustSnapshot(t, c, id).SessionID, "late old callback cannot adopt into successor")
+	next.OnMeta(child.SnifferMetadata{SessionID: "B", ClearFrom: "A"})
+	ck.Eq("B", mustSnapshot(t, c, id).SessionID, "current callback is admitted")
+}
+
+func TestClaudeEndingRefusesResetAndAdoption(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newClaudeDeliveryHarness(t, "c_ending")
+	c := h.c
+	id := "c_ending"
+	ck.NoError(c.st.Update(id, func(s *childstore.Session) { s.SessionID = "A" }))
+	spec := child.SpawnSpec{ChildID: id}
+	c.installChildHooks(&spec, protocol.KindClaude)
+	_, ok := c.claudeDeliveries.register(id, "u", "row", "/clear", nil, true)
+	ck.True(ok)
+	c.sessionIDEnded.Store(id, struct{}{})
+	ck.False(spec.OnClaudeReset("u", "A"), "ending must not claim reset")
+	ck.Empty(h.drain(), "ending must not publish receipt")
+	spec.OnMeta(child.SnifferMetadata{SessionID: "B", ClearFrom: "A"})
+	ck.Eq("A", mustSnapshot(t, c, id).SessionID, "previously granted witness cannot adopt after ending")
 }

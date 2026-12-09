@@ -565,8 +565,9 @@ class Client:
         For user and script credentials, prompt queues, steer injects into a
         running turn, and abort cancels it (blocks ignored). For fundi or claude
         credentials, prompt and steer both deliver attributed agent messages
-        as steers, and abort is refused. Claude /clear is a text-only prompt
-        for an established, tracked session; its row ID is not completion.
+        as steers, and abort is refused. Claude /clear requires exact /clear
+        text and no attachments, on an established, tracked session. Its row
+        ID is not completion.
         ``attachments`` are extra blocks
         beside the text, each ``{"image": {"mediaType": ..., "data": bytes}}``
         or a generated ContentBlock."""

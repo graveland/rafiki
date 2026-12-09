@@ -67,8 +67,8 @@ const (
 	KindDaemonRestart Kind = "daemon-restart"
 	// KindRateLimit tells a child an upstream rate limit has reset.
 	KindRateLimit Kind = "rate-limit"
-	// KindUndelivered returns messages the user sent that an interrupted turn
-	// never took into a context, so the resumed agent still sees them.
+	// KindUndelivered carries messages not confirmed in a request before
+	// interruption, preserving their individual bodies and attribution.
 	KindUndelivered Kind = "undelivered"
 	// KindContext is an injected context update the harness itself wrote
 	// (an environment change, a file-changed notice).

@@ -17,6 +17,16 @@ import (
 // the batch consumed on the spot. An error leaves every row pending.
 type DeliverFn func(ctx context.Context, b Batch) (awaitAck bool, err error)
 
+// RejectDelivery terminates an undeliverable batch without calling back into
+// Queue from DeliverFn (the child's queue lock is already held). After runs
+// only if the store committed a drop, for a diagnostic, never a receipt.
+type RejectDelivery struct {
+	Reason string
+	After  func()
+}
+
+func (e *RejectDelivery) Error() string { return e.Reason }
+
 // ValidateFn is the command-plane check that runs BEFORE a message is
 // persisted: does this child exist, and can it still be sent to.
 //
@@ -156,6 +166,17 @@ func (q *Queue) deliver(ctx context.Context, childID string, source *string, ste
 			b.Mode = ModeSteer
 		}
 		awaitAck, err := q.cfg.Deliver(ctx, b)
+		var reject *RejectDelivery
+		if errors.As(err, &reject) {
+			n, err := q.cfg.Store.Reject(ctx, b.IDs, reject.Reason)
+			if err != nil {
+				return fmt.Errorf("inbox: reject batch for %s: %w", childID, err)
+			}
+			if n > 0 && reject.After != nil {
+				reject.After()
+			}
+			continue
+		}
 		if err != nil {
 			// Stop at the first failure rather than pressing on: a later
 			// message must not overtake an earlier one that is still queued.

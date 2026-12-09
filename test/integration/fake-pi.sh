@@ -98,6 +98,9 @@ while IFS= read -r line; do
       json="${line#__emit_event:}"
       printf '%s\n' "$json"
       ;;
+    '{"type":"user"'*'"content":"__clear_capture_busy"'*)
+      sed -n '1,12p' "$FAKE_CLAUDE_CLEAR_CAPTURE"
+      ;;
     '{"type":"user"'*'"content":"__clear_capture_first"'*)
       sed -n '1,13p' "$FAKE_CLAUDE_CLEAR_CAPTURE"
       ;;
@@ -118,7 +121,12 @@ while IFS= read -r line; do
       ;;
     '{"type":"user"'*'"content":"/clear"'*)
       uuid=$(printf '%s' "$line" | sed -E 's/.*"uuid":"([^"]+)".*/\1/')
-      if [ -n "$FAKE_CLAUDE_CLEAR_CAPTURE" ]; then
+      if [ -n "$FAKE_CLAUDE_BUSY_ECHO_CAPTURE" ]; then
+        # The earlier turn settles before reset. Replace only the input UUID
+        # and the old session id to join the captured frame sequences.
+        sed -n '13p' "$FAKE_CLAUDE_CLEAR_CAPTURE"
+        sed "s/f4f23369-8afc-448e-a075-401da71ade07/$uuid/g;s/8a12cb29-c205-44f7-bac6-5efedcc56ec4/e68a8ffe-9ddf-4e60-b752-02c9bfbad3ef/g" "$FAKE_CLAUDE_BUSY_ECHO_CAPTURE"
+      elif [ -n "$FAKE_CLAUDE_CLEAR_CAPTURE" ]; then
         # Replay the observed frames unchanged except for the managed input UUID.
         sed -n '14,18p' "$FAKE_CLAUDE_CLEAR_CAPTURE" | sed "s/b5fe2371-a01d-49bf-bd77-7c98d0e0682f/$uuid/"
       else

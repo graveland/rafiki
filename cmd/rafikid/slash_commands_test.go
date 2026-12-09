@@ -79,7 +79,7 @@ func spawnFundiChild(t *testing.T, ctrl *Controller) string {
 // The same test double observes that the inbox row was accepted before capture
 // is marked. The real subprocess tells us whether the frame reached Claude.
 func TestSlashClearDeliveryAdmission(t *testing.T) {
-	for _, scenario := range []string{"valid", "mark failure", "budget refusal", "attachment", "steer", "untracked", "no session", "arguments"} {
+	for _, scenario := range []string{"valid", "mark failure", "budget refusal", "attachment", "steer", "untracked", "no session", "arguments", "whitespace"} {
 		t.Run(scenario, func(t *testing.T) {
 			ck := assert.NewAborting(t)
 			ctrl, rec, marker := slashFixture(t)
@@ -101,6 +101,8 @@ func TestSlashClearDeliveryAdmission(t *testing.T) {
 				in.Mode = inbox.ModeSteer
 			case "arguments":
 				in.Text += " extra"
+			case "whitespace":
+				in.Text = "  /clear\n"
 			case "untracked":
 				ctrl.claudeDeliveries.retireOutstanding(id)
 				ctrl.claudeDeliveries.endLaunch(id, mustSlashChild(t, ctrl, id))

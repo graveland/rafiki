@@ -3495,10 +3495,13 @@ abortable like `/compact`'s summary call. A failed or aborted refresh is
 reported and keeps the previous prompt; it never fails the clear.
 
 For a managed Claude child, `/clear` must be a direct, text-only `PROMPT`
-with no arguments, to a live tracked launch with an established, confirmed
-session. Raw `STEER` and attachment shapes are refused before queueing (Claude
-encodes prompt and steer alike). Agent-credential sends remain attributed
-messages, not commands. A budget refusal does not set the capture marker.
+whose text is exactly `/clear` (no whitespace padding or arguments), to a live
+tracked launch with an established, confirmed session. Raw `STEER` and
+attachment shapes are refused before queueing (Claude encodes prompt and steer
+alike). Claude and fundi credentials send attributed messages, not commands;
+script credentials retain plain descendant-only sends, including slash
+commands. A budget refusal does not set the capture marker. An unsupported
+legacy row is dropped with `claude_clear_refused`, not receipted.
 
 Once the row is accepted and can be enqueued to its tracked launch, the daemon
 marks `conversation.clear_pending` (migration 0049) before forwarding, so the
@@ -3512,8 +3515,11 @@ The first matching echo or reset receipts the row once, without linking it to
 another model request. An echo by itself is not a reset or success.
 
 Run `/clear` only on Claude Code builds verified to emit this sequence in
-headless stream-json. The checked-in captures cover 2.1.290 and 2.1.316; they
-do not establish a version floor or support for all later/older builds.
+headless stream-json. `clear_reset.jsonl` identifies 2.1.290; the
+echo-after-init fixture does not encode a version. Separate loopback probes of
+2.1.293, 2.1.296 and 2.1.316 observed the reset both at idle and after an earlier
+prompt or busy turn. These observations do not establish a version floor or a
+capability of untested builds.
 `--replay-user-messages` support is necessary but does not prove reset support.
 If an accepted command yields a different session without a matching witness
 (e.g. missing reset UUID, an interposed assistant, or loss of volatile delivery
@@ -3526,6 +3532,11 @@ The capture mark, inbox commit, process write, and reset are not one
 transaction. If a marked command never runs (including a dropped write, an
 abort that carries it as literal `undelivered` text, or a harness no-op), the
 flag can still label a later predecessor-less captured request `RootKindClear`.
+The marker may also be consumed by an earlier input whose predecessor-less
+request has not yet committed. Prefer a settled child with no queued work;
+process-up `idle` alone does not prove its input queue is empty. The pre-enqueue
+marker call shares the command queue’s shutdown exclusion and may delay an
+interrupt or shutdown by its database wait (deadline capped at five seconds).
 A restart cannot recover a lost reset witness from that flag or safely tell
 whether to replay an ambiguous command. Inspect the child, its session-error
 label, and history before sending another clear.

@@ -238,8 +238,8 @@ impl Client {
     /// become attributed agent messages delivered as steers, and ABORT is refused.
     /// User and script credentials keep their requested mode. An empty
     /// `message_id` means no row was queued, e.g. for a handled slash command.
-    /// Claude `/clear` requires a text-only prompt to an established, tracked
-    /// session. Its row ID does not mean the command completed.
+    /// Claude `/clear` requires exact `/clear` text with no attachments, on an
+    /// established, tracked session. Its row ID does not mean the command completed.
     pub async fn send(&self, req: &pb::SendRequest) -> Result<pb::SendResponse, Error> {
         let response: pb::SendResponse = self.unary("Send", req).await?;
         match pb::SendMode::try_from(response.effective_mode) {

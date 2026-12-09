@@ -465,7 +465,7 @@ Streaming calls retry too, with their delivery contracts spelled out:
   the send before counting idle, so they do not count idle before pickup.
   Queued fundi `/clear` and `/compact` report activity without a model turn,
   even if there is too little history to compact. A command's idle status is
-  not proof of success. Claude `/clear` requires an established tracked session and a text-only prompt. A queued Claude `/clear` reports `maintenance` then
+  not proof of success. Claude `/clear` requires an established tracked session and a text-only prompt whose text is exactly `/clear`. A queued Claude `/clear` reports `maintenance` then
   `idle` on the observed reset → new session init → empty success result
   sequence. It still returns an inbox row ID, and a delivery receipt alone
   does not settle it. Use bounded waits: missing process evidence is not a

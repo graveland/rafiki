@@ -121,7 +121,7 @@ across turns and exits only when stdin is closed (Shutdown) — matching pi.
   assistant(text "pong"), result(success). 6 lines.
 - `turn_with_tool.jsonl`: hook_started, hook_response, init, assistant(tool_use Bash),
   rate_limit_event, user(tool_result), assistant(text), result(success). 8 lines.
-- `clear_reset.jsonl`: a `/clear` mid-stream. hook_started, hook_response,
+- `clear_reset.jsonl`: `/clear` in the same stream, after the previous result. hook_started, hook_response,
   init(session A), status/commands_changed/thinking_tokens, assistant(thinking),
   assistant(text "one"), rate_limit_event, result(success), **conversation_reset**
   (session A), hook_started, hook_response, init(session B), result(success, empty),
@@ -132,6 +132,16 @@ across turns and exits only when stdin is closed (Shutdown) — matching pi.
   `TestClaudeClearCapturedState` replays the scrubbed fixture; the mounted
   `TestSlashClearCapturedReplay` substitutes only the generated wire input UUID
   and runs the frame sequence through both process transports.
+- `clear_reset_echo.jsonl`: an echo-after-init variant with the input UUID on
+  the zero-turn result. The fixture does not encode a binary version.
+
+Loopback probes of 2.1.293, 2.1.296 and 2.1.316 also observed a reset after
+an adjacent prompt, a blocked provider request and a blocked tool. In those
+runs `/clear` did not reach the model: the prior main-thread result preceded
+reset. These are observed schedules, not a version floor or a general idle
+barrier. The capture marker is a separate database operation and does not
+identify which request can consume it.
+
 
 ## Plan refinements surfaced by this capture (apply during implementation)
 

@@ -533,7 +533,10 @@ func (c *Child) Send(frame []byte) error {
 
 // SendBeforeEnqueue runs before only once the frame can enter this instance's
 // queue, and does not enqueue it if before fails. The callback must be bounded
-// and must not call the Child. Success is queue acceptance, not a pipe receipt.
+// and must not acquire Child.mu (Metadata uses only metaMu). Keeping the
+// slot and shutdown exclusion through the callback means a bounded store
+// wait also delays Shutdown and Interrupt. Success is queue acceptance, not
+// a pipe receipt.
 func (c *Child) SendBeforeEnqueue(frame []byte, before func() error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
