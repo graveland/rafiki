@@ -142,8 +142,8 @@ func TestClaudeClearBlockedCaptureStoreBoundsInterrupt(t *testing.T) {
 	interrupt := make(chan error, 1)
 	go func() { interrupt <- ch.Interrupt() }()
 	select {
-	case <-interrupt:
-		t.Fatal("interrupt overtook the reserved enqueue")
+	case err := <-interrupt:
+		t.Fatalf("interrupt overtook the reserved enqueue: err=%v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 	select {
