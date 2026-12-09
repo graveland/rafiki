@@ -812,6 +812,11 @@ pub struct SendResponse {
     /// One summary per step, in order: never a step's output, except echo.
     #[prost(message, repeated, tag = "2")]
     pub steps: ::prost::alloc::vec::Vec<StepSummary>,
+    /// The mode the daemon applied. Agent messages use STEER for both PROMPT and
+    /// STEER requests. A client that receives SEND_MODE_UNSPECIFIED (an older
+    /// daemon) uses the mode it requested.
+    #[prost(enumeration = "SendMode", tag = "3")]
+    pub effective_mode: i32,
 }
 /// Report publishes progress from a script child to its parent's event buffer,
 /// where it coalesces and defers exactly like a subagent settle

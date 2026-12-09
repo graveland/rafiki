@@ -202,6 +202,10 @@ message SendResponse {
   string message_id = 1;
   // One summary per step, in order: never a step's output, except echo.
   repeated StepSummary steps = 2;
+  // The mode the daemon applied. Agent messages use STEER for both PROMPT and
+  // STEER requests. A client that receives SEND_MODE_UNSPECIFIED (an older
+  // daemon) uses the mode it requested.
+  SendMode effective_mode = 3;
 }
 
 // ─── Script children (Report / Receive / SetResult) ─────────────────────────

@@ -497,6 +497,7 @@ class SendRequest:
 class SendResponse:
     message_id: str = ""
     steps: list[StepSummary] = dataclasses.field(default_factory=list)
+    effective_mode: str = "SEND_MODE_UNSPECIFIED"
 
     def to_dict(self) -> dict:
         out = {}
@@ -504,6 +505,8 @@ class SendResponse:
             out["messageId"] = self.message_id
         if self.steps:
             out["steps"] = [x.to_dict() for x in self.steps]
+        if self.effective_mode != "SEND_MODE_UNSPECIFIED":
+            out["effectiveMode"] = self.effective_mode
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SendResponse":
@@ -514,6 +517,9 @@ class SendResponse:
         _v = _d.get("steps")
         if _v is not None:
             obj.steps = [StepSummary.from_dict(x) for x in _v]
+        _v = _d.get("effectiveMode")
+        if _v is not None:
+            obj.effective_mode = _v
         return obj
 
 @dataclasses.dataclass
