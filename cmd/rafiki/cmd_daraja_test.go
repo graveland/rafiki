@@ -233,11 +233,23 @@ while read -r line; do :; done
 	}
 	srv := daraja.NewServer(host)
 	_, handler := srv.Routes()
-	c.NoError(runDarajaConnectLoop(host, srv, daraja.ConnectOptions{
-		Addr:    strings.TrimPrefix(httpSrv.URL, "https://"),
-		PinCert: fmt.Sprintf("%x", sha256.Sum256(httpSrv.Certificate().Raw)),
-		ChildID: "c-retired", Credential: "retired", Handler: handler,
-	}))
+	// The loop takes no context, so a refusal that stopped being terminal would
+	// retry until go test's own timeout. Running it beside a deadline turns that
+	// regression into a failure naming the cause.
+	loopErr := make(chan error, 1)
+	go func() {
+		loopErr <- runDarajaConnectLoop(host, srv, daraja.ConnectOptions{
+			Addr:    strings.TrimPrefix(httpSrv.URL, "https://"),
+			PinCert: fmt.Sprintf("%x", sha256.Sum256(httpSrv.Certificate().Raw)),
+			ChildID: "c-retired", Credential: "retired", Handler: handler,
+		})
+	}()
+	select {
+	case err := <-loopErr:
+		c.NoError(err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("connect loop kept running after a terminal refusal")
+	}
 	c.True(refused.Load(), "the daemon did not receive the reconnect request")
 	// A refusal deliberately shuts down the host. Done, not Exited, marks
 	// completion; Exited is reserved for an unsolicited subprocess exit.
