@@ -61,9 +61,10 @@ import (
 type captureUpstream struct {
 	srv *httptest.Server
 
-	mu     sync.Mutex
-	bodies [][]byte
-	gates  map[int]chan struct{}
+	mu          sync.Mutex
+	bodies      [][]byte
+	gates       map[int]chan struct{}
+	finishGates map[int]chan struct{}
 	// arrived receives the index of each request as it reaches the handler, so
 	// a test waits on the REQUEST, never on a clock.
 	arrived chan int
@@ -71,7 +72,9 @@ type captureUpstream struct {
 
 func newCaptureUpstream(t *testing.T) *captureUpstream {
 	t.Helper()
-	u := &captureUpstream{gates: map[int]chan struct{}{}, arrived: make(chan int, 16)}
+	u := &captureUpstream{
+		gates: map[int]chan struct{}{}, finishGates: map[int]chan struct{}{}, arrived: make(chan int, 16),
+	}
 	u.srv = httptest.NewServer(http.HandlerFunc(u.serve))
 	t.Cleanup(u.srv.Close)
 	return u
@@ -85,6 +88,16 @@ func (u *captureUpstream) gate(n int) chan struct{} {
 		u.gates[n] = make(chan struct{})
 	}
 	return u.gates[n]
+}
+
+// holdCompletion lets the first assistant frame reach the daemon before the
+// upstream sends the turn terminator. Install it before sending request n.
+func (u *captureUpstream) holdCompletion(n int) chan struct{} {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	gate := make(chan struct{})
+	u.finishGates[n] = gate
+	return gate
 }
 
 // body returns the request body the upstream received for request n.
@@ -127,26 +140,38 @@ func (u *captureUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	u.mu.Lock()
 	n := len(u.bodies)
 	u.bodies = append(u.bodies, raw)
-	gate := u.gates[n]
+	gate, finish := u.gates[n], u.finishGates[n]
 	u.mu.Unlock()
 	u.arrived <- n
 	if gate != nil {
-		<-gate
+		select {
+		case <-gate:
+		case <-r.Context().Done():
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.WriteHeader(http.StatusOK)
+	const blockStop = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
 	for _, ev := range []string{
 		`event: message_start` + "\n" + `data: {"type":"message_start","message":{"id":"msg_capture_` + fmt.Sprint(n) + `","type":"message","role":"assistant","model":"claude-haiku-4-5","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}` + "\n\n",
 		`event: content_block_start` + "\n" + `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n",
 		`event: content_block_delta` + "\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}` + "\n\n",
-		`event: content_block_stop` + "\n" + `data: {"type":"content_block_stop","index":0}` + "\n\n",
+		blockStop,
 		`event: message_delta` + "\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}` + "\n\n",
 		`event: message_stop` + "\n" + `data: {"type":"message_stop"}` + "\n\n",
 	} {
 		_, _ = w.Write([]byte(ev))
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
+		}
+		if ev == blockStop && finish != nil {
+			select {
+			case <-finish:
+			case <-r.Context().Done():
+				return
+			}
 		}
 	}
 }
@@ -345,6 +370,7 @@ func TestClaudeDeliveryCaptureCarriesTheMessageID(t *testing.T) {
 
 	up := newCaptureUpstream(t)
 	firstGate := up.gate(0)
+	finish := up.holdCompletion(0)
 
 	d, _ := claudeDeliveryDaemon(t,
 		"RAFIKI_PROVIDERS="+writeAnthropicBaseProviders(t, up.srv.URL),
@@ -364,6 +390,7 @@ func TestClaudeDeliveryCaptureCarriesTheMessageID(t *testing.T) {
 	c.EqDeep(0, len(childUserTexts(stream, childID)), "a transcript row was published while the capture was still blocked")
 
 	close(firstGate)
+	finishBoundClaudeCapture(t, stream, 0, childID, finish)
 	published := stream.waitEvent(t, userMessageMatching(childID, func(s string) bool {
 		return strings.TrimSpace(s) == prompt
 	}), 60*time.Second)
@@ -394,6 +421,7 @@ func TestClaudeDeliveryCaptureTwoIdenticalSendsLinkInOrder(t *testing.T) {
 	up := newCaptureUpstream(t)
 	firstGate := up.gate(0)
 	secondGate := up.gate(1)
+	firstFinish, secondFinish := up.holdCompletion(0), up.holdCompletion(1)
 
 	d, _ := claudeDeliveryDaemon(t,
 		"RAFIKI_PROVIDERS="+writeAnthropicBaseProviders(t, up.srv.URL),
@@ -410,6 +438,7 @@ func TestClaudeDeliveryCaptureTwoIdenticalSendsLinkInOrder(t *testing.T) {
 	stream.waitEvent(t, deliveredEvent(childID, firstRow), 60*time.Second)
 	up.expectRequest(t, 0)
 	close(firstGate)
+	finishBoundClaudeCapture(t, stream, 0, childID, firstFinish)
 	first := stream.waitEvent(t, userMessageMatching(childID, func(s string) bool {
 		return strings.Contains(s, prompt)
 	}), 60*time.Second)
@@ -417,16 +446,17 @@ func TestClaudeDeliveryCaptureTwoIdenticalSendsLinkInOrder(t *testing.T) {
 
 	// BARRIER: the child must be idle again before the second send, or the
 	// fixture wraps it as a mid-turn message and the second turn is not a turn.
-	waitClaudeCaptureIdle(t, stream, 0, childID)
+	settled := waitClaudeCaptureIdle(t, stream, 0, childID)
 
 	secondRow := sendPromptRow(t, client, childID, prompt)
 	stream.waitEvent(t, deliveredEvent(childID, secondRow), 60*time.Second)
 	up.expectRequest(t, 1)
 	close(secondGate)
-	second := stream.waitEvent(t, func(ev *rafikiv1.Event) bool {
-		return ev.GetChildId() == childID && ev.GetUserMessage() != nil &&
-			ev.GetUserMessage().GetMessageId() == secondRow
-	}, 60*time.Second)
+	bound := finishBoundClaudeCapture(t, stream, settled, childID, secondFinish)
+	second, _ := stream.waitEventAfter(t, bound, userMessageMatching(childID, func(string) bool {
+		return true
+	}), 60*time.Second)
+	c.Eq(secondRow, second.GetUserMessage().GetMessageId(), "the second captured message names the second send")
 	c.StrContains(eventText(second), prompt, "the second captured row keeps the user's words")
 	c.NotEq(firstRow, secondRow, "the two sends are distinct inbox rows")
 
@@ -440,6 +470,18 @@ func TestClaudeDeliveryCaptureTwoIdenticalSendsLinkInOrder(t *testing.T) {
 	}
 	stream.mu.Unlock()
 	c.EqDeep([]string{firstRow, secondRow}, ids, "captured user messages name the two sends in send order")
+}
+
+// finishBoundClaudeCapture waits for the daemon to process the fixture's first
+// assistant frame. For these turns that frame alone drives the streaming
+// transition, after the stdout hook binds the accepted delivery to its response
+// id. A receipt alone only proves acceptance. Leave completion blocked until
+// binding so the strict link tests exercise the bind-first path.
+func finishBoundClaudeCapture(t *testing.T, stream *eventStream, from int, childID string, gate chan struct{}) int {
+	t.Helper()
+	_, next := stream.waitEventAfter(t, from, agentStatusEvent(childID, "streaming"), 60*time.Second)
+	close(gate)
+	return next
 }
 
 // waitClaudeCaptureIdle waits for a complete turn, not just any idle event:

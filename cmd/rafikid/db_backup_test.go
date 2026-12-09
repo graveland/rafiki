@@ -808,7 +808,7 @@ func TestDbCmdHasItsVerbs(t *testing.T) {
 		got[sub.Name()] = true
 	}
 	c := assert.NewAborting(t)
-	want := []string{"psql", "backup", "restore", "memory-reentry"}
+	want := []string{"psql", "backup", "restore", "memory-reentry", "compact-prefixes"}
 	for _, verb := range want {
 		c.True(got[verb], "db must register %q, got: %v", verb, got)
 	}
