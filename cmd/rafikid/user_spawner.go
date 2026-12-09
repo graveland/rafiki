@@ -20,12 +20,10 @@ import (
 // is one refactor away from being a tool argument, and a tool argument is
 // produced by an LLM that can be prompt-injected.
 //
-// Unlike controllerSpawner there is no lineage to read, so the verbs that
-// consult IsDescendant here consult nothing: rafiki has no per-user ownership
-// filter to reuse, and this surface has the daemon's existing single-operator
-// posture. When ownership filtering arrives it lands in THIS type as a
-// predicate over childstore.Snapshot — owner_user_id is already a column on
-// conversations.child.
+// List, View, Send, Kill, SetBudget and SetRouting apply the Control owner
+// guard (connect_ownerguard.go) for a non-admin user, so this surface and
+// Connect refuse the same targets with the same error. An admin user keeps
+// unrestricted authority.
 type userSpawner struct {
 	c     *Controller
 	owner users.Identity
@@ -46,18 +44,47 @@ func newUserSpawner(c *Controller, owner users.Identity) *userSpawner {
 	return &userSpawner{c: c, owner: owner}
 }
 
-// List reports every child the daemon knows, at absolute depth rather than
-// hops from a binding: an MCP caller is not a node in the tree, so "hops from
-// me" is undefined, while "depth in the daemon's forest" renders the same
-// nesting `rafiki list` shows.
+// ownerGuard binds the caller exactly as Control binds a user credential
+// (Controller.ownerGuardFor): nil for an admin, otherwise a guard on the
+// user's id. A non-admin identity with an empty user id gets a guard that
+// owns nothing, never the admin's unrestricted authority.
+func (s *userSpawner) ownerGuard() connectapi.OwnerGuard {
+	if s.owner.IsAdmin {
+		return nil
+	}
+	return ownerGuard{c: s.c, userID: s.owner.UserID}
+}
+
+// authorizeTarget runs before any target-dependent validation or effect, so a
+// non-admin caller learns nothing about an id it does not own: a foreign, an
+// unknown and an unowned id all get the owner guard's one refusal.
+func (s *userSpawner) authorizeTarget(childID string) error {
+	if childID == "" {
+		return errors.New("agent id is required")
+	}
+	if g := s.ownerGuard(); g != nil {
+		return g.Authorize(childID)
+	}
+	return nil
+}
+
+// List reports the children the caller may see (every child for an admin,
+// owned children for anyone else) at absolute depth rather than hops from a
+// binding: an MCP caller is not a node in the tree, so "hops from me" is
+// undefined, while "depth in the daemon's forest" renders the same nesting
+// `rafiki list` shows.
 //
-// opts.Scope is ignored: a user already sees every agent it may, so owner
-// scope adds nothing to this list, and InSubtree stays nil because "in your
-// subtree" is meaningless for a caller with no position in the tree.
+// opts.Scope is ignored: owner scope adds nothing to a user's list, and
+// InSubtree stays nil because "in your subtree" is meaningless for a caller
+// with no position in the tree.
 func (s *userSpawner) List(context.Context, tools.ListOpts) ([]tools.AgentInfo, error) {
 	snaps := s.c.st.List()
 	out := make([]tools.AgentInfo, 0, len(snaps))
+	g := s.ownerGuard()
 	for _, snap := range snaps {
+		if g != nil && !g.Owns(snap.ChildID) {
+			continue
+		}
 		out = append(out, snapshotInfo(snap, s.c.st.AbsoluteDepth(snap.ChildID)))
 	}
 	sortAgents(out)
@@ -105,11 +132,11 @@ func (s *userSpawner) Spawn(ctx context.Context, spec tools.SpawnSpec) (tools.Ag
 
 // View renders one agent's transcript for a user credential: the same paging
 // surface the agent face has (a caller passing before= and having it ignored
-// would be the silent dead end the modes exist to remove). The registered check
-// runs FIRST, before any load, render or cursor parse.
+// would be the silent dead end the modes exist to remove). The target guard
+// and the registered check run FIRST, before any load, render or cursor parse.
 func (s *userSpawner) View(_ context.Context, spec tools.ViewSpec) (string, error) {
-	if spec.ChildID == "" {
-		return "", errors.New("agent id is required")
+	if err := s.authorizeTarget(spec.ChildID); err != nil {
+		return "", err
 	}
 	if _, ok := s.c.st.Get(spec.ChildID); !ok {
 		return "", fmt.Errorf("agent %s is not registered", spec.ChildID)
@@ -118,8 +145,8 @@ func (s *userSpawner) View(_ context.Context, spec tools.ViewSpec) (string, erro
 }
 
 func (s *userSpawner) Send(ctx context.Context, spec tools.SendSpec) (tools.SendResult, error) {
-	if spec.ChildID == "" {
-		return tools.SendResult{}, errors.New("agent id is required")
+	if err := s.authorizeTarget(spec.ChildID); err != nil {
+		return tools.SendResult{}, err
 	}
 	if spec.Message == "" {
 		return tools.SendResult{}, errors.New("message is required")
@@ -149,8 +176,8 @@ func (s *userSpawner) Send(ctx context.Context, spec tools.SendSpec) (tools.Send
 // is owned by the killer's own user (notifyMCPSettled compares), so a caller
 // killing another user's agent silences nothing.
 func (s *userSpawner) Kill(ctx context.Context, childID string) error {
-	if childID == "" {
-		return errors.New("agent id is required")
+	if err := s.authorizeTarget(childID); err != nil {
+		return err
 	}
 	if _, ok := s.c.st.Get(childID); !ok {
 		return fmt.Errorf("agent %s is not registered", childID)
@@ -178,8 +205,8 @@ func (s *userSpawner) Kill(ctx context.Context, childID string) error {
 // it, and the caller is told to go through that agent (or the top-level root
 // of the subtree) instead.
 func (s *userSpawner) SetBudget(ctx context.Context, childID string, change protocol.BudgetChange) error {
-	if childID == "" {
-		return errors.New("agent id is required")
+	if err := s.authorizeTarget(childID); err != nil {
+		return err
 	}
 	if parent, ok := s.c.st.ParentOf(childID); ok && parent != "" {
 		return fmt.Errorf(
@@ -189,16 +216,14 @@ func (s *userSpawner) SetBudget(ctx context.Context, childID string, change prot
 	return s.c.SetChildBudgetAsOperator(ctx, childID, change)
 }
 
-// SetRouting steers any child's routing with OPERATOR authority: a user-bound
-// spawner answers to an authenticated user (or the socket's nil identity),
-// the same identity that reaches Controller.SetChildRoutingAsOperator through
-// the Connect SetRouting RPC. Unlike SetBudget there is no top-level
-// restriction — a steering spec is a global serving property, not the
-// spawning agent's, so an operator may re-route a child at any depth. The
-// empty-id guard matches every other steering verb.
+// SetRouting steers a child's routing with OPERATOR authority, within the
+// same owner scope Connect's SetRouting applies to a non-admin user. Unlike
+// SetBudget there is no top-level restriction: a steering spec is a global
+// serving property, not the spawning agent's, so an owned child at any depth
+// is eligible.
 func (s *userSpawner) SetRouting(ctx context.Context, childID, spec string) (string, error) {
-	if childID == "" {
-		return "", errors.New("agent id is required")
+	if err := s.authorizeTarget(childID); err != nil {
+		return "", err
 	}
 	return s.c.SetChildRoutingAsOperator(ctx, childID, spec)
 }

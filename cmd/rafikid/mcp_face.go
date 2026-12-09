@@ -956,9 +956,10 @@ const mcpSearchScopeStart = "Results are scoped to conversations you own"
 // surface. The blueprint texts are written for a fundi child, which has a
 // native task tool of its own and a live notification channel; an MCP client
 // has neither, and the agent verbs are scoped differently here — a user
-// credential lists the whole daemon, a spawned agent its own subtree with
-// scope="owner" available. Composed from the blueprints' own descriptions at
-// init so the shared text cannot drift from the fundi surface.
+// credential lists its user's agents (an admin the whole daemon), a spawned
+// agent its own subtree with scope="owner" available. Composed from the
+// blueprints' own descriptions at init so the shared text cannot drift from
+// the fundi surface.
 var mcpToolDescriptions = func() map[string]string {
 	spawn := &tools.AgentSpawnBlueprint{}
 	taskAdd := &tools.TaskAddBlueprint{}
@@ -1003,7 +1004,8 @@ var mcpToolDescriptions = func() map[string]string {
 		"agent_spawn": mcpSpawnPrefix + "\n\n" + spawnText + "\n\n" + mcpNotificationNote,
 		"agent_list": mcpSurfacePrefix + "Lists agents, each with its id, name, model, " +
 			"current status, working directory and assigned task handle. A user credential " +
-			"lists every agent the daemon knows; a spawned agent lists its own subtree by " +
+			"lists the agents its user owns (an admin lists every agent the daemon knows); " +
+			"a spawned agent lists its own subtree by " +
 			"default, and scope=\"owner\" adds every other agent its owner owns, marked " +
 			"read-only — those you can read (agent_view, conversation_export) but not steer. " +
 			"Use it before agent_send or agent_kill to find the id you mean, or to look " +

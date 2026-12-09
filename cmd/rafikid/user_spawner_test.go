@@ -12,6 +12,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/users"
 
+	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 )
 
@@ -19,7 +20,7 @@ import (
 // the same principle as spawnerFixture: the authority checks must be
 // observable against STORED state, with no live child.
 //
-//	a_top
+//	a_top     (owned by u_1; b_mid and c_leaf inherit it through the parent walk)
 //	 └── b_mid
 //	      └── c_leaf
 func userSpawnerFixture(t *testing.T) *Controller {
@@ -27,19 +28,136 @@ func userSpawnerFixture(t *testing.T) *Controller {
 	c := &Controller{st: childstore.New(), cm: newChildManager()}
 	insert := func(id, parent string) {
 		labels := map[string]string{}
+		owner := ""
 		if parent != "" {
 			labels[childstore.LabelParent] = parent
 			labels[childstore.LabelRoot] = "a_top"
+		} else {
+			owner = "u_1"
 		}
 		c.st.Insert(&childstore.Session{
 			ChildID: id, Status: protocol.StatusIdle, Labels: labels,
-			StartedAt: time.Now(), Kind: protocol.KindFundi,
+			StartedAt: time.Now(), Kind: protocol.KindFundi, OwnerUserID: owner,
 		})
 	}
 	insert("a_top", "")
 	insert("b_mid", "a_top")
 	insert("c_leaf", "b_mid")
 	return c
+}
+
+// ownerScopeFixture extends userSpawnerFixture with a top-level agent owned by
+// another user (z_other) and one whose lineage has no owner at all
+// (n_unowned, the anonymous unix-socket spawn shape).
+func ownerScopeFixture(t *testing.T) *Controller {
+	t.Helper()
+	c := userSpawnerFixture(t)
+	c.st.Insert(&childstore.Session{
+		ChildID: "z_other", Status: protocol.StatusIdle, StartedAt: time.Now(),
+		Kind: protocol.KindFundi, OwnerUserID: "u_2", Labels: map[string]string{},
+	})
+	c.st.Insert(&childstore.Session{
+		ChildID: "n_unowned", Status: protocol.StatusIdle, StartedAt: time.Now(),
+		Kind: protocol.KindFundi, Labels: map[string]string{},
+	})
+	return c
+}
+
+func listIDs(t *testing.T, sp *userSpawner) []string {
+	t.Helper()
+	kids, err := sp.List(context.Background(), tools.ListOpts{})
+	assert.NewAborting(t).NoError(err)
+	ids := make([]string, 0, len(kids))
+	for _, k := range kids {
+		ids = append(ids, k.ChildID)
+	}
+	return ids
+}
+
+// A non-admin user lists exactly the agents its user owns, including a
+// descendant that inherits the owner through its parent; an admin lists every
+// agent; a user identity with an empty user id lists nothing.
+func TestUserSpawnerListFiltersByOwner(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := ownerScopeFixture(t)
+	ck.EqDeep([]string{"a_top", "b_mid", "c_leaf"}, listIDs(t, newUserSpawner(c, users.Identity{UserID: "u_1"})))
+	ck.EqDeep([]string{"z_other"}, listIDs(t, newUserSpawner(c, users.Identity{UserID: "u_2"})))
+	ck.Len(listIDs(t, newUserSpawner(c, users.Identity{UserID: "u_admin", IsAdmin: true})), 5)
+	ck.Empty(listIDs(t, newUserSpawner(c, users.Identity{})))
+}
+
+// userSpawnerTargetVerbs runs every target-taking verb against one id and
+// returns the errors in a fixed order.
+func userSpawnerTargetVerbs(sp *userSpawner, id string) map[string]error {
+	ctx := context.Background()
+	_, viewErr := sp.View(ctx, tools.ViewSpec{ChildID: id})
+	_, sendErr := sp.Send(ctx, tools.SendSpec{ChildID: id, Message: "probe"})
+	_, routeErr := sp.SetRouting(ctx, id, "sort=price")
+	return map[string]error{
+		"View":       viewErr,
+		"Send":       sendErr,
+		"Kill":       sp.Kill(ctx, id),
+		"SetBudget":  sp.SetBudget(ctx, id, maxCostChange(7)),
+		"SetRouting": routeErr,
+	}
+}
+
+// A non-admin user is refused a foreign, an unknown and an unowned target with
+// the Connect owner guard's own error, so the three are indistinguishable
+// apart from the id the caller named. The refusal comes before any effect: the
+// foreign agent's budget is untouched.
+func TestUserSpawnerOwnerGuardRefusesForeignUnknownUnowned(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := ownerScopeFixture(t)
+	sp := newUserSpawner(c, users.Identity{UserID: "u_1"})
+	for _, id := range []string{"z_other", "c_missing", "n_unowned"} {
+		want := ownerGuard{c: c, userID: "u_1"}.Authorize(id)
+		ck.Require().Error(want)
+		for verb, err := range userSpawnerTargetVerbs(sp, id) {
+			ck.Require().Error(err, "%s(%s) must refuse", verb, id)
+			ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%s(%s) code", verb, id)
+			ck.Eq(want.Error(), err.Error(), "%s(%s) must answer the Connect owner guard's refusal", verb, id)
+			ck.Eq(
+				strings.ReplaceAll(want.Error(), id, "<id>"),
+				strings.ReplaceAll(ownerGuard{c: c, userID: "u_1"}.Authorize("z_other").Error(), "z_other", "<id>"),
+				"%s(%s) must read exactly like a foreign id", verb, id)
+		}
+	}
+	snap, _ := c.st.Get("z_other")
+	ck.Eq(0.0, snap.MaxCost, "a refused SetBudget must not change the foreign agent")
+}
+
+// A user identity with an empty user id owns nothing: it is refused even an
+// agent of the daemon's only user, with the same refusal.
+func TestUserSpawnerEmptyUserIDOwnsNothing(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := ownerScopeFixture(t)
+	sp := newUserSpawner(c, users.Identity{})
+	for _, id := range []string{"a_top", "n_unowned"} {
+		want := ownerGuard{c: c, userID: ""}.Authorize(id)
+		for verb, err := range userSpawnerTargetVerbs(sp, id) {
+			ck.Require().Error(err, "%s(%s) must refuse", verb, id)
+			ck.Eq(want.Error(), err.Error(), "%s(%s)", verb, id)
+		}
+	}
+}
+
+// An admin is not owner-scoped: it acts on a foreign and an unowned agent.
+func TestUserSpawnerAdminActsOnEveryAgent(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := ownerScopeFixture(t)
+	sp := newUserSpawner(c, users.Identity{UserID: "u_admin", IsAdmin: true})
+	ctx := context.Background()
+	for _, id := range []string{"z_other", "n_unowned"} {
+		ck.NoError(sp.SetBudget(ctx, id, maxCostChange(9)), "admin SetBudget(%s)", id)
+		snap, _ := c.st.Get(id)
+		ck.Eq(9.0, snap.MaxCost, "admin SetBudget(%s) must apply", id)
+		for verb, err := range userSpawnerTargetVerbs(sp, id) {
+			if err != nil {
+				ck.NotStrContains(err.Error(), "not owned by you", "admin %s(%s) must not be owner-guarded", verb, id)
+			}
+		}
+	}
 }
 
 // A parented child's budget belongs to the agent that spawned it, at ANY
@@ -98,7 +216,7 @@ func TestUserSpawnerListToleratesIndeterminateDepth(t *testing.T) {
 		prev = id
 	}
 
-	sp := newUserSpawner(c, users.Identity{UserID: "u_1", Username: "op"})
+	sp := newUserSpawner(c, users.Identity{UserID: "u_1", Username: "op", IsAdmin: true})
 	kids, err := sp.List(context.Background(), tools.ListOpts{})
 	ck.Require().NoError(err)
 	var deep, shallow *tools.AgentInfo
@@ -185,7 +303,7 @@ func TestUserSpawnerSpawnRefusesTaskAtSpawn(t *testing.T) {
 }
 
 func TestUserSpawnerViewSendKillRejectUnknownChild(t *testing.T) {
-	sp := newUserSpawner(userSpawnerFixture(t), users.Identity{UserID: "u_1", Username: "op"})
+	sp := newUserSpawner(userSpawnerFixture(t), users.Identity{UserID: "u_1", Username: "op", IsAdmin: true})
 	ctx := context.Background()
 
 	if _, err := sp.View(ctx, tools.ViewSpec{ChildID: "c_missing"}); err == nil || !strings.Contains(err.Error(), "is not registered") {

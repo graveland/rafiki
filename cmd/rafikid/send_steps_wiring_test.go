@@ -14,6 +14,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/users"
 )
 
 func ssWiringPool(t *testing.T, executors ...string) *ssFakePool {
@@ -51,7 +52,7 @@ func TestSendStepsUserSpawnerRefusesSenderSteps(t *testing.T) {
 	c := assert.NewCollecting(t)
 	pool := ssWiringPool(t, "e-target")
 	snaps := map[string]childstore.Snapshot{"c_mine": ssFundi("/w", "e-target", "")}
-	sp := &userSpawner{c: spawnerFixture(t), runner: ssRunner(pool, snaps)}
+	sp := &userSpawner{c: spawnerFixture(t), owner: users.Identity{IsAdmin: true}, runner: ssRunner(pool, snaps)}
 
 	_, err := sp.Send(context.Background(), tools.SendSpec{
 		ChildID: "c_mine", Message: "hi",
