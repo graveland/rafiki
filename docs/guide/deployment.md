@@ -270,9 +270,10 @@ turn rows and their index entries, even when no envelope is stored, and
 generates WAL. Inheritance can revisit older rows in each batch across long
 gaps between stored envelopes. Synthetic query plans are not a runtime
 estimate for your database: sparse candidates can require scanning many rows,
-and UUIDs that do not follow time can widen the inheritance scan. The planner
-can also choose a slower inheritance join when few candidates remain. Monitor
-compactor progress, database latency, free disk space, WAL generation, and
+and UUIDs that do not follow time can widen the inheritance scan. The
+compactor resolves predecessors in a chronological pass per batch before
+joining eligible keys to the rows it updates. Monitor compactor progress,
+database latency, free disk space, WAL generation, and
 replication lag (if applicable). Stop and resume the compactor if the load
 exceeds your operating limits.
 An embedded run holds a use claim for its duration, so a PostgreSQL binary

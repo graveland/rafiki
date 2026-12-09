@@ -301,6 +301,10 @@ const updateCompactEnvelope = `UPDATE conversations.conversation_turn
 // batch's time range, then merge in any stored envelopes in the range. Each
 // selected turn inherits from the nearest stored envelope, even when that
 // envelope cannot supply a key. Include timestamp ties and sort by turn ID.
+// Each numbered run starts with its stored envelope, except run zero, whose
+// first row has no stored status or key. Carry that first row's fields through
+// the run with a window. Materialize the eligible writes so the planner cannot
+// probe the update target while matching predecessors.
 const updateCompactMissing = `WITH targets AS MATERIALIZED (
 	SELECT t.id, t.created_at, t.conversation_id, t.prefix_hash, t.xmin AS version
 	FROM unnest($1::uuid[], $2::timestamptz[]) k(id, created_at)
@@ -324,17 +328,25 @@ const updateCompactMissing = `WITH targets AS MATERIALIZED (
 ), timeline AS (
 	SELECT *, count(*) FILTER (WHERE stored) OVER (PARTITION BY conversation_id ORDER BY created_at, id) AS envelope_number
 	FROM (
-		SELECT conversation_id, id, created_at, prefix_hash, status, prefix_key, true AS stored FROM envelopes
+		SELECT conversation_id, id, created_at, prefix_hash, status, prefix_key, true AS stored, NULL::xid AS version FROM envelopes
 		UNION ALL
-		SELECT conversation_id, id, created_at, prefix_hash, NULL, NULL, false FROM targets
+		SELECT conversation_id, id, created_at, prefix_hash, NULL, NULL, false, version FROM targets
 	) events
-) UPDATE conversations.conversation_turn t SET prefix_key = p.prefix_key
-	FROM targets k JOIN timeline m USING (id, created_at)
-	JOIN timeline p ON p.conversation_id = m.conversation_id AND p.envelope_number = m.envelope_number
-	WHERE t.id = k.id AND t.created_at = k.created_at AND t.xmin = k.version
-	AND t.status = 'complete' AND t.prefix_key IS NULL AND t.prefix_content IS NULL
-	AND NOT m.stored AND p.stored AND p.status = 'complete' AND p.prefix_key IS NOT NULL
-	AND p.prefix_hash = t.prefix_hash`
+), predecessors AS (
+	SELECT id, created_at, version, prefix_hash, stored,
+		first_value(status) OVER run AS predecessor_status,
+		first_value(prefix_key) OVER run AS predecessor_key,
+		first_value(prefix_hash) OVER run AS predecessor_hash
+	FROM timeline
+	WINDOW run AS (PARTITION BY conversation_id, envelope_number ORDER BY created_at, id)
+), writes AS MATERIALIZED (
+	SELECT id, created_at, version, predecessor_key FROM predecessors
+	WHERE NOT stored AND predecessor_status = 'complete' AND predecessor_key IS NOT NULL
+	AND predecessor_hash = prefix_hash
+) UPDATE conversations.conversation_turn t SET prefix_key = w.predecessor_key
+	FROM writes w
+	WHERE t.id = w.id AND t.created_at = w.created_at AND t.xmin = w.version
+	AND t.status = 'complete' AND t.prefix_key IS NULL AND t.prefix_content IS NULL`
 
 func inheritCompactPrefixes(ctx context.Context, tx pgx.Tx, rows []compactPrefixRow, stats *compactPrefixesStats) error {
 	ids, times := compactPrefixKeys(rows)

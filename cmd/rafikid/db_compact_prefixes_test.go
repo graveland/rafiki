@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 
@@ -587,6 +589,75 @@ func TestCompactPrefixesMissingIsolatesInterleavedConversations(t *testing.T) {
 	for id, before := range unchanged {
 		c.EqDeep(before, compactRead(t, pool, id))
 	}
+}
+
+func TestCompactPrefixesSparseGenericPlanBoundsUpdateProbes(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := openTestPool(t)
+	ctx := t.Context()
+	c.NoError(pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		// A session-local table keeps planner statistics and row mutations
+		// independent of other tests. Hash-based UUIDv4 IDs scatter a PK page
+		// across time, and only about one row in 401 has no key.
+		_, err := tx.Exec(ctx, `CREATE TEMP TABLE compact_sparse_turn (
+			id uuid, created_at timestamptz, conversation_id uuid, status text,
+			prefix_hash text, prefix_content jsonb, prefix_key text,
+			PRIMARY KEY (id, created_at)
+		) ON COMMIT DROP;
+		INSERT INTO compact_sparse_turn
+		SELECT overlay(overlay(md5(g::text) placing '4' from 13) placing 'a' from 17)::uuid,
+			'2020-01-01Z'::timestamptz + g * interval '1 second',
+			md5((g % 250)::text)::uuid, 'complete', 'matching',
+			CASE WHEN (g / 250) % 3 = 0 THEN jsonb_build_object('model', 'synthetic', 'padding', repeat(md5(g::text), 12)) END,
+			CASE WHEN g % 401 <> 0 THEN 'seed' END
+		FROM generate_series(0, 349999) AS s(g);
+		CREATE INDEX ON compact_sparse_turn (conversation_id, created_at DESC);
+		CREATE INDEX ON compact_sparse_turn (conversation_id, prefix_key, created_at DESC, id DESC) WHERE prefix_content IS NOT NULL;
+		ANALYZE compact_sparse_turn;
+		SET LOCAL random_page_cost = 1.1;
+		SET LOCAL plan_cache_mode = force_generic_plan;`)
+		c.NoError(err)
+		const batch = 200
+		var ids []pgtype.UUID
+		var times []time.Time
+		c.NoError(tx.QueryRow(ctx, `SELECT array_agg(id ORDER BY id, created_at), array_agg(created_at ORDER BY id, created_at)
+			FROM (SELECT id, created_at FROM compact_sparse_turn WHERE status = 'complete'
+				AND prefix_key IS NULL AND prefix_content IS NULL AND id > '80000000-0000-0000-0000-000000000000'
+				ORDER BY id, created_at LIMIT $1) page`, batch).Scan(&ids, &times))
+		c.Eq(batch, len(ids))
+		var raw []byte
+		query := strings.ReplaceAll(updateCompactMissing, "conversations.conversation_turn", "pg_temp.compact_sparse_turn")
+		c.NoError(tx.QueryRow(ctx, `EXPLAIN (ANALYZE, FORMAT JSON) `+query, ids, times).Scan(&raw))
+		var result []struct{ Plan compactExplainNode }
+		c.NoError(json.Unmarshal(raw, &result))
+		c.Eq(1, len(result))
+		// Count both the lock-selection and final update probes. Allow either
+		// join strategy, but not probing the target per candidate/predecessor
+		// pair. This is a work bound, not a wall-clock or exact-plan assertion.
+		probes := result[0].Plan.targetProbes()
+		c.Eq(true, probes <= 2*batch, fmt.Sprintf("target probes: %d, bound: %d", probes, 2*batch))
+		var converted int
+		c.NoError(tx.QueryRow(ctx, `SELECT count(*) FROM pg_temp.compact_sparse_turn WHERE id = ANY($1) AND prefix_key = 'seed'`, ids).Scan(&converted))
+		c.Eq(batch, converted)
+		return nil
+	}))
+}
+
+type compactExplainNode struct {
+	Alias         string
+	IndexSearches int `json:"Index Searches"`
+	Plans         []compactExplainNode
+}
+
+func (p compactExplainNode) targetProbes() int {
+	n := 0
+	if p.Alias == "t" || p.Alias == "t_1" {
+		n = p.IndexSearches
+	}
+	for _, child := range p.Plans {
+		n += child.targetProbes()
+	}
+	return n
 }
 
 func TestCompactPrefixesReportsCumulativeProgress(t *testing.T) {
