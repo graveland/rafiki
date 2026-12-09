@@ -463,51 +463,164 @@ func awaitWithin(t *testing.T, d time.Duration, what string, cond func() bool) {
 }
 
 // A real stdout init has reached live Metadata but has not been accepted by
-// the controller. Block the metadata hook at exactly that boundary, without
-// racing a real teardown. Both abort branches must stop before any interrupt
-// or restart (the hosted pool has no relay, so reaching Restart would also
-// return a different error).
+// the controller. Exercise both dispatch branches at that precise boundary.
 func TestClaudeAbortRefusesUnconfirmedLiveSession(t *testing.T) {
 	for _, transport := range []string{"local", "hosted"} {
 		t.Run(transport, func(t *testing.T) {
-			ck := assert.NewAborting(t)
-			const id = "c_abort-session"
-			c := &Controller{st: childstore.New(), cm: newChildManager()}
-			snap := &childstore.Session{ChildID: id, Kind: protocol.KindClaude, Status: protocol.StatusIdle, SessionID: "accepted"}
-			if transport == "hosted" {
-				snap.Labels = map[string]string{"rafiki/executor": "fixture"}
-				c.darajaPool = darajapool.New(darajapool.NewRegistry())
-			}
-			c.st.Insert(snap)
-			seen, release := make(chan struct{}), make(chan struct{})
-			ch, err := child.Spawn(t.Context(), child.SpawnSpec{ChildID: id, Cwd: t.TempDir(), Provider: child.ClaudeProvider{}, PiBinary: "/bin/sh", Argv: []string{"-c", `printf '%s\n' '{"type":"system","subtype":"init","session_id":"other"}'; cat >/dev/null`}, OnMeta: func(child.SnifferMetadata) {
-				close(seen)
-				<-release
-			}})
-			ck.NoError(err)
-			defer func() {
-				close(release)
-				_, _ = ch.Shutdown(time.Second, time.Second)
-			}()
-			c.cm.Add(id, ch)
-			select {
-			case <-seen:
-			case <-time.After(5 * time.Second):
-				t.Fatal("unconfirmed init never reached metadata hook")
-			}
-			ck.Eq("other", ch.Metadata().SessionID)
-			err = c.handleClaudeAbort(id)
-			ck.Eq(protocol.ErrInvalidArgs, controllerError(t, err).Code)
-			ck.Eq("cannot relaunch claude child with an unconfirmed session id", err.Error())
-			stored, ok := c.st.Get(id)
-			ck.True(ok)
-			ck.Eq("accepted", stored.SessionID)
-			ck.Empty(c.claudeDeliveries.aborting)
-			select {
-			case <-ch.Done():
-				t.Fatal("abort interrupted the child before continuity resolved")
-			default:
-			}
+			f := newClaudeRelaunchGuardFixture(t, transport == "hosted", "accepted", "other")
+			f.assertRefused(t, f.ctrl.handleClaudeAbort(f.before.ChildID), unconfirmedClaudeSession)
 		})
 	}
+}
+
+func TestClaudeAbortRefusesBeforeSessionEstablished(t *testing.T) {
+	for _, transport := range []string{"local", "hosted"} {
+		t.Run(transport, func(t *testing.T) {
+			f := newClaudeRelaunchGuardFixture(t, transport == "hosted", "", "")
+			f.assertRefused(t, f.ctrl.handleClaudeAbort(f.before.ChildID), "cannot relaunch claude child before its session is established")
+		})
+	}
+}
+
+func TestClaudeRelaunchSessionRefusesEndingWithMatchingToken(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newClaudeRelaunchGuardFixture(t, false, "accepted", "accepted")
+	// A matching token alone ordinarily admits relaunch. Only the ending
+	// flag makes the same snapshot and child unsafe to restart.
+	token, err := f.ctrl.claudeRelaunchSession(f.ch, f.before)
+	ck.NoError(err)
+	ck.Eq("accepted", token)
+	f.ctrl.sessionIDEnded.Store(f.before.ChildID, struct{}{})
+	token, err = f.ctrl.claudeRelaunchSession(f.ch, f.before)
+	ck.Empty(token)
+	f.assertRefused(t, err, unconfirmedClaudeSession)
+}
+
+func TestClaudeHostedModelRefusesUnconfirmedLiveSession(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newClaudeRelaunchGuardFixture(t, true, "accepted", "other")
+	handled, err := f.ctrl.handleSlashCommand(t.Context(), inbox.Inbound{
+		ChildID: f.before.ChildID, Mode: inbox.ModePrompt, Text: "/model claude-opus-4-6",
+	})
+	ck.True(handled, "the slash command must not fall through to the inbox")
+	f.assertRefused(t, err, unconfirmedClaudeSession)
+}
+
+const unconfirmedClaudeSession = "cannot relaunch claude child with an unconfirmed session id"
+
+// A negative control that reaches local Interrupt must fail immediately. A
+// real signal would send the abort path into its exit wait while OnMeta is
+// parked by the fixture. No real teardown is needed to test admission.
+type claudeRelaunchGuardRunner struct {
+	child.Runner
+	interrupted bool
+}
+
+func (r *claudeRelaunchGuardRunner) Interrupt() error {
+	r.interrupted = true
+	return errors.New("unexpected interrupt after relaunch admission")
+}
+
+type claudeRelaunchGuardFixture struct {
+	ctrl   *Controller
+	before childstore.Snapshot
+	ch     *child.Child
+	runner *claudeRelaunchGuardRunner
+	writes *recordingChildStore
+	gen    uint64
+	meta   child.SnifferMetadata
+	status protocol.Status
+}
+
+func newClaudeRelaunchGuardFixture(t *testing.T, hosted bool, recorded, live string) claudeRelaunchGuardFixture {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	const id = "c_relaunch-guard"
+	writes := &recordingChildStore{}
+	c := &Controller{st: childstore.New(), cm: newChildManager(), children: writes}
+	sess := &childstore.Session{
+		ChildID: id, Kind: protocol.KindClaude, Status: protocol.StatusIdle, SessionID: recorded,
+		Provider: "anthropic", Model: "claude-sonnet-4-6",
+		Labels: map[string]string{"rafiki/provider": "anthropic", "rafiki/model": "claude-sonnet-4-6"},
+	}
+	if hosted {
+		sess.Labels["rafiki/executor"] = "fixture"
+		// No relay: reaching Restart would retire the pending delivery and
+		// return a different error, not the admission refusal.
+		c.darajaPool = darajapool.New(darajapool.NewRegistry())
+	}
+	seen, release := make(chan struct{}), make(chan struct{})
+	spec := child.SpawnSpec{ChildID: id, Cwd: t.TempDir(), Provider: child.ClaudeProvider{}, PiBinary: "/bin/sh"}
+	spec.Argv = []string{"-c", "cat >/dev/null"}
+	if live != "" {
+		spec.Argv = []string{"-c", `printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$1"; cat >/dev/null`, "fixture", live}
+		spec.OnMeta = func(child.SnifferMetadata) {
+			close(seen)
+			<-release
+		}
+	}
+	process, err := child.NewProcessRunner(spec)
+	ck.NoError(err)
+	runner := &claudeRelaunchGuardRunner{Runner: process}
+	spec.Runner = runner
+	ch, err := child.Spawn(t.Context(), spec)
+	ck.NoError(err)
+	t.Cleanup(func() {
+		close(release)
+		_, _ = ch.Shutdown(time.Second, time.Second)
+	})
+	if live != "" {
+		select {
+		case <-seen:
+		case <-time.After(5 * time.Second):
+			t.Fatal("init never reached metadata hook")
+		}
+	}
+	select {
+	case <-ch.Idle():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Claude fixture did not reach idle")
+	}
+	ck.Eq(live, ch.Metadata().SessionID)
+	sess.PID = ch.PID()
+	c.st.Insert(sess)
+	c.cm.Add(id, ch)
+	gen := c.claudeDeliveries.beginLaunch(id)
+	_, ok := c.claudeDeliveries.register(id, "pending-delivery", "row", "pending", nil, false)
+	ck.True(ok)
+	before, ok := c.st.Get(id)
+	ck.True(ok)
+	return claudeRelaunchGuardFixture{ctrl: c, before: before, ch: ch, runner: runner, writes: writes, gen: gen, meta: ch.Metadata(), status: ch.Status()}
+}
+
+func (f claudeRelaunchGuardFixture) assertRefused(t *testing.T, err error, message string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	id := f.before.ChildID
+	ck.False(f.runner.interrupted, "refusal must not signal the child")
+	writes, writeErr := f.writes.List(t.Context())
+	ck.NoError(writeErr)
+	ck.Empty(writes, "refusal must not persist child metadata, even transiently before rollback")
+	stored, ok := f.ctrl.st.Get(id)
+	ck.True(ok)
+	ck.EqDeep(f.before, stored, "refusal must leave the child snapshot unchanged")
+	live, ok := f.ctrl.cm.Get(id)
+	ck.True(ok)
+	ck.Eq(f.ch, live, "refusal must not replace the child")
+	ck.Eq(f.before.PID, live.PID())
+	ck.Eq(f.status, live.Status(), "refusal must not start teardown")
+	ck.EqDeep(f.meta, live.Metadata(), "refusal must leave live metadata unchanged")
+	select {
+	case <-live.Done():
+		t.Fatal("refusal must leave the original process running")
+	default:
+	}
+	f.ctrl.claudeDeliveries.mu.Lock()
+	outstanding := f.ctrl.claudeDeliveries.outstandingLocked(id, f.gen)
+	aborting := f.ctrl.claudeDeliveries.aborting[id]
+	f.ctrl.claudeDeliveries.mu.Unlock()
+	ck.False(aborting, "refusal must not arm abort")
+	ck.EqDeep([]undelivered{{text: "pending", rowID: "row"}}, outstanding, "refusal must not retire outstanding deliveries")
+	ck.Eq(protocol.ErrInvalidArgs, controllerError(t, err).Code)
+	ck.Eq(message, err.Error())
 }
