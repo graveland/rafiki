@@ -246,8 +246,12 @@ int main(int argc, char **argv) {
 	c.Eq(2, len(entries), "only the C probe fixture and binary exist after SIGKILL")
 }
 
-func TestDBCredentialsPgxEncryptedTLSKey(t *testing.T) {
-	const marker = `tls-decrypt-marker \'`
+// encryptedTLSClientKey writes a self-signed client certificate and its key,
+// encrypted with passphrase in the legacy PEM format pgx decrypts. pgx reads
+// both files while parsing a DSN that names them, so a test whose DSN reaches
+// a pgx parse needs real files.
+func encryptedTLSClientKey(t *testing.T, passphrase string) (certPath, keyPath string) {
+	t.Helper()
 	c := assert.NewAborting(t)
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	c.NoError(err)
@@ -256,13 +260,19 @@ func TestDBCredentialsPgxEncryptedTLSKey(t *testing.T) {
 	c.NoError(err)
 	keyDER, err := x509.MarshalECPrivateKey(key)
 	c.NoError(err)
-	// Exercise the encrypted PEM format pgx supports.
-	keyPEM, err := x509.EncryptPEMBlock(rand.Reader, "EC PRIVATE KEY", keyDER, []byte(marker), x509.PEMCipherAES256) //nolint:staticcheck // pgx accepts encrypted PEM keys.
+	keyPEM, err := x509.EncryptPEMBlock(rand.Reader, "EC PRIVATE KEY", keyDER, []byte(passphrase), x509.PEMCipherAES256) //nolint:staticcheck // pgx accepts encrypted PEM keys.
 	c.NoError(err)
 	dir := t.TempDir()
-	certPath, keyPath := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	certPath, keyPath = filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
 	c.NoError(os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
 	c.NoError(os.WriteFile(keyPath, pem.EncodeToMemory(keyPEM), 0o600))
+	return certPath, keyPath
+}
+
+func TestDBCredentialsPgxEncryptedTLSKey(t *testing.T) {
+	const marker = `tls-decrypt-marker \'`
+	c := assert.NewAborting(t)
+	certPath, keyPath := encryptedTLSClientKey(t, marker)
 	t.Setenv("PGSERVICE", "")
 	t.Setenv("PGSSLROOTCERT", "")
 	privateDBCredentials(t, "", marker)

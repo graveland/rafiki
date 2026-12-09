@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -182,7 +183,8 @@ func TestDbBackupDumpPutsConnectionInEnvNotArgv(t *testing.T) {
 	privateDBCredentials(t, "", "tls-client-marker")
 	dsn := "postgres://alice:s3cret@db.example:6543/app?sslmode=disable"
 	if runtime.GOOS == "linux" {
-		dsn = "postgres://alice:s3cret@db.example:6543/app?sslkey=fixture.key"
+		certPath, keyPath := encryptedTLSClientKey(t, "tls-client-marker")
+		dsn = "postgres://alice:s3cret@db.example:6543/app?" + url.Values{"sslcert": {certPath}, "sslkey": {keyPath}}.Encode()
 	}
 	t.Setenv("PGSERVICE", "")
 	argvFile, envFile := fakePgDumpDir(t, "18.3")
