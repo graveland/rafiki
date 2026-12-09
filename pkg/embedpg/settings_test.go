@@ -338,26 +338,27 @@ func postmasterPID(t *testing.T, s Server) string {
 
 func TestEnsureKeepsRunningWithoutSafeRollbackConfig(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		setup func(*testing.T, Server)
-		want  string
+		name       string
+		setup      func(*testing.T, Server)
+		want       string
+		wantRemedy bool
 	}{
 		{"marker-directory", func(t *testing.T, s Server) {
 			assert.NewAborting(t).NoError(os.Mkdir(filepath.Join(s.DataDir, startedConfName), 0o700))
-		}, "reading previous settings:"},
+		}, "reading previous settings:", false},
 		{"marker-fifo", func(t *testing.T, s Server) {
 			assert.NewAborting(t).NoError(syscall.Mkfifo(filepath.Join(s.DataDir, startedConfName), 0o600))
-		}, "reading previous settings:"},
+		}, "reading previous settings:", false},
 		{"marker-incompatible", func(t *testing.T, s Server) {
-			writeStartedConf(t, s, "")
-		}, "is not a generated config for this data directory"},
+			writeStartedConf(t, s, s.fixedRafikiConfBody()+"listen_addresses = 'unsafe-marker-value'\n")
+		}, "is not a generated config for this data directory", true},
 		{"legacy-not-fixed", func(t *testing.T, s Server) {
-			s.Settings = []Setting{{Name: "work_mem", Value: "8MB"}}
+			s.Settings = []Setting{{Name: "cluster_name", Value: "unsafe-legacy-value"}}
 			assert.NewAborting(t).NoError(s.writeRafikiConf())
-		}, "does not match the generated fixed config"},
+		}, "does not match the generated fixed config", true},
 		{"legacy-not-included", func(t *testing.T, s Server) {
 			assert.NewAborting(t).NoError(os.WriteFile(filepath.Join(s.DataDir, "postgresql.conf"), nil, 0o600))
-		}, "does not include rafiki.conf"},
+		}, "does not include rafiki.conf", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, log := fakeRunningServer(t)
@@ -372,6 +373,17 @@ func TestEnsureKeepsRunningWithoutSafeRollbackConfig(t *testing.T) {
 			defer cancel()
 			_, err := s.Ensure(ctx)
 			c.ErrorContains(err, tc.want)
+			if tc.wantRemedy {
+				c.ErrorContains(err, "leaving the server running")
+				c.ErrorContains(err, "stop the Rafiki daemon (rafiki service stop if installed as a service)")
+				c.ErrorContains(err, "wait for other database commands to finish")
+				c.ErrorContains(err, "If PostgreSQL is still running, run as its owner:")
+				c.ErrorContains(err, shellQuote(filepath.Join(s.BinDir, "bin", "pg_ctl"))+" -D "+shellQuote(s.DataDir)+" stop -m fast -w -t 60")
+				c.ErrorContains(err, "Then retry after PostgreSQL has stopped.")
+			}
+			c.NotStrContains(err.Error(), "unsafe-marker-value")
+			c.NotStrContains(err.Error(), "unsafe-legacy-value")
+			c.NotStrContains(err.Error(), "24MB")
 			assertPgCtlVerbs(t, log, "status")
 			c.Eq(conf, readSettingsFile(t, s, rafikiConfName))
 			c.Eq(mainConf, readSettingsFile(t, s, "postgresql.conf"))

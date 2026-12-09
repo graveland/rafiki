@@ -174,7 +174,7 @@ func (s Server) EnsureLocked(ctx context.Context) (string, error) {
 			}
 		}
 		if !s.canRestoreConf(string(previous)) {
-			return "", fmt.Errorf("embedpg: %s is not a generated config for this data directory; leaving the server running", marker)
+			return "", s.runningConfRefusal(fmt.Errorf("%s is not a generated config for this data directory", marker))
 		}
 	}
 	if err := s.prepareDataDir(); err != nil {
@@ -210,23 +210,39 @@ func (s Server) runningBinary() string {
 func (s Server) adoptRunningConf(marker string) ([]byte, error) {
 	conf := filepath.Join(s.DataDir, rafikiConfName)
 	body, err := readRegularConf(conf)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, s.runningConfRefusal(fmt.Errorf("cannot preserve rollback settings: %w", err))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("embedpg: cannot preserve rollback settings for the running server: %w", err)
 	}
 	if string(body) != s.fixedRafikiConfBody() {
-		return nil, fmt.Errorf("embedpg: %s does not match the generated fixed config; leaving the server running", conf)
+		return nil, s.runningConfRefusal(fmt.Errorf("%s does not match the generated fixed config", conf))
 	}
 	mainConf, err := readRegularConf(filepath.Join(s.DataDir, "postgresql.conf"))
 	if err != nil {
 		return nil, fmt.Errorf("embedpg: cannot verify rollback settings for the running server: %w", err)
 	}
 	if !includesRafikiConf(mainConf) {
-		return nil, errors.New("embedpg: postgresql.conf does not include rafiki.conf; leaving the server running")
+		return nil, s.runningConfRefusal(errors.New("postgresql.conf does not include rafiki.conf"))
 	}
 	if err := writeConfFile(marker, body); err != nil {
 		return nil, fmt.Errorf("embedpg: preserving rollback settings for the running server: %w", err)
 	}
 	return body, nil
+}
+
+// runningConfRefusal tells the operator how to quiesce the cluster without
+// bypassing snapshot validation or exposing the contents of either config.
+func (s Server) runningConfRefusal(cause error) error {
+	quote := func(path string) string {
+		return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'"
+	}
+	return fmt.Errorf("embedpg: %w; leaving the server running. "+
+		"To retry, stop the Rafiki daemon (rafiki service stop if installed as a service) "+
+		"and wait for other database commands to finish. If PostgreSQL is still running, run as its owner:\n"+
+		"  %s -D %s stop -m fast -w -t %d\nThen retry after PostgreSQL has stopped.",
+		cause, quote(filepath.Join(s.BinDir, "bin", "pg_ctl")), quote(s.DataDir), stopWaitSeconds)
 }
 
 func (s Server) binaryChanged(running string) bool {
@@ -673,6 +689,9 @@ func (s Server) rafikiConfBody() string {
 	return body.String()
 }
 
+// fixedRafikiConfBody is also the on-disk format used to validate rollback
+// snapshots. A change must recognize or safely migrate snapshots from older
+// releases and handle their fixed-only legacy configs on running clusters.
 func (s Server) fixedRafikiConfBody() string {
 	return "# Written by rafikid on every start; edits are overwritten.\n" +
 		"listen_addresses = ''\n" +

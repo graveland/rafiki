@@ -153,8 +153,14 @@ rewrites it and records the settings from each successful start separately in
 config without tuning and `postgresql.conf` already includes it. It does this
 even when restart is not permitted. If the rollback copy cannot be established
 or read, `rafikid` reports the problem and leaves the running server and its
-config unchanged. If a start with changed settings fails and the server is down,
-`rafikid` can retry with the saved configuration for this data directory. It
+config unchanged. If the error gives a manual stop command, first stop the
+Rafiki daemon (`rafiki service stop` for a managed service) and wait for other
+database commands to finish. If PostgreSQL is still running, run the bundled
+`pg_ctl` command shown in the error as the cluster owner. Retry only after it
+has stopped. Do not edit the generated files to bypass validation. If the error
+instead reports a file access problem, resolve that problem before retrying.
+
+If a start with changed settings fails and the server is down, `rafikid` can retry with the saved configuration for this data directory. It
 still reports the original startup error and distinguishes an interrupted start
 from rejected settings. The retry does not roll back the PostgreSQL binary.
 Correct rejected tuning before the next restart.
