@@ -447,11 +447,12 @@ the original row once the resend is queued; otherwise the client's pending line
 for it would never resolve. An unechoed `/clear` carried this way reaches the
 harness as literal text inside the `undelivered` envelope, not as a slash
 command. The original row can be receipted without the clear executing; see
-[Slash commands](#slash-commands) for the capture consequence. A message that
-lands while the process is dying is carried too. A message whose request had
-already gone out is not resent. If the resume fails the prompt is left pending
-and the next delivery to the child sends it; a daraja-hosted child takes the same path
-through its restart. An abort with nothing outstanding sends nothing.
+[Slash commands](#slash-commands-in-a-prompt) for the capture consequence.
+A message that lands while the process is dying is carried too. A message whose
+request had already gone out is not resent. If the resume fails the prompt is
+left pending and the next delivery to the child sends it; a daraja-hosted child
+takes the same path through its restart. An abort with nothing outstanding sends
+nothing.
 
 The narrowness is real and client-visible: a client that sends a coalesced batch,
 or talks to a non-claude child, gets no receipt and must keep its own fallback.
@@ -3490,7 +3491,9 @@ id. The first matching echo or reset publishes `message_delivered` once,
 without linking the row to the next model request. If an abort carries an
 unechoed `/clear` as literal `undelivered` text, the receipt does not mean a
 clear ran. `conversation.clear_pending` can remain set until a later request
-without `previous_message_id` consumes it.
+without `previous_message_id` consumes it. If capture appends that request's
+message history while consuming the flag, it records the history under a
+`RootKindClear` root even though no `/clear` ran.
 
 Because the command layer sits inside `Controller.Send`, a spawn's initial
 `prompt` is classified too: `agent_spawn` with `prompt: "/exit"` kills the child
