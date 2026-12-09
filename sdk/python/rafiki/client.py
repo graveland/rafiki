@@ -103,6 +103,30 @@ def _mode_wire(mode: str) -> str:
     return name
 
 
+_SEND_MODE_NAMES = {
+    1: "SEND_MODE_PROMPT",
+    2: "SEND_MODE_STEER",
+    3: "SEND_MODE_ABORT",
+}
+
+
+def _effective_send_mode(raw, requested: str) -> str:
+    """The mode the daemon applied to a Send, as a proto enum name.
+
+    ProtoJSON allows an enum as its name or its number, so an integral number
+    (an int, or a float such as 2.0) maps through the same table; bool is not
+    a number here. An absent field, ``SEND_MODE_UNSPECIFIED`` or any value this
+    SDK does not know falls back to ``requested``: a daemon that does not set
+    the field applied the mode it was sent, and a successful Send must not be
+    turned into an error after its row was accepted."""
+    if type(raw) in (int, float):
+        # Exact key matching takes 1.0 but never rounds a fraction such as 1.5.
+        raw = _SEND_MODE_NAMES.get(raw)
+    if raw in _SEND_MODE_NAMES.values():
+        return raw
+    return requested
+
+
 # ListChildren's scope names, mapped to the wire enum. "owner" widens a CHILD
 # credential's list from its own subtree to every agent its owner owns; a user,
 # admin or unix-socket caller has no position in the tree, so both values are
@@ -266,7 +290,7 @@ class Client:
         # remember why for the error messages that matter.
         self._child = child
         # child_id -> the child's event-log ordinal just before this client's
-        # latest prompt Send. While set, a settle must be a busy -> idle
+        # latest Send the daemon applied as a queued PROMPT. While set, a settle must be a busy -> idle
         # transition AFTER that ordinal: a fundi child reports idle between
         # the Send and its turn starting, and settling on that idle reads a
         # transcript the prompt has not reached. See _settle_one.
@@ -561,24 +585,32 @@ class Client:
         return children
 
     def send(self, child_id: str, msg: str, *, mode: str = "prompt", attachments: "Iterable | None" = None) -> str:
-        """Submit work to a child via its inbox: prompt (queues), steer
-        (injects into a running turn) or abort (cancels it — blocks ignored).
-        Returns the durable inbox row id. ``attachments`` are extra blocks
-        beside the text, each ``{"image": {"mediaType": ..., "data": bytes}}``
-        or a generated ContentBlock."""
+        """Send to a child via its inbox and return the durable inbox row id,
+        or an empty string when nothing was queued (a handled ``/exit`` or
+        ``/model`` command). For user and script credentials, prompt queues,
+        steer injects into a running turn, and abort cancels it (blocks
+        ignored). For fundi or claude credentials, prompt and steer both
+        deliver attributed agent messages as steers, and abort is refused.
+        ``attachments`` are extra blocks beside the text, each
+        ``{"image": {"mediaType": ..., "data": bytes}}`` or a generated
+        ContentBlock."""
         blocks = [_gen.event_pb.ContentBlock(index=0, text=_gen.event_pb.TextBlock(text=msg))]
         for a in attachments or []:
             blocks.append(a if isinstance(a, _gen.event_pb.ContentBlock) else _block_from_dict(a))
         req = _gen.control_pb.SendRequest(child_id=child_id, mode=_mode_wire(mode), blocks=blocks)
-        # A prompt starts new work, so a later settled()/wait() on this child
-        # must see that work's turn end, not the idle the child sits in until
-        # the prompt is picked up. The floor is read BEFORE the Send so a turn
-        # that starts and ends immediately still lands above it.
-        floor = _latest_ordinal(self.get(child_id)) if mode == "prompt" else None
-        message_id = self._call("Send", req, _gen.control_pb.SendResponse).message_id
-        if floor is not None:
+        # A queued prompt starts new work, so a later settled()/wait() on this
+        # child must see that work's turn end, not the idle the child sits in
+        # until the prompt is picked up. The floor is read BEFORE the Send so
+        # a turn that starts and ends immediately still lands above it. Only
+        # the mode the daemon applied decides whether to arm it: an agent
+        # credential's PROMPT is delivered as a STEER, and a handled slash
+        # command (empty message_id) queues nothing.
+        floor = _latest_ordinal(self.get(child_id)) if req.mode == "SEND_MODE_PROMPT" else None
+        response = self._call("Send", req, _gen.control_pb.SendResponse)
+        applied = _effective_send_mode(response.effective_mode, req.mode)
+        if floor is not None and response.message_id and applied == "SEND_MODE_PROMPT":
             self._prompt_floor[child_id] = floor
-        return message_id
+        return response.message_id
 
     def get_history(
         self,
@@ -1661,23 +1693,6 @@ class Client:
         req = _gen.control_pb.ReportRequest(kind=kind, data_json=json.dumps(data, separators=(",", ":")))
         self._call("Report", req, _gen.control_pb.ReportResponse)
 
-    def note(self, child_id: str, text: str) -> None:
-        """Send another agent a non-steering note: a daemon-injected,
-        prompt-mode inbox row: an idle recipient starts a turn for it, and a busy
-        recipient gets it when its current turn ends, which it does not
-        interrupt. The target must be an agent the caller may
-        READ (its own subtree, or another agent of the same owner) and never
-        the caller itself: a foreign, unknown or ownerless-lineage target all
-        get the same ``permission_denied``.
-
-        Child credentials only (an operator has ``send``). ``text`` is
-        delivered trimmed and capped at 4 KiB, so an empty or oversized note
-        is ``invalid_argument`` and is never truncated. ``failed_precondition``
-        for an exited recipient (a note does not resume it), and for a second
-        note while the previous one to that same agent is still undelivered."""
-        req = _gen.control_pb.NoteRequest(child_id=child_id, text=text)
-        self._call("Note", req, _gen.control_pb.NoteResponse)
-
     def result(self, obj) -> None:
         """Store the calling script child's structured final result — verbatim
         JSON, ≤4 KiB, last write wins; the value present when the child
@@ -1747,10 +1762,14 @@ class Client:
         gaps in the replayed ordinals. ``settled()`` yields in watch order,
         not settle order; ``wait()`` is the all-at-once form.
 
-        A child this client sent a prompt (``send()``, or ``spawn()`` with a
-        prompt) settles only on the turn that prompt started: its idle
-        counts once a busy status follows the send, so the idle a fresh
-        child reports before its prompt is picked up is not a settle.
+        After a Send the daemon applied as a queued PROMPT (``send()``, or
+        ``spawn()`` with a prompt), idle counts once a busy status follows the
+        send, so idle before prompt pickup is not a settle. An applied STEER
+        (including a fundi or claude credential's send requested as PROMPT)
+        and a handled slash command do not arm this check: waiting after them
+        observes child status, not message delivery, and may return idle
+        before the steer is picked up. When the daemon does not report the
+        applied mode, the requested mode decides.
         """
         ids = list(children) if children is not None else []
         if not ids:

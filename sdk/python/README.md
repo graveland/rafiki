@@ -97,7 +97,10 @@ on_workstation = c.spawn("check the build", kind="fundi", home_executor="greyshi
 # without an executor pool rather than downgraded.
 remote = c.spawn(preset="impl", kind="claude", workspace_tools="rafiki")
 
-c.send(child, "and a second turn")        # prompt (queues), "steer", "abort"
+# With a user or script credential: "prompt" (queues, the default), "steer",
+# "abort". Returns the inbox row id, or "" when nothing was queued (a
+# handled /exit or /model command).
+c.send(child, "and a second turn")
 kids = c.list(labels={"team": "infra"})   # status-filtered server-side,
                                           # label-filtered client-side
 # `scope` changes only a CHILD credential's list: "subtree" (the default when
@@ -311,14 +314,11 @@ for msg in c.receive():                        # the inbox, streamed
     print(msg.text.text, msg.text.message_ids)
 ```
 
-`note(child_id, text)` is the one child-credential verb that addresses an
-AGENT rather than the caller's own inbox or parent: a non-steering note to
-anything the caller may read (its subtree, or a sibling of the same owner),
-never itself. It does not interrupt a running turn: the note is delivered
-when that turn ends, and an idle recipient starts a turn. `text` is delivered
-trimmed and capped at 4 KiB, and it is refused for an exited recipient (a
-note does not resume it) or while the previous note to that same agent is
-still undelivered. An operator has `send` instead.
+From a fundi or claude agent's credential, `send()` delivers an attributed
+agent message as a steer, whether `mode` asks for `"prompt"` or `"steer"`
+(`"abort"` is refused), so a `wait()` after it gives a weaker guarantee: it
+observes the target's status, not the message's pickup. Script and user
+callers keep the mode they request.
 
 The optional `Rafiki-Watch-Ready: 1` HTTP response header signals a successful
 watch subscription, even when no change has arrived. `watch_tree` yields only
@@ -381,15 +381,16 @@ an unset field is `None`, which is the sentinel callers pass to mean
 stored protos, so no epoch-int arithmetic is needed on either side.
 
 The client also carries the **protocol epoch**: every request sends the
-`Rafiki-Protocol: 6` header and every response is checked for it, so a stale daemon
+`Rafiki-Protocol: 7` header and every response is checked for it, so a stale daemon
 or a stale client fails with a clear "upgrade" message instead of silently
 exchanging fields the two sides no longer agree on. The epoch is bumped on any
 wire-breaking change (see "The protocol epoch" in
 `docs/reference/control-protocol.md`); this SDK's build pins the current value.
-Epoch 6 exists because `SetBudgetRequest.max_cost` became `optional`: an
-omitted field is left unchanged, and an explicit 0 still means unlimited, so an
-old client's explicit 0 cannot be told from "leave the cap alone". The same
-request carries an optional `max_children` (0 means the child may not spawn).
+Epoch 7 removes the `Control.Note` RPC. Epoch 6 made `SetBudgetRequest.max_cost`
+`optional`: an omitted field is left unchanged, and an explicit 0 still means
+unlimited, so an old client's explicit 0 cannot be told from "leave the cap
+alone". The same request carries an optional `max_children` (0 means the child
+may not spawn).
 
 ### Quiet-worker advisories
 
@@ -444,10 +445,17 @@ with no owner of its own keeps subtree-only reads.
 
 Streaming calls retry too, with their delivery contracts spelled out:
 
-- After this client sends a child a prompt (`send()`, or `spawn()` with a
-  prompt), `settled()`/`wait()` settle it on the turn that prompt started — a
-  busy status after the send, then idle — never on the idle it reports before
-  picking the prompt up. Exited always settles. A queued fundi `/clear`, or a
+- After a Send the daemon applied as a queued prompt (`send()` with a user or
+  script credential, or `spawn()` with a prompt), `settled()`/`wait()` settle
+  it on the turn that prompt started: a busy status after the send, then idle,
+  never the idle it reports before picking the prompt up. The SDK reads the
+  applied mode from `SendResponse.effective_mode`, accepting the enum's name
+  or number; when the daemon leaves it unset or sends a value the SDK does not
+  know, the requested mode decides. An applied steer (including an agent
+  credential's send requested as a prompt) and a handled slash command, which
+  returns an empty row id, do not arm this check: a wait after them observes
+  child status and may return idle before the steer is picked up. Exited
+  always settles. A queued fundi `/clear`, or a
   `/compact` with nothing to summarise, runs no model turn: its busy status is
   `maintenance`, then idle. A command's idle is not proof it succeeded; a
   failure arrives as an `error` event before that idle.

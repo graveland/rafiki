@@ -318,7 +318,7 @@ class H(BaseHTTPRequestHandler):
             env(self.wfile, {"error": None}, end=True)
             return
         if self.path.endswith("/Send"):
-            self._json({"messageId": "m_1"})
+            self._json({"messageId": "m_1", "effectiveMode": "SEND_MODE_PROMPT"})
             return
         if self.path.endswith("/StreamEvents"):
             n = struct.unpack(">I", body[1:5])[0]

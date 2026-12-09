@@ -63,7 +63,7 @@ pub use follow::{FollowPolicy, Followed, Following};
 /// (Go). Every request carries it in [`EPOCH_HEADER`]; every response must too,
 /// or the daemon is stale and the call fails with a terminal
 /// [`Error::is_protocol_mismatch`] rather than a retryable `unavailable`.
-pub const EPOCH: &str = "6";
+pub const EPOCH: &str = "7";
 
 /// The HTTP header carrying [`EPOCH`] (`protocol.EpochHeader` in Go).
 pub const EPOCH_HEADER: &str = "Rafiki-Protocol";

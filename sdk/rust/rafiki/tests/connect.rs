@@ -642,6 +642,63 @@ async fn a_unary_timeout_is_not_idle() {
     assert!(!err.is_idle(), "{err}");
 }
 
+/// `send` decodes the daemon's applied mode, and falls back to the requested
+/// mode when the daemon leaves it unset or reports one this crate does not
+/// know, without failing a Send that was accepted or retrying it. An empty
+/// `message_id` (a handled slash command) comes back as is.
+#[tokio::test]
+async fn send_reports_the_applied_mode_and_falls_back_to_the_request() {
+    let (prompt, steer, abort) = (
+        pb::SendMode::Prompt as i32,
+        pb::SendMode::Steer as i32,
+        pb::SendMode::Abort as i32,
+    );
+    // (requested, reported, message_id, expected effective mode)
+    let cases = [
+        (prompt, prompt, "row", prompt),
+        (prompt, steer, "row", steer),
+        (steer, steer, "row", steer),
+        (abort, abort, "", abort),
+        (prompt, prompt, "", prompt),
+        (prompt, 0, "row", prompt),
+        (steer, 0, "row", steer),
+        (prompt, 99, "row", prompt),
+        (steer, -7, "row", steer),
+    ];
+    for (requested, reported, message_id, expected) in cases {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let url = serve(recording_stub(
+            seen.clone(),
+            Arc::new(move |_| {
+                // prost omits a zero on the wire, so reported = 0 is the
+                // absent field a daemon that does not set it sends.
+                let response = pb::SendResponse {
+                    message_id: message_id.to_string(),
+                    effective_mode: reported,
+                    ..Default::default()
+                };
+                Response::new(full(response.encode_to_vec()))
+            }),
+        ))
+        .await;
+        let client = Client::new(&url, None).expect("a client");
+        let request = pb::SendRequest {
+            child_id: "c_x".into(),
+            mode: requested,
+            ..Default::default()
+        };
+        let response = client.send(&request).await.expect("an accepted Send");
+        assert_eq!(
+            response.effective_mode, expected,
+            "requested {requested}, reported {reported}"
+        );
+        assert_eq!(response.message_id, message_id);
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len(), 1, "Send must not be retried");
+        assert!(seen[0].0.ends_with("/Send"), "{}", seen[0].0);
+    }
+}
+
 // ─── MCP OAuth: the three additive verbs ────────────────────────────────────
 //
 // They are ordinary unary RPCs on the Control service, so the transport is the
@@ -982,45 +1039,6 @@ fn memory_preconditions_and_filter_round_trip() {
     };
     let decoded = pb::MemoryTreeRequest::decode(tree.encode_to_vec().as_slice()).unwrap();
     assert_eq!(decoded, tree);
-}
-
-// ─── notes between agents ───────────────────────────────────────────────────
-
-/// `note` is one of the two verbs whose request the SDK builds from arguments
-/// rather than taking a generated message, so nothing else pins its wire: the
-/// method string, both fields and an empty response are asserted here. `text`
-/// goes verbatim, empty included, because the daemon owns validation and its
-/// refusal is the error a caller should read.
-#[tokio::test]
-async fn note_sends_both_arguments_verbatim() {
-    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let stub = recording_stub(
-        seen.clone(),
-        Arc::new(|_| Response::new(full(pb::NoteResponse {}.encode_to_vec()))),
-    );
-    let url = serve(stub).await;
-    let client = Client::new(&url, None).expect("a client");
-
-    client
-        .note("c_other", "the build is green")
-        .await
-        .expect("note");
-    // Empty text travels as written: the daemon trims and refuses it, so a
-    // client-side rule would invent an error the SDK does not own.
-    client
-        .note("c_third", "")
-        .await
-        .expect("an empty note sends");
-
-    let seen = seen.lock().expect("lock");
-    assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0].0, "/rafiki.v1.Control/Note");
-    let decoded = pb::NoteRequest::decode(seen[0].1.as_slice()).expect("a NoteRequest");
-    assert_eq!(decoded.child_id, "c_other");
-    assert_eq!(decoded.text, "the build is green");
-    let empty = pb::NoteRequest::decode(seen[1].1.as_slice()).expect("a NoteRequest");
-    assert_eq!(empty.child_id, "c_third");
-    assert_eq!(empty.text, "");
 }
 
 #[tokio::test]

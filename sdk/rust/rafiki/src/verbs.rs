@@ -234,30 +234,21 @@ impl Client {
         self.server_stream("StreamEvents", req, idle).await
     }
 
-    pub async fn send(&self, req: &pb::SendRequest) -> Result<pb::SendResponse, Error> {
-        self.unary("Send", req).await
-    }
-
-    /// Send another agent a non-steering note: a daemon-injected, prompt-mode
-    /// inbox row: an idle recipient starts a turn for it, and a busy recipient
-    /// gets it when its current turn ends, which it does not interrupt. The
-    /// target must be an agent the caller may READ (its
-    /// subtree, or another agent of the same owner) and never the caller
-    /// itself: a foreign, unknown or ownerless-lineage target all get the same
-    /// `permission_denied`.
+    /// Send via the inbox. With a fundi or claude credential, PROMPT and STEER
+    /// become attributed agent messages delivered as steers, and ABORT is refused.
+    /// User and script credentials keep their requested mode.
     ///
-    /// Child credentials only (an operator has `send`). `text` is delivered
-    /// trimmed and capped at 4 KiB, so an empty or oversized note is
-    /// `invalid_argument` and is never truncated. An exited recipient is
-    /// `failed_precondition` (a note does not resume it), and so is a second
-    /// note while the previous one to that same agent is still undelivered.
-    pub async fn note(&self, child_id: &str, text: &str) -> Result<(), Error> {
-        let req = pb::NoteRequest {
-            child_id: child_id.to_string(),
-            text: text.to_string(),
-        };
-        self.unary::<_, pb::NoteResponse>("Note", &req).await?;
-        Ok(())
+    /// The returned `effective_mode` is the mode the daemon applied, so a
+    /// caller deciding whether a new turn was queued reads it instead of the
+    /// requested mode. When the daemon leaves it unset (`SEND_MODE_UNSPECIFIED`)
+    /// or reports a value this crate does not know, it is replaced by
+    /// `req.mode`: a successful Send was accepted, so it is never turned into
+    /// an error. An empty `message_id` means no row was queued, as for a
+    /// handled `/exit` or `/model` command.
+    pub async fn send(&self, req: &pb::SendRequest) -> Result<pb::SendResponse, Error> {
+        let mut response: pb::SendResponse = self.unary("Send", req).await?;
+        response.effective_mode = effective_send_mode(response.effective_mode, req.mode);
+        Ok(response)
     }
 
     /// Spawn a child. A managed Daraja error reporting an uncertain reservation
@@ -554,5 +545,49 @@ impl Client {
         req: &pb::DeleteMcpCredentialRequest,
     ) -> Result<pb::DeleteMcpCredentialResponse, Error> {
         self.unary("DeleteMcpCredential", req).await
+    }
+}
+
+/// The mode a Send was applied with: the daemon's reported `effective`
+/// mode when it is PROMPT, STEER or ABORT, otherwise the `requested` one.
+fn effective_send_mode(effective: i32, requested: i32) -> i32 {
+    match pb::SendMode::try_from(effective) {
+        Ok(pb::SendMode::Prompt | pb::SendMode::Steer | pb::SendMode::Abort) => effective,
+        Ok(pb::SendMode::Unspecified) | Err(_) => requested,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reported_mode_is_kept() {
+        for mode in [
+            pb::SendMode::Prompt,
+            pb::SendMode::Steer,
+            pb::SendMode::Abort,
+        ] {
+            assert_eq!(
+                effective_send_mode(mode as i32, pb::SendMode::Prompt as i32),
+                mode as i32
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreported_or_unknown_mode_falls_back_to_the_request() {
+        for requested in [
+            pb::SendMode::Prompt,
+            pb::SendMode::Steer,
+            pb::SendMode::Abort,
+        ] {
+            for effective in [pb::SendMode::Unspecified as i32, 99, -1] {
+                assert_eq!(
+                    effective_send_mode(effective, requested as i32),
+                    requested as i32
+                );
+            }
+        }
     }
 }
