@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
@@ -61,6 +62,52 @@ func TestSendStepsUserSpawnerRefusesSenderSteps(t *testing.T) {
 	c.Error(err, "sender step from an operator caller")
 	c.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "code")
 	c.Empty(pool.dialed, "no step may run when the send is refused")
+}
+
+// ownedSendFixture adds c_owned, a top-level agent owned by u_1, so a
+// non-admin user spawner bound to u_1 passes the owner guard on it.
+func ownedSendFixture(t *testing.T) *Controller {
+	t.Helper()
+	c := spawnerFixture(t)
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_owned", Status: protocol.StatusIdle, Labels: map[string]string{},
+		StartedAt: time.Now(), Kind: protocol.KindFundi, OwnerUserID: "u_1",
+	})
+	return c
+}
+
+// A non-admin user's send to an agent it owns passes the owner guard and
+// reaches the step check: a sender step is refused there, not by ownership.
+func TestSendStepsNonAdminOwnerSenderStepRefused(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := ssWiringPool(t, "e-target")
+	snaps := map[string]childstore.Snapshot{"c_owned": ssFundi("/w", "e-target", "")}
+	sp := &userSpawner{c: ownedSendFixture(t), owner: users.Identity{UserID: "u_1"}, runner: ssRunner(pool, snaps)}
+
+	_, err := sp.Send(context.Background(), tools.SendSpec{
+		ChildID: "c_owned", Message: "hi",
+		Steps: []protocol.SendStep{ssBashStep(protocol.StepSiteSender, "echo x")},
+	})
+	c.Error(err, "sender step from a non-admin owner")
+	c.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "code")
+	c.Empty(pool.dialed, "no step may run when the send is refused")
+}
+
+// A child-site step on a non-admin user's send to an agent it owns runs on the
+// target's executor. The delivery itself fails (no live child process); only
+// that the step path was reached is under test.
+func TestSendStepsNonAdminOwnerChildStepRuns(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := ssWiringPool(t, "e-target")
+	snaps := map[string]childstore.Snapshot{"c_owned": ssFundi("/w", "e-target", "")}
+	sp := &userSpawner{c: ownedSendFixture(t), owner: users.Identity{UserID: "u_1"}, runner: ssRunner(pool, snaps)}
+
+	_, err := sp.Send(context.Background(), tools.SendSpec{
+		ChildID: "c_owned", Message: "hi",
+		Steps: []protocol.SendStep{ssBashStep(protocol.StepSiteChild, "echo x")},
+	})
+	c.NotEq(connect.CodePermissionDenied, connect.CodeOf(err), "an owned target must pass the owner guard: %v", err)
+	c.True(slices.Equal([]string{"e-target"}, pool.dialed), "executors dialed: %v", pool.dialed)
 }
 
 func TestSendStepsSpawnerAppendsRenderedBlock(t *testing.T) {
