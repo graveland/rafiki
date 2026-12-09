@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -41,8 +42,8 @@ if [ "$1" = "--version" ]; then
 	exit 0
 fi
 printf '%s\n' "$@" > "$FAKE_PGDUMP_ARGV"
-printf 'PGHOST=%s\nPGDATABASE=%s\nPGUSER=%s\nPGPASSWORD=%s\n' \
-	"$PGHOST" "$PGDATABASE" "$PGUSER" "$PGPASSWORD" > "$FAKE_PGDUMP_ENV"
+printf 'PGHOST=%s\nPGPORT=%s\nPGDATABASE=%s\nPGUSER=%s\nPGPASSWORD=%s\n' \
+	"$PGHOST" "$PGPORT" "$PGDATABASE" "$PGUSER" "$PGPASSWORD" > "$FAKE_PGDUMP_ENV"
 if [ -n "$PGSERVICEFILE" ]; then
     printf 'PGSERVICEFILE=%s\n' "$PGSERVICEFILE" >> "$FAKE_PGDUMP_ENV"
     /bin/cat "$PGSERVICEFILE" >> "$FAKE_PGDUMP_ENV" || exit 1
@@ -233,21 +234,46 @@ func TestDbBackupDumpPutsConnectionInEnvNotArgv(t *testing.T) {
 	}
 }
 
-func TestDbBackupDumpUsesProbeHostWhenDSNOmitsHost(t *testing.T) {
+// probePassfilePassword parses the fixture with a temporary passfile. pgx
+// defaults to the OS account's home, which setting HOME alone doesn't change.
+func probePassfilePassword(t *testing.T, dsn, password string) string {
+	t.Helper()
 	c := assert.NewAborting(t)
+	passfile := filepath.Join(t.TempDir(), ".pgpass")
+	c.NoError(os.WriteFile(passfile, []byte("localhost:*:*:alice:"+password+"\n"), 0o600))
+	cfg, err := pgToolProbeConfig(dsn + " passfile='" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(passfile) + "'")
+	c.NoError(err)
+	c.True(cfg.Password == password, "the probe must read the password from .pgpass")
+	return cfg.Password
+}
+
+func TestDbBackupDumpSharesProbeDefaults(t *testing.T) {
+	c := assert.NewAborting(t)
+	const password = "passfile-secret"
+	const dsn = "user=alice dbname=app sslmode=disable"
+	passfilePassword := probePassfilePassword(t, dsn, password)
+	privateDBCredentials(t, "", "")
 	t.Setenv("PGHOST", "ambient-host")
-	_, envFile := fakePgDumpDir(t, "18.3")
+	t.Setenv("PGPORT", "6543")
+	argvFile, envFile := fakePgDumpDir(t, "18.3")
 	stubServerMajor(t, 18)
-	var probeHost string
+	var probe *pgx.ConnConfig
 	serverMajorVersion = func(_ context.Context, cfg *pgx.ConnConfig) (int, error) {
-		probeHost = cfg.Host
+		cfg.Password = passfilePassword
+		probe = cfg
 		return 18, nil
 	}
 
 	path := filepath.Join(t.TempDir(), "app.dump")
-	c.NoError(runBackup(t.Context(), "user=alice dbname=app sslmode=disable", path, formatDump, false, io.Discard))
-	c.True(filepath.IsAbs(probeHost), "probe must select a local socket, got %q", probeHost)
-	c.StrContains(string(mustRead(t, envFile)), "PGHOST="+probeHost+"\n")
+	var stderr bytes.Buffer
+	c.NoError(runBackup(t.Context(), dsn, path, formatDump, false, &stderr))
+	c.True(probe != nil, "the probe must run")
+	env := string(mustRead(t, envFile))
+	c.True(strings.Contains(env, "PGPASSWORD="+probe.Password+"\n"), "the client must receive the probe password in its environment")
+	c.StrContains(env, "PGHOST="+probe.Host+"\n")
+	c.StrContains(env, "PGPORT="+strconv.Itoa(int(probe.Port))+"\n")
+	c.NotStrContains(string(mustRead(t, argvFile)), password)
+	c.NotStrContains(stderr.String(), password)
 }
 
 // pg_dump cannot dump a server newer than itself: the refusal names both

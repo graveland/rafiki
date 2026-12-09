@@ -129,8 +129,11 @@ and stops that server for the duration.
 For logical backups and restores, both the connection checks and the client
 programs ignore ambient `PG*` defaults such as `PGHOST`, `PGUSER`, and
 `PGSERVICE`. Name the target in `--db` or `RAFIKI_DB`. If no host or address is
-specified, the client uses the host or socket directory selected by the
-connection check, not libpq's build-time socket default.
+specified, the client uses the host or socket directory and port selected by
+the connection check rather than libpq's build-time defaults. If the resolved
+DSN has no password, `~/.pgpass` is consulted for both the connection check and
+the client program: a password found by the check is passed to the client in
+its environment, never on the command line.
 
 The restore is `pg_restore --clean --if-exists --single-transaction`, plus
 `--no-owner` only when the connecting role is not a superuser (see Ownership

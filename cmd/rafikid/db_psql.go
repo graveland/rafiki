@@ -255,18 +255,27 @@ func pgToolProbeConfig(dsn string) (*pgx.ConnConfig, error) {
 // instead. The DSN reaches the program through env ONLY — argv carries the
 // arguments the caller wrote and nothing they did not.
 func pgToolInvocation(prefix, path, name, configured, dsn string, args, environ []string) (pgToolInv, error) {
-	return pgToolInvocationWithDefaultHost(prefix, path, name, configured, dsn, "", args, environ)
+	return pgToolInvocationWithProbe(prefix, path, name, configured, dsn, nil, args, environ)
 }
 
-// Logical backup and restore use the probe's default host when conninfo does
-// not select one, so libpq never chooses its own default socket directory.
-func pgToolInvocationWithDefaultHost(prefix, path, name, configured, dsn, defaultHost string, args, environ []string) (pgToolInv, error) {
+// pgToolInvocationWithProbe lets logical backup and restore reuse the probe's
+// endpoint defaults and password in the client's private environment.
+func pgToolInvocationWithProbe(prefix, path, name, configured, dsn string, probe *pgx.ConnConfig, args, environ []string) (pgToolInv, error) {
 	kw, err := parseConninfo(dsn)
 	if err != nil {
 		return pgToolInv{}, fmt.Errorf("%s: %w", prefix, err)
 	}
-	if defaultHost != "" && kw["host"] == "" && kw["hostaddr"] == "" {
-		kw["host"] = defaultHost
+	if probe != nil {
+		if kw["host"] == "" && kw["hostaddr"] == "" {
+			kw["host"] = probe.Host
+			kw["port"] = strconv.Itoa(int(probe.Port))
+		}
+		// pgx looks up Unix socket hosts as localhost in .pgpass. libpq
+		// only does that for its own default socket directory, so share
+		// the password the probe found instead of relying on another lookup.
+		if kw["password"] == "" && probe.Password != "" {
+			kw["password"] = probe.Password
+		}
 	}
 
 	// Every inherited PG* variable is dropped first: an exported PGHOST from the

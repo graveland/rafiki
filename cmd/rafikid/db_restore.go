@@ -248,9 +248,9 @@ func runRestore(ctx context.Context, configured, path string, force, noOwner boo
 }
 
 // describeRestoreTarget says, in one sentence, exactly what a restore of this
-// file would destroy. It resolves nothing: the embedded server is described from
-// its paths, not started, so a --force-less run cannot bring a server up,
-// download binaries or initdb a directory.
+// file would destroy. It opens no connection: the embedded server is described
+// from its paths, not started, so a run without --force cannot bring a server
+// up, download binaries or initdb a directory.
 func describeRestoreTarget(kind restoreKind, configured string) (string, error) {
 	if kind == restorePhysical {
 		dir := newEmbeddedServer().DataDir
@@ -279,7 +279,14 @@ func describeRestoreTarget(kind restoreKind, configured string) (string, error) 
 	}
 	host := kw["host"]
 	if host == "" {
-		host = hostaddrOrLocal(kw)
+		host = kw["hostaddr"]
+	}
+	if host == "" {
+		cfg, err := pgToolProbeConfig(configured)
+		if err != nil {
+			return "", err
+		}
+		host = cfg.Host
 	}
 	if port := kw["port"]; port != "" {
 		host += ":" + port
@@ -315,15 +322,6 @@ func restoreDatabaseNameFrom(kw map[string]string) (string, error) {
 	}
 	return "", errors.New("the DSN names no database, and pg_restore cannot infer one; " +
 		"name it in --db or RAFIKI_DB")
-}
-
-// hostaddrOrLocal names where a DSN with no host connects, so the sentence always
-// says something.
-func hostaddrOrLocal(kw map[string]string) string {
-	if addr := kw["hostaddr"]; addr != "" {
-		return addr
-	}
-	return "(the local socket)"
 }
 
 // restoreDumpArchive restores a pg_dump custom archive over the wire.
@@ -400,7 +398,7 @@ func restoreDumpArchive(ctx context.Context, configured, path string, noOwner bo
 	// filename and not a flag.
 	args = append(args, "--", path)
 
-	inv, err := pgToolInvocationWithDefaultHost("rafikid db restore", pgRestore, "pg_restore", configured, dsn, cfg.Host, args, os.Environ())
+	inv, err := pgToolInvocationWithProbe("rafikid db restore", pgRestore, "pg_restore", configured, dsn, cfg, args, os.Environ())
 	if err != nil {
 		return err
 	}

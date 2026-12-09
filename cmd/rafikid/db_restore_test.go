@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -512,6 +513,19 @@ func TestRestoreRefusesWithoutForce(t *testing.T) {
 	})
 }
 
+func TestRestoreRefusalNamesResolvedDefaultHost(t *testing.T) {
+	c := assert.NewAborting(t)
+	t.Setenv("PGHOST", "ambient-host")
+	const dsn = "user=alice dbname=app sslmode=disable"
+	cfg, err := pgToolProbeConfig(dsn)
+	c.NoError(err)
+	archive := writeBytes(t, filepath.Join(t.TempDir(), "app.dump"), "PGDMP\x01\x0e\x00archive")
+
+	err = runRestore(t.Context(), dsn, archive, false, false, io.Discard)
+	c.ErrorContains(err, "without --force")
+	c.ErrorContains(err, "on host "+cfg.Host+":")
+}
+
 // The gate also holds for an embedded dump target, which names the database and
 // the directory that serves it — without starting that server.
 func TestRestoreRefusesEmbeddedDumpWithoutForce(t *testing.T) {
@@ -875,8 +889,8 @@ func fakePgRestoreDir(t *testing.T) (argvFile, envFile string) {
 
 	script := `#!/bin/sh
 printf '%s\n' "$@" > "$FAKE_PGRESTORE_ARGV"
-printf 'PGHOST=%s\nPGDATABASE=%s\nPGUSER=%s\nPGPASSWORD=%s\n' \
-	"$PGHOST" "$PGDATABASE" "$PGUSER" "$PGPASSWORD" > "$FAKE_PGRESTORE_ENV"
+printf 'PGHOST=%s\nPGPORT=%s\nPGDATABASE=%s\nPGUSER=%s\nPGPASSWORD=%s\n' \
+	"$PGHOST" "$PGPORT" "$PGDATABASE" "$PGUSER" "$PGPASSWORD" > "$FAKE_PGRESTORE_ENV"
 if [ -n "$PGSERVICEFILE" ]; then
     printf 'PGSERVICEFILE=%s\n' "$PGSERVICEFILE" >> "$FAKE_PGRESTORE_ENV"
     /bin/cat "$PGSERVICEFILE" >> "$FAKE_PGRESTORE_ENV" || exit 1
@@ -984,21 +998,33 @@ func TestRestoreDumpPutsArchiveInArgvNotTheDSN(t *testing.T) {
 	}
 }
 
-func TestRestoreDumpUsesProbeHostWhenDSNOmitsHost(t *testing.T) {
+func TestRestoreDumpSharesProbeDefaults(t *testing.T) {
 	c := assert.NewAborting(t)
+	const password = "passfile-secret"
+	const dsn = "user=alice dbname=app sslmode=disable"
+	passfilePassword := probePassfilePassword(t, dsn, password)
+	privateDBCredentials(t, "", "")
 	t.Setenv("PGHOST", "ambient-host")
-	_, envFile := fakePgRestoreDir(t)
+	t.Setenv("PGPORT", "6543")
+	argvFile, envFile := fakePgRestoreDir(t)
 	stubRestoreGates(t)
-	var probeHost string
+	var probe *pgx.ConnConfig
 	restoreConnectedSuperuser = func(_ context.Context, cfg *pgx.ConnConfig) (bool, error) {
-		probeHost = cfg.Host
+		cfg.Password = passfilePassword
+		probe = cfg
 		return false, nil
 	}
 
 	archive := writeBytes(t, filepath.Join(t.TempDir(), "app.dump"), "PGDMP\x01\x0e\x00archive")
-	c.NoError(runRestore(t.Context(), "user=alice dbname=app sslmode=disable", archive, true, false, io.Discard))
-	c.True(filepath.IsAbs(probeHost), "probe must select a local socket, got %q", probeHost)
-	c.StrContains(string(mustRead(t, envFile)), "PGHOST="+probeHost+"\n")
+	var stderr bytes.Buffer
+	c.NoError(runRestore(t.Context(), dsn, archive, true, false, &stderr))
+	c.True(probe != nil, "the probe must run")
+	env := string(mustRead(t, envFile))
+	c.True(strings.Contains(env, "PGPASSWORD="+probe.Password+"\n"), "the client must receive the probe password in its environment")
+	c.StrContains(env, "PGHOST="+probe.Host+"\n")
+	c.StrContains(env, "PGPORT="+strconv.Itoa(int(probe.Port))+"\n")
+	c.NotStrContains(string(mustRead(t, argvFile)), password)
+	c.NotStrContains(stderr.String(), password)
 }
 
 // A restore of a REMOTE database with no pg_restore on PATH refuses in a

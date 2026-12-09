@@ -228,7 +228,7 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 	if err := precheckPGToolTLS("rafikid db backup", dsn); err != nil {
 		return err
 	}
-	probeHost, err := checkPgDumpVersion(ctx, pgDump, dsn)
+	probe, err := checkPgDumpVersion(ctx, pgDump, dsn)
 	if err != nil {
 		return err
 	}
@@ -236,7 +236,7 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 	size, err := writeBackupFile(path, func(_ io.Writer, tmp string) error {
 		// The connection rides PG*; argv holds only the archive path, which is
 		// not a secret (it is what the operator typed).
-		inv, err := pgToolInvocationWithDefaultHost("rafikid db backup", pgDump, "pg_dump", configured, dsn, probeHost,
+		inv, err := pgToolInvocationWithProbe("rafikid db backup", pgDump, "pg_dump", configured, dsn, probe,
 			[]string{"-Fc", "-f", tmp}, os.Environ())
 		if err != nil {
 			return err
@@ -266,23 +266,26 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 }
 
 // checkPgDumpVersion refuses a pg_dump that cannot dump this server and
-// returns the host selected by the version probe.
-func checkPgDumpVersion(ctx context.Context, pgDump, toolDSN string) (string, error) {
+// returns the connection config used by the version probe.
+func checkPgDumpVersion(ctx context.Context, pgDump, toolDSN string) (*pgx.ConnConfig, error) {
 	cmd := exec.CommandContext(ctx, pgDump, "--version")
 	cmd.Env = pgToolBaseEnv(os.Environ())
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("rafikid db backup: pg_dump --version: %w", err)
+		return nil, fmt.Errorf("rafikid db backup: pg_dump --version: %w", err)
 	}
 	cfg, err := pgToolProbeConfig(toolDSN)
 	if err != nil {
-		return "", fmt.Errorf("rafikid db backup: connecting to the server: %w", err)
+		return nil, fmt.Errorf("rafikid db backup: connecting to the server: %w", err)
 	}
 	serverMajor, err := serverMajorVersion(ctx, cfg)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return cfg.Host, comparePgDumpVersion(string(out), serverMajor)
+	if err := comparePgDumpVersion(string(out), serverMajor); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 // serverMajorVersion reports the major release of the server cfg reaches. It is
