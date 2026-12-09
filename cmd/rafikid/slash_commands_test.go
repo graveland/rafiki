@@ -160,11 +160,35 @@ func TestSlashExitKillsAndQueuesNothing(t *testing.T) {
 				id = spawnFundiChild(t, ctrl)
 			}
 
+			ch, live := ctrl.cm.Get(id)
+			ck.Require().True(live, "child must be live before /exit")
+			ck.Eq(protocol.Status(""), ch.PreShutdownStatus(), "no operator shutdown before /exit")
+			select {
+			case <-ch.Done():
+				t.Fatal("child terminated before /exit")
+			default:
+			}
+
 			got, err := ctrl.connectInbox().Accept(t.Context(), inbox.Inbound{ChildID: id, Mode: inbox.ModePrompt, Text: "/exit"})
 			ck.Require().NoError(err, "Accept(/exit)")
 			ck.Eq("", got, "/exit acts synchronously and has no row id to quote back")
 			ck.Empty(rec.accepted(), "a /exit must queue nothing; store holds")
-			waitForExited(t, ctrl.st, id, 10*time.Second)
+			select {
+			case <-ch.Done():
+			default:
+				t.Fatal("/exit returned before stopping the child")
+			}
+			// Only the controller's BeginShutdown stamps this transition. A
+			// passive stdin pipe (including fundi's) cannot set ByShutdown on
+			// clean EOF, so exit provenance alone cannot identify this Kill.
+			ck.Eq(protocol.StatusIdle, ch.PreShutdownStatus(), "/exit must initiate shutdown of the live child")
+			if kind == protocol.KindFundi {
+				res := ch.ExitResult()
+				ck.False(res.Escalated || res.Abandoned, "expected a graceful engine stop: %+v", res)
+				ck.Eq(0, res.ExitCode)
+				ck.Empty(res.Signal)
+			}
+			ck.Eq(protocol.StatusExited, mustSnapshot(t, ctrl, id).Status)
 		})
 	}
 }

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,8 +13,10 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/users"
@@ -82,13 +86,13 @@ func TestHandleClaudeAbort_InterruptsAndResumes(t *testing.T) {
 	ck.True(ok, "child %s not live before abort", childID)
 
 	ck.NoError(c.Send(childID, []byte(`{"type":"abort"}`)), "send abort")
-	assertResumedClaude(t, c, childID, before, log)
+	after := assertClaudeReplacement(t, c, childID, before, log)
+	ck.Eq("resume probe", promptClaudeReplacement(t, c, after, log))
 }
 
-// Send(ABORT) is synchronous through replacement registration. Observe the
-// replacement's init and its argv, not an idle status that can be transient
-// when the abort also resends messages.
-func assertResumedClaude(t *testing.T, c *Controller, id string, before *child.Child, log string) *child.Child {
+// Send(abort) returns after registration, not after init: a resumed Claude
+// is ready on spawn but does not emit init until it reads a prompt.
+func assertClaudeReplacement(t *testing.T, c *Controller, id string, before *child.Child, log string) *child.Child {
 	t.Helper()
 	ck := assert.NewAborting(t)
 	after, ok := c.cm.Get(id)
@@ -99,19 +103,57 @@ func assertResumedClaude(t *testing.T, c *Controller, id string, before *child.C
 	default:
 		t.Fatal("the original process is still running after abort")
 	}
-	awaitWithin(t, 5*time.Second, "replacement Claude init", func() bool {
+	var args []byte
+	awaitWithin(t, 5*time.Second, "replacement records its --resume argument", func() bool {
+		var err error
+		args, err = os.ReadFile(log + ".resume")
+		if !os.IsNotExist(err) {
+			ck.NoError(err)
+		}
+		return len(args) > 0
+	})
+	ck.Eq("fresh", before.Metadata().SessionID, "initial Claude session id")
+	ck.Eq("--resume fresh\n", string(args), "exact resume argv")
+	return after
+}
+
+func promptClaudeReplacement(t *testing.T, c *Controller, after *child.Child, log string) string {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	ck.Empty(after.Metadata().SessionID, "replacement must not init without a prompt")
+	ck.Empty(logLinesFrom(t, log, after.PID()), "replacement was sent an unrequested prompt")
+	ck.NoError(c.Send(after.ID, []byte(`{"type":"prompt","message":"resume probe"}`)))
+	return firstClaudePromptAndInit(t, after, log)
+}
+
+// The process's own ordered trace witnesses the stdin read before init, not
+// merely the controller's enqueue or an eventual session-id snapshot.
+func firstClaudePromptAndInit(t *testing.T, after *child.Child, log string) string {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	awaitWithin(t, 5*time.Second, "replacement Claude init after reading its first prompt", func() bool {
 		return after.Metadata().SessionID != ""
 	})
-	args, err := os.ReadFile(log + ".resume")
-	ck.Require().NoError(err, "replacement records its --resume argument before emitting init")
-	ck.Eq("fresh\n", string(args), "--resume argument")
+	lines := logLinesFrom(t, log, after.PID())
+	ck.Require().Eq(2, len(lines), "want exactly one stdin frame followed by init, got %v", lines)
+	ck.Eq("init", lines[1], "replacement must emit init after reading the prompt")
 	ck.Eq("fresh", after.Metadata().SessionID, "replacement must report the same session id")
 	select {
 	case <-after.Done():
 		t.Fatal("replacement exited after abort")
 	default:
 	}
-	return after
+	var frame struct {
+		Type    string `json:"type"`
+		Message struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	ck.Require().NoError(json.Unmarshal([]byte(lines[0]), &frame), "decode the actual stdin frame")
+	ck.Eq("user", frame.Type)
+	ck.Eq("user", frame.Message.Role)
+	return frame.Message.Content
 }
 
 // TestBuildDarajaAbortSpec_UsesFreshSessionNotOriginalLaunch proves the whole
@@ -204,29 +246,43 @@ func TestBuildDarajaAbortSpec_CarriesArgvShapedRestartFields(t *testing.T) {
 	c.Eq(protocol.WorkspaceToolsRafiki, spec.Claude.WorkspaceTools, "WorkspaceTools")
 }
 
-// loggingClaudeScript logs "<pid> <stdin line>" without echoing any user
-// message, keeping the delivery unacknowledged. A resume reports the same
-// session id, and records the actual --resume argument before emitting init
-// so tests can distinguish resuming from a second cold spawn.
+// loggingClaudeScript records stdin and init in process order. It never echoes
+// a user message back, so a prompt on the interrupted launch stays unacknowledged.
 func loggingClaudeScript(t *testing.T, log string) string {
 	t.Helper()
 	script := filepath.Join(t.TempDir(), "fakeclaude.sh")
-	body := "#!/bin/bash\n" +
-		"SID=fresh\nprev=\n" +
-		"for a in \"$@\"; do\n" +
-		"  if [ \"$prev\" = \"--resume\" ]; then\n" +
-		"    SID=$a\n" +
-		"    printf '%s\\n' \"$SID\" > '" + log + ".resume'\n" +
-		"  fi\n" +
-		"  prev=$a\n" +
-		"done\n" +
-		"printf '%s\\n' \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"$SID\\\",\\\"model\\\":\\\"claude-opus-4-8\\\"}\"\n" +
-		"while IFS= read -r line; do printf '%s %s\\n' \"$$\" \"$line\" >> '" + log + "'; done\n"
+	body := `#!/bin/bash
+set -e
+log=` + "'" + strings.ReplaceAll(log, "'", "'\\''") + "'" + `
+SID=fresh
+resumed=false
+while (($#)); do
+  if [[ $1 == --resume ]]; then
+    SID=$2
+    printf '%s %s\n' "$1" "$2" >> "$log.resume"
+    resumed=true
+    shift
+  fi
+  shift
+done
+emit_init() {
+  printf '%s init\n' "$$" >> "$log"
+  printf '{"type":"system","subtype":"init","session_id":"%s","model":"claude-opus-4-8"}\n' "$SID"
+}
+if ! $resumed; then emit_init; fi
+while IFS= read -r line; do
+  printf '%s %s\n' "$$" "$line" >> "$log"
+  if $resumed; then
+    emit_init
+    resumed=false
+  fi
+done
+`
 	assert.NewAborting(t).NoError(os.WriteFile(script, []byte(body), 0o755), "write fake")
 	return script
 }
 
-// logLinesFrom returns the logged stdin lines written by the process with pid.
+// logLinesFrom returns the stdin frames and init marker for one process.
 func logLinesFrom(t *testing.T, log string, pid int) []string {
 	t.Helper()
 	raw, err := os.ReadFile(log)
@@ -255,33 +311,120 @@ func TestClaudeAbortResendsMessagesTheChildNeverTookIntoAContext(t *testing.T) {
 	ctrl.inbox = ctrl.newInboxQueue(inbox.NewMemory())
 	childID := spawnClaudeTestChild(t, ctrl, loggingClaudeScript(t, log))
 
-	before, ok := ctrl.cm.Get(childID)
-	ck.True(ok, "child %s not live", childID)
-	pidBefore := before.PID()
+	before := sendClaudeAbortInputs(t, ctrl, childID, log)
+	ck.NoError(ctrl.Send(childID, []byte(`{"type":"abort"}`)), "send abort")
+	after := assertClaudeReplacement(t, ctrl, childID, before, log)
+	assertClaudeAbortResend(t, firstClaudePromptAndInit(t, after, log))
+}
 
-	ctx := context.Background()
+func sendClaudeAbortInputs(t *testing.T, ctrl *Controller, id, log string) *child.Child {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	before, ok := ctrl.cm.Get(id)
+	ck.True(ok, "child %s not live", id)
 	for _, text := range []string{"queued-one", "queued-two"} {
-		_, err := ctrl.acceptAndDeliver(ctx, inbox.Inbound{ChildID: childID, Mode: inbox.ModeSteer, Text: text})
+		_, err := ctrl.acceptAndDeliver(t.Context(), inbox.Inbound{ChildID: id, Mode: inbox.ModeSteer, Text: text})
 		ck.NoError(err, "send %s", text)
 	}
 	awaitWithin(t, 5*time.Second, "both messages reach the first process", func() bool {
-		return len(logLinesFrom(t, log, pidBefore)) == 2
+		return len(logLinesFrom(t, log, before.PID())) == 3 // initial init + two messages
 	})
+	return before
+}
 
-	ck.NoError(ctrl.Send(childID, []byte(`{"type":"abort"}`)), "send abort")
-
-	after := assertResumedClaude(t, ctrl, childID, before, log)
-
-	var got []string
-	awaitWithin(t, 5*time.Second, "the resumed process receives the undelivered messages", func() bool {
-		got = logLinesFrom(t, log, after.PID())
-		return len(got) > 0
-	})
-	ck.Eq(1, len(got), "undelivered messages must arrive as ONE frame, got %v", got)
-	for _, want := range []string{"queued-one", "queued-two", string(inject.KindUndelivered)} {
-		ck.True(strings.Contains(got[0], want), "resent frame lacks %q: %s", want, got[0])
+func assertClaudeAbortResend(t *testing.T, got string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	kind, body, ok := inject.Classify(got)
+	ck.Require().True(ok, "resent frame must carry an injection envelope: %s", got)
+	ck.Eq(inject.KindUndelivered, kind)
+	for _, want := range []string{"queued-one", "queued-two"} {
+		ck.True(strings.Contains(body, want), "resent frame lacks %q: %s", want, got)
 	}
-	ck.True(strings.Index(got[0], "queued-one") < strings.Index(got[0], "queued-two"), "order lost: %s", got[0])
+	ck.True(strings.Index(body, "queued-one") < strings.Index(body, "queued-two"), "order lost: %s", got)
+}
+
+// abortChildStore observes the guard without substituting its answer. The
+// seam runs on the abort caller's stack, after the interrupted launch was
+// removed and while Resume holds the lifecycle claim.
+type abortChildStore struct {
+	*childstoredb.Store
+	check func(context.Context, string) (bool, error)
+}
+
+func (s *abortChildStore) IsClosed(ctx context.Context, id string) (bool, error) {
+	return s.check(ctx, id)
+}
+
+func TestClaudeAbortWithDurableChildStore(t *testing.T) {
+	pool := scratchPool(t)
+	for _, mode := range []string{"open", "closed", "read-error"} {
+		t.Run(mode, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctrl := newTestController(t)
+			ctrl.daemonID = newChildID()
+			store := childstoredb.New(pool)
+			children := &abortChildStore{Store: store, check: store.IsClosed}
+			ctrl.children = children
+			db := inboxdb.New(pool)
+			ctrl.inbox = ctrl.newInboxQueue(db)
+			log := filepath.Join(t.TempDir(), "stdin.log")
+			id := spawnClaudeTestChild(t, ctrl, loggingClaudeScript(t, log))
+			before := sendClaudeAbortInputs(t, ctrl, id, log)
+
+			var checks []string
+			children.check = func(ctx context.Context, childID string) (bool, error) {
+				checks = append(checks, childID)
+				_, live := ctrl.cm.Get(id)
+				ck.False(live, "tombstone guard must run after the interrupted launch is removed")
+				var status, session string
+				ck.Require().NoError(pool.QueryRow(ctx, `SELECT status, session_id FROM conversations.child WHERE child_id=$1`, id).Scan(&status, &session))
+				ck.Eq(string(protocol.StatusExited), status)
+				ck.Eq("fresh", session)
+				switch mode {
+				case "closed":
+					// Model a committed tombstone still unknown to the controller.
+					ck.Require().NoError(store.Delete(ctx, id))
+				case "read-error":
+					// Fail the real store call, without disabling inbox writes.
+					canceled, cancel := context.WithCancel(ctx)
+					cancel()
+					ctx = canceled
+				}
+				return store.IsClosed(ctx, childID)
+			}
+
+			err := ctrl.Send(id, []byte(`{"type":"abort"}`))
+			ck.EqDeep([]string{id}, checks, "abort must check this child's durable tombstone")
+			closed, readErr := store.IsClosed(t.Context(), id)
+			ck.Require().NoError(readErr)
+			ck.Eq(mode == "closed", closed)
+			pending, pendingErr := db.Pending(t.Context(), id)
+			ck.Require().NoError(pendingErr)
+			if mode == "open" {
+				ck.Require().NoError(err, "abort and resume with an open row")
+				after := assertClaudeReplacement(t, ctrl, id, before, log)
+				assertClaudeAbortResend(t, firstClaudePromptAndInit(t, after, log))
+				ck.Empty(pending, "successful resend consumes the durable inbox row")
+				return
+			}
+			if mode == "closed" {
+				refusal := controllerError(t, err)
+				ck.Eq(protocol.ErrNotResumable, refusal.Code)
+				ck.Eq("child has been closed: "+id, refusal.Message)
+			} else {
+				ck.True(errors.Is(err, context.Canceled), "abort must surface the failed tombstone read: %v", err)
+			}
+			_, live := ctrl.cm.Get(id)
+			ck.False(live, "a refused relaunch must not register a replacement")
+			ck.Eq(protocol.StatusExited, mustSnapshot(t, ctrl, id).Status)
+			_, statErr := os.Stat(log + ".resume")
+			ck.True(os.IsNotExist(statErr), "no replacement may run: %v", statErr)
+			ck.Require().Eq(1, len(pending), "a refused relaunch must park one durable resend")
+			ck.Eq(inbox.ModePrompt, pending[0].Mode)
+			assertClaudeAbortResend(t, pending[0].Text)
+		})
+	}
 }
 
 // TestClaudeAbortWithNothingOutstandingSendsNothing: an abort with no undelivered
@@ -298,10 +441,10 @@ func TestClaudeAbortWithNothingOutstandingSendsNothing(t *testing.T) {
 	ck.True(ok, "child %s not live", childID)
 	ck.NoError(ctrl.Send(childID, []byte(`{"type":"abort"}`)), "send abort")
 
-	after := assertResumedClaude(t, ctrl, childID, before, log)
+	after := assertClaudeReplacement(t, ctrl, childID, before, log)
 	// Any resend has to queue its row before the synchronous abort returns.
 	ck.Empty(rec.accepted(), "abort with no outstanding messages must queue nothing")
-	ck.Empty(logLinesFrom(t, log, after.PID()), "resumed child was sent an unrequested prompt")
+	ck.Eq("resume probe", promptClaudeReplacement(t, ctrl, after, log))
 }
 
 // awaitWithin fails the test unless cond turns true within d.
