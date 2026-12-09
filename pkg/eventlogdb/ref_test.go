@@ -60,6 +60,33 @@ func TestAppendRefRoundTrip(t *testing.T) {
 	ck.Eq("user_message", rows[1].Type)
 }
 
+func TestSweepUsesAppendTimeForOldMessageRef(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newRetentionFixture(t)
+	ctx := t.Context()
+	old := time.Unix(123, 987654321).UTC()
+	id := f.seed("open", old, 1, -1, -1)
+	ref := eventlog.MessageRef{ConversationID: uuid.NewString(), NodeID: uuid.NewString()}
+	ord, err := f.log.AppendRef(ctx, id, "user_message", old, ref)
+	ck.NoError(err)
+	ck.Eq(int32(1), ord)
+	// Give the log a newer head so the reference survives only if its
+	// append time, not its old message timestamp, governs retention.
+	last, err := f.log.Append(ctx, id, statusEvent(id, "idle"))
+	ck.NoError(err)
+	ck.Eq(int32(2), last)
+	f.sweep(20)
+	f.checkOrdinals(id, -1, 1, 2)
+	rows, err := f.log.Read(ctx, id, 0, 1)
+	ck.NoError(err)
+	ck.Len(rows, 1)
+	ck.Eq(ord, rows[0].Ordinal)
+	ck.NotNil(rows[0].Ref)
+	ck.Eq(ref, *rows[0].Ref)
+	ck.Eq(old.Unix(), rows[0].RefTimestamp.Unix())
+	ck.Eq(987654321, rows[0].RefTimestamp.Nanosecond())
+}
+
 func TestPayloadOrRefConstraint(t *testing.T) {
 	ck := assert.NewAborting(t)
 	pool := testPool(t)
