@@ -14,8 +14,8 @@ import (
 	"go.graveland.dev/rafiki/pkg/prefixpart"
 )
 
-// newTestPool drops the entire scratch database at cleanup, including any
-// parts inserted by these tests.
+// insertPrefixTurn seeds a turn and sets prefix_key in a follow-up update
+// when key is nonempty. Otherwise the key stays NULL.
 func insertPrefixTurn(t *testing.T, pool *pgxpool.Pool, convID string, ordinal int, hash, key, content string) {
 	t.Helper()
 	id := insertTurn(t, pool, convID, seedTurn{ordinal: ordinal, prefixHash: hash, prefixContent: content})
@@ -136,5 +136,22 @@ func TestExportSkillCatalogFromSplitPrefix(t *testing.T) {
 		insertPrefixTurn(t, pool, id, 0, "", key, fmt.Sprintf(`{"system":{"$part":"%x"}}`, missing))
 		_, err := ins.Export(t.Context(), ScopeAll(), id)
 		c.ErrorContains(err, "export: expand prefix_content: prefixpart: missing part")
+	})
+
+	malformed := fmt.Sprintf(`{"system":["- writing-plans: draft a plan %s",{"$part":"XYZ"}]}`, splitID)
+	t.Run("malformed marker on keyed row", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		id := insertConversation(t, pool, "client", "")
+		insertPrefixTurn(t, pool, id, 0, "", key, malformed)
+		_, err := ins.Export(t.Context(), ScopeAll(), id)
+		c.ErrorContains(err, "export: expand prefix_content: prefixpart: malformed part reference")
+	})
+	t.Run("legacy literal/malformed marker", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		id := insertConversation(t, pool, "client", "")
+		insertPrefixTurn(t, pool, id, 0, "", "", malformed)
+		tr, err := ins.Export(t.Context(), ScopeAll(), id)
+		c.NoError(err)
+		c.EqDeep([]string{"writing-plans"}, tr.AvailableSkills)
 	})
 }

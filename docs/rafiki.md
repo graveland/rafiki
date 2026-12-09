@@ -46,7 +46,11 @@ Before rafiki, every LLM consumer had its own API key management, model selectio
 
 ### 2.5 Caching is too important to leave to individual developers
 
-Prompt caching is a 90% discount on input tokens, and input tokens are 86-98% of LLM traffic. But caching requires discipline: static content before dynamic, deterministic tool ordering, breakpoint budget awareness. Rafiki's `Conversation` builder enforces these rules. `prefix_hash` on captured turns detects drift. The library makes it harder to get caching wrong than right.
+Prompt caching is a 90% discount on input tokens, and input tokens are 86-98% of LLM traffic. But caching requires discipline: static content before dynamic, deterministic tool ordering, breakpoint budget awareness. Rafiki's `Conversation` builder enforces these rules. The library makes it harder to get caching wrong than right.
+
+Insights measures prefix drift by comparing `prefix_key` values within a conversation. If any turn in scope has a key, unkeyed turns are ignored for drift; otherwise Insights compares legacy `prefix_hash` values. The routing `ProviderGuard` still uses the unchanged `prefix_hash`.
+
+Distinct-prefix and reuse metrics group each turn by its key if present, or by its legacy hash in a separate namespace. In a mixed population during rollout, the same prefix can count as two distinct prefixes, understating reuse, including cross-user reuse. Keys preserve numeric spellings, so wire JSON and backfilled JSONB can produce different keys for equivalent numbers (such as `1e3` and `1000`), reporting false drift.
 
 ---
 
@@ -147,7 +151,7 @@ Prompt caching is a 90% discount on input tokens, and input tokens are 86-98% of
 
 - **Proxy:** Anthropic `/v1/messages` and OpenAI `/v1/chat/completions` faces. Static bearer-token auth. Prometheus metrics. OTLP tracing. `--dev` mode for zero-config local use. Every request and response captured to the DB.
 
-- **Library:** `llm.Client` + `llm.Conversation` with cache hygiene (static-first ordering, prefix_hash drift detection, trim policy). `agentloop.Run`/`Resume` with crash-safe recovery (synthetic errors for orphaned tool calls, max 3 resume attempts). Bounded concurrency (6), 50KB tool-result truncation.
+- **Library:** `llm.Client` + `llm.Conversation` with cache hygiene (static-first ordering, trim policy). `agentloop.Run`/`Resume` with crash-safe recovery (synthetic errors for orphaned tool calls, max 3 resume attempts). Bounded concurrency (6), 50KB tool-result truncation.
 
 - **Routing:** Per-upstream circuit breaker. OpenRouter catalog with live model resolution. Per-owner model aliases (slash-free names for full model strings, resolved at spawn). Provider pins (`only`) on open-weight model declarations. Runtime effort adaptation. SSE capture parsing.
 
@@ -179,7 +183,7 @@ Prompt caching is a 90% discount on input tokens, and input tokens are 86-98% of
 
 - **Capture is transparent and automatic.** No opt-in. Every conversation through library or proxy is persisted. The store is the source of truth for cost, model usage, and history.
 
-- **Cache hygiene is enforced.** The `Conversation` builder's ordering rules make it hard to break prefix caching. `prefix_hash` on captures makes drift detectable.
+- **Cache hygiene is enforced.** The `Conversation` builder's ordering rules make it hard to break prefix caching. Insights reports prefix drift using captured keys, with legacy hash fallback only when none of the conversation's turns in scope has a key.
 
 - **Recovery is safe.** Agent crashes don't re-execute side effects. Synthetic errors let the model decide whether to retry. Attempt caps prevent infinite loops.
 
