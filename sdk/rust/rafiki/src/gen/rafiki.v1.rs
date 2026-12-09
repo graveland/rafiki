@@ -1361,7 +1361,8 @@ pub struct KillResponse {
 /// CloseRequest finalizes a conversation: the child leaves the daemon's store
 /// and can never again be resumed, reattached or continued. Conversation
 /// messages and turn records survive. Scripts keep their full event log;
-/// other children keep only the highest-ordinal event, latest turn_end or
+/// other children have one bounded page pruned in the tombstone transaction.
+/// The sweep trims the rest to the highest-ordinal event, latest turn_end or
 /// compaction_boundary, and latest child_closed, if present.
 ///
 /// The child must already be exited; closing a live child is an error, not an

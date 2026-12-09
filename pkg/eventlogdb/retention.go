@@ -37,20 +37,37 @@ const deletableTIDsSQL = `
   WHERE e.orphan OR (e.ordinal < a.head AND e.ordinal IS DISTINCT FROM a.witness
                                         AND e.ordinal IS DISTINCT FROM a.last_close)`
 
+// ClosePruneBatch is the maximum number of event rows sampled on close.
+const ClosePruneBatch = 1000
+
+// Keep the page-local anchors: a global anchor inside the page must also
+// be a page anchor, and anything outside the page is untouched. This avoids
+// scanning the rest of the child's log for sparse witnesses or close events.
+// Use a TID scan for deletion, as the sweep does, to lock rows in the same order.
 const pruneClosedChildSQL = `
-WITH eligible AS MATERIALIZED (
- SELECT e.child_id, e.ordinal, e.type, e.ctid AS tid, false AS orphan
-   FROM conversations.event_log e
-  WHERE e.child_id = $1 AND EXISTS (
+WITH page AS MATERIALIZED (
+ SELECT ordinal, type, ctid AS tid
+   FROM conversations.event_log
+  WHERE child_id = $1 AND EXISTS (
         SELECT 1 FROM conversations.child c
          WHERE c.child_id = $1 AND c.kind <> 'script' AND c.closed_at IS NOT NULL)
-)` + retentionAnchorsSQL + `
-DELETE FROM conversations.event_log WHERE ctid = ANY (ARRAY (` + deletableTIDsSQL + `))`
+  ORDER BY ordinal LIMIT $2
+), anchors AS (
+ SELECT max(ordinal) AS head,
+        max(ordinal) FILTER (WHERE type IN ('turn_end', 'compaction_boundary')) AS witness,
+        max(ordinal) FILTER (WHERE type = 'child_closed') AS last_close
+   FROM page
+)
+DELETE FROM conversations.event_log WHERE ctid = ANY (ARRAY (
+ SELECT p.tid FROM page p CROSS JOIN anchors a
+  WHERE p.ordinal < a.head AND p.ordinal IS DISTINCT FROM a.witness
+                           AND p.ordinal IS DISTINCT FROM a.last_close))`
 
-// PruneClosedChild trims a non-script child's replay buffer in its tombstone
-// transaction. The head, latest fork-fit witness and latest close stay readable.
+// PruneClosedChild trims one page of a non-script child's replay buffer in
+// its tombstone transaction. The sweep handles the remainder and removes
+// any page anchors that are no longer global anchors.
 func PruneClosedChild(ctx context.Context, tx pgx.Tx, childID string) error {
-	_, err := tx.Exec(ctx, pruneClosedChildSQL, childID)
+	_, err := tx.Exec(ctx, pruneClosedChildSQL, childID, ClosePruneBatch)
 	return err
 }
 

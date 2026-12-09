@@ -13,6 +13,7 @@ import (
 	"github.com/multigres/testkit/assert"
 	"github.com/oklog/ulid/v2"
 
+	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/eventlogdb"
 	"go.graveland.dev/rafiki/pkg/store"
 )
@@ -168,6 +169,43 @@ func TestSweepMixedAgeAndNoDeletePages(t *testing.T) {
 	ck.Eq(int64(0), f.sweep(2))
 }
 
+func TestClosePrunesOnePageAndZeroCutoffSweepFinishes(t *testing.T) {
+	f := newRetentionFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	const batch = eventlogdb.ClosePruneBatch
+	const n = 2*batch + 10
+	id := f.seed("open", f.now, n, 1, n-4)
+	_, err := f.pool.Exec(ctx, `UPDATE conversations.event_log SET type='child_closed'
+		WHERE child_id=$1 AND ordinal IN (2,$2)`, id, n-2)
+	ck.NoError(err)
+	store := childstoredb.New(f.pool)
+	checkCount := func(want int) {
+		var got int
+		ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.event_log WHERE child_id=$1`, id).Scan(&got))
+		ck.Eq(want, got)
+	}
+	ck.NoError(store.Delete(ctx, id))
+	closed, err := store.IsClosed(ctx, id)
+	ck.NoError(err)
+	ck.True(closed)
+	// A bounded oldest page keeps its own three anchors. The global anchors
+	// are all beyond the page, so none need a full-child scan at close.
+	const left = n - batch + 3
+	checkCount(left)
+	f.checkOrdinals(id, n-5, n-4, n-3, n-2, n-1)
+	ck.NoError(store.Delete(ctx, id))
+	checkCount(left)
+	deleted, err := f.log.Sweep(ctx, time.Time{}, 101)
+	ck.NoError(err)
+	ck.Eq(int64(left-3), deleted)
+	f.checkOrdinals(id, -1, n-4, n-2, n-1)
+	deleted, err = f.log.Sweep(ctx, time.Time{}, 101)
+	ck.NoError(err)
+	ck.Eq(int64(0), deleted)
+	f.checkOrdinals(id, -1, n-4, n-2, n-1)
+}
+
 func TestSweepWholeBacklog(t *testing.T) {
 	if testing.Short() {
 		t.Skip("2M-row sweep fixture")
@@ -175,20 +213,20 @@ func TestSweepWholeBacklog(t *testing.T) {
 	f := newRetentionFixture(t)
 	ck := assert.NewAborting(t)
 	// Enough pages to expose repeated full scans, with recent closed rows,
-	// old live rows, an orphan range, and ordinal values spanning many pages.
+	// old live rows, full script logs, duplicate close events and an orphan.
 	const perChild = 10000
 	const children = 200
 	prefix := "c_test_" + ulid.Make().String()
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.child (child_id, kind, status, spawned_at, closed_at)
-		SELECT $1||lpad(i::text,3,'0'), 'fundi', 'exited', $2::timestamptz,
+		SELECT $1||lpad(i::text,3,'0'), CASE WHEN i % 10 = 0 THEN 'script' ELSE 'fundi' END, 'exited', $2::timestamptz,
 		       CASE WHEN i % 2 = 0 THEN $2::timestamptz ELSE NULL END
 		FROM generate_series(1,$3::integer-1) i`, prefix, f.now, children)
 	ck.NoError(err)
 	_, err = f.pool.Exec(ctx, `INSERT INTO conversations.event_log (child_id, ordinal, type, payload, created_at)
 		SELECT $1||lpad(i::text,3,'0'), n,
-		       CASE WHEN n % 50 = 0 THEN 'turn_end' ELSE 'user_message' END, '{}',
+		       CASE WHEN n % 50 = 0 THEN 'turn_end' WHEN n % 50 = 1 THEN 'child_closed' ELSE 'user_message' END, '{}',
 		       CASE WHEN i % 2 = 0 AND i <> $4 THEN $2::timestamptz ELSE $2::timestamptz - interval '2 hours' END
 		FROM generate_series(1,$4::integer) i CROSS JOIN generate_series(0,$3::integer-1) n`, prefix, f.now, perChild, children)
 	ck.NoError(err)
@@ -214,9 +252,13 @@ func TestSweepWholeBacklog(t *testing.T) {
 	start := time.Now()
 	deleted, err := f.log.Sweep(ctx, f.now.Add(-time.Hour), batch)
 	ck.NoError(err)
-	ck.Eq(int64(perChild*children-2*(children-1)), deleted)
-	f.checkOrdinals(prefix+"002", -1, 9950, 9999)
-	f.checkOrdinals(prefix+"199", -1, 9950, 9999)
+	const scripts = (children - 1) / 10
+	ck.Eq(int64(perChild*(children-scripts)-3*(children-1-scripts)), deleted)
+	f.checkOrdinals(prefix+"002", -1, 9950, 9951, 9999)
+	f.checkOrdinals(prefix+"199", -1, 9950, 9951, 9999)
+	var scriptRows int
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.event_log WHERE child_id=$1`, prefix+"100").Scan(&scriptRows))
+	ck.Eq(perChild, scriptRows)
 	f.checkOrdinals(prefix+"200", -1)
 	t.Logf("whole sweep: examined %d rows, deleted %d in %s", perChild*children, deleted, time.Since(start))
 }

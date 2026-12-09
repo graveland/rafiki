@@ -23,6 +23,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/sched"
+	"go.graveland.dev/rafiki/pkg/schedules"
 )
 
 type eventSweepFunc func(context.Context, time.Time, int) (int64, error)
@@ -235,6 +236,73 @@ func TestEventRetentionControllerClose(t *testing.T) {
 	}
 }
 
+func TestEventRetentionCloseRetriesCommittedTombstone(t *testing.T) {
+	for _, name := range []string{"Close", "CloseAllExited"} {
+		t.Run(name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			pool := scratchPool(t)
+			ctrl := newTestController(t)
+			ctrl.pool = pool
+			store := childstoredb.New(pool)
+			ctrl.children = store
+			jobs := schedules.NewMemory()
+			ctrl.schedules = jobs
+			log := eventlogdb.New(pool)
+			ctrl.evlog = log
+			id := newChildID()
+			ctx := t.Context()
+			var convID string
+			ck.NoError(pool.QueryRow(ctx, `INSERT INTO conversations.conversation (origin_entrypoint, driven_by)
+				VALUES ('test', 'server') RETURNING id::text`).Scan(&convID))
+			ctrl.st.Insert(&childstore.Session{
+				ChildID: id, Kind: protocol.KindFundi, Status: protocol.StatusExited, SessionID: convID,
+				StartedAt: time.Now(), ExitedAt: time.Now(), Cwd: t.TempDir(),
+			})
+			ck.NoError(ctrl.writeRecord(id))
+			jobID := "sch_" + id
+			_, err := jobs.Create(ctx, schedules.Job{
+				ID: jobID, ChildID: id, Kind: schedules.KindCron, Cron: "*/5 * * * *",
+				TZ: "UTC", Prompt: "p", Recurring: true, NextFireAt: time.Now(),
+			})
+			ck.NoError(err)
+			// Model a committed transaction whose acknowledgment never reached
+			// Controller. Nothing after tombstoneChild has run yet.
+			ck.NoError(store.Delete(ctx, id))
+			_, present := ctrl.st.Get(id)
+			ck.True(present)
+			var tombstone time.Time
+			ck.NoError(pool.QueryRow(ctx, `SELECT closed_at FROM conversations.child WHERE child_id=$1`, id).Scan(&tombstone))
+			rows, err := log.Read(ctx, id, -1, 10)
+			ck.NoError(err)
+			ck.Empty(rows)
+
+			if name == "Close" {
+				ck.NoError(ctrl.Close(id))
+			} else {
+				closed, err := ctrl.CloseAllExited(0, nil)
+				ck.NoError(err)
+				ck.EqDeep([]string{id}, closed)
+			}
+			_, present = ctrl.st.Get(id)
+			ck.False(present)
+			var after time.Time
+			ck.NoError(pool.QueryRow(ctx, `SELECT closed_at FROM conversations.child WHERE child_id=$1`, id).Scan(&after))
+			ck.True(tombstone.Equal(after), "retry must not replace the tombstone")
+			job, err := jobs.Get(ctx, jobID)
+			ck.NoError(err)
+			ck.True(job.Job.ClosedAt != nil, "retry must close schedules")
+			var conversationClosed bool
+			ck.NoError(pool.QueryRow(ctx, `SELECT closed_at IS NOT NULL FROM conversations.conversation
+				WHERE id=$1`, convID).Scan(&conversationClosed))
+			ck.True(conversationClosed, "retry must stamp the conversation closed")
+			rows, err = log.Read(ctx, id, -1, 10)
+			ck.NoError(err)
+			ck.Eq(1, len(rows))
+			ck.Eq("child_closed", rows[0].Type)
+		})
+	}
+}
+
 func TestEventRetentionCloseDeleteFailureFailsClosed(t *testing.T) {
 	for _, bulk := range []bool{false, true} {
 		name := "Close"
@@ -256,13 +324,14 @@ func TestEventRetentionCloseDeleteFailureFailsClosed(t *testing.T) {
 			})
 			ck.NoError(ctrl.writeRecord(id))
 			ctx := t.Context()
+			const n = eventlogdb.ClosePruneBatch + 2
 			_, err := pool.Exec(ctx, `INSERT INTO conversations.event_log (child_id, ordinal, type, payload)
-				VALUES ($1,0,'agent_status','{}'), ($1,1,'child_exited','{}')`, id)
+				SELECT $1, i, 'agent_status', '{}' FROM generate_series(0,$2::integer-1) i`, id, n)
 			ck.NoError(err)
 			_, err = pool.Exec(ctx, `CREATE FUNCTION refuse_prune_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
 				BEGIN RAISE EXCEPTION 'fixture refuses pruning' USING ERRCODE = '57014'; END; $$;
-				CREATE TRIGGER refuse_prune_fixture BEFORE DELETE ON conversations.event_log
-				FOR EACH ROW EXECUTE FUNCTION refuse_prune_fixture()`)
+				CREATE TRIGGER refuse_prune_fixture AFTER DELETE ON conversations.event_log
+				FOR EACH STATEMENT EXECUTE FUNCTION refuse_prune_fixture()`)
 			ck.NoError(err)
 			closeChild := func(success bool) error {
 				if !bulk {
@@ -278,9 +347,11 @@ func TestEventRetentionCloseDeleteFailureFailsClosed(t *testing.T) {
 			closed, err := store.IsClosed(ctx, id)
 			ck.NoError(err)
 			ck.False(closed, "failed transaction must roll back the tombstone")
-			rows, err := log.Read(ctx, id, -1, 10)
-			ck.NoError(err)
-			ck.Eq(2, len(rows), "failed close must not append child_closed")
+			var count, closes int
+			ck.NoError(pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE type='child_closed')
+				FROM conversations.event_log WHERE child_id=$1`, id).Scan(&count, &closes))
+			ck.Eq(n, count, "failed close must roll back event deletions")
+			ck.Eq(0, closes, "failed close must not append child_closed")
 			_, err = pool.Exec(ctx, `DROP TRIGGER refuse_prune_fixture ON conversations.event_log`)
 			ck.NoError(err)
 			ck.NoError(closeChild(true))

@@ -13,6 +13,10 @@ from rafiki.connect import EPOCH, EPOCH_HEADER
 from rafiki.errors import ConnectError
 
 
+def test_remote_idle_ceiling_alias():
+    assert client_module.REMOTE_IDLE_CEILING == client_module.SETTLE_IDLE_CEILING
+
+
 def envelope(body, *, end=False):
     data = json.dumps(body).encode()
     return struct.pack(">BI", 2 if end else 0, len(data)) + data

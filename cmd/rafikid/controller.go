@@ -4419,10 +4419,10 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	}
 }
 
-// Close finalizes an exited child: it tombstones the owned row and prunes its
-// replay buffer before announcing and removing the in-memory entry. Script
-// history and non-script replay anchors survive, as do transcripts and usage.
-// The child cannot be resumed, reattached or continued.
+// Close finalizes an exited child: it tombstones the owned row and prunes one
+// page of its replay buffer before announcing and removing the in-memory entry.
+// Script history and non-script replay anchors survive, as do transcripts and
+// usage. The child cannot be resumed, reattached or continued.
 //
 // The verb is spelled Forget
 // protocol is frozen (see docs/plans/2026-09-01-model-catalog-and-close-design.md
@@ -4460,20 +4460,16 @@ func (c *Controller) Close(childID string) error {
 		return &connectapi.ControllerError{Code: protocol.ErrNotExited, Message: "child is still running"}
 	}
 
-	// A native thread child is finalized like any other child now that it has a
-	// row: persist, announce, tombstone, forget — and nothing else, because it
-	// has no process, no inbox, no daraja binding and no log dump.
+	// A native thread child has no process, inbox, daraja binding or log dump.
 	if snap.Native {
 		return c.closeNativeChild(childID)
 	}
 
-	// Persist the child's current snapshot BEFORE forgetting it: the upsert
-	// carries its session_id/conversation_id to conversations.child (and clears
-	// closed_at), and the tombstone below stamps closed_at again. A child whose
-	// lineage could not be recorded must not silently drop out of its
-	// ancestors' spend, so a persist failure FAILS CLOSED: the child stays in
-	// the live store, is not tombstoned, and the error is returned. This runs
-	// before the daraja revocation so a failed persist leaves nothing torn.
+	// The snapshot records the child's session_id/conversation_id before the
+	// tombstone, so forgetting it cannot lose its lineage or ancestors' spend.
+	// ErrClosed alone confirms that the row is already tombstoned (including
+	// when a commit acknowledgment was lost). Other write failures leave the
+	// child in memory and stop before any close or cleanup work.
 	//
 	// Only for a row THIS daemon owns: a recovered row belonging to another
 	// daemon is not ours to write (the upsert would stamp our daemon label and
@@ -4494,7 +4490,7 @@ func (c *Controller) Close(childID string) error {
 	// not a hypothetical one.)
 	owns := c.ownsChildRow(snap)
 	if owns {
-		if err := c.writeRecord(childID); err != nil {
+		if err := c.writeRecord(childID); err != nil && !errors.Is(err, childstore.ErrClosed) {
 			// A persist that keeps failing would otherwise leave no trace once the
 			// error is discarded: the caller sees one refusal, and a sweep's
 			// best-effort Close sees nothing at all. Log the child id and the error
@@ -4744,7 +4740,7 @@ func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID s
 		// touched them, and a native failure leaves the parent live and
 		// un-tombstoned for a later sweep.
 		if ownedRow {
-			if err := c.writeRecord(s.ChildID); err != nil {
+			if err := c.writeRecord(s.ChildID); err != nil && !errors.Is(err, childstore.ErrClosed) {
 				slog.Warn("close-all-exited: child not persisted", "childId", s.ChildID, "errorType", fmt.Sprintf("%T", err))
 				failed++
 				continue
@@ -4787,6 +4783,9 @@ func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID s
 				}
 			}
 			c.closeMemoryWatches(ctx, s.ChildID)
+			if err := c.stampConversationsClosed(ctx, s.ChildID); err != nil {
+				slog.Warn("stamp conversation closed", "childId", s.ChildID, "error", err)
+			}
 			cancel()
 		}
 		if err := c.deleteLogDump(s.ChildID); err != nil {

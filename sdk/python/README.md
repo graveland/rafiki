@@ -442,18 +442,17 @@ Streaming calls retry too, with their delivery contracts spelled out:
   prompt), `settled()`/`wait()` settle it on the turn that prompt started — a
   busy status after the send, then idle — never on the idle it reports before
   picking the prompt up. Exited always settles.
-- A close observed during the watch settles as `"closed"`. Close deletes the
-  ordinary event rows but keeps the latest `child_closed` when present.
-  On reconnect, stream end or a quiet read deadline, the SDK rechecks
+- A close observed during the watch settles as `"closed"`. On reconnect, stream end or a quiet read deadline, the SDK rechecks
   `GetChild` and treats `not_found` as close after a successful initial
   lookup. An initial `not_found` or any authorization error still raises.
 - `settled()`/`wait()` resume from the highest event ordinal seen, including
   on a mid-stream reconnect. A settle that landed during the gap can be
   replayed only if its event is still retained. The daemon sweeps old rows
   (`RAFIKI_EVENT_RETENTION`, default 24h), so replay can skip ordinals.
-  For non-script children, it keeps the highest ordinal, latest `turn_end`
-  or `compaction_boundary`, and latest `child_closed` even after close.
-  Scripts keep their full event logs, including after close. Use a wait
+  Close prunes one bounded page for non-script children. The sweep trims the
+  remaining closed log to the highest ordinal, latest `turn_end` or
+  `compaction_boundary`, and latest `child_closed`, when present. Scripts
+  keep their full event logs, including after close. Use a wait
   timeout if the busy-to-idle transition establishing prompt settlement
   might no longer be available. A child with no events yet watches from ordinal -1, never 0,
   because 0 is its first real event.

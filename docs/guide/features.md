@@ -89,7 +89,7 @@
   another agent's MCP tools (`agent_view`/`agent_send`), and a script hitting
   the Connect API directly can all observe or steer the same conversation at
   once — the event log fans out to every subscriber, and any number of them
-  can replay a child's history from an ordinal.
+  can replay a child's retained events from an ordinal.
 - **Forks, tags, and switching a conversation's model.** A new agent can start
   from a point in another agent's history — `rafiki create --fork-from
   <child[@m:N]>` or `--from-tag <name>`, cockpit `f`/`t` on the rail —

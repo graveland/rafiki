@@ -121,10 +121,11 @@ locally (the owner's own saved modules only; no git repos, no venvs).
 
 The daemon fans out events to subscribers and lets them replay retained
 rows of `conversations.event_log` from a cursor. For conversational children,
-old events expire and closing a child prunes its log, keeping the highest
-ordinal, latest `turn_end` or `compaction_boundary`, and latest `child_closed`
-when present. The conversation transcript is separate. Scripts keep their
-full event log, even after close, because it records their output.
+old events expire. Close prunes at most one page, and the daily sweep reduces
+the closed log to the highest ordinal, latest `turn_end` or
+`compaction_boundary`, and latest `child_closed` when present. The conversation
+transcript is separate. Scripts keep their full event log because it records
+their output, but CLI history and logs cannot open a closed script by child ID.
 
 `conversations.agent_inbox` is
 **consume-once-into-a-turn** for exactly one consumer, the agent itself:

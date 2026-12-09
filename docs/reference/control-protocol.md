@@ -4741,22 +4741,30 @@ a single critical section, so per-child event order is preserved across
 subscribers and replay.
 
 The durable store, `conversations.event_log`, is a bounded catch-up buffer
-for conversational children. Closing one prunes its event rows; the daily
-sweep also prunes leftover rows for closed children and expires orphan rows.
-For unclosed conversational children, the sweep removes rows older than
-`[events] retention` (`RAFIKI_EVENT_RETENTION`, default `24h`). Both close and
-sweep keep three exceptions, when present: the highest ordinal (to preserve
-append continuity), the latest `turn_end` or `compaction_boundary` (for fork
-fit), and the latest `child_closed` (for close replay). Setting retention to
-`0` disables age pruning for unclosed children but still expires orphan rows
-after `24h`. Replay returns only retained rows, subject to the cursor, time
-floor and filters.
+for conversational children. Close examines at most 1,000 event rows in the
+same transaction as the tombstone. It keeps the page's highest ordinal, latest
+`turn_end` or `compaction_boundary`, and latest `child_closed`, when present.
+Keeping these page anchors protects the corresponding global anchors without
+scanning the rest of the child's history during close. The daily sweep removes
+leftover rows for closed children, including extra page anchors, and expires
+orphan rows. For unclosed conversational children, the sweep removes rows
+older than `[events] retention` (`RAFIKI_EVENT_RETENTION`, default `24h`). The
+sweep keeps the child's highest ordinal (append continuity), latest `turn_end`
+or `compaction_boundary` (fork fit), and latest `child_closed` (close replay).
+Setting retention to `0` disables age pruning for unclosed children; it does
+not disable closed-child pruning or orphan expiry after `24h`. Replay returns
+only retained rows, subject to the cursor, time floor and filters.
 
 Scripts have no conversation transcript. Their event log is their output
 record and is kept in full, even after close. Conversation transcripts and
 turn records are stored separately and are not pruned by event retention.
 `rafiki logs` reads that transcript for conversation history and uses the
-event log for scripts and explicit event-only filters. An event-log snapshot
+event log for scripts and explicit event-only filters. `rafiki history` and
+`rafiki logs` cannot open a closed script by child ID, and
+`rafiki create --fork-from` cannot use a closed child as the source: these CLI
+paths first require a live `GetChild` entry. Retained events can be read with an
+explicit child subject in `StreamEvents` when the caller passes the usual
+admission checks. An event-log snapshot
 stops at its watermark or a close signal. A stalled snapshot reconciles
 against `GetChild` and reports a timeout if the child still exists.
 

@@ -45,6 +45,7 @@ from .errors import (
 # Bound quiet watches so both Unix and TCP clients can reconcile a settle
 # or close even when the stream has no retained event to replay.
 SETTLE_IDLE_CEILING = 60.0
+REMOTE_IDLE_CEILING = SETTLE_IDLE_CEILING
 
 # The daemon's Kill-handler defaults (cmd/rafikid/controller.go: Kill passes
 # durOrDefault(shutdownTimeout, defaultKillShutdown) and

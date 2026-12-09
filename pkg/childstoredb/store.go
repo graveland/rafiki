@@ -276,20 +276,22 @@ SELECT child_id, status
    AND closed_at IS NULL
  LIMIT 1`
 
-// Delete tombstones the child and prunes its event buffer in one transaction.
-// Script records are never pruned. Other children keep their ordinal head,
-// latest fork-fit witness and latest close. A missing or closed child is not
-// an error.
+// Delete tombstones the child and prunes one page of its event buffer in one
+// transaction. Scripts are never pruned. The sweep handles the remainder. A
+// missing or already closed child requires no prune.
 func (s *Store) Delete(ctx context.Context, childID string) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE conversations.child SET closed_at = now()
-		  WHERE child_id = $1 AND closed_at IS NULL`, childID); err != nil {
+		tag, err := tx.Exec(ctx, `UPDATE conversations.child SET closed_at = now()
+		  WHERE child_id = $1 AND closed_at IS NULL`, childID)
+		if err != nil {
 			return fmt.Errorf("childstoredb: tombstone %s: %w", childID, err)
 		}
-		if err := eventlogdb.PruneClosedChild(ctx, tx, childID); err != nil {
-			return fmt.Errorf("childstoredb: prune event log for %s: %w", childID, err)
+		if tag.RowsAffected() != 0 {
+			if err := eventlogdb.PruneClosedChild(ctx, tx, childID); err != nil {
+				return fmt.Errorf("childstoredb: prune event log for %s: %w", childID, err)
+			}
 		}
-		return nil
+		return ctx.Err()
 	})
 }
 
