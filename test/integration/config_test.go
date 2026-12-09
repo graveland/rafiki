@@ -16,6 +16,7 @@ import (
 	"github.com/multigres/testkit/assert"
 
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/paths"
 )
 
 func writeDaemonTOML(t *testing.T, configHome, body string) {
@@ -108,19 +109,25 @@ func TestDaemonConfigInvalidFileDoesNotStopFundiSubprocess(t *testing.T) {
 }
 
 func TestDaemonConfigMigrationChecksInheritedPGPasswordBeforeFold(t *testing.T) {
+	const (
+		migratedPassword = "synthetic-password-from-dsn"
+		savedPassword    = "older-saved-password"
+		unrelatedToken   = "unrelated-fixture-token"
+	)
 	for _, tc := range []struct {
 		name, external string
 		wantError      bool
 	}{
 		{"different", "other-synthetic-password", true},
 		{"empty override", "", true},
-		{"same", "synthetic-password-from-dsn", false},
+		{"same", migratedPassword, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := assert.NewAborting(t)
 			home := t.TempDir()
 			const toml = "[agents]\nmax_depth = 2\n"
-			const original = "RAFIKI_DB=postgres://alice:synthetic-password-from-dsn@localhost/db\nPGPASSWORD=older-saved-password\n"
+			const original = "RAFIKI_DB=postgres://alice:" + migratedPassword + "@localhost/db\n" +
+				"PGPASSWORD=" + savedPassword + "\nRAFIKI_TOKEN=" + unrelatedToken + "\n"
 			writeDaemonTOML(t, home, toml)
 			config := filepath.Join(home, "rafiki", "rafikid.toml")
 			envPath := filepath.Join(home, "rafiki", "service.env")
@@ -129,8 +136,12 @@ func TestDaemonConfigMigrationChecksInheritedPGPasswordBeforeFold(t *testing.T) 
 			env = slices.DeleteFunc(env, func(s string) bool { return strings.HasPrefix(s, "RAFIKI_DB=") })
 			env = append(env, "RAFIKI_ENV_FILE="+envPath, "PGPASSWORD="+tc.external)
 			output, err := runRafikid(env, "config", "migrate")
-			c.NotStrContains(output, "synthetic-password")
-			c.NotStrContains(output, "older-saved-password")
+			// Do not include captured subprocess output in failure diagnostics.
+			for _, secret := range []string{migratedPassword, savedPassword, unrelatedToken, tc.external} {
+				if secret != "" && strings.Contains(output, secret) {
+					t.Fatal("migration output exposed a fixture credential")
+				}
+			}
 			if tc.wantError {
 				c.Error(err)
 				c.StrContains(output, "process environment supplies a different PGPASSWORD")
@@ -143,6 +154,21 @@ func TestDaemonConfigMigrationChecksInheritedPGPasswordBeforeFold(t *testing.T) 
 			} else {
 				c.NoError(err, "equal inherited value is compatible with migration")
 				c.StrContains(output, "replacing a different PGPASSWORD in service.env")
+				c.StrContains(output, "RAFIKI_DB -> database.mode, database.dsn")
+
+				body, readErr := os.ReadFile(config)
+				c.NoError(readErr)
+				const wantTOML = toml + "\n[database]\nmode = \"external\"\ndsn = \"postgres://alice@localhost/db\"\n"
+				c.True(string(body) == wantTOML, "TOML preserves the original settings and adds only the password-free database configuration")
+
+				body, readErr = os.ReadFile(envPath)
+				c.NoError(readErr)
+				c.True(strings.Contains(string(body), "\n# RAFIKI_DB="), "legacy DSN assignment is retired")
+				c.True(strings.Contains(string(body), "\nRAFIKI_TOKEN="+unrelatedToken+"\n"), "unrelated token assignment is unchanged")
+				active, readErr := paths.ReadEnvFile(envPath)
+				c.NoError(readErr)
+				c.True(len(active) == 2 && active["PGPASSWORD"] == migratedPassword && active["RAFIKI_TOKEN"] == unrelatedToken,
+					"only the migrated password and original token remain active in service.env")
 			}
 		})
 	}
