@@ -42,11 +42,15 @@ var homeDirWarnOnce sync.Once
 // The spec says a relative or empty value must be ignored in favour of the
 // default, which is why only an absolute path is honoured.
 func base(envVar string, fallback ...string) string {
-	if v := os.Getenv(envVar); filepath.IsAbs(v) {
+	return baseWithEnv(os.Getenv, envVar, fallback...)
+}
+
+func baseWithEnv(getenv func(string) string, envVar string, fallback ...string) string {
+	if v := getenv(envVar); filepath.IsAbs(v) {
 		return filepath.Join(v, appName)
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
+	home := getenv("HOME")
+	if home == "" {
 		// Nothing sensible to fall back to; a relative path at least keeps the
 		// process running rather than panicking at init. But a relative path
 		// resolves against whatever the current working directory happens to
@@ -55,7 +59,7 @@ func base(envVar string, fallback ...string) string {
 		// wrong place. That must not pass without a trace in the log.
 		homeDirWarnOnce.Do(func() {
 			slog.Warn("cannot determine home directory; falling back to a path relative to the current working directory",
-				"error", err, "envVar", envVar)
+				"envVar", envVar)
 		})
 		return filepath.Join(append(fallback, appName)...)
 	}
@@ -178,10 +182,14 @@ func ProvidersFile() string {
 // <ConfigDir>/rafikid.toml. Sections are added as subsystems move in;
 // providers.toml, oidc.toml and install.toml are lifted in later, unrenamed.
 func DaemonConfigFile() string {
-	if v := Get(DaemonConfig); v != "" {
+	return daemonConfigFile(os.Getenv)
+}
+
+func daemonConfigFile(getenv func(string) string) string {
+	if v := getenv(DaemonConfig); v != "" {
 		return v
 	}
-	return filepath.Join(ConfigDir(), "rafikid.toml")
+	return filepath.Join(baseWithEnv(getenv, "XDG_CONFIG_HOME", ".config"), "rafikid.toml")
 }
 
 // OIDCFile is the OIDC login configuration: <ConfigDir>/oidc.toml. Its

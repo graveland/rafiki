@@ -266,7 +266,7 @@ func TestSetupDBCreatePasswordNotInArgv(t *testing.T) {
 		t.Errorf("DSN %q must embed the password", res.DSN)
 	}
 
-	env, err := readEnvFile(paths.ServiceEnvFile())
+	env, err := paths.ReadEnvFile(paths.ServiceEnvFile())
 	if err != nil || env["PGPASSWORD"] != pw || env[paths.DB] != "" {
 		t.Fatal("service.env should hold only the DB password")
 	}
@@ -695,7 +695,7 @@ func TestSetupDatabaseUnsetModeWithSavedEmbeddedStaysEmbedded(t *testing.T) {
 	if len(r.runCalls) != 0 {
 		t.Errorf("the embedded path must not touch docker, ran %v", r.runCalls)
 	}
-	env, err := readEnvFile(paths.ServiceEnvFile())
+	env, err := paths.ReadEnvFile(paths.ServiceEnvFile())
 	if err != nil {
 		t.Fatalf("readEnvFile: %v", err)
 	}

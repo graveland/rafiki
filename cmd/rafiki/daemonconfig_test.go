@@ -44,7 +44,7 @@ func TestDaemonConfigDatabase(t *testing.T) {
 			if (tc.dsn == "" && cfg.Database.DSN != nil) || (tc.dsn != "" && (cfg.Database.DSN == nil || *cfg.Database.DSN != tc.dsn)) {
 				t.Fatal("unexpected stored DSN")
 			}
-			env, err := readEnvFile(envFile)
+			env, err := paths.ReadEnvFile(envFile)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -97,7 +97,7 @@ func TestDaemonConfigProxySettings(t *testing.T) {
 	if cfg.Proxy.Listen == nil || *cfg.Proxy.Listen != "127.0.0.1:8035" || cfg.Proxy.Kinds == nil || !reflect.DeepEqual(*cfg.Proxy.Kinds, []string{"claude", "fundi"}) {
 		t.Fatal("unexpected proxy config")
 	}
-	env, err := readEnvFile(envFile)
+	env, err := paths.ReadEnvFile(envFile)
 	if err != nil || len(env) != 0 {
 		t.Fatal("legacy listener still overrides TOML")
 	}

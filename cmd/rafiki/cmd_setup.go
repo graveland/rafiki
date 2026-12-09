@@ -21,6 +21,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/profile"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/rafikidconfig"
 	"go.graveland.dev/rafiki/pkg/secretbox"
 	"go.graveland.dev/rafiki/pkg/version"
 )
@@ -106,6 +107,10 @@ func cmdOut(cmd *cobra.Command) io.Writer {
 	return os.Stdout
 }
 
+func setupOwnsProxyListen(value string) bool {
+	return value == "" || value == setupProxyListenLoopback || value == setupProxyListenAll
+}
+
 // runSetup is the whole `rafiki setup` flow. r is the subprocess seam (tests
 // inject a fake), and out is where the step log is written.
 func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out io.Writer) error {
@@ -133,17 +138,42 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 		}
 		st.Channel = installstate.DetectChannel(exe, version.Version)
 	}
-	savedEnv, err := readEnvFile(paths.ServiceEnvFile())
+	savedEnv, err := paths.ReadEnvFile(paths.ServiceEnvFile())
 	if err != nil {
 		return err
 	}
-	tomlEnv, err := readDaemonTOMLEnv(paths.DaemonConfigFile(), paths.DB, paths.ProxyListen)
+	configPath, err := paths.DaemonConfigFileWithServiceEnv(paths.ServiceEnvFile())
+	if err != nil {
+		return err
+	}
+	tomlEnv, err := readDaemonTOMLEnv(configPath, paths.DB, paths.ProxyListen)
 	if err != nil {
 		return err
 	}
 	for key, value := range tomlEnv {
 		if _, exists := savedEnv[key]; !exists {
 			savedEnv[key] = value
+		}
+	}
+	mode, err := setupDatabaseMode(w, st.DB, savedEnv[paths.DB])
+	if err != nil {
+		return err
+	}
+	rafikidPath, err := findDaemonBinary()
+	if err != nil {
+		return err
+	}
+	var managed *managedDatabasePlan
+	if mode == installstate.DBModeManaged {
+		if setupOwnsProxyListen(savedEnv[paths.ProxyListen]) {
+			// Both setup listener choices make the same kind of TOML edit.
+			if err := rafikidconfig.CheckKeys(configPath, "proxy", []rafikidconfig.KV{{Key: "listen", Value: `"` + setupProxyListenLoopback + `"`}}); err != nil {
+				return err
+			}
+		}
+		managed, err = preflightManagedSetup(ctx, r, st.DB, savedEnv[paths.DB])
+		if err != nil {
+			return err
 		}
 	}
 	fmt.Fprintf(out, "    ok (channel %s)\n", st.Channel)
@@ -167,15 +197,14 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 		}
 	}
 
-	rafikidPath, err := findDaemonBinary()
-	if err != nil {
-		return err
-	}
-
 	// ── 3. database ─────────────────────────────────────────────────────────
 	step(out, stepDatabase)
 	var dbRes dbResult
-	st.DB, dbRes, err = setupDatabase(ctx, r, w, st.DB, savedEnv["RAFIKI_DB"])
+	if managed != nil {
+		st.DB, dbRes, err = managed.apply(ctx, r, w)
+	} else {
+		st.DB, dbRes, err = setupDatabase(ctx, r, w, st.DB, savedEnv[paths.DB])
+	}
 	if err != nil {
 		return err
 	}
@@ -238,7 +267,7 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 	// own (a non-loopback interface, a different port). Setup owns only its two
 	// canonical values, so it writes only when the file is silent or already
 	// carries one of them — never silently repointing a deliberate choice.
-	if cur := savedEnv["RAFIKI_PROXY_LISTEN"]; cur != "" && cur != setupProxyListenLoopback && cur != setupProxyListenAll {
+	if cur := savedEnv[paths.ProxyListen]; !setupOwnsProxyListen(cur) {
 		fmt.Fprintf(out, "    note: keeping RAFIKI_PROXY_LISTEN=%s\n", cur)
 	} else {
 		changed, err := writeDaemonSetting(paths.ProxyListen, listen)
@@ -365,7 +394,7 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 // ChatGPT-subscription providers again.
 func ensureSecretsKey(out io.Writer) (paths.SetResult, error) {
 	path := paths.ServiceEnvFile()
-	cur, err := readEnvFile(path)
+	cur, err := paths.ReadEnvFile(path)
 	if err != nil {
 		return paths.SetResult{}, err
 	}
@@ -518,32 +547,4 @@ func setupEndpoint(profileName string) (connectEndpoint, error) {
 		return connectEndpoint{}, fmt.Errorf("profile %q is not configured yet", profileName)
 	}
 	return connectEndpointFor(profile.Resolved{Profile: p, Token: profile.ReadToken(profileName)})
-}
-
-// readEnvFile parses an environment file into a map without touching the
-// process environment. pkg/paths exposes no parse-only reader (LoadEnvFile
-// mutates the process env), so this snapshots os.Environ, clears it, runs the
-// package loader against an empty environment — so the file's own values are
-// what land — captures them, and restores. A missing file is an empty map, not
-// an error, matching LoadEnvFile's optional-config contract.
-func readEnvFile(path string) (map[string]string, error) {
-	saved := os.Environ()
-	os.Clearenv()
-	_, _, err := paths.LoadEnvFile(path)
-	out := make(map[string]string)
-	for _, e := range os.Environ() {
-		if k, v, ok := strings.Cut(e, "="); ok {
-			out[k] = v
-		}
-	}
-	os.Clearenv()
-	for _, e := range saved {
-		if k, v, ok := strings.Cut(e, "="); ok {
-			_ = os.Setenv(k, v)
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }

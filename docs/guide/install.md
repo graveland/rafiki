@@ -270,7 +270,9 @@ starting again.
 DSN, and proxy listener in `rafikid.toml`. Secrets, including `PGPASSWORD` and
 provider keys, stay in `service.env`/`executor.env` (0600). `rafiki setup --non-interactive`
 replays it with no prompts; without a terminal, setup refuses to run unless that
-flag is given.
+flag is given. In managed mode, setup checks configuration edits before running
+prerequisite installers. If Docker is already reachable, setup also checks the
+existing container or volume before installing prerequisites.
 
 **Secrets and history.** Passing `--dsn`, `--openrouter-key`, or
 `--anthropic-key` on the command line writes those secrets into your shell

@@ -324,14 +324,15 @@ func (f *setupFixture) runSetup() error {
 
 func TestSetupManagedPreflightLeavesNoSideEffects(t *testing.T) {
 	for _, tc := range []struct {
-		name, want, toml, env            string
-		volumeExists, stopped, inherited bool
+		name, want, toml, env                           string
+		volumeExists, stopped, inherited, dockerMissing bool
 	}{
 		{name: "fresh inherited conflict", want: "different PGPASSWORD", inherited: true},
 		{name: "existing volume inherited conflict", want: "different PGPASSWORD", inherited: true, volumeExists: true,
 			env: "RAFIKI_DB=postgres://rafiki@localhost/rafiki\nPGPASSWORD=synthetic-saved\n"},
 		{name: "uneditable TOML", want: "not a single bare key assignment", toml: "[database]\n\"mode\" = \"embedded\"\n"},
-		{name: "uneditable service.env", want: "unterminated double-quoted value", env: "EXAMPLE=\"unfinished\n"},
+		{name: "uneditable listener", want: "not a single bare key assignment", toml: "[proxy]\n\"listen\" = \"127.0.0.1:8035\"\n", dockerMissing: true},
+		{name: "uneditable service.env", want: "unterminated double-quoted value", env: "EXAMPLE=\"unfinished\n", dockerMissing: true},
 		{name: "explicit empty password", want: "explicit empty DSN password", volumeExists: true,
 			env: "RAFIKI_DB=postgres://rafiki:@localhost/rafiki\nPGPASSWORD=synthetic-saved\n"},
 		{name: "stopped container without a DSN", want: "no database connection is saved", stopped: true},
@@ -339,7 +340,15 @@ func TestSetupManagedPreflightLeavesNoSideEffects(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSetupFixture(t)
 			f.setFlag("db-mode", "managed")
+			f.setFlag("non-interactive", "true")
 			c := assert.NewAborting(t)
+			// Force a prerequisite installer to run if setup reaches that step.
+			delete(f.run.paths, "rg")
+			f.run.paths["brew"] = "/usr/bin/brew"
+			if tc.dockerMissing {
+				f.setFlag("with", "docker")
+				f.run.scriptErr([]string{"docker", "info"}, errExit())
+			}
 			for _, path := range []string{paths.DaemonConfigFile(), paths.ServiceEnvFile(), installstate.Path()} {
 				c.NoError(os.Remove(path), "remove the fixture's prior install state")
 			}
@@ -381,6 +390,7 @@ func TestSetupManagedPreflightLeavesNoSideEffects(t *testing.T) {
 				}
 			}
 			c.Eq(0, len(f.run.streamCalls))
+			c.Eq(0, len(f.run.interCalls), "no prerequisite installer ran")
 			for path, body := range map[string]string{paths.DaemonConfigFile(): tc.toml, paths.ServiceEnvFile(): tc.env, installstate.Path(): ""} {
 				got, err := os.ReadFile(path)
 				if body == "" {
@@ -390,6 +400,37 @@ func TestSetupManagedPreflightLeavesNoSideEffects(t *testing.T) {
 					c.Eq(body, string(got), "%s unchanged", path)
 				}
 			}
+		})
+	}
+}
+
+func TestSetupUsesServiceEnvDaemonConfigPath(t *testing.T) {
+	for _, key := range []string{paths.DaemonConfig, "XDG_CONFIG_HOME"} {
+		t.Run(key, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			f := newSetupFixture(t)
+			fallback, envFile := paths.DaemonConfigFile(), paths.ServiceEnvFile()
+			body, err := os.ReadFile(fallback)
+			c.NoError(err)
+			t.Setenv("PGPASSWORD", "secretpw") // password already persisted by the fixture
+			target := serviceEnvConfigOverride(t, key, envFile)
+			c.NoError(os.MkdirAll(filepath.Dir(target), 0o700))
+			c.NoError(os.WriteFile(target, body, 0o600))
+			// No DSN at the installer's default path; setup must read the
+			// service-selected DSN to reuse the existing container.
+			const decoy = "# untouched default config\n"
+			c.NoError(os.WriteFile(fallback, []byte(decoy), 0o600))
+			f.setFlag("expose", "true")
+			c.NoError(f.runSetup())
+			values, err := readDaemonTOMLEnv(target, paths.DB, paths.ProxyListen)
+			c.NoError(err)
+			c.Eq("postgres://postgres@127.0.0.1:5432/rafiki?sslmode=disable", values[paths.DB])
+			c.Eq(setupProxyListenAll, values[paths.ProxyListen])
+			got, err := os.ReadFile(fallback)
+			c.NoError(err)
+			c.Eq(decoy, string(got))
+			_, set := os.LookupEnv(key)
+			c.False(set, "setup must not apply the service override to itself")
 		})
 	}
 }
@@ -772,7 +813,7 @@ func TestSetupInstallCapturesShellDaemonEnv(t *testing.T) {
 	c.Eq("some/model", daemonConfigValues(t, paths.DefaultModel)[paths.DefaultModel])
 	c.Eq("", f.fb.installed.ExtraEnv[paths.DefaultModel])
 	c.Eq(setupProxyListenLoopback, daemonConfigValues(t, paths.ProxyListen)[paths.ProxyListen])
-	vars, err := readEnvFile(paths.ServiceEnvFile())
+	vars, err := paths.ReadEnvFile(paths.ServiceEnvFile())
 	c.NoError(err, "readEnvFile")
 	c.Eq("", vars[paths.DB])
 	c.Eq("secretpw", vars["PGPASSWORD"])
@@ -850,7 +891,7 @@ func TestSetupGeneratesSecretsKey(t *testing.T) {
 
 	c.NoError(f.runSetup(), "setup with no secrets key")
 
-	vars, err := readEnvFile(paths.ServiceEnvFile())
+	vars, err := paths.ReadEnvFile(paths.ServiceEnvFile())
 	c.NoError(err, "readEnvFile")
 	raw := vars[secretbox.EnvKey]
 	c.NotEq("", raw, "setup must generate a key:\n%s", f.serviceEnvBytes())
@@ -872,7 +913,7 @@ func TestSetupKeepsExistingSecretsKey(t *testing.T) {
 
 	c.NoError(f.runSetup(), "setup")
 
-	vars, err := readEnvFile(paths.ServiceEnvFile())
+	vars, err := paths.ReadEnvFile(paths.ServiceEnvFile())
 	c.NoError(err, "readEnvFile")
 	c.Eq(constSetupSecretsKey, vars[secretbox.EnvKey], "an existing key must be left alone")
 	c.NotStrContains(f.out.String(), "generated RAFIKI_SECRETS_KEY", "an existing key must not be reported as generated:\n")
@@ -894,7 +935,7 @@ func TestSetupAdoptsSecretsKeyFromEnv(t *testing.T) {
 
 	c.NoError(f.runSetup(), "setup with the key exported in the shell")
 
-	vars, err := readEnvFile(paths.ServiceEnvFile())
+	vars, err := paths.ReadEnvFile(paths.ServiceEnvFile())
 	c.NoError(err, "readEnvFile")
 	c.Eq(exported, vars[secretbox.EnvKey], "the exported key must be the one written")
 	c.StrContains(f.out.String(), "adopted RAFIKI_SECRETS_KEY from the environment", "the operator must be told the key was adopted:\n")

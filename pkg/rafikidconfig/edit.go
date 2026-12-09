@@ -60,7 +60,7 @@ func GetKey(path, section, key string) (value string, ok bool, err error) {
 }
 
 // SetKey writes one key in a section, preserving every other line byte for
-// byte. The candidate must pass the same validation as Load before the file
+// byte. The candidate must pass decoding and injection before the file
 // is atomically replaced. Only a bare, single-line assignment is editable.
 func SetKey(path, section, key, value string) (bool, error) {
 	return SetKeys(path, section, []KV{{Key: key, Value: value}})
@@ -70,7 +70,7 @@ func SetKey(path, section, key, value string) (bool, error) {
 type KV struct{ Key, Value string }
 
 // SetKeys applies edits to one section in order and validates the complete
-// candidate just as Load does before publishing it with a single rename.
+// candidate by decoding and rendering it before publishing with a single rename.
 // A symlink is preserved and the target is updated. If the directory sync
 // fails after the rename, changed is true and err reports the durability error.
 func SetKeys(path, section string, kvs []KV) (changed bool, err error) {
@@ -123,7 +123,13 @@ func planSections(path string, edits []SectionEdit) (target, body, out string, m
 			}
 		}
 	}
-	_, err = decodeFile(path, out)
+	var candidate File
+	candidate, err = decodeFile(path, out)
+	if err == nil {
+		// Validate every setting, even those shadowed in this process. An env
+		// assignment may be retired after publishing this file.
+		_, err = Inject(candidate, func(string) (string, bool) { return "", false }, func(string, string) error { return nil })
+	}
 	return
 }
 

@@ -46,7 +46,10 @@ printing either value. If the process already inherits a different `PGPASSWORD`
 to unset the override so the effective password cannot change by accident.
 Managed setup checks the password and configuration edits before it creates
 a container or volume or writes its setup state.
-Migration compares TOML literals textually: even `'warn'` and `"warn"` conflict.
+Before publishing, migration checks that the complete candidate TOML can be
+rendered for startup and that `service.env` can be rewritten. A validation
+refusal leaves both files unchanged. Migration compares TOML literals textually:
+even `'warn'` and `"warn"` conflict.
 
 The daemon logs names of registered settings from its process environment at
 startup; these can include values baked into its unit. `config migrate` only
@@ -66,7 +69,9 @@ install refuse them without printing the URL.
 Service units preserve non-empty `XDG_CONFIG_HOME`, `RAFIKI_CONFIG` and
 `RAFIKI_ENV_FILE` from the installing shell even when other shell capture is
 disabled, so the daemon reads the same files the installer wrote. Install
-refuses carriage returns or newlines in any of these path overrides.
+refuses carriage returns or newlines in any of these path overrides. Setup and
+service install honor `RAFIKI_CONFIG` and `XDG_CONFIG_HOME` from the already
+selected `service.env` when the process does not set those names.
 
 ## `[database]`
 

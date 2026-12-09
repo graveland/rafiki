@@ -562,10 +562,67 @@ func TestInstallDaemonServiceRecordsShellSettingsInTOML(t *testing.T) {
 		_, baked := fb.installed.ExtraEnv[key]
 		c.False(baked, "%s appeared in the unit", key)
 	}
-	got, err := readEnvFile(envFile)
+	got, err := paths.ReadEnvFile(envFile)
 	c.NoError(err)
 	c.EqDeep(map[string]string{"PGPASSWORD": "hunter2"}, got)
 	c.NotStrContains(out.String(), "No database configured")
+}
+
+// serviceEnvConfigOverride redirects only daemon TOML, leaving the client's
+// pre-override config paths (profiles and install state) at the fixture root.
+func serviceEnvConfigOverride(t *testing.T, key, envFile string) string {
+	t.Helper()
+	c := assert.NewAborting(t)
+	t.Setenv(paths.EnvFile, envFile)
+	value := filepath.Join(t.TempDir(), "override")
+	target := value
+	if key == "XDG_CONFIG_HOME" {
+		home := t.TempDir()
+		c.NoError(os.Symlink(os.Getenv(key), filepath.Join(home, ".config")))
+		t.Setenv("HOME", home)
+		target = filepath.Join(value, "rafiki", "rafikid.toml")
+	}
+	t.Setenv(key, "") // register restoration before unsetting the override
+	c.NoError(os.Unsetenv(key))
+	_, err := paths.SetEnvFile(envFile, map[string]string{key: value}, "test fixture")
+	c.NoError(err)
+	return target
+}
+
+func TestInstallDaemonServiceUsesServiceEnvDaemonConfigPath(t *testing.T) {
+	for _, key := range []string{paths.DaemonConfig, "XDG_CONFIG_HOME"} {
+		t.Run(key, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			home, envFile := serviceEnvFixture(t)
+			fallback := paths.DaemonConfigFile()
+			const decoy = "# untouched default config\n"
+			c.NoError(os.MkdirAll(filepath.Dir(fallback), 0o700))
+			c.NoError(os.WriteFile(fallback, []byte(decoy), 0o600))
+			target := serviceEnvConfigOverride(t, key, envFile)
+			t.Setenv(paths.DB, "embedded")
+			_, err := paths.SetEnvFile(envFile, map[string]string{paths.DB: "embedded", paths.Token: "test-secret"}, "test fixture")
+			c.NoError(err)
+			fb := &fakeServiceBackend{}
+			stubServiceBackend(t, fb)
+			var out bytes.Buffer
+			c.NoError(installDaemonService(daemonServiceOptions{DaemonBinary: writeFakeDaemonBinary(t, home), CaptureShellEnv: true}, &out))
+			values, err := readDaemonTOMLEnv(target, paths.DB)
+			c.NoError(err)
+			c.Eq("embedded", values[paths.DB])
+			got, err := os.ReadFile(fallback)
+			c.NoError(err)
+			c.Eq(decoy, string(got))
+			vars, err := paths.ReadEnvFile(envFile)
+			c.NoError(err)
+			_, remains := vars[paths.DB]
+			c.False(remains, "legacy assignment retired only after writing the effective TOML")
+			c.Eq("test-secret", vars[paths.Token])
+			c.NotStrContains(out.String(), "test-secret")
+			c.NotStrContains(out.String(), "No database configured")
+			_, set := os.LookupEnv(key)
+			c.False(set, "install must not apply the service override to itself")
+		})
+	}
 }
 
 func TestInstallDaemonServiceConflictDoesNotWrite(t *testing.T) {
@@ -816,6 +873,10 @@ func TestInstallReportWarnsWhenDatabaseConfigCannotBeRead(t *testing.T) {
 	c.NoError(os.WriteFile(config, []byte("[database]\nmode = 'not-a-mode'\n"), 0o600))
 	report := installReport(serviceSpec{}, envFile, paths.MergeResult{}, nil)
 	c.StrContains(report, "Warning: could not read "+envFile)
+	c.NotStrContains(report, "No database configured")
+	// Once service.env is readable, the TOML path can be checked.
+	c.NoError(os.Remove(envFile))
+	report = installReport(serviceSpec{}, envFile, paths.MergeResult{}, nil)
 	c.StrContains(report, "Warning: could not read "+config)
 	c.NotStrContains(report, "No database configured")
 }

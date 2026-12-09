@@ -12,7 +12,14 @@ import (
 // writeDaemonDB records the database in rafikid.toml and moves an external
 // DSN's password to service.env as PGPASSWORD.
 func writeDaemonDB(dsn string, out io.Writer) (bool, error) {
-	cfg, envFile := paths.DaemonConfigFile(), paths.ServiceEnvFile()
+	envFile := paths.ServiceEnvFile()
+	cfg, err := paths.DaemonConfigFileWithServiceEnv(envFile)
+	if err != nil {
+		return false, err
+	}
+	if err := paths.CheckEnvFileRewrite(envFile); err != nil {
+		return false, err
+	}
 	keys, password, err := daemonDBEdit(cfg, dsn)
 	if err != nil {
 		return false, err
@@ -32,7 +39,10 @@ func writeDaemonDB(dsn string, out io.Writer) (bool, error) {
 
 // checkDaemonDB preflights the on-disk edit without leaving any files behind.
 func checkDaemonDB(dsn string) error {
-	cfg := paths.DaemonConfigFile()
+	cfg, err := paths.DaemonConfigFileWithServiceEnv(paths.ServiceEnvFile())
+	if err != nil {
+		return err
+	}
 	keys, _, err := daemonDBEdit(cfg, dsn)
 	if err != nil {
 		return err
@@ -130,11 +140,19 @@ func writeDaemonSetting(env, value string) (bool, error) {
 		return false, err
 	}
 	section, key, _ := strings.Cut(setting.Key, ".")
-	changed, err := rafikidconfig.SetKey(paths.DaemonConfigFile(), section, key, literal)
+	envFile := paths.ServiceEnvFile()
+	cfg, err := paths.DaemonConfigFileWithServiceEnv(envFile)
+	if err != nil {
+		return false, err
+	}
+	if err := paths.CheckEnvFileRewrite(envFile); err != nil {
+		return false, err
+	}
+	changed, err := rafikidconfig.SetKey(cfg, section, key, literal)
 	if err != nil {
 		return changed, err
 	}
-	keys, err := commentMovedDaemonEnv(paths.ServiceEnvFile(), env)
+	keys, err := commentMovedDaemonEnv(envFile, env)
 	return changed || len(keys) > 0, err
 }
 

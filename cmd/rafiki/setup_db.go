@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -69,16 +70,13 @@ func (r dbResult) Describe() string {
 	return string(r.Mode)
 }
 
-// setupDatabase resolves how the daemon reaches postgres. Mode is `--dsn`
-// (flag Changed) > `--db-mode` (flag Changed) > st.Mode > embedded. A DSN mode
-// does no connectivity probe: the client must not link pgx, so migrateDatabase
-// (which runs in rafikid) is the probe.
-func setupDatabase(ctx context.Context, r runner, w *wizard, st installstate.DB, savedDSN string) (installstate.DB, dbResult, error) {
+// setupDatabaseMode resolves flags before saved state and configuration.
+func setupDatabaseMode(w *wizard, st installstate.DB, savedDSN string) (installstate.DBMode, error) {
 	mode := st.Mode
 	if w.cmd.Flags().Changed("db-mode") {
 		v, err := w.cmd.Flags().GetString("db-mode")
 		if err != nil {
-			return st, dbResult{}, err
+			return installstate.DBModeUnset, err
 		}
 		// The value is validated whenever the flag was given, BEFORE the
 		// precedence chain: a typo must fail even when --dsn outranks it, rather
@@ -89,7 +87,7 @@ func setupDatabase(ctx context.Context, r runner, w *wizard, st installstate.DB,
 				mode = installstate.DBMode(v)
 			}
 		default:
-			return st, dbResult{}, fmt.Errorf("--db-mode must be embedded, managed or dsn")
+			return installstate.DBModeUnset, fmt.Errorf("--db-mode must be embedded, managed or dsn")
 		}
 	}
 	if w.cmd.Flags().Changed("dsn") {
@@ -103,6 +101,17 @@ func setupDatabase(ctx context.Context, r runner, w *wizard, st installstate.DB,
 		} else {
 			mode = installstate.DBModeEmbedded
 		}
+	}
+
+	return mode, nil
+}
+
+// setupDatabase configures the selected mode. DSN mode leaves the connection
+// probe to rafikid migrate: the client must not link pgx.
+func setupDatabase(ctx context.Context, r runner, w *wizard, st installstate.DB, savedDSN string) (installstate.DB, dbResult, error) {
+	mode, err := setupDatabaseMode(w, st, savedDSN)
+	if err != nil {
+		return st, dbResult{}, err
 	}
 
 	if mode == installstate.DBModeDSN {
@@ -129,10 +138,59 @@ func setupDatabase(ctx context.Context, r runner, w *wizard, st installstate.DB,
 	return setupManagedDatabase(ctx, r, w, st, savedDSN)
 }
 
-// setupManagedDatabase runs the rafiki-owned postgres container. It never
-// removes the data volume: a missing RAFIKI_DB beside an existing volume is a
-// refusal, not a reset.
+// preflightManagedSetup checks the edits possible in every Docker state, then
+// plans against the actual state when Docker is already reachable. No installer
+// may run before the checks that can be completed without one.
+func preflightManagedSetup(ctx context.Context, r runner, st installstate.DB, savedDSN string) (*managedDatabasePlan, error) {
+	if st.Port < 0 || st.Port > 65535 {
+		return nil, fmt.Errorf("invalid managed database port %d", st.Port)
+	}
+	// A password-free representative DSN checks both database assignments
+	// without requiring credentials, an allocated port, or a Docker daemon.
+	if err := checkDaemonDB("postgres://rafiki@127.0.0.1/rafiki"); err != nil {
+		return nil, err
+	}
+	available, _, err := dockerPresent(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if !available {
+		if _, inherited := os.LookupEnv("PGPASSWORD"); inherited {
+			if savedDSN == "" || savedDSN == embeddedDSN {
+				return nil, fmt.Errorf("unset the process environment's PGPASSWORD before creating a managed database with a generated password")
+			}
+			// A fresh database cannot use an inherited password. Without
+			// Docker, check that the saved DSN is at least usable for reuse.
+			if err := checkDaemonDB(savedDSN); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+	plan, err := planManagedDatabase(ctx, r, st, savedDSN)
+	if err != nil {
+		return nil, err
+	}
+	return &plan, nil
+}
+
+// setupManagedDatabase never removes the data volume. A missing saved
+// connection beside an existing volume is a refusal, not a reset.
 func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installstate.DB, savedDSN string) (installstate.DB, dbResult, error) {
+	plan, err := planManagedDatabase(ctx, r, st, savedDSN)
+	if err != nil {
+		return st, dbResult{}, err
+	}
+	return plan.apply(ctx, r, w)
+}
+
+type managedDatabasePlan struct {
+	state                 installstate.DB
+	dsn, password, status string
+	create, fresh         bool
+}
+
+func planManagedDatabase(ctx context.Context, r runner, st installstate.DB, savedDSN string) (managedDatabasePlan, error) {
 	st.Mode = installstate.DBModeManaged
 	st.Container = managedPGContainer
 	st.Volume = managedPGVolume
@@ -149,20 +207,20 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 		_, vstderr, verr := r.Run(ctx, nil, "docker", "volume", "inspect", managedPGVolume)
 		volumeExists := verr == nil
 		if verr != nil && !isNoSuchVolume(string(vstderr)) {
-			return st, dbResult{}, fmt.Errorf("docker volume inspect %s: %w: %s", managedPGVolume, verr, strings.TrimSpace(string(vstderr)))
+			return managedDatabasePlan{}, fmt.Errorf("docker volume inspect %s: %w: %s", managedPGVolume, verr, strings.TrimSpace(string(vstderr)))
 		}
 		if volumeExists && (savedDSN == "" || savedDSN == embeddedDSN) {
-			return st, dbResult{}, fmt.Errorf("volume %s exists but no database connection is saved; configure database.dsn in rafikid.toml and PGPASSWORD in service.env, or pass --dsn", managedPGVolume)
+			return managedDatabasePlan{}, fmt.Errorf("volume %s exists but no database connection is saved; configure database.dsn in rafikid.toml and PGPASSWORD in service.env, or pass --dsn", managedPGVolume)
 		}
 
 		port := st.Port
 		if port < 0 || port > 65535 {
-			return st, dbResult{}, fmt.Errorf("invalid managed database port %d", port)
+			return managedDatabasePlan{}, fmt.Errorf("invalid managed database port %d", port)
 		}
 		if port == 0 {
 			p, err := freePort()
 			if err != nil {
-				return st, dbResult{}, err
+				return managedDatabasePlan{}, err
 			}
 			port = p
 		}
@@ -177,19 +235,19 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 		if volumeExists {
 			stripped, password, explicit, err := splitDaemonDB(savedDSN)
 			if err != nil {
-				return st, dbResult{}, err
+				return managedDatabasePlan{}, err
 			}
 			savedRole := managedDSNRole(stripped)
 			pw = password
 			if !explicit {
 				fileEnv, err := paths.ReadEnvFile(paths.ServiceEnvFile())
 				if err != nil {
-					return st, dbResult{}, err
+					return managedDatabasePlan{}, err
 				}
 				pw = fileEnv["PGPASSWORD"]
 			}
 			if pw == "" && !explicit {
-				return st, dbResult{}, fmt.Errorf("volume %s exists but no database password is saved; restore PGPASSWORD in service.env or pass --dsn", managedPGVolume)
+				return managedDatabasePlan{}, fmt.Errorf("volume %s exists but no database password is saved; restore PGPASSWORD in service.env or pass --dsn", managedPGVolume)
 			}
 			if savedRole != "" {
 				role = savedRole
@@ -197,24 +255,50 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 		} else {
 			p, err := randomPassword()
 			if err != nil {
-				return st, dbResult{}, err
+				return managedDatabasePlan{}, err
 			}
 			pw = p
 		}
 
 		dsn := managedDSN(role, pw, port)
 		if err := checkDaemonDB(dsn); err != nil {
-			return st, dbResult{}, err
-		}
-		env := []string{"POSTGRES_USER=" + managedPGUser, "POSTGRES_PASSWORD=" + pw}
-		if _, stderr, rerr := r.Run(ctx, env, dockerRunArgs(port)...); rerr != nil {
-			return st, dbResult{}, fmt.Errorf("docker run %s: %s", managedPGContainer, strings.TrimSpace(string(stderr)))
+			return managedDatabasePlan{}, err
 		}
 		st.Port = port
+		return managedDatabasePlan{state: st, dsn: dsn, password: pw, create: true, fresh: !volumeExists}, nil
+	}
+
+	if status == "running" || status == "exited" || status == "created" {
+		if savedDSN == "" || savedDSN == embeddedDSN {
+			return managedDatabasePlan{}, fmt.Errorf("%s exists but no database connection is saved; configure database.dsn in rafikid.toml or remove the container (its data is in volume %s)", managedPGContainer, managedPGVolume)
+		}
+		if err := checkDaemonDB(savedDSN); err != nil {
+			return managedDatabasePlan{}, err
+		}
+	}
+	switch status {
+	case "running", "exited", "created":
+		return managedDatabasePlan{state: st, dsn: savedDSN, status: status}, nil
+	default:
+		return managedDatabasePlan{}, fmt.Errorf("container %s is in unexpected state %q", managedPGContainer, status)
+	}
+}
+
+func (plan managedDatabasePlan) apply(ctx context.Context, r runner, w *wizard) (installstate.DB, dbResult, error) {
+	st := plan.state
+	// Recheck the actual edit after any prerequisite installer has run.
+	if err := checkDaemonDB(plan.dsn); err != nil {
+		return st, dbResult{}, err
+	}
+	if plan.create {
+		env := []string{"POSTGRES_USER=" + managedPGUser, "POSTGRES_PASSWORD=" + plan.password}
+		if _, stderr, rerr := r.Run(ctx, env, dockerRunArgs(st.Port)...); rerr != nil {
+			return st, dbResult{}, fmt.Errorf("docker run %s: %s", managedPGContainer, strings.TrimSpace(string(stderr)))
+		}
 		// Only a fresh volume runs initdb; the entrypoint's temp server stops and
 		// restarts before the real one is ready, so wait for its marker before the
 		// health wait (which the temp server already satisfies).
-		if !volumeExists {
+		if plan.fresh {
 			if err := waitForInitComplete(ctx, r); err != nil {
 				return st, dbResult{}, err
 			}
@@ -222,35 +306,22 @@ func setupManagedDatabase(ctx context.Context, r runner, w *wizard, st installst
 		if err := waitForHealthy(ctx, r); err != nil {
 			return st, dbResult{}, err
 		}
-		changed, err := writeDaemonDB(dsn, w.out)
+		changed, err := writeDaemonDB(plan.dsn, w.out)
 		if err != nil {
 			return st, dbResult{}, err
 		}
-		return st, dbResult{DSN: dsn, Mode: installstate.DBModeManaged, Port: port, ConfigChanged: changed}, nil
+		return st, dbResult{DSN: plan.dsn, Mode: installstate.DBModeManaged, Port: st.Port, ConfigChanged: changed}, nil
 	}
 
-	if status == "running" || status == "exited" || status == "created" {
-		if savedDSN == "" || savedDSN == embeddedDSN {
-			return st, dbResult{}, fmt.Errorf("%s exists but no database connection is saved; configure database.dsn in rafikid.toml or remove the container (its data is in volume %s)", managedPGContainer, managedPGVolume)
-		}
-		if err := checkDaemonDB(savedDSN); err != nil {
-			return st, dbResult{}, err
-		}
-	}
-	switch status {
-	case "running":
-		return st, dbResult{DSN: savedDSN, Mode: installstate.DBModeManaged, Port: st.Port}, nil
-	case "exited", "created":
-		if _, stderr, serr := r.Run(ctx, nil, "docker", "start", managedPGContainer); serr != nil {
+	if plan.status == "exited" || plan.status == "created" {
+		if _, stderr, err := r.Run(ctx, nil, "docker", "start", managedPGContainer); err != nil {
 			return st, dbResult{}, fmt.Errorf("docker start %s: %s", managedPGContainer, strings.TrimSpace(string(stderr)))
 		}
 		if err := waitForHealthy(ctx, r); err != nil {
 			return st, dbResult{}, err
 		}
-		return st, dbResult{DSN: savedDSN, Mode: installstate.DBModeManaged, Port: st.Port}, nil
-	default:
-		return st, dbResult{}, fmt.Errorf("container %s is in unexpected state %q", managedPGContainer, status)
 	}
+	return st, dbResult{DSN: plan.dsn, Mode: installstate.DBModeManaged, Port: st.Port}, nil
 }
 
 // dockerRunArgs is the `docker run` argv. POSTGRES_USER and POSTGRES_PASSWORD

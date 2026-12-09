@@ -174,6 +174,28 @@ RAFIKI_TOKEN=keep-this
 	c.True(strings.HasSuffix(out, "nothing to migrate\n"), "idempotent even when an environment hint remains")
 }
 
+func TestConfigMigrateRefusesBeforePublishingEitherFile(t *testing.T) {
+	for _, tc := range []struct{ name, extraEnv, extraTOML, diagnostic string }{
+		{"NUL in migrated list", "RAFIKI_PROXY_KINDS=claude,fun\x00di\n", "", "proxy.kinds"},
+		{"NUL in preexisting shadowed list", "", "[proxy]\nkinds = [\"fun\\u0000di\"]\n", "proxy.kinds"},
+		{"uneditable environment tail", "EXAMPLE=\"unfinished\n", "", "unterminated double-quoted value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			env := "RAFIKI_MAX_DEPTH=2\nRAFIKI_TOKEN=test-secret\n" + tc.extraEnv
+			toml := "# keep TOML bytes\n" + tc.extraTOML
+			configFixture(t, env, toml)
+			t.Setenv(paths.ProxyKinds, "claude")
+			out, err := runConfigCmd("migrate")
+			c.Error(err)
+			c.StrContains(err.Error(), tc.diagnostic)
+			c.NotStrContains(out+err.Error(), "test-secret")
+			c.Eq(env, readConfigBytes(t, paths.ServiceEnvFile()))
+			c.Eq(toml, readConfigBytes(t, paths.DaemonConfigFile()))
+		})
+	}
+}
+
 func TestConfigMigrateReportsProcessEnvironmentOnly(t *testing.T) {
 	c := assert.NewAborting(t)
 	configFixture(t, "RAFIKI_MAX_DEPTH=1\n", "[database]\nwork_mem = \"24MB\"\n")

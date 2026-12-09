@@ -349,7 +349,14 @@ func installDaemonTOMLEnv(setupOwnsDBAndListen bool, out io.Writer) error {
 	if len(shell) == 0 {
 		return nil
 	}
-	file := paths.DaemonConfigFile()
+	envFile := paths.ServiceEnvFile()
+	file, err := paths.DaemonConfigFileWithServiceEnv(envFile)
+	if err != nil {
+		return err
+	}
+	if err := paths.CheckEnvFileRewrite(envFile); err != nil {
+		return err
+	}
 	configured, err := readDaemonTOMLEnv(file, names...)
 	if err != nil {
 		return err
@@ -422,7 +429,6 @@ func installDaemonTOMLEnv(setupOwnsDBAndListen bool, out io.Writer) error {
 	if _, err := rafikidconfig.SetSections(file, edits); err != nil {
 		return err
 	}
-	envFile := paths.ServiceEnvFile()
 	if _, err := password.Save(out, envFile, "rafiki daemon credentials"); err != nil {
 		return err
 	}
@@ -579,18 +585,21 @@ func installReport(spec serviceSpec, envFile string, res paths.MergeResult, merg
 	// Legacy environment files can still supply the database when the
 	// installer did not write a TOML database setting.
 	fileVars, envErr := paths.ReadEnvFile(envFile)
-	configPath := paths.DaemonConfigFile()
-	cfg, configErr := readDaemonTOMLEnv(configPath, paths.DB)
+	configPath, configErr := paths.DaemonConfigFileWithServiceEnv(envFile)
+	var cfg map[string]string
+	if configErr == nil {
+		cfg, configErr = readDaemonTOMLEnv(configPath, paths.DB)
+	}
 	if envErr != nil {
 		fmt.Fprintf(&b, "\nWarning: could not read %s to check the daemon's database configuration.\n", envFile)
 	}
-	if configErr != nil {
+	if configErr != nil && envErr == nil {
 		fmt.Fprintf(&b, "\nWarning: could not read %s to check the daemon's database configuration.\n", configPath)
 	}
 	if envErr == nil && configErr == nil && !slices.Contains(res.Defined, paths.DB) && fileVars[paths.DB] == "" && cfg[paths.DB] == "" {
 		fmt.Fprintf(&b, "\nNo database configured in %s or %s. The daemon needs a database to start.\n"+
 			"Set database.mode in rafikid.toml or export %s and re-run `rafiki service install`.\n",
-			paths.DaemonConfigFile(), envFile, paths.DB)
+			configPath, envFile, paths.DB)
 	}
 
 	if len(spec.SkippedEnv) > 0 {

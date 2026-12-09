@@ -403,6 +403,9 @@ func migrateDaemonConfig(out io.Writer, envPath, configPath string) error {
 		keys = append(keys, move.env)
 		notes[move.env] = move.target()
 	}
+	if err := paths.CheckEnvFileRewrite(envPath); err != nil {
+		return err
+	}
 	if _, err := rafikidconfig.SetSections(configPath, edits); err != nil {
 		return err
 	}

@@ -672,6 +672,28 @@ func ReadEnvFile(path string) (map[string]string, error) {
 	return out, nil
 }
 
+// DaemonConfigFileWithServiceEnv resolves the same path as DaemonConfigFile
+// after LoadEnvFile, without changing the process environment. envPath must be
+// selected before applying service.env, as it is at daemon startup.
+func DaemonConfigFileWithServiceEnv(envPath string) (string, error) {
+	vars, _, _, err := readEnvFile(envPath)
+	if err != nil {
+		return "", err
+	}
+	return daemonConfigFile(func(key string) string {
+		if value, ok := os.LookupEnv(key); ok {
+			return value
+		}
+		for _, v := range vars {
+			// LoadEnvFile skips assignments that os.Setenv cannot apply.
+			if v.Key == key && !strings.ContainsRune(v.Value, 0) {
+				return v.Value
+			}
+		}
+		return ""
+	}), nil
+}
+
 // CheckEnvFileRewrite checks that the environment file can be parsed and edited.
 // A missing file is allowed; no file or directory is created.
 func CheckEnvFileRewrite(path string) error {
