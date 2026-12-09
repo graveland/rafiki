@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -116,6 +117,63 @@ func TestAgentSendPeerSiblingReceivesAttributedMessage(t *testing.T) {
 	sess := mcpConnect(t, d.proxyURL, credential)
 	mcpOK(t, sess, "agent_send", map[string]any{"agent": b, "message": mcpText})
 	waitPeerMessage(t, ctx, client, token, b, fmt.Sprintf(`from %s ("%s"): %s`, a, display, mcpText), "message")
+}
+
+func TestAgentSendPeerMCPStepsOnly(t *testing.T) {
+	t.Parallel()
+	d, dumps := agentNoteDaemon(t, "RAFIKI_EXECUTORS_ENABLED=1", "RAFIKI_CONTROL_LISTEN=")
+	dsn := os.Getenv("RAFIKI_TEST_DSN")
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	ck := assert.NewAborting(t)
+	senderDir := t.TempDir()
+	bin := t.TempDir()
+	ck.NoError(os.Symlink(fakeClaudeBin(t), filepath.Join(bin, "claude")))
+	pool := openPool(t, dsn)
+	t.Cleanup(pool.Close)
+	owner, token := createRecallUser(t, pool, "send-mcp-steps-"+nextDaemonID(), false)
+	startLocalExecutorWith(t, d, dsn, senderDir, owner, []string{"--launch", "claude"}, []string{
+		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"FAKE_CLAUDE_DIR=" + dumps,
+	})
+	const name = "send-mcp-steps-a"
+	const file = "report.md"
+	marker := uniqueMarker("mcp-step-output")
+	ck.NoError(os.WriteFile(filepath.Join(senderDir, file), []byte(marker+"\n"), 0o600))
+	spawned := mcpOK(t, mcpConnect(t, d.proxyURL, token), "agent_spawn", map[string]any{
+		"name": name, "kind": "claude", "model": "anthropic/sonnet-latest", "cwd": senderDir,
+		"prompt": "Integration-test filler; the fake Claude child never answers it.",
+	})
+	sender := mcpFirstAgentID(t, spawned)
+	ck.NotEq("", sender, "agent_spawn returned no child ID")
+	credential := waitClaudeDump(t, d, dumps, sender).envValue("RAFIKI_MCP_TOKEN")
+	client := peerSendClient(d)
+	target := ownerScopedSpawnFundi(t, ctx, client, token, "send-mcp-steps-b")
+
+	// No message or where field: the mounted child tool must accept steps
+	// alone and run the relative read in the sender's workspace by default.
+	result := mcpOK(t, mcpConnect(t, d.proxyURL, credential), "agent_send", map[string]any{
+		"agent": target,
+		"steps": []map[string]any{{"read": map[string]any{"path": file}, "echo": true}},
+	})
+	ck.StrContains(result, "delivered to "+target)
+	ck.StrContains(result, "step 1 read (sender): ok,")
+	ck.StrContains(result, marker)
+
+	// Check the actual mode in the inbox, not an inference from the envelope.
+	var mode, body string
+	ck.NoError(pool.QueryRow(ctx, `SELECT mode, body FROM conversations.agent_inbox
+		WHERE child_id = $1 AND source = ''`, target).Scan(&mode, &body))
+	ck.Eq("steer", mode)
+	prefix := fmt.Sprintf("<rafiki-event source=\"message\">\nfrom %s (%q): ", sender, name)
+	attributed, ok := strings.CutPrefix(body, prefix)
+	ck.True(ok, "wrong sender envelope in %q", body)
+	attributed, ok = strings.CutSuffix(attributed, "\n</rafiki-event>")
+	ck.True(ok, "missing closing envelope in %q", body)
+	ck.True(strings.HasPrefix(attributed, "[rafiki steps "), "expected rendered steps alone, got %q", attributed)
+	ck.StrContains(attributed, " 1 read (sender): "+file+" ===\n")
+	ck.StrContains(attributed, fmt.Sprintf("%6d\t%s\n", 1, marker))
+	waitPeerMessage(t, ctx, client, token, target, fmt.Sprintf("from %s (%q): %s", sender, name, attributed), "message")
 }
 
 func TestAgentSendPeerLargeMessageIsUntruncated(t *testing.T) {
