@@ -216,17 +216,33 @@ func (i *Insights) turnMetricsByOrdinal(ctx context.Context, conversationID stri
 	return out, rows.Err()
 }
 
-// availableSkills recovers the skill catalog from the latest non-null
-// prefix_content (the static system prompt lists skills as "- name: ...").
-// When the prefix carries no such listing, it falls back to the union of
-// skills actually invoked in the transcript.
+// availableSkills recovers the latest turn's skill catalog (the system prompt
+// lists skills as "- name: ..."). A keyed turn can only use an envelope with
+// that key at or before its intent. An unkeyed turn keeps the legacy latest
+// stored envelope lookup. With no catalog, use the skills actually invoked.
 func (i *Insights) availableSkills(ctx context.Context, conversationID string, invoked map[string]struct{}) ([]string, error) {
 	var prefix []byte
 	var split bool
 	err := i.pool.QueryRow(ctx, `
-		SELECT prefix_content, prefix_key IS NOT NULL FROM conversations.conversation_turn
-		 WHERE conversation_id = $1::uuid AND prefix_content IS NOT NULL
-		 ORDER BY created_at DESC, id DESC LIMIT 1`, conversationID).Scan(&prefix, &split)
+        WITH latest AS (
+            SELECT id, created_at, prefix_key FROM conversations.conversation_turn
+             WHERE conversation_id = $1::uuid
+             ORDER BY created_at DESC, id DESC LIMIT 1
+        )
+        SELECT p.prefix_content, p.prefix_key IS NOT NULL
+          FROM latest l CROSS JOIN LATERAL (
+            (SELECT prefix_content, prefix_key FROM conversations.conversation_turn
+              WHERE l.prefix_key IS NOT NULL AND conversation_id = $1::uuid
+                AND prefix_content IS NOT NULL AND prefix_key = l.prefix_key
+                AND (created_at, id) <= (l.created_at, l.id)
+              ORDER BY created_at DESC, id DESC LIMIT 1)
+            UNION ALL
+            (SELECT prefix_content, prefix_key FROM conversations.conversation_turn
+              WHERE l.prefix_key IS NULL AND conversation_id = $1::uuid
+                AND prefix_content IS NOT NULL
+                AND (created_at, id) <= (l.created_at, l.id)
+              ORDER BY created_at DESC, id DESC LIMIT 1)
+          ) p`, conversationID).Scan(&prefix, &split)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("export: load prefix_content: %w", err)
 	}

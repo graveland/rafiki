@@ -78,7 +78,7 @@ func TestPrefixKeyWrittenAtIntent(t *testing.T) {
 	c.Nil(got)
 }
 
-func TestStoreOnChangeUsesPrefixKey(t *testing.T) {
+func TestStoreReusesEarlierEnvelopeByPrefixKey(t *testing.T) {
 	ctx := context.Background()
 	s, pool := newTestStore(t)
 	c := assert.NewAborting(t)
@@ -97,11 +97,15 @@ func TestStoreOnChangeUsesPrefixKey(t *testing.T) {
 		_, value := readStoredPrefix(t, pool, id)
 		return value
 	}
-	c.NotNil(store(body("v1", "tool description"), true))
-	c.Nil(store(body("v2", "tool description"), true))
-	c.NotNil(store(body("v3", "changed description"), true))
-	c.NotNil(store(body("v3", "changed description"), false), "legacy writer with a NULL key stores raw")
-	c.NotNil(store(body("v3", "changed description"), true), "a legacy predecessor does not suppress storage")
+	first := body("v1", "tool description")
+	other := body("v3", "changed description")
+	c.NotNil(store(first, false), "legacy writes raw content")
+	c.NotNil(store(first, true), "legacy content cannot suppress keyed storage")
+	c.Nil(store(body("v2", "tool description"), true), "volatile fields do not affect reuse")
+	c.NotNil(store(other, true))
+	c.Nil(store(first, true), "A/B/A reuses the first A")
+	c.NotNil(store(other, false), "unkeyed writes still store raw content")
+	c.Nil(store(other, true), "an intervening keyless row does not prevent reuse")
 }
 
 func prefixPartFixture(t *testing.T, pool *pgxpool.Pool) (body []byte, refs [][]byte) {
@@ -184,21 +188,98 @@ func TestCompleteCapturedTurnStoresPartsInTheTransaction(t *testing.T) {
 	assertExpandedPrefix(t, pool, body, value)
 }
 
-func TestPrefixHashUnchanged(t *testing.T) {
-	ctx := context.Background()
+func TestCompleteCapturedTurnRecoversMissingSameKeyPrefix(t *testing.T) {
+	for _, predecessor := range []string{"failed", "pending"} {
+		t.Run(predecessor, func(t *testing.T) {
+			ctx := t.Context()
+			s, pool := newTestStore(t)
+			c := assert.NewAborting(t)
+			body, refs := prefixPartFixture(t, pool)
+			session := uuid.NewString()
+			convID := newPrefixTestConversation(t, s, session)
+			req := reqOf(t, body)
+			hash, key := req.PrefixHash(), keyOf(t, body)
+			first, firstAt := insertPrefixTestTurn(t, s, convID, hash, key)
+			if predecessor == "failed" {
+				c.NoError(s.FailTurn(ctx, first, firstAt, "interrupted before prefix storage"))
+			}
+			second, secondAt := insertPrefixTestTurn(t, s, convID, hash, key)
+			call := func(id string, at time.Time, reply string) TurnCompletion {
+				return withCompletionPrefixKey(t, completion(t, id, at, convID, session, "", reply, body, hash, canonicalReply(reply, "ok")))
+			}
+			_, value := readStoredPrefix(t, pool, first)
+			c.Nil(value)
+			c.NoError(s.CompleteCapturedTurn(ctx, call(second, secondAt, "msg_second")))
+			_, value = readStoredPrefix(t, pool, second)
+			assertExpandedPrefix(t, pool, body, value)
+			if predecessor == "pending" {
+				// The two intents overlap. The older call must not reuse the
+				// newer call's envelope when completing in reverse order.
+				c.NoError(s.CompleteCapturedTurn(ctx, call(first, firstAt, "msg_first")))
+				_, value = readStoredPrefix(t, pool, first)
+				assertExpandedPrefix(t, pool, body, value)
+			}
+			assertPrefixPartCount(t, pool, refs, 2)
+		})
+	}
+}
+
+func TestCompleteCapturedTurnStoresUnkeyedEnvelopeRaw(t *testing.T) {
 	s, pool := newTestStore(t)
-	c := assert.NewAborting(t)
+	body, refs := prefixPartFixture(t, pool)
 	session := uuid.NewString()
 	convID := newPrefixTestConversation(t, s, session)
-	body := []byte(`{"model":"m","max_tokens":9007199254740993,"messages":[{"role":"user","content":"hi"}]}`)
-	req := reqOf(t, body)
-	hash := req.PrefixHash()
-	c.NotEmpty(hash)
-	id, at := insertPrefixTestTurn(t, s, convID, hash, keyOf(t, body))
-	c.NoError(s.CompleteCapturedTurn(ctx, withCompletionPrefixKey(t, completion(t, id, at, convID, session, "", "msg_hash", body, hash, canonicalReply("msg_hash", "ok")))))
-	var got string
-	c.NoError(pool.QueryRow(ctx, `SELECT prefix_hash FROM conversations.conversation_turn WHERE id=$1`, id).Scan(&got))
-	c.Eq(hash, got)
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		// A key error on an otherwise storable envelope leaves an unkeyed intent.
+		{"key error", body},
+		// No request nodes: use the head from the preceding completion.
+		{"JSON null", []byte(`null`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			id, at := insertPrefixTestTurn(t, s, convID, "", "")
+			reply := "msg_" + uuid.NewString()
+			call := completion(t, id, at, convID, session, "", reply, tc.body, "", canonicalReply(reply, "ok"))
+			c.NoError(s.CompleteCapturedTurn(t.Context(), call))
+			key, value := readStoredPrefix(t, pool, id)
+			c.Nil(key)
+			want, _, err := call.Req.EnvelopeAndBreakpoints()
+			c.NoError(err)
+			want, err = prefixpart.Canonical(want)
+			c.NoError(err)
+			got, err := prefixpart.Canonical(value)
+			c.NoError(err)
+			c.Eq(string(want), string(got))
+		})
+	}
+	assertPrefixPartCount(t, pool, refs, 0)
+}
+
+func TestCompleteCapturedTurnRejectsMismatchedPrefixKey(t *testing.T) {
+	ctx := t.Context()
+	s, pool := newTestStore(t)
+	c := assert.NewAborting(t)
+	body, refs := prefixPartFixture(t, pool)
+	session := uuid.NewString()
+	convID := newPrefixTestConversation(t, s, session)
+	intentKey := keyOf(t, []byte(`{"model":"other"}`))
+	id, at := insertPrefixTestTurn(t, s, convID, "", intentKey)
+	call := withCompletionPrefixKey(t, completion(t, id, at, convID, session, "", "msg_mismatch", body, "", canonicalReply("msg_mismatch", "ok")))
+	c.ErrorContains(s.CompleteCapturedTurn(ctx, call), "stale/skewed key")
+	key, value := readStoredPrefix(t, pool, id)
+	c.NotNil(key)
+	c.Eq(intentKey, *key)
+	c.Nil(value)
+	assertPrefixPartCount(t, pool, refs, 0)
+	var status string
+	var nodes int
+	c.NoError(pool.QueryRow(ctx, `SELECT status FROM conversations.conversation_turn WHERE id=$1 AND created_at=$2`, id, at).Scan(&status))
+	c.Eq("pending", status)
+	c.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.conversation_message WHERE conversation_id=$1`, convID).Scan(&nodes))
+	c.Eq(0, nodes)
 }
 
 func TestUnkeyedPrefixStaysRaw(t *testing.T) {

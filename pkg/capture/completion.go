@@ -125,7 +125,7 @@ func (s *CaptureStore) CompleteCapturedTurn(ctx context.Context, c TurnCompletio
 				return fmt.Errorf("decompose: %w", err)
 			}
 		}
-		changed, err := s.prefixChanged(ctx, c.ConversationID, c.CreatedAt, c.PrefixKey)
+		storePrefix, err := s.needsTurnPrefix(ctx, c.ConversationID, c.TurnID, c.CreatedAt, c.PrefixKey)
 		if err != nil {
 			return err
 		}
@@ -135,7 +135,7 @@ func (s *CaptureStore) CompleteCapturedTurn(ctx context.Context, c TurnCompletio
 		}
 		var stored []byte
 		var parts []prefixpart.Part
-		if changed {
+		if storePrefix {
 			stored, parts, err = prepareTurnPrefix(envelope, c.PrefixKey)
 			if err != nil {
 				return err
@@ -192,7 +192,7 @@ func (s *CaptureStore) CompleteCapturedTurn(ctx context.Context, c TurnCompletio
       AND prefix_key IS NOT DISTINCT FROM $21::text`,
 				c.TurnID, c.CreatedAt, nullifyBytes(conv.StorableJSON(c.Response)), nullify(c.StopReason), nullify(c.Upstream),
 				c.InputTokens, c.OutputTokens, c.CacheReadTokens, c.CacheCreationTokens, c.LatencyMS, c.Model,
-				nullify(c.ServedProvider), chainKey, nullUUID(threadID), head, respOrd, changed,
+				nullify(c.ServedProvider), chainKey, nullUUID(threadID), head, respOrd, storePrefix,
 				stored, bps, c.ConversationID, nullify(c.PrefixKey))
 			if err != nil {
 				return err

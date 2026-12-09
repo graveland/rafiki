@@ -974,7 +974,7 @@ func (p *MessagesProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer span.End()
 
 	// Best-effort capture setup (never blocks the proxy on failure).
-	cr := p.beginCapture(r, req, model)
+	cr := p.beginCapture(r, req, model, prefixpart.Key)
 	defer p.reportCapture(r, cr, req)
 	if cr.refused != "" {
 		http.Error(w, "rafiki capture unavailable: "+cr.refused, http.StatusServiceUnavailable)
@@ -2003,7 +2003,7 @@ func authorAttributionParsed(b claudethread.Billing, ok bool, source string) (au
 //     main thread continues" from "an independent thread starts". A founder
 //     that omits the flag keeps the pre-fix behavior (root row), never a
 //     spuriously forked main thread.
-func (p *MessagesProxy) beginCapture(r *http.Request, req *anthropicreq.Request, model string) captureRef {
+func (p *MessagesProxy) beginCapture(r *http.Request, req *anthropicreq.Request, model string, keyForEnvelope func([]byte) (string, error)) captureRef {
 	if p.store == nil {
 		return captureRef{} // capture-less (no store configured)
 	}
@@ -2115,7 +2115,7 @@ func (p *MessagesProxy) beginCapture(r *http.Request, req *anthropicreq.Request,
 	envelope, _, keyErr := req.EnvelopeAndBreakpoints()
 	var prefixKey string
 	if keyErr == nil {
-		prefixKey, keyErr = prefixpart.Key(envelope)
+		prefixKey, keyErr = keyForEnvelope(envelope)
 	}
 	if keyErr != nil {
 		p.logger.WarnContext(r.Context(), "proxy capture: compute prefix key failed", "conversation", convID, "error", keyErr)

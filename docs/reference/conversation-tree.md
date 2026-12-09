@@ -488,21 +488,25 @@ rewritten, and cache markers are added.
 
 ### Stored request prefixes
 
-`prefix_content` holds the request envelope (the request minus `messages`) on
-change. The comparison uses `prefix_key` from `pkg/prefixpart.Key`, which
-ignores `messages`, `diagnostics` (including `previous_message_id`), and Claude
-Code's `x-anthropic-billing-header:` text block in `system`. These fields are
-ignored only for comparison, not removed from a stored envelope. A missing key
-on either turn cannot establish equality. `prefix_hash` is still written by the
-same algorithm for continuity and the `ProviderGuard` cache-miss check.
+`prefix_content` holds the request envelope (the request minus `messages`).
+A keyed turn stores its envelope unless an earlier turn in the same conversation
+already holds content for that key. A failed or pending intent without content
+does not suppress the write. Concurrent calls can store duplicate envelopes.
+`pkg/prefixpart.Key` ignores `diagnostics` (including `previous_message_id`)
+and Claude Code's `x-anthropic-billing-header:` text block in `system` for
+comparison. Both stay in the stored envelope. `prefix_hash` still uses the same
+algorithm for continuity and the `ProviderGuard` cache-miss check.
 
 Keyed envelopes are encoded by `prefixpart.Split`: large values and literal
 objects bearing the reserved `$part` key become `{"$part":"<hex>"}` references.
 The referenced values live in `conversations.prefix_part`, shared across turns
 and conversations. One transaction inserts the parts and writes the turn's
-prefix. Readers of non-SQL-NULL `prefix_content` use `prefixpart.ExpandPrefix`
-with the row's `prefix_key IS NOT NULL` flag, so unkeyed envelopes (including
-JSON null) are not interpreted as references.
+prefix. To resolve a keyed turn's envelope, readers select the latest stored
+content with the same key at or before that turn, ordered by `(created_at, id)`.
+If no match exists, the envelope is unavailable. Keyless turns keep the legacy
+lookup of the latest stored envelope at or before the turn. Readers pass the
+selected content row's `prefix_key IS NOT NULL` flag to `prefixpart.ExpandPrefix`,
+so unkeyed envelopes (including JSON null) are not interpreted as references.
 
 Part addresses hash canonical input to JSONB, not necessarily the JSONB value
 read back. JSONB preserves numeric values but can rewrite their spelling, so a

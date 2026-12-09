@@ -245,8 +245,15 @@ reason, and `--force` is the acknowledgement.
 
 ### Compacting stored request prefixes
 
-After applying the prefix-parts migration, **upgrade every daemon writer on
-this database before starting compaction**. Upgraded daemons can stay running.
+Apply migration `0087_prefix_parts` first. Upgrade every reader of stored
+prefixes before allowing any split writer, including the compactor, to run.
+If readers and writers ship in one daemon binary, stop the old fleet before
+starting the upgraded fleet rather than rolling new writers out beside old
+readers. Old readers cannot expand split envelopes.
+
+Before compaction, upgrade every daemon writer on the database. Upgraded
+daemons can stay running during compaction.
+
 `rafikid db compact-prefixes --dry-run` counts candidates without rewriting
 turns. Run `rafikid db compact-prefixes` to deduplicate legacy envelopes on
 completed turns and fill in missing comparison keys. It commits one batch at a
@@ -261,6 +268,13 @@ numbers, so live and backfilled comparison keys or part addresses can differ
 for otherwise equivalent content. The routing prefix hash is not changed.
 Reported bytes cover the rewritten `prefix_content` column only, not parts,
 indexes, or the space the operating system can reclaim.
+
+For a schema downgrade, stop the daemons and compactor first and use the
+default `READ COMMITTED` isolation level. The `0087` down migration refuses if any turn has both a non-NULL
+`prefix_key` and non-NULL `prefix_content`. It leaves the envelope, its key,
+and its parts intact. Once split content exists, keep split-capable readers or
+restore a backup taken before split writes. Do not drop the column or parts
+table by hand to bypass the guard.
 
 To return freed space to the operating system, stop every daemon using the
 database before the following table rewrite, which takes an exclusive lock

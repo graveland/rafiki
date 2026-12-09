@@ -420,7 +420,7 @@ type TurnIntent struct {
 	AuthorUserID   string // conversations.users.id; empty → unattributed (SQL NULL)
 	AuthorKind     string // 'human' | 'agent' | 'system' (may be empty)
 	PrefixHash     string // sha256 of the static cache-prefix (request minus messages); see PrefixHash
-	PrefixKey      string // pkg/prefixpart.Key of the envelope; compared with the previous turn to decide whether to store prefix_content
+	PrefixKey      string // pkg/prefixpart.Key of the envelope; reuses stored content from earlier turns with the same key
 	Protocol       string // 'anthropic' (default when empty) | 'openai'; how to read the JSONB
 	RequestHeadID  string // conversation_message.id of the last path row the request covered; empty → NULL
 	TrimFrom       *int   // first path position a trim dropped; nil with TrimTo nil → nothing trimmed
@@ -609,9 +609,9 @@ func (s *CaptureStore) FailTurn(ctx context.Context, turnID string, createdAt ti
 // clear root and names no usable id therefore attaches as a new root.
 //
 // Content is stored verbatim (conv.StorableJSON'd; empty content becomes JSON null).
-// Also stores prefix_content on this turn when prefixKey is empty or differs from the
-// previous turn's, and records cache-breakpoints on the turn. A request that is
-// already decoded is passed in (pkg/anthropicreq), so this path never re-parses
+// Records cache breakpoints and stores prefix_content unless an earlier turn
+// already holds content for the same non-empty key. The request is already
+// decoded (pkg/anthropicreq), so this path never re-parses
 // the body. Returns the error for the caller to escalate (the proxy fails the
 // turn) and never alters req. It never panics on a request it cannot decode —
 // every accessor answers a zero result — but a NIL req is a caller bug and
@@ -978,7 +978,8 @@ func headText(content []byte) string {
 }
 
 // StoreTurnPrefix records a turn's cache_breakpoints (always) and its
-// prefix_content (on change by prefixKey). It does not touch message rows.
+// prefix_content (unless an earlier turn holds it for the same non-empty key).
+// It does not touch message rows.
 func (s *CaptureStore) StoreTurnPrefix(ctx context.Context, convID, turnID string, createdAt time.Time, prefixKey string, req *anthropicreq.Request) error {
 	envelope, breakpoints, err := splitEnvelopeAndBreakpoints(req)
 	if err != nil {
@@ -1018,7 +1019,7 @@ func (s *CaptureStore) StoreTurnPrefixBreakpoints(ctx context.Context, convID, t
 // breakpoints: the shared write path behind both public entry points. A nil
 // breakpoints slice records NULL, an empty one records [].
 func (s *CaptureStore) storeTurnPrefix(ctx context.Context, convID, turnID string, createdAt time.Time, envelope []byte, breakpoints []int, prefixKey string) error {
-	changed, err := s.prefixChanged(ctx, convID, createdAt, prefixKey)
+	storePrefix, err := s.needsTurnPrefix(ctx, convID, turnID, createdAt, prefixKey)
 	if err != nil {
 		return err
 	}
@@ -1030,8 +1031,8 @@ func (s *CaptureStore) storeTurnPrefix(ctx context.Context, convID, turnID strin
 		}
 	}
 	// cache_breakpoints is a per-request property (always recorded); prefix_content
-	// is stored only when the envelope changed from the previous turn.
-	if changed {
+	// is stored unless an earlier turn has reusable content.
+	if storePrefix {
 		stored, parts, err := prepareTurnPrefix(envelope, prefixKey)
 		if err != nil {
 			return err
@@ -1056,10 +1057,15 @@ func (s *CaptureStore) storeTurnPrefix(ctx context.Context, convID, turnID strin
 		}
 		return tx.Commit(ctx)
 	}
-	if _, err := s.pool.Exec(ctx,
-		`UPDATE conversations.conversation_turn SET cache_breakpoints=$3 WHERE id=$1::uuid AND created_at=$2`,
-		turnID, createdAt, bps); err != nil {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE conversations.conversation_turn SET cache_breakpoints=$3
+		  WHERE id=$1::uuid AND created_at=$2 AND prefix_key IS NOT DISTINCT FROM $4::text`,
+		turnID, createdAt, bps, nullify(prefixKey))
+	if err != nil {
 		return fmt.Errorf("store turn prefix: breakpoints: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("store turn prefix: no matching turn with the supplied prefix key")
 	}
 	return nil
 }
@@ -1078,24 +1084,23 @@ func prepareTurnPrefix(envelope []byte, prefixKey string) ([]byte, []prefixpart.
 	return stored, parts, nil
 }
 
-// prefixChanged compares with the most recent turn strictly before createdAt.
-// A missing key on either turn cannot establish equality.
-func (s *CaptureStore) prefixChanged(ctx context.Context, convID string, createdAt time.Time, prefixKey string) (bool, error) {
+// needsTurnPrefix tests for a durable earlier envelope, not just a matching
+// intent. A concurrent completion can only make this call store an extra copy.
+// Order by intent timestamp and UUID, the same order readers use.
+func (s *CaptureStore) needsTurnPrefix(ctx context.Context, convID, turnID string, createdAt time.Time, prefixKey string) (bool, error) {
 	if prefixKey == "" {
 		return true, nil
 	}
-	var prev string
-	err := s.pool.QueryRow(ctx,
-		`SELECT coalesce(prefix_key,'') FROM conversations.conversation_turn
-		  WHERE conversation_id=$1 AND created_at < $2
-		  ORDER BY created_at DESC, id DESC LIMIT 1`, convID, createdAt).Scan(&prev)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return true, nil
-	}
+	var exists bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM conversations.conversation_turn
+		 WHERE conversation_id=$1 AND prefix_key=$2 AND prefix_content IS NOT NULL
+		   AND (created_at, id) < ($3, $4::uuid)
+	)`, convID, prefixKey, createdAt, turnID).Scan(&exists)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("store turn prefix: check for earlier content: %w", err)
 	}
-	return prev != prefixKey, nil
+	return !exists, nil
 }
 
 // splitEnvelopeAndBreakpoints returns (request-minus-messages JSONB, cache_control breakpoint

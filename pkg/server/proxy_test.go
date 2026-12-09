@@ -49,8 +49,11 @@ func parsed(t *testing.T, body []byte) *anthropicreq.Request {
 type fakeProxyStore struct {
 	convTokens []capture.ModelTokens
 
-	lastIntentPrefixKey     string
-	lastCompletionPrefixKey string
+	lastIntentPrefixKey      string
+	lastIntentPrefixHash     string
+	lastCompletionPrefixHash string
+	lastFallbackPrefixKey    string
+	lastCompletionPrefixKey  string
 
 	intents              int
 	completes            int
@@ -149,6 +152,7 @@ func (f *fakeProxyStore) InsertTurnIntent(ctx context.Context, t capture.TurnInt
 	}
 	f.lastIntentModel = t.Model
 	f.lastIntentPrefixKey = t.PrefixKey
+	f.lastIntentPrefixHash = t.PrefixHash
 	f.lastIntentSource = t.Source
 	f.lastIntentAuthorKind = t.AuthorKind
 	return "turn-1", time.Unix(0, 0), nil
@@ -169,12 +173,13 @@ func (f *fakeProxyStore) CompleteTurn(ctx context.Context, r capture.TurnResult)
 // error is dropped.
 func (f *fakeProxyStore) CompleteCapturedTurn(ctx context.Context, c capture.TurnCompletion) error {
 	f.lastCompletionPrefixKey = c.PrefixKey
+	f.lastCompletionPrefixHash = c.PrefixHash
 	f.calls = append(f.calls, "CompleteCapturedTurn")
 	if err := f.CompleteTurn(ctx, c.TurnResult); err != nil {
 		return err
 	}
 	_ = f.recordThread(ctx, c.Session, c.ConversationID, c.TurnID, c.CreatedAt, c.PrevMessageID, c.OwnMessageID, c.IsSubagent, false)
-	head, err := f.decomposeRequest(ctx, c.ConversationID, c.TurnID, c.CreatedAt, c.Req, c.PrefixKey, c.PrevMessageID, false)
+	head, err := f.decomposeRequest(ctx, c.ConversationID, c.TurnID, c.CreatedAt, c.Req, c.PrevMessageID, false)
 	if err != nil {
 		return err
 	}
@@ -209,12 +214,13 @@ func (f *fakeProxyStore) FailCompletedTurn(ctx context.Context, r capture.TurnRe
 }
 
 func (f *fakeProxyStore) DecomposeRequest(ctx context.Context, convID, turnID string, createdAt time.Time, prefixKey string, req *anthropicreq.Request, prevMessageID string) (string, error) {
-	return f.decomposeRequest(ctx, convID, turnID, createdAt, req, prefixKey, prevMessageID, true)
+	f.lastFallbackPrefixKey = prefixKey
+	return f.decomposeRequest(ctx, convID, turnID, createdAt, req, prevMessageID, true)
 }
 
 // decomposeRequest is DecomposeRequest with the call log made optional, so a
 // delegation from CompleteCapturedTurn logs only the outer completion.
-func (f *fakeProxyStore) decomposeRequest(ctx context.Context, convID, turnID string, createdAt time.Time, req *anthropicreq.Request, prefixHash, prevMessageID string, logCall bool) (string, error) {
+func (f *fakeProxyStore) decomposeRequest(ctx context.Context, convID, turnID string, createdAt time.Time, req *anthropicreq.Request, prevMessageID string, logCall bool) (string, error) {
 	if logCall {
 		f.calls = append(f.calls, "DecomposeRequest")
 	}
@@ -278,7 +284,8 @@ func TestMessagesProxyStreamsAndCaptures(t *testing.T) {
 	p.store = fs // inject fake
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude","stream":true}`))
+	const body = `{"model":"claude","stream":true,"system":[{"type":"text","text":"x-anthropic-billing-header: cch=abc;"}],"max_tokens":9007199254740993}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
 	req.Header.Set("X-Rafiki-Session", "sess-1")
 	p.ServeHTTP(rec, req)
 
@@ -291,6 +298,12 @@ func TestMessagesProxyStreamsAndCaptures(t *testing.T) {
 		t.Errorf("captured stop=%q out=%d, want end_turn/9", fs.lastStop, fs.lastOut)
 	}
 	c.Eq("claude", fs.lastIntentModel, "captured intent model")
+	parsed, err := anthropicreq.Parse([]byte(body))
+	c.Require().NoError(err)
+	wantHash := parsed.PrefixHash()
+	c.NotEmpty(wantHash)
+	c.Eq(wantHash, fs.lastIntentPrefixHash, "proxy intent preserves the routing hash")
+	c.Eq(wantHash, fs.lastCompletionPrefixHash, "proxy completion preserves the routing hash")
 	c.NotEmpty(fs.lastIntentPrefixKey, "intent records the comparison key")
 	c.Eq(fs.lastIntentPrefixKey, fs.lastCompletionPrefixKey, "completion reuses the intent key")
 	// No X-Rafiki-Source header → source defaults to "claude"; interactive proxy
@@ -444,6 +457,8 @@ func TestMessagesProxyCompletionFailureKeepsUsageThreadAndPrompt(t *testing.T) {
 	c.Eq(int64(9), fs.lastFailCompleted.OutputTokens, "usage recorded on the failed completion, output tokens")
 	c.StrContains(fs.lastFailMsg, "capture completion failed:", "fail message")
 	c.EqDeep([]string{"FailCompletedTurn", "RecordThread", "DecomposeRequest"}, tailOf(fs.calls, 3), "failure path order")
+	c.NotEmpty(fs.lastIntentPrefixKey)
+	c.Eq(fs.lastIntentPrefixKey, fs.lastFallbackPrefixKey, "completion failure preserves the intent key")
 }
 
 // The failed completion's own fallback: a FailCompletedTurn that cannot write
@@ -591,6 +606,8 @@ func TestMessagesProxyUpstreamErrorDecomposeFailureReachesTurn(t *testing.T) {
 	req.Header.Set("X-Rafiki-Session", "sess-uedecomp")
 	p.ServeHTTP(rec, req)
 
+	c.NotEmpty(fs.lastIntentPrefixKey)
+	c.Eq(fs.lastIntentPrefixKey, fs.lastFallbackPrefixKey, "HTTP error decomposition preserves the intent key")
 	c.Require().Eq(2, fs.fails, "FailTurn calls: upstream reason, then the capture failure")
 	c.StrContains(fs.lastFailMsg, "upstream status 400", "final reason keeps the upstream failure")
 	c.StrContains(fs.lastFailMsg, "decompose request failed:", "final reason names the capture failure")
@@ -2553,4 +2570,29 @@ func TestRawTraceCapturesRealHeaders(t *testing.T) {
 	err := json.Unmarshal(rec.inserted[0].RespHeaders, &respHeaders)
 	c.Require().NoError(err, "RespHeaders not valid JSON: %v (%s)", err, rec.inserted[0].RespHeaders)
 	c.Eq("42", respHeaders["Anthropic-Ratelimit-Requests-Remaining"], "resp Anthropic-Ratelimit-Requests-Remaining")
+}
+
+func TestBeginCapturePrefixKeyErrorKeepsUnkeyedIntent(t *testing.T) {
+	c := assert.NewAborting(t)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	p := NewMessagesProxy(nil, nil, "real-key", "", "", nil, logger)
+	fs := &fakeProxyStore{}
+	p.store = fs
+	const body = `{"model":"claude","messages":[{"role":"user","content":"hello"}]}`
+	req, err := anthropicreq.Parse([]byte(body))
+	c.NoError(err)
+	r := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	cr := p.beginCapture(r, req, "claude", func(envelope []byte) (string, error) {
+		c.Eq(`{"model":"claude"}`, string(envelope))
+		return "", errors.New("key computation failed")
+	})
+	c.True(cr.on)
+	c.Eq(1, fs.intents)
+	c.Eq("", cr.prefixKey)
+	c.Eq("", fs.lastIntentPrefixKey)
+	c.Eq(req.PrefixHash(), fs.lastIntentPrefixHash)
+	c.StrContains(logs.String(), "level=WARN")
+	c.StrContains(logs.String(), "proxy capture: compute prefix key failed")
+	c.StrContains(logs.String(), "key computation failed")
 }

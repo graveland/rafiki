@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
@@ -154,4 +155,56 @@ func TestExportSkillCatalogFromSplitPrefix(t *testing.T) {
 		c.NoError(err)
 		c.EqDeep([]string{"writing-plans"}, tr.AvailableSkills)
 	})
+}
+
+func TestExportSkillCatalogFollowsLatestTurnKey(t *testing.T) {
+	ctx := t.Context()
+	pool := newTestPool(t)
+	c := assert.NewAborting(t)
+	convID := insertConversation(t, pool, "client", "")
+	ins := New(pool)
+	a, b, missing := convID+"-a", convID+"-b", convID+"-missing"
+	raw := func(skill string) string {
+		return fmt.Sprintf(`{"system":"- %s: catalog entry %s"}`, skill, convID)
+	}
+	at := time.Now().Truncate(time.Microsecond)
+	turn := func(offset time.Duration, status, key, content string) string {
+		id := insertTurn(t, pool, convID, seedTurn{status: status, prefixContent: content, createdAt: at.Add(offset)})
+		if key != "" {
+			_, err := pool.Exec(ctx, `UPDATE conversations.conversation_turn SET prefix_key=$2 WHERE id=$1`, id, key)
+			c.NoError(err)
+		}
+		return id
+	}
+	check := func(want string) {
+		t.Helper()
+		got, err := ins.availableSkills(ctx, convID, map[string]struct{}{"invoked": {}})
+		c.NoError(err)
+		c.EqDeep([]string{want}, got)
+	}
+	turn(0, "complete", a, raw("alpha"))
+	older := turn(time.Second, "pending", b, "")
+	turn(2*time.Second, "complete", a, "")
+	check("alpha")
+
+	// B finishes after the latest A reused its older envelope. The new B
+	// content must not interpose between the latest A and its matching content.
+	bEnvelope, parts, err := prefixpart.Split(fmt.Appendf(nil, `{"system":%q}`, strings.Repeat("x", prefixpart.MinPartBytes)+"\n- beta: catalog entry "+convID))
+	c.NoError(err)
+	c.Eq(1, len(parts))
+	c.NoError(prefixpart.StoreParts(ctx, pool, parts))
+	_, err = pool.Exec(ctx, `UPDATE conversations.conversation_turn SET status='complete', prefix_content=$2::jsonb WHERE id=$1`, older, bEnvelope)
+	c.NoError(err)
+	check("alpha")
+
+	turn(3*time.Second, "error", b, "")
+	check("beta") // a known key can reuse content even when its latest intent failed
+	turn(4*time.Second, "pending", missing, "")
+	check("invoked") // a keyed intent with no match cannot return an unrelated catalog
+	turn(5*time.Second, "error", missing, "")
+	check("invoked")
+	turn(6*time.Second, "complete", "", "")
+	check("beta") // legacy lookup can see a split predecessor after compaction
+	turn(7*time.Second, "complete", "", raw("legacy"))
+	check("legacy")
 }
