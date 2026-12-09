@@ -16,8 +16,9 @@
 //! - Any other end (`unavailable`, a truncated stream, a clean end-of-stream)
 //!   yields [`Followed::Interrupted`] and re-opens after a jittered exponential
 //!   backoff. Only retained durable events can be replayed. Retention can
-//!   leave ordinal gaps, close deletes the child's log, and ephemeral events
-//!   (`content_block_delta`) cannot be replayed. Drop partial text on
+//!   leave ordinal gaps. Close keeps the script log or, for other children,
+//!   the highest ordinal, latest fork-fit witness and latest close event.
+//!   Ephemeral events (`content_block_delta`) cannot be replayed. Drop partial text on
 //!   `Interrupted`; use conversation history if a complete transcript is needed.
 //! - Any other error is terminal: it is yielded once, then the stream ends. A
 //!   bad token, a protocol mismatch, an unknown child or a refused subject

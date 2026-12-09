@@ -306,16 +306,17 @@ live bus. Retained events are delivered in ordinal order without repeats:
   out), starting at the cursor. A live durable event at or below it is a copy
   replay already delivered and is dropped.
 - **Gaps are backfilled from retained rows.** Ordinals are allocated gap-free,
-  and retention keeps the highest ordinal of every unclosed child with a row.
+  and retention keeps the highest ordinal of every known child with an event row.
   An event beyond the mark plus one triggers a read of any retained events in
   the gap. Counting filtered-out events as examined keeps a filtered stream
   from reading the log on every event.
 - **What replays.** A child named in `ordinals` replays after its ordinal; a
-  `child` subject the cursor does not name replays from its first event. With
-  a `floor`, every other child the subject admits replays from its first
-  event at or after the floor, if the daemon still knows it — an exited child
-  qualifies, a closed one never does (`eventlog.Store.ChildrenSince`). With no
-  floor, only the named children replay.
+  `child` subject the cursor does not name replays from its first retained
+  event. With a `floor`, every other child the subject admits replays from its
+  first retained event at or after the floor if the live lineage still knows
+  it (`eventlog.Store.ChildrenSince`). An exited child qualifies; a closed
+  child is not discovered this way. Explicit child or cursor ids can replay
+  retained events for a closed child, subject to admission and filtering.
 
 #### The one event that describes a child the lineage has forgotten
 
@@ -327,11 +328,10 @@ therefore carries its own lineage (`ancestors`, parent-first up to the root, and
 `labels`) and is matched against that when the store cannot answer
 (`eventlog.eventLineage`). The fallback is scoped to that one payload: every
 other event is about a child still in the store, so an id the lineage does not
-know stays excluded. Because a close also cascades (one event per child) and a
-closed child is never replayed, clients treat `ChildClosed` as a SIGNAL — they
-re-list with `ListChildren` rather than patching one row — and the TUI and the
-web UI also re-list on a slow timer, as a backstop for a daemon that predates
-the event.
+know stays excluded. A close can cascade (one event per child), and replay may not deliver every
+close to every subscriber. Clients treat `ChildClosed` as a signal to re-list
+with `ListChildren` rather than patching one row. The TUI and web UI also
+re-list on a slow timer.
 
 #### `message_delivered`: a UI acceptance receipt
 
@@ -4740,18 +4740,25 @@ polling. The child's producer publishes to the bus and appends to the ring in
 a single critical section, so per-child event order is preserved across
 subscribers and replay.
 
-The durable store, `conversations.event_log`, is a catch-up buffer, not a
-transcript. Closing a child deletes its event rows with the close tombstone.
-The daily sweep removes rows left behind for closed children and expires rows
-for children with no record. For unclosed children, it removes rows older
-than `[events] retention` (`RAFIKI_EVENT_RETENTION`, default `24h`), except
-for the highest ordinal (so new appends remain contiguous) and the latest
-`turn_end` or `compaction_boundary` (used by the fork fit check). A cursor
-older than the retained history replays from the first retained row after its
-ordinal, subject to any time floor. Setting retention to `0` keeps unclosed
-children's rows until close and still expires orphan rows after `24h`.
-Transcript, history and cost are read from the conversation corpus. Commands
-that replay events, such as `rafiki logs`, only see retained rows.
+The durable store, `conversations.event_log`, is a bounded catch-up buffer
+for conversational children. Closing one prunes its event rows; the daily
+sweep also prunes leftover rows for closed children and expires orphan rows.
+For unclosed conversational children, the sweep removes rows older than
+`[events] retention` (`RAFIKI_EVENT_RETENTION`, default `24h`). Both close and
+sweep keep three exceptions, when present: the highest ordinal (to preserve
+append continuity), the latest `turn_end` or `compaction_boundary` (for fork
+fit), and the latest `child_closed` (for close replay). Setting retention to
+`0` disables age pruning for unclosed children but still expires orphan rows
+after `24h`. Replay returns only retained rows, subject to the cursor, time
+floor and filters.
+
+Scripts have no conversation transcript. Their event log is their output
+record and is kept in full, even after close. Conversation transcripts and
+turn records are stored separately and are not pruned by event retention.
+`rafiki logs` reads that transcript for conversation history and uses the
+event log for scripts and explicit event-only filters. An event-log snapshot
+stops at its watermark or a close signal. A stalled snapshot reconciles
+against `GetChild` and reports a timeout if the child still exists.
 
 ### Disk persistence
 

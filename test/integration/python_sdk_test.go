@@ -523,26 +523,17 @@ def run():
         assert len(msgs2) == 1 and msgs2[0].text.text == "work one", msgs2
         note("6 truncated-stream OK")
 
-        # 7. an untimed settled() on a REMOTE (TCP) endpoint must carry the
-        # finite idle ceiling (0.0 would mean an infinite read timeout — a
-        # silently-dropped connection would hang the watch forever); a unix
-        # socket client keeps the unbounded wait.
-        import rafiki.client as rc
-        from rafiki.connect import ConnectClient
-        assert c._conn.is_unix is False, c._conn.is_unix
-        assert rc.REMOTE_IDLE_CEILING == 60.0, rc.REMOTE_IDLE_CEILING
+        # 7. Untimed watches on either transport use a finite idle ceiling
+        # so a silent stream cannot prevent settlement reconciliation.
         captured = {}
         orig_stream = c._conn.stream
         def spy(method, payload, **kw):
-            captured["read_timeout"] = kw.get("read_timeout")
+            captured["read_timeout"] = kw["read_timeout"]()
             return orig_stream(method, payload, **kw)
         c._conn.stream = spy
         settles = list(c.settled(["c_1"]))
         assert [s.state for s in settles] == ["exited"], settles
         assert captured["read_timeout"] == 60.0, captured
-        uds = ConnectClient("/tmp/rafiki-sdk-test-does-not-exist.sock")
-        assert uds.is_unix is True, uds.is_unix
-        uds.close()
         note("7 remote-idle-ceiling OK")
 
         # 8. routing-policy rows: the three wrappers' wire shapes — the

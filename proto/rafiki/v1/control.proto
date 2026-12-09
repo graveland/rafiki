@@ -81,11 +81,12 @@ enum EventTier {
 
 // EventCursor resumes a subscription.
 message EventCursor {
-  // child_id -> last ordinal seen; each named child replays after it. A child
-  // subject the map does not name replays from its first event.
+  // child_id -> last ordinal seen; each named child replays retained events
+  // after it. A child subject not named here replays from its first retained
+  // event. Retention can leave gaps.
   map<string, int32> ordinals = 1;
   // floor bounds replay by event time. With a floor, every child the subject
-  // admits that the map does not name replays from its first event at or
+  // admits that the map does not name replays from its first retained event at or
   // after the floor, provided the daemon still knows it (a closed child never
   // replays this way) — without one, a child that spawned and exited entirely
   // during a disconnect is indistinguishable from a brand new one. Unset or
@@ -652,10 +653,10 @@ message KillResponse {
 }
 
 // CloseRequest finalizes a conversation: the child leaves the daemon's store
-// and can never again be resumed, reattached or continued. Its transcript is
-// NOT deleted — no foreign key references conversations.child, so
-// conversation_message, event_log and conversation_turn all survive and stay
-// readable through GetHistory.
+// and can never again be resumed, reattached or continued. Conversation
+// messages and turn records survive. Scripts keep their full event log;
+// other children keep only the highest-ordinal event, latest turn_end or
+// compaction_boundary, and latest child_closed, if present.
 //
 // The child must already be exited; closing a live child is an error, not an
 // implicit kill.

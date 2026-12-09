@@ -415,8 +415,11 @@ attempt, cause, retry_in }` that re-opens itself.
   unnamed child subject replays from its oldest retained event.
 - **Retention.** Replay returns only retained durable events. The daemon
   sweeps old rows (`RAFIKI_EVENT_RETENTION`, default 24h), so ordinals can
-  have gaps; close deletes the child's event log. Use `get_history` to
-  refresh the conversation transcript, not the event cursor.
+  have gaps. For non-script children, sweep and close preserve the
+  highest ordinal, latest `turn_end` or `compaction_boundary`, and latest
+  `child_closed` when present. Scripts keep their full event log even after
+  close. Use `get_history` to refresh a conversation transcript, not the
+  event cursor.
 - **Idle** (`policy.idle`, default 30s) re-opens at once and silently.
 - **Interruptions** (`unavailable`, a truncated stream, or a clean end) yield
   `Interrupted`, then re-open after a jittered exponential backoff

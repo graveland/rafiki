@@ -46,6 +46,7 @@ type stubControl struct {
 	followBlocks    bool              // the follow call blocks too (by default it ends after its events: the client ends the command on the child's own child_exited)
 	scriptLatest    *int32            // GetChild's latest_ordinal for a script child (nil = unset)
 	historyNotFound bool              // GetHistory answers NotFound (no conversation)
+	closeOnReplay   bool              // GetChild reports the child gone after replay opens
 	getChildOK      bool              // GetChild answers with a named child when set
 	scriptChild     bool              // GetChild answers kind=script when set
 	childKind       string            // GetChild answers this non-script kind with latest_ordinal=scriptLatest when set
@@ -141,6 +142,9 @@ func (s *stubControl) GetChild(
 ) (*connect.Response[rafikiv1.GetChildResponse], error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closeOnReplay && s.streamCalls > 0 {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("child closed"))
+	}
 	if s.getChildOK {
 		return connect.NewResponse(&rafikiv1.GetChildResponse{Child: &rafikiv1.ChildSummary{
 			ChildId: req.Msg.GetChildId(), Name: "seeded-" + req.Msg.GetChildId(), Status: "idle",
@@ -759,6 +763,49 @@ func TestLogsDeclaredFilterBackfillsFromEventLog(t *testing.T) {
 			c.StrContains(out, "rate limited (HTTP 429)", "the retry event is missing from the backfill:\n")
 			c.StrContains(out, "upstream status 429", "the error event is missing from the backfill:\n")
 			waitStreamCancel(t, stub)
+		})
+	}
+}
+
+func TestFetchEventLogNeverHangsOnCloseBeforeReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		closed bool
+		events []*rafikiv1.Event
+		want   int
+	}{
+		{name: "empty replay", closed: true},
+		{name: "unstamped live close", closed: true, want: 1, events: []*rafikiv1.Event{
+			{ChildId: "c_x", Payload: &rafikiv1.Event_ChildClosed{ChildClosed: &rafikiv1.ChildClosed{}}},
+		}},
+		{name: "newer retained close belongs to follow", closed: true, events: []*rafikiv1.Event{
+			{ChildId: "c_x", Ordinal: proto.Int32(4), Payload: &rafikiv1.Event_ChildClosed{ChildClosed: &rafikiv1.ChildClosed{}}},
+		}},
+		{name: "still present is an error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			serveStubControl(t, &stubControl{
+				childKind: "claude", scriptLatest: proto.Int32(3),
+				closeOnReplay: tc.closed, streamBlocks: true, streamEvents: tc.events,
+			})
+			ep, err := newConnectEndpoint(newLogsCmd())
+			c.NoError(err, "resolve test daemon")
+			client := ep.control()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			get, err := client.GetChild(ctx, connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: "c_x"}))
+			c.NoError(err, "initial GetChild succeeds")
+			watermark, ok := latestOrdinal(get.Msg.GetChild())
+			c.Eq(true, ok, "initial watermark is set")
+			events, err := readEventLog(ctx, ep, client, "c_x", watermark, 500*time.Millisecond)
+			if !tc.closed {
+				c.Eq(true, errors.Is(err, context.DeadlineExceeded), "stalled replay must be an error")
+				c.StrContains(err.Error(), "stalled before ordinal 3", "replay-specific error")
+				return
+			}
+			c.NoError(err, "closed child replay finishes")
+			c.Eq(tc.want, len(events), "events within watermark")
 		})
 	}
 }

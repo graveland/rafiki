@@ -473,9 +473,8 @@ pub struct OperatorState {
 /// client's whole answer is to mark that send accepted. A client that does not
 /// know the id (or does not know this payload) does nothing.
 ///
-/// It is durable so a receipt is REPLAYED to a resuming subscriber rather than
-/// reconstructed from anything; replay can therefore repeat one the client
-/// already saw, which is why the effect keyed on message_id must be idempotent.
+/// The receipt can be replayed while retained. Replay can repeat a receipt
+/// the client already saw, so the effect keyed on message_id must be idempotent.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MessageDelivered {
     #[prost(string, tag = "1")]
@@ -488,9 +487,8 @@ pub struct MessageDelivered {
 /// drift from it.
 ///
 /// It is the EVENT LOG's per-child ordinal (conversations.event_log, migration
-/// 0023): zero-based and gap-free per child. It is NOT conversation_message.
-/// ordinal, which this comment also used to claim — those are separate spaces,
-/// and GetHistory speaks the message one while this stream speaks the event one.
+/// 0023): assigned consecutively starting at zero per child. Retained rows
+/// can have gaps. GetHistory uses the separate conversation_message ordinal.
 ///
 /// Ephemeral events (content_block_delta) leave it unset. A client resumes with
 /// StreamEventsRequest.cursor, which is per-child; the old flat after_ordinal is
@@ -691,12 +689,13 @@ pub mod event_subject {
 /// EventCursor resumes a subscription.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EventCursor {
-    /// child_id -> last ordinal seen; each named child replays after it. A child
-    /// subject the map does not name replays from its first event.
+    /// child_id -> last ordinal seen; each named child replays retained events
+    /// after it. A child subject not named here replays from its first retained
+    /// event. Retention can leave gaps.
     #[prost(map = "string, int32", tag = "1")]
     pub ordinals: ::std::collections::HashMap<::prost::alloc::string::String, i32>,
     /// floor bounds replay by event time. With a floor, every child the subject
-    /// admits that the map does not name replays from its first event at or
+    /// admits that the map does not name replays from its first retained event at or
     /// after the floor, provided the daemon still knows it (a closed child never
     /// replays this way) — without one, a child that spawned and exited entirely
     /// during a disconnect is indistinguishable from a brand new one. Unset or
@@ -1360,10 +1359,10 @@ pub struct KillResponse {
     pub descendant_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// CloseRequest finalizes a conversation: the child leaves the daemon's store
-/// and can never again be resumed, reattached or continued. Its transcript is
-/// NOT deleted — no foreign key references conversations.child, so
-/// conversation_message, event_log and conversation_turn all survive and stay
-/// readable through GetHistory.
+/// and can never again be resumed, reattached or continued. Conversation
+/// messages and turn records survive. Scripts keep their full event log;
+/// other children keep only the highest-ordinal event, latest turn_end or
+/// compaction_boundary, and latest child_closed, if present.
 ///
 /// The child must already be exited; closing a live child is an error, not an
 /// implicit kill.

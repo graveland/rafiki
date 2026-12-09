@@ -400,9 +400,8 @@ message OperatorState {
 // client's whole answer is to mark that send accepted. A client that does not
 // know the id (or does not know this payload) does nothing.
 //
-// It is durable so a receipt is REPLAYED to a resuming subscriber rather than
-// reconstructed from anything; replay can therefore repeat one the client
-// already saw, which is why the effect keyed on message_id must be idempotent.
+// The receipt can be replayed while retained. Replay can repeat a receipt
+// the client already saw, so the effect keyed on message_id must be idempotent.
 message MessageDelivered {
   string message_id = 1;
 }
@@ -414,9 +413,8 @@ message MessageDelivered {
 // drift from it.
 //
 // It is the EVENT LOG's per-child ordinal (conversations.event_log, migration
-// 0023): zero-based and gap-free per child. It is NOT conversation_message.
-// ordinal, which this comment also used to claim — those are separate spaces,
-// and GetHistory speaks the message one while this stream speaks the event one.
+// 0023): assigned consecutively starting at zero per child. Retained rows
+// can have gaps. GetHistory uses the separate conversation_message ordinal.
 //
 // Ephemeral events (content_block_delta) leave it unset. A client resumes with
 // StreamEventsRequest.cursor, which is per-child; the old flat after_ordinal is

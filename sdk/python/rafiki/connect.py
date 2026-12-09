@@ -289,13 +289,14 @@ class ConnectClient:
         method: str,
         payload: "dict | Callable[[], dict]",
         *,
-        read_timeout: "float | None" = None,
+        read_timeout: "float | Callable[[], float] | None" = None,
         on_resume: "Callable[[], None] | None" = None,
     ) -> "Iterator[dict]":
         """Yield the JSON payload of every envelope a server-stream sends.
 
         ``read_timeout`` is the idle budget per attempt (default: the
-        client's ``stream_idle``); a quiet window surfaces as a
+        client's ``stream_idle``). A callable sets it afresh for each
+        attempt. A quiet window surfaces as a
         ``ConnectError`` with code ``deadline_exceeded`` — this generator
         does NOT retry it (a quiet stream is normal, and only the caller
         knows whether quiet means resume or give up).
@@ -318,8 +319,9 @@ class ConnectClient:
                 delivered[0] = True
 
             body = payload() if callable(payload) else payload
+            idle = read_timeout() if callable(read_timeout) else read_timeout
             try:
-                yield from self._stream_once(method, body, mark, read_timeout)
+                yield from self._stream_once(method, body, mark, idle)
                 return
             except ConnectError as exc:
                 # Idle quiet is not an error condition: hand it to the caller.

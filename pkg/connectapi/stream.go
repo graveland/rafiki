@@ -217,14 +217,12 @@ type delivery struct {
 
 // replay sends the durable events after the cursor. A child named in
 // cursor.ordinals replays after its ordinal; a child subject the cursor does
-// not name replays from its start. With a floor, every other child the
-// subject admits replays from its first record at or after the floor — found
-// through the log, because a child born during a disconnect is in no cursor —
-// provided the lineage still knows it. That admits a child that spawned and
-// exited inside the gap (an exited child keeps its row until it is closed)
-// and never a closed one, whose log is deleted at close. Without a floor
-// only the named children replay:
-// unbounded would mean every child the caller can see, from its first event.
+// not name replays from its first retained event. With a floor, every other
+// child the subject admits replays from its first retained record at or after
+// the floor, provided the lineage still knows it. This discovers an exited
+// child that spawned during the gap, but not a closed child. Without a floor
+// there is no discovery; explicit child or cursor ids can replay retained
+// events for a closed child, subject to admission and event filtering.
 func (d *delivery) replay(ctx context.Context, cursor *rafikiv1.EventCursor) error {
 	if d.elog == nil {
 		return nil

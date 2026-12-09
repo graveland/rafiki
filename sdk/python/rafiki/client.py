@@ -42,12 +42,9 @@ from .errors import (
     StreamEnded,
 )
 
-# Ceiling on an untimed settled() watch's idle read over a remote (TCP)
-# endpoint: 0.0 would mean an infinite read timeout, and a silently-dropped
-# TCP connection looks exactly like a quiet stream — the watch would hang
-# forever. Unix sockets keep the unbounded wait (death is EOF). See
-# _settle_one.remaining.
-REMOTE_IDLE_CEILING = 60.0
+# Bound quiet watches so both Unix and TCP clients can reconcile a settle
+# or close even when the stream has no retained event to replay.
+SETTLE_IDLE_CEILING = 60.0
 
 # The daemon's Kill-handler defaults (cmd/rafikid/controller.go: Kill passes
 # durOrDefault(shutdownTimeout, defaultKillShutdown) and
@@ -1731,9 +1728,10 @@ class Client:
         exit is its settle).
 
         A close observed during the watch settles as ``"closed"``. The close
-        deletes the child's event log, so its live signal is not replayable
-        after a disconnect. A child already gone at the initial poll raises
-        ``not_found``.
+        signal can be replayed if retained and admitted. Reconnects, stream
+        ends and quiet read deadlines recheck GetChild. After a successful
+        initial lookup, ``not_found`` means closed. An initial ``not_found``
+        or any authorization error still raises.
 
         Each child is polled first (GetChild): one that has already settled
         is reported at once; the rest are streamed from the child's current
@@ -1783,42 +1781,35 @@ class Client:
             self._prompt_floor.pop(child_id, None)
             return Settle(child_id, state, exit_code)
 
-        def poll_after_a_stream() -> "object | None":
-            """The child's summary, or None when it has left the store.
+        class Reconciled(Exception):
+            """Stop a retry before reopening when GetChild reports a settle."""
 
-            Only used AFTER the first poll succeeded, so NotFound here can only
-            mean a close landed during the watch: that is a terminal settle, not
-            an error. The first poll still raises, because a child this client
-            never had (a typo, someone else's id) is not a close."""
+        def reconcile() -> None:
+            # Only used after the first GetChild succeeded. NotFound now
+            # means the child left the store, not a bad id at watch start.
             try:
-                return self.get(child_id)
+                current = self.get(child_id)
             except ConnectError as exc:
                 if exc.code == CODE_NOT_FOUND:
-                    return None
+                    raise Reconciled(CLOSED_STATE) from exc
                 raise
+            if settles(current.status):
+                raise Reconciled(current.status)
 
+        deadline = None if timeout is None else time.monotonic() + timeout
         summary = self.get(child_id)
         if settles(summary.status):
             yield done(summary.status)
             return
-        last_ordinal = floor if floor is not None else _latest_ordinal(summary)
-        deadline = None if timeout is None else time.monotonic() + timeout
-
-        seen = last_ordinal
+        seen = floor if floor is not None else _latest_ordinal(summary)
 
         def remaining() -> float:
-            # The idle-read budget for one attempt: the WAIT budget's
-            # remainder when there is one (a quiet child raises
-            # deadline_exceeded when the budget is spent). Untimed, the
-            # budget is 0.0 — which _stream_once turns into read=None, an
-            # INFINITE read timeout, NOT the transport's stream_idle
-            # default. That unbounded wait is deliberate on a unix socket
-            # (death is EOF, so the read always ends), but on a remote TCP
-            # endpoint a silently-dropped connection would hang it forever,
-            # so untimed watches there get REMOTE_IDLE_CEILING instead.
             if deadline is None:
-                return 0.0 if self._conn.is_unix else REMOTE_IDLE_CEILING
-            return max(0.05, deadline - time.monotonic())
+                return SETTLE_IDLE_CEILING
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError("child %s did not settle within the wait timeout" % child_id)
+            return min(budget, SETTLE_IDLE_CEILING)
 
         def request() -> dict:
             # Built per attempt from the last ordinal seen, so a re-open after
@@ -1833,67 +1824,52 @@ class Client:
 
         while True:
             try:
-                for event in self._conn.stream(
-                    "StreamEvents", request, read_timeout=remaining(), on_resume=lambda: None
-                ):
-                    ev = _gen.event_pb.Event.from_dict(event)
-                    state = None
-                    exit_code = None
-                    if ev.agent_status is not None:
-                        state = ev.agent_status.state
-                    elif ev.child_exited is not None:
-                        # A script child's settle: its exit IS its result.
-                        state = "exited"
-                        exit_code = ev.child_exited.exit_code
-                    elif ev.child_closed is not None:
-                        # Closed, not exited: the child left the daemon's
-                        # store, so nothing more will ever be published for it.
-                        # This is terminal and unrecoverable -- the child can
-                        # never be resumed -- and without it the watch would sit
-                        # here until its timeout.
-                        yield done(CLOSED_STATE)
-                        return
-                    if state is None:
-                        continue
-                    if ev.ordinal is not None:
-                        seen = max(seen, ev.ordinal)
-                    if state not in SETTLED_STATES:
-                        busy = True
-                    elif settles(state):
-                        yield done(state, exit_code)
-                        return
-                # Clean stream end without a settle: poll once more, in case
-                # the terminal status -- or a close -- raced the stream closed.
-                summary = poll_after_a_stream()
-                if summary is None:
-                    yield done(CLOSED_STATE)
-                    return
-                if settles(summary.status):
-                    yield done(summary.status)
-                    return
-                continue
-            except StreamEnded:
-                # Truncated without an end-of-stream envelope: not
-                # caller-visible (StreamEnded's docstring). Treat it as the
-                # clean end it can only mean here: poll once for a settle
-                # that raced the stream closed, else keep watching.
-                summary = poll_after_a_stream()
-                if summary is None:
-                    yield done(CLOSED_STATE)
-                    return
-                if settles(summary.status):
-                    yield done(summary.status)
-                    return
-                continue
-            except ConnectError as exc:
-                if exc.code != CODE_DEADLINE_EXCEEDED:
-                    raise
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        "child %s did not settle within the wait timeout" % child_id
-                    ) from exc
-                # A quiet window inside an untimed wait: re-open and keep
-                # watching from the last ordinal seen.
+                try:
+                    for event in self._conn.stream(
+                        "StreamEvents", request, read_timeout=remaining, on_resume=reconcile
+                    ):
+                        ev = _gen.event_pb.Event.from_dict(event)
+                        state = None
+                        exit_code = None
+                        if ev.agent_status is not None:
+                            state = ev.agent_status.state
+                        elif ev.child_exited is not None:
+                            # A script child's settle: its exit IS its result.
+                            state = "exited"
+                            exit_code = ev.child_exited.exit_code
+                        elif ev.child_closed is not None:
+                            # Closed, not exited: the child left the daemon's
+                            # store, so nothing more will ever be published for it.
+                            # This is terminal and unrecoverable -- the child can
+                            # never be resumed -- and without it the watch would sit
+                            # here until its timeout.
+                            yield done(CLOSED_STATE)
+                            return
+                        if state is None:
+                            continue
+                        if ev.ordinal is not None:
+                            seen = max(seen, ev.ordinal)
+                        if state not in SETTLED_STATES:
+                            busy = True
+                        elif settles(state):
+                            yield done(state, exit_code)
+                            return
+                except StreamEnded:
+                    # A truncated stream has no terminal envelope. Reconcile
+                    # just as on a clean end or an idle read deadline.
+                    pass
+                except ConnectError as exc:
+                    # The transport exhausted its retry budget. Check for a
+                    # terminal state before surfacing its Unavailable error.
+                    if exc.unavailable:
+                        reconcile()
+                        raise
+                    if exc.code != CODE_DEADLINE_EXCEEDED:
+                        raise
+                reconcile()
+            except Reconciled as settled:
+                yield done(settled.args[0])
+                return
 
 
 # Fields a stored preset row carries that a put never sets: accepted (so a

@@ -430,61 +430,80 @@ func latestOrdinal(s *rafikiv1.ChildSummary) (int32, bool) {
 	return *s.LatestOrdinal, true
 }
 
-// fetchEventLog replays a child's durable event log from ordinal 0 — the
-// record for a script (which has no conversation rows, so GetHistory would
-// answer NotFound and print a misleading "no history yet"), for a declared
-// type filter the conversation cannot serve (wantsEventLog), and for a fork's
-// turn_end usage (forkOverflow). The request
-// carries NO Types filter: latest_ordinal is the highest ordinal of ANY
-// durable type, so filtering server-side to the replay vocabulary could hide
-// the very event that reaches the watermark and hang the replay on a log
-// whose newest entry is another durable type. Every ordinal up to the
-// watermark is observed here; the caller cuts the printed view to its own type
-// filter and reads the resume cursor off this raw read.
-//
-// StreamEvents REPLAYS the log and then FOLLOWS live — the server never ends
-// the stream on its own (for an exited script, Subscribe creates a fresh bus
-// nobody closes), so this loop cancels replay at the summary's latest_ordinal
-// watermark. An earlier child_exited may belong to a previous launch of the
-// same child; stopping there would hide its later events. Events logged after
-// the watermark are left to the follow phase,
-// which resumes from the last ordinal. The watermark is the SET
-// latest_ordinal — the caller skips this call entirely when that is unset.
+// eventLogReplayIdle bounds a stalled replay without limiting its total size.
+const eventLogReplayIdle = 15 * time.Second
+
+// fetchEventLog reads retained events up to the summary's latest_ordinal.
+// Scripts have no conversation transcript; explicit event-only filters and
+// fork fit checks also need the event log. No server-side type filter is used:
+// the watermark can belong to any durable type. An earlier child_exited may
+// belong to a previous launch, but child_closed is final.
 func fetchEventLog(ctx context.Context, ep connectEndpoint, client rafikiv1connect.ControlClient, childID string, watermark int32) ([]*rafikiv1.Event, error) {
-	streamCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	return readEventLog(ctx, ep, client, childID, watermark, eventLogReplayIdle)
+}
+
+func readEventLog(ctx context.Context, ep connectEndpoint, client rafikiv1connect.ControlClient, childID string, watermark int32, idle time.Duration) ([]*rafikiv1.Event, error) {
+	streamCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	// The RPC follows live after replay. If close pruned the watermark and
+	// no close event arrives, there may be no more messages and no EOF.
+	startTimer := func() *time.Timer {
+		return time.AfterFunc(idle, func() { cancel(context.DeadlineExceeded) })
+	}
+	var evs []*rafikiv1.Event
+	finish := func(err error) ([]*rafikiv1.Event, error) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if context.Cause(streamCtx) == context.DeadlineExceeded {
+			probeCtx, stop := context.WithTimeout(ctx, idle)
+			defer stop()
+			_, probeErr := client.GetChild(probeCtx, connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: childID}))
+			if connect.CodeOf(probeErr) == connect.CodeNotFound {
+				return evs, nil
+			}
+			if probeErr != nil {
+				return nil, diagnoseConnectError(probeErr, ep.describe)
+			}
+			return nil, fmt.Errorf("event log replay for %s stalled before ordinal %d: %w", childID, watermark, context.DeadlineExceeded)
+		}
+		if err != nil {
+			return nil, diagnoseConnectError(err, ep.describe)
+		}
+		return evs, nil
+	}
 	req := &rafikiv1.StreamEventsRequest{
 		Subject: &rafikiv1.EventSubject{Scope: &rafikiv1.EventSubject_Child{Child: childID}},
 		Tier:    rafikiv1.EventTier_EVENT_TIER_DURABLE,
 		Cursor:  &rafikiv1.EventCursor{Ordinals: map[string]int32{childID: -1}},
 	}
+	timer := startTimer()
 	stream, err := client.StreamEvents(streamCtx, connect.NewRequest(req))
 	if err != nil {
-		return nil, diagnoseConnectError(err, ep.describe)
+		timer.Stop()
+		return finish(err)
 	}
-	defer func() { _ = stream.Close() }()
-	var evs []*rafikiv1.Event
-	for stream.Receive() {
+	defer func() {
+		cancel(nil)
+		_ = stream.Close()
+	}()
+	for {
+		ok := stream.Receive()
+		timer.Stop()
+		if !ok {
+			return finish(stream.Err())
+		}
 		ev := stream.Msg()
-		// An event logged after the watermark is not part of the replay: stop
-		// here and leave it to the follow phase, which resumes from the last
-		// ordinal.
+		// A newer event ends the snapshot but belongs to the follow phase.
 		if ev.Ordinal != nil && ev.GetOrdinal() > watermark {
-			cancel()
-			break
+			return evs, nil
 		}
 		evs = append(evs, ev)
-		if ev.Ordinal != nil && ev.GetOrdinal() == watermark {
-			cancel() // end the server's live follow
-			break
+		if ev.GetChildClosed() != nil || (ev.Ordinal != nil && ev.GetOrdinal() == watermark) {
+			return evs, nil
 		}
+		timer = startTimer()
 	}
-	// A stream ended by our own cancel reports context.Canceled; that is the
-	// normal exit, not an error.
-	if err := stream.Err(); err != nil && streamCtx.Err() == nil {
-		return nil, diagnoseConnectError(err, ep.describe)
-	}
-	return evs, nil
 }
 
 // filterByTypes keeps the events whose wire type is in the filter; nil (or

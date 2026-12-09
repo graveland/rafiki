@@ -119,10 +119,14 @@ locally (the owner's own saved modules only; no git repos, no venvs).
 
 ## The agent inbox
 
-The daemon runs two durable stores for the same traffic with opposite
-guarantees. `conversations.event_log` is **at-least-once-to-a-cursor**,
-fanned out to every subscriber — any attached client can replay a child's
-history from an ordinal. `conversations.agent_inbox` is
+The daemon fans out events to subscribers and lets them replay retained
+rows of `conversations.event_log` from a cursor. For conversational children,
+old events expire and closing a child prunes its log, keeping the highest
+ordinal, latest `turn_end` or `compaction_boundary`, and latest `child_closed`
+when present. The conversation transcript is separate. Scripts keep their
+full event log, even after close, because it records their output.
+
+`conversations.agent_inbox` is
 **consume-once-into-a-turn** for exactly one consumer, the agent itself:
 every message destined for it — a prompt, an abort, a coalesced subagent
 digest — is persisted before it's acknowledged, and retired only once the

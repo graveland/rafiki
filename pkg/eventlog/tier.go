@@ -7,14 +7,14 @@ import rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 // Tier is whether an event is replayable.
 //
 // The split is about the GUARANTEE a consumer gets, not about storage:
-// durable events carry an ordinal and can be resumed from a cursor, ephemeral
+// durable events can be replayed from a cursor while retained; ephemeral
 // events are best-effort and are dropped rather than blocking a turn. Storage
 // follows from that, not the other way round — which is why the volume
 // argument ("just persist everything") is the wrong way to reason here.
 type Tier int
 
 const (
-	// TierDurable is persisted, ordinal-carrying and exactly resumable.
+	// TierDurable is ordinal-carrying and replayable while retained.
 	TierDurable Tier = iota
 	// TierEphemeral is best-effort and never replayed.
 	TierEphemeral
@@ -55,9 +55,8 @@ var durableTypes = map[string]bool{
 	// Durable because the rail stream subscribes at this tier: an ephemeral
 	// close would never reach the cockpit that is still drawing the row.
 	"child_closed": true,
-	// A UI acceptance receipt. Durable so a resuming client is REPLAYED the
-	// receipts it missed instead of having to reconstruct them; the message_id
-	// makes a repeat idempotent.
+	// A UI acceptance receipt. A retained receipt can be replayed;
+	// its message_id makes a repeat idempotent.
 	"message_delivered": true,
 }
 
