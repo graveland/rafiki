@@ -77,6 +77,11 @@ const (
 	// not rafiki's envelope, but it is injected text all the same, and the
 	// cockpit decorates it as its own kind rather than as user speech.
 	KindClaudeReminder Kind = "claude-reminder"
+	// KindCompactionSummary is the summary a harness wrote when it compacted
+	// the conversation: the whole earlier context restated in one message. It
+	// is the harness's words, not the user's, and is long enough that a client
+	// shows it collapsed.
+	KindCompactionSummary Kind = "compaction-summary"
 
 	// KindNotification is the FAMILY a third-party notification belongs to.
 	// Notifications are emitted under NotificationPrefix + their source
@@ -258,6 +263,8 @@ func Label(k Kind) string {
 		return "notification"
 	case KindClaudeReminder:
 		return "harness reminder"
+	case KindCompactionSummary:
+		return "compaction summary"
 	}
 	return string(k)
 }

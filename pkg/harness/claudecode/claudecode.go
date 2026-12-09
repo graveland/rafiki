@@ -24,6 +24,25 @@ const (
 	modelReminder = "You are powered by the model named "
 )
 
+// compactionSummaryOpening is how Claude Code's compaction summary begins. The
+// summary is one text block of the first user message after a compaction,
+// after any reminders Claude Code puts ahead of it in the same message.
+const compactionSummaryOpening = "This session is being continued from a previous conversation"
+
+// IsReminder reports whether s is exactly one Claude Code reminder: open + body
+// + closeTag, optionally followed by one "\n".
+func IsReminder(s string) bool {
+	_, ok := body(s)
+	return ok
+}
+
+// IsCompactionSummary reports whether s is Claude Code's compaction summary.
+// It matches the opening only, at the start of the block: a user quoting the
+// phrase mid-sentence is not a summary.
+func IsCompactionSummary(s string) bool {
+	return strings.HasPrefix(strings.TrimLeft(s, " \t\r\n"), compactionSummaryOpening)
+}
+
 // Harness is Claude Code's view of its own content.
 type Harness struct{}
 
@@ -48,8 +67,13 @@ func body(s string) (string, bool) {
 }
 
 // Mark marks every top-level text block of a user message that is exactly a
-// reminder. Nothing is dropped, no block is reordered, and m is not written to:
-// the returned message carries a new Content slice.
+// reminder, and the compaction summary. Nothing is dropped, no block is
+// reordered, and m is not written to: the returned message carries a new
+// Content slice.
+//
+// The summary is marked here, and not only by capture's compaction_summary
+// root, because a summary stored without that kind is still Claude Code's
+// words rather than the user's.
 func (Harness) Mark(m msg.Message) msg.Message {
 	if m.Role != msg.User {
 		return m
@@ -60,9 +84,14 @@ func (Harness) Mark(m msg.Message) msg.Message {
 		if !ok {
 			continue
 		}
-		if _, ok := body(t.Text); ok {
+		switch {
+		case IsReminder(t.Text):
 			t.Injected = true
 			t.InjectedKind = string(inject.KindClaudeReminder)
+			blocks[i] = t
+		case IsCompactionSummary(t.Text):
+			t.Injected = true
+			t.InjectedKind = string(inject.KindCompactionSummary)
 			blocks[i] = t
 		}
 	}

@@ -86,6 +86,8 @@ export function injectedLabel(kind: string): string {
       return 'interrupted messages'
     case 'claude-reminder':
       return 'harness reminder'
+    case 'compaction-summary':
+      return 'compaction summary'
     default:
       return kind
   }

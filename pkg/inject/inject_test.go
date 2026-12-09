@@ -111,6 +111,7 @@ func TestLabelNamesEveryKind(t *testing.T) {
 	}
 	c.Eq("daemon restart", inject.Label(inject.KindDaemonRestart), "restart label")
 	c.Eq("note", inject.Label(inject.KindNote), "note label")
+	c.Eq("compaction summary", inject.Label(inject.KindCompactionSummary), "compaction summary label")
 	// A kind this build does not know still renders as something readable.
 	c.Eq("future-thing", inject.Label("future-thing"), "unknown label")
 }

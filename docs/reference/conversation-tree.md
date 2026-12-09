@@ -318,7 +318,15 @@ Origin decides how a stored node is read. `pkg/harness` dispatches by origin
 - **Its own wrapper**, known only to that harness's package — today
   `pkg/harness/claudecode`: exactly `<system-reminder>\n` + body +
   `\n</system-reminder>`, optionally followed by one `\n`, with the body free of
-  either tag.
+  either tag (kind `claude-reminder`); and its compaction summary, a top-level
+  text block opening with "This session is being continued from a previous
+  conversation" (kind `compaction-summary`, nothing to unwrap). The summary is
+  marked whether or not capture stored it as a `compaction_summary` root, so a
+  summary capture did not recognise still renders as Claude Code's text, not the
+  user's. Capture's boundary test (`looksLikeCompactionSummary`,
+  `pkg/capture/capture.go`) uses the same opening, read from the message's first
+  text block that is not a reminder, because Claude Code puts its reminders
+  ahead of the summary in the same message.
 - **rafiki's own envelope** (`pkg/inject`:
   `<rafiki-event source="KIND">\n` + body + `\n</rafiki-event>`), recognised for
   EVERY origin by `pkg/harness/rafiki`, because rafiki's daemon wrote it

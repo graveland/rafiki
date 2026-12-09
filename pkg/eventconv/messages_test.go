@@ -429,6 +429,25 @@ func TestUserMessageFromSplitsARelayedMidTurnMessage(t *testing.T) {
 	c.Eq(int32(1), content[2].GetIndex(), "the following block keeps its index")
 }
 
+// A Claude Code compaction summary stored as an ordinary user row is not the
+// user's speech: it rides the injected half with its own kind, so a client draws
+// it collapsed rather than as a user message.
+func TestUserMessageFromPutsAClaudeCompactionSummaryInInjected(t *testing.T) {
+	c := assert.NewAborting(t)
+	summary := "This session is being continued from a previous conversation that ran out of context. Summary: x"
+
+	um := eventconv.UserMessageFrom(conv.OriginClaudeCode, msg.Message{Role: msg.User, Content: []msg.Block{
+		msg.Text{Text: "<system-reminder>\nctx\n</system-reminder>"},
+		msg.Text{Text: summary},
+	}})
+
+	c.Len(um.GetContent(), 0, "nothing is the user's own text")
+	c.Require().Len(um.GetInjected(), 2, "the reminder and the summary")
+	c.Eq("compaction-summary", um.GetInjected()[1].GetInjectedKind(), "summary kind")
+	c.Eq(summary, um.GetInjected()[1].GetText().GetText(), "summary text")
+	c.Eq(int32(1), um.GetInjected()[1].GetIndex(), "the summary keeps its stored index")
+}
+
 // A relay that arrives as a top-level block is the user's text too, not a
 // harness reminder.
 func TestUserMessageFromTopLevelRelayIsUserText(t *testing.T) {

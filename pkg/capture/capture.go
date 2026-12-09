@@ -20,6 +20,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/anthropicreq"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/convtree"
+	"go.graveland.dev/rafiki/pkg/harness/claudecode"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/store"
 )
@@ -922,42 +923,33 @@ func (s *CaptureStore) setRequestHead(ctx context.Context, turnID string, create
 	return nil
 }
 
-// compactionMarkers are the phrases Claude Code's own compaction summary opens
-// with. Structural divergence alone is not enough to tag a boundary: a thread's
-// first message is its own session preamble and always diverges, which is how
-// 19 preambles came to be tagged compaction_summary while the two real
-// summaries in the same database were tagged NULL.
-var compactionMarkers = []string{
-	"This session is being continued from a previous conversation",
-	"ran out of context",
-	"The conversation is summarized below",
-}
-
 // looksLikeCompactionSummary reports whether a message's content reads as a
-// compaction summary rather than a session preamble. Conservative in the safe
-// direction: a missed boundary leaves the horizon where it was, the divergent
-// head goes uncaptured, and no false resume point is recorded, while a false
-// boundary moves the resume point onto an unrelated message and loses the
-// history before it.
+// compaction summary rather than a session preamble. Structural divergence
+// alone is not enough to tag a boundary: a thread's first message is its own
+// session preamble and always diverges. The leading text must open the way
+// Claude Code's summary opens (claudecode.IsCompactionSummary), which is also
+// what the display uses to mark the summary.
+//
+// Conservative in the safe direction: a missed boundary leaves the horizon
+// where it was, the divergent head goes uncaptured, and no false resume point
+// is recorded, while a false boundary moves the resume point onto an unrelated
+// message and loses the history before it. Matching the opening rather than a
+// phrase anywhere keeps a preamble whose first prompt merely mentions running
+// out of context from being taken for a summary.
 func looksLikeCompactionSummary(content []byte) bool {
-	head := headText(content)
-	if head == "" {
-		return false
-	}
-	for _, m := range compactionMarkers {
-		if strings.Contains(head, m) {
-			return true
-		}
-	}
-	return false
+	return claudecode.IsCompactionSummary(headText(content))
 }
 
 // headText returns the leading text of a message's content, accepting BOTH
 // shapes the Anthropic API allows for `content`: a bare JSON string, and an
-// array of content blocks (first block's text). Claude Code sends its
-// compaction summary as the bare-string form, so an array-only decode read a
-// real boundary as "not a summary" and left the summary attached as an ordinary
-// message instead of opening the root the history continues from.
+// array of content blocks. Claude Code sends its compaction summary in either
+// form, so an array-only decode would read a real boundary as "not a summary".
+//
+// In the array form the leading text is the first text block that is not a
+// Claude Code reminder: Claude Code puts its context reminders ahead of the
+// summary in the same message, and reading the first block alone would see a
+// reminder and miss the boundary. A message with no other text block has no
+// leading text.
 func headText(content []byte) string {
 	trimmed := bytes.TrimSpace(content)
 	if len(trimmed) > 0 && trimmed[0] == '"' {
@@ -968,12 +960,19 @@ func headText(content []byte) string {
 		return s
 	}
 	var blocks []struct {
+		Type string `json:"type"`
 		Text string `json:"text"`
 	}
-	if err := json.Unmarshal(trimmed, &blocks); err != nil || len(blocks) == 0 {
+	if err := json.Unmarshal(trimmed, &blocks); err != nil {
 		return ""
 	}
-	return blocks[0].Text
+	for _, b := range blocks {
+		if b.Type != "text" || claudecode.IsReminder(b.Text) {
+			continue
+		}
+		return b.Text
+	}
+	return ""
 }
 
 // StoreTurnPrefix records a turn's cache_breakpoints (always) and its

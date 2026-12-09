@@ -583,10 +583,12 @@ deltas, tool events, errors) keeps its emit-time `ts`. Behaviour this implies:
 
 **Injected text is split out, not merged in, and it says WHAT it is.** A
 `UserMessage` carries `repeated ContentBlock injected` beside `content`: the
-text blocks nobody typed — Claude Code's `<system-reminder>` context, and the
-messages rafiki's own daemon injects. They are split out of `content` with the
-wrapper removed, and each carries `injected_kind` (pkg/inject's vocabulary:
-`jobs`, `daemon-restart`, `subagents`, `budget`, `memory`, `note`, `worker-silence`, `notify:<source>`, ...), which
+text blocks nobody typed — Claude Code's `<system-reminder>` context and its
+compaction summary, and the messages rafiki's own daemon injects. They are
+split out of `content` with the wrapper removed, and each carries
+`injected_kind` (pkg/inject's vocabulary: `jobs`, `daemon-restart`,
+`subagents`, `budget`, `memory`, `note`, `worker-silence`, `claude-reminder`,
+`compaction-summary`, `notify:<source>`, ...), which
 is what lets a client draw a restart differently from a job exit. The split is
 additive — new fields, no protocol epoch bump — so a client that ignores them
 shows the user's own text without the reminders. Every block in both lists keeps

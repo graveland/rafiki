@@ -667,6 +667,58 @@ func TestACompactionSummaryAfterAKnownReplyIsARoot(t *testing.T) {
 	requireJSONEqual(t, rootContent, `"hi"`)
 }
 
+// reminderedSummaryContent is the shape Claude Code sends a compaction summary
+// in: its context reminders first, then the summary text, all in one message.
+func reminderedSummaryContent(analysis string) string {
+	return `[{"type":"text","text":"<system-reminder>\nCodebase and user instructions are shown below.\n</system-reminder>\n"},` +
+		`{"type":"text","text":"<system-reminder>\nAs you answer the user's questions, you can use the following context:\n</system-reminder>\n"},` +
+		`{"type":"text","text":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation. Analysis: ` + analysis + `"}]`
+}
+
+// TestACompactionSummaryBehindRemindersIsARoot: a summary whose message also
+// carries Claude Code's reminders ahead of it is still a boundary. Reading only
+// the first block would see a reminder and store the summary as an ordinary
+// message.
+func TestACompactionSummaryBehindRemindersIsARoot(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx, pool, s := captureTestEnv(t)
+	convID, err := s.EnsureConversation(ctx, ConversationRef{OriginEntrypoint: "claude", DrivenBy: "client"})
+	c.NoError(err, "EnsureConversation")
+
+	runFullTurn(t, ctx, s, convID, []byte(`{"model":"claude","messages":[{"role":"user","content":"hi"}]}`), "",
+		[]byte(`{"id":"msg_a","content":[{"type":"text","text":"yo"}]}`), 1400, 60)
+	replyID := mustProviderNode(t, ctx, pool, convID, "msg_a")
+
+	req2 := []byte(`{"model":"claude","messages":[{"role":"user","content":` + reminderedSummaryContent("a refactor") + `},{"role":"user","content":"next question"}]}`)
+	head := runTurnFrom(t, ctx, s, convID, req2, "msg_a", 90, 8)
+
+	summary := mustParent(t, ctx, pool, head)
+	c.Eq("", mustParent(t, ctx, pool, summary), "the summary opened a root of its own")
+	kind, derived, _ := mustNodeKind(t, ctx, pool, summary)
+	c.Eq("compaction_summary", kind, "kind")
+	c.Eq(replyID, derived, "derived_from_id is the reply the request named")
+}
+
+func TestLooksLikeCompactionSummary(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for name, tc := range map[string]struct {
+		content string
+		want    bool
+	}{
+		"bare string":            {`"This session is being continued from a previous conversation that ran out of context."`, true},
+		"single block":           {summaryContent("x"), true},
+		"behind reminders":       {reminderedSummaryContent("x"), true},
+		"reminders only":         {`[{"type":"text","text":"<system-reminder>\nctx\n</system-reminder>"}]`, false},
+		"preamble mentions it":   {`[{"type":"text","text":"<system-reminder>\nctx\n</system-reminder>"},{"type":"text","text":"the build ran out of context; the conversation is summarized below"}]`, false},
+		"phrase mid-sentence":    {`"I saw This session is being continued from a previous conversation in a log"`, false},
+		"image before summary":   {`[{"type":"image","source":{}},{"type":"text","text":"This session is being continued from a previous conversation"}]`, true},
+		"tool result quoting it": {`[{"type":"tool_result","tool_use_id":"t","content":"This session is being continued from a previous conversation"}]`, false},
+		"not JSON":               {`{`, false},
+	} {
+		c.Eq(tc.want, looksLikeCompactionSummary([]byte(tc.content)), name)
+	}
+}
+
 // TestReplayingACompactionSummaryAddsNoRows: the next request carrying the SAME
 // summary as message 0 hashes to the root that already exists, so it inserts
 // nothing and only moves the head; the root's kind and input_tokens are

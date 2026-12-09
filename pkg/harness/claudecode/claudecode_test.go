@@ -82,6 +82,39 @@ func TestMarkKeepsOrderAndText(t *testing.T) {
 	c.False(got.Content[1].(msg.Text).Injected, "user text is not injected")
 }
 
+// TestMarkCompactionSummary pins that Claude Code's compaction summary is its
+// own words: marked injected with its own kind, behind reminders or alone, and
+// only when the block opens with the summary's phrase. Replay keeps it: the
+// summary is the context the conversation continues from.
+func TestMarkCompactionSummary(t *testing.T) {
+	c := assert.NewAborting(t)
+	summary := "This session is being continued from a previous conversation that ran out of context. Summary: x"
+
+	got := harness().Mark(msg.Message{Role: msg.User, Content: []msg.Block{
+		msg.Text{Text: reminder}, msg.Text{Text: summary},
+	}})
+	c.Eq("claude-reminder", got.Content[0].(msg.Text).InjectedKind, "the reminder keeps its kind")
+	s := got.Content[1].(msg.Text)
+	c.True(s.Injected, "the summary is injected")
+	c.Eq("compaction-summary", s.InjectedKind, "summary kind")
+	c.Eq(summary, s.Text, "the summary text is kept verbatim")
+	c.Eq(summary, harness().Unwrap(s), "a summary has no wrapper to remove")
+
+	replayed := harness().ForeignReplay(msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: summary}}})
+	c.Len(replayed.Content, 1, "replay keeps the summary")
+
+	for name, text := range map[string]string{
+		"quoted mid-sentence": "earlier you said This session is being continued from a previous conversation",
+		"other phrase only":   "the conversation ran out of context",
+	} {
+		got := harness().Mark(msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: text}}})
+		c.False(got.Content[0].(msg.Text).Injected, "%s: not a summary", name)
+	}
+
+	assistant := harness().Mark(msg.Message{Role: msg.Assistant, Content: []msg.Block{msg.Text{Text: summary}}})
+	c.False(assistant.Content[0].(msg.Text).Injected, "an assistant message is never marked")
+}
+
 // TestMarkIgnoresToolResultContent pins that a tool result's own content is
 // never inspected: the user wrote it as far as this harness knows.
 func TestMarkIgnoresToolResultContent(t *testing.T) {
