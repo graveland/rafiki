@@ -581,9 +581,11 @@ If acceptance fails, the daemon immediately queues an in-memory notice for a
 live child and retries the durable accept off the watch worker with exponential
 backoff capped at 30 seconds between attempts, with no total time limit. A retry
 stops after durable acceptance, when the owner is gone (ack and drop), or on
-daemon shutdown (leave unacked). Each executor ID and job handle has at most one
-in-flight retry and one in-memory fallback. A replay that persists and acks
-the exit completes that retry. The executor never evicts an unacked exit;
+daemon shutdown (leave unacked). While a retry is in flight for an executor ID
+and job handle, replays of that exit start no second retry and queue no second
+in-memory notice; a replay that persists and acks the exit completes that retry.
+A replay that arrives after the retry has ended starts a new one, which can
+queue one more notice. The executor never evicts an unacked exit;
 replay on the next subscription is the backstop. Pending
 durable rows coalesce by source and handle for each child. If the in-memory
 notice has already been delivered, the child may hear the same job result again.
