@@ -17,10 +17,14 @@ import (
 	"go.graveland.dev/rafiki/pkg/sandbox"
 )
 
-// executorSetLookupTimeout (a variable only so a test can shorten it) bounds every executor-store read the set
-// maintenance paths make. An install or uninstall has already succeeded when
-// they run, so a stuck store must cost a skipped update, never a hung call.
-var executorSetLookupTimeout = installLookupTimeout
+// executorSetLookupDeadline bounds executor-store reads during set maintenance.
+// A stuck store costs a skipped update, not a hung call.
+func (c *Controller) executorSetLookupDeadline() time.Duration {
+	if c.executorSetLookupTimeout > 0 {
+		return c.executorSetLookupTimeout
+	}
+	return installLookupTimeout
+}
 
 // executorOrderTimeout (a variable so a test can shorten it) bounds how long a
 // notice path waits for another operation on the same executor. A wait that
@@ -268,7 +272,7 @@ func (m *legacyMaterializer) ids(snap childstore.Snapshot) (ids []string, ok boo
 		return nil, false
 	}
 	if !m.loaded {
-		ctx, cancel := context.WithTimeout(context.Background(), executorSetLookupTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), m.c.executorSetLookupDeadline())
 		m.rows, m.err = m.c.execStore.List(ctx)
 		cancel()
 		m.loaded = true
@@ -515,7 +519,7 @@ func (c *Controller) seedAnnouncedExecutors(ctx context.Context) {
 	var rows []executors.Executor
 	var err error
 	if c.execStore != nil {
-		lctx, cancel := context.WithTimeout(ctx, 2*executorSetLookupTimeout)
+		lctx, cancel := context.WithTimeout(ctx, 2*c.executorSetLookupDeadline())
 		rows, err = c.execStore.List(lctx)
 		cancel()
 	}
@@ -595,7 +599,7 @@ func (c *Controller) announceIfNew(executorID string) {
 	if !c.execSets.markAnnounced(executorID) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), executorSetLookupTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), c.executorSetLookupDeadline())
 	defer cancel()
 	row, ok := c.executorRowByID(ctx, executorID)
 	if !ok {

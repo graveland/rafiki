@@ -408,15 +408,6 @@ func gateExecStore(f *installFixture) *listGatedStore {
 	return g
 }
 
-// shortLookups shrinks the store-read deadline so a test of a stuck store ends
-// in milliseconds. Tests that call it do not run in parallel.
-func shortLookups(t *testing.T) {
-	t.Helper()
-	prev := executorSetLookupTimeout
-	executorSetLookupTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { executorSetLookupTimeout = prev })
-}
-
 // waitPersists waits for the background set writes, failing the test instead of
 // hanging when one never finishes.
 func waitPersists(t *testing.T, ctrl *Controller) {
@@ -812,9 +803,9 @@ func TestStuckChildStoreDoesNotHangTheInstallOrUninstall(t *testing.T) {
 // An executor store that never answers a listing must not hold a removal, and
 // one that never answers a read must not hold the on-connect hook.
 func TestStuckExecutorStoreDoesNotHangRemovalOrTheConnectHook(t *testing.T) {
-	shortLookups(t)
 	c := assert.NewAborting(t)
 	f := newInstallFixture(t)
+	f.ctrl.executorSetLookupTimeout = 50 * time.Millisecond
 	log := attachSteerLog(f.ctrl)
 	gate := gateExecStore(f)
 	release := make(chan struct{})

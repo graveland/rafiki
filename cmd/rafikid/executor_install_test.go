@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -181,35 +182,48 @@ type fakeServeStream struct {
 	mu     sync.Mutex
 	sent   []*executorpb.RemoteServeRequest
 	frames chan *executorpb.RemoteServeResponse
-	closed bool
+	closed chan struct{}
 }
 
 func newFakeServeStream() *fakeServeStream {
-	return &fakeServeStream{frames: make(chan *executorpb.RemoteServeResponse, 16)}
+	return &fakeServeStream{
+		frames: make(chan *executorpb.RemoteServeResponse, 16),
+		closed: make(chan struct{}),
+	}
 }
 
 func (f *fakeServeStream) Send(msg *executorpb.RemoteServeRequest) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.closed {
+	select {
+	case <-f.closed:
 		return io.EOF
+	default:
 	}
 	f.sent = append(f.sent, msg)
 	return nil
 }
 
 func (f *fakeServeStream) Receive() (*executorpb.RemoteServeResponse, error) {
-	msg, ok := <-f.frames
-	if !ok {
+	select {
+	case <-f.closed:
 		return nil, io.EOF
+	case msg, ok := <-f.frames:
+		if !ok {
+			return nil, io.EOF
+		}
+		return msg, nil
 	}
-	return msg, nil
 }
 
 func (f *fakeServeStream) CloseRequest() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.closed = true
+	select {
+	case <-f.closed:
+	default:
+		close(f.closed)
+	}
 	return nil
 }
 
@@ -496,6 +510,8 @@ func newInstallExecStore() *installExecStore {
 }
 
 func (s *installExecStore) Create(_ context.Context, t executors.NewToken) (executors.Executor, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.next++
 	e := executors.Executor{
 		ID:            fmt.Sprintf("exec-%d", s.next),
@@ -576,12 +592,24 @@ func newInstallFixture(t *testing.T) *installFixture {
 		st:        childstore.New(),
 		execStore: f.execs,
 		execPool:  f.pool,
-		baseCtx:   context.Background(),
+		baseCtx:   t.Context(),
 		install:   f.state,
 	}
 	t.Cleanup(func() {
-		for _, cancel := range f.cancels() {
-			cancel()
+		// The test context is already cancelled. Wait for each tunnel to
+		// close its stream after its fake ServeConn (including any connect
+		// hook) returns, even if uninstall dropped its cancel function.
+		f.launcher.mu.Lock()
+		streams := slices.Clone(f.launcher.streams)
+		f.launcher.mu.Unlock()
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for _, stream := range streams {
+			select {
+			case <-stream.closed:
+			case <-deadline.C:
+				t.Fatal("tunnel stream did not close after fixture cancellation")
+			}
 		}
 	})
 	return f

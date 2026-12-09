@@ -637,6 +637,9 @@ type Controller struct {
 	// executors `all` agents were already told about. See
 	// executor_set_notify.go.
 	execSets executorSetNotifier
+	// executorSetLookupTimeout overrides the default lookup timeout when set
+	// before the controller starts handling executor operations.
+	executorSetLookupTimeout time.Duration
 
 	// install is the executor-install orchestrator: the launch-recipe store,
 	// this daemon's binary depot, and the two seams into the executor pool (a
