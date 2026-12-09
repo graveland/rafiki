@@ -32,6 +32,10 @@ while let Some(item) = events.next().await {
 }
 ```
 
+
+A resume is refused while a close or another relaunch is in progress for the
+same child. A tombstoned child cannot be resumed.
+
 ## Endpoints
 
 `Client::new(endpoint, token)` accepts exactly these forms:

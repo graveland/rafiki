@@ -304,7 +304,7 @@ func TestTaskOrphanTransientClaudeResumeIsRetriedOnRestart(t *testing.T) {
 	f.ctrl.pool = badPool
 	f.ctrl.loadChildren(ctx)
 	ck.Eventually(4*time.Second, "first resume attempt finished", func() error {
-		if f.ctrl.spawnClaims.isClaimed(id) {
+		if f.ctrl.spawnClaims.relaunching(id) {
 			return errors.New("still claimed")
 		}
 		return nil
@@ -363,7 +363,7 @@ func TestTaskOrphanFundiLeaseRefusalRetriedOnRestart(t *testing.T) {
 	}
 	f.ctrl.loadChildren(ctx)
 	ck.Eventually(8*time.Second, "first resume attempt finished", func() error {
-		if f.ctrl.spawnClaims.isClaimed(id) {
+		if f.ctrl.spawnClaims.relaunching(id) {
 			return errors.New("still claimed")
 		}
 		return nil

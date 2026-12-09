@@ -15,6 +15,10 @@ proto` run that regenerates the Go code regenerates these.
 pip install ./sdk/python      # from a repo checkout; or: PYTHONPATH=<repo>/sdk/python
 ```
 
+
+A resume is refused while a close or another relaunch is in progress for the
+same child. A tombstoned child cannot be resumed.
+
 ## Building a client
 
 ```python

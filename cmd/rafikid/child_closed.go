@@ -10,8 +10,35 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
+
+func closeLifecycleBusy(childID string) error {
+	return &connectapi.ControllerError{
+		Code: protocol.ErrNotExited, Message: "child lifecycle operation already in progress: " + childID,
+	}
+}
+
+// checkRelaunchOpen runs under the same claim as Close. A Delete may commit
+// but lose its acknowledgement, leaving an exited snapshot for Close to retry.
+// The durable tombstone must then refuse a replacement before it can launch.
+func (c *Controller) checkRelaunchOpen(ctx context.Context, childID string) error {
+	if c.children == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	closed, err := c.children.IsClosed(ctx, childID)
+	if err != nil {
+		return fmt.Errorf("check child tombstone %s: %w", childID, err)
+	}
+	if closed {
+		return &connectapi.ControllerError{Code: protocol.ErrNotResumable, Message: "child has been closed: " + childID}
+	}
+	return nil
+}
 
 // tombstoneChild commits the already-persisted snapshot's close and event
 // pruning before the caller publishes closure or forgets the snapshot. Any

@@ -38,7 +38,7 @@ func (c *Controller) claimExitedTaskWork(childID string) bool {
 	c.pendingResumes.mu.Lock()
 	defer c.pendingResumes.mu.Unlock()
 	_, pending := c.pendingResumes.m[childID]
-	return !pending && c.spawnClaims.tryClaim(childID)
+	return !pending && c.spawnClaims.tryClaimStopped(childID)
 }
 
 func (c *Controller) markRecoveryStopped(rec childstore.ChildRecord) {

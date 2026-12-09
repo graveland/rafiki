@@ -589,6 +589,14 @@ func (c *Controller) nativeParentEnded(snap childstore.Snapshot, resuming map[st
 // is childstore.ErrClosed — the row is already tombstoned, so there is nothing
 // left to persist and the close has reached the state it wanted.
 func (c *Controller) closeNativeChild(childID string) error {
+	if !c.spawnClaims.tryClaimStopped(childID) {
+		return closeLifecycleBusy(childID)
+	}
+	defer c.spawnClaims.release(childID)
+	return c.closeNativeChildClaimed(childID)
+}
+
+func (c *Controller) closeNativeChildClaimed(childID string) error {
 	snap, ok := c.st.Get(childID)
 	if !ok {
 		return nil

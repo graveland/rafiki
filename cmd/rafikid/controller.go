@@ -337,12 +337,8 @@ type Controller struct {
 	// bounds the spawn call itself.
 	baseCtx context.Context
 
-	// spawnClaims serializes Resume and RespawnChild per childID. Both methods
-	// share the same check-then-act shape (read exited status, fork a real OS
-	// process, then replace the store record) and both operate on a childID
-	// that is reused across the exited->live transition rather than minted
-	// fresh — see the doc comment on childClaimSet for why a shared claim set
-	// covers both.
+	// spawnClaims excludes relaunch, close and stopped-row reconciliation
+	// for the same child ID. Only relaunch admits work for an exited child.
 	spawnClaims childClaimSet
 
 	// tasks is the task ledger, nil when there is no database pool (daemon
@@ -3516,16 +3512,11 @@ func checkClaudeResumeToken(snap childstore.Snapshot, hasHistory bool) error {
 	}
 }
 
-// childClaimSet is a per-childID mutual-exclusion set guarding the
-// check-then-act window shared by Controller.Resume and
-// Controller.RespawnChild. Both read the exited snapshot, fork a real OS
-// process (child.Spawn — real wall-clock time, up to a 5s idle-wait), and
-// only then delete-and-replace the store record for the same childID. Two
-// concurrent callers for the same childID (a client retry, two attached
-// clients, or a resume racing an intercepted new_session/switch_session) can
-// both pass the status check before either mutates the record, producing two
-// live processes sharing one ref. Exit reconciliation shares the claim to
-// avoid releasing assignments while the child is coming back.
+// childClaimSet excludes lifecycle operations that act on an exited child.
+// Resume and RespawnChild replace the snapshot after launching a process;
+// Close and CloseAllExited tombstone and remove it. Neither operation may
+// run on a snapshot the other is about to replace or delete. Stopped-row
+// reconciliation also claims the ID before it releases assignments.
 //
 // A map[string]*sync.Mutex was considered and rejected: entries would have to
 // live forever, because a mutex can never be safely deleted while another
@@ -3536,7 +3527,7 @@ func checkClaudeResumeToken(snap childstore.Snapshot, hasHistory bool) error {
 // and "never claimed" are indistinguishable to any other goroutine, so a
 // delete can never race with a concurrent locker the way freeing a live
 // mutex could. The set's size is bounded by concurrently in-flight
-// resumes/respawns, not by history.
+// lifecycle operations, not by history.
 //
 // The mutex here is a leaf lock: every method takes it, does an O(1) map
 // operation, and releases it before returning. It is never held while
@@ -3544,7 +3535,7 @@ func checkClaudeResumeToken(snap childstore.Snapshot, hasHistory bool) error {
 // lock-ordering cycle with the store, ChildManager, or connsMu.
 type childClaimSet struct {
 	mu  sync.Mutex
-	ids map[string]struct{}
+	ids map[string]bool // true only when sends may queue for a relaunch
 }
 
 // tryClaim attempts to claim id for the calling goroutine. It returns true
@@ -3554,15 +3545,23 @@ type childClaimSet struct {
 // blocking — blocking would just turn a client bug/retry into a hang for the
 // duration of a spawn).
 func (s *childClaimSet) tryClaim(id string) bool {
+	return s.claim(id, true)
+}
+
+func (s *childClaimSet) tryClaimStopped(id string) bool {
+	return s.claim(id, false)
+}
+
+func (s *childClaimSet) claim(id string, relaunch bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ids == nil {
-		s.ids = make(map[string]struct{})
+		s.ids = make(map[string]bool)
 	}
 	if _, busy := s.ids[id]; busy {
 		return false
 	}
-	s.ids[id] = struct{}{}
+	s.ids[id] = relaunch
 	return true
 }
 
@@ -3576,17 +3575,16 @@ func (s *childClaimSet) release(id string) {
 	s.mu.Unlock()
 }
 
-// isClaimed reports whether id has a resume/respawn in flight. The stored
+// relaunching reports whether id has a resume/respawn in flight. The stored
 // snapshot reads exited for the child's whole claimed window (recoverOne, and
 // Resume/RespawnChild's own check-then-act sequence, both write that status
 // before the claim is taken and only replace it once the new engine is fully
 // live) — so this is what lets a caller tell "exited" from "about to be
 // live again" apart. See validateSendTarget's use.
-func (s *childClaimSet) isClaimed(id string) bool {
+func (s *childClaimSet) relaunching(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, ok := s.ids[id]
-	return ok
+	return s.ids[id]
 }
 
 // resumeOwnerUserID resolves the owner's user id for a resumed child.
@@ -3719,6 +3717,10 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 			Code:    protocol.ErrNotResumable,
 			Message: "child is not exited (status: " + string(snap.Status) + ")",
 		}
+	}
+
+	if err := c.checkRelaunchOpen(ctx, childID); err != nil {
+		return protocol.SpawnResponseData{}, err
 	}
 
 	kind := snap.Kind
@@ -3941,6 +3943,13 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 			Code:    protocol.ErrNotResumable,
 			Message: "child is not exited (status: " + string(snap.Status) + ")",
 		}
+	}
+
+	if snap.Native {
+		return protocol.SpawnResponseData{}, nativeSubagentRefusal(snap)
+	}
+	if err := c.checkRelaunchOpen(ctx, childID); err != nil {
+		return protocol.SpawnResponseData{}, err
 	}
 
 	if snap.Labels[darajaInitialIntentLabel] == "true" || (childstore.IsDaraja(snap.Labels) && (snap.Kind != protocol.KindClaude || !c.claudeExecutorRouted())) {
@@ -4439,29 +4448,14 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 // protocol is frozen (see docs/plans/2026-09-01-model-catalog-and-close-design.md
 // §3.0), and its old clients must keep working regardless.
 func (c *Controller) Close(childID string) error {
-	// Wait for handleChildExit (running on monitorChild's goroutine) to finish
-	// before we touch on-disk state. Two races are possible when forget arrives
-	// immediately after a kill:
-	//
-	//  1. MarkExited hasn't run yet — snap.Status is still streaming/idle, not
-	//     "exited".  cm still holds the child.
-	//  2. MarkExited has run (status=exited) but cm.Remove hasn't yet — the
-	//     child is still in cm.  Without this wait, our delete can race with
-	//     writeRecord's atomic-rename: writeRecord's .tmp is in-progress when
-	//     Close runs os.Remove(.json) — finds nothing — then writeRecord
-	//     completes the rename, leaving an orphan .json that rafiki ls picks
-	//     up on the next daemon restart via loadOrphans.
-	//
-	// Both resolve when cm.Remove(childID) runs (the final step of
-	// handleChildExit), so we spin on that.  While we wait, re-read the store
-	// snapshot: the initial read may have preceded MarkExited (race 1).
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, alive := c.cm.Get(childID); !alive {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+	if !c.spawnClaims.tryClaimStopped(childID) {
+		return closeLifecycleBusy(childID)
 	}
+	defer c.spawnClaims.release(childID)
+
+	// Wait for the exit handler's final persistence before touching the row
+	// or its files. An exited snapshot alone does not mean the handler is done.
+	removed := waitForChildRemoval(c.cm, childID, 2*time.Second)
 
 	snap, ok := c.st.Get(childID)
 	if !ok {
@@ -4471,9 +4465,13 @@ func (c *Controller) Close(childID string) error {
 		return &connectapi.ControllerError{Code: protocol.ErrNotExited, Message: "child is still running"}
 	}
 
+	if !removed {
+		return &connectapi.ControllerError{Code: protocol.ErrNotExited, Message: "child exit is still being finalized: " + childID}
+	}
+
 	// A native thread child has no process, inbox, daraja binding or log dump.
 	if snap.Native {
-		return c.closeNativeChild(childID)
+		return c.closeNativeChildClaimed(childID)
 	}
 
 	// The snapshot records the child's session_id/conversation_id before the
@@ -4707,122 +4705,122 @@ func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID s
 	now := time.Now()
 	var closed []string
 	failed := 0
-	for _, s := range snaps {
-		if owns != nil && !owns(s.ChildID) {
+	for _, candidate := range snaps {
+		if owns != nil && !owns(candidate.ChildID) {
 			continue
 		}
-		if olderThan > 0 && !s.ExitedAt.IsZero() {
-			age := now.Sub(s.ExitedAt)
-			if age < olderThan {
-				continue
-			}
-		}
-		// snaps was read before the loop, and an earlier iteration's cascade may
-		// already have taken this row: an exited native child appears in
-		// FindByStatus in its own right AND is closed with its parent, so
-		// without this it would be reported closed twice.
-		if _, still := c.st.Get(s.ChildID); !still {
-			continue
-		}
-		// A native thread child is closed by its PARENT's close and never by this
-		// sweep: it has no process that could outlive the parent, so the pair is
-		// one unit and the parent's cascade is the only place both rows are
-		// tombstoned together. Taking a native row here would also strand the
-		// reverse case — a native row whose parent is gone is an operator's to
-		// close (`rafiki close <child>`), not this sweep's to guess about.
-		if s.Native {
-			continue
-		}
-		// Gated on ownsChildRow, same reasoning as Forget above: a recovered
-		// record, including one belonging to a still-live OTHER daemon's child,
-		// is loaded as exited and carries its old ExitedAt, so it passes the
-		// olderThan filter and reaches this sweep like any child of ours.
-		ownedRow := c.ownsChildRow(s)
-		// Persist before forgetting: the upsert carries the child's session_id
-		// to conversations.child before the tombstone stamps closed_at. A child
-		// whose lineage could not be recorded must not silently drop out of its
-		// ancestors' spend, so skip it (leave the row for a later CloseAllExited
-		// call), log the child id, and count the failure to surface in the
-		// result. Only for a row this daemon owns — another daemon's recovered
-		// row is not ours to write (nor to tombstone below).
-		//
-		// Same order as Close, for the same reason: parent persist → its native
-		// children → parent tombstone. A parent whose own write fails hasn't
-		// touched them, and a native failure leaves the parent live and
-		// un-tombstoned for a later sweep.
-		if ownedRow {
-			if err := c.writeRecord(s.ChildID); err != nil && !errors.Is(err, childstore.ErrClosed) {
-				slog.Warn("close-all-exited: child not persisted", "childId", s.ChildID, "errorType", fmt.Sprintf("%T", err))
-				failed++
-				continue
-			}
-		}
-		nativeClosed, err := c.closeNativeChildrenOf(s.ChildID)
-		closed = append(closed, nativeClosed...)
+		ids, err := c.closeExitedCandidate(candidate.ChildID, now, olderThan)
+		closed = append(closed, ids...)
 		if err != nil {
-			slog.Warn("close-all-exited: native child not finalized", "childId", s.ChildID, "errorType", fmt.Sprintf("%T", err))
 			failed++
-			continue
 		}
-		if ownedRow {
-			if err := c.tombstoneChild(s.ChildID); err != nil {
-				failed++
-				continue
-			}
-		}
-		c.publishChildClosed(s.ChildID)
-		c.st.Delete(s.ChildID)
-		// The row is gone for good; free whatever observer state a late event
-		// (or a send queued before the close) re-created for it.
-		c.trace.ChildGone(s.ChildID)
-		// Terminalize the queue promptly and report what was dropped. The
-		// inbox sweep reconciles owned tombstones after an interrupted close.
-		if ownedRow {
-			c.dropInboxForForgotten(s.ChildID, "child forgotten")
-			c.dropRateLimitWatch(s.ChildID)
-			c.dropPendingResume(s.ChildID)
-		}
-		if c.children != nil && ownedRow {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if childstore.IsDaraja(s.Labels) && s.Labels[darajaExitConfirmedLabel] != "true" {
-				c.queueDarajaNotice(s.ChildID, "", "the daemon record was closed without a remote stop receipt", true)
-			}
-			if c.schedules != nil {
-				if err := c.schedules.CloseForChild(ctx, s.ChildID); err != nil {
-					slog.Warn("close schedules", "childId", s.ChildID, "error", err)
-				}
-			}
-			c.closeMemoryWatches(ctx, s.ChildID)
-			if err := c.stampConversationsClosed(ctx, s.ChildID); err != nil {
-				slog.Warn("stamp conversation closed", "childId", s.ChildID, "error", err)
-			}
-			cancel()
-		}
-		if err := c.deleteLogDump(s.ChildID); err != nil {
-			slog.Warn("delete log dump", "childId", s.ChildID, "error", err)
-		}
-		if s.Kind == protocol.KindFundi {
-			if err := c.deleteSpillDir(s.ChildID); err != nil {
-				slog.Warn("delete spill dir", "childId", s.ChildID, "error", err)
-			}
-		}
-		if s.Kind == protocol.KindScript {
-			if err := c.deleteScriptHostDir(s.ChildID); err != nil {
-				slog.Warn("delete script host dir", "childId", s.ChildID, "error", err)
-			}
-		}
-		// A spawn-block sandbox exists only for its child; the child's row is
-		// tombstoned above, so tear the sandbox down now rather than waiting for
-		// the reaper. Best-effort: a failure is logged and never fails the sweep.
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Minute)
-		c.removeSandboxesOwnedBy(closeCtx, s.ChildID)
-		closeCancel()
-		closed = append(closed, s.ChildID)
 	}
 	if failed > 0 {
 		return closed, fmt.Errorf("close-all-exited: %d child(ren) not finalized", failed)
 	}
 	return closed, nil
+}
+
+// closeExitedCandidate rechecks the sweep's selection under the lifecycle
+// claim. Busy children and children still finishing exit are not eligible.
+func (c *Controller) closeExitedCandidate(childID string, now time.Time, olderThan time.Duration) ([]string, error) {
+	if !c.spawnClaims.tryClaimStopped(childID) {
+		return nil, nil
+	}
+	defer c.spawnClaims.release(childID)
+
+	s, ok := c.st.Get(childID)
+	// Native rows close with their parent, or through an explicit Close.
+	if !ok || s.Native || s.Status != protocol.StatusExited {
+		return nil, nil
+	}
+	if _, tracked := c.cm.Get(childID); tracked {
+		return nil, nil
+	}
+	if olderThan > 0 && !s.ExitedAt.IsZero() && now.Sub(s.ExitedAt) < olderThan {
+		return nil, nil
+	}
+	// Gated on ownsChildRow, same reasoning as Forget above: a recovered
+	// record, including one belonging to a still-live OTHER daemon's child,
+	// is loaded as exited and carries its old ExitedAt, so it passes the
+	// olderThan filter and reaches this sweep like any child of ours.
+	ownedRow := c.ownsChildRow(s)
+	// Persist before forgetting: the upsert carries the child's session_id
+	// to conversations.child before the tombstone stamps closed_at. A child
+	// whose lineage could not be recorded must not silently drop out of its
+	// ancestors' spend, so skip it (leave the row for a later CloseAllExited
+	// call), log the child id, and count the failure to surface in the
+	// result. Only for a row this daemon owns — another daemon's recovered
+	// row is not ours to write (nor to tombstone below).
+	//
+	// Same order as Close, for the same reason: parent persist → its native
+	// children → parent tombstone. A parent whose own write fails hasn't
+	// touched them, and a native failure leaves the parent live and
+	// un-tombstoned for a later sweep.
+	if ownedRow {
+		if err := c.writeRecord(s.ChildID); err != nil && !errors.Is(err, childstore.ErrClosed) {
+			slog.Warn("close-all-exited: child not persisted", "childId", s.ChildID, "errorType", fmt.Sprintf("%T", err))
+			return nil, err
+		}
+	}
+	nativeClosed, err := c.closeNativeChildrenOf(s.ChildID)
+	if err != nil {
+		slog.Warn("close-all-exited: native child not finalized", "childId", s.ChildID, "errorType", fmt.Sprintf("%T", err))
+		return nativeClosed, err
+	}
+	if ownedRow {
+		if err := c.tombstoneChild(s.ChildID); err != nil {
+			return nativeClosed, err
+		}
+	}
+	c.publishChildClosed(s.ChildID)
+	c.st.Delete(s.ChildID)
+	// The row is gone for good; free whatever observer state a late event
+	// (or a send queued before the close) re-created for it.
+	c.trace.ChildGone(s.ChildID)
+	// Terminalize the queue promptly and report what was dropped. The
+	// inbox sweep reconciles owned tombstones after an interrupted close.
+	if ownedRow {
+		c.dropInboxForForgotten(s.ChildID, "child forgotten")
+		c.dropRateLimitWatch(s.ChildID)
+	}
+	c.dropPendingResume(s.ChildID)
+	if c.children != nil && ownedRow {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if childstore.IsDaraja(s.Labels) && s.Labels[darajaExitConfirmedLabel] != "true" {
+			c.queueDarajaNotice(s.ChildID, "", "the daemon record was closed without a remote stop receipt", true)
+		}
+		if c.schedules != nil {
+			if err := c.schedules.CloseForChild(ctx, s.ChildID); err != nil {
+				slog.Warn("close schedules", "childId", s.ChildID, "error", err)
+			}
+		}
+		c.closeMemoryWatches(ctx, s.ChildID)
+		if err := c.stampConversationsClosed(ctx, s.ChildID); err != nil {
+			slog.Warn("stamp conversation closed", "childId", s.ChildID, "error", err)
+		}
+		cancel()
+	}
+	if err := c.deleteLogDump(s.ChildID); err != nil {
+		slog.Warn("delete log dump", "childId", s.ChildID, "error", err)
+	}
+	if s.Kind == protocol.KindFundi {
+		if err := c.deleteSpillDir(s.ChildID); err != nil {
+			slog.Warn("delete spill dir", "childId", s.ChildID, "error", err)
+		}
+	}
+	if s.Kind == protocol.KindScript {
+		if err := c.deleteScriptHostDir(s.ChildID); err != nil {
+			slog.Warn("delete script host dir", "childId", s.ChildID, "error", err)
+		}
+	}
+	// A spawn-block sandbox exists only for its child; the child's row is
+	// tombstoned above, so tear the sandbox down now rather than waiting for
+	// the reaper. Best-effort: a failure is logged and never fails the sweep.
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Minute)
+	c.removeSandboxesOwnedBy(closeCtx, s.ChildID)
+	closeCancel()
+	return append(nativeClosed, s.ChildID), nil
 }
 
 // SetLabels mutates labels on the named child. Rejects keys with the rafiki/
