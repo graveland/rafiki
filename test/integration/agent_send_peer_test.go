@@ -3,10 +3,14 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -572,7 +576,7 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 	d, dumps := agentSendDaemon(t)
 	token, configDir := scriptUser(t, d)
 	putPymodule(t, d, configDir, "agent_receive_probe", scriptSleeperCode)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	client := peerSendClient(d)
 	const name = "script-parent"
@@ -595,10 +599,14 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 	want := make(map[string]string)
 	wantImages := make(map[string][]byte)
 	var peerIDs []string
-	for _, from := range []struct{ id, name, token string }{{sender, name, credential}, {peer, peerName, peerCredential}, {peer, peerName, peerCredential}} {
+	for i, from := range []struct{ id, name, token string }{{sender, name, credential}, {peer, peerName, peerCredential}, {peer, peerName, peerCredential}} {
 		var images []*rafikiv1.ImageBlock
 		if from.id == peer {
-			images = append(images, peerSendImage(t))
+			img := image.NewNRGBA(image.Rect(0, 0, 1, 1))
+			img.SetNRGBA(0, 0, color.NRGBA{R: byte(i), A: 255})
+			var encoded bytes.Buffer
+			c.NoError(png.Encode(&encoded, img))
+			images = append(images, &rafikiv1.ImageBlock{MediaType: "image/png", Data: encoded.Bytes()})
 		}
 		sent, err := peerSendResponse(ctx, client, from.token, id, body, rafikiv1.SendMode_SEND_MODE_PROMPT, images...)
 		c.NoError(err)
@@ -689,10 +697,25 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 			c.EqDiff(peerIDs, got.GetMessageIds(), "all peer IDs in one ordered childsock Receive batch")
 		}
 		if len(want) == 0 {
-			return
+			break
 		}
 	}
-	t.Fatalf("Receive ended with %d expected messages missing: %v", len(want), stream.Err())
+	c.Empty(want, "Receive ended early: %v", stream.Err())
+	// The plural-ID delivery was the first peer batch. Observe three more
+	// separate deliveries by waiting for each Receive before sending the next.
+	// The entire context is shorter than one refill: the fourth delivery could
+	// not pass a three-token idle bucket, even though the script has no turns.
+	for i := 2; i <= 4; i++ {
+		text := fmt.Sprintf("isolated peer batch %d", i)
+		sent, err := peerSendResponse(ctx, client, peerCredential, id, text, rafikiv1.SendMode_SEND_MODE_PROMPT)
+		c.NoError(err)
+		c.True(stream.Receive(), "peer batch %d should not wait for wake credit: %v", i, stream.Err())
+		got := stream.Msg().GetText()
+		c.NotNil(got)
+		c.EqDiff([]string{sent.Msg.GetMessageId()}, got.GetMessageIds())
+		c.Eq(rafikiv1.SendMode_SEND_MODE_STEER, got.GetMode())
+		c.Eq(fmt.Sprintf("<rafiki-event source=\"message\">\nfrom %s (%q): %s\n</rafiki-event>", peer, peerName, text), got.GetText())
+	}
 }
 
 func waitSendScriptSocket(t *testing.T, ctx context.Context, d *daemon, id string) rafikiv1connect.ControlClient {
