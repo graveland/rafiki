@@ -26,9 +26,9 @@
 //     the request attributable to the child and therefore CAPTURED. The SSE
 //     message id it sees becomes the assistant frame's message.id, which is what
 //     arms the child's message gate until the capture persists that row. The
-//     frame is printed at the response's first content_block_stop, while the
-//     stream is still open — as 2.1.321 does — so it reaches the daemon before
-//     the proxy can finish relaying the stream and report the capture.
+//     fixture prints the frame to stdout at the first content_block_stop, as
+//     2.1.321 does. Tests that require binding before capture reporting hold
+//     the stream terminator with captureUpstream.holdCompletion.
 //   - a message that arrives while a turn is already in flight is echoed at once
 //     and then carried into the NEXT request wrapped in Claude Code's mid-turn
 //     preamble ("The user sent a new message while you were working: …"), which
