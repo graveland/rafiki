@@ -952,6 +952,11 @@ func TestSlashCompactAndClearOnFundiChild(t *testing.T) {
 	d := bootDaemonDB(t, nextDaemonID(), compactionEnv(providers, cacheHome)...)
 	childID := spawnCompactionChild(t, d, t.TempDir(), nil)
 	waitForStatus(t, d, childID, "idle", 30*time.Second)
+	// A fresh conversation has too little history to summarise; admission
+	// still queues a PROMPT and Python must see it settle.
+	sdkSendAndWaitSlash(t, py, d, childID, "/compact", "maintenance")
+	ck.Eq(0, seat.requestCount(), "a no-op /compact must not call the model")
+
 	cs := openCompactionStream(t, d, childID)
 
 	for i := 1; i <= 3; i++ {
@@ -964,13 +969,13 @@ func TestSlashCompactAndClearOnFundiChild(t *testing.T) {
 	convID := resumeConversationID(t, dsn, childID)
 
 	requestsBefore := seat.requestCount()
-	sdkSendAndWaitSlash(t, py, d, childID, "/compact")
+	sdkSendAndWaitSlash(t, py, d, childID, "/compact", "compacting")
 	waitRootKind(t, dsn, convID, "compaction_summary")
 	cs.waitBoundary(t)
 	ck.Eq(1, seat.compactionCount(), "/compact must make exactly one summary request:\n%s", seat.dump())
 	ck.Eq(requestsBefore+1, seat.requestCount(), "/compact must not run a turn:\n%s", seat.dump())
 
-	sdkSendAndWaitSlash(t, py, d, childID, "/clear")
+	sdkSendAndWaitSlash(t, py, d, childID, "/clear", "maintenance")
 	ck.Eq(requestsBefore+1, seat.requestCount(), "/clear must not run a model turn")
 	clear := waitHeadKind(t, dsn, convID, "clear")
 	ck.Eq("clear", clear.Kind, "the head must be the clear row")

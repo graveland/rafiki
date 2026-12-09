@@ -170,8 +170,8 @@ func TestResultSurvivesClearWithoutNotifyingSpawner(t *testing.T) {
 		s.LastTurnError = "previous failure"
 	}))
 
-	c.handleStatusChange("c_fundi", protocol.StatusClearing, protocol.StatusIdle)
-	c.handleStatusChange("c_fundi", protocol.StatusIdle, protocol.StatusClearing)
+	c.handleStatusChange("c_fundi", protocol.StatusMaintenance, protocol.StatusIdle)
+	c.handleStatusChange("c_fundi", protocol.StatusIdle, protocol.StatusMaintenance)
 	clk.Advance(6 * time.Second)
 
 	snap, _ := c.st.Get("c_fundi")

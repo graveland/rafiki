@@ -1055,16 +1055,23 @@ func TestCompactManualNeedsPolicyAndRows(t *testing.T) {
 
 	bare, err := c.Conversation(ctx, NewConversation("", "test"))
 	ck.Require().NoError(err)
+	var phases []CompactionPhase
+	observe := func(ev CompactionEvent) { phases = append(phases, ev.Phase) }
+	bare.OnCompaction(observe)
 	_, err = bare.Compact(ctx, "")
 	ck.ErrorIs(err, ErrCompactionDisabled, "Compact without a policy")
+	ck.EqDeep([]CompactionPhase{CompactionNotAttempted}, phases)
+	phases = nil
 
 	short, err := c.Conversation(ctx, NewConversation("", "test"),
 		WithCompaction(CompactionPolicy{ContextWindowFn: func() int { return 1_000_000 }}))
 	ck.Require().NoError(err)
 	seedRows(t, short, textRow(0, msg.User, "a"))
+	short.OnCompaction(observe)
 	ok, err := short.Compact(ctx, "")
 	ck.NoError(err, "too few rows is not an error")
 	ck.False(ok, "too few rows must write nothing")
+	ck.EqDeep([]CompactionPhase{CompactionNotAttempted}, phases)
 }
 
 // Clear restarts the working set at the boundary row and keeps every earlier row.

@@ -923,8 +923,8 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 		// Publish activity on the worker, not at admission. This lets waiters
 		// observe a queued clear without opening a turn or moving it ahead
 		// of any in-flight work. Balance it on the error paths as well.
-		e.fe.Emit(map[string]any{"type": "clear_start"})
-		defer e.fe.Emit(map[string]any{"type": "clear_end"})
+		e.fe.Emit(map[string]any{"type": "maintenance_start"})
+		defer e.fe.Emit(map[string]any{"type": "maintenance_end"})
 		if err := e.conv.Clear(e.baseCtx); err != nil {
 			slog.Error("agent: /clear failed", "conversation", e.conv.ID, "error", err)
 			e.fe.Emit(map[string]any{"type": "agent_error", "error": err.Error()})
@@ -1481,6 +1481,12 @@ func costGuardrail(runningTotal, maxCost float64) (bool, string) {
 func (e *Engine) onCompaction(ev llm.CompactionEvent) {
 	defer recoverEmit("OnCompaction", "")
 	switch ev.Phase {
+	case llm.CompactionNotAttempted:
+		// The worker consumed the queued command but never entered the
+		// compaction bracket. Give waiters activity without publishing a
+		// compaction boundary or treating it as an ended model turn.
+		e.fe.Emit(map[string]any{"type": "maintenance_start"})
+		e.fe.Emit(map[string]any{"type": "maintenance_end"})
 	case llm.CompactionStart:
 		e.em.CompactionStart()
 	case llm.CompactionEnd:

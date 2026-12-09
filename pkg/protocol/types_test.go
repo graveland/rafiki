@@ -89,7 +89,7 @@ func TestStatusConstants(t *testing.T) {
 		{"StatusStreaming", string(protocol.StatusStreaming), "streaming"},
 		{"StatusToolRunning", string(protocol.StatusToolRunning), "tool_running"},
 		{"StatusCompacting", string(protocol.StatusCompacting), "compacting"},
-		{"StatusClearing", string(protocol.StatusClearing), "clearing"},
+		{"StatusMaintenance", string(protocol.StatusMaintenance), "maintenance"},
 		{"StatusBlockedUI", string(protocol.StatusBlockedUI), "blocked_ui"},
 		{"StatusShuttingDown", string(protocol.StatusShuttingDown), "shutting_down"},
 		{"StatusExited", string(protocol.StatusExited), "exited"},

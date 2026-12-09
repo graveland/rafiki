@@ -31,7 +31,7 @@ const (
 	StatusRunning      Status = "running"
 	StatusToolRunning  Status = "tool_running"
 	StatusCompacting   Status = "compacting"
-	StatusClearing     Status = "clearing"
+	StatusMaintenance  Status = "maintenance"
 	StatusBatchWait    Status = "batch_wait"
 	StatusBlockedUI    Status = "blocked_ui"
 	StatusShuttingDown Status = "shutting_down"

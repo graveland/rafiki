@@ -258,21 +258,39 @@ func assertSlashInboxCount(t *testing.T, child, text string, want int) {
 
 // sdkSendAndWaitSlash exercises the installed SDK's public wait API over the
 // mounted UDS, with generated response types and the real event stream.
-func sdkSendAndWaitSlash(t *testing.T, py string, d *daemon, child, command string) {
+func sdkSendAndWaitSlash(t *testing.T, py string, d *daemon, child, command, activity string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	const driver = `
 import sys
 from rafiki import Client
-socket, child, command = sys.argv[1:]
+from rafiki._gen import control_pb, event_pb
+socket, child, command, activity = sys.argv[1:]
 c = Client(socket)
+before = c.get(child).latest_ordinal
 row = c.send(child, command)
 assert row, f"{command}: no queued inbox row"
 print(f"{command}: queued inbox row {row}", flush=True)
 assert c.wait([child], timeout=10) == {child: "idle"}
+after = c.get(child).latest_ordinal
+assert after > before, (before, after)
+request = control_pb.StreamEventsRequest(
+    subject=control_pb.EventSubject(child=child),
+    tier="EVENT_TIER_DURABLE",
+    cursor=control_pb.EventCursor(ordinals={child: before}),
+)
+statuses = []
+for payload in c._conn.stream("StreamEvents", request.to_dict(), read_timeout=5):
+    event = event_pb.Event.from_dict(payload)
+    assert event.turn_start is None and event.turn_end is None, event
+    if event.agent_status is not None:
+        statuses.append(event.agent_status.state)
+    if event.ordinal == after:
+        break
+assert statuses == [activity, "idle"], statuses
 `
-	proc := exec.CommandContext(ctx, py, "-B", "-c", driver, d.socketPath, child, command)
+	proc := exec.CommandContext(ctx, py, "-B", "-c", driver, d.socketPath, child, command, activity)
 	proc.Env = []string{"PYTHONPATH=" + filepath.Join(repoRoot, "sdk", "python"), "HOME=" + t.TempDir()}
 	out, err := proc.CombinedOutput()
 	assert.NewAborting(t).NoError(err, "Python send/wait for %s:\n%s", command, out)

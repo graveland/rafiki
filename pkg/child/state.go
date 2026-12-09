@@ -146,13 +146,13 @@ func (sm *StateMachine) OnPiEvent(eventType string) (changed bool, prev protocol
 			sm.transition(protocol.StatusStreaming)
 		}
 
-	case "clear_start":
+	case "maintenance_start":
 		if sm.current == protocol.StatusIdle {
-			sm.transition(protocol.StatusClearing)
+			sm.transition(protocol.StatusMaintenance)
 		}
 
-	case "clear_end":
-		if sm.current == protocol.StatusClearing {
+	case "maintenance_end":
+		if sm.current == protocol.StatusMaintenance {
 			sm.transition(protocol.StatusIdle)
 		}
 

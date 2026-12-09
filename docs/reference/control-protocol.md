@@ -3394,11 +3394,11 @@ regardless.
 same `childScoped` rule as the `Kill` verb) and queues nothing, so the
 response's `message_id` is empty, exactly as for a claude abort. `/clear` and
 `/compact` use the ordinary persist-and-deliver path, so their `message_id`
-names the queued row. Fundi `/clear` publishes `clearing` while it executes,
-then `idle` when it finishes, even on a command error. Neither transition is
-a model turn or a success receipt. A fundi compaction that reaches the summary
-attempt publishes `compacting`; a no-op before that attempt need not publish
-activity. Claude slash-command settlement depends on the child process's events.
+names the queued row. Fundi `/clear` reports `maintenance` while it executes.
+A fundi `/compact` that returns before the summary attempt reports a brief
+`maintenance` → `idle` pair; an attempted summary instead reports its usual
+`compacting` → `idle` pair. Neither pair is a model turn or a success receipt.
+Claude slash-command settlement depends on the child process's events.
 
 `/model` is an operator command: a child credential is refused
 (`permission_denied`), so an agent cannot move a conversation to another model.
@@ -3763,7 +3763,7 @@ row instead arrives as a `UserMessage` whose only non-reminder block is in
 `injected` with that kind (see "Injected text is split out").
 
 `AgentStatus.state` is one of the `protocol.Status` values: `spawning`, `idle`,
-`streaming`, `running`, `tool_running`, `compacting`, `clearing`, `batch_wait`, `blocked_ui`, `shutting_down`,
+`streaming`, `running`, `tool_running`, `compacting`, `maintenance`, `batch_wait`, `blocked_ui`, `shutting_down`,
 `exited`. It is a string rather than an enum so a new daemon status does not require
 regenerating every client.
 
@@ -4782,8 +4782,8 @@ and the daemon's lifecycle actions.
 | `streaming`           | `agent_end`                                                  | `idle`          |
 | `streaming` or `tool_running` or `idle` | `compaction_start` (push)                 | `compacting`    |
 | `compacting`          | `compaction_end` (pop)                                       | previous state  |
-| `idle`                | Fundi `clear_start`                                         | `clearing`      |
-| `clearing`            | Fundi `clear_end`                                           | `idle`          |
+| `idle`                | Fundi `maintenance_start`                                         | `maintenance`      |
+| `maintenance`            | Fundi `maintenance_end`                                           | `idle`          |
 | `streaming` or `tool_running` or `idle` | `batch_wait_start` (push)                 | `batch_wait`    |
 | `batch_wait`          | `batch_wait_end` (pop)                                       | previous state  |
 | any except `exited` and `shutting_down` | `Kill` or daemon shutdown starts           | `shutting_down` |

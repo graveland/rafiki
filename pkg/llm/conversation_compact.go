@@ -197,8 +197,14 @@ var ErrCompactionDisabled = errors.New("llm: compaction is not configured for th
 // (the Warn is logged by compact). It does not touch the proactive-retry
 // suppression a failed threshold attempt sets.
 func (conv *Conversation) Compact(ctx context.Context, instructions string, opts ...SendOption) (bool, error) {
+	notAttempted := func(err error) (bool, error) {
+		if conv.onCompact != nil {
+			conv.onCompact(CompactionEvent{Phase: CompactionNotAttempted, Trigger: "manual"})
+		}
+		return false, err
+	}
 	if conv.cfg.compaction == nil {
-		return false, ErrCompactionDisabled
+		return notAttempted(ErrCompactionDisabled)
 	}
 	scfg := sendConfig{maxTokens: conv.cfg.maxTokens}
 	for _, opt := range opts {
@@ -213,10 +219,10 @@ func (conv *Conversation) Compact(ctx context.Context, instructions string, opts
 
 	history, err := conv.loadHistory(ctx)
 	if err != nil {
-		return false, fmt.Errorf("llm: %w", err)
+		return notAttempted(fmt.Errorf("llm: %w", err))
 	}
 	if len(history) < minCompactableRows {
-		return false, nil
+		return notAttempted(nil)
 	}
 	return conv.compact(ctx, span, history, scfg, "manual", instructions)
 }

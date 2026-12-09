@@ -32,7 +32,7 @@ const NativeSubagentLabel = "rafiki/native-subagent"
 func LiveStatuses() []string {
 	return []string{
 		"spawning", "idle", "streaming", "running", "tool_running",
-		"compacting", "clearing", "batch_wait", "blocked_ui", "shutting_down",
+		"compacting", "maintenance", "batch_wait", "blocked_ui", "shutting_down",
 	}
 }
 
@@ -47,7 +47,7 @@ func LiveStatuses() []string {
 // already been submitted, so it must not spin.
 func Working(status string) bool {
 	switch status {
-	case "streaming", "running", "tool_running", "compacting", "clearing":
+	case "streaming", "running", "tool_running", "compacting", "maintenance":
 		return true
 	}
 	return false

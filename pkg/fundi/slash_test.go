@@ -65,7 +65,7 @@ func TestSlashCompactAndClearPromptsRunWithoutATurn(t *testing.T) {
 	types := frameTypes(t, out.String())
 	c.Require().GreaterOrEqual(0, indexOf(types, "compaction_end"), "no compaction frames; got %v", types)
 	c.Eq(-1, indexOf(types, "agent_start"), "a slash command must not start a turn; got %v", types)
-	c.EqDeep([]string{"compaction_end", "clear_start", "clear_end"}, slashActivityFrames(types),
+	c.EqDeep([]string{"compaction_end", "maintenance_start", "maintenance_end"}, slashActivityFrames(types),
 		"clear activity is balanced and follows the preceding compact")
 	c.EqDeep([]string{"manual", "clear"}, boundaryTriggers(sink), "native boundaries in order")
 
@@ -80,7 +80,7 @@ func slashActivityFrames(types []string) []string {
 	var picked []string
 	for _, typ := range types {
 		switch typ {
-		case "compaction_end", "clear_start", "clear_end", "agent_error":
+		case "compaction_end", "maintenance_start", "maintenance_end", "agent_error":
 			picked = append(picked, typ)
 		}
 	}
@@ -326,7 +326,7 @@ func TestSlashClearKeepsTheSpawnPromptWhenRebuildFails(t *testing.T) {
 
 	c.Eq("SPAWN_TIME_PROMPT", rec.last(), "a failed rebuild must leave the previous prompt in place")
 	c.StrContains(out.String(), "clear: rebuild system prompt: executor unreachable", "the failure must be reported")
-	c.EqDeep([]string{"clear_start", "agent_error", "clear_end"}, slashActivityFrames(frameTypes(t, out.String())),
+	c.EqDeep([]string{"maintenance_start", "agent_error", "maintenance_end"}, slashActivityFrames(frameTypes(t, out.String())),
 		"the failure stays visible before clear activity settles")
 }
 
