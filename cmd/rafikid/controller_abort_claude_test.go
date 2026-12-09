@@ -616,7 +616,7 @@ func (f claudeRelaunchGuardFixture) assertRefused(t *testing.T, err error, messa
 	default:
 	}
 	f.ctrl.claudeDeliveries.mu.Lock()
-	outstanding := f.ctrl.claudeDeliveries.outstandingLocked(id, f.gen)
+	outstanding := f.ctrl.claudeDeliveries.outstandingLocked(id, f.gen).messages
 	aborting := f.ctrl.claudeDeliveries.aborting[id]
 	f.ctrl.claudeDeliveries.mu.Unlock()
 	ck.False(aborting, "refusal must not arm abort")

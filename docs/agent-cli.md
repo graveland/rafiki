@@ -1503,4 +1503,6 @@ Claude `/clear` requires an established, tracked session and a text-only prompt 
 The row ID is not a completion receipt. Verify the deployed Claude Code build
 against the [clear stream-json contract](reference/control-protocol.md#slash-commands-in-a-prompt);
 if it changes session without that witness, the daemon stops the child and
-keeps the last accepted resume token.
+keeps the last accepted resume token. If abort retires an unechoed clear,
+`claude_clear_outcome_unknown` names the row: the command may have executed
+and was not replayed.

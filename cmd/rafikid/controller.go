@@ -5155,11 +5155,12 @@ func (c *Controller) handleClaudeAbort(childID string) error {
 	// Re-spawn resumed. apiKey "" is correct for claude (auth via CLAUDE_CONFIG_DIR,
 	// no --api-key); Resume uses snap.SessionID for kind == "claude".
 	lost := c.claudeDeliveries.takeCarried(childID)
+	c.reportInterruptedClaudeClears(childID, lost.uncertainClears)
 	if _, err := c.Resume(context.Background(), childID, ""); err != nil {
-		c.parkUndelivered(childID, lost)
+		c.parkUndelivered(childID, lost.messages)
 		return fmt.Errorf("claude abort resume: %w", err)
 	}
-	c.resendUndelivered(childID, lost)
+	c.resendUndelivered(childID, lost.messages)
 
 	return nil
 }
@@ -5211,7 +5212,8 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	// better than a message the user believes arrived.
 	lost := c.claudeDeliveries.retireOutstanding(childID)
 	_, err = c.darajaPool.Restart(context.Background(), childID, spec, 3*time.Second)
-	c.resendUndelivered(childID, lost)
+	c.reportInterruptedClaudeClears(childID, lost.uncertainClears)
+	c.resendUndelivered(childID, lost.messages)
 	if err != nil {
 		return fmt.Errorf("claude abort restart: %w", err)
 	}

@@ -148,6 +148,10 @@ func run() int {
 		http:      &http.Client{Timeout: 120 * time.Second},
 		done:      make(chan struct{}),
 	}
+	if url := os.Getenv("FAKE_CLAUDE_TEST_UPSTREAM"); url != "" {
+		// Direct loopback fixture for hosted tests, never send proxy credentials there.
+		f.baseURL, f.token = url, ""
+	}
 	if f.model == "" {
 		f.model = os.Getenv("ANTHROPIC_CUSTOM_MODEL_OPTION")
 	}
@@ -258,6 +262,15 @@ func (f *fixture) readLineLoop() {
 			continue
 		}
 		text := contentText(in.Message.Content)
+		if mode := os.Getenv("FAKE_CLAUDE_ABORT_CLEAR"); mode != "" && text == "/clear" {
+			// Observe the actual stdin command, but withhold reset. The test
+			// decides whether an acceptance echo precedes the abort.
+			if mode == "echo" {
+				f.writeEcho(accepted{uuid: in.UUID, text: text, content: in.Message.Content})
+			}
+			record(map[string]any{"event": "clear_held", "uuid": in.UUID, "pid": os.Getpid()})
+			continue
+		}
 
 		f.mu.Lock()
 		midTurn := f.inTurn

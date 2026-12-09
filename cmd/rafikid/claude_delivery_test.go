@@ -756,7 +756,7 @@ func TestClaudeAbortPublishesAReceiptForAnUnechoedMessage(t *testing.T) {
 	h.c.claudeDeliveries.beginAbort("c_deliver")
 	h.c.claudeDeliveries.endLaunch("c_deliver", inst)
 	lost := h.c.claudeDeliveries.takeCarried("c_deliver")
-	h.c.resendUndelivered("c_deliver", lost)
+	h.c.resendUndelivered("c_deliver", lost.messages)
 
 	ck.EqDiff([]string{rowID}, receipts(h.drain()), "receipts for the interrupted send")
 }
@@ -859,7 +859,7 @@ func TestClaudeClearReceiptOrders(t *testing.T) {
 				echo()
 				echo()
 				spec.OnAssistantMessage("next-response")
-				ck.Empty(h.c.claudeDeliveries.retireOutstanding(id), "don't resend an echoed clear")
+				ck.EqDeep(claudeAbortCarry{}, h.c.claudeDeliveries.retireOutstanding(id), "don't resend an echoed clear")
 			case "echo then reset":
 				echo()
 				ck.EqDeep([]string{row}, receipts(h.drain()), "publish before the reset")
@@ -954,7 +954,7 @@ func TestClaudeClearResetAdmission(t *testing.T) {
 				if scenario == "retired generation" {
 					h.c.claudeDeliveries.beginLaunch(id)
 				} else {
-					ck.Empty(h.c.claudeDeliveries.retireOutstanding(id))
+					ck.EqDeep(claudeAbortCarry{}, h.c.claudeDeliveries.retireOutstanding(id))
 				}
 			}
 			ck.False(spec.OnClaudeReset(u, old))
@@ -968,4 +968,27 @@ func TestClaudeClearResetAdmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClaudeAbortCarrySeparatesAndDeduplicatesClearRows(t *testing.T) {
+	ck := assert.NewAborting(t)
+	var reg claudeDeliveryRegistry
+	const id = "c_clear"
+	reg.beginLaunch(id)
+	for _, in := range []struct {
+		uuid, row, text string
+		clear           bool
+	}{
+		{"01", "ordinary-first", "first", false},
+		{"02", "clear-row", "/clear", true},
+		{"03", "clear-row", "/clear", true}, // inbox retry after ambiguous consumption
+		{"04", "ordinary-last", "last", false},
+	} {
+		_, ok := reg.register(id, in.uuid, in.row, in.text, nil, in.clear)
+		ck.True(ok)
+	}
+	carry := reg.retireOutstanding(id)
+	ck.EqDeep([]string{"clear-row"}, carry.uncertainClears, "one disposition per original row")
+	ck.EqDeep([]undelivered{{text: "first", rowID: "ordinary-first"}, {text: "last", rowID: "ordinary-last"}}, carry.messages)
+	ck.EqDeep(claudeAbortCarry{}, reg.retireOutstanding(id), "retired once")
 }

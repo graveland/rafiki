@@ -355,7 +355,7 @@ ROW id the client sent — the same id `SendResponse.message_id` returned when
 the send was accepted by the daemon. For ordinary Claude input, a matching
 replay echo signals harness acceptance into a turn. For `/clear`, the first
 matching echo or correlated reset earns the receipt; an echo can arrive before
-or without a reset. Abort redelivery can also receipt an original unechoed row
+or without a reset. Ordinary abort redelivery can also receipt an original unechoed row
 when the replacement prompt is queued, as described below. Acceptance is not
 execution or command completion:
 
@@ -431,7 +431,7 @@ EMPTY, so they arrive as direct messages and do get a receipt. That is harmless
 why the predicate stays the plain one. A client must therefore treat an
 unmatched `message_id` as ordinary, not as an error.
 
-**An abort resends what it threw away.** Interrupting a `claude` child kills
+**An abort resends outstanding ordinary messages.** Interrupting a `claude` child kills
 its process, and a message it was handed but never carried into an API request
 (written and not yet echoed, or echoed with no assistant frame printed since) is
 not in the session the resumed process loads, while its inbox row was already
@@ -446,10 +446,13 @@ gets its own receipt and a captured `UserMessage` whose `injected_kind` is
 mark a client drew for them ends with the aborted turn. A carried send the
 child never echoed has no receipt of its own, so the abort publishes one naming
 the original row once the resend is queued; otherwise the client's pending line
-for it would never resolve. An unechoed `/clear` carried this way reaches the
-harness as literal text inside the `undelivered` envelope, not as a slash
-command. The original row can be receipted without the clear executing; see
-[Slash commands](#slash-commands-in-a-prompt) for the capture consequence.
+for it would never resolve. A forwarded `/clear` whose delivery is retired by
+abort without an echo or matched reset is not included or receipted by this
+resend. The daemon reports `claude_clear_outcome_unknown` on the child's
+durable event stream, naming the original inbox row and saying execution is
+unknown and the command was not replayed. A genuine clear receipt is not
+replaced by that diagnostic. Abort does not clear the capture marker: it
+cannot prove whether Claude executed the command.
 A message that lands while the process is dying is carried too. A message whose
 request had already gone out is not resent. If the resume fails the prompt is
 left pending and the next delivery to the child sends it; a daraja-hosted child
@@ -3452,14 +3455,14 @@ Abort and `/clear` are not atomic. Hosted abort has two overlap cases:
   `rafiki/session-error` and A still recorded.
 
 A normally drained local abort applies old stdout (including metadata hooks)
-before `Resume` reads the recorded token. The residual local risk is an
-abandoned reap: a late old-process init can still adopt B after the replacement
-has started on A, because adoption has no launch-generation check. This can
-also end the child with `rafiki/session-error`. A continuity refusal can be
-transient while an init awaits acceptance; retry after it is recorded. None of
-these cases allow relaunch on an unaccepted token, but successful continuation
-is not guaranteed. An overlapping abort can leave the child exited, lose a
-consumed prompt, or bill a call on pre-clear history.
+before `Resume` reads the recorded token. If a reap is abandoned, a callback
+from the old launch cannot adopt B once the replacement begins a new
+metadata generation. That fence does not settle the exit/snapshot interval
+before the new generation starts and does not turn hosted in-place restart
+into a stop-and-drain boundary. A continuity refusal can be transient while an
+init awaits acceptance; retry after it is recorded. These cases do not grant
+relaunch authority to an unaccepted token. An overlapping abort can still
+leave the child exited, lose a consumed prompt, or bill pre-clear work.
 
 `/model` is an operator command: a child credential is refused
 (`permission_denied`), so an agent cannot move a conversation to another model.
@@ -3522,24 +3525,37 @@ prompt or busy turn. These observations do not establish a version floor or a
 capability of untested builds.
 `--replay-user-messages` support is necessary but does not prove reset support.
 If an accepted command yields a different session without a matching witness
-(e.g. missing reset UUID, an interposed assistant, or loss of volatile delivery
-correlation at daemon restart), the daemon refuses the token and ends the
-child with `rafiki/session-error`; resume targets the last accepted token.
-There is no automatic retry into the new session. Before upgrading the daemon
-or executor, let `/clear` settle; avoid overlapping it with abort or `/model`.
+(e.g. missing reset UUID or an interposed assistant), the daemon refuses the
+token and ends the child with `rafiki/session-error`. Hosted daemon boot
+recovery opens a new launch, not a continuation of the old stdout: it refuses
+launch while the orphan host is still connected, or reaps it before launching
+with the last accepted token. A crash before adoption can therefore lose the
+clear, orphan post-clear work, and leave the marker set even if the row already
+had a receipt. A persisted UUID alone would not establish old-pipe provenance;
+there is no recovery into the new session on that basis. Let `/clear` settle
+before upgrades, abort, or `/model`.
 
 The capture mark, inbox commit, process write, and reset are not one
-transaction. If a marked command never runs (including a dropped write, an
-abort that carries it as literal `undelivered` text, or a harness no-op), the
-flag can still label a later predecessor-less captured request `RootKindClear`.
-The marker may also be consumed by an earlier input whose predecessor-less
-request has not yet committed. Prefer a settled child with no queued work;
-process-up `idle` alone does not prove its input queue is empty. The pre-enqueue
-marker call shares the command queue’s shutdown exclusion and may delay an
-interrupt or shutdown by its database wait (deadline capped at five seconds).
-A restart cannot recover a lost reset witness from that flag or safely tell
-whether to replay an ambiguous command. Inspect the child, its session-error
-label, and history before sending another clear.
+transaction. `clear_pending` is a conversation-wide Boolean, not a request
+membership witness. Any predecessor-less request on the main conversation may
+consume it, including one already in flight or an unflagged auxiliary founder
+such as a titler or quota call routed there. A pre-clear request can finish
+after the mark and acquire `RootKindClear`; the real post-clear request then
+has no marker and may match and graft onto that earlier root if its first
+canonical message matches. A lost write, no-op, or a command relayed as text on
+an untested schedule can leave the flag for a later unrelated root. Two marks
+before consumption can collapse to one. This affects tree labeling and what
+fork, transcript and recall views follow, not stored message bytes, billing,
+or session authority. The tested busy schedules are not proof about arbitrary
+schedules or which auxiliary calls a deployed build issues. Send to a settled
+child with no queued work; process-up `idle` alone does not prove queue emptiness.
+
+The pre-enqueue marker holds the child mutex through one PostgreSQL callback
+with a deadline capped at five seconds. In normal database cancellation this
+bounds that database wait, but can delay abort, kill or reap; it does not bound
+cumulative shutdown. A marker commit whose acknowledgement is lost can leave
+the flag set without enqueue. Inspect events and history before sending another
+clear; do not infer success from a marker or receipt.
 
 Because the command layer sits inside `Controller.Send`, a spawn's initial
 `prompt` is classified too: `agent_spawn` with `prompt: "/exit"` kills the child

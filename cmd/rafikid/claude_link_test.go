@@ -480,7 +480,7 @@ func TestOutstandingIsWhatNoRequestCarried(t *testing.T) {
 	ck.True(ok, "register early")
 
 	r.mu.Lock()
-	got := r.outstandingLocked("c_1", gen)
+	got := r.outstandingLocked("c_1", gen).messages
 	r.mu.Unlock()
 
 	var texts []string
@@ -507,11 +507,11 @@ func TestAbortCarriesWhatTheLaunchTeardownRetires(t *testing.T) {
 	ck.True(ok, "register while aborting")
 	r.endLaunch("c_1", inst)
 
-	got := r.takeCarried("c_1")
+	got := r.takeCarried("c_1").messages
 	ck.Eq(2, len(got), "carried")
 	ck.Eq("first", got[0].text, "carried[0]")
 	ck.Eq("second, while dying", got[1].text, "carried[1]")
-	ck.Eq(0, len(r.takeCarried("c_1")), "taking twice")
+	ck.Eq(0, len(r.takeCarried("c_1").messages), "taking twice")
 }
 
 func TestExitWithoutAnAbortCarriesNothing(t *testing.T) {
@@ -522,7 +522,7 @@ func TestExitWithoutAnAbortCarriesNothing(t *testing.T) {
 	_, ok := r.register("c_1", "u1", "row-1", "lost with the process", nil, false)
 	ck.True(ok, "register")
 	r.endLaunch("c_1", inst)
-	ck.Eq(0, len(r.takeCarried("c_1")), "an ordinary exit must not queue a resend for the next launch")
+	ck.Eq(0, len(r.takeCarried("c_1").messages), "an ordinary exit must not queue a resend for the next launch")
 }
 
 func TestCancelledAbortDoesNotLeaveTheTeardownCarrying(t *testing.T) {
@@ -535,7 +535,7 @@ func TestCancelledAbortDoesNotLeaveTheTeardownCarrying(t *testing.T) {
 	_, ok := r.register("c_1", "u1", "row-1", "x", nil, false)
 	ck.True(ok, "register")
 	r.endLaunch("c_1", inst)
-	ck.Eq(0, len(r.takeCarried("c_1")), "a cancelled abort must not arm the next exit")
+	ck.Eq(0, len(r.takeCarried("c_1").messages), "a cancelled abort must not arm the next exit")
 }
 
 func TestUndeliveredTextLabelsEachMessage(t *testing.T) {

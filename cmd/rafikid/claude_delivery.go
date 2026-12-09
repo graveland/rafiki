@@ -133,7 +133,15 @@ type claudeDeliveryRegistry struct {
 	// deletes them, which also covers a message that lands while the process is
 	// dying.
 	aborting map[string]bool
-	carried  map[string][]undelivered
+	carried  map[string]claudeAbortCarry
+}
+
+// claudeAbortCarry keeps commands out of the ordinary resend and its
+// receipts. An unechoed clear can already have executed; only its row ID
+// survives retirement for the uncertainty diagnostic.
+type claudeAbortCarry struct {
+	messages        []undelivered
+	uncertainClears []string
 }
 
 // undelivered is a message a claude process was handed but never took into a
@@ -406,7 +414,7 @@ func (r *claudeDeliveryRegistry) endLaunch(childID string, ch *child.Child) {
 		return
 	}
 	if r.aborting[childID] {
-		r.carried[childID] = append(r.carried[childID], r.outstandingLocked(childID, gen)...)
+		r.carried[childID] = r.outstandingLocked(childID, gen)
 	}
 	delete(r.gens, childID)
 	for k := range r.rows {
@@ -428,11 +436,11 @@ func (r *claudeDeliveryRegistry) endLaunch(childID string, ch *child.Child) {
 // Echoed ones come first because an echo follows its write; the unechoed ones
 // are ordered by uuid, which is a v7 and so sorts by send time. An echoed
 // clear is already accepted; its retained reset candidate is never resent.
-func (r *claudeDeliveryRegistry) outstandingLocked(childID string, gen uint64) []undelivered {
-	var out []undelivered
+func (r *claudeDeliveryRegistry) outstandingLocked(childID string, gen uint64) claudeAbortCarry {
+	var out claudeAbortCarry
 	for _, a := range r.accepted[childID] {
 		if a.gen == gen && a.responseID == "" {
-			out = append(out, undelivered{text: a.text, attachments: a.attachments, rowID: a.rowID, receipted: true})
+			out.messages = append(out.messages, undelivered{text: a.text, attachments: a.attachments, rowID: a.rowID, receipted: true})
 		}
 	}
 	var keys []claudeDeliveryKey
@@ -442,9 +450,20 @@ func (r *claudeDeliveryRegistry) outstandingLocked(childID string, gen uint64) [
 		}
 	}
 	slices.SortFunc(keys, func(a, b claudeDeliveryKey) int { return strings.Compare(a.uuid, b.uuid) })
+	var reportedClears map[string]bool
 	for _, k := range keys {
 		d := r.rows[k]
-		out = append(out, undelivered{text: d.text, attachments: d.attachments, rowID: d.rowID})
+		if d.clear {
+			if reportedClears == nil {
+				reportedClears = make(map[string]bool)
+			}
+			if !reportedClears[d.rowID] {
+				reportedClears[d.rowID] = true
+				out.uncertainClears = append(out.uncertainClears, d.rowID)
+			}
+			continue
+		}
+		out.messages = append(out.messages, undelivered{text: d.text, attachments: d.attachments, rowID: d.rowID})
 	}
 	return out
 }
@@ -457,7 +476,7 @@ func (r *claudeDeliveryRegistry) beginAbort(childID string) {
 	defer r.mu.Unlock()
 	if r.aborting == nil {
 		r.aborting = make(map[string]bool)
-		r.carried = make(map[string][]undelivered)
+		r.carried = make(map[string]claudeAbortCarry)
 	}
 	r.aborting[childID] = true
 	delete(r.carried, childID)
@@ -470,7 +489,7 @@ func (r *claudeDeliveryRegistry) cancelAbort(childID string) {
 
 // takeCarried disarms beginAbort and returns what the dead launch left
 // undelivered.
-func (r *claudeDeliveryRegistry) takeCarried(childID string) []undelivered {
+func (r *claudeDeliveryRegistry) takeCarried(childID string) claudeAbortCarry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := r.carried[childID]
@@ -482,12 +501,12 @@ func (r *claudeDeliveryRegistry) takeCarried(childID string) []undelivered {
 // retireOutstanding returns childID's undelivered messages and forgets the
 // current launch's entries, for a restart that replaces the process under the
 // same launch generation (a daraja-hosted child), where no teardown runs.
-func (r *claudeDeliveryRegistry) retireOutstanding(childID string) []undelivered {
+func (r *claudeDeliveryRegistry) retireOutstanding(childID string) claudeAbortCarry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	gen, ok := r.gens[childID]
 	if !ok {
-		return nil
+		return claudeAbortCarry{}
 	}
 	out := r.outstandingLocked(childID, gen)
 	for k := range r.rows {
@@ -793,6 +812,21 @@ func pluralise(n int, noun string) string {
 		return "1 " + noun
 	}
 	return fmt.Sprintf("%d %ss", n, noun)
+}
+
+// Publish outside the registry lock. Retirement removes the candidate once,
+// so late echoes or another retirement cannot issue a second disposition.
+func (c *Controller) reportInterruptedClaudeClears(childID string, rowIDs []string) {
+	for _, rowID := range rowIDs {
+		c.publishEvent(childID, &rafikiv1.Event{
+			ChildId: childID,
+			Ts:      timestamppb.Now(),
+			Payload: &rafikiv1.Event_Error{Error: &rafikiv1.ErrorEvent{
+				Code:    "claude_clear_outcome_unknown",
+				Message: fmt.Sprintf("Claude /clear (inbox row %s): execution is unknown after abort; the command was not replayed.", rowID),
+			}},
+		})
+	}
 }
 
 // resendUndelivered queues what an abort threw away as one prompt for the

@@ -19,6 +19,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/eventlogdb"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
@@ -80,24 +81,54 @@ func TestClaudeContinuityMounted(t *testing.T) {
 // later assistant or request witness before abort. Inspect the replacement's
 // actual provider JSON, not a receipt or transcript rendering.
 func TestClaudeMixedAbortRecoveryModelInput(t *testing.T) {
+	testClaudeAbortRecoveryModelInput(t, "local", "")
+}
+
+func TestClaudeAbortDoesNotReplayClear(t *testing.T) {
+	for _, transport := range []string{"local", "daraja"} {
+		for _, echo := range []string{"unechoed", "echo"} {
+			t.Run(transport+"/"+echo, func(t *testing.T) { testClaudeAbortRecoveryModelInput(t, transport, echo) })
+		}
+	}
+}
+
+func testClaudeAbortRecoveryModelInput(t *testing.T, transport, clearEcho string) {
+	t.Helper()
 	ck := assert.NewAborting(t)
 	up := newCaptureUpstream(t)
 	finish := up.holdCompletion(0)
 	defer close(finish)
 	credDir := t.TempDir()
-	d, dumps := claudeDeliveryDaemon(t, "FAKE_CLAUDE_TEST_CREDENTIAL_DIR="+credDir, "ANTHROPIC_API_KEY=fixture-only", "RAFIKI_PROVIDERS="+writeAnthropicBaseProviders(t, up.srv.URL), "FAKE_CLAUDE_TURNS=1", "FAKE_CLAUDE_REQUEST_MODEL=claude-haiku-4-5", "FAKE_CLAUDE_RESPECT_RESUME=1", "FAKE_CLAUDE_PRESERVE_TEST_IMAGES=1")
-	pool := openPool(t, requireExecutorDB(t))
+	dsn := requireExecutorDB(t)
+	pool := openPool(t, dsn)
 	t.Cleanup(pool.Close)
-	_, token := createRecallUser(t, pool, "mixed-abort-"+nextDaemonID(), false)
+	owner, token := createRecallUser(t, pool, "mixed-abort-"+nextDaemonID(), false)
+	root, dumps := t.TempDir(), t.TempDir()
+	fixture := []string{"FAKE_CLAUDE_TEST_CREDENTIAL_DIR=" + credDir, "FAKE_CLAUDE_DIR=" + dumps, "FAKE_CLAUDE_TURNS=1", "FAKE_CLAUDE_REQUEST_MODEL=claude-haiku-4-5", "FAKE_CLAUDE_RESPECT_RESUME=1", "FAKE_CLAUDE_PRESERVE_TEST_IMAGES=1", "FAKE_CLAUDE_ABORT_CLEAR=" + clearEcho}
+	env := append([]string{"ANTHROPIC_API_KEY=fixture-only", "RAFIKI_PROVIDERS=" + writeAnthropicBaseProviders(t, up.srv.URL), "RAFIKI_EXECUTORS_ENABLED=0", "CLAUDE_BINARY=" + buildFakeClaude(t)}, fixture...)
+	if transport == "daraja" {
+		env = append(env, "RAFIKI_EXECUTORS_ENABLED=1", "RAFIKI_CONTROL_LISTEN=")
+	}
+	d := bootDaemonDB(t, nextDaemonID(), env...)
+	if transport == "daraja" {
+		bin := t.TempDir()
+		ck.Require().NoError(os.Symlink(buildFakeClaude(t), filepath.Join(bin, "claude")))
+		startLocalExecutorWith(t, d, dsn, root, owner, []string{"--launch", "claude"}, append(fixture, "FAKE_CLAUDE_TEST_UPSTREAM="+up.srv.URL, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH")))
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	client := peerSendClient(d)
 	spawn := func(name string) string {
-		res, err := client.Spawn(ctx, authorize(token, connect.NewRequest(&rafikiv1.SpawnRequest{Name: name, Cwd: t.TempDir(), Kind: protocol.KindClaude, Model: "anthropic/sonnet-latest", NoSession: true})))
+		req := &rafikiv1.SpawnRequest{Name: name, Cwd: root, Kind: protocol.KindClaude, Model: "anthropic/sonnet-latest", NoSession: true}
+		if transport == "daraja" {
+			req.ExecutorSelector = "machine=compaction-local"
+		}
+		res, err := client.Spawn(ctx, authorize(token, connect.NewRequest(req)))
 		ck.Require().NoError(err)
 		return res.Msg.GetChildId()
 	}
 	sender, target := spawn("recovery-peer"), spawn("recovery-target")
+	t.Cleanup(func() { killChildren(t, d.control(t), sender, target) })
 	deadline := time.Now().Add(5 * time.Second)
 	var credential string
 	for credential == "" && time.Now().Before(deadline) {
@@ -114,16 +145,35 @@ func TestClaudeMixedAbortRecoveryModelInput(t *testing.T) {
 	expectRecoveryRequest(t, up, d, 0)
 	first := waitFakeEvent(t, dumps, "initial acknowledged request", func(e fakeEvent) bool { return e.Event == "assistant" })
 	session := "fake-session-" + strconv.Itoa(first.Pid)
-	waitForChildSessionID(t, d.control(t), target, session, 5*time.Second)
+	live := waitForChildSessionID(t, d.control(t), target, session, 5*time.Second)
+	ck.Eq(transport == "daraja", live.GetLabels()["rafiki/executor"] != "", "prove selected launch transport")
 	const operator = "operator exact\nsecond line"
 	const peer = "peer exact\nsecond line"
 	operatorImage := peerSendImage(t)
 	peerImage := distinctRecoveryImage(t)
 
-	ck.Require().NoError(peerSend(ctx, client, token, target, operator, rafikiv1.SendMode_SEND_MODE_STEER, operatorImage))
+	watermark := eventWatermark(t, d.control(t), target)
+	opRow, err := peerSendResponse(ctx, client, token, target, operator, rafikiv1.SendMode_SEND_MODE_STEER, operatorImage)
+	ck.Require().NoError(err)
 	waitFakeEvent(t, dumps, "operator echo", func(e fakeEvent) bool { return e.Event == "echo" && e.Text == operator })
-	ck.Require().NoError(peerSend(ctx, client, credential, target, peer, rafikiv1.SendMode_SEND_MODE_STEER, peerImage))
+	var clearRow string
+	if clearEcho != "" {
+		resp, err := peerSendResponse(ctx, client, token, target, "/clear", rafikiv1.SendMode_SEND_MODE_PROMPT)
+		ck.Require().NoError(err)
+		clearRow = resp.Msg.GetMessageId()
+		ck.Require().NotEq("", clearRow)
+		held := waitFakeEvent(t, dumps, "clear read without reset", func(e fakeEvent) bool { return e.Event == "clear_held" && e.Pid == first.Pid })
+		ck.NotEq("", held.UUID)
+	}
+	peerRow, err := peerSendResponse(ctx, client, credential, target, peer, rafikiv1.SendMode_SEND_MODE_STEER, peerImage)
+	ck.Require().NoError(err)
 	waitFakeEvent(t, dumps, "peer echo", func(e fakeEvent) bool { return e.Event == "echo" && strings.Contains(e.Text, "peer exact") })
+	if clearRow != "" {
+		// The peer echo follows the held clear on stdout. Wait for its
+		// durable receipt so we do not race parsing the optional clear echo.
+		es := d.openEvents(t, childEventsSubject(target), nil, watermark)
+		es.waitEvent(t, deliveredEvent(target, peerRow.Msg.GetMessageId()), 5*time.Second)
+	}
 	ck.Require().NoError(peerSend(ctx, client, token, target, "", rafikiv1.SendMode_SEND_MODE_ABORT))
 	expectRecoveryRequest(t, up, d, 1)
 	var got struct {
@@ -149,6 +199,35 @@ func TestClaudeMixedAbortRecoveryModelInput(t *testing.T) {
 	}
 	ck.Eq("text", blocks[2].Type)
 	ck.Eq(want, blocks[2].Text, "exact provider-facing recovery prompt")
+	if clearRow == "" {
+		return
+	}
+	ck.False(strings.Contains(up.body(1), "/clear"), "no clear-as-model-text")
+	rows, err := eventlogdb.New(pool).Read(ctx, target, watermark, 100)
+	ck.Require().NoError(err)
+	diagnostics := 0
+	received := make(map[string]int)
+	for _, row := range rows {
+		ev, err := row.Decode()
+		ck.Require().NoError(err)
+		if msg := ev.GetMessageDelivered(); msg != nil {
+			received[msg.GetMessageId()]++
+		}
+		if failure := ev.GetError(); failure.GetCode() == "claude_clear_outcome_unknown" {
+			diagnostics++
+			ck.Eq("Claude /clear (inbox row "+clearRow+"): execution is unknown after abort; the command was not replayed.", failure.GetMessage())
+		}
+	}
+	ck.Eq(1, received[opRow.Msg.GetMessageId()], "operator receipt remains exactly once")
+	ck.Eq(1, received[peerRow.Msg.GetMessageId()], "peer receipt remains exactly once")
+	if clearEcho == "echo" {
+		ck.Eq(1, received[clearRow], "the real acceptance echo still earns one receipt")
+		ck.Eq(0, diagnostics, "the echoed clear was not carried")
+	} else {
+		ck.Eq(0, received[clearRow], "no false clear receipt")
+		ck.Eq(1, diagnostics, "one durable outcome-unknown diagnostic")
+	}
+
 }
 
 func expectRecoveryRequest(t *testing.T, up *captureUpstream, d *daemon, n int) {
