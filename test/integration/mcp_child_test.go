@@ -422,7 +422,8 @@ func TestMCPChildTokenReachesTheAgentControlSurface(t *testing.T) {
 	c.Require().StrContains(listA, underA, "child-token agent_list omits the child's own descendant")
 	c.Require().NotStrContains(listA, outsider, "child-token agent_list leaked the non-descendant")
 	listUser := mcpOK(t, userSess, "agent_list", nil)
-	c.Require().StrContains(listUser, outsider, "user-token agent_list does not see the top-level row")
+	c.Require().NotStrContains(listUser, outsider, "non-admin user-token agent_list leaked the unowned row")
+	c.Require().StrContains(listUser, underA, "non-admin user-token agent_list omits an owned descendant")
 	c.Require().StrContains(listUser, childA, "user-token agent_list does not see the spawned child")
 
 	// A2: the bare per-boot proxy secret is a billing credential, not an

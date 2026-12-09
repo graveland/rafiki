@@ -535,18 +535,19 @@ func TestMCPFacePymoduleRunAbsentForUnboundChild(t *testing.T) {
 // cases leaves the rest of the suite green and would silently hand a child
 // token operator routing authority, so this is what pins them.
 //
-// The two entry points disagree on an UNKNOWN target, which is what makes the
-// choice observable through the tool: SetChildRouting runs the lineage guard
-// FIRST and answers PermissionDenied ("not in your subtree"), while
-// SetChildRoutingAsOperator skips the guard and reaches the store, answering
-// NotFound ("not registered"). Asserting each provenance's exact refusal pins
-// which entry point the resolved spawner used — a swap inverts both.
+// An unknown target exercises three distinct guards: subtree for a child,
+// ownership for a non-admin user, and the registration lookup for an admin.
 func TestMCPFaceRoutesSetRoutingByProvenance(t *testing.T) {
 	ck := assert.NewAborting(t)
 	face, _ := mcpFaceFixture(t)
 	registerMCPChild(t, face.controller(), "u-owner", "c-child")
 
 	userSess := mcpConnect(t, face.getServer(mcpRequestFor("u-alice")))
+	adminReq := httptest.NewRequest(http.MethodPost, mcpFacePath, nil)
+	adminReq = adminReq.WithContext(server.WithIdentity(adminReq.Context(), &server.Identity{
+		UserID: "u-admin", IsAdmin: true, Via: server.ProvenanceUser,
+	}))
+	adminSess := mcpConnect(t, face.getServer(adminReq))
 
 	childReq := httptest.NewRequest(http.MethodPost, mcpFacePath, nil)
 	childReq = childReq.WithContext(server.WithIdentity(childReq.Context(), &server.Identity{
@@ -570,13 +571,13 @@ func TestMCPFaceRoutesSetRoutingByProvenance(t *testing.T) {
 	childText := mcpToolResultText(t, childRes)
 	ck.StrContains(childText, "subtree", "child-token agent_route must use SetChildRouting's lineage guard; got %q", childText)
 
-	// A user credential: operator authority skips the guard and the store
-	// answers NotFound instead.
 	userRes := callRoute(userSess)
-	ck.True(userRes.IsError, "an operator is refused an unknown target by the store, not the guard")
-	userText := mcpToolResultText(t, userRes)
-	ck.StrContains(userText, "not registered", "user-credential agent_route must use SetChildRoutingAsOperator; got %q", userText)
-	ck.NotStrContains(userText, "subtree", "operator routing must not run the child lineage guard; got %q", userText)
+	ck.True(userRes.IsError)
+	ck.StrContains(mcpToolResultText(t, userRes), "not owned by you")
+
+	adminRes := callRoute(adminSess)
+	ck.True(adminRes.IsError)
+	ck.StrContains(mcpToolResultText(t, adminRes), "not registered")
 }
 
 // mcpResultText returns a result's first text block whether it is a success or
