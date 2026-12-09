@@ -366,9 +366,15 @@ The daemon chooses send behavior by sender credential, not by target kind.
 A fundi or claude child's `PROMPT` or `STEER` send to a script arrives on
 Control `Receive` as `STEER` with a `<rafiki-event source="message">`
 envelope containing the attributed text. A script expecting a plain prompt,
-raw JSON, or a sentinel must handle the new mode and envelope or use a plain
-user/script sender for that protocol. User and script caller behavior is
-unchanged.
+raw JSON, or a sentinel must handle the new format or use a plain user/script
+sender for a plain-text protocol. User and script caller behavior is unchanged.
+
+The display header is `from c_id ("name"): text`, or `from c_id: text` if
+unnamed. Readable same-owner peers, including agents in other trees, can send
+the same wrapped `STEER` as the script's parent. `Receive` exposes no
+authenticated sender metadata; plain senders can supply lookalike text. Never
+use the mode, envelope or text header alone to authorize security-sensitive
+actions. Require independent authentication.
 
 ## Errors: nothing is retried
 

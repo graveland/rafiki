@@ -87,6 +87,9 @@ func assertPeerHistoryImage(t *testing.T, user *rafikiv1.UserMessage, want *rafi
 			images = append(images, img)
 		}
 	}
+	for _, block := range user.GetInjected() {
+		ck.Nil(block.GetImage(), "history must not attribute images by adjacent text")
+	}
 	ck.Len(images, 1, "history must carry the image beside the matching message")
 	ck.Eq(want.GetMediaType(), images[0].GetMediaType())
 	ck.EqDiff(want.GetData(), images[0].GetData())
@@ -99,19 +102,20 @@ func TestAgentSendPeerSiblingReceivesAttributedMessage(t *testing.T) {
 	defer cancel()
 	client := peerSendClient(d)
 	token := d.createMCPUser(t)
-	const name = "send-peer-a"
+	const name = `c_display "lead"`
+	const display = `c_display \u0022lead\u0022`
 	a, credential := ownerScopedCredentialChild(t, d, dumps, token, name)
 	b := ownerScopedSpawnFundi(t, ctx, client, token, "send-peer-b")
 	text := uniqueMarker("peer") + " quick update"
 	assert.NewAborting(t).NoError(peerSend(ctx, client, credential, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT))
-	waitPeerMessage(t, ctx, client, token, b, fmt.Sprintf("from %s (%s): %s", name, a, text), "message")
+	waitPeerMessage(t, ctx, client, token, b, fmt.Sprintf(`from %s ("%s"): %s`, a, display, text), "message")
 
 	// The same child credential and sibling also go through the mounted MCP
 	// face, whose sender binding must agree with the Connect scope.
 	mcpText := uniqueMarker("peer-mcp") + " same sender through MCP"
 	sess := mcpConnect(t, d.proxyURL, credential)
 	mcpOK(t, sess, "agent_send", map[string]any{"agent": b, "message": mcpText})
-	waitPeerMessage(t, ctx, client, token, b, fmt.Sprintf("from %s (%s): %s", name, a, mcpText), "message")
+	waitPeerMessage(t, ctx, client, token, b, fmt.Sprintf(`from %s ("%s"): %s`, a, display, mcpText), "message")
 }
 
 func TestAgentSendPeerLargeMessageIsUntruncated(t *testing.T) {
@@ -126,7 +130,7 @@ func TestAgentSendPeerLargeMessageIsUntruncated(t *testing.T) {
 	b := ownerScopedSpawnFundi(t, ctx, client, token, "send-large-b")
 	text := strings.Repeat("0123456789abcdef", 1280)
 	assert.NewAborting(t).NoError(peerSend(ctx, client, credential, b, text, rafikiv1.SendMode_SEND_MODE_STEER))
-	waitPeerMessage(t, ctx, client, token, b, fmt.Sprintf("from %s (%s): %s", name, a, text), "message")
+	waitPeerMessage(t, ctx, client, token, b, fmt.Sprintf("from %s (%q): %s", a, name, text), "message")
 }
 
 func TestAgentSendPeerUserCredentialStaysPlain(t *testing.T) {
@@ -182,6 +186,16 @@ func TestAgentSendPeerRefusesAbortAndForeign(t *testing.T) {
 	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
 	ck.Eq("a where=child step runs in the target agent's workspace; an agent may only use where=sender steps", err.(*connect.Error).Message())
 	sess := mcpConnect(t, d.proxyURL, credential)
+	// Steps-only requests reach the same scope checks, not the runner.
+	read := &rafikiv1.SendStep{Where: rafikiv1.StepSite_STEP_SITE_SENDER, Kind: &rafikiv1.SendStep_Read{Read: &rafikiv1.ReadStep{Path: "report.md"}}}
+	_, err = client.Send(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SendRequest{
+		ChildId: foreign, Mode: rafikiv1.SendMode_SEND_MODE_STEER, Steps: []*rafikiv1.SendStep{read},
+	})))
+	ck.Eq(foreignErr.Error(), err.Error())
+	toolSteps := []map[string]any{{"read": map[string]any{"path": "report.md"}}}
+	res, text := mcpCallTool(t, sess, "agent_send", map[string]any{"agent": foreign, "steps": toolSteps})
+	ck.True(res.IsError)
+	ck.Eq("agent_send: "+foreignErr.(*connect.Error).Message(), text)
 	for _, id := range []string{foreign, unknown, ownerless, sender} {
 		res, text := mcpCallTool(t, sess, "agent_send", map[string]any{"agent": id, "message": "hello"})
 		ck.True(res.IsError, "MCP send to %s succeeded: %s", id, text)
@@ -304,7 +318,7 @@ func TestAgentSendPeerMidTurnTargetGetsItInTheTurn(t *testing.T) {
 	ck.Eq("image", blocks[1].Type)
 	ck.Eq(image.GetMediaType(), blocks[1].Source.MediaType)
 	ck.EqDiff(image.GetData(), blocks[1].Source.Data)
-	want := fmt.Sprintf("from %s (%s): %s", name, a, text)
+	want := fmt.Sprintf("from %s (%q): %s", a, name, text)
 	ck.Eq("text", blocks[2].Type)
 	ck.StrContains(blocks[2].Text, want, "the next LLM request must include the attributed steer")
 	second()
@@ -325,7 +339,7 @@ func TestAgentSendPeerImageOnly(t *testing.T) {
 	// No text block at all.
 	_, err := client.Send(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SendRequest{ChildId: target, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Blocks: []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Image{Image: image}}}})))
 	assert.NewAborting(t).NoError(err)
-	assertPeerHistoryImage(t, waitPeerMessage(t, ctx, client, token, target, fmt.Sprintf("from %s (%s): ", name, a), "message"), image)
+	assertPeerHistoryImage(t, waitPeerMessage(t, ctx, client, token, target, fmt.Sprintf("from %s (%q): ", a, name), "message"), image)
 }
 
 func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
@@ -341,6 +355,8 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 	client := peerSendClient(d)
 	const name = "script-parent"
 	sender, credential := ownerScopedCredentialChild(t, d, dumps, token, name)
+	const peerName = "script-peer"
+	peer, peerCredential := ownerScopedCredentialChild(t, d, dumps, token, peerName)
 	c := assert.NewAborting(t)
 	resp, err := client.Spawn(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SpawnRequest{
 		Cwd: t.TempDir(), Kind: "script", Script: &rafikiv1.SpawnRequest_ScriptSpec{Repo: "local", Script: "agent_receive_probe"},
@@ -351,8 +367,16 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 	c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "an agent cannot abort even its own descendant")
 	c.Eq("an agent may not abort another agent; send it a message instead", err.(*connect.Error).Message())
 	const body = `{"op":"go"}`
-	sent, err := client.Send(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SendRequest{ChildId: id, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Blocks: []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: body}}}}})))
-	c.NoError(err)
+	want := make(map[string]string)
+	for _, from := range []struct{ id, name, token string }{{sender, name, credential}, {peer, peerName, peerCredential}} {
+		sent, err := client.Send(ctx, authorize(from.token, connect.NewRequest(&rafikiv1.SendRequest{
+			ChildId: id, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT,
+			Blocks: []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: body}}}},
+		})))
+		c.NoError(err)
+		want[sent.Msg.GetMessageId()] = fmt.Sprintf("<rafiki-event source=\"message\">\nfrom %s (%q): %s\n</rafiki-event>", from.id, from.name, body)
+	}
+	c.Len(want, 2, "parent and non-ancestor peer sends must have distinct ids")
 	socket := scriptSocketPath(d, id)
 	for {
 		if _, err := os.Stat(socket); err == nil {
@@ -372,10 +396,16 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 		if got == nil {
 			continue
 		}
-		c.EqDeep([]string{sent.Msg.GetMessageId()}, got.GetMessageIds())
+		c.Len(got.GetMessageIds(), 1)
+		messageID := got.GetMessageIds()[0]
+		text, ok := want[messageID]
+		c.True(ok, "unexpected inbox id %s", messageID)
 		c.Eq(rafikiv1.SendMode_SEND_MODE_STEER, got.GetMode())
-		c.Eq(fmt.Sprintf("<rafiki-event source=\"message\">\nfrom %s (%s): %s\n</rafiki-event>", name, sender, body), got.GetText())
-		return
+		c.Eq(text, got.GetText())
+		delete(want, messageID)
+		if len(want) == 0 {
+			return
+		}
 	}
-	t.Fatalf("Receive ended without a text message: %v", stream.Err())
+	t.Fatalf("Receive ended with %d expected messages missing: %v", len(want), stream.Err())
 }

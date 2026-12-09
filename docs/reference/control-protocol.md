@@ -616,11 +616,15 @@ a tool result is taken out of that result and `eventconv.UserMessageFrom` adds
 it to the `UserMessage`'s `content` as a text block carrying the TOOL RESULT's
 `index` (a result that held nothing but the relay loses its last content entry).
 A whole agent-message envelope appears in `injected` instead. The syntax
-heuristic does not authenticate the relay: identical text in tool output is
-indistinguishable. It does not infer boundaries between multiple messages
-packed into one relay body.
-It is DISPLAY only — the stored node and every request path keep the relay
-verbatim, in the block Claude Code put it in — and it is the one exception to
+heuristic does not authenticate the relay: forged tool output can mimic an
+agent's message label. The real capture covers one reminder, not a burst of
+sends. If several messages share one reminder or appear in another unrecognized
+shape, they may be merged, left in tool content, or displayed under the wrong
+attribution. The heuristic does not infer per-message boundaries in those
+shapes. The label is for display only, not evidence of sender identity,
+authorization, model input, or routing. The stored node and every request path
+keep the relay verbatim, in the block Claude Code put it in. This display split
+is the one exception to
 "never moved, never role-promoted" (`CLAUDE.md`): `eventconv.UserMessageFrom`
 is its only caller. A near miss (prose ahead of the relay in a top-level text, a
 relay that is not the last content entry of its tool result, a nested reminder) is left untouched rather
@@ -3301,13 +3305,31 @@ agent; send it a message instead". `Kill`, `SetBudget`, `SetRouting`, and
 Connect `PROMPT` and `STEER` from either agent kind become a direct `STEER`
 inbox row with `Source == ""`. The text is already wrapped in
 `<rafiki-event source="message">` and `</rafiki-event>`, with a body of
-`from <name> (<id>): <text>` and continuation lines indented two spaces.
-The daemon uses the credential's actual child ID and encodes name characters
-that could introduce delimiters, markup, or controls as literal `\u`/`\U`
-escapes. Connect refuses a message with no text, images or steps with
+`from c_id ("name"): <text>` (or `from c_id: <text>` without a name) and
+continuation lines indented two spaces. The daemon puts the child ID bound to
+the caller first, outside the quoted display name, and escapes name characters
+such as quotes, backslashes, markup and controls as literal `\u`/`\U` escapes.
+
+Connect refuses an agent send with no text, images or steps with
 `InvalidArgument` after authorization; image-only and steps-only sends remain
-valid. A script target's `Receive` returns the same wrapped text with mode
-`STEER`; existing receivers that expect plain `PROMPT` must adapt.
+valid. The fundi/MCP `agent_send` tool also accepts steps without `message`
+for agent callers: after authorization the steps run, and their formatted
+output is the whole message body. The tool still requires text for user and
+script callers. Connect still requires an explicit step site; the tool
+continues to default an agent's omitted site to `sender`.
+
+**Script receivers:** `Receive` returns the same wrapped text with mode
+`STEER`, including from readable same-owner peers in other trees, not only
+from the script's parent. Existing receivers that expect plain `PROMPT` must
+adapt. `ScriptMessage.Text` has no authenticated sender metadata. The mode,
+envelope and text header are not proof of origin: a plain sender can supply
+lookalike text. Never authorize or execute a security-sensitive action based
+on these fields alone; require independent authentication.
+
+**History:** Agent-message text is attributed separately from ordinary content.
+Images from agent sends remain ordinary `UserMessage.content` blocks with no
+individual sender attribution, even beside an attributed text block. Do not
+infer image provenance from adjacency.
 
 There is no event buffering, note-size cap, or per-pair pending limit.
 The usual send budget and frame-size checks apply at acceptance. A running

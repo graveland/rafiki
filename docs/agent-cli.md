@@ -1485,8 +1485,10 @@ status`).
 A prompt whose trimmed text begins with a registered `/command` (`/clear`,
 `/compact`, `/exit`, `/model`) is a slash command, interpreted by the daemon before the
 message is queued (`handleSlashCommand`, `cmd/rafikid/slash_commands.go`) — no
-client-side parsing, on every path that reaches `Send` (the cockpit, `rafiki
-send`'s prompt frame, `agent_send`, and a spawn's initial prompt). An
+client-side parsing, on plain `PROMPT` paths (the cockpit, `rafiki send`,
+operator `agent_send`, and a spawn's initial prompt). Agent-originated
+`agent_send` delivers an attributed `STEER` instead, so slash commands in
+its message remain literal. An
 unregistered `/foo` is an ordinary prompt; a registered command a child kind
 does not support is `InvalidArgument`. `/exit` kills the child (resumable,
 `Kill`'s `childScoped` rule) and queues nothing; `claude` and `fundi` support

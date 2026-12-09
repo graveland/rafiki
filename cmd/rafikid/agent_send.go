@@ -48,7 +48,12 @@ func (c *Controller) authorizeAgentSend(senderID, target string, mode inbox.Mode
 // the stored sender. Unnamed senders are attributed by id alone.
 func (c *Controller) agentMessageText(senderID, text string) (string, error) {
 	row, _ := c.st.Get(senderID)
-	return inject.Render(inject.KindMessage, noteFragment(agentHeaderName(row.Name), senderID, text))
+	// Put the credential-bound ID first, outside the untrusted display name.
+	header := "from " + senderID
+	if row.Name != "" {
+		header += ` ("` + agentHeaderName(row.Name) + `")`
+	}
+	return inject.Render(inject.KindMessage, indentContinuationLines(header+": "+text))
 }
 
 // agentHeaderName keeps ordinary names readable but encodes anything that could
@@ -73,4 +78,7 @@ func agentHeaderName(name string) string {
 	return b.String()
 }
 
-func isHeaderWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }
+func isHeaderWord(r rune) bool {
+	// Modifier letters include punctuation lookalikes (e.g. U+02D0, ː).
+	return (unicode.IsLetter(r) && !unicode.Is(unicode.Lm, r)) || unicode.IsNumber(r)
+}

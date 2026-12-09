@@ -47,7 +47,7 @@ func TestAgentListAndAgentViewDescriptionsNameTheOwnerScope(t *testing.T) {
 
 func TestAgentSendDescriptionNamesPeerMessages(t *testing.T) {
 	c := assert.NewCollecting(t)
-	for _, phrase := range []string{`scope="owner"`, "parent and siblings", "attributed with your name and id", "running turn", "sender's workspace"} {
+	for _, phrase := range []string{`scope="owner"`, "parent and siblings", "attributed with your id", "running turn", "sender's workspace"} {
 		c.StrContains(agentSendDescription, phrase, "agent_send description must include %q", phrase)
 	}
 }

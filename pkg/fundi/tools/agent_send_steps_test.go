@@ -87,6 +87,20 @@ func TestAgentSendWithoutStepsUnchanged(t *testing.T) {
 	c.Nil(sp.sent[0].Steps, "an input without steps must leave Steps nil, got")
 }
 
+func TestAgentSendToolAcceptsStepsWithoutText(t *testing.T) {
+	c := assert.NewAborting(t)
+	sp := &fakeSpawner{}
+	reg, ctx := newAgentTools(t, sp)
+	_, err := reg.Execute(ctx, "agent_send", json.RawMessage(`{"agent":"c_worker","steps":[{"read":{"path":"report.md"}}]}`))
+	c.NoError(err)
+	c.Len(sp.sent, 1)
+	c.Eq("", sp.sent[0].Message)
+	c.Len(sp.sent[0].Steps, 1)
+	_, err = reg.Execute(ctx, "agent_send", json.RawMessage(`{"agent":"c_worker","steps":[]}`))
+	c.EqualError(err, "agent_send: message is required")
+	c.Len(sp.sent, 1, "empty payload must not reach the spawner")
+}
+
 // The `steps` schema must carry the shape the model authors against: an array
 // of objects whose `where` is enum-constrained to child/sender, and whose
 // nested read/bash/pymodule_run objects expose the step fields. This pins the
@@ -97,6 +111,9 @@ func TestAgentSendStepsSchemaShape(t *testing.T) {
 	if err := json.Unmarshal(AgentSendBlueprint{}.InputSchema().JSON(), &schema); err != nil {
 		t.Fatalf("steps schema is not JSON: %v", err)
 	}
+	required, ok := schema["required"].([]any)
+	c.Require().True(ok, "missing required list")
+	c.EqDeep([]any{"agent"}, required, "steps-only input must pass the schema")
 	props, ok := schema["properties"].(map[string]any)
 	c.Require().True(ok, "schema has no properties map; got %v", schema)
 	steps, ok := props["steps"].(map[string]any)

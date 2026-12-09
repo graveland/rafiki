@@ -371,7 +371,7 @@ func (s *controllerSpawner) Send(ctx context.Context, spec tools.SendSpec) (tool
 		}
 		wrap = func(text string) (string, error) { return s.c.agentMessageText(s.selfID, text) }
 	}
-	if spec.Message == "" {
+	if spec.Message == "" && (wrap == nil || len(spec.Steps) == 0) {
 		return tools.SendResult{}, errors.New("message is required")
 	}
 	frame, result, err := buildSendFrame(ctx, s.steps(), s.selfID, spec, wrap)

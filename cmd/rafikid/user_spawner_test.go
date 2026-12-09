@@ -215,7 +215,10 @@ func TestUserSpawnerSendStaysPlain(t *testing.T) {
 	ck := assert.NewAborting(t)
 	runner := &sendTestRunner{}
 	sp := &userSpawner{c: c, runner: runner}
-	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Message: "m", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
+	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
+	ck.EqualError(err, "message is required")
+	ck.Empty(runner.steps, "non-agent steps alone must not run")
+	_, err = sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Message: "m", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
 	ck.NoError(err)
 	ck.Len(runner.steps, 1)
 	ck.Eq(protocol.StepSiteChild, runner.steps[0].Where)

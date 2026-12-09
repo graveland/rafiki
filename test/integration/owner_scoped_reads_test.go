@@ -468,7 +468,7 @@ func TestOwnerScopedReadsAndSendDoNotWidenLifecycleAuthority(t *testing.T) {
 
 	text := uniqueMarker("owner-sibling-message")
 	ck.NoError(peerSend(ctx, client, credentialA, childB, text, rafikiv1.SendMode_SEND_MODE_STEER))
-	waitPeerMessage(t, ctx, client, credentialA, childB, fmt.Sprintf("from %s (%s): %s", senderName, childA, text), "message")
+	waitPeerMessage(t, ctx, client, credentialA, childB, fmt.Sprintf("from %s (%q): %s", childA, senderName, text), "message")
 
 	// Check the subtree refusal, not just the code: SetBudget in particular
 	// can also return PermissionDenied later from the direct-parent check.

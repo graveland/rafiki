@@ -331,6 +331,35 @@ func TestAgentSendSpawnerDefaultsStepsToSender(t *testing.T) {
 	ck.Eq(want, rows[0].Text)
 }
 
+func TestAgentSendSpawnerAllowsStepsWithoutText(t *testing.T) {
+	c := ownerReadBase(t)
+	st := sendTestQueue(c)
+	ctx := context.Background()
+	ck := assert.NewAborting(t)
+	sp := newControllerSpawner(c, "c_a")
+	runner := &sendTestRunner{}
+	sp.runner = runner
+	steps := []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "report.md"}}}
+	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "c_c", Steps: steps})
+	requireAgentSendError(t, err, protocol.ErrPermissionDenied, fmt.Sprintf(notReadableText, "c_c"))
+	ck.Empty(runner.steps, "unreadable target must not reach the runner")
+	rows, err := st.Pending(ctx, "c_c")
+	ck.NoError(err)
+	ck.Empty(rows)
+
+	_, err = sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Steps: steps})
+	ck.NoError(err)
+	ck.Len(runner.steps, 1)
+	ck.Eq(protocol.StepSiteSender, runner.steps[0].Where)
+	rows, err = st.Pending(ctx, "c_b")
+	ck.NoError(err)
+	ck.Len(rows, 1)
+	ck.Eq(inbox.ModeSteer, rows[0].Mode)
+	want, err := c.agentMessageText("c_a", "step output")
+	ck.NoError(err)
+	ck.Eq(want, rows[0].Text, "steps alone have no leading separator")
+}
+
 func TestScriptSpawnerSendIsUnchanged(t *testing.T) {
 	c := ownerReadBase(t)
 	addSendTestChild(c, "script", "", protocol.KindScript, "c_a", false)
@@ -341,7 +370,10 @@ func TestScriptSpawnerSendIsUnchanged(t *testing.T) {
 	sp := newControllerSpawner(c, "script")
 	runner := &sendTestRunner{}
 	sp.runner = runner
-	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "worker", Message: "m", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
+	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "worker", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
+	ck.EqualError(err, "message is required")
+	ck.Empty(runner.steps, "non-agent steps alone must not run")
+	_, err = sp.Send(ctx, tools.SendSpec{ChildID: "worker", Message: "m", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
 	ck.NoError(err)
 	ck.Len(runner.steps, 1)
 	ck.Eq(protocol.StepSiteChild, runner.steps[0].Where)

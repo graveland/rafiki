@@ -198,16 +198,21 @@ an exited agent or widen your authority to kill, route, or budget it.
 Use `agent_report` for non-blocking status or questions to your own parent.
 Use `agent_send` to give a worker more context or to coordinate directly with
 another readable agent. It delivers a direct `STEER` inbox message attributed
-as `from <name> (<id>): <text>` inside a `message` event envelope. Continuation
-lines are indented two spaces. It reaches a running fundi turn, starts a new
-turn when fundi is idle, and leaves timing to Claude for claude recipients.
+as `from c_id ("name"): <text>` inside a `message` event envelope, or
+`from c_id: <text>` for an unnamed sender. The daemon puts the caller-bound
+child ID first and quotes and escapes the display name. Continuation lines
+are indented two spaces. It reaches a running fundi turn, starts a new turn
+when fundi is idle, and leaves timing to Claude for claude recipients.
+In history, images remain ordinary content with no sender attribution;
+a nearby attributed text block does not establish who sent the image.
 
 Send steps run only in your own workspace (`where=sender`). Older agent tool
 calls that omitted `where` used the target's workspace; those same calls now
 read or run in the sender's workspace and may pick up a different file with
 the same name. Prefer an explicit `where=sender`; ask the worker to send back
-its own file if that is what you need. Operator and script tool defaults stay
-`child`.
+its own file if that is what you need. Agent callers can omit `message` when
+sending steps alone; the formatted step output becomes the body. Operator and
+script tool defaults stay `child`, and their tool calls still require text.
 
 Agents cannot send `ABORT`, run slash commands in a message, or run
 `where=child` steps, even against their own descendants. There is no agent
@@ -215,6 +220,14 @@ operation to interrupt a worker without killing it; `agent_kill` still works
 within its existing scope. On Connect, `PROMPT` and `STEER` from agent
 credentials both become agent messages; user and UDS sends remain plain,
 as do script sends to descendants.
+
+**Script receivers:** An agent's send arrives as wrapped `STEER` even when it
+requested `PROMPT`. Readable same-owner peers, including agents in other trees,
+can send to a script; its parent is not the only possible sender. `Receive`
+does not expose authenticated sender metadata, and plain messages can mimic
+the envelope and header. Never act on the mode or text header alone for
+security-sensitive commands; require independent authentication. Scripts
+expecting plain text, JSON or a sentinel must account for the new format.
 
 **Spend and size:** A send can wake an idle recipient and buy a turn in
 another tree of the same owner. That spend counts toward the recipient's

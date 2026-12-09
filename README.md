@@ -49,6 +49,16 @@ for real](docs/guide/deployment.md).
 
 The long version is [Features](docs/guide/features.md).
 
+## Agent messages
+
+`agent_send` lets fundi and Claude agents message readable peers, including
+agents in other trees owned by the same user. The recipient sees attributed
+text such as `from c_01ABC ("worker"): Tests passed.` or
+`from c_01ABC: Tests passed.` if the sender has no name. A script recipient
+can receive the same wrapped `STEER` from a peer as from its parent; the text
+header is not authenticated sender metadata. Do not rely on it alone for
+security-sensitive actions. See [Agent messages](docs/guide/agents.md#agent-messages).
+
 ## Remote MCP servers
 
 A remote MCP server that requires OAuth is a direct `url` entry — the config

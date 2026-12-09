@@ -39,10 +39,11 @@ const (
 
 	agentSendDescription = "Send a message to another agent. As an agent, you may message any agent " +
 		"agent_list with scope=\"owner\" shows you can read, including your parent and siblings. " +
-		"The message arrives attributed with your name and id and lands in the recipient's " +
+		"The message arrives attributed with your id and, if set, quoted name and lands in the recipient's " +
 		"running turn when it is mid-turn. An operator sends a plain prompt.\n\n" +
 		"`agent` is the target's id and `message` the text it receives. `steps` optionally runs " +
 		"reads, shell commands or pymodules at send time and appends their output to `message`. " +
+		"An agent may omit message when sending steps alone; the output becomes the message. " +
 		"For an agent, steps run in the sender's workspace. The call returns one line per step " +
 		"(tool, where, outcome, bytes), plus the output of any step with echo set."
 
@@ -184,10 +185,10 @@ type AgentSendBlueprint struct{}
 func (AgentSendBlueprint) Name() string        { return "agent_send" }
 func (AgentSendBlueprint) Description() string { return agentSendDescription }
 func (AgentSendBlueprint) InputSchema() Schema {
-	return agentIDSchema(
+	schema := agentIDSchema(
 		SchemaProperty{
 			Name: "message", Type: "string",
-			Description: "The prompt the agent receives. Step output, if any, is appended after it.",
+			Description: "The text the agent receives. Step output, if any, is appended after it. Required unless an agent sender supplies steps.",
 		},
 		SchemaProperty{
 			Name: "steps", Type: "array",
@@ -248,6 +249,10 @@ func (AgentSendBlueprint) InputSchema() Schema {
 			},
 		},
 	)
+	// The sender binding decides whether steps alone suffice; the tool is
+	// shared by agent and operator callers.
+	schema.Required = []string{"agent"}
+	return schema
 }
 
 func (AgentSendBlueprint) Execute(context.Context, ToolInput) (ToolResult, error) {
@@ -281,7 +286,7 @@ func (t *agentSendTool) Execute(ctx context.Context, input ToolInput) (ToolResul
 	if params.Agent == "" {
 		return ToolResult{}, errors.New("agent_send: agent is required; use agent_list to find the id")
 	}
-	if params.Message == "" {
+	if params.Message == "" && len(params.Steps) == 0 {
 		return ToolResult{}, errors.New("agent_send: message is required")
 	}
 	res, err := t.agents.Send(ctx, SendSpec{

@@ -22,7 +22,11 @@ func buildSendFrame(ctx context.Context, runner connectapi.SendStepRunner, calle
 		if err != nil {
 			return nil, tools.SendResult{}, err
 		}
-		message += "\n\n" + rendered
+		if message == "" {
+			message = rendered
+		} else {
+			message += "\n\n" + rendered
+		}
 		result.Steps = summaries
 	}
 	kind := "prompt"
