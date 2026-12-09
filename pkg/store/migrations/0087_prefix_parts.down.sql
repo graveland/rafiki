@@ -5,9 +5,8 @@ BEGIN
     IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
         RAISE EXCEPTION '0087 downgrade requires READ COMMITTED isolation';
     END IF;
-    -- Match live capture's lock order. Stop the compactor before downgrading:
-    -- it takes the locks in reverse order, so a race can deadlock and abort
-    -- one of the two transactions.
+    -- Stop the compactor before downgrading. Lock parts before turns, the
+    -- same order used by capture and prefix compaction.
     LOCK TABLE conversations.prefix_part IN ACCESS EXCLUSIVE MODE;
     -- Exclude writers between the guard and removal of the split marker.
     LOCK TABLE conversations.conversation_turn IN ACCESS EXCLUSIVE MODE;

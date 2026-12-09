@@ -46,7 +46,7 @@ func TestMigrate0087GuardsDowngrade(t *testing.T) {
 
 	_, err = pool.Exec(ctx, string(down))
 	c.ErrorContains(err, "cannot downgrade 0087 while keyed prefix content exists")
-	testDowngradeCompactorDeadlock(t, pool, string(down), turnID)
+	testDowngradeConflictingWriterDeadlock(t, pool, string(down), turnID)
 
 	var storedKey string
 	var stored []byte
@@ -76,21 +76,21 @@ func TestMigrate0087GuardsDowngrade(t *testing.T) {
 	c.Eq(string(raw), string(got))
 }
 
-// Drive the compactor's SELECT-then-StoreParts lock order against the actual
-// down script. Make the compactor check for the cycle first, then verify that
-// the downgrade, once unblocked, still refuses to drop the committed data.
-func testDowngradeCompactorDeadlock(t *testing.T, pool *pgxpool.Pool, down, turnID string) {
+// Simulate a writer taking turn locks before part locks. Make the writer
+// detect the cycle first. Once unblocked, the downgrade must still refuse
+// to drop the committed data.
+func testDowngradeConflictingWriterDeadlock(t *testing.T, pool *pgxpool.Pool, down, turnID string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	c := assert.NewAborting(t)
-	compact, err := pool.Begin(ctx)
+	writer, err := pool.Begin(ctx)
 	c.NoError(err)
-	defer func() { _ = compact.Rollback(context.WithoutCancel(ctx)) }()
-	_, err = compact.Exec(ctx, `SET LOCAL deadlock_timeout = '50ms'`)
+	defer func() { _ = writer.Rollback(context.WithoutCancel(ctx)) }()
+	_, err = writer.Exec(ctx, `SET LOCAL deadlock_timeout = '50ms'`)
 	c.NoError(err)
-	var compactPID int32
-	c.NoError(compact.QueryRow(ctx, `SELECT pg_backend_pid() FROM conversations.conversation_turn WHERE id=$1`, turnID).Scan(&compactPID))
+	var writerPID int32
+	c.NoError(writer.QueryRow(ctx, `SELECT pg_backend_pid() FROM conversations.conversation_turn WHERE id=$1`, turnID).Scan(&writerPID))
 
 	downgrade, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	c.NoError(err)
@@ -110,13 +110,13 @@ func testDowngradeCompactorDeadlock(t *testing.T, pool *pgxpool.Pool, down, turn
 	defer ticker.Stop()
 	for {
 		var blocked bool
-		c.NoError(pool.QueryRow(ctx, `SELECT $1 = ANY(pg_blocking_pids($2))`, compactPID, downPID).Scan(&blocked))
+		c.NoError(pool.QueryRow(ctx, `SELECT $1 = ANY(pg_blocking_pids($2))`, writerPID, downPID).Scan(&blocked))
 		if blocked {
 			break
 		}
 		select {
 		case <-done:
-			t.Fatalf("downgrade did not wait for the compactor's turn lock: %v", downErr)
+			t.Fatalf("downgrade did not wait for the writer's turn lock: %v", downErr)
 		case <-ctx.Done():
 			t.Fatal("waiting for downgrade to block:", ctx.Err())
 		case <-ticker.C:
@@ -126,16 +126,16 @@ func testDowngradeCompactorDeadlock(t *testing.T, pool *pgxpool.Pool, down, turn
 	_, parts, err := prefixpart.Split([]byte(`{"system":{"$part":"` + uuid.NewString() + `"}}`))
 	c.NoError(err)
 	c.Eq(1, len(parts))
-	err = prefixpart.StoreParts(ctx, compact, parts)
+	err = prefixpart.StoreParts(ctx, writer, parts)
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != "40P01" {
-		t.Fatalf("compactor part insert = %v, want 40P01 deadlock_detected", err)
+		t.Fatalf("writer part insert = %v, want 40P01 deadlock_detected", err)
 	}
 	<-done
 	c.ErrorContains(downErr, "cannot downgrade 0087 while keyed prefix content exists")
 	c.NoError(downgrade.Rollback(ctx))
-	c.NoError(compact.Rollback(ctx))
+	c.NoError(writer.Rollback(ctx))
 	var exists bool
 	c.NoError(pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conversations.prefix_part WHERE hash=$1)`, parts[0].Hash[:]).Scan(&exists))
-	c.False(exists, "aborted compactor must not publish its part")
+	c.False(exists, "aborted writer must not publish its part")
 }

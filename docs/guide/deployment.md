@@ -247,13 +247,19 @@ reason, and `--force` is the acknowledgement.
 
 Stop every daemon sharing the database and any running compactor before
 running `rafikid migrate`. It applies all pending migrations carried by the
-binary; it does not stop at `0088`. The `0088` prefix lookup index build
+binary. The `0088` prefix lookup index build
 takes a `SHARE` lock on `conversations.conversation_turn` that blocks capture
-and compactor writes for the duration of the build. **Upgrade all readers
-before allowing any writer to store split prefixes or running the backfill.**
-If the same binary starts writing split prefixes at startup, replace all old
-daemon binaries before starting any upgraded daemon. Start the upgraded daemons
-after migration; they can stay online during compaction.
+and compactor writes for the duration of the build. When `0089` is pending,
+it validates the new check constraint against **all existing**
+`conversations.event_log` rows before retention can run. The `ALTER TABLE`
+holds `ACCESS EXCLUSIVE` on the event log, blocking readers and writers.
+Time both the `0088` index build and the `0089` validation on a representative
+restored backup to size the maintenance window.
+
+**Upgrade all readers before allowing any writer to store split prefixes or
+event references, or running the backfill.**
+Replace all old daemon binaries before starting any upgraded daemon. Start
+the upgraded daemons after migration; they can stay online during compaction.
 
 Migration `0088` reserves `conversations.conversation_turn_prefix_content_idx`.
 It accepts the expected usable keyed index or replaces the expected usable
@@ -307,6 +313,52 @@ to repair it. Keep writers stopped and arrange a reviewed repair with the
 database owner that installs and verifies the shipped index, or restore a
 verified compatible pre-upgrade backup and upgrade from it. A restore discards
 all writes made after the backup.
+
+A database already stamped with an interim pre-release `0089` also skips
+that version. Rerunning `rafikid migrate` does not install the shipped
+[`0089_event_log_message_ref.up.sql`](../../pkg/store/migrations/0089_event_log_message_ref.up.sql).
+With daemons still stopped, verify the catalog in the target database before
+starting the upgraded binaries. Run the following inspection on the target
+using `psql` and on a fresh scratch database on the same PostgreSQL major
+version migrated with the shipped SQL. The queries only read system catalogs;
+they do not read event payloads, apply DDL, or change migration records.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL search_path = pg_catalog;
+SET LOCAL quote_all_identifiers = off;
+SELECT attname AS column_name, format_type(atttypid, atttypmod) AS data_type,
+       attnotnull AS not_null
+FROM pg_attribute
+WHERE attrelid = to_regclass('conversations.event_log')
+  AND attnum > 0 AND NOT attisdropped
+  AND attname IN ('payload', 'ref_conversation_id', 'ref_node_id',
+                  'ref_ts_seconds', 'ref_ts_nanos')
+ORDER BY attname;
+
+SELECT conname, contype, convalidated, pg_get_constraintdef(oid) AS definition
+FROM pg_constraint
+WHERE conrelid = to_regclass('conversations.event_log')
+  AND conname = 'event_log_payload_or_ref';
+ROLLBACK;
+```
+
+Expect five nullable columns (`not_null` is false): `payload` is `jsonb`,
+`ref_conversation_id` and `ref_node_id` are `uuid`, `ref_ts_seconds` is
+`bigint`, and `ref_ts_nanos` is `integer`. Require one validated check
+(`contype = 'c'`, `convalidated` is true) with the same definition as the
+fresh scratch database, including the inline-versus-reference alternatives,
+timestamp bounds, and allowed reference event types. A missing object or
+mismatch is not safe to ignore: replay can fail even for inline rows.
+
+For an incompatible disposable database, discard it and migrate a freshly
+created database with the shipped binary, then verify the catalog again.
+For a retained database, keep writers stopped and arrange an explicit recovery
+reviewed by the database owner: either a repair that preserves data and
+verifies the resulting schema, or a restore from a verified compatible
+backup followed by any pending upgrades and the same catalog check. A restore
+discards writes after the backup. Do not edit migration stamps or rewrite
+stored rows to bypass the check.
 
 `rafikid db compact-prefixes --dry-run` counts candidates without rewriting
 turns or reading large envelope payloads. Run `rafikid db compact-prefixes`

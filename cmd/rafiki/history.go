@@ -436,8 +436,8 @@ const eventLogReplayIdle = 15 * time.Second
 // fetchEventLog reads retained events up to the summary's latest_ordinal.
 // Scripts have no conversation transcript; explicit event-only filters and
 // fork fit checks also need the event log. No server-side type filter is used:
-// the watermark can belong to any durable type. An earlier child_exited may
-// belong to a previous launch, but child_closed is final.
+// the watermark can belong to any durable type. A historical exit or close
+// can be followed by more retained events.
 func fetchEventLog(ctx context.Context, ep connectEndpoint, client rafikiv1connect.ControlClient, childID string, watermark int32) ([]*rafikiv1.Event, error) {
 	return readEventLog(ctx, ep, client, childID, watermark, eventLogReplayIdle)
 }
@@ -499,7 +499,9 @@ func readEventLog(ctx context.Context, ep connectEndpoint, client rafikiv1connec
 			return evs, nil
 		}
 		evs = append(evs, ev)
-		if ev.GetChildClosed() != nil || (ev.Ordinal != nil && ev.GetOrdinal() == watermark) {
+		// An unsequenced live close can signal that the watermark is gone.
+		// A retained close below it does not end the snapshot.
+		if (ev.Ordinal == nil && ev.GetChildClosed() != nil) || (ev.Ordinal != nil && ev.GetOrdinal() == watermark) {
 			return evs, nil
 		}
 		timer = startTimer()

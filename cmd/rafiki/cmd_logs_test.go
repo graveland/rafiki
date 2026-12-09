@@ -631,6 +631,25 @@ func TestLogsScriptReplayStopsAtWatermarkWhileRunning(t *testing.T) {
 	c.Eq(1, st.streamCtxDone, "the replay stream must be cancelled at the watermark")
 }
 
+func TestLogsScriptReplayContinuesPastHistoricalClose(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := &stubControl{
+		scriptChild:  true,
+		scriptLatest: proto.Int32(3),
+		streamBlocks: true,
+		streamEvents: []*rafikiv1.Event{
+			{ChildId: "c_s", Ordinal: proto.Int32(2), Payload: &rafikiv1.Event_ChildClosed{ChildClosed: &rafikiv1.ChildClosed{}}},
+			scriptOutputEvent("c_s", 3, "stdout", "retained after close"),
+		},
+	}
+	serveStubControl(t, stub)
+
+	out, _ := runBounded(t, newLogsCmd(), "c_s")
+	c.StrContains(out, "retained after close", "a historical close must not truncate replay before the watermark")
+	waitStreamCancel(t, stub)
+	c.Eq(1, stub.streamCtxDone, "the replay stream must be cancelled at the watermark")
+}
+
 // A script child with NO latest_ordinal has nothing to replay: the replay
 // call is skipped entirely, and `logs` returns instead of hanging.
 func TestLogsScriptWithoutLatestOrdinalSkipsTheReplay(t *testing.T) {
@@ -781,7 +800,9 @@ func TestFetchEventLogNeverHangsOnCloseBeforeReplay(t *testing.T) {
 		{name: "newer retained close belongs to follow", closed: true, events: []*rafikiv1.Event{
 			{ChildId: "c_x", Ordinal: proto.Int32(4), Payload: &rafikiv1.Event_ChildClosed{ChildClosed: &rafikiv1.ChildClosed{}}},
 		}},
-		{name: "still present is an error"},
+		{name: "still present is an error even after historical close", events: []*rafikiv1.Event{
+			{ChildId: "c_x", Ordinal: proto.Int32(2), Payload: &rafikiv1.Event_ChildClosed{ChildClosed: &rafikiv1.ChildClosed{}}},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := assert.NewAborting(t)

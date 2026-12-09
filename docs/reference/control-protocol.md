@@ -4788,8 +4788,9 @@ event log for scripts and explicit event-only filters. `rafiki history` and
 `rafiki create --fork-from` cannot use a closed child as the source: these CLI
 paths first require a live `GetChild` entry. Retained events can be read with an
 explicit child subject in `StreamEvents` when the caller passes the usual
-admission checks. An event-log snapshot
-stops at its watermark or a close signal. A stalled snapshot reconciles
+admission checks. An event-log snapshot stops at its watermark, before any
+newer event, or on a live close signal without an ordinal. A retained close
+below the watermark does not end the snapshot. A stalled snapshot reconciles
 against `GetChild` and reports a timeout if the child still exists.
 
 ### Disk persistence
