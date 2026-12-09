@@ -4,19 +4,24 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/clock"
+	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/sched"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/telemetry"
 	"go.graveland.dev/rafiki/pkg/users"
@@ -131,6 +136,7 @@ func TestTurnTraceSpawnDoesNotGuessFirstTurnCause(t *testing.T) {
 			ctrl.publishEvent(peer, traceTurnStart())
 			ck.True(ctrl.trace.TurnSpanContext(parent).IsValid())
 			store := sendTestQueue(ctrl)
+			ctrl.inboxStore = &peerTestStore{Store: store} // model the store seam without requiring PostgreSQL for tracing
 			spawned, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
 				ParentChildID: parent, Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: fakePiBin(t), NoSession: true,
 			}, owner)
@@ -177,23 +183,32 @@ func TestTurnTraceSendDoesNotLinkUnrelatedTurn(t *testing.T) {
 			const from, to = "c_a", "c_b"
 			ctrl.publishEvent(from, traceTurnStart())
 			ck.True(ctrl.trace.TurnSpanContext(from).IsValid())
-			var deliveries int
-			st := inbox.NewMemory()
-			ctrl.inbox = inbox.NewQueue(inbox.QueueConfig{Store: st, Validate: ctrl.validateSendTarget,
-				Deliver: func(_ context.Context, b inbox.Batch) (bool, error) {
-					ck.True(ctrl.trace.TurnSpanContext(to).IsValid(), "the recipient is mid-turn")
-					ck.Eq(inbox.ModeSteer, b.Mode)
-					deliveries++
-					return false, nil // consumed by the active turn
-				},
-			})
+			var frameIDs []string
+			clk := clock.NewFakeClock(time.Unix(1000, 0))
+			ctrl.clk = clk
+			ctrl.sched = sched.New(clk, time.Second)
+			t.Cleanup(ctrl.sched.Stop)
+			ctrl.schedGate.open = true
+			st := &peerTestStore{Store: inbox.NewMemory()}
+			ctrl.inbox = ctrl.newInboxQueue(st)
+			ctrl.sendFrameFn = func(id string, frame json.RawMessage) error {
+				ck.Eq(to, id)
+				ck.True(ctrl.trace.TurnSpanContext(to).IsValid(), "the recipient is mid-turn")
+				var msg struct{ Type, ID string }
+				ck.NoError(json.Unmarshal(frame, &msg))
+				ck.Eq("steer", msg.Type)
+				ck.NotEq("", msg.ID)
+				frameIDs = append(frameIDs, msg.ID)
+				return nil
+			}
 			if route == "tool-budget" {
 				ctrl.breaches.mark(to)
 				_, err := newControllerSpawner(ctrl, from).Send(t.Context(), tools.SendSpec{ChildID: to, Message: "refused"})
 				ck.Error(err)
 				ck.StrContains(err.Error(), "over budget")
-				ck.Eq(0, deliveries)
+				ck.Empty(frameIDs)
 			} else {
+				ctrl.st.SetStatus(to, protocol.StatusRunning)
 				ctrl.publishEvent(to, traceTurnStart())
 				if route == "tool-mid-turn" {
 					_, err := newControllerSpawner(ctrl, from).Send(t.Context(), tools.SendSpec{ChildID: to, Message: "mid-turn"})
@@ -201,7 +216,7 @@ func TestTurnTraceSendDoesNotLinkUnrelatedTurn(t *testing.T) {
 				} else {
 					ctx := t.Context()
 					if route == "connect-mid-turn" {
-						ctx = server.WithIdentity(ctx, &server.Identity{UserID: "u_owner", Via: server.ProvenanceChildToken, ChildID: from})
+						ctx = server.WithIdentity(ctx, &server.Identity{UserID: "u1", Via: server.ProvenanceChildToken, ChildID: from})
 					} else {
 						opCtx, op := tp.Tracer("test").Start(ctx, "operator send")
 						defer op.End()
@@ -209,10 +224,21 @@ func TestTurnTraceSendDoesNotLinkUnrelatedTurn(t *testing.T) {
 						ck.Nil(server.IdentityFromContext(opCtx))
 						ctx = opCtx
 					}
-					_, err := (connectAccepter{c: ctrl}).Accept(ctx, inbox.Inbound{ChildID: to, Mode: inbox.ModeSteer, Text: "mid-turn"})
+					api := &connectapi.Server{}
+					api.SetChildScopeSource(ctrl.childScopeFor)
+					api.SetInbox(connectAccepter{c: ctrl})
+					_, err := api.Send(ctx, connect.NewRequest(&rafikiv1.SendRequest{
+						ChildId: to, Mode: rafikiv1.SendMode_SEND_MODE_STEER,
+						Blocks: []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: "mid-turn"}}}},
+					}))
 					ck.NoError(err)
 				}
-				ck.Eq(1, deliveries)
+				if route != "operator-mid-turn" {
+					ck.Empty(frameIDs, "peer acceptance is not delivery")
+					clk.Advance(peerQuiet)
+				}
+				ck.Len(frameIDs, 1)
+				ctrl.consumeFrames(frameIDs)
 				ctrl.publishEvent(to, traceTurnEnd())
 			}
 			rows, err := st.Pending(t.Context(), to)

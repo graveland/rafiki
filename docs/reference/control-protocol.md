@@ -3399,7 +3399,9 @@ There is no per-pair pending-row count limit. Acceptance checks recipient and
 ancestor budgets and refuses a single over-16 MiB encoded fundi frame or peer
 message before persistence. Peer batches split at row boundaries to fit; an
 existing accepted row is never elided to make room. The existing runtime ack
-and process-crash limits still apply after handoff. A running fundi turn receives the message as an injection;
+and process-crash limits still apply after handoff. Before rolling back to a daemon
+that predates the peer inbox, drain its pending peer rows with this version;
+older daemons can treat those rows as lossy notification fragments. A running fundi turn receives the message as an injection;
 an idle fundi starts a new turn. Induced spend is charged to the recipient's
 lineage, not bounded by the sender's cap; an uncapped recipient lineage has no
 budget ceiling. Claude

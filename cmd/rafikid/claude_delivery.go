@@ -682,11 +682,10 @@ func (c *Controller) claudeAssistantHook(childID string, gen uint64) func(string
 // tracksClaudeDelivery reports whether batch b is one message whose acceptance
 // claude will echo back, and therefore carries a delivery uuid.
 //
-// Only a DIRECT prompt or steer qualifies. A batch with a Source is a
-// notification the daemon injected (a job exit, a subagent report, a schedule);
-// an abort is a signal, not a message, and claude has no abort frame at all.
-// Exactly one row, because the echo names ONE message and a coalesced batch
-// would have to guess which.
+// A direct prompt/steer names one row. A peer frame names all its rows:
+// the echo identifies the frame UUID, not a turn or an individual row. The
+// registry fans that receipt out to the known original IDs. Source-tagged
+// notifications and aborts have no acceptance echo tracked here.
 //
 // The daemon's OWN nudges (the restart and rate-limit continuations,
 // sendClaudeNudge) are a known exception: they are injected with a Source but

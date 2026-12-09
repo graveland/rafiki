@@ -306,3 +306,35 @@ func TestPeerQuietWindowSurvivesOrdinaryInboxReplay(t *testing.T) {
 	c.Len(h.frames, 1)
 	c.Eq("first\nsecond", h.frames[0].Message)
 }
+
+// The status sampled for a dispatch is the policy decision, not a prediction
+// or an assertion about the eventual runtime turn. Change the recorded state
+// at the enqueue barrier to pin both approved race outcomes.
+func TestPeerDebitsOnlyTheRecordedStateAtDecision(t *testing.T) {
+	for _, tt := range []struct {
+		name              string
+		decision, enqueue protocol.Status
+		wantSpent         bool
+	}{
+		{"idle then running", protocol.StatusIdle, protocol.StatusRunning, true},
+		{"running then idle", protocol.StatusRunning, protocol.StatusIdle, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := peerFixture(t, tt.decision)
+			ck := assert.NewAborting(t)
+			calls := 0
+			h.sendFrameFn = func(string, json.RawMessage) error {
+				calls++
+				_, ok := h.st.SetStatus("recipient", tt.enqueue)
+				ck.True(ok)
+				return nil
+			}
+			h.send(t, "A", "status boundary")
+			h.f.Advance(peerQuiet)
+			ck.Eq(1, calls)
+			_, spent := h.peerStates.Load("recipient")
+			ck.Eq(tt.wantSpent, spent, "charge from the state sampled at selection, not at enqueue completion")
+			ck.Empty(h.pending(t))
+		})
+	}
+}
