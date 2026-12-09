@@ -692,7 +692,7 @@ func TestMCPKillStillNotifiesTheParent(t *testing.T) {
 	coordID := spawnTestChild(t, ctrl, nil)
 	workerID := spawnTestChildWithParent(t, ctrl, coordID)
 
-	us := newUserSpawner(ctrl, users.Identity{UserID: "u-op", Username: "op"})
+	us := newUserSpawner(ctrl, users.Identity{UserID: "u-op", Username: "op", IsAdmin: true})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	c.NoError(us.Kill(ctx, workerID), "Kill")

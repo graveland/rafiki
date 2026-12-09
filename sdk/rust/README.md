@@ -234,9 +234,9 @@ row is inside the caller's own subtree.
 
 A child credential READS any agent its owner owns — its subtree, its siblings
 and its owner's other trees alike — so `get_child`, `get_history` and the
-conversation reads answer for them, while acting (`send`, `kill`, `close`,
-`set_budget`) stays on the tree: a target outside the caller's own subtree is
-refused even when it may read it. A foreign owner, an unknown id and an agent
+conversation reads answer for them. Fundi and Claude agents can message any
+readable agent except themselves. Script sends and lifecycle operations
+(`kill`, `close`, `set_budget`) stay on the spawn tree. A foreign owner, an unknown id and an agent
 whose lineage has no owner all answer the one identical `permission_denied`; a
 caller with no owner of its own keeps subtree-only reads.
 
@@ -354,7 +354,10 @@ every credential.
 ## Agent sends to scripts
 
 With a fundi or claude credential, `send` delivers an attributed agent message
-as a steer; user and script callers keep their existing send modes.
+as a steer; user and script callers keep their existing send modes. A missing
+sender row is refused, not treated as a script. A Claude Code Task subagent
+is not a send target: address the parent. Connect validates target-independent
+wire structure before checking target scope.
 `SendResponse.effective_mode` reports the mode chosen by the daemon. An empty
 `message_id` means no row was queued, for example after a handled `/model` or
 `/exit`. A queued fundi `/clear` or `/compact` that skips the summary attempt

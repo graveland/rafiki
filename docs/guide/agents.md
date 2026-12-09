@@ -223,7 +223,8 @@ Agents cannot send `ABORT`, run slash commands in a message, or run
 operation to interrupt a worker without killing it; `agent_kill` still works
 within its existing scope. On Connect, `PROMPT` and `STEER` from agent
 credentials both become agent messages; user and UDS sends remain plain,
-as do script sends to descendants.
+as do script sends to descendants. Non-admin user credentials can use MCP
+`agent_send`, `agent_kill`, and `agent_view` only on their own agents.
 
 **Script receivers:** An agent's send arrives as wrapped `STEER` even when it
 requested `PROMPT`. Readable same-owner peers, including agents in other trees,

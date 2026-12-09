@@ -313,7 +313,10 @@ for msg in c.receive():                        # the inbox, streamed
 ```
 
 With a fundi or claude credential, `send()` delivers an attributed agent message
-as a steer; user and script callers keep their existing send modes.
+as a steer; user and script callers keep their existing send modes. A missing
+sender row is refused, not treated as a script. A Claude Code Task subagent
+is not a send target: address the parent. Connect validates target-independent
+wire structure before checking target scope.
 
 **Script inbox compatibility:** When a fundi or claude child sends to a
 script, `receive()` yields a text message with mode `STEER` and a
@@ -448,9 +451,9 @@ An agent's credential READS any agent its owner owns: `get()`,
 `conversation_search()` and `list_conversations()` answer for its own
 subtree, its siblings and its
 owner's other trees alike, and `list(scope="owner")` enumerates them
-(`in_subtree` is `False` for one outside the caller's subtree). Acting stays
-on the tree — `send()`, `stop()` and every other verb that changes an agent
-are still refused for anything the caller did not spawn. A foreign owner, an
+(`in_subtree` is `False` for one outside the caller's subtree). Fundi and
+Claude agents can message any readable agent except themselves; script sends
+and lifecycle operations such as `stop()` stay on the spawn tree. A foreign owner, an
 unknown id and an agent whose lineage has no owner (an admin's or the unix
 socket's children) answer the one identical `permission_denied`, and an agent
 with no owner of its own keeps subtree-only reads.

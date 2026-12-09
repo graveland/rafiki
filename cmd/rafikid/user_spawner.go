@@ -20,12 +20,8 @@ import (
 // is one refactor away from being a tool argument, and a tool argument is
 // produced by an LLM that can be prompt-injected.
 //
-// Unlike controllerSpawner there is no lineage to read, so the verbs that
-// consult IsDescendant here consult nothing: rafiki has no per-user ownership
-// filter to reuse, and this surface has the daemon's existing single-operator
-// posture. When ownership filtering arrives it lands in THIS type as a
-// predicate over childstore.Snapshot — owner_user_id is already a column on
-// conversations.child.
+// Send, Kill and View reuse the Control owner guard for non-admin users.
+// An admin or the local operator retains unrestricted authority.
 type userSpawner struct {
 	c     *Controller
 	owner users.Identity
@@ -103,29 +99,40 @@ func (s *userSpawner) Spawn(ctx context.Context, spec tools.SpawnSpec) (tools.Ag
 	return snapshotInfo(snap, s.c.st.AbsoluteDepth(res.ChildID)), nil
 }
 
+// authorizeTarget must run before target-dependent validation or effects.
+func (s *userSpawner) authorizeTarget(childID string) error {
+	if childID == "" {
+		return errors.New("agent id is required")
+	}
+	if s.owner.UserID != "" && !s.owner.IsAdmin {
+		return (ownerGuard{c: s.c, userID: s.owner.UserID}).Authorize(childID)
+	}
+	if _, ok := s.c.st.Get(childID); !ok {
+		return fmt.Errorf("agent %s is not registered", childID)
+	}
+	return nil
+}
+
 // View renders one agent's transcript for a user credential: the same paging
 // surface the agent face has (a caller passing before= and having it ignored
-// would be the silent dead end the modes exist to remove). The registered check
+// would be the silent dead end the modes exist to remove). The target guard
 // runs FIRST, before any load, render or cursor parse.
 func (s *userSpawner) View(_ context.Context, spec tools.ViewSpec) (string, error) {
-	if spec.ChildID == "" {
-		return "", errors.New("agent id is required")
-	}
-	if _, ok := s.c.st.Get(spec.ChildID); !ok {
-		return "", fmt.Errorf("agent %s is not registered", spec.ChildID)
+	if err := s.authorizeTarget(spec.ChildID); err != nil {
+		return "", err
 	}
 	return s.c.viewTranscript(spec, false)
 }
 
 func (s *userSpawner) Send(ctx context.Context, spec tools.SendSpec) (tools.SendResult, error) {
-	if spec.ChildID == "" {
-		return tools.SendResult{}, errors.New("agent id is required")
+	if err := s.authorizeTarget(spec.ChildID); err != nil {
+		return tools.SendResult{}, err
 	}
 	if spec.Message == "" {
 		return tools.SendResult{}, errors.New("message is required")
 	}
-	if _, ok := s.c.st.Get(spec.ChildID); !ok {
-		return tools.SendResult{}, fmt.Errorf("agent %s is not registered", spec.ChildID)
+	if err := s.c.refuseNativeSend(spec.ChildID); err != nil {
+		return tools.SendResult{}, err
 	}
 	spec.Steps = defaultSendSites(spec.Steps, protocol.StepSiteChild)
 	frame, result, err := buildSendFrame(ctx, s.steps(), "", spec, nil)
@@ -144,17 +151,14 @@ func (s *userSpawner) Send(ctx context.Context, spec tools.SendSpec) (tools.Send
 // settlement fan-out does not push "agent X exited" back into the sessions of
 // the very caller whose agent_kill result just said the agent stopped — the
 // self-kill guard's MCP half (self_kill.go). It deliberately does NOT set the
-// parent-facing marker controllerSpawner.Kill sets: an MCP caller can kill
+// parent-facing marker controllerSpawner.Kill sets: an operator can kill
 // somebody else's worker — a coordinator that did not act — and that worker's
 // parent must still be told. The exclusion also applies only when the victim
 // is owned by the killer's own user (notifyMCPSettled compares), so a caller
 // killing another user's agent silences nothing.
 func (s *userSpawner) Kill(ctx context.Context, childID string) error {
-	if childID == "" {
-		return errors.New("agent id is required")
-	}
-	if _, ok := s.c.st.Get(childID); !ok {
-		return fmt.Errorf("agent %s is not registered", childID)
+	if err := s.authorizeTarget(childID); err != nil {
+		return err
 	}
 	// Marked before Kill, for the same race controllerSpawner.Kill documents:
 	// handleChildExit can consume the mark during Kill's blocking wait.

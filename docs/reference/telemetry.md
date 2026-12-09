@@ -155,17 +155,15 @@ Cross-child causality is a **span link**, never a parent: a child's
 
 - `spawn` — the child was spawned by a parent agent (a link to the parent's
   open turn);
-- `send` — a parent agent sent the child a prompt (a link to the sender's open
-  turn);
-- `operator` — the request came from outside the agent tree: a Connect `Spawn`
-  or `Send` whose context carries the operator's span (the Connect unary
-  server span, itself a child of the inbound W3C `traceparent` when one was
-  sent, or a CLI/scheduler caller's span).
+- `operator` — a Connect `Spawn` whose context carries the operator's
+  span (the Connect unary server span, itself a child of an inbound W3C
+  `traceparent` when present).
 
-Links are attached only at the target's next `TurnStart`, and the first
-pending link's reason becomes `rafiki.turn.trigger` (`spawn` | `send` |
-`operator` | `unknown`; `unknown` when nothing recorded a cause). A prompt
-sent mid-turn therefore links the target's **next** turn.
+Spawn links are attached at the target's first `TurnStart`; the first pending
+link's reason becomes `rafiki.turn.trigger` (`spawn` or `operator`, otherwise
+`unknown`). A send does not arm a next-turn link: even a successfully queued
+send can join an active turn, so acceptance does not identify the turn that
+consumed it.
 
 Because links do not reparent, a whole agent tree is one query over the
 root-child attribute rather than a trace walk. In Grafana/Tempo TraceQL:

@@ -66,17 +66,37 @@ func TestSendsAsAgentByKind(t *testing.T) {
 	c := newTestController(t)
 	ck := assert.NewAborting(t)
 	for _, row := range []struct {
-		id, kind     string
-		native, want bool
+		id, kind             string
+		native, want, denied bool
 	}{
-		{"fundi", protocol.KindFundi, false, true}, {"claude", protocol.KindClaude, false, true},
-		{"script", protocol.KindScript, false, false}, {"unknown kind", "other", false, false},
-		{"native", protocol.KindClaude, true, false},
+		{"fundi", protocol.KindFundi, false, true, false}, {"claude", protocol.KindClaude, false, true, false},
+		{"script", protocol.KindScript, false, false, false}, {"unknown kind", "other", false, false, true},
+		{"native", protocol.KindClaude, true, false, true},
 	} {
 		addSendTestChild(c, row.id, "", row.kind, "", row.native)
-		ck.Eq(row.want, c.sendsAsAgent(row.id), "stored sender %s", row.id)
+		agent, err := classifySendSender(c.st.Get(row.id))
+		ck.Eq(row.want, agent, "stored sender %s", row.id)
+		ck.Eq(row.denied, err != nil, "sender classification refusal for %s", row.id)
 	}
-	ck.False(c.sendsAsAgent("missing"), "unknown sender row")
+}
+
+func TestAgentSendMissingSnapshotDoesNotAcquireProgramAuthority(t *testing.T) {
+	c := newTestController(t)
+	ck := assert.NewAborting(t)
+	addSendTestChild(c, "sender", "", protocol.KindFundi, "", false)
+	addSendTestChild(c, "target", "", protocol.KindFundi, "sender", false)
+	// Resume removes then replaces the row. Hold the first observation
+	// across replacement, with no scheduler timing or artificial identity.
+	c.st.Delete("sender")
+	row, found := c.st.Get("sender")
+	ck.False(found)
+	addSendTestChild(c, "sender", "", protocol.KindFundi, "", false)
+	scope := childScope{c: c, childID: "sender"}
+	ck.NoError(scope.Authorize("target"), "the later program guard would admit")
+	_, err := classifySendSender(row, found)
+	ck.Error(err, "the missing observation must refuse, not select the program guard")
+	_, err = scope.AuthorizeSend("target", inbox.ModeAbort, nil)
+	ck.Error(err, "a fresh request sees an agent, not a program")
 }
 
 func TestAgentMessageTextNamesTheSender(t *testing.T) {

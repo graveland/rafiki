@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
@@ -21,7 +20,6 @@ import (
 	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
-	"go.graveland.dev/rafiki/pkg/server"
 )
 
 // inboxStore returns a durable inbox store, or an in-memory one when there is
@@ -98,6 +96,9 @@ func (c *Controller) validateSendTarget(childID string) error {
 	snap, ok := c.st.Get(childID)
 	if !ok {
 		return &connectapi.ControllerError{Code: protocol.ErrChildNotFound, Message: "child not found: " + childID}
+	}
+	if err := validateNativeSend(snap); err != nil {
+		return err
 	}
 	switch snap.Status {
 	case protocol.StatusShuttingDown:
@@ -556,20 +557,8 @@ func (c *Controller) acceptAndDeliver(ctx context.Context, in inbox.Inbound) (st
 	if err != nil {
 		return "", err
 	}
-	// Causality for the target's next turn, recorded only once a message is
-	// genuinely queued for a child that exists: an abort is a lifecycle signal
-	// and links nothing, a send to an unknown child must leave no observer
-	// state behind, and a refused send (budget, validation, persistence) must
-	// not attach its link to some later, unrelated turn. A child caller's own
-	// open turn is the cause; otherwise whatever span the operator's request
-	// carried.
-	if _, ok := c.st.Get(in.ChildID); ok && in.Mode != inbox.ModeAbort {
-		if id := server.IdentityFromContext(ctx); id != nil && id.Via == server.ProvenanceChildToken && id.ChildID != "" {
-			c.trace.LinkNext(in.ChildID, c.trace.TurnSpanContext(id.ChildID), "send")
-		} else if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
-			c.trace.LinkNext(in.ChildID, sc, "operator")
-		}
-	}
+	// Queue acceptance is not proof of turn membership: even immediate
+	// delivery can join the current turn. Do not arm a next-turn trace link.
 	if derr := c.inbox.Deliver(ctx, in.ChildID, in.Source); derr != nil {
 		if quietDeferral(derr) {
 			// A script child's rows stay pending for its Receive stream, and
@@ -733,6 +722,9 @@ type connectAccepter struct{ c *Controller }
 // Minting an id here would hand the caller a handle that resolves to nothing
 // in every store, which is worse than saying nothing.
 func (a connectAccepter) Accept(ctx context.Context, in inbox.Inbound) (string, error) {
+	if err := a.c.refuseNativeSend(in.ChildID); err != nil {
+		return "", err
+	}
 	if in.Mode == inbox.ModeAbort && a.c.isClaudeAbortTarget(in.ChildID) {
 		return "", a.c.handleClaudeAbort(in.ChildID)
 	}

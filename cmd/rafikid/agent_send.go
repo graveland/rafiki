@@ -7,18 +7,26 @@ import (
 	"strings"
 	"unicode"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
-// sendsAsAgent reports whether childID's sends are agent messages: its
-// stored row exists, is not a native thread child, and has kind fundi or
-// claude. Every other sender keeps the strict-subtree program path.
-func (c *Controller) sendsAsAgent(childID string) bool {
-	row, ok := c.st.Get(childID)
-	return ok && !row.Native && (row.Kind == protocol.KindFundi || row.Kind == protocol.KindClaude)
+// classifySendSender chooses authority from one observed row. A missing row
+// (including the gap during replacement) must never allow program sends,
+// even if the later target authorization would see the replacement.
+func classifySendSender(row childstore.Snapshot, found bool) (asAgent bool, err error) {
+	if found && !row.Native {
+		switch row.Kind {
+		case protocol.KindFundi, protocol.KindClaude:
+			return true, nil
+		case protocol.KindScript:
+			return false, nil
+		}
+	}
+	return false, &connectapi.ControllerError{Code: protocol.ErrPermissionDenied, Message: "sender is not a registered agent or script"}
 }
 
 // authorizeAgentSend checks the address before the mode or step sites, so a
@@ -49,10 +57,14 @@ func (c *Controller) authorizeAgentSend(senderID, target string, mode inbox.Mode
 // The plain-text frame is not proof of origin to a recipient.
 func (c *Controller) agentMessageText(senderID, text string) (string, error) {
 	row, _ := c.st.Get(senderID)
+	return renderAgentMessage(senderID, row.Name, text)
+}
+
+func renderAgentMessage(senderID, name, text string) (string, error) {
 	// Put the credential-bound ID first, outside the untrusted display name.
 	header := "from " + senderID
-	if row.Name != "" {
-		header += ` ("` + agentHeaderName(row.Name) + `")`
+	if name != "" {
+		header += ` ("` + agentHeaderName(name) + `")`
 	}
 	return inject.Render(inject.KindMessage, indentContinuationLines(header+": "+text))
 }

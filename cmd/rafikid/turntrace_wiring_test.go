@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -147,50 +148,62 @@ func TestTurnTraceSpawnLinksParentTurn(t *testing.T) {
 	c.Eq("spawn", trigger.AsString(), "rafiki.turn.trigger")
 }
 
-// A message a CHILD sends through the Connect face is caused by that child's
-// own open turn, so the recipient's next turn links to it with reason "send".
-func TestTurnTraceAcceptLinksChildCaller(t *testing.T) {
-	c := assert.NewAborting(t)
-	ctrl := newTestController(t)
-	tp, rec := newTraceObserver(t)
-	ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
-
-	targetID := spawnTestChild(t, ctrl, nil)
-
-	const callerID = "c_caller"
-	ctrl.publishEvent(callerID, traceTurnStart())
-	callerTurn := ctrl.trace.TurnSpanContext(callerID)
-	c.Require().True(callerTurn.IsValid(), "caller turn span context")
-
-	ctx := server.WithIdentity(t.Context(), &server.Identity{
-		UserID:  "u_owner",
-		Via:     server.ProvenanceChildToken,
-		ChildID: callerID,
-	})
-	id, err := connectAccepter{c: ctrl}.Accept(ctx, inbox.Inbound{
-		ChildID: targetID,
-		Mode:    inbox.ModePrompt,
-		Text:    "hello from the parent",
-	})
-	c.Require().NoError(err, "accept")
-	c.False(id == "", "accepted message id")
-
-	ctrl.publishEvent(targetID, traceTurnStart())
-	ctrl.publishEvent(targetID, traceTurnEnd())
-
-	turn := traceSpanNamed(rec.Ended(), "invoke_agent "+targetID)
-	c.Require().NotNil(turn, "no turn span for the target")
-
-	links := turn.Links()
-	c.Require().Eq(1, len(links), "links on the target's next turn")
-	c.Eq(callerTurn.SpanID(), links[0].SpanContext.SpanID(), "link target span")
-	var reason string
-	for _, kv := range links[0].Attributes {
-		if string(kv.Key) == "rafiki.link.reason" {
-			reason = kv.Value.AsString()
-		}
+// Exercise the real queue admission and delivery callback. The later start
+// is explicitly unrelated: the steer was refused or delivered and consumed
+// before the active turn ended.
+func TestTurnTraceSendDoesNotLinkUnrelatedTurn(t *testing.T) {
+	for _, route := range []string{"tool-budget", "tool-mid-turn", "connect-mid-turn"} {
+		t.Run(route, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctrl := ownerReadBase(t)
+			tp, rec := newTraceObserver(t)
+			ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
+			const from, to = "c_a", "c_b"
+			ctrl.publishEvent(from, traceTurnStart())
+			ck.True(ctrl.trace.TurnSpanContext(from).IsValid())
+			var deliveries int
+			st := inbox.NewMemory()
+			ctrl.inbox = inbox.NewQueue(inbox.QueueConfig{Store: st, Validate: ctrl.validateSendTarget,
+				Deliver: func(_ context.Context, b inbox.Batch) (bool, error) {
+					ck.True(ctrl.trace.TurnSpanContext(to).IsValid(), "the recipient is mid-turn")
+					ck.Eq(inbox.ModeSteer, b.Mode)
+					deliveries++
+					return false, nil // consumed by the active turn
+				},
+			})
+			if route == "tool-budget" {
+				ctrl.breaches.mark(to)
+				_, err := newControllerSpawner(ctrl, from).Send(t.Context(), tools.SendSpec{ChildID: to, Message: "refused"})
+				ck.Error(err)
+				ck.StrContains(err.Error(), "over budget")
+				ck.Eq(0, deliveries)
+			} else {
+				ctrl.publishEvent(to, traceTurnStart())
+				if route == "tool-mid-turn" {
+					_, err := newControllerSpawner(ctrl, from).Send(t.Context(), tools.SendSpec{ChildID: to, Message: "mid-turn"})
+					ck.NoError(err)
+				} else {
+					ctx := server.WithIdentity(t.Context(), &server.Identity{UserID: "u_owner", Via: server.ProvenanceChildToken, ChildID: from})
+					_, err := (connectAccepter{c: ctrl}).Accept(ctx, inbox.Inbound{ChildID: to, Mode: inbox.ModeSteer, Text: "mid-turn"})
+					ck.NoError(err)
+				}
+				ck.Eq(1, deliveries)
+				ctrl.publishEvent(to, traceTurnEnd())
+			}
+			rows, err := st.Pending(t.Context(), to)
+			ck.NoError(err)
+			ck.Empty(rows)
+			ctrl.publishEvent(to, traceTurnStart())
+			ctrl.publishEvent(to, traceTurnEnd())
+			ended := rec.Ended()
+			turn := ended[len(ended)-1]
+			ck.Eq("invoke_agent "+to, turn.Name())
+			ck.Empty(turn.Links(), "must not attribute the unrelated turn to the prior send")
+			trigger, ok := traceAttr(turn, "rafiki.turn.trigger")
+			ck.True(ok)
+			ck.Eq("unknown", trigger.AsString())
+		})
 	}
-	c.Eq("send", reason, "rafiki.link.reason")
 }
 
 // A daemon with tracing off (no EnableTracing) still publishes events and
@@ -292,9 +305,8 @@ func TestTurnTraceAbortRecordsNoLink(t *testing.T) {
 	c.Eq("unknown", trigger.AsString(), "rafiki.turn.trigger")
 }
 
-// An operator send (nil identity) with a valid span in the request context
-// links that span to the target's next turn with reason "operator".
-func TestTurnTraceOperatorAcceptLinksOperatorSpan(t *testing.T) {
+// A queued operator send without a turn-membership witness links nothing.
+func TestTurnTraceOperatorAcceptRecordsNoLink(t *testing.T) {
 	c := assert.NewAborting(t)
 	ctrl := newTestController(t)
 	tp, rec := newTraceObserver(t)
@@ -305,7 +317,6 @@ func TestTurnTraceOperatorAcceptLinksOperatorSpan(t *testing.T) {
 
 	ctx, op := tp.Tracer("test").Start(t.Context(), "operator")
 	defer op.End()
-	operatorSpan := op.SpanContext()
 
 	id, err := connectAccepter{c: ctrl}.Accept(ctx, inbox.Inbound{
 		ChildID: targetID,
@@ -320,19 +331,10 @@ func TestTurnTraceOperatorAcceptLinksOperatorSpan(t *testing.T) {
 
 	turn := traceSpanNamed(rec.Ended(), "invoke_agent "+targetID)
 	c.Require().NotNil(turn, "no turn span for the target")
-	links := turn.Links()
-	c.Require().Eq(1, len(links), "links on the target's next turn")
-	c.Eq(operatorSpan.SpanID(), links[0].SpanContext.SpanID(), "link target span")
-	var reason string
-	for _, kv := range links[0].Attributes {
-		if string(kv.Key) == "rafiki.link.reason" {
-			reason = kv.Value.AsString()
-		}
-	}
-	c.Eq("operator", reason, "rafiki.link.reason")
+	c.Empty(turn.Links())
 	trigger, ok := traceAttr(turn, "rafiki.turn.trigger")
 	c.True(ok, "missing rafiki.turn.trigger")
-	c.Eq("operator", trigger.AsString(), "rafiki.turn.trigger")
+	c.Eq("unknown", trigger.AsString(), "rafiki.turn.trigger")
 }
 
 // A spawn that fails after its causality link was queued must leave the

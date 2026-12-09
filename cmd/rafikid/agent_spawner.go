@@ -359,7 +359,12 @@ func (s *controllerSpawner) View(ctx context.Context, spec tools.ViewSpec) (stri
 
 func (s *controllerSpawner) Send(ctx context.Context, spec tools.SendSpec) (tools.SendResult, error) {
 	var wrap func(string) (string, error)
-	if !s.c.sendsAsAgent(s.selfID) {
+	sender, found := s.c.st.Get(s.selfID)
+	asAgent, err := classifySendSender(sender, found)
+	if err != nil {
+		return tools.SendResult{}, err
+	}
+	if !asAgent {
 		if err := s.authorize(spec.ChildID); err != nil {
 			return tools.SendResult{}, err
 		}
@@ -369,7 +374,10 @@ func (s *controllerSpawner) Send(ctx context.Context, spec tools.SendSpec) (tool
 		if err := s.c.authorizeAgentSend(s.selfID, spec.ChildID, inbox.ModeSteer, spec.Steps); err != nil {
 			return tools.SendResult{}, err
 		}
-		wrap = func(text string) (string, error) { return s.c.agentMessageText(s.selfID, text) }
+		wrap = func(text string) (string, error) { return renderAgentMessage(s.selfID, sender.Name, text) }
+	}
+	if err := s.c.refuseNativeSend(spec.ChildID); err != nil {
+		return tools.SendResult{}, err
 	}
 	if spec.Message == "" && (wrap == nil || len(spec.Steps) == 0) {
 		return tools.SendResult{}, errors.New("message is required")
@@ -378,11 +386,6 @@ func (s *controllerSpawner) Send(ctx context.Context, spec tools.SendSpec) (tool
 	if err != nil {
 		return tools.SendResult{}, err
 	}
-	// The message is caused by the sender's open turn: link the recipient's
-	// next turn to it, before the frame is written so the link precedes any
-	// event the receipt could publish. A sender with no open turn yields an
-	// invalid span context and LinkNext drops it.
-	s.c.trace.LinkNext(spec.ChildID, s.c.trace.TurnSpanContext(s.selfID), "send")
 	if err := s.c.Send(spec.ChildID, frame); err != nil {
 		return tools.SendResult{}, err
 	}

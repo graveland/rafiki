@@ -125,19 +125,24 @@ func (r *sendStepRunner) validateSteps(callerID, targetID string, steps []protoc
 			return nil, err
 		}
 	}
-	if r.pool == nil {
-		return nil, connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("send steps need an executor pool; this daemon has none"))
-	}
 	if r.deliverable != nil {
 		if err := r.deliverable(targetID); err != nil {
 			code := connect.CodeFailedPrecondition
 			var ce *connectapi.ControllerError
-			if errors.As(err, &ce) && ce.Code == protocol.ErrChildNotFound {
-				code = connect.CodeNotFound
+			if errors.As(err, &ce) {
+				switch ce.Code {
+				case protocol.ErrChildNotFound:
+					code = connect.CodeNotFound
+				case protocol.ErrNativeSubagent:
+					return nil, connectapi.ConnectErr(err)
+				}
 			}
 			return nil, connect.NewError(code, err)
 		}
+	}
+	if r.pool == nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition,
+			errors.New("send steps need an executor pool; this daemon has none"))
 	}
 	live := r.pool.Live()
 	plans := make([]ssStepPlan, len(steps))

@@ -3317,7 +3317,8 @@ ingest (`imagefit`, 1568×1568 / 1.15 Mpx) but stays lossless PNG, and the cap
 applies to the SUM of one prompt's attachments, base64-inflated by ~4/3.
 
 **Agent messages.** `agent_send` and Connect `Send` use the sender's stored
-kind to distinguish `fundi` and `claude` agents from script callers. An agent
+kind to distinguish `fundi` and `claude` agents from script callers. A missing
+sender row is refused, not treated as a script. An agent
 can message any target `canReadChild` admits (a descendant or an agent with
 the same non-empty owner), except itself (`InvalidArgument`: "an agent
 cannot send a message to itself"). A target outside that scope gets the same
@@ -3343,6 +3344,14 @@ ends, so an embedded close does not truncate the stored block. Models and
 people may still mistake body text for another sender or the end of the frame.
 Neither indentation nor an injected display marker is an authentication or
 prompt-injection boundary; rely on enforced credentials for sensitive actions.
+
+Connect checks target-independent wire structure (such as the mode and
+step shape) before checking target scope. A malformed step gets the same
+`InvalidArgument` for an unknown, foreign, self or readable address. For a
+parsed agent send, target scope is checked before restrictions on a valid
+`ABORT` mode or `CHILD` step site. Once authorized, a native Claude Code Task
+subagent target is refused before a send is queued or steps execute. Address
+its parent instead; unreadable native rows get the normal scope refusal.
 
 Connect refuses an agent send with no text, images or steps with
 `InvalidArgument` after authorization; image-only and steps-only sends remain
@@ -4516,12 +4525,18 @@ store, so nothing to read or write. A tool failure
 is `CallToolResult.IsError = true` carrying the diagnostic — never a JSON-RPC
 transport error, and never a successful result carrying the text.
 
+For non-admin user credentials, MCP `agent_send`, `agent_kill`, and
+`agent_view` use the same owner guard as Connect: foreign, unknown and
+unowned children get the same refusal. Admin and local UDS authority and
+child-credential scope are unchanged. This guard is specific to those MCP
+verbs; it does not change `agent_list`, routing or budget controls.
+
 | Tool | Purpose |
 |---|---|
 | `agent_spawn` | Start a top-level rafiki agent, daemon-managed, cross-process, budget- and depth-limited, with an explicit executor set; reworded to assert preference over a client's own native subagent tool (an earlier wording deferred to it for "lightweight" work, which Claude Code read as the whole rule and the surface was never used). `fork_from` (`child_id` + `cursor`) or `from_tag` starts it from a point in another agent's history, by reference |
 | `agent_list` | Every agent the daemon knows: id, name, model, current status, working directory, assigned task handle. A CHILD credential sees its subtree by default; `scope="owner"` adds every other agent its owner owns, marked outside the subtree (readable and messageable, not manageable), and an empty `scope` is the narrow `subtree` default. One page is at most 50 rows for EVERY caller (a user credential's whole-daemon list included): the first 50 render and an exact "N more agents not shown; narrow with status=<state>" trailer names the rest, so a page is never mistaken for the whole set; `status=` narrows to one status |
 | `agent_view` | Transcript of one agent — prompts, replies, tool calls with their results; newest entries by default, paged/searched/expanded by cursor (`before`, `after`, `entry`, `find`; only `find`+`after` combine) on a stored conversation, newest page only for a live/exited child without one; a deliberate check, not a polling loop. A cursor names a row of the transcript, so one minted before a retract (`m:<ordinal>` of a row the head no longer reaches) refuses rather than silently returning its neighbours. A child caller reads its subtree AND its owner's other agents; a CLOSED agent has no live row, so `agent_view` cannot see it — read its conversation with `conversation_export` instead |
-| `agent_send` | As a fundi or claude caller, send an attributed `STEER` message to any readable agent except yourself. The operator MCP tool sends a plain prompt; user or UDS Connect `Send` preserves the requested mode (the non-admin user owner guard still applies on Connect). Script children use `pkg/childsock` to send plain `PROMPT`, `STEER`, or `ABORT` to descendants only |
+| `agent_send` | As a fundi or claude caller, send an attributed `STEER` message to any readable agent except yourself. The user MCP tool sends a plain prompt; user or UDS Connect `Send` preserves the requested mode. Script children use `pkg/childsock` to send plain `PROMPT`, `STEER`, or `ABORT` to descendants only |
 | `agent_kill` | Shut an agent down and wait for the exit to be recorded |
 | `agent_set_budget` | Change a TOP-LEVEL agent's `max_cost` and/or `max_children` (the exception above). Both are optional and at least one is required; an omitted field is left unchanged, so an omitted `max_cost` is not unlimited (send an explicit 0 for that). `max_cost` 0 means unlimited; `max_children` 0 means the agent may not spawn; a negative value of either is refused. A lowered `max_children` terminates nothing: the next spawn under it is refused `at_capacity` |
 | `agent_route` | Change where a child's model requests are served, on its next request: a bracket-free spec delta (`prefer=`, `sort=`, `quant=`) merged over the child's stored routing. A child caller steers only its own subtree and may not set `only=`; a user caller is an operator and may route any child at any depth |
