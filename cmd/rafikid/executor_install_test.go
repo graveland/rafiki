@@ -1090,6 +1090,61 @@ func TestRelaunchWaitsOnConnectNotPolling(t *testing.T) {
 	}
 }
 
+// When checking a missing lock with -race -count, set
+// GORACE="suppress_equal_stacks=0 suppress_equal_addresses=0" to see each report.
+func TestTunnelConnectHookAndInstallCreateShareStoreLock(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newInstallFixture(t)
+	f.seedInstalledExecutor()
+	f.execs.next = 1 // The next Create adds exec-2 to the same map.
+
+	hookReady, createReady, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	createDone := make(chan struct{})
+	f.state.serve = func(ctx context.Context, _ net.Conn) error {
+		close(hookReady)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+		}
+		f.ctrl.announceIfNew("exec-1") // The store read in onExecutorConnect.
+		// Notify the launcher after both accesses so its logging Get cannot
+		// race with Create and mask a report from the hook's Get.
+		<-createDone
+		f.ctrl.installConnected("exec-1")
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	var createErr error
+	go func() {
+		defer close(createDone)
+		close(createReady)
+		select {
+		case <-release:
+			_, _, createErr = f.execs.Create(t.Context(), executors.NewToken{})
+		case <-t.Context().Done():
+		}
+	}()
+	launchDone := make(chan error, 1)
+	go func() { launchDone <- f.ctrl.launchInstalled(t.Context(), "exec-1") }()
+
+	<-createReady
+	select {
+	case <-hookReady:
+	case err := <-launchDone:
+		t.Fatalf("tunnel launch returned before the connect hook: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the relay session never reached the connect hook")
+	}
+	// The common gate orders setup before both accesses, but does not order
+	// the accesses relative to each other. Only the store mutex does that.
+	close(release)
+	<-createDone
+	c.NoError(createErr, "create a second executor during connect")
+	c.NoError(<-launchDone, "complete the tunnel launch")
+}
+
 // A remote that never connects is given a bounded wait, and its ticket is
 // revoked: a credential that outlives the session it was minted for is one
 // nobody is waiting for.
