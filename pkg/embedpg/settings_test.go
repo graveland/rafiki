@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -63,19 +64,6 @@ func TestRollbackRejectsIncompatibleStartedCopy(t *testing.T) {
 	}
 }
 
-func TestSettingsStaleComparesStartedCopy(t *testing.T) {
-	c := assert.NewAborting(t)
-	tree := t.TempDir()
-	s := staleServer(t, filepath.Join(tree, "bin", "postgres"), tree)
-	s.Settings = []Setting{{Name: "work_mem", Value: "8MB"}}
-	c.True(s.stale(), "missing started copy is stale")
-	writeStartedConf(t, s, s.rafikiConfBody())
-	c.False(s.stale(), "matching started copy is current")
-	s.Settings = []Setting{{Name: "work_mem", Value: "24MB"}}
-	c.NoError(s.writeRafikiConf())
-	c.True(s.stale(), "rewriting rafiki.conf does not make a running server current")
-}
-
 func writeStartedConf(t *testing.T, s Server, body string) {
 	t.Helper()
 	assert.NewAborting(t).NoError(os.WriteFile(filepath.Join(s.DataDir, startedConfName), []byte(body), 0o600))
@@ -100,7 +88,7 @@ esac`)
 	writeStartedConf(t, s, previous)
 	s.Settings = []Setting{{Name: "work_mem", Value: "24MB"}}
 	c.NoError(s.writeRafikiConf())
-	err := s.startWithRollback(context.Background(), false)
+	err := s.startWithRollback(context.Background(), false, []byte(previous))
 	c.Error(err)
 	c.StrContains(err.Error(), "work_mem = '24MB'")
 	c.StrContains(err.Error(), "work_mem = '8MB'")
@@ -165,7 +153,7 @@ func TestRollbackAfterFailedStart(t *testing.T) {
 			before, err := os.Stat(confPath)
 			c.NoError(err)
 
-			err = s.startWithRollback(context.Background(), tc.replacing)
+			err = s.startWithRollback(context.Background(), tc.replacing, []byte(previous))
 
 			c.ErrorContains(err, "first start diagnostic")
 			var exitErr *exec.ExitError
@@ -244,7 +232,7 @@ func TestRollbackRecoversAfterStartCancellation(t *testing.T) {
 			}
 		}
 	}()
-	err := s.startWithRollback(ctx, false)
+	err := s.startWithRollback(ctx, false, []byte(previous))
 
 	c.ErrorIs(err, context.Canceled)
 	var exitErr *exec.ExitError
@@ -346,4 +334,99 @@ func postmasterPID(t *testing.T, s Server) string {
 	t.Helper()
 	pid, _, _ := strings.Cut(readSettingsFile(t, s, "postmaster.pid"), "\n")
 	return pid
+}
+
+func TestEnsureKeepsRunningWithoutSafeRollbackConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, Server)
+		want  string
+	}{
+		{"marker-directory", func(t *testing.T, s Server) {
+			assert.NewAborting(t).NoError(os.Mkdir(filepath.Join(s.DataDir, startedConfName), 0o700))
+		}, "reading previous settings:"},
+		{"marker-fifo", func(t *testing.T, s Server) {
+			assert.NewAborting(t).NoError(syscall.Mkfifo(filepath.Join(s.DataDir, startedConfName), 0o600))
+		}, "reading previous settings:"},
+		{"marker-incompatible", func(t *testing.T, s Server) {
+			writeStartedConf(t, s, "")
+		}, "is not a generated config for this data directory"},
+		{"legacy-not-fixed", func(t *testing.T, s Server) {
+			s.Settings = []Setting{{Name: "work_mem", Value: "8MB"}}
+			assert.NewAborting(t).NoError(s.writeRafikiConf())
+		}, "does not match the generated fixed config"},
+		{"legacy-not-included", func(t *testing.T, s Server) {
+			assert.NewAborting(t).NoError(os.WriteFile(filepath.Join(s.DataDir, "postgresql.conf"), nil, 0o600))
+		}, "does not include rafiki.conf"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, log := fakeRunningServer(t)
+			c := assert.NewAborting(t)
+			c.NoError(os.WriteFile(filepath.Join(s.DataDir, "postmaster.opts"), []byte(filepath.Join(s.BinDir, "bin", "postgres")+"\n"), 0o600))
+			tc.setup(t, s)
+			conf := readSettingsFile(t, s, rafikiConfName)
+			mainConf := readSettingsFile(t, s, "postgresql.conf")
+			s.Settings = []Setting{{Name: "work_mem", Value: "24MB"}}
+			s.RestartStale = func() bool { return true }
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := s.Ensure(ctx)
+			c.ErrorContains(err, tc.want)
+			assertPgCtlVerbs(t, log, "status")
+			c.Eq(conf, readSettingsFile(t, s, rafikiConfName))
+			c.Eq(mainConf, readSettingsFile(t, s, "postgresql.conf"))
+		})
+	}
+}
+
+func TestRealServerAdoptsLegacyConfigBeforeFailedRestart(t *testing.T) {
+	requireRealServer(t)
+	for _, refusedFirst := range []bool{false, true} {
+		name := "restart-allowed"
+		if refusedFirst {
+			name = "restart-refused-first"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := realServer(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			c := assert.NewAborting(t)
+			c.NoError(s.ensureBinaries(ctx))
+			c.NoError(s.initIfNeeded(ctx))
+			c.NoError(s.prepareDataDir())
+			c.NoError(os.MkdirAll(filepath.Dir(s.LogPath), 0o700))
+			previous := readSettingsFile(t, s, rafikiConfName)
+			pgctl := filepath.Join(s.BinDir, "bin", "pg_ctl")
+			out, err := command(ctx, pgctl, "start", "-w", "-t", "60", "-D", s.DataDir, "-l", s.LogPath).CombinedOutput()
+			c.NoError(err, "legacy start: %s", out)
+			pid := postmasterPID(t, s)
+			marker := filepath.Join(s.DataDir, startedConfName)
+			_, err = os.Stat(marker)
+			c.ErrorIs(err, os.ErrNotExist)
+
+			s.Settings = []Setting{{Name: "shared_buffers", Value: "999TB"}}
+			if refusedFirst {
+				var progress bytes.Buffer
+				s.Progress = &progress
+				s.RestartStale = func() bool { return false }
+				_, err := s.Ensure(ctx)
+				c.NoError(err)
+				c.Eq(pid, postmasterPID(t, s))
+				c.StrContains(progress.String(), "embedded PostgreSQL is running with settings other than rafiki.conf")
+				c.Eq(previous, readSettingsFile(t, s, startedConfName))
+				c.Eq(s.rafikiConfBody(), readSettingsFile(t, s, rafikiConfName))
+			}
+
+			s.RestartStale = func() bool { return true }
+			_, err = s.Ensure(ctx)
+			c.ErrorContains(err, "the server did not start with the new settings (shared_buffers); restored the previous rafiki.conf and started on it")
+			c.True(pid != postmasterPID(t, s), "recovery must start a new postmaster")
+			c.Eq(previous, readSettingsFile(t, s, rafikiConfName))
+			c.Eq(previous, readSettingsFile(t, s, startedConfName))
+			psql := filepath.Join(s.BinDir, "bin", "psql")
+			out, err = command(ctx, psql, "-XAt", "-d", s.MaintenanceDSN(), "-c", "SELECT 1").CombinedOutput()
+			c.NoError(err, "psql after recovery: %s", out)
+			c.Eq("1", strings.TrimSpace(string(out)))
+		})
+	}
 }

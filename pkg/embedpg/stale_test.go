@@ -29,7 +29,7 @@ func TestRunningBinaryReadsTheFirstToken(t *testing.T) {
 	c.Eq("", Server{DataDir: t.TempDir()}.runningBinary(), "no postmaster.opts is no answer")
 }
 
-func TestStale(t *testing.T) {
+func TestBinaryChanged(t *testing.T) {
 	c := assert.NewCollecting(t)
 	tree := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(tree, "bin"), 0o755); err != nil {
@@ -40,22 +40,19 @@ func TestStale(t *testing.T) {
 	}
 
 	other := staleServer(t, "/cache/18.3.0/bin/postgres", tree)
-	writeStartedConf(t, other, other.rafikiConfBody())
-	c.True(other.stale(), "another tree is stale even when settings match")
+	c.True(other.binaryChanged(other.runningBinary()), "another tree is stale")
 	current := staleServer(t, filepath.Join(tree, "bin", "postgres"), tree)
-	writeStartedConf(t, current, current.rafikiConfBody())
-	c.False(current.stale(), "this tree is current")
+	c.False(current.binaryChanged(current.runningBinary()), "this tree is current")
 	noOpts := Server{BinDir: tree, DataDir: t.TempDir()}
 	writeStartedConf(t, noOpts, noOpts.rafikiConfBody())
-	c.False(noOpts.stale(), "unreadable opts alone do not make the binary stale")
+	c.False(noOpts.binaryChanged(noOpts.runningBinary()), "unreadable opts alone do not make the binary stale")
 
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(tree, link); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
 	linked := staleServer(t, filepath.Join(link, "bin", "postgres"), tree)
-	writeStartedConf(t, linked, linked.rafikiConfBody())
-	c.False(linked.stale(), "the same tree through a symlink is current")
+	c.False(linked.binaryChanged(linked.runningBinary()), "the same tree through a symlink is current")
 }
 
 // Without permission to restart, a stale server is left running and the
@@ -69,7 +66,7 @@ func TestReplaceStaleWithoutPermissionOnlyWarns(t *testing.T) {
 			s.Progress = &progress
 			s.RestartStale = allow
 
-			c.NoError(s.replaceStale(context.Background()), "replaceStale")
+			c.NoError(s.replaceStale(context.Background(), []byte(s.rafikiConfBody())), "replaceStale")
 			c.StrContains(progress.String(), "still running from /cache/18.3.0/bin/postgres")
 			c.StrContains(progress.String(), "Restart the rafiki service")
 		})
@@ -81,10 +78,9 @@ func TestReplaceStaleIsSilentWhenCurrent(t *testing.T) {
 	tree := t.TempDir()
 	var progress bytes.Buffer
 	s := staleServer(t, filepath.Join(tree, "bin", "postgres"), tree)
-	writeStartedConf(t, s, s.rafikiConfBody())
 	s.Progress = &progress
 	s.RestartStale = func() bool { t.Fatal("asked whether to restart a current server"); return true }
 
-	c.NoError(s.replaceStale(context.Background()), "replaceStale")
+	c.NoError(s.replaceStale(context.Background(), []byte(s.rafikiConfBody())), "replaceStale")
 	c.Eq("", progress.String(), "nothing to say")
 }

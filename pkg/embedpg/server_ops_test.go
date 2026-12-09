@@ -20,6 +20,11 @@ import (
 func fakePgCtl(t *testing.T, body string) (Server, string) {
 	t.Helper()
 	s := testServer(t)
+	return s, writeFakePgCtl(t, s, body)
+}
+
+func writeFakePgCtl(t *testing.T, s Server, body string) string {
+	t.Helper()
 	bin := filepath.Join(s.BinDir, "bin")
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatalf("mkdir bin: %v", err)
@@ -29,7 +34,7 @@ func fakePgCtl(t *testing.T, body string) (Server, string) {
 	if err := os.WriteFile(filepath.Join(bin, "pg_ctl"), []byte(script), 0o755); err != nil {
 		t.Fatalf("write pg_ctl: %v", err)
 	}
-	return s, log
+	return log
 }
 
 // shellQuote single-quotes a path for a POSIX shell.
@@ -269,52 +274,43 @@ func TestStopIsIdempotentOnARealCluster(t *testing.T) {
 	}
 }
 
-// EnsureLocked is what a caller that already holds Lock calls — a physical
-// restore holds it across stop → rename → start, and Ensure taking the flock a
-// second time from one process would deadlock against itself. The fixture is a
-// server that is already up: no download (bin/postgres exists), no initdb
-// (PG_VERSION exists), and pg_ctl status exits 0, so it never starts anything.
-func TestEnsureLockedRunsUnderAHeldLock(t *testing.T) {
-	// A short path: the socket file has to fit in sun_path.
+// fakeRunningServer models an initialized server without invoking PostgreSQL.
+func fakeRunningServer(t *testing.T) (Server, string) {
+	t.Helper()
+	c := assert.NewAborting(t)
 	dir, err := os.MkdirTemp("/tmp", "epg")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
+	c.NoError(err)
 	t.Cleanup(func() { os.RemoveAll(dir) })
-
 	s := Server{
-		BinDir:   filepath.Join(dir, "bin"),
-		DataDir:  filepath.Join(dir, "data"),
-		LogPath:  filepath.Join(dir, "pg.log"),
-		LockPath: filepath.Join(dir, "pg.lock"),
+		BinDir: filepath.Join(dir, "bin"), DataDir: filepath.Join(dir, "data"),
+		LogPath: filepath.Join(dir, "pg.log"), LockPath: filepath.Join(dir, "pg.lock"),
 	}
-	for _, binary := range []string{"postgres", "pg_ctl"} {
-		if err := os.MkdirAll(filepath.Join(s.BinDir, "bin"), 0o755); err != nil {
-			t.Fatalf("MkdirAll: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(s.BinDir, "bin", binary), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatalf("write %s: %v", binary, err)
-		}
-	}
-	if err := os.MkdirAll(s.DataDir, 0o700); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(s.DataDir, "PG_VERSION"), []byte(MajorVersion+"\n"), 0o600); err != nil {
-		t.Fatalf("write PG_VERSION: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(s.DataDir, "postgresql.conf"), []byte("# as initdb left it\n"), 0o600); err != nil {
-		t.Fatalf("write postgresql.conf: %v", err)
-	}
+	log := writeFakePgCtl(t, s, `case "$1" in
+status) exit 0 ;;
+*) exit 99 ;;
+esac`)
+	c.NoError(os.WriteFile(filepath.Join(s.BinDir, "bin", "postgres"), nil, 0o755))
+	c.NoError(os.MkdirAll(s.DataDir, 0o700))
+	c.NoError(os.WriteFile(filepath.Join(s.DataDir, "PG_VERSION"), []byte(MajorVersion+"\n"), 0o600))
+	c.NoError(os.WriteFile(filepath.Join(s.DataDir, "postgresql.conf"), []byte(includeLine), 0o600))
+	c.NoError(s.writeRafikiConf())
+	return s, log
+}
 
+// A caller already holding Lock can run EnsureLocked without a second flock.
+func TestEnsureLockedRunsUnderAHeldLock(t *testing.T) {
+	s, log := fakeRunningServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	c := assert.NewAborting(t)
-
 	release, err := s.Lock(ctx)
 	c.NoError(err, "Lock")
 	defer release()
 
+	s.RestartStale = func() bool { t.Fatal("adopting unchanged settings must not request a restart"); return true }
 	dsn, err := s.EnsureLocked(ctx)
-	c.NoError(err, "EnsureLocked under a held Lock (a deadlock would show as the deadline here)")
+	c.NoError(err, "EnsureLocked under a held Lock (a deadlock would show as a deadline here)")
 	c.Eq(s.DSN(), dsn, "EnsureLocked's DSN")
+	c.Eq(s.fixedRafikiConfBody(), readSettingsFile(t, s, startedConfName))
+	assertPgCtlVerbs(t, log, "status")
 }

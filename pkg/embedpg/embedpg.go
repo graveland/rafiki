@@ -157,18 +157,34 @@ func (s Server) EnsureLocked(ctx context.Context) (string, error) {
 	if err := s.checkVersion(); err != nil {
 		return "", err
 	}
-	if err := s.prepareDataDir(); err != nil {
-		return "", err
-	}
 	running, err := s.Status(ctx)
 	if err != nil {
 		return "", err
 	}
+	marker := filepath.Join(s.DataDir, startedConfName)
+	previous, err := readRegularConf(marker)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("embedpg: reading previous settings: %w", err)
+	}
 	if running {
-		if err := s.replaceStale(ctx); err != nil {
+		if previous == nil {
+			previous, err = s.adoptRunningConf(marker)
+			if err != nil {
+				return "", err
+			}
+		}
+		if !s.canRestoreConf(string(previous)) {
+			return "", fmt.Errorf("embedpg: %s is not a generated config for this data directory; leaving the server running", marker)
+		}
+	}
+	if err := s.prepareDataDir(); err != nil {
+		return "", err
+	}
+	if running {
+		if err := s.replaceStale(ctx, previous); err != nil {
 			return "", err
 		}
-	} else if err := s.startWithRollback(ctx, false); err != nil {
+	} else if err := s.startWithRollback(ctx, false, previous); err != nil {
 		return "", err
 	}
 	return s.DSN(), nil
@@ -188,15 +204,29 @@ func (s Server) runningBinary() string {
 	return strings.TrimSpace(path)
 }
 
-// stale reports whether the running server used a different binary or config.
-// rafiki.conf may already have been rewritten while the server was running;
-// only the started copy records what was in effect when it came up.
-func (s Server) stale() bool {
-	if s.binaryChanged(s.runningBinary()) {
-		return true
+// adoptRunningConf seeds a rollback copy before any rewrite, even when a restart
+// will be refused. With no started copy, accept only the exact fixed config a
+// server without tuning support writes, and only if it is already included.
+func (s Server) adoptRunningConf(marker string) ([]byte, error) {
+	conf := filepath.Join(s.DataDir, rafikiConfName)
+	body, err := readRegularConf(conf)
+	if err != nil {
+		return nil, fmt.Errorf("embedpg: cannot preserve rollback settings for the running server: %w", err)
 	}
-	started, err := os.ReadFile(filepath.Join(s.DataDir, startedConfName))
-	return errors.Is(err, os.ErrNotExist) || (err == nil && string(started) != s.rafikiConfBody())
+	if string(body) != s.fixedRafikiConfBody() {
+		return nil, fmt.Errorf("embedpg: %s does not match the generated fixed config; leaving the server running", conf)
+	}
+	mainConf, err := readRegularConf(filepath.Join(s.DataDir, "postgresql.conf"))
+	if err != nil {
+		return nil, fmt.Errorf("embedpg: cannot verify rollback settings for the running server: %w", err)
+	}
+	if !includesRafikiConf(mainConf) {
+		return nil, errors.New("embedpg: postgresql.conf does not include rafiki.conf; leaving the server running")
+	}
+	if err := writeConfFile(marker, body); err != nil {
+		return nil, fmt.Errorf("embedpg: preserving rollback settings for the running server: %w", err)
+	}
+	return body, nil
 }
 
 func (s Server) binaryChanged(running string) bool {
@@ -214,13 +244,14 @@ func (s Server) binaryChanged(running string) bool {
 }
 
 // replaceStale restarts a running server with the requested binary and settings
-// when RestartStale allows it; otherwise it only warns.
-func (s Server) replaceStale(ctx context.Context) error {
-	if !s.stale() {
-		return nil
-	}
+// when RestartStale allows it; otherwise it only warns. EnsureLocked has
+// already verified and retained the rollback copy under the lock.
+func (s Server) replaceStale(ctx context.Context, previous []byte) error {
 	from := s.runningBinary()
 	binaryChanged := s.binaryChanged(from)
+	if !binaryChanged && string(previous) == s.rafikiConfBody() {
+		return nil
+	}
 	if s.RestartStale == nil || !s.RestartStale() {
 		if s.Progress != nil {
 			if binaryChanged {
@@ -243,23 +274,19 @@ func (s Server) replaceStale(ctx context.Context) error {
 	if err := s.StopLocked(ctx); err != nil {
 		return err
 	}
-	return s.startWithRollback(ctx, true)
+	return s.startWithRollback(ctx, true, previous)
 }
 
 // startWithRollback is called with the lock held and the desired config already
 // written. A stopped server is only retried when the config differs, while a
 // replacement also retries after a binary-only change.
-func (s Server) startWithRollback(ctx context.Context, replacing bool) error {
+func (s Server) startWithRollback(ctx context.Context, replacing bool, previous []byte) error {
 	firstErr := s.start(ctx)
 	if firstErr == nil {
 		return nil
 	}
-	previous, err := os.ReadFile(filepath.Join(s.DataDir, startedConfName))
-	if errors.Is(err, os.ErrNotExist) {
+	if previous == nil {
 		return firstErr
-	}
-	if err != nil {
-		return errors.Join(firstErr, fmt.Errorf("embedpg: reading previous settings: %w", err))
 	}
 	// Physical restores may contain a started copy from another install. Do
 	// not put its socket path (or other different fixed settings) back.
@@ -662,6 +689,24 @@ func (s Server) fixedRafikiConfBody() string {
 		"shared_preload_libraries = 'pg_textsearch'\n"
 }
 
+// readRegularConf refuses symlinks and special files. Nonblocking open keeps
+// a misplaced named pipe from hanging Ensure while it holds the server lock.
+func readRegularConf(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return io.ReadAll(f)
+}
+
 // writeConfFile replaces a config atomically with a fresh 0600 file.
 func writeConfFile(path string, body []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
@@ -694,10 +739,8 @@ func (s Server) ensureInclude() error {
 	if err != nil {
 		return fmt.Errorf("embedpg: %w", err)
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		if strings.TrimSpace(line) == "include 'rafiki.conf'" {
-			return nil
-		}
+	if includesRafikiConf(b) {
+		return nil
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
@@ -709,6 +752,15 @@ func (s Server) ensureInclude() error {
 		return fmt.Errorf("embedpg: %w", errors.Join(werr, cerr))
 	}
 	return nil
+}
+
+func includesRafikiConf(body []byte) bool {
+	for line := range strings.SplitSeq(string(body), "\n") {
+		if strings.TrimSpace(line) == "include 'rafiki.conf'" {
+			return true
+		}
+	}
+	return false
 }
 
 // Status reports whether the server is running, WITHOUT starting it.

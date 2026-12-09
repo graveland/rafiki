@@ -147,11 +147,16 @@ or an embedded tuning change. The restart drops open database connections. A
 `rafikid` command run while the daemon is up warns instead of restarting the
 server. The generated `rafiki.conf` is not an operator config file; `rafikid`
 rewrites it and records the settings from each successful start separately in
-`rafiki.conf.started`. If a start with changed settings fails and the server
-is not running, `rafikid` can retry with the last successful configuration for
-this data directory. It still reports the original startup error and identifies
-an interrupted start separately from rejected settings. Correct rejected tuning
-before the next restart.
+`rafiki.conf.started`. On a running installation without this snapshot,
+`rafikid` first saves `rafiki.conf` only if it exactly matches the generated
+config without tuning and `postgresql.conf` already includes it. It does this
+even when restart is not permitted. If the rollback copy cannot be established
+or read, `rafikid` reports the problem and leaves the running server and its
+config unchanged. If a start with changed settings fails and the server is down,
+`rafikid` can retry with the saved configuration for this data directory. It
+still reports the original startup error and distinguishes an interrupted start
+from rejected settings. The retry does not roll back the PostgreSQL binary.
+Correct rejected tuning before the next restart.
 
 Its extensions are managed for you. Each time `rafikid` resolves the embedded
 database it installs `vector` and `pg_textsearch` if they are missing and brings an

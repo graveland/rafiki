@@ -163,11 +163,8 @@ func TestPrepareDataDir(t *testing.T) {
 	c.StrContains(string(rafiki), "listen_addresses = ''")
 }
 
-// Ensure must actually call prepareDataDir — the helper being correct is not the
-// same as the daemon running it. The binaries here are stubs: pg_ctl status
-// exits 0, so Ensure believes the server is already up and never starts one, and
-// bin/postgres exists, so nothing is downloaded. The data dir has to be short
-// enough for its socket path, so it does not come from t.TempDir().
+// Ensure must prepare an initialized but stopped cluster before starting it.
+// The short data directory fits the server socket path limit.
 func TestEnsurePreparesDataDir(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "epg")
 	if err != nil {
@@ -187,9 +184,11 @@ func TestEnsurePreparesDataDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(s.BinDir, "bin", "postgres"), nil, 0o755); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(s.BinDir, "bin", "pg_ctl"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
+	log := writeFakePgCtl(t, s, `case "$1" in
+status) exit 3 ;;
+start) grep -qx "include 'rafiki.conf'" "$6/postgresql.conf" && test -s "$6/rafiki.conf" ;;
+*) exit 99 ;;
+esac`)
 	if err := os.MkdirAll(s.DataDir, 0o700); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
@@ -205,6 +204,7 @@ func TestEnsurePreparesDataDir(t *testing.T) {
 	c := assert.NewCollecting(t)
 	c.NoError(err)
 	c.Eq(s.DSN(), dsn, "Ensure's DSN")
+	assertPgCtlVerbs(t, log, "status", "start")
 
 	body, err := os.ReadFile(conf)
 	c.NoError(err)
