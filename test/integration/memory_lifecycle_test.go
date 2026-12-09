@@ -3,23 +3,28 @@
 package integration_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
@@ -1223,9 +1228,93 @@ func TestMemoryLifecycleTaskRenameRestoreAsConsumed(t *testing.T) {
 	ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%v", err)
 }
 
+type lifecycleDownMigration struct {
+	version int
+	file    string
+}
+
+// Use the up files as the source of truth, like store.Migrate. Starting with
+// down files would silently omit the newest migration if its inverse is absent.
+func lifecycleDownMigrations(dir fs.FS, target int) ([]lifecycleDownMigration, error) {
+	entries, err := fs.ReadDir(dir, ".")
+	if err != nil {
+		return nil, err
+	}
+	files := make(map[string]fs.DirEntry, len(entries))
+	for _, entry := range entries {
+		files[entry.Name()] = entry
+	}
+	var chain []lifecycleDownMigration
+	for _, entry := range entries {
+		stem, up := strings.CutSuffix(entry.Name(), ".up.sql")
+		if !up {
+			continue
+		}
+		prefix, name, ok := strings.Cut(stem, "_")
+		version, err := strconv.Atoi(prefix)
+		if !entry.Type().IsRegular() || !ok || name == "" || err != nil {
+			return nil, fmt.Errorf("invalid up migration %q", entry.Name())
+		}
+		chain = append(chain, lifecycleDownMigration{version, stem + ".down.sql"})
+	}
+	slices.SortFunc(chain, func(a, b lifecycleDownMigration) int { return cmp.Compare(a.version, b.version) })
+	for i, m := range chain {
+		if m.version != i+1 {
+			return nil, fmt.Errorf("migration chain not contiguous: got version %d, want %d", m.version, i+1)
+		}
+	}
+	if len(chain) <= target {
+		return nil, fmt.Errorf("no migrations above rewind target %d", target)
+	}
+	tail := chain[target:]
+	for _, m := range tail {
+		if entry := files[m.file]; entry == nil || !entry.Type().IsRegular() {
+			return nil, fmt.Errorf("missing regular down migration %q", m.file)
+		}
+	}
+	slices.Reverse(tail)
+	return tail, nil
+}
+
+func TestLifecycleDownMigrations(t *testing.T) {
+	t.Run("numeric descending order from up chain", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		files := fstest.MapFS{
+			"0001_base.up.sql": {}, "0002_old.up.sql": {},
+			"3_recent.up.sql": {}, "3_recent.down.sql": {},
+			"0004_new.up.sql": {}, "0004_new.down.sql": {},
+			"0005_orphan.down.sql": {}, "README.md": {},
+		}
+		got, err := lifecycleDownMigrations(files, 2)
+		ck.NoError(err)
+		ck.Len(got, 2)
+		ck.Eq(lifecycleDownMigration{4, "0004_new.down.sql"}, got[0])
+		ck.Eq(lifecycleDownMigration{3, "3_recent.down.sql"}, got[1])
+	})
+	for _, tc := range []struct {
+		name, extra, want string
+	}{
+		{"missing inverse for head", "0003_new.up.sql", `missing regular down migration "0003_new.down.sql"`},
+		{"gap", "0004_new.up.sql", "got version 4, want 3"},
+		{"duplicate", "0002_duplicate.up.sql", "got version 2, want 3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := fstest.MapFS{"0001_base.up.sql": {}, "0002_recent.up.sql": {}, "0002_recent.down.sql": {}, tc.extra: {}}
+			_, err := lifecycleDownMigrations(files, 1)
+			ck := assert.NewAborting(t)
+			ck.True(err != nil, "invalid migration chain was accepted")
+			ck.StrContains(err.Error(), tc.want)
+		})
+	}
+}
+
 func TestMemoryLifecycleAdmissionPreflight(t *testing.T) {
 	ck := assert.NewAborting(t)
 	ctx := t.Context()
+	const legacyVersion = 83
+	migrationFiles := os.DirFS(filepath.Join(repoRoot, "pkg/store/migrations"))
+	downMigrations, err := lifecycleDownMigrations(migrationFiles, legacyVersion)
+	ck.NoError(err)
 	pool := lifecycleScratch(t)
 	ck.NoError(store.Migrate(ctx, pool))
 	owner, _ := createRecallUser(t, pool, "legacy-fixtures", false)
@@ -1242,49 +1331,72 @@ func TestMemoryLifecycleAdmissionPreflight(t *testing.T) {
 		max                                    int
 		v84, v85, pendingColumn, assigneeIndex bool
 	}
-	assertState := func(t *testing.T, want migrationState) {
-		t.Helper()
-		ck := assert.NewAborting(t)
+	checkState := func(db interface {
+		QueryRow(context.Context, string, ...any) pgx.Row
+	}, want migrationState) error {
 		var got migrationState
-		ck.NoError(pool.QueryRow(ctx, `SELECT max(version),
+		err := db.QueryRow(ctx, `SELECT max(version),
     EXISTS(SELECT 1 FROM public.rafiki_schema_migrations WHERE version=84),
     EXISTS(SELECT 1 FROM public.rafiki_schema_migrations WHERE version=85),
     EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='conversations' AND table_name='memory' AND column_name='pending_body'),
     to_regclass('conversations.tasks_unfinished_assignee_idx') IS NOT NULL
-  FROM public.rafiki_schema_migrations`).Scan(&got.max, &got.v84, &got.v85, &got.pendingColumn, &got.assigneeIndex))
-		ck.Eq(want, got, "migration state (max, versions 84/85, pending column, task index)")
+  FROM public.rafiki_schema_migrations`).Scan(&got.max, &got.v84, &got.v85, &got.pendingColumn, &got.assigneeIndex)
+		if err != nil {
+			return err
+		}
+		if got != want {
+			return fmt.Errorf("migration state (max, versions 84/85, pending column, task index): got %+v, want %+v", got, want)
+		}
+		return nil
 	}
-	legacy := migrationState{max: 83}
-	current := migrationState{max: 86, v84: true, v85: true, pendingColumn: true, assigneeIndex: true}
+	assertState := func(t *testing.T, want migrationState) {
+		t.Helper()
+		assert.NewAborting(t).NoError(checkState(pool, want))
+	}
+	legacy := migrationState{max: legacyVersion}
+	current := migrationState{max: downMigrations[0].version, v84: true, v85: true, pendingColumn: true, assigneeIndex: true}
 	// Recreate the contiguous legacy schema in reverse migration order, with
 	// no daemon/renderers ever started. Only this scratch fixture rewrites
 	// migration bookkeeping; a down file alone does not update it.
+	applyDown := func(t *testing.T, tx pgx.Tx, keepVersion int) {
+		t.Helper()
+		ck := assert.NewAborting(t)
+		for _, m := range downMigrations {
+			down, err := fs.ReadFile(migrationFiles, m.file)
+			ck.NoError(err, m.file)
+			_, err = tx.Exec(ctx, string(down))
+			ck.NoError(err, m.file)
+			if m.version == keepVersion {
+				continue
+			}
+			tag, err := tx.Exec(ctx, `DELETE FROM public.rafiki_schema_migrations WHERE version=$1`, m.version)
+			ck.NoError(err, m.file)
+			ck.Eq(int64(1), tag.RowsAffected(), m.file)
+		}
+	}
 	rewind := func(t *testing.T) {
 		t.Helper()
 		ck := assert.NewAborting(t)
 		tx, err := pool.Begin(ctx)
 		ck.NoError(err)
 		defer func() { _ = tx.Rollback(ctx) }()
-		for _, m := range []struct {
-			version int
-			file    string
-		}{
-			{86, "0086_memory_single_ltree_path.down.sql"},
-			{85, "0085_unfinished_task_assignees.down.sql"},
-			{84, "0084_memory_lifecycle.down.sql"},
-		} {
-			down, err := os.ReadFile(filepath.Join(repoRoot, "pkg/store/migrations", m.file))
-			ck.NoError(err)
-			_, err = tx.Exec(ctx, string(down))
-			ck.NoError(err)
-			tag, err := tx.Exec(ctx, `DELETE FROM public.rafiki_schema_migrations WHERE version=$1`, m.version)
-			ck.NoError(err)
-			ck.Eq(int64(1), tag.RowsAffected())
-		}
+		applyDown(t, tx, 0)
+		ck.NoError(checkState(tx, legacy))
 		ck.NoError(tx.Commit(ctx))
-		assertState(t, legacy)
 	}
 	assertState(t, current)
+	t.Run("rejects leftover migration version", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		tx, err := pool.Begin(ctx)
+		ck.NoError(err)
+		defer func() { _ = tx.Rollback(ctx) }()
+		applyDown(t, tx, current.max)
+		// With 84/85 and their schema objects gone, only the max-version
+		// check can detect the leftover bookkeeping row.
+		ck.NoError(checkState(tx, migrationState{max: current.max}))
+		err = checkState(tx, legacy)
+		ck.True(err != nil, "legacy state accepted with migration %d still recorded", current.max)
+	})
 	rewind(t)
 	for _, tc := range []struct {
 		path, name          string
