@@ -343,6 +343,10 @@ func restoreDumpArchive(ctx context.Context, configured, path string, noOwner bo
 	if err != nil {
 		return fmt.Errorf("rafikid db restore: %w", err)
 	}
+	inv, err := pgToolInvocation("rafikid db restore", pgRestore, "pg_restore", configured, dsn, nil, os.Environ())
+	if err != nil {
+		return err
+	}
 	// pg_restore needs the database named explicitly; the name rides argv, the
 	// connection does not.
 	database, err := restoreDatabaseName(configured)
@@ -393,23 +397,14 @@ func restoreDumpArchive(ctx context.Context, configured, path string, noOwner bo
 	// filename and not a flag.
 	args = append(args, "--", path)
 
-	inv, err := pgToolInvocation("rafikid db restore", pgRestore, "pg_restore", configured, dsn,
-		args, os.Environ())
-	if err != nil {
-		return err
-	}
-	fmt.Fprintln(stderr, inv.target)
-
-	// pg_restore's own stderr is passed straight through: a refusal such as an
-	// unsupported archive version is the only place it is explained. stdout stays
-	// clean, so a script's output is unaffected.
-	run := exec.CommandContext(ctx, inv.path, inv.argv[1:]...)
-	env, cleanup, err := inv.preparePGToolEnv()
+	// Pass through pg_restore's own diagnostic stderr; stdout stays clean.
+	run := exec.CommandContext(ctx, inv.path, args...)
+	cleanup, err := inv.attachPGToolEnv(run)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	run.Env = env
+	fmt.Fprintln(stderr, inv.target)
 	run.Stdout = io.Discard
 	run.Stderr = stderr
 	if rerr := run.Run(); rerr != nil {

@@ -3,16 +3,23 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
+	"io"
 	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -112,72 +119,128 @@ func TestDBCredentialsTLSClientBoundary(t *testing.T) {
 		for _, name := range []string{"psql", "pg_dump", "pg_restore"} {
 			inv, err := pgToolInvocation("test", "/unused", name, dsn, resolved, []string{"--version"},
 				[]string{"PGSSLPASSWORD=ambient-marker", "PGSERVICE=ambient-marker", "RAFIKI_DB=ambient-marker", "PATH=/bin"})
+			if runtime.GOOS != "linux" && tc.want != "" {
+				c.ErrorContains(err, "run the PostgreSQL client directly")
+				c.NotStrContains(err.Error(), "marker")
+				continue
+			}
 			c.NoError(err)
 			c.True(inv.sslPassword == tc.want)
-			c.EqDeep([]string{name, "--version"}, inv.argv)
 			c.NotStrContains(inv.target, "marker")
-			env, cleanup, err := inv.preparePGToolEnv()
+			cmd := exec.Command(inv.path, inv.argv[1:]...)
+			cleanup, err := inv.attachPGToolEnv(cmd)
 			c.NoError(err)
 			t.Cleanup(cleanup)
-			c.NotStrContains(strings.Join(env, "\n"), "ambient-marker")
-			c.NotStrContains(strings.Join(env, "\n"), "tls-marker")
-			path, set := envValue(env, "PGSERVICEFILE")
+			c.EqDeep([]string{"/unused", "--version"}, cmd.Args)
+			c.NotStrContains(strings.Join(cmd.Env, "\n"), "ambient-marker")
+			c.NotStrContains(strings.Join(cmd.Env, "\n"), "tls-marker")
+			path, set := envValue(cmd.Env, "PGSERVICEFILE")
 			c.Eq(tc.want != "", set)
 			if set {
-				st, err := os.Stat(path)
+				c.Eq("/proc/self/fd/3", path)
+				c.Eq(1, len(cmd.ExtraFiles))
+				st, err := cmd.ExtraFiles[0].Stat()
 				c.NoError(err)
 				c.Eq(os.FileMode(0o600), st.Mode().Perm())
-				data, err := os.ReadFile(path)
-				c.NoError(err)
-				c.True(string(data) == "[rafiki]\nsslpassword="+tc.want+"\n")
+				c.Eq(uint64(0), uint64(st.Sys().(*syscall.Stat_t).Nlink))
 				cleanup()
-				_, err = os.Stat(path)
-				c.True(os.IsNotExist(err))
 			}
 		}
 	}
+	cmd := new(exec.Cmd)
 	inv := pgToolInv{sslPassword: "tls-marker\nhost=wrong.example"}
-	_, _, err := inv.preparePGToolEnv()
+	_, err := inv.attachPGToolEnv(cmd)
 	c.Error(err)
 	c.NotStrContains(err.Error(), "tls-marker")
 	c.NotStrContains(err.Error(), "wrong.example")
+	c.Eq(0, len(cmd.ExtraFiles))
 }
 
-// PQconninfo reports settings after real libpq reads the generated file. A
-// scratch socket directory avoids contacting any database or external host.
+// Use the library ABI so the test needs a compiler and installed libpq, but
+// no development headers. Two opens in one exec cover libpq reconnects.
 func TestDBCredentialsRealLibpq(t *testing.T) {
-	flags, err := exec.Command("pkg-config", "--cflags", "--libs", "libpq").Output()
-	if err != nil {
-		t.Skip("libpq development files unavailable")
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux descriptor transport; macOS refusal is tested separately")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("C compiler unavailable")
 	}
 	c := assert.NewAborting(t)
 	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
 	source, bin := filepath.Join(dir, "probe.c"), filepath.Join(dir, "probe")
-	c.NoError(os.WriteFile(source, []byte(`#include <libpq-fe.h>
+	c.NoError(os.WriteFile(source, []byte(`#include <dlfcn.h>
+#include <stdlib.h>
 #include <string.h>
-int main(void) {
-  PGconn *conn = PQconnectStart("");
-  PQconninfoOption *options = PQconninfo(conn);
-  int match = 0;
-  for (PQconninfoOption *o = options; o && o->keyword; o++) {
-    if (o->val && strcmp(o->keyword,"sslpassword")==0 && strcmp(o->val," tls-probe =#\\'")==0) match |= 1;
-    if (o->val && strcmp(o->keyword,"password")==0 && strcmp(o->val,"login-probe")==0) match |= 2;
-    if (o->val && strcmp(o->keyword,"dbname")==0 && strcmp(o->val,"fixture")==0) match |= 4;
+#include <unistd.h>
+typedef struct { char *keyword, *envvar, *compiled, *val, *label, *dispchar; int dispsize; } Option;
+int main(int argc, char **argv) {
+  if (argc != 1 || getenv("PGSSLPASSWORD")) return 4;
+  void *lib = dlopen("libpq.so.5", RTLD_NOW);
+  if (!lib) return 77;
+  void *(*start)(const char *) = dlsym(lib, "PQconnectStart");
+  Option *(*info)(void *) = dlsym(lib, "PQconninfo");
+  void (*clear)(Option *) = dlsym(lib, "PQconninfoFree");
+  void (*finish)(void *) = dlsym(lib, "PQfinish");
+  if (!start || !info || !clear || !finish) return 3;
+  for (int i = 0; i < 2; ++i) {
+    void *conn = start("");
+    Option *options = info(conn);
+    int match = 0;
+    for (Option *o = options; o && o->keyword; o++) {
+      if (o->val && strcmp(o->keyword,"sslpassword")==0 && strcmp(o->val," tls-probe =#\\'")==0) match |= 1;
+      if (o->val && strcmp(o->keyword,"password")==0 && strcmp(o->val,"login-probe")==0) match |= 2;
+      if (o->val && strcmp(o->keyword,"dbname")==0 && strcmp(o->val,"fixture")==0) match |= 4;
+    }
+    clear(options);
+    finish(conn);
+    if (match != 7) return 2;
   }
-  PQconninfoFree(options);
-  PQfinish(conn);
-  return match == 7 ? 0 : 1;
+  if (write(1,"OK",2) != 2) return 5;
+  for (;;) pause();
 }`), 0o600))
-	args := append([]string{source, "-o", bin}, strings.Fields(string(flags))...)
-	out, err := exec.Command("cc", args...).CombinedOutput()
+	out, err := exec.Command("cc", source, "-o", bin, "-ldl").CombinedOutput()
 	c.NoError(err, "compile libpq probe: %s", out)
 	inv := pgToolInv{env: []string{"PGHOST=" + dir, "PGDATABASE=fixture", "PGPASSWORD=login-probe"}, sslPassword: ` tls-probe =#\'`}
-	env, cleanup, err := inv.preparePGToolEnv()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin)
+	cleanup, err := inv.attachPGToolEnv(cmd)
 	c.NoError(err)
 	defer cleanup()
-	cmd := exec.CommandContext(t.Context(), bin)
-	cmd.Env = env
-	c.NoError(cmd.Run(), "libpq must decode the two separate credentials and database")
+	output, err := cmd.StdoutPipe()
+	c.NoError(err)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	c.NoError(cmd.Start())
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	cleanup()
+	var status [2]byte
+	if _, err := io.ReadFull(output, status[:]); err != nil {
+		var exit *exec.ExitError
+		if errors.As(cmd.Wait(), &exit) && exit.ExitCode() == 77 {
+			t.Skip("libpq runtime unavailable")
+		}
+		t.Fatal("libpq did not read both credentials twice")
+	}
+	c.Eq("OK", string(status[:]))
+	childFD := "/proc/" + strconv.Itoa(cmd.Process.Pid) + "/fd/3"
+	st, err := os.Stat(childFD)
+	c.NoError(err)
+	c.Eq(uint64(0), uint64(st.Sys().(*syscall.Stat_t).Nlink))
+	c.NoError(cmd.Process.Kill())
+	c.Error(cmd.Wait())
+	_, err = os.Stat(childFD)
+	c.True(os.IsNotExist(err))
+	c.Eq("", stderr.String())
+	entries, err := os.ReadDir(dir)
+	c.NoError(err)
+	c.Eq(2, len(entries), "only the C probe fixture and binary exist after SIGKILL")
 }
 
 func TestDBCredentialsPgxEncryptedTLSKey(t *testing.T) {
@@ -216,35 +279,62 @@ func TestDBCredentialsPgxEncryptedTLSKey(t *testing.T) {
 	c.Eq("invalid PostgreSQL connection settings", err.Error())
 }
 
-func TestDBCredentialsPsqlExecCleansTemporaryServiceFile(t *testing.T) {
-	const marker = "tls-psql-marker"
-	privateDBCredentials(t, "", marker)
+func TestDBCredentialsPsqlExecUsesAnonymousService(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux descriptor transport; macOS refusal is tested separately")
+	}
+	privateDBCredentials(t, "", "tls-psql-marker")
 	t.Setenv("PGSERVICE", "")
 	dir := fakePsqlDir(t)
 	t.Setenv("PATH", dir+":/usr/bin:/bin")
-	path := filepath.Join(dir, "service-path")
-	t.Setenv("TEST_SERVICE_PATH", path)
 	c := assert.NewAborting(t)
 	c.NoError(os.WriteFile(filepath.Join(dir, "psql"), []byte(`#!/bin/sh
-printf '%s' "$PGSERVICEFILE" > "$TEST_SERVICE_PATH"
-[ "$PGSERVICE" = rafiki ] && [ -z "$PGSSLPASSWORD" ] && [ "$#" = 0 ] && grep -qx 'sslpassword=tls-psql-marker' "$PGSERVICEFILE"
+[ "$PGSERVICEFILE" = /proc/self/fd/3 ] && [ "$PGSERVICE" = rafiki ] && [ -z "$PGSSLPASSWORD" ] && [ "$#" = 0 ] && grep -qx 'sslpassword=tls-psql-marker' "$PGSERVICEFILE"
 `), 0o755))
 	root := newRootCmd()
 	root.SetArgs([]string{"db", "psql", "--db", "host=localhost user=alice dbname=app"})
 	c.NoError(root.ExecuteContext(t.Context()))
-	data, err := os.ReadFile(path)
-	c.NoError(err)
-	c.True(len(data) > 0)
-	_, err = os.Stat(string(data))
-	c.True(os.IsNotExist(err))
 }
 
-func assertTLSServiceFileCleaned(t *testing.T, log string) {
+func TestDBCredentialsMacOSRefusesBeforeStartingAnyLibpqClient(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS refusal")
+	}
+	const db = "host=localhost user=alice dbname=app"
+	privateDBCredentials(t, "", "tls-darwin-marker")
+	t.Setenv("PGSERVICE", "")
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("PATH", dir)
+	c := assert.NewAborting(t)
+	for _, name := range []string{"psql", "pg_dump", "pg_restore"} {
+		c.NoError(os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n: > \"$TMPDIR/launched\"\nexit 1\n"), 0o755))
+	}
+	var stderr bytes.Buffer
+	archive := writeBytes(t, filepath.Join(dir, "input.dump"), "PGDMP\x01\x0e\x00archive")
+	root := newRootCmd()
+	root.SetOut(&stderr)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"db", "psql", "--db", db})
+	for _, err := range []error{
+		root.ExecuteContext(t.Context()),
+		runBackup(t.Context(), db, filepath.Join(dir, "output.dump"), formatDump, false, &stderr),
+		runRestore(t.Context(), db, archive, true, false, &stderr),
+	} {
+		c.ErrorContains(err, "run this rafikid command on Linux")
+		c.ErrorContains(err, "run the PostgreSQL client directly")
+		c.NotStrContains(err.Error(), "tls-darwin-marker")
+	}
+	c.NotStrContains(stderr.String(), "tls-darwin-marker")
+	entries, err := os.ReadDir(dir)
+	c.NoError(err)
+	c.Eq(4, len(entries), "no client was executed and no TLS credential or export file was created")
+}
+
+func assertTLSServiceRead(t *testing.T, log string) {
 	t.Helper()
 	c := assert.NewAborting(t)
 	c.True(strings.Contains(log, "sslpassword=tls-client-marker\n"), "client read its TLS passphrase")
-	path, set := envValue(strings.Split(log, "\n"), "PGSERVICEFILE")
-	c.True(set)
-	_, err := os.Stat(path)
-	c.True(os.IsNotExist(err), "client's temporary service file was removed")
+	path, _ := envValue(strings.Split(log, "\n"), "PGSERVICEFILE")
+	c.Eq("/proc/self/fd/3", path)
 }

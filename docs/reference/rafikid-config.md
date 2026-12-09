@@ -101,11 +101,16 @@ environment, so do not supply database secrets to that invocation.
 Put an encrypted TLS private key's passphrase in `PGSSLPASSWORD` in the private
 `service.env`, not `sslpassword` in TOML. `psql`, `pg_dump`, and `pg_restore`
 receive the connection settings without adding secrets to their command lines.
-Because libpq does not read `PGSSLPASSWORD` directly, rafikid gives these clients
-a temporary 0600 service file with only the TLS key passphrase and removes it
-when the client exits. The passphrase must fit on one libpq service-file line,
-without line breaks or trailing whitespace. For DSNs that select an existing
-service by name, use libpq clients directly with that service.
+Because libpq does not read `PGSSLPASSWORD` directly, on Linux rafikid passes it
+through an anonymous in-memory service descriptor. There is no named file or
+disk fallback, even if the process is killed. Linux requires `memfd_create`
+and `/proc/self/fd`; the passphrase must fit on a single libpq service line
+without line breaks or trailing whitespace. On macOS these three rafikid
+commands refuse a TLS key passphrase before launching a client. Use the
+PostgreSQL client directly with your own service configuration or run the
+rafikid command on Linux. This restriction does not affect pgx connections
+made by rafikid. For DSNs that select an existing service by name, use libpq
+clients directly with that service.
 
 The memory-based embedded defaults fall back to `128MB` shared buffers and `4GB` effective cache
 size when the RAM probe fails.

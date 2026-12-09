@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 
@@ -175,7 +176,9 @@ func TestDbBackupPhysicalRefusesConfiguredDSN(t *testing.T) {
 // through PG* only, argv holds nothing the operator did not write, and the file
 // is where the command said it would be.
 func TestDbBackupDumpPutsConnectionInEnvNotArgv(t *testing.T) {
-	privateDBCredentials(t, "", "tls-client-marker")
+	if runtime.GOOS == "linux" {
+		privateDBCredentials(t, "", "tls-client-marker")
+	}
 	t.Setenv("PGSERVICE", "")
 	argvFile, envFile := fakePgDumpDir(t, "18.3")
 	stubServerMajor(t, 18)
@@ -218,7 +221,9 @@ func TestDbBackupDumpPutsConnectionInEnvNotArgv(t *testing.T) {
 	c.StrContains(stderr.String(), "format "+formatDump, "stderr must name the format, got: %s", stderr.String())
 	c.NotStrContains(stderr.String(), ".partial-", "stderr must not name the temporary file, got: %s", stderr.String())
 	c.NotStrContains(stderr.String(), "tls-client-marker")
-	assertTLSServiceFileCleaned(t, string(env))
+	if runtime.GOOS == "linux" {
+		assertTLSServiceRead(t, string(env))
+	}
 }
 
 // pg_dump cannot dump a server newer than itself: the refusal names both

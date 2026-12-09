@@ -11,7 +11,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -76,8 +78,8 @@ Everything after "--" is handed to psql unchanged.`,
 			if err != nil {
 				return err
 			}
-			fmt.Fprintln(os.Stderr, inv.target)
 			if inv.sslPassword == "" {
+				fmt.Fprintln(os.Stderr, inv.target)
 				return execProcess(inv.path, inv.argv, inv.env)
 			}
 			return runPsqlWithTLSPassword(cmd.Context(), inv)
@@ -261,6 +263,10 @@ func pgToolInvocation(prefix, path, name, configured, dsn string, args, environ 
 		env = append(env, envName+"="+kw[k])
 	}
 
+	if err := checkPGToolTLSPassword(kw["sslpassword"]); err != nil {
+		return pgToolInv{}, fmt.Errorf("%s: %w", prefix, err)
+	}
+
 	argv := make([]string, 0, len(args)+1)
 	argv = append(argv, name)
 	argv = append(argv, args...)
@@ -268,50 +274,61 @@ func pgToolInvocation(prefix, path, name, configured, dsn string, args, environ 
 	return pgToolInv{path: path, argv: argv, env: env, target: pgToolTarget(prefix, configured, kw), sslPassword: kw["sslpassword"]}, nil
 }
 
-// preparePGToolEnv gives libpq the TLS key passphrase via a private temporary
-// service file. libpq itself does not recognize PGSSLPASSWORD. The file contains
-// only sslpassword, so the invocation's other PG* settings remain authoritative.
-func (inv pgToolInv) preparePGToolEnv() ([]string, func(), error) {
-	if inv.sslPassword == "" {
-		return inv.env, func() {}, nil
+var errPGTLSRequiresLinux = errors.New("passing a PostgreSQL TLS key passphrase to libpq requires Linux; run this rafikid command on Linux or run the PostgreSQL client directly with your own service configuration")
+
+func checkPGToolTLSPassword(pw string) error {
+	if pw == "" {
+		return nil
+	}
+	if runtime.GOOS != "linux" {
+		return errPGTLSRequiresLinux
 	}
 	// libpq reads a 1024-byte line buffer and strips trailing ASCII whitespace.
-	const key = "sslpassword="
-	pw := inv.sslPassword
-	if strings.ContainsAny(pw, "\x00\r\n") || strings.TrimRight(pw, " \t\v\f") != pw || len(key)+len(pw)+1 >= 1023 {
-		return nil, nil, errors.New("TLS key passphrase cannot be represented in a libpq service file")
+	if strings.ContainsAny(pw, "\x00\r\n") || strings.TrimRight(pw, " \t\v\f") != pw || len("sslpassword=")+len(pw)+1 >= 1023 {
+		return errors.New("TLS key passphrase cannot be represented in a libpq service file")
 	}
-	f, err := os.CreateTemp("", "rafiki-libpq-*.conf") // 0600
-	if err != nil {
-		return nil, nil, fmt.Errorf("create private libpq service file: %w", err)
-	}
-	cleanup := func() { _ = os.Remove(f.Name()) }
-	_, writeErr := f.WriteString("[rafiki]\n" + key + pw + "\n")
-	if err := errors.Join(writeErr, f.Close()); err != nil {
-		cleanup()
-		return nil, nil, fmt.Errorf("write private libpq service file: %w", err)
-	}
-	return append(inv.env, "PGSERVICE=rafiki", "PGSERVICEFILE="+f.Name()), cleanup, nil
+	return nil
 }
 
-// With a service file, keep a parent to remove it when psql exits. Both
-// processes stay in the foreground group, so the terminal delivers Ctrl-C
-// directly to psql (which cancels its query rather than exiting).
+// attachPGToolEnv passes an anonymous service descriptor only to this client.
+// libpq reopens the procfs path for each connection, starting at offset zero.
+func (inv pgToolInv) attachPGToolEnv(cmd *exec.Cmd) (func(), error) {
+	cmd.Env = inv.env
+	if inv.sslPassword == "" {
+		return func() {}, nil
+	}
+	if err := checkPGToolTLSPassword(inv.sslPassword); err != nil {
+		return nil, err
+	}
+	f, err := openPGTLSService(inv.sslPassword)
+	if err != nil {
+		return nil, err
+	}
+	fd := strconv.Itoa(3 + len(cmd.ExtraFiles))
+	cmd.ExtraFiles = append(cmd.ExtraFiles, f)
+	cmd.Env = append(cmd.Env[:len(cmd.Env):len(cmd.Env)], "PGSERVICE=rafiki", "PGSERVICEFILE=/proc/self/fd/"+fd)
+	return func() { _ = f.Close() }, nil
+}
+
+// ExtraFiles hands the anonymous descriptor to psql without making it
+// inheritable in the parent. Both processes stay in the foreground group:
+// the terminal sends Ctrl-C directly to psql so it can cancel its query.
 func runPsqlWithTLSPassword(ctx context.Context, inv pgToolInv) error {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(signals)
-	env, cleanup, err := inv.preparePGToolEnv()
+	cmd := exec.CommandContext(ctx, inv.path, inv.argv[1:]...)
+	cleanup, err := inv.attachPGToolEnv(cmd)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	cmd := exec.CommandContext(ctx, inv.path, inv.argv[1:]...)
-	cmd.Env = env
+	fmt.Fprintln(os.Stderr, inv.target)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	cleanup() // Only psql needs the descriptor from here.
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	for {

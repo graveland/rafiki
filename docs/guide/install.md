@@ -125,8 +125,9 @@ for indexes that need a separate `REINDEX`.
 
 `rafikid db psql` opens `psql` on whatever `RAFIKI_DB` names, the embedded
 database included, printing the target first (because `service.env` may name a
-remote database); the connection reaches the client in `PG*` environment
-variables, never on its command line. `rafiki db …` forwards to it for a local
+remote database); rafikid passes connection settings without adding secrets
+to the client command line. [TLS key passphrase handoff](../reference/rafikid-config.md#database)
+for `psql`, `pg_dump`, and `pg_restore` is Linux-only. `rafiki db …` forwards to it for a local
 profile and refuses one whose daemon is on another machine — the database lives
 on the daemon's host, so run it there. That check is about where the DAEMON is,
 not the database: `rafikid` resolves `RAFIKI_DB` on its own host (its

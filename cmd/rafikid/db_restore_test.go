@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -932,7 +933,9 @@ func waitForPath(t *testing.T, path string, within time.Duration) {
 // command documents — --single-transaction included, which is what makes a failed
 // restore leave the database as it was.
 func TestRestoreDumpPutsArchiveInArgvNotTheDSN(t *testing.T) {
-	privateDBCredentials(t, "", "tls-client-marker")
+	if runtime.GOOS == "linux" {
+		privateDBCredentials(t, "", "tls-client-marker")
+	}
 	t.Setenv("PGSERVICE", "")
 	c := assert.NewAborting(t)
 	argvFile, envFile := fakePgRestoreDir(t)
@@ -970,7 +973,9 @@ func TestRestoreDumpPutsArchiveInArgvNotTheDSN(t *testing.T) {
 	c.StrContains(stderr.String(), "format "+formatDump, "the report must name the format, got: %s", stderr.String())
 	c.NotStrContains(stderr.String(), "s3cret", "the report must not echo the DSN, got: %s", stderr.String())
 	c.NotStrContains(stderr.String(), "tls-client-marker")
-	assertTLSServiceFileCleaned(t, string(env))
+	if runtime.GOOS == "linux" {
+		assertTLSServiceRead(t, string(env))
+	}
 }
 
 // A restore of a REMOTE database with no pg_restore on PATH refuses in a
