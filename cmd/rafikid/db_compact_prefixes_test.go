@@ -652,11 +652,14 @@ func TestCompactPrefixesSparseGenericPlanBoundsUpdateProbes(t *testing.T) {
 		c.Eq(1, len(result))
 		// The lock-selection scan witnesses that EXPLAIN reports real probe
 		// counts. Bound the combined work without pinning the final join type.
-		lockProbes := result[0].Plan.targetProbes(t, "t_1")
+		lockProbes, err := result[0].Plan.targetProbes("t_1")
+		c.NoError(err)
 		if lockProbes < batch {
 			t.Fatalf("lock-selection Index Searches: %d, want at least %d", lockProbes, batch)
 		}
-		probes := lockProbes + result[0].Plan.targetProbes(t, "t")
+		updateProbes, err := result[0].Plan.targetProbes("t")
+		c.NoError(err)
+		probes := lockProbes + updateProbes
 		t.Logf("generic plans: %d, custom plans: %d, lock probes: %d, total target probes: %d", genericPlans, customPlans, lockProbes, probes)
 		c.Eq(true, probes <= 2*batch, fmt.Sprintf("target probes: %d, bound: %d", probes, 2*batch))
 		var converted int
@@ -673,19 +676,67 @@ type compactExplainNode struct {
 	Plans         []compactExplainNode
 }
 
-func (p compactExplainNode) targetProbes(t *testing.T, alias string) int {
-	t.Helper()
+func (p compactExplainNode) targetProbes(alias string) (int, error) {
 	n := 0
-	if p.Alias == alias && (p.NodeType == "Index Scan" || p.NodeType == "Index Only Scan") {
-		if p.IndexSearches == nil {
-			t.Fatalf("EXPLAIN %s on %s did not report Index Searches", p.NodeType, alias)
+	if p.Alias == alias {
+		switch p.NodeType {
+		case "Bitmap Heap Scan":
+			// The heap scan names the relation, but the bitmap index nodes
+			// reporting Index Searches have no Alias. Refuse this shape
+			// rather than silently treating its searches as zero.
+			return 0, fmt.Errorf("EXPLAIN Bitmap Heap Scan on %s: cannot bound target Index Searches", alias)
+		case "Index Scan", "Index Only Scan":
+			if p.IndexSearches == nil {
+				return 0, fmt.Errorf("EXPLAIN %s on %s did not report Index Searches", p.NodeType, alias)
+			}
+			n = *p.IndexSearches
 		}
-		n = *p.IndexSearches
 	}
 	for _, child := range p.Plans {
-		n += child.targetProbes(t, alias)
+		probes, err := child.targetProbes(alias)
+		if err != nil {
+			return 0, err
+		}
+		n += probes
 	}
-	return n
+	return n, nil
+}
+
+func TestCompactPrefixesExplainTargetProbes(t *testing.T) {
+	const bitmapScan = `{"Node Type":"Bitmap Heap Scan","Alias":%q,"Plans":[
+		{"Node Type":"BitmapAnd","Plans":[
+			{"Node Type":"Bitmap Index Scan","Index Searches":10000},
+			{"Node Type":"Bitmap Index Scan","Index Searches":10000}
+		]}
+	]}`
+	for _, tc := range []struct {
+		name, alias, scan, wantErr string
+		wantProbes                 int
+	}{
+		{"update bitmap", "t", fmt.Sprintf(bitmapScan, "t"), "EXPLAIN Bitmap Heap Scan on t: cannot bound target Index Searches", 0},
+		{"lock bitmap", "t_1", fmt.Sprintf(bitmapScan, "t_1"), "EXPLAIN Bitmap Heap Scan on t_1: cannot bound target Index Searches", 0},
+		{"predecessor bitmap", "t", fmt.Sprintf(bitmapScan, "p"), "", 200},
+		{"index only", "t", `{"Node Type":"Index Only Scan","Alias":"t","Index Searches":1}`, "", 201},
+		{"missing searches", "t", `{"Node Type":"Index Scan","Alias":"t"}`, "EXPLAIN Index Scan on t did not report Index Searches", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			var node compactExplainNode
+			c.NoError(json.Unmarshal([]byte(fmt.Sprintf(`{"Node Type":"ModifyTable","Alias":"t","Plans":[
+				{"Node Type":"Nested Loop","Plans":[{"Node Type":"Index Scan","Alias":%q,"Index Searches":200},%s]}
+			]}`, tc.alias, tc.scan)), &node))
+			probes, err := node.targetProbes(tc.alias)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("targetProbes counted %d probes, want error: %s", probes, tc.wantErr)
+				}
+				c.Eq(tc.wantErr, err.Error())
+				return
+			}
+			c.NoError(err)
+			c.Eq(tc.wantProbes, probes)
+		})
+	}
 }
 
 func TestCompactPrefixesReportsCumulativeProgress(t *testing.T) {
