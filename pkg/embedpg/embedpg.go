@@ -137,10 +137,13 @@ func (s Server) Ensure(ctx context.Context) (string, error) {
 // EnsureForUse makes the cluster ready and claims it before releasing Lock.
 // Hold the returned release function until the last database connection closes.
 // The claim blocks automatic restarts, not explicit physical maintenance.
+//
+// Lock waits only on ctx, like Ensure: another holder can keep it for minutes
+// (a stale restart, the first binary download, a physical backup or restore
+// copy), and that holder is making progress, so a fixed deadline here would
+// fail a daemon or CLI start that only needed to wait.
 func (s Server) EnsureForUse(ctx context.Context) (release func(), err error) {
-	lockCtx, cancel := context.WithTimeout(ctx, useLockTimeout)
-	unlock, err := s.Lock(lockCtx)
-	cancel()
+	unlock, err := s.Lock(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -159,8 +162,6 @@ func (s Server) EnsureForUse(ctx context.Context) (release func(), err error) {
 	var once sync.Once
 	return func() { once.Do(func() { _ = claim.Close() }) }, nil
 }
-
-const useLockTimeout = 30 * time.Second
 
 func (s Server) openUseLock() (*os.File, error) {
 	claim, err := os.OpenFile(s.LockPath+".use", os.O_CREATE|os.O_RDWR, 0o600)
