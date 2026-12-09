@@ -44,7 +44,7 @@ func seedBound(t *testing.T, r *claudeDeliveryRegistry, childID, responseID stri
 func echo(t *testing.T, r *claudeDeliveryRegistry, childID string, gen uint64, d claudeDelivery) {
 	t.Helper()
 	u := "u-" + childID + "-" + d.rowID
-	if _, ok := r.register(childID, u, d.rowID, d.text, d.sentAttachments()); !ok {
+	if _, ok := r.register(childID, u, d.rowID, d.text, d.sentAttachments(), false); !ok {
 		t.Fatalf("register(%s, %s): no live launch", childID, d.rowID)
 	}
 	if _, _, ok := r.take(childID, gen, u); !ok {
@@ -474,9 +474,9 @@ func TestOutstandingIsWhatNoRequestCarried(t *testing.T) {
 	img := []inbox.Attachment{{MediaType: "image/png", Data: []byte{1}}}
 	echo(t, &r, "c_1", gen, claudeDelivery{rowID: "row-echoed", text: "echoed", attachments: img})
 	// written, never echoed; uuids sort by send time.
-	_, ok := r.register("c_1", "0002", "row-late", "late", nil)
+	_, ok := r.register("c_1", "0002", "row-late", "late", nil, false)
 	ck.True(ok, "register late")
-	_, ok = r.register("c_1", "0001", "row-early", "early", nil)
+	_, ok = r.register("c_1", "0001", "row-early", "early", nil, false)
 	ck.True(ok, "register early")
 
 	r.mu.Lock()
@@ -499,11 +499,11 @@ func TestAbortCarriesWhatTheLaunchTeardownRetires(t *testing.T) {
 	inst := &child.Child{}
 	gen := r.beginLaunch("c_1")
 	r.attach(inst, gen)
-	_, ok := r.register("c_1", "u1", "row-1", "first", nil)
+	_, ok := r.register("c_1", "u1", "row-1", "first", nil, false)
 	ck.True(ok, "register")
 
 	r.beginAbort("c_1")
-	_, ok = r.register("c_1", "u2", "row-2", "second, while dying", nil)
+	_, ok = r.register("c_1", "u2", "row-2", "second, while dying", nil, false)
 	ck.True(ok, "register while aborting")
 	r.endLaunch("c_1", inst)
 
@@ -519,7 +519,7 @@ func TestExitWithoutAnAbortCarriesNothing(t *testing.T) {
 	var r claudeDeliveryRegistry
 	inst := &child.Child{}
 	r.attach(inst, r.beginLaunch("c_1"))
-	_, ok := r.register("c_1", "u1", "row-1", "lost with the process", nil)
+	_, ok := r.register("c_1", "u1", "row-1", "lost with the process", nil, false)
 	ck.True(ok, "register")
 	r.endLaunch("c_1", inst)
 	ck.Eq(0, len(r.takeCarried("c_1")), "an ordinary exit must not queue a resend for the next launch")
@@ -532,7 +532,7 @@ func TestCancelledAbortDoesNotLeaveTheTeardownCarrying(t *testing.T) {
 	r.attach(inst, r.beginLaunch("c_1"))
 	r.beginAbort("c_1")
 	r.cancelAbort("c_1")
-	_, ok := r.register("c_1", "u1", "row-1", "x", nil)
+	_, ok := r.register("c_1", "u1", "row-1", "x", nil, false)
 	ck.True(ok, "register")
 	r.endLaunch("c_1", inst)
 	ck.Eq(0, len(r.takeCarried("c_1")), "a cancelled abort must not arm the next exit")

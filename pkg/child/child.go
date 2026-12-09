@@ -107,6 +107,8 @@ type SpawnSpec struct {
 	// question (a stale replay from a previous launch must publish nothing).
 	// Nil wherever a child has no acknowledgement to report.
 	OnUserReplay func(deliveryUUID string)
+	// OnClaudeReset claims the named clear delivery in this launch.
+	OnClaudeReset func(deliveryUUID, oldSession string) bool
 
 	// OnAssistantMessage fires with the message id of every MAIN-THREAD
 	// assistant frame (the provider's GatedMessageID: subagent frames and
@@ -122,7 +124,7 @@ type SpawnSpec struct {
 	OnAssistantMessage func(messageID string)
 
 	// OnScriptOutput, when non-nil, receives one raw chunk of a SCRIPT child's
-	// output: the "stdout" chunks come from handleFrame's script_output
+	// output: the "stdout" chunks come from applyParsedFrame's script_output
 	// ParsedEvents, the "stderr" chunks are split out of the stderr drain (a
 	// stream the protocol providers never parse). terminated reports whether
 	// the chunk ended at a line boundary: true for a full line (the receiver
@@ -343,6 +345,8 @@ type Child struct {
 	onMeta                      func(SnifferMetadata)
 	onSubagent                  func(SubagentObservation)
 	onUserReplay                func(string)
+	onClaudeReset               func(string, string) bool
+	claudeClear                 claudeClearSequence // stdout goroutine only
 	onAssistantMsg              func(string)
 	onScriptOutput              func(stream, line string, terminated bool)
 	// preShutdownStatus is the status before BeginShutdown was called, captured
@@ -466,6 +470,7 @@ func Spawn(ctx context.Context, spec SpawnSpec) (*Child, error) {
 		onMeta:                      spec.OnMeta,
 		onSubagent:                  spec.OnSubagent,
 		onUserReplay:                spec.OnUserReplay,
+		onClaudeReset:               spec.OnClaudeReset,
 		onAssistantMsg:              spec.OnAssistantMessage,
 		onScriptOutput:              spec.OnScriptOutput,
 		transitionCh:                make(chan struct{}, 1),
@@ -771,6 +776,7 @@ func (c *Child) resetProviderIfDue() {
 	type stateResettable interface {
 		ResetState()
 	}
+	c.claudeClear = claudeClearSequence{}
 	if rs, ok := c.provider.(stateResettable); ok {
 		rs.ResetState()
 	}
@@ -969,6 +975,10 @@ func (c *Child) readStdout() {
 		if !isMessageUpdate(line) {
 			c.ring.Append(line, ts)
 		}
+		parsed := c.provider.Parse(line)
+		if c.onClaudeReset != nil && !c.observeClaudeClear(line, &parsed) {
+			continue
+		}
 		// Optional provider capability: only the claude provider produces
 		// subagent frames, so this is an interface assertion rather than a
 		// method on Provider, which IdentityProvider would have to stub.
@@ -998,7 +1008,7 @@ func (c *Child) readStdout() {
 				c.emitNative(ev)
 			}
 		}
-		c.handleFrame(line)
+		c.applyParsedFrame(parsed)
 	}
 
 	// Reap the process and record its exit status.
@@ -1056,16 +1066,13 @@ func frameType(line []byte) string {
 	return hdr.Type
 }
 
-// handleFrame routes one stdout line through the child's ProtocolProvider and
-// applies the normalized result to the state machine + sniffed metadata. Called
+// applyParsedFrame applies normalized state and sniffed metadata. Called
 // exclusively from the readStdout goroutine.
 //
 // A user_replay event is the one thing here that is NOT applied to the state
 // machine: it is a delivery acknowledgement, handed straight to OnUserReplay
 // after metaMu is dropped.
-func (c *Child) handleFrame(line []byte) {
-	res := c.provider.Parse(line)
-
+func (c *Child) applyParsedFrame(res ParseResult) {
 	var sniffed *SnifferMetadata
 
 	c.metaMu.Lock()

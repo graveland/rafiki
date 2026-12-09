@@ -127,9 +127,11 @@ across turns and exits only when stdin is closed (Shutdown) — matching pi.
   (session A), hook_started, hook_response, init(session B), result(success, empty),
   init(session B), assistant(thinking), assistant(text "two"), result(success).
   22 lines. Captured 2026-10-09 from Claude Code **2.1.290**. Records that a
-  `/clear` changes the session id (A → B) and that `conversation_reset` is ignored
-  by `BusFrames` (its `default:` case). The fixture is scrubbed the same way as the
-  other two; it is a record for replay, not yet wired into a test.
+  `/clear` changes the session id (A → B); the reset carries the old session ID
+  and the user message UUID. The empty result comes without an assistant frame.
+  `TestClaudeClearCapturedState` replays the scrubbed fixture; the mounted
+  `TestSlashClearCapturedReplay` substitutes only the generated wire input UUID
+  and runs the frame sequence through both process transports.
 
 ## Plan refinements surfaced by this capture (apply during implementation)
 

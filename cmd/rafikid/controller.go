@@ -168,18 +168,8 @@ type Controller struct {
 	// child is relaunched.
 	sessionIDEnded sync.Map
 
-	// sessionIDMu serializes refuseClaudeSessionIDChange. The OnMeta hook and
-	// monitorChild both report the same system/init, and the store-holds check,
-	// the /clear arm adoption and the store Update must run as one critical
-	// section — otherwise the second report can pass the check before the first
-	// writes the adopted id, then end a child whose /clear was just accepted.
+	// sessionIDMu serializes the store check and clear adoption.
 	sessionIDMu sync.Mutex
-
-	// clearExpected holds the ids of children whose process is about to change
-	// session id on purpose, because a /clear was accepted for them. The next
-	// id such a child reports is adopted rather than treated as a change.
-	// activateLiveChild clears the entry, so a relaunch inherits no arm.
-	clearExpected sync.Map
 
 	// clearMarker flags a child's main conversation for capture when a /clear
 	// is accepted. Nil when there is no database (the same pool gate as
@@ -1230,7 +1220,7 @@ func (c *Controller) childHooks(childID string) (func(*rafikiv1.Event), func(chi
 		}); err != nil {
 			return
 		}
-		if c.refuseClaudeSessionIDChange(childID, held, md.SessionID) {
+		if c.refuseClaudeSessionIDChange(childID, held, md.SessionID, md.ClearFrom) {
 			return
 		}
 		if !changed {
@@ -1279,6 +1269,7 @@ func (c *Controller) installChildHooks(spec *child.SpawnSpec, kind string) (clau
 		// a delivery registers can only ever agree on one generation.
 		claudeGen = c.claudeDeliveries.beginLaunch(spec.ChildID)
 		spec.OnUserReplay = c.claudeReplayHook(spec.ChildID, claudeGen)
+		spec.OnClaudeReset = c.claudeResetHook(spec.ChildID, claudeGen)
 		spec.OnAssistantMessage = c.claudeAssistantHook(spec.ChildID, claudeGen)
 	}
 	return claudeGen
@@ -3079,7 +3070,6 @@ func (c *Controller) activateLiveChild(
 	forkSession string,
 ) (protocol.SpawnResponseData, error) {
 	c.sessionIDEnded.Delete(childID)
-	c.clearExpected.Delete(childID)
 	if baseSnap != nil {
 		c.fleet.launch(spawnKindLabel(baseSnap.Kind))
 	} else {
@@ -5296,11 +5286,13 @@ func (c *Controller) monitorChild(childID string, ch *child.Child) {
 	lastKnownSessionID := ""
 	lastKnownSessionFile := ""
 	slashSynced := false
+	claudeChild := false
 	if snap, ok := c.st.Get(childID); ok {
 		lastKnownName = snap.Name
 		lastKnownModel = joinModel(snap.Provider, snap.Model)
 		lastKnownSessionID = snap.SessionID
 		lastKnownSessionFile = snap.SessionFile
+		claudeChild = snap.Kind == protocol.KindClaude
 	}
 
 	for {
@@ -5340,21 +5332,10 @@ func (c *Controller) monitorChild(childID string, ch *child.Child) {
 				lastKnownModel = md.Model
 			}
 
-			// Sync session id / file once they appear. For ReadyOnSpawn children
-			// (claude) the process is silent until prompted, so these are unknown
-			// at spawn and only surface on the first turn's init; without this the
-			// store would keep the empty session id captured at activate time and
-			// resume could not re-attach.
-			//
-			// A claude child already holding an id is a different case: the id
-			// it reports now naming another session means the process started a
-			// new conversation under this child. That ends the child rather
-			// than overwriting the id, so the row keeps pointing at the
-			// original conversation and a resume goes back to it.
-			if md.SessionID != "" && md.SessionID != lastKnownSessionID && c.refuseClaudeSessionIDChange(childID, lastKnownSessionID, md.SessionID) {
-				// Neither id nor file is synced from a process being ended.
-			} else if (md.SessionID != "" && md.SessionID != lastKnownSessionID) ||
-				(md.SessionFile != "" && md.SessionFile != lastKnownSessionFile) {
+			// Claude session metadata is consumed in stdout order by OnMeta.
+			// A sampled older id could race a verified reset and undo it.
+			if !claudeChild && ((md.SessionID != "" && md.SessionID != lastKnownSessionID) ||
+				(md.SessionFile != "" && md.SessionFile != lastKnownSessionFile)) {
 				c.handleSessionMetaChange(childID, md.SessionID, md.SessionFile)
 				lastKnownSessionID = md.SessionID
 				lastKnownSessionFile = md.SessionFile
@@ -5562,17 +5543,10 @@ func (c *Controller) handleModelChange(childID, modelStr string) {
 	}
 }
 
-// refuseClaudeSessionIDChange reports whether reported is a CHANGE of the
-// session id a claude child already holds, and if so ends the child (once per
-// launch). A claude child whose /clear was accepted adopts the next id it
-// reports, once, and any other id change ends the child. Every other kind has
-// none, and a child holding no id yet simply adopts its first one — so only a
-// claude child with a held id can trip it. Callers must not store a refused id.
-//
-// Serialized by sessionIDMu: the two call sites (the OnMeta hook and
-// monitorChild) both report the same system/init, and the store-holds check,
-// the arm adoption and the store Update must be atomic together.
-func (c *Controller) refuseClaudeSessionIDChange(childID, held, reported string) bool {
+// refuseClaudeSessionIDChange accepts a changed id only when this init carries
+// a correlated reset from the currently recorded session. Unwitnessed changes
+// end the child without replacing the token needed to resume it.
+func (c *Controller) refuseClaudeSessionIDChange(childID, held, reported, clearFrom string) bool {
 	if held == "" || reported == "" || held == reported {
 		return false
 	}
@@ -5583,14 +5557,11 @@ func (c *Controller) refuseClaudeSessionIDChange(childID, held, reported string)
 	if !ok || snap.Kind != protocol.KindClaude {
 		return false
 	}
-	// The other call site already adopted reported: its `held` is stale, but
-	// the store now carries the reported id, so this is not a change.
+	// A duplicate report of the stored id is not a change.
 	if snap.SessionID == reported {
 		return false
 	}
-	// A /clear was accepted for this child, so the next id it reports is the
-	// intentional one. Adopt it once and persist it.
-	if _, armed := c.clearExpected.LoadAndDelete(childID); armed {
+	if clearFrom != "" && snap.SessionID == clearFrom {
 		_ = c.st.Update(childID, func(s *childstore.Session) { s.SessionID = reported })
 		if err := c.writeRecord(childID); err != nil {
 			slog.Warn("write state record (after /clear session id)", "childId", childID, "error", err)

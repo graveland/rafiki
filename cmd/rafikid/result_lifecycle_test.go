@@ -160,23 +160,28 @@ func TestResultSurvivesManualCompaction(t *testing.T) {
 }
 
 func TestResultSurvivesClearWithoutNotifyingSpawner(t *testing.T) {
-	ck := assert.NewAborting(t)
-	c, _, clk, cap := prResultFixture(t)
-	prInsertChild(t, c, "c_fundi", protocol.KindFundi)
-	const result = `{"unread":true}`
-	ck.NoError(c.st.Update("c_fundi", func(s *childstore.Session) {
-		s.Result = result
-		s.PendingQuestion = "unanswered"
-		s.LastTurnError = "previous failure"
-	}))
+	for _, kind := range []string{protocol.KindFundi, protocol.KindClaude} {
+		t.Run(kind, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			c, _, clk, cap := prResultFixture(t)
+			const id = "c_clear"
+			prInsertChild(t, c, id, kind)
+			const result = `{"unread":true}`
+			ck.NoError(c.st.Update(id, func(s *childstore.Session) {
+				s.Result = result
+				s.PendingQuestion = "unanswered"
+				s.LastTurnError = "previous failure"
+			}))
 
-	c.handleStatusChange("c_fundi", protocol.StatusMaintenance, protocol.StatusIdle)
-	c.handleStatusChange("c_fundi", protocol.StatusIdle, protocol.StatusMaintenance)
-	clk.Advance(6 * time.Second)
+			c.handleStatusChange(id, protocol.StatusMaintenance, protocol.StatusIdle)
+			c.handleStatusChange(id, protocol.StatusIdle, protocol.StatusMaintenance)
+			clk.Advance(6 * time.Second)
 
-	snap, _ := c.st.Get("c_fundi")
-	ck.Eq(result, snap.Result)
-	ck.Eq("unanswered", snap.PendingQuestion)
-	ck.Eq("previous failure", snap.LastTurnError)
-	ck.Empty(cap.batches(), "clear does not send a turn-end notification")
+			snap, _ := c.st.Get(id)
+			ck.Eq(result, snap.Result)
+			ck.Eq("unanswered", snap.PendingQuestion)
+			ck.Eq("previous failure", snap.LastTurnError)
+			ck.Empty(cap.batches(), "clear does not send a turn-end notification")
+		})
+	}
 }

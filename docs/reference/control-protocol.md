@@ -352,8 +352,8 @@ settlement semantics do not guarantee a newly idle recipient has picked it up.
 
 `message_delivered` is a durable event with one field: `message_id`, the INBOX
 ROW id the client sent — the same id `SendResponse.message_id` returned when
-the prompt was accepted. It says the child's harness took that message into a
-turn. It is a receipt, not a result:
+the prompt was accepted. It says the child's harness took the message into a
+turn or began a correlated Claude `/clear`. It is a receipt, not a result:
 
 - **Not proof the model read it**, and **not a durability guarantee for the
   message**. A crash between the receipt and the turn it announced loses that
@@ -3385,7 +3385,7 @@ regardless.
 
 | command | claude | fundi | script |
 |---|---|---|---|
-| `/clear` | mark the conversation and arm the session-id guard, then forward the text as a user message | queue the text; the engine appends a `clear` root through `conv.Handle.Append` (fresh working set, no horizon), then rebuilds the system prompt from the workspace's current instruction files and skills | `InvalidArgument` |
+| `/clear` | mark the capture boundary and queue the text as a user message | queue the text; the engine appends a `clear` root through `conv.Handle.Append` (fresh working set, no horizon), then rebuilds the system prompt from the workspace's current instruction files and skills | `InvalidArgument` |
 | `/compact [text]` | forward the text as a user message | queue the text; the engine runs a manual compaction (`text` = extra summary instructions) | `InvalidArgument` |
 | `/exit` | `Kill` | `Kill` | `Kill` |
 | `/model <id>` | restart the process on `<id>` with `--resume` (same child id and session); queues nothing | `InvalidArgument` (the cockpit forks instead) | `InvalidArgument` |
@@ -3398,15 +3398,14 @@ names the queued row. Fundi `/clear` reports `maintenance` while it executes.
 A fundi `/compact` that returns before the summary attempt reports a brief
 `maintenance` → `idle` pair; an attempted summary instead reports its usual
 `compacting` → `idle` pair. Neither pair is a model turn or a success receipt.
-Claude slash-command settlement depends on the child process's events. The
-`/clear` integration fake emits a new session init and an assistant frame but
-no terminal `result`, so it remains `streaming`; the test verifies session
-adoption, not settlement. This fixture does not establish what real Claude
-Code emits. If a real binary behaves similarly, the child can remain displayed
-as working and continue to generate working-state heartbeats (where enabled)
-until another transition. A bounded SDK wait limits the caller's wait, not
-that daemon state. Confirming the behavior requires real stream-json stdout,
-not just proxy traffic.
+Claude `/clear` also stays queued. It reports `maintenance` → `idle` after
+Claude reports `conversation_reset` naming the queued input UUID and old
+session, `system/init` naming the new session, and a matching empty zero-turn
+success result. The return from `Send`, the reset receipt, and the init alone
+are not completion. The sequence is replayed from `clear_reset.jsonl` through
+both local and Daraja launches. A binary that omits this evidence does not get
+an inferred completion; use a bounded wait. SDK wait observes child status,
+not completion of a specific row if other work is concurrently settling.
 
 `/model` is an operator command: a child credential is refused
 (`permission_denied`), so an agent cannot move a conversation to another model.
@@ -3440,10 +3439,12 @@ keeps every spawn-time section) and installs the result with
 abortable like `/compact`'s summary call. A failed or aborted refresh is
 reported and keeps the previous prompt; it never fails the clear.
 
-`/clear` on a claude child marks the child's main conversation
-(`conversation.clear_pending`, migration 0049) and arms the session-id guard for
-one intentional change (`Controller.clearExpected`); the guard and capture's
-boundary are in the daemon-state-and-recovery skill.
+`/clear` on a claude child marks `conversation.clear_pending` (migration 0049)
+before forwarding, so the next request can reach capture without racing stdout.
+That flag does not authorize a session change. Only a reset claimed against a
+current launch's queued clear permits the new init to replace the saved session
+id. The reset publishes `message_delivered` once, without linking the row to
+the next model request. Ordinary Claude deliveries still use their replay echo.
 
 Because the command layer sits inside `Controller.Send`, a spawn's initial
 `prompt` is classified too: `agent_spawn` with `prompt: "/exit"` kills the child

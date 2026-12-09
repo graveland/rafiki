@@ -53,14 +53,14 @@ func (c *Controller) handleSlashCommand(ctx context.Context, in inbox.Inbound) (
 			// id to adopt and no capture boundary to flag.
 			return false, nil
 		}
-		// Mark first, arm second: a failed mark must leave nothing armed, or
-		// the next unrelated session id change would be adopted as a clear.
+		// Preserve the capture boundary before forwarding: the next request
+		// may reach the proxy before this process drains Claude stdout. This
+		// flag does not authorize a session change or complete the command.
 		if c.clearMarker != nil {
 			if err := c.clearMarker.MarkClearPending(ctx, in.ChildID); err != nil {
 				return false, err
 			}
 		}
-		c.clearExpected.Store(in.ChildID, struct{}{})
 		return false, nil
 	case slashcmd.Model:
 		return true, c.switchClaudeModel(ctx, snap, args)

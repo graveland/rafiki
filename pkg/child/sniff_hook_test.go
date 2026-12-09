@@ -27,7 +27,7 @@ func TestOnMetaFiresWhenMetadataIsSniffed(t *testing.T) {
 		},
 	}
 
-	c.handleFrame([]byte(`{"type":"system","subtype":"init","session_id":"sess-abc","model":"claude-opus-5"}`))
+	c.applyParsedFrame(c.provider.Parse([]byte(`{"type":"system","subtype":"init","session_id":"sess-abc","model":"claude-opus-5"}`)))
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -47,7 +47,7 @@ func TestOnMetaSilentWithoutMetadata(t *testing.T) {
 		onMeta:   func(SnifferMetadata) { fired++ },
 	}
 
-	c.handleFrame([]byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}`))
+	c.applyParsedFrame(c.provider.Parse([]byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}`)))
 
 	assert.NewAborting(t).Eq(0, fired, "onMeta fired")
 }
@@ -55,5 +55,5 @@ func TestOnMetaSilentWithoutMetadata(t *testing.T) {
 // A nil hook is the normal case for pi and fundi children and must not panic.
 func TestOnMetaNilIsSafe(t *testing.T) {
 	c := &Child{ID: "c_test", provider: newClaudeProvider(), sm: NewStateMachine(), idle: make(chan struct{})}
-	c.handleFrame([]byte(`{"type":"system","subtype":"init","session_id":"sess-abc"}`))
+	c.applyParsedFrame(c.provider.Parse([]byte(`{"type":"system","subtype":"init","session_id":"sess-abc"}`)))
 }

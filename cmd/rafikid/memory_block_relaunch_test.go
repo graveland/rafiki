@@ -95,7 +95,7 @@ func TestMemoryBlockClaudeRelaunchLossAndRestore(t *testing.T) {
 	ck.NotStrContains(original, "If recall tools")
 	waitForMemoryClaudeSession(t, c, id)
 
-	_, registered := c.claudeDeliveries.register(id, "queued-message-uuid", "", "queued work survives capability loss", nil)
+	_, registered := c.claudeDeliveries.register(id, "queued-message-uuid", "", "queued work survives capability loss", nil, false)
 	ck.True(registered)
 	t.Setenv("RAFIKI_PROXY_KINDS", "none")
 	_, err = client.Send(t.Context(), connect.NewRequest(&pb.SendRequest{ChildId: id, Mode: pb.SendMode_SEND_MODE_ABORT}))

@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -100,6 +101,7 @@ func (r *seatRequest) firstText() string {
 type compactionSeat struct {
 	srv            *httptest.Server
 	summaryText    string
+	failSummary    atomic.Bool
 	blockOnSummary bool
 	overflowAtRows int
 	// realUsageInput is the input_tokens an ordinary reply reports. It drives
@@ -143,6 +145,12 @@ func (s *compactionSeat) handle(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if req.isCompaction {
+		if s.failSummary.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"injected summary failure"}}`)
+			return
+		}
 		// The summary call is NON-streaming: llm.compact clears the stream
 		// handler, so this response must be a plain JSON Message, not SSE.
 		s.replyJSON(w, "<analysis>a</analysis><summary>"+s.summaryText+"</summary>", compactionUsageInput)
@@ -1009,11 +1017,42 @@ func TestSlashCompactAndClearOnFundiChild(t *testing.T) {
 	ck.Eq(0, seat.compactionCount(), "no compaction before /compact:\n%s", seat.dump())
 	convID := resumeConversationID(t, dsn, childID)
 
+	// Force the real provider sender through its HTTP error path, after the
+	// command has started compaction. The next command retries successfully.
+	beforeFailure := eventWatermark(t, client, childID)
+	oldHead := headNode(t, dsn, convID)
+	seat.failSummary.Store(true)
+	beforeRequests := seat.requestCount()
+	sendSlash("/compact", "compacting")
+	seat.failSummary.Store(false)
+	ck.Eq(beforeRequests+1, seat.requestCount(), "failed attempt made exactly one real HTTP request")
+	ck.EqDeep(oldHead, headNode(t, dsn, convID), "failed attempt did not move the head")
+	rows, err := log.Read(t.Context(), childID, beforeFailure, 100)
+	ck.NoError(err)
+	var failureOrdinals []int32
+	var idleOrdinal int32
+	for _, row := range rows {
+		ev, err := row.Decode()
+		ck.NoError(err)
+		if ev.GetError() != nil {
+			ck.Eq("agent_error", ev.GetError().GetCode())
+			ck.StrContains(ev.GetError().GetMessage(), "injected summary failure")
+			failureOrdinals = append(failureOrdinals, row.Ordinal)
+		}
+		if ev.GetAgentStatus().GetState() == "idle" {
+			idleOrdinal = row.Ordinal
+		}
+		ck.Nil(ev.GetCompactionBoundary(), "failure must not publish a boundary")
+	}
+	ck.Require().Eq(1, len(failureOrdinals), "one durable error")
+	ck.True(failureOrdinals[0] < idleOrdinal, "error must precede idle: %d vs %d", failureOrdinals[0], idleOrdinal)
+	t.Logf("failed summary's agent_error ordinal %d preceded idle %d", failureOrdinals[0], idleOrdinal)
+
 	requestsBefore := seat.requestCount()
 	sendSlash("/compact", "compacting")
 	waitRootKind(t, dsn, convID, "compaction_summary")
 	cs.waitBoundary(t)
-	ck.Eq(1, seat.compactionCount(), "/compact must make exactly one summary request:\n%s", seat.dump())
+	ck.Eq(2, seat.compactionCount(), "one failed and one successful summary request:\n%s", seat.dump())
 	ck.Eq(requestsBefore+1, seat.requestCount(), "/compact must not run a turn:\n%s", seat.dump())
 
 	sendSlash("/clear", "maintenance")

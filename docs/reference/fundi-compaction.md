@@ -260,7 +260,9 @@ A compaction is observable two ways:
   pre/post token counts. A queued `/compact` that returns before entering
   the summary attempt instead emits `maintenance_start` and `maintenance_end`
   (`maintenance` → `idle`), with no compaction boundary or model turn. A
-  non-abort error on this path is published before the return to idle.
+  manual `/compact` failure (before or during the attempt) publishes one
+  `agent_error` and its native error event before the return to idle. Abort
+  publishes no error; automatic compaction keeps its existing fallback.
 - **Reattach.** `eventconv.EventsFromNodes` synthesises the same
   `CompactionBoundary` from the stored `compaction_summary` row, so a client
   backfilling history renders the boundary as the same divider it saw live.

@@ -139,6 +139,19 @@ func TestSlashCompactWithoutPolicyEmitsAgentError(t *testing.T) {
 }
 
 // ctxBlockingSender holds every call until its context is cancelled.
+// The sender fails only when invoked, so this exercises an attempted summary,
+// not a policy/history early return. The mounted test exercises an HTTP error.
+func TestSlashCompactAttemptErrorPrecedesEnd(t *testing.T) {
+	c := assert.NewAborting(t)
+	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, scriptedSender(t), compactionPolicyOpt)
+	seedFourRows(t, eng)
+	eng.HandlePrompt("/compact")
+	eng.Wait()
+	c.EqDeep([]string{"compaction_start", "agent_error", "compaction_end"},
+		slashActivityFrames(frameTypes(t, out.String())), "exactly one error before end")
+	c.StrContains(out.String(), "scripted turns exhausted")
+}
+
 type ctxBlockingSender struct {
 	started chan struct{}
 	once    sync.Once

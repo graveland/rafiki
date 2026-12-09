@@ -918,8 +918,9 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 		case err != nil && aborted:
 			slog.Info("agent: /compact aborted", "conversation", e.conv.ID)
 		case err != nil:
-			slog.Error("agent: /compact failed", "conversation", e.conv.ID, "error", err)
-			e.fe.Emit(map[string]any{"type": "agent_error", "error": err.Error()})
+			if !attempted {
+				e.emitManualCompactError(err)
+			}
 		case !done:
 			slog.Info("agent: /compact wrote nothing", "conversation", e.conv.ID)
 		}
@@ -1490,18 +1491,23 @@ func (e *Engine) onCompaction(ev llm.CompactionEvent) {
 	case llm.CompactionStart:
 		e.em.CompactionStart()
 	case llm.CompactionEnd:
-		// A failed attempt writes nothing and is otherwise invisible: the
-		// child's own llm.Client logger is ERROR-level, so the Warn pkg/llm
-		// emits on a failed compaction is dropped. Surface it here at ERROR so
-		// the daemon's log carries it (the DB remains the ground-truth
-		// diagnostic: a successful compaction leaves the head on a tail row
-		// under a compaction_summary root).
-		if !ev.Succeeded {
-			slog.Error("compaction attempt failed; history unchanged",
-				"trigger", ev.Trigger)
+		// Manual attempts settle at CompactionEnd. Report a real error before
+		// that frame can publish idle; automatic attempts retain their fallback.
+		if ev.Trigger == "manual" && ev.Err != nil && !ev.Aborted {
+			e.emitManualCompactError(ev.Err)
+		} else if !ev.Succeeded {
+			// The client's WARN is filtered. Log unsuccessful attempts even
+			// when there is no error to surface to a command caller.
+			slog.Error("compaction attempt failed; history unchanged", "trigger", ev.Trigger)
 		}
 		e.em.CompactionEnd(ev)
 	}
+}
+
+func (e *Engine) emitManualCompactError(err error) {
+	slog.Error("agent: /compact failed", "conversation", e.conv.ID, "error", err)
+	e.em.publishError(err)
+	e.fe.Emit(map[string]any{"type": "agent_error", "error": err.Error()})
 }
 
 // recoverEmit contains a panic raised inside one of the observation callbacks

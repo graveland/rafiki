@@ -20,13 +20,14 @@ import (
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/slashcmd"
 )
 
 // A claude child acknowledges a message by ECHOING it: launched with
 // --replay-user-messages, Claude Code writes every user message it accepts into
 // a turn back onto stdout with the uuid the message carried
 // (pkg/child/provider_claude.go, SpawnSpec.OnUserReplay). That echo is the only
-// acceptance signal claude offers, and it names the message by the uuid rafiki
+// acceptance signal for ordinary prompts, and it names the message by the uuid rafiki
 // wrote on it — so the daemon has to remember which uuid was which row, in
 // memory, for exactly as long as an echo could still arrive.
 //
@@ -55,6 +56,7 @@ type claudeDeliveryKey struct {
 // the frame said rather than what the client typed.
 type claudeDelivery struct {
 	rowID  string
+	clear  bool
 	text   string
 	images int
 	// attachments is what the row carried, kept so a message an abort
@@ -185,7 +187,7 @@ func (r *claudeDeliveryRegistry) beginLaunch(childID string) uint64 {
 // child has no live launch (a daemon that never launched it, or one whose exit
 // already tore the generation down): nothing would ever acknowledge it, so the
 // caller writes no uuid.
-func (r *claudeDeliveryRegistry) register(childID, deliveryUUID, rowID, text string, attachments []inbox.Attachment) (gen uint64, ok bool) {
+func (r *claudeDeliveryRegistry) register(childID, deliveryUUID, rowID, text string, attachments []inbox.Attachment, clear bool) (gen uint64, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	gen, ok = r.gens[childID]
@@ -195,7 +197,7 @@ func (r *claudeDeliveryRegistry) register(childID, deliveryUUID, rowID, text str
 	if r.rows == nil {
 		r.rows = make(map[claudeDeliveryKey]claudeDelivery)
 	}
-	r.rows[claudeDeliveryKey{childID: childID, gen: gen, uuid: deliveryUUID}] = claudeDelivery{rowID: rowID, text: text, images: len(attachments), attachments: attachments}
+	r.rows[claudeDeliveryKey{childID: childID, gen: gen, uuid: deliveryUUID}] = claudeDelivery{rowID: rowID, clear: clear, text: text, images: len(attachments), attachments: attachments}
 	return gen, true
 }
 
@@ -211,6 +213,10 @@ func (r *claudeDeliveryRegistry) register(childID, deliveryUUID, rowID, text str
 // error — an unknown uuid, another child's uuid, or a replay of a message from a
 // previous launch all publish nothing rather than guessing.
 func (r *claudeDeliveryRegistry) take(childID string, gen uint64, deliveryUUID string) (rowID, dropped string, ok bool) {
+	return r.takeDelivery(childID, gen, deliveryUUID, false)
+}
+
+func (r *claudeDeliveryRegistry) takeDelivery(childID string, gen uint64, deliveryUUID string, clear bool) (rowID, dropped string, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.gens[childID] != gen {
@@ -218,10 +224,14 @@ func (r *claudeDeliveryRegistry) take(childID string, gen uint64, deliveryUUID s
 	}
 	k := claudeDeliveryKey{childID: childID, gen: gen, uuid: deliveryUUID}
 	d, ok := r.rows[k]
-	if !ok {
+	if !ok || d.clear != clear {
 		return "", "", false
 	}
 	delete(r.rows, k)
+	if clear {
+		// The reset is the receipt; no provider request stores this message.
+		return d.rowID, "", true
+	}
 	if r.accepted == nil {
 		r.accepted = make(map[string][]acceptedDelivery)
 	}
@@ -534,14 +544,32 @@ func (c *Controller) claudeReplayHook(childID string, gen uint64) func(string) {
 		if dropped != "" {
 			slog.Warn("claude delivery never linked", "child", childID, "message_id", dropped, "reason", "accepted queue full")
 		}
-		c.publishEvent(childID, &rafikiv1.Event{
-			ChildId: childID,
-			Ts:      timestamppb.Now(),
-			Payload: &rafikiv1.Event_MessageDelivered{MessageDelivered: &rafikiv1.MessageDelivered{
-				MessageId: rowID,
-			}},
-		})
+		c.publishClaudeDelivery(childID, rowID)
 	}
+}
+
+func (c *Controller) claudeResetHook(childID string, gen uint64) func(string, string) bool {
+	return func(deliveryUUID, oldSession string) bool {
+		snap, ok := c.st.Get(childID)
+		if !ok || (snap.SessionID != "" && snap.SessionID != oldSession) {
+			return false
+		}
+		rowID, _, ok := c.claudeDeliveries.takeDelivery(childID, gen, deliveryUUID, true)
+		if ok {
+			c.publishClaudeDelivery(childID, rowID)
+		}
+		return ok
+	}
+}
+
+func (c *Controller) publishClaudeDelivery(childID, rowID string) {
+	c.publishEvent(childID, &rafikiv1.Event{
+		ChildId: childID,
+		Ts:      timestamppb.Now(),
+		Payload: &rafikiv1.Event_MessageDelivered{MessageDelivered: &rafikiv1.MessageDelivered{
+			MessageId: rowID,
+		}},
+	})
 }
 
 // claudeAssistantHook is the OnAssistantMessage callback for one claude launch:
@@ -602,7 +630,10 @@ func (c *Controller) claudeDeliveryFor(b inbox.Batch) (deliveryUUID string, gen 
 	if err != nil {
 		return "", 0, fmt.Errorf("inbox: mint a claude delivery uuid: %w", err)
 	}
-	gen, ok = c.claudeDeliveries.register(b.ChildID, u.String(), b.IDs[0], strings.Join(b.Frags, "\n"), b.Attachments)
+	text := strings.Join(b.Frags, "\n")
+	cmd, _, _ := slashcmd.Parse(text)
+	clear := b.Mode == inbox.ModePrompt && len(b.Attachments) == 0 && cmd == slashcmd.Clear
+	gen, ok = c.claudeDeliveries.register(b.ChildID, u.String(), b.IDs[0], text, b.Attachments, clear)
 	if !ok {
 		// No live launch to acknowledge against. Deliver untracked rather than
 		// write a uuid nothing will ever resolve.

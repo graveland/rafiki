@@ -6,6 +6,7 @@ import "encoding/json"
 // frames. Fields are only set when the originating frame carries them.
 type SnifferMetadata struct {
 	SessionID   string
+	ClearFrom   string // set only on a new init after a correlated Claude reset
 	SessionFile string
 	SessionName string
 	Model       string // formatted as "provider/id"
@@ -56,7 +57,8 @@ func ExtractMetadata(frame []byte) (md SnifferMetadata, ok bool) {
 	switch generic.Command {
 	case "get_state":
 		var d struct {
-			SessionID   string          `json:"sessionId"`
+			SessionID   string
+			ClearFrom   string          // set only on a new init after a correlated Claude reset          `json:"sessionId"`
 			SessionFile string          `json:"sessionFile"`
 			SessionName string          `json:"sessionName"`
 			Model       json.RawMessage `json:"model"`

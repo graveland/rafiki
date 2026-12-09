@@ -462,12 +462,11 @@ Streaming calls retry too, with their delivery contracts spelled out:
   the send before counting idle, so they do not count idle before pickup.
   Queued fundi `/clear` and `/compact` report activity without a model turn,
   even if there is too little history to compact. A command's idle status is
-  not proof of success. Use a bounded `wait(timeout=…)` for Claude slash commands:
-  settlement depends on the child process's events. The `/clear` integration fake
-  stays `streaming` because it emits an assistant frame without a terminal
-  `result`. This does not establish real Claude Code behavior. If the real binary
-  behaves similarly, `wait()` may time out and the child may still appear working
-  and generate heartbeats where enabled. The timeout only bounds the caller.
+  not proof of success. A queued Claude `/clear` reports `maintenance` then
+  `idle` on the observed reset → new session init → empty success result
+  sequence. It still returns an inbox row ID, and the reset receipt alone
+  does not settle it. Use bounded waits: missing process evidence is not a
+  success, and child-status waits do not identify individual concurrent rows.
   Exited always settles. An empty inbox row ID (for example after a handled
   `/model` or `/exit`) does not arm a new-turn wait. The SDK uses the daemon's
   effective send mode: an agent send requested as `PROMPT` waits just like an

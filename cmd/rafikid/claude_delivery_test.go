@@ -482,7 +482,7 @@ func TestClaudeDeliveryStaleExitDoesNotRetireANewLaunch(t *testing.T) {
 
 	// The successor's teardown still works.
 	h.c.claudeDeliveries.endLaunch("c_deliver", newInst)
-	_, live := h.c.claudeDeliveries.register("c_deliver", "0198e5f2-9c3a-7def-8a1b-4c2d9e0f1a2b", "row", "", nil)
+	_, live := h.c.claudeDeliveries.register("c_deliver", "0198e5f2-9c3a-7def-8a1b-4c2d9e0f1a2b", "row", "", nil, false)
 	ck.False(live, "the successor's own teardown left its generation live")
 }
 
@@ -498,11 +498,11 @@ func TestClaudeDeliveryAbortedSpawnRetiresItsGeneration(t *testing.T) {
 	// this spawn moments ago.
 	spec := child.SpawnSpec{ChildID: "c_abort_nil"}
 	ck.Require().True(ctrl.installChildHooks(&spec, protocol.KindClaude) != 0, "generation")
-	_, ok := ctrl.claudeDeliveries.register("c_abort_nil", "uuid-1", "row-1", "", nil)
+	_, ok := ctrl.claudeDeliveries.register("c_abort_nil", "uuid-1", "row-1", "", nil, false)
 	ck.Require().True(ok, "register")
 	ctrl.abortSpawn("c_abort_nil", nil)
 	ck.Eq(0, ctrl.claudeDeliveries.entryCount("c_abort_nil"), "entries after abortSpawn")
-	_, live := ctrl.claudeDeliveries.register("c_abort_nil", "uuid-2", "row-2", "", nil)
+	_, live := ctrl.claudeDeliveries.register("c_abort_nil", "uuid-2", "row-2", "", nil, false)
 	ck.False(live, "abortSpawn left a refused spawn's generation live")
 
 	// The child.Spawn SUCCEEDED and a later step refused the spawn: the
@@ -511,11 +511,11 @@ func TestClaudeDeliveryAbortedSpawnRetiresItsGeneration(t *testing.T) {
 	childID := spawnTestChild(t, ctrl, nil)
 	inst, liveChild := ctrl.cm.Get(childID)
 	ck.Require().True(liveChild, "the spawned child is not live")
-	_, ok = ctrl.claudeDeliveries.register(childID, "uuid-3", "row-3", "", nil)
+	_, ok = ctrl.claudeDeliveries.register(childID, "uuid-3", "row-3", "", nil, false)
 	ck.Require().True(ok, "register")
 	ctrl.abortSpawn(childID, inst)
 	ck.Eq(0, ctrl.claudeDeliveries.entryCount(childID), "entries after abortSpawn")
-	_, live = ctrl.claudeDeliveries.register(childID, "uuid-4", "row-4", "", nil)
+	_, live = ctrl.claudeDeliveries.register(childID, "uuid-4", "row-4", "", nil, false)
 	ck.False(live, "abortSpawn left the aborted instance's generation live")
 }
 
@@ -529,7 +529,7 @@ func TestClaudeDeliveryExitRetiresTheLaunchGeneration(t *testing.T) {
 	ctrl := newTestController(t)
 	childID := spawnTestChild(t, ctrl, nil)
 
-	_, ok := ctrl.claudeDeliveries.register(childID, "0198e5f2-9c3a-7def-8a1b-4c2d9e0f1a2b", "row_1", "", nil)
+	_, ok := ctrl.claudeDeliveries.register(childID, "0198e5f2-9c3a-7def-8a1b-4c2d9e0f1a2b", "row_1", "", nil, false)
 	ck.Require().True(ok, "a spawned claude child has no launch generation")
 	ck.Eq(1, ctrl.claudeDeliveries.entryCount(childID), "registered entries")
 
@@ -543,7 +543,7 @@ func TestClaudeDeliveryExitRetiresTheLaunchGeneration(t *testing.T) {
 
 	ck.Eq(0, ctrl.claudeDeliveries.entryCount(childID),
 		"handleChildExit left the launch's outstanding receipts registered")
-	_, live := ctrl.claudeDeliveries.register(childID, "another", "row_2", "", nil)
+	_, live := ctrl.claudeDeliveries.register(childID, "another", "row_2", "", nil, false)
 	ck.False(live, "handleChildExit left the child's launch generation live")
 }
 
@@ -802,4 +802,39 @@ func (r *claudeDeliveryRegistry) generationCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.gens)
+}
+
+func TestClaudeClearDeliveryClaim(t *testing.T) {
+	ck := assert.NewAborting(t)
+	var reg claudeDeliveryRegistry
+	const id = "c_clear"
+	gen := reg.beginLaunch(id)
+	_, ok := reg.register(id, "clear", "clear-row", "/clear", nil, true)
+	ck.True(ok)
+	_, ok = reg.register(id, "ordinary", "ordinary-row", "hello", nil, false)
+	ck.True(ok)
+	_, _, ok = reg.take(id, gen, "clear") // replay echo is not the reset witness
+	ck.False(ok)
+	_, _, ok = reg.takeDelivery(id, gen, "ordinary", true)
+	ck.False(ok, "ordinary delivery cannot authorize a clear")
+	row, _, ok := reg.takeDelivery(id, gen, "clear", true)
+	ck.True(ok)
+	ck.Eq("clear-row", row)
+	_, _, ok = reg.takeDelivery(id, gen, "clear", true)
+	ck.False(ok, "duplicate reset must not claim again")
+	ck.Empty(reg.accepted[id], "clear must not bind to the next assistant")
+	_, _, ok = reg.take(id, gen, "ordinary")
+	ck.True(ok, "normal message still has a receipt")
+	ck.Len(reg.accepted[id], 1)
+
+	_, ok = reg.register(id, "lost", "lost-row", "/clear", nil, true)
+	ck.True(ok)
+	reg.retireOutstanding(id) // Daraja in-place abort keeps the generation
+	_, _, ok = reg.takeDelivery(id, gen, "lost", true)
+	ck.False(ok, "retired pre-abort input cannot authorize a reset")
+	_, ok = reg.register(id, "exit", "exit-row", "/clear", nil, true)
+	ck.True(ok)
+	reg.beginLaunch(id) // local replacement gets a fresh generation
+	_, _, ok = reg.takeDelivery(id, gen, "exit", true)
+	ck.False(ok, "old launch input cannot authorize a reset")
 }

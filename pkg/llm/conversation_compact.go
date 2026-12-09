@@ -28,7 +28,7 @@ import (
 // appended under a fresh root and only the head moves. A failed attempt leaves
 // no partial state; an End event is still emitted so observers stay balanced
 // with the Start event (with zero tokens on failure).
-func (conv *Conversation) compact(ctx context.Context, span trace.Span, history []*convpkg.Node, scfg sendConfig, trigger, instructions string) (bool, error) {
+func (conv *Conversation) compact(ctx context.Context, span trace.Span, history []*convpkg.Node, scfg sendConfig, trigger, instructions string) (_ bool, attemptErr error) {
 	// The summary request carries the pre-compaction history, so it routes as
 	// that history does; the request after it is built from the fresh root.
 	conv.routeFor(history)
@@ -40,7 +40,7 @@ func (conv *Conversation) compact(ctx context.Context, span trace.Span, history 
 	var stored msg.Message
 	defer func() {
 		if conv.onCompact != nil {
-			conv.onCompact(CompactionEvent{Phase: CompactionEnd, Trigger: trigger, PreTokens: pre, PostTokens: post, Succeeded: succeeded, Summary: stored})
+			conv.onCompact(CompactionEvent{Phase: CompactionEnd, Trigger: trigger, PreTokens: pre, PostTokens: post, Succeeded: succeeded, Summary: stored, Err: attemptErr, Aborted: ctx.Err() == context.Canceled})
 		}
 	}()
 
