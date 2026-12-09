@@ -3248,6 +3248,13 @@ text, and stopping one is an abort (a signal, below). A `script` child pulls
 both from its `Receive` stream with the mode on the message, and decides for
 itself what to do with it.
 
+For fundi recipients, image blocks survive both modes. When a fundi or Claude
+agent's Connect `Send` is delivered as an attributed `STEER`, its images reach
+the model beside the attributed text, including in the next request of a
+running turn. In `GetHistory`, the images remain in `content` and the attribution
+and text appear in `injected` with kind `message`. The MCP `agent_send` tool is
+text-only; image blocks are supplied through Connect `Send`.
+
 The one exception is an **abort aimed at a `claude` child**. `claude -p` has
 no in-band abort frame — the only way to stop it is to signal the process and
 resume the session — so that abort is a signal plus a lifecycle operation

@@ -4,6 +4,8 @@ package integration_test
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,14 +27,18 @@ func peerSendClient(d *daemon) rafikiv1connect.ControlClient {
 	return rafikiv1connect.NewControlClient(&http.Client{Transport: epochTransport{base: http.DefaultTransport}}, d.proxyURL)
 }
 
-func peerSend(ctx context.Context, client rafikiv1connect.ControlClient, token, target, text string, mode rafikiv1.SendMode) error {
+func peerSend(ctx context.Context, client rafikiv1connect.ControlClient, token, target, text string, mode rafikiv1.SendMode, images ...*rafikiv1.ImageBlock) error {
+	blocks := []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: text}}}}
+	for _, image := range images {
+		blocks = append(blocks, &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_Image{Image: image}})
+	}
 	_, err := client.Send(ctx, authorize(token, connect.NewRequest(&rafikiv1.SendRequest{
-		ChildId: target, Mode: mode, Blocks: []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: text}}}},
+		ChildId: target, Mode: mode, Blocks: blocks,
 	})))
 	return err
 }
 
-func waitPeerMessage(t *testing.T, ctx context.Context, client rafikiv1connect.ControlClient, token, target, want, kind string) {
+func waitPeerMessage(t *testing.T, ctx context.Context, client rafikiv1connect.ControlClient, token, target, want, kind string) *rafikiv1.UserMessage {
 	t.Helper()
 	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
@@ -50,7 +56,7 @@ func waitPeerMessage(t *testing.T, ctx context.Context, client rafikiv1connect.C
 				}
 				for _, b := range blocks {
 					if b.GetInjectedKind() == kind && b.GetText().GetText() == want {
-						return
+						return user
 					}
 				}
 			}
@@ -58,9 +64,32 @@ func waitPeerMessage(t *testing.T, ctx context.Context, client rafikiv1connect.C
 		select {
 		case <-ctx.Done():
 			t.Fatalf("message for %s: want kind %q and exact %d-byte body; last history error %v", target, kind, len(want), err)
+			return nil
 		case <-ticker.C:
 		}
 	}
+}
+
+func peerSendImage(t *testing.T) *rafikiv1.ImageBlock {
+	t.Helper()
+	// A real, small PNG avoids triggering resize, so every hop must preserve the bytes.
+	data, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+	assert.NewAborting(t).NoError(err)
+	return &rafikiv1.ImageBlock{MediaType: "image/png", Data: data}
+}
+
+func assertPeerHistoryImage(t *testing.T, user *rafikiv1.UserMessage, want *rafikiv1.ImageBlock) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	var images []*rafikiv1.ImageBlock
+	for _, block := range user.GetContent() {
+		if img := block.GetImage(); img != nil {
+			images = append(images, img)
+		}
+	}
+	ck.Len(images, 1, "history must carry the image beside the matching message")
+	ck.Eq(want.GetMediaType(), images[0].GetMediaType())
+	ck.EqDiff(want.GetData(), images[0].GetData())
 }
 
 func TestAgentSendPeerSiblingReceivesAttributedMessage(t *testing.T) {
@@ -109,8 +138,9 @@ func TestAgentSendPeerUserCredentialStaysPlain(t *testing.T) {
 	token := d.createMCPUser(t)
 	b := ownerScopedSpawnFundi(t, ctx, client, token, "send-user-b")
 	text := uniqueMarker("operator") + " operator text"
-	assert.NewAborting(t).NoError(peerSend(ctx, client, token, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT))
-	waitPeerMessage(t, ctx, client, token, b, text, "")
+	image := peerSendImage(t)
+	assert.NewAborting(t).NoError(peerSend(ctx, client, token, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT, image))
+	assertPeerHistoryImage(t, waitPeerMessage(t, ctx, client, token, b, text, ""), image)
 }
 
 func TestAgentSendPeerRefusesAbortAndForeign(t *testing.T) {
@@ -217,11 +247,43 @@ func TestAgentSendPeerMidTurnTargetGetsItInTheTurn(t *testing.T) {
 	ck.NoError(peerSend(ctx, client, token, b, "start work", rafikiv1.SendMode_SEND_MODE_PROMPT))
 	ck.Eq(int32(1), waitArrival().number)
 	text := uniqueMarker("midturn") + " add this to the ongoing turn"
-	ck.NoError(peerSend(ctx, client, credential, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT))
+	image := peerSendImage(t)
+	ck.NoError(peerSend(ctx, client, credential, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT, image))
 	first()
 	req := waitArrival()
 	ck.Eq(int32(2), req.number)
-	ck.StrContains(req.body, "toolu_peer_fixture", "the next request continues the same turn's tool call")
-	ck.True(strings.Contains(req.body, fmt.Sprintf("from %s (%s): %s", name, a, text)), "the next LLM request in the running turn must include the attributed steer")
+	// Decode the actual Anthropic request. Look for independent image and
+	// attributed text blocks in its LAST user message, not incidental text in
+	// an earlier prompt or in the tool result.
+	var wire struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	ck.NoError(json.Unmarshal([]byte(req.body), &wire))
+	ck.True(len(wire.Messages) > 0, "second request carried no messages")
+	last := wire.Messages[len(wire.Messages)-1]
+	ck.Eq("user", last.Role)
+	var blocks []struct {
+		Type      string `json:"type"`
+		Text      string `json:"text"`
+		ToolUseID string `json:"tool_use_id"`
+		Source    struct {
+			MediaType string `json:"media_type"`
+			Data      []byte `json:"data"`
+		} `json:"source"`
+	}
+	ck.NoError(json.Unmarshal(last.Content, &blocks))
+	ck.Len(blocks, 3, "the next LLM request needs a tool result, image and attributed text")
+	ck.Eq("tool_result", blocks[0].Type)
+	ck.Eq("toolu_peer_fixture", blocks[0].ToolUseID, "the next request continues the same turn's tool call")
+	ck.Eq("image", blocks[1].Type)
+	ck.Eq(image.GetMediaType(), blocks[1].Source.MediaType)
+	ck.EqDiff(image.GetData(), blocks[1].Source.Data)
+	want := fmt.Sprintf("from %s (%s): %s", name, a, text)
+	ck.Eq("text", blocks[2].Type)
+	ck.StrContains(blocks[2].Text, want, "the next LLM request must include the attributed steer")
 	second()
+	assertPeerHistoryImage(t, waitPeerMessage(t, ctx, client, token, b, want, "message"), image)
 }

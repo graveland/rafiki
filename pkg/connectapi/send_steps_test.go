@@ -454,8 +454,12 @@ func TestSendAgentMessageBecomesSteerAndWrapped(t *testing.T) {
 			s.SetSendStepRunner(runner)
 			sc := &agentMessageSendScope{asAgent: true, sendStepsChildScope: sendStepsChildScope{id: "caller"}}
 			s.SetChildScopeSource(func(context.Context) connectapi.ChildScope { return sc })
+			png := pngOf(t, 2, 2)
+			blocks := append(textBlocks("m"), &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_Image{
+				Image: &rafikiv1.ImageBlock{MediaType: "image/png", Data: png},
+			}})
 			_, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{
-				ChildId: "peer", Mode: row.wire, Blocks: textBlocks("m"), Steps: []*rafikiv1.SendStep{readStep(rafikiv1.StepSite_STEP_SITE_SENDER)},
+				ChildId: "peer", Mode: row.wire, Blocks: blocks, Steps: []*rafikiv1.SendStep{readStep(rafikiv1.StepSite_STEP_SITE_SENDER)},
 			}))
 			ck.NoError(err)
 			ck.Eq(1, sc.calls)
@@ -465,6 +469,9 @@ func TestSendAgentMessageBecomesSteerAndWrapped(t *testing.T) {
 			ck.Eq("caller", runner.caller)
 			ck.Eq(inbox.ModeSteer, acc.got.Mode)
 			ck.Eq("wrapped<m\n\nR>", acc.got.Text)
+			ck.Len(acc.got.Attachments, 1, "mode normalization must retain attachments")
+			ck.Eq("image/png", acc.got.Attachments[0].MediaType)
+			ck.EqDiff(png, acc.got.Attachments[0].Data)
 		})
 	}
 }
@@ -476,11 +483,18 @@ func TestSendProgramScopeUnchanged(t *testing.T) {
 	s.SetInbox(acc)
 	sc := &agentMessageSendScope{}
 	s.SetChildScopeSource(func(context.Context) connectapi.ChildScope { return sc })
-	_, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{ChildId: "worker", Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Blocks: textBlocks("m")}))
+	png := pngOf(t, 2, 2)
+	blocks := append(textBlocks("m"), &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_Image{
+		Image: &rafikiv1.ImageBlock{MediaType: "image/png", Data: png},
+	}})
+	_, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{ChildId: "worker", Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Blocks: blocks}))
 	ck.NoError(err)
 	ck.Eq(1, sc.calls)
 	ck.Eq(inbox.ModePrompt, acc.got.Mode)
 	ck.Eq("m", acc.got.Text)
+	ck.Len(acc.got.Attachments, 1)
+	ck.Eq("image/png", acc.got.Attachments[0].MediaType)
+	ck.EqDiff(png, acc.got.Attachments[0].Data)
 }
 
 func TestSendParsesArgumentsBeforeScope(t *testing.T) {
