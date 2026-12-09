@@ -328,12 +328,14 @@ impl Client {
         self.unary("Kill", req).await
     }
 
-    /// Finalize an exited child. A concurrent lifecycle operation is refused.
+    /// Finalize an exited child. The daemon waits briefly for a tracked exit
+    /// before trying the lifecycle claim. An unfinished exit or a competing
+    /// lifecycle operation is refused.
     pub async fn close(&self, req: &pb::CloseRequest) -> Result<pb::CloseResponse, Error> {
         self.unary("Close", req).await
     }
 
-    /// Resume an exited child. A tombstone or concurrent lifecycle operation is refused.
+    /// Resume an exited child. A tombstone or held lifecycle claim is refused.
     /// Check `response.warnings` for non-fatal diagnostics.
     /// A memory omission warning indicates a withheld saved, eligible, nonempty block.
     pub async fn resume(&self, req: &pb::ResumeRequest) -> Result<pb::ResumeResponse, Error> {

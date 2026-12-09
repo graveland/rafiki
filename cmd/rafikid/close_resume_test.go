@@ -127,9 +127,19 @@ func TestCloseExcludesResumeAtTombstone(t *testing.T) {
 					}
 					t.Fatalf("Resume won during Delete: closeErr=%v dbErr=%v tombstone=%t live=%t installed=%t listed=%t", closeErr, dbErr, closed, running, inCM, inStore)
 				}
-				ck.Eq(protocol.ErrNotResumable, controllerError(t, err).Code)
+				// Local is already tombstoned, so the code alone would pass even
+				// without exclusion. Managed is not yet tombstoned and could launch.
+				busy := "child lifecycle operation already in progress: " + id
+				ce := controllerError(t, err)
+				ck.Eq(protocol.ErrNotResumable, ce.Code)
+				ck.Eq(busy, ce.Message)
 				_, err = c.RespawnChild(ctx, id, "")
-				ck.Eq(protocol.ErrNotResumable, controllerError(t, err).Code)
+				ce = controllerError(t, err)
+				ck.Eq(protocol.ErrNotResumable, ce.Code)
+				ck.Eq(busy, ce.Message)
+				ce = controllerError(t, c.Close(id))
+				ck.Eq(protocol.ErrNotExited, ce.Code)
+				ck.Eq(busy, ce.Message)
 				ck.Eq(protocol.ErrChildExited, controllerError(t, c.validateSendTarget(id)).Code)
 				close(barrier.release)
 				released = true

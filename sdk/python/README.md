@@ -16,8 +16,10 @@ pip install ./sdk/python      # from a repo checkout; or: PYTHONPATH=<repo>/sdk/
 ```
 
 
-A resume is refused while a close or another relaunch is in progress for the
-same child. A tombstoned child cannot be resumed.
+`Close` gives the exit handler time to finish before trying to finalize the
+child. A live child, an unfinished exit, or a competing lifecycle operation
+returns `not_exited`. Resume is refused while finalization or another relaunch
+holds the lifecycle claim, and a tombstoned child cannot be resumed.
 
 ## Building a client
 

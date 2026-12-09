@@ -509,7 +509,8 @@ class Client:
     def resume(self, child_id: str, *, api_key: "str | None" = None) -> str:
         """Resume an exited child and return its id, emitting non-fatal warnings.
 
-        A closed child or a concurrent lifecycle operation is refused as not_resumable.
+        A closed child or a child whose lifecycle claim is held (for example,
+        by close finalization or another relaunch) is refused as not_resumable.
 
         A memory omission warning indicates a withheld saved, eligible, nonempty block.
         """

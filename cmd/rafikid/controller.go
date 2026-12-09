@@ -4448,14 +4448,16 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 // protocol is frozen (see docs/plans/2026-09-01-model-catalog-and-close-design.md
 // §3.0), and its old clients must keep working regardless.
 func (c *Controller) Close(childID string) error {
-	if !c.spawnClaims.tryClaimStopped(childID) {
+	// Give the exit handler its full teardown window without blocking the
+	// task sweep or loss recovery from taking their own lifecycle claim.
+	waitForChildRemoval(c.cm, childID, 2*time.Second)
+
+	finalizing, claimed := c.tryClaimClose(childID)
+	if claimed {
+		defer c.spawnClaims.release(childID)
+	} else if !finalizing {
 		return closeLifecycleBusy(childID)
 	}
-	defer c.spawnClaims.release(childID)
-
-	// Wait for the exit handler's final persistence before touching the row
-	// or its files. An exited snapshot alone does not mean the handler is done.
-	removed := waitForChildRemoval(c.cm, childID, 2*time.Second)
 
 	snap, ok := c.st.Get(childID)
 	if !ok {
@@ -4465,7 +4467,7 @@ func (c *Controller) Close(childID string) error {
 		return &connectapi.ControllerError{Code: protocol.ErrNotExited, Message: "child is still running"}
 	}
 
-	if !removed {
+	if _, tracked := c.cm.Get(childID); tracked || finalizing {
 		return &connectapi.ControllerError{Code: protocol.ErrNotExited, Message: "child exit is still being finalized: " + childID}
 	}
 
@@ -4724,7 +4726,7 @@ func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID s
 // closeExitedCandidate rechecks the sweep's selection under the lifecycle
 // claim. Busy children and children still finishing exit are not eligible.
 func (c *Controller) closeExitedCandidate(childID string, now time.Time, olderThan time.Duration) ([]string, error) {
-	if !c.spawnClaims.tryClaimStopped(childID) {
+	if _, claimed := c.tryClaimClose(childID); !claimed {
 		return nil, nil
 	}
 	defer c.spawnClaims.release(childID)

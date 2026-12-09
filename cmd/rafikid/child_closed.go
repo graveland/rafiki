@@ -21,6 +21,24 @@ func closeLifecycleBusy(childID string) error {
 	}
 }
 
+// tryClaimClose refuses to claim while an exit handler still needs to do
+// stopped-row work. Keep the manager read-locked across the check and the
+// nonblocking claim so Add/Remove cannot cross that admission decision. The
+// loss marker is set before the runner exits and survives Remove until the
+// handler has registered the pending resume or attempted to take its claim.
+// The claim mutex is a leaf; nothing waits on a lifecycle claim while locked.
+func (c *Controller) tryClaimClose(childID string) (finalizing, claimed bool) {
+	c.cm.mu.RLock()
+	defer c.cm.mu.RUnlock()
+	if _, tracked := c.cm.children[childID]; tracked {
+		return true, false
+	}
+	if _, recovering := c.darajaLost.Load(childID); recovering {
+		return true, false
+	}
+	return false, c.spawnClaims.tryClaimStopped(childID)
+}
+
 // checkRelaunchOpen runs under the same claim as Close. A Delete may commit
 // but lose its acknowledgement, leaving an exited snapshot for Close to retry.
 // The durable tombstone must then refuse a replacement before it can launch.
