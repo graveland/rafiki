@@ -96,15 +96,41 @@ func TestSplitDedupesWithinEnvelope(t *testing.T) {
 func TestSplitReservedKey(t *testing.T) {
 	c := assert.NewAborting(t)
 	hex := strings.Repeat("a", 64)
-	envelope := fmt.Appendf(nil, `{"a":{"$part":%[1]q,"x":1},"b":{"$part":%[1]q},"c":{"other":{"$part":%[1]q}}}`, hex)
+	envelope := fmt.Appendf(nil, `{"$part":%[1]q,"a":{"$part":%[1]q,"x":1},"b":{"$part":%[1]q},"c":{"other":{"$part":%[1]q}},"d":[[{"$part":5}]]}`, hex)
 	rewritten, parts, err := prefixpart.Split(envelope)
 	c.NoError(err)
-	c.Eq(2, len(parts))
-	c.Eq(fmt.Sprintf(`{"a":{"$part":"%x"},"b":{"$part":"%x"},"c":{"other":{"$part":%q}}}`, parts[0].Hash, parts[1].Hash, hex), string(rewritten))
+	c.Eq(3, len(parts))
+	c.Eq(fmt.Sprintf(`{"$part":%q,"a":{"$part":"%x"},"b":{"$part":"%x"},"c":{"other":{"$part":%q}},"d":[[{"$part":"%x"}]]}`,
+		hex, parts[0].Hash, parts[1].Hash, hex, parts[2].Hash), string(rewritten))
 	refs, err := prefixpart.Refs(rewritten)
 	c.NoError(err)
-	c.EqDeep([][32]byte{parts[0].Hash, parts[1].Hash}, refs)
+	c.EqDeep([][32]byte{parts[0].Hash, parts[1].Hash, parts[2].Hash}, refs)
 	checkRoundTrip(t, envelope, rewritten, parts)
+}
+
+func TestSplitReadersRejectMalformedReferences(t *testing.T) {
+	for _, tc := range []struct{ name, marker string }{
+		{"uppercase", fmt.Sprintf(`{"$part":%q}`, strings.Repeat("A", 64))},
+		{"nonhex", fmt.Sprintf(`{"$part":%q}`, strings.Repeat("g", 64))},
+		{"short", `{"$part":"abc"}`},
+		{"nonstring", `{"$part":5}`},
+		{"extra member", fmt.Sprintf(`{"$part":%q,"extra":true}`, strings.Repeat("a", 64))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			envelope := fmt.Appendf(nil, `{"nested":[[%s]]}`, tc.marker)
+			const want = "prefixpart: malformed part reference"
+			_, err := prefixpart.Refs(envelope)
+			c.Eq(want, fmt.Sprint(err))
+			_, err = prefixpart.Expand(envelope, nil)
+			c.Eq(want, fmt.Sprint(err))
+			_, err = prefixpart.ExpandPrefix(t.Context(), nil, envelope, true)
+			c.Eq(want, fmt.Sprint(err))
+			legacy, err := prefixpart.ExpandPrefix(t.Context(), nil, envelope, false)
+			c.NoError(err)
+			c.Eq(string(envelope), string(legacy))
+		})
+	}
 }
 
 func TestExpandMissingPartFails(t *testing.T) {

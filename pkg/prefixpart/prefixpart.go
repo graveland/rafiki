@@ -31,6 +31,10 @@ type Part struct {
 
 // Canonical sorts object keys and removes insignificant whitespace. Unlike
 // convtree.Canon, it preserves cache_control and explicit nulls as content.
+// It also preserves number spelling from its input. JSONB preserves numeric
+// values, not wire spelling. Splitting the wire envelope and splitting the
+// same envelope read from JSONB can therefore produce duplicate parts at
+// different addresses, and their comparison keys can falsely indicate drift.
 func Canonical(v json.RawMessage) ([]byte, error) {
 	value, err := decode(v)
 	if err != nil {
@@ -59,7 +63,8 @@ func decode(data []byte) (any, error) {
 func Hash(canonical []byte) [32]byte { return sha256.Sum256(canonical) }
 
 // Split replaces large values and objects bearing RefKey with references. It
-// returns each part once, in the order in which it is first referenced.
+// returns each part once, in the order in which it is first referenced. Pass
+// only unsplit envelopes: splitting again would store references as literals.
 func Split(envelope []byte) (rewritten []byte, parts []Part, err error) {
 	v, err := decode(envelope)
 	if err != nil {
@@ -123,21 +128,27 @@ func walkValue(value any, visit func(any) (any, error)) (any, error) {
 	return array, nil
 }
 
-func reference(value any) (hash [32]byte, ok bool) {
-	obj, ok := value.(map[string]any)
-	if !ok || len(obj) != 1 {
-		return hash, false
+var errMalformedReference = errors.New("prefixpart: malformed part reference")
+
+func reference(value any) (hash [32]byte, found bool, err error) {
+	obj, _ := value.(map[string]any)
+	raw, found := obj[RefKey]
+	if !found {
+		return hash, false, nil
 	}
-	s, ok := obj[RefKey].(string)
-	if !ok || len(s) != hex.EncodedLen(len(hash)) {
-		return hash, false
+	s, ok := raw.(string)
+	if len(obj) != 1 || !ok || len(s) != hex.EncodedLen(len(hash)) || s != strings.ToLower(s) {
+		return hash, false, errMalformedReference
 	}
-	_, err := hex.Decode(hash[:], []byte(s))
-	return hash, err == nil
+	if _, err := hex.Decode(hash[:], []byte(s)); err != nil {
+		return hash, false, errMalformedReference
+	}
+	return hash, true, nil
 }
 
-// Refs returns the distinct hashes at reference positions in a split envelope.
-// Valid non-object JSON has no reference positions.
+// Refs returns the distinct hashes at reference positions in an envelope
+// written by Split. A malformed marker returns an error. Valid non-object
+// JSON has no reference positions.
 func Refs(envelope []byte) ([][32]byte, error) {
 	v, err := decode(envelope)
 	if err != nil {
@@ -145,27 +156,36 @@ func Refs(envelope []byte) ([][32]byte, error) {
 	}
 	var refs [][32]byte
 	seen := make(map[[32]byte]bool)
-	err = walk(v, func(value any) (any, error) {
-		if hash, ok := reference(value); ok && !seen[hash] {
+	if err := walk(v, func(value any) (any, error) {
+		hash, found, err := reference(value)
+		if err != nil {
+			return nil, err
+		}
+		if found && !seen[hash] {
 			seen[hash] = true
 			refs = append(refs, hash)
 		}
 		return value, nil
-	})
-	return refs, err
+	}); err != nil {
+		return nil, err
+	}
+	return refs, nil
 }
 
 // Expand substitutes part content at reference positions and returns canonical
 // JSON. Only pass envelopes written by Split: a literal in a raw envelope
-// could look like a part reference.
+// could look like a part reference. A malformed marker returns an error.
 func Expand(envelope []byte, lookup func([32]byte) ([]byte, bool)) ([]byte, error) {
 	v, err := decode(envelope)
 	if err != nil {
 		return nil, err
 	}
 	if err := walk(v, func(value any) (any, error) {
-		hash, ok := reference(value)
-		if !ok {
+		hash, found, err := reference(value)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
 			return value, nil
 		}
 		content, ok := lookup(hash)
