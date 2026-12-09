@@ -217,7 +217,7 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 	if err := precheckPgClient(configured, "pg_dump", pgDumpMissing); err != nil {
 		return fmt.Errorf("rafikid db backup: %w", err)
 	}
-	dsn, err := resolveDSN(ctx, configured)
+	dsn, err := resolvePGToolDSN(ctx, configured)
 	if err != nil {
 		return err
 	}
@@ -228,7 +228,7 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 	if err := precheckPGToolTLS("rafikid db backup", dsn); err != nil {
 		return err
 	}
-	if err := checkPgDumpVersion(ctx, pgDump, dsn); err != nil {
+	if err := checkPgDumpVersion(ctx, pgDump, configured, dsn); err != nil {
 		return err
 	}
 
@@ -265,10 +265,16 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 }
 
 // checkPgDumpVersion refuses a pg_dump that cannot dump this server.
-func checkPgDumpVersion(ctx context.Context, pgDump, dsn string) error {
-	out, err := exec.CommandContext(ctx, pgDump, "--version").Output()
+func checkPgDumpVersion(ctx context.Context, pgDump, configured, toolDSN string) error {
+	cmd := exec.CommandContext(ctx, pgDump, "--version")
+	cmd.Env = pgToolBaseEnv(os.Environ())
+	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("rafikid db backup: pg_dump --version: %w", err)
+	}
+	dsn, err := pgToolProbeDSN(configured, toolDSN)
+	if err != nil {
+		return err
 	}
 	serverMajor, err := serverMajorVersion(ctx, dsn)
 	if err != nil {

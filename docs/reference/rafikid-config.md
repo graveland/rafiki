@@ -112,7 +112,11 @@ or `PGSSLPASSWORD`, or run the command on Linux. A `PGSSLPASSWORD` fallback is
 only added when the selected external connection can use TLS and has a client
 key configured or discovered by default. Merely setting it does not affect
 embedded or password-only connections. The macOS restriction does not affect
-pgx connections made by rafikid. For DSNs that select an existing service by name, use libpq
+pgx connections made by rafikid. The wrappers do not inherit ambient `PG*`
+settings, `RAFIKI_DB`, or `RAFIKI_TEST_DSN`; only a connecting client receives
+its selected settings. The non-connecting `pg_dump --version` probe receives
+none of them. The daemon's own pgx connections still honor PostgreSQL service
+precedence. For DSNs that select an existing service by name, use libpq
 clients directly with that service.
 
 The memory-based embedded defaults fall back to `128MB` shared buffers and `4GB` effective cache

@@ -138,7 +138,7 @@ func externalDSNCredentials(dsn string) (string, error) {
 			sslPassword = ""
 		}
 	}
-	if sslPassword != "" && !usesTLSClientKey(params, serviceSettings) {
+	if sslPassword != "" && !usesTLSClientKey(params, serviceSettings, true) {
 		sslPassword = ""
 	}
 	return rafikidconfig.AddDSNCredentials(dsn, password, sslPassword)
@@ -146,13 +146,16 @@ func externalDSNCredentials(dsn string) (string, error) {
 
 // Only attach a fallback TLS passphrase when the selected connection has a
 // client key. A shared environment can serve password-only databases too.
-func usesTLSClientKey(params, serviceSettings map[string]string) bool {
+func usesTLSClientKey(params, serviceSettings map[string]string, usePGEnv bool) bool {
 	setting := func(key, env string) (string, bool) {
 		if value, ok := params[key]; ok {
 			return value, true
 		}
 		if value, ok := serviceSettings[key]; ok {
 			return value, true
+		}
+		if !usePGEnv {
+			return "", false
 		}
 		value := os.Getenv(env)
 		return value, value != ""
@@ -173,6 +176,44 @@ func usesTLSClientKey(params, serviceSettings map[string]string) bool {
 	_, certErr := os.Stat(filepath.Join(dir, "postgresql.crt"))
 	_, keyErr := os.Stat(filepath.Join(dir, "postgresql.key"))
 	return certErr == nil && keyErr == nil
+}
+
+// resolvePGToolDSN follows the wrappers' isolated libpq environment. In
+// particular, ambient PGSERVICE, PGSSLKEY and PGSSLMODE are not settings of
+// the target passed to a client. Explicit service DSNs remain unsupported by
+// the adapter, which reports that refusal at invocation time.
+func resolvePGToolDSN(ctx context.Context, dsn string) (string, error) {
+	if isEmbedded(dsn) {
+		return resolveDSN(ctx, dsn)
+	}
+	if pgPassword == "" && pgSSLPassword == "" {
+		return dsn, nil
+	}
+	params, err := parseConninfo(dsn)
+	if err != nil {
+		return dsn, nil // Report invalid conninfo at the usual invocation boundary.
+	}
+	if _, hasService := params["service"]; hasService {
+		return dsn, nil
+	}
+	password, sslPassword := pgPassword, pgSSLPassword
+	if _, explicit := params["password"]; explicit {
+		password = ""
+	}
+	if _, explicit := params["sslpassword"]; explicit || !usesTLSClientKey(params, nil, false) {
+		sslPassword = ""
+	}
+	return rafikidconfig.AddDSNCredentials(dsn, password, sslPassword)
+}
+
+// The backup version and restore ownership probes use pgx, not the isolated
+// libpq environment. Resolve the original external DSN so service settings
+// keep their precedence over the daemon's captured fallbacks.
+func pgToolProbeDSN(configured, toolDSN string) (string, error) {
+	if isEmbedded(configured) {
+		return toolDSN, nil
+	}
+	return externalDSNCredentials(configured)
 }
 
 // databaseConfigError avoids pgx's best-effort DSN redaction. A parse error

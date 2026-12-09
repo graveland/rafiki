@@ -70,7 +70,7 @@ Everything after "--" is handed to psql unchanged.`,
 			if err := precheckPgClient(db, "psql", psqlMissing); err != nil {
 				return err
 			}
-			dsn, err := resolveDSN(cmd.Context(), db)
+			dsn, err := resolvePGToolDSN(cmd.Context(), db)
 			if err != nil {
 				return err
 			}
@@ -214,6 +214,20 @@ func psqlInvocation(configured, dsn string, args, environ []string) (pgToolInv, 
 	return inv, nil
 }
 
+// pgToolBaseEnv excludes both daemon DSN sources and every ambient libpq
+// setting. Only an actual client invocation adds back its selected settings.
+func pgToolBaseEnv(environ []string) []string {
+	env := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "PG") || paths.IsDaemonDBEnvKey(key) || key == "RAFIKI_TEST_DSN" {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return env
+}
+
 // pgToolInvocation builds the argv, environment and target line for one libpq
 // client (psql, pg_dump, ...). prefix is how the command names itself in
 // messages; name is argv[0] and the word a refusal tells the operator to run
@@ -228,13 +242,7 @@ func pgToolInvocation(prefix, path, name, configured, dsn string, args, environ 
 	// Every inherited PG* variable is dropped first: an exported PGHOST from the
 	// operator's shell would otherwise be what the client dials, and the DSN's own
 	// values are appended after, so each mapped keyword wins.
-	env := make([]string, 0, len(environ)+len(kw))
-	for _, kv := range environ {
-		if key, _, _ := strings.Cut(kv, "="); strings.HasPrefix(key, "PG") || paths.IsDaemonDBEnvKey(key) {
-			continue
-		}
-		env = append(env, kv)
-	}
+	env := pgToolBaseEnv(environ)
 	keys := make([]string, 0, len(kw))
 	for k := range kw {
 		keys = append(keys, k)

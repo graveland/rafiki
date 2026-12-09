@@ -335,7 +335,7 @@ func restoreDumpArchive(ctx context.Context, configured, path string, noOwner bo
 	if err := precheckPgClient(configured, "pg_restore", pgRestoreMissing); err != nil {
 		return fmt.Errorf("rafikid db restore: %w", err)
 	}
-	dsn, err := resolveDSN(ctx, configured)
+	dsn, err := resolvePGToolDSN(ctx, configured)
 	if err != nil {
 		return err
 	}
@@ -362,7 +362,11 @@ func restoreDumpArchive(ctx context.Context, configured, path string, noOwner bo
 	// superuser restore therefore keeps the archive's OWNER TO statements, which
 	// put the original owners back — for an in-place restore that IS the daemon's
 	// role.
-	superuser, err := restoreConnectedSuperuser(ctx, dsn)
+	probeDSN, err := pgToolProbeDSN(configured, dsn)
+	if err != nil {
+		return err
+	}
+	superuser, err := restoreConnectedSuperuser(ctx, probeDSN)
 	if err != nil {
 		return fmt.Errorf("rafikid db restore: %w", err)
 	}

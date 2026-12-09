@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -858,4 +859,74 @@ func TestDbBackupDoesNotStopAServerAfterAnInterrupt(t *testing.T) {
 	entries, rerr := os.ReadDir(dir)
 	c.NoError(rerr, "read the backup directory")
 	c.Eq(0, len(entries), "an interrupted backup must leave no file behind, got: %v", entries)
+}
+
+func TestDbBackupBothPgDumpExecsIsolateDBCredentials(t *testing.T) {
+	for _, source := range []string{"flag-over-RAFIKI_DB", "RAFIKI_TEST_DSN"} {
+		t.Run(source, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			t.Setenv("RECORD_DIR", dir)
+			t.Setenv("RETAIN_ME", "present")
+			for _, key := range []string{"PGPASSWORD", "PGSSLPASSWORD", "PGPASSFILE", "PGSSLKEY", "PGOPTIONS"} {
+				t.Setenv(key, "inherited-db-marker")
+			}
+			t.Setenv("PGSERVICE", "")
+			privateDBCredentials(t, "", "")
+			// Put markers back in the process after startup capture to exercise
+			// filtering at each exec, not only startup's unsetting.
+			t.Setenv("PGPASSWORD", "inherited-db-marker")
+			t.Setenv("PGSSLPASSWORD", "inherited-db-marker")
+			t.Setenv("RAFIKI_DB", "postgres://alice:production-dsn-marker@localhost/unselected")
+			t.Setenv("RAFIKI_TEST_DSN", "postgres://alice:test-dsn-marker@localhost/unselected")
+			dsn := "host=localhost dbname=app user=alice sslmode=disable password=selected-login-marker"
+			if runtime.GOOS == "linux" {
+				dsn = "host=localhost dbname=app user=alice password=selected-login-marker sslpassword=selected-tls-marker"
+			}
+			if source == "RAFIKI_TEST_DSN" {
+				t.Setenv("RAFIKI_DB", "")
+				t.Setenv("RAFIKI_TEST_DSN", dsn)
+				dsn = dbDSNDefault()
+			}
+			stubServerMajor(t, 18)
+			c.NoError(os.WriteFile(filepath.Join(dir, "pg_dump"), []byte(`#!/bin/sh
+if [ "$1" = --version ]; then
+    /usr/bin/env > "$RECORD_DIR/version.env"
+    printf '%s\n' "$@" > "$RECORD_DIR/version.argv"
+    printf 'pg_dump (PostgreSQL) 18.3\n'
+    exit 0
+fi
+/usr/bin/env > "$RECORD_DIR/dump.env"
+printf '%s\n' "$@" > "$RECORD_DIR/dump.argv"
+if [ -n "$PGSERVICEFILE" ]; then
+    /bin/cat "$PGSERVICEFILE" > "$RECORD_DIR/tls.conf" || exit 1
+fi
+[ "$1" = -Fc ] && [ "$2" = -f ] && printf 'PGDMP fixture' > "$3"
+`), 0o755))
+			var stderr bytes.Buffer
+			c.NoError(runBackup(t.Context(), dsn, filepath.Join(dir, "archive.dump"), formatDump, false, &stderr))
+			for _, phase := range []string{"version", "dump"} {
+				environ := string(mustRead(t, filepath.Join(dir, phase+".env")))
+				for _, banned := range []string{"RAFIKI_DB=", "RAFIKI_TEST_DSN=", "PGSSLPASSWORD=", "inherited-db-marker", "production-dsn-marker", "test-dsn-marker", "selected-tls-marker"} {
+					c.False(strings.Contains(environ, banned), "%s passed a forbidden DB carrier (%s)", phase, banned)
+				}
+				c.StrContains(environ, "RETAIN_ME=present")
+				args := string(mustRead(t, filepath.Join(dir, phase+".argv")))
+				c.False(strings.Contains(args, "-marker"), "%s exposed a credential in argv", phase)
+				if phase == "version" {
+					c.Eq("--version\n", args)
+					c.NotStrContains(environ, "PGPASSWORD=")
+					c.NotStrContains(environ, "PGSERVICEFILE=")
+				} else {
+					c.StrContains(environ, "PGPASSWORD=selected-login-marker")
+				}
+			}
+			if runtime.GOOS == "linux" {
+				data := mustRead(t, filepath.Join(dir, "tls.conf"))
+				c.True(string(data) == "[rafiki]\nsslpassword=selected-tls-marker\n", "only the anonymous service descriptor carries the TLS fixture credential")
+			}
+			c.NotStrContains(stderr.String(), "-marker")
+		})
+	}
 }

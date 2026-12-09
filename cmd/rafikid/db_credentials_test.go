@@ -395,3 +395,59 @@ func TestDBCredentialsPasswordOnlyPsqlKeepsExecPassthrough(t *testing.T) {
 	c.NoError(root.ExecuteContext(t.Context()))
 	c.True(called)
 }
+
+func TestDBCredentialsPsqlIgnoresAmbientServiceForDisabledTLS(t *testing.T) {
+	const dsn = "host=localhost user=alice dbname=app sslmode=disable"
+	t.Setenv("PGSERVICE", "missing-service")
+	t.Setenv("PGSERVICEFILE", filepath.Join(t.TempDir(), "missing.conf"))
+	t.Setenv("PATH", fakePsqlDir(t))
+	old := execProcess
+	t.Cleanup(func() { execProcess = old })
+	for _, tc := range []struct{ name, fallback string }{{"without-fallback", ""}, {"with-fallback", "unused-tls-marker"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			privateDBCredentials(t, "", tc.fallback)
+			c := assert.NewAborting(t)
+			called := false
+			execProcess = func(_ string, argv, env []string) error {
+				called = true
+				c.EqDeep([]string{"psql", "-c", "select 1"}, argv)
+				sslmode, _ := envValue(env, "PGSSLMODE")
+				c.Eq("disable", sslmode)
+				for _, key := range []string{"PGSERVICE", "PGSERVICEFILE", "PGSSLPASSWORD"} {
+					_, set := envValue(env, key)
+					c.False(set, "isolated psql environment: %s", key)
+				}
+				return nil
+			}
+			root := newRootCmd()
+			root.SetArgs([]string{"db", "psql", "--db", dsn, "--", "-c", "select 1"})
+			c.NoError(root.ExecuteContext(t.Context()))
+			c.True(called)
+		})
+	}
+}
+
+func TestDBCredentialsPgxProbeKeepsServicePasswordPrecedence(t *testing.T) {
+	privateDBCredentials(t, "fallback-marker", "")
+	file := filepath.Join(t.TempDir(), "service.conf")
+	c := assert.NewAborting(t)
+	c.NoError(os.WriteFile(file, []byte("[probe]\npassword=service-marker\n"), 0o600))
+	t.Setenv("PGSERVICE", "probe")
+	t.Setenv("PGSERVICEFILE", file)
+	for _, tc := range []struct{ suffix, tool, probe string }{
+		{"", "fallback-marker", "service-marker"},
+		{" password=explicit-marker", "explicit-marker", "explicit-marker"},
+	} {
+		configured := "host=localhost user=alice dbname=app sslmode=disable" + tc.suffix
+		tool, err := resolvePGToolDSN(t.Context(), configured)
+		c.NoError(err)
+		kw, err := parseConninfo(tool)
+		c.NoError(err)
+		c.True(kw["password"] == tc.tool, "libpq ignores ambient service")
+		probe, err := pgToolProbeDSN(configured, tool)
+		c.NoError(err)
+		cfg, err := pgconn.ParseConfig(probe)
+		c.NoError(databaseConfigError(err))
+		c.True(cfg.Password == tc.probe, "actual pgx service precedence")
+	}
+}
