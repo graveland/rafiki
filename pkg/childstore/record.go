@@ -161,8 +161,9 @@ type ChildConfig struct {
 var ErrNameTaken = errors.New("childstore: name taken by a live sibling")
 
 // ErrClosed is returned by an upsert whose ChildRecord.RefuseIfClosed met a row
-// that already carries a close tombstone. The row was NOT written and is still
-// closed: the caller's answer is "this child is gone for good", never "retry".
+// that already carries a close tombstone. For a managed write the tombstone
+// must match the daemon, owner, and launch. The snapshot was not written; a
+// close retry may finish cleanup, but the tombstone must not be reopened.
 var ErrClosed = errors.New("childstore: row is closed")
 
 // ChildStore persists child state records.

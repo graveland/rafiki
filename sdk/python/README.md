@@ -442,9 +442,10 @@ Streaming calls retry too, with their delivery contracts spelled out:
   prompt), `settled()`/`wait()` settle it on the turn that prompt started — a
   busy status after the send, then idle — never on the idle it reports before
   picking the prompt up. Exited always settles.
-- A close observed during the watch settles as `"closed"`. On reconnect, stream end or a quiet read deadline, the SDK rechecks
-  `GetChild` and treats `not_found` as close after a successful initial
-  lookup. An initial `not_found` or any authorization error still raises.
+- A close observed during the watch settles as `"closed"`. On reconnect,
+  stream end or a quiet read deadline, the SDK rechecks `GetChild` and treats
+  `not_found` as close after a successful initial lookup. An initial
+  `not_found` or any authorization error still raises.
 - `settled()`/`wait()` resume from the highest event ordinal seen, including
   on a mid-stream reconnect. A settle that landed during the gap can be
   replayed only if its event is still retained. The daemon sweeps old rows
@@ -454,8 +455,8 @@ Streaming calls retry too, with their delivery contracts spelled out:
   `compaction_boundary`, and latest `child_closed`, when present. Scripts
   keep their full event logs, including after close. Use a wait
   timeout if the busy-to-idle transition establishing prompt settlement
-  might no longer be available. A child with no events yet watches from ordinal -1, never 0,
-  because 0 is its first real event.
+  might no longer be available. A child with no events yet watches from
+  ordinal -1, never 0, because 0 is its first real event.
 - `receive()` re-opens from the start of the inbox. Delivery is
   at-most-once — rows are consumed at the pull — so a stream that dies
   between pull and wire loses what it had not yet yielded. That is the

@@ -417,9 +417,9 @@ attempt, cause, retry_in }` that re-opens itself.
   sweeps old rows (`RAFIKI_EVENT_RETENTION`, default 24h), so ordinals can
   have gaps. Close prunes one bounded page for non-script children. The
   sweep trims the remaining closed log to the highest ordinal, latest
-  `turn_end` or `compaction_boundary`, and latest `child_closed` when present. Scripts keep their full event log even after
-  close. Use `get_history` to refresh a conversation transcript, not the
-  event cursor.
+  `turn_end` or `compaction_boundary`, and latest `child_closed` when present.
+  Scripts keep their full event log even after close. Use `get_history` to
+  refresh a conversation transcript, not the event cursor.
 - **Idle** (`policy.idle`, default 30s) re-opens at once and silently.
 - **Interruptions** (`unavailable`, a truncated stream, or a clean end) yield
   `Interrupted`, then re-open after a jittered exponential backoff

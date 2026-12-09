@@ -365,15 +365,9 @@ func TestExecutorSetRoundTrip(t *testing.T) {
 	}
 }
 
-// TestUpsertRefuseIfClosedLeavesTheTombstone pins the one row write that may NOT
-// clear closed_at: a native thread child's, whose id is deterministic
-// (<parent>:<thread>) and so can address a closed row on a later turn of the
-// same thread. The guard is the DATABASE's — the conflict update is gated on
-// closed_at IS NULL — so it holds even when the caller's own "is this row
-// closed?" read came back stale, which is the interleaving this exists for.
-//
-// The second half pins that the exception stays an exception: the SAME write
-// without the flag keeps the clear-on-write semantics every other caller has.
+// A deterministic native thread child ID can address a tombstoned row.
+// The database must reject that write even if an earlier IsClosed read
+// reported a live row. An unmanaged write without the flag can clear it.
 func TestUpsertRefuseIfClosedLeavesTheTombstone(t *testing.T) {
 	c := assert.NewAborting(t)
 	pool := scratchPool(t)
@@ -416,7 +410,51 @@ func TestUpsertRefuseIfClosedLeavesTheTombstone(t *testing.T) {
 	c.Require().NoError(s.Upsert(ctx, plain), "an ordinary write still clears closed_at")
 	closed, err = s.IsClosed(ctx, id)
 	c.Require().NoError(err, "is closed after the ordinary write")
-	c.False(closed, "the general Upsert semantics are unchanged for every other caller")
+	c.False(closed, "an unmanaged write without RefuseIfClosed can clear the tombstone")
+}
+
+func TestUpsertManagedSnapshotTombstoneAndFence(t *testing.T) {
+	ck := assert.NewAborting(t)
+	pool := scratchPool(t)
+	s := New(pool)
+	ctx := t.Context()
+	id := "c_test_" + ulid.Make().String()
+	launch := "launch_" + id
+	rec := childstore.ChildRecord{
+		ChildID: id, Kind: protocol.KindClaude, Status: string(protocol.StatusExited),
+		SpawnedAt: time.Now(), DaemonID: "daemon-a", OwnerUserID: insertOwner(t, pool),
+		Labels: map[string]string{childstore.DarajaLaunchLabel: launch}, RefuseIfClosed: true,
+	}
+	ck.NoError(s.Upsert(ctx, rec))
+	staleLaunch, staleDaemon, staleOwner := rec, rec, rec
+	staleLaunch.Labels = map[string]string{childstore.DarajaLaunchLabel: launch + "-stale"}
+	staleDaemon.DaemonID = "daemon-b"
+	staleOwner.OwnerUserID = insertOwner(t, pool)
+	checkFences := func() {
+		t.Helper()
+		for _, attempt := range []childstore.ChildRecord{staleLaunch, staleDaemon, staleOwner} {
+			attempt.Status = string(protocol.StatusIdle)
+			err := s.Upsert(ctx, attempt)
+			ck.Eq(fmt.Sprintf("childstoredb: child write fenced for %s", id), fmt.Sprint(err))
+		}
+	}
+	checkFences()
+	closed, err := s.IsClosed(ctx, id)
+	ck.NoError(err)
+	ck.False(closed)
+	ck.NoError(s.Delete(ctx, id))
+	var tombstone time.Time
+	ck.NoError(pool.QueryRow(ctx, `SELECT closed_at FROM conversations.child WHERE child_id=$1`, id).Scan(&tombstone))
+	checkFences()
+	rec.Status = string(protocol.StatusIdle)
+	ck.True(errors.Is(s.Upsert(ctx, rec), childstore.ErrClosed))
+	rec.RefuseIfClosed = false
+	ck.Eq(fmt.Sprintf("childstoredb: child write fenced for %s", id), fmt.Sprint(s.Upsert(ctx, rec)))
+	var after time.Time
+	var status string
+	ck.NoError(pool.QueryRow(ctx, `SELECT closed_at, status FROM conversations.child WHERE child_id=$1`, id).Scan(&after, &status))
+	ck.True(after.Equal(tombstone))
+	ck.Eq(string(protocol.StatusExited), status)
 }
 
 func TestDeletePrunesEventLogRows(t *testing.T) {

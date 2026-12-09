@@ -111,16 +111,10 @@ WHERE conversations.child.closed_at IS NULL
 
 // Upsert writes rec, creating the row or updating it in place.
 //
-// closed_at is cleared unconditionally — an upsert is the daemon asserting this
-// child is live, and writing into a tombstoned row without clearing it would
-// leave a row that exists, updates, and is never returned by List — invisible to
-// recovery and to rafiki list, with nothing to observe. Child ids are ULIDs and
-// are never reused, so this is defensive rather than a path anything takes.
-//
-// With rec.RefuseIfClosed, snapshot writes cannot clear a tombstone, whether
-// they race close or address a deterministic native child id. The conflict
-// update is gated on closed_at IS NULL (upsertLiveSQL). The daraja launch
-// fence also refuses writes to closed rows.
+// An unmanaged upsert without RefuseIfClosed may clear closed_at. Snapshot
+// writers set RefuseIfClosed to preserve tombstones. Managed writes always
+// refuse closed rows and require the same daemon, owner, and launch on conflict.
+// With RefuseIfClosed, a matching tombstone returns childstore.ErrClosed.
 //
 // executor_set is deliberately absent from the conflict update: a fresh row
 // gets it from the INSERT and every later change goes through SetExecutorSet,
@@ -185,11 +179,10 @@ func (s *Store) writeChild(ctx context.Context, rec childstore.ChildRecord, sql 
 		return fmt.Errorf("childstoredb: upsert %s: %w", rec.ChildID, err)
 	}
 	if tag.RowsAffected() == 0 {
-		if !rec.RefuseIfClosed || rec.Labels[childstore.DarajaLaunchLabel] != "" {
+		if !rec.RefuseIfClosed {
 			return fmt.Errorf("childstoredb: child write fenced for %s", rec.ChildID)
 		}
-		// Distinguish a tombstone from a stale snapshot of a managed launch.
-		closed, err := s.IsClosed(ctx, rec.ChildID)
+		closed, err := s.snapshotTombstoned(ctx, rec)
 		if err != nil {
 			return fmt.Errorf("childstoredb: check fenced child %s: %w", rec.ChildID, err)
 		}
@@ -201,9 +194,25 @@ func (s *Store) writeChild(ctx context.Context, rec childstore.ChildRecord, sql 
 	return nil
 }
 
+// snapshotTombstoned classifies a rejected snapshot write without changing any
+// row. A managed tombstone permits cleanup only for the same daemon, owner,
+// and launch, matching the identity predicates in upsertManagedSQL.
+func (s *Store) snapshotTombstoned(ctx context.Context, rec childstore.ChildRecord) (bool, error) {
+	launch := rec.Labels[childstore.DarajaLaunchLabel]
+	if launch == "" {
+		return s.IsClosed(ctx, rec.ChildID)
+	}
+	var closed bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conversations.child
+		WHERE child_id = $1 AND closed_at IS NOT NULL
+		  AND daemon_id IS NOT DISTINCT FROM $2
+		  AND owner_user_id IS NOT DISTINCT FROM $3::uuid
+		  AND labels->>'rafiki/daraja-notice-launch' = $4)`,
+		rec.ChildID, rec.DaemonID, nullString(rec.OwnerUserID), launch).Scan(&closed)
+	return closed, err
+}
+
 // SetExecutorSet writes the executor_set column of a live row and nothing else.
-// The closed_at guard is what keeps a late write from reopening a child: the
-// upsert clears closed_at unconditionally, this never touches it.
 func (s *Store) SetExecutorSet(ctx context.Context, childID string, set []string) error {
 	if _, err := s.pool.Exec(ctx,
 		`UPDATE conversations.child SET executor_set = $2

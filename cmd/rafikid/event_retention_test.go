@@ -19,6 +19,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/clock"
 	"go.graveland.dev/rafiki/pkg/eventlogdb"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
@@ -237,8 +238,17 @@ func TestEventRetentionControllerClose(t *testing.T) {
 }
 
 func TestEventRetentionCloseRetriesCommittedTombstone(t *testing.T) {
-	for _, name := range []string{"Close", "CloseAllExited"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		bulk    bool
+		managed bool
+	}{
+		{name: "Close"},
+		{name: "CloseAllExited", bulk: true},
+		{name: "CloseManaged", managed: true},
+		{name: "CloseAllExitedManaged", bulk: true, managed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ck := assert.NewAborting(t)
 			pool := scratchPool(t)
 			ctrl := newTestController(t)
@@ -251,13 +261,34 @@ func TestEventRetentionCloseRetriesCommittedTombstone(t *testing.T) {
 			ctrl.evlog = log
 			id := newChildID()
 			ctx := t.Context()
-			var convID string
-			ck.NoError(pool.QueryRow(ctx, `INSERT INTO conversations.conversation (origin_entrypoint, driven_by)
-				VALUES ('test', 'server') RETURNING id::text`).Scan(&convID))
-			ctrl.st.Insert(&childstore.Session{
-				ChildID: id, Kind: protocol.KindFundi, Status: protocol.StatusExited, SessionID: convID,
+			session := &childstore.Session{
+				ChildID: id, Kind: protocol.KindFundi, Status: protocol.StatusExited,
 				StartedAt: time.Now(), ExitedAt: time.Now(), Cwd: t.TempDir(),
-			})
+			}
+			var parentID string
+			var externalRef *string
+			if tc.managed {
+				externalRef = &id
+				ctrl.daemonID = "test-daemon-" + id
+				parentID = newChildID()
+				ck.NoError(store.Upsert(ctx, childstore.ChildRecord{
+					ChildID: parentID, Kind: protocol.KindFundi, Status: string(protocol.StatusIdle),
+					SpawnedAt: time.Now(), DaemonID: ctrl.daemonID,
+				}))
+				session.Kind = protocol.KindClaude
+				session.Labels = map[string]string{
+					childstore.DarajaLaunchLabel: "launch-" + id,
+					"rafiki/parent":              parentID,
+					"rafiki/root":                parentID,
+				}
+			}
+			var convID string
+			ck.NoError(pool.QueryRow(ctx, `INSERT INTO conversations.conversation (origin_entrypoint, driven_by, external_ref)
+				VALUES ('test', 'server', $1) RETURNING id::text`, externalRef).Scan(&convID))
+			if !tc.managed {
+				session.SessionID = convID
+			}
+			ctrl.st.Insert(session)
 			ck.NoError(ctrl.writeRecord(id))
 			jobID := "sch_" + id
 			_, err := jobs.Create(ctx, schedules.Job{
@@ -276,7 +307,7 @@ func TestEventRetentionCloseRetriesCommittedTombstone(t *testing.T) {
 			ck.NoError(err)
 			ck.Empty(rows)
 
-			if name == "Close" {
+			if !tc.bulk {
 				ck.NoError(ctrl.Close(id))
 			} else {
 				closed, err := ctrl.CloseAllExited(0, nil)
@@ -299,6 +330,12 @@ func TestEventRetentionCloseRetriesCommittedTombstone(t *testing.T) {
 			ck.NoError(err)
 			ck.Eq(1, len(rows))
 			ck.Eq("child_closed", rows[0].Type)
+			if tc.managed {
+				pending, err := inboxdb.New(pool).Pending(ctx, parentID)
+				ck.NoError(err)
+				ck.Len(pending, 1)
+				ck.StrContains(pending[0].Text, "closed without a remote stop receipt")
+			}
 		})
 	}
 }

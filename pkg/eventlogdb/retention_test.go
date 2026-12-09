@@ -180,30 +180,57 @@ func TestClosePrunesOnePageAndZeroCutoffSweepFinishes(t *testing.T) {
 		WHERE child_id=$1 AND ordinal IN (2,$2)`, id, n-2)
 	ck.NoError(err)
 	store := childstoredb.New(f.pool)
-	checkCount := func(want int) {
-		var got int
-		ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.event_log WHERE child_id=$1`, id).Scan(&got))
-		ck.Eq(want, got)
-	}
 	ck.NoError(store.Delete(ctx, id))
 	closed, err := store.IsClosed(ctx, id)
 	ck.NoError(err)
 	ck.True(closed)
-	// A bounded oldest page keeps its own three anchors. The global anchors
-	// are all beyond the page, so none need a full-child scan at close.
-	const left = n - batch + 3
-	checkCount(left)
-	f.checkOrdinals(id, n-5, n-4, n-3, n-2, n-1)
+	// The first page keeps its own three anchors. The global anchors are
+	// beyond the page, and every row beyond the page must be untouched.
+	closeSurvivors := func() []int32 {
+		t.Helper()
+		rows, err := f.log.Read(ctx, id, -1, n)
+		ck.NoError(err)
+		got := make([]int32, 0, len(rows))
+		for _, row := range rows {
+			got = append(got, row.Ordinal)
+		}
+		return got
+	}
+	want := []int32{1, 2, batch - 1}
+	for ordinal := int32(batch); ordinal < n; ordinal++ {
+		want = append(want, ordinal)
+	}
+	ck.EqDeep(want, closeSurvivors())
 	ck.NoError(store.Delete(ctx, id))
-	checkCount(left)
+	ck.EqDeep(want, closeSurvivors())
 	deleted, err := f.log.Sweep(ctx, time.Time{}, 101)
 	ck.NoError(err)
-	ck.Eq(int64(left-3), deleted)
+	ck.Eq(int64(len(want)-3), deleted)
 	f.checkOrdinals(id, -1, n-4, n-2, n-1)
 	deleted, err = f.log.Sweep(ctx, time.Time{}, 101)
 	ck.NoError(err)
 	ck.Eq(int64(0), deleted)
 	f.checkOrdinals(id, -1, n-4, n-2, n-1)
+}
+
+func TestCloseKeepsGlobalWitnessInsideFirstPage(t *testing.T) {
+	f := newRetentionFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	const batch = eventlogdb.ClosePruneBatch
+	const n = batch + 500
+	id := f.seed("open", f.now, n, 5, -1)
+	ck.NoError(childstoredb.New(f.pool).Delete(ctx, id))
+	// The only fork-fit witness is inside the pruned page. The page head
+	// survives close too, but only the witness and global head survive sweep.
+	var inPage []int32
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT array_agg(ordinal ORDER BY ordinal)
+		FROM conversations.event_log WHERE child_id=$1 AND ordinal < $2`, id, batch).Scan(&inPage))
+	ck.EqDeep([]int32{5, batch - 1}, inPage)
+	deleted, err := f.log.Sweep(ctx, time.Time{}, 101)
+	ck.NoError(err)
+	ck.Eq(int64(n-batch), deleted)
+	f.checkOrdinals(id, -1, 5, n-1)
 }
 
 func TestSweepWholeBacklog(t *testing.T) {
