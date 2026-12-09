@@ -1,10 +1,8 @@
 package main
 
 import (
-	"strings"
-	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"go.graveland.dev/rafiki/pkg/store"
 
@@ -16,41 +14,54 @@ import (
 // A takeover invalidates leases in bulk, so a serial kill loop can outlast the
 // TTL of the leases it has not renewed yet.
 func TestRenewThenKillOrdersAndParallelises(t *testing.T) {
-	c := assert.NewCollecting(t)
-	var mu sync.Mutex
-	var order []string
-
-	lost := func(childID string) {
-		mu.Lock()
-		order = append(order, "kill:"+childID)
-		mu.Unlock()
-		time.Sleep(50 * time.Millisecond)
-	}
-	renew := func(childID string) (bool, error) {
-		mu.Lock()
-		order = append(order, "renew:"+childID)
-		mu.Unlock()
-		return false, nil
-	}
-
-	held := map[string]store.Lease{
-		"c1": {ConversationID: "v1", Token: "t1"},
-		"c2": {ConversationID: "v2", Token: "t2"},
-		"c3": {ConversationID: "v3", Token: "t3"},
-	}
-
-	start := time.Now()
-	renewThenKill(held, renew, lost)
-	elapsed := time.Since(start)
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	c.Require().Len(order, 6, "recorded %d events, want 6", len(order))
-	for i, ev := range order[:3] {
-		if !strings.HasPrefix(ev, "renew:") {
-			t.Errorf("event %d = %q, want a renew — every renewal must precede every kill", i, ev)
+	synctest.Test(t, func(t *testing.T) {
+		c := assert.NewAborting(t)
+		held := map[string]store.Lease{
+			"c1": {ConversationID: "v1", Token: "t1"},
+			"c2": {ConversationID: "v2", Token: "t2"},
+			"c3": {ConversationID: "v3", Token: "t3"},
 		}
-	}
-	c.LessOrEqual(120*time.Millisecond, elapsed, "took")
+		type call struct {
+			childID string
+			kill    bool
+		}
+		calls := make(chan call, 2*len(held))
+		releaseKills := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			renewThenKill(held, func(childID string) (bool, error) {
+				calls <- call{childID: childID}
+				return false, nil
+			}, func(childID string) {
+				calls <- call{childID: childID, kill: true}
+				<-releaseKills
+			})
+		}()
+
+		// Even a serial implementation becomes quiescent, but only its first
+		// kill can enter. Snapshot the calls, then release before asserting so
+		// the serial case fails normally without stranding a goroutine.
+		synctest.Wait()
+		var beforeRelease []call
+		for len(calls) > 0 {
+			beforeRelease = append(beforeRelease, <-calls)
+		}
+		close(releaseKills)
+		<-done
+
+		c.Len(beforeRelease, 2*len(held), "all renewals and kills must enter before any kill can finish: %v", beforeRelease)
+		renewed, killed := map[string]bool{}, map[string]bool{}
+		for i, call := range beforeRelease {
+			c.Eq(i >= len(held), call.kill, "call %d (%s): every renewal must precede every kill", i, call.childID)
+			seen := renewed
+			if call.kill {
+				seen = killed
+			}
+			_, known := held[call.childID]
+			c.True(known, "call for unknown lease %s", call.childID)
+			c.False(seen[call.childID], "duplicate call: %+v", call)
+			seen[call.childID] = true
+		}
+	})
 }

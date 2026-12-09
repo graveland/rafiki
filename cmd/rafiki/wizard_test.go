@@ -187,35 +187,60 @@ func TestWaitForSocketAlreadyThere(t *testing.T) {
 	}
 }
 
-func TestWaitForSocketCreatedLater(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "ws")
-	if err != nil {
-		t.Fatal(err)
+// socketWatchContext signals when waitForSocket reaches its watch select,
+// after arming the watch and checking the initially absent socket.
+type socketWatchContext struct {
+	context.Context
+	watching chan struct{}
+}
+
+func (c socketWatchContext) Done() <-chan struct{} {
+	select {
+	case c.watching <- struct{}{}:
+	default:
 	}
+	return c.Context.Done()
+}
+
+func TestWaitForSocketCreatedLater(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir, err := os.MkdirTemp("/tmp", "ws")
+	c.NoError(err, "short Unix socket directory")
 	defer os.RemoveAll(dir)
 
+	// Match rafikid's publication: the final name never points at a bound
+	// but not yet listening socket. On Linux a direct bind emits CREATE
+	// before listen, so the watcher can probe too early and see no retry event.
 	path := filepath.Join(dir, "s.sock")
-	lnCh := make(chan net.Listener, 1)
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		ln, err := net.Listen("unix", path)
-		if err != nil {
-			t.Errorf("listen: %v", err)
-			lnCh <- nil
-			return
-		}
-		lnCh <- ln
-	}()
+	staging := filepath.Join(dir, ".stage")
+	c.NoError(os.Mkdir(staging, 0o700), "create staging directory")
+	tmp := filepath.Join(staging, "s")
+	ln, err := net.Listen("unix", tmp)
+	c.NoError(err, "listen at the staging name")
+	defer ln.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	if err := waitForSocket(ctx, path); err != nil {
-		t.Fatalf("waitForSocket on a socket created after the watch: %v", err)
+	watching := make(chan struct{}, 1)
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		defer close(done)
+		waitErr = waitForSocket(socketWatchContext{Context: ctx, watching: watching}, path)
+	}()
+	defer func() {
+		cancel()
+		<-done // join the watcher before removing its directory
+	}()
+	select {
+	case <-watching:
+	case <-done:
+		t.Fatalf("waitForSocket returned before reaching the watch select: %v", waitErr)
+	case <-ctx.Done():
+		t.Fatalf("waitForSocket did not arm its watch: %v", ctx.Err())
 	}
-	if ln := <-lnCh; ln != nil {
-		ln.Close()
-	}
+	c.NoError(os.Rename(tmp, path), "publish the listening socket after the initial probe")
+	<-done
+	c.NoError(waitErr, "waitForSocket must observe the delayed socket publication")
 }
 
 func TestWaitForSocketContextDeadline(t *testing.T) {

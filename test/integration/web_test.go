@@ -167,56 +167,31 @@ func TestWebProxiesControlToTheDaemon(t *testing.T) {
 	_, err := client.ListChildren(listCtx, connect.NewRequest(&rafikiv1.ListChildrenRequest{}))
 	c.NoError(err, "ListChildren through the proxy")
 
-	// Open the all-subject durable stream of child_spawned events FIRST, then
-	// spawn. A from-now StreamEvents sends no response headers until its first
-	// live message, so the call itself blocks until an event arrives: it must
-	// run in a goroutine or the spawn that produces that event would never
-	// happen.
-	streamCtx, streamCancel := context.WithCancel(context.Background())
-	t.Cleanup(streamCancel)
-	streamCh := make(chan *connect.ServerStreamForClient[rafikiv1.Event], 1)
-	streamErr := make(chan error, 1)
-	go func() {
-		s, err := client.StreamEvents(streamCtx, connect.NewRequest(&rafikiv1.StreamEventsRequest{
-			Subject: allEventsSubject(),
-			Tier:    rafikiv1.EventTier_EVENT_TIER_DURABLE,
-			Types:   []string{"child_spawned"},
-		}))
-		if err != nil {
-			streamErr <- err
-			return
-		}
-		streamCh <- s
-	}()
+	// StreamEvents can return a client handle before the HTTP response
+	// arrives. Wait for the headers flushed by the daemon after SubscribeAll
+	// and forwarded by rafiki web, not merely for the handle. Without a
+	// cursor, publishing before registration can lose the event for this test.
+	streamCtx, streamCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer streamCancel()
+	stream, err := client.StreamEvents(streamCtx, connect.NewRequest(&rafikiv1.StreamEventsRequest{
+		Subject: allEventsSubject(),
+		Tier:    rafikiv1.EventTier_EVENT_TIER_DURABLE,
+		Types:   []string{"child_spawned"},
+	}))
+	c.NoError(err, "StreamEvents through the proxy")
+	defer func() { _ = stream.Close() }()
+	contentType := stream.ResponseHeader().Get("Content-Type")
+	c.NoError(streamCtx.Err(), "StreamEvents response headers did not arrive before spawn")
+	c.Eq("application/connect+proto", contentType, "expected Connect streaming response headers before spawn")
 
 	childID := d.spawnChild(t)
 	c.NotEq("", childID, "spawn returned an empty childId")
-
-	var stream *connect.ServerStreamForClient[rafikiv1.Event]
-	select {
-	case stream = <-streamCh:
-	case err := <-streamErr:
-		t.Fatalf("StreamEvents through the proxy: %v", err)
-	case <-time.After(30 * time.Second):
-		t.Fatal("StreamEvents never opened through the proxy within 30s")
-	}
-	defer func() { _ = stream.Close() }()
-
-	// The event for the child we just spawned must arrive through the proxy.
-	spawned := make(chan struct{})
-	go func() {
-		for stream.Receive() {
-			if cs := stream.Msg().GetChildSpawned(); cs != nil && cs.GetChildId() == childID {
-				close(spawned)
-				return
-			}
+	for stream.Receive() {
+		if cs := stream.Msg().GetChildSpawned(); cs != nil && cs.GetChildId() == childID {
+			return
 		}
-	}()
-	select {
-	case <-spawned:
-	case <-time.After(30 * time.Second):
-		t.Fatalf("no child_spawned event for %s arrived through the proxy within 30s", childID)
 	}
+	t.Fatalf("no child_spawned event for %s arrived through the proxy: %v", childID, stream.Err())
 }
 
 // TestWebSecondCodeUseRefused pins single-use semantics: a launch code
