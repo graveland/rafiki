@@ -263,7 +263,7 @@ class Client:
         # remember why for the error messages that matter.
         self._child = child
         # child_id -> the child's event-log ordinal just before this client's
-        # latest prompt Send. While set, a settle must be a busy -> idle
+        # latest Send accepted as PROMPT. While set, a settle must be a busy -> idle
         # transition AFTER that ordinal: a fundi child reports idle between
         # the Send and its turn starting, and settling on that idle reads a
         # transcript the prompt has not reached. See _settle_one.
@@ -562,24 +562,21 @@ class Client:
         For user and script credentials, prompt queues, steer injects into a
         running turn, and abort cancels it (blocks ignored). For fundi or claude
         credentials, prompt and steer both deliver attributed agent messages
-        as steers, and abort is refused. Use explicit ``mode="steer"`` with
-        those credentials when waiting on a running turn: requesting prompt
-        tells this SDK to expect a new turn. ``attachments`` are extra blocks
+        as steers, and abort is refused. ``attachments`` are extra blocks
         beside the text, each ``{"image": {"mediaType": ..., "data": bytes}}``
         or a generated ContentBlock."""
         blocks = [_gen.event_pb.ContentBlock(index=0, text=_gen.event_pb.TextBlock(text=msg))]
         for a in attachments or []:
             blocks.append(a if isinstance(a, _gen.event_pb.ContentBlock) else _block_from_dict(a))
         req = _gen.control_pb.SendRequest(child_id=child_id, mode=_mode_wire(mode), blocks=blocks)
-        # A prompt starts new work, so a later settled()/wait() on this child
-        # must see that work's turn end, not the idle the child sits in until
-        # the prompt is picked up. The floor is read BEFORE the Send so a turn
-        # that starts and ends immediately still lands above it.
-        floor = _latest_ordinal(self.get(child_id)) if mode == "prompt" else None
-        message_id = self._call("Send", req, _gen.control_pb.SendResponse).message_id
-        if floor is not None:
+        # Take the cursor before a possible prompt so an immediately completed
+        # turn is still replayable. Only the daemon's effective mode can tell
+        # us whether to arm the new-turn check: an agent PROMPT becomes STEER.
+        floor = _latest_ordinal(self.get(child_id)) if req.mode == "SEND_MODE_PROMPT" else None
+        response = self._call("Send", req, _gen.control_pb.SendResponse)
+        if floor is not None and response.effective_mode == "SEND_MODE_PROMPT":
             self._prompt_floor[child_id] = floor
-        return message_id
+        return response.message_id
 
     def get_history(
         self,
@@ -1731,10 +1728,11 @@ class Client:
         gaps in the replayed ordinals. ``settled()`` yields in watch order,
         not settle order; ``wait()`` is the all-at-once form.
 
-        After a queued prompt, idle counts once a busy status follows the
-        send, so idle before prompt pickup is not a settle. With a fundi or
-        claude credential, use explicit ``mode="steer"`` when sending to a
-        running turn to avoid arming the new-turn check.
+        After an effective PROMPT, idle counts once a busy status follows the
+        send, so idle before prompt pickup is not a settle. An effective STEER
+        (including an agent send requested as PROMPT) does not arm this check.
+        Waiting on a steer observes child status, not message delivery, and
+        may return idle before the steer is picked up.
         """
         ids = list(children) if children is not None else []
         if not ids:

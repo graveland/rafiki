@@ -103,3 +103,52 @@ def test_wait_reopens_from_last_event_when_reconciliation_is_not_terminal(monkey
         monkeypatch.setattr("rafiki.connect.time.sleep", lambda _: None)
         assert client.wait(["c_x"]) == {"c_x": "closed"}
     assert calls == ["GetChild", "StreamEvents", "GetChild", "StreamEvents"]
+
+
+@pytest.mark.parametrize(
+    "effective_mode, status_at_wait, expected_cursor, events",
+    [
+        pytest.param("STEER", "working", 6, [(8, "idle")], id="agent-mid-turn"),
+        pytest.param("STEER", "idle", None, [], id="agent-idle-before-pickup"),
+        pytest.param(
+            "PROMPT", "idle", 5, [(6, "idle"), (7, "working"), (8, "idle")],
+            id="queued-user-or-script-prompt",
+        ),
+    ],
+)
+def test_wait_uses_effective_send_mode(monkeypatch, effective_mode, status_at_wait, expected_cursor, events):
+    headers = {EPOCH_HEADER: EPOCH}
+    calls = []
+    read_ordinals = []
+
+    class StatusStream(httpx.SyncByteStream):
+        def __iter__(self):
+            for ordinal, state in events:
+                read_ordinals.append(ordinal)
+                yield envelope({"childId": "c_x", "ordinal": ordinal, "agentStatus": {"state": state}})
+
+    def respond(request):
+        method = request.url.path.rsplit("/", 1)[-1]
+        calls.append(method)
+        if method == "GetChild":
+            # The same working target before send, regardless of sender.
+            status, ordinal = ("working", 5) if len(calls) == 1 else (status_at_wait, 6)
+            return httpx.Response(200, headers=headers, json={"child": {
+                "childId": "c_x", "status": status, "latestOrdinal": ordinal,
+            }})
+        if method == "Send":
+            assert json.loads(request.content)["mode"] == "SEND_MODE_PROMPT"
+            return httpx.Response(200, headers=headers, json={
+                "messageId": "r1", "effectiveMode": "SEND_MODE_" + effective_mode,
+            })
+        assert method == "StreamEvents"
+        assert json.loads(request.content[5:])["cursor"]["ordinals"] == {"c_x": expected_cursor}
+        return httpx.Response(200, headers=headers, stream=StatusStream())
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as wire:
+        monkeypatch.setattr(httpx, "Client", lambda **options: wire)
+        client = Client("/tmp/rafiki-wait-test.sock", max_attempts=1)
+        assert client.send("c_x", "go") == "r1"
+        assert client.wait(["c_x"], timeout=1) == {"c_x": "idle"}
+    assert calls == ["GetChild", "Send", "GetChild"] + (["StreamEvents"] if events else [])
+    assert read_ordinals == [ordinal for ordinal, _ in events]

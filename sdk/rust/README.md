@@ -355,6 +355,7 @@ every credential.
 
 With a fundi or claude credential, `send` delivers an attributed agent message
 as a steer; user and script callers keep their existing send modes.
+`SendResponse.effective_mode` reports the mode chosen by the daemon.
 A fundi or claude child's `PROMPT` or `STEER` send to a script arrives on
 Control `Receive` as `STEER` with a `<rafiki-event source="message">`
 envelope containing the attributed text. A script expecting a plain prompt,

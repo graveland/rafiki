@@ -458,11 +458,10 @@ Streaming calls retry too, with their delivery contracts spelled out:
 - After a queued prompt (`send()` with a user or script credential, or
   `spawn()` with a prompt), `settled()`/`wait()` require a busy status after
   the send before counting idle, so they do not count idle before pickup.
-  Exited always settles. With a fundi or claude credential, pass
-  `mode="steer"` explicitly before waiting on a running turn: the default
-  `mode="prompt"` makes the SDK expect a new turn even though the daemon
-  delivers a steer. A wait after a steer observes child status, not receipt
-  of that message.
+  Exited always settles. The SDK uses the daemon's effective send mode:
+  an agent send requested as `PROMPT` waits just like an explicit `STEER`,
+  without requiring a new turn. A wait after a steer observes child status,
+  not message delivery, so it can return idle before the steer is picked up.
 - A close observed during the watch settles as `"closed"`. On reconnect,
   stream end or a quiet read deadline, the SDK rechecks `GetChild` and treats
   `not_found` as close after a successful initial lookup. An initial
