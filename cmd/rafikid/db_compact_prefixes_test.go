@@ -672,6 +672,7 @@ func TestCompactPrefixesSparseGenericPlanBoundsUpdateProbes(t *testing.T) {
 type compactExplainNode struct {
 	Alias         string
 	NodeType      string `json:"Node Type"`
+	ActualLoops   int    `json:"Actual Loops"`
 	IndexSearches *int   `json:"Index Searches"`
 	Plans         []compactExplainNode
 }
@@ -690,6 +691,12 @@ func (p compactExplainNode) targetProbes(alias string) (int, error) {
 				return 0, fmt.Errorf("EXPLAIN %s on %s did not report Index Searches", p.NodeType, alias)
 			}
 			n = *p.IndexSearches
+		default:
+			// A one-pass scan can feed a hash join, but repeated scans
+			// do work the Index Searches bound cannot account for.
+			if p.ActualLoops > 1 && strings.HasSuffix(p.NodeType, " Scan") {
+				return 0, fmt.Errorf("EXPLAIN %s on %s ran %d loops: repeated non-index target scan", p.NodeType, alias, p.ActualLoops)
+			}
 		}
 	}
 	for _, child := range p.Plans {
@@ -703,7 +710,7 @@ func (p compactExplainNode) targetProbes(alias string) (int, error) {
 }
 
 func TestCompactPrefixesExplainTargetProbes(t *testing.T) {
-	const bitmapScan = `{"Node Type":"Bitmap Heap Scan","Alias":%q,"Plans":[
+	const bitmapScan = `{"Node Type":"Bitmap Heap Scan","Alias":%q,"Actual Loops":1,"Plans":[
 		{"Node Type":"BitmapAnd","Plans":[
 			{"Node Type":"Bitmap Index Scan","Index Searches":10000},
 			{"Node Type":"Bitmap Index Scan","Index Searches":10000}
@@ -716,6 +723,10 @@ func TestCompactPrefixesExplainTargetProbes(t *testing.T) {
 		{"update bitmap", "t", fmt.Sprintf(bitmapScan, "t"), "EXPLAIN Bitmap Heap Scan on t: cannot bound target Index Searches", 0},
 		{"lock bitmap", "t_1", fmt.Sprintf(bitmapScan, "t_1"), "EXPLAIN Bitmap Heap Scan on t_1: cannot bound target Index Searches", 0},
 		{"predecessor bitmap", "t", fmt.Sprintf(bitmapScan, "p"), "", 200},
+		{"repeated update seq scan", "t", `{"Node Type":"Seq Scan","Alias":"t","Actual Loops":200}`, "EXPLAIN Seq Scan on t ran 200 loops: repeated non-index target scan", 0},
+		{"repeated lock tid scan", "t_1", `{"Node Type":"Tid Scan","Alias":"t_1","Actual Loops":2}`, "EXPLAIN Tid Scan on t_1 ran 2 loops: repeated non-index target scan", 0},
+		{"single update seq scan", "t", `{"Node Type":"Seq Scan","Alias":"t","Actual Loops":1}`, "", 200},
+		{"repeated predecessor seq scan", "t", `{"Node Type":"Seq Scan","Alias":"p","Actual Loops":200}`, "", 200},
 		{"index only", "t", `{"Node Type":"Index Only Scan","Alias":"t","Index Searches":1}`, "", 201},
 		{"missing searches", "t", `{"Node Type":"Index Scan","Alias":"t"}`, "EXPLAIN Index Scan on t did not report Index Searches", 0},
 	} {

@@ -249,11 +249,11 @@ Stop every daemon sharing the database and any running compactor before
 running `rafikid migrate`. It applies all pending migrations carried by the
 binary; it does not stop at `0088`. The `0088` prefix lookup index build
 takes a `SHARE` lock on `conversations.conversation_turn` that blocks capture
-and compactor writes for the duration of the build. **Upgrade all readers before allowing any writer to
-store split prefixes or running the backfill.** If the same binary starts
-writing split prefixes at startup, replace all old daemon binaries before
-starting any upgraded daemon. Start the upgraded daemons after migration;
-they can stay online during compaction.
+and compactor writes for the duration of the build. **Upgrade all readers
+before allowing any writer to store split prefixes or running the backfill.**
+If the same binary starts writing split prefixes at startup, replace all old
+daemon binaries before starting any upgraded daemon. Start the upgraded daemons
+after migration; they can stay online during compaction.
 
 Migration `0088` reserves `conversations.conversation_turn_prefix_content_idx`.
 It accepts the expected usable keyed index or replaces the expected usable
