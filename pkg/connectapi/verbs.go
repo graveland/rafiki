@@ -140,12 +140,14 @@ func (s *Server) Send(
 		}
 	}
 
-	id, err := (*inboxP).Accept(ctx, inbox.Inbound{
-		ChildID:     childID,
-		Mode:        mode,
-		Text:        text,
-		Attachments: attachments,
-	})
+	in := inbox.Inbound{ChildID: childID, Mode: mode, Text: text, Attachments: attachments}
+	if asAgent {
+		// Server-side policy only; no request field carries the sender or source.
+		if policy, ok := sc.(AgentMessagePolicy); ok {
+			policy.RouteAgentMessage(&in)
+		}
+	}
+	id, err := (*inboxP).Accept(ctx, in)
 	if err != nil {
 		var ce *ControllerError
 		if !errors.As(err, &ce) {

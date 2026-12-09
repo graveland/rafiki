@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/inbox"
@@ -26,6 +27,27 @@ const acceptSQL = `
 INSERT INTO conversations.agent_inbox (id, child_id, mode, source, coalesce_key, body, attachments)
 VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING accepted_at`
+
+// Lock the live destination against Close/Forget or a foreign takeover in
+// the same statement that inserts. An AFTER-insert check could not unaccept
+// a committed row. A local active recovery claim may still present exited.
+const acceptPeerSQL = `
+INSERT INTO conversations.agent_inbox (id, child_id, mode, source, coalesce_key, body, attachments, accepted_at)
+SELECT $1, c.child_id, $3, $4, $5, $6, $7,
+       GREATEST(clock_timestamp(), (
+         SELECT i.accepted_at + interval '1 microsecond' FROM conversations.agent_inbox i
+         WHERE i.child_id = c.child_id AND i.state = 'pending'
+         ORDER BY i.accepted_at DESC, i.id DESC LIMIT 1
+       ))
+FROM conversations.child c
+WHERE c.child_id = $2 AND c.closed_at IS NULL
+ AND COALESCE(NULLIF(c.labels->>'rafiki/daemon',''),$8) = $8
+ AND COALESCE(NULLIF(c.daemon_id,''),$8) = $8
+FOR SHARE OF c
+RETURNING accepted_at`
+
+// ErrPeerTargetChanged means the durable acceptance guard admitted no row.
+var ErrPeerTargetChanged = errors.New("inbox: peer target no longer belongs to this daemon")
 
 const pendingSQL = `
 SELECT id, child_id, mode, source, coalesce_key, body, attachments, accepted_at
@@ -102,6 +124,15 @@ type Store struct {
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 func (s *Store) Accept(ctx context.Context, in inbox.Inbound) (inbox.Inbound, error) {
+	return s.accept(ctx, in, acceptSQL, nil)
+}
+
+// AcceptPeer is the durable target-bound admission path for a peer message.
+func (s *Store) AcceptPeer(ctx context.Context, in inbox.Inbound, daemonID string) (inbox.Inbound, error) {
+	return s.accept(ctx, in, acceptPeerSQL, []any{daemonID})
+}
+
+func (s *Store) accept(ctx context.Context, in inbox.Inbound, sql string, extra []any) (inbox.Inbound, error) {
 	if in.ChildID == "" {
 		return inbox.Inbound{}, errors.New("inbox: ChildID is required")
 	}
@@ -111,10 +142,11 @@ func (s *Store) Accept(ctx context.Context, in inbox.Inbound) (inbox.Inbound, er
 	}
 	in.ID = id
 	var acceptedAt time.Time
-	if err := s.pool.QueryRow(ctx, acceptSQL,
-		in.ID, in.ChildID, in.Mode.String(), in.Source, in.Key, in.Text,
-		attachmentsJSON(in.Attachments),
-	).Scan(&acceptedAt); err != nil {
+	args := append([]any{in.ID, in.ChildID, in.Mode.String(), in.Source, in.Key, in.Text, attachmentsJSON(in.Attachments)}, extra...)
+	if err := s.pool.QueryRow(ctx, sql, args...).Scan(&acceptedAt); err != nil {
+		if sql == acceptPeerSQL && errors.Is(err, pgx.ErrNoRows) {
+			return inbox.Inbound{}, ErrPeerTargetChanged
+		}
 		return inbox.Inbound{}, fmt.Errorf("inbox: accept: %w", err)
 	}
 	in.AcceptedAt = acceptedAt.UTC()

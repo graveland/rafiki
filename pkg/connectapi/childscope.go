@@ -129,3 +129,9 @@ func (s *Server) childScope(ctx context.Context) ChildScope {
 func refuseChildScope(err error) error {
 	return connect.NewError(connect.CodePermissionDenied, err)
 }
+
+// AgentMessagePolicy assigns inbox metadata after a positive agent classification.
+// It is bound to the authenticated child, not configurable on the wire.
+type AgentMessagePolicy interface {
+	RouteAgentMessage(*inbox.Inbound)
+}

@@ -868,3 +868,14 @@ Use a stable upgraded endpoint, never a mixed-version pool. Drain all old
 writers and renderers before enabling the new behavior; the stopped-writer
 fence is mandatory. Unprobed legacy deletes cannot prove cap enforcement or
 restorability.
+
+### Peer message acceptance
+
+An agent credential's non-ancestor send returns a durable inbox ID, not a
+delivery receipt or a turn handle. The daemon batches after 2s quiet (10s
+ceiling); idle-observed deliveries charge each sender/target pair independently
+(burst 3, refill 1/min). Observed mid-turn deliveries are free; accepted holds
+survive restart, while timer and bucket state resets. Users/UDS, script senders
+and ancestor agents keep direct sends. A script recipient does not have a wake
+bucket; read all IDs and attachments from its debounced `Receive` batch. No
+wire schema change is needed.

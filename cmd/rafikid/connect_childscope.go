@@ -197,3 +197,9 @@ func (c *Controller) childScopeFor(ctx context.Context) connectapi.ChildScope {
 	}
 	return childScope{c: c, childID: id.ChildID}
 }
+
+func (s childScope) RouteAgentMessage(in *inbox.Inbound) {
+	s.c.routeAgentMessage(s.childID, in)
+}
+
+var _ connectapi.AgentMessagePolicy = childScope{}

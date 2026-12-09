@@ -425,7 +425,9 @@ type Controller struct {
 	// daemon that dies between accepting and delivering replays it on restart
 	// instead of stranding whoever was waiting for it. Nil only in tests that
 	// build a Controller by hand and never send.
-	inbox *inbox.Queue
+	inbox      *inbox.Queue
+	peerLocks  publishLocks
+	peerStates sync.Map // child ID -> *peerInboxState, protected by peerLocks
 
 	// inboxStore is the durable store behind inbox, kept because a
 	// notification is written straight to it: the queue's ValidateFn answers a
@@ -3394,6 +3396,7 @@ func (c *Controller) activateLiveChild(
 	c.syncWorkerSilence(childID, ch, ch.Status())
 	go c.monitorChild(childID, ch)
 	metaGate.finish(true)
+	c.recoverPeerInbox(childID)
 
 	return protocol.SpawnResponseData{
 		ChildID:     childID,
@@ -5439,6 +5442,9 @@ func (c *Controller) handleStatusChange(childID string, newStatus, prev protocol
 	// wall-clock reading.
 	now := time.Now()
 	storePrev, ok := c.st.SetStatus(childID, newStatus)
+	if ok && newStatus != storePrev && (newStatus == protocol.StatusIdle || (peerMidTurn(newStatus) && !peerMidTurn(storePrev))) {
+		c.kickTrackedPeerInbox(childID)
+	}
 	// Publish onto the native/rafiki-v1 event stream so the TUI rail can
 	// render a working spinner and an accurate glyph. This is the ONLY
 	// producer of agent_status in the whole daemon, and it is deliberately

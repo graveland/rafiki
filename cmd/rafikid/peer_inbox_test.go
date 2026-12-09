@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/clock"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/sched"
+)
+
+type peerTestStore struct {
+	inbox.Store
+	failMark bool
+}
+
+func (s *peerTestStore) MarkSent(ctx context.Context, ids []string) error {
+	if s.failMark {
+		s.failMark = false
+		return errors.New("forced failed sent transition")
+	}
+	return s.Store.MarkSent(ctx, ids)
+}
+
+type peerHarness struct {
+	*Controller
+	f      *clock.FakeClock
+	rows   *peerTestStore
+	frames []struct {
+		Message     string
+		Attachments []inbox.Attachment
+	}
+	failed bool
+}
+
+func peerFixture(t *testing.T, status protocol.Status) *peerHarness {
+	t.Helper()
+	c := newTestController(t)
+	c.daemonID = ""
+	c.st.Insert(&childstore.Session{ChildID: "recipient", Kind: protocol.KindFundi, Status: status, Labels: map[string]string{childstore.LabelParent: "ancestor"}})
+	c.st.Insert(&childstore.Session{ChildID: "ancestor", Kind: protocol.KindFundi, Status: protocol.StatusIdle})
+	f := clock.NewFakeClock(time.Unix(1000, 0))
+	c.clk = f
+	c.sched = sched.New(f, time.Second)
+	t.Cleanup(c.sched.Stop)
+	c.schedGate.open = true
+	s := &peerTestStore{Store: inbox.NewMemory()}
+	c.inbox = c.newInboxQueue(s)
+	h := &peerHarness{Controller: c, f: f, rows: s}
+	c.sendFrameFn = func(_ string, raw json.RawMessage) error {
+		if h.failed {
+			h.failed = false
+			return errors.New("forced enqueue failure")
+		}
+		var fr struct {
+			Message     string
+			Attachments []inbox.Attachment
+		}
+		assert.NewAborting(t).NoError(json.Unmarshal(raw, &fr), "read injection")
+		h.frames = append(h.frames, fr)
+		return nil
+	}
+	return h
+}
+func (h *peerHarness) send(t *testing.T, sender, body string, imgs ...inbox.Attachment) string {
+	t.Helper()
+	in := inbox.Inbound{ChildID: "recipient", Mode: inbox.ModeSteer, Text: body, Attachments: imgs}
+	if sender != "" {
+		h.routeAgentMessage(sender, &in)
+	}
+	id, err := h.acceptAndDeliver(t.Context(), in)
+	assert.NewAborting(t).NoError(err, "accept message")
+	return id
+}
+func (h *peerHarness) pending(t *testing.T) []inbox.Inbound {
+	t.Helper()
+	rows, err := h.rows.Pending(t.Context(), "recipient")
+	assert.NewAborting(t).NoError(err, "read pending rows")
+	return rows
+}
+
+func TestPeerQuietCeilingAndLosslessBusyBurst(t *testing.T) {
+	h := peerFixture(t, protocol.StatusRunning)
+	c := assert.NewAborting(t)
+	long := strings.Repeat("雪", 3500)
+	var texts []string
+	var attachments []inbox.Attachment
+	// Same sender, >30 fragments, each >8KiB. Reset quiet at t=0..9s.
+	for range 10 {
+		for range 4 {
+			img := inbox.Attachment{MediaType: "image/png", Data: []byte{byte(len(texts)), 0xff}}
+			h.send(t, "peer", long, img)
+			texts = append(texts, long)
+			attachments = append(attachments, img)
+		}
+		c.Len(h.frames, 0, "no send before quiet or ceiling")
+		h.f.Advance(time.Second)
+	}
+	c.Len(h.frames, 1)
+	c.Eq(strings.Join(texts, "\n"), h.frames[0].Message, "append only")
+	c.EqDiff(attachments, h.frames[0].Attachments, "preserve image order and bytes")
+	c.Empty(h.pending(t))
+	_, haveState := h.peerStates.Load("recipient")
+	c.False(haveState, "busy burst must not debit")
+}
+
+func TestPeerHoldsMixedSenderAndDrainsAtTurnStart(t *testing.T) {
+	h := peerFixture(t, protocol.StatusIdle)
+	c := assert.NewAborting(t)
+	for i := range 3 {
+		h.send(t, "A", "wake A")
+		h.f.Advance(peerQuiet - time.Millisecond)
+		c.Len(h.frames, i)
+		h.f.Advance(time.Millisecond)
+		c.Len(h.frames, i+1)
+	}
+	held := h.send(t, "A", "held A")
+	h.send(t, "B", "eligible B")
+	h.f.Advance(peerQuiet)
+	c.Len(h.frames, 4)
+	c.Eq("eligible B", h.frames[3].Message, "exhausted A cannot piggyback")
+	rows := h.pending(t)
+	c.Len(rows, 1)
+	c.Eq(held, rows[0].ID)
+	// A user send bypasses timing; the status hook, not a refill, releases A.
+	h.send(t, "", "user")
+	c.Len(h.frames, 5)
+	h.handleStatusChange("recipient", protocol.StatusRunning, protocol.StatusIdle)
+	h.f.Advance(0)
+	c.Len(h.frames, 6)
+	c.Eq("held A", h.frames[5].Message)
+	c.Empty(h.pending(t))
+}
+
+func TestPeerRefillAndMarkFailureDoesNotResend(t *testing.T) {
+	h := peerFixture(t, protocol.StatusIdle)
+	c := assert.NewAborting(t)
+	h.failed = true
+	h.rows.failMark = true
+	h.send(t, "A", "first")
+	h.f.Advance(peerQuiet)
+	c.Len(h.frames, 0)
+	c.Len(h.pending(t), 1)
+	h.f.Advance(peerRetry)
+	c.Len(h.frames, 1)
+	c.Len(h.pending(t), 1, "failed MarkSent left the row pending")
+	refillsAt := h.f.Now().Add(peerRefill)
+	h.f.Advance(2 * peerRetry)
+	c.Len(h.frames, 1, "retry MarkSent without another frame")
+	c.Empty(h.pending(t))
+	for range 2 {
+		h.send(t, "A", "next wake")
+		h.f.Advance(peerQuiet)
+	}
+	h.send(t, "A", "refill wake")
+	h.f.Advance(refillsAt.Sub(h.f.Now()) - time.Nanosecond)
+	c.Len(h.frames, 3)
+	c.Len(h.pending(t), 1)
+	h.f.Advance(time.Nanosecond)
+	c.Len(h.frames, 4)
+	c.Empty(h.pending(t))
+	h.send(t, "A", "second refill wake")
+	h.f.Advance(peerRefill - time.Nanosecond)
+	c.Len(h.frames, 4)
+	h.f.Advance(time.Nanosecond)
+	c.Len(h.frames, 5)
+}
+
+func TestPeerAncestorBypassAndRecovery(t *testing.T) {
+	h := peerFixture(t, protocol.StatusIdle)
+	c := assert.NewAborting(t)
+	for range 5 {
+		h.send(t, "ancestor", "direct")
+	}
+	c.Len(h.frames, 5)
+	for range 3 {
+		h.send(t, "A", "debit")
+		h.f.Advance(peerQuiet)
+	}
+	id := h.send(t, "A", "waiting")
+	h.f.Advance(peerQuiet)
+	c.Len(h.frames, 8)
+	recovered := peerFixture(t, protocol.StatusIdle)
+	recovered.rows = h.rows
+	recovered.inbox = recovered.newInboxQueue(recovered.rows)
+	c.Eq(id, recovered.pending(t)[0].ID)
+	recovered.kickPeerInbox("recipient")
+	recovered.f.Advance(0)
+	c.Len(recovered.frames, 1)
+	c.Eq("waiting", recovered.frames[0].Message)
+	c.Empty(recovered.pending(t))
+}
+
+func TestPeerFrameSplitAtRowBoundary(t *testing.T) {
+	h := peerFixture(t, protocol.StatusRunning)
+	c := assert.NewAborting(t)
+	// Each < expands to six bytes on child stdin; the encoded pair cannot
+	// share a frame. Both rows are independently in-range.
+	body := strings.Repeat("<", protocol.MaxFrameBytes/9)
+	h.send(t, "A", body)
+	h.send(t, "A", body+" tail")
+	h.f.Advance(peerQuiet)
+	c.Len(h.frames, 2)
+	c.True(h.frames[0].Message == body && h.frames[1].Message == body+" tail", "no truncation, replacement or poison row")
+	c.Empty(h.pending(t))
+}
+
+func TestPeerEachDistinctSenderDebitsOnce(t *testing.T) {
+	h := peerFixture(t, protocol.StatusIdle)
+	c := assert.NewAborting(t)
+	for range 3 {
+		h.send(t, "A", "A1")
+		h.send(t, "B", "B")
+		h.send(t, "A", "A2")
+		h.f.Advance(peerQuiet)
+	}
+	c.Len(h.frames, 3)
+	for _, f := range h.frames {
+		c.Eq("A1\nB\nA2", f.Message)
+	}
+	h.send(t, "A", "held A")
+	h.send(t, "B", "held B")
+	h.f.Advance(peerQuiet)
+	c.Len(h.pending(t), 2)
+	c.Len(h.frames, 3)
+}
+
+func TestPeerConcurrentExitResetsAnEnqueuedFrame(t *testing.T) {
+	h := peerFixture(t, protocol.StatusIdle)
+	c := assert.NewAborting(t)
+	rowID := h.send(t, "A", "keep on exit")
+	entered, unblock, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	h.sendFrameFn = func(string, json.RawMessage) error { close(entered); <-unblock; return nil }
+	go func() { defer close(done); h.f.Advance(peerQuiet) }()
+	<-entered
+	h.st.SetStatus("recipient", protocol.StatusExited)
+	resetStarted, resetDone := make(chan struct{}), make(chan struct{})
+	go func() { close(resetStarted); h.releaseInboxOnExit("recipient"); close(resetDone) }()
+	<-resetStarted
+	close(unblock)
+	<-done
+	<-resetDone
+	pending := h.pending(t)
+	c.Len(pending, 1, "exit reset must follow sent marking")
+	c.Eq(rowID, pending[0].ID)
+	c.Empty(h.sentFrames, "no frame ownership left in retired launch")
+}
+
+func TestPeerScriptReceiveBatchesWithoutDebit(t *testing.T) {
+	h := peerFixture(t, protocol.StatusRunning)
+	c := assert.NewAborting(t)
+	c.NoError(h.st.Update("recipient", func(s *childstore.Session) { s.Kind = protocol.KindScript }))
+	stream := scriptStream{c: h.Controller, childID: "recipient"}
+	var ids []string
+	var imgs []*rafikiv1.ImageBlock
+	for i := range 5 {
+		att := inbox.Attachment{MediaType: "image/png", Data: []byte{byte(i), 0xff}}
+		ids = append(ids, h.send(t, "A", "script peer", att))
+		imgs = append(imgs, &rafikiv1.ImageBlock{MediaType: att.MediaType, Data: att.Data})
+	}
+	none, stop, err := stream.pollOnce(t.Context())
+	c.NoError(err)
+	c.Nil(none)
+	c.False(stop)
+	c.Len(h.pending(t), 5)
+	h.f.Advance(peerQuiet)
+	event, stop, err := stream.pollOnce(t.Context())
+	c.NoError(err)
+	c.False(stop)
+	c.NotNil(event)
+	c.EqDiff(ids, event.GetText().GetMessageIds())
+	c.Eq(strings.TrimSuffix(strings.Repeat("script peer\n", 5), "\n"), event.GetText().GetText())
+	for i, img := range event.GetText().GetAttachments() {
+		c.Eq(imgs[i].GetMediaType(), img.GetMediaType())
+		c.EqDiff(imgs[i].GetData(), img.GetData())
+	}
+	c.Len(event.GetText().GetAttachments(), 5)
+	c.Empty(h.pending(t))
+}

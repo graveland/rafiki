@@ -592,6 +592,12 @@ func (c *Controller) openScheduleGate(ctx context.Context) {
 	pending := c.schedGate.pending
 	c.schedGate.pending = nil
 	c.schedGate.mu.Unlock()
+	// Recovered peer rows must not wake a child before budget seeding.
+	for _, snap := range c.st.List() {
+		if snap.Kind != protocol.KindScript && c.ownsRefreshRecipient(snap.ChildID) {
+			c.recoverPeerInbox(snap.ChildID)
+		}
+	}
 	for _, id := range pending {
 		c.registerSchedules(ctx, id, true)
 	}

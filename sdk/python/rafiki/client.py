@@ -565,7 +565,8 @@ class Client:
         For user and script credentials, prompt queues, steer injects into a
         running turn, and abort cancels it (blocks ignored). For fundi or claude
         credentials, prompt and steer both deliver attributed agent messages
-        as steers, and abort is refused. Claude /clear requires exact /clear
+        as steers, and abort is refused. An ID for a debounced or held peer
+        send confirms durable acceptance, not delivery. Claude /clear requires exact /clear
         text and no attachments, on an established, tracked session. Its row
         ID is not completion. If abort or child exit retires a clear without a matched reset, the
         child stream can report claude_clear_outcome_unknown; no receipt is
@@ -1696,8 +1697,9 @@ class Client:
 
     def receive(self, child_id: "str | None" = None):
         """Yield the calling script child's inbox as it is delivered:
-        ``ScriptMessage.Text`` rows (text, prompt/steer mode, the durable
-        row id on ``message_ids``, attachments) and ``ScriptMessage.Stop``
+        ``ScriptMessage.Text`` deliveries (text, prompt/steer mode, all durable
+        row IDs on ``message_ids``, attachments). Debounced peer deliveries
+        can contain multiple original rows; direct sends stay single-row and ``ScriptMessage.Stop``
         when the daemon stops the child — an inbox abort, the child entering
         shutting_down, or its exit. Each stop ENDS the stream, and the text
         rows ahead of an abort row in the same batch are delivered before it

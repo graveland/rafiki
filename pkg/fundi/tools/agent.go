@@ -229,7 +229,9 @@ func conflicting(a, b string) error {
 // SendResult reports each step to the sender (never its output, except
 // an echo the step asked for).
 type SendResult struct {
-	Steps []protocol.StepSummary
+	// MessageID names a debounced message accepted by the durable inbox.
+	MessageID string
+	Steps     []protocol.StepSummary
 }
 
 // ListScope selects which agents a list reports.

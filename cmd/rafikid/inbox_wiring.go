@@ -181,7 +181,7 @@ func buildInjectionFrame(b inbox.Batch, frameID, deliveryUUID string) (json.RawM
 		kind = "steer"
 	}
 	body := strings.Join(b.Frags, "\n")
-	if b.Source != "" {
+	if b.Source != "" && !b.Peer {
 		// Coerce cannot fail: it folds an unrepresentable source into the
 		// charset, so there is no error arm to take here.
 		source := b.Source
@@ -247,6 +247,7 @@ func promptFrameBytes(in inbox.Inbound) (int, error) {
 		ChildID:     in.ChildID,
 		Mode:        in.Mode,
 		Source:      in.Source,
+		Peer:        in.Source == inbox.PeerSource,
 		Frags:       []string{in.Text},
 		Attachments: in.Attachments,
 	}, id, "")
@@ -428,6 +429,9 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 	// child too. Retiring exactly this batch keeps the child alive and leaves
 	// everything queued behind it deliverable.
 	if limit := c.childFrameLimit(b.ChildID); limit > 0 && len(frame) > limit {
+		if b.Peer {
+			return false, errors.New("peer batch exceeds recipient frame limit")
+		}
 		reason := fmt.Sprintf("message is %d bytes; the agent accepts at most %d per message",
 			len(frame), limit)
 		slog.Warn("inbox: refusing an oversized message", "childId", b.ChildID,
@@ -557,7 +561,10 @@ func (c *Controller) acceptAndDeliver(ctx context.Context, in inbox.Inbound) (st
 		// queueing one delivers nothing and (before this check) killed the
 		// child. Refused up front, the sender gets a real error and nothing is
 		// persisted.
-		if limit := c.childFrameLimit(in.ChildID); limit > 0 {
+		if limit := c.childFrameLimit(in.ChildID); limit > 0 || in.Source == inbox.PeerSource {
+			if limit == 0 {
+				limit = protocol.MaxFrameBytes
+			}
 			if n, err := promptFrameBytes(in); err == nil && n > limit {
 				return "", &connectapi.ControllerError{
 					Code: protocol.ErrPayloadTooLarge,
@@ -567,6 +574,9 @@ func (c *Controller) acceptAndDeliver(ctx context.Context, in inbox.Inbound) (st
 				}
 			}
 		}
+	}
+	if in.Source == inbox.PeerSource {
+		return c.acceptPeer(ctx, in)
 	}
 	if in.Source == "" && in.Mode != inbox.ModeAbort && isClaudeClear(in.Text) {
 		if snap, ok := c.st.Get(in.ChildID); ok && snap.Kind == protocol.KindClaude {
@@ -837,6 +847,10 @@ func (c *Controller) releaseInboxOnExit(childID string) {
 	if c.inbox == nil {
 		return
 	}
+	unlock := c.peerLocks.lock(childID)
+	defer unlock()
+	c.cancelTimer(peerTimerKey(childID))
+	c.cancelTimer(peerKickKey(childID))
 	c.forgetFrames(childID)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -857,6 +871,7 @@ func (c *Controller) releaseInboxOnExit(childID string) {
 // asking "what happened to the prompt I sent" gets an answer with an ordinal
 // rather than a log line that has already rotated away.
 func (c *Controller) dropInboxForForgotten(childID, reason string) {
+	c.forgetPeerInbox(childID)
 	c.heldSettleMu.Lock()
 	delete(c.heldSettles, childID)
 	c.heldSettleMu.Unlock()
@@ -952,6 +967,7 @@ func (c *Controller) replayInbox(ctx context.Context, childID string) {
 	if c.inbox == nil {
 		return
 	}
+	defer c.recoverPeerInbox(childID)
 	if err := c.inbox.DeliverAll(ctx, childID); err != nil {
 		slog.Warn("inbox: replay delivery failed; messages stay queued",
 			"childId", childID, "error", err)

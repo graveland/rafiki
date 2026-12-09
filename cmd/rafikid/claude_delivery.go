@@ -55,10 +55,11 @@ type claudeDeliveryKey struct {
 // message has to be matched back to the row that delivered it, and text is what
 // the frame said rather than what the client typed.
 type claudeDelivery struct {
-	rowID  string
-	clear  bool
-	text   string
-	images int
+	rowID    string
+	otherIDs []string // rest of a peer batch, in arrival order
+	clear    bool
+	text     string
+	images   int
 	// attachments is what the row carried, kept so a message an abort
 	// interrupted can be sent again with them (see undelivered).
 	attachments []inbox.Attachment
@@ -149,6 +150,7 @@ type claudeAbortCarry struct {
 // cannot recover it, the inbox row is already consumed, and the registry entry
 // dies with the launch. It is what an abort sends again.
 type undelivered struct {
+	otherIDs    []string
 	text        string
 	attachments []inbox.Attachment
 	// rowID is the inbox row the message was sent as. receipted says that row
@@ -203,7 +205,7 @@ func (r *claudeDeliveryRegistry) register(childID, deliveryUUID, rowID, text str
 	return r.registerFor(nil, childID, deliveryUUID, rowID, text, attachments, clear)
 }
 
-func (r *claudeDeliveryRegistry) registerFor(ch *child.Child, childID, deliveryUUID, rowID, text string, attachments []inbox.Attachment, clear bool) (gen uint64, ok bool) {
+func (r *claudeDeliveryRegistry) registerFor(ch *child.Child, childID, deliveryUUID, rowID, text string, attachments []inbox.Attachment, clear bool, otherIDs ...string) (gen uint64, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	gen, ok = r.gens[childID]
@@ -213,7 +215,7 @@ func (r *claudeDeliveryRegistry) registerFor(ch *child.Child, childID, deliveryU
 	if r.rows == nil {
 		r.rows = make(map[claudeDeliveryKey]claudeDelivery)
 	}
-	r.rows[claudeDeliveryKey{childID: childID, gen: gen, uuid: deliveryUUID}] = claudeDelivery{rowID: rowID, clear: clear, text: text, images: len(attachments), attachments: attachments}
+	r.rows[claudeDeliveryKey{childID: childID, gen: gen, uuid: deliveryUUID}] = claudeDelivery{rowID: rowID, otherIDs: otherIDs, clear: clear, text: text, images: len(attachments), attachments: attachments}
 	return gen, true
 }
 
@@ -233,6 +235,10 @@ func (r *claudeDeliveryRegistry) take(childID string, gen uint64, deliveryUUID s
 }
 
 func (r *claudeDeliveryRegistry) takeDelivery(childID string, gen uint64, deliveryUUID string, clear bool) (rowID, dropped string, ok bool) {
+	return r.takeDeliveryWithPeers(childID, gen, deliveryUUID, clear, nil)
+}
+
+func (r *claudeDeliveryRegistry) takeDeliveryWithPeers(childID string, gen uint64, deliveryUUID string, clear bool, peers *[]string) (rowID, dropped string, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.gens[childID] != gen {
@@ -264,6 +270,9 @@ func (r *claudeDeliveryRegistry) takeDelivery(childID string, gen uint64, delive
 		return d.rowID, "", true
 	}
 	delete(r.rows, k)
+	if peers != nil {
+		*peers = d.otherIDs
+	}
 	if r.accepted == nil {
 		r.accepted = make(map[string][]acceptedDelivery)
 	}
@@ -470,7 +479,7 @@ func (r *claudeDeliveryRegistry) outstandingLocked(childID string, gen uint64) c
 			}
 			continue
 		}
-		out.messages = append(out.messages, undelivered{text: d.text, attachments: d.attachments, rowID: d.rowID})
+		out.messages = append(out.messages, undelivered{text: d.text, attachments: d.attachments, rowID: d.rowID, otherIDs: d.otherIDs})
 	}
 	return out
 }
@@ -620,7 +629,8 @@ func (r *claudeDeliveryRegistry) retireAccepted(childID string, gen uint64) {
 // capture persists the row that gate is holding.
 func (c *Controller) claudeReplayHook(childID string, gen uint64) func(string) {
 	return func(deliveryUUID string) {
-		rowID, dropped, ok := c.claudeDeliveries.take(childID, gen, deliveryUUID)
+		var peers []string
+		rowID, dropped, ok := c.claudeDeliveries.takeDeliveryWithPeers(childID, gen, deliveryUUID, false, &peers)
 		if !ok {
 			return
 		}
@@ -628,6 +638,9 @@ func (c *Controller) claudeReplayHook(childID string, gen uint64) func(string) {
 			slog.Warn("claude delivery never linked", "child", childID, "message_id", dropped, "reason", "accepted queue full")
 		}
 		c.publishClaudeDelivery(childID, rowID)
+		for _, id := range peers {
+			c.publishClaudeDelivery(childID, id)
+		}
 	}
 }
 
@@ -692,7 +705,7 @@ func tracksClaudeDelivery(kind string, b inbox.Batch) bool {
 	if b.Mode != inbox.ModePrompt && b.Mode != inbox.ModeSteer {
 		return false
 	}
-	return len(b.IDs) == 1
+	return len(b.IDs) == 1 || (b.Peer && len(b.IDs) > 1)
 }
 
 // claudeDeliveryFor mints the delivery uuid for one batch and registers it
@@ -717,7 +730,7 @@ func (c *Controller) claudeDeliveryFor(b inbox.Batch) (deliveryUUID string, gen 
 	text := strings.Join(b.Frags, "\n")
 	cmd, _, _ := slashcmd.Parse(text)
 	clear := b.Mode == inbox.ModePrompt && len(b.Attachments) == 0 && cmd == slashcmd.Clear
-	gen, ok = c.claudeDeliveries.register(b.ChildID, u.String(), b.IDs[0], text, b.Attachments, clear)
+	gen, ok = c.claudeDeliveries.registerFor(nil, b.ChildID, u.String(), b.IDs[0], text, b.Attachments, clear, b.IDs[1:]...)
 	if !ok {
 		// No live launch to acknowledge against. Deliver untracked rather than
 		// write a uuid nothing will ever resolve.
@@ -955,12 +968,9 @@ func (c *Controller) publishUndeliveredReceipts(childID string, msgs []undeliver
 		if m.receipted || m.rowID == "" {
 			continue
 		}
-		c.publishEvent(childID, &rafikiv1.Event{
-			ChildId: childID,
-			Ts:      timestamppb.Now(),
-			Payload: &rafikiv1.Event_MessageDelivered{MessageDelivered: &rafikiv1.MessageDelivered{
-				MessageId: m.rowID,
-			}},
-		})
+		c.publishClaudeDelivery(childID, m.rowID)
+		for _, id := range m.otherIDs {
+			c.publishClaudeDelivery(childID, id)
+		}
 	}
 }

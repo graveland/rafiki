@@ -5,6 +5,7 @@ package inboxdb_test
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -47,6 +48,54 @@ func TestPostgresConformance(t *testing.T) {
 		})
 		return inboxdb.New(pool), pfx
 	})
+}
+
+// TestPostgresAcceptPendingSurvivesReopen exercises the durable handoff before
+// any delivery or timer exists. A fresh pool must see each successful Queue
+// acceptance, including repeated bodies and all attachment bytes.
+func TestPostgresAcceptPendingSurvivesReopen(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := t.Context()
+	pool := testPool(t)
+	reader, err := pgxpool.New(ctx, os.Getenv("RAFIKI_TEST_DSN"))
+	c.NoError(err, "open independent reader pool")
+	t.Cleanup(reader.Close)
+	id, err := inbox.NewID()
+	c.NoError(err, "NewID")
+	childID := "c_pending_" + id
+	t.Cleanup(func() {
+		_, err := reader.Exec(context.Background(),
+			"DELETE FROM conversations.agent_inbox WHERE child_id = $1", childID)
+		if err != nil {
+			t.Errorf("clean pending fixture: %v", err)
+		}
+	})
+	queue := inbox.NewQueue(inbox.QueueConfig{Store: inboxdb.New(pool)})
+	in := inbox.Inbound{
+		ChildID: childID,
+		Mode:    inbox.ModeSteer,
+		Text:    strings.Repeat("<&\r\n☃ ", 2048),
+		Attachments: []inbox.Attachment{
+			{MediaType: "image/png", Data: []byte{0x89, 'P', 'N', 'G', 0xff}},
+			{MediaType: "image/jpeg", Data: []byte{0xff, 0xd8, 0x00, 0xff}},
+		},
+	}
+	first, err := queue.Accept(ctx, in)
+	c.NoError(err, "accept first")
+	second, err := queue.Accept(ctx, in)
+	c.NoError(err, "accept repeated payload")
+	c.True(first != "" && second != "" && first != second, "both admissions must have distinct IDs")
+	pool.Close()
+
+	rows, err := inboxdb.New(reader).Pending(ctx, childID)
+	c.NoError(err, "reopen pending inbox")
+	c.Len(rows, 2, "both accepted rows must survive losing the writer")
+	c.EqDiff([]string{first, second}, []string{rows[0].ID, rows[1].ID}, "pending IDs in acceptance order")
+	for _, row := range rows {
+		c.Eq(in.Mode, row.Mode, "accepted mode")
+		c.Eq(in.Text, row.Text, "untruncated text")
+		c.EqDiff(in.Attachments, row.Attachments, "exact bytes and attachment order")
+	}
 }
 
 // The Postgres-only concurrency test (a real contention barrier around

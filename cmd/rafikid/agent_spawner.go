@@ -386,6 +386,18 @@ func (s *controllerSpawner) Send(ctx context.Context, spec tools.SendSpec) (tool
 	if err != nil {
 		return tools.SendResult{}, err
 	}
+	if asAgent && s.c.inbox != nil {
+		in, _ := inboundFromFrame(spec.ChildID, frame) // buildSendFrame produced an attributed steer
+		s.c.routeAgentMessage(s.selfID, &in)
+		id, err := s.c.acceptAndDeliver(ctx, in)
+		if err != nil {
+			return tools.SendResult{}, err
+		}
+		if in.Source == inbox.PeerSource {
+			result.MessageID = id
+		}
+		return result, nil
+	}
 	if err := s.c.Send(spec.ChildID, frame); err != nil {
 		return tools.SendResult{}, err
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -46,8 +47,9 @@ type QueueConfig struct {
 // Queue is the seam between "a client submitted something for an agent" and
 // "the agent received it", with the durability the seam always promised.
 type Queue struct {
-	cfg   QueueConfig
-	locks *keyedMutex
+	cfg        QueueConfig
+	locks      *keyedMutex
+	peerWrites sync.Map // child id -> peerWrite, protected by that child’s queue lock
 }
 
 // NewQueue returns a Queue over cfg.Store.
@@ -114,6 +116,11 @@ func (q *Queue) DeliverAll(ctx context.Context, childID string) error {
 // delivered over the wire are lost, exactly as they would be on a failed
 // claude frame write.
 func (q *Queue) Pull(ctx context.Context, childID string) ([]Inbound, error) {
+	return q.PullWhere(ctx, childID, nil)
+}
+
+// PullWhere leaves rows whose delivery window is still open pending.
+func (q *Queue) PullWhere(ctx context.Context, childID string, eligible func(Inbound) bool) ([]Inbound, error) {
 	if q.cfg.Store == nil {
 		return nil, nil
 	}
@@ -123,6 +130,18 @@ func (q *Queue) Pull(ctx context.Context, childID string) ([]Inbound, error) {
 	rows, err := q.cfg.Store.Pending(ctx, childID)
 	if err != nil || len(rows) == 0 {
 		return rows, err
+	}
+	if eligible != nil {
+		filtered := rows[:0]
+		for _, r := range rows {
+			if eligible(r) {
+				filtered = append(filtered, r)
+			}
+		}
+		rows = filtered
+	}
+	if len(rows) == 0 {
+		return nil, nil
 	}
 	ids := make([]string, 0, len(rows))
 	for _, r := range rows {
@@ -148,10 +167,10 @@ func (q *Queue) deliver(ctx context.Context, childID string, source *string, ste
 	if err != nil {
 		return err
 	}
-	if source != nil {
+	{
 		filtered := rows[:0:0]
 		for _, r := range rows {
-			if r.Source == *source {
+			if r.Source != PeerSource && (source == nil || r.Source == *source) {
 				filtered = append(filtered, r)
 			}
 		}
@@ -223,6 +242,9 @@ func (q *Queue) Reset(ctx context.Context, childID string) (int, error) {
 	}
 	unlock := q.locks.lock(childID)
 	defer unlock()
+	if v, ok := q.peerWrites.Load(childID); ok && v.(peerWrite).ack {
+		q.peerWrites.Delete(childID)
+	}
 	return q.cfg.Store.ResetSent(ctx, childID)
 }
 
@@ -234,7 +256,11 @@ func (q *Queue) Drop(ctx context.Context, childID, reason string) (int, error) {
 	}
 	unlock := q.locks.lock(childID)
 	defer unlock()
-	return q.cfg.Store.Drop(ctx, childID, reason)
+	n, err := q.cfg.Store.Drop(ctx, childID, reason)
+	if err == nil {
+		q.peerWrites.Delete(childID)
+	}
+	return n, err
 }
 
 // Reject terminates exactly the rows named — one batch that can never be

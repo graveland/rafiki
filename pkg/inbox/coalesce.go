@@ -28,6 +28,7 @@ type Batch struct {
 	ChildID string
 	Mode    Mode
 	Source  string
+	Peer    bool // lossless peer batch, already wrapped; never set by Coalesce
 	IDs     []string
 	Frags   []string
 	// Attachments from every row in the batch, in row order.

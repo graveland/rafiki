@@ -147,8 +147,13 @@ func TestClaudeProvider_EncodePrompt(t *testing.T) {
 }
 
 func TestClaudeProvider_EncodeSteerSameAsPrompt(t *testing.T) {
-	got := ClaudeProvider{}.EncodeOutbound([]byte(`{"type":"steer","message":"keep going"}`))
-	assert.NewAborting(t).False(got == nil || !json.Valid(got), "steer should encode like a prompt, got %q", got)
+	c := assert.NewAborting(t)
+	const payload = `,"message":"keep going","delivery_uuid":"0198e5f2-9c3a-7def-8a1b-4c2d9e0f1a2b","attachments":[{"media_type":"image/png","data":"AQID"}]}`
+	p := ClaudeProvider{}
+	prompt := p.EncodeOutbound([]byte(`{"type":"prompt"` + payload))
+	steer := p.EncodeOutbound([]byte(`{"type":"steer"` + payload))
+	c.True(json.Valid(prompt), "expected a real stdin frame, got %q", prompt)
+	c.Eq(string(prompt), string(steer), "Claude gets no prompt/steer distinction, even for an identified input with an image")
 }
 
 func TestClaudeProvider_EncodeUnknownDropped(t *testing.T) {

@@ -292,12 +292,12 @@ func TestAgentSpawnRequestCarriesExecutors(t *testing.T) {
 	c.Eq("c_self", got.ParentChildID, "parent")
 }
 
-func TestAgentSendSpawnerDeliversAWrappedSteer(t *testing.T) {
+func TestAgentSendSpawnerQueuesAWrappedPeerSteer(t *testing.T) {
 	c := ownerReadBase(t)
 	st := sendTestQueue(c)
 	ctx := context.Background()
 	ck := assert.NewAborting(t)
-	_, err := newControllerSpawner(c, "c_a1").Send(ctx, tools.SendSpec{ChildID: "c_a", Message: "a message"})
+	result, err := newControllerSpawner(c, "c_a1").Send(ctx, tools.SendSpec{ChildID: "c_a", Message: "a message"})
 	ck.NoError(err)
 	rows, err := st.Pending(ctx, "c_a")
 	ck.NoError(err)
@@ -305,7 +305,9 @@ func TestAgentSendSpawnerDeliversAWrappedSteer(t *testing.T) {
 	want, err := c.agentMessageText("c_a1", "a message")
 	ck.NoError(err)
 	ck.Eq(inbox.ModeSteer, rows[0].Mode)
-	ck.Eq("", rows[0].Source)
+	ck.Eq(inbox.PeerSource, rows[0].Source)
+	ck.Eq("c_a1", rows[0].Key)
+	ck.Eq(rows[0].ID, result.MessageID)
 	ck.Eq(want, rows[0].Text)
 }
 

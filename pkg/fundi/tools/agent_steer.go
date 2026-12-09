@@ -298,7 +298,11 @@ func (t *agentSendTool) Execute(ctx context.Context, input ToolInput) (ToolResul
 		return ToolResult{}, fmt.Errorf("agent_send: %w", err)
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "delivered to %s\n", params.Agent)
+	if res.MessageID != "" {
+		fmt.Fprintf(&sb, "queued for %s (message id: %s)\n", params.Agent, res.MessageID)
+	} else {
+		fmt.Fprintf(&sb, "delivered to %s\n", params.Agent)
+	}
 	for _, s := range res.Steps {
 		fmt.Fprintf(&sb, "step %d %s (%s): %s, %d bytes", s.Index, s.Tool, s.Where, s.Outcome, s.Bytes)
 		if s.Truncated {

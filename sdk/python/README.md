@@ -769,3 +769,14 @@ into an exception (`-W error` or an `error` filter). That exception is raised
 it does not roll back the side effect. Do not retry the write or call the
 receipt method to recover the discarded receipt. Use the full receipt on the
 first call when handling pending review must not depend on warning filters.
+
+### Peer message acceptance
+
+An agent credential's non-ancestor send returns a durable inbox ID, not a
+delivery receipt or a turn handle. The daemon batches after 2s quiet (10s
+ceiling); idle-observed deliveries charge each sender/target pair independently
+(burst 3, refill 1/min). Observed mid-turn deliveries are free; accepted holds
+survive restart, while timer and bucket state resets. Users/UDS, script senders
+and ancestor agents keep direct sends. A script recipient does not have a wake
+bucket; read all IDs and attachments from its debounced `Receive` batch. No
+wire schema change is needed.

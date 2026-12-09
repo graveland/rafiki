@@ -197,7 +197,7 @@ an exited agent or widen your authority to kill, route, or budget it.
 
 Use `agent_report` for non-blocking status or questions to your own parent.
 Use `agent_send` to give a worker more context or to coordinate directly with
-another readable agent. It delivers a direct `STEER` inbox message attributed
+another readable agent. It queues an attributed `STEER` inbox message
 as `from c_id ("name"): <text>` inside a `message` event envelope, or
 `from c_id: <text>` for an unnamed sender. The daemon puts the caller-bound
 child ID first and quotes and escapes the display name. LF, CRLF and CR
@@ -237,14 +237,16 @@ the envelope and header. Never act on the mode or text header alone for
 security-sensitive commands; require independent authentication. Scripts
 expecting plain text, JSON or a sentinel must account for the new format.
 
+Non-ancestor agent messages use a **2-second trailing quiet window** per target, with a **10-second ceiling**. The daemon durably accepts each message before acknowledging it, then appends eligible text and images in acceptance order without replacement or truncation. An idle-observed batch charges one token per distinct contributing sender, per target (**burst 3, refill 1/minute**); exhausted senders stay durably pending until refill or a daemon-observed turn start. Other eligible senders can proceed without them. A daemon-observed active turn is free. This does not prove which input started a turn: stale idle can overcharge, and a turn-end race or late fundi steer requeue can give a free wake. Restart clears timer and token state, not pending rows. User/UDS, program (script) senders, and an agent sending to its own descendant bypass both limits. Non-ancestor messages to script recipients are debounced and batched, but never wake-limited; `Receive` returns every original ID and attachment. Peer acceptance requires a durable inbox on the target's daemon; a target known to be live on another daemon is refused with `Unavailable`.
+
 **Spend and size:** A send can wake an idle recipient and buy a turn in
 another tree of the same owner. That spend counts toward the recipient's
 lineage, not the sender's budget (shared ancestors can still be charged).
 A cheap sender can therefore exhaust another tree's cap or drive spend with
 no budget ceiling in an uncapped tree. Recipient and ancestor budget checks
-apply at send time, and messages go directly into the inbox with no per-pair
-pending limit. Fundi accepts encoded child frames up to 16 MiB; Claude and
-scripts have no corresponding child frame cap.
+apply at send time, with no per-pair pending-row count limit. Fundi and peer
+messages use a 16 MiB encoded frame limit. Large peer batches split without
+losing text, attachments, or IDs.
 
 ### Scheduling
 

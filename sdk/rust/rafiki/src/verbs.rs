@@ -245,6 +245,8 @@ impl Client {
     /// The command is not carried as model text, but a pending row can be redelivered.
     /// A concurrent second local Claude abort is refused while the first owns
     /// recovery.
+    /// Submit a message. A returned inbox ID is acceptance, not delivery.
+    /// Non-ancestor peers can be debounced or held for a wake token.
     pub async fn send(&self, req: &pb::SendRequest) -> Result<pb::SendResponse, Error> {
         let response: pb::SendResponse = self.unary("Send", req).await?;
         match pb::SendMode::try_from(response.effective_mode) {
