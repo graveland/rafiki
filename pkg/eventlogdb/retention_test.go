@@ -263,7 +263,7 @@ func TestSweepWholeBacklog(t *testing.T) {
 	_, err = f.pool.Exec(ctx, `ANALYZE conversations.child`)
 	ck.NoError(err)
 	const batch = 10000
-	rows, err := f.pool.Query(ctx, "EXPLAIN (COSTS OFF) "+eventlogdb.SweepSQLForTest, prefix+"100", int32(23), f.now, batch, f.now.Add(-time.Hour), true, prefix+"200", int32(perChild-1))
+	rows, err := f.pool.Query(ctx, "EXPLAIN (COSTS OFF) "+eventlogdb.SweepSQLForTest, prefix+"100", int32(23), f.now, batch, f.now.Add(-time.Hour), true, int32(perChild-1))
 	ck.NoError(err)
 	var plan []string
 	for rows.Next() {
@@ -276,7 +276,9 @@ func TestSweepWholeBacklog(t *testing.T) {
 	t.Logf("sweep page plan:\n%s", text)
 	ck.StrContains(text, "Tid Scan on event_log")
 	ck.StrContains(text, "Index Scan using event_log_pkey")
-	ck.StrContains(text, "Index Scan Backward using event_log_pkey")
+	ck.StrContains(text, "Scan Backward using event_log_pkey")
+	ck.StrContains(text, "Scan Backward using event_log_retention_witness_idx")
+	ck.StrContains(text, "Scan Backward using event_log_retention_close_idx")
 	start := time.Now()
 	deleted, err := f.log.Sweep(ctx, f.now.Add(-time.Hour), batch)
 	ck.NoError(err)
@@ -389,4 +391,86 @@ func TestSweepResumesAfterDeadlineAndWraps(t *testing.T) {
 	added, err = restarted.Append(ctx, late, statusEvent(late, "idle"))
 	ck.NoError(err)
 	ck.Eq(int32(7), added)
+}
+
+func TestSweepPagesPostFenceRowsButDoesNotChaseEarlierChild(t *testing.T) {
+	f := newRetentionFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	const early, late = "a", "z"
+	fence := f.now.Add(-time.Hour).Truncate(time.Microsecond)
+	before, after := fence.Add(-time.Minute), fence.Add(time.Minute)
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.child (child_id, kind, status, spawned_at, closed_at)
+ VALUES ('a','fundi','exited',$1,$1), ('z','fundi','exited',$1,$1)`, before)
+	ck.NoError(err)
+	insert := func(id string, low, high int32, at time.Time) {
+		t.Helper()
+		_, err := f.pool.Exec(ctx, `INSERT INTO conversations.event_log(child_id, ordinal, type, payload, created_at)
+ SELECT $1, n, CASE n WHEN 1 THEN 'turn_end' WHEN 2 THEN 'child_closed' ELSE 'agent_status' END, '{}', $4
+ FROM generate_series($2::integer,$3::integer) n`, id, low, high, at)
+		ck.NoError(err)
+	}
+	insert(early, 0, 0, before)
+	insert(late, 0, 3, before)
+	// A pass with work behind its fixed time fence but ahead of its cursor.
+	_, err = f.pool.Exec(ctx, `UPDATE conversations.event_retention_cursor
+ SET generation=1, started_at=$1, end_child_id='z', end_ordinal=3 WHERE singleton`, fence)
+	ck.NoError(err)
+	insert(early, 1, 7, after)
+	page := func(log *eventlogdb.Store, pass *int64, wantChild string, wantTail, wantCeiling int32, wantDeletes int64) {
+		t.Helper()
+		n, done, err := eventlogdb.SweepPageForTest(log, ctx, time.Time{}, 2, pass)
+		ck.NoError(err)
+		ck.False(done)
+		ck.Eq(wantDeletes, n)
+		var child string
+		var started time.Time
+		var tail, ceiling int32
+		ck.NoError(f.pool.QueryRow(ctx, `SELECT started_at, last_child_id, last_ordinal, child_ceiling
+ FROM conversations.event_retention_cursor`).Scan(&started, &child, &tail, &ceiling))
+		ck.True(started.Equal(fence))
+		ck.Eq(wantChild, child)
+		ck.Eq(wantTail, tail)
+		ck.Eq(wantCeiling, ceiling)
+	}
+	var first, resumed int64
+	page(f.log, &first, early, 1, 7, 1)
+	// Every subsequent step gets more newly appended work than it can page.
+	// Crash/reconnect before entering the next page; the same fixed ceiling
+	// must survive, or even a fast sweeper can be forced to chase this tail.
+	restartedPool, err := pgxpool.NewWithConfig(ctx, f.pool.Config())
+	ck.NoError(err)
+	t.Cleanup(restartedPool.Close)
+	restarted := eventlogdb.New(restartedPool)
+	for step, tail := range []int32{3, 5, 7} {
+		lo := int32(8 + step*3)
+		insert(early, lo, lo+2, after)
+		page(restarted, &resumed, early, tail, 7, 0)
+	}
+	ck.Eq(first, resumed)
+	insert(early, 17, 19, after)
+	page(restarted, &resumed, late, 1, 3, 1)
+	insert(early, 20, 22, after)
+	page(restarted, &resumed, late, 3, 3, 0)
+	n, done, err := eventlogdb.SweepPageForTest(restarted, ctx, time.Time{}, 2, &resumed)
+	ck.NoError(err)
+	ck.True(done)
+	ck.Eq(int64(0), n)
+	f.checkOrdinals(early, -1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22)
+	f.checkOrdinals(late, -1, 1, 2, 3)
+
+	// A new invocation wraps, with a later time fence. The other invocation
+	// still holds the old generation and cannot advance or clear the new one.
+	var wrapped int64
+	_, done, err = eventlogdb.SweepPageForTest(restarted, ctx, time.Time{}, 2, &wrapped)
+	ck.NoError(err)
+	ck.False(done)
+	ck.Eq(resumed+1, wrapped)
+	_, done, err = eventlogdb.SweepPageForTest(f.log, ctx, time.Time{}, 2, &first)
+	ck.NoError(err)
+	ck.True(done)
+	n, err = restarted.Sweep(ctx, time.Time{}, 2)
+	ck.NoError(err)
+	ck.Eq(int64(19), n)
+	f.checkOrdinals(early, -1, 1, 2, 22)
 }

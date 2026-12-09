@@ -3,3 +3,5 @@
 package eventlogdb
 
 const SweepSQLForTest = sweepSQL
+
+var SweepPageForTest = (*Store).sweepPage

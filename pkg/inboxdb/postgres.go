@@ -75,16 +75,19 @@ const ownedClosedSQL = `c.closed_at IS NOT NULL
 const closedWithUndeliveredSQL = `
 SELECT DISTINCT i.child_id FROM conversations.agent_inbox i
  JOIN conversations.child c ON c.child_id = i.child_id
- WHERE i.state IN ('pending', 'sent') AND ` + ownedClosedSQL
+ WHERE i.state IN ('pending', 'sent') AND ` + ownedClosedSQL + ` ORDER BY i.child_id`
 
 const dropClosedSQL = `
 WITH closed AS MATERIALIZED (
  SELECT c.child_id FROM conversations.child c
-  WHERE c.child_id = $2 AND ` + ownedClosedSQL + ` FOR SHARE
+  WHERE c.child_id = $2 AND ` + ownedClosedSQL + ` FOR SHARE SKIP LOCKED
+), ready AS MATERIALIZED (
+ SELECT i.id FROM closed JOIN conversations.agent_inbox i USING (child_id)
+  WHERE i.state IN ('pending', 'sent') FOR UPDATE OF i SKIP LOCKED
 )
 UPDATE conversations.agent_inbox i
    SET state = 'dropped', drop_reason = $3, updated_at = now()
-  FROM closed WHERE i.child_id = closed.child_id AND i.state IN ('pending', 'sent')`
+  FROM ready WHERE i.id = ready.id AND i.state IN ('pending', 'sent')`
 
 const sweepSQL = `
 DELETE FROM conversations.agent_inbox
@@ -229,7 +232,8 @@ func (s *Store) ClosedWithUndelivered(ctx context.Context, daemonID string) ([]s
 	return ids, nil
 }
 
-// DropClosed terminalizes only undelivered rows of a still-owned tombstone.
+// DropClosed terminalizes only unlocked undelivered rows of a still-owned
+// tombstone. A contended child or inbox row is retried on a later sweep.
 func (s *Store) DropClosed(ctx context.Context, daemonID, childID, reason string) (int, error) {
 	tag, err := s.pool.Exec(ctx, dropClosedSQL, daemonID, childID, reason)
 	if err != nil {

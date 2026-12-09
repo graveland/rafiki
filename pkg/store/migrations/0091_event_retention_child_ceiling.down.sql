@@ -1,0 +1,3 @@
+DROP INDEX conversations.event_log_retention_close_idx;
+DROP INDEX conversations.event_log_retention_witness_idx;
+ALTER TABLE conversations.event_retention_cursor DROP COLUMN child_ceiling;

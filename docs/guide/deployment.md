@@ -1003,6 +1003,14 @@ and 49 s for the check, about 2 minutes of downtime, 63 MB peak RSS.
 
 ## Protected memory cutover and rollback
 
+Migrations 0090 and 0091 add the durable event-retention checkpoint and two
+partial replay-anchor indexes. Run pending migrations with daemons stopped;
+0091 builds the indexes transactionally, scans the existing event log for
+each index, and locks out writers during the builds. Allow time and disk
+space for the index builds on a restored copy before deploying a large log.
+Neither migration rewrites the event rows. The down migrations remove the
+added schema only; they cannot restore events already pruned.
+
 Migrations 0084 and 0085 use a stopped-writer **and** stopped-renderer cutover. Stop all
 `rafikid` processes, task and memory writers (including direct database jobs),
 and consumers that render from the database, including session hooks. Keep

@@ -44,6 +44,10 @@ func TestMigrate0090AddsAndDropsOnlyRetentionCursor(t *testing.T) {
 			var last string
 			ck.NoError(pool.QueryRow(ctx, `SELECT last_child_id FROM conversations.event_retention_cursor WHERE singleton`).Scan(&last))
 			ck.Eq(child, last)
+			newerDown, err := os.ReadFile("migrations/0091_event_retention_child_ceiling.down.sql")
+			ck.NoError(err)
+			_, err = pool.Exec(ctx, string(newerDown))
+			ck.NoError(err)
 			down, err := os.ReadFile("migrations/0090_event_retention_cursor.down.sql")
 			ck.NoError(err)
 			_, err = pool.Exec(ctx, string(down))

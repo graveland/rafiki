@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -997,6 +998,7 @@ func (c *Controller) reconcileClosedInbox(ctx context.Context) error {
 		return err
 	}
 	const reason = "child forgotten"
+	var firstErr error
 	for _, id := range ids {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1006,32 +1008,45 @@ func (c *Controller) reconcileClosedInbox(ctx context.Context) error {
 		}
 		n, err := db.DropClosed(ctx, c.daemonID, id, reason)
 		if err != nil {
-			return err
+			// A failure on one queue must not permanently mask later queues.
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		c.reportInboxDrop(id, reason, n)
 	}
-	return nil
+	return firstErr
 }
 
-// sweepInbox repairs closed queues and deletes terminal rows older than
-// inboxRetention. Run as a self-re-arming scheduler job by startPeriodicSweeps.
+// sweepInbox runs terminal TTL before repair, with separate shutdown-cancellable
+// budgets. Contended repair rows remain for the next minute, as do old rows
+// newly terminalized by this tick.
 func (c *Controller) sweepInbox(parent context.Context) {
-	if c.inbox == nil {
+	if c.inbox == nil || parent.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
-	defer cancel()
-	if err := c.reconcileClosedInbox(ctx); err != nil && parent.Err() == nil {
-		slog.Warn("inbox: closed queue reconciliation failed", "error", err)
+	ttlCtx, cancelTTL := context.WithTimeout(parent, 30*time.Second)
+	n, err := c.inbox.Sweep(ttlCtx, time.Now().Add(-inboxRetention))
+	cancelTTL()
+	if parent.Err() != nil {
+		return
 	}
-	n, err := c.inbox.Sweep(ctx, time.Now().Add(-inboxRetention))
 	if err != nil {
-		if parent.Err() == nil {
-			slog.Warn("inbox: sweep failed", "error", err)
-		}
-		return
-	}
-	if n > 0 {
+		slog.Warn("inbox: sweep failed", "error", err)
+	} else if n > 0 {
 		slog.Debug("inbox: swept terminal rows", "count", n)
+	}
+
+	repairCtx, cancelRepair := context.WithTimeout(parent, 30*time.Second)
+	defer cancelRepair()
+	if err := c.reconcileClosedInbox(repairCtx); err != nil && parent.Err() == nil {
+		var pgErr *pgconn.PgError
+		var sqlstate string
+		if errors.As(err, &pgErr) {
+			sqlstate = pgErr.Code
+		}
+		slog.Warn("inbox: closed queue reconciliation failed",
+			"deadlineExceeded", errors.Is(err, context.DeadlineExceeded), "sqlstate", sqlstate)
 	}
 }

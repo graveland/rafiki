@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -76,15 +77,16 @@ func PruneClosedChild(ctx context.Context, tx pgx.Tx, childID string) error {
 // seek into the primary key, so survivors and dead tuples from earlier pages
 // cannot force repeated scans of the same prefix. TIDs select delete targets
 // directly rather than letting a semi-join rescan the table for every batch.
-// A fixed upper key bounds the pass even if appends keep extending the log.
-// The time fence defers later appends inside that key range until the next pass.
+// One child per page. The ordinal ceiling is frozen at entry to the child,
+// so inserts at its tail cannot keep the scan from reaching the next child.
+// The time fence is delete eligibility only: later rows inside the cap still
+// advance the cursor, a bounded raw page at a time.
 const sweepSQL = `
 WITH page AS MATERIALIZED (
  SELECT child_id, ordinal, type, created_at, ctid AS tid
    FROM conversations.event_log
-  WHERE (child_id, ordinal) > ($1, $2) AND (child_id, ordinal) <= ($7, $8)
-    AND created_at <= $3
-  ORDER BY child_id, ordinal LIMIT $4
+  WHERE child_id = $1 AND ordinal > $2 AND ordinal <= $7
+  ORDER BY ordinal LIMIT $4
 ), children AS MATERIALIZED (
  SELECT keys.child_id, found.kind, found.closed_at
    FROM (SELECT DISTINCT child_id FROM page) keys
@@ -94,31 +96,39 @@ WITH page AS MATERIALIZED (
 ), eligible AS MATERIALIZED (
  SELECT p.child_id, p.ordinal, p.type, p.tid, c.kind IS NULL AS orphan
    FROM page p JOIN children c USING (child_id)
-  WHERE c.kind IS DISTINCT FROM 'script'
+  WHERE p.created_at <= $3 AND c.kind IS DISTINCT FROM 'script'
     AND (c.closed_at IS NOT NULL OR (p.created_at < $5 AND (c.kind IS NULL OR $6)))
 )` + retentionAnchorsSQL + `,
 deleted AS (
  DELETE FROM conversations.event_log WHERE ctid = ANY (ARRAY (` + deletableTIDsSQL + `)) RETURNING 1
 )
-SELECT COALESCE(tail.child_id, ''), COALESCE(tail.ordinal, -1), (SELECT count(*) FROM deleted)
-  FROM (SELECT 1) seed LEFT JOIN LATERAL (
-        SELECT child_id, ordinal FROM page ORDER BY child_id DESC, ordinal DESC LIMIT 1) tail ON true`
+SELECT COALESCE((SELECT max(ordinal) FROM page), -1), (SELECT count(*) FROM deleted)`
 
 const lockCursorSQL = `
-SELECT generation, started_at, last_child_id, last_ordinal, end_child_id, end_ordinal
+SELECT generation, started_at, last_child_id, last_ordinal, end_child_id, end_ordinal, child_ceiling
   FROM conversations.event_retention_cursor WHERE singleton FOR UPDATE`
 
 const startPassSQL = `
 UPDATE conversations.event_retention_cursor
    SET generation = generation + 1, started_at = statement_timestamp(),
-       last_child_id = '', last_ordinal = -1,
+       last_child_id = '', last_ordinal = -1, child_ceiling = NULL,
        (end_child_id, end_ordinal) = (
          SELECT COALESCE(head.child_id, ''), COALESCE(head.ordinal, -1)
            FROM (SELECT 1) seed LEFT JOIN LATERAL (
              SELECT child_id, ordinal FROM conversations.event_log
               ORDER BY child_id DESC, ordinal DESC LIMIT 1) head ON true)
  WHERE singleton
- RETURNING generation, started_at, last_child_id, last_ordinal, end_child_id, end_ordinal`
+ RETURNING generation, started_at, last_child_id, last_ordinal, end_child_id, end_ordinal, child_ceiling`
+
+// A leading-key seek skips the whole previous child's suffix without reading
+// it. At the first step the empty ID is a sentinel; include it on that step
+// so even a legacy empty key would be examined.
+const nextChildSQL = `SELECT child_id FROM conversations.event_log
+ WHERE child_id > $1 AND child_id <= $2 ORDER BY child_id LIMIT 1`
+const firstChildSQL = `SELECT child_id FROM conversations.event_log
+ WHERE child_id <= $1 ORDER BY child_id, ordinal LIMIT 1`
+const childCeilingSQL = `SELECT ordinal FROM conversations.event_log
+ WHERE child_id = $1 AND ordinal <= $2 ORDER BY ordinal DESC LIMIT 1`
 
 // Sweep prunes closed non-script children, expires old orphans and, unless
 // cutoff is zero, expires old events for unclosed non-script children. It
@@ -152,7 +162,8 @@ func (s *Store) sweepPage(ctx context.Context, cutoff time.Time, batch int, pass
 		var started pgtype.Timestamptz
 		var childID, endChildID string
 		var ordinal, endOrdinal int32
-		dest := []any{&generation, &started, &childID, &ordinal, &endChildID, &endOrdinal}
+		var ceiling pgtype.Int4
+		dest := []any{&generation, &started, &childID, &ordinal, &endChildID, &endOrdinal, &ceiling}
 		if err := tx.QueryRow(ctx, lockCursorSQL).Scan(dest...); err != nil {
 			return err
 		}
@@ -173,18 +184,83 @@ func (s *Store) sweepPage(ctx context.Context, cutoff time.Time, batch int, pass
 		if !sweepLive {
 			cutoff = started.Time.Add(-DefaultRetention)
 		}
-		if err := tx.QueryRow(ctx, sweepSQL, childID, ordinal, started.Time, batch, cutoff, sweepLive,
-			endChildID, endOrdinal).Scan(&childID, &ordinal, &deleted); err != nil {
+		// A 0090 checkpoint has no child ceiling. Freeze its remaining slice
+		// without rewinding progress or changing its original time fence.
+		if !ceiling.Valid && ordinal >= 0 {
+			var err error
+			ceiling, err = retentionChildCeiling(ctx, tx, childID, endChildID, endOrdinal)
+			if err != nil {
+				return err
+			}
+		}
+		page := func() (int32, error) {
+			var tail int32
+			err := tx.QueryRow(ctx, sweepSQL, childID, ordinal, started.Time, batch, cutoff, sweepLive,
+				ceiling.Int32).Scan(&tail, &deleted)
+			return tail, err
+		}
+		checkpoint := func(tail int32) error {
+			_, err := tx.Exec(ctx, `UPDATE conversations.event_retention_cursor
+     SET last_child_id = $1, last_ordinal = $2, child_ceiling = $3 WHERE singleton`, childID, tail, ceiling.Int32)
 			return err
 		}
-		done = ordinal == -1
-		if done {
-			_, err := tx.Exec(ctx, `UPDATE conversations.event_retention_cursor SET started_at = NULL WHERE singleton`)
+		if ceiling.Valid && ordinal < ceiling.Int32 {
+			tail, err := page()
+			if err != nil {
+				return err
+			}
+			if tail >= 0 {
+				return checkpoint(tail)
+			}
+		}
+		var err error
+		if ordinal < 0 {
+			err = tx.QueryRow(ctx, firstChildSQL, endChildID).Scan(&childID)
+		} else {
+			err = tx.QueryRow(ctx, nextChildSQL, childID, endChildID).Scan(&childID)
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			done = true
+			_, err = tx.Exec(ctx, `UPDATE conversations.event_retention_cursor
+     SET started_at = NULL, child_ceiling = NULL WHERE singleton`)
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE conversations.event_retention_cursor
-     SET last_child_id = $1, last_ordinal = $2 WHERE singleton`, childID, ordinal)
-		return err
+		if err != nil {
+			return err
+		}
+		ceiling, err = retentionChildCeiling(ctx, tx, childID, endChildID, endOrdinal)
+		if err != nil {
+			return err
+		}
+		// If the discovered child disappeared between statements, persist a
+		// seek past it anyway. No rows were examined or deleted for it.
+		if !ceiling.Valid {
+			_, err = tx.Exec(ctx, `UPDATE conversations.event_retention_cursor
+     SET last_child_id = $1, last_ordinal = 0, child_ceiling = NULL WHERE singleton`, childID)
+			return err
+		}
+		ordinal = -1
+		tail, err := page()
+		if err != nil {
+			return err
+		}
+		if tail < 0 {
+			tail = ceiling.Int32
+		}
+		return checkpoint(tail)
 	})
 	return deleted, done, err
+}
+
+func retentionChildCeiling(ctx context.Context, tx pgx.Tx, childID, endChildID string, endOrdinal int32) (pgtype.Int4, error) {
+	limit := int32(math.MaxInt32)
+	if childID == endChildID {
+		limit = endOrdinal
+	}
+	var ceiling pgtype.Int4
+	err := tx.QueryRow(ctx, childCeilingSQL, childID, limit).Scan(&ceiling)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ceiling, nil
+	}
+	return ceiling, err
 }
