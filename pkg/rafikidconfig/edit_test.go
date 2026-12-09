@@ -55,6 +55,106 @@ func TestSetKey(t *testing.T) {
 	}
 }
 
+func TestSetKeyPreservesStatementBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, section, key, literal      string
+		prefix, old, replacement, suffix string
+		refuse                           bool
+	}{
+		{
+			name:    "same bare key in the next table",
+			section: "proxy", key: "listen", literal: "':8001'",
+			prefix: "[proxy] # keep header comment ] }\n" +
+				"default_model = 'unfinished [ { # literal' # unmatched ] in comment\n",
+			old: "listen = 'before # [ ]'", replacement: "listen = ':8001'",
+			suffix: "  # right-hand comment\n[control]\nlisten = 'leave this alone'\n",
+		},
+		{
+			name:    "escaped basic strings and array comments",
+			section: "proxy", key: "listen", literal: "':8001'",
+			prefix: "[control]\nlisten = 'leave this alone'\n[proxy]\n" + `default_model = "\"# not a comment ] } { ["` + "\n" +
+				"kinds = [ # comment closes nothing: ]}\n 'literal # ] } [',\n" +
+				` "basic "# [ { } ]",` + "\n] # array end\n",
+			old: `listen="before#[]"`, replacement: "listen = ':8001'",
+			suffix: " # keep\n[log]\nlevel = 'info'\n",
+		},
+		{
+			name:    "fake section and assignment in multiline basic string",
+			section: "proxy", key: "listen", literal: "':8001'",
+			prefix: "[log]\nlevel = \"\"\"\n[proxy] # not a header\nlisten = 'not an assignment # [ ]'\n\"\"\"\n" +
+				"[proxy]\ndefault_model = 'x [#]'\n",
+			old: "listen = 'before'", replacement: "listen = ':8001'",
+			suffix: "\n[control]\nlisten = 'leave this alone'\n",
+		},
+		{
+			name:    "inline tables in an array in the same section",
+			section: "telemetry", key: "content", literal: "'rules'",
+			prefix: "[telemetry]\ncontent_rule = [ # } ]\n" +
+				` { user = 'literal } # [', model = "basic } # [" },` + "\n]\n",
+			old: "content = 'off'", replacement: "content = 'rules'",
+			suffix: " # keep\n[log]\nlevel = 'info'\n",
+		},
+		{
+			name:    "insert after array of inline tables before nearby section",
+			section: "telemetry", key: "content", literal: "'rules'",
+			prefix: "[telemetry]\ncontent_rule = [\n" +
+				` { model = 'closing ] } # in literal' },` + "\n] # keep\n",
+			replacement: "content = 'rules'\n",
+			suffix:      "\n[proxy]\nlisten = '# [ ]'\n",
+		},
+		{
+			name:    "edit between neighboring sections after array of inline tables",
+			section: "proxy", key: "listen", literal: "':8001'",
+			prefix: "[telemetry]\ncontent_rule = [{ user = 'x # [ ]' }]\n[proxy]\n",
+			old:    "listen = 'before'", replacement: "listen = ':8001'",
+			suffix: "\n[control]\nlisten = '# ]'\n",
+		},
+		{
+			name:    "nearby array-of-tables after target",
+			section: "telemetry", key: "content", literal: "'rules'",
+			prefix: "[telemetry]\n",
+			old:    "content = 'off'", replacement: "content = 'rules'",
+			suffix: "\n[[telemetry.content_rule]]\nmodel = '# [ ]'\n[proxy]\nlisten = 'unchanged'\n",
+		},
+		{
+			name:    "multiline nested array at target cannot be replaced",
+			section: "proxy", key: "kinds", literal: "['fundi']",
+			old:    "[proxy]\nkinds = [\n  ['nested # ]', \"basic [#]\"],\n] # keep\nlisten = 'unchanged'\n",
+			suffix: "[control]\nlisten = 'also unchanged'\n", refuse: true,
+		},
+		{
+			name:    "nested arrays and inline tables in neighboring section fail typed validation",
+			section: "proxy", key: "listen", literal: "':8001'",
+			prefix: "[telemetry]\ncontent_rule = [\n" +
+				` [{ user = 'inside [ # }' }],` + "\n]\n[proxy]\n",
+			old: "listen = 'unchanged'\n", suffix: "[control]\nlisten = 'also unchanged'\n", refuse: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			before := tc.prefix + tc.old + tc.suffix
+			// Refusal fixtures are valid TOML, even when the editor cannot
+			// safely replace the value or the daemon schema rejects it.
+			var parsed map[string]any
+			_, err := toml.Decode(before, &parsed)
+			c.NoError(err, "fixture must exercise valid TOML syntax")
+			p := write(t, before)
+			changed, editErr := rafikidconfig.SetKey(p, tc.section, tc.key, tc.literal)
+			got, err := os.ReadFile(p)
+			c.NoError(err)
+			if tc.refuse {
+				c.Error(editErr)
+				c.False(changed)
+				c.Eq(before, string(got))
+				return
+			}
+			c.NoError(editErr)
+			c.True(changed)
+			c.Eq(tc.prefix+tc.replacement+tc.suffix, string(got))
+		})
+	}
+}
+
 func TestSetKeyRefusesUnsupportedOrInvalidEdit(t *testing.T) {
 	for _, tc := range []struct{ name, before, section, key, literal string }{
 		{"inline table section", "proxy = { listen = 'a' }\n", "proxy", "listen", "'b'"},
