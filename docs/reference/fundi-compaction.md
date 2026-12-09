@@ -257,7 +257,10 @@ A compaction is observable two ways:
   and pops it on the second, so the child's status shows `compacting` for the
   duration (`pkg/child/state.go`). On a successful end the emitter also
   publishes a native `CompactionBoundary` event carrying the trigger and the
-  pre/post token counts.
+  pre/post token counts. A queued `/compact` that returns before entering
+  the summary attempt instead emits `maintenance_start` and `maintenance_end`
+  (`maintenance` → `idle`), with no compaction boundary or model turn. A
+  non-abort error on this path is published before the return to idle.
 - **Reattach.** `eventconv.EventsFromNodes` synthesises the same
   `CompactionBoundary` from the stored `compaction_summary` row, so a client
   backfilling history renders the boundary as the same divider it saw live.

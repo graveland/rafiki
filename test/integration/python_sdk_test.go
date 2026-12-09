@@ -59,6 +59,17 @@ import (
 // each driver and pytest import the working tree instead.
 func sdkPython(t *testing.T) string {
 	t.Helper()
+	py, unavailable := findSDKPython(t)
+	if unavailable != "" {
+		t.Skip(unavailable)
+	}
+	return py
+}
+
+// findSDKPython lets mixed-language tests keep running their Go coverage when
+// the Python environment is unavailable.
+func findSDKPython(t *testing.T) (python, unavailable string) {
+	t.Helper()
 	if py := os.Getenv("RAFIKI_TEST_SDK_PYTHON"); py != "" {
 		path, err := exec.LookPath(py)
 		if err != nil {
@@ -66,16 +77,13 @@ func sdkPython(t *testing.T) string {
 		}
 		abs, err := filepath.Abs(path)
 		assert.NewAborting(t).NoError(err, "resolve RAFIKI_TEST_SDK_PYTHON before changing directory")
-		return abs
+		return abs, ""
 	}
 	sdkVenvOnce.Do(func() { sdkVenvPython, sdkVenvSkip, sdkVenvErr = buildSDKVenv() })
 	if sdkVenvErr != nil {
 		t.Fatalf("could not prepare the SDK Python environment: %v", sdkVenvErr)
 	}
-	if sdkVenvSkip != "" {
-		t.Skip(sdkVenvSkip)
-	}
-	return sdkVenvPython
+	return sdkVenvPython, sdkVenvSkip
 }
 
 var (

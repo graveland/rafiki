@@ -105,7 +105,7 @@ def test_wait_reopens_from_last_event_when_reconciliation_is_not_terminal(monkey
     assert calls == ["GetChild", "StreamEvents", "GetChild", "StreamEvents"]
 
 
-@pytest.mark.parametrize("numeric", [False, True], ids=["enum-name", "enum-number"])
+@pytest.mark.parametrize("wire_type", [str, int, float], ids=["enum-name", "enum-int", "enum-float"])
 @pytest.mark.parametrize(
     "request_mode, text, row_id, effective_mode, status_at_wait, expected_cursor, events",
     [
@@ -122,7 +122,7 @@ def test_wait_reopens_from_last_event_when_reconciliation_is_not_terminal(monkey
     ],
 )
 def test_wait_uses_effective_send_mode(
-    monkeypatch, numeric, request_mode, text, row_id, effective_mode, status_at_wait, expected_cursor, events
+    monkeypatch, wire_type, request_mode, text, row_id, effective_mode, status_at_wait, expected_cursor, events
 ):
     headers = {EPOCH_HEADER: EPOCH}
     calls = []
@@ -147,7 +147,8 @@ def test_wait_uses_effective_send_mode(
             payload = json.loads(request.content)
             assert payload["mode"] == "SEND_MODE_" + request_mode
             assert payload["blocks"][0]["text"].get("text", "") == text
-            wire_mode = {"PROMPT": 1, "STEER": 2, "ABORT": 3}[effective_mode] if numeric else "SEND_MODE_" + effective_mode
+            wire_mode = ("SEND_MODE_" + effective_mode if wire_type is str
+                         else wire_type({"PROMPT": 1, "STEER": 2, "ABORT": 3}[effective_mode]))
             body = {"effectiveMode": wire_mode}
             if row_id:
                 body["messageId"] = row_id
@@ -176,6 +177,11 @@ def test_wait_uses_effective_send_mode(
         pytest.param({"effectiveMode": 99}, id="unknown-number"),
         pytest.param({"effectiveMode": 0}, id="unspecified-number"),
         pytest.param({"effectiveMode": True}, id="not-an-enum-number"),
+        pytest.param({"effectiveMode": 0.0}, id="unspecified-float"),
+        pytest.param({"effectiveMode": 99.0}, id="unknown-float"),
+        pytest.param({"effectiveMode": 1.5}, id="fraction"),
+        pytest.param({"effectiveMode": float("inf")}, id="positive-infinity"),
+        pytest.param({"effectiveMode": float("-inf")}, id="negative-infinity"),
     ],
 )
 def test_send_rejects_invalid_effective_mode_without_retry(monkeypatch, mode_fields):
@@ -189,7 +195,9 @@ def test_send_rejects_invalid_effective_mode_without_retry(monkeypatch, mode_fie
         else:
             assert method == "Send"
             body = {"messageId": "accepted-row", **mode_fields}
-        return httpx.Response(200, headers={EPOCH_HEADER: EPOCH}, json=body)
+        # Use raw JSON bytes to exercise the real decoder even for nonfinite
+        # values (httpx's json= encoder refuses Infinity before it gets there).
+        return httpx.Response(200, headers={EPOCH_HEADER: EPOCH}, content=json.dumps(body).encode())
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as wire:
         monkeypatch.setattr(httpx, "Client", lambda **options: wire)

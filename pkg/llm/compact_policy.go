@@ -26,9 +26,6 @@ type CompactionPhase string
 const (
 	CompactionStart CompactionPhase = "start"
 	CompactionEnd   CompactionPhase = "end"
-	// CompactionNotAttempted reports a manual command that returned before
-	// entering the summary attempt. No Start or End accompanies it.
-	CompactionNotAttempted CompactionPhase = "not_attempted"
 )
 
 // CompactionEvent reports a compaction boundary to an observer.

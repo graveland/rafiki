@@ -64,7 +64,8 @@ STOP_TIMEOUT_SLACK = datetime.timedelta(seconds=30)
 # The states that mean "settled": a fundi child sits idle between turns
 # (agent_settled is pi's true-idle event; the daemon maps it to idle), and
 # exited is terminal. Everything else (spawning, streaming, running,
-# tool_running, compacting, blocked_ui, shutting_down) is still working --
+# tool_running, compacting, maintenance, batch_wait, blocked_ui,
+# shutting_down) is not settled --
 # "running" is a script child's steady state between spawn and exit.
 SETTLED_STATES = ("idle", "exited")
 
@@ -578,8 +579,9 @@ class Client:
         response = self._call("Send", req, _gen.control_pb.SendResponse)
         effective_mode = response.effective_mode
         # Generated JSON messages preserve the raw enum value. ProtoJSON
-        # permits numbers as well as names; bool is not an enum number.
-        if type(effective_mode) is int:
+        # permits integral numbers as well as names; bool is not a number here.
+        # Exact key matching accepts 1.0/2.0/3.0 without rounding a fraction.
+        if type(effective_mode) in (int, float):
             effective_mode = {
                 1: "SEND_MODE_PROMPT",
                 2: "SEND_MODE_STEER",

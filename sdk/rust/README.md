@@ -358,7 +358,12 @@ as a steer; user and script callers keep their existing send modes.
 `SendResponse.effective_mode` reports the mode chosen by the daemon. An empty
 `message_id` means no row was queued, for example after a handled `/model` or
 `/exit`. A queued fundi `/clear` or `/compact` that skips the summary attempt
-publishes `maintenance` then `idle` over `StreamEvents`, not model-turn events. An absent, unknown or unspecified mode in a successful response raises
+publishes `maintenance` then `idle` over `StreamEvents`, not model-turn events.
+An attempted fundi summary instead publishes `compacting` then `idle`. Claude
+`/clear` settlement depends on the child process's events: the integration fake
+has no terminal `result` and remains `streaming`, which does not establish real
+Claude Code behavior. A caller's timeout does not change daemon status.
+An absent, unknown or unspecified mode in a successful response raises
 `Code::DataLoss`; the send was accepted, so do not retry it blindly.
 A fundi or claude child's `PROMPT` or `STEER` send to a script arrives on
 Control `Receive` as `STEER` with a `<rafiki-event source="message">`

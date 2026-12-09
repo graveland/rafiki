@@ -292,6 +292,8 @@ func TestEnumCompletions(t *testing.T) {
 	}{
 		{"conversations stats --path", newConversationsStatsCmd, "path", []string{"proxy", "direct"}},
 		{"conversations search --path", newConversationsSearchCmd, "path", []string{"proxy", "direct"}},
+		{"list --status", newListCmd, "status",
+			[]string{"spawning", "idle", "streaming", "running", "tool_running", "compacting", "maintenance", "batch_wait", "blocked_ui", "shutting_down", "exited"}},
 		{"tasks --status", newTasksCmd, "status",
 			[]string{"pending", "in_progress", "blocked", "completed", "failed", "orphaned", "dropped"}},
 		{"executor enroll --isolation", newExecutorEnrollCmd, "isolation",

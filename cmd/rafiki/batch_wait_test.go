@@ -24,3 +24,9 @@ func TestIsAttachableBatchWait(t *testing.T) {
 	ch := completionChild{ChildID: "c_batch", Status: "batch_wait"}
 	assert.NewCollecting(t).True(isAttachable(ch), "isAttachable(batch_wait) = false, want true")
 }
+
+func TestColorStatusMaintenance(t *testing.T) {
+	c := assert.NewCollecting(t)
+	c.Eq("maintenance", colorStatus("maintenance", false))
+	c.Eq(green("maintenance"), colorStatus("maintenance", true))
+}

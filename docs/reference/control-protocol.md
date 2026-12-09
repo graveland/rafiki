@@ -3398,7 +3398,15 @@ names the queued row. Fundi `/clear` reports `maintenance` while it executes.
 A fundi `/compact` that returns before the summary attempt reports a brief
 `maintenance` → `idle` pair; an attempted summary instead reports its usual
 `compacting` → `idle` pair. Neither pair is a model turn or a success receipt.
-Claude slash-command settlement depends on the child process's events.
+Claude slash-command settlement depends on the child process's events. The
+`/clear` integration fake emits a new session init and an assistant frame but
+no terminal `result`, so it remains `streaming`; the test verifies session
+adoption, not settlement. This fixture does not establish what real Claude
+Code emits. If a real binary behaves similarly, the child can remain displayed
+as working and continue to generate working-state heartbeats (where enabled)
+until another transition. A bounded SDK wait limits the caller's wait, not
+that daemon state. Confirming the behavior requires real stream-json stdout,
+not just proxy traffic.
 
 `/model` is an operator command: a child credential is refused
 (`permission_denied`), so an agent cannot move a conversation to another model.

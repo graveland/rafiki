@@ -192,19 +192,13 @@ var ErrCompactionDisabled = errors.New("llm: compaction is not configured for th
 // (tools, system prompt, thinking) so the summary call hits the cached prefix.
 // instructions, when non-empty, is appended to the summary prompt.
 //
-// ok=false with a nil error means nothing was written: fewer than
-// minCompactableRows working rows, or a summary that failed or was truncated
-// (the Warn is logged by compact). It does not touch the proactive-retry
-// suppression a failed threshold attempt sets.
-func (conv *Conversation) Compact(ctx context.Context, instructions string, opts ...SendOption) (bool, error) {
-	notAttempted := func(err error) (bool, error) {
-		if conv.onCompact != nil {
-			conv.onCompact(CompactionEvent{Phase: CompactionNotAttempted, Trigger: "manual"})
-		}
-		return false, err
-	}
+// written reports whether a summary was stored. attempted reports whether
+// Compact entered the summary attempt (and hence emitted Start/End to any
+// observer), even if the attempt failed or wrote nothing. A manual command
+// does not arm proactive-retry suppression.
+func (conv *Conversation) Compact(ctx context.Context, instructions string, opts ...SendOption) (written, attempted bool, err error) {
 	if conv.cfg.compaction == nil {
-		return notAttempted(ErrCompactionDisabled)
+		return false, false, ErrCompactionDisabled
 	}
 	scfg := sendConfig{maxTokens: conv.cfg.maxTokens}
 	for _, opt := range opts {
@@ -219,12 +213,13 @@ func (conv *Conversation) Compact(ctx context.Context, instructions string, opts
 
 	history, err := conv.loadHistory(ctx)
 	if err != nil {
-		return notAttempted(fmt.Errorf("llm: %w", err))
+		return false, false, fmt.Errorf("llm: %w", err)
 	}
 	if len(history) < minCompactableRows {
-		return notAttempted(nil)
+		return false, false, nil
 	}
-	return conv.compact(ctx, span, history, scfg, "manual", instructions)
+	written, err = conv.compact(ctx, span, history, scfg, "manual", instructions)
+	return written, true, err
 }
 
 // Clear restarts the working set at a fresh boundary row: nothing is deleted or

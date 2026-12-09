@@ -898,7 +898,7 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 
 		// Only the tool definitions matter for the cached prefix: Compact drops
 		// the stream and batch hooks a turn's options would add.
-		done, err := e.conv.Compact(ctx, args, llm.WithTools(e.tools.Definitions()))
+		done, attempted, err := e.conv.Compact(ctx, args, llm.WithTools(e.tools.Definitions()))
 		aborted := errors.Is(ctx.Err(), context.Canceled)
 
 		e.mu.Lock()
@@ -908,6 +908,12 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 		e.mu.Unlock()
 		cancel()
 
+		if !attempted {
+			// No compaction frames were emitted. Let a queued-command waiter
+			// observe activity and see any error before the return to idle.
+			e.fe.Emit(map[string]any{"type": "maintenance_start"})
+			defer e.fe.Emit(map[string]any{"type": "maintenance_end"})
+		}
 		switch {
 		case err != nil && aborted:
 			slog.Info("agent: /compact aborted", "conversation", e.conv.ID)
@@ -1481,12 +1487,6 @@ func costGuardrail(runningTotal, maxCost float64) (bool, string) {
 func (e *Engine) onCompaction(ev llm.CompactionEvent) {
 	defer recoverEmit("OnCompaction", "")
 	switch ev.Phase {
-	case llm.CompactionNotAttempted:
-		// The worker consumed the queued command but never entered the
-		// compaction bracket. Give waiters activity without publishing a
-		// compaction boundary or treating it as an ended model turn.
-		e.fe.Emit(map[string]any{"type": "maintenance_start"})
-		e.fe.Emit(map[string]any{"type": "maintenance_end"})
 	case llm.CompactionStart:
 		e.em.CompactionStart()
 	case llm.CompactionEnd:

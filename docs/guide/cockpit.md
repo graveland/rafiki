@@ -516,6 +516,7 @@ arrives, matched on text. Pinned by
 ```
 ◌ spawning   ○ idle        ◐ streaming   ▶ running     ⚒ running a tool
 ⊛ compacting ‼ needs you   ◇ stopping    ⟳ retrying    ✓/✗ exited
+⊖ maintenance (queued slash-command activity without a model turn)
 ⧖ batch_wait (static — hours-scale work already submitted to the provider)
 ```
 

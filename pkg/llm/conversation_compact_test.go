@@ -1035,7 +1035,8 @@ func TestCompactManualSummarisesBelowThreshold(t *testing.T) {
 	var trigger string
 	conv.OnCompaction(func(ev CompactionEvent) { trigger = ev.Trigger })
 
-	ok, err := conv.Compact(ctx, "keep the schema")
+	ok, attempted, err := conv.Compact(ctx, "keep the schema")
+	ck.True(attempted, "summary attempt entered")
 	ck.Require().NoError(err)
 	ck.True(ok, "Compact reported nothing written")
 	ck.Eq("manual", trigger, "trigger")
@@ -1058,20 +1059,21 @@ func TestCompactManualNeedsPolicyAndRows(t *testing.T) {
 	var phases []CompactionPhase
 	observe := func(ev CompactionEvent) { phases = append(phases, ev.Phase) }
 	bare.OnCompaction(observe)
-	_, err = bare.Compact(ctx, "")
+	_, attempted, err := bare.Compact(ctx, "")
+	ck.False(attempted, "disabled compaction must not enter the summary attempt")
 	ck.ErrorIs(err, ErrCompactionDisabled, "Compact without a policy")
-	ck.EqDeep([]CompactionPhase{CompactionNotAttempted}, phases)
-	phases = nil
+	ck.Empty(phases, "disabled compaction must not emit compaction frames")
 
 	short, err := c.Conversation(ctx, NewConversation("", "test"),
 		WithCompaction(CompactionPolicy{ContextWindowFn: func() int { return 1_000_000 }}))
 	ck.Require().NoError(err)
 	seedRows(t, short, textRow(0, msg.User, "a"))
 	short.OnCompaction(observe)
-	ok, err := short.Compact(ctx, "")
+	ok, attempted, err := short.Compact(ctx, "")
+	ck.False(attempted, "too few rows must not enter the summary attempt")
 	ck.NoError(err, "too few rows is not an error")
 	ck.False(ok, "too few rows must write nothing")
-	ck.EqDeep([]CompactionPhase{CompactionNotAttempted}, phases)
+	ck.Empty(phases, "too few rows must not emit compaction frames")
 }
 
 // Clear restarts the working set at the boundary row and keeps every earlier row.
@@ -1137,7 +1139,7 @@ func TestCompactionTailCopyIsRetractable(t *testing.T) {
 	ck.Require().NoError(err)
 	ck.Require().NotEmpty(row.ID, "an in-memory append reports an id")
 
-	ok, err := conv.Compact(ctx, "")
+	ok, _, err := conv.Compact(ctx, "")
 	ck.Require().NoError(err)
 	ck.True(ok, "Compact reported nothing written")
 

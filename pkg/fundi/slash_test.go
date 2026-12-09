@@ -65,7 +65,7 @@ func TestSlashCompactAndClearPromptsRunWithoutATurn(t *testing.T) {
 	types := frameTypes(t, out.String())
 	c.Require().GreaterOrEqual(0, indexOf(types, "compaction_end"), "no compaction frames; got %v", types)
 	c.Eq(-1, indexOf(types, "agent_start"), "a slash command must not start a turn; got %v", types)
-	c.EqDeep([]string{"compaction_end", "maintenance_start", "maintenance_end"}, slashActivityFrames(types),
+	c.EqDeep([]string{"compaction_start", "compaction_end", "maintenance_start", "maintenance_end"}, slashActivityFrames(types),
 		"clear activity is balanced and follows the preceding compact")
 	c.EqDeep([]string{"manual", "clear"}, boundaryTriggers(sink), "native boundaries in order")
 
@@ -80,7 +80,7 @@ func slashActivityFrames(types []string) []string {
 	var picked []string
 	for _, typ := range types {
 		switch typ {
-		case "compaction_end", "maintenance_start", "maintenance_end", "agent_error":
+		case "compaction_start", "compaction_end", "maintenance_start", "maintenance_end", "agent_error":
 			picked = append(picked, typ)
 		}
 	}
@@ -134,7 +134,8 @@ func TestSlashCompactWithoutPolicyEmitsAgentError(t *testing.T) {
 	eng.HandlePrompt("/compact")
 	eng.Wait()
 
-	c.GreaterOrEqual(0, indexOf(frameTypes(t, out.String()), "agent_error"), "no agent_error frame:\n%s", out.String())
+	c.EqDeep([]string{"maintenance_start", "agent_error", "maintenance_end"}, slashActivityFrames(frameTypes(t, out.String())),
+		"disabled /compact must report its error before settling, with exactly one activity pair")
 }
 
 // ctxBlockingSender holds every call until its context is cancelled.
@@ -191,6 +192,8 @@ func TestSlashCompactIsAbortable(t *testing.T) {
 	c.Eq(-1, indexOf(frameTypes(t, out.String()), "agent_error"), "an abort is not an error:\n%s", out.String())
 	eng.HandleAbort() // release the steer's turn so the engine can shut down
 	eng.Wait()
+	c.EqDeep([]string{"compaction_start", "compaction_end"}, slashActivityFrames(frameTypes(t, out.String())),
+		"aborted summary attempt must emit exactly one compaction pair")
 }
 
 func TestEndsAtBoundary(t *testing.T) {
