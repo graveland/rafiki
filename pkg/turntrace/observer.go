@@ -2,9 +2,9 @@
 
 // Package turntrace builds OpenTelemetry spans from the daemon's normalized
 // event stream. One trace per turn: a turn is a root span, tool calls nest
-// under it, and causality between children is a span link. It is fed only from
-// the daemon's single event-publish path, so every child kind produces the
-// same shape.
+// under it. The daemon attaches no cross-child span links; rafiki.root_id
+// and rafiki.parent_id retain the agent tree for grouping. The daemon feeds
+// the observer from its single event-publish path.
 package turntrace
 
 import (
