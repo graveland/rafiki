@@ -109,9 +109,10 @@ output goes and WHO waits:
 A started script child gets the ordinary child furniture — pass `labels` so
 `rafiki list` can group it, and set `max_cost` when the script will spawn
 subagents, exactly as you would for any dispatch. Its stdin carries no
-protocol: it is steered through `agent_send` (delivered to its inbox) and
-told to stop with `agent_kill`, and it can receive structured messages on
-its own Receive stream. Do not start a child for work `pymodule_run` answers
+protocol: `agent_send` from a fundi or claude coordinator delivers an
+attributed `STEER` to the script's inbox, which it reads through `Receive`.
+The script can send plain messages to its own descendants via `pkg/childsock`.
+Use `agent_kill` to stop a script in your subtree. Do not start a child for work `pymodule_run` answers
 in place — every child is a process and a settle the operator can see, which
 is visibility for work that runs on, and overhead for work that doesn't.
 
