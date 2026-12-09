@@ -211,18 +211,18 @@ func TestCompactPrefixesDryRunReportsLegacyResidueWithoutWrites(t *testing.T) {
 	stats, err := compactPrefixes(t.Context(), pool, opts)
 	c.NoError(err)
 	c.Eq(compactPrefixesStats{}, stats)
-	c.StrContains(progress.String(), "0 keyless pending/error rows with stored prefix content (0 bytes estimated)")
+	c.StrContains(progress.String(), "0 keyless rows without complete status with stored prefix content (0 bytes estimated)")
 
-	missing := compactSeed(t, pool, opts, 1, "pending", nil, nil, nil)
+	missing := compactSeed(t, pool, opts, 1, "unrecognized", nil, nil, nil)
 	progress.Reset()
 	_, err = compactPrefixes(t.Context(), pool, opts)
 	c.NoError(err)
-	c.StrContains(progress.String(), "1 pending/error rows without a key (excluded)")
-	c.StrContains(progress.String(), "0 keyless pending/error rows with stored prefix content (0 bytes estimated)")
+	c.StrContains(progress.String(), "1 keyless rows without complete status (excluded)")
+	c.StrContains(progress.String(), "0 keyless rows without complete status with stored prefix content (0 bytes estimated)")
 
 	pending := compactSeed(t, pool, opts, 2, "pending", raw, nil, nil)
 	failed := compactSeed(t, pool, opts, 3, "error", fmt.Appendf(nil, `{"model":%q}`, uuid.NewString()), nil, nil)
-	jsonNull := compactSeed(t, pool, opts, 4, "error", []byte("null"), nil, nil)
+	jsonNull := compactSeed(t, pool, opts, 4, "unrecognized", []byte("null"), nil, nil)
 	complete := compactSeed(t, pool, opts, 5, "complete", raw, nil, nil)
 	key, err := prefixpart.Key(raw)
 	c.NoError(err)
@@ -239,7 +239,7 @@ func TestCompactPrefixesDryRunReportsLegacyResidueWithoutWrites(t *testing.T) {
 	stats, err = compactPrefixes(t.Context(), pool, opts)
 	c.NoError(err)
 	c.Eq(compactPrefixesStats{}, stats)
-	c.Eq(fmt.Sprintf("Starting inventory: 1 complete envelopes, 0 complete rows without an envelope, 0 JSON null envelopes (unchanged), 4 pending/error rows without a key (excluded), 1 already keyed rows (excluded); 3 keyless pending/error rows with stored prefix content (%d bytes estimated)\n", wantBytes), progress.String())
+	c.Eq(fmt.Sprintf("Starting inventory: 1 complete envelopes, 0 complete rows without an envelope, 0 JSON null envelopes (unchanged), 4 keyless rows without complete status (excluded), 1 already keyed rows (excluded); 3 keyless rows without complete status with stored prefix content (%d bytes estimated)\n", wantBytes), progress.String())
 	for id, snapshot := range before {
 		c.EqDeep(snapshot, compactRead(t, pool, id))
 	}
@@ -375,7 +375,7 @@ func TestCompactPrefixesRechecksStatusAndExcludesLegacyLateWrites(t *testing.T) 
 		if err != nil {
 			return err
 		}
-		_, err = pool.Exec(ctx, `UPDATE conversations.conversation_turn SET status = 'error', prefix_content = $2::jsonb WHERE id = $1`, racing, b)
+		_, err = pool.Exec(ctx, `UPDATE conversations.conversation_turn SET status = 'unrecognized', prefix_content = $2::jsonb WHERE id = $1`, racing, b)
 		if err != nil {
 			return err
 		}
@@ -396,8 +396,8 @@ func TestCompactPrefixesRechecksStatusAndExcludesLegacyLateWrites(t *testing.T) 
 		c.Nil(s.key)
 		endBytes += s.size
 	}
-	c.StrContains(progress.String(), fmt.Sprintf("; 1 keyless pending/error rows with stored prefix content (%d bytes estimated)\n", startBytes))
-	c.StrContains(progress.String(), fmt.Sprintf("Final inventory: 3 keyless pending/error rows with stored prefix content (%d bytes estimated)\n", endBytes))
+	c.StrContains(progress.String(), fmt.Sprintf("; 1 keyless rows without complete status with stored prefix content (%d bytes estimated)\n", startBytes))
+	c.StrContains(progress.String(), fmt.Sprintf("Final inventory: 3 keyless rows without complete status with stored prefix content (%d bytes estimated)\n", endBytes))
 	c.Eq(int64(0), compactPartCount(t, pool, b))
 }
 

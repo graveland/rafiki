@@ -516,14 +516,15 @@ stored value may not hash back to its address. Splitting legacy JSONB during a
 backfill can produce duplicate parts under different addresses and can cause
 extra envelope storage when keys indicate drift at the backfill boundary.
 
-`rafikid db compact-prefixes` only rewrites complete turns. Legacy keyless
-pending and error turns keep their raw content and can still occupy storage
-after `VACUUM FULL`. The starting inventory (`--dry-run` is read-only) and
-final inventory count those rows with stored prefix content and estimate its
-size using `pg_column_size` without fetching full TOAST values. SQL NULL
-means no stored content; JSON null is a stored value and counts toward both
-rows and bytes. The byte estimate covers the stored values, not table, index,
-or TOAST overhead, and is not a measure of reclaimable disk space.
+`rafikid db compact-prefixes` only rewrites complete turns. Keyless turns
+without complete status (including pending, error, and unrecognized statuses)
+keep their raw content after compaction and `VACUUM FULL`. The starting
+inventory (`--dry-run` is read-only) and final inventory count those rows with
+stored prefix content and estimate its size using `pg_column_size` without
+fetching full TOAST values. SQL NULL means no stored content; JSON null is a
+stored value and counts toward both rows and bytes. The byte estimate covers
+the stored values, not table, index, or TOAST overhead, and is not a measure
+of reclaimable disk space.
 
 ## Reading
 

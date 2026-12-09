@@ -394,8 +394,11 @@ and has the same non-NULL routing prefix hash. The compactor reads back the
 stored envelope and its parts inside the batch transaction and checks that they
 reconstruct the source JSONB. JSONB normalizes numbers, so live and backfilled
 comparison keys or part addresses can differ for equivalent wire content. The
-routing prefix hash is not changed. Reported bytes cover the rewritten
-`prefix_content` column only, not parts, indexes, or reclaimable disk space.
+routing prefix hash is not changed. The before/after byte counts cover only
+rewritten `prefix_content`, not parts, indexes, or reclaimable disk space. The
+starting and final inventories separately count keyless, non-complete turns
+with stored prefix content and estimate its stored size. These rows and their
+raw prefix content survive both compaction and `VACUUM FULL`.
 
 If an envelope is invalid or fails reconstruction, the batch rolls back and
 previous batches stay committed. Record the reported turn ID and inspect its
