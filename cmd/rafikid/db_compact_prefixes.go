@@ -30,7 +30,8 @@ func newDbCompactPrefixesCmd() *cobra.Command {
 		Use:   "compact-prefixes",
 		Short: "Deduplicate stored request envelopes in completed turns",
 		Long: `Deduplicate stored request envelopes in resumable batches. Upgrade every
-daemon writer on this database before running; upgraded daemons may stay online.
+daemon reader and writer on this database before running. All readers must
+understand split prefixes before any writer starts storing them.
 Pending and error turns are not rewritten. Use --dry-run to inventory rows.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -59,7 +60,7 @@ Pending and error turns are not rewritten. Use --dry-run to inventory rows.`,
 			return err
 		},
 	}
-	cmd.Flags().IntVar(&opts.batch, "batch", 200, "maximum turns per transaction")
+	cmd.Flags().IntVar(&opts.batch, "batch", 200, "maximum turns per transaction; lower to reduce memory use")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "report counts without compacting any turns")
 	return cmd
 }
@@ -92,14 +93,14 @@ func compactPrefixes(ctx context.Context, pool *pgxpool.Pool, opts compactPrefix
 		scope = opts.conversationID
 	}
 	if err := pool.QueryRow(ctx, `SELECT
-		count(*) FILTER (WHERE status = 'complete' AND prefix_key IS NULL AND prefix_content <> 'null'::jsonb),
+		count(*) FILTER (WHERE status = 'complete' AND prefix_key IS NULL AND prefix_content IS NOT NULL AND NOT (`+compactJSONNull+`)),
 		count(*) FILTER (WHERE status = 'complete' AND prefix_key IS NULL AND prefix_content IS NULL),
-		count(*) FILTER (WHERE status = 'complete' AND prefix_key IS NULL AND prefix_content = 'null'::jsonb),
+		count(*) FILTER (WHERE status = 'complete' AND prefix_key IS NULL AND `+compactJSONNull+`),
 		count(*) FILTER (WHERE status <> 'complete' AND prefix_key IS NULL),
 		count(*) FILTER (WHERE prefix_key IS NOT NULL)
 	FROM conversations.conversation_turn WHERE ($1::uuid IS NULL OR conversation_id = $1)`, scope).Scan(
 		&inventory.envelopes, &inventory.missing, &inventory.jsonNull, &inventory.incomplete, &inventory.keyed); err != nil {
-		return total, fmt.Errorf("compact-prefixes: inventory: %w", err)
+		return total, fmt.Errorf("compact-prefixes: inventory (requires the prefix-parts migration): %w", err)
 	}
 	if _, err := fmt.Fprintf(opts.progress, "Starting inventory: %d complete envelopes, %d complete rows without an envelope, %d JSON null envelopes (unchanged), %d pending/error rows without a key (excluded), %d already keyed rows (excluded)\n",
 		inventory.envelopes, inventory.missing, inventory.jsonNull, inventory.incomplete, inventory.keyed); err != nil || opts.dryRun {
@@ -127,7 +128,8 @@ func compactPrefixes(ctx context.Context, pool *pgxpool.Pool, opts compactPrefix
 			total.skipped += stats.skipped
 			batchCount++
 			if batchCount%10 == 0 {
-				if _, err := fmt.Fprintf(opts.progress, "Batch %d (%s): %s\n", batchCount, phase, stats); err != nil {
+				if _, err := fmt.Fprintf(opts.progress, "Batch %d (%s): %d of %d starting candidates examined; %s\n", batchCount, phase,
+					total.converted+total.skipped, inventory.envelopes+inventory.missing+inventory.jsonNull, total); err != nil {
 					return total, err
 				}
 			}
@@ -159,9 +161,10 @@ type compactPrefixCursor struct {
 
 type compactPrefixRow struct {
 	compactPrefixCursor
-	raw, rewritten []byte
-	key            string
-	before         int64
+	raw, rewritten, want []byte
+	xmin                 pgtype.Uint32
+	key                  string
+	before               int64
 }
 
 func compactPrefixBatch(ctx context.Context, pool *pgxpool.Pool, opts compactPrefixesOptions, phase compactPrefixPhase, cursor compactPrefixCursor, scope any) (compactPrefixCursor, compactPrefixesStats, error) {
@@ -189,42 +192,51 @@ func compactPrefixBatch(ctx context.Context, pool *pgxpool.Pool, opts compactPre
 				return err
 			}
 		}
-		return updateCompactPrefixRows(ctx, tx, phase, rows, &stats)
+		if phase == compactMissing {
+			return inheritCompactPrefixes(ctx, tx, rows, &stats)
+		}
+		return updateCompactPrefixRows(ctx, tx, rows, &stats)
 	})
 	return next, stats, err
 }
 
-func selectCompactPrefixRows(ctx context.Context, tx pgx.Tx, phase compactPrefixPhase, cursor compactPrefixCursor, scope any, batch int) ([]compactPrefixRow, error) {
-	var after any
-	if cursor.id.Valid {
-		after = cursor.createdAt
-	}
-	const page = `
-		WHERE status = 'complete' AND prefix_key IS NULL
-		AND ($1::uuid IS NULL OR conversation_id = $1)
-		AND ($2::timestamptz IS NULL OR (created_at, id) > ($2, $3::uuid))`
-	const order = ` ORDER BY created_at, id LIMIT $4`
+// JSON null fits in a short inline datum. Check storage size first so
+// inventory does not decompress large envelopes just to classify them.
+const compactJSONNull = `CASE WHEN pg_column_size(prefix_content) < 32 THEN prefix_content = 'null'::jsonb ELSE false END`
+
+func compactPrefixPageQuery(phase compactPrefixPhase, cursor compactPrefixCursor, scope any, batch int) (string, []any) {
+	columns, contentFilter := "id, created_at", "IS NULL"
 	if phase == compactEnvelopes {
-		// Limit the keys before fetching and sizing potentially toasted payloads.
-		rows, err := tx.Query(ctx, `WITH page AS MATERIALIZED (
-			SELECT id, created_at FROM conversations.conversation_turn`+page+` AND prefix_content IS NOT NULL`+order+`
-		) SELECT t.id, t.created_at, t.prefix_content, pg_column_size(t.prefix_content)::bigint
-		  FROM page JOIN conversations.conversation_turn t USING (id, created_at)
-		  ORDER BY t.created_at, t.id`, scope, after, cursor.id, batch)
-		if err != nil {
-			return nil, err
-		}
-		return pgx.CollectRows(rows, func(row pgx.CollectableRow) (r compactPrefixRow, err error) {
-			err = row.Scan(&r.id, &r.createdAt, &r.raw, &r.before)
-			return r, err
-		})
+		columns, contentFilter = "id, created_at, prefix_content, pg_column_size(prefix_content)::bigint, xmin", "IS NOT NULL"
 	}
-	rows, err := tx.Query(ctx, `SELECT id, created_at FROM conversations.conversation_turn`+page+` AND prefix_content IS NULL`+order, scope, after, cursor.id, batch)
+	query := `SELECT ` + columns + ` FROM conversations.conversation_turn
+		WHERE status = 'complete' AND prefix_key IS NULL AND prefix_content ` + contentFilter
+	args := []any{batch}
+	// Give the cached generic plan a direct PK range condition. The first
+	// page has no cursor predicate, and unscoped runs have no scope predicate.
+	if cursor.id.Valid {
+		query += ` AND (id, created_at) > ($2, $3)`
+		args = append(args, cursor.id, cursor.createdAt)
+	}
+	if scope != nil {
+		query += fmt.Sprintf(` AND conversation_id = $%d`, len(args)+1)
+		args = append(args, scope)
+	}
+	return query + ` ORDER BY id, created_at LIMIT $1`, args
+}
+
+func selectCompactPrefixRows(ctx context.Context, tx pgx.Tx, phase compactPrefixPhase, cursor compactPrefixCursor, scope any, batch int) ([]compactPrefixRow, error) {
+	query, args := compactPrefixPageQuery(phase, cursor, scope, batch)
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (r compactPrefixRow, err error) {
-		err = row.Scan(&r.id, &r.createdAt)
+		if phase == compactEnvelopes {
+			err = row.Scan(&r.id, &r.createdAt, &r.raw, &r.before, &r.xmin)
+		} else {
+			err = row.Scan(&r.id, &r.createdAt)
+		}
 		return r, err
 	})
 }
@@ -272,62 +284,183 @@ func proveCompactPrefix(r *compactPrefixRow, all map[[32]byte]prefixpart.Part) e
 	if !bytes.Equal(got, want) {
 		return errors.New("split proof: expanded bytes differ from canonical source")
 	}
-	r.rewritten = rewritten
+	r.want, r.rewritten = want, rewritten
+	r.raw = nil
 	return nil
 }
 
+// Check the exact source row version before writing. A concurrent change
+// wins without reversing the part-before-turn lock order.
 const updateCompactEnvelope = `UPDATE conversations.conversation_turn
 	SET prefix_content = $3::jsonb, prefix_key = $4
-	WHERE id = $1 AND created_at = $2 AND status = 'complete' AND prefix_key IS NULL`
+	WHERE id = $1 AND created_at = $2 AND status = 'complete' AND prefix_key IS NULL AND xmin = $5::xid`
 
-// Use the nearest stored envelope, not the nearest usable envelope. An error
-// or JSON null can be the only witness to a newer prefix, so do not reach past
-// it to an older key. A changed hash also makes inheritance unsafe.
-const updateCompactMissing = `WITH predecessor AS MATERIALIZED (
-	SELECT p.prefix_key, p.status, p.prefix_hash
-	FROM conversations.conversation_turn t JOIN conversations.conversation_turn p
-	  ON p.conversation_id = t.conversation_id AND (p.created_at, p.id) < (t.created_at, t.id)
-	WHERE t.id = $1 AND t.created_at = $2 AND p.prefix_content IS NOT NULL
-	ORDER BY p.created_at DESC, p.id DESC LIMIT 1
+// Lock phase 2 targets in PK order so overlapping compactions cannot deadlock.
+// Read predecessors in the same statement. For each conversation in this batch,
+// seed the chronological walk with its nearest stored envelope before the
+// batch's time range, then merge in any stored envelopes in the range. Each
+// selected turn inherits from the nearest stored envelope, even when that
+// envelope cannot supply a key. Include timestamp ties and sort by turn ID.
+const updateCompactMissing = `WITH targets AS MATERIALIZED (
+	SELECT t.id, t.created_at, t.conversation_id, t.prefix_hash, t.xmin AS version
+	FROM unnest($1::uuid[], $2::timestamptz[]) k(id, created_at)
+	JOIN conversations.conversation_turn t USING (id, created_at)
+	WHERE t.status = 'complete' AND t.prefix_key IS NULL AND t.prefix_content IS NULL
+	ORDER BY t.id, t.created_at FOR UPDATE OF t
+), bounds AS (
+	SELECT conversation_id, min(created_at) AS lo, max(created_at) AS hi
+	FROM targets GROUP BY conversation_id
+), envelopes AS (
+	SELECT b.conversation_id, p.* FROM bounds b CROSS JOIN LATERAL (
+		SELECT id, created_at, prefix_hash, status, prefix_key
+		FROM conversations.conversation_turn
+		WHERE conversation_id = b.conversation_id AND created_at < b.lo AND prefix_content IS NOT NULL
+		ORDER BY created_at DESC, id DESC LIMIT 1
+	) p
+	UNION ALL
+	SELECT b.conversation_id, p.id, p.created_at, p.prefix_hash, p.status, p.prefix_key
+	FROM bounds b JOIN conversations.conversation_turn p ON p.conversation_id = b.conversation_id
+	AND p.created_at BETWEEN b.lo AND b.hi AND p.prefix_content IS NOT NULL
+), timeline AS (
+	SELECT *, count(*) FILTER (WHERE stored) OVER (PARTITION BY conversation_id ORDER BY created_at, id) AS envelope_number
+	FROM (
+		SELECT conversation_id, id, created_at, prefix_hash, status, prefix_key, true AS stored FROM envelopes
+		UNION ALL
+		SELECT conversation_id, id, created_at, prefix_hash, NULL, NULL, false FROM targets
+	) events
 ) UPDATE conversations.conversation_turn t SET prefix_key = p.prefix_key
-	FROM predecessor p WHERE t.id = $1 AND t.created_at = $2 AND t.status = 'complete'
-	AND t.prefix_key IS NULL AND t.prefix_content IS NULL
-	AND p.status = 'complete' AND p.prefix_key IS NOT NULL AND p.prefix_hash IS NOT DISTINCT FROM t.prefix_hash`
+	FROM targets k JOIN timeline m USING (id, created_at)
+	JOIN timeline p ON p.conversation_id = m.conversation_id AND p.envelope_number = m.envelope_number
+	WHERE t.id = k.id AND t.created_at = k.created_at AND t.xmin = k.version
+	AND t.status = 'complete' AND t.prefix_key IS NULL AND t.prefix_content IS NULL
+	AND NOT m.stored AND p.stored AND p.status = 'complete' AND p.prefix_key IS NOT NULL
+	AND p.prefix_hash = t.prefix_hash`
 
-func updateCompactPrefixRows(ctx context.Context, tx pgx.Tx, phase compactPrefixPhase, rows []compactPrefixRow, stats *compactPrefixesStats) error {
+func inheritCompactPrefixes(ctx context.Context, tx pgx.Tx, rows []compactPrefixRow, stats *compactPrefixesStats) error {
+	ids, times := compactPrefixKeys(rows)
+	tag, err := tx.Exec(ctx, updateCompactMissing, ids, times)
+	stats.converted = tag.RowsAffected()
+	stats.skipped = int64(len(rows)) - stats.converted
+	return err
+}
+
+func compactPrefixKeys(rows []compactPrefixRow) ([]pgtype.UUID, []time.Time) {
+	ids, times := make([]pgtype.UUID, len(rows)), make([]time.Time, len(rows))
+	for i, r := range rows {
+		ids[i], times[i] = r.id, r.createdAt
+	}
+	return ids, times
+}
+
+func updateCompactPrefixRows(ctx context.Context, tx pgx.Tx, rows []compactPrefixRow, stats *compactPrefixesStats) error {
 	batch := &pgx.Batch{}
-	var ids []pgtype.UUID
-	var times []time.Time
+	var written []compactPrefixRow
 	for _, r := range rows {
-		if phase == compactMissing {
-			batch.Queue(updateCompactMissing, r.id, r.createdAt).Exec(func(tag pgconn.CommandTag) error {
-				stats.converted += tag.RowsAffected()
-				return nil
-			})
-		} else if r.key != "" {
-			batch.Queue(updateCompactEnvelope, r.id, r.createdAt, r.rewritten, r.key).Exec(func(tag pgconn.CommandTag) error {
-				if tag.RowsAffected() > 0 {
-					stats.converted++
-					stats.before += r.before
-					ids = append(ids, r.id)
-					times = append(times, r.createdAt)
-				}
-				return nil
-			})
+		if r.key == "" {
+			continue
 		}
+		batch.Queue(updateCompactEnvelope, r.id, r.createdAt, r.rewritten, r.key, r.xmin).Exec(func(tag pgconn.CommandTag) error {
+			if tag.RowsAffected() > 0 {
+				written = append(written, r)
+				stats.before += r.before
+			}
+			return nil
+		})
 	}
 	if batch.Len() > 0 {
 		if err := tx.SendBatch(ctx, batch).Close(); err != nil {
 			return err
 		}
 	}
+	stats.converted = int64(len(written))
 	stats.skipped = int64(len(rows)) - stats.converted
-	if len(ids) == 0 {
+	if len(written) == 0 {
 		return nil
 	}
-	// Read the stored tuple after the write, once TOAST has had a chance to
-	// compress the replacement. The old sizes come from the selected tuples.
-	return tx.QueryRow(ctx, `SELECT coalesce(sum(pg_column_size(t.prefix_content)), 0)
-		FROM unnest($1::uuid[], $2::timestamptz[]) k(id, created_at)
-		JOIN conversations.conversation_turn t USING (id, created_at)`, ids, times).Scan(&stats.after)
+	return verifyCompactPrefixRows(ctx, tx, written, stats)
+}
+
+// Prove what another reader will see, including pre-existing parts retained
+// by ON CONFLICT DO NOTHING. Fetch persisted envelopes and parts in separate
+// batch queries; neither verification trusts the proposed rewritten bytes.
+func verifyCompactPrefixRows(ctx context.Context, tx pgx.Tx, written []compactPrefixRow, stats *compactPrefixesStats) error {
+	ids, times := compactPrefixKeys(written)
+	rows, err := tx.Query(ctx, `SELECT t.prefix_content, t.prefix_key, pg_column_size(t.prefix_content)::bigint
+		FROM unnest($1::uuid[], $2::timestamptz[]) WITH ORDINALITY k(id, created_at, ord)
+		JOIN conversations.conversation_turn t USING (id, created_at) ORDER BY k.ord`, ids, times)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	stored := make([][]byte, 0, len(written))
+	refs := make(map[[32]byte]struct{})
+	for rows.Next() {
+		r := written[len(stored)]
+		var raw []byte
+		var key *string
+		var size int64
+		if err := rows.Scan(&raw, &key, &size); err != nil {
+			return fmt.Errorf("turn %s: read stored prefix: %w", r.id.String(), err)
+		}
+		if key == nil || *key != r.key || raw == nil {
+			return fmt.Errorf("turn %s: stored prefix or key differs from expected format", r.id.String())
+		}
+		partRefs, err := prefixpart.Refs(raw)
+		if err != nil {
+			return fmt.Errorf("turn %s: read stored prefix references: %w", r.id.String(), err)
+		}
+		for _, hash := range partRefs {
+			refs[hash] = struct{}{}
+		}
+		stored = append(stored, raw)
+		stats.after += size
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(stored) != len(written) {
+		return errors.New("stored prefix proof: a rewritten turn is missing")
+	}
+	parts, err := readCompactParts(ctx, tx, refs)
+	if err != nil {
+		return err
+	}
+	for i, raw := range stored {
+		got, err := prefixpart.Expand(raw, func(hash [32]byte) ([]byte, bool) {
+			v, ok := parts[hash]
+			return v, ok
+		})
+		if err != nil {
+			return fmt.Errorf("turn %s: stored prefix proof: %w", written[i].id.String(), err)
+		}
+		if !bytes.Equal(got, written[i].want) {
+			return fmt.Errorf("turn %s: stored prefix proof: expanded bytes differ from canonical source", written[i].id.String())
+		}
+	}
+	return nil
+}
+
+func readCompactParts(ctx context.Context, tx pgx.Tx, refs map[[32]byte]struct{}) (map[[32]byte][]byte, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	hashes := make([][]byte, 0, len(refs))
+	for hash := range refs {
+		hashes = append(hashes, hash[:])
+	}
+	rows, err := tx.Query(ctx, `SELECT hash, content FROM conversations.prefix_part WHERE hash = ANY($1)`, hashes)
+	if err != nil {
+		return nil, fmt.Errorf("read stored parts: %w", err)
+	}
+	defer rows.Close()
+	parts := make(map[[32]byte][]byte, len(refs))
+	for rows.Next() {
+		var hash, content []byte
+		if err := rows.Scan(&hash, &content); err != nil {
+			return nil, err
+		}
+		parts[[32]byte(hash)] = content // Only the requested 32-byte addresses can match.
+	}
+	return parts, rows.Err()
 }

@@ -245,40 +245,52 @@ reason, and `--force` is the acknowledgement.
 
 ### Compacting stored request prefixes
 
-Apply migration `0087_prefix_parts` first. Upgrade every reader of stored
-prefixes before allowing any split writer, including the compactor, to run.
-If readers and writers ship in one daemon binary, stop the old fleet before
-starting the upgraded fleet rather than rolling new writers out beside old
-readers. Old readers cannot expand split envelopes.
-
-Before compaction, upgrade every daemon writer on the database. Upgraded
-daemons can stay running during compaction.
+Apply the prefix-parts migration before running compaction. **Every daemon
+reader and writer sharing the database must be upgraded before split writes or
+backfill.** All readers must understand split prefixes before the first writer
+starts storing them. If the upgrade also enables split writes at startup, stop
+all old daemons before starting any upgraded daemon. Upgraded daemons can stay
+online during compaction. A schema downgrade is refused while keyed stored
+prefixes exist; do not roll back by pointing an older binary at the database.
+Use a verified pre-split backup if you need to return to the older format.
 
 `rafikid db compact-prefixes --dry-run` counts candidates without rewriting
-turns. Run `rafikid db compact-prefixes` to deduplicate legacy envelopes on
-completed turns and fill in missing comparison keys. It commits one batch at a
-time (`--batch` defaults to 200); rerunning after an interrupt skips keyed rows.
+turns or reading large envelope payloads. Run `rafikid db compact-prefixes`
+to deduplicate legacy envelopes on completed turns and fill in missing
+comparison keys. It pages by the primary key and commits one bounded batch
+at a time. `--batch` defaults to 200 turns, not a byte or memory limit. The
+command holds decoded and reconstructed envelope data in memory, which can
+be several times the on-disk size. Start with a smaller batch, such as
+`--batch 10`, when envelope sizes are unknown or unusually large; use
+`--batch 1` to minimize memory use. A single large envelope still has to fit
+in memory. The command reads, reconstructs, and verifies each rewritten
+envelope and writes replacement rows and parts. Allow time and disk space
+for that work and the WAL it generates. Inheritance can also revisit older
+rows at the start of each batch in a long run with no stored envelopes.
+An embedded run holds a use claim for its duration, so a PostgreSQL binary
+or tuning restart must wait until compaction releases it.
 
 Pending and error turns are left alone because they can receive late writes.
 JSON `null` envelopes stay keyless. A completed turn without an envelope stays
-keyless unless its most recent stored predecessor envelope is complete, keyed,
-and has the same routing prefix hash. The compactor checks reconstruction
-against the stored JSONB, not the original wire spelling: JSONB normalizes
-numbers, so live and backfilled comparison keys or part addresses can differ
-for otherwise equivalent content. The routing prefix hash is not changed.
-Reported bytes cover the rewritten `prefix_content` column only, not parts,
-indexes, or the space the operating system can reclaim.
+keyless unless its nearest stored predecessor envelope is complete, keyed,
+and has the same non-NULL routing prefix hash. The compactor reads back the
+stored envelope and its parts inside the batch transaction and checks that they
+reconstruct the source JSONB. JSONB normalizes numbers, so live and backfilled
+comparison keys or part addresses can differ for equivalent wire content. The
+routing prefix hash is not changed. Reported bytes cover the rewritten
+`prefix_content` column only, not parts, indexes, or reclaimable disk space.
 
-For a schema downgrade, stop the daemons and compactor first and use the
-default `READ COMMITTED` isolation level. The `0087` down migration refuses if any turn has both a non-NULL
-`prefix_key` and non-NULL `prefix_content`. It leaves the envelope, its key,
-and its parts intact. Once split content exists, keep split-capable readers or
-restore a backup taken before split writes. Do not drop the column or parts
-table by hand to bypass the guard.
+If an envelope is invalid or fails reconstruction, the batch rolls back and
+previous batches stay committed. Record the reported turn ID and inspect its
+status, envelope type (`jsonb_typeof(prefix_content)`), and key presence with a
+read-only query on a protected backup or copy. Do not share raw envelope data
+or delete, clear, or re-key the row or any part to bypass the failure. Resolve
+the underlying data issue before rerunning; a rerun skips committed keyed rows.
 
-To return freed space to the operating system, stop every daemon using the
-database before the following table rewrite, which takes an exclusive lock
-and needs temporary disk space:
+Ordinary autovacuum makes dead row and TOAST space reusable without stopping
+the daemon. To return freed space to the operating system, stop every daemon
+using the database before the following table rewrite, which takes an exclusive
+lock and needs temporary disk space:
 
 ```sh
 rafikid db psql -- -c 'VACUUM FULL conversations.conversation_turn'
