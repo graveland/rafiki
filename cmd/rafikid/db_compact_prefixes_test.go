@@ -596,6 +596,12 @@ func TestCompactPrefixesSparseGenericPlanBoundsUpdateProbes(t *testing.T) {
 	pool := openTestPool(t)
 	ctx := t.Context()
 	c.NoError(pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		var version int
+		c.NoError(tx.QueryRow(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&version))
+		if version < 180000 {
+			t.Fatalf("probe regression requires PostgreSQL 18 or newer for EXPLAIN Index Searches; server_version_num=%d", version)
+		}
+
 		// A session-local table keeps planner statistics and row mutations
 		// independent of other tests. Hash-based UUIDv4 IDs scatter a PK page
 		// across time, and only about one row in 401 has no key.
@@ -625,16 +631,33 @@ func TestCompactPrefixesSparseGenericPlanBoundsUpdateProbes(t *testing.T) {
 				AND prefix_key IS NULL AND prefix_content IS NULL AND id > '80000000-0000-0000-0000-000000000000'
 				ORDER BY id, created_at LIMIT $1) page`, batch).Scan(&ids, &times))
 		c.Eq(batch, len(ids))
-		var raw []byte
 		query := strings.ReplaceAll(updateCompactMissing, "conversations.conversation_turn", "pg_temp.compact_sparse_turn")
-		c.NoError(tx.QueryRow(ctx, `EXPLAIN (ANALYZE, FORMAT JSON) `+query, ids, times).Scan(&raw))
+		_, err = tx.Exec(ctx, `PREPARE compact_sparse_update(uuid[], timestamptz[]) AS `+query)
+		c.NoError(err)
+		// EXPLAIN EXECUTE goes through the prepared UPDATE's plan cache.
+		// Quote the arrays as SQL literals for the utility statement.
+		var explain string
+		c.NoError(tx.QueryRow(ctx, `SELECT format(
+			'EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE compact_sparse_update(%L, %L)',
+			$1::uuid[], $2::timestamptz[])`, ids, times).Scan(&explain))
+		var raw []byte
+		c.NoError(tx.QueryRow(ctx, explain).Scan(&raw))
+		var genericPlans, customPlans int64
+		c.NoError(tx.QueryRow(ctx, `SELECT generic_plans, custom_plans FROM pg_prepared_statements
+			WHERE name = 'compact_sparse_update'`).Scan(&genericPlans, &customPlans))
+		c.Eq(int64(1), genericPlans)
+		c.Eq(int64(0), customPlans)
 		var result []struct{ Plan compactExplainNode }
 		c.NoError(json.Unmarshal(raw, &result))
 		c.Eq(1, len(result))
-		// Count both the lock-selection and final update probes. Allow either
-		// join strategy, but not probing the target per candidate/predecessor
-		// pair. This is a work bound, not a wall-clock or exact-plan assertion.
-		probes := result[0].Plan.targetProbes()
+		// The lock-selection scan witnesses that EXPLAIN reports real probe
+		// counts. Bound the combined work without pinning the final join type.
+		lockProbes := result[0].Plan.targetProbes(t, "t_1")
+		if lockProbes < batch {
+			t.Fatalf("lock-selection Index Searches: %d, want at least %d", lockProbes, batch)
+		}
+		probes := lockProbes + result[0].Plan.targetProbes(t, "t")
+		t.Logf("generic plans: %d, custom plans: %d, lock probes: %d, total target probes: %d", genericPlans, customPlans, lockProbes, probes)
 		c.Eq(true, probes <= 2*batch, fmt.Sprintf("target probes: %d, bound: %d", probes, 2*batch))
 		var converted int
 		c.NoError(tx.QueryRow(ctx, `SELECT count(*) FROM pg_temp.compact_sparse_turn WHERE id = ANY($1) AND prefix_key = 'seed'`, ids).Scan(&converted))
@@ -645,17 +668,22 @@ func TestCompactPrefixesSparseGenericPlanBoundsUpdateProbes(t *testing.T) {
 
 type compactExplainNode struct {
 	Alias         string
-	IndexSearches int `json:"Index Searches"`
+	NodeType      string `json:"Node Type"`
+	IndexSearches *int   `json:"Index Searches"`
 	Plans         []compactExplainNode
 }
 
-func (p compactExplainNode) targetProbes() int {
+func (p compactExplainNode) targetProbes(t *testing.T, alias string) int {
+	t.Helper()
 	n := 0
-	if p.Alias == "t" || p.Alias == "t_1" {
-		n = p.IndexSearches
+	if p.Alias == alias && (p.NodeType == "Index Scan" || p.NodeType == "Index Only Scan") {
+		if p.IndexSearches == nil {
+			t.Fatalf("EXPLAIN %s on %s did not report Index Searches", p.NodeType, alias)
+		}
+		n = *p.IndexSearches
 	}
 	for _, child := range p.Plans {
-		n += child.targetProbes()
+		n += child.targetProbes(t, alias)
 	}
 	return n
 }

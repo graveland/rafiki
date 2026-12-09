@@ -246,13 +246,52 @@ reason, and `--force` is the acknowledgement.
 ### Compacting stored request prefixes
 
 Stop every daemon sharing the database and any running compactor before
-running `rafikid migrate` through `0088`. The `0088` prefix lookup index build
-takes a `SHARE` lock on `conversations.conversation_turn` that blocks capture
-and compactor writes for the duration of the build. **Upgrade all readers
-before allowing any writer to store split prefixes or running the backfill.**
-If the same binary starts writing split prefixes at startup, replace all old
-daemon binaries before starting any upgraded daemon. Start the upgraded daemons
-after migration; they can stay online during compaction.
+running `rafikid migrate`. It applies all pending migrations carried by the
+binary, including `0089` if present; it does not stop at `0088`. The `0088`
+prefix lookup index build takes a `SHARE` lock on
+`conversations.conversation_turn` that blocks capture and compactor writes for
+the duration of the build. **Upgrade all readers before allowing any writer to
+store split prefixes or running the backfill.** If the same binary starts
+writing split prefixes at startup, replace all old daemon binaries before
+starting any upgraded daemon. Start the upgraded daemons after migration;
+they can stay online during compaction.
+
+Migration `0088` reserves `conversations.conversation_turn_prefix_content_idx`.
+It accepts the expected usable keyed index or replaces the expected usable
+content-only index. It refuses an invalid or incompatible object at that name.
+If migration reports a conflict, keep daemons and the compactor stopped and
+inspect the object in the target database before changing anything:
+
+```sql
+SELECT c.oid::regclass AS object_name, c.relkind, c.relispartition, c.reloptions,
+       i.indrelid::regclass AS indexed_table,
+       i.indisvalid, i.indisready, i.indislive, i.indisexclusion,
+       pg_catalog.pg_get_indexdef(i.indexrelid) AS definition
+FROM pg_catalog.pg_class AS c
+LEFT JOIN pg_catalog.pg_index AS i ON i.indexrelid = c.oid
+WHERE c.oid = pg_catalog.to_regclass('conversations.conversation_turn_prefix_content_idx');
+```
+
+No row means the name is free; a row with no index definition means the name
+belongs to a different kind of relation. The shipped index is an ordinary
+non-partition, non-exclusion btree index with no storage options on
+`conversations.conversation_turn (conversation_id, prefix_key, created_at DESC, id DESC)`
+with predicate `prefix_content IS NOT NULL AND prefix_key IS NOT NULL`. All
+three lifecycle flags (`indisvalid`, `indisready`, `indislive`) must be true.
+If `0088` is pending, have the database owner review the object's provenance
+and dependencies. Only remove a confirmed disposable leftover index after that
+review, with a verified backup and all writers stopped, then rerun
+`rafikid migrate`. For an unknown or independently managed object, resolve the
+conflict with its owner before retrying; do not drop or rename it just to make
+migration pass. Do not edit migration records to bypass a refusal.
+
+A pre-release database already stamped with `0088` does not rerun the guard:
+migrations are skipped by version number. Use the same inspection and verify
+that the **shipped keyed index** is present and usable before resuming daemons
+or compaction. If it is missing, invalid, or different, do not rely on
+rerunning `rafikid migrate` to repair it. Keep writers stopped and arrange a
+reviewed repair with the database owner that installs and verifies the shipped
+index, or restore a verified compatible pre-upgrade backup and upgrade from it.
 
 `rafikid db compact-prefixes --dry-run` counts candidates without rewriting
 turns or reading large envelope payloads. Run `rafikid db compact-prefixes`
@@ -267,15 +306,12 @@ in memory. The command reads, reconstructs, and verifies each rewritten
 envelope and writes replacement rows and parts. Allow time and disk space
 for that work and the WAL it generates. Writing inherited keys also rewrites
 turn rows and their index entries, even when no envelope is stored, and
-generates WAL. Inheritance can revisit older rows in each batch across long
-gaps between stored envelopes. Synthetic query plans are not a runtime
-estimate for your database: sparse candidates can require scanning many rows,
-and UUIDs that do not follow time can widen the inheritance scan. The
-compactor resolves predecessors in a chronological pass per batch before
-joining eligible keys to the rows it updates. Monitor compactor progress,
-database latency, free disk space, WAL generation, and
-replication lag (if applicable). Stop and resume the compactor if the load
-exceeds your operating limits.
+generates WAL. There is no fixed runtime estimate: batch time depends on
+candidate density and how closely turn IDs follow creation time. Sparse
+candidates can require scanning many rows, and IDs that do not follow creation
+time can widen the inheritance scan. Monitor compactor progress, database
+latency, free disk space, WAL generation, and replication lag (if applicable).
+Stop and resume the compactor if the load exceeds your operating limits.
 An embedded run holds a use claim for its duration, so a PostgreSQL binary
 or tuning restart must wait until compaction releases it.
 
@@ -296,13 +332,12 @@ read-only query on a protected backup or copy. Do not share raw envelope data
 or delete, clear, or re-key the row or any part to bypass the failure. Resolve
 the underlying data issue before rerunning; a rerun skips committed keyed rows.
 
-For a schema downgrade, stop all daemons and the compactor and use
-`READ COMMITTED`. Apply the down migrations in order: `0089` if applied,
-then `0088`, then the guarded `0087`. The `0087` downgrade refuses to run
-while keyed stored envelopes exist, because older readers cannot reconstruct
-split prefixes. Do not bypass the guard or point an older binary at the
-split data. Use a verified pre-split backup if you need to return to the
-older format and the guard refuses the downgrade.
+There is no supported schema downgrade command. To roll back, stop all
+daemons and the compactor, and restore a verified pre-upgrade backup that is
+compatible with the older binary. Account for writes made after that backup
+before switching back. The `0087` down migration's refusal while keyed stored
+envelopes exist is a safety guard, not a supported rollback workflow. Do not
+bypass the guard or point an older binary at split data.
 
 Ordinary autovacuum makes dead row and TOAST space reusable without stopping
 the daemon. To return freed space to the operating system, stop every daemon
