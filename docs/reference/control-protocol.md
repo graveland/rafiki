@@ -3333,6 +3333,9 @@ discard can only deliver nothing, and (before that check) it killed the child
 and came back to pending, so every resume replayed it and killed the next one
 too. The same limit is enforced again at delivery, where the rows are dropped
 with reason `inbox_too_large` on the child's event stream instead of written.
+This includes legacy ordinary rows accepted at exactly the old payload-only
+cap: the reader previously discarded those after the terminating LF and could
+leave them replaying on exit; now the terminal rejection is visible.
 Images are the realistic way to hit it: each attachment is downscaled at
 ingest (`imagefit`, 1568×1568 / 1.15 Mpx) but stays lossless PNG, and the cap
 applies to the SUM of one prompt's attachments, base64-inflated by ~4/3.
@@ -3411,8 +3414,13 @@ Claude sends and the existing abort resend path do not gain a new size/receipt
 contract.
 
 Peer reads exclude held senders and quiet rows before loading bodies. Bounded
-read pages and frame budgets can split a flush at row boundaries; each resulting
-idle-observed handoff is a batch for wake accounting. No accepted row is elided
+read pages are assembled into one frame until its byte budget is reached; a
+page boundary does not split a batch or debit a wake. Each idle-observed frame
+charges once per contributing sender. A mixed-sender query still visits
+pending sender metadata. A slow database or sufficiently many distinct pending
+senders can exceed the flush deadline before a handoff: rows remain pending
+and retry with backoff. There is no measured cardinality threshold or finite
+completion guarantee under unbounded load. No accepted row is elided
 to make room. The existing runtime ack and process-crash limits still apply after handoff. A running fundi turn receives the message as an injection;
 an idle fundi starts a new turn. Induced spend is charged to the recipient's
 lineage, not bounded by the sender's cap; an uncapped recipient lineage has no

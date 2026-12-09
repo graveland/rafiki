@@ -68,8 +68,8 @@ const pendingPeerWhere = `child_id = $1 AND state = 'pending' AND source = '!age
 // not hide a later row from another sender behind its payloads or index range.
 const peerCandidatesSQL = `
  SELECT id, accepted_at FROM conversations.agent_inbox
- WHERE ` + pendingPeerWhere + ` AND id <> ALL($2::text[])
- ORDER BY accepted_at, id LIMIT $3`
+ WHERE ` + pendingPeerWhere + ` AND id <> ALL($2::text[]) AND (accepted_at, id) > ($3::timestamptz, $4::text)
+ ORDER BY accepted_at, id LIMIT $5`
 
 const peerSenderCandidatesSQL = `
  WITH RECURSIVE senders(key) AS (
@@ -79,13 +79,13 @@ const peerSenderCandidatesSQL = `
      SELECT coalesce_key FROM conversations.agent_inbox WHERE ` + pendingPeerWhere + ` AND coalesce_key > s.key ORDER BY coalesce_key LIMIT 1
    ) n
  )
- SELECT r.id, r.accepted_at FROM (SELECT key FROM senders WHERE key <> ALL($3::text[])) s
+ SELECT r.id, r.accepted_at FROM (SELECT key FROM senders WHERE key <> ALL($7::text[])) s
  CROSS JOIN LATERAL (
    SELECT id, accepted_at FROM conversations.agent_inbox
-   WHERE ` + pendingPeerWhere + ` AND coalesce_key = s.key AND id <> ALL($2::text[])
-   ORDER BY accepted_at, id LIMIT $4
+   WHERE ` + pendingPeerWhere + ` AND coalesce_key = s.key AND id <> ALL($2::text[]) AND (accepted_at, id) > ($3::timestamptz, $4::text)
+   ORDER BY accepted_at, id LIMIT $5
  ) r
- ORDER BY r.accepted_at, r.id LIMIT $4`
+ ORDER BY r.accepted_at, r.id LIMIT $5`
 
 func peerPageSQL(candidates, budget string) string {
 	return `WITH candidates AS MATERIALIZED (` + candidates + `),
@@ -216,15 +216,15 @@ func (s *Store) PendingOrdinary(ctx context.Context, childID string, source *str
 	return s.pending(ctx, pendingOrdinarySQL+` AND source = $2`+order, childID, *source)
 }
 
-func (s *Store) PendingPeers(ctx context.Context, childID string, quietIDs, heldSenders []string) ([]inbox.Inbound, error) {
+func (s *Store) PendingPeers(ctx context.Context, childID string, quietIDs, heldSenders []string, after inbox.PeerCursor) ([]inbox.Inbound, error) {
 	if quietIDs == nil {
 		quietIDs = []string{}
 	}
+	args := []any{childID, quietIDs, after.AcceptedAt, after.ID, inbox.PeerPageRows, inbox.PeerPageBytes}
 	if len(heldSenders) == 0 {
-		// Keep parameter positions contiguous in both statements.
-		return s.pending(ctx, peerPageSQL(peerCandidatesSQL, "$4"), childID, quietIDs, inbox.PeerPageRows, inbox.PeerPageBytes)
+		return s.pending(ctx, peerPageSQL(peerCandidatesSQL, "$6"), args...)
 	}
-	return s.pending(ctx, peerPageSQL(peerSenderCandidatesSQL, "$5"), childID, quietIDs, heldSenders, inbox.PeerPageRows, inbox.PeerPageBytes)
+	return s.pending(ctx, peerPageSQL(peerSenderCandidatesSQL, "$6"), append(args, heldSenders)...)
 }
 
 func (s *Store) pending(ctx context.Context, sql string, args ...any) ([]inbox.Inbound, error) {

@@ -4,6 +4,7 @@ package inbox
 
 import (
 	"context"
+	"time"
 
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
@@ -13,12 +14,19 @@ import (
 // ordinary notification coalescer has lossy replacement and byte caps.
 const PeerSource = "!agent-message"
 
-// Bound each handoff's read, not the pending queue or number of messages
+// Bound each page read, not the pending queue or number of messages
 // admitted. The byte budget is on stored payload, not the runtime's JSONL.
 const (
 	PeerPageRows  = 128
 	PeerPageBytes = 2 * protocol.MaxFrameBytes
 )
+
+// PeerCursor is an exclusive keyset in durable acceptance order. The zero
+// cursor starts at the beginning. It never outlives one locked handoff.
+type PeerCursor struct {
+	AcceptedAt time.Time
+	ID         string
+}
 
 type peerWrite struct {
 	ids []string
@@ -39,9 +47,9 @@ func (q *Queue) finishPeerWrite(ctx context.Context, childID string, w peerWrite
 
 // DeliverPeer reads the durable peer rows under the same lock as ordinary
 // delivery, Consume, Reset and Drop. selectAndDeliver hands off zero or one
-// batch per call. A failed post-enqueue row transition is retried without
+// batch per call, reading as many pages as fit in the frame. A failed post-enqueue row transition is retried without
 // issuing another frame. That fence is launch-local, not a new crash receipt.
-func (q *Queue) DeliverPeer(ctx context.Context, childID string, quietIDs, heldSenders []string, eligible bool, selectAndDeliver func([]Inbound) ([]string, bool, error)) (bool, error) {
+func (q *Queue) DeliverPeer(ctx context.Context, childID string, quietIDs, heldSenders []string, eligible bool, selectAndDeliver func(next func() ([]Inbound, error)) ([]string, bool, error)) (bool, error) {
 	unlock := q.locks.lock(childID)
 	defer unlock()
 	if v, ok := q.peerWrites.Load(childID); ok {
@@ -52,14 +60,15 @@ func (q *Queue) DeliverPeer(ctx context.Context, childID string, quietIDs, heldS
 	if !eligible {
 		return false, nil
 	}
-	peers, err := q.cfg.Store.PendingPeers(ctx, childID, quietIDs, heldSenders)
-	if err != nil {
-		return false, err
-	}
-	if len(peers) == 0 {
-		return false, nil
-	}
-	ids, ack, err := selectAndDeliver(peers)
+	var after PeerCursor
+	ids, ack, err := selectAndDeliver(func() ([]Inbound, error) {
+		rows, err := q.cfg.Store.PendingPeers(ctx, childID, quietIDs, heldSenders, after)
+		if err == nil && len(rows) > 0 {
+			last := rows[len(rows)-1]
+			after = PeerCursor{AcceptedAt: last.AcceptedAt, ID: last.ID}
+		}
+		return rows, err
+	})
 	if err != nil || len(ids) == 0 {
 		return false, err
 	}

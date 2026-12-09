@@ -626,7 +626,7 @@ func (c *Controller) adoptOwnership(rec *childstore.ChildRecord) bool {
 			if updated.IsZero() {
 				return false
 			}
-			rec.UpdatedAt, rec.DaemonID = updated, c.daemonID
+			rec.UpdatedAt = updated
 		}
 	} else {
 		err = c.children.AdoptOwnership(ctx, rec.ChildID, c.daemonID)

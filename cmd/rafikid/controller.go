@@ -2865,6 +2865,7 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// be misleading noise on every daraja-hosted claude child. Every fundi
 	// tool-binding call into this stash always sets workspaceID/executorID/
 	// mode, so this guard is a no-op for that path.
+	var confirmedDaemon string
 	if wl, ok := c.takeWorkspaceLabels(childID); ok {
 		if wl.workspaceID != "" {
 			initLabels["rafiki/workspace"] = wl.workspaceID
@@ -2885,6 +2886,10 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		}
 		if wl.darajaIntent != nil {
 			initLabels[darajaNoticeLaunchLabel] = wl.darajaIntent.Labels[darajaNoticeLaunchLabel]
+			confirmedDaemon = wl.darajaIntent.DaemonID
+			if confirmedDaemon != "" {
+				initLabels["rafiki/daemon"] = confirmedDaemon
+			}
 		}
 		if wl.pgid != 0 {
 			initLabels["rafiki/daraja-pgid"] = strconv.Itoa(int(wl.pgid))
@@ -2905,6 +2910,7 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		WorkspaceProject: project,
 		ChildID:          childID,
 		OwnerUserID:      owner.UserID,
+		DaemonID:         confirmedDaemon,
 		PID:              ch.PID(),
 		Status:           protocol.StatusSpawning,
 		Name:             req.Name,
@@ -3272,9 +3278,22 @@ func (c *Controller) activateLiveChild(
 		sessionID = snap.SessionID
 	}
 
+	// The lease hook or committed remote launch intent can update ownership
+	// after the base snapshot was taken. Carry those markers, never a guess.
+	daemonID := snap.DaemonID
+	if current, ok := c.st.Get(childID); ok {
+		daemonID = current.DaemonID
+		if label := current.Labels["rafiki/daemon"]; label != "" {
+			resumeLabels["rafiki/daemon"] = label
+		} else {
+			delete(resumeLabels, "rafiki/daemon")
+		}
+	}
+
 	sess := &childstore.Session{
 		ChildID:            childID,
 		OwnerUserID:        snap.OwnerUserID,
+		DaemonID:           daemonID,
 		PID:                ch.PID(),
 		Name:               snap.Name,
 		Cwd:                snap.Cwd,
@@ -3857,6 +3876,11 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		spec.Argv = nil
 	}
 
+	if req.Kind == protocol.KindClaude {
+		if err := c.claimLocalClaudeOwner(ctx, &snap); err != nil {
+			return protocol.SpawnResponseData{}, err
+		}
+	}
 	ch, err := child.Spawn(ctx, spec)
 	if err != nil {
 		if claudeGen != 0 {
@@ -4066,6 +4090,11 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 		spec.Argv = nil
 	}
 
+	if req.Kind == protocol.KindClaude {
+		if err := c.claimLocalClaudeOwner(ctx, &snap); err != nil {
+			return protocol.SpawnResponseData{}, err
+		}
+	}
 	ch, err := child.Spawn(ctx, spec)
 	if err != nil {
 		if claudeGen != 0 {
@@ -6151,22 +6180,16 @@ func (c *Controller) writeRecordLastStatus(childID string, lastStatus string) er
 	}
 
 	if c.children != nil {
-		// Stamp the owning daemon label so Forgets can check ownership.
-		// Ordering matters: this must run before RecordFromSnapshot so
-		// the label reaches the row.
-		if c.daemonID != "" {
-			if err := c.st.Update(childID, func(s *childstore.Session) {
-				if s.Labels == nil {
-					s.Labels = map[string]string{}
-				}
-				s.Labels["rafiki/daemon"] = c.daemonID
-			}); err != nil {
-				slog.Warn("stamp owning daemon label", "childId", childID, "error", err)
-			}
-			snap, _ = c.st.Get(childID)
-		}
-
 		rec := childstore.RecordFromSnapshot(snap)
+		// RecordFromSnapshot carries snapshot labels; stage the durable
+		// ownership stamp without publishing it into the live store yet.
+		rec.Labels = copyLabels(rec.Labels)
+		if c.daemonID != "" {
+			if rec.Labels == nil {
+				rec.Labels = make(map[string]string)
+			}
+			rec.Labels["rafiki/daemon"] = c.daemonID
+		}
 		rec.LastStatus = lastStatus
 		rec.DaemonID = c.daemonID
 		rec.NSToken = c.nsToken
@@ -6184,7 +6207,17 @@ func (c *Controller) writeRecordLastStatus(childID string, lastStatus string) er
 		// turns, so the database is the authority in both cases.
 		rec.RefuseIfClosed = true
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := c.children.Upsert(ctx, rec)
+		var err error
+		if writer, ok := c.children.(interface {
+			UpsertSnapshot(context.Context, childstore.ChildRecord, store.Lease) error
+		}); ok {
+			c.heldLeasesMu.Lock()
+			lease := c.heldLeases[childID]
+			c.heldLeasesMu.Unlock()
+			err = writer.UpsertSnapshot(ctx, rec, lease)
+		} else {
+			err = c.children.Upsert(ctx, rec)
+		}
 		cancel()
 		if err != nil {
 			// Returned, not just logged: the callers that must fail CLOSED on a
@@ -6192,6 +6225,12 @@ func (c *Controller) writeRecordLastStatus(childID string, lastStatus string) er
 			// from it, while the best-effort writers log and carry on.
 			return fmt.Errorf("write child row %s: %w", childID, err)
 		}
+		_ = c.st.Update(childID, func(s *childstore.Session) {
+			// Do not stamp a replacement based on another launch's write.
+			if s.StartedAt.Equal(snap.StartedAt) && s.Labels[darajaNoticeLaunchLabel] == snap.Labels[darajaNoticeLaunchLabel] {
+				setConfirmedChildDaemon(s, c.daemonID)
+			}
+		})
 		// The row write succeeded, so this is the first moment the child's
 		// conversation can learn its parent conversation. A spawned child's
 		// conversation row exists before the daemon knows which child it

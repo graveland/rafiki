@@ -128,7 +128,7 @@ func (c *Controller) acceptPeer(ctx context.Context, in inbox.Inbound) (string, 
 	// Routing is checked only after the caller's owner/subtree authorization.
 	// An exited recovery placeholder does not say whether a foreign process
 	// is alive. Neither recorded daemon marker may name a foreign daemon.
-	if !c.ownsChildRow(target) || target.DaemonID != "" && target.DaemonID != c.daemonID {
+	if !c.ownsPeerTarget(target) {
 		return "", &connectapi.ControllerError{Code: protocol.ErrUnavailable, Message: "peer messages must be sent through the target's daemon"}
 	}
 	if err := c.validateSendTarget(in.ChildID); err != nil {
@@ -235,7 +235,7 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 	target, ok := c.st.Get(id)
 	// Do not dispatch stray pre-routing-rule script peer rows here; Receive
 	// will pull them directly like any other script inbox row.
-	if !ok || target.Kind == protocol.KindScript || !c.ownsRefreshRecipient(id) {
+	if !ok || target.Kind == protocol.KindScript || !c.ownsPeerTarget(target) || !c.ownsRefreshRecipient(id) {
 		return
 	}
 	p := c.peerState(id)
@@ -249,7 +249,7 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 		p.mature(now)
 		snap, ok := c.st.Get(id)
 		busy := peerMidTurn(snap.Status)
-		allowed := ok && c.ownsRefreshRecipient(id) && (busy || snap.Status == protocol.StatusIdle)
+		allowed := ok && c.ownsPeerTarget(snap) && c.ownsRefreshRecipient(id) && (busy || snap.Status == protocol.StatusIdle)
 		if !busy && allowed {
 			_, halted := c.budgetHalted(id)
 			allowed = !halted
@@ -269,7 +269,11 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 			}
 		}
 		pending = !allowed || len(quiet) > 0 || len(held) > 0
-		more, err := q.DeliverPeer(ctx, id, quiet, held, allowed, func(rows []inbox.Inbound) ([]string, bool, error) {
+		more, err := q.DeliverPeer(ctx, id, quiet, held, allowed, func(readPage func() ([]inbox.Inbound, error)) ([]string, bool, error) {
+			b, senders, err := peerBatch(ctx, id, snap.Kind, readPage)
+			if err != nil || len(b.IDs) == 0 {
+				return nil, false, err
+			}
 			pending = true
 			if err := ctx.Err(); err != nil {
 				return nil, false, err
@@ -278,6 +282,9 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 				return nil, false, nil
 			}
 			current, _ := c.st.Get(id)
+			if !c.ownsPeerTarget(current) {
+				return nil, false, nil
+			}
 			if current.Kind != snap.Kind || peerMidTurn(current.Status) != busy || !busy && current.Status != protocol.StatusIdle {
 				// Held-sender exclusion belongs to the status at selection.
 				// Re-read on a changed live status rather than handing a batch
@@ -291,10 +298,6 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 				if _, halted := c.budgetHalted(id); halted {
 					return nil, false, nil
 				}
-			}
-			b, senders, err := peerBatch(id, rows, snap.Kind)
-			if err != nil {
-				return nil, false, err
 			}
 			ack, err := c.deliverInbox(ctx, b)
 			if err != nil {
@@ -339,49 +342,57 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 // Each selected frame preserves the order of the rows it contains. Idle
 // partitioning may skip an exhausted sender, but never an earlier row from
 // the same sender. No generic Coalesce path (even with caps turned off).
-func peerBatch(id string, rows []inbox.Inbound, kind string) (inbox.Batch, map[string]bool, error) {
+func peerBatch(ctx context.Context, id, kind string, readPage func() ([]inbox.Inbound, error)) (inbox.Batch, map[string]bool, error) {
 	b := inbox.Batch{ChildID: id, Mode: inbox.ModeSteer, Peer: true}
 	contributors := make(map[string]bool)
 	size, echoSize := peerSingleOverhead, 0
-	for _, r := range rows {
-		if kind == protocol.KindClaude {
-			cost, err := claudePeerRowBytes(r)
-			if err != nil {
-				return b, nil, err
-			}
-			// Older daemons did not check the replay budget at admission.
-			// Keep delivering those already accepted singles in isolation.
-			if len(b.IDs) > 0 && echoSize+cost > claudePeerPayloadLimit {
-				break
-			}
-			echoSize += cost
-		} else {
-			n, err := promptFrameBytes(r)
-			if err != nil {
-				return b, nil, err
-			}
-			n -= peerSingleOverhead
-			if len(b.IDs) > 0 {
-				n += 2 // escaped joining LF
-			}
-			if size+n > protocol.MaxFrameBytes {
-				if len(b.IDs) > 0 {
-					break
-				}
-				if size+n != protocol.MaxFrameBytes+1 {
-					return b, nil, errors.New("admitted peer message exceeds frame cap")
-				}
-				// Isolate a previously admitted exact payload-limit row.
-				// deliverInbox can recover it using a shorter JSON spelling.
-			}
-			size += n
+	for {
+		if err := ctx.Err(); err != nil {
+			return b, nil, err
 		}
-		b.IDs = append(b.IDs, r.ID)
-		b.Frags = append(b.Frags, r.Text)
-		b.Attachments = append(b.Attachments, r.Attachments...)
-		contributors[r.Key] = true
+		rows, err := readPage()
+		if err != nil || len(rows) == 0 {
+			return b, contributors, err
+		}
+		for _, r := range rows {
+			if kind == protocol.KindClaude {
+				cost, err := claudePeerRowBytes(r)
+				if err != nil {
+					return b, nil, err
+				}
+				// Older daemons did not check the replay budget at admission.
+				// Keep delivering those already accepted singles in isolation.
+				if len(b.IDs) > 0 && echoSize+cost > claudePeerPayloadLimit {
+					return b, contributors, nil
+				}
+				echoSize += cost
+			} else {
+				n, err := promptFrameBytes(r)
+				if err != nil {
+					return b, nil, err
+				}
+				n -= peerSingleOverhead
+				if len(b.IDs) > 0 {
+					n += 2 // escaped joining LF
+				}
+				if size+n > protocol.MaxFrameBytes {
+					if len(b.IDs) > 0 {
+						return b, contributors, nil
+					}
+					if size+n != protocol.MaxFrameBytes+1 {
+						return b, nil, errors.New("admitted peer message exceeds frame cap")
+					}
+					// Isolate a previously admitted exact payload-limit row.
+					// deliverInbox can recover it using a shorter JSON spelling.
+				}
+				size += n
+			}
+			b.IDs = append(b.IDs, r.ID)
+			b.Frags = append(b.Frags, r.Text)
+			b.Attachments = append(b.Attachments, r.Attachments...)
+			contributors[r.Key] = true
+		}
 	}
-	return b, contributors, nil
 }
 
 // The recorded replay repeats the encoded user content and adds metadata.

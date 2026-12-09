@@ -404,7 +404,7 @@ SELECT 'held-'||n,'recipient','steer','!agent-message','A',n::text,8 FROM genera
 	// actual store, and that all the durable pending rows retain FIFO across
 	// that page boundary and a controller restart.
 	db := inboxdb.New(pool)
-	page, err := db.PendingPeers(ctx, "recipient", nil, nil)
+	page, err := db.PendingPeers(ctx, "recipient", nil, nil, inbox.PeerCursor{})
 	ck.NoError(err)
 	ck.Len(page, 31, "byte bound includes text prefix; 32 MiB plus headers cannot fit")
 	for i, r := range page {

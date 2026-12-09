@@ -69,14 +69,11 @@ func (c *Controller) markRecoveryStoppedClaimed(rec childstore.ChildRecord) {
 	ctx, cancel := context.WithTimeout(c.baseCtx, 3*time.Second)
 	defer cancel()
 	marked, retry, err := writer.MarkRecoveryExited(ctx, rec, c.daemonID)
-	if marked && c.daemonID != "" {
+	if err == nil && marked && c.daemonID != "" {
 		// The durable mark can adopt the exact foreign-lapsed observation
 		// if the earlier best-effort adoption failed. Match Close's fence.
 		_ = c.st.Update(rec.ChildID, func(s *childstore.Session) {
-			if s.Labels == nil {
-				s.Labels = make(map[string]string)
-			}
-			s.Labels["rafiki/daemon"] = c.daemonID
+			setConfirmedChildDaemon(s, c.daemonID)
 		})
 	}
 	if err != nil && c.baseCtx.Err() == nil {

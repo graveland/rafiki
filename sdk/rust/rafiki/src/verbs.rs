@@ -249,6 +249,7 @@ impl Client {
     /// Non-ancestor peers can be debounced or held for a wake token. An authorized peer
     /// owned by a different daemon is unavailable here. Oversized frames fail before
     /// queueing: fundi counts the newline and Claude peers reserve replay headroom.
+    /// A wake debit is per delivered batch per sender, not per database page.
     pub async fn send(&self, req: &pb::SendRequest) -> Result<pb::SendResponse, Error> {
         let response: pb::SendResponse = self.unary("Send", req).await?;
         match pb::SendMode::try_from(response.effective_mode) {

@@ -569,7 +569,8 @@ class Client:
         send confirms durable acceptance, not delivery. Oversized messages are
         refused before queueing (Fundi frames count the newline; Claude peer
         messages reserve replay headroom). An authorized peer on another
-        daemon is unavailable here. Claude /clear requires exact /clear
+        daemon is unavailable here. Peer wake accounting is per delivered batch,
+        not per message or internal read page. Claude /clear requires exact /clear
         text and no attachments, on an established, tracked session. Its row
         ID is not completion. If abort or child exit retires a clear without a matched reset, the
         child stream can report claude_clear_outcome_unknown; no receipt is

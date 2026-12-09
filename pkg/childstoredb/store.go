@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/eventlogdb"
 )
 
@@ -145,7 +146,37 @@ func (s *Store) Upsert(ctx context.Context, rec childstore.ChildRecord) error {
 	return s.writeChild(ctx, rec, sql)
 }
 
-func (s *Store) writeChild(ctx context.Context, rec childstore.ChildRecord, sql string) error {
+// UpsertSnapshot is the runtime writer. Unmanaged snapshots cannot
+// overwrite a foreign claim. The only exception is a fundi engine holding
+// the exact live lease for the row's existing conversation. Hold a share lock
+// on that lease through the child write so stale holders cannot take it back.
+func (s *Store) UpsertSnapshot(ctx context.Context, rec childstore.ChildRecord, lease conv.Lease) error {
+	if rec.Labels[childstore.DarajaLaunchLabel] != "" {
+		return s.Upsert(ctx, rec)
+	}
+	const owned = `(COALESCE(NULLIF(conversations.child.daemon_id,''), EXCLUDED.daemon_id) = EXCLUDED.daemon_id
+	 AND COALESCE(NULLIF(conversations.child.labels->>'rafiki/daemon',''), EXCLUDED.daemon_id) = EXCLUDED.daemon_id)`
+	if rec.Labels["rafiki/native-subagent"] == "1" {
+		// A native thread follows its parent's ownership, never its own
+		// lease. Require the same stored parent and confirm its durable
+		// ownership before transferring an already claimed thread row.
+		const parentOwned = ` OR (conversations.child.labels->>'rafiki/parent' = EXCLUDED.labels->>'rafiki/parent'
+		 AND EXISTS (SELECT 1 FROM conversations.child p WHERE p.child_id=EXCLUDED.labels->>'rafiki/parent'
+		 AND p.closed_at IS NULL AND p.daemon_id=EXCLUDED.daemon_id
+		 AND p.labels->>'rafiki/daemon'=EXCLUDED.daemon_id FOR SHARE))`
+		return s.writeChild(ctx, rec, upsertLiveSQL+` AND (`+owned+parentOwned+`)`)
+	}
+	if rec.Kind != "fundi" || !lease.Held() || lease.Holder != rec.DaemonID || lease.ConversationID != rec.ConversationID {
+		return s.writeChild(ctx, rec, upsertLiveSQL+` AND `+owned)
+	}
+	const fenced = ` AND EXISTS (SELECT 1 FROM conversations.conversation_lease l
+	 WHERE l.conversation_id=EXCLUDED.conversation_id AND l.holder=EXCLUDED.daemon_id
+	 AND l.token=$39::uuid AND l.expires_at>clock_timestamp() FOR SHARE)
+	 AND (` + owned + ` OR conversations.child.conversation_id=EXCLUDED.conversation_id)`
+	return s.writeChild(ctx, rec, upsertLiveSQL+fenced, lease.Token)
+}
+
+func (s *Store) writeChild(ctx context.Context, rec childstore.ChildRecord, sql string, extra ...any) error {
 	config, err := json.Marshal(rec.Config)
 	if err != nil {
 		return fmt.Errorf("childstoredb: marshal config: %w", err)
@@ -159,7 +190,7 @@ func (s *Store) writeChild(ctx context.Context, rec childstore.ChildRecord, sql 
 		return fmt.Errorf("childstoredb: marshal labels: %w", err)
 	}
 
-	tag, err := s.pool.Exec(ctx, sql,
+	args := []any{
 		rec.ChildID, nullString(rec.ConversationID), nullString(rec.OwnerUserID),
 		rec.Kind, rec.Name, rec.Cwd, rec.ConfigDir,
 		nullInt(rec.PID), rec.DaemonID, rec.NSToken, rec.Provider, rec.Model, rec.Thinking,
@@ -171,7 +202,8 @@ func (s *Store) writeChild(ctx context.Context, rec childstore.ChildRecord, sql 
 		rec.MaxDepth, rec.MaxCost, rec.MaxChildren,
 		config, labelsJSON, nullString(rec.Result), rec.SkipDerivedIndex,
 		nullString(rec.PendingQuestion), nullString(rec.LastTurnError), rec.NotifyPolicy,
-		rec.WorkspaceTools)
+		rec.WorkspaceTools}
+	tag, err := s.pool.Exec(ctx, sql, append(args, extra...)...)
 	if err != nil {
 		if isSiblingNameViolation(err) {
 			return fmt.Errorf("childstoredb: upsert %s: %w", rec.ChildID, childstore.ErrNameTaken)
@@ -361,6 +393,15 @@ func (s *Store) AdoptOwnership(ctx context.Context, childID, daemonID string) er
 		return fmt.Errorf("childstoredb: adopt ownership %s: %w", childID, err)
 	}
 	return nil
+}
+
+// ObserveOwnership reads just the generation needed by an explicit local
+// Claude resume of a foreign placeholder. Adoption still uses a separate CAS.
+func (s *Store) ObserveOwnership(ctx context.Context, childID string) (childstore.ChildRecord, error) {
+	r := childstore.ChildRecord{ChildID: childID}
+	err := s.pool.QueryRow(ctx, `SELECT coalesce(daemon_id,''), coalesce(conversation_id::text,''), updated_at
+	 FROM conversations.child WHERE child_id=$1 AND closed_at IS NULL`, childID).Scan(&r.DaemonID, &r.ConversationID, &r.UpdatedAt)
+	return r, err
 }
 
 // AdoptObservedOwnership is boot recovery's compare-and-swap form of adoption.

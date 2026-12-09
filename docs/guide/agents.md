@@ -248,7 +248,8 @@ apply at send time, with no per-pair pending-row count limit. Fundi's 16 MiB
 encoded frame limit includes the newline; Claude peers also reserve room for
 replay metadata. A single message that cannot fit is refused before it is
 queued. Large peer batches split between rows without losing text, attachments,
-or IDs; each idle-observed split is a batch for wake accounting.
+or IDs; each idle-observed frame charges once per contributing sender. An
+internal database page boundary does not split a batch.
 
 ### Scheduling
 

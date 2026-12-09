@@ -66,10 +66,25 @@ func (m *Memory) PendingOrdinary(_ context.Context, childID string, source *stri
 	}), nil
 }
 
-func (m *Memory) PendingPeers(_ context.Context, childID string, quietIDs, heldSenders []string) ([]Inbound, error) {
-	rows := m.pending(childID, func(r *Inbound) bool {
-		return r.Source == PeerSource && !slices.Contains(quietIDs, r.ID) && !slices.Contains(heldSenders, r.Key)
-	})
+func (m *Memory) PendingPeers(_ context.Context, childID string, quietIDs, heldSenders []string, after PeerCursor) ([]Inbound, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rows := make([]Inbound, 0, PeerPageRows)
+	for id, r := range m.rows {
+		if r.ChildID != childID || m.st[id] != StatePending || r.Source != PeerSource ||
+			(after.ID != "" && m.ord[id] <= m.ord[after.ID]) || slices.Contains(quietIDs, id) || slices.Contains(heldSenders, r.Key) {
+			continue
+		}
+		pos := sort.Search(len(rows), func(i int) bool { return m.ord[rows[i].ID] > m.ord[id] })
+		if pos == PeerPageRows {
+			continue
+		}
+		if len(rows) < PeerPageRows {
+			rows = append(rows, Inbound{})
+		}
+		copy(rows[pos+1:], rows[pos:])
+		rows[pos] = *r
+	}
 	var n int
 	for i, r := range rows {
 		a, _ := json.Marshal(r.Attachments)

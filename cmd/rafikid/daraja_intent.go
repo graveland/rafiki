@@ -102,9 +102,13 @@ func (c *Controller) beforeDarajaLaunch(req protocol.SpawnRequest, id, owner, ex
 		c.darajaNoticeBindings.Store(id, darajaNoticeBinding{launch.String(), digest})
 		if snap != nil {
 			snap.Labels = rec.Labels
+			snap.DaemonID = rec.DaemonID
 			// The old in-memory placeholder must name the new generation even if
 			// wrapping fails. The durable CAS, not this assignment, is the fence.
-			if err := c.st.Update(id, func(s *childstore.Session) { s.Labels = copyLabels(rec.Labels) }); err != nil {
+			if err := c.st.Update(id, func(s *childstore.Session) {
+				s.Labels = copyLabels(rec.Labels)
+				s.DaemonID = rec.DaemonID
+			}); err != nil {
 				return err
 			}
 		} else {

@@ -779,6 +779,7 @@ ceiling); idle-observed deliveries charge each sender/target pair independently
 survive restart, while timer and bucket state resets. Users/UDS, script senders
 and ancestor agents keep direct sends. An authorized peer owned by a different
 daemon is unavailable here. Oversized messages fail before queueing: fundi
-counts the frame's newline and Claude peer sends reserve replay headroom. Script recipients bypass debounce, batching and wake limits; `Receive`
+counts the frame's newline and Claude peer sends reserve replay headroom.
+Idle wake accounting is per delivered batch per sender, not per database page. Script recipients bypass debounce, batching and wake limits; `Receive`
 yields one ID and that row’s attachments per message. No
 wire schema change is needed.

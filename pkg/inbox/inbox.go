@@ -166,8 +166,9 @@ type Store interface {
 	// PendingOrdinary excludes peer rows at the store, optionally matching an exact source.
 	PendingOrdinary(ctx context.Context, childID string, source *string) ([]Inbound, error)
 	// PendingPeers returns a bounded ordered prefix after excluding quiet row
-	// IDs and exhausted sender keys. The first eligible row is always returned.
-	PendingPeers(ctx context.Context, childID string, quietIDs, heldSenders []string) ([]Inbound, error)
+	// IDs and exhausted sender keys, exclusively after the cursor. The first
+	// eligible row after it is always returned, even if unsized.
+	PendingPeers(ctx context.Context, childID string, quietIDs, heldSenders []string, after PeerCursor) ([]Inbound, error)
 
 	// MarkSent moves rows to StateSent. Called after a successful write to a
 	// child that will confirm consumption.
