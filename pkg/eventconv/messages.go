@@ -137,8 +137,8 @@ func CompactionSummaryText(origin conv.Origin, m msg.Message) string {
 // anything.
 //
 // A message the user sent mid-turn, which Claude Code relayed inside a tool
-// result, is split out as the user's own content text, carrying the tool
-// result's index.
+// result, is split out carrying the tool result's index. Operator text stays
+// in content; a rafiki agent-message envelope goes in injected.
 func UserMessageFrom(origin conv.Origin, m msg.Message) *rafikiv1.UserMessage {
 	h := harness.For(origin)
 	m, relays := h.SplitRelays(m)
@@ -157,6 +157,12 @@ func UserMessageFrom(origin conv.Origin, m msg.Message) *rafikiv1.UserMessage {
 		cb := &rafikiv1.ContentBlock{
 			Index: int32(r.Index),
 			Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: r.Text}},
+		}
+		if kind, body, ok := inject.Classify(r.Text); ok && kind == inject.KindMessage {
+			cb.GetText().Text = body
+			cb.InjectedKind = string(kind)
+			injected = append(injected, cb)
+			continue
 		}
 		at := len(content)
 		for i, c := range content {

@@ -9,10 +9,8 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// TestAgentSendDefaultsWhereToChild: `where` is defaulted at the TOOL and
-// nowhere else — an author who leaves it out means the agent's own workspace,
-// so the daemon must never receive an unset site.
-func TestAgentSendDefaultsWhereToChild(t *testing.T) {
+// The tool leaves an omitted site for the caller-bound spawner to resolve.
+func TestAgentSendLeavesWhereUnset(t *testing.T) {
 	c := assert.NewAborting(t)
 	sp := &fakeSpawner{}
 	reg, ctx := newAgentTools(t, sp)
@@ -22,7 +20,7 @@ func TestAgentSendDefaultsWhereToChild(t *testing.T) {
 	c.Require().Len(sp.sent, 1, "want 1 send, got %d", len(sp.sent))
 	steps := sp.sent[0].Steps
 	c.Require().Len(steps, 2, "want 2 steps, got %d", len(steps))
-	c.Eq(protocol.StepSiteChild, steps[0].Where, "an unset where must arrive as child; got")
+	c.Eq(protocol.StepSite(""), steps[0].Where, "an omitted site must stay unset")
 	c.Eq(protocol.StepSiteSender, steps[1].Where, "an explicit sender must survive; got")
 }
 

@@ -12,6 +12,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/conv"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
@@ -224,3 +225,9 @@ func TestGetHistoryByConversationKeepsTheLimitCheckFirst(t *testing.T) {
 	c.False(f.visibleSeen, "Visible must not be consulted")
 	c.Eq(0, loader.calls, "the store must not be read")
 }
+
+func (g *guardRecordingScope) AuthorizeSend(target string, _ inbox.Mode, _ []protocol.SendStep) (bool, error) {
+	return false, g.Authorize(target)
+}
+
+func (*guardRecordingScope) AgentMessage(text string) (string, error) { return text, nil }

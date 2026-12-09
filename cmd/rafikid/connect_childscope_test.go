@@ -327,6 +327,10 @@ func TestConnectChildScopedVerbs(t *testing.T) {
 				t.Run(tgt.name, func(t *testing.T) {
 					c := assert.NewAborting(t)
 					err := verb.call(tgt.id, childCaller)
+					if verb.name == "Send" && tgt.name == "self" {
+						c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "agent self-send = %v", err)
+						return
+					}
 					if tgt.want {
 						c.NotEq(connect.CodePermissionDenied, connect.CodeOf(err), "%s on %s = %v, want allowed", verb.name, tgt.id, err)
 						return
@@ -674,6 +678,9 @@ func TestChildScopeFor(t *testing.T) {
 	c.NotNil(sc, "vanished child resolved nil, want an always-refusing scope")
 	err := sc.Authorize("c_kid")
 	c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "vanished child Authorize = %v, want", err)
+	asAgent, err := sc.AuthorizeSend("c_kid", inbox.ModePrompt, nil)
+	c.False(asAgent, "vanished sender must not take the agent path")
+	c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "vanished AuthorizeSend must refuse")
 	c.Empty(sc.Subtree(nil), "vanished child Subtree")
 	c.False(sc.ConversationInScope("conv-c_mine"), "vanished child admitted a conversation")
 }
@@ -839,4 +846,23 @@ func TestChildScopeOwnedChildrenOrderAndInSubtree(t *testing.T) {
 // name above.
 func TestChildScopeReadOwnedChildrenOrderAndInSubtree(t *testing.T) {
 	t.Run("owned children order and in_subtree", TestChildScopeOwnedChildrenOrderAndInSubtree)
+}
+
+func TestChildScopeAuthorizeSendByStoredKind(t *testing.T) {
+	c := ownerReadBase(t)
+	addSendTestChild(c, "script", "", protocol.KindScript, "c_a", false)
+	addSendTestChild(c, "worker", "", protocol.KindFundi, "script", false)
+	ck := assert.NewAborting(t)
+	agent := childScope{c: c, childID: "c_a"}
+	asAgent, err := agent.AuthorizeSend("c_b", inbox.ModePrompt, nil)
+	ck.NoError(err)
+	ck.True(asAgent, "same-owner peer allowed as agent message")
+	_, err = agent.AuthorizeSend("c_b", inbox.ModeAbort, nil)
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+	script := childScope{c: c, childID: "script"}
+	asAgent, err = script.AuthorizeSend("worker", inbox.ModeAbort, nil)
+	ck.NoError(err)
+	ck.False(asAgent, "script keeps ABORT on its strict descendant")
+	_, err = script.AuthorizeSend("c_a1", inbox.ModePrompt, nil)
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
 }

@@ -10,13 +10,13 @@ import (
 )
 
 // notReadableText is the ONE refusal a caller gets for a target it may not
-// read: a foreign owner, an unknown id and a lineage with no owner all produce
+// read or message: a foreign owner, an unknown id and a lineage with no owner all produce
 // this same sentence, so a caller cannot learn which of the three it hit. It is
 // a format string taking the target id.
 //
-// Reads and acts are deliberately different sentences: acting on an agent is
-// still bounded by the spawn tree, reading is bounded by the owner.
-const notReadableText = "agent %s is not one you can read; you may read agents your owner owns, and steer only agents you spawned (or that they spawned). Use agent_list with scope=\"owner\" to see what you can read"
+// Reads and messages share the owner boundary; lifecycle authority still
+// requires the spawn tree.
+const notReadableText = "agent %s is not one you can read; you may read and message agents your owner owns, and steer, kill or budget only agents you spawned (or that they spawned). Use agent_list with scope=\"owner\" to see what you can read"
 
 // canReadChild reports whether callerChildID may READ target: target is in the
 // caller's subtree, or target and the caller resolve (OwnerUserIDForChild) to the

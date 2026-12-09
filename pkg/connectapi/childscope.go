@@ -7,6 +7,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
@@ -33,6 +34,15 @@ import (
 // authority the fundi runtime's controllerSpawner applies — and never trusts a
 // wire argument for the caller's position in the tree.
 type ChildScope interface {
+	// AuthorizeSend authorizes a Send from the caller. For a caller whose sends
+	// are agent messages it returns asAgent=true after the agent rules (any
+	// readable agent but itself, no ABORT, no where=child step); otherwise it
+	// is Authorize(target) and asAgent=false. The error is already a connect
+	// error, ready to forward.
+	AuthorizeSend(target string, mode inbox.Mode, steps []protocol.SendStep) (asAgent bool, err error)
+	// AgentMessage wraps text as the caller's agent message.
+	AgentMessage(text string) (string, error)
+
 	// ChildID is the caller's own child id, taken from the credential —
 	// never from a request field.
 	ChildID() string

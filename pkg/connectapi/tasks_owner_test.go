@@ -10,6 +10,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/tasks"
 
@@ -165,3 +166,9 @@ func TestListTasksOwnerChildCallerWithNeitherFieldStillRefused(t *testing.T) {
 	c.Nil(resp, "a refused request produced a response")
 	c.Eq(0, f.calls, "a refused read must not consult the ledger")
 }
+
+func (s ownerScope) AuthorizeSend(target string, _ inbox.Mode, _ []protocol.SendStep) (bool, error) {
+	return false, s.Authorize(target)
+}
+
+func (ownerScope) AgentMessage(text string) (string, error) { return text, nil }

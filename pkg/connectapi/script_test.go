@@ -17,6 +17,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
@@ -372,3 +373,9 @@ func TestSetResultIsSelfOnlyAndValidated(t *testing.T) {
 	results = hub.gotResults()
 	c.False(len(results) != 3 || results[2].resultJSON != `{"answer":7}`, "trimmed result = %+v", results)
 }
+
+func (s scriptChildScope) AuthorizeSend(target string, _ inbox.Mode, _ []protocol.SendStep) (bool, error) {
+	return false, s.Authorize(target)
+}
+
+func (scriptChildScope) AgentMessage(text string) (string, error) { return text, nil }

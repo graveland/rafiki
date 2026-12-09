@@ -13,6 +13,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/eventlog"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
@@ -518,3 +519,9 @@ func TestSendKillSetBudgetStillRefuseSibling(t *testing.T) {
 func TestGetChildReadScopeActVerbsStillRefuseSibling(t *testing.T) {
 	t.Run("act verbs still refuse a readable sibling", TestSendKillSetBudgetStillRefuseSibling)
 }
+
+func (s readScopeChildScope) AuthorizeSend(target string, _ inbox.Mode, _ []protocol.SendStep) (bool, error) {
+	return false, s.Authorize(target)
+}
+
+func (readScopeChildScope) AgentMessage(text string) (string, error) { return text, nil }

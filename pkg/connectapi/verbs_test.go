@@ -17,6 +17,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/rpcreason"
 
@@ -551,3 +552,15 @@ func TestSpawnPassesExecutors(t *testing.T) {
 	c.Require().NoError(err, "child Spawn with executors refused")
 	c.EqDeep([]string{"greyshift", "x_1"}, f.got.Executors, "executors did not reach SpawnParams: %+v", f.got)
 }
+
+func (s namedChildScope) AuthorizeSend(target string, _ inbox.Mode, _ []protocol.SendStep) (bool, error) {
+	return false, s.Authorize(target)
+}
+
+func (namedChildScope) AgentMessage(text string) (string, error) { return text, nil }
+
+func (s subtreeChildScope) AuthorizeSend(target string, _ inbox.Mode, _ []protocol.SendStep) (bool, error) {
+	return false, s.Authorize(target)
+}
+
+func (subtreeChildScope) AgentMessage(text string) (string, error) { return text, nil }

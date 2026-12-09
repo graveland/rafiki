@@ -27,7 +27,7 @@ func TestClassifyRoundTripsEveryKind(t *testing.T) {
 	for _, k := range []inject.Kind{
 		inject.KindSubagent, inject.KindHeartbeat, inject.KindJob,
 		inject.KindMemory, inject.KindSchedule, inject.KindExecutor, inject.KindScript,
-		inject.KindNote,
+		inject.KindNote, inject.KindMessage,
 		inject.KindNotification, inject.KindDaemonRestart,
 		inject.KindRateLimit, inject.KindBudget, inject.KindContext,
 	} {
@@ -111,6 +111,7 @@ func TestLabelNamesEveryKind(t *testing.T) {
 	}
 	c.Eq("daemon restart", inject.Label(inject.KindDaemonRestart), "restart label")
 	c.Eq("note", inject.Label(inject.KindNote), "note label")
+	c.Eq("message", inject.Label(inject.KindMessage), "message label")
 	c.Eq("compaction summary", inject.Label(inject.KindCompactionSummary), "compaction summary label")
 	// A kind this build does not know still renders as something readable.
 	c.Eq("future-thing", inject.Label("future-thing"), "unknown label")

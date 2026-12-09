@@ -11,6 +11,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
@@ -98,3 +99,9 @@ func TestSpawnWithEmptyChildIDRefused(t *testing.T) {
 	c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "Spawn with parent on the wire = %v, want", err)
 	c.Nil(resp, "refused spawn produced a response")
 }
+
+func (s emptyChildScope) AuthorizeSend(target string, _ inbox.Mode, _ []protocol.SendStep) (bool, error) {
+	return false, s.Authorize(target)
+}
+
+func (emptyChildScope) AgentMessage(text string) (string, error) { return text, nil }
