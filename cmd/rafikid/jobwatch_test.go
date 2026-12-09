@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/clock"
+	"go.graveland.dev/rafiki/pkg/eventbuf"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -241,6 +243,164 @@ func testJobExitRetry(t *testing.T, recovering bool) {
 	})
 }
 
+func TestRecoveryPlaceholderJobExitRetryOutlivesThirtySeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, clk, delivered, acks := jobEventFixture(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c.baseCtx = ctx
+		const id = "c_w1"
+		ck := assert.NewAborting(t)
+		c.st.SetStatus(id, protocol.StatusExited)
+		ck.NoError(c.st.Update(id, func(s *childstore.Session) { s.RecoveryPlaceholder = true }))
+		start := time.Now()
+		c.evbuf.SetAccepter(jobAcceptFunc(func(ctx context.Context, in inbox.Inbound) (string, error) {
+			if time.Since(start) < 35*time.Second {
+				return "", errors.New("inbox unavailable")
+			}
+			return (notifyAccepter{c: c}).Accept(ctx, in)
+		}))
+		c.handleJobEvent(jobExitedEvent("exec-1", "h1", id, "echo done", 0))
+		time.Sleep(34 * time.Second) // Virtual time.
+		synctest.Wait()
+		ck.Empty(acks.calls())
+		time.Sleep(35 * time.Second)
+		synctest.Wait()
+		ck.EqDeep([]string{"exec-1|h1"}, acks.calls(), "accept and ack without a new subscription")
+		rows, err := c.inboxStore.Pending(t.Context(), id)
+		ck.NoError(err)
+		ck.Len(rows, 1)
+		clk.Advance(6 * time.Second)
+		ck.Len(delivered.batches(), 1, "only the durable row should be delivered")
+	})
+}
+
+func TestRecoveryPlaceholderJobExitRetryDropsClosedOwner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, clk, delivered, acks := jobEventFixture(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c.baseCtx = ctx
+		const id = "c_w1"
+		ck := assert.NewAborting(t)
+		c.st.SetStatus(id, protocol.StatusExited)
+		ck.NoError(c.st.Update(id, func(s *childstore.Session) { s.RecoveryPlaceholder = true }))
+		attempts := 0
+		c.evbuf.SetAccepter(jobAcceptFunc(func(context.Context, inbox.Inbound) (string, error) {
+			attempts++
+			return "", errors.New("inbox unavailable")
+		}))
+		c.handleJobEvent(jobExitedEvent("exec-1", "h1", id, "echo done", 0))
+		synctest.Wait()
+		ck.Empty(acks.calls())
+		c.st.Delete(id)
+		time.Sleep(time.Minute) // Virtual time.
+		synctest.Wait()
+		ck.EqDeep([]string{"exec-1|h1"}, acks.calls())
+		ck.Eq(1, attempts, "no durable write once the owner is gone")
+		ck.Empty(c.jobExits, "the flight must finish")
+		clk.Advance(6 * time.Second)
+		ck.Empty(delivered.batches())
+	})
+}
+
+func TestRecoveryPlaceholderJobExitFallbackOnResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestController(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const id = "c_recovered"
+		seedExitedFundiChild(t, c, id, "", nil)
+		ck := assert.NewAborting(t)
+		ck.NoError(c.st.Update(id, func(s *childstore.Session) { s.RecoveryPlaceholder = true }))
+		clk := clock.NewFakeClock(time.Unix(0, 0))
+		c.evbuf = eventbuf.New(eventbuf.Config{Debounce: time.Second}, clk)
+		delivered := &capturedFlush{}
+		c.evbuf.SetFlush(delivered.fn)
+		acks := &ackRecorder{}
+		c.jobAcks = acks
+		c.baseCtx = ctx
+		attempts := 0
+		c.evbuf.SetAccepter(jobAcceptFunc(func(ctx context.Context, _ inbox.Inbound) (string, error) {
+			attempts++
+			if attempts == 1 {
+				return "", errors.New("inbox unavailable")
+			}
+			<-ctx.Done()
+			return "", ctx.Err()
+		}))
+		ev := jobExitedEvent("exec-1", "h1", id, "echo done", 0)
+		c.handleJobEvent(ev)
+		clk.Advance(2 * time.Second)
+		ck.Empty(delivered.batches())
+		time.Sleep(jobExitRetryInitial) // Virtual time: suspend the retry inside Accept.
+		synctest.Wait()
+		ck.Eq(2, attempts)
+		_, err := c.Resume(t.Context(), id, "")
+		ck.NoError(err)
+		clk.Advance(2 * time.Second)
+		ck.EqDeep([]capturedBatch{{id, jobEventSource, []string{c.jobExitNotice(ev)}}}, delivered.batches())
+		ck.Empty(acks.calls(), "the orphan is not a durable accept")
+	})
+}
+
+func TestJobEventRetryDeduplicatesReplays(t *testing.T) {
+	for _, recoveredByReplay := range []bool{false, true} {
+		name := "retry"
+		if recoveredByReplay {
+			name = "replay"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, clk, delivered, acks := jobEventFixture(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				c.baseCtx = ctx
+				var attempts atomic.Int32
+				var recovered atomic.Bool
+				c.evbuf.SetAccepter(jobAcceptFunc(func(ctx context.Context, in inbox.Inbound) (string, error) {
+					attempts.Add(1)
+					if !recovered.Load() {
+						return "", errors.New("inbox unavailable")
+					}
+					return (notifyAccepter{c: c}).Accept(ctx, in)
+				}))
+				ck := assert.NewAborting(t)
+				ev := jobExitedEvent("exec-1", "h1", "c_coord", "echo done", 0)
+				replay := func() {
+					c.handleJobEvent(jobReplayStartEvent(ev.ExecutorID))
+					c.handleJobEvent(ev)
+					c.handleJobEvent(replayCompleteEvent(ev.ExecutorID))
+				}
+				c.handleJobEvent(ev)
+				clk.Advance(6 * time.Second)
+				const replays = 10
+				for range replays {
+					replay()
+					clk.Advance(6 * time.Second) // Flush each replay separately, defeating coalescing.
+				}
+				ck.Len(delivered.batches(), 1, "only one orphan delivery across all replays")
+				ck.Empty(acks.calls())
+				synctest.Wait()
+				before := attempts.Load()
+				time.Sleep(jobExitRetryInitial) // Virtual time.
+				synctest.Wait()
+				ck.Eq(before+1, attempts.Load(), "exactly one retry worker attempted acceptance")
+				recovered.Store(true)
+				if recoveredByReplay {
+					replay()
+					ck.EqDeep([]string{"exec-1|h1"}, acks.calls(), "replay completes the sleeping retry")
+				}
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				ck.Eq(before+2, attempts.Load(), "no attempt after the flight completed")
+				ck.EqDeep([]string{"exec-1|h1"}, acks.calls())
+				ck.Empty(c.jobExits)
+			})
+		})
+	}
+}
+
 func TestJobEventRetryStopsOnShutdown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, _, _, acks := jobEventFixture(t)
@@ -271,6 +431,7 @@ func TestJobEventRetryStopsOnShutdown(t *testing.T) {
 		synctest.Wait()
 		ck.Eq(2, attempts)
 		ck.Empty(acks.calls())
+		ck.Empty(c.jobExits, "shutdown must clear the flight")
 		// synctest also requires every goroutine in the bubble to exit.
 	})
 }

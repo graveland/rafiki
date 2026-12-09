@@ -372,6 +372,11 @@ type Controller struct {
 	jobReplay    map[string]map[string]bool
 	jobReplaying map[string]bool
 
+	// jobExitMu guards the in-flight exits and serializes their recipient
+	// checks with resume replacing a child in the store.
+	jobExitMu sync.Mutex
+	jobExits  map[jobExitKey]*jobExitFlight
+
 	// jobAcks delivers job-exit acknowledgements to executors (*execpool.Pool
 	// in production). Nil in hand-built Controllers, where acks are inert.
 	jobAcks jobAckSeam
@@ -3338,9 +3343,22 @@ func (c *Controller) activateLiveChild(
 	// before the spawn, so nothing here reads what Delete removes. The Delete
 	// is still needed rather than relying on Insert's overwrite because the
 	// secondary byName/byCwd/byStatus buckets are keyed by the OLD values.
+	c.jobExitMu.Lock()
 	c.st.Delete(childID)
 	c.st.Insert(sess)
 	c.cm.Add(childID, ch)
+	var fallbacks []*jobExitFlight
+	for _, flight := range c.jobExits {
+		if flight.ev.Owner == childID && c.claimJobExitFallbackLocked(flight) {
+			fallbacks = append(fallbacks, flight)
+		}
+	}
+	c.jobExitMu.Unlock()
+	// The replacement can receive job notices now. Do not wait for a durable
+	// retry (which may still be blocked in the store) or the resume's writes.
+	for _, flight := range fallbacks {
+		c.pushJobExitFallback(flight)
+	}
 
 	if err := c.writeRecord(childID); err != nil {
 		slog.Warn("write state record", "childId", childID, "error", err)

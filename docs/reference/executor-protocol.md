@@ -578,10 +578,13 @@ delivered, so they stop being replayed and become eligible for byte-budget
 eviction. For live and recovering owners, the daemon waits for the event
 buffer to confirm durable inbox acceptance before acknowledging the exit.
 If acceptance fails, the daemon immediately queues an in-memory notice for a
-live child and retries the durable accept off the watch worker with bounded
-exponential backoff. The ack waits for a successful retry. Retries stop on
-daemon shutdown or when the retry budget runs out. The executor never evicts
-an unacked exit; replay on the next subscription is the backstop. Pending
+live child and retries the durable accept off the watch worker with exponential
+backoff capped at 30 seconds between attempts, with no total time limit. A retry
+stops after durable acceptance, when the owner is gone (ack and drop), or on
+daemon shutdown (leave unacked). Each executor ID and job handle has at most one
+in-flight retry and one in-memory fallback. A replay that persists and acks
+the exit completes that retry. The executor never evicts an unacked exit;
+replay on the next subscription is the backstop. Pending
 durable rows coalesce by source and handle for each child. If the in-memory
 notice has already been delivered, the child may hear the same job result again.
 A job the agent killed is acked at kill time by the executor itself
@@ -591,7 +594,9 @@ A job the agent killed is acked at kill time by the executor itself
 `Pool.HoldJobEventsUntil` so replay starts after the recovery walk has loaded
 its children. A child awaiting recovery can still accept an exit into its
 durable inbox, even when its snapshot reads `exited` and no runner is ready.
-Failed accepts are retried without an in-memory notice for the placeholder.
+An in-memory notice is not queued while the owner is still a placeholder.
+If the owner resumes with an exit still in retry, the daemon queues the notice
+as soon as the child is live, without waiting for the store.
 Exits for unknown, closed or terminal owners are acked without an inbox write.
 
 ### Provision

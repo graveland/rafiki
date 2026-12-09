@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/execpool"
@@ -24,8 +25,7 @@ const jobEventSource = string(inject.KindJob)
 const (
 	jobAckTimeout        = 5 * time.Second
 	jobExitRetryInitial  = 250 * time.Millisecond
-	jobExitRetryMaxDelay = 5 * time.Second
-	jobExitRetryBudget   = 30 * time.Second
+	jobExitRetryMaxDelay = 30 * time.Second
 )
 
 // jobRef is what the daemon remembers about a job it believes is running: who
@@ -52,8 +52,8 @@ type jobAckSeam interface {
 // It replaces the poll loop wholesale: the executor PUSHES running/exited
 // events and a ReplayComplete marker, and the daemon keeps just enough state —
 // which handles it believes are running — to tell a job that finished from one
-// an executor restart lost. A failed inbox write starts a bounded retry off
-// the watch goroutine; job status itself is never polled.
+// an executor restart lost. A failed inbox write starts a retry off the watch
+// goroutine; job status itself is never polled.
 //
 // Replay phase is tracked explicitly because the same Running/Exited kinds
 // arrive BOTH during a subscription's replay and live afterwards. Only events
@@ -139,8 +139,21 @@ func (c *Controller) handleJobEvent(ev execpool.JobEvent) {
 	}
 }
 
-// hasJobExitRecipient tests inbox eligibility, not readiness to receive a frame.
-func (c *Controller) hasJobExitRecipient(owner string) bool {
+type jobExitKey struct{ executorID, handle string }
+
+type jobExitFlight struct {
+	key      jobExitKey
+	ev       execpool.JobEvent
+	fragment string
+	done     chan struct{}
+	attempt  sync.Mutex // Serializes acceptance and ack, not the live fallback.
+	failed   bool       // Guarded by Controller.jobExitMu.
+	orphaned bool       // Guarded by Controller.jobExitMu.
+}
+
+// hasJobExitRecipientLocked tests inbox eligibility, not frame readiness.
+// jobExitMu excludes the delete/insert window when a resume replaces the owner.
+func (c *Controller) hasJobExitRecipientLocked(owner string) bool {
 	if owner == "" || c.st == nil {
 		return false
 	}
@@ -150,27 +163,109 @@ func (c *Controller) hasJobExitRecipient(owner string) bool {
 
 func (c *Controller) deliverJobExit(ev execpool.JobEvent) {
 	ctx := c.controlContext()
-	if !c.hasJobExitRecipient(ev.Owner) {
+	if ctx.Err() != nil {
+		return
+	}
+	key := jobExitKey{ev.ExecutorID, ev.Handle}
+	c.jobExitMu.Lock()
+	flight := c.jobExits[key]
+	if flight != nil {
+		c.jobExitMu.Unlock()
+		// A replay can finish a sleeping retry, but need not wait behind an
+		// attempt already accepting or acknowledging this exit.
+		c.tryJobExit(ctx, flight)
+		return
+	}
+	if !c.hasJobExitRecipientLocked(ev.Owner) {
+		c.jobExitMu.Unlock()
 		c.ackJobExit(ctx, ev)
 		return
 	}
-	fragment := c.jobExitNotice(ev)
-	if c.evbuf != nil && len(fragment) > c.evbuf.MaxBytesPerFrag() {
+	flight = &jobExitFlight{key: key, ev: ev, done: make(chan struct{})}
+	flight.attempt.Lock()
+	if c.jobExits == nil {
+		c.jobExits = make(map[jobExitKey]*jobExitFlight)
+	}
+	c.jobExits[key] = flight
+	c.jobExitMu.Unlock()
+
+	flight.fragment = c.jobExitNotice(ev)
+	if c.evbuf != nil && len(flight.fragment) > c.evbuf.MaxBytesPerFrag() {
 		// Omit a long command rather than truncating the exit code or handle.
 		short := ev
 		short.Command = "..."
-		fragment = c.jobExitNotice(short)
+		flight.fragment = c.jobExitNotice(short)
 	}
-	if err := c.persistJobExit(ctx, ev, fragment); err != nil {
-		if c.jobDeliverable(ev.Owner) {
-			// The orphan and the durable row can be delivered separately.
-			// A repeated exit notice is harmless: it reports the same job result.
-			c.evbuf.PushOrphan(ev.Owner, jobEventSource, ev.Handle, fragment)
-		}
-		go c.retryJobExit(ctx, ev, fragment, err)
+	err := c.attemptJobExit(ctx, flight)
+	flight.attempt.Unlock()
+	if err != nil {
+		slog.Warn("job exit not accepted; retrying before acknowledgement",
+			"executor", ev.ExecutorID, "handle", ev.Handle, "childId", ev.Owner, "error", err)
+		go c.retryJobExit(ctx, flight)
+	}
+}
+
+func (c *Controller) tryJobExit(ctx context.Context, flight *jobExitFlight) {
+	if !flight.attempt.TryLock() {
 		return
 	}
+	defer flight.attempt.Unlock()
+	select {
+	case <-flight.done:
+	default:
+		_ = c.attemptJobExit(ctx, flight)
+	}
+}
+
+// attemptJobExit holds the flight's attempt lock through the ack. A failure
+// leaves the flight registered for its single background retry worker.
+func (c *Controller) attemptJobExit(ctx context.Context, flight *jobExitFlight) error {
+	if ctx.Err() != nil {
+		c.finishJobExit(flight)
+		return nil
+	}
+	ev := flight.ev
+	c.jobExitMu.Lock()
+	hasRecipient := c.hasJobExitRecipientLocked(ev.Owner)
+	c.jobExitMu.Unlock()
+	if hasRecipient {
+		if err := c.persistJobExit(ctx, ev, flight.fragment); err != nil {
+			c.jobExitMu.Lock()
+			flight.failed = true
+			fallback := ctx.Err() == nil && c.claimJobExitFallbackLocked(flight)
+			c.jobExitMu.Unlock()
+			if fallback {
+				c.pushJobExitFallback(flight)
+			}
+			return err
+		}
+	}
 	c.ackJobExit(ctx, ev)
+	c.finishJobExit(flight)
+	return nil
+}
+
+func (c *Controller) finishJobExit(flight *jobExitFlight) {
+	c.jobExitMu.Lock()
+	defer c.jobExitMu.Unlock()
+	if c.jobExits[flight.key] == flight {
+		delete(c.jobExits, flight.key)
+		close(flight.done)
+	}
+}
+
+func (c *Controller) claimJobExitFallbackLocked(flight *jobExitFlight) bool {
+	if !flight.failed || flight.orphaned || !c.jobDeliverable(flight.ev.Owner) {
+		return false
+	}
+	flight.orphaned = true
+	return true
+}
+
+func (c *Controller) pushJobExitFallback(flight *jobExitFlight) {
+	// The orphan and the durable row can be delivered separately. A repeated
+	// exit notice reports the same job result.
+	c.evbuf.PushOrphan(flight.ev.Owner, jobEventSource, flight.ev.Handle, flight.fragment)
 }
 
 func (c *Controller) persistJobExit(ctx context.Context, ev execpool.JobEvent, fragment string) error {
@@ -182,37 +277,21 @@ func (c *Controller) persistJobExit(ctx context.Context, ev execpool.JobEvent, f
 	return c.evbuf.PushDurable(ctx, ev.Owner, jobEventSource, ev.Handle, fragment)
 }
 
-func (c *Controller) retryJobExit(base context.Context, ev execpool.JobEvent, fragment string, lastErr error) {
-	ctx, cancel := context.WithTimeout(base, jobExitRetryBudget)
-	defer cancel()
-	for delay := jobExitRetryInitial; ctx.Err() == nil; delay = min(delay*2, jobExitRetryMaxDelay) {
+func (c *Controller) retryJobExit(ctx context.Context, flight *jobExitFlight) {
+	defer c.finishJobExit(flight)
+	for delay := jobExitRetryInitial; ; delay = min(delay*2, jobExitRetryMaxDelay) {
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-		case <-timer.C:
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		// The child may have closed or stopped while the store was unavailable.
-		if !c.hasJobExitRecipient(ev.Owner) {
-			c.ackJobExit(ctx, ev)
 			return
-		}
-		if err := c.persistJobExit(ctx, ev, fragment); err == nil {
-			if ctx.Err() == nil {
-				c.ackJobExit(ctx, ev)
-				return
-			}
-			break
-		} else {
-			lastErr = err
+		case <-flight.done:
+			timer.Stop()
+			return
+		case <-timer.C:
+			c.tryJobExit(ctx, flight)
 		}
 	}
-	slog.Warn("job exit retry stopped; leaving it unacknowledged for replay",
-		"executor", ev.ExecutorID, "handle", ev.Handle, "childId", ev.Owner,
-		"reason", ctx.Err(), "error", lastErr)
 }
 
 // jobExitNotice is the fragment for a finished job.

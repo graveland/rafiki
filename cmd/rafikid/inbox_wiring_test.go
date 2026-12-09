@@ -348,6 +348,66 @@ func TestOrphanSteerArrivesAsASteer(t *testing.T) {
 	c.Eq("", got.ID, "an orphan has no rows and must not ask for an ack: %+v", got)
 }
 
+type blockedJobInboxRead struct {
+	inbox.Store
+	started, release chan struct{}
+}
+
+func (s blockedJobInboxRead) Pending(ctx context.Context, _ string) ([]inbox.Inbound, error) {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-s.release:
+		return nil, errors.New("inbox unavailable")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestJobEventOrphanInjectedBeforeBlockedInboxRead(t *testing.T) {
+	for _, mode := range []string{"prompt", "steer"} {
+		t.Run(mode, func(t *testing.T) {
+			const id = "c_job_owner"
+			frames := make(chan json.RawMessage, 1)
+			ctrl := &Controller{st: childstore.New(), sendFrameFn: func(_ string, frame json.RawMessage) error {
+				frames <- frame
+				return nil
+			}}
+			store := blockedJobInboxRead{inbox.NewMemory(), make(chan struct{}, 1), make(chan struct{})}
+			ctrl.inbox = ctrl.newInboxQueue(store)
+			done := make(chan struct{})
+			defer func() {
+				close(store.release)
+				<-done
+			}()
+			go func() {
+				defer close(done)
+				flush := ctrl.flushInboxSource
+				if mode == "steer" {
+					flush = ctrl.flushInboxSourceSteer
+				}
+				flush(id, jobEventSource, []inbox.Inbound{{
+					ChildID: id, Mode: inbox.ModePrompt, Source: jobEventSource, Text: "job finished",
+				}})
+			}()
+			<-store.started
+			select {
+			case raw := <-frames:
+				ck := assert.NewAborting(t)
+				var got childFrame
+				ck.NoError(json.Unmarshal(raw, &got))
+				ck.Eq(mode, got.Type)
+				ck.StrContains(got.Message, "job finished")
+				ck.Eq("", got.ID, "an orphan has no durable rows to acknowledge")
+			default:
+				t.Fatal("job orphan was not injected before the inbox read blocked")
+			}
+		})
+	}
+}
+
 // TestOrphansCoalesceLikeRows proves the degraded path shares the durable
 // path's rules rather than reimplementing them: last-write-wins on the key,
 // and any steer in the group makes the whole batch a steer.
