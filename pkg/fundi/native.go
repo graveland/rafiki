@@ -10,6 +10,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/eventconv"
+	"go.graveland.dev/rafiki/pkg/eventlog"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/store"
@@ -150,6 +151,12 @@ func (e *Emitter) publishError(err error) {
 	})
 }
 
+// messageRefSink is the optional in-process seam for carrying the identity of
+// a committed message alongside its complete live event.
+type messageRefSink interface {
+	PublishMessageRef(*rafikiv1.Event, eventlog.MessageRef)
+}
+
 // publishUserRow publishes a persisted user row — a prompt, a drained steer,
 // or one tool's result — as a durable UserMessage whose ts is the row's
 // created_at. The content is rendered through eventconv.UserMessageFrom, the
@@ -161,12 +168,20 @@ func (e *Emitter) publishError(err error) {
 // Anthropic puts tool_result in the user turn. ToolExecutionEnd carries a
 // duration and an error flag and no text, so this event is the only live
 // source of a tool's output.
-func (e *Emitter) publishUserRow(content []msg.Block, row store.Appended) {
+func (e *Emitter) publishUserRow(conversationID string, content []msg.Block, row store.Appended) {
 	if e.native == nil {
 		return
 	}
-	e.publishNativeAt(eventconv.UserMessageFrom(conv.OriginFundi,
-		msg.Message{Role: msg.User, Content: content}), row.CreatedAt)
+	ev := &rafikiv1.Event{
+		Ts: timestamppb.New(row.CreatedAt),
+		Payload: &rafikiv1.Event_UserMessage{UserMessage: eventconv.UserMessageFrom(conv.OriginFundi,
+			msg.Message{Role: msg.User, Content: content})},
+	}
+	if sink, ok := e.native.(messageRefSink); ok && row.ID != "" && conversationID != "" {
+		sink.PublishMessageRef(ev, eventlog.MessageRef{ConversationID: conversationID, NodeID: row.ID})
+		return
+	}
+	e.native.Publish(ev)
 }
 
 // publishNative publishes payload stamped with the emit time. Message events

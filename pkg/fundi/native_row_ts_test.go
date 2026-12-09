@@ -15,6 +15,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/eventconv"
+	"go.graveland.dev/rafiki/pkg/eventlog"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/store"
@@ -246,7 +247,7 @@ func TestPublishUserRowCarriesImages(t *testing.T) {
 	sink := &lockedSink{}
 	em.SetNativeSink(sink)
 
-	em.publishUserRow(llm.UserContent("look", []llm.UserImage{
+	em.publishUserRow("", llm.UserContent("look", []llm.UserImage{
 		{MediaType: "image/png", Data: []byte{1, 2, 3}},
 		{MediaType: "image/png"},
 		{MediaType: "image/jpeg", Data: []byte{4}},
@@ -261,4 +262,48 @@ func TestPublishUserRowCarriesImages(t *testing.T) {
 	c.Eq("image/jpeg", got[1].GetImage().GetMediaType(), "content[1] media type")
 	c.Eq("look", got[2].GetText().GetText(), "content[2] text")
 	c.Eq(int32(2), got[2].GetIndex(), "content[2] index")
+}
+
+type rowRefSink struct {
+	lockedSink
+	refs []eventlog.MessageRef
+}
+
+func (s *rowRefSink) PublishMessageRef(ev *rafikiv1.Event, ref eventlog.MessageRef) {
+	s.Publish(ev)
+	s.refs = append(s.refs, ref)
+}
+
+func TestEnginePassesCommittedUserRefToNativeSink(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		halted bool
+	}{
+		{name: "prompt and tool result"},
+		{name: "budget halted prompt", halted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			sink := &rowRefSink{}
+			tools := fakeToolSet{"bash": func(context.Context, json.RawMessage) (string, error) { return "file.txt", nil }}
+			eng, _ := newTestEngineWithConfig(t, tools, scriptedSender(t, sampleResp, sampleEndTurn), func(cfg *EngineConfig) {
+				cfg.NativeSink = sink
+				cfg.Halted = func() (bool, string) { return tc.halted, "test budget" }
+			})
+			eng.HandlePrompt("go")
+			eng.Wait()
+			want := 2
+			if tc.halted {
+				want = 1
+			}
+			ck.Len(sink.refs, want)
+			for _, ref := range sink.refs {
+				ck.Eq(eng.conv.ID, ref.ConversationID)
+				ck.True(ref.NodeID != "", "committed node ID is required")
+			}
+			if want == 2 {
+				ck.True(sink.refs[0].NodeID != sink.refs[1].NodeID, "tool result is its own node")
+			}
+		})
+	}
 }

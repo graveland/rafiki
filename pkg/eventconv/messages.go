@@ -29,66 +29,70 @@ import (
 func EventsFromNodes(childID string, nodes []*conv.Node) []*rafikiv1.Event {
 	out := make([]*rafikiv1.Event, 0, len(nodes))
 	for _, n := range nodes {
-		if n.Kind == conv.KindCompactionTail {
-			continue
-		}
-		ev := &rafikiv1.Event{
-			ChildId: childID,
-			Ordinal: proto.Int32(int32(n.Ordinal)),
-		}
-		if !n.CreatedAt.IsZero() {
-			ev.Ts = timestamppb.New(n.CreatedAt)
-		}
-		if n.Kind == conv.KindCompactionSummary {
-			cb := &rafikiv1.CompactionBoundary{Summary: CompactionSummaryText(n.Origin, n.Msg)}
-			if n.InputTokens != nil {
-				pre := int32(*n.InputTokens)
-				cb.PreTokens = &pre
-			}
-			// output_tokens on a summary row is the size of the working set the
-			// compaction left behind — the same number the live CompactionEnd
-			// event reports — and it is what a continuation from this boundary
-			// will borrow. It is absent on a conversation compacted before it was
-			// stored, and post_tokens is optional so absent stays distinguishable
-			// from a zero.
-			if n.OutputTokens != nil {
-				post := int32(*n.OutputTokens)
-				cb.PostTokens = &post
-			}
-			ev.Payload = &rafikiv1.Event_CompactionBoundary{CompactionBoundary: cb}
+		if ev := EventFromNode(childID, n); ev != nil {
 			out = append(out, ev)
-			continue
 		}
-		if conv.IsClearBoundary(n) {
-			// A fundi /clear's synthetic boundary row renders as the same
-			// divider the live stream published; a claude clear row is a real
-			// message and falls through.
-			ev.Payload = &rafikiv1.Event_CompactionBoundary{CompactionBoundary: &rafikiv1.CompactionBoundary{Trigger: "clear"}}
-			out = append(out, ev)
-			continue
-		}
-		blocks := BlocksFromMsg(n.Msg)
-		switch n.Msg.Role {
-		case msg.Assistant:
-			ev.Payload = &rafikiv1.Event_AssistantMessage{
-				AssistantMessage: &rafikiv1.AssistantMessage{
-					Content:       blocks,
-					StopReason:    StopReasonFromString(n.StopReason),
-					RawStopReason: n.StopReason,
-				},
-			}
-		case msg.System:
-			ev.Payload = &rafikiv1.Event_SystemMessage{
-				SystemMessage: &rafikiv1.SystemMessage{Content: blocks},
-			}
-		default:
-			ev.Payload = &rafikiv1.Event_UserMessage{
-				UserMessage: UserMessageFrom(n.Origin, n.Msg),
-			}
-		}
-		out = append(out, ev)
 	}
 	return out
+}
+
+// EventFromNode renders one node, or returns nil for a compaction tail.
+func EventFromNode(childID string, n *conv.Node) *rafikiv1.Event {
+	if n.Kind == conv.KindCompactionTail {
+		return nil
+	}
+	ev := &rafikiv1.Event{
+		ChildId: childID,
+		Ordinal: proto.Int32(int32(n.Ordinal)),
+	}
+	if !n.CreatedAt.IsZero() {
+		ev.Ts = timestamppb.New(n.CreatedAt)
+	}
+	if n.Kind == conv.KindCompactionSummary {
+		cb := &rafikiv1.CompactionBoundary{Summary: CompactionSummaryText(n.Origin, n.Msg)}
+		if n.InputTokens != nil {
+			pre := int32(*n.InputTokens)
+			cb.PreTokens = &pre
+		}
+		// output_tokens on a summary row is the size of the working set the
+		// compaction left behind, the same number the live CompactionEnd
+		// event reports. A continuation from this boundary borrows it. It is absent on a conversation compacted before it was
+		// stored, and post_tokens is optional so absent stays distinguishable
+		// from a zero.
+		if n.OutputTokens != nil {
+			post := int32(*n.OutputTokens)
+			cb.PostTokens = &post
+		}
+		ev.Payload = &rafikiv1.Event_CompactionBoundary{CompactionBoundary: cb}
+		return ev
+	}
+	if conv.IsClearBoundary(n) {
+		// A fundi /clear's synthetic boundary row renders as the same
+		// divider the live stream published; a claude clear row is a real
+		// message and falls through.
+		ev.Payload = &rafikiv1.Event_CompactionBoundary{CompactionBoundary: &rafikiv1.CompactionBoundary{Trigger: "clear"}}
+		return ev
+	}
+	blocks := BlocksFromMsg(n.Msg)
+	switch n.Msg.Role {
+	case msg.Assistant:
+		ev.Payload = &rafikiv1.Event_AssistantMessage{
+			AssistantMessage: &rafikiv1.AssistantMessage{
+				Content:       blocks,
+				StopReason:    StopReasonFromString(n.StopReason),
+				RawStopReason: n.StopReason,
+			},
+		}
+	case msg.System:
+		ev.Payload = &rafikiv1.Event_SystemMessage{
+			SystemMessage: &rafikiv1.SystemMessage{Content: blocks},
+		}
+	default:
+		ev.Payload = &rafikiv1.Event_UserMessage{
+			UserMessage: UserMessageFrom(n.Origin, n.Msg),
+		}
+	}
+	return ev
 }
 
 // CompactionSummaryText is the summary a compaction_summary message carries, as

@@ -17,16 +17,32 @@ import (
 // ErrNotFound is returned by Latest when the child has no events.
 var ErrNotFound = errors.New("eventlog: no events for child")
 
-// Record is a stored event in the durable log.
-type Record struct {
-	ChildID   string
-	Ordinal   int32
-	Type      string
-	Payload   []byte
-	CreatedAt time.Time
+// MessageRef identifies a committed message in its owning conversation.
+type MessageRef struct{ ConversationID, NodeID string }
+
+// Validate checks the inputs common to both reference appenders.
+func (ref MessageRef) Validate(typ string, ts time.Time) error {
+	if typ != "user_message" && typ != "assistant_message" {
+		return fmt.Errorf("eventlog: unsupported reference event type %q", typ)
+	}
+	if ref.ConversationID == "" || ref.NodeID == "" {
+		return errors.New("eventlog: incomplete message reference")
+	}
+	return timestamppb.New(ts).CheckValid()
 }
 
-// Decode returns the Record's event. It is the ONE reader of the persisted
+// Record is a stored event in the durable log. It has either Payload or Ref.
+type Record struct {
+	ChildID      string
+	Ordinal      int32
+	Type         string
+	Payload      []byte
+	Ref          *MessageRef
+	CreatedAt    time.Time // Append time, used by retention and replay floors.
+	RefTimestamp time.Time // Original event timestamp, set for reference rows only.
+}
+
+// Decode returns an inline Record's event. References require a resolver. It is the ONE reader of the persisted
 // payload, and it is deliberately tolerant of an event an older writer
 // persisted: protojson.UnmarshalOptions{DiscardUnknown: true} drops a field
 // this build no longer knows (ts_unix_ms, resume_at_unix_ms, duration_ms),
@@ -37,6 +53,9 @@ type Record struct {
 // wrong type (a malformed NEW payload) still fails, so a real decode error is
 // never swallowed silently.
 func (r Record) Decode() (*rafikiv1.Event, error) {
+	if r.Ref != nil {
+		return nil, fmt.Errorf("eventlog: record %s:%d requires a message resolver", r.ChildID, r.Ordinal)
+	}
 	var ev rafikiv1.Event
 	opts := protojson.UnmarshalOptions{DiscardUnknown: true}
 	if err := opts.Unmarshal(r.Payload, &ev); err != nil {
@@ -50,9 +69,13 @@ func (r Record) Decode() (*rafikiv1.Event, error) {
 
 // Store is the durable event log contract.
 type Store interface {
-	// Append assigns the next per-child ordinal (starting at 0, gap-free per child)
+	// Append assigns the next per-child ordinal (starting at 0, with retention preserving the head)
 	// and persists ev. Appending an ephemeral event returns an error.
 	Append(ctx context.Context, childID string, ev *rafikiv1.Event) (int32, error)
+
+	// AppendRef shares Append's ordinal sequence and persists the original
+	// event timestamp separately from the log's append time.
+	AppendRef(ctx context.Context, childID, typ string, ts time.Time, ref MessageRef) (int32, error)
 
 	// Read returns records with Ordinal > afterOrdinal in ascending order,
 	// capped at limit (or implementation default if limit <= 0).

@@ -107,6 +107,10 @@ func (b *blockingEventLog) Append(ctx context.Context, _ string, _ *rafikiv1.Eve
 	return 0, nil
 }
 
+func (b *blockingEventLog) AppendRef(ctx context.Context, childID, _ string, _ time.Time, _ eventlog.MessageRef) (int32, error) {
+	return b.Append(ctx, childID, nil)
+}
+
 func (b *blockingEventLog) Read(context.Context, string, int32, int) ([]eventlog.Record, error) {
 	return nil, nil
 }

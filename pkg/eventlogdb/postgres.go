@@ -21,13 +21,13 @@ import (
 const defaultReadLimit = 1000
 
 const appendSQL = `
-INSERT INTO conversations.event_log (child_id, ordinal, type, payload)
-SELECT $1, COALESCE(MAX(ordinal) + 1, 0), $2, $3
+INSERT INTO conversations.event_log (child_id, ordinal, type, payload, ref_conversation_id, ref_node_id, ref_ts_seconds, ref_ts_nanos)
+SELECT $1, COALESCE(MAX(ordinal) + 1, 0), $2, $3, $4::uuid, $5::uuid, $6, $7
   FROM conversations.event_log WHERE child_id = $1
 RETURNING ordinal`
 
 const readSQL = `
-SELECT child_id, ordinal, type, payload, created_at
+SELECT child_id, ordinal, type, payload, created_at, ref_conversation_id::text, ref_node_id::text, ref_ts_seconds, ref_ts_nanos
   FROM conversations.event_log
  WHERE child_id = $1 AND ordinal > $2
  ORDER BY ordinal ASC
@@ -83,10 +83,18 @@ func (s *Store) Append(ctx context.Context, childID string, ev *rafikiv1.Event) 
 	if err != nil {
 		return 0, fmt.Errorf("eventlog: marshal: %w", err)
 	}
-	typeName := eventlog.TypeName(ev)
-	return appendWithRetry(ctx, func() (int32, error) {
-		return s.appendOnce(ctx, childID, typeName, payload)
-	})
+	return s.append(ctx, childID, eventlog.TypeName(ev), payload, nil, time.Time{})
+}
+
+// AppendRef uses the same allocation and retry as an inline append.
+func (s *Store) AppendRef(ctx context.Context, childID, typ string, ts time.Time, ref eventlog.MessageRef) (int32, error) {
+	if childID == "" {
+		return 0, errors.New("eventlog: empty child id")
+	}
+	if err := ref.Validate(typ, ts); err != nil {
+		return 0, err
+	}
+	return s.append(ctx, childID, typ, nil, &ref, ts)
 }
 
 func appendWithRetry(ctx context.Context, attempt func() (int32, error)) (int32, error) {
@@ -124,13 +132,17 @@ func isOrdinalCollision(err error) bool {
 		pgErr.ConstraintName == "event_log_pkey"
 }
 
-// appendOnce performs one insert attempt: a single statement, atomic on its own.
-func (s *Store) appendOnce(ctx context.Context, childID, typeName string, payload []byte) (int32, error) {
-	var ord int32
-	if err := s.pool.QueryRow(ctx, appendSQL, childID, typeName, payload).Scan(&ord); err != nil {
-		return 0, err
+func (s *Store) append(ctx context.Context, childID, typeName string, payload []byte, ref *eventlog.MessageRef, ts time.Time) (int32, error) {
+	var convID, nodeID, seconds, nanos any
+	if ref != nil {
+		convID, nodeID = ref.ConversationID, ref.NodeID
+		seconds, nanos = ts.Unix(), int32(ts.Nanosecond())
 	}
-	return ord, nil
+	return appendWithRetry(ctx, func() (int32, error) {
+		var ord int32
+		err := s.pool.QueryRow(ctx, appendSQL, childID, typeName, payload, convID, nodeID, seconds, nanos).Scan(&ord)
+		return ord, err
+	})
 }
 
 // Read returns records for childID with Ordinal > afterOrdinal in ascending order.
@@ -147,8 +159,18 @@ func (s *Store) Read(ctx context.Context, childID string, afterOrdinal int32, li
 	var out []eventlog.Record
 	for rows.Next() {
 		var r eventlog.Record
-		if err := rows.Scan(&r.ChildID, &r.Ordinal, &r.Type, &r.Payload, &r.CreatedAt); err != nil {
+		var convID, nodeID *string
+		var seconds *int64
+		var nanos *int32
+		if err := rows.Scan(&r.ChildID, &r.Ordinal, &r.Type, &r.Payload, &r.CreatedAt, &convID, &nodeID, &seconds, &nanos); err != nil {
 			return nil, fmt.Errorf("eventlog: scan: %w", err)
+		}
+		if convID != nil {
+			if nodeID == nil || seconds == nil || nanos == nil {
+				return nil, fmt.Errorf("eventlog: incomplete reference for %s:%d", r.ChildID, r.Ordinal)
+			}
+			r.RefTimestamp = time.Unix(*seconds, int64(*nanos)).UTC()
+			r.Ref = &eventlog.MessageRef{ConversationID: *convID, NodeID: *nodeID}
 		}
 		r.CreatedAt = r.CreatedAt.UTC()
 		out = append(out, r)

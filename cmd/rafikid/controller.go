@@ -1140,6 +1140,12 @@ func (c *Controller) Stop() {
 // Every c.native.Publish call site goes through here. A rule enforced at N
 // call sites is a rule the N+1th will break.
 func (c *Controller) publishEvent(childID string, ev *rafikiv1.Event) {
+	c.publishEventWithRef(childID, ev, eventlog.MessageRef{})
+}
+
+// publishEventWithRef accepts an optional candidate from the committed-message
+// publishers. Only replayable messages use it; live subscribers get the full event.
+func (c *Controller) publishEventWithRef(childID string, ev *rafikiv1.Event, ref eventlog.MessageRef) {
 	// The turn this event belongs to, captured before the span builder sees it:
 	// the event that ends a turn closes the span, and its own log append is
 	// still part of that turn.
@@ -1157,7 +1163,13 @@ func (c *Controller) publishEvent(childID string, ev *rafikiv1.Event) {
 	if eventlog.TierOf(ev) == eventlog.TierDurable && c.evlog != nil {
 		spanCtx, endSpan := c.trace.EventAppend(childID, turnSC, eventlog.TypeName(ev))
 		ctx, cancel := context.WithTimeout(spanCtx, 5*time.Second)
-		ord, err := c.evlog.Append(ctx, childID, ev)
+		var ord int32
+		var err error
+		if c.canReferenceEvent(childID, ev, ref) {
+			ord, err = c.evlog.AppendRef(ctx, childID, eventlog.TypeName(ev), ev.Ts.AsTime(), ref)
+		} else {
+			ord, err = c.evlog.Append(ctx, childID, ev)
+		}
 		cancel()
 		endSpan(ord, err)
 		if err != nil {

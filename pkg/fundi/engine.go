@@ -1099,7 +1099,7 @@ func (e *Engine) runTurn(text string, images []llm.UserImage) {
 		content := llm.UserContent(text, images)
 		var row store.Appended
 		if row, err = e.conv.AppendUser(ctx, content); err == nil {
-			e.em.publishUserRow(content, row)
+			e.em.publishUserRow(e.conv.ID, content, row)
 			result = &agentloop.Result{LimitReached: true, LimitReason: why}
 		}
 	} else {
@@ -1373,7 +1373,9 @@ func (e *Engine) events() (*agentloop.Events, []llm.SendOption) {
 		OnAssistantRow: func(resp *msg.Response, row store.Appended) {
 			e.em.publishAssistant(resp, turnCost, row)
 		},
-		OnUserRow: e.em.publishUserRow,
+		OnUserRow: func(content []msg.Block, row store.Appended) {
+			e.em.publishUserRow(e.conv.ID, content, row)
+		},
 		// OnToolStart/OnToolEnd are the only callbacks here that do NOT run on
 		// the turn goroutine: agentloop invokes them from inside its per-tool
 		// errgroup goroutine (one g.Go per tool_use block), which nothing

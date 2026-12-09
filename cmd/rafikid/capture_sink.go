@@ -8,6 +8,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/eventconv"
+	"go.graveland.dev/rafiki/pkg/eventlog"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/server"
 )
@@ -85,21 +86,25 @@ func (c *Controller) CaptureReported(r server.CaptureReport) {
 		}
 	}
 	// The translator already published this compaction's boundary live.
-	live := make([]*conv.Node, 0, len(kept))
-	for _, m := range kept {
-		if m.Kind != conv.KindCompactionSummary {
-			live = append(live, m)
+	evs := make([]*rafikiv1.Event, 0, len(kept))
+	refs := make([]eventlog.MessageRef, 0, len(kept))
+	for _, n := range kept {
+		if n.Kind == conv.KindCompactionSummary {
+			continue
+		}
+		if ev := eventconv.EventFromNode(childID, n); ev != nil {
+			evs = append(evs, ev)
+			refs = append(refs, eventlog.MessageRef{ConversationID: n.ConversationID, NodeID: n.ID})
 		}
 	}
-	evs := eventconv.EventsFromNodes(childID, live)
 	// Only the main thread's own report can name a delivered inbox row: a
 	// subagent thread is a different conversation whose messages this child's
 	// stream never carried, and a release-only report has no rows at all.
 	if r.ThreadID == "" && !r.ReleaseOnly {
 		c.linkCapturedUserMessages(childID, r.ResponseMessageID, evs)
 	}
-	for _, ev := range evs {
-		c.publishEvent(childID, ev)
+	for i, ev := range evs {
+		c.publishEventWithRef(childID, ev, refs[i])
 	}
 	if len(kept) > 0 {
 		c.capturePub.mark[r.ConversationID] = kept[len(kept)-1].Ordinal

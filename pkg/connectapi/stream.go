@@ -5,6 +5,9 @@ package connectapi
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
 	"time"
 
 	"connectrpc.com/connect"
@@ -18,6 +21,12 @@ import (
 type EventSource interface {
 	Subscribe(childID string) (<-chan *rafikiv1.Event, func())
 	SubscribeAll() (<-chan *rafikiv1.Event, func())
+}
+
+// MessageResolver rebuilds message events from a durable node identity. The
+// server's lineage provider may implement it alongside child admission.
+type MessageResolver interface {
+	Resolve(ctx context.Context, childID string, ref eventlog.MessageRef, ts time.Time, typ string) (*rafikiv1.Event, error)
 }
 
 // eventSink is the send half of the events stream, abstracted so an
@@ -129,7 +138,8 @@ func (s *Server) StreamEvents(
 	// subtree subject naming a foreign id is refused before any replay, with
 	// the same anti-probe reasoning as the childScope block above; the All
 	// subject is the user's own fleet view, filtered event by event.
-	if g := s.ownerGuard(ctx); g != nil {
+	g := s.ownerGuard(ctx)
+	if g != nil {
 		switch filter.Subject.Scope {
 		case eventlog.ScopeChild, eventlog.ScopeSubtree:
 			if err := g.Authorize(filter.Subject.ChildID); err != nil {
@@ -167,7 +177,8 @@ func (s *Server) StreamEvents(
 		return err
 	}
 
-	d := &delivery{stream: sink, filter: filter, ln: ln, elog: s.eventLog(), seen: map[string]int32{}}
+	resolver, _ := ln.(MessageResolver)
+	d := &delivery{stream: sink, filter: filter, ln: ln, elog: s.eventLog(), resolver: resolver, owner: g, seen: map[string]int32{}}
 
 	// 1. Replay, only if a cursor was supplied.
 	if c := req.Msg.GetCursor(); c != nil {
@@ -202,17 +213,19 @@ const replayPageSize = 1000
 // delivery is one stream's ordered hand-off from the durable log to the live
 // bus. Replay and the live loop share seen, the highest durable ordinal this
 // stream has examined (delivered or filtered out), starting at the cursor.
-// Ordinals are allocated gap-free, but retention can remove old rows. A
+// Historical ordinals may have retention gaps. A
 // cursor outside the retention window replays from the oldest kept row, like
 // a time floor. Keeping the highest ordinal preserves contiguous new appends.
 // A live event at or below seen is a duplicate; one beyond seen+1 triggers
 // a read of any retained events in the gap before live delivery continues.
 type delivery struct {
-	stream eventSink
-	filter eventlog.Filter
-	ln     eventlog.Lineage
-	elog   eventlog.Store
-	seen   map[string]int32
+	stream   eventSink
+	filter   eventlog.Filter
+	ln       eventlog.Lineage
+	elog     eventlog.Store
+	resolver MessageResolver
+	owner    OwnerGuard
+	seen     map[string]int32
 }
 
 // replay sends the durable events after the cursor. A child named in
@@ -303,9 +316,23 @@ func (d *delivery) read(ctx context.Context, cid string, after, through int32, f
 			if !floor.IsZero() && rec.CreatedAt.Before(floor) {
 				continue
 			}
-			ev, err := rec.Decode()
-			if err != nil {
-				return unmappedErr(err, "rpc", "StreamEvents", "phase", phase+" decode", "childId", cid, "ordinal", rec.Ordinal)
+			var ev *rafikiv1.Event
+			if rec.Ref == nil {
+				ev, err = rec.Decode()
+				if err != nil {
+					return unmappedErr(err, "rpc", "StreamEvents", "phase", phase+" decode", "childId", cid, "ordinal", rec.Ordinal)
+				}
+			} else {
+				// Cursor keys are untrusted. A message has no embedded lineage,
+				// so filter and authorize before loading its transcript node.
+				if !d.filter.AdmitsChild(cid, d.ln) || (d.owner != nil && !d.owner.Owns(cid)) ||
+					(len(d.filter.Types) != 0 && !slices.Contains(d.filter.Types, rec.Type)) {
+					continue
+				}
+				ev, err = d.resolveMessage(ctx, cid, rec)
+				if err != nil {
+					return err
+				}
 			}
 			ev.Ordinal = &rec.Ordinal
 			if ev.ChildId == "" {
@@ -322,6 +349,22 @@ func (d *delivery) read(ctx context.Context, cid string, after, through int32, f
 			return nil
 		}
 	}
+}
+
+func (d *delivery) resolveMessage(ctx context.Context, cid string, rec eventlog.Record) (*rafikiv1.Event, error) {
+	var ev *rafikiv1.Event
+	err := errors.New("message resolver unavailable")
+	if d.resolver != nil {
+		ev, err = d.resolver.Resolve(ctx, cid, *rec.Ref, rec.RefTimestamp, rec.Type)
+		if err == nil && (ev == nil || eventlog.TypeName(ev) != rec.Type || ev.GetChildId() != cid) {
+			err = errors.New("message resolver returned an incompatible event")
+		}
+	}
+	if err != nil {
+		slog.Error("connectapi: resolve event message", "childId", cid, "ordinal", rec.Ordinal, "error", err)
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("cannot replay message for child %s at ordinal %d", cid, rec.Ordinal))
+	}
+	return ev, nil
 }
 
 func (d *delivery) send(ev *rafikiv1.Event) error {

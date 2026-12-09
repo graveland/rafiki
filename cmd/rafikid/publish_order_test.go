@@ -45,6 +45,10 @@ func (s *delayedAppendStore) Append(_ context.Context, childID string, _ *rafiki
 	return ord, nil
 }
 
+func (s *delayedAppendStore) AppendRef(ctx context.Context, childID, _ string, _ time.Time, _ eventlog.MessageRef) (int32, error) {
+	return s.Append(ctx, childID, nil)
+}
+
 func (s *delayedAppendStore) Read(context.Context, string, int32, int) ([]eventlog.Record, error) {
 	return nil, nil
 }
@@ -142,6 +146,10 @@ func TestPublishEventClearsAStaleOrdinalWhenTheAppendFails(t *testing.T) {
 type failingAppendStore struct{}
 
 func (failingAppendStore) Append(context.Context, string, *rafikiv1.Event) (int32, error) {
+	return 0, context.DeadlineExceeded
+}
+
+func (failingAppendStore) AppendRef(context.Context, string, string, time.Time, eventlog.MessageRef) (int32, error) {
 	return 0, context.DeadlineExceeded
 }
 

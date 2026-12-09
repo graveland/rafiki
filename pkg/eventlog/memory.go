@@ -46,17 +46,31 @@ func (m *Memory) Append(ctx context.Context, childID string, ev *rafikiv1.Event)
 	if err != nil {
 		return 0, fmt.Errorf("eventlog: marshal: %w", err)
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	ord := int32(len(m.recs[childID]))
-	m.recs[childID] = append(m.recs[childID], Record{
+	return m.appendRecord(Record{
 		ChildID:   childID,
-		Ordinal:   ord,
 		Type:      TypeName(ev),
 		Payload:   payload,
 		CreatedAt: time.Now().UTC(),
-	})
-	return ord, nil
+	}), nil
+}
+
+// AppendRef persists a committed message reference in the same sequence as Append.
+func (m *Memory) AppendRef(ctx context.Context, childID, typ string, ts time.Time, ref MessageRef) (int32, error) {
+	if childID == "" {
+		return 0, errors.New("eventlog: empty child id")
+	}
+	if err := ref.Validate(typ, ts); err != nil {
+		return 0, err
+	}
+	return m.appendRecord(Record{ChildID: childID, Type: typ, Ref: &ref, RefTimestamp: ts.UTC(), CreatedAt: time.Now().UTC()}), nil
+}
+
+func (m *Memory) appendRecord(r Record) int32 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r.Ordinal = int32(len(m.recs[r.ChildID]))
+	m.recs[r.ChildID] = append(m.recs[r.ChildID], r)
+	return r.Ordinal
 }
 
 // Read returns records for childID with Ordinal > afterOrdinal, in ascending order.
@@ -71,6 +85,10 @@ func (m *Memory) Read(ctx context.Context, childID string, afterOrdinal int32, l
 	var out []Record
 	for _, r := range all {
 		if r.Ordinal > afterOrdinal {
+			if r.Ref != nil {
+				ref := *r.Ref
+				r.Ref = &ref
+			}
 			out = append(out, r)
 			if len(out) >= limit {
 				break

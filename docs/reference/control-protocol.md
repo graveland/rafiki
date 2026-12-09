@@ -4760,6 +4760,20 @@ Setting retention to `0` disables age pruning for unclosed children; it does
 not disable closed-child pruning or orphan expiry after `24h`. Replay returns
 only retained rows, subject to the cursor, time floor and filters.
 
+Eligible message events can be stored as references to committed conversation
+nodes. Replay resolves each admitted reference by its owning conversation and
+node ID, even if the node is off the current head. It uses the same `eventconv`
+rendering as history, with the event log ordinal and the original event
+timestamp, stored separately with nanosecond precision. Replay floors and
+retention still use the log's append time (`created_at`). A missing node ends the stream
+with an error identifying the child and ordinal. The live bus still sends
+the full event. Events without a reproducible committed node, linked Claude
+user events with an inbox `message_id`, and fundi assistant events with live
+cost and rendering semantics stay inline. Existing inline events are unchanged.
+Apply the schema migration before starting the new binary, and don't share the
+log with older daemon binaries once reference writes are enabled. The down
+migration refuses while any reference rows remain.
+
 Scripts have no conversation transcript. Their event log is their output
 record and is kept in full, even after close. Conversation transcripts and
 turn records are stored separately and are not pruned by event retention.

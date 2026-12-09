@@ -182,7 +182,7 @@ func TestToolResultPublishesWithItsRow(t *testing.T) {
 	}
 
 	at := time.Date(2026, 1, 2, 3, 4, 5, 6000, time.UTC)
-	em.publishUserRow([]msg.Block{
+	em.publishUserRow("", []msg.Block{
 		msg.ToolResult{
 			ToolUseID: "tu_1",
 			Content:   []msg.Block{msg.Text{Text: "cat: /nope: No such file"}},
@@ -209,7 +209,7 @@ func TestPublishUserRowNative(t *testing.T) {
 	em.SetNativeSink(sink)
 
 	at := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
-	em.publishUserRow([]msg.Block{
+	em.publishUserRow("", []msg.Block{
 		msg.Text{Text: "a prompt"},
 		msg.Image{MediaType: "image/png", Data: []byte{1, 2, 3}},
 		msg.ToolResult{

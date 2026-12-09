@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/proto"
 
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
@@ -20,6 +21,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/daraja"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapool"
+	"go.graveland.dev/rafiki/pkg/eventlog"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/fundi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
@@ -1038,12 +1040,7 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	// Publish this child's native events onto its own bus. childID is the
 	// daemon-stamped id, captured here rather than passed as a parameter to
 	// anything the model can influence.
-	ro.NativeSink = nativeSinkFunc(func(ev *rafikiv1.Event) {
-		if ev.GetChildId() == "" {
-			ev.ChildId = childID
-		}
-		c.publishEvent(childID, ev)
-	})
+	ro.NativeSink = controllerNativeSink{c: c, childID: childID}
 	// Retire the inbox rows behind each frame this child takes into a turn.
 	// childID is captured here for the same reason NativeSink captures it: it
 	// is the daemon-stamped id, never something the model can influence.
@@ -1223,9 +1220,29 @@ func (c *Controller) liveRoutingSource(childID, model, spawnRouting string) func
 	}
 }
 
-type nativeSinkFunc func(*rafikiv1.Event)
+type controllerNativeSink struct {
+	c       *Controller
+	childID string
+}
 
-func (f nativeSinkFunc) Publish(ev *rafikiv1.Event) { f(ev) }
+func (s controllerNativeSink) Publish(ev *rafikiv1.Event) {
+	s.PublishMessageRef(ev, eventlog.MessageRef{})
+}
+
+func (s controllerNativeSink) PublishMessageRef(ev *rafikiv1.Event, ref eventlog.MessageRef) {
+	ev.ChildId = s.childID
+	if s.c.canReferenceEvent(s.childID, ev, ref) {
+		// The fundi emitter renders the callback content, not a DB decode.
+		// A matched existing node or a codec normalization can differ.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		replayed, err := s.c.Resolve(ctx, s.childID, ref, ev.Ts.AsTime(), eventlog.TypeName(ev))
+		cancel()
+		if err != nil || !proto.Equal(ev, replayed) {
+			ref = eventlog.MessageRef{}
+		}
+	}
+	s.c.publishEventWithRef(s.childID, ev, ref)
+}
 
 // toRuntimeOptions converts parsed agent flags into the options an in-process
 // engine needs. cwd is explicit because the daemon's working directory is never

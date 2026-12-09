@@ -699,13 +699,22 @@ func (s *Store) node(ctx context.Context, convID, id string) (*Node, error) {
 	if n, ok := s.cachedNode(convID, id); ok {
 		return n, nil
 	}
+	n, err := s.FetchNode(ctx, convID, id)
+	if n != nil {
+		s.putNodes(convID, n)
+	}
+	return n, err
+}
+
+// FetchNode reads a node by its owning conversation and ID, independent of the
+// current head, fork ancestry and cache. It returns nil if the node is absent.
+func (s *Store) FetchNode(ctx context.Context, convID, id string) (*Node, error) {
 	fetched, err := s.backend.Fetch(ctx, convID, []string{id})
 	if err != nil {
 		return nil, fmt.Errorf("read node %s: %w", id, err)
 	}
 	for _, n := range fetched {
 		if n.ID == id && n.ConversationID == convID {
-			s.putNodes(convID, n)
 			return n, nil
 		}
 	}
