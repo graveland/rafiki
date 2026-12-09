@@ -87,7 +87,7 @@ the span builder.
 
 | Span | When | Parent |
 |---|---|---|
-| `invoke_agent <child name>` | one per turn, `TurnStart` → `TurnEnd` | **root** (no parent); causality is a link, see below |
+| `invoke_agent <child name>` | one per turn, `TurnStart` → `TurnEnd` | **root** (no parent); no cross-child span links. Group by `rafiki.root_id` or `rafiki.parent_id`, see below |
 | `execute_tool <tool name>` | `ToolExecutionStart` → `ToolExecutionEnd` (and the tool result, either order) | the turn, or the spawning `Task` tool span for a Claude sub-agent thread |
 | `chat <model>` | one per LLM call: fundi through `pkg/llm`, claude through the proxy face | the enclosing span, else the child's open turn, else a root (daemon-own jobs) |
 | `llm.conversation.send` | the conversation wrapper around history load, compaction and send | the caller's span, else the child's open turn |

@@ -17,11 +17,12 @@ import (
 // not make a non-admin look like the trusted local socket.
 func TestMCPUserForkAndTagSourceOwnership(t *testing.T) {
 	t.Parallel()
+	ck := assert.NewAborting(t)
 	seat := newForkSeat(t)
 	d := forkDaemon(t, seat)
 	client := d.connectClient()
 	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
-	_, a := createRecallUser(t, pool, "fork-a-"+nextDaemonID(), false)
+	userID, a := createRecallUser(t, pool, "fork-a-"+nextDaemonID(), false)
 	_, b := createRecallUser(t, pool, "fork-b-"+nextDaemonID(), false)
 	adminID, admin := createRecallUser(t, pool, "fork-admin-"+nextDaemonID(), true)
 	own := forkChild(t, peerSendClient(d), a, "")
@@ -35,7 +36,6 @@ func TestMCPUserForkAndTagSourceOwnership(t *testing.T) {
 		waitAssistantTurn(t, client, id, "done", 30*time.Second)
 	}
 
-	ck := assert.NewAborting(t)
 	user := mcpConnect(t, d.proxyURL, a)
 	op := mcpConnect(t, d.proxyURL, admin)
 	suffix := uniqueSuffix()
@@ -50,6 +50,16 @@ func TestMCPUserForkAndTagSourceOwnership(t *testing.T) {
 		name string
 		args func(string, string) map[string]any
 	}{{"agent_spawn", spawnArgs}, {"agent_tag", tagArgs}}
+	assertNoCreates := func(t *testing.T, name string) {
+		t.Helper()
+		ck := assert.NewAborting(t)
+		var n int
+		ck.NoError(pool.QueryRow(t.Context(), `SELECT
+			(SELECT count(*) FROM conversations.child WHERE name=$1) +
+			(SELECT count(*) FROM conversations.agent_tag WHERE name=$1)`, name).Scan(&n))
+		ck.Eq(0, n, "refusal must not spawn or write a tag under %q", name)
+	}
+
 	for _, tool := range toolCases {
 		t.Run(tool.name, func(t *testing.T) {
 			ck := assert.NewAborting(t)
@@ -64,20 +74,38 @@ func TestMCPUserForkAndTagSourceOwnership(t *testing.T) {
 				}
 				ck.Eq(missing, strings.ReplaceAll(out, id, unknown))
 			}
-			var n int
-			ck.NoError(pool.QueryRow(t.Context(), `SELECT
-				(SELECT count(*) FROM conversations.child WHERE name=$1) +
-				(SELECT count(*) FROM conversations.agent_tag WHERE name=$1)`, name).Scan(&n))
-			ck.Eq(0, n, "refusals must not spawn or write a tag")
+			assertNoCreates(t, name)
 		})
+	}
+
+	type tagHead struct{ id, node, source, owner string }
+	readHead := func(t *testing.T, name string) tagHead {
+		t.Helper()
+		var h tagHead
+		assert.NewAborting(t).NoError(pool.QueryRow(t.Context(), `SELECT tag_id::text, node_id::text, source_child_id, owner_user_id::text
+			FROM conversations.agent_tag WHERE name=$1 AND superseded_at IS NULL AND deleted_at IS NULL`, name).
+			Scan(&h.id, &h.node, &h.source, &h.owner))
+		return h
+	}
+	// Include superseded/deleted rows and every column, not just the live
+	// pointer: a refused move must not append a revision or rewrite history.
+	readRevisions := func(t *testing.T, h tagHead) string {
+		t.Helper()
+		var snapshot string
+		assert.NewAborting(t).NoError(pool.QueryRow(t.Context(), `SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id)::text
+			FROM conversations.agent_tag r WHERE tag_id=$1::uuid`, h.id).Scan(&snapshot))
+		return snapshot
+	}
+	moveArgs := func(h tagHead, dest string) map[string]any {
+		return map[string]any{"tag_id": h.id, "expect_node_id": h.node, "child_id": dest}
 	}
 
 	// Only admins (or local trust) may use a NULL-owner source. Admins do
 	// not get a general cross-owner history exception.
 	for _, p := range []struct {
-		id, label string
-		admin     bool
-	}{{own, "own", false}, {unowned, "unowned", true}} {
+		id, label, owner string
+		admin            bool
+	}{{own, "own", userID, false}, {unowned, "unowned", adminID, true}} {
 		sess := user
 		if p.admin {
 			sess = op
@@ -89,18 +117,60 @@ func TestMCPUserForkAndTagSourceOwnership(t *testing.T) {
 		cancel()
 		ck.EqDeep([]string{markers[p.id], "continue the fork"}, userTexts(getHistoryEvents(t, client, fork)))
 		mcpOK(t, sess, "agent_tag", tagArgs(p.id, name))
-		var taggedSource, tagOwner string
-		ck.NoError(pool.QueryRow(t.Context(), `SELECT source_child_id, owner_user_id::text FROM conversations.agent_tag WHERE name=$1`, name).Scan(&taggedSource, &tagOwner))
-		ck.Eq(p.id, taggedSource)
+		initial := readHead(t, name)
+		ck.Eq(p.id, initial.source)
+		ck.Eq(p.owner, initial.owner)
+
+		if !t.Run(p.label+"/move-refusals", func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			before := readRevisions(t, initial)
+			ids := []string{unknown, foreign}
+			if !p.admin {
+				ids = append(ids, unowned)
+			}
+			var missing string
+			for i, id := range ids {
+				res, out := mcpCallTool(t, sess, "agent_tag", moveArgs(initial, id))
+				ck.True(res.IsError, "tag move admitted %s: %s", id, out)
+				ck.StrContains(out, "agent "+id+" is not visible to you")
+				if i == 0 {
+					missing = out
+				}
+				ck.Eq(missing, strings.ReplaceAll(out, id, unknown))
+				ck.Eq(initial, readHead(t, name), "refused move changed the live pointer")
+				ck.Eq(before, readRevisions(t, initial), "refused move changed revision history")
+			}
+		}) {
+			continue // An unexpected write invalidates the expected node.
+		}
+
+		// Use a separate completed source owned by this caller, without
+		// relying on when the fork finishes its first non-borrowed turn.
+		targetToken := a
 		if p.admin {
-			ck.Eq(adminID, tagOwner)
-		} else {
-			ck.Eq(agentSendOwner(t, pool, own), tagOwner)
+			targetToken = admin
+		}
+		target := forkChild(t, peerSendClient(d), targetToken, "")
+		sendPrompt(t, client, target, "authorized tag move to "+target)
+		waitAssistantTurn(t, client, target, "done", 30*time.Second)
+		mcpOK(t, sess, "agent_tag", moveArgs(initial, target))
+		moved := readHead(t, name)
+		ck.Eq(initial.id, moved.id)
+		ck.Eq(p.owner, moved.owner)
+		ck.Eq(target, moved.source)
+		ck.NotEq(initial.node, moved.node)
+		if p.admin {
+			// Unlike a non-admin, an admin may also move onto the unowned
+			// source (and restore the original node for this fixture).
+			mcpOK(t, sess, "agent_tag", moveArgs(moved, unowned))
+			ck.Eq(initial, readHead(t, name))
 		}
 	}
 	for _, tool := range toolCases {
-		res, out := mcpCallTool(t, op, tool.name, tool.args(foreign, "admin-foreign-"+suffix))
+		name := "admin-foreign-" + suffix
+		res, out := mcpCallTool(t, op, tool.name, tool.args(foreign, name))
 		ck.True(res.IsError)
 		ck.StrContains(out, "agent "+foreign+" is not visible to you")
+		assertNoCreates(t, name)
 	}
 }
