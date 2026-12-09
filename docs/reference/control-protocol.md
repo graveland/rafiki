@@ -3382,10 +3382,11 @@ continues to default an agent's omitted site to `sender`.
 
 **Script receivers:** `Receive` returns the same wrapped text with mode
 `STEER`, including from readable same-owner peers in other trees, not only
-from the script's parent. Script recipients bypass debounce, batching and wake limits; each delivery
-contains one original ID and that row’s attachments.
-Existing receivers that expect plain `PROMPT` must
-adapt. `ScriptMessage.Text` has no authenticated sender metadata. The mode,
+from the script's parent. Script targets are exempt: each message is delivered
+individually and immediately; scripts run no LLM turn. Delivery through
+`Receive` skips debounce, batching and the wake bucket, and carries one
+original ID and that row's attachments. Existing receivers that expect plain
+`PROMPT` must adapt. `ScriptMessage.Text` has no authenticated sender metadata. The mode,
 envelope and text header are not proof of origin: a plain sender can supply
 lookalike text. Never authorize or execute a security-sensitive action based
 on these fields alone; require independent authentication.
