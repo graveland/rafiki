@@ -158,3 +158,25 @@ func TestResultSurvivesManualCompaction(t *testing.T) {
 	snap, _ = c.st.Get("c_fundi")
 	ck.Eq("", snap.Result, "a real turn start still clears the result")
 }
+
+func TestResultSurvivesClearWithoutNotifyingSpawner(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, clk, cap := prResultFixture(t)
+	prInsertChild(t, c, "c_fundi", protocol.KindFundi)
+	const result = `{"unread":true}`
+	ck.NoError(c.st.Update("c_fundi", func(s *childstore.Session) {
+		s.Result = result
+		s.PendingQuestion = "unanswered"
+		s.LastTurnError = "previous failure"
+	}))
+
+	c.handleStatusChange("c_fundi", protocol.StatusClearing, protocol.StatusIdle)
+	c.handleStatusChange("c_fundi", protocol.StatusIdle, protocol.StatusClearing)
+	clk.Advance(6 * time.Second)
+
+	snap, _ := c.st.Get("c_fundi")
+	ck.Eq(result, snap.Result)
+	ck.Eq("unanswered", snap.PendingQuestion)
+	ck.Eq("previous failure", snap.LastTurnError)
+	ck.Empty(cap.batches(), "clear does not send a turn-end notification")
+}

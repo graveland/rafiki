@@ -920,6 +920,11 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 		e.requeueSteers(orphanedSteers)
 		return true
 	case slashcmd.Clear:
+		// Publish activity on the worker, not at admission. This lets waiters
+		// observe a queued clear without opening a turn or moving it ahead
+		// of any in-flight work. Balance it on the error paths as well.
+		e.fe.Emit(map[string]any{"type": "clear_start"})
+		defer e.fe.Emit(map[string]any{"type": "clear_end"})
 		if err := e.conv.Clear(e.baseCtx); err != nil {
 			slog.Error("agent: /clear failed", "conversation", e.conv.ID, "error", err)
 			e.fe.Emit(map[string]any{"type": "agent_error", "error": err.Error()})

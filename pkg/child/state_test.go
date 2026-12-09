@@ -153,3 +153,20 @@ func TestStateMachine_DefensivePopOnEmptyStack(t *testing.T) {
 	sm.OnPiEvent("compaction_end")
 	assert.NewAborting(t).Eq(before, sm.Current(), "defensive pop changed state")
 }
+
+func TestStateMachine_ClearActivity(t *testing.T) {
+	ck := assert.NewAborting(t)
+	sm := child.NewStateMachine()
+	sm.OnFirstResponse()
+	changed, _ := sm.OnPiEvent("clear_start")
+	ck.True(changed)
+	ck.Eq(protocol.StatusClearing, sm.Current())
+	changed, _ = sm.OnPiEvent("clear_end")
+	ck.True(changed)
+	ck.Eq(protocol.StatusIdle, sm.Current())
+
+	sm.OnPiEvent("agent_start")
+	sm.OnPiEvent("clear_start")
+	sm.OnPiEvent("clear_end")
+	ck.Eq(protocol.StatusStreaming, sm.Current(), "clear activity does not end a real turn")
+}

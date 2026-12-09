@@ -344,8 +344,8 @@ The SDKs report it after a successful response; do not retry blindly, as the
 send may already have taken effect.
 
 Clients that wait for turn settlement must use the returned mode, not the
-requested mode. Only a queued `PROMPT` warrants waiting for a new turn to
-start before observing settlement. `STEER` can join an active turn; its
+requested mode. Only a queued `PROMPT` warrants waiting for new activity
+before observing settlement. `STEER` can join an active turn; its
 settlement semantics do not guarantee a newly idle recipient has picked it up.
 
 #### `message_delivered`: a UI acceptance receipt
@@ -3393,8 +3393,12 @@ regardless.
 `/exit` calls `Kill` synchronously (resumable — it never sets `closed_at`, the
 same `childScoped` rule as the `Kill` verb) and queues nothing, so the
 response's `message_id` is empty, exactly as for a claude abort. `/clear` and
-`/compact` do their side effects and fall through to the ordinary
-persist-and-deliver path, so their `message_id` names the queued row.
+`/compact` use the ordinary persist-and-deliver path, so their `message_id`
+names the queued row. Fundi `/clear` publishes `clearing` while it executes,
+then `idle` when it finishes, even on a command error. Neither transition is
+a model turn or a success receipt. A fundi compaction that reaches the summary
+attempt publishes `compacting`; a no-op before that attempt need not publish
+activity. Claude slash-command settlement depends on the child process's events.
 
 `/model` is an operator command: a child credential is refused
 (`permission_denied`), so an agent cannot move a conversation to another model.
@@ -3758,8 +3762,8 @@ injected messages. A Claude Code summary that capture stored as an ordinary
 row instead arrives as a `UserMessage` whose only non-reminder block is in
 `injected` with that kind (see "Injected text is split out").
 
-`AgentStatus.state` is one of the ten `protocol.Status` values: `spawning`, `idle`,
-`streaming`, `running`, `tool_running`, `compacting`, `batch_wait`, `blocked_ui`, `shutting_down`,
+`AgentStatus.state` is one of the `protocol.Status` values: `spawning`, `idle`,
+`streaming`, `running`, `tool_running`, `compacting`, `clearing`, `batch_wait`, `blocked_ui`, `shutting_down`,
 `exited`. It is a string rather than an enum so a new daemon status does not require
 regenerating every client.
 
@@ -4778,6 +4782,8 @@ and the daemon's lifecycle actions.
 | `streaming`           | `agent_end`                                                  | `idle`          |
 | `streaming` or `tool_running` or `idle` | `compaction_start` (push)                 | `compacting`    |
 | `compacting`          | `compaction_end` (pop)                                       | previous state  |
+| `idle`                | Fundi `clear_start`                                         | `clearing`      |
+| `clearing`            | Fundi `clear_end`                                           | `idle`          |
 | `streaming` or `tool_running` or `idle` | `batch_wait_start` (push)                 | `batch_wait`    |
 | `batch_wait`          | `batch_wait_end` (pop)                                       | previous state  |
 | any except `exited` and `shutting_down` | `Kill` or daemon shutdown starts           | `shutting_down` |

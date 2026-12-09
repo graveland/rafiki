@@ -577,6 +577,14 @@ class Client:
         floor = _latest_ordinal(self.get(child_id)) if req.mode == "SEND_MODE_PROMPT" else None
         response = self._call("Send", req, _gen.control_pb.SendResponse)
         effective_mode = response.effective_mode
+        # Generated JSON messages preserve the raw enum value. ProtoJSON
+        # permits numbers as well as names; bool is not an enum number.
+        if type(effective_mode) is int:
+            effective_mode = {
+                1: "SEND_MODE_PROMPT",
+                2: "SEND_MODE_STEER",
+                3: "SEND_MODE_ABORT",
+            }.get(effective_mode)
         if effective_mode not in ("SEND_MODE_PROMPT", "SEND_MODE_STEER", "SEND_MODE_ABORT"):
             raise ConnectError(
                 CODE_DATA_LOSS,

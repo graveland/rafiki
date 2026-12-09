@@ -24,6 +24,7 @@ package integration_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -205,7 +206,7 @@ func TestSlashClearAdoptsTheNewSessionID(t *testing.T) {
 	sendPrompt(t, client, child, "__claude_init:sess-1")
 	waitForChildSessionID(t, client, child, "sess-1", 30*time.Second)
 
-	sendPrompt(t, client, child, "/clear")
+	sendPromptRow(t, client, child, "/clear")
 	summary := waitForChildSessionID(t, client, child, "sess-1-cleared", 30*time.Second)
 
 	ck.Eq("sess-1-cleared", summary.GetSessionId(), "the /clear child did not adopt the new session id")
@@ -253,4 +254,26 @@ func assertSlashInboxCount(t *testing.T, child, text string, want int) {
 		`SELECT count(*) FROM conversations.agent_inbox WHERE child_id = $1 AND body = $2`, child, text).Scan(&count),
 		"count inbox rows for %s with body %q", child, text)
 	ck.Eq(want, count, "inbox rows for body %q", text)
+}
+
+// sdkSendAndWaitSlash exercises the installed SDK's public wait API over the
+// mounted UDS, with generated response types and the real event stream.
+func sdkSendAndWaitSlash(t *testing.T, py string, d *daemon, child, command string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	const driver = `
+import sys
+from rafiki import Client
+socket, child, command = sys.argv[1:]
+c = Client(socket)
+row = c.send(child, command)
+assert row, f"{command}: no queued inbox row"
+print(f"{command}: queued inbox row {row}", flush=True)
+assert c.wait([child], timeout=10) == {child: "idle"}
+`
+	proc := exec.CommandContext(ctx, py, "-B", "-c", driver, d.socketPath, child, command)
+	proc.Env = []string{"PYTHONPATH=" + filepath.Join(repoRoot, "sdk", "python"), "HOME=" + t.TempDir()}
+	out, err := proc.CombinedOutput()
+	assert.NewAborting(t).NoError(err, "Python send/wait for %s:\n%s", command, out)
 }

@@ -33,6 +33,8 @@ const subagentEventSource = string(inject.KindSubagent)
 // the provider Batch API, not finished — so the idle transition after
 // delivery must still fire the settle notification, and parent heartbeats
 // keep reporting elapsed time while it waits.
+// A queued /clear is observable activity, not a model turn: clearing must
+// not arm turn heartbeats, clear old results or wake the spawner on idle.
 func isWorkingStatus(s protocol.Status) bool {
 	switch s {
 	case protocol.StatusRunning, protocol.StatusStreaming, protocol.StatusToolRunning,

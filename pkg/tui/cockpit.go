@@ -4362,6 +4362,8 @@ func workingLabel(status string) string {
 		return "running tool…"
 	case "compacting":
 		return "compacting…"
+	case "clearing":
+		return "clearing…"
 	}
 	return "working…"
 }

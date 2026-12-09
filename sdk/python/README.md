@@ -460,6 +460,9 @@ Streaming calls retry too, with their delivery contracts spelled out:
 - After a queued prompt (`send()` with a user or script credential, or
   `spawn()` with a prompt), `settled()`/`wait()` require a busy status after
   the send before counting idle, so they do not count idle before pickup.
+  Queued fundi `/clear` reports command activity without a model turn; a
+  command's idle status is not proof of success. Use a bounded `wait(timeout=…)`
+  when waiting on Claude slash commands or a compaction that may be a no-op.
   Exited always settles. An empty inbox row ID (for example after a handled
   `/model` or `/exit`) does not arm a new-turn wait. The SDK uses the daemon's
   effective send mode: an agent send requested as `PROMPT` waits just like an

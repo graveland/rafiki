@@ -935,6 +935,7 @@ func waitHeadKind(t *testing.T, dsn, conversationID, kind string) convNode {
 // row the root, after which the next turn's request carries none of the earlier
 // text, while the full history still shows every prompt.
 func TestSlashCompactAndClearOnFundiChild(t *testing.T) {
+	py := sdkPython(t)
 	ck := assert.NewAborting(t)
 	dsn := os.Getenv("RAFIKI_TEST_DSN")
 	if dsn == "" {
@@ -963,13 +964,14 @@ func TestSlashCompactAndClearOnFundiChild(t *testing.T) {
 	convID := resumeConversationID(t, dsn, childID)
 
 	requestsBefore := seat.requestCount()
-	promptCompactionChild(t, d, childID, "c1", "/compact")
+	sdkSendAndWaitSlash(t, py, d, childID, "/compact")
 	waitRootKind(t, dsn, convID, "compaction_summary")
 	cs.waitBoundary(t)
 	ck.Eq(1, seat.compactionCount(), "/compact must make exactly one summary request:\n%s", seat.dump())
 	ck.Eq(requestsBefore+1, seat.requestCount(), "/compact must not run a turn:\n%s", seat.dump())
 
-	promptCompactionChild(t, d, childID, "c2", "/clear")
+	sdkSendAndWaitSlash(t, py, d, childID, "/clear")
+	ck.Eq(requestsBefore+1, seat.requestCount(), "/clear must not run a model turn")
 	clear := waitHeadKind(t, dsn, convID, "clear")
 	ck.Eq("clear", clear.Kind, "the head must be the clear row")
 	ck.Eq("", clear.ParentID, "the clear row is a root: it starts the new path (parent_id must be NULL)")

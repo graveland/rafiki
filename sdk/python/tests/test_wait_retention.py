@@ -105,6 +105,7 @@ def test_wait_reopens_from_last_event_when_reconciliation_is_not_terminal(monkey
     assert calls == ["GetChild", "StreamEvents", "GetChild", "StreamEvents"]
 
 
+@pytest.mark.parametrize("numeric", [False, True], ids=["enum-name", "enum-number"])
 @pytest.mark.parametrize(
     "request_mode, text, row_id, effective_mode, status_at_wait, expected_cursor, events",
     [
@@ -121,7 +122,7 @@ def test_wait_reopens_from_last_event_when_reconciliation_is_not_terminal(monkey
     ],
 )
 def test_wait_uses_effective_send_mode(
-    monkeypatch, request_mode, text, row_id, effective_mode, status_at_wait, expected_cursor, events
+    monkeypatch, numeric, request_mode, text, row_id, effective_mode, status_at_wait, expected_cursor, events
 ):
     headers = {EPOCH_HEADER: EPOCH}
     calls = []
@@ -146,7 +147,8 @@ def test_wait_uses_effective_send_mode(
             payload = json.loads(request.content)
             assert payload["mode"] == "SEND_MODE_" + request_mode
             assert payload["blocks"][0]["text"].get("text", "") == text
-            body = {"effectiveMode": "SEND_MODE_" + effective_mode}
+            wire_mode = {"PROMPT": 1, "STEER": 2, "ABORT": 3}[effective_mode] if numeric else "SEND_MODE_" + effective_mode
+            body = {"effectiveMode": wire_mode}
             if row_id:
                 body["messageId"] = row_id
             return httpx.Response(200, headers=headers, json=body)
@@ -172,6 +174,8 @@ def test_wait_uses_effective_send_mode(
         pytest.param({"effectiveMode": "SEND_MODE_UNSPECIFIED"}, id="unspecified"),
         pytest.param({"effectiveMode": "SEND_MODE_FUTURE"}, id="unknown-name"),
         pytest.param({"effectiveMode": 99}, id="unknown-number"),
+        pytest.param({"effectiveMode": 0}, id="unspecified-number"),
+        pytest.param({"effectiveMode": True}, id="not-an-enum-number"),
     ],
 )
 def test_send_rejects_invalid_effective_mode_without_retry(monkeypatch, mode_fields):
@@ -195,3 +199,49 @@ def test_send_rejects_invalid_effective_mode_without_retry(monkeypatch, mode_fie
     assert exc.value.code == "data_loss"
     assert exc.value.status == 200
     assert calls == ["GetChild", "Send"]
+
+
+@pytest.mark.parametrize("second_mode", ["prompt", "steer"])
+def test_nonqueued_send_preserves_previous_prompt_floor(monkeypatch, second_mode):
+    calls = []
+    headers = {EPOCH_HEADER: EPOCH}
+
+    def respond(request):
+        method = request.url.path.rsplit("/", 1)[-1]
+        calls.append(method)
+        if method == "GetChild":
+            ordinal = 5 if len(calls) == 1 else 9
+            return httpx.Response(200, headers=headers, json={"child": {
+                "childId": "c_x", "status": "idle", "latestOrdinal": ordinal,
+            }})
+        if method == "Send":
+            payload = json.loads(request.content)
+            if calls.count("Send") == 1:
+                assert payload["mode"] == "SEND_MODE_PROMPT"
+                body = {"messageId": "queued", "effectiveMode": "SEND_MODE_PROMPT"}
+            elif second_mode == "prompt":
+                assert payload["blocks"][0]["text"]["text"] == "/model claude-opus-4-6"
+                assert payload["mode"] == "SEND_MODE_PROMPT"
+                body = {"effectiveMode": "SEND_MODE_PROMPT"}
+            else:
+                assert payload["mode"] == "SEND_MODE_STEER"
+                body = {"messageId": "steered", "effectiveMode": "SEND_MODE_STEER"}
+            return httpx.Response(200, headers=headers, json=body)
+        assert method == "StreamEvents"
+        assert json.loads(request.content[5:])["cursor"]["ordinals"] == {"c_x": 5}
+        stream = b"".join(envelope({"childId": "c_x", "ordinal": ordinal, "agentStatus": {"state": status}})
+                          for ordinal, status in [(7, "working"), (8, "idle")])
+        return httpx.Response(200, headers=headers, content=stream)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as wire:
+        monkeypatch.setattr(httpx, "Client", lambda **options: wire)
+        client = Client("/tmp/rafiki-wait-test.sock", max_attempts=1)
+        assert client.send("c_x", "go") == "queued"
+        if second_mode == "prompt":
+            assert client.send("c_x", "/model claude-opus-4-6") == ""
+        else:
+            assert client.send("c_x", "another message", mode="steer") == "steered"
+        assert client.wait(["c_x"], timeout=1) == {"c_x": "idle"}
+    assert calls == ["GetChild", "Send"] + (["GetChild"] if second_mode == "prompt" else []) + [
+        "Send", "GetChild", "StreamEvents",
+    ]
