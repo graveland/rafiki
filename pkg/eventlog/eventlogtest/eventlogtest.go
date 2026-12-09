@@ -14,6 +14,9 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
 
 	"google.golang.org/protobuf/encoding/protojson"
 
@@ -30,6 +33,62 @@ func statusEvent(childID, state string) *rafikiv1.Event {
 
 func RunConformance(t *testing.T, mk func(*testing.T) (eventlog.Store, string)) {
 	ctx := context.Background()
+
+	t.Run("mixed references validate and isolate reads", func(t *testing.T) {
+		s, child := mk(t)
+		ref := eventlog.MessageRef{ConversationID: uuid.NewString(), NodeID: uuid.NewString()}
+		at := time.Unix(123, 987654321).UTC()
+		for _, bad := range []struct {
+			ref eventlog.MessageRef
+			typ string
+			at  time.Time
+		}{
+			{eventlog.MessageRef{ConversationID: "invalid", NodeID: ref.NodeID}, "user_message", at},
+			{eventlog.MessageRef{ConversationID: ref.ConversationID, NodeID: "invalid"}, "user_message", at},
+			{eventlog.MessageRef{}, "user_message", at},
+			{ref, "agent_status", at},
+			{ref, "assistant_message", time.Unix(253402300800, 0)},
+		} {
+			if _, err := s.AppendRef(ctx, child, bad.typ, bad.at, bad.ref); err == nil {
+				t.Fatalf("accepted invalid reference: %+v", bad)
+			}
+		}
+		if ord, err := s.Append(ctx, child, statusEvent(child, "before")); err != nil || ord != 0 {
+			t.Fatalf("first inline append = %d, %v", ord, err)
+		}
+		if ord, err := s.AppendRef(ctx, child, "user_message", at, ref); err != nil || ord != 1 {
+			t.Fatalf("reference append = %d, %v", ord, err)
+		}
+		if ord, err := s.Append(ctx, child, statusEvent(child, "after")); err != nil || ord != 2 {
+			t.Fatalf("last inline append = %d, %v", ord, err)
+		}
+		for range 2 {
+			rows, err := s.Read(ctx, child, -1, 3)
+			if err != nil || len(rows) != 3 {
+				t.Fatalf("Read = %+v, %v", rows, err)
+			}
+			for i, state := range []string{"before", "", "after"} {
+				r := rows[i]
+				if r.Ordinal != int32(i) {
+					t.Fatalf("ordinal at %d = %d", i, r.Ordinal)
+				}
+				if i == 1 {
+					if r.Ref == nil || *r.Ref != ref || r.Payload != nil || !r.RefTimestamp.Equal(at) || !r.CreatedAt.After(at) || r.Type != "user_message" {
+						t.Fatalf("reference record = %+v", r)
+					}
+					if _, err := r.Decode(); err == nil {
+						t.Fatal("reference decoded without a resolver")
+					}
+					r.Ref.NodeID = uuid.NewString()
+					continue
+				}
+				ev, err := r.Decode()
+				if err != nil || ev.GetAgentStatus().GetState() != state || r.Ref != nil {
+					t.Fatalf("inline record = %v, %v", ev, err)
+				}
+			}
+		}
+	})
 
 	t.Run("append assigns sequential ordinals from zero", func(t *testing.T) {
 		s, child := mk(t)

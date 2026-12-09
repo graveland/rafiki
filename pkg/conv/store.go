@@ -5,6 +5,7 @@ package conv
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -709,16 +710,28 @@ func (s *Store) node(ctx context.Context, convID, id string) (*Node, error) {
 // FetchNode reads a node by its owning conversation and ID, independent of the
 // current head, fork ancestry and cache. It returns nil if the node is absent.
 func (s *Store) FetchNode(ctx context.Context, convID, id string) (*Node, error) {
-	fetched, err := s.backend.Fetch(ctx, convID, []string{id})
+	fetched, failures, err := s.FetchNodes(ctx, convID, []string{id})
 	if err != nil {
-		return nil, fmt.Errorf("read node %s: %w", id, err)
+		return nil, err
 	}
+	return fetched[id], failures[id]
+}
+
+// FetchNodes reads exact nodes owned by convID in one backend call, bypassing
+// the cache and head. Absent nodes are omitted; decode failures are keyed by ID.
+func (s *Store) FetchNodes(ctx context.Context, convID string, ids []string) (map[string]*Node, FetchRowErrors, error) {
+	fetched, err := s.backend.Fetch(ctx, convID, ids)
+	var failures FetchRowErrors
+	if err != nil && !errors.As(err, &failures) {
+		return nil, nil, fmt.Errorf("read nodes in %s: %w", convID, err)
+	}
+	out := make(map[string]*Node, len(fetched))
 	for _, n := range fetched {
-		if n.ID == id && n.ConversationID == convID {
-			return n, nil
+		if n.ConversationID == convID {
+			out[n.ID] = n
 		}
 	}
-	return nil, nil
+	return out, failures, nil
 }
 
 // State returns the conversation's position, always from the backend and never

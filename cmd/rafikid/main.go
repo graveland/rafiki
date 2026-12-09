@@ -1059,8 +1059,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			}
 			face.Control.SetChildResolver(ctrl)
 			face.Control.SetEventSource(ctrl.nativeEventSource())
-			face.Control.SetLineage(ctrl)
-			face.Control.SetEventLog(ctrl.evlog)
+			ctrl.wireEventReplay(face.Control)
 			face.Control.SetInbox(ctrl.connectInbox())
 			face.Control.SetChildLister(ctrl)
 			face.Control.SetTaskLister(ctrl)

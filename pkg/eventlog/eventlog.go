@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -25,8 +26,11 @@ func (ref MessageRef) Validate(typ string, ts time.Time) error {
 	if typ != "user_message" && typ != "assistant_message" {
 		return fmt.Errorf("eventlog: unsupported reference event type %q", typ)
 	}
-	if ref.ConversationID == "" || ref.NodeID == "" {
-		return errors.New("eventlog: incomplete message reference")
+	for _, id := range []string{ref.ConversationID, ref.NodeID} {
+		u, err := uuid.Parse(id)
+		if err != nil || u.String() != id {
+			return errors.New("eventlog: message reference requires canonical UUIDs")
+		}
 	}
 	return timestamppb.New(ts).CheckValid()
 }

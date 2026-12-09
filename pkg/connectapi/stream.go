@@ -26,7 +26,15 @@ type EventSource interface {
 // MessageResolver rebuilds message events from a durable node identity. The
 // server's lineage provider may implement it alongside child admission.
 type MessageResolver interface {
-	Resolve(ctx context.Context, childID string, ref eventlog.MessageRef, ts time.Time, typ string) (*rafikiv1.Event, error)
+	// ResolveMessages receives only admitted reference records for one child
+	// and returns one result per record in the same order.
+	ResolveMessages(ctx context.Context, childID string, records []eventlog.Record) []MessageResolution
+}
+
+// MessageResolution is the event or error for a single reference.
+type MessageResolution struct {
+	Event *rafikiv1.Event
+	Err   error
 }
 
 // eventSink is the send half of the events stream, abstracted so an
@@ -178,7 +186,10 @@ func (s *Server) StreamEvents(
 	}
 
 	resolver, _ := ln.(MessageResolver)
-	d := &delivery{stream: sink, filter: filter, ln: ln, elog: s.eventLog(), resolver: resolver, owner: g, seen: map[string]int32{}}
+	d := &delivery{stream: sink, filter: filter, ln: ln, elog: s.eventLog(), resolver: resolver, seen: map[string]int32{}}
+	if filter.Subject.Scope == eventlog.ScopeAll {
+		d.owner = g
+	}
 
 	// 1. Replay, only if a cursor was supplied.
 	if c := req.Msg.GetCursor(); c != nil {
@@ -307,6 +318,21 @@ func (d *delivery) read(ctx context.Context, cid string, after, through int32, f
 		if err != nil {
 			return unmappedErr(err, "rpc", "StreamEvents", "phase", phase+" read", "childId", cid)
 		}
+		// Record admission once before loading any referenced content. Cursor
+		// keys are untrusted, and message events have no embedded lineage.
+		var refs []eventlog.Record
+		for _, rec := range recs {
+			if through != noBound && rec.Ordinal > through {
+				break
+			}
+			if rec.Ref != nil && (floor.IsZero() || !rec.CreatedAt.Before(floor)) &&
+				(len(d.filter.Types) == 0 || slices.Contains(d.filter.Types, rec.Type)) &&
+				d.filter.AdmitsChild(cid, d.ln) && (d.owner == nil || d.owner.Owns(cid)) {
+				refs = append(refs, rec)
+			}
+		}
+		var resolved []MessageResolution
+		nextRef := 0
 		for _, rec := range recs {
 			if through != noBound && rec.Ordinal > through {
 				return nil
@@ -323,13 +349,21 @@ func (d *delivery) read(ctx context.Context, cid string, after, through int32, f
 					return unmappedErr(err, "rpc", "StreamEvents", "phase", phase+" decode", "childId", cid, "ordinal", rec.Ordinal)
 				}
 			} else {
-				// Cursor keys are untrusted. A message has no embedded lineage,
-				// so filter and authorize before loading its transcript node.
-				if !d.filter.AdmitsChild(cid, d.ln) || (d.owner != nil && !d.owner.Owns(cid)) ||
-					(len(d.filter.Types) != 0 && !slices.Contains(d.filter.Types, rec.Type)) {
+				if nextRef == len(refs) || refs[nextRef].Ordinal != rec.Ordinal {
 					continue
 				}
-				ev, err = d.resolveMessage(ctx, cid, rec)
+				if nextRef == 0 && d.resolver != nil {
+					resolved = d.resolver.ResolveMessages(ctx, cid, refs)
+					if len(resolved) != len(refs) {
+						resolved = nil
+					}
+				}
+				result := MessageResolution{Err: errors.New("message resolver unavailable or returned wrong result count")}
+				if resolved != nil {
+					result = resolved[nextRef]
+				}
+				nextRef++
+				ev, err = replayMessage(cid, rec, result)
 				if err != nil {
 					return err
 				}
@@ -351,14 +385,10 @@ func (d *delivery) read(ctx context.Context, cid string, after, through int32, f
 	}
 }
 
-func (d *delivery) resolveMessage(ctx context.Context, cid string, rec eventlog.Record) (*rafikiv1.Event, error) {
-	var ev *rafikiv1.Event
-	err := errors.New("message resolver unavailable")
-	if d.resolver != nil {
-		ev, err = d.resolver.Resolve(ctx, cid, *rec.Ref, rec.RefTimestamp, rec.Type)
-		if err == nil && (ev == nil || eventlog.TypeName(ev) != rec.Type || ev.GetChildId() != cid) {
-			err = errors.New("message resolver returned an incompatible event")
-		}
+func replayMessage(cid string, rec eventlog.Record, result MessageResolution) (*rafikiv1.Event, error) {
+	ev, err := result.Event, result.Err
+	if err == nil && (ev == nil || eventlog.TypeName(ev) != rec.Type || ev.GetChildId() != cid) {
+		err = errors.New("message resolver returned an incompatible event")
 	}
 	if err != nil {
 		slog.Error("connectapi: resolve event message", "childId", cid, "ordinal", rec.Ordinal, "error", err)

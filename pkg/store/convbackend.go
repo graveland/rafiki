@@ -175,10 +175,18 @@ func (b *ConvBackend) Fetch(ctx context.Context, convID string, ids []string) ([
 	defer rows.Close()
 
 	byID := make(map[string]*conv.Node, len(ids))
+	var failures conv.FetchRowErrors
 	for rows.Next() {
 		n, err := scanNode(convID, rows)
 		if err != nil {
-			return nil, fmt.Errorf("conv backend: fetch %s: %w", convID, err)
+			if n == nil {
+				return nil, fmt.Errorf("conv backend: fetch %s: %w", convID, err)
+			}
+			if failures == nil {
+				failures = make(conv.FetchRowErrors)
+			}
+			failures[n.ID] = err
+			continue
 		}
 		byID[n.ID] = n
 	}
@@ -190,6 +198,9 @@ func (b *ConvBackend) Fetch(ctx context.Context, convID string, ids []string) ([
 		if n, ok := byID[id]; ok {
 			out = append(out, n)
 		}
+	}
+	if failures != nil {
+		return out, failures
 	}
 	return out, nil
 }
@@ -544,12 +555,12 @@ func scanNode(convID string, r rowScanner) (*conv.Node, error) {
 	n.Origin = conv.Origin(origin)
 	h, err := decodeHash(n.ID, hash)
 	if err != nil {
-		return nil, err
+		return &n, err
 	}
 	n.PathHash = h
 	message, err := msganthropic.Decode(role, content)
 	if err != nil {
-		return nil, fmt.Errorf("decode node %s: %w", n.ID, err)
+		return &n, fmt.Errorf("decode node %s: %w", n.ID, err)
 	}
 	n.Msg = message
 	n.Content = content

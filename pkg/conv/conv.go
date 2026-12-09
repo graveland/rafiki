@@ -27,6 +27,7 @@ package conv
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"time"
 
@@ -145,6 +146,15 @@ type Commit struct {
 	Finalize func(ctx context.Context, x TxExec) error
 }
 
+// FetchRowErrors reports individual rows that could not be decoded. Fetch
+// may return the remaining nodes with this error; other errors invalidate the
+// whole query. Exact replay can use the valid rows before the failing ordinal.
+type FetchRowErrors map[string]error
+
+func (e FetchRowErrors) Error() string {
+	return fmt.Sprintf("conv: could not decode %d fetched node(s)", len(e))
+}
+
 // Backend is the storage a Store sits in front of. Every method is
 // conversation-scoped, with one exception: the conversation's ForkFromID is a
 // legal foreign parent of its rows and a legal foreign DerivedFromID of its
@@ -161,6 +171,7 @@ type Backend interface {
 	// other id outside the conversation is ErrNotFound rather than a truncated
 	// chain.
 	Walk(ctx context.Context, convID, fromID string, crossRoots bool) ([]Ref, error)
+	// Fetch may return successful rows alongside a FetchRowErrors.
 	Fetch(ctx context.Context, convID string, ids []string) ([]*Node, error)
 	Lookup(ctx context.Context, convID string, hashes []convtree.Hash) (map[convtree.Hash]Ref, error)
 	Roots(ctx context.Context, convID string) ([]*Node, error)                                      // parent-less placed nodes, ordinal DESC

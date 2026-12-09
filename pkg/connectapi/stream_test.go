@@ -74,7 +74,7 @@ func statusEvent(childID, state string) *rafikiv1.Event {
 	}
 }
 
-func setupStreamServer(t *testing.T, ln eventlog.Lineage, elog eventlog.Store, src connectapi.EventSource) rafikiv1connect.ControlClient {
+func setupStreamServer(t *testing.T, ln eventlog.Lineage, elog eventlog.Store, src connectapi.EventSource, configure ...func(*connectapi.Server)) rafikiv1connect.ControlClient {
 	t.Helper()
 	s := connectapi.NewServer(nil)
 	s.SetChildResolver(fakeResolver{})
@@ -86,6 +86,10 @@ func setupStreamServer(t *testing.T, ln eventlog.Lineage, elog eventlog.Store, s
 	}
 	if src != nil {
 		s.SetEventSource(src)
+	}
+
+	for _, apply := range configure {
+		apply(s)
 	}
 
 	path, h := s.Routes()

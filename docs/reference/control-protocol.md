@@ -600,7 +600,9 @@ on top of that (`pkg/harness/claudecode`'s `<system-reminder>`). The split runs
 through ONE function, `eventconv.UserMessageFrom` (`pkg/eventconv/messages.go`),
 so a claude child's live `UserMessage` (`cmd/rafikid/capture_sink.go`), the
 `GetHistory` read (`pkg/connectapi/server.go`) and a fundi child's live event
-(`Emitter.publishUserRow`, `pkg/fundi/native.go`) cannot disagree.
+(`Emitter.publishUserRow`, `pkg/fundi/native.go`) use the same split. Live
+Claude capture uses the stored origin, just as history and reference replay
+do. Already stored inline events replay as written.
 
 **A mid-turn relay is the user's own text, split out of the block that carried
 it.** Claude Code appends a message the user sent while a turn was running to
@@ -4761,8 +4763,8 @@ not disable closed-child pruning or orphan expiry after `24h`. Replay returns
 only retained rows, subject to the cursor, time floor and filters.
 
 Eligible message events can be stored as references to committed conversation
-nodes. Replay resolves each admitted reference by its owning conversation and
-node ID, even if the node is off the current head. It uses the same `eventconv`
+nodes. Replay batches admitted references by owning conversation within each
+log page and retrieves nodes by ID, even if they are off the current head. It uses the same `eventconv`
 rendering as history, with the event log ordinal and the original event
 timestamp, stored separately with nanosecond precision. Replay floors and
 retention still use the log's append time (`created_at`). A missing node ends the stream
@@ -4770,9 +4772,12 @@ with an error identifying the child and ordinal. The live bus still sends
 the full event. Events without a reproducible committed node, linked Claude
 user events with an inbox `message_id`, and fundi assistant events with live
 cost and rendering semantics stay inline. Existing inline events are unchanged.
-Apply the schema migration before starting the new binary, and don't share the
-log with older daemon binaries once reference writes are enabled. The down
-migration refuses while any reference rows remain.
+Before enabling reference writes, stop or upgrade **every** older daemon
+reader sharing the log. Apply the schema migration before starting the new
+binary. There is no startup compatibility guard: an older daemon can start,
+but replay fails when it reaches a reference row because there is no inline
+payload. The down migration refuses while any reference rows remain. Do not
+restart older readers while those rows are still present.
 
 Scripts have no conversation transcript. Their event log is their output
 record and is kept in full, even after close. Conversation transcripts and

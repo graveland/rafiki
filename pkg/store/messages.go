@@ -39,7 +39,7 @@ func NewMessages(pool *pgxpool.Pool) *Messages { return &Messages{pool: pool} }
 // stored rows — not the head's path — are what it wants.
 func (m *Messages) LoadSince(ctx context.Context, conversationID string, since time.Time) ([]*conv.Node, error) {
 	rows, err := m.pool.Query(ctx, `
-		SELECT ordinal, role, content, coalesce(tool_use_ids, '{}'), coalesce(stop_reason, ''), kind, input_tokens, created_at, id::text
+		SELECT ordinal, role, content, coalesce(tool_use_ids, '{}'), coalesce(stop_reason, ''), kind, input_tokens, created_at, id::text, coalesce(origin, '')
 		  FROM conversations.conversation_message
 		 WHERE conversation_id = $1::uuid AND created_at >= $2 AND kind IS DISTINCT FROM $3
 		 ORDER BY ordinal`, conversationID, since, KindCompactionTail)
@@ -59,8 +59,9 @@ func scanMessages(conversationID string, rows pgx.Rows) ([]*conv.Node, error) {
 			role    string
 			content []byte
 			kind    *string
+			origin  string
 		)
-		if err := rows.Scan(&n.Ordinal, &role, &content, &n.ToolUseIDs, &n.StopReason, &kind, &n.InputTokens, &n.CreatedAt, &n.ID); err != nil {
+		if err := rows.Scan(&n.Ordinal, &role, &content, &n.ToolUseIDs, &n.StopReason, &kind, &n.InputTokens, &n.CreatedAt, &n.ID, &origin); err != nil {
 			return nil, fmt.Errorf("scan message: %w", err)
 		}
 		if kind != nil {
@@ -71,6 +72,7 @@ func scanMessages(conversationID string, rows pgx.Rows) ([]*conv.Node, error) {
 			return nil, fmt.Errorf("decode message %d: %w", n.Ordinal, err)
 		}
 		n.ConversationID = conversationID
+		n.Origin = conv.Origin(origin)
 		n.Msg = message
 		n.Content = content
 		out = append(out, &n)

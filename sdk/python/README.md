@@ -493,6 +493,12 @@ still shows such a branch as it happens, and a refetch drops it. Ordinals stay
 strictly increasing along the returned page. A conversation id the daemon does
 not hold is an error (`not_found`), never an empty page.
 
+For live Claude Code messages and replay reconstructed from the transcript,
+read `user_message.injected` for harness reminders and `user_message.content`
+for user text, including messages sent mid-turn that Claude relays with a tool
+result. This is the same split as `get_history`. Older inline replay events
+retain the payload originally written.
+
 ## Tests
 
 `make check` runs the Python SDK unit suite through `TestPythonSDKUnitTests`
