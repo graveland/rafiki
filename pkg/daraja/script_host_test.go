@@ -34,6 +34,7 @@ func TestScriptExitDoesNotRespawn(t *testing.T) {
 
 	deadline := time.After(10 * time.Second)
 	events, done := h.Events(), h.Done()
+	const wantStdout, wantStderr = "script-ran\n", "boom\n"
 	var stdout, stderr strings.Builder
 	var exits int
 	// Done means the host finished producing events, not that we consumed
@@ -42,13 +43,15 @@ func TestScriptExitDoesNotRespawn(t *testing.T) {
 		select {
 		case ev, ok := <-events:
 			c.True(ok, "event channel closed unexpectedly")
-			stdout.Write(ev.Stdout)
-			stderr.Write(ev.Stderr)
 			if ev.Exited != nil {
+				c.Eq(wantStdout, stdout.String(), "script stdout before Exited")
+				c.Eq(wantStderr, stderr.String(), "script stderr before Exited")
 				exits++
 				c.Eq(3, ev.Exited.ExitCode, "script exit code")
 				c.Empty(ev.Exited.Signal, "script exit signal")
 			}
+			stdout.Write(ev.Stdout)
+			stderr.Write(ev.Stderr)
 			c.Nil(ev.Restarted, "a script child was restarted")
 		case <-done:
 			done = nil
@@ -58,8 +61,8 @@ func TestScriptExitDoesNotRespawn(t *testing.T) {
 		}
 	}
 	c.Eq(1, exits, "script exit events")
-	c.Eq("script-ran\n", stdout.String(), "script stdout")
-	c.Eq("boom\n", stderr.String(), "script stderr")
+	c.Eq(wantStdout, stdout.String(), "script stdout")
+	c.Eq(wantStderr, stderr.String(), "script stderr")
 	c.False(h.Running(), "script host is still running")
 }
 
