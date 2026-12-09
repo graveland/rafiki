@@ -910,9 +910,10 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 
 		if !attempted {
 			// No compaction frames were emitted, so nothing else moves the
-			// child off idle. Bracket the command with maintenance so a
-			// queued-command waiter observes it, and report any error inside
-			// the bracket so it precedes the return to idle.
+			// child off idle. The command's work (a policy check and a
+			// history read) has already returned; emit the maintenance pair
+			// now so a queued-command waiter still observes a non-idle status,
+			// with any error reported between the two so it precedes idle.
 			e.fe.Emit(map[string]any{"type": "maintenance_start"})
 			defer e.fe.Emit(map[string]any{"type": "maintenance_end"})
 		}

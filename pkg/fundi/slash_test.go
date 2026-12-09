@@ -133,7 +133,10 @@ func TestSlashWithAttachmentsIsNotACommand(t *testing.T) {
 // /compact on a conversation with no compaction policy is reported, not silent.
 func TestSlashCompactWithoutPolicyEmitsAgentError(t *testing.T) {
 	c := assert.NewCollecting(t)
-	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, scriptedSender(t), nil)
+	sink := &recordingSink{}
+	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, scriptedSender(t), func(cfg *EngineConfig) {
+		cfg.NativeSink = sink
+	})
 	seedFourRows(t, eng)
 
 	eng.HandlePrompt("/compact")
@@ -141,9 +144,15 @@ func TestSlashCompactWithoutPolicyEmitsAgentError(t *testing.T) {
 
 	c.EqDeep([]string{"maintenance_start", "agent_error", "maintenance_end"}, slashActivityFrames(frameTypes(t, out.String())),
 		"disabled /compact must report its error before settling, with exactly one activity pair")
+	// The framed agent_error reaches only the child's stdout; a StreamEvents
+	// subscriber sees the failure only through the durable native error.
+	c.Require().Len(sink.events, 1, "one durable native error and nothing else")
+	c.Eq("agent_error", sink.events[0].GetError().GetCode())
+	c.Eq(llm.ErrCompactionDisabled.Error(), sink.events[0].GetError().GetMessage(),
+		"the durable error carries the framed message")
+	c.StrContains(out.String(), llm.ErrCompactionDisabled.Error())
 }
 
-// ctxBlockingSender holds every call until its context is cancelled.
 // The sender fails only when invoked, so this exercises an attempted summary,
 // not a policy/history early return. The mounted test exercises an HTTP error.
 func TestSlashCompactAttemptErrorPrecedesEnd(t *testing.T) {
@@ -157,6 +166,7 @@ func TestSlashCompactAttemptErrorPrecedesEnd(t *testing.T) {
 	c.StrContains(out.String(), "scripted turns exhausted")
 }
 
+// ctxBlockingSender holds every call until its context is cancelled.
 type ctxBlockingSender struct {
 	started chan struct{}
 	once    sync.Once
