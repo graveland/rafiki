@@ -232,11 +232,6 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	"Report":    ownerExempt,
 	"Receive":   ownerExempt,
 	"SetResult": ownerExempt,
-	// Note is exempt for the same reason plus one: a user credential never
-	// reaches it (the handler refuses it), and a child credential's reach is the
-	// READ boundary AuthorizeRead applies against the caller's own owner, so
-	// there is no second, handler-layer owner to check.
-	"Note": ownerExempt,
 
 	"ListModels":         ownerExempt,
 	"ListPresets":        ownerExempt,
@@ -379,7 +374,6 @@ var ownerExemptReasons = map[string]string{
 	"Report":    "identity-position verbs: a user credential names no child and the handler refuses by construction",
 	"Receive":   "identity-position verbs: a user credential names no child and the handler refuses by construction",
 	"SetResult": "identity-position verbs: a user credential names no child and the handler refuses by construction",
-	"Note":      "identity-position verbs: a user credential names no child and the handler refuses by construction",
 
 	"ListModels":         "read-only, non-scoped facts; no owner dimension (anyCaller)",
 	"ListPresets":        "read-only, non-scoped facts; no owner dimension (anyCaller)",

@@ -86,6 +86,7 @@ func TestSendRoutesPromptThroughInbox(t *testing.T) {
 	}))
 	c.Require().NoError(err, "Send")
 	c.NotEq("", resp.Msg.GetMessageId(), "SendResponse.MessageId is empty")
+	c.Eq(rafikiv1.SendMode_SEND_MODE_PROMPT, resp.Msg.GetEffectiveMode())
 	if acc.got.ChildID != "c_1" || acc.got.Mode != inbox.ModePrompt || acc.got.Text != "hello" {
 		t.Errorf("inbound = %+v, want child=c_1 mode=prompt text=hello", acc.got)
 	}
@@ -104,10 +105,11 @@ func TestSendMapsSteerAndAbort(t *testing.T) {
 		acc := &fakeAccepter{}
 		s := connectapi.NewServer(nil)
 		s.SetInbox(acc)
-		_, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{
+		resp, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{
 			ChildId: "c_1", Mode: tc.wire, Blocks: textBlocks("x"),
 		}))
 		c.Require().NoError(err, "Send(%v)", tc.wire)
+		c.Eq(tc.wire, resp.Msg.GetEffectiveMode())
 		c.Eq(tc.want, acc.got.Mode, "mode for %v = %v, want", tc.wire, acc.got.Mode)
 	}
 }

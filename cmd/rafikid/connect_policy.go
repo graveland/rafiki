@@ -187,12 +187,6 @@ var controlPolicyTable = map[string]controlPolicy{
 	"Report":    policyChildScoped,
 	"Receive":   policyChildScoped,
 	"SetResult": policyChildScoped,
-	// Note is the one script-adjacent verb addressed to ANOTHER agent: the gate
-	// admits the per-child secret, and the handler bounds the target by
-	// AuthorizeRead (the caller's subtree or its owner's agents), refusing the
-	// caller itself. A user credential is refused by the handler, not the gate:
-	// a note has no operator flavour, and an operator already has Send.
-	"Note": policyChildScoped,
 
 	// owner-scoped recall and memory: a child reads and writes its OWNER's
 	// rows, never admin — the fundi recall tools' surface.

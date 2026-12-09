@@ -876,17 +876,6 @@ func TestMCPFaceDescriptionsCarryTheBlueprintText(t *testing.T) {
 	// this paragraph is the face's only preset wording.
 	c.StrContains(spawnDesc, "preset", "agent_spawn: the preset paragraph is gone; the excision must cut only %q..%q", mcpSpawnNotifyStart, mcpSpawnKeepDoing)
 
-	// The override must EXIST, not merely be correct if present: the pairs loop
-	// below skips a name with no entry, so DELETING agent_note's override fails
-	// nothing while the tool ships with the bare fundi description on a surface
-	// whose callers are told the agents are daemon-managed processes. Fails if
-	// the map entry goes, or if it stops being composed from the blueprint plus
-	// the surface prefix.
-	noteDesc, overrideExists := mcpToolDescriptions["agent_note"]
-	c.Require().True(overrideExists, "agent_note: no override; the MCP surface ships the fundi description without the surface prefix")
-	c.StrContains(noteDesc, (tools.AgentNoteBlueprint{}).Description(), "agent_note: override no longer carries the blueprint's description; re-derive it instead of retyping")
-	c.StrContains(noteDesc, mcpSurfacePrefix, "agent_note: the surface prefix is gone")
-
 	pairs := map[string]tools.Tool{
 		"agent_send":          &tools.AgentSendBlueprint{},
 		"agent_kill":          &tools.AgentKillBlueprint{},
@@ -1029,7 +1018,6 @@ func TestChildTokenGetsTheUserToolSet(t *testing.T) {
 		"agent_kill",
 		"agent_list",
 		"agent_models",
-		"agent_note",
 		"agent_report",
 		"agent_result",
 		"agent_route",
@@ -1142,8 +1130,6 @@ func TestMCPEntitlementIsOneSpelling(t *testing.T) {
 // and agent_result — a child credential gets exactly what the Connect verbs
 // admit it, so the MCP face must offer them. The binding is per-child
 // (newParentReporter), so the tools report from the caller's own position.
-// agent_note rides the same binding rule and is listed here for the same
-// reason: it is child-only, and its sender is the caller's own child id.
 func TestMCPFaceChildCallerGetsParentTools(t *testing.T) {
 	c := assert.NewCollecting(t)
 	face, _ := mcpFaceFixture(t)
@@ -1153,7 +1139,7 @@ func TestMCPFaceChildCallerGetsParentTools(t *testing.T) {
 	}))
 
 	names := mcpToolNames(t, mcpConnect(t, face.getServer(child)))
-	for _, name := range []string{"agent_report", "agent_result", "agent_note"} {
+	for _, name := range []string{"agent_report", "agent_result"} {
 		c.Contains(names, name, "child caller's tool list is missing")
 	}
 }
@@ -1161,13 +1147,12 @@ func TestMCPFaceChildCallerGetsParentTools(t *testing.T) {
 // TestMCPFaceUserCallerHasNoParentTools pins the boundary: a user credential
 // has no position in the agent tree to report from, so Parent stays nil and
 // both blueprints decline — the same nil-means-decline rule the agent_*
-// spawner tools follow without a spawner. agent_note declines here too: a user
-// credential has no position to send FROM, and operators steer with agent_send.
+// spawner tools follow without a spawner.
 func TestMCPFaceUserCallerHasNoParentTools(t *testing.T) {
 	face, _ := mcpFaceFixture(t)
 
 	names := mcpToolNames(t, mcpConnect(t, face.getServer(mcpRequestFor("u-alice"))))
-	for _, name := range []string{"agent_report", "agent_result", "agent_note"} {
+	for _, name := range []string{"agent_report", "agent_result"} {
 		assert.NewCollecting(t).NotContains(names, name, "user credential unexpectedly exposes")
 	}
 }

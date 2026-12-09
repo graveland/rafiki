@@ -341,13 +341,6 @@ type RuntimeOptions struct {
 	// fundi` process, which has no parent to report to.
 	Parent tools.ParentReporter
 
-	// Notes, when non-nil, gives this child agent_note: a short non-steering
-	// note to a sibling, an agent its owner owns, or a descendant. Supplied by
-	// the daemon as a per-child adapter bound to this child's id; nil for the
-	// standalone `rafikid fundi` process, which has no controller and so no
-	// agent to note.
-	Notes tools.AgentNoter
-
 	// Schedules backs the four schedule tools; nil declines them.
 	Schedules tools.ScheduleManager
 
@@ -913,7 +906,6 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		ExecutorInstaller:  opts.ExecutorInstaller,
 		Executors:          opts.Executors,
 		Parent:             opts.Parent,
-		Notes:              opts.Notes,
 		Schedules:          opts.Schedules,
 		Quota:              opts.Quota,
 		Conversations:      opts.Conversations,

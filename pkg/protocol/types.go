@@ -52,9 +52,6 @@ const (
 	ErrChildNotFound = "child_not_found"
 	// ErrChildExited is returned when the child has already exited.
 	ErrChildExited = "child_exited"
-	// ErrNotePending is returned by Note when the same sender's previous note to
-	// that target is still undelivered: one pending note per (sender, target).
-	ErrNotePending = "note_pending"
 	// ErrChildInGrace is equivalent to ErrChildExited; explicit for clarity.
 	ErrChildInGrace = "child_in_grace"
 	// ErrChildShuttingDown is returned when stdin is closed during graceful shutdown.

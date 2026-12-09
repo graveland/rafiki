@@ -40,7 +40,8 @@ func (s *Server) Send(
 			errors.New("child_id is required"))
 	}
 	var mode inbox.Mode
-	switch req.Msg.GetMode() {
+	effectiveMode := req.Msg.GetMode()
+	switch effectiveMode {
 	case rafikiv1.SendMode_SEND_MODE_PROMPT:
 		mode = inbox.ModePrompt
 	case rafikiv1.SendMode_SEND_MODE_STEER:
@@ -65,6 +66,7 @@ func (s *Server) Send(
 		}
 		if asAgent {
 			mode = inbox.ModeSteer
+			effectiveMode = rafikiv1.SendMode_SEND_MODE_STEER
 		}
 	}
 	// ownerGuard: a non-admin user credential acts only on children it owns;
@@ -150,7 +152,9 @@ func (s *Server) Send(
 		}
 		return nil, ConnectErr(err)
 	}
-	return connect.NewResponse(&rafikiv1.SendResponse{MessageId: id, Steps: stepSummariesToWire(summaries)}), nil
+	return connect.NewResponse(&rafikiv1.SendResponse{
+		MessageId: id, Steps: stepSummariesToWire(summaries), EffectiveMode: effectiveMode,
+	}), nil
 }
 
 // ingestImageBox is Anthropic's useful image ceiling: larger images are

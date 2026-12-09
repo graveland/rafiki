@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -130,20 +131,22 @@ func waitForChildStatus(t *testing.T, client rafikiv1connect.ControlClient, chil
 	return nil
 }
 
-// sendSlashPrompt sends one prompt frame over Connect and returns the raw error
-// so a test can assert on the refusal instead of aborting on it.
-func sendSlashPrompt(t *testing.T, client rafikiv1connect.ControlClient, childID, text string) error {
+// sendHandledSlashPrompt checks the wire contract for a fully handled command.
+func sendHandledSlashPrompt(t *testing.T, client rafikiv1connect.ControlClient, childID, text string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_, err := client.Send(ctx, connect.NewRequest(&rafikiv1.SendRequest{
+	resp, err := client.Send(ctx, connect.NewRequest(&rafikiv1.SendRequest{
 		ChildId: childID,
 		Mode:    rafikiv1.SendMode_SEND_MODE_PROMPT,
 		Blocks: []*rafikiv1.ContentBlock{{
 			Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: text}},
 		}},
 	}))
-	return err
+	ck := assert.NewAborting(t)
+	ck.NoError(err, "Send(%q)", text)
+	ck.Eq(rafikiv1.SendMode_SEND_MODE_PROMPT, resp.Msg.GetEffectiveMode(), "handled command keeps PROMPT mode")
+	ck.Eq("", resp.Msg.GetMessageId(), "handled command has no inbox row id")
 }
 
 // TestSlashExitKillsTheChild: a `/exit` prompt sent through the Connect Send
@@ -160,12 +163,13 @@ func TestSlashExitKillsTheChild(t *testing.T) {
 	child := d.spawnChild(t)
 	client := d.control(t)
 
-	ck.NoError(sendSlashPrompt(t, client, child, "/exit"), "Send(/exit)")
+	sendHandledSlashPrompt(t, client, child, "/exit")
 
 	waitForChildStatus(t, client, child, string(protocol.StatusExited), 15*time.Second)
 
 	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
 	defer pool.Close()
+	assertSlashInboxCount(t, child, "/exit", 0)
 	var closedAt *time.Time
 	ck.NoError(pool.QueryRow(context.Background(),
 		`SELECT closed_at FROM conversations.child WHERE child_id = $1`, child).Scan(&closedAt),
@@ -252,4 +256,45 @@ assert statuses == [activity, "idle"], statuses
 	proc.Env = []string{"PYTHONPATH=" + filepath.Join(repoRoot, "sdk", "python"), "HOME=" + t.TempDir()}
 	out, err := proc.CombinedOutput()
 	assert.NewAborting(t).NoError(err, "Python send/wait for %s:\n%s", command, out)
+}
+
+func TestSlashModelRelaunchesWithoutQueuingPrompt(t *testing.T) {
+	t.Parallel()
+	ck := assert.NewAborting(t)
+	d, observations := claudeDeliveryDaemon(t, noRealProviderEnv()...)
+	client := d.control(t)
+	child := spawnClaudeChild(t, d)
+	first := waitFakeEvent(t, observations, "start", func(e fakeEvent) bool { return e.Event == "launch" })
+
+	// Establish a session through a genuine queued prompt and verify it is
+	// stored. The relaunch can requeue unfinished input, so match the slash
+	// command's own text rather than counting unrelated relaunch rows.
+	const prompt = "establish a session"
+	sendPromptRow(t, client, child, prompt)
+	session := "fake-session-" + strconv.Itoa(first.Pid)
+	waitForChildSessionID(t, client, child, session, 15*time.Second)
+	assertSlashInboxCount(t, child, prompt, 1)
+
+	const model = "claude-opus-4-6"
+	sendHandledSlashPrompt(t, client, child, "/model "+model)
+	second := waitFakeEvent(t, observations, "relaunch for /model", func(e fakeEvent) bool {
+		return e.Event == "launch" && e.Pid != first.Pid
+	})
+	ck.Eq(session, argvValue(second.Argv, "--resume"), "the relaunched fake resumes the same session")
+	ck.Eq(model, argvValue(second.Argv, "--model"), "the relaunched fake uses the requested model")
+	assertSlashInboxCount(t, child, "/model "+model, 0)
+}
+
+func assertSlashInboxCount(t *testing.T, child, text string, want int) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	defer pool.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var count int
+	ck.NoError(pool.QueryRow(ctx,
+		`SELECT count(*) FROM conversations.agent_inbox WHERE child_id = $1 AND body = $2`, child, text).Scan(&count),
+		"count inbox rows for %s with body %q", child, text)
+	ck.Eq(want, count, "inbox rows for body %q", text)
 }

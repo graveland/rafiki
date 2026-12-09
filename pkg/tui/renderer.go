@@ -51,7 +51,6 @@ var toolArgKeys = map[string][]string{
 	"agent_send":  {"agent", "message"},
 	"agent_view":  {"agent"},
 	"agent_kill":  {"agent"},
-	"agent_note":  {"agent"},
 }
 
 // maxToolArgWidth is the FLOOR for the inline argument summary, used when the

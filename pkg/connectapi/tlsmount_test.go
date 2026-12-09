@@ -103,8 +103,6 @@ func (l *identityLifecycle) SetRouting(context.Context, string, string) (string,
 	return "", nil
 }
 
-func (l *identityLifecycle) Note(context.Context, string, string, string) error { return nil }
-
 const mountTestToken = "s3cret-user-token"
 
 // setupTLSMount reproduces cmd/rafikid's remote surface: proxy.go composes the

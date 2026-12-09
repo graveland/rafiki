@@ -448,7 +448,7 @@ func TestOwnerScopedReadsListChildrenScope(t *testing.T) {
 func TestOwnerScopedReadsAndSendDoNotWidenLifecycleAuthority(t *testing.T) {
 	t.Parallel()
 	ck := assert.NewAborting(t)
-	d, dumps := agentNoteDaemon(t)
+	d, dumps := agentSendDaemon(t)
 	client := peerSendClient(d)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

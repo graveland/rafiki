@@ -102,7 +102,7 @@ var mcpToolNames = append(slices.Clone(mcpSharedToolNames), "memory_move_tree")
 // move. Reporting, notes, schedules and watches bind to a child caller.
 // Task tools are listed for both callers, but task_claim requires a child ID.
 var mcpChildToolNames = append(slices.Clone(mcpSharedToolNames),
-	"agent_report", "agent_result", "agent_note",
+	"agent_report", "agent_result",
 	"CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
 	"memory_watch", "memory_unwatch", "memory_watches")
 

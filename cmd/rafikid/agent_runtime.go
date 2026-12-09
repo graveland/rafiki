@@ -753,10 +753,6 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	// agent_result report from THIS child's position in the tree, through the
 	// same hub the Connect verbs run.
 	ro.Parent = newParentReporter(c, childID)
-	// agent_note is bound the same way, from the same side of the tree: the
-	// daemon supplies the SENDER, so the tool argument can only pick a
-	// recipient the sender is already allowed to read.
-	ro.Notes = newAgentNoter(c, childID)
 	// The schedule tools are bound to THIS child, the same per-child rule as
 	// Parent above: the tool methods take no child id. A DB-less daemon has no
 	// schedule store, so the four tools decline.

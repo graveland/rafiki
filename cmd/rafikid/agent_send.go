@@ -44,8 +44,9 @@ func (c *Controller) authorizeAgentSend(senderID, target string, mode inbox.Mode
 	return nil
 }
 
-// agentMessageText attributes the exact text, including any step output, to
-// the stored sender. Unnamed senders are attributed by id alone.
+// agentMessageText uses the stored sender in the header. The untrusted text,
+// including any step output, is copied apart from continuation indentation.
+// The plain-text frame is not proof of origin to a recipient.
 func (c *Controller) agentMessageText(senderID, text string) (string, error) {
 	row, _ := c.st.Get(senderID)
 	// Put the credential-bound ID first, outside the untrusted display name.
@@ -81,4 +82,31 @@ func agentHeaderName(name string) string {
 func isHeaderWord(r rune) bool {
 	// Modifier letters include punctuation lookalikes (e.g. U+02D0, ː).
 	return (unicode.IsLetter(r) && !unicode.Is(unicode.Lm, r)) || unicode.IsNumber(r)
+}
+
+// indentContinuationLines adds two spaces after LF, CRLF, or CR,
+// leaving each terminator exactly as it was written. The indentation
+// is written only when a continuation actually follows, so a fragment never
+// ends in whitespace that the sender did not type.
+func indentContinuationLines(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		b.WriteByte(c)
+		if i+1 >= len(s) {
+			break
+		}
+		switch c {
+		case '\n':
+			b.WriteString("  ")
+		case '\r':
+			// A CRLF's LF writes the indent for that line; a lone CR is its own
+			// line terminator and must be treated the same way.
+			if s[i+1] != '\n' {
+				b.WriteString("  ")
+			}
+		}
+	}
+	return b.String()
 }

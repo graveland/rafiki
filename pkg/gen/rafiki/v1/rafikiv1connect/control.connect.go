@@ -230,8 +230,6 @@ const (
 	ControlReceiveProcedure = "/rafiki.v1.Control/Receive"
 	// ControlSetResultProcedure is the fully-qualified name of the Control's SetResult RPC.
 	ControlSetResultProcedure = "/rafiki.v1.Control/SetResult"
-	// ControlNoteProcedure is the fully-qualified name of the Control's Note RPC.
-	ControlNoteProcedure = "/rafiki.v1.Control/Note"
 	// ControlResumeProcedure is the fully-qualified name of the Control's Resume RPC.
 	ControlResumeProcedure = "/rafiki.v1.Control/Resume"
 	// ControlCloseAllExitedProcedure is the fully-qualified name of the Control's CloseAllExited RPC.
@@ -441,10 +439,6 @@ type ControlClient interface {
 	Report(context.Context, *connect.Request[v1.ReportRequest]) (*connect.Response[v1.ReportResponse], error)
 	Receive(context.Context, *connect.Request[v1.ReceiveRequest]) (*connect.ServerStreamForClient[v1.ScriptMessage], error)
 	SetResult(context.Context, *connect.Request[v1.SetResultRequest]) (*connect.Response[v1.SetResultResponse], error)
-	// Note is a non-steering note to a readable agent of the same owner. It wakes
-	// an idle recipient, is held while the recipient is over budget, and is
-	// admitted to child credentials only. See NoteRequest.
-	Note(context.Context, *connect.Request[v1.NoteRequest]) (*connect.Response[v1.NoteResponse], error)
 	// ─── Control-plane RPCs ─────────────────────────────────────────────────
 	// The verb faces the framed protocol once served, moved over wholesale.
 	Resume(context.Context, *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error)
@@ -1055,12 +1049,6 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			connect.WithSchema(controlMethods.ByName("SetResult")),
 			connect.WithClientOptions(opts...),
 		),
-		note: connect.NewClient[v1.NoteRequest, v1.NoteResponse](
-			httpClient,
-			baseURL+ControlNoteProcedure,
-			connect.WithSchema(controlMethods.ByName("Note")),
-			connect.WithClientOptions(opts...),
-		),
 		resume: connect.NewClient[v1.ResumeRequest, v1.ResumeResponse](
 			httpClient,
 			baseURL+ControlResumeProcedure,
@@ -1412,7 +1400,6 @@ type controlClient struct {
 	report                   *connect.Client[v1.ReportRequest, v1.ReportResponse]
 	receive                  *connect.Client[v1.ReceiveRequest, v1.ScriptMessage]
 	setResult                *connect.Client[v1.SetResultRequest, v1.SetResultResponse]
-	note                     *connect.Client[v1.NoteRequest, v1.NoteResponse]
 	resume                   *connect.Client[v1.ResumeRequest, v1.ResumeResponse]
 	closeAllExited           *connect.Client[v1.CloseAllExitedRequest, v1.CloseAllExitedResponse]
 	setLabels                *connect.Client[v1.SetLabelsRequest, v1.SetLabelsResponse]
@@ -1898,11 +1885,6 @@ func (c *controlClient) SetResult(ctx context.Context, req *connect.Request[v1.S
 	return c.setResult.CallUnary(ctx, req)
 }
 
-// Note calls rafiki.v1.Control.Note.
-func (c *controlClient) Note(ctx context.Context, req *connect.Request[v1.NoteRequest]) (*connect.Response[v1.NoteResponse], error) {
-	return c.note.CallUnary(ctx, req)
-}
-
 // Resume calls rafiki.v1.Control.Resume.
 func (c *controlClient) Resume(ctx context.Context, req *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error) {
 	return c.resume.CallUnary(ctx, req)
@@ -2227,10 +2209,6 @@ type ControlHandler interface {
 	Report(context.Context, *connect.Request[v1.ReportRequest]) (*connect.Response[v1.ReportResponse], error)
 	Receive(context.Context, *connect.Request[v1.ReceiveRequest], *connect.ServerStream[v1.ScriptMessage]) error
 	SetResult(context.Context, *connect.Request[v1.SetResultRequest]) (*connect.Response[v1.SetResultResponse], error)
-	// Note is a non-steering note to a readable agent of the same owner. It wakes
-	// an idle recipient, is held while the recipient is over budget, and is
-	// admitted to child credentials only. See NoteRequest.
-	Note(context.Context, *connect.Request[v1.NoteRequest]) (*connect.Response[v1.NoteResponse], error)
 	// ─── Control-plane RPCs ─────────────────────────────────────────────────
 	// The verb faces the framed protocol once served, moved over wholesale.
 	Resume(context.Context, *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error)
@@ -2837,12 +2815,6 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		connect.WithSchema(controlMethods.ByName("SetResult")),
 		connect.WithHandlerOptions(opts...),
 	)
-	controlNoteHandler := connect.NewUnaryHandler(
-		ControlNoteProcedure,
-		svc.Note,
-		connect.WithSchema(controlMethods.ByName("Note")),
-		connect.WithHandlerOptions(opts...),
-	)
 	controlResumeHandler := connect.NewUnaryHandler(
 		ControlResumeProcedure,
 		svc.Resume,
@@ -3279,8 +3251,6 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlReceiveHandler.ServeHTTP(w, r)
 		case ControlSetResultProcedure:
 			controlSetResultHandler.ServeHTTP(w, r)
-		case ControlNoteProcedure:
-			controlNoteHandler.ServeHTTP(w, r)
 		case ControlResumeProcedure:
 			controlResumeHandler.ServeHTTP(w, r)
 		case ControlCloseAllExitedProcedure:
@@ -3726,10 +3696,6 @@ func (UnimplementedControlHandler) Receive(context.Context, *connect.Request[v1.
 
 func (UnimplementedControlHandler) SetResult(context.Context, *connect.Request[v1.SetResultRequest]) (*connect.Response[v1.SetResultResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.SetResult is not implemented"))
-}
-
-func (UnimplementedControlHandler) Note(context.Context, *connect.Request[v1.NoteRequest]) (*connect.Response[v1.NoteResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.Note is not implemented"))
 }
 
 func (UnimplementedControlHandler) Resume(context.Context, *connect.Request[v1.ResumeRequest]) (*connect.Response[v1.ResumeResponse], error) {

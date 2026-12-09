@@ -386,10 +386,6 @@ type ToolOpts struct {
 	// Parent, when non-nil, gives this caller agent_report and agent_result.
 	Parent ParentReporter
 
-	// Notes, when non-nil, gives this caller agent_note. Bound to ONE sender
-	// at construction, so a tool argument can only name the recipient.
-	Notes AgentNoter
-
 	// Schedules backs CronCreate/CronDelete/CronList/ScheduleWakeup, bound
 	// to this agent's own child id by the daemon. Nil declines all four.
 	Schedules ScheduleManager
