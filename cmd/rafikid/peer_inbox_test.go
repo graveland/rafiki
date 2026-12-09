@@ -10,13 +10,18 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/clock"
+	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/sched"
+	"go.graveland.dev/rafiki/pkg/server"
 )
 
 type peerTestStore struct {
@@ -337,4 +342,75 @@ func TestPeerDebitsOnlyTheRecordedStateAtDecision(t *testing.T) {
 			ck.Empty(h.pending(t))
 		})
 	}
+}
+
+func TestPeerAdmissionDistinguishesAuthorizedForeignFromLocalRecovery(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	pool := scratchPool(t)
+	ctrl := ownerReadBase(t)
+	ctrl.daemonID = "mine"
+	db := inboxdb.New(pool)
+	ctrl.inbox = ctrl.newInboxQueue(db)
+	f := clock.NewFakeClock(time.Unix(1000, 0))
+	ctrl.clk = f
+	ctrl.sched = sched.New(f, time.Second)
+	t.Cleanup(ctrl.sched.Stop)
+	ctrl.schedGate.open = true
+	add := func(id, owner, daemon string, status protocol.Status) {
+		ctrl.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, OwnerUserID: owner, Status: status,
+			Labels: map[string]string{"rafiki/daemon": daemon}})
+		_, err := pool.Exec(ctx, `INSERT INTO conversations.child (child_id,kind,status,spawned_at,daemon_id,labels)
+     VALUES($1,'claude',$2,now(),$3,jsonb_build_object('rafiki/daemon',$3::text))`, id, string(status), daemon)
+		ck.NoError(err)
+	}
+	add("foreign-same-owner", "u1", "theirs", protocol.StatusRunning)
+	add("foreign-other-owner", "u2", "theirs", protocol.StatusRunning)
+	add("local-recovering", "u1", "mine", protocol.StatusExited)
+	sp := newControllerSpawner(ctrl, "c_a")
+	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "foreign-same-owner", Message: "don't strand"})
+	requireAgentSendError(t, err, protocol.ErrUnavailable, "peer messages must be sent through the target's daemon")
+	api := &connectapi.Server{}
+	api.SetChildScopeSource(ctrl.childScopeFor)
+	api.SetInbox(connectAccepter{c: ctrl})
+	cctx := server.WithIdentity(ctx, &server.Identity{UserID: "u1", Via: server.ProvenanceChildToken, ChildID: "c_a"})
+	send := func(id string) (*connect.Response[rafikiv1.SendResponse], error) {
+		return api.Send(cctx, connect.NewRequest(&rafikiv1.SendRequest{ChildId: id, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT,
+			Blocks: []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: "keep"}}}},
+		}))
+	}
+	_, err = send("foreign-same-owner")
+	ck.Eq(connect.CodeUnavailable, connect.CodeOf(err))
+	_, err = send("foreign-other-owner")
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "routing diagnostic must follow authorization")
+	for _, id := range []string{"foreign-same-owner", "foreign-other-owner"} {
+		rows, err := db.Pending(ctx, id)
+		ck.NoError(err)
+		ck.Empty(rows)
+	}
+	ck.True(ctrl.spawnClaims.tryClaim("local-recovering"))
+	defer ctrl.spawnClaims.release("local-recovering")
+	resp, err := send("local-recovering")
+	ck.NoError(err, "active local claim must admit even with no mounted process")
+	id := resp.Msg.GetMessageId()
+	ck.NotEq("", id)
+	f.Advance(peerCeiling)
+	rows, err := db.Pending(ctx, "local-recovering")
+	ck.NoError(err)
+	ck.Len(rows, 1)
+	ck.Eq(id, rows[0].ID)
+	ck.Eq("c_a", rows[0].Key)
+	ctrl.st.SetStatus("local-recovering", protocol.StatusIdle)
+	writes := 0
+	ctrl.sendFrameFn = func(recipient string, _ json.RawMessage) error {
+		ck.Eq("local-recovering", recipient)
+		writes++
+		return nil
+	}
+	ctrl.recoverPeerInbox("local-recovering")
+	f.Advance(0)
+	ck.Eq(1, writes, "activation dispatches the accepted row")
+	rows, err = db.Pending(ctx, "local-recovering")
+	ck.NoError(err)
+	ck.Empty(rows)
 }
