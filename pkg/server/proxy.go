@@ -28,6 +28,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/claudethread"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/errclass"
+	"go.graveland.dev/rafiki/pkg/prefixpart"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/quota"
 	"go.graveland.dev/rafiki/pkg/rawtrace"
@@ -43,7 +44,7 @@ type proxyStore interface {
 	CompleteCapturedTurn(ctx context.Context, c capture.TurnCompletion) error
 	FailTurn(ctx context.Context, turnID string, createdAt time.Time, errMsg string) error
 	FailCompletedTurn(ctx context.Context, r capture.TurnResult, errMsg string) error
-	DecomposeRequest(ctx context.Context, convID, turnID string, createdAt time.Time, req *anthropicreq.Request, prefixHash, prevMessageID string) (headID string, err error)
+	DecomposeRequest(ctx context.Context, convID, turnID string, createdAt time.Time, prefixKey string, req *anthropicreq.Request, prevMessageID string) (headID string, err error)
 	RecordThread(ctx context.Context, session, convID, turnID string, createdAt time.Time, prevMessageID, ownMessageID string, isSubagent bool) error
 	ConversationTokens(ctx context.Context, convID string) ([]capture.ModelTokens, error)
 	MessagesSince(ctx context.Context, convID string, since time.Time) ([]*conv.Node, error)
@@ -903,6 +904,7 @@ type captureRef struct {
 	billing        claudethread.Billing
 	req            *anthropicreq.Request // the request as sent upstream, decoded ONCE (see beginCapture); nil when capture is off
 	prefixHash     string
+	prefixKey      string
 	recordRequests bool // per-session recording opt-in (X-Rafiki-Record-Requests)
 	threadID       string
 	// refused is non-empty when capture could not begin for a session request:
@@ -1580,7 +1582,7 @@ func (p *MessagesProxy) streamAndCapture(w http.ResponseWriter, r *http.Request,
 	}
 	if cerr := p.store.CompleteCapturedTurn(capCtx, capture.TurnCompletion{
 		TurnResult: result, Session: cr.session, PrevMessageID: cr.prevMessageID, OwnMessageID: ownMsg,
-		IsSubagent: cr.isSubagent, Req: cr.req, PrefixHash: cr.prefixHash, Canonical: canonical,
+		IsSubagent: cr.isSubagent, Req: cr.req, PrefixHash: cr.prefixHash, PrefixKey: cr.prefixKey, Canonical: canonical,
 	}); cerr != nil {
 		p.logger.WarnContext(r.Context(), "proxy capture: complete captured turn failed", "conversation", cr.convID, "error", cerr)
 		p.failCompletion(r, cr, result, ownMsg, cerr)
@@ -1639,7 +1641,7 @@ func (p *MessagesProxy) failCompletion(r *http.Request, cr captureRef, result ca
 	if terr := p.store.RecordThread(ctx, cr.session, cr.convID, cr.turnID, cr.createdAt, cr.prevMessageID, ownMsg, cr.isSubagent); terr != nil {
 		p.logger.WarnContext(ctx, "proxy capture: record thread failed", "conversation", cr.convID, "error", terr)
 	}
-	if _, derr := p.store.DecomposeRequest(ctx, cr.convID, cr.turnID, cr.createdAt, cr.req, cr.prefixHash, cr.prevMessageID); derr != nil {
+	if _, derr := p.store.DecomposeRequest(ctx, cr.convID, cr.turnID, cr.createdAt, cr.prefixKey, cr.req, cr.prevMessageID); derr != nil {
 		p.logger.WarnContext(ctx, "proxy capture: decompose request failed", "conversation", cr.convID, "error", derr)
 	}
 }
@@ -1688,7 +1690,7 @@ func (p *MessagesProxy) decomposeRequestCtx(ctx context.Context, cr captureRef) 
 	if !cr.on {
 		return nil
 	}
-	if _, derr := p.store.DecomposeRequest(ctx, cr.convID, cr.turnID, cr.createdAt, cr.req, cr.prefixHash, cr.prevMessageID); derr != nil {
+	if _, derr := p.store.DecomposeRequest(ctx, cr.convID, cr.turnID, cr.createdAt, cr.prefixKey, cr.req, cr.prevMessageID); derr != nil {
 		p.logger.WarnContext(ctx, "proxy capture: decompose request (failed turn) failed", "conversation", cr.convID, "error", derr)
 		return derr
 	}
@@ -2109,10 +2111,19 @@ func (p *MessagesProxy) beginCapture(r *http.Request, req *anthropicreq.Request,
 	// Request is no longer stored verbatim on the turn row — DecomposeRequest
 	// below covers it as conversation_message rows.
 	prefixHash := req.PrefixHash()
+	// EnvelopeAndBreakpoints caches the result on req for completion and fallback.
+	envelope, _, keyErr := req.EnvelopeAndBreakpoints()
+	var prefixKey string
+	if keyErr == nil {
+		prefixKey, keyErr = prefixpart.Key(envelope)
+	}
+	if keyErr != nil {
+		p.logger.WarnContext(r.Context(), "proxy capture: compute prefix key failed", "conversation", convID, "error", keyErr)
+	}
 	authorKind, turnSource := authorAttributionParsed(billing, hasBilling, source)
 	turnID, createdAt, err := p.store.InsertTurnIntent(r.Context(), capture.TurnIntent{
 		ID: mintedTurnID, ConversationID: convID, Ordinal: 0, Model: model,
-		Source: turnSource, AuthorUserID: ownerUserID, AuthorKind: authorKind, PrefixHash: prefixHash,
+		Source: turnSource, AuthorUserID: ownerUserID, AuthorKind: authorKind, PrefixHash: prefixHash, PrefixKey: prefixKey,
 	})
 	if err != nil {
 		p.logger.WarnContext(r.Context(), "proxy capture: insert-intent failed", "conversation", convID, "error", err)
@@ -2125,7 +2136,7 @@ func (p *MessagesProxy) beginCapture(r *http.Request, req *anthropicreq.Request,
 		convID: convID, turnID: turnID, createdAt: createdAt, on: true,
 		session: session, prevMessageID: prevMsg,
 		isSubagent: isSubagent, hasBilling: hasBilling, billing: billing,
-		req: req, prefixHash: prefixHash,
+		req: req, prefixHash: prefixHash, prefixKey: prefixKey,
 		recordRequests: r.Header.Get("X-Rafiki-Record-Requests") == "1",
 		threadID:       threadID, outcome: &captureOutcome{},
 	}

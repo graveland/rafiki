@@ -529,23 +529,23 @@ func TestCompleteCapturedTurnStoresPrefixOnlyWhenItChanged(t *testing.T) {
 
 	body1 := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
 	prefix1 := routing.PrefixHash(body1)
-	turn1, at1 := insertCompletionTurn(t, s, convID, "m", prefix1)
-	c.NoError(s.CompleteCapturedTurn(ctx, completion(t, turn1, at1, convID, session, "",
-		"msg_1", body1, prefix1, canonicalReply("msg_1", "ok"))), "turn 1")
+	turn1, at1 := insertPrefixTestTurn(t, s, convID, prefix1, keyOf(t, body1))
+	c.NoError(s.CompleteCapturedTurn(ctx, withCompletionPrefixKey(t, completion(t, turn1, at1, convID, session, "",
+		"msg_1", body1, prefix1, canonicalReply("msg_1", "ok")))), "turn 1")
 	c.NotEmpty(readCompletedTurn(t, ctx, pool, turn1).PrefixContent, "the first turn stores its prefix")
 
-	turn2, at2 := insertCompletionTurn(t, s, convID, "m", prefix1)
-	c.NoError(s.CompleteCapturedTurn(ctx, completion(t, turn2, at2, convID, session, "",
-		"msg_2", body1, prefix1, canonicalReply("msg_2", "second"))), "turn 2")
+	turn2, at2 := insertPrefixTestTurn(t, s, convID, prefix1, keyOf(t, body1))
+	c.NoError(s.CompleteCapturedTurn(ctx, withCompletionPrefixKey(t, completion(t, turn2, at2, convID, session, "",
+		"msg_2", body1, prefix1, canonicalReply("msg_2", "second")))), "turn 2")
 	row2 := readCompletedTurn(t, ctx, pool, turn2)
 	c.Eq("", row2.PrefixContent, "an unchanged prefix is not stored again")
 	c.Eq("[]", row2.CacheBreakpoints, "the markers are recorded on every turn")
 
 	body3 := []byte(`{"model":"m2","messages":[{"role":"user","content":"hi"}]}`)
 	prefix3 := routing.PrefixHash(body3)
-	turn3, at3 := insertCompletionTurn(t, s, convID, "m2", prefix3)
-	c.NoError(s.CompleteCapturedTurn(ctx, completion(t, turn3, at3, convID, session, "",
-		"msg_3", body3, prefix3, canonicalReply("msg_3", "third"))), "turn 3")
+	turn3, at3 := insertPrefixTestTurn(t, s, convID, prefix3, keyOf(t, body3))
+	c.NoError(s.CompleteCapturedTurn(ctx, withCompletionPrefixKey(t, completion(t, turn3, at3, convID, session, "",
+		"msg_3", body3, prefix3, canonicalReply("msg_3", "third")))), "turn 3")
 	c.NotEmpty(readCompletedTurn(t, ctx, pool, turn3).PrefixContent, "a changed prefix is stored")
 }
 
@@ -638,7 +638,7 @@ func TestFailedTurnWritesSkipACompletedTurn(t *testing.T) {
 	// body names a message the conversation does not hold, so an unguarded
 	// DecomposeRequest would append it and move the head.
 	fresh := []byte(`{"model":"m","messages":[{"role":"user","content":"never stored"}]}`)
-	head, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, reqOf(t, fresh), prefix, "")
+	head, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, "", reqOf(t, fresh), "")
 	c.NoError(err, "DecomposeRequest on a completed turn")
 	c.Eq(before.RequestHeadID, head, "it answers the head the completion recorded")
 	c.NoError(s.RecordThread(ctx, session, convID, turnID, createdAt, "", "msg_other", true),

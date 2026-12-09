@@ -484,8 +484,31 @@ The rows a request covered are the working path from its root through
 `request_head_id`, minus `[request_trim_from, request_trim_to)`. The exact wire
 body is not reproducible from them — the descriptor is best-effort, not a
 rebuild: consecutive user rows merge into one message, empty tool names are
-rewritten, and cache markers are added. `prefix_content` holds the envelope (the
-request minus `messages`), stored on change.
+rewritten, and cache markers are added.
+
+### Stored request prefixes
+
+`prefix_content` holds the request envelope (the request minus `messages`) on
+change. The comparison uses `prefix_key` from `pkg/prefixpart.Key`, which
+ignores `messages`, `diagnostics` (including `previous_message_id`), and Claude
+Code's `x-anthropic-billing-header:` text block in `system`. These fields are
+ignored only for comparison, not removed from a stored envelope. A missing key
+on either turn cannot establish equality. `prefix_hash` is still written by the
+same algorithm for continuity and the `ProviderGuard` cache-miss check.
+
+Keyed envelopes are encoded by `prefixpart.Split`: large values and literal
+objects bearing the reserved `$part` key become `{"$part":"<hex>"}` references.
+The referenced values live in `conversations.prefix_part`, shared across turns
+and conversations. One transaction inserts the parts and writes the turn's
+prefix. Readers of non-SQL-NULL `prefix_content` use `prefixpart.ExpandPrefix`
+with the row's `prefix_key IS NOT NULL` flag, so unkeyed envelopes (including
+JSON null) are not interpreted as references.
+
+Part addresses hash canonical input to JSONB, not necessarily the JSONB value
+read back. JSONB preserves numeric values but can rewrite their spelling, so a
+stored value may not hash back to its address. Splitting legacy JSONB during a
+backfill can produce duplicate parts under different addresses and can cause
+extra envelope storage when keys indicate drift at the backfill boundary.
 
 ## Reading
 

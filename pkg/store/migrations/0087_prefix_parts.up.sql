@@ -1,6 +1,7 @@
 -- Large values of a stored request envelope, stored once per distinct value
 -- and referenced from conversation_turn.prefix_content as {"$part": "<hex>"}.
--- hash is the sha256 of the value's canonical JSON (pkg/prefixpart).
+-- hash addresses canonical pre-JSONB input (pkg/prefixpart). The stored JSONB
+-- value can have a different numeric spelling and need not hash back to it.
 CREATE TABLE IF NOT EXISTS conversations.prefix_part (
     hash       BYTEA       PRIMARY KEY,
     content    JSONB       NOT NULL,

@@ -22,6 +22,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/convtree"
 	"go.graveland.dev/rafiki/pkg/harness/claudecode"
 	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/prefixpart"
 	"go.graveland.dev/rafiki/pkg/store"
 )
 
@@ -419,6 +420,7 @@ type TurnIntent struct {
 	AuthorUserID   string // conversations.users.id; empty → unattributed (SQL NULL)
 	AuthorKind     string // 'human' | 'agent' | 'system' (may be empty)
 	PrefixHash     string // sha256 of the static cache-prefix (request minus messages); see PrefixHash
+	PrefixKey      string // pkg/prefixpart.Key of the envelope; compared with the previous turn to decide whether to store prefix_content
 	Protocol       string // 'anthropic' (default when empty) | 'openai'; how to read the JSONB
 	RequestHeadID  string // conversation_message.id of the last path row the request covered; empty → NULL
 	TrimFrom       *int   // first path position a trim dropped; nil with TrimTo nil → nothing trimmed
@@ -449,12 +451,12 @@ func (s *CaptureStore) InsertTurnIntent(ctx context.Context, t TurnIntent) (turn
 		defer s.usageWrite(t.ConversationID)()
 	}
 	err = s.pool.QueryRow(ctx,
-		`INSERT INTO conversations.conversation_turn (id, conversation_id, ordinal, status, model, source, author_user_id, author_kind, prefix_hash, protocol, request_head_id, request_trim_from, request_trim_to, pinned_provider)
-		 VALUES (COALESCE($9::uuid, uuidv7()),$1,$2,'pending',$3,$4,$5::uuid,$6,$7,$8,$10::uuid,$11,$12,$13) RETURNING id::text, created_at`,
+		`INSERT INTO conversations.conversation_turn (id, conversation_id, ordinal, status, model, source, author_user_id, author_kind, prefix_hash, protocol, request_head_id, request_trim_from, request_trim_to, pinned_provider, prefix_key)
+		 VALUES (COALESCE($9::uuid, uuidv7()),$1,$2,'pending',$3,$4,$5::uuid,$6,$7,$8,$10::uuid,$11,$12,$13,$14) RETURNING id::text, created_at`,
 		t.ConversationID, t.Ordinal, nullify(t.Model),
 		nullify(t.Source), nullUUID(t.AuthorUserID), nullify(t.AuthorKind), nullify(t.PrefixHash), protocol,
 		nullUUID(t.ID), nullUUID(t.RequestHeadID), intPtrOrNil(t.TrimFrom), intPtrOrNil(t.TrimTo),
-		nullify(t.PinnedProvider)).Scan(&turnID, &createdAt)
+		nullify(t.PinnedProvider), nullify(t.PrefixKey)).Scan(&turnID, &createdAt)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -607,14 +609,14 @@ func (s *CaptureStore) FailTurn(ctx context.Context, turnID string, createdAt ti
 // clear root and names no usable id therefore attaches as a new root.
 //
 // Content is stored verbatim (conv.StorableJSON'd; empty content becomes JSON null).
-// Also stores prefix_content on this turn iff prefixHash differs from the
+// Also stores prefix_content on this turn when prefixKey is empty or differs from the
 // previous turn's, and records cache-breakpoints on the turn. A request that is
 // already decoded is passed in (pkg/anthropicreq), so this path never re-parses
 // the body. Returns the error for the caller to escalate (the proxy fails the
 // turn) and never alters req. It never panics on a request it cannot decode —
 // every accessor answers a zero result — but a NIL req is a caller bug and
 // dereferences it, so callers pass what Parse returned.
-func (s *CaptureStore) DecomposeRequest(ctx context.Context, convID, turnID string, createdAt time.Time, req *anthropicreq.Request, prefixHash, prevMessageID string) (string, error) {
+func (s *CaptureStore) DecomposeRequest(ctx context.Context, convID, turnID string, createdAt time.Time, prefixKey string, req *anthropicreq.Request, prevMessageID string) (string, error) {
 	msgs, err := requestMessages(req)
 	if err != nil {
 		return "", err
@@ -642,7 +644,7 @@ func (s *CaptureStore) DecomposeRequest(ctx context.Context, convID, turnID stri
 			return fmt.Errorf("decompose: %w", aerr)
 		}
 		head = h
-		return s.StoreTurnPrefix(ctx, convID, turnID, createdAt, req, prefixHash)
+		return s.StoreTurnPrefix(ctx, convID, turnID, createdAt, prefixKey, req)
 	})
 	if err != nil {
 		return "", err
@@ -976,13 +978,8 @@ func headText(content []byte) string {
 }
 
 // StoreTurnPrefix records a turn's cache_breakpoints (always) and its
-// prefix_content (only when the static prefix changed from the previous turn,
-// keyed by prefixHash — sparse, on-change). It does NOT touch
-// conversation_message rows, so it is the safe unit for the in-process (direct)
-// path: that path writes messages at conversation-history ordinals, which don't
-// align with DecomposeRequest's index-in-request ordinals once history is merged
-// or trimmed. Best-effort: returns an error for the caller to Warn; never panics.
-func (s *CaptureStore) StoreTurnPrefix(ctx context.Context, convID, turnID string, createdAt time.Time, req *anthropicreq.Request, prefixHash string) error {
+// prefix_content (on change by prefixKey). It does not touch message rows.
+func (s *CaptureStore) StoreTurnPrefix(ctx context.Context, convID, turnID string, createdAt time.Time, prefixKey string, req *anthropicreq.Request) error {
 	envelope, breakpoints, err := splitEnvelopeAndBreakpoints(req)
 	if err != nil {
 		return fmt.Errorf("store turn prefix: %w", err)
@@ -991,7 +988,7 @@ func (s *CaptureStore) StoreTurnPrefix(ctx context.Context, convID, turnID strin
 	if err := json.Unmarshal(breakpoints, &idx); err != nil {
 		return fmt.Errorf("store turn prefix: read breakpoints: %w", err)
 	}
-	return s.storeTurnPrefix(ctx, convID, turnID, createdAt, envelope, idx, prefixHash)
+	return s.storeTurnPrefix(ctx, convID, turnID, createdAt, envelope, idx, prefixKey)
 }
 
 // StoreTurnPrefixBreakpoints is StoreTurnPrefix with the cache breakpoints
@@ -1006,7 +1003,7 @@ func (s *CaptureStore) StoreTurnPrefix(ctx context.Context, convID, turnID strin
 // placed, none on any message), and nil records NULL (the provider does not
 // speak the Messages API, so no markers were ever sent). Those are different
 // claims and the column keeps them apart.
-func (s *CaptureStore) StoreTurnPrefixBreakpoints(ctx context.Context, convID, turnID string, createdAt time.Time, body []byte, breakpoints []int, prefixHash string) error {
+func (s *CaptureStore) StoreTurnPrefixBreakpoints(ctx context.Context, convID, turnID string, createdAt time.Time, prefixKey string, body []byte, breakpoints []int) error {
 	// An undecodable body reports through the splitter, exactly as it did when
 	// the splitter owned the decode.
 	req, _ := anthropicreq.Parse(body)
@@ -1014,14 +1011,14 @@ func (s *CaptureStore) StoreTurnPrefixBreakpoints(ctx context.Context, convID, t
 	if err != nil {
 		return fmt.Errorf("store turn prefix: %w", err)
 	}
-	return s.storeTurnPrefix(ctx, convID, turnID, createdAt, envelope, breakpoints, prefixHash)
+	return s.storeTurnPrefix(ctx, convID, turnID, createdAt, envelope, breakpoints, prefixKey)
 }
 
-// storeTurnPrefix writes a turn's already-split envelope and explicit
+// storeTurnPrefix writes a turn's envelope and explicit
 // breakpoints: the shared write path behind both public entry points. A nil
 // breakpoints slice records NULL, an empty one records [].
-func (s *CaptureStore) storeTurnPrefix(ctx context.Context, convID, turnID string, createdAt time.Time, envelope []byte, breakpoints []int, prefixHash string) error {
-	changed, err := s.prefixChanged(ctx, convID, createdAt, prefixHash)
+func (s *CaptureStore) storeTurnPrefix(ctx context.Context, convID, turnID string, createdAt time.Time, envelope []byte, breakpoints []int, prefixKey string) error {
+	changed, err := s.prefixChanged(ctx, convID, createdAt, prefixKey)
 	if err != nil {
 		return err
 	}
@@ -1035,13 +1032,29 @@ func (s *CaptureStore) storeTurnPrefix(ctx context.Context, convID, turnID strin
 	// cache_breakpoints is a per-request property (always recorded); prefix_content
 	// is stored only when the envelope changed from the previous turn.
 	if changed {
-		if _, err := s.pool.Exec(ctx,
+		stored, parts, err := prepareTurnPrefix(envelope, prefixKey)
+		if err != nil {
+			return err
+		}
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return fmt.Errorf("store turn prefix: begin: %w", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if err := prefixpart.StoreParts(ctx, tx, parts); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx,
 			`UPDATE conversations.conversation_turn SET prefix_content=$3, cache_breakpoints=$4
-			  WHERE id=$1::uuid AND created_at=$2`,
-			turnID, createdAt, conv.StorableJSON(envelope), bps); err != nil {
+              WHERE id=$1::uuid AND created_at=$2 AND prefix_key IS NOT DISTINCT FROM $5::text`,
+			turnID, createdAt, stored, bps, nullify(prefixKey))
+		if err != nil {
 			return fmt.Errorf("store turn prefix: prefix_content: %w", err)
 		}
-		return nil
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("store turn prefix: no matching turn with the supplied prefix key")
+		}
+		return tx.Commit(ctx)
 	}
 	if _, err := s.pool.Exec(ctx,
 		`UPDATE conversations.conversation_turn SET cache_breakpoints=$3 WHERE id=$1::uuid AND created_at=$2`,
@@ -1051,12 +1064,29 @@ func (s *CaptureStore) storeTurnPrefix(ctx context.Context, convID, turnID strin
 	return nil
 }
 
-// prefixChanged reports whether prefixHash differs from the most recent turn (by created_at)
-// strictly before createdAt in this conversation. First turn (no prior) → changed=true.
-func (s *CaptureStore) prefixChanged(ctx context.Context, convID string, createdAt time.Time, prefixHash string) (bool, error) {
+// prepareTurnPrefix keeps unkeyed envelopes raw, including JSON null. The
+// intent's key presence is the marker readers use to decode the stored value.
+func prepareTurnPrefix(envelope []byte, prefixKey string) ([]byte, []prefixpart.Part, error) {
+	envelope = conv.StorableJSON(envelope)
+	if prefixKey == "" {
+		return envelope, nil, nil
+	}
+	stored, parts, err := prefixpart.Split(envelope)
+	if err != nil {
+		return nil, nil, fmt.Errorf("store turn prefix: split envelope: %w", err)
+	}
+	return stored, parts, nil
+}
+
+// prefixChanged compares with the most recent turn strictly before createdAt.
+// A missing key on either turn cannot establish equality.
+func (s *CaptureStore) prefixChanged(ctx context.Context, convID string, createdAt time.Time, prefixKey string) (bool, error) {
+	if prefixKey == "" {
+		return true, nil
+	}
 	var prev string
 	err := s.pool.QueryRow(ctx,
-		`SELECT coalesce(prefix_hash,'') FROM conversations.conversation_turn
+		`SELECT coalesce(prefix_key,'') FROM conversations.conversation_turn
 		  WHERE conversation_id=$1 AND created_at < $2
 		  ORDER BY created_at DESC, id DESC LIMIT 1`, convID, createdAt).Scan(&prev)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1065,7 +1095,7 @@ func (s *CaptureStore) prefixChanged(ctx context.Context, convID string, created
 	if err != nil {
 		return false, err
 	}
-	return prev != prefixHash, nil
+	return prev != prefixKey, nil
 }
 
 // splitEnvelopeAndBreakpoints returns (request-minus-messages JSONB, cache_control breakpoint

@@ -26,6 +26,7 @@ import (
 	convpkg "go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/msg"
 	msganthropic "go.graveland.dev/rafiki/pkg/msg/anthropic"
+	"go.graveland.dev/rafiki/pkg/prefixpart"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/rawtrace"
 	"go.graveland.dev/rafiki/pkg/routing"
@@ -1590,10 +1591,25 @@ func (c *Client) beginTurn(ctx context.Context, meta SendMeta, req *msg.Request,
 		source = meta.OriginEntrypoint
 	}
 	prefixHash := nativePrefixHash(req)
+	// StoreTurnPrefixBreakpoints removes messages; Key ignores that field.
+	body, marshalErr := json.Marshal(struct {
+		prefixEnvelope
+		Messages []msg.Message `json:"messages"`
+	}{prefixEnvelope: nativePrefixEnvelope(req), Messages: []msg.Message{}})
+	var prefixKey string
+	if marshalErr != nil {
+		c.logger.Warn("capture: marshal turn prefix failed", "error", marshalErr)
+	} else {
+		var err error
+		prefixKey, err = prefixpart.Key(body)
+		if err != nil {
+			c.logger.Warn("capture: compute turn prefix key failed", "error", err)
+		}
+	}
 	turnID, createdAt, iErr := c.capture.InsertTurnIntent(ctx, capture.TurnIntent{
 		ConversationID: convID, Ordinal: meta.Ordinal, Model: req.Model,
 		Source: source, AuthorUserID: meta.AuthorUserID, AuthorKind: meta.AuthorKind,
-		PrefixHash: prefixHash, Protocol: string(store.ProtocolRafiki),
+		PrefixHash: prefixHash, PrefixKey: prefixKey, Protocol: string(store.ProtocolRafiki),
 		PinnedProvider: pin,
 		// The request body is not stored: the head names the rows it sent and
 		// the trim range names what it left out.
@@ -1603,20 +1619,12 @@ func (c *Client) beginTurn(ctx context.Context, meta SendMeta, req *msg.Request,
 		c.logger.Warn("capture: insert-intent failed (capturing disabled for this turn)", "error", iErr)
 		return turnRef{}
 	}
-	// Record prefix_content (on-change) + cache_breakpoints for parity with the
-	// proxy path — the message rows are written separately by Conversation, so
-	// only the turn's prefix metadata is stored here (StoreTurnPrefix, not the
-	// message-writing DecomposeRequest). The body is the envelope plus an empty
-	// messages array, so the shared splitter sees the same shape it strips for a
-	// real request; the breakpoints are the codec's placement, not re-derived
-	// from markers. Best-effort: never fails the turn.
-	if body, mErr := json.Marshal(struct {
-		prefixEnvelope
-		Messages []msg.Message `json:"messages"`
-	}{prefixEnvelope: nativePrefixEnvelope(req), Messages: []msg.Message{}}); mErr != nil {
-		c.logger.Warn("capture: marshal turn prefix failed", "error", mErr)
-	} else if err := c.capture.StoreTurnPrefixBreakpoints(ctx, convID, turnID, createdAt, body, c.breakpointMessages(req, primary), prefixHash); err != nil {
-		c.logger.Warn("capture: store turn prefix failed", "error", err)
+	// Native message rows are written by Conversation. Store only the prefix
+	// metadata here, with the breakpoints the codec places on the request.
+	if marshalErr == nil {
+		if err := c.capture.StoreTurnPrefixBreakpoints(ctx, convID, turnID, createdAt, prefixKey, body, c.breakpointMessages(req, primary)); err != nil {
+			c.logger.Warn("capture: store turn prefix failed", "error", err)
+		}
 	}
 	return turnRef{turnID: turnID, createdAt: createdAt, convID: convID, prefixHash: prefixHash, capturing: true}
 }

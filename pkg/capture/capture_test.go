@@ -296,7 +296,7 @@ func TestDecomposeRequest_MessagesAndPrefix(t *testing.T) {
 		ConversationID: convID, PrefixHash: routing.PrefixHash(req), Protocol: "anthropic"})
 	c.NoError(err, "InsertTurnIntent")
 
-	head, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, reqOf(t, req), routing.PrefixHash(req), "")
+	head, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, "", reqOf(t, req), "")
 	c.NoError(err, "DecomposeRequest")
 
 	// two message rows, the second hanging off the first, and the head is the
@@ -347,17 +347,17 @@ func TestDecomposeRequest_PrefixUnchangedIsNull(t *testing.T) {
 
 	req := []byte(`{"model":"claude","tools":[{"name":"T"}],"messages":[{"role":"user","content":"a"}]}`)
 	h := routing.PrefixHash(req)
-	t1, c1, err := s.InsertTurnIntent(ctx, TurnIntent{ConversationID: convID, PrefixHash: h})
+	t1, c1, err := s.InsertTurnIntent(ctx, TurnIntent{ConversationID: convID, PrefixHash: h, PrefixKey: keyOf(t, req)})
 	c.NoError(err, "InsertTurnIntent (t1)")
-	if _, err := s.DecomposeRequest(ctx, convID, t1, c1, reqOf(t, req), h, ""); err != nil {
+	if _, err := s.DecomposeRequest(ctx, convID, t1, c1, keyOf(t, req), reqOf(t, req), ""); err != nil {
 		t.Fatalf("DecomposeRequest (t1): %v", err)
 	}
 
-	// second turn, same prefix hash → prefix_content must be NULL
+	// second turn, same prefix key → prefix_content must be NULL
 	req2 := []byte(`{"model":"claude","tools":[{"name":"T"}],"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}]}`)
-	t2, c2, err := s.InsertTurnIntent(ctx, TurnIntent{ConversationID: convID, PrefixHash: h})
+	t2, c2, err := s.InsertTurnIntent(ctx, TurnIntent{ConversationID: convID, PrefixHash: h, PrefixKey: keyOf(t, req)})
 	c.NoError(err, "InsertTurnIntent (t2)")
-	if _, err := s.DecomposeRequest(ctx, convID, t2, c2, reqOf(t, req2), h, ""); err != nil {
+	if _, err := s.DecomposeRequest(ctx, convID, t2, c2, keyOf(t, req2), reqOf(t, req2), ""); err != nil {
 		t.Fatalf("DecomposeRequest (t2): %v", err)
 	}
 
@@ -365,7 +365,7 @@ func TestDecomposeRequest_PrefixUnchangedIsNull(t *testing.T) {
 	c.NoError(pool.QueryRow(ctx,
 		`SELECT prefix_content::text FROM conversations.conversation_turn WHERE id=$1 AND created_at=$2`, t2, c2).Scan(&pc), "read prefix_content")
 	if pc != nil {
-		t.Fatalf("prefix_content = %q, want NULL (prefix_hash unchanged from previous turn)", *pc)
+		t.Fatalf("prefix_content = %q, want NULL (prefix_key unchanged from previous turn)", *pc)
 	}
 }
 
@@ -413,7 +413,7 @@ func TestDecomposeRequest_NullEscapeInContent(t *testing.T) {
 	req := []byte(`{"model":"claude","messages":[{"role":"user","content":[{"type":"text","text":"before\u0000after"}]}]}`)
 	turnID, createdAt, err := s.InsertTurnIntent(ctx, TurnIntent{ConversationID: convID, PrefixHash: routing.PrefixHash(req)})
 	c.Require().NoError(err, "InsertTurnIntent with a \\u0000 in request")
-	if _, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, reqOf(t, req), routing.PrefixHash(req), ""); err != nil {
+	if _, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, "", reqOf(t, req), ""); err != nil {
 		t.Fatalf("DecomposeRequest with a \\u0000 in content should succeed, got: %v", err)
 	}
 
@@ -450,9 +450,9 @@ func TestDecomposeRequest_PrefixChangeReStores(t *testing.T) {
 	c.NotEq(hA, hC, "precondition: reqC must differ (new tool), got same hash")
 
 	decompose := func(req []byte, h string) (string, time.Time) {
-		id, ca, err := s.InsertTurnIntent(ctx, TurnIntent{ConversationID: convID, PrefixHash: h})
+		id, ca, err := s.InsertTurnIntent(ctx, TurnIntent{ConversationID: convID, PrefixHash: h, PrefixKey: keyOf(t, req)})
 		c.NoError(err, "InsertTurnIntent")
-		if _, err := s.DecomposeRequest(ctx, convID, id, ca, reqOf(t, req), h, ""); err != nil {
+		if _, err := s.DecomposeRequest(ctx, convID, id, ca, keyOf(t, req), reqOf(t, req), ""); err != nil {
 			t.Fatalf("DecomposeRequest: %v", err)
 		}
 		return id, ca
@@ -499,7 +499,7 @@ func TestDecomposeRequest_CrossTurnIdempotent(t *testing.T) {
 		h := routing.PrefixHash(req)
 		id, ca, err := s.InsertTurnIntent(ctx, TurnIntent{ConversationID: convID, PrefixHash: h})
 		c.NoError(err, "InsertTurnIntent")
-		if _, err := s.DecomposeRequest(ctx, convID, id, ca, reqOf(t, req), h, ""); err != nil {
+		if _, err := s.DecomposeRequest(ctx, convID, id, ca, "", reqOf(t, req), ""); err != nil {
 			t.Fatalf("DecomposeRequest: %v", err)
 		}
 	}
@@ -559,7 +559,7 @@ func runTurnFrom(t *testing.T, ctx context.Context, s *CaptureStore, convID stri
 	turnID, createdAt, err := s.InsertTurnIntent(ctx, TurnIntent{
 		ConversationID: convID, PrefixHash: h, Protocol: "anthropic"})
 	c.NoError(err, "InsertTurnIntent")
-	head, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, reqOf(t, req), h, prevMessageID)
+	head, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, "", reqOf(t, req), prevMessageID)
 	c.NoError(err, "DecomposeRequest")
 	c.NoError(s.CompleteTurn(ctx, TurnResult{
 		TurnID: turnID, CreatedAt: createdAt, Response: []byte(`{"content":[]}`),
@@ -897,7 +897,7 @@ func TestDecomposeRequest_CacheBreakpoints(t *testing.T) {
 	turnID, createdAt, err := s.InsertTurnIntent(ctx, TurnIntent{
 		ConversationID: convID, PrefixHash: routing.PrefixHash(req)})
 	c.NoError(err, "InsertTurnIntent")
-	if _, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, reqOf(t, req), routing.PrefixHash(req), ""); err != nil {
+	if _, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, "", reqOf(t, req), ""); err != nil {
 		t.Fatalf("DecomposeRequest: %v", err)
 	}
 
@@ -937,7 +937,7 @@ func TestAppendResponseMessage(t *testing.T) {
 	turnID, createdAt, err := s.InsertTurnIntent(ctx, TurnIntent{
 		ConversationID: convID, PrefixHash: routing.PrefixHash(req)})
 	c.NoError(err, "InsertTurnIntent")
-	head, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, reqOf(t, req), routing.PrefixHash(req), "")
+	head, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, "", reqOf(t, req), "")
 	c.NoError(err, "DecomposeRequest")
 
 	canonical := []byte(`{"id":"msg_hello","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn"}`)
@@ -1003,7 +1003,7 @@ func TestAppendResponseMessageFailsWhenTheTurnKeyMoved(t *testing.T) {
 	turnID, createdAt, err := s.InsertTurnIntent(ctx, TurnIntent{
 		ConversationID: convID, PrefixHash: routing.PrefixHash(req)})
 	c.NoError(err, "InsertTurnIntent")
-	head, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, reqOf(t, req), routing.PrefixHash(req), "")
+	head, err := s.DecomposeRequest(ctx, convID, turnID, createdAt, "", reqOf(t, req), "")
 	c.NoError(err, "DecomposeRequest")
 
 	// Move the turn's key out from under the caller's createdAt, which is what a
@@ -1244,7 +1244,7 @@ func TestRequestMessageReplayStaysLenient(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		_, err = s.DecomposeRequest(ctx, convID, id, at, reqOf(t, body), "h", "")
+		_, err = s.DecomposeRequest(ctx, convID, id, at, "", reqOf(t, body), "")
 		return err
 	}
 	if err := decompose(); err != nil {
@@ -1308,7 +1308,7 @@ func TestConcurrentThreadsDoNotShareATree(t *testing.T) {
 	for _, conv := range []string{root, branch} {
 		turnID, createdAt, err := s.InsertTurnIntent(ctx, TurnIntent{ConversationID: conv, Model: "m"})
 		ck.Require().NoError(err, "InsertTurnIntent")
-		if _, err := s.DecomposeRequest(ctx, conv, turnID, createdAt, reqOf(t, body), "h", ""); err != nil {
+		if _, err := s.DecomposeRequest(ctx, conv, turnID, createdAt, "", reqOf(t, body), ""); err != nil {
 			t.Fatalf("decompose %s: %v", conv, err)
 		}
 	}
@@ -1567,7 +1567,7 @@ func TestIndependentFoundingRequestLandsOnItsOwnBranch(t *testing.T) {
 	tMain, atMain, err := s.InsertTurnIntent(ctx, TurnIntent{ConversationID: root, Model: "m"})
 	c.Require().NoError(err, "InsertTurnIntent main")
 	c.Require().NoError(s.RecordThread(ctx, session, root, tMain, atMain, "", "msg_main", false), "RecordThread main")
-	mainHead, err := s.DecomposeRequest(ctx, root, tMain, atMain, reqOf(t, []byte(`{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]}`)), "h", "")
+	mainHead, err := s.DecomposeRequest(ctx, root, tMain, atMain, "", reqOf(t, []byte(`{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]}`)), "")
 	c.Require().NoError(err, "decompose main")
 	c.Require().NoError(s.AppendResponseMessage(ctx, root, tMain, atMain, mainHead, []byte(`{"id":"msg_main","role":"assistant","content":[]}`), 1, 1, "end_turn"), "append main response")
 
@@ -1588,7 +1588,7 @@ func TestIndependentFoundingRequestLandsOnItsOwnBranch(t *testing.T) {
 	// The probe's failing step, now green: the founding response appends on
 	// the BRANCH, under the branch's own tree, while the root row keeps its
 	// three nodes.
-	foundingHead, err := s.DecomposeRequest(ctx, branch, tF, atF, reqOf(t, []byte(`{"messages":[{"role":"user","content":"quick task"}]}`)), "h", "")
+	foundingHead, err := s.DecomposeRequest(ctx, branch, tF, atF, "", reqOf(t, []byte(`{"messages":[{"role":"user","content":"quick task"}]}`)), "")
 	c.Require().NoError(err, "decompose founding")
 	c.Require().NoError(s.AppendResponseMessage(ctx, branch, tF, atF, foundingHead, []byte(`{"id":"msg_sub1","role":"assistant","content":[]}`), 1, 1, "end_turn"), "append founding response")
 

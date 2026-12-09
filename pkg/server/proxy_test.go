@@ -49,6 +49,9 @@ func parsed(t *testing.T, body []byte) *anthropicreq.Request {
 type fakeProxyStore struct {
 	convTokens []capture.ModelTokens
 
+	lastIntentPrefixKey     string
+	lastCompletionPrefixKey string
+
 	intents              int
 	completes            int
 	fails                int
@@ -145,6 +148,7 @@ func (f *fakeProxyStore) InsertTurnIntent(ctx context.Context, t capture.TurnInt
 		return "", time.Time{}, f.intentErr
 	}
 	f.lastIntentModel = t.Model
+	f.lastIntentPrefixKey = t.PrefixKey
 	f.lastIntentSource = t.Source
 	f.lastIntentAuthorKind = t.AuthorKind
 	return "turn-1", time.Unix(0, 0), nil
@@ -164,12 +168,13 @@ func (f *fakeProxyStore) CompleteTurn(ctx context.Context, r capture.TurnResult)
 // methods still holds. Thread classification is best-effort there too, so its
 // error is dropped.
 func (f *fakeProxyStore) CompleteCapturedTurn(ctx context.Context, c capture.TurnCompletion) error {
+	f.lastCompletionPrefixKey = c.PrefixKey
 	f.calls = append(f.calls, "CompleteCapturedTurn")
 	if err := f.CompleteTurn(ctx, c.TurnResult); err != nil {
 		return err
 	}
 	_ = f.recordThread(ctx, c.Session, c.ConversationID, c.TurnID, c.CreatedAt, c.PrevMessageID, c.OwnMessageID, c.IsSubagent, false)
-	head, err := f.decomposeRequest(ctx, c.ConversationID, c.TurnID, c.CreatedAt, c.Req, c.PrefixHash, c.PrevMessageID, false)
+	head, err := f.decomposeRequest(ctx, c.ConversationID, c.TurnID, c.CreatedAt, c.Req, c.PrefixKey, c.PrevMessageID, false)
 	if err != nil {
 		return err
 	}
@@ -203,8 +208,8 @@ func (f *fakeProxyStore) FailCompletedTurn(ctx context.Context, r capture.TurnRe
 	return f.failCompletedErr
 }
 
-func (f *fakeProxyStore) DecomposeRequest(ctx context.Context, convID, turnID string, createdAt time.Time, req *anthropicreq.Request, prefixHash, prevMessageID string) (string, error) {
-	return f.decomposeRequest(ctx, convID, turnID, createdAt, req, prefixHash, prevMessageID, true)
+func (f *fakeProxyStore) DecomposeRequest(ctx context.Context, convID, turnID string, createdAt time.Time, prefixKey string, req *anthropicreq.Request, prevMessageID string) (string, error) {
+	return f.decomposeRequest(ctx, convID, turnID, createdAt, req, prefixKey, prevMessageID, true)
 }
 
 // decomposeRequest is DecomposeRequest with the call log made optional, so a
@@ -286,6 +291,8 @@ func TestMessagesProxyStreamsAndCaptures(t *testing.T) {
 		t.Errorf("captured stop=%q out=%d, want end_turn/9", fs.lastStop, fs.lastOut)
 	}
 	c.Eq("claude", fs.lastIntentModel, "captured intent model")
+	c.NotEmpty(fs.lastIntentPrefixKey, "intent records the comparison key")
+	c.Eq(fs.lastIntentPrefixKey, fs.lastCompletionPrefixKey, "completion reuses the intent key")
 	// No X-Rafiki-Source header → source defaults to "claude"; interactive proxy
 	// turns are human-authored.
 	if fs.lastIntentSource != "claude" || fs.lastIntentAuthorKind != "human" {

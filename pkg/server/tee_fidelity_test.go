@@ -290,7 +290,7 @@ func (f *recordingChatStore) FailTurn(_ context.Context, _ string, _ time.Time, 
 	return nil
 }
 
-func (f *recordingChatStore) DecomposeRequest(_ context.Context, _, _ string, _ time.Time, _ *anthropicreq.Request, _, _ string) (string, error) {
+func (f *recordingChatStore) DecomposeRequest(_ context.Context, _, _ string, _ time.Time, _ string, _ *anthropicreq.Request, _ string) (string, error) {
 	return "head-1", nil
 }
 

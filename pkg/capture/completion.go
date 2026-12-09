@@ -15,6 +15,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/anthropicreq"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/prefixpart"
 )
 
 // TurnCompletion is everything the proxy holds when a provider response has
@@ -27,6 +28,7 @@ type TurnCompletion struct {
 	IsSubagent    bool                  // cc_is_subagent
 	Req           *anthropicreq.Request // the request as sent upstream, decoded once
 	PrefixHash    string
+	PrefixKey     string
 	Canonical     []byte // the response's canonical JSON (its "content" array is stored)
 }
 
@@ -123,13 +125,21 @@ func (s *CaptureStore) CompleteCapturedTurn(ctx context.Context, c TurnCompletio
 				return fmt.Errorf("decompose: %w", err)
 			}
 		}
-		changed, err := s.prefixChanged(ctx, c.ConversationID, c.CreatedAt, c.PrefixHash)
+		changed, err := s.prefixChanged(ctx, c.ConversationID, c.CreatedAt, c.PrefixKey)
 		if err != nil {
 			return err
 		}
 		envelope, breakpoints, err := splitEnvelopeAndBreakpoints(c.Req)
 		if err != nil {
 			return fmt.Errorf("store turn prefix: %w", err)
+		}
+		var stored []byte
+		var parts []prefixpart.Part
+		if changed {
+			stored, parts, err = prepareTurnPrefix(envelope, c.PrefixKey)
+			if err != nil {
+				return err
+			}
 		}
 		var idx []int
 		if err := json.Unmarshal(breakpoints, &idx); err != nil {
@@ -167,6 +177,9 @@ func (s *CaptureStore) CompleteCapturedTurn(ctx context.Context, c TurnCompletio
 			if head == "" {
 				return fmt.Errorf("attach: append produced no head node")
 			}
+			if err := prefixpart.StoreParts(ctx, prefixpart.RowsExec(x.Exec), parts); err != nil {
+				return err
+			}
 			respOrd := res.Nodes[reqNodes].Ordinal
 			n, err := x.Exec(ctx, `UPDATE conversations.conversation_turn SET
         status='complete', error=NULL, response=$3, stop_reason=$4, upstream=$5,
@@ -175,11 +188,12 @@ func (s *CaptureStore) CompleteCapturedTurn(ctx context.Context, c TurnCompletio
         response_message_id=NULLIF($13,''), thread_id=$14::uuid,
         request_head_id=$15::uuid, response_ordinal=$16,
         prefix_content=CASE WHEN $17 THEN $18::jsonb ELSE prefix_content END, cache_breakpoints=$19
-    WHERE id=$1::uuid AND created_at=$2 AND status <> 'complete' AND conversation_id=$20::uuid`,
+    WHERE id=$1::uuid AND created_at=$2 AND status <> 'complete' AND conversation_id=$20::uuid
+      AND prefix_key IS NOT DISTINCT FROM $21::text`,
 				c.TurnID, c.CreatedAt, nullifyBytes(conv.StorableJSON(c.Response)), nullify(c.StopReason), nullify(c.Upstream),
 				c.InputTokens, c.OutputTokens, c.CacheReadTokens, c.CacheCreationTokens, c.LatencyMS, c.Model,
 				nullify(c.ServedProvider), chainKey, nullUUID(threadID), head, respOrd, changed,
-				conv.StorableJSON(envelope), bps, c.ConversationID)
+				stored, bps, c.ConversationID, nullify(c.PrefixKey))
 			if err != nil {
 				return err
 			}
