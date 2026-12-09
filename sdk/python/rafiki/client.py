@@ -569,7 +569,8 @@ class Client:
         text and no attachments, on an established, tracked session. Its row
         ID is not completion. If abort or child exit retires a clear without a matched reset, the
         child stream can report claude_clear_outcome_unknown; no receipt is
-        synthesized, and a real echo receipt remains valid.
+        synthesized, and a real echo receipt remains valid. A concurrent
+        second local Claude abort is refused while the first owns recovery.
         ``attachments`` are extra blocks
         beside the text, each ``{"image": {"mediaType": ..., "data": bytes}}``
         or a generated ContentBlock."""

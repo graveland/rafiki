@@ -3,6 +3,9 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
+
 	"context"
 	"errors"
 	"io"
@@ -211,4 +214,61 @@ func installClearRunner(t *testing.T, c *Controller, r *clearBlockedInput) *chil
 	c.cm.Add(id, ch)
 	t.Cleanup(func() { _ = r.Terminate(); _, _ = ch.Shutdown(time.Second, time.Second); c.cm.Remove(id) })
 	return ch
+}
+
+// The actual managed subprocess sees two stdin writes for the very same
+// pending row. Only the first MarkConsumed is fault-injected; the real
+// translator/metadata hook must accept A -> B -> C and receipt R once.
+func TestClaudeClearConsumeFailureAllowsTwoResets(t *testing.T) {
+	for _, order := range []string{"before", "after"} {
+		t.Run(order, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			c := newTestController(t)
+			log := eventlog.NewMemory()
+			c.evlog = log
+			input := &clearConsumeFailure{Store: inbox.NewMemory()}
+			c.inbox = c.newInboxQueue(input)
+			gate := filepath.Join(t.TempDir(), "release")
+			id := spawnTestChild(t, c, map[string]string{"FAKE_CLAUDE_EARLY_INIT": "1", "FAKE_CLAUDE_CLEAR_GATE": gate, "FAKE_CLAUDE_CLEAR_ECHO_ORDER": order})
+			awaitWithin(t, 5*time.Second, "initial token", func() bool { return mustSnapshot(t, c, id).SessionID == "early-accepted" })
+			row, err := c.inbox.Accept(t.Context(), inbox.Inbound{ChildID: id, Text: "/clear", Mode: inbox.ModePrompt})
+			ck.NoError(err)
+			input.fail = true
+			ck.ErrorIs(c.inbox.Deliver(t.Context(), id, ""), errClearConsume)
+			ck.NoError(c.inbox.Deliver(t.Context(), id, ""))
+			ck.NoError(os.WriteFile(gate, nil, 0o600))
+			want := "early-accepted-cleared-cleared"
+			awaitWithin(t, 3*time.Second, "both resets must adopt successive tokens", func() bool {
+				return mustSnapshot(t, c, id).SessionID == want || mustSnapshot(t, c, id).Status == protocol.StatusExited
+			})
+			ck.Eq(want, mustSnapshot(t, c, id).SessionID, "both resets must adopt successive tokens")
+			ck.Eq("", mustSnapshot(t, c, id).Labels["rafiki/session-error"])
+			events, err := log.Read(t.Context(), id, -1, 100)
+			ck.NoError(err)
+			seen := 0
+			for _, rec := range events {
+				ev, err := rec.Decode()
+				ck.NoError(err)
+				if ev.GetMessageDelivered().GetMessageId() == row {
+					seen++
+				}
+			}
+			ck.Eq(1, seen, "two commands, one row receipt")
+		})
+	}
+}
+
+var errClearConsume = errors.New("injected consume failure")
+
+type clearConsumeFailure struct {
+	inbox.Store
+	fail bool
+}
+
+func (s *clearConsumeFailure) MarkConsumed(ctx context.Context, ids []string) error {
+	if s.fail {
+		s.fail = false
+		return errClearConsume
+	}
+	return s.Store.MarkConsumed(ctx, ids)
 }

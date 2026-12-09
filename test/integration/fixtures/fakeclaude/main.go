@@ -265,7 +265,7 @@ func (f *fixture) readLineLoop() {
 		if mode := os.Getenv("FAKE_CLAUDE_ABORT_CLEAR"); mode != "" && text == "/clear" {
 			// Observe the actual stdin command. The selected mode controls
 			// what evidence arrives before abort or exit.
-			if mode != "unechoed" {
+			if mode != "unechoed" && mode != "exit-unechoed" {
 				f.writeEcho(accepted{uuid: in.UUID, text: text, content: in.Message.Content})
 			}
 			if mode == "reset" {

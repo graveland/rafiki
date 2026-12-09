@@ -5221,15 +5221,25 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	// the restart), so the undelivered messages are taken now. A failed restart
 	// still resends them: the process state is unknown, and a duplicate is
 	// better than a message the user believes arrived.
-	lost := c.claudeDeliveries.retireOutstanding(childID)
-	_, err = c.darajaPool.Restart(context.Background(), childID, spec, 3*time.Second)
-	c.reportInterruptedClaudeClears(childID, lost.uncertainClears, "abort")
-	c.resendUndelivered(childID, lost.messages)
+	err = c.restartAfterClaudeRetirement(childID, func() error {
+		_, err := c.darajaPool.Restart(context.Background(), childID, spec, 3*time.Second)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("claude abort restart: %w", err)
 	}
 	c.publishRelaunchWarnings(childID, warnings)
 	return nil
+}
+
+// Retire before the RPC can start the successor. The diagnostic is about
+// retiring the delivery, not whether the restart succeeded or stopped Claude.
+func (c *Controller) restartAfterClaudeRetirement(childID string, restart func() error) error {
+	lost := c.claudeDeliveries.retireOutstanding(childID)
+	c.reportInterruptedClaudeClears(childID, lost.uncertainClears, "retirement during abort")
+	err := restart()
+	c.resendUndelivered(childID, lost.messages)
+	return err
 }
 
 // Background relaunches and aborts have no Resume response. Publish the same

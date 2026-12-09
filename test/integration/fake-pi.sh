@@ -121,6 +121,15 @@ while IFS= read -r line; do
       ;;
     '{"type":"user"'*'"content":"/clear"'*)
       uuid=$(printf '%s' "$line" | sed -E 's/.*"uuid":"([^"]+)".*/\1/')
+      if [ -n "$FAKE_CLAUDE_CLEAR_GATE" ]; then
+        for ((n=0; n<400; n++)); do
+          [ ! -f "$FAKE_CLAUDE_CLEAR_GATE" ] || break
+          sleep 0.025
+        done
+      fi
+      if [ "$FAKE_CLAUDE_CLEAR_ECHO_ORDER" = "before" ]; then
+        printf '{"type":"user","isReplay":true,"uuid":"%s","session_id":"%s"}\n' "$uuid" "$SESSION_ID"
+      fi
       if [ -n "$FAKE_CLAUDE_BUSY_ECHO_CAPTURE" ]; then
         # The earlier turn settles before reset. Replace only the input UUID
         # and the old session id to join the captured frame sequences.
@@ -142,6 +151,9 @@ while IFS= read -r line; do
           printf '{"type":"assistant","session_id":"%s","message":{"content":[{"type":"text","text":"interposed"}]}}\n' "$old"
         fi
         printf '{"type":"system","subtype":"init","session_id":"%s","model":"claude-test"}\n' "$SESSION_ID"
+        if [ "$FAKE_CLAUDE_CLEAR_ECHO_ORDER" = "after" ]; then
+          printf '{"type":"user","isReplay":true,"uuid":"%s","session_id":"%s"}\n' "$uuid" "$SESSION_ID"
+        fi
         printf '{"type":"result","subtype":"success","session_id":"%s","num_turns":0,"result":""}\n' "$SESSION_ID"
       fi
       ;;

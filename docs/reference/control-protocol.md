@@ -451,7 +451,11 @@ reset is not included in an abort resend and earns no synthetic receipt. On
 abort or ordinary child exit the daemon reports `claude_clear_outcome_unknown`,
 saying execution is unknown and the command was not replayed. This can follow
 a genuine acceptance echo and does not revoke that receipt. A matched reset
-removes its candidate; absence of this diagnostic is not proof of completion.
+removes only its UUID candidate; a consume-mark failure can cause the same
+inbox row to be delivered again with a distinct UUID and its own reset.
+The tracked launch receipts the row once, not once per UUID. An unresolved
+write can still be diagnosed, even if another write of the row reset. Absence
+of this diagnostic is not proof of completion.
 The daemon does not clear the capture marker on retirement.
 
 The row ID is in the `ErrorEvent.message` text, not a structured field. An
@@ -3453,7 +3457,14 @@ old cost delta from `TurnEnd` accounting. This does not discard usage already
 recorded by proxy capture. Neither recorded clear sequence shows a late result
 in this window.
 
-Abort and `/clear` are not atomic. Hosted abort has two overlap cases:
+A concurrent second local Claude abort while the first owns the abort carry
+returns `InvalidArgument` (`Claude abort already in progress`); it does not
+signal the process or displace the first carry.
+
+Abort and `/clear` are not atomic. Hosted abort reports retired unmatched clear
+candidates **before** calling Restart so they cannot settle the replacement's
+turn display. The error describes retirement, not whether Restart succeeded.
+Hosted abort has two overlap cases:
 
 - If the old process's reset is claimed before abort snapshots session A,
   but its witnessed init B arrives afterward, the daemon can record B while
@@ -3462,6 +3473,14 @@ Abort and `/clear` are not atomic. Hosted abort has two overlap cases:
 - If abort retires the delivery UUID before the old process emits the reset,
   the reset cannot authorize init B. The child can end with
   `rafiki/session-error` and A still recorded.
+
+Concurrent hosted stdin is not fenced against Restart. The wrapper and host
+launch digest survive in-place restart; the pipe may have queued bytes and
+`Host.WriteStdin` snapshots a process stdin separately from Restart. A clear
+registered after the abort drains the registry can hit the dying process or
+the replacement; an unresolved candidate can be diagnosed only on a later
+retirement. Do not send while a hosted restart is in progress; this is not a
+byte-level subprocess boundary.
 
 A normally drained local abort applies old stdout (including metadata hooks)
 before `Resume` reads the recorded token. If a reap is abandoned, a callback

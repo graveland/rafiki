@@ -87,7 +87,7 @@ func TestClaudeMixedAbortRecoveryModelInput(t *testing.T) {
 
 func TestClaudeAbortDoesNotReplayClear(t *testing.T) {
 	for _, transport := range []string{"local", "daraja"} {
-		for _, echo := range []string{"unechoed", "echo", "reset", "exit"} {
+		for _, echo := range []string{"unechoed", "echo", "reset", "exit", "exit-unechoed"} {
 			t.Run(transport+"/"+echo, func(t *testing.T) { testClaudeAbortRecoveryModelInput(t, transport, echo) })
 		}
 	}
@@ -182,13 +182,13 @@ func testClaudeAbortRecoveryModelInput(t *testing.T, transport, clearEcho string
 		es := d.openEvents(t, childEventsSubject(target), nil, watermark)
 		es.waitEvent(t, deliveredEvent(target, peerRow.Msg.GetMessageId()), 5*time.Second)
 	}
-	if clearEcho == "exit" {
+	if strings.HasPrefix(clearEcho, "exit") {
 		close(finish)
 		finish = nil
 		_, err := client.Kill(ctx, authorize(token, connect.NewRequest(&rafikiv1.KillRequest{ChildId: target})))
 		ck.Require().NoError(err)
 		waitForChildStatus(t, d.control(t), target, "exited", 5*time.Second)
-		assertClaudeClearRetirement(t, pool, target, watermark, clearRow, opRow.Msg.GetMessageId(), peerRow.Msg.GetMessageId(), clearEcho)
+		assertClaudeClearRetirement(t, pool, target, watermark, clearRow, opRow.Msg.GetMessageId(), peerRow.Msg.GetMessageId(), clearEcho, transport)
 		return
 	}
 	ck.Require().NoError(peerSend(ctx, client, token, target, "", rafikiv1.SendMode_SEND_MODE_ABORT))
@@ -220,19 +220,28 @@ func testClaudeAbortRecoveryModelInput(t *testing.T, transport, clearEcho string
 		return
 	}
 	ck.False(strings.Contains(up.body(1), "/clear"), "no clear-as-model-text")
-	assertClaudeClearRetirement(t, pool, target, watermark, clearRow, opRow.Msg.GetMessageId(), peerRow.Msg.GetMessageId(), clearEcho)
+	assertClaudeClearRetirement(t, pool, target, watermark, clearRow, opRow.Msg.GetMessageId(), peerRow.Msg.GetMessageId(), clearEcho, transport)
+	if transport == "daraja" && clearEcho == "echo" {
+		replacement := waitFakeEvent(t, dumps, "replacement launched", func(e fakeEvent) bool {
+			return e.Event == "launch" && e.Pid != first.Pid && argvValue(e.Argv, "--resume") == session
+		})
+		ck.NotEq(first.Pid, replacement.Pid, "the diagnosed launch was replaced")
+	}
 }
 
-func assertClaudeClearRetirement(t *testing.T, pool *pgxpool.Pool, target string, watermark int32, clearRow, opRow, peerRow, mode string) {
+func assertClaudeClearRetirement(t *testing.T, pool *pgxpool.Pool, target string, watermark int32, clearRow, opRow, peerRow, mode, transport string) {
 	t.Helper()
 	ck := assert.NewAborting(t)
 	reason := "abort"
-	if mode == "exit" {
+	if strings.HasPrefix(mode, "exit") {
 		reason = "child exit"
+	} else if transport == "daraja" {
+		reason = "retirement during abort"
 	}
 	rows, err := eventlogdb.New(pool).Read(t.Context(), target, watermark, 100)
 	ck.Require().NoError(err)
 	diagnostics := 0
+	diagnosticOrdinal, exitOrdinal := int32(-1), int32(-1)
 	received := make(map[string]int)
 	for _, row := range rows {
 		if row.Ref != nil {
@@ -243,14 +252,18 @@ func assertClaudeClearRetirement(t *testing.T, pool *pgxpool.Pool, target string
 		if msg := ev.GetMessageDelivered(); msg != nil {
 			received[msg.GetMessageId()]++
 		}
+		if ev.GetChildExited() != nil {
+			exitOrdinal = row.Ordinal
+		}
 		if failure := ev.GetError(); failure.GetCode() == "claude_clear_outcome_unknown" {
 			diagnostics++
+			diagnosticOrdinal = row.Ordinal
 			ck.Eq("Claude /clear (inbox row "+clearRow+"): execution is unknown after "+reason+"; the command was not replayed.", failure.GetMessage())
 		}
 	}
 	ck.Eq(1, received[opRow], "operator receipt remains exactly once")
 	ck.Eq(1, received[peerRow], "peer receipt remains exactly once")
-	if mode == "unechoed" {
+	if mode == "unechoed" || mode == "exit-unechoed" {
 		ck.Eq(0, received[clearRow], "no false clear receipt")
 	} else {
 		ck.Eq(1, received[clearRow], "one real clear receipt")
@@ -259,6 +272,9 @@ func assertClaudeClearRetirement(t *testing.T, pool *pgxpool.Pool, target string
 		ck.Eq(0, diagnostics, "no diagnostic after witnessed reset")
 	} else {
 		ck.Eq(1, diagnostics, "one durable outcome-unknown diagnostic")
+		if reason == "child exit" {
+			ck.True(diagnosticOrdinal >= 0 && diagnosticOrdinal < exitOrdinal, "diagnostic must precede durable ChildExited")
+		}
 	}
 }
 

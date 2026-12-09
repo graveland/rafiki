@@ -55,13 +55,10 @@ type claudeDeliveryKey struct {
 // message has to be matched back to the row that delivered it, and text is what
 // the frame said rather than what the client typed.
 type claudeDelivery struct {
-	rowID string
-	clear bool
-	// receipted is set only on a clear echoed before its reset. Keep the
-	// candidate for the reset, not as an unaccepted write or a capture link.
-	receipted bool
-	text      string
-	images    int
+	rowID  string
+	clear  bool
+	text   string
+	images int
 	// attachments is what the row carried, kept so a message an abort
 	// interrupted can be sent again with them (see undelivered).
 	attachments []inbox.Attachment
@@ -109,6 +106,10 @@ type claudeDeliveryRegistry struct {
 	// generation would silently stop every receipt for the resumed launch.
 	insts map[*child.Child]uint64
 	rows  map[claudeDeliveryKey]claudeDelivery
+	// Clear receipts are row-scoped for this wrapper generation, independent
+	// of the UUID candidates that authorize individual resets. Keep the bit
+	// even if a consume-mark retry registers after the first reset.
+	clearReceipts map[string]map[string]bool
 	// accepted is the echo-ordered queue of deliveries accepted but not yet
 	// linked to a captured message, per child. A row leaves it when its
 	// response's capture reports (link), when its response had already reported
@@ -176,6 +177,7 @@ func (r *claudeDeliveryRegistry) beginLaunch(childID string) uint64 {
 		r.rows = make(map[claudeDeliveryKey]claudeDelivery)
 	}
 	r.gens[childID] = gen
+	delete(r.clearReceipts, childID)
 	for k := range r.rows {
 		if k.childID == childID {
 			delete(r.rows, k)
@@ -242,30 +244,23 @@ func (r *claudeDeliveryRegistry) takeDelivery(childID string, gen uint64, delive
 		return "", "", false
 	}
 	if d.clear {
-		// A retry can leave multiple tracked UUIDs for the same durable
-		// row. Echo once per outstanding row; a matched reset resolves all
-		// its already-registered candidates, not any other row or launch.
-		already := d.receipted
-		for key, candidate := range r.rows {
-			if key.childID != childID || key.gen != gen || !candidate.clear || candidate.rowID != d.rowID {
-				continue
-			}
-			already = already || candidate.receipted
-			if clear {
-				delete(r.rows, key)
-			} else {
-				r.rows[key] = claudeDelivery{rowID: d.rowID, clear: true, receipted: true}
-			}
-		}
 		if clear {
-			if carry, ok := r.carried[childID]; ok {
-				carry.uncertainClears = slices.DeleteFunc(carry.uncertainClears, func(row string) bool { return row == d.rowID })
-				r.carried[childID] = carry
-			}
+			// Each forwarded command can reset independently, even when two
+			// deliveries came from the same row. Consume only this witness.
+			delete(r.rows, k)
 		}
-		if already {
+		seen := r.clearReceipts[childID]
+		if seen[d.rowID] {
 			return "", "", clear
 		}
+		if seen == nil {
+			if r.clearReceipts == nil {
+				r.clearReceipts = make(map[string]map[string]bool)
+			}
+			seen = make(map[string]bool)
+			r.clearReceipts[childID] = seen
+		}
+		seen[d.rowID] = true
 		return d.rowID, "", true
 	}
 	delete(r.rows, k)
@@ -430,6 +425,7 @@ func (r *claudeDeliveryRegistry) endLaunch(childID string, ch *child.Child) (unc
 		uncertainClears = out.uncertainClears
 	}
 	delete(r.gens, childID)
+	delete(r.clearReceipts, childID)
 	for k := range r.rows {
 		if k.childID == childID && k.gen == gen {
 			delete(r.rows, k)
@@ -459,8 +455,8 @@ func (r *claudeDeliveryRegistry) outstandingLocked(childID string, gen uint64) c
 		}
 	}
 	var keys []claudeDeliveryKey
-	for k, d := range r.rows {
-		if k.childID == childID && k.gen == gen && (d.clear || !d.receipted) {
+	for k := range r.rows {
+		if k.childID == childID && k.gen == gen {
 			keys = append(keys, k)
 		}
 	}
@@ -590,6 +586,7 @@ func (r *claudeDeliveryRegistry) abandonGeneration(childID string, generation ui
 		return
 	}
 	delete(r.gens, childID)
+	delete(r.clearReceipts, childID)
 	for k := range r.rows {
 		if k.childID == childID && k.gen == gen {
 			delete(r.rows, k)

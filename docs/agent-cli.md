@@ -1505,4 +1505,5 @@ against the [clear stream-json contract](reference/control-protocol.md#slash-com
 if it changes session without that witness, the daemon stops the child and
 keeps the last accepted resume token. If abort or child exit retires a clear without a matched reset,
 `claude_clear_outcome_unknown` names the row: the command may have executed
-and was not replayed.
+and was not replayed. A second concurrent local Claude abort is refused
+while the first owns its recovery carry.

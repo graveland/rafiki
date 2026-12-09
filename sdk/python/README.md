@@ -524,7 +524,8 @@ as a no-op rather than an error or a turn boundary. The generated `Event` decode
 daemon that predates the event publishes nothing. If abort or child exit retires a clear without a matched reset,
 `claude_clear_outcome_unknown` identifies its inbox row; execution is unknown
 and the command is not replayed and no receipt is synthesized. A real echo
-receipt can still precede the diagnostic.
+receipt can still precede the diagnostic. A concurrent second local Claude
+abort is refused while the first owns recovery.
 
 `get_history` returns the transcript along the conversation head's history, not
 every stored row: a prompt retracted before it was answered, and the superseded

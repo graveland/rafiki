@@ -1025,7 +1025,7 @@ func TestClaudeAbortCarryAccumulatesAcrossLaunches(t *testing.T) {
 	ck.EqDeep(claudeAbortCarry{}, r.takeCarried(id), "take once")
 }
 
-func TestClaudeClearResetResolvesAlreadyRegisteredAliases(t *testing.T) {
+func TestClaudeClearResetPreservesAlreadyRegisteredAliases(t *testing.T) {
 	ck := assert.NewAborting(t)
 	var r claudeDeliveryRegistry
 	const id = "c_clear"
@@ -1040,7 +1040,7 @@ func TestClaudeClearResetResolvesAlreadyRegisteredAliases(t *testing.T) {
 	row, _, ok = r.takeDelivery(id, gen, "second", true)
 	ck.True(ok)
 	ck.Eq("", row)
-	ck.EqDeep(claudeAbortCarry{}, r.retireOutstanding(id), "witnessed reset must not later diagnose a registered alias")
+	ck.EqDeep(claudeAbortCarry{uncertainClears: []string{"row"}}, r.retireOutstanding(id), "the other UUID is still unresolved")
 }
 
 func TestClaudeClearDiagnosticShutdownAndFailedAppend(t *testing.T) {
@@ -1083,4 +1083,38 @@ func TestClaudeCancelledAbortLogsDiscardedCarry(t *testing.T) {
 	ck.True(strings.Contains(logs.String(), "clear-row"))
 	ck.False(strings.Contains(logs.String(), "private prompt"))
 	ck.Empty(h.drain(), "do not settle a possible successor's turn")
+}
+
+func TestClaudeClearLaterResetKeepsEarlierGenerationUncertainty(t *testing.T) {
+	ck := assert.NewAborting(t)
+	var r claudeDeliveryRegistry
+	const id = "c_clear"
+	old, next := &child.Child{}, &child.Child{}
+	oldGen := r.beginLaunch(id)
+	r.attach(old, oldGen)
+	r.beginAbort(id)
+	r.register(id, "old", "row", "/clear", nil, true)
+	r.endLaunch(id, old)
+	gen := r.beginLaunch(id)
+	r.attach(next, gen)
+	r.register(id, "new", "row", "/clear", nil, true)
+	_, _, ok := r.takeDelivery(id, gen, "new", true)
+	ck.True(ok)
+	r.endLaunch(id, next)
+	ck.EqDeep([]string{"row"}, r.takeCarried(id).uncertainClears, "a successor reset cannot resolve the old write")
+}
+
+func TestClaudeClearReceiptSurvivesRetryRegistrationAfterReset(t *testing.T) {
+	ck := assert.NewAborting(t)
+	var r claudeDeliveryRegistry
+	const id = "c_clear"
+	gen := r.beginLaunch(id)
+	r.register(id, "first", "row", "/clear", nil, true)
+	row, _, ok := r.takeDelivery(id, gen, "first", true)
+	ck.True(ok)
+	ck.Eq("row", row)
+	r.register(id, "retry", "row", "/clear", nil, true)
+	row, _, ok = r.takeDelivery(id, gen, "retry", true)
+	ck.True(ok)
+	ck.Eq("", row, "same generation receipt was already emitted")
 }

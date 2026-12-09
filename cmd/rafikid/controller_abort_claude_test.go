@@ -8,21 +8,26 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/multigres/testkit/assert"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapool"
+	"go.graveland.dev/rafiki/pkg/eventlog"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/tui/session"
 	"go.graveland.dev/rafiki/pkg/users"
-
-	"github.com/multigres/testkit/assert"
 )
 
 func TestIsAbortFrame(t *testing.T) {
@@ -623,4 +628,139 @@ func (f claudeRelaunchGuardFixture) assertRefused(t *testing.T, err error, messa
 	ck.EqDeep([]undelivered{{text: "pending", rowID: "row"}}, outstanding, "refusal must not retire outstanding deliveries")
 	ck.Eq(protocol.ErrInvalidArgs, controllerError(t, err).Code)
 	ck.Eq(message, err.Error())
+}
+
+// Pause the real first controller abort inside Interrupt, not at a sampled
+// status. Let a second abort reach the same controller and verify no second
+// signal and no change to the first carry, then allow the first to finish.
+func TestClaudeConcurrentLocalAbortRefusesAndKeepsCarry(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	r := &gatedAbortRunner{clearBlockedInput: clearBlockedInput{writing: make(chan struct{})}, entered: make(chan struct{}), release: make(chan struct{}, 1)}
+	defer close(r.release)
+	id := newChildID()
+	c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, SessionID: "A", Status: protocol.StatusIdle, Cwd: t.TempDir()})
+	spec := child.SpawnSpec{ChildID: id, Cwd: t.TempDir(), Runner: r, Provider: child.ClaudeProvider{}}
+	gen := c.installChildHooks(&spec, protocol.KindClaude)
+	ch, err := child.Spawn(t.Context(), spec)
+	ck.Require().NoError(err)
+	defer func() { _ = r.Terminate(); _, _ = ch.Shutdown(time.Second, time.Second); c.cm.Remove(id) }()
+	c.cm.Add(id, ch)
+	c.claudeDeliveries.attach(ch, gen)
+	first := make(chan error, 1)
+	go func() { first <- c.handleClaudeAbort(id) }()
+	select {
+	case <-r.entered:
+	case <-time.After(time.Second):
+		t.Fatal("first abort never reached Interrupt")
+	}
+	c.claudeDeliveries.register(id, "u", "row", "ordinary", nil, false)
+	c.claudeDeliveries.endLaunch(id, ch) // teardown captured input while first abort waits
+	err = c.handleClaudeAbort(id)
+	ck.Eq(protocol.ErrInvalidArgs, controllerError(t, err).Code)
+	ck.Eq("Claude abort already in progress", err.Error())
+	ck.Eq(1, r.interrupts.Load())
+	c.claudeDeliveries.mu.Lock()
+	got := c.claudeDeliveries.carried[id]
+	c.claudeDeliveries.mu.Unlock()
+	ck.EqDeep([]undelivered{{rowID: "row", text: "ordinary"}}, got.messages)
+	r.release <- struct{}{}
+	ck.ErrorIs(<-first, errInterruptedFixture)
+}
+
+var errInterruptedFixture = errors.New("fixture interrupt refused")
+
+type gatedAbortRunner struct {
+	clearBlockedInput
+	entered, release chan struct{}
+	interrupts       atomic.Int32
+}
+
+func (r *gatedAbortRunner) Interrupt() error {
+	if r.interrupts.Add(1) == 1 {
+		close(r.entered)
+		<-r.release
+	}
+	return errInterruptedFixture
+}
+
+func TestClaudeExitClearDiagnosticAppendsBeforeMarkExited(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	r := &clearBlockedInput{writing: make(chan struct{})}
+	ch := installClearRunner(t, c, r)
+	c.claudeDeliveries.register(ch.ID, "u", "row", "/clear", nil, true)
+	logs := &observedClearExitAppend{Memory: eventlog.NewMemory(), status: make(chan protocol.Status, 1), c: c}
+	c.evlog = logs
+	ck.NoError(r.Terminate())
+	select {
+	case <-ch.Done():
+	case <-time.After(time.Second):
+		t.Fatal("runner still alive")
+	}
+	c.handleChildExit(ch.ID, ch)
+	select {
+	case status := <-logs.status:
+		ck.NotEq(protocol.StatusExited, status, "diagnostic appends before MarkExited")
+	default:
+		t.Fatal("no diagnostic append")
+	}
+}
+
+type observedClearExitAppend struct {
+	*eventlog.Memory
+	status chan protocol.Status
+	c      *Controller
+}
+
+func (s *observedClearExitAppend) Append(ctx context.Context, id string, ev *rafikiv1.Event) (int32, error) {
+	if ev.GetError().GetCode() == "claude_clear_outcome_unknown" {
+		snap, _ := s.c.st.Get(id)
+		s.status <- snap.Status
+	}
+	return s.Memory.Append(ctx, id, ev)
+}
+
+func TestClaudeHostedRetirementPrecedesRestartAndSuccessorDisplay(t *testing.T) {
+	for _, restartFailed := range []bool{false, true} {
+		t.Run(strconv.FormatBool(restartFailed), func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			const id = "c_hosted"
+			h := newClaudeDeliveryHarness(t, id)
+			h.launch(t, id)
+			h.c.claudeDeliveries.register(id, "u", "clear-row", "/clear", nil, true)
+			display := session.New(id)
+			restartErr := errors.New("fixture restart rejected")
+			err := h.c.restartAfterClaudeRetirement(id, func() error {
+				rows, err := h.evlog.Read(t.Context(), id, -1, 10)
+				ck.NoError(err)
+				ck.Require().Len(rows, 1, "durable diagnostic must precede restart")
+				ev, err := rows[0].Decode()
+				ck.NoError(err)
+				ck.Eq("claude_clear_outcome_unknown", ev.GetError().GetCode())
+				ck.True(strings.Contains(ev.GetError().GetMessage(), "execution is unknown after retirement during abort"))
+				if restartFailed {
+					return restartErr
+				}
+				// Model an eager successor's first UI event before the RPC returns.
+				h.c.publishEvent(id, &rafikiv1.Event{ChildId: id, Ts: timestamppb.Now(), Payload: &rafikiv1.Event_TurnStart{TurnStart: &rafikiv1.TurnStart{}}})
+				return nil
+			})
+			if restartFailed {
+				ck.ErrorIs(err, restartErr)
+			} else {
+				ck.NoError(err)
+			}
+			for _, ev := range h.drain() {
+				display.Apply(ev)
+			}
+			if !restartFailed {
+				ck.Require().Len(display.Blocks, 2)
+				ck.Eq(session.KindAssistant, display.Blocks[1].Kind)
+				ck.False(display.Blocks[1].Settled(), "diagnostic must not settle the successor's turn")
+			} else {
+				ck.Len(display.Blocks, 1, "failed restart must not claim successor or clear completion")
+			}
+		})
+	}
 }
