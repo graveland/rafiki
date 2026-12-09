@@ -252,17 +252,14 @@ func runAgentRuntime(f agentFlags, prov *providers.Set, cwd string, thinkingBudg
 	// means an in-memory conversation, matching the old empty-DBURL behaviour.
 	var pool *pgxpool.Pool
 	if f.db != "" {
-		db, err := resolveDSN(ctx, f.db)
+		var closePool func()
+		var err error
+		pool, closePool, err = openResolvedDatabasePool(ctx, f.db)
 		if err != nil {
 			slog.Error("agent: open database", "error", err)
 			return 1
 		}
-		pool, err = openDatabasePool(ctx, db)
-		if err != nil {
-			slog.Error("agent: open database", "error", err)
-			return 1
-		}
-		defer pool.Close()
+		defer closePool()
 	}
 
 	onFatal, fatal := standaloneFatal(os.Stdin)

@@ -51,15 +51,11 @@ Exits non-zero when any check fails.`,
 				return errors.New("--db (or RAFIKI_DB) is required")
 			}
 			ctx := context.Background()
-			dsn, err := resolveDSN(ctx, dbDSN)
+			pool, closePool, err := openResolvedDatabasePool(ctx, dbDSN)
 			if err != nil {
 				return err
 			}
-			pool, err := openDatabasePool(ctx, dsn)
-			if err != nil {
-				return err
-			}
-			defer pool.Close()
+			defer closePool()
 
 			report, err := store.CheckTree(ctx, pool)
 			if err != nil {

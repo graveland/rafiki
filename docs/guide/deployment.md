@@ -125,12 +125,17 @@ archive it is given. The embedded server needs neither: its own tree ships them,
 at its exact major, and they are what run. A physical copy of the data directory
 (`--format txz|tgz`) is a different thing, embedded-only, chosen only explicitly,
 and stops that server for the duration.
-A physical operation holds the cluster lock through shutdown, copy or swap,
-and recovery. An interrupt can abort the archive work or prevent the swap,
+A physical operation ignores use claims and holds the cluster lock through
+shutdown, copy or swap, and recovery. An interrupt can abort the archive work or
+prevent the swap,
 but it does not cancel a shutdown already in progress or the bounded restart
 of the original database. This explicit downtime is separate from automatic
-restarts for updated binaries or tuning, which are deferred while the daemon
-holds its database claim, including before its control socket is ready.
+restarts for updated binaries or tuning. The daemon and `rafikid` commands that
+open pools via `RAFIKI_DB=embedded` take a shared use claim before provisioning
+and keep it until their pools close. Automatic restarts are deferred while a
+claim is held, including before the daemon's control socket is ready. Logical
+backup and restore keep the claim until their client exits. Direct connections
+and `rafikid db psql` sessions that exec into `psql` do not hold a use claim.
 
 For logical backups and restores, both the connection checks and the client
 programs ignore ambient `PG*` defaults such as `PGHOST`, `PGUSER`, and

@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spf13/cobra"
 
 	"go.graveland.dev/rafiki/pkg/schedules"
@@ -39,21 +38,16 @@ func newUserCmd() *cobra.Command {
 	return cmd
 }
 
-// openUserStore opens the DSN directly and returns the pool (the caller
-// closes it) with the users store over it.
-func openUserStore(ctx context.Context, dsn string) (*pgxpool.Pool, users.Store, error) {
+// openUserStore returns the user store and the cleanup for its database pool.
+func openUserStore(ctx context.Context, dsn string) (users.Store, func(), error) {
 	if dsn == "" {
 		return nil, nil, errors.New("--db (or RAFIKI_DB) is required")
 	}
-	dsn, err := resolveDSN(ctx, dsn)
+	pool, closePool, err := openResolvedDatabasePool(ctx, dsn)
 	if err != nil {
 		return nil, nil, err
 	}
-	pool, err := openDatabasePool(ctx, dsn)
-	if err != nil {
-		return nil, nil, err
-	}
-	return pool, usersdb.NewPostgresStore(pool), nil
+	return usersdb.NewPostgresStore(pool), closePool, nil
 }
 
 func newUserCreateCLICmd(dbDSN *string) *cobra.Command {
@@ -82,11 +76,11 @@ once and cannot be recovered afterward.`,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
-			pool, store, err := openUserStore(ctx, *dbDSN)
+			store, closePool, err := openUserStore(ctx, *dbDSN)
 			if err != nil {
 				return err
 			}
-			defer pool.Close()
+			defer closePool()
 			return runUserCreateCLI(ctx, cmd.OutOrStdout(), store, users.NewUser{
 				Username:  args[0],
 				Email:     email,
@@ -159,11 +153,11 @@ There is no --admin here: the admin bit is set only at create, with
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
-			pool, store, err := openUserStore(ctx, *dbDSN)
+			store, closePool, err := openUserStore(ctx, *dbDSN)
 			if err != nil {
 				return err
 			}
-			defer pool.Close()
+			defer closePool()
 			return runUserUpdateCLI(ctx, cmd.OutOrStdout(), store, args[0], email)
 		},
 	}
@@ -222,11 +216,14 @@ daemon's own zone applies again.`,
 				zone = args[1]
 			}
 			ctx := context.Background()
-			pool, _, err := openUserStore(ctx, *dbDSN)
+			if *dbDSN == "" {
+				return errors.New("--db (or RAFIKI_DB) is required")
+			}
+			pool, closePool, err := openResolvedDatabasePool(ctx, *dbDSN)
 			if err != nil {
 				return err
 			}
-			defer pool.Close()
+			defer closePool()
 			return runUserSetTimezoneCLI(ctx, cmd.OutOrStdout(), usersdb.NewTimezoneStore(pool), args[0], zone, clear)
 		},
 	}
@@ -314,11 +311,11 @@ revoke them before rolling any daemon back.`,
 				name = hostTokenName()
 			}
 			ctx := context.Background()
-			pool, store, err := openUserStore(ctx, *dbDSN)
+			store, closePool, err := openUserStore(ctx, *dbDSN)
 			if err != nil {
 				return err
 			}
-			defer pool.Close()
+			defer closePool()
 			return runUserTokenMintCLI(ctx, cmd.OutOrStdout(), store, args[0], name, d, caps)
 		},
 	}
@@ -434,11 +431,11 @@ filters, never deletions.`,
 				name = args[0]
 			}
 			ctx := context.Background()
-			pool, store, err := openUserStore(ctx, *dbDSN)
+			store, closePool, err := openUserStore(ctx, *dbDSN)
 			if err != nil {
 				return err
 			}
-			defer pool.Close()
+			defer closePool()
 			return runUserTokenListCLI(ctx, cmd.OutOrStdout(), store, name, revoked)
 		},
 	}
@@ -524,11 +521,11 @@ func newUserTokenRevokeCLICmd(dbDSN *string) *cobra.Command {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
-			pool, store, err := openUserStore(ctx, *dbDSN)
+			store, closePool, err := openUserStore(ctx, *dbDSN)
 			if err != nil {
 				return err
 			}
-			defer pool.Close()
+			defer closePool()
 			return runUserTokenRevokeCLI(ctx, cmd.OutOrStdout(), store, args[0])
 		},
 	}

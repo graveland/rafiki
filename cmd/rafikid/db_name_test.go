@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -141,8 +142,9 @@ func TestResolveDSNEmbeddedCreatesTheDatabase(t *testing.T) {
 	seen := stubCreateDatabase(t)
 
 	for run := 1; run <= runs; run++ {
-		got, err := resolveDSN(context.Background(), embeddedDSN)
+		got, release, err := resolveDSN(context.Background(), embeddedDSN)
 		c.NoError(err, "resolveDSN (run %d)", run)
+		defer release()
 		c.Eq(s.DSN(), got, "resolveDSN must hand back the server's own DSN (run %d)", run)
 	}
 
@@ -163,7 +165,7 @@ func TestResolveDSNEmbeddedRefusesAfterACreateFailure(t *testing.T) {
 	pointResolverAt(t, fakeEmbeddedServer(t))
 	stubCreateDatabase(t, errors.New("disk full"))
 
-	got, err := resolveDSN(context.Background(), embeddedDSN)
+	got, _, err := resolveDSN(context.Background(), embeddedDSN)
 	c.Error(err, "want an error when the database cannot be created, got nil")
 	c.Eq("", got, "no DSN may be handed back after a failed create")
 	c.ErrorContains(err, "embedded database", "the error must be wrapped as an embedded-database failure, got: %v", err)
@@ -181,42 +183,13 @@ func TestResolveDSNEmbeddedRefusesAfterACreateFailure(t *testing.T) {
 // pays nothing here. -count=1 always: go test's cache cannot see through to a
 // server subprocess.
 func TestEmbeddedDatabaseIsCreatedOnARealServer(t *testing.T) {
-	if os.Getenv("RAFIKI_TEST_EMBEDPG") != "1" {
-		t.Skip("RAFIKI_TEST_EMBEDPG=1 runs this against a real embedded server (downloads the pinned binaries once)")
-	}
 	c := assert.NewAborting(t)
-
-	// os.UserCacheDir() must be read BEFORE XDG_CACHE_HOME is pointed at the
-	// scratch tree, or the binaries would be looked for in the tree it is about
-	// to name.
-	cache, err := os.UserCacheDir()
-	c.NoError(err, "UserCacheDir")
-	root, err := os.MkdirTemp("/tmp", "epg")
-	c.NoError(err, "MkdirTemp")
-
-	// A SHORT root under /tmp, never t.TempDir(): the server's only socket lives
-	// inside its data directory, so a long path is refused before anything runs.
-	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
-	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
-	t.Setenv("XDG_CACHE_HOME", filepath.Join(cache, "rafiki-test-embedpg"))
-
-	server := embedpg.Default()
-	// rafikid never stops the private server, so this test does — and only then
-	// throws its data dir away; a server that would not stop leaves the tree for
-	// a human, because deleting the data dir under a running postmaster is worse
-	// than a stray directory in /tmp.
-	t.Cleanup(func() {
-		if !stopEmbeddedServer(t, server) {
-			return
-		}
-		if err := os.RemoveAll(root); err != nil {
-			t.Logf("remove %s: %v", root, err)
-		}
-	})
+	server := scratchEmbeddedDatabase(t)
 
 	ctx := context.Background()
-	first, err := resolveDSN(ctx, embeddedDSN)
+	first, release, err := resolveDSN(ctx, embeddedDSN)
 	c.NoError(err, "resolveDSN on a fresh cluster")
+	defer release()
 	c.Eq(server.DSN(), first, "resolveDSN must return the server's own DSN")
 
 	conn, err := pgx.Connect(ctx, first)
@@ -234,8 +207,9 @@ func TestEmbeddedDatabaseIsCreatedOnARealServer(t *testing.T) {
 
 	// The second resolve finds the database, so no CREATE is issued; provisioning
 	// still reapplies the database-scoped role defaults.
-	second, err := resolveDSN(ctx, embeddedDSN)
+	second, releaseSecond, err := resolveDSN(ctx, embeddedDSN)
 	c.NoError(err, "the second resolveDSN must be a no-op, not an error")
+	defer releaseSecond()
 	c.Eq(first, second, "the second resolveDSN must return the same DSN")
 
 	checkPath := func(dsn, want string) {
@@ -290,6 +264,83 @@ func TestEmbeddedDatabaseIsCreatedOnARealServer(t *testing.T) {
 	}
 	checkPath(first, rafikiSearchPath)
 	checkPath(server.MaintenanceDSN(), `"$user",public`)
+}
+
+func TestCLIResolveKeepsEmbeddedPoolAlive(t *testing.T) {
+	server := scratchEmbeddedDatabase(t)
+	oldListening := daemonListening
+	daemonListening = func() (bool, string) { return false, "" }
+	t.Cleanup(func() { daemonListening = oldListening })
+	t.Setenv("RAFIKI_PG_WORK_MEM", "8MB")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	c := assert.NewAborting(t)
+	pool, closePool, err := openResolvedDatabasePool(ctx, embeddedDSN)
+	c.NoError(err)
+	defer closePool()
+	conn, err := pool.Acquire(ctx)
+	c.NoError(err)
+	defer conn.Release()
+	var before, after string
+	c.NoError(conn.QueryRow(ctx, "SELECT pg_postmaster_start_time()::text").Scan(&before))
+
+	// A competing resolver wants new tuning and sees no daemon listening.
+	t.Setenv("RAFIKI_PG_WORK_MEM", "24MB")
+	competing := embeddedServerForResolve()
+	var progress strings.Builder
+	competing.Progress = &progress
+	_, err = competing.Ensure(ctx)
+	c.NoError(err)
+	c.StrContains(progress.String(), "running with settings other than rafiki.conf")
+	c.NoError(conn.QueryRow(ctx, "SELECT pg_postmaster_start_time()::text").Scan(&after))
+	c.Eq(before, after, "the original postmaster and pooled connection must survive")
+
+	conn.Release()
+	closePool()
+	_, err = competing.Ensure(ctx)
+	c.NoError(err)
+	fresh, err := pgx.Connect(ctx, server.DSN())
+	c.NoError(err)
+	defer fresh.Close(ctx)
+	var workMem string
+	c.NoError(fresh.QueryRow(ctx, "SHOW work_mem").Scan(&workMem))
+	c.Eq("24MB", workMem, "the competing settings can apply after pool close")
+}
+
+func scratchEmbeddedDatabase(t *testing.T) embedpg.Server {
+	t.Helper()
+	if os.Getenv("RAFIKI_TEST_EMBEDPG") != "1" {
+		t.Skip("RAFIKI_TEST_EMBEDPG=1 runs this against a real embedded server (downloads the pinned binaries once)")
+	}
+	c := assert.NewAborting(t)
+
+	// os.UserCacheDir() must be read BEFORE XDG_CACHE_HOME is pointed at the
+	// scratch tree, or the binaries would be looked for in the tree it is about
+	// to name.
+	cache, err := os.UserCacheDir()
+	c.NoError(err, "UserCacheDir")
+	root, err := os.MkdirTemp("/tmp", "epg")
+	c.NoError(err, "MkdirTemp")
+
+	// A SHORT root under /tmp, never t.TempDir(): the server's only socket lives
+	// inside its data directory, so a long path is refused before anything runs.
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(cache, "rafiki-test-embedpg"))
+
+	server := embedpg.Default()
+	// Stop the scratch server before removing its data directory. A failed
+	// stop leaves the directory in place for manual cleanup.
+	t.Cleanup(func() {
+		if !stopEmbeddedServer(t, server) {
+			return
+		}
+		if err := os.RemoveAll(root); err != nil {
+			t.Logf("remove %s: %v", root, err)
+		}
+	})
+
+	return server
 }
 
 // stopEmbeddedServer stops a private server this test started and reports

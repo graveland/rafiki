@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -322,15 +323,11 @@ func newMigrateCmd() *cobra.Command {
 				return errors.New("--db (or RAFIKI_DB) is required")
 			}
 			ctx := context.Background()
-			dsn, err := resolveDSN(ctx, dbDSN)
+			pool, closePool, err := openResolvedDatabasePool(ctx, dbDSN)
 			if err != nil {
 				return err
 			}
-			pool, err := openDatabasePool(ctx, dsn)
-			if err != nil {
-				return err
-			}
-			defer pool.Close()
+			defer closePool()
 			if err := store.Migrate(ctx, pool); err != nil {
 				return err
 			}
@@ -430,7 +427,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	}
 	// A configured RAFIKI_DB=embedded is resolved here, before anything reads
 	// the DSN: the private server has to be running before the pool parses it.
-	dsn, releaseDB, err := resolveDaemonDSN(baseCtx, dsn)
+	dsn, releaseDB, err := resolveDSN(baseCtx, dsn)
 	if err != nil {
 		slog.Error("cannot start", "error", err)
 		os.Exit(1)
@@ -484,6 +481,8 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 		slog.Error("database DSN is invalid", "env", paths.DB, "error", err)
 		os.Exit(1)
 	}
+	closeDB := sync.OnceFunc(func() { closePoolBounded(pool, poolCloseTimeout, releaseDB) })
+	defer closeDB()
 	// ParseConfig only PARSES the DSN. Ping is what proves the database is
 	// reachable, and an unreachable database is a startup failure now rather
 	// than a daemon that runs with every persistent feature silently dead.
@@ -1448,9 +1447,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// flow that outlived it would write through a closed database and lose a
 	// rotation the authorization server has already issued.
 	mcpAuth.close()
-	if pool != nil {
-		closePoolBounded(pool, poolCloseTimeout, releaseDB)
-	}
+	closeDB()
 
 	slog.Info("done")
 	return nil

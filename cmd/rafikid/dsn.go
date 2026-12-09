@@ -71,17 +71,25 @@ func embeddedServer() embedpg.Server {
 	return s
 }
 
-// resolveDSN turns a configured DSN into one pgx can dial. "embedded" starts
-// the private server if it is not running (downloading its binaries on first
-// use, progress on stderr), creates its database if it is absent, and returns
-// its socket DSN. An external DSN gets private credential fallbacks below
-// its inline and service-file settings.
-func resolveDSN(ctx context.Context, dsn string) (string, error) {
-	if !isEmbedded(dsn) {
-		return externalDSNCredentials(dsn)
+// resolveDSN returns a dialable DSN and a release function. For embedded
+// PostgreSQL it starts the server if needed and takes a use claim before
+// provisioning. Call release after closing every connection or pool opened
+// with the DSN. For an external DSN, release is a no-op.
+func resolveDSN(ctx context.Context, configured string) (string, func(), error) {
+	if !isEmbedded(configured) {
+		dsn, err := externalDSNCredentials(configured)
+		return dsn, func() {}, err
 	}
-	_, resolved, err := resolveEmbedded(ctx)
-	return resolved, err
+	s := embeddedServerForResolve()
+	release, err := s.EnsureForUse(ctx)
+	if err != nil {
+		return "", nil, fmt.Errorf("embedded database: %w", err)
+	}
+	if err := ensureEmbeddedDatabase(ctx, s); err != nil {
+		release()
+		return "", nil, err
+	}
+	return s.DSN(), release, nil
 }
 
 func externalDSNCredentials(dsn string) (string, error) {
@@ -178,19 +186,19 @@ func usesTLSClientKey(params, serviceSettings map[string]string, usePGEnv bool) 
 // particular, ambient PGSERVICE, PGSSLKEY and PGSSLMODE are not settings of
 // the target passed to a client. Explicit service DSNs remain unsupported by
 // the adapter, which reports that refusal at invocation time.
-func resolvePGToolDSN(ctx context.Context, dsn string) (string, error) {
+func resolvePGToolDSN(ctx context.Context, dsn string) (string, func(), error) {
 	if isEmbedded(dsn) {
 		return resolveDSN(ctx, dsn)
 	}
 	if pgPassword == "" && pgSSLPassword == "" {
-		return dsn, nil
+		return dsn, func() {}, nil
 	}
 	params, err := parseConninfo(dsn)
 	if err != nil {
-		return dsn, nil // Report invalid conninfo at the usual invocation boundary.
+		return dsn, func() {}, nil // Report invalid conninfo at the usual invocation boundary.
 	}
 	if _, hasService := params["service"]; hasService {
-		return dsn, nil
+		return dsn, func() {}, nil
 	}
 	password, sslPassword := pgPassword, pgSSLPassword
 	if _, explicit := params["password"]; explicit {
@@ -199,7 +207,8 @@ func resolvePGToolDSN(ctx context.Context, dsn string) (string, error) {
 	if _, explicit := params["sslpassword"]; explicit || !usesTLSClientKey(params, nil, false) {
 		sslPassword = ""
 	}
-	return rafikidconfig.AddDSNCredentials(dsn, password, sslPassword)
+	resolved, err := rafikidconfig.AddDSNCredentials(dsn, password, sslPassword)
+	return resolved, func() {}, err
 }
 
 // databaseConfigError avoids pgx's best-effort DSN redaction. A parse error
@@ -217,38 +226,21 @@ func openDatabasePool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	return pool, databaseConfigError(err)
 }
 
-// resolveEmbedded is the embedded half of resolveDSN: the server that answers to
-// the embedded sentinel, made ready, and the DSN naming the database it serves.
-// A caller that needs the Server itself (a physical backup, which must NOT make
-// it ready) asks embeddedServer instead — this one starts it.
-func resolveEmbedded(ctx context.Context) (embedpg.Server, string, error) {
-	s := embeddedServerForResolve()
-	if _, err := s.Ensure(ctx); err != nil {
-		return embedpg.Server{}, "", fmt.Errorf("embedded database: %w", err)
-	}
-	if err := ensureEmbeddedDatabase(ctx, s); err != nil {
-		return embedpg.Server{}, "", err
-	}
-	return s, s.DSN(), nil
-}
-
-// resolveDaemonDSN claims the embedded server before opening even the
-// provisioning connection. Keep the claim until the daemon's pool closes.
-func resolveDaemonDSN(ctx context.Context, configured string) (string, func(), error) {
-	if !isEmbedded(configured) {
-		dsn, err := resolveDSN(ctx, configured)
-		return dsn, func() {}, err
-	}
-	s := embeddedServerForResolve()
-	release, err := s.EnsureForUse(ctx)
+// openResolvedDatabasePool couples closing the pool with releasing its claim.
+func openResolvedDatabasePool(ctx context.Context, configured string) (*pgxpool.Pool, func(), error) {
+	dsn, release, err := resolveDSN(ctx, configured)
 	if err != nil {
-		return "", nil, fmt.Errorf("embedded database: %w", err)
+		return nil, nil, err
 	}
-	if err := ensureEmbeddedDatabase(ctx, s); err != nil {
+	pool, err := openDatabasePool(ctx, dsn)
+	if err != nil {
 		release()
-		return "", nil, err
+		return nil, nil, err
 	}
-	return s.DSN(), release, nil
+	return pool, func() {
+		pool.Close()
+		release()
+	}, nil
 }
 
 func embeddedServerForResolve() embedpg.Server {

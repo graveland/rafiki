@@ -138,7 +138,9 @@ func (s Server) Ensure(ctx context.Context) (string, error) {
 // Hold the returned release function until the last database connection closes.
 // The claim blocks automatic restarts, not explicit physical maintenance.
 func (s Server) EnsureForUse(ctx context.Context) (release func(), err error) {
-	unlock, err := s.Lock(ctx)
+	lockCtx, cancel := context.WithTimeout(ctx, useLockTimeout)
+	unlock, err := s.Lock(lockCtx)
+	cancel()
 	if err != nil {
 		return nil, err
 	}
@@ -154,8 +156,11 @@ func (s Server) EnsureForUse(ctx context.Context) (release func(), err error) {
 		_ = claim.Close()
 		return nil, fmt.Errorf("embedpg: claiming server for use: %w", err)
 	}
-	return func() { _ = claim.Close() }, nil
+	var once sync.Once
+	return func() { once.Do(func() { _ = claim.Close() }) }, nil
 }
+
+const useLockTimeout = 30 * time.Second
 
 func (s Server) openUseLock() (*os.File, error) {
 	claim, err := os.OpenFile(s.LockPath+".use", os.O_CREATE|os.O_RDWR, 0o600)
@@ -989,10 +994,13 @@ func (s Server) Stop(ctx context.Context) error {
 // one process would deadlock against itself. Calling this without the lock is
 // safe only when nobody else can touch the server — reach for Stop instead.
 func (s Server) StopLocked(ctx context.Context) error {
+	return s.stopLocked(ctx, StopTimeout)
+}
+
+func (s Server) stopLocked(ctx context.Context, budget time.Duration) error {
 	pgctl := filepath.Join(s.BinDir, "bin", "pg_ctl")
-	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), StopTimeout)
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
-	started := time.Now()
 	out, err := command(stopCtx, pgctl, "stop", "-m", "fast", "-w",
 		"-t", strconv.Itoa(stopWaitSeconds), "-D", s.DataDir).CombinedOutput()
 	if err == nil {
@@ -1008,18 +1016,17 @@ func (s Server) StopLocked(ctx context.Context) error {
 	// release, so the answer comes from Status instead: a server that really is
 	// down is the state the caller wanted, whatever pg_ctl said on its way
 	// there, and a server that is still up is a failure worth reporting.
-	// If pg_ctl exhausted its own wait, give the signaled postmaster the
-	// rest of our stop budget before handing control back to the caller.
-	if time.Since(started) >= stopWaitSeconds*time.Second && stopCtx.Err() == nil {
-		for stopCtx.Err() == nil {
-			running, statusErr := s.Status(stopCtx)
-			if statusErr != nil || !running {
-				break
-			}
-			select {
-			case <-stopCtx.Done():
-			case <-time.After(100 * time.Millisecond):
-			}
+	// Even an early pg_ctl failure can leave a signaled postmaster shutting
+	// down. Status can report running during that window, so only a down
+	// result settles the stop before its deadline.
+	for stopCtx.Err() == nil {
+		running, statusErr := s.Status(stopCtx)
+		if statusErr == nil && !running {
+			return nil
+		}
+		select {
+		case <-stopCtx.Done():
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
 	// The stop deadline must not also cancel the final state check.

@@ -43,10 +43,11 @@ func newDbMemoryReentryCmd() *cobra.Command {
 				return errors.New("memory-reentry requires a DSN for an already-running PostgreSQL server")
 			}
 			ctx := cmd.Context()
-			dsn, err := resolveDSN(ctx, dsn)
+			dsn, release, err := resolveDSN(ctx, dsn)
 			if err != nil {
 				return errors.New("memory-reentry could not resolve the database DSN")
 			}
+			defer release()
 			pool, err := openDatabasePool(ctx, dsn)
 			if err != nil {
 				return errors.New("memory-reentry could not open the configured database")

@@ -333,10 +333,11 @@ func restoreDumpArchive(ctx context.Context, configured, path string, noOwner bo
 	if err := precheckPgClient(configured, "pg_restore", pgRestoreMissing); err != nil {
 		return fmt.Errorf("rafikid db restore: %w", err)
 	}
-	dsn, err := resolvePGToolDSN(ctx, configured)
+	dsn, release, err := resolvePGToolDSN(ctx, configured)
 	if err != nil {
 		return err
 	}
+	defer release()
 	pgRestore, err := pgClientPath(configured, "pg_restore", pgRestoreMissing)
 	if err != nil {
 		return fmt.Errorf("rafikid db restore: %w", err)

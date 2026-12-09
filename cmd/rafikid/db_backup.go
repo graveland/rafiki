@@ -217,10 +217,11 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 	if err := precheckPgClient(configured, "pg_dump", pgDumpMissing); err != nil {
 		return fmt.Errorf("rafikid db backup: %w", err)
 	}
-	dsn, err := resolvePGToolDSN(ctx, configured)
+	dsn, release, err := resolvePGToolDSN(ctx, configured)
 	if err != nil {
 		return err
 	}
+	defer release()
 	pgDump, err := pgClientPath(configured, "pg_dump", pgDumpMissing)
 	if err != nil {
 		return fmt.Errorf("rafikid db backup: %w", err)

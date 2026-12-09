@@ -370,7 +370,7 @@ func TestResolveDSNConsumesPrivatePGPassword(t *testing.T) {
 				c.NoError(err)
 			}
 			c.Eq(tc.dsn, db)
-			dsn, err := resolveDSN(context.Background(), db)
+			dsn, _, err := resolveDSN(context.Background(), db)
 			c.NoError(err)
 			if tc.want != password {
 				c.Eq(tc.dsn, dsn, "preserve explicit password byte for byte")
@@ -396,7 +396,7 @@ func TestDatabaseConfigErrorDoesNotRevealPassword(t *testing.T) {
 	old := pgPassword
 	t.Cleanup(func() { pgPassword = old })
 	pgPassword = "' synthetic-secret suffix"
-	dsn, err := resolveDSN(context.Background(), "host=localhost port=not-a-port")
+	dsn, _, err := resolveDSN(context.Background(), "host=localhost port=not-a-port")
 	c.NoError(err)
 	_, err = openDatabasePool(context.Background(), dsn)
 	c.Error(err)

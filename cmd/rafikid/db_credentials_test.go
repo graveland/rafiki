@@ -76,7 +76,7 @@ func TestDBCredentialsMatchPgxParser(t *testing.T) {
 			c.NoError(databaseConfigError(err))
 			c.True(want.Password == tc.pwd, "fixture must pick the expected source")
 			privateDBCredentials(t, marker, "")
-			resolved, err := resolveDSN(t.Context(), tc.dsn)
+			resolved, _, err := resolveDSN(t.Context(), tc.dsn)
 			c.NoError(err)
 			got, err := pgconn.ParseConfig(resolved)
 			c.NoError(databaseConfigError(err))
@@ -117,7 +117,7 @@ func TestDBCredentialsTLSClientBoundary(t *testing.T) {
 		{" sslpassword=", ""},
 	} {
 		dsn := "host=localhost user=alice dbname=app sslkey=fixture.key" + tc.suffix
-		resolved, err := resolveDSN(t.Context(), dsn)
+		resolved, _, err := resolveDSN(t.Context(), dsn)
 		c.NoError(err)
 		for _, name := range []string{"psql", "pg_dump", "pg_restore"} {
 			inv, err := pgToolInvocation("test", "/unused", name, dsn, resolved, []string{"--version"},
@@ -267,14 +267,14 @@ func TestDBCredentialsPgxEncryptedTLSKey(t *testing.T) {
 	t.Setenv("PGSSLROOTCERT", "")
 	privateDBCredentials(t, "", marker)
 	dsn := "host=localhost user=alice sslmode=require sslcert='" + certPath + "' sslkey='" + keyPath + "'"
-	resolved, err := resolveDSN(t.Context(), dsn)
+	resolved, _, err := resolveDSN(t.Context(), dsn)
 	c.NoError(err)
 	cfg, err := pgconn.ParseConfig(resolved)
 	c.NoError(databaseConfigError(err))
 	c.Eq(1, len(cfg.TLSConfig.Certificates))
 
 	// An explicit wrong passphrase is not silently replaced with the fallback.
-	resolved, err = resolveDSN(t.Context(), dsn+" sslpassword=explicit-wrong-marker")
+	resolved, _, err = resolveDSN(t.Context(), dsn+" sslpassword=explicit-wrong-marker")
 	c.NoError(err)
 	_, err = pgconn.ParseConfig(resolved)
 	err = databaseConfigError(err)
@@ -363,7 +363,7 @@ func TestDBCredentialsTLSFallbackOnlyForSelectedClientKey(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := assert.NewAborting(t)
 			dsn := "host=localhost user=alice dbname=app " + tc.options
-			resolved, err := resolveDSN(t.Context(), dsn)
+			resolved, _, err := resolveDSN(t.Context(), dsn)
 			c.NoError(err)
 			params, err := parseConninfo(resolved)
 			c.NoError(err)
@@ -473,9 +473,13 @@ func TestDBCredentialsPGToolProbeMatchesClient(t *testing.T) {
 			toolDSN := tc.dsn
 			if tc.name != "embedded" {
 				// The embedded case starts at the DSN returned by resolveEmbedded.
-				var err error
-				toolDSN, err = resolvePGToolDSN(t.Context(), tc.dsn)
+				var (
+					release func()
+					err     error
+				)
+				toolDSN, release, err = resolvePGToolDSN(t.Context(), tc.dsn)
 				c.NoError(err)
+				release()
 			}
 			inv, err := pgToolInvocation("rafikid db backup", "pg_dump", "pg_dump", tc.dsn, toolDSN, nil, before)
 			c.NoError(err)

@@ -66,7 +66,7 @@ func TestResolveDSNEmbeddedDoesNotSwallowDefaultsFailure(t *testing.T) {
 	pointResolverAt(t, fakeEmbeddedServer(t))
 	fail := &pgconn.PgError{Code: sqlstateDuplicateDatabase, Message: "defaults failed"}
 	stubCreateDatabase(t, fail)
-	dsn, err := resolveDSN(context.Background(), embeddedDSN)
+	dsn, _, err := resolveDSN(context.Background(), embeddedDSN)
 	if dsn != "" || !errors.Is(err, fail) {
 		t.Fatalf("resolveDSN = (%q, %v), want no DSN and the defaults failure", dsn, err)
 	}

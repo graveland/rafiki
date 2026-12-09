@@ -125,7 +125,7 @@ esac`)
 status) exit 0 ;;
 stop) echo "pg_ctl: server does not shut down" >&2; exit 1 ;;
 esac`)
-	err := s.Stop(context.Background())
+	err := s.stopLocked(context.Background(), 250*time.Millisecond)
 	c.Error(err, "want an error for a failed shutdown, got nil")
 	c.StrContains(err.Error(), "stop failed", "error, got: %v", err)
 	c.StrContains(err.Error(), "does not shut down", "the failure must carry pg_ctl's own message, got: %v", err)
@@ -136,7 +136,7 @@ esac`)
 status) echo "pg_ctl: cannot stat the directory" >&2; exit 4 ;;
 stop) echo "pg_ctl: bad things" >&2; exit 1 ;;
 esac`)
-	err = s.Stop(context.Background())
+	err = s.stopLocked(context.Background(), 250*time.Millisecond)
 	c.Error(err, "want an error when status cannot answer, got nil")
 	c.StrContains(err.Error(), "bad things", "error, got: %v", err)
 	c.StrContains(err.Error(), "cannot stat the directory", "the status failure must be named too, got: %v", err)
@@ -315,8 +315,7 @@ func TestEnsureLockedRunsUnderAHeldLock(t *testing.T) {
 	assertPgCtlVerbs(t, log, "status")
 }
 
-// Cancellation lands while pg_ctl is still handling a shutdown request. The
-// fixture holds that command until cancellation has been delivered.
+// Status reports running until the stop barrier opens.
 func TestEnsureCompletesInterruptedRestart(t *testing.T) {
 	s, _ := fakeRunningServer(t)
 	stopped := shellQuote(filepath.Join(s.DataDir, "stopped"))
@@ -339,13 +338,13 @@ func TestEnsureCompletesInterruptedRestartOnARealServer(t *testing.T) {
 	c.NoError(err)
 	realBin := filepath.Join(s.BinDir, "bin")
 	pgctl := shellQuote(filepath.Join(realBin, "pg_ctl"))
-	// Interpose only pg_ctl's return from stop, not PostgreSQL's lifecycle.
+	// Gate the real stop so the server is still up when cancellation lands.
 	// The cached shared artifact is never modified.
 	bin := filepath.Join(s.DataDir, "fixture", "bin")
 	c.NoError(os.MkdirAll(bin, 0o700))
 	c.NoError(os.Symlink(filepath.Join(s.BinDir, "bin", "postgres"), filepath.Join(bin, "postgres")))
 	s.BinDir = filepath.Dir(bin)
-	interruptStopDuringRestart(t, s, "exec "+pgctl+" \"$@\"", pgctl+" \"$@\" || exit $?", func(ctx context.Context) {
+	interruptStopDuringRestart(t, s, "exec "+pgctl+" \"$@\"", "exec "+pgctl+" \"$@\"", func(ctx context.Context) {
 		cmd := command(ctx, filepath.Join(realBin, "psql"), "-XAt", "-d", s.MaintenanceDSN(), "-c", "SELECT 1")
 		out, err := cmd.CombinedOutput()
 		c.NoError(err, "query after interrupted restart: %s", out)
@@ -361,11 +360,15 @@ func interruptStopDuringRestart(t *testing.T, s Server, other, stop string, veri
 	requested := filepath.Join(s.DataDir, "stop-requested")
 	proceed := filepath.Join(s.DataDir, "stop-proceed")
 	writeFakePgCtl(t, s, `if [ "$1" = stop ]; then
-	`+stop+`
 	: > `+shellQuote(requested)+`
-	for n in 1 2 3 4 5 6 7 8 9 10; do
-		test ! -e `+shellQuote(proceed)+` || exit 0
-		sleep 1
+	for n in 1 2 3 4 5; do
+		for tick in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+			if [ -e `+shellQuote(proceed)+` ]; then
+				`+stop+`
+				exit $?
+			fi
+			sleep 0.05
+		done
 	done
 	exit 99
 fi
@@ -376,8 +379,23 @@ fi
 	defer interrupt()
 	done := make(chan error, 1)
 	go func() { _, err := s.Ensure(callCtx); done <- err }()
+	waitForStopMarker(t, ctx, done, requested)
+	interrupt()
+	assertRestartWaits(t, done)
+	c.NoError(os.WriteFile(proceed, nil, 0o600))
+	select {
+	case err := <-done:
+		c.ErrorIs(err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("Ensure did not finish the restart")
+	}
+	verify(ctx)
+}
+
+func waitForStopMarker(t *testing.T, ctx context.Context, done <-chan error, marker string) {
+	t.Helper()
 	for {
-		if _, err := os.Stat(requested); err == nil {
+		if _, err := os.Stat(marker); err == nil {
 			break
 		}
 		select {
@@ -388,22 +406,64 @@ fi
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	interrupt()
-	// Hold the barrier until the original implementation would have abandoned
-	// the stop. The fixed implementation must still be waiting at this point.
+}
+
+func assertRestartWaits(t *testing.T, done <-chan error) {
+	t.Helper()
 	select {
 	case err := <-done:
-		t.Fatalf("Ensure abandoned the shutdown: %v", err)
+		t.Fatalf("Ensure returned before shutdown completed: %v", err)
 	case <-time.After(200 * time.Millisecond):
 	}
+}
+
+func TestStopLockedRunsWithCanceledContext(t *testing.T) {
+	s, log := fakePgCtl(t, "exit 0")
+	c := assert.NewAborting(t)
+	unlock, err := s.Lock(t.Context())
+	c.NoError(err)
+	defer unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	c.NoError(s.StopLocked(ctx))
+	assertPgCtlVerbs(t, log, "stop")
+}
+
+func TestEnsureWaitsAfterEarlyStopError(t *testing.T) {
+	s, _ := fakeRunningServer(t)
+	c := assert.NewAborting(t)
+	requested := shellQuote(filepath.Join(s.DataDir, "stop-requested"))
+	checked := filepath.Join(s.DataDir, "pending-stop-checked")
+	proceed := filepath.Join(s.DataDir, "stop-proceed")
+	writeFakePgCtl(t, s, `case "$1" in
+stop) : > `+requested+`; exit 1 ;;
+status)
+	if [ -e `+requested+` ]; then
+		if [ -e `+shellQuote(proceed)+` ]; then exit 3; fi
+		: > `+shellQuote(checked)+`
+	fi ;;
+start) rm -f `+requested+` ;;
+esac`)
+	s.Settings = []Setting{{Name: "work_mem", Value: "24MB"}}
+	s.RestartStale = func() bool { return true }
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := s.Ensure(ctx); done <- err }()
+	waitForStopMarker(t, ctx, done, checked)
+	// Open the barrier even if the assertion fails, so the stop can settle.
+	defer func() { _ = os.WriteFile(proceed, nil, 0o600) }()
+	assertRestartWaits(t, done)
 	c.NoError(os.WriteFile(proceed, nil, 0o600))
 	select {
 	case err := <-done:
-		c.ErrorIs(err, context.Canceled)
+		c.NoError(err)
 	case <-ctx.Done():
-		t.Fatal("Ensure did not finish the restart")
+		t.Fatal("Ensure did not recover after the early stop error")
 	}
-	verify(ctx)
+	running, err := s.Status(ctx)
+	c.NoError(err)
+	c.True(running, "the postmaster must be running after recovery")
 }
 
 func TestEnsureDefersRestartWhileServerIsClaimed(t *testing.T) {
@@ -419,6 +479,9 @@ func TestEnsureDefersRestartWhileServerIsClaimed(t *testing.T) {
 	c.NoError(err, "a competing Ensure must leave the claimed server running")
 	assertPgCtlVerbs(t, log, "status", "status")
 	release()
+	// Once the claim is gone, Ensure may replace the server.
+	writeFakePgCtl(t, s, "exit 0")
 	_, err = s.Ensure(ctx)
-	c.ErrorContains(err, "stop failed", "once the claim is gone the fake stop is reached")
+	c.NoError(err)
+	assertPgCtlVerbs(t, log, "status", "status", "status", "stop", "start")
 }

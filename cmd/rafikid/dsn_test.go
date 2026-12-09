@@ -58,8 +58,9 @@ func TestResolveDSNPassesThroughOtherValues(t *testing.T) {
 
 	c := assert.NewAborting(t)
 	for _, dsn := range []string{"postgres://u@h/db", "host=/tmp dbname=x"} {
-		got, err := resolveDSN(context.Background(), dsn)
+		got, release, err := resolveDSN(context.Background(), dsn)
 		c.NoError(err, "resolveDSN(%q) returned error", dsn)
+		defer release()
 		c.Eq(dsn, got, "resolveDSN(%q) must pass through, got", dsn)
 	}
 }
@@ -98,7 +99,7 @@ func TestResolveDSNEmbeddedUsesEmbedpg(t *testing.T) {
 	}
 
 	c := assert.NewAborting(t)
-	_, err = resolveDSN(context.Background(), "embedded")
+	_, _, err = resolveDSN(context.Background(), "embedded")
 	c.Error(err, "want an error when the binary download fails, got nil")
 	c.ErrorContains(err, "embedded database:", "error must be wrapped as an embedded-database failure, got: %v", err)
 	c.Eq(int32(1), hits.Load(), "want exactly one artifact request, got")

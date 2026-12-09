@@ -72,14 +72,17 @@ Everything after "--" is handed to psql unchanged.`,
 			if err := precheckPgClient(db, "psql", psqlMissing); err != nil {
 				return err
 			}
-			dsn, err := resolvePGToolDSN(cmd.Context(), db)
+			dsn, release, err := resolvePGToolDSN(cmd.Context(), db)
 			if err != nil {
 				return err
 			}
+			defer release()
 			inv, err := psqlInvocation(db, dsn, args, os.Environ())
 			if err != nil {
 				return err
 			}
+			// The use claim is close-on-exec. It covers provisioning but does
+			// not carry over to the exec-replaced client.
 			if inv.sslPassword == "" {
 				fmt.Fprintln(os.Stderr, inv.target)
 				return execProcess(inv.path, inv.argv, inv.env)

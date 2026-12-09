@@ -42,15 +42,11 @@ func dbDSNDefault() string {
 
 // connectPool opens a pool against db, erroring with the flag/env hint a
 // caller needs when neither was set.
-func connectPool(ctx context.Context, db string) (*pgxpool.Pool, error) {
+func connectPool(ctx context.Context, db string) (*pgxpool.Pool, func(), error) {
 	if db == "" {
-		return nil, errors.New("--db (or RAFIKI_DB, or RAFIKI_TEST_DSN) is required")
+		return nil, nil, errors.New("--db (or RAFIKI_DB, or RAFIKI_TEST_DSN) is required")
 	}
-	dsn, err := resolveDSN(ctx, db)
-	if err != nil {
-		return nil, err
-	}
-	return openDatabasePool(ctx, dsn)
+	return openResolvedDatabasePool(ctx, db)
 }
 
 // jsonMode maps the -j/-J flag pair onto the render mode shared with
@@ -113,11 +109,11 @@ func newAgentStatsCmd() *cobra.Command {
 			jm := jsonModeFromCmd(cmd)
 
 			ctx := context.Background()
-			pool, err := connectPool(ctx, db)
+			pool, closePool, err := connectPool(ctx, db)
 			if err != nil {
 				return err
 			}
-			defer pool.Close()
+			defer closePool()
 			// No Pricer here: see the original comment in agent_cli.go.
 			b := local.New(local.Options{Pool: pool})
 
@@ -160,11 +156,11 @@ func newAgentSearchCmd() *cobra.Command {
 			v.Limit, _ = cmd.Flags().GetInt("limit")
 
 			ctx := context.Background()
-			pool, err := connectPool(ctx, db)
+			pool, closePool, err := connectPool(ctx, db)
 			if err != nil {
 				return err
 			}
-			defer pool.Close()
+			defer closePool()
 			b := local.New(local.Options{Pool: pool})
 
 			f, err := agentcli.BindSearchFilter(*v)
@@ -197,11 +193,11 @@ func newAgentExportCmd() *cobra.Command {
 			jm := jsonModeFromCmd(cmd)
 
 			ctx := context.Background()
-			pool, err := connectPool(ctx, db)
+			pool, closePool, err := connectPool(ctx, db)
 			if err != nil {
 				return err
 			}
-			defer pool.Close()
+			defer closePool()
 			b := local.New(local.Options{Pool: pool})
 
 			tr, err := b.Export(ctx, insights.ScopeAll(), args[0])
@@ -241,11 +237,11 @@ func newAgentQueryCmd() *cobra.Command {
 
 func runAgentQuery(cmd *cobra.Command, args []string) error {
 	db := dbFromCmd(cmd)
-	pool, err := connectPool(cmd.Context(), db)
+	pool, closePool, err := connectPool(cmd.Context(), db)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	defer closePool()
 	b := local.New(local.Options{Pool: pool})
 
 	v := filterValsFromCmd(cmd)
@@ -401,11 +397,11 @@ func runFindingsList(cmd *cobra.Command) error {
 	status, _ := cmd.Flags().GetString("status")
 
 	ctx := context.Background()
-	pool, err := connectPool(ctx, db)
+	pool, closePool, err := connectPool(ctx, db)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	defer closePool()
 	b := local.New(local.Options{Pool: pool})
 
 	rows, err := b.Findings(ctx, store.FindingFilter{Axis: axis, Skill: skill, Status: status})
@@ -445,11 +441,11 @@ func runFindingsSetStatus(cmd *cobra.Command, id, status string) error {
 	jm := jsonModeFromCmd(cmd)
 
 	ctx := context.Background()
-	pool, err := connectPool(ctx, db)
+	pool, closePool, err := connectPool(ctx, db)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	defer closePool()
 	b := local.New(local.Options{Pool: pool})
 
 	row, err := b.SetFindingStatus(ctx, id, status)
@@ -956,20 +952,15 @@ func runAnalyze(a analyzeArgs) error {
 
 	ctx := context.Background()
 	var pool *pgxpool.Pool
-	var closePool bool
-	// Corpus-only runs need no database pool
-	if a.CorpusDir != "" && a.DB == "" {
-		closePool = false
-	} else {
+	// Corpus-only runs with no DSN need no database pool.
+	if a.CorpusDir == "" || a.DB != "" {
+		var closePool func()
 		var err error
-		pool, err = connectPool(ctx, a.DB)
+		pool, closePool, err = connectPool(ctx, a.DB)
 		if err != nil {
 			return err
 		}
-		closePool = true
-	}
-	if closePool {
-		defer pool.Close()
+		defer closePool()
 	}
 
 	// The pricer is what makes every Analyze run below report a real
@@ -1191,11 +1182,11 @@ func agentFindingsCmd(args []string) error {
 	}
 
 	ctx := context.Background()
-	pool, err := connectPool(ctx, *db)
+	pool, closePool, err := connectPool(ctx, *db)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	defer closePool()
 	b := local.New(local.Options{Pool: pool})
 
 	rows, err := b.Findings(ctx, store.FindingFilter{Axis: *axis, Skill: *skill, Status: *status})
@@ -1221,11 +1212,11 @@ func agentFindingsSetStatusCmd(verb, db string, ids []string, indent, compact bo
 	}
 
 	ctx := context.Background()
-	pool, err := connectPool(ctx, db)
+	pool, closePool, err := connectPool(ctx, db)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	defer closePool()
 	b := local.New(local.Options{Pool: pool})
 
 	row, err := b.SetFindingStatus(ctx, ids[0], status)
