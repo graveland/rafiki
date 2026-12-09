@@ -99,10 +99,8 @@ type childState struct {
 	parents map[string]string
 }
 
-// maxPendingLinks bounds a child's pending links: every send/steer to a busy
-// child appends one, so a coordinator looping sends at a long-open turn could
-// otherwise grow the slice without bound. The oldest links are kept because the
-// FIRST link is the one that sets rafiki.turn.trigger.
+// maxPendingLinks bounds links supplied by explicit LinkNext callers.
+// Keep the oldest links: the first supplies rafiki.turn.trigger.
 const maxPendingLinks = 8
 
 type turnState struct {
@@ -595,7 +593,9 @@ func (o *Observer) ObserveSubagent(childID, messageID, parentToolUseID string) {
 	o.childLocked(childID).parents[messageID] = parentToolUseID
 }
 
-// LinkNext records a span link for targetChildID's next turn.
+// LinkNext records a span link for targetChildID's next turn. Use only when
+// the cause is known to belong to that turn; a spawn or inbox receipt alone
+// does not establish turn membership.
 //
 // It keeps at most maxPendingLinks links per target: a caller that links
 // without the target ever opening a turn must not be able to grow the slice

@@ -58,7 +58,7 @@ func (s childScope) Authorize(target string) error {
 }
 
 func (s childScope) AuthorizeSend(target string, mode inbox.Mode, steps []protocol.SendStep) (bool, error) {
-	asAgent, err := classifySendSender(s.c.st.Get(s.childID))
+	asAgent, err := classifySendSender(s.c.sendSenderSnapshot(s.childID))
 	if err != nil {
 		return false, connectapi.ConnectErr(err)
 	}

@@ -262,7 +262,7 @@ func TestAgentViewRefusesCursorsOnANonDBChild(t *testing.T) {
 func TestAgentViewUserFaceIsPageable(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	f := agentViewDBFixtureFor(t)
-	us := newUserSpawner(f.ctrl, users.Identity{})
+	us := newUserSpawner(f.ctrl, users.Identity{IsAdmin: true})
 	ctx := context.Background()
 	target := "c_grandchild"
 

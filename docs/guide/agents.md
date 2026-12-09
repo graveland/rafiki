@@ -158,7 +158,7 @@ tree:
 | Tool | Purpose |
 |---|---|
 | `agent_spawn` | start a subagent (`kind: fundi\|claude`); returns a handle immediately, does not block. `fork_from` or `from_tag` starts it from a point in another agent's history, by reference |
-| `agent_list` | your subtree: id, name, model, status, assigned task; `scope="owner"` also lists every other agent your owner owns, marked as outside your subtree. One page is at most 50 agents (`status=` narrows it): a longer list keeps the first 50 and appends an exact "N more agents not shown" trailer, for every caller including a user credential's whole-daemon list |
+| `agent_list` | your subtree: id, name, model, status, assigned task; `scope="owner"` also lists every other agent your owner owns, marked as outside your subtree. One page is at most 50 agents (`status=` narrows it): a longer list keeps the first 50 and appends an exact "N more agents not shown" trailer, for every caller including an admin's whole-daemon list |
 | `agent_view` | a readable agent's transcript — your subtree's, or another agent your owner owns: the newest entries, or a page (`before=`/`after=`), one entry in full (`entry=`), or a search (`find=`) by the cursors its markers print. Reads LIVE agents only; a closed agent's conversation is read with `conversation_export` instead |
 | `agent_send` | as a fundi or claude agent, send an attributed `STEER` message to any readable agent other than yourself |
 | `agent_route` | steer a descendant's provider routing — `prefer`/`sort`/`quant`; `only` is operator-only |
@@ -223,8 +223,11 @@ Agents cannot send `ABORT`, run slash commands in a message, or run
 operation to interrupt a worker without killing it; `agent_kill` still works
 within its existing scope. On Connect, `PROMPT` and `STEER` from agent
 credentials both become agent messages; user and UDS sends remain plain,
-as do script sends to descendants. Non-admin user credentials can use MCP
-`agent_send`, `agent_kill`, and `agent_view` only on their own agents.
+as do script sends to descendants. Non-admin user credentials can list only their own agents in MCP, and
+`agent_send`, `agent_kill`, `agent_view`, `agent_set_budget`, and `agent_route`
+cannot address another owner’s agents. Foreign, unknown, and unowned addresses
+get the same refusal. Admins retain fleet access; changing a budget through
+user MCP still requires a top-level target.
 
 **Script receivers:** An agent's send arrives as wrapped `STEER` even when it
 requested `PROMPT`. Readable same-owner peers, including agents in other trees,

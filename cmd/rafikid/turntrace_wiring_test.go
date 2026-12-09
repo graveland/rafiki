@@ -110,49 +110,65 @@ func TestTurnTracePublishEventFeedsObserver(t *testing.T) {
 	c.Eq("openrouter/deepseek/deepseek-chat", model.AsString(), "gen_ai.request.model")
 }
 
-// A child a coordinator spawned inherits its cause: the parent's OPEN turn is
-// linked onto the child's first turn with reason "spawn", which is also that
-// turn's trigger.
-func TestTurnTraceSpawnLinksParentTurn(t *testing.T) {
-	c := assert.NewAborting(t)
-	ctrl := newTestController(t)
-	tp, rec := newTraceObserver(t)
-	ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
-
-	parentID := spawnTestChild(t, ctrl, nil)
-	ctrl.publishEvent(parentID, traceTurnStart())
-	parentTurn := ctrl.trace.TurnSpanContext(parentID)
-	c.Require().True(parentTurn.IsValid(), "parent turn span context")
-
-	childID := spawnTestChildWithParent(t, ctrl, parentID)
-	ctrl.publishEvent(childID, traceTurnStart())
-	ctrl.publishEvent(childID, traceTurnEnd())
-
-	// A fake-pi child has no name, so the observer falls back to the child id.
-	turn := traceSpanNamed(rec.Ended(), "invoke_agent "+childID)
-	c.Require().NotNil(turn, "no turn span for the spawned child")
-
-	links := turn.Links()
-	c.Require().Eq(1, len(links), "links on the child's first turn")
-	c.Eq(parentTurn.SpanID(), links[0].SpanContext.SpanID(), "link target span")
-
-	var reason string
-	for _, kv := range links[0].Attributes {
-		if string(kv.Key) == "rafiki.link.reason" {
-			reason = kv.Value.AsString()
+// Even a launch from an open parent turn does not identify the first turn.
+// Cover actual peer admission and the separate plain initial-prompt send used
+// by spawn tools. Both work, but neither supplies a turn-membership witness.
+func TestTurnTraceSpawnDoesNotGuessFirstTurnCause(t *testing.T) {
+	for _, initialPrompt := range []bool{false, true} {
+		name := "first-peer-turn"
+		if initialPrompt {
+			name = "causal-initial-prompt"
 		}
+		t.Run(name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctrl := newTestController(t)
+			tp, rec := newTraceObserver(t)
+			ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
+			owner := users.Identity{UserID: "u_trace_owner", Username: "trace-owner"}
+			parent := spawnOwnedChild(t, ctrl, owner)
+			peer := spawnOwnedChild(t, ctrl, owner)
+			ctrl.publishEvent(parent, traceTurnStart())
+			ctrl.publishEvent(peer, traceTurnStart())
+			ck.True(ctrl.trace.TurnSpanContext(parent).IsValid())
+			store := sendTestQueue(ctrl)
+			spawned, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+				ParentChildID: parent, Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: fakePiBin(t), NoSession: true,
+			}, owner)
+			ck.NoError(err)
+			id := spawned.ChildID
+			if initialPrompt {
+				ck.NoError(ctrl.Send(id, []byte(`{"type":"prompt","message":"initial prompt"}`)))
+			} else {
+				_, err := newControllerSpawner(ctrl, peer).Send(t.Context(), tools.SendSpec{ChildID: id, Message: "peer starts work"})
+				ck.NoError(err)
+			}
+			rows, err := store.Pending(t.Context(), id)
+			ck.NoError(err)
+			ck.Len(rows, 1)
+			if initialPrompt {
+				ck.Eq(inbox.ModePrompt, rows[0].Mode)
+				ck.Eq("initial prompt", rows[0].Text)
+			} else {
+				ck.Eq(inbox.ModeSteer, rows[0].Mode)
+				ck.StrContains(rows[0].Text, "from "+peer)
+			}
+			ctrl.publishEvent(id, traceTurnStart())
+			ctrl.publishEvent(id, traceTurnEnd())
+			turn := traceSpanNamed(rec.Ended(), "invoke_agent "+id)
+			ck.NotNil(turn)
+			ck.Empty(turn.Links(), "launch alone must not link a turn")
+			trigger, ok := traceAttr(turn, "rafiki.turn.trigger")
+			ck.True(ok)
+			ck.Eq("unknown", trigger.AsString())
+		})
 	}
-	c.Eq("spawn", reason, "rafiki.link.reason")
-	trigger, ok := traceAttr(turn, "rafiki.turn.trigger")
-	c.True(ok, "missing rafiki.turn.trigger")
-	c.Eq("spawn", trigger.AsString(), "rafiki.turn.trigger")
 }
 
 // Exercise the real queue admission and delivery callback. The later start
 // is explicitly unrelated: the steer was refused or delivered and consumed
 // before the active turn ended.
 func TestTurnTraceSendDoesNotLinkUnrelatedTurn(t *testing.T) {
-	for _, route := range []string{"tool-budget", "tool-mid-turn", "connect-mid-turn"} {
+	for _, route := range []string{"tool-budget", "tool-mid-turn", "connect-mid-turn", "operator-mid-turn"} {
 		t.Run(route, func(t *testing.T) {
 			ck := assert.NewAborting(t)
 			ctrl := ownerReadBase(t)
@@ -183,7 +199,16 @@ func TestTurnTraceSendDoesNotLinkUnrelatedTurn(t *testing.T) {
 					_, err := newControllerSpawner(ctrl, from).Send(t.Context(), tools.SendSpec{ChildID: to, Message: "mid-turn"})
 					ck.NoError(err)
 				} else {
-					ctx := server.WithIdentity(t.Context(), &server.Identity{UserID: "u_owner", Via: server.ProvenanceChildToken, ChildID: from})
+					ctx := t.Context()
+					if route == "connect-mid-turn" {
+						ctx = server.WithIdentity(ctx, &server.Identity{UserID: "u_owner", Via: server.ProvenanceChildToken, ChildID: from})
+					} else {
+						opCtx, op := tp.Tracer("test").Start(ctx, "operator send")
+						defer op.End()
+						ck.True(op.SpanContext().IsValid())
+						ck.Nil(server.IdentityFromContext(opCtx))
+						ctx = opCtx
+					}
 					_, err := (connectAccepter{c: ctrl}).Accept(ctx, inbox.Inbound{ChildID: to, Mode: inbox.ModeSteer, Text: "mid-turn"})
 					ck.NoError(err)
 				}
@@ -283,7 +308,7 @@ func TestTurnTraceAbortRecordsNoLink(t *testing.T) {
 	insertScriptChild(ctrl, targetID)
 
 	// A valid operator span in the context: without the ModeAbort guard this is
-	// exactly what would be linked.
+	// what a naive admission-time span link would use.
 	ctx, op := tp.Tracer("test").Start(t.Context(), "operator")
 	defer op.End()
 
@@ -346,8 +371,7 @@ func TestTurnTraceSpawnFailureLeavesNoObserverState(t *testing.T) {
 	ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
 
 	// A store whose initial insert fails refuses the spawn AFTER child.Spawn
-	// succeeded, so the operator link was already queued. fs.failed names the
-	// child id the refused spawn used.
+	// succeeded. fs.failed names the candidate id that must never get a link.
 	fs := &failingChildStore{}
 	ctrl.children = fs
 

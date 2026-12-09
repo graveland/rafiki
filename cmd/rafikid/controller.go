@@ -270,6 +270,10 @@ type Controller struct {
 	// provider.ignore at all.
 	providerGuard *routing.ProviderGuard
 
+	// sendSenderLookup overrides only the send classification read in tests.
+	// Target authority and all other lookups still use the real store.
+	sendSenderLookup func(string) (childstore.Snapshot, bool)
+
 	// trace builds one span per turn from the normalized event stream (see
 	// turntrace_wiring.go). Nil until EnableTracing runs; every method is
 	// nil-safe, so an untraced daemon publishes events unchanged.
@@ -2805,17 +2809,8 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 
 	now := time.Now()
 
-	// Causality for the child's first turn, recorded before the child exists so
-	// the link is queued before any event it could publish. A parent's open
-	// turn is the cause when a coordinator spawned it; otherwise whatever span
-	// the operator's request carried (a Connect server span, a CLI call, a
-	// scheduler fire) is. With neither, the turn opens with trigger "unknown".
-	if req.ParentChildID != "" {
-		c.trace.LinkNext(childID, c.trace.TurnSpanContext(req.ParentChildID), "spawn")
-	} else if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
-		c.trace.LinkNext(childID, sc, "operator")
-	}
-
+	// Launch does not identify the work that will start the first turn.
+	// Even a tool's initial prompt is submitted separately after launch.
 	ch, err := child.Spawn(ctx, spec)
 	if err != nil {
 		c.wsLabelsMu.Lock()

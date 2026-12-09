@@ -14,6 +14,16 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
+// sendSenderSnapshot reads the one stored observation used to select the
+// send authority path; the test override can hold an observation across a
+// resume replacement without changing any other store read.
+func (c *Controller) sendSenderSnapshot(id string) (childstore.Snapshot, bool) {
+	if c.sendSenderLookup != nil {
+		return c.sendSenderLookup(id)
+	}
+	return c.st.Get(id)
+}
+
 // classifySendSender chooses authority from one observed row. A missing row
 // (including the gap during replacement) must never allow program sends,
 // even if the later target authorization would see the replacement.

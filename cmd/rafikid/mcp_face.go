@@ -949,8 +949,8 @@ const mcpSearchScopeStart = "Results are scoped to conversations you own"
 // mcpToolDescriptions overrides a tool's model-facing description on this
 // surface. The blueprint texts are written for a fundi child, which has a
 // native task tool of its own and a live notification channel; an MCP client
-// has neither, and the agent verbs are scoped differently here — a user
-// credential lists the whole daemon, a spawned agent its own subtree with
+// has neither. Non-admin users list their owned children, admins the daemon,
+// and spawned agents their own subtree with
 // scope="owner" available. Composed from the blueprints' own descriptions at
 // init so the shared text cannot drift from the fundi surface.
 var mcpToolDescriptions = func() map[string]string {
@@ -995,10 +995,10 @@ var mcpToolDescriptions = func() map[string]string {
 	return map[string]string{
 		"agent_spawn": mcpSpawnPrefix + "\n\n" + spawnText + "\n\n" + mcpNotificationNote,
 		"agent_list": mcpSurfacePrefix + "Lists agents, each with its id, name, model, " +
-			"current status, working directory and assigned task handle. A user credential " +
-			"lists every agent the daemon knows; a spawned agent lists its own subtree by " +
+			"current status, working directory and assigned task handle. A non-admin user " +
+			"lists owned agents only; an admin lists the whole daemon. A spawned agent lists its own subtree by " +
 			"default, and scope=\"owner\" adds every other agent its owner owns, marked " +
-			"read-only — those you can read (agent_view, conversation_export) but not steer. " +
+			"outside your subtree — you can read and message these agents but cannot manage them. " +
 			"Use it before agent_send or agent_kill to find the id you mean, or to look " +
 			"something up. " + mcpNotificationNote,
 		"agent_view": "Read the transcript of a rafiki agent: its prompts, what it " +

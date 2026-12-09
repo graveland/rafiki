@@ -34,7 +34,7 @@ func userSpawnerFixture(t *testing.T) *Controller {
 		}
 		c.st.Insert(&childstore.Session{
 			ChildID: id, Status: protocol.StatusIdle, Labels: labels,
-			StartedAt: time.Now(), Kind: protocol.KindFundi,
+			StartedAt: time.Now(), Kind: protocol.KindFundi, OwnerUserID: "u_1",
 		})
 	}
 	insert("a_top", "")
@@ -99,7 +99,7 @@ func TestUserSpawnerListToleratesIndeterminateDepth(t *testing.T) {
 		prev = id
 	}
 
-	sp := newUserSpawner(c, users.Identity{UserID: "u_1", Username: "op"})
+	sp := newUserSpawner(c, users.Identity{UserID: "u_1", Username: "op", IsAdmin: true})
 	kids, err := sp.List(context.Background(), tools.ListOpts{})
 	ck.Require().NoError(err)
 	var deep, shallow *tools.AgentInfo
@@ -214,7 +214,7 @@ func TestUserSpawnerSendStaysPlain(t *testing.T) {
 	ctx := context.Background()
 	ck := assert.NewAborting(t)
 	runner := &sendTestRunner{}
-	sp := &userSpawner{c: c, runner: runner}
+	sp := &userSpawner{c: c, owner: users.Identity{UserID: "u1"}, runner: runner}
 	_, err := sp.Send(ctx, tools.SendSpec{ChildID: "c_b", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "result"}}}})
 	ck.EqualError(err, "message is required")
 	ck.Empty(runner.steps, "non-agent steps alone must not run")
@@ -228,4 +228,21 @@ func TestUserSpawnerSendStaysPlain(t *testing.T) {
 	ck.Len(rows, 1)
 	ck.Eq(inbox.ModePrompt, rows[0].Mode)
 	ck.Eq("m\n\nstep output", rows[0].Text)
+}
+
+func TestUserSpawnerEmptyNonAdminIdentityRefuses(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := userSpawnerFixture(t)
+	sp := newUserSpawner(c, users.Identity{})
+	ctx := t.Context()
+	rows, err := sp.List(ctx, tools.ListOpts{})
+	ck.NoError(err)
+	ck.Empty(rows)
+	_, viewErr := sp.View(ctx, tools.ViewSpec{ChildID: "a_top"})
+	_, sendErr := sp.Send(ctx, tools.SendSpec{ChildID: "a_top", Message: "probe"})
+	_, routeErr := sp.SetRouting(ctx, "a_top", "sort=price")
+	for _, err := range []error{viewErr, sendErr, routeErr, sp.Kill(ctx, "a_top"), sp.SetBudget(ctx, "a_top", maxCostChange(12))} {
+		ck.Error(err)
+		ck.StrContains(err.Error(), "is not owned by you")
+	}
 }

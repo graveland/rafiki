@@ -150,6 +150,9 @@ func (r *sendStepRunner) validateSteps(callerID, targetID string, steps []protoc
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			errors.New("send steps need an executor pool; this daemon has none"))
 	}
+	if r.snap == nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("send steps need a child store"))
+	}
 	live := r.pool.Live()
 	plans := make([]ssStepPlan, len(steps))
 	for i, step := range steps {

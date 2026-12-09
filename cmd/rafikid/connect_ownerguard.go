@@ -49,6 +49,9 @@ type ownerGuard struct {
 var _ connectapi.OwnerGuard = ownerGuard{}
 
 func (g ownerGuard) owns(childID string) bool {
+	if g.userID == "" {
+		return false
+	}
 	owner, ok := g.c.OwnerUserIDForChild(childID)
 	return ok && owner == g.userID
 }

@@ -149,24 +149,19 @@ total, so summing cache reads onto the turn would overstate it. The turn carries
 
 ## Links and the agent tree
 
-Cross-child causality is a **span link**, never a parent: a child's
-`invoke_agent` links to the turn that caused it, and the link carries
-`rafiki.link.reason`:
+The daemon does not infer cross-child turn causality from `Spawn` or `Send`.
+A spawn may have no prompt, and even a tool's initial prompt is sent in a
+separate operation. An accepted send may join an active turn or wait in the
+inbox. Neither operation proves which turn consumed a particular message.
+Consequently `invoke_agent` reports `rafiki.turn.trigger=unknown` for these
+turns and does not attach a speculative link to a parent or operator span.
+Dashboards should not use historical `spawn`, `send`, or `operator` triggers
+as evidence of turn membership. The `LinkNext` observer API is for callers
+that can identify the next turn's cause; the daemon does not call it on
+these paths.
 
-- `spawn` — the child was spawned by a parent agent (a link to the parent's
-  open turn);
-- `operator` — a Connect `Spawn` whose context carries the operator's
-  span (the Connect unary server span, itself a child of an inbound W3C
-  `traceparent` when present).
-
-Spawn links are attached at the target's first `TurnStart`; the first pending
-link's reason becomes `rafiki.turn.trigger` (`spawn` or `operator`, otherwise
-`unknown`). A send does not arm a next-turn link: even a successfully queued
-send can join an active turn, so acceptance does not identify the turn that
-consumed it.
-
-Because links do not reparent, a whole agent tree is one query over the
-root-child attribute rather than a trace walk. In Grafana/Tempo TraceQL:
+Root-child grouping is still available without a causal trace link. In
+Grafana/Tempo TraceQL:
 
 ```
 { span.rafiki.root_id = "<root child id>" }

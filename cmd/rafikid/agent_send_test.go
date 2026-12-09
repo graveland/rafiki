@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"testing"
 
+	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -81,22 +83,48 @@ func TestSendsAsAgentByKind(t *testing.T) {
 }
 
 func TestAgentSendMissingSnapshotDoesNotAcquireProgramAuthority(t *testing.T) {
-	c := newTestController(t)
-	ck := assert.NewAborting(t)
-	addSendTestChild(c, "sender", "", protocol.KindFundi, "", false)
-	addSendTestChild(c, "target", "", protocol.KindFundi, "sender", false)
-	// Resume removes then replaces the row. Hold the first observation
-	// across replacement, with no scheduler timing or artificial identity.
-	c.st.Delete("sender")
-	row, found := c.st.Get("sender")
-	ck.False(found)
-	addSendTestChild(c, "sender", "", protocol.KindFundi, "", false)
-	scope := childScope{c: c, childID: "sender"}
-	ck.NoError(scope.Authorize("target"), "the later program guard would admit")
-	_, err := classifySendSender(row, found)
-	ck.Error(err, "the missing observation must refuse, not select the program guard")
-	_, err = scope.AuthorizeSend("target", inbox.ModeAbort, nil)
-	ck.Error(err, "a fresh request sees an agent, not a program")
+	for _, route := range []string{"Connect", "tool"} {
+		t.Run(route, func(t *testing.T) {
+			c := newTestController(t)
+			ck := assert.NewAborting(t)
+			addSendTestChild(c, "sender", "", protocol.KindFundi, "", false)
+			addSendTestChild(c, "target", "", protocol.KindFundi, "sender", false)
+			store := sendTestQueue(c)
+			var reads int
+			c.sendSenderLookup = func(id string) (childstore.Snapshot, bool) {
+				ck.Eq("sender", id)
+				reads++
+				// The first read sees the resume gap. The next target
+				// authorization will see the replacement and would grant
+				// program privileges if the caller dropped the error.
+				c.st.Delete(id)
+				row, found := c.st.Get(id)
+				ck.False(found)
+				addSendTestChild(c, id, "", protocol.KindFundi, "", false)
+				return row, found
+			}
+			const refused = "sender is not a registered agent or script"
+			scope := childScope{c: c, childID: "sender"}
+			if route == "Connect" {
+				asAgent, err := scope.AuthorizeSend("target", inbox.ModeAbort, nil)
+				ck.False(asAgent)
+				ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+				ck.StrContains(err.Error(), refused)
+			} else {
+				sp := newControllerSpawner(c, "sender")
+				runner := &sendTestRunner{}
+				sp.runner = runner
+				_, err := sp.Send(t.Context(), tools.SendSpec{ChildID: "target", Message: "probe", Steps: []protocol.SendStep{{Read: &protocol.PrefillRead{Path: "probe"}}}})
+				requireAgentSendError(t, err, protocol.ErrPermissionDenied, refused)
+				ck.Empty(runner.steps, "program steps must not run")
+			}
+			ck.Eq(1, reads)
+			ck.NoError(scope.Authorize("target"), "strict subtree would admit after replacement")
+			rows, err := store.Pending(t.Context(), "target")
+			ck.NoError(err)
+			ck.Empty(rows)
+		})
+	}
 }
 
 func TestAgentMessageTextNamesTheSender(t *testing.T) {

@@ -20,8 +20,9 @@ import (
 // is one refactor away from being a tool argument, and a tool argument is
 // produced by an LLM that can be prompt-injected.
 //
-// Send, Kill and View reuse the Control owner guard for non-admin users.
-// An admin or the local operator retains unrestricted authority.
+// List, View, Send, Kill, SetBudget and SetRouting reuse the Control owner
+// guard for non-admin users. Admin MCP users omit that guard; the local
+// operator uses Connect, not this spawner.
 type userSpawner struct {
 	c     *Controller
 	owner users.Identity
@@ -42,18 +43,25 @@ func newUserSpawner(c *Controller, owner users.Identity) *userSpawner {
 	return &userSpawner{c: c, owner: owner}
 }
 
-// List reports every child the daemon knows, at absolute depth rather than
-// hops from a binding: an MCP caller is not a node in the tree, so "hops from
-// me" is undefined, while "depth in the daemon's forest" renders the same
-// nesting `rafiki list` shows.
-//
-// opts.Scope is ignored: a user already sees every agent it may, so owner
-// scope adds nothing to this list, and InSubtree stays nil because "in your
-// subtree" is meaningless for a caller with no position in the tree.
+// ownerGuard binds the MCP caller exactly as Control binds a user. An empty
+// non-admin user id does not grant local operator authority.
+func (s *userSpawner) ownerGuard() connectapi.OwnerGuard {
+	if s.owner.IsAdmin {
+		return nil
+	}
+	return ownerGuard{c: s.c, userID: s.owner.UserID}
+}
+
+// List reports the caller's visible children at absolute depth. Users have
+// no position in the tree, so opts.Scope is ignored and InSubtree stays nil.
 func (s *userSpawner) List(context.Context, tools.ListOpts) ([]tools.AgentInfo, error) {
 	snaps := s.c.st.List()
 	out := make([]tools.AgentInfo, 0, len(snaps))
+	g := s.ownerGuard()
 	for _, snap := range snaps {
+		if g != nil && !g.Owns(snap.ChildID) {
+			continue
+		}
 		out = append(out, snapshotInfo(snap, s.c.st.AbsoluteDepth(snap.ChildID)))
 	}
 	sortAgents(out)
@@ -104,8 +112,8 @@ func (s *userSpawner) authorizeTarget(childID string) error {
 	if childID == "" {
 		return errors.New("agent id is required")
 	}
-	if s.owner.UserID != "" && !s.owner.IsAdmin {
-		return (ownerGuard{c: s.c, userID: s.owner.UserID}).Authorize(childID)
+	if g := s.ownerGuard(); g != nil {
+		return g.Authorize(childID)
 	}
 	if _, ok := s.c.st.Get(childID); !ok {
 		return fmt.Errorf("agent %s is not registered", childID)
@@ -186,6 +194,11 @@ func (s *userSpawner) SetBudget(ctx context.Context, childID string, change prot
 	if childID == "" {
 		return errors.New("agent id is required")
 	}
+	if g := s.ownerGuard(); g != nil {
+		if err := g.Authorize(childID); err != nil {
+			return err
+		}
+	}
 	if parent, ok := s.c.st.ParentOf(childID); ok && parent != "" {
 		return fmt.Errorf(
 			"agent %s was spawned by agent %s; change its budget through that agent, or set the budget of the top-level agent that owns the subtree",
@@ -194,16 +207,16 @@ func (s *userSpawner) SetBudget(ctx context.Context, childID string, change prot
 	return s.c.SetChildBudgetAsOperator(ctx, childID, change)
 }
 
-// SetRouting steers any child's routing with OPERATOR authority: a user-bound
-// spawner answers to an authenticated user (or the socket's nil identity),
-// the same identity that reaches Controller.SetChildRoutingAsOperator through
-// the Connect SetRouting RPC. Unlike SetBudget there is no top-level
-// restriction — a steering spec is a global serving property, not the
-// spawning agent's, so an operator may re-route a child at any depth. The
-// empty-id guard matches every other steering verb.
+// SetRouting uses the same owner scope and operator routing permissions as
+// Connect SetRouting. Unlike SetBudget, an owned descendant is eligible.
 func (s *userSpawner) SetRouting(ctx context.Context, childID, spec string) (string, error) {
 	if childID == "" {
 		return "", errors.New("agent id is required")
+	}
+	if g := s.ownerGuard(); g != nil {
+		if err := g.Authorize(childID); err != nil {
+			return "", err
+		}
 	}
 	return s.c.SetChildRoutingAsOperator(ctx, childID, spec)
 }

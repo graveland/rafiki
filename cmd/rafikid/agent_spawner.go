@@ -359,7 +359,7 @@ func (s *controllerSpawner) View(ctx context.Context, spec tools.ViewSpec) (stri
 
 func (s *controllerSpawner) Send(ctx context.Context, spec tools.SendSpec) (tools.SendResult, error) {
 	var wrap func(string) (string, error)
-	sender, found := s.c.st.Get(s.selfID)
+	sender, found := s.c.sendSenderSnapshot(s.selfID)
 	asAgent, err := classifySendSender(sender, found)
 	if err != nil {
 		return tools.SendResult{}, err

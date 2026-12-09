@@ -581,11 +581,20 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 	c.NotEq(sent.Msg.GetMessageId(), aborted.Msg.GetMessageId())
 	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
 	before := agentSendInboxRows(t, pool, peer)
-	for _, target := range []string{peer, "c_missing_" + nextDaemonID()} {
+	unknown := "c_missing_" + nextDaemonID()
+	foreignToken := d.createMCPUser(t)
+	foreign := ownerScopedSpawnFundi(t, ctx, client, foreignToken, "script-foreign")
+	deny := func(target string) string {
 		err := peerSend(ctx, script, "", target, "must not reach a non-descendant", rafikiv1.SendMode_SEND_MODE_PROMPT)
 		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
 		c.StrContains(err.Error(), "is not a descendant of yours")
+		return err.Error()
 	}
+	missing := deny(unknown)
+	for _, target := range []string{peer, foreign} {
+		c.Eq(missing, strings.ReplaceAll(deny(target), target, unknown))
+	}
+	c.Empty(agentSendInboxRows(t, pool, foreign, unknown))
 	c.EqDeep(before, agentSendInboxRows(t, pool, peer), "refused send must not touch the peer inbox")
 
 	descendantStream, err := waitSendScriptSocket(t, ctx, d, descendantID).Receive(ctx, connect.NewRequest(&rafikiv1.ReceiveRequest{}))
@@ -816,4 +825,87 @@ func writeNativeSendToolUse(w http.ResponseWriter, target string) {
 	_, _ = io.WriteString(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_native_send\",\"name\":\"agent_send\",\"input\":{}}}\n\n")
 	_, _ = fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":%q}}\n\n", input)
 	_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+}
+
+func TestAgentSendPeerUserMCPListBudgetRoutingOwnerGuard(t *testing.T) {
+	t.Parallel()
+	d, _ := agentSendDaemon(t)
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ck := assert.NewAborting(t)
+	client := peerSendClient(d)
+	a, b := d.createMCPUser(t), d.createMCPUser(t)
+	_, admin := createRecallUser(t, pool, "owner-guard-admin-"+nextDaemonID(), true)
+	childA := ownerScopedSpawnFundi(t, ctx, client, a, "mcp-guard-a")
+	childB := ownerScopedSpawnFundi(t, ctx, client, b, "mcp-guard-b")
+	unowned := ownerScopedSpawnFundi(t, ctx, d.connectClient(), "", "mcp-guard-unowned")
+	foreignDescendant := d.spawnChildUnder(t, childB)
+	unknown := "c_missing_" + nextDaemonID()
+	ck.Eq("", agentSendOwner(t, pool, unowned))
+	type limits struct {
+		cost  float64
+		route string
+	}
+	read := func(id string) limits {
+		t.Helper()
+		resp, err := d.connectClient().GetChild(ctx, connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: id}))
+		ck.NoError(err)
+		row := resp.Msg.GetChild()
+		return limits{row.GetMaxCost(), row.GetRouting()}
+	}
+	for _, pair := range []struct{ token, own, foreign string }{{a, childA, childB}, {b, childB, childA}} {
+		sess := mcpConnect(t, d.proxyURL, pair.token)
+		for _, scope := range []string{"subtree", "owner"} {
+			out := mcpOK(t, sess, "agent_list", map[string]any{"scope": scope})
+			ck.StrContains(out, pair.own)
+			for _, hidden := range []string{pair.foreign, unowned} {
+				ck.False(strings.Contains(out, hidden), "list disclosed %s: %s", hidden, out)
+			}
+			ck.Eq(pair.own == childB, strings.Contains(out, foreignDescendant), "inherited ownership must match Connect")
+		}
+		mcpOK(t, sess, "agent_set_budget", map[string]any{"agent": pair.own, "max_cost": 12.0})
+		mcpOK(t, sess, "agent_route", map[string]any{"agent_id": pair.own, "spec": "sort=price"})
+		ck.Eq(limits{12, "sort=price"}, read(pair.own))
+	}
+	for _, pair := range []struct{ token, foreign string }{{a, childB}, {b, childA}} {
+		sess := mcpConnect(t, d.proxyURL, pair.token)
+		for _, tool := range []string{"agent_set_budget", "agent_route"} {
+			var canonical string
+			ids := []string{unknown, pair.foreign, unowned}
+			if pair.token == a {
+				ids = append(ids, foreignDescendant)
+			}
+			for i, id := range ids {
+				args := map[string]any{"agent": id, "max_cost": 0.0}
+				if tool == "agent_route" {
+					args = map[string]any{"agent_id": id, "spec": "sort=throughput"}
+				}
+				res, out := mcpCallTool(t, sess, tool, args)
+				ck.True(res.IsError, "%s accepted %s: %s", tool, id, out)
+				ck.StrContains(out, "is not owned by you")
+				if i == 0 {
+					canonical = out
+				}
+				ck.Eq(canonical, strings.ReplaceAll(out, id, unknown))
+			}
+		}
+	}
+	for _, id := range []string{childA, childB} {
+		ck.Eq(limits{12, "sort=price"}, read(id), "foreign mutation changed the live row")
+		var cap float64
+		ck.NoError(pool.QueryRow(ctx, `SELECT max_cost FROM conversations.child WHERE child_id=$1`, id).Scan(&cap))
+		ck.Eq(12.0, cap, "foreign mutation changed the durable cap")
+	}
+	ck.Eq(limits{}, read(unowned))
+	ck.Eq(limits{}, read(foreignDescendant))
+
+	sess := mcpConnect(t, d.proxyURL, admin)
+	out := mcpOK(t, sess, "agent_list", nil)
+	for _, id := range []string{childA, childB, unowned, foreignDescendant} {
+		ck.StrContains(out, id)
+	}
+	mcpOK(t, sess, "agent_set_budget", map[string]any{"agent": childA, "max_cost": 8.0})
+	mcpOK(t, sess, "agent_route", map[string]any{"agent_id": childA, "spec": "sort=throughput"})
+	ck.Eq(limits{8, "sort=throughput"}, read(childA))
 }
