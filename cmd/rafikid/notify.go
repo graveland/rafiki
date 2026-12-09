@@ -134,7 +134,15 @@ const notifySourcePrefix = inject.NotificationPrefix
 type notifyAccepter struct{ c *Controller }
 
 func (a notifyAccepter) Accept(ctx context.Context, in inbox.Inbound) (string, error) {
-	if !strings.HasPrefix(in.Source, notifySourcePrefix) {
+	// A recovery placeholder has no runner yet, but its job exits belong
+	// in the inbox for the post-resume drain, even while waiting for an
+	// executor with no active resume claim. Keep regular sends unchanged.
+	recoveringJob := false
+	if in.Source == jobEventSource {
+		snap, ok := a.c.st.Get(in.ChildID)
+		recoveringJob = ok && snap.RecoveryPlaceholder
+	}
+	if !recoveringJob && !strings.HasPrefix(in.Source, notifySourcePrefix) {
 		if a.c.inbox == nil {
 			return "", errors.New("inbox: no queue configured")
 		}

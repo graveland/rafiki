@@ -343,6 +343,10 @@ func (c *Controller) runRecoveryResume(pr pendingResume) {
 	c.replayInbox(rctx2, id)
 }
 
+func (c *Controller) clearRecoveryPlaceholder(id string) {
+	_ = c.st.Update(id, func(s *childstore.Session) { s.RecoveryPlaceholder = false })
+}
+
 // A missing Claude session token with confirmed captured history is a
 // structural refusal, not a general ErrNotResumable classification.
 func (c *Controller) recoveryResumeFailed(rec childstore.ChildRecord, err error) {
@@ -357,6 +361,7 @@ func (c *Controller) recoveryResumeFailed(rec childstore.ChildRecord, err error)
 	}
 	if errors.Is(err, errClaudeResumeTokenMissing) && !childstore.IsDaraja(rec.Labels) {
 		slog.Warn("auto-resume definitively refused", "childId", rec.ChildID, "error", err)
+		c.clearRecoveryPlaceholder(rec.ChildID)
 		c.markRecoveryStoppedClaimed(rec)
 		return
 	}

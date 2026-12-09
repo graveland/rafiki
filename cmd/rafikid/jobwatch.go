@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -90,12 +91,15 @@ func (c *Controller) handleJobEvent(ev execpool.JobEvent) {
 		// The job is no longer running for its owner: recompute after the unlock.
 		c.refreshDisplayState(ev.Owner)
 
-		// Push BEFORE ack — the no-loss rule, never the reverse. A repeated
-		// exit (the executor replayed an unacked one while our ack was in
-		// flight) collapses on the (child, source, handle) key while the first
-		// fragment is still pending, so the child sees it once.
-		if c.jobDeliverable(ev.Owner) {
-			c.evbuf.Push(ev.Owner, jobEventSource, ev.Handle, c.jobExitNotice(ev))
+		// An exit is eligible for acknowledgement only after durable acceptance,
+		// unless there is no recipient. Recovery placeholders can receive inbox
+		// rows even though they cannot receive a frame yet.
+		if c.hasJobExitRecipient(ev.Owner) {
+			if err := c.persistJobExit(ev); err != nil {
+				slog.Warn("job exit not accepted; leaving it unacknowledged for replay",
+					"executor", ev.ExecutorID, "handle", ev.Handle, "childId", ev.Owner, "error", err)
+				return
+			}
 		}
 		c.ackJobExit(ev.ExecutorID, ev.Handle)
 
@@ -137,6 +141,30 @@ func (c *Controller) handleJobEvent(ev execpool.JobEvent) {
 			c.evbuf.Push(g.ref.owner, jobEventSource, g.handle, c.jobGoneNotice(g.ref.owner, ev.ExecutorID, g.handle, g.ref.command))
 		}
 	}
+}
+
+// hasJobExitRecipient tests inbox eligibility, not readiness to receive a frame.
+func (c *Controller) hasJobExitRecipient(owner string) bool {
+	if owner == "" || c.st == nil {
+		return false
+	}
+	snap, ok := c.st.Get(owner)
+	return ok && (snap.Status != protocol.StatusExited || snap.RecoveryPlaceholder)
+}
+
+func (c *Controller) persistJobExit(ev execpool.JobEvent) error {
+	if c.evbuf == nil {
+		return errors.New("no event buffer configured")
+	}
+	ctx, cancel := context.WithTimeout(c.controlContext(), jobAckTimeout)
+	defer cancel()
+	fragment := c.jobExitNotice(ev)
+	if len(fragment) > c.evbuf.MaxBytesPerFrag() {
+		// Omit a long command rather than truncating the exit code or handle.
+		ev.Command = "..."
+		fragment = c.jobExitNotice(ev)
+	}
+	return c.evbuf.PushDurable(ctx, ev.Owner, jobEventSource, ev.Handle, fragment)
 }
 
 // jobExitNotice is the fragment for a finished job.

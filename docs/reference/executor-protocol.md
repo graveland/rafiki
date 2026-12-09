@@ -584,15 +584,13 @@ is still pending), never a lost
 notification. A job the agent killed is acked at kill time by the executor
 itself (`jobRegistry.kill`), so its exit publishes no event to ack.
 
-**Undeliverable owners.** The daemon pushes an exit only to an owner that can
-still receive it (`jobDeliverable`, `cmd/rafikid/jobwatch.go`: a known child
-whose status is not `exited`); an exit for any other owner is acked and dropped,
-because nobody is left to tell. That includes a recovered child during the
-window between daemon recovery and its asynchronous resume, when the store still
-reads `exited`: a replayed exit that lands in that window is dropped and acked,
-not held. The watch stream's first open waits for the recovery walk
-(`Pool.HoldJobEventsUntil`), which closes the earlier window in which no owner
-was loaded at all, but it does not wait for resumes.
+**Recovering and terminal owners.** The first watch subscription waits for
+`Pool.HoldJobEventsUntil` so replay starts after the recovery walk has loaded
+its children. A child awaiting recovery can still accept an exit into its
+durable inbox, even when its snapshot reads `exited` and no runner is ready.
+If the inbox write fails, the daemon leaves the exit unacknowledged for the
+next subscription. Exits for unknown, closed or terminal owners are acked
+without an inbox write.
 
 ### Provision
 

@@ -523,6 +523,7 @@ func (c *Controller) recoverOneWithStop(rec childstore.ChildRecord, live map[str
 
 	sess := childstore.SessionFromRecord(rec)
 	sess.Status = protocol.StatusExited
+	sess.RecoveryPlaceholder = plan != planStayExited
 	c.st.Insert(sess)
 
 	if plan == planStayExited {
@@ -585,6 +586,7 @@ func (c *Controller) recoverOneWithStop(rec childstore.ChildRecord, live map[str
 	if c.launchRecoveryResume(rec, own) {
 		return true
 	}
+	c.clearRecoveryPlaceholder(rec.ChildID)
 	stopped(rec)
 	return false
 }

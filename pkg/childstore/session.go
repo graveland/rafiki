@@ -38,6 +38,10 @@ type Session struct {
 	// excluded from LiveDescendantCount and Descendants.
 	Native bool
 
+	// RecoveryPlaceholder marks an exited snapshot awaiting recovery of a
+	// nonterminal launch. It is local to this boot and is not persisted.
+	RecoveryPlaceholder bool
+
 	// OwnerUserID is the id of the user who spawned this child (empty for an
 	// anonymous/unauthenticated spawn, e.g. from the local unix socket).
 	// Populated at fresh spawn (Controller.Spawn) and carried across
@@ -236,6 +240,8 @@ type Snapshot struct {
 	// Native marks a child that has no OS process: a Claude Code Task subagent
 	// the proxy synthesized from a captured thread. See Session.Native.
 	Native bool
+	// RecoveryPlaceholder mirrors Session.RecoveryPlaceholder.
+	RecoveryPlaceholder bool
 
 	// OwnerUserID mirrors Session.OwnerUserID — see its doc comment.
 	OwnerUserID string
@@ -363,9 +369,10 @@ func (s *Session) Snapshot() Snapshot {
 	return Snapshot{
 		ChildID: s.ChildID, Name: s.Name, Cwd: s.Cwd, PID: s.PID,
 		Kind: s.Kind, ConfigDir: s.ConfigDir,
-		Native:      s.Native,
-		OwnerUserID: s.OwnerUserID,
-		Provider:    s.Provider, Model: s.Model, Thinking: s.Thinking,
+		Native:              s.Native,
+		RecoveryPlaceholder: s.RecoveryPlaceholder,
+		OwnerUserID:         s.OwnerUserID,
+		Provider:            s.Provider, Model: s.Model, Thinking: s.Thinking,
 		SessionID: s.SessionID, SessionFile: s.SessionFile,
 		Status: s.Status, StartedAt: s.StartedAt, LastActivity: s.LastActivity,
 		ExitedAt: s.ExitedAt, ExitCode: exitCode, ExitSignal: s.ExitSignal,

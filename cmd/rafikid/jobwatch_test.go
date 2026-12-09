@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/clock"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/inbox"
@@ -79,6 +81,23 @@ func jobEventFixture(t *testing.T) (*Controller, *clock.FakeClock, *capturedFlus
 	c, clk, cap := settleFixture(t)
 	acks := &ackRecorder{}
 	c.jobAcks = acks
+	store := inbox.NewMemory()
+	c.inbox = c.newInboxQueue(store)
+	c.evbuf.SetAccepter(notifyAccepter{c: c})
+	c.evbuf.SetFlush(func(childID, source string, orphans []inbox.Inbound) {
+		ck := assert.NewAborting(t)
+		rows, err := store.Pending(t.Context(), childID)
+		ck.NoError(err)
+		var ids []string
+		for _, row := range rows {
+			if row.Source == source {
+				orphans = append(orphans, row)
+				ids = append(ids, row.ID)
+			}
+		}
+		ck.NoError(store.MarkConsumed(t.Context(), ids))
+		cap.fn(childID, source, orphans)
+	})
 	return c, clk, cap, acks
 }
 
@@ -119,6 +138,50 @@ func TestJobEventExitedPushesThenAcks(t *testing.T) {
 
 	assert.NewAborting(t).EqDeep([]string{"push:h1", "ack:exec-1|h1"}, order.all(),
 		"the fragment must be pushed before the ack")
+}
+
+type jobAcceptFunc func(context.Context, inbox.Inbound) (string, error)
+
+func (f jobAcceptFunc) Accept(ctx context.Context, in inbox.Inbound) (string, error) {
+	return f(ctx, in)
+}
+
+func TestRecoveryPlaceholderAcceptsJobExitBeforeAck(t *testing.T) {
+	c, _, _, acks := jobEventFixture(t)
+	const childID = "c_w1"
+	c.st.SetStatus(childID, protocol.StatusExited)
+	ck := assert.NewAborting(t)
+	ck.NoError(c.st.Update(childID, func(s *childstore.Session) { s.RecoveryPlaceholder = true }))
+
+	order := &orderLog{}
+	acks.log = order
+	fail := true
+	c.evbuf.SetAccepter(jobAcceptFunc(func(ctx context.Context, in inbox.Inbound) (string, error) {
+		if fail {
+			return "", errors.New("inbox unavailable")
+		}
+		id, err := (notifyAccepter{c: c}).Accept(ctx, in)
+		if err == nil {
+			order.add("accepted:" + in.Key)
+		}
+		return id, err
+	}))
+
+	ev := jobExitedEvent("exec-1", "h1", childID, "make check", 0)
+	c.handleJobEvent(jobReplayStartEvent("exec-1"))
+	c.handleJobEvent(ev)
+	ck.Empty(acks.calls(), "a failed durable write must leave the exit unacked")
+	c.handleJobEvent(replayCompleteEvent("exec-1"))
+
+	fail = false
+	c.handleJobEvent(jobReplayStartEvent("exec-1"))
+	c.handleJobEvent(ev)
+	ck.EqDeep([]string{"accepted:h1", "ack:exec-1|h1"}, order.all(),
+		"a recovering owner must have its exit persisted before the ack")
+	rows, err := c.inboxStore.Pending(t.Context(), childID)
+	ck.NoError(err)
+	ck.Len(rows, 1)
+	ck.Eq("h1", rows[0].Key)
 }
 
 // An exit for a child that can no longer receive the news (it exited) is still
