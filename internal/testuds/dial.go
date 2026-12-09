@@ -17,16 +17,16 @@ import (
 func DialWhenReady(path string, stopped <-chan error) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	return dialWhenReady(ctx, path, stopped)
+	var d net.Dialer
+	return dialWhenReady(ctx, path, stopped, d.DialContext)
 }
 
-func dialWhenReady(ctx context.Context, path string, stopped <-chan error) (net.Conn, error) {
+func dialWhenReady(ctx context.Context, path string, stopped <-chan error, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 
-	var d net.Dialer
 	for {
-		conn, err := d.DialContext(ctx, "unix", path)
+		conn, err := dial(ctx, "unix", path)
 		if err == nil {
 			return conn, nil
 		}
