@@ -32,7 +32,10 @@ does not resolve or rewrite database settings. Normal startup still loads
 command inherits.
 
 `rafikid config show` reports values and sources for **this invocation**. It does
-not query a running daemon or read launchd/systemd unit values.
+not query a running daemon or read launchd/systemd unit values. An explicitly
+empty `RAFIKI_DB` appears as `(empty)` for both database mode and DSN in text
+and JSON, with its original source. It masks lower-precedence settings and
+leaves the daemon without a configured database.
 
 ## Migrating existing settings
 

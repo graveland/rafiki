@@ -106,6 +106,44 @@ max_depth = 1
 	}
 }
 
+func TestConfigShowExplicitEmptyDatabasePreservesSource(t *testing.T) {
+	for _, tc := range []struct {
+		source, env string
+	}{
+		{sourceEnv, "RAFIKI_DB=postgres://u:unused-db-secret@localhost/db\n"},
+		{sourceService, "RAFIKI_DB=\n"},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			configFixture(t, tc.env+"RAFIKI_TOKEN=unused-token-secret\n", "[database]\nmode = 'embedded'\n")
+			unsetConfigEnv(t, paths.DB, paths.Token)
+			if tc.source == sourceEnv {
+				t.Setenv(paths.DB, "")
+			}
+			serviceEnvKeys = configEnvSet(loadServiceEnv(paths.ServiceEnvFile()))
+			c.NoError(injectDaemonConfig())
+			v, set := os.LookupEnv(paths.DB)
+			c.True(set)
+			c.Eq("", v, "the empty assignment must block lower-precedence values")
+
+			text, err := runConfigCmd("show")
+			c.NoError(err)
+			jsonOut, err := runConfigCmd("show", "--json")
+			c.NoError(err)
+			var rows []daemonConfigRow
+			c.NoError(json.Unmarshal([]byte(jsonOut), &rows))
+			for i, key := range []string{"database.mode", "database.dsn"} {
+				c.StrContains(text, key+"  (empty)  "+tc.source+"\n")
+				c.Eq(daemonConfigRow{key, paths.DB, "(empty)", tc.source}, rows[i])
+			}
+			for _, output := range []string{text, jsonOut} {
+				c.NotStrContains(output, "unused-db-secret")
+				c.NotStrContains(output, "unused-token-secret")
+			}
+		})
+	}
+}
+
 func TestConfigShowWithholdsUnsafeDSN(t *testing.T) {
 	c := assert.NewAborting(t)
 	for _, dsn := range []string{

@@ -129,21 +129,24 @@ func daemonConfigRows() []daemonConfigRow {
 	for _, setting := range rafikidconfig.Registry {
 		v, set := os.LookupEnv(setting.Env)
 		switch setting.Key {
-		case "database.mode":
-			if set && !isEmbedded(v) {
+		case "database.mode", "database.dsn":
+			switch {
+			case !set:
+				// The reader default is displayed below.
+			case v == "":
+				v = "(empty)"
+			case isEmbedded(v):
+				set = setting.Key == "database.mode"
+			case setting.Key == "database.mode":
 				v = "external"
+			default:
+				v = redactConfigDSN(v, setting)
 			}
 		case "proxy.external_url":
 			if set {
 				if _, err := setting.Render(v); err != nil {
 					v = "***"
 				}
-			}
-		case "database.dsn":
-			if isEmbedded(v) {
-				set = false
-			} else if set {
-				v = redactConfigDSN(v, setting)
 			}
 		}
 		if !set {
