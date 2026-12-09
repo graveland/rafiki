@@ -126,6 +126,12 @@ at its exact major, and they are what run. A physical copy of the data directory
 (`--format txz|tgz`) is a different thing, embedded-only, chosen only explicitly,
 and stops that server for the duration.
 
+For logical backups and restores, both the connection checks and the client
+programs ignore ambient `PG*` defaults such as `PGHOST`, `PGUSER`, and
+`PGSERVICE`. Name the target in `--db` or `RAFIKI_DB`. For external servers,
+specify the host (or socket directory), port, database, and role explicitly
+rather than relying on client defaults.
+
 The restore is `pg_restore --clean --if-exists --single-transaction`, plus
 `--no-owner` only when the connecting role is not a superuser (see Ownership
 below): every object the ARCHIVE contains is dropped and recreated in one

@@ -206,16 +206,6 @@ func resolvePGToolDSN(ctx context.Context, dsn string) (string, error) {
 	return rafikidconfig.AddDSNCredentials(dsn, password, sslPassword)
 }
 
-// The backup version and restore ownership probes use pgx, not the isolated
-// libpq environment. Resolve the original external DSN so service settings
-// keep their precedence over the daemon's captured fallbacks.
-func pgToolProbeDSN(configured, toolDSN string) (string, error) {
-	if isEmbedded(configured) {
-		return toolDSN, nil
-	}
-	return externalDSNCredentials(configured)
-}
-
 // databaseConfigError avoids pgx's best-effort DSN redaction. A parse error
 // can retain the original DSN, including passwords with escaped quotes.
 func databaseConfigError(err error) error {

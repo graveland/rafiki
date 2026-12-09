@@ -362,11 +362,11 @@ func restoreDumpArchive(ctx context.Context, configured, path string, noOwner bo
 	// superuser restore therefore keeps the archive's OWNER TO statements, which
 	// put the original owners back — for an in-place restore that IS the daemon's
 	// role.
-	probeDSN, err := pgToolProbeDSN(configured, dsn)
+	cfg, err := pgToolProbeConfig(dsn)
 	if err != nil {
-		return err
+		return fmt.Errorf("rafikid db restore: connecting to the server: %w", err)
 	}
-	superuser, err := restoreConnectedSuperuser(ctx, probeDSN)
+	superuser, err := restoreConnectedSuperuser(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("rafikid db restore: %w", err)
 	}
@@ -431,7 +431,7 @@ func restoreDumpArchive(ctx context.Context, configured, path string, noOwner bo
 	return nil
 }
 
-// restoreConnectedSuperuser reports whether the role dsn connects as is a
+// restoreConnectedSuperuser reports whether the role cfg connects as is a
 // PostgreSQL superuser. It is a variable so the dump path's tests can answer
 // without a database; the pooled/one-shot connection it opens is closed again
 // before pg_restore runs.
@@ -440,8 +440,8 @@ var restoreConnectedSuperuser = connectedRoleIsSuperuser
 // connectedRoleIsSuperuser asks the server what it already knows about the role
 // on this connection: no pg_authid read, no privilege beyond the connection the
 // restore is about to use anyway.
-func connectedRoleIsSuperuser(ctx context.Context, dsn string) (bool, error) {
-	conn, err := pgx.Connect(ctx, dsn)
+func connectedRoleIsSuperuser(ctx context.Context, cfg *pgx.ConnConfig) (bool, error) {
+	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return false, fmt.Errorf("connecting to the server: %w", databaseConfigError(err))
 	}

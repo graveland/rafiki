@@ -20,6 +20,7 @@ import (
 
 	"github.com/ulikunitz/xz"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/embedpg"
@@ -1391,7 +1392,7 @@ func stubRestoreGates(t *testing.T) *restoreGates {
 	g := &restoreGates{superuser: false, daemonSocket: "/tmp/fake-controller.sock"}
 	origRole, origDaemon := restoreConnectedSuperuser, daemonListening
 	t.Cleanup(func() { restoreConnectedSuperuser, daemonListening = origRole, origDaemon })
-	restoreConnectedSuperuser = func(context.Context, string) (bool, error) {
+	restoreConnectedSuperuser = func(context.Context, *pgx.ConnConfig) (bool, error) {
 		return g.superuser, g.roleErr
 	}
 	daemonListening = func() (bool, string) { return g.daemonAlive, g.daemonSocket }

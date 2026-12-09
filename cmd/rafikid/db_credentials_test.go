@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -25,6 +26,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/multigres/testkit/assert"
+
+	"go.graveland.dev/rafiki/pkg/embedpg"
 )
 
 func privateDBCredentials(t *testing.T, password, sslPassword string) {
@@ -427,27 +430,78 @@ func TestDBCredentialsPsqlIgnoresAmbientServiceForDisabledTLS(t *testing.T) {
 	}
 }
 
-func TestDBCredentialsPgxProbeKeepsServicePasswordPrecedence(t *testing.T) {
-	privateDBCredentials(t, "fallback-marker", "")
-	file := filepath.Join(t.TempDir(), "service.conf")
+func TestDBCredentialsPGToolProbeMatchesClient(t *testing.T) {
 	c := assert.NewAborting(t)
-	c.NoError(os.WriteFile(file, []byte("[probe]\npassword=service-marker\n"), 0o600))
-	t.Setenv("PGSERVICE", "probe")
+	localUser, err := user.Current()
+	c.NoError(err)
+	srv := embedpg.Server{DataDir: t.TempDir()}
+	file := filepath.Join(t.TempDir(), "service.conf")
+	c.NoError(os.WriteFile(file, []byte("[other]\nhost=service-host\nuser=service-user\nport=6542\ndbname=service-db\npassword=service-marker\n"), 0o600))
+	t.Setenv("PGHOST", "env-host")
+	t.Setenv("PGUSER", "env-user")
+	t.Setenv("PGPORT", "6543")
+	t.Setenv("PGDATABASE", "env-db")
+	t.Setenv("PGAPPNAME", "env-app")
+	t.Setenv("PGPASSWORD", "env-marker")
 	t.Setenv("PGSERVICEFILE", file)
-	for _, tc := range []struct{ suffix, tool, probe string }{
-		{"", "fallback-marker", "service-marker"},
-		{" password=explicit-marker", "explicit-marker", "explicit-marker"},
+	privateDBCredentials(t, "fallback-marker", "")
+
+	for _, tc := range []struct {
+		name, dsn, service string
+		wantEnv            []string
+		host, role, db     string
+		port               uint16
+		password           string
+	}{
+		{"default-user", "host=selected-host dbname=app sslmode=disable", "",
+			[]string{"PGDATABASE=app", "PGHOST=selected-host", "PGPASSWORD=fallback-marker", "PGSSLMODE=disable"},
+			"selected-host", localUser.Username, "app", 5432, "fallback-marker"},
+		{"default-host", "user=selected-user dbname=app sslmode=disable", "other",
+			[]string{"PGDATABASE=app", "PGPASSWORD=fallback-marker", "PGSSLMODE=disable", "PGUSER=selected-user"},
+			"", "selected-user", "app", 5432, "fallback-marker"},
+		{"explicit", "postgres://selected-user:explicit-marker@selected-host:5439/app?sslmode=disable", "other",
+			[]string{"PGDATABASE=app", "PGHOST=selected-host", "PGPASSWORD=explicit-marker", "PGPORT=5439", "PGSSLMODE=disable", "PGUSER=selected-user"},
+			"selected-host", "selected-user", "app", 5439, "explicit-marker"},
+		{"embedded", srv.DSN(), "other",
+			[]string{"PGDATABASE=" + embedpg.Database, "PGHOST=" + srv.DataDir, "PGPORT=" + strconv.Itoa(embedpg.Port), "PGSSLMODE=disable", "PGUSER=rafiki"},
+			srv.DataDir, "rafiki", embedpg.Database, embedpg.Port, ""},
 	} {
-		configured := "host=localhost user=alice dbname=app sslmode=disable" + tc.suffix
-		tool, err := resolvePGToolDSN(t.Context(), configured)
-		c.NoError(err)
-		kw, err := parseConninfo(tool)
-		c.NoError(err)
-		c.True(kw["password"] == tc.tool, "libpq ignores ambient service")
-		probe, err := pgToolProbeDSN(configured, tool)
-		c.NoError(err)
-		cfg, err := pgconn.ParseConfig(probe)
-		c.NoError(databaseConfigError(err))
-		c.True(cfg.Password == tc.probe, "actual pgx service precedence")
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			t.Setenv("PGSERVICE", tc.service)
+			before := os.Environ()
+			toolDSN := tc.dsn
+			if tc.name != "embedded" {
+				// The embedded case starts at the DSN returned by resolveEmbedded.
+				var err error
+				toolDSN, err = resolvePGToolDSN(t.Context(), tc.dsn)
+				c.NoError(err)
+			}
+			inv, err := pgToolInvocation("rafikid db backup", "pg_dump", "pg_dump", tc.dsn, toolDSN, nil, before)
+			c.NoError(err)
+			var settings []string
+			for _, entry := range inv.env {
+				if strings.HasPrefix(entry, "PG") {
+					settings = append(settings, entry)
+				}
+			}
+			c.True(strings.Join(settings, "\n") == strings.Join(tc.wantEnv, "\n"), "client settings changed")
+
+			cfg, err := pgToolProbeConfig(toolDSN)
+			c.NoError(err)
+			if tc.host == "" {
+				c.True(filepath.IsAbs(cfg.Host), "an omitted host uses a local socket, got %q", cfg.Host)
+			} else {
+				c.Eq(tc.host, cfg.Host)
+			}
+			c.Eq(tc.role, cfg.User)
+			c.Eq(tc.db, cfg.Database)
+			c.Eq(tc.port, cfg.Port)
+			c.True(cfg.Password == tc.password, "probe did not use the client's credential")
+			c.Eq("", cfg.RuntimeParams["application_name"])
+			c.True(cfg.TLSConfig == nil, "probe must preserve sslmode=disable")
+			c.Eq(tc.service, os.Getenv("PGSERVICE"))
+			c.Eq("env-host", os.Getenv("PGHOST"))
+		})
 	}
 }

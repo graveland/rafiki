@@ -18,6 +18,7 @@ import (
 
 	"github.com/ulikunitz/xz"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/embedpg"
@@ -70,7 +71,7 @@ func stubServerMajor(t *testing.T, major int) {
 	t.Helper()
 	orig := serverMajorVersion
 	t.Cleanup(func() { serverMajorVersion = orig })
-	serverMajorVersion = func(context.Context, string) (int, error) { return major, nil }
+	serverMajorVersion = func(context.Context, *pgx.ConnConfig) (int, error) { return major, nil }
 }
 
 // The default format is a logical dump wherever one can be taken. An embedded

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/spf13/cobra"
 
 	"go.graveland.dev/rafiki/pkg/paths"
@@ -226,6 +227,26 @@ func pgToolBaseEnv(environ []string) []string {
 		env = append(env, entry)
 	}
 	return env
+}
+
+// pgToolProbeConfig parses the same resolved DSN that supplies the client's
+// environment, including its selected credentials. pgx has no parse option to
+// skip PG* defaults. Only the one-shot backup and restore commands use this
+// helper; it restores the process environment before connecting or starting a
+// client. Daemon connections use their own parser and precedence.
+func pgToolProbeConfig(dsn string) (*pgx.ConnConfig, error) {
+	for _, entry := range os.Environ() {
+		key, value, _ := strings.Cut(entry, "=")
+		if !strings.HasPrefix(key, "PG") {
+			continue
+		}
+		if err := os.Unsetenv(key); err != nil {
+			return nil, fmt.Errorf("clearing PostgreSQL environment: %w", err)
+		}
+		defer func() { _ = os.Setenv(key, value) }()
+	}
+	cfg, err := pgx.ParseConfig(dsn)
+	return cfg, databaseConfigError(err)
 }
 
 // pgToolInvocation builds the argv, environment and target line for one libpq

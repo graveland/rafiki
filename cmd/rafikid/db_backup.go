@@ -228,7 +228,7 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 	if err := precheckPGToolTLS("rafikid db backup", dsn); err != nil {
 		return err
 	}
-	if err := checkPgDumpVersion(ctx, pgDump, configured, dsn); err != nil {
+	if err := checkPgDumpVersion(ctx, pgDump, dsn); err != nil {
 		return err
 	}
 
@@ -265,29 +265,29 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 }
 
 // checkPgDumpVersion refuses a pg_dump that cannot dump this server.
-func checkPgDumpVersion(ctx context.Context, pgDump, configured, toolDSN string) error {
+func checkPgDumpVersion(ctx context.Context, pgDump, toolDSN string) error {
 	cmd := exec.CommandContext(ctx, pgDump, "--version")
 	cmd.Env = pgToolBaseEnv(os.Environ())
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("rafikid db backup: pg_dump --version: %w", err)
 	}
-	dsn, err := pgToolProbeDSN(configured, toolDSN)
+	cfg, err := pgToolProbeConfig(toolDSN)
 	if err != nil {
-		return err
+		return fmt.Errorf("rafikid db backup: connecting to the server: %w", err)
 	}
-	serverMajor, err := serverMajorVersion(ctx, dsn)
+	serverMajor, err := serverMajorVersion(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	return comparePgDumpVersion(string(out), serverMajor)
 }
 
-// serverMajorVersion reports the major release of the server dsn reaches. It is
+// serverMajorVersion reports the major release of the server cfg reaches. It is
 // a variable so the dump path can be tested without a database: the gate's
 // subject is the comparison, not the connection.
-var serverMajorVersion = func(ctx context.Context, dsn string) (int, error) {
-	conn, err := pgx.Connect(ctx, dsn)
+var serverMajorVersion = func(ctx context.Context, cfg *pgx.ConnConfig) (int, error) {
+	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return 0, fmt.Errorf("rafikid db backup: connecting to the server: %w", databaseConfigError(err))
 	}
