@@ -620,6 +620,47 @@ func (o *Observer) LinkNext(targetChildID string, sc trace.SpanContext, reason s
 	})
 }
 
+// UnlinkNext withdraws one pending link LinkNext armed for targetChildID's
+// next turn, matched by span context and reason. A caller that must arm a link
+// before an action whose failure it learns only afterwards withdraws it when
+// the action fails, so the link never attaches to a later, unrelated turn.
+// Other callers' links for the same target are kept, and the trigger becomes
+// the reason of whichever link is then first. A link an opened turn already
+// consumed is gone, so withdrawing it does nothing.
+func (o *Observer) UnlinkNext(targetChildID string, sc trace.SpanContext, reason string) {
+	if o == nil || !sc.IsValid() {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	cs := o.children[targetChildID]
+	if cs == nil {
+		return
+	}
+	for i, l := range cs.pendingLinks {
+		if !l.SpanContext.Equal(sc) || linkReason(l) != reason {
+			continue
+		}
+		cs.pendingLinks = append(cs.pendingLinks[:i], cs.pendingLinks[i+1:]...)
+		cs.pendingReason = ""
+		if len(cs.pendingLinks) > 0 {
+			cs.pendingReason = linkReason(cs.pendingLinks[0])
+		} else {
+			cs.pendingLinks = nil
+		}
+		return
+	}
+}
+
+func linkReason(l trace.Link) string {
+	for _, kv := range l.Attributes {
+		if kv.Key == "rafiki.link.reason" {
+			return kv.Value.AsString()
+		}
+	}
+	return ""
+}
+
 // TurnSpanContext returns the child's open turn's span context, or the zero
 // value when no turn is open.
 func (o *Observer) TurnSpanContext(childID string) trace.SpanContext {

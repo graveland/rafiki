@@ -394,6 +394,41 @@ func TestLinksAttachToNextTurn(t *testing.T) {
 	c.Eq("unknown", attrsOf(second)["rafiki.turn.trigger"].AsString(), "second trigger")
 }
 
+// A withdrawn link leaves the target's next turn exactly as if it had never
+// been armed, while another caller's link for the same target survives and
+// becomes the trigger.
+func TestUnlinkNextWithdrawsOnlyTheMatchingLink(t *testing.T) {
+	o, rec := newObserver(t, policyAll(), metaFor, nil)
+	o.Observe("A", evTurnStart(tsAt(0), ""))
+	aSC := o.TurnSpanContext("A")
+	o.Observe("C", evTurnStart(tsAt(0), ""))
+	cSC := o.TurnSpanContext("C")
+
+	o.LinkNext("B", aSC, "spawn")
+	o.LinkNext("B", cSC, "send")
+	o.UnlinkNext("B", aSC, "send") // wrong reason: nothing withdrawn
+	o.UnlinkNext("B", aSC, "spawn")
+	o.UnlinkNext("B", aSC, "spawn") // already withdrawn: no-op
+	o.Observe("B", evTurnStart(tsAt(2), ""))
+	o.Observe("B", evTurnEnd(tsAt(3), rafikiv1.StopReason_STOP_REASON_END_TURN, nil))
+
+	o.LinkNext("D", aSC, "send")
+	o.UnlinkNext("D", aSC, "send")
+	o.Observe("D", evTurnStart(tsAt(4), ""))
+	o.Observe("D", evTurnEnd(tsAt(5), rafikiv1.StopReason_STOP_REASON_END_TURN, nil))
+
+	c := assert.NewAborting(t)
+	b := spansNamed(rec.Ended(), "invoke_agent B")
+	c.Eq(1, len(b), "B turn spans")
+	c.Eq(1, len(b[0].Links()), "only C's link remains")
+	c.Eq(cSC.SpanID(), b[0].Links()[0].SpanContext.SpanID(), "remaining link")
+	c.Eq("send", attrsOf(b[0])["rafiki.turn.trigger"].AsString(), "trigger follows the first remaining link")
+	d := spansNamed(rec.Ended(), "invoke_agent D")
+	c.Eq(1, len(d), "D turn spans")
+	c.Eq(0, len(d[0].Links()), "withdrawn link must not attach")
+	c.Eq("unknown", attrsOf(d[0])["rafiki.turn.trigger"].AsString(), "no trigger")
+}
+
 func TestParentForResolvesSubagentThread(t *testing.T) {
 	o, rec := newObserver(t, policyAll(), metaFor, nil)
 	o.Observe("c1", evTurnStart(tsAt(0), ""))

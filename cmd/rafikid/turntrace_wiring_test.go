@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,8 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -375,4 +379,99 @@ func TestTurnTraceSpawnFailureLeavesNoObserverState(t *testing.T) {
 	trigger, ok := traceAttr(turn, "rafiki.turn.trigger")
 	c.True(ok, "missing rafiki.turn.trigger")
 	c.Eq("unknown", trigger.AsString(), "rafiki.turn.trigger")
+}
+
+// traceTurnLinks opens and closes one turn for childID and returns that turn's
+// links and trigger.
+func traceTurnLinks(t *testing.T, ctrl *Controller, rec *tracetest.SpanRecorder, childID string) ([]sdktrace.Link, string) {
+	t.Helper()
+	ctrl.publishEvent(childID, traceTurnStart())
+	ctrl.publishEvent(childID, traceTurnEnd())
+	var turn sdktrace.ReadOnlySpan
+	for _, s := range rec.Ended() {
+		if s.Name() == "invoke_agent "+childID {
+			turn = s
+		}
+	}
+	if turn == nil {
+		t.Fatalf("no turn span for %s", childID)
+	}
+	trigger, _ := traceAttr(turn, "rafiki.turn.trigger")
+	return turn.Links(), trigger.AsString()
+}
+
+// An agent's message links the target's next turn only once the target's
+// inbox accepted it. A send refused for any reason (an unreadable target, a
+// target over budget, a frame past the size limit) arms nothing, so the
+// target's next turn, which that send did not cause, carries no link. The
+// accepted send in the same fixture still links with reason "send".
+func TestTurnTraceRefusedAgentSendLeavesNoLink(t *testing.T) {
+	for _, tc := range []struct {
+		name, target string
+		message      string
+		breach       string
+		code         string
+	}{
+		{name: "unreadable target", target: "c_c", message: "m", code: protocol.ErrPermissionDenied},
+		{name: "budget refusal", target: "c_b", message: "m", breach: "c_b", code: protocol.ErrBudgetExhausted},
+		{name: "frame too large", target: "c_b", message: strings.Repeat("x", protocol.MaxFrameBytes), code: protocol.ErrPayloadTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctrl := ownerReadBase(t)
+			sendTestQueue(ctrl)
+			tp, rec := newTraceObserver(t)
+			ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
+			ctrl.publishEvent("c_a", traceTurnStart())
+			ck.True(ctrl.trace.TurnSpanContext("c_a").IsValid(), "sender turn open")
+			if tc.breach != "" {
+				ctrl.breaches.mark(tc.breach)
+			}
+			_, err := newControllerSpawner(ctrl, "c_a").Send(t.Context(), tools.SendSpec{ChildID: tc.target, Message: tc.message})
+			var ce *connectapi.ControllerError
+			ck.True(errors.As(err, &ce), "want a refusal, got %v", err)
+			ck.Eq(tc.code, ce.Code)
+			if tc.breach != "" {
+				ctrl.breaches.clear(tc.breach)
+			}
+			links, trigger := traceTurnLinks(t, ctrl, rec, tc.target)
+			ck.Len(links, 0, "a refused send must arm no link")
+			ck.Eq("unknown", trigger)
+		})
+	}
+	t.Run("accepted", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		ctrl := ownerReadBase(t)
+		sendTestQueue(ctrl)
+		tp, rec := newTraceObserver(t)
+		ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
+		ctrl.publishEvent("c_a", traceTurnStart())
+		cause := ctrl.trace.TurnSpanContext("c_a")
+		_, err := newControllerSpawner(ctrl, "c_a").Send(t.Context(), tools.SendSpec{ChildID: "c_b", Message: "m"})
+		ck.NoError(err)
+		links, trigger := traceTurnLinks(t, ctrl, rec, "c_b")
+		ck.Len(links, 1)
+		ck.Eq(cause.SpanID(), links[0].SpanContext.SpanID())
+		ck.Eq("send", trigger)
+	})
+}
+
+// The Connect face's child-credential send arms its link from the caller's
+// identity, also only after acceptance: a budget refusal there arms nothing.
+func TestTurnTraceRefusedConnectSendLeavesNoLink(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := ownerReadBase(t)
+	sendTestQueue(ctrl)
+	tp, rec := newTraceObserver(t)
+	ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
+	ctrl.publishEvent("c_a", traceTurnStart())
+	ctrl.breaches.mark("c_b")
+	ctx := server.WithIdentity(t.Context(), &server.Identity{UserID: "u1", Via: server.ProvenanceChildToken, ChildID: "c_a"})
+	_, err := connectAccepter{c: ctrl}.Accept(ctx, inbox.Inbound{ChildID: "c_b", Mode: inbox.ModeSteer, Text: "m"})
+	var ce *connectapi.ControllerError
+	ck.True(errors.As(err, &ce), "want a refusal, got %v", err)
+	ck.Eq(protocol.ErrBudgetExhausted, ce.Code)
+	ctrl.breaches.clear("c_b")
+	links, _ := traceTurnLinks(t, ctrl, rec, "c_b")
+	ck.Len(links, 0)
 }

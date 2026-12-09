@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"log/slog"
 	"strings"
 
@@ -10,7 +11,9 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/telemetry"
 	"go.graveland.dev/rafiki/pkg/turntrace"
 )
@@ -92,4 +95,47 @@ func (c *Controller) childMeta(childID string) (turntrace.ChildMeta, bool) {
 	// engine, after spawn), so gen_ai.conversation.id is omitted rather than
 	// guessed from the external ref.
 	return meta, true
+}
+
+// sendCause is the span a send names as the cause of its target's next turn,
+// with the link reason. A caller that has no identity on its context (the
+// fundi agent_send tool and the child MCP face reach Controller.Send with none)
+// carries its own open turn here instead.
+type sendCause struct {
+	sc     trace.SpanContext
+	reason string
+}
+
+type sendCauseKey struct{}
+
+func withSendCause(ctx context.Context, cause sendCause) context.Context {
+	if !cause.sc.IsValid() {
+		return ctx
+	}
+	return context.WithValue(ctx, sendCauseKey{}, cause)
+}
+
+// armSendLink records causality for the target's next turn. It runs only once
+// the message is accepted into the target's inbox and before it is delivered:
+// a refused send (budget, frame size, validation, persistence) never arms a
+// link, and a link armed before delivery precedes any turn the delivery opens.
+// An abort is a lifecycle signal and links nothing. The cause is, in order, an
+// explicit sendCause on ctx, a child caller's own open turn, or the span the
+// operator's request carried.
+func (c *Controller) armSendLink(ctx context.Context, in inbox.Inbound) {
+	if in.Mode == inbox.ModeAbort {
+		return
+	}
+	if _, ok := c.st.Get(in.ChildID); !ok {
+		return
+	}
+	if cause, ok := ctx.Value(sendCauseKey{}).(sendCause); ok {
+		c.trace.LinkNext(in.ChildID, cause.sc, cause.reason)
+		return
+	}
+	if id := server.IdentityFromContext(ctx); id != nil && id.Via == server.ProvenanceChildToken && id.ChildID != "" {
+		c.trace.LinkNext(in.ChildID, c.trace.TurnSpanContext(id.ChildID), "send")
+	} else if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		c.trace.LinkNext(in.ChildID, sc, "operator")
+	}
 }

@@ -2818,17 +2818,6 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 
 	now := time.Now()
 
-	// Causality for the child's first turn, recorded before the child exists so
-	// the link is queued before any event it could publish. A parent's open
-	// turn is the cause when a coordinator spawned it; otherwise whatever span
-	// the operator's request carried (a Connect server span, a CLI call, a
-	// scheduler fire) is. With neither, the turn opens with trigger "unknown".
-	if req.ParentChildID != "" {
-		c.trace.LinkNext(childID, c.trace.TurnSpanContext(req.ParentChildID), "spawn")
-	} else if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
-		c.trace.LinkNext(childID, sc, "operator")
-	}
-
 	ch, err := child.Spawn(ctx, spec)
 	if err != nil {
 		c.wsLabelsMu.Lock()
@@ -2995,6 +2984,21 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	committed = true
 	sandboxOwnedChild = ""
 
+	// Causality for the child's first turn, armed once the spawn is accepted:
+	// a refused spawn returned above and leaves no link. The child cannot open
+	// a turn yet (its first prompt is delivered after Spawn returns), so the
+	// link still precedes any event the turn publishes. A parent's open turn is
+	// the cause when a coordinator spawned it; otherwise whatever span the
+	// operator's request carried (a Connect server span, a CLI call, a
+	// scheduler fire) is. With neither, the turn opens with trigger "unknown".
+	spawnCause := sendCause{reason: "spawn"}
+	if req.ParentChildID != "" {
+		spawnCause.sc = c.trace.TurnSpanContext(req.ParentChildID)
+	} else if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		spawnCause = sendCause{sc: sc, reason: "operator"}
+	}
+	c.trace.LinkNext(childID, spawnCause.sc, spawnCause.reason)
+
 	// Assign the ledger row now that the child is admitted and registered.
 	// Ordering is load-bearing: phase 05 refuses spawns for depth, cost and
 	// concurrency, and every one of those refusals returns BEFORE this point,
@@ -3044,6 +3048,8 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// instead); pass zero values for clarity.
 	res, err := c.activateLiveChild(childID, ch, bin, req, nil, false, "", "")
 	if err != nil {
+		// The spawn failed after all, so no first turn is coming from it.
+		c.trace.UnlinkNext(childID, spawnCause.sc, spawnCause.reason)
 		return res, err
 	}
 	// The spawn-time warnings, on the response the caller reads and in this
@@ -4863,11 +4869,30 @@ func (c *Controller) SetLabels(childID string, set map[string]string, remove []s
 // caller: the row is persisted, the delivery failure is logged, and the idle
 // drain retries it. That is strictly better than discarding the message.
 func (c *Controller) Send(childID string, frame json.RawMessage) error {
+	return c.sendCaused(childID, frame, sendCause{})
+}
+
+// sendCaused is Send with an explicit cause for the target's next turn, for a
+// caller whose cause is not on any context (an agent's own open turn). The link
+// is armed only for an accepted prompt or steer; see armSendLink.
+func (c *Controller) sendCaused(childID string, frame json.RawMessage, cause sendCause) error {
 	if err := c.refuseNativeSend(childID); err != nil {
 		return err
 	}
 	if c.inbox == nil {
-		return c.sendFrame(childID, frame)
+		// With no queue, the write is the acceptance and a turn can open from
+		// it at once, so the link is armed first and withdrawn if the write
+		// fails.
+		in, ok := inboundFromFrame(childID, frame)
+		linked := ok && cause.sc.IsValid() && in.Mode != inbox.ModeAbort
+		if linked {
+			c.trace.LinkNext(childID, cause.sc, cause.reason)
+		}
+		err := c.sendFrame(childID, frame)
+		if err != nil && linked {
+			c.trace.UnlinkNext(childID, cause.sc, cause.reason)
+		}
+		return err
 	}
 	if _, intercepted := inspect(frame); intercepted {
 		return c.sendFrame(childID, frame)
@@ -4879,7 +4904,7 @@ func (c *Controller) Send(childID string, frame json.RawMessage) error {
 	if !ok {
 		return c.sendFrame(childID, frame)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(withSendCause(context.Background(), cause), 30*time.Second)
 	defer cancel()
 	// The command layer classifies BEFORE the message is persisted: /exit acts
 	// synchronously and queues nothing, while /clear and /compact do their side
