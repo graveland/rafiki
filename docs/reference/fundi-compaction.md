@@ -140,9 +140,13 @@ requeued, exactly as for `/compact`'s summary call. A failed clear leaves the
 working set intact and skips the refresh. A failed refresh keeps the committed
 clear boundary and the previous prompt. For either failure, fundi publishes
 one native error to the durable event sink and writes an `agent_error` frame
-before maintenance returns to idle.
-Aborting the refresh keeps the clear boundary and the previous prompt without
-an error event.
+before maintenance returns to idle. On refresh failure, the native error is
+followed by `CompactionBoundary{trigger:"clear"}` before idle. The error is
+about rebuilding the prompt, not clearing history: the new root was already
+committed before the refresh began, even if the reader has not seen the
+boundary event yet. Aborting the refresh keeps the clear boundary and the
+previous prompt without an error event, even if the executor reports
+cancellation as an RPC error. A refresh deadline is a failure, not an abort.
 
 A claude `/clear` shares `kind='clear'` but its row is the real first message of
 the new head; readers tell them apart with `conv.IsClearBoundary` (kind AND the

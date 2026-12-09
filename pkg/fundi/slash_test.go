@@ -325,28 +325,36 @@ func TestSlashClearRebuildsTheSystemPrompt(t *testing.T) {
 	c.Eq("CLEAR_REBUILT_PROMPT", rec.last(), "the turn after /clear must run on the rebuilt prompt")
 }
 
-// A failed rebuild does not undo the clear and does not silently run on a
-// half-built prompt: the previous prompt stands, and the operator is told.
+// A cancellation error returned by the executor while the refresh context
+// is still live is a real rebuild failure, not an operator abort.
 func TestSlashClearKeepsTheSpawnPromptWhenRebuildFails(t *testing.T) {
 	c := assert.NewCollecting(t)
 	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn)}
+	sink := &recordingSink{}
 	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, rec, func(cfg *EngineConfig) {
+		cfg.NativeSink = sink
 		cfg.ConvOpts = append(cfg.ConvOpts, llm.SystemText("SPAWN_TIME_PROMPT"))
-		cfg.RefreshSystemPrompt = func(context.Context) (string, error) {
-			return "", errors.New("executor unreachable")
+		cfg.RefreshSystemPrompt = func(ctx context.Context) (string, error) {
+			if ctx.Err() != nil {
+				t.Errorf("unexpectedly canceled refresh context: %v", ctx.Err())
+			}
+			return "", context.Canceled
 		}
 	})
 	seedFourRows(t, eng)
 
 	eng.HandlePrompt("/clear")
 	eng.Wait()
-	eng.HandlePrompt("go")
-	eng.Wait()
-
-	c.Eq("SPAWN_TIME_PROMPT", rec.last(), "a failed rebuild must leave the previous prompt in place")
-	c.StrContains(out.String(), "clear: rebuild system prompt: executor unreachable", "the failure must be reported")
+	const diagnostic = "clear: rebuild system prompt: context canceled"
+	c.StrContains(out.String(), diagnostic, "the failure must be reported")
+	c.Require().Len(sink.events, 2, "expected one native error followed by the clear boundary")
+	c.Eq(diagnostic, sink.events[0].GetError().GetMessage(), "the live-context failure reaches the durable plane")
 	c.EqDeep([]string{"maintenance_start", "agent_error", "maintenance_end"}, slashActivityFrames(frameTypes(t, out.String())),
 		"the failure stays visible before clear activity settles")
+
+	eng.HandlePrompt("go")
+	eng.Wait()
+	c.Eq("SPAWN_TIME_PROMPT", rec.last(), "a failed rebuild must leave the previous prompt in place")
 }
 
 // The rebuild reads the workspace over an executor RPC, so an operator's abort
@@ -363,7 +371,8 @@ func TestSlashClearRefreshIsAbortable(t *testing.T) {
 		cfg.RefreshSystemPrompt = func(ctx context.Context) (string, error) {
 			close(started)
 			<-ctx.Done()
-			return "", ctx.Err()
+			// Simulate an RPC layer that does not preserve the context error.
+			return "", errors.New("executor request interrupted")
 		}
 	})
 	seedFourRows(t, eng)

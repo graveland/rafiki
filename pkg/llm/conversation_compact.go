@@ -188,8 +188,10 @@ func (conv *Conversation) compact(ctx context.Context, span trace.Span, history 
 var ErrCompactionDisabled = errors.New("llm: compaction is not configured for this conversation")
 
 // Compact summarises the working set now, whatever the thresholds say, with
-// trigger "manual". It reports whether a summary was stored. See
-// CompactDetailed for send options and attempt reporting.
+// trigger "manual". It returns (false, nil) if there are fewer than four
+// working rows, none can be sent, or the summary is truncated or absent.
+// Send and store failures return an error. See [Conversation.CompactDetailed]
+// for send options and attempt reporting.
 func (conv *Conversation) Compact(ctx context.Context, instructions string, opts ...SendOption) (bool, error) {
 	written, _, err := conv.CompactDetailed(ctx, instructions, opts...)
 	return written, err
@@ -199,10 +201,13 @@ func (conv *Conversation) Compact(ctx context.Context, instructions string, opts
 // same send options a turn uses for the cached prefix (tools, system prompt,
 // thinking). Non-empty instructions are appended to the summary prompt.
 //
-// written reports whether a summary was stored. attempted reports whether
-// compaction entered the summary attempt (and hence emitted Start/End to any
-// observer), even if the attempt failed or wrote nothing. A manual command
-// does not arm proactive-retry suppression.
+// written reports whether a summary was stored. False with a nil error means
+// fewer than four working rows, no requestable rows, or a truncated or absent
+// summary. Send and store failures return an error.
+//
+// attempted reports whether compaction entered the summary attempt (and
+// hence emitted Start/End to any observer), even if the attempt failed or
+// wrote nothing. A manual command does not arm proactive-retry suppression.
 func (conv *Conversation) CompactDetailed(ctx context.Context, instructions string, opts ...SendOption) (written, attempted bool, err error) {
 	if conv.cfg.compaction == nil {
 		return false, false, ErrCompactionDisabled

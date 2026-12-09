@@ -955,7 +955,10 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 			e.mu.Unlock()
 
 			prompt, refreshErr := e.refreshSystemPrompt(rctx)
-			refreshAborted := refreshErr != nil && errors.Is(refreshErr, context.Canceled)
+			// The executor may return an RPC error that does not wrap
+			// context.Canceled. Read the context before our own cleanup cancels
+			// it; a deadline or cancellation error from a live context is a failure.
+			refreshAborted := refreshErr != nil && errors.Is(rctx.Err(), context.Canceled)
 
 			e.mu.Lock()
 			e.cancel = nil
