@@ -3,15 +3,113 @@
 package main
 
 import (
+	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/embedpg"
 )
+
+func TestPgClientProbePasswordHandoff(t *testing.T) {
+	const dsn = "user=alice dbname=app sslmode=disable"
+	const explicitPassword = "dsn-secret"
+	probe, err := pgToolProbeConfig(dsn)
+	assert.NewAborting(t).NoError(err)
+	probe.Password = probePassfilePassword(t, dsn, "passfile-secret")
+
+	for _, tc := range []struct {
+		name, suffix, wantPassword string
+	}{
+		{"hostaddr", " hostaddr=192.0.2.10", ""},
+		{"explicit-host", " host=a.example", ""},
+		{"multi-host", " host=a.example,b.example", ""},
+		{"socket-dir", " host=/var/run/postgresql", ""},
+		{"dsn-password", " password=" + explicitPassword, explicitPassword},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			configured := dsn + tc.suffix
+			inv, err := pgToolInvocationWithProbe("rafikid db backup", "pg_dump", "pg_dump", configured, configured, probe, nil, nil)
+			c.NoError(err)
+			password, present := envValue(inv.env, "PGPASSWORD")
+			c.Eq(tc.wantPassword != "", present)
+			c.True(password == tc.wantPassword, "unexpected client password")
+		})
+	}
+}
+
+func TestPgClientProbeAcceptsMatchingHostAddr(t *testing.T) {
+	c := assert.NewAborting(t)
+	const host = "2001:db8::1"
+	const addr = "2001:0db8:0:0:0:0:0:1"
+	const dsn = "postgres://alice@[" + host + "]:6543/app?sslmode=disable&hostaddr=" + addr
+	probe, err := pgToolProbeConfig(dsn)
+	c.NoError(err)
+	inv, err := pgToolInvocationWithProbe("rafikid db backup", "pg_dump", "pg_dump", dsn, dsn, probe, nil, nil)
+	c.NoError(err)
+	c.Eq(host, probe.Host)
+	c.Eq(uint16(6543), probe.Port)
+	_, forwarded := probe.RuntimeParams["hostaddr"]
+	c.True(!forwarded, "hostaddr is not a server startup parameter")
+	c.Eq(1, envCount(inv.env, "PGHOSTADDR"))
+	gotAddr, _ := envValue(inv.env, "PGHOSTADDR")
+	c.Eq(addr, gotAddr)
+}
+
+func TestOtherPgToolsRefuseDivergentHostAddr(t *testing.T) {
+	for _, tc := range []struct {
+		name, dsn, wantError string
+	}{
+		{"no-host", "hostaddr=192.0.2.10 user=alice dbname=app sslmode=disable", "set host as well"},
+		{"different-ip", "host=192.0.2.11 hostaddr=192.0.2.10 user=alice dbname=app sslmode=disable", "the same single IP address"},
+		{"hostname", "host=db.example hostaddr=192.0.2.10 user=alice dbname=app sslmode=disable", "the same single IP address"},
+		{"multi-host", "host=192.0.2.10,192.0.2.11 hostaddr=192.0.2.10 user=alice dbname=app sslmode=disable", "the same single IP address"},
+		{"repeated-url-host", "postgres://alice@/app?sslmode=disable&host=192.0.2.11&host=192.0.2.10&hostaddr=192.0.2.10", "the same single IP address"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("backup", func(t *testing.T) {
+				c := assert.NewAborting(t)
+				privateDBCredentials(t, "", "")
+				argvFile, _ := fakePgDumpDir(t, "18.3")
+				stubServerMajor(t, 18)
+				probed := false
+				serverMajorVersion = func(context.Context, *pgx.ConnConfig) (int, error) {
+					probed = true
+					return 18, nil
+				}
+				path := filepath.Join(t.TempDir(), "app.dump")
+				err := runBackup(t.Context(), tc.dsn, path, formatDump, false, io.Discard)
+				c.ErrorContains(err, tc.wantError)
+				c.True(!probed, "must refuse before the version probe connects")
+				_, err = os.Stat(argvFile)
+				c.True(os.IsNotExist(err), "pg_dump must not write an archive")
+			})
+			t.Run("restore", func(t *testing.T) {
+				c := assert.NewAborting(t)
+				privateDBCredentials(t, "", "")
+				argvFile, _ := fakePgRestoreDir(t)
+				stubRestoreGates(t)
+				probed := false
+				restoreConnectedSuperuser = func(context.Context, *pgx.ConnConfig) (bool, error) {
+					probed = true
+					return false, nil
+				}
+				archive := writeBytes(t, filepath.Join(t.TempDir(), "app.dump"), "PGDMP\x01\x0e\x00archive")
+				err := runRestore(t.Context(), tc.dsn, archive, true, false, io.Discard)
+				c.ErrorContains(err, tc.wantError)
+				c.True(!probed, "must refuse before the ownership probe connects")
+				_, err = os.Stat(argvFile)
+				c.True(os.IsNotExist(err), "pg_restore must not run")
+			})
+		})
+	}
+}
 
 // fakePsqlDir makes a directory holding an executable named psql and returns
 // it, so exec.LookPath finds a client without one being installed.

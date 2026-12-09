@@ -273,14 +273,14 @@ func describeRestoreTarget(kind restoreKind, configured string) (string, error) 
 	if err != nil {
 		return "", err
 	}
+	if err := validatePGToolHostAddr(kw); err != nil {
+		return "", err
+	}
 	dbname, err := restoreDatabaseNameFrom(kw)
 	if err != nil {
 		return "", err
 	}
 	host := kw["host"]
-	if host == "" {
-		host = kw["hostaddr"]
-	}
 	if host == "" {
 		cfg, err := pgToolProbeConfig(configured)
 		if err != nil {

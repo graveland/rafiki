@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -229,12 +230,38 @@ func pgToolBaseEnv(environ []string) []string {
 	return env
 }
 
+var errPGToolHostAddrMismatch = errors.New("hostaddr requires host and hostaddr to name the same single IP address; use host=<ip> hostaddr=<ip>, or omit hostaddr to connect by host name")
+
+// validatePGToolHostAddr checks the client target without resolving DNS: pgx
+// dials host, while libpq dials hostaddr when it is set.
+func validatePGToolHostAddr(kw map[string]string) error {
+	if kw["hostaddr"] == "" {
+		return nil
+	}
+	if kw["host"] == "" {
+		return errors.New("hostaddr without host is not supported; set host as well (host=<ip> hostaddr=<ip> with the same IP address)")
+	}
+	host, err := netip.ParseAddr(kw["host"])
+	addr, addrErr := netip.ParseAddr(kw["hostaddr"])
+	if err != nil || addrErr != nil || host.Zone() != "" || host != addr {
+		return errPGToolHostAddrMismatch
+	}
+	return nil
+}
+
 // pgToolProbeConfig parses the same resolved DSN that supplies the client's
 // environment, including its selected credentials. pgx has no parse option to
 // skip PG* defaults. Only the one-shot backup and restore commands use this
 // helper; it restores the process environment before connecting or starting a
 // client. Daemon connections use their own parser and precedence.
 func pgToolProbeConfig(dsn string) (*pgx.ConnConfig, error) {
+	kw, err := parseConninfo(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePGToolHostAddr(kw); err != nil {
+		return nil, err
+	}
 	for _, entry := range os.Environ() {
 		key, value, _ := strings.Cut(entry, "=")
 		if !strings.HasPrefix(key, "PG") {
@@ -246,7 +273,32 @@ func pgToolProbeConfig(dsn string) (*pgx.ConnConfig, error) {
 		defer func() { _ = os.Setenv(key, value) }()
 	}
 	cfg, err := pgx.ParseConfig(dsn)
-	return cfg, databaseConfigError(err)
+	if err != nil {
+		return nil, databaseConfigError(err)
+	}
+	if kw["hostaddr"] != "" {
+		// The parsers can disagree on repeated URL parameters. Check the
+		// actual pgx targets, including any TLS fallback.
+		port := kw["port"]
+		if port == "" {
+			port = "5432"
+		}
+		clientPort, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || cfg.Port != uint16(clientPort) {
+			return nil, errors.New("hostaddr requires the same port for the connection check and client; specify one port")
+		}
+		if cfg.Host != kw["host"] {
+			return nil, errPGToolHostAddrMismatch
+		}
+		for _, fallback := range cfg.Fallbacks {
+			if fallback.Host != cfg.Host || fallback.Port != cfg.Port {
+				return nil, errPGToolHostAddrMismatch
+			}
+		}
+	}
+	// pgx treats hostaddr as a server startup parameter, not a dial option.
+	delete(cfg.RuntimeParams, "hostaddr")
+	return cfg, nil
 }
 
 // pgToolInvocation builds the argv, environment and target line for one libpq
@@ -259,20 +311,18 @@ func pgToolInvocation(prefix, path, name, configured, dsn string, args, environ 
 }
 
 // pgToolInvocationWithProbe lets logical backup and restore reuse the probe's
-// endpoint defaults and password in the client's private environment.
+// endpoint defaults and password in the client's private environment when
+// the DSN does not select a host or address.
 func pgToolInvocationWithProbe(prefix, path, name, configured, dsn string, probe *pgx.ConnConfig, args, environ []string) (pgToolInv, error) {
 	kw, err := parseConninfo(dsn)
 	if err != nil {
 		return pgToolInv{}, fmt.Errorf("%s: %w", prefix, err)
 	}
-	if probe != nil {
-		if kw["host"] == "" && kw["hostaddr"] == "" {
-			kw["host"] = probe.Host
-			kw["port"] = strconv.Itoa(int(probe.Port))
-		}
-		// pgx looks up Unix socket hosts as localhost in .pgpass. libpq
-		// only does that for its own default socket directory, so share
-		// the password the probe found instead of relying on another lookup.
+	if probe != nil && kw["host"] == "" && kw["hostaddr"] == "" {
+		kw["host"] = probe.Host
+		kw["port"] = strconv.Itoa(int(probe.Port))
+		// Supplying the default socket explicitly can change libpq's .pgpass
+		// match. Reuse the probe password only for this implicit endpoint.
 		if kw["password"] == "" && probe.Password != "" {
 			kw["password"] = probe.Password
 		}
