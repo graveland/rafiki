@@ -438,8 +438,10 @@ consumed on the write. The abort carries those messages across the restart and
 sends them to the resumed child as ONE prompt, oldest first, each under its own
 `[message i of n]` marker with its attachments appended in order, wrapped as
 `undelivered` (`inject.KindUndelivered`). The wrapper does not attribute the
-batch to the operator: peer messages retain their own attribution envelopes,
-and each body is preserved. That prompt is a new inbox row, so it
+batch to the operator: peer messages retain their attribution and bodies.
+`[message i of n]` counts delivered transport batches, not authors or original
+inbox rows. For a multi-author peer batch, each sender's `from` header remains
+inside the same carried body. The resend prompt is a new inbox row, so it
 gets its own receipt and a captured `UserMessage` whose `injected_kind` is
 `undelivered`; the original sends are not linked to it, and the "delivered"
 mark a client drew for them ends with the aborted turn. A carried send the

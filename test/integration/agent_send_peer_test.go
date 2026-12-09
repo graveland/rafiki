@@ -715,7 +715,9 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 			c.Empty(got.GetAttachments())
 		}
 	}
-	for _, row := range agentSendInboxRows(t, pool, id) {
+	rows := agentSendInboxRows(t, pool, id)
+	c.Len(rows, 3, "all three script sends must remain durable after Receive")
+	for _, row := range rows {
 		c.Eq("", row.source, "script messages must use the direct inbox, not become eligible merely because test setup took >2s")
 	}
 }

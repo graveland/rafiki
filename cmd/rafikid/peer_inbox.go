@@ -150,6 +150,8 @@ func (c *Controller) acceptPeer(ctx context.Context, in inbox.Inbound) (string, 
 	p := c.peerState(in.ChildID)
 	now := c.now()
 	p.admit(id, now)
+	// Script targets normally take the direct path. A stray peer-source script
+	// row (for example, from before that routing rule) belongs to Receive.
 	if target.Kind != protocol.KindScript {
 		// Leave the refill timer alone. A separate kick recalculates the
 		// earliest live deadline, including an older window that just matured.
@@ -212,6 +214,8 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 		return
 	}
 	target, ok := c.st.Get(id)
+	// Do not dispatch stray pre-routing-rule script peer rows here; Receive
+	// will pull them directly like any other script inbox row.
 	if !ok || target.Kind == protocol.KindScript || !c.ownsRefreshRecipient(id) {
 		return
 	}
