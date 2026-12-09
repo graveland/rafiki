@@ -31,7 +31,7 @@ func newDbPsqlCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			db, _ := cmd.Flags().GetString("db")
-			if isEmbedded(db) {
+			if runtime.GOOS != "linux" || isEmbedded(db) {
 				return dbSignalContext(cmd, args)
 			}
 			return nil // Foreground psql handles terminal interrupts itself.
@@ -274,7 +274,19 @@ func pgToolInvocation(prefix, path, name, configured, dsn string, args, environ 
 	return pgToolInv{path: path, argv: argv, env: env, target: pgToolTarget(prefix, configured, kw), sslPassword: kw["sslpassword"]}, nil
 }
 
-var errPGTLSRequiresLinux = errors.New("passing a PostgreSQL TLS key passphrase to libpq requires Linux; run this rafikid command on Linux or run the PostgreSQL client directly with your own service configuration")
+var errPGTLSRequiresLinux = errors.New("passing a PostgreSQL TLS key passphrase to a libpq client requires Linux; use an unencrypted client key without sslpassword or PGSSLPASSWORD, or run this rafikid command on Linux")
+
+// Reject only a passphrase carried by the resolved DSN. Leave other parser
+// and invocation errors at their normal positions in backup and restore.
+func precheckPGToolTLS(prefix, dsn string) error {
+	if runtime.GOOS == "linux" {
+		return nil
+	}
+	if kw, err := parseConninfo(dsn); err == nil && kw["sslpassword"] != "" {
+		return fmt.Errorf("%s: %w", prefix, errPGTLSRequiresLinux)
+	}
+	return nil
+}
 
 func checkPGToolTLSPassword(pw string) error {
 	if pw == "" {

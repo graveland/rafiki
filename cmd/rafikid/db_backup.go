@@ -225,8 +225,7 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 	if err != nil {
 		return fmt.Errorf("rafikid db backup: %w", err)
 	}
-	inv, err := pgToolInvocation("rafikid db backup", pgDump, "pg_dump", configured, dsn, nil, os.Environ())
-	if err != nil {
+	if err := precheckPGToolTLS("rafikid db backup", dsn); err != nil {
 		return err
 	}
 	if err := checkPgDumpVersion(ctx, pgDump, dsn); err != nil {
@@ -236,7 +235,12 @@ func runDumpBackup(ctx context.Context, configured, path string, stderr io.Write
 	size, err := writeBackupFile(path, func(_ io.Writer, tmp string) error {
 		// The connection rides PG*; argv holds only the archive path, which is
 		// not a secret (it is what the operator typed).
-		cmd := exec.CommandContext(ctx, inv.path, "-Fc", "-f", tmp)
+		inv, err := pgToolInvocation("rafikid db backup", pgDump, "pg_dump", configured, dsn,
+			[]string{"-Fc", "-f", tmp}, os.Environ())
+		if err != nil {
+			return err
+		}
+		cmd := exec.CommandContext(ctx, inv.path, inv.argv[1:]...)
 		cleanup, err := inv.attachPGToolEnv(cmd)
 		if err != nil {
 			return err

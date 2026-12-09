@@ -176,8 +176,10 @@ func TestDbBackupPhysicalRefusesConfiguredDSN(t *testing.T) {
 // through PG* only, argv holds nothing the operator did not write, and the file
 // is where the command said it would be.
 func TestDbBackupDumpPutsConnectionInEnvNotArgv(t *testing.T) {
+	privateDBCredentials(t, "", "tls-client-marker")
+	dsn := "postgres://alice:s3cret@db.example:6543/app?sslmode=disable"
 	if runtime.GOOS == "linux" {
-		privateDBCredentials(t, "", "tls-client-marker")
+		dsn = "postgres://alice:s3cret@db.example:6543/app?sslkey=fixture.key"
 	}
 	t.Setenv("PGSERVICE", "")
 	argvFile, envFile := fakePgDumpDir(t, "18.3")
@@ -188,7 +190,7 @@ func TestDbBackupDumpPutsConnectionInEnvNotArgv(t *testing.T) {
 	var stderr bytes.Buffer
 
 	err := runBackup(context.Background(),
-		"postgres://alice:s3cret@db.example:6543/app", path, formatDump, false, &stderr)
+		dsn, path, formatDump, false, &stderr)
 
 	c := assert.NewAborting(t)
 	c.NoError(err, "runBackup returned error: %s", stderr.String())
@@ -223,6 +225,9 @@ func TestDbBackupDumpPutsConnectionInEnvNotArgv(t *testing.T) {
 	c.NotStrContains(stderr.String(), "tls-client-marker")
 	if runtime.GOOS == "linux" {
 		assertTLSServiceRead(t, string(env))
+	} else {
+		c.NotStrContains(string(env), "PGSERVICEFILE")
+		c.NotStrContains(string(env), "tls-client-marker")
 	}
 }
 

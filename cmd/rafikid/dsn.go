@@ -106,6 +106,7 @@ func externalDSNCredentials(dsn string) (string, error) {
 	if password == "" && sslPassword == "" {
 		return dsn, nil
 	}
+	var serviceSettings map[string]string
 	service, set := params["service"]
 	if !set {
 		service = os.Getenv("PGSERVICE")
@@ -129,14 +130,49 @@ func externalDSNCredentials(dsn string) (string, error) {
 		if err != nil {
 			return "", errors.New("could not find PostgreSQL service in service file")
 		}
-		if _, set := selected.Settings["password"]; set {
+		serviceSettings = selected.Settings
+		if _, set := serviceSettings["password"]; set {
 			password = ""
 		}
-		if _, set := selected.Settings["sslpassword"]; set {
+		if _, set := serviceSettings["sslpassword"]; set {
 			sslPassword = ""
 		}
 	}
+	if sslPassword != "" && !usesTLSClientKey(params, serviceSettings) {
+		sslPassword = ""
+	}
 	return rafikidconfig.AddDSNCredentials(dsn, password, sslPassword)
+}
+
+// Only attach a fallback TLS passphrase when the selected connection has a
+// client key. A shared environment can serve password-only databases too.
+func usesTLSClientKey(params, serviceSettings map[string]string) bool {
+	setting := func(key, env string) (string, bool) {
+		if value, ok := params[key]; ok {
+			return value, true
+		}
+		if value, ok := serviceSettings[key]; ok {
+			return value, true
+		}
+		value := os.Getenv(env)
+		return value, value != ""
+	}
+	if mode, _ := setting("sslmode", "PGSSLMODE"); mode == "disable" {
+		return false
+	}
+	if key, set := setting("sslkey", "PGSSLKEY"); set {
+		return key != ""
+	}
+	// Match pgx's default discovery: the conventional pair is selected only
+	// when both files exist in the OS user's home.
+	u, err := user.Current()
+	if err != nil {
+		return false
+	}
+	dir := filepath.Join(u.HomeDir, ".postgresql")
+	_, certErr := os.Stat(filepath.Join(dir, "postgresql.crt"))
+	_, keyErr := os.Stat(filepath.Join(dir, "postgresql.key"))
+	return certErr == nil && keyErr == nil
 }
 
 // databaseConfigError avoids pgx's best-effort DSN redaction. A parse error

@@ -343,8 +343,7 @@ func restoreDumpArchive(ctx context.Context, configured, path string, noOwner bo
 	if err != nil {
 		return fmt.Errorf("rafikid db restore: %w", err)
 	}
-	inv, err := pgToolInvocation("rafikid db restore", pgRestore, "pg_restore", configured, dsn, nil, os.Environ())
-	if err != nil {
+	if err := precheckPGToolTLS("rafikid db restore", dsn); err != nil {
 		return err
 	}
 	// pg_restore needs the database named explicitly; the name rides argv, the
@@ -397,8 +396,12 @@ func restoreDumpArchive(ctx context.Context, configured, path string, noOwner bo
 	// filename and not a flag.
 	args = append(args, "--", path)
 
+	inv, err := pgToolInvocation("rafikid db restore", pgRestore, "pg_restore", configured, dsn, args, os.Environ())
+	if err != nil {
+		return err
+	}
 	// Pass through pg_restore's own diagnostic stderr; stdout stays clean.
-	run := exec.CommandContext(ctx, inv.path, args...)
+	run := exec.CommandContext(ctx, inv.path, inv.argv[1:]...)
 	cleanup, err := inv.attachPGToolEnv(run)
 	if err != nil {
 		return err

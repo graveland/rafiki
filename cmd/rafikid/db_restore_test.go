@@ -933,8 +933,10 @@ func waitForPath(t *testing.T, path string, within time.Duration) {
 // command documents — --single-transaction included, which is what makes a failed
 // restore leave the database as it was.
 func TestRestoreDumpPutsArchiveInArgvNotTheDSN(t *testing.T) {
+	privateDBCredentials(t, "", "tls-client-marker")
+	dsn := "postgres://alice:s3cret@db.example:6543/app?sslmode=disable"
 	if runtime.GOOS == "linux" {
-		privateDBCredentials(t, "", "tls-client-marker")
+		dsn = "postgres://alice:s3cret@db.example:6543/app?sslkey=fixture.key"
 	}
 	t.Setenv("PGSERVICE", "")
 	c := assert.NewAborting(t)
@@ -946,7 +948,7 @@ func TestRestoreDumpPutsArchiveInArgvNotTheDSN(t *testing.T) {
 	var stderr bytes.Buffer
 
 	err := runRestore(context.Background(),
-		"postgres://alice:s3cret@db.example:6543/app", archive, true, false, &stderr)
+		dsn, archive, true, false, &stderr)
 
 	c.NoError(err, "runRestore returned error: %s", stderr.String())
 
@@ -975,6 +977,9 @@ func TestRestoreDumpPutsArchiveInArgvNotTheDSN(t *testing.T) {
 	c.NotStrContains(stderr.String(), "tls-client-marker")
 	if runtime.GOOS == "linux" {
 		assertTLSServiceRead(t, string(env))
+	} else {
+		c.NotStrContains(string(env), "PGSERVICEFILE")
+		c.NotStrContains(string(env), "tls-client-marker")
 	}
 }
 

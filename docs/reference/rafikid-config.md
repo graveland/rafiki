@@ -106,10 +106,13 @@ through an anonymous in-memory service descriptor. There is no named file or
 disk fallback, even if the process is killed. Linux requires `memfd_create`
 and `/proc/self/fd`; the passphrase must fit on a single libpq service line
 without line breaks or trailing whitespace. On macOS these three rafikid
-commands refuse a TLS key passphrase before launching a client. Use the
-PostgreSQL client directly with your own service configuration or run the
-rafikid command on Linux. This restriction does not affect pgx connections
-made by rafikid. For DSNs that select an existing service by name, use libpq
+commands refuse before launching a client only if the resolved DSN contains a
+nonempty `sslpassword`. Use an unencrypted client key without `sslpassword`
+or `PGSSLPASSWORD`, or run the command on Linux. A `PGSSLPASSWORD` fallback is
+only added when the selected external connection can use TLS and has a client
+key configured or discovered by default. Merely setting it does not affect
+embedded or password-only connections. The macOS restriction does not affect
+pgx connections made by rafikid. For DSNs that select an existing service by name, use libpq
 clients directly with that service.
 
 The memory-based embedded defaults fall back to `128MB` shared buffers and `4GB` effective cache

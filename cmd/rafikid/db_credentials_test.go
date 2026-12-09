@@ -113,14 +113,14 @@ func TestDBCredentialsTLSClientBoundary(t *testing.T) {
 		{" sslpassword='explicit-tls'", "explicit-tls"},
 		{" sslpassword=", ""},
 	} {
-		dsn := "host=localhost user=alice dbname=app" + tc.suffix
+		dsn := "host=localhost user=alice dbname=app sslkey=fixture.key" + tc.suffix
 		resolved, err := resolveDSN(t.Context(), dsn)
 		c.NoError(err)
 		for _, name := range []string{"psql", "pg_dump", "pg_restore"} {
 			inv, err := pgToolInvocation("test", "/unused", name, dsn, resolved, []string{"--version"},
 				[]string{"PGSSLPASSWORD=ambient-marker", "PGSERVICE=ambient-marker", "RAFIKI_DB=ambient-marker", "PATH=/bin"})
 			if runtime.GOOS != "linux" && tc.want != "" {
-				c.ErrorContains(err, "run the PostgreSQL client directly")
+				c.ErrorContains(err, "use an unencrypted client key")
 				c.NotStrContains(err.Error(), "marker")
 				continue
 			}
@@ -292,7 +292,7 @@ func TestDBCredentialsPsqlExecUsesAnonymousService(t *testing.T) {
 [ "$PGSERVICEFILE" = /proc/self/fd/3 ] && [ "$PGSERVICE" = rafiki ] && [ -z "$PGSSLPASSWORD" ] && [ "$#" = 0 ] && grep -qx 'sslpassword=tls-psql-marker' "$PGSERVICEFILE"
 `), 0o755))
 	root := newRootCmd()
-	root.SetArgs([]string{"db", "psql", "--db", "host=localhost user=alice dbname=app"})
+	root.SetArgs([]string{"db", "psql", "--db", "host=localhost user=alice dbname=app sslkey=fixture.key"})
 	c.NoError(root.ExecuteContext(t.Context()))
 }
 
@@ -300,7 +300,7 @@ func TestDBCredentialsMacOSRefusesBeforeStartingAnyLibpqClient(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS refusal")
 	}
-	const db = "host=localhost user=alice dbname=app"
+	const db = "host=localhost user=alice dbname=app sslkey=fixture.key"
 	privateDBCredentials(t, "", "tls-darwin-marker")
 	t.Setenv("PGSERVICE", "")
 	dir := t.TempDir()
@@ -322,7 +322,7 @@ func TestDBCredentialsMacOSRefusesBeforeStartingAnyLibpqClient(t *testing.T) {
 		runRestore(t.Context(), db, archive, true, false, &stderr),
 	} {
 		c.ErrorContains(err, "run this rafikid command on Linux")
-		c.ErrorContains(err, "run the PostgreSQL client directly")
+		c.ErrorContains(err, "use an unencrypted client key")
 		c.NotStrContains(err.Error(), "tls-darwin-marker")
 	}
 	c.NotStrContains(stderr.String(), "tls-darwin-marker")
@@ -337,4 +337,61 @@ func assertTLSServiceRead(t *testing.T, log string) {
 	c.True(strings.Contains(log, "sslpassword=tls-client-marker\n"), "client read its TLS passphrase")
 	path, _ := envValue(strings.Split(log, "\n"), "PGSERVICEFILE")
 	c.Eq("/proc/self/fd/3", path)
+}
+
+func TestDBCredentialsTLSFallbackOnlyForSelectedClientKey(t *testing.T) {
+	privateDBCredentials(t, "", "unused-tls-marker")
+	t.Setenv("PGSERVICE", "")
+	t.Setenv("PGSSLKEY", "")
+	t.Setenv("PGSSLMODE", "")
+	service := filepath.Join(t.TempDir(), "service.conf")
+	c := assert.NewAborting(t)
+	c.NoError(os.WriteFile(service, []byte("[client-key]\nsslkey=fixture.key\n[disabled]\nsslkey=fixture.key\nsslmode=disable\n"), 0o600))
+	t.Setenv("PGSERVICEFILE", service)
+	for _, tc := range []struct{ name, options, want string }{
+		{"password-only", "sslkey='' password=login-marker", ""},
+		{"TLS disabled", "sslmode=disable sslkey=fixture.key", ""},
+		{"client key", "sslkey=fixture.key", "unused-tls-marker"},
+		{"empty inline passphrase", "sslkey=fixture.key sslpassword=", ""},
+		{"inline passphrase remains explicit", "sslmode=disable sslpassword=inline-marker", "inline-marker"},
+		{"service key", "service=client-key", "unused-tls-marker"},
+		{"service disables TLS", "service=disabled", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			dsn := "host=localhost user=alice dbname=app " + tc.options
+			resolved, err := resolveDSN(t.Context(), dsn)
+			c.NoError(err)
+			params, err := parseConninfo(resolved)
+			c.NoError(err)
+			c.True(params["sslpassword"] == tc.want, "resolved passphrase selection")
+			if tc.want == "" {
+				c.True(resolved == dsn, "unused fallback leaves DSN unchanged")
+			}
+		})
+	}
+}
+
+func TestDBCredentialsPasswordOnlyPsqlKeepsExecPassthrough(t *testing.T) {
+	privateDBCredentials(t, "login-marker", "unused-tls-marker")
+	t.Setenv("PGSERVICE", "")
+	t.Setenv("PATH", fakePsqlDir(t))
+	old := execProcess
+	t.Cleanup(func() { execProcess = old })
+	called := false
+	c := assert.NewAborting(t)
+	execProcess = func(_ string, argv, env []string) error {
+		called = true
+		c.EqDeep([]string{"psql", "-c", "select 1"}, argv)
+		password, _ := envValue(env, "PGPASSWORD")
+		c.True(password == "login-marker")
+		c.NotStrContains(strings.Join(env, "\n"), "unused-tls-marker")
+		_, service := envValue(env, "PGSERVICEFILE")
+		c.False(service)
+		return nil
+	}
+	root := newRootCmd()
+	root.SetArgs([]string{"db", "psql", "--db", "host=localhost user=alice dbname=app sslmode=disable", "--", "-c", "select 1"})
+	c.NoError(root.ExecuteContext(t.Context()))
+	c.True(called)
 }

@@ -284,6 +284,7 @@ func TestPrecheckPgClient(t *testing.T) {
 
 // psqlInvocation runs the embedded tree's psql for the embedded server.
 func TestPsqlInvocationUsesTheEmbeddedTree(t *testing.T) {
+	privateDBCredentials(t, "unused-login-marker", "unused-tls-marker")
 	bin := fakeEmbeddedTree(t, "psql")
 	t.Setenv("PATH", t.TempDir())
 
@@ -291,6 +292,9 @@ func TestPsqlInvocationUsesTheEmbeddedTree(t *testing.T) {
 	c := assert.NewCollecting(t)
 	c.NoError(err, "psqlInvocation returned error")
 	c.Eq(filepath.Join(bin, "psql"), inv.path, "psql path")
+	c.Eq("", inv.sslPassword)
+	c.EqDeep([]string{"psql"}, inv.argv)
+	c.EqDeep([]string{"PGDATABASE=rafiki", "PGHOST=/tmp/x", "PGPORT=5432", "PGUSER=rafiki", "PGOPTIONS=-c search_path=public,conversations"}, inv.env)
 }
 
 // No error on the psql path may echo any part of a password. A password that an
