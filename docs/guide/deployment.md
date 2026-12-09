@@ -125,6 +125,12 @@ archive it is given. The embedded server needs neither: its own tree ships them,
 at its exact major, and they are what run. A physical copy of the data directory
 (`--format txz|tgz`) is a different thing, embedded-only, chosen only explicitly,
 and stops that server for the duration.
+A physical operation holds the cluster lock through shutdown, copy or swap,
+and recovery. An interrupt can abort the archive work or prevent the swap,
+but it does not cancel a shutdown already in progress or the bounded restart
+of the original database. This explicit downtime is separate from automatic
+restarts for updated binaries or tuning, which are deferred while the daemon
+holds its database claim, including before its control socket is ready.
 
 For logical backups and restores, both the connection checks and the client
 programs ignore ambient `PG*` defaults such as `PGHOST`, `PGUSER`, and

@@ -498,19 +498,9 @@ type embeddedRestoreOps struct {
 	// restore must know what it owes a restart, and Ensure is the wrong question:
 	// it starts a server that was down.
 	status func(context.Context, embedpg.Server) (bool, error)
-	// stop shuts the server down before its directory is moved. The CALLER holds
-	// lock, so it is Server.StopLocked — Stop would take the flock a second time
-	// from this process and deadlock against ourselves. It runs detached from the
-	// restore's context and is bounded by embedpg.StopTimeout, because a
-	// half-stopped server is worse than a slow one.
-	stop func(context.Context, embedpg.Server) error
-	// start brings the server back up: on the restored directory after a success,
-	// on the untouched or replaced-back one after a failure. It is
-	// Server.EnsureLocked for the same reason stop is StopLocked, and because a
-	// restart must end up exactly where a normal start would — same readiness
-	// check, same rafiki.conf written for THIS install's paths (an archive restored
-	// from another install names that install's socket dir), and the 0700 mode
-	// re-asserted on a directory this command created.
+	// stop verifies shutdown before a directory can be moved. start returns
+	// the cluster to service. Both operate under the caller's lock.
+	stop  func(context.Context, embedpg.Server) error
 	start func(context.Context, embedpg.Server) error
 	// unpack unpacks the physical archive at its first argument into the
 	// directory at its second.
@@ -537,13 +527,8 @@ var renamePath = os.Rename
 var restoreEmbedded = embeddedRestoreOps{
 	lock:   func(ctx context.Context, s embedpg.Server) (func(), error) { return s.Lock(ctx) },
 	status: func(ctx context.Context, s embedpg.Server) (bool, error) { return s.Status(ctx) },
-	stop: func(ctx context.Context, s embedpg.Server) error {
-		return s.StopLocked(context.WithoutCancel(ctx))
-	},
-	start: func(ctx context.Context, s embedpg.Server) error {
-		_, err := s.EnsureLocked(context.WithoutCancel(ctx))
-		return err
-	},
+	stop:   func(ctx context.Context, s embedpg.Server) error { return s.StopLocked(ctx) },
+	start:  func(ctx context.Context, s embedpg.Server) error { return s.ResumeLocked(ctx) },
 	unpack: unpackDataDirArchive,
 	sync: func(ctx context.Context, dir string) error {
 		return embeddedServer().SyncTree(ctx, dir)
@@ -620,10 +605,9 @@ func restorePhysicalArchive(ctx context.Context, configured, path string, stderr
 		return fmt.Errorf("rafikid db restore: creating %s: %w", staging, serr)
 	}
 
-	// Every flag below is set AFTER the step it describes SUCCEEDED: the rollback
-	// decides what to undo from them, and one set too early makes it undo work this
-	// command did not do.
-	stopped := false    // the server was running, and this command stopped it
+	// A stop attempt can owe recovery even when it fails. The directory flags
+	// record successful renames so rollback only undoes moves that happened.
+	restart := false    // the original server was running when this command attempted to stop it
 	movedAside := false // the live directory is at `replaced`
 	placed := false     // the unpacked tree is at s.DataDir
 
@@ -678,7 +662,7 @@ func restorePhysicalArchive(ctx context.Context, configured, path string, stderr
 			// correct while the data is displaced, wrong once it is not.
 			_ = os.Remove(marker)
 		}
-		if stopped {
+		if restart && restored {
 			if rerr := restoreEmbedded.start(context.WithoutCancel(ctx), s); rerr != nil {
 				err = errors.Join(err, fmt.Errorf("rafikid db restore: restarting the embedded database: %w", rerr))
 			}
@@ -713,19 +697,16 @@ func restorePhysicalArchive(ctx context.Context, configured, path string, stderr
 			return fmt.Errorf("rafikid db restore: %w", serr)
 		}
 		if running {
-			if serr := restoreEmbedded.stop(ctx, s); serr != nil {
-				// The server was never stopped, so no restart is owed: `stopped`
-				// stays false.
+			if cerr := ctx.Err(); cerr != nil {
+				return fmt.Errorf("rafikid db restore: %w; the data directory was not replaced", cerr)
+			}
+			// A stop error does not prove the original server stayed up.
+			restart = true
+			if serr := restoreEmbedded.stop(context.WithoutCancel(ctx), s); serr != nil {
 				return fmt.Errorf("rafikid db restore: %w", serr)
 			}
-			stopped = true
-
-			// A stop can take until embedpg.StopTimeout (90s on a busy
-			// server), and an interrupt that arrived while it ran is honoured
-			// HERE — before the marker, before any directory moves. The
-			// rollback only has to restart a server this command stopped, so
-			// refusing costs one restart and saves an operator who pressed
-			// Ctrl-C the destructive outcome.
+			// Honor an interrupt before moving either directory. Recovery
+			// still owes a start on the original tree.
 			if cerr := ctx.Err(); cerr != nil {
 				return fmt.Errorf("rafikid db restore: %w; the data directory was not replaced", cerr)
 			}

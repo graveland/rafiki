@@ -1317,14 +1317,12 @@ func TestRestorePhysicalRollsBackAFailedSecondRename(t *testing.T) {
 	// The marker stays: the install is NOT back where it was, so the next start
 	// must refuse to initialise an empty cluster over it.
 	c.FileExists(marker, "a rollback that could not restore the directory must keep the marker")
-	c.EqDeep([]string{"unpack", "status", "stop", "start"}, f.ops,
-		"the restart is still owed: the server was stopped, got ops")
+	c.EqDeep([]string{"unpack", "status", "stop"}, f.ops,
+		"recovery must not start a directory it did not restore, got ops")
 }
 
-// A stop that fails means the server was never down, so no restart is owed — and
-// nothing may have been moved. This is the backup's rule, and the restore owes
-// the same one.
-func TestRestorePhysicalDoesNotRestartAfterAFailedStop(t *testing.T) {
+// A failed stop leaves the data directory untouched but still owes recovery.
+func TestRestorePhysicalRecoversAfterAFailedStop(t *testing.T) {
 	c := assert.NewAborting(t)
 	parent := t.TempDir()
 	dataDir := filepath.Join(parent, "pg")
@@ -1335,16 +1333,21 @@ func TestRestorePhysicalDoesNotRestartAfterAFailedStop(t *testing.T) {
 		dataDirArchiveEntries()...)
 	f := stubRestoreOps(t, dataDir, true)
 	f.stopErr = errors.New("pg_ctl: cannot stop the server")
+	f.probe = func(stage string, _ embedpg.Server) {
+		if stage == "stop" {
+			f.running = false // the shutdown completed despite pg_ctl's error
+		}
+	}
 
 	err := runRestore(context.Background(), embeddedDSN, archive, true, false, io.Discard)
 
 	c.Error(err, "want the stop failure, got nil")
 	c.ErrorContains(err, "cannot stop the server", "error, got: %v", err)
-	c.EqDeep([]string{"unpack", "status", "stop"}, f.ops, "a failed stop must not be followed by a start, got ops")
+	c.EqDeep([]string{"unpack", "status", "stop", "start"}, f.ops, "a failed stop must still attempt recovery, got ops")
 	c.EqDeep(before, snapshotTree(t, dataDir), "the data directory must be untouched, got")
 	c.NoFileExists(dataDir+embedpg.RestoreInProgressSuffix, "a refused restore must leave no marker")
 	assertNoRestoreSiblings(c, dataDir)
-	c.True(f.running, "the server was never stopped, so it must still be running")
+	c.True(f.running, "the original server must be brought back up")
 }
 
 // A start failure on a FRESH install has nothing to put back: the previous state

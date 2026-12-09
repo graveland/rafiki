@@ -41,7 +41,8 @@ type Server struct {
 	Client   *http.Client // http.DefaultClient when nil
 	Progress io.Writer    // download progress lines; nil = silent
 	// RestartStale decides whether Ensure may restart a running server whose
-	// binary or settings differ from those requested. Nil or false leaves it
+	// binary or settings differ from those requested and no use claim is held.
+	// Nil or false leaves it
 	// running and warns on Progress. Restarting drops every open connection.
 	RestartStale func() bool
 	// Settings are extra postgresql.conf settings written to rafiki.conf after
@@ -131,6 +132,54 @@ func (s Server) Ensure(ctx context.Context) (string, error) {
 	}
 	defer release()
 	return s.EnsureLocked(ctx)
+}
+
+// EnsureForUse makes the cluster ready and claims it before releasing Lock.
+// Hold the returned release function until the last database connection closes.
+// The claim blocks automatic restarts, not explicit physical maintenance.
+func (s Server) EnsureForUse(ctx context.Context) (release func(), err error) {
+	unlock, err := s.Lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if _, err := s.EnsureLocked(ctx); err != nil {
+		return nil, err
+	}
+	claim, err := s.openUseLock()
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(claim.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		_ = claim.Close()
+		return nil, fmt.Errorf("embedpg: claiming server for use: %w", err)
+	}
+	return func() { _ = claim.Close() }, nil
+}
+
+func (s Server) openUseLock() (*os.File, error) {
+	claim, err := os.OpenFile(s.LockPath+".use", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("embedpg: opening server use lock: %w", err)
+	}
+	return claim, nil
+}
+
+// restartUnclaimed is called under Lock, which also serializes new claims.
+func (s Server) restartUnclaimed() (bool, error) {
+	claim, err := s.openUseLock()
+	if err != nil {
+		return false, err
+	}
+	defer claim.Close()
+	err = syscall.Flock(int(claim.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("embedpg: checking server use lock: %w", err)
+	}
+	return true, nil
 }
 
 // EnsureLocked is Ensure for a caller that ALREADY holds Lock: the same
@@ -268,7 +317,15 @@ func (s Server) replaceStale(ctx context.Context, previous []byte) error {
 	if !binaryChanged && string(previous) == s.rafikiConfBody() {
 		return nil
 	}
-	if s.RestartStale == nil || !s.RestartStale() {
+	allowed := false
+	if s.RestartStale != nil && s.RestartStale() {
+		var err error
+		allowed, err = s.restartUnclaimed()
+		if err != nil {
+			return err
+		}
+	}
+	if !allowed {
 		if s.Progress != nil {
 			if binaryChanged {
 				fmt.Fprintf(s.Progress, "embedded PostgreSQL is still running from %s; %s is installed. "+
@@ -287,11 +344,53 @@ func (s Server) replaceStale(ctx context.Context, previous []byte) error {
 			fmt.Fprintln(s.Progress, "embedded PostgreSQL settings changed; restarting it")
 		}
 	}
-	if err := s.StopLocked(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.startWithRollback(ctx, true, previous)
+	if err := s.StopLocked(ctx); err != nil {
+		return errors.Join(err, s.ResumeLocked(ctx))
+	}
+	// Once shutdown starts, caller cancellation cannot interrupt the start or
+	// its settings rollback. pg_ctl -w verifies readiness on success.
+	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startTimeout)
+	defer cancel()
+	err := s.startWithRollback(startCtx, true, previous)
+	if err != nil {
+		err = errors.Join(err, s.verifyRunning(ctx))
+	}
+	return errors.Join(err, ctx.Err())
 }
+
+// ResumeLocked returns a cluster to service after a maintenance stop attempt.
+// The caller holds Lock through recovery; cancellation of the work that stopped
+// the server does not cancel recovery. Ensure waits for readiness when it
+// starts a server, and checks status when the server is already running.
+func (s Server) ResumeLocked(ctx context.Context) error {
+	resume, cancel := context.WithTimeout(context.WithoutCancel(ctx), startTimeout)
+	defer cancel()
+	// Recovery must not initiate another stop if the first one failed.
+	s.RestartStale = nil
+	_, err := s.EnsureLocked(resume)
+	if err != nil {
+		return errors.Join(err, s.verifyRunning(ctx))
+	}
+	return nil
+}
+
+func (s Server) verifyRunning(ctx context.Context) error {
+	verify, cancel := context.WithTimeout(context.WithoutCancel(ctx), stateCheckTimeout)
+	defer cancel()
+	running, err := s.Status(verify)
+	if err == nil && !running {
+		return errors.New("embedpg: PostgreSQL is down after recovery")
+	}
+	return err
+}
+
+const (
+	startTimeout      = 70 * time.Second
+	stateCheckTimeout = 5 * time.Second
+)
 
 // startWithRollback is called with the lock held and the desired config already
 // written. A stopped server is only retried when the config differs, while a
@@ -318,7 +417,7 @@ func (s Server) startWithRollback(ctx context.Context, replacing bool, previous 
 	// pg_ctl can fail to report readiness even when a postmaster is alive.
 	// Leave its config alone in that case. If the server is down, recover even
 	// if the caller cancelled after stopping it.
-	recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 70*time.Second)
+	recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), startTimeout)
 	defer cancel()
 	running, err := s.Status(recovery)
 	if err != nil {
@@ -820,10 +919,8 @@ func (s Server) SyncTree(ctx context.Context, dir string) error {
 	return nil
 }
 
-// StopTimeout bounds a whole Stop: pg_ctl's own -t wait (stopWaitSeconds) plus
-// grace for pg_ctl to report that it gave up. A context that expired exactly at
-// -t would kill pg_ctl at the instant it would have printed "server does not
-// shut down", leaving a bare "signal: killed" and no message.
+// StopTimeout covers pg_ctl's own -t wait plus grace for a late shutdown.
+// A separate, short deadline covers the final status check after a stop error.
 const (
 	stopWaitSeconds = 60
 	StopTimeout     = (stopWaitSeconds + 30) * time.Second
@@ -873,15 +970,17 @@ func (s Server) acquireLock(ctx context.Context) (*os.File, error) {
 // flock. A server that is not running is not an error: there is nothing to
 // stop, which is the state the caller asked for.
 //
-// The caller owns whether a cancellation should reach this: pass
-// context.WithoutCancel's result when a shutdown must finish even if the work
-// that triggered it was interrupted.
+// Lock acquisition is cancelable; once shutdown starts it runs to its own
+// deadline so a canceled caller cannot abandon a signaled postmaster.
 func (s Server) Stop(ctx context.Context) error {
 	release, err := s.Lock(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return s.StopLocked(ctx)
 }
 
@@ -891,10 +990,10 @@ func (s Server) Stop(ctx context.Context) error {
 // safe only when nobody else can touch the server — reach for Stop instead.
 func (s Server) StopLocked(ctx context.Context) error {
 	pgctl := filepath.Join(s.BinDir, "bin", "pg_ctl")
-	ctx, cancel := context.WithTimeout(ctx, StopTimeout)
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), StopTimeout)
 	defer cancel()
-
-	out, err := command(ctx, pgctl, "stop", "-m", "fast", "-w",
+	started := time.Now()
+	out, err := command(stopCtx, pgctl, "stop", "-m", "fast", "-w",
 		"-t", strconv.Itoa(stopWaitSeconds), "-D", s.DataDir).CombinedOutput()
 	if err == nil {
 		return nil
@@ -909,15 +1008,32 @@ func (s Server) StopLocked(ctx context.Context) error {
 	// release, so the answer comes from Status instead: a server that really is
 	// down is the state the caller wanted, whatever pg_ctl said on its way
 	// there, and a server that is still up is a failure worth reporting.
-	running, serr := s.Status(ctx)
+	// If pg_ctl exhausted its own wait, give the signaled postmaster the
+	// rest of our stop budget before handing control back to the caller.
+	if time.Since(started) >= stopWaitSeconds*time.Second && stopCtx.Err() == nil {
+		for stopCtx.Err() == nil {
+			running, statusErr := s.Status(stopCtx)
+			if statusErr != nil || !running {
+				break
+			}
+			select {
+			case <-stopCtx.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+	// The stop deadline must not also cancel the final state check.
+	verify, cancelVerify := context.WithTimeout(context.WithoutCancel(ctx), stateCheckTimeout)
+	defer cancelVerify()
+	running, serr := s.Status(verify)
 	if serr == nil && !running {
 		return nil
 	}
+	stopErr := fmt.Errorf("embedpg: %s stop failed: %w: %s", pgctl, err, strings.TrimSpace(string(out)))
 	if serr != nil {
-		return fmt.Errorf("embedpg: %s stop failed: %w: %s (and checking whether the server is running failed too: %v)",
-			pgctl, err, strings.TrimSpace(string(out)), serr)
+		return errors.Join(stopErr, serr)
 	}
-	return fmt.Errorf("embedpg: %s stop failed: %w: %s", pgctl, err, strings.TrimSpace(string(out)))
+	return errors.Join(stopErr, errors.New("embedpg: PostgreSQL was still running at the final shutdown check"))
 }
 
 // start runs pg_ctl start, which waits for the server to accept connections

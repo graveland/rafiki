@@ -41,10 +41,8 @@ var newEmbeddedServer = embedpg.Default
 
 // isEmbedded reports whether a configured DSN selects the private server.
 //
-// RAFIKI_DB=embedded is interpreted HERE, in resolveDSN and in the two accessors
-// below — nowhere else. The db verbs ask this instead of comparing the sentinel
-// themselves, so "which database is embedded" and "what does embedded mean" stay
-// one answer: pkg/embedpg names the server, this file decides when it is in use.
+// The db verbs ask this instead of comparing the sentinel themselves.
+// pkg/embedpg names the server; this file decides when it is in use.
 func isEmbedded(configured string) bool {
 	return configured == embeddedDSN
 }
@@ -77,9 +75,7 @@ func embeddedServer() embedpg.Server {
 // the private server if it is not running (downloading its binaries on first
 // use, progress on stderr), creates its database if it is absent, and returns
 // its socket DSN. An external DSN gets private credential fallbacks below
-// its inline and service-file settings. This is the only place
-// "embedded" is interpreted, and the only place an embedded database is
-// created.
+// its inline and service-file settings.
 func resolveDSN(ctx context.Context, dsn string) (string, error) {
 	if !isEmbedded(dsn) {
 		return externalDSNCredentials(dsn)
@@ -226,18 +222,7 @@ func openDatabasePool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 // A caller that needs the Server itself (a physical backup, which must NOT make
 // it ready) asks embeddedServer instead — this one starts it.
 func resolveEmbedded(ctx context.Context) (embedpg.Server, string, error) {
-	s := embeddedServer()
-	s.Progress = os.Stderr
-	// A live daemon holds open connections and in-flight turns, so it is never
-	// restarted from under; the service restart that follows an upgrade is what
-	// moves the server onto a new build, because that daemon is gone by then.
-	s.RestartStale = func() bool {
-		listening, _ := daemonListening()
-		return !listening
-	}
-	// Ensure starts the server; it does not create Database, because
-	// pkg/embedpg opens no connection and a CREATE DATABASE is one. A fresh
-	// cluster has only the maintenance database.
+	s := embeddedServerForResolve()
 	if _, err := s.Ensure(ctx); err != nil {
 		return embedpg.Server{}, "", fmt.Errorf("embedded database: %w", err)
 	}
@@ -245,6 +230,37 @@ func resolveEmbedded(ctx context.Context) (embedpg.Server, string, error) {
 		return embedpg.Server{}, "", err
 	}
 	return s, s.DSN(), nil
+}
+
+// resolveDaemonDSN claims the embedded server before opening even the
+// provisioning connection. Keep the claim until the daemon's pool closes.
+func resolveDaemonDSN(ctx context.Context, configured string) (string, func(), error) {
+	if !isEmbedded(configured) {
+		dsn, err := resolveDSN(ctx, configured)
+		return dsn, func() {}, err
+	}
+	s := embeddedServerForResolve()
+	release, err := s.EnsureForUse(ctx)
+	if err != nil {
+		return "", nil, fmt.Errorf("embedded database: %w", err)
+	}
+	if err := ensureEmbeddedDatabase(ctx, s); err != nil {
+		release()
+		return "", nil, err
+	}
+	return s.DSN(), release, nil
+}
+
+func embeddedServerForResolve() embedpg.Server {
+	s := embeddedServer()
+	s.Progress = os.Stderr
+	// Keep protecting daemons that answer on the socket even if they predate
+	// use claims. The claim also protects startup and shutdown without a listener.
+	s.RestartStale = func() bool {
+		listening, _ := daemonListening()
+		return !listening
+	}
+	return s
 }
 
 // createEmbeddedDatabase makes the database a resolved embedded DSN names. It

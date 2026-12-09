@@ -1547,3 +1547,101 @@ func TestDaemonConfigEmbeddedWorkMem(t *testing.T) {
 	c.NoError(err, "SHOW work_mem: %v\n%s", err, result)
 	c.Eq("24MB", strings.TrimSpace(string(result)), "server work_mem from TOML")
 }
+
+// The migration advisory lock holds the daemon after Ping but before it binds
+// the control socket. A separate CLI with different tuning must not drop the
+// daemon's migration connection in that window.
+func TestEmbeddedPostgresDoesNotRestartUnderStartingDaemon(t *testing.T) {
+	if os.Getenv("RAFIKI_TEST_EMBEDPG") != "1" {
+		t.Skip("RAFIKI_TEST_EMBEDPG=1 runs the embedded-postgres integration test")
+	}
+	c := assert.NewAborting(t)
+	dirs := newEmbeddedDirs(t)
+	t.Setenv("XDG_DATA_HOME", dirs.data)
+	t.Setenv("XDG_STATE_HOME", dirs.state)
+	t.Setenv("XDG_CACHE_HOME", dirs.cache)
+	server := embedpg.Default()
+	t.Cleanup(func() {
+		if stopEmbeddedServer(t, server) {
+			c.NoError(os.RemoveAll(dirs.root))
+		}
+	})
+	env := append(dirs.env(), noRealProviderEnv()...)
+	env = append(env, "XDG_CONFIG_HOME="+filepath.Join(dirs.root, "config"),
+		"RAFIKI_CONFIG=", "RAFIKI_ENV_FILE=", "RAFIKI_PG_WORK_MEM=8MB", "PGOPTIONS=",
+		"RAFIKI_EXECUTORS_ENABLED=0", "RAFIKI_PROXY_LISTEN=127.0.0.1:0", "RAFIKI_PPROF_LISTEN=off",
+		"RAFIKI_DAEMON_ID=embedded-pg-startup-test", "RAFIKI_PROVIDERS=")
+	out, err := runRafikid(env, "migrate")
+	c.NoError(err, "prepare database: %s", out)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	const migrationLock int64 = 0x7261_6669_6b69
+	pool, err := pgxpool.New(ctx, server.DSN())
+	c.NoError(err)
+	defer pool.Close()
+	locker, err := pool.Acquire(ctx)
+	c.NoError(err)
+	defer locker.Release()
+	_, err = locker.Exec(ctx, "SELECT pg_advisory_lock($1)", migrationLock)
+	c.NoError(err)
+	var before, after string
+	c.NoError(pool.QueryRow(ctx, "SELECT pg_postmaster_start_time()::text").Scan(&before))
+
+	logs := &stderrBuf{}
+	daemon := exec.CommandContext(ctx, daemonBinary(), "--dev")
+	daemon.Env, daemon.Stderr = env, logs
+	c.NoError(daemon.Start())
+	t.Cleanup(func() {
+		if daemon.ProcessState == nil {
+			_ = daemon.Process.Kill()
+			_ = daemon.Wait()
+		}
+		if t.Failed() {
+			t.Logf("daemon log:\n%s", logs.String())
+		}
+	})
+	waitFor := func(what string, ready func() bool) {
+		t.Helper()
+		for !ready() {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("did not observe %s: %s", what, logs.String())
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}
+	waitFor("daemon waiting for the migration lock", func() bool {
+		var waiting bool
+		c.NoError(pool.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity
+			WHERE wait_event = 'advisory' AND query = 'SELECT pg_advisory_lock($1)'
+		)`).Scan(&waiting))
+		return waiting
+	})
+	answers := func() bool {
+		conn, err := net.DialTimeout("unix", filepath.Join(dirs.home, "rafiki", "controller.sock"), time.Second)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	}
+	c.False(answers(), "daemon is still starting")
+	psql := func() string {
+		cmd := exec.CommandContext(ctx, daemonBinary(), "db", "psql", "--", "-XAt", "-c", "SHOW work_mem")
+		cmd.Env = append(slices.Clone(env), "RAFIKI_PG_WORK_MEM=24MB")
+		cmd.Stderr = logs
+		out, err := cmd.Output()
+		c.NoError(err, "competing resolver: %s", logs.String())
+		return strings.TrimSpace(string(out))
+	}
+	c.Eq("8MB", psql(), "the competing resolver must not apply its tuning during startup")
+	c.NoError(locker.QueryRow(ctx, "SELECT pg_postmaster_start_time()::text").Scan(&after))
+	c.Eq(before, after, "the original postmaster and connection must survive")
+	_, err = locker.Exec(ctx, "SELECT pg_advisory_unlock($1)", migrationLock)
+	c.NoError(err)
+	waitFor("daemon control socket", answers)
+	c.NoError(daemon.Process.Signal(os.Interrupt))
+	c.NoError(daemon.Wait(), "daemon shutdown: %s", logs.String())
+	c.Eq("24MB", psql(), "the competing resolver can apply tuning after the daemon exits")
+}

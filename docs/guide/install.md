@@ -142,8 +142,10 @@ default on existing installs as well. `db psql` independently supplies the same
 session default (including for external databases); explicit DSN `options` can
 override it. `public` stays first so extension creation still uses that schema.
 A server keeps running the build and settings it was started with. When
-`rafikid` resolves the embedded database with no daemon listening, it restarts
-the server if either has changed. Restart the service after `rafiki upgrade`
+`rafikid` resolves the embedded database, it restarts the server for such
+changes only if no daemon answers on the control socket and no daemon holds a
+claim on the cluster. The claim covers startup before the socket is published
+and lasts until the database pool closes. Restart the service after `rafiki upgrade`
 or an embedded tuning change. The restart drops open database connections. A
 `rafikid` command run while the daemon is up warns instead of restarting the
 server. The generated `rafiki.conf` is not an operator config file; `rafikid`

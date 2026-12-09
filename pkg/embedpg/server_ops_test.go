@@ -314,3 +314,111 @@ func TestEnsureLockedRunsUnderAHeldLock(t *testing.T) {
 	c.Eq(s.fixedRafikiConfBody(), readSettingsFile(t, s, startedConfName))
 	assertPgCtlVerbs(t, log, "status")
 }
+
+// Cancellation lands while pg_ctl is still handling a shutdown request. The
+// fixture holds that command until cancellation has been delivered.
+func TestEnsureCompletesInterruptedRestart(t *testing.T) {
+	s, _ := fakeRunningServer(t)
+	stopped := shellQuote(filepath.Join(s.DataDir, "stopped"))
+	interruptStopDuringRestart(t, s,
+		"case \"$1\" in\nstatus) test ! -e "+stopped+" || exit 3 ;;\n"+
+			"start) rm -f "+stopped+" ;;\nesac", ": > "+stopped, func(ctx context.Context) {
+			running, err := s.Status(ctx)
+			c := assert.NewAborting(t)
+			c.NoError(err)
+			c.True(running, "the postmaster must be running after cancellation")
+		})
+}
+
+func TestEnsureCompletesInterruptedRestartOnARealServer(t *testing.T) {
+	s := realServer(t)
+	c := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	_, err := s.Ensure(ctx)
+	c.NoError(err)
+	realBin := filepath.Join(s.BinDir, "bin")
+	pgctl := shellQuote(filepath.Join(realBin, "pg_ctl"))
+	// Interpose only pg_ctl's return from stop, not PostgreSQL's lifecycle.
+	// The cached shared artifact is never modified.
+	bin := filepath.Join(s.DataDir, "fixture", "bin")
+	c.NoError(os.MkdirAll(bin, 0o700))
+	c.NoError(os.Symlink(filepath.Join(s.BinDir, "bin", "postgres"), filepath.Join(bin, "postgres")))
+	s.BinDir = filepath.Dir(bin)
+	interruptStopDuringRestart(t, s, "exec "+pgctl+" \"$@\"", pgctl+" \"$@\" || exit $?", func(ctx context.Context) {
+		cmd := command(ctx, filepath.Join(realBin, "psql"), "-XAt", "-d", s.MaintenanceDSN(), "-c", "SELECT 1")
+		out, err := cmd.CombinedOutput()
+		c.NoError(err, "query after interrupted restart: %s", out)
+		c.Eq("1", strings.TrimSpace(string(out)))
+	})
+}
+
+func interruptStopDuringRestart(t *testing.T, s Server, other, stop string, verify func(context.Context)) {
+	t.Helper()
+	c := assert.NewAborting(t)
+	s.Settings = []Setting{{Name: "work_mem", Value: "24MB"}}
+	s.RestartStale = func() bool { return true }
+	requested := filepath.Join(s.DataDir, "stop-requested")
+	proceed := filepath.Join(s.DataDir, "stop-proceed")
+	writeFakePgCtl(t, s, `if [ "$1" = stop ]; then
+	`+stop+`
+	: > `+shellQuote(requested)+`
+	for n in 1 2 3 4 5 6 7 8 9 10; do
+		test ! -e `+shellQuote(proceed)+` || exit 0
+		sleep 1
+	done
+	exit 99
+fi
+`+other)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	callCtx, interrupt := context.WithCancel(ctx)
+	defer interrupt()
+	done := make(chan error, 1)
+	go func() { _, err := s.Ensure(callCtx); done <- err }()
+	for {
+		if _, err := os.Stat(requested); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("Ensure returned before the stop barrier: %v", err)
+		case <-ctx.Done():
+			t.Fatal("stop barrier not reached")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	interrupt()
+	// Hold the barrier until the original implementation would have abandoned
+	// the stop. The fixed implementation must still be waiting at this point.
+	select {
+	case err := <-done:
+		t.Fatalf("Ensure abandoned the shutdown: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	c.NoError(os.WriteFile(proceed, nil, 0o600))
+	select {
+	case err := <-done:
+		c.ErrorIs(err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("Ensure did not finish the restart")
+	}
+	verify(ctx)
+}
+
+func TestEnsureDefersRestartWhileServerIsClaimed(t *testing.T) {
+	s, log := fakeRunningServer(t)
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	release, err := s.EnsureForUse(ctx)
+	c.NoError(err)
+	defer release()
+	s.Settings = []Setting{{Name: "work_mem", Value: "24MB"}}
+	s.RestartStale = func() bool { return true }
+	_, err = s.Ensure(ctx)
+	c.NoError(err, "a competing Ensure must leave the claimed server running")
+	assertPgCtlVerbs(t, log, "status", "status")
+	release()
+	_, err = s.Ensure(ctx)
+	c.ErrorContains(err, "stop failed", "once the claim is gone the fake stop is reached")
+}

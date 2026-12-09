@@ -430,7 +430,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	}
 	// A configured RAFIKI_DB=embedded is resolved here, before anything reads
 	// the DSN: the private server has to be running before the pool parses it.
-	dsn, err = resolveDSN(baseCtx, dsn)
+	dsn, releaseDB, err := resolveDaemonDSN(baseCtx, dsn)
 	if err != nil {
 		slog.Error("cannot start", "error", err)
 		os.Exit(1)
@@ -1449,7 +1449,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// rotation the authorization server has already issued.
 	mcpAuth.close()
 	if pool != nil {
-		closePoolBounded(pool, poolCloseTimeout)
+		closePoolBounded(pool, poolCloseTimeout, releaseDB)
 	}
 
 	slog.Info("done")
@@ -1538,11 +1538,12 @@ const poolCloseTimeout = 15 * time.Second
 //
 // Leaking the pool on timeout is safe: the process is about to exit, and the
 // kernel closes the sockets.
-func closePoolBounded(pool *pgxpool.Pool, timeout time.Duration) {
+func closePoolBounded(pool *pgxpool.Pool, timeout time.Duration, releaseDB func()) {
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
 		pool.Close()
+		releaseDB()
 	}()
 	select {
 	case <-closed:

@@ -382,7 +382,7 @@ func TestDbBackupPhysicalRestartsAfterFailedArchive(t *testing.T) {
 	c := assert.NewAborting(t)
 	c.Error(err, "want the packing error, got nil")
 	c.StrContains(err.Error(), "no space left on device", "error, got: %v", err)
-	c.EqDeep([]string{"lock", "status", "stop", "pack", "unlock", "start"}, ops,
+	c.EqDeep([]string{"lock", "status", "stop", "pack", "start", "unlock"}, ops,
 		"the server must be locked throughout, stopped once and started again after the failure, got ops")
 	entries, rerr := os.ReadDir(dir)
 	c.NoError(rerr, "read the backup directory")
@@ -411,7 +411,7 @@ func TestDbBackupPhysicalRestartsEvenAfterAFailedStop(t *testing.T) {
 	c := assert.NewAborting(t)
 	c.Error(err, "want the stop error, got nil")
 	c.StrContains(err.Error(), "does not shut down", "error, got: %v", err)
-	c.EqDeep([]string{"lock", "status", "stop", "unlock", "start"}, ops,
+	c.EqDeep([]string{"lock", "status", "stop", "start", "unlock"}, ops,
 		"a failed stop must still be followed by a restart, got ops")
 }
 
@@ -589,7 +589,7 @@ func TestDbBackupPhysicalRestartSurvivesACancelledContext(t *testing.T) {
 	c := assert.NewAborting(t)
 	c.Error(err, "want the packing error, got nil")
 	c.StrContains(err.Error(), "interrupted", "error, got: %v", err)
-	c.EqDeep([]string{"lock", "status", "stop", "pack", "unlock", "start"}, ops, "ops, got")
+	c.EqDeep([]string{"lock", "status", "stop", "pack", "start", "unlock"}, ops, "ops, got")
 	c.NoError(startCtxErr, "the restart must not see a cancelled context, got: %v", startCtxErr)
 }
 
@@ -620,7 +620,7 @@ func TestDbBackupPhysicalSurfacesAFailedRestart(t *testing.T) {
 	c.Error(err, "a failed restart must be reported, got nil")
 	c.StrContains(err.Error(), "restarting the embedded database", "error, got: %v", err)
 	c.StrContains(err.Error(), "could not start server", "the cause must survive, got: %v", err)
-	c.EqDeep([]string{"lock", "status", "stop", "pack", "unlock", "start"}, ops, "ops, got")
+	c.EqDeep([]string{"lock", "status", "stop", "pack", "start", "unlock"}, ops, "ops, got")
 	// The copy itself is complete and on disk: the failure is the restart, not
 	// the archive.
 	if _, statErr := os.Stat(path + ".txz"); statErr != nil {
@@ -790,7 +790,7 @@ func TestDbBackupCmdWiring(t *testing.T) {
 	cmd.SetErr(&stderr)
 	cmd.SetArgs([]string{"backup", filepath.Join(dir, "forced"), "--format", "txz", "--db", embeddedDSN, "--force"})
 	c.NoError(cmd.Execute(), "db backup --force: %s", stderr.String())
-	c.EqDeep([]string{"lock", "status", "stop", "pack", "unlock", "start"}, ops,
+	c.EqDeep([]string{"lock", "status", "stop", "pack", "start", "unlock"}, ops,
 		"--force must reach the physical path, got ops")
 	if _, statErr := os.Stat(filepath.Join(dir, "forced.txz")); statErr != nil {
 		t.Fatalf("the archive must be at the suffixed path: %v", statErr)

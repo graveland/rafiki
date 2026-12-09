@@ -373,11 +373,7 @@ type embeddedBackupOps struct {
 	// consistent. The CALLER holds lock, so it is Server.StopLocked — Stop would
 	// take it again and deadlock against ourselves.
 	stop func(context.Context, embedpg.Server) error
-	// start brings back the server stop shut down, and is called with the lock
-	// released so it can take it. It is Server.Ensure, because a restart must end
-	// up exactly where a normal start would — same readiness check, same
-	// rafiki.conf — and it cannot create anything here: the server was running, so
-	// the directory and its PG_VERSION exist.
+	// start restores service while the caller still holds the lock.
 	start func(context.Context, embedpg.Server) error
 	// pack writes one archive of dir in format. It takes the context because a
 	// physical copy runs with the server STOPPED: an interrupt has to be able to
@@ -390,14 +386,9 @@ type embeddedBackupOps struct {
 var backupEmbedded = embeddedBackupOps{
 	lock:   func(ctx context.Context, s embedpg.Server) (func(), error) { return s.Lock(ctx) },
 	status: func(ctx context.Context, s embedpg.Server) (bool, error) { return s.Status(ctx) },
-	stop: func(ctx context.Context, s embedpg.Server) error {
-		return s.StopLocked(context.WithoutCancel(ctx))
-	},
-	start: func(ctx context.Context, s embedpg.Server) error {
-		_, err := s.Ensure(ctx)
-		return err
-	},
-	pack: writeDataDirArchive,
+	stop:   func(ctx context.Context, s embedpg.Server) error { return s.StopLocked(ctx) },
+	start:  func(ctx context.Context, s embedpg.Server) error { return s.ResumeLocked(ctx) },
+	pack:   writeDataDirArchive,
 }
 
 // runPhysicalBackup copies the embedded data directory as it is: a server that
@@ -439,6 +430,7 @@ func runPhysicalBackup(ctx context.Context, configured, path, format string, for
 	if lerr != nil {
 		return fmt.Errorf("rafikid db backup: %w", lerr)
 	}
+	defer release()
 	restart := false
 	// The restart is registered BEFORE the stop, and runs on every way out: a
 	// pack failure, a cancelled context, and a stop that failed or timed out. The
@@ -448,7 +440,6 @@ func runPhysicalBackup(ctx context.Context, configured, path, format string, for
 	// whole sequence exists to prevent. Ensure is idempotent: a server that is
 	// still running is a no-op.
 	defer func() {
-		release()
 		if !restart {
 			return
 		}
@@ -478,8 +469,11 @@ func runPhysicalBackup(ctx context.Context, configured, path, format string, for
 		}
 		// Set before the stop: see the defer above.
 		restart = true
-		if serr := backupEmbedded.stop(ctx, s); serr != nil {
+		if serr := backupEmbedded.stop(context.WithoutCancel(ctx), s); serr != nil {
 			return fmt.Errorf("rafikid db backup: %w", serr)
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return fmt.Errorf("rafikid db backup: %w", cerr)
 		}
 	}
 
