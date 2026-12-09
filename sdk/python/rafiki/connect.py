@@ -306,8 +306,8 @@ class ConnectClient:
         ``on_resume`` was given, in which case the hook runs and the stream
         re-opens on the same bounded budget. ``payload`` may be a callable,
         called afresh for every attempt: settled() passes one that builds its
-        cursor from the last ordinal it saw, so a re-open replays nothing it
-        already yielded. Receive() passes a no-op hook and documents its
+        cursor from the last ordinal it saw, requesting only retained events
+        after that ordinal. Receive() passes a no-op hook and documents its
         at-most-once contract instead.
         """
         attempt = 0

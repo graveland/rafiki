@@ -26,7 +26,7 @@ let mut events = client.follow_events(request, FollowPolicy::default());
 while let Some(item) = events.next().await {
     match item? {
         Followed::Event(event) => println!("{} {:?}", event.child_id, event.ordinal),
-        // Deltas from the gap are gone; durable events will be replayed.
+        // Only retained durable events can be replayed.
         Followed::Interrupted { cause, retry_in, .. } => eprintln!("{cause}; retrying in {retry_in:?}"),
     }
 }
@@ -408,20 +408,23 @@ attempt, cause, retry_in }` that re-opens itself.
 
 - **Cursor.** It records the highest ordinal yielded per child, and on every
   re-open sends them as `ordinals` with a `floor` at the newest server time it
-  has seen (the `Date` of its last open, or a later event's `ts`), so the
-  daemon replays exactly the durable events it missed — including those of a
-  child born during the gap. `req.cursor` seeds the first open; unset means
-  live. A live `child` subject reads `GetChild.latest_ordinal` first and opens
-  from it, because an unnamed child subject replays its whole log.
-- **Idle** (`policy.idle`, default 30s) re-opens at once and silently: a quiet
-  stream lost nothing.
-- **Interruptions** — `unavailable`, a truncated stream, a clean end (a daemon
-  shutting down) — yield `Interrupted`, then re-open after a jittered
-  exponential backoff (`initial_backoff` 500ms doubling to `max_backoff` 30s).
-  Ephemeral events from the gap (`content_block_delta`) are gone; the
-  `AssistantMessage` that follows carries the full text, so drop partial text
-  on `Interrupted`. `max_retries` (default unlimited) bounds consecutive
-  failures; an event resets the count.
+  has seen (the `Date` of its last open, or a later event's `ts`). The daemon
+  can replay retained events for children born during the gap that have not
+  closed. `req.cursor` seeds the first open; unset means live. A live `child`
+  subject reads `GetChild.latest_ordinal` first and opens from it, because an
+  unnamed child subject replays from its oldest retained event.
+- **Retention.** Replay returns only retained durable events. The daemon
+  sweeps old rows (`RAFIKI_EVENT_RETENTION`, default 24h), so ordinals can
+  have gaps; close deletes the child's event log. Use `get_history` to
+  refresh the conversation transcript, not the event cursor.
+- **Idle** (`policy.idle`, default 30s) re-opens at once and silently.
+- **Interruptions** (`unavailable`, a truncated stream, or a clean end) yield
+  `Interrupted`, then re-open after a jittered exponential backoff
+  (`initial_backoff` 500ms doubling to `max_backoff` 30s). Ephemeral events
+  (`content_block_delta`) are not replayable. Drop partial text on
+  `Interrupted`; a received `AssistantMessage` carries the full text.
+  `max_retries` (default unlimited) bounds consecutive failures; an event
+  resets the count.
 - **Anything else is terminal**: `unauthenticated`, a protocol mismatch,
   `not_found`, `permission_denied`. It is yielded once and the stream ends.
 
@@ -460,10 +463,9 @@ ACCEPTANCE RECEIPT, and it is not a message: `message_id` is the inbox row id
 the send was given (`SendResponse.message_id`), and the event says the child's
 harness took that message into a turn. It is not proof the model read it, not a
 durability guarantee for the message itself, and it changes no inbox state.
-Because it is durable, `follow_events` REPLAYS it after a gap, so the same
-receipt can arrive twice: key any effect on `message_id`, and treat an unknown
-id — or a payload arm this build does not know — as a no-op rather than an
-error or a turn boundary. It is an ordinary `Followed::Event`, never an
+A cursor can replay the receipt while the event is retained. If the same
+receipt arrives twice, key any effect on `message_id`; treat an unknown id
+or payload arm as a no-op rather than an error or a turn boundary. It is an ordinary `Followed::Event`, never an
 interruption; a daemon that predates the event publishes nothing.
 
 `get_history` returns the transcript along the conversation head's history, not

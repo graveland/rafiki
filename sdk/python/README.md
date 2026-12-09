@@ -442,19 +442,16 @@ Streaming calls retry too, with their delivery contracts spelled out:
   prompt), `settled()`/`wait()` settle it on the turn that prompt started — a
   busy status after the send, then idle — never on the idle it reports before
   picking the prompt up. Exited always settles.
-- A child CLOSED during the watch settles as `"closed"`. Closing finalizes a
-  child — another client's close, `rafiki forget`, the daemon's grace reaper —
-  so it leaves the daemon's store, can never be resumed, and publishes nothing
-  further; without that event a wait would sit until its timeout. A child that
-  had already left the store when the watch began raises `not_found` instead,
-  like any other read of a child that no longer exists.
-- `settled()`/`wait()` resume from the highest event ordinal actually seen
-  (the daemon's replay cursor), so a settle that lands during a daemon
-  restart is seen rather than waited past. That holds mid-stream too: a
-  connection that dies after events have flowed re-opens with a cursor
-  rebuilt from the last ordinal seen, on the same bounded budget. A child
-  with no events yet watches from ordinal -1, never 0, because 0 is its
-  first real event.
+- A close observed during the watch settles as `"closed"`. Close deletes the
+  child's event log, so its live close signal is not replayable after a
+  disconnect. A child already gone at the initial poll raises `not_found`.
+- `settled()`/`wait()` resume from the highest event ordinal seen, including
+  on a mid-stream reconnect. A settle that landed during the gap can be
+  replayed only if its event is still retained. The daemon sweeps old rows
+  (`RAFIKI_EVENT_RETENTION`, default 24h), so replay can skip ordinals. Use a
+  wait timeout if the events establishing settlement might no longer be
+  available. A child with no events yet watches from ordinal -1, never 0,
+  because 0 is its first real event.
 - `receive()` re-opens from the start of the inbox. Delivery is
   at-most-once — rows are consumed at the pull — so a stream that dies
   between pull and wire loses what it had not yet yielded. That is the
@@ -479,10 +476,9 @@ one merged event.
 and the event says the child's harness took that message into a turn. It is not
 proof the model read it, not a durability guarantee for the message itself, and
 it changes no inbox state — `settled()`/`wait()` do not treat it as anything.
-Because it is durable, a resume REPLAYS it, so the same receipt can arrive
-twice: key any effect on `message_id`, and treat an unknown id — or a payload
-this client does not recognise — as a no-op rather than an error or a turn
-boundary. The generated `Event` decodes it (`event.message_delivered`); a
+A cursor can replay this receipt while the event is retained. If it arrives
+more than once, key any effect on `message_id`. Treat an unknown id or payload
+as a no-op rather than an error or a turn boundary. The generated `Event` decodes it (`event.message_delivered`); a
 daemon that predates the event publishes nothing.
 
 `get_history` returns the transcript along the conversation head's history, not

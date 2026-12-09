@@ -146,7 +146,8 @@ async fn next_item(stream: &mut rafiki::Following) -> Result<Followed, rafiki::E
 }
 
 /// A truncated stream is an interruption: the re-open carries a cursor naming
-/// every child yielded and a floor at the newest server time seen.
+/// every child yielded and a floor at the newest server time seen. Replay
+/// can skip expired ordinals without interrupting the follower again.
 #[tokio::test]
 async fn a_truncated_stream_reopens_from_its_cursor() {
     let (stub, seen) = scripted(
@@ -155,7 +156,7 @@ async fn a_truncated_stream_reopens_from_its_cursor() {
                 vec![future_event("c_1", 1), future_event("c_1", 2)],
                 Tail::Eof,
             ),
-            events(vec![future_event("c_1", 3)], Tail::Silent),
+            events(vec![future_event("c_1", 5)], Tail::Silent),
         ],
         None,
     );
@@ -184,8 +185,8 @@ async fn a_truncated_stream_reopens_from_its_cursor() {
         other => panic!("{other:?}"),
     }
     assert_eq!(
-        ordinal_of(&next_item(&mut follow).await.expect("3")),
-        Some(3)
+        ordinal_of(&next_item(&mut follow).await.expect("retained event")),
+        Some(5)
     );
 
     let seen = seen.lock().expect("lock");
@@ -205,7 +206,7 @@ async fn a_truncated_stream_reopens_from_its_cursor() {
     );
 }
 
-/// Idle means nothing was flowing, so nothing was lost: the re-open is silent.
+/// Re-opening after an idle window is silent.
 #[tokio::test]
 async fn an_idle_window_reopens_silently() {
     let (stub, seen) = scripted(
@@ -347,7 +348,7 @@ async fn an_event_resets_the_failure_count() {
 }
 
 /// A live child subject opens from the child's latest ordinal: an unnamed
-/// child subject replays its whole log, which a re-open must never do.
+/// child subject replays from its oldest retained event.
 #[tokio::test]
 async fn a_live_child_subject_opens_from_latest_ordinal() {
     let (stub, seen) = scripted(vec![events(vec![event("c_1", 8)], Tail::Silent)], Some(7));

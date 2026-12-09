@@ -8,16 +8,17 @@
 //!
 //! - It tracks `cursor.ordinals` from the events it yields, and sets `floor`
 //!   from the server's clock: the `Date` of its last open, or a later event's
-//!   `ts`. The daemon replays a child the cursor does not name from the floor,
-//!   so a child born during a gap is not missed.
+//!   `ts`. For a child the cursor does not name, the daemon can replay retained
+//!   events from the floor, including for a child born during a disconnect
+//!   if it has not closed.
 //! - A quiet stream that reaches its idle window is re-opened at once and
-//!   silently: nothing was flowing, so nothing was lost.
-//! - Any other end — `unavailable`, a truncated stream, a clean end-of-stream
-//!   (a daemon shutting down) — yields [`Followed::Interrupted`] and re-opens
-//!   after a jittered exponential backoff. Durable events from the gap are
-//!   replayed; ephemeral ones (`content_block_delta`) are gone, and the
-//!   `AssistantMessage` that follows carries the full text. A renderer that
-//!   holds partial text should drop it on `Interrupted`.
+//!   silently.
+//! - Any other end (`unavailable`, a truncated stream, a clean end-of-stream)
+//!   yields [`Followed::Interrupted`] and re-opens after a jittered exponential
+//!   backoff. Only retained durable events can be replayed. Retention can
+//!   leave ordinal gaps, close deletes the child's log, and ephemeral events
+//!   (`content_block_delta`) cannot be replayed. Drop partial text on
+//!   `Interrupted`; use conversation history if a complete transcript is needed.
 //! - Any other error is terminal: it is yielded once, then the stream ends. A
 //!   bad token, a protocol mismatch, an unknown child or a refused subject
 //!   cannot be fixed by retrying.
@@ -63,9 +64,9 @@ impl Default for FollowPolicy {
 pub enum Followed {
     /// An event, in the order the daemon sent it.
     Event(pb::Event),
-    /// The stream broke and will re-open after `retry_in`: ephemeral events
-    /// from the gap are lost, durable ones will be replayed. `attempt` counts
-    /// consecutive interruptions since the last event.
+    /// The stream broke and will re-open after `retry_in`. Only retained
+    /// durable events can be replayed. `attempt` counts consecutive
+    /// interruptions since the last event.
     Interrupted {
         attempt: u32,
         cause: Error,
@@ -82,8 +83,8 @@ impl Client {
     ///
     /// `req.cursor` seeds the first open; leave it unset to start live. A
     /// live `child` subject first reads the child's `latest_ordinal` and opens
-    /// from there — a child subject the cursor does not name replays its whole
-    /// log, which a re-open of a live stream must never do.
+    /// from there because a child subject the cursor does not name replays
+    /// from its oldest retained event.
     pub fn follow_events(&self, req: pb::StreamEventsRequest, policy: FollowPolicy) -> Following {
         let follow = Follow::new(self.clone(), req, policy);
         Box::pin(futures_util::stream::unfold(

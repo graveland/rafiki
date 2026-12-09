@@ -222,7 +222,8 @@ impl Client {
 
     /// One open of the daemon's event feed. A quiet stream ends with
     /// [`Error::is_idle`] and nothing re-opens it; [`Client::follow_events`]
-    /// is the feed that resumes itself.
+    /// is the feed that resumes itself. A cursor replays only retained
+    /// durable events; ordinals can have gaps.
     ///
     /// Injected kind strings are passed through without interpretation.
     pub async fn stream_events(

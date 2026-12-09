@@ -1730,20 +1730,17 @@ class Client:
         child_exited for a script child (whose whole life is one run, so its
         exit is its settle).
 
-        A child CLOSED during the watch settles as ``"closed"``: closing
-        finalizes a child (another client's close, ``rafiki forget``, the
-        daemon's grace reaper), it leaves the daemon's store, and nothing more
-        is ever published for it — so this is the terminal outcome a wait must
-        not sit past. A child that had ALREADY left the store when the watch
-        began is not settled but raised (``not_found``), like any other read of
-        a child that no longer exists.
+        A close observed during the watch settles as ``"closed"``. The close
+        deletes the child's event log, so its live signal is not replayable
+        after a disconnect. A child already gone at the initial poll raises
+        ``not_found``.
 
         Each child is polled first (GetChild): one that has already settled
         is reported at once; the rest are streamed from the child's current
-        latest_ordinal, so a settle that lands between the poll and the
-        stream's open is replayed by the cursor rather than missed. Children
-        are watched in the order given — ``settled()`` yields in watch
-        order, not settle order; ``wait()`` is the all-at-once form.
+        latest_ordinal. The cursor can catch a settle between the poll and
+        stream open only if the event is still retained. Retention can leave
+        gaps in the replayed ordinals. ``settled()`` yields in watch order,
+        not settle order; ``wait()`` is the all-at-once form.
 
         A child this client sent a prompt (``send()``, or ``spawn()`` with a
         prompt) settles only on the turn that prompt started: its idle
@@ -1770,8 +1767,7 @@ class Client:
         return out
 
     def _settle_one(self, child_id: str, *, timeout: "float | None" = None):
-        """Watch one child to its settle, cursor-replayed so a settle that
-        lands during a reconnect is seen rather than waited past forever.
+        """Watch one child to its settle, replaying retained events on reconnect.
 
         After this client sent the child a prompt, idle only counts once a
         busy status has been seen above the prompt's floor ordinal — the same
@@ -1826,8 +1822,8 @@ class Client:
 
         def request() -> dict:
             # Built per attempt from the last ordinal seen, so a re-open after
-            # a mid-stream unavailability (a daemon restarting) replays only
-            # what this watch has not had.
+            # mid-stream unavailability can replay retained events above
+            # the last ordinal seen.
             return _gen.control_pb.StreamEventsRequest(
                 subject=_gen.control_pb.EventSubject(child=child_id),
                 tier="EVENT_TIER_DURABLE",
