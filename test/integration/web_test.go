@@ -167,10 +167,10 @@ func TestWebProxiesControlToTheDaemon(t *testing.T) {
 	_, err := client.ListChildren(listCtx, connect.NewRequest(&rafikiv1.ListChildrenRequest{}))
 	c.NoError(err, "ListChildren through the proxy")
 
-	// StreamEvents can return a client handle before the HTTP response
-	// arrives. Wait for the headers flushed by the daemon after SubscribeAll
-	// and forwarded by rafiki web, not merely for the handle. Without a
-	// cursor, publishing before registration can lose the event for this test.
+	// Open StreamEvents synchronously before spawning. Connect waits for
+	// response headers, which the daemon flushes after SubscribeAll and
+	// rafiki web forwards. Without a cursor, publishing before registration
+	// can lose the event for this test.
 	streamCtx, streamCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer streamCancel()
 	stream, err := client.StreamEvents(streamCtx, connect.NewRequest(&rafikiv1.StreamEventsRequest{
@@ -180,6 +180,7 @@ func TestWebProxiesControlToTheDaemon(t *testing.T) {
 	}))
 	c.NoError(err, "StreamEvents through the proxy")
 	defer func() { _ = stream.Close() }()
+	// Sanity-check the proxied response content type.
 	contentType := stream.ResponseHeader().Get("Content-Type")
 	c.NoError(streamCtx.Err(), "StreamEvents response headers did not arrive before spawn")
 	c.Eq("application/connect+proto", contentType, "expected Connect streaming response headers before spawn")
