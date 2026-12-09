@@ -766,9 +766,13 @@ What a page contains, in order of the rules that decide it:
    and cache-write tokens, using the same pricing as subtree spend and budgets.
    In the default recent order, an unfiltered level reads from the parent
    index, so page selection scales with page size rather than the total
-   conversation count.
+   conversation count for a level with no restrictive scope predicate. Pricing
+   looks up live membership by the returned page IDs even on a usage-cache
+   hit, and sums turn tokens only for cache misses.
 6. **`child_count`** is how many visible rows have this row as their parent, so
    it always equals what expanding the row with the same filters returns.
+   On an unfiltered page, counts are restricted to the returned IDs but still
+   depend on their child and turn counts, not just page length.
 
 **Cursors are opaque and bound.** The cursor carries the sort, the parent id and
 the last row's keyset values (`updated_at` or `created_at`, plus the id; the BM25

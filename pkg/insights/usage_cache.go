@@ -156,21 +156,30 @@ func (i *Insights) cachedUsage(ctx context.Context, sel SubtreeSelector) (_ []Co
 			err = rbErr
 		}
 	}()
-	// The daemon sends childID + ":" prefixes. Compare their first component
-	// by hash membership rather than walking thousands of prefixes per candidate.
-	// Arbitrary prefix callers retain exact starts_with semantics.
-	var roots, other []string
-	for _, p := range sel.ExternalRefPrefixes {
-		if root, ok := strings.CutSuffix(p, ":"); ok && !strings.Contains(root, ":") {
-			roots = append(roots, root)
-		} else {
-			other = append(other, p)
+	query := `SELECT c.id::text, coalesce(c.external_ref,'') FROM conversations.conversation c`
+	args := []any{uuidsOnly(sel.ConversationIDs)}
+	if len(sel.ExternalRefs) == 0 && len(sel.ExternalRefPrefixes) == 0 {
+		// Exact-ID pages can use the primary key even with a generic plan.
+		// Keep the live membership read on cache hits as well as misses.
+		query += ` WHERE c.id = ANY($1::uuid[])`
+	} else {
+		// Compare childID + ":" prefixes by first-component hash membership.
+		// Arbitrary prefixes retain exact starts_with semantics.
+		var roots, other []string
+		for _, p := range sel.ExternalRefPrefixes {
+			if root, ok := strings.CutSuffix(p, ":"); ok && !strings.Contains(root, ":") {
+				roots = append(roots, root)
+			} else {
+				other = append(other, p)
+			}
 		}
-	}
-	rows, err := tx.Query(ctx, `SELECT c.id::text, coalesce(c.external_ref,'') FROM conversations.conversation c
+		query += `
  WHERE c.id IN (SELECT unnest($1::uuid[])) OR c.external_ref IN (SELECT unnest($2::text[]))
  OR (strpos(c.external_ref, ':')>0 AND split_part(c.external_ref, ':', 1) IN (SELECT unnest($3::text[])))
- OR (cardinality($4::text[])>0 AND EXISTS (SELECT FROM unnest($4::text[]) p WHERE starts_with(c.external_ref,p)))`, uuidsOnly(sel.ConversationIDs), sel.ExternalRefs, roots, other)
+ OR (cardinality($4::text[])>0 AND EXISTS (SELECT FROM unnest($4::text[]) p WHERE starts_with(c.external_ref,p)))`
+		args = append(args, sel.ExternalRefs, roots, other)
+	}
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
