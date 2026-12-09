@@ -24,7 +24,7 @@ func dbWarningSQLState(err error) string {
 		return ""
 	}
 	for _, c := range pgErr.Code {
-		if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z') {
+		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') {
 			return ""
 		}
 	}

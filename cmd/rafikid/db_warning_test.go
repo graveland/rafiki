@@ -12,6 +12,18 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
+func TestDBWarningSQLStateRejectsNonASCIIOrNonAlphanumeric(t *testing.T) {
+	ck := assert.NewAborting(t)
+	for b := 0; b <= 255; b++ {
+		code := string([]byte{'0', '0', byte(b), '0', '0'})
+		want := ""
+		if b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' {
+			want = code
+		}
+		ck.Eq(want, dbWarningSQLState(&pgconn.PgError{Code: code}), "SQLSTATE byte %d", b)
+	}
+}
+
 func TestWarnDBFailureClassifiesWrappedErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

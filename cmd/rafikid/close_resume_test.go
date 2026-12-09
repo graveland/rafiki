@@ -90,7 +90,9 @@ func TestCloseExcludesResumeAtTombstone(t *testing.T) {
 				defer func() {
 					if !released {
 						close(barrier.release)
-						<-closeDone
+						if err := <-closeDone; err != nil {
+							t.Errorf("close after barrier release: %v", err)
+						}
 					}
 				}()
 				select {
