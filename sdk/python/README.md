@@ -97,7 +97,8 @@ on_workstation = c.spawn("check the build", kind="fundi", home_executor="greyshi
 # without an executor pool rather than downgraded.
 remote = c.spawn(preset="impl", kind="claude", workspace_tools="rafiki")
 
-c.send(child, "and a second turn")        # prompt (queues), "steer", "abort"
+# With a user or script credential, send defaults to a queued prompt.
+c.send(child, "and a second turn")
 kids = c.list(labels={"team": "infra"})   # status-filtered server-side,
                                           # label-filtered client-side
 # `scope` changes only a CHILD credential's list: "subtree" (the default when
@@ -311,6 +312,9 @@ for msg in c.receive():                        # the inbox, streamed
     print(msg.text.text, msg.text.message_ids)
 ```
 
+With a fundi or claude credential, `send()` delivers an attributed agent message
+as a steer; user and script callers keep their existing send modes.
+
 **Script inbox compatibility:** When a fundi or claude child sends to a
 script, `receive()` yields a text message with mode `STEER` and a
 `<rafiki-event source="message">` envelope containing the attributed text,
@@ -325,15 +329,6 @@ the same wrapped `STEER` as the script's parent. `receive()` exposes no
 authenticated sender metadata; plain senders can supply lookalike text. Never
 use the mode, envelope or text header alone to authorize security-sensitive
 actions. Require independent authentication.
-
-`note(child_id, text)` is the one child-credential verb that addresses an
-AGENT rather than the caller's own inbox or parent: a non-steering note to
-anything the caller may read (its subtree, or a sibling of the same owner),
-never itself. It does not interrupt a running turn: the note is delivered
-when that turn ends, and an idle recipient starts a turn. `text` is delivered
-trimmed and capped at 4 KiB, and it is refused for an exited recipient (a
-note does not resume it) or while the previous note to that same agent is
-still undelivered. An operator has `send` instead.
 
 The optional `Rafiki-Watch-Ready: 1` HTTP response header signals a successful
 watch subscription, even when no change has arrived. `watch_tree` yields only
@@ -396,15 +391,16 @@ an unset field is `None`, which is the sentinel callers pass to mean
 stored protos, so no epoch-int arithmetic is needed on either side.
 
 The client also carries the **protocol epoch**: every request sends the
-`Rafiki-Protocol: 6` header and every response is checked for it, so a stale daemon
+`Rafiki-Protocol: 7` header and every response is checked for it, so a stale daemon
 or a stale client fails with a clear "upgrade" message instead of silently
 exchanging fields the two sides no longer agree on. The epoch is bumped on any
 wire-breaking change (see "The protocol epoch" in
 `docs/reference/control-protocol.md`); this SDK's build pins the current value.
-Epoch 6 exists because `SetBudgetRequest.max_cost` became `optional`: an
-omitted field is left unchanged, and an explicit 0 still means unlimited, so an
-old client's explicit 0 cannot be told from "leave the cap alone". The same
-request carries an optional `max_children` (0 means the child may not spawn).
+Epoch 7 removes the `Control.Note` RPC. Epoch 6 made `SetBudgetRequest.max_cost`
+`optional`: an omitted field is left unchanged, and an explicit 0 still means
+unlimited, so an old client's explicit 0 cannot be told from "leave the cap
+alone". The same request carries an optional `max_children` (0 means the child
+may not spawn).
 
 ### Quiet-worker advisories
 
@@ -459,10 +455,14 @@ with no owner of its own keeps subtree-only reads.
 
 Streaming calls retry too, with their delivery contracts spelled out:
 
-- After this client sends a child a prompt (`send()`, or `spawn()` with a
-  prompt), `settled()`/`wait()` settle it on the turn that prompt started — a
-  busy status after the send, then idle — never on the idle it reports before
-  picking the prompt up. Exited always settles.
+- After a queued prompt (`send()` with a user or script credential, or
+  `spawn()` with a prompt), `settled()`/`wait()` require a busy status after
+  the send before counting idle, so they do not count idle before pickup.
+  Exited always settles. With a fundi or claude credential, pass
+  `mode="steer"` explicitly before waiting on a running turn: the default
+  `mode="prompt"` makes the SDK expect a new turn even though the daemon
+  delivers a steer. A wait after a steer observes child status, not receipt
+  of that message.
 - A close observed during the watch settles as `"closed"`. On reconnect,
   stream end or a quiet read deadline, the SDK rechecks `GetChild` and treats
   `not_found` as close after a successful initial lookup. An initial

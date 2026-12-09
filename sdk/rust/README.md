@@ -7,7 +7,7 @@ rather than JSON (Python uses JSON; nothing here needs protojson).
 
 It exists so a Rust program can drive a daemon without shelling out to
 `rafiki` and without parsing CLI output: list and spawn children, read a
-child's transcript, send a prompt, follow the event feed.
+child's transcript, send it a message, follow the event feed.
 
 ```rust
 use futures_util::StreamExt;
@@ -65,7 +65,7 @@ the URL. For `http://` it is plain TCP to `addr`. A unix-socket endpoint is
 ## The token is attached in the transport
 
 Every request — unary and streaming alike — carries `Connect-Protocol-Version:
-1`, `Rafiki-Protocol: 6` and, when a token was given, `Authorization: Bearer
+1`, `Rafiki-Protocol: 7` and, when a token was given, `Authorization: Bearer
 <token>`. That happens in ONE place, the request builder both codecs go
 through, and never at an individual call site: a token attached per call is a
 token some call forgets, and the stream the cockpit holds would be the one
@@ -85,7 +85,7 @@ child started without one.
 
 Typed wrappers over `Client::unary` and `Client::server_stream`, taking and
 returning the generated `pb::` types: `get_history`, `list_conversations`, `stream_events(req,
-idle)`, `follow_events(req, policy)` (see below), `send`, `note(child_id, text)`, `spawn`, `get_child`, `list_children`, `kill`, `close`,
+idle)`, `follow_events(req, policy)` (see below), `send`, `spawn`, `get_child`, `list_children`, `kill`, `close`,
 `resume`, `rename`, `set_budget`, `list_presets`, `list_models`,
 `list_model_aliases`, `put_model_alias`, `delete_model_alias`, `tag`, `untag`, `list_tags`, `list_executors`, `install_executor`, `uninstall_executor`, `begin_provider_login`, `complete_provider_login`,
 `delete_provider_credential`, `begin_mcp_login`, `complete_mcp_login`,
@@ -101,15 +101,6 @@ transport: empty or `"auto"` probes the target and self-dials when it can,
 value is sent verbatim and the daemon's refusal is the error a bad one returns.
 The row carries `install_mode` and, once this daemon has launched it,
 `last_launch`. `uninstall_executor(executor)` removes one by machine name or id.
-
-`note(child_id, text)` sends a non-steering note to an agent the caller may
-read (its subtree, or another agent of the same owner), never itself: a busy
-recipient's current turn is not interrupted and the note is delivered when that
-turn ends, while an idle recipient starts a turn. `text` is delivered trimmed
-and capped at 4 KiB, so an empty or oversized note is `invalid_argument` and is
-never truncated. The call is refused for an exited recipient (a note does not
-resume it) or while the previous note to that same agent is still undelivered.
-Child credentials only: an operator has `send`.
 
 `list_model_aliases` / `put_model_alias` / `delete_model_alias` manage the
 calling connection OWNER's model aliases: a slash-free `name` the owner
@@ -362,12 +353,13 @@ every credential.
 
 ## Agent sends to scripts
 
-The daemon chooses send behavior by sender credential, not by target kind.
+With a fundi or claude credential, `send` delivers an attributed agent message
+as a steer; user and script callers keep their existing send modes.
 A fundi or claude child's `PROMPT` or `STEER` send to a script arrives on
 Control `Receive` as `STEER` with a `<rafiki-event source="message">`
 envelope containing the attributed text. A script expecting a plain prompt,
 raw JSON, or a sentinel must handle the new format or use a plain user/script
-sender for a plain-text protocol. User and script caller behavior is unchanged.
+sender for a plain-text protocol.
 
 The display header is `from c_id ("name"): text`, or `from c_id: text` if
 unnamed. Readable same-owner peers, including agents in other trees, can send
@@ -406,7 +398,7 @@ it (`Send` has no idempotency key; a resend can queue the message twice).
 A daemon speaking another wire epoch is refused on EVERY response, unary or
 stream (the stream's response headers included): a different
 `Rafiki-Protocol` is `failed_precondition` with reason `protocol_mismatch`:
-"daemon speaks rafiki protocol N; this client speaks 6, upgrade the daemon",
+"daemon speaks rafiki protocol N; this client speaks 7, upgrade the daemon",
 or "upgrade this client" when N is the newer one. A MISSING header is a
 mismatch only when a Connect server answered (a 200, or an error body naming a
 Connect code: a daemon from before the epoch). A non-200 that is neither came
@@ -415,9 +407,10 @@ restarts — and is that status's error (`unavailable` for 502–504), so an out
 stays retryable instead of looking terminal. The daemon's own
 `protocol_mismatch` refusal is passed through unchanged, since its message
 ("upgrade your rafiki client") is the more specific one. This client pins
-epoch 6, which exists because `SetBudgetRequest.max_cost` became `optional`:
-an omitted field is left unchanged and an explicit 0 is still unlimited, so an
-old client's explicit 0 cannot be told from "leave the cap alone".
+epoch 7, which removes the `Control.Note` RPC. Epoch 6 made
+`SetBudgetRequest.max_cost` `optional`: an omitted field is left unchanged and
+an explicit 0 is still unlimited, so an old client's explicit 0 cannot be told
+from "leave the cap alone".
 
 A response body, or one stream envelope, over 64 MiB is `resource_exhausted`;
 a length field is never trusted past that.

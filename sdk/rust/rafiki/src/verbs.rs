@@ -234,30 +234,11 @@ impl Client {
         self.server_stream("StreamEvents", req, idle).await
     }
 
+    /// Send via the inbox. With a fundi or claude credential, PROMPT and STEER
+    /// become attributed agent messages delivered as steers, and ABORT is refused.
+    /// User and script credentials keep their requested mode.
     pub async fn send(&self, req: &pb::SendRequest) -> Result<pb::SendResponse, Error> {
         self.unary("Send", req).await
-    }
-
-    /// Send another agent a non-steering note: a daemon-injected, prompt-mode
-    /// inbox row: an idle recipient starts a turn for it, and a busy recipient
-    /// gets it when its current turn ends, which it does not interrupt. The
-    /// target must be an agent the caller may READ (its
-    /// subtree, or another agent of the same owner) and never the caller
-    /// itself: a foreign, unknown or ownerless-lineage target all get the same
-    /// `permission_denied`.
-    ///
-    /// Child credentials only (an operator has `send`). `text` is delivered
-    /// trimmed and capped at 4 KiB, so an empty or oversized note is
-    /// `invalid_argument` and is never truncated. An exited recipient is
-    /// `failed_precondition` (a note does not resume it), and so is a second
-    /// note while the previous one to that same agent is still undelivered.
-    pub async fn note(&self, child_id: &str, text: &str) -> Result<(), Error> {
-        let req = pb::NoteRequest {
-            child_id: child_id.to_string(),
-            text: text.to_string(),
-        };
-        self.unary::<_, pb::NoteResponse>("Note", &req).await?;
-        Ok(())
     }
 
     /// Spawn a child. A managed Daraja error reporting an uncertain reservation

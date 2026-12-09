@@ -558,9 +558,13 @@ class Client:
         return children
 
     def send(self, child_id: str, msg: str, *, mode: str = "prompt", attachments: "Iterable | None" = None) -> str:
-        """Submit work to a child via its inbox: prompt (queues), steer
-        (injects into a running turn) or abort (cancels it — blocks ignored).
-        Returns the durable inbox row id. ``attachments`` are extra blocks
+        """Send to a child via its inbox and return the durable inbox row id.
+        For user and script credentials, prompt queues, steer injects into a
+        running turn, and abort cancels it (blocks ignored). For fundi or claude
+        credentials, prompt and steer both deliver attributed agent messages
+        as steers, and abort is refused. Use explicit ``mode="steer"`` with
+        those credentials when waiting on a running turn: requesting prompt
+        tells this SDK to expect a new turn. ``attachments`` are extra blocks
         beside the text, each ``{"image": {"mediaType": ..., "data": bytes}}``
         or a generated ContentBlock."""
         blocks = [_gen.event_pb.ContentBlock(index=0, text=_gen.event_pb.TextBlock(text=msg))]
@@ -1658,23 +1662,6 @@ class Client:
         req = _gen.control_pb.ReportRequest(kind=kind, data_json=json.dumps(data, separators=(",", ":")))
         self._call("Report", req, _gen.control_pb.ReportResponse)
 
-    def note(self, child_id: str, text: str) -> None:
-        """Send another agent a non-steering note: a daemon-injected,
-        prompt-mode inbox row: an idle recipient starts a turn for it, and a busy
-        recipient gets it when its current turn ends, which it does not
-        interrupt. The target must be an agent the caller may
-        READ (its own subtree, or another agent of the same owner) and never
-        the caller itself: a foreign, unknown or ownerless-lineage target all
-        get the same ``permission_denied``.
-
-        Child credentials only (an operator has ``send``). ``text`` is
-        delivered trimmed and capped at 4 KiB, so an empty or oversized note
-        is ``invalid_argument`` and is never truncated. ``failed_precondition``
-        for an exited recipient (a note does not resume it), and for a second
-        note while the previous one to that same agent is still undelivered."""
-        req = _gen.control_pb.NoteRequest(child_id=child_id, text=text)
-        self._call("Note", req, _gen.control_pb.NoteResponse)
-
     def result(self, obj) -> None:
         """Store the calling script child's structured final result — verbatim
         JSON, ≤4 KiB, last write wins; the value present when the child
@@ -1744,10 +1731,10 @@ class Client:
         gaps in the replayed ordinals. ``settled()`` yields in watch order,
         not settle order; ``wait()`` is the all-at-once form.
 
-        A child this client sent a prompt (``send()``, or ``spawn()`` with a
-        prompt) settles only on the turn that prompt started: its idle
-        counts once a busy status follows the send, so the idle a fresh
-        child reports before its prompt is picked up is not a settle.
+        After a queued prompt, idle counts once a busy status follows the
+        send, so idle before prompt pickup is not a settle. With a fundi or
+        claude credential, use explicit ``mode="steer"`` when sending to a
+        running turn to avoid arming the new-turn check.
         """
         ids = list(children) if children is not None else []
         if not ids:
