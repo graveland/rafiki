@@ -256,6 +256,11 @@ holds `ACCESS EXCLUSIVE` on the event log, blocking readers and writers.
 Time both the `0088` index build and the `0089` validation on a representative
 restored backup to size the maintenance window.
 
+Migration `0090_event_retention_cursor` adds a singleton cursor that lets
+an interrupted retention sweep resume from its saved position. Apply it
+before starting a daemon that uses the cursor. The migration creates only
+cursor state; it does not scan or rewrite `conversations.event_log`.
+
 **Upgrade all readers before allowing any writer to store split prefixes or
 event references, or running the backfill.**
 Replace all old daemon binaries before starting any upgraded daemon. Start
@@ -407,6 +412,12 @@ all writers, to minimize the writes you would lose on rollback. The `0087`
 down migration's refusal while keyed stored envelopes exist is a safety guard,
 not a supported rollback workflow. Do not bypass the guard or point an older
 binary at split data.
+
+The `0090` down migration discards only saved sweep progress. A subsequent
+sweep with no saved cursor starts at the beginning; dropping the cursor
+does not restore pruned events or reverse the `0089` reference schema or
+any prefix changes. It is not a substitute for the compatible backup
+restore when rolling back the upgrade.
 
 Ordinary autovacuum makes dead row and TOAST space reusable without stopping
 the daemon. To return freed space to the operating system, stop every daemon
