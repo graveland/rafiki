@@ -954,3 +954,11 @@ func TestSendStepsUndeliverableTargetRunsNothing(t *testing.T) {
 	c.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "code")
 	c.Empty(exec.calls(), "no step may run")
 }
+
+func TestSendStepsPoolWithoutChildStoreRefuses(t *testing.T) {
+	ck := assert.NewAborting(t)
+	r := newSendStepRunner(&Controller{execPoolConn: &execpool.Pool{}})
+	_, _, err := r.RunSendSteps(t.Context(), "", "target", []protocol.SendStep{ssBashStep(protocol.StepSiteChild, "pwd")})
+	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
+	ck.Eq("send steps need a child store", ssErrMessage(err))
+}

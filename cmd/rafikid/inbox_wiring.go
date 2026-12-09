@@ -99,6 +99,9 @@ func (c *Controller) validateSendTarget(childID string) error {
 	if !ok {
 		return &connectapi.ControllerError{Code: protocol.ErrChildNotFound, Message: "child not found: " + childID}
 	}
+	if err := validateNativeSend(snap); err != nil {
+		return err
+	}
 	switch snap.Status {
 	case protocol.StatusShuttingDown:
 		return &connectapi.ControllerError{Code: protocol.ErrChildShuttingDown, Message: "child is shutting down"}
@@ -733,6 +736,9 @@ type connectAccepter struct{ c *Controller }
 // Minting an id here would hand the caller a handle that resolves to nothing
 // in every store, which is worse than saying nothing.
 func (a connectAccepter) Accept(ctx context.Context, in inbox.Inbound) (string, error) {
+	if err := a.c.refuseNativeSend(in.ChildID); err != nil {
+		return "", err
+	}
 	if in.Mode == inbox.ModeAbort && a.c.isClaudeAbortTarget(in.ChildID) {
 		return "", a.c.handleClaudeAbort(in.ChildID)
 	}

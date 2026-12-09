@@ -343,6 +343,20 @@ func TestAgentSendPeerRefusesAbortAndForeign(t *testing.T) {
 		want := strings.ReplaceAll(foreignErr.Error(), foreign, id)
 		ck.Eq(want, peerSend(ctx, client, credential, id, "", rafikiv1.SendMode_SEND_MODE_PROMPT).Error())
 	}
+	// Structural wire validation is target-independent and can precede scope.
+	var malformed string
+	for _, id := range []string{foreign, unknown, ownerless, sender, sibling} {
+		_, err := client.Send(ctx, authorize(credential, connect.NewRequest(&rafikiv1.SendRequest{
+			ChildId: id, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT,
+			Steps: []*rafikiv1.SendStep{{Where: rafikiv1.StepSite_STEP_SITE_SENDER}}, // missing operation
+		})))
+		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+		if malformed == "" {
+			malformed = err.Error()
+			ck.StrContains(malformed, "step")
+		}
+		ck.Eq(malformed, err.Error(), "malformed request to %s", id)
+	}
 	err = peerSend(ctx, client, credential, sibling, "", rafikiv1.SendMode_SEND_MODE_PROMPT)
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
 	ck.Eq("message is required", err.(*connect.Error).Message())
@@ -547,18 +561,7 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 		want[sent.Msg.GetMessageId()] = fmt.Sprintf("<rafiki-event source=\"message\">\nfrom %s (%q): %s\n</rafiki-event>", from.id, from.name, rendered)
 	}
 	c.Len(want, 2, "parent and non-ancestor peer sends must have distinct ids")
-	socket := scriptSocketPath(d, id)
-	for {
-		if _, err := os.Stat(socket); err == nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("script socket %s did not appear: %s", socket, d.stderr.tail(4000))
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-	script := childConnectClient(t, socket)
+	script := waitSendScriptSocket(t, ctx, d, id)
 	// The script as SENDER keeps PROMPT. Provision its descendant using the
 	// operator credential, then submit through the mounted per-child socket.
 	descendant, err := client.Spawn(ctx, authorize(token, connect.NewRequest(&rafikiv1.SpawnRequest{
@@ -566,9 +569,47 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 		Script: &rafikiv1.SpawnRequest_ScriptSpec{Repo: "local", Script: "agent_receive_probe"},
 	})))
 	c.NoError(err)
-	sent, err := peerSendResponse(ctx, script, "", descendant.Msg.GetChildId(), body, rafikiv1.SendMode_SEND_MODE_PROMPT)
+	descendantID := descendant.Msg.GetChildId()
+	sent, err := peerSendResponse(ctx, script, "", descendantID, body, rafikiv1.SendMode_SEND_MODE_PROMPT)
 	c.NoError(err)
 	c.Eq(rafikiv1.SendMode_SEND_MODE_PROMPT, sent.Msg.GetEffectiveMode())
+	aborted, err := peerSendResponse(ctx, script, "", descendantID, "", rafikiv1.SendMode_SEND_MODE_ABORT)
+	c.NoError(err)
+	c.Eq(rafikiv1.SendMode_SEND_MODE_ABORT, aborted.Msg.GetEffectiveMode())
+	c.NotEq("", sent.Msg.GetMessageId())
+	c.NotEq("", aborted.Msg.GetMessageId())
+	c.NotEq(sent.Msg.GetMessageId(), aborted.Msg.GetMessageId())
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	before := agentSendInboxRows(t, pool, peer)
+	unknown := "c_missing_" + nextDaemonID()
+	foreignToken := d.createMCPUser(t)
+	foreign := ownerScopedSpawnFundi(t, ctx, client, foreignToken, "script-foreign")
+	deny := func(target string) string {
+		err := peerSend(ctx, script, "", target, "must not reach a non-descendant", rafikiv1.SendMode_SEND_MODE_PROMPT)
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err))
+		c.StrContains(err.Error(), "is not a descendant of yours")
+		return err.Error()
+	}
+	missing := deny(unknown)
+	for _, target := range []string{peer, foreign} {
+		c.Eq(missing, strings.ReplaceAll(deny(target), target, unknown))
+	}
+	c.Empty(agentSendInboxRows(t, pool, foreign, unknown))
+	c.EqDeep(before, agentSendInboxRows(t, pool, peer), "refused send must not touch the peer inbox")
+
+	descendantStream, err := waitSendScriptSocket(t, ctx, d, descendantID).Receive(ctx, connect.NewRequest(&rafikiv1.ReceiveRequest{}))
+	c.NoError(err)
+	defer func() { _ = descendantStream.Close() }()
+	c.True(descendantStream.Receive(), "descendant Receive: %v", descendantStream.Err())
+	got := descendantStream.Msg().GetText()
+	c.NotNil(got)
+	c.EqDeep([]string{sent.Msg.GetMessageId()}, got.GetMessageIds())
+	c.Eq(rafikiv1.SendMode_SEND_MODE_PROMPT, got.GetMode())
+	c.Eq(body, got.GetText(), "script-originated payload must be plain text")
+	c.True(descendantStream.Receive(), "descendant abort: %v", descendantStream.Err())
+	c.Eq("abort requested", descendantStream.Msg().GetStop().GetReason())
+	c.False(descendantStream.Receive(), "abort terminates Receive")
+	c.NoError(descendantStream.Err())
 
 	stream, err := script.Receive(ctx, connect.NewRequest(&rafikiv1.ReceiveRequest{}))
 	c.NoError(err)
@@ -592,6 +633,21 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 	t.Fatalf("Receive ended with %d expected messages missing: %v", len(want), stream.Err())
 }
 
+func waitSendScriptSocket(t *testing.T, ctx context.Context, d *daemon, id string) rafikiv1connect.ControlClient {
+	t.Helper()
+	socket := scriptSocketPath(d, id)
+	for {
+		if _, err := os.Stat(socket); err == nil {
+			return childConnectClient(t, socket)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("script socket %s did not appear: %s", socket, d.stderr.tail(4000))
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 func TestAgentSendPeerClaudeAbortReturnsModeWithoutRow(t *testing.T) {
 	t.Parallel()
 	d, _ := claudeDeliveryDaemon(t)
@@ -608,4 +664,165 @@ func TestAgentSendPeerClaudeAbortReturnsModeWithoutRow(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq(rafikiv1.SendMode_SEND_MODE_ABORT, resp.Msg.GetEffectiveMode())
 	ck.Eq("", resp.Msg.GetMessageId(), "Claude abort does not create an inbox row")
+}
+
+// Both non-admin users can perform all three operations on their own child.
+// For the same arguments the other user sees exactly the unknown-id error;
+// durable history and the live row show no foreign effect.
+func TestAgentSendPeerUserMCPOwnerGuard(t *testing.T) {
+	t.Parallel()
+	d, _ := agentSendDaemon(t)
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ck := assert.NewAborting(t)
+	client := peerSendClient(d)
+	a, b := d.createMCPUser(t), d.createMCPUser(t)
+	childA := ownerScopedSpawnFundi(t, ctx, client, a, "mcp-owner-a")
+	childB := ownerScopedSpawnFundi(t, ctx, client, b, "mcp-owner-b")
+	unknown := "c_missing_" + nextDaemonID()
+	for _, pair := range []struct{ token, own, foreign string }{{a, childA, childB}, {b, childB, childA}} {
+		sess := mcpConnect(t, d.proxyURL, pair.token)
+		marker := "own prompt " + pair.own
+		res, out := mcpCallTool(t, sess, "agent_send", map[string]any{"agent": pair.own, "message": marker})
+		ck.False(res.IsError, out)
+		waitPeerMessage(t, ctx, client, pair.token, pair.own, marker, "")
+		res, out = mcpCallTool(t, sess, "agent_view", map[string]any{"agent": pair.own})
+		ck.False(res.IsError, out)
+		ck.StrContains(out, marker)
+		for _, tool := range []string{"agent_send", "agent_view", "agent_kill"} {
+			args := map[string]any{"agent": pair.foreign}
+			if tool == "agent_send" {
+				args["message"] = "unauthorized prompt"
+			}
+			res, denied := mcpCallTool(t, sess, tool, args)
+			ck.True(res.IsError, "%s on foreign target succeeded: %s", tool, denied)
+			ck.StrContains(denied, "is not owned by you")
+			args["agent"] = unknown
+			res, missing := mcpCallTool(t, sess, tool, args)
+			ck.True(res.IsError, "%s on unknown target succeeded: %s", tool, missing)
+			ck.Eq(strings.ReplaceAll(denied, pair.foreign, unknown), missing)
+		}
+	}
+	ck.Len(agentSendInboxRows(t, pool, childA, childB), 2, "only the two authorized sends queued rows")
+	for _, pair := range []struct{ token, own string }{{a, childA}, {b, childB}} {
+		state, err := client.GetChild(ctx, authorize(pair.token, connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: pair.own})))
+		ck.NoError(err)
+		ck.NotEq(string(protocol.StatusExited), state.Msg.GetChild().GetStatus(), "foreign kill must not stop the child")
+		sess := mcpConnect(t, d.proxyURL, pair.token)
+		res, out := mcpCallTool(t, sess, "agent_kill", map[string]any{"agent": pair.own})
+		ck.False(res.IsError, out)
+		state, err = client.GetChild(ctx, authorize(pair.token, connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: pair.own})))
+		ck.NoError(err)
+		ck.Eq(string(protocol.StatusExited), state.Msg.GetChild().GetStatus())
+	}
+}
+
+// The target is created by a real authenticated Claude HTTP capture of a
+// Task-like founding request, not an inserted identity or child snapshot.
+func TestAgentSendPeerNativeTargetParity(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ck := assert.NewAborting(t)
+	toolTarget := make(chan string, 1)
+	toolResult := make(chan string, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read request", http.StatusBadRequest)
+			return
+		}
+		if !strings.Contains(string(body), "fundi native probe") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"msg_native_fixture","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`)
+			return
+		}
+		if strings.Contains(string(body), `"type":"tool_result"`) {
+			select {
+			case toolResult <- string(body):
+			default:
+			}
+			replyFakeSSE(w, "done", 10, 5)
+			return
+		}
+		select {
+		case id := <-toolTarget:
+			writeNativeSendToolUse(w, id)
+		case <-ctx.Done():
+			http.Error(w, "fixture deadline", http.StatusGatewayTimeout)
+		}
+	}))
+	t.Cleanup(up.Close)
+	d, dumps := agentSendDaemon(t, "RAFIKI_PROVIDERS="+writeAnthropicBaseProviders(t, up.URL))
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	client := peerSendClient(d)
+	token, foreignToken := d.createMCPUser(t), d.createMCPUser(t)
+	parent, credential := ownerScopedCredentialChild(t, d, dumps, token, "native-host")
+	dump := waitClaudeDump(t, d, dumps, parent)
+	for _, system := range []string{"root", "x-anthropic-billing-header: cc_version=2.1.316; cc_is_subagent=true;"} {
+		body := fmt.Sprintf(`{"model":"claude-sonnet-4-6","max_tokens":64,"system":[{"type":"text","text":%q}],"messages":[{"role":"user","content":"seed capture"}],"tools":[{"name":"sample","input_schema":{"type":"object"}}]}`, system)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.proxyURL+"/v1/messages", strings.NewReader(body))
+		ck.NoError(err)
+		req.Header.Set("Authorization", "Bearer "+dump.envValue("ANTHROPIC_AUTH_TOKEN"))
+		req.Header.Set("X-Rafiki-Session", parent)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		ck.NoError(err)
+		out, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		ck.NoError(err)
+		ck.Eq(http.StatusOK, resp.StatusCode, "%s: %s", system, out)
+	}
+	var nativeID string
+	ck.NoError(pool.QueryRow(ctx, `SELECT child_id FROM conversations.child WHERE parent_id=$1 AND labels ? 'rafiki/native-subagent'`, parent).Scan(&nativeID))
+	_, peerCredential := ownerScopedCredentialChild(t, d, dumps, token, "native-same-owner-peer")
+	_, foreignCredential := ownerScopedCredentialChild(t, d, dumps, foreignToken, "native-foreign-peer")
+	var visibleError string
+	for _, childToken := range []string{credential, peerCredential} {
+		err := peerSend(ctx, client, childToken, nativeID, "must not be queued", rafikiv1.SendMode_SEND_MODE_STEER)
+		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+		visibleError = err.(*connect.Error).Message()
+		ck.StrContains(visibleError, "is a Claude Code subagent inside "+parent)
+		_, err = client.Send(ctx, authorize(childToken, connect.NewRequest(&rafikiv1.SendRequest{
+			ChildId: nativeID, Mode: rafikiv1.SendMode_SEND_MODE_STEER,
+			Steps: []*rafikiv1.SendStep{{Where: rafikiv1.StepSite_STEP_SITE_SENDER, Kind: &rafikiv1.SendStep_Read{Read: &rafikiv1.ReadStep{Path: "must-not-read"}}}},
+		})))
+		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+		ck.Eq(visibleError, err.(*connect.Error).Message(), "native refusal precedes the step runner's execution checks")
+		res, out := mcpCallTool(t, mcpConnect(t, d.proxyURL, childToken), "agent_send", map[string]any{"agent": nativeID, "message": "must not be queued"})
+		ck.True(res.IsError, out)
+		ck.Eq("agent_send: "+visibleError, out)
+	}
+	missing := "c_missing_" + nextDaemonID()
+	foreignErr := peerSend(ctx, client, foreignCredential, nativeID, "invisible", rafikiv1.SendMode_SEND_MODE_STEER)
+	missingErr := peerSend(ctx, client, foreignCredential, missing, "invisible", rafikiv1.SendMode_SEND_MODE_STEER)
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(foreignErr))
+	ck.Eq(strings.ReplaceAll(foreignErr.Error(), nativeID, missing), missingErr.Error())
+	sess := mcpConnect(t, d.proxyURL, foreignCredential)
+	res, out := mcpCallTool(t, sess, "agent_send", map[string]any{"agent": nativeID, "message": "invisible"})
+	ck.True(res.IsError, out)
+	ck.Eq("agent_send: "+foreignErr.(*connect.Error).Message(), out)
+
+	// Drive the real in-process fundi tool dispatcher via fake Anthropic SSE;
+	// its owning user starts fundi, but the tool is bound to the runtime child.
+	fundi := agentSendFundi(t, ctx, client, token, "native-fundi-peer", "anthropic/sonnet-latest")
+	toolTarget <- nativeID
+	ck.NoError(peerSend(ctx, client, token, fundi, "fundi native probe", rafikiv1.SendMode_SEND_MODE_PROMPT))
+	select {
+	case out := <-toolResult:
+		ck.StrContains(out, visibleError)
+	case <-ctx.Done():
+		t.Fatalf("fundi's tool result never reached the provider: %s", d.stderr.tail(5000))
+	}
+	ck.Empty(agentSendInboxRows(t, pool, nativeID), "all three faces must refuse before persistence")
+}
+
+func writeNativeSendToolUse(w http.ResponseWriter, target string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	input, _ := json.Marshal(map[string]string{"agent": target, "message": "must not be queued"})
+	_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_native_tool\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n")
+	_, _ = io.WriteString(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_native_send\",\"name\":\"agent_send\",\"input\":{}}}\n\n")
+	_, _ = fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":%q}}\n\n", input)
+	_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 }

@@ -359,7 +359,12 @@ func (s *controllerSpawner) View(ctx context.Context, spec tools.ViewSpec) (stri
 
 func (s *controllerSpawner) Send(ctx context.Context, spec tools.SendSpec) (tools.SendResult, error) {
 	var wrap func(string) (string, error)
-	if !s.c.sendsAsAgent(s.selfID) {
+	sender, found := s.c.sendSenderSnapshot(s.selfID)
+	asAgent, err := classifySendSender(sender, found)
+	if err != nil {
+		return tools.SendResult{}, err
+	}
+	if !asAgent {
 		if err := s.authorize(spec.ChildID); err != nil {
 			return tools.SendResult{}, err
 		}
@@ -369,7 +374,10 @@ func (s *controllerSpawner) Send(ctx context.Context, spec tools.SendSpec) (tool
 		if err := s.c.authorizeAgentSend(s.selfID, spec.ChildID, inbox.ModeSteer, spec.Steps); err != nil {
 			return tools.SendResult{}, err
 		}
-		wrap = func(text string) (string, error) { return s.c.agentMessageText(s.selfID, text) }
+		wrap = func(text string) (string, error) { return renderAgentMessage(s.selfID, sender.Name, text) }
+	}
+	if err := s.c.refuseNativeSend(spec.ChildID); err != nil {
+		return tools.SendResult{}, err
 	}
 	if spec.Message == "" && (wrap == nil || len(spec.Steps) == 0) {
 		return tools.SendResult{}, errors.New("message is required")

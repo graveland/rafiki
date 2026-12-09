@@ -280,6 +280,10 @@ type Controller struct {
 	// provider.ignore at all.
 	providerGuard *routing.ProviderGuard
 
+	// sendSenderLookup overrides only the send classification read in tests.
+	// Target authority and all other lookups still use the real store.
+	sendSenderLookup func(string) (childstore.Snapshot, bool)
+
 	// trace builds one span per turn from the normalized event stream (see
 	// turntrace_wiring.go). Nil until EnableTracing runs; every method is
 	// nil-safe, so an untraced daemon publishes events unchanged.
@@ -4859,11 +4863,8 @@ func (c *Controller) SetLabels(childID string, set map[string]string, remove []s
 // caller: the row is persisted, the delivery failure is logged, and the idle
 // drain retries it. That is strictly better than discarding the message.
 func (c *Controller) Send(childID string, frame json.RawMessage) error {
-	// A native thread child has no stdin of its own: a prompt, steer or abort
-	// queued for it has nowhere to go, and persisting one would replay into a
-	// turn of its parent's process. Refuse, naming the parent to address.
-	if snap, ok := c.st.Get(childID); ok && snap.Native {
-		return nativeSubagentRefusal(snap)
+	if err := c.refuseNativeSend(childID); err != nil {
+		return err
 	}
 	if c.inbox == nil {
 		return c.sendFrame(childID, frame)

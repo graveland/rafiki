@@ -76,7 +76,11 @@ type sendStepRunner struct {
 // silently defeat the no-pool refusal below — the same nil-into-interface
 // trap the connectapi Set* setters refuse.
 func newSendStepRunner(c *Controller) *sendStepRunner {
-	r := &sendStepRunner{snap: c.st.Get, nonce: randomStepNonce, deliverable: c.validateSendTarget}
+	r := &sendStepRunner{nonce: randomStepNonce}
+	if c.st != nil {
+		r.snap = c.st.Get
+		r.deliverable = c.validateSendTarget
+	}
 	if c.execPoolConn != nil {
 		r.pool = c.execPoolConn
 	}
@@ -125,19 +129,29 @@ func (r *sendStepRunner) validateSteps(callerID, targetID string, steps []protoc
 			return nil, err
 		}
 	}
+	if r.deliverable != nil {
+		if err := r.deliverable(targetID); err != nil {
+			var ce *connectapi.ControllerError
+			if errors.As(err, &ce) && ce.Code == protocol.ErrNativeSubagent {
+				return nil, connectapi.ConnectErr(err)
+			}
+			// Native targets always get the native refusal. For other
+			// targets retain the previous missing-pool diagnostic.
+			if r.pool != nil {
+				code := connect.CodeFailedPrecondition
+				if ce != nil && ce.Code == protocol.ErrChildNotFound {
+					code = connect.CodeNotFound
+				}
+				return nil, connect.NewError(code, err)
+			}
+		}
+	}
 	if r.pool == nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			errors.New("send steps need an executor pool; this daemon has none"))
 	}
-	if r.deliverable != nil {
-		if err := r.deliverable(targetID); err != nil {
-			code := connect.CodeFailedPrecondition
-			var ce *connectapi.ControllerError
-			if errors.As(err, &ce) && ce.Code == protocol.ErrChildNotFound {
-				code = connect.CodeNotFound
-			}
-			return nil, connect.NewError(code, err)
-		}
+	if r.snap == nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("send steps need a child store"))
 	}
 	live := r.pool.Live()
 	plans := make([]ssStepPlan, len(steps))

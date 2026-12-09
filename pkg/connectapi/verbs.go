@@ -53,6 +53,8 @@ func (s *Server) Send(
 			errors.New("mode must be PROMPT, STEER or ABORT"))
 	}
 
+	// Structural wire errors do not depend on the target. Parse them
+	// before authorization, without looking up the target at all.
 	steps, err := sendStepsFromWire(req.Msg.GetSteps())
 	if err != nil {
 		return nil, err

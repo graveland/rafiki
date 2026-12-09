@@ -319,6 +319,20 @@ func (c *Controller) threadChildRowClosed(childID string) (bool, error) {
 	return closed, nil
 }
 
+// refuseNativeSend is the preflight for an already authorized address, before
+// send steps or slash commands can act. The queue also checks the same rule.
+func (c *Controller) refuseNativeSend(target string) error {
+	snap, _ := c.st.Get(target)
+	return validateNativeSend(snap)
+}
+
+func validateNativeSend(snap childstore.Snapshot) error {
+	if snap.Native {
+		return nativeSubagentRefusal(snap)
+	}
+	return nil
+}
+
 // nativeSubagentRefusal is what Kill, Send and Resume answer for a native
 // thread child. The child has no process of its own, so there is nothing to
 // signal and no session to reopen: the operation the caller wants is an

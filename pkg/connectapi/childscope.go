@@ -24,7 +24,7 @@ import (
 // socket's anonymous local trust.
 //
 // Reading and acting are deliberately different authorities. The act verbs
-// (Send, Kill, Close, SetBudget, Spawn-into, ListTasks' ledger) stay on the
+// (Kill, Close, SetBudget, Spawn-into, ListTasks' ledger) stay on the
 // spawn tree: Authorize. The reads of OTHER agents widen to the caller's owner
 // — a child credential reads what its owner owns, wherever it sits in the tree
 // — through AuthorizeRead, and the owner-scope list is OwnedChildren.
@@ -36,8 +36,9 @@ import (
 type ChildScope interface {
 	// AuthorizeSend authorizes a Send from the caller. For a caller whose sends
 	// are agent messages it returns asAgent=true after the agent rules (any
-	// readable agent but itself, no ABORT, no where=child step); otherwise it
-	// is Authorize(target) and asAgent=false. The error is already a connect
+	// readable agent but itself, no ABORT, no where=child step). A
+	// registered script uses Authorize(target) and asAgent=false. An
+	// absent or unsupported sender is refused. The error is already a connect
 	// error, ready to forward.
 	AuthorizeSend(target string, mode inbox.Mode, steps []protocol.SendStep) (asAgent bool, err error)
 	// AgentMessage wraps text as the caller's agent message.
