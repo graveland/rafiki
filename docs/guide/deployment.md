@@ -256,10 +256,10 @@ holds `ACCESS EXCLUSIVE` on the event log, blocking readers and writers.
 Time both the `0088` index build and the `0089` validation on a representative
 restored backup to size the maintenance window.
 
-Migration `0090_event_retention_cursor` adds a singleton cursor that lets
-an interrupted retention sweep resume from its saved position. Apply it
-before starting a daemon that uses the cursor. The migration creates only
-cursor state; it does not scan or rewrite `conversations.event_log`.
+Migration `0090_event_retention_cursor` is metadata-only: it creates a
+singleton durable cursor for resuming interrupted retention sweeps. It does
+not validate, scan, or rewrite `conversations.event_log`. Apply it before
+starting a daemon that uses the cursor.
 
 **Upgrade all readers before allowing any writer to store split prefixes or
 event references, or running the backfill.**
@@ -413,11 +413,12 @@ down migration's refusal while keyed stored envelopes exist is a safety guard,
 not a supported rollback workflow. Do not bypass the guard or point an older
 binary at split data.
 
-The `0090` down migration discards only saved sweep progress. A subsequent
-sweep with no saved cursor starts at the beginning; dropping the cursor
-does not restore pruned events or reverse the `0089` reference schema or
-any prefix changes. It is not a substitute for the compatible backup
-restore when rolling back the upgrade.
+The `0090` down migration removes only the cursor state. After `0090` is
+reapplied, the initialized cursor has no saved position and the sweep starts
+from the beginning. A cursor-aware daemon needs the cursor table to run the
+sweep. Dropping the cursor cannot restore pruned events or undo the reference
+schema or prefix changes. Do not use down migrations as an operator rollback
+workflow; restore a verified, compatible pre-upgrade backup as described above.
 
 Ordinary autovacuum makes dead row and TOAST space reusable without stopping
 the daemon. To return freed space to the operating system, stop every daemon
