@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,18 +201,36 @@ read -r line
 // must stop the hosted process, not merely give up on reconnecting.
 func TestDarajaLaunchGenerationRefusalStopsHost(t *testing.T) {
 	c := assert.NewAborting(t)
+	var refused atomic.Bool
 	httpSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer retired" {
 			t.Error("expected the old reconnect credential")
 		}
+		refused.Store(true)
 		http.Error(w, "retired launch", http.StatusUnauthorized)
 	}))
 	defer httpSrv.Close()
-	host := daraja.NewHost(daraja.HostOptions{Binary: "/bin/cat", Cwd: t.TempDir(),
+
+	// The fixture ignores Claude's arguments and stays alive until shutdown
+	// closes stdin. Its stdout marker confirms the subprocess has started.
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "claude")
+	c.NoError(os.WriteFile(binary, []byte(`#!/bin/sh
+printf 'ready\n'
+while read -r line; do :; done
+`), 0700))
+	host := daraja.NewHost(daraja.HostOptions{Binary: binary, Cwd: dir,
 		Spec: daraja.ChildSpec{Kind: daraja.KindClaude}})
 	c.NoError(host.Start())
 	t.Cleanup(func() { _, _, _ = host.Shutdown(0) })
-	c.True(host.Running())
+	select {
+	case ev := <-host.Events():
+		if len(ev.Stdout) == 0 {
+			t.Fatalf("expected fake Claude readiness on stdout, got %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake Claude did not become ready")
+	}
 	srv := daraja.NewServer(host)
 	_, handler := srv.Routes()
 	c.NoError(runDarajaConnectLoop(host, srv, daraja.ConnectOptions{
@@ -219,5 +238,13 @@ func TestDarajaLaunchGenerationRefusalStopsHost(t *testing.T) {
 		PinCert: fmt.Sprintf("%x", sha256.Sum256(httpSrv.Certificate().Raw)),
 		ChildID: "c-retired", Credential: "retired", Handler: handler,
 	}))
+	c.True(refused.Load(), "the daemon did not receive the reconnect request")
+	// A refusal deliberately shuts down the host. Done, not Exited, marks
+	// completion; Exited is reserved for an unsolicited subprocess exit.
+	select {
+	case <-host.Done():
+	default:
+		t.Fatal("connect loop returned before host shutdown")
+	}
 	c.False(host.Running(), "terminal refusal did not stop Claude")
 }
