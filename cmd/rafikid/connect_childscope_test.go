@@ -106,10 +106,6 @@ func (l *recordingLifecycle) SetRouting(_ context.Context, _, _ string) (string,
 	return "", nil
 }
 
-func (l *recordingLifecycle) Note(_ context.Context, _, _, _ string) error {
-	return nil
-}
-
 type recordingInbox struct{ kids []string }
 
 func (i *recordingInbox) Accept(_ context.Context, in inbox.Inbound) (string, error) {
