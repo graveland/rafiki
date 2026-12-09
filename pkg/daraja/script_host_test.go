@@ -2,6 +2,8 @@ package daraja
 
 import (
 	"context"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -31,30 +33,34 @@ func TestScriptExitDoesNotRespawn(t *testing.T) {
 	c.NoError(h.Start(), "Start")
 
 	deadline := time.After(10 * time.Second)
-	var sawStdout, sawStderr, sawExited bool
-	for {
+	events, done := h.Events(), h.Done()
+	var stdout, stderr strings.Builder
+	var exits int
+	// Done means the host finished producing events, not that we consumed
+	// them. Once it closes, disable that select case and drain the queue.
+	for done != nil || len(events) > 0 {
 		select {
-		case ev, ok := <-h.Events():
+		case ev, ok := <-events:
 			c.True(ok, "event channel closed unexpectedly")
-			if len(ev.Stdout) > 0 && strings.Contains(string(ev.Stdout), "script-ran") {
-				sawStdout = true
-			}
-			if len(ev.Stderr) > 0 && strings.Contains(string(ev.Stderr), "boom") {
-				sawStderr = true
-			}
+			stdout.Write(ev.Stdout)
+			stderr.Write(ev.Stderr)
 			if ev.Exited != nil {
-				sawExited = true
-				c.False(ev.Exited.ExitCode != 3 || ev.Exited.Signal != "", "exit info = %+v, want code 3, no signal", ev.Exited)
+				exits++
+				c.Eq(3, ev.Exited.ExitCode, "script exit code")
+				c.Empty(ev.Exited.Signal, "script exit signal")
 			}
 			c.Nil(ev.Restarted, "a script child was restarted")
-		case <-h.Done():
-			c.False(!sawStdout || !sawStderr || !sawExited, "host finished with missing events: stdout=%v stderr=%v exited=%v", sawStdout, sawStderr, sawExited)
-			return
+		case <-done:
+			done = nil
 		case <-deadline:
-			t.Fatalf("timeout: stdout=%v stderr=%v exited=%v done=%v",
-				sawStdout, sawStderr, sawExited, h.Done())
+			t.Fatalf("timeout: stdout=%q stderr=%q exits=%d done=%v",
+				stdout.String(), stderr.String(), exits, done == nil)
 		}
 	}
+	c.Eq(1, exits, "script exit events")
+	c.Eq("script-ran\n", stdout.String(), "script stdout")
+	c.Eq("boom\n", stderr.String(), "script stderr")
+	c.False(h.Running(), "script host is still running")
 }
 
 // A claude child's stderr is relayed like a script's: it is the only diagnosis
@@ -133,31 +139,30 @@ func TestRelayDeliversQueuedEventsWhenTheHostIsDone(t *testing.T) {
 	}
 
 	c, _ := newTestServer(t, h)
-	stream := c.Relay(context.Background())
-	// A bidi stream's request goes out with the first Send (the pool's relay
-	// holder opens the same way, with a nil payload): without it the server
-	// handler never starts and Receive blocks on a request that was never
-	// made.
-	ck.Require().NoError(stream.Send(&darajapb.RelayRequest{}), "open stream")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream := c.Relay(ctx)
+	// Match the production relay holder: open with headers only. A request
+	// envelope write can race the server closing this already-finished relay.
+	ck.Require().NoError(stream.Send(nil), "open stream")
 
-	deadline := time.After(10 * time.Second)
-	var sawStdout, sawExited bool
-	for !sawStdout || !sawExited {
-		select {
-		case <-deadline:
-			t.Fatalf("relay ended without the full queue: stdout=%v exited=%v", sawStdout, sawExited)
-		default:
-		}
+	var stdout strings.Builder
+	var exits int
+	for {
 		resp, err := stream.Receive()
-		ck.Require().NoError(err, "stream ended before delivering the queue: stdout=%v exited=%v (%v)", sawStdout, sawExited, err)
-		switch {
-		case strings.Contains(string(resp.GetStdout()), "final-line"):
-			sawStdout = true
-		case resp.GetExited() != nil:
-			sawExited = true
-			ck.Eq(0, resp.GetExited().GetExitCode(), "exited code")
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		ck.Require().NoError(err, "receive relay frame: stdout=%q exits=%d", stdout.String(), exits)
+		stdout.Write(resp.GetStdout())
+		if exited := resp.GetExited(); exited != nil {
+			exits++
+			ck.Eq(int32(0), exited.GetExitCode(), "exited code")
+			ck.Empty(exited.GetSignal(), "exit signal")
 		}
 	}
+	ck.Eq("final-line\n", stdout.String(), "relayed stdout")
+	ck.Eq(1, exits, "relayed exit events")
 }
 
 // A Restart RPC on a script host is refused up front, whatever the request's

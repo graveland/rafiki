@@ -312,24 +312,31 @@ func TestClaudeChild_IdleOnSpawnWhenSilent(t *testing.T) {
 
 	c.NoError(ch.Send([]byte(`{"type":"prompt","message":"reply OK"}`)), "send")
 
+	// The bus publishes agent_end before handleFrame applies the status
+	// transition. Wait for both observations; Idle only signals startup.
 	deadline := time.After(3 * time.Second)
-	for {
+	var sawEnd, sawTurnIdle bool
+	for !sawEnd || !sawTurnIdle {
 		select {
 		case raw, ok := <-busCh:
-			c.True(ok, "bus closed before agent_end")
+			c.True(ok, "bus closed before turn completion")
 			var m map[string]any
 			if err := json.Unmarshal(raw, &m); err != nil {
 				t.Fatalf("bus frame not JSON: %v (%s)", err, raw)
 			}
-			if m["type"] == "agent_end" {
-				c.Eq(protocol.StatusIdle, ch.Status(), "status after turn")
-				c.Eq("sess-real", ch.Metadata().SessionID, "session id after turn")
-				return
+			sawEnd = sawEnd || m["type"] == "agent_end"
+		case <-ch.StatusChanged():
+			for _, tr := range ch.DrainTransitions() {
+				if tr.From == protocol.StatusStreaming && tr.To == protocol.StatusIdle {
+					sawTurnIdle = true
+				}
 			}
 		case <-deadline:
-			t.Fatal("turn did not complete (no agent_end) after send to a silent un-prompted child")
+			t.Fatalf("turn did not complete: agent_end=%v streaming-to-idle=%v status=%v", sawEnd, sawTurnIdle, ch.Status())
 		}
 	}
+	c.Eq(protocol.StatusIdle, ch.Status(), "status after turn")
+	c.Eq("sess-real", ch.Metadata().SessionID, "session id after turn")
 }
 
 func busTypes(frames []map[string]any) []string {
