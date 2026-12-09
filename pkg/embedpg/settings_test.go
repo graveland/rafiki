@@ -379,7 +379,7 @@ func TestEnsureKeepsRunningWithoutSafeRollbackConfig(t *testing.T) {
 				c.ErrorContains(err, "wait for other database commands to finish")
 				c.ErrorContains(err, "If PostgreSQL is still running, run as its owner:")
 				c.ErrorContains(err, shellQuote(filepath.Join(s.BinDir, "bin", "pg_ctl"))+" -D "+shellQuote(s.DataDir)+" stop -m fast -w -t 60")
-				c.ErrorContains(err, "Then retry after PostgreSQL has stopped.")
+				c.ErrorContains(err, "Then retry after PostgreSQL has stopped")
 			}
 			c.NotStrContains(err.Error(), "unsafe-marker-value")
 			c.NotStrContains(err.Error(), "unsafe-legacy-value")

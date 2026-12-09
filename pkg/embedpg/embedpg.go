@@ -241,7 +241,7 @@ func (s Server) runningConfRefusal(cause error) error {
 	return fmt.Errorf("embedpg: %w; leaving the server running. "+
 		"To retry, stop the Rafiki daemon (rafiki service stop if installed as a service) "+
 		"and wait for other database commands to finish. If PostgreSQL is still running, run as its owner:\n"+
-		"  %s -D %s stop -m fast -w -t %d\nThen retry after PostgreSQL has stopped.",
+		"  %s -D %s stop -m fast -w -t %d\nThen retry after PostgreSQL has stopped",
 		cause, quote(filepath.Join(s.BinDir, "bin", "pg_ctl")), quote(s.DataDir), stopWaitSeconds)
 }
 
