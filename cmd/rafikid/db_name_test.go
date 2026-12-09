@@ -87,11 +87,9 @@ func stubCreateDatabase(t *testing.T, errs ...error) *[]embedpg.Server {
 	return &seen
 }
 
-// fakeEmbeddedServer is a Server whose Ensure succeeds with no cluster behind
-// it: bin/postgres is the "binaries are installed" marker (nothing is
-// downloaded) and bin/pg_ctl status exits 0, so the server is believed to be
-// running. The data dir comes from /tmp, not t.TempDir(), because the server's
-// only socket lives inside it and sun_path is 104 bytes on macOS.
+// fakeEmbeddedServer simulates an initialized, stopped cluster. Its pg_ctl
+// only reports running after a successful start, and rejects a second start.
+// Use /tmp to keep the data directory within the Unix socket path limit.
 func fakeEmbeddedServer(t *testing.T) embedpg.Server {
 	t.Helper()
 	c := assert.NewAborting(t)
@@ -107,19 +105,29 @@ func fakeEmbeddedServer(t *testing.T) embedpg.Server {
 	}
 	c.NoError(os.MkdirAll(filepath.Join(s.BinDir, "bin"), 0o755), "MkdirAll bin")
 	c.NoError(os.WriteFile(filepath.Join(s.BinDir, "bin", "postgres"), nil, 0o755), "write postgres")
-	c.NoError(os.WriteFile(filepath.Join(s.BinDir, "bin", "pg_ctl"), []byte("#!/bin/sh\nexit 0\n"), 0o755), "write pg_ctl")
+	pgctl := `#!/bin/sh
+case "$1" in
+status) test -f "$0.running" || exit 3 ;;
+start) (set -C; : > "$0.running") ;;
+*) exit 1 ;;
+esac
+`
+	c.NoError(os.WriteFile(filepath.Join(s.BinDir, "bin", "pg_ctl"), []byte(pgctl), 0o755), "write pg_ctl")
 	c.NoError(os.MkdirAll(s.DataDir, 0o700), "MkdirAll data dir")
-	c.NoError(os.WriteFile(filepath.Join(s.DataDir, "PG_VERSION"), []byte("18\n"), 0o600), "PG_VERSION")
+	c.NoError(os.WriteFile(filepath.Join(s.DataDir, "PG_VERSION"), []byte(embedpg.MajorVersion+"\n"), 0o600), "PG_VERSION")
 	c.NoError(os.WriteFile(filepath.Join(s.DataDir, "postgresql.conf"), []byte("# as initdb left it\n"), 0o600), "postgresql.conf")
 	return s
 }
 
-// pointResolverAt makes newEmbeddedServer hand back s for the rest of the test.
+// pointResolverAt starts the fake server with the resolver's tuning, writing
+// its generated config and started snapshot before any provisioning call.
 func pointResolverAt(t *testing.T, s embedpg.Server) {
 	t.Helper()
 	orig := newEmbeddedServer
 	t.Cleanup(func() { newEmbeddedServer = orig })
 	newEmbeddedServer = func() embedpg.Server { return s }
+	_, err := embeddedServer().Ensure(t.Context())
+	assert.NewAborting(t).NoError(err, "prepare and start the fake embedded server")
 }
 
 // Every embedded resolve provisions against the maintenance database, even
