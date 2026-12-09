@@ -261,6 +261,14 @@ singleton durable cursor for resuming interrupted retention sweeps. It does
 not validate, scan, or rewrite `conversations.event_log`. Apply it before
 starting a daemon that uses the cursor.
 
+Migration `0091` adds two partial replay-anchor indexes. Run pending migrations
+with daemons stopped; `0091` builds the indexes transactionally, scans the
+existing event log for each index, and locks out writers during the builds.
+Allow time and disk space for the index builds on a restored copy before
+deploying a large log.
+Neither migration rewrites the event rows. The down migrations remove the
+added schema only; they cannot restore events already pruned.
+
 **Upgrade all readers before allowing any writer to store split prefixes or
 event references, or running the backfill.**
 Replace all old daemon binaries before starting any upgraded daemon. Start
@@ -1005,14 +1013,6 @@ Measured on a 3,583-conversation / 321,165-message database: 1 m 07 s to migrate
 and 49 s for the check, about 2 minutes of downtime, 63 MB peak RSS.
 
 ## Protected memory cutover and rollback
-
-Migrations 0090 and 0091 add the durable event-retention checkpoint and two
-partial replay-anchor indexes. Run pending migrations with daemons stopped;
-0091 builds the indexes transactionally, scans the existing event log for
-each index, and locks out writers during the builds. Allow time and disk
-space for the index builds on a restored copy before deploying a large log.
-Neither migration rewrites the event rows. The down migrations remove the
-added schema only; they cannot restore events already pruned.
 
 Migrations 0084 and 0085 use a stopped-writer **and** stopped-renderer cutover. Stop all
 `rafikid` processes, task and memory writers (including direct database jobs),
