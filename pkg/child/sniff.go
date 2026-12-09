@@ -57,8 +57,7 @@ func ExtractMetadata(frame []byte) (md SnifferMetadata, ok bool) {
 	switch generic.Command {
 	case "get_state":
 		var d struct {
-			SessionID   string
-			ClearFrom   string          // set only on a new init after a correlated Claude reset          `json:"sessionId"`
+			SessionID   string          `json:"sessionId"`
 			SessionFile string          `json:"sessionFile"`
 			SessionName string          `json:"sessionName"`
 			Model       json.RawMessage `json:"model"`

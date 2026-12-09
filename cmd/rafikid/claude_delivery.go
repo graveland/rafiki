@@ -55,10 +55,13 @@ type claudeDeliveryKey struct {
 // message has to be matched back to the row that delivered it, and text is what
 // the frame said rather than what the client typed.
 type claudeDelivery struct {
-	rowID  string
-	clear  bool
-	text   string
-	images int
+	rowID string
+	clear bool
+	// receipted is set only on a clear echoed before its reset. Keep the
+	// candidate for the reset, not as an unaccepted write or a capture link.
+	receipted bool
+	text      string
+	images    int
 	// attachments is what the row carried, kept so a message an abort
 	// interrupted can be sent again with them (see undelivered).
 	attachments []inbox.Attachment
@@ -201,8 +204,8 @@ func (r *claudeDeliveryRegistry) register(childID, deliveryUUID, rowID, text str
 	return gen, true
 }
 
-// take removes deliveryUUID's entry, reports the row it named, and appends the
-// accepted delivery to the child's link queue. dropped is the row an overflowing
+// take settles an echo. An ordinary delivery moves into the link queue; a
+// clear keeps just its reset candidate. dropped is the row an overflowing
 // queue pushed out ("" when nothing did), which the caller logs once it has
 // released the lock.
 //
@@ -224,14 +227,28 @@ func (r *claudeDeliveryRegistry) takeDelivery(childID string, gen uint64, delive
 	}
 	k := claudeDeliveryKey{childID: childID, gen: gen, uuid: deliveryUUID}
 	d, ok := r.rows[k]
-	if !ok || d.clear != clear {
+	if !ok || (clear && !d.clear) {
 		return "", "", false
 	}
-	delete(r.rows, k)
 	if clear {
-		// The reset is the receipt; no provider request stores this message.
+		delete(r.rows, k)
+		if d.receipted {
+			// Claim authority without publishing a second receipt.
+			return "", "", true
+		}
 		return d.rowID, "", true
 	}
+	if d.clear {
+		if d.receipted {
+			return "", "", false
+		}
+		// Echo proves acceptance, not a reset or capture membership. Keep
+		// only a small candidate until reset or retirement, even if another
+		// assistant frame appears before the reset.
+		r.rows[k] = claudeDelivery{rowID: d.rowID, clear: true, receipted: true}
+		return d.rowID, "", true
+	}
+	delete(r.rows, k)
 	if r.accepted == nil {
 		r.accepted = make(map[string][]acceptedDelivery)
 	}
@@ -405,7 +422,8 @@ func (r *claudeDeliveryRegistry) endLaunch(childID string, ch *child.Child) {
 // puts it in the session, so those are not here.
 //
 // Echoed ones come first because an echo follows its write; the unechoed ones
-// are ordered by uuid, which is a v7 and so sorts by send time.
+// are ordered by uuid, which is a v7 and so sorts by send time. An echoed
+// clear is already accepted; its retained reset candidate is never resent.
 func (r *claudeDeliveryRegistry) outstandingLocked(childID string, gen uint64) []undelivered {
 	var out []undelivered
 	for _, a := range r.accepted[childID] {
@@ -414,8 +432,8 @@ func (r *claudeDeliveryRegistry) outstandingLocked(childID string, gen uint64) [
 		}
 	}
 	var keys []claudeDeliveryKey
-	for k := range r.rows {
-		if k.childID == childID && k.gen == gen {
+	for k, d := range r.rows {
+		if k.childID == childID && k.gen == gen && !d.receipted {
 			keys = append(keys, k)
 		}
 	}
@@ -555,7 +573,7 @@ func (c *Controller) claudeResetHook(childID string, gen uint64) func(string, st
 			return false
 		}
 		rowID, _, ok := c.claudeDeliveries.takeDelivery(childID, gen, deliveryUUID, true)
-		if ok {
+		if rowID != "" {
 			c.publishClaudeDelivery(childID, rowID)
 		}
 		return ok

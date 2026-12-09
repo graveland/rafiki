@@ -1,0 +1,4 @@
+{"type":"conversation_reset","trigger":"clear","session_id":"8a12cb29-c205-44f7-bac6-5efedcc56ec4","user_message_uuid":"f4f23369-8afc-448e-a075-401da71ade07","uuid":"24b34511-a30b-483a-9eba-b721d1393289","new_conversation_id":"24b34511-a30b-483a-9eba-b721d1393289"}
+{"type":"system","subtype":"init","session_id":"95b9c084-3d7c-4559-af56-1d962c0623e1","uuid":"54c84674-2ecb-47f3-b081-f74060c5ea53"}
+{"type":"user","session_id":"95b9c084-3d7c-4559-af56-1d962c0623e1","uuid":"f4f23369-8afc-448e-a075-401da71ade07","isReplay":true,"message":{"role":"user","content":"<command-name>/clear</command-name>\n            <command-message>clear</command-message>\n            <command-args></command-args>"}}
+{"type":"result","subtype":"success","session_id":"95b9c084-3d7c-4559-af56-1d962c0623e1","uuid":"3df3bc98-821c-406a-98d8-bd2bec2a30a5","user_message_uuid":"f4f23369-8afc-448e-a075-401da71ade07","num_turns":0,"result":"","is_error":false}

@@ -3401,18 +3401,29 @@ A fundi `/compact` that returns before the summary attempt reports a brief
 Claude `/clear` also stays queued. It reports `maintenance` → `idle` after
 Claude reports `conversation_reset` naming the queued input UUID and old
 session, `system/init` naming the new session, and a matching empty zero-turn
-success result. The return from `Send`, the reset receipt, and the init alone
-are not completion. The sequence is replayed from `clear_reset.jsonl` through
+success result. A matching echo or reset, whichever comes first, publishes
+one `message_delivered` receipt. An echo alone neither authorizes a session
+change nor links the row to a captured assistant response. The return from
+`Send`, the receipt, and the init alone are not completion. The sequence is replayed from `clear_reset.jsonl` through
 both local and Daraja launches. A binary that omits this evidence does not get
 an inferred completion; use a bounded wait. SDK wait observes child status,
 not completion of a specific row if other work is concurrently settling.
 
+Abort and `/clear` are not atomic. A hosted abort can select the old token
+before a witnessed new init is drained, then end the replacement when it
+reports the old token. If abort retires the delivery before the old process
+emits the reset, the reset cannot authorize the new init and the child can
+end with the old token still recorded. An overlapping abort can therefore
+leave the child exited, cost a consumed prompt, or bill a call on pre-clear
+history. These limits do not apply to serial clear settlement.
+
 `/model` is an operator command: a child credential is refused
 (`permission_denied`), so an agent cannot move a conversation to another model.
 It rewrites the child's stored model (and its `rafiki/model` label), then
-relaunches the process from that snapshot with `--resume` of the live session
-id, else the recorded one (a child resumed after a daemon restart announces
-none until its next prompt); a child with neither is refused. A local child
+relaunches the process from that snapshot with `--resume` of the recorded,
+accepted session id. A silent resumed process need not have announced it yet.
+Abort and `/model` refuse a missing or unconfirmed session id rather than
+using an unaccepted live report. A local child
 goes through the abort cycle (interrupt, then resume). A child hosted by an
 executor's daraja goes through Kill and Resume instead of `Pool.Restart`,
 because the host builds its argv from launch-wide options (the proxied

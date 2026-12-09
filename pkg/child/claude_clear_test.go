@@ -100,3 +100,50 @@ func TestClaudeClearCapturedState(t *testing.T) {
 		})
 	}
 }
+
+// Scrubbed Claude Code 2.1.316 stream-json: an isolated /clear with
+// --replay-user-messages, no provider. The replay echo uses the new session
+// between init and the result, which explicitly names the stdin UUID.
+func TestClaudeClearCapturedEchoAfterInit(t *testing.T) {
+	ck := assert.NewAborting(t)
+	const old = "8a12cb29-c205-44f7-bac6-5efedcc56ec4"
+	const next = "95b9c084-3d7c-4559-af56-1d962c0623e1"
+	const input = "f4f23369-8afc-448e-a075-401da71ade07"
+	capture, err := os.ReadFile("testdata/claude/clear_reset_echo.jsonl")
+	ck.NoError(err)
+	frames := bytes.Split(bytes.TrimSpace(capture), []byte("\n"))
+	ck.Require().Len(frames, 4)
+	var seen []string
+	var metas []SnifferMetadata
+	c := &Child{provider: newClaudeProvider(), sm: NewStateMachine(), idle: make(chan struct{}), transitionCh: make(chan struct{}, 1),
+		onMeta: func(m SnifferMetadata) { metas = append(metas, m); seen = append(seen, "meta") },
+		onClaudeReset: func(uuid, session string) bool {
+			ck.Eq(input, uuid)
+			ck.Eq(old, session)
+			seen = append(seen, "reset")
+			return true
+		},
+		onUserReplay: func(uuid string) { ck.Eq(input, uuid); seen = append(seen, "echo") },
+	}
+	c.applyParsedFrame(c.provider.Parse([]byte(`{"type":"system","subtype":"init","session_id":"` + old + `"}`)))
+	c.DrainTransitions()
+	for _, line := range frames[:3] {
+		parsed := c.provider.Parse(line)
+		ck.True(c.observeClaudeClear(line, &parsed))
+		c.applyParsedFrame(parsed)
+	}
+	ck.EqDeep([]string{"meta", "reset", "meta", "echo"}, seen)
+	ck.Eq(old, metas[1].ClearFrom)
+	ck.Eq(next, metas[1].SessionID)
+	ck.Empty(c.DrainTransitions(), "echo cannot settle the clear")
+	parsed := c.provider.Parse(frames[3])
+	ck.True(c.observeClaudeClear(frames[3], &parsed))
+	c.applyParsedFrame(parsed)
+	var got []protocol.Status
+	for _, tr := range c.DrainTransitions() {
+		got = append(got, tr.To)
+	}
+	ck.EqDeep([]protocol.Status{protocol.StatusMaintenance, protocol.StatusIdle}, got)
+	ck.EqDeep([]string{"meta", "reset", "meta", "echo", "meta"}, seen)
+	ck.Empty(metas[2].ClearFrom, "result cannot authorize a session change")
+}

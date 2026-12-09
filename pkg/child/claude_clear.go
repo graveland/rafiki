@@ -63,6 +63,9 @@ func (c *Child) observeClaudeClear(line []byte, parsed *ParseResult) bool {
 			// After the changed init, an old-session result cannot move the
 			// token back or idle the new session. Before init, an old result
 			// can still close ordinary work; it grants no new authority.
+			// The checked-in captures finish the old turn before reset.
+			// There is no old-turn-scoped publisher for a late result:
+			// both translators would settle shared state on the child.
 			if s.next != "" && f.Session == s.old {
 				return false
 			}

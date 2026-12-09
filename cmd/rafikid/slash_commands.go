@@ -107,9 +107,14 @@ func (c *Controller) switchClaudeModel(ctx context.Context, snap childstore.Snap
 		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs,
 			Message: fmt.Sprintf("/model: this child runs %q, which was registered at launch and cannot be changed in place%s", snap.Model, fork)}
 	}
-	if ch, ok := c.cm.Get(snap.ChildID); ok && liveOrRecordedSessionID(ch, snap) == "" {
+	if snap.SessionID == "" {
 		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs,
 			Message: "/model: this child has no session yet (it has not taken a turn), so there is nothing to carry over; spawn it on the model you want"}
+	}
+	if ch, ok := c.cm.Get(snap.ChildID); ok {
+		if _, err := c.claudeRelaunchSession(ch, snap); err != nil {
+			return err
+		}
 	}
 
 	previous := joinModel(snap.Provider, snap.Model)
@@ -134,8 +139,7 @@ func (c *Controller) switchClaudeModel(ctx context.Context, snap childstore.Snap
 
 // relaunchClaude stops a daraja-hosted claude child and resumes it from its
 // snapshot, so the replacement is launched with argv and environment built
-// from the stored model. The session id is recorded first: Resume reads it
-// from the store.
+// from the stored model and accepted session id.
 func (c *Controller) relaunchClaude(ctx context.Context, childID string) error {
 	ch, ok := c.cm.Get(childID)
 	if !ok {
@@ -145,14 +149,8 @@ func (c *Controller) relaunchClaude(ctx context.Context, childID string) error {
 	if !ok {
 		return &connectapi.ControllerError{Code: protocol.ErrChildNotFound, Message: "child not found: " + childID}
 	}
-	sessionID := liveOrRecordedSessionID(ch, snap)
-	if sessionID == "" {
-		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "cannot relaunch claude child before its session is established"}
-	}
-	if snap.SessionID != sessionID {
-		if err := c.st.Update(childID, func(s *childstore.Session) { s.SessionID = sessionID }); err != nil {
-			return err
-		}
+	if _, err := c.claudeRelaunchSession(ch, snap); err != nil {
+		return err
 	}
 	if _, err := c.Kill(ctx, childID, abortShutdownGrace, abortKillGrace); err != nil {
 		var ce *connectapi.ControllerError

@@ -464,7 +464,7 @@ Streaming calls retry too, with their delivery contracts spelled out:
   even if there is too little history to compact. A command's idle status is
   not proof of success. A queued Claude `/clear` reports `maintenance` then
   `idle` on the observed reset → new session init → empty success result
-  sequence. It still returns an inbox row ID, and the reset receipt alone
+  sequence. It still returns an inbox row ID, and a delivery receipt alone
   does not settle it. Use bounded waits: missing process evidence is not a
   success, and child-status waits do not identify individual concurrent rows.
   Exited always settles. An empty inbox row ID (for example after a handled
@@ -511,7 +511,8 @@ one merged event.
 
 `message_delivered` is a durable ACCEPTANCE RECEIPT, and it is not a message:
 `message_id` is the inbox row id the send was given (`SendResponse.message_id`),
-and the event says the child's harness took that message into a turn. It is not
+and the event says the child's harness accepted that message. A Claude `/clear`
+can be receipted by either an echo or a matched reset, with no model turn. It is not
 proof the model read it, not a durability guarantee for the message itself, and
 it changes no inbox state — `settled()`/`wait()` do not treat it as anything.
 A cursor can replay this receipt while the event is retained. If it arrives

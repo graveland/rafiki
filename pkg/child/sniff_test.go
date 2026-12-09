@@ -17,6 +17,16 @@ func TestSniff_GetStateResponse(t *testing.T) {
 		md.SessionName != "named" || md.Model != "p/m", "got %+v", md)
 }
 
+// The Pi payload cannot supply a clear witness, even as unknown structured
+// data. Declaring ClearFrom in the decoder would reject this valid response.
+func TestSniff_GetStateIgnoresClearFrom(t *testing.T) {
+	ck := assert.NewAborting(t)
+	md, ok := child.ExtractMetadata([]byte(`{"type":"response","command":"get_state","success":true,"data":{"sessionId":"sid","clearFrom":{"unrelated":true}}}`))
+	ck.True(ok)
+	ck.Eq("sid", md.SessionID)
+	ck.Empty(md.ClearFrom)
+}
+
 // Pi's set_session_name response is `{success:true}` with no payload.
 // The actual name change arrives via the session_info_changed event below.
 func TestSniff_SetSessionNameResponse_NoPayload(t *testing.T) {

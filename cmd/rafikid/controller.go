@@ -5028,15 +5028,21 @@ func isAbortFrame(frame []byte) bool {
 	return hdr.Type == "abort"
 }
 
-// liveOrRecordedSessionID is the session a claude restart resumes: the id the
-// running process announced, else the one the store recorded. A claude child
-// resumed after a daemon restart prints no system/init until its next prompt,
-// so its live id is empty while the recorded one still names the conversation.
-func liveOrRecordedSessionID(ch *child.Child, snap childstore.Snapshot) string {
-	if id := ch.Metadata().SessionID; id != "" {
-		return id
+// claudeRelaunchSession selects only a token already accepted by the metadata
+// hook. Live metadata is visible before the hook runs, and remains visible
+// even if continuity rejects it. Abort must not write it or resume into it.
+// This is an admission check, not a stop/drain fence: a valid clear can still
+// advance the recorded token after a Daraja restart spec has been selected.
+func (c *Controller) claudeRelaunchSession(ch *child.Child, snap childstore.Snapshot) (string, error) {
+	live := ch.Metadata().SessionID
+	_, ending := c.sessionIDEnded.Load(snap.ChildID)
+	if ending || (live != "" && live != snap.SessionID) {
+		return "", &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "cannot relaunch claude child with an unconfirmed session id"}
 	}
-	return snap.SessionID
+	if snap.SessionID == "" {
+		return "", &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "cannot relaunch claude child before its session is established"}
+	}
+	return snap.SessionID, nil
 }
 
 // handleClaudeAbort cancels an in-flight turn on a claude child. claude -p has
@@ -5072,20 +5078,8 @@ func (c *Controller) handleClaudeAbort(childID string) error {
 		return c.handleDarajaClaudeAbort(childID, ch, snap)
 	}
 
-	// Resume threads --resume <snap.SessionID>. The store's SessionID is synced
-	// lazily by monitorChild on the first bus event, but claude's system/init
-	// produces no bus frame, so snap.SessionID can lag the live sniffed value
-	// (which is set right after init, at spawn). Read the live metadata and
-	// persist it before Resume so the resumed child actually continues the
-	// conversation rather than silently starting a fresh session. Without any
-	// sniffed id there is nothing to resume — refuse rather than discard history
-	// (this window only exists before claude's first system/init).
-	sessionID := liveOrRecordedSessionID(ch, snap)
-	if sessionID == "" {
-		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "cannot abort claude child before its session is established"}
-	}
-	if snap.SessionID != sessionID {
-		_ = c.st.Update(childID, func(s *childstore.Session) { s.SessionID = sessionID })
+	if _, err := c.claudeRelaunchSession(ch, snap); err != nil {
+		return err
 	}
 
 	// Armed before the signal so the launch's teardown keeps whatever the dying
@@ -5174,16 +5168,13 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	if c.darajaPool == nil {
 		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "daraja pool not wired"}
 	}
-	sessionID := liveOrRecordedSessionID(ch, snap)
-	if sessionID == "" {
-		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "cannot abort claude child before its session is established"}
+	sessionID, err := c.claudeRelaunchSession(ch, snap)
+	if err != nil {
+		return err
 	}
 	artifact, err := c.loadMemoryBlock(c.controlContext(), childID)
 	if err != nil {
 		return err
-	}
-	if snap.SessionID != sessionID {
-		_ = c.st.Update(childID, func(s *childstore.Session) { s.SessionID = sessionID })
 	}
 	spec := buildDarajaAbortSpec(snap, sessionID)
 	req := resumeRequestFromSnapshot(snap, "")
@@ -5219,8 +5210,8 @@ func (c *Controller) publishRelaunchWarnings(childID string, warnings []string) 
 
 // buildDarajaAbortSpec builds the ChildSpec a daraja-routed claude abort
 // restarts with. Pulled out of handleDarajaClaudeAbort as a pure function so
-// its one job — reconstruct an equivalent launch spec but with the FRESH
-// sniffed session id — is unit-testable with no pool, no connection, and no
+// its one job — reconstruct an equivalent launch spec but with the
+// accepted session id — is unit-testable with no pool, no connection, and no
 // child.Child at all. See handleDarajaClaudeAbort's doc comment for why the
 // spec cannot be nil (which would tell daraja to reuse the ORIGINAL launch's
 // spec, whose resume_session is empty).

@@ -813,8 +813,6 @@ func TestClaudeClearDeliveryClaim(t *testing.T) {
 	ck.True(ok)
 	_, ok = reg.register(id, "ordinary", "ordinary-row", "hello", nil, false)
 	ck.True(ok)
-	_, _, ok = reg.take(id, gen, "clear") // replay echo is not the reset witness
-	ck.False(ok)
 	_, _, ok = reg.takeDelivery(id, gen, "ordinary", true)
 	ck.False(ok, "ordinary delivery cannot authorize a clear")
 	row, _, ok := reg.takeDelivery(id, gen, "clear", true)
@@ -837,4 +835,138 @@ func TestClaudeClearDeliveryClaim(t *testing.T) {
 	reg.beginLaunch(id) // local replacement gets a fresh generation
 	_, _, ok = reg.takeDelivery(id, gen, "exit", true)
 	ck.False(ok, "old launch input cannot authorize a reset")
+}
+
+func TestClaudeClearReceiptOrders(t *testing.T) {
+	for _, order := range []string{"echo only", "echo then reset", "reset then echo", "interleaved", "concurrent"} {
+		t.Run(order, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			const id = "c_clear"
+			const old = "old-session"
+			h := newClaudeDeliveryHarness(t, id)
+			ck.NoError(h.c.st.Update(id, func(s *childstore.Session) { s.SessionID = old }))
+			spec := child.SpawnSpec{ChildID: id}
+			gen := h.c.installChildHooks(&spec, protocol.KindClaude)
+			var written []string
+			h.writeEcho(nil, &written, nil)
+			row := h.send(t, id, "/clear")
+			ck.Require().Len(written, 1)
+			u := written[0]
+			ck.NotEq("", u)
+			echo := func() { spec.OnUserReplay(u) }
+			reset := func() bool { return spec.OnClaudeReset(u, old) }
+			switch order {
+			case "echo only":
+				echo()
+				echo()
+				spec.OnAssistantMessage("next-response")
+				ck.Empty(h.c.claudeDeliveries.retireOutstanding(id), "don't resend an echoed clear")
+			case "echo then reset":
+				echo()
+				ck.EqDeep([]string{row}, receipts(h.drain()), "publish before the reset")
+				ck.True(reset(), "echo must retain the candidate without claiming it")
+			case "reset then echo":
+				ck.True(reset())
+				ck.EqDeep([]string{row}, receipts(h.drain()), "publish before the echo")
+				echo()
+			case "interleaved":
+				echo()
+				ordinary := h.send(t, id, "ordinary prompt")
+				spec.OnUserReplay(written[1])
+				spec.OnAssistantMessage("next-response")
+				ck.EqDeep([]string{row, ordinary}, receipts(h.drain()))
+				ck.Len(h.c.claudeDeliveries.accepted[id], 1)
+				ck.Eq(ordinary, h.c.claudeDeliveries.accepted[id][0].rowID)
+				ck.True(reset(), "an intervening assistant can't use or retire the candidate")
+			case "concurrent":
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				claimed := false
+				wg.Go(func() { <-start; echo() })
+				wg.Go(func() { <-start; claimed = reset() })
+				close(start)
+				wg.Wait()
+				ck.True(claimed)
+			}
+			echo()
+			ck.False(reset(), "duplicate or retired reset grants no witness")
+			if order == "echo only" || order == "concurrent" {
+				ck.EqDeep([]string{row}, receipts(h.drain()))
+			} else {
+				ck.Empty(receipts(h.drain()), "no second receipt")
+			}
+			if order != "interleaved" {
+				ck.Empty(h.c.claudeDeliveries.accepted[id])
+			}
+			stored, ok := h.c.st.Get(id)
+			ck.True(ok)
+			ck.Eq(old, stored.SessionID, "neither callback adopts a session")
+			records, err := h.evlog.Read(t.Context(), id, -1, 10)
+			ck.NoError(err)
+			count := 0
+			for _, record := range records {
+				if record.Type == "message_delivered" {
+					count++
+				}
+			}
+			if order == "interleaved" {
+				ck.Eq(2, count)
+			} else {
+				ck.Eq(1, count)
+			}
+			ck.NotEq(uint64(0), gen)
+		})
+	}
+}
+
+func TestClaudeClearResetAdmission(t *testing.T) {
+	for _, scenario := range []string{"wrong old session", "steer", "attachment", "write failed", "retired generation", "hosted restart"} {
+		t.Run(scenario, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			const id = "c_clear"
+			const old = "stored"
+			h := newClaudeDeliveryHarness(t, id)
+			ck.NoError(h.c.st.Update(id, func(s *childstore.Session) { s.SessionID = old }))
+			spec := child.SpawnSpec{ChildID: id}
+			gen := h.c.installChildHooks(&spec, protocol.KindClaude)
+			batch := inbox.Batch{ChildID: id, Mode: inbox.ModePrompt, Frags: []string{"/clear"}, IDs: []string{"row"}}
+			switch scenario {
+			case "steer":
+				batch.Mode = inbox.ModeSteer
+			case "attachment":
+				batch.Attachments = []inbox.Attachment{{}}
+			}
+			u, gotGen, err := h.c.claudeDeliveryFor(batch)
+			ck.NoError(err)
+			ck.Eq(gen, gotGen)
+			ck.NotEq("", u)
+			switch scenario {
+			case "wrong old session":
+				ck.False(spec.OnClaudeReset(u, "not-stored"))
+				ck.Empty(h.drain(), "wrong old session cannot claim or receipt")
+				ck.True(spec.OnClaudeReset(u, old), "a refusal must not burn the candidate")
+				ck.EqDeep([]string{"row"}, receipts(h.drain()))
+				return
+			case "write failed":
+				h.c.claudeDeliveries.drop(id, gen, u)
+			case "retired generation", "hosted restart":
+				spec.OnUserReplay(u)
+				ck.EqDeep([]string{"row"}, receipts(h.drain()))
+				if scenario == "retired generation" {
+					h.c.claudeDeliveries.beginLaunch(id)
+				} else {
+					ck.Empty(h.c.claudeDeliveries.retireOutstanding(id))
+				}
+			}
+			ck.False(spec.OnClaudeReset(u, old))
+			ck.Empty(h.drain())
+			spec.OnUserReplay(u)
+			if scenario == "steer" || scenario == "attachment" {
+				ck.EqDeep([]string{"row"}, receipts(h.drain()), "ordinary echo is still receipted")
+				ck.Len(h.c.claudeDeliveries.accepted[id], 1)
+			} else {
+				ck.Empty(h.drain(), "a retired or failed write can't receipt again")
+			}
+		})
+	}
 }

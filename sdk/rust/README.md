@@ -361,7 +361,7 @@ as a steer; user and script callers keep their existing send modes.
 publishes `maintenance` then `idle` over `StreamEvents`, not model-turn events.
 An attempted fundi summary instead publishes `compacting` then `idle`.
 A queued Claude `/clear` publishes `maintenance` then `idle` on a correlated
-reset, new session init, and empty success result. The reset receipt alone is
+reset, new session init, and empty success result. A delivery receipt alone is
 not completion. A caller's timeout does not change daemon status.
 An absent, unknown or unspecified mode in a successful response raises
 `Code::DataLoss`; the send was accepted, so do not retry it blindly.
@@ -491,7 +491,8 @@ published in tool_use order; steers drained together are one merged event.
 `message_delivered` (`pb::event::Payload::MessageDelivered`) is a durable
 ACCEPTANCE RECEIPT, and it is not a message: `message_id` is the inbox row id
 the send was given (`SendResponse.message_id`), and the event says the child's
-harness took that message into a turn. It is not proof the model read it, not a
+harness accepted that message. A Claude `/clear` can be receipted by either
+an echo or a matched reset, with no model turn. It is not proof the model read it, not a
 durability guarantee for the message itself, and it changes no inbox state.
 A cursor can replay the receipt while the event is retained. If the same
 receipt arrives twice, key any effect on `message_id`; treat an unknown id

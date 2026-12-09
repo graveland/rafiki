@@ -15,6 +15,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/darajapb"
+	"go.graveland.dev/rafiki/pkg/darajapool"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/inject"
@@ -73,7 +74,8 @@ func spawnClaudeTestChild(t *testing.T, ctrl *Controller, script string) string 
 	// init from this process before exercising a command that must resume it.
 	awaitWithin(t, 5*time.Second, "initial Claude session id", func() bool {
 		ch, ok := ctrl.cm.Get(res.ChildID)
-		return ok && ch.Metadata().SessionID != ""
+		snap, exists := ctrl.st.Get(res.ChildID)
+		return ok && exists && snap.SessionID != "" && ch.Metadata().SessionID == snap.SessionID
 	})
 	return res.ChildID
 }
@@ -458,4 +460,54 @@ func awaitWithin(t *testing.T, d time.Duration, what string, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out after %s waiting for: %s", d, what)
+}
+
+// A real stdout init has reached live Metadata but has not been accepted by
+// the controller. Block the metadata hook at exactly that boundary, without
+// racing a real teardown. Both abort branches must stop before any interrupt
+// or restart (the hosted pool has no relay, so reaching Restart would also
+// return a different error).
+func TestClaudeAbortRefusesUnconfirmedLiveSession(t *testing.T) {
+	for _, transport := range []string{"local", "hosted"} {
+		t.Run(transport, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			const id = "c_abort-session"
+			c := &Controller{st: childstore.New(), cm: newChildManager()}
+			snap := &childstore.Session{ChildID: id, Kind: protocol.KindClaude, Status: protocol.StatusIdle, SessionID: "accepted"}
+			if transport == "hosted" {
+				snap.Labels = map[string]string{"rafiki/executor": "fixture"}
+				c.darajaPool = darajapool.New(darajapool.NewRegistry())
+			}
+			c.st.Insert(snap)
+			seen, release := make(chan struct{}), make(chan struct{})
+			ch, err := child.Spawn(t.Context(), child.SpawnSpec{ChildID: id, Cwd: t.TempDir(), Provider: child.ClaudeProvider{}, PiBinary: "/bin/sh", Argv: []string{"-c", `printf '%s\n' '{"type":"system","subtype":"init","session_id":"other"}'; cat >/dev/null`}, OnMeta: func(child.SnifferMetadata) {
+				close(seen)
+				<-release
+			}})
+			ck.NoError(err)
+			defer func() {
+				close(release)
+				_, _ = ch.Shutdown(time.Second, time.Second)
+			}()
+			c.cm.Add(id, ch)
+			select {
+			case <-seen:
+			case <-time.After(5 * time.Second):
+				t.Fatal("unconfirmed init never reached metadata hook")
+			}
+			ck.Eq("other", ch.Metadata().SessionID)
+			err = c.handleClaudeAbort(id)
+			ck.Eq(protocol.ErrInvalidArgs, controllerError(t, err).Code)
+			ck.Eq("cannot relaunch claude child with an unconfirmed session id", err.Error())
+			stored, ok := c.st.Get(id)
+			ck.True(ok)
+			ck.Eq("accepted", stored.SessionID)
+			ck.Empty(c.claudeDeliveries.aborting)
+			select {
+			case <-ch.Done():
+				t.Fatal("abort interrupted the child before continuity resolved")
+			default:
+			}
+		})
+	}
 }
