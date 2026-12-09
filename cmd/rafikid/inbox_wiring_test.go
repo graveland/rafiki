@@ -766,6 +766,13 @@ func TestHandleChildExitResetsInboxWithNoDatabase(t *testing.T) {
 	c := assert.NewAborting(t)
 	ctrl := newTestController(t)
 	c.Nil(ctrl.leases, "test assumes no database pool; ctrl.leases must be nil")
+	// The child must still be running when Kill reaches it. Without a catalog
+	// the child's client fetches OpenRouter's, which fails offline and makes
+	// the child exit on its own before the test's Kill.
+	ctrl.SetCatalog(seedPricedCatalog(t, "anthropic/claude-sonnet-4.6"))
+	// Installed before Spawn: the child's exit handler reads ctrl.inbox.
+	st := inbox.NewMemory()
+	ctrl.inbox = ctrl.newInboxQueue(st)
 
 	got, err := ctrl.Spawn(context.Background(), protocol.SpawnRequest{
 		Kind:      protocol.KindFundi,
@@ -775,9 +782,6 @@ func TestHandleChildExitResetsInboxWithNoDatabase(t *testing.T) {
 	}, users.Identity{})
 	c.NoError(err, "Spawn")
 	childID := got.ChildID
-
-	st := inbox.NewMemory()
-	ctrl.inbox = ctrl.newInboxQueue(st)
 
 	ctx := context.Background()
 	row, err := st.Accept(ctx, inbox.Inbound{ChildID: childID, Mode: inbox.ModePrompt, Text: "work"})
