@@ -41,6 +41,11 @@ type CompactionEvent struct {
 	// a sender may legitimately report a zero usage figure, so PreTokens > 0 is
 	// not a success signal.
 	Succeeded bool
+	// Summary is the summary message the compaction stored, set on a
+	// successful CompactionEnd only. An observer that shows the summary renders
+	// it from this message, so a live view and a history read of the stored row
+	// show the same text.
+	Summary msg.Message
 }
 
 // minCompactableRows is the fewest rows worth compacting: below it a summary

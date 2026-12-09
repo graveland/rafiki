@@ -4,6 +4,7 @@ package eventconv
 
 import (
 	"slices"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -11,6 +12,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/conv"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/harness"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/msg"
 )
 
@@ -38,7 +40,7 @@ func EventsFromNodes(childID string, nodes []*conv.Node) []*rafikiv1.Event {
 			ev.Ts = timestamppb.New(n.CreatedAt)
 		}
 		if n.Kind == conv.KindCompactionSummary {
-			cb := &rafikiv1.CompactionBoundary{}
+			cb := &rafikiv1.CompactionBoundary{Summary: CompactionSummaryText(n.Origin, n.Msg)}
 			if n.InputTokens != nil {
 				pre := int32(*n.InputTokens)
 				cb.PreTokens = &pre
@@ -87,6 +89,31 @@ func EventsFromNodes(childID string, nodes []*conv.Node) []*rafikiv1.Event {
 		out = append(out, ev)
 	}
 	return out
+}
+
+// CompactionSummaryText is the summary a compaction_summary message carries, as
+// a CompactionBoundary's summary: the message's text blocks joined by blank
+// lines, without the blocks its harness injected around the summary (Claude
+// Code's reminders). A block the harness marks as the summary itself is kept,
+// wrapper removed. fundi's live publication calls it on the message it stores,
+// so the live and the history boundary carry the same text.
+func CompactionSummaryText(origin conv.Origin, m msg.Message) string {
+	h := harness.For(origin)
+	marked := h.Mark(m)
+	var parts []string
+	for _, b := range marked.Content {
+		t, ok := b.(msg.Text)
+		if !ok {
+			continue
+		}
+		if t.Injected && t.InjectedKind != string(inject.KindCompactionSummary) {
+			continue
+		}
+		if s := h.Unwrap(t); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // UserMessageFrom builds the wire message for one user-role row: the user's own

@@ -893,6 +893,8 @@ func TestCompactionSummaryRowCarriesThePostSize(t *testing.T) {
 	ck.Eq(int64(end.PostTokens), *row.OutputTokens, "the stored post size is the number the live event reported")
 	ck.Require().NotNil(row.InputTokens, "the summary row stores the pre size")
 	ck.Eq(int64(end.PreTokens), *row.InputTokens, "input_tokens stays the replaced size")
+	ck.EqDeep(row.Msg, end.Summary, "the End event carries the stored summary message")
+	ck.Eq(0, len(events[0].Summary.Content), "the Start event carries no summary")
 }
 
 // TestCompactionFailedSummaryNotRetriedEveryIteration pins the cooldown: a

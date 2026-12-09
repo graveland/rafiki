@@ -765,6 +765,7 @@ class CompactionBoundary:
     trigger: str = ""
     pre_tokens: Optional[int] = None
     post_tokens: Optional[int] = None
+    summary: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -774,6 +775,8 @@ class CompactionBoundary:
             out["preTokens"] = self.pre_tokens
         if self.post_tokens is not None:
             out["postTokens"] = self.post_tokens
+        if self.summary != "":
+            out["summary"] = self.summary
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "CompactionBoundary":
@@ -787,6 +790,9 @@ class CompactionBoundary:
         _v = _d.get("postTokens")
         if _v is not None:
             obj.post_tokens = _int_in(_v)
+        _v = _d.get("summary")
+        if _v is not None:
+            obj.summary = _v
         return obj
 
 @dataclasses.dataclass

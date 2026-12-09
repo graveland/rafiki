@@ -152,6 +152,32 @@ func TestEventsFromNodesMapsCompactionSummaryNode(t *testing.T) {
 	c.Eq("", cb.Trigger, "trigger")
 }
 
+// The boundary carries the summary text. A Claude Code summary row drops the
+// reminders Claude Code wrote ahead of the summary in the same message; a fundi
+// row's whole text is the summary.
+func TestEventsFromNodesCompactionBoundaryCarriesTheSummary(t *testing.T) {
+	c := assert.NewAborting(t)
+	claudeText := "This session is being continued from a previous conversation that ran out of context. Summary: x"
+	claude := &conv.Node{
+		Ref:    conv.Ref{Ordinal: 5, Kind: conv.KindCompactionSummary},
+		Origin: conv.OriginClaudeCode,
+		Msg: msg.Message{Role: msg.User, Content: []msg.Block{
+			msg.Text{Text: "<system-reminder>\nctx\n</system-reminder>"},
+			msg.Text{Text: claudeText},
+		}},
+	}
+	fundi := node(6, msg.User, "This session is being continued from an earlier conversation.\n\nthe summary")
+	fundi.Kind = conv.KindCompactionSummary
+	fundi.Origin = conv.OriginFundi
+
+	evs := eventconv.EventsFromNodes("c_test", []*conv.Node{claude, fundi})
+
+	c.Require().Len(evs, 2, "two boundaries")
+	c.Eq(claudeText, evs[0].GetCompactionBoundary().GetSummary(), "claude summary without its reminders")
+	c.Eq("This session is being continued from an earlier conversation.\n\nthe summary",
+		evs[1].GetCompactionBoundary().GetSummary(), "fundi summary")
+}
+
 // A summary node with no recorded input_tokens still becomes a boundary, with
 // pre_tokens unset rather than a zero that would read as "compaction dropped
 // everything".

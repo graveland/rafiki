@@ -21,6 +21,7 @@ import (
 	"time"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inject"
 )
 
 // Kind identifies what kind of conversational unit a Block is.
@@ -455,6 +456,18 @@ func (s *Session) applyPayload(ev *rafikiv1.Event) {
 			Text:  formatCompactionBoundary(p.CompactionBoundary),
 			Final: true,
 		})
+		// The summary restates the whole earlier context, so it is drawn as an
+		// injected block: collapsed by default, expanded at the ^O level that
+		// expands injected messages.
+		if sum := p.CompactionBoundary.GetSummary(); sum != "" {
+			s.Blocks = append(s.Blocks, Block{
+				Kind:         KindInjected,
+				At:           s.stamp(),
+				Text:         sum,
+				InjectedKind: string(inject.KindCompactionSummary),
+				Final:        true,
+			})
+		}
 	case *rafikiv1.Event_Retry:
 		// The daemon's rate-limit auto-resume is the event's only producer
 		// today. will_retry=true means the agent is parked waiting for a

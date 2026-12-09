@@ -492,6 +492,29 @@ func TestCompactionBoundaryWithPreTokensOnlyIsApproximate(t *testing.T) {
 	assert.NewCollecting(t).False(!strings.Contains(b.Text, "~") || strings.Contains(b.Text, "→"), "text = %q, want the approximate pre-only divider", b.Text)
 }
 
+// A boundary carrying the summary draws it after the divider as an injected
+// block with its own kind, which is what the cockpit collapses and ^O expands;
+// a boundary without one draws the divider alone.
+func TestCompactionBoundarySummaryIsAnInjectedBlock(t *testing.T) {
+	c := assert.NewAborting(t)
+	s := session.New("c_test")
+	ev := compactionEvent("c_test", i32(90000), nil)
+	ev.GetCompactionBoundary().Summary = "the earlier context, restated"
+	s.Apply(ev)
+
+	c.Require().Len(s.Blocks, 2, "the divider and the summary")
+	c.Eq(session.KindSystem, s.Blocks[0].Kind, "the divider stays a system block")
+	sum := s.Blocks[1]
+	c.Eq(session.KindInjected, sum.Kind, "the summary is injected, never user speech")
+	c.Eq("compaction-summary", sum.InjectedKind, "summary kind")
+	c.Eq("the earlier context, restated", sum.Text, "summary text")
+	c.True(sum.Final, "the summary is final")
+
+	bare := session.New("c_test")
+	bare.Apply(compactionEvent("c_test", i32(90000), nil))
+	c.Len(bare.Blocks, 1, "no summary, no extra block")
+}
+
 func TestCompactionBoundaryWithoutTokensIsBare(t *testing.T) {
 	s := session.New("c_test")
 	s.Apply(compactionEvent("c_test", nil, nil))

@@ -1837,11 +1837,20 @@ func (x *ChildClosed) GetLabels() map[string]string {
 // everything." A fundi compaction records the size of the working set it leaves
 // behind on the stored row, so its reattach instance carries both; a
 // claude-code boundary row records no post size and carries pre_tokens alone.
+//
+// summary is the text the compaction left the conversation continuing from:
+// fundi's summary message, or Claude Code's summary block without the reminders
+// Claude Code puts in the same message. It is set when the event is built from
+// the stored summary row (a history read, a claude child's captured row) and by
+// fundi's live publication; it is empty for a /clear boundary and for Claude
+// Code's own live compact_boundary frame, which carries no text. A client shows
+// it collapsed, since it restates the whole earlier context.
 type CompactionBoundary struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Trigger       string                 `protobuf:"bytes,1,opt,name=trigger,proto3" json:"trigger,omitempty"`
 	PreTokens     *int32                 `protobuf:"varint,2,opt,name=pre_tokens,json=preTokens,proto3,oneof" json:"pre_tokens,omitempty"`
 	PostTokens    *int32                 `protobuf:"varint,3,opt,name=post_tokens,json=postTokens,proto3,oneof" json:"post_tokens,omitempty"`
+	Summary       string                 `protobuf:"bytes,4,opt,name=summary,proto3" json:"summary,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1895,6 +1904,13 @@ func (x *CompactionBoundary) GetPostTokens() int32 {
 		return *x.PostTokens
 	}
 	return 0
+}
+
+func (x *CompactionBoundary) GetSummary() string {
+	if x != nil {
+		return x.Summary
+	}
+	return ""
 }
 
 // ScriptReport is one progress report a script child published with the
@@ -2725,13 +2741,14 @@ const file_rafiki_v1_event_proto_rawDesc = "" +
 	"\x06labels\x18\x02 \x03(\v2\".rafiki.v1.ChildClosed.LabelsEntryR\x06labels\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x97\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb1\x01\n" +
 	"\x12CompactionBoundary\x12\x18\n" +
 	"\atrigger\x18\x01 \x01(\tR\atrigger\x12\"\n" +
 	"\n" +
 	"pre_tokens\x18\x02 \x01(\x05H\x00R\tpreTokens\x88\x01\x01\x12$\n" +
 	"\vpost_tokens\x18\x03 \x01(\x05H\x01R\n" +
-	"postTokens\x88\x01\x01B\r\n" +
+	"postTokens\x88\x01\x01\x12\x18\n" +
+	"\asummary\x18\x04 \x01(\tR\asummaryB\r\n" +
 	"\v_pre_tokensB\x0e\n" +
 	"\f_post_tokens\"?\n" +
 	"\fScriptReport\x12\x12\n" +

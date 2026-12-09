@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/child"
+	"go.graveland.dev/rafiki/pkg/conv"
+	"go.graveland.dev/rafiki/pkg/eventconv"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -46,6 +48,23 @@ func TestCompactionEmitterFramesAndNativeEvent(t *testing.T) {
 	c.Eq("threshold", cb.GetTrigger(), "trigger")
 	c.Eq(int32(900_000), cb.GetPreTokens(), "pre_tokens")
 	c.Eq(int32(60_000), cb.GetPostTokens(), "post_tokens")
+}
+
+// TestCompactionEndCarriesTheStoredSummary pins that the live boundary carries
+// the same summary text a history read of the stored row produces.
+func TestCompactionEndCarriesTheStoredSummary(t *testing.T) {
+	c := assert.NewAborting(t)
+	em, _, sink := newCompactionEmitter(t)
+	stored := msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: "framing\n\nthe summary"}}}
+
+	em.CompactionEnd(llm.CompactionEvent{Trigger: "threshold", PreTokens: 9, PostTokens: 1, Succeeded: true, Summary: stored})
+
+	c.Require().Len(sink.events, 1, "native events")
+	live := sink.events[0].GetCompactionBoundary().GetSummary()
+	c.Eq("framing\n\nthe summary", live, "live summary")
+	node := &conv.Node{Ref: conv.Ref{Kind: conv.KindCompactionSummary}, Origin: conv.OriginFundi, Msg: stored}
+	c.Eq(eventconv.EventsFromNodes("c", []*conv.Node{node})[0].GetCompactionBoundary().GetSummary(), live,
+		"the live and the history boundary carry the same summary")
 }
 
 // TestCompactionEndWithoutPreTokensPublishesNoNativeEvent pins that a FAILED

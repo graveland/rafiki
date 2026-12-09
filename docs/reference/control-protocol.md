@@ -3414,7 +3414,7 @@ Every event payload is classified into a tier:
 | `ChildClosed` | durable | A child LEFT THE STORE: it was closed (`Control.Close`, `CloseAllExited`, or a cascade's native thread children) and can never be resumed. Not an exit — a killed child stays listed and reports through `ChildExited`. Fields: `ancestors` (the chain from the child's parent up to the root; empty for a top-level child) and `labels` (the child's label set). Both ride the event because the subject predicate resolves scope against the childstore, which a close has just emptied — without them the one subscriber still drawing the row, attached to an ANCESTOR, could never be told it is gone (see "The one event that describes a child the lineage has forgotten"). Published BEFORE the store delete, by every close site. Consumed as a SIGNAL: clients answer it with `ListChildren`, because a close cascades and membership has one authority. Durable because the rail stream subscribes at that tier |
 | `AgentStatus` | durable | Status change from the daemon's closed vocabulary |
 | `Error` | durable | Turn or engine level error event. Code `capture_not_persisted` marks a claude turn whose rows could not be stored, `turn_failed` one that failed upstream with capture intact (see "Message events"), `claude_launch_failed` a claude child that died at LAUNCH — before establishing a session (or, on resume, on a binary that rejected a flag) — carrying its own stderr tail, or `(the process printed nothing on stderr)` when it printed none. A launch failure publishes this because `child_exited` carries only a code; the process's own words are the diagnosis, and they reach the daemon from an executor-hosted child too (`pkg/daraja/host.go` relays stderr for every hosted kind) |
-| `CompactionBoundary` | durable | Claude Code compacted this child's context (trigger, optional pre/post token counts) |
+| `CompactionBoundary` | durable | Claude Code or fundi compacted this child's context (trigger, optional pre/post token counts, summary text) |
 | `ScriptOutput` | durable | One coalesced chunk of a script child's stdout or stderr. Fields: `stream` (`"stdout"`/`"stderr"`) and `text` — the newline-terminated lines or split pieces carried verbatim. Produced by the daemon's per-child coalescer (`cmd/rafikid/script_output.go`); see "Script output" below |
 | `OperatorState` | durable | The operator-facing display state of a child changed (see "Operator display state" below). Fields: `display_state` (working/waiting/failed/idle/exited), `waiting_on` (set only when `display_state` is `waiting`: operator/schedule/job/children/events) and `msg` (the human sentence). Server-derived and deduplicated: published only when the (state, waiting_on, msg) tuple differs from the last published one. `AgentStatus` remains the machine status and is unchanged |
 | `ChildRenamed` | durable | A live child was renamed (`Control.Rename`). Field: `name`, the new trimmed name. Published after the child record and its conversations are updated; the rail stream carries it, so every open cockpit and web tab converges without a reseed |
@@ -3624,6 +3624,21 @@ nonzero: with no prior turn, or one with 0, the stored `input_tokens` is NULL
 and the reattach event carries NEITHER token — the bare one-sided format. A
 client renders the two-sided and one-sided cases differently for exactly this
 reason — see `pkg/tui/session`'s `formatCompactionBoundary`.
+
+`CompactionBoundary.summary` is the text the conversation continues from,
+built by one function, `eventconv.CompactionSummaryText`: the summary row's
+text blocks without the ones its harness injected around the summary (Claude
+Code's reminders), so a claude-code row yields Claude Code's summary block and
+a fundi row its whole summary message. Every instance built from the stored
+row carries it, and so does fundi's live event, which renders the message it
+stored through the same function. It is empty for a `/clear` boundary and for
+the live event built from Claude Code's `system/compact_boundary` frame, which
+carries no text (the captured summary row's own boundary follows it). The
+cockpit draws it under the divider as an injected block of kind
+`compaction-summary`: collapsed, expanded at the ^O level that expands
+injected messages. A Claude Code summary that capture stored as an ordinary
+row instead arrives as a `UserMessage` whose only non-reminder block is in
+`injected` with that kind (see "Injected text is split out").
 
 `AgentStatus.state` is one of the ten `protocol.Status` values: `spawning`, `idle`,
 `streaming`, `running`, `tool_running`, `compacting`, `batch_wait`, `blocked_ui`, `shutting_down`,

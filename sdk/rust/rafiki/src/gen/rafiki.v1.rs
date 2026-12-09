@@ -395,6 +395,14 @@ pub struct ChildClosed {
 /// everything." A fundi compaction records the size of the working set it leaves
 /// behind on the stored row, so its reattach instance carries both; a
 /// claude-code boundary row records no post size and carries pre_tokens alone.
+///
+/// summary is the text the compaction left the conversation continuing from:
+/// fundi's summary message, or Claude Code's summary block without the reminders
+/// Claude Code puts in the same message. It is set when the event is built from
+/// the stored summary row (a history read, a claude child's captured row) and by
+/// fundi's live publication; it is empty for a /clear boundary and for Claude
+/// Code's own live compact_boundary frame, which carries no text. A client shows
+/// it collapsed, since it restates the whole earlier context.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactionBoundary {
     #[prost(string, tag = "1")]
@@ -403,6 +411,8 @@ pub struct CompactionBoundary {
     pub pre_tokens: ::core::option::Option<i32>,
     #[prost(int32, optional, tag = "3")]
     pub post_tokens: ::core::option::Option<i32>,
+    #[prost(string, tag = "4")]
+    pub summary: ::prost::alloc::string::String,
 }
 /// ScriptReport is one progress report a script child published with the
 /// Connect Report verb. It appears in the child's own durable event log only

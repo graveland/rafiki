@@ -37,9 +37,10 @@ func (conv *Conversation) compact(ctx context.Context, span trace.Span, history 
 		conv.onCompact(CompactionEvent{Phase: CompactionStart, Trigger: trigger})
 	}
 	pre, post, succeeded := 0, 0, false
+	var stored msg.Message
 	defer func() {
 		if conv.onCompact != nil {
-			conv.onCompact(CompactionEvent{Phase: CompactionEnd, Trigger: trigger, PreTokens: pre, PostTokens: post, Succeeded: succeeded})
+			conv.onCompact(CompactionEvent{Phase: CompactionEnd, Trigger: trigger, PreTokens: pre, PostTokens: post, Succeeded: succeeded, Summary: stored})
 		}
 	}()
 
@@ -178,6 +179,7 @@ func (conv *Conversation) compact(ctx context.Context, span trace.Span, history 
 	pre = replaced
 	post = int(postTokens)
 	succeeded = true
+	stored = summaryMsg
 	return true, nil
 }
 

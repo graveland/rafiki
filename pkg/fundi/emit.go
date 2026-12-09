@@ -14,6 +14,8 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"go.graveland.dev/rafiki/pkg/child"
+	"go.graveland.dev/rafiki/pkg/conv"
+	"go.graveland.dev/rafiki/pkg/eventconv"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
@@ -149,6 +151,7 @@ func (e *Emitter) CompactionEnd(ev llm.CompactionEvent) {
 			Trigger:    ev.Trigger,
 			PreTokens:  proto.Int32(int32(ev.PreTokens)),
 			PostTokens: proto.Int32(int32(ev.PostTokens)),
+			Summary:    eventconv.CompactionSummaryText(conv.OriginFundi, ev.Summary),
 		})
 	}
 }
