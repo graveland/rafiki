@@ -500,9 +500,11 @@ algorithm for continuity and the `ProviderGuard` cache-miss check.
 Keyed envelopes are encoded by `prefixpart.Split`: large values and literal
 objects bearing the reserved `$part` key become `{"$part":"<hex>"}` references.
 The referenced values live in `conversations.prefix_part`, shared across turns
-and conversations. One transaction inserts the parts and writes the turn's
-prefix. To resolve a keyed turn's envelope, readers select the latest stored
-content with the same key at or before that turn, ordered by `(created_at, id)`.
+and conversations. Parts are never garbage-collected. Any future removal must
+prove no keyed envelope in any conversation still references the part. One
+transaction inserts the parts and writes the turn's prefix. To resolve a keyed
+turn's envelope, readers select the latest stored content with the same key at
+or before that turn, ordered by `(created_at, id)`.
 If no match exists, the envelope is unavailable. Keyless turns keep the legacy
 lookup of the latest stored envelope at or before the turn. Readers pass the
 selected content row's `prefix_key IS NOT NULL` flag to `prefixpart.ExpandPrefix`,
@@ -513,6 +515,15 @@ read back. JSONB preserves numeric values but can rewrite their spelling, so a
 stored value may not hash back to its address. Splitting legacy JSONB during a
 backfill can produce duplicate parts under different addresses and can cause
 extra envelope storage when keys indicate drift at the backfill boundary.
+
+`rafikid db compact-prefixes` only rewrites complete turns. Legacy keyless
+pending and error turns keep their raw content and can still occupy storage
+after `VACUUM FULL`. The starting inventory (`--dry-run` is read-only) and
+final inventory count those rows with stored prefix content and estimate its
+size using `pg_column_size` without fetching full TOAST values. SQL NULL
+means no stored content; JSON null is a stored value and counts toward both
+rows and bytes. The byte estimate covers the stored values, not table, index,
+or TOAST overhead, and is not a measure of reclaimable disk space.
 
 ## Reading
 

@@ -192,6 +192,60 @@ func TestCompactPrefixesSkipsNewRows(t *testing.T) {
 	c.EqDeep(before, compactRead(t, pool, id))
 }
 
+func TestCompactPrefixesDryRunReportsLegacyResidueWithoutWrites(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool, opts := compactFixture(t)
+	var progress bytes.Buffer
+	opts.dryRun, opts.progress = true, &progress
+
+	// An empty scope (and later SQL NULL alone) must give a zero-byte sum.
+	other := compactScope(t, pool)
+	// Mix compressible text with enough unique data to stay oversized after compression.
+	var model strings.Builder
+	model.WriteString(strings.Repeat("x", 48*1024))
+	for range 256 {
+		model.WriteString(uuid.NewString())
+	}
+	raw := compactTestEnvelope(t, pool, model.String())
+	compactSeed(t, pool, other, 1, "error", raw, nil, nil)
+	stats, err := compactPrefixes(t.Context(), pool, opts)
+	c.NoError(err)
+	c.Eq(compactPrefixesStats{}, stats)
+	c.StrContains(progress.String(), "0 keyless pending/error rows with stored prefix content (0 bytes estimated)")
+
+	missing := compactSeed(t, pool, opts, 1, "pending", nil, nil, nil)
+	progress.Reset()
+	_, err = compactPrefixes(t.Context(), pool, opts)
+	c.NoError(err)
+	c.StrContains(progress.String(), "1 pending/error rows without a key (excluded)")
+	c.StrContains(progress.String(), "0 keyless pending/error rows with stored prefix content (0 bytes estimated)")
+
+	pending := compactSeed(t, pool, opts, 2, "pending", raw, nil, nil)
+	failed := compactSeed(t, pool, opts, 3, "error", fmt.Appendf(nil, `{"model":%q}`, uuid.NewString()), nil, nil)
+	jsonNull := compactSeed(t, pool, opts, 4, "error", []byte("null"), nil, nil)
+	complete := compactSeed(t, pool, opts, 5, "complete", raw, nil, nil)
+	key, err := prefixpart.Key(raw)
+	c.NoError(err)
+	keyed := compactSeed(t, pool, opts, 6, "error", []byte(`{}`), &key, nil)
+	before := make(map[string]compactSnapshot)
+	for _, id := range []string{missing, pending, failed, jsonNull, complete, keyed} {
+		before[id] = compactRead(t, pool, id)
+	}
+	c.Eq(true, before[pending].size > 2048)
+	c.Eq(true, before[pending].size < int64(len(raw)))
+	c.Eq(true, before[jsonNull].size > 0)
+	wantBytes := before[pending].size + before[failed].size + before[jsonNull].size
+	progress.Reset()
+	stats, err = compactPrefixes(t.Context(), pool, opts)
+	c.NoError(err)
+	c.Eq(compactPrefixesStats{}, stats)
+	c.Eq(fmt.Sprintf("Starting inventory: 1 complete envelopes, 0 complete rows without an envelope, 0 JSON null envelopes (unchanged), 4 pending/error rows without a key (excluded), 1 already keyed rows (excluded); 3 keyless pending/error rows with stored prefix content (%d bytes estimated)\n", wantBytes), progress.String())
+	for id, snapshot := range before {
+		c.EqDeep(snapshot, compactRead(t, pool, id))
+	}
+	c.Eq(int64(0), compactPartCount(t, pool, raw))
+}
+
 func TestCompactPrefixesSelfCheckRefuses(t *testing.T) {
 	c := assert.NewAborting(t)
 	pool, opts := compactFixture(t)
@@ -314,6 +368,8 @@ func TestCompactPrefixesRechecksStatusAndExcludesLegacyLateWrites(t *testing.T) 
 	for _, id := range []string{pending, pendingMissing, errorMissing, mismatched, missing} {
 		unchanged[id] = compactRead(t, pool, id)
 	}
+	var progress bytes.Buffer
+	opts.progress = &progress
 	opts.storeParts = func(ctx context.Context, x prefixpart.Execer, parts []prefixpart.Part) error {
 		_, err := pool.Exec(ctx, `UPDATE conversations.conversation_turn SET prefix_content = $2::jsonb WHERE id = $1`, late, b)
 		if err != nil {
@@ -332,11 +388,16 @@ func TestCompactPrefixesRechecksStatusAndExcludesLegacyLateWrites(t *testing.T) 
 	for id, before := range unchanged {
 		c.EqDeep(before, compactRead(t, pool, id))
 	}
+	startBytes := unchanged[pending].size
+	endBytes := startBytes
 	for _, id := range []string{late, racing} {
 		s := compactRead(t, pool, id)
 		c.EqDeep(b, s.raw)
 		c.Nil(s.key)
+		endBytes += s.size
 	}
+	c.StrContains(progress.String(), fmt.Sprintf("; 1 keyless pending/error rows with stored prefix content (%d bytes estimated)\n", startBytes))
+	c.StrContains(progress.String(), fmt.Sprintf("Final inventory: 3 keyless pending/error rows with stored prefix content (%d bytes estimated)\n", endBytes))
 	c.Eq(int64(0), compactPartCount(t, pool, b))
 }
 

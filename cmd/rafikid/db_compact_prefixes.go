@@ -32,7 +32,9 @@ func newDbCompactPrefixesCmd() *cobra.Command {
 		Long: `Deduplicate stored request envelopes in resumable batches. Upgrade every
 daemon reader and writer on this database before running. All readers must
 understand split prefixes before any writer starts storing them.
-Pending and error turns are not rewritten. Use --dry-run to inventory rows.`,
+Pending and error turns are not rewritten. The inventory estimates the
+stored prefix bytes that remain on legacy keyless pending and error turns.
+Use --dry-run to report the inventory without writing any rows.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if opts.batch < 1 {
@@ -61,7 +63,7 @@ Pending and error turns are not rewritten. Use --dry-run to inventory rows.`,
 		},
 	}
 	cmd.Flags().IntVar(&opts.batch, "batch", 200, "maximum turns per transaction; lower to reduce memory use")
-	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "report counts without compacting any turns")
+	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "report row counts and estimated residual prefix bytes without writes")
 	return cmd
 }
 
@@ -83,7 +85,24 @@ type compactPrefixesStats struct {
 
 type compactPrefixesInventory struct {
 	envelopes, missing, jsonNull, incomplete, keyed int64
+	residual                                        compactPrefixResidue
 }
+
+type compactPrefixResidue struct {
+	rows, bytes int64
+}
+
+func (r compactPrefixResidue) String() string {
+	return fmt.Sprintf("%d keyless pending/error rows with stored prefix content (%d bytes estimated)", r.rows, r.bytes)
+}
+
+const compactLegacyIncomplete = `status IN ('pending', 'error') AND prefix_key IS NULL`
+
+// pg_column_size uses the stored datum or the TOAST pointer's size metadata,
+// without fetching the envelope. SQL NULL contributes no bytes; JSON null does.
+const compactResidueColumns = `
+	count(*) FILTER (WHERE ` + compactLegacyIncomplete + ` AND prefix_content IS NOT NULL),
+	coalesce(sum(pg_column_size(prefix_content)) FILTER (WHERE ` + compactLegacyIncomplete + `), 0)`
 
 func compactPrefixes(ctx context.Context, pool *pgxpool.Pool, opts compactPrefixesOptions) (compactPrefixesStats, error) {
 	var total compactPrefixesStats
@@ -96,14 +115,15 @@ func compactPrefixes(ctx context.Context, pool *pgxpool.Pool, opts compactPrefix
 		count(*) FILTER (WHERE status = 'complete' AND prefix_key IS NULL AND prefix_content IS NOT NULL AND NOT (`+compactJSONNull+`)),
 		count(*) FILTER (WHERE status = 'complete' AND prefix_key IS NULL AND prefix_content IS NULL),
 		count(*) FILTER (WHERE status = 'complete' AND prefix_key IS NULL AND `+compactJSONNull+`),
-		count(*) FILTER (WHERE status <> 'complete' AND prefix_key IS NULL),
-		count(*) FILTER (WHERE prefix_key IS NOT NULL)
+		count(*) FILTER (WHERE `+compactLegacyIncomplete+`),
+		count(*) FILTER (WHERE prefix_key IS NOT NULL), `+compactResidueColumns+`
 	FROM conversations.conversation_turn WHERE ($1::uuid IS NULL OR conversation_id = $1)`, scope).Scan(
-		&inventory.envelopes, &inventory.missing, &inventory.jsonNull, &inventory.incomplete, &inventory.keyed); err != nil {
+		&inventory.envelopes, &inventory.missing, &inventory.jsonNull, &inventory.incomplete, &inventory.keyed,
+		&inventory.residual.rows, &inventory.residual.bytes); err != nil {
 		return total, fmt.Errorf("compact-prefixes: inventory (requires the prefix-parts migration): %w", err)
 	}
-	if _, err := fmt.Fprintf(opts.progress, "Starting inventory: %d complete envelopes, %d complete rows without an envelope, %d JSON null envelopes (unchanged), %d pending/error rows without a key (excluded), %d already keyed rows (excluded)\n",
-		inventory.envelopes, inventory.missing, inventory.jsonNull, inventory.incomplete, inventory.keyed); err != nil || opts.dryRun {
+	if _, err := fmt.Fprintf(opts.progress, "Starting inventory: %d complete envelopes, %d complete rows without an envelope, %d JSON null envelopes (unchanged), %d pending/error rows without a key (excluded), %d already keyed rows (excluded); %s\n",
+		inventory.envelopes, inventory.missing, inventory.jsonNull, inventory.incomplete, inventory.keyed, inventory.residual); err != nil || opts.dryRun {
 		return total, err
 	}
 	if opts.storeParts == nil {
@@ -138,7 +158,13 @@ func compactPrefixes(ctx context.Context, pool *pgxpool.Pool, opts compactPrefix
 			}
 		}
 	}
-	_, err := fmt.Fprintf(opts.progress, "Compaction complete: %s. Starting inventory excluded %d pending/error and %d already keyed rows.\n", total, inventory.incomplete, inventory.keyed)
+	var remaining compactPrefixResidue
+	if err := pool.QueryRow(ctx, `SELECT `+compactResidueColumns+`
+	FROM conversations.conversation_turn WHERE ($1::uuid IS NULL OR conversation_id = $1)`, scope).Scan(&remaining.rows, &remaining.bytes); err != nil {
+		return total, fmt.Errorf("compact-prefixes: final inventory: %w", err)
+	}
+	_, err := fmt.Fprintf(opts.progress, "Compaction complete: %s. Starting inventory excluded %d pending/error and %d already keyed rows. Final inventory: %s\n",
+		total, inventory.incomplete, inventory.keyed, remaining)
 	return total, err
 }
 
