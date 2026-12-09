@@ -4,6 +4,8 @@ package inboxdb_test
 
 import (
 	"context"
+	"errors"
+
 	"os"
 	"strings"
 	"testing"
@@ -103,3 +105,55 @@ func TestPostgresAcceptPendingSurvivesReopen(t *testing.T) {
 // than inboxdb_test: it needs to execute the real markSentSQL constant
 // directly and read pgconn.CommandTag.RowsAffected, neither of which is
 // visible through the exported inbox.Store interface.
+
+// A peer acceptance is tied to the recipient row, not just the submitter's
+// earlier in-memory observation. A refusal must not allocate a pending row.
+func TestPostgresPeerAdmissionFencesOwnerAndTombstone(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := t.Context()
+	pool := testPool(t)
+	unique, err := inbox.NewID()
+	c.NoError(err)
+	childID := "c_peer_admit_" + unique
+	daemonID := "daemon-" + unique
+	t.Cleanup(func() {
+		_, err := pool.Exec(context.Background(), "DELETE FROM conversations.agent_inbox WHERE child_id=$1", childID)
+		c.NoError(err)
+		_, err = pool.Exec(context.Background(), "DELETE FROM conversations.child WHERE child_id=$1", childID)
+		c.NoError(err)
+	})
+	store := inboxdb.New(pool)
+	in := inbox.Inbound{ChildID: childID, Mode: inbox.ModeSteer, Source: inbox.PeerSource, Key: "sender", Text: "same text",
+		Attachments: []inbox.Attachment{{MediaType: "image/png", Data: []byte{0x89, 0x00, 0xff}}}}
+	refuse := func(requestDaemon string) {
+		t.Helper()
+		row, err := store.AcceptPeer(ctx, in, requestDaemon)
+		c.True(errors.Is(err, inboxdb.ErrPeerTargetChanged), "expected target refusal, got %v", err)
+		c.Eq("", row.ID, "must not allocate a successful ID")
+	}
+	refuse(daemonID)
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.child(child_id,kind,status,spawned_at,daemon_id,labels)
+       VALUES($1,'fundi','idle',now(),$2,jsonb_build_object('rafiki/daemon',$2::text))`, childID, daemonID)
+	c.NoError(err)
+	refuse("other-daemon")
+	first, err := store.AcceptPeer(ctx, in, daemonID)
+	c.NoError(err)
+	// Advancing the existing acceptance timestamp models a clock rollback and
+	// makes it deterministic that the next clock_timestamp isn't enough to sort.
+	_, err = pool.Exec(ctx, `UPDATE conversations.agent_inbox SET accepted_at=clock_timestamp()+interval '1 day' WHERE id=$1`, first.ID)
+	c.NoError(err)
+	second, err := store.AcceptPeer(ctx, in, daemonID)
+	c.NoError(err)
+	_, err = pool.Exec(ctx, `UPDATE conversations.child SET closed_at=now() WHERE child_id=$1`, childID)
+	c.NoError(err)
+	refuse(daemonID)
+	rows, err := store.Pending(ctx, childID)
+	c.NoError(err)
+	c.Len(rows, 2)
+	c.EqDiff([]string{first.ID, second.ID}, []string{rows[0].ID, rows[1].ID})
+	for _, row := range rows {
+		c.Eq(in.Text, row.Text)
+		c.Eq(in.Key, row.Key)
+		c.EqDiff(in.Attachments, row.Attachments)
+	}
+}

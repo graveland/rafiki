@@ -287,3 +287,22 @@ func TestPeerScriptReceiveBatchesWithoutDebit(t *testing.T) {
 	c.Len(event.GetText().GetAttachments(), 5)
 	c.Empty(h.pending(t))
 }
+
+func TestPeerQuietWindowSurvivesOrdinaryInboxReplay(t *testing.T) {
+	h := peerFixture(t, protocol.StatusRunning)
+	c := assert.NewAborting(t)
+	first := h.send(t, "A", "first")
+	h.f.Advance(peerQuiet - time.Nanosecond)
+	second := h.send(t, "A", "second")
+	// A generic recovery/budget replay cannot take the lossy source path or
+	// mature a window opened on this daemon. A new process is a separate case.
+	h.replayInbox(t.Context(), "recipient")
+	h.f.Advance(peerQuiet - time.Nanosecond)
+	c.Empty(h.frames)
+	rows := h.pending(t)
+	c.Len(rows, 2)
+	c.EqDiff([]string{first, second}, []string{rows[0].ID, rows[1].ID})
+	h.f.Advance(time.Nanosecond)
+	c.Len(h.frames, 1)
+	c.Eq("first\nsecond", h.frames[0].Message)
+}
