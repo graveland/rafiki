@@ -372,6 +372,21 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 		}
 	}
 
+	if ok && snap.Kind == protocol.KindClaude && b.Source == "" && b.Mode != inbox.ModeAbort && isClaudeClear(strings.Join(b.Frags, "\n")) {
+		// Also guard already-persisted shapes (including legacy rows).
+		if !tracksClaudeDelivery(snap.Kind, b) || !validClaudeClear(b.Mode, strings.Join(b.Frags, "\n"), b.Attachments) {
+			// Queue.deliver already holds its per-child lock. Retire the
+			// unsupported row as consumed, without calling back into Queue.
+			c.publishEvent(b.ChildID, &rafikiv1.Event{ChildId: b.ChildID, Ts: timestamppb.Now(),
+				Payload: &rafikiv1.Event_Error{Error: &rafikiv1.ErrorEvent{
+					Code: "claude_clear_refused", Message: "Stored Claude /clear was not forwarded: requires a direct, text-only PROMPT with no arguments",
+				}},
+			})
+			return false, nil
+		}
+		return false, c.deliverClaudeClear(ctx, b)
+	}
+
 	awaitAck := b.Mode != inbox.ModeAbort
 	if !ok || snap.Kind != protocol.KindFundi {
 		awaitAck = false
@@ -550,6 +565,16 @@ func (c *Controller) acceptAndDeliver(ctx context.Context, in inbox.Inbound) (st
 						"per message. Nothing was queued — send fewer or smaller attachments, or split "+
 						"the prompt into several messages", n, in.ChildID, limit),
 				}
+			}
+		}
+	}
+	if in.Source == "" && in.Mode != inbox.ModeAbort && isClaudeClear(in.Text) {
+		if snap, ok := c.st.Get(in.ChildID); ok && snap.Kind == protocol.KindClaude {
+			if !validClaudeClear(in.Mode, in.Text, in.Attachments) {
+				return "", invalidClaudeClear("requires a text-only PROMPT with no arguments")
+			}
+			if _, _, err := c.claudeClearTarget(in.ChildID); err != nil {
+				return "", err
 			}
 		}
 	}

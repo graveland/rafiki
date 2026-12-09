@@ -191,10 +191,14 @@ func (r *claudeDeliveryRegistry) beginLaunch(childID string) uint64 {
 // already tore the generation down): nothing would ever acknowledge it, so the
 // caller writes no uuid.
 func (r *claudeDeliveryRegistry) register(childID, deliveryUUID, rowID, text string, attachments []inbox.Attachment, clear bool) (gen uint64, ok bool) {
+	return r.registerFor(nil, childID, deliveryUUID, rowID, text, attachments, clear)
+}
+
+func (r *claudeDeliveryRegistry) registerFor(ch *child.Child, childID, deliveryUUID, rowID, text string, attachments []inbox.Attachment, clear bool) (gen uint64, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	gen, ok = r.gens[childID]
-	if !ok {
+	if !ok || (ch != nil && r.insts[ch] != gen) {
 		return 0, false
 	}
 	if r.rows == nil {
@@ -569,7 +573,8 @@ func (c *Controller) claudeReplayHook(childID string, gen uint64) func(string) {
 func (c *Controller) claudeResetHook(childID string, gen uint64) func(string, string) bool {
 	return func(deliveryUUID, oldSession string) bool {
 		snap, ok := c.st.Get(childID)
-		if !ok || (snap.SessionID != "" && snap.SessionID != oldSession) {
+		_, ending := c.sessionIDEnded.Load(childID)
+		if !ok || ending || snap.SessionID == "" || snap.SessionID != oldSession {
 			return false
 		}
 		rowID, _, ok := c.claudeDeliveries.takeDelivery(childID, gen, deliveryUUID, true)
@@ -762,11 +767,11 @@ func rejectsAFlag(stderr string) bool {
 // undeliveredText renders messages an interrupted claude process never took
 // into a request as ONE prompt body, so the resumed child answers them in one
 // API call. Each message keeps its own marker: they were separate sends, and
-// the agent should not read them as one paragraph the user wrote.
+// neither authorship nor request membership is inferred from the recovery.
 func undeliveredText(msgs []undelivered) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Your previous turn was interrupted before you saw the %s below. "+
-		"The user sent them while you were working. They are separate messages, oldest first.\n",
+	fmt.Fprintf(&b, "These %s were not confirmed in a request before your previous turn was interrupted. "+
+		"These are separate messages, oldest first.\n",
 		pluralise(len(msgs), "message"))
 	for i, m := range msgs {
 		fmt.Fprintf(&b, "\n[message %d of %d", i+1, len(msgs))

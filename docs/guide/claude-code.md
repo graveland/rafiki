@@ -127,3 +127,12 @@ including a three-second timeout, a Git command emitting more than 64 KiB
 on either stdout or stderr, or gathered project facts exceeding the render
 limits (for example, more than 1,024 remotes). The hook adds only the
 rendered text to the prompt, not Git output or CLI diagnostics.
+
+### Managed `/clear` compatibility
+
+Before enabling `/clear` on an executor or daemon host, verify its headless
+Claude Code build against the [stream-json clear contract](../reference/control-protocol.md#slash-commands-in-a-prompt).
+Replay-echo support alone is insufficient. Use a text-only prompt after the
+session is established. Let the command settle before restarts or aborts; when
+Claude changes its session without the required witness, rafiki stops the
+child rather than adopting the unconfirmed session.

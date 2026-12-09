@@ -26,7 +26,7 @@ type clearMarker interface {
 // handleSlashCommand classifies in. handled is true when the command was
 // fully executed here (nothing is queued; the returned id is empty). When
 // handled is false and err is nil the caller continues with the normal
-// persist-and-deliver path; the command's side effects are already done.
+// persist-and-deliver path.
 func (c *Controller) handleSlashCommand(ctx context.Context, in inbox.Inbound) (handled bool, err error) {
 	if in.Mode != inbox.ModePrompt {
 		return false, nil
@@ -47,20 +47,8 @@ func (c *Controller) handleSlashCommand(ctx context.Context, in inbox.Inbound) (
 		_, err := c.Kill(ctx, in.ChildID, 5*time.Second, 5*time.Second)
 		return true, err
 	case slashcmd.Clear:
-		if snap.Kind != protocol.KindClaude {
-			// A fundi engine owns its history and moves its own horizon when the
-			// prompt reaches it (pkg/fundi Engine.runSlash); there is no session
-			// id to adopt and no capture boundary to flag.
-			return false, nil
-		}
-		// Preserve the capture boundary before forwarding: the next request
-		// may reach the proxy before this process drains Claude stdout. This
-		// flag does not authorize a session change or complete the command.
-		if c.clearMarker != nil {
-			if err := c.clearMarker.MarkClearPending(ctx, in.ChildID); err != nil {
-				return false, err
-			}
-		}
+		// Claude's delivery path validates and stages the capture marker;
+		// fundi's engine owns its own clear boundary.
 		return false, nil
 	case slashcmd.Model:
 		return true, c.switchClaudeModel(ctx, snap, args)

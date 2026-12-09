@@ -43,7 +43,7 @@ func TestLifecycleStartupNoticeThroughActivation(t *testing.T) {
 				snap, _ := c.st.Get(id)
 				base = &snap
 			}
-			_, err = c.activateLiveChild(id, ch, fakePiBin(t), protocol.SpawnRequest{Kind: protocol.KindClaude}, base, true, "", "")
+			_, err = c.activateLiveChild(id, ch, fakePiBin(t), protocol.SpawnRequest{Kind: protocol.KindClaude}, base, true, "", "", nil)
 			ck.NoError(err)
 			clk.Advance(6 * time.Second)
 			if mode == "ready" {
@@ -79,7 +79,7 @@ func TestLifecycleWorkerSilenceFollowsRealProgressAndBudget(t *testing.T) {
 	ck.NoError(err)
 	c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindFundi, NotifyPolicy: protocol.NotifyResult, Labels: map[string]string{childstore.LabelParent: parent}, Status: protocol.StatusSpawning, StartedAt: time.Now()})
 	c.cm.Add(id, ch)
-	_, err = c.activateLiveChild(id, ch, fakePiBin(t), protocol.SpawnRequest{Kind: protocol.KindFundi}, nil, true, "", "")
+	_, err = c.activateLiveChild(id, ch, fakePiBin(t), protocol.SpawnRequest{Kind: protocol.KindFundi}, nil, true, "", "", nil)
 	ck.NoError(err)
 	ck.NoError(ch.Send([]byte(`__emit_event:{"type":"agent_start"}`)))
 	ck.Eventually(time.Second, "working spell armed", func() error {
@@ -216,7 +216,7 @@ func TestLifecycleWorkerSilenceFollowsRealProgressAndBudget(t *testing.T) {
 	replacement, err := child.Spawn(ctx, spec)
 	ck.NoError(err)
 	base, _ := c.st.Get(id)
-	_, err = c.activateLiveChild(id, replacement, fakePiBin(t), protocol.SpawnRequest{}, &base, true, "", "")
+	_, err = c.activateLiveChild(id, replacement, fakePiBin(t), protocol.SpawnRequest{}, &base, true, "", "", nil)
 	ck.NoError(err)
 	ck.NoError(replacement.Send([]byte(`__emit_event:{"type":"agent_start"}`)))
 	ck.Eventually(time.Second, "replacement spell", func() error {
@@ -315,7 +315,7 @@ func TestLifecycleWorkerSilenceRetriesOnlyCurrentObservation(t *testing.T) {
 			ck.NoError(err)
 			c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindFundi, NotifyPolicy: protocol.NotifyResult, Labels: map[string]string{childstore.LabelParent: parent}, Status: protocol.StatusSpawning, StartedAt: time.Now()})
 			c.cm.Add(id, ch)
-			_, err = c.activateLiveChild(id, ch, fakePiBin(t), protocol.SpawnRequest{Kind: protocol.KindFundi}, nil, true, "", "")
+			_, err = c.activateLiveChild(id, ch, fakePiBin(t), protocol.SpawnRequest{Kind: protocol.KindFundi}, nil, true, "", "", nil)
 			ck.NoError(err)
 			ck.False(c.observesWorkerProgress(ch), "idle child should skip progress decoding")
 			ck.NoError(ch.Send([]byte(`__emit_event:{"type":"agent_start"}`)))

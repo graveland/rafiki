@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/inbox"
@@ -21,13 +22,17 @@ import (
 // fakeClearMarker records the /clear marks it is asked to make, and can fail on
 // demand so the mark-before-arm ordering is testable.
 type fakeClearMarker struct {
-	mu    sync.Mutex
-	calls []string
-	err   error
+	mu     sync.Mutex
+	calls  []string
+	err    error
+	before func()
 }
 
 func (f *fakeClearMarker) MarkClearPending(_ context.Context, externalRef string) error {
 	f.mu.Lock()
+	if f.before != nil {
+		f.before()
+	}
 	f.calls = append(f.calls, externalRef)
 	f.mu.Unlock()
 	return f.err
@@ -71,32 +76,70 @@ func spawnFundiChild(t *testing.T, ctrl *Controller) string {
 	return res.ChildID
 }
 
-// A /clear on a claude child marks the conversation, then queues the text like any other prompt.
-func TestSlashClearOnClaudeMarksAndQueues(t *testing.T) {
-	ck := assert.NewAborting(t)
-	ctrl, rec, marker := slashFixture(t)
-	id := spawnTestChild(t, ctrl, nil)
-
-	got, err := ctrl.connectInbox().Accept(t.Context(), inbox.Inbound{ChildID: id, Mode: inbox.ModePrompt, Text: "/clear"})
-	ck.Require().NoError(err, "Accept(/clear)")
-	ck.NotEq("", got, "a /clear queues a prompt, so its row id must come back")
-
-	ck.EqDeep([]string{id}, marker.called(), "the clear marker must be called once with the child id")
-	rows := rec.accepted()
-	ck.False(len(rows) != 1 || rows[0].Mode != inbox.ModePrompt || rows[0].Text != "/clear",
-		"queued rows = %+v; want one prompt carrying /clear", rows)
+// The same test double observes that the inbox row was accepted before capture
+// is marked. The real subprocess tells us whether the frame reached Claude.
+func TestSlashClearDeliveryAdmission(t *testing.T) {
+	for _, scenario := range []string{"valid", "mark failure", "budget refusal", "attachment", "steer", "untracked", "no session", "arguments"} {
+		t.Run(scenario, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctrl, rec, marker := slashFixture(t)
+			id := spawnTestChild(t, ctrl, nil)
+			if scenario != "no session" {
+				ck.Require().NoError(ctrl.Send(id, []byte(`{"type":"prompt","message":"__claude_init:old-session"}`)))
+				awaitWithin(t, 5*time.Second, "established session", func() bool { return mustSnapshot(t, ctrl, id).SessionID == "old-session" })
+			}
+			baseline := len(rec.accepted())
+			in := inbox.Inbound{ChildID: id, Text: "/clear", Mode: inbox.ModePrompt}
+			switch scenario {
+			case "mark failure":
+				marker.err = errors.New("capture store down")
+			case "budget refusal":
+				ctrl.breaches.mark(id)
+			case "attachment":
+				in.Attachments = []inbox.Attachment{{MediaType: "image/png", Data: []byte{1}}}
+			case "steer":
+				in.Mode = inbox.ModeSteer
+			case "arguments":
+				in.Text += " extra"
+			case "untracked":
+				ctrl.claudeDeliveries.retireOutstanding(id)
+				ctrl.claudeDeliveries.endLaunch(id, mustSlashChild(t, ctrl, id))
+			}
+			if scenario == "valid" || scenario == "mark failure" {
+				marker.before = func() { ck.Eq(baseline+1, len(rec.accepted()), "commit before marker") }
+			}
+			got, err := ctrl.connectInbox().Accept(t.Context(), in)
+			if scenario != "valid" && scenario != "mark failure" {
+				ck.Require().Error(err, "unsupported clear refused before acceptance")
+				if scenario == "budget refusal" {
+					ck.Eq(protocol.ErrBudgetExhausted, controllerError(t, err).Code)
+				}
+				ck.Eq("", got)
+				ck.Eq(baseline, len(rec.accepted()))
+				ck.Empty(marker.called(), "refused clear must not mark")
+				return
+			}
+			ck.Require().NoError(err)
+			ck.NotEq("", got)
+			ck.EqDeep([]string{id}, marker.called())
+			if scenario == "valid" {
+				awaitWithin(t, 5*time.Second, "witnessed clear", func() bool { return mustSnapshot(t, ctrl, id).SessionID == "old-session-cleared" })
+			} else {
+				rows, err := rec.Pending(t.Context(), id)
+				ck.NoError(err)
+				ck.Require().Len(rows, 1, "failed marker does not forward the accepted row")
+				ck.Eq(got, rows[0].ID)
+				ck.Eq("old-session", mustSnapshot(t, ctrl, id).SessionID)
+			}
+		})
+	}
 }
 
-// A failed capture mark must queue no row.
-func TestSlashClearMarkErrorQueuesNothing(t *testing.T) {
-	ck := assert.NewAborting(t)
-	ctrl, rec, marker := slashFixture(t)
-	marker.err = errors.New("capture store down")
-	id := spawnTestChild(t, ctrl, nil)
-
-	_, err := ctrl.connectInbox().Accept(t.Context(), inbox.Inbound{ChildID: id, Mode: inbox.ModePrompt, Text: "/clear"})
-	ck.Require().Error(err, "a failed mark must surface")
-	ck.Empty(rec.accepted(), "a failed mark must queue nothing; store holds")
+func mustSlashChild(t *testing.T, c *Controller, id string) *child.Child {
+	t.Helper()
+	ch, ok := c.cm.Get(id)
+	assert.NewAborting(t).Require().True(ok)
+	return ch
 }
 
 // A fundi engine clears its own history when the prompt reaches it, so the
@@ -193,11 +236,11 @@ func TestSlashUnknownAndSteerAreOrdinaryPrompts(t *testing.T) {
 	ck.False(len(rows) != 1 || rows[0].Mode != inbox.ModePrompt || rows[0].Text != "/unknown",
 		"an unknown slash text must be queued as an ordinary prompt; got %+v", rows)
 
-	_, err = ctrl.connectInbox().Accept(t.Context(), inbox.Inbound{ChildID: id, Mode: inbox.ModeSteer, Text: "/clear"})
-	ck.Require().NoError(err, "Accept(steer /clear)")
+	_, err = ctrl.connectInbox().Accept(t.Context(), inbox.Inbound{ChildID: id, Mode: inbox.ModeSteer, Text: "/exit"})
+	ck.Require().NoError(err, "Accept(steer /exit)")
 	rows = rec.accepted()
-	ck.False(len(rows) != 2 || rows[1].Mode != inbox.ModeSteer || rows[1].Text != "/clear",
-		"a /clear sent as a steer must be queued as steer text; got %+v", rows)
+	ck.False(len(rows) != 2 || rows[1].Mode != inbox.ModeSteer || rows[1].Text != "/exit",
+		"a /exit sent as a steer must be queued as steer text; got %+v", rows)
 	ck.Empty(marker.called(), "steer text must never be interpreted as a command")
 }
 

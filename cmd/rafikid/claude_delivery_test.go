@@ -849,10 +849,9 @@ func TestClaudeClearReceiptOrders(t *testing.T) {
 			gen := h.c.installChildHooks(&spec, protocol.KindClaude)
 			var written []string
 			h.writeEcho(nil, &written, nil)
-			row := h.send(t, id, "/clear")
-			ck.Require().Len(written, 1)
-			u := written[0]
-			ck.NotEq("", u)
+			const row, u = "clear-row", "clear-input-uuid"
+			_, registered := h.c.claudeDeliveries.register(id, u, row, "/clear", nil, true)
+			ck.Require().True(registered)
 			echo := func() { spec.OnUserReplay(u) }
 			reset := func() bool { return spec.OnClaudeReset(u, old) }
 			switch order {
@@ -872,7 +871,7 @@ func TestClaudeClearReceiptOrders(t *testing.T) {
 			case "interleaved":
 				echo()
 				ordinary := h.send(t, id, "ordinary prompt")
-				spec.OnUserReplay(written[1])
+				spec.OnUserReplay(written[0])
 				spec.OnAssistantMessage("next-response")
 				ck.EqDeep([]string{row, ordinary}, receipts(h.drain()))
 				ck.Len(h.c.claudeDeliveries.accepted[id], 1)

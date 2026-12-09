@@ -16,6 +16,8 @@ import (
 
 	"connectrpc.com/connect"
 
+	"go.graveland.dev/rafiki/pkg/anthropicreq"
+	"go.graveland.dev/rafiki/pkg/capture"
 	"go.graveland.dev/rafiki/pkg/eventlogdb"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
@@ -153,10 +155,10 @@ func TestSlashClearCapturedReplay(t *testing.T) {
 		t.Run(transport, func(t *testing.T) {
 			ck := assert.NewAborting(t)
 			dsn := requireExecutorDB(t)
-			capture := filepath.Join(repoRoot, "pkg/child/testdata/claude/clear_reset.jsonl")
-			_, err := os.ReadFile(capture) // include the replay in the test cache key
+			capturePath := filepath.Join(repoRoot, "pkg/child/testdata/claude/clear_reset.jsonl")
+			_, err := os.ReadFile(capturePath) // include the replay in the test cache key
 			ck.NoError(err)
-			replay := "FAKE_CLAUDE_CLEAR_CAPTURE=" + capture
+			replay := "FAKE_CLAUDE_CLEAR_CAPTURE=" + capturePath
 			env := append(noRealProviderEnv(), "RAFIKI_EXECUTORS_ENABLED=0", "CLAUDE_BINARY="+fakePiBin(t), replay)
 			root := t.TempDir()
 			if transport == "daraja" {
@@ -190,6 +192,38 @@ func TestSlashClearCapturedReplay(t *testing.T) {
 			first := waitForChildSessionID(t, client, id, "e68a8ffe-9ddf-4e60-b752-02c9bfbad3ef", 5*time.Second)
 			ck.Eq(transport == "daraja", first.GetLabels()["rafiki/executor"] != "", "prove selected transport")
 
+			pool := openPool(t, dsn)
+			defer pool.Close()
+			captures := capture.NewCaptureStore(pool)
+			conv, err := captures.EnsureConversationByExternalRef(ctx, capture.ConversationRef{OriginEntrypoint: "claude", DrivenBy: "client", ExternalRef: id})
+			ck.Require().NoError(err)
+			decompose := func(text string) string {
+				req, err := anthropicreq.Parse([]byte(`{"model":"claude","messages":[{"role":"user","content":"` + text + `"}]}`))
+				ck.Require().NoError(err)
+				turn, created, err := captures.InsertTurnIntent(ctx, capture.TurnIntent{ConversationID: conv, PrefixHash: req.PrefixHash(), Protocol: "anthropic"})
+				ck.Require().NoError(err)
+				head, err := captures.DecomposeRequest(ctx, conv, turn, created, "", req, "")
+				ck.Require().NoError(err)
+				var kind string
+				ck.Require().NoError(pool.QueryRow(ctx, `SELECT coalesce(kind, '') FROM conversations.conversation_message WHERE id=$1`, head).Scan(&kind))
+				return kind
+			}
+			pending := func() bool {
+				var marked bool
+				ck.Require().NoError(pool.QueryRow(ctx, `SELECT clear_pending FROM conversations.conversation WHERE id=$1`, conv).Scan(&marked))
+				return marked
+			}
+			decompose("prior history")
+			for _, mode := range []rafikiv1.SendMode{rafikiv1.SendMode_SEND_MODE_PROMPT, rafikiv1.SendMode_SEND_MODE_STEER} {
+				var images []*rafikiv1.ImageBlock
+				if mode == rafikiv1.SendMode_SEND_MODE_PROMPT {
+					images = append(images, peerSendImage(t))
+				}
+				ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(peerSend(ctx, client, "", id, "/clear", mode, images...)))
+				ck.False(pending(), "refusal cannot mark capture")
+			}
+			ck.NotEq("clear", decompose("after refused clear"), "no false clear root")
+			assertSlashInboxCount(t, id, "/clear", 0)
 			before = eventWatermark(t, client, id)
 			py, unavailable := findSDKPython(t)
 			var row string
@@ -216,8 +250,9 @@ print(row)
 			second := waitForChildSessionID(t, client, id, "f81aa1e1-1806-4bcf-a379-212579eb4372", 5*time.Second)
 			ck.Eq(first.GetPid(), second.GetPid(), "clear must not replace the process")
 			ck.Eq("", second.GetLabels()["rafiki/session-error"])
-			pool := openPool(t, dsn)
-			defer pool.Close()
+			ck.True(pending(), "accepted clear marked capture before forwarding")
+			ck.Eq("clear", decompose("after witnessed clear"))
+			ck.False(pending(), "root write consumes mark")
 			read := func(after int32) (statuses, receipts []string) {
 				rows, err := eventlogdb.New(pool).Read(ctx, id, after, 100)
 				ck.NoError(err)

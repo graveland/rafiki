@@ -68,6 +68,14 @@ fi
 SESSION_NAME="${FAKE_PI_SESSION_NAME:-}"
 MODEL="${FAKE_PI_MODEL:-fake/model-1}"
 
+if [ -n "$FAKE_CLAUDE_EARLY_INIT" ]; then
+  SESSION_ID="early-accepted"
+  for arg in "$@"; do
+    if [ "$arg" = "--resume" ]; then SESSION_ID="early-unwitnessed"; break; fi
+  done
+  printf '{"type":"system","subtype":"init","session_id":"%s","model":"claude-test"}\n' "$SESSION_ID"
+fi
+
 while IFS= read -r line; do
   case "$line" in
     '{"type":"get_state"'*)
@@ -117,7 +125,14 @@ while IFS= read -r line; do
         # The same order, with deterministic session ids for lightweight fakes.
         old="$SESSION_ID"
         SESSION_ID="${SESSION_ID}-cleared"
-        printf '{"type":"conversation_reset","trigger":"clear","session_id":"%s","user_message_uuid":"%s"}\n' "$old" "$uuid"
+        if [ "$FAKE_CLAUDE_BAD_CLEAR" = "no-uuid" ]; then
+          printf '{"type":"conversation_reset","trigger":"clear","session_id":"%s"}\n' "$old"
+        else
+          printf '{"type":"conversation_reset","trigger":"clear","session_id":"%s","user_message_uuid":"%s"}\n' "$old" "$uuid"
+        fi
+        if [ "$FAKE_CLAUDE_BAD_CLEAR" = "assistant" ]; then
+          printf '{"type":"assistant","session_id":"%s","message":{"content":[{"type":"text","text":"interposed"}]}}\n' "$old"
+        fi
         printf '{"type":"system","subtype":"init","session_id":"%s","model":"claude-test"}\n' "$SESSION_ID"
         printf '{"type":"result","subtype":"success","session_id":"%s","num_turns":0,"result":""}\n' "$SESSION_ID"
       fi

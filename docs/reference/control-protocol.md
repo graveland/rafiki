@@ -438,7 +438,9 @@ not in the session the resumed process loads, while its inbox row was already
 consumed on the write. The abort carries those messages across the restart and
 sends them to the resumed child as ONE prompt, oldest first, each under its own
 `[message i of n]` marker with its attachments appended in order, wrapped as
-`undelivered` (`inject.KindUndelivered`). That prompt is a new inbox row, so it
+`undelivered` (`inject.KindUndelivered`). The wrapper does not attribute the
+batch to the operator: peer messages retain their own attribution envelopes,
+and each body is preserved. That prompt is a new inbox row, so it
 gets its own receipt and a captured `UserMessage` whose `injected_kind` is
 `undelivered`; the original sends are not linked to it, and the "delivered"
 mark a client drew for them ends with the aborted turn. A carried send the
@@ -3404,7 +3406,7 @@ regardless.
 
 | command | claude | fundi | script |
 |---|---|---|---|
-| `/clear` | mark the capture boundary and queue the text as a user message | queue the text; the engine appends a `clear` root through `conv.Handle.Append` (fresh working set, no horizon), then rebuilds the system prompt from the workspace's current instruction files and skills | `InvalidArgument` |
+| `/clear` | queue a supported text-only prompt, mark capture before forwarding | queue the text; the engine appends a `clear` root through `conv.Handle.Append` (fresh working set, no horizon), then rebuilds the system prompt from the workspace's current instruction files and skills | `InvalidArgument` |
 | `/compact [text]` | forward the text as a user message | queue the text; the engine runs a manual compaction (`text` = extra summary instructions) | `InvalidArgument` |
 | `/exit` | `Kill` | `Kill` | `Kill` |
 | `/model <id>` | restart the process on `<id>` with `--resume` (same child id and session); queues nothing | `InvalidArgument` (the cockpit forks instead) | `InvalidArgument` |
@@ -3492,17 +3494,41 @@ keeps every spawn-time section) and installs the result with
 abortable like `/compact`'s summary call. A failed or aborted refresh is
 reported and keeps the previous prompt; it never fails the clear.
 
-`/clear` on a claude child marks `conversation.clear_pending` (migration 0049)
-before forwarding, so the next request can reach capture without racing stdout.
-That flag does not authorize a session change. Only a reset claimed against a
-current launch's queued clear permits the new init to replace the saved session
-id. The first matching echo or reset publishes `message_delivered` once,
-without linking the row to the next model request. If an abort carries an
-unechoed `/clear` as literal `undelivered` text, the receipt does not mean a
-clear ran. `conversation.clear_pending` can remain set until a later request
-without `previous_message_id` consumes it. If capture appends that request's
-message history while consuming the flag, it records the history under a
-`RootKindClear` root even though no `/clear` ran.
+For a managed Claude child, `/clear` must be a direct, text-only `PROMPT`
+with no arguments, to a live tracked launch with an established, confirmed
+session. Raw `STEER` and attachment shapes are refused before queueing (Claude
+encodes prompt and steer alike). Agent-credential sends remain attributed
+messages, not commands. A budget refusal does not set the capture marker.
+
+Once the row is accepted and can be enqueued to its tracked launch, the daemon
+marks `conversation.clear_pending` (migration 0049) before forwarding, so the
+next request can reach capture without racing stdout. A marker error prevents
+enqueueing and leaves the accepted inbox row pending; an accepted row ID is not
+an execution receipt. The marker grants no session authority. Only a reset
+naming that delivery UUID and the recorded old session, followed by the new
+init without an intervening main-thread assistant, permits adoption. Adoption
+is done by the stdout metadata hook, not by sampling raw startup metadata.
+The first matching echo or reset receipts the row once, without linking it to
+another model request. An echo by itself is not a reset or success.
+
+Run `/clear` only on Claude Code builds verified to emit this sequence in
+headless stream-json. The checked-in captures cover 2.1.290 and 2.1.316; they
+do not establish a version floor or support for all later/older builds.
+`--replay-user-messages` support is necessary but does not prove reset support.
+If an accepted command yields a different session without a matching witness
+(e.g. missing reset UUID, an interposed assistant, or loss of volatile delivery
+correlation at daemon restart), the daemon refuses the token and ends the
+child with `rafiki/session-error`; resume targets the last accepted token.
+There is no automatic retry into the new session. Before upgrading the daemon
+or executor, let `/clear` settle; avoid overlapping it with abort or `/model`.
+
+The capture mark, inbox commit, process write, and reset are not one
+transaction. If a marked command never runs (including a dropped write, an
+abort that carries it as literal `undelivered` text, or a harness no-op), the
+flag can still label a later predecessor-less captured request `RootKindClear`.
+A restart cannot recover a lost reset witness from that flag or safely tell
+whether to replay an ambiguous command. Inspect the child, its session-error
+label, and history before sending another clear.
 
 Because the command layer sits inside `Controller.Send`, a spawn's initial
 `prompt` is classified too: `agent_spawn` with `prompt: "/exit"` kills the child

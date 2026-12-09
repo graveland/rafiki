@@ -164,12 +164,14 @@ type Controller struct {
 
 	// sessionIDEnded holds the ids of claude children already being ended for
 	// reporting a different session id, so a second report during the same
-	// launch ends nothing twice. activateLiveChild clears the entry when the
+	// launch ends nothing twice. installChildHooks clears the entry when the
 	// child is relaunched.
 	sessionIDEnded sync.Map
 
 	// sessionIDMu serializes the store check and clear adoption.
-	sessionIDMu sync.Mutex
+	sessionIDMu       sync.Mutex
+	claudeMetaLocks   publishLocks // fence metadata callbacks against the next launch
+	claudeRecordLocks publishLocks // order snapshot reads and durable writes
 
 	// clearMarker flags a child's main conversation for capture when a /clear
 	// is accepted. Nil when there is no database (the same pool gate as
@@ -1271,7 +1273,18 @@ func (c *Controller) installChildHooks(spec *child.SpawnSpec, kind string) (clau
 		// beginLaunch retires the previous launch's outstanding deliveries
 		// before the new process exists, so the callback below and the entries
 		// a delivery registers can only ever agree on one generation.
+		unlock := c.claudeMetaLocks.lock(spec.ChildID)
 		claudeGen = c.claudeDeliveries.beginLaunch(spec.ChildID)
+		c.sessionIDEnded.Delete(spec.ChildID)
+		unlock()
+		childID, onMeta := spec.ChildID, spec.OnMeta
+		spec.OnMeta = func(md child.SnifferMetadata) {
+			unlock := c.claudeMetaLocks.lock(childID)
+			defer unlock()
+			if c.claudeDeliveries.isCurrent(childID, claudeGen) {
+				onMeta(md)
+			}
+		}
 		spec.OnUserReplay = c.claudeReplayHook(spec.ChildID, claudeGen)
 		spec.OnClaudeReset = c.claudeResetHook(spec.ChildID, claudeGen)
 		spec.OnAssistantMessage = c.claudeAssistantHook(spec.ChildID, claudeGen)
@@ -2800,6 +2813,8 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		Runner:      runner,
 	}
 	claudeGen := c.installChildHooks(&spec, req.Kind)
+	metaGate := gateClaudeMeta(&spec, claudeGen)
+	defer metaGate.finish(false)
 	if runner != nil {
 		// The agent kind's argv is parsed into RuntimeOptions above, not
 		// executed; leave PiBinary/Argv empty so nothing accidentally execs it.
@@ -3024,7 +3039,7 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// activateLiveChild (baseSnap==nil selects the Spawn-specific branch).
 	// noSession/resumeSession/forkSession are unused by that branch (req is used
 	// instead); pass zero values for clarity.
-	res, err := c.activateLiveChild(childID, ch, bin, req, nil, false, "", "")
+	res, err := c.activateLiveChild(childID, ch, bin, req, nil, false, "", "", metaGate)
 	if err != nil {
 		return res, err
 	}
@@ -3063,8 +3078,8 @@ func (c *Controller) activateLiveChild(
 	noSession bool,
 	resumeSession string,
 	forkSession string,
+	metaGate *claudeMetaGate,
 ) (protocol.SpawnResponseData, error) {
-	c.sessionIDEnded.Delete(childID)
 	if baseSnap != nil {
 		c.fleet.launch(spawnKindLabel(baseSnap.Kind))
 	} else {
@@ -3120,7 +3135,9 @@ func (c *Controller) activateLiveChild(
 		// Update the StatusSpawning session inserted before Idle() with the
 		// session metadata that is only available after pi responds.
 		_ = c.st.Update(childID, func(s *childstore.Session) {
-			s.SessionID = meta.SessionID
+			if s.Kind != protocol.KindClaude {
+				s.SessionID = meta.SessionID
+			}
 			s.SessionFile = meta.SessionFile
 			s.Provider = provider
 			s.Model = model
@@ -3173,10 +3190,16 @@ func (c *Controller) activateLiveChild(
 
 		c.syncWorkerSilence(childID, ch, ch.Status())
 		go c.monitorChild(childID, ch)
+		metaGate.finish(true)
 
+		sessionID := meta.SessionID
+		if req.Kind == protocol.KindClaude {
+			snap, _ := c.st.Get(childID)
+			sessionID = snap.SessionID
+		}
 		return protocol.SpawnResponseData{
 			ChildID:     childID,
-			SessionID:   meta.SessionID,
+			SessionID:   sessionID,
 			SessionFile: meta.SessionFile,
 			Model:       joinModel(provider, model),
 		}, nil
@@ -3243,7 +3266,7 @@ func (c *Controller) activateLiveChild(
 	// relaunch before the first turn would otherwise have no --resume token and
 	// start a brand-new conversation under the same child.
 	sessionID := meta.SessionID
-	if sessionID == "" {
+	if snap.Kind == protocol.KindClaude || sessionID == "" {
 		sessionID = snap.SessionID
 	}
 
@@ -3370,6 +3393,7 @@ func (c *Controller) activateLiveChild(
 	c.releaseVolatileSettles(childID)
 	c.syncWorkerSilence(childID, ch, ch.Status())
 	go c.monitorChild(childID, ch)
+	metaGate.finish(true)
 
 	return protocol.SpawnResponseData{
 		ChildID:     childID,
@@ -3821,6 +3845,8 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		Runner:      runner,
 	}
 	claudeGen := c.installChildHooks(&spec, req.Kind)
+	metaGate := gateClaudeMeta(&spec, claudeGen)
+	defer metaGate.finish(false)
 	if runner != nil {
 		// The agent kind's argv is parsed into RuntimeOptions above, not
 		// executed; leave PiBinary/Argv empty so nothing accidentally execs it.
@@ -3872,7 +3898,7 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	// session-continuity values, inserts it,
 	// adds to cm, persists, announces the spawn, starts monitorChild.
 	res, err := c.activateLiveChild(childID, ch, bin, protocol.SpawnRequest{}, &snap,
-		snap.NoSession, snap.SessionFile, snap.ForkSession)
+		snap.NoSession, snap.SessionFile, snap.ForkSession, metaGate)
 	if err != nil {
 		return res, err
 	}
@@ -4028,6 +4054,8 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 		Runner:   runner,
 	}
 	claudeGen := c.installChildHooks(&spec, req.Kind)
+	metaGate := gateClaudeMeta(&spec, claudeGen)
+	defer metaGate.finish(false)
 	if runner != nil {
 		// The agent kind's argv is parsed into RuntimeOptions above, not
 		// executed; leave PiBinary/Argv empty so nothing accidentally execs it.
@@ -4059,7 +4087,7 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	// start: noSession=false, resumeSession=sessionPath, forkSession=""),
 	// inserts, adds to cm, persists, announces the spawn, starts monitorChild.
 	res, err := c.activateLiveChild(childID, ch, bin, protocol.SpawnRequest{}, &snap,
-		false, sessionPath, "")
+		false, sessionPath, "", metaGate)
 	if err != nil {
 		return res, err
 	}
@@ -4863,8 +4891,7 @@ func (c *Controller) Send(childID string, frame json.RawMessage) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	// The command layer classifies BEFORE the message is persisted: /exit acts
-	// synchronously and queues nothing, while /clear and /compact do their side
-	// effects and then fall through to the normal persist-and-deliver path.
+	// synchronously and queues nothing; /clear and /compact follow the inbox path.
 	handled, err := c.handleSlashCommand(ctx, in)
 	if err != nil {
 		return err
@@ -4892,6 +4919,10 @@ func (c *Controller) sendFrame(childID string, frame json.RawMessage) error {
 	// forward abort natively to --mode rpc.
 	if isAbortFrame(frame) && c.isClaudeAbortTarget(childID) {
 		return c.handleClaudeAbort(childID)
+	}
+
+	if in, ok := inboundFromFrame(childID, frame); ok && in.Mode != inbox.ModeAbort && isClaudeClear(in.Text) && c.isClaudeAbortTarget(childID) {
+		return invalidClaudeClear("requires tracked inbox delivery")
 	}
 
 	if err := c.validateSendTarget(childID); err != nil {
@@ -5544,6 +5575,9 @@ func (c *Controller) refuseClaudeSessionIDChange(childID, held, reported, clearF
 	if snap.SessionID == reported {
 		return false
 	}
+	if _, ending := c.sessionIDEnded.Load(childID); ending {
+		return true
+	}
 	if clearFrom != "" && snap.SessionID == clearFrom {
 		_ = c.st.Update(childID, func(s *childstore.Session) { s.SessionID = reported })
 		if err := c.writeRecord(childID); err != nil {
@@ -6081,6 +6115,13 @@ func (c *Controller) noteConversationID(childID, conversationID string) {
 
 func (c *Controller) writeRecordLastStatus(childID string, lastStatus string) error {
 	snap, ok := c.st.Get(childID)
+	if ok && snap.Kind == protocol.KindClaude && !snap.Native {
+		// An older status write must not restore its stale token after an
+		// accepted init or clear. Sample AFTER taking the writer lock.
+		unlock := c.claudeRecordLocks.lock(childID)
+		defer unlock()
+		snap, ok = c.st.Get(childID)
+	}
 	if !ok {
 		return nil
 	}

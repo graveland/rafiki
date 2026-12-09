@@ -565,7 +565,9 @@ class Client:
         For user and script credentials, prompt queues, steer injects into a
         running turn, and abort cancels it (blocks ignored). For fundi or claude
         credentials, prompt and steer both deliver attributed agent messages
-        as steers, and abort is refused. ``attachments`` are extra blocks
+        as steers, and abort is refused. Claude /clear is a text-only prompt
+        for an established, tracked session; its row ID is not completion.
+        ``attachments`` are extra blocks
         beside the text, each ``{"image": {"mediaType": ..., "data": bytes}}``
         or a generated ContentBlock."""
         blocks = [_gen.event_pb.ContentBlock(index=0, text=_gen.event_pb.TextBlock(text=msg))]

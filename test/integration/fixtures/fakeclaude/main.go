@@ -119,6 +119,13 @@ func main() {
 }
 
 func run() int {
+	if dir := os.Getenv("FAKE_CLAUDE_TEST_CREDENTIAL_DIR"); dir != "" {
+		// Only the integration test's private temp dir; never observations or stdout.
+		if err := os.WriteFile(filepath.Join(dir, os.Getenv("RAFIKI_CHILD_ID")), []byte(os.Getenv("RAFIKI_MCP_TOKEN")), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, "could not write test credential")
+			return 2
+		}
+	}
 	argv := os.Args[1:]
 	replay := hasFlag(argv, replayFlag)
 	record(map[string]any{"event": "launch", "pid": os.Getpid(), "argv": argv, "replay_flag": replay})
@@ -153,6 +160,9 @@ func run() int {
 		f.model = m
 	}
 
+	if resume := flagValue(argv, "--resume"); resume != "" && os.Getenv("FAKE_CLAUDE_RESPECT_RESUME") == "1" {
+		f.sessionID = resume
+	}
 	f.replayStaleOnResume(hasFlag(argv, "--resume"))
 	f.readLineLoop()
 	<-f.done
@@ -497,6 +507,7 @@ func (f *fixture) writeAssistant(id, text string) {
 		"uuid":               newUUID(),
 		"timestamp":          time.Now().UTC().Format(time.RFC3339Nano),
 	})
+	record(map[string]any{"event": "assistant", "message_id": id, "pid": os.Getpid()})
 }
 
 func assistantMessage(id, model, text string) map[string]any {

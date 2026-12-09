@@ -363,7 +363,7 @@ wire structure before checking target scope.
 `/exit`. A queued fundi `/clear` or `/compact` that skips the summary attempt
 publishes `maintenance` then `idle` over `StreamEvents`, not model-turn events.
 An attempted fundi summary instead publishes `compacting` then `idle`.
-A queued Claude `/clear` publishes `maintenance` then `idle` on a correlated
+Claude `/clear` requires an established tracked session and a text-only prompt. A queued Claude `/clear` publishes `maintenance` then `idle` on a correlated
 reset, new session init, and empty success result. A delivery receipt alone is
 not completion. A caller's timeout does not change daemon status.
 An absent, unknown or unspecified mode in a successful response raises

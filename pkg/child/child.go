@@ -491,6 +491,9 @@ func Spawn(ctx context.Context, spec SpawnSpec) (*Child, error) {
 		c.metaMu.Unlock()
 	}
 
+	if boot := c.provider.BootstrapFrame(); boot != nil {
+		c.cmdCh <- boot
+	}
 	go c.supervise()
 	return c, nil
 }
@@ -525,18 +528,28 @@ func (c *Child) Ring() *ring.Ring { return c.ring }
 // the write happens in the supervise goroutine. Returns "backpressure" if the
 // command channel is full, or "child shutting down" if the process has exited.
 func (c *Child) Send(frame []byte) error {
+	return c.SendBeforeEnqueue(frame, nil)
+}
+
+// SendBeforeEnqueue runs before only once the frame can enter this instance's
+// queue, and does not enqueue it if before fails. The callback must be bounded
+// and must not call the Child. Success is queue acceptance, not a pipe receipt.
+func (c *Child) SendBeforeEnqueue(frame []byte, before func() error) error {
 	c.mu.Lock()
-	closed := c.closed
-	c.mu.Unlock()
-	if closed {
+	defer c.mu.Unlock()
+	if c.closed {
 		return errors.New("child shutting down")
 	}
-	select {
-	case c.cmdCh <- frame:
-		return nil
-	default:
+	if len(c.cmdCh) == cap(c.cmdCh) {
 		return errors.New("backpressure")
 	}
+	if before != nil {
+		if err := before(); err != nil {
+			return err
+		}
+	}
+	c.cmdCh <- frame
+	return nil
 }
 
 // Idle returns a channel that is closed once the kickstart get_state response
@@ -812,12 +825,9 @@ func (c *Child) supervise() {
 	go func() { defer wg.Done(); c.readStdout() }()
 	go func() { defer wg.Done(); c.readStderr() }()
 
-	// Signal that the write loop is running, then queue the provider's bootstrap
-	// frame (if any). cmdCh has capacity 16 so this never blocks.
+	// Signal that the write loop is running. Spawn queued the bootstrap
+	// before exposing the Child to any other command producer.
 	close(c.ready)
-	if boot := c.provider.BootstrapFrame(); boot != nil {
-		c.cmdCh <- boot
-	}
 
 	// Process-up readiness: a ReadyOnSpawn provider (claude) emits nothing on
 	// stdout until it is prompted, so there is no readiness signal to wait for —
