@@ -836,12 +836,6 @@ func (c *Controller) releaseInboxOnExit(childID string) {
 // dropInboxForForgotten terminates childID's queue and records it in the
 // durable event log.
 //
-// Forgetting a child is the one moment there will never be a turn to inject
-// into. It is also the only moment a row can be terminated safely: a row for a
-// forgotten child is never pending-for-a-live-child again and never terminal
-// on its own, so the retention sweep — which deletes terminal rows only —
-// could never reach it, and it would leak permanently.
-//
 // The event log is where a dropped message goes on the record: an operator
 // asking "what happened to the prompt I sent" gets an answer with an ordinal
 // rather than a log line that has already rotated away.
@@ -860,6 +854,10 @@ func (c *Controller) dropInboxForForgotten(childID, reason string) {
 		slog.Warn("inbox: drop failed", "childId", childID, "error", err)
 		return
 	}
+	c.reportInboxDrop(childID, reason, n)
+}
+
+func (c *Controller) reportInboxDrop(childID, reason string, n int) {
 	if n == 0 {
 		return
 	}
@@ -985,17 +983,52 @@ func (c *Controller) releaseVolatileSettles(id string) {
 	c.deliverOrphans(id, pending)
 }
 
-// sweepInbox deletes terminal rows older than inboxRetention. Run as a
-// self-re-arming scheduler job by startPeriodicSweeps (timers.go).
-func (c *Controller) sweepInbox() {
+// reconcileClosedInbox repairs durable tombstones without replaying the close
+// lifecycle. A registered child belongs to the normal close path. After local
+// removal, either path can win the guarded UPDATE and report the rows it
+// actually changed. A late acceptance is picked up by a subsequent pass.
+func (c *Controller) reconcileClosedInbox(ctx context.Context) error {
+	db, ok := c.inboxStore.(*inboxdb.Store)
+	if !ok {
+		return nil
+	}
+	ids, err := db.ClosedWithUndelivered(ctx, c.daemonID)
+	if err != nil {
+		return err
+	}
+	const reason = "child forgotten"
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, registered := c.st.Get(id); registered {
+			continue
+		}
+		n, err := db.DropClosed(ctx, c.daemonID, id, reason)
+		if err != nil {
+			return err
+		}
+		c.reportInboxDrop(id, reason, n)
+	}
+	return nil
+}
+
+// sweepInbox repairs closed queues and deletes terminal rows older than
+// inboxRetention. Run as a self-re-arming scheduler job by startPeriodicSweeps.
+func (c *Controller) sweepInbox(parent context.Context) {
 	if c.inbox == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
+	if err := c.reconcileClosedInbox(ctx); err != nil && parent.Err() == nil {
+		slog.Warn("inbox: closed queue reconciliation failed", "error", err)
+	}
 	n, err := c.inbox.Sweep(ctx, time.Now().Add(-inboxRetention))
 	if err != nil {
-		slog.Warn("inbox: sweep failed", "error", err)
+		if parent.Err() == nil {
+			slog.Warn("inbox: sweep failed", "error", err)
+		}
 		return
 	}
 	if n > 0 {

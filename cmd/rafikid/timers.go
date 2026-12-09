@@ -56,13 +56,13 @@ const (
 	eventRetentionSweepKey = "sweep:event-retention"
 )
 
-// startPeriodicSweeps arms the self-re-arming scheduler jobs. The memory
-// block sweep does one bounded pass at startup; budgets and inbox start after
-// one interval and event retention starts after one hour. Each job stops
+// startPeriodicSweeps arms the self-re-arming scheduler jobs. Memory blocks
+// and inbox get a bounded pass at startup; budgets start after one interval
+// and event retention starts after one hour. Each job stops
 // re-arming when the daemon context is canceled.
 func (c *Controller) startPeriodicSweeps(ctx context.Context) {
 	c.at(budgetSweepKey, c.now().Add(budgetSweepInterval), func() { c.runBudgetSweep(ctx) })
-	c.at(inboxSweepKey, c.now().Add(inboxSweepInterval), func() { c.runInboxSweep(ctx) })
+	c.at(inboxSweepKey, c.now(), func() { c.runInboxSweep(ctx) })
 	c.at(memoryBlockSweepKey, c.now(), func() { c.runMemoryBlockSweep(ctx) })
 	if c.eventSweeper != nil {
 		c.at(eventRetentionSweepKey, c.now().Add(time.Hour), func() { c.runEventRetentionSweep(ctx) })
@@ -97,7 +97,7 @@ func (c *Controller) runInboxSweep(ctx context.Context) {
 		return
 	}
 	c.at(inboxSweepKey, c.now().Add(inboxSweepInterval), func() { c.runInboxSweep(ctx) })
-	c.sweepInbox()
+	c.sweepInbox(ctx)
 }
 
 func (c *Controller) runMemoryBlockSweep(ctx context.Context) {

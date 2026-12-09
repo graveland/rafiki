@@ -123,7 +123,8 @@ The daemon fans out events to subscribers and lets them replay retained
 rows of `conversations.event_log` from a cursor. For conversational children,
 old events expire. Close prunes at most one page, and the daily sweep reduces
 the closed log to the highest ordinal, latest `turn_end` or
-`compaction_boundary`, and latest `child_closed` when present. The conversation
+`compaction_boundary`, and latest `child_closed` when present. A sweep that
+runs out of time resumes at its saved position, even after restart. The conversation
 transcript is separate. Scripts keep their full event log because it records
 their output, but CLI history and logs cannot open a closed script by child ID.
 
@@ -132,7 +133,9 @@ their output, but CLI history and logs cannot open a closed script by child ID.
 every message destined for it — a prompt, an abort, a coalesced subagent
 digest — is persisted before it's acknowledged, and retired only once the
 agent confirms it entered a turn. A daemon restart between accepting and
-delivering a message replays it rather than losing it.
+delivering a message replays it rather than losing it, unless the child has
+been closed. Startup and periodic inbox cleanup terminalize undelivered
+messages for this daemon's closed children so their bodies can age out.
 
 ## Subagents
 

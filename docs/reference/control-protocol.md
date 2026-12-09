@@ -2655,7 +2655,12 @@ socket — are swept only when the kill carries `include_descendants`, the same
 rule every kind follows. Without it a surviving worker keeps its budget fence,
 stays visible in `rafiki list`, and can be killed by name; its settle fragment
 becomes a pending row in the dead parent's inbox (the inbox is dropped when the
-parent is forgotten, and the retention sweep reaches terminal rows only).
+parent is forgotten). Startup and periodic inbox retention also reconcile
+undelivered rows for this daemon's durable tombstones once the child is absent
+locally. This does not replay closure or notify the parent. The same
+`inbox_dropped` diagnostic counts the rows that actually become terminal, and
+normal inbox retention then removes their bodies. Open, missing and
+foreign-owned child rows do not authorize this repair.
 
 **Restart.** A LOCALLY hosted script dies with its daemon. Recovery loads
 its still-live row as exited and settles it `failed` with the reason
@@ -4754,7 +4759,14 @@ same transaction as the tombstone. It keeps the page's highest ordinal, latest
 Keeping these page anchors protects the corresponding global anchors without
 scanning the rest of the child's history during close. The daily sweep removes
 leftover rows for closed children, including extra page anchors, and expires
-orphan rows. For unclosed conversational children, the sweep removes rows
+orphan rows. Migration 0090 creates a singleton sweep checkpoint in the
+database, without rewriting the event log. Each page commits its deletes and
+last examined key together, even on a page of retained script events. A
+later sweep resumes an interrupted pass, including after restart. The pass
+has a fixed upper key and append-time fence; at end of range the next pass
+wraps to pick up new rows, including rows behind the cursor. The down SQL
+only removes the checkpoint; it cannot recover deleted events.
+For unclosed conversational children, the sweep removes rows
 older than `[events] retention` (`RAFIKI_EVENT_RETENTION`, default `24h`). The
 sweep keeps the child's highest ordinal (append continuity), latest `turn_end`
 or `compaction_boundary` (fork fit), and latest `child_closed` (close replay).

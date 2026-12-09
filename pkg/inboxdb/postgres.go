@@ -65,6 +65,27 @@ UPDATE conversations.agent_inbox
    SET state = 'dropped', drop_reason = $2, updated_at = now()
  WHERE id = ANY($1) AND state IN ('pending', 'sent')`
 
+// An ownerless legacy row is eligible, but neither owner marker may name a
+// different daemon. Lock the child in the update so even a concurrent child
+// row replacement must preserve the closed/owned predicate to be eligible.
+const ownedClosedSQL = `c.closed_at IS NOT NULL
+ AND COALESCE(NULLIF(c.labels->>'rafiki/daemon', ''), $1) = $1
+ AND COALESCE(NULLIF(c.daemon_id, ''), $1) = $1`
+
+const closedWithUndeliveredSQL = `
+SELECT DISTINCT i.child_id FROM conversations.agent_inbox i
+ JOIN conversations.child c ON c.child_id = i.child_id
+ WHERE i.state IN ('pending', 'sent') AND ` + ownedClosedSQL
+
+const dropClosedSQL = `
+WITH closed AS MATERIALIZED (
+ SELECT c.child_id FROM conversations.child c
+  WHERE c.child_id = $2 AND ` + ownedClosedSQL + ` FOR SHARE
+)
+UPDATE conversations.agent_inbox i
+   SET state = 'dropped', drop_reason = $3, updated_at = now()
+  FROM closed WHERE i.child_id = closed.child_id AND i.state IN ('pending', 'sent')`
+
 const sweepSQL = `
 DELETE FROM conversations.agent_inbox
  WHERE state IN ('consumed', 'dropped') AND accepted_at < $1`
@@ -181,6 +202,38 @@ func (s *Store) Reject(ctx context.Context, ids []string, reason string) (int, e
 	tag, err := s.pool.Exec(ctx, rejectSQL, ids, reason)
 	if err != nil {
 		return 0, fmt.Errorf("inbox: reject: %w", err)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// ClosedWithUndelivered returns owned tombstones with remaining work. The
+// caller must skip children still registered locally so normal close can
+// announce closure first. DropClosed rechecks the durable predicates.
+func (s *Store) ClosedWithUndelivered(ctx context.Context, daemonID string) ([]string, error) {
+	rows, err := s.pool.Query(ctx, closedWithUndeliveredSQL, daemonID)
+	if err != nil {
+		return nil, fmt.Errorf("inbox: list closed queues: %w", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("inbox: scan closed queue: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("inbox: list closed queues: %w", err)
+	}
+	return ids, nil
+}
+
+// DropClosed terminalizes only undelivered rows of a still-owned tombstone.
+func (s *Store) DropClosed(ctx context.Context, daemonID, childID, reason string) (int, error) {
+	tag, err := s.pool.Exec(ctx, dropClosedSQL, daemonID, childID, reason)
+	if err != nil {
+		return 0, fmt.Errorf("inbox: drop closed queue: %w", err)
 	}
 	return int(tag.RowsAffected()), nil
 }

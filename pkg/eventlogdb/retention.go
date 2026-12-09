@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // The caller supplies candidate rows as eligible, with child_id, ordinal,
@@ -75,12 +76,14 @@ func PruneClosedChild(ctx context.Context, tx pgx.Tx, childID string) error {
 // seek into the primary key, so survivors and dead tuples from earlier pages
 // cannot force repeated scans of the same prefix. TIDs select delete targets
 // directly rather than letting a semi-join rescan the table for every batch.
-// The page fence excludes appends that start after the sweep begins.
+// A fixed upper key bounds the pass even if appends keep extending the log.
+// The time fence defers later appends inside that key range until the next pass.
 const sweepSQL = `
 WITH page AS MATERIALIZED (
  SELECT child_id, ordinal, type, created_at, ctid AS tid
    FROM conversations.event_log
-  WHERE (child_id, ordinal) > ($1, $2) AND created_at <= $3
+  WHERE (child_id, ordinal) > ($1, $2) AND (child_id, ordinal) <= ($7, $8)
+    AND created_at <= $3
   ORDER BY child_id, ordinal LIMIT $4
 ), children AS MATERIALIZED (
  SELECT keys.child_id, found.kind, found.closed_at
@@ -101,35 +104,87 @@ SELECT COALESCE(tail.child_id, ''), COALESCE(tail.ordinal, -1), (SELECT count(*)
   FROM (SELECT 1) seed LEFT JOIN LATERAL (
         SELECT child_id, ordinal FROM page ORDER BY child_id DESC, ordinal DESC LIMIT 1) tail ON true`
 
+const lockCursorSQL = `
+SELECT generation, started_at, last_child_id, last_ordinal, end_child_id, end_ordinal
+  FROM conversations.event_retention_cursor WHERE singleton FOR UPDATE`
+
+const startPassSQL = `
+UPDATE conversations.event_retention_cursor
+   SET generation = generation + 1, started_at = statement_timestamp(),
+       last_child_id = '', last_ordinal = -1,
+       (end_child_id, end_ordinal) = (
+         SELECT COALESCE(head.child_id, ''), COALESCE(head.ordinal, -1)
+           FROM (SELECT 1) seed LEFT JOIN LATERAL (
+             SELECT child_id, ordinal FROM conversations.event_log
+              ORDER BY child_id DESC, ordinal DESC LIMIT 1) head ON true)
+ WHERE singleton
+ RETURNING generation, started_at, last_child_id, last_ordinal, end_child_id, end_ordinal`
+
 // Sweep prunes closed non-script children, expires old orphans and, unless
 // cutoff is zero, expires old events for unclosed non-script children. It
 // preserves known scripts' complete history and other known children's head,
 // latest fork-fit witness and latest close. With a zero cutoff orphan expiry
-// uses DefaultRetention. Each page commits separately, and a failure returns
-// the count from successful pages.
+// uses DefaultRetention. Each page commits its deletions and checkpoint
+// together. A new invocation resumes an interrupted pass; reaching EOF
+// makes the following invocation wrap to the beginning.
 func (s *Store) Sweep(ctx context.Context, cutoff time.Time, batch int) (int64, error) {
 	if batch <= 0 {
 		return 0, errors.New("eventlog: sweep batch must be positive")
 	}
-	var started time.Time
-	if err := s.pool.QueryRow(ctx, `SELECT statement_timestamp()`).Scan(&started); err != nil {
-		return 0, fmt.Errorf("eventlog: start sweep: %w", err)
-	}
-	sweepLive := !cutoff.IsZero()
-	if !sweepLive {
-		cutoff = started.Add(-DefaultRetention)
-	}
-	var deleted int64
-	childID, ordinal := "", int32(-1)
+	var generation, deleted int64
 	for {
-		var n int64
-		err := s.pool.QueryRow(ctx, sweepSQL, childID, ordinal, started, batch, cutoff, sweepLive).Scan(&childID, &ordinal, &n)
+		n, done, err := s.sweepPage(ctx, cutoff, batch, &generation)
 		if err != nil {
 			return deleted, fmt.Errorf("eventlog: sweep page: %w", err)
 		}
 		deleted += n
-		if ordinal == -1 {
+		if done {
 			return deleted, nil
 		}
 	}
+}
+
+func (s *Store) sweepPage(ctx context.Context, cutoff time.Time, batch int, pass *int64) (int64, bool, error) {
+	var deleted int64
+	var done bool
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var generation int64
+		var started pgtype.Timestamptz
+		var childID, endChildID string
+		var ordinal, endOrdinal int32
+		dest := []any{&generation, &started, &childID, &ordinal, &endChildID, &endOrdinal}
+		if err := tx.QueryRow(ctx, lockCursorSQL).Scan(dest...); err != nil {
+			return err
+		}
+		// Another sweeper can finish this pass between our pages. Do not start or
+		// join the next pass in the same invocation.
+		if *pass != 0 && (*pass != generation || !started.Valid) {
+			done = true
+			return nil
+		}
+		if !started.Valid {
+			if err := tx.QueryRow(ctx, startPassSQL).Scan(dest...); err != nil {
+				return err
+			}
+		}
+		*pass = generation
+		// Default orphan expiry uses the database clock at the pass start.
+		sweepLive := !cutoff.IsZero()
+		if !sweepLive {
+			cutoff = started.Time.Add(-DefaultRetention)
+		}
+		if err := tx.QueryRow(ctx, sweepSQL, childID, ordinal, started.Time, batch, cutoff, sweepLive,
+			endChildID, endOrdinal).Scan(&childID, &ordinal, &deleted); err != nil {
+			return err
+		}
+		done = ordinal == -1
+		if done {
+			_, err := tx.Exec(ctx, `UPDATE conversations.event_retention_cursor SET started_at = NULL WHERE singleton`)
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE conversations.event_retention_cursor
+     SET last_child_id = $1, last_ordinal = $2 WHERE singleton`, childID, ordinal)
+		return err
+	})
+	return deleted, done, err
 }

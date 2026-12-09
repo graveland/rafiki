@@ -4,6 +4,7 @@ package eventlogdb_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -262,7 +263,7 @@ func TestSweepWholeBacklog(t *testing.T) {
 	_, err = f.pool.Exec(ctx, `ANALYZE conversations.child`)
 	ck.NoError(err)
 	const batch = 10000
-	rows, err := f.pool.Query(ctx, "EXPLAIN (COSTS OFF) "+eventlogdb.SweepSQLForTest, prefix+"100", int32(23), f.now, batch, f.now.Add(-time.Hour), true)
+	rows, err := f.pool.Query(ctx, "EXPLAIN (COSTS OFF) "+eventlogdb.SweepSQLForTest, prefix+"100", int32(23), f.now, batch, f.now.Add(-time.Hour), true, prefix+"200", int32(perChild-1))
 	ck.NoError(err)
 	var plan []string
 	for rows.Next() {
@@ -312,4 +313,80 @@ func TestSweepDoesNotChaseNewAppends(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq(int64(3), n)
 	f.checkOrdinals(id, -1, 3, 4, 5)
+}
+
+func TestSweepResumesAfterDeadlineAndWraps(t *testing.T) {
+	f := newRetentionFixture(t)
+	ck := assert.NewAborting(t)
+	ctx := t.Context()
+	prefix := "c_test_" + ulid.Make().String()
+	low, script, live, late := prefix+"0", prefix+"1", prefix+"2", prefix+"3"
+	old := f.now.Add(-48 * time.Hour)
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.child (child_id, kind, status, spawned_at)
+  VALUES ($1,'script','exited',$4), ($2,'fundi','exited',$4), ($3,'fundi','exited',$4)`, script, live, late, old)
+	ck.NoError(err)
+	_, err = f.pool.Exec(ctx, `UPDATE conversations.child SET closed_at = $2 WHERE child_id IN ($1, $3)`, script, old, late)
+	ck.NoError(err)
+	_, err = f.pool.Exec(ctx, `INSERT INTO conversations.event_log (child_id, ordinal, type, payload, created_at)
+  SELECT child_id, n, CASE WHEN n=1 THEN 'turn_end' WHEN n=2 THEN 'child_closed' ELSE 'agent_status' END, '{}', $2
+  FROM unnest($1::text[]) child_id CROSS JOIN generate_series(0,5) n`, []string{script, live, late}, old)
+	ck.NoError(err)
+
+	// Force the next deletable page to exceed the run budget, only after the
+	// retained leading pages commit their progress. The in-progress page and its
+	// deletion cannot commit while the event row is locked.
+	tx, err := f.pool.Begin(ctx)
+	ck.NoError(err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, `SELECT ordinal FROM conversations.event_log WHERE child_id=$1 AND ordinal=0 FOR UPDATE`, late)
+	ck.NoError(err)
+	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	n, err := f.log.Sweep(sctx, time.Time{}, 2)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected a deadline: %v", err)
+	}
+	ck.Eq(int64(0), n)
+	var generation int64
+	var last string
+	var ordinal int32
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT generation, last_child_id, last_ordinal FROM conversations.event_retention_cursor WHERE started_at IS NOT NULL`).Scan(&generation, &last, &ordinal))
+	ck.Eq(live, last)
+	ck.Eq(int32(5), ordinal)
+	f.checkOrdinals(late, -1, 0, 1, 2, 3, 4, 5)
+	// A different connection appends while the blocked deletion transaction
+	// still holds its event lock, and both sides append past the original pass.
+	added, err := f.log.Append(ctx, late, statusEvent(late, "idle"))
+	ck.NoError(err)
+	ck.Eq(int32(6), added)
+	_, err = f.pool.Exec(ctx, `INSERT INTO conversations.event_log (child_id, ordinal, type, payload, created_at)
+  VALUES ($1,0,'agent_status','{}',$2)`, low, old)
+	ck.NoError(err)
+	ck.NoError(tx.Rollback(ctx))
+
+	// Reconnect with a fresh pool and Store, as on process restart.
+	restartedPool, err := pgxpool.NewWithConfig(ctx, f.pool.Config())
+	ck.NoError(err)
+	t.Cleanup(restartedPool.Close)
+	restarted := eventlogdb.New(restartedPool)
+	n, err = restarted.Sweep(ctx, time.Time{}, 2)
+	ck.NoError(err)
+	ck.Eq(int64(4), n)
+	f.checkOrdinals(late, -1, 1, 2, 6)
+	f.checkOrdinals(low, -1, 0)
+	var finished bool
+	var actualGeneration int64
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT generation, started_at IS NULL FROM conversations.event_retention_cursor`).Scan(&actualGeneration, &finished))
+	ck.True(finished)
+	ck.Eq(generation, actualGeneration)
+	n, err = restarted.Sweep(ctx, time.Time{}, 2)
+	ck.NoError(err)
+	ck.Eq(int64(1), n)
+	f.checkOrdinals(low, -1)
+	f.checkOrdinals(script, -1, 0, 1, 2, 3, 4, 5)
+	f.checkOrdinals(live, -1, 0, 1, 2, 3, 4, 5)
+	f.checkOrdinals(late, -1, 1, 2, 6)
+	added, err = restarted.Append(ctx, late, statusEvent(late, "idle"))
+	ck.NoError(err)
+	ck.Eq(int32(7), added)
 }

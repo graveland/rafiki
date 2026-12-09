@@ -4776,9 +4776,8 @@ func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID s
 		// The row is gone for good; free whatever observer state a late event
 		// (or a send queued before the close) re-created for it.
 		c.trace.ChildGone(s.ChildID)
-		// The other deletion path, and the one that leaks without this: a row
-		// for a child forgotten here is never pending-for-a-live-child again
-		// and never terminal, so the retention sweep can never reach it.
+		// Terminalize the queue promptly and report what was dropped. The
+		// inbox sweep reconciles owned tombstones after an interrupted close.
 		if ownedRow {
 			c.dropInboxForForgotten(s.ChildID, "child forgotten")
 			c.dropRateLimitWatch(s.ChildID)
