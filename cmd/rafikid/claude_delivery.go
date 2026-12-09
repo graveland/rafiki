@@ -394,17 +394,10 @@ func (r *claudeDeliveryRegistry) attach(ch *child.Child, gen uint64) {
 	r.insts[ch] = gen
 }
 
-// endLaunch retires the generation the DYING Child instance was launched under:
-// its pending entries go, and the child stops accepting registrations until the
-// next launch begins.
-//
-// It is the instance's generation, never "whatever is current": a client can
-// Resume a child as soon as its row reads exited, which happens near the TOP of
-// handleChildExit while this runs near the bottom — so the current generation
-// may already belong to the resumed process. When it does, this is a no-op and
-// the successor's generation (and any entries already registered under it)
-// survives; the same instance cannot be torn down twice, so a second call finds
-// nothing.
+// endLaunch retires only the current generation of this instance. Return new
+// clear diagnostic IDs to the exit handler even during abort: it reports before
+// MarkExited lets a successor start. Only ordinary messages are carried forward
+// for resend; the clear IDs in carry serve as dedupe and logging bookkeeping.
 func (r *claudeDeliveryRegistry) endLaunch(childID string, ch *child.Child) (uncertainClears []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -417,12 +410,15 @@ func (r *claudeDeliveryRegistry) endLaunch(childID string, ch *child.Child) (unc
 		return
 	}
 	out := r.outstandingLocked(childID, gen)
+	uncertainClears = out.uncertainClears
 	if r.aborting[childID] {
 		carry := r.carried[childID]
+		alreadyReported := len(carry.uncertainClears)
 		carry.merge(out)
+		// Keep the IDs for deduplication across teardowns, not for later
+		// publication by the abort RPC. Do not expose the registry slice.
+		uncertainClears = slices.Clone(carry.uncertainClears[alreadyReported:])
 		r.carried[childID] = carry
-	} else {
-		uncertainClears = out.uncertainClears
 	}
 	delete(r.gens, childID)
 	delete(r.clearReceipts, childID)
@@ -865,7 +861,7 @@ func pluralise(n int, noun string) string {
 func (c *Controller) reportInterruptedClaudeClears(childID string, rowIDs []string, reason string) {
 	for _, rowID := range rowIDs {
 		if c.stopping.Load() {
-			slog.Warn("Claude /clear execution is unknown; not replayed during daemon shutdown", "childId", childID, "messageId", rowID)
+			slog.Warn("Claude /clear execution is unknown during daemon shutdown", "childId", childID, "messageId", rowID)
 			continue
 		}
 		c.publishEvent(childID, &rafikiv1.Event{
@@ -873,7 +869,7 @@ func (c *Controller) reportInterruptedClaudeClears(childID string, rowIDs []stri
 			Ts:      timestamppb.Now(),
 			Payload: &rafikiv1.Event_Error{Error: &rafikiv1.ErrorEvent{
 				Code:    "claude_clear_outcome_unknown",
-				Message: fmt.Sprintf("Claude /clear (inbox row %s): execution is unknown after %s; the command was not replayed.", rowID, reason),
+				Message: fmt.Sprintf("Claude /clear (inbox row %s): execution is unknown after %s. The daemon did not carry it forward as model text; a pending inbox row may still be redelivered.", rowID, reason),
 			}},
 		})
 	}
@@ -886,7 +882,7 @@ func (c *Controller) cancelClaudeAbort(childID string) {
 	if len(carry.messages) == 0 && len(carry.uncertainClears) == 0 {
 		return
 	}
-	slog.Warn("cancelled Claude abort discarded carry; clear execution is unknown and commands were not replayed",
+	slog.Warn("cancelled Claude abort discarded carry; listed clear outcomes are unknown",
 		"childId", childID, "ordinaryMessages", len(carry.messages), "clearMessageIds", carry.uncertainClears)
 }
 

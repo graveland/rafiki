@@ -233,7 +233,7 @@ func assertClaudeClearRetirement(t *testing.T, pool *pgxpool.Pool, target string
 	t.Helper()
 	ck := assert.NewAborting(t)
 	reason := "abort"
-	if strings.HasPrefix(mode, "exit") {
+	if transport == "local" || strings.HasPrefix(mode, "exit") {
 		reason = "child exit"
 	} else if transport == "daraja" {
 		reason = "retirement during abort"
@@ -258,7 +258,7 @@ func assertClaudeClearRetirement(t *testing.T, pool *pgxpool.Pool, target string
 		if failure := ev.GetError(); failure.GetCode() == "claude_clear_outcome_unknown" {
 			diagnostics++
 			diagnosticOrdinal = row.Ordinal
-			ck.Eq("Claude /clear (inbox row "+clearRow+"): execution is unknown after "+reason+"; the command was not replayed.", failure.GetMessage())
+			ck.Eq("Claude /clear (inbox row "+clearRow+"): execution is unknown after "+reason+". The daemon did not carry it forward as model text; a pending inbox row may still be redelivered.", failure.GetMessage())
 		}
 	}
 	ck.Eq(1, received[opRow], "operator receipt remains exactly once")

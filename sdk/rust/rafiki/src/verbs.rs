@@ -242,6 +242,7 @@ impl Client {
     /// established, tracked session. Its row ID does not mean the command completed.
     /// If abort or child exit retires a clear without a matched reset, the child stream can report
     /// `claude_clear_outcome_unknown` without synthesizing a delivery receipt.
+    /// The command is not carried as model text, but a pending row can be redelivered.
     /// A concurrent second local Claude abort is refused while the first owns
     /// recovery.
     pub async fn send(&self, req: &pb::SendRequest) -> Result<pb::SendResponse, Error> {

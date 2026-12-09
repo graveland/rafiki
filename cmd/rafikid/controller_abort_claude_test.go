@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,8 +21,10 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/darajapb"
+	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
 	"go.graveland.dev/rafiki/pkg/darajapool"
 	"go.graveland.dev/rafiki/pkg/eventlog"
+	"go.graveland.dev/rafiki/pkg/eventlogdb"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
@@ -762,5 +766,130 @@ func TestClaudeHostedRetirementPrecedesRestartAndSuccessorDisplay(t *testing.T) 
 				ck.Len(display.Blocks, 1, "failed restart must not claim successor or clear completion")
 			}
 		})
+	}
+}
+
+func TestClaudeLocalAbortClearDiagnosticBlocksResume(t *testing.T) {
+	ck := assert.NewAborting(t)
+	pool := scratchPool(t)
+	c := newTestController(t)
+	c.daemonID = newChildID()
+	c.children = childstoredb.New(pool)
+	c.inboxStore = inboxdb.New(pool)
+	c.inbox = c.newInboxQueue(c.inboxStore)
+	log := &blockingClearAppend{Store: eventlogdb.New(pool), entered: make(chan struct{}, 1), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(log.release) })
+	defer release()
+	c.evlog = log
+	stdin := filepath.Join(t.TempDir(), "stdin.log")
+	id := spawnClaudeTestChild(t, c, loggingClaudeScript(t, stdin))
+	old := sendClaudeAbortInputs(t, c, id, stdin)
+	row, err := c.acceptAndDeliver(t.Context(), inbox.Inbound{ChildID: id, Mode: inbox.ModePrompt, Text: "/clear"})
+	ck.Require().NoError(err)
+	awaitWithin(t, 5*time.Second, "clear reached dying process", func() bool { return len(logLinesFrom(t, stdin, old.PID())) == 4 })
+	done := make(chan error, 1)
+	go func() { done <- c.handleClaudeAbort(id) }()
+	select {
+	case <-log.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("abort never attempted diagnostic append")
+	}
+	ck.NotEq(protocol.StatusExited, mustSnapshot(t, c, id).Status, "local abort diagnostic must block MarkExited")
+	if mustSnapshot(t, c, id).Status != protocol.StatusExited {
+		_, err = c.Resume(t.Context(), id, "")
+		ck.Eq(protocol.ErrNotResumable, controllerError(t, err).Code, "concurrent resume cannot start while append is blocked")
+	}
+	release()
+	select {
+	case err := <-done:
+		ck.Require().NoError(err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("abort did not finish")
+	}
+	replacement := assertClaudeReplacement(t, c, id, old, stdin)
+	got := firstClaudePromptAndInit(t, replacement, stdin)
+	assertClaudeAbortResend(t, got)
+	ck.False(strings.Contains(got, "/clear"))
+	rows, err := log.Read(t.Context(), id, -1, 100)
+	ck.Require().NoError(err)
+	diagnostic, exit, count := int32(-1), int32(-1), 0
+	for _, r := range rows {
+		ev, err := r.Decode()
+		ck.Require().NoError(err)
+		ck.NotEq(row, ev.GetMessageDelivered().GetMessageId())
+		if ev.GetError().GetCode() == "claude_clear_outcome_unknown" {
+			count++
+			diagnostic = r.Ordinal
+			ck.True(strings.Contains(ev.GetError().GetMessage(), row))
+		}
+		if ev.GetChildExited() != nil {
+			exit = r.Ordinal
+		}
+	}
+	ck.Eq(1, count)
+	ck.True(diagnostic >= 0 && diagnostic < exit, "durable diagnostic precedes exit")
+}
+
+type blockingClearAppend struct {
+	*eventlogdb.Store
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingClearAppend) Append(ctx context.Context, id string, ev *rafikiv1.Event) (int32, error) {
+	if ev.GetError().GetCode() == "claude_clear_outcome_unknown" {
+		s.entered <- struct{}{}
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	return s.Store.Append(ctx, id, ev)
+}
+
+func TestClaudeDarajaAbortDiagnosticPrecedesRestartRPC(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	pool := scratchPool(t)
+	log := eventlogdb.New(pool)
+	c.evlog = log
+	id := newChildID()
+	c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Status: protocol.StatusIdle, SessionID: "A", Labels: map[string]string{"rafiki/executor": "hosted"}})
+	type observed struct {
+		rows []eventlog.Record
+		err  error
+	}
+	atRPC := make(chan observed, 1)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "claude")
+	ck.Require().NoError(os.WriteFile(bin, []byte("#!/bin/sh\ncat >/dev/null\n"), 0o700))
+	runner := initDaraja(t, c, id, bin, dir, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == darajapbconnect.DarajaServiceRestartProcedure {
+				rows, err := log.Read(r.Context(), id, -1, 20)
+				atRPC <- observed{rows, err}
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	spec := child.SpawnSpec{ChildID: id, Cwd: dir, Runner: runner, Provider: child.ClaudeProvider{}}
+	gen := c.installChildHooks(&spec, protocol.KindClaude)
+	ch, err := child.Spawn(t.Context(), spec)
+	ck.Require().NoError(err)
+	defer func() { _, _ = ch.Shutdown(time.Second, time.Second); c.cm.Remove(id) }()
+	c.cm.Add(id, ch)
+	c.claudeDeliveries.attach(ch, gen)
+	c.claudeDeliveries.register(id, "u", "clear-row", "/clear", nil, true)
+	ck.Require().NoError(c.handleDarajaClaudeAbort(id, ch, mustSnapshot(t, c, id)))
+	select {
+	case got := <-atRPC:
+		ck.Require().NoError(got.err)
+		ck.Require().Len(got.rows, 1, "durable diagnostic must precede real Restart RPC")
+		ev, err := got.rows[0].Decode()
+		ck.Require().NoError(err)
+		ck.Eq("claude_clear_outcome_unknown", ev.GetError().GetCode())
+	default:
+		t.Fatal("actual Restart RPC was not observed")
 	}
 }

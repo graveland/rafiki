@@ -449,7 +449,9 @@ the original row once the resend is queued; otherwise the client's pending line
 for it would never resolve. A forwarded `/clear` retired without a matched
 reset is not included in an abort resend and earns no synthetic receipt. On
 abort or ordinary child exit the daemon reports `claude_clear_outcome_unknown`,
-saying execution is unknown and the command was not replayed. This can follow
+saying execution is unknown and the daemon did not carry the command forward
+as model text. If marking the row consumed failed and it remains pending,
+the inbox can still redeliver it as a command. This diagnostic can follow
 a genuine acceptance echo and does not revoke that receipt. A matched reset
 removes only its UUID candidate; a consume-mark failure can cause the same
 inbox row to be delivered again with a distinct UUID and its own reset.
@@ -3464,19 +3466,24 @@ signal the process or displace the first carry.
 Abort and `/clear` are not atomic. Hosted abort reports retired unmatched clear
 candidates **before** calling Restart so they cannot settle the replacement's
 turn display. The error describes retirement, not whether Restart succeeded.
-Hosted abort has two overlap cases:
+Local exit publishes its diagnostic before making the child resumable, even
+when the abort RPC carries ordinary messages. Hosted abort has two overlap cases:
 
 - If the old process's reset is claimed before abort snapshots session A,
   but its witnessed init B arrives afterward, the daemon can record B while
   the restart still uses A. The replacement's init reporting A can then end
   the child with `rafiki/session-error` and B still recorded.
-- If abort retires the delivery UUID before the old process emits the reset,
-  the reset cannot authorize init B. The child can end with
-  `rafiki/session-error` and A still recorded.
+- If abort retires the delivery UUID before a reset arrives from either the
+  old process or its replacement, that reset cannot authorize init B. The
+  child can end with `rafiki/session-error` and A still recorded. This can
+  interrupt in-flight work without establishing whether the clear ran.
 
 Concurrent hosted stdin is not fenced against Restart. The wrapper and host
 launch digest survive in-place restart; the pipe may have queued bytes and
-`Host.WriteStdin` snapshots a process stdin separately from Restart. A clear
+`Host.WriteStdin` snapshots a process stdin separately from Restart. Even a
+frame enqueued **before** abort can reach either the old stdin or the replacement:
+relay DATA and the unary Restart have no ordering fence. Sending `/clear`
+and then aborting can therefore fail closed as described above. A clear
 registered after the abort drains the registry can hit the dying process or
 the replacement; an unresolved candidate can be diagnosed only on a later
 retirement. Do not send while a hosted restart is in progress; this is not a

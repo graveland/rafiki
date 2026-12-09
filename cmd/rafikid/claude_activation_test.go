@@ -115,6 +115,11 @@ cat >/dev/null
 // not just the fake executable having written to its own pipe.
 func earlyInitDaraja(t *testing.T, c *Controller, id, binary, dir string) child.Runner {
 	t.Helper()
+	return initDaraja(t, c, id, binary, dir, nil)
+}
+
+func initDaraja(t *testing.T, c *Controller, id, binary, dir string, wrap func(http.Handler) http.Handler) child.Runner {
+	t.Helper()
 	ck := assert.NewAborting(t)
 	host := daraja.NewHost(daraja.HostOptions{Binary: binary, Cwd: dir, Spec: daraja.ChildSpec{Kind: daraja.KindClaude}})
 	ck.Require().NoError(host.Start())
@@ -132,6 +137,9 @@ func earlyInitDaraja(t *testing.T, c *Controller, id, binary, dir string) child.
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	_, routes := daraja.NewServer(host).Routes()
+	if wrap != nil {
+		routes = wrap(routes)
+	}
 	live := make(chan struct{}, 1)
 	stop := c.darajaPool.OnConnect(func(string) {
 		select {

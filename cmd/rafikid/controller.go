@@ -4426,7 +4426,7 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	// was minted moments ago).
 	if ch != nil {
 		for _, rowID := range c.claudeDeliveries.endLaunch(childID, ch) {
-			slog.Warn("Claude /clear execution is unknown after refused launch; not replayed", "childId", childID, "messageId", rowID)
+			slog.Warn("Claude /clear execution is unknown after refused launch", "childId", childID, "messageId", rowID)
 		}
 	} else {
 		c.claudeDeliveries.abandonLaunch(childID)
@@ -5166,7 +5166,6 @@ func (c *Controller) handleClaudeAbort(childID string) error {
 	// no --api-key); Resume uses snap.SessionID for kind == "claude".
 	lost := c.claudeDeliveries.takeCarried(childID)
 	carrying = false
-	c.reportInterruptedClaudeClears(childID, lost.uncertainClears, "abort")
 	if _, err := c.Resume(context.Background(), childID, ""); err != nil {
 		c.parkUndelivered(childID, lost.messages)
 		return fmt.Errorf("claude abort resume: %w", err)
