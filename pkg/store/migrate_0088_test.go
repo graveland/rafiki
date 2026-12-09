@@ -3,11 +3,14 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 )
@@ -108,9 +111,6 @@ func TestMigrate0088RejectsIncompatiblePrefixLookupIndex(t *testing.T) {
 		{"wrong_collation", createPrefixIndex + `(conversation_id, prefix_key COLLATE "C", created_at DESC, id DESC)` + narrowPrefixWhere},
 		{"wrong_opclass", createPrefixIndex + `(conversation_id, prefix_key text_pattern_ops, created_at DESC, id DESC)` + narrowPrefixWhere},
 		{"not_an_index", `CREATE TABLE conversations.conversation_turn_prefix_content_idx ()`},
-		// Only the disposable scratch database's superuser adjusts validity.
-		{"invalid", narrowPrefixIndex + `; UPDATE pg_index SET indisvalid=false
-			WHERE indexrelid='conversations.conversation_turn_prefix_content_idx'::regclass`},
 	} {
 		t.Run(bad.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -128,6 +128,57 @@ func TestMigrate0088RejectsIncompatiblePrefixLookupIndex(t *testing.T) {
 			assertData()
 		})
 	}
+}
+
+func TestMigrate0088ReportsInvalidPrefixLookupIndex(t *testing.T) {
+	ctx := t.Context()
+	c := assert.NewAborting(t)
+	pool := testPool(t)
+	c.NoError(migrateTo(ctx, pool, 87))
+	assertData := seedPrefixMigrationData(t, pool)
+
+	// The builder can acquire its table lock alongside ROW EXCLUSIVE and
+	// commit the catalog entry, then times out waiting for the writer before
+	// building the index. Hold that lock until CREATE returns, without sleeps
+	// or catalog writes. A separate session keeps lock_timeout off the pool.
+	writer, err := pool.Begin(ctx)
+	c.NoError(err)
+	defer func() { _ = writer.Rollback(ctx) }()
+	_, err = writer.Exec(ctx, `LOCK TABLE conversations.conversation_turn IN ROW EXCLUSIVE MODE`)
+	c.NoError(err)
+	cfg := pool.Config().ConnConfig
+	cfg.RuntimeParams["lock_timeout"] = "1s"
+	builder, err := pgx.ConnectConfig(ctx, cfg)
+	c.NoError(err)
+	defer func() { _ = builder.Close(ctx) }()
+	_, err = builder.Exec(ctx, strings.Replace(narrowPrefixIndex, "CREATE INDEX", "CREATE INDEX CONCURRENTLY", 1))
+	var buildErr *pgconn.PgError
+	c.True(errors.As(err, &buildErr), "expected CREATE INDEX CONCURRENTLY to fail with a PostgreSQL error, got %v", err)
+	c.Eq("55P03", buildErr.Code, "the concurrent build must hit lock_timeout")
+	c.NoError(writer.Rollback(ctx))
+
+	before := prefixIndexOID(t, pool)
+	c.True(before != 0, "the failed build must leave its catalog entry")
+	var valid, ready, live bool
+	c.NoError(pool.QueryRow(ctx, `SELECT indisvalid, indisready, indislive FROM pg_index WHERE indexrelid=$1`, before).
+		Scan(&valid, &ready, &live))
+	c.False(valid)
+	c.False(ready)
+	c.True(live)
+
+	err = Migrate(ctx, pool)
+	c.ErrorContains(err, "migrate 0088_prefix_lookup_index: ERROR: incompatible definition for reserved index name "+prefixLookupIndex)
+	var refusal *pgconn.PgError
+	c.True(errors.As(err, &refusal), "expected a PostgreSQL migration error, got %v", err)
+	c.Eq("P0001", refusal.Code)
+	c.StrContains(refusal.Detail, createPrefixIndex+"USING btree "+prefixLookupKeys+
+		" WHERE ((prefix_content IS NOT NULL) AND (prefix_key IS NOT NULL))")
+	c.StrContains(refusal.Detail, "indisvalid=false")
+	c.StrContains(refusal.Detail, "indisready=false")
+	c.StrContains(refusal.Detail, "indislive=true")
+	c.Eq(before, prefixIndexOID(t, pool), "refusal preserves the invalid index")
+	assertVersion87(t, pool)
+	assertData()
 }
 
 func TestMigrate0088RollsBackBroadIndexReplacement(t *testing.T) {
