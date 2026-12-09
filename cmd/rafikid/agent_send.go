@@ -82,3 +82,30 @@ func isHeaderWord(r rune) bool {
 	// Modifier letters include punctuation lookalikes (e.g. U+02D0, ː).
 	return (unicode.IsLetter(r) && !unicode.Is(unicode.Lm, r)) || unicode.IsNumber(r)
 }
+
+// indentContinuationLines prefixes two spaces to every line of s after the
+// first, leaving each line terminator exactly as it was written. The indentation
+// is written only when a continuation actually follows, so a fragment never
+// ends in whitespace that the sender did not type.
+func indentContinuationLines(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		b.WriteByte(c)
+		if i+1 >= len(s) {
+			break
+		}
+		switch c {
+		case '\n':
+			b.WriteString("  ")
+		case '\r':
+			// A CRLF's LF writes the indent for that line; a lone CR is its own
+			// line terminator and must be treated the same way.
+			if s[i+1] != '\n' {
+				b.WriteString("  ")
+			}
+		}
+	}
+	return b.String()
+}

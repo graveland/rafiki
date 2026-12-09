@@ -57,9 +57,9 @@ const (
 	KindExecutor Kind = "executor"
 	// KindScript is a script child's report to its parent.
 	KindScript Kind = "script"
-	// KindNote is a note one agent sent another through agent_note. The body
-	// names the sender, because several senders' notes to one target coalesce
-	// into a single frame at delivery.
+	// KindNote is the kind of a note an agent sent before agent messages
+	// replaced notes. Nothing writes it; it stays so stored transcripts keep
+	// rendering.
 	KindNote Kind = "note"
 	// KindBudget reports a budget breach or a raised budget.
 	KindBudget Kind = "budget"

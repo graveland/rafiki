@@ -19,24 +19,124 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
+
+// agentNoteDaemon boots the mounted send fixture with a fake local Claude.
+func agentNoteDaemon(t *testing.T, extra ...string) (*daemon, string) {
+	t.Helper()
+	dumps := t.TempDir()
+	env := append([]string{
+		"RAFIKI_EXECUTORS_ENABLED=0",
+		"CLAUDE_BINARY=" + fakeClaudeBin(t),
+		"FAKE_CLAUDE_DIR=" + dumps,
+		"RAFIKI_EVENTBUF_DEBOUNCE_MS=200",
+	}, extra...)
+	d := bootDaemonDB(t, nextDaemonID(), append(noRealProviderEnv(), env...)...)
+	t.Cleanup(func() {
+		d.stopDaemonNoRemove()
+		os.RemoveAll(d.homeDir)
+	})
+	return d, dumps
+}
+
+// agentNoteFundi spawns one fundi child AS token (a user credential, so the
+// daemon stamps the child's owner and the sender can read it) with an explicit
+// model and no fake-turns sender: the child's only way to answer is the
+// upstream its model resolves to.
+func agentNoteFundi(t *testing.T, ctx context.Context, client rafikiv1connect.ControlClient, token, name, model string) string {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	resp, err := client.Spawn(ctx, authorize(token, connect.NewRequest(&rafikiv1.SpawnRequest{
+		Cwd:       t.TempDir(),
+		Name:      name,
+		NoSession: true,
+		Kind:      protocol.KindFundi,
+		Model:     model,
+	})))
+	ck.NoError(err, "Spawn(fundi %s, model %s)", name, model)
+	ck.NotEq("", resp.Msg.GetChildId(), "spawn returned empty childId")
+	return resp.Msg.GetChildId()
+}
+
+// noteInboxRow is one inbox row addressed to a child of this test.
+type noteInboxRow struct {
+	childID string
+	source  string
+	key     string
+	state   string
+}
+
+// agentNoteInboxRows reads the inbox rows addressed to childIDs. Scoped to the
+// test's OWN children: the shared database is never reset, so a global count
+// would be meaningless.
+func agentNoteInboxRows(t *testing.T, pool *pgxpool.Pool, childIDs ...string) []noteInboxRow {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	rows, err := pool.Query(ctx, `SELECT child_id, source, coalesce_key, state
+		FROM conversations.agent_inbox
+		WHERE child_id = ANY($1)
+		ORDER BY accepted_at ASC, id ASC`, childIDs)
+	assert.NewAborting(t).NoError(err, "read agent_inbox rows for %v", childIDs)
+	defer rows.Close()
+	var out []noteInboxRow
+	for rows.Next() {
+		var r noteInboxRow
+		assert.NewAborting(t).NoError(rows.Scan(&r.childID, &r.source, &r.key, &r.state), "scan agent_inbox row")
+		out = append(out, r)
+	}
+	assert.NewAborting(t).NoError(rows.Err(), "iterate agent_inbox rows")
+	return out
+}
+
+// releaseBlockedOnce returns a func that closes the blocking fake's release
+// channel at most once. A test that fails before its own release would
+// otherwise leave the daemon's in-flight request waiting out the fake's 90s
+// fallback, and the fixture's httptest server would then spend t.Cleanup's
+// Close waiting on that same request: a fast failure would read as a hang.
+func releaseBlockedOnce(fake *blockingFakeLLM) func() {
+	var once sync.Once
+	return func() { once.Do(func() { close(fake.release) }) }
+}
+
+// agentNoteOwner reads the owner recorded on a child's row, returning "" for a
+// NULL-owner row. childOwnerUserID fails on the empty case (an owner-scope test
+// needs an owned lineage); this file needs the ownerless one as well, so it
+// reads the column itself.
+func agentNoteOwner(t *testing.T, pool *pgxpool.Pool, childID string) string {
+	t.Helper()
+	var owner *string
+	assert.NewAborting(t).NoError(pool.QueryRow(context.Background(),
+		`SELECT owner_user_id FROM conversations.child WHERE child_id = $1`, childID).Scan(&owner),
+		"read owner_user_id of child %s", childID)
+	if owner == nil {
+		return ""
+	}
+	return *owner
+}
 
 func peerSendClient(d *daemon) rafikiv1connect.ControlClient {
 	return rafikiv1connect.NewControlClient(&http.Client{Transport: epochTransport{base: http.DefaultTransport}}, d.proxyURL)
 }
 
 func peerSend(ctx context.Context, client rafikiv1connect.ControlClient, token, target, text string, mode rafikiv1.SendMode, images ...*rafikiv1.ImageBlock) error {
+	_, err := peerSendResponse(ctx, client, token, target, text, mode, images...)
+	return err
+}
+
+func peerSendResponse(ctx context.Context, client rafikiv1connect.ControlClient, token, target, text string, mode rafikiv1.SendMode, images ...*rafikiv1.ImageBlock) (*connect.Response[rafikiv1.SendResponse], error) {
 	blocks := []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: text}}}}
 	for _, image := range images {
 		blocks = append(blocks, &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_Image{Image: image}})
 	}
-	_, err := client.Send(ctx, authorize(token, connect.NewRequest(&rafikiv1.SendRequest{
+	return client.Send(ctx, authorize(token, connect.NewRequest(&rafikiv1.SendRequest{
 		ChildId: target, Mode: mode, Blocks: blocks,
 	})))
-	return err
 }
 
 func waitPeerMessage(t *testing.T, ctx context.Context, client rafikiv1connect.ControlClient, token, target, want, kind string) *rafikiv1.UserMessage {
@@ -187,7 +287,10 @@ func TestAgentSendPeerLargeMessageIsUntruncated(t *testing.T) {
 	a, credential := ownerScopedCredentialChild(t, d, dumps, token, name)
 	b := ownerScopedSpawnFundi(t, ctx, client, token, "send-large-b")
 	text := strings.Repeat("0123456789abcdef", 1280)
-	assert.NewAborting(t).NoError(peerSend(ctx, client, credential, b, text, rafikiv1.SendMode_SEND_MODE_STEER))
+	resp, err := peerSendResponse(ctx, client, credential, b, text, rafikiv1.SendMode_SEND_MODE_STEER)
+	ck := assert.NewAborting(t)
+	ck.NoError(err)
+	ck.Eq(rafikiv1.SendMode_SEND_MODE_STEER, resp.Msg.GetEffectiveMode())
 	waitPeerMessage(t, ctx, client, token, b, fmt.Sprintf("from %s (%q): %s", a, name, text), "message")
 }
 
@@ -201,7 +304,10 @@ func TestAgentSendPeerUserCredentialStaysPlain(t *testing.T) {
 	b := ownerScopedSpawnFundi(t, ctx, client, token, "send-user-b")
 	text := uniqueMarker("operator") + " operator text"
 	image := peerSendImage(t)
-	assert.NewAborting(t).NoError(peerSend(ctx, client, token, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT, image))
+	resp, err := peerSendResponse(ctx, client, token, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT, image)
+	ck := assert.NewAborting(t)
+	ck.NoError(err)
+	ck.Eq(rafikiv1.SendMode_SEND_MODE_PROMPT, resp.Msg.GetEffectiveMode())
 	assertPeerHistoryImage(t, waitPeerMessage(t, ctx, client, token, b, text, ""), image)
 }
 
@@ -343,7 +449,9 @@ func TestAgentSendPeerMidTurnTargetGetsItInTheTurn(t *testing.T) {
 	ck.Eq(int32(1), waitArrival().number)
 	text := uniqueMarker("midturn") + " add this to the ongoing turn"
 	image := peerSendImage(t)
-	ck.NoError(peerSend(ctx, client, credential, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT, image))
+	resp, err := peerSendResponse(ctx, client, credential, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT, image)
+	ck.NoError(err)
+	ck.Eq(rafikiv1.SendMode_SEND_MODE_STEER, resp.Msg.GetEffectiveMode(), "mid-turn agent PROMPT cannot be treated as a queued turn")
 	first()
 	req := waitArrival()
 	ck.Eq(int32(2), req.number)
@@ -432,6 +540,7 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 			Blocks: []*rafikiv1.ContentBlock{{Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: body}}}},
 		})))
 		c.NoError(err)
+		c.Eq(rafikiv1.SendMode_SEND_MODE_STEER, sent.Msg.GetEffectiveMode())
 		want[sent.Msg.GetMessageId()] = fmt.Sprintf("<rafiki-event source=\"message\">\nfrom %s (%q): %s\n</rafiki-event>", from.id, from.name, body)
 	}
 	c.Len(want, 2, "parent and non-ancestor peer sends must have distinct ids")
@@ -446,7 +555,19 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	stream, err := childConnectClient(t, socket).Receive(ctx, connect.NewRequest(&rafikiv1.ReceiveRequest{}))
+	script := childConnectClient(t, socket)
+	// The script as SENDER keeps PROMPT. Provision its descendant using the
+	// operator credential, then submit through the mounted per-child socket.
+	descendant, err := client.Spawn(ctx, authorize(token, connect.NewRequest(&rafikiv1.SpawnRequest{
+		ParentChildId: id, Cwd: t.TempDir(), Kind: "script",
+		Script: &rafikiv1.SpawnRequest_ScriptSpec{Repo: "local", Script: "agent_receive_probe"},
+	})))
+	c.NoError(err)
+	sent, err := peerSendResponse(ctx, script, "", descendant.Msg.GetChildId(), body, rafikiv1.SendMode_SEND_MODE_PROMPT)
+	c.NoError(err)
+	c.Eq(rafikiv1.SendMode_SEND_MODE_PROMPT, sent.Msg.GetEffectiveMode())
+
+	stream, err := script.Receive(ctx, connect.NewRequest(&rafikiv1.ReceiveRequest{}))
 	c.NoError(err)
 	defer func() { _ = stream.Close() }()
 	for stream.Receive() {
@@ -466,4 +587,22 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 		}
 	}
 	t.Fatalf("Receive ended with %d expected messages missing: %v", len(want), stream.Err())
+}
+
+func TestAgentSendPeerClaudeAbortReturnsModeWithoutRow(t *testing.T) {
+	t.Parallel()
+	d, _ := claudeDeliveryDaemon(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	client := d.control(t)
+	id := spawnClaudeChild(t, d)
+	stream := d.openEvents(t, childEventsSubject(id), nil, eventWatermark(t, client, id))
+	row := sendPromptRow(t, client, id, "establish Claude session before abort")
+	// The fixture writes system/init before echoing the first prompt.
+	stream.waitEvent(t, deliveredEvent(id, row), 30*time.Second)
+	ck := assert.NewAborting(t)
+	resp, err := peerSendResponse(ctx, client, "", id, "", rafikiv1.SendMode_SEND_MODE_ABORT)
+	ck.NoError(err)
+	ck.Eq(rafikiv1.SendMode_SEND_MODE_ABORT, resp.Msg.GetEffectiveMode())
+	ck.Eq("", resp.Msg.GetMessageId(), "Claude abort does not create an inbox row")
 }

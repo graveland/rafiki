@@ -202,6 +202,9 @@ message SendResponse {
   string message_id = 1;
   // One summary per step, in order: never a step's output, except echo.
   repeated StepSummary steps = 2;
+  // The server-resolved mode, even when no inbox row is written. Agent
+  // messages use STEER for both PROMPT and STEER requests.
+  SendMode effective_mode = 3;
 }
 
 // ─── Script children (Report / Receive / SetResult) ─────────────────────────
@@ -231,26 +234,6 @@ message ReportRequest {
 }
 
 message ReportResponse {}
-
-// Note is a non-steering message from one agent to another agent it may read:
-// a sibling under the same owner, or a descendant. It wakes an idle recipient
-// and, while the recipient is over budget, is HELD rather than refused, exactly
-// like any other daemon-pushed prompt-mode row. Child credentials only: an
-// operator already has Send. The recipient's own turn is never interrupted and
-// nothing is resumed, so a note to an exited agent is refused.
-message NoteRequest {
-  // child_id names the recipient. It must be an agent the caller may READ (its
-  // subtree, or its owner's), and never the caller itself; a foreign, unknown
-  // or ownerless-lineage target all get the same not-readable refusal. The
-  // recipient must be live.
-  string child_id = 1;
-  // text is the note body. Required after trimming surrounding whitespace (the
-  // trimmed value is what is delivered) and capped at MaxNoteBytes (4 KiB). An
-  // oversized note is refused with CodeInvalidArgument, never truncated.
-  string text = 2;
-}
-
-message NoteResponse {}
 
 // ReceiveRequest has one field, and it is a self-check, not an address: a
 // caller may only receive its own inbox.
@@ -1767,10 +1750,7 @@ service Control {
   rpc Report(ReportRequest) returns (ReportResponse);
   rpc Receive(ReceiveRequest) returns (stream ScriptMessage);
   rpc SetResult(SetResultRequest) returns (SetResultResponse);
-  // Note is a non-steering note to a readable agent of the same owner. It wakes
-  // an idle recipient, is held while the recipient is over budget, and is
-  // admitted to child credentials only. See NoteRequest.
-  rpc Note(NoteRequest) returns (NoteResponse);
+  // The former peer-message RPC and its message types are removed; use Send.
   // ─── Control-plane RPCs ─────────────────────────────────────────────────
   // The verb faces the framed protocol once served, moved over wholesale.
   rpc Resume(ResumeRequest) returns (ResumeResponse);

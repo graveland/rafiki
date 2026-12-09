@@ -331,6 +331,18 @@ close to every subscriber. Clients treat `ChildClosed` as a signal to re-list
 with `ListChildren` rather than patching one row. The TUI and web UI also
 re-list on a slow timer.
 
+#### `SendResponse.effective_mode`: the server-resolved send mode
+
+Every successful `Send` returns `effective_mode` (field 3, type `SendMode`),
+including successful Claude `ABORT` with no inbox row or `message_id`. User,
+UDS and script sends keep their requested mode. Agent `PROMPT` and `STEER`
+both return `STEER`; agent `ABORT` is refused.
+
+Clients that wait for turn settlement must use the returned mode, not the
+requested mode. Only a queued `PROMPT` warrants waiting for a new turn to
+start before observing settlement. `STEER` can join an active turn; its
+settlement semantics do not guarantee a newly idle recipient has picked it up.
+
 #### `message_delivered`: a UI acceptance receipt
 
 `message_delivered` is a durable event with one field: `message_id`, the INBOX

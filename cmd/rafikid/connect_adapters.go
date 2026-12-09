@@ -592,13 +592,6 @@ func (l connectLifecycle) Rename(ctx context.Context, childID, name string) erro
 	return l.c.Rename(ctx, childID, name)
 }
 
-// Note queues a note from the caller's own child id to a target it may read.
-// The sender is the handler's resolved caller, not a request field, and the
-// handler has already applied the read boundary.
-func (l connectLifecycle) Note(ctx context.Context, senderID, targetID, text string) error {
-	return l.c.Note(ctx, senderID, targetID, text)
-}
-
 // SetRouting is operator authority for a user credential (or the socket's nil
 // identity) and subtree authority for a per-child credential: SetChildRouting
 // bounds the target to the caller's subtree and refuses only= from a child, so

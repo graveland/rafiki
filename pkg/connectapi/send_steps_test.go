@@ -458,11 +458,12 @@ func TestSendAgentMessageBecomesSteerAndWrapped(t *testing.T) {
 			blocks := append(textBlocks("m"), &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_Image{
 				Image: &rafikiv1.ImageBlock{MediaType: "image/png", Data: png},
 			}})
-			_, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{
+			resp, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{
 				ChildId: "peer", Mode: row.wire, Blocks: blocks, Steps: []*rafikiv1.SendStep{readStep(rafikiv1.StepSite_STEP_SITE_SENDER)},
 			}))
 			ck.NoError(err)
 			ck.Eq(1, sc.calls)
+			ck.Eq(rafikiv1.SendMode_SEND_MODE_STEER, resp.Msg.GetEffectiveMode())
 			ck.Eq(row.mode, sc.mode)
 			ck.Len(sc.steps, 1)
 			ck.Eq(protocol.StepSiteSender, sc.steps[0].Where)
@@ -487,8 +488,9 @@ func TestSendProgramScopeUnchanged(t *testing.T) {
 	blocks := append(textBlocks("m"), &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_Image{
 		Image: &rafikiv1.ImageBlock{MediaType: "image/png", Data: png},
 	}})
-	_, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{ChildId: "worker", Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Blocks: blocks}))
+	resp, err := s.Send(context.Background(), connect.NewRequest(&rafikiv1.SendRequest{ChildId: "worker", Mode: rafikiv1.SendMode_SEND_MODE_PROMPT, Blocks: blocks}))
 	ck.NoError(err)
+	ck.Eq(rafikiv1.SendMode_SEND_MODE_PROMPT, resp.Msg.GetEffectiveMode())
 	ck.Eq(1, sc.calls)
 	ck.Eq(inbox.ModePrompt, acc.got.Mode)
 	ck.Eq("m", acc.got.Text)

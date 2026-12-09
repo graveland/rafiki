@@ -16,13 +16,13 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// TestEpochIsSixAndHeaderName pins the epoch value and header name: the wire
-// is epoch 6, and both the daemon and the clients key the gate on this exact
+// TestEpochIsSevenAndHeaderName pins the epoch value and header name: the wire
+// is epoch 7, and both the daemon and the clients key the gate on this exact
 // header spelling. A change here is a wire-breaking change and must be
 // deliberate.
-func TestEpochIsSixAndHeaderName(t *testing.T) {
+func TestEpochIsSevenAndHeaderName(t *testing.T) {
 	c := assert.NewAborting(t)
-	c.Eq(6, protocol.Epoch, "protocol.Epoch")
+	c.Eq(7, protocol.Epoch, "protocol.Epoch")
 	c.Eq("Rafiki-Protocol", protocol.EpochHeader, "protocol.EpochHeader")
 	c.Eq("protocol_mismatch", protocol.ErrProtocolMismatch, "protocol.ErrProtocolMismatch")
 }
