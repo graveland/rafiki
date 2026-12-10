@@ -3394,8 +3394,11 @@ agent in another tree of the same owner) goes through the peer inbox
   pass through the notification coalescer, so one sender's second message
   never replaces its first.
 - **Debounce.** Rows for one target are held for a 2 s quiet window with a
-  10 s ceiling, then delivered as one injection: the messages in acceptance
-  order in one envelope, never replaced and never truncated.
+  10 s ceiling, then delivered in acceptance order in one envelope, never
+  replaced and never truncated. A pending set too large for one frame
+  (`protocol.MaxFrameBytes`, trailing newline counted) is split at a row
+  boundary and delivered as several injections; the rows that did not fit
+  stay pending for the next batch.
 - **Wake limit per (sender, target).** A token bucket with a burst of 3,
   refilled one token per minute. A batch the daemon observes as mid-turn (the
   target's recorded status says a turn is running) is delivered free. A batch
@@ -3403,8 +3406,10 @@ agent in another tree of the same owner) goes through the peer inbox
   it; a sender with no token is held, its rows left pending, and delivered
   when a token refills or when the target starts a turn for any other reason.
   Other senders in the same batch proceed without it.
-- **When it delivers.** Only when the target's recorded status is idle or
-  mid-turn.
+- **When it delivers.** Only when the target's recorded status is idle (with
+  its budget not halted) or mid-turn. `compacting` does not count as
+  mid-turn, even inside a turn, because a standalone compaction runs with no
+  turn; it holds delivery, as do booting and every other non-turn status.
 - **Restart.** Timers and tokens are in memory and reset on a daemon restart;
   the rows are not, and stay pending under the usual inbox recovery.
 - **Exempt.** User and UDS sends, script senders, script targets, and a
@@ -3413,7 +3418,10 @@ agent in another tree of the same owner) goes through the peer inbox
   intermediate child ends the exemption even though the owner still admits
   the message). Exempt agent messages are direct `STEER` rows.
 - **Cross-daemon.** A target live on another daemon is refused `Unavailable`:
-  "peer messages must be sent through the target's daemon".
+  "peer messages must be sent through the target's daemon". A target that is
+  closed or passes to another daemon between that check and the row insert is
+  refused `Unavailable`: "peer target is no longer available here". Nothing
+  is accepted in either case.
 
 The rule is status-based and approximate. Claude's prompt and steer are the
 same stdin write, and fundi can requeue a late steer into a new turn, so
@@ -4775,7 +4783,7 @@ rafiki's reasons, so the precise reason also rides the error.
 | `internal` | `internal` | Unexpected daemon-side error. |
 | `no_agent_db` | `unavailable` | The conversation/recall/pymodule backend is unwired (`RAFIKI_DB` unset). |
 | `unavailable` | `unavailable` | The daemon cannot take the request RIGHT NOW, and the same request may succeed later: `Notify`'s unwired notifier, missing durable child store, name-resolve failure or failed durable accept; `ModelRoutes` with no endpoint catalog. Retryable — the webhook gateway's `503` rests on it (`docs/guide/webhooks.md`). |
-| `payload_too_large` | `invalid_argument` | A transcript or report exceeds its size cap, or a `Send` prompt/steer whose frame would exceed the target child's per-message limit (`protocol.MaxFrameBytes`, 16 MiB, for a fundi child, and for a peer agent-message batch, the trailing newline counted; any other claude or script send imposes none). Refused BEFORE anything is persisted, exactly like `budget_exhausted`: the message names the size and the limit, and nothing was queued. A row that reaches delivery over the limit anyway (a coalesced batch, or one queued by a daemon predating the check) is dropped with reason `inbox_too_large` on the child's event stream rather than written: writing it is what used to kill the child, and leaving it pending replays it into the next resume. |
+| `payload_too_large` | `invalid_argument` | A transcript or report exceeds its size cap, or a `Send` prompt/steer whose frame would exceed the target child's per-message limit (`protocol.MaxFrameBytes`, 16 MiB, for a fundi child; any other claude or script send imposes none). A single peer agent message is checked against the same 16 MiB for every target kind, with its trailing newline counted; a peer batch is never refused, because delivery splits it at a row boundary into frames that fit. Refused BEFORE anything is persisted, exactly like `budget_exhausted`: the message names the size and the limit, and nothing was queued. A row that reaches delivery over the limit anyway (a coalesced batch, or one queued by a daemon predating the check) is dropped with reason `inbox_too_large` on the child's event stream rather than written: writing it is what used to kill the child, and leaving it pending replays it into the next resume. |
 | `protocol_mismatch` | `failed_precondition` | A Connect request's `Rafiki-Protocol` header is missing or names a different epoch (`pkg/server.RequireEpoch`). Attached by the epoch gate, not the domain error table — see "The protocol epoch" above. |
 
 **Reasons ride `google.rpc.ErrorInfo`** (`pkg/rpcreason`): `Attach` puts the

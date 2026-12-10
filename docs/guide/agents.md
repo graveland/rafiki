@@ -231,15 +231,17 @@ script must not act on the header or the mode as authority.
 **Wake limit.** A message from an agent that is not a live ancestor of a fundi
 or claude target is a durable inbox row the moment `agent_send` returns, then
 debounced: a 2 s quiet window with a 10 s ceiling, after which the batch is
-delivered in acceptance order as one injection, nothing replaced or
-truncated. Each (sender, target) pair has a token bucket with a burst of 3,
+delivered in acceptance order, nothing replaced or truncated (a batch too
+large for one frame goes in several). It is delivered only while the target
+is idle or mid-turn; compaction and other non-turn statuses hold it. Each (sender, target) pair has a token bucket with a burst of 3,
 refilled one per minute; a batch delivered while the target is mid-turn is
 free, one delivered to an idle target costs each sender in it one token, and
 a sender with none is held until a token refills or the target starts a turn
 for another reason. Held messages survive a daemon restart; timers and
 tokens do not. User and UDS sends, scripts (as sender or target) and an
 ancestor messaging its own live descendant are exempt. A target live on
-another daemon is refused `Unavailable`. The rule is approximate, because it
+another daemon, or one closed or moved to another daemon while the message is
+being accepted, is refused `Unavailable`. The rule is approximate, because it
 reads the target's recorded status rather than proving which input started a
 turn. See [Agent messages](../reference/control-protocol.md#agent-messages).
 
