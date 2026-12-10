@@ -12,26 +12,24 @@ import (
 )
 
 const (
-	// maxGlobResults caps how many matches glob returns; beyond this a
-	// trailer reports the overflow instead of flooding the model.
-	maxGlobResults = 200
+	// maxGlobResults is how many matches Glob lists, as in Claude Code's
+	// Glob. Beyond it a trailer reports the total and how many were left out.
+	maxGlobResults = 100
 
-	// globSortPool is how many matches are collected before the mtime sort.
-	//
-	// Collecting only maxGlobResults+1 made "newest first" a lie: those are
-	// the first 201 paths in ripgrep's traversal order, so in a repo with
-	// 5000 .go files the actually-newest file was usually not among them and
-	// the tool confidently returned an arbitrary prefix sorted by mtime.
-	// Sorting a larger pool and then taking the top 200 restores the
-	// documented behaviour at bounded cost — the extra work is one stat per
-	// candidate, not a second walk.
-	globSortPool = 5000
+	// maxGlobCollect bounds how many matches are collected before the
+	// modification-time sort. The sort needs every match: ordering only the
+	// first N paths ripgrep happened to walk would present an arbitrary prefix
+	// as the oldest or newest files. The bound is far above any real result
+	// set and is stated in the output when hit.
+	maxGlobCollect = 100000
 
 	globDescription = "Find files by glob pattern (doublestar syntax: * ? [...] and ** for " +
 		"recursive matching), rooted at path, which defaults to the working directory. " +
-		"Same parameters as Claude Code's Glob, plus executor. Results are sorted by modification " +
-		"time, newest first, and capped at 200 matches. Honours .gitignore; " +
-		"hidden files are included, but .git itself is not searched."
+		"Same parameters and output format as Claude Code's Glob, plus executor. Results are " +
+		"sorted by modification time, oldest first, and capped at 100 matches with a trailer " +
+		"giving the total. Paths are relative to the working directory when inside it, " +
+		"absolute otherwise. Honours .gitignore; hidden files are included, but .git itself " +
+		"is not searched."
 )
 
 func init() { DefaultBlueprint.Register(&GlobBlueprint{}) }
@@ -117,16 +115,13 @@ func (gt *globTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 		pattern = rel
 	}
 
-	// Collect a large pool so the mtime sort is meaningful; see globSortPool.
-	paths, poolFull, err := DiscoverFiles(ctx, FileQuery{Root: base, Glob: pattern, Limit: globSortPool})
+	// Collect every match so the mtime sort is meaningful; see maxGlobCollect.
+	paths, poolFull, err := DiscoverFiles(ctx, FileQuery{Root: base, Glob: pattern, Limit: maxGlobCollect})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ToolResult{}, ctxErr
 		}
 		return ToolResult{}, fmt.Errorf("glob: invalid pattern %q: %w", in.Pattern, err)
-	}
-	if len(paths) == 0 {
-		return NewTextResult("no files matched"), nil
 	}
 
 	type entry struct {
@@ -142,28 +137,34 @@ func (gt *globTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 		}
 		entries = append(entries, entry{path: p, mtime: info.ModTime()})
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].mtime.After(entries[j].mtime) })
+	if len(entries) == 0 {
+		return NewTextResult("No files found"), nil
+	}
+	// Oldest first, as Claude Code's Glob lists them, with the path as
+	// tie-break so equal mtimes (a fresh checkout) come out in a stable order.
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].mtime.Equal(entries[j].mtime) {
+			return entries[i].mtime.Before(entries[j].mtime)
+		}
+		return entries[i].path < entries[j].path
+	})
 
-	// Cut to the reported cap after sorting, so the 200 returned really are
-	// the newest of everything found. The length guard matters because
-	// entries can be shorter than paths when a match was deleted between
-	// the walk and its stat: slicing to a larger length would panic, and
-	// slicing within a larger cap would resurrect zero-valued entries.
-	truncated := poolFull
-	if len(entries) > maxGlobResults {
-		entries = entries[:maxGlobResults]
-		truncated = true
+	total := len(entries)
+	shown := entries
+	if total > maxGlobResults {
+		shown = entries[:maxGlobResults]
 	}
-
-	var out strings.Builder
-	for _, e := range entries {
-		out.WriteString(e.path)
-		out.WriteByte('\n')
+	lines := make([]string, 0, len(shown)+1)
+	for _, e := range shown {
+		lines = append(lines, displayPath(gt.cwd, e.path))
 	}
-	if truncated {
-		fmt.Fprintf(&out, "[more matches omitted]\n")
+	switch {
+	case poolFull:
+		lines = append(lines, fmt.Sprintf("(Showing %d of at least %d matching files; the search stopped after %d files, so the order covers only those. Narrow the pattern or path to see the rest.)", len(shown), total, maxGlobCollect))
+	case total > len(shown):
+		lines = append(lines, fmt.Sprintf("(Showing %d of %d matching files; %d more are not listed. Narrow the pattern or path to see the rest.)", len(shown), total, total-len(shown)))
 	}
-	return NewTextResult(out.String()), nil
+	return NewTextResult(strings.Join(lines, "\n")), nil
 }
 
 type globInput struct {

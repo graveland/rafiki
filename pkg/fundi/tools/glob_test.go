@@ -12,7 +12,7 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-func TestGlobToolMatchesAndSortsByMtimeDescending(t *testing.T) {
+func TestGlobToolMatchesAndSortsOldestFirst(t *testing.T) {
 	c := assert.NewAborting(t)
 	dir := t.TempDir()
 	older := filepath.Join(dir, "older.go")
@@ -31,7 +31,7 @@ func TestGlobToolMatchesAndSortsByMtimeDescending(t *testing.T) {
 	out := res.Text
 	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
 	c.Len(lines, 2, "expected 2 matches, got")
-	c.False(lines[0] != newer || lines[1] != older, "expected newer-first order, got %v", lines)
+	c.Eq(older+"\n"+newer, strings.Join(lines, "\n"), "Claude Code's Glob lists the oldest match first")
 	c.NotStrContains(out, "ignored.txt", "pattern should not have matched ignored.txt")
 }
 
@@ -42,24 +42,58 @@ func TestGlobToolNoMatches(t *testing.T) {
 	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"*.nope","path":%q}`, dir)))
 	c.NoError(err)
 	out := res.Text
-	c.StrContains(out, "no", "expected a no-matches message, got")
+	c.Eq("No files found", out)
 }
 
-func TestGlobToolCapsAt200(t *testing.T) {
+func TestGlobToolCapsAt100WithTotal(t *testing.T) {
 	c := assert.NewAborting(t)
 	dir := t.TempDir()
 	for i := 0; i < 250; i++ {
 		p := filepath.Join(dir, fmt.Sprintf("f%03d.txt", i))
 		c.NoError(os.WriteFile(p, []byte("x"), 0o644))
 	}
-	tool := testGlobTool(t, "")
-	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"*.txt","path":%q}`, dir)))
+	tool := testGlobTool(t, dir)
+	res, err := tool.Execute(context.Background(), ToolInput(`{"pattern":"*.txt"}`))
 	c.NoError(err)
-	out := res.Text
-	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
-	// 200 matched paths + one "[+N more]" trailer line.
-	c.Len(lines, 201, "expected 201 output lines (200 matches + trailer), got %d", len(lines))
-	c.StrContains(lines[len(lines)-1], "more", "expected a trailer mentioning more matches, got")
+	lines := strings.Split(res.Text, "\n")
+	c.Len(lines, 101, "100 matches and the trailer")
+	c.Eq("(Showing 100 of 250 matching files; 150 more are not listed. Narrow the pattern or path to see the rest.)", lines[100])
+}
+
+// TestGlobToolCapKeepsTheOldestOfEveryMatch: the cut is made after sorting
+// every match, so the 100 listed are the oldest of all 150, not the first 100
+// in path order.
+func TestGlobToolCapKeepsTheOldestOfEveryMatch(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	base := time.Now().Add(-48 * time.Hour)
+	for i := 0; i < 150; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("f%03d.txt", i))
+		c.NoError(os.WriteFile(p, []byte("x"), 0o644))
+		// Path order is the reverse of age: f149 is the oldest.
+		ts := base.Add(time.Duration(150-i) * time.Minute)
+		c.NoError(os.Chtimes(p, ts, ts))
+	}
+	res, err := testGlobTool(t, dir).Execute(context.Background(), ToolInput(`{"pattern":"*.txt"}`))
+	c.NoError(err)
+	lines := strings.Split(res.Text, "\n")
+	c.Eq("f149.txt", lines[0])
+	c.Eq("f050.txt", lines[99])
+}
+
+// TestGlobToolTieBreaksByPath: equal modification times order by path.
+func TestGlobToolTieBreaksByPath(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	ts := time.Now().Add(-time.Hour)
+	for _, name := range []string{"c.go", "a.go", "b.go"} {
+		p := filepath.Join(dir, name)
+		c.NoError(os.WriteFile(p, []byte("x"), 0o644))
+		c.NoError(os.Chtimes(p, ts, ts))
+	}
+	res, err := testGlobTool(t, dir).Execute(context.Background(), ToolInput(`{"pattern":"*.go"}`))
+	c.NoError(err)
+	c.Eq("a.go\nb.go\nc.go", res.Text)
 }
 
 func TestGlobToolRecursivePattern(t *testing.T) {
@@ -156,7 +190,7 @@ func TestGlobToolResolvesRelativePathAgainstCwd(t *testing.T) {
 	tool := testGlobTool(t, dir)
 	res, err := tool.Execute(context.Background(), ToolInput(`{"pattern":"*.go","path":"."}`))
 	c.NoError(err)
-	c.StrContains(res.Text, filepath.Join(dir, "a.go"), "relative path \".\" should resolve against cwd and find a.go, got")
+	c.Eq("a.go", res.Text, "relative path \".\" should resolve against cwd and find a.go, printed relative to it")
 }
 
 // TestGlobToolPathDefaultsToCwd: Claude Code's Glob takes no required path.
@@ -167,7 +201,19 @@ func TestGlobToolPathDefaultsToCwd(t *testing.T) {
 	c.NoError(os.WriteFile(p, []byte("x"), 0o644))
 	res, err := testGlobTool(t, dir).Execute(context.Background(), ToolInput(`{"pattern":"*.go"}`))
 	c.NoError(err)
-	c.Eq(p+"\n", res.Text)
+	c.Eq("a.go", res.Text)
+}
+
+// TestGlobToolKeepsAbsolutePathsOutsideCwd: a match outside the working
+// directory has no relative spelling without "..", so it stays absolute.
+func TestGlobToolKeepsAbsolutePathsOutsideCwd(t *testing.T) {
+	c := assert.NewAborting(t)
+	cwd, other := t.TempDir(), t.TempDir()
+	p := filepath.Join(other, "a.go")
+	c.NoError(os.WriteFile(p, []byte("x"), 0o644))
+	res, err := testGlobTool(t, cwd).Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"*.go","path":%q}`, other)))
+	c.NoError(err)
+	c.Eq(p, res.Text)
 }
 
 func TestGlobAndGrepAreNamedLikeClaudeCode(t *testing.T) {

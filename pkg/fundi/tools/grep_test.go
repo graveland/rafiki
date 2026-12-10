@@ -20,7 +20,7 @@ func TestGrepToolFindsMatchesInPathLineTextFormat(t *testing.T) {
 	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"func Foo","path":%q}`, dir)))
 	c.NoError(err)
 	out := res.Text
-	want := fmt.Sprintf("%s:2:func Foo() {}\n", p)
+	want := fmt.Sprintf("%s:2:func Foo() {}", p)
 	c.Eq(want, out, "got")
 }
 
@@ -116,7 +116,7 @@ func TestGrepToolMaxMatchesTrailer(t *testing.T) {
 	// 3 shown occurrences on their own lines + the trailer does not itself
 	// contain the literal word "needle".
 	c.Eq(3, got, "expected 3 shown matches, got %d in %q", got, out)
-	c.StrContains(out, "more", "expected a trailer mentioning more matches, got")
+	c.StrContains(out, "[Showing results with pagination = limit: 3]", "expected the native pagination trailer, got")
 }
 
 func TestGrepToolNoMatches(t *testing.T) {
@@ -127,7 +127,7 @@ func TestGrepToolNoMatches(t *testing.T) {
 	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"zzz","path":%q}`, dir)))
 	c.NoError(err)
 	out := res.Text
-	c.StrContains(out, "no", "expected a no-matches message, got")
+	c.Eq("No matches found", out, "expected the native no-match text, got")
 }
 
 func TestGrepToolInvalidPattern(t *testing.T) {
@@ -163,7 +163,7 @@ func TestGrepToolPathDefaultsToCwd(t *testing.T) {
 	c.NoError(os.WriteFile(p, []byte("needle\n"), 0o644))
 	res, err := testGrepTool(t, dir).Execute(context.Background(), ToolInput(`{"pattern":"needle"}`))
 	c.NoError(err)
-	c.Eq(p+"\n", res.Text)
+	c.Eq("Found 1 file\na.txt", res.Text)
 }
 
 // TestGrepToolRejectsFilesystemRoot guards against a model (accidentally or
@@ -174,37 +174,40 @@ func TestGrepToolRejectsFilesystemRoot(t *testing.T) {
 	assert.NewAborting(t).Error(err, "expected an error for path \"/\"")
 }
 
-// TestGrepToolEmitsAbsolutePathsForRelativeBase: grep's output is the model's
-// input to read and edit, and both of those *reject* a relative path. A
-// relative base therefore produced "path:line:text" lines the model could not
-// feed back into any other tool. glob already absolutizes; grep must too.
-func TestGrepToolEmitsAbsolutePathsForRelativeBase(t *testing.T) {
+// TestGrepToolEmitsPathsRelativeToCwd: Claude Code's Grep prints paths
+// relative to the working directory, and read resolves a relative path against
+// the same directory, so the output feeds straight back into it.
+func TestGrepToolEmitsPathsRelativeToCwd(t *testing.T) {
 	c := assert.NewAborting(t)
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "sub")
 	c.NoError(os.MkdirAll(sub, 0o755))
-	p := filepath.Join(sub, "a.go")
-	c.NoError(os.WriteFile(p, []byte("needle\n"), 0o644))
+	c.NoError(os.WriteFile(filepath.Join(sub, "a.go"), []byte("needle\n"), 0o644))
 
 	// cwd = dir, not t.Chdir: the agent's working directory is captured at
-	// materialization, and grep must resolve the relative base against it —
-	// not against the daemon's process cwd, which t.Chdir would only pretend
-	// is the same thing.
+	// materialization, and grep must resolve the relative base against it,
+	// not against the daemon's process cwd.
 	tool := testGrepTool(t, dir)
 	res, err := tool.Execute(context.Background(), ToolInput(`{"output_mode":"content","pattern":"needle","path":"sub"}`))
 	c.NoError(err)
-	out := res.Text
+	c.Eq("sub/a.go:1:needle", res.Text)
 
-	line := strings.TrimRight(out, "\n")
-	emitted, _, ok := strings.Cut(line, ":")
-	c.True(ok, "expected a path:line:text match, got %q", out)
-	c.True(filepath.IsAbs(emitted), "grep emitted the relative path %q; read/edit reject relative paths, so the model cannot reuse it", emitted)
-
-	// The real contract: the emitted path must be directly usable by read.
 	tr := NewFileTracker()
-	if _, err := testReadTool(t, tr, "").Execute(context.Background(), ToolInput(fmt.Sprintf(`{"path":%q}`, emitted))); err != nil {
-		t.Fatalf("read rejected grep's own output %q: %v", emitted, err)
-	}
+	_, err = testReadTool(t, tr, dir).Execute(context.Background(), ToolInput(`{"path":"sub/a.go"}`))
+	c.NoError(err, "read must accept grep's own output")
+}
+
+// TestGrepToolKeepsAbsolutePathsOutsideCwd: a path that is not under the
+// working directory cannot be written relative to it without "..", so it stays
+// absolute, as in Claude Code.
+func TestGrepToolKeepsAbsolutePathsOutsideCwd(t *testing.T) {
+	c := assert.NewAborting(t)
+	cwd, other := t.TempDir(), t.TempDir()
+	p := filepath.Join(other, "a.go")
+	c.NoError(os.WriteFile(p, []byte("needle\n"), 0o644))
+	res, err := testGrepTool(t, cwd).Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"needle","path":%q}`, other)))
+	c.NoError(err)
+	c.Eq(p+":1:needle", res.Text)
 }
 
 func TestGrepToolSingleFile(t *testing.T) {
@@ -217,8 +220,7 @@ func TestGrepToolSingleFile(t *testing.T) {
 	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"func Foo","path":%q}`, p)))
 	c.NoError(err)
 	out := res.Text
-	want := fmt.Sprintf("%s:2:func Foo() {}\n", p)
-	c.Eq(want, out, "got")
+	c.Eq("2:func Foo() {}", out, "a single-file search prints line:text without the file name")
 }
 
 // TestGrepToolExcludesGitignoredFiles verifies that .gitignore is honoured
@@ -248,7 +250,7 @@ func TestGrepToolNoMatchesErrorMessage(t *testing.T) {
 	tool := testGrepTool(t, "")
 	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"needle","path":%q}`, dir)))
 	c.NoError(err, "zero matches must not be an error, got")
-	c.Eq("no matches", res.Text, "expected 'no matches', got")
+	c.Eq("No matches found", res.Text, "expected the native no-match text, got")
 }
 
 // TestGrepToolMaxMatchesHonouredWithGlob verifies max_matches works
@@ -280,7 +282,7 @@ func TestGrepSingleFileWithGlob(t *testing.T) {
 	res, err := gt.Execute(context.Background(),
 		ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"func Foo","path":%q,"glob":"*.go"}`, p)))
 	c.NoError(err)
-	c.NotStrContains(res.Text, "no matches", "glob defeated a single-file search:\n")
+	c.NotStrContains(res.Text, "No matches found", "glob defeated a single-file search:\n")
 	c.StrContains(res.Text, "func Foo", "expected the match, got:\n")
 }
 
