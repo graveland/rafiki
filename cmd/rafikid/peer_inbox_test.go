@@ -14,6 +14,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 
+	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/clock"
 	"go.graveland.dev/rafiki/pkg/connectapi"
@@ -406,75 +407,102 @@ func TestPeerFailedHandOffRetriesWithoutResend(t *testing.T) {
 	c.Empty(h.pending(t))
 }
 
+// peerRecipientKinds runs body once per recipient kind with the recipient set
+// to that kind. A claude recipient has a live launch, so its frames carry a
+// delivery uuid as in production.
+func peerRecipientKinds(t *testing.T, body func(t *testing.T, h *peerHarness, kind string)) {
+	for _, kind := range []string{protocol.KindFundi, protocol.KindClaude} {
+		t.Run(kind, func(t *testing.T) {
+			h := peerFixture(t, protocol.StatusRunning)
+			if kind == protocol.KindClaude {
+				assert.NewAborting(t).NoError(h.st.Update("recipient", func(s *childstore.Session) { s.Kind = protocol.KindClaude }))
+				spec := child.SpawnSpec{ChildID: "recipient"}
+				h.claudeDeliveries.attach(&child.Child{}, h.installChildHooks(&spec, protocol.KindClaude))
+			}
+			body(t, h, kind)
+		})
+	}
+}
+
 // A frame of exactly MaxFrameBytes including its newline is the largest
 // accepted, and it is delivered whole; one more byte is refused at accept.
 func TestPeerExactFrameBoundaryCountsTheNewline(t *testing.T) {
-	h := peerFixture(t, protocol.StatusRunning)
-	c := assert.NewAborting(t)
-	text := func(n int) string {
-		in := inbox.Inbound{ChildID: "recipient", Mode: inbox.ModeSteer, Source: inbox.PeerSource, Text: strings.Repeat("x", n)}
-		size, err := promptFrameBytes(in)
+	peerRecipientKinds(t, func(t *testing.T, h *peerHarness, kind string) {
+		c := assert.NewAborting(t)
+		text := func(n int) string {
+			in := inbox.Inbound{ChildID: "recipient", Mode: inbox.ModeSteer, Source: inbox.PeerSource, Text: strings.Repeat("x", n)}
+			size, err := promptFrameBytes(in, kind)
+			c.NoError(err)
+			return strings.Repeat("x", n+protocol.MaxFrameBytes-1-size)
+		}
+		fits := text(1024)
+		_, err := h.trySend("A", fits+"y")
+		var ce *connectapi.ControllerError
+		c.True(errors.As(err, &ce), "expected a refusal, got %v", err)
+		c.Eq(protocol.ErrPayloadTooLarge, ce.Code)
+		c.StrContains(ce.Message, "message would be 16777217 bytes")
+		c.Empty(h.pending(t), "nothing persisted")
+
+		h.send(t, "A", fits)
+		h.f.Advance(peerQuiet)
+		c.Len(h.raw, 1)
+		c.Eq(protocol.MaxFrameBytes, len(h.raw[0])+1, "frame plus newline")
+		c.Eq(fits, h.frames[0].Message)
+		if kind == protocol.KindClaude {
+			c.Len(frameDeliveryUUID(h.raw[0]), 36, "the claude frame carries its delivery uuid")
+		}
+
+		// The reader keeps exactly that frame.
+		fr := protocol.NewFrameReader(strings.NewReader(string(h.raw[0])+"\n"), protocol.MaxFrameBytes)
+		got, err := fr.ReadFrame()
 		c.NoError(err)
-		return strings.Repeat("x", n+protocol.MaxFrameBytes-1-size)
-	}
-	fits := text(1024)
-	_, err := h.trySend("A", fits+"y")
-	var ce *connectapi.ControllerError
-	c.True(errors.As(err, &ce), "expected a refusal, got %v", err)
-	c.Eq(protocol.ErrPayloadTooLarge, ce.Code)
-	c.StrContains(ce.Message, "message would be 16777217 bytes")
-	c.Empty(h.pending(t), "nothing persisted")
-
-	h.send(t, "A", fits)
-	h.f.Advance(peerQuiet)
-	c.Len(h.raw, 1)
-	c.Eq(protocol.MaxFrameBytes, len(h.raw[0])+1, "frame plus newline")
-	c.Eq(fits, h.frames[0].Message)
-
-	// The reader keeps exactly that frame.
-	fr := protocol.NewFrameReader(strings.NewReader(string(h.raw[0])+"\n"), protocol.MaxFrameBytes)
-	got, err := fr.ReadFrame()
-	c.NoError(err)
-	c.Eq(len(h.raw[0]), len(got))
+		c.Eq(len(h.raw[0]), len(got))
+	})
 }
 
 // Two rows that only fit one frame at a time are split at the row boundary,
 // each frame within the limit including its newline.
 func TestPeerBatchSplitsAtRowBoundaryWithNewline(t *testing.T) {
-	h := peerFixture(t, protocol.StatusRunning)
-	c := assert.NewAborting(t)
-	body := strings.Repeat("<", protocol.MaxFrameBytes/12)
-	h.send(t, "A", body)
-	h.send(t, "B", body+" tail")
-	h.f.Advance(peerQuiet)
-	c.EqDeep([]string{body, body + " tail"}, h.messages(), "no truncation or replacement")
-	for _, raw := range h.raw {
-		c.True(len(raw)+1 <= protocol.MaxFrameBytes)
-	}
+	peerRecipientKinds(t, func(t *testing.T, h *peerHarness, kind string) {
+		c := assert.NewAborting(t)
+		body := strings.Repeat("<", protocol.MaxFrameBytes/12)
+		h.send(t, "A", body)
+		h.send(t, "B", body+" tail")
+		h.f.Advance(peerQuiet)
+		c.EqDeep([]string{body, body + " tail"}, h.messages(), "no truncation or replacement")
+		for _, raw := range h.raw {
+			c.True(len(raw)+1 <= protocol.MaxFrameBytes)
+		}
 
-	// Two rows whose joined frame is exactly at the limit share one frame.
-	share := func(text string) int {
-		n, err := peerShare(inbox.Inbound{Text: text})
+		// Two rows whose joined frame is exactly at the limit share one frame.
+		share := func(text string) int {
+			n, err := peerShare(inbox.Inbound{Text: text})
+			c.NoError(err)
+			return n
+		}
+		overhead, err := peerFrameOverhead(kind)
 		c.NoError(err)
-		return n
-	}
-	a := strings.Repeat("a", 1024)
-	room := protocol.MaxFrameBytes - 1 - peerFrameOverhead - share(a) - 2
-	b := strings.Repeat("b", room-share("")+0)
-	c.Eq(room, share(b))
-	h.send(t, "A", a)
-	h.send(t, "B", b)
-	h.f.Advance(peerQuiet)
-	c.Len(h.raw, 3)
-	c.Eq(protocol.MaxFrameBytes, len(h.raw[2])+1)
-	c.Eq(a+"\n"+b, h.frames[2].Message)
+		a := strings.Repeat("a", 1024)
+		room := protocol.MaxFrameBytes - 1 - overhead - share(a) - 2
+		b := strings.Repeat("b", room-share(""))
+		c.Eq(room, share(b))
+		h.send(t, "A", a)
+		h.send(t, "B", b)
+		h.f.Advance(peerQuiet)
+		c.Len(h.raw, 3)
+		c.Eq(protocol.MaxFrameBytes, len(h.raw[2])+1)
+		c.Eq(a+"\n"+b, h.frames[2].Message)
 
-	// One byte more and the joined frame would fill the reader's limit
-	// without its newline: the rows go in two frames.
-	h.send(t, "A", a)
-	h.send(t, "B", b+"b")
-	h.f.Advance(peerQuiet)
-	c.EqDeep([]string{a, b + "b"}, h.messages()[3:])
+		// One byte more and the joined frame would fill the reader's limit
+		// without its newline: the rows go in two frames.
+		h.send(t, "A", a)
+		h.send(t, "B", b+"b")
+		h.f.Advance(peerQuiet)
+		c.EqDeep([]string{a, b + "b"}, h.messages()[3:])
+		for _, raw := range h.raw[3:] {
+			c.True(len(raw)+1 <= protocol.MaxFrameBytes)
+		}
+	})
 }
 
 // A large held backlog is scanned by metadata; bodies are read only for the
@@ -650,7 +678,7 @@ func TestClaudeDeliveryPeerBatchReceiptsEveryRow(t *testing.T) {
 		return row
 	}
 	deliver := func(rows ...inbox.Inbound) {
-		b, err := peerBatch("c_peer", rows)
+		b, err := peerBatch("c_peer", protocol.KindClaude, rows)
 		ck.NoError(err)
 		_, err = h.c.deliverInbox(context.Background(), b)
 		ck.NoError(err)

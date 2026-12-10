@@ -358,7 +358,7 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 		}
 		sel := &peerSelection{p: p, now: now, busy: busy, held: map[string]bool{}, contrib: map[string]bool{}}
 		delivered, remaining, err := q.DeliverPeer(ctx, id, sel.pick, func(rows []inbox.Inbound) ([]string, bool, error) {
-			b, err := peerBatch(id, rows)
+			b, err := peerBatch(id, target.Kind, rows)
 			if err != nil {
 				return nil, false, err
 			}
@@ -410,11 +410,14 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 }
 
 // peerBatch assembles rows, in acceptance order, into one steer whose frame
-// fits protocol.MaxFrameBytes including its trailing newline. Rows that do
-// not fit stay pending for the next batch.
-func peerBatch(id string, rows []inbox.Inbound) (inbox.Batch, error) {
+// for a recipient of kind fits protocol.MaxFrameBytes including its trailing
+// newline. Rows that do not fit stay pending for the next batch.
+func peerBatch(id, kind string, rows []inbox.Inbound) (inbox.Batch, error) {
 	b := inbox.Batch{ChildID: id, Mode: inbox.ModeSteer, Peer: true}
-	size := peerFrameOverhead
+	size, err := peerFrameOverhead(kind)
+	if err != nil {
+		return b, err
+	}
 	for _, r := range rows {
 		n, err := peerShare(r)
 		if err != nil {
@@ -439,16 +442,23 @@ func peerBatch(id string, rows []inbox.Inbound) (inbox.Batch, error) {
 
 // peerShare is what row r adds to a peer frame: its own one-row frame less
 // the empty frame. Rendering wraps the joined bodies once and JSON escapes
-// byte by byte, so the shares and the joins add up to the frame exactly.
+// byte by byte, so the shares and the joins add up to the frame exactly. The
+// header is the same in both frames, so the share does not depend on the
+// recipient's kind.
 func peerShare(r inbox.Inbound) (int, error) {
-	n, err := promptFrameBytes(inbox.Inbound{ChildID: r.ChildID, Mode: inbox.ModeSteer, Source: inbox.PeerSource, Text: r.Text, Attachments: r.Attachments})
-	return n - peerFrameOverhead, err
+	n, err := promptFrameBytes(inbox.Inbound{ChildID: r.ChildID, Mode: inbox.ModeSteer, Source: inbox.PeerSource, Text: r.Text, Attachments: r.Attachments}, protocol.KindFundi)
+	if err != nil {
+		return 0, err
+	}
+	empty, err := peerFrameOverhead(protocol.KindFundi)
+	return n - empty, err
 }
 
-var peerFrameOverhead = func() int {
-	n, _ := promptFrameBytes(inbox.Inbound{Mode: inbox.ModeSteer, Source: inbox.PeerSource})
-	return n
-}()
+// peerFrameOverhead is the size of an empty peer frame for a recipient of
+// kind: the envelope and that kind's header.
+func peerFrameOverhead(kind string) (int, error) {
+	return promptFrameBytes(inbox.Inbound{Mode: inbox.ModeSteer, Source: inbox.PeerSource}, kind)
+}
 
 // renderPeerMessage joins peer rows into one message envelope. Each row is
 // one the daemon wrapped itself at accept, so only its outer wrapper is

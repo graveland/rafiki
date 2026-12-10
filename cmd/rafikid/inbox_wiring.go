@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -257,11 +258,12 @@ func (c *Controller) acceptFrameLimit(in inbox.Inbound) (limit, newline int) {
 // price of not duplicating the frame's shape: a send is one human action, and
 // the payload is about to be marshalled for the inbox row anyway.
 //
-// It renders no delivery uuid: this measurement is consulted only for a runtime
-// that HAS a frame limit (childFrameLimit is fundi-only), and a fundi frame
-// carries an `id` rather than a uuid.
-func promptFrameBytes(in inbox.Inbound) (int, error) {
-	id, _ := inbox.NewID()
+// The header is the recipient kind's: a claude frame names its message with a
+// delivery uuid and carries no `id`, every other frame carries an `id`. A
+// claude frame written with no live launch omits the uuid, so this is its
+// largest shape.
+func promptFrameBytes(in inbox.Inbound, kind string) (int, error) {
+	id, uuidText := frameHeaderFor(kind)
 	frame, err := buildInjectionFrame(inbox.Batch{
 		ChildID:     in.ChildID,
 		Mode:        in.Mode,
@@ -269,11 +271,21 @@ func promptFrameBytes(in inbox.Inbound) (int, error) {
 		Peer:        in.Source == inbox.PeerSource,
 		Frags:       []string{in.Text},
 		Attachments: in.Attachments,
-	}, id, "")
+	}, id, uuidText)
 	if err != nil {
 		return 0, err
 	}
 	return len(frame), nil
+}
+
+// frameHeaderFor returns a frame id and a delivery uuid of the lengths
+// deliverInbox writes for a recipient of kind.
+func frameHeaderFor(kind string) (frameID, deliveryUUID string) {
+	if kind == protocol.KindClaude {
+		return "", uuid.Nil.String()
+	}
+	id, _ := inbox.NewID()
+	return id, ""
 }
 
 // rejectBatch retires rows the child can never be given, and says so on the
@@ -571,7 +583,8 @@ func (c *Controller) acceptAndDeliver(ctx context.Context, in inbox.Inbound) (st
 		// child. Refused up front, the sender gets a real error and nothing is
 		// persisted.
 		if limit, lf := c.acceptFrameLimit(in); limit > 0 {
-			if n, err := promptFrameBytes(in); err == nil && n+lf > limit {
+			target, _ := c.st.Get(in.ChildID)
+			if n, err := promptFrameBytes(in, target.Kind); err == nil && n+lf > limit {
 				n += lf
 				return "", &connectapi.ControllerError{
 					Code: protocol.ErrPayloadTooLarge,
