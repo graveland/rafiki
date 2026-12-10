@@ -181,3 +181,80 @@ func TestQueueDeliverSteerUpgradesFragmentsOnly(t *testing.T) {
 	c.Require().Eq(2, rec.count(), "the direct message delivers on the drain")
 	c.Eq(inbox.ModePrompt, rec.batches[1].Mode, "a direct message keeps its own mode")
 }
+
+// markSpy fails the next MarkSent when failMark is set and records every
+// MarkSent it is asked for.
+type markSpy struct {
+	*inbox.Memory
+	failMark bool
+	marked   [][]string
+}
+
+func (s *markSpy) MarkSent(ctx context.Context, ids []string) error {
+	s.marked = append(s.marked, ids)
+	if s.failMark {
+		s.failMark = false
+		return errors.New("forced failed sent transition")
+	}
+	return s.Memory.MarkSent(ctx, ids)
+}
+
+// peerHandOffWithFailedMark accepts one peer row, hands it to a launch that
+// will ack, and fails the sent mark, leaving that mark owed.
+func peerHandOffWithFailedMark(t *testing.T) (*inbox.Queue, *markSpy, string, *[][]string) {
+	t.Helper()
+	c := assert.NewAborting(t)
+	st := &markSpy{Memory: inbox.NewMemory(), failMark: true}
+	q := inbox.NewQueue(inbox.QueueConfig{Store: st})
+	ctx := context.Background()
+	id, err := q.Accept(ctx, inbox.Inbound{ChildID: "c_1", Mode: inbox.ModeSteer, Source: inbox.PeerSource, Key: "A", Text: "hi"})
+	c.NoError(err)
+	var written [][]string
+	pick := func(inbox.PeerMeta) inbox.PeerVerdict { return inbox.PeerTake }
+	deliver := func(rows []inbox.Inbound) ([]string, bool, error) {
+		var ids []string
+		for _, r := range rows {
+			ids = append(ids, r.ID)
+		}
+		written = append(written, ids)
+		return ids, true, nil
+	}
+	delivered, _, err := q.DeliverPeer(ctx, "c_1", pick, deliver)
+	c.True(delivered)
+	c.Error(err, "the sent mark failed")
+	return q, st, id, &written
+}
+
+// An exit after a failed sent mark owes that launch nothing: the next launch
+// is handed the still-pending row, and it is never moved to sent unwritten.
+func TestQueueResetDiscardsAnOwedPeerSentMark(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	q, st, id, written := peerHandOffWithFailedMark(t)
+	_, err := q.Reset(ctx, "c_1")
+	c.NoError(err)
+	pick := func(inbox.PeerMeta) inbox.PeerVerdict { return inbox.PeerTake }
+	delivered, remaining, err := q.DeliverPeer(ctx, "c_1", pick, func(rows []inbox.Inbound) ([]string, bool, error) {
+		*written = append(*written, []string{rows[0].ID})
+		return []string{rows[0].ID}, true, nil
+	})
+	c.NoError(err)
+	c.True(delivered, "the next launch is handed the row")
+	c.False(remaining)
+	c.EqDeep([][]string{{id}, {id}}, *written)
+	c.EqDeep([][]string{{id}, {id}}, st.marked, "sent only after the new launch was written to")
+}
+
+// A closed child's dropped rows are never marked sent by a later call.
+func TestQueueDropDiscardsAnOwedPeerSentMark(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	q, st, id, _ := peerHandOffWithFailedMark(t)
+	n, err := q.Drop(ctx, "c_1", "closed")
+	c.NoError(err)
+	c.Eq(1, n)
+	_, _, err = q.DeliverPeer(ctx, "c_1", func(inbox.PeerMeta) inbox.PeerVerdict { return inbox.PeerTake },
+		func([]inbox.Inbound) ([]string, bool, error) { return nil, false, errors.New("nothing to deliver") })
+	c.NoError(err)
+	c.EqDeep([][]string{{id}}, st.marked, "no owed mark is retried after the drop")
+}
