@@ -18,12 +18,12 @@ import (
 
 	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/adminpb/adminpbconnect"
-	"go.graveland.dev/rafiki/pkg/executorclient"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/projectctx"
+	"go.graveland.dev/rafiki/pkg/secrets/scrub"
 	"go.graveland.dev/rafiki/pkg/skills"
 	"go.graveland.dev/rafiki/pkg/toolmeta"
 	"go.graveland.dev/rafiki/pkg/upgradeconn"
@@ -83,6 +83,10 @@ type Pool struct {
 	// every executor connection until it is closed; see HoldJobEventsUntil. Nil
 	// (the zero value, and how a component-only pool is built) means no hold.
 	jobEventGate <-chan struct{}
+
+	// scrubber is the per-owner secret scrubber lookup installed by
+	// SetScrubber. Atomic so it can be installed after the pool is serving.
+	scrubber atomic.Pointer[ScrubberFunc]
 
 	// evicted holds ids whose owning control connection closed while the
 	// executor's handleConn was still running. Between Redeem (early) and
@@ -604,11 +608,21 @@ func (p *Pool) serve(conn *upgradeconn.Conn, a admission) {
 		p.reattach(e.ID)
 	}
 
+	client := &executorClient{
+		inner:       cl,
+		facts:       newProjectFactsClient(httpClient, "http://executor"),
+		inflight:    &inFlight{id: e.ID},
+		ownerUserID: e.OwnerUserID,
+	}
+	// Resolved per call, not captured once: a secret written after this
+	// connection was made must still be hidden from its output.
+	client.scrubLookup = func() *scrub.Scrubber { return p.scrubberFor(client.ownerUserID) }
+
 	lc := &liveConn{
 		executor:      e,
 		describe:      desc.Msg,
 		providerRelay: desc.Header().Get(providerhttp.RelayHeader) == "1",
-		client:        &executorClient{inner: cl, facts: newProjectFactsClient(httpClient, "http://executor"), inflight: &inFlight{id: e.ID}},
+		client:        client,
 		httpCli:       httpClient,
 		remoteAddr:    remote,
 		network:       conn.RemoteAddr().Network(),
@@ -1010,10 +1024,10 @@ func (c *workspaceClient) Execute(ctx context.Context, tool string, input json.R
 			if !sawNotice {
 				c.observeDispatch(ctx)
 			}
-			result = executorclient.DecodeResult(ev.Result.Content)
+			result = c.decodeResult(ev.Result)
 			observePromotedJob(ctx, tool, ev.Result, result)
 		case *executorpb.ExecuteResponse_Failed:
-			return toolmeta.Result{}, failureError(ev.Failed)
+			return toolmeta.Result{}, c.failureError(ev.Failed)
 		}
 	}
 	if err := stream.Err(); err != nil {
@@ -1329,6 +1343,14 @@ type executorClient struct {
 	// waiting. Shared by every workspaceClient built off this client, and nil
 	// for a client constructed without one (enter is nil-safe).
 	inflight *inFlight
+
+	// ownerUserID is the owner recorded on the executor row when this
+	// connection was installed, which is whose secrets its output may carry.
+	ownerUserID string
+	// scrubLookup resolves the current scrubber for ownerUserID. It is a
+	// function rather than a *scrub.Scrubber so a value written after the
+	// connection was made is covered by the very next call.
+	scrubLookup func() *scrub.Scrubber
 }
 
 func (c *executorClient) Execute(ctx context.Context, tool string, input json.RawMessage) (toolmeta.Result, error) {
@@ -1350,10 +1372,10 @@ func (c *executorClient) Execute(ctx context.Context, tool string, input json.Ra
 	for stream.Receive() {
 		switch ev := stream.Msg().Event.(type) {
 		case *executorpb.ExecuteResponse_Result:
-			result = executorclient.DecodeResult(ev.Result.Content)
+			result = c.decodeResult(ev.Result)
 			observePromotedJob(ctx, tool, ev.Result, result)
 		case *executorpb.ExecuteResponse_Failed:
-			return toolmeta.Result{}, failureError(ev.Failed)
+			return toolmeta.Result{}, c.failureError(ev.Failed)
 		}
 	}
 	if err := stream.Err(); err != nil {
@@ -1398,9 +1420,10 @@ func (c *executorClient) JobOutput(ctx context.Context, handle string, since int
 	if err != nil {
 		return tools.JobSnapshot{}, fmt.Errorf("executor job output: %w", err)
 	}
+	data, total := c.scrubJobData(string(resp.Msg.Data), resp.Msg.Total, resp.Msg.Exited)
 	return tools.JobSnapshot{
-		Data:     string(resp.Msg.Data),
-		Total:    resp.Msg.Total,
+		Data:     data,
+		Total:    total,
 		Exited:   resp.Msg.Exited,
 		ExitCode: int(resp.Msg.ExitCode),
 		Found:    resp.Msg.Found,

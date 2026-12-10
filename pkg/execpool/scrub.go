@@ -1,0 +1,105 @@
+package execpool
+
+import (
+	"go.graveland.dev/rafiki/pkg/executorclient"
+	"go.graveland.dev/rafiki/pkg/executorpb"
+	"go.graveland.dev/rafiki/pkg/secrets/scrub"
+	"go.graveland.dev/rafiki/pkg/toolmeta"
+)
+
+// ScrubberFunc returns the scrubber for one executor owner (user id). It is
+// called on every result; implementations cache. Nil or a nil return means no
+// scrubbing.
+type ScrubberFunc func(ownerUserID string) *scrub.Scrubber
+
+// SetScrubber installs the per-owner scrubber lookup. It is stored atomically
+// because it is installed after the pool starts serving connections.
+func (p *Pool) SetScrubber(f ScrubberFunc) {
+	if f == nil {
+		p.scrubber.Store(nil)
+		return
+	}
+	p.scrubber.Store(&f)
+}
+
+// scrubberFor resolves the current scrubber for an owner. An empty owner means
+// an unowned executor, which is never scrubbed: there is no user whose secrets
+// it could be leaking.
+func (p *Pool) scrubberFor(ownerUserID string) *scrub.Scrubber {
+	if p == nil || ownerUserID == "" {
+		return nil
+	}
+	f := p.scrubber.Load()
+	if f == nil {
+		return nil
+	}
+	return (*f)(ownerUserID)
+}
+
+// ScrubFor returns the current scrub function for executorID's owner, or
+// identity when that executor has no owner or no scrubber is installed. It is
+// for callers of ConnectClientFor that read tool output themselves.
+func (p *Pool) ScrubFor(executorID string) func(string) string {
+	owner := ""
+	p.mu.RLock()
+	if lc, ok := p.live[executorID]; ok {
+		owner = lc.executor.OwnerUserID
+	}
+	p.mu.RUnlock()
+	if s := p.scrubberFor(owner); s != nil {
+		return s.Scrub
+	}
+	return func(v string) string { return v }
+}
+
+// scrubber is the scrubber currently applicable to this connection, resolved
+// per call so a value written after the connection was made is covered.
+func (c *executorClient) scrubber() *scrub.Scrubber {
+	if c == nil || c.scrubLookup == nil {
+		return nil
+	}
+	return c.scrubLookup()
+}
+
+// decodeResult scrubs each text block before handing the result to the tool
+// layer. Blocks are scrubbed one at a time so a form cannot appear to span two
+// of them.
+func (c *executorClient) decodeResult(res *executorpb.Result) toolmeta.Result {
+	if s := c.scrubber(); s != nil {
+		for _, block := range res.GetContent() {
+			if text, ok := block.GetBlock().(*executorpb.ContentBlock_Text); ok {
+				text.Text = s.Scrub(text.Text)
+			}
+		}
+	}
+	return executorclient.DecodeResult(res.GetContent())
+}
+
+// failureError scrubs the executor's message before wrapping it, because a
+// tool error is still output.
+func (c *executorClient) failureError(f *executorpb.Failure) error {
+	if s := c.scrubber(); s != nil && f.GetMessage() != "" {
+		return failureError(&executorpb.Failure{
+			Code:    f.GetCode(),
+			Message: s.Scrub(f.GetMessage()),
+		})
+	}
+	return failureError(f)
+}
+
+// scrubJobData applies the connection's scrubber to one poll of job output. A
+// running job holds back the tail a form could still complete into, and the
+// caller must report a Total shortened by exactly those bytes so the next poll
+// resumes before them. A finished job's output is scrubbed whole.
+func (c *executorClient) scrubJobData(data string, total int64, exited bool) (string, int64) {
+	s := c.scrubber()
+	if s == nil {
+		return data, total
+	}
+	if exited {
+		return s.Scrub(data), total
+	}
+	st := scrub.NewStream(s)
+	out := st.Write(data)
+	return out, total - int64(st.Buffered())
+}
