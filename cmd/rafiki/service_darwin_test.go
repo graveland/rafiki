@@ -807,3 +807,59 @@ func TestDarwinUninstall_UnconfirmedUnloadIsAnErrorAndKeepsThePlist(t *testing.T
 	_, statErr := os.Stat(plistPath)
 	c.NoError(statErr, "expected the plist to survive an unconfirmed uninstall, stat err =")
 }
+
+func TestDarwinStopThenStart(t *testing.T) {
+	c := assert.NewAborting(t)
+	t.Setenv("HOME", t.TempDir())
+	b := &darwinBackend{label: launchdLabel}
+	plist, err := b.plistPath()
+	c.NoError(err)
+	c.NoError(os.MkdirAll(filepath.Dir(plist), 0755))
+	c.NoError(os.WriteFile(plist, []byte("<plist/>"), 0644))
+	orig, origSleep := runOSCmd, sleepFn
+	defer func() { runOSCmd, sleepFn = orig, origSleep }()
+	sleepFn = func(time.Duration) {}
+	loaded, draining := true, false
+	runOSCmd = func(_ string, args ...string) (string, error) {
+		switch args[0] {
+		case "bootout":
+			if loaded {
+				draining = true
+				return "", nil
+			}
+		case "print":
+			if draining {
+				draining = false
+				loaded = false
+				return "state = exiting", nil
+			}
+			if loaded {
+				return "pid = 4242", nil
+			}
+		case "bootstrap":
+			c.EqDeep([]string{"bootstrap", b.domainTarget(), plist}, args)
+			loaded = true
+			return "", nil
+		default:
+			t.Fatalf("unexpected launchctl %v", args)
+		}
+		return "Could not find service", errors.New("exit status 113")
+	}
+	c.NoError(b.Stop())
+	c.False(loaded, "stop returned before the job unloaded")
+	c.NoError(b.Stop(), "already stopped")
+	st, err := b.Status()
+	c.NoError(err)
+	c.True(st.Installed && st.Unloaded)
+	c.NoError(b.Start())
+	c.True(loaded, "start must bootstrap the retained plist")
+}
+
+func TestDarwinStopRequiresConfirmedUnload(t *testing.T) {
+	orig, origSleep := runOSCmd, sleepFn
+	defer func() { runOSCmd, sleepFn = orig, origSleep }()
+	sleepFn = func(time.Duration) {}
+	runOSCmd = func(_ string, args ...string) (string, error) { return "state = running", nil }
+	b := &darwinBackend{label: launchdLabel}
+	assert.NewAborting(t).Error(b.Stop(), "a job still registered with launchd is not stopped")
+}

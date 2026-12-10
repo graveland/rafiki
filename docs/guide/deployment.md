@@ -256,6 +256,12 @@ holds `ACCESS EXCLUSIVE` on the event log, blocking readers and writers.
 Time both the `0088` index build and the `0089` validation on a representative
 restored backup to size the maintenance window.
 
+On macOS, `rafiki service stop` unloads the launchd job and waits for it
+to disappear, keeping its plist installed. For a pre-upgrade backup, stop
+the daemon rather than uninstalling it: `rafiki upgrade` can then recognize
+the installation, migrate the database, and restart the service. To resume
+without upgrading, use `rafiki service start`.
+
 Migration `0090_event_retention_cursor` is metadata-only: it creates a
 singleton durable cursor for resuming interrupted retention sweeps. It does
 not validate, scan, or rewrite `conversations.event_log`. Apply it before

@@ -389,6 +389,24 @@ func (b *darwinBackend) Uninstall() error {
 }
 
 func (b *darwinBackend) Start() error {
+	st, err := b.Status()
+	if err != nil {
+		return err
+	}
+	return b.startInstalled(st)
+}
+
+func (b *darwinBackend) startInstalled(st serviceStatus) error {
+	if !st.Installed {
+		return fmt.Errorf("start: %s is not installed", b.label)
+	}
+	if st.Unloaded {
+		plistPath, err := b.plistPath()
+		if err != nil {
+			return err
+		}
+		return b.reload(plistPath)
+	}
 	out, err := runOSCmd("launchctl", "kickstart", b.serviceTarget())
 	if err != nil {
 		return fmt.Errorf("launchctl kickstart: %s", strings.TrimSpace(out))
@@ -397,9 +415,17 @@ func (b *darwinBackend) Start() error {
 }
 
 func (b *darwinBackend) Stop() error {
-	out, err := runOSCmd("launchctl", "kill", "SIGTERM", b.serviceTarget())
+	// A signal alone lets KeepAlive respawn the process. Leave the plist on
+	// disk so Start and service refresh still recognize the installation.
+	out, err := runOSCmd("launchctl", "bootout", b.serviceTarget())
 	if err != nil {
-		return fmt.Errorf("launchctl kill: %s", strings.TrimSpace(out))
+		if isServiceNotFoundOutput(out) {
+			return nil
+		}
+		return fmt.Errorf("launchctl bootout: %w: %s", err, strings.TrimSpace(out))
+	}
+	if !b.waitForUnload() {
+		return fmt.Errorf("stop: could not confirm %s unloaded within %s", b.serviceTarget(), installPollCap)
 	}
 	return nil
 }
@@ -436,18 +462,8 @@ func (b *darwinBackend) Restart() error {
 	if !before.Installed {
 		return fmt.Errorf("restart: %s is not installed", b.label)
 	}
-	if before.Unloaded {
-		plistPath, err := b.plistPath()
-		if err != nil {
-			return err
-		}
-		return b.reload(plistPath)
-	}
-	if !before.Running || before.PID <= 0 {
-		// Nothing to signal. Ask launchd to start it rather than assuming
-		// KeepAlive already has it in flight — it may be sitting out a
-		// crash-loop throttle.
-		return b.Start()
+	if before.Unloaded || !before.Running || before.PID <= 0 {
+		return b.startInstalled(before)
 	}
 	if err := terminateGracefully(before.PID, b.restartGrace); err != nil {
 		return fmt.Errorf("restart: %w", err)
