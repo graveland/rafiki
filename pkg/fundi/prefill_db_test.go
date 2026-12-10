@@ -453,7 +453,7 @@ func failIfCalledToolSet(t *testing.T, msg string) fakeToolSet {
 			t.Error(msg)
 			return "", fmt.Errorf("%s", msg)
 		},
-		"glob": func(context.Context, json.RawMessage) (string, error) {
+		"Glob": func(context.Context, json.RawMessage) (string, error) {
 			t.Helper()
 			t.Error(msg)
 			return "", fmt.Errorf("%s", msg)

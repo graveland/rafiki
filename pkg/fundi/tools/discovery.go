@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -27,6 +28,12 @@ var rgPath = sync.OnceValue(func() string {
 	}
 	return p
 })
+
+// errRipgrepMissing is what every search and listing answers when rg is not
+// installed. The binary is named so the model and the operator know what to
+// install; there is no fallback walker, so the Grep type filter and every
+// other parameter fail the same way.
+var errRipgrepMissing = errors.New("ripgrep (rg) not found on PATH")
 
 // RipgrepAvailable reports whether ripgrep is installed. BuildRuntime
 // calls this once at startup so a missing dependency fails loudly there
@@ -54,13 +61,70 @@ type ContentQuery struct {
 	Pattern string
 	Glob    string
 	Limit   int
+
+	CaseInsensitive bool
+	// Multiline lets a pattern span lines and `.` match a newline.
+	Multiline bool
+	// Type is a ripgrep file type name ("go", "py"); empty means every type.
+	Type string
+	// Before and After are the context lines kept around each match.
+	Before, After int
 }
 
-// Match is one content-search hit.
+// Match is one content-search hit, or one context line around a hit.
 type Match struct {
 	Path string
 	Line int
 	Text string
+	// Context marks a line that surrounds a match without matching itself.
+	Context bool
+}
+
+// searchArgs builds the ripgrep flags shared by the content, file-list and
+// count searches. --sort path makes the output order reproducible, which
+// offset paging depends on: without it ripgrep's parallel walk interleaves
+// files differently on every call. It costs the parallelism, which is the
+// right trade for a tool whose pages must be stable.
+func searchArgs(q ContentQuery, mode ...string) []string {
+	args := append([]string{}, baseArgs...)
+	args = append(args, mode...)
+	args = append(args, "--sort", "path")
+	if q.CaseInsensitive {
+		args = append(args, "-i")
+	}
+	if q.Multiline {
+		args = append(args, "-U", "--multiline-dotall")
+	}
+	if q.Type != "" {
+		args = append(args, "--type", q.Type)
+	}
+	// -e and -- are load-bearing: without them a pattern that starts with
+	// a dash ("--force", "-race", "-v") is parsed by rg as a flag and the
+	// search dies with "unrecognized flag" instead of matching.
+	return append(args, "-e", q.Pattern, "--", q.Root)
+}
+
+// globAdmits applies q.Glob to one result path. --glob is not used because it
+// overrides .gitignore (documented ripgrep behaviour), so filtering happens
+// here. rootIsFile: when Root is a single file, filepath.Rel returns "." and
+// no glob can match it, so every hit was discarded and the search answered "no
+// matches" for a file that plainly contained the pattern. Naming one file is
+// already narrower than any glob.
+func globAdmits(glob, root string, rootIsFile bool, path string) bool {
+	if glob == "" || rootIsFile {
+		return true
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	ok, err := globMatch(glob, rel)
+	return err == nil && ok
+}
+
+func rootIsFile(root string) bool {
+	info, err := os.Stat(root)
+	return err == nil && !info.IsDir()
 }
 
 // rgError turns a ripgrep failure into a useful message. rg exits 1 when
@@ -135,7 +199,7 @@ func excludedByAny(patterns []string, rel string) bool {
 // .gitignore (documented ripgrep behaviour).
 func DiscoverFiles(ctx context.Context, q FileQuery) ([]string, bool, error) {
 	if rgPath() == "" {
-		return nil, false, fmt.Errorf("ripgrep (rg) not found on PATH")
+		return nil, false, errRipgrepMissing
 	}
 	args := append([]string{}, baseArgs...)
 	args = append(args, "--files", "--null")
@@ -271,15 +335,15 @@ type rgEvent struct {
 // because --glob overrides .gitignore (documented ripgrep behaviour).
 func SearchContent(ctx context.Context, q ContentQuery) ([]Match, bool, error) {
 	if rgPath() == "" {
-		return nil, false, fmt.Errorf("ripgrep (rg) not found on PATH")
+		return nil, false, errRipgrepMissing
 	}
-	args := append([]string{}, baseArgs...)
-	args = append(args, "--json", "-H", "-n")
-	// --glob is deliberately not used: it overrides .gitignore.
-	// -e and -- are load-bearing: without them a pattern that starts with
-	// a dash ("--force", "-race", "-v") is parsed by rg as a flag and the
-	// search dies with "unrecognized flag" instead of matching.
-	args = append(args, "-e", q.Pattern, "--", q.Root)
+	args := searchArgs(q, "--json", "-H", "-n")
+	if q.Before > 0 {
+		args = append([]string{"-B", strconv.Itoa(q.Before)}, args...)
+	}
+	if q.After > 0 {
+		args = append([]string{"-A", strconv.Itoa(q.After)}, args...)
+	}
 
 	cmd := exec.CommandContext(ctx, rgPath(), args...)
 	var stderr strings.Builder
@@ -292,12 +356,7 @@ func SearchContent(ctx context.Context, q ContentQuery) ([]Match, bool, error) {
 		return nil, false, err
 	}
 
-	// Stat once, outside the loop: whether Root is a file decides how the
-	// glob filter behaves for every match.
-	rootIsFile := false
-	if info, statErr := os.Stat(q.Root); statErr == nil && !info.IsDir() {
-		rootIsFile = true
-	}
+	isFile := rootIsFile(q.Root)
 
 	var matches []Match
 	truncated := false
@@ -305,7 +364,7 @@ func SearchContent(ctx context.Context, q ContentQuery) ([]Match, bool, error) {
 	// in each match event, so a single >10MB line (a minified bundle, a
 	// one-line JSON fixture) overflows Scanner's token limit. Scanner then
 	// stops with ErrTooLong, and because Err() is cheap to forget, the loop
-	// used to exit as if the stream had ended cleanly — returning zero
+	// used to exit as if the stream had ended cleanly, returning zero
 	// matches, truncated=false, and a nil error for the entire search.
 	// Decoder has no per-token cap, so the cliff is gone; the per-match
 	// text clamp below keeps a huge line out of the model's context.
@@ -319,33 +378,22 @@ func SearchContent(ctx context.Context, q ContentQuery) ([]Match, bool, error) {
 			}
 			break
 		}
-		if ev.Type != "match" {
+		if ev.Type != "match" && ev.Type != "context" {
 			continue
 		}
 		path := ev.Data.Path.String()
-		// rootIsFile: when Root is a single file rather than a directory,
-		// filepath.Rel returns "." and no glob can match it, so every hit
-		// was discarded and grep answered "no matches" for a file that
-		// plainly contained the pattern. Naming one file is already
-		// narrower than any glob, so the filter has nothing left to do.
-		if q.Glob != "" && !rootIsFile {
-			rel, relErr := filepath.Rel(q.Root, path)
-			if relErr != nil {
-				continue
-			}
-			ok, mErr := globMatch(q.Glob, rel)
-			if mErr != nil || !ok {
-				continue
-			}
+		if !globAdmits(q.Glob, q.Root, isFile, path) {
+			continue
 		}
 		if q.Limit > 0 && len(matches) == q.Limit {
 			truncated = true
 			break
 		}
 		matches = append(matches, Match{
-			Path: path,
-			Line: ev.Data.LineNumber,
-			Text: clampMatchText(strings.TrimRight(ev.Data.Lines.String(), "\n")),
+			Path:    path,
+			Line:    ev.Data.LineNumber,
+			Text:    clampMatchText(strings.TrimRight(ev.Data.Lines.String(), "\n")),
+			Context: ev.Type == "context",
 		})
 	}
 	// Stop rg as soon as the limit is hit rather than draining the stream.
@@ -376,4 +424,76 @@ func SearchContent(ctx context.Context, q ContentQuery) ([]Match, bool, error) {
 		}
 	}
 	return matches, truncated, nil
+}
+
+// FileMatch is one file with its number of matching lines.
+type FileMatch struct {
+	Path  string
+	Count int
+}
+
+// SearchFiles lists the files under q.Root that contain a match, with each
+// file's matching-line count. One ripgrep --count pass serves both the
+// files_with_matches and count output modes. Limit caps the files returned;
+// truncated reports that more existed.
+func SearchFiles(ctx context.Context, q ContentQuery) ([]FileMatch, bool, error) {
+	if rgPath() == "" {
+		return nil, false, errRipgrepMissing
+	}
+	args := searchArgs(q, "--count", "--with-filename", "--null")
+	cmd := exec.CommandContext(ctx, rgPath(), args...)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, false, err
+	}
+
+	isFile := rootIsFile(q.Root)
+	var files []FileMatch
+	truncated := false
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), maxPathScanBytes)
+	var scanErr error
+	for scanner.Scan() {
+		// --count --null prints "path\0count\n".
+		path, num, ok := strings.Cut(scanner.Text(), "\x00")
+		if !ok || !globAdmits(q.Glob, q.Root, isFile, path) {
+			continue
+		}
+		n, convErr := strconv.Atoi(strings.TrimSpace(num))
+		if convErr != nil {
+			continue
+		}
+		if q.Limit > 0 && len(files) == q.Limit {
+			truncated = true
+			break
+		}
+		files = append(files, FileMatch{Path: path, Count: n})
+	}
+	scanErr = scanner.Err()
+
+	closeErr := stdout.Close()
+	waitErr := cmd.Wait()
+	if truncated {
+		return files, truncated, nil
+	}
+	if scanErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
+		return nil, false, fmt.Errorf("ripgrep: reading counts: %w", scanErr)
+	}
+	if closeErr != nil {
+		return nil, false, fmt.Errorf("ripgrep: closing stdout: %w", closeErr)
+	}
+	if waitErr != nil {
+		if rerr := rgError(waitErr, stderr.String()); rerr != nil {
+			return nil, false, rerr
+		}
+	}
+	return files, truncated, nil
 }

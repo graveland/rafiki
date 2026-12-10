@@ -544,7 +544,7 @@ func TestCoordinationPromptRafikiWorkspaceParagraph(t *testing.T) {
 	// The paragraph's own facts: the replacement tool names, the executor
 	// argument and the ambiguity rule a multi-executor child must know.
 	for _, want := range []string{
-		"mcp__rafiki__Read", "mcp__rafiki__glob, grep, ls, bash_output, bash_kill and lsp_*",
+		"mcp__rafiki__Read", "mcp__rafiki__ls, bash_output, bash_kill and lsp_*",
 		"same arguments as the built-ins", "executor", "lists them",
 		"act on the machine you were launched on",
 	} {

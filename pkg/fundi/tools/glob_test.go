@@ -158,3 +158,24 @@ func TestGlobToolResolvesRelativePathAgainstCwd(t *testing.T) {
 	c.NoError(err)
 	c.StrContains(res.Text, filepath.Join(dir, "a.go"), "relative path \".\" should resolve against cwd and find a.go, got")
 }
+
+// TestGlobToolPathDefaultsToCwd: Claude Code's Glob takes no required path.
+func TestGlobToolPathDefaultsToCwd(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	p := filepath.Join(dir, "a.go")
+	c.NoError(os.WriteFile(p, []byte("x"), 0o644))
+	res, err := testGlobTool(t, dir).Execute(context.Background(), ToolInput(`{"pattern":"*.go"}`))
+	c.NoError(err)
+	c.Eq(p+"\n", res.Text)
+}
+
+func TestGlobAndGrepAreNamedLikeClaudeCode(t *testing.T) {
+	c := assert.NewAborting(t)
+	c.Eq("Glob", GlobBlueprint{}.Name())
+	c.Eq("Grep", GrepBlueprint{}.Name())
+	_, tierOK := TierOf("grep")
+	c.False(tierOK, "the lowercase grep is gone")
+	_, tierOK = TierOf("glob")
+	c.False(tierOK, "the lowercase glob is gone")
+}

@@ -64,8 +64,8 @@ var tierByTool = map[string]Tier{
 	"read":  TierWorkspace,
 	"write": TierWorkspace,
 	"edit":  TierWorkspace,
-	"glob":  TierWorkspace,
-	"grep":  TierWorkspace,
+	"Glob":  TierWorkspace,
+	"Grep":  TierWorkspace,
 	"ls":    TierWorkspace,
 	"bash":  TierWorkspace,
 

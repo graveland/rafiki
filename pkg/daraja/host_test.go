@@ -579,7 +579,7 @@ func TestHostShutdownSignalsAChildThatIgnoresEOF(t *testing.T) {
 // served and nothing errors.
 func TestDarajaHostAppliesWorkspaceToolsOnRebuild(t *testing.T) {
 	c := assert.NewCollecting(t)
-	const wantList = "AskUserQuestion,Bash,Read,Write,Edit,NotebookEdit,LSP,EnterWorktree,ExitWorktree"
+	const wantList = "AskUserQuestion,Bash,Read,Write,Edit,NotebookEdit,LSP,EnterWorktree,ExitWorktree,Grep,Glob"
 
 	// The wire → host hop: a Restart RPC carries ClaudeParams, and SpecFromProto
 	// dropping the mode is enough to make every restart native.

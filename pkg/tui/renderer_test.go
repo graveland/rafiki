@@ -230,7 +230,7 @@ func TestToolCallShowsItsArgument(t *testing.T) {
 	}{
 		{"bash", `{"command":"go test ./..."}`, "go test ./..."},
 		{"read", `{"path":"/tmp/x.go"}`, "/tmp/x.go"},
-		{"grep", `{"pattern":"TODO","path":"/src"}`, "TODO"},
+		{"Grep", `{"pattern":"TODO","path":"/src"}`, "TODO"},
 		// Unlisted tool: any string field beats showing nothing.
 		{"mystery", `{"target":"the-thing"}`, "target=the-thing"},
 		// No arguments at all must not become a meaningless "{}".

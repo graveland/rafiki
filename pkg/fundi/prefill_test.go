@@ -341,7 +341,7 @@ func TestPrefillGlobSortedAndExpanded(t *testing.T) {
 	c := assert.NewAborting(t)
 	var paths []string
 	ts := fakeToolSet{
-		"glob": func(_ context.Context, in json.RawMessage) (string, error) {
+		"Glob": func(_ context.Context, in json.RawMessage) (string, error) {
 			var gi struct {
 				Pattern string `json:"pattern"`
 				Path    string `json:"path"`
@@ -401,7 +401,7 @@ func testPrefillGlobFatal(t *testing.T, globResult, wantErrPart string) {
 	t.Helper()
 	c := assert.NewAborting(t)
 	ts := fakeToolSet{
-		"glob": func(context.Context, json.RawMessage) (string, error) { return globResult, nil },
+		"Glob": func(context.Context, json.RawMessage) (string, error) { return globResult, nil },
 		"read": func(context.Context, json.RawMessage) (string, error) {
 			return "should not be reached", nil
 		},
@@ -645,7 +645,7 @@ func TestPrefillTextShapeGlobRangeAndError(t *testing.T) {
 		"/tmp/ranged.txt": {"l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10", "l11", "l12", "l13"},
 		"/tmp/paged.txt":  {"p1", "p2", "p3"},
 	}, map[string]bool{"/tmp/missing.txt": true})
-	reader["glob"] = func(_ context.Context, in json.RawMessage) (string, error) {
+	reader["Glob"] = func(_ context.Context, in json.RawMessage) (string, error) {
 		var gi struct {
 			Pattern string `json:"pattern"`
 			Path    string `json:"path"`

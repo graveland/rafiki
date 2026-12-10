@@ -17,7 +17,7 @@ func TestGrepToolFindsMatchesInPathLineTextFormat(t *testing.T) {
 	p := filepath.Join(dir, "a.go")
 	c.NoError(os.WriteFile(p, []byte("package a\nfunc Foo() {}\nfunc Bar() {}\n"), 0o644))
 	tool := testGrepTool(t, "")
-	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"func Foo","path":%q}`, dir)))
+	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"func Foo","path":%q}`, dir)))
 	c.NoError(err)
 	out := res.Text
 	want := fmt.Sprintf("%s:2:func Foo() {}\n", p)
@@ -32,7 +32,7 @@ func TestGrepToolExcludesGitDir(t *testing.T) {
 	c.NoError(os.WriteFile(filepath.Join(gitDir, "config"), []byte("needle\n"), 0o644))
 	c.NoError(os.WriteFile(filepath.Join(dir, "real.txt"), []byte("needle\n"), 0o644))
 	tool := testGrepTool(t, "")
-	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"needle","path":%q}`, dir)))
+	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"needle","path":%q}`, dir)))
 	c.NoError(err)
 	out := res.Text
 	c.NotStrContains(out, ".git", "expected .git to be excluded, got")
@@ -45,7 +45,7 @@ func TestGrepToolGlobFilter(t *testing.T) {
 	c.NoError(os.WriteFile(filepath.Join(dir, "a.go"), []byte("needle\n"), 0o644))
 	c.NoError(os.WriteFile(filepath.Join(dir, "b.txt"), []byte("needle\n"), 0o644))
 	tool := testGrepTool(t, "")
-	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"needle","path":%q,"glob":"*.go"}`, dir)))
+	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"needle","path":%q,"glob":"*.go"}`, dir)))
 	c.NoError(err)
 	out := res.Text
 	c.NotStrContains(out, "b.txt", "expected b.txt to be filtered out, got")
@@ -70,7 +70,7 @@ func TestGrepToolGlobFilterMatchesNestedFiles(t *testing.T) {
 	}
 
 	tool := testGrepTool(t, "")
-	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"needle","path":%q,"glob":"*.go"}`, dir)))
+	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"needle","path":%q,"glob":"*.go"}`, dir)))
 	c.Require().NoError(err)
 	out := res.Text
 	c.StrContains(out, top, "expected the top-level")
@@ -93,7 +93,7 @@ func TestGrepToolGlobWithSeparatorStaysPathRelative(t *testing.T) {
 	}
 
 	tool := testGrepTool(t, "")
-	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"needle","path":%q,"glob":"sub/*.go"}`, dir)))
+	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"needle","path":%q,"glob":"sub/*.go"}`, dir)))
 	c.Require().NoError(err)
 	out := res.Text
 	c.StrContains(out, inSub, "expected")
@@ -109,7 +109,7 @@ func TestGrepToolMaxMatchesTrailer(t *testing.T) {
 	}
 	c.NoError(os.WriteFile(filepath.Join(dir, "a.txt"), []byte(strings.Join(lines, "\n")+"\n"), 0o644))
 	tool := testGrepTool(t, "")
-	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"needle","path":%q,"max_matches":3}`, dir)))
+	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"needle","path":%q,"head_limit":3}`, dir)))
 	c.NoError(err)
 	out := res.Text
 	got := strings.Count(out, "needle")
@@ -124,7 +124,7 @@ func TestGrepToolNoMatches(t *testing.T) {
 	dir := t.TempDir()
 	c.NoError(os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello\n"), 0o644))
 	tool := testGrepTool(t, "")
-	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"zzz","path":%q}`, dir)))
+	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"zzz","path":%q}`, dir)))
 	c.NoError(err)
 	out := res.Text
 	c.StrContains(out, "no", "expected a no-matches message, got")
@@ -133,7 +133,7 @@ func TestGrepToolNoMatches(t *testing.T) {
 func TestGrepToolInvalidPattern(t *testing.T) {
 	dir := t.TempDir()
 	tool := testGrepTool(t, "")
-	_, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"(","path":%q}`, dir)))
+	_, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"(","path":%q}`, dir)))
 	assert.NewAborting(t).Error(err, "expected a regexp compile error")
 }
 
@@ -149,22 +149,28 @@ func TestGrepToolRespectsCanceledContext(t *testing.T) {
 	cancel()
 
 	tool := testGrepTool(t, "")
-	_, err := tool.Execute(ctx, ToolInput(fmt.Sprintf(`{"pattern":"needle","path":%q}`, dir)))
+	_, err := tool.Execute(ctx, ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"needle","path":%q}`, dir)))
 	c.Error(err, "expected an error for an already-canceled context")
 	c.StrContains(err.Error(), "context canceled", "expected a context-canceled error, got %v", err)
 }
 
-func TestGrepToolRequiresPath(t *testing.T) {
-	tool := testGrepTool(t, "")
-	_, err := tool.Execute(context.Background(), ToolInput(`{"pattern":"needle"}`))
-	assert.NewAborting(t).Error(err, "expected an error for a missing path")
+// TestGrepToolPathDefaultsToCwd: Claude Code's Grep takes no required path,
+// so an omitted one searches the working directory.
+func TestGrepToolPathDefaultsToCwd(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	p := filepath.Join(dir, "a.txt")
+	c.NoError(os.WriteFile(p, []byte("needle\n"), 0o644))
+	res, err := testGrepTool(t, dir).Execute(context.Background(), ToolInput(`{"pattern":"needle"}`))
+	c.NoError(err)
+	c.Eq(p+"\n", res.Text)
 }
 
 // TestGrepToolRejectsFilesystemRoot guards against a model (accidentally or
 // otherwise) walking the entire disk via path:"/".
 func TestGrepToolRejectsFilesystemRoot(t *testing.T) {
 	tool := testGrepTool(t, "")
-	_, err := tool.Execute(context.Background(), ToolInput(`{"pattern":"needle","path":"/"}`))
+	_, err := tool.Execute(context.Background(), ToolInput(`{"output_mode":"content","pattern":"needle","path":"/"}`))
 	assert.NewAborting(t).Error(err, "expected an error for path \"/\"")
 }
 
@@ -185,7 +191,7 @@ func TestGrepToolEmitsAbsolutePathsForRelativeBase(t *testing.T) {
 	// not against the daemon's process cwd, which t.Chdir would only pretend
 	// is the same thing.
 	tool := testGrepTool(t, dir)
-	res, err := tool.Execute(context.Background(), ToolInput(`{"pattern":"needle","path":"sub"}`))
+	res, err := tool.Execute(context.Background(), ToolInput(`{"output_mode":"content","pattern":"needle","path":"sub"}`))
 	c.NoError(err)
 	out := res.Text
 
@@ -208,7 +214,7 @@ func TestGrepToolSingleFile(t *testing.T) {
 	c.NoError(os.WriteFile(p, []byte("package a\nfunc Foo() {}\n"), 0o644))
 
 	tool := testGrepTool(t, "")
-	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"func Foo","path":%q}`, p)))
+	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"func Foo","path":%q}`, p)))
 	c.NoError(err)
 	out := res.Text
 	want := fmt.Sprintf("%s:2:func Foo() {}\n", p)
@@ -225,7 +231,7 @@ func TestGrepToolExcludesGitignoredFiles(t *testing.T) {
 	c.NoError(os.WriteFile(filepath.Join(dir, "ignored.txt"), []byte("needle\n"), 0o644))
 
 	tool := testGrepTool(t, "")
-	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"needle","path":%q}`, dir)))
+	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"needle","path":%q}`, dir)))
 	c.NoError(err)
 	out := res.Text
 	c.StrContains(out, "kept.txt", "expected kept.txt to be included, got")
@@ -240,7 +246,7 @@ func TestGrepToolNoMatchesErrorMessage(t *testing.T) {
 	c.NoError(os.WriteFile(filepath.Join(dir, "a.txt"), []byte("nothing here\n"), 0o644))
 
 	tool := testGrepTool(t, "")
-	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"needle","path":%q}`, dir)))
+	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"needle","path":%q}`, dir)))
 	c.NoError(err, "zero matches must not be an error, got")
 	c.Eq("no matches", res.Text, "expected 'no matches', got")
 }
@@ -253,7 +259,7 @@ func TestGrepToolMaxMatchesHonouredWithGlob(t *testing.T) {
 	c.NoError(os.WriteFile(filepath.Join(dir, "a.go"), []byte("needle\nneedle\n"), 0o644))
 
 	tool := testGrepTool(t, "")
-	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"pattern":"needle","path":%q,"max_matches":1,"glob":"*.go"}`, dir)))
+	res, err := tool.Execute(context.Background(), ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"needle","path":%q,"head_limit":1,"glob":"*.go"}`, dir)))
 	c.NoError(err)
 	out := res.Text
 	got := strings.Count(out, "needle")
@@ -272,7 +278,7 @@ func TestGrepSingleFileWithGlob(t *testing.T) {
 
 	gt := testGrepTool(t, "")
 	res, err := gt.Execute(context.Background(),
-		ToolInput(fmt.Sprintf(`{"pattern":"func Foo","path":%q,"glob":"*.go"}`, p)))
+		ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"func Foo","path":%q,"glob":"*.go"}`, p)))
 	c.NoError(err)
 	c.NotStrContains(res.Text, "no matches", "glob defeated a single-file search:\n")
 	c.StrContains(res.Text, "func Foo", "expected the match, got:\n")
@@ -286,7 +292,7 @@ func TestGrepDashPattern(t *testing.T) {
 	c.NoError(os.WriteFile(filepath.Join(dir, "x.txt"), []byte("run --force now\n"), 0o644))
 	gt := testGrepTool(t, "")
 	res, err := gt.Execute(context.Background(),
-		ToolInput(fmt.Sprintf(`{"pattern":"--force","path":%q}`, dir)))
+		ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"--force","path":%q}`, dir)))
 	c.NoError(err, "a pattern starting with a dash must not error")
 	c.StrContains(res.Text, "--force", "expected the match, got:\n")
 }
@@ -300,7 +306,7 @@ func TestGrepFindsHiddenFiles(t *testing.T) {
 	c.NoError(os.WriteFile(filepath.Join(dir, ".env.example"), []byte("RAFIKI_TOKEN=xyz\n"), 0o644))
 	gt := testGrepTool(t, "")
 	res, err := gt.Execute(context.Background(),
-		ToolInput(fmt.Sprintf(`{"pattern":"RAFIKI_TOKEN","path":%q}`, dir)))
+		ToolInput(fmt.Sprintf(`{"output_mode":"content","pattern":"RAFIKI_TOKEN","path":%q}`, dir)))
 	c.NoError(err)
 	c.StrContains(res.Text, ".env.example", "hidden files must be searched, got:\n")
 }

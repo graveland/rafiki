@@ -120,7 +120,7 @@ func TestExecuteRetriesAReadOnlyToolAfterAStreamBreak(t *testing.T) {
 	f.failTimes = 1
 	b := newBoundExecutor("c1", f)
 
-	_, err := b.Execute(context.Background(), "grep", nil)
+	_, err := b.Execute(context.Background(), "Grep", nil)
 	c.NoError(err, "grep is idempotent and must be retried")
 	c.Eq(2, f.executeCalls, "executeCalls")
 }

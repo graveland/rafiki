@@ -963,7 +963,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 			prefillTools = opts.PrefillTools
 		default:
 			reader := tools.DefaultBlueprint.MaterializeAll(toolOpts)
-			if missing := reader.Retain([]string{"read", "glob"}); len(missing) > 0 {
+			if missing := reader.Retain([]string{"read", "Glob"}); len(missing) > 0 {
 				slog.Warn("runtime: pre-fill reader is missing tools; reads cannot run",
 					"missing", missing)
 			}

@@ -601,10 +601,10 @@ host. `--workspace-tools native` pins the built-ins on either. The mode that was
 resolved is what `rafiki list -J` reports as `workspace_tools`.
 
 `--workspace-tools rafiki` moves that work onto an executor instead: Claude
-Code's built-in `Bash`/`Read`/`Write`/`Edit` (and `NotebookEdit`, `LSP`,
+Code's built-in `Bash`/`Read`/`Write`/`Edit`/`Grep`/`Glob` (and `NotebookEdit`, `LSP`,
 `EnterWorktree`, `ExitWorktree`) are disallowed, deferred tool search is forced
 off so the replacements are not hidden behind it, and the MCP face serves
-Claude-shaped `Read`/`Write`/`Edit`/`Bash`, the search/list and job verbs, and
+Claude-shaped `Read`/`Write`/`Edit`/`Bash`/`Grep`/`Glob`, the list and job verbs, and
 the eight `lsp_*` replacements for the disallowed `LSP` tool — a call names an
 executor when the child reaches more than one, and a tool the child's executor
 does not serve (the `lsp_*` eight on a machine with no language server) is never

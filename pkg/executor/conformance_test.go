@@ -77,7 +77,7 @@ func RunConformance(t *testing.T, client executorpbconnect.ExecutorServiceClient
 		c.Require().NoError(os.WriteFile(filepath.Join(root, ".gitignore"), []byte("secret.txt\n"), 0o644))
 		c.Require().NoError(os.WriteFile(filepath.Join(root, "secret.txt"), []byte("NEEDLE"), 0o644))
 		c.Require().NoError(os.WriteFile(filepath.Join(root, "visible.txt"), []byte("NEEDLE"), 0o644))
-		res, fail := call(t, "grep", `{"pattern":"NEEDLE","path":"`+root+`"}`)
+		res, fail := call(t, "Grep", `{"pattern":"NEEDLE","path":"`+root+`","output_mode":"content"}`)
 		c.Require().Nil(fail, "unexpected failure")
 		out := textOf(res)
 		c.NotStrContains(out, "secret.txt", "gitignored file appeared — is --no-require-git still passed to rg?")

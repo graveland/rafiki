@@ -28,26 +28,27 @@ const (
 	globSortPool = 5000
 
 	globDescription = "Find files by glob pattern (doublestar syntax: * ? [...] and ** for " +
-		"recursive matching), rooted at path. Results are sorted by modification " +
+		"recursive matching), rooted at path, which defaults to the working directory. " +
+		"Same parameters as Claude Code's Glob, plus executor. Results are sorted by modification " +
 		"time, newest first, and capped at 200 matches. Honours .gitignore; " +
 		"hidden files are included, but .git itself is not searched."
 )
 
 func init() { DefaultBlueprint.Register(&GlobBlueprint{}) }
 
-// GlobBlueprint is the static metadata for the glob tool.
+// GlobBlueprint is the static metadata for the Glob tool.
 type GlobBlueprint struct{}
 
-func (GlobBlueprint) Name() string        { return "glob" }
+func (GlobBlueprint) Name() string        { return "Glob" }
 func (GlobBlueprint) Description() string { return globDescription }
 func (GlobBlueprint) InputSchema() Schema {
 	return Schema{
 		Type: "object",
 		Properties: []SchemaProperty{
 			{Name: "pattern", Type: "string", Description: "Glob pattern (doublestar syntax, supports **) to match file paths against. Relative to path — use \"**/*.go\", not an absolute path."},
-			{Name: "path", Type: "string", Description: "Base directory to search from (absolute or relative to the working directory). Required; must not be the filesystem root (\"/\")."},
+			{Name: "path", Type: "string", Description: "Base directory to search from (absolute or relative to the working directory). Defaults to the working directory; must not be the filesystem root (\"/\")."},
 		},
-		Required: []string{"pattern", "path"},
+		Required: []string{"pattern"},
 	}
 }
 func (GlobBlueprint) Execute(context.Context, ToolInput) (ToolResult, error) {
@@ -72,9 +73,6 @@ func (gt *globTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 	if in.Pattern == "" {
 		return ToolResult{}, fmt.Errorf("glob: pattern is required")
 	}
-	if in.Path == "" {
-		return ToolResult{}, fmt.Errorf("glob: path is required")
-	}
 	if err := ctx.Err(); err != nil {
 		return ToolResult{}, err
 	}
@@ -83,7 +81,11 @@ func (gt *globTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 	// the *daemon's* process cwd, but the agent's cwd comes from the spawn
 	// request, so the two are routinely different directories. Every other
 	// file tool resolves through this helper.
-	base, err := resolveToolPath(in.Path, "", gt.cwd)
+	path := in.Path
+	if path == "" {
+		path = "."
+	}
+	base, err := resolveToolPath(path, "", gt.cwd)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("glob: %w", err)
 	}

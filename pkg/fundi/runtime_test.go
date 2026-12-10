@@ -216,8 +216,11 @@ func TestBuildRuntimeInProcessWorkspaceKeepsWorkspaceTools(t *testing.T) {
 	for _, def := range eng.tools.Definitions() {
 		names[def.Name] = true
 	}
-	for _, name := range []string{"read", "write", "edit", "glob", "grep", "ls", "bash"} {
+	for _, name := range []string{"read", "write", "edit", "Glob", "Grep", "ls", "bash"} {
 		c.False(!names[name], "%q is missing; the standalone mode must keep its workspace tools", name)
+	}
+	for _, name := range []string{"glob", "grep"} {
+		c.False(names[name], "the lowercase %q was replaced by the Claude-shaped spelling", name)
 	}
 }
 
@@ -385,7 +388,7 @@ func TestRuntimeToolAllowlistFiltersBuiltinsOnly(t *testing.T) {
 	// guarantees must still be present.
 	full := build(nil)
 	names := toolNames(full)
-	for _, name := range []string{"read", "write", "edit", "glob", "grep", "ls", "bash"} {
+	for _, name := range []string{"read", "write", "edit", "Glob", "Grep", "ls", "bash"} {
 		c.Contains(names, name, "Tools=\"\" is missing %q; an empty allowlist must keep the full default set", name)
 	}
 }

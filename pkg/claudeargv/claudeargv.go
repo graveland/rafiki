@@ -149,11 +149,12 @@ var NativePeerTools = []string{"SendMessage", "ListAgents"}
 // act on the launch host without naming an executor.
 //
 // The replacements are rafiki's Claude-shaped MCP tools (mcp__rafiki__Read,
-// Write, Edit, Bash and friends), which take the same arguments plus an
-// executor. Leaving a built-in callable does not merely offer a worse path — it
+// Write, Edit, Bash, Grep, Glob and friends), which take the same arguments
+// plus an executor. Grep and Glob are listed because the built-ins search the
+// launch host's files. Leaving a built-in callable does not merely offer a worse path — it
 // reads the wrong machine with no way for the model to say which one it meant,
 // which is invisible in the result.
-var RafikiWorkspaceDisallowed = []string{"Bash", "Read", "Write", "Edit", "NotebookEdit", "LSP", "EnterWorktree", "ExitWorktree"}
+var RafikiWorkspaceDisallowed = []string{"Bash", "Read", "Write", "Edit", "NotebookEdit", "LSP", "EnterWorktree", "ExitWorktree", "Grep", "Glob"}
 
 // RafikiWorkspacePrompt is what a rafiki workspace-tools child is told about
 // the tools it has instead of the built-ins.
@@ -165,8 +166,8 @@ var RafikiWorkspaceDisallowed = []string{"Bash", "Read", "Write", "Edit", "Noteb
 // rediscovering the mapping — or, worse, when an executor is the only way to
 // reach the work, concludes it cannot reach it at all.
 const RafikiWorkspacePrompt = "Your built-in file and shell tools are replaced by rafiki's: " +
-	"mcp__rafiki__Read, Write, Edit and Bash take the same arguments as the built-ins plus " +
-	"executor, and mcp__rafiki__glob, grep, ls, bash_output, bash_kill and lsp_* are available too. " +
+	"mcp__rafiki__Read, Write, Edit, Bash, Grep and Glob take the same arguments as the built-ins plus " +
+	"executor, and mcp__rafiki__ls, bash_output, bash_kill and lsp_* are available too. " +
 	"When you can reach more than one executor, every call must name one with executor; an error " +
 	"lists them. Other MCP servers you have act on the machine you were launched on."
 

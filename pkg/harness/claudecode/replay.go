@@ -34,8 +34,8 @@ var fundiTools = map[string]string{
 	"Read":  "read",
 	"Edit":  "edit",
 	"Write": "write",
-	"Glob":  "glob",
-	"Grep":  "grep",
+	"Glob":  "Glob",
+	"Grep":  "Grep",
 	"Bash":  "bash",
 }
 

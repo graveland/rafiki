@@ -58,7 +58,7 @@ func TestServedToolsReflectsTheRegistry(t *testing.T) {
 	for _, name := range s.servedTools() {
 		got[name] = true
 	}
-	for _, name := range []string{"read", "write", "edit", "glob", "grep", "ls", "bash"} {
+	for _, name := range []string{"read", "write", "edit", "Glob", "Grep", "ls", "bash"} {
 		c.False(!got[name], "servedTools omits %q, which the executor always serves", name)
 	}
 	for _, name := range []string{"lsp_definition", "lsp_diagnostics", "lsp_rename", "bash_start", "bash_output", "bash_kill"} {

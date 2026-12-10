@@ -38,9 +38,9 @@ func TestEveryBlueprintHasATier(t *testing.T) {
 // not a silent side effect.
 func TestWorkspaceTierMembership(t *testing.T) {
 	want := []string{
-		"Bash", "Edit", "Read", "Write",
+		"Bash", "Edit", "Glob", "Grep", "Read", "Write",
 		"bash", "bash_kill", "bash_output", "bash_start",
-		"download", "edit", "glob", "grep", "ls",
+		"download", "edit", "ls",
 		"lsp_call_hierarchy", "lsp_definition", "lsp_diagnostics",
 		"lsp_references", "lsp_rename", "lsp_replace_symbol", "lsp_restart", "lsp_symbols",
 		"pymodule_run", "read", "write",
@@ -60,7 +60,7 @@ func TestWorkspaceTierMembership(t *testing.T) {
 func TestRoutingLists(t *testing.T) {
 	c := assert.NewCollecting(t)
 	wantLocal := []string{
-		"bash", "download", "edit", "glob", "grep", "ls",
+		"Glob", "Grep", "bash", "download", "edit", "ls",
 		"lsp_call_hierarchy", "lsp_definition", "lsp_diagnostics",
 		"lsp_references", "lsp_rename", "lsp_replace_symbol", "lsp_restart", "lsp_symbols",
 		"pymodule_run", "read", "write",
@@ -68,8 +68,8 @@ func TestRoutingLists(t *testing.T) {
 	c.EqDiff(wantLocal, ExecutorLocalTools(), "ExecutorLocalTools()")
 
 	wantRouted := []string{
-		"bash", "bash_kill", "bash_output", "bash_start",
-		"download", "edit", "glob", "grep", "ls",
+		"Glob", "Grep", "bash", "bash_kill", "bash_output", "bash_start",
+		"download", "edit", "ls",
 		"lsp_call_hierarchy", "lsp_definition", "lsp_diagnostics",
 		"lsp_references", "lsp_rename", "lsp_replace_symbol", "lsp_restart", "lsp_symbols",
 		"pymodule_run", "read", "write",
@@ -136,8 +136,8 @@ func TestLSPToolsMaterializeWithAnExecutor(t *testing.T) {
 func TestRoutedToolsAreFilteredByTheExecutorsDescribe(t *testing.T) {
 	c := assert.NewCollecting(t)
 	served := map[string]bool{
-		"read": true, "write": true, "edit": true, "glob": true,
-		"grep": true, "ls": true, "bash": true,
+		"read": true, "write": true, "edit": true, "Glob": true,
+		"Grep": true, "ls": true, "bash": true,
 	}
 	got := registryNames(DefaultBlueprint.MaterializeAll(ToolOpts{
 		Cwd:           t.TempDir(),

@@ -64,7 +64,7 @@ If a durable executor already covers this machine and user, the client uses
 that instead of starting its own, so an agent keeps working after you detach.
 
 **Without an executor, an agent has no workspace tools at all** —
-`read`/`write`/`edit`/`glob`/`grep`/`ls`/`bash`/`lsp_*` simply aren't
+`read`/`write`/`edit`/`Glob`/`Grep`/`ls`/`bash`/`lsp_*` simply aren't
 registered, never silently running against the daemon's own filesystem. What
 remains is the daemon tier: web fetch/search, the task ledger, skills, and the
 agent-control verbs. MCP servers are the exception that either tier can serve —

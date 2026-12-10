@@ -28,7 +28,7 @@ func mayMigrate(mode string) bool {
 // Read-only ONLY, and verified against the actual registrations in
 // pkg/fundi/tools/executor_routing.go (tierByTool), not guessed from naming
 // convention:
-//   - read, glob, grep, ls: pure filesystem reads.
+//   - read, Glob, Grep, ls: pure filesystem reads.
 //   - lsp_call_hierarchy, lsp_definition, lsp_diagnostics, lsp_references,
 //     lsp_symbols: query the language server, no workspace mutation.
 //
@@ -47,7 +47,7 @@ func mayMigrate(mode string) bool {
 //     as dead entries; a name that doesn't exist is silently non-idempotent
 //     either way, so this is cosmetic, not a safety fix.
 var idempotentTools = map[string]bool{
-	"read": true, "glob": true, "grep": true, "ls": true,
+	"read": true, "Glob": true, "Grep": true, "ls": true,
 	"lsp_call_hierarchy": true, "lsp_definition": true, "lsp_diagnostics": true,
 	"lsp_references": true, "lsp_symbols": true,
 }

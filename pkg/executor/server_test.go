@@ -36,7 +36,7 @@ func TestDescribeReportsCapabilities(t *testing.T) {
 	m := resp.Msg
 	c.NotEq("", m.ExecutorId, "ExecutorId must be set")
 	c.Eq(runtime.GOOS+"/"+runtime.GOARCH, m.Platform, "Platform = %q; want %s/%s", m.Platform, runtime.GOOS, runtime.GOARCH)
-	want := []string{"read", "write", "edit", "glob", "grep", "ls", "bash"}
+	want := []string{"read", "write", "edit", "Glob", "Grep", "ls", "bash"}
 	got := map[string]bool{}
 	for _, tool := range m.Tools {
 		got[tool] = true

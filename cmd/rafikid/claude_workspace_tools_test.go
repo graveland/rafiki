@@ -497,7 +497,7 @@ var lspToolNames = []string{
 // native-mode test (none served) read it, so a tool added to the face's tier is
 // checked against a native child too.
 var workspaceTierNames = func() []string {
-	out := []string{"Bash", "Edit", "Read", "Write", "bash_kill", "bash_output", "glob", "grep", "ls"}
+	out := []string{"Bash", "Edit", "Read", "Write", "bash_kill", "bash_output", "Glob", "Grep", "ls"}
 	out = append(out, lspToolNames...)
 	slices.Sort(out)
 	return out
@@ -520,7 +520,7 @@ func TestMCPFaceWorkspaceToolsRafikiChildSeesClaudeShaped(t *testing.T) {
 		ck.Require().True(ok, "rafiki-mode child is missing %q (has %v)", name, sortedToolNames(toolsByName))
 		ck.True(schemaHasExecutor(t, tl), "workspace tool %q must carry the executor argument", name)
 	}
-	for _, name := range []string{"read", "write", "edit", "bash"} {
+	for _, name := range []string{"read", "write", "edit", "bash", "glob", "grep"} {
 		ck.NotContains(sortedToolNames(toolsByName), name,
 			"rafiki-mode child was offered the native spelling %q as well as the Claude-shaped one", name)
 	}
@@ -575,7 +575,7 @@ func TestMCPFaceWorkspaceToolsNativeChildUnchanged(t *testing.T) {
 // never routed, so no served set can drop them; the parent-side job verbs are
 // RPCs and are not routed either.
 func TestMCPFaceWorkspaceToolsOmitsWhatTheExecutorDoesNotServe(t *testing.T) {
-	fileTools := []string{"read", "write", "edit", "glob", "grep", "ls", "bash"}
+	fileTools := []string{"read", "write", "edit", "Glob", "Grep", "ls", "bash"}
 	for _, tc := range []struct {
 		name    string
 		served  []string
@@ -612,7 +612,7 @@ func TestMCPFaceWorkspaceToolsOmitsWhatTheExecutorDoesNotServe(t *testing.T) {
 				ck.NotContains(names, name,
 					"this machine serves no language server, yet %q was advertised (has %v)", name, names)
 			}
-			for _, name := range []string{"Read", "Write", "Edit", "Bash", "glob", "grep", "ls", "bash_output", "bash_kill"} {
+			for _, name := range []string{"Read", "Write", "Edit", "Bash", "Glob", "Grep", "ls", "bash_output", "bash_kill"} {
 				ck.Contains(names, name, "the served-set filter dropped %q, which this machine reports serving", name)
 			}
 		})

@@ -455,7 +455,7 @@ func (e *Engine) executePrefillGlob(ctx context.Context, entry string) ([]string
 	if err != nil {
 		return nil, fmt.Errorf("prefill: marshal glob input for %q: %w", entry, err)
 	}
-	result, err := e.prefillReader().Execute(tools.WithHomeDefault(ctx), "glob", input)
+	result, err := e.prefillReader().Execute(tools.WithHomeDefault(ctx), "Glob", input)
 	if err != nil {
 		return nil, fmt.Errorf("prefill: glob %q: %w", entry, err)
 	}
@@ -552,7 +552,7 @@ func (e *Engine) prefillToolsAvailable() error {
 		return errors.New("prefill: the internal read tool is unavailable to this child")
 	}
 	for _, entry := range e.prefill {
-		if prefill.IsGlob(entry.Path) && !names["glob"] {
+		if prefill.IsGlob(entry.Path) && !names["Glob"] {
 			return errors.New("prefill: the internal glob tool is unavailable to this child")
 		}
 	}
