@@ -750,7 +750,7 @@ instead appends the entries (in the list syntax above) and a one-paragraph
 legend of the `:N-M` suffix to its system prompt, telling it to Read them
 before anything else — the files are read when the child gets to them, not
 snapshotted at spawn, and the model may skip the instruction. The rest of this
-section describes the fundi behaviour. The reads run through an internal read/glob reader wired to the same
+section describes the fundi behaviour. The reads run through an internal `read`/`Glob` reader wired to the same
 executor as the child's own tools, so the child's tool set does not need
 `read`: a tool-less child (a preset with `tools: []`, or an allowlist without
 `read`) gets its files persisted as one text row — each under an

@@ -480,7 +480,7 @@ func TestBuildRafikiWorkspaceDisallowsExactlyTheList(t *testing.T) {
 		return values
 	}
 
-	// Proxied rafiki child: AskUserQuestion, the scheduler tools and the eight.
+	// Proxied rafiki child: AskUserQuestion, the scheduler tools and the ten.
 	rafiki := Build(Params{MCPConfig: "{}", WorkspaceTools: protocol.WorkspaceToolsRafiki})
 	values := countDisallowed(rafiki)
 	c.Require().Eq(1, len(values), "argv %v: want exactly one --disallowedTools element, got", rafiki)

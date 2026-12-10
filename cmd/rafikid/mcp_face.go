@@ -797,7 +797,7 @@ var mcpBlueprints = append(append(append([]tools.Tool{
 
 // mcpWorkspaceBlueprints is the workspace tier a rafiki-mode claude child works
 // through this face: Claude Code's own four spellings, the native spellings
-// ClaudeShapedWorkspace makes decline beside them, the search/list verbs that go
+// ClaudeShapedWorkspace makes decline beside them, Grep, Glob and ls, which go
 // with them, the job verbs Bash's run_in_background hands work to, and the lsp_*
 // replacements for the built-in LSP tool the mode disallows.
 //

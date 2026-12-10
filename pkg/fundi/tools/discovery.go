@@ -221,7 +221,7 @@ func rgError(err error, stderr string) error {
 //
 // --hidden is required, not optional: without it rg skips every dotfile,
 // so .env.example, .github/, and .gitignore itself are invisible to
-// glob/grep/ls. A tool that silently cannot see a file the user can see
+// Glob/Grep/ls. A tool that silently cannot see a file the user can see
 // answers "no matches" for things that exist, which is worse than being
 // slow. --hidden alone would then walk .git/objects, so it is paired
 // with a *negative* glob.

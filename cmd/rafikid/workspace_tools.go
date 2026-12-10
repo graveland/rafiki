@@ -116,7 +116,7 @@ func (c *Controller) workspaceToolsRafikiBlocker(kind string) string {
 	}
 	// ...and over the MCP face, which darajaClaudeParams gates on a
 	// configured proxy URL AND this kind being proxied at all. Without both,
-	// it injects no mcp__rafiki__* surface: the eight built-ins are
+	// it injects no mcp__rafiki__* surface: the ten built-ins are
 	// disallowed and nothing replaces them, so the child would be toolless.
 	// Both halves come from the same resolvers that gate reads
 	// (proxyEndpoint, proxyRoutesKind) — never a second notion of

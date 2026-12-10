@@ -3692,7 +3692,7 @@ whose sole other symptom is a tool surface quietly reverting.
 A RESUME (and a respawn) relaunches from that row and never re-resolves it, so
 it is the one place that can meet a mode this daemon can no longer serve. It is
 refused `CodeFailedPrecondition` (`protocol.ErrNotResumable`) rather than
-launched: the argv still disallows the eight built-ins while nothing replaces
+launched: the argv still disallows the ten built-ins while nothing replaces
 them, so the child would come back toolless with its row still claiming a mode
 nothing serves, and downgrading it to the built-ins would change its tools
 mid-conversation and rewrite a decision nobody re-made. The message names what

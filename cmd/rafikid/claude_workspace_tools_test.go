@@ -153,7 +153,7 @@ func TestWorkspaceToolsRefusedWithoutExecutorPool(t *testing.T) {
 // TestWorkspaceToolsRefusedWithoutProxyURL pins the third refusal, added on the
 // Wave-2.1 finding: darajaClaudeParams gates the whole mcp__rafiki__* surface on
 // a configured proxy URL AND this kind being proxied at all, so either miss
-// leaves the eight built-ins disallowed with nothing replacing them — a
+// leaves the ten built-ins disallowed with nothing replacing them, a
 // toolless child.
 func TestWorkspaceToolsRefusedWithoutProxyURL(t *testing.T) {
 	const want = `workspace_tools "rafiki" needs the MCP surface: this daemon serves no proxy for claude children (no proxy URL, or claude outside RAFIKI_PROXY_KINDS), so the built-in workspace tools would be disallowed and unreplaced`
@@ -492,7 +492,7 @@ var lspToolNames = []string{
 }
 
 // workspaceTierNames is the whole workspace tier a rafiki-mode claude child is
-// served on this face: Claude Code's own four spellings, the search/list verbs,
+// served on this face: Claude Code's own four spellings, Grep, Glob and ls,
 // the job verbs and lsp_*. Both the rafiki-mode test (all served) and the
 // native-mode test (none served) read it, so a tool added to the face's tier is
 // checked against a native child too.
