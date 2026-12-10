@@ -179,7 +179,14 @@ carrying it is delivered (`flushPeers`, `cmd/rafikid/peer_inbox.go`), one link
 per accepted send in the batch, withdrawn again if the hand-off fails: a turn
 that opens and ends while the message waits out its debounce window carries
 no link for it. The cause lives in memory only, so a peer row delivered after
-a daemon restart links nothing. A spawn arms its link once the child is admitted and registered, after
+a daemon restart links nothing. At most eight causes are retained per target
+(`turntrace.MaxPendingLinks`, the observer's own per-target bound), so memory
+stays bounded while delivery is held: a row accepted while eight causes are
+already retained keeps no cause and is delivered without a link, even when
+the observer has room by the time its batch is delivered. The message itself
+is delivered either way.
+
+A spawn arms its link once the child is admitted and registered, after
 every check that can refuse it; when the agent or user MCP spawner then
 delivers an initial prompt that is refused, it withdraws the link
 `Controller.spawnLinked` returned, the one the spawn armed. `Observer.LinkNext`
