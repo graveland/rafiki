@@ -684,15 +684,28 @@ func TestMCPSelfKillSuppressesTheKillerFanOut(t *testing.T) {
 // coordinator that did not act — and that worker's parent must still receive
 // the settlement fragment. userSpawner.Kill's mark names only the MCP
 // audience; it must never set the parent-facing one.
+//
+// The caller is a non-admin user, so the owner rule admits the kill only for
+// an agent that user owns: the coordinator is spawned as that user's agent and
+// the worker inherits the owner through its parent.
 func TestMCPKillStillNotifiesTheParent(t *testing.T) {
 	t.Parallel()
 	c := assert.NewAborting(t)
 	ctrl, clk, cap := killNoticeFixture(t)
 
-	coordID := spawnTestChild(t, ctrl, nil)
+	op := users.Identity{UserID: "u-op", Username: "op"}
+	spawnCtx, spawnCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer spawnCancel()
+	coord, err := ctrl.Spawn(spawnCtx, protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: fakePiBin(t), NoSession: true,
+	}, op)
+	c.NoError(err, "spawn the user's coordinator")
+	coordID := coord.ChildID
 	workerID := spawnTestChildWithParent(t, ctrl, coordID)
+	owner, ok := ctrl.OwnerUserIDForChild(workerID)
+	c.True(ok && owner == op.UserID, "the worker must be owned by the killing user, got %q", owner)
 
-	us := newUserSpawner(ctrl, users.Identity{UserID: "u-op", Username: "op"})
+	us := newUserSpawner(ctrl, op)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	c.NoError(us.Kill(ctx, workerID), "Kill")
