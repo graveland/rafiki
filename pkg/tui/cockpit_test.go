@@ -2694,6 +2694,46 @@ func TestInputGrowsWithThePromptAndStops(t *testing.T) {
 	ck.LessOrEqual(maxInputHeight, c.ta.Height(), "input grew to")
 }
 
+// A backspace must remove the whole grapheme the user sees as one character,
+// not one code point of it. bubbles < v2.2.2 moved the cursor one rune at a
+// time, so deleting after a multi-code-point grapheme (an emoji ZWJ sequence,
+// a base letter with combining marks) split it and left broken fragments --
+// the "backspacing messes up" shape. Here the family emoji is four code points
+// and one grapheme; one backspace removes all of it.
+func TestBackspaceRemovesAWholeGrapheme(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := newTestCockpit("c_1")
+	c.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	c.ta.SetValue("a👨‍👩‍👧")
+	c.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+
+	ck.Eq("a", c.ta.Value(), "backspace split the family emoji instead of removing it whole")
+}
+
+// Cursor movement across a soft-wrapped prompt must land where the user
+// expects. bubbles < v2.2.2 clamped the column to len-1 whenever a visual row
+// was full, so ↓ after ↑ on a prompt that filled its rows exactly dropped the
+// cursor into the middle of the buffer -- and the next backspace then ate a
+// character from the wrong place. Two full wrapped rows make that exact.
+func TestCursorRoundTripAcrossFullWrappedRows(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := newTestCockpit("c_1")
+	c.Update(tea.WindowSizeMsg{Width: 60, Height: 40})
+
+	wrap := c.ta.Width()
+	ck.Require().Greater(0, wrap, "fixture is vacuous: the textarea has no wrap width")
+	long := strings.Repeat("x", 2*wrap)
+	for _, r := range long {
+		c.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	ck.Require().Eq(len(long), c.ta.Column(), "fixture is vacuous: the cursor is not at the end")
+
+	c.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	c.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	ck.Eq(len(long), c.ta.Column(), "↓ after ↑ returned the cursor to column %d, want the end of the buffer (%d)", c.ta.Column(), len(long))
+}
+
 // A big paste is a file, not something you meant to type. Unrolling one buries
 // the conversation and pins the box at its cap.
 func TestLargePasteFoldsToAToken(t *testing.T) {
