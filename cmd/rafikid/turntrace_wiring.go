@@ -142,8 +142,8 @@ func (c *Controller) armSendLink(ctx context.Context, in inbox.Inbound) {
 
 // spawnCause is the cause a spawn links its child's first turn to: the
 // parent's open turn for a parented spawn, otherwise the span the operator's
-// request carried. Controller.Spawn arms it; a spawner whose initial prompt is
-// then refused computes the same cause and withdraws it (withdrawSpawnLink).
+// request carried. Controller.Spawn arms it and hands spawnLinked's caller the
+// link, which a refused initial prompt withdraws.
 func (c *Controller) spawnCause(ctx context.Context, parentID string) sendCause {
 	if parentID != "" {
 		return sendCause{sc: c.trace.TurnSpanContext(parentID), reason: "spawn"}
@@ -152,11 +152,4 @@ func (c *Controller) spawnCause(ctx context.Context, parentID string) sendCause 
 		return sendCause{sc: sc, reason: "operator"}
 	}
 	return sendCause{}
-}
-
-// withdrawSpawnLink removes the spawn link armed for childID when the spawn's
-// own initial prompt was refused: the prompt that would have opened the linked
-// turn never queued, so the child's next turn has some other cause.
-func (c *Controller) withdrawSpawnLink(childID string, cause sendCause) {
-	c.trace.UnlinkNext(childID, cause.sc, cause.reason)
 }

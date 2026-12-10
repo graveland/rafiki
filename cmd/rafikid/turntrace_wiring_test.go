@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
@@ -477,25 +479,121 @@ func TestTurnTraceRefusedConnectSendLeavesNoLink(t *testing.T) {
 }
 
 // With no inbox the write is the acceptance and can open a turn at once, so
-// sendCaused arms the link before writing and withdraws it with UnlinkNext
-// when the write fails: here the target has a row but no live process, so
-// sendFrame refuses, and the target's next turn must carry no link.
+// sendCaused arms the link before writing and withdraws exactly that link when
+// the write fails: here the target has a row but no live process, so sendFrame
+// refuses. Links other sends armed from the same span stay, in their place, and
+// a send whose link was declined because the list was full removes none.
 func TestTurnTraceFailedQueuelessSendWithdrawsItsLink(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		prior func(ctrl *Controller, cause, other trace.SpanContext)
+	}{
+		{name: "no other link", prior: func(*Controller, trace.SpanContext, trace.SpanContext) {}},
+		{name: "earlier link from the same span", prior: func(ctrl *Controller, cause, other trace.SpanContext) {
+			ctrl.trace.LinkNext("c_b", cause, "send")
+			ctrl.trace.LinkNext("c_b", other, "operator")
+		}},
+		{name: "full list", prior: func(ctrl *Controller, cause, _ trace.SpanContext) {
+			for range 8 {
+				ctrl.trace.LinkNext("c_b", cause, "send")
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctrl := ownerReadBase(t)
+			ck.True(ctrl.inbox == nil, "fixture has no inbox")
+			tp, rec := newTraceObserver(t)
+			ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
+			ctrl.publishEvent("c_a", traceTurnStart())
+			ctrl.publishEvent("c_c", traceTurnStart())
+			cause := sendCause{sc: ctrl.trace.TurnSpanContext("c_a"), reason: "send"}
+			other := ctrl.trace.TurnSpanContext("c_c")
+			ck.True(cause.sc.IsValid(), "sender turn open")
+			tc.prior(ctrl, cause.sc, other)
+			var want []trace.SpanID
+			err := ctrl.sendCaused("c_b", []byte(`{"type":"prompt","message":"m"}`), cause)
+			var ce *connectapi.ControllerError
+			ck.True(errors.As(err, &ce), "want a refusal, got %v", err)
+			ck.Eq(protocol.ErrChildNotFound, ce.Code)
+			links, trigger := traceTurnLinks(t, ctrl, rec, "c_b")
+			switch tc.name {
+			case "no other link":
+				ck.Eq("unknown", trigger)
+			case "earlier link from the same span":
+				want = []trace.SpanID{cause.sc.SpanID(), other.SpanID()}
+				ck.Eq("send", trigger, "the earlier send stays first")
+			case "full list":
+				for range 8 {
+					want = append(want, cause.sc.SpanID())
+				}
+				ck.Eq("send", trigger)
+			}
+			var got []trace.SpanID
+			for _, l := range links {
+				got = append(got, l.SpanContext.SpanID())
+			}
+			ck.EqDeep(want, got, "a failed write withdraws only its own link")
+		})
+	}
+}
+
+// The spawn link withdrawn after a refused initial prompt is the one Spawn
+// armed, even when the parent's open turn changed while the child launched:
+// here the parent opens a turn after the spawner was called and before Spawn
+// arms the link.
+func TestTurnTraceSpawnWithdrawsTheLinkItArmedAfterParentTurnChanges(t *testing.T) {
+	t.Setenv("CLAUDE_BINARY", fakePiBin(t))
 	ck := assert.NewAborting(t)
-	ctrl := ownerReadBase(t)
-	ck.True(ctrl.inbox == nil, "fixture has no inbox")
+	ctrl := newTestController(t)
 	tp, rec := newTraceObserver(t)
 	ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
-	ctrl.publishEvent("c_a", traceTurnStart())
-	cause := sendCause{sc: ctrl.trace.TurnSpanContext("c_a"), reason: "send"}
-	ck.True(cause.sc.IsValid(), "sender turn open")
-	err := ctrl.sendCaused("c_b", []byte(`{"type":"prompt","message":"m"}`), cause)
-	var ce *connectapi.ControllerError
-	ck.True(errors.As(err, &ce), "want a refusal, got %v", err)
-	ck.Eq(protocol.ErrChildNotFound, ce.Code)
-	links, trigger := traceTurnLinks(t, ctrl, rec, "c_b")
-	ck.Len(links, 0, "a failed write must withdraw its link")
+	parentID := spawnTestChild(t, ctrl, nil)
+	ck.False(ctrl.trace.TurnSpanContext(parentID).IsValid(), "parent idle when the spawner is called")
+	ctrl.children = &turnOpeningChildStore{open: func(rec childstore.ChildRecord) bool {
+		if rec.ChildID == parentID {
+			return false
+		}
+		ctrl.publishEvent(parentID, traceTurnStart())
+		return true
+	}}
+	ctrl.breaches.mark(parentID)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	_, err := newControllerSpawner(ctrl, parentID).Spawn(ctx, tools.SpawnSpec{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), Prompt: "start",
+	})
+	cancel()
+	ck.Error(err, "the initial prompt must be refused")
+	ck.True(ctrl.trace.TurnSpanContext(parentID).IsValid(), "the parent turn opened during the spawn")
+	ctrl.breaches.clear(parentID)
+	var childID string
+	for _, snap := range ctrl.st.List() {
+		if p, _ := ctrl.st.ParentOf(snap.ChildID); p == parentID {
+			childID = snap.ChildID
+		}
+	}
+	ck.True(childID != "", "spawned child id")
+	links, trigger := traceTurnLinks(t, ctrl, rec, childID)
+	ck.Len(links, 0, "the link Spawn armed is withdrawn")
 	ck.Eq("unknown", trigger)
+}
+
+// turnOpeningChildStore calls open on each upsert until open reports it acted.
+// A fresh spawn upserts its child's row before it arms the spawn link.
+type turnOpeningChildStore struct {
+	stubChildStore
+	mu   sync.Mutex
+	done bool
+	open func(childstore.ChildRecord) bool
+}
+
+func (s *turnOpeningChildStore) Upsert(_ context.Context, rec childstore.ChildRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.done {
+		s.done = s.open(rec)
+	}
+	return nil
 }
 
 // An accepted spawn whose own initial prompt is refused (here: the parent is

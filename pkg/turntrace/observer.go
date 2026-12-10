@@ -60,6 +60,9 @@ type Observer struct {
 
 	mu       sync.Mutex
 	children map[string]*childState
+	// lastLink numbers every link LinkNext arms, so a Link handle names one
+	// insertion even when several carry the same span and reason.
+	lastLink uint64
 }
 
 // New returns an Observer. A nil TracerProvider traces nothing, a nil
@@ -83,8 +86,10 @@ type childState struct {
 	turn *turnState
 
 	// pendingLinks belong to the child's NEXT turn; pendingReason is the first
-	// link's reason, used as the next turn's trigger.
+	// link's reason, used as the next turn's trigger. pendingIDs[i] is the
+	// number LinkNext gave pendingLinks[i].
 	pendingLinks  []trace.Link
+	pendingIDs    []uint64
 	pendingReason string
 
 	// stashedUser is a user text seen before TurnStart; it is applied to the
@@ -206,6 +211,7 @@ func (o *Observer) observeTurnStart(childID string, start *rafikiv1.TurnStart, t
 	links := cs.pendingLinks
 	trigger := cs.pendingReason
 	cs.pendingLinks = nil
+	cs.pendingIDs = nil
 	cs.pendingReason = ""
 	if trigger == "" {
 		trigger = "unknown"
@@ -595,58 +601,70 @@ func (o *Observer) ObserveSubagent(childID, messageID, parentToolUseID string) {
 	o.childLocked(childID).parents[messageID] = parentToolUseID
 }
 
-// LinkNext records a span link for targetChildID's next turn.
+// Link names one link LinkNext armed. Its zero value names none.
+type Link struct {
+	o       *Observer
+	childID string
+	id      uint64
+}
+
+// LinkNext records a span link for targetChildID's next turn and returns a
+// handle that withdraws exactly that link.
 //
 // It keeps at most maxPendingLinks links per target: a caller that links
 // without the target ever opening a turn must not be able to grow the slice
 // without bound, and the FIRST link is the one that sets rafiki.turn.trigger,
-// so the oldest are the ones worth keeping.
-func (o *Observer) LinkNext(targetChildID string, sc trace.SpanContext, reason string) {
+// so the oldest are the ones worth keeping. A link declined for that reason
+// returns the zero Link, so withdrawing it never removes another caller's.
+func (o *Observer) LinkNext(targetChildID string, sc trace.SpanContext, reason string) Link {
 	if o == nil || !sc.IsValid() {
-		return
+		return Link{}
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	cs := o.childLocked(targetChildID)
 	if len(cs.pendingLinks) >= maxPendingLinks {
-		return
+		return Link{}
 	}
 	if len(cs.pendingLinks) == 0 {
 		cs.pendingReason = reason
 	}
+	o.lastLink++
 	cs.pendingLinks = append(cs.pendingLinks, trace.Link{
 		SpanContext: sc,
 		Attributes:  []attribute.KeyValue{attribute.String("rafiki.link.reason", reason)},
 	})
+	cs.pendingIDs = append(cs.pendingIDs, o.lastLink)
+	return Link{o: o, childID: targetChildID, id: o.lastLink}
 }
 
-// UnlinkNext withdraws one pending link LinkNext armed for targetChildID's
-// next turn, matched by span context and reason. A caller that must arm a link
-// before an action whose failure it learns only afterwards withdraws it when
-// the action fails, so the link never attaches to a later, unrelated turn.
-// Other callers' links for the same target are kept, and the trigger becomes
-// the reason of whichever link is then first. A link an opened turn already
-// consumed is gone, so withdrawing it does nothing.
-func (o *Observer) UnlinkNext(targetChildID string, sc trace.SpanContext, reason string) {
-	if o == nil || !sc.IsValid() {
+// Withdraw removes the link l names from its target's next turn. A caller
+// that must arm a link before an action whose failure it learns only
+// afterwards withdraws it when the action fails, so the link never attaches to
+// a later, unrelated turn. Other links for the same target are kept, in order,
+// and the trigger becomes the reason of whichever link is then first. A link
+// an opened turn already consumed is gone, so withdrawing it does nothing.
+func (l Link) Withdraw() {
+	if l.o == nil {
 		return
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	cs := o.children[targetChildID]
+	l.o.mu.Lock()
+	defer l.o.mu.Unlock()
+	cs := l.o.children[l.childID]
 	if cs == nil {
 		return
 	}
-	for i, l := range cs.pendingLinks {
-		if !l.SpanContext.Equal(sc) || linkReason(l) != reason {
+	for i, id := range cs.pendingIDs {
+		if id != l.id {
 			continue
 		}
 		cs.pendingLinks = append(cs.pendingLinks[:i], cs.pendingLinks[i+1:]...)
+		cs.pendingIDs = append(cs.pendingIDs[:i], cs.pendingIDs[i+1:]...)
 		cs.pendingReason = ""
 		if len(cs.pendingLinks) > 0 {
 			cs.pendingReason = linkReason(cs.pendingLinks[0])
 		} else {
-			cs.pendingLinks = nil
+			cs.pendingLinks, cs.pendingIDs = nil, nil
 		}
 		return
 	}

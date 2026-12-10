@@ -176,9 +176,12 @@ the acceptance, the link is armed before the write and withdrawn if the write
 fails. A spawn arms its link once the child is admitted and registered, after
 every check that can refuse it; when the agent or user MCP spawner then
 delivers an initial prompt that is refused, it withdraws the link
-(`withdrawSpawnLink`). Withdrawal is `Observer.UnlinkNext`
-(`pkg/turntrace/observer.go`), which removes that one pending link and keeps
-any other caller's links for the same target.
+`Controller.spawnLinked` returned, the one the spawn armed. `Observer.LinkNext`
+(`pkg/turntrace/observer.go`) returns a `Link` handle naming that one
+insertion, and `Link.Withdraw` removes exactly it and keeps every other link
+for the same target, even one with the same span and reason; a link declined
+because the target already holds the maximum of pending links returns the
+zero handle, which withdraws nothing.
 
 Because links do not reparent, a whole agent tree is one query over the
 root-child attribute rather than a trace walk. In Grafana/Tempo TraceQL:

@@ -2378,6 +2378,19 @@ func (c *Controller) checkLoginProvider(ctx context.Context, name, ownerUserID s
 }
 
 func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner users.Identity) (protocol.SpawnResponseData, error) {
+	return c.spawn(ctx, req, owner, nil)
+}
+
+// spawnLinked is Spawn that also returns the link it armed for the child's
+// first turn, so a caller whose initial prompt is then refused withdraws
+// exactly that link (the zero Link when none was armed).
+func (c *Controller) spawnLinked(ctx context.Context, req protocol.SpawnRequest, owner users.Identity) (protocol.SpawnResponseData, turntrace.Link, error) {
+	var link turntrace.Link
+	res, err := c.spawn(ctx, req, owner, &link)
+	return res, link, err
+}
+
+func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner users.Identity, link *turntrace.Link) (protocol.SpawnResponseData, error) {
 	// The model the REQUEST named, captured before applyPreset can replace it
 	// with the preset's: resolveRouting parses both and merges spawn over
 	// preset, so it needs the original spelled-out here.
@@ -2992,14 +3005,18 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// Causality for the child's first turn, armed once the spawn is accepted:
 	// a refused spawn returned above and leaves no link, and nothing after this
 	// point fails a fresh spawn (activateLiveChild's fresh branch returns no
-	// error), so the link never needs withdrawing. The child cannot open
+	// error). A caller that delivers an initial prompt gets the link back and
+	// withdraws it if that prompt is refused. The child cannot open
 	// a turn yet (its first prompt is delivered after Spawn returns), so the
 	// link still precedes any event the turn publishes. A parent's open turn is
 	// the cause when a coordinator spawned it; otherwise whatever span the
 	// operator's request carried (a Connect server span, a CLI call, a
 	// scheduler fire) is. With neither, the turn opens with trigger "unknown".
 	spawnCause := c.spawnCause(ctx, req.ParentChildID)
-	c.trace.LinkNext(childID, spawnCause.sc, spawnCause.reason)
+	armed := c.trace.LinkNext(childID, spawnCause.sc, spawnCause.reason)
+	if link != nil {
+		*link = armed
+	}
 
 	// Assign the ledger row now that the child is admitted and registered.
 	// Ordering is load-bearing: phase 05 refuses spawns for depth, cost and
@@ -4886,14 +4903,13 @@ func (c *Controller) sendCaused(childID string, frame json.RawMessage, cause sen
 		// With no queue, the write is the acceptance and a turn can open from
 		// it at once, so the link is armed first and withdrawn if the write
 		// fails.
-		in, ok := inboundFromFrame(childID, frame)
-		linked := ok && cause.sc.IsValid() && in.Mode != inbox.ModeAbort
-		if linked {
-			c.trace.LinkNext(childID, cause.sc, cause.reason)
+		var link turntrace.Link
+		if in, ok := inboundFromFrame(childID, frame); ok && in.Mode != inbox.ModeAbort {
+			link = c.trace.LinkNext(childID, cause.sc, cause.reason)
 		}
 		err := c.sendFrame(childID, frame)
-		if err != nil && linked {
-			c.trace.UnlinkNext(childID, cause.sc, cause.reason)
+		if err != nil {
+			link.Withdraw()
 		}
 		return err
 	}

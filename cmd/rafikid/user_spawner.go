@@ -113,10 +113,7 @@ func (s *userSpawner) Spawn(ctx context.Context, spec tools.SpawnSpec) (tools.Ag
 	// and MCP does not go through it, while Controller.Spawn only stats cwd
 	// for kinds it forks locally — so this surface carries the check itself.
 	req := userSpawnRequest(kind, spec)
-	// The same cause Controller.Spawn arms, captured now so a refused
-	// initial prompt can withdraw it.
-	spawnCause := s.c.spawnCause(ctx, req.ParentChildID)
-	res, err := s.c.Spawn(ctx, req, s.owner)
+	res, spawnLink, err := s.c.spawnLinked(ctx, req, s.owner)
 	if err != nil {
 		return tools.AgentInfo{}, err
 	}
@@ -126,7 +123,7 @@ func (s *userSpawner) Spawn(ctx context.Context, spec tools.SpawnSpec) (tools.Ag
 			return tools.AgentInfo{}, mErr
 		}
 		if sErr := s.c.Send(res.ChildID, frame); sErr != nil {
-			s.c.withdrawSpawnLink(res.ChildID, spawnCause)
+			spawnLink.Withdraw()
 			return tools.AgentInfo{}, fmt.Errorf("agent %s started but its prompt could not be delivered: %w", res.ChildID, sErr)
 		}
 	}

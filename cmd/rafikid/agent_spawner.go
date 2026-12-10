@@ -706,10 +706,7 @@ func (s *controllerSpawner) Spawn(ctx context.Context, spec tools.SpawnSpec) (to
 	// supplied Cwd: stored state, never a tool argument. An empty id is the
 	// anonymous-chain shape and stamps nothing, exactly as an empty identity
 	// used to.
-	// The same cause Controller.Spawn arms, captured now so a refused
-	// initial prompt can withdraw it.
-	spawnCause := s.c.spawnCause(ctx, req.ParentChildID)
-	res, err := s.c.Spawn(ctx, req, users.Identity{UserID: self.OwnerUserID})
+	res, spawnLink, err := s.c.spawnLinked(ctx, req, users.Identity{UserID: self.OwnerUserID})
 	if err != nil {
 		return tools.AgentInfo{}, err
 	}
@@ -719,7 +716,7 @@ func (s *controllerSpawner) Spawn(ctx context.Context, spec tools.SpawnSpec) (to
 			return tools.AgentInfo{}, mErr
 		}
 		if sErr := s.c.Send(res.ChildID, frame); sErr != nil {
-			s.c.withdrawSpawnLink(res.ChildID, spawnCause)
+			spawnLink.Withdraw()
 			return tools.AgentInfo{}, fmt.Errorf("agent %s started but its prompt could not be delivered: %w", res.ChildID, sErr)
 		}
 	}

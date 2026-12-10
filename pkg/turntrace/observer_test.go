@@ -397,23 +397,21 @@ func TestLinksAttachToNextTurn(t *testing.T) {
 // A withdrawn link leaves the target's next turn exactly as if it had never
 // been armed, while another caller's link for the same target survives and
 // becomes the trigger.
-func TestUnlinkNextWithdrawsOnlyTheMatchingLink(t *testing.T) {
+func TestLinkWithdrawRemovesOnlyItsOwnLink(t *testing.T) {
 	o, rec := newObserver(t, policyAll(), metaFor, nil)
 	o.Observe("A", evTurnStart(tsAt(0), ""))
 	aSC := o.TurnSpanContext("A")
 	o.Observe("C", evTurnStart(tsAt(0), ""))
 	cSC := o.TurnSpanContext("C")
 
-	o.LinkNext("B", aSC, "spawn")
+	spawn := o.LinkNext("B", aSC, "spawn")
 	o.LinkNext("B", cSC, "send")
-	o.UnlinkNext("B", aSC, "send") // wrong reason: nothing withdrawn
-	o.UnlinkNext("B", aSC, "spawn")
-	o.UnlinkNext("B", aSC, "spawn") // already withdrawn: no-op
+	spawn.Withdraw()
+	spawn.Withdraw() // already withdrawn: no-op
 	o.Observe("B", evTurnStart(tsAt(2), ""))
 	o.Observe("B", evTurnEnd(tsAt(3), rafikiv1.StopReason_STOP_REASON_END_TURN, nil))
 
-	o.LinkNext("D", aSC, "send")
-	o.UnlinkNext("D", aSC, "send")
+	o.LinkNext("D", aSC, "send").Withdraw()
 	o.Observe("D", evTurnStart(tsAt(4), ""))
 	o.Observe("D", evTurnEnd(tsAt(5), rafikiv1.StopReason_STOP_REASON_END_TURN, nil))
 
@@ -427,6 +425,42 @@ func TestUnlinkNextWithdrawsOnlyTheMatchingLink(t *testing.T) {
 	c.Eq(1, len(d), "D turn spans")
 	c.Eq(0, len(d[0].Links()), "withdrawn link must not attach")
 	c.Eq("unknown", attrsOf(d[0])["rafiki.turn.trigger"].AsString(), "no trigger")
+}
+
+// A handle names one insertion: withdrawing the later of two links with the
+// same span and reason keeps the earlier one in its place, and a link declined
+// because the list was full withdraws nothing.
+func TestLinkWithdrawNamesOneInsertion(t *testing.T) {
+	o, rec := newObserver(t, policyAll(), metaFor, nil)
+	o.Observe("A", evTurnStart(tsAt(0), ""))
+	aSC := o.TurnSpanContext("A")
+	o.Observe("C", evTurnStart(tsAt(0), ""))
+	cSC := o.TurnSpanContext("C")
+	c := assert.NewAborting(t)
+
+	o.LinkNext("B", aSC, "send")
+	o.LinkNext("B", cSC, "spawn")
+	o.LinkNext("B", aSC, "send").Withdraw()
+	o.Observe("B", evTurnStart(tsAt(2), ""))
+	o.Observe("B", evTurnEnd(tsAt(3), rafikiv1.StopReason_STOP_REASON_END_TURN, nil))
+	b := spansNamed(rec.Ended(), "invoke_agent B")
+	c.Eq(1, len(b))
+	c.Eq(2, len(b[0].Links()))
+	c.Eq(aSC.SpanID(), b[0].Links()[0].SpanContext.SpanID(), "the earlier link keeps its place")
+	c.Eq(cSC.SpanID(), b[0].Links()[1].SpanContext.SpanID())
+	c.Eq("send", attrsOf(b[0])["rafiki.turn.trigger"].AsString())
+
+	for range maxPendingLinks {
+		o.LinkNext("E", aSC, "send")
+	}
+	declined := o.LinkNext("E", aSC, "send")
+	c.Eq(Link{}, declined, "a full list declines the link")
+	declined.Withdraw()
+	o.Observe("E", evTurnStart(tsAt(4), ""))
+	o.Observe("E", evTurnEnd(tsAt(5), rafikiv1.StopReason_STOP_REASON_END_TURN, nil))
+	e := spansNamed(rec.Ended(), "invoke_agent E")
+	c.Eq(1, len(e))
+	c.Eq(maxPendingLinks, len(e[0].Links()), "withdrawing a declined link removes none")
 }
 
 func TestParentForResolvesSubagentThread(t *testing.T) {
@@ -510,7 +544,7 @@ func TestNilObserverIsNoop(t *testing.T) {
 	var o *Observer
 	o.Observe("c1", evTurnStart(tsAt(0), ""))
 	o.ObserveSubagent("c1", "m", "p")
-	o.LinkNext("c1", trace.SpanContext{}, "reason")
+	o.LinkNext("c1", trace.SpanContext{}, "reason").Withdraw()
 	o.ChildGone("c1")
 	o.Shutdown()
 
