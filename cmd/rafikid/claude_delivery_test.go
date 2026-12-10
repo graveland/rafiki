@@ -803,3 +803,19 @@ func (r *claudeDeliveryRegistry) generationCount() int {
 	defer r.mu.Unlock()
 	return len(r.gens)
 }
+
+// The carried-message preamble names one message in the singular and several
+// in the plural, with no claim about who sent them.
+func TestUndeliveredTextSingularAndPlural(t *testing.T) {
+	if got, want := undeliveredText([]undelivered{{text: "one"}}),
+		"This message was not confirmed in a request before your previous turn was interrupted.\n"+
+			"\n[message 1 of 1]\none\n"; got != want {
+		t.Errorf("one message:\n got %q\nwant %q", got, want)
+	}
+	if got, want := undeliveredText([]undelivered{{text: "one"}, {text: "two"}}),
+		"These 2 messages were not confirmed in a request before your previous turn was interrupted. "+
+			"These are separate messages, oldest first.\n"+
+			"\n[message 1 of 2]\none\n\n[message 2 of 2]\ntwo\n"; got != want {
+		t.Errorf("two messages:\n got %q\nwant %q", got, want)
+	}
+}

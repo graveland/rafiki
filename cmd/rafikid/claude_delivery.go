@@ -745,9 +745,12 @@ func rejectsAFlag(stderr string) bool {
 // neither authorship nor request membership is inferred from the recovery.
 func undeliveredText(msgs []undelivered) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "These %s were not confirmed in a request before your previous turn was interrupted. "+
-		"These are separate messages, oldest first.\n",
-		pluralise(len(msgs), "message"))
+	if len(msgs) == 1 {
+		b.WriteString("This message was not confirmed in a request before your previous turn was interrupted.\n")
+	} else {
+		fmt.Fprintf(&b, "These %d messages were not confirmed in a request before your previous turn was interrupted. "+
+			"These are separate messages, oldest first.\n", len(msgs))
+	}
 	for i, m := range msgs {
 		fmt.Fprintf(&b, "\n[message %d of %d", i+1, len(msgs))
 		if n := len(m.attachments); n > 0 {
