@@ -475,3 +475,25 @@ func TestTurnTraceRefusedConnectSendLeavesNoLink(t *testing.T) {
 	links, _ := traceTurnLinks(t, ctrl, rec, "c_b")
 	ck.Len(links, 0)
 }
+
+// With no inbox the write is the acceptance and can open a turn at once, so
+// sendCaused arms the link before writing and withdraws it with UnlinkNext
+// when the write fails: here the target has a row but no live process, so
+// sendFrame refuses, and the target's next turn must carry no link.
+func TestTurnTraceFailedQueuelessSendWithdrawsItsLink(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := ownerReadBase(t)
+	ck.True(ctrl.inbox == nil, "fixture has no inbox")
+	tp, rec := newTraceObserver(t)
+	ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
+	ctrl.publishEvent("c_a", traceTurnStart())
+	cause := sendCause{sc: ctrl.trace.TurnSpanContext("c_a"), reason: "send"}
+	ck.True(cause.sc.IsValid(), "sender turn open")
+	err := ctrl.sendCaused("c_b", []byte(`{"type":"prompt","message":"m"}`), cause)
+	var ce *connectapi.ControllerError
+	ck.True(errors.As(err, &ce), "want a refusal, got %v", err)
+	ck.Eq(protocol.ErrChildNotFound, ce.Code)
+	links, trigger := traceTurnLinks(t, ctrl, rec, "c_b")
+	ck.Len(links, 0, "a failed write must withdraw its link")
+	ck.Eq("unknown", trigger)
+}

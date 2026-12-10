@@ -2985,7 +2985,9 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	sandboxOwnedChild = ""
 
 	// Causality for the child's first turn, armed once the spawn is accepted:
-	// a refused spawn returned above and leaves no link. The child cannot open
+	// a refused spawn returned above and leaves no link, and nothing after this
+	// point fails a fresh spawn (activateLiveChild's fresh branch returns no
+	// error), so the link never needs withdrawing. The child cannot open
 	// a turn yet (its first prompt is delivered after Spawn returns), so the
 	// link still precedes any event the turn publishes. A parent's open turn is
 	// the cause when a coordinator spawned it; otherwise whatever span the
@@ -3048,8 +3050,6 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// instead); pass zero values for clarity.
 	res, err := c.activateLiveChild(childID, ch, bin, req, nil, false, "", "")
 	if err != nil {
-		// The spawn failed after all, so no first turn is coming from it.
-		c.trace.UnlinkNext(childID, spawnCause.sc, spawnCause.reason)
 		return res, err
 	}
 	// The spawn-time warnings, on the response the caller reads and in this
