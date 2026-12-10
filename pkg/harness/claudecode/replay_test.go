@@ -62,6 +62,32 @@ func TestReplayRenamesMappedToolWhenPresent(t *testing.T) {
 	c.Eq(`{"file_path":"/tmp/a"}`, string(use.Input), "input untouched")
 }
 
+// TestReplayKeepsNativeGrepAndGlobAsToolCalls: Claude Code's Grep and Glob are
+// the same tools, under the same names, as fundi's, so a run that has them
+// keeps the borrowed calls as calls. Dropping either map entry would render
+// them as text and the model would stop seeing its own search history as
+// calls it could repeat.
+func TestReplayKeepsNativeGrepAndGlobAsToolCalls(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	for _, name := range []string{"Grep", "Glob"} {
+		in := message(msg.Assistant, msg.ToolUse{
+			ID: "t1", Name: name, Input: json.RawMessage(`{"pattern":"x"}`),
+		})
+		got := NewReplayer(hasTools(name)).Replay(in)
+
+		c.Require().Len(got.Content, 1, name)
+		use, ok := got.Content[0].(msg.ToolUse)
+		c.Require().True(ok, "%s stays a tool_use", name)
+		c.Eq(name, use.Name, "same name on the fundi side")
+		c.Eq(`{"pattern":"x"}`, string(use.Input), "input untouched")
+
+		absent := NewReplayer(hasTools("read")).Replay(in)
+		c.Require().Len(absent.Content, 1, name)
+		c.Eq(callText(name, `{"pattern":"x"}`), absent.Content[0].(msg.Text).Text, "%s renders as text when the run lacks it", name)
+	}
+}
+
 // TestReplayRendersMappedToolAsTextWhenAbsent pins the other half of the map:
 // a tool the run does not have becomes text, and so does its result.
 func TestReplayRendersMappedToolAsTextWhenAbsent(t *testing.T) {

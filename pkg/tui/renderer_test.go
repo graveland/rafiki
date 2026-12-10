@@ -256,8 +256,11 @@ func TestToolArgumentIsOneBoundedLine(t *testing.T) {
 // A guessed tool name degrades silently to the JSON fallback and looks like it
 // works, so the map is pinned against the real registry.
 func TestToolArgKeysNameRealTools(t *testing.T) {
+	// Retired spellings stay only so stored transcripts of earlier versions render.
+	retired := map[string]bool{"grep": true, "glob": true}
 	for name := range toolArgKeys {
 		_, ok := tools.TierOf(name)
+		ok = ok || retired[name]
 		assert.NewCollecting(t).True(ok, "toolArgKeys names %q, which is not a registered tool", name)
 	}
 }

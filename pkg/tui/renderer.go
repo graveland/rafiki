@@ -44,6 +44,10 @@ var toolArgKeys = map[string][]string{
 	"ls":          {"path"},
 	"Glob":        {"pattern"},
 	"Grep":        {"pattern"},
+	// The lowercase spellings are the names earlier versions stored; a resumed
+	// child's history still holds those calls and must keep rendering.
+	"glob":        {"pattern"},
+	"grep":        {"pattern"},
 	"websearch":   {"query"},
 	"webfetch":    {"url"},
 	"skill":       {"name"},
