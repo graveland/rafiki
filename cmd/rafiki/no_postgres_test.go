@@ -17,12 +17,12 @@ import (
 // so one import of a package that happens to contain a pgxpool field is enough.
 //
 // Two bans, because one does not imply the other. pgx/libpq, because rafiki is a
-// socket client and must never open a database. And pkg/embedpg, because a
-// pgx-only ban cannot catch it: embedpg imports no pgx (it shells out to the
-// postgres binaries it downloads), so a client importing it would pass a pgx
-// check while pulling the whole server-management stack into the client. setup
-// reaches the database only by exec'ing rafikid with RAFIKI_DB in the subprocess
-// environment.
+// socket client and must never open a database. And the daemon-only packages
+// below, because a pgx-only ban cannot catch them: pkg/embedpg imports no pgx
+// (it shells out to the postgres binaries it downloads), and pkg/secretsdb is
+// a store the client must reach over the Control plane rather than by opening
+// its own pool. setup reaches the database only by exec'ing rafikid with
+// RAFIKI_DB in the subprocess environment.
 //
 // These are linker-level assertions, which are the only kind that cannot be
 // satisfied by a convention nobody re-reads. They shell out to `go list` rather
@@ -44,18 +44,31 @@ func TestClientDoesNotLinkPostgres(t *testing.T) {
 			t.Errorf("cmd/rafiki links %s. rafiki is a socket client and must never open a database; "+
 				"find the path with: go mod why -m github.com/jackc/pgx/v5", dep)
 		}
-		if strings.TrimSpace(dep) == embedpgImportPath {
-			t.Errorf("cmd/rafiki links %s. pkg/embedpg runs the daemon's private PostgreSQL and is "+
-				"daemon-only: setup reaches the database by exec'ing rafikid with RAFIKI_DB in its "+
-				"environment, never by importing the server", embedpgImportPath)
+		trimmed := strings.TrimSpace(dep)
+		for _, banned := range daemonOnlyImports {
+			if trimmed == banned.path {
+				t.Errorf("cmd/rafiki links %s. %s", banned.path, banned.reason)
+			}
 		}
 	}
 }
 
-// embedpgImportPath is the daemon-only package the client must never link. It
-// is spelled out rather than imported for the reason above: importing it to
-// name it would be the violation the test exists to catch.
-const embedpgImportPath = "go.graveland.dev/rafiki/pkg/embedpg"
+// The daemon-only packages the client must never link. They are spelled out
+// rather than imported for the reason above: importing one to name it would be
+// the violation the test exists to catch.
+const (
+	embedpgImportPath   = "go.graveland.dev/rafiki/pkg/embedpg"
+	secretsdbImportPath = "go.graveland.dev/rafiki/pkg/secretsdb"
+)
+
+var daemonOnlyImports = []struct{ path, reason string }{
+	{embedpgImportPath, "pkg/embedpg runs the daemon's private PostgreSQL and is " +
+		"daemon-only: setup reaches the database by exec'ing rafikid with RAFIKI_DB in its " +
+		"environment, never by importing the server"},
+	{secretsdbImportPath, "pkg/secretsdb owns the secrets pool and seals values with " +
+		"RAFIKI_SECRETS_KEY; the client lists and writes definitions over Control RPCs and " +
+		"never opens the store"},
+}
 
 // TestClientDoesNotLinkOIDC pins the other half of the split: the Login flow
 // is driven by the daemon, so the client links no OIDC library and never
