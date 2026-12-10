@@ -3198,7 +3198,6 @@ func (c *Controller) activateLiveChild(
 
 		c.syncWorkerSilence(childID, ch, ch.Status())
 		go c.monitorChild(childID, ch)
-		c.kickPeerInbox(childID)
 
 		return protocol.SpawnResponseData{
 			ChildID:     childID,

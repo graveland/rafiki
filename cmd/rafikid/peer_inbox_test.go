@@ -25,6 +25,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/sched"
 	"go.graveland.dev/rafiki/pkg/server"
+	"go.graveland.dev/rafiki/pkg/users"
 )
 
 // peerPending reads every pending peer row of childID, oldest first.
@@ -687,4 +688,107 @@ func TestClaudeDeliveryPeerBatchReceiptsEveryRow(t *testing.T) {
 	ck.True(ok)
 	ck.Eq("These 2 messages were not confirmed in a request before your previous turn was interrupted. "+
 		"These are separate messages, oldest first.\n\n[message 1 of 2]\n"+first+"\n\n[message 2 of 2]\n"+second+"\n", body)
+}
+
+// committedThenErr commits an Accept and then reports the caller's context
+// error, as a store does when the reply to a committed insert is lost.
+type committedThenErr struct{ *peerTestStore }
+
+func (s committedThenErr) Accept(ctx context.Context, in inbox.Inbound) (inbox.Inbound, error) {
+	if _, err := s.peerTestStore.Accept(ctx, in); err != nil {
+		return inbox.Inbound{}, err
+	}
+	return inbox.Inbound{}, context.Canceled
+}
+
+func TestPeerCommittedButErroredAcceptIsStillDelivered(t *testing.T) {
+	h := peerFixture(t, protocol.StatusIdle)
+	c := assert.NewAborting(t)
+	h.inbox = h.newInboxQueue(committedThenErr{h.rows})
+	_, err := h.trySend("A", "committed, reply lost")
+	c.ErrorIs(err, context.Canceled)
+	c.Len(h.pending(t), 1, "the row committed")
+	h.f.Advance(peerQuiet)
+	c.EqDeep([]string{"committed, reply lost"}, h.messages(), "the window armed at accept delivers it")
+	c.Empty(h.pending(t))
+}
+
+// At boot the schedule gate is closed until budget breaches are seeded; a
+// flush then re-arms itself and delivers once the gate opens.
+func TestPeerClosedScheduleGateRetries(t *testing.T) {
+	h := peerFixture(t, protocol.StatusIdle)
+	c := assert.NewAborting(t)
+	h.schedGate.mu.Lock()
+	h.schedGate.open = false
+	h.schedGate.mu.Unlock()
+	h.send(t, "A", "after boot")
+	h.f.Advance(peerQuiet)
+	c.Empty(h.frames)
+	h.schedGate.mu.Lock()
+	h.schedGate.open = true
+	h.schedGate.mu.Unlock()
+	h.f.Advance(peerRetry)
+	c.EqDeep([]string{"after boot"}, h.messages())
+}
+
+// A target whose row now belongs to another daemon is not delivered to.
+func TestPeerFlushSkipsATargetThisDaemonDoesNotOwn(t *testing.T) {
+	h := peerFixture(t, protocol.StatusIdle)
+	c := assert.NewAborting(t)
+	h.send(t, "A", "accepted while owned")
+	h.daemonID = "mine"
+	c.NoError(h.st.Update("recipient", func(s *childstore.Session) {
+		s.Kind = protocol.KindClaude
+		s.Labels["rafiki/daemon"] = "theirs"
+	}))
+	h.f.Advance(peerCeiling)
+	c.Empty(h.frames)
+	c.Len(h.pending(t), 1)
+}
+
+// After a restart no peer state survives. A pending peer row for an exited
+// target is delivered by the activation of a real Resume.
+func TestPeerPendingRowDeliveredByResumeAfterRestart(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctrl.schedGate.open = true
+	store := inbox.NewMemory()
+	ctrl.inbox = ctrl.newInboxQueue(store)
+	ctx := t.Context()
+	res, err := ctrl.Spawn(ctx, protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: fakePiBin(t), NoSession: true}, users.Identity{})
+	ck.Require().NoError(err, "spawn")
+	id := res.ChildID
+	killCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = ctrl.Kill(killCtx, id, 2*time.Second, 500*time.Millisecond)
+	ck.Require().NoError(err, "kill")
+	waitForExited(t, ctrl.st, id, 5*time.Second)
+
+	// What the previous daemon left: a committed peer row and no state.
+	wrapped, err := renderAgentMessage("c_peer", "", "left before the restart")
+	ck.NoError(err)
+	row, err := store.Accept(ctx, inbox.Inbound{ChildID: id, Mode: inbox.ModeSteer, Source: inbox.PeerSource, Key: "c_peer", Text: wrapped})
+	ck.NoError(err)
+	ctrl.peerStates.Delete(id)
+
+	delivered := make(chan string, 4)
+	ctrl.sendFrameFn = func(_ string, raw json.RawMessage) error {
+		var fr peerFrame
+		if json.Unmarshal(raw, &fr) == nil {
+			delivered <- fr.Message
+		}
+		return nil
+	}
+	t.Setenv("CLAUDE_BINARY", fakePiBin(t))
+	_, err = ctrl.Resume(ctx, id, "")
+	ck.Require().NoError(err, "resume")
+	select {
+	case msg := <-delivered:
+		ck.StrContains(msg, "left before the restart")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the resumed target was never handed its pending peer row")
+	}
+	rows, err := peerPending(ctx, store, id)
+	ck.NoError(err)
+	ck.Empty(rows, "row %s still pending", row.ID)
 }

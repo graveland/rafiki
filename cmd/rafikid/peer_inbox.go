@@ -208,24 +208,27 @@ func (c *Controller) acceptPeer(ctx context.Context, in inbox.Inbound) (string, 
 		return "", &connectapi.ControllerError{Code: protocol.ErrUnavailable, Message: "peer messages must be sent through the target's daemon"}
 	}
 	var id string
+	var err error
 	if db, ok := c.inboxStore.(*inboxdb.Store); ok {
-		row, err := db.AcceptPeer(ctx, in, c.daemonID)
+		var row inbox.Inbound
+		row, err = db.AcceptPeer(ctx, in, c.daemonID)
 		if errors.Is(err, inboxdb.ErrPeerTargetChanged) {
 			return "", &connectapi.ControllerError{Code: protocol.ErrUnavailable, Message: "peer target is no longer available here"}
 		}
-		if err != nil {
-			return "", err
-		}
 		id = row.ID
 	} else {
-		var err error
-		if id, err = c.inbox.Accept(ctx, in); err != nil {
-			return "", err
-		}
+		id, err = c.inbox.Accept(ctx, in)
 	}
-	c.armSendLink(ctx, in)
+	// A store error does not prove nothing was written: a cancelled caller
+	// can lose the reply to a committed insert. Open a window either way, so
+	// a row that did commit is tracked and delivered by its deadline rather
+	// than waiting for the target's next activation.
 	c.peerState(in.ChildID).admit(id, c.now())
 	c.kickPeerInbox(in.ChildID)
+	if err != nil {
+		return "", err
+	}
+	c.armSendLink(ctx, in)
 	return id, nil
 }
 
