@@ -441,6 +441,9 @@ func TestTurnTraceRefusedAgentSendLeavesNoLink(t *testing.T) {
 			ck.Eq("unknown", trigger)
 		})
 	}
+	// A send to the sender's own descendant is a direct row and links the
+	// target's next turn at acceptance; a peer message links at delivery
+	// (TestPeerSendLinkArmedWhenTheBatchIsDelivered).
 	t.Run("accepted", func(t *testing.T) {
 		ck := assert.NewAborting(t)
 		ctrl := ownerReadBase(t)
@@ -449,9 +452,9 @@ func TestTurnTraceRefusedAgentSendLeavesNoLink(t *testing.T) {
 		ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
 		ctrl.publishEvent("c_a", traceTurnStart())
 		cause := ctrl.trace.TurnSpanContext("c_a")
-		_, err := newControllerSpawner(ctrl, "c_a").Send(t.Context(), tools.SendSpec{ChildID: "c_b", Message: "m"})
+		_, err := newControllerSpawner(ctrl, "c_a").Send(t.Context(), tools.SendSpec{ChildID: "c_a1", Message: "m"})
 		ck.NoError(err)
-		links, trigger := traceTurnLinks(t, ctrl, rec, "c_b")
+		links, trigger := traceTurnLinks(t, ctrl, rec, "c_a1")
 		ck.Len(links, 1)
 		ck.Eq(cause.SpanID(), links[0].SpanContext.SpanID())
 		ck.Eq("send", trigger)

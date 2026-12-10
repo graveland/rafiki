@@ -119,25 +119,36 @@ func withSendCause(ctx context.Context, cause sendCause) context.Context {
 // the message is accepted into the target's inbox and before it is delivered:
 // a refused send (budget, frame size, validation, persistence) never arms a
 // link, and a link armed before delivery precedes any turn the delivery opens.
-// An abort is a lifecycle signal and links nothing. The cause is, in order, an
-// explicit sendCause on ctx, a child caller's own open turn, or the span the
-// operator's request carried.
+// A peer message, whose delivery waits out a debounce window, keeps its cause
+// with the target's peer state and arms it when its batch is delivered
+// (flushPeers), so a turn that opens and ends inside the window does not take
+// it.
 func (c *Controller) armSendLink(ctx context.Context, in inbox.Inbound) {
-	if in.Mode == inbox.ModeAbort {
-		return
+	if cause, ok := c.sendLinkCause(ctx, in); ok {
+		c.trace.LinkNext(in.ChildID, cause.sc, cause.reason)
+	}
+}
+
+// sendLinkCause is the cause an accepted message links the target's next turn
+// to, if any. An abort is a lifecycle signal and links nothing. The cause is,
+// in order, an explicit sendCause on ctx, a child caller's own open turn, or
+// the span the operator's request carried.
+func (c *Controller) sendLinkCause(ctx context.Context, in inbox.Inbound) (sendCause, bool) {
+	if c.trace == nil || in.Mode == inbox.ModeAbort {
+		return sendCause{}, false
 	}
 	if _, ok := c.st.Get(in.ChildID); !ok {
-		return
+		return sendCause{}, false
 	}
-	if cause, ok := ctx.Value(sendCauseKey{}).(sendCause); ok {
-		c.trace.LinkNext(in.ChildID, cause.sc, cause.reason)
-		return
+	var cause sendCause
+	if explicit, ok := ctx.Value(sendCauseKey{}).(sendCause); ok {
+		cause = explicit
+	} else if id := server.IdentityFromContext(ctx); id != nil && id.Via == server.ProvenanceChildToken && id.ChildID != "" {
+		cause = sendCause{sc: c.trace.TurnSpanContext(id.ChildID), reason: "send"}
+	} else {
+		cause = sendCause{sc: trace.SpanContextFromContext(ctx), reason: "operator"}
 	}
-	if id := server.IdentityFromContext(ctx); id != nil && id.Via == server.ProvenanceChildToken && id.ChildID != "" {
-		c.trace.LinkNext(in.ChildID, c.trace.TurnSpanContext(id.ChildID), "send")
-	} else if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
-		c.trace.LinkNext(in.ChildID, sc, "operator")
-	}
+	return cause, cause.sc.IsValid()
 }
 
 // spawnCause is the cause a spawn links its child's first turn to: the

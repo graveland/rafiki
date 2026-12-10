@@ -16,6 +16,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/turntrace"
 )
 
 // A peer message is an agent message (from a fundi or claude child) to a fundi
@@ -34,15 +35,18 @@ const (
 	peerBurst   = 3
 )
 
-// peerInboxState is one target's in-memory scheduling state. It holds IDs
-// and counters only: the ordered bodies, senders and attachments always come
-// from the pending rows, so a daemon that starts with no state delivers what
-// it finds at once.
+// peerInboxState is one target's in-memory scheduling state. It holds IDs,
+// counters and trace causes only: the ordered bodies, senders and attachments
+// always come from the pending rows, so a daemon that starts with no state
+// delivers what it finds at once (with no trace links).
 type peerInboxState struct {
 	first, due time.Time
 	retry      time.Duration
 	waiting    map[string]bool
 	credits    map[string]peerCredit
+	// causes holds, per accepted row, the cause its delivery links the
+	// target's next turn to.
+	causes map[string]sendCause
 }
 
 // peerCredit is a sender's bucket. An absent entry is a full bucket. next is
@@ -157,7 +161,7 @@ func (c *Controller) peerState(id string) *peerInboxState {
 	if v, ok := c.peerStates.Load(id); ok {
 		return v.(*peerInboxState)
 	}
-	p := &peerInboxState{waiting: make(map[string]bool), credits: make(map[string]peerCredit)}
+	p := &peerInboxState{waiting: make(map[string]bool), credits: make(map[string]peerCredit), causes: make(map[string]sendCause)}
 	c.peerStates.Store(id, p)
 	return p
 }
@@ -230,7 +234,9 @@ func (c *Controller) acceptPeer(ctx context.Context, in inbox.Inbound) (string, 
 	if err != nil {
 		return "", err
 	}
-	c.armSendLink(ctx, in)
+	if cause, ok := c.sendLinkCause(ctx, in); ok {
+		c.peerState(in.ChildID).causes[id] = cause
+	}
 	return id, nil
 }
 
@@ -362,9 +368,23 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 			if err != nil {
 				return nil, false, err
 			}
+			// Each accepted send in the batch links the turn the batch
+			// enters, armed before the write so it precedes that turn.
+			var links []turntrace.Link
+			for _, rowID := range b.IDs {
+				if cause, ok := p.causes[rowID]; ok {
+					links = append(links, c.trace.LinkNext(id, cause.sc, cause.reason))
+				}
+			}
 			ack, err := c.deliverInbox(ctx, b)
 			if err != nil {
+				for _, l := range links {
+					l.Withdraw()
+				}
 				return nil, false, err
+			}
+			for _, rowID := range b.IDs {
+				delete(p.causes, rowID)
 			}
 			if !busy {
 				debited := map[string]bool{}

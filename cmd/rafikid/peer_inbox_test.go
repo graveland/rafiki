@@ -13,6 +13,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
+	"go.opentelemetry.io/otel/trace"
 
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
@@ -26,6 +27,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/sched"
 	"go.graveland.dev/rafiki/pkg/server"
+	"go.graveland.dev/rafiki/pkg/telemetry"
 	"go.graveland.dev/rafiki/pkg/users"
 )
 
@@ -837,4 +839,46 @@ func TestPeerPendingRowDeliveredByResumeAfterRestart(t *testing.T) {
 	rows, err := peerPending(ctx, store, id)
 	ck.NoError(err)
 	ck.Empty(rows, "row %s still pending", row.ID)
+}
+
+// A peer message links the turn its batch enters, not a turn that opens and
+// ends while it waits out the debounce window. Each accepted send in the batch
+// contributes its own link, and a failed hand-off withdraws them so the retry
+// arms them once.
+func TestPeerSendLinkArmedWhenTheBatchIsDelivered(t *testing.T) {
+	h := peerFixture(t, protocol.StatusIdle)
+	c := assert.NewAborting(t)
+	tp, rec := newTraceObserver(t)
+	h.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
+	h.publishEvent("A", traceTurnStart())
+	h.publishEvent("B", traceTurnStart())
+	causeA := sendCause{sc: h.trace.TurnSpanContext("A"), reason: "send"}
+	causeB := sendCause{sc: h.trace.TurnSpanContext("B"), reason: "send"}
+	send := func(sender string, cause sendCause, body string) {
+		in := inbox.Inbound{ChildID: "recipient", Mode: inbox.ModeSteer, Text: body}
+		h.routeAgentMessage(sender, &in)
+		_, err := h.acceptAndDeliver(withSendCause(context.Background(), cause), in)
+		c.NoError(err)
+	}
+	send("A", causeA, "one")
+	send("B", causeB, "two")
+
+	// Another cause starts and ends a turn inside the window.
+	links, trigger := traceTurnLinks(t, h.Controller, rec, "recipient")
+	c.Empty(h.frames)
+	c.Len(links, 0, "a turn inside the window takes no peer link")
+	c.Eq("unknown", trigger)
+
+	h.failed = true
+	h.f.Advance(peerQuiet)
+	c.Empty(h.frames, "the first hand-off failed")
+	h.f.Advance(peerRetry)
+	c.EqDeep([]string{"one\ntwo"}, h.messages())
+	links, trigger = traceTurnLinks(t, h.Controller, rec, "recipient")
+	var got []trace.SpanID
+	for _, l := range links {
+		got = append(got, l.SpanContext.SpanID())
+	}
+	c.EqDeep([]trace.SpanID{causeA.sc.SpanID(), causeB.sc.SpanID()}, got, "one link per accepted send, armed once")
+	c.Eq("send", trigger)
 }

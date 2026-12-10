@@ -173,7 +173,13 @@ turn. A send arms its link once the target's inbox has accepted the message
 (`armSendLink`, `cmd/rafikid/turntrace_wiring.go`), so a send refused for
 budget or frame size arms nothing; on the queue-less path, where the write is
 the acceptance, the link is armed before the write and withdrawn if the write
-fails. A spawn arms its link once the child is admitted and registered, after
+fails. A peer agent message (one the peer inbox debounces) keeps its cause
+with the target's peer state from acceptance and arms it when the batch
+carrying it is delivered (`flushPeers`, `cmd/rafikid/peer_inbox.go`), one link
+per accepted send in the batch, withdrawn again if the hand-off fails: a turn
+that opens and ends while the message waits out its debounce window carries
+no link for it. The cause lives in memory only, so a peer row delivered after
+a daemon restart links nothing. A spawn arms its link once the child is admitted and registered, after
 every check that can refuse it; when the agent or user MCP spawner then
 delivers an initial prompt that is refused, it withdraws the link
 `Controller.spawnLinked` returned, the one the spawn armed. `Observer.LinkNext`
