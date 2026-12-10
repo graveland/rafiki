@@ -158,6 +158,11 @@ func (bt *bashTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 	owner, bgEligible := autoBackground(ctx)
 	useAuto := bt.bg != nil && bgEligible
 
+	// The call's extra environment is resolved ONCE, here: a background job
+	// keeps the environment it was started with, so the values a later call
+	// carries cannot reach a command already running.
+	env := bt.envFor(ctx)
+
 	timeout := bashTimeout(in.Timeout, useAuto)
 
 	cctx, cancel := context.WithTimeout(ctx, timeout)
@@ -187,7 +192,7 @@ func (bt *bashTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 			// The CALLER's ctx, not cctx: the timer owns the promote
 			// deadline, so a done ctx means genuine cancellation (a timed
 			// context would race the timer at exactly timeout).
-			r := bt.runAuto(ctx, timeout, promoteAfter, argv, in.Command, owner)
+			r := bt.runAuto(ctx, timeout, promoteAfter, argv, in.Command, owner, env)
 			if r.promoted {
 				promotedJob = r.handle
 				return "", "", bt.backgroundHandoff(r, promoteAfter, timeout, rtk), nil
@@ -197,7 +202,7 @@ func (bt *bashTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 			}
 			return r.out, r.stderr, "", r.err
 		}
-		out, stderrText, runErr = bt.run(cctx, name, args)
+		out, stderrText, runErr = bt.run(cctx, env, name, args)
 		return out, stderrText, "", runErr
 	}
 
@@ -374,13 +379,24 @@ func (bt *bashTool) interpreter() string {
 	return "bash"
 }
 
-// run execs name(args...) under this tool's cwd and WaitDelay, identically
-// regardless of whether the caller is running the rtk-rewritten argv or a
-// plain `bash -c`. The child runs under this tool's pinned environment (see
-// ToolOpts.Env) — exactly that slice, never a merge with whatever the serving
-// process's environment has drifted to since the registry was built.
-func (bt *bashTool) run(ctx context.Context, name string, args []string) (string, string, error) {
-	return runSubprocess(ctx, bt.cwd, bashWaitDelay, name, args, bt.env)
+// envFor is the environment this call's command runs under: the tool's pinned
+// env with the call's extra env merged in LAST, so a granted name wins over a
+// workspace value of the same name. It is applied here rather than folded into
+// ToolOpts.Env at Materialize time because the pinned env has been through
+// AgentEnv's database-credential filter, which would strip a granted
+// PGPASSWORD along with the daemon's own. An empty call env returns the pinned
+// slice itself, so a call without grants is byte-for-byte the call it was.
+func (bt *bashTool) envFor(ctx context.Context) []string {
+	return MergeEnv(bt.env, CallEnvEntries(ctx))
+}
+
+// run execs name(args...) under this tool's cwd, WaitDelay and the given env
+// (envFor's answer for this call), identically regardless of whether the caller
+// is running the rtk-rewritten argv or a plain `bash -c`. The child runs under
+// exactly that slice, never a merge with whatever the serving process's
+// environment has drifted to since the registry was built.
+func (bt *bashTool) run(ctx context.Context, env []string, name string, args []string) (string, string, error) {
+	return runSubprocess(ctx, bt.cwd, bashWaitDelay, name, args, env)
 }
 
 // rtkRefused reports whether stderr looks like RTK ITSELF refusing to run

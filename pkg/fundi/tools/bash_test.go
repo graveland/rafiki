@@ -564,3 +564,101 @@ exit 1
 	c.StrContains(result.Text, "TOOLFAIL", "expected the underlying tool's own failure to surface, got")
 	c.NotStrContains(result.Text, "needle.go", "an underlying-tool failure incorrectly triggered a bash fallback (real find output leaked through)")
 }
+
+// callEnvBashTool materializes a bash tool whose pinned environment is
+// AgentEnv's answer for base: the shape an executor's workspace gives a tool.
+func callEnvBashTool(t *testing.T, base []string) Tool {
+	t.Helper()
+	tool, err := (&BashBlueprint{}).Materialize(ToolOpts{
+		OutputPolicy: OutputPolicy{Budget: 30000, SpillDir: t.TempDir()},
+		Cwd:          t.TempDir(),
+		Env:          AgentEnv(base, "c_me"),
+	})
+	assert.NewAborting(t).NoError(err)
+	return tool
+}
+
+// TestBashCallEnvReachesTheShellAfterAgentEnvFilter is the ordering this path
+// exists for: AgentEnv strips the DAEMON's database credentials from a tool's
+// environment, and a granted PGPASSWORD must still reach the shell. Applied
+// before the filter, the grant would be stripped along with the daemon's own.
+func TestBashCallEnvReachesTheShellAfterAgentEnvFilter(t *testing.T) {
+	c := assert.NewAborting(t)
+	base := []string{"PATH=" + os.Getenv("PATH"), "PGPASSWORD=daemon-credential"}
+	tool := callEnvBashTool(t, base)
+	command := ToolInput(json.RawMessage(`{"command":"printf %s \"$PGPASSWORD\""}`))
+
+	_, stripped := envOf(AgentEnv(base, "c_me"))["PGPASSWORD"]
+	c.False(stripped, "fixture: AgentEnv must strip the daemon's PGPASSWORD")
+
+	withoutGrant, err := tool.Execute(context.Background(), command)
+	c.NoError(err)
+	c.Eq("", strings.TrimSpace(withoutGrant.Text), "without a grant PGPASSWORD stays stripped")
+
+	ctx := WithCallEnv(context.Background(), map[string]string{"PGPASSWORD": "granted-value"})
+	withGrant, err := tool.Execute(ctx, command)
+	c.NoError(err)
+	c.Eq("granted-value", strings.TrimSpace(withGrant.Text), "a granted PGPASSWORD must reach the shell")
+}
+
+// TestBashCallEnvOverridesAWorkspaceVariable: the call's values are merged
+// last, so they beat a workspace value of the same name rather than being
+// shadowed by it.
+func TestBashCallEnvOverridesAWorkspaceVariable(t *testing.T) {
+	c := assert.NewAborting(t)
+	tool := callEnvBashTool(t, []string{"PATH=" + os.Getenv("PATH"), "GH_TOKEN=workspace-value"})
+	command := ToolInput(json.RawMessage(`{"command":"printf %s \"$GH_TOKEN\""}`))
+
+	ctx := WithCallEnv(context.Background(), map[string]string{"GH_TOKEN": "granted-value"})
+	res, err := tool.Execute(ctx, command)
+	c.NoError(err)
+	c.Eq("granted-value", strings.TrimSpace(res.Text), "the call's value must win over the workspace's")
+}
+
+// TestBashCallEnvDoesNotLeakIntoTheNextCall: the call env belongs to one call.
+// A grant must not be folded into the tool, or a later call that was granted
+// nothing would run with the previous call's secret.
+func TestBashCallEnvDoesNotLeakIntoTheNextCall(t *testing.T) {
+	c := assert.NewAborting(t)
+	tool := callEnvBashTool(t, []string{"PATH=" + os.Getenv("PATH")})
+	command := ToolInput(json.RawMessage(`{"command":"printf %s \"$GH_TOKEN\""}`))
+
+	granted := WithCallEnv(context.Background(), map[string]string{"GH_TOKEN": "granted-value"})
+	res, err := tool.Execute(granted, command)
+	c.NoError(err)
+	c.Eq("granted-value", strings.TrimSpace(res.Text), "granted call")
+
+	res, err = tool.Execute(context.Background(), command)
+	c.NoError(err)
+	c.Eq("", strings.TrimSpace(res.Text), "the next call must not inherit the grant")
+}
+
+// TestBashCallEnvReachesAPromotedJob: an auto-backgrounded command is handed
+// to the backgrounder with the call's environment, and keeps it: the job
+// outlives the call, so the values must be resolved before the handoff.
+func TestBashCallEnvReachesAPromotedJob(t *testing.T) {
+	c := assert.NewAborting(t)
+	p := newFakeProvisional("h1") // never finishes: the call promotes
+	fbg := &fakeBackgrounder{fn: func(fakeStartRecord) (Provisional, error) { return p, nil }}
+	tool, err := (&BashBlueprint{}).Materialize(ToolOpts{
+		OutputPolicy:     OutputPolicy{Budget: 30000, SpillDir: t.TempDir()},
+		Cwd:              t.TempDir(),
+		Env:              AgentEnv([]string{"PATH=" + os.Getenv("PATH"), "PGPASSWORD=daemon-credential"}, "c_me"),
+		Backgrounder:     fbg,
+		BashPromoteAfter: 50 * time.Millisecond,
+	})
+	c.NoError(err)
+
+	ctx := WithAutoBackground(context.Background(), "owner-1")
+	ctx = WithCallEnv(ctx, map[string]string{"PGPASSWORD": "granted-value", "GH_TOKEN": "granted-token"})
+	res, err := tool.Execute(ctx, ToolInput(json.RawMessage(`{"command":"sleep 99","timeout":5000}`)))
+	c.NoError(err)
+	c.True(p.wasPromoted(), "fixture: the call must promote; result was %q", res.Text)
+
+	calls := fbg.records()
+	c.Len(calls, 1, "backgrounder calls")
+	env := envOf(calls[0].env)
+	c.Eq("granted-value", env["PGPASSWORD"], "the promoted job's PGPASSWORD")
+	c.Eq("granted-token", env["GH_TOKEN"], "the promoted job's GH_TOKEN")
+	c.Eq("rafiki", env["AI_AGENT"], "the workspace env must still be the base")
+}

@@ -81,21 +81,22 @@ type autoRun struct {
 	handle   string
 }
 
-// runAuto runs argv — the same argv run would exec (an rtk rewrite, or
-// `bash -c <command>`) — as a provisional job under bt's env and cwd, then
-// waits for it to exit or for promoteAfter to elapse. A clean finish is
-// returned so the caller can run it through the ordinary exit-code and clip
-// handling; a command still running at promoteAfter becomes a visible job and
-// its handle is returned. timeout is the kill deadline, owned by the
-// backgrounder so it holds after promotion; a timeout at or below promoteAfter
-// never promotes, because the command is dead before the timer would fire.
-// ctx here is the CALLER's context, not a timed one: the timer owns the
-// promote deadline, so a done ctx means genuine cancellation.
-func (bt *bashTool) runAuto(ctx context.Context, timeout, promoteAfter time.Duration, argv []string, command, owner string) autoRun {
+// runAuto runs argv (the same argv run would exec: an rtk rewrite, or
+// `bash -c <command>`) as a provisional job under env (this call's
+// environment, see bashTool.envFor) and cwd, then waits for it to exit or for
+// promoteAfter to elapse. A clean finish is returned so the caller can run it
+// through the ordinary exit-code and clip handling; a command still running at
+// promoteAfter becomes a visible job and its handle is returned. timeout is the
+// kill deadline, owned by the backgrounder so it holds after promotion; a
+// timeout at or below promoteAfter never promotes, because the command is dead
+// before the timer would fire. ctx here is the CALLER's context, not a timed
+// one: the timer owns the promote deadline, so a done ctx means genuine
+// cancellation.
+func (bt *bashTool) runAuto(ctx context.Context, timeout, promoteAfter time.Duration, argv []string, command, owner string, env []string) autoRun {
 	if err := ctx.Err(); err != nil {
 		return autoRun{err: err}
 	}
-	p, err := bt.bg.Start(argv, bt.env, bt.cwd, command, owner, timeout)
+	p, err := bt.bg.Start(argv, env, bt.cwd, command, owner, timeout)
 	if err != nil {
 		return autoRun{err: err}
 	}

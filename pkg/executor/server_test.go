@@ -148,6 +148,14 @@ func TestExecuteHonoursTimeoutMs(t *testing.T) {
 // client dialing it. The caller is responsible for cleanup via t.Cleanup.
 func newTestClient(t *testing.T, srv *executor.Server) executorpbconnect.ExecutorServiceClient {
 	t.Helper()
+	return newTestClientWithOptions(t, srv)
+}
+
+// newTestClientWithOptions is newTestClient with handler options, so a test can
+// install the interceptors serve installs (the RPC log interceptor peeks at the
+// request message) against the same wire path a real daemon uses.
+func newTestClientWithOptions(t *testing.T, srv *executor.Server, opts ...connect.HandlerOption) executorpbconnect.ExecutorServiceClient {
+	t.Helper()
 	c := assert.NewAborting(t)
 
 	// t.Name() carries "/" for every subtest, which turns the socket path into
@@ -158,7 +166,7 @@ func newTestClient(t *testing.T, srv *executor.Server) executorpbconnect.Executo
 	t.Cleanup(func() { os.Remove(sockPath) })
 
 	mux := http.NewServeMux()
-	mux.Handle(executorpbconnect.NewExecutorServiceHandler(srv))
+	mux.Handle(executorpbconnect.NewExecutorServiceHandler(srv, opts...))
 	protos := new(http.Protocols)
 	protos.SetUnencryptedHTTP2(true)
 	httpSrv := &http.Server{Handler: mux, Protocols: protos}

@@ -230,6 +230,10 @@ message DescribeResponse {
   // side, before anything is spawned.
   repeated string mcp_commands = 19;
   reserved 20;
+  // call_env reports that this executor applies ExecuteRequest.env. Safe
+  // to self-report: a daemon refuses to send env to an executor that does
+  // not report it, so a wrong value costs a refused call.
+  bool call_env = 21;
 }
 
 message HealthRequest {}
@@ -275,6 +279,10 @@ message ExecuteRequest {
   string owner = 10;
   // Positive values override the promotion threshold for auto-background bash.
   google.protobuf.Duration promote_after = 11;
+  // env is extra environment for this call only: granted secret values.
+  // Applied after the workspace environment, so it overrides it, and never
+  // written to disk or logged by the executor.
+  map<string, string> env = 12;
 }
 
 message ExecuteResponse {

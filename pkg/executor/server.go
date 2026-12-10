@@ -352,6 +352,7 @@ func (s *Server) Describe(
 		SandboxMountRoots:  append([]string(nil), s.opts.SandboxMountRoots...),
 		SandboxRelayDir:    s.opts.SandboxRelayDir,
 		SandboxRelayVolume: s.opts.SandboxRelayVolume,
+		CallEnv:            true,
 	})
 	resp.Header().Set(providerhttp.RelayHeader, "1")
 	return resp, nil
@@ -491,6 +492,14 @@ func (s *Server) Execute(
 	stream *connect.ServerStream[executorpb.ExecuteResponse],
 ) error {
 	msg := req.Msg
+
+	// The call's extra environment (granted secret values) is attached ONCE,
+	// before any path can run the tool, so the foreground call, an
+	// auto-background promotion and an explicit background job cannot disagree
+	// about what the call's environment is. Nothing logs it: it is a secret.
+	if len(msg.Env) > 0 {
+		ctx = tools.WithCallEnv(ctx, msg.Env)
+	}
 
 	// A present timeout must be a valid Duration; unset or zero means no
 	// timeout, exactly as the old timeout_ms=0 did.
@@ -706,7 +715,10 @@ func (s *Server) startBackground(
 	// Background jobs start in the workspace's workdir too — a job launched
 	// from a worktree must not silently run in the executor's root, or its
 	// build outputs and git commands land in the wrong tree.
-	handle, err := s.jobs.start(in.Command, msg.CallId, wsID, dir, msg.Owner)
+	//
+	// The call's extra env goes with it: a job keeps the environment it was
+	// started with, so the values are read from ctx once, here.
+	handle, err := s.jobs.startWithEnv(in.Command, msg.CallId, wsID, dir, msg.Owner, tools.CallEnvEntries(ctx))
 	if err != nil {
 		return stream.Send(&executorpb.ExecuteResponse{
 			Event: &executorpb.ExecuteResponse_Failed{

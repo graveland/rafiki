@@ -413,6 +413,15 @@ func newJobRegistry(spillDir, cwd string, budget int64) *jobRegistry {
 // It returns once the process is RUNNING, so cmd.Process is non-nil for every
 // caller that sees a nil error — kill must never race a start.
 func (r *jobRegistry) start(command, handle, workspaceID, dir, owner string) (string, error) {
+	return r.startWithEnv(command, handle, workspaceID, dir, owner, nil)
+}
+
+// startWithEnv is start with extraEnv merged into the job's environment LAST,
+// so a name it carries wins over the registry's own. It is how one call's
+// granted-secret environment reaches an explicit background job: the job keeps
+// the environment it was started with for its whole life, so a later call
+// cannot change what an already-running command sees.
+func (r *jobRegistry) startWithEnv(command, handle, workspaceID, dir, owner string, extraEnv []string) (string, error) {
 	if handle == "" {
 		handle = randomID()
 	}
@@ -446,6 +455,10 @@ func (r *jobRegistry) start(command, handle, workspaceID, dir, owner string) (st
 	if cmd.Dir != "" {
 		cmd.Env = tools.MergeEnv(cmd.Env, []string{"PWD=" + cmd.Dir})
 	}
+	// extraEnv last, so a granted value beats both the inherited environment
+	// and the PWD pin: this is the one merge order the whole call-env path
+	// keeps (workspace env, then the call's values).
+	cmd.Env = tools.MergeEnv(cmd.Env, extraEnv)
 	// Own session AND process group, so kill can signal the whole tree: a
 	// background `bash -c "npm run dev"` spawns children that outlive a bare
 	// Process.Kill on the bash itself. Setsid rather than Setpgid: a new
