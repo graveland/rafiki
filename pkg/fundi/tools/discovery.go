@@ -69,6 +69,9 @@ type ContentQuery struct {
 	Type string
 	// Before and After are the context lines kept around each match.
 	Before, After int
+	// OnlyMatching reports each matched part of a line as its own entry, as
+	// rg -o does, instead of the whole line.
+	OnlyMatching bool
 }
 
 // Match is one content-search hit, or one context line around a hit.
@@ -326,6 +329,9 @@ type rgEvent struct {
 		Path       rgText `json:"path"`
 		Lines      rgText `json:"lines"`
 		LineNumber int    `json:"line_number"`
+		Submatches []struct {
+			Match rgText `json:"match"`
+		} `json:"submatches"`
 	} `json:"data"`
 }
 
@@ -385,16 +391,32 @@ func SearchContent(ctx context.Context, q ContentQuery) ([]Match, bool, error) {
 		if !globAdmits(q.Glob, q.Root, isFile, path) {
 			continue
 		}
-		if q.Limit > 0 && len(matches) == q.Limit {
-			truncated = true
+		// --json ignores -o, so only-matching is rebuilt from the match
+		// event's submatches: one entry per matched part, as rg -o prints.
+		texts := []string{strings.TrimRight(ev.Data.Lines.String(), "\n")}
+		if q.OnlyMatching && ev.Type == "match" {
+			texts = texts[:0]
+			for _, sm := range ev.Data.Submatches {
+				if t := sm.Match.String(); t != "" {
+					texts = append(texts, t)
+				}
+			}
+		}
+		for _, t := range texts {
+			if q.Limit > 0 && len(matches) == q.Limit {
+				truncated = true
+				break
+			}
+			matches = append(matches, Match{
+				Path:    path,
+				Line:    ev.Data.LineNumber,
+				Text:    clampMatchText(t),
+				Context: ev.Type == "context",
+			})
+		}
+		if truncated {
 			break
 		}
-		matches = append(matches, Match{
-			Path:    path,
-			Line:    ev.Data.LineNumber,
-			Text:    clampMatchText(strings.TrimRight(ev.Data.Lines.String(), "\n")),
-			Context: ev.Type == "context",
-		})
 	}
 	// Stop rg as soon as the limit is hit rather than draining the stream.
 	// Closing our end of the pipe makes the next write in the still-running

@@ -57,6 +57,7 @@ func (GrepBlueprint) InputSchema() Schema {
 			{Name: "context", Type: "integer", Description: "Alias of -C."},
 			{Name: "-i", Type: "boolean", Description: "Case-insensitive search."},
 			{Name: "-n", Type: "boolean", Description: "Show line numbers. Content mode only; defaults to true."},
+			{Name: "-o", Type: "boolean", Description: "Print only the matched (non-empty) parts of each matching line, one match per output line. Content mode only; defaults to false."},
 			{Name: "multiline", Type: "boolean", Description: "Let the pattern span lines and . match newlines. Defaults to false."},
 			{Name: "head_limit", Type: "integer", Description: "Return at most this many output entries (lines in content mode, files in the other modes). Defaults to 250; 0 means no limit."},
 			{Name: "offset", Type: "integer", Description: "Skip this many output entries before applying head_limit. Defaults to 0."},
@@ -89,6 +90,7 @@ type grepInput struct {
 	Context     *int   `json:"context"`
 	Insensitive bool   `json:"-i"`
 	LineNums    *bool  `json:"-n"`
+	OnlyMatch   bool   `json:"-o"`
 	Multiline   bool   `json:"multiline"`
 	HeadLimit   *int   `json:"head_limit"`
 	Offset      int    `json:"offset"`
@@ -157,6 +159,10 @@ func (gt *grepTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 		CaseInsensitive: in.Insensitive,
 		Multiline:       in.Multiline,
 	}
+	if in.OnlyMatch && mode != grepOutputContent {
+		return ToolResult{}, fmt.Errorf("grep: -o requires output_mode \"content\"")
+	}
+	q.OnlyMatching = in.OnlyMatch
 
 	var entries []string
 	truncated := false

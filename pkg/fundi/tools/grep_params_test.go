@@ -175,3 +175,20 @@ func TestGrepRejectsBadModeAndNegatives(t *testing.T) {
 		c.Error(err, args)
 	}
 }
+
+func TestGrepOnlyMatching(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"a.txt": "x\nfoo bar foo\nfoobar\n"})
+	p := filepath.Join(dir, "a.txt")
+	c.Eq(p+":2:foo\n"+p+":2:foo\n"+p+":3:foo\n", grepRun(t, dir, `{"pattern":"foo","output_mode":"content","-o":true}`))
+	c.Eq(p+":2:foo\n[more matches omitted]\n", grepRun(t, dir, `{"pattern":"foo","output_mode":"content","-o":true,"head_limit":1}`))
+}
+
+func TestGrepOnlyMatchingRequiresContentMode(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"a.txt": "foo\n"})
+	_, err := testGrepTool(t, dir).Execute(context.Background(), ToolInput(`{"pattern":"foo","-o":true}`))
+	c.ErrorContains(err, "-o requires output_mode")
+}
