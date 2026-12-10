@@ -402,6 +402,35 @@ func traceTurnLinks(t *testing.T, ctrl *Controller, rec *tracetest.SpanRecorder,
 	return turn.Links(), trigger.AsString()
 }
 
+// childLinkedTurn returns the links and trigger of the one ended turn of
+// childID that carries links, or the given fallback when none does. A spawned
+// child running a real process can open its own first turn before the test's
+// synthetic turn, so the spawn link lands on whichever turn opened first; the
+// links of every ended turn are summed so a link counted twice still fails.
+func childLinkedTurn(rec *tracetest.SpanRecorder, childID string, links []sdktrace.Link, trigger string) ([]sdktrace.Link, string) {
+	// The real turn may still be open; give it a bounded time to end.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var all []sdktrace.Link
+		linkedTrigger := ""
+		for _, s := range rec.Ended() {
+			if s.Name() != "invoke_agent "+childID || len(s.Links()) == 0 {
+				continue
+			}
+			all = append(all, s.Links()...)
+			v, _ := traceAttr(s, "rafiki.turn.trigger")
+			linkedTrigger = v.AsString()
+		}
+		if len(all) > 0 {
+			return all, linkedTrigger
+		}
+		if len(links) > 0 || time.Now().After(deadline) {
+			return links, trigger
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // An agent's message links the target's next turn only once the target's
 // inbox accepted it. A send refused for any reason (an unreadable target, a
 // target over budget, a frame past the size limit) arms nothing, so the
@@ -641,6 +670,10 @@ func TestTurnTraceSpawnWithRefusedPromptWithdrawsItsLink(t *testing.T) {
 			ck.Len(links, 0, "a refused initial prompt must withdraw the spawn link")
 			ck.Eq("unknown", trigger)
 		} else {
+			// The accepted prompt reaches the real child process, whose own first
+			// turn may open before the synthetic one above and consume the link.
+			// Count the link across every turn the child has ended.
+			links, trigger = childLinkedTurn(rec, childID, links, trigger)
 			ck.Len(links, 1, "an accepted initial prompt keeps the spawn link")
 			ck.Eq(parentTurn.SpanID(), links[0].SpanContext.SpanID())
 			ck.Eq("spawn", trigger)
