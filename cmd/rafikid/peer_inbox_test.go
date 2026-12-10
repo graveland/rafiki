@@ -691,16 +691,20 @@ func TestClaudeDeliveryPeerBatchReceiptsEveryRow(t *testing.T) {
 }
 
 // committedThenErr commits an Accept and then reports the caller's context
-// error, as a store does when the reply to a committed insert is lost.
+// error, as inboxdb does when the reply to a committed insert is lost: the
+// row it returns names only the ID it offered.
 type committedThenErr struct{ *peerTestStore }
 
 func (s committedThenErr) Accept(ctx context.Context, in inbox.Inbound) (inbox.Inbound, error) {
-	if _, err := s.peerTestStore.Accept(ctx, in); err != nil {
+	row, err := s.peerTestStore.Accept(ctx, in)
+	if err != nil {
 		return inbox.Inbound{}, err
 	}
-	return inbox.Inbound{}, context.Canceled
+	return inbox.Inbound{ID: row.ID}, context.Canceled
 }
 
+// A committed row whose reply was lost waits out the quiet window like any
+// other, and never overtakes an earlier row from the same sender.
 func TestPeerCommittedButErroredAcceptIsStillDelivered(t *testing.T) {
 	h := peerFixture(t, protocol.StatusIdle)
 	c := assert.NewAborting(t)
@@ -708,8 +712,22 @@ func TestPeerCommittedButErroredAcceptIsStillDelivered(t *testing.T) {
 	_, err := h.trySend("A", "committed, reply lost")
 	c.ErrorIs(err, context.Canceled)
 	c.Len(h.pending(t), 1, "the row committed")
+	h.f.Advance(0)
+	c.Empty(h.frames, "nothing is delivered at time zero")
 	h.f.Advance(peerQuiet)
 	c.EqDeep([]string{"committed, reply lost"}, h.messages(), "the window armed at accept delivers it")
+	c.Empty(h.pending(t))
+
+	h.inbox = h.newInboxQueue(h.rows)
+	h.send(t, "A", "earlier")
+	h.f.Advance(time.Second)
+	h.inbox = h.newInboxQueue(committedThenErr{h.rows})
+	_, err = h.trySend("A", "later, reply lost")
+	c.ErrorIs(err, context.Canceled)
+	h.f.Advance(0)
+	c.Len(h.frames, 1, "neither row is delivered inside the window")
+	h.f.Advance(peerQuiet)
+	c.EqDeep([]string{"earlier\nlater, reply lost"}, h.messages()[1:], "same-sender order is kept")
 	c.Empty(h.pending(t))
 }
 

@@ -51,7 +51,8 @@ func NewQueue(cfg QueueConfig) *Queue {
 
 // Accept validates, persists, and returns the row id. It does NOT deliver:
 // the caller decides whether to attempt immediate delivery, because a
-// submitter wants the round trip and a recovery replay does not.
+// submitter wants the round trip and a recovery replay does not. With an
+// error, a non-empty id is the row the store may have written anyway.
 func (q *Queue) Accept(ctx context.Context, in Inbound) (string, error) {
 	if in.ChildID == "" {
 		return "", errors.New("inbox: ChildID is required")
@@ -65,10 +66,7 @@ func (q *Queue) Accept(ctx context.Context, in Inbound) (string, error) {
 		}
 	}
 	rec, err := q.cfg.Store.Accept(ctx, in)
-	if err != nil {
-		return "", err
-	}
-	return rec.ID, nil
+	return rec.ID, err
 }
 
 // Deliver writes childID's pending rows for exactly one source. source == ""

@@ -169,7 +169,9 @@ func (s *Store) accept(ctx context.Context, in inbox.Inbound, sql string, extra 
 		if sql == acceptPeerSQL && errors.Is(err, pgx.ErrNoRows) {
 			return inbox.Inbound{}, ErrPeerTargetChanged
 		}
-		return inbox.Inbound{}, fmt.Errorf("inbox: accept: %w", err)
+		// The insert may have committed with only its reply lost, so the
+		// caller is told which row it would be.
+		return inbox.Inbound{ID: in.ID}, fmt.Errorf("inbox: accept: %w", err)
 	}
 	in.AcceptedAt = acceptedAt.UTC()
 	return in, nil

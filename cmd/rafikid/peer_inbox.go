@@ -220,11 +220,13 @@ func (c *Controller) acceptPeer(ctx context.Context, in inbox.Inbound) (string, 
 		id, err = c.inbox.Accept(ctx, in)
 	}
 	// A store error does not prove nothing was written: a cancelled caller
-	// can lose the reply to a committed insert. Open a window either way, so
-	// a row that did commit is tracked and delivered by its deadline rather
-	// than waiting for the target's next activation.
-	c.peerState(in.ChildID).admit(id, c.now())
-	c.kickPeerInbox(in.ChildID)
+	// can lose the reply to a committed insert. The store still names the
+	// row it offered, so a row that did commit waits out the same window as
+	// any other and never overtakes an earlier row from its sender.
+	if id != "" {
+		c.peerState(in.ChildID).admit(id, c.now())
+		c.kickPeerInbox(in.ChildID)
+	}
 	if err != nil {
 		return "", err
 	}

@@ -156,7 +156,9 @@ type Accepter interface {
 // cross-child variant of any of these, and adding one is a bug.
 type Store interface {
 	// Accept persists in as StatePending, assigning ID and AcceptedAt, and
-	// returns the stored row.
+	// returns the stored row. On an error that does not prove nothing was
+	// written (a lost reply to a committed insert), the returned row carries
+	// the ID that was offered to storage.
 	Accept(ctx context.Context, in Inbound) (Inbound, error)
 
 	// Pending returns childID's StatePending rows, oldest first, ties broken

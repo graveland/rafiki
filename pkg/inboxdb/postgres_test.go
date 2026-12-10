@@ -49,6 +49,28 @@ func TestPostgresConformance(t *testing.T) {
 	})
 }
 
+// A failed insert names the row it offered: the caller cannot tell a refused
+// insert from a committed one whose reply was lost, and must be able to track
+// the row either way.
+func TestAcceptErrorNamesTheOfferedID(t *testing.T) {
+	c := assert.NewAborting(t)
+	s := inboxdb.New(testPool(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, accept := range []func() (inbox.Inbound, error){
+		func() (inbox.Inbound, error) {
+			return s.Accept(ctx, inbox.Inbound{ChildID: "c_offered", Mode: inbox.ModeSteer, Text: "x"})
+		},
+		func() (inbox.Inbound, error) {
+			return s.AcceptPeer(ctx, inbox.Inbound{ChildID: "c_offered", Mode: inbox.ModeSteer, Source: inbox.PeerSource, Key: "A", Text: "x"}, "d")
+		},
+	} {
+		row, err := accept()
+		c.ErrorIs(err, context.Canceled)
+		c.Len(row.ID, 22, "the offered id")
+	}
+}
+
 // The Postgres-only concurrency test (a real contention barrier around
 // markSentSQL) lives in postgres_internal_test.go, in package inboxdb rather
 // than inboxdb_test: it needs to execute the real markSentSQL constant
