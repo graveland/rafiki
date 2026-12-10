@@ -104,11 +104,11 @@ type childState struct {
 	parents map[string]string
 }
 
-// maxPendingLinks bounds a child's pending links: every send/steer to a busy
+// MaxPendingLinks bounds a child's pending links: every send/steer to a busy
 // child appends one, so a coordinator looping sends at a long-open turn could
 // otherwise grow the slice without bound. The oldest links are kept because the
 // FIRST link is the one that sets rafiki.turn.trigger.
-const maxPendingLinks = 8
+const MaxPendingLinks = 8
 
 type turnState struct {
 	span           trace.Span
@@ -611,7 +611,7 @@ type Link struct {
 // LinkNext records a span link for targetChildID's next turn and returns a
 // handle that withdraws exactly that link.
 //
-// It keeps at most maxPendingLinks links per target: a caller that links
+// It keeps at most MaxPendingLinks links per target: a caller that links
 // without the target ever opening a turn must not be able to grow the slice
 // without bound, and the FIRST link is the one that sets rafiki.turn.trigger,
 // so the oldest are the ones worth keeping. A link declined for that reason
@@ -623,7 +623,7 @@ func (o *Observer) LinkNext(targetChildID string, sc trace.SpanContext, reason s
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	cs := o.childLocked(targetChildID)
-	if len(cs.pendingLinks) >= maxPendingLinks {
+	if len(cs.pendingLinks) >= MaxPendingLinks {
 		return Link{}
 	}
 	if len(cs.pendingLinks) == 0 {

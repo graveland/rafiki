@@ -450,7 +450,7 @@ func TestLinkWithdrawNamesOneInsertion(t *testing.T) {
 	c.Eq(cSC.SpanID(), b[0].Links()[1].SpanContext.SpanID())
 	c.Eq("send", attrsOf(b[0])["rafiki.turn.trigger"].AsString())
 
-	for range maxPendingLinks {
+	for range MaxPendingLinks {
 		o.LinkNext("E", aSC, "send")
 	}
 	declined := o.LinkNext("E", aSC, "send")
@@ -460,7 +460,7 @@ func TestLinkWithdrawNamesOneInsertion(t *testing.T) {
 	o.Observe("E", evTurnEnd(tsAt(5), rafikiv1.StopReason_STOP_REASON_END_TURN, nil))
 	e := spansNamed(rec.Ended(), "invoke_agent E")
 	c.Eq(1, len(e))
-	c.Eq(maxPendingLinks, len(e[0].Links()), "withdrawing a declined link removes none")
+	c.Eq(MaxPendingLinks, len(e[0].Links()), "withdrawing a declined link removes none")
 }
 
 func TestParentForResolvesSubagentThread(t *testing.T) {

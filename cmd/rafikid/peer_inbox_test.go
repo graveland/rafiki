@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/sched"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/telemetry"
+	"go.graveland.dev/rafiki/pkg/turntrace"
 	"go.graveland.dev/rafiki/pkg/users"
 )
 
@@ -881,4 +883,49 @@ func TestPeerSendLinkArmedWhenTheBatchIsDelivered(t *testing.T) {
 	}
 	c.EqDeep([]trace.SpanID{causeA.sc.SpanID(), causeB.sc.SpanID()}, got, "one link per accepted send, armed once")
 	c.Eq("send", trigger)
+}
+
+// A held target retains at most turntrace.MaxPendingLinks peer trace causes:
+// rows accepted past the bound keep no cause, so a long hold cannot grow the
+// map, and every message is still delivered, in order, with the oldest rows'
+// links.
+func TestPeerHeldBacklogRetainsBoundedTraceCauses(t *testing.T) {
+	h := peerFixture(t, protocol.StatusIdle)
+	c := assert.NewAborting(t)
+	tp, rec := newTraceObserver(t)
+	h.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
+	h.st.SetStatus("recipient", protocol.StatusMaintenance)
+	const n = turntrace.MaxPendingLinks + 4
+	var want []string
+	var causes []trace.SpanID
+	for i := range n {
+		var tid trace.TraceID
+		var sid trace.SpanID
+		tid[0], sid[0] = 1, byte(i+1)
+		cause := sendCause{sc: trace.NewSpanContext(trace.SpanContextConfig{TraceID: tid, SpanID: sid, TraceFlags: trace.FlagsSampled}), reason: "send"}
+		body := fmt.Sprintf("m%d", i)
+		in := inbox.Inbound{ChildID: "recipient", Mode: inbox.ModeSteer, Text: body}
+		h.routeAgentMessage("A", &in)
+		_, err := h.acceptAndDeliver(withSendCause(context.Background(), cause), in)
+		c.NoError(err)
+		want = append(want, body)
+		causes = append(causes, sid)
+		h.f.Advance(peerQuiet)
+	}
+	c.Empty(h.frames, "delivery is held")
+	v, ok := h.peerStates.Load("recipient")
+	c.True(ok)
+	c.Len(v.(*peerInboxState).causes, turntrace.MaxPendingLinks, "causes are bounded while held")
+
+	h.handleStatusChange("recipient", protocol.StatusIdle, protocol.StatusMaintenance)
+	h.f.Advance(0)
+	c.EqDeep([]string{strings.Join(want, "\n")}, h.messages(), "every message delivered in order")
+	c.Empty(h.pending(t))
+	c.Empty(v.(*peerInboxState).causes, "delivered rows release their causes")
+	links, _ := traceTurnLinks(t, h.Controller, rec, "recipient")
+	var got []trace.SpanID
+	for _, l := range links {
+		got = append(got, l.SpanContext.SpanID())
+	}
+	c.EqDeep(causes[:turntrace.MaxPendingLinks], got, "the oldest rows carry the links")
 }

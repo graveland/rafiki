@@ -45,7 +45,7 @@ type peerInboxState struct {
 	waiting    map[string]bool
 	credits    map[string]peerCredit
 	// causes holds, per accepted row, the cause its delivery links the
-	// target's next turn to.
+	// target's next turn to; at most turntrace.MaxPendingLinks entries.
 	causes map[string]sendCause
 }
 
@@ -234,8 +234,16 @@ func (c *Controller) acceptPeer(ctx context.Context, in inbox.Inbound) (string, 
 	if err != nil {
 		return "", err
 	}
+	// A held target (not idle, budget-halted, or its senders out of tokens)
+	// can accept rows indefinitely, so the causes kept for them are bounded
+	// like the observer's pending links. The oldest are kept: the observer
+	// declines links past its bound anyway, and the first link sets the
+	// turn's trigger. A row accepted past the bound is still delivered, with
+	// no send link.
 	if cause, ok := c.sendLinkCause(ctx, in); ok {
-		c.peerState(in.ChildID).causes[id] = cause
+		if p := c.peerState(in.ChildID); len(p.causes) < turntrace.MaxPendingLinks {
+			p.causes[id] = cause
+		}
 	}
 	return id, nil
 }
