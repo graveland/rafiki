@@ -2993,12 +2993,7 @@ func (c *Controller) Spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// the cause when a coordinator spawned it; otherwise whatever span the
 	// operator's request carried (a Connect server span, a CLI call, a
 	// scheduler fire) is. With neither, the turn opens with trigger "unknown".
-	spawnCause := sendCause{reason: "spawn"}
-	if req.ParentChildID != "" {
-		spawnCause.sc = c.trace.TurnSpanContext(req.ParentChildID)
-	} else if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
-		spawnCause = sendCause{sc: sc, reason: "operator"}
-	}
+	spawnCause := c.spawnCause(ctx, req.ParentChildID)
 	c.trace.LinkNext(childID, spawnCause.sc, spawnCause.reason)
 
 	// Assign the ledger row now that the child is admitted and registered.

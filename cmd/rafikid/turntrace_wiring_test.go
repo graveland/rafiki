@@ -497,3 +497,52 @@ func TestTurnTraceFailedQueuelessSendWithdrawsItsLink(t *testing.T) {
 	ck.Len(links, 0, "a failed write must withdraw its link")
 	ck.Eq("unknown", trigger)
 }
+
+// An accepted spawn whose own initial prompt is refused (here: the parent is
+// over budget, so the new child is too) withdraws the spawn link it armed: the
+// child's next turn was not caused by that spawn's prompt, so it carries no
+// link. An accepted prompt keeps the link.
+func TestTurnTraceSpawnWithRefusedPromptWithdrawsItsLink(t *testing.T) {
+	t.Setenv("CLAUDE_BINARY", fakePiBin(t))
+	for _, refused := range []bool{true, false} {
+		ck := assert.NewAborting(t)
+		ctrl := newTestController(t)
+		tp, rec := newTraceObserver(t)
+		ctrl.EnableTracing(tp, telemetry.Config{}.Policy(), nil)
+		parentID := spawnTestChild(t, ctrl, nil)
+		ctrl.publishEvent(parentID, traceTurnStart())
+		parentTurn := ctrl.trace.TurnSpanContext(parentID)
+		ck.True(parentTurn.IsValid(), "parent turn open")
+		if refused {
+			ctrl.breaches.mark(parentID)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		info, err := newControllerSpawner(ctrl, parentID).Spawn(ctx, tools.SpawnSpec{
+			Kind: protocol.KindClaude, Cwd: t.TempDir(), Prompt: "start",
+		})
+		cancel()
+		childID := info.ChildID
+		if refused {
+			ck.Error(err, "the initial prompt must be refused")
+			ck.StrContains(err.Error(), "started but its prompt could not be delivered")
+			for _, snap := range ctrl.st.List() {
+				if p, _ := ctrl.st.ParentOf(snap.ChildID); p == parentID {
+					childID = snap.ChildID
+				}
+			}
+			ctrl.breaches.clear(parentID)
+		} else {
+			ck.NoError(err)
+		}
+		ck.True(childID != "", "spawned child id")
+		links, trigger := traceTurnLinks(t, ctrl, rec, childID)
+		if refused {
+			ck.Len(links, 0, "a refused initial prompt must withdraw the spawn link")
+			ck.Eq("unknown", trigger)
+		} else {
+			ck.Len(links, 1, "an accepted initial prompt keeps the spawn link")
+			ck.Eq(parentTurn.SpanID(), links[0].SpanContext.SpanID())
+			ck.Eq("spawn", trigger)
+		}
+	}
+}
