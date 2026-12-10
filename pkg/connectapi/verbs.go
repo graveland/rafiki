@@ -19,6 +19,13 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
+// AgentMessageRouter is implemented by a ChildScope that assigns inbox
+// metadata to an agent message after AuthorizeSend classified it as one: a
+// message to a target the sender is not an ancestor of becomes a peer row.
+type AgentMessageRouter interface {
+	RouteAgentMessage(*inbox.Inbound)
+}
+
 // Send submits one message to a child. It routes through the Inbox seam rather
 // than calling the controller directly, so the durable queue described in the
 // Phase B design §5 can replace the in-memory implementation without touching
@@ -140,12 +147,15 @@ func (s *Server) Send(
 		}
 	}
 
-	id, err := (*inboxP).Accept(ctx, inbox.Inbound{
-		ChildID:     childID,
-		Mode:        mode,
-		Text:        text,
-		Attachments: attachments,
-	})
+	in := inbox.Inbound{ChildID: childID, Mode: mode, Text: text, Attachments: attachments}
+	if asAgent {
+		// The scope is bound to the authenticated child; no request field
+		// names the sender or the inbox source.
+		if r, ok := sc.(AgentMessageRouter); ok {
+			r.RouteAgentMessage(&in)
+		}
+	}
+	id, err := (*inboxP).Accept(ctx, in)
 	if err != nil {
 		var ce *ControllerError
 		if !errors.As(err, &ce) {

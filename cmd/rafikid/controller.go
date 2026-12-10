@@ -434,6 +434,11 @@ type Controller struct {
 	// instead of stranding whoever was waiting for it. Nil only in tests that
 	// build a Controller by hand and never send.
 	inbox *inbox.Queue
+	// peerLocks and peerStates are the per-target debounce and wake-limit
+	// state for peer agent messages (peer_inbox.go). In memory: a restart
+	// resets them, and the pending rows are delivered by the next daemon.
+	peerLocks  peerLocks
+	peerStates sync.Map // child ID -> *peerInboxState, guarded by peerLocks
 
 	// inboxStore is the durable store behind inbox, kept because a
 	// notification is written straight to it: the queue's ValidateFn answers a
@@ -3193,6 +3198,7 @@ func (c *Controller) activateLiveChild(
 
 		c.syncWorkerSilence(childID, ch, ch.Status())
 		go c.monitorChild(childID, ch)
+		c.kickPeerInbox(childID)
 
 		return protocol.SpawnResponseData{
 			ChildID:     childID,
@@ -3390,6 +3396,9 @@ func (c *Controller) activateLiveChild(
 	c.releaseVolatileSettles(childID)
 	c.syncWorkerSilence(childID, ch, ch.Status())
 	go c.monitorChild(childID, ch)
+	// Pending peer rows, including any a previous daemon accepted, go out once
+	// the target is live here.
+	c.kickPeerInbox(childID)
 
 	return protocol.SpawnResponseData{
 		ChildID:     childID,
@@ -5443,6 +5452,11 @@ func (c *Controller) handleStatusChange(childID string, newStatus, prev protocol
 	// wall-clock reading.
 	now := time.Now()
 	storePrev, ok := c.st.SetStatus(childID, newStatus)
+	// Held peer rows go out when the target turns idle, and for free when it
+	// starts a turn for any other reason.
+	if ok && newStatus != storePrev && (newStatus == protocol.StatusIdle || (peerMidTurn(newStatus) && !peerMidTurn(storePrev))) {
+		c.kickTrackedPeerInbox(childID)
+	}
 	// Publish onto the native/rafiki-v1 event stream so the TUI rail can
 	// render a working spinner and an accurate glyph. This is the ONLY
 	// producer of agent_status in the whole daemon, and it is deliberately

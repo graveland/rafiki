@@ -391,6 +391,23 @@ func (s *controllerSpawner) Send(ctx context.Context, spec tools.SendSpec) (tool
 	// nothing to attach to a later turn. A sender with no open turn yields an
 	// invalid span context and no link.
 	cause := sendCause{sc: s.c.trace.TurnSpanContext(s.selfID), reason: "send"}
+	if wrap != nil && s.c.inbox != nil {
+		// A message to a target this agent is not an ancestor of is a peer
+		// row: debounced, wake-limited, and named back to the sender by its
+		// row id because it is queued, not delivered.
+		if in, ok := inboundFromFrame(spec.ChildID, frame); ok {
+			if s.c.routeAgentMessage(s.selfID, &in); in.Source == inbox.PeerSource {
+				id, err := s.c.acceptAndDeliver(withSendCause(ctx, cause), in)
+				if err != nil {
+					return tools.SendResult{}, err
+				}
+				result.MessageID = id
+				return result, nil
+			}
+		}
+	}
+	// sendCaused accepts and delivers under its own detached deadline, so a
+	// caller that gives up after the row commits does not skip delivery.
 	if err := s.c.sendCaused(spec.ChildID, frame, cause); err != nil {
 		return tools.SendResult{}, err
 	}

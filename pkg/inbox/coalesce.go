@@ -28,8 +28,12 @@ type Batch struct {
 	ChildID string
 	Mode    Mode
 	Source  string
-	IDs     []string
-	Frags   []string
+	// Peer marks a batch of peer rows (PeerSource): every fragment is an
+	// already-wrapped agent message, and the frame renders them as one
+	// envelope. Coalesce never sets it.
+	Peer  bool
+	IDs   []string
+	Frags []string
 	// Attachments from every row in the batch, in row order.
 	//
 	// In practice only a DIRECT message carries any — attachments come from a

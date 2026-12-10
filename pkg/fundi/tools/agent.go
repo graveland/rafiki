@@ -229,7 +229,11 @@ func conflicting(a, b string) error {
 // SendResult reports each step to the sender (never its output, except
 // an echo the step asked for).
 type SendResult struct {
-	Steps []protocol.StepSummary
+	// MessageID names the inbox row of a message that was queued rather than
+	// delivered: an agent message to a target the sender is not an ancestor
+	// of. Empty otherwise.
+	MessageID string
+	Steps     []protocol.StepSummary
 }
 
 // ListScope selects which agents a list reports.

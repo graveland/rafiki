@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/inbox"
@@ -27,10 +28,50 @@ INSERT INTO conversations.agent_inbox (id, child_id, mode, source, coalesce_key,
 VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING accepted_at`
 
+// acceptPeerSQL inserts only while the target row is live and owned by this
+// daemon, checked and locked in the same statement: a check after the insert
+// could not unaccept a committed row. The accepted_at floor keeps a target's
+// peer rows in acceptance order even when the clock steps back.
+const acceptPeerSQL = `
+INSERT INTO conversations.agent_inbox (id, child_id, mode, source, coalesce_key, body, attachments, accepted_at)
+SELECT $1, c.child_id, $3, $4, $5, $6, $7,
+       GREATEST(clock_timestamp(), (
+         SELECT i.accepted_at + interval '1 microsecond' FROM conversations.agent_inbox i
+          WHERE i.child_id = c.child_id AND i.state = 'pending'
+          ORDER BY i.accepted_at DESC, i.id DESC LIMIT 1
+       ))
+  FROM conversations.child c
+ WHERE c.child_id = $2 AND c.closed_at IS NULL
+   AND COALESCE(NULLIF(c.labels->>'rafiki/daemon', ''), $8) = $8
+   AND COALESCE(NULLIF(c.daemon_id, ''), $8) = $8
+   FOR SHARE OF c
+RETURNING accepted_at`
+
+// ErrPeerTargetChanged means the target was closed, or owned by another
+// daemon, when the peer row was to be inserted; nothing was accepted.
+var ErrPeerTargetChanged = errors.New("inbox: peer target no longer belongs to this daemon")
+
+// pendingSQL leaves peer rows out: their bodies are read only through the
+// bounded peer reads below.
 const pendingSQL = `
 SELECT id, child_id, mode, source, coalesce_key, body, attachments, accepted_at
   FROM conversations.agent_inbox
- WHERE child_id = $1 AND state = 'pending'
+ WHERE child_id = $1 AND state = 'pending' AND source <> '` + inbox.PeerSource + `'
+ ORDER BY accepted_at ASC, id ASC`
+
+const pendingPeerMetaSQL = `
+SELECT id, coalesce_key,
+       octet_length(body) + COALESCE(octet_length(attachments::text), 0), accepted_at
+  FROM conversations.agent_inbox
+ WHERE child_id = $1 AND state = 'pending' AND source = '` + inbox.PeerSource + `'
+   AND ($2::timestamptz IS NULL OR (accepted_at, id) > ($2::timestamptz, $3::text))
+ ORDER BY accepted_at ASC, id ASC
+ LIMIT $4`
+
+const peerRowsSQL = `
+SELECT id, child_id, mode, source, coalesce_key, body, attachments, accepted_at
+  FROM conversations.agent_inbox
+ WHERE child_id = $1 AND id = ANY($2) AND state = 'pending' AND source = '` + inbox.PeerSource + `'
  ORDER BY accepted_at ASC, id ASC`
 
 // markSentSQL refuses to move anything that is not pending. A row already
@@ -102,6 +143,17 @@ type Store struct {
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 func (s *Store) Accept(ctx context.Context, in inbox.Inbound) (inbox.Inbound, error) {
+	return s.accept(ctx, in, acceptSQL)
+}
+
+// AcceptPeer persists a peer row for a target this daemon owns and that is not
+// closed, atomically with that check. It returns ErrPeerTargetChanged when the
+// check fails.
+func (s *Store) AcceptPeer(ctx context.Context, in inbox.Inbound, daemonID string) (inbox.Inbound, error) {
+	return s.accept(ctx, in, acceptPeerSQL, daemonID)
+}
+
+func (s *Store) accept(ctx context.Context, in inbox.Inbound, sql string, extra ...any) (inbox.Inbound, error) {
 	if in.ChildID == "" {
 		return inbox.Inbound{}, errors.New("inbox: ChildID is required")
 	}
@@ -111,10 +163,12 @@ func (s *Store) Accept(ctx context.Context, in inbox.Inbound) (inbox.Inbound, er
 	}
 	in.ID = id
 	var acceptedAt time.Time
-	if err := s.pool.QueryRow(ctx, acceptSQL,
-		in.ID, in.ChildID, in.Mode.String(), in.Source, in.Key, in.Text,
-		attachmentsJSON(in.Attachments),
-	).Scan(&acceptedAt); err != nil {
+	args := append([]any{in.ID, in.ChildID, in.Mode.String(), in.Source, in.Key, in.Text,
+		attachmentsJSON(in.Attachments)}, extra...)
+	if err := s.pool.QueryRow(ctx, sql, args...).Scan(&acceptedAt); err != nil {
+		if sql == acceptPeerSQL && errors.Is(err, pgx.ErrNoRows) {
+			return inbox.Inbound{}, ErrPeerTargetChanged
+		}
 		return inbox.Inbound{}, fmt.Errorf("inbox: accept: %w", err)
 	}
 	in.AcceptedAt = acceptedAt.UTC()
@@ -126,6 +180,46 @@ func (s *Store) Pending(ctx context.Context, childID string) ([]inbox.Inbound, e
 	if err != nil {
 		return nil, fmt.Errorf("inbox: pending: %w", err)
 	}
+	return scanRows(rows)
+}
+
+func (s *Store) PendingPeerMeta(ctx context.Context, childID string, afterAt time.Time, afterID string, limit int) ([]inbox.PeerMeta, error) {
+	var after any
+	if !afterAt.IsZero() {
+		after = afterAt
+	}
+	rows, err := s.pool.Query(ctx, pendingPeerMetaSQL, childID, after, afterID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("inbox: pending peer rows: %w", err)
+	}
+	defer rows.Close()
+	var out []inbox.PeerMeta
+	for rows.Next() {
+		var m inbox.PeerMeta
+		if err := rows.Scan(&m.ID, &m.Key, &m.Size, &m.AcceptedAt); err != nil {
+			return nil, fmt.Errorf("inbox: scan peer row: %w", err)
+		}
+		m.AcceptedAt = m.AcceptedAt.UTC()
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("inbox: pending peer rows: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) PeerRows(ctx context.Context, childID string, ids []string) ([]inbox.Inbound, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, peerRowsSQL, childID, ids)
+	if err != nil {
+		return nil, fmt.Errorf("inbox: peer rows: %w", err)
+	}
+	return scanRows(rows)
+}
+
+func scanRows(rows pgx.Rows) ([]inbox.Inbound, error) {
 	defer rows.Close()
 
 	var out []inbox.Inbound
@@ -250,7 +344,10 @@ func (s *Store) Sweep(ctx context.Context, before time.Time) (int, error) {
 	return int(tag.RowsAffected()), nil
 }
 
-var _ inbox.Store = (*Store)(nil)
+var (
+	_ inbox.Store     = (*Store)(nil)
+	_ inbox.PeerStore = (*Store)(nil)
+)
 
 // attachmentsJSON renders attachments for the JSONB column. No attachments is
 // written as SQL NULL rather than "[]", so a row from before the column existed

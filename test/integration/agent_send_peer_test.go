@@ -256,14 +256,16 @@ func TestAgentSendPeerMCPStepsOnly(t *testing.T) {
 		"agent": target,
 		"steps": []map[string]any{{"read": map[string]any{"path": file}, "echo": true}},
 	})
-	ck.StrContains(result, "delivered to "+target)
+	// The sender is not the target's ancestor: the message is a queued peer
+	// row, named by its id.
+	ck.StrContains(result, "queued for "+target+" (message id: ")
 	ck.StrContains(result, "step 1 read (sender): ok,")
 	ck.StrContains(result, marker)
 
 	// Check the actual mode in the inbox, not an inference from the envelope.
 	var mode, body string
 	ck.NoError(pool.QueryRow(ctx, `SELECT mode, body FROM conversations.agent_inbox
-		WHERE child_id = $1 AND source = ''`, target).Scan(&mode, &body))
+		WHERE child_id = $1 AND source = '!agent-message' AND coalesce_key = $2`, target, sender).Scan(&mode, &body))
 	ck.Eq("steer", mode)
 	prefix := fmt.Sprintf("<rafiki-event source=\"message\">\nfrom %s (%q): ", sender, name)
 	attributed, ok := strings.CutPrefix(body, prefix)
@@ -466,6 +468,21 @@ func TestAgentSendPeerMidTurnTargetGetsItInTheTurn(t *testing.T) {
 	resp, err := peerSendResponse(ctx, client, credential, b, text, rafikiv1.SendMode_SEND_MODE_PROMPT, image)
 	ck.NoError(err)
 	ck.Eq(rafikiv1.SendMode_SEND_MODE_STEER, resp.Msg.GetEffectiveMode(), "mid-turn agent PROMPT cannot be treated as a queued turn")
+	// A peer message is debounced: hold the turn open until its quiet window
+	// has passed and the batch is handed to the target.
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	for handed := false; !handed; {
+		for _, row := range agentSendInboxRows(t, pool, b) {
+			handed = handed || (row.key == a && row.state != "pending")
+		}
+		if !handed {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("peer message was never handed to the busy target\nstderr:\n%s", d.stderr.tail(4000))
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
 	first()
 	req := waitArrival()
 	ck.Eq(int32(2), req.number)
@@ -627,10 +644,27 @@ func TestAgentSendPeerScriptReceivesWrappedSteer(t *testing.T) {
 		c.Eq(text, got.GetText())
 		delete(want, messageID)
 		if len(want) == 0 {
-			return
+			break
 		}
 	}
-	t.Fatalf("Receive ended with %d expected messages missing: %v", len(want), stream.Err())
+	c.Empty(want, "Receive ended early: %v", stream.Err())
+	// A script target is exempt from debounce, batching and the wake limit:
+	// each message from the same non-ancestor sender is its own direct row,
+	// received at once, past the three-token burst an LLM target would have.
+	for i := 1; i <= 4; i++ {
+		text := fmt.Sprintf("isolated peer message %d", i)
+		sent, err := peerSendResponse(ctx, client, peerCredential, id, text, rafikiv1.SendMode_SEND_MODE_PROMPT)
+		c.NoError(err)
+		c.True(stream.Receive(), "peer message %d should not wait: %v", i, stream.Err())
+		got := stream.Msg().GetText()
+		c.NotNil(got)
+		c.EqDiff([]string{sent.Msg.GetMessageId()}, got.GetMessageIds())
+		c.Eq(rafikiv1.SendMode_SEND_MODE_STEER, got.GetMode())
+		c.Eq(fmt.Sprintf("<rafiki-event source=\"message\">\nfrom %s (%q): %s\n</rafiki-event>", peer, peerName, text), got.GetText())
+	}
+	for _, row := range agentSendInboxRows(t, pool, id) {
+		c.Eq("", row.source, "script target rows are direct rows")
+	}
 }
 
 func waitSendScriptSocket(t *testing.T, ctx context.Context, d *daemon, id string) rafikiv1connect.ControlClient {

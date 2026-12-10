@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -38,6 +39,9 @@ type QueueConfig struct {
 type Queue struct {
 	cfg   QueueConfig
 	locks *keyedMutex
+	// peerWrites holds, per child, a peer hand-off whose state write failed;
+	// guarded by that child's lock in locks.
+	peerWrites sync.Map
 }
 
 // NewQueue returns a Queue over cfg.Store.
@@ -202,6 +206,11 @@ func (q *Queue) Reset(ctx context.Context, childID string) (int, error) {
 	}
 	unlock := q.locks.lock(childID)
 	defer unlock()
+	// A sent mark still owed for a dead launch would park returned rows in
+	// sent, where nothing delivers them until the next reset.
+	if v, ok := q.peerWrites.Load(childID); ok && v.(peerWrite).ack {
+		q.peerWrites.Delete(childID)
+	}
 	return q.cfg.Store.ResetSent(ctx, childID)
 }
 
@@ -213,7 +222,11 @@ func (q *Queue) Drop(ctx context.Context, childID, reason string) (int, error) {
 	}
 	unlock := q.locks.lock(childID)
 	defer unlock()
-	return q.cfg.Store.Drop(ctx, childID, reason)
+	n, err := q.cfg.Store.Drop(ctx, childID, reason)
+	if err == nil {
+		q.peerWrites.Delete(childID)
+	}
+	return n, err
 }
 
 // Reject terminates exactly the rows named — one batch that can never be

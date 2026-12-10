@@ -54,9 +54,12 @@ type claudeDeliveryKey struct {
 // message has to be matched back to the row that delivered it, and text is what
 // the frame said rather than what the client typed.
 type claudeDelivery struct {
-	rowID  string
-	text   string
-	images int
+	rowID string
+	// otherIDs are the batch's remaining rows, in acceptance order: a peer
+	// batch is one message to claude and one echo, covering several rows.
+	otherIDs []string
+	text     string
+	images   int
 	// attachments is what the row carried, kept so a message an abort
 	// interrupted can be sent again with them (see undelivered).
 	attachments []inbox.Attachment
@@ -73,6 +76,7 @@ type claudeDelivery struct {
 // alone — see bind.
 type acceptedDelivery struct {
 	rowID       string
+	otherIDs    []string
 	text        string
 	images      int
 	attachments []inbox.Attachment
@@ -136,6 +140,9 @@ type claudeDeliveryRegistry struct {
 // cannot recover it, the inbox row is already consumed, and the registry entry
 // dies with the launch. It is what an abort sends again.
 type undelivered struct {
+	// otherIDs are the rest of the batch the message was sent as; they share
+	// its receipt.
+	otherIDs    []string
 	text        string
 	attachments []inbox.Attachment
 	// rowID is the inbox row the message was sent as. receipted says that row
@@ -186,6 +193,12 @@ func (r *claudeDeliveryRegistry) beginLaunch(childID string) uint64 {
 // already tore the generation down): nothing would ever acknowledge it, so the
 // caller writes no uuid.
 func (r *claudeDeliveryRegistry) register(childID, deliveryUUID, rowID, text string, attachments []inbox.Attachment) (gen uint64, ok bool) {
+	return r.registerBatch(childID, deliveryUUID, []string{rowID}, text, attachments)
+}
+
+// registerBatch is register for a delivery that accounts for several rows,
+// rowIDs in acceptance order. One echo of deliveryUUID receipts all of them.
+func (r *claudeDeliveryRegistry) registerBatch(childID, deliveryUUID string, rowIDs []string, text string, attachments []inbox.Attachment) (gen uint64, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	gen, ok = r.gens[childID]
@@ -195,11 +208,13 @@ func (r *claudeDeliveryRegistry) register(childID, deliveryUUID, rowID, text str
 	if r.rows == nil {
 		r.rows = make(map[claudeDeliveryKey]claudeDelivery)
 	}
-	r.rows[claudeDeliveryKey{childID: childID, gen: gen, uuid: deliveryUUID}] = claudeDelivery{rowID: rowID, text: text, images: len(attachments), attachments: attachments}
+	r.rows[claudeDeliveryKey{childID: childID, gen: gen, uuid: deliveryUUID}] = claudeDelivery{
+		rowID: rowIDs[0], otherIDs: rowIDs[1:], text: text, images: len(attachments), attachments: attachments,
+	}
 	return gen, true
 }
 
-// take removes deliveryUUID's entry, reports the row it named, and appends the
+// take removes deliveryUUID's entry, reports the rows it named, and appends the
 // accepted delivery to the child's link queue. dropped is the row an overflowing
 // queue pushed out ("" when nothing did), which the caller logs once it has
 // released the lock.
@@ -210,30 +225,30 @@ func (r *claudeDeliveryRegistry) register(childID, deliveryUUID, rowID, text str
 // yield one receipt and one queued delivery. A miss is the ordinary case, not an
 // error — an unknown uuid, another child's uuid, or a replay of a message from a
 // previous launch all publish nothing rather than guessing.
-func (r *claudeDeliveryRegistry) take(childID string, gen uint64, deliveryUUID string) (rowID, dropped string, ok bool) {
+func (r *claudeDeliveryRegistry) take(childID string, gen uint64, deliveryUUID string) (rowIDs []string, dropped string, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.gens[childID] != gen {
-		return "", "", false
+		return nil, "", false
 	}
 	k := claudeDeliveryKey{childID: childID, gen: gen, uuid: deliveryUUID}
 	d, ok := r.rows[k]
 	if !ok {
-		return "", "", false
+		return nil, "", false
 	}
 	delete(r.rows, k)
 	if r.accepted == nil {
 		r.accepted = make(map[string][]acceptedDelivery)
 	}
 	q := append(r.accepted[childID], acceptedDelivery{
-		rowID: d.rowID, text: d.text, images: d.images, attachments: d.attachments, gen: gen,
+		rowID: d.rowID, otherIDs: d.otherIDs, text: d.text, images: d.images, attachments: d.attachments, gen: gen,
 	})
 	if len(q) > claudeLinkQueueCap {
 		dropped = q[0].rowID
 		q = q[1:]
 	}
 	r.accepted[childID] = q
-	return d.rowID, dropped, true
+	return append([]string{d.rowID}, d.otherIDs...), dropped, true
 }
 
 // bind attaches every unbound accepted delivery of childID's launch gen to
@@ -400,7 +415,7 @@ func (r *claudeDeliveryRegistry) outstandingLocked(childID string, gen uint64) [
 	var out []undelivered
 	for _, a := range r.accepted[childID] {
 		if a.gen == gen && a.responseID == "" {
-			out = append(out, undelivered{text: a.text, attachments: a.attachments, rowID: a.rowID, receipted: true})
+			out = append(out, undelivered{text: a.text, attachments: a.attachments, rowID: a.rowID, otherIDs: a.otherIDs, receipted: true})
 		}
 	}
 	var keys []claudeDeliveryKey
@@ -412,7 +427,7 @@ func (r *claudeDeliveryRegistry) outstandingLocked(childID string, gen uint64) [
 	slices.SortFunc(keys, func(a, b claudeDeliveryKey) int { return strings.Compare(a.uuid, b.uuid) })
 	for _, k := range keys {
 		d := r.rows[k]
-		out = append(out, undelivered{text: d.text, attachments: d.attachments, rowID: d.rowID})
+		out = append(out, undelivered{text: d.text, attachments: d.attachments, rowID: d.rowID, otherIDs: d.otherIDs})
 	}
 	return out
 }
@@ -527,21 +542,28 @@ func (r *claudeDeliveryRegistry) retireAccepted(childID string, gen uint64) {
 // capture persists the row that gate is holding.
 func (c *Controller) claudeReplayHook(childID string, gen uint64) func(string) {
 	return func(deliveryUUID string) {
-		rowID, dropped, ok := c.claudeDeliveries.take(childID, gen, deliveryUUID)
+		rowIDs, dropped, ok := c.claudeDeliveries.take(childID, gen, deliveryUUID)
 		if !ok {
 			return
 		}
 		if dropped != "" {
 			slog.Warn("claude delivery never linked", "child", childID, "message_id", dropped, "reason", "accepted queue full")
 		}
-		c.publishEvent(childID, &rafikiv1.Event{
-			ChildId: childID,
-			Ts:      timestamppb.Now(),
-			Payload: &rafikiv1.Event_MessageDelivered{MessageDelivered: &rafikiv1.MessageDelivered{
-				MessageId: rowID,
-			}},
-		})
+		for _, rowID := range rowIDs {
+			c.publishClaudeDelivery(childID, rowID)
+		}
 	}
+}
+
+// publishClaudeDelivery publishes the message_delivered receipt for one row.
+func (c *Controller) publishClaudeDelivery(childID, rowID string) {
+	c.publishEvent(childID, &rafikiv1.Event{
+		ChildId: childID,
+		Ts:      timestamppb.Now(),
+		Payload: &rafikiv1.Event_MessageDelivered{MessageDelivered: &rafikiv1.MessageDelivered{
+			MessageId: rowID,
+		}},
+	})
 }
 
 // claudeAssistantHook is the OnAssistantMessage callback for one claude launch:
@@ -561,7 +583,8 @@ func (c *Controller) claudeAssistantHook(childID string, gen uint64) func(string
 // notification the daemon injected (a job exit, a subagent report, a schedule);
 // an abort is a signal, not a message, and claude has no abort frame at all.
 // Exactly one row, because the echo names ONE message and a coalesced batch
-// would have to guess which.
+// would have to guess which. A peer batch is the exception: it is written as
+// one message, so its one echo receipts every row it carried.
 //
 // The daemon's OWN nudges (the restart and rate-limit continuations,
 // sendClaudeNudge) are a known exception: they are injected with a Source but
@@ -580,7 +603,7 @@ func tracksClaudeDelivery(kind string, b inbox.Batch) bool {
 	if b.Mode != inbox.ModePrompt && b.Mode != inbox.ModeSteer {
 		return false
 	}
-	return len(b.IDs) == 1
+	return len(b.IDs) == 1 || (b.Peer && len(b.IDs) > 1)
 }
 
 // claudeDeliveryFor mints the delivery uuid for one batch and registers it
@@ -602,7 +625,13 @@ func (c *Controller) claudeDeliveryFor(b inbox.Batch) (deliveryUUID string, gen 
 	if err != nil {
 		return "", 0, fmt.Errorf("inbox: mint a claude delivery uuid: %w", err)
 	}
-	gen, ok = c.claudeDeliveries.register(b.ChildID, u.String(), b.IDs[0], strings.Join(b.Frags, "\n"), b.Attachments)
+	text := strings.Join(b.Frags, "\n")
+	if b.Peer {
+		if text, err = renderPeerMessage(b.Frags); err != nil {
+			return "", 0, err
+		}
+	}
+	gen, ok = c.claudeDeliveries.registerBatch(b.ChildID, u.String(), b.IDs, text, b.Attachments)
 	if !ok {
 		// No live launch to acknowledge against. Deliver untracked rather than
 		// write a uuid nothing will ever resolve.
@@ -713,11 +742,11 @@ func rejectsAFlag(stderr string) bool {
 // undeliveredText renders messages an interrupted claude process never took
 // into a request as ONE prompt body, so the resumed child answers them in one
 // API call. Each message keeps its own marker: they were separate sends, and
-// the agent should not read them as one paragraph the user wrote.
+// neither authorship nor request membership is inferred from the recovery.
 func undeliveredText(msgs []undelivered) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Your previous turn was interrupted before you saw the %s below. "+
-		"The user sent them while you were working. They are separate messages, oldest first.\n",
+	fmt.Fprintf(&b, "These %s were not confirmed in a request before your previous turn was interrupted. "+
+		"These are separate messages, oldest first.\n",
 		pluralise(len(msgs), "message"))
 	for i, m := range msgs {
 		fmt.Fprintf(&b, "\n[message %d of %d", i+1, len(msgs))
@@ -810,12 +839,9 @@ func (c *Controller) publishUndeliveredReceipts(childID string, msgs []undeliver
 		if m.receipted || m.rowID == "" {
 			continue
 		}
-		c.publishEvent(childID, &rafikiv1.Event{
-			ChildId: childID,
-			Ts:      timestamppb.Now(),
-			Payload: &rafikiv1.Event_MessageDelivered{MessageDelivered: &rafikiv1.MessageDelivered{
-				MessageId: m.rowID,
-			}},
-		})
+		c.publishClaudeDelivery(childID, m.rowID)
+		for _, id := range m.otherIDs {
+			c.publishClaudeDelivery(childID, id)
+		}
 	}
 }

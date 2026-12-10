@@ -160,7 +160,8 @@ type Store interface {
 	Accept(ctx context.Context, in Inbound) (Inbound, error)
 
 	// Pending returns childID's StatePending rows, oldest first, ties broken
-	// by ID so the order is total and reproducible.
+	// by ID so the order is total and reproducible. Peer rows (PeerSource)
+	// are not included: they are read in bounded pages through PeerStore.
 	Pending(ctx context.Context, childID string) ([]Inbound, error)
 
 	// MarkSent moves rows to StateSent. Called after a successful write to a
