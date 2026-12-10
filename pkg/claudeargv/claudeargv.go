@@ -151,7 +151,7 @@ var NativePeerTools = []string{"SendMessage", "ListAgents"}
 // The replacements are rafiki's Claude-shaped MCP tools (mcp__rafiki__Read,
 // Write, Edit, Bash, Grep, Glob and friends), which take the same arguments
 // plus an executor. Grep and Glob are listed because the built-ins search the
-// launch host's files. Leaving a built-in callable does not merely offer a worse path — it
+// launch host's files. Leaving a built-in callable does not merely offer a worse path, it
 // reads the wrong machine with no way for the model to say which one it meant,
 // which is invisible in the result.
 var RafikiWorkspaceDisallowed = []string{"Bash", "Read", "Write", "Edit", "NotebookEdit", "LSP", "EnterWorktree", "ExitWorktree", "Grep", "Glob"}

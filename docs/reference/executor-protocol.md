@@ -1472,7 +1472,7 @@ mode before the spec is built, so the empty spelling only reaches here when the
 child kept its built-ins) is the opposite: it is
 ARGV-shaped, so the executor forwards it as `--workspace-tools` and daraja
 re-reads it from every `Restart`'s spec. It disallows Claude Code's local-effect
-built-ins — `Bash`, `Read`, `Write`, `Edit`, `Grep`, `Glob`, `NotebookEdit`, `LSP`,
+built-ins, `Bash`, `Read`, `Write`, `Edit`, `Grep`, `Glob`, `NotebookEdit`, `LSP`,
 `EnterWorktree`, `ExitWorktree` — inside the same single `--disallowedTools`
 element that already carries `AskUserQuestion`, and joins the workspace
 paragraph to the coordination prompt (`claudeargv.RafikiWorkspaceDisallowed`,

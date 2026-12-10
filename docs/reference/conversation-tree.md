@@ -707,7 +707,7 @@ through that harness's `Replayer`, consulted from `forRequest`
 renders that call's result as text too.
 
 - Tool names map `Read→read`, `Edit→edit`, `Write→write`, `Glob→Glob`,
-  `Grep→Grep`, `Bash→bash`, `mcp__rafiki__<x>→<x>` — and only when the child has
+  `Grep→Grep`, `Bash→bash`, `mcp__rafiki__<x>→<x>`, and only when the child has
   that tool.
 - Everything else renders as text, call and result both, wrapped in
   self-describing `<borrowed_tool_call tool="…">` /
