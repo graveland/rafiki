@@ -129,6 +129,15 @@ unaffected — it still stops the turn.
 |---|---|
 | `↑` / `↓` | Move the cursor — the conversation pane previews the highlighted agent, live: once the cursor rests, that agent's own event stream takes over (the previously open one resumes when you come back) |
 | `⏎` | Open the selected agent and return to the input box |
+| `n` | Open the spawn form for a new agent |
+| `x` | Stop the selected agent; on an exited one, close it (its transcript is kept). With subagents it asks first — take them along, take only the subagents, or close only the exited ones — and the question stays until you answer |
+| `X` | Close every exited agent in the daemon, whichever subtree it hangs under. It asks first; transcripts are kept |
+| `r` | Resume an exited agent (a live one is left alone) |
+| `b` | Set the agent's cost budget and live-agent cap |
+| `R` | Rename the agent |
+| `f` | Fork the agent into a new conversation that borrows its history |
+| `t` | Tag the agent's last completed turn, making that point forkable by name |
+| `M` | Switch the agent's model, closing the old conversation and keeping the name |
 | `a` | Mark the selected agent and every subagent under it as read, clearing their attention badges without opening them |
 | `A` | Mark every agent as read |
 | `esc` | Back to the input box, leaving focus where it was |
@@ -150,7 +159,8 @@ grace reaper disappears from it. The daemon publishes a `ChildClosed` event for
 that, and the rail answers it by re-listing rather than patching the one row — a
 close cascades, and `ListChildren` is what membership means. A fifteen-second
 re-list runs as a backstop, so against a daemon older than that event a row can
-linger up to that long. A row that merely *exited* stays until you close it.
+linger up to that long. A row that merely *exited* stays until you close it —
+`x` on that row, or `X` for every exited row in the daemon.
 
 ## Searching conversations
 

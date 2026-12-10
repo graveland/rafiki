@@ -1456,6 +1456,9 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case closedMsg:
 		return c, c.applyClosed(msg)
 
+	case closedAllMsg:
+		return c, c.applyClosedAll(msg)
+
 	case resumedMsg:
 		return c, c.applyResumed(msg)
 
@@ -1998,6 +2001,8 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return c, c.switchModelSelected()
 		case key.Matches(msg, k.EndAgent):
 			return c, c.endSelected()
+		case key.Matches(msg, k.CloseAllExited):
+			return c, c.confirmCloseAllExited()
 		case key.Matches(msg, k.Resume):
 			return c, c.resumeSelected()
 		case key.Matches(msg, k.MarkRead):
@@ -4706,7 +4711,8 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.FoldRight, "Unfold the row's subagents."},
 		entry{k.Commit, "Open the agent and return to the input."},
 		entry{k.NewAgent, "Create an agent."},
-		entry{k.EndAgent, "Stop the agent; on an exited one, close it (the transcript is kept). It asks first, and the question stays until you answer."},
+		entry{k.EndAgent, "Stop the agent; on an exited one, close it (the transcript is kept). With subagents it asks first, offering to take them along, take only the subagents, or close only the exited ones; the question stays until you answer."},
+		entry{k.CloseAllExited, "Close every exited agent in the daemon, whichever subtree it hangs under. It asks first; transcripts are kept."},
 		entry{k.Resume, "Resume an exited agent."},
 		entry{k.MarkRead, "Mark the agent and every subagent under it as read, clearing their badges without opening them."},
 		entry{k.MarkAllRead, "Mark every agent as read."},

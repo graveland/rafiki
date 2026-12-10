@@ -109,7 +109,16 @@ type closedMsg struct {
 	descendants []string
 	// keptTarget is set when only subagents were closed and childID stays.
 	keptTarget bool
+	// exitedOnly marks a close that touched only already-exited descendants,
+	// so an empty result can be worded as "no exited subagents to close".
+	exitedOnly bool
 	err        error
+}
+
+// closedAllMsg is the outcome of `X`, the fleet-wide exited sweep.
+type closedAllMsg struct {
+	ids []string
+	err error
 }
 
 // endAsk is the question `x` poses when the agent it is about to end has
@@ -121,11 +130,18 @@ type endAsk struct {
 	// verb is what the unanswered action would have been: stop, force kill or
 	// close.
 	verb string
-	kids int
-	// exitedKids counts the subagents that are already exited; it gates the
-	// close-only-the-exited answer.
+	// kids counts every subagent beneath the target; liveKids and exitedKids
+	// split that set. The exited count gates the close-only-the-exited answer,
+	// and the live count decides whether the take-them-along answers are even
+	// meaningful for a stop.
+	kids       int
+	liveKids   int
 	exitedKids int
 }
+
+// closes reports whether the unanswered action is a close (as opposed to a
+// stop or a force kill).
+func (a *endAsk) closes() bool { return a.verb == "close" }
 
 // resumeAsk is the question a refused send poses when its target has exited:
 // resume it and deliver the message, or take the message back. It is modal like
@@ -733,8 +749,57 @@ func (c *Cockpit) closeCmd(childID, name string, scope rafikiv1.DescendantScope)
 			childID: childID, name: name, descendants: resp.Msg.GetDescendantIds(),
 			keptTarget: scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_DESCENDANTS_ONLY ||
 				scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY,
+			exitedOnly: scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY,
 		}
 	}
+}
+
+// confirmCloseAllExited raises the standing question for `X`: close every
+// exited child in the daemon, whichever subtree it hangs under. It is bulk and
+// irreversible, so it is confirmed exactly like a single end.
+func (c *Cockpit) confirmCloseAllExited() tea.Cmd {
+	c.confirmAsk = &confirmAsk{
+		prompt:  "close every exited agent? their transcripts are kept",
+		confirm: c.keys.CloseAllExited,
+		run:     c.closeAllExitedCmd,
+	}
+	c.notice = ""
+	return nil
+}
+
+// closeAllExitedCmd finalizes every exited child via the daemon's
+// CloseAllExited RPC. It never stops a running child: the daemon's sweep only
+// closes rows that have already exited.
+func (c *Cockpit) closeAllExitedCmd() tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
+		defer cancel()
+		resp, err := c.client.CloseAllExited(ctx, connect.NewRequest(&rafikiv1.CloseAllExitedRequest{}))
+		if err != nil {
+			return closedAllMsg{err: err}
+		}
+		return closedAllMsg{ids: resp.Msg.GetChildIds()}
+	}
+}
+
+// applyClosedAll drops every row the sweep closed. As with a single close,
+// nothing will ever publish about them again, so the rail forgets them here.
+func (c *Cockpit) applyClosedAll(m closedAllMsg) tea.Cmd {
+	if m.err != nil {
+		c.setAlert("could not close exited agents: " + trimRPCError(m.err))
+		return nil
+	}
+	if len(m.ids) == 0 {
+		c.setNotice("no exited agents to close")
+		return nil
+	}
+	cmds := make([]tea.Cmd, 0, len(m.ids)+1)
+	for _, id := range m.ids {
+		cmds = append(cmds, c.forgetChild(id))
+	}
+	cmds = append(cmds, c.refocus())
+	c.setNotice("closed " + pluralAgents(len(m.ids)))
+	return tea.Batch(cmds...)
 }
 
 // endSelected implements `x` on the agents pane: one key, three outcomes,
@@ -777,13 +842,15 @@ func (c *Cockpit) endSelected() tea.Cmd {
 // scope question straight away (it is itself the confirmation); anything else
 // gets a plain yes/no. Both stay on screen until answered.
 func (c *Cockpit) askEnd(id, name, verb string) tea.Cmd {
-	if kids := len(c.subagentIDs(id, verb != "close")); kids > 0 {
-		ask := &endAsk{id: id, name: name, verb: verb, kids: kids}
-		if verb == "close" {
-			for _, kid := range c.subagentIDs(id, false) {
-				if n, ok := c.rail.Get(kid); ok && n.Exited {
-					ask.exitedKids++
-				}
+	kids := c.subagentIDs(id, false)
+	if len(kids) > 0 {
+		ask := &endAsk{id: id, name: name, verb: verb, kids: len(kids)}
+		for _, kid := range kids {
+			n, ok := c.rail.Get(kid)
+			if ok && n.Exited {
+				ask.exitedKids++
+			} else {
+				ask.liveKids++
 			}
 		}
 		c.endAsk = ask
@@ -815,18 +882,50 @@ func legacyInclude(scope rafikiv1.DescendantScope) bool {
 	return scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS
 }
 
-// endAskPrompt words the question for ask. The exited-only answer is offered
-// only to a close with exited subagents: stopping what has already exited is
-// meaningless, and a close with none has nothing to take.
+// endAskPrompt words the question for ask. Every answer names its VERB, so
+// "o = only ebsstor" can never leave the user guessing whether that stops or
+// closes it. The take-them-along answers are offered only when there is
+// something a stop could take (a live subagent) or when the action is itself a
+// close; the exited-only answer is offered whenever there is an exited
+// subagent, whatever the target's own verb, because closing what has already
+// exited is a decision independent of whether the target itself is stopped or
+// closed.
 func endAskPrompt(ask *endAsk) string {
-	p := ask.name + " has " + pluralSubagents(ask.kids) + ": " +
-		endAskInclude + " = " + ask.verb + " them too, " +
-		endAskOnly + " = only " + ask.name + ", " +
-		endAskKids + " = only its subagents"
-	if ask.exitedKids > 0 {
-		p += ", " + endAskExited + " = close only its exited ones"
+	takeThem := ask.closes() || ask.liveKids > 0
+	var answers []string
+	if takeThem {
+		answers = append(answers,
+			endAskInclude+" = "+ask.verb+" them too",
+			endAskOnly+" = "+ask.verb+" only "+ask.name,
+			endAskKids+" = "+ask.kidsAnswer())
+	} else {
+		answers = append(answers, endAskOnly+" = "+ask.verb+" only "+ask.name)
 	}
-	return p + ", any other key cancels"
+	if ask.exitedKids > 0 {
+		answers = append(answers, endAskExited+" = close only its exited ones")
+	}
+	p := ask.name + " has " + pluralSubagents(ask.kids)
+	if ask.exitedKids > 0 {
+		if ask.exitedKids == ask.kids {
+			p += " (all exited)"
+		} else {
+			p += " (" + strconv.Itoa(ask.exitedKids) + " exited)"
+		}
+	}
+	return p + ": " + strings.Join(answers, ", ") + ", any other key cancels"
+}
+
+// kidsAnswer words the "only its subagents" answer. A close stops the live
+// ones before closing every row beneath the target; a stop touches only the
+// live ones, and says so when some of the subagents are already exited.
+func (a *endAsk) kidsAnswer() string {
+	if a.closes() {
+		return "stop and close only its subagents"
+	}
+	if a.exitedKids > 0 {
+		return a.verb + " only its live subagents"
+	}
+	return a.verb + " only its subagents"
 }
 
 func pluralSubagents(n int) string {
@@ -836,20 +935,35 @@ func pluralSubagents(n int) string {
 	return strconv.Itoa(n) + " subagents"
 }
 
+func pluralAgents(n int) string {
+	if n == 1 {
+		return "1 exited agent"
+	}
+	return strconv.Itoa(n) + " exited agents"
+}
+
 // answerEndAsk consumes the key that answers the pending endAsk.
 func (c *Cockpit) answerEndAsk(key string) tea.Cmd {
 	ask := c.endAsk
 	c.endAsk = nil
 	switch key {
 	case endAskInclude:
-		return c.dispatchEnd(ask.id, ask.name, ask.verb, rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS)
+		if ask.closes() || ask.liveKids > 0 {
+			return c.dispatchEnd(ask.id, ask.name, ask.verb, rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS)
+		}
 	case endAskOnly:
 		return c.dispatchEnd(ask.id, ask.name, ask.verb, rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY)
 	case endAskKids:
-		return c.dispatchEnd(ask.id, ask.name, ask.verb, rafikiv1.DescendantScope_DESCENDANT_SCOPE_DESCENDANTS_ONLY)
+		if ask.closes() || ask.liveKids > 0 {
+			return c.dispatchEnd(ask.id, ask.name, ask.verb, rafikiv1.DescendantScope_DESCENDANT_SCOPE_DESCENDANTS_ONLY)
+		}
 	case endAskExited:
+		// Closing exited subagents is its own action, not a scope of the
+		// target's verb: a live coordinator must survive an `e`, so this is
+		// always a Close no matter what the unanswered key would have done.
 		if ask.exitedKids > 0 {
-			return c.dispatchEnd(ask.id, ask.name, ask.verb, rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY)
+			c.setNotice("closing the exited subagents of " + ask.name + "…")
+			return c.closeCmd(ask.id, ask.name, rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY)
 		}
 	}
 	c.setNotice("cancelled")
@@ -990,7 +1104,11 @@ func (c *Cockpit) applyClosed(m closedMsg) tea.Cmd {
 	}
 	if m.keptTarget {
 		if len(m.descendants) == 0 {
-			c.setNotice(m.name + " has no subagents to close")
+			if m.exitedOnly {
+				c.setNotice(m.name + " has no exited subagents to close")
+			} else {
+				c.setNotice(m.name + " has no subagents to close")
+			}
 		} else {
 			c.setNotice("closed " + pluralSubagents(len(m.descendants)) + " of " + m.name)
 		}

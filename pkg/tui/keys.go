@@ -84,21 +84,24 @@ type keyMap struct {
 	ScrollBottom key.Binding
 
 	// Rail pane.
-	SelectUp    key.Binding
-	SelectDown  key.Binding
-	FoldLeft    key.Binding
-	FoldRight   key.Binding
-	Commit      key.Binding
-	NewAgent    key.Binding
-	EndAgent    key.Binding
-	Resume      key.Binding
-	EditBudget  key.Binding
-	Rename      key.Binding
-	Fork        key.Binding
-	Tag         key.Binding
-	SwitchModel key.Binding
-	MarkRead    key.Binding
-	MarkAllRead key.Binding
+	SelectUp   key.Binding
+	SelectDown key.Binding
+	FoldLeft   key.Binding
+	FoldRight  key.Binding
+	Commit     key.Binding
+	NewAgent   key.Binding
+	EndAgent   key.Binding
+	// CloseAllExited is the fleet-wide form of EndAgent's close outcome: it
+	// finalizes every exited child in the daemon, not just one subtree.
+	CloseAllExited key.Binding
+	Resume         key.Binding
+	EditBudget     key.Binding
+	Rename         key.Binding
+	Fork           key.Binding
+	Tag            key.Binding
+	SwitchModel    key.Binding
+	MarkRead       key.Binding
+	MarkAllRead    key.Binding
 
 	// Any pane: return to input.
 	Escape key.Binding
@@ -249,6 +252,12 @@ func defaultKeyMap() keyMap {
 		// different stages: stop a live child, force one that will not stop,
 		// close one that already exited. Each is confirmed by a repeat.
 		EndAgent: key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "stop/close")),
+		// Capital X is the fleet-wide sweep, the same lowercase-for-one,
+		// capital-for-the-heavier-action shape as A (mark all read), R
+		// (rename) and M (switch model): close every exited child, whichever
+		// subtree it hangs under. Confirmed like x, because it is bulk and
+		// irreversible.
+		CloseAllExited: key.NewBinding(key.WithKeys("X"), key.WithHelp("X", "close all exited")),
 		// Resume restarts an exited row; on a live one it only says so.
 		Resume: key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "resume")),
 		// Bare letter, exactly like NewAgent/EndAgent: the rail swallows
