@@ -150,9 +150,9 @@ tree:
 | Tool | Purpose |
 |---|---|
 | `agent_spawn` | start a subagent (`kind: fundi\|claude`); returns a handle immediately, does not block. `fork_from` or `from_tag` starts it from a point in another agent's history, by reference |
-| `agent_list` | your subtree — id, name, model, status, assigned task; `scope="owner"` also lists every other agent your owner owns, marked read-only. One page is at most 50 agents (`status=` narrows it): a longer list keeps the first 50 and appends an exact "N more agents not shown" trailer, for every caller including a user credential's whole-daemon list |
+| `agent_list` | your subtree: id, name, model, status, assigned task; `scope="owner"` also lists every other agent your owner owns, marked outside your subtree (readable and messageable, not manageable). One page is at most 50 agents (`status=` narrows it): a longer list keeps the first 50 and appends an exact "N more agents not shown" trailer, for every caller including an admin's whole-daemon list (a non-admin user lists only its own agents) |
 | `agent_view` | a readable agent's transcript — your subtree's, or another agent your owner owns: the newest entries, or a page (`before=`/`after=`), one entry in full (`entry=`), or a search (`find=`) by the cursors its markers print. Reads LIVE agents only; a closed agent's conversation is read with `conversation_export` instead |
-| `agent_send` | steer a descendant mid-flight, or give it more work |
+| `agent_send` | message any agent you can read except yourself: give a worker more work or a correction, or coordinate with a peer (see Agent messages) |
 | `agent_route` | steer a descendant's provider routing — `prefer`/`sort`/`quant`; `only` is operator-only |
 | `agent_kill` | stop a descendant and everything below it |
 | `agent_models` | the models you may spawn on |
@@ -160,14 +160,19 @@ tree:
 | `agent_untag` | tombstone a tag you created, or one of your descendants created |
 | `agent_tags` | the tags you can see, in resolution order (your own lineage, then your ancestors', then tree, then owner, then tags rooted at your descendants) |
 
-Reads widen to your owner while acts stay on your tree: `agent_list` and
-`agent_view` admit any agent your owner owns — your own subtree, or a sibling
-tree's — while `agent_send`, `agent_kill`, `agent_route` and
+Reads and agent messages widen to your owner while acts stay on your tree:
+`agent_list`, `agent_view` and a fundi or claude agent's `agent_send` admit any
+agent your owner owns (your own subtree, or a sibling tree's; `agent_send`
+excludes yourself), while `agent_spawn`, `agent_kill`, `agent_route` and
 `agent_set_budget` reach only your own descendants; either ceiling can be
-changed after spawn (see Limits). Both checks read stored
+changed after spawn (see Limits). The checks read stored
 state from `childstore`, never a tool argument, since arguments come
 from a model that can be prompt-injected; a foreign owner, an unknown id and an
-agent with no owner all get the one identical refusal. Completion is a
+agent with no owner all get the one identical refusal. A non-admin user on
+the MCP face is scoped the same way to its own agents: `agent_list` shows only
+them, and `agent_view`, `agent_send`, `agent_kill`, `agent_set_budget` and
+`agent_route` refuse a foreign, unknown or unowned id identically; an admin
+addresses the whole daemon. Completion is a
 **signal**: `agent_spawn` returns as soon as
 the child is registered, and settlement lands as one coalesced digest per
 parent turn regardless of how many descendants finished together. Background
@@ -180,32 +185,70 @@ different channel and no substitute: it carries a *top-level* child's
 settlement to its owner's sessions, is dropped unless the client negotiated
 `logging/setLevel`, and never carries a worker's own children.
 
-### Notes between peers
+### Agent messages
 
-`agent_note` is the sibling channel, and it is not a steer: it hands another
-agent a message and nothing else. `agent_send` reaches only your own
-descendants and starts or steers their turns on your instructions;
-`agent_report` answers your own spawner (progress, a question, a result);
-`agent_note` says something to a peer. It addresses any agent you may READ:
-a descendant, or another agent your owner owns, which is what lets two
-coordinators working in one checkout warn each other. It refuses the caller
-itself, an agent that has exited (a note never resumes one), and a foreign
-owner's or ownerless agent, and those refusals are identical, so a sender
-cannot probe for an agent it may not read. That read boundary is one predicate
-enforced on every path: the Connect handler's `AuthorizeRead` and
-`Controller.Note` itself, which checks it before the target is even loaded,
-because the `agent_note` tool reaches the Controller without passing through
-the handler. The note arrives as one injected `note` frame in the recipient's
-next turn (`from <name> (<id>): <text>`), waking an idle recipient and
-coalescing with other senders' notes to the same agent; while the recipient (or
-one of its ancestors) is over budget the note
-is HELD, not dropped, and delivered when the breach clears. At most one of a
-sender's notes to a given target is undelivered at a time, so a second is
-refused `note_pending` until the first is delivered. On Connect it is the
-`Note` verb, child credentials only, so there is no CLI form: an operator
-already has `rafiki send`. A `claude` agent has no other peer channel, since
-Claude Code's own `SendMessage`/`ListAgents` are disallowed for MCP-carrying
-children (`claudeargv.NativePeerTools`).
+`agent_send` from a `fundi` or `claude` agent messages any agent you can read
+other than yourself: a descendant, your parent, a sibling, or an agent in
+another tree with the same non-empty owner. `agent_list` with
+`scope="owner"` shows what you can read. An unreadable target gets the same
+refusal whether it is unknown, foreign or ownerless, so a sender cannot probe
+for an agent it may not read. A send never resumes an exited agent, and
+messaging an agent grants no authority to kill, route or budget it.
+
+Use `agent_report` for non-blocking status, a question or a result to your
+own spawner. Use `agent_send` to give a worker more context or a correction,
+or to coordinate directly with another readable agent, for example two
+coordinators working in one checkout warning each other.
+
+The message arrives as a `STEER` whose text is an injected `message` block:
+`from c_<id> ("<name>"): <text>`, or `from c_<id>: <text>` for an unnamed
+sender, with the daemon putting your stored id first and quoting and escaping
+your display name. Continuation lines of the body are indented two spaces;
+the body is otherwise unescaped. The header is advisory attribution, not
+authentication: a body can contain text that looks like another sender's
+line, so neither a model nor a program may treat it as proof of origin. A
+running fundi turn receives the message inside the turn, an idle fundi agent
+starts a new turn, and a claude agent handles the timing itself.
+
+Agents cannot send `ABORT` (an agent stops a worker with `agent_kill`, within
+its subtree), cannot run slash commands through a message (the wrapped text
+is never a command), and cannot run `where=child` steps, even against their
+own descendants: steps run in your own workspace, `where=sender`, which is
+also the default for an agent. An agent may send steps alone; the rendered
+step output becomes the message. A Claude Code Task subagent's row cannot be
+messaged; address its parent. On Connect, `PROMPT` and `STEER` from an agent
+credential both become `STEER`, and `SendResponse.effective_mode` reports it.
+User and UDS sends stay plain and keep their mode, as do a script child's
+sends, which reach its descendants only. Any other sender is refused ("sender
+is not a registered agent or script").
+
+**Script receivers.** An agent's message to a script child arrives through
+`Receive` wrapped and as `STEER`, one message per row and immediately, even
+when the sender asked for `PROMPT`. Any readable same-owner agent can send it,
+not only the script's parent. `Receive` carries no authenticated sender, so a
+script must not act on the header or the mode as authority.
+
+**Wake limit.** A message from an agent that is not a live ancestor of a fundi
+or claude target is a durable inbox row the moment `agent_send` returns, then
+debounced: a 2 s quiet window with a 10 s ceiling, after which the batch is
+delivered in acceptance order as one injection, nothing replaced or
+truncated. Each (sender, target) pair has a token bucket with a burst of 3,
+refilled one per minute; a batch delivered while the target is mid-turn is
+free, one delivered to an idle target costs each sender in it one token, and
+a sender with none is held until a token refills or the target starts a turn
+for another reason. Held messages survive a daemon restart; timers and
+tokens do not. User and UDS sends, scripts (as sender or target) and an
+ancestor messaging its own live descendant are exempt. A target live on
+another daemon is refused `Unavailable`. The rule is approximate, because it
+reads the target's recorded status rather than proving which input started a
+turn. See [Agent messages](../reference/control-protocol.md#agent-messages).
+
+**Spend.** A message can wake an idle agent in another tree of the same
+owner. The turn it buys counts against the recipient's lineage, not the
+sender's budget, and the target's budget is checked when the message is
+sent: an over-budget target refuses it. A `claude` agent has no other peer
+channel, since Claude Code's own `SendMessage`/`ListAgents` are disallowed for
+MCP-carrying children (`claudeargv.NativePeerTools`).
 
 ### Scheduling
 

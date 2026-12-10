@@ -266,11 +266,11 @@ GET /executor/connect HTTP/1.1
 Upgrade: rafiki-executor
 Connection: Upgrade
 Authorization: Bearer <credential>
-Rafiki-Protocol: 6
+Rafiki-Protocol: 7
         ↓
 HTTP/1.1 101 Switching Protocols
 Rafiki-Executor-Id: …
-Rafiki-Protocol: 6
+Rafiki-Protocol: 7
         ↓
 HTTP/2, roles inverted
 ```
@@ -330,14 +330,14 @@ side effect of the exchange (a spent token, a rotated credential) has happened
 or needs undoing, and the socket closes after the response.
 
 **The epoch gate runs before `authorize`.** The dialing side sets
-`Rafiki-Protocol: 6` on the Upgrade request (`upgradeconn.Dial` sets it and
+`Rafiki-Protocol: 7` on the Upgrade request (`upgradeconn.Dial` sets it and
 callers cannot override it), and `upgradeconn.Handler` refuses a missing or
 different value with a **plain 400** whose body names both epochs, BEFORE any
 credential is touched. That ordering is what stops a stale peer from spending
 a one-shot `Enroll` token or ticket on an exchange the far side cannot finish;
 the 400 is terminal by the 400/401/403 rule below, so a mismatched executor
-fails at once rather than retrying forever. The 101 carries `Rafiki-Protocol:
-6`, and the dialer reports a 101 without it (an old peer) or with another value
+fails at once rather than retrying forever. The 101 carries `Rafiki-Protocol: 7`,
+and the dialer reports a 101 without it (an old peer) or with another value
 as a 400 `Refused`, terminal the same way. See `control-protocol.md` "The
 protocol epoch" for the full rule.
 

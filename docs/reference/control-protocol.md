@@ -209,26 +209,31 @@ the credential, and it reverse-proxies the daemon's whole proxy face.
 ### The protocol epoch
 
 The wire carries a version so a stale peer fails loudly instead of silently
-exchanging incompatible fields. `protocol.Epoch` is **6**, and a peer that
+exchanging incompatible fields. `protocol.Epoch` is **7**, and a peer that
 sends no header is an epoch-1 peer (`pkg/protocol/epoch.go`; the constant is
 bumped on every wire-breaking change). It rides the HTTP header **`Rafiki-Protocol`** (`protocol.EpochHeader`).
-Epoch 6 exists because `SetBudgetRequest.max_cost` became `optional`: an old
-client's explicit 0 (make the child unlimited) is not on the wire, so a new
-daemon cannot tell it from "leave the cap alone". Refusing a stale peer is the
-only safe answer, and a same-epoch peer always sends its intent.
+Epoch 7 removes the separate peer-message RPC and its request and response
+messages, and adds
+`SendResponse.effective_mode`: agents message each other through `Send` (see
+"Agent messages" below), and a client still calling the removed verb is
+refused by the epoch gate rather than by `unimplemented` on first use. Epoch 6
+made `SetBudgetRequest.max_cost` `optional`: an old client's explicit 0 (make
+the child unlimited) is not on the wire, so a new daemon cannot tell it from
+"leave the cap alone". Refusing a stale peer is the only safe answer, and a
+same-epoch peer always sends its intent.
 
-**Connect (control plane).** Every client request carries `Rafiki-Protocol: 6`:
+**Connect (control plane).** Every client request carries `Rafiki-Protocol: 7`:
 the Go client transport sets it in `bearerTransport` (`cmd/rafiki/connectclient.go`),
 unconditionally, token or not, and `rafiki-py` sets it in its own transport.
 The daemon gates every `/rafiki.v1.` request with `pkg/server.RequireEpoch`,
 applied at the OUTERMOST layer of BOTH mounts (before authentication, so the
 authentication-exempt `Login` service is gated too — the `Login` route carries
 no interceptors but still speaks the current wire). The gate sets
-`Rafiki-Protocol: 6` on the response unconditionally (refusals included, so a
+`Rafiki-Protocol: 7` on the response unconditionally (refusals included, so a
 client can always read the daemon's epoch) and passes a request through only
 when its header is exactly the daemon's epoch. A missing or different value is
 a Connect error: code `failed_precondition` (HTTP 400), `ErrorInfo` reason
-`protocol_mismatch`, message "this daemon speaks rafiki protocol 6; upgrade
+`protocol_mismatch`, message "this daemon speaks rafiki protocol 7; upgrade
 your rafiki client (peer sent none)". A stream is refused with the SAME code,
 message and reason, but in the form the caller's protocol expects: a Connect
 streaming request (`Content-Type: application/connect+`) gets the enveloped
@@ -236,7 +241,7 @@ HTTP-200 end-of-stream error, so a connect-go streaming client surfaces the
 `failed_precondition` and the message instead of a bare `internal: HTTP status
 400 Bad Request` (its streaming client ignores the body of a non-200 response);
 a unary request keeps the HTTP-400 JSON form. Every refusal, stream or unary,
-still carries `Rafiki-Protocol: 6`.
+still carries `Rafiki-Protocol: 7`.
 
 **Executor provider relay capability.** `Rafiki-Provider-Relay: 1` is optional
 Connect metadata on the executor’s existing `Describe` response and a marker
@@ -250,7 +255,7 @@ or prompts. Upgrade both ends when using `via_executor` providers. See
 Python SDK both check the response's `Rafiki-Protocol`: a response without it
 (an old daemon) or with another value fails with a **terminal**
 `failed_precondition` (reason `protocol_mismatch`): "daemon speaks rafiki
-protocol N; this client speaks 6, upgrade the daemon". It is never surfaced as
+protocol N; this client speaks 7, upgrade the daemon". It is never surfaced as
 `unavailable`, which would read as "is rafikid running?" and make an
 Unavailable-retrying caller (the cockpit's stream loop included) retry an old
 daemon forever. The daemon's own `protocol_mismatch` refusal is never masked —
@@ -259,7 +264,7 @@ the client surfaces that more specific message as-is.
 **Executor and daraja upgrade links.** The dialing side sets the header on the
 HTTP Upgrade request (`upgradeconn.Dial`); `upgradeconn.Handler` refuses a
 mismatch with a **plain 400** and a body naming both epochs ("rafiki protocol
-mismatch: this side speaks 6, peer sent none"). It runs BEFORE `authorize`:
+mismatch: this side speaks 7, peer sent none"). It runs BEFORE `authorize`:
 pure, no side effects, and a plain status that never hijacks, so a peer never
 spends a one-shot ticket or enroll token on an exchange the far side cannot
 finish. The 400 is terminal for the client (the existing 400/401/403-terminal
@@ -332,6 +337,23 @@ know stays excluded. A close can cascade (one event per child), and replay may n
 close to every subscriber. Clients treat `ChildClosed` as a signal to re-list
 with `ListChildren` rather than patching one row. The TUI and web UI also
 re-list on a slow timer.
+
+#### `SendResponse.effective_mode`: the mode the daemon applied
+
+`SendResponse.effective_mode` (field 3, a `SendMode`) is the mode the daemon
+applied to the send (`pkg/connectapi/verbs.go`). User, UDS and script sends
+keep the mode they requested; an agent message's `PROMPT` and `STEER` both
+come back as `STEER` (see "Agent messages" below), and an agent's `ABORT` is
+refused, so it never gets a response. A client that receives
+`SEND_MODE_UNSPECIFIED` (the field absent, as from an older daemon) uses the
+mode it requested. Clients that wait for a send to settle use the effective
+mode, not the requested one: a queued `PROMPT` starts a new turn after the
+recorded ordinal, while a `STEER` can join a running turn. Both SDKs settle
+`send()`/`wait()` this way.
+
+`message_id` is empty when nothing was queued: a handled `/exit` or `/model`
+slash command, or an abort to a `claude` child (see "`Send` and the durable
+inbox" and "Slash commands in a prompt" below).
 
 #### `message_delivered`: a UI acceptance receipt
 
@@ -585,8 +607,10 @@ text blocks nobody typed — Claude Code's `<system-reminder>` context and its
 compaction summary, and the messages rafiki's own daemon injects. They are
 split out of `content` with the wrapper removed, and each carries
 `injected_kind` (pkg/inject's vocabulary: `jobs`, `daemon-restart`,
-`subagents`, `budget`, `memory`, `note`, `worker-silence`, `claude-reminder`,
-`compaction-summary`, `notify:<source>`, ...), which
+`subagents`, `budget`, `memory`, `message`, `worker-silence`,
+`claude-reminder`, `compaction-summary`, `notify:<source>`, ...; `message` is
+an agent message, and the legacy `note` kind still appears in stored
+transcripts though nothing writes it), which
 is what lets a client draw a restart differently from a job exit. The split is
 additive — new fields, no protocol epoch bump — so a client that ignores them
 shows the user's own text without the reminders. Every block in both lists keeps
@@ -910,8 +934,8 @@ call at all — and is described under "Owner isolation between users" below.
 |---|---|---|---|
 | `GetHistory` | unary · childScoped | ownerGuarded | Durable events for one child: the conversation transcript (the head's history, so a row the head no longer reaches is omitted) converted to events, each carrying `ts` (its row's `created_at` — transaction time; unset only when the row's `created_at` is unknown, which the loader never produces), filterable by `after_ordinal`, and pageable BACKWARDS by `before` (a `Timestamp`, strictly earlier) with an optional `limit` of the newest N events. The cut never splits events that share a timestamp — see "`GetHistory`: ts, `limit` and `before`" below. These are additive OPTIONAL fields, so no protocol epoch bump. A per-child credential reads a target `ChildScope.AuthorizeRead` admits — its own subtree OR another agent of the same non-empty owner — never the act verbs' strict subtree; foreign, unknown and unowned ids answer one identical `CodePermissionDenied` |
 | `StreamEvents` | server-streaming · childScoped | ownerGuarded | Follows events matching an `EventSubject` predicate (child; subtree with `max_depth` and optional `include_self`; or all) and `EventTier` (`DURABLE` or `ALL`), with optional replay from `EventCursor` |
-| `Send` | unary · childScoped | ownerGuarded | Submit a prompt, steer, or abort to a child via the inbox seam; `message_id` is the durable row id, and is **empty** for an abort to a `claude` child or a `/exit` slash command (see "`Send` and the durable inbox" and "Slash commands in a prompt" below). Optional `steps` run at send time and their rendered output is appended to the text; refused with `ABORT` (see "`Send` steps" below). An image block is resized on ingest to at most 1568px on either edge and 1.15MP (PNG stays PNG, JPEG stays JPEG, EXIF orientation applied; GIF/WebP pass through); a PNG/JPEG source above 50 megapixels (`imagefit.MaxSourcePixels`) is refused `InvalidArgument` before decoding; what is stored, echoed and sent to the model is the resized image. An image block whose bytes claim PNG/JPEG but do not decode is refused `InvalidArgument`. A Claude Code Task subagent's own child row is refused `invalid_argument` (reason `native_subagent`): it has no stdin of its own, so address its parent |
-| `ListChildren` | unary · childScoped | ownerFiltered | List children, optionally filtered by status (reports `started_at`/`last_activity` as `Timestamp`s, `latest_ordinal`, `cost_usd`, `max_cost` and `max_children` per child (`max_children` is always set; 0 means may not spawn), plus the server-derived display fields `display_state`/`waiting_on`/`display_msg`; see "Operator display state"). `scope` (`ListScope`) picks a child credential's view: `LIST_SCOPE_UNSPECIFIED` (0, the unset sentinel) resolves to today's answer (the caller's own subtree), and `LIST_SCOPE_SUBTREE` asks for the same; `LIST_SCOPE_OWNER` adds every other live agent of the caller's owner, the subtree rows first. On an `OWNER` list made by a child credential each row carries `ChildSummary.in_subtree` (`true` for the caller's own subtree, `false` for its owner's other agents, which are readable but not steerable); it is `optional` and absent on every other list, because `false` would be a claim about a caller with no position in the tree. Every value is a no-op for the unix socket, admin and user credentials: they have no position in the tree, so their root is already everything they may see; and an unrecognised enum value is `CodeInvalidArgument` |
+| `Send` | unary · childScoped | ownerGuarded | Submit a prompt, steer, or abort to a child via the inbox seam. The behaviour is chosen by the CALLER: a user credential or UDS local trust sends a plain row with the mode as sent (the owner guard bounds a non-admin user); a `script` child (`pkg/childsock`) sends a plain `PROMPT`, `STEER` or `ABORT` to its descendants only; a child whose stored kind is `fundi` or `claude` sends an attributed agent message to any agent it can read except itself, `PROMPT` and `STEER` both applied as `STEER` and `ABORT` refused (see "Agent messages" below). Any other sender (no stored row, a native subagent row, another kind) is refused `PermissionDenied`, "sender is not a registered agent or script". `message_id` is the durable row id, and is **empty** for an abort to a `claude` child or a handled `/exit` or `/model` slash command; `effective_mode` is the mode applied (see "`SendResponse.effective_mode`", "`Send` and the durable inbox" and "Slash commands in a prompt"). Optional `steps` run at send time and their rendered output is appended to the text; refused with `ABORT` (see "`Send` steps" below). An image block is resized on ingest to at most 1568px on either edge and 1.15MP (PNG stays PNG, JPEG stays JPEG, EXIF orientation applied; GIF/WebP pass through); a PNG/JPEG source above 50 megapixels (`imagefit.MaxSourcePixels`) is refused `InvalidArgument` before decoding; what is stored, echoed and sent to the model is the resized image. An image block whose bytes claim PNG/JPEG but do not decode is refused `InvalidArgument`. A Claude Code Task subagent's own child row is refused `invalid_argument` (reason `native_subagent`): it has no stdin of its own, so address its parent |
+| `ListChildren` | unary · childScoped | ownerFiltered | List children, optionally filtered by status (reports `started_at`/`last_activity` as `Timestamp`s, `latest_ordinal`, `cost_usd`, `max_cost` and `max_children` per child (`max_children` is always set; 0 means may not spawn), plus the server-derived display fields `display_state`/`waiting_on`/`display_msg`; see "Operator display state"). `scope` (`ListScope`) picks a child credential's view: `LIST_SCOPE_UNSPECIFIED` (0, the unset sentinel) resolves to today's answer (the caller's own subtree), and `LIST_SCOPE_SUBTREE` asks for the same; `LIST_SCOPE_OWNER` adds every other live agent of the caller's owner, the subtree rows first. On an `OWNER` list made by a child credential each row carries `ChildSummary.in_subtree` (`true` for the caller's own subtree, `false` for its owner's other agents, which fundi and claude callers can read and message but not manage); it is `optional` and absent on every other list, because `false` would be a claim about a caller with no position in the tree. Every value is a no-op for the unix socket, admin and user credentials: they have no position in the tree, so their root is already everything they may see; and an unrecognised enum value is `CodeInvalidArgument` |
 | `GetChild` | unary · childScoped | ownerGuarded | Get one child's summary by id (reports `started_at`/`last_activity` as `Timestamp`s, `latest_ordinal`, `cost_usd`, `max_cost` and `max_children` (`max_children` is always set; 0 means may not spawn), plus the server-derived display fields `display_state`/`waiting_on`/`display_msg`; see "Operator display state"). Post-spawn state is observable here: `Spawn` is unary and returns as soon as the child is registered, so state is read back through `GetChild`, not through the spawn call. A per-child credential reads a target `ChildScope.AuthorizeRead` admits (subtree OR same non-empty owner), not `Authorize`'s strict subtree; foreign, unknown and unowned ids answer one identical `CodePermissionDenied` |
 | `Spawn` | unary · childScoped | ownerGuarded | Create a child with budget, executor, and label options. `kind` selects the child: `fundi` (default), `claude`, or `script` — a saved pymodule run as the child's process (§"Script children" below). For `kind: script` the request carries `script` (`ScriptSpec{repo, script, modules, args}`); every fundi/claude-only field is refused on a script spawn, and `prefill` with them. `prefill` is honoured for `fundi` (pre-read into history) and `claude` (rendered into the system-prompt appendix as files to Read first). Fields 15–29 are operator-only (§"Spawn's operator-only fields" below); `notify` (34) and `workspace_tools` (36) are child-allowed. `workspace_tools` applies to `claude` children only: `"rafiki"` disallows Claude Code's built-in file and shell tools and serves rafiki's executor-routed ones over MCP instead, resolved ONCE at spawn and persisted on the child (a resume reads the row, so editing a preset never reaches a running child). An EMPTY value is the daemon's default for a claude child — rafiki mode wherever this daemon can serve it, the built-ins only where it cannot (no executor pool, or no MCP surface for this child) — while `"native"` and `"rafiki"` are PINS that are never re-made; `"native"` and empty both store as `""`, so the row records the resolved mode with no memory of which it was. A pin the daemon cannot honour is refused `CodeInvalidArgument` with the reason: a value outside that vocabulary, `"rafiki"` for any other kind, `"rafiki"` with no executor pool, and `"rafiki"` when this daemon would serve that child no MCP surface at all (no proxy URL, or claude outside `RAFIKI_PROXY_KINDS`). A preset may pin the mode (§"Presets"), and a pin outranks the default. A resume of a row carrying a mode this daemon can no longer serve is refused `CodeFailedPrecondition` rather than launched toolless (§"Child workspace tools"). `fork_from`/`from_tag` start the new child from a node of another child's history (§"Forks and tags" below). A `name` a live sibling already holds is refused `CodeAlreadyExists` naming the holder, before anything is started; only a tool spawn suffixes instead, and the `child_sibling_name_live` index refuses a lost race through the same code (§"Child names are unique among live siblings") |
 | `Kill` | unary · childScoped | ownerGuarded | Stop a child gracefully, escalating to SIGKILL if necessary. `shutdown_timeout`/`kill_timeout` (Durations) bound the graceful window and the SIGTERM→SIGKILL escalation; each unset or zero selects the daemon default (2 s / 2.5 s — a kill interrupts, it does not wait out a turn). `include_descendants` first stops every live descendant, all at once (the sweep costs the slowest child, not the sum; reported in `descendant_ids`), then the target; a descendant that cannot be stopped leaves the target alone. Off, the subtree is left running. `scope` (`DescendantScope`) supersedes the flag: `TARGET_ONLY`, `TARGET_AND_DESCENDANTS`, `DESCENDANTS_ONLY` (stops the descendants and leaves the target running, so the response's `exit_code`/`signal`/`duration`/`escalated` are unset) — `EXITED_DESCENDANTS_ONLY` is `InvalidArgument` here. `UNSPECIFIED` defers to `include_descendants`; an explicit `scope` the flag contradicts (`TARGET_ONLY` with `include_descendants=true`) is `InvalidArgument`. A daemon that predates `scope` ignores it, so a client that needs `DESCENDANTS_ONLY` against a possibly older daemon cannot be sure it was honoured. A Claude Code Task subagent's own child row is refused `invalid_argument` (reason `native_subagent`): it is a thread inside its parent's process, so kill the parent instead — which ends it |
@@ -996,7 +1020,6 @@ call at all — and is described under "Owner isolation between users" below.
 | `PutModelAlias` | unary · userOnly | exempt — model aliases resolve against the connection's owner | Create or replace one alias of the connection's owner: `name` must match `^[a-z0-9][a-z0-9._-]*$` (no `/`, no `[`, ≤64 bytes) and `target` must parse with `routing.ParseModel` with a `/` in its base — so a target can never chain to another alias. A replace keeps `created_at` and moves `updated_at`. Empty `name`/`target` is `CodeInvalidArgument`; a user credential (or the anonymous unix socket) only — every child credential is refused `CodePermissionDenied` by the policy table AND again by the adapter (`connectapi.ErrModelAliasAuthoring`) |
 | `DeleteModelAlias` | unary · userOnly | exempt — model aliases resolve against the connection's owner | Remove one of the connection owner's aliases by `name` (`CodeNotFound` when it has none). Same authority rule as `PutModelAlias` |
 | `Report` | unary · childScoped | exempt — identity-position verbs: a user credential names no child and the handler refuses by construction | Publishes one progress report from the CALLER to the CALLER'S OWN PARENT's event buffer, where it coalesces and defers exactly like a subagent settle (`scriptEventSource` — five reports between the parent's turns cost one injected frame, not five). Any child credential may call it, not only a script: an LLM child reaches it through its `agent_report` tool. A `progress` report is keyed on the caller's own id, so it REPLACES the caller's previous undelivered progress note (last write wins), while every other kind accumulates. A top-level child has no parent to push to, so its report is appended to its OWN durable event log instead as a `script_report` event. A top-level NON-SCRIPT child's `question` additionally records the note as that child's stored pending question — the `waiting_on=operator` display fact — while a parented child's `question` still goes to its parent and a script's sets nothing (a script has no turns to clear it). `kind` is the caller's discriminator (required, ≤64 bytes, no control characters — it is rendered verbatim inside the injected frame) and `data_json` the payload, required to parse as a complete JSON value — after trimming surrounding whitespace; the trimmed value is what is stored — and capped at 4 KiB (`connectapi.MaxReportDataBytes`); oversized or malformed data is refused with `CodeInvalidArgument`, never truncated. The caller's position is resolved from its credential, never from a request field — the request carries no address to authorize against |
-| `Note` | unary · childScoped | exempt: a user credential never reaches it (the handler refuses it), and `canReadChild` bounds a child's reach against the caller's own owner at BOTH call sites (the Connect handler's `AuthorizeRead` and `Controller.Note`), so there is no second, handler-layer owner check | One non-steering message from the calling agent to another agent it may READ: its subtree, or another agent of the same non-empty owner. Any child credential may call it, LLM or script, the LLM kinds reaching it through the `agent_note` tool (`agentNoter`, which reaches the Controller directly); a user credential is refused in the handler rather than by the gate, because a note has no operator flavour and an operator already has `Send`. The target is an ADDRESS, not an identity: `child_id` is required (`CodeInvalidArgument`). The read boundary is ONE predicate, `canReadChild` (`cmd/rafikid/owner_read.go`), enforced at both call sites: `ChildScope.AuthorizeRead` for the Connect route and `Controller.Note` itself (`cmd/rafikid/note.go`), in the Controller BEFORE the target row is even loaded, since the tool path never passes through the handler. A foreign owner, an unknown id and an ownerless-lineage target therefore get the one identical not-readable refusal, with no existence oracle for a child that cannot read the target; the caller's own id is refused separately (because `AuthorizeRead` would admit it). A note never resumes anyone: an exited target is `child_exited` (`ErrChildExited`). `text` is trimmed, required and capped at 4 KiB (`connectapi.MaxNoteBytes`), an empty or oversized note refused `CodeInvalidArgument` before anything persists, never truncated. Delivery is a prompt-mode inbox row with source `note` (`inject.KindNote`), keyed on the SENDER's id and carrying `from <name> (<id>): <text>` (`from <id>: <text>` for an unnamed sender), with every continuation line of a multi-line body indented two spaces so a body cannot write a line at column 0 that reads as another sender's note. Delivery wakes an idle recipient, and several senders' notes to one target coalesce into one injected frame. A recipient, or an ancestor of it, over budget HOLDS the row rather than refusing it (`errInboxBudgetHeld`, released by `releaseHeldInbox`), and a held row counts as UNDELIVERED for the guard below. At most ONE undelivered note per (sender, target), counting a note as undelivered only while the durable inbox still holds its row pending (a row held under a budget breach included), so a row the inbox has marked sent no longer blocks the sender: another from that sender is `note_pending` (`CodeFailedPrecondition`) until the first is delivered. `Controller.noteMu` (`cmd/rafikid/note.go`) holds across the pending check and the accept instead of one database transaction; that suffices because the daemon holding a child's lease is the only writer of its rows, while two daemons racing on one target is not covered. A slow reply loop (A notes B, B's woken turn notes A) is deliberately NOT guarded: each hop is a paid turn bounded by the agents' budgets, and an unbudgeted pair (`MaxCost == 0`) can loop indefinitely |
 | `Receive` | server-streaming · childScoped | exempt — identity-position verbs: a user credential names no child and the handler refuses by construction | The calling script child's inbox, streamed: everything addressed to it from now on arrives as a `ScriptMessage.Text` (text, `PROMPT`/`STEER` mode, the durable inbox row id on `message_ids` (one row per message today; the field is repeated so a future batching change needs no wire change), attachments), and the lifecycle news a script must react to arrives as the `Stop` variant — an inbox abort row ("abort requested"), the child entering `shutting_down` ("stopping"), or its exit ("child exited"); each stop ENDS the stream, and the text rows ahead of an abort row in the same pulled batch are delivered before its stop (work first, stop last; rows behind it are discarded). Delivery is at-most-once, in the same family as the claude children's contract but slightly weaker: a claude child's failed frame write leaves its rows pending for the idle-drain retry, while a stream that dies between pull and wire has nothing left to retry, because the rows were consumed at the pull — the stream does retain and deliver every row of a batch it has pulled, and the per-child lock still means a row is never handed to two consumers. `child_id` in the request is a SELF-CHECK, not an address: empty means the caller's own inbox, and anything else must equal the caller's own id (`CodePermissionDenied` — this is the one childScoped verb whose check is identity, not subtree, so it cannot go through `ChildScope.Authorize`, which refuses the caller's own id) |
 | `SetResult` | unary · childScoped | exempt — identity-position verbs: a user credential names no child and the handler refuses by construction | Stores the calling child's structured final result — any child credential, script or LLM (an LLM child reaches it through its `agent_result` tool): verbatim JSON, required to parse as a complete JSON value — after trimming surrounding whitespace; the trimmed value is what is stored — and capped at 4 KiB (`connectapi.MaxResultBytes`), refused with `CodeInvalidArgument` otherwise. Last write wins: every call replaces the stored value (`conversations.child.result`, migration 0039 — nullable TEXT so the bytes the caller wrote are the bytes every reader gets), and the value present when the child settles rides the settle fragment injected into the parent's event buffer and `GetChild`'s `ChildSummary.result`. For a NON-SCRIPT child the stored result is per turn: when its next turn starts the turn transition clears it, so a result from an earlier turn never rides a later settle fragment; a script child's result is the work product of its whole run and is never cleared this way. Self-only: the caller's own row, resolved from the credential |
 | `Resume` | unary · userOnly | ownerGuarded | Re-spawn an exited child from its persisted state record. `child_id` is required (`CodeInvalidArgument`); `api_key` is used at spawn time only and never persisted, so a child originally spawned with a per-call key must re-supply it here. Returns the same child id and any non-fatal relaunch `warnings` (§3). `not_resumable` when the child is not exited, has been tombstoned, or has a lifecycle operation in progress; a script child is never resumable ("spawn it again"); a Claude Code Task subagent's child row is refused `invalid_argument` (reason `native_subagent`) — it comes back when its parent does, and a parent re-entering the thread re-idles the same row |
@@ -1785,18 +1808,18 @@ store and is refused.
 | `userOnly` (the default) | Requires a real user credential; or no identity at all (the unix socket's local trust). One departure: `Notify` ALSO admits a `{notify}` token (`ProvenanceNotify`), by a branch ahead of this table; see "The gate distinguishes four credential shapes" | `Rename`, `Notify`, `ListExecutors`, `ListSkills`, `GetSkill`, `DeleteSkill`, `SetSkillEnabled`, `AddRepo`, `ListRepos`, `RefreshRepo`, `SetRepo`, `RemoveRepo`, `RecallBackfill`, `RecallStatus`, `RenderMemory`, `ConversationReview`, `ConversationFindings`, `DarajaLaunch`, `DarajaSend`, `DarajaWatch`, `BanProvider`, `UnbanProvider`, `SetRoute`, `DeleteRoute`, `PutModelAlias`, `DeleteModelAlias`, `Resume`, `CloseAllExited`, `SetLabels`, `Status`, `Search`, `ShutdownDaemon`, `ModelInfo` (no; see `anyCaller`), `ConversationStats`, `EnrollExecutor`, `CreateExecutor`, `LabelExecutor`, `DisableExecutor`, `EnableExecutor`, `DeleteExecutor`, `ExecutorSession`, `CreateUser`, `ListUsers`, `RemoveUser`, `UpdateUser`, `MintToken`, `ListTokens`, `RevokeToken`, `BeginProviderLogin`, `CompleteProviderLogin`, `DeleteProviderCredential`, `GetStreams`, `SendFrame`, `AddTasks`, `UpdateTasks`, `DropTask`, `ClaimTask`, `ReleaseTask`, `SetTaskBlockedBy`, `SetTaskName`, `SetTaskContent`, `TaskFrontier`, `ListLedgers` |
 | `namedUser` | Requires a real user credential with a durable user ID, even on UDS. Admin authority never widens the owner scope. | `ListPendingMemories`, `ApproveMemory`, `RejectMemory`, `PutProjectIdentity`, `ListMemoryTrash`, `RestoreMemory` |
 | `anyCaller` | Read-only, non-scoped; child credentials included | `ListModels`, `ListPresets`, `GetPreset`, `GetRateLimitStatus`, `ListProviderBans`, `ListRoutes`, `ListModelAliases` (the caller's OWNER's rows), `ModelInfo`, `ModelRoutes` |
-| `childScoped` | A per-child credential may call these on its own subtree (acts) or within its owner (reads): the gate admits `ProvenanceChildToken` only, and the handler bounds it; ACTS through `ChildScope.Authorize`'s strict stored parent chain via `childstore.IsDescendant` (`connectapi.Server.SetChildScopeSource`, implemented in `cmd/rafikid/connect_childscope.go`), the caller itself refused (a child is not a descendant of its own id), unknown ids refused with the same answer; READS through `AuthorizeRead` (`canReadChild`, `cmd/rafikid/owner_read.go`: the caller's subtree OR another agent of the same non-empty owner, one identical refusal for a foreign owner, an unknown id and an ownerless lineage, and an ownerless caller keeps subtree-only reads). `Spawn` forces `ParentChildID` to the caller's own id; the child-spawn admission, whose depth/children/budget checks read the parent's grant through it; and a credential that names no child cannot spawn at all, since an empty forced parent would be the top-level spawn shape. `ListChildren` answers the subtree, or with `scope=OWNER` the caller's owner's readable agents too (`OwnedChildren`, each row's `in_subtree` set); `StreamEvents` refuses the `All` subject and any non-descendant subject; `ListTasks` admits `ledger` or `scope_under` in the caller's own owner namespace. A per-child secret without a user owner is refused by authentication. Legacy `conversation_id` and `owner_child_id` stay bounded to self or descendants; an unfiltered child request is refused. The source never resolves nil (the operator path) for a child-shaped credential; the empty-ChildID and vanished-row shapes resolve an always-refusing scope; and the daemon wiring is pinned end to end by `TestConnectChildScopedOnTheConnectPlane` (`test/integration`). The three script-hub verbs (`Report`/`Receive`/`SetResult`) resolve the caller's position from the credential rather than authorizing a target, and `Report`/`SetResult` admit ANY child credential; script or LLM, the LLM kinds reaching them through the `agent_report`/`agent_result` tools: `Report` acts outward on the caller's own parent (a top-level child appends to its own event log), `Receive` and `SetResult` are strictly self-only; `Receive`'s `child_id` is an identity self-check, not a subtree call, and both verbs refuse any caller that resolves to no child scope (a user credential has no position in the tree for a self-position verb to act on). `SetBudget` from a per-child credential is NOT operator authority: after the subtree check it applies `agent_set_budget`'s rule (`Controller.SetChildBudget`; direct parentage, bounded by the caller's own remaining grant). `SetRouting` from a per-child credential is bounded to `prefer`/`sort`/`quant`/`exclude`: `Controller.SetChildRouting` refuses `only=` from child provenance (it bypasses provider bans) and never clears an operator's `only`/`exclude`/`nodata`/`zdr`. The conversation reads `ConversationSearch`/`ConversationExport`/`ConversationQuery` answer a per-child credential from its OWNER's whole conversation corpus when its lineage has an owner (`insights.ScopeOwner`; a child of an admin reads that admin's own conversations, never the daemon's), and from its own subtree (`insights.ScopeSubtree`, the MCP face's `conversation_*` boundary) when it has no owner; a conversation outside it answers not-found. `ListPymodules`/`GetPymodule`/`PutPymodule`/`DeletePymodule` read and write the owner's corpus, exactly as the MCP face's pymodule tools do. `PutPreset`/`DeletePreset` admit only a TOP-LEVEL child (no parent; the operator's own session); a parented or unknown child is refused `CodePermissionDenied` by `connectPresets.authoringChild`. `CreateSandbox`/`RemoveSandbox` admit a per-child credential on its OWN containers: creates are clamped and bounded by the launcher's declared mount roots, and a remove is bounded to a row the caller or a descendant created (`childstore.IsDescendant`); the Controller enforces both, since the gate admits by credential kind alone and a sandbox ref carries no subtree to check. `SyncPath`/`SyncRepo` bound a per-child credential to the executors it can REACH: its effective executor set, plus the sandboxes it or a descendant created, one it owns, or a subtree-scoped one owned by an ancestor. A SANDBOX executor is reachable only through a permitted sandbox row; never by selection; and each named endpoint is resolved across every lookup pass (sandbox name/id, exact machine label, exact id, trailing id fragment), deduped by executor id and REFUSED as AMBIGUOUS when more than one distinct executor matches, so a sandbox named like a machine label makes that label ambiguous rather than letting it capture a request. `overwrite` is allowed only when the destination row says `isolation=container`. `InstallExecutor`/`UninstallExecutor` bound a per-child credential to what it can already reach: an install goes only through a LAUNCHER in the caller's effective executor set (the gate admits by credential kind; `Controller.resolveInstallLauncher` intersects the launcher with `binder.Reachable` and fails closed on an unreadable reach), and an uninstall only removes a recipe whose installer is the caller or an ANCESTOR of it (`installedByLineage`); a sibling's or a descendant's install is refused with the same text as a foreign row. `Tag`/`Untag`/`ListTags` bound a per-child credential through the Controller's tag authority, not the gate: it sees the tags `tags.InScope` admits (lineage tags whose scope root is the caller, one of its ancestors, or one of its descendants; its tree's tree-scope tags; its owner's owner-scope tags), may fork from those, and may move or untag only a tag it or an ancestor created; while the tag store is owner-keyed, so a foreign tag id is not found rather than forbidden | `GetHistory`, `StreamEvents`, `Send`, `ListChildren`, `GetChild`, `Spawn`, `Kill`, `Close`, `SetBudget`, `SetRouting`, `ListTasks`, `Note`, `Report`, `Receive`, `SetResult`, `ConversationSearch`, `ConversationExport`, `ConversationQuery`, `ListPymodules`, `GetPymodule`, `PutPymodule`, `DeletePymodule`, `PutPreset`, `DeletePreset`, `CreateSandbox`, `RemoveSandbox`, `SyncPath`, `SyncRepo`, `InstallExecutor`, `UninstallExecutor`, `Tag`, `Untag`, `ListTags` |
+| `childScoped` | A per-child credential may call these on its own subtree (acts) or within its owner (reads): the gate admits `ProvenanceChildToken` only, and the handler bounds it; ACTS through `ChildScope.Authorize`'s strict stored parent chain via `childstore.IsDescendant` (`connectapi.Server.SetChildScopeSource`, implemented in `cmd/rafikid/connect_childscope.go`), the caller itself refused (a child is not a descendant of its own id), unknown ids refused with the same answer; READS through `AuthorizeRead` (`canReadChild`, `cmd/rafikid/owner_read.go`: the caller's subtree OR another agent of the same non-empty owner, one identical refusal for a foreign owner, an unknown id and an ownerless lineage, and an ownerless caller keeps subtree-only reads). `Send` goes through `ChildScope.AuthorizeSend`: a caller whose stored kind is `fundi` or `claude` follows the agent-message rules (any readable agent but itself, no `ABORT`, no `where=child` step; "Agent messages" below), a registered `script` child uses `Authorize`, and any other sender is refused. `Spawn` forces `ParentChildID` to the caller's own id; the child-spawn admission, whose depth/children/budget checks read the parent's grant through it; and a credential that names no child cannot spawn at all, since an empty forced parent would be the top-level spawn shape. `ListChildren` answers the subtree, or with `scope=OWNER` the caller's owner's readable agents too (`OwnedChildren`, each row's `in_subtree` set); `StreamEvents` refuses the `All` subject and any non-descendant subject; `ListTasks` admits `ledger` or `scope_under` in the caller's own owner namespace. A per-child secret without a user owner is refused by authentication. Legacy `conversation_id` and `owner_child_id` stay bounded to self or descendants; an unfiltered child request is refused. The source never resolves nil (the operator path) for a child-shaped credential; the empty-ChildID and vanished-row shapes resolve an always-refusing scope; and the daemon wiring is pinned end to end by `TestConnectChildScopedOnTheConnectPlane` (`test/integration`). The three script-hub verbs (`Report`/`Receive`/`SetResult`) resolve the caller's position from the credential rather than authorizing a target, and `Report`/`SetResult` admit ANY child credential; script or LLM, the LLM kinds reaching them through the `agent_report`/`agent_result` tools: `Report` acts outward on the caller's own parent (a top-level child appends to its own event log), `Receive` and `SetResult` are strictly self-only; `Receive`'s `child_id` is an identity self-check, not a subtree call, and both verbs refuse any caller that resolves to no child scope (a user credential has no position in the tree for a self-position verb to act on). `SetBudget` from a per-child credential is NOT operator authority: after the subtree check it applies `agent_set_budget`'s rule (`Controller.SetChildBudget`; direct parentage, bounded by the caller's own remaining grant). `SetRouting` from a per-child credential is bounded to `prefer`/`sort`/`quant`/`exclude`: `Controller.SetChildRouting` refuses `only=` from child provenance (it bypasses provider bans) and never clears an operator's `only`/`exclude`/`nodata`/`zdr`. The conversation reads `ConversationSearch`/`ConversationExport`/`ConversationQuery` answer a per-child credential from its OWNER's whole conversation corpus when its lineage has an owner (`insights.ScopeOwner`; a child of an admin reads that admin's own conversations, never the daemon's), and from its own subtree (`insights.ScopeSubtree`, the MCP face's `conversation_*` boundary) when it has no owner; a conversation outside it answers not-found. `ListPymodules`/`GetPymodule`/`PutPymodule`/`DeletePymodule` read and write the owner's corpus, exactly as the MCP face's pymodule tools do. `PutPreset`/`DeletePreset` admit only a TOP-LEVEL child (no parent; the operator's own session); a parented or unknown child is refused `CodePermissionDenied` by `connectPresets.authoringChild`. `CreateSandbox`/`RemoveSandbox` admit a per-child credential on its OWN containers: creates are clamped and bounded by the launcher's declared mount roots, and a remove is bounded to a row the caller or a descendant created (`childstore.IsDescendant`); the Controller enforces both, since the gate admits by credential kind alone and a sandbox ref carries no subtree to check. `SyncPath`/`SyncRepo` bound a per-child credential to the executors it can REACH: its effective executor set, plus the sandboxes it or a descendant created, one it owns, or a subtree-scoped one owned by an ancestor. A SANDBOX executor is reachable only through a permitted sandbox row; never by selection; and each named endpoint is resolved across every lookup pass (sandbox name/id, exact machine label, exact id, trailing id fragment), deduped by executor id and REFUSED as AMBIGUOUS when more than one distinct executor matches, so a sandbox named like a machine label makes that label ambiguous rather than letting it capture a request. `overwrite` is allowed only when the destination row says `isolation=container`. `InstallExecutor`/`UninstallExecutor` bound a per-child credential to what it can already reach: an install goes only through a LAUNCHER in the caller's effective executor set (the gate admits by credential kind; `Controller.resolveInstallLauncher` intersects the launcher with `binder.Reachable` and fails closed on an unreadable reach), and an uninstall only removes a recipe whose installer is the caller or an ANCESTOR of it (`installedByLineage`); a sibling's or a descendant's install is refused with the same text as a foreign row. `Tag`/`Untag`/`ListTags` bound a per-child credential through the Controller's tag authority, not the gate: it sees the tags `tags.InScope` admits (lineage tags whose scope root is the caller, one of its ancestors, or one of its descendants; its tree's tree-scope tags; its owner's owner-scope tags), may fork from those, and may move or untag only a tag it or an ancestor created; while the tag store is owner-keyed, so a foreign tag id is not found rather than forbidden | `GetHistory`, `StreamEvents`, `Send`, `ListChildren`, `GetChild`, `Spawn`, `Kill`, `Close`, `SetBudget`, `SetRouting`, `ListTasks`, `Report`, `Receive`, `SetResult`, `ConversationSearch`, `ConversationExport`, `ConversationQuery`, `ListPymodules`, `GetPymodule`, `PutPymodule`, `DeletePymodule`, `PutPreset`, `DeletePreset`, `CreateSandbox`, `RemoveSandbox`, `SyncPath`, `SyncRepo`, `InstallExecutor`, `UninstallExecutor`, `Tag`, `Untag`, `ListTags` |
 | `ownerScoped` | A per-child credential may call these as its OWNER: the gate admits `ProvenanceChildToken` only (the per-boot shapes stay refused); the handler resolves the owner's NON-admin identity (`recallOwner`, `cmd/rafikid/recall.go`), so conversation-derived reads cover only the owner's rows, never `Scope{All: true}`, even for an admin's child, and memories are the owner's own. The surface a fundi child's `recall`/`memory_*` tools already have, and what the MCP face gives a claude child. `ListSandboxes` answers the caller's owner's live sandboxes the same way, keyed on the owner's user id, so a local (unix-socket) caller, whose identity is empty, sees only that local identity's sandboxes, never an admin's whole fleet. No subtree check | `Recall`, `RecallContext`, `GetMemory`, `MemoryTree`, `WatchTree`, `PutMemory`, `PutMemoryGuarded`, `DeleteMemory`, `EditMemory`, `AppendMemory`, `VerifyMemory`, `MemoryPaths`, `MoveMemory`, `CopyMemory`, `DeleteMemoryTree`, `DeleteMemories`, `MoveMemoryTree`, `ListSandboxes` |
 
-#### Reads widen to the owner; acts stay on the tree
+#### Reads and agent messages widen to the owner; other acts stay on the tree
 
-A per-child credential's authority splits in two, and the split is the same on
-Connect and on the MCP face:
+A per-child credential's target scope depends on the operation, and the split
+is the same on Connect and on the MCP face:
 
-- **Acts** (`Send`, `Kill`, `Close`, `SetBudget`, `SetRouting`, `Spawn` into a
-  parent) stay on `ChildScope.Authorize`'s strict subtree: the stored parent
-  chain, the caller itself and unknown ids refused. Acting on an agent is
-  bounded by who spawned whom.
+- **Acts** (a script child's `Send`, `Kill`, `Close`, `SetBudget`,
+  `SetRouting`, `Spawn` into a parent) stay on `ChildScope.Authorize`'s strict
+  subtree: the stored parent chain, the caller itself and unknown ids refused.
+  Acting on an agent is bounded by who spawned whom.
 - **Reads of other agents** (`GetHistory`, `GetChild`, `ListChildren` with
   `scope=OWNER`, and the MCP `agent_view`/`agent_list`) go through
   `ChildScope.AuthorizeRead`, implemented by `canReadChild`
@@ -1807,6 +1830,9 @@ Connect and on the MCP face:
   target with no owner anywhere in its lineage all answer the ONE identical
   `CodePermissionDenied` text, so ids cannot be probed, and a scope for a
   vanished child refuses every read and lists nothing.
+- **Agent messages** (`Send` from a child whose stored kind is `fundi` or
+  `claude`) use the same target predicate as reads of other agents, but refuse
+  the caller itself; see "Agent messages" below.
 - **Conversation reads** (`ConversationSearch`/`ConversationExport`/
   `ConversationQuery`) are wider still: a child whose lineage has an owner
   reads that owner's WHOLE conversation corpus (`insights.ScopeOwner`), which
@@ -1821,10 +1847,11 @@ caller got before the field existed (a child credential: its own subtree), and
 owner's other live agents. Every value is a no-op for the unix socket, admin
 and user credentials, whose root is already everything they may see, and an
 unrecognised value is `CodeInvalidArgument`. `ChildSummary.in_subtree` is
-`optional` and set only on a child caller's `OWNER` list — `true` for the
-caller's own subtree, `false` for its owner's other agents, which are readable
-but not steerable — because `false` would be a claim about callers it does not
-apply to.
+`optional` and set only on a child caller's `OWNER` list: `true` for the
+caller's own subtree, `false` for its owner's other agents, which fundi and
+claude callers can read and message but not manage. It describes ancestry,
+not message permission, and is absent on every other list because `false`
+would be a claim about callers it does not apply to.
 
 Two read limits follow from the live childstore. `agent_view` reads LIVE rows
 only, so a CLOSED agent is not viewable through it; its conversation is still
@@ -2607,8 +2634,12 @@ boundary). Any language with an HTTP client can speak to it: unary calls are
 proxy answers HTTP 503 with a Connect error body naming code `unavailable` —
 the typed signal a retrying client waits on.
 
-**Messages.** `agent_send` to a script child lands in its inbox and the
-`Receive` stream delivers it. The inbox DELIVERY for a script child defers to
+**Messages.** A message to a script child lands in its inbox and the
+`Receive` stream delivers it, one row per message. A send from a fundi or
+claude agent (`agent_send` or Connect `Send`) arrives wrapped as an attributed
+`STEER`, never batched or debounced; an operator's send, or a script parent's
+`Send`, is plain and keeps its mode (see "Agent messages"). The header is not
+authority: a script must not act on it. The inbox DELIVERY for a script child defers to
 the stream (delivery returns a deferred sentinel rather than writing to the
 script's stdin, which carries no protocol — the provider drops stray stdin
 frames as a backstop), so a script child's rows stay pending
@@ -3269,16 +3300,158 @@ Images are the realistic way to hit it: each attachment is downscaled at
 ingest (`imagefit`, 1568×1568 / 1.15 Mpx) but stays lossless PNG, and the cap
 applies to the SUM of one prompt's attachments, base64-inflated by ~4/3.
 
+### Agent messages
+
+The behaviour of a `Send` is chosen by the CALLER's provenance and, for a
+child, by the kind on the caller's own stored row, never by an argument. One
+observation of that row selects the path (`classifySendSender`,
+`cmd/rafikid/agent_send.go`) on every face that carries a child's send: the
+fundi `agent_send` tool and the child MCP face (`controllerSpawner.Send`) and
+Connect `Send` (`ChildScope.AuthorizeSend`, implemented in
+`cmd/rafikid/connect_childscope.go`).
+
+| Caller | Behaviour |
+|---|---|
+| User credential, UDS local trust | Plain row, mode as sent; the owner guard bounds a non-admin user. |
+| `script` child (`pkg/childsock`) | Plain row to its descendants only (`Authorize`), `PROMPT`/`STEER`/`ABORT`, step site default `child`. |
+| `fundi` or `claude` child | Agent message, below. |
+| Anything else (no stored row, a native subagent row, another kind) | Refused `PermissionDenied`: "sender is not a registered agent or script". |
+
+**Targets.** An agent may message any agent `canReadChild` admits (its
+subtree, or any agent of the same non-empty owner), except itself. The checks
+run in one order (`authorizeAgentSend`), so an unreadable target always
+answers the one refusal whatever else the request carries: an empty id is
+`InvalidArgument` ("agent id is required"); the caller's own id is
+`InvalidArgument` ("an agent cannot send a message to itself"); a target it
+cannot read, whether foreign, unknown or in an ownerless lineage, gets one
+identical `PermissionDenied`:
+
+> agent %s is not one you can read; you may read and message agents your owner owns, and steer, kill or budget only agents you spawned (or that they spawned). Use agent_list with scope="owner" to see what you can read
+
+then `ABORT` is refused `PermissionDenied` ("an agent may not abort another
+agent; send it a message instead"), and a `where=child` step is refused
+`PermissionDenied` ("a where=child step runs in the target agent's workspace;
+an agent may only use where=sender steps"). Connect parses the mode and the
+step shapes before any of these checks, since they are argument validation and
+reveal nothing about the target. Once authorized, a Claude Code Task
+subagent's own row is refused `invalid_argument` (reason `native_subagent`)
+before any step runs or anything is queued; address its parent instead.
+`Kill`, `SetBudget`, `SetRouting` and `Spawn` keep `Authorize`'s strict
+subtree: messaging an agent grants no other authority over it, and a send
+never resumes an exited target.
+
+**Content.** An agent may send steps alone: an agent send with no text, no
+image and no step is refused `InvalidArgument` ("message is required"), while
+an image-only or steps-only send is accepted, the rendered step output becoming
+the whole body. The text the recipient reads is wrapped as an injected
+`message` block (`inject.KindMessage`): `<rafiki-event source="message">`,
+then a header `from c_<id> ("<name>"): ` and the body, or
+`from c_<id>: ` for an unnamed sender. The sender's id comes first, taken from
+the credential's own stored row, never from tool input; the display name is
+quoted and escaped (`agentHeaderName`: quotes, backslashes, markup and
+controls become literal `\u`/`\U` escapes). Every continuation line of the
+body (after LF, CRLF or a lone CR) is indented two spaces, so a body cannot
+write a column-0 line that reads as another sender's header. The body is
+otherwise passed through unescaped. The header is advisory attribution, not
+authentication: a body can still carry text that looks like another header or
+a closing tag, and neither a model nor a program may treat the header as proof
+of who sent it. History, the cockpit and the web UI show the block in
+`injected` with `injected_kind` `message`.
+
+**Mode.** Connect `PROMPT` and `STEER` from an agent are both applied as
+`STEER`, and `SendResponse.effective_mode` says so. A `STEER` lands inside a
+running fundi turn and starts a new turn when the target is idle; a `claude`
+child encodes `PROMPT` and `STEER` identically and handles timing itself.
+Slash commands are never interpreted in an agent message (only plain `PROMPT`
+text is classified, and the wrapped text begins with `<rafiki-event`), so an
+agent sending `/exit` delivers that text and kills nothing. The accept-time
+checks of every send still apply: an over-budget target is refused
+`budget_exhausted` and an oversized frame `payload_too_large`, both before
+anything is persisted.
+
+**Script receivers.** An agent message to a `script` child arrives through
+`Receive` wrapped and as `STEER`, one message per row, even when the sender
+asked for `PROMPT` and even when the sender is not the script's parent: any
+readable same-owner agent, including one in another tree, may send to it.
+Script targets are exempt from the debounce, batching and wake limit below;
+each message is delivered individually and immediately, since a script runs no
+LLM turn. `ScriptMessage.Text` carries no authenticated sender, and a script
+MUST NOT treat the header (or the mode) as authority for anything: a plain
+sender can write lookalike text. A script's own `Send` to a descendant stays
+plain.
+
+#### The peer wake limit
+
+An agent message to a `fundi` or `claude` target from a sender that is NOT a
+live ancestor of the target (a sibling, a child messaging its parent, an
+agent in another tree of the same owner) goes through the peer inbox
+(`cmd/rafikid/peer_inbox.go`):
+
+- **Durable first.** Each message is a pending inbox row with
+  `source = '!agent-message'` and the sender's id as its key
+  (`coalesce_key`), written before `Send`
+  returns. Debounce delays delivery, never persistence, and the rows never
+  pass through the notification coalescer, so one sender's second message
+  never replaces its first.
+- **Debounce.** Rows for one target are held for a 2 s quiet window with a
+  10 s ceiling, then delivered as one injection: the messages in acceptance
+  order in one envelope, never replaced and never truncated.
+- **Wake limit per (sender, target).** A token bucket with a burst of 3,
+  refilled one token per minute. A batch the daemon observes as mid-turn (the
+  target's recorded status says a turn is running) is delivered free. A batch
+  delivered to an idle target debits one token from each distinct sender in
+  it; a sender with no token is held, its rows left pending, and delivered
+  when a token refills or when the target starts a turn for any other reason.
+  Other senders in the same batch proceed without it.
+- **When it delivers.** Only when the target's recorded status is idle or
+  mid-turn.
+- **Restart.** Timers and tokens are in memory and reset on a daemon restart;
+  the rows are not, and stay pending under the usual inbox recovery.
+- **Exempt.** User and UDS sends, script senders, script targets, and a
+  sender that is a live strict-subtree ancestor of the target
+  (`childstore.IsDescendant` over registered children, so closing an
+  intermediate child ends the exemption even though the owner still admits
+  the message). Exempt agent messages are direct `STEER` rows.
+- **Cross-daemon.** A target live on another daemon is refused `Unavailable`:
+  "peer messages must be sent through the target's daemon".
+
+The rule is status-based and approximate. Claude's prompt and steer are the
+same stdin write, and fundi can requeue a late steer into a new turn, so
+nothing proves which input started a turn: a token spent on a batch that lands
+mid-turn only shrinks the later burst, and a turn-end race can give one free
+wake, which a sustained loop does not get because it keeps meeting idle
+targets. The limit bounds wakes, not messages: there is no per-pair pending
+count, and the spend a woken turn incurs counts against the recipient's
+lineage, not the sender's budget.
+
+#### Rolling back across the peer inbox change
+
+A daemon without the peer inbox treats `!agent-message` rows as notifications:
+it can replace one sender's rows with its latest and truncate a batch. Before
+downgrading to such a daemon, stop agent senders on every daemon sharing the
+database, let the recipients drain, stop the new daemons, and check that no
+peer row is left:
+
+```sql
+SELECT count(*) AS undrained_peer_rows
+FROM conversations.agent_inbox
+WHERE source = '!agent-message' AND state IN ('pending', 'sent');
+```
+
+Downgrade only when it returns zero. Never mark rows consumed or delete them
+to pass the check; keep the new daemon running until they drain.
+
 ### Slash commands in a prompt
 
-A `PROMPT` whose trimmed text begins with a registered `/command` is a **slash
+A plain `PROMPT` whose trimmed text begins with a registered `/command` is a **slash
 command**, interpreted by the daemon before the message is queued:
 `handleSlashCommand` (`cmd/rafikid/slash_commands.go`) runs from both
 `connectAccepter.Accept` (`cmd/rafikid/inbox_wiring.go`, the Connect `Send`
 path) and `Controller.Send` (`cmd/rafikid/controller.go`, the framed path
 `SendFrame` uses and the path the spawners deliver a spawn's initial `prompt`
 through), before anything is persisted. Only `PROMPT` text is interpreted;
-`STEER` and `ABORT` never are. The name is matched exactly and case-sensitively
+`STEER` and `ABORT` never are, and neither is an agent message (applied as
+`STEER`, and wrapped). The name is matched exactly and case-sensitively
 against the registered set — `clear`, `compact`, `exit`, `model` — so an unregistered
 `/foo` is an ordinary prompt, and a registered command a child kind does not
 support is `InvalidArgument` (`protocol.ErrInvalidArgs`). There is no escape: a
@@ -3297,7 +3470,12 @@ regardless.
 same `childScoped` rule as the `Kill` verb) and queues nothing, so the
 response's `message_id` is empty, exactly as for a claude abort. `/clear` and
 `/compact` do their side effects and fall through to the ordinary
-persist-and-deliver path, so their `message_id` names the queued row.
+persist-and-deliver path, so their `message_id` names the queued row. On a
+fundi child, `/clear` reports status `maintenance` while it executes, and a
+`/compact` that returns before attempting a summary reports a brief
+`maintenance` then `idle`; a `/compact` that attempts a summary reports its
+usual `compacting` then `idle`. Neither is a model turn. A claude `/clear`
+reports no `maintenance` status.
 
 `/model` is an operator command: a child credential is refused
 (`permission_denied`), so an agent cannot move a conversation to another model.
@@ -3350,9 +3528,15 @@ carries `where` (`StepSite`: `CHILD` runs on the target child's executor and
 workspace, `SENDER` on the caller's own) and exactly one of `read`, `bash`,
 `pymodule_run`. A `bash` step carries an optional `timeout` (a `Duration`;
 unset or zero selects the 30 s default, a value above 60 s is refused
-`invalid_argument`). An unspecified site or an absent kind is refused
-`invalid_argument` per step, never defaulted; steps with `ABORT` are refused
-the same way, because an abort carries no content. The response carries one
+`invalid_argument`). On Connect an unspecified site or an absent kind is
+refused `invalid_argument` per step, never defaulted; steps with `ABORT` are
+refused the same way, because an abort carries no content. The `agent_send`
+tool defaults an omitted `where` per caller, not in the tool: `child` for an
+operator and a script child, `sender` for a fundi or claude agent, whose
+`CHILD` steps are refused for every target, its own descendants included ("a
+where=child step runs in the target agent's workspace; an agent may only use
+where=sender steps"). An agent's tool call may omit `message` when it carries
+steps; operator and script tool calls still require text. The response carries one
 `StepSummary` per step — index, tool, where, outcome, byte count, truncated
 flag — and NEVER a step's output, except the `echo` prefix a step asked for.
 The handler runs the steps through the wired `SendStepRunner`
@@ -3656,8 +3840,8 @@ injected messages. A Claude Code summary that capture stored as an ordinary
 row instead arrives as a `UserMessage` whose only non-reminder block is in
 `injected` with that kind (see "Injected text is split out").
 
-`AgentStatus.state` is one of the ten `protocol.Status` values: `spawning`, `idle`,
-`streaming`, `running`, `tool_running`, `compacting`, `batch_wait`, `blocked_ui`, `shutting_down`,
+`AgentStatus.state` is one of the eleven `protocol.Status` values: `spawning`, `idle`,
+`streaming`, `running`, `tool_running`, `compacting`, `maintenance`, `batch_wait`, `blocked_ui`, `shutting_down`,
 `exited`. It is a string rather than an enum so a new daemon status does not require
 regenerating every client.
 
@@ -4285,25 +4469,31 @@ onto another caller's bound tools.
   closes over the identity at construction; no method on it takes a user id, a
   username or an `*http.Request` — an identity in a method parameter is one
   refactor away from being a tool argument the model can be prompt-injected
-  into naming, the same rule the fundi-side binding enforces. There is **no
-  per-user scoping of anything**: `agent_list` and the steering verbs
-  (`agent_view`, `agent_send`, `agent_kill`, `agent_route`) see **every child
-  on the daemon**,
-  not only the caller's, because rafiki has no per-user ownership filter and
-  this surface does not invent one. That is the daemon's current
-  single-operator posture, stated as what it is — not a guard.
+  into naming, the same rule the fundi-side binding enforces. A non-admin
+  user sees and acts only on its own agents: `agent_list` lists only the
+  agents it owns, and `agent_view`, `agent_send`, `agent_kill`,
+  `agent_set_budget` and `agent_route` apply the Control owner guard
+  (`ownerGuard`, `cmd/rafikid/connect_ownerguard.go`, the guard Connect
+  binds for a non-admin user credential) before
+  any other check. A foreign, an unknown and an unowned id all answer the
+  guard's one identical `PermissionDenied`, so the three cannot be told apart,
+  and a user identity with an empty user id owns nothing. An admin user lists
+  and addresses the daemon's whole fleet (the top-level-only `agent_set_budget`
+  rule still applies). The user tool's `agent_send` is a plain prompt.
 - **Child credential** (`ProvenanceChildToken`) — the caller is an agent IN the
   forest: its spawns are parented under it (`ParentChildID` = its own child id)
   by the same `controllerSpawner` fundi children use
   (`newControllerSpawner(ctrl, id.ChildID)`), so spawn budgets descend and
-  every verb authorizes against the caller's position in the tree via
-  `controllerSpawner.authorize` — a child ACTS only within its own
-  subtree, never on a sibling and never on the whole daemon, no matter what
-  its prompt is injected into asking for. Reads widen: `agent_list` with
-  `scope="owner"` and `agent_view` admit any agent its owner owns
-  (`controllerSpawner.authorizeRead` → `canReadChild`), marked read-only when
-  outside the caller's subtree, so a coordinator can read a peer's transcript
-  without gaining the power to steer it. The task ledger defaults to the
+  every act authorizes against the caller's position in the tree via
+  `controllerSpawner.authorize`: a child kills, budgets, routes and spawns only
+  within its own subtree, never on a sibling and never on the whole daemon, no
+  matter what its prompt is injected into asking for. Reads widen:
+  `agent_list` with `scope="owner"` and `agent_view` admit any agent its owner
+  owns (`controllerSpawner.authorizeRead` → `canReadChild`), marked outside
+  the subtree when they are. A `fundi` or `claude` caller's `agent_send` uses
+  that same reach for attributed agent messages, excluding itself (see "Agent
+  messages"); a script child's sends stay plain and descendant-only. A message
+  grants no lifecycle, routing or budget authority over its target. The task ledger defaults to the
   child's own, `child.<child_id>`, with explicit scopes for same-owner
   collaboration. MCP refuses tokens from an ownerless lineage.
   The rest of the child's tool set is narrowed to the same boundary (review-0's F1 finding): `conversation_*` read
@@ -4357,12 +4547,12 @@ transport error, and never a successful result carrying the text.
 | Tool | Purpose |
 |---|---|
 | `agent_spawn` | Start a top-level rafiki agent, daemon-managed, cross-process, budget- and depth-limited, with an explicit executor set; reworded to assert preference over a client's own native subagent tool (an earlier wording deferred to it for "lightweight" work, which Claude Code read as the whole rule and the surface was never used). `fork_from` (`child_id` + `cursor`) or `from_tag` starts it from a point in another agent's history, by reference |
-| `agent_list` | Every agent the daemon knows: id, name, model, current status, working directory, assigned task handle. A CHILD credential sees its subtree by default; `scope="owner"` adds every other agent its owner owns, marked read-only (readable, not steerable), and an empty `scope` is the narrow `subtree` default. One page is at most 50 rows for EVERY caller (a user credential's whole-daemon list included): the first 50 render and an exact "N more agents not shown; narrow with status=<state>" trailer names the rest, so a page is never mistaken for the whole set; `status=` narrows to one status |
+| `agent_list` | Visible agents: id, name, model, current status, working directory, assigned task handle. A non-admin user sees only the agents it owns; an admin sees the whole daemon. A CHILD credential sees its subtree by default; `scope="owner"` adds every other agent its owner owns, marked outside the subtree (readable and messageable by a fundi or claude caller, not manageable), and an empty `scope` is the narrow `subtree` default. One page is at most 50 rows for EVERY caller (an admin's whole-daemon list included): the first 50 render and an exact "N more agents not shown; narrow with status=<state>" trailer names the rest, so a page is never mistaken for the whole set; `status=` narrows to one status |
 | `agent_view` | Transcript of one agent — prompts, replies, tool calls with their results; newest entries by default, paged/searched/expanded by cursor (`before`, `after`, `entry`, `find`; only `find`+`after` combine) on a stored conversation, newest page only for a live/exited child without one; a deliberate check, not a polling loop. A cursor names a row of the transcript, so one minted before a retract (`m:<ordinal>` of a row the head no longer reaches) refuses rather than silently returning its neighbours. A child caller reads its subtree AND its owner's other agents; a CLOSED agent has no live row, so `agent_view` cannot see it — read its conversation with `conversation_export` instead |
-| `agent_send` | Deliver a prompt to a running agent |
+| `agent_send` | As a fundi or claude caller, send an attributed agent message (applied as `STEER`) to any agent you can read except yourself. As a user, send a plain prompt to an agent you own (any agent, for an admin) |
 | `agent_kill` | Shut an agent down and wait for the exit to be recorded |
 | `agent_set_budget` | Change a TOP-LEVEL agent's `max_cost` and/or `max_children` (the exception above). Both are optional and at least one is required; an omitted field is left unchanged, so an omitted `max_cost` is not unlimited (send an explicit 0 for that). `max_cost` 0 means unlimited; `max_children` 0 means the agent may not spawn; a negative value of either is refused. A lowered `max_children` terminates nothing: the next spawn under it is refused `at_capacity` |
-| `agent_route` | Change where a child's model requests are served, on its next request: a bracket-free spec delta (`prefer=`, `sort=`, `quant=`) merged over the child's stored routing. A child caller steers only its own subtree and may not set `only=`; a user caller is an operator and may route any child at any depth |
+| `agent_route` | Change where a child's model requests are served, on its next request: a bracket-free spec delta (`prefer=`, `sort=`, `quant=`) merged over the child's stored routing. A child caller steers only its own subtree and may not set `only=`; a user caller may route the children it owns at any depth (an admin, any child) |
 | `agent_models` | Query the daemon's model catalog with filter/sort; a bare call returns a summary, rows come from a narrowed query |
 | `agent_tag` | Create a tag — a named, scoped handle others in its scope may fork from — or move one by `tag_id` + `expect_node_id` (a stale expected node is `FailedPrecondition`); `replace` is a user credential's alone |
 | `agent_untag` | Tombstone a live tag by `tag_id`; only its creator, that child's ancestors (closed included) or a user credential may |
@@ -4585,7 +4775,7 @@ rafiki's reasons, so the precise reason also rides the error.
 | `internal` | `internal` | Unexpected daemon-side error. |
 | `no_agent_db` | `unavailable` | The conversation/recall/pymodule backend is unwired (`RAFIKI_DB` unset). |
 | `unavailable` | `unavailable` | The daemon cannot take the request RIGHT NOW, and the same request may succeed later: `Notify`'s unwired notifier, missing durable child store, name-resolve failure or failed durable accept; `ModelRoutes` with no endpoint catalog. Retryable — the webhook gateway's `503` rests on it (`docs/guide/webhooks.md`). |
-| `payload_too_large` | `invalid_argument` | A transcript or report exceeds its size cap — or a `Send` prompt/steer whose frame would exceed the target child's per-message limit (`protocol.MaxFrameBytes`, 16 MiB, for a fundi child; a claude or script child imposes none). Refused BEFORE anything is persisted, exactly like `budget_exhausted`: the message names the size and the limit, and nothing was queued. A row that reaches delivery over the limit anyway (a coalesced batch, or one queued by a daemon predating the check) is dropped with reason `inbox_too_large` on the child's event stream rather than written — writing it is what used to kill the child, and leaving it pending replays it into the next resume. |
+| `payload_too_large` | `invalid_argument` | A transcript or report exceeds its size cap, or a `Send` prompt/steer whose frame would exceed the target child's per-message limit (`protocol.MaxFrameBytes`, 16 MiB, for a fundi child, and for a peer agent-message batch, the trailing newline counted; any other claude or script send imposes none). Refused BEFORE anything is persisted, exactly like `budget_exhausted`: the message names the size and the limit, and nothing was queued. A row that reaches delivery over the limit anyway (a coalesced batch, or one queued by a daemon predating the check) is dropped with reason `inbox_too_large` on the child's event stream rather than written: writing it is what used to kill the child, and leaving it pending replays it into the next resume. |
 | `protocol_mismatch` | `failed_precondition` | A Connect request's `Rafiki-Protocol` header is missing or names a different epoch (`pkg/server.RequireEpoch`). Attached by the epoch gate, not the domain error table — see "The protocol epoch" above. |
 
 **Reasons ride `google.rpc.ErrorInfo`** (`pkg/rpcreason`): `Attach` puts the
@@ -4678,6 +4868,8 @@ and the daemon's lifecycle actions.
 | `streaming`           | `agent_end`                                                  | `idle`          |
 | `streaming` or `tool_running` or `idle` | `compaction_start` (push)                 | `compacting`    |
 | `compacting`          | `compaction_end` (pop)                                       | previous state  |
+| `idle`                | fundi `maintenance_start` (a queued `/clear`, or a `/compact` that returns before attempting a summary) | `maintenance` |
+| `maintenance`         | fundi `maintenance_end`                                      | `idle`          |
 | `streaming` or `tool_running` or `idle` | `batch_wait_start` (push)                 | `batch_wait`    |
 | `batch_wait`          | `batch_wait_end` (pop)                                       | previous state  |
 | any except `exited` and `shutting_down` | `Kill` or daemon shutdown starts           | `shutting_down` |

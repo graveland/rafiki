@@ -167,6 +167,19 @@ pending link's reason becomes `rafiki.turn.trigger` (`spawn` | `send` |
 `operator` | `unknown`; `unknown` when nothing recorded a cause). A prompt
 sent mid-turn therefore links the target's **next** turn.
 
+A link is armed only after the action that causes the turn is accepted, so a
+refused send or a failed spawn never leaves one behind for a later, unrelated
+turn. A send arms its link once the target's inbox has accepted the message
+(`armSendLink`, `cmd/rafikid/turntrace_wiring.go`), so a send refused for
+budget or frame size arms nothing; on the queue-less path, where the write is
+the acceptance, the link is armed before the write and withdrawn if the write
+fails. A spawn arms its link once the child is admitted and registered, after
+every check that can refuse it; when the agent or user MCP spawner then
+delivers an initial prompt that is refused, it withdraws the link
+(`withdrawSpawnLink`). Withdrawal is `Observer.UnlinkNext`
+(`pkg/turntrace/observer.go`), which removes that one pending link and keeps
+any other caller's links for the same target.
+
 Because links do not reparent, a whole agent tree is one query over the
 root-child attribute rather than a trace walk. In Grafana/Tempo TraceQL:
 

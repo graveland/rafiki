@@ -119,6 +119,23 @@ claude children get it automatically) — but that variable also re-enables
 deferred tool search, which 400s on non-Anthropic models, so the launcher
 also sets `ENABLE_TOOL_SEARCH=false` whenever `--model` isn't an Anthropic id.
 
+## Messages between agents
+
+A daemon-managed claude child messages other agents with the MCP `agent_send`
+tool: any agent its owner owns that `agent_list` with `scope="owner"` shows,
+its parent and siblings included, except itself. Its coordination prompt
+(`claudeargv.CoordinationPrompt`) says so, and says that `agent_kill` and
+`agent_set_budget` still need an agent it spawned. A message another agent
+sends it arrives as a `<rafiki-event source="message">` block whose first line
+starts `from c_<id> ("<name>"): `; the header is attribution, not proof of who
+wrote the body. Claude Code encodes a prompt and a steer as the same stdin
+message, so an agent message, which the daemon applies as `STEER`, reaches a
+busy claude child mid-turn and an idle one as a new turn, with Claude Code
+deciding the timing. Messages from an agent that is not the child's ancestor
+are debounced and wake-limited per sender; see [Agent
+messages](../reference/control-protocol.md#agent-messages). A claude `/clear`
+reports no `maintenance` status (a fundi `/clear` does).
+
 ## Memory in standalone sessions
 
 The [SessionStart memory hook](recall.md#the-memory-block) asks the daemon to

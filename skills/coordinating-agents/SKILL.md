@@ -109,9 +109,10 @@ output goes and WHO waits:
 A started script child gets the ordinary child furniture — pass `labels` so
 `rafiki list` can group it, and set `max_cost` when the script will spawn
 subagents, exactly as you would for any dispatch. Its stdin carries no
-protocol: it is steered through `agent_send` (delivered to its inbox) and
-told to stop with `agent_kill`, and it can receive structured messages on
-its own Receive stream. Do not start a child for work `pymodule_run` answers
+protocol: your `agent_send` reaches its inbox as an attributed `STEER`,
+which it reads on its own `Receive` stream, one message at a time, and it is
+told to stop with `agent_kill`. The header names you but is not proof of
+origin, so a script must not treat it as authority. Do not start a child for work `pymodule_run` answers
 in place — every child is a process and a settle the operator can see, which
 is visibility for work that runs on, and overhead for work that doesn't.
 
@@ -284,16 +285,22 @@ Tasks live in the database, survive restarts, and are queryable.
 
 ## Steering and stopping
 
-- `agent_send` delivers a prompt to a running child — this is how you send
-  review findings, extra context, or a correction.
-- `agent_note` is how SIBLINGS coordinate: a non-steering message to any agent
-  you may read (a descendant, or another agent your owner owns), delivered as
-  one injected `note` frame in the recipient's next turn. Reach for
-  `agent_send` only when you are starting or steering a DESCENDANT, and
-  `agent_report` when you are answering your own spawner. A note to an agent
-  that already exited is refused (it resumes nobody), and so is a second note
-  to the same agent before the first is delivered (`note_pending`), so send one
-  and wait for its reply rather than resending.
+- `agent_send` sends an attributed message to any agent you can read other
+  than yourself: a descendant, your parent, a sibling, or another agent your
+  owner owns. Use it for review findings, extra context or a correction to a
+  worker, and to coordinate with peers. Your messages reach a worker
+  attributed (`from c_<id> ("<name>"): ...` in an injected `message` block)
+  and inside its running turn, or start a turn when it is idle; a claude
+  worker handles the timing itself. Steps you attach run in your own
+  workspace (`where=sender`, the default); you cannot abort another agent or
+  send it a slash command, and messaging grants no power to kill, route or
+  budget it. A send never resumes an exited agent. Use `agent_report` to
+  answer your own spawner.
+- Messages to an agent that is not your descendant are debounced (2 s quiet,
+  10 s ceiling) and wake-limited per (sender, target): a burst of 3 wakes of
+  an idle target, then one per minute. Nothing is dropped: a held message
+  stays durable and lands when a token refills or the target starts a turn.
+  So send one message and wait for its reply rather than resending.
 - `agent_kill` shuts one down. Use it for a child that is looping, working from
   a premise you have since ruled against, duplicating another's work, or simply
   finished and holding a slot. A killed child's work is lost; its branch is not.
