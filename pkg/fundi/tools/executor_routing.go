@@ -1,6 +1,9 @@
 package tools
 
-import "slices"
+import (
+	"log/slog"
+	"slices"
+)
 
 // ServedSet converts a Describe.tools slice into the lookup map the routing
 // filter reads. A nil slice stays nil — the distinction between "unknown" and
@@ -20,6 +23,31 @@ func ServedSet(served []string) map[string]bool {
 		out[name] = true
 	}
 	return out
+}
+
+// WarnPredatedSearchTools logs once per call when an executor's served set
+// still names the lowercase grep or glob and lacks the Claude-shaped Grep or
+// Glob, and reports whether it did. Such an executor predates the rename: the
+// daemon routes Grep and Glob, the executor has never heard of them, and
+// BindToExecutor drops them from the child's tools with no other trace. A nil
+// served set is "unknown" (see ServedSet) and never warns. Callers invoke it
+// once per bind, with the id of the executor whose set they are about to apply.
+func WarnPredatedSearchTools(logger *slog.Logger, executorID string, served []string) bool {
+	if served == nil {
+		return false
+	}
+	var stale []string
+	for _, pair := range [][2]string{{"grep", "Grep"}, {"glob", "Glob"}} {
+		if slices.Contains(served, pair[0]) && !slices.Contains(served, pair[1]) {
+			stale = append(stale, pair[0])
+		}
+	}
+	if len(stale) == 0 {
+		return false
+	}
+	logger.Warn("executor predates Grep/Glob: it serves the lowercase tool names, so children bound to it have no search tools; upgrade the executor to the daemon's version",
+		"executor", executorID, "serves", stale)
+	return true
 }
 
 // Tier says what a tool needs in order to run at all.

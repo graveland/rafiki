@@ -3,6 +3,8 @@ package tools_test
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"go.graveland.dev/rafiki/pkg/executorclient"
@@ -96,4 +98,33 @@ func TestServedSetKeepsUnknownDistinguishableFromNothing(t *testing.T) {
 	c.True(got["read"])
 	c.True(got["glob"])
 	c.Eq(2, len(got), "duplicates collapse to one entry")
+}
+
+func TestWarnPredatedSearchTools(t *testing.T) {
+	cases := []struct {
+		name   string
+		served []string
+		warn   bool
+	}{
+		{"old executor serves lowercase", []string{"read", "grep", "glob"}, true},
+		{"old executor serves only grep", []string{"read", "grep"}, true},
+		{"current executor", []string{"read", "Grep", "Glob"}, false},
+		{"no search tools at all", []string{"read", "bash"}, false},
+		{"unknown set", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			var buf strings.Builder
+			logger := slog.New(slog.NewTextHandler(&buf, nil))
+			c.Eq(tc.warn, tools.WarnPredatedSearchTools(logger, "exec-old", tc.served))
+			if !tc.warn {
+				c.Eq("", buf.String(), "no log line for an up-to-date or unknown set")
+				return
+			}
+			c.StrContains(buf.String(), "level=WARN")
+			c.StrContains(buf.String(), "executor=exec-old", "the warning names the executor")
+			c.StrContains(buf.String(), "predates Grep/Glob")
+		})
+	}
 }

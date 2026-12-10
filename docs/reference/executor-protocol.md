@@ -432,6 +432,13 @@ child's envelope. It includes the `lsp_*` verbs only when a language server is
 installed (or `--lsp-config` names one), and never the parent-side
 `bash_start`/`bash_output`/`bash_kill` RPCs, which the daemon implements itself.
 
+The search tools are `Grep` and `Glob` (Claude Code's spelling). An executor
+older than that serves lowercase `grep`/`glob` and nothing under the new names,
+and there is no translation and no protocol epoch bump: the daemon logs a WARN
+naming the executor each time it binds that executor's served set
+(`tools.WarnPredatedSearchTools`), and the children bound to it have no search
+tools until it is upgraded. Upgrade every executor no later than the daemon.
+
 `proxies[]`, `launchKinds[]` and `mcpCommands[]` are the things an executor
 self-reports, and all are safe to self-report for the same reason: each only
 ever NARROWS what the executor will do. `proxies[]` names the LLM endpoints its operator declared

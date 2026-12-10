@@ -388,13 +388,13 @@ func TestPrefillGlobSortedAndExpanded(t *testing.T) {
 // TestPrefillGlobNoMatchIsFatal: a glob that matched nothing must not look
 // like a completed pre-fill — the child ends with an agent_error instead.
 func TestPrefillGlobNoMatchIsFatal(t *testing.T) {
-	testPrefillGlobFatal(t, "no files matched\n", "matched nothing")
+	testPrefillGlobFatal(t, "No files found", "matched nothing")
 }
 
 // TestPrefillGlobOverflowIsFatal: an overflowing glob is refused rather than
-// silently reading an arbitrary 200 of 4000 files.
+// silently reading an arbitrary 100 of 4000 files.
 func TestPrefillGlobOverflowIsFatal(t *testing.T) {
-	testPrefillGlobFatal(t, "/b/a.txt\n/b/b.txt\n[more matches omitted]\n", "more than 200 files")
+	testPrefillGlobFatal(t, "/b/a.txt\n/b/b.txt\n(Showing 2 of 4000 matching files; 3998 more are not listed. Narrow the pattern or path to see the rest.)", "more than 2 files")
 }
 
 func testPrefillGlobFatal(t *testing.T, globResult, wantErrPart string) {
@@ -460,11 +460,11 @@ func TestPrefillNeedsReadTool(t *testing.T) {
 	}, []protocol.PrefillRead{{Path: "/tmp/a.txt"}}, "read tool")
 }
 
-// TestPrefillGlobNeedsGlobTool: a glob entry with a read tool but no glob
+// TestPrefillGlobNeedsGlobTool: a glob entry with a read tool but no Glob
 // tool is refused the same way.
 func TestPrefillGlobNeedsGlobTool(t *testing.T) {
 	testPrefillToolRefused(t, prefillFakeRead(nil),
-		[]protocol.PrefillRead{{Path: "/b/*.txt"}}, "glob tool")
+		[]protocol.PrefillRead{{Path: "/b/*.txt"}}, "Glob tool")
 }
 
 func testPrefillToolRefused(t *testing.T, ts fakeToolSet, entries []protocol.PrefillRead, wantErrPart string) {
@@ -892,4 +892,16 @@ func TestContextWindowOverrideCapsPrefill(t *testing.T) {
 	c.Require().NoError(err, "history after an accepted pre-fill")
 	c.Greater(2, len(acceptedHist),
 		"history has %d rows, want the persisted pre-fill rows plus the task and reply", len(acceptedHist))
+}
+
+// TestPrefillMissingGlobNamesTheOldExecutor: an executor that predates Grep/Glob
+// serves no Glob, and the failure must say so rather than only that the tool is
+// unavailable.
+func TestPrefillMissingGlobNamesTheOldExecutor(t *testing.T) {
+	c := assert.NewAborting(t)
+	eng, _, _ := prefillSimpleEngine(t, prefillFakeRead(nil), []protocol.PrefillRead{{Path: "/tmp/**/*.go"}})
+	err := eng.prefillToolsAvailable()
+	c.Error(err)
+	c.StrContains(err.Error(), "Glob")
+	c.StrContains(err.Error(), "predates Grep/Glob")
 }

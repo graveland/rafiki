@@ -460,11 +460,14 @@ func (e *Engine) executePrefillGlob(ctx context.Context, entry string) ([]string
 		return nil, fmt.Errorf("prefill: glob %q: %w", entry, err)
 	}
 	lines := strings.Split(strings.TrimRight(result.Text, "\n"), "\n")
-	if len(lines) == 1 && lines[0] == "no files matched" {
+	if len(lines) == 1 && lines[0] == "No files found" {
 		return nil, fmt.Errorf("prefill: glob %q matched nothing", entry)
 	}
-	if lines[len(lines)-1] == "[more matches omitted]" {
-		return nil, fmt.Errorf("prefill: glob %q matched more than 200 files; narrow it", entry)
+	// Glob lists a bounded number of files and closes a longer result with a
+	// "(Showing N of M matching files; ...)" line. Reading an arbitrary
+	// prefix of the matches would be a silent partial pre-fill, so refuse.
+	if last := lines[len(lines)-1]; strings.HasPrefix(last, "(Showing ") && strings.Contains(last, "matching files") {
+		return nil, fmt.Errorf("prefill: glob %q matched more than %d files; narrow it", entry, len(lines)-1)
 	}
 	paths := make([]string, 0, len(lines))
 	for _, l := range lines {
@@ -536,7 +539,7 @@ func (e *Engine) modelHasReadTool() bool {
 }
 
 // prefillToolsAvailable re-checks, at worker start, that the INTERNAL
-// pre-fill reader can actually carry out the reads: read always, glob when
+// pre-fill reader can actually carry out the reads: read always, Glob when
 // any entry is a glob. The reader is materialized from the same executor
 // routing as the model's tools, so it coming up empty means the executor
 // cannot serve reads (no workspace tier, or a served set without read) —
@@ -553,7 +556,7 @@ func (e *Engine) prefillToolsAvailable() error {
 	}
 	for _, entry := range e.prefill {
 		if prefill.IsGlob(entry.Path) && !names["Glob"] {
-			return errors.New("prefill: the internal glob tool is unavailable to this child")
+			return errors.New("prefill: the internal Glob tool is unavailable to this child; an executor that predates Grep/Glob serves only the lowercase glob and must be upgraded")
 		}
 	}
 	return nil

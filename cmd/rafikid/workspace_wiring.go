@@ -46,6 +46,9 @@ func (c *Controller) executorToolsFor(executorID string) []string {
 	}
 	for _, le := range c.execPool.Live() {
 		if le.Executor.ID == executorID && le.Describe != nil {
+			// Every bind reads the served set through here, so this is the one
+			// place a version-skewed executor can be named once per bind.
+			tools.WarnPredatedSearchTools(slog.Default(), executorID, le.Describe.Tools)
 			return le.Describe.Tools
 		}
 	}
