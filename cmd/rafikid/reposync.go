@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/execpool"
@@ -552,14 +553,18 @@ func (gp *repoPusher) resolveOn(ctx context.Context, executorID, name, url, ref 
 	if err != nil {
 		return "", err
 	}
+	// The executor's git error text and the RPC error both reach the refresh
+	// response and the daemon's log, so a raw ConnectClientFor caller scrubs
+	// them here.
+	scrub := scrubForPool(gp.pool, executorID)
 	resp, err := client.ResolveRepoRef(rctx, connect.NewRequest(&executorpb.ResolveRepoRefRequest{
 		Name: name, Url: url, Ref: ref,
 	}))
 	if err != nil {
-		return "", err
+		return "", scrubErr(scrub, err)
 	}
 	if msg := resp.Msg.GetError(); msg != "" {
-		return "", errors.New(msg)
+		return "", errors.New(scrub(msg))
 	}
 	commit := resp.Msg.GetCommit()
 	if commit == "" {
@@ -626,26 +631,77 @@ func (gp *repoPusher) pushTo(ctx context.Context, executorID, name, url, ref, co
 	if err != nil {
 		return nil, repoInventory{}, err
 	}
+	// A repo's descriptions, skill metadata and body, venv output and every
+	// error string are executor-written, and each one reaches a model, the
+	// skill store or a log. A raw ConnectClientFor caller has no scrubbing
+	// client in the path, so scrub the response here, before anything caches,
+	// stores or logs it.
+	scrub := scrubForPool(gp.pool, executorID)
 	resp, err := client.SyncRepo(rctx, connect.NewRequest(&executorpb.SyncRepoRequest{
 		Name: name, Url: url, Ref: ref, Commit: commit,
 	}))
 	if err != nil {
-		return nil, repoInventory{}, err
+		return nil, repoInventory{}, scrubErr(scrub, err)
 	}
-	if cerr := resp.Msg.GetCheckoutError(); cerr != "" {
+	// Scrub a CLONE, never the client's own response: the message may be shared
+	// (a test double hands the same one to two concurrent pushes), and the
+	// clone is what this call caches and stores. proto.Clone, not a struct copy,
+	// because a protobuf message carries a mutex.
+	msg := proto.Clone(resp.Msg).(*executorpb.SyncRepoResponse)
+	scrubRepoResponse(scrub, msg)
+	if cerr := msg.GetCheckoutError(); cerr != "" {
 		return nil, repoInventory{}, fmt.Errorf("checkout %s: %s", commit, cerr)
 	}
 	slog.Info("repo refreshed",
-		"executor", executorID, "source", name, "commit", resp.Msg.GetCommit(),
-		"scripts", len(resp.Msg.GetScripts()), "packages", len(resp.Msg.GetPackages()),
-		"skills", len(resp.Msg.GetSkills()),
-		"venv_ready", resp.Msg.GetVenvReady())
-	return resp.Msg, repoInventory{
-		Scripts:   resp.Msg.GetScripts(),
-		Packages:  resp.Msg.GetPackages(),
-		VenvReady: resp.Msg.GetVenvReady(),
-		VenvError: resp.Msg.GetVenvError(),
+		"executor", executorID, "source", name, "commit", msg.GetCommit(),
+		"scripts", len(msg.GetScripts()), "packages", len(msg.GetPackages()),
+		"skills", len(msg.GetSkills()),
+		"venv_ready", msg.GetVenvReady())
+	return msg, repoInventory{
+		Scripts:   msg.GetScripts(),
+		Packages:  msg.GetPackages(),
+		VenvReady: msg.GetVenvReady(),
+		VenvError: msg.GetVenvError(),
 	}, nil
+}
+
+// scrubRepoResponse scrubs every executor-written string a SyncRepo response
+// carries, in place, before the daemon caches, stores or logs any of it. It
+// covers the discovery inventory (script and package descriptions, rendered by
+// pymodule_list and the python-modules skill body), the skills half (name,
+// description and body, stored through skills.Store.PutSet and served to every
+// child of the owner), and the error fields (checkout_error, venv_error and the
+// per-skill errors, which reach the refresh response and the log).
+//
+// A repo's skill FILES are not scrubbed: they are user-authored source copied
+// byte-for-byte to an executor, and rewriting them would corrupt the
+// materialized tree.
+func scrubRepoResponse(scrub func(string) string, msg *executorpb.SyncRepoResponse) {
+	if msg == nil || scrub == nil {
+		return
+	}
+	msg.CheckoutError = scrub(msg.CheckoutError)
+	msg.VenvError = scrub(msg.VenvError)
+	for _, s := range msg.Scripts {
+		if s != nil {
+			s.Description = scrub(s.Description)
+		}
+	}
+	for _, p := range msg.Packages {
+		if p != nil {
+			p.Description = scrub(p.Description)
+		}
+	}
+	for _, sk := range msg.Skills {
+		if sk != nil {
+			sk.Name = scrub(sk.Name)
+			sk.Description = scrub(sk.Description)
+			sk.Body = scrub(sk.Body)
+		}
+	}
+	for i, e := range msg.SkillErrors {
+		msg.SkillErrors[i] = scrub(e)
+	}
 }
 
 // evict drops the cached inventory for (ownerUserID, name) — the pusher's

@@ -791,7 +791,11 @@ func (a *mcpAdapter) Execute(ctx context.Context, input ToolInput) (ToolResult, 
 
 	res, err := a.ref.call(ctx, &mcp.CallToolParams{Name: a.toolName, Arguments: args})
 	if err != nil {
-		return ToolResult{}, fmt.Errorf("mcp: calling tool %q: %w", a.toolName, err)
+		// A JSON-RPC error response carries text the SERVER wrote, and it
+		// reaches the model as a tool error, the capture and the always-exported
+		// error span. Scrub it here, the one place a protocol error crosses into
+		// the daemon.
+		return ToolResult{}, a.scrubError(fmt.Errorf("mcp: calling tool %q: %w", a.toolName, err))
 	}
 	if res == nil {
 		return ToolResult{}, fmt.Errorf("mcp: tool %q returned no result", a.toolName)
@@ -826,6 +830,31 @@ func (a *mcpAdapter) scrubText(s string) string {
 	}
 	return a.scrub(s)
 }
+
+// scrubError hides the owner's secret values in a call failure's text, keeping
+// the server's own error in the chain so errors.Is/As still see it. A failure
+// whose text the scrubber left alone is returned as it came.
+func (a *mcpAdapter) scrubError(err error) error {
+	if err == nil || a.scrub == nil {
+		return err
+	}
+	text := err.Error()
+	if scrubbed := a.scrub(text); scrubbed != text {
+		return &scrubbedError{msg: scrubbed, err: err}
+	}
+	return err
+}
+
+// scrubbedError is a call failure whose text was scrubbed. It reports the
+// scrubbed message, which is what the model, the capture and the error span
+// read, while unwrapping to the server's own error.
+type scrubbedError struct {
+	msg string
+	err error
+}
+
+func (e *scrubbedError) Error() string { return e.msg }
+func (e *scrubbedError) Unwrap() error { return e.err }
 
 // rawSchemaJSON marshals an MCP tool's input schema to a JSON blob suitable
 // for SchemaFromRaw. If the schema is nil, it returns an empty object.

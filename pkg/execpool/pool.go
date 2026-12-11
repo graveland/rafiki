@@ -1163,18 +1163,32 @@ func (c *executorClient) projectFacts(ctx context.Context, req *executorpb.Proje
 	if err := projectctx.ValidateRenderFactCounts(len(msg.GetMarkers()), len(msg.GetRemotes())); err != nil {
 		return projectctx.Facts{}, err
 	}
+	// These strings are executor-written, and the match derived from them is
+	// RENDERED into the spawn-time memory block: a project's slug and detail
+	// (a marker's dir/file, a remote's key, a checkout basename) reach the
+	// fundi prompt and the capture. Scrub each one here, exactly as
+	// ProjectContext and ProjectSkills are, so a value in a path or a remote
+	// URL cannot reach the model. Matching on the scrubbed form is the
+	// conservative direction: a project may fail to match, never leak.
 	facts := projectctx.Facts{
-		Cwd:              msg.GetCwd(),
+		Cwd:              c.scrubText(msg.GetCwd()),
 		InGit:            msg.GetInGit(),
-		GitToplevel:      msg.GetGitToplevel(),
-		MainCheckout:     msg.GetMainCheckout(),
-		GitConfigProject: msg.GetGitConfigProject(),
+		GitToplevel:      c.scrubText(msg.GetGitToplevel()),
+		MainCheckout:     c.scrubText(msg.GetMainCheckout()),
+		GitConfigProject: c.scrubText(msg.GetGitConfigProject()),
 	}
 	for _, remote := range msg.GetRemotes() {
-		facts.Remotes = append(facts.Remotes, projectctx.Remote{Name: remote.GetName(), URL: remote.GetUrl()})
+		facts.Remotes = append(facts.Remotes, projectctx.Remote{
+			Name: c.scrubText(remote.GetName()),
+			URL:  c.scrubText(remote.GetUrl()),
+		})
 	}
 	for _, marker := range msg.GetMarkers() {
-		facts.Markers = append(facts.Markers, projectctx.Marker{Dir: marker.GetDir(), File: marker.GetFile(), Slug: marker.GetSlug()})
+		facts.Markers = append(facts.Markers, projectctx.Marker{
+			Dir:  c.scrubText(marker.GetDir()),
+			File: c.scrubText(marker.GetFile()),
+			Slug: c.scrubText(marker.GetSlug()),
+		})
 	}
 	return facts, nil
 }

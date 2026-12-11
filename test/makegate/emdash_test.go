@@ -18,10 +18,14 @@ import (
 const emDash = "\u2014"
 
 // emDashBaseline pins the number of U+2014 characters in each tracked Go,
-// Markdown and SQL file at the time this guard was added: 12157 characters
-// across 1401 files. A file's count may only fall: a count above its baseline
+// Markdown and SQL file: 12157 characters across 1401 files at the time this
+// guard was added. A file's count may only fall: a count above its baseline
 // is a new em dash, which the repository's global constraint forbids. Regenerate
 // an entry only after REMOVING dashes from that file, never to bless a new one.
+//
+// The counts come from the target branch (main), not from a feature branch's
+// tip: a branch that adds a dash to a file would otherwise raise that file's
+// baseline and keep the dash it just introduced.
 var emDashBaseline = map[string]int{
 	".claude/skills/claude-code-integration/SKILL.md":                31,
 	".claude/skills/cockpit-tui/SKILL.md":                            81,
@@ -596,7 +600,7 @@ var emDashBaseline = map[string]int{
 	"pkg/childsock/epoch_test.go":                                    1,
 	"pkg/childsock/transport_test.go":                                4,
 	"pkg/childstore/record.go":                                       6,
-	"pkg/childstore/session.go":                                      18,
+	"pkg/childstore/session.go":                                      17,
 	"pkg/childstore/store.go":                                        3,
 	"pkg/childstore/store_test.go":                                   1,
 	"pkg/childstore/tree.go":                                         6,

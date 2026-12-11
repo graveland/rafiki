@@ -180,7 +180,7 @@ func (c *Controller) ancestorSecretSets(ctx context.Context, parentChildID strin
 	if err != nil {
 		return nil, err
 	}
-	return secretChainFrom(rows, parentChildID), nil
+	return secretChainFrom(rows, parentChildID)
 }
 
 // secretLineageRows reads the lineage of childID's TREE, which is what a
@@ -225,7 +225,10 @@ func (c *Controller) secretChain(ctx context.Context, childID string) (string, [
 	if err != nil {
 		return "", nil, err
 	}
-	chain := secretChainFrom(rows, childID)
+	chain, err := secretChainFrom(rows, childID)
+	if err != nil {
+		return "", nil, fmt.Errorf("secret chain for %s: %w", childID, err)
+	}
 	if len(chain) == 0 {
 		// The child has no row in the lineage read. That is not "no sets": it
 		// is a lineage that cannot answer, and a call side must not treat it
@@ -239,9 +242,16 @@ func (c *Controller) secretChain(ctx context.Context, childID string) (string, [
 // It is the in-memory half shared by secretChain and the spawn-time ancestor
 // check; both see the same rows, so the two can never disagree about a chain.
 //
+// A parent label that names a row the read does not contain is an ERROR, not
+// the end of the walk: a lineage read can omit a row (a child written by a
+// pre-lineage daemon has no lineage columns), and stopping there would drop
+// every ancestor's narrowing ABOVE the gap, widening the child's set. A
+// missing CHILD row is not this function's error; secretChain reports that as
+// "no lineage row".
+//
 // The hop bound is a cycle guard, not a depth limit: parent labels only point
 // at earlier children, and a corrupt cycle ends the walk rather than hanging.
-func secretChainFrom(rows []childstore.LineageRow, childID string) [][]string {
+func secretChainFrom(rows []childstore.LineageRow, childID string) ([][]string, error) {
 	byID := make(map[string]childstore.LineageRow, len(rows))
 	for _, r := range rows {
 		if _, ok := byID[r.Member.ChildID]; !ok {
@@ -250,9 +260,15 @@ func secretChainFrom(rows []childstore.LineageRow, childID string) [][]string {
 	}
 	var chain [][]string
 	cur := childID
+	// named is the parent label the walk followed to reach cur, empty at the
+	// start: only a row reached through a label can be a missing ancestor.
+	named := ""
 	for hops := 0; hops < 64; hops++ {
 		r, ok := byID[cur]
 		if !ok {
+			if named != "" {
+				return nil, fmt.Errorf("ancestor %s (named by %s) has no lineage row", cur, named)
+			}
 			break
 		}
 		chain = append(chain, append([]string{}, r.Member.SecretSet...))
@@ -260,9 +276,9 @@ func secretChainFrom(rows []childstore.LineageRow, childID string) [][]string {
 		if parent == "" {
 			break
 		}
-		cur = parent
+		cur, named = parent, parent
 	}
-	return chain
+	return chain, nil
 }
 
 // secretSetResumeRefusal reports why a RESUMED child's stored set cannot be

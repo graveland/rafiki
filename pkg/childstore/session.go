@@ -307,7 +307,7 @@ type Snapshot struct {
 	// ExecutorSet is this child's executor set: ids, or [ExecutorSetAll]. nil for a row that predates executor sets; see ResolveSetSpec.
 	ExecutorSet []string
 
-	// SecretSet mirrors Session.SecretSet — see its doc comment.
+	// SecretSet mirrors Session.SecretSet; see its doc comment.
 	SecretSet []string
 
 	// SkipDerivedIndex mirrors Session.SkipDerivedIndex — see its doc comment.

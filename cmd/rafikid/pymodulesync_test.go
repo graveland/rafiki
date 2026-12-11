@@ -76,6 +76,9 @@ type fakePymodulePool struct {
 	// override), so a test can give each executor its own responses. Read
 	// only after construction, so concurrent ConnectClientFor is safe.
 	clients map[string]executorpbconnect.ExecutorServiceClient
+	// scrub is the pool's scrubber seam (nil = identity), so a test can assert
+	// that a raw caller scrubs executor-written text.
+	scrub func(string) string
 }
 
 func (f *fakePymodulePool) Live() []execpool.LiveExecutor { return f.live }
@@ -85,6 +88,14 @@ func (f *fakePymodulePool) ConnectClientFor(executorID string) (executorpbconnec
 		return c, nil
 	}
 	return f.client, nil
+}
+
+// ScrubFor makes the fake satisfy scrubberPool, the way *execpool.Pool does.
+func (f *fakePymodulePool) ScrubFor(string) func(string) string {
+	if f.scrub == nil {
+		return func(s string) string { return s }
+	}
+	return f.scrub
 }
 
 // fakePymoduleClient satisfies executorpbconnect.ExecutorServiceClient by

@@ -53,15 +53,18 @@ var executorClientTable = map[string]executorClientEntry{
 	// Tool output that reaches a model or a store: scrubbed by hand.
 	"cmd/rafikid/send_steps.go":       {scrubbedCaller, 1},
 	"cmd/rafikid/mcp_pymodule_run.go": {scrubbedCaller, 1},
+	// A venv build's error text goes into the pymodule_put/delete tool result,
+	// and the RPC error text reaches a log.
+	"cmd/rafikid/pymodulesync.go": {scrubbedCaller, 1},
+	// Descriptions, skill metadata and bodies, venv output and every error
+	// string reach pymodule_list, the skill store and the log.
+	"cmd/rafikid/reposync.go": {scrubbedCaller, 2},
 
-	// Byte transfer between executors of one owner: a tree, a skill corpus, a
-	// pymodule corpus, a repo checkout or a resolved commit. The bytes are
-	// written to the same owner's machine and are never rendered to a model or
-	// stored by the daemon, so there is nothing to scrub.
-	"cmd/rafikid/path_sync.go":    {"byte transfer between executors of one owner, never shown to a model or stored", 1},
-	"cmd/rafikid/reposync.go":     {"byte transfer between executors of one owner, never shown to a model or stored", 2},
-	"cmd/rafikid/pymodulesync.go": {"byte transfer between executors of one owner, never shown to a model or stored", 1},
-	"cmd/rafikid/skillsync.go":    {"byte transfer between executors of one owner, never shown to a model or stored", 1},
+	// Byte transfer between executors of one owner: a tree or a skill corpus.
+	// The bytes are written to the same owner's machine and are never rendered
+	// to a model or stored by the daemon, so there is nothing to scrub.
+	"cmd/rafikid/path_sync.go": {"byte transfer between executors of one owner, never shown to a model or stored", 1},
+	"cmd/rafikid/skillsync.go": {"byte transfer between executors of one owner, never shown to a model or stored", 1},
 
 	// The executor-install launcher runs an install recipe's argv on the
 	// launcher machine and reports whether it succeeded; the output is an

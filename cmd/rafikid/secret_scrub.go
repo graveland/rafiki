@@ -68,6 +68,23 @@ func scrubForPool(pool pymodulePool, executorID string) func(string) string {
 	return s.ScrubFor(executorID)
 }
 
+// scrubErr applies scrub to err's text while keeping the original error in the
+// chain, so errors.Is/As still see what the executor returned. An error the
+// scrubber left alone is returned as it came.
+//
+// It is for a raw ConnectClientFor caller whose error text reaches a model, the
+// store or a log: the pool's own scrubbing client is not in that path.
+func scrubErr(scrub func(string) string, err error) error {
+	if err == nil || scrub == nil {
+		return err
+	}
+	text := err.Error()
+	if scrubbed := scrub(text); scrubbed != text {
+		return &scrubbedError{msg: scrubbed, err: err}
+	}
+	return err
+}
+
 // warnUnscrubbablePool reports a pool that cannot scrub, once per pool TYPE.
 // Every call would flood the log for a fake exercised by dozens of tests, and
 // silence would hide the one thing this seam exists to prevent: a raw caller

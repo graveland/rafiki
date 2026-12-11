@@ -460,3 +460,89 @@ func TestSecretScrubUnscrubbablePoolWarns(t *testing.T) {
 	ck.True(strings.Contains(logged.String(), "cannot scrub"), "the fallback is logged: %s", logged.String())
 	ck.True(strings.Contains(logged.String(), "unscrubbablePool"), "the warning names the pool type: %s", logged.String())
 }
+
+// TestSecretScrubPymoduleVenvError pins the pymodule sync's one model-bound
+// string: a venv build's pip/uv output becomes the pymodule_put/delete advisory
+// notice, so the pusher scrubs each VenvResult.Error before returning it.
+func TestSecretScrubPymoduleVenvError(t *testing.T) {
+	ck := assert.NewAborting(t)
+	disableLint(t) // hermetic: this test does not exercise the lint outcome
+	f := newPymoduleFixture()
+	f.pool.scrub = testScrub
+	f.client.venvResults = []*executorpb.PyModuleVenvResult{{
+		Name:  "alice_chart",
+		Error: "pip failed: " + scrubSecret,
+	}}
+	ctrl := &Controller{pymoduleStore: f.store, pymodulePusher: f.pp}
+
+	_, notice, err := newControllerPyModuleWriter(ctrl, "u_alice").
+		Put(context.Background(), "local", "alice_plot", "def alice_plot(): pass", "plots things")
+	ck.NoError(err, "Put")
+	ck.False(strings.Contains(notice, scrubSecret), "the venv error must not reach the tool result verbatim: %s", notice)
+	ck.True(strings.Contains(notice, "[secret:github.token]"), "the venv error is scrubbed with the owner's marker: %s", notice)
+}
+
+// TestSecretScrubRepoInventoryAndSkills pins the two SyncRepo sinks a raw
+// caller owns: the cached script and package descriptions that pymodule_list
+// and the python-modules skill body render, and the skill name, description and
+// body stored through skills.Store.PutSet and served to every child of the
+// owner. The venv error is the same kind of executor text and is cached too.
+func TestSecretScrubRepoInventoryAndSkills(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newRepoFixture()
+	f.pool.scrub = testScrub
+	sk := &repoSkillStore{changed: true}
+	f.gp.skillStore = sk
+	f.clients["exec-alice"].resp = &executorpb.SyncRepoResponse{
+		Scripts:   []*executorpb.RepoScript{{Name: "leaky", Description: "uses " + scrubSecret}},
+		Packages:  []*executorpb.RepoPackage{{Name: "leaky_pkg", Description: "wraps " + scrubSecret}},
+		VenvError: "pip failed: " + scrubSecret,
+		Skills: []*executorpb.RepoSkill{{
+			Namespace:   "ops_tools",
+			Name:        "demo-" + scrubSecret,
+			Description: "deploys with " + scrubSecret,
+			Body:        "run with " + scrubSecret,
+		}},
+	}
+
+	_, err := f.gp.refresh(context.Background(), "u_alice", "ops_tools", "https://example.net/ops.git", "main")
+	ck.NoError(err, "refresh")
+
+	inv, ok := f.gp.inventoryFor("u_alice", "ops_tools")
+	ck.Require().True(ok, "cached inventory")
+	ck.Require().Len(inv.Scripts, 1, "cached scripts")
+	ck.Eq("uses [secret:github.token]", inv.Scripts[0].GetDescription())
+	ck.Require().Len(inv.Packages, 1, "cached packages")
+	ck.Eq("wraps [secret:github.token]", inv.Packages[0].GetDescription())
+	ck.Eq("pip failed: [secret:github.token]", inv.VenvError)
+
+	ck.Require().Eq(1, sk.putCount(), "PutSet calls")
+	got := sk.sets[sk.puts[0]]
+	ck.Require().Len(got, 1, "stored skills")
+	ck.Eq("demo-[secret:github.token]", got[0].Name)
+	ck.Eq("deploys with [secret:github.token]", got[0].Description)
+	ck.Eq("run with [secret:github.token]", got[0].Body)
+}
+
+// TestSecretScrubRepoErrors pins the error half of a repo sync: a checkout
+// error and a resolve error are executor-written text that reaches the daemon's
+// log and a refresh response, so each is scrubbed and keeps its marker.
+func TestSecretScrubRepoErrors(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newRepoFixture()
+	f.pool.scrub = testScrub
+
+	f.clients["exec-alice"].resp = &executorpb.SyncRepoResponse{CheckoutError: "fatal: " + scrubSecret}
+	_, _, err := f.gp.pushTo(context.Background(), "exec-alice", "ops_tools",
+		"https://example.net/ops.git", "main", defaultResolveCommit)
+	ck.Error(err, "a checkout error is a push failure")
+	ck.False(strings.Contains(err.Error(), scrubSecret), "checkout error text must be scrubbed: %v", err)
+	ck.True(strings.Contains(err.Error(), "[secret:github.token]"), "checkout error keeps the marker: %v", err)
+
+	f.clients["exec-alice"].resolveOK = &executorpb.ResolveRepoRefResponse{Error: "fatal: " + scrubSecret}
+	_, err = f.gp.resolveOn(context.Background(), "exec-alice", "ops_tools",
+		"https://example.net/ops.git", "main")
+	ck.Error(err, "a resolve error is a resolve failure")
+	ck.False(strings.Contains(err.Error(), scrubSecret), "resolve error text must be scrubbed: %v", err)
+	ck.True(strings.Contains(err.Error(), "[secret:github.token]"), "resolve error keeps the marker: %v", err)
+}

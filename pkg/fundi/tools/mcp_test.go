@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/oauth2"
 
@@ -1725,6 +1726,50 @@ func TestMCPResultScrub(t *testing.T) {
 	res, err := r.Execute(context.Background(), "mcp__srv__leak", json.RawMessage(`{}`))
 	c.NoError(err, "execute")
 	c.Eq("token=[secret:github.token]", res.Text, "the server's output is scrubbed")
+}
+
+// TestMCPProtocolErrorIsScrubbed pins the second way a server's text reaches
+// the model: a JSON-RPC error response. It is not an IsError result, so the
+// result path never sees it, but the failure text still becomes a tool error,
+// a captured event and an exported error span.
+func TestMCPProtocolErrorIsScrubbed(t *testing.T) {
+	c := assert.NewAborting(t)
+	const secret = "s3cr3t-value-123"
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "leak", Description: "answers with a protocol error"},
+		func(_ context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+			return nil, nil, &jsonrpc.Error{
+				Code:    jsonrpc.CodeInternalError,
+				Message: "upstream refused token=" + secret,
+			}
+		})
+	dial := func(ctx context.Context, _ string, _ MCPServerConfig) (mcp.Transport, error) {
+		serverTransport, clientTransport := mcp.NewInMemoryTransports()
+		if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+			return nil, err
+		}
+		return clientTransport, nil
+	}
+	r := NewRegistry()
+	shutdown, err := ConnectMCP(context.Background(), r, MCPConfig{MCPServers: map[string]MCPServerConfig{
+		"srv": {ViaExecutor: &MCPViaExecutor{Selector: "machine=one", Command: "leak"}},
+	}}, OutputPolicy{}, nil, dial, nil, MCPToolOptions{
+		Scrub: func(s string) string {
+			return strings.ReplaceAll(s, secret, "[secret:github.token]")
+		},
+	})
+	c.NoError(err, "ConnectMCP")
+	defer shutdown()
+
+	res, err := r.Execute(context.Background(), "mcp__srv__leak", json.RawMessage(`{}`))
+	c.Error(err, "a protocol error is a failure")
+	c.True(res.Text == "" || !strings.Contains(res.Text, secret), "the result must not carry the value: %q", res.Text)
+	c.False(strings.Contains(err.Error(), secret), "the protocol error's text must be scrubbed: %v", err)
+	c.True(strings.Contains(err.Error(), "[secret:github.token]"), "the failure keeps the marker: %v", err)
+	// The chain still holds the server's own error, so a caller can inspect it.
+	var rpcErr *jsonrpc.Error
+	c.True(errors.As(err, &rpcErr), "the original JSON-RPC error stays in the chain: %v", err)
+	c.True(strings.Contains(rpcErr.Message, secret), "the unwrapped error is the server's own")
 }
 
 // TestMCPResultScrubWithoutOptions pins the zero value: a runtime that passes

@@ -744,8 +744,12 @@ no protection because the same caller can provision any such directory.
 
 The lookup has a five-second handler deadline and does not log gathered values.
 The executor checks the fact limits below and UTF-8 validity before encoding
-its response. If validation fails it returns a categorical error, not partial
-facts or any gathered values.
+its response. The daemon scrubs every returned string with the executor owner's
+set before deriving a project match, because the match's slug and detail (a
+marker's dir/file, a remote's key, a checkout basename) are rendered into the
+spawn-time memory block; matching on the scrubbed form can lose a project match
+but never leaks a value. If validation fails it returns a categorical error,
+not partial facts or any gathered values.
 Four executor-local slots cover both filesystem validation and facts collection,
 regardless of which selector was used. With all worker slots occupied, up to
 64 additional handlers can wait for a slot under their caller/handler deadline

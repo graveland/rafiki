@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
 
 	"go.graveland.dev/rafiki/pkg/execpool"
 	executorpb "go.graveland.dev/rafiki/pkg/executorpb"
@@ -157,11 +158,31 @@ func (pp *pymodulePusher) pushTo(ctx context.Context, executorID string) ([]*exe
 	if err != nil {
 		return nil, err
 	}
+	// A venv build's error text is the executor's own pip/uv output, and it
+	// reaches the model through the pymodule_put/delete advisory notice, so it
+	// is scrubbed before it leaves this function. The RPC error is executor text
+	// too.
+	scrub := scrubForPool(pp.pool, executorID)
 	resp, err := client.SyncPyModules(rctx, connect.NewRequest(buildPyModules(recs, pp.version)))
 	if err != nil {
-		return nil, err
+		return nil, scrubErr(scrub, err)
 	}
 	slog.Info("pymodules synced",
 		"executor", executorID, "written", resp.Msg.GetWritten(), "pruned", resp.Msg.GetPruned())
-	return resp.Msg.GetVenvResults(), nil
+	// Clone each result before scrubbing it: the response's messages may be
+	// shared (a test double hands the same slice to two concurrent pushes), and
+	// a scrubbed clone is the caller's alone. proto.Clone, not a struct copy,
+	// because a protobuf message carries a mutex.
+	raw := resp.Msg.GetVenvResults()
+	results := make([]*executorpb.PyModuleVenvResult, 0, len(raw))
+	for _, r := range raw {
+		if r == nil || r.Error == "" {
+			results = append(results, r)
+			continue
+		}
+		cp := proto.Clone(r).(*executorpb.PyModuleVenvResult)
+		cp.Error = scrub(cp.Error)
+		results = append(results, cp)
+	}
+	return results, nil
 }

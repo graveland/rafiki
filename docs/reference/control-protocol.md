@@ -3041,23 +3041,32 @@ OWNER's set inside the daemon's executor client (`pkg/execpool/scrub.go`:
 `decodeResult` scrubs each text block and then the concatenation, `failureError`
 scrubs a failure's message, `scrubJobData` holds back a tail while a job runs so
 a form split across two chunks still matches). That covers an `Execute` result,
-a job's output read (`bash_output` included) and a `Failure` message, whoever
-asked for it. `Pool.ScrubFor(executorID)` hands a raw `ConnectClientFor` caller
-the same function, and `executorClientTable`
-(`cmd/rafikid/scrub_callers_test.go`) enumerates every caller of
-`ConnectClientFor`, the two generated Connect constructors and
-`executorclient.Dial`, failing when a new one is neither scrubbed nor exempted
-with a reason. The exempt callers are the executor-to-executor byte transfers (a
-tree, repo, skill or pymodule sync), whose payloads go to another executor of
-the same owner and are never shown to a model or stored by the daemon: scrubbing
-them would corrupt a file copy.
+a job's output read (`bash_output` included), a `Failure` message and the
+workspace-tier text that becomes a prompt or a tool result (`ProjectContext`,
+`ProjectSkills`, `SkillBody`, and `ProjectFacts`, whose derived match is
+rendered into the spawn-time memory block), whoever asked for it.
+`Pool.ScrubFor(executorID)` hands a raw `ConnectClientFor` caller the same
+function, and `executorClientTable` (`cmd/rafikid/scrub_callers_test.go`)
+enumerates every caller of `ConnectClientFor`, the two generated Connect
+constructors and `executorclient.Dial`, failing when a new one is neither
+scrubbed nor exempted with a reason. The raw callers scrub by hand:
+`send_steps.go` and `mcp_pymodule_run.go` (their output reaches a message or a
+tool result), `pymodulesync.go` (each venv error, which reaches the
+`pymodule_put`/`delete` notice) and `reposync.go` (script and package
+descriptions rendered by `pymodule_list`, skill name/description/body stored
+through `skills.Store.PutSet`, and every checkout/venv/resolve/skill error).
+The exempt callers are the executor-to-executor byte transfers (`path_sync`,
+`skillsync`), whose payloads go to another executor of the same owner and are
+never shown to a model or stored by the daemon: scrubbing them would corrupt a
+file copy. A repo's skill FILES travel the same way and are not scrubbed.
 
 The daemon-side sources that are not executor responses are scrubbed where they
 are produced, through `Controller.scrubOwnerFunc`:
 
-- an MCP server's tool result, whether the daemon ran the server or relayed it,
-  scrubbed before the output policy clips and spills so a spill file is clean
-  too (`pkg/fundi/tools/mcp.go`);
+- an MCP server's tool result AND its protocol (JSON-RPC) error text, whether
+  the daemon ran the server or relayed it; the result is scrubbed before the
+  output policy clips and spills so a spill file is clean too
+  (`pkg/fundi/tools/mcp.go`);
 - a tool panic's text, scrubbed once and used for both the panic log line and
   the failed result handed to the model (`Registry.Execute`,
   `pkg/fundi/tools/registry.go`);

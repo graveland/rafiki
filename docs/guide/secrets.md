@@ -265,21 +265,44 @@ At the executor boundary, not the tool layer. Every result the daemon receives
 from an executor passes through the daemon's executor client, whoever asked:
 `Execute` results, a job's output (`bash_output` reads included), a `Failure`
 message, the workspace's project instructions (`ProjectContext`, which becomes
-the fundi project prompt and is re-read on `/clear`), and a project skill's
-metadata and body (`ProjectSkills`, `SkillBody`). A stream holds back a tail long
-enough that a value split across two chunks still matches.
+the fundi project prompt and is re-read on `/clear`), a project skill's
+metadata and body (`ProjectSkills`, `SkillBody`), and the project facts
+(`ProjectFacts`) whose derived match is rendered into the spawn-time memory
+block. A stream holds back a tail long enough that a value split across two
+chunks still matches.
 
-Executor-to-executor file transfers are NOT scrubbed: a tree, repo, skill or
-pymodule sync moves bytes from one executor to another of the same owner, and
-scrubbing them would corrupt the copies (a file whose content matched a value
-would arrive with the marker in it). Their payloads are never shown to a model
-and never stored by the daemon, which is why they are exempt
+The raw `ConnectClientFor` callers that read executor text themselves scrub it
+by hand, because the pool's scrubbing client is not in their path:
+
+- the `pymodule_put`/`pymodule_delete` advisory notice: a venv build's pip/uv
+  output (`pymodulesync.go`);
+- a repo refresh (`reposync.go`): script and package descriptions rendered by
+  `pymodule_list` and the python-modules skill body, a discovered skill's name,
+  description and body (stored through `skills.Store.PutSet` and served to every
+  child of the owner), the venv error, and every error string (checkout, resolve
+  and per-skill);
+- send steps and `pymodule_run`'s output (`send_steps.go`,
+  `mcp_pymodule_run.go`).
+
+A stored skill body is scrubbed rather than kept verbatim. A value in a skill
+body is an accident, not content, and a corpus entry that reads
+`[secret:<name>.<field>]` is the lesser harm next to serving the value to every
+child of the owner. A repo's skill FILES are not scrubbed: they are user-authored
+source copied byte-for-byte to an executor, and rewriting them would corrupt the
+materialized tree.
+
+Executor-to-executor file transfers are NOT scrubbed: `path_sync` and
+`skillsync` move a tree or a skill corpus from one executor to another of the
+same owner, and scrubbing them would corrupt the copies (a file whose content
+matched a value would arrive with the marker in it). Their payloads are never
+shown to a model and never stored by the daemon, which is why they are exempt
 (`executorClientTable`, `cmd/rafikid/scrub_callers_test.go`).
 
 The daemon-side sources that do not come from an executor response are scrubbed
 where they are produced:
 
-- an MCP server's tool result, whether the daemon ran the server or relayed it;
+- an MCP server's tool result AND its protocol (JSON-RPC) error text, whether
+  the daemon ran the server or relayed it;
 - a tool panic's text, scrubbed once and used for both its log line and the
   failed result the model sees;
 - a bash command's run-error logs and the note appended to its failed output;

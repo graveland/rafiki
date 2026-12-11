@@ -365,6 +365,34 @@ func TestSecretSetChainWalksClosedAncestors(t *testing.T) {
 	ck.EqDiff([]string{"prod.*"}, chain[2], "then the closed grandparent")
 }
 
+// TestSecretSetChainRefusesAMissingAncestorRow pins the fail-closed walk: a
+// lineage read that omits an intermediate row must REFUSE, not answer with the
+// rows above the gap dropped. Dropping them widens the child past every
+// ancestor above the gap, which is the one direction a chain must never fail.
+func TestSecretSetChainRefusesAMissingAncestorRow(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_root", "", "c_root", []string{"prod.*"})
+	insertSecretChild(c, "c_mid", "c_root", "c_root", []string{"all"})
+	insertSecretChild(c, "c_leaf", "c_mid", "c_root", []string{"aws-*"})
+	c.st.Update("c_leaf", func(s *childstore.Session) { s.OwnerUserID = "u-owner" })
+
+	// The read holds the root and the leaf, but not the middle row the leaf's
+	// parent label names.
+	c.lineage = &fakeLineageSource{rows: []childstore.LineageRow{
+		{Member: childstore.LineageMember{ChildID: "c_root", SecretSet: []string{"prod.*"}},
+			Labels: map[string]string{childstore.LabelRoot: "c_root"}},
+		{Member: childstore.LineageMember{ChildID: "c_leaf", SecretSet: []string{"aws-*"}},
+			Labels: map[string]string{childstore.LabelParent: "c_mid", childstore.LabelRoot: "c_root"}},
+	}}
+
+	owner, chain, err := c.secretChain(context.Background(), "c_leaf")
+	ck.Error(err, "a missing intermediate row must refuse, never widen the set")
+	ck.StrContains(err.Error(), "c_mid", "the refusal names the missing ancestor")
+	ck.Eq("", owner, "no owner on the error path")
+	ck.Nil(chain, "no chain on the error path")
+}
+
 // TestSecretSetChainNeedsALineageSource pins that a nil lineage source is an
 // ERROR, never an empty chain: "no sets" would deny every name, and "no
 // ancestors" would widen the child past its parents.

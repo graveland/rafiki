@@ -25,12 +25,14 @@ type scrubFakeExecutor struct {
 	executorpbconnect.UnimplementedExecutorServiceHandler
 	exec   func(*executorpb.ExecuteRequest, *connect.ServerStream[executorpb.ExecuteResponse]) error
 	output func(since int64) *executorpb.JobOutputResponse
-	// project, projectSkills and skillBody answer the workspace-tier RPCs
-	// whose text becomes a prompt or a tool result.
+	// project, projectSkills, skillBody and facts answer the workspace-tier
+	// RPCs whose text becomes a prompt, a tool result or a rendered project
+	// match.
 	project       string
 	projectSkills []*executorpb.ProjectSkill
 	skillBody     string
 	skillDir      string
+	facts         *executorpb.ProjectFactsResponse
 }
 
 func (f *scrubFakeExecutor) Execute(_ context.Context, req *connect.Request[executorpb.ExecuteRequest], stream *connect.ServerStream[executorpb.ExecuteResponse]) error {
@@ -53,6 +55,13 @@ func (f *scrubFakeExecutor) SkillBody(_ context.Context, _ *connect.Request[exec
 	return connect.NewResponse(&executorpb.SkillBodyResponse{Body: f.skillBody, Dir: f.skillDir}), nil
 }
 
+func (f *scrubFakeExecutor) ProjectFacts(_ context.Context, _ *connect.Request[executorpb.ProjectFactsRequest]) (*connect.Response[executorpb.ProjectFactsResponse], error) {
+	if f.facts == nil {
+		return connect.NewResponse(&executorpb.ProjectFactsResponse{}), nil
+	}
+	return connect.NewResponse(f.facts), nil
+}
+
 func scrubber() ScrubberFunc {
 	return func(got string) *scrub.Scrubber {
 		if got != "u1" {
@@ -69,6 +78,7 @@ func newScrubClient(t *testing.T, p *Pool, owner string, h executorpbconnect.Exe
 	t.Cleanup(srv.Close)
 	ec := &executorClient{
 		inner:       executorpbconnect.NewExecutorServiceClient(srv.Client(), srv.URL),
+		facts:       newProjectFactsClient(srv.Client(), srv.URL),
 		inflight:    &inFlight{},
 		ownerUserID: owner,
 	}
@@ -335,4 +345,42 @@ func TestRemoteSkillBodyIsScrubbed(t *testing.T) {
 	c.NoError(err)
 	c.Eq("run with [secret:github.token]", body)
 	c.Eq("/skills/[secret:github.token]", dir)
+}
+
+// ProjectFacts feeds the project MATCH, and the match's slug and detail are
+// rendered into the spawn-time memory block (the fundi prompt and the capture).
+// A value in a path, a remote URL or a marker name would otherwise reach the
+// model through that line, so every fact string is scrubbed.
+func TestProjectFactsAreScrubbed(t *testing.T) {
+	c := assert.NewAborting(t)
+	p := New(nil)
+	p.SetScrubber(scrubber())
+	fake := &scrubFakeExecutor{facts: &executorpb.ProjectFactsResponse{
+		Cwd:              "/work/" + scrubSecret,
+		InGit:            true,
+		GitToplevel:      "/work/" + scrubSecret,
+		MainCheckout:     "/work/" + scrubSecret,
+		GitConfigProject: "project-" + scrubSecret,
+		Remotes: []*executorpb.ProjectRemote{
+			{Name: "origin", Url: "https://example.test/" + scrubSecret + ".git"},
+		},
+		Markers: []*executorpb.ProjectMarker{
+			{Dir: "/work", File: "rafiki-" + scrubSecret, Slug: "slug-" + scrubSecret},
+		},
+	}}
+	ec := newScrubClient(t, p, "u1", fake)
+
+	facts, err := ec.ProjectFactsForWorkdir(context.Background(), "/work")
+	c.NoError(err)
+	c.Eq("/work/[secret:github.token]", facts.Cwd)
+	c.Eq("/work/[secret:github.token]", facts.GitToplevel)
+	c.Eq("/work/[secret:github.token]", facts.MainCheckout)
+	c.Eq("project-[secret:github.token]", facts.GitConfigProject)
+	c.Require().Len(facts.Remotes, 1, "remotes")
+	c.Eq("origin", facts.Remotes[0].Name)
+	c.Eq("https://example.test/[secret:github.token].git", facts.Remotes[0].URL)
+	c.Require().Len(facts.Markers, 1, "markers")
+	c.Eq("/work", facts.Markers[0].Dir)
+	c.Eq("rafiki-[secret:github.token]", facts.Markers[0].File)
+	c.Eq("slug-[secret:github.token]", facts.Markers[0].Slug)
 }
