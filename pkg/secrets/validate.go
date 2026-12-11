@@ -43,11 +43,23 @@ var reservedEnvPrefixes = []string{
 // budget as well as noise.
 const maxDescriptionRunes = 200
 
+// reservedNames are the settings literals. A definition with one of these
+// names would be creatable but unreachable: `all` as a pattern means every
+// definition, and `none` is the empty-set keyword on every client, so neither
+// ever selects a definition by name. The value is the glob that does select it.
+var reservedNames = map[string]string{
+	"all":  "al?",
+	"none": "non?",
+}
+
 // ValidName reports whether name is a valid definition name:
-// [a-z0-9][a-z0-9._-]{0,63}.
+// [a-z0-9][a-z0-9._-]{0,63}, and not one of the settings literals.
 func ValidName(name string) error {
 	if !nameRE.MatchString(name) {
 		return fmt.Errorf("invalid secret name %q: must match ^[a-z0-9][a-z0-9._-]{0,63}$", name)
+	}
+	if glob, reserved := reservedNames[name]; reserved {
+		return fmt.Errorf("invalid secret name %q: it is a settings literal, so a definition with that name could never be selected; use a glob such as %q to select it", name, glob)
 	}
 	return nil
 }

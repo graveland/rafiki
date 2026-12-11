@@ -30,6 +30,9 @@ func TestSecretValidName(t *testing.T) {
 		{"git hub", "must match"},
 		{"git/hub", "must match"},
 		{long + "b", "must match"},
+		// The settings literals: creatable by the regex, unreachable as names.
+		{"all", "settings literal"},
+		{"none", "settings literal"},
 	}
 	for _, tc := range cases {
 		err := ValidName(tc.name)

@@ -343,6 +343,7 @@ func TestSecretSetChainWalksClosedAncestors(t *testing.T) {
 	insertSecretChild(c, "c_mid", "c_root", "c_root", []string{"all"})
 	insertSecretChild(c, "c_leaf", "c_mid", "c_root", []string{"aws-*"})
 	c.st.SetStatus("c_root", protocol.StatusExited)
+	c.st.Update("c_leaf", func(s *childstore.Session) { s.OwnerUserID = "u-owner" })
 
 	lineage := &fakeLineageSource{rows: []childstore.LineageRow{
 		{Member: childstore.LineageMember{ChildID: "c_root", Closed: true, SecretSet: []string{"prod.*"}},
@@ -357,7 +358,7 @@ func TestSecretSetChainWalksClosedAncestors(t *testing.T) {
 	owner, chain, err := c.secretChain(context.Background(), "c_leaf")
 	ck.NoError(err)
 	ck.Eq("c_root", lineage.gotAncestor, "the chain must be read from the tree's root, not the child's own subtree")
-	ck.Eq("", owner, "a fixture with no owner ids has no owner")
+	ck.Eq("u-owner", owner, "the chain's owner")
 	ck.Eq(3, len(chain), "chain length")
 	ck.EqDiff([]string{"aws-*"}, chain[0], "own set first")
 	ck.EqDiff([]string{"all"}, chain[1], "then the parent")
@@ -412,4 +413,71 @@ func TestSecretSetPresetFillsOnlyWhenAbsent(t *testing.T) {
 	got, _, err = c.applyPreset(ctx, protocol.SpawnRequest{Preset: "plain"}, "owner-1")
 	ck.NoError(err)
 	ck.Nil(got.Secrets, "a preset with no secrets must leave the field absent for inheritance")
+}
+
+// TestSecretSetInheritedLiteralSurvivesADeletedDefinition pins the line between
+// a typo and an inheritance. The literal check exists to catch a name someone
+// just typed, so a set INHERITED from the parent is not re-checked: a
+// definition deleted after the parent was spawned must not stop that parent
+// spawning workers, because the use-time chain already refuses the name. An
+// explicit copy of the same literal is still refused.
+func TestSecretSetInheritedLiteralSurvivesADeletedDefinition(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx := context.Background()
+	st, owner := secretTestStore(t)
+	putSecretDefinition(t, st, owner, "github")
+	ck.NoError(st.DeleteDefinition(ctx, owner, "github"), "delete the definition")
+	c := secretTestController(st)
+	insertSecretChild(c, "c_parent", "", "c_parent", []string{"github"})
+	c.lineage = &fakeLineageSource{rows: []childstore.LineageRow{{
+		Member: childstore.LineageMember{ChildID: "c_parent", SecretSet: []string{"github"}},
+		Labels: map[string]string{childstore.LabelRoot: "c_parent"},
+	}}}
+
+	got, err := c.resolveSecretSet(ctx,
+		protocol.SpawnRequest{ParentChildID: "c_parent"}, protocol.KindFundi, "", owner)
+	ck.NoError(err, "an inherited literal whose definition is gone must not refuse the spawn")
+	ck.EqDiff([]string{"github"}, got, "the inherited set is stored as it was")
+
+	explicit := []string{"github"}
+	_, err = c.resolveSecretSet(ctx,
+		protocol.SpawnRequest{ParentChildID: "c_parent", Secrets: &explicit}, protocol.KindFundi, "", owner)
+	msg := wantInvalidArgs(t, err)
+	ck.StrContains(msg, `unknown secret "github"`, "an explicit literal with no live definition is still a typo")
+}
+
+// TestSecretSetChainNeedsAnOwner pins that an ownerless or unknown child is an
+// ERROR, never an empty owner beside a valid chain: a caller that passed the
+// empty owner on would read another owner's definitions or fail confusingly.
+func TestSecretSetChainNeedsAnOwner(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_ownerless", "", "c_ownerless", []string{"all"})
+	c.lineage = &fakeLineageSource{rows: []childstore.LineageRow{{
+		Member: childstore.LineageMember{ChildID: "c_ownerless", SecretSet: []string{"all"}},
+		Labels: map[string]string{childstore.LabelRoot: "c_ownerless"},
+	}}}
+
+	owner, chain, err := c.secretChain(context.Background(), "c_ownerless")
+	ck.Error(err, "an ownerless child must be an error")
+	ck.StrContains(err.Error(), "no owner", "ownerless refusal")
+	ck.Eq("", owner, "no owner on the error path")
+	ck.Nil(chain, "no chain on the error path")
+
+	_, _, err = c.secretChain(context.Background(), "c_unknown")
+	ck.Error(err, "an unknown child must be an error")
+	ck.StrContains(err.Error(), "no owner", "unknown-child refusal")
+}
+
+// TestSecretSetLineageNeedsALiveRoot pins the root read's failure: a child with
+// no live row has no readable tree root, and falling back to its own id would
+// answer with a one-link chain that looks valid.
+func TestSecretSetLineageNeedsALiveRoot(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	c.lineage = &fakeLineageSource{}
+
+	_, err := c.secretLineageRows(context.Background(), "c_gone")
+	ck.Error(err, "a child with no live row must be an error")
+	ck.StrContains(err.Error(), "no live child row", "root refusal")
 }

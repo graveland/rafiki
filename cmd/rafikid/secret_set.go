@@ -73,8 +73,17 @@ func (c *Controller) resolveSecretSet(ctx context.Context, req protocol.SpawnReq
 			Message: secretSetNativeRefusal,
 		}
 	}
-	if err := c.checkSecretLiterals(ctx, req.ParentChildID, own, ownerUserID); err != nil {
-		return nil, err
+	// The typo check is for a grant someone just wrote, so it runs only on a
+	// set the caller DECLARED: the request's own, or a preset's, which
+	// applyPreset fills into the request. A set inherited from the parent is
+	// not retyped here, and a literal whose definition has since been deleted
+	// must not stop that parent spawning workers; the use-time chain already
+	// refuses a name with no live definition, which is where the deletion
+	// belongs.
+	if req.Secrets != nil {
+		if err := c.checkSecretLiterals(ctx, req.ParentChildID, own, ownerUserID); err != nil {
+			return nil, err
+		}
 	}
 	return own, nil
 }
@@ -179,10 +188,15 @@ func (c *Controller) ancestorSecretSets(ctx context.Context, parentChildID strin
 // every ancestor is ABOVE it, so the read is rooted at the tree's root and the
 // walk goes up from the child. Reading the child's own line instead would
 // return a chain of one and silently widen the child past its grandparents.
+//
+// A child with no live row has no readable root, and falling back to its own id
+// would answer with a one-link chain that looks valid: an ERROR instead, so a
+// caller reaching a closed child (a job-exit path, say) learns the chain is
+// unavailable rather than silently losing every ancestor's narrowing.
 func (c *Controller) secretLineageRows(ctx context.Context, childID string) ([]childstore.LineageRow, error) {
 	root := c.st.RootOf(childID)
 	if root == "" {
-		root = childID
+		return nil, fmt.Errorf("secret chain for %s: no live child row to read the tree's root from", childID)
 	}
 	return c.lineageRows(ctx, root)
 }
@@ -199,7 +213,13 @@ func (c *Controller) secretChain(ctx context.Context, childID string) (string, [
 	if childID == "" {
 		return "", nil, fmt.Errorf("secret chain: no child id")
 	}
-	owner, _ := c.OwnerUserIDForChild(childID)
+	// An ownerless or unknown child has no namespace to resolve a definition
+	// from, so it is refused here rather than handed an empty owner a caller
+	// could pass on to the store as an owner-scoped read.
+	owner, ok := c.OwnerUserIDForChild(childID)
+	if !ok || owner == "" {
+		return "", nil, fmt.Errorf("secret chain for %s: no owner", childID)
+	}
 
 	rows, err := c.secretLineageRows(ctx, childID)
 	if err != nil {
