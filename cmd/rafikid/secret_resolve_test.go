@@ -535,6 +535,43 @@ func TestMCPFaceToolFailureIsScrubbed(t *testing.T) {
 	c.StrContains(text, "[secret:github.token]", "the value is replaced with the scrub marker")
 }
 
+// failingProbeTool is a face tool that always fails with err, for the scrub
+// decorator's error-chain rules.
+type failingProbeTool struct{ err error }
+
+func (t failingProbeTool) Name() string              { return "probe" }
+func (t failingProbeTool) Description() string       { return "probe" }
+func (t failingProbeTool) InputSchema() tools.Schema { return tools.Schema{Type: "object"} }
+func (t failingProbeTool) Execute(context.Context, tools.ToolInput) (tools.ToolResult, error) {
+	return tools.ToolResult{}, t.err
+}
+
+// TestMCPFaceScrubbedFailureKeepsTheErrorChain pins the decorator's contract:
+// a failure the scrubber left alone is the tool's own error, unchanged, and a
+// scrubbed one still unwraps to it.
+func TestMCPFaceScrubbedFailureKeepsTheErrorChain(t *testing.T) {
+	c := assert.NewAborting(t)
+	sentinel := errors.New("executor failed")
+	scrubber := func(s string) string {
+		return strings.ReplaceAll(s, "ghp_secret_value", "[secret:github.token]")
+	}
+
+	unchanged := scrubbedFailureTool{Tool: failingProbeTool{err: sentinel}, scrub: scrubber}
+	_, err := unchanged.Execute(context.Background(), nil)
+	c.True(errors.Is(err, sentinel), "an untouched failure must come back as the tool's own error")
+	c.Eq("executor failed", err.Error(), "and with its own text")
+
+	changed := scrubbedFailureTool{
+		Tool:  failingProbeTool{err: fmt.Errorf("run failed with ghp_secret_value: %w", sentinel)},
+		scrub: scrubber,
+	}
+	_, err = changed.Execute(context.Background(), nil)
+	c.Require().NotNil(err, "a scrubbed failure is still an error")
+	c.NotStrContains(err.Error(), "ghp_secret_value", "the value must not reach the model")
+	c.StrContains(err.Error(), "[secret:github.token]", "the scrubbed text is the message")
+	c.True(errors.Is(err, sentinel), "the chain still reaches the tool's own error")
+}
+
 // executorsRow is one live executor row for the fake plane.
 func executorsRow(id, owner string) executors.Executor {
 	return executors.Executor{ID: id, OwnerUserID: owner}

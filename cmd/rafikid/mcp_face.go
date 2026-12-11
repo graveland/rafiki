@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -714,6 +713,11 @@ func mcpToolset(opts tools.ToolOpts, logger *slog.Logger) []tools.Tool {
 // FAILURE on this surface is text the daemon itself hands back, and a tool that
 // echoes what it was given would carry a value into the model's context: this
 // is the one place every face tool's failure passes through.
+//
+// It is a text transform, not a rewrite of the failure: an error the scrubber
+// left alone is returned as it came, and one it changed keeps its original in
+// the chain (see scrubbedError), so errors.Is/As still see what the tool
+// returned.
 type scrubbedFailureTool struct {
 	tools.Tool
 	scrub func(string) string
@@ -721,11 +725,27 @@ type scrubbedFailureTool struct {
 
 func (t scrubbedFailureTool) Execute(ctx context.Context, in tools.ToolInput) (tools.ToolResult, error) {
 	res, err := t.Tool.Execute(ctx, in)
-	if err != nil {
-		return res, errors.New(t.scrub(err.Error()))
+	if err == nil {
+		return res, nil
 	}
-	return res, nil
+	text := err.Error()
+	if scrubbed := t.scrub(text); scrubbed != text {
+		return res, &scrubbedError{msg: scrubbed, err: err}
+	}
+	return res, err
 }
+
+// scrubbedError is a tool failure whose text was scrubbed. It reports the
+// scrubbed message (which is all the MCP bridge puts in front of the model)
+// while keeping the tool's own error in the chain, so a caller that inspects
+// the failure still finds what the tool returned.
+type scrubbedError struct {
+	msg string
+	err error
+}
+
+func (e *scrubbedError) Error() string { return e.msg }
+func (e *scrubbedError) Unwrap() error { return e.err }
 
 // withScrubbedFailures wraps every tool so its failure text is scrubbed. A nil
 // scrub returns the set unchanged, which is right for a process with no owner
