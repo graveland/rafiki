@@ -339,6 +339,15 @@ func (r *sendStepRunner) executeSteps(ctx context.Context, plans []ssStepPlan) (
 			return "", nil, connect.NewError(connect.CodeUnavailable,
 				fmt.Errorf("step %d: %s did not run: %v", p.index, p.tool, streamErr))
 		}
+		// This is a raw ConnectClientFor caller, so the pool's own scrubbing
+		// client is not in the path: the executor's text is scrubbed here,
+		// before anything renders it into the message the model reads. The
+		// failure message is output too, and becomes the rendered body below.
+		scrub := scrubForPool(r.pool, p.executorID)
+		text = scrub(text)
+		if failure != nil {
+			failure.Message = scrub(failure.GetMessage())
+		}
 		switch {
 		case failure == nil:
 			outcomes[i] = ssRunOutcome{outcome: "ok", body: text, bytes: len(text)}

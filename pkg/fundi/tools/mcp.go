@@ -155,11 +155,25 @@ func FilterMCPServers(cfg map[string]MCPServerConfig, allowlist string) map[stri
 	return out
 }
 
+// MCPToolOptions carries the per-agent settings ConnectMCP applies to every
+// tool it registers.
+//
+// It is variadic at the call site because the standalone `rafikid fundi`
+// runtime, which has no owner to scrub for, keeps its existing call; at most
+// one value is read.
+type MCPToolOptions struct {
+	// Scrub hides known secret values in a tool result before it reaches the
+	// model. It is applied BEFORE the output policy clips and spills, so a
+	// spilled full output is clean too. Nil means identity.
+	Scrub func(string) string
+}
+
 // ConnectMCP dials every server in cfg (stdio via Command, HTTP via URL),
 // lists each server's tools, and registers each one on r as
 // mcp__<server>__<tool>, with every character outside [a-zA-Z0-9_] in both
 // the server and tool name normalized to underscore (see normalizeMCPName).
-// Tool results are passed through p.Clip before being handed to the model.
+// Tool results are scrubbed with MCPToolOptions.Scrub (when the caller supplies
+// one) and passed through p.Clip before being handed to the model.
 //
 // A server that fails to connect, or whose tool list can't be fetched, is
 // logged and skipped: MCP servers are third-party subprocesses/endpoints and
@@ -191,8 +205,14 @@ func FilterMCPServers(cfg map[string]MCPServerConfig, allowlist string) map[stri
 //
 // dial builds the transport for a via_executor entry and httpFactory the HTTP
 // side of a direct-URL one; either may be nil, and each is consulted only for
-// the entries it owns (see dialMCPServer).
-func ConnectMCP(ctx context.Context, r *Registry, cfg MCPConfig, p OutputPolicy, env []string, dial MCPDialer, httpFactory MCPHTTPFactory) (func(), error) {
+// the entries it owns (see dialMCPServer). toolOpts carries the per-agent
+// scrub function and is absent for a runtime with no owner.
+func ConnectMCP(ctx context.Context, r *Registry, cfg MCPConfig, p OutputPolicy, env []string, dial MCPDialer, httpFactory MCPHTTPFactory, toolOpts ...MCPToolOptions) (func(), error) {
+	var opts MCPToolOptions
+	if len(toolOpts) > 0 {
+		opts = toolOpts[0]
+	}
+
 	var refs []*mcpServerSession
 
 	// registeredNames tracks every mcp__server__tool name registered so far
@@ -224,7 +244,7 @@ func ConnectMCP(ctx context.Context, r *Registry, cfg MCPConfig, p OutputPolicy,
 			return dialMCPServer(ctx, name, sc, env, dial, httpFactory)
 		}}
 
-		if err := registerMCPServerTools(ctx, r, name, ref, p, registeredNames); err != nil {
+		if err := registerMCPServerTools(ctx, r, name, ref, p, registeredNames, opts.Scrub); err != nil {
 			slog.Error("agent/tools: mcp: failed to list tools, skipping server", "server", name, "error", err)
 			ref.close()
 			continue
@@ -699,7 +719,7 @@ func sameMCPOrigin(u, endpoint *url.URL) bool {
 // distinct tools whose names fold to the same mcp__server__tool string — is
 // caught and the later one skipped, rather than silently shadowing the
 // first via Registry.Register's overwrite semantics.
-func registerMCPServerTools(ctx context.Context, r *Registry, serverName string, ref *mcpServerSession, p OutputPolicy, registeredNames map[string]string) error {
+func registerMCPServerTools(ctx context.Context, r *Registry, serverName string, ref *mcpServerSession, p OutputPolicy, registeredNames map[string]string, scrub func(string) string) error {
 	session, _, err := ref.current(ctx)
 	if err != nil {
 		return fmt.Errorf("mcp: listing tools for server %q: %w", serverName, err)
@@ -735,6 +755,7 @@ func registerMCPServerTools(ctx context.Context, r *Registry, serverName string,
 			registeredName: name,
 			p:              p,
 			spillCounter:   &spillCounter,
+			scrub:          scrub,
 		}
 		r.Register(adapter)
 	}
@@ -752,6 +773,9 @@ type mcpAdapter struct {
 	registeredName string
 	p              OutputPolicy
 	spillCounter   *atomic.Int64
+	// scrub hides the owner's secret values in a result the server returned.
+	// Nil is identity: the standalone runtime has no owner to scrub for.
+	scrub func(string) string
 }
 
 func (a *mcpAdapter) Name() string        { return a.name }
@@ -784,12 +808,23 @@ func (a *mcpAdapter) Execute(ctx context.Context, input ToolInput) (ToolResult, 
 	if spillName == "" {
 		spillName = fmt.Sprintf("%s_%d", a.registeredName, a.spillCounter.Add(1))
 	}
-	out := a.p.Clip(text.String(), spillName)
+	// Scrub before the policy clips and spills: the full output is written to a
+	// spill file, and a token in that file is a leak onto this machine's disk.
+	out := a.p.Clip(a.scrubText(text.String()), spillName)
 
 	if res.IsError {
 		return ToolResult{}, fmt.Errorf("mcp: tool %q returned an error: %s", a.toolName, out)
 	}
 	return NewTextResult(out), nil
+}
+
+// scrubText hides the owner's secret values in what the server returned. A nil
+// scrub is identity.
+func (a *mcpAdapter) scrubText(s string) string {
+	if a.scrub == nil {
+		return s
+	}
+	return a.scrub(s)
 }
 
 // rawSchemaJSON marshals an MCP tool's input schema to a JSON blob suitable

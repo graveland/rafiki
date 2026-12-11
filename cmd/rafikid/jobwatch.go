@@ -74,8 +74,12 @@ func (c *Controller) handleJobEvent(ev execpool.JobEvent) {
 	case execpool.JobEventRunning:
 		// A running job is recorded, and — only while replaying — marked as seen
 		// THIS replay, so the ReplayComplete that closes it cannot call it gone.
+		// The command is scrubbed where it is RECORDED, not where it is rendered:
+		// it reaches an inbox row through both the exit notice and the gone
+		// notice, and the executor's own text must not be trusted either way.
+		command := c.scrubChildOutput(ev.Owner)(ev.Command)
 		c.jobRunningMu.Lock()
-		c.jobRunningForLocked(ev.ExecutorID)[ev.Handle] = jobRef{owner: ev.Owner, command: ev.Command}
+		c.jobRunningForLocked(ev.ExecutorID)[ev.Handle] = jobRef{owner: ev.Owner, command: command}
 		if c.isJobReplayingLocked(ev.ExecutorID) {
 			c.jobReplayForLocked(ev.ExecutorID)[ev.Handle] = true
 		}
@@ -97,6 +101,9 @@ func (c *Controller) handleJobEvent(ev execpool.JobEvent) {
 		// The job is no longer running for its owner: recompute after the unlock.
 		c.refreshDisplayState(ev.Owner)
 
+		// The exit notice names the command the executor ran, and that text goes
+		// into the owner's inbox row: scrub it before it is rendered.
+		ev.Command = c.scrubChildOutput(ev.Owner)(ev.Command)
 		c.deliverJobExit(ev)
 
 	case execpool.JobEventReplayComplete:

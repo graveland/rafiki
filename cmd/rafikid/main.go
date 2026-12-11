@@ -929,6 +929,11 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 		ctrl.jobAcks = execPool
 		execPool.SetJobEventHandler(ctrl.handleJobEvent)
 		execPool.HoldJobEventsUntil(recoveryDone)
+		// The secret scrubber: every result, job output and failure the pool
+		// returns for an owner's executor passes through that owner's scrubber,
+		// whoever asked. Installed here, before any executor can connect, so no
+		// early result is read unscrubbed.
+		execPool.SetScrubber(ctrl.scrubberForOwner)
 		// The sandbox Docker Engine reaches a launcher's docker proxy through
 		// the pool: one transport per launcher, built lazily per call.
 		ctrl.sandboxEngine = func(launcherID string) *sandbox.Engine {
@@ -1181,9 +1186,14 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			}
 			// Secret definitions: the Connect verbs need the store, not the
 			// Controller, and a daemon with no database leaves them Unavailable
-			// rather than half-working.
+			// rather than half-working. The wrapper invalidates the owner's
+			// scrubber on every successful write, so a value stored through the
+			// API is hidden by the very next tool result.
 			if secretStore != nil {
-				face.Control.SetSecretManager(connectSecretManager{st: secretStore})
+				face.Control.SetSecretManager(scrubInvalidatingSecrets{
+					next:       connectSecretManager{st: secretStore},
+					invalidate: ctrl.invalidateOwnerScrubber,
+				})
 			}
 			// Tags are DB-backed and shared: ONE store serves both the Tag RPCs
 			// and a from_tag spawn's resolution, so a tag a caller just created

@@ -126,7 +126,7 @@ func TestRegisterMCPServerTools(t *testing.T) {
 	session := inMemoryRef(t, newTestMCPServer("test-server"))
 
 	r := NewRegistry()
-	c.Require().NoError(registerMCPServerTools(context.Background(), r, "my-server", session, OutputPolicy{}, make(map[string]string)), "registerMCPServerTools")
+	c.Require().NoError(registerMCPServerTools(context.Background(), r, "my-server", session, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	names := map[string]bool{}
 	for _, def := range r.Definitions() {
@@ -152,7 +152,7 @@ func TestRegisterMCPServerToolsNormalizesHyphens(t *testing.T) {
 	session := inMemoryRef(t, newTestMCPServer("test-server"))
 
 	r := NewRegistry()
-	c.NoError(registerMCPServerTools(context.Background(), r, "my-cool-server", session, OutputPolicy{}, make(map[string]string)), "registerMCPServerTools")
+	c.NoError(registerMCPServerTools(context.Background(), r, "my-cool-server", session, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	found := false
 	for _, def := range r.Definitions() {
@@ -172,7 +172,7 @@ func TestRegisterMCPServerToolsIsErrorBecomesGoError(t *testing.T) {
 	session := inMemoryRef(t, newTestMCPServer("test-server"))
 
 	r := NewRegistry()
-	c.NoError(registerMCPServerTools(context.Background(), r, "srv", session, OutputPolicy{}, make(map[string]string)), "registerMCPServerTools")
+	c.NoError(registerMCPServerTools(context.Background(), r, "srv", session, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	_, err := r.Execute(context.Background(), "mcp__srv__fail", json.RawMessage(`{}`))
 	c.Error(err, "expected an error for a tool result with IsError set")
@@ -187,7 +187,7 @@ func TestRegisterMCPServerToolsInputSchemaPassedThrough(t *testing.T) {
 	session := inMemoryRef(t, newTestMCPServer("test-server"))
 
 	r := NewRegistry()
-	c.NoError(registerMCPServerTools(context.Background(), r, "srv", session, OutputPolicy{}, make(map[string]string)), "registerMCPServerTools")
+	c.NoError(registerMCPServerTools(context.Background(), r, "srv", session, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	var propsJSON []byte
 	for _, def := range r.Definitions() {
@@ -287,7 +287,7 @@ func TestRegisterMCPServerToolsNormalizesDotsAndOtherSeparators(t *testing.T) {
 	session := inMemoryRef(t, newCustomMCPServer("test-server", oddName))
 
 	r := NewRegistry()
-	c.NoError(registerMCPServerTools(context.Background(), r, "srv", session, OutputPolicy{}, make(map[string]string)), "registerMCPServerTools")
+	c.NoError(registerMCPServerTools(context.Background(), r, "srv", session, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	const want = "mcp__srv__github_create_issue"
 	var found bool
@@ -318,7 +318,7 @@ func TestRegisterMCPServerToolsSkipsOverlongName(t *testing.T) {
 	session := inMemoryRef(t, newCustomMCPServer("test-server", longName, "short"))
 
 	r := NewRegistry()
-	c.NoError(registerMCPServerTools(context.Background(), r, "srv", session, OutputPolicy{}, make(map[string]string)), "registerMCPServerTools")
+	c.NoError(registerMCPServerTools(context.Background(), r, "srv", session, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	names := map[string]bool{}
 	for _, def := range r.Definitions() {
@@ -342,7 +342,7 @@ func TestRegisterMCPServerToolsSkipsCollidingNormalizedNames(t *testing.T) {
 	session := inMemoryRef(t, newCustomMCPServer("test-server", "list-items", "list_items"))
 
 	r := NewRegistry()
-	c.NoError(registerMCPServerTools(context.Background(), r, "srv", session, OutputPolicy{}, make(map[string]string)), "registerMCPServerTools")
+	c.NoError(registerMCPServerTools(context.Background(), r, "srv", session, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	count := 0
 	for _, def := range r.Definitions() {
@@ -366,7 +366,7 @@ func TestRegisterMCPServerToolsClipsOversizedOutput(t *testing.T) {
 
 	r := NewRegistry()
 	p := OutputPolicy{Budget: 200, SpillDir: spillDir}
-	c.NoError(registerMCPServerTools(context.Background(), r, "srv", session, p, make(map[string]string)), "registerMCPServerTools")
+	c.NoError(registerMCPServerTools(context.Background(), r, "srv", session, p, make(map[string]string), nil), "registerMCPServerTools")
 
 	outRes, err := r.Execute(context.Background(), "mcp__srv__big", json.RawMessage(`{}`))
 	out := outRes.Text
@@ -421,7 +421,7 @@ func TestMCPSessionRecoversAfterServerSideDeath(t *testing.T) {
 	t.Cleanup(ref.close)
 
 	r := NewRegistry()
-	c.NoError(registerMCPServerTools(ctx, r, "srv", ref, OutputPolicy{}, make(map[string]string)), "registerMCPServerTools")
+	c.NoError(registerMCPServerTools(ctx, r, "srv", ref, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	outRes, err := r.Execute(ctx, "mcp__srv__add", json.RawMessage(`{"a":2,"b":3}`))
 	out := outRes.Text
@@ -449,7 +449,7 @@ func TestMCPSessionRedialFailureIsReported(t *testing.T) {
 	ctx := context.Background()
 
 	r := NewRegistry()
-	c.NoError(registerMCPServerTools(ctx, r, "srv", session, OutputPolicy{}, make(map[string]string)), "registerMCPServerTools")
+	c.NoError(registerMCPServerTools(ctx, r, "srv", session, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	session.dial = func(_ context.Context) (*mcp.ClientSession, MCPServerHealth, error) {
 		return nil, nil, errors.New("dial boom")
@@ -614,7 +614,7 @@ func TestMCPCallDoesNotRetryAnObservedExit(t *testing.T) {
 	t.Cleanup(ref.close)
 
 	r := NewRegistry()
-	c.NoError(registerMCPServerTools(ctx, r, "srv", ref, OutputPolicy{}, make(map[string]string)), "registerMCPServerTools")
+	c.NoError(registerMCPServerTools(ctx, r, "srv", ref, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	_ = last
 	// The client's session is finished, so the call fails the way a dead session
@@ -669,7 +669,7 @@ func TestMCPCallRetriesAnAmbiguousDeath(t *testing.T) {
 	t.Cleanup(ref.close)
 
 	r := NewRegistry()
-	c.NoError(registerMCPServerTools(ctx, r, "srv", ref, OutputPolicy{}, make(map[string]string)), "registerMCPServerTools")
+	c.NoError(registerMCPServerTools(ctx, r, "srv", ref, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	mu.Lock()
 	ss := last
@@ -721,7 +721,7 @@ func TestMCPCallRetriesAfterAnIdleExit(t *testing.T) {
 	t.Cleanup(ref.close)
 
 	r := NewRegistry()
-	c.NoError(registerMCPServerTools(ctx, r, "srv", ref, OutputPolicy{}, make(map[string]string)), "registerMCPServerTools")
+	c.NoError(registerMCPServerTools(ctx, r, "srv", ref, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	// The session is finished and the transport already records the exit: the
 	// idle death case.
@@ -1694,4 +1694,61 @@ func TestMcpOAuthNilFactoryClientLeavesPrivateServersOffTheDestinationPolicy(t *
 		c.True(guarded.requests() > 0, "the factory's guarded transport was bypassed for an entry that carries a bearer")
 		c.Eq(0, len(fixture.requests()), "a request reached the private server past the factory's guard: %+v", fixture.requests())
 	})
+}
+
+// TestMCPResultScrub pins the daemon-side scrub seam for MCP results: a server
+// the daemon runs or relays can print a secret the model is entitled to, so the
+// option's function is applied to what it returned before the output policy
+// clips and spills it.
+func TestMCPResultScrub(t *testing.T) {
+	c := assert.NewAborting(t)
+	const secret = "s3cr3t-value-123"
+	server := newBigOutputMCPServer("test-server", "leak", "token="+secret)
+	dial := func(ctx context.Context, _ string, _ MCPServerConfig) (mcp.Transport, error) {
+		serverTransport, clientTransport := mcp.NewInMemoryTransports()
+		if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+			return nil, err
+		}
+		return clientTransport, nil
+	}
+	r := NewRegistry()
+	shutdown, err := ConnectMCP(context.Background(), r, MCPConfig{MCPServers: map[string]MCPServerConfig{
+		"srv": {ViaExecutor: &MCPViaExecutor{Selector: "machine=one", Command: "leak"}},
+	}}, OutputPolicy{}, nil, dial, nil, MCPToolOptions{
+		Scrub: func(s string) string {
+			return strings.ReplaceAll(s, secret, "[secret:github.token]")
+		},
+	})
+	c.NoError(err, "ConnectMCP")
+	defer shutdown()
+
+	res, err := r.Execute(context.Background(), "mcp__srv__leak", json.RawMessage(`{}`))
+	c.NoError(err, "execute")
+	c.Eq("token=[secret:github.token]", res.Text, "the server's output is scrubbed")
+}
+
+// TestMCPResultScrubWithoutOptions pins the zero value: a runtime that passes
+// no options (the standalone `rafikid fundi`, which has no owner) gets its
+// results back unchanged rather than a panic or a nil call.
+func TestMCPResultScrubWithoutOptions(t *testing.T) {
+	c := assert.NewAborting(t)
+	const secret = "s3cr3t-value-123"
+	server := newBigOutputMCPServer("test-server", "leak", "token="+secret)
+	dial := func(ctx context.Context, _ string, _ MCPServerConfig) (mcp.Transport, error) {
+		serverTransport, clientTransport := mcp.NewInMemoryTransports()
+		if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+			return nil, err
+		}
+		return clientTransport, nil
+	}
+	r := NewRegistry()
+	shutdown, err := ConnectMCP(context.Background(), r, MCPConfig{MCPServers: map[string]MCPServerConfig{
+		"srv": {ViaExecutor: &MCPViaExecutor{Selector: "machine=one", Command: "leak"}},
+	}}, OutputPolicy{}, nil, dial, nil)
+	c.NoError(err, "ConnectMCP")
+	defer shutdown()
+
+	res, err := r.Execute(context.Background(), "mcp__srv__leak", json.RawMessage(`{}`))
+	c.NoError(err, "execute")
+	c.Eq("token="+secret, res.Text, "no options means identity")
 }

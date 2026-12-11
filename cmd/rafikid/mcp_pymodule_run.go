@@ -67,6 +67,10 @@ func newMCPPyModuleExecutor(pool pymodulePool, snap childstore.Snapshot) (tools.
 		client:      client,
 		callerCwd:   snap.Cwd,
 		workspaceID: snap.Labels["rafiki/workspace"],
+		// A raw ConnectClientFor caller: the pool's scrubbing client is not in
+		// this path, so the run's output is scrubbed here before it reaches the
+		// MCP face's caller.
+		scrub: scrubForPool(pool, executorID),
 	}, true
 }
 
@@ -92,6 +96,10 @@ type mcpPyModuleRunExecutor struct {
 	// it has one. A claude child has none (empty label), so its calls stay on
 	// the root registry and rely entirely on bindCwd for cwd semantics.
 	workspaceID string
+	// scrub hides the owner's secret values in what the run returned. It is
+	// identity when the pool cannot resolve an owner, which is the same rule the
+	// pool applies to an unowned executor.
+	scrub func(string) string
 }
 
 func (e *mcpPyModuleRunExecutor) Run(ctx context.Context, input json.RawMessage) (string, error) {
@@ -124,9 +132,18 @@ func (e *mcpPyModuleRunExecutor) Run(ctx context.Context, input json.RawMessage)
 		return "", fmt.Errorf("pymodule_run: executor stream: %w", err)
 	}
 	if failure != nil {
-		return "", fmt.Errorf("pymodule_run: executor: %s (code %v)", failure.Message, failure.Code)
+		return "", fmt.Errorf("pymodule_run: executor: %s (code %v)", e.scrubText(failure.Message), failure.Code)
 	}
-	return resultText, nil
+	return e.scrubText(resultText), nil
+}
+
+// scrubText hides the owner's secret values. A nil scrub is identity, which is
+// what a proxy built without the pool's scrubber seam gets.
+func (e *mcpPyModuleRunExecutor) scrubText(s string) string {
+	if e.scrub == nil {
+		return s
+	}
+	return e.scrub(s)
 }
 
 // bindCwd makes the input's `cwd` mean the CALLING CHILD's working directory.
