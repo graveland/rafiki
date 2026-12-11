@@ -324,6 +324,16 @@ type ToolOpts struct {
 	// not registered at all.
 	Executor ExecutorClient
 
+	// Secrets, when non-nil, resolves the names a bash call grants into that
+	// call's environment. nil means a call that names secrets is refused: a
+	// command run without the credential the model asked for fails in a way it
+	// reads as a broken tool.
+	//
+	// Supplied by the daemon, bound to ONE child, from RuntimeOptions.Secrets
+	// (a fundi child) or directly (the MCP face). A daemon with no executor
+	// pool leaves it nil, and then there is no bash to use a name anyway.
+	Secrets SecretResolver
+
 	// ClaudeShapedWorkspace, set only for a claude child in rafiki
 	// workspace-tools mode, serves Read/Write/Edit/Bash in Claude Code's shape
 	// and withholds read/write/edit/bash. A model offered both spellings of one

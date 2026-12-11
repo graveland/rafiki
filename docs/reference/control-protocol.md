@@ -2996,6 +2996,41 @@ non-empty set on a claude child in native workspace mode is refused at spawn
 and on resume, because Claude Code's own `Bash`/`Read` never passes through
 rafiki's scrubbing.
 
+#### Using a secret: `bash(secrets)` and `secret_list`
+
+Both spellings of the shell tool (`bash` for a fundi child, the Claude-shaped
+`Bash` on the MCP face) take a `secrets` argument: an array of definition names
+from `secret_list`. `pymodule_run` and `agent_send` steps take none.
+
+For each name the daemon checks the child's own set and every ancestor's, then
+the executor the call will run on, then resolves the definition (or reuses this
+child's cached resolution for that definition version) and sends the values to
+the executor as **that call's environment only** (`ExecuteRequest.env`, see
+[executor-protocol.md](executor-protocol.md) "Execute"). Values never appear in
+argv, are never written to disk by rafiki, and never appear in the tool result:
+the result starts with a header naming what was set,
+`env: GH_TOKEN (github), PGUSER PGPASSWORD (staging-db)`.
+
+Refusals happen before anything runs:
+
+- an unknown name and a name this child may not use answer with ONE text,
+  `unknown secret "<name>"; available: <names this child may use>`, so the error
+  is not an oracle for other names. A child whose namespace cannot be read at
+  all (unknown, ownerless, no live root row, no store) gets the same text with
+  an empty list.
+- a budget-halted child resolves nothing.
+- the executor must serve the child's own owner, and must have reported
+  `callEnv` in `Describe`; an old executor is refused naming it rather than
+  handed values it would silently drop.
+- a `vault` definition is refused on a daemon with no Vault configured, and two
+  definitions mapping the same env name cannot be used in one call.
+
+`secret_list` returns the child's effective set, one line per definition,
+`<name>: <description> [ENV1, ENV2]`, with a `vault (not configured)` marker for
+a definition Plan A cannot resolve, and a sentence when the set is empty. It
+never returns a value, and it declines to materialize for a caller with no
+resolver (a user credential, a child with no executor).
+
 ### Presets (`ListPresets`, `GetPreset`, `PutPreset`, `DeletePreset`)
 
 The four preset verbs manage the daemon's agent presets in

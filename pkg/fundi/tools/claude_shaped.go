@@ -196,6 +196,7 @@ func (ClaudeBashBlueprint) InputSchema() Schema {
 			{Name: "timeout", Type: "number", Description: bashTimeoutDescription},
 			{Name: "description", Type: "string", Description: "A one-line description of what the command does. Not forwarded to the executor."},
 			{Name: "run_in_background", Type: "boolean", Description: "Start the command as a job instead of waiting for it to finish."},
+			secretsArgProperty(),
 		},
 		Required: []string{"command"},
 	}

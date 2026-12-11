@@ -420,7 +420,7 @@ Describe() → { executorId, platform, roots[], concurrency, isolation,
                workspaceMode, tools[], version, selfReportedLabels,
                proxies[], launchKinds[], skillsSync, pymodulesSync,
                sandboxMountRoots[], sandboxRelayDir, sandboxRelayVolume,
-               mcpCommands[] }
+               mcpCommands[], callEnv }
 ```
 
 Unary. Called at startup and periodically to discover the executor's
@@ -455,7 +455,11 @@ someone forgot a flag is the self-report-gates-placement shape the isolation and
 workspace_mode rules exist to forbid — unlike those two fields, which the
 executor does not report at all. `skillsSync` and `pymodulesSync` self-report
 the same way (see their Sync sections): each only narrows whether the daemon
-may push that corpus here, and both default to off.
+may push that corpus here, and both default to off. `callEnv` reports that this
+executor applies `ExecuteRequest.env` (see "Execute"); the daemon refuses to
+send a call's environment to an executor that does not, because an old binary
+silently drops the unknown field and runs the command with whatever ambient
+credential the machine has. A wrong value therefore costs a refused call.
 
 `sandboxMountRoots[]`, `sandboxRelayDir` and `sandboxRelayVolume` self-report
 the launcher's `--sandbox-mount-root` directories and its relay — `--relay-dir`
@@ -495,7 +499,7 @@ polled.
 
 ```
 Execute(callId, tool, inputJSON, timeout, expectMtime, background, workspaceId,
-        autoBackground, owner)
+        autoBackground, owner, env)
   → stream { Output(chunk) | Result(content[], isError, observedMtime)
             | Failed(code, msg) | handle }
 ```
@@ -525,6 +529,17 @@ which answers `command timed out after <d> and was killed`. A job started by
 only STRICTLY exceed `tools.MaxBashTimeout`: `pkg/execpool`'s
 `executorCallTimeout` (`tools.MaxBashTimeout + 30s`) is the enforcement, and the
 default promotion threshold is inside it.
+
+**`env` is one call's extra environment: the values of the secrets that call
+granted.** The daemon resolves the names before it dispatches, and the executor
+applies the map AFTER its own environment filter (the filter exists to keep the
+daemon's database credentials out of tool shells; a granted `PGPASSWORD` is the
+point of the grant), so a granted name wins over the workspace environment. It
+is never written to disk, never logged, and never in argv: the command reads it
+from its own environment, and a background job keeps the environment it starts
+with. Only an executor whose `Describe` reported `callEnv` may be sent one, and
+a call that carries an environment to any other is refused before it is
+dispatched.
 
 **`promoteAfter` overrides the threshold only for auto-background Bash.** The
 MCP face starts a 50 s budget when the POST arrives. On dispatch, the daemon

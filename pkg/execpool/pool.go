@@ -613,6 +613,8 @@ func (p *Pool) serve(conn *upgradeconn.Conn, a admission) {
 		facts:       newProjectFactsClient(httpClient, "http://executor"),
 		inflight:    &inFlight{id: e.ID},
 		ownerUserID: e.OwnerUserID,
+		callEnv:     desc.Msg.GetCallEnv(),
+		executorID:  e.ID,
 	}
 	// Resolved per call, not captured once: a secret written after this
 	// connection was made must still be hidden from its output.
@@ -743,6 +745,33 @@ func (p *Pool) IsEnrolledViaUDS(id string) bool {
 		return false
 	}
 	return lc.network == "unix"
+}
+
+// SupportsCallEnv reports whether executorID's live connection advertised
+// ExecuteRequest.env in its Describe. An executor with no live connection
+// answers false: there is nothing to send the values to.
+func (p *Pool) SupportsCallEnv(executorID string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	lc, ok := p.live[executorID]
+	if !ok {
+		return false
+	}
+	return lc.describe.GetCallEnv()
+}
+
+// OwnerOf returns the user id executorID serves, or "" when it has no live
+// connection or is unowned. It is the secrets path's re-check of what
+// selection already decided: values go only to an executor of the child's own
+// owner.
+func (p *Pool) OwnerOf(executorID string) string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	lc, ok := p.live[executorID]
+	if !ok {
+		return ""
+	}
+	return lc.executor.OwnerUserID
 }
 
 // LiveExecutor carries a connected executor's current state.
@@ -999,6 +1028,9 @@ func (c *workspaceClient) observeDispatch(ctx context.Context) {
 
 func (c *workspaceClient) Execute(ctx context.Context, tool string, input json.RawMessage) (toolmeta.Result, error) {
 	defer c.inflight.enter()()
+	if err := c.callEnvRefusal(ctx); err != nil {
+		return toolmeta.Result{}, err
+	}
 	stream, err := c.inner.Execute(ctx, connect.NewRequest(&executorpb.ExecuteRequest{
 		Tool:           tool,
 		InputJson:      input,
@@ -1007,6 +1039,9 @@ func (c *workspaceClient) Execute(ctx context.Context, tool string, input json.R
 		Owner:          OwnerFrom(ctx),
 		AutoBackground: tool == "bash",
 		PromoteAfter:   promoteAfter(ctx, tool),
+		// The call's granted secret values, applied by the executor AFTER its
+		// own environment filter. Empty for every ordinary call.
+		Env: tools.CallEnvFrom(ctx),
 	}))
 	if err != nil {
 		return toolmeta.Result{}, fmt.Errorf("executor execute: %w: %w", err, ErrDialFailed)
@@ -1038,6 +1073,9 @@ func (c *workspaceClient) Execute(ctx context.Context, tool string, input json.R
 
 func (c *workspaceClient) StartJob(ctx context.Context, command string) (string, error) {
 	defer c.inflight.enter()()
+	if err := c.callEnvRefusal(ctx); err != nil {
+		return "", err
+	}
 	input, _ := json.Marshal(map[string]string{"command": command})
 	stream, err := c.inner.Execute(ctx, connect.NewRequest(&executorpb.ExecuteRequest{
 		Tool:        "bash",
@@ -1045,6 +1083,9 @@ func (c *workspaceClient) StartJob(ctx context.Context, command string) (string,
 		Background:  true,
 		WorkspaceId: c.workspaceID,
 		Owner:       OwnerFrom(ctx),
+		// A job keeps the environment it starts with, so the values travel
+		// with the request that starts it.
+		Env: tools.CallEnvFrom(ctx),
 	}))
 	if err != nil {
 		return "", fmt.Errorf("executor start job: %w: %w", err, ErrDialFailed)
@@ -1351,10 +1392,34 @@ type executorClient struct {
 	// function rather than a *scrub.Scrubber so a value written after the
 	// connection was made is covered by the very next call.
 	scrubLookup func() *scrub.Scrubber
+
+	// callEnv is what this connection's Describe reported about
+	// ExecuteRequest.env. A daemon refuses to send a call's environment to an
+	// executor that does not apply it: an old executor silently drops the
+	// unknown field and runs the command with whatever ambient credential the
+	// machine has, which is the one outcome the secrets path exists to prevent.
+	callEnv bool
+	// executorID names this connection's executor in error text.
+	executorID string
+}
+
+// callEnvRefusal is the error a call that carries environment gets on an
+// executor that did not advertise ExecuteRequest.env support. It is checked on
+// the SAME connection that will carry the request, the way
+// connectClientForProxy checks a provider capability, so a reconnect to an old
+// binary cannot race it.
+func (c *executorClient) callEnvRefusal(ctx context.Context) error {
+	if len(tools.CallEnvFrom(ctx)) == 0 || c.callEnv {
+		return nil
+	}
+	return fmt.Errorf("executor %s does not support secrets; upgrade it", c.executorID)
 }
 
 func (c *executorClient) Execute(ctx context.Context, tool string, input json.RawMessage) (toolmeta.Result, error) {
 	defer c.inflight.enter()()
+	if err := c.callEnvRefusal(ctx); err != nil {
+		return toolmeta.Result{}, err
+	}
 	stream, err := c.inner.Execute(ctx, connect.NewRequest(&executorpb.ExecuteRequest{
 		Tool:           tool,
 		InputJson:      input,
@@ -1362,6 +1427,9 @@ func (c *executorClient) Execute(ctx context.Context, tool string, input json.Ra
 		Owner:          OwnerFrom(ctx),
 		AutoBackground: tool == "bash",
 		PromoteAfter:   promoteAfter(ctx, tool),
+		// The call's granted secret values. Empty for every ordinary call, so
+		// the field is absent from the wire unless a secret was used.
+		Env: tools.CallEnvFrom(ctx),
 	}))
 	if err != nil {
 		return toolmeta.Result{}, fmt.Errorf("executor execute: %w: %w", err, ErrDialFailed)
@@ -1386,12 +1454,18 @@ func (c *executorClient) Execute(ctx context.Context, tool string, input json.Ra
 
 func (c *executorClient) StartJob(ctx context.Context, command string) (string, error) {
 	defer c.inflight.enter()()
+	if err := c.callEnvRefusal(ctx); err != nil {
+		return "", err
+	}
 	input, _ := json.Marshal(map[string]string{"command": command})
 	stream, err := c.inner.Execute(ctx, connect.NewRequest(&executorpb.ExecuteRequest{
 		Tool:       "bash",
 		InputJson:  input,
 		Background: true,
 		Owner:      OwnerFrom(ctx),
+		// A job keeps the environment it starts with, so the values travel
+		// with the request that starts it.
+		Env: tools.CallEnvFrom(ctx),
 	}))
 	if err != nil {
 		return "", fmt.Errorf("executor start job: %w: %w", err, ErrDialFailed)

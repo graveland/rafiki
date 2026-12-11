@@ -422,6 +422,12 @@ type RuntimeOptions struct {
 	// child's routed set unfiltered.
 	ExecutorTools []string
 
+	// Secrets, when non-nil, resolves the names a bash call grants into that
+	// call's environment. Supplied by the daemon, bound to this child; nil
+	// leaves a call that names secrets refused rather than run with no
+	// environment (a daemon with no executor pool has no bash to use one).
+	Secrets tools.SecretResolver
+
 	// InProcessWorkspace marks a process that is its own workspace — the
 	// standalone `rafikid fundi` mode. BuildRuntime satisfies the executor
 	// rule with an in-process ExecutorClient rather than an exemption, so
@@ -916,6 +922,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		Watches:            opts.Watches,
 		Executor:           opts.Executor,
 		ExecutorTools:      tools.ServedSet(opts.ExecutorTools),
+		Secrets:            opts.Secrets,
 		RemoteSkillBody:    opts.RemoteSkillBody,
 		InlineSkillBody:    opts.InlineSkillBody,
 	}

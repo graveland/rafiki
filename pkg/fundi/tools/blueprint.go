@@ -132,7 +132,7 @@ func BindToExecutor(t Tool, opts ToolOpts) (Tool, bool) {
 		if opts.ExecutorTools != nil && !opts.ExecutorTools[t.Name()] {
 			return nil, false
 		}
-		t = &executorProxy{tool: t, client: opts.Executor}
+		t = &executorProxy{tool: t, client: opts.Executor, secrets: opts.Secrets}
 	}
 
 	// Every workspace call may name the executor it runs on. The wrap is
@@ -202,14 +202,36 @@ var routedToolSet = sync.OnceValue(routedSet)
 // executorProxy wraps a Tool so its Execute call is forwarded to an
 // ExecutorClient while the model sees the same definition.
 type executorProxy struct {
-	tool   Tool
-	client ExecutorClient
+	tool    Tool
+	client  ExecutorClient
+	secrets SecretResolver
 }
 
 func (p *executorProxy) Name() string        { return p.tool.Name() }
 func (p *executorProxy) Description() string { return p.tool.Description() }
 func (p *executorProxy) InputSchema() Schema { return p.tool.InputSchema() }
 func (p *executorProxy) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
+	// bash is the one routed tool that takes `secrets`. The names are resolved
+	// HERE, before anything runs: the executor's own bash has no such argument,
+	// and the values must reach it as the call's environment rather than as
+	// text the model could be told about.
+	if p.tool.Name() == "bash" {
+		var header string
+		var err error
+		ctx, input, header, err = resolveCallSecrets(ctx, p.secrets, input)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		result, err := p.forward(ctx, input)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		return prependCallEnvHeader(result, header), nil
+	}
+	return p.forward(ctx, input)
+}
+
+func (p *executorProxy) forward(ctx context.Context, input ToolInput) (ToolResult, error) {
 	result, err := p.client.Execute(ctx, p.tool.Name(), json.RawMessage(input))
 	if err != nil {
 		// Return the ERROR, not the error's text as a successful result.

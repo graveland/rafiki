@@ -68,7 +68,9 @@ const (
 		"full output spilled to a file whose path is named in the result. " +
 		"Each call is a fresh shell that starts in your working directory (named " +
 		"in your environment block): a cd does NOT persist to the next call — " +
-		"chain it within one command (cd X && ...) or use absolute paths."
+		"chain it within one command (cd X && ...) or use absolute paths. " +
+		"secrets names entries from secret_list; each sets its environment " +
+		"variables for this call only."
 
 	// bashTimeoutDescription is the timeout argument's description, shared by
 	// both spellings of the tool so they cannot drift.
@@ -91,6 +93,7 @@ func (BashBlueprint) InputSchema() Schema {
 		Properties: []SchemaProperty{
 			{Name: "command", Type: "string", Description: "Shell command to run via bash -c."},
 			{Name: "timeout", Type: "number", Description: bashTimeoutDescription},
+			secretsArgProperty(),
 		},
 		Required: []string{"command"},
 	}

@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"go.graveland.dev/rafiki/pkg/execpool"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/secrets"
+	"go.graveland.dev/rafiki/pkg/secretsdb"
+)
+
+// secretUnavailable is the one refusal for a child whose secret namespace
+// cannot be read at all: an unknown child, an ownerless child, a child with no
+// live root row, and a daemon with no secret store. It names neither the child
+// nor the reason, because the model has no use for either and the difference
+// is not its business.
+const secretUnavailable = "secrets are not available to this agent"
+
+// secretExecutorPlane is the part of the executor pool the secrets path reads.
+// It is deliberately narrow: the resolver asks who an executor serves and
+// whether it applies a call's environment, and nothing else about the pool.
+type secretExecutorPlane interface {
+	Live() []execpool.LiveExecutor
+	OwnerOf(executorID string) string
+	SupportsCallEnv(executorID string) bool
+}
+
+// secretResolver is the daemon's tools.SecretResolver. It is bound to ONE
+// child at construction, the same rule every other per-child binding follows
+// (the spawner, the parent reporter, the schedule binding): the child id is
+// daemon-stamped and never arrives as a tool argument, so a model cannot name
+// somebody else's namespace.
+type secretResolver struct {
+	c       *Controller
+	childID string
+	plane   secretExecutorPlane
+	// target resolves the executor a call names. nil means the controller's own
+	// resolution through the child's binding, which is the production path; a
+	// test supplies its own so the resolver's rules can be read without a
+	// binder.
+	target func(ctx context.Context, childID, named string) (id, name string, err error)
+}
+
+var _ tools.SecretResolver = (*secretResolver)(nil)
+
+// newSecretResolver binds the daemon's resolver to one child. A nil Controller
+// or a nil pool leaves the resolver refusing rather than panicking: a daemon
+// without an executor pool can never deliver a value, so every call that names
+// a secret must fail there.
+func newSecretResolver(c *Controller, childID string) *secretResolver {
+	return &secretResolver{c: c, childID: childID, plane: c.secretExecutorPlane()}
+}
+
+// secretExecutorPlane returns the pool view the resolver needs, or nil when
+// this daemon has no pool.
+func (c *Controller) secretExecutorPlane() secretExecutorPlane {
+	if c == nil {
+		return nil
+	}
+	if c.execPoolConn != nil {
+		return c.execPoolConn
+	}
+	if p, ok := c.execPool.(secretExecutorPlane); ok {
+		return p
+	}
+	return nil
+}
+
+// Resolve turns the names one bash call named into that call's environment.
+//
+// Every refusal happens BEFORE anything runs: a command that starts with an
+// empty credential fails in a way the model reads as a broken tool rather than
+// as a name it may not use.
+func (r *secretResolver) Resolve(ctx context.Context, executorID string, names []string) (map[string]string, string, error) {
+	names = uniqueSecretNames(names)
+	if len(names) == 0 {
+		return nil, "", nil
+	}
+	child := r.child(ctx)
+	st := r.store()
+	owner, chain, err := r.chain(ctx, child)
+	if err != nil || owner == "" || st == nil {
+		return nil, "", unknownSecretRefusal(names[0], nil)
+	}
+	if root, halted := r.c.budgetHalted(child); halted {
+		return nil, "", fmt.Errorf("this agent is over its budget on %s: no secret is resolved while it is halted; a raised budget lifts this", root)
+	}
+
+	defs, err := st.ListDefinitions(ctx, owner)
+	if err != nil {
+		return nil, "", fmt.Errorf("secrets are not available: %w", err)
+	}
+	live := make(map[string]secrets.Definition, len(defs))
+	versions := make(map[string]int64, len(defs))
+	available := make([]string, 0, len(defs))
+	for _, d := range defs {
+		live[d.Name] = d
+		versions[d.ID] = d.Version
+		if secrets.ChainAllows(chain, d.Name) {
+			available = append(available, d.Name)
+		}
+	}
+	sort.Strings(available)
+
+	// Every call re-reads the live definitions, so an edit reaches the next
+	// call and a tombstone is refused even when a value is cached. The prune
+	// runs BEFORE the name check: a request for a deleted name must still drop
+	// the value cached under it.
+	r.prune(child, versions)
+	wanted := make([]secrets.Definition, 0, len(names))
+	for _, name := range names {
+		d, ok := live[name]
+		if !ok || !secrets.ChainAllows(chain, name) {
+			return nil, "", unknownSecretRefusal(name, available)
+		}
+		wanted = append(wanted, d)
+	}
+
+	execID, execName, err := r.targetExecutor(ctx, child, executorID)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := r.checkExecutor(execID, execName, owner); err != nil {
+		return nil, "", err
+	}
+	for _, d := range wanted {
+		if d.Source == secrets.SourceVault {
+			return nil, "", fmt.Errorf("secret %q uses Vault, which is not configured on this daemon", d.Name)
+		}
+	}
+	if err := secrets.EnvConflicts(wanted); err != nil {
+		return nil, "", fmt.Errorf("cannot use these secrets together: %w", err)
+	}
+
+	env := make(map[string]string, len(wanted))
+	parts := make([]string, 0, len(wanted))
+	for _, d := range wanted {
+		values, err := r.values(ctx, child, owner, d)
+		if err != nil {
+			return nil, "", err
+		}
+		for name, value := range values {
+			env[name] = string(value)
+		}
+		parts = append(parts, strings.Join(envNames(d), " ")+" ("+d.Name+")")
+	}
+	return env, "env: " + strings.Join(parts, ", "), nil
+}
+
+// List returns the definitions this child's chain allows, with the env names
+// each sets. A Vault definition is listed and marked: Plan A cannot resolve it,
+// and hiding it would tell the model a name it can see in the operator's config
+// does not exist.
+func (r *secretResolver) List(ctx context.Context) ([]tools.SecretInfo, error) {
+	child := r.child(ctx)
+	st := r.store()
+	owner, chain, err := r.chain(ctx, child)
+	if err != nil || owner == "" || st == nil {
+		return nil, errors.New(secretUnavailable)
+	}
+	defs, err := st.ListDefinitions(ctx, owner)
+	if err != nil {
+		return nil, fmt.Errorf("secrets are not available: %w", err)
+	}
+	out := make([]tools.SecretInfo, 0, len(defs))
+	for _, d := range defs {
+		if !secrets.ChainAllows(chain, d.Name) {
+			continue
+		}
+		out = append(out, tools.SecretInfo{
+			Name:        d.Name,
+			Description: d.Description,
+			Env:         envNames(d),
+			Vault:       d.Source == secrets.SourceVault,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// checkExecutor re-checks at use time what selection already decided: the
+// executor is connected, serves this child's owner, and applies a call's
+// environment. Selection binds an owned child only to its owner's executors,
+// but a value is worth more than that inference, and an executor that silently
+// drops the field would run the command with whatever ambient credential the
+// machine has.
+func (r *secretResolver) checkExecutor(execID, execName, owner string) error {
+	if execName == "" {
+		execName = execID
+	}
+	if r.plane == nil {
+		return errors.New("secrets are not available: this daemon has no executor pool")
+	}
+	live := false
+	for _, le := range r.plane.Live() {
+		if le.Executor.ID == execID {
+			live = true
+			break
+		}
+	}
+	if !live {
+		return fmt.Errorf("executor %s is not connected; secrets are refused until it reconnects", execName)
+	}
+	if got := r.plane.OwnerOf(execID); got != owner {
+		return fmt.Errorf("executor %s is not owned by this agent's owner, so it cannot receive its secrets", execName)
+	}
+	if !r.plane.SupportsCallEnv(execID) {
+		return fmt.Errorf("executor %s does not support secrets; upgrade it", execName)
+	}
+	return nil
+}
+
+// targetExecutor resolves the executor the call names to the one it will run
+// on, through the child's binding: the same decision the call itself makes, so
+// a refusal here is a refusal the call would get anyway.
+func (r *secretResolver) targetExecutor(ctx context.Context, child, named string) (string, string, error) {
+	if r.target != nil {
+		return r.target(ctx, child, named)
+	}
+	return r.c.resolveCallExecutor(ctx, child, named)
+}
+
+// resolveCallExecutor is the production target resolution. A named executor is
+// resolved through the child's own binding (its display name or its id), and an
+// omitted one through the call's own target, exactly as the following Execute
+// will.
+func (c *Controller) resolveCallExecutor(ctx context.Context, childID, named string) (string, string, error) {
+	be := c.boundExecutorFor(childID)
+	if be == nil {
+		return "", "", errors.New("secrets are not available: this agent has no executor")
+	}
+	if named != "" {
+		if t := tools.ExecutorTargetFrom(ctx); t == nil || t.Requested != named {
+			ctx = tools.WithExecutorTarget(ctx, &tools.ExecutorTarget{Requested: named})
+		}
+	}
+	id, _, err := be.resolve(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	return id, be.binder.DisplayName(id), nil
+}
+
+// chain reads the child's owner and secret chain. Every way it can fail (an
+// unknown child, an ownerless child, no live root row, no lineage source) is
+// one refusal, so the answer is not an oracle for what exists above this
+// agent.
+func (r *secretResolver) chain(ctx context.Context, child string) (string, [][]string, error) {
+	if r.c == nil || child == "" {
+		return "", nil, errors.New(secretUnavailable)
+	}
+	return r.c.secretChain(ctx, child)
+}
+
+func (r *secretResolver) store() *secretsdb.Store {
+	if r.c == nil || r.c.secrets.store == nil {
+		return nil
+	}
+	return r.c.secrets.store
+}
+
+// child is the daemon-stamped id this resolver was built for, falling back to
+// the id a bound executor put on the call. The fallback exists for a caller
+// that reaches Resolve with an already-attributed context (a job exit path);
+// the binding is what a tool call uses.
+func (r *secretResolver) child(ctx context.Context) string {
+	if r.childID != "" {
+		return r.childID
+	}
+	return execpool.OwnerFrom(ctx)
+}
+
+// values returns one definition's env values, from this child's cache when the
+// definition's version is unchanged. The key carries the version, so a moved
+// definition is a different entry rather than a stale one; prune drops the
+// superseded entries on the same call that observes the move.
+func (r *secretResolver) values(ctx context.Context, child, owner string, d secrets.Definition) (map[string][]byte, error) {
+	key := secretResolveKey{ChildID: child, DefinitionID: d.ID, Version: d.Version}
+	c := r.c
+	c.secrets.resolveMu.Lock()
+	if cached, ok := c.secrets.resolved[key]; ok {
+		c.secrets.resolveMu.Unlock()
+		return cached, nil
+	}
+	c.secrets.resolveMu.Unlock()
+
+	values, err := r.store().Values(ctx, owner, d)
+	if err != nil {
+		return nil, fmt.Errorf("secret %q: %w", d.Name, err)
+	}
+	c.secrets.resolveMu.Lock()
+	if c.secrets.resolved == nil {
+		c.secrets.resolved = make(map[secretResolveKey]map[string][]byte, 1)
+	}
+	c.secrets.resolved[key] = values
+	c.secrets.resolveMu.Unlock()
+	return values, nil
+}
+
+// prune drops this child's cached resolutions for a definition whose version
+// moved and for a definition that is gone. versions is every LIVE definition
+// of the owner, so an entry missing from it names a tombstoned row.
+func (r *secretResolver) prune(child string, versions map[string]int64) {
+	c := r.c
+	c.secrets.resolveMu.Lock()
+	defer c.secrets.resolveMu.Unlock()
+	for key := range c.secrets.resolved {
+		if key.ChildID != child {
+			continue
+		}
+		version, live := versions[key.DefinitionID]
+		if !live || version != key.Version {
+			delete(c.secrets.resolved, key)
+		}
+	}
+}
+
+// unknownSecretRefusal is the ONE text for an unknown name and an ungranted
+// one, so the error cannot be used to discover which names exist. The
+// available list is what this child may use, which is what makes the refusal
+// actionable without leaking another agent's namespace.
+func unknownSecretRefusal(name string, available []string) error {
+	list := "none"
+	if len(available) > 0 {
+		list = strings.Join(available, ", ")
+	}
+	return fmt.Errorf("unknown secret %q; available: %s", name, list)
+}
+
+// envNames is a definition's env variable names in the order its fields
+// declare them, which is the order the header prints.
+func envNames(d secrets.Definition) []string {
+	out := make([]string, 0, len(d.Fields))
+	for _, f := range d.Fields {
+		out = append(out, f.Env)
+	}
+	return out
+}
+
+// uniqueSecretNames drops repeats while keeping the request's order, so the
+// header reads in the order the model asked and one repeated name costs one
+// resolve.
+func uniqueSecretNames(names []string) []string {
+	seen := make(map[string]bool, len(names))
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}

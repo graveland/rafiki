@@ -13,8 +13,38 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"go.graveland.dev/rafiki/pkg/execpool"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/inject"
 )
+
+// secretsBashBlueprint wraps one of the face's bash blueprints so the tool it
+// materializes carries the `secrets` argument.
+//
+// The face's Bash does not go through tools.executorProxy: it is a daemon-side
+// translator that calls the executor's own bash itself (claude_shaped.go), so
+// the proxy's secrets handling never sees it. Wrapping the BLUEPRINT rather
+// than the materialized tool keeps the decorator inside the per-call `executor`
+// wrapper tools.BindToExecutor adds, which is what lets the resolver see the
+// executor the call named.
+//
+// A child with no resolver (no executor binding, so no bash either) gets the
+// inner tool unchanged: a schema property that can only fail is worse than an
+// absent one.
+type secretsBashBlueprint struct {
+	tools.Tool
+}
+
+func (b secretsBashBlueprint) Materialize(opts tools.ToolOpts) (tools.Tool, error) {
+	m, ok := b.Tool.(tools.Materializer)
+	if !ok {
+		return b.Tool, nil
+	}
+	inner, err := m.Materialize(opts)
+	if err != nil || inner == nil || opts.Secrets == nil {
+		return inner, err
+	}
+	return tools.WithSecrets(inner, opts.Secrets), nil
+}
 
 const (
 	mcpBashPromoteBudget    = 50 * time.Second

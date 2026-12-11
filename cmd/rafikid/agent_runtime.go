@@ -1033,6 +1033,13 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	}
 
 	ro.Executor = exec
+	// The child's secret resolver, bound to its daemon-stamped id. A nil
+	// resolver (a daemon with no executor pool, so no workspace tier and no
+	// bash to use a name) leaves every call that names a secret refused rather
+	// than run with no environment.
+	if exec != nil {
+		ro.Secrets = newSecretResolver(c, childID)
+	}
 	// Publish this child's native events onto its own bus. childID is the
 	// daemon-stamped id, captured here rather than passed as a parameter to
 	// anything the model can influence.

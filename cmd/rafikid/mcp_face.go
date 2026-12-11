@@ -607,6 +607,12 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 			if snap, ok := ctrl.st.Get(id.ChildID); ok && snap.WorkspaceTools == protocol.WorkspaceToolsRafiki {
 				opts.Executor = be
 				opts.ClaudeShapedWorkspace = true
+				// The child's secret resolver, bound to its daemon-stamped id.
+				// This surface builds its ToolOpts by hand, so it installs the
+				// resolver here; a fundi child gets the same resolver through
+				// RuntimeOptions.Secrets (agent_runtime.go). Either way a bash
+				// call resolves before the command runs.
+				opts.Secrets = newSecretResolver(ctrl, id.ChildID)
 				// What the child's home machine reported serving, so a tool that
 				// machine declines is omitted from the child's tool list rather than
 				// advertised and failing on every call. lsp_* is the case that makes
@@ -793,6 +799,11 @@ var mcpBlueprints = append(append(append([]tools.Tool{
 	// store (getServer's execStore guard), which is a SEPARATE guard from the
 	// recipe table above — a machine's health is not an ability to install one.
 	&tools.ExecutorListBlueprint{},
+	// secret_list answers the child's effective set: the names its own set and
+	// every ancestor's allow, with the env variables each sets and never a
+	// value. It declines for a caller with no resolver (a user credential, a
+	// native-mode child), which is exactly a caller with no bash to use one.
+	&tools.SecretListBlueprint{},
 }, tools.TaskLedgerBlueprints()...), tools.MemoryBlueprints()...), tools.MemoryWatchBlueprints()...)
 
 // mcpWorkspaceBlueprints is the workspace tier a rafiki-mode claude child works
@@ -822,11 +833,15 @@ var mcpWorkspaceBlueprints = []tools.Tool{
 	&tools.ClaudeReadBlueprint{},
 	&tools.ClaudeWriteBlueprint{},
 	&tools.ClaudeEditBlueprint{},
-	&tools.ClaudeBashBlueprint{},
+	// Both bash spellings are wrapped so the tool each materializes carries
+	// the `secrets` argument. The wrapper sits INSIDE the per-call `executor`
+	// wrapper BindToExecutor adds, so the resolver sees the executor the call
+	// named; see mcp_bash.go for why the face cannot use executorProxy.
+	secretsBashBlueprint{Tool: &tools.ClaudeBashBlueprint{}},
 	&tools.ReadBlueprint{},
 	&tools.WriteBlueprint{},
 	&tools.EditBlueprint{},
-	&tools.BashBlueprint{},
+	secretsBashBlueprint{Tool: &tools.BashBlueprint{}},
 	&tools.GlobBlueprint{},
 	&tools.GrepBlueprint{},
 	&tools.LsBlueprint{},

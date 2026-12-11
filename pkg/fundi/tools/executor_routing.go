@@ -216,6 +216,13 @@ var tierByTool = map[string]Tier{
 	"memory_tree":        TierDaemon,
 	"memory_delete":      TierDaemon,
 
+	// Daemon: secret_list reads the daemon's secret definitions for the
+	// caller's effective set. It names definitions and the env variables they
+	// set, never a value, and touches nothing in the workspace; the values it
+	// enables are delivered by the daemon to an executor as one bash call's
+	// environment, not by this tool.
+	"secret_list": TierDaemon,
+
 	// Daemon — the schedule verbs create and read rows in the daemon's
 	// schedule table through the per-child ScheduleManager; nothing in the
 	// workspace is touched, and the child binding lives on the daemon.

@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/execpool"
+	"go.graveland.dev/rafiki/pkg/executors"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/secretbox"
+	"go.graveland.dev/rafiki/pkg/secrets"
+	"go.graveland.dev/rafiki/pkg/secretsdb"
+
+	"github.com/multigres/testkit/assert"
+)
+
+// fakeSecretPlane is the executor pool view the resolver reads: which owner
+// each live executor serves and whether it advertised ExecuteRequest.env.
+type fakeSecretPlane struct {
+	live    map[string]string // executor id -> owner user id
+	callEnv map[string]bool
+}
+
+func (p *fakeSecretPlane) Live() []execpool.LiveExecutor {
+	out := make([]execpool.LiveExecutor, 0, len(p.live))
+	for id, owner := range p.live {
+		out = append(out, execpool.LiveExecutor{Executor: executorsRow(id, owner)})
+	}
+	return out
+}
+
+func (p *fakeSecretPlane) OwnerOf(executorID string) string { return p.live[executorID] }
+
+func (p *fakeSecretPlane) SupportsCallEnv(executorID string) bool { return p.callEnv[executorID] }
+
+// secretResolveFixture is a controller whose one child is c_child, owned by a
+// fresh owner, with the given secret set and a live secrets store over the
+// scratch database. The resolver's executor is e-1 ("laptop"), owned by the
+// child's owner and reporting call_env.
+type secretResolveFixture struct {
+	c     *Controller
+	r     *secretResolver
+	st    *secretsdb.Store
+	owner string
+	plane *fakeSecretPlane
+}
+
+func newSecretResolveFixture(t *testing.T, set []string) *secretResolveFixture {
+	t.Helper()
+	pool := openTestPool(t)
+	box, err := secretbox.New(bytes.Repeat([]byte{0x4a}, 32))
+	assert.NewAborting(t).NoError(err, "secretbox.New")
+	st := secretsdb.New(pool, box)
+	owner := fmt.Sprintf("secret-resolve-%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(),
+			`DELETE FROM conversations.secret_definition WHERE owner = $1`, owner); err != nil {
+			t.Logf("cleanup secret definitions: %v", err)
+		}
+	})
+
+	c := secretTestController(st)
+	insertSecretChild(c, "c_child", "", "c_child", set)
+	assert.NewAborting(t).NoError(c.st.Update("c_child", func(s *childstore.Session) { s.OwnerUserID = owner }),
+		"set the child's owner")
+	c.lineage = &fakeLineageSource{rows: []childstore.LineageRow{{
+		Member: childstore.LineageMember{ChildID: "c_child", SecretSet: set},
+		Labels: map[string]string{childstore.LabelRoot: "c_child"},
+	}}}
+
+	plane := &fakeSecretPlane{
+		live:    map[string]string{"e-1": owner},
+		callEnv: map[string]bool{"e-1": true},
+	}
+	r := newSecretResolver(c, "c_child")
+	r.plane = plane
+	r.target = func(context.Context, string, string) (string, string, error) {
+		return "e-1", "laptop", nil
+	}
+	return &secretResolveFixture{c: c, r: r, st: st, owner: owner, plane: plane}
+}
+
+// putSealedSecret writes one sealed definition of the fixture's owner and its
+// values. Every value is at least 8 bytes, the minimum a scrub:true field may
+// carry.
+func (f *secretResolveFixture) putSealedSecret(t *testing.T, name, description string, fields []secrets.Field, values map[string]string) {
+	t.Helper()
+	ctx := context.Background()
+	_, err := f.st.PutDefinition(ctx, f.owner, secrets.Definition{
+		Name:        name,
+		Description: description,
+		Source:      secrets.SourceRafiki,
+		Fields:      fields,
+	})
+	assert.NewAborting(t).NoError(err, "PutDefinition(%s)", name)
+	for key, value := range values {
+		assert.NewAborting(t).NoError(f.st.PutValue(ctx, f.owner, name, key, []byte(value)),
+			"PutValue(%s.%s)", name, key)
+	}
+}
+
+// TestSecretResolveUnknownAndUngrantedShareOneText pins the anti-oracle rule:
+// a name that does not exist and a name that exists but this agent may not use
+// answer with byte-identical text apart from the name itself.
+func TestSecretResolveUnknownAndUngrantedShareOneText(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, []string{"github"})
+	f.putSealedSecret(t, "github", "GitHub token", []secrets.Field{{Key: "token", Env: "GH_TOKEN", Scrub: true}},
+		map[string]string{"token": "ghp_secret_value"})
+	f.putSealedSecret(t, "npm", "npm token", []secrets.Field{{Key: "token", Env: "NPM_TOKEN", Scrub: true}},
+		map[string]string{"token": "npm_secret_value"})
+
+	ctx := context.Background()
+	_, _, ungranted := f.r.Resolve(ctx, "", []string{"npm"})
+	c.Error(ungranted, "a live definition the child's set does not name must be refused")
+	_, _, unknown := f.r.Resolve(ctx, "", []string{"nope"})
+	c.Error(unknown, "an unknown name must be refused")
+
+	ungrantedText := strings.ReplaceAll(ungranted.Error(), `"npm"`, `"nope"`)
+	c.Eq(ungrantedText, unknown.Error(),
+		"unknown and ungranted must share one text so the error is not an oracle for other names")
+	c.StrContains(unknown.Error(), "available: github", "the refusal lists what this child may use")
+}
+
+// TestSecretResolveAncestorNarrowingRefuses pins the use-time check: a name the
+// child's own set allows is still refused when an ancestor's set does not.
+func TestSecretResolveAncestorNarrowingRefuses(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, []string{"all"})
+	f.putSealedSecret(t, "github", "", []secrets.Field{{Key: "token", Env: "GH_TOKEN", Scrub: true}},
+		map[string]string{"token": "ghp_secret_value"})
+	f.putSealedSecret(t, "npm", "", []secrets.Field{{Key: "token", Env: "NPM_TOKEN", Scrub: true}},
+		map[string]string{"token": "npm_secret_value"})
+	// The ancestor allows github only, so the child's `all` is narrowed by it.
+	f.c.lineage = &fakeLineageSource{rows: []childstore.LineageRow{
+		{Member: childstore.LineageMember{ChildID: "c_root", SecretSet: []string{"github"}},
+			Labels: map[string]string{childstore.LabelRoot: "c_root"}},
+		{Member: childstore.LineageMember{ChildID: "c_child", SecretSet: []string{"all"}},
+			Labels: map[string]string{childstore.LabelParent: "c_root", childstore.LabelRoot: "c_root"}},
+	}}
+	c.NoError(f.c.st.Update("c_child", func(s *childstore.Session) {
+		s.Labels = map[string]string{childstore.LabelParent: "c_root", childstore.LabelRoot: "c_root"}
+	}), "reparent the child under the narrowing ancestor")
+	insertSecretChild(f.c, "c_root", "", "c_root", []string{"github"})
+
+	ctx := context.Background()
+	env, _, err := f.r.Resolve(ctx, "", []string{"github"})
+	c.NoError(err, "the ancestor allows github")
+	c.Eq("ghp_secret_value", env["GH_TOKEN"], "the granted value reaches the call environment")
+
+	_, _, err = f.r.Resolve(ctx, "", []string{"npm"})
+	c.Error(err, "the ancestor's set does not allow npm, so the child's `all` must not widen past it")
+	c.StrContains(err.Error(), `unknown secret "npm"`, "the refusal uses the shared unknown text")
+}
+
+// TestSecretResolveHaltedChildRefused pins that a budget-halted child resolves
+// no new secret, the same rule that stops its agent work.
+func TestSecretResolveHaltedChildRefused(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, []string{"all"})
+	f.putSealedSecret(t, "github", "", []secrets.Field{{Key: "token", Env: "GH_TOKEN", Scrub: true}},
+		map[string]string{"token": "ghp_secret_value"})
+	f.c.breaches.mark("c_child")
+
+	_, _, err := f.r.Resolve(context.Background(), "", []string{"github"})
+	c.Error(err, "a halted child must not resolve a secret")
+	c.StrContains(err.Error(), "over its budget", "the refusal says why")
+}
+
+// TestSecretResolveOtherOwnersExecutorRefused pins the send-time ownership
+// re-check: values go only to an executor of the child's own owner, whatever
+// selection already decided.
+func TestSecretResolveOtherOwnersExecutorRefused(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, []string{"all"})
+	f.putSealedSecret(t, "github", "", []secrets.Field{{Key: "token", Env: "GH_TOKEN", Scrub: true}},
+		map[string]string{"token": "ghp_secret_value"})
+	f.plane.live["e-1"] = "u-somebody-else"
+
+	_, _, err := f.r.Resolve(context.Background(), "", []string{"github"})
+	c.Error(err, "another owner's executor must be refused")
+	c.StrContains(err.Error(), "executor laptop", "the refusal names the executor")
+	c.StrContains(err.Error(), "not owned by this agent's owner", "the refusal says what is wrong")
+}
+
+// TestSecretResolveExecutorWithoutCallEnvRefused pins the capability check: an
+// executor that did not advertise ExecuteRequest.env would silently drop the
+// values and run the command with whatever credential the machine has.
+func TestSecretResolveExecutorWithoutCallEnvRefused(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, []string{"all"})
+	f.putSealedSecret(t, "github", "", []secrets.Field{{Key: "token", Env: "GH_TOKEN", Scrub: true}},
+		map[string]string{"token": "ghp_secret_value"})
+	f.plane.callEnv["e-1"] = false
+
+	_, _, err := f.r.Resolve(context.Background(), "", []string{"github"})
+	c.Error(err, "an executor without call_env must be refused")
+	c.Eq("executor laptop does not support secrets; upgrade it", err.Error(), "the refusal names the executor and the fix")
+}
+
+// TestSecretResolveVaultRefused pins Plan A's boundary: a Vault definition is
+// a valid definition and is still not resolvable on this daemon.
+func TestSecretResolveVaultRefused(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, []string{"all"})
+	_, err := f.st.PutDefinition(context.Background(), f.owner, secrets.Definition{
+		Name:   "staging-db",
+		Source: secrets.SourceVault,
+		Path:   "kv/rafiki/staging-db",
+		Fields: []secrets.Field{{Key: "user", Env: "PGUSER", Scrub: false}},
+	})
+	c.NoError(err, "PutDefinition")
+
+	_, _, err = f.r.Resolve(context.Background(), "", []string{"staging-db"})
+	c.Error(err, "a vault definition must be refused")
+	c.Eq(`secret "staging-db" uses Vault, which is not configured on this daemon`, err.Error())
+}
+
+// TestSecretResolveEnvConflictRefused pins that two definitions mapping the
+// same env name cannot be used in one call: one value would silently win.
+func TestSecretResolveEnvConflictRefused(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, []string{"all"})
+	f.putSealedSecret(t, "github", "", []secrets.Field{{Key: "token", Env: "TOKEN", Scrub: true}},
+		map[string]string{"token": "ghp_secret_value"})
+	f.putSealedSecret(t, "npm", "", []secrets.Field{{Key: "token", Env: "TOKEN", Scrub: true}},
+		map[string]string{"token": "npm_secret_value"})
+
+	_, _, err := f.r.Resolve(context.Background(), "", []string{"github", "npm"})
+	c.Error(err, "two definitions mapping one env name must be refused")
+	c.StrContains(err.Error(), "env TOKEN is mapped by both", "the refusal names the env and both definitions")
+}
+
+// TestSecretResolveHeaderExact pins the result header's shape: env names per
+// definition in request order, each followed by the definition name.
+func TestSecretResolveHeaderExact(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, []string{"all"})
+	f.putSealedSecret(t, "github", "", []secrets.Field{{Key: "token", Env: "GH_TOKEN", Scrub: true}},
+		map[string]string{"token": "ghp_secret_value"})
+	f.putSealedSecret(t, "staging-db", "",
+		[]secrets.Field{{Key: "user", Env: "PGUSER", Scrub: false}, {Key: "password", Env: "PGPASSWORD", Scrub: true}},
+		map[string]string{"user": "rafiki", "password": "pg_secret_value"})
+
+	env, header, err := f.r.Resolve(context.Background(), "", []string{"github", "staging-db"})
+	c.NoError(err)
+	c.Eq("env: GH_TOKEN (github), PGUSER PGPASSWORD (staging-db)", header, "the header names what was set, never a value")
+	c.Eq("ghp_secret_value", env["GH_TOKEN"])
+	c.Eq("rafiki", env["PGUSER"])
+	c.Eq("pg_secret_value", env["PGPASSWORD"])
+	for _, v := range env {
+		c.NotStrContains(header, v, "no value may appear in the header")
+	}
+}
+
+// TestSecretResolveCacheDropsOnVersionBumpAndDelete pins the cache's key and
+// its pruning: a value write moves the version and the next call sees the new
+// value, and a tombstoned definition is refused even though a value is cached.
+func TestSecretResolveCacheDropsOnVersionBumpAndDelete(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, []string{"all"})
+	f.putSealedSecret(t, "github", "", []secrets.Field{{Key: "token", Env: "GH_TOKEN", Scrub: true}},
+		map[string]string{"token": "ghp_secret_value"})
+
+	ctx := context.Background()
+	env, _, err := f.r.Resolve(ctx, "", []string{"github"})
+	c.NoError(err)
+	c.Eq("ghp_secret_value", env["GH_TOKEN"], "first resolve")
+	c.Len(f.c.secrets.resolved, 1, "the resolution is cached per (child, definition, version)")
+
+	// A value write bumps the definition's version, so the next call re-reads.
+	c.NoError(f.st.PutValue(ctx, f.owner, "github", "token", []byte("ghp_rotated_value")))
+	env, _, err = f.r.Resolve(ctx, "", []string{"github"})
+	c.NoError(err)
+	c.Eq("ghp_rotated_value", env["GH_TOKEN"], "a moved version must re-resolve")
+	c.Len(f.c.secrets.resolved, 1, "the superseded entry is dropped, not left beside the new one")
+
+	// A tombstone is refused even with a value cached.
+	c.NoError(f.st.DeleteDefinition(ctx, f.owner, "github"))
+	_, _, err = f.r.Resolve(ctx, "", []string{"github"})
+	c.Error(err, "a deleted definition must be refused")
+	c.StrContains(err.Error(), `unknown secret "github"`)
+	c.Empty(f.c.secrets.resolved, "an entry whose definition is gone is dropped")
+}
+
+// TestSecretResolveUnknownChildSharesTheRefusalText pins the one refusal for a
+// child whose namespace cannot be read at all, and that it names no child.
+func TestSecretResolveUnknownChildSharesTheRefusalText(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, []string{"all"})
+	f.putSealedSecret(t, "github", "", []secrets.Field{{Key: "token", Env: "GH_TOKEN", Scrub: true}},
+		map[string]string{"token": "ghp_secret_value"})
+
+	// No live row, so no owner and no chain: the child id must not reach the text.
+	r := newSecretResolver(f.c, "c_never_existed")
+	r.plane = f.plane
+	r.target = f.r.target
+
+	_, _, err := r.Resolve(context.Background(), "", []string{"github"})
+	c.Error(err, "an unknown child must be refused")
+	c.Eq(`unknown secret "github"; available: none`, err.Error(),
+		"the refusal is the shared unknown text and names no child")
+
+	_, listErr := r.List(context.Background())
+	c.Error(listErr, "List must refuse an unknown child too")
+	c.NotStrContains(listErr.Error(), "c_never_existed", "the refusal names no child")
+}
+
+// TestSecretListFiltersByChain pins secret_list's content: only the names the
+// child's whole chain allows, with their env names, and a Vault definition
+// listed but marked.
+func TestSecretListFiltersByChain(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, []string{"github", "staging-*"})
+	f.putSealedSecret(t, "github", "GitHub token", []secrets.Field{{Key: "token", Env: "GH_TOKEN", Scrub: true}},
+		map[string]string{"token": "ghp_secret_value"})
+	f.putSealedSecret(t, "staging-db", "Staging database",
+		[]secrets.Field{{Key: "user", Env: "PGUSER", Scrub: false}, {Key: "password", Env: "PGPASSWORD", Scrub: true}},
+		map[string]string{"user": "rafiki", "password": "pg_secret_value"})
+	f.putSealedSecret(t, "npm", "npm token", []secrets.Field{{Key: "token", Env: "NPM_TOKEN", Scrub: true}},
+		map[string]string{"token": "npm_secret_value"})
+	_, err := f.st.PutDefinition(context.Background(), f.owner, secrets.Definition{
+		Name:   "staging-vault",
+		Source: secrets.SourceVault,
+		Path:   "kv/rafiki/staging-vault",
+		Fields: []secrets.Field{{Key: "user", Env: "VAULT_USER", Scrub: false}},
+	})
+	c.NoError(err, "PutDefinition(vault)")
+
+	infos, err := f.r.List(context.Background())
+	c.NoError(err)
+	names := make([]string, 0, len(infos))
+	for _, info := range infos {
+		names = append(names, info.Name)
+	}
+	c.EqDiff([]string{"github", "staging-db", "staging-vault"}, names,
+		"only the chain's names, sorted, with the Vault one included")
+
+	byName := map[string]tools.SecretInfo{}
+	for _, info := range infos {
+		byName[info.Name] = info
+	}
+	c.EqDiff([]string{"PGUSER", "PGPASSWORD"}, byName["staging-db"].Env, "env names in field order")
+	c.True(byName["staging-vault"].Vault, "a Vault definition is marked")
+	c.False(byName["github"].Vault, "a sealed definition is not")
+	c.Eq("GitHub token", byName["github"].Description)
+}
+
+// TestMCPFaceBashResolvesSecrets pins the face's wiring: the Claude-shaped
+// Bash declares the argument, a call naming a secret reaches the daemon's
+// resolver (here refused, because the fixture child has no owner), and the
+// executor never runs the command. An ordinary Bash call still reaches it, so
+// the decorator cannot be satisfied by breaking every call.
+func TestMCPFaceBashResolvesSecrets(t *testing.T) {
+	c := assert.NewAborting(t)
+	face, _ := mcpFaceFixture(t)
+	exec := &fakeExec{id: "e-1"}
+	req := mcpWorkspaceChildRequest(t, face, protocol.WorkspaceToolsRafiki, newFakeBinder(exec))
+	cs := mcpConnect(t, face.getServer(req))
+
+	byName := mcpToolsByName(t, cs)
+	bash, ok := byName["Bash"]
+	c.Require().True(ok, "the rafiki-mode child must be served Bash (has %v)", sortedToolNames(byName))
+	c.Contains(sortedToolNames(byName), "secret_list", "the face serves secret_list to a child with a resolver")
+
+	raw, err := json.Marshal(bash.InputSchema)
+	c.NoError(err, "marshal Bash schema")
+	var schema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	c.NoError(json.Unmarshal(raw, &schema))
+	c.HasKey(schema.Properties, "secrets", "Bash must declare the secrets argument")
+
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "Bash",
+		Arguments: map[string]any{"command": "echo hi", "secrets": []string{"github"}},
+	})
+	c.Require().NoError(err, "CallTool")
+	c.True(res.IsError, "an unresolvable secret must fail the call: %v", res)
+	c.StrContains(mcpErrorText(t, res), `unknown secret "github"`, "the daemon's resolver answered, not the executor")
+	c.Eq(0, exec.calls, "nothing may run when the secret cannot be resolved")
+
+	res, err = cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "Bash",
+		Arguments: map[string]any{"command": "echo hi"},
+	})
+	c.Require().NoError(err, "CallTool")
+	c.False(res.IsError, "an ordinary Bash call must still run: %v", res)
+	c.Eq(1, exec.calls, "the ordinary call reached the executor")
+}
+
+// TestSecretResolveFundiChildCarriesTheResolver pins the fundi wiring: a child
+// with an executor gets a resolver bound to its own daemon-stamped id, and a
+// daemon with no executor pool gets none (there is no bash to use a name, so a
+// resolver could only refuse).
+func TestSecretResolveFundiChildCarriesTheResolver(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctrl.execPool = &fakePool{}
+	ctrl.execStore = &fakeExecStore{execs: map[string]executors.Executor{}}
+	req := baseRequest()
+	req.Cwd = ""
+	var warnings []string
+	ro, err := ctrl.agentRuntimeOptionsFor(req, "c1", false, "brent", "", "", "", &warnings)
+	c.NoError(err)
+	c.NotNil(ro.Executor, "a top-level spawn keeps the workspace tier even unbound")
+	c.Require().NotNil(ro.Secrets, "a fundi child with an executor must carry a secret resolver")
+	r, ok := ro.Secrets.(*secretResolver)
+	c.Require().True(ok, "got %T", ro.Secrets)
+	c.Eq("c1", r.childID, "the resolver is bound to the child, never to a tool argument")
+
+	bare := newTestController(t)
+	ro, err = bare.agentRuntimeOptionsFor(req, "c1", false, "brent", "", "", "", &warnings)
+	c.NoError(err)
+	c.Nil(ro.Executor, "no pool means no workspace tier")
+	c.Nil(ro.Secrets, "no pool means no resolver")
+}
+
+// executorsRow is one live executor row for the fake plane.
+func executorsRow(id, owner string) executors.Executor {
+	return executors.Executor{ID: id, OwnerUserID: owner}
+}
