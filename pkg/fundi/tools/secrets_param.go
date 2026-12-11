@@ -55,9 +55,14 @@ type SecretInfo struct {
 // with an empty credential fails in a way the model reads as "the tool is
 // broken" rather than "you may not use that secret".
 type SecretResolver interface {
-	// Resolve returns env for names, for the child in ctx, and the header line
-	// naming what was set. It refuses before anything runs.
-	Resolve(ctx context.Context, executorID string, names []string) (env map[string]string, header string, err error)
+	// Resolve returns env for names, for the child in ctx, the header line
+	// naming what was set, and the owner those values belong to. It refuses
+	// before anything runs.
+	//
+	// owner is what makes the values verifiable at the moment they leave the
+	// daemon: the executor that finally sends them must serve that same user,
+	// and only the resolver knows whose namespace the names resolved in.
+	Resolve(ctx context.Context, executorID string, names []string) (env map[string]string, header string, owner string, err error)
 	// List returns what secret_list shows: name, description, env names.
 	List(ctx context.Context) ([]SecretInfo, error)
 }
@@ -118,11 +123,35 @@ func resolveCallSecrets(ctx context.Context, resolver SecretResolver, input Tool
 		return ctx, input, "", errors.New("bash: secrets are not available to this agent: " +
 			"its tools are not running through the daemon's secret resolver")
 	}
-	env, header, err := resolver.Resolve(ctx, requestedExecutor(ctx), names)
+	env, header, owner, err := resolver.Resolve(ctx, requestedExecutor(ctx), names)
 	if err != nil {
 		return ctx, input, "", err
 	}
-	return WithCallEnv(ctx, env), ToolInput(stripped), header, nil
+	ctx = WithCallEnvOwner(WithCallEnv(ctx, env), owner)
+	return ctx, ToolInput(stripped), header, nil
+}
+
+// callEnvOwnerKey carries the user id the values in CallEnvFrom belong to.
+type callEnvOwnerKey struct{}
+
+// WithCallEnvOwner records whose secret values a call's environment holds. The
+// resolver knows it and the tools layer does not, so it travels beside the
+// environment and is checked at the moment of sending: the executor that
+// carries the values must serve that user, whatever selection decided earlier.
+//
+// It is a no-op for an empty owner, which is a call that resolved no secret.
+func WithCallEnvOwner(ctx context.Context, owner string) context.Context {
+	if owner == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, callEnvOwnerKey{}, owner)
+}
+
+// CallEnvOwnerFrom returns the owner WithCallEnvOwner recorded, or "" when the
+// call carries none.
+func CallEnvOwnerFrom(ctx context.Context) string {
+	owner, _ := ctx.Value(callEnvOwnerKey{}).(string)
+	return owner
 }
 
 // requestedExecutor is the executor the call names, as the model wrote it: an

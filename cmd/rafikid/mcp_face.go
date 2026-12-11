@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -482,6 +483,12 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 		Quota:         quotaReader,
 		Conversations: conversations,
 	}
+	// The owner's scrub set for a tool FAILURE's text, resolved per call so a
+	// value written after this server was built is still hidden. It is the same
+	// wiring a fundi child gets (agent_runtime.go); without it a failure on this
+	// path reaches the model with the owner's values intact, which is the half
+	// of the surface the fundi runtime does not cover.
+	opts.Scrub = ctrl.scrubOwnerFunc(owner.UserID)
 	// The child→parent verbs: a per-child caller reports to its own parent
 	// and stores its own result, through the same hub the Connect Report/
 	// SetResult verbs run — a child credential gets exactly what Connect
@@ -694,10 +701,44 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 // swap that binding.
 func mcpToolset(opts tools.ToolOpts, logger *slog.Logger) []tools.Tool {
 	built := mcpMaterialize(mcpBlueprints, opts, logger, false)
-	if opts.Executor == nil || !opts.ClaudeShapedWorkspace {
-		return built
+	if opts.Executor != nil && opts.ClaudeShapedWorkspace {
+		built = append(built, mcpMaterialize(mcpWorkspaceBlueprints, opts, logger, true)...)
 	}
-	return append(built, mcpMaterialize(mcpWorkspaceBlueprints, opts, logger, true)...)
+	return withScrubbedFailures(built, opts.Scrub)
+}
+
+// scrubbedFailureTool hides the owner's secret values in a tool failure's text.
+//
+// A successful result is scrubbed where it is produced (an executor response by
+// the daemon's executor client, an MCP server's result by pkg/fundi/tools). A
+// FAILURE on this surface is text the daemon itself hands back, and a tool that
+// echoes what it was given would carry a value into the model's context: this
+// is the one place every face tool's failure passes through.
+type scrubbedFailureTool struct {
+	tools.Tool
+	scrub func(string) string
+}
+
+func (t scrubbedFailureTool) Execute(ctx context.Context, in tools.ToolInput) (tools.ToolResult, error) {
+	res, err := t.Tool.Execute(ctx, in)
+	if err != nil {
+		return res, errors.New(t.scrub(err.Error()))
+	}
+	return res, nil
+}
+
+// withScrubbedFailures wraps every tool so its failure text is scrubbed. A nil
+// scrub returns the set unchanged, which is right for a process with no owner
+// to hide anything for.
+func withScrubbedFailures(ts []tools.Tool, scrub func(string) string) []tools.Tool {
+	if scrub == nil {
+		return ts
+	}
+	out := make([]tools.Tool, len(ts))
+	for i, t := range ts {
+		out[i] = scrubbedFailureTool{Tool: t, scrub: scrub}
+	}
+	return out
 }
 
 // mcpMaterialize builds one blueprint list, dropping every tool that declines

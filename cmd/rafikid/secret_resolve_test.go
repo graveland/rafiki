@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secretbox"
 	"go.graveland.dev/rafiki/pkg/secrets"
+	"go.graveland.dev/rafiki/pkg/secrets/scrub"
 	"go.graveland.dev/rafiki/pkg/secretsdb"
 
 	"github.com/multigres/testkit/assert"
@@ -64,7 +67,16 @@ func newSecretResolveFixture(t *testing.T, set []string) *secretResolveFixture {
 	st := secretsdb.New(pool, box)
 	owner := fmt.Sprintf("secret-resolve-%d", time.Now().UnixNano())
 	t.Cleanup(func() {
-		if _, err := pool.Exec(context.Background(),
+		ctx := context.Background()
+		// Values reference their definition without a cascade, so they go first:
+		// the shared scratch database must not accumulate either table.
+		if _, err := pool.Exec(ctx, `
+			DELETE FROM conversations.secret_value v
+			USING conversations.secret_definition d
+			WHERE v.definition_id = d.id AND d.owner = $1`, owner); err != nil {
+			t.Logf("cleanup secret values: %v", err)
+		}
+		if _, err := pool.Exec(ctx,
 			`DELETE FROM conversations.secret_definition WHERE owner = $1`, owner); err != nil {
 			t.Logf("cleanup secret definitions: %v", err)
 		}
@@ -122,9 +134,9 @@ func TestSecretResolveUnknownAndUngrantedShareOneText(t *testing.T) {
 		map[string]string{"token": "npm_secret_value"})
 
 	ctx := context.Background()
-	_, _, ungranted := f.r.Resolve(ctx, "", []string{"npm"})
+	_, _, _, ungranted := f.r.Resolve(ctx, "", []string{"npm"})
 	c.Error(ungranted, "a live definition the child's set does not name must be refused")
-	_, _, unknown := f.r.Resolve(ctx, "", []string{"nope"})
+	_, _, _, unknown := f.r.Resolve(ctx, "", []string{"nope"})
 	c.Error(unknown, "an unknown name must be refused")
 
 	ungrantedText := strings.ReplaceAll(ungranted.Error(), `"npm"`, `"nope"`)
@@ -155,11 +167,11 @@ func TestSecretResolveAncestorNarrowingRefuses(t *testing.T) {
 	insertSecretChild(f.c, "c_root", "", "c_root", []string{"github"})
 
 	ctx := context.Background()
-	env, _, err := f.r.Resolve(ctx, "", []string{"github"})
+	env, _, _, err := f.r.Resolve(ctx, "", []string{"github"})
 	c.NoError(err, "the ancestor allows github")
 	c.Eq("ghp_secret_value", env["GH_TOKEN"], "the granted value reaches the call environment")
 
-	_, _, err = f.r.Resolve(ctx, "", []string{"npm"})
+	_, _, _, err = f.r.Resolve(ctx, "", []string{"npm"})
 	c.Error(err, "the ancestor's set does not allow npm, so the child's `all` must not widen past it")
 	c.StrContains(err.Error(), `unknown secret "npm"`, "the refusal uses the shared unknown text")
 }
@@ -173,7 +185,7 @@ func TestSecretResolveHaltedChildRefused(t *testing.T) {
 		map[string]string{"token": "ghp_secret_value"})
 	f.c.breaches.mark("c_child")
 
-	_, _, err := f.r.Resolve(context.Background(), "", []string{"github"})
+	_, _, _, err := f.r.Resolve(context.Background(), "", []string{"github"})
 	c.Error(err, "a halted child must not resolve a secret")
 	c.StrContains(err.Error(), "over its budget", "the refusal says why")
 }
@@ -188,7 +200,7 @@ func TestSecretResolveOtherOwnersExecutorRefused(t *testing.T) {
 		map[string]string{"token": "ghp_secret_value"})
 	f.plane.live["e-1"] = "u-somebody-else"
 
-	_, _, err := f.r.Resolve(context.Background(), "", []string{"github"})
+	_, _, _, err := f.r.Resolve(context.Background(), "", []string{"github"})
 	c.Error(err, "another owner's executor must be refused")
 	c.StrContains(err.Error(), "executor laptop", "the refusal names the executor")
 	c.StrContains(err.Error(), "not owned by this agent's owner", "the refusal says what is wrong")
@@ -204,7 +216,7 @@ func TestSecretResolveExecutorWithoutCallEnvRefused(t *testing.T) {
 		map[string]string{"token": "ghp_secret_value"})
 	f.plane.callEnv["e-1"] = false
 
-	_, _, err := f.r.Resolve(context.Background(), "", []string{"github"})
+	_, _, _, err := f.r.Resolve(context.Background(), "", []string{"github"})
 	c.Error(err, "an executor without call_env must be refused")
 	c.Eq("executor laptop does not support secrets; upgrade it", err.Error(), "the refusal names the executor and the fix")
 }
@@ -222,7 +234,7 @@ func TestSecretResolveVaultRefused(t *testing.T) {
 	})
 	c.NoError(err, "PutDefinition")
 
-	_, _, err = f.r.Resolve(context.Background(), "", []string{"staging-db"})
+	_, _, _, err = f.r.Resolve(context.Background(), "", []string{"staging-db"})
 	c.Error(err, "a vault definition must be refused")
 	c.Eq(`secret "staging-db" uses Vault, which is not configured on this daemon`, err.Error())
 }
@@ -237,7 +249,7 @@ func TestSecretResolveEnvConflictRefused(t *testing.T) {
 	f.putSealedSecret(t, "npm", "", []secrets.Field{{Key: "token", Env: "TOKEN", Scrub: true}},
 		map[string]string{"token": "npm_secret_value"})
 
-	_, _, err := f.r.Resolve(context.Background(), "", []string{"github", "npm"})
+	_, _, _, err := f.r.Resolve(context.Background(), "", []string{"github", "npm"})
 	c.Error(err, "two definitions mapping one env name must be refused")
 	c.StrContains(err.Error(), "env TOKEN is mapped by both", "the refusal names the env and both definitions")
 }
@@ -253,7 +265,7 @@ func TestSecretResolveHeaderExact(t *testing.T) {
 		[]secrets.Field{{Key: "user", Env: "PGUSER", Scrub: false}, {Key: "password", Env: "PGPASSWORD", Scrub: true}},
 		map[string]string{"user": "rafiki", "password": "pg_secret_value"})
 
-	env, header, err := f.r.Resolve(context.Background(), "", []string{"github", "staging-db"})
+	env, header, _, err := f.r.Resolve(context.Background(), "", []string{"github", "staging-db"})
 	c.NoError(err)
 	c.Eq("env: GH_TOKEN (github), PGUSER PGPASSWORD (staging-db)", header, "the header names what was set, never a value")
 	c.Eq("ghp_secret_value", env["GH_TOKEN"])
@@ -274,24 +286,90 @@ func TestSecretResolveCacheDropsOnVersionBumpAndDelete(t *testing.T) {
 		map[string]string{"token": "ghp_secret_value"})
 
 	ctx := context.Background()
-	env, _, err := f.r.Resolve(ctx, "", []string{"github"})
+	env, _, _, err := f.r.Resolve(ctx, "", []string{"github"})
 	c.NoError(err)
 	c.Eq("ghp_secret_value", env["GH_TOKEN"], "first resolve")
-	c.Len(f.c.secrets.resolved, 1, "the resolution is cached per (child, definition, version)")
+	c.Eq(1, f.r.cache.len(), "the resolution is cached per (child, definition, version)")
 
 	// A value write bumps the definition's version, so the next call re-reads.
 	c.NoError(f.st.PutValue(ctx, f.owner, "github", "token", []byte("ghp_rotated_value")))
-	env, _, err = f.r.Resolve(ctx, "", []string{"github"})
+	env, _, _, err = f.r.Resolve(ctx, "", []string{"github"})
 	c.NoError(err)
 	c.Eq("ghp_rotated_value", env["GH_TOKEN"], "a moved version must re-resolve")
-	c.Len(f.c.secrets.resolved, 1, "the superseded entry is dropped, not left beside the new one")
+	c.Eq(1, f.r.cache.len(), "the superseded entry is dropped, not left beside the new one")
 
 	// A tombstone is refused even with a value cached.
 	c.NoError(f.st.DeleteDefinition(ctx, f.owner, "github"))
-	_, _, err = f.r.Resolve(ctx, "", []string{"github"})
+	_, _, _, err = f.r.Resolve(ctx, "", []string{"github"})
 	c.Error(err, "a deleted definition must be refused")
 	c.StrContains(err.Error(), `unknown secret "github"`)
-	c.Empty(f.c.secrets.resolved, "an entry whose definition is gone is dropped")
+	c.Eq(0, f.r.cache.len(), "an entry whose definition is gone is dropped")
+}
+
+// TestSecretResolveCacheExpiresOnTTL pins the age bound: a cached resolution
+// is reused inside the TTL and re-read once it is older, which is what stops a
+// closed child's plaintext from living in this process forever.
+func TestSecretResolveCacheExpiresOnTTL(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, []string{"all"})
+	f.putSealedSecret(t, "github", "", []secrets.Field{{Key: "token", Env: "GH_TOKEN", Scrub: true}},
+		map[string]string{"token": "ghp_secret_value"})
+
+	now := time.Now()
+	f.r.cache.now = func() time.Time { return now }
+
+	ctx := context.Background()
+	env, _, _, err := f.r.Resolve(ctx, "", []string{"github"})
+	c.NoError(err)
+	c.Eq("ghp_secret_value", env["GH_TOKEN"])
+
+	// Poison the cached values in place: the resolver hands out the cached map,
+	// so a hit is visible as the poisoned value and a re-read as the real one.
+	f.r.cache.mu.Lock()
+	for _, values := range f.r.cache.values {
+		values["GH_TOKEN"] = []byte("poisoned_value")
+	}
+	f.r.cache.mu.Unlock()
+
+	env, _, _, err = f.r.Resolve(ctx, "", []string{"github"})
+	c.NoError(err)
+	c.Eq("poisoned_value", env["GH_TOKEN"], "an entry inside the TTL must be reused")
+
+	now = now.Add(secretValueCacheTTL + time.Second)
+	env, _, _, err = f.r.Resolve(ctx, "", []string{"github"})
+	c.NoError(err)
+	c.Eq("ghp_secret_value", env["GH_TOKEN"], "an entry past the TTL must be re-read from the store")
+	c.Eq(1, f.r.cache.len(), "the expired entry is replaced, not left beside the new one")
+}
+
+// TestSecretValueCacheEvictsTheOldestEntry pins the size bound: a long-lived
+// daemon cannot keep every resolution it ever made, so the oldest entry goes
+// first and the map stays at the cap.
+func TestSecretValueCacheEvictsTheOldestEntry(t *testing.T) {
+	c := assert.NewAborting(t)
+	now := time.Unix(0, 0)
+	cache := &secretValueCache{
+		mu:     &sync.Mutex{},
+		values: make(map[secretResolveKey]map[string][]byte),
+		seen:   make(map[secretResolveKey]time.Time),
+		now:    func() time.Time { return now },
+	}
+	keyFor := func(i int) secretResolveKey {
+		return secretResolveKey{ChildID: fmt.Sprintf("c_%d", i), DefinitionID: "d", Version: 1}
+	}
+	for i := 0; i < secretValueCacheMax; i++ {
+		now = now.Add(time.Second)
+		cache.put(keyFor(i), map[string][]byte{"TOKEN": []byte("value")})
+	}
+	c.Eq(secretValueCacheMax, cache.len(), "the cache fills to the cap")
+
+	now = now.Add(time.Second)
+	cache.put(keyFor(secretValueCacheMax), map[string][]byte{"TOKEN": []byte("value")})
+	c.Eq(secretValueCacheMax, cache.len(), "one more entry must not grow the cache past its cap")
+	_, oldest := cache.get(keyFor(0))
+	c.False(oldest, "the oldest entry is the one evicted")
+	_, newest := cache.get(keyFor(secretValueCacheMax))
+	c.True(newest, "the entry just installed is kept")
 }
 
 // TestSecretResolveUnknownChildSharesTheRefusalText pins the one refusal for a
@@ -307,7 +385,7 @@ func TestSecretResolveUnknownChildSharesTheRefusalText(t *testing.T) {
 	r.plane = f.plane
 	r.target = f.r.target
 
-	_, _, err := r.Resolve(context.Background(), "", []string{"github"})
+	_, _, _, err := r.Resolve(context.Background(), "", []string{"github"})
 	c.Error(err, "an unknown child must be refused")
 	c.Eq(`unknown secret "github"; available: none`, err.Error(),
 		"the refusal is the shared unknown text and names no child")
@@ -425,6 +503,36 @@ func TestSecretResolveFundiChildCarriesTheResolver(t *testing.T) {
 	c.NoError(err)
 	c.Nil(ro.Executor, "no pool means no workspace tier")
 	c.Nil(ro.Secrets, "no pool means no resolver")
+}
+
+// TestMCPFaceToolFailureIsScrubbed pins the face's half of the failure scrub:
+// a tool that fails on this surface hands its text to the model, and the
+// owner's values must not ride along. The executor's own response is scrubbed
+// by the pool; this is the daemon-side failure the fundi runtime covers through
+// Registry.SetScrub and the face needs its own path for.
+func TestMCPFaceToolFailureIsScrubbed(t *testing.T) {
+	c := assert.NewAborting(t)
+	face, _ := mcpFaceFixture(t)
+	ctrl := face.controller()
+	exec := &fakeExec{id: "e-1", errs: []error{errors.New("command failed with ghp_secret_value in its message")}}
+	req := mcpWorkspaceChildRequest(t, face, protocol.WorkspaceToolsRafiki, newFakeBinder(exec))
+	ctrl.secrets.scrubbers = map[string]secretScrubEntry{
+		"u-owner": {
+			scrubber: scrub.New([]scrub.Value{{Name: "github", Field: "token", Value: []byte("ghp_secret_value")}}),
+			builtAt:  time.Now(),
+		},
+	}
+	cs := mcpConnect(t, face.getServer(req))
+
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "Bash",
+		Arguments: map[string]any{"command": "echo hi"},
+	})
+	c.Require().NoError(err, "CallTool")
+	c.True(res.IsError, "the executor's failure must reach the model as an error: %v", res)
+	text := mcpErrorText(t, res)
+	c.NotStrContains(text, "ghp_secret_value", "the owner's value must not reach the model")
+	c.StrContains(text, "[secret:github.token]", "the value is replaced with the scrub marker")
 }
 
 // executorsRow is one live executor row for the fake plane.

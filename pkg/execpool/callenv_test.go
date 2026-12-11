@@ -36,19 +36,26 @@ func (f *callEnvFakeExecutor) Execute(_ context.Context, req *connect.Request[ex
 }
 
 // callEnvClient builds an executorClient over a real Connect transport with the
-// given call_env capability, so the request the fake receives is the one the
-// daemon built.
-func callEnvClient(t *testing.T, callEnv bool, fake *callEnvFakeExecutor) *executorClient {
+// given call_env capability and owner, so the request the fake receives is the
+// one the daemon built.
+func callEnvClient(t *testing.T, callEnv bool, owner string, fake *callEnvFakeExecutor) *executorClient {
 	t.Helper()
 	_, handler := executorpbconnect.NewExecutorServiceHandler(fake)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	return &executorClient{
-		inner:      executorpbconnect.NewExecutorServiceClient(srv.Client(), srv.URL),
-		inflight:   &inFlight{},
-		callEnv:    callEnv,
-		executorID: "e-1",
+		inner:       executorpbconnect.NewExecutorServiceClient(srv.Client(), srv.URL),
+		inflight:    &inFlight{},
+		callEnv:     callEnv,
+		executorID:  "e-1",
+		ownerUserID: owner,
 	}
+}
+
+// secretCtx is a call carrying granted values for owner.
+func secretCtx(owner string) context.Context {
+	return tools.WithCallEnvOwner(
+		tools.WithCallEnv(context.Background(), map[string]string{"GH_TOKEN": "ghp_secret_value"}), owner)
 }
 
 // TestCallEnvReachesTheExecuteRequest pins the wire: a call carrying an
@@ -56,10 +63,9 @@ func callEnvClient(t *testing.T, callEnv bool, fake *callEnvFakeExecutor) *execu
 func TestCallEnvReachesTheExecuteRequest(t *testing.T) {
 	c := assert.NewAborting(t)
 	fake := &callEnvFakeExecutor{}
-	ec := callEnvClient(t, true, fake)
+	ec := callEnvClient(t, true, "u-1", fake)
 
-	ctx := tools.WithCallEnv(context.Background(), map[string]string{"GH_TOKEN": "ghp_secret_value"})
-	_, err := ec.Execute(ctx, "bash", json.RawMessage(`{"command":"echo $GH_TOKEN"}`))
+	_, err := ec.Execute(secretCtx("u-1"), "bash", json.RawMessage(`{"command":"echo $GH_TOKEN"}`))
 	c.NoError(err)
 	c.Eq(1, fake.sent, "the call reached the executor")
 	c.EqDiff(map[string]string{"GH_TOKEN": "ghp_secret_value"}, fake.env, "the environment rides the request")
@@ -70,7 +76,7 @@ func TestCallEnvReachesTheExecuteRequest(t *testing.T) {
 func TestCallEnvAbsentForAnOrdinaryCall(t *testing.T) {
 	c := assert.NewAborting(t)
 	fake := &callEnvFakeExecutor{}
-	ec := callEnvClient(t, true, fake)
+	ec := callEnvClient(t, true, "u-1", fake)
 
 	_, err := ec.Execute(context.Background(), "bash", json.RawMessage(`{"command":"true"}`))
 	c.NoError(err)
@@ -84,9 +90,9 @@ func TestCallEnvAbsentForAnOrdinaryCall(t *testing.T) {
 func TestCallEnvRefusedWithoutTheCapability(t *testing.T) {
 	c := assert.NewAborting(t)
 	fake := &callEnvFakeExecutor{}
-	ec := callEnvClient(t, false, fake)
+	ec := callEnvClient(t, false, "u-1", fake)
 
-	ctx := tools.WithCallEnv(context.Background(), map[string]string{"GH_TOKEN": "ghp_secret_value"})
+	ctx := secretCtx("u-1")
 	_, err := ec.Execute(ctx, "bash", json.RawMessage(`{"command":"true"}`))
 	c.Error(err, "an executor without call_env must be refused")
 	c.StrContains(err.Error(), "does not support secrets; upgrade it", "the refusal names the fix")
@@ -103,10 +109,9 @@ func TestCallEnvRefusedWithoutTheCapability(t *testing.T) {
 func TestCallEnvReachesTheStartJob(t *testing.T) {
 	c := assert.NewAborting(t)
 	fake := &callEnvFakeExecutor{}
-	ec := callEnvClient(t, true, fake)
+	ec := callEnvClient(t, true, "u-1", fake)
 
-	ctx := tools.WithCallEnv(context.Background(), map[string]string{"GH_TOKEN": "ghp_secret_value"})
-	handle, err := ec.StartJob(ctx, "sleep 1")
+	handle, err := ec.StartJob(secretCtx("u-1"), "sleep 1")
 	c.NoError(err)
 	c.Eq("job-1", handle)
 	c.EqDiff(map[string]string{"GH_TOKEN": "ghp_secret_value"}, fake.env, "the job's environment travels with its start request")
@@ -118,10 +123,10 @@ func TestCallEnvReachesTheStartJob(t *testing.T) {
 func TestCallEnvReachesTheWorkspaceExecuteRequest(t *testing.T) {
 	c := assert.NewAborting(t)
 	fake := &callEnvFakeExecutor{}
-	ec := callEnvClient(t, true, fake)
+	ec := callEnvClient(t, true, "u-1", fake)
 	wc := &workspaceClient{executorClient: ec, workspaceID: "ws-1"}
 
-	ctx := tools.WithCallEnv(context.Background(), map[string]string{"GH_TOKEN": "ghp_secret_value"})
+	ctx := secretCtx("u-1")
 	_, err := wc.Execute(ctx, "bash", json.RawMessage(`{"command":"true"}`))
 	c.NoError(err)
 	c.EqDiff(map[string]string{"GH_TOKEN": "ghp_secret_value"}, fake.env)
@@ -137,10 +142,9 @@ func TestCallEnvReachesTheWorkspaceExecuteRequest(t *testing.T) {
 func TestCallEnvRefusedOnTheWorkspaceClient(t *testing.T) {
 	c := assert.NewAborting(t)
 	fake := &callEnvFakeExecutor{}
-	wc := &workspaceClient{executorClient: callEnvClient(t, false, fake), workspaceID: "ws-1"}
+	wc := &workspaceClient{executorClient: callEnvClient(t, false, "u-1", fake), workspaceID: "ws-1"}
 
-	ctx := tools.WithCallEnv(context.Background(), map[string]string{"GH_TOKEN": "ghp_secret_value"})
-	_, err := wc.Execute(ctx, "bash", json.RawMessage(`{"command":"true"}`))
+	_, err := wc.Execute(secretCtx("u-1"), "bash", json.RawMessage(`{"command":"true"}`))
 	c.Error(err)
 	c.Eq(0, fake.sent, "nothing was sent")
 }
@@ -170,10 +174,50 @@ func TestCallEnvPoolCapabilities(t *testing.T) {
 // it names the machine whose binary needs upgrading.
 func TestCallEnvFailureMessageNamesTheExecutor(t *testing.T) {
 	c := assert.NewAborting(t)
-	ec := callEnvClient(t, false, &callEnvFakeExecutor{})
-	ctx := tools.WithCallEnv(context.Background(), map[string]string{"GH_TOKEN": "ghp_secret_value"})
-	_, err := ec.Execute(ctx, "bash", nil)
+	ec := callEnvClient(t, false, "u-1", &callEnvFakeExecutor{})
+	_, err := ec.Execute(secretCtx("u-1"), "bash", nil)
 	c.Error(err)
 	c.True(strings.HasPrefix(err.Error(), "executor e-1 does not support secrets"),
 		"got %q", err.Error())
+}
+
+// TestCallEnvRefusedForAnotherOwnersExecutor pins the send-time ownership check.
+// The resolver verified the executor it resolved, but the binding can choose a
+// different one before the call is dispatched; the values must never land on a
+// machine another user owns, so the connection that actually carries them
+// compares its own owner with the one the call recorded.
+func TestCallEnvRefusedForAnotherOwnersExecutor(t *testing.T) {
+	c := assert.NewAborting(t)
+	fake := &callEnvFakeExecutor{}
+	ec := callEnvClient(t, true, "u-somebody-else", fake)
+
+	_, err := ec.Execute(secretCtx("u-1"), "bash", json.RawMessage(`{"command":"true"}`))
+	c.Error(err, "values for u-1 must not be sent to an executor of another owner")
+	c.StrContains(err.Error(), "executor e-1", "the refusal names the executor")
+	c.StrContains(err.Error(), "not owned by the owner", "the refusal says what is wrong")
+	c.Eq(0, fake.sent, "nothing was sent")
+
+	_, err = ec.StartJob(secretCtx("u-1"), "sleep 1")
+	c.Error(err, "the background path is refused the same way")
+	c.Eq(0, fake.sent, "no job was started")
+
+	wc := &workspaceClient{executorClient: ec, workspaceID: "ws-1"}
+	_, err = wc.Execute(secretCtx("u-1"), "bash", json.RawMessage(`{"command":"true"}`))
+	c.Error(err, "the workspace client is refused the same way")
+	c.Eq(0, fake.sent, "nothing was sent")
+}
+
+// TestCallEnvRefusedWithoutARecordedOwner pins the other half: a call carrying
+// values with no owner cannot be verified against the connection, so it is
+// refused rather than sent on trust.
+func TestCallEnvRefusedWithoutARecordedOwner(t *testing.T) {
+	c := assert.NewAborting(t)
+	fake := &callEnvFakeExecutor{}
+	ec := callEnvClient(t, true, "u-1", fake)
+
+	ctx := tools.WithCallEnv(context.Background(), map[string]string{"GH_TOKEN": "ghp_secret_value"})
+	_, err := ec.Execute(ctx, "bash", json.RawMessage(`{"command":"true"}`))
+	c.Error(err, "values with no owner must not be sent")
+	c.StrContains(err.Error(), "no owner to verify", "the refusal says why")
+	c.Eq(0, fake.sent, "nothing was sent")
 }

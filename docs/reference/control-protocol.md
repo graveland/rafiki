@@ -3021,7 +3021,10 @@ Refusals happen before anything runs:
 - a budget-halted child resolves nothing.
 - the executor must serve the child's own owner, and must have reported
   `callEnv` in `Describe`; an old executor is refused naming it rather than
-  handed values it would silently drop.
+  handed values it would silently drop. The ownership check is repeated by the
+  connection that actually sends the values (the resolver records the owner on
+  the call, `pkg/execpool` compares it with the connection's own), because the
+  binding can choose a different executor between the resolve and the dispatch.
 - a `vault` definition is refused on a daemon with no Vault configured, and two
   definitions mapping the same env name cannot be used in one call.
 

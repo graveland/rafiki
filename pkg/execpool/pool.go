@@ -1403,16 +1403,33 @@ type executorClient struct {
 	executorID string
 }
 
-// callEnvRefusal is the error a call that carries environment gets on an
-// executor that did not advertise ExecuteRequest.env support. It is checked on
-// the SAME connection that will carry the request, the way
-// connectClientForProxy checks a provider capability, so a reconnect to an old
-// binary cannot race it.
+// callEnvRefusal is the check a call that carries a secret environment gets
+// before it is sent: the values must belong to the owner THIS connection
+// serves, and the executor must have advertised ExecuteRequest.env.
+//
+// It runs on the SAME connection that will carry the request, the way
+// connectClientForProxy checks a provider capability. The owner check is the
+// load-bearing half: the resolver verified the executor it resolved at resolve
+// time, but the binding can choose a different one by the time the call is
+// dispatched (a re-bind after a loss, a named target), and the values must
+// never land on a machine another user owns. A call carrying values with no
+// owner recorded is refused too: nothing could verify it, and the only producer
+// of a call environment (the daemon's resolver) always records one.
 func (c *executorClient) callEnvRefusal(ctx context.Context) error {
-	if len(tools.CallEnvFrom(ctx)) == 0 || c.callEnv {
+	if len(tools.CallEnvFrom(ctx)) == 0 {
 		return nil
 	}
-	return fmt.Errorf("executor %s does not support secrets; upgrade it", c.executorID)
+	owner := tools.CallEnvOwnerFrom(ctx)
+	if owner == "" {
+		return fmt.Errorf("refusing to send secret values to executor %s: the call records no owner to verify them against", c.executorID)
+	}
+	if owner != c.ownerUserID {
+		return fmt.Errorf("executor %s is not owned by the owner these secret values belong to; refusing to send them", c.executorID)
+	}
+	if !c.callEnv {
+		return fmt.Errorf("executor %s does not support secrets; upgrade it", c.executorID)
+	}
+	return nil
 }
 
 func (c *executorClient) Execute(ctx context.Context, tool string, input json.RawMessage) (toolmeta.Result, error) {

@@ -539,7 +539,9 @@ is never written to disk, never logged, and never in argv: the command reads it
 from its own environment, and a background job keeps the environment it starts
 with. Only an executor whose `Describe` reported `callEnv` may be sent one, and
 a call that carries an environment to any other is refused before it is
-dispatched.
+dispatched. The same refusal covers ownership: the call records the user its
+values belong to, and a connection serving a different user refuses to send
+them.
 
 **`promoteAfter` overrides the threshold only for auto-background Bash.** The
 MCP face starts a 50 s budget when the POST arrives. On dispatch, the daemon

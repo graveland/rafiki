@@ -18,12 +18,13 @@ import (
 // called with and the environment the call carried, so a test can assert what
 // actually crossed the boundary.
 type secretProbeExecutor struct {
-	tool   string
-	input  string
-	env    map[string]string
-	calls  int
-	result string
-	err    error
+	tool     string
+	input    string
+	env      map[string]string
+	envOwner string
+	calls    int
+	result   string
+	err      error
 }
 
 func (r *secretProbeExecutor) Execute(ctx context.Context, tool string, input json.RawMessage) (toolmeta.Result, error) {
@@ -31,6 +32,7 @@ func (r *secretProbeExecutor) Execute(ctx context.Context, tool string, input js
 	r.tool = tool
 	r.input = string(input)
 	r.env = CallEnvFrom(ctx)
+	r.envOwner = CallEnvOwnerFrom(ctx)
 	if r.err != nil {
 		return toolmeta.Result{}, r.err
 	}
@@ -48,6 +50,7 @@ func (r *secretProbeExecutor) Ping(context.Context) error            { return ni
 type fakeSecretResolver struct {
 	env      map[string]string
 	header   string
+	owner    string
 	err      error
 	names    []string
 	executor string
@@ -56,14 +59,14 @@ type fakeSecretResolver struct {
 	calls    int
 }
 
-func (f *fakeSecretResolver) Resolve(_ context.Context, executorID string, names []string) (map[string]string, string, error) {
+func (f *fakeSecretResolver) Resolve(_ context.Context, executorID string, names []string) (map[string]string, string, string, error) {
 	f.calls++
 	f.executor = executorID
 	f.names = names
 	if f.err != nil {
-		return nil, "", f.err
+		return nil, "", "", f.err
 	}
-	return f.env, f.header, nil
+	return f.env, f.header, f.owner, nil
 }
 
 func (f *fakeSecretResolver) List(context.Context) ([]SecretInfo, error) {
@@ -91,6 +94,7 @@ func TestSecretsParamStripsTheArgumentAndSetsTheEnv(t *testing.T) {
 	resolver := &fakeSecretResolver{
 		env:    map[string]string{"GH_TOKEN": "ghp_secret_value"},
 		header: "env: GH_TOKEN (github)",
+		owner:  "u-owner",
 	}
 	opts := ToolOpts{Cwd: t.TempDir(), Executor: exec, Secrets: resolver}
 	bash := proxiedBash(t, opts)
@@ -102,6 +106,7 @@ func TestSecretsParamStripsTheArgumentAndSetsTheEnv(t *testing.T) {
 	c.NotStrContains(exec.input, "secrets", "the executor must never receive the secrets argument")
 	c.StrContains(exec.input, `"command":"echo $GH_TOKEN"`, "the rest of the input is forwarded")
 	c.EqDiff(map[string]string{"GH_TOKEN": "ghp_secret_value"}, exec.env, "the values ride the call's environment")
+	c.Eq("u-owner", exec.envOwner, "the owner the resolver reported travels with the values, so the sender can verify them")
 	c.EqDiff([]string{"github"}, resolver.names, "the resolver is asked for the names the call named")
 	c.Eq("env: GH_TOKEN (github)\nok", res.Text, "the result starts with the header and a newline")
 }

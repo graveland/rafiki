@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
@@ -40,6 +42,10 @@ type secretResolver struct {
 	c       *Controller
 	childID string
 	plane   secretExecutorPlane
+	// cache holds this daemon's resolved values. It is shared by every
+	// resolver of the same Controller, so a value resolved for one child is
+	// visible only under that child's own key.
+	cache *secretValueCache
 	// target resolves the executor a call names. nil means the controller's own
 	// resolution through the child's binding, which is the production path; a
 	// test supplies its own so the resolver's rules can be read without a
@@ -54,7 +60,11 @@ var _ tools.SecretResolver = (*secretResolver)(nil)
 // without an executor pool can never deliver a value, so every call that names
 // a secret must fail there.
 func newSecretResolver(c *Controller, childID string) *secretResolver {
-	return &secretResolver{c: c, childID: childID, plane: c.secretExecutorPlane()}
+	r := &secretResolver{c: c, childID: childID, plane: c.secretExecutorPlane()}
+	if c != nil {
+		r.cache = c.secretValueCache()
+	}
+	return r
 }
 
 // secretExecutorPlane returns the pool view the resolver needs, or nil when
@@ -77,24 +87,24 @@ func (c *Controller) secretExecutorPlane() secretExecutorPlane {
 // Every refusal happens BEFORE anything runs: a command that starts with an
 // empty credential fails in a way the model reads as a broken tool rather than
 // as a name it may not use.
-func (r *secretResolver) Resolve(ctx context.Context, executorID string, names []string) (map[string]string, string, error) {
+func (r *secretResolver) Resolve(ctx context.Context, executorID string, names []string) (map[string]string, string, string, error) {
 	names = uniqueSecretNames(names)
 	if len(names) == 0 {
-		return nil, "", nil
+		return nil, "", "", nil
 	}
 	child := r.child(ctx)
 	st := r.store()
 	owner, chain, err := r.chain(ctx, child)
 	if err != nil || owner == "" || st == nil {
-		return nil, "", unknownSecretRefusal(names[0], nil)
+		return nil, "", "", unknownSecretRefusal(names[0], nil)
 	}
 	if root, halted := r.c.budgetHalted(child); halted {
-		return nil, "", fmt.Errorf("this agent is over its budget on %s: no secret is resolved while it is halted; a raised budget lifts this", root)
+		return nil, "", "", fmt.Errorf("this agent is over its budget on %s: no secret is resolved while it is halted; a raised budget lifts this", root)
 	}
 
 	defs, err := st.ListDefinitions(ctx, owner)
 	if err != nil {
-		return nil, "", fmt.Errorf("secrets are not available: %w", err)
+		return nil, "", "", fmt.Errorf("secrets are not available: %w", err)
 	}
 	live := make(map[string]secrets.Definition, len(defs))
 	versions := make(map[string]int64, len(defs))
@@ -117,25 +127,25 @@ func (r *secretResolver) Resolve(ctx context.Context, executorID string, names [
 	for _, name := range names {
 		d, ok := live[name]
 		if !ok || !secrets.ChainAllows(chain, name) {
-			return nil, "", unknownSecretRefusal(name, available)
+			return nil, "", "", unknownSecretRefusal(name, available)
 		}
 		wanted = append(wanted, d)
 	}
 
 	execID, execName, err := r.targetExecutor(ctx, child, executorID)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	if err := r.checkExecutor(execID, execName, owner); err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	for _, d := range wanted {
 		if d.Source == secrets.SourceVault {
-			return nil, "", fmt.Errorf("secret %q uses Vault, which is not configured on this daemon", d.Name)
+			return nil, "", "", fmt.Errorf("secret %q uses Vault, which is not configured on this daemon", d.Name)
 		}
 	}
 	if err := secrets.EnvConflicts(wanted); err != nil {
-		return nil, "", fmt.Errorf("cannot use these secrets together: %w", err)
+		return nil, "", "", fmt.Errorf("cannot use these secrets together: %w", err)
 	}
 
 	env := make(map[string]string, len(wanted))
@@ -143,14 +153,14 @@ func (r *secretResolver) Resolve(ctx context.Context, executorID string, names [
 	for _, d := range wanted {
 		values, err := r.values(ctx, child, owner, d)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		for name, value := range values {
 			env[name] = string(value)
 		}
 		parts = append(parts, strings.Join(envNames(d), " ")+" ("+d.Name+")")
 	}
-	return env, "env: " + strings.Join(parts, ", "), nil
+	return env, "env: " + strings.Join(parts, ", "), owner, nil
 }
 
 // List returns the definitions this child's chain allows, with the env names
@@ -277,29 +287,20 @@ func (r *secretResolver) child(ctx context.Context) string {
 }
 
 // values returns one definition's env values, from this child's cache when the
-// definition's version is unchanged. The key carries the version, so a moved
-// definition is a different entry rather than a stale one; prune drops the
-// superseded entries on the same call that observes the move.
+// definition's version is unchanged and the entry is still fresh. The key
+// carries the version, so a moved definition is a different entry rather than a
+// stale one; prune drops the superseded entries on the same call that observes
+// the move.
 func (r *secretResolver) values(ctx context.Context, child, owner string, d secrets.Definition) (map[string][]byte, error) {
 	key := secretResolveKey{ChildID: child, DefinitionID: d.ID, Version: d.Version}
-	c := r.c
-	c.secrets.resolveMu.Lock()
-	if cached, ok := c.secrets.resolved[key]; ok {
-		c.secrets.resolveMu.Unlock()
+	if cached, ok := r.cache.get(key); ok {
 		return cached, nil
 	}
-	c.secrets.resolveMu.Unlock()
-
 	values, err := r.store().Values(ctx, owner, d)
 	if err != nil {
 		return nil, fmt.Errorf("secret %q: %w", d.Name, err)
 	}
-	c.secrets.resolveMu.Lock()
-	if c.secrets.resolved == nil {
-		c.secrets.resolved = make(map[secretResolveKey]map[string][]byte, 1)
-	}
-	c.secrets.resolved[key] = values
-	c.secrets.resolveMu.Unlock()
+	r.cache.put(key, values)
 	return values, nil
 }
 
@@ -307,18 +308,153 @@ func (r *secretResolver) values(ctx context.Context, child, owner string, d secr
 // moved and for a definition that is gone. versions is every LIVE definition
 // of the owner, so an entry missing from it names a tombstoned row.
 func (r *secretResolver) prune(child string, versions map[string]int64) {
-	c := r.c
-	c.secrets.resolveMu.Lock()
-	defer c.secrets.resolveMu.Unlock()
-	for key := range c.secrets.resolved {
+	r.cache.drop(func(key secretResolveKey) bool {
 		if key.ChildID != child {
-			continue
+			return false
 		}
 		version, live := versions[key.DefinitionID]
-		if !live || version != key.Version {
-			delete(c.secrets.resolved, key)
+		return !live || version != key.Version
+	})
+}
+
+// secretValueCacheTTL is how long one resolved definition's values stay usable.
+// It is the backstop for the one thing the version check cannot see: a value
+// written under a definition whose version this daemon never observed (a
+// sibling daemon's write lands in the same row, and this cache is memory). Ten
+// minutes also bounds how long a plaintext a child no longer needs sits in this
+// process, which is what the TTL is really for.
+const secretValueCacheTTL = 10 * time.Minute
+
+// secretValueCacheMax bounds how many resolutions one daemon keeps. A closed
+// child never resolves again, so nothing would ever prune its entries: the cap
+// is what keeps a long-lived daemon's memory bounded no matter how many
+// children resolved a value and then went away. The oldest entry goes first.
+const secretValueCacheMax = 4096
+
+// secretValueCache is the daemon's in-memory cache of resolved definition
+// values, one per Controller.
+//
+// The values live in c.secrets.resolved, under c.secrets.resolveMu, exactly as
+// the secrets state declares them; this type owns the AGE of each entry and the
+// two bounds that age alone cannot express. A bare map of plaintext maps has no
+// way to expire an entry whose child is gone, which is why the timestamps and
+// the cap live here rather than being folded into the map.
+type secretValueCache struct {
+	// mu and values are the controller's own state, borrowed so one lock
+	// guards both maps and the two can never disagree about what is cached.
+	mu     *sync.Mutex
+	values map[secretResolveKey]map[string][]byte
+	seen   map[secretResolveKey]time.Time
+	// now is time.Now except in tests, which need to age an entry without
+	// waiting ten minutes.
+	now func() time.Time
+}
+
+// secretValueCaches holds one cache per Controller. The controller owns the
+// values map, but it has no field for this type (secrets_state.go is shared
+// with another task), so the timestamps are kept beside it, keyed by the
+// controller that owns them. Two controllers in one process therefore never
+// share plaintext.
+//
+// An entry keeps its controller reachable for the process's life. That is the
+// daemon's own lifetime in production (one Controller per daemon), and in a
+// test it is one small empty map per controller built: a bounded cost, paid for
+// the property that a closed child's values are the cache's to expire rather
+// than a goroutine's to remember.
+var secretValueCaches sync.Map // *Controller -> *secretValueCache
+
+func (c *Controller) secretValueCache() *secretValueCache {
+	if v, ok := secretValueCaches.Load(c); ok {
+		return v.(*secretValueCache)
+	}
+	cache := &secretValueCache{
+		mu:     &c.secrets.resolveMu,
+		values: c.secrets.resolved,
+		seen:   make(map[secretResolveKey]time.Time),
+		now:    time.Now,
+	}
+	actual, _ := secretValueCaches.LoadOrStore(c, cache)
+	return actual.(*secretValueCache)
+}
+
+// get returns the values for key when the entry exists and is younger than the
+// TTL. An expired entry is removed, so the next resolve reads the store.
+func (c *secretValueCache) get(key secretResolveKey) (map[string][]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	values, ok := c.values[key]
+	if !ok {
+		return nil, false
+	}
+	at, stamped := c.seen[key]
+	if !stamped || c.now().Sub(at) >= secretValueCacheTTL {
+		delete(c.values, key)
+		delete(c.seen, key)
+		return nil, false
+	}
+	return values, true
+}
+
+// put installs one resolution, evicting the oldest entry first when the cap is
+// reached. An existing key is replaced in place and does not evict.
+func (c *secretValueCache) put(key secretResolveKey, values map[string][]byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.values == nil {
+		// The controller's map is created with its state; this only covers a
+		// controller a test built by hand.
+		c.values = make(map[secretResolveKey]map[string][]byte)
+	}
+	if _, exists := c.values[key]; !exists && len(c.values) >= secretValueCacheMax {
+		c.evictOldestLocked()
+	}
+	c.values[key] = values
+	c.seen[key] = c.now()
+}
+
+// drop removes every entry match selects, keeping the two maps in step.
+func (c *secretValueCache) drop(match func(secretResolveKey) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key := range c.values {
+		if !match(key) {
+			continue
+		}
+		delete(c.values, key)
+		delete(c.seen, key)
+	}
+}
+
+// evictOldestLocked removes the entry with the earliest stamp. Callers hold mu.
+func (c *secretValueCache) evictOldestLocked() {
+	var (
+		oldestKey secretResolveKey
+		oldestAt  time.Time
+		found     bool
+	)
+	for key := range c.values {
+		at, ok := c.seen[key]
+		if ok && (!found || at.Before(oldestAt)) {
+			oldestKey, oldestAt, found = key, at, true
 		}
 	}
+	if !found {
+		// No stamps at all (a cache that never saw a put): drop an arbitrary
+		// entry rather than grow past the cap.
+		for key := range c.values {
+			oldestKey = key
+			break
+		}
+	}
+	delete(c.values, oldestKey)
+	delete(c.seen, oldestKey)
+}
+
+// len is the number of cached resolutions, for tests and diagnostics.
+func (c *secretValueCache) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.values)
 }
 
 // unknownSecretRefusal is the ONE text for an unknown name and an ungranted
