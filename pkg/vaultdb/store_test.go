@@ -757,3 +757,87 @@ func TestVaultDBNilBox(t *testing.T) {
 	_, err = st.ScrubValues(ctx, owner)
 	c.ErrorIs(err, vaultdb.ErrNoKey, "ScrubValues")
 }
+
+// TestVaultDBResolutionAADRejectsRowSubstitution pins the resolution ciphertext's
+// associated data mutation-sensitively: a sealed set is bound to BOTH its owner
+// and its row id, so a database-only copy onto another row fails authentication
+// and never yields the donor's bytes. The two halves are shaped so dropping
+// either component from resolutionAAD makes one of them pass.
+func TestVaultDBResolutionAADRejectsRowSubstitution(t *testing.T) {
+	c := assert.NewCollecting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	box := newBox(t, 0x5a)
+	st := vaultdb.New(pool, box)
+	ownerA := uniqueOwner(t, pool)
+	ownerB := uniqueOwner(t, pool)
+	defs := secretsdb.New(pool, box)
+
+	defA := putDef(t, defs, ownerA, vaultDef("donor", "secret/data/donor", false,
+		secrets.Field{Key: "token", Env: "TOKEN", Scrub: true}))
+	defA2 := putDef(t, defs, ownerA, vaultDef("donor-copy", "secret/data/donor-copy", false,
+		secrets.Field{Key: "token", Env: "TOKEN", Scrub: true}))
+	defB := putDef(t, defs, ownerB, vaultDef("recipient", "secret/data/recipient", false,
+		secrets.Field{Key: "token", Env: "TOKEN", Scrub: true}))
+	childA := newChildID()
+	childB := newChildID()
+	future := time.Now().Add(time.Hour)
+	c.Require().NoError(st.PutToken(ctx, ownerA, childA, "acc-a", "token-a", future), "PutToken A")
+	c.Require().NoError(st.PutToken(ctx, ownerB, childB, "acc-b", "token-b", future), "PutToken B")
+
+	donor, err := st.PutDynamic(ctx, ownerA, childA, defA.ID, 1, "lease-a", future,
+		values(map[string]string{"TOKEN": "donor-secret-value"}), []string{"TOKEN"})
+	c.Require().NoError(err, "PutDynamic donor")
+	sameOwner, err := st.PutDynamic(ctx, ownerA, childA, defA2.ID, 1, "lease-a2", future,
+		values(map[string]string{"TOKEN": "copy-target-value"}), []string{"TOKEN"})
+	c.Require().NoError(err, "PutDynamic same-owner target")
+	recipient, err := st.PutDynamic(ctx, ownerB, childB, defB.ID, 1, "lease-b", future,
+		values(map[string]string{"TOKEN": "recipient-secret-value"}), []string{"TOKEN"})
+	c.Require().NoError(err, "PutDynamic recipient")
+
+	// The ID half: the donor's blob copied onto another row of the SAME owner.
+	// With the id dropped from the AAD this opens and yields the donor value.
+	_, err = pool.Exec(ctx, `
+		UPDATE conversations.vault_resolution AS dst
+		SET sealed = src.sealed, key_id = src.key_id
+		FROM conversations.vault_resolution AS src
+		WHERE dst.id = $1::uuid AND src.id = $2::uuid`, sameOwner, donor)
+	c.Require().NoError(err, "copy the donor blob onto another row id")
+	_, got, _, ok, err := st.ActiveDynamic(ctx, childA, defA2.ID, 1)
+	c.False(ok, "a blob bound to another row id is not returned")
+	c.ErrorIs(err, secretbox.ErrOpen, "the copied blob fails authentication")
+	c.Nil(got, "no donor bytes are returned")
+
+	// The untouched recipient row still opens, so the failure above is the
+	// substitution and not a broken fixture.
+	gotID, gotValues, _, ok, err := st.ActiveDynamic(ctx, childB, defB.ID, 1)
+	c.Require().NoError(err, "ActiveDynamic recipient")
+	c.True(ok, "the untouched recipient row is still active")
+	c.Eq(recipient, gotID, "the recipient is the row written for it")
+	c.Eq("recipient-secret-value", string(gotValues["TOKEN"]), "the recipient keeps its own value")
+
+	// The OWNER half: a substitution that changes which owner the row belongs to,
+	// keeping the id the blob was sealed under. With the owner dropped from the
+	// AAD this opens and yields the donor value.
+	_, err = pool.Exec(ctx,
+		`UPDATE conversations.vault_resolution SET owner = $2 WHERE id = $1::uuid`, donor, ownerB)
+	c.Require().NoError(err, "move the donor row onto another owner")
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(),
+			`DELETE FROM conversations.vault_resolution WHERE id = $1::uuid`, donor)
+	})
+	_, got, _, ok, err = st.ActiveDynamic(ctx, childA, defA.ID, 1)
+	c.False(ok, "a blob bound to another owner is not returned")
+	c.ErrorIs(err, secretbox.ErrOpen, "the re-owned row fails authentication")
+	c.Nil(got, "no donor bytes are returned")
+
+	// ScrubValues reads the same ciphertext under the row's CURRENT owner, so it
+	// must skip the unopenable row and report the failure rather than emit the
+	// donor value.
+	scrubbed, err := st.ScrubValues(ctx, ownerB)
+	c.Require().Error(err, "the re-owned row cannot be opened into the scrub set")
+	c.ErrorIs(err, secretbox.ErrOpen, "the scrub read reports the authentication failure")
+	for _, v := range scrubbed {
+		c.NotEq("donor-secret-value", string(v.Value), "the donor value never enters the scrub set")
+	}
+}

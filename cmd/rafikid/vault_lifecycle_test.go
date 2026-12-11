@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secretbox"
@@ -42,19 +44,20 @@ import (
 type lifecycleVault struct {
 	server *httptest.Server
 
-	mu          sync.Mutex
-	logins      int
-	renews      []string // tokens presented to renew-self
-	leaseRenews []string // lease ids presented to sys/leases/renew
-	revokes     []string // tokens presented to revoke-self
-	ttl         int64
-	renewStatus int
-	leaseStatus int
-	revokeStat  int
-	renewDelay  time.Duration
-	revokeDelay time.Duration
-	inFlight    int
-	maxInFlight int
+	mu              sync.Mutex
+	logins          int
+	renews          []string // tokens presented to renew-self
+	leaseRenews     []string // lease ids presented to sys/leases/renew
+	revokes         []string // tokens presented to revoke-self
+	ttl             int64
+	renewStatus     int
+	leaseStatus     int
+	revokeStat      int
+	renewDelay      time.Duration
+	leaseRenewDelay time.Duration
+	revokeDelay     time.Duration
+	inFlight        int
+	maxInFlight     int
 	// renewStarted receives one value each time a renewal is accepted, so a
 	// test can act while that call is in flight.
 	renewStarted chan struct{}
@@ -127,8 +130,11 @@ func (f *lifecycleVault) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.mu.Lock()
 		f.leaseRenews = append(f.leaseRenews, body.LeaseID)
-		status, ttl := f.leaseStatus, f.ttl
+		status, ttl, delay := f.leaseStatus, f.ttl, f.leaseRenewDelay
 		f.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
 		if status != 0 {
 			fail(status)
 			return
@@ -177,6 +183,14 @@ func (f *lifecycleVault) setRenewDelay(delay time.Duration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.renewDelay = delay
+}
+
+// setLeaseRenewDelay makes every lease renewal take delay, so a test can end it
+// by the call timeout rather than by a refusal.
+func (f *lifecycleVault) setLeaseRenewDelay(delay time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.leaseRenewDelay = delay
 }
 
 // setRevokeDelay makes every token revoke take delay, to make one end-of-use
@@ -800,7 +814,9 @@ func TestVaultLifecycleSkipsAResumeInFlight(t *testing.T) {
 	cleared := f.child(t, protocol.StatusExited, nil)
 	f.putToken(t, cleared, f.now.Add(time.Hour))
 	ck.NoError(f.rt.store.MarkTokenRevoked(t.Context(), cleared), "revoke at exit")
-	f.c.clearVaultRevocationOnResume(t.Context(), cleared)
+	clearedSnap, ok := f.c.st.Get(cleared)
+	ck.True(ok, "read the child snapshot")
+	ck.NoError(f.c.clearVaultRevocationOnResume(t.Context(), clearedSnap), "reopen on resume")
 	ck.True(f.c.spawnClaims.tryClaim(cleared), "hold the resume claim")
 	defer f.c.spawnClaims.release(cleared)
 	f.c.maybeEndVault(cleared)
@@ -1076,7 +1092,9 @@ func TestVaultLifecycleResumeReopensARevokedToken(t *testing.T) {
 	ck.Error(err, "a late resolve on an exited child is refused")
 	ck.StrContains(err.Error(), "revoked", "the refusal names the revocation")
 
-	f.c.clearVaultRevocationOnResume(t.Context(), "c_child")
+	snap, ok := f.c.st.Get("c_child")
+	ck.True(ok, "read the child snapshot")
+	ck.NoError(f.c.clearVaultRevocationOnResume(t.Context(), snap), "reopen on resume")
 	env, _ = f.resolve(t, t.Context(), "app")
 	ck.Eq("pg-secret-value", env["PGPASSWORD"], "a resumed child resolves again")
 	ck.Eq(3, f.fv.loginCount(), "the resumed child logged in with a fresh token")
@@ -1125,6 +1143,238 @@ func TestVaultLifecycleResumePathReopensARevokedToken(t *testing.T) {
 	ck.False(revoked, "the resume reopened the revoked row")
 	ck.True(expires.Before(time.Now().Add(time.Second)),
 		"the reopened row reads as expired, so the next resolve logs in, got %s", expires)
+}
+
+// seedRevokedClaudeChild inserts an exited claude row whose relaunch passes
+// every refusal and then fails at child.Spawn (cwd is not absolute), with its
+// Vault token already revoked at exit. That is the failure the reopen's rollback
+// exists for.
+func seedRevokedClaudeChild(t *testing.T, f *vaultLifecycleFixture, cwd string) string {
+	t.Helper()
+	id := fmt.Sprintf("c_vault_relaunch_%d", vaultLifecycleChildSeq.Add(1))
+	f.c.st.Insert(&childstore.Session{
+		ChildID:     id,
+		Kind:        protocol.KindClaude,
+		Model:       "anthropic/claude-x",
+		Cwd:         cwd,
+		PiBinary:    fakePiBin(t),
+		SessionID:   "session-x",
+		Status:      protocol.StatusExited,
+		StartedAt:   time.Now(),
+		OwnerUserID: f.owner,
+	})
+	t.Cleanup(func() { f.c.st.Delete(id) })
+	f.putToken(t, id, f.now.Add(time.Hour))
+	assert.NewAborting(t).NoError(f.rt.store.MarkTokenRevoked(t.Context(), id), "revoke at exit")
+	return id
+}
+
+// TestVaultLifecycleFailedResumeRestoresTheRevocation pins the resume
+// transition's failure atomicity: the revoked row is reopened only for a launch
+// that can become live, and a launch that fails before activation puts the
+// tombstone back, so a late resolve is still refused.
+func TestVaultLifecycleFailedResumeRestoresTheRevocation(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := seedRevokedClaudeChild(t, f, "not-absolute")
+
+	res, err := f.c.Resume(t.Context(), id, "")
+	ck.Error(err, "the launch fails after the reopen")
+	ck.Eq("", res.ChildID, "a failed resume reports no child")
+	ck.True(f.revoked(t, id), "a failed resume restores the revoked tombstone")
+
+	_, err = f.rt.childToken(t.Context(), secrets.ChildIdentity{Owner: f.owner, ChildID: id})
+	ck.Error(err, "a late resolve may not mint a token after the failed resume")
+	ck.StrContains(err.Error(), "revoked", "the refusal names the revocation")
+}
+
+// TestVaultLifecycleFailedRespawnRestoresTheRevocation is the RespawnChild half
+// of the same transition: a respawn is a relaunch of an exited child, so its
+// reopen must roll back on a launch failure too.
+func TestVaultLifecycleFailedRespawnRestoresTheRevocation(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := seedRevokedClaudeChild(t, f, "not-absolute")
+
+	res, err := f.c.RespawnChild(t.Context(), id, "")
+	ck.Error(err, "the respawn fails after the reopen")
+	ck.Eq("", res.ChildID, "a failed respawn reports no child")
+	ck.True(f.revoked(t, id), "a failed respawn restores the revoked tombstone")
+
+	_, err = f.rt.childToken(t.Context(), secrets.ChildIdentity{Owner: f.owner, ChildID: id})
+	ck.Error(err, "a late resolve may not mint a token after the failed respawn")
+	ck.StrContains(err.Error(), "revoked", "the refusal names the revocation")
+}
+
+// TestVaultLifecycleRelaunchFailsWhenTheReopenFails pins the other half of the
+// committed transition: a store error on the reopen must fail the relaunch, not
+// log and report a running child whose every resolve would then be refused.
+func TestVaultLifecycleRelaunchFailsWhenTheReopenFails(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := seedRevokedClaudeChild(t, f, t.TempDir())
+
+	broken, err := pgxpool.New(t.Context(), "postgres://127.0.0.1:1/rafiki?connect_timeout=1")
+	ck.NoError(err, "build a pool nothing listens on")
+	t.Cleanup(broken.Close)
+	good := f.rt.store
+	f.rt.store = vaultdb.New(broken, nil)
+	defer func() { f.rt.store = good }()
+
+	res, err := f.c.Resume(t.Context(), id, "")
+	ck.Error(err, "a failed reopen fails the relaunch")
+	ck.Eq("", res.ChildID, "no success is reported")
+	ck.StrContains(err.Error(), "reopening", "the error names the reopen")
+	ck.True(f.revoked(t, id), "the row is left revoked")
+
+	_, err = f.c.RespawnChild(t.Context(), id, "")
+	ck.Error(err, "respawn fails the same way")
+	ck.StrContains(err.Error(), "reopening", "the error names the reopen")
+	ck.True(f.revoked(t, id), "the row is left revoked")
+}
+
+// TestVaultLifecycleRelaunchRefusesAForeignRow pins the ownership gate: boot
+// inserts other daemons' live rows into the local store for display, so presence
+// is not ownership. A foreign row's tombstone is neither cleared nor acted on.
+func TestVaultLifecycleRelaunchRefusesAForeignRow(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	f.c.daemonID = "daemon-local"
+	id := seedRevokedClaudeChild(t, f, t.TempDir())
+	ck.NoError(f.c.st.Update(id, func(s *childstore.Session) {
+		s.Labels = map[string]string{"rafiki/daemon": "daemon-other"}
+	}), "mark the row foreign")
+
+	res, err := f.c.Resume(t.Context(), id, "")
+	ck.Error(err, "a row another daemon owns is refused")
+	ck.Eq("", res.ChildID, "no success is reported")
+	var ce *connectapi.ControllerError
+	ck.True(errors.As(err, &ce), "the refusal is a ControllerError, got %v", err)
+	ck.Eq(protocol.ErrNotResumable, ce.Code, "the refusal code")
+	ck.True(f.revoked(t, id), "the foreign row's tombstone is left alone")
+
+	_, err = f.c.RespawnChild(t.Context(), id, "")
+	ck.Error(err, "respawn refuses the same row")
+	ck.True(errors.As(err, &ce), "the respawn refusal is a ControllerError, got %v", err)
+	ck.Eq(protocol.ErrNotResumable, ce.Code, "the respawn refusal code")
+	ck.True(f.revoked(t, id), "the foreign row's tombstone is still left alone")
+}
+
+// TestVaultLifecycleRenewTimeoutStillTombstonesTheToken pins the failure-cleanup
+// context: the common renewal failure is the call timing out, and the tombstone
+// must land anyway, on a detached context, so a later call cannot reuse the row.
+func TestVaultLifecycleRenewTimeoutStillTombstonesTheToken(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := f.child(t, protocol.StatusIdle, nil)
+	f.putToken(t, id, f.now.Add(300*time.Second))
+	f.life.pass(t.Context()) // fix the lifetime baseline
+
+	f.life.callTimeout = 100 * time.Millisecond
+	f.fv.setRenewDelay(time.Second) // far longer than the call timeout
+	genBefore := f.markScrubberCached()
+	f.now = f.now.Add(250 * time.Second)
+	// Only the renewal sweep runs here, not a whole pass: a retry later in the
+	// same pass would mask a cleanup that reused the expired context, and that
+	// is exactly the bug this pins.
+	began := time.Now()
+	budget, cancel := context.WithTimeout(t.Context(), f.life.passBudget)
+	f.life.renewTokens(t.Context(), budget, f.now)
+	cancel()
+	ck.True(time.Since(began) < 900*time.Millisecond,
+		"the renewal ended by the call timeout, took %s", time.Since(began))
+
+	ck.True(f.revoked(t, id), "a renewal that timed out tombstones the row on a fresh context")
+	ck.True(f.scrubGen() > genBefore, "the failure invalidates the owner's scrubber")
+	ck.Eq(0, len(f.life.revokeRetryList()), "the tombstone needed no retry")
+
+	_, err := f.rt.childToken(t.Context(), secrets.ChildIdentity{Owner: f.owner, ChildID: id})
+	ck.Error(err, "a late resolve may not reuse the tombstoned row")
+	ck.StrContains(err.Error(), "revoked", "the refusal names the revocation")
+}
+
+// TestVaultLifecycleRenewTimeoutStillEndsTheLease is the lease half: a lease
+// renewal that ends by its timeout still ends the resolution, and the next
+// resolve writes a NEW row rather than reusing the dead one.
+func TestVaultLifecycleRenewTimeoutStillEndsTheLease(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := f.child(t, protocol.StatusIdle, nil)
+	f.putToken(t, id, f.now.Add(time.Hour))
+	def := secrets.Definition{
+		ID:      uuid.NewString(),
+		Name:    "dyn",
+		Version: 1,
+		Path:    "database/creds/readonly",
+		Fields:  []secrets.Field{{Key: "username", Env: "DB_USER"}},
+	}
+	identity := secrets.ChildIdentity{Owner: f.owner, ChildID: id}
+	_, err := f.rt.resolve(t.Context(), identity, def)
+	ck.NoError(err, "the first resolve writes a lease row")
+	first := f.latestResolution(t, id, def.ID)
+	ck.NotEmpty(first, "the lease row exists")
+	f.life.pass(t.Context()) // fix the lifetime baseline
+
+	f.life.callTimeout = 100 * time.Millisecond
+	f.fv.setLeaseRenewDelay(time.Second)
+	genBefore := f.markScrubberCached()
+	f.now = f.now.Add(250 * time.Second)
+	// Only the lease sweep runs here, so a later retry in the same pass cannot
+	// mask a cleanup that reused the expired context.
+	began := time.Now()
+	budget, cancel := context.WithTimeout(t.Context(), f.life.passBudget)
+	f.life.renewLeases(t.Context(), budget, f.now)
+	cancel()
+	ck.True(time.Since(began) < 900*time.Millisecond,
+		"the lease renewal ended by the call timeout, took %s", time.Since(began))
+
+	ck.True(f.resolutionEnded(t, first), "a lease renewal that timed out still ends the resolution")
+	ck.True(f.scrubGen() > genBefore, "ending it invalidates the owner's scrubber")
+	ck.Eq(0, len(f.life.revokeRetryList()), "the resolution end needed no retry")
+
+	env, err := f.rt.resolve(t.Context(), identity, def)
+	ck.NoError(err, "the next resolve asks Vault again")
+	ck.Eq("db-user", string(env["DB_USER"]), "the second resolve returns a fresh credential")
+	ck.NotEq(first, f.latestResolution(t, id, def.ID),
+		"the second resolve writes a new row instead of reusing the ended one")
+}
+
+// TestVaultLifecycleRenewCleanupRetriesAFailedWrite pins the retry set: when the
+// detached cleanup write fails, a later pass re-runs it instead of leaving a
+// credential Vault stopped renewing usable through its row.
+func TestVaultLifecycleRenewCleanupRetriesAFailedWrite(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := f.child(t, protocol.StatusIdle, nil)
+	f.putToken(t, id, f.now.Add(time.Hour))
+	lease := f.putLease(t, id, "lease-retry", f.now.Add(time.Hour))
+
+	good := f.rt.store
+	f.rt.store = vaultdb.New(f.pool, nil) // no sealing key: every store call fails
+	f.life.endToken(id, f.owner, "test failure")
+	f.life.endLease(vaultdb.LeaseRow{ID: lease, ChildID: id, Owner: f.owner}, "test failure")
+	ck.False(f.revoked(t, id), "the failed tombstone leaves the row untouched")
+	ck.False(f.resolutionEnded(t, lease), "the failed resolution end leaves the row live")
+	ck.Eq(2, len(f.life.revokeRetryList()), "both failed cleanups are queued")
+
+	f.rt.store = good
+	f.life.pass(t.Context())
+	ck.True(f.revoked(t, id), "a later pass retries the token tombstone")
+	ck.True(f.resolutionEnded(t, lease), "a later pass retries the resolution end")
+	ck.Eq(0, len(f.life.revokeRetryList()), "the finished retries leave the set")
+}
+
+// latestResolution reads the newest resolution row of one child and definition,
+// whatever its state, so a test can compare row identities across resolves.
+func (f *vaultLifecycleFixture) latestResolution(t *testing.T, childID, defID string) string {
+	t.Helper()
+	var id string
+	err := f.pool.QueryRow(t.Context(), `
+		SELECT id::text FROM conversations.vault_resolution
+		WHERE child_id = $1 AND definition_id = $2::uuid
+		ORDER BY last_resolved_at DESC, id DESC LIMIT 1`, childID, defID).Scan(&id)
+	assert.NewAborting(t).NoError(err, "read the newest resolution row")
+	return id
 }
 
 // TestVaultWiringConfiguresAndDisablesTheSource pins the daemon wiring: a

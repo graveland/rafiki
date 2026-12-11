@@ -789,11 +789,13 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// check and a later call resolve see the same store.
 	ctrl.SetSecretStore(secretStore)
 	// The Vault secret source: off unless RAFIKI_VAULT_ADDR is set, and never a
-	// boot dependency. A misconfiguration logs one error and leaves the source
-	// disabled while the daemon serves, and nothing here contacts Vault. The
-	// importer it builds is installed on the Connect face below; the runtime and
-	// lifecycle are attached to the Controller here, before loadChildren arms
-	// the recovery revokes.
+	// boot dependency. A missing or locally invalid configuration logs one error
+	// and leaves the source disabled while the daemon serves; construction makes
+	// no network request, but the lifecycle started just below may renew
+	// persisted rows during startup, and an unreachable Vault stays configured and
+	// fails only the operation that needs it. The importer it builds is installed
+	// on the Connect face below; the runtime and lifecycle are attached to the
+	// Controller here, before loadChildren arms the recovery revokes.
 	vaultSource := newVaultWiring(ctrl, pool, credBox, credsWhy, secretStore)
 	if vaultSource != nil {
 		ctrl.vaultLife.start(baseCtx)

@@ -264,8 +264,13 @@ child exactly the policies the operator configured. Nothing in the daemon
 asserts an owner into that login: `owner` comes from the child's STORED row, so
 a model cannot name somebody else's Vault paths.
 
-Vault is contacted only by `rafikid`, and never at boot: a down or misconfigured
-Vault disables the source (one ERROR line names the reason), and the daemon
+Vault is contacted only by `rafikid`. Building the source makes no network
+request and Vault is never a boot dependency, but the asynchronous lifecycle
+starts with the daemon and may renew persisted tokens and leases during
+startup. An unreachable Vault leaves the source CONFIGURED and fails only the
+operation that needs it (a resolve or a renewal); `disabled` means the
+configuration is absent or locally invalid (no address, no sealing key, a bad
+seed or CA file), which logs one ERROR line naming the reason while the daemon
 serves everything else. Turning the source on is setting `vault.addr` (or
 `RAFIKI_VAULT_ADDR`).
 
@@ -395,8 +400,12 @@ be running.
 
 - **Kill** is resumable. If a background job the child started is still running,
   the token keeps renewing until that job's exit; the credential is the job's,
-  not the child process's. A resume reopens a revoked token row and logs in
-  fresh.
+  not the child process's. A relaunch (resume, respawn, auto-resume) reopens a
+  revoked token row and logs in fresh. That reopen is one committed transition
+  shared by Resume and RespawnChild: every refusal runs first, it is gated on
+  `ownsChildRow` under the child's lifecycle claim, a failed reopen fails the
+  relaunch, and a launch that fails before the child is live restores the
+  revoked tombstone.
 - **A job torn down with the workspace** publishes no exit (the executor acks
   its own teardown), so the daemon learns it is gone the next time the executor
   replays its jobs, which is what finally revokes the token.
@@ -413,11 +422,16 @@ be running.
 A failed STORE call (reading the token, marking the row revoked) is logged with
 the child's id and the error, and its work stays in the lifecycle's pending-end
 set, which every pass retries (`keepVaultEndPending`/`retryPendingEnds`,
-`cmd/rafikid/vault_lifecycle.go`). A failed Vault `revoke-self` is different: a
-403 or 404 means Vault no longer knows the token and is the outcome a revoke
-wants, any other failure is logged (child and error, never the token), and the
-row is tombstoned anyway, so it stops renewing and no late resolve can reuse it;
-a token that cannot be revoked expires at its period.
+`cmd/rafikid/vault_lifecycle.go`). A RENEWAL that fails is different: the
+tombstone (or resolution end) runs on its own detached short context, because
+the renewal most often failed BY its context deadline; if that store write fails
+too, the row enters the lifecycle's renewal-cleanup retry set and a later pass
+re-runs exactly that write (`endToken`/`endLease`, `retryRevokeCleanups`). A
+failed Vault `revoke-self` is different again: a 403 or 404 means Vault no
+longer knows the token and is the outcome a revoke wants, any other failure is
+logged (child id and status class, never the token, a lease id or Vault's own
+error text), and the row is tombstoned anyway, so it stops renewing and no late
+resolve can reuse it; a token that cannot be revoked expires at its period.
 
 ### Importing KV entries
 

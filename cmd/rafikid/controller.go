@@ -3767,7 +3767,14 @@ func (c *Controller) resumeInternal(ctx context.Context, childID string, apiKey 
 
 // resumeClaimed is resumeInternal's body for a caller that already holds
 // childID's spawnClaims claim; it does not release it.
-func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey string, autoResume bool) (protocol.SpawnResponseData, error) {
+//
+// The Vault token reopen is the LAST thing before the launch and is rolled back
+// if the launch fails before the child is live: an attempted resume that returns
+// an error is not the successful resume transition the design authorises, and
+// reopening early (or on a candidate that is then refused) would remove the
+// tombstone that keeps a late resolve from minting a credential for a dead
+// child. See reopenVaultForRelaunch.
+func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey string, autoResume bool) (res protocol.SpawnResponseData, retErr error) {
 	snap, ok := c.st.Get(childID)
 	if !ok {
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
@@ -3789,13 +3796,6 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 			Message: "child is not exited (status: " + string(snap.Status) + ")",
 		}
 	}
-	// A resume is the one transition that reopens a revoked Vault token row:
-	// the child's use of the owner's secrets ended when it exited, and a
-	// resumed child is a new use that logs in again with a fresh token. A late
-	// resolve on the still-exited child is refused, because nothing else clears
-	// the revocation.
-	c.clearVaultRevocationOnResume(ctx, childID)
-
 	if err := c.checkRelaunchOpen(ctx, childID); err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
@@ -3941,6 +3941,15 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		spec.Argv = nil
 	}
 
+	// Every pure validation and refusal has run above this line. Reopen the
+	// revoked token row now, immediately before the launch, and roll it back if
+	// the launch fails before activateLiveChild makes the child live.
+	relaunch, err := c.reopenVaultForRelaunch(ctx, snap)
+	if err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
+	defer relaunch.rollbackOnFailure(&retErr)
+
 	ch, err := child.Spawn(ctx, spec)
 	if err != nil {
 		if claudeGen != 0 {
@@ -3984,11 +3993,15 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	// old exited entry, builds the full Session from snap with Resume's
 	// session-continuity values, inserts it,
 	// adds to cm, persists, announces the spawn, starts monitorChild.
-	res, err := c.activateLiveChild(childID, ch, bin, protocol.SpawnRequest{}, &snap,
+	res, err = c.activateLiveChild(childID, ch, bin, protocol.SpawnRequest{}, &snap,
 		snap.NoSession, snap.SessionFile, snap.ForkSession)
 	if err != nil {
 		return res, err
 	}
+	// The child is live: its token row must stay reopened. From here an error
+	// would be reported against a running child, so the rollback is disarmed
+	// before anything else can fail.
+	relaunch.commit()
 	res.Warnings = append(res.Warnings, resumeWarnings...)
 	c.publishRelaunchWarnings(childID, resumeWarnings)
 	return res, nil
@@ -4012,7 +4025,7 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 // handleInterceptedSend), and a shared claim set also blocks the cross-path
 // case of a resume racing an intercepted respawn for the same exited
 // childID. See childClaimSet's doc comment for the full rationale.
-func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath string) (protocol.SpawnResponseData, error) {
+func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath string) (res protocol.SpawnResponseData, retErr error) {
 	if !c.spawnClaims.tryClaim(childID) {
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
 			Code:    protocol.ErrNotResumable,
@@ -4038,11 +4051,6 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	if snap.Native {
 		return protocol.SpawnResponseData{}, nativeSubagentRefusal(snap)
 	}
-	// A respawn is a relaunch of an exited child, so it is the same resume
-	// transition for the Vault token: nothing else reopens a row revoked at
-	// this child's exit, and a relaunched child's resolves would be refused for
-	// good.
-	c.clearVaultRevocationOnResume(ctx, childID)
 	if err := c.checkRelaunchOpen(ctx, childID); err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
@@ -4163,6 +4171,16 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 		spec.Argv = nil
 	}
 
+	// Every pure validation and refusal has run above this line. A respawn is a
+	// relaunch of an exited child, so it is the same resume transition for the
+	// Vault token; the reopen happens here, immediately before the launch, and is
+	// rolled back if the launch fails before the child is live.
+	relaunch, err := c.reopenVaultForRelaunch(ctx, snap)
+	if err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
+	defer relaunch.rollbackOnFailure(&retErr)
+
 	ch, err := child.Spawn(ctx, spec)
 	if err != nil {
 		if claudeGen != 0 {
@@ -4186,11 +4204,13 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	// session-continuity values (fresh
 	// start: noSession=false, resumeSession=sessionPath, forkSession=""),
 	// inserts, adds to cm, persists, announces the spawn, starts monitorChild.
-	res, err := c.activateLiveChild(childID, ch, bin, protocol.SpawnRequest{}, &snap,
+	res, err = c.activateLiveChild(childID, ch, bin, protocol.SpawnRequest{}, &snap,
 		false, sessionPath, "")
 	if err != nil {
 		return res, err
 	}
+	// The child is live: disarm the rollback before anything else can fail.
+	relaunch.commit()
 	res.Warnings = append(res.Warnings, respawnWarnings...)
 	c.publishRelaunchWarnings(childID, respawnWarnings)
 	return res, nil
