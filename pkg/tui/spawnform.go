@@ -1351,6 +1351,12 @@ func (c *Cockpit) applySpawned(m spawnedMsg) tea.Cmd {
 			cost = *c.form.submitted.maxCost
 		}
 		clientstate.RememberMaxCost(c.profileName, kind, cost)
+		// An ABSENT secrets field is not recorded: the daemon applied a preset
+		// or the default, and "the daemon decided" is not a choice to replay.
+		// A non-nil empty set IS recorded, so a cleared row stays cleared.
+		if c.form.hasSubmitted && c.form.submitted.secrets != nil {
+			clientstate.RememberSecrets(c.profileName, *c.form.submitted.secrets)
+		}
 	}
 	c.form = nil
 	// Land on the new agent. Its rail row arrives on the event stream's

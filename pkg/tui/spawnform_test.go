@@ -1171,3 +1171,57 @@ func TestSpawnFormWithoutRememberedSecretsStaysAbsent(t *testing.T) {
 	ck.Require().Eq("", problem, "params")
 	ck.Nil(c.buildSpawnRequest(p).GetSecrets(), "an untouched form sends no secrets field at all")
 }
+
+// A successful spawn records exactly the secret set it SENT, so the next open
+// replays it. An ABSENT row records nothing: the daemon applied a preset or its
+// default, and that is not a choice to replay.
+func TestApplySpawnedRecordsTheSecretSet(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := formCockpit(t)
+	c.profileName = "records-secrets"
+	c.form.inputs[fieldCwd].SetValue("/tmp")
+	c.form.inputs[fieldSecrets].SetValue("github, aws-*")
+
+	_, cmd := c.handleKey(keyMsg("enter"))
+	ck.Require().NotNil(cmd, "the form did not spawn")
+	c.applySpawned(spawnedMsg{childID: "c_new"})
+
+	set, ok := clientstate.LastSecretsFor("records-secrets")
+	ck.True(ok, "the secret set was not remembered")
+	ck.EqDeep([]string{"github", "aws-*"}, set, "remembered secret set")
+}
+
+// "none" is a decision: it is sent as a present EMPTY set and must be replayed
+// as one, not forgotten into "the daemon decides".
+func TestApplySpawnedRecordsAClearedSecretSet(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := formCockpit(t)
+	c.profileName = "records-cleared-secrets"
+	c.form.inputs[fieldCwd].SetValue("/tmp")
+	c.form.inputs[fieldSecrets].SetValue("none")
+
+	_, cmd := c.handleKey(keyMsg("enter"))
+	ck.Require().NotNil(cmd, "the form did not spawn")
+	c.applySpawned(spawnedMsg{childID: "c_new"})
+
+	set, ok := clientstate.LastSecretsFor("records-cleared-secrets")
+	ck.True(ok, "an explicit none must still be recorded")
+	ck.EqDeep([]string{}, set, "remembered secret set")
+}
+
+// A blank row leaves the field ABSENT on the wire, so nothing is recorded: the
+// daemon inherited or applied a preset, and the next open must not turn that
+// into a decision of the operator's.
+func TestApplySpawnedDoesNotRecordAbsentSecrets(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := formCockpit(t)
+	c.profileName = "records-absent-secrets"
+	c.form.inputs[fieldCwd].SetValue("/tmp")
+
+	_, cmd := c.handleKey(keyMsg("enter"))
+	ck.Require().NotNil(cmd, "the form did not spawn")
+	c.applySpawned(spawnedMsg{childID: "c_new"})
+
+	_, ok := clientstate.LastSecretsFor("records-absent-secrets")
+	ck.False(ok, "an absent field must not be remembered")
+}

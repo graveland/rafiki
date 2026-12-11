@@ -8,6 +8,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/spf13/cobra"
 
+	"go.graveland.dev/rafiki/pkg/clientstate"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/tui"
 )
@@ -134,6 +135,10 @@ func runCreateForm(cmd *cobra.Command, req protocol.SpawnRequest, noLocalExecuto
 		ShowProfileBadge:         multipleProfilesConfigured(),
 		CreateDefaults:           createFormDefaults(req),
 		Images:                   images,
+		// The secrets row seeds from the set the last spawn on this profile
+		// sent, exactly as the model and executor rows do. The accessor is
+		// injected because client state belongs to the caller.
+		LastSecrets: func() ([]string, bool) { return clientstate.LastSecretsFor(p.Name) },
 	})
 	_, runErr := tea.NewProgram(m).Run()
 	if runErr != nil {
@@ -176,5 +181,11 @@ func createFormDefaults(req protocol.SpawnRequest) tui.SpawnDefaults {
 		// the spawn the form then issued. Empty (the flag never passed) leaves
 		// the row on its native default.
 		WorkspaceTools: req.WorkspaceTools,
+		// Secrets travels for the same reason: a value the caller declared
+		// (flag, preset or profile) is a decision, so the form shows it rather
+		// than seeding the remembered one underneath it. nil stays nil, which
+		// is ABSENT: the row seeds from the remembered value and the daemon
+		// still decides.
+		Secrets: req.Secrets,
 	}
 }

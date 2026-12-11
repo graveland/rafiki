@@ -13,6 +13,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/spf13/cobra"
 
+	"go.graveland.dev/rafiki/pkg/clientstate"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -229,14 +230,18 @@ func runTUIForChild(cmd *cobra.Command, ep connectEndpoint, childID string) erro
 		return err
 	}
 	defer restoreLogging()
+	p := mustProfile(cmd)
 	m := tui.NewCockpit(tui.Options{
 		HTTPClient:       ep.httpClient,
 		BaseURL:          ep.baseURL,
 		ChildID:          childID,
 		Subject:          subjectFor(childID),
-		ProfileName:      mustProfile(cmd).Name,
+		ProfileName:      p.Name,
 		ShowProfileBadge: multipleProfilesConfigured(),
 		Images:           images,
+		// attach can open the create form too, so it seeds the secrets row
+		// from the same remembered value create does.
+		LastSecrets: func() ([]string, bool) { return clientstate.LastSecretsFor(p.Name) },
 	})
 	_, runErr := tea.NewProgram(m).Run()
 	if runErr != nil {
