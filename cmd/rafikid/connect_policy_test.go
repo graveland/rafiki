@@ -775,10 +775,18 @@ func secretVerbCalls(client rafikiv1connect.ControlClient) map[string]func(ctx c
 			_, err := client.PutSecretValue(ctx, req)
 			return err
 		},
+		"ImportSecretDefinitions": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.ImportSecretDefinitionsRequest{
+				Prefix: "secret/data/team/creds",
+			})
+			set(req.Header())
+			_, err := client.ImportSecretDefinitions(ctx, req)
+			return err
+		},
 	}
 }
 
-// TestSecretRPCsAreNamedUser pins the VALUE of all four secret-definition
+// TestSecretRPCsAreNamedUser pins the VALUE of all five secret-definition
 // rows, and does it through the MOUNTED route with credentials the fixture
 // really resolves rather than by asserting the table alone: a handler-level
 // test with an injected identity cannot see the interceptor at all, so it would
@@ -792,7 +800,7 @@ func secretVerbCalls(client rafikiv1connect.ControlClient) map[string]func(ctx c
 // answers Unavailable, proving the gate let it through rather than refusing it.
 func TestSecretRPCsAreNamedUser(t *testing.T) {
 	c := assert.NewCollecting(t)
-	names := []string{"PutSecretDefinition", "DeleteSecretDefinition", "ListSecretDefinitions", "PutSecretValue"}
+	names := []string{"PutSecretDefinition", "DeleteSecretDefinition", "ListSecretDefinitions", "PutSecretValue", "ImportSecretDefinitions"}
 	for _, name := range names {
 		procedure := controlProcedurePrefix + name
 		c.Eq(policyNamedUser, policyFor(procedure), "policyFor(%s) = %v, want policyNamedUser", procedure, policyFor(procedure))
@@ -819,7 +827,7 @@ func TestSecretRPCsAreNamedUser(t *testing.T) {
 			"%s must admit a real user credential", procedure)
 	}
 
-	// The same four over the mounted route, where the credentials are resolved
+	// The same five over the mounted route, where the credentials are resolved
 	// by the real UserTokenAuth: every child shape and the anonymous socket are
 	// refused PermissionDenied, and the user token reaches the handler.
 	client := proxyFaceConnectRoute(t)
@@ -878,7 +886,7 @@ func TestSecretSpawnWireCarriesTheTriState(t *testing.T) {
 }
 
 // TestServeConnectUDSRefusesSecretVerbsWithoutANamedUser pins the LOCAL SOCKET
-// mount of the four secret-definition verbs. They are namedUser, the one policy
+// mount of the five secret-definition verbs. They are namedUser, the one policy
 // that refuses the socket's own trust model: with no credential the socket
 // yields the nil identity, which has no user id to own a definition, so the
 // call must be PermissionDenied rather than reaching the handler. The
@@ -934,5 +942,5 @@ func TestServeConnectUDSRefusesSecretVerbsWithoutANamedUser(t *testing.T) {
 		c.Eq(connect.CodeUnavailable, connect.CodeOf(err),
 			"%s over UDS with the user token: %v, want Unavailable from the unwired handler", name, err)
 	}
-	c.Eq(4, len(invoke), "every secret-definition RPC must be exercised over the UDS mount")
+	c.Eq(5, len(invoke), "every secret-definition RPC must be exercised over the UDS mount")
 }

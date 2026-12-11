@@ -1028,6 +1028,21 @@ func TestSetupGeneratesVaultJWTKey(t *testing.T) {
 		c.NotStrContains(f.out.String(), "generated RAFIKI_VAULT_JWT_KEY", "an existing seed must not be reported as generated:\n")
 		c.NotStrContains(f.out.String(), "adopted RAFIKI_VAULT_JWT_KEY", "an existing seed must not be reported as adopted:\n")
 	})
+
+	t.Run("invalid exported seed", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		isolateProfiles(t)
+		t.Setenv(vaultJWTKeyEnv, "not-a-seed")
+		var out bytes.Buffer
+
+		_, err := ensureVaultJWTKey(&out)
+		c.Require().Error(err, "an invalid exported seed must be refused")
+		c.StrContains(err.Error(), vaultJWTKeyEnv, "the refusal names the variable")
+		c.StrContains(err.Error(), "not a Vault signing seed", "the refusal says what is wrong")
+		c.NotStrContains(err.Error(), "not-a-seed", "the refusal never echoes the value")
+		_, statErr := os.Stat(paths.ServiceEnvFile())
+		c.True(os.IsNotExist(statErr), "nothing is written for an invalid seed: %v", statErr)
+	})
 }
 
 func TestSetupPGPasswordRule(t *testing.T) {

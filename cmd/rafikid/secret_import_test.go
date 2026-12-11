@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"connectrpc.com/connect"
+
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/secrets"
 	"go.graveland.dev/rafiki/pkg/secretsdb"
@@ -27,15 +30,17 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// fakeVault is the HTTP surface an import uses: JWT login, one metadata list,
+// importFakeVault is the HTTP surface an import uses: JWT login, one metadata list,
 // per-entry metadata and token revocation. It records the credentials it was
 // shown so a test can pin which token the importer used and that it revoked it.
-type fakeVault struct {
+type importFakeVault struct {
 	mu sync.Mutex
 
-	keys       []string
-	descs      map[string]string
-	listStatus int
+	keys         []string
+	descs        map[string]string
+	listStatus   int
+	loginStatus  int
+	revokeStatus int
 
 	logins     int
 	revokes    int
@@ -44,7 +49,7 @@ type fakeVault struct {
 	metaTokens []string
 }
 
-func (f *fakeVault) handler() http.Handler {
+func (f *importFakeVault) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/auth/jwt/login", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -56,20 +61,30 @@ func (f *fakeVault) handler() http.Handler {
 		f.logins++
 		n := f.logins
 		f.loginJWTs = append(f.loginJWTs, body.JWT)
+		status := f.loginStatus
 		f.mu.Unlock()
-		writeJSON(w, map[string]any{"auth": map[string]any{
+		if status != 0 {
+			writeImportVaultError(w, status, "permission denied")
+			return
+		}
+		writeImportJSON(w, map[string]any{"auth": map[string]any{
 			"client_token": fmt.Sprintf("tok-%d", n), "accessor": "acc", "lease_duration": 60, "renewable": true,
 		}})
 	})
 	mux.HandleFunc("/v1/auth/token/revoke-self", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.revokes++
+		status := f.revokeStatus
 		f.mu.Unlock()
+		if status != 0 {
+			writeImportVaultError(w, status, "permission denied")
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/v1/secret/metadata/team/creds", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("list") != "true" {
-			writeVaultError(w, http.StatusBadRequest, "list is required")
+			writeImportVaultError(w, http.StatusBadRequest, "list is required")
 			return
 		}
 		f.mu.Lock()
@@ -77,10 +92,10 @@ func (f *fakeVault) handler() http.Handler {
 		status, keys := f.listStatus, append([]string(nil), f.keys...)
 		f.mu.Unlock()
 		if status != 0 {
-			writeVaultError(w, status, "permission denied")
+			writeImportVaultError(w, status, "permission denied")
 			return
 		}
-		writeJSON(w, map[string]any{"data": map[string]any{"keys": keys}})
+		writeImportJSON(w, map[string]any{"data": map[string]any{"keys": keys}})
 	})
 	mux.HandleFunc("/v1/secret/metadata/team/creds/", func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(r.URL.Path, "/v1/secret/metadata/team/creds/")
@@ -89,20 +104,20 @@ func (f *fakeVault) handler() http.Handler {
 		desc, ok := f.descs[key]
 		f.mu.Unlock()
 		if !ok {
-			writeVaultError(w, http.StatusNotFound, "no such entry")
+			writeImportVaultError(w, http.StatusNotFound, "no such entry")
 			return
 		}
-		writeJSON(w, map[string]any{"data": map[string]any{"custom_metadata": map[string]any{"description": desc}}})
+		writeImportJSON(w, map[string]any{"data": map[string]any{"custom_metadata": map[string]any{"description": desc}}})
 	})
 	return mux
 }
 
-func writeJSON(w http.ResponseWriter, body any) {
+func writeImportJSON(w http.ResponseWriter, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-func writeVaultError(w http.ResponseWriter, status int, msg string) {
+func writeImportVaultError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"errors": []string{msg}})
@@ -127,7 +142,7 @@ func importStore(t *testing.T) (*secretsdb.Store, string, *pgxpool.Pool) {
 
 // newImportFixture builds the importer against a fake Vault whose keys and
 // descriptions the caller fills in.
-func newImportFixture(t *testing.T, f *fakeVault) (*secretImporter, *vault.Signer, string) {
+func newImportFixture(t *testing.T, f *importFakeVault) (*secretImporter, *vault.Signer, string) {
 	t.Helper()
 	c := assert.NewAborting(t)
 	srv := httptest.NewServer(f.handler())
@@ -151,7 +166,7 @@ func newImportFixture(t *testing.T, f *fakeVault) (*secretImporter, *vault.Signe
 // cleaned, an over-long one is truncated, and the login token is revoked.
 func TestSecretImportVaultCreatesSkipsAndKeepsExisting(t *testing.T) {
 	c := assert.NewAborting(t)
-	f := &fakeVault{
+	f := &importFakeVault{
 		keys:  []string{"github/", "Bad Name", "db", "old", "long"},
 		descs: map[string]string{"db": "db for staging\n", "long": strings.Repeat("x", 250)},
 	}
@@ -224,7 +239,7 @@ func TestSecretImportVaultCreatesSkipsAndKeepsExisting(t *testing.T) {
 // still a login that must not outlive the import.
 func TestSecretImportVaultRevokesLoginOnListError(t *testing.T) {
 	c := assert.NewAborting(t)
-	f := &fakeVault{listStatus: http.StatusForbidden}
+	f := &importFakeVault{listStatus: http.StatusForbidden}
 	imp, _, owner := newImportFixture(t, f)
 
 	_, err := imp.Import(context.Background(), owner, "secret/data/team/creds")
@@ -240,7 +255,7 @@ func TestSecretImportVaultRevokesLoginOnListError(t *testing.T) {
 // caller can fix, and the answer says how. Nothing is dialled.
 func TestSecretImportVaultRefusesNonKVv2Path(t *testing.T) {
 	c := assert.NewAborting(t)
-	f := &fakeVault{}
+	f := &importFakeVault{}
 	imp, _, owner := newImportFixture(t, f)
 
 	for _, prefix := range []string{"", "secret/team", "team/creds", "secret/kv/team"} {
@@ -286,4 +301,98 @@ func publicKeyFromPEM(t *testing.T, pemText string) ed25519.PublicKey {
 	pub, ok := key.(ed25519.PublicKey)
 	c.Require().True(ok, "the PEM holds %T, want an Ed25519 public key", key)
 	return pub
+}
+
+// TestSecretImportVaultMapsVaultFailures pins the code and the token-free text
+// every Vault refusal becomes. Vault's own error array is written for its
+// operator and can name a path or a policy, so it never reaches the caller.
+func TestSecretImportVaultMapsVaultFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*importFakeVault)
+		want    connect.Code
+		message string
+	}{
+		{
+			name:    "login denied",
+			mutate:  func(f *importFakeVault) { f.loginStatus = http.StatusForbidden },
+			want:    connect.CodePermissionDenied,
+			message: "Vault denied the import request",
+		},
+		{
+			name:    "path missing",
+			mutate:  func(f *importFakeVault) { f.listStatus = http.StatusNotFound },
+			want:    connect.CodeNotFound,
+			message: "Vault has no such path",
+		},
+		{
+			name:    "request refused",
+			mutate:  func(f *importFakeVault) { f.listStatus = http.StatusBadRequest },
+			want:    connect.CodeInvalidArgument,
+			message: "Vault refused the import request",
+		},
+		{
+			name:    "server error",
+			mutate:  func(f *importFakeVault) { f.listStatus = http.StatusInternalServerError },
+			want:    connect.CodeUnavailable,
+			message: "Vault is unavailable",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			f := &importFakeVault{}
+			tc.mutate(f)
+			imp, _, owner := newImportFixture(t, f)
+
+			_, err := imp.Import(context.Background(), owner, "secret/data/team/creds")
+			c.Require().Error(err, "Import with %s", tc.name)
+			c.Eq(tc.want, connect.CodeOf(err), "%s code", tc.name)
+			var ce *connect.Error
+			c.Require().True(errors.As(err, &ce), "%s error is a *connect.Error", tc.name)
+			c.Eq(tc.message, ce.Message(), "%s message", tc.name)
+		})
+	}
+}
+
+// TestSecretImportVaultMapsATransportFailure: a Vault that cannot be reached at
+// all is Unavailable, not Internal, so a caller can retry the import.
+func TestSecretImportVaultMapsATransportFailure(t *testing.T) {
+	c := assert.NewAborting(t)
+	defs, owner, _ := importStore(t)
+	client, err := vault.New(vault.Config{Addr: "http://127.0.0.1:1", AuthMount: "jwt", Role: "rafiki"})
+	c.NoError(err, "vault.New")
+	seed, err := vault.GenerateSeed()
+	c.NoError(err, "GenerateSeed")
+	signer, err := vault.SignerFromSeed(seed)
+	c.NoError(err, "SignerFromSeed")
+	imp := newSecretImporter(client, signer, "rafiki-test", "rafiki-test-aud", defs)
+	c.Require().NotNil(imp, "newSecretImporter")
+
+	_, err = imp.Import(context.Background(), owner, "secret/data/team/creds")
+	c.Require().Error(err, "Import against an unreachable Vault")
+	c.Eq(connect.CodeUnavailable, connect.CodeOf(err), "transport failure code")
+	var ce *connect.Error
+	c.Require().True(errors.As(err, &ce), "a transport failure is a *connect.Error")
+	c.Eq("Vault is unreachable", ce.Message(), "transport failure message")
+}
+
+// TestSecretImportVaultRevokeFailureDoesNotFailTheImport: the token that could
+// not be revoked is logged, never turned into a failed import whose definitions
+// were already created.
+func TestSecretImportVaultRevokeFailureDoesNotFailTheImport(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := &importFakeVault{
+		keys:         []string{"db"},
+		descs:        map[string]string{"db": "db for staging"},
+		revokeStatus: http.StatusInternalServerError,
+	}
+	imp, _, owner := newImportFixture(t, f)
+
+	res, err := imp.Import(context.Background(), owner, "secret/data/team/creds")
+	c.NoError(err, "Import with a failed revoke")
+	c.EqDeep([]string{"db"}, res.Created, "created")
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c.Eq(1, f.revokes, "the revoke was attempted")
 }

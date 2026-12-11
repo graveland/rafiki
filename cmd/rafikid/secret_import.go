@@ -6,8 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"strings"
 	"time"
+
+	"connectrpc.com/connect"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/secrets"
@@ -86,21 +90,26 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (conn
 	}
 	tok, err := s.client.Login(ctx, jwt)
 	if err != nil {
-		return out, fmt.Errorf("secret import: log in to Vault: %w", err)
+		return out, importVaultError(err)
 	}
 	// The login token is revoked on every exit path, including a listing
 	// failure: it exists only for this import, and Vault's token TTL policy is
 	// the operator's, not ours. The revoke is detached so an abandoned request
-	// still cleans up.
+	// still cleans up, and a failed revoke is logged once (the import's result
+	// is unaffected: the caller has no action to take on a token the daemon
+	// cannot reach again).
 	defer func() {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vaultImportRevokeTimeout)
 		defer cancel()
-		_ = s.client.RevokeSelf(rctx, tok.Value)
+		if rerr := s.client.RevokeSelf(rctx, tok.Value); rerr != nil {
+			// The owner is the only identity here; the token is never logged.
+			slog.Warn("vault import: revoke login token failed", "owner", owner, "error", rerr)
+		}
 	}()
 
 	keys, err := s.client.ListKV(ctx, tok.Value, mount, dir)
 	if err != nil {
-		return out, fmt.Errorf("secret import: list %s: %w", prefix, err)
+		return out, importVaultError(err)
 	}
 
 	for _, key := range keys {
@@ -130,16 +139,28 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (conn
 			AllFields: true,
 		}
 		entry := strings.Trim(dir+"/"+key, "/")
+		// A metadata read that fails leaves the description empty: the listing
+		// and the entry's values are what the definition needs, and a policy
+		// that allows those but not metadata must not fail the whole import.
 		if meta, err := s.client.KVMetadata(ctx, tok.Value, mount, entry); err == nil {
 			d.Description, err = importedDescription(meta["description"])
 			if err != nil {
 				return out, fmt.Errorf("secret %q: %w", key, err)
 			}
 		}
-		if _, err := s.defs.PutDefinition(ctx, owner, d); err != nil {
+		// The write is insert-only. A definition that appeared since the read
+		// above keeps its stored shape: the import reports it as existing rather
+		// than overwriting an edit nobody has seen. A concurrent create of the
+		// same name resolves the same way, so exactly one call creates it.
+		_, created, err := s.defs.PutDefinitionIfAbsent(ctx, owner, d)
+		if err != nil {
 			return out, fmt.Errorf("secret import: create definition %q: %w", key, err)
 		}
-		out.Created = append(out.Created, key)
+		if created {
+			out.Created = append(out.Created, key)
+		} else {
+			out.Existing = append(out.Existing, key)
+		}
 	}
 	return out, nil
 }
@@ -179,4 +200,30 @@ func importedDescription(raw string) (string, error) {
 		raw = string(runes[:importedDescriptionRunes])
 	}
 	return secrets.CleanDescription(raw)
+}
+
+// importVaultError maps a Vault client failure onto a Connect code with a
+// token-free message. Vault's own error array is written for the operator's
+// Vault server and can name a path, a policy or a proxy; the caller only needs
+// to know which of four things to do, and the daemon's log keeps the cause.
+//
+// 403 is the credential's answer (the JWT is valid but the policy denies this
+// path), 404 is a path that does not exist, and 400 is a request Vault refused.
+// A 5xx or a transport failure is Unavailable: the same retry signal every other
+// daemon-side dependency failure carries.
+func importVaultError(err error) error {
+	var ve *vault.Error
+	if errors.As(err, &ve) {
+		switch ve.Status {
+		case http.StatusForbidden:
+			return connect.NewError(connect.CodePermissionDenied, errors.New("Vault denied the import request"))
+		case http.StatusNotFound:
+			return connect.NewError(connect.CodeNotFound, errors.New("Vault has no such path"))
+		case http.StatusBadRequest:
+			return connect.NewError(connect.CodeInvalidArgument, errors.New("Vault refused the import request"))
+		default:
+			return connect.NewError(connect.CodeUnavailable, errors.New("Vault is unavailable"))
+		}
+	}
+	return connect.NewError(connect.CodeUnavailable, errors.New("Vault is unreachable"))
 }

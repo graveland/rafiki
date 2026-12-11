@@ -481,3 +481,79 @@ func TestSecretsDBScrubFlipChecksStoredLength(t *testing.T) {
 	c.True(flipped.Fields[0].Scrub, "the field is scrubbed after the flip")
 	c.Eq(int64(4), flipped.Version, "PutValue bumped again, then the flip")
 }
+
+// TestSecretsDBPutDefinitionIfAbsent pins the import path's write: a second
+// insert for a live name creates nothing and answers the stored row, exactly
+// one of two concurrent inserts creates, and an existing definition is never
+// overwritten whatever its source.
+func TestSecretsDBPutDefinitionIfAbsent(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	st := New(pool, newBox(t, 0xCC))
+	owner := uniqueOwner(t, pool)
+
+	vaultDef := func(name string) secrets.Definition {
+		return secrets.Definition{
+			Name: name, Description: "imported", Source: secrets.SourceVault,
+			Path: "secret/data/team/" + name, AllFields: true,
+		}
+	}
+
+	first, created, err := st.PutDefinitionIfAbsent(ctx, owner, vaultDef("db"))
+	c.Require().NoError(err, "first PutDefinitionIfAbsent")
+	c.True(created, "the first insert creates the definition")
+	c.Eq("db", first.Name, "the created row is the definition")
+	c.Eq(int64(1), first.Version, "a new definition starts at version 1")
+
+	// Two concurrent writers of one name: exactly one creates, and both answers
+	// name the same row.
+	type result struct {
+		created bool
+		id      string
+		err     error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			d, made, err := st.PutDefinitionIfAbsent(ctx, owner, vaultDef("race"))
+			results <- result{created: made, id: d.ID, err: err}
+		}()
+	}
+	close(start)
+	createdCount := 0
+	var ids []string
+	for i := 0; i < 2; i++ {
+		r := <-results
+		c.NoError(r.err, "concurrent PutDefinitionIfAbsent")
+		if r.created {
+			createdCount++
+		}
+		c.NotEq("", r.id, "a losing insert answers the stored row")
+		ids = append(ids, r.id)
+	}
+	c.Eq(1, createdCount, "exactly one concurrent insert creates the definition")
+	c.Eq(ids[0], ids[1], "both answers name the same row")
+
+	// An existing rafiki-source definition keeps its source, fields and version:
+	// the import is a create, never a rewrite.
+	_, err = st.PutDefinition(ctx, owner, rafikiDef(owner, "github", tokenField()))
+	c.Require().NoError(err, "seed a rafiki definition")
+	before, err := st.GetLive(ctx, owner, "github")
+	c.Require().NoError(err, "GetLive before the import")
+
+	row, created, err := st.PutDefinitionIfAbsent(ctx, owner, vaultDef("github"))
+	c.NoError(err, "PutDefinitionIfAbsent over an existing name")
+	c.False(created, "a live name is not created")
+	c.Eq(before.ID, row.ID, "the stored row is answered")
+	c.Eq(secrets.SourceRafiki, row.Source, "the rafiki source is kept")
+	c.Eq(before.Version, row.Version, "the version is kept")
+
+	after, err := st.GetLive(ctx, owner, "github")
+	c.Require().NoError(err, "GetLive after the refused create")
+	c.Eq(secrets.SourceRafiki, after.Source, "a vault definition did not overwrite it")
+	c.Eq(before.Version, after.Version, "the definition was not rewritten")
+	c.EqDeep(before.Fields, after.Fields, "the field mapping is kept")
+}

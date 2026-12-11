@@ -452,7 +452,15 @@ func ensureVaultJWTKey(out io.Writer) (paths.SetResult, error) {
 
 	seed := os.Getenv(vaultJWTKeyEnv)
 	adopted := seed != ""
-	if !adopted {
+	if adopted {
+		// Write nothing for a seed that cannot sign: an invalid value in
+		// service.env would fail every Vault login at use, and adopting it
+		// silently would report a working install that never resolves a Vault
+		// secret. SignerFromSeed's error never echoes the seed.
+		if _, err := vault.SignerFromSeed(seed); err != nil {
+			return paths.SetResult{}, fmt.Errorf("%s is exported in the environment but is not a Vault signing seed (base64 of 32 bytes): %w", vaultJWTKeyEnv, err)
+		}
+	} else {
 		if seed, err = vault.GenerateSeed(); err != nil {
 			return paths.SetResult{}, err
 		}

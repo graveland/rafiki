@@ -188,6 +188,65 @@ func (s *Store) PutDefinition(ctx context.Context, owner string, d secrets.Defin
 	}
 }
 
+// PutDefinitionIfAbsent inserts d as a new live definition only when the owner
+// has none with that name, and reports whether THIS call created it. Unlike
+// PutDefinition it never enters the update branch, so a row that appeared
+// between a caller's read and its write keeps the owner's last edit instead of
+// being overwritten by whatever the caller was about to insert.
+//
+// The conflict target is the live partial unique index, so a tombstoned row of
+// the same name does not count as existing: the new definition is created
+// beside it, exactly as PutDefinition would. Inputs are validated the same way
+// PutDefinition validates them.
+func (s *Store) PutDefinitionIfAbsent(ctx context.Context, owner string, d secrets.Definition) (secrets.Definition, bool, error) {
+	if owner == "" {
+		return secrets.Definition{}, false, errors.New("secretsdb: owner is required")
+	}
+	if err := d.Validate(); err != nil {
+		return secrets.Definition{}, false, err
+	}
+	fields, err := marshalFields(d.Fields)
+	if err != nil {
+		return secrets.Definition{}, false, fmt.Errorf("secretsdb: encode fields: %w", err)
+	}
+
+	id := uuid.NewString()
+	row, deletedAtInsert, err := scanDefinition(s.pool.QueryRow(ctx, `
+		INSERT INTO conversations.secret_definition
+			(id, owner, name, version, description, source, path, kv_version, all_fields, fields)
+		VALUES ($1::uuid, $2, $3, 1, $4, $5, $6, $7, $8, $9::jsonb)
+		ON CONFLICT (owner, name) WHERE deleted_at IS NULL DO NOTHING
+		RETURNING `+definitionCols, id, owner, d.Name, d.Description, d.Source, d.Path, d.KVVersion, d.AllFields, fields))
+	if err == nil {
+		if deletedAtInsert {
+			// The insert wrote a live row, so deleted_at is NULL by construction;
+			// a true here means the RETURNING shape disagrees with definitionCols.
+			return secrets.Definition{}, false, errors.New("secretsdb: inserted definition reads back as deleted")
+		}
+		return row, true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return secrets.Definition{}, false, fmt.Errorf("secretsdb: insert definition: %w", err)
+	}
+	// The conflict branch: read the live row that won. This is not a retry of
+	// the insert. The winner committed before ON CONFLICT could decide, so a
+	// READ COMMITTED SELECT sees it.
+	stored, deleted, err := scanDefinition(s.pool.QueryRow(ctx, `
+		SELECT `+definitionCols+`
+		FROM conversations.secret_definition
+		WHERE owner = $1 AND name = $2 AND deleted_at IS NULL`, owner, d.Name))
+	if err != nil {
+		return secrets.Definition{}, false, fmt.Errorf("secretsdb: read existing definition: %w", err)
+	}
+	if deleted {
+		// scanDefinition reads deleted_at only to derive this flag; the WHERE
+		// clause excludes a tombstone, so reaching here means the row changed
+		// under the read.
+		return secrets.Definition{}, false, errors.New("secretsdb: a definition appeared between the insert and its read")
+	}
+	return stored, false, nil
+}
+
 func (s *Store) putDefinitionOnce(ctx context.Context, owner string, d secrets.Definition, fields []byte) (secrets.Definition, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
