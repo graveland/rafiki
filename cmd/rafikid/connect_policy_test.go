@@ -742,3 +742,129 @@ func TestScopeForNilIsUnreachableOnTheRealProxyFace(t *testing.T) {
 		t.Fatalf("ConversationSearch with no credential err = %v (code %v), want Unauthenticated or PermissionDenied", err, code)
 	}
 }
+
+// TestSecretRPCsAreNamedUser pins the VALUE of all four secret-definition
+// rows, and does it through the MOUNTED route with credentials the fixture
+// really resolves rather than by asserting the table alone: a handler-level
+// test with an injected identity cannot see the interceptor at all, so it would
+// pass whatever the table said.
+//
+// namedUser is stricter than userOnly on purpose. The owner of a secret
+// definition is the caller's own durable user id, so the unix socket's local
+// trust (no Authorization at all, which resolves the nil identity) has no owner
+// to act as and must be refused alongside the three child credentials. The user
+// token is the one admitted shape: the call reaches the unwired handler, which
+// answers Unavailable, proving the gate let it through rather than refusing it.
+func TestSecretRPCsAreNamedUser(t *testing.T) {
+	c := assert.NewCollecting(t)
+	names := []string{"PutSecretDefinition", "DeleteSecretDefinition", "ListSecretDefinitions", "PutSecretValue"}
+	for _, name := range names {
+		procedure := controlProcedurePrefix + name
+		c.Eq(policyNamedUser, policyFor(procedure), "policyFor(%s) = %v, want policyNamedUser", procedure, policyFor(procedure))
+
+		for _, id := range []*server.Identity{
+			{UserID: "u1", ChildID: "c_child", Via: server.ProvenanceChildToken},
+			{UserID: "u1", Via: server.ProvenanceChildAttributed},
+			{},
+			{UserID: "u1", TokenID: "tok-1", Via: server.ProvenanceNotify},
+		} {
+			ctx := server.WithIdentity(context.Background(), id)
+			err := authorizeControlProcedure(ctx, procedure)
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+				"%s with a %s credential: %v, want", procedure, childCredentialKind(id), err)
+		}
+		// The unix socket's local trust is a nil identity, and namedUser
+		// refuses it: there is no user id to bind a definition to.
+		err := authorizeControlProcedure(context.Background(), procedure)
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+			"%s with the unix socket's nil identity: %v, want", procedure, err)
+
+		c.NoError(authorizeControlProcedure(server.WithIdentity(context.Background(),
+			&server.Identity{UserID: "u1", Username: "brent", Via: server.ProvenanceUser}), procedure),
+			"%s must admit a real user credential", procedure)
+	}
+
+	// The same four over the mounted route, where the credentials are resolved
+	// by the real UserTokenAuth: every child shape and the anonymous socket are
+	// refused PermissionDenied, and the user token reaches the handler.
+	client := proxyFaceConnectRoute(t)
+	invoke := map[string]func(ctx context.Context, set func(h http.Header)) error{
+		"PutSecretDefinition": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.PutSecretDefinitionRequest{})
+			set(req.Header())
+			_, err := client.PutSecretDefinition(ctx, req)
+			return err
+		},
+		"DeleteSecretDefinition": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.DeleteSecretDefinitionRequest{Name: "github"})
+			set(req.Header())
+			_, err := client.DeleteSecretDefinition(ctx, req)
+			return err
+		},
+		"ListSecretDefinitions": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.ListSecretDefinitionsRequest{})
+			set(req.Header())
+			_, err := client.ListSecretDefinitions(ctx, req)
+			return err
+		},
+		"PutSecretValue": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.PutSecretValueRequest{
+				Name: "github", Field: "token", Value: []byte("hunter2-hunter2"),
+			})
+			set(req.Header())
+			_, err := client.PutSecretValue(ctx, req)
+			return err
+		},
+	}
+
+	ctx := context.Background()
+	for _, name := range names {
+		call := invoke[name]
+		anonymous := func(h http.Header) {}
+		err := call(ctx, anonymous)
+		// On the PROXY face no credential is refused by admission before the
+		// gate runs, so the refusal is Unauthenticated; on the unix socket the
+		// same shape is the nil identity and the gate refuses it
+		// PermissionDenied. Either is a refusal, and neither reaches a handler.
+		switch connect.CodeOf(err) {
+		case connect.CodeUnauthenticated, connect.CodePermissionDenied:
+		default:
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+				"%s over the mounted route with no credential: %v, want a refusal", name, err)
+		}
+
+		for _, cred := range childCredentials() {
+			err := call(ctx, cred.set)
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+				"%s over the mounted route with %s: %v, want", name, cred.name, err)
+		}
+
+		user := func(h http.Header) { h.Set("Authorization", "Bearer "+proxyUserToken) }
+		err = call(ctx, user)
+		c.Eq(connect.CodeUnavailable, connect.CodeOf(err),
+			"%s over the mounted route with the user token: %v, want Unavailable from the unwired handler", name, err)
+	}
+}
+
+// TestSecretSpawnWireCarriesTheTriState pins the last hop of the
+// wire field: the Connect handler's SpawnParams carry the secrets pointer and
+// buildProtocolSpawnRequest copies it VERBATIM, so nil (the wire sent no set,
+// the child inherits its spawner's) stays nil and an explicit empty set stays
+// non-nil and empty. Dereferencing the pointer here would collapse the two, and
+// Controller.Spawn would read "inherit" as "none".
+func TestSecretSpawnWireCarriesTheTriState(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	absent := buildProtocolSpawnRequest(connectapi.SpawnParams{Cwd: "/tmp"})
+	c.Nil(absent.Secrets, "an absent set must stay nil (inherit), got %#v", absent.Secrets)
+
+	none := []string{}
+	empty := buildProtocolSpawnRequest(connectapi.SpawnParams{Cwd: "/tmp", Secrets: &none})
+	c.Require().NotNil(empty.Secrets, "an explicit empty set must stay non-nil")
+	c.Eq(0, len(*empty.Secrets), "an explicit empty set must stay empty, got %#v", *empty.Secrets)
+
+	some := []string{"all", "aws-*"}
+	got := buildProtocolSpawnRequest(connectapi.SpawnParams{Cwd: "/tmp", Secrets: &some})
+	c.Require().NotNil(got.Secrets, "a set must arrive non-nil")
+	c.EqDeep(some, *got.Secrets, "the patterns must arrive in order")
+}

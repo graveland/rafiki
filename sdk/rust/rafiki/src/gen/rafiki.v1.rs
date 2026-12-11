@@ -1135,7 +1135,7 @@ pub struct SpawnRequest {
     #[prost(message, optional, tag = "14")]
     pub script: ::core::option::Option<spawn_request::ScriptSpec>,
     /// Fields 15-29 are OPERATOR-ONLY: Spawn refuses them with PermissionDenied when the caller has child provenance.
-    /// This is enforced as a child-ALLOWED set (fields 1-14, 30-37, see verbs.go's
+    /// This is enforced as a child-ALLOWED set (fields 1-14, 30-38, see verbs.go's
     /// childAllowedSpawnFields), not a literal list of these 15 -- so a NEW
     /// SpawnRequest field is OPERATOR-ONLY by default. Adding one requires an
     /// explicit decision: either add its number to childAllowedSpawnFields (and
@@ -1243,6 +1243,18 @@ pub struct SpawnRequest {
     /// Child-allowed: a child can only hand on what it can already address.
     #[prost(string, repeated, tag = "37")]
     pub executors: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// secrets is the child's secret set as patterns: "all", a definition name,
+    /// or a glob where '*' matches any run of name characters and '?' exactly
+    /// one. TRI-STATE: absent (no StringList) = inherit the spawner's set (none
+    /// for a top-level spawn), present-and-empty = none, non-empty = that set.
+    /// A bare repeated string has no presence, which is why this is a
+    /// StringList, the wrapper the preset allowlists use. Stored as patterns and
+    /// never expanded at spawn; the use-time check is the child's set AND every
+    /// ancestor's, so a child can only narrow.
+    /// Child-allowed: the use-time ancestor check, not this classification,
+    /// bounds what a child may hand on.
+    #[prost(message, optional, tag = "38")]
+    pub secrets: ::core::option::Option<StringList>,
     /// The three budgets are optional because zero and unset differ, in OPPOSITE
     /// directions per field: unset max_depth means 1 and zero means "may not
     /// spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";
@@ -3064,6 +3076,11 @@ pub struct PresetRow {
     /// resume.
     #[prost(string, tag = "24")]
     pub workspace_tools: ::prost::alloc::string::String,
+    /// secrets is the preset's secret set, with the same tri-state as the
+    /// tools/skills/mcp_servers allowlists: absent = the preset does not set it
+    /// (a spawn inherits), present-and-empty = none, non-empty = those patterns.
+    #[prost(message, optional, tag = "25")]
+    pub secrets: ::core::option::Option<StringList>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListPresetsRequest {
@@ -4961,6 +4978,92 @@ pub struct SetTaskContentRequest {
 pub struct SetTaskContentResponse {
     #[prost(message, optional, tag = "1")]
     pub task: ::core::option::Option<TaskRow>,
+}
+/// SecretField maps one source key to one environment variable. no_scrub is the
+/// wire form of `scrub: false`: proto3's zero is false, so the SAFE default (the
+/// value is scrubbed) needs no presence.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SecretField {
+    #[prost(string, tag = "1")]
+    pub key: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub env: ::prost::alloc::string::String,
+    #[prost(bool, tag = "3")]
+    pub no_scrub: bool,
+}
+/// SecretDefinition is one definition as the daemon stores it. It carries no
+/// value: has_value names the FIELD KEYS that have a sealed value, never the
+/// value itself. owner is not a field: the daemon resolves it from the
+/// connection, so no request can name another owner.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SecretDefinition {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub description: ::prost::alloc::string::String,
+    /// source is "rafiki" (sealed in Postgres) or "vault".
+    #[prost(string, tag = "3")]
+    pub source: ::prost::alloc::string::String,
+    /// path is the Vault path; empty for the rafiki source.
+    #[prost(string, tag = "4")]
+    pub path: ::prost::alloc::string::String,
+    /// kv_version pins a Vault KV v2 version; 0 means latest.
+    #[prost(int64, tag = "5")]
+    pub kv_version: i64,
+    /// all_fields exposes every key a Vault response returns, under
+    /// SECRET_<NAME>_<KEY>. Always false for the rafiki source.
+    #[prost(bool, tag = "6")]
+    pub all_fields: bool,
+    #[prost(message, repeated, tag = "7")]
+    pub fields: ::prost::alloc::vec::Vec<SecretField>,
+    /// version is bumped on every edit, including a value write.
+    #[prost(int64, tag = "8")]
+    pub version: i64,
+    /// has_value lists the field keys that have a sealed value; never the value.
+    #[prost(string, repeated, tag = "9")]
+    pub has_value: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "10")]
+    pub updated_at: ::core::option::Option<::prost_types::Timestamp>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutSecretDefinitionRequest {
+    #[prost(message, optional, tag = "1")]
+    pub definition: ::core::option::Option<SecretDefinition>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutSecretDefinitionResponse {
+    #[prost(message, optional, tag = "1")]
+    pub definition: ::core::option::Option<SecretDefinition>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DeleteSecretDefinitionRequest {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct DeleteSecretDefinitionResponse {}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ListSecretDefinitionsRequest {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListSecretDefinitionsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub rows: ::prost::alloc::vec::Vec<SecretDefinition>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutSecretValueRequest {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub field: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub value: ::prost::alloc::vec::Vec<u8>,
+}
+/// version is the definition's version after the write, the same counter a
+/// definition edit bumps.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct PutSecretValueResponse {
+    #[prost(int64, tag = "1")]
+    pub version: i64,
 }
 /// EventTier is the guarantee a subscriber asks for, not a storage detail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

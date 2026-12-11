@@ -182,6 +182,33 @@ func TestSpawnRequestExecutorRefRoundTrips(t *testing.T) {
 	c.Eq("greyshift", got.ExecutorRef, "want ExecutorRef=greyshift, got")
 }
 
+// TestSecretSpawnRequestTriStateJSON pins the framed-protocol half of the
+// secrets tri-state. The field is a POINTER to a slice because the three
+// meanings differ: absent = the daemon inherits the spawner's set (omitted
+// from the JSON, as a nil pointer is), non-nil empty = "none" (marshalled as
+// []), non-empty = that set. Flattening the pointer to a plain slice would
+// make the first two indistinguishable.
+func TestSecretSpawnRequestTriStateJSON(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	absent, err := json.Marshal(protocol.SpawnRequest{Cwd: "/tmp"})
+	c.Require().NoError(err)
+	c.NotStrContains(string(absent), "secrets", "an absent secrets field must be omitted, got: %s", absent)
+
+	none := []string{}
+	empty, err := json.Marshal(protocol.SpawnRequest{Cwd: "/tmp", Secrets: &none})
+	c.Require().NoError(err)
+	c.StrContains(string(empty), `"secrets":[]`, "an empty set must marshal as [], got: %s", empty)
+
+	var back protocol.SpawnRequest
+	c.Require().NoError(json.Unmarshal(empty, &back), "unmarshal empty")
+	c.Require().NotNil(back.Secrets, "an explicit empty set must come back non-nil")
+	c.Eq(0, len(*back.Secrets), "an explicit empty set must come back empty")
+
+	some := []string{"all", "aws-*"}
+	roundTrip(t, protocol.SpawnRequest{Cwd: "/tmp", Secrets: &some}, new(protocol.SpawnRequest))
+}
+
 func TestChildSummary_NullPID(t *testing.T) {
 	c := assert.NewCollecting(t)
 	cs := protocol.ChildSummary{

@@ -375,7 +375,7 @@ func (s *Server) GetChild(
 }
 
 // childAllowedSpawnFields is the set of SpawnRequest field numbers a caller
-// with child provenance may set (fields 1-14, 30-37: the child-reachable
+// with child provenance may set (fields 1-14, 30-38: the child-reachable
 // shape of SpawnRequest that predates the Wave 1 OPERATOR-ONLY range). Any
 // other set field — including one added in the future — is refused to a child
 // credential by default: firstOperatorOnlySet fails CLOSED on everything not
@@ -407,6 +407,12 @@ var childAllowedSpawnFields = map[protoreflect.FieldNumber]bool{
 	36: true,
 	// 37 (executors) is child-allowed: Controller.Spawn refuses any entry outside the spawner's own set.
 	37: true,
+	// 38 (secrets) is child-allowed: a child may pass a set, and the daemon's
+	// USE-TIME ancestor check, not this classification, bounds it. A name is
+	// usable only if it matches the child's own set AND every ancestor's, so a
+	// child can narrow what it was given but never widen it, and the sets are
+	// immutable after spawn.
+	38: true,
 }
 
 // firstOperatorOnlySet returns the wire name of the lowest-numbered field req
@@ -565,6 +571,7 @@ func connectapiSpawnParams(m *rafikiv1.SpawnRequest) SpawnParams {
 		ParentChildID:    m.GetParentChildId(),
 		ExecutorSelector: m.GetExecutorSelector(),
 		Executors:        m.GetExecutors(),
+		Secrets:          stringListPtr(m.GetSecrets()),
 		SkipDerivedIndex: m.GetSkipDerivedIndex(),
 		Notify:           m.GetNotify(),
 		ExecutorRef:      m.GetExecutorRef(),
@@ -628,6 +635,20 @@ func prefillFromProto(rows []*rafikiv1.PrefillRead) []protocol.PrefillRead {
 		})
 	}
 	return out
+}
+
+// stringListPtr unwraps a wire StringList into a TRI-STATE *[]string: nil
+// stays nil (the field was ABSENT, so the daemon inherits the spawner's set)
+// and a non-nil StringList becomes a non-nil pointer to a copy, so an empty
+// one keeps meaning "none". Collapsing the two would turn "inherit" into
+// "none", the same distinction the preset allowlists' StringList preserves.
+func stringListPtr(l *rafikiv1.StringList) *[]string {
+	if l == nil {
+		return nil
+	}
+	out := make([]string, 0, len(l.GetItems()))
+	out = append(out, l.GetItems()...)
+	return &out
 }
 
 // scriptFromProto maps the wire ScriptSpec onto the domain type, nil when the

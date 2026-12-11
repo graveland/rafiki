@@ -92,7 +92,7 @@ func TestPresetStoreTriStateRoundTrip(t *testing.T) {
 	for _, s := range slices {
 		_, err := st.Put(ctx, "", presets.Record{
 			Name: s.name, Kind: presets.KindFundi,
-			Tools: s.want, Skills: s.want, MCPServers: s.want,
+			Tools: s.want, Skills: s.want, MCPServers: s.want, Secrets: s.want,
 		})
 		ck.Require().NoError(err, "put %s", s.name)
 	}
@@ -107,6 +107,7 @@ func TestPresetStoreTriStateRoundTrip(t *testing.T) {
 			{"tools", got.Tools},
 			{"skills", got.Skills},
 			{"mcp_servers", got.MCPServers},
+			{"secrets", got.Secrets},
 		} {
 			switch {
 			case s.want == nil:

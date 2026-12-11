@@ -1041,6 +1041,7 @@ class SpawnRequest:
     home_executor: str = ""
     workspace_tools: str = ""
     executors: list[str] = dataclasses.field(default_factory=list)
+    secrets: Optional[StringList] = None
     max_depth: Optional[int] = None
     max_cost: Optional[float] = None
     max_children: Optional[int] = None
@@ -1115,6 +1116,8 @@ class SpawnRequest:
             out["workspaceTools"] = self.workspace_tools
         if self.executors:
             out["executors"] = [x for x in self.executors]
+        if self.secrets is not None:
+            out["secrets"] = self.secrets.to_dict()
         if self.max_depth is not None:
             out["maxDepth"] = self.max_depth
         if self.max_cost is not None:
@@ -1227,6 +1230,9 @@ class SpawnRequest:
         _v = _d.get("executors")
         if _v is not None:
             obj.executors = [x for x in _v]
+        _v = _d.get("secrets")
+        if _v is not None:
+            obj.secrets = StringList.from_dict(_v)
         _v = _d.get("maxDepth")
         if _v is not None:
             obj.max_depth = _int_in(_v)
@@ -5361,6 +5367,7 @@ class PresetRow:
     created_at: Optional[datetime.datetime] = None
     deleted_at: Optional[datetime.datetime] = None
     workspace_tools: str = ""
+    secrets: Optional[StringList] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -5408,6 +5415,8 @@ class PresetRow:
             out["deletedAt"] = _ts_out(self.deleted_at)
         if self.workspace_tools != "":
             out["workspaceTools"] = self.workspace_tools
+        if self.secrets is not None:
+            out["secrets"] = self.secrets.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "PresetRow":
@@ -5478,6 +5487,9 @@ class PresetRow:
         _v = _d.get("workspaceTools")
         if _v is not None:
             obj.workspace_tools = _v
+        _v = _d.get("secrets")
+        if _v is not None:
+            obj.secrets = StringList.from_dict(_v)
         return obj
 
 @dataclasses.dataclass
@@ -10543,6 +10555,244 @@ class SetTaskContentResponse:
         _v = _d.get("task")
         if _v is not None:
             obj.task = TaskRow.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class SecretField:
+    key: str = ""
+    env: str = ""
+    no_scrub: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.key != "":
+            out["key"] = self.key
+        if self.env != "":
+            out["env"] = self.env
+        if self.no_scrub != False:
+            out["noScrub"] = self.no_scrub
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SecretField":
+        obj = cls()
+        _v = _d.get("key")
+        if _v is not None:
+            obj.key = _v
+        _v = _d.get("env")
+        if _v is not None:
+            obj.env = _v
+        _v = _d.get("noScrub")
+        if _v is not None:
+            obj.no_scrub = _v
+        return obj
+
+@dataclasses.dataclass
+class SecretDefinition:
+    name: str = ""
+    description: str = ""
+    source: str = ""
+    path: str = ""
+    kv_version: int = 0
+    all_fields: bool = False
+    fields: list[SecretField] = dataclasses.field(default_factory=list)
+    version: int = 0
+    has_value: list[str] = dataclasses.field(default_factory=list)
+    updated_at: Optional[datetime.datetime] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        if self.description != "":
+            out["description"] = self.description
+        if self.source != "":
+            out["source"] = self.source
+        if self.path != "":
+            out["path"] = self.path
+        if self.kv_version != 0:
+            out["kvVersion"] = str(self.kv_version)
+        if self.all_fields != False:
+            out["allFields"] = self.all_fields
+        if self.fields:
+            out["fields"] = [x.to_dict() for x in self.fields]
+        if self.version != 0:
+            out["version"] = str(self.version)
+        if self.has_value:
+            out["hasValue"] = [x for x in self.has_value]
+        if self.updated_at is not None:
+            out["updatedAt"] = _ts_out(self.updated_at)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SecretDefinition":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("description")
+        if _v is not None:
+            obj.description = _v
+        _v = _d.get("source")
+        if _v is not None:
+            obj.source = _v
+        _v = _d.get("path")
+        if _v is not None:
+            obj.path = _v
+        _v = _d.get("kvVersion")
+        if _v is not None:
+            obj.kv_version = _int_in(_v)
+        _v = _d.get("allFields")
+        if _v is not None:
+            obj.all_fields = _v
+        _v = _d.get("fields")
+        if _v is not None:
+            obj.fields = [SecretField.from_dict(x) for x in _v]
+        _v = _d.get("version")
+        if _v is not None:
+            obj.version = _int_in(_v)
+        _v = _d.get("hasValue")
+        if _v is not None:
+            obj.has_value = [x for x in _v]
+        _v = _d.get("updatedAt")
+        if _v is not None:
+            obj.updated_at = _ts_in(_v, "updatedAt")
+        return obj
+
+@dataclasses.dataclass
+class PutSecretDefinitionRequest:
+    definition: Optional[SecretDefinition] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.definition is not None:
+            out["definition"] = self.definition.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PutSecretDefinitionRequest":
+        obj = cls()
+        _v = _d.get("definition")
+        if _v is not None:
+            obj.definition = SecretDefinition.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class PutSecretDefinitionResponse:
+    definition: Optional[SecretDefinition] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.definition is not None:
+            out["definition"] = self.definition.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PutSecretDefinitionResponse":
+        obj = cls()
+        _v = _d.get("definition")
+        if _v is not None:
+            obj.definition = SecretDefinition.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class DeleteSecretDefinitionRequest:
+    name: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "DeleteSecretDefinitionRequest":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        return obj
+
+@dataclasses.dataclass
+class DeleteSecretDefinitionResponse:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "DeleteSecretDefinitionResponse":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class ListSecretDefinitionsRequest:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListSecretDefinitionsRequest":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class ListSecretDefinitionsResponse:
+    rows: list[SecretDefinition] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.rows:
+            out["rows"] = [x.to_dict() for x in self.rows]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListSecretDefinitionsResponse":
+        obj = cls()
+        _v = _d.get("rows")
+        if _v is not None:
+            obj.rows = [SecretDefinition.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class PutSecretValueRequest:
+    name: str = ""
+    field: str = ""
+    value: bytes = b""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        if self.field != "":
+            out["field"] = self.field
+        if self.value != b"":
+            out["value"] = _b64_out(self.value)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PutSecretValueRequest":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("field")
+        if _v is not None:
+            obj.field = _v
+        _v = _d.get("value")
+        if _v is not None:
+            obj.value = _b64_in(_v)
+        return obj
+
+@dataclasses.dataclass
+class PutSecretValueResponse:
+    version: int = 0
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.version != 0:
+            out["version"] = str(self.version)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PutSecretValueResponse":
+        obj = cls()
+        _v = _d.get("version")
+        if _v is not None:
+            obj.version = _int_in(_v)
         return obj
 
 

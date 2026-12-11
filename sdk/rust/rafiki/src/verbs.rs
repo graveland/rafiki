@@ -253,6 +253,14 @@ impl Client {
 
     /// Spawn a child. A managed Daraja error reporting an uncertain reservation
     /// includes the allocated child ID and confirms that no launch RPC was sent.
+    ///
+    /// `secrets` is the child's secret set as patterns (`all`, a definition
+    /// name, or a glob where `*` matches any run of name characters and `?`
+    /// exactly one), TRI-STATE like the preset allowlists: an ABSENT
+    /// `StringList` leaves the field unset so the child inherits its spawner's
+    /// set (none for a top-level spawn), an empty one means none, and a list is
+    /// that set. Stored as patterns and checked at use against the child's set
+    /// and every ancestor's, so a child can narrow but never widen.
     pub async fn spawn(&self, req: &pb::SpawnRequest) -> Result<pb::SpawnResponse, Error> {
         self.unary("Spawn", req).await
     }
@@ -545,6 +553,58 @@ impl Client {
         req: &pb::DeleteMcpCredentialRequest,
     ) -> Result<pb::DeleteMcpCredentialResponse, Error> {
         self.unary("DeleteMcpCredential", req).await
+    }
+
+    /// The caller's own secret definitions. Each row names its fields and the
+    /// KEYS that carry a sealed value (`has_value`); a value is never returned,
+    /// by this verb or any other. Needs a user credential: the unix socket's
+    /// local trust and every child credential are `permission_denied`.
+    pub async fn list_secret_definitions(
+        &self,
+        req: &pb::ListSecretDefinitionsRequest,
+    ) -> Result<pb::ListSecretDefinitionsResponse, Error> {
+        self.unary("ListSecretDefinitions", req).await
+    }
+
+    /// Create or update one of the caller's secret definitions. The upsert is
+    /// keyed by `name`; the daemon assigns `version` and bumps it on every edit
+    /// (including a value write), so the request's `version`, `has_value` and
+    /// `updated_at` are ignored. `source` is `rafiki` (sealed in Postgres) or
+    /// `vault`; `fields` maps source keys to env names, and `no_scrub` marks a
+    /// non-secret value such as a username (it is the safe default's inverse:
+    /// false means the value IS scrubbed from tool output). Names and
+    /// descriptions reach agents through `secret_list`, so a description is
+    /// not secret, is capped at 200 characters and is stored with control
+    /// characters stripped. Values are written with
+    /// [`Client::put_secret_value`], never here.
+    pub async fn put_secret_definition(
+        &self,
+        req: &pb::PutSecretDefinitionRequest,
+    ) -> Result<pb::PutSecretDefinitionResponse, Error> {
+        self.unary("PutSecretDefinition", req).await
+    }
+
+    /// Tombstone one of the caller's definitions and delete its sealed values.
+    /// An unknown name is `not_found`. Every child that still holds the name
+    /// then fails at use with the same refusal an ungranted name gets.
+    pub async fn delete_secret_definition(
+        &self,
+        req: &pb::DeleteSecretDefinitionRequest,
+    ) -> Result<pb::DeleteSecretDefinitionResponse, Error> {
+        self.unary("DeleteSecretDefinition", req).await
+    }
+
+    /// Seal one field value of a `rafiki`-source definition and answer the
+    /// definition's version after the write. The value is never echoed: not in
+    /// the answer, not in an error, and not in a log. A value shorter than 8
+    /// bytes is `invalid_argument` unless the field is `no_scrub`, a `vault`
+    /// definition refuses every value write, and a daemon without
+    /// RAFIKI_SECRETS_KEY answers `unavailable` naming the variable.
+    pub async fn put_secret_value(
+        &self,
+        req: &pb::PutSecretValueRequest,
+    ) -> Result<pb::PutSecretValueResponse, Error> {
+        self.unary("PutSecretValue", req).await
     }
 }
 

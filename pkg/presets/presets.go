@@ -32,22 +32,27 @@ const (
 
 // Record is one row of conversations.presets.
 type Record struct {
-	ID                 int64
-	OwnerUserID        string // "" = the unattributed bucket, never "global"
-	Name               string
-	Description        string
-	Kind               string            // KindFundi | KindClaude | KindScript
-	Provider           string            // "" = unset (NULL)
-	Model              string            // "" = unset (NULL)
-	Thinking           string            // "" = unset (NULL)
-	Executor           string            // "" = unset (NULL); a label selector
-	Labels             map[string]string // never nil after a read
-	Tools              []string          // TRI-STATE: nil = kind default (all), non-nil empty = none
-	Skills             []string          // TRI-STATE, same rule
-	MCPServers         []string          // TRI-STATE, same rule
-	ContextFiles       *bool             // nil = default (on)
-	SystemPrompt       string            // "" = unset (NULL)
-	AppendSystemPrompt string            // "" = unset (NULL)
+	ID          int64
+	OwnerUserID string // "" = the unattributed bucket, never "global"
+	Name        string
+	Description string
+	Kind        string            // KindFundi | KindClaude | KindScript
+	Provider    string            // "" = unset (NULL)
+	Model       string            // "" = unset (NULL)
+	Thinking    string            // "" = unset (NULL)
+	Executor    string            // "" = unset (NULL); a label selector
+	Labels      map[string]string // never nil after a read
+	Tools       []string          // TRI-STATE: nil = kind default (all), non-nil empty = none
+	Skills      []string          // TRI-STATE, same rule
+	MCPServers  []string          // TRI-STATE, same rule
+	// Secrets is the preset's secret set as patterns ("all", names, globs).
+	// TRI-STATE, same rule as the allowlists: nil = the preset does not set
+	// it, so a spawn inherits its spawner's set; non-nil empty = none;
+	// non-empty = those patterns. Resolved once at spawn, never on resume.
+	Secrets            []string // TRI-STATE, same rule
+	ContextFiles       *bool    // nil = default (on)
+	SystemPrompt       string   // "" = unset (NULL)
+	AppendSystemPrompt string   // "" = unset (NULL)
 	MaxCost            *float64
 	MaxDepth           *int
 	MaxChildren        *int
@@ -77,6 +82,7 @@ type Spec struct {
 	Tools              *[]string         `json:"tools,omitempty"`
 	Skills             *[]string         `json:"skills,omitempty"`
 	MCPServers         *[]string         `json:"mcp_servers,omitempty"`
+	Secrets            *[]string         `json:"secrets,omitempty"`
 	ContextFiles       *bool             `json:"context_files,omitempty"`
 	SystemPrompt       string            `json:"system_prompt,omitempty"`
 	AppendSystemPrompt string            `json:"append_system_prompt,omitempty"`
@@ -130,6 +136,7 @@ func (s Spec) Record() Record {
 		Tools:              specSlice(s.Tools),
 		Skills:             specSlice(s.Skills),
 		MCPServers:         specSlice(s.MCPServers),
+		Secrets:            specSlice(s.Secrets),
 	}
 	if r.Kind == "" {
 		r.Kind = KindFundi
@@ -179,6 +186,7 @@ func SpecOf(r Record) Spec {
 		Tools:              recordSlice(r.Tools),
 		Skills:             recordSlice(r.Skills),
 		MCPServers:         recordSlice(r.MCPServers),
+		Secrets:            recordSlice(r.Secrets),
 	}
 	if len(r.Labels) > 0 {
 		s.Labels = r.Labels

@@ -11,9 +11,10 @@ import (
 )
 
 // TestPresetProtoRoundTripTriState pins the tri-state through the wire:
-// for each of tools/skills/mcp_servers, nil / empty / {"a"} survive
-// FromProto(ToProto(r)) with nil-ness preserved — nil = the kind's default,
-// non-nil empty = "none". It also pins the optional scalars (ContextFiles,
+// for each of tools/skills/mcp_servers/secrets, nil / empty / {"a"} survive
+// FromProto(ToProto(r)) with nil-ness preserved: nil = the kind's default
+// (for secrets: the preset does not set it), non-nil empty = "none". It also
+// pins the optional scalars (ContextFiles,
 // MaxCost nil vs 0, MaxDepth, MaxChildren), Labels, and the RFC3339 times.
 func TestPresetProtoRoundTripTriState(t *testing.T) {
 	c := assert.NewCollecting(t)
@@ -32,7 +33,7 @@ func TestPresetProtoRoundTripTriState(t *testing.T) {
 			name: "empty means none",
 			record: Record{
 				ID: 2, Name: "b", Kind: KindFundi, Labels: map[string]string{},
-				Tools: []string{}, Skills: []string{}, MCPServers: []string{},
+				Tools: []string{}, Skills: []string{}, MCPServers: []string{}, Secrets: []string{},
 				ContextFiles: ptr(false),
 				MaxCost:      ptr(0.0), MaxDepth: ptr(0), MaxChildren: ptr(0),
 				CreatedAt: created, DeletedAt: &deleted,
@@ -47,6 +48,7 @@ func TestPresetProtoRoundTripTriState(t *testing.T) {
 				Tools:        []string{"a"},
 				Skills:       []string{"b"},
 				MCPServers:   []string{"c"},
+				Secrets:      []string{"all", "aws-*"},
 				ContextFiles: ptr(false),
 				SystemPrompt: "sys", AppendSystemPrompt: "append",
 				MaxCost: ptr(1.5), MaxDepth: ptr(2), MaxChildren: ptr(3),
@@ -63,6 +65,7 @@ func TestPresetProtoRoundTripTriState(t *testing.T) {
 			{"tools", tc.record.Tools, got.Tools},
 			{"skills", tc.record.Skills, got.Skills},
 			{"mcp_servers", tc.record.MCPServers, got.MCPServers},
+			{"secrets", tc.record.Secrets, got.Secrets},
 		} {
 			msg := triStateDiff(f.want, f.gotF)
 			c.Eq("", msg, "%s: %s tri-state broken (%s): want %#v, got %#v", tc.name, f.name, msg, f.want, f.gotF)

@@ -475,7 +475,7 @@ message SpawnRequest {
   ScriptSpec script = 14;
 
   // Fields 15-29 are OPERATOR-ONLY: Spawn refuses them with PermissionDenied when the caller has child provenance.
-  // This is enforced as a child-ALLOWED set (fields 1-14, 30-37, see verbs.go's
+  // This is enforced as a child-ALLOWED set (fields 1-14, 30-38, see verbs.go's
   // childAllowedSpawnFields), not a literal list of these 15 -- so a NEW
   // SpawnRequest field is OPERATOR-ONLY by default. Adding one requires an
   // explicit decision: either add its number to childAllowedSpawnFields (and
@@ -575,6 +575,18 @@ message SpawnRequest {
   // spawner's home, else the spawner's set; a top-level spawn gets "all").
   // Child-allowed: a child can only hand on what it can already address.
   repeated string executors = 37;
+
+  // secrets is the child's secret set as patterns: "all", a definition name,
+  // or a glob where '*' matches any run of name characters and '?' exactly
+  // one. TRI-STATE: absent (no StringList) = inherit the spawner's set (none
+  // for a top-level spawn), present-and-empty = none, non-empty = that set.
+  // A bare repeated string has no presence, which is why this is a
+  // StringList, the wrapper the preset allowlists use. Stored as patterns and
+  // never expanded at spawn; the use-time check is the child's set AND every
+  // ancestor's, so a child can only narrow.
+  // Child-allowed: the use-time ancestor check, not this classification,
+  // bounds what a child may hand on.
+  StringList secrets = 38;
 
   // The three budgets are optional because zero and unset differ, in OPPOSITE
   // directions per field: unset max_depth means 1 and zero means "may not
@@ -1823,6 +1835,18 @@ service Control {
   // Requires expect_version. Zero creates only and requires no ID. A positive
   // version must match; if supplied, expect_memory_id must match as well.
   rpc PutMemoryGuarded(PutMemoryRequest) returns (PutMemoryResponse);
+  // Secret definitions are WRITE-ONLY over this plane: a definition can be
+  // written, deleted and listed, and a sealed value can be put, but no RPC
+  // ever returns a value to anyone. The owner is never a request field: it is
+  // the caller's own durable user id, so an admin gets no cross-owner read or
+  // write. All four are namedUser (the unix socket's local trust and every
+  // child credential are refused) and ownerExempt in the owner-isolation
+  // table. PutSecretValue on a vault definition is refused, and a daemon with
+  // no RAFIKI_SECRETS_KEY answers Unavailable.
+  rpc PutSecretDefinition(PutSecretDefinitionRequest) returns (PutSecretDefinitionResponse);
+  rpc DeleteSecretDefinition(DeleteSecretDefinitionRequest) returns (DeleteSecretDefinitionResponse);
+  rpc ListSecretDefinitions(ListSecretDefinitionsRequest) returns (ListSecretDefinitionsResponse);
+  rpc PutSecretValue(PutSecretValueRequest) returns (PutSecretValueResponse);
 }
 
 // SkillFileInfo describes one supporting file of a skill without carrying it:
@@ -2071,6 +2095,11 @@ message PresetRow {
   // executor-routed tools over MCP instead. Resolved once at spawn, never on
   // resume.
   string workspace_tools = 24;
+
+  // secrets is the preset's secret set, with the same tri-state as the
+  // tools/skills/mcp_servers allowlists: absent = the preset does not set it
+  // (a spawn inherits), present-and-empty = none, non-empty = those patterns.
+  StringList secrets = 25;
 
   reserved 20, 21;
 }
@@ -3307,3 +3336,51 @@ message SetTaskContentRequest {
 message SetTaskContentResponse {
   TaskRow task = 1;
 }
+
+// SecretField maps one source key to one environment variable. no_scrub is the
+// wire form of `scrub: false`: proto3's zero is false, so the SAFE default (the
+// value is scrubbed) needs no presence.
+message SecretField {
+  string key = 1;
+  string env = 2;
+  bool no_scrub = 3;
+}
+
+// SecretDefinition is one definition as the daemon stores it. It carries no
+// value: has_value names the FIELD KEYS that have a sealed value, never the
+// value itself. owner is not a field: the daemon resolves it from the
+// connection, so no request can name another owner.
+message SecretDefinition {
+  string name = 1;
+  string description = 2;
+  // source is "rafiki" (sealed in Postgres) or "vault".
+  string source = 3;
+  // path is the Vault path; empty for the rafiki source.
+  string path = 4;
+  // kv_version pins a Vault KV v2 version; 0 means latest.
+  int64 kv_version = 5;
+  // all_fields exposes every key a Vault response returns, under
+  // SECRET_<NAME>_<KEY>. Always false for the rafiki source.
+  bool all_fields = 6;
+  repeated SecretField fields = 7;
+  // version is bumped on every edit, including a value write.
+  int64 version = 8;
+  // has_value lists the field keys that have a sealed value; never the value.
+  repeated string has_value = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message PutSecretDefinitionRequest { SecretDefinition definition = 1; }
+message PutSecretDefinitionResponse { SecretDefinition definition = 1; }
+message DeleteSecretDefinitionRequest { string name = 1; }
+message DeleteSecretDefinitionResponse {}
+message ListSecretDefinitionsRequest {}
+message ListSecretDefinitionsResponse { repeated SecretDefinition rows = 1; }
+message PutSecretValueRequest {
+  string name = 1;
+  string field = 2;
+  bytes value = 3;
+}
+// version is the definition's version after the write, the same counter a
+// definition edit bumps.
+message PutSecretValueResponse { int64 version = 1; }

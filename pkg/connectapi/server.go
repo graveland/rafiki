@@ -96,6 +96,7 @@ type Server struct {
 	syncers         atomic.Pointer[PathSyncer]
 	tags            atomic.Pointer[TagManager]
 	execInstaller   atomic.Pointer[ExecutorInstaller]
+	secretDefs      atomic.Pointer[SecretManager]
 
 	taskLedgers atomic.Pointer[TaskLedgerSource]
 

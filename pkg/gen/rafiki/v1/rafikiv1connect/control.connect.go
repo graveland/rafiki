@@ -324,6 +324,17 @@ const (
 	// ControlPutMemoryGuardedProcedure is the fully-qualified name of the Control's PutMemoryGuarded
 	// RPC.
 	ControlPutMemoryGuardedProcedure = "/rafiki.v1.Control/PutMemoryGuarded"
+	// ControlPutSecretDefinitionProcedure is the fully-qualified name of the Control's
+	// PutSecretDefinition RPC.
+	ControlPutSecretDefinitionProcedure = "/rafiki.v1.Control/PutSecretDefinition"
+	// ControlDeleteSecretDefinitionProcedure is the fully-qualified name of the Control's
+	// DeleteSecretDefinition RPC.
+	ControlDeleteSecretDefinitionProcedure = "/rafiki.v1.Control/DeleteSecretDefinition"
+	// ControlListSecretDefinitionsProcedure is the fully-qualified name of the Control's
+	// ListSecretDefinitions RPC.
+	ControlListSecretDefinitionsProcedure = "/rafiki.v1.Control/ListSecretDefinitions"
+	// ControlPutSecretValueProcedure is the fully-qualified name of the Control's PutSecretValue RPC.
+	ControlPutSecretValueProcedure = "/rafiki.v1.Control/PutSecretValue"
 	// LoginBeginLoginProcedure is the fully-qualified name of the Login's BeginLogin RPC.
 	LoginBeginLoginProcedure = "/rafiki.v1.Login/BeginLogin"
 	// LoginCompleteLoginProcedure is the fully-qualified name of the Login's CompleteLogin RPC.
@@ -508,6 +519,18 @@ type ControlClient interface {
 	// Requires expect_version. Zero creates only and requires no ID. A positive
 	// version must match; if supplied, expect_memory_id must match as well.
 	PutMemoryGuarded(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
+	// Secret definitions are WRITE-ONLY over this plane: a definition can be
+	// written, deleted and listed, and a sealed value can be put, but no RPC
+	// ever returns a value to anyone. The owner is never a request field: it is
+	// the caller's own durable user id, so an admin gets no cross-owner read or
+	// write. All four are namedUser (the unix socket's local trust and every
+	// child credential are refused) and ownerExempt in the owner-isolation
+	// table. PutSecretValue on a vault definition is refused, and a daemon with
+	// no RAFIKI_SECRETS_KEY answers Unavailable.
+	PutSecretDefinition(context.Context, *connect.Request[v1.PutSecretDefinitionRequest]) (*connect.Response[v1.PutSecretDefinitionResponse], error)
+	DeleteSecretDefinition(context.Context, *connect.Request[v1.DeleteSecretDefinitionRequest]) (*connect.Response[v1.DeleteSecretDefinitionResponse], error)
+	ListSecretDefinitions(context.Context, *connect.Request[v1.ListSecretDefinitionsRequest]) (*connect.Response[v1.ListSecretDefinitionsResponse], error)
+	PutSecretValue(context.Context, *connect.Request[v1.PutSecretValueRequest]) (*connect.Response[v1.PutSecretValueResponse], error)
 }
 
 // NewControlClient constructs a client for the rafiki.v1.Control service. By default, it uses the
@@ -1307,6 +1330,30 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			connect.WithSchema(controlMethods.ByName("PutMemoryGuarded")),
 			connect.WithClientOptions(opts...),
 		),
+		putSecretDefinition: connect.NewClient[v1.PutSecretDefinitionRequest, v1.PutSecretDefinitionResponse](
+			httpClient,
+			baseURL+ControlPutSecretDefinitionProcedure,
+			connect.WithSchema(controlMethods.ByName("PutSecretDefinition")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteSecretDefinition: connect.NewClient[v1.DeleteSecretDefinitionRequest, v1.DeleteSecretDefinitionResponse](
+			httpClient,
+			baseURL+ControlDeleteSecretDefinitionProcedure,
+			connect.WithSchema(controlMethods.ByName("DeleteSecretDefinition")),
+			connect.WithClientOptions(opts...),
+		),
+		listSecretDefinitions: connect.NewClient[v1.ListSecretDefinitionsRequest, v1.ListSecretDefinitionsResponse](
+			httpClient,
+			baseURL+ControlListSecretDefinitionsProcedure,
+			connect.WithSchema(controlMethods.ByName("ListSecretDefinitions")),
+			connect.WithClientOptions(opts...),
+		),
+		putSecretValue: connect.NewClient[v1.PutSecretValueRequest, v1.PutSecretValueResponse](
+			httpClient,
+			baseURL+ControlPutSecretValueProcedure,
+			connect.WithSchema(controlMethods.ByName("PutSecretValue")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -1443,6 +1490,10 @@ type controlClient struct {
 	uninstallExecutor        *connect.Client[v1.UninstallExecutorRequest, v1.UninstallExecutorResponse]
 	setTaskContent           *connect.Client[v1.SetTaskContentRequest, v1.SetTaskContentResponse]
 	putMemoryGuarded         *connect.Client[v1.PutMemoryRequest, v1.PutMemoryResponse]
+	putSecretDefinition      *connect.Client[v1.PutSecretDefinitionRequest, v1.PutSecretDefinitionResponse]
+	deleteSecretDefinition   *connect.Client[v1.DeleteSecretDefinitionRequest, v1.DeleteSecretDefinitionResponse]
+	listSecretDefinitions    *connect.Client[v1.ListSecretDefinitionsRequest, v1.ListSecretDefinitionsResponse]
+	putSecretValue           *connect.Client[v1.PutSecretValueRequest, v1.PutSecretValueResponse]
 }
 
 // GetHistory calls rafiki.v1.Control.GetHistory.
@@ -2100,6 +2151,26 @@ func (c *controlClient) PutMemoryGuarded(ctx context.Context, req *connect.Reque
 	return c.putMemoryGuarded.CallUnary(ctx, req)
 }
 
+// PutSecretDefinition calls rafiki.v1.Control.PutSecretDefinition.
+func (c *controlClient) PutSecretDefinition(ctx context.Context, req *connect.Request[v1.PutSecretDefinitionRequest]) (*connect.Response[v1.PutSecretDefinitionResponse], error) {
+	return c.putSecretDefinition.CallUnary(ctx, req)
+}
+
+// DeleteSecretDefinition calls rafiki.v1.Control.DeleteSecretDefinition.
+func (c *controlClient) DeleteSecretDefinition(ctx context.Context, req *connect.Request[v1.DeleteSecretDefinitionRequest]) (*connect.Response[v1.DeleteSecretDefinitionResponse], error) {
+	return c.deleteSecretDefinition.CallUnary(ctx, req)
+}
+
+// ListSecretDefinitions calls rafiki.v1.Control.ListSecretDefinitions.
+func (c *controlClient) ListSecretDefinitions(ctx context.Context, req *connect.Request[v1.ListSecretDefinitionsRequest]) (*connect.Response[v1.ListSecretDefinitionsResponse], error) {
+	return c.listSecretDefinitions.CallUnary(ctx, req)
+}
+
+// PutSecretValue calls rafiki.v1.Control.PutSecretValue.
+func (c *controlClient) PutSecretValue(ctx context.Context, req *connect.Request[v1.PutSecretValueRequest]) (*connect.Response[v1.PutSecretValueResponse], error) {
+	return c.putSecretValue.CallUnary(ctx, req)
+}
+
 // ControlHandler is an implementation of the rafiki.v1.Control service.
 type ControlHandler interface {
 	GetHistory(context.Context, *connect.Request[v1.GetHistoryRequest]) (*connect.Response[v1.GetHistoryResponse], error)
@@ -2278,6 +2349,18 @@ type ControlHandler interface {
 	// Requires expect_version. Zero creates only and requires no ID. A positive
 	// version must match; if supplied, expect_memory_id must match as well.
 	PutMemoryGuarded(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error)
+	// Secret definitions are WRITE-ONLY over this plane: a definition can be
+	// written, deleted and listed, and a sealed value can be put, but no RPC
+	// ever returns a value to anyone. The owner is never a request field: it is
+	// the caller's own durable user id, so an admin gets no cross-owner read or
+	// write. All four are namedUser (the unix socket's local trust and every
+	// child credential are refused) and ownerExempt in the owner-isolation
+	// table. PutSecretValue on a vault definition is refused, and a daemon with
+	// no RAFIKI_SECRETS_KEY answers Unavailable.
+	PutSecretDefinition(context.Context, *connect.Request[v1.PutSecretDefinitionRequest]) (*connect.Response[v1.PutSecretDefinitionResponse], error)
+	DeleteSecretDefinition(context.Context, *connect.Request[v1.DeleteSecretDefinitionRequest]) (*connect.Response[v1.DeleteSecretDefinitionResponse], error)
+	ListSecretDefinitions(context.Context, *connect.Request[v1.ListSecretDefinitionsRequest]) (*connect.Response[v1.ListSecretDefinitionsResponse], error)
+	PutSecretValue(context.Context, *connect.Request[v1.PutSecretValueRequest]) (*connect.Response[v1.PutSecretValueResponse], error)
 }
 
 // NewControlHandler builds an HTTP handler from the service implementation. It returns the path on
@@ -3073,6 +3156,30 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		connect.WithSchema(controlMethods.ByName("PutMemoryGuarded")),
 		connect.WithHandlerOptions(opts...),
 	)
+	controlPutSecretDefinitionHandler := connect.NewUnaryHandler(
+		ControlPutSecretDefinitionProcedure,
+		svc.PutSecretDefinition,
+		connect.WithSchema(controlMethods.ByName("PutSecretDefinition")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlDeleteSecretDefinitionHandler := connect.NewUnaryHandler(
+		ControlDeleteSecretDefinitionProcedure,
+		svc.DeleteSecretDefinition,
+		connect.WithSchema(controlMethods.ByName("DeleteSecretDefinition")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlListSecretDefinitionsHandler := connect.NewUnaryHandler(
+		ControlListSecretDefinitionsProcedure,
+		svc.ListSecretDefinitions,
+		connect.WithSchema(controlMethods.ByName("ListSecretDefinitions")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlPutSecretValueHandler := connect.NewUnaryHandler(
+		ControlPutSecretValueProcedure,
+		svc.PutSecretValue,
+		connect.WithSchema(controlMethods.ByName("PutSecretValue")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/rafiki.v1.Control/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case ControlGetHistoryProcedure:
@@ -3337,6 +3444,14 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlSetTaskContentHandler.ServeHTTP(w, r)
 		case ControlPutMemoryGuardedProcedure:
 			controlPutMemoryGuardedHandler.ServeHTTP(w, r)
+		case ControlPutSecretDefinitionProcedure:
+			controlPutSecretDefinitionHandler.ServeHTTP(w, r)
+		case ControlDeleteSecretDefinitionProcedure:
+			controlDeleteSecretDefinitionHandler.ServeHTTP(w, r)
+		case ControlListSecretDefinitionsProcedure:
+			controlListSecretDefinitionsHandler.ServeHTTP(w, r)
+		case ControlPutSecretValueProcedure:
+			controlPutSecretValueHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -3868,6 +3983,22 @@ func (UnimplementedControlHandler) SetTaskContent(context.Context, *connect.Requ
 
 func (UnimplementedControlHandler) PutMemoryGuarded(context.Context, *connect.Request[v1.PutMemoryRequest]) (*connect.Response[v1.PutMemoryResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.PutMemoryGuarded is not implemented"))
+}
+
+func (UnimplementedControlHandler) PutSecretDefinition(context.Context, *connect.Request[v1.PutSecretDefinitionRequest]) (*connect.Response[v1.PutSecretDefinitionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.PutSecretDefinition is not implemented"))
+}
+
+func (UnimplementedControlHandler) DeleteSecretDefinition(context.Context, *connect.Request[v1.DeleteSecretDefinitionRequest]) (*connect.Response[v1.DeleteSecretDefinitionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.DeleteSecretDefinition is not implemented"))
+}
+
+func (UnimplementedControlHandler) ListSecretDefinitions(context.Context, *connect.Request[v1.ListSecretDefinitionsRequest]) (*connect.Response[v1.ListSecretDefinitionsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ListSecretDefinitions is not implemented"))
+}
+
+func (UnimplementedControlHandler) PutSecretValue(context.Context, *connect.Request[v1.PutSecretValueRequest]) (*connect.Response[v1.PutSecretValueResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.PutSecretValue is not implemented"))
 }
 
 // LoginClient is a client for the rafiki.v1.Login service.

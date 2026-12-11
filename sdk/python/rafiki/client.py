@@ -405,6 +405,7 @@ class Client:
         executor: "str | None" = None,
         executor_ref: "str | None" = None,
         executors: "list[str] | None" = None,
+        secrets: "list[str] | None" = None,
         home_executor: "str | None" = None,
         script: "dict | _gen.control_pb.SpawnRequest.ScriptSpec | None" = None,
         prefill: "Iterable | None" = None,
@@ -472,6 +473,14 @@ class Client:
         or ids from the caller's own set, or ``["all"]``). A bare string raises
         ``TypeError``.
 
+        ``secrets`` is the child's secret set as patterns: ``"all"``, a
+        definition name, or a glob over names (``*`` any run, ``?`` one).
+        TRI-STATE: ``None`` leaves the field absent, so the child inherits its
+        spawner's set (none for a top-level spawn); ``[]`` means none; a list
+        is that set. Stored as patterns and checked at use against the child's
+        set AND every ancestor's, so a child can narrow but never widen. A
+        bare string raises ``TypeError``.
+
         ``home_executor`` names (machine label or id) the executor where
         ``cwd`` applies and project context (CLAUDE.md/AGENTS.md) and project
         skills are read from. It is NOT a default for tool calls, and it must
@@ -489,6 +498,10 @@ class Client:
         if isinstance(executors, (str, bytes)):
             # list("greyshift") would silently address eight one-letter executors.
             raise TypeError("executors must be a list of strings, not a single string")
+        if isinstance(secrets, (str, bytes)):
+            # list("all") would silently become ["a", "l", "l"], three patterns
+            # that match nothing a caller meant.
+            raise TypeError("secrets must be a list of strings, not a single string")
         req = _gen.control_pb.SpawnRequest(
             cwd=cwd if cwd else os.getcwd(),
             name=name or "",
@@ -525,6 +538,10 @@ class Client:
             req.notify = notify
         if workspace_tools is not None:
             req.workspace_tools = workspace_tools
+        if secrets is not None:
+            # Tri-state: None stays absent (inherit), [] becomes an EMPTY
+            # StringList (none), a list becomes those patterns.
+            req.secrets = _gen.control_pb.StringList(items=[str(s) for s in secrets])
         resp = self._call("Spawn", req, _gen.control_pb.SpawnResponse)
         child_id = resp.child_id
         for w in resp.warnings:
@@ -928,11 +945,78 @@ class Client:
     def put_preset(self, preset) -> _gen.control_pb.PresetRow:
         """Save a new version of a preset (a user credential only). ``preset``
         is a PresetRow or a dict in ``rafiki preset get -j``'s shape: snake_case
-        fields, and tools/skills/mcp_servers as plain lists — absent means the
-        kind's default (all), ``[]`` means none. Returns the stored row."""
+        fields, and tools/skills/mcp_servers/secrets as plain lists. For the
+        three allowlists, absent means the kind's default (all) and ``[]`` means
+        none; for ``secrets``, absent means the preset does not set it, so a
+        spawn inherits its spawner's set, and ``[]`` means none. Returns the
+        stored row."""
         row = preset if isinstance(preset, _gen.control_pb.PresetRow) else _preset_from_dict(preset)
         req = _gen.control_pb.PutPresetRequest(preset=row)
         return self._call("PutPreset", req, _gen.control_pb.PutPresetResponse).preset
+
+    # ── secret definitions ───────────────────────────────────────────────────
+
+    def list_secret_definitions(self) -> "list":
+        """The caller's own secret definitions. Each row names its fields and
+        the KEYS that have a sealed value (``has_value``); a value is never
+        returned, by this verb or any other. Needs a user credential: the unix
+        socket's local trust and every child credential are refused."""
+        req = _gen.control_pb.ListSecretDefinitionsRequest()
+        return self._call(
+            "ListSecretDefinitions", req, _gen.control_pb.ListSecretDefinitionsResponse
+        ).rows
+
+    def put_secret_definition(self, definition) -> _gen.control_pb.SecretDefinition:
+        """Create or update one of the caller's secret definitions (an upsert
+        by ``name``; the daemon assigns ``version`` and bumps it on every edit).
+
+        ``definition`` is a SecretDefinition or a dict with snake_case keys:
+        ``name``, ``description``, ``source`` (``"rafiki"`` or ``"vault"``),
+        ``path``/``kv_version``/``all_fields`` for Vault, and ``fields`` as a
+        list of ``{"key", "env", "no_scrub"}``. ``no_scrub`` is the safe
+        default's inverse: false (the default) means the value is scrubbed
+        from tool output. Returns the stored definition; its ``has_value``
+        names the field keys that already have a sealed value.
+
+        Names and descriptions are shown to agents (``secret_list`` and error
+        messages), so a description is not secret and is capped at 200
+        characters with control characters stripped. Values are written with
+        :meth:`put_secret_value`, never here."""
+        row = (
+            definition
+            if isinstance(definition, _gen.control_pb.SecretDefinition)
+            else _secret_definition_from_dict(definition)
+        )
+        req = _gen.control_pb.PutSecretDefinitionRequest(definition=row)
+        return self._call(
+            "PutSecretDefinition", req, _gen.control_pb.PutSecretDefinitionResponse
+        ).definition
+
+    def delete_secret_definition(self, name: str) -> None:
+        """Tombstone one of the caller's definitions and delete its sealed
+        values. An unknown name raises ConnectError not_found. Every child that
+        still holds the name then fails at use with the same refusal an
+        ungranted name gets."""
+        req = _gen.control_pb.DeleteSecretDefinitionRequest(name=name)
+        self._call("DeleteSecretDefinition", req, _gen.control_pb.DeleteSecretDefinitionResponse)
+
+    def put_secret_value(self, name: str, field: str, value: "bytes | str") -> int:
+        """Seal one field value of a ``rafiki``-source definition and return
+        the definition's version after the write.
+
+        ``value`` is bytes (a str is encoded as UTF-8). It is never echoed:
+        not in the answer, not in an error, and not in a log. A value shorter
+        than 8 bytes is refused unless the field is ``no_scrub``, and a
+        ``vault`` definition refuses every value write. A daemon without
+        RAFIKI_SECRETS_KEY answers unavailable naming the variable."""
+        if isinstance(value, str):
+            value = value.encode("utf-8")
+        elif not isinstance(value, (bytes, bytearray, memoryview)):
+            raise TypeError("value must be bytes or str")
+        req = _gen.control_pb.PutSecretValueRequest(name=name, field=field, value=bytes(value))
+        return self._call(
+            "PutSecretValue", req, _gen.control_pb.PutSecretValueResponse
+        ).version
 
     # ── recall and memories ──────────────────────────────────────────────────
 
@@ -1901,7 +1985,7 @@ class Client:
 # Fields a stored preset row carries that a put never sets: accepted (so a
 # `rafiki preset get -j` document round-trips) and dropped.
 _PRESET_READ_ONLY = ("version", "written_by_child", "created_at", "deleted_at")
-_PRESET_LISTS = ("tools", "skills", "mcp_servers")
+_PRESET_LISTS = ("tools", "skills", "mcp_servers", "secrets")
 
 
 def _preset_from_dict(d: dict) -> _gen.control_pb.PresetRow:
@@ -1916,6 +2000,40 @@ def _preset_from_dict(d: dict) -> _gen.control_pb.PresetRow:
         if kw.get(k) is not None:
             kw[k] = _gen.control_pb.StringList(items=[str(x) for x in kw[k]])
     return _gen.control_pb.PresetRow(**kw)
+
+
+# A secret definition's put never sets these: the daemon owns the version, the
+# value-presence list and the timestamp, so a `rafiki secret get -j` document
+# round-trips through a put without them.
+_SECRET_DEFINITION_READ_ONLY = ("version", "has_value", "updated_at")
+_SECRET_FIELD_KEYS = ("key", "env", "no_scrub")
+
+
+def _secret_field_from_dict(d: dict) -> _gen.control_pb.SecretField:
+    unknown = sorted(set(d) - set(_SECRET_FIELD_KEYS))
+    if unknown:
+        raise ValueError("secret field: unknown field(s) %s" % ", ".join(unknown))
+    return _gen.control_pb.SecretField(
+        key=str(d.get("key", "")),
+        env=str(d.get("env", "")),
+        # no_scrub is the inverse of the safe default: absent means the value
+        # IS scrubbed from tool output.
+        no_scrub=bool(d.get("no_scrub", False)),
+    )
+
+
+def _secret_definition_from_dict(d: dict) -> _gen.control_pb.SecretDefinition:
+    fields = {f.name for f in dataclasses.fields(_gen.control_pb.SecretDefinition)}
+    unknown = sorted(set(d) - fields)
+    if unknown:
+        raise ValueError("secret definition: unknown field(s) %s" % ", ".join(unknown))
+    kw = {k: v for k, v in d.items() if k not in _SECRET_DEFINITION_READ_ONLY}
+    if kw.get("fields") is not None:
+        kw["fields"] = [
+            f if isinstance(f, _gen.control_pb.SecretField) else _secret_field_from_dict(f)
+            for f in kw["fields"]
+        ]
+    return _gen.control_pb.SecretDefinition(**kw)
 
 
 def _script_spec(spec) -> _gen.control_pb.SpawnRequest.ScriptSpec:

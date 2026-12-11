@@ -127,6 +127,11 @@ type SpawnParams struct {
 	ExecutorSelector string
 	// Executors: see SpawnRequest.executors; child-allowed.
 	Executors []string
+	// Secrets: see SpawnRequest.secrets; child-allowed. TRI-STATE, carried as a
+	// pointer so the daemon can tell "absent, inherit the spawner's set" (nil)
+	// from "none" (non-nil empty). Never expanded here: the daemon stores the
+	// patterns and checks them at use.
+	Secrets *[]string
 	// SkipDerivedIndex: see SpawnRequest.skip_derived_index; child-allowed.
 	SkipDerivedIndex bool
 	// Notify: see SpawnRequest.notify; child-allowed.

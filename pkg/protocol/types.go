@@ -464,6 +464,16 @@ type SpawnRequest struct {
 	// ["all"]) before anything reads it. Empty means the daemon chooses.
 	Executors []string `json:"executors,omitempty"`
 
+	// Secrets is the child's secret set as patterns: "all", a definition
+	// name, or a glob over names ('*' any run, '?' one; no '**'). TRI-STATE,
+	// the same rule the preset allowlists follow: nil = the field was absent,
+	// so the child inherits its spawner's set (none for a top-level spawn);
+	// non-nil empty = none; non-empty = that set. Stored as patterns and never
+	// expanded at spawn, so a glob covers a definition created later. The
+	// use-time check is the child's set AND every ancestor's, which is why a
+	// child may pass a set here (SpawnRequest.secrets = 38, child-allowed).
+	Secrets *[]string `json:"secrets,omitempty"`
+
 	// WorkspaceTools, for a claude child: "rafiki" disallows Claude Code's
 	// built-in file and shell tools and serves rafiki's executor-routed tools
 	// over MCP instead; "native" keeps the built-ins. Empty is the daemon's

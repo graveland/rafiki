@@ -95,7 +95,9 @@ idle)`, `follow_events(req, policy)` (see below), `send` (see below), `spawn`, `
 `resume`, `rename`, `set_budget`, `list_presets`, `list_models`,
 `list_model_aliases`, `put_model_alias`, `delete_model_alias`, `tag`, `untag`, `list_tags`, `list_executors`, `install_executor`, `uninstall_executor`, `begin_provider_login`, `complete_provider_login`,
 `delete_provider_credential`, `begin_mcp_login`, `complete_mcp_login`,
-`delete_mcp_credential`. `unary` and `server_stream` are public, so an
+`delete_mcp_credential`, `list_secret_definitions`, `put_secret_definition`,
+`delete_secret_definition`, `put_secret_value`. `unary` and `server_stream` are
+public, so an
 RPC added to `control.proto` is callable immediately (regenerate first). `pb`
 holds the `rafiki.v1` messages and `daraja_pb` the `rafiki.daraja.v1` ones the
 `Daraja*` RPCs carry.
@@ -170,6 +172,17 @@ itself. `SpawnResponse.warnings` carries the non-fatal spawn diagnostics (a
 selector matching no live executor yet, no home executor resolved, a home
 executor not connected): the child still started, so surface them rather than
 treating them as a failure.
+
+`SpawnRequest.secrets` is the child's secret set as patterns (`all`, a
+definition name, or a glob where `*` matches any run of name characters and
+`?` exactly one), set on the generated request as a `StringList`:
+`secrets: Some(pb::StringList { items: vec!["github".into(), "aws-*".into()] })`.
+TRI-STATE, the same rule the preset allowlists follow: `None` leaves the field
+absent, so the child inherits its spawner's set (none for a top-level spawn);
+an empty `items` list means none; a non-empty one is that set. Stored as
+patterns and never expanded at spawn, and checked at use against the child's
+set AND every ancestor's, so a child can narrow what it was given but never
+widen it.
 
 `tag` / `untag` / `list_tags` manage the calling connection OWNER's tags. A tag
 is a named, scoped handle to a node: naming it is the grant to fork from it,
@@ -367,6 +380,22 @@ gone. Both or neither is `invalid_argument`; a grant the caller does not have is
 empty message), matching `delete_provider_credential` rather than `()`. No token,
 client secret or callback code ever appears in a response — the daemon holds
 every credential.
+
+`list_secret_definitions` / `put_secret_definition` / `delete_secret_definition`
+/ `put_secret_value` manage the CALLING USER's own secret definitions: the
+owner is resolved from the connection, never from a request field, so an admin
+gets no cross-owner read or write. They need a user credential (`permission_denied`
+for the unix socket's local trust and for every child credential). A definition
+is an upsert by `name`: `source` is `rafiki` (sealed in Postgres) or `vault`,
+`fields` maps source keys to env names, and `no_scrub` marks a non-secret value
+such as a username (false, the default, means the value IS scrubbed from tool
+output). The daemon assigns `version`, so the request's `version`, `has_value`
+and `updated_at` are ignored. Values are WRITE-ONLY: `put_secret_value` seals
+one field and answers the definition's new version, and no verb ever returns a
+value, and `has_value` names only the field KEYS that have one. A value shorter
+than 8 bytes is `invalid_argument` unless the field is `no_scrub`, a `vault`
+definition refuses every value write, a daemon without RAFIKI_SECRETS_KEY
+answers `unavailable` naming the variable, and an unknown name is `not_found`.
 
 ## Errors: nothing is retried
 

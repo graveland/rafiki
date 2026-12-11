@@ -288,6 +288,13 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	"RecallBackfill": ownerExempt,
 	"RecallStatus":   ownerExempt,
 
+	// Secret definitions: the owner is the caller's own user id, resolved from
+	// the connection, and no request field names one.
+	"PutSecretDefinition":    ownerExempt,
+	"DeleteSecretDefinition": ownerExempt,
+	"ListSecretDefinitions":  ownerExempt,
+	"PutSecretValue":         ownerExempt,
+
 	"Notify": ownerExempt,
 
 	"DarajaLaunch": ownerExempt,
@@ -367,6 +374,11 @@ var ownerExemptReasons = map[string]string{
 
 	"PutPreset":    "presets resolve against the connection's owner",
 	"DeletePreset": "presets resolve against the connection's owner",
+
+	"PutSecretDefinition":    "owner is the caller's own user id; no request field names an owner",
+	"DeleteSecretDefinition": "owner is the caller's own user id; no request field names an owner",
+	"ListSecretDefinitions":  "owner is the caller's own user id; no request field names an owner",
+	"PutSecretValue":         "owner is the caller's own user id; no request field names an owner",
 
 	"Untag":    "tags are keyed by the connection's owner in pkg/tagsdb; a foreign tag id is not found",
 	"ListTags": "tags are keyed by the connection's owner in pkg/tagsdb; a foreign tag id is not found",

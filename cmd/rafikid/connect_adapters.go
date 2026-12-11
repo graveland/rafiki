@@ -531,6 +531,10 @@ func buildProtocolSpawnRequest(p connectapi.SpawnParams) protocol.SpawnRequest {
 		ParentChildID:    p.ParentChildID,
 		ExecutorSelector: p.ExecutorSelector,
 		Executors:        p.Executors,
+		// TRI-STATE, copied as the pointer: nil is "the wire sent no set, so the
+		// child inherits its spawner's", which Controller.Spawn resolves once at
+		// spawn. Dereferencing it here would collapse that into "none".
+		Secrets:          p.Secrets,
 		SkipDerivedIndex: p.SkipDerivedIndex,
 		Notify:           p.Notify,
 		// Raw, un-normalized: Controller.Spawn is the one place an absent choice

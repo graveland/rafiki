@@ -159,10 +159,29 @@ c.stop(child)                             # graceful, then the kill ladder;
 
 # Presets (owner-scoped; a child credential may read, only a user may put).
 # put_preset takes a PresetRow or `rafiki preset get -j`'s dict shape:
-# tools/skills/mcp_servers absent = the kind's default, [] = none.
+# tools/skills/mcp_servers/secrets absent = the kind's default, [] = none.
 seats = c.list_presets("review:")         # latest live row per name
 seat  = c.get_preset("review:reviewer")   # not_found raises ConnectError
 c.put_preset({"name": "review:reviewer", "kind": "fundi", "model": "...", "skills": []})
+
+# Secret definitions (user credentials only; the owner is always the caller).
+# A definition names fields and their env vars; a value is write-only: no verb
+# ever returns one, and has_value names only the KEYS that have a sealed value.
+c.put_secret_definition({
+    "name": "github",
+    "description": "PAT for brentg/* repos",
+    "source": "rafiki",
+    "fields": [{"key": "token", "env": "GH_TOKEN"}],
+})
+c.put_secret_value("github", "token", b"ghp_...")   # bytes or str; returns the version
+rows = c.list_secret_definitions()                  # rows[0].has_value == ["token"]
+c.delete_secret_definition("github")                # tombstone; values are deleted
+
+# `secrets` on a spawn is the child's secret set as patterns ("all", a name, or
+# a glob). None leaves it unset so the child inherits its spawner's set (none
+# for a top-level spawn), [] means none, and a list is that set. A child can
+# narrow what it was given but never widen it.
+remote = c.spawn(preset="impl", secrets=["github", "aws-*"])
 
 # Memory keys are full dot-separated paths, such as "infra.notes".
 # Recall and memories (owner-scoped: reads and writes act as the caller's
