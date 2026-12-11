@@ -108,6 +108,7 @@ Three Swahili words, three roles:
 | [Installing rafiki](docs/guide/install.md) | `rafiki setup`, upgrades, what it configures |
 | [The cockpit and web UI](docs/guide/cockpit.md) | watching and driving agents; keys |
 | [Agents and subagents](docs/guide/agents.md) | child kinds, script children, subagent trees, limits, presets |
+| [Agent secrets](docs/guide/secrets.md) | named credentials for agents: definitions, the `secrets` set, scrubbing, the threat model |
 | [Executors, daraja and sandboxes](docs/guide/executors.md) | where agents run and what they can touch |
 | [Repos, skills and the Python SDK](docs/guide/repos-and-skills.md) | shared code and skills; scripting rafiki |
 | [Recall and memory](docs/guide/recall.md) | searching past conversations, `rafiki memory render`, and the SessionStart hook |

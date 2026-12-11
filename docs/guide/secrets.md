@@ -1,0 +1,349 @@
+# Agent secrets
+
+An agent that needs a credential (gh, a cloud API, a database) normally gets it
+from whatever sits in its executor's environment or home directory, which hands
+every agent on that machine every credential it has. A **secret definition**
+replaces that with a named grant: the agent asks for a name, the daemon resolves
+it, and the value reaches the tool as environment for one call. The value never
+enters the model's context, the conversation tree, recall or telemetry in the
+ordinary case, and it is never returned by any RPC.
+
+## Definitions
+
+A definition is a per-owner record with no value in it:
+
+```
+name:        github
+description: PAT for brentg/* repos, read+write
+source:      rafiki
+fields:
+  token: GH_TOKEN
+```
+
+```
+name:        staging-db
+description: read-only role on staging postgres, fresh per agent
+source:      rafiki
+fields:
+  username: { env: PGUSER, scrub: false }
+  password: PGPASSWORD
+```
+
+- **name** is what an agent passes to a tool (`secret_list` shows it).
+- **description** is what `secret_list` shows the model.
+- **source** says where the values come from. `rafiki` seals them in Postgres:
+  one blob per field in `conversations.secret_value`, AES-256-GCM under
+  `RAFIKI_SECRETS_KEY`, bound by associated data to
+  `owner|secret|<definition id>|<field>`.
+- **fields** maps the source's key to the environment variable the value is
+  exposed as. A field can be marked as not secret (a trailing `!` in the TUI,
+  `--no-scrub` on the CLI): it is then left out of the scrub set and exempt from
+  the minimum-length rule, which is what a username or a host name needs.
+
+Vault is not yet available: a `vault` definition can be created and listed, and
+every call that names one is refused.
+
+The daemon needs `RAFIKI_SECRETS_KEY` (base64 of exactly 32 bytes) to seal and
+open values. `rafiki setup` writes one into `service.env`, adopting a key you
+already exported rather than generating a second one, and never rotates it:
+rotating orphans every sealed value and every stored provider login. A daemon
+with no key still serves the definition verbs, answers `Unavailable` for a value
+write, and refuses every resolve. The daemon removes the variable from its own
+environment once the box is in memory, so nothing it starts inherits it.
+
+### Names, env names and descriptions
+
+- A name matches `^[a-z0-9][a-z0-9._-]{0,63}$`. `all` and `none` are refused as
+  names: both are settings literals, so a definition called either could never
+  be selected (the globs `al?` and `non?` do select them).
+- An env name matches `^[A-Z_][A-Z0-9_]*$` and must be unique within a
+  definition. These are refused because they change how a command executes or
+  collide with rafiki's own: `PATH`, `IFS`, `BASH_ENV`, `ENV`, `AI_AGENT`, and
+  any name with the prefix `LD_`, `DYLD_`, `RAFIKI_` or `ANTHROPIC_`.
+- A description is capped at 200 characters with control characters stripped.
+  **Names and descriptions reach the model**, through `secret_list` and through
+  error messages, so neither is secret: a description is a prompt-injection
+  channel for whoever can write one, and the CLI says so where you type it.
+
+A value for a field that is scrubbed must be at least 8 bytes. A shorter value
+is refused at write, because scrubbing it would redact ordinary output.
+
+A definition's `(owner, name)` is unique among live rows, so a deleted name can
+be re-created; the tombstoned row is kept while something may still reference
+its id.
+
+## The `rafiki secret` verbs
+
+```
+rafiki secret ls
+rafiki secret put github --field token=GH_TOKEN --description "PAT for brentg/* repos"
+rafiki secret put staging-db --field username=PGUSER --field password=PGPASSWORD \
+    --no-scrub username
+printf %s "$TOKEN" | rafiki secret set github token
+rafiki secret rm github
+```
+
+- **`rafiki secret ls`** (alias `list`) prints one row per definition: `NAME`,
+  `SOURCE`, `FIELDS` (as `key=ENV`, with `(!scrub)` on a field that is not
+  secret), `VALUES SET` (the field KEYS that hold a sealed value) and
+  `DESCRIPTION`. There is no verb that reads a value back, because no RPC
+  returns one.
+- **`rafiki secret put <name>`** creates or updates a definition. It MERGES over
+  the stored one: a flag you omit keeps its stored value, and an explicit
+  `--field` list replaces the whole mapping. It prints `saved secret "<name>"
+  as version <n>`.
+- **`rafiki secret set <name> <field>`** seals one field's value. The value is
+  read from stdin and is deliberately not a flag or an argument, so it never
+  lands in shell history or in `ps`; on a terminal you are prompted without
+  echo. One trailing newline is stripped, so `printf %s` is how you pass a value
+  with none. It prints `set <field> on "<name>" (version <n>)`.
+- **`rafiki secret rm <name>`** (aliases `remove`, `delete`) tombstones the
+  definition and deletes its sealed values in the same transaction, then prints
+  `deleted secret "<name>"`.
+
+These verbs need a user credential. They are `namedUser` on the control plane,
+so a child's own credential cannot read or write its owner's definitions, and a
+local profile with no token lists and edits nothing. There is no agent tool for
+them: an agent sees definitions through `secret_list` and uses them through
+`bash`.
+
+## The `secrets` setting
+
+A child may use a name only if the name is in its own **secret set** and in
+every ancestor's. The set is a list of patterns, never a resolved list of names:
+
+- `all` means every definition the owner has, including ones created later.
+- a definition name, such as `github`.
+- a glob over names, where `*` matches any run of name characters and `?`
+  exactly one. `**` is refused, because names are flat. A `.` in a name gives a
+  soft namespace, so `prod.*` selects `prod.db` and `prod.aws`.
+
+On the CLI and in the TUI the set is a comma-separated list, with the extra
+literals `all` and `none` (`none` is the empty set, and it cannot be combined
+with other entries). The set is stored as the patterns you gave, never expanded
+at spawn, so `aws-*` covers an `aws-prod` definition created tomorrow.
+
+The field is tri-state, on a spawn and on a preset alike:
+
+| Value | Means |
+|---|---|
+| absent | the child inherits its spawner's set; a top-level spawn gets none |
+| present and empty (`none`) | no secret at all |
+| present with patterns | exactly those patterns |
+
+### Where the client gets the set
+
+`rafiki create` resolves the set once, strongest first:
+
+```
+--secrets (a comma list of names and globs, "all", or "none" for none)
+the named preset's secrets (the daemon applies it; the field stays absent)
+the resolved profile's "secrets" key
+the set last spawned from this profile (remembered per profile)
+unset: the daemon's default, which is a copy of the spawner's set
+```
+
+`rafiki profile set --secrets <list>` writes the profile's default. The
+remembered value is what the last successful create from this profile actually
+sent, recorded per profile and never per kind; an explicit `none` IS recorded,
+because clearing a set is a decision, while a field left absent for a preset to
+decide is not recorded at all.
+
+The interactive spawn form has a `secrets` row beside the executor row, and it
+shows what it will send: `sends: github, aws-*` for a list and `sends: none` for
+the empty set. A blank row means `(daemon default)`, so the daemon's rule
+applies. Under a preset the row is left blank and says `(preset decides)`,
+because the daemon applies the preset's own set and sending a copy back would be
+a second answer to one question. The row completes definition names, plus `all`
+and `none`.
+
+### A preset carries a set too
+
+A preset may carry `secrets` in its JSON, for any kind, with the same tri-state
+as its `tools`/`skills`/`mcp_servers` allowlists. A researcher seat that should
+touch no credential sets `[]`. The daemon fills a preset's set into a spawn only
+when the spawn's own field is absent, and a resume never re-resolves either: the
+set lives on the child's row.
+
+### What a child can actually use
+
+Narrow only, checked at use: a name is usable if it matches the child's own set
+and every ancestor's, closed ancestors included. A child can therefore pass a
+set to its own children and narrow them further, and can never widen what it was
+given. A script child may carry a set like any other kind, so a script
+coordinator can hand its workers a smaller set than its own.
+
+At spawn the set is refused for a typo: a LITERAL name (one with no `*` or `?`)
+that matches no definition the parent's chain currently allows is refused, which
+is how `gihtub` is caught before a paid turn. A glob is accepted because it may
+match a definition created later. Two more refusals exist: a non-empty set on a
+lineage with no owner (`secrets require an owned agent`), and a non-empty set on
+a claude child in native workspace mode, which is refused at spawn and on
+resume with `secrets need rafiki workspace tools; this claude child runs Claude
+Code's native tools`, because that child's `Bash` and `Read` act on the launch
+host and never pass through the daemon's scrubbing.
+
+The set is a filter on names and nothing else: `all` resolves nothing at spawn
+and costs nothing until a call uses a secret.
+
+## Using a secret
+
+### `bash(secrets: [...])`
+
+Both spellings of the shell tool take a `secrets` argument: `bash` for a fundi
+child, and the Claude-shaped `Bash` on the MCP face. `pymodule_run` and
+`agent_send` steps take none.
+
+```json
+{"command": "gh pr list --repo brentg/rafiki", "secrets": ["github"]}
+```
+
+The daemon checks every name against the child's set and every ancestor's, then
+checks the executor the call will run on, then resolves each definition (or
+reuses this child's cached resolution for that definition version) and sends the
+values to the executor as **that call's environment only**. Values never appear in argv
+and are never written to disk by rafiki. The command's own output may be: a
+background job's output spills to executor-local files and is released with the
+workspace.
+
+The result starts with a header naming what was set, names only:
+
+```
+env: GH_TOKEN (github), PGUSER PGPASSWORD (staging-db)
+```
+
+Every refusal happens before the command runs:
+
+- an unknown name and a name this child may not use answer with ONE text,
+  `unknown secret "<name>"; available: <names this child may use>`, so the error
+  is not an oracle for other names. A child whose namespace cannot be read at
+  all (unknown, ownerless, no live root row, no secret store) gets
+  `secrets are not available to this agent`.
+- a budget-halted child resolves nothing: `this agent is over its budget on
+  <root>: no secret is resolved while it is halted; a raised budget lifts this`.
+- the executor must be connected, must serve the child's own owner, and must
+  have reported `call_env` in `Describe`. An executor that does not support it
+  is refused with `executor <name> does not support secrets; upgrade it` rather
+  than handed values it would silently drop, and one owned by someone else gets
+  `executor <name> is not owned by this agent's owner, so it cannot receive its
+  secrets`. The connection that actually sends the values repeats the ownership
+  check, because the binding can choose a different executor between the resolve
+  and the dispatch.
+- a Vault definition is refused on this daemon (`secret "<name>" uses Vault,
+  which is not configured on this daemon`), and two definitions that map the
+  same env name cannot be used in one call.
+
+The `secrets` argument is validated strictly: it must be an array of names, and
+a `null` is refused rather than read as "no secrets".
+
+### `secret_list`
+
+`secret_list` returns the child's effective set, one line per definition:
+
+```
+github: PAT for brentg/* repos, read+write [GH_TOKEN]
+staging-db: read-only role on staging postgres [PGUSER, PGPASSWORD]
+```
+
+It is always current (a definition added after spawn appears as soon as the set
+covers it), it marks a Vault definition `vault (not configured)`, and it never
+returns a value. With nothing granted it says so: `no secrets are available to
+this agent; the operator grants them with a preset or a spawn`. The tool is
+absent for a child with no secret resolver (no executor), because there is no
+call that could use a name.
+
+## Scrubbing
+
+A credential that reaches a tool result reaches everything rafiki feeds: the LLM
+request, the captured conversation tree, recall windows and summaries, logs and
+telemetry. Scrubbing removes the values rafiki knows from text before it leaves
+the daemon.
+
+### Where it happens
+
+At the executor boundary, not the tool layer. Every result the daemon receives
+from an executor passes through the daemon's executor client, whoever asked:
+`Execute` results, a job's output (`bash_output` reads included), `ReadTree`
+streams and a `Failure` message. A stream holds back a tail long enough that a
+value split across two chunks still matches.
+
+The daemon-side sources that do not come from an executor response are scrubbed
+where they are produced:
+
+- an MCP server's tool result, whether the daemon ran the server or relayed it;
+- a tool panic's text, scrubbed once and used for both its log line and the
+  failed result the model sees;
+- a bash command's run-error logs and the note appended to its failed output;
+- the job command a `JobExited` event carries into an inbox row.
+
+The set is per OWNER, not per child: children of one user share executors and
+files, so a parent that writes `~/.netrc` is read by a descendant that never
+resolved the definition. It holds every value of that owner's live definitions
+that is not marked as non-secret. An executor with no owner is not scrubbed,
+because there is no user whose secrets it could be leaking. A write through the
+API invalidates that owner's scrubber at once, and a write made by another
+daemon sharing the database shows up within 30 seconds.
+
+Each value is hidden in every rendering output could carry: the raw bytes, base64
+(standard and URL-safe, padded and unpadded, at each of the three byte
+alignments, including GNU base64's 76-column wrapping), percent-encoding for a
+query and for a path (with both hex cases), and lower- and upper-case hex. The
+replacement is `[secret:<name>.<field>]`.
+
+### Side-effecting tools refuse a value
+
+A value the model has seen cannot be scrubbed out of the assistant message that
+already stored it, so the tools that write durable text refuse it instead:
+memory writes, agent messages and notes, agent reports and results, and a task
+resolution. The refusal names the label and tells the model to refer to the
+environment variable. A silent rewrite would deliver `[secret:github.token]` to
+a recipient, and a memory row is source data that is never deleted.
+
+### Known gaps
+
+Scrubbing is accident prevention, and this list is what it does not do:
+
+- a value the model has seen and then writes into its own prose or into a tool
+  argument is stored as written;
+- an MCP server on a claude child's launch host that rafiki neither runs nor
+  relays is outside every path above;
+- children of the same owner sharing an executor uid can read each other's
+  process environments and files, so the set is a mistake-prevention filter
+  within an owner, never an isolation boundary between its children;
+- a rotated or deleted value leaves the scrub set at once, while a running job's
+  output ring may still hold the old one until that job is read or released;
+- `encodeURIComponent` and JSON-escaped renderings of a value are not scrubbed.
+
+## Deployment rule
+
+Multi-user isolation (for this feature and for rafiki generally) requires that
+no agent-controlled process runs as the daemon's OS user on the daemon host, or
+otherwise has access to the daemon's files, environment or the cluster objects
+that hold them. An agent that can read `service.env` already has
+`RAFIKI_SECRETS_KEY` and the DSN, which is every owner's data; adding
+`RAFIKI_VAULT_JWT_KEY` to that file changes what is worth stealing, not whether
+it can be stolen. The remedy is executor placement (a sandbox, VM, separate uid
+or separate host), not code in rafikid, and this design adds no partial
+enforcement for it. In particular:
+
+- a claude child launched through daraja on an executor does not run on the
+  daemon host. A claude child launched locally, and a stdio MCP server without
+  `via_executor`, do.
+
+## Threat model
+
+| Threat | Covered by |
+|---|---|
+| Accidental print into a tool result, any path | scrubbing at the executor client |
+| Value pasted into memory or a message to another agent | input refusal on side-effecting tools |
+| DB dump, backup, or database-only compromise | secretbox (sealed values) |
+| Owner A reading or editing owner B's definitions via rafiki | `namedUser` RPCs, owner from the caller, no value-returning RPC |
+| Values sent to another owner's executor | `OwnerUserID` check at send time |
+| Prompt-injected agent exfiltrating a value it holds | not covered (egress injection, out of scope) |
+| Agent with access to the daemon's files, environment or cluster (reads keys) | not covered; deployment rule |
+| Agent calling `rafiki secret put` with a user profile token found on its executor | not covered by RPC classification; deployment rule |
+| Root on daemon or executor host | not covered |
+
+An agent that wants to leak a value it holds can encode it and send it. What is
+covered here is the accident: an `env`, a `set -x`, an error that echoes a
+header, a `cat ~/.netrc`, and the model reading it afterwards.

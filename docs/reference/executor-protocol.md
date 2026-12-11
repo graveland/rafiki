@@ -455,11 +455,12 @@ someone forgot a flag is the self-report-gates-placement shape the isolation and
 workspace_mode rules exist to forbid — unlike those two fields, which the
 executor does not report at all. `skillsSync` and `pymodulesSync` self-report
 the same way (see their Sync sections): each only narrows whether the daemon
-may push that corpus here, and both default to off. `callEnv` reports that this
-executor applies `ExecuteRequest.env` (see "Execute"); the daemon refuses to
-send a call's environment to an executor that does not, because an old binary
-silently drops the unknown field and runs the command with whatever ambient
-credential the machine has. A wrong value therefore costs a refused call.
+may push that corpus here, and both default to off. `callEnv`
+(`DescribeResponse.call_env`, field 21) reports that this executor applies
+`ExecuteRequest.env` (see "Execute"); the daemon refuses to send a call's
+environment to an executor that does not, because an old binary silently drops
+the unknown field and runs the command with whatever ambient credential the
+machine has. A wrong value therefore costs a refused call.
 
 `sandboxMountRoots[]`, `sandboxRelayDir` and `sandboxRelayVolume` self-report
 the launcher's `--sandbox-mount-root` directories and its relay — `--relay-dir`
@@ -530,16 +531,17 @@ only STRICTLY exceed `tools.MaxBashTimeout`: `pkg/execpool`'s
 `executorCallTimeout` (`tools.MaxBashTimeout + 30s`) is the enforcement, and the
 default promotion threshold is inside it.
 
-**`env` is one call's extra environment: the values of the secrets that call
-granted.** The daemon resolves the names before it dispatches, and the executor
-applies the map AFTER its own environment filter (the filter exists to keep the
-daemon's database credentials out of tool shells; a granted `PGPASSWORD` is the
-point of the grant), so a granted name wins over the workspace environment. It
-is never written to disk, never logged, and never in argv: the command reads it
-from its own environment, and a background job keeps the environment it starts
-with. Only an executor whose `Describe` reported `callEnv` may be sent one, and
-a call that carries an environment to any other is refused before it is
-dispatched. The same refusal covers ownership: the call records the user its
+**`env` (field 12) is one call's extra environment: the values of the secrets
+that call granted.** The daemon resolves the names before it dispatches, and the
+executor applies the map AFTER the workspace environment and after its own
+environment filter (the filter exists to keep the daemon's database credentials
+out of tool shells; a granted `PGPASSWORD` is the point of the grant), so a
+granted name wins over a workspace value of the same name. It is never written
+to disk, never logged, and never in argv: the command reads it from its own
+environment, and a background job keeps the environment it starts with. Only an
+executor whose `Describe` reported `callEnv` may be sent one, and a call that
+carries an environment to any other is refused before it is dispatched. The
+same refusal covers ownership: the call records the user its
 values belong to, and a connection serving a different user refuses to send
 them.
 

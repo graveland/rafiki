@@ -3034,6 +3034,45 @@ a definition Plan A cannot resolve, and a sentence when the set is empty. It
 never returns a value, and it declines to materialize for a caller with no
 resolver (a user credential, a child with no executor).
 
+#### Scrubbing
+
+Every result the daemon receives from an executor is scrubbed with the EXECUTOR
+OWNER's set inside the daemon's executor client (`pkg/execpool/scrub.go`:
+`decodeResult` scrubs each text block and then the concatenation, `failureError`
+scrubs a failure's message, `scrubJobData` holds back a tail while a job runs so
+a form split across two chunks still matches). That covers an `Execute` result,
+a job's output read (`bash_output` included), a `ReadTree` stream and a
+`Failure` message, whoever asked for it. `Pool.ScrubFor(executorID)` hands a raw
+`ConnectClientFor` caller the same function, and `executorClientTable`
+(`cmd/rafikid/scrub_callers_test.go`) enumerates every caller of
+`ConnectClientFor`, the two generated Connect constructors and
+`executorclient.Dial`, failing when a new one is neither scrubbed nor exempted
+with a reason.
+
+The daemon-side sources that are not executor responses are scrubbed where they
+are produced, through `Controller.scrubOwnerFunc`:
+
+- an MCP server's tool result, whether the daemon ran the server or relayed it,
+  scrubbed before the output policy clips and spills so a spill file is clean
+  too (`pkg/fundi/tools/mcp.go`);
+- a tool panic's text, scrubbed once and used for both the panic log line and
+  the failed result handed to the model (`Registry.Execute`,
+  `pkg/fundi/tools/registry.go`);
+- a bash command's run-error logs and the note appended to its failed output
+  (`bashTool.scrubText`, `pkg/fundi/tools/bash.go`);
+- the job command a `JobExited` event carries into the inbox row, scrubbed where
+  it is recorded rather than where it is rendered (`Controller.handleJobEvent`,
+  `cmd/rafikid/jobwatch.go`).
+
+The set is per owner: every value of that owner's live definitions that is not
+marked non-secret, because children of one owner share executors and files. An
+executor with no owner is not scrubbed. The replacement is
+`[secret:<name>.<field>]`, applied to every rendering a value could appear in
+(raw, base64 at each of the three alignments and both alphabets, GNU-wrapped
+base64, percent-encoded for a query and a path, lower- and upper-case hex). A
+write through this plane invalidates that owner's scrubber at once; a sibling
+daemon's write shows up within 30 seconds.
+
 ### Presets (`ListPresets`, `GetPreset`, `PutPreset`, `DeletePreset`)
 
 The four preset verbs manage the daemon's agent presets in

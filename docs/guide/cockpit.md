@@ -140,6 +140,7 @@ unaffected — it still stops the turn.
 | `M` | Switch the agent's model, closing the old conversation and keeping the name |
 | `a` | Mark the selected agent and every subagent under it as read, clearing their attention badges without opening them |
 | `A` | Mark every agent as read |
+| `s` | Open the secret definitions: add a definition, edit one, write a field's value (masked, and never shown again) or delete one. Values are never displayed |
 | `esc` | Back to the input box, leaving focus where it was |
 
 Siblings under one parent are ordered by state, then by name: working agents
@@ -397,6 +398,34 @@ for the entire subtree, not just loaded or filtered matches. The owner root
 is not deletable. If the count changed, nothing is deleted. The browser shows the
 current count and waits for a new `y`, even if the new count is zero. The count
 is not a snapshot of which memories are in the subtree.
+
+## Secret definitions
+
+`s` on the rail opens the definitions pane: one row per definition, with
+`NAME`, `SOURCE`, `FIELDS` (as `key=ENV`, a trailing `!` marking a value that is
+not scrubbed), `VALUES SET` (the field keys that hold a sealed value) and
+`DESCRIPTION`. A value is never displayed anywhere in the cockpit, because no
+RPC returns one: the pane writes, and the daemon seals.
+
+| Key | Does |
+|---|---|
+| `↑` / `↓`, `k` / `j` | Move the cursor |
+| `a` | Add a definition |
+| `e` | Edit the selected definition; the name is fixed, since renaming would leave the old row behind |
+| `v` | Write one field's value: the input is masked and is emptied the moment the write is issued, and `↑`/`↓` picks the field (`set` or `not set` beside each) |
+| `d` | Delete the selected definition: the header asks `delete <name>? y/n`, and only `y` acts |
+| `r` | Re-list |
+| `esc`, `q` | Close the pane |
+
+The add/edit form edits the name, the description (the row says `shown to
+agents; not secret`), the source, and the field mapping as comma-separated
+`key=ENV` pairs. `⏎` saves, `⇥` and `⇧⇥` move between rows, `←`/`→` cycles the
+source, and `esc` cancels. The Vault rows appear only for that source, and a
+Vault definition is not resolvable yet: the daemon refuses a call that names one.
+
+The cursor stays on the same definition after a write, because values are set
+one field at a time and a jump back to the top row would make a two-field secret
+a hunt.
 
 ## Reading the transcript
 
