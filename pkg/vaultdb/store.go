@@ -37,6 +37,12 @@ import (
 // sealed or opened. Vault stays disabled in that state.
 var ErrNoKey = errors.New("vaultdb: sealing requires RAFIKI_SECRETS_KEY")
 
+// ErrTokenRevoked says a child's token row is revoked, so no new token may be
+// stored for it. A revoked row is final: it is what an ended child leaves
+// behind, and reviving it would make a late resolve mint a fresh credential for
+// a child whose use of the owner's secrets has already ended.
+var ErrTokenRevoked = errors.New("vaultdb: the child's token is revoked")
+
 // Store is the Postgres-backed Vault store.
 type Store struct {
 	pool *pgxpool.Pool
@@ -103,8 +109,14 @@ type LeaseRow struct {
 }
 
 // PutToken seals token and stores it as the child's live token, replacing any
-// previous row and clearing its revocation. accessor is Vault's token accessor,
-// for a revoke that no longer has the token.
+// previous live row. accessor is Vault's token accessor, for a revoke that no
+// longer has the token.
+//
+// A REVOKED row is never revived and an EXPIRED row is: a child whose token was
+// revoked has ended its use of the owner's secrets, so a late resolve must not
+// turn that tombstone back into a live credential. The ON CONFLICT update is
+// therefore restricted to a row whose revoked_at is NULL, and a refusal answers
+// ErrTokenRevoked. An expired row (revoked_at NULL) is replaced in place.
 func (s *Store) PutToken(ctx context.Context, owner, childID, accessor, token string, expiresAt time.Time) error {
 	if s.box == nil {
 		return ErrNoKey
@@ -113,16 +125,24 @@ func (s *Store) PutToken(ctx context.Context, owner, childID, accessor, token st
 		return errors.New("vaultdb: owner and child id are required")
 	}
 	sealed := s.box.Seal([]byte(token), tokenAAD(owner, childID))
-	if _, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO conversations.vault_token
 			(child_id, owner, accessor, key_id, sealed, expires_at, created_at, revoked_at)
 		VALUES ($1, $2, $3, $4, $5, $6, now(), NULL)
 		ON CONFLICT (child_id) DO UPDATE SET
 			owner = EXCLUDED.owner, accessor = EXCLUDED.accessor,
 			key_id = EXCLUDED.key_id, sealed = EXCLUDED.sealed,
-			expires_at = EXCLUDED.expires_at, created_at = now(), revoked_at = NULL`,
-		childID, owner, accessor, s.box.KeyID(), sealed, expiresAt); err != nil {
+			expires_at = EXCLUDED.expires_at, created_at = now(),
+			revoked_at = conversations.vault_token.revoked_at
+		WHERE conversations.vault_token.revoked_at IS NULL`,
+		childID, owner, accessor, s.box.KeyID(), sealed, expiresAt)
+	if err != nil {
 		return fmt.Errorf("vaultdb: store token: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		// The conflict row is revoked, so the update was filtered out and the
+		// insert wrote nothing. The sealed bytes never left this process.
+		return ErrTokenRevoked
 	}
 	return nil
 }

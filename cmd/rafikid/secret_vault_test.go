@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/execpool"
@@ -53,6 +54,10 @@ type fakeVault struct {
 	revokes      []string
 	revokeStatus int
 	claims       map[string]any
+	// beforeRead runs outside mu before a GET is answered, so a test can hold a
+	// read open (to race a second resolve) or mutate the database mid-call (to
+	// make the following commit fail).
+	beforeRead func(path string)
 }
 
 func newFakeVault(t *testing.T) *fakeVault {
@@ -69,6 +74,15 @@ func newFakeVault(t *testing.T) *fakeVault {
 func (f *fakeVault) client() *http.Client { return f.server.Client() }
 
 func (f *fakeVault) handle(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		path := strings.TrimPrefix(r.URL.Path, "/v1/")
+		f.mu.Lock()
+		hook := f.beforeRead
+		f.mu.Unlock()
+		if hook != nil {
+			hook(path)
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -127,6 +141,12 @@ func (f *fakeVault) handle(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeVaultError(w, http.StatusNotFound, "unhandled")
 	}
+}
+
+func (f *fakeVault) setBeforeRead(hook func(path string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.beforeRead = hook
 }
 
 func (f *fakeVault) setKV(path string, fields map[string]any) {
@@ -563,8 +583,13 @@ func TestSecretVaultStaticDedupe(t *testing.T) {
 // TestSecretVaultScrubberKnowsTheValueBeforeReturn pins the ordering invariant:
 // the owner's scrub generation has advanced and a scrubber built right after the
 // call hides the value, so no output can carry it before the scrubber knows it.
+//
+// The second half is what makes this order-sensitive: a resolve whose seal
+// cannot commit must NOT advance the generation and must write no row. Move the
+// invalidation in front of PutDynamic and this test fails.
 func TestSecretVaultScrubberKnowsTheValueBeforeReturn(t *testing.T) {
 	c := assert.NewAborting(t)
+	ctx := context.Background()
 	f := newVaultFixture(t, []string{"all"})
 	f.putVaultDef(t, "app", "secret/data/app", 0, false,
 		secrets.Field{Key: "user", Env: "PGUSER", Scrub: false},
@@ -575,7 +600,7 @@ func TestSecretVaultScrubberKnowsTheValueBeforeReturn(t *testing.T) {
 	before := f.c.secrets.scrubGen[f.owner]
 	f.c.secrets.scrubMu.Unlock()
 
-	env, _ := f.resolve(t, context.Background(), "app")
+	env, _ := f.resolve(t, ctx, "app")
 
 	f.c.secrets.scrubMu.Lock()
 	after := f.c.secrets.scrubGen[f.owner]
@@ -586,6 +611,60 @@ func TestSecretVaultScrubberKnowsTheValueBeforeReturn(t *testing.T) {
 	c.Eq("x [secret:app.PGPASSWORD] y", scrub("x "+env["PGPASSWORD"]+" y"),
 		"the scrubber built after the call hides the value, which is what it must know by then")
 	c.Eq("x app-user y", scrub("x app-user y"), "a scrub:false field is not hidden")
+
+	// A dynamic resolve the store REFUSES to seal must leave the generation
+	// alone: the fake's read revokes the child's token while it answers, so
+	// PutDynamic's FOR SHARE guard finds the row revoked and writes nothing.
+	db := f.putVaultDef(t, "db", "database/creds/readonly", 0, false,
+		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+	f.fv.setDynamic("database/creds/readonly", "lease-fail", 3600,
+		map[string]any{"password": "vault-password-123"})
+	f.fv.setBeforeRead(func(path string) {
+		if path != "database/creds/readonly" {
+			return
+		}
+		if _, err := f.pool.Exec(ctx,
+			`UPDATE conversations.vault_token SET revoked_at = now(), sealed = ''::bytea
+			 WHERE child_id = 'c_child'`); err != nil {
+			t.Errorf("revoke the child token mid-read: %v", err)
+		}
+	})
+
+	f.c.secrets.scrubMu.Lock()
+	beforeFail := f.c.secrets.scrubGen[f.owner]
+	f.c.secrets.scrubMu.Unlock()
+
+	_, _, _, err := f.r.Resolve(ctx, "", []string{"db"})
+	c.Require().Error(err, "a resolve whose seal cannot commit must fail")
+	c.StrContains(err.Error(), "no live Vault token", "the store's refusal is what failed the resolve")
+	c.Eq(0, f.countRows(t,
+		`SELECT count(*) FROM conversations.vault_resolution
+		 WHERE child_id = 'c_child' AND definition_id = $1::uuid AND ended_at IS NULL`,
+		db.ID), "the failed resolve commits no row")
+
+	f.c.secrets.scrubMu.Lock()
+	afterFail := f.c.secrets.scrubGen[f.owner]
+	f.c.secrets.scrubMu.Unlock()
+	c.Eq(beforeFail, afterFail,
+		"a resolve whose commit failed must not invalidate the scrubber (was %d, now %d)", beforeFail, afterFail)
+
+	// The same resolve commits once the tombstone is gone, and then advances.
+	f.fv.setBeforeRead(nil)
+	if _, err := f.pool.Exec(ctx,
+		`DELETE FROM conversations.vault_token WHERE child_id = 'c_child'`); err != nil {
+		t.Fatalf("clear the revoked token: %v", err)
+	}
+	env, _ = f.resolve(t, ctx, "db")
+	c.Eq("vault-password-123", env["PGPASSWORD"], "the committed resolve returns the leased value")
+	c.Eq(1, f.countRows(t,
+		`SELECT count(*) FROM conversations.vault_resolution
+		 WHERE child_id = 'c_child' AND definition_id = $1::uuid AND ended_at IS NULL`,
+		db.ID), "the committed resolve writes its row")
+
+	f.c.secrets.scrubMu.Lock()
+	afterOK := f.c.secrets.scrubGen[f.owner]
+	f.c.secrets.scrubMu.Unlock()
+	c.True(afterOK > afterFail, "a committed resolve advances the generation (was %d, now %d)", afterFail, afterOK)
 }
 
 // TestSecretVaultUnconfiguredKeepsPlanARefusal pins the Plan A text byte for
@@ -675,6 +754,164 @@ func TestSecretVaultReadForbiddenNamesThePathNotTheToken(t *testing.T) {
 	c.Eq("secret \"app\": Vault denied secret/data/app for this owner", err.Error(),
 		"the refusal names the path and the owner, never the token")
 	c.NotStrContains(err.Error(), "vault-token", "the token never appears in the text")
+}
+
+// TestSecretVaultRevokedTokenIsNotRevived pins that a revoke is final for this
+// daemon too: a later resolve logs in, the store refuses to revive the
+// tombstone, and the resolve fails with no new live token row.
+func TestSecretVaultRevokedTokenIsNotRevived(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	f := newVaultFixture(t, []string{"all"})
+	f.putVaultDef(t, "app", "secret/data/app", 0, false,
+		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+	f.fv.setKV("secret/data/app", map[string]any{"password": "pg-secret-value"})
+	f.resolve(t, ctx, "app")
+
+	c.Require().NoError(f.vr.store.MarkTokenRevoked(ctx, "c_child"), "revoke the child's token")
+
+	_, _, _, err := f.r.Resolve(ctx, "", []string{"app"})
+	c.Require().Error(err, "a revoked child must not resolve")
+	c.Eq(`secret "app": Vault token is revoked for this child`, err.Error(),
+		"the refusal names the secret and says the token is revoked, never a token value")
+	c.NotStrContains(err.Error(), "vault-token", "no token rides the text")
+
+	_, _, _, ok, tokErr := f.vr.store.Token(ctx, "c_child")
+	c.Require().NoError(tokErr, "read the token row")
+	c.False(ok, "no new live token row is written")
+	c.Eq(2, f.fv.loginCount(), "the daemon did log in; the store's refusal is what stopped the write")
+}
+
+// TestSecretVaultExpiredTokenLogsInAgain pins the other side of the rule: a row
+// whose revocation is NULL but whose expiry passed is replaced in place.
+func TestSecretVaultExpiredTokenLogsInAgain(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	f := newVaultFixture(t, []string{"all"})
+	f.putVaultDef(t, "app", "secret/data/app", 0, false,
+		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+	f.fv.setKV("secret/data/app", map[string]any{"password": "pg-secret-value"})
+	c.Require().NoError(f.vr.store.PutToken(ctx, f.owner, "c_child", "acc-old", "stale-token",
+		time.Now().Add(-time.Minute)), "seed an expired token")
+
+	env, _ := f.resolve(t, ctx, "app")
+	c.Eq("pg-secret-value", env["PGPASSWORD"], "an expired row is replaced by a fresh login")
+	c.Eq(1, f.fv.loginCount(), "exactly one login")
+
+	_, token, _, ok, err := f.vr.store.Token(ctx, "c_child")
+	c.Require().NoError(err, "read the replaced token")
+	c.True(ok, "the fresh token is live")
+	c.Eq("vault-token-1", token, "the login's token is what was stored")
+}
+
+// TestSecretVaultConcurrentResolvesShareOneLease pins the (child, definition)
+// serialisation: the second resolve waits, then finds the first one's live row,
+// so one definition never mints two leases for one child.
+func TestSecretVaultConcurrentResolvesShareOneLease(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	f := newVaultFixture(t, []string{"all"})
+	def := f.putVaultDef(t, "db", "database/creds/readonly", 0, false,
+		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+	f.fv.setDynamic("database/creds/readonly", "lease-1", 3600,
+		map[string]any{"password": "vault-password-123"})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	f.fv.setBeforeRead(func(path string) {
+		if path != "database/creds/readonly" {
+			return
+		}
+		once.Do(func() { close(started) })
+		<-release
+	})
+
+	id := secrets.ChildIdentity{ChildID: "c_child", Owner: f.owner, RootID: "c_child"}
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, errs[0] = f.vr.resolve(ctx, id, def)
+	}()
+	<-started
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, errs[1] = f.vr.resolve(ctx, id, def)
+	}()
+	// Give the second caller time to reach the resolve lock. Without the lock it
+	// would miss ActiveDynamic (the first row is not committed yet) and read
+	// Vault too.
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	for i, err := range errs {
+		c.NoError(err, "concurrent resolve %d", i)
+	}
+	c.Eq(1, f.fv.readCount(), "one definition for one child mints one lease")
+	c.Eq(1, f.countRows(t,
+		`SELECT count(*) FROM conversations.vault_resolution
+		 WHERE child_id = 'c_child' AND definition_id = $1::uuid AND ended_at IS NULL`,
+		def.ID), "one live row")
+}
+
+// TestSecretVaultDifferentDefinitionsResolveConcurrently pins that the
+// serialisation is keyed: a resolve of one definition never waits behind
+// another definition's resolve for the same child.
+func TestSecretVaultDifferentDefinitionsResolveConcurrently(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	f := newVaultFixture(t, []string{"all"})
+	left := f.putVaultDef(t, "left", "database/creds/reader", 0, false,
+		secrets.Field{Key: "password", Env: "LEFT_PASSWORD", Scrub: true})
+	right := f.putVaultDef(t, "right", "database/creds/writer", 0, false,
+		secrets.Field{Key: "password", Env: "RIGHT_PASSWORD", Scrub: true})
+	f.fv.setDynamic("database/creds/reader", "lease-left", 3600,
+		map[string]any{"password": "left-password-123"})
+	f.fv.setDynamic("database/creds/writer", "lease-right", 3600,
+		map[string]any{"password": "right-password-123"})
+
+	// Both reads must be in flight at once; a global lock would hold one of them
+	// at the hook until the deadline and fail the test.
+	var mu sync.Mutex
+	seen := make(map[string]bool)
+	both := make(chan struct{})
+	f.fv.setBeforeRead(func(path string) {
+		mu.Lock()
+		seen[path] = true
+		if len(seen) == 2 {
+			close(both)
+		}
+		mu.Unlock()
+		select {
+		case <-both:
+		case <-time.After(10 * time.Second):
+			t.Errorf("definition %q never reached Vault while another resolve held the runtime", path)
+		}
+	})
+
+	id := secrets.ChildIdentity{ChildID: "c_child", Owner: f.owner, RootID: "c_child"}
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, def := range []secrets.Definition{left, right} {
+		wg.Add(1)
+		go func(i int, def secrets.Definition) {
+			defer wg.Done()
+			_, errs[i] = f.vr.resolve(ctx, id, def)
+		}(i, def)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		c.NoError(err, "resolve %d", i)
+	}
+	c.Eq(2, f.fv.readCount(), "two definitions each read once")
+	c.Eq(2, f.countRows(t,
+		`SELECT count(*) FROM conversations.vault_resolution
+		 WHERE child_id = 'c_child' AND ended_at IS NULL`), "two live rows")
 }
 
 // TestSecretVaultReal resolves a KV secret and a database credential against a

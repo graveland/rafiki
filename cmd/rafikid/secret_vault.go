@@ -42,6 +42,11 @@ type vaultRuntime struct {
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
 	warned map[string]bool
+
+	// resolves serialises one (child, definition) resolution. Without it two
+	// concurrent calls both miss ActiveDynamic, both read Vault and both mint a
+	// lease, so one child holds two live credentials for the same definition.
+	resolves keyedMutex
 }
 
 // newVaultRuntime validates its wiring and builds the runtime. Every nil part
@@ -83,7 +88,9 @@ func (v *vaultRuntime) childLock(childID string) *sync.Mutex {
 }
 
 // childToken returns the child's live Vault token, logging in and sealing a new
-// one when the row is absent, expired or revoked.
+// one when the row is absent or expired. A REVOKED row is final: the login's
+// token is refused rather than stored, so a late resolve cannot turn an ended
+// child's tombstone into a live credential.
 //
 // The re-read under the per-child lock is what keeps eight concurrent first
 // calls to one login: the first caller seals the token before it releases the
@@ -129,6 +136,9 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 		return "", errors.New("vault: login returned a token with no TTL")
 	}
 	if err := v.store.PutToken(ctx, id.Owner, id.ChildID, tok.Accessor, tok.Value, time.Now().Add(tok.TTL)); err != nil {
+		if errors.Is(err, vaultdb.ErrTokenRevoked) {
+			return "", errors.New("Vault token is revoked for this child")
+		}
 		return "", err
 	}
 	return tok.Value, nil
@@ -150,6 +160,16 @@ func (v *vaultRuntime) resolve(ctx context.Context, id secrets.ChildIdentity, de
 	if id.ChildID == "" || id.Owner == "" {
 		return nil, fmt.Errorf("secret %q: no child identity to resolve for", def.Name)
 	}
+
+	// One resolve per (child, definition) at a time: a second caller waits here
+	// and then finds the first caller's live row, instead of reading Vault and
+	// minting a second lease for the same definition. A keyed mutex keeps
+	// different definitions independent and drops an entry once nobody waits.
+	unlock, ok := v.resolves.lock(ctx, id.ChildID+"|"+def.ID)
+	if !ok {
+		return nil, fmt.Errorf("secret %q: waiting for this definition's resolution ended: %w", def.Name, ctx.Err())
+	}
+	defer unlock()
 
 	if _, values, _, ok, err := v.store.ActiveDynamic(ctx, id.ChildID, def.ID, def.Version); err != nil {
 		return nil, fmt.Errorf("secret %q: %w", def.Name, err)

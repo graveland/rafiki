@@ -113,18 +113,9 @@ func TestVaultDBTokenRoundTripAndAAD(t *testing.T) {
 	c.Eq("vault-token-value", token, "the token round-trips through the seal")
 	c.True(gotExpires.Equal(expires), "the expiry round-trips: got %s want %s", gotExpires, expires)
 
-	// A replaced token clears the earlier revocation.
-	c.Require().NoError(st.MarkTokenRevoked(ctx, child), "MarkTokenRevoked")
-	_, _, _, ok, err = st.Token(ctx, child)
-	c.Require().NoError(err, "Token after revoke")
-	c.False(ok, "a revoked token is not live")
-	c.Require().NoError(st.PutToken(ctx, owner, child, "accessor-2", "replacement-token", expires), "PutToken replacement")
-	_, token, _, ok, err = st.Token(ctx, child)
-	c.Require().NoError(err, "Token after replacement")
-	c.True(ok, "the replacement is live")
-	c.Eq("replacement-token", token, "the replacement token")
-
-	// An expired row is not live.
+	// An expired row is not live, and a revoked row is never revived by a new
+	// token: revocation is final (TestVaultDBPutTokenNeverRevivesARevokedRow
+	// covers both rules in isolation).
 	expired := newChildID()
 	c.Require().NoError(st.PutToken(ctx, owner, expired, "accessor-3", "expired-token", time.Now().Add(-time.Minute)), "PutToken expired")
 	_, _, _, ok, err = st.Token(ctx, expired)
@@ -145,6 +136,59 @@ func TestVaultDBTokenRoundTripAndAAD(t *testing.T) {
 	_, _, _, ok, err = st.Token(ctx, other)
 	c.True(ok == false, "a blob bound to another child id is not returned")
 	c.ErrorIs(err, secretbox.ErrOpen, "the copied blob fails authentication")
+
+	// A revocation is final: the replacement is refused and the row stays dead.
+	c.Require().NoError(st.MarkTokenRevoked(ctx, child), "MarkTokenRevoked")
+	_, _, _, ok, err = st.Token(ctx, child)
+	c.Require().NoError(err, "Token after revoke")
+	c.False(ok, "a revoked token is not live")
+	err = st.PutToken(ctx, owner, child, "accessor-2", "replacement-token", expires)
+	c.Require().Error(err, "PutToken must not revive a revoked row")
+	c.ErrorIs(err, vaultdb.ErrTokenRevoked, "the typed refusal")
+	_, _, _, ok, err = st.Token(ctx, child)
+	c.Require().NoError(err, "Token after the refused replacement")
+	c.False(ok, "the revocation survives the refused replacement")
+}
+
+// TestVaultDBPutTokenNeverRevivesARevokedRow pins the one-way rule: a revoked
+// row refuses every later token, while an EXPIRED row (revoked_at NULL) is
+// replaced in place, which is what a re-login after a lapse needs.
+func TestVaultDBPutTokenNeverRevivesARevokedRow(t *testing.T) {
+	c := assert.NewCollecting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	st := vaultdb.New(pool, newBox(t, 0x53))
+	owner := uniqueOwner(t, pool)
+	expires := time.Now().Add(time.Hour)
+
+	revoked := newChildID()
+	c.Require().NoError(st.PutToken(ctx, owner, revoked, "acc-1", "first-token", expires), "PutToken")
+	c.Require().NoError(st.MarkTokenRevoked(ctx, revoked), "MarkTokenRevoked")
+
+	err := st.PutToken(ctx, owner, revoked, "acc-2", "second-token", expires)
+	c.Require().Error(err, "a revoked row must refuse a new token")
+	c.ErrorIs(err, vaultdb.ErrTokenRevoked, "the typed refusal")
+	_, _, _, ok, err := st.Token(ctx, revoked)
+	c.Require().NoError(err, "Token")
+	c.False(ok, "the token stays revoked")
+
+	// The refusal does not write the new ciphertext onto the row either.
+	var sealedLen int
+	c.Require().NoError(pool.QueryRow(ctx,
+		`SELECT length(sealed) FROM conversations.vault_token WHERE child_id = $1`, revoked).Scan(&sealedLen),
+		"read the sealed length")
+	c.Eq(0, sealedLen, "a revoked row keeps its emptied ciphertext")
+
+	lapsed := newChildID()
+	c.Require().NoError(st.PutToken(ctx, owner, lapsed, "acc-3", "lapsed-token", time.Now().Add(-time.Minute)), "PutToken lapsed")
+	_, _, _, ok, err = st.Token(ctx, lapsed)
+	c.Require().NoError(err, "Token of an expired row")
+	c.False(ok, "an expired token is not live")
+	c.Require().NoError(st.PutToken(ctx, owner, lapsed, "acc-4", "fresh-token", expires), "an expired row is replaceable")
+	_, token, _, ok, err := st.Token(ctx, lapsed)
+	c.Require().NoError(err, "Token after replacement")
+	c.True(ok, "the replacement is live")
+	c.Eq("fresh-token", token, "the replacement token")
 }
 
 // TestVaultDBMarkTokenRevokedEndsChildResolutions pins the revoke: the child's
@@ -588,11 +632,11 @@ func TestVaultDBPutDynamicRefusesAfterRevoke(t *testing.T) {
 	future := time.Now().Add(time.Hour)
 	want := values(map[string]string{"TOKEN": "dynamic-token-value"})
 
-	liveRows := func() int {
+	liveRows := func(childID string) int {
 		var n int
 		err := pool.QueryRow(ctx, `
 			SELECT count(*) FROM conversations.vault_resolution
-			WHERE child_id = $1 AND ended_at IS NULL`, child).Scan(&n)
+			WHERE child_id = $1 AND ended_at IS NULL`, childID).Scan(&n)
 		c.Require().NoError(err, "count live rows for the child")
 		return n
 	}
@@ -600,7 +644,7 @@ func TestVaultDBPutDynamicRefusesAfterRevoke(t *testing.T) {
 	// No token row at all is refused before anything is written.
 	_, err := st.PutDynamic(ctx, owner, child, def.ID, 1, "lease-0", future, want, []string{"TOKEN"})
 	c.ErrorContains(err, "no live Vault token", "a child without a token is refused")
-	c.Eq(0, liveRows(), "a refused insert writes no row")
+	c.Eq(0, liveRows(child), "a refused insert writes no row")
 
 	// A revoked token is refused the same way, and the refusal never names the
 	// token value.
@@ -610,15 +654,17 @@ func TestVaultDBPutDynamicRefusesAfterRevoke(t *testing.T) {
 	_, err = st.PutDynamic(ctx, owner, child, def.ID, 1, "lease-1", future, want, []string{"TOKEN"})
 	c.ErrorContains(err, "no live Vault token", "a revoked child is refused")
 	c.False(strings.Contains(err.Error(), tokenValue), "the refusal carries no token")
-	c.Eq(0, liveRows(), "a refused insert after revoke writes no row")
+	c.Eq(0, liveRows(child), "a refused insert after revoke writes no row")
 
-	// A live token allows the insert, and a later revoke still ends it.
-	c.Require().NoError(st.PutToken(ctx, owner, child, "accessor-2", "replacement-token", future), "PutToken again")
-	id, err := st.PutDynamic(ctx, owner, child, def.ID, 1, "lease-2", future, want, []string{"TOKEN"})
+	// A live token allows the insert, and a later revoke still ends it. The
+	// revoked child above stays dead, so this half uses a fresh child.
+	liveChild := newChildID()
+	c.Require().NoError(st.PutToken(ctx, owner, liveChild, "accessor-2", "replacement-token", future), "PutToken for a fresh child")
+	id, err := st.PutDynamic(ctx, owner, liveChild, def.ID, 1, "lease-2", future, want, []string{"TOKEN"})
 	c.Require().NoError(err, "PutDynamic with a live token")
-	c.Eq(1, liveRows(), "the live resolve writes its row")
+	c.Eq(1, liveRows(liveChild), "the live resolve writes its row")
 
-	c.Require().NoError(st.MarkTokenRevoked(ctx, child), "second MarkTokenRevoked")
+	c.Require().NoError(st.MarkTokenRevoked(ctx, liveChild), "second MarkTokenRevoked")
 	var (
 		ended  bool
 		sealed bool
