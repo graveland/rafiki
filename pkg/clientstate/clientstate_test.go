@@ -204,3 +204,54 @@ func TestRememberMaxCostNoOpsOnEmptyArgs(t *testing.T) {
 		t.Error("no-op cases must not have written anything")
 	}
 }
+
+// The bool is load-bearing here for the same reason it is on LastMaxCostFor: a
+// remembered "none" is a decision (this profile's spawns get no secrets), and
+// reporting it as "never recorded" would hand the next bare create back to the
+// daemon's default.
+func TestLastSecretsDistinguishesNoneFromUnset(t *testing.T) {
+	c := assert.NewAborting(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	got, ok := clientstate.LastSecretsFor("work")
+	c.False(ok, "an unseen profile must report not-remembered")
+	c.Nil(got, "an unseen profile must not produce a set")
+
+	clientstate.RememberSecrets("work", []string{})
+	got, ok = clientstate.LastSecretsFor("work")
+	c.True(ok, "a remembered none must stay remembered")
+	c.Require().NotNil(got, "a remembered none must come back non-nil")
+	c.Empty(got, "a remembered none is the empty set")
+
+	clientstate.RememberSecrets("work", []string{"github", "aws-*"})
+	got, ok = clientstate.LastSecretsFor("work")
+	c.True(ok, "a remembered set must stay remembered")
+	c.EqDeep([]string{"github", "aws-*"}, got, "the remembered set")
+
+	_, ok = clientstate.LastSecretsFor("home")
+	c.False(ok, "the set must not leak across profiles")
+}
+
+func TestRememberSecretsNoOpsOnAnEmptyProfile(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	clientstate.RememberSecrets("", []string{"github"})
+
+	if _, ok := clientstate.LastSecretsFor(""); ok {
+		t.Error("an empty profile name must not have written anything")
+	}
+}
+
+// A caller keeps reading the slice it passed, so the stored document must own
+// its copy rather than alias the caller's.
+func TestRememberSecretsCopiesTheSlice(t *testing.T) {
+	c := assert.NewAborting(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	sent := []string{"github"}
+	clientstate.RememberSecrets("work", sent)
+	sent[0] = "mutated"
+
+	got, _ := clientstate.LastSecretsFor("work")
+	c.EqDeep([]string{"github"}, got, "the remembered set must not follow the caller's slice")
+}

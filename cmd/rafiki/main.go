@@ -168,6 +168,7 @@ func newRootCmd() *cobra.Command {
 		newTokenCmd(),
 		newConfigCmd(),
 		newSkillsCmd(),
+		newSecretCmd(),
 		newPythonCmd(),
 		newRepoCmd(),
 		newProfileCmd(),

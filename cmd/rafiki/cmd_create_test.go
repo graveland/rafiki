@@ -863,8 +863,149 @@ func TestResolveModelChainWithoutPreset(t *testing.T) {
 	}
 }
 
-// ─── kind precedence, remembered last ────────────────────────────────────────
+// ─── secrets: flag > preset > profile > remembered > absent ──────────────────
 
+// TestResolveSecretsChain pins the secret-set precedence. The preset is the
+// case the chain exists for: a remembered `all` must not outrank a preset that
+// sets `[]`, and a preset's set is sent as an ABSENT field because the daemon
+// applies it (applyPreset fills the field only when the request is absent).
+func TestResolveSecretsChain(t *testing.T) {
+	c := assert.NewAborting(t)
+	flag := []string{"github", "aws-*"}
+	presetNone := []string{}
+	presetSome := []string{"prod.db"}
+	profile := []string{"npm"}
+	remembered := []string{"all"}
+
+	got := resolveSecrets(&flag, &presetSome, profile, remembered, true)
+	c.Require().NotNil(got, "--secrets must win")
+	c.EqDeep(flag, *got, "--secrets must win over the preset, the profile and the memory")
+
+	got = resolveSecrets(nil, &presetSome, profile, remembered, true)
+	c.Nil(got, "a preset that sets the field must leave the request field ABSENT so the daemon applies it")
+
+	got = resolveSecrets(nil, &presetNone, profile, remembered, true)
+	c.Nil(got, "a preset that sets NONE must also leave the field absent, not send a remembered all")
+
+	got = resolveSecrets(nil, nil, profile, remembered, true)
+	c.Require().NotNil(got, "the profile's key must be sent")
+	c.EqDeep(profile, *got, "the profile's key beats the remembered set")
+
+	got = resolveSecrets(nil, nil, nil, remembered, true)
+	c.Require().NotNil(got, "a remembered set must be replayed")
+	c.EqDeep(remembered, *got, "the remembered set is the last resort")
+
+	c.Nil(resolveSecrets(nil, nil, nil, nil, false), "nothing declared and nothing remembered leaves the field absent")
+
+	// An explicit empty set travels as a NON-NIL empty slice, which is what
+	// makes it different from an absent field on the wire.
+	none := []string{}
+	got = resolveSecrets(&none, nil, profile, remembered, true)
+	c.Require().NotNil(got, "an explicit none must be sent, not dropped")
+	c.Empty(*got, "an explicit none is the empty set")
+}
+
+func TestParseSecretsFlag(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	cmd := newTestCreateCmd()
+	got, err := parseSecretsFlag(cmd)
+	c.Require().NoError(err, "absent --secrets")
+	c.Nil(got, "an absent --secrets must leave the field absent")
+
+	for _, tc := range []struct {
+		value string
+		want  []string
+	}{
+		{"all", []string{"all"}},
+		{"github,aws-*", []string{"github", "aws-*"}},
+		{" github , aws-* ", []string{"github", "aws-*"}},
+		{"none", []string{}},
+	} {
+		cmd := newTestCreateCmd()
+		c.Require().NoError(cmd.Flags().Set("secrets", tc.value), "--secrets %s", tc.value)
+		got, err := parseSecretsFlag(cmd)
+		c.Require().NoError(err, "--secrets %s", tc.value)
+		c.Require().NotNil(got, "--secrets %s must be sent", tc.value)
+		c.EqDeep(tc.want, *got, "--secrets %s", tc.value)
+	}
+
+	for _, bad := range []string{"", "none,all", "a**b", "github,,npm", "GitHub"} {
+		cmd := newTestCreateCmd()
+		c.Require().NoError(cmd.Flags().Set("secrets", bad), "--secrets %q", bad)
+		_, err := parseSecretsFlag(cmd)
+		c.Error(err, "--secrets %q = nil error", bad)
+		c.StrContains(err.Error(), "--secrets", "error = %v, want the flag named", err)
+	}
+}
+
+// TestCreateSecretsAreRecordedForReplay pins the memory: what a successful
+// create SENT is recorded, an explicit none included, and an absent field is
+// not recorded at all (a preset supplied it, and that is not a choice to
+// replay).
+func TestCreateSecretsAreRecordedForReplay(t *testing.T) {
+	c := assert.NewCollecting(t)
+	isolateProfiles(t)
+
+	none := []string{}
+	rememberCreateSecrets("work", &none)
+	got, ok := clientstate.LastSecretsFor("work")
+	c.True(ok, "an explicit none must be remembered")
+	c.Require().NotNil(got, "a remembered none must come back non-nil")
+	c.Empty(got, "a remembered none is the empty set")
+
+	// The replay: a bare create with no flag, no preset and no profile key
+	// resolves the remembered none and sends it, rather than falling back to
+	// the daemon's default.
+	replayed := resolveSecrets(nil, nil, nil, got, ok)
+	c.Require().NotNil(replayed, "the remembered none must be replayed")
+	c.Empty(*replayed, "the replayed set")
+
+	some := []string{"github"}
+	rememberCreateSecrets("work", &some)
+	got, ok = clientstate.LastSecretsFor("work")
+	c.True(ok, "a set must be remembered")
+	c.EqDeep(some, got, "the remembered set")
+
+	rememberCreateSecrets("work", nil)
+	_, ok = clientstate.LastSecretsFor("work")
+	c.True(ok, "an absent field must not clear what was already remembered")
+
+	// A different profile has its own memory.
+	_, ok = clientstate.LastSecretsFor("other")
+	c.False(ok, "another profile must not see this one's remembered set")
+}
+
+// TestConnectSpawnRequestCarriesSecretsTriState pins the wire: absent stays
+// nil, an explicit empty set becomes a NON-NIL StringList with no items, and a
+// set carries its items. Collapsing the first two would turn "none" into
+// "inherit".
+func TestConnectSpawnRequestCarriesSecretsTriState(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	absent := connectSpawnRequest(protocol.SpawnRequest{Cwd: "/tmp"})
+	c.Nil(absent.GetSecrets(), "an absent set must leave the wire field unset")
+
+	none := []string{}
+	empty := connectSpawnRequest(protocol.SpawnRequest{Cwd: "/tmp", Secrets: &none})
+	c.Require().NotNil(empty.GetSecrets(), "an explicit none must be a non-nil StringList")
+	c.Empty(empty.GetSecrets().GetItems(), "an explicit none carries no items")
+
+	some := []string{"github", "aws-*"}
+	full := connectSpawnRequest(protocol.SpawnRequest{Cwd: "/tmp", Secrets: &some})
+	c.Require().NotNil(full.GetSecrets(), "a set must be a non-nil StringList")
+	c.EqDeep(some, full.GetSecrets().GetItems(), "the set's items")
+}
+
+// TestCreateRegistersTheSecretsFlag pins that the flag exists on create at all:
+// a chain nothing can reach is not a feature.
+func TestCreateRegistersTheSecretsFlag(t *testing.T) {
+	c := assert.NewAborting(t)
+	cmd := newTestCreateCmd()
+	c.Require().NotNil(cmd.Flags().Lookup("secrets"), "create has no --secrets flag")
+}
+
+// ─── kind precedence, remembered last ────────────────────────────────────────
 // The remembered kind is the WEAKEST input: --kind and a profile's `kind` field
 // are declarations, a preset's kind (applied in the daemon) outranks all three,
 // and the memory only beats the fundi default. A remembered `script` is ignored

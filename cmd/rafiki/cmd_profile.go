@@ -151,6 +151,7 @@ and exactly one of socket/connect_socket and url is set.`,
 					"kind":           p.Kind,
 					"model":          p.Model,
 					"preset":         p.Preset,
+					"secrets":        p.Secrets,
 					"labels":         labels,
 				}
 				if mode == outputJSONL {
@@ -181,6 +182,7 @@ and exactly one of socket/connect_socket and url is set.`,
 			fmt.Fprintf(w, "kind:     %s\n", defaultDash(p.Kind))
 			fmt.Fprintf(w, "model:    %s\n", defaultDash(p.Model))
 			fmt.Fprintf(w, "preset:   %s\n", defaultDash(p.Preset))
+			fmt.Fprintf(w, "secrets:  %s\n", defaultDash(p.Secrets))
 			fmt.Fprintf(w, "labels:   %s\n", defaultDash(formatProfileLabels(p.Labels)))
 			return nil
 		},
@@ -248,6 +250,7 @@ func newProfileAddCmd() *cobra.Command {
 	cmd.Flags().String("kind", "", "default agent kind for `rafiki create`")
 	cmd.Flags().String("model", "", "default model for `rafiki create`")
 	cmd.Flags().String("preset", "", "default preset for `rafiki create` (a name from `rafiki preset list`)")
+	cmd.Flags().String("secrets", "", "default secret set for `rafiki create`: a comma list of names and globs, \"all\", or \"none\" (see `rafiki secret --help`)")
 	cmd.Flags().StringArray("label", nil, "default label k=v (repeatable)")
 	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
 		return nil, cobra.ShellCompDirectiveNoFileComp
@@ -267,6 +270,7 @@ func runProfileAdd(cmd *cobra.Command, args []string) error {
 	kind, _ := cmd.Flags().GetString("kind")
 	model, _ := cmd.Flags().GetString("model")
 	preset, _ := cmd.Flags().GetString("preset")
+	secrets, _ := cmd.Flags().GetString("secrets")
 	labelPairs, _ := cmd.Flags().GetStringArray("label")
 
 	switch {
@@ -296,7 +300,7 @@ func runProfileAdd(cmd *cobra.Command, args []string) error {
 	}
 	newProfile := profile.Profile{
 		Name: name, URL: url, Socket: socket, Proxy: proxy,
-		Kind: kind, Model: model, Preset: preset, Labels: labels,
+		Kind: kind, Model: model, Preset: preset, Secrets: secrets, Labels: labels,
 	}
 	// Validate BEFORE writing anything: a bad profile written to disk corrupts
 	// the manifest for every subsequent `rafiki profile *` command until it is

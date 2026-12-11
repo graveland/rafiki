@@ -72,6 +72,19 @@ Without a preset, model precedence, strongest first:
   the model last spawned for this kind (remembered per profile and kind)
   the daemon's default
 
+Secret precedence, strongest first:
+  --secrets (a comma list of names and globs, "all", or "none" for none)
+  the named preset's secrets (the daemon applies it; the field stays absent)
+  the resolved profile's "secrets" key
+  the set last spawned from this profile (remembered per profile)
+  unset: the daemon's default, which is a copy of the spawner's set (none for
+  a top-level spawn)
+
+A secret set is a filter on NAMES, not a value: it resolves nothing at spawn.
+The child may use a definition only if it matches its own set AND every
+ancestor's. Define secrets with 'rafiki secret put' and seal values with
+'rafiki secret set' (see 'rafiki secret --help').
+
 The form also reopens on the kind, model, executor and max-cost last spawned
 from this profile, each below anything the caller declared.
 
@@ -196,6 +209,22 @@ func addSpawnFlags(cmd *cobra.Command) {
 	// A set plus a selector would let the request name executors outside the
 	// set, so the daemon would have two competing answers to "which executors".
 	cmd.MarkFlagsMutuallyExclusive("executors", "executor-selector")
+	cmd.Flags().String("secrets", "",
+		"named secrets this agent may use: comma-separated names and globs, \"all\", or \"none\" (default: the preset's set, else the profile's `secrets`, else the set last spawned from this profile)")
+	_ = cmd.RegisterFlagCompletionFunc("secrets", func(c *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		// A comma list completes its last element and keeps the typed prefix,
+		// the same shape --executors uses.
+		head, last := "", toComplete
+		if i := strings.LastIndex(toComplete, ","); i >= 0 {
+			head, last = toComplete[:i+1], toComplete[i+1:]
+		}
+		cands := append(secretNameCompletions(c, last), secretSetLiterals...)
+		out := make([]string, 0, len(cands))
+		for _, cand := range filterByPrefix(cands, last) {
+			out = append(out, head+cand)
+		}
+		return out, cobra.ShellCompDirectiveNoFileComp | cobra.ShellCompDirectiveNoSpace
+	})
 	cmd.Flags().Bool("no-local-executor", false,
 		"do not offer this machine as a workspace; nothing here joins the daemon's executor pool for this session")
 	cmd.Flags().String("home", "",
@@ -371,6 +400,70 @@ func resolveModel(flagModel, profileModel, remembered string) string {
 		}
 	}
 	return ""
+}
+
+// resolveSecrets picks the child's secret set. Extracted beside resolveKind so
+// the precedence is testable without a whole cobra command.
+//
+// The chain is --secrets > the preset's set > the profile's `secrets` key >
+// the set remembered for this profile > unset (the field stays absent, so the
+// daemon's default applies: a copy of the spawner's set, none at top level).
+//
+// A preset that SETS the field wins over the profile and the memory, and the
+// request then leaves the field ABSENT: the daemon applies the preset's own set
+// (applyPreset fills it only when the request is absent), so sending the same
+// value back would be a second copy of one answer. A nil flag, preset and
+// profile value mean "not declared"; a non-nil empty set is an explicit "none"
+// and is sent as such.
+func resolveSecrets(flagSet *[]string, presetSet *[]string, profileSet []string, remembered []string, rememberedOK bool) *[]string {
+	if flagSet != nil {
+		return flagSet
+	}
+	if presetSet != nil {
+		return nil
+	}
+	if profileSet != nil {
+		return &profileSet
+	}
+	if rememberedOK {
+		return &remembered
+	}
+	return nil
+}
+
+// parseSecretsFlag reads --secrets. A nil result means the flag was not given,
+// so the chain moves on; a non-nil result is the set to send, and an explicit
+// `none` is a non-nil empty set.
+func parseSecretsFlag(cmd *cobra.Command) (*[]string, error) {
+	if !cmd.Flags().Changed("secrets") {
+		return nil, nil
+	}
+	raw, _ := cmd.Flags().GetString("secrets")
+	set, err := profile.ParseSecretSet(raw)
+	if err != nil {
+		return nil, fmt.Errorf("--secrets: %w", err)
+	}
+	if set == nil {
+		// The flag was given with nothing usable in it. `none` is how a caller
+		// asks for the empty set, so an empty value is a mistake, not a
+		// synonym.
+		return nil, errors.New(`--secrets needs a value: pass a name, a glob, "all", or "none" for the empty set`)
+	}
+	return &set, nil
+}
+
+// rememberCreateSecrets records the set a successful create actually sent, so
+// the next bare create replays it.
+//
+// An ABSENT field is not recorded: the daemon applied a preset, and "the preset
+// decided" is not a choice to replay. A non-nil empty set IS recorded, because
+// `--secrets none` is a decision, and forgetting it would hand the next create
+// back to the daemon's default.
+func rememberCreateSecrets(profileName string, sent *[]string) {
+	if sent == nil {
+		return
+	}
+	clientstate.RememberSecrets(profileName, *sent)
 }
 
 // resolveSpawnModel applies the no-preset model chain (--model already on
@@ -717,6 +810,12 @@ func connectSpawnRequest(req protocol.SpawnRequest) *rafikiv1.SpawnRequest {
 	if req.MaxChildren != nil {
 		kids := int32(*req.MaxChildren)
 		out.MaxChildren = &kids
+	}
+	// TRI-STATE: a nil set leaves the field absent (the daemon inherits or
+	// applies a preset), and a non-nil set becomes a non-nil StringList even
+	// when empty, because "none" is a different request from "absent".
+	if req.Secrets != nil {
+		out.Secrets = &rafikiv1.StringList{Items: *req.Secrets}
 	}
 	if req.ForkFrom != nil {
 		out.ForkFrom = &rafikiv1.SpawnRequest_ForkFrom{
@@ -1245,6 +1344,14 @@ func runCreate(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// --secrets is parsed here for the same reason, but its chain resolves
+	// later: a preset's set outranks the profile's and the memory, and only
+	// the daemon's GetPreset knows what the preset sets.
+	flagSecrets, err := parseSecretsFlag(cmd)
+	if err != nil {
+		return err
+	}
+
 	ep, err := newConnectEndpoint(cmd)
 	if err != nil {
 		return err
@@ -1281,6 +1388,10 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	// preset's model on the daemon side. This happens before the form branch so
 	// the form is prefilled with the request that will actually spawn.
 	presetName := resolvePresetName(cmd)
+	// presetSecrets is the preset's own set, or nil when it does not set one.
+	// It takes part in the chain here rather than in the daemon because a
+	// remembered `all` would otherwise outrank a preset's `[]`.
+	var presetSecrets *[]string
 	if presetName != "" {
 		resp, err := ctrl.GetPreset(cmdCtx(cmd),
 			connect.NewRequest(&rafikiv1.GetPresetRequest{Name: presetName}))
@@ -1295,6 +1406,13 @@ func runCreate(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("--preset: no preset %q (see `rafiki preset list`)", presetName)
 		}
 		rec := presets.FromProto(rows[0])
+		// A nil slice means the preset does not set the field; a non-nil one
+		// (even empty) means it does, and the request must leave the field
+		// absent so the daemon applies it.
+		if rec.Secrets != nil {
+			set := rec.Secrets
+			presetSecrets = &set
+		}
 		modelFlag, _ := cmd.Flags().GetString("model")
 		kindFlag, _ := cmd.Flags().GetString("kind")
 		if err := applyCreatePreset(&req, presetName, rec, kindFlag, cmd.Flags().Changed("kind"), modelFlag); err != nil {
@@ -1303,6 +1421,15 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	} else {
 		resolveSpawnModel(&req, p, p.Name)
 	}
+
+	// The secret set: --secrets > the preset's > the profile's `secrets` >
+	// the set remembered for this profile > absent (the daemon's default).
+	profileSecrets, err := profileSecretSet(p)
+	if err != nil {
+		return err
+	}
+	rememberedSecrets, rememberedOK := clientstate.LastSecretsFor(p.Name)
+	req.Secrets = resolveSecrets(flagSecrets, presetSecrets, profileSecrets, rememberedSecrets, rememberedOK)
 
 	// The declared workspace-tools mode is judged against the FINAL kind, which
 	// the preset branch above may just have supplied — see workspaceToolsRefusal.
@@ -1457,6 +1584,10 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	if ref := req.ExecutorRef; ref != "" {
 		clientstate.RememberExecutor(p.Name, req.Kind, ref)
 	}
+	// The secret set is recorded for the same reason: the next bare create
+	// replays what this one sent, including an explicit "none". An absent field
+	// is not recorded (the daemon applied a preset).
+	rememberCreateSecrets(p.Name, req.Secrets)
 	if err := setActive(p.Name, childID); err != nil {
 		// Best effort — log to stderr but don't fail.
 		fmt.Fprintln(os.Stderr, "warning: could not update active marker:", err)

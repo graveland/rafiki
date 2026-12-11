@@ -82,6 +82,11 @@ func TestParseRejectsBadProfiles(t *testing.T) {
 			toml: "[profile.\"..\"]\nsocket = \"/a\"\n",
 			want: "reserved",
 		},
+		{
+			name: "bad secrets pattern",
+			toml: "[profile.x]\nsocket = \"/a\"\nsecrets = \"a**b\"\n",
+			want: "secrets",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -129,5 +134,64 @@ func TestValidNameRejectsTraversal(t *testing.T) {
 			c.False(!tc.wantErr && err != nil, "ValidName(%q) = %v, want nil", tc.name, err)
 			c.False(tc.wantErr && !strings.Contains(err.Error(), tc.name) && tc.name != "", "ValidName error %q does not name the rejected name %q", err, tc.name)
 		})
+	}
+}
+
+// TestProfileSecretsKey pins the `secrets` profile key: it parses, it validates
+// its patterns at load time (a typo must not wait for a spawn), and an unset key
+// stays empty.
+func TestProfileSecretsKey(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s, err := Parse([]byte(`
+[profile.work]
+socket  = "/tmp/ctl.sock"
+secrets = "all,aws-*"
+
+[profile.bare]
+socket = "/tmp/bare.sock"
+`))
+	c.Require().NoError(err, "Parse")
+	w, _ := s.Get("work")
+	c.Eq("all,aws-*", w.Secrets, "Secrets")
+
+	got, err := ParseSecretSet(w.Secrets)
+	c.Require().NoError(err, "ParseSecretSet")
+	c.EqDeep([]string{"all", "aws-*"}, got, "parsed set")
+
+	bare, _ := s.Get("bare")
+	c.Eq("", bare.Secrets, "an unset key must stay empty")
+}
+
+// TestSecretSetParsing pins the client-side vocabulary shared by the profile key
+// and --secrets: a comma list, the two literals, and nil for unset.
+func TestSecretSetParsing(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	for _, tc := range []struct {
+		value string
+		want  []string
+	}{
+		{"", nil},
+		{"   ", nil},
+		{"all", []string{"all"}},
+		{"github", []string{"github"}},
+		{"github,aws-*", []string{"github", "aws-*"}},
+		{"prod.*,prod.?b", []string{"prod.*", "prod.?b"}},
+		{"none", []string{}},
+	} {
+		got, err := ParseSecretSet(tc.value)
+		c.Require().NoError(err, "ParseSecretSet(%q)", tc.value)
+		c.EqDeep(tc.want, got, "ParseSecretSet(%q)", tc.value)
+	}
+
+	// An explicit none is non-nil, which is what makes it different from unset.
+	none, err := ParseSecretSet("none")
+	c.Require().NoError(err, "ParseSecretSet(none)")
+	c.Require().NotNil(none, "none must parse to a non-nil empty set")
+	c.Empty(none, "none is the empty set")
+
+	for _, bad := range []string{"a**b", "none,all", "github,,npm", "GitHub", "a b"} {
+		_, err := ParseSecretSet(bad)
+		c.Error(err, "ParseSecretSet(%q) = nil error", bad)
 	}
 }

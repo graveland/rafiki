@@ -51,6 +51,7 @@ proxy  = "http://localhost:8035"                  # rafiki claude's proxy face
 kind   = "fundi"                                   # rafiki create's defaults
 model  = "anthropic/claude-sonnet-4-5"
 preset = "quick"
+secrets = "github,aws-*"                          # named secrets this profile's spawns may use
 labels = { team = "infra" }
 ```
 
@@ -78,12 +79,44 @@ rafiki -P prod status              # override for one command
 
 `rafiki profile show -o json` (or `-j`) prints the resolved profile as one
 machine-readable record — name, socket, url, connect_socket, token, kind,
-model, preset, labels. Its `token` field carries the RESOLVED token value
-(the human rendering deliberately shows only whether a token exists), which
-is what machine consumers like [the Python SDK's](../../sdk/python/README.md)
+model, preset, secrets, labels. Its `token` field carries the RESOLVED token
+value (the human rendering deliberately shows only whether a token exists),
+which is what machine consumers like [the Python SDK's](../../sdk/python/README.md)
 `Client.from_profile` build their connection from. `connect_socket` equals
 `socket` — the one control socket — and the key is kept because rafiki-py
 reads it.
+
+### Named secrets
+
+`secrets` is the default secret set `rafiki create` sends: a comma list of
+definition names and globs (`aws-*`), the literal `all` for every definition
+the owner has (including ones created later), or `none` for the empty set.
+Patterns are stored, never expanded at spawn, and a definition is usable by a
+child only if it matches the child's own set AND every ancestor's.
+
+The full precedence for a spawn, strongest first: `rafiki create --secrets` →
+the named preset's `secrets` → this profile's `secrets` → the set last spawned
+from this profile (remembered in client state, so `--secrets all` once keeps
+being sent) → unset, where the daemon applies its default (a copy of the
+spawner's set; none at top level). An explicit `none` is remembered like any
+other set, so a cleared set stays cleared.
+
+Definitions are managed with `rafiki secret` (a user credential is required,
+and no verb ever reads a value back):
+
+```bash
+rafiki secret put github --field token=GH_TOKEN --description "PAT for brentg/* repos"
+printf %s "$GH_TOKEN" | rafiki secret set github token   # value from stdin only
+rafiki secret ls
+rafiki secret rm github
+```
+
+`rafiki secret set` reads the value from stdin so it never lands in shell
+history or `ps`, and prompts without echo on a terminal. Names and
+descriptions are shown to agents and are not secret. The daemon-side contract
+(the use-time ancestor check, the native-mode claude refusal, the sealed and
+Vault sources) is in [the control protocol
+reference](../reference/control-protocol.md#secret-definitions-putsecretdefinition-deletesecretdefinition-listsecretdefinitions-putsecretvalue).
 
 `RAFIKI_URL`, `RAFIKI_TOKEN`, `RAFIKI_SOCKET`, `RAFIKI_DEFAULT_MODEL`,
 `RAFIKI_DEFAULT_PRESET`, `RAFIKI_DEFAULT_LABELS` are hard client-side errors

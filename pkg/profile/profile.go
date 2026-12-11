@@ -25,6 +25,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/secrets"
 )
 
 // Profile is one named daemon: where it is, and how this client should behave
@@ -48,10 +49,16 @@ type Profile struct {
 	Proxy string `toml:"proxy,omitempty"`
 
 	// Spawn defaults. All optional; see the plan's Task 9 for precedence.
-	Kind   string            `toml:"kind,omitempty"`
-	Model  string            `toml:"model,omitempty"`
-	Preset string            `toml:"preset,omitempty"`
-	Labels map[string]string `toml:"labels,omitempty"`
+	Kind   string `toml:"kind,omitempty"`
+	Model  string `toml:"model,omitempty"`
+	Preset string `toml:"preset,omitempty"`
+	// Secrets is the default secret set `rafiki create` sends, as a comma
+	// list of patterns: "all", a definition name, or a glob over names, with
+	// "none" for the empty set. Read through ParseSecretSet, the same parser
+	// the --secrets flag uses, so the two cannot disagree about what "none"
+	// means. It sits BELOW a preset's set and ABOVE the remembered one.
+	Secrets string            `toml:"secrets,omitempty"`
+	Labels  map[string]string `toml:"labels,omitempty"`
 }
 
 // Set is the whole parsed manifest.
@@ -164,7 +171,49 @@ func Validate(p Profile) error {
 		return fmt.Errorf("profiles: %q has unknown kind %q (want %q or %q)",
 			p.Name, p.Kind, protocol.KindFundi, protocol.KindClaude)
 	}
+
+	if _, err := ParseSecretSet(p.Secrets); err != nil {
+		return fmt.Errorf("profiles: %q secrets: %w", p.Name, err)
+	}
 	return nil
+}
+
+// ParseSecretSet parses a comma-separated secret set into the patterns a spawn
+// sends. It is the ONE client-side reading of that vocabulary, shared by a
+// profile's `secrets` key and `rafiki create --secrets`, so the two cannot
+// disagree about what `none` means.
+//
+// "" (unset) returns nil, which leaves the wire field absent so the daemon's
+// default applies. "none" alone returns a NON-NIL empty slice: the explicit
+// empty set is a different request from an absent field. "all" and globs pass
+// through as written; a pattern's syntax is judged by secrets.ValidPattern.
+func ParseSecretSet(value string) ([]string, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	var out []string
+	none := false
+	for _, part := range strings.Split(value, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			return nil, fmt.Errorf("secret set %q has an empty entry", value)
+		}
+		if p == "none" {
+			none = true
+			continue
+		}
+		if err := secrets.ValidPattern(p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	if none {
+		if len(out) > 0 {
+			return nil, fmt.Errorf("secret set %q combines \"none\" with other entries; \"none\" is the whole set", value)
+		}
+		return []string{}, nil
+	}
+	return out, nil
 }
 
 // Names returns every profile name, sorted, for stable output and errors.

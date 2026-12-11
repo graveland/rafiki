@@ -60,6 +60,18 @@ type State struct {
 	// operator cleared the field) and must stay distinguishable from "never
 	// remembered" — see LastMaxCostFor's bool.
 	LastMaxCost map[string]float64 `json:"lastMaxCost,omitempty"`
+	// LastSecrets is the secret set most recently spawned from this profile,
+	// as patterns ("all", a definition name, or a glob over names). Keyed by
+	// PROFILE alone: the set names definitions that live on one daemon, so
+	// replaying another profile's set would name secrets that need not exist
+	// there.
+	//
+	// TRI-STATE, the same rule SpawnRequest.secrets follows: nil = never
+	// recorded (the field is left absent, so the daemon's default applies),
+	// non-nil empty = "none" was recorded, non-empty = that set. An explicit
+	// none is a real answer (a spawn narrowed to no secrets) and must stay
+	// distinguishable from "never recorded"; see LastSecretsFor's bool.
+	LastSecrets *[]string `json:"lastSecrets,omitempty"`
 	// Currency is the client's preferred display currency for cost figures
 	// (TUI, `rafiki list`). Costs are still tracked and billed in USD
 	// everywhere else -- this only converts the last-mile string a person
@@ -287,5 +299,46 @@ func RememberMaxCost(profileName, kind string, usd float64) {
 			s.LastMaxCost = map[string]float64{}
 		}
 		s.LastMaxCost[kind] = usd
+	})
+}
+
+// LastSecretsFor returns the secret set most recently spawned from a profile,
+// and whether one was ever recorded.
+//
+// The bool is load-bearing, the same way LastMaxCostFor's is: an empty set is a
+// legitimate remembered value ("none", a spawn narrowed to no secrets at all)
+// and collapsing it into "not remembered" would make an explicit `--secrets
+// none` come back as the daemon default on the next bare create.
+func LastSecretsFor(profileName string) ([]string, bool) {
+	if profileName == "" {
+		return nil, false
+	}
+	v := LoadScoped(Scope{Profile: profileName}).LastSecrets
+	if v == nil {
+		return nil, false
+	}
+	// A NON-NIL copy even when the stored set is empty: appending zero items to
+	// a nil slice yields nil, which would report a remembered "none" as
+	// "never recorded" and hand the next create back to the daemon's default.
+	out := make([]string, 0, len(*v))
+	out = append(out, (*v)...)
+	return out, true
+}
+
+// RememberSecrets records the secret set a spawn actually sent.
+//
+// An empty set IS recorded, as a NON-NIL empty slice: `--secrets none` is a
+// decision (this child gets nothing), and a nil here would mean "never
+// recorded" and hand the next bare create back to the daemon's default. The
+// slice is copied because the caller's request slice keeps being read after
+// this returns.
+func RememberSecrets(profileName string, patterns []string) {
+	if profileName == "" {
+		return
+	}
+	stored := make([]string, 0, len(patterns))
+	stored = append(stored, patterns...)
+	UpdateScoped(Scope{Profile: profileName}, func(s *State) {
+		s.LastSecrets = &stored
 	})
 }
