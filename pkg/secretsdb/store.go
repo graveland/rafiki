@@ -67,9 +67,10 @@ func New(pool *pgxpool.Pool, box *secretbox.Box) *Store {
 // owner|secret|definition_id|field. It is authenticated but not encrypted.
 //
 // This is the ONE place the shape is built, used by both Seal and Open, so the
-// two can never disagree. The owner is lowercased because Postgres renders the
-// uuid a row's owner column round-trips through in lowercase: a caller that
-// spelled it in uppercase would otherwise seal a row nothing can open.
+// two can never disagree. The owner is lowercased so the binding is stable
+// across the two sides that build it and an owner id is case-insensitive on
+// the wire: a caller that spelled it in another case would otherwise seal a
+// row that a differently-spelled reader cannot open.
 func aad(owner, definitionID, field string) []byte {
 	return []byte(strings.ToLower(owner) + "|secret|" + definitionID + "|" + field)
 }
@@ -148,13 +149,14 @@ func (s *Store) putDefinitionOnce(ctx context.Context, owner string, d secrets.D
 	var (
 		id        string
 		oldSource secrets.SourceKind
+		oldFields []secrets.Field
 		version   int64
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT id::text, source, version
+		SELECT id::text, source, version, fields
 		FROM conversations.secret_definition
 		WHERE owner = $1 AND name = $2 AND deleted_at IS NULL
-		FOR UPDATE`, owner, d.Name).Scan(&id, &oldSource, &version)
+		FOR UPDATE`, owner, d.Name).Scan(&id, &oldSource, &version, &oldFields)
 
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -182,10 +184,27 @@ func (s *Store) putDefinitionOnce(ctx context.Context, owner string, d secrets.D
 			return secrets.Definition{}, fmt.Errorf("secretsdb: update definition: %w", err)
 		}
 		if oldSource == secrets.SourceRafiki && d.Source == secrets.SourceVault {
+			// A source change invalidates every sealed value, whatever its key.
 			if _, err := tx.Exec(ctx,
 				`DELETE FROM conversations.secret_value WHERE definition_id = $1::uuid`, id); err != nil {
 				return secrets.Definition{}, fmt.Errorf("secretsdb: delete values on source change: %w", err)
 			}
+		} else {
+			// Prune values for fields this edit removed or renamed. Leaving
+			// them would resurrect an old plaintext if the same key were added
+			// back later, because the id (and so the AAD) is unchanged.
+			keys := make([]string, 0, len(d.Fields))
+			for _, f := range d.Fields {
+				keys = append(keys, f.Key)
+			}
+			if _, err := tx.Exec(ctx, `
+				DELETE FROM conversations.secret_value
+				WHERE definition_id = $1::uuid AND field <> ALL($2::text[])`, id, keys); err != nil {
+				return secrets.Definition{}, fmt.Errorf("secretsdb: prune removed fields: %w", err)
+			}
+		}
+		if err := s.checkScrubFlips(ctx, tx, owner, id, oldFields, d.Fields); err != nil {
+			return secrets.Definition{}, fmt.Errorf("secretsdb: definition %q: %w", d.Name, err)
 		}
 	}
 
@@ -197,6 +216,59 @@ func (s *Store) putDefinitionOnce(ctx context.Context, owner string, d secrets.D
 	d.Owner = owner
 	d.Version = version
 	return d, nil
+}
+
+// checkScrubFlips enforces the minimum-length rule when an edit turns a field
+// from scrub:false to scrub:true. A short value was legal as a declared
+// non-secret; once the field is scrubbed it is not, and scrubbing a short value
+// would mangle ordinary output, so the edit is refused rather than storing a
+// value the scrubber cannot safely mask. A field with no stored value needs no
+// check: the next PutValue enforces the rule.
+func (s *Store) checkScrubFlips(ctx context.Context, tx pgx.Tx, owner, id string, oldFields, newFields []secrets.Field) error {
+	for _, nf := range newFields {
+		if !nf.Scrub {
+			continue
+		}
+		old, ok := fieldByKey(oldFields, nf.Key)
+		if !ok || old.Scrub {
+			continue
+		}
+		var (
+			keyID  string
+			sealed []byte
+		)
+		err := tx.QueryRow(ctx, `
+			SELECT key_id, sealed FROM conversations.secret_value
+			WHERE definition_id = $1::uuid AND field = $2`, id, nf.Key).Scan(&keyID, &sealed)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("field %q: read stored value: %w", nf.Key, err)
+		}
+		if s.box == nil {
+			return fmt.Errorf("field %q: cannot verify the stored value when flipping to scrub:true: %w",
+				nf.Key, ErrNoKey)
+		}
+		plaintext, err := s.box.Open(keyID, sealed, aad(owner, id, nf.Key))
+		if err != nil {
+			return fmt.Errorf("field %q: stored value cannot be decrypted: %w", nf.Key, err)
+		}
+		if err := secrets.CheckValue(nf, plaintext); err != nil {
+			return fmt.Errorf("field %q: cannot switch to scrub:true: %w", nf.Key, err)
+		}
+	}
+	return nil
+}
+
+// fieldByKey finds a field in fields by its source key.
+func fieldByKey(fields []secrets.Field, key string) (secrets.Field, bool) {
+	for _, f := range fields {
+		if f.Key == key {
+			return f, true
+		}
+	}
+	return secrets.Field{}, false
 }
 
 // DeleteDefinition tombstones a live definition and deletes its sealed values
@@ -398,6 +470,11 @@ func (s *Store) Values(ctx context.Context, owner string, def secrets.Definition
 // has Scrub true, labelled with its definition and field. It is the owner's
 // sealed half of the scrub set: field-level, not per child, because children of
 // one owner share executors and files.
+//
+// A row that cannot be decrypted (a rotated or corrupt key) is skipped and
+// reported in a joined, non-nil error alongside the values that did decrypt, so
+// a caller can keep scrubbing the rest instead of failing open on one bad row.
+// The non-nil error means the caller must not treat the result as complete.
 func (s *Store) OwnerSealedValues(ctx context.Context, owner string) ([]secrets.ScrubValue, error) {
 	if s.box == nil {
 		return nil, ErrNoKey
@@ -414,6 +491,7 @@ func (s *Store) OwnerSealedValues(ctx context.Context, owner string) ([]secrets.
 	defer rows.Close()
 
 	out := make([]secrets.ScrubValue, 0)
+	var failures []error
 	for rows.Next() {
 		var (
 			id     string
@@ -424,19 +502,25 @@ func (s *Store) OwnerSealedValues(ctx context.Context, owner string) ([]secrets.
 			sealed []byte
 		)
 		if err := rows.Scan(&id, &name, &fields, &field, &keyID, &sealed); err != nil {
-			return nil, fmt.Errorf("secretsdb: scan sealed value: %w", err)
+			return out, fmt.Errorf("secretsdb: scan sealed value: %w", err)
 		}
 		if !scrubbed(fields, field) {
 			continue
 		}
 		value, err := s.box.Open(keyID, sealed, aad(owner, id, field))
 		if err != nil {
-			return nil, fmt.Errorf("secretsdb: definition %q field %q cannot be decrypted: %w", name, field, err)
+			failures = append(failures,
+				fmt.Errorf("definition %q field %q cannot be decrypted: %w", name, field, err))
+			continue
 		}
 		out = append(out, secrets.ScrubValue{Name: name, Field: field, Value: value})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("secretsdb: list sealed values: %w", err)
+		return out, fmt.Errorf("secretsdb: list sealed values: %w", err)
+	}
+	if len(failures) > 0 {
+		return out, fmt.Errorf("secretsdb: %d sealed value(s) could not be decrypted: %w",
+			len(failures), errors.Join(failures...))
 	}
 	return out, nil
 }

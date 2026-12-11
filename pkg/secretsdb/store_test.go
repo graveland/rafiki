@@ -362,3 +362,122 @@ func TestSecretsDBValuesNamesEveryMissingField(t *testing.T) {
 	c.ErrorIs(err, ErrMissingValue, "the missing field is an error")
 	c.StrContains(err.Error(), "other", "the missing field is named")
 }
+
+// TestSecretsDBOwnerSealedValuesKeepsDecryptableValues pins the partial-result
+// contract: one corrupt row does not hide the owner's other values, and the
+// caller still receives a non-nil error naming the row that failed.
+func TestSecretsDBOwnerSealedValuesKeepsDecryptableValues(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	st := New(pool, newBox(t, 0x99))
+	owner := uniqueOwner(t, pool)
+
+	def, err := st.PutDefinition(ctx, owner, rafikiDef(owner, "github",
+		tokenField(),
+		secrets.Field{Key: "other", Env: "OTHER", Scrub: true}))
+	c.Require().NoError(err, "PutDefinition")
+	c.Require().NoError(st.PutValue(ctx, owner, "github", "token", []byte("good-value")), "PutValue token")
+	c.Require().NoError(st.PutValue(ctx, owner, "github", "other", []byte("bad-value!")), "PutValue other")
+
+	// Keep the key id but destroy the ciphertext, so the row is sealed under a
+	// key this box knows and still fails authentication.
+	_, err = pool.Exec(ctx, `
+		UPDATE conversations.secret_value SET sealed = $1
+		WHERE definition_id = $2::uuid AND field = 'other'`, []byte("not-a-ciphertext"), def.ID)
+	c.Require().NoError(err, "corrupt one row")
+
+	values, err := st.OwnerSealedValues(ctx, owner)
+	c.Error(err, "a corrupt row leaves the call in error")
+	c.ErrorIs(err, secretbox.ErrOpen, "the failure names the underlying decrypt error")
+	c.StrContains(err.Error(), "other", "the failing field is named")
+	c.StrContains(err.Error(), "github", "the failing definition is named")
+	c.Len(values, 1, "the decryptable value is still returned")
+	c.Eq("token", values[0].Field, "the surviving value is the good one")
+	c.Eq("good-value", string(values[0].Value), "the surviving plaintext")
+}
+
+// TestSecretsDBEditPrunesRemovedFields pins that an edit removing or renaming a
+// field deletes its sealed value in the same transaction, so adding the key
+// back cannot resurrect the old plaintext under the same id and AAD.
+func TestSecretsDBEditPrunesRemovedFields(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	st := New(pool, newBox(t, 0xAA))
+	owner := uniqueOwner(t, pool)
+
+	def, err := st.PutDefinition(ctx, owner, rafikiDef(owner, "github",
+		tokenField(),
+		secrets.Field{Key: "other", Env: "OTHER", Scrub: true}))
+	c.Require().NoError(err, "PutDefinition")
+	c.Require().NoError(st.PutValue(ctx, owner, "github", "token", []byte("token-value")), "PutValue token")
+	c.Require().NoError(st.PutValue(ctx, owner, "github", "other", []byte("other-value")), "PutValue other")
+
+	_, err = st.PutDefinition(ctx, owner, rafikiDef(owner, "github", tokenField()))
+	c.Require().NoError(err, "edit removing other")
+
+	var count int
+	c.Require().NoError(pool.QueryRow(ctx,
+		`SELECT count(*) FROM conversations.secret_value WHERE definition_id = $1::uuid`,
+		def.ID).Scan(&count), "count sealed values after the removal")
+	c.Eq(1, count, "the removed field's value is deleted")
+
+	// Adding the key back must not bring the old plaintext back.
+	readded, err := st.PutDefinition(ctx, owner, rafikiDef(owner, "github",
+		tokenField(),
+		secrets.Field{Key: "other", Env: "OTHER", Scrub: true}))
+	c.Require().NoError(err, "re-add other")
+	_, err = st.Values(ctx, owner, readded)
+	c.ErrorIs(err, ErrMissingValue, "the re-added field has no value")
+	c.StrContains(err.Error(), "other", "the re-added field is the missing one")
+
+	// A rename is a removal plus an addition.
+	_, err = st.PutDefinition(ctx, owner, rafikiDef(owner, "github",
+		secrets.Field{Key: "auth", Env: "AUTH", Scrub: true}))
+	c.Require().NoError(err, "rename token to auth")
+	var tokenRows int
+	c.Require().NoError(pool.QueryRow(ctx, `
+		SELECT count(*) FROM conversations.secret_value
+		WHERE definition_id = $1::uuid AND field = 'token'`, def.ID).Scan(&tokenRows),
+		"count the renamed field's rows")
+	c.Eq(0, tokenRows, "the renamed field's value is deleted")
+}
+
+// TestSecretsDBScrubFlipChecksStoredLength pins that an edit cannot turn a
+// short non-secret field into a scrubbed one: the stored plaintext is opened,
+// checked, and the edit refused naming the field.
+func TestSecretsDBScrubFlipChecksStoredLength(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	st := New(pool, newBox(t, 0xBB))
+	owner := uniqueOwner(t, pool)
+
+	user := secrets.Field{Key: "username", Env: "PGUSER", Scrub: false}
+	_, err := st.PutDefinition(ctx, owner, rafikiDef(owner, "db", user))
+	c.Require().NoError(err, "PutDefinition")
+	c.Require().NoError(st.PutValue(ctx, owner, "db", "username", []byte("u")),
+		"a short non-secret value is allowed")
+
+	_, err = st.PutDefinition(ctx, owner, rafikiDef(owner, "db",
+		secrets.Field{Key: "username", Env: "PGUSER", Scrub: true}))
+	c.Error(err, "flipping a short stored value to scrub:true is refused")
+	c.StrContains(err.Error(), "username", "the field is named")
+	c.StrContains(err.Error(), "at least 8", "the length rule is named")
+
+	live, err := st.GetLive(ctx, owner, "db")
+	c.Require().NoError(err, "GetLive after the refused edit")
+	c.Eq(int64(2), live.Version, "the refused edit changed nothing (PutValue made it 2)")
+	c.False(live.Fields[0].Scrub, "the field is still scrub:false")
+
+	// A long enough value can be flipped: the check runs against the stored
+	// plaintext, not against the lack of a new one.
+	c.Require().NoError(st.PutValue(ctx, owner, "db", "username", []byte("long-enough")),
+		"replace the value")
+	flipped, err := st.PutDefinition(ctx, owner, rafikiDef(owner, "db",
+		secrets.Field{Key: "username", Env: "PGUSER", Scrub: true}))
+	c.Require().NoError(err, "flipping a long enough stored value")
+	c.True(flipped.Fields[0].Scrub, "the field is scrubbed after the flip")
+	c.Eq(int64(4), flipped.Version, "PutValue bumped again, then the flip")
+}
