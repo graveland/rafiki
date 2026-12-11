@@ -86,6 +86,29 @@ func TestLowercasePercentFormIsReplaced(t *testing.T) {
 	c.Eq("[secret:n.f]", sc.Scrub(lower))
 }
 
+func TestLowercasePathPercentFormIsReplaced(t *testing.T) {
+	c := assert.NewAborting(t)
+	// A path segment escapes space as %20 and slash as %2F, so this value
+	// exercises the PATH encoder specifically: its lowercase rendering is not
+	// the lowercase query rendering.
+	value := []byte("/plus+space value/")
+	sc := New([]Value{{Name: "n", Field: "f", Value: value}})
+	escaped := url.PathEscape(string(value))
+	lower := lowerPercentEscapes(escaped)
+	c.NotEq(escaped, lower, "the fixture must contain a percent escape")
+	c.StrContains(lower, "%2f", "the fixture must use a lowercased path escape")
+	c.Eq("[secret:n.f]", sc.Scrub(lower))
+}
+
+func TestWrappedSliceExcludesALineBreakAtItsStart(t *testing.T) {
+	c := assert.NewAborting(t)
+	// 152 characters put line breaks after characters 76 and 152. Slicing from
+	// 76 must not pick up the break that sits immediately before the slice.
+	encoded := strings.Repeat("A", 152)
+	c.Eq(strings.Repeat("A", 76), wrappedSlice(encoded, 76, 152),
+		"a line break before the slice start is not part of the slice")
+}
+
 func TestOverlappingMatchesMergeIntoOneMarker(t *testing.T) {
 	c := assert.NewAborting(t)
 	sc := New([]Value{
