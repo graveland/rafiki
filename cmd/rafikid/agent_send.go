@@ -65,7 +65,17 @@ func (c *Controller) authorizeAgentSend(senderID, target string, mode inbox.Mode
 // agentMessageText uses the stored sender in the header. The untrusted text,
 // including any step output, is copied apart from continuation indentation.
 // The plain-text frame is not proof of origin to a recipient.
+//
+// The sender's secret values are refused here, before the header is added and
+// before the message is accepted: a delivered message cannot be recalled, so a
+// pasted value is refused while the model can still refer to its environment
+// variable instead. The owner comes from the STORED sender row, so an ownerless
+// lineage is never refused for a set it does not have.
 func (c *Controller) agentMessageText(senderID, text string) (string, error) {
+	owner, _ := c.OwnerUserIDForChild(senderID)
+	if err := c.refuseSecretInput(owner, text); err != nil {
+		return "", err
+	}
 	row, _ := c.st.Get(senderID)
 	return renderAgentMessage(senderID, row.Name, text)
 }

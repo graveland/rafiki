@@ -173,6 +173,10 @@ type recallBinding struct {
 	owner     string
 	actor     recall.Actor
 	inProcess bool // only this binding can use the fundi engine turn context
+	// c is the daemon the binding belongs to. It is how a child's memory
+	// write reaches the owner's scrub set; a nil controller (a hand-built
+	// binding in a test) simply has no set to check.
+	c *Controller
 	// searchOff is the database's lack of pg_textsearch, copied from the
 	// runtime: search is refused before the store is touched.
 	searchOff bool
@@ -210,7 +214,27 @@ func makeRecallBinding(c *Controller, owner users.Identity, actor recall.Actor, 
 	owner.UserID = actor.OwnerUserID
 	owner.IsAdmin = owner.IsAdmin && actor.Kind != recall.ActorInvalid && actor.Kind != recall.ActorChildAgent
 	return &recallBinding{st: c.recall.st, emb: c.recall.emb, scope: recallScopeFor(owner), owner: actor.OwnerUserID,
-		actor: actor, inProcess: inProcess, searchOff: c.recall.searchOff}
+		actor: actor, inProcess: inProcess, c: c, searchOff: c.recall.searchOff}
+}
+
+// refuseChildSecretInput refuses a memory write from a CHILD caller whose
+// content carries one of its owner's secret values. The memory is source data
+// that is never deleted, so a pasted value stays readable for as long as the
+// row lives; the child is told to refer to its environment variable instead.
+//
+// Only a child is checked. A user's own write is not refused: the value is
+// theirs, and memory is where they are allowed to keep it.
+func (b *recallBinding) refuseChildSecretInput(ctx context.Context, texts ...string) error {
+	actor := recall.ActorFromContext(ctx)
+	if actor.Kind != recall.ActorChildAgent || actor.ChildID == "" || b.c == nil {
+		return nil
+	}
+	for _, text := range texts {
+		if err := b.c.refuseSecretInput(actor.OwnerUserID, text); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *recallBinding) Recall(ctx context.Context, q tools.RecallQuery) (string, error) {
@@ -340,6 +364,9 @@ func (b *recallBinding) MemoryPutOpts(ctx context.Context, path, body string, me
 	if err := recall.ValidWritePath(path); err != nil {
 		return recall.Memory{}, err
 	}
+	if err := b.refuseChildSecretInput(ctx, path, body, string(meta)); err != nil {
+		return recall.Memory{}, err
+	}
 	if err := memoryMutationAccess(ctx, b.st, path); err != nil {
 		return recall.Memory{}, err
 	}
@@ -398,6 +425,9 @@ func (b *recallBinding) MemoryRead(ctx context.Context, path string, offset, lim
 
 func (b *recallBinding) MemoryEdit(ctx context.Context, path, oldString, newString string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
+	if err := b.refuseChildSecretInput(ctx, path, newString); err != nil {
+		return recall.Memory{}, err
+	}
 	if err := memoryMutationAccess(ctx, b.st, path); err != nil {
 		return recall.Memory{}, err
 	}
@@ -406,6 +436,9 @@ func (b *recallBinding) MemoryEdit(ctx context.Context, path, oldString, newStri
 
 func (b *recallBinding) MemoryAppend(ctx context.Context, path, text string) (recall.Memory, error) {
 	ctx = b.bindActor(ctx)
+	if err := b.refuseChildSecretInput(ctx, path, text); err != nil {
+		return recall.Memory{}, err
+	}
 	if err := memoryMutationAccess(ctx, b.st, path); err != nil {
 		return recall.Memory{}, err
 	}
