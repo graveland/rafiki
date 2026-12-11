@@ -405,7 +405,8 @@ be running.
   shared by Resume and RespawnChild: every refusal runs first, it is gated on
   `ownsChildRow` under the child's lifecycle claim, a failed reopen fails the
   relaunch, and a launch that fails before the child is live restores the
-  revoked tombstone.
+  revoked tombstone. A failed restore is queued for a later lifecycle pass
+  rather than only logged, and that pass re-checks ownership before writing.
 - **A job torn down with the workspace** publishes no exit (the executor acks
   its own teardown), so the daemon learns it is gone the next time the executor
   replays its jobs, which is what finally revokes the token.
@@ -426,7 +427,10 @@ set, which every pass retries (`keepVaultEndPending`/`retryPendingEnds`,
 tombstone (or resolution end) runs on its own detached short context, because
 the renewal most often failed BY its context deadline; if that store write fails
 too, the row enters the lifecycle's renewal-cleanup retry set and a later pass
-re-runs exactly that write (`endToken`/`endLease`, `retryRevokeCleanups`). A
+re-runs exactly that write (`endToken`/`endLease`, `retryRevokeCleanups`). The
+same retry set carries a failed relaunch rollback's tombstone. Every retried
+write re-checks `ownsChildRow` before it runs: an item whose child another daemon
+owns by then is dropped (INFO, local ids only), never written. A
 failed Vault `revoke-self` is different again: a 403 or 404 means Vault no
 longer knows the token and is the outcome a revoke wants, any other failure is
 logged (child id and status class, never the token, a lease id or Vault's own

@@ -1364,6 +1364,79 @@ func TestVaultLifecycleRenewCleanupRetriesAFailedWrite(t *testing.T) {
 	ck.Eq(0, len(f.life.revokeRetryList()), "the finished retries leave the set")
 }
 
+// TestVaultLifecycleRevokeRetryRespectsOwnership pins the delayed write's
+// ownership gate: child rows are shared between daemons, so a queued tombstone
+// or resolution end must be re-gated on ownsChildRow when a later pass runs it.
+// A foreign item is dropped, never written.
+func TestVaultLifecycleRevokeRetryRespectsOwnership(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	f.c.daemonID = "daemon-local"
+	ours := f.child(t, protocol.StatusIdle, nil)
+	theirs := f.child(t, protocol.StatusIdle, map[string]string{"rafiki/daemon": "daemon-other"})
+	f.putToken(t, ours, f.now.Add(time.Hour))
+	f.putToken(t, theirs, f.now.Add(time.Hour))
+	lease := f.putLease(t, theirs, "lease-theirs", f.now.Add(time.Hour))
+
+	ck.True(f.life.queueRevokeRetry(vaultRevokeRetry{ChildID: ours, Owner: f.owner}), "queue our child")
+	ck.True(f.life.queueRevokeRetry(vaultRevokeRetry{ChildID: theirs, Owner: f.owner}), "queue the foreign token")
+	ck.True(f.life.queueRevokeRetry(vaultRevokeRetry{ChildID: theirs, ResolutionID: lease, Owner: f.owner}),
+		"queue the foreign resolution")
+
+	f.life.retryRevokeCleanups(t.Context())
+
+	ck.True(f.revoked(t, ours), "a retry for this daemon's own child still writes")
+	ck.False(f.revoked(t, theirs), "another daemon's token row is never tombstoned")
+	ck.False(f.resolutionEnded(t, lease), "another daemon's resolution is never ended")
+	ck.Eq(0, len(f.life.revokeRetryList()), "the foreign items are dropped, not kept pending")
+}
+
+// TestVaultLifecycleFailedRollbackIsRetried pins the durable rollback: when the
+// failed relaunch's MarkTokenRevoked write fails, the tombstone is queued and a
+// later pass restores it, so the row cannot stay open for a late resolve.
+func TestVaultLifecycleFailedRollbackIsRetried(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := seedRevokedClaudeChild(t, f, "not-absolute")
+
+	good := f.rt.store
+	f.rt.store = vaultdb.New(f.pool, nil) // no sealing key: MarkTokenRevoked fails
+	_, err := f.c.Resume(t.Context(), id, "")
+	ck.Error(err, "the launch fails after the reopen")
+	ck.False(f.revoked(t, id), "the failed rollback leaves the row reopened")
+	ck.Eq(1, len(f.life.revokeRetryList()), "the rollback is queued for a later pass")
+
+	f.rt.store = good
+	f.life.pass(t.Context())
+	ck.True(f.revoked(t, id), "a later pass restores the tombstone")
+	ck.Eq(0, len(f.life.revokeRetryList()), "the finished retry leaves the set")
+}
+
+// TestVaultLifecycleFailedRollbackDroppedForForeignRow pins the other side of the
+// gate: if another daemon owns the child by the time the retry runs, the queued
+// rollback is dropped and its row is never written.
+func TestVaultLifecycleFailedRollbackDroppedForForeignRow(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := seedRevokedClaudeChild(t, f, "not-absolute")
+
+	good := f.rt.store
+	f.rt.store = vaultdb.New(f.pool, nil)
+	_, err := f.c.Resume(t.Context(), id, "")
+	ck.Error(err, "the launch fails after the reopen")
+	ck.Eq(1, len(f.life.revokeRetryList()), "the rollback is queued")
+
+	// Ownership moves before the retry: another daemon now owns the child.
+	f.c.daemonID = "daemon-local"
+	ck.NoError(f.c.st.Update(id, func(s *childstore.Session) {
+		s.Labels = map[string]string{"rafiki/daemon": "daemon-other"}
+	}), "mark the row foreign")
+	f.rt.store = good
+	f.life.retryRevokeCleanups(t.Context())
+	ck.False(f.revoked(t, id), "another daemon's row is never tombstoned")
+	ck.Eq(0, len(f.life.revokeRetryList()), "the item is dropped")
+}
+
 // latestResolution reads the newest resolution row of one child and definition,
 // whatever its state, so a test can compare row identities across resolves.
 func (f *vaultLifecycleFixture) latestResolution(t *testing.T, childID, defID string) string {
