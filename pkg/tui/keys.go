@@ -99,9 +99,13 @@ type keyMap struct {
 	Rename         key.Binding
 	Fork           key.Binding
 	Tag            key.Binding
-	SwitchModel    key.Binding
-	MarkRead       key.Binding
-	MarkAllRead    key.Binding
+	// SecretsPane opens the secret-definitions pane. A rail-local bare letter
+	// like the other management verbs: a global ctrl chord would be a
+	// character you can no longer type in the prompt.
+	SecretsPane key.Binding
+	SwitchModel key.Binding
+	MarkRead    key.Binding
+	MarkAllRead key.Binding
 
 	// Any pane: return to input.
 	Escape key.Binding
@@ -276,6 +280,10 @@ func defaultKeyMap() keyMap {
 		// Tag pins a named, forkable handle to the child's last completed
 		// turn (`rafiki create --from-tag` resolves it later).
 		Tag: key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "tag")),
+		// s for secrets: the definitions list is owner-wide rather than
+		// per-agent, but the rail is the only pane where a bare letter costs
+		// nothing, and every free ctrl chord is a character the prompt loses.
+		SecretsPane: key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "secrets")),
 		// Capital M, like capital R: the switch CLOSES the old conversation
 		// once the fork lands, so it carries the heavier capitals. Lowercase
 		// letters are the read-only rail actions. Like f, an over-window

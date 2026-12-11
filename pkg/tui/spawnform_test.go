@@ -1014,3 +1014,160 @@ func TestSpawnFormSwitchPrefillsFromTheSource(t *testing.T) {
 	ck.Eq("", problem, "a clone may keep the model")
 	ck.True(p.keepSource, "renamed → clone")
 }
+
+// ── secrets ─────────────────────────────────────────────────────────────────
+
+// The secrets row is TRI-STATE on the wire: a blank row is ABSENT (the daemon
+// inherits the spawner's set, or leaves a top-level spawn with none), "none" is
+// a PRESENT empty list, and anything else is exactly that set. Collapsing a
+// blank row into an empty list would silently strip every secret from a child's
+// descendants.
+func TestSpawnFormSecretsAreTriStateOnTheWire(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	for _, tc := range []struct {
+		row    string
+		absent bool
+		want   []string
+	}{
+		{"", true, nil},
+		{"none", false, []string{}},
+		{"github", false, []string{"github"}},
+		{"github, aws-*", false, []string{"github", "aws-*"}},
+	} {
+		f := newSpawnForm()
+		f.inputs[fieldCwd].SetValue("/tmp")
+		f.inputs[fieldSecrets].SetValue(tc.row)
+		p, problem := f.params(nil)
+		ck.Require().Eq("", problem, "params for row %q", tc.row)
+		wire := (&Cockpit{}).buildSpawnRequest(p).GetSecrets()
+		if tc.absent {
+			ck.Nil(p.secrets, "row %q must not be a set at all", tc.row)
+			ck.Nil(wire, "row %q must send NO StringList (absent, not empty)", tc.row)
+			continue
+		}
+		ck.Require().NotNil(p.secrets, "row %q must be a present set", tc.row)
+		ck.Require().NotNil(wire, "row %q must send a present StringList", tc.row)
+		ck.EqDeep(tc.want, wire.GetItems(), "row %q", tc.row)
+	}
+}
+
+// An explicit none is a DIFFERENT wire value from an absent field, and the form
+// says which one it is about to send. "none" is a word; the wire carries an
+// empty set.
+func TestSpawnFormShowsTheSecretsItWillSend(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := formCockpit(t)
+
+	c.form.inputs[fieldSecrets].SetValue("none")
+	out := ansi.Strip(c.form.view(110, 30, c.modelView, nil, nil))
+	ck.StrContains(out, "secrets", "the row is on screen")
+	ck.StrContains(out, "sends: none", "the form must name the set it sends")
+
+	c.form.inputs[fieldSecrets].SetValue("github, aws-*")
+	out = ansi.Strip(c.form.view(110, 30, c.modelView, nil, nil))
+	ck.StrContains(out, "sends: github, aws-*", "the form shows the set it sends")
+
+	// A blank row sends nothing, so there is no translation to name.
+	c.form.inputs[fieldSecrets].SetValue("")
+	out = ansi.Strip(c.form.view(110, 30, c.modelView, nil, nil))
+	ck.NotStrContains(out, "sends:", "an absent field has no set to describe")
+}
+
+// ⇥ completes the segment under the cursor against the owner's definitions
+// plus the literals, and a repeated press walks the matches: a name typed from
+// memory is the case that needs this.
+func TestSpawnFormSecretsTabCompletesNamesAndLiterals(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := formCockpit(t)
+	c.secretDefs = []*rafikiv1.SecretDefinition{
+		{Name: "github"}, {Name: "slack"}, {Name: "staging-db"},
+	}
+	ck.EqDeep([]string{"all", "github", "slack", "staging-db", "none"}, c.secretCandidates(),
+		"candidates: all first, none last")
+
+	c.form.moveFocus(int(fieldSecrets) - int(c.form.focus))
+	ck.Require().Eq(fieldSecrets, c.form.focus, "focus")
+
+	c.handleKey(keyMsg("tab"))
+	ck.Eq("all", c.form.inputs[fieldSecrets].Value(), "a blank row completes to the first literal")
+
+	c.form.inputs[fieldSecrets].SetValue("git")
+	c.handleKey(keyMsg("tab"))
+	ck.Eq("github", c.form.inputs[fieldSecrets].Value(), "a prefix completes to its one match")
+
+	// Only the segment being typed is replaced: earlier names survive.
+	c.form.inputs[fieldSecrets].SetValue("all, st")
+	c.handleKey(keyMsg("tab"))
+	ck.Eq("all, staging-db", c.form.inputs[fieldSecrets].Value(), "earlier segments survive")
+
+	// An ambiguous prefix takes its first match; more typing disambiguates.
+	c.form.inputs[fieldSecrets].SetValue("s")
+	c.handleKey(keyMsg("tab"))
+	ck.Eq("slack", c.form.inputs[fieldSecrets].Value(), "first match wins")
+	c.form.inputs[fieldSecrets].SetValue("staging")
+	c.handleKey(keyMsg("tab"))
+	ck.Eq("staging-db", c.form.inputs[fieldSecrets].Value(), "a longer prefix disambiguates")
+
+	c.form.inputs[fieldSecrets].SetValue("n")
+	c.handleKey(keyMsg("tab"))
+	ck.Eq("none", c.form.inputs[fieldSecrets].Value(), "none completes like any other candidate")
+}
+
+// A remembered set seeds the row exactly as a remembered model seeds its own,
+// and it is what the form will SEND, not just what it displays.
+func TestSpawnFormSeedsTheRememberedSecrets(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := NewCockpit(Options{
+		BaseURL: "http://127.0.0.1:1", OpenCreate: true,
+		LastSecrets: func() ([]string, bool) { return []string{"github", "aws-*"}, true },
+	})
+	ck.Require().NotNil(c.form, "OpenCreate did not open the form")
+	ck.Eq("github, aws-*", c.form.inputs[fieldSecrets].Value(), "secrets row")
+	p, problem := c.form.params(nil)
+	ck.Require().Eq("", problem, "params")
+	ck.EqDeep([]string{"github", "aws-*"}, c.buildSpawnRequest(p).GetSecrets().GetItems(), "wire set")
+}
+
+// A remembered EMPTY set is a real answer: it seeds as "none", which sends a
+// present empty list, and a repeated open keeps showing it.
+func TestSpawnFormRememberedNoneSeedsAsNone(t *testing.T) {
+	c := NewCockpit(Options{
+		BaseURL: "http://127.0.0.1:1", OpenCreate: true,
+		LastSecrets: func() ([]string, bool) { return []string{}, true },
+	})
+	assert.NewCollecting(t).Eq("none", c.form.inputs[fieldSecrets].Value(), "secrets row")
+}
+
+// A remembered choice never outranks a declared one: what the caller passed is
+// a decision and the profile's memory is an inference.
+func TestSpawnFormDeclaredSecretsOutrankTheRememberedOnes(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	remembered := func() ([]string, bool) { return []string{"all"}, true }
+
+	declared := []string{"github"}
+	c := NewCockpit(Options{
+		BaseURL: "http://127.0.0.1:1", OpenCreate: true, LastSecrets: remembered,
+		CreateDefaults: SpawnDefaults{Secrets: &declared},
+	})
+	ck.Eq("github", c.form.inputs[fieldSecrets].Value(), "a declared set")
+
+	// An explicit empty declaration is "none", not "unset": nil is unset.
+	empty := []string{}
+	c = NewCockpit(Options{
+		BaseURL: "http://127.0.0.1:1", OpenCreate: true, LastSecrets: remembered,
+		CreateDefaults: SpawnDefaults{Secrets: &empty},
+	})
+	ck.Eq("none", c.form.inputs[fieldSecrets].Value(), "a declared empty set")
+}
+
+// With no accessor and nothing declared the row stays blank, which is the
+// rigs' only path to "send nothing": a remembered value that was never there
+// must not invent one.
+func TestSpawnFormWithoutRememberedSecretsStaysAbsent(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := NewCockpit(Options{BaseURL: "http://127.0.0.1:1", OpenCreate: true})
+	ck.Eq("", c.form.inputs[fieldSecrets].Value(), "secrets row")
+	p, problem := c.form.params(nil)
+	ck.Require().Eq("", problem, "params")
+	ck.Nil(c.buildSpawnRequest(p).GetSecrets(), "an untouched form sends no secrets field at all")
+}

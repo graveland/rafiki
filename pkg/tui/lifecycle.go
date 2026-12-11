@@ -290,6 +290,9 @@ func (c *Cockpit) buildSpawnRequest(p spawnParams) *rafikiv1.SpawnRequest {
 		// could not have said otherwise. params() leaves it empty for every other
 		// kind.
 		WorkspaceTools: p.workspaceTools,
+		// Secrets is TRI-STATE and the wrapper is what carries it: nil is
+		// absent (inherit), a present empty list is none. See secretList.
+		Secrets: secretList(p.secrets),
 	}
 	if p.forkFrom != nil {
 		req.ForkFrom = &rafikiv1.SpawnRequest_ForkFrom{

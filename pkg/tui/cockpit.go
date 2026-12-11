@@ -361,6 +361,12 @@ type Options struct {
 	// cmd/rafiki's profileIndicator applies to table output) -- it only knows
 	// what it is told.
 	ShowProfileBadge bool
+	// LastSecrets reads the secret set the last spawn on this profile sent, and
+	// whether one was recorded at all: a recorded EMPTY set means "none" and a
+	// missing one means "nothing to remember". It is a function because client
+	// state belongs to the caller and the spawn form must not learn how it is
+	// stored; nil means nothing is remembered, and the row stays blank.
+	LastSecrets func() ([]string, bool)
 	// Images is how the transcript draws image attachments: "auto" (detect
 	// Kitty graphics support), "kitty" (force) or "off"; "" means auto. See
 	// `rafiki attach --images`.
@@ -391,6 +397,11 @@ type SpawnDefaults struct {
 	// `--workspace-tools` sends — and lets the daemon choose the mode this
 	// machine can actually serve.
 	WorkspaceTools string
+	// Secrets is a DECLARED secret set, shown in the secrets row. Nil means the
+	// caller declared nothing, so the remembered set still applies; a non-nil
+	// empty slice is a declared NONE, which the row shows as "none" because a
+	// blank row means ABSENT (the daemon's own default).
+	Secrets *[]string
 }
 
 // ── Model ───────────────────────────────────────────────────────────────────
@@ -575,6 +586,19 @@ type Cockpit struct {
 	budgetForm *budgetForm
 	renameForm *renameForm
 	tagForm    *tagForm
+	// secrets is the open secret-definitions pane, nil when none. It is a
+	// full-screen modal like the memory browser: it owns every key and draws
+	// its own screen, because a definitions list beside a transcript is a list
+	// of daemon-wide records that belongs to no agent.
+	secrets *secretsPane
+	// secretDefs is the last ListSecretDefinitions answer, kept for the spawn
+	// form's tab completion whether or not the pane is open; secretDefsErr is
+	// why a listing failed, shown by the pane and never by the form.
+	secretDefs    []*rafikiv1.SecretDefinition
+	secretDefsErr string
+	// lastSecrets is Options.LastSecrets, stored so seedRemembered can read the
+	// remembered set without the form holding the accessor itself.
+	lastSecrets func() ([]string, bool)
 	// picker is the full model browser opened from the form's model row, nil
 	// when none. It stacks ON TOP of the form -- esc returns to the form
 	// rather than dismissing both, because the other fields are still half
@@ -711,6 +735,7 @@ func NewCockpit(opts Options) *Cockpit {
 		executorSelectorFromFlag: opts.ExecutorSelectorFromFlag,
 		profileName:              opts.ProfileName,
 		showProfileBadge:         opts.ShowProfileBadge,
+		lastSecrets:              opts.LastSecrets,
 		historyInFlight:          make(map[string]bool),
 		searchHistInFlight:       make(map[string]bool),
 		optimistic:               newOptimisticLedger(time.Now),
@@ -890,7 +915,8 @@ func (c *Cockpit) Init() tea.Cmd {
 		// the pre-submit ambiguity check reads ONLY what is already cached, so
 		// on the common `rafiki create` path it must have been fetched before
 		// the first Enter, not after.
-		cmds = append(cmds, c.fetchModelsCmd(c.form.kind()), c.fetchExecutorsCmd(c.form.kind()))
+		cmds = append(cmds, c.fetchModelsCmd(c.form.kind()), c.fetchExecutorsCmd(c.form.kind()),
+			c.fetchSecretDefsCmd())
 	}
 	return tea.Batch(cmds...)
 }
@@ -924,7 +950,9 @@ func (c *Cockpit) openSpawnForm() tea.Cmd {
 	c.form = newSpawnForm()
 	c.seedRemembered()
 	c.form.refreshSuggestions(c.models[c.form.kind()], c.modelView)
-	return tea.Batch(c.fetchModelsCmd(c.form.kind()), textinput.Blink)
+	// The definitions arrive for the secrets row's completion; a listing that
+	// fails costs names only, because all and none still complete.
+	return tea.Batch(c.fetchModelsCmd(c.form.kind()), c.fetchSecretDefsCmd(), textinput.Blink)
 }
 
 // forkSelected opens the create form pointed at the selected child's history:
@@ -944,7 +972,7 @@ func (c *Cockpit) forkSelected() tea.Cmd {
 		c.form.inputs[fieldModel].SetValue(n.Model)
 	}
 	c.form.refreshSuggestions(c.models[c.form.kind()], c.modelView)
-	return tea.Batch(c.fetchModelsCmd(c.form.kind()), textinput.Blink)
+	return tea.Batch(c.fetchModelsCmd(c.form.kind()), c.fetchSecretDefsCmd(), textinput.Blink)
 }
 
 // switchModelSelected opens the model switch form on the selected child.
@@ -1009,7 +1037,7 @@ func (c *Cockpit) switchModelOf(id, model string) tea.Cmd {
 		c.form.inputs[fieldModel].SetValue(model)
 	}
 	c.form.refreshSuggestions(c.models[c.form.kind()], c.modelView)
-	return tea.Batch(c.fetchModelsCmd(c.form.kind()), textinput.Blink)
+	return tea.Batch(c.fetchModelsCmd(c.form.kind()), c.fetchSecretDefsCmd(), textinput.Blink)
 }
 
 // modelLine recognises the /model line the cockpit handles itself and returns
@@ -1155,6 +1183,12 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		c.tasks[msg.childID] = msg.rows
 		return c, nil
+
+	case secretDefsMsg:
+		return c, c.applySecretDefs(msg)
+
+	case secretMutationMsg:
+		return c, c.applySecretMutation(msg)
 
 	case seedMsg:
 		c.reseedInFlight = false
@@ -1869,6 +1903,11 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if c.tree != nil {
 		return c, c.handleTreeKey(msg)
 	}
+	// The definitions pane draws its own screen and owns every key, the same
+	// way the memory browser does.
+	if c.secrets != nil {
+		return c, c.handleSecretsKey(msg)
+	}
 
 	// A modal owns EVERY key, checked before the globals rather than after.
 	// The globals list holds ⇥, esc, ^R and the arrow keys, all of which the
@@ -2016,6 +2055,11 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case key.Matches(msg, k.MarkAllRead):
 			c.rail.MarkAllRead()
 			return c, nil
+		case key.Matches(msg, k.SecretsPane):
+			// A daemon-wide record list rather than a per-agent verb, but it
+			// lives here because the rail is where the cockpit keeps its bare
+			// letters: every free ctrl chord is a key somebody is typing.
+			return c, c.openSecretsPane()
 		case key.Matches(msg, k.EditBudget):
 			id := c.selected
 			if id == "" {
@@ -3454,6 +3498,8 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 			return c.treePrompt.update(tea.PasteMsg{Content: content}), true
 		}
 		return nil, true
+	case c.secrets != nil:
+		return c.secrets.paste(content), true
 	case c.query != nil, c.execPicker != nil:
 		return nil, true
 	case c.picker != nil:
@@ -4265,7 +4311,7 @@ func (c *Cockpit) transcriptHeight() int {
 // wins over both, and no peek can outlive the last row: a zero-row rail is an
 // empty column costing the transcript width for nothing.
 func (c *Cockpit) railCols() int {
-	if c.tree != nil || c.form != nil || c.picker != nil || c.execPicker != nil || c.budgetForm != nil || c.renameForm != nil ||
+	if c.tree != nil || c.secrets != nil || c.form != nil || c.picker != nil || c.execPicker != nil || c.budgetForm != nil || c.renameForm != nil ||
 		c.tagForm != nil {
 		return 0
 	}
@@ -4720,6 +4766,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.Rename, "Rename the agent."},
 		entry{k.Fork, "Fork the agent: a new conversation borrowing its history; both keep running. Works on a search row too, closed or exited agents included."},
 		entry{k.Tag, "Tag the agent's last completed turn, making the point forkable by name."},
+		entry{k.SecretsPane, "Open the secret definitions: add a definition, edit one, write a field's value (masked, and never shown again) or delete one. Values are never displayed; a definition's value can only be written."},
 		entry{k.SwitchModel, "Switch the agent's model (or type /model [id]): spawns a fork on the model you pick, closes the old conversation, keeps the name. Change the name first to branch instead — the old conversation keeps running."},
 		entry{k.Escape, "Leave the rail without opening anything."},
 	)...)
@@ -4784,6 +4831,11 @@ func (c *Cockpit) View() tea.View {
 
 	if c.tree != nil {
 		v := tea.NewView(c.treeView())
+		v.AltScreen = true
+		return v
+	}
+	if c.secrets != nil {
+		v := tea.NewView(c.secrets.view(max(1, c.width), max(1, c.height), c.secretDefsErr))
 		v.AltScreen = true
 		return v
 	}

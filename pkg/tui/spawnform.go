@@ -67,6 +67,10 @@ const (
 	// rafiki can replace, and no other kind has any.
 	fieldWorkspaceTools
 	fieldExecutor
+	// fieldSecrets sits beside the executor row: both are per-spawn choices
+	// about what the child can reach, and the secret set is the one that
+	// decides which credentials it may use.
+	fieldSecrets
 	fieldCwd
 	fieldMaxCost
 	fieldModel
@@ -83,6 +87,8 @@ func (f spawnField) label() string {
 		return "workspace tools"
 	case fieldExecutor:
 		return "executor"
+	case fieldSecrets:
+		return "secrets"
 	case fieldCwd:
 		return "cwd"
 	case fieldMaxCost:
@@ -110,6 +116,13 @@ type spawnParams struct {
 	executor string
 	cwd      string
 	maxCost  *float64
+	// secrets is the secret set that rides SpawnRequest.Secrets. The pointer
+	// carries the field's TRI-STATE: nil is ABSENT (the daemon inherits the
+	// spawner's set, or leaves a top-level spawn with none), a non-nil empty
+	// slice is an explicit NONE, and a non-nil non-empty set is exactly what
+	// was typed. Collapsing absent and empty would turn "inherit" into "no
+	// secrets" for every child spawned by a child.
+	secrets *[]string
 	// preset is not a form field: it arrives via SpawnDefaults and rides every
 	// spawn this form issues, resolved daemon-side via Controller.Spawn.
 	preset string
@@ -249,7 +262,13 @@ func (f *spawnForm) formChrome() int {
 	if !f.showsWorkspaceTools() {
 		fields--
 	}
-	return 4 + fields + detailHeight
+	chrome := 4 + fields + detailHeight
+	// The secrets row names the set it will send on a line of its own, and a
+	// list window that ignored it would overflow by exactly that row.
+	if f.secretsWireNote() != "" {
+		chrome++
+	}
+	return chrome
 }
 
 // suggestWindow is how many suggestion rows fit in a body pane of this height.
@@ -303,6 +322,10 @@ func newSpawnForm() *spawnForm {
 	f.inputs[fieldExecutor].Placeholder = "(auto)"
 	f.inputs[fieldModel].Placeholder = "(daemon default)"
 	f.inputs[fieldMaxCost].Placeholder = "(unlimited)"
+	// A blank secrets row is ABSENT, which leaves the daemon's own default in
+	// force: a top-level spawn gets no secrets and a child's spawn inherits its
+	// spawner's set.
+	f.inputs[fieldSecrets].Placeholder = "(daemon default)"
 	if wd, err := os.Getwd(); err == nil {
 		f.inputs[fieldCwd].SetValue(wd)
 	}
@@ -409,6 +432,9 @@ func (f *spawnForm) prefill(d SpawnDefaults, cur *clientstate.Currency) {
 	if d.MaxCost != nil {
 		f.inputs[fieldMaxCost].SetValue(costField(*d.MaxCost, cur))
 	}
+	if d.Secrets != nil {
+		f.inputs[fieldSecrets].SetValue(secretFieldValue(*d.Secrets))
+	}
 	// A declared workspace-tools mode (rafiki create -i --workspace-tools …)
 	// prefills the row it now has. An absent value matches the DEFAULT option
 	// (index 0), which is what an absent flag means: the daemon decides. An
@@ -432,6 +458,90 @@ func (f *spawnForm) prefill(d SpawnDefaults, cur *clientstate.Currency) {
 // spelling; %v would give scientific notation for small amounts).
 func costField(usd float64, cur *clientstate.Currency) string {
 	return strconv.FormatFloat(costfmt.ToDisplay(usd, cur), 'f', -1, 64)
+}
+
+// secretNone is the CLI's list-level word for the empty set. It is recognised
+// only when it is the WHOLE list: names match [a-z0-9][a-z0-9._-]{0,63}, so
+// "none" is a legal definition name and must still be selectable as one.
+const secretNone = "none"
+
+// secretFieldValue renders a set as the text the row holds. An empty set is
+// "none" rather than a blank row, because the row's blank state is a DIFFERENT
+// wire value: absent means inherit (or, on a top-level spawn, the daemon's
+// default) and an explicit none has to be sayable.
+func secretFieldValue(set []string) string {
+	if len(set) == 0 {
+		return secretNone
+	}
+	return strings.Join(set, ", ")
+}
+
+// secretSet parses the row's comma-separated text into the wire set. ok is
+// false for a blank row, which is the ABSENT state: no StringList is sent at
+// all, because "inherit" and "none" are different answers.
+func secretSet(raw string) (set []string, ok bool) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, false
+	}
+	set = []string{}
+	for _, part := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			set = append(set, p)
+		}
+	}
+	if len(set) == 1 && set[0] == secretNone {
+		return []string{}, true
+	}
+	return set, true
+}
+
+// secretList wraps a set for SpawnRequest.Secrets. nil stays ABSENT; a non-nil
+// set rides as a present StringList including an empty one, which is the whole
+// reason the request uses a wrapper: a bare repeated string has no presence.
+func secretList(set *[]string) *rafikiv1.StringList {
+	if set == nil {
+		return nil
+	}
+	return &rafikiv1.StringList{Items: append([]string{}, (*set)...)}
+}
+
+// secretsWireNote names what the row will send, for the two non-blank states.
+// The row's text is a comma list but "none" becomes an EMPTY set on the wire,
+// and the form saying so is what keeps a typed word from hiding a translation.
+func (f *spawnForm) secretsWireNote() string {
+	set, ok := secretSet(f.inputs[fieldSecrets].Value())
+	if !ok {
+		return ""
+	}
+	if len(set) == 0 {
+		return "sends: none"
+	}
+	return "sends: " + strings.Join(set, ", ")
+}
+
+// completeSecretList completes the LAST comma-separated segment against
+// candidates, leaving every earlier segment alone: the row is a list, so
+// completing the whole string would throw away names already typed. The first
+// match wins; an ambiguous prefix is disambiguated by typing, because a
+// completed name is a different prefix and a "cycle" that recomputed matches
+// from it could only ever return itself.
+func completeSecretList(current string, candidates []string) string {
+	head, last := "", current
+	if i := strings.LastIndex(current, ","); i >= 0 {
+		head, last = current[:i+1], current[i+1:]
+	}
+	want := strings.ToLower(strings.TrimSpace(last))
+	for _, c := range candidates {
+		if !strings.HasPrefix(strings.ToLower(c), want) {
+			continue
+		}
+		sep := ""
+		if head != "" {
+			sep = " "
+		}
+		return head + sep + c
+	}
+	return current
 }
 
 // params returns what to spawn, or an error message if the form is
@@ -481,6 +591,9 @@ func (f *spawnForm) params(cur *clientstate.Currency) (spawnParams, string) {
 		}
 		usd := costfmt.ToUSD(v, cur)
 		p.maxCost = &usd
+	}
+	if set, ok := secretSet(f.inputs[fieldSecrets].Value()); ok {
+		p.secrets = &set
 	}
 	return p, ""
 }
@@ -709,6 +822,8 @@ func (f *spawnForm) view(width, height int, v modelView, q *queryDialog, cur *cl
 			}
 		case fieldWorkspaceTools:
 			b.WriteString(f.workspaceView())
+		case fieldSecrets:
+			b.WriteString(f.inputs[i].View())
 		default:
 			b.WriteString(f.inputs[i].View())
 		}
@@ -716,6 +831,16 @@ func (f *spawnForm) view(width, height int, v modelView, q *queryDialog, cur *cl
 
 		if i == fieldModel && f.showSuggestions() {
 			b.WriteString(f.suggestView(width, f.suggestWindow(height, q), v))
+		}
+		// The translation the secrets row performs is named on its OWN line
+		// under it: "none" is a word and what rides the wire is an empty set,
+		// and appending that beside the input put it past the panel's width.
+		if i == fieldSecrets {
+			if note := f.secretsWireNote(); note != "" {
+				b.WriteString(strings.Repeat(" ", fieldLabelWidth+2))
+				b.WriteString(styleMeta.Render(note))
+				b.WriteString("\n")
+			}
 		}
 	}
 
@@ -875,6 +1000,13 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 			in := &f.inputs[fieldCwd]
 			in.SetValue(completePath(in.Value()))
 			in.CursorEnd()
+		case fieldSecrets:
+			// ⇥ completes the segment under the cursor against the owner's
+			// definitions plus the two literals: a name is typed far more often
+			// than remembered exactly, and a typo here is a refused spawn.
+			f.inputs[fieldSecrets].SetValue(completeSecretList(
+				f.inputs[fieldSecrets].Value(), c.secretCandidates()))
+			f.inputs[fieldSecrets].CursorEnd()
 		}
 		return c, nil
 	case "shift+tab":
@@ -1110,6 +1242,23 @@ func (c *Cockpit) seedRemembered() {
 	if c.form.inputs[fieldMaxCost].Value() == "" {
 		c.form.inputs[fieldMaxCost].SetValue(c.rememberedCostField(kind))
 	}
+	if c.form.inputs[fieldSecrets].Value() == "" {
+		if set, ok := c.rememberedSecrets(); ok {
+			c.form.inputs[fieldSecrets].SetValue(secretFieldValue(set))
+		}
+	}
+}
+
+// rememberedSecrets reads the set the last spawn on this profile sent. The
+// accessor is INJECTED (Options.LastSecrets) because client state belongs to
+// the caller: the cockpit cannot import the remembered-value bookkeeping
+// without teaching this package about profiles on disk, and a nil accessor
+// simply means nothing is remembered.
+func (c *Cockpit) rememberedSecrets() ([]string, bool) {
+	if c.lastSecrets == nil {
+		return nil, false
+	}
+	return c.lastSecrets()
 }
 
 // rememberedCostField renders the budget remembered for a profile and kind as
