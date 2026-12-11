@@ -406,11 +406,15 @@ func cloneRequest(req *rafikiv1.SpawnRequest) *rafikiv1.SpawnRequest {
 		Notify:             req.Notify,
 		HomeExecutor:       req.HomeExecutor,
 		WorkspaceTools:     req.WorkspaceTools,
-		Sandbox:            req.Sandbox,
-		ForkFrom:           req.ForkFrom,
-		FromTag:            req.FromTag,
-		MaxDepth:           req.MaxDepth,
-		MaxCost:            req.MaxCost,
-		MaxChildren:        req.MaxChildren,
+		// The secret set rides both spawns the fork makes: it is the caller's
+		// grant, and a destination preset or budget is no more allowed to lose it
+		// than any other field.
+		Secrets:     req.Secrets,
+		Sandbox:     req.Sandbox,
+		ForkFrom:    req.ForkFrom,
+		FromTag:     req.FromTag,
+		MaxDepth:    req.MaxDepth,
+		MaxCost:     req.MaxCost,
+		MaxChildren: req.MaxChildren,
 	}
 }

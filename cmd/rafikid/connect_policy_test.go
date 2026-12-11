@@ -743,6 +743,41 @@ func TestScopeForNilIsUnreachableOnTheRealProxyFace(t *testing.T) {
 	}
 }
 
+// secretVerbCalls returns one invocation per secret-definition RPC, keyed by
+// procedure name and taking the header setter so a caller can present a
+// credential. Shared by the proxy-face and unix-socket mount tests so both
+// exercise the same request shapes.
+func secretVerbCalls(client rafikiv1connect.ControlClient) map[string]func(ctx context.Context, set func(h http.Header)) error {
+	return map[string]func(ctx context.Context, set func(h http.Header)) error{
+		"PutSecretDefinition": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.PutSecretDefinitionRequest{})
+			set(req.Header())
+			_, err := client.PutSecretDefinition(ctx, req)
+			return err
+		},
+		"DeleteSecretDefinition": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.DeleteSecretDefinitionRequest{Name: "github"})
+			set(req.Header())
+			_, err := client.DeleteSecretDefinition(ctx, req)
+			return err
+		},
+		"ListSecretDefinitions": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.ListSecretDefinitionsRequest{})
+			set(req.Header())
+			_, err := client.ListSecretDefinitions(ctx, req)
+			return err
+		},
+		"PutSecretValue": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.PutSecretValueRequest{
+				Name: "github", Field: "token", Value: []byte("hunter2-hunter2"),
+			})
+			set(req.Header())
+			_, err := client.PutSecretValue(ctx, req)
+			return err
+		},
+	}
+}
+
 // TestSecretRPCsAreNamedUser pins the VALUE of all four secret-definition
 // rows, and does it through the MOUNTED route with credentials the fixture
 // really resolves rather than by asserting the table alone: a handler-level
@@ -788,34 +823,7 @@ func TestSecretRPCsAreNamedUser(t *testing.T) {
 	// by the real UserTokenAuth: every child shape and the anonymous socket are
 	// refused PermissionDenied, and the user token reaches the handler.
 	client := proxyFaceConnectRoute(t)
-	invoke := map[string]func(ctx context.Context, set func(h http.Header)) error{
-		"PutSecretDefinition": func(ctx context.Context, set func(h http.Header)) error {
-			req := connect.NewRequest(&rafikiv1.PutSecretDefinitionRequest{})
-			set(req.Header())
-			_, err := client.PutSecretDefinition(ctx, req)
-			return err
-		},
-		"DeleteSecretDefinition": func(ctx context.Context, set func(h http.Header)) error {
-			req := connect.NewRequest(&rafikiv1.DeleteSecretDefinitionRequest{Name: "github"})
-			set(req.Header())
-			_, err := client.DeleteSecretDefinition(ctx, req)
-			return err
-		},
-		"ListSecretDefinitions": func(ctx context.Context, set func(h http.Header)) error {
-			req := connect.NewRequest(&rafikiv1.ListSecretDefinitionsRequest{})
-			set(req.Header())
-			_, err := client.ListSecretDefinitions(ctx, req)
-			return err
-		},
-		"PutSecretValue": func(ctx context.Context, set func(h http.Header)) error {
-			req := connect.NewRequest(&rafikiv1.PutSecretValueRequest{
-				Name: "github", Field: "token", Value: []byte("hunter2-hunter2"),
-			})
-			set(req.Header())
-			_, err := client.PutSecretValue(ctx, req)
-			return err
-		},
-	}
+	invoke := secretVerbCalls(client)
 
 	ctx := context.Background()
 	for _, name := range names {
@@ -867,4 +875,64 @@ func TestSecretSpawnWireCarriesTheTriState(t *testing.T) {
 	got := buildProtocolSpawnRequest(connectapi.SpawnParams{Cwd: "/tmp", Secrets: &some})
 	c.Require().NotNil(got.Secrets, "a set must arrive non-nil")
 	c.EqDeep(some, *got.Secrets, "the patterns must arrive in order")
+}
+
+// TestServeConnectUDSRefusesSecretVerbsWithoutANamedUser pins the LOCAL SOCKET
+// mount of the four secret-definition verbs. They are namedUser, the one policy
+// that refuses the socket's own trust model: with no credential the socket
+// yields the nil identity, which has no user id to own a definition, so the
+// call must be PermissionDenied rather than reaching the handler. The
+// proxy-face half of TestSecretRPCsAreNamedUser cannot show that, because
+// admission there refuses an anonymous request as Unauthenticated before the
+// gate runs; this is the mount where "no credential" means local trust.
+//
+// Every child credential the identity interceptor can resolve from headers is
+// refused the same way, and a real user token passes the gate: the manager is
+// unwired here, so Unavailable is the proof the handler was reached.
+func TestServeConnectUDSRefusesSecretVerbsWithoutANamedUser(t *testing.T) {
+	c := assert.NewCollecting(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	auth := server.NewUserTokenAuth(stubUserStore{token: proxyUserToken, id: users.Identity{UserID: "u1", Username: "brent"}}, proxyBootToken, time.Minute)
+	auth.SetChildTokenLookup(func(token string) (childID, ownerUserID string, ok bool) {
+		if token == proxyChildToken {
+			return "c_child", "u1", true
+		}
+		return "", "", false
+	})
+	auth.SetChildOwnerLookup(func(childID string) (string, bool) {
+		if childID == "c_child" {
+			return "u1", true
+		}
+		return "", false
+	})
+
+	srv := connectapi.NewServer(nil)
+	sock := filepath.Join(shortTempDir(t), "s")
+	ln, err := serveConnectUDS(ctx, srv, auth, newStreamRegistry(), nil, sock)
+	c.Require().NoError(err, "serveConnectUDS")
+	defer ln.Close()
+
+	client := rafikiv1connect.NewControlClient(udsHTTPClient(sock), "http://connect.rafiki.invalid")
+	invoke := secretVerbCalls(client)
+
+	noCredential := func(h http.Header) {}
+	user := func(h http.Header) { h.Set("Authorization", "Bearer "+proxyUserToken) }
+	for name, call := range invoke {
+		err := call(ctx, noCredential)
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+			"%s over UDS with no credential: %v, want PermissionDenied (namedUser refuses local trust)", name, err)
+
+		for _, cred := range childCredentials() {
+			err := call(ctx, cred.set)
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+				"%s over UDS with %s: %v, want", name, cred.name, err)
+		}
+
+		err = call(ctx, user)
+		c.Eq(connect.CodeUnavailable, connect.CodeOf(err),
+			"%s over UDS with the user token: %v, want Unavailable from the unwired handler", name, err)
+	}
+	c.Eq(4, len(invoke), "every secret-definition RPC must be exercised over the UDS mount")
 }

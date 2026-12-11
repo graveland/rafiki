@@ -88,6 +88,15 @@ func TestPresetValidate(t *testing.T) {
 		// thinking must be one of the levels pkg/fundi's thinkingBudgets can
 		// actually honour; "minimal" is not one of them.
 		{"minimal thinking", func() Record { r := fundi(); r.Thinking = "minimal"; return r }(), "thinking"},
+		// A secret pattern is stored as written and checked at use, so a bad one
+		// must be refused at write rather than stored and failing at spawn.
+		{"secrets: a**b glob", func() Record { r := fundi(); r.Secrets = []string{"a**b"}; return r }(), "secrets"},
+		{"secrets: empty pattern", func() Record { r := fundi(); r.Secrets = []string{""}; return r }(), "secrets"},
+		{"secrets: valid patterns", func() Record {
+			r := fundi()
+			r.Secrets = []string{"all", "github", "aws-*", "prod.db", "db-?"}
+			return r
+		}(), ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.subtest, func(t *testing.T) {

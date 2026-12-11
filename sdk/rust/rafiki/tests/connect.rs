@@ -1106,3 +1106,126 @@ async fn worker_silence_kind_survives_history_and_stream() {
         );
     }
 }
+
+/// The four secret-definition verbs address their procedures, and the spawn
+/// `secrets` option keeps its tri-state on the wire. Each verb is a one-line
+/// `unary(...)` forward, so the procedure-name string is the only thing that
+/// can be wrong; this pins all four against a stub that records the request
+/// path. `SpawnRequest.secrets` is the generated `Option<StringList>`, so the
+/// test pins the option itself: absent stays absent, an empty list is an
+/// explicit "none", and items arrive in order.
+#[tokio::test]
+async fn secret_definition_verbs_address_their_procedures() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let stub: Stub = Arc::new(move |req: Request<Incoming>| {
+        let recorded = recorded.clone();
+        Box::pin(async move {
+            let path = req.uri().path().to_string();
+            let body = req
+                .into_body()
+                .collect()
+                .await
+                .expect("the request body")
+                .to_bytes();
+            // Some(secrets) for a Spawn, None for any other procedure: the
+            // outer option distinguishes "not a spawn" from "a spawn that sent
+            // no set", which is the tri-state under test.
+            let secrets: Option<Option<pb::StringList>> = if path.ends_with("/Spawn") {
+                let request = pb::SpawnRequest::decode(body).expect("a SpawnRequest");
+                Some(request.secrets)
+            } else {
+                None
+            };
+            recorded.lock().expect("lock").push((path, secrets));
+            Ok(with_epoch(Response::new(full(Bytes::new()))))
+        })
+    });
+    let url = serve(stub).await;
+    let client = Client::new(&url, None).expect("a client");
+
+    client
+        .put_secret_definition(&pb::PutSecretDefinitionRequest {
+            definition: Some(pb::SecretDefinition {
+                name: "github".to_string(),
+                source: "rafiki".to_string(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("put_secret_definition");
+    client
+        .delete_secret_definition(&pb::DeleteSecretDefinitionRequest {
+            name: "github".to_string(),
+        })
+        .await
+        .expect("delete_secret_definition");
+    client
+        .list_secret_definitions(&pb::ListSecretDefinitionsRequest {})
+        .await
+        .expect("list_secret_definitions");
+    let written = client
+        .put_secret_value(&pb::PutSecretValueRequest {
+            name: "github".to_string(),
+            field: "token".to_string(),
+            value: b"hunter2-hunter2".to_vec(),
+        })
+        .await
+        .expect("put_secret_value");
+    assert_eq!(
+        written.version, 0,
+        "an empty stub answer decodes as the default message"
+    );
+
+    let spawn = |secrets| {
+        let request = pb::SpawnRequest {
+            cwd: "/work".to_string(),
+            secrets,
+            ..Default::default()
+        };
+        let client = &client;
+        async move { client.spawn(&request).await }
+    };
+    spawn(None).await.expect("spawn with an absent set");
+    spawn(Some(pb::StringList { items: vec![] }))
+        .await
+        .expect("spawn with an empty set");
+    spawn(Some(pb::StringList {
+        items: vec!["all".to_string(), "aws-*".to_string()],
+    }))
+    .await
+    .expect("spawn with items");
+
+    let seen = seen.lock().expect("lock");
+    let paths: Vec<&str> = seen.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/rafiki.v1.Control/PutSecretDefinition",
+            "/rafiki.v1.Control/DeleteSecretDefinition",
+            "/rafiki.v1.Control/ListSecretDefinitions",
+            "/rafiki.v1.Control/PutSecretValue",
+            "/rafiki.v1.Control/Spawn",
+            "/rafiki.v1.Control/Spawn",
+            "/rafiki.v1.Control/Spawn",
+        ],
+        "each verb must address its own procedure"
+    );
+    assert_eq!(
+        seen[4].1,
+        Some(None),
+        "an absent spawn set must stay absent on the wire"
+    );
+    assert_eq!(
+        seen[5].1,
+        Some(Some(pb::StringList { items: vec![] })),
+        "an explicit empty set must arrive as an empty StringList"
+    );
+    assert_eq!(
+        seen[6].1,
+        Some(Some(pb::StringList {
+            items: vec!["all".to_string(), "aws-*".to_string()]
+        })),
+        "the patterns must arrive in order"
+    );
+}

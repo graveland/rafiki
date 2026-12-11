@@ -614,6 +614,7 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 		Notify:             "result",
 		HomeExecutor:       "home",
 		WorkspaceTools:     "rafiki",
+		Secrets:            &rafikiv1.StringList{Items: []string{"all", "aws-*"}},
 		Sandbox:            &rafikiv1.SandboxSpec{},
 		ForkFrom:           &rafikiv1.SpawnRequest_ForkFrom{ChildId: sourceID, Cursor: "m:1"},
 		FromTag:            "tag",

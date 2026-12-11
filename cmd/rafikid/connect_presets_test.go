@@ -32,6 +32,19 @@ func TestPresetWiringConnectPutMapsInvalid(t *testing.T) {
 	})
 	ck.Error(err, "PutPreset naming an unknown tool: got nil error")
 	ck.ErrorIs(err, connectapi.ErrInvalidPreset, "PutPreset error does not wrap connectapi.ErrInvalidPreset")
+
+	// A secret pattern is stored as written and checked at use, so a bad one is
+	// the same class of failure: refused by presets.Validate before the store,
+	// mapped to InvalidArgument on the wire rather than stored to fail at spawn.
+	bad := []string{"a**b"}
+	_, err = m.PutPreset(context.Background(), presets.Spec{
+		Name:    "review",
+		Kind:    presets.KindFundi,
+		Secrets: &bad,
+	})
+	ck.Error(err, "PutPreset with secrets=[\"a**b\"]: got nil error")
+	ck.ErrorIs(err, connectapi.ErrInvalidPreset, "PutPreset with a bad secret pattern does not wrap connectapi.ErrInvalidPreset")
+	ck.StrContains(err.Error(), "secrets", "PutPreset with a bad secret pattern: error names the field: %v", err)
 }
 
 // TestConnectPresetsAuthoringIsTopLevelOnly pins the Connect twin of

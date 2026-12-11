@@ -457,3 +457,36 @@ func TestSecretSpawnTriStateCrossesTheWire(t *testing.T) {
 		}
 	}
 }
+
+// TestSecretSpawnRefusesABadPattern pins the wire-level validation: a pattern
+// that is not `all`, a literal name or a single-star glob is refused
+// InvalidArgument before the lifecycle is reached, so a typo or a `**` never
+// reaches the child row to fail at use. The daemon validates again; this is
+// the Connect plane's answer.
+func TestSecretSpawnRefusesABadPattern(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, pattern := range []string{"a**b", "", "with space", "UPPER"} {
+		f := &fakeLifecycle{}
+		s := childScopedServer(f)
+		_, err := s.Spawn(context.Background(), connect.NewRequest(&rafikiv1.SpawnRequest{
+			Cwd:     "/tmp",
+			Secrets: &rafikiv1.StringList{Items: []string{pattern}},
+		}))
+		c.Require().Error(err, "Spawn with secrets=%q succeeded", pattern)
+		c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "Spawn with secrets=%q: code", pattern)
+		c.Eq("", f.got.Cwd, "Spawn with secrets=%q reached the lifecycle: %+v", pattern, f.got)
+	}
+
+	// The valid vocabulary is admitted: `all`, a literal name, and a glob.
+	for _, pattern := range []string{"all", "github", "aws-*", "db-?"} {
+		f := &fakeLifecycle{}
+		s := childScopedServer(f)
+		_, err := s.Spawn(context.Background(), connect.NewRequest(&rafikiv1.SpawnRequest{
+			Cwd:     "/tmp",
+			Secrets: &rafikiv1.StringList{Items: []string{pattern}},
+		}))
+		c.Require().NoError(err, "Spawn with secrets=%q refused", pattern)
+		c.Require().NotNil(f.got.Secrets, "Spawn with secrets=%q did not reach the lifecycle", pattern)
+		c.Eq(pattern, (*f.got.Secrets)[0], "Spawn with secrets=%q: carried value", pattern)
+	}
+}

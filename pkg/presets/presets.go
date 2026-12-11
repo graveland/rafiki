@@ -17,8 +17,10 @@ import (
 	"time"
 
 	// protocol is stdlib-only, so importing it keeps this package pgx-free
-	// while giving workspace_tools exactly one vocabulary.
+	// while giving workspace_tools exactly one vocabulary. pkg/secrets is
+	// stdlib-only for the same reason, and gives secret patterns one grammar.
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/secrets"
 )
 
 // ErrNotFound means the preset does not exist for the given owner.
@@ -258,6 +260,8 @@ var thinkingLevels = map[string]bool{
 //     meaningful: a script spawns, spends against a grant and may be pinned to a
 //     machine.
 //   - MaxCost/MaxDepth/MaxChildren, when non-nil, are >= 0
+//   - every entry in Secrets passes secrets.ValidPattern, so a typo or a `**`
+//     is refused at write rather than stored and failing at spawn
 //   - every Labels key mirrors validateUserLabelKeys (cmd/rafikid/labels.go,
 //     the source of truth): non-empty, [A-Za-z0-9_./-] only, not "owner",
 //     and no "rafiki/" or "fundi/" prefix
@@ -331,6 +335,11 @@ func Validate(r Record) error {
 	}
 	if r.MaxChildren != nil && *r.MaxChildren < 0 {
 		return fmt.Errorf("field %q must be >= 0, got %d", "max_children", *r.MaxChildren)
+	}
+	for _, pattern := range r.Secrets {
+		if err := secrets.ValidPattern(pattern); err != nil {
+			return fmt.Errorf("field %q: %w", "secrets", err)
+		}
 	}
 	for key := range r.Labels {
 		if key == "" {

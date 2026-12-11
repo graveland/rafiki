@@ -17,6 +17,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/imagefit"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/secrets"
 )
 
 // AgentMessageRouter is implemented by a ChildScope that assigns inbox
@@ -493,6 +494,15 @@ func (s *Server) Spawn(
 	if _, ok := protocol.NormalizeWorkspaceTools(req.Msg.GetWorkspaceTools()); !ok {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			fmt.Errorf("workspace_tools must be %q or %q", protocol.WorkspaceToolsNative, protocol.WorkspaceToolsRafiki))
+	}
+	// Every secrets pattern is validated on the wire, so a typo or a `**` is
+	// refused here rather than stored on the child and failing at use. The
+	// daemon validates again (it is the authority); this keeps the Connect
+	// plane's answer an InvalidArgument naming the pattern.
+	for _, pattern := range req.Msg.GetSecrets().GetItems() {
+		if err := secrets.ValidPattern(pattern); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
 	}
 	p := s.lifecycle.Load()
 	if p == nil {
