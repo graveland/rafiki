@@ -108,6 +108,18 @@ func (f *lifecycleVault) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeFakeVaultServerJSON(w, map[string]any{"auth": map[string]any{"lease_duration": ttl}})
+	case r.Method == http.MethodGet:
+		// A dynamic read: one lease and the value the definition maps. Only the
+		// wake tests resolve, and they need the lease row PutDynamic writes.
+		f.mu.Lock()
+		ttl := f.ttl
+		f.mu.Unlock()
+		writeFakeVaultServerJSON(w, map[string]any{
+			"lease_id":       "lease-read",
+			"lease_duration": ttl,
+			"renewable":      true,
+			"data":           map[string]any{"username": "db-user"},
+		})
 	case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/sys/leases/renew"):
 		var body struct {
 			LeaseID string `json:"lease_id"`
@@ -443,11 +455,36 @@ func TestVaultLifecycleWakesForANewlyStoredToken(t *testing.T) {
 		if renews, _, _ := f.fv.counts(); renews > 0 {
 			_, revoked := f.tokenExpiry(t, id)
 			ck.False(revoked, "a renewed token must not be revoked")
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if renews, _, _ := f.fv.counts(); renews == 0 {
+		t.Fatalf("the renewer never woke for a token stored between passes")
+	}
+
+	// The same must hold for a LEASE row, which the resolve path stores rather
+	// than childToken. The fake read answers with a lease, the runtime writes
+	// the resolution row and signals the loop, and the lease must be renewed
+	// inside its own lifetime rather than at the minute-long tick.
+	def := secrets.Definition{
+		ID:      uuid.NewString(),
+		Name:    "dyn",
+		Version: 1,
+		Path:    "database/creds/readonly",
+		Fields:  []secrets.Field{{Key: "username", Env: "DB_USER", Scrub: false}},
+	}
+	if _, err := f.rt.resolve(ctx, secrets.ChildIdentity{Owner: f.owner, ChildID: id}, def); err != nil {
+		t.Fatalf("resolve a dynamic definition: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, leaseRenews, _ := f.fv.counts(); leaseRenews > 0 {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("the renewer never woke for a token stored between passes")
+	t.Fatalf("the renewer never woke for a lease stored between passes")
 }
 
 // TestVaultLifecycleRenewsRowsConcurrently pins the bounded worker pool: a slow

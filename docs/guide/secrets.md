@@ -342,6 +342,12 @@ a definition's version moves. A role that lacks them still resolves, but the
 daemon logs one warning per child and definition that it cannot revoke, and the
 credential lives out its lease.
 
+The templated policy is the only policy the example installs, so it relies on
+Vault's own `default` policy for `auth/token/renew-self` and
+`auth/token/revoke-self`. A role that also omits `default` (or a Vault
+configured without it) must grant both, or the token can be neither renewed nor
+revoked when its use ends.
+
 **Never put `child_id`, `root_id` or `preset` in `bound_claims`.** Those claims
 change with every child (and `preset` is empty for a child spawned without one),
 so binding them refuses the second child that logs in. They exist for
@@ -404,8 +410,11 @@ be running.
   an executor can reconnect and replay its running jobs first. The renewer keeps
   every token alive during the grace.
 
-A revocation failure is logged (child id and token accessor, never the token)
-and retried by the sweep; a token that cannot be revoked expires at its period.
+A failed revocation is logged with the child's id and the error (never the
+token), and the work stays in the lifecycle's pending-end set, which every pass
+retries until it succeeds (`keepVaultEndPending`/`retryPendingEnds`,
+`cmd/rafikid/vault_lifecycle.go`); a token that cannot be revoked at all expires
+at its period.
 
 ### Importing KV entries
 

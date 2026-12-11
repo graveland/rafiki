@@ -116,8 +116,12 @@ func newVaultWiring(ctrl *Controller, pool *pgxpool.Pool, box *secretbox.Box, bo
 	if err != nil {
 		return disable(err.Error())
 	}
+	// The lifecycle is built BEFORE SetVault publishes the runtime: its
+	// constructor installs the wake hook, and a resolve that lands between the
+	// publish and the install would store a row no loop ever hears about.
+	life := newVaultLifecycle(ctrl, rt)
 	ctrl.SetVault(rt)
-	ctrl.vaultLife = newVaultLifecycle(ctrl, rt)
+	ctrl.vaultLife = life
 	slog.Info("vault: secret source configured", "addr", addr, "role", role)
 	return &vaultWiring{importer: newSecretImporter(client, signer, issuer, audience, defs)}
 }

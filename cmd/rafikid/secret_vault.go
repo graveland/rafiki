@@ -155,10 +155,17 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 	// the row, which is what schedules the renewal at two thirds of its
 	// lifetime; without it a token_period shorter than the tick lapses before
 	// the first renewal.
-	if v.wake != nil {
+	v.wakeRenewer()
+	return tok.Value, nil
+}
+
+// wakeRenewer asks the lifecycle loop to run a pass now, so a row this call
+// just stored is known to it. It is nil-safe: a runtime with no loop (a
+// component test) simply has nothing to wake.
+func (v *vaultRuntime) wakeRenewer() {
+	if v != nil && v.wake != nil {
 		v.wake()
 	}
-	return tok.Value, nil
 }
 
 // vaultOrphanRevokeTimeout bounds the detached context a refused login's token
@@ -245,6 +252,10 @@ func (v *vaultRuntime) resolve(ctx context.Context, id secrets.ChildIdentity, de
 		if _, err := v.store.PutDynamic(ctx, id.Owner, id.ChildID, def.ID, def.Version, sec.LeaseID, leaseExpires, values, scrubbed); err != nil {
 			return nil, fmt.Errorf("secret %q: %w", def.Name, err)
 		}
+		// A lease row the loop has not read is not renewed, so it would lapse
+		// with whatever it holds. The wake makes the next pass schedule the
+		// renewal at two thirds of the lease instead of waiting out the tick.
+		v.wakeRenewer()
 	} else if err := v.store.PutStatic(ctx, id.Owner, def.ID, def.Version, values, scrubbed); err != nil {
 		return nil, fmt.Errorf("secret %q: %w", def.Name, err)
 	}
