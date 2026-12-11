@@ -28,19 +28,28 @@ type taskResolutionStore struct {
 
 var _ tasks.ResolutionWriter = taskResolutionStore{}
 
+// refuseChildResolution refuses a CHILD's resolution body when it carries one of
+// that child's owner's secret values, and accepts it otherwise. The owner is the
+// bound ACTOR's, never the ledger's: the two must match before a write runs (see
+// the gate in UpdateTaskResolution), and the design names the calling child as
+// the identity whose values it may leak. A user caller is never refused.
+func (s taskResolutionStore) refuseChildResolution(actor recall.Actor, body string) error {
+	if actor.Kind != recall.ActorChildAgent {
+		return nil
+	}
+	return s.c.refuseSecretInput(actor.OwnerUserID, body)
+}
+
 func (s taskResolutionStore) UpdateTaskResolution(ctx context.Context, l tasks.Ledger, changes []tasks.ResolutionChange) ([]tasks.Task, error) {
 	var observe func(context.Context, []recall.Memory)
-	// A child's resolution body becomes a memory row that is never deleted, so
-	// it is refused when it carries one of the child's owner's secret values.
-	// A user's own resolution is not checked: the value is theirs, and memory
-	// is where they may keep it.
-	childCaller := recall.ActorFromContext(ctx).Kind == recall.ActorChildAgent
+	// The bound actor decides both the authority gate below and whose secret
+	// set a resolution body is checked against (refuseChildResolution).
+	actor := recall.ActorFromContext(ctx)
 	for _, ch := range changes {
 		if ch.Resolution == nil {
 			continue
 		}
-		a := recall.ActorFromContext(ctx)
-		if a.OwnerUserID == "" || a.OwnerUserID != l.OwnerUserID || a.ChildID != s.child {
+		if actor.OwnerUserID == "" || actor.OwnerUserID != l.OwnerUserID || actor.ChildID != s.child {
 			return nil, recall.ErrNoOwner
 		}
 		if s.c.recall == nil || s.c.recall.render == nil {
@@ -58,10 +67,8 @@ func (s taskResolutionStore) UpdateTaskResolution(ctx context.Context, l tasks.L
 	rows, err := s.db.UpdateWithResolution(ctx, l, changes, func(tx pgx.Tx, t tasks.Task, body string) error {
 		// The refusal is inside the transaction on purpose: a rejected body
 		// rolls back the task rows too, so a refusal persists nothing at all.
-		if childCaller {
-			if err := s.c.refuseSecretInput(l.OwnerUserID, body); err != nil {
-				return err
-			}
+		if err := s.refuseChildResolution(actor, body); err != nil {
+			return err
 		}
 		m, err := s.c.recall.render.PutMemoryTx(ctx, tx, l.OwnerUserID, recall.Memory{Path: l.Scope + ".tasks." + t.Handle + ".resolution", Body: body}, recall.PutOpts{Writer: actorMemoryWriter(ctx)})
 		if err == nil {

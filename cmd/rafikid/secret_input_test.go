@@ -416,3 +416,35 @@ func TestSecretInputTaskResolutionRefused(t *testing.T) {
 	ck.NoError(err, "the user's resolution must be stored")
 	ck.Eq(ok, m.Body, "the stored resolution body")
 }
+
+// TestSecretInputTaskResolutionUsesTheCallingChildsOwner pins WHOSE set the
+// resolution check consults: the bound ACTOR's owner, never the ledger's. The
+// two must match before a write runs, so the rule is pinned where it is decided,
+// with two owners whose sets differ by definition name.
+func TestSecretInputTaskResolutionUsesTheCallingChildsOwner(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newScrubTestController()
+	installScrubSet(c, "u1")
+	other := &fakeScrubSource{onlyOwner: "u2"}
+	other.set(secrets.ScrubValue{Name: "staging-db", Field: "password", Value: []byte("pg-s3cr3t-value")})
+	c.secrets.scrubSources = append(c.secrets.scrubSources, other)
+	store := taskResolutionStore{c: c}
+
+	u1Child := recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: "u1", ChildID: "c_one"}
+	err := store.refuseChildResolution(u1Child, "finished: "+scrubSecret)
+	ck.Require().NotNil(err, "the calling child's owner set is consulted")
+	ck.Eq(secretInputRefusal, err.Error(), "refusal text")
+
+	// A child of the OTHER owner is refused by ITS owner's set and no other:
+	// u2's child is not stopped by u1's value, and is stopped by u2's.
+	u2Child := recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: "u2", ChildID: "c_two"}
+	ck.NoError(store.refuseChildResolution(u2Child, "finished: "+scrubSecret),
+		"another owner's value must not be refused for this child")
+	err = store.refuseChildResolution(u2Child, "finished: pg-s3cr3t-value")
+	ck.Require().NotNil(err, "this child's own owner's value is refused")
+	ck.StrContains(err.Error(), "staging-db.password", "the refusal names the owner's own definition")
+
+	// A user caller is never checked, whatever its owner.
+	ck.NoError(store.refuseChildResolution(recall.Actor{Kind: recall.ActorHuman, OwnerUserID: "u1"}, "finished: "+scrubSecret),
+		"a user's own resolution is not checked")
+}
