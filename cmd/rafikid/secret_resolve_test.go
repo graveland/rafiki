@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
@@ -55,6 +56,7 @@ type secretResolveFixture struct {
 	c     *Controller
 	r     *secretResolver
 	st    *secretsdb.Store
+	pool  *pgxpool.Pool
 	owner string
 	plane *fakeSecretPlane
 }
@@ -80,6 +82,16 @@ func newSecretResolveFixture(t *testing.T, set []string) *secretResolveFixture {
 			`DELETE FROM conversations.secret_definition WHERE owner = $1`, owner); err != nil {
 			t.Logf("cleanup secret definitions: %v", err)
 		}
+		// Vault rows of the same owner, for the tests that resolve through a
+		// vaultRuntime over this pool.
+		if _, err := pool.Exec(ctx,
+			`DELETE FROM conversations.vault_resolution WHERE owner = $1`, owner); err != nil {
+			t.Logf("cleanup vault resolutions: %v", err)
+		}
+		if _, err := pool.Exec(ctx,
+			`DELETE FROM conversations.vault_token WHERE owner = $1`, owner); err != nil {
+			t.Logf("cleanup vault tokens: %v", err)
+		}
 	})
 
 	c := secretTestController(st)
@@ -100,7 +112,7 @@ func newSecretResolveFixture(t *testing.T, set []string) *secretResolveFixture {
 	r.target = func(context.Context, string, string) (string, string, error) {
 		return "e-1", "laptop", nil
 	}
-	return &secretResolveFixture{c: c, r: r, st: st, owner: owner, plane: plane}
+	return &secretResolveFixture{c: c, r: r, st: st, pool: pool, owner: owner, plane: plane}
 }
 
 // putSealedSecret writes one sealed definition of the fixture's owner and its

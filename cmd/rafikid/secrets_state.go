@@ -20,6 +20,10 @@ import (
 // scrubbers); the store is the only durable one.
 type secretsState struct {
 	store *secretsdb.Store // nil without a database
+	// vault is the Vault source, nil until SetVault wires it. The resolver
+	// refuses a Vault definition while it is nil, and the Vault store joins
+	// scrubSources with it.
+	vault *vaultRuntime
 
 	resolveMu sync.Mutex
 	resolved  map[secretResolveKey]map[string][]byte // env name -> value
@@ -69,4 +73,27 @@ func (c *Controller) SetSecretStore(st *secretsdb.Store) {
 		}
 	}
 	c.secrets.scrubSources = append(c.secrets.scrubSources, st)
+}
+
+// SetVault attaches the daemon's Vault runtime and registers its store as a
+// scrub source, because a resolved Vault value reaches tool output exactly like
+// a sealed one.
+//
+// A nil runtime is refused rather than stored: every caller then reads the zero
+// value ("Vault is not configured") and refuses Vault definitions instead of
+// panicking on a nil dereference. The append is idempotent on the store pointer
+// because main wires this once, and it also installs the scrubber invalidation
+// the runtime uses: SetVault is the one place that makes the pair consistent.
+func (c *Controller) SetVault(v *vaultRuntime) {
+	if v == nil || v.store == nil {
+		return
+	}
+	c.secrets.vault = v
+	v.invalidate = c.invalidateOwnerScrubber
+	for _, src := range c.secrets.scrubSources {
+		if src == v.store {
+			return
+		}
+	}
+	c.secrets.scrubSources = append(c.secrets.scrubSources, v.store)
 }

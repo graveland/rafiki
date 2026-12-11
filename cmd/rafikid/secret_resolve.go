@@ -140,7 +140,7 @@ func (r *secretResolver) Resolve(ctx context.Context, executorID string, names [
 		return nil, "", "", err
 	}
 	for _, d := range wanted {
-		if d.Source == secrets.SourceVault {
+		if d.Source == secrets.SourceVault && r.vaultRuntime() == nil {
 			return nil, "", "", fmt.Errorf("secret %q uses Vault, which is not configured on this daemon", d.Name)
 		}
 	}
@@ -158,14 +158,15 @@ func (r *secretResolver) Resolve(ctx context.Context, executorID string, names [
 		for name, value := range values {
 			env[name] = string(value)
 		}
-		parts = append(parts, strings.Join(envNames(d), " ")+" ("+d.Name+")")
+		parts = append(parts, strings.Join(headerEnvNames(d, values), " ")+" ("+d.Name+")")
 	}
 	return env, "env: " + strings.Join(parts, ", "), owner, nil
 }
 
 // List returns the definitions this child's chain allows, with the env names
-// each sets. A Vault definition is listed and marked: Plan A cannot resolve it,
-// and hiding it would tell the model a name it can see in the operator's config
+// each sets. A Vault definition is listed and marked only while no Vault
+// runtime is configured: the marker renders as "vault (not configured)", and
+// hiding the name would tell the model that a definition the operator wrote
 // does not exist.
 func (r *secretResolver) List(ctx context.Context) ([]tools.SecretInfo, error) {
 	child := r.child(ctx)
@@ -179,6 +180,7 @@ func (r *secretResolver) List(ctx context.Context) ([]tools.SecretInfo, error) {
 		return nil, fmt.Errorf("secrets are not available: %w", err)
 	}
 	out := make([]tools.SecretInfo, 0, len(defs))
+	vaultReady := r.vaultRuntime() != nil
 	for _, d := range defs {
 		if !secrets.ChainAllows(chain, d.Name) {
 			continue
@@ -187,7 +189,7 @@ func (r *secretResolver) List(ctx context.Context) ([]tools.SecretInfo, error) {
 			Name:        d.Name,
 			Description: d.Description,
 			Env:         envNames(d),
-			Vault:       d.Source == secrets.SourceVault,
+			Vault:       d.Source == secrets.SourceVault && !vaultReady,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -286,12 +288,23 @@ func (r *secretResolver) child(ctx context.Context) string {
 	return execpool.OwnerFrom(ctx)
 }
 
-// values returns one definition's env values, from this child's cache when the
-// definition's version is unchanged and the entry is still fresh. The key
-// carries the version, so a moved definition is a different entry rather than a
-// stale one; prune drops the superseded entries on the same call that observes
-// the move.
+// values returns one definition's env values. A sealed definition comes from
+// this child's cache when the definition's version is unchanged and the entry is
+// still fresh. The key carries the version, so a moved definition is a different
+// entry rather than a stale one; prune drops the superseded entries on the same
+// call that observes the move.
+//
+// A Vault definition never uses this cache: a dynamic value's cache is its
+// vault_resolution row, and a static read must reach Vault on every call so a
+// rotation is seen.
 func (r *secretResolver) values(ctx context.Context, child, owner string, d secrets.Definition) (map[string][]byte, error) {
+	if d.Source == secrets.SourceVault {
+		vr := r.vaultRuntime()
+		if vr == nil {
+			return nil, fmt.Errorf("secret %q uses Vault, which is not configured on this daemon", d.Name)
+		}
+		return vr.resolve(ctx, r.vaultIdentity(child, owner), d)
+	}
 	key := secretResolveKey{ChildID: child, DefinitionID: d.ID, Version: d.Version}
 	if cached, ok := r.cache.get(key); ok {
 		return cached, nil
@@ -302,6 +315,58 @@ func (r *secretResolver) values(ctx context.Context, child, owner string, d secr
 	}
 	r.cache.put(key, values)
 	return values, nil
+}
+
+// vaultRuntime is the Controller's Vault source, or nil when this daemon has
+// none. Every Vault branch reads it here so "configured" has one definition.
+func (r *secretResolver) vaultRuntime() *vaultRuntime {
+	if r.c == nil {
+		return nil
+	}
+	return r.c.secrets.vault
+}
+
+// vaultIdentity is the child's daemon-stamped identity for a Vault login: its
+// owner from the secret chain, its root from the lineage, and the preset that
+// spawned it from its stored row. None of it comes from a tool argument, so a
+// model cannot put a different owner into the JWT the login role trusts.
+func (r *secretResolver) vaultIdentity(child, owner string) secrets.ChildIdentity {
+	id := secrets.ChildIdentity{ChildID: child, Owner: owner}
+	if r.c == nil || r.c.st == nil {
+		return id
+	}
+	id.RootID = r.c.st.RootOf(child)
+	if snap, ok := r.c.st.Get(child); ok {
+		id.Preset = snap.Labels["rafiki/preset"]
+	}
+	return id
+}
+
+// headerEnvNames is what the result header names for one definition: the env
+// names it sets. A Vault definition's declared fields keep their order, and any
+// generated all-fields name follows in sorted order, because the header must
+// report what actually reached the call and never a value.
+func headerEnvNames(d secrets.Definition, values map[string][]byte) []string {
+	names := envNames(d)
+	if d.Source != secrets.SourceVault {
+		return names
+	}
+	seen := make(map[string]bool, len(names))
+	out := make([]string, 0, len(values))
+	for _, n := range names {
+		if _, ok := values[n]; ok && !seen[n] {
+			out = append(out, n)
+			seen[n] = true
+		}
+	}
+	extra := make([]string, 0, len(values))
+	for n := range values {
+		if !seen[n] {
+			extra = append(extra, n)
+		}
+	}
+	sort.Strings(extra)
+	return append(out, extra...)
 }
 
 // prune drops this child's cached resolutions for a definition whose version
