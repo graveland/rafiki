@@ -420,8 +420,9 @@ be running.
   up. A failed restore is queued for a later lifecycle pass rather than only
   logged, and that pass re-checks ownership before writing.
 - **A job torn down with the workspace** publishes no exit (the executor acks
-  its own teardown), so the daemon learns it is gone the next time the executor
-  replays its jobs, which is what finally revokes the token.
+  its own teardown), so the daemon drops the workspace's jobs itself once the
+  release succeeds, and the token is revoked then. A release the executor did
+  not confirm keeps the jobs tracked, and the next replay decides.
 - **Close** requires an exited child, so it revokes like an exit.
 - **Budget halt** ends nothing: a halted child's running jobs keep their
   credentials, and a breach you clear a minute later must not break a long job.

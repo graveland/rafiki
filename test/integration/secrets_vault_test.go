@@ -371,8 +371,8 @@ func bootVaultHarness(t *testing.T, extraEnv ...string) *vaultHarness {
 
 // ─── executor harness ────────────────────────────────────────────────────────
 
-// vaultExecutor is one enrolled `rafiki executor serve` subprocess that the
-// test can stop and start again on the credential it wrote at enrollment.
+// vaultExecutor is one enrolled `rafiki executor serve` subprocess owned by a
+// test user, started on the credential it wrote at enrollment.
 type vaultExecutor struct {
 	h      *vaultHarness
 	cmd    *exec.Cmd
@@ -487,20 +487,6 @@ func (e *vaultExecutor) waitLive(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("executor %v never joined", e.marker)
-}
-
-// restart kills the executor process and starts a new one from the credential
-// file it wrote at enrollment. The new connection's job replay is what tells
-// the daemon that a job it still believes running is gone.
-func (e *vaultExecutor) restart(t *testing.T) {
-	t.Helper()
-	offset := len(e.h.stderr.String())
-	if e.cmd != nil && e.cmd.Process != nil {
-		_ = e.cmd.Process.Signal(syscall.SIGKILL)
-		_ = e.cmd.Wait()
-	}
-	e.start(t, "")
-	waitStderrContainsAfter(t, e.h.daemon, "executor joined", offset, 20*time.Second)
 }
 
 // ─── fundi child helpers ─────────────────────────────────────────────────────
@@ -892,13 +878,14 @@ func TestSecretsVaultKVImportAndOwnerIsolation(t *testing.T) {
 }
 
 // TestSecretsVaultDatabaseCredentialRenewsAcrossAKill proves the dynamic half.
-// A child starts a background job that uses a leased database credential 25 s
-// later, four token periods in; the child is killed while the job runs. The
-// credential keeps working (the daemon renews the token because the job is
-// still known to run), and it stops working once a reconnect reports the job
-// gone, which revokes the token. The exit-event path is probed and does not
-// fire: a workspace release acks the job it kills, so only a replay can end the
-// daemon's belief that the job runs.
+// A child starts a background job and goes idle waiting on it; the job uses a
+// leased database credential 20 s later, more than three token periods in, so
+// it authenticates only if the daemon renews the token while the job runs. The
+// child is then killed, which releases its workspace and kills the job. The
+// executor publishes no exit for a job its own release tore down, so the
+// daemon drops the workspace's jobs itself once the release succeeds: the token
+// is revoked and the credential refused with the executor still connected, no
+// replay or restart needed.
 func TestSecretsVaultDatabaseCredentialRenewsAcrossAKill(t *testing.T) {
 	ck := assert.NewAborting(t)
 	const tokenPeriod = 6 * time.Second
@@ -916,7 +903,7 @@ func TestSecretsVaultDatabaseCredentialRenewsAcrossAKill(t *testing.T) {
 	dropVaultRows(t, pool, ownerID, nil)
 	// A one-second promote threshold: the job becomes a job while the child is
 	// still alive, so the kill lands on a child with a running job.
-	exec := h.enrollOwnedExecutor(t, ownerID, map[string]string{"env": "home"}, "--bash-promote-after", "1s")
+	h.enrollOwnedExecutor(t, ownerID, map[string]string{"env": "home"}, "--bash-promote-after", "1s")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 	defer cancel()
@@ -938,17 +925,16 @@ func TestSecretsVaultDatabaseCredentialRenewsAcrossAKill(t *testing.T) {
 	defID, defVersion := vaultDefinitionID(t, pool, ownerID, defName)
 
 	// The job writes its status and output under the test's temp dir, which the
-	// executor can see. The perl process calls setsid() before sleeping, so it
-	// is in its own session when the child's kill releases the workspace and
-	// SIGKILLs the job's process group; the credential's use therefore happens
-	// after the kill, not before it.
+	// executor can see. psql runs 20 s after the job starts, while the child is
+	// still alive and the job still tracked; `sleep 120` keeps the job running
+	// afterwards so the kill below has a running job to tear down.
 	dir := t.TempDir()
 	rcPath := filepath.Join(dir, "psql.rc")
 	outPath := filepath.Join(dir, "psql.out")
 	host, port, db := vaultDSNParts(t)
 	command := fmt.Sprintf(
 		`PGHOST=%s PGPORT=%s PGDATABASE=%s PGSSLMODE=disable `+
-			`perl -MPOSIX -e 'setsid(); sleep 20; system(@ARGV); open(F, q{>}, q{%s}); print F ($? >> 8); close F' `+
+			`perl -e 'sleep 20; system(@ARGV); open(F, q{>}, q{%s}); print F ($? >> 8); close F' `+
 			`psql -v ON_ERROR_STOP=1 -c 'select 1' > %s 2>&1 & sleep 120`,
 		host, port, db, rcPath, shellQuote(outPath))
 
@@ -962,21 +948,15 @@ func TestSecretsVaultDatabaseCredentialRenewsAcrossAKill(t *testing.T) {
 	h.promptVaultChild(t, ctx, childID)
 	es.waitEvent(t, userTextContains(childID, "moved to the background as job"), 45*time.Second)
 
-	// The daemon only knows the job once its WatchJobs event has landed, and
-	// that knowledge is exactly what the kill must not overtake: the child is
-	// idle with a running job, which its display state reports as waiting on a
-	// job. This is the happens-before edge for "the kill kept the credential".
+	// The daemon only knows the job once its WatchJobs event has landed: the
+	// child is idle with a running job, which its display state reports as
+	// waiting on a job. The renewal proof below starts from this edge.
 	waitVaultCondition(t, "the daemon to see the child waiting on its job", 30*time.Second, func() (bool, error) {
 		return getChild(t, client, childID).GetWaitingOn() == "job", nil
 	})
 	before, revoked, found := vaultTokenExpiry(t, pool, childID)
 	ck.True(found, "the child's Vault token row was never written")
 	ck.False(revoked, "the token row was revoked while the child was still live")
-
-	// Kill the child: its use has ended, but the job it started is still
-	// running.
-	_, err = client.Kill(ctx, authorize(token, connect.NewRequest(&rafikiv1.KillRequest{ChildId: childID})))
-	ck.NoError(err, "Kill")
 
 	// The daemon holds the credential's values while the lease is live, so the
 	// test can prove the SAME username and password keep working and then stop.
@@ -996,12 +976,11 @@ func TestSecretsVaultDatabaseCredentialRenewsAcrossAKill(t *testing.T) {
 		return time.Since(jobStart) >= 15*time.Second, nil
 	})
 	if out, err := runVaultPsql(t, user, pass); err != nil {
-		t.Fatalf("the credential no longer authenticated 15 s after the kill: %v\n%s", err, out)
+		t.Fatalf("the credential no longer authenticated 15 s into the job: %v\n%s", err, out)
 	}
 
-	// The job's own psql runs 25 s after it started, more than four token
-	// periods on. The perl wrapper escaped the job's process group with
-	// setsid(), so it outlived the workspace release and gets to run.
+	// The job's own psql runs 20 s after it started, more than three token
+	// periods on, with the credential it was handed at start.
 	waitVaultCondition(t, "the background job's psql to finish", 60*time.Second, func() (bool, error) {
 		_, err := os.Stat(rcPath)
 		return err == nil, nil
@@ -1010,34 +989,19 @@ func TestSecretsVaultDatabaseCredentialRenewsAcrossAKill(t *testing.T) {
 	ck.NoError(err, "read the job's psql status")
 	psqlOut, _ := os.ReadFile(outPath)
 	ck.Eq("0", strings.TrimSpace(string(rc)),
-		"the credential no longer authenticated after the kill, so the token was not renewed: %s", psqlOut)
+		"the job's credential no longer authenticated, so the token was not renewed: %s", psqlOut)
 
 	after, revokedAfter, _ := vaultTokenExpiry(t, pool, childID)
-	ck.False(revokedAfter, "the token was revoked while the child's job was still known running")
+	ck.False(revokedAfter, "the token was revoked while the child's job was still running")
 	ck.True(after.After(before), "the token expiry did not move (%v -> %v): the renewer did not renew it", before, after)
 
-	// F3 probe: the job's process has exited, and the executor is still
-	// connected, so the ONLY way the daemon could learn of that exit is a
-	// JobEventExited. It does not arrive: the workspace release acked the job
-	// before killing it, and the executor publishes no exit for a job it tore
-	// down, so the handle is forgotten. Keeping the executor connected for 10 s
-	// and seeing the token still live is that evidence; an exit would have
-	// revoked it.
-	noExitUntil := time.Now().Add(10 * time.Second)
-	for time.Now().Before(noExitUntil) {
-		if _, revoked, found := vaultTokenExpiry(t, pool, childID); !found || revoked {
-			t.Fatalf("the token was revoked while the executor was still connected: an exit event reached the daemon, so the replay-gone path below is not what ends use")
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	t.Logf("F3 evidence: 10 s after the job's psql exited, with the executor still connected, the token row is unrevoked; the executor published no exit for a job its workspace release tore down")
-
-	// The daemon learns the job is gone only from a replay, so the executor is
-	// restarted on its credential file: the new subscription reports no such
-	// handle, which is the "gone job" path every executor restart takes.
-	exec.restart(t)
-
-	waitVaultCondition(t, "the token row to be revoked", 30*time.Second, func() (bool, error) {
+	// Kill the child. The kill releases its workspace, the executor kills the
+	// job and publishes no exit for it, and the daemon, which asked for the
+	// release, drops the job itself: use ends now, with the executor still
+	// connected and no replay to wait for.
+	_, err = client.Kill(ctx, authorize(token, connect.NewRequest(&rafikiv1.KillRequest{ChildId: childID})))
+	ck.NoError(err, "Kill")
+	waitVaultCondition(t, "the token row to be revoked after the release", 30*time.Second, func() (bool, error) {
 		_, revoked, found := vaultTokenExpiry(t, pool, childID)
 		return found && revoked, nil
 	})

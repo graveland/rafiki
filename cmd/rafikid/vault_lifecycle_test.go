@@ -915,6 +915,57 @@ func TestVaultLifecycleGoneJobEndsTheToken(t *testing.T) {
 	ck.Eq(1, revokes, "a gone job revokes the token")
 }
 
+// TestVaultLifecycleReleasedWorkspaceEndsTheToken pins the workspace-release
+// path: the executor kills a released workspace's jobs and publishes no exit for
+// them, so the daemon's own release must drop them from the running set, or the
+// exited child keeps a phantom job and its Vault token is renewed until a replay
+// or a restart. A job in another workspace of the same executor is untouched.
+func TestVaultLifecycleReleasedWorkspaceEndsTheToken(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	f.c.execPool = &fakePool{}
+	released := f.child(t, protocol.StatusExited, nil)
+	other := f.child(t, protocol.StatusExited, nil)
+	f.putToken(t, released, f.now.Add(time.Hour))
+	f.putToken(t, other, f.now.Add(time.Hour))
+	f.c.handleJobEvent(execpool.JobEvent{
+		ExecutorID: "exec-1", Kind: execpool.JobEventRunning,
+		Handle: "h1", Owner: released, Command: "sleep 60", WorkspaceID: "ws-1",
+	})
+	f.c.handleJobEvent(execpool.JobEvent{
+		ExecutorID: "exec-1", Kind: execpool.JobEventRunning,
+		Handle: "h2", Owner: other, Command: "sleep 60", WorkspaceID: "ws-2",
+	})
+
+	f.c.releaseWorkspace(t.Context(), "exec-1", "ws-1")
+	waitForVaultLifecycle(t, "the release to end use", func() bool { return f.revoked(t, released) })
+	ck.Eq(0, f.c.runningJobsFor(released), "the released workspace's job is no longer tracked")
+	ck.Eq(1, f.c.runningJobsFor(other), "a job in another workspace stays tracked")
+	ck.False(f.revoked(t, other), "the other workspace's child keeps its token")
+}
+
+// TestVaultLifecycleFailedReleaseKeepsTheJob pins the failure half: a release
+// the executor did not confirm may have left the job running, so the daemon
+// keeps tracking it and the child keeps its credential.
+func TestVaultLifecycleFailedReleaseKeepsTheJob(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	f.c.execPool = &fakePool{releaseErr: errors.New("executor unreachable")}
+	id := f.child(t, protocol.StatusExited, nil)
+	f.putToken(t, id, f.now.Add(time.Hour))
+	f.c.handleJobEvent(execpool.JobEvent{
+		ExecutorID: "exec-1", Kind: execpool.JobEventRunning,
+		Handle: "h1", Owner: id, Command: "sleep 60", WorkspaceID: "ws-1",
+	})
+
+	f.c.releaseWorkspace(t.Context(), "exec-1", "ws-1")
+	f.c.maybeEndVault(id)
+	ck.Eq(1, f.c.runningJobsFor(id), "a failed release keeps the job tracked")
+	_, _, revokes := f.fv.counts()
+	ck.Eq(0, revokes, "a job that may still run keeps the credential")
+	ck.False(f.revoked(t, id), "the token row stays live")
+}
+
 // TestVaultLifecycleBudgetHaltKeepsTheToken pins that a budget halt is not an
 // end of use: the child is still live, so its credentials stay.
 func TestVaultLifecycleBudgetHaltKeepsTheToken(t *testing.T) {

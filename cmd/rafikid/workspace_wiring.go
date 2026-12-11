@@ -236,7 +236,10 @@ func (c *Controller) releaseWorkspace(ctx context.Context, executorID, workspace
 			"executorId", shortID(executorID),
 			"error", err,
 		)
+		// A failed release may have left the jobs running: keep tracking them.
+		return
 	}
+	c.forgetWorkspaceJobs(executorID, workspaceID)
 }
 
 // holdsBindingOn reports whether be still holds a workspace binding on

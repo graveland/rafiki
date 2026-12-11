@@ -29,11 +29,14 @@ const (
 )
 
 // jobRef is what the daemon remembers about a job it believes is running: who
-// started it (to route the news) and what command it ran (to name it in the
-// gone fragment — a handle alone reads as nothing).
+// started it (to route the news), what command it ran (to name it in the gone
+// fragment, since a handle alone reads as nothing), and the workspace it runs
+// in (a workspace release kills its jobs without an exit event, so the daemon
+// forgets them by workspace).
 type jobRef struct {
-	owner   string
-	command string
+	owner       string
+	command     string
+	workspaceID string
 }
 
 // jobAckSeam delivers a job-exit acknowledgement to the executor that emitted
@@ -79,7 +82,7 @@ func (c *Controller) handleJobEvent(ev execpool.JobEvent) {
 		// notice, and the executor's own text must not be trusted either way.
 		command := c.scrubChildOutput(ev.Owner)(ev.Command)
 		c.jobRunningMu.Lock()
-		c.jobRunningForLocked(ev.ExecutorID)[ev.Handle] = jobRef{owner: ev.Owner, command: command}
+		c.jobRunningForLocked(ev.ExecutorID)[ev.Handle] = jobRef{owner: ev.Owner, command: command, workspaceID: ev.WorkspaceID}
 		if c.isJobReplayingLocked(ev.ExecutorID) {
 			c.jobReplayForLocked(ev.ExecutorID)[ev.Handle] = true
 		}
@@ -418,6 +421,39 @@ func (c *Controller) forgetRunningJob(executorID, handle string) {
 	defer c.jobRunningMu.Unlock()
 	if m := c.jobRunning[executorID]; m != nil {
 		delete(m, handle)
+	}
+}
+
+// forgetWorkspaceJobs drops every job the daemon believes is running in one
+// workspace of an executor. A workspace release kills its jobs and the executor
+// deliberately publishes no exit for them (the handles are gone with the
+// workspace), so the daemon, which asked for the release, updates its own
+// running set here, the same way forgetRunningJob does for bash_kill. Without
+// it the owner keeps a phantom running job: its display state stays on job and
+// its Vault token, which is revoked only once no job of the child is running,
+// is renewed until a replay or a restart clears the entry. Nothing is reported
+// gone: the release was intended.
+func (c *Controller) forgetWorkspaceJobs(executorID, workspaceID string) {
+	if workspaceID == "" {
+		return
+	}
+	c.jobRunningMu.Lock()
+	owners := map[string]bool{}
+	if m := c.jobRunning[executorID]; m != nil {
+		for handle, ref := range m {
+			if ref.workspaceID != workspaceID {
+				continue
+			}
+			delete(m, handle)
+			if ref.owner != "" {
+				owners[ref.owner] = true
+			}
+		}
+	}
+	c.jobRunningMu.Unlock()
+	for owner := range owners {
+		c.refreshDisplayState(owner)
+		c.endVaultAsync(owner)
 	}
 }
 

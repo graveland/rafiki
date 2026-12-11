@@ -580,6 +580,28 @@ func TestJobEventSelfKillIsNotReportedGone(t *testing.T) {
 	assert.NewAborting(t).Empty(cap.batches(), "a self-killed job must never be reported gone")
 }
 
+// A job killed by the daemon's own workspace release is not "gone" either: the
+// executor publishes no exit for it, so releaseWorkspace drops it, and the next
+// replay must report nothing.
+func TestJobEventReleasedWorkspaceIsNotReportedGone(t *testing.T) {
+	c, clk, cap, _ := jobEventFixture(t)
+	c.execPool = &fakePool{}
+
+	c.handleJobEvent(jobReplayStartEvent("exec-1"))
+	running := jobRunningEvent("exec-1", "h1", "c_coord", "make check")
+	running.WorkspaceID = "ws-1"
+	c.handleJobEvent(running)
+	c.handleJobEvent(replayCompleteEvent("exec-1"))
+
+	c.releaseWorkspace(t.Context(), "exec-1", "ws-1")
+
+	c.handleJobEvent(jobReplayStartEvent("exec-1"))
+	c.handleJobEvent(replayCompleteEvent("exec-1"))
+	clk.Advance(6 * time.Second)
+
+	assert.NewAborting(t).Empty(cap.batches(), "a job the daemon released must never be reported gone")
+}
+
 // A job started LIVE (after a subscription's ReplayComplete) that is missing
 // from the NEXT replay is gone. This is F2's scenario: without an explicit
 // replay phase the live Running leaks into the seen-set, so the next replay
