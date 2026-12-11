@@ -45,18 +45,21 @@ type vaultRead struct {
 type fakeVaultServer struct {
 	server *httptest.Server
 
-	mu           sync.Mutex
-	logins       int
-	tokenSeq     int
-	loginStatus  int
-	loginTTL     int64
-	loginTTLSet  bool
-	reads        map[string]vaultRead
-	readLog      []string
-	versions     map[string]string
-	revokes      []string
-	revokeStatus int
-	claims       map[string]any
+	mu          sync.Mutex
+	logins      int
+	tokenSeq    int
+	loginStatus int
+	loginTTL    int64
+	loginTTLSet bool
+	// emptyAccessor makes a login answer with no accessor: a token whose
+	// generation cannot be named, which the daemon must never store.
+	emptyAccessor bool
+	reads         map[string]vaultRead
+	readLog       []string
+	versions      map[string]string
+	revokes       []string
+	revokeStatus  int
+	claims        map[string]any
 	// revokeSelfs counts token revoke-self calls (the orphaned-login path) and
 	// revokeSelfStatus forces that call to fail.
 	revokeSelfs      int
@@ -137,9 +140,13 @@ func (f *fakeVaultServer) handle(w http.ResponseWriter, r *http.Request) {
 		if f.loginTTLSet {
 			ttl = f.loginTTL
 		}
+		accessor := fmt.Sprintf("accessor-%d", f.tokenSeq)
+		if f.emptyAccessor {
+			accessor = ""
+		}
 		writeFakeVaultServerJSON(w, map[string]any{"auth": map[string]any{
 			"client_token":   fmt.Sprintf("vault-token-%d", f.tokenSeq),
-			"accessor":       fmt.Sprintf("accessor-%d", f.tokenSeq),
+			"accessor":       accessor,
 			"lease_duration": ttl,
 			"renewable":      true,
 		}})
@@ -278,6 +285,13 @@ func (f *fakeVaultServer) setRevokeSelfStatus(status int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.revokeSelfStatus = status
+}
+
+// setEmptyAccessor makes every login answer with no accessor.
+func (f *fakeVaultServer) setEmptyAccessor() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.emptyAccessor = true
 }
 
 func (f *fakeVaultServer) readCount() int {
@@ -1345,6 +1359,22 @@ func TestSecretVaultUnstoredLoginIsAlwaysRevoked(t *testing.T) {
 		c.Require().Error(err, "a token with no lifetime is refused")
 		c.StrContains(err.Error(), "no TTL", "the misconfiguration is reported")
 		c.Eq(1, f.fv.revokeSelfCount(), "the dead-on-arrival token is revoked")
+		noLiveRow(c, f)
+	})
+
+	// A row whose accessor is empty cannot name its own generation, so a stale
+	// tombstone retry could revoke a newer token. The login is refused and its
+	// token revoked rather than stored.
+	t.Run("a token with no accessor", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newFixture(t)
+		f.fv.setEmptyAccessor()
+
+		_, _, _, err := f.r.Resolve(context.Background(), "", []string{"app"})
+		c.Require().Error(err, "a token with no accessor is refused")
+		c.StrContains(err.Error(), "no accessor", "the misconfiguration is reported")
+		c.NotStrContains(err.Error(), "vault-token-1", "the error never names the token")
+		c.Eq(1, f.fv.revokeSelfCount(), "the unidentifiable token is revoked")
 		noLiveRow(c, f)
 	})
 }

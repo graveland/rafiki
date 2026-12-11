@@ -143,6 +143,14 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 		v.revokeUnstoredLogin(tok.Value, id.ChildID)
 		return "", errors.New("vault: login returned a token with no TTL")
 	}
+	if tok.Accessor == "" {
+		// An empty accessor cannot name the token's GENERATION, which the stored
+		// row and every deferred tombstone bind to: a row with no accessor would
+		// let a stale retry revoke a newer token. The token is revoked rather
+		// than stored, exactly like one whose row could not be written.
+		v.revokeUnstoredLogin(tok.Value, id.ChildID)
+		return "", errors.New("vault: login returned a token with no accessor")
+	}
 	if err := v.putToken(ctx, id.Owner, id.ChildID, tok.Accessor, tok.Value, time.Now().Add(tok.TTL)); err != nil {
 		// Whatever the store's reason, the freshly minted token has no row that
 		// can ever renew or revoke it. A database outage after issuance would

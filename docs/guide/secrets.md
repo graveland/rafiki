@@ -262,7 +262,11 @@ the daemon signs under `RAFIKI_VAULT_JWT_KEY`; the token is sealed in
 `conversations.vault_token` under `RAFIKI_SECRETS_KEY`, and it is what gives the
 child exactly the policies the operator configured. Nothing in the daemon
 asserts an owner into that login: `owner` comes from the child's STORED row, so
-a model cannot name somebody else's Vault paths.
+a model cannot name somebody else's Vault paths. A login whose answer carries no
+accessor is refused: the accessor is the token's GENERATION, which the stored
+row and every deferred tombstone bind to, so the freshly minted token is revoked
+and the resolve fails rather than storing a row that cannot say which token it
+holds.
 
 Vault is contacted only by `rafikid`. Building the source makes no network
 request and Vault is never a boot dependency, but the asynchronous lifecycle
@@ -410,8 +414,11 @@ be running.
   has no tombstone to put back, so a failed launch leaves its job's credential,
   its resolutions and its scrub membership alone. A token minted in the reopen
   window is live, so the rollback revokes it in Vault before the tombstone
-  shreds its row. A failed restore is queued for a later lifecycle pass rather
-  than only logged, and that pass re-checks ownership before writing.
+  shreds its row. The rollback holds the child's per-child login lock across
+  its read, revoke and tombstone (the lock a login holds across its own token
+  write), so a login in flight is waited for and its token is the one cleaned
+  up. A failed restore is queued for a later lifecycle pass rather than only
+  logged, and that pass re-checks ownership before writing.
 - **A job torn down with the workspace** publishes no exit (the executor acks
   its own teardown), so the daemon learns it is gone the next time the executor
   replays its jobs, which is what finally revokes the token.

@@ -1326,6 +1326,71 @@ func TestVaultLifecycleStaleTokenRetryLeavesTheNewerTokenLive(t *testing.T) {
 	ck.Eq("accessor-new-"+id, accessor, "the newer generation is the row's")
 }
 
+// TestVaultLifecycleFailedRelaunchWaitsForAnInFlightLogin pins the rollback's
+// critical section: the read, the Vault revoke and the generation-bound tombstone
+// all hold the child's login lock, the same one childToken holds across its login
+// and PutToken. A login that has minted a token while the rollback waits must
+// therefore be seen and cleaned up, never left live and renewing after a
+// relaunch that failed.
+func TestVaultLifecycleFailedRelaunchWaitsForAnInFlightLogin(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := seedRevokedClaudeChild(t, f, t.TempDir())
+	snap, ok := f.c.st.Get(id)
+	ck.True(ok, "read the child snapshot")
+	_, err := f.c.reopenVaultForRelaunch(t.Context(), snap)
+	ck.NoError(err, "reopen the revoked row")
+
+	// A login is in flight: it holds the child's login lock and has just minted
+	// a token. Its store write is held open so the rollback provably has to wait.
+	inStore := make(chan struct{})
+	release := make(chan struct{})
+	stored := f.rt.putToken
+	f.rt.putToken = func(ctx context.Context, owner, childID, accessor, token string, expires time.Time) error {
+		close(inStore)
+		<-release
+		return stored(ctx, owner, childID, accessor, token, expires)
+	}
+	t.Cleanup(func() { f.rt.putToken = stored })
+
+	loginDone := make(chan error, 1)
+	go func() {
+		_, lerr := f.rt.childToken(context.Background(), secrets.ChildIdentity{Owner: f.owner, ChildID: id})
+		loginDone <- lerr
+	}()
+	select {
+	case <-inStore:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the login never reached its store write")
+	}
+
+	rollbackDone := make(chan struct{})
+	go func() {
+		f.c.restoreVaultRevocationAfterFailedRelaunch(id)
+		close(rollbackDone)
+	}()
+	select {
+	case <-rollbackDone:
+		t.Fatal("the rollback ran while a login held the child's lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	ck.NoError(<-loginDone, "the login stored its token")
+	<-rollbackDone
+
+	// The token that login minted is revoked in Vault and tombstoned: no live
+	// row survives the failed relaunch.
+	f.fv.mu.Lock()
+	revokes := append([]string(nil), f.fv.revokes...)
+	f.fv.mu.Unlock()
+	ck.EqDeep([]string{"vault-token-1"}, revokes, "the in-flight login's token is revoked in Vault")
+	ck.True(f.revoked(t, id), "its row is tombstoned")
+	_, _, _, _, live, err := f.rt.store.Token(t.Context(), id)
+	ck.NoError(err, "read the token row")
+	ck.False(live, "no live token row survives the failed relaunch")
+}
+
 // TestVaultLifecycleRelaunchDropsAQueuedTokenRetry pins the other half of the
 // supersede rule: a relaunch settles a queued token cleanup, so a rollback from
 // an earlier failed relaunch cannot tombstone the row this relaunch reopens.

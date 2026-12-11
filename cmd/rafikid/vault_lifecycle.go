@@ -1302,27 +1302,50 @@ func (c *Controller) restoreVaultRevocationAfterFailedRelaunch(childID string) {
 //   - the tombstone is bound to the accessor it saw, so a row a later PutToken
 //     replaced belongs to a different, live credential and is left alone.
 //
+// The whole read/revoke/tombstone critical section holds the child's login lock
+// (rt.logins), the same one childToken holds across its login and PutToken: a
+// token can only be REPLACED by a login, so a login in flight either completes
+// before this runs (and is seen and revoked) or waits and then finds the
+// tombstone. Without the lock a login between the read and the write left the
+// failed relaunch with a live, renewing, never-revoked token. If the write still
+// reports no change, the row is re-read once and retried, so a writer that does
+// not log in cannot leave a live row behind either.
+//
 // It reports the accessor it saw. An empty accessor means the row could not be
 // read, and a queued retry then re-evaluates instead of guessing a generation.
-func (c *Controller) restoreVaultRevocation(ctx context.Context, childID string) (accessor string, err error) {
+func (c *Controller) restoreVaultRevocation(ctx context.Context, childID string) (string, error) {
 	rt := c.secrets.vault
 	if rt == nil || childID == "" {
 		return "", nil
 	}
-	_, accessor, token, _, live, err := rt.store.Token(ctx, childID)
-	if err != nil {
-		return "", fmt.Errorf("reading the token: %w", err)
+	unlock, ok := rt.logins.lock(ctx, childID)
+	if !ok {
+		return "", fmt.Errorf("waiting for this child's Vault login ended: %w", ctx.Err())
 	}
-	if live {
-		rctx, cancel := context.WithTimeout(context.Background(), vaultCallTimeout)
-		if rerr := rt.client.RevokeSelf(rctx, token); rerr != nil && !vault.IsForbidden(rerr) && !vault.IsNotFound(rerr) {
-			slog.Warn("vault: revoking a token minted during a failed relaunch failed; it lives out its TTL",
-				"child", childID, "status", vaultFailureWord(rerr))
+	defer unlock()
+
+	var accessor string
+	for attempt := 0; attempt < 2; attempt++ {
+		_, seen, token, _, live, err := rt.store.Token(ctx, childID)
+		if err != nil {
+			return "", fmt.Errorf("reading the token: %w", err)
 		}
-		cancel()
-	}
-	if _, werr := rt.store.MarkTokenRevokedIfAccessor(ctx, childID, accessor); werr != nil {
-		return accessor, fmt.Errorf("marking the token revoked: %w", werr)
+		accessor = seen
+		if live {
+			rctx, cancel := context.WithTimeout(context.Background(), vaultCallTimeout)
+			if rerr := rt.client.RevokeSelf(rctx, token); rerr != nil && !vault.IsForbidden(rerr) && !vault.IsNotFound(rerr) {
+				slog.Warn("vault: revoking a token minted during a failed relaunch failed; it lives out its TTL",
+					"child", childID, "status", vaultFailureWord(rerr))
+			}
+			cancel()
+		}
+		changed, werr := rt.store.MarkTokenRevokedIfAccessor(ctx, childID, accessor)
+		if werr != nil {
+			return accessor, fmt.Errorf("marking the token revoked: %w", werr)
+		}
+		if changed {
+			break
+		}
 	}
 	return accessor, nil
 }
