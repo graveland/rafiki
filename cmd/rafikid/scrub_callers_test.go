@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -32,63 +33,123 @@ var executorClientSymbols = []string{
 	"executorclient.Dial",
 }
 
+// executorClientEntry is one classified file: why its references are safe (or
+// scrubbed) and how many it holds.
+//
+// The COUNT is part of the guard, not bookkeeping: the table is per FILE, so a
+// second raw use inside an already-exempt file (the pool's accessor, the
+// install launcher) would otherwise be a new unscrubbed path nobody classified.
+type executorClientEntry struct {
+	Reason string
+	Refs   int
+}
+
 // executorClientTable is the complete list of non-test files under cmd/rafikid
-// and pkg that reference one of executorClientSymbols, and why each is either
-// scrubbed or safe to leave raw.
+// and pkg that reference one of executorClientSymbols, why each is either
+// scrubbed or safe to leave raw, and how many references it holds.
 //
 // Adding a caller means deciding which it is.
-var executorClientTable = map[string]string{
+var executorClientTable = map[string]executorClientEntry{
 	// Tool output that reaches a model or a store: scrubbed by hand.
-	"cmd/rafikid/send_steps.go":       scrubbedCaller,
-	"cmd/rafikid/mcp_pymodule_run.go": scrubbedCaller,
+	"cmd/rafikid/send_steps.go":       {scrubbedCaller, 1},
+	"cmd/rafikid/mcp_pymodule_run.go": {scrubbedCaller, 1},
 
 	// Byte transfer between executors of one owner: a tree, a skill corpus, a
 	// pymodule corpus, a repo checkout or a resolved commit. The bytes are
 	// written to the same owner's machine and are never rendered to a model or
 	// stored by the daemon, so there is nothing to scrub.
-	"cmd/rafikid/path_sync.go":    "byte transfer between executors of one owner, never shown to a model or stored",
-	"cmd/rafikid/reposync.go":     "byte transfer between executors of one owner, never shown to a model or stored",
-	"cmd/rafikid/pymodulesync.go": "byte transfer between executors of one owner, never shown to a model or stored",
-	"cmd/rafikid/skillsync.go":    "byte transfer between executors of one owner, never shown to a model or stored",
+	"cmd/rafikid/path_sync.go":    {"byte transfer between executors of one owner, never shown to a model or stored", 1},
+	"cmd/rafikid/reposync.go":     {"byte transfer between executors of one owner, never shown to a model or stored", 2},
+	"cmd/rafikid/pymodulesync.go": {"byte transfer between executors of one owner, never shown to a model or stored", 1},
+	"cmd/rafikid/skillsync.go":    {"byte transfer between executors of one owner, never shown to a model or stored", 1},
 
 	// The executor-install launcher runs an install recipe's argv on the
 	// launcher machine and reports whether it succeeded; the output is an
 	// install status, not a tool result.
-	"cmd/rafikid/main.go": "executor-install launcher: runs an install recipe on the launcher machine, never a tool result",
+	"cmd/rafikid/main.go": {"executor-install launcher: runs an install recipe on the launcher machine, never a tool result", 1},
 
 	// The pool's own accessors and client construction. The ExecutorService
 	// client it builds IS the scrubbing one (executorClient.decodeResult and
 	// failureError), and the admin client carries install/upgrade status only.
-	"pkg/execpool/pool.go": "the pool's own accessors, wrapped by its scrubbing clients",
+	"pkg/execpool/pool.go": {"the pool's own accessors, wrapped by its scrubbing clients", 3},
 
 	// A legacy local-socket client with no caller in this tree. It does NOT
 	// scrub, so a new caller must go through Pool.ClientFor (which does)
 	// rather than executorclient.Dial.
-	"pkg/executorclient/client.go": "legacy unscrubbed client with no caller; new callers must use Pool.ClientFor",
+	"pkg/executorclient/client.go": {"legacy unscrubbed client with no caller; new callers must use Pool.ClientFor", 1},
 }
 
 // TestScrubCallersEveryCallerIsClassified fails when a new file obtains an
-// executor client without saying what happens to its output.
+// executor client, or an already-classified file gains another reference,
+// without saying what happens to its output.
 func TestScrubCallersEveryCallerIsClassified(t *testing.T) {
 	ck := assert.NewAborting(t)
 	root := filepath.Join("..", "..")
 	found, err := scanExecutorClientRefs(root, "cmd/rafikid", "pkg")
 	ck.NoError(err, "scan sources")
 
+	for _, msg := range executorClientViolations(found, executorClientTable) {
+		t.Error(msg)
+	}
+}
+
+// TestScrubCallersExtraReferenceInAClassifiedFileIsRefused pins the count rule
+// on a fixture: a second reference inside an exempt file is a new unscrubbed
+// path, and it fails with the same guidance as an unclassified file.
+func TestScrubCallersExtraReferenceInAClassifiedFileIsRefused(t *testing.T) {
+	ck := assert.NewAborting(t)
+	found := map[string][]executorClientRef{
+		"cmd/rafikid/send_steps.go": {
+			{Line: 10, Symbol: "ConnectClientFor"},
+		},
+		"cmd/rafikid/path_sync.go": {
+			{Line: 4, Symbol: "ConnectClientFor"},
+			{Line: 9, Symbol: "executorpbconnect.NewExecutorServiceClient"},
+		},
+	}
+	table := map[string]executorClientEntry{
+		"cmd/rafikid/send_steps.go": {scrubbedCaller, 1},
+		"cmd/rafikid/path_sync.go":  {"byte transfer between executors of one owner", 1},
+	}
+
+	msgs := executorClientViolations(found, table)
+	ck.Len(msgs, 1, "want one violation for the extra reference, got %v", msgs)
+	ck.StrContains(msgs[0], "cmd/rafikid/path_sync.go", "the violation names the file, got")
+	ck.StrContains(msgs[0], "Pool.ScrubFor", "the violation carries the same guidance as an unclassified file, got")
+
+	// The same fixture with the count raised is clean.
+	table["cmd/rafikid/path_sync.go"] = executorClientEntry{"byte transfer between executors of one owner", 2}
+	ck.Empty(executorClientViolations(found, table), "a raised count admits the reference")
+}
+
+// executorClientViolations applies the table to a scan: one message per
+// unclassified file, per stale entry, and per file whose reference count moved.
+func executorClientViolations(found map[string][]executorClientRef, table map[string]executorClientEntry) []string {
+	var msgs []string
 	for path, refs := range found {
-		if _, ok := executorClientTable[path]; !ok {
-			t.Errorf("%s:%v references an executor client (%s) but is not classified: route its output "+
-				"through Pool.ScrubFor (or the pool's scrubbing client) before using it, or add it to "+
-				"executorClientTable with a reason it never needs scrubbing",
-				path, refs, strings.Join(refSymbols(refs), ", "))
+		entry, ok := table[path]
+		if !ok {
+			msgs = append(msgs, fmt.Sprintf("%s:%v references an executor client (%s) but is not classified: "+
+				"route its output through Pool.ScrubFor (or the pool's scrubbing client) before using it, or add "+
+				"it to executorClientTable with a reason it never needs scrubbing",
+				path, refs, strings.Join(refSymbols(refs), ", ")))
+			continue
+		}
+		if len(refs) != entry.Refs {
+			msgs = append(msgs, fmt.Sprintf("%s now holds %d executor-client reference(s) (%s), want %d: "+
+				"a new use in an already-classified file is a new unscrubbed path. Route it through "+
+				"Pool.ScrubFor, or raise the count in executorClientTable with a reason it never needs "+
+				"scrubbing", path, len(refs), strings.Join(refSymbols(refs), ", "), entry.Refs))
 		}
 	}
-	for path := range executorClientTable {
+	for path := range table {
 		if _, ok := found[path]; !ok {
-			t.Errorf("%s is in executorClientTable but no longer references an executor client; "+
-				"remove the stale entry", path)
+			msgs = append(msgs, fmt.Sprintf("%s is in executorClientTable but no longer references an "+
+				"executor client; remove the stale entry", path))
 		}
 	}
+	sort.Strings(msgs)
+	return msgs
 }
 
 // TestScrubCallersDetectorFindsANewCaller pins the detector itself, on source
