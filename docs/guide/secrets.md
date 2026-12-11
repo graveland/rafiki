@@ -410,11 +410,14 @@ be running.
   an executor can reconnect and replay its running jobs first. The renewer keeps
   every token alive during the grace.
 
-A failed revocation is logged with the child's id and the error (never the
-token), and the work stays in the lifecycle's pending-end set, which every pass
-retries until it succeeds (`keepVaultEndPending`/`retryPendingEnds`,
-`cmd/rafikid/vault_lifecycle.go`); a token that cannot be revoked at all expires
-at its period.
+A failed STORE call (reading the token, marking the row revoked) is logged with
+the child's id and the error, and its work stays in the lifecycle's pending-end
+set, which every pass retries (`keepVaultEndPending`/`retryPendingEnds`,
+`cmd/rafikid/vault_lifecycle.go`). A failed Vault `revoke-self` is different: a
+403 or 404 means Vault no longer knows the token and is the outcome a revoke
+wants, any other failure is logged (child and error, never the token), and the
+row is tombstoned anyway, so it stops renewing and no late resolve can reuse it;
+a token that cannot be revoked expires at its period.
 
 ### Importing KV entries
 
