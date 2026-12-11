@@ -38,10 +38,10 @@ type vaultRead struct {
 	status        int
 }
 
-// fakeVault is an httptest server speaking the subset of the Vault API the
+// fakeVaultServer is an httptest server speaking the subset of the Vault API the
 // runtime uses. It counts logins and reads, records the lease ids it is asked to
 // revoke, and decodes the JWT a login presents so a test can read the claims.
-type fakeVault struct {
+type fakeVaultServer struct {
 	server *httptest.Server
 
 	mu           sync.Mutex
@@ -54,15 +54,19 @@ type fakeVault struct {
 	revokes      []string
 	revokeStatus int
 	claims       map[string]any
+	// revokeSelfs counts token revoke-self calls (the orphaned-login path) and
+	// revokeSelfStatus forces that call to fail.
+	revokeSelfs      int
+	revokeSelfStatus int
 	// beforeRead runs outside mu before a GET is answered, so a test can hold a
 	// read open (to race a second resolve) or mutate the database mid-call (to
 	// make the following commit fail).
 	beforeRead func(path string)
 }
 
-func newFakeVault(t *testing.T) *fakeVault {
+func newFakeVaultServer(t *testing.T) *fakeVaultServer {
 	t.Helper()
-	f := &fakeVault{
+	f := &fakeVaultServer{
 		reads:    make(map[string]vaultRead),
 		versions: make(map[string]string),
 	}
@@ -71,9 +75,9 @@ func newFakeVault(t *testing.T) *fakeVault {
 	return f
 }
 
-func (f *fakeVault) client() *http.Client { return f.server.Client() }
+func (f *fakeVaultServer) client() *http.Client { return f.server.Client() }
 
-func (f *fakeVault) handle(w http.ResponseWriter, r *http.Request) {
+func (f *fakeVaultServer) handle(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		path := strings.TrimPrefix(r.URL.Path, "/v1/")
 		f.mu.Lock()
@@ -90,7 +94,7 @@ func (f *fakeVault) handle(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/login"):
 		f.logins++
 		if f.loginStatus != 0 {
-			writeVaultError(w, f.loginStatus, "login denied")
+			writeFakeVaultServerError(w, f.loginStatus, "login denied")
 			return
 		}
 		var body struct {
@@ -102,7 +106,7 @@ func (f *fakeVault) handle(w http.ResponseWriter, r *http.Request) {
 			f.claims = claims
 		}
 		f.tokenSeq++
-		writeVaultJSON(w, map[string]any{"auth": map[string]any{
+		writeFakeVaultServerJSON(w, map[string]any{"auth": map[string]any{
 			"client_token":   fmt.Sprintf("vault-token-%d", f.tokenSeq),
 			"accessor":       fmt.Sprintf("accessor-%d", f.tokenSeq),
 			"lease_duration": 3600,
@@ -114,11 +118,11 @@ func (f *fakeVault) handle(w http.ResponseWriter, r *http.Request) {
 		f.versions[path] = r.URL.Query().Get("version")
 		canned, ok := f.reads[path]
 		if !ok {
-			writeVaultError(w, http.StatusNotFound, "no such path")
+			writeFakeVaultServerError(w, http.StatusNotFound, "no such path")
 			return
 		}
 		if canned.status != 0 {
-			writeVaultError(w, canned.status, "read denied")
+			writeFakeVaultServerError(w, canned.status, "read denied")
 			return
 		}
 		body := map[string]any{"data": canned.data, "renewable": true}
@@ -126,7 +130,7 @@ func (f *fakeVault) handle(w http.ResponseWriter, r *http.Request) {
 			body["lease_id"] = canned.leaseID
 			body["lease_duration"] = canned.leaseDuration
 		}
-		writeVaultJSON(w, body)
+		writeFakeVaultServerJSON(w, body)
 	case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/sys/leases/revoke"):
 		var body struct {
 			LeaseID string `json:"lease_id"`
@@ -134,76 +138,95 @@ func (f *fakeVault) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.revokes = append(f.revokes, body.LeaseID)
 		if f.revokeStatus != 0 {
-			writeVaultError(w, f.revokeStatus, "revoke denied")
+			writeFakeVaultServerError(w, f.revokeStatus, "revoke denied")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/auth/token/revoke-self"):
+		f.revokeSelfs++
+		if f.revokeSelfStatus != 0 {
+			writeFakeVaultServerError(w, f.revokeSelfStatus, "revoke-self denied")
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	default:
-		writeVaultError(w, http.StatusNotFound, "unhandled")
+		writeFakeVaultServerError(w, http.StatusNotFound, "unhandled")
 	}
 }
 
-func (f *fakeVault) setBeforeRead(hook func(path string)) {
+func (f *fakeVaultServer) setBeforeRead(hook func(path string)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.beforeRead = hook
 }
 
-func (f *fakeVault) setKV(path string, fields map[string]any) {
+func (f *fakeVaultServer) setKV(path string, fields map[string]any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads[path] = vaultRead{data: map[string]any{"data": fields}}
 }
 
-func (f *fakeVault) setDynamic(path, leaseID string, leaseDuration int64, fields map[string]any) {
+func (f *fakeVaultServer) setDynamic(path, leaseID string, leaseDuration int64, fields map[string]any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads[path] = vaultRead{data: fields, leaseID: leaseID, leaseDuration: leaseDuration}
 }
 
-func (f *fakeVault) setReadStatus(path string, status int) {
+func (f *fakeVaultServer) setReadStatus(path string, status int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads[path] = vaultRead{status: status}
 }
 
-func (f *fakeVault) loginCount() int {
+func (f *fakeVaultServer) loginCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.logins
 }
 
-func (f *fakeVault) readCount() int {
+func (f *fakeVaultServer) revokeSelfCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.revokeSelfs
+}
+
+func (f *fakeVaultServer) setRevokeSelfStatus(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.revokeSelfStatus = status
+}
+
+func (f *fakeVaultServer) readCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.readLog)
 }
 
-func (f *fakeVault) versionFor(path string) string {
+func (f *fakeVaultServer) versionFor(path string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.versions[path]
 }
 
-func (f *fakeVault) revoked() []string {
+func (f *fakeVaultServer) revoked() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string{}, f.revokes...)
 }
 
-func (f *fakeVault) jwtClaims() map[string]any {
+func (f *fakeVaultServer) jwtClaims() map[string]any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.claims
 }
 
-func writeVaultJSON(w http.ResponseWriter, body any) {
+func writeFakeVaultServerJSON(w http.ResponseWriter, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-func writeVaultError(w http.ResponseWriter, status int, msg string) {
+func writeFakeVaultServerError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"errors": []string{msg}})
@@ -278,13 +301,13 @@ func (f *secretResolveFixture) resolve(t *testing.T, ctx context.Context, names 
 type vaultFixture struct {
 	*secretResolveFixture
 	vr *vaultRuntime
-	fv *fakeVault
+	fv *fakeVaultServer
 }
 
 func newVaultFixture(t *testing.T, set []string) *vaultFixture {
 	t.Helper()
 	base := newSecretResolveFixture(t, set)
-	fv := newFakeVault(t)
+	fv := newFakeVaultServer(t)
 	signer := newVaultSigner(t)
 	client, err := vault.New(vault.Config{
 		Addr:       fv.server.URL,
@@ -694,7 +717,7 @@ func TestSecretVaultListStopsMarkingConfiguredVault(t *testing.T) {
 	c.Require().Len(infos, 1, "one definition")
 	c.True(infos[0].Vault, "an unconfigured Vault definition is marked")
 
-	fv := newFakeVault(t)
+	fv := newFakeVaultServer(t)
 	client, err := vault.New(vault.Config{Addr: fv.server.URL, AuthMount: "jwt", Role: "rafiki", HTTPClient: fv.client()})
 	c.Require().NoError(err, "vault.New")
 	f.attachVault(t, client, newVaultSigner(t))
@@ -802,6 +825,77 @@ func TestSecretVaultExpiredTokenLogsInAgain(t *testing.T) {
 	c.Require().NoError(err, "read the replaced token")
 	c.True(ok, "the fresh token is live")
 	c.Eq("vault-token-1", token, "the login's token is what was stored")
+}
+
+// TestSecretVaultClearRevokedTokenResumes pins the resume exception end to end:
+// without the clear a revoked child stays refused; after it the next resolve
+// logs in again and stores a new token.
+func TestSecretVaultClearRevokedTokenResumes(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	f := newVaultFixture(t, []string{"all"})
+	f.putVaultDef(t, "app", "secret/data/app", 0, false,
+		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+	f.fv.setKV("secret/data/app", map[string]any{"password": "pg-secret-value"})
+	f.resolve(t, ctx, "app")
+	c.Require().NoError(f.vr.store.MarkTokenRevoked(ctx, "c_child"), "revoke the child's token")
+
+	_, _, _, err := f.r.Resolve(ctx, "", []string{"app"})
+	c.Require().Error(err, "without the clear the resolve stays refused")
+	c.Eq(`secret "app": Vault token is revoked for this child`, err.Error(), "the refusal text")
+
+	c.Require().NoError(f.vr.ClearRevokedToken(ctx, "c_child"), "ClearRevokedToken")
+	env, _ := f.resolve(t, ctx, "app")
+	c.Eq("pg-secret-value", env["PGPASSWORD"], "the resumed child resolves again")
+
+	_, token, _, ok, err := f.vr.store.Token(ctx, "c_child")
+	c.Require().NoError(err, "read the resumed token")
+	c.True(ok, "a new token is live after the resume")
+	c.NotEq("vault-token-1", token, "the resumed token is a fresh login, not the tombstone")
+}
+
+// TestSecretVaultRefusedLoginIsRevoked pins the orphan rule: the login token
+// minted for a revoked child never reaches a row, so it is revoked rather than
+// left to live out its TTL.
+func TestSecretVaultRefusedLoginIsRevoked(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	f := newVaultFixture(t, []string{"all"})
+	f.putVaultDef(t, "app", "secret/data/app", 0, false,
+		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+	f.fv.setKV("secret/data/app", map[string]any{"password": "pg-secret-value"})
+	f.resolve(t, ctx, "app")
+	c.Require().NoError(f.vr.store.MarkTokenRevoked(ctx, "c_child"), "revoke the child's token")
+
+	_, _, _, err := f.r.Resolve(ctx, "", []string{"app"})
+	c.Require().Error(err, "the resolve is refused")
+	c.Eq(1, f.fv.revokeSelfCount(), "the login token that could not be stored is revoked")
+	c.Eq(2, f.fv.loginCount(), "the refusal happened after a login attempt")
+}
+
+// TestSecretVaultRefusedLoginRevokeFailureIsLogged pins the best-effort branch:
+// a failed revoke is logged without the token and does not change the refusal.
+func TestSecretVaultRefusedLoginRevokeFailureIsLogged(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	f := newVaultFixture(t, []string{"all"})
+	f.putVaultDef(t, "app", "secret/data/app", 0, false,
+		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+	f.fv.setKV("secret/data/app", map[string]any{"password": "pg-secret-value"})
+	f.resolve(t, ctx, "app")
+	c.Require().NoError(f.vr.store.MarkTokenRevoked(ctx, "c_child"), "revoke the child's token")
+	f.fv.setRevokeSelfStatus(http.StatusInternalServerError)
+
+	var logged bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	_, _, _, err := f.r.Resolve(ctx, "", []string{"app"})
+	c.Require().Error(err, "the resolve is still refused when the revoke fails")
+	c.Eq(`secret "app": Vault token is revoked for this child`, err.Error(), "the refusal text is unchanged")
+	c.StrContains(logged.String(), "could not be revoked", "the failure is logged")
+	c.NotStrContains(logged.String(), "vault-token", "the log carries no token")
 }
 
 // TestSecretVaultConcurrentResolvesShareOneLease pins the (child, definition)

@@ -222,6 +222,30 @@ func (s *Store) MarkTokenRevoked(ctx context.Context, childID string) error {
 	return nil
 }
 
+// ClearTokenRevocation reopens a revoked child's token row for the RESUME
+// transition, and for nothing else: a resumed child is a new use of the owner's
+// secrets, so its next resolve logs in with a fresh token.
+//
+// A revoke emptied the row's ciphertext, so the row must never read back as
+// live. Clearing revoked_at alone would expose empty sealed bytes to Token
+// (which opens what it finds and reports an error), so the same statement stamps
+// expires_at to now: the row reads as expired, Token misses, and the next
+// PutToken (allowed once revoked_at is NULL) replaces it. No ciphertext is read
+// or written, which is why this needs no sealing box. A row that does not exist
+// is a no-op.
+func (s *Store) ClearTokenRevocation(ctx context.Context, childID string) error {
+	if childID == "" {
+		return errors.New("vaultdb: child id is required")
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE conversations.vault_token
+		SET revoked_at = NULL, expires_at = now()
+		WHERE child_id = $1`, childID); err != nil {
+		return fmt.Errorf("vaultdb: clear token revocation: %w", err)
+	}
+	return nil
+}
+
 // LiveTokens returns every unrevoked, unexpired child token.
 func (s *Store) LiveTokens(ctx context.Context) ([]TokenRow, error) {
 	if s.box == nil {

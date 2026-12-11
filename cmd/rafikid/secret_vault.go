@@ -137,11 +137,41 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 	}
 	if err := v.store.PutToken(ctx, id.Owner, id.ChildID, tok.Accessor, tok.Value, time.Now().Add(tok.TTL)); err != nil {
 		if errors.Is(err, vaultdb.ErrTokenRevoked) {
+			// The row is a tombstone, so the login token just minted has no row
+			// that can ever use it. Revoke it rather than leaving a live
+			// credential behind for the rest of its TTL.
+			v.revokeOrphanedLogin(tok.Value, id.ChildID)
 			return "", errors.New("Vault token is revoked for this child")
 		}
 		return "", err
 	}
 	return tok.Value, nil
+}
+
+// vaultOrphanRevokeTimeout bounds the detached context a refused login's token
+// is revoked on. The resolve that minted it may already be canceled, so the
+// revocation cannot ride the caller's context.
+const vaultOrphanRevokeTimeout = 10 * time.Second
+
+// revokeOrphanedLogin revokes a login token that could not be stored, best
+// effort: a failure is logged (never with the token) and does not change the
+// refusal the caller sees.
+func (v *vaultRuntime) revokeOrphanedLogin(token, childID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), vaultOrphanRevokeTimeout)
+	defer cancel()
+	if err := v.client.RevokeSelf(ctx, token); err != nil {
+		slog.Warn("vault: a login token for a revoked child could not be revoked; it stays valid until it expires",
+			"child", childID, "error", err)
+	}
+}
+
+// ClearRevokedToken reopens a revoked child's token row so the next resolve logs
+// in again. It is the RESUME-only exception to "a revoke is final": a resumed
+// child is a new use of the owner's secrets, and Task 3.1 calls this on every
+// resume path, with a 10 s context, before the child runs. Nothing else may
+// call it.
+func (v *vaultRuntime) ClearRevokedToken(ctx context.Context, childID string) error {
+	return v.store.ClearTokenRevocation(ctx, childID)
 }
 
 // resolve returns one Vault definition's env values for a child.
