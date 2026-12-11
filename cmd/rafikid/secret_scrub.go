@@ -4,8 +4,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
@@ -21,6 +23,12 @@ import (
 // reach this process's memory, so its write shows up on the next expiry.
 const secretScrubTTL = 30 * time.Second
 
+// secretScrubDegradedTTL is how long a scrubber built from an INCOMPLETE source
+// result is trusted. A source error means at least one value could not be read,
+// so the build is retried sooner than the full TTL: the good values are hidden
+// in the meantime, and the next good build replaces the entry within seconds.
+const secretScrubDegradedTTL = 5 * time.Second
+
 // secretScrubBuildTimeout bounds one rebuild. A source that hangs must not
 // hold a tool result: the caller keeps the previous scrubber and the failure is
 // logged, so a slow database costs a stale scrubber, never a wedged call.
@@ -31,32 +39,60 @@ const secretScrubBuildTimeout = 5 * time.Second
 // daemon with no secret store.
 func identityScrub(s string) string { return s }
 
-// executorScrubber is the slice of the executor pool a raw ConnectClientFor
-// caller needs to scrub what it read. *execpool.Pool satisfies it directly.
-type executorScrubber interface {
+// scrubberPool is the executor pool a raw ConnectClientFor caller needs: the
+// client it dials with plus the scrubber for that client's owner.
+// *execpool.Pool satisfies it, pinned below.
+//
+// The raw callers hold the older pymodulePool interface, which predates the
+// scrubber seam, so the assertion is runtime. Widening pymodulePool would force
+// every fake to grow a method for a capability only two of its users need, and
+// those fakes live outside this change. A pool that does NOT satisfy this is a
+// miswiring, and scrubForPool says so loudly rather than reading unscrubbed
+// output in silence.
+type scrubberPool interface {
+	pymodulePool
 	ScrubFor(executorID string) func(string) string
 }
 
 // scrubForPool returns the scrub function for executorID's owner through a pool
 // that can provide one.
-//
-// The raw callers hold the pymodulePool interface, which predates the scrubber
-// seam, so this is a runtime assertion rather than a method on that interface:
-// widening pymodulePool would force every existing fake to grow a method for a
-// capability only two of its users need. The compile-time assertion below is
-// what keeps the production pool, *execpool.Pool, from silently falling out of
-// the assertion.
 func scrubForPool(pool pymodulePool, executorID string) func(string) string {
 	if pool == nil {
 		return identityScrub
 	}
-	if s, ok := pool.(executorScrubber); ok {
-		return s.ScrubFor(executorID)
+	s, ok := pool.(scrubberPool)
+	if !ok {
+		warnUnscrubbablePool(pool)
+		return identityScrub
 	}
-	return identityScrub
+	return s.ScrubFor(executorID)
 }
 
-var _ executorScrubber = (*execpool.Pool)(nil)
+// warnUnscrubbablePool reports a pool that cannot scrub, once per pool TYPE.
+// Every call would flood the log for a fake exercised by dozens of tests, and
+// silence would hide the one thing this seam exists to prevent: a raw caller
+// reading an executor's output with no scrubber in the path. The production
+// pool is a compile-time assertion, so the only way to reach this is a wiring
+// change or a test double.
+func warnUnscrubbablePool(pool pymodulePool) {
+	kind := fmt.Sprintf("%T", pool)
+	unscrubbablePoolOnce.Lock()
+	_, seen := unscrubbablePoolSeen[kind]
+	unscrubbablePoolSeen[kind] = struct{}{}
+	unscrubbablePoolOnce.Unlock()
+	if seen {
+		return
+	}
+	slog.Warn("secret scrub: the executor pool cannot scrub; raw tool output is unscrubbed",
+		"pool", kind)
+}
+
+var (
+	unscrubbablePoolOnce sync.Mutex
+	unscrubbablePoolSeen = make(map[string]struct{})
+)
+
+var _ scrubberPool = (*execpool.Pool)(nil)
 
 // scrubOwner returns the function that hides owner's secret values in text
 // before the daemon hands it to a model, stores it, or logs it.
@@ -105,9 +141,9 @@ func (c *Controller) scrubOwnerFunc(owner string) func(string) string {
 // scrubberForOwner returns owner's cached scrubber, rebuilding it when the
 // entry is older than secretScrubTTL or was invalidated by a write.
 //
-// A nil return means "nothing to hide", either because no source has values for
-// this owner or because no source is registered at all; both are cached, so a
-// daemon without secrets does not re-read anything on every tool result.
+// A nil return means "nothing to hide": no source has a readable value for this
+// owner, or no source is registered at all. Both are cached, so a daemon without
+// secrets does not re-read anything on every tool result.
 func (c *Controller) scrubberForOwner(owner string) *scrub.Scrubber {
 	if owner == "" {
 		return nil
@@ -122,29 +158,16 @@ func (c *Controller) scrubberForOwner(owner string) *scrub.Scrubber {
 	c.secrets.scrubMu.Unlock()
 
 	built, err := c.buildOwnerScrubber(owner)
+	// A build with a source error is INCOMPLETE, not empty: it carries every
+	// value the sources could read, and it is cached for the short TTL so a
+	// later good build replaces it. Backdating the stamp is what makes the
+	// freshness test above expire it early; the entry has no TTL field of its
+	// own.
+	builtAt := now
 	if err != nil {
-		// A failed rebuild keeps the PREVIOUS scrubber rather than failing open:
-		// it still hides every value it knew, and the error names the owner so
-		// the gap is visible. Only an owner with no previous entry gets nil,
-		// because there is nothing left to answer with.
-		slog.Error("secret scrub: could not read the owner's scrub set; keeping the previous scrubber",
+		builtAt = now.Add(secretScrubDegradedTTL - secretScrubTTL)
+		slog.Error("secret scrub: the owner's scrub set is incomplete; scrubbing what could be read",
 			"owner", owner, "error", err)
-		c.secrets.scrubMu.Lock()
-		defer c.secrets.scrubMu.Unlock()
-		cur, ok := c.secrets.scrubbers[owner]
-		if !ok {
-			return nil
-		}
-		// Stamp the failure like a successful build, so a source that stays
-		// broken is logged once per TTL rather than once per tool result. A
-		// write that invalidated the entry during this build is left stale
-		// instead: that signal means the set changed, and the next call retries
-		// rather than waiting out the TTL with the new value unhidden.
-		if cur.builtAt.Equal(entry.builtAt) {
-			cur.builtAt = now
-			c.secrets.scrubbers[owner] = cur
-		}
-		return cur.scrubber
 	}
 
 	c.secrets.scrubMu.Lock()
@@ -153,19 +176,33 @@ func (c *Controller) scrubberForOwner(owner string) *scrub.Scrubber {
 		// A write invalidated the entry while this build ran, so the values it
 		// read may predate that write. Answer this call from what was built and
 		// install nothing: the entry stays stale, and the next call rebuilds.
-		return built
+		if built != nil {
+			return built
+		}
+		return cur.scrubber
+	}
+	if built == nil && err != nil && had {
+		// Not one value could be read. Keep the previous scrubber rather than
+		// fail open, and retry after the short TTL.
+		entry.builtAt = builtAt
+		c.secrets.scrubbers[owner] = entry
+		return entry.scrubber
 	}
 	if c.secrets.scrubbers == nil {
 		c.secrets.scrubbers = make(map[string]secretScrubEntry)
 	}
-	c.secrets.scrubbers[owner] = secretScrubEntry{scrubber: built, builtAt: now}
+	c.secrets.scrubbers[owner] = secretScrubEntry{scrubber: built, builtAt: builtAt}
 	return built
 }
 
 // buildOwnerScrubber composes every registered source's values for owner into
-// one automaton. Any source error fails the whole build: a partial set would
-// silently drop the values of whichever source failed, so the caller keeps the
-// previous scrubber instead.
+// one automaton.
+//
+// A source can return the values it COULD read together with an error: the
+// sealed store answers with every row it decrypted plus a joined error for the
+// rows it could not. Those values are kept and the error is reported alongside,
+// because dropping them would turn one undecryptable row into "this owner is
+// never scrubbed" for as long as that row exists.
 func (c *Controller) buildOwnerScrubber(owner string) (*scrub.Scrubber, error) {
 	// Sources are appended once, by SetSecretStore during startup, before the
 	// daemon serves a tool call; there is nothing to lock against here.
@@ -175,17 +212,20 @@ func (c *Controller) buildOwnerScrubber(owner string) (*scrub.Scrubber, error) {
 	}
 	ctx, cancel := context.WithTimeout(c.controlContext(), secretScrubBuildTimeout)
 	defer cancel()
-	var values []scrub.Value
+	var (
+		values   []scrub.Value
+		failures []error
+	)
 	for _, src := range sources {
 		got, err := src.ScrubValues(ctx, owner)
 		if err != nil {
-			return nil, fmt.Errorf("scrub source: %w", err)
+			failures = append(failures, fmt.Errorf("scrub source: %w", err))
 		}
 		for _, v := range got {
 			values = append(values, scrub.Value{Name: v.Name, Field: v.Field, Value: v.Value})
 		}
 	}
-	return scrub.New(values), nil
+	return scrub.New(values), errors.Join(failures...)
 }
 
 // invalidateOwnerScrubber marks owner's cached scrubber stale, so the next call

@@ -127,9 +127,52 @@ func TestSecretScrubRebuildsAfterAWrite(t *testing.T) {
 		"another owner's scrubber is untouched")
 }
 
-// A source error must keep the previous scrubber (never fail open) and log the
-// owner; an owner with no previous scrubber gets identity, because there is
-// nothing left to answer with.
+// A source that returns values WITH an error still contributes them: one
+// undecryptable row must not switch scrubbing off for the whole owner. The error
+// is logged, and the entry is stamped for the SHORT TTL so a later good build
+// replaces it quickly.
+func TestSecretScrubBuildsFromPartialValues(t *testing.T) {
+	c := newScrubTestController()
+	src := &fakeScrubSource{
+		values: []secrets.ScrubValue{scrubValue()},
+		err:    errors.New("1 sealed value(s) could not be decrypted"),
+	}
+	c.secrets.scrubSources = []secrets.ScrubSource{src}
+	var logged bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	ck := assert.NewAborting(t)
+
+	ck.Eq("x [secret:github.token] y", c.scrubOwner("u1")("x "+scrubSecret+" y"),
+		"a source error must not discard the values it did return")
+	ck.True(strings.Contains(logged.String(), "u1"), "the error log names the owner: %s", logged.String())
+	ck.True(strings.Contains(logged.String(), "incomplete"), "the log says the set is incomplete: %s", logged.String())
+
+	c.secrets.scrubMu.Lock()
+	entry, ok := c.secrets.scrubbers["u1"]
+	c.secrets.scrubMu.Unlock()
+	ck.True(ok, "the partial build is cached, not rebuilt per call")
+	remaining := time.Until(entry.builtAt.Add(secretScrubTTL))
+	ck.True(remaining > 0 && remaining <= secretScrubDegradedTTL+time.Second,
+		"a degraded entry expires after the short TTL (%v), got %v", secretScrubDegradedTTL, remaining)
+
+	// A later good build replaces it: simulate the short TTL elapsing, then let
+	// the source answer cleanly with one more value.
+	src.set(scrubValue(), secrets.ScrubValue{Name: "staging", Field: "password", Value: []byte("other-secret-456")})
+	src.fail(nil)
+	c.secrets.scrubMu.Lock()
+	entry.builtAt = entry.builtAt.Add(-secretScrubDegradedTTL)
+	c.secrets.scrubbers["u1"] = entry
+	c.secrets.scrubMu.Unlock()
+
+	ck.Eq("x [secret:staging.password] y", c.scrubOwner("u1")("x other-secret-456 y"),
+		"the next good build replaces the degraded one")
+}
+
+// A source that returns NOTHING with its error must keep the previous scrubber
+// (never fail open) and log the owner; an owner with no previous scrubber gets
+// identity, because there is nothing left to answer with.
 func TestSecretScrubKeepsThePreviousScrubberOnSourceError(t *testing.T) {
 	c := newScrubTestController()
 	src := &fakeScrubSource{values: []secrets.ScrubValue{scrubValue()}}
@@ -142,18 +185,20 @@ func TestSecretScrubKeepsThePreviousScrubberOnSourceError(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
+	// Every row fails: no values come back at all.
+	src.set()
 	src.fail(errors.New("sealed value cannot be decrypted"))
 	c.invalidateOwnerScrubber("u1")
 	ck.Eq("x [secret:github.token] y", c.scrubOwner("u1")("x "+scrubSecret+" y"),
-		"a failed rebuild keeps the previous scrubber")
+		"a rebuild that read nothing keeps the previous scrubber")
 	ck.True(strings.Contains(logged.String(), "u1"), "the error log names the owner: %s", logged.String())
 
 	ck.Eq("x "+scrubSecret+" y", c.scrubOwner("u2")("x "+scrubSecret+" y"),
 		"an owner with no previous scrubber gets identity, never a panic")
 }
 
-// A failed rebuild is logged once per TTL, not once per tool result, and the
-// next call after the stamp retries.
+// A degraded build is cached for the short TTL, so a source that stays broken is
+// logged once per retry window rather than once per tool result.
 func TestSecretScrubStampsAFailedRebuild(t *testing.T) {
 	c := newScrubTestController()
 	src := &fakeScrubSource{values: []secrets.ScrubValue{scrubValue()}}
@@ -167,7 +212,7 @@ func TestSecretScrubStampsAFailedRebuild(t *testing.T) {
 	for range 3 {
 		c.scrubOwner("u1")("x " + scrubSecret + " y")
 	}
-	ck.Eq(before+1, src.count(), "one rebuild attempt per TTL while the source fails")
+	ck.Eq(before+1, src.count(), "one rebuild attempt per retry window while the source fails")
 }
 
 // The TTL is the backstop for a write made by another daemon, which cannot
@@ -326,4 +371,38 @@ func TestSecretScrubSendStepOutput(t *testing.T) {
 	}).executeSteps(t.Context(), []ssStepPlan{plan})
 	ck.NoError(err, "executeSteps without a scrubber seam")
 	ck.True(strings.Contains(raw, scrubSecret), "a pool without ScrubFor gets identity, not a panic")
+}
+
+// unscrubbablePool is a pymodulePool with no ScrubFor: the miswiring the loud
+// fallback exists for.
+type unscrubbablePool struct {
+	client executorpbconnect.ExecutorServiceClient
+}
+
+func (p unscrubbablePool) Live() []execpool.LiveExecutor { return nil }
+
+func (p unscrubbablePool) ConnectClientFor(string) (executorpbconnect.ExecutorServiceClient, error) {
+	return p.client, nil
+}
+
+// TestSecretScrubUnscrubbablePoolWarns pins the fallback: a pool that cannot
+// scrub yields identity, but it says so once per pool type instead of reading
+// output unscrubbed in silence.
+func TestSecretScrubUnscrubbablePoolWarns(t *testing.T) {
+	// The warning is once per type for the life of the process; clear this
+	// test's type so a repeated run (-count=2) asserts it again.
+	unscrubbablePoolOnce.Lock()
+	delete(unscrubbablePoolSeen, "main.unscrubbablePool")
+	unscrubbablePoolOnce.Unlock()
+
+	var logged bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	ck := assert.NewAborting(t)
+
+	scrub := scrubForPool(unscrubbablePool{}, "e1")
+	ck.Eq(scrubSecret, scrub(scrubSecret), "a pool without the seam gets identity")
+	ck.True(strings.Contains(logged.String(), "cannot scrub"), "the fallback is logged: %s", logged.String())
+	ck.True(strings.Contains(logged.String(), "unscrubbablePool"), "the warning names the pool type: %s", logged.String())
 }
