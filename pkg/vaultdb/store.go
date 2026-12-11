@@ -230,9 +230,10 @@ func (s *Store) MarkTokenRevoked(ctx context.Context, childID string) error {
 // live. Clearing revoked_at alone would expose empty sealed bytes to Token
 // (which opens what it finds and reports an error), so the same statement stamps
 // expires_at to now: the row reads as expired, Token misses, and the next
-// PutToken (allowed once revoked_at is NULL) replaces it. No ciphertext is read
-// or written, which is why this needs no sealing box. A row that does not exist
-// is a no-op.
+// PutToken (allowed once revoked_at is NULL) replaces it. The update is limited
+// to a REVOKED row, so a resume of a child whose token is still live cannot
+// expire that token. No ciphertext is read or written, which is why this needs
+// no sealing box. A row that does not exist, or is not revoked, is a no-op.
 func (s *Store) ClearTokenRevocation(ctx context.Context, childID string) error {
 	if childID == "" {
 		return errors.New("vaultdb: child id is required")
@@ -240,7 +241,7 @@ func (s *Store) ClearTokenRevocation(ctx context.Context, childID string) error 
 	if _, err := s.pool.Exec(ctx, `
 		UPDATE conversations.vault_token
 		SET revoked_at = NULL, expires_at = now()
-		WHERE child_id = $1`, childID); err != nil {
+		WHERE child_id = $1 AND revoked_at IS NOT NULL`, childID); err != nil {
 		return fmt.Errorf("vaultdb: clear token revocation: %w", err)
 	}
 	return nil

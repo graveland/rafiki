@@ -828,8 +828,9 @@ func TestSecretVaultExpiredTokenLogsInAgain(t *testing.T) {
 }
 
 // TestSecretVaultClearRevokedTokenResumes pins the resume exception end to end:
-// without the clear a revoked child stays refused; after it the next resolve
-// logs in again and stores a new token.
+// a clear of a LIVE token changes nothing, and without a clear a revoked child
+// stays refused; after a clear of the revoked row the next resolve logs in again
+// and stores a new token.
 func TestSecretVaultClearRevokedTokenResumes(t *testing.T) {
 	c := assert.NewAborting(t)
 	ctx := context.Background()
@@ -838,9 +839,22 @@ func TestSecretVaultClearRevokedTokenResumes(t *testing.T) {
 		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
 	f.fv.setKV("secret/data/app", map[string]any{"password": "pg-secret-value"})
 	f.resolve(t, ctx, "app")
+
+	// A resume of a child whose token is still live must not expire it.
+	_, liveToken, _, liveOK, err := f.vr.store.Token(ctx, "c_child")
+	c.Require().NoError(err, "read the live token")
+	c.Require().True(liveOK, "the first resolve stored a live token")
+	c.Require().NoError(f.vr.ClearRevokedToken(ctx, "c_child"), "ClearRevokedToken on the live row")
+	_, sameToken, _, stillLive, err := f.vr.store.Token(ctx, "c_child")
+	c.Require().NoError(err, "read the token after the live clear")
+	c.True(stillLive, "a live token stays live through a resume")
+	c.Eq(liveToken, sameToken, "a live token keeps its value")
+	f.resolve(t, ctx, "app")
+	c.Eq(1, f.fv.loginCount(), "a live token is reused, not re-minted, after a resume")
+
 	c.Require().NoError(f.vr.store.MarkTokenRevoked(ctx, "c_child"), "revoke the child's token")
 
-	_, _, _, err := f.r.Resolve(ctx, "", []string{"app"})
+	_, _, _, err = f.r.Resolve(ctx, "", []string{"app"})
 	c.Require().Error(err, "without the clear the resolve stays refused")
 	c.Eq(`secret "app": Vault token is revoked for this child`, err.Error(), "the refusal text")
 

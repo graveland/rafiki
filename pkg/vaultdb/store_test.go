@@ -192,7 +192,8 @@ func TestVaultDBPutTokenNeverRevivesARevokedRow(t *testing.T) {
 }
 
 // TestVaultDBClearTokenRevocationReopensTheRow pins the resume transition: the
-// clear makes the row non-live without exposing the emptied ciphertext (Token
+// clear touches only a REVOKED row (a live token keeps its value and expiry), it
+// makes the revoked row non-live without exposing the emptied ciphertext (Token
 // misses instead of trying to open it), the next PutToken is allowed, and an
 // absent child is a no-op.
 func TestVaultDBClearTokenRevocationReopensTheRow(t *testing.T) {
@@ -202,14 +203,23 @@ func TestVaultDBClearTokenRevocationReopensTheRow(t *testing.T) {
 	st := vaultdb.New(pool, newBox(t, 0x54))
 	owner := uniqueOwner(t, pool)
 	child := newChildID()
-	expires := time.Now().Add(time.Hour)
+	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Microsecond)
 
 	c.Require().NoError(st.PutToken(ctx, owner, child, "acc-1", "first-token", expires), "PutToken")
+
+	// A resume call on a live row must not expire it.
+	c.Require().NoError(st.ClearTokenRevocation(ctx, child), "ClearTokenRevocation on a live row")
+	_, liveToken, liveExpires, ok, err := st.Token(ctx, child)
+	c.Require().NoError(err, "Token after clearing a live row")
+	c.True(ok, "a live token stays live")
+	c.Eq("first-token", liveToken, "a live token keeps its value")
+	c.True(liveExpires.Equal(expires), "a live token keeps its expiry: got %s want %s", liveExpires, expires)
+
 	c.Require().NoError(st.MarkTokenRevoked(ctx, child), "MarkTokenRevoked")
 	c.Require().NoError(st.ClearTokenRevocation(ctx, child), "ClearTokenRevocation")
 
 	// The row is open for a new token, not live with an emptied ciphertext.
-	_, _, _, ok, err := st.Token(ctx, child)
+	_, _, _, ok, err = st.Token(ctx, child)
 	c.Require().NoError(err, "Token must not try to open the emptied ciphertext")
 	c.False(ok, "a cleared row is not live")
 
