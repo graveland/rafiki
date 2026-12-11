@@ -34,6 +34,7 @@ type File struct {
 	Pymodule      PymoduleConfig        `toml:"pymodule"`
 	Conversations ConversationsConfig   `toml:"conversations"`
 	Providers     ProvidersConfig       `toml:"providers"`
+	Vault         VaultConfig           `toml:"vault"`
 }
 
 type DatabaseConfig struct {
@@ -149,6 +150,15 @@ type ConversationsConfig struct {
 
 type ProvidersConfig struct {
 	ChatGPTClientVersion *string `toml:"chatgpt_client_version"`
+}
+
+type VaultConfig struct {
+	Addr      *string `toml:"addr"`
+	AuthMount *string `toml:"auth_mount"`
+	Role      *string `toml:"role"`
+	Audience  *string `toml:"audience"`
+	Issuer    *string `toml:"issuer"`
+	CACert    *string `toml:"ca_cert"`
 }
 
 // Validate checks the database configuration and compiles the MCP OAuth policy.

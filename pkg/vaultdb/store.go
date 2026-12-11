@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package vaultdb is the Postgres store for Vault state: a child's sealed
+// Vault token and the sealed env->value sets a call resolved.
+//
+// It is daemon-only, like pkg/secretsdb: it owns a pool and seals with
+// RAFIKI_SECRETS_KEY (pkg/secretbox). Every ciphertext is bound by associated
+// data to the row that holds it, so a blob copied to another owner, child or
+// resolution fails to open instead of yielding someone else's value.
+//
+// A resolution row is the scrubber's memory of what a call exposed: the
+// daemon writes the sealed values BEFORE it returns the environment, so no
+// output can carry a value the scrubber has not learned yet.
+package vaultdb
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"go.graveland.dev/rafiki/pkg/secretbox"
+	"go.graveland.dev/rafiki/pkg/secrets"
+)
+
+// ErrNoKey says the daemon holds no RAFIKI_SECRETS_KEY, so nothing can be
+// sealed or opened. Vault stays disabled in that state.
+var ErrNoKey = errors.New("vaultdb: sealing requires RAFIKI_SECRETS_KEY")
+
+// Store is the Postgres-backed Vault store.
+type Store struct {
+	pool *pgxpool.Pool
+	box  *secretbox.Box
+}
+
+var _ secrets.ScrubSource = (*Store)(nil)
+
+// New creates a Store over pool. A nil box is allowed: every method then
+// returns ErrNoKey, which is what a daemon without a key must do rather than
+// storing a plaintext credential.
+func New(pool *pgxpool.Pool, box *secretbox.Box) *Store {
+	if pool == nil {
+		panic("vaultdb: nil pool")
+	}
+	return &Store{pool: pool, box: box}
+}
+
+// tokenAAD binds a sealed token to its owner and child id. It is the ONE place
+// the shape is built, used by both seal and open.
+func tokenAAD(owner, childID string) []byte {
+	return []byte(strings.ToLower(owner) + "|vault-token|" + childID)
+}
+
+// resolutionAAD binds a sealed env->value set to its owner and row id.
+func resolutionAAD(owner, id string) []byte {
+	return []byte(strings.ToLower(owner) + "|vault-resolution|" + id)
+}
+
+// encodeValues renders a value set for sealing and hashing. encoding/json
+// writes map keys in sorted order, so the digest of one set is stable; values
+// are []byte and therefore base64 in the JSON, which is fine for a digest.
+func encodeValues(values map[string][]byte) ([]byte, error) {
+	if values == nil {
+		values = map[string][]byte{}
+	}
+	return json.Marshal(values)
+}
+
+// digestOf is the sha256 hex of an encoded value set.
+func digestOf(encoded []byte) string {
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
+
+// TokenRow is one live child token. The token itself is not here: open it
+// with Token.
+type TokenRow struct {
+	ChildID   string
+	Owner     string
+	ExpiresAt time.Time
+}
+
+// LeaseRow is one live dynamic resolution, which is one Vault lease when
+// LeaseID is non-empty.
+type LeaseRow struct {
+	ID           string
+	ChildID      string
+	Owner        string
+	DefinitionID string
+	Version      int64
+	LeaseID      string
+	LeaseExpires *time.Time
+}
+
+// PutToken seals token and stores it as the child's live token, replacing any
+// previous row and clearing its revocation. accessor is Vault's token accessor,
+// for a revoke that no longer has the token.
+func (s *Store) PutToken(ctx context.Context, owner, childID, accessor, token string, expiresAt time.Time) error {
+	if s.box == nil {
+		return ErrNoKey
+	}
+	if owner == "" || childID == "" {
+		return errors.New("vaultdb: owner and child id are required")
+	}
+	sealed := s.box.Seal([]byte(token), tokenAAD(owner, childID))
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO conversations.vault_token
+			(child_id, owner, accessor, key_id, sealed, expires_at, created_at, revoked_at)
+		VALUES ($1, $2, $3, $4, $5, $6, now(), NULL)
+		ON CONFLICT (child_id) DO UPDATE SET
+			owner = EXCLUDED.owner, accessor = EXCLUDED.accessor,
+			key_id = EXCLUDED.key_id, sealed = EXCLUDED.sealed,
+			expires_at = EXCLUDED.expires_at, created_at = now(), revoked_at = NULL`,
+		childID, owner, accessor, s.box.KeyID(), sealed, expiresAt); err != nil {
+		return fmt.Errorf("vaultdb: store token: %w", err)
+	}
+	return nil
+}
+
+// Token opens the child's live token. A revoked or expired row is ok=false; a
+// row that cannot be opened is an error, so a rotated key reads as a broken
+// token rather than a missing one.
+func (s *Store) Token(ctx context.Context, childID string) (owner, token string, expiresAt time.Time, ok bool, err error) {
+	if s.box == nil {
+		return "", "", time.Time{}, false, ErrNoKey
+	}
+	var (
+		keyID  string
+		sealed []byte
+	)
+	err = s.pool.QueryRow(ctx, `
+		SELECT owner, key_id, sealed, expires_at
+		FROM conversations.vault_token
+		WHERE child_id = $1 AND revoked_at IS NULL AND expires_at > now()`, childID).
+		Scan(&owner, &keyID, &sealed, &expiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", time.Time{}, false, nil
+	}
+	if err != nil {
+		return "", "", time.Time{}, false, fmt.Errorf("vaultdb: read token: %w", err)
+	}
+	plaintext, err := s.box.Open(keyID, sealed, tokenAAD(owner, childID))
+	if err != nil {
+		return "", "", time.Time{}, false, fmt.Errorf("vaultdb: open token for %q: %w", childID, err)
+	}
+	return owner, string(plaintext), expiresAt, true, nil
+}
+
+// TouchToken records a renewed token's new expiry. A revoked row is left
+// alone, which is the right outcome for a renew racing a revoke.
+func (s *Store) TouchToken(ctx context.Context, childID string, expiresAt time.Time) error {
+	if s.box == nil {
+		return ErrNoKey
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE conversations.vault_token SET expires_at = $2
+		WHERE child_id = $1 AND revoked_at IS NULL`, childID, expiresAt); err != nil {
+		return fmt.Errorf("vaultdb: touch token: %w", err)
+	}
+	return nil
+}
+
+// MarkTokenRevoked revokes the child's token and ends every live resolution of
+// that child in one transaction. The sealed bytes are emptied or nulled so
+// nothing can be read back after the revoke. Static rows are owner-scoped and
+// belong to no child, so they stay.
+func (s *Store) MarkTokenRevoked(ctx context.Context, childID string) error {
+	if s.box == nil {
+		return ErrNoKey
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("vaultdb: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE conversations.vault_token
+		SET revoked_at = COALESCE(revoked_at, now()), sealed = ''::bytea
+		WHERE child_id = $1`, childID); err != nil {
+		return fmt.Errorf("vaultdb: revoke token: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE conversations.vault_resolution
+		SET ended_at = now(), sealed = NULL
+		WHERE child_id = $1 AND ended_at IS NULL`, childID); err != nil {
+		return fmt.Errorf("vaultdb: end child resolutions: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("vaultdb: commit revoke: %w", err)
+	}
+	return nil
+}
+
+// LiveTokens returns every unrevoked, unexpired child token.
+func (s *Store) LiveTokens(ctx context.Context) ([]TokenRow, error) {
+	if s.box == nil {
+		return nil, ErrNoKey
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT child_id, owner, expires_at
+		FROM conversations.vault_token
+		WHERE revoked_at IS NULL AND expires_at > now()
+		ORDER BY child_id`)
+	if err != nil {
+		return nil, fmt.Errorf("vaultdb: list tokens: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]TokenRow, 0)
+	for rows.Next() {
+		var r TokenRow
+		if err := rows.Scan(&r.ChildID, &r.Owner, &r.ExpiresAt); err != nil {
+			return nil, fmt.Errorf("vaultdb: scan token: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("vaultdb: list tokens: %w", err)
+	}
+	return out, nil
+}
+
+// PutDynamic seals a value set this call resolved from a leased Vault secret
+// and stores it for the child and definition version. It returns the row id.
+func (s *Store) PutDynamic(ctx context.Context, owner, childID, definitionID string, version int64, leaseID string, leaseExpires time.Time, values map[string][]byte) (string, error) {
+	if s.box == nil {
+		return "", ErrNoKey
+	}
+	if owner == "" || childID == "" || definitionID == "" {
+		return "", errors.New("vaultdb: owner, child id and definition id are required")
+	}
+	encoded, err := encodeValues(values)
+	if err != nil {
+		return "", fmt.Errorf("vaultdb: encode values: %w", err)
+	}
+	id := uuid.NewString()
+	sealed := s.box.Seal(encoded, resolutionAAD(owner, id))
+	var leaseExpiry *time.Time
+	if !leaseExpires.IsZero() {
+		leaseExpiry = &leaseExpires
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO conversations.vault_resolution
+			(id, owner, child_id, definition_id, version, lease_id, lease_expires_at,
+			 digest, key_id, sealed, last_resolved_at)
+		VALUES ($1::uuid, $2, $3, $4::uuid, $5, $6, $7, $8, $9, $10, now())`,
+		id, owner, childID, definitionID, version, leaseID, leaseExpiry,
+		digestOf(encoded), s.box.KeyID(), sealed); err != nil {
+		return "", fmt.Errorf("vaultdb: store resolution: %w", err)
+	}
+	return id, nil
+}
+
+// ActiveDynamic opens the live resolution of this child for this definition
+// version. An ended row or one whose lease has expired is ok=false, so the
+// caller re-reads Vault rather than trusting a value the lease no longer
+// covers.
+func (s *Store) ActiveDynamic(ctx context.Context, childID, definitionID string, version int64) (id string, values map[string][]byte, leaseID string, ok bool, err error) {
+	if s.box == nil {
+		return "", nil, "", false, ErrNoKey
+	}
+	var (
+		owner  string
+		keyID  string
+		sealed []byte
+	)
+	err = s.pool.QueryRow(ctx, `
+		SELECT id::text, owner, key_id, sealed, lease_id
+		FROM conversations.vault_resolution
+		WHERE child_id = $1 AND definition_id = $2::uuid AND version = $3
+		  AND ended_at IS NULL
+		  AND (lease_expires_at IS NULL OR lease_expires_at > now())
+		ORDER BY last_resolved_at DESC
+		LIMIT 1`, childID, definitionID, version).
+		Scan(&id, &owner, &keyID, &sealed, &leaseID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil, "", false, nil
+	}
+	if err != nil {
+		return "", nil, "", false, fmt.Errorf("vaultdb: read resolution: %w", err)
+	}
+	plaintext, err := s.box.Open(keyID, sealed, resolutionAAD(owner, id))
+	if err != nil {
+		return "", nil, "", false, fmt.Errorf("vaultdb: open resolution %s: %w", id, err)
+	}
+	if err := json.Unmarshal(plaintext, &values); err != nil {
+		return "", nil, "", false, fmt.Errorf("vaultdb: decode resolution %s: %w", id, err)
+	}
+	return id, values, leaseID, true, nil
+}
+
+// TouchLease records a renewed lease's new expiry.
+func (s *Store) TouchLease(ctx context.Context, id string, leaseExpires time.Time) error {
+	if s.box == nil {
+		return ErrNoKey
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE conversations.vault_resolution SET lease_expires_at = $2
+		WHERE id = $1::uuid AND ended_at IS NULL`, id, leaseExpires); err != nil {
+		return fmt.Errorf("vaultdb: touch lease: %w", err)
+	}
+	return nil
+}
+
+// EndResolution ends a resolution and nulls its sealed bytes, so the row keeps
+// its history but can never yield the values again.
+func (s *Store) EndResolution(ctx context.Context, id string) error {
+	if s.box == nil {
+		return ErrNoKey
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE conversations.vault_resolution SET ended_at = now(), sealed = NULL
+		WHERE id = $1::uuid AND ended_at IS NULL`, id); err != nil {
+		return fmt.Errorf("vaultdb: end resolution: %w", err)
+	}
+	return nil
+}
+
+// LiveLeases returns every live dynamic resolution. A KV v2 read has no lease
+// and is stored static, so every row here carries a lease id.
+func (s *Store) LiveLeases(ctx context.Context) ([]LeaseRow, error) {
+	if s.box == nil {
+		return nil, ErrNoKey
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id::text, child_id, owner, definition_id::text, version, lease_id, lease_expires_at
+		FROM conversations.vault_resolution
+		WHERE child_id IS NOT NULL AND ended_at IS NULL AND lease_id <> ''
+		ORDER BY child_id, id`)
+	if err != nil {
+		return nil, fmt.Errorf("vaultdb: list leases: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]LeaseRow, 0)
+	for rows.Next() {
+		var r LeaseRow
+		if err := rows.Scan(&r.ID, &r.ChildID, &r.Owner, &r.DefinitionID, &r.Version,
+			&r.LeaseID, &r.LeaseExpires); err != nil {
+			return nil, fmt.Errorf("vaultdb: scan lease: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("vaultdb: list leases: %w", err)
+	}
+	return out, nil
+}
+
+// PutStatic seals an owner-scoped value set that has no lease. A set with the
+// digest of an already-live static row is not stored twice: the live row's
+// last_resolved_at is bumped, which is what keeps it in the scrub set while
+// the owner keeps reading it.
+func (s *Store) PutStatic(ctx context.Context, owner, definitionID string, version int64, values map[string][]byte) error {
+	if s.box == nil {
+		return ErrNoKey
+	}
+	if owner == "" || definitionID == "" {
+		return errors.New("vaultdb: owner and definition id are required")
+	}
+	encoded, err := encodeValues(values)
+	if err != nil {
+		return fmt.Errorf("vaultdb: encode values: %w", err)
+	}
+	id := uuid.NewString()
+	sealed := s.box.Seal(encoded, resolutionAAD(owner, id))
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO conversations.vault_resolution
+			(id, owner, child_id, definition_id, version, lease_id, lease_expires_at,
+			 digest, key_id, sealed, last_resolved_at)
+		VALUES ($1::uuid, $2, NULL, $3::uuid, $4, '', NULL, $5, $6, $7, now())
+		ON CONFLICT (owner, definition_id, digest)
+			WHERE child_id IS NULL AND ended_at IS NULL
+		DO UPDATE SET last_resolved_at = now()`,
+		id, owner, definitionID, version, digestOf(encoded), s.box.KeyID(), sealed); err != nil {
+		return fmt.Errorf("vaultdb: store static resolution: %w", err)
+	}
+	return nil
+}
+
+// ExpireStatic ends static rows the owner has not read since before. It
+// returns how many rows it ended, so the caller knows whether any owner's
+// scrub set shrank.
+func (s *Store) ExpireStatic(ctx context.Context, before time.Time) (int64, error) {
+	if s.box == nil {
+		return 0, ErrNoKey
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE conversations.vault_resolution
+		SET ended_at = now(), sealed = NULL
+		WHERE child_id IS NULL AND ended_at IS NULL AND last_resolved_at < $1`, before)
+	if err != nil {
+		return 0, fmt.Errorf("vaultdb: expire static resolutions: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// ScrubValues makes *Store a secrets.ScrubSource. It opens every live row of
+// the owner, static and dynamic, and reports each env the definition scrubs
+// under its definition name and env name. A tombstoned definition's live
+// values are still included: the tombstone removes the name from listing, not
+// the value from output that may already be in flight.
+//
+// A non-secret field (scrub:false, such as a username) is excluded, matching
+// the sealed source; an all-fields definition scrubs every key it exposes. A
+// row that cannot be opened is skipped and reported in a joined error beside
+// the values that did open, so one rotated key does not make the scrub set
+// empty.
+func (s *Store) ScrubValues(ctx context.Context, owner string) ([]secrets.ScrubValue, error) {
+	if s.box == nil {
+		return nil, ErrNoKey
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.id::text, r.owner, r.key_id, r.sealed, d.name, d.all_fields, d.fields
+		FROM conversations.vault_resolution r
+		JOIN conversations.secret_definition d ON d.id = r.definition_id
+		WHERE r.owner = $1 AND r.ended_at IS NULL AND r.sealed IS NOT NULL
+		ORDER BY d.name, r.id`, owner)
+	if err != nil {
+		return nil, fmt.Errorf("vaultdb: list resolutions: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]secrets.ScrubValue, 0)
+	var failures []error
+	for rows.Next() {
+		var (
+			id        string
+			rowOwner  string
+			keyID     string
+			sealed    []byte
+			name      string
+			allFields bool
+			fields    []secrets.Field
+		)
+		if err := rows.Scan(&id, &rowOwner, &keyID, &sealed, &name, &allFields, &fields); err != nil {
+			return out, fmt.Errorf("vaultdb: scan resolution: %w", err)
+		}
+		plaintext, err := s.box.Open(keyID, sealed, resolutionAAD(rowOwner, id))
+		if err != nil {
+			failures = append(failures, fmt.Errorf("resolution %s: %w", id, err))
+			continue
+		}
+		var values map[string][]byte
+		if err := json.Unmarshal(plaintext, &values); err != nil {
+			failures = append(failures, fmt.Errorf("resolution %s: decode: %w", id, err))
+			continue
+		}
+		for env, value := range values {
+			if !envScrubbed(fields, allFields, env) {
+				continue
+			}
+			out = append(out, secrets.ScrubValue{Name: name, Field: env, Value: value})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return out, fmt.Errorf("vaultdb: list resolutions: %w", err)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Field < out[j].Field
+	})
+	if len(failures) > 0 {
+		return out, fmt.Errorf("vaultdb: %d resolution(s) could not be opened: %w",
+			len(failures), errors.Join(failures...))
+	}
+	return out, nil
+}
+
+// envScrubbed reports whether env belongs to the definition's scrub set. An
+// all-fields definition exposes every returned key and scrubs all of them; a
+// declared field is scrubbed only when it says so.
+func envScrubbed(fields []secrets.Field, allFields bool, env string) bool {
+	if allFields {
+		return true
+	}
+	for _, f := range fields {
+		if f.Env == env {
+			return f.Scrub
+		}
+	}
+	return false
+}

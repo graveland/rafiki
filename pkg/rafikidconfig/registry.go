@@ -33,7 +33,7 @@ type Setting struct {
 }
 
 // Secrets are daemon variables that never appear in rafikid.toml.
-var Secrets = []string{"RAFIKI_SECRETS_KEY", "RAFIKI_TOKEN", "RAFIKI_BRAVE_API_KEY", "PGPASSWORD", "PGSSLPASSWORD"}
+var Secrets = []string{"RAFIKI_SECRETS_KEY", "RAFIKI_VAULT_JWT_KEY", "RAFIKI_TOKEN", "RAFIKI_BRAVE_API_KEY", "PGPASSWORD", "PGSSLPASSWORD"}
 
 // Registry lists env-backed settings in injection order.
 var Registry = []Setting{
@@ -90,6 +90,12 @@ var Registry = []Setting{
 	{"pymodule.python", "RAFIKI_PYMODULE_PYTHON", KindString, "python3", "Command for running Python.", renderString},
 	{"conversations.cache_bytes", "RAFIKI_CONV_CACHE_BYTES", KindInt, "268435456", "Conversation node cache budget in bytes.", renderInt},
 	{"providers.chatgpt_client_version", "RAFIKI_CHATGPT_CLIENT_VERSION", KindString, "0.165.0", "Client version sent when fetching ChatGPT model entitlements.", renderString},
+	{"vault.addr", "RAFIKI_VAULT_ADDR", KindString, "none: Vault disabled", "Vault server URL; unset disables the Vault secret source.", renderString},
+	{"vault.auth_mount", "RAFIKI_VAULT_AUTH_MOUNT", KindString, "jwt", "Mount path of Vault's JWT auth method.", renderString},
+	{"vault.role", "RAFIKI_VAULT_ROLE", KindString, "rafiki", "JWT auth role rafikid logs in with.", renderString},
+	{"vault.audience", "RAFIKI_VAULT_AUDIENCE", KindString, "rafiki", "aud claim of the JWTs rafikid signs.", renderString},
+	{"vault.issuer", "RAFIKI_VAULT_ISSUER", KindString, "rafiki", "iss claim of the JWTs rafikid signs.", renderString},
+	{"vault.ca_cert", "RAFIKI_VAULT_CACERT", KindString, "system roots", "Path to a PEM CA bundle for the Vault server.", renderString},
 }
 
 var errSkip = errors.New("setting does not inject an environment value")

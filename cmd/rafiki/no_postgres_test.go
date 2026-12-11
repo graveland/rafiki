@@ -59,6 +59,7 @@ func TestClientDoesNotLinkPostgres(t *testing.T) {
 const (
 	embedpgImportPath   = "go.graveland.dev/rafiki/pkg/embedpg"
 	secretsdbImportPath = "go.graveland.dev/rafiki/pkg/secretsdb"
+	vaultdbImportPath   = "go.graveland.dev/rafiki/pkg/vaultdb"
 )
 
 var daemonOnlyImports = []struct{ path, reason string }{
@@ -68,6 +69,8 @@ var daemonOnlyImports = []struct{ path, reason string }{
 	{secretsdbImportPath, "pkg/secretsdb owns the secrets pool and seals values with " +
 		"RAFIKI_SECRETS_KEY; the client lists and writes definitions over Control RPCs and " +
 		"never opens the store"},
+	{vaultdbImportPath, "pkg/vaultdb owns the Vault token and resolution pool and seals " +
+		"values with RAFIKI_SECRETS_KEY; the client never opens it"},
 }
 
 // TestClientDoesNotLinkOIDC pins the other half of the split: the Login flow

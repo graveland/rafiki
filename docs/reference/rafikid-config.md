@@ -248,6 +248,25 @@ size when the RAM probe fails.
 | --- | --- | --- | --- |
 | `providers.chatgpt_client_version` | `RAFIKI_CHATGPT_CLIENT_VERSION` | 0.165.0 | Client version sent when fetching ChatGPT model entitlements. |
 
+## `[vault]`
+
+Unset `addr` disables the Vault secret source: a `vault` definition is then
+listed and refused rather than resolved. The daemon never contacts Vault at
+startup. The JWTs it signs for `vault.role` use `issuer` and `audience`, and
+`ca_cert` adds a PEM CA bundle when the server certificate is not in the system
+roots. `RAFIKI_VAULT_JWT_KEY` is the Ed25519 signing seed (base64 of 32 bytes)
+and belongs in the environment or `service.env`, never this file; `rafiki setup`
+generates it.
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `vault.addr` | `RAFIKI_VAULT_ADDR` | none: Vault disabled | Vault server URL; unset disables the Vault secret source. |
+| `vault.auth_mount` | `RAFIKI_VAULT_AUTH_MOUNT` | jwt | Mount path of Vault's JWT auth method. |
+| `vault.role` | `RAFIKI_VAULT_ROLE` | rafiki | JWT auth role rafikid logs in with. |
+| `vault.audience` | `RAFIKI_VAULT_AUDIENCE` | rafiki | aud claim of the JWTs rafikid signs. |
+| `vault.issuer` | `RAFIKI_VAULT_ISSUER` | rafiki | iss claim of the JWTs rafikid signs. |
+| `vault.ca_cert` | `RAFIKI_VAULT_CACERT` | system roots | Path to a PEM CA bundle for the Vault server. |
+
 ## Native TOML sections
 
 - `[telemetry]` configures tracing and content export. See [Telemetry](telemetry.md).
@@ -255,8 +274,9 @@ size when the RAM probe fails.
 
 ## Environment only
 
-Keep `RAFIKI_SECRETS_KEY`, `RAFIKI_TOKEN`, `RAFIKI_BRAVE_API_KEY`, `PGPASSWORD`,
-`PGSSLPASSWORD`, and provider API keys out of `rafikid.toml`. Use the environment or `service.env`.
+Keep `RAFIKI_SECRETS_KEY`, `RAFIKI_VAULT_JWT_KEY`, `RAFIKI_TOKEN`,
+`RAFIKI_BRAVE_API_KEY`, `PGPASSWORD`, `PGSSLPASSWORD`, and provider API keys out
+of `rafikid.toml`. Use the environment or `service.env`.
 
 These variables are not TOML settings:
 

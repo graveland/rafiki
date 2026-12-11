@@ -72,6 +72,12 @@ var registrySamples = []registrySample{
 	{"pymodule.python", "RAFIKI_PYMODULE_PYTHON", "python3.12", "python3.12"},
 	{"conversations.cache_bytes", "RAFIKI_CONV_CACHE_BYTES", int64(8192), "8192"},
 	{"providers.chatgpt_client_version", "RAFIKI_CHATGPT_CLIENT_VERSION", "1.2.3", "1.2.3"},
+	{"vault.addr", "RAFIKI_VAULT_ADDR", "https://vault.example:8200", "https://vault.example:8200"},
+	{"vault.auth_mount", "RAFIKI_VAULT_AUTH_MOUNT", "jwt-rafiki", "jwt-rafiki"},
+	{"vault.role", "RAFIKI_VAULT_ROLE", "rafiki-agents", "rafiki-agents"},
+	{"vault.audience", "RAFIKI_VAULT_AUDIENCE", "rafiki-aud", "rafiki-aud"},
+	{"vault.issuer", "RAFIKI_VAULT_ISSUER", "rafiki-iss", "rafiki-iss"},
+	{"vault.ca_cert", "RAFIKI_VAULT_CACERT", "/etc/rafiki/vault-ca.pem", "/etc/rafiki/vault-ca.pem"},
 }
 
 func TestRegistryRender(t *testing.T) {
