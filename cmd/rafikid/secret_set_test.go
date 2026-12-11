@@ -481,3 +481,47 @@ func TestSecretSetLineageNeedsALiveRoot(t *testing.T) {
 	ck.Error(err, "a child with no live row must be an error")
 	ck.StrContains(err.Error(), "no live child row", "root refusal")
 }
+
+// TestSecretSetPresetLiteralRunsTheTypoCheck pins that a PRESET-filled set is
+// treated as DECLARED. It runs the two steps Controller.spawn runs in order —
+// applyPreset, then the secret-set resolution — so a preset's literal goes
+// through the typo check exactly as the caller's own would: refused when no
+// definition has that name, accepted when one does.
+//
+// It fails if the declared-only check is narrowed to the request field the
+// caller wrote, which a preset never sets: the preset-filled set would then
+// skip the check and the typo would be accepted.
+func TestSecretSetPresetLiteralRunsTheTypoCheck(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx := context.Background()
+	st, owner := secretTestStore(t)
+	putSecretDefinition(t, st, owner, "github")
+
+	// spawnStep is the spawn path's order for a preset spawn: resolve the
+	// preset into the request, then resolve the child's set from it.
+	spawnStep := func(t *testing.T, c *Controller, preset string) ([]string, error) {
+		t.Helper()
+		req, _, err := c.applyPreset(ctx, protocol.SpawnRequest{Preset: preset}, owner)
+		ck.NoError(err, "applyPreset(%s)", preset)
+		ck.Require().NotNil(req.Secrets, "preset %s must fill the absent field", preset)
+		return c.resolveSecretSet(ctx, req, protocol.KindFundi, "", owner)
+	}
+
+	// A preset literal naming a live definition is accepted.
+	exists := presetFixture("secrets-literal")
+	exists.Secrets = []string{"github"}
+	c := secretTestController(st)
+	c.presetStore = newFakePresetStore(owner, exists)
+	got, err := spawnStep(t, c, "secrets-literal")
+	ck.NoError(err, "a preset literal with a live definition must be accepted")
+	ck.EqDiff([]string{"github"}, got, "the preset's set is what the child stores")
+
+	// A preset literal naming nothing is a typo, refused like a declared one.
+	typo := presetFixture("secrets-typo")
+	typo.Secrets = []string{"gihtub"}
+	c = secretTestController(st)
+	c.presetStore = newFakePresetStore(owner, typo)
+	_, err = spawnStep(t, c, "secrets-typo")
+	msg := wantInvalidArgs(t, err)
+	ck.StrContains(msg, `unknown secret "gihtub"`, "a preset's literal must be checked exactly as the caller's own")
+}
