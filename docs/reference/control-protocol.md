@@ -3036,15 +3036,20 @@ resolver (a user credential, a child with no executor).
 
 #### Scrubbing
 
-Every result the daemon receives from an executor is scrubbed with the EXECUTOR
-OWNER's set inside the daemon's executor client (`pkg/execpool/scrub.go`:
+Every executor-supplied string whose text can reach a prompt, a tool result, a
+stored row or a log is scrubbed with the EXECUTOR OWNER's set inside the
+daemon's executor client (`pkg/execpool/scrub.go`:
 `decodeResult` scrubs each text block and then the concatenation, `failureError`
 scrubs a failure's message, `scrubJobData` holds back a tail while a job runs so
 a form split across two chunks still matches). That covers an `Execute` result,
 a job's output read (`bash_output` included), a `Failure` message and the
 workspace-tier text that becomes a prompt or a tool result (`ProjectContext`,
 `ProjectSkills`, `SkillBody`, and `ProjectFacts`, whose derived match is
-rendered into the spawn-time memory block), whoever asked for it.
+rendered into the spawn-time memory block) and an MCP server's tool
+descriptions (scrubbed when the tool is registered, since they become part of
+the model's tool schema), whoever asked for it. Selection-only metadata (a
+`Describe` capability field, a served tool name) is never rendered as text and
+is not scrubbed.
 `Pool.ScrubFor(executorID)` hands a raw `ConnectClientFor` caller the same
 function, and `executorClientTable` (`cmd/rafikid/scrub_callers_test.go`)
 enumerates every caller of `ConnectClientFor`, the two generated Connect

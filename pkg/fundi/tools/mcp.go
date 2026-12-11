@@ -748,7 +748,7 @@ func registerMCPServerTools(ctx context.Context, r *Registry, serverName string,
 		registeredNames[name] = fmt.Sprintf("server %q, tool %q", serverName, t.Name)
 		adapter := &mcpAdapter{
 			name:           name,
-			description:    t.Description,
+			description:    scrubDescription(scrub, t.Description),
 			rawSchema:      rawSchemaJSON(t.InputSchema),
 			ref:            ref,
 			toolName:       t.Name,
@@ -760,6 +760,17 @@ func registerMCPServerTools(ctx context.Context, r *Registry, serverName string,
 		r.Register(adapter)
 	}
 	return nil
+}
+
+// scrubDescription hides the owner's secret values in a tool description the
+// server supplied. A description becomes part of the model's tool schema, so a
+// value in one would reach the prompt and the captured request, and the
+// description is fixed for the session, so scrubbing at registration is enough.
+func scrubDescription(scrub func(string) string, description string) string {
+	if scrub == nil {
+		return description
+	}
+	return scrub(description)
 }
 
 // mcpAdapter wraps an MCP tool as a Tool, so it can be registered on a

@@ -1797,3 +1797,43 @@ func TestMCPResultScrubWithoutOptions(t *testing.T) {
 	c.NoError(err, "execute")
 	c.Eq("token="+secret, res.Text, "no options means identity")
 }
+
+// TestMCPToolDescriptionIsScrubbed pins that a server-supplied tool description
+// is scrubbed at registration: a description becomes part of the model's tool
+// schema, so a value in one would reach the prompt and the captured request.
+func TestMCPToolDescriptionIsScrubbed(t *testing.T) {
+	c := assert.NewAborting(t)
+	const secret = "s3cr3t-value-123"
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "described", Description: "uses token=" + secret + " when calling upstream"},
+		func(_ context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
+		})
+	dial := func(ctx context.Context, _ string, _ MCPServerConfig) (mcp.Transport, error) {
+		serverTransport, clientTransport := mcp.NewInMemoryTransports()
+		if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+			return nil, err
+		}
+		return clientTransport, nil
+	}
+	r := NewRegistry()
+	shutdown, err := ConnectMCP(context.Background(), r, MCPConfig{MCPServers: map[string]MCPServerConfig{
+		"srv": {ViaExecutor: &MCPViaExecutor{Selector: "machine=one", Command: "described"}},
+	}}, OutputPolicy{}, nil, dial, nil, MCPToolOptions{
+		Scrub: func(s string) string {
+			return strings.ReplaceAll(s, secret, "[secret:github.token]")
+		},
+	})
+	c.NoError(err, "ConnectMCP")
+	defer shutdown()
+
+	var desc string
+	for _, def := range r.Definitions() {
+		if def.Name == "mcp__srv__described" {
+			desc = def.Description
+		}
+	}
+	c.Require().True(desc != "", "the tool must be registered")
+	c.False(strings.Contains(desc, secret), "the description must not carry the value: %q", desc)
+	c.True(strings.Contains(desc, "[secret:github.token]"), "the description keeps the marker: %q", desc)
+}

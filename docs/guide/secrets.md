@@ -261,15 +261,19 @@ the daemon.
 
 ### Where it happens
 
-At the executor boundary, not the tool layer. Every result the daemon receives
-from an executor passes through the daemon's executor client, whoever asked:
+At the executor boundary, not the tool layer. Every executor-supplied string
+whose text can reach a prompt, a tool result, a stored row or a log is scrubbed
+with the executor owner's set, whoever asked:
 `Execute` results, a job's output (`bash_output` reads included), a `Failure`
 message, the workspace's project instructions (`ProjectContext`, which becomes
 the fundi project prompt and is re-read on `/clear`), a project skill's
 metadata and body (`ProjectSkills`, `SkillBody`), and the project facts
 (`ProjectFacts`) whose derived match is rendered into the spawn-time memory
 block. A stream holds back a tail long enough that a value split across two
-chunks still matches.
+chunks still matches. An MCP server's tool descriptions are scrubbed when the
+tool is registered, because a description is part of the model's tool schema.
+Selection-only metadata (a `Describe` capability field, a served tool name) is
+never rendered as text, so it is not scrubbed.
 
 The raw `ConnectClientFor` callers that read executor text themselves scrub it
 by hand, because the pool's scrubbing client is not in their path:
