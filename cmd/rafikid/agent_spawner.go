@@ -374,7 +374,11 @@ func (s *controllerSpawner) Send(ctx context.Context, spec tools.SendSpec) (tool
 		if err := s.c.authorizeAgentSend(s.selfID, spec.ChildID, inbox.ModeSteer, spec.Steps); err != nil {
 			return tools.SendResult{}, err
 		}
-		wrap = func(text string) (string, error) { return renderAgentMessage(s.selfID, sender.Name, text) }
+		// The agent-message wrapper is the same one the Connect send path uses,
+		// so both routes refuse a pasted secret value in exactly one place
+		// (agentMessageText). A fundi child's own agent_send tool and a child
+		// credential's mounted MCP face both arrive here.
+		wrap = func(text string) (string, error) { return s.c.agentMessageText(s.selfID, text) }
 	}
 	if err := s.c.refuseNativeSend(spec.ChildID); err != nil {
 		return tools.SendResult{}, err

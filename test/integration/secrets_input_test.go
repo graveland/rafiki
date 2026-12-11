@@ -81,6 +81,18 @@ func TestSecretInputAgentSendRefused(t *testing.T) {
 	ck.NotStrContains(err.Error(), value, "the refusal repeated the value")
 	ck.Empty(agentSendInboxRows(t, pool, target), "a refused message must not queue a row")
 
+	// The same tool through the mounted MCP face: a child credential's
+	// agent_send binds to the controllerSpawner, a different route to the same
+	// check. Refused here too, and still nothing queued.
+	sess := mcpConnect(t, d.proxyURL, credential)
+	res, mcpRefusal := mcpCallTool(t, sess, "agent_send", map[string]any{
+		"agent": target, "message": "mcp: " + value,
+	})
+	ck.True(res.IsError, "the MCP face's agent_send must refuse the value")
+	ck.StrContains(mcpRefusal, "the value of secret "+name+".token", "the MCP refusal names the definition and field")
+	ck.NotStrContains(mcpRefusal, value, "the MCP refusal repeated the value")
+	ck.Empty(agentSendInboxRows(t, pool, target), "a refused MCP send must not queue a row")
+
 	// The env var reference is accepted, and the row that lands is attributed
 	// to the sender: the check refuses the value, not the tool.
 	text := "here is the token: $GH_TOKEN"
@@ -91,4 +103,9 @@ func TestSecretInputAgentSendRefused(t *testing.T) {
 	ck.Eq(sender, rows[0].key, "the row is keyed on the sending child")
 	waitPeerMessage(t, ctx, client, token, target,
 		fmt.Sprintf(`from %s ("secret-input-sender"): %s`, sender, text), "message")
+
+	mcpText := "mcp: $GH_TOKEN"
+	mcpOK(t, sess, "agent_send", map[string]any{"agent": target, "message": mcpText})
+	waitPeerMessage(t, ctx, client, token, target,
+		fmt.Sprintf(`from %s ("secret-input-sender"): %s`, sender, mcpText), "message")
 }

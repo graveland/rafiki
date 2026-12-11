@@ -53,6 +53,20 @@ func (c *Controller) refuseSecretInput(owner, text string) error {
 	}
 }
 
+// refuseChildSecretPayload is refuseSecretInput for a child-supplied payload
+// that arrives JSON-encoded: a report's message, a result, anything the daemon
+// decodes before showing it. The check reads the DECODED text, which is what a
+// reader will see; an undecodable payload is checked verbatim. An unknown or
+// ownerless child has no set, so nothing is refused for it here and the caller's
+// own unknown-child error answers instead.
+func (c *Controller) refuseChildSecretPayload(childID, payload string) error {
+	owner, ok := c.OwnerUserIDForChild(childID)
+	if !ok {
+		return nil
+	}
+	return c.refuseSecretInput(owner, renderJSONPayload(payload))
+}
+
 // secretMarkerAt returns the <name>.<field> of the FIRST replacement scrubbing
 // made in text.
 //

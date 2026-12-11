@@ -47,7 +47,35 @@ const scriptEventSource = string(inject.KindScript)
 var scriptReceiveInterval = 500 * time.Millisecond
 
 // connectScriptHub returns the hub to hand to connectapi.Server.SetScriptHub.
-func (c *Controller) connectScriptHub() connectapi.ScriptHub { return scriptHub{c: c} }
+func (c *Controller) connectScriptHub() connectapi.ScriptHub {
+	return connectHub{scriptHub{c: c}}
+}
+
+// connectHub is the CONNECT face of the hub. An authored refusal becomes a
+// Connect error here, so a script child reads InvalidArgument on the wire; every
+// other error is forwarded untouched, which keeps the hub's own NotFound (an
+// unknown caller) from being flattened into Internal. The in-process reporter
+// calls scriptHub directly and keeps the bare message a model reads.
+type connectHub struct{ scriptHub }
+
+func (h connectHub) Report(ctx context.Context, callerID, kind, dataJSON string) error {
+	return connectRefusal(h.scriptHub.Report(ctx, callerID, kind, dataJSON))
+}
+
+func (h connectHub) SetResult(ctx context.Context, callerID, resultJSON string) error {
+	return connectRefusal(h.scriptHub.SetResult(ctx, callerID, resultJSON))
+}
+
+// connectRefusal maps an authored ControllerError onto its Connect code and
+// forwards everything else: connectapi.ConnectErr turns an unclassified error
+// into CodeInternal, which would hide the hub's NotFound.
+func connectRefusal(err error) error {
+	var ce *connectapi.ControllerError
+	if err == nil || !errors.As(err, &ce) {
+		return err
+	}
+	return connectapi.ConnectErr(err)
+}
 
 // scriptHub implements connectapi.ScriptHub against one Controller.
 type scriptHub struct{ c *Controller }
@@ -72,6 +100,13 @@ var _ connectapi.ScriptHub = scriptHub{}
 // buffer is configured: an append to the child's own log is worth having even
 // when the coalescing buffer is not.
 func (h scriptHub) Report(ctx context.Context, callerID, kind, dataJSON string) error {
+	// A report is delivered to the parent (or recorded on the child's own row)
+	// and cannot be recalled, so a pasted secret value is refused here, before
+	// anything is pushed, recorded or published. The payload arrives
+	// JSON-encoded: the check reads the text a reader would see.
+	if err := h.c.refuseChildSecretPayload(callerID, dataJSON); err != nil {
+		return err
+	}
 	snap, ok := h.c.st.Get(callerID)
 	if !ok {
 		return connect.NewError(connect.CodeNotFound,
@@ -164,6 +199,11 @@ func scriptReportFragment(childID, name, kind, dataJSON string) string {
 // so a crash between the two leaves at worst a stale row, never a phantom
 // result the session never held.
 func (h scriptHub) SetResult(ctx context.Context, callerID, resultJSON string) error {
+	// The result is read by the spawner at settle and stored on the child's
+	// row, so a pasted secret value is refused before either happens.
+	if err := h.c.refuseChildSecretPayload(callerID, resultJSON); err != nil {
+		return err
+	}
 	if err := h.c.st.Update(callerID, func(s *childstore.Session) {
 		s.Result = resultJSON
 	}); err != nil {

@@ -71,6 +71,11 @@ func (c *Controller) authorizeAgentSend(senderID, target string, mode inbox.Mode
 // pasted value is refused while the model can still refer to its environment
 // variable instead. The owner comes from the STORED sender row, so an ownerless
 // lineage is never refused for a set it does not have.
+//
+// Scope: only an AGENT message is checked. A registered script's send is a
+// plain steer to a descendant, and a script is not a model repeating a value it
+// was handed in a prompt; it can read its own environment deliberately, which
+// the design's threat model already places out of scope.
 func (c *Controller) agentMessageText(senderID, text string) (string, error) {
 	owner, _ := c.OwnerUserIDForChild(senderID)
 	if err := c.refuseSecretInput(owner, text); err != nil {

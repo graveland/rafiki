@@ -30,6 +30,11 @@ var _ tasks.ResolutionWriter = taskResolutionStore{}
 
 func (s taskResolutionStore) UpdateTaskResolution(ctx context.Context, l tasks.Ledger, changes []tasks.ResolutionChange) ([]tasks.Task, error) {
 	var observe func(context.Context, []recall.Memory)
+	// A child's resolution body becomes a memory row that is never deleted, so
+	// it is refused when it carries one of the child's owner's secret values.
+	// A user's own resolution is not checked: the value is theirs, and memory
+	// is where they may keep it.
+	childCaller := recall.ActorFromContext(ctx).Kind == recall.ActorChildAgent
 	for _, ch := range changes {
 		if ch.Resolution == nil {
 			continue
@@ -51,6 +56,13 @@ func (s taskResolutionStore) UpdateTaskResolution(ctx context.Context, l tasks.L
 	var committed []recall.Memory
 	positions := make(map[string]int)
 	rows, err := s.db.UpdateWithResolution(ctx, l, changes, func(tx pgx.Tx, t tasks.Task, body string) error {
+		// The refusal is inside the transaction on purpose: a rejected body
+		// rolls back the task rows too, so a refusal persists nothing at all.
+		if childCaller {
+			if err := s.c.refuseSecretInput(l.OwnerUserID, body); err != nil {
+				return err
+			}
+		}
 		m, err := s.c.recall.render.PutMemoryTx(ctx, tx, l.OwnerUserID, recall.Memory{Path: l.Scope + ".tasks." + t.Handle + ".resolution", Body: body}, recall.PutOpts{Writer: actorMemoryWriter(ctx)})
 		if err == nil {
 			if i, ok := positions[m.ID]; ok {
