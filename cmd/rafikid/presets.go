@@ -219,6 +219,16 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 	req.MCPServers = mcpList
 	req.NoMCP = mcpOff
 
+	// Secrets: the preset fills only a request that named nothing, the same
+	// fill-only-when-absent rule the allowlists follow. A nil preset value
+	// leaves the field absent so the spawn inherits its spawner's set; a
+	// non-nil empty one is "none" and is copied as such. The copy keeps the
+	// record's slice out of the request, which later code may mutate.
+	if req.Secrets == nil && rec.Secrets != nil {
+		set := append([]string{}, rec.Secrets...)
+		req.Secrets = &set
+	}
+
 	// Context files: a preset that disables them cannot be re-enabled by a
 	// request; a request that disabled them stays disabled.
 	req.NoContextFiles = req.NoContextFiles || (rec.ContextFiles != nil && !*rec.ContextFiles)

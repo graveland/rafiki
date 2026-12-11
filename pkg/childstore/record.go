@@ -69,7 +69,9 @@ type ChildRecord struct {
 
 	ExecutorSelector string
 	// ExecutorSet: see Session.ExecutorSet.
-	ExecutorSet   []string
+	ExecutorSet []string
+	// SecretSet: see Session.SecretSet. NULL in the column is a nil slice.
+	SecretSet     []string
 	WorkspaceMode string
 
 	// SkipDerivedIndex gates recall indexing (embeddings and summaries) for this
@@ -248,6 +250,7 @@ func RecordFromSnapshot(snap Snapshot) ChildRecord {
 
 		ExecutorSelector: snap.ExecutorSelector,
 		ExecutorSet:      copySet(snap.ExecutorSet),
+		SecretSet:        copySet(snap.SecretSet),
 		SkipDerivedIndex: snap.SkipDerivedIndex,
 		NotifyPolicy:     snap.NotifyPolicy,
 		WorkspaceTools:   snap.WorkspaceTools,
@@ -328,6 +331,7 @@ func SessionFromRecord(rec ChildRecord) *Session {
 
 		ExecutorSelector: rec.ExecutorSelector,
 		ExecutorSet:      copySet(rec.ExecutorSet),
+		SecretSet:        copySet(rec.SecretSet),
 		SkipDerivedIndex: rec.SkipDerivedIndex,
 		NotifyPolicy:     rec.NotifyPolicy,
 		WorkspaceTools:   rec.WorkspaceTools,

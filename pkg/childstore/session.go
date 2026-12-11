@@ -150,6 +150,14 @@ type Session struct {
 	// ExecutorSet is this child's executor set: ids, or [ExecutorSetAll]. nil for a row that predates executor sets; see ResolveSetSpec.
 	ExecutorSet []string
 
+	// SecretSet is this child's OWN secret patterns: "all", a definition
+	// name, or a glob over names. It is a permission filter on names, stored
+	// as patterns and never expanded, so a glob covers a definition created
+	// later. nil on a row that predates the column and on a spawn that named
+	// none; both read as the empty set, which matches nothing. Resolved once
+	// at spawn (secret_set.go) and never re-resolved on resume.
+	SecretSet []string
+
 	// SkipDerivedIndex is true when this child's conversations are not embedded
 	// or summarised by the recall indexer; resolved once at spawn (OR of the
 	// request and the parent) and never re-resolved on resume.
@@ -299,6 +307,9 @@ type Snapshot struct {
 	// ExecutorSet is this child's executor set: ids, or [ExecutorSetAll]. nil for a row that predates executor sets; see ResolveSetSpec.
 	ExecutorSet []string
 
+	// SecretSet mirrors Session.SecretSet — see its doc comment.
+	SecretSet []string
+
 	// SkipDerivedIndex mirrors Session.SkipDerivedIndex — see its doc comment.
 	SkipDerivedIndex bool
 
@@ -406,6 +417,7 @@ func (s *Session) Snapshot() Snapshot {
 
 		ExecutorSelector: s.ExecutorSelector,
 		ExecutorSet:      copySet(s.ExecutorSet),
+		SecretSet:        copySet(s.SecretSet),
 		SkipDerivedIndex: s.SkipDerivedIndex,
 		NotifyPolicy:     s.NotifyPolicy,
 		WorkspaceTools:   s.WorkspaceTools,

@@ -43,6 +43,12 @@ var (
 	// ErrMissingValue says a definition field has no stored value. The error
 	// names the field.
 	ErrMissingValue = errors.New("secretsdb: definition field has no stored value")
+	// ErrInvalidEdit says an edit was refused because of what is already
+	// stored, not because the definition itself is malformed: flipping a field
+	// to scrub:true whose stored value is below the minimum. It is the
+	// caller's to fix, so a surface maps it to InvalidArgument rather than an
+	// internal failure.
+	ErrInvalidEdit = errors.New("secretsdb: definition edit refused")
 )
 
 // Store is the Postgres-backed secret store.
@@ -104,6 +110,49 @@ func marshalFields(fields []secrets.Field) ([]byte, error) {
 		fields = []secrets.Field{}
 	}
 	return json.Marshal(fields)
+}
+
+// DefinitionRow is a definition plus the two facts only the store knows: which
+// field keys carry a sealed value, and when the row last changed. HasValue
+// names KEYS, never values.
+//
+// It exists so a read surface can show what it may show without a second read
+// per definition: the Connect manager's row is this shape.
+type DefinitionRow struct {
+	Definition secrets.Definition
+	HasValue   []string
+	UpdatedAt  time.Time
+}
+
+// definitionRowCols is definitionCols followed by the two facts a DefinitionRow
+// adds. The trailing array is the KEYS that have a stored value, so nothing has
+// to be decrypted to answer "values set".
+const definitionRowCols = definitionCols + `, updated_at,
+	COALESCE(ARRAY(SELECT v.field FROM conversations.secret_value v
+		WHERE v.definition_id = conversations.secret_definition.id
+		ORDER BY v.field), '{}'::text[])`
+
+// scanDefinitionRow scans one row in definitionRowCols order. It repeats the
+// definition's field order rather than nesting a scanDefinition call because
+// pgx scans one row once; the two lists must stay in definitionCols order.
+func scanDefinitionRow(row pgx.Row) (DefinitionRow, error) {
+	var (
+		r         DefinitionRow
+		d         = &r.Definition
+		deletedAt *time.Time
+	)
+	err := row.Scan(&d.ID, &d.Owner, &d.Name, &d.Version, &d.Description, &d.Source,
+		&d.Path, &d.KVVersion, &d.AllFields, &d.Fields, &deletedAt, &r.UpdatedAt, &r.HasValue)
+	if err != nil {
+		return DefinitionRow{}, err
+	}
+	if d.Fields == nil {
+		d.Fields = []secrets.Field{}
+	}
+	if r.HasValue == nil {
+		r.HasValue = []string{}
+	}
+	return r, nil
 }
 
 // PutDefinition validates d and inserts a new live row or updates the live row
@@ -204,7 +253,7 @@ func (s *Store) putDefinitionOnce(ctx context.Context, owner string, d secrets.D
 			}
 		}
 		if err := s.checkScrubFlips(ctx, tx, owner, id, oldFields, d.Fields); err != nil {
-			return secrets.Definition{}, fmt.Errorf("secretsdb: definition %q: %w", d.Name, err)
+			return secrets.Definition{}, fmt.Errorf("%w: definition %q: %w", ErrInvalidEdit, d.Name, err)
 		}
 	}
 
@@ -327,6 +376,51 @@ func (s *Store) ListDefinitions(ctx context.Context, owner string) ([]secrets.De
 		return nil, fmt.Errorf("secretsdb: list definitions: %w", err)
 	}
 	return defs, nil
+}
+
+// ListRows returns the owner's live definitions with the field keys that carry
+// a sealed value and each row's last-change time, ordered by name. It is the
+// read a management surface shows; ListDefinitions stays the shape resolution
+// and the spawn-time typo check need.
+func (s *Store) ListRows(ctx context.Context, owner string) ([]DefinitionRow, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+definitionRowCols+`
+		FROM conversations.secret_definition
+		WHERE owner = $1 AND deleted_at IS NULL
+		ORDER BY name`, owner)
+	if err != nil {
+		return nil, fmt.Errorf("secretsdb: list definitions: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]DefinitionRow, 0)
+	for rows.Next() {
+		r, err := scanDefinitionRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("secretsdb: scan definition: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("secretsdb: list definitions: %w", err)
+	}
+	return out, nil
+}
+
+// GetLiveRow returns the owner's live definition with that name in the row
+// shape ListRows returns, or ErrNotFound.
+func (s *Store) GetLiveRow(ctx context.Context, owner, name string) (DefinitionRow, error) {
+	r, err := scanDefinitionRow(s.pool.QueryRow(ctx, `
+		SELECT `+definitionRowCols+`
+		FROM conversations.secret_definition
+		WHERE owner = $1 AND name = $2 AND deleted_at IS NULL`, owner, name))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return DefinitionRow{}, ErrNotFound
+	}
+	if err != nil {
+		return DefinitionRow{}, fmt.Errorf("secretsdb: read definition: %w", err)
+	}
+	return r, nil
 }
 
 // GetLive returns the owner's live definition with that name, or ErrNotFound.

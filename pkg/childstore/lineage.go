@@ -12,6 +12,11 @@ type LineageMember struct {
 	SessionID      string // child.session_id ("" if none)
 	ConversationID string // child.conversation_id ("" if none)
 	Closed         bool   // child.closed_at IS NOT NULL
+	// SecretSet is the row's OWN secret patterns (child.secret_set); nil for a
+	// row that predates the column, read as none. The use-time secret check
+	// needs every ancestor's set, so it rides the lineage read rather than a
+	// second lookup per ancestor.
+	SecretSet []string
 }
 
 // LineageSource resolves a child's full lineage from the database. Unlike a

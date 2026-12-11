@@ -57,6 +57,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/sandboxdb"
 	"go.graveland.dev/rafiki/pkg/schedulesdb"
 	"go.graveland.dev/rafiki/pkg/secretbox"
+	"go.graveland.dev/rafiki/pkg/secretsdb"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/skills"
 	"go.graveland.dev/rafiki/pkg/skillsdb"
@@ -615,6 +616,15 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	if credBox != nil {
 		credStore = providercredsdb.New(pool, credBox)
 	}
+	// Secret definitions share the same box and, unlike the provider store,
+	// tolerate a nil one: definition CRUD works without RAFIKI_SECRETS_KEY and
+	// a value write then answers Unavailable naming the variable. A nil pool
+	// leaves the store nil, which the spawn-time typo check reports as "secrets
+	// need a database" rather than accepting a set nothing could resolve.
+	var secretStore *secretsdb.Store
+	if pool != nil {
+		secretStore = secretsdb.New(pool, credBox)
+	}
 	creds := newProviderCreds(baseCtx, credStore, chatgptauth.New(http.DefaultClient), credsWhy,
 		func() *providers.Set { return prov })
 	if credsWhy != "" && usesProviderLogins(prov) {
@@ -773,6 +783,10 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	}
 
 	ctrl := NewController(st, stateDir, logsDir, socketPath, dumper, pool, rawTrace, rawTraceAll, baseCtx, execStore, userStore, skillStore, prov)
+	// The secret store is both the definitions backend and the owner's scrub
+	// source; it is attached before any child can spawn, so the spawn-time typo
+	// check and a later call resolve see the same store.
+	ctrl.SetSecretStore(secretStore)
 	ctrl.eventRetention = retention
 	// The daemon id resolved above is the tracing resource's instance id; the
 	// Controller resolves its own copy in NewController, before it starts the
@@ -1164,6 +1178,12 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			}
 			if ctrl.modelAliasStore != nil {
 				face.Control.SetModelAliasManager(connectModelAliases{c: ctrl})
+			}
+			// Secret definitions: the Connect verbs need the store, not the
+			// Controller, and a daemon with no database leaves them Unavailable
+			// rather than half-working.
+			if secretStore != nil {
+				face.Control.SetSecretManager(connectSecretManager{st: secretStore})
 			}
 			// Tags are DB-backed and shared: ONE store serves both the Tag RPCs
 			// and a from_tag spawn's resolution, so a tag a caller just created

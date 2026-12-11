@@ -30,7 +30,8 @@ SELECT COALESCE(root_id, '')
 // lineage. child_root_idx serves the root_id arm.
 const lineageSubtreeSQL = `
 SELECT child_id, COALESCE(session_id, ''), COALESCE(conversation_id::text, ''),
-       closed_at IS NOT NULL, COALESCE(parent_id, ''), COALESCE(root_id, '')
+       closed_at IS NOT NULL, COALESCE(parent_id, ''), COALESCE(root_id, ''),
+       secret_set
   FROM conversations.child
  WHERE child_id = $1 OR root_id = $1`
 
@@ -85,7 +86,7 @@ func (s *Store) Lineage(ctx context.Context, ancestorChildID string) ([]childsto
 			rowRoot string
 		)
 		if err := rows.Scan(&member.ChildID, &member.SessionID, &member.ConversationID,
-			&member.Closed, &parent, &rowRoot); err != nil {
+			&member.Closed, &parent, &rowRoot, &member.SecretSet); err != nil {
 			return nil, fmt.Errorf("childstoredb: lineage %s: %w", ancestorChildID, err)
 		}
 		lineageRows = append(lineageRows, childstore.LineageRow{

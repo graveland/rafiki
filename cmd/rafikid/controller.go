@@ -152,6 +152,13 @@ type Controller struct {
 	// shares the same instance. Nil on a DB-less daemon, where from_tag refuses.
 	tagStore tagStore
 
+	// secrets is the daemon's secrets bookkeeping: the store behind the
+	// definitions, the resolved-value cache and the per-owner scrubbers (see
+	// secrets_state.go). Attached once at startup via SetSecretStore; the zero
+	// value means "no database", where a non-empty literal set is refused at
+	// spawn and nothing resolves.
+	secrets secretsState
+
 	// stopping is set once the daemon's own shutdown sequence begins
 	// (ShutdownAllChildren). Child exits handled after that point skip the row
 	// persist on purpose: the process is dying and its children die with it,
@@ -972,6 +979,10 @@ func NewController(st *childstore.Store, stateDir, logsDir, socketPath string, d
 		eventSweeper:      sweeper,
 		inboxBatch:        inboxBatchConfig(),
 		sentFrames:        make(map[string]sentFrame),
+		secrets: secretsState{
+			resolved:  make(map[secretResolveKey]map[string][]byte),
+			scrubbers: make(map[string]secretScrubEntry),
+		},
 		rateWatch: rateLimitWatch{
 			m:          make(map[string]*rateLimitState),
 			buffer:     rateLimitResumeBuffer,
@@ -2491,6 +2502,16 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 			"kind", req.Kind, "reason", wsDegraded)
 	}
 
+	// The child's secret set resolves ONCE here, after the preset and the
+	// workspace-tools mode it depends on and before anything is minted or
+	// written, so a refusal starts no process. The value is a permission filter
+	// on names: it resolves nothing, and a spawn that names `all` costs nothing
+	// until a call uses a secret.
+	secretSet, err := c.resolveSecretSet(ctx, req, req.Kind, workspaceTools, owner.UserID)
+	if err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
+
 	// A fork resolves ONCE, here: the node the new child's conversation starts
 	// after is settled before anything is minted, named or written, so a
 	// refusal starts no process. The node rides the child's session from this
@@ -2957,6 +2978,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		RecordRequests:     req.RecordRequests,
 		ExecutorSelector:   req.ExecutorSelector,
 		ExecutorSet:        req.Executors,
+		SecretSet:          secretSet,
 		SkipDerivedIndex:   req.SkipDerivedIndex,
 		NotifyPolicy:       notifyPolicy,
 		WorkspaceMode:      req.WorkspaceMode,
@@ -3338,6 +3360,7 @@ func (c *Controller) activateLiveChild(
 		ExecutorSelector:   snap.ExecutorSelector,
 		// Read back verbatim: nil stays a legacy row, empty stays "addresses nothing".
 		ExecutorSet:      snap.ExecutorSet,
+		SecretSet:        snap.SecretSet,
 		SkipDerivedIndex: snap.SkipDerivedIndex,
 		NotifyPolicy:     snap.NotifyPolicy,
 		WorkspaceMode:    snap.WorkspaceMode,
@@ -3466,6 +3489,11 @@ func resumeRequestFromSnapshot(snap childstore.Snapshot, apiKey string) protocol
 		ExtraArgs:          snap.ExtraArgs,
 		ExecutorSelector:   snap.ExecutorSelector,
 		Executors:          snap.ExecutorSet,
+		// The stored secret set, read back verbatim: a resume never re-resolves
+		// it, so nothing here consults the preset or the parent again. The
+		// pointer form keeps the tri-state, so a legacy nil row stays "the field
+		// was absent" rather than becoming an explicit empty set.
+		Secrets: secretSetPtr(snap.SecretSet),
 		// The child's persisted home executor, carried into the request so home
 		// resolution REPRODUCES it exactly rather than re-running the rules and
 		// landing the child on a different machine than the one its cwd and
@@ -3791,6 +3819,19 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 				Message: refusal,
 			}
 		}
+		// A set is never re-resolved on resume, so this is the only place that
+		// notices a child whose stored tools no longer pass through the daemon:
+		// a native-mode claude child keeps its set on the row and can never use
+		// it, so it is refused rather than relaunched with a promise it cannot
+		// keep.
+		if refusal := secretSetResumeRefusal(kind, snap.WorkspaceTools, snap.SecretSet); refusal != "" {
+			slog.Warn("resume refused: secrets need rafiki workspace tools",
+				"childId", childID, "workspaceTools", snap.WorkspaceTools)
+			return protocol.SpawnResponseData{}, &connectapi.ControllerError{
+				Code:    protocol.ErrNotResumable,
+				Message: refusal,
+			}
+		}
 		slog.Info("resuming claude child", "childId", childID, "resumeSession", snap.SessionID, "autoResume", autoResume)
 	}
 
@@ -4010,6 +4051,16 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	// workspaceToolsResumeRefusal.
 	if refusal := c.workspaceToolsResumeRefusal(req.Kind, req.WorkspaceTools); refusal != "" {
 		slog.Warn("respawn refused: workspace tools mode cannot be served",
+			"childId", childID, "workspaceTools", req.WorkspaceTools)
+		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
+			Code:    protocol.ErrNotResumable,
+			Message: refusal,
+		}
+	}
+	// Same rule for the stored secret set: a respawn never re-resolves it, so a
+	// native-mode claude child carrying one is refused here too.
+	if refusal := secretSetResumeRefusal(req.Kind, req.WorkspaceTools, snap.SecretSet); refusal != "" {
+		slog.Warn("respawn refused: secrets need rafiki workspace tools",
 			"childId", childID, "workspaceTools", req.WorkspaceTools)
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
 			Code:    protocol.ErrNotResumable,
