@@ -334,6 +334,16 @@ type ToolOpts struct {
 	// pool leaves it nil, and then there is no bash to use a name anyway.
 	Secrets SecretResolver
 
+	// Scrub hides the owner's secret values in text this package LOGS on a
+	// tool's behalf: a recovered panic's value, a bash command's run error. It
+	// reaches the Registry through Registry.SetScrub and the bash tool through
+	// Materialize. nil is identity: a process with no owner (the standalone
+	// runtime, every test) has nothing to hide.
+	//
+	// The call context cannot supply this: a tool's Execute carries a call id,
+	// never an owner, and the owner lives on the runtime that built the opts.
+	Scrub func(string) string
+
 	// ClaudeShapedWorkspace, set only for a claude child in rafiki
 	// workspace-tools mode, serves Read/Write/Edit/Bash in Claude Code's shape
 	// and withholds read/write/edit/bash. A model offered both spellings of one
@@ -524,6 +534,10 @@ type Registry struct {
 	mu   sync.RWMutex
 	defs map[string]msg.ToolDef
 	fns  map[string]func(context.Context, json.RawMessage) (toolmeta.Result, error)
+	// scrub hides the owner's secret values in text this registry logs on a
+	// tool's behalf. Guarded by mu because SetScrub runs at build time while
+	// tool calls are already possible.
+	scrub func(string) string
 }
 
 // NewRegistry returns an empty Registry.
@@ -532,6 +546,32 @@ func NewRegistry() *Registry {
 		defs: make(map[string]msg.ToolDef),
 		fns:  make(map[string]func(context.Context, json.RawMessage) (toolmeta.Result, error)),
 	}
+}
+
+// SetScrub installs the function that hides the owner's secret values in text
+// this registry logs (a recovered panic's value). nil clears it, which is the
+// right state for a process with no owner.
+//
+// A setter rather than a NewRegistry argument: the daemon builds the registry
+// from ToolOpts via MaterializeAll, and a registry a caller assembles by hand
+// (every test, the MCP face's materialized tools) must stay constructible with
+// no extra argument.
+func (r *Registry) SetScrub(f func(string) string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.scrub = f
+}
+
+// scrubText hides the owner's secret values in one string this registry is
+// about to log. A nil scrub is identity.
+func (r *Registry) scrubText(s string) string {
+	r.mu.RLock()
+	f := r.scrub
+	r.mu.RUnlock()
+	if f == nil {
+		return s
+	}
+	return f(s)
 }
 
 // Register adds a Tool to the registry. The tool's native definition is
@@ -640,10 +680,14 @@ func (r *Registry) Execute(ctx context.Context, name string, input json.RawMessa
 	}
 	defer func() {
 		if v := recover(); v != nil {
+			// The panic value is text a tool body produced, and the same text
+			// reaches the model as the failed result, so it is scrubbed once
+			// here and used for both.
+			text := r.scrubText(fmt.Sprint(v))
 			slog.Error("tools: tool panicked; reporting a failed tool result to the model",
-				"tool", name, "panic", v, "stack", string(debug.Stack()))
+				"tool", name, "panic", text, "stack", string(debug.Stack()))
 			result = toolmeta.Result{}
-			err = fmt.Errorf("tool %q panicked: %v", name, v)
+			err = fmt.Errorf("tool %q panicked: %s", name, text)
 		}
 	}()
 	return fn(ctx, input)

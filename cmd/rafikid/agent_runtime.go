@@ -1040,6 +1040,15 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	if exec != nil {
 		ro.Secrets = newSecretResolver(c, childID)
 	}
+	// The owner's scrub set for the daemon-side sources that do not come from an
+	// executor response: an MCP server's result, a tool panic, a bash run
+	// error. Bound to the child's ATTRIBUTION owner (the same user its secrets
+	// resolve for) and NOT gated on exec: a child with no workspace tier still
+	// runs the daemon's MCP servers and can still panic a tool.
+	//
+	// scrubOwnerFunc resolves per call, so a write's invalidation and the TTL
+	// reach a child that was spawned before the value existed.
+	ro.Scrub = c.scrubOwnerFunc(ownerUserID)
 	// Publish this child's native events onto its own bus. childID is the
 	// daemon-stamped id, captured here rather than passed as a parameter to
 	// anything the model can influence.

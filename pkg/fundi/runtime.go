@@ -428,6 +428,17 @@ type RuntimeOptions struct {
 	// environment (a daemon with no executor pool has no bash to use one).
 	Secrets tools.SecretResolver
 
+	// Scrub hides the owner's secret values in text that does not come from an
+	// executor response: an MCP server's result, a tool panic, a bash run
+	// error. Supplied by the daemon, bound to this child's owner; nil is
+	// identity, which is right for the standalone runtime and for a daemon with
+	// no secret store.
+	//
+	// It reaches three places: the MCP tools (ConnectMCP's options), the tool
+	// registry (Registry.SetScrub, for a recovered panic) and the bash tool
+	// (ToolOpts.Scrub, for a run error's text).
+	Scrub func(string) string
+
 	// InProcessWorkspace marks a process that is its own workspace — the
 	// standalone `rafikid fundi` mode. BuildRuntime satisfies the executor
 	// rule with an in-process ExecutorClient rather than an exemption, so
@@ -923,6 +934,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		Executor:           opts.Executor,
 		ExecutorTools:      tools.ServedSet(opts.ExecutorTools),
 		Secrets:            opts.Secrets,
+		Scrub:              opts.Scrub,
 		RemoteSkillBody:    opts.RemoteSkillBody,
 		InlineSkillBody:    opts.InlineSkillBody,
 	}
@@ -936,6 +948,11 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		toolOpts.ExecutorTools = served
 	}
 	registry := tools.DefaultBlueprint.MaterializeAll(toolOpts)
+	// The owner's scrub set for text a tool PANICS with: the registry logs that
+	// value and hands it to the model as the failed result. It rides here rather
+	// than through ToolOpts because MaterializeAll builds the Registry and the
+	// panic is recovered by the Registry, not by any one tool.
+	registry.SetScrub(opts.Scrub)
 
 	// Built-in tool allowlist, applied BEFORE the MCP block below so MCP tools
 	// registered afterwards are never filtered: MCP stays governed by
@@ -970,6 +987,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 			prefillTools = opts.PrefillTools
 		default:
 			reader := tools.DefaultBlueprint.MaterializeAll(toolOpts)
+			reader.SetScrub(opts.Scrub)
 			if missing := reader.Retain([]string{"read", "Glob"}); len(missing) > 0 {
 				slog.Warn("runtime: pre-fill reader is missing tools; reads cannot run",
 					"missing", missing)
@@ -990,7 +1008,8 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		// Filter before ConnectMCP dials anything, so a restricted server is
 		// never even attempted, not merely hidden after connecting.
 		mcpCfg.MCPServers = filterMCPServers(mcpCfg.MCPServers, opts.MCPServers)
-		mcpShutdown, err = tools.ConnectMCP(ctx, registry, mcpCfg, outputPolicy, mergedEnv, opts.MCPDial, opts.MCPHTTP)
+		mcpShutdown, err = tools.ConnectMCP(ctx, registry, mcpCfg, outputPolicy, mergedEnv, opts.MCPDial, opts.MCPHTTP,
+			tools.MCPToolOptions{Scrub: opts.Scrub})
 		if err != nil {
 			return nil, nil, fmt.Errorf("runtime: connect mcp: %w", err)
 		}

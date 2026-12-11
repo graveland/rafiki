@@ -118,6 +118,9 @@ func (BashBlueprint) Materialize(opts ToolOpts) (Tool, error) {
 		// nil env is pinned here at Materialize time, not inherited live at
 		// each call.
 		env: NonInteractiveEnv(opts.Env),
+		// The owner's scrub set, for the text this tool logs and for the notes
+		// it appends to a failed command's output.
+		scrub: opts.Scrub,
 	}
 	// Resolve the interpreter NOW, against the environment as it stands when
 	// the registry is built. exec.Command resolves a bare name against the
@@ -144,6 +147,19 @@ type bashTool struct {
 	promoteAfter time.Duration
 	bashPath     string
 	fallback     atomic.Int64
+	// scrub hides the owner's secret values in the command text and run error
+	// this tool logs, and in the note it appends to the result. Nil is identity:
+	// a process with no owner has nothing to hide.
+	scrub func(string) string
+}
+
+// scrubText hides the owner's secret values in one string this tool logs or
+// returns. A nil scrub is identity.
+func (bt *bashTool) scrubText(s string) string {
+	if bt.scrub == nil {
+		return s
+	}
+	return bt.scrub(s)
 }
 
 func (bt *bashTool) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
@@ -239,7 +255,7 @@ func (bt *bashTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 	// `git push` a second time, so this errs hard toward NOT falling back.
 	if rtkApplied && isNonZeroExit(runErr) && rtkRefused(stderrText) {
 		slog.Warn("agent/tools: bash: rtk refused the rewritten command, falling back to plain bash",
-			"command", in.Command, "rtk_stderr", stderrText)
+			"command", bt.scrubText(in.Command), "rtk_stderr", bt.scrubText(stderrText))
 		out, _, handoff, runErr = runArgv(false, bt.interpreter(), []string{"-c", in.Command})
 		if handoff != "" {
 			return ToolResult{Text: handoff, PromotedJob: promotedJob}, nil
@@ -264,16 +280,19 @@ func (bt *bashTool) Execute(ctx context.Context, input ToolInput) (ToolResult, e
 				out += "\n" + exitErr.Error() + "\n"
 			case errors.Is(runErr, exec.ErrWaitDelay):
 				slog.Warn("agent/tools: bash: wait delay expired, background processes still hold the output pipes",
-					"command", in.Command, "error", runErr)
+					"command", bt.scrubText(in.Command), "error", bt.scrubText(runErr.Error()))
 				out += "\n[bash: command exited but left background processes holding its output pipes]\n"
 			case errors.As(runErr, &startErr),
 				errors.Is(runErr, exec.ErrNotFound),
 				errors.Is(runErr, os.ErrPermission):
 				return ToolResult{}, fmt.Errorf("bash: %w", runErr)
 			default:
+				// The run error is text the command's own process produced, and
+				// the note below hands it to the model: scrub it once, here.
+				detail := bt.scrubText(runErr.Error())
 				slog.Error("agent/tools: bash: unexpected error running command",
-					"command", in.Command, "error", runErr)
-				out += fmt.Sprintf("\n[bash: %v]\n", runErr)
+					"command", bt.scrubText(in.Command), "error", detail)
+				out += fmt.Sprintf("\n[bash: %s]\n", detail)
 			}
 		}
 	}

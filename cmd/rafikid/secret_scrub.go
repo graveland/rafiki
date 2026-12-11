@@ -88,6 +88,20 @@ func (c *Controller) scrubChildOutput(childID string) func(string) string {
 	return c.scrubOwner(owner)
 }
 
+// scrubOwnerFunc returns a scrub function that resolves the owner's scrubber on
+// EVERY call.
+//
+// scrubOwner resolves once, which is right for a string in hand. A function
+// handed to a long-lived runtime is different: it must see a write's
+// invalidation and the TTL, or a value stored after the spawn stays unhidden
+// for the life of the child.
+func (c *Controller) scrubOwnerFunc(owner string) func(string) string {
+	if owner == "" {
+		return identityScrub
+	}
+	return func(s string) string { return c.scrubOwner(owner)(s) }
+}
+
 // scrubberForOwner returns owner's cached scrubber, rebuilding it when the
 // entry is older than secretScrubTTL or was invalidated by a write.
 //
