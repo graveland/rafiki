@@ -2972,8 +2972,14 @@ metadata read that fails leaves the description empty and does not fail the
 import). The write is INSERT-ONLY (`secretsdb.Store.PutDefinitionIfAbsent`),
 so a definition that appears between the read and the write, including one a
 concurrent import created, is reported as `existing` and keeps the owner's
-stored shape. The response partitions every listed key into `created`,
-`existing` and `skipped{key, reason}`, so a re-run is safe. A daemon with no usable
+stored shape. A per-key store failure is logged at `WARN` with the owner and the
+key, reported in `skipped` (`could not create: the daemon's secret store refused
+the write`, never a driver's text), and does not fail the RPC: earlier keys are
+already stored and the remaining keys are still processed. Only a bad prefix, a
+login failure or a list failure fails the whole import, and each is logged once
+at `WARN` with the owner and the operation before the token-free answer goes
+out. The response partitions every listed key into `created`, `existing` and
+`skipped{key, reason}`, so a re-run is safe. A daemon with no usable
 `[vault]` section answers `CodeUnavailable` with
 `Vault is not configured on this daemon`.
 

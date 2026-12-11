@@ -396,3 +396,69 @@ func TestSecretImportVaultRevokeFailureDoesNotFailTheImport(t *testing.T) {
 	defer f.mu.Unlock()
 	c.Eq(1, f.revokes, "the revoke was attempted")
 }
+
+// TestSecretImportVaultKeepsGoingWhenOneStoreWriteFails: a per-key store failure
+// does not discard an import whose other rows are already written. The failed
+// key is reported in skipped with a reason that carries no driver text, and the
+// keys after it are still processed.
+func TestSecretImportVaultKeepsGoingWhenOneStoreWriteFails(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := &importFakeVault{keys: []string{"db", "boom", "after"}}
+	imp, _, owner := newImportFixture(t, f)
+	realCreate := imp.create
+	imp.create = func(ctx context.Context, owner string, d secrets.Definition) (secrets.Definition, bool, error) {
+		if d.Name == "boom" {
+			return secrets.Definition{}, false, errors.New("store unavailable")
+		}
+		return realCreate(ctx, owner, d)
+	}
+
+	res, err := imp.Import(context.Background(), owner, "secret/data/team/creds")
+	c.NoError(err, "a per-key store failure must not fail the import")
+	c.EqDeep([]string{"db", "after"}, res.Created, "the keys around the failure are created")
+	c.Require().Eq(1, len(res.Skipped), "the failed key is skipped")
+	c.Eq("boom", res.Skipped[0].Key, "the skipped key")
+	c.StrContains(res.Skipped[0].Reason, "could not create:", "the reason says what failed")
+
+	// The failed key was not stored, and the key after it was: the import
+	// really continued rather than reporting rows it never wrote.
+	_, err = imp.defs.GetLive(context.Background(), owner, "boom")
+	c.True(errors.Is(err, secretsdb.ErrNotFound), "the failed key must not be stored")
+	_, err = imp.defs.GetLive(context.Background(), owner, "after")
+	c.NoError(err, "the key after the failure must be stored")
+}
+
+// TestSecretImportVaultSkipsKeysWhenTheStoreCannotAnswer: the pre-write read is
+// also a per-key store call, so a store that cannot answer skips each key with
+// its reason and still revokes the login token, rather than failing the RPC.
+func TestSecretImportVaultSkipsKeysWhenTheStoreCannotAnswer(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := &importFakeVault{keys: []string{"db", "after"}}
+	srv := httptest.NewServer(f.handler())
+	t.Cleanup(srv.Close)
+	client, err := vault.New(vault.Config{
+		Addr: srv.URL, AuthMount: "jwt", Role: "rafiki", HTTPClient: srv.Client(),
+	})
+	c.NoError(err, "vault.New")
+	seed, err := vault.GenerateSeed()
+	c.NoError(err, "GenerateSeed")
+	signer, err := vault.SignerFromSeed(seed)
+	c.NoError(err, "SignerFromSeed")
+	pool, err := pgxpool.New(context.Background(), "postgres://import:test@127.0.0.1:1/import_test")
+	c.NoError(err, "pgxpool.New parses the DSN without dialling")
+	t.Cleanup(pool.Close)
+	imp := newSecretImporter(client, signer, "rafiki-test", "rafiki-test-aud", secretsdb.New(pool, nil))
+	c.Require().NotNil(imp, "newSecretImporter")
+
+	res, err := imp.Import(context.Background(), "test-import-no-store", "secret/data/team/creds")
+	c.NoError(err, "Import against an unreachable store")
+	c.Eq(0, len(res.Created), "nothing is created")
+	c.Require().Eq(2, len(res.Skipped), "every key is skipped")
+	for i, key := range []string{"db", "after"} {
+		c.Eq(key, res.Skipped[i].Key, "skipped[%d] key", i)
+		c.StrContains(res.Skipped[i].Reason, "could not check for an existing definition", "skipped[%d] reason", i)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c.Eq(1, f.revokes, "the login token is still revoked")
+}

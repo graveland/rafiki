@@ -40,6 +40,9 @@ type secretImporter struct {
 	issuer   string
 	audience string
 	defs     *secretsdb.Store
+	// create is the importer's insert-only write, *secretsdb.Store's method in
+	// production. Tests substitute it to exercise a store failure for one key.
+	create func(ctx context.Context, owner string, d secrets.Definition) (secrets.Definition, bool, error)
 }
 
 // newSecretImporter builds the importer, or nil when the daemon has no usable
@@ -57,6 +60,7 @@ func newSecretImporter(client *vault.Client, signer *vault.Signer, issuer, audie
 		issuer:   issuer,
 		audience: audience,
 		defs:     defs,
+		create:   defs.PutDefinitionIfAbsent,
 	}
 }
 
@@ -90,7 +94,7 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (conn
 	}
 	tok, err := s.client.Login(ctx, jwt)
 	if err != nil {
-		return out, importVaultError(err)
+		return out, importVaultError(owner, "login", err)
 	}
 	// The login token is revoked on every exit path, including a listing
 	// failure: it exists only for this import, and Vault's token TTL policy is
@@ -109,7 +113,7 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (conn
 
 	keys, err := s.client.ListKV(ctx, tok.Value, mount, dir)
 	if err != nil {
-		return out, importVaultError(err)
+		return out, importVaultError(owner, "list", err)
 	}
 
 	for _, key := range keys {
@@ -129,7 +133,15 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (conn
 			continue
 		}
 		if !errors.Is(liveErr, secretsdb.ErrNotFound) {
-			return out, fmt.Errorf("secret import: read definition %q: %w", key, liveErr)
+			// The store, not Vault, failed for this key. The keys before it are
+			// already written and the ones after it may still succeed, so the
+			// import names this key and carries on rather than discarding a list
+			// the caller would otherwise have partial rows for anyway.
+			slog.Warn("vault import: read existing definition failed", "owner", owner, "key", key, "error", liveErr)
+			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{
+				Key: key, Reason: "could not check for an existing definition: the daemon's secret store is unavailable",
+			})
+			continue
 		}
 
 		d := secrets.Definition{
@@ -152,9 +164,17 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (conn
 		// above keeps its stored shape: the import reports it as existing rather
 		// than overwriting an edit nobody has seen. A concurrent create of the
 		// same name resolves the same way, so exactly one call creates it.
-		_, created, err := s.defs.PutDefinitionIfAbsent(ctx, owner, d)
+		_, created, err := s.create(ctx, owner, d)
 		if err != nil {
-			return out, fmt.Errorf("secret import: create definition %q: %w", key, err)
+			// A per-key write failure does not discard the rest of the import:
+			// earlier keys are already stored, and the response reports this one
+			// with a reason the caller can act on. The cause is logged; the
+			// reason never forwards a driver's text, which can name the database.
+			slog.Warn("vault import: create definition failed", "owner", owner, "key", key, "error", err)
+			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{
+				Key: key, Reason: "could not create: the daemon's secret store refused the write",
+			})
+			continue
 		}
 		if created {
 			out.Created = append(out.Created, key)
@@ -202,16 +222,19 @@ func importedDescription(raw string) (string, error) {
 	return secrets.CleanDescription(raw)
 }
 
-// importVaultError maps a Vault client failure onto a Connect code with a
-// token-free message. Vault's own error array is written for the operator's
-// Vault server and can name a path, a policy or a proxy; the caller only needs
-// to know which of four things to do, and the daemon's log keeps the cause.
+// importVaultError logs the underlying Vault failure once and maps it onto a
+// Connect code with a token-free message. Vault's own error array is written for
+// the operator's Vault server and can name a path, a policy or a proxy; the
+// caller only needs to know which of four things to do, and the daemon's log
+// keeps the cause. Nothing logged here is a credential: the client never puts a
+// token, JWT or value into an error.
 //
 // 403 is the credential's answer (the JWT is valid but the policy denies this
 // path), 404 is a path that does not exist, and 400 is a request Vault refused.
 // A 5xx or a transport failure is Unavailable: the same retry signal every other
 // daemon-side dependency failure carries.
-func importVaultError(err error) error {
+func importVaultError(owner, operation string, err error) error {
+	slog.Warn("vault import: request to Vault failed", "owner", owner, "operation", operation, "error", err)
 	var ve *vault.Error
 	if errors.As(err, &ve) {
 		switch ve.Status {
