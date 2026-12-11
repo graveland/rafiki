@@ -101,6 +101,11 @@ func (c *Controller) handleJobEvent(ev execpool.JobEvent) {
 		// The job is no longer running for its owner: recompute after the unlock.
 		c.refreshDisplayState(ev.Owner)
 
+		// This was the child's last known job, so its Vault token may now be
+		// revoked: maybeEndVault runs off this goroutine and re-reads the
+		// running-job set, which is already updated.
+		c.endVaultAsync(ev.Owner)
+
 		// The exit notice names the command the executor ran, and that text goes
 		// into the owner's inbox row: scrub it before it is rendered.
 		ev.Command = c.scrubChildOutput(ev.Owner)(ev.Command)
@@ -138,6 +143,9 @@ func (c *Controller) handleJobEvent(ev execpool.JobEvent) {
 			// waiting_on/job may clear. Refresh regardless of deliverability: the
 			// running-job fact changed, whether or not the owner can be told.
 			c.refreshDisplayState(g.ref.owner)
+			// Its last known job is gone, so the owner's Vault token may now be
+			// revoked; the running-job set is already updated.
+			c.endVaultAsync(g.ref.owner)
 			if !c.jobDeliverable(g.ref.owner) {
 				continue
 			}

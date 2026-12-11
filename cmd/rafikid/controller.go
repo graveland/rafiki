@@ -159,6 +159,23 @@ type Controller struct {
 	// spawn and nothing resolves.
 	secrets secretsState
 
+	// vaultLife is the Vault lifecycle: the renewal loop, the static expiry and
+	// the recovery grace. Nil when the Vault source is not configured; the boot
+	// walk and the job-exit path check it before scheduling anything.
+	vaultLife *vaultLifecycle
+
+	// vaultEnding serialises one child's end-of-use evaluation. An exit and a
+	// job exit can arrive together, and each call must observe what the other
+	// wrote rather than being skipped as a duplicate in flight.
+	vaultEnding keyedMutex
+
+	// vaultClosedPending remembers children this daemon closed while a job they
+	// started was still running. Close deletes the row, so the job's later exit
+	// can no longer read the child; the memo is what keeps the token renewing
+	// until then and lets that exit revoke it (see vault_lifecycle.go).
+	vaultClosedMu      sync.Mutex
+	vaultClosedPending map[string]struct{}
+
 	// stopping is set once the daemon's own shutdown sequence begins
 	// (ShutdownAllChildren). Child exits handled after that point skip the row
 	// persist on purpose: the process is dying and its children die with it,
@@ -3769,6 +3786,12 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 			Message: "child is not exited (status: " + string(snap.Status) + ")",
 		}
 	}
+	// A resume is the one transition that reopens a revoked Vault token row:
+	// the child's use of the owner's secrets ended when it exited, and a
+	// resumed child is a new use that logs in again with a fresh token. A late
+	// resolve on the still-exited child is refused, because nothing else clears
+	// the revocation.
+	c.clearVaultRevocationOnResume(ctx, childID)
 
 	if err := c.checkRelaunchOpen(ctx, childID); err != nil {
 		return protocol.SpawnResponseData{}, err
@@ -4012,6 +4035,11 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	if snap.Native {
 		return protocol.SpawnResponseData{}, nativeSubagentRefusal(snap)
 	}
+	// A respawn is a relaunch of an exited child, so it is the same resume
+	// transition for the Vault token: nothing else reopens a row revoked at
+	// this child's exit, and a relaunched child's resolves would be refused for
+	// good.
+	c.clearVaultRevocationOnResume(ctx, childID)
 	if err := c.checkRelaunchOpen(ctx, childID); err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
@@ -4597,6 +4625,19 @@ func (c *Controller) Close(childID string) error {
 	if owns {
 		if err := c.tombstoneChild(childID); err != nil {
 			return err
+		}
+	}
+
+	// The child's Vault token goes with the row. Run the end-of-use check
+	// SYNCHRONOUSLY, before st.Delete and before the row is gone: it reads the
+	// snapshot for ownership. A job the child started and that is still running
+	// keeps the credential, so the child is remembered until that job's exit
+	// arrives, which is the only later point at which the row no longer exists.
+	if c.secrets.vault != nil {
+		if c.runningJobsFor(childID) > 0 {
+			c.rememberVaultClosedChild(childID)
+		} else {
+			c.maybeEndVault(childID)
 		}
 	}
 
@@ -6188,6 +6229,11 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	// LiveDescendants, which is what releases a coordinator from waiting on
 	// children.
 	c.refreshDisplayState(childID)
+
+	// The child's Vault token ends with its use, off this goroutine: an exit
+	// must not wait on Vault. A job this child started and that is still
+	// running keeps the token renewing until the job's exit arrives.
+	c.endVaultAsync(childID)
 }
 
 // ─── persistence ─────────────────────────────────────────────────────────────

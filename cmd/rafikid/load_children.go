@@ -385,6 +385,13 @@ func (c *Controller) loadChildren(ctx context.Context) {
 	// parked on a 429 when the daemon restarted is re-armed — and its retry
 	// notice re-published — instead of the promise silently evaporating.
 	c.armRecoveredRateLimitResumes()
+
+	// Vault tokens of children this boot did NOT resume are revoked after a
+	// grace: an executor needs time to reconnect and replay its running jobs
+	// into c.jobRunning, and a job that reappears there keeps its credential.
+	// Resumed children keep their tokens (their resume reopened any revoke).
+	// The renewer keeps every token alive during the grace.
+	c.scheduleVaultRecoveryRevokes(ctx, resuming)
 }
 
 // isNativeRecord reports whether a recovered row is a native thread child — a

@@ -225,6 +225,7 @@ func newRootCmdWithRuntimes(daemon func(runDaemonOpts, *providers.Set) error, ag
 	root.AddCommand(newTreeCmd())
 	root.AddCommand(newUserCmd())
 	root.AddCommand(newProxyRecordCmd())
+	root.AddCommand(newVaultCmd())
 
 	hideDBFlagDefault(root)
 	return root
@@ -787,6 +788,16 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// source; it is attached before any child can spawn, so the spawn-time typo
 	// check and a later call resolve see the same store.
 	ctrl.SetSecretStore(secretStore)
+	// The Vault secret source: off unless RAFIKI_VAULT_ADDR is set, and never a
+	// boot dependency. A misconfiguration logs one error and leaves the source
+	// disabled while the daemon serves, and nothing here contacts Vault. The
+	// importer it builds is installed on the Connect face below; the runtime and
+	// lifecycle are attached to the Controller here, before loadChildren arms
+	// the recovery revokes.
+	vaultSource := newVaultWiring(ctrl, pool, credBox, credsWhy, secretStore)
+	if vaultSource != nil {
+		ctrl.vaultLife.start(baseCtx)
+	}
 	ctrl.eventRetention = retention
 	// The daemon id resolved above is the tracing resource's instance id; the
 	// Controller resolves its own copy in NewController, before it starts the
@@ -1195,6 +1206,12 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 					invalidate: ctrl.invalidateOwnerScrubber,
 				})
 			}
+			// The Vault import backend: a configured source answers the import
+			// RPC, and a daemon without one leaves the handler's own Unavailable
+			// path ("Vault is not configured") in place.
+			if vaultSource != nil && vaultSource.importer != nil {
+				face.Control.SetSecretImporter(vaultSource.importer)
+			}
 			// Tags are DB-backed and shared: ONE store serves both the Tag RPCs
 			// and a from_tag spawn's resolution, so a tag a caller just created
 			// is one a spawn can fork from. A daemon with no database leaves
@@ -1468,6 +1485,12 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// CancelFunc is idempotent, so the deferred baseCancel() at the top of
 	// main is a harmless no-op once this fires.
 	baseCancel()
+	// The Vault lifecycle loop goes with it: it is bounded by its own stop
+	// timeout, so a renewal already in flight against a slow server cannot hold
+	// shutdown, and the pool below is then closed under nothing Vault work.
+	if ctrl.vaultLife != nil {
+		ctrl.vaultLife.stop()
+	}
 	// Drain credential work before the pool goes: a refresh that completed
 	// upstream but whose write has not landed yet is retried on its own
 	// goroutine with context.WithoutCancel, and closing the pool underneath it
