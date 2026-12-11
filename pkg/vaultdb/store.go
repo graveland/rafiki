@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -231,8 +232,15 @@ func (s *Store) LiveTokens(ctx context.Context) ([]TokenRow, error) {
 }
 
 // PutDynamic seals a value set this call resolved from a leased Vault secret
-// and stores it for the child and definition version. It returns the row id.
-func (s *Store) PutDynamic(ctx context.Context, owner, childID, definitionID string, version int64, leaseID string, leaseExpires time.Time, values map[string][]byte) (string, error) {
+// and stores it for the child and definition version. scrubbed names the envs
+// whose values must be scrubbed, recorded on the row so a later definition edit
+// cannot drop a still-live value from the scrub set. It returns the row id.
+//
+// The insert holds the child's token row FOR SHARE: a resolve that races a
+// revoke either locks the row first (and the revoke then ends its row too) or
+// sees revoked_at and refuses. A revoked child never gains a live row after the
+// revoke committed.
+func (s *Store) PutDynamic(ctx context.Context, owner, childID, definitionID string, version int64, leaseID string, leaseExpires time.Time, values map[string][]byte, scrubbed []string) (string, error) {
 	if s.box == nil {
 		return "", ErrNoKey
 	}
@@ -249,14 +257,39 @@ func (s *Store) PutDynamic(ctx context.Context, owner, childID, definitionID str
 	if !leaseExpires.IsZero() {
 		leaseExpiry = &leaseExpires
 	}
-	if _, err := s.pool.Exec(ctx, `
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("vaultdb: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var revokedAt *time.Time
+	err = tx.QueryRow(ctx, `
+		SELECT revoked_at FROM conversations.vault_token
+		WHERE child_id = $1
+		FOR SHARE`, childID).Scan(&revokedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("vaultdb: child %q has no live Vault token", childID)
+	}
+	if err != nil {
+		return "", fmt.Errorf("vaultdb: read child token: %w", err)
+	}
+	if revokedAt != nil {
+		return "", fmt.Errorf("vaultdb: child %q has no live Vault token", childID)
+	}
+
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO conversations.vault_resolution
 			(id, owner, child_id, definition_id, version, lease_id, lease_expires_at,
-			 digest, key_id, sealed, last_resolved_at)
-		VALUES ($1::uuid, $2, $3, $4::uuid, $5, $6, $7, $8, $9, $10, now())`,
+			 digest, scrub_fields, key_id, sealed, last_resolved_at)
+		VALUES ($1::uuid, $2, $3, $4::uuid, $5, $6, $7, $8, $9, $10, $11, now())`,
 		id, owner, childID, definitionID, version, leaseID, leaseExpiry,
-		digestOf(encoded), s.box.KeyID(), sealed); err != nil {
+		digestOf(encoded), nonNilStrings(scrubbed), s.box.KeyID(), sealed); err != nil {
 		return "", fmt.Errorf("vaultdb: store resolution: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("vaultdb: commit resolution: %w", err)
 	}
 	return id, nil
 }
@@ -357,11 +390,13 @@ func (s *Store) LiveLeases(ctx context.Context) ([]LeaseRow, error) {
 	return out, nil
 }
 
-// PutStatic seals an owner-scoped value set that has no lease. A set with the
-// digest of an already-live static row is not stored twice: the live row's
-// last_resolved_at is bumped, which is what keeps it in the scrub set while
-// the owner keeps reading it.
-func (s *Store) PutStatic(ctx context.Context, owner, definitionID string, version int64, values map[string][]byte) error {
+// PutStatic seals an owner-scoped value set that has no lease. scrubbed names
+// the envs whose values must be scrubbed; it is recorded on the row so a later
+// definition edit cannot drop a still-live value from the scrub set. A set with
+// the digest of an already-live static row is not stored twice: the live row's
+// last_resolved_at and scrub_fields are refreshed, which is what keeps it in
+// the scrub set while the owner keeps reading it.
+func (s *Store) PutStatic(ctx context.Context, owner, definitionID string, version int64, values map[string][]byte, scrubbed []string) error {
 	if s.box == nil {
 		return ErrNoKey
 	}
@@ -377,12 +412,13 @@ func (s *Store) PutStatic(ctx context.Context, owner, definitionID string, versi
 	if _, err := s.pool.Exec(ctx, `
 		INSERT INTO conversations.vault_resolution
 			(id, owner, child_id, definition_id, version, lease_id, lease_expires_at,
-			 digest, key_id, sealed, last_resolved_at)
-		VALUES ($1::uuid, $2, NULL, $3::uuid, $4, '', NULL, $5, $6, $7, now())
+			 digest, scrub_fields, key_id, sealed, last_resolved_at)
+		VALUES ($1::uuid, $2, NULL, $3::uuid, $4, '', NULL, $5, $6, $7, $8, now())
 		ON CONFLICT (owner, definition_id, digest)
 			WHERE child_id IS NULL AND ended_at IS NULL
-		DO UPDATE SET last_resolved_at = now()`,
-		id, owner, definitionID, version, digestOf(encoded), s.box.KeyID(), sealed); err != nil {
+		DO UPDATE SET last_resolved_at = now(), scrub_fields = EXCLUDED.scrub_fields`,
+		id, owner, definitionID, version, digestOf(encoded), nonNilStrings(scrubbed),
+		s.box.KeyID(), sealed); err != nil {
 		return fmt.Errorf("vaultdb: store static resolution: %w", err)
 	}
 	return nil
@@ -406,22 +442,23 @@ func (s *Store) ExpireStatic(ctx context.Context, before time.Time) (int64, erro
 }
 
 // ScrubValues makes *Store a secrets.ScrubSource. It opens every live row of
-// the owner, static and dynamic, and reports each env the definition scrubs
-// under its definition name and env name. A tombstoned definition's live
-// values are still included: the tombstone removes the name from listing, not
-// the value from output that may already be in flight.
+// the owner, static and dynamic, and reports each env listed in that row's
+// scrub_fields under its definition name and env name. Membership is fixed when
+// the resolution is written, so editing the definition (flipping a field to
+// scrub:false, or removing it) cannot drop a still-live sealed value from the
+// scrub set: that would be fail-open. A tombstoned definition's live values are
+// still included for the same reason: the tombstone removes the name from
+// listing, not the value from output that may already be in flight.
 //
-// A non-secret field (scrub:false, such as a username) is excluded, matching
-// the sealed source; an all-fields definition scrubs every key it exposes. A
-// row that cannot be opened is skipped and reported in a joined error beside
-// the values that did open, so one rotated key does not make the scrub set
-// empty.
+// The definition is joined for its NAME only. A row that cannot be opened is
+// skipped and reported in a joined error beside the values that did open, so one
+// rotated key does not make the scrub set empty.
 func (s *Store) ScrubValues(ctx context.Context, owner string) ([]secrets.ScrubValue, error) {
 	if s.box == nil {
 		return nil, ErrNoKey
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT r.id::text, r.owner, r.key_id, r.sealed, d.name, d.all_fields, d.fields
+		SELECT r.id::text, r.owner, r.key_id, r.sealed, d.name, r.scrub_fields
 		FROM conversations.vault_resolution r
 		JOIN conversations.secret_definition d ON d.id = r.definition_id
 		WHERE r.owner = $1 AND r.ended_at IS NULL AND r.sealed IS NOT NULL
@@ -435,15 +472,14 @@ func (s *Store) ScrubValues(ctx context.Context, owner string) ([]secrets.ScrubV
 	var failures []error
 	for rows.Next() {
 		var (
-			id        string
-			rowOwner  string
-			keyID     string
-			sealed    []byte
-			name      string
-			allFields bool
-			fields    []secrets.Field
+			id          string
+			rowOwner    string
+			keyID       string
+			sealed      []byte
+			name        string
+			scrubFields []string
 		)
-		if err := rows.Scan(&id, &rowOwner, &keyID, &sealed, &name, &allFields, &fields); err != nil {
+		if err := rows.Scan(&id, &rowOwner, &keyID, &sealed, &name, &scrubFields); err != nil {
 			return out, fmt.Errorf("vaultdb: scan resolution: %w", err)
 		}
 		plaintext, err := s.box.Open(keyID, sealed, resolutionAAD(rowOwner, id))
@@ -457,7 +493,7 @@ func (s *Store) ScrubValues(ctx context.Context, owner string) ([]secrets.ScrubV
 			continue
 		}
 		for env, value := range values {
-			if !envScrubbed(fields, allFields, env) {
+			if !slices.Contains(scrubFields, env) {
 				continue
 			}
 			out = append(out, secrets.ScrubValue{Name: name, Field: env, Value: value})
@@ -479,17 +515,11 @@ func (s *Store) ScrubValues(ctx context.Context, owner string) ([]secrets.ScrubV
 	return out, nil
 }
 
-// envScrubbed reports whether env belongs to the definition's scrub set. An
-// all-fields definition exposes every returned key and scrubs all of them; a
-// declared field is scrubbed only when it says so.
-func envScrubbed(fields []secrets.Field, allFields bool, env string) bool {
-	if allFields {
-		return true
+// nonNilStrings makes a nil slice the empty array, because a nil []string is
+// SQL NULL and scrub_fields is NOT NULL.
+func nonNilStrings(ss []string) []string {
+	if ss == nil {
+		return []string{}
 	}
-	for _, f := range fields {
-		if f.Env == env {
-			return f.Scrub
-		}
-	}
-	return false
+	return ss
 }

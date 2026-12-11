@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -168,13 +169,13 @@ func TestVaultDBMarkTokenRevokedEndsChildResolutions(t *testing.T) {
 	c.Require().NoError(st.PutToken(ctx, owner, child, "accessor-1", "token-value", expires), "PutToken")
 
 	first, err := st.PutDynamic(ctx, owner, child, alpha.ID, 1, "lease-1", expires,
-		values(map[string]string{"TOKEN": "dynamic-alpha-value"}))
+		values(map[string]string{"TOKEN": "dynamic-alpha-value"}), []string{"TOKEN"})
 	c.Require().NoError(err, "PutDynamic alpha")
 	second, err := st.PutDynamic(ctx, owner, child, beta.ID, 1, "lease-2", expires,
-		values(map[string]string{"TOKEN": "dynamic-beta-value"}))
+		values(map[string]string{"TOKEN": "dynamic-beta-value"}), []string{"TOKEN"})
 	c.Require().NoError(err, "PutDynamic beta")
 	c.Require().NoError(st.PutStatic(ctx, owner, alpha.ID, 1,
-		values(map[string]string{"TOKEN": "static-value"})), "PutStatic")
+		values(map[string]string{"TOKEN": "static-value"}), []string{"TOKEN"}), "PutStatic")
 
 	c.Require().NoError(st.MarkTokenRevoked(ctx, child), "MarkTokenRevoked")
 
@@ -241,8 +242,9 @@ func TestVaultDBActiveDynamicIgnoresDeadRows(t *testing.T) {
 	child := newChildID()
 	future := time.Now().Add(time.Hour)
 	want := values(map[string]string{"TOKEN": "dynamic-token-value"})
+	c.Require().NoError(st.PutToken(ctx, owner, child, "accessor-1", "token-value", future), "PutToken")
 
-	live, err := st.PutDynamic(ctx, owner, child, def.ID, 1, "lease-live", future, want)
+	live, err := st.PutDynamic(ctx, owner, child, def.ID, 1, "lease-live", future, want, []string{"TOKEN"})
 	c.Require().NoError(err, "PutDynamic live")
 
 	id, got, leaseID, ok, err := st.ActiveDynamic(ctx, child, def.ID, 1)
@@ -257,14 +259,14 @@ func TestVaultDBActiveDynamicIgnoresDeadRows(t *testing.T) {
 	c.False(ok, "another version is a miss")
 
 	expired, err := st.PutDynamic(ctx, owner, child, def.ID, 3, "lease-expired",
-		time.Now().Add(-time.Minute), want)
+		time.Now().Add(-time.Minute), want, []string{"TOKEN"})
 	c.Require().NoError(err, "PutDynamic expired lease")
 	_, _, _, ok, err = st.ActiveDynamic(ctx, child, def.ID, 3)
 	c.Require().NoError(err, "ActiveDynamic of an expired lease")
 	c.False(ok, "an expired lease is a miss")
 	c.NotEmpty(expired, "the row exists but is not active")
 
-	ended, err := st.PutDynamic(ctx, owner, child, def.ID, 4, "lease-ended", future, want)
+	ended, err := st.PutDynamic(ctx, owner, child, def.ID, 4, "lease-ended", future, want, []string{"TOKEN"})
 	c.Require().NoError(err, "PutDynamic ended")
 	c.Require().NoError(st.EndResolution(ctx, ended), "EndResolution")
 	_, _, _, ok, err = st.ActiveDynamic(ctx, child, def.ID, 4)
@@ -286,8 +288,8 @@ func TestVaultDBStaticDedupeByDigest(t *testing.T) {
 	def := putDef(t, defs, owner, vaultDef("static", "secret/data/static", false,
 		secrets.Field{Key: "token", Env: "TOKEN", Scrub: true}))
 	first := values(map[string]string{"TOKEN": "static-token-value"})
-	c.Require().NoError(st.PutStatic(ctx, owner, def.ID, 1, first), "first PutStatic")
-	c.Require().NoError(st.PutStatic(ctx, owner, def.ID, 1, first), "second PutStatic")
+	c.Require().NoError(st.PutStatic(ctx, owner, def.ID, 1, first, []string{"OTHER"}), "first PutStatic")
+	c.Require().NoError(st.PutStatic(ctx, owner, def.ID, 1, first, []string{"TOKEN"}), "second PutStatic")
 
 	liveStatic := func() int {
 		var n int
@@ -300,13 +302,20 @@ func TestVaultDBStaticDedupeByDigest(t *testing.T) {
 	}
 	c.Eq(1, liveStatic(), "an identical set is stored once")
 
+	var dedupedScrub []string
+	err := pool.QueryRow(ctx, `
+		SELECT scrub_fields FROM conversations.vault_resolution
+		WHERE owner = $1 AND child_id IS NULL AND definition_id = $2::uuid`, owner, def.ID).Scan(&dedupedScrub)
+	c.Require().NoError(err, "read deduplicated scrub_fields")
+	c.EqDeep([]string{"TOKEN"}, dedupedScrub, "a deduplicated write refreshes scrub_fields")
+
 	// A second identical read bumps the row's last_resolved_at, so an expiry
 	// pass that runs afterwards no longer sees it as stale.
-	_, err := pool.Exec(ctx, `
+	_, err = pool.Exec(ctx, `
 		UPDATE conversations.vault_resolution SET last_resolved_at = '2000-01-01T00:00:00Z'
 		WHERE owner = $1 AND child_id IS NULL AND definition_id = $2::uuid`, owner, def.ID)
 	c.Require().NoError(err, "age the static row")
-	c.Require().NoError(st.PutStatic(ctx, owner, def.ID, 1, first), "re-read PutStatic")
+	c.Require().NoError(st.PutStatic(ctx, owner, def.ID, 1, first, []string{"TOKEN"}), "re-read PutStatic")
 
 	var refreshed bool
 	err = pool.QueryRow(ctx, `
@@ -317,7 +326,7 @@ func TestVaultDBStaticDedupeByDigest(t *testing.T) {
 	c.True(refreshed, "a deduplicated write bumps last_resolved_at")
 
 	c.Require().NoError(st.PutStatic(ctx, owner, def.ID, 2,
-		values(map[string]string{"TOKEN": "rotated-token-value"})), "rotated PutStatic")
+		values(map[string]string{"TOKEN": "rotated-token-value"}), []string{"TOKEN"}), "rotated PutStatic")
 	c.Eq(2, liveStatic(), "a rotated set is a second live row")
 }
 
@@ -340,12 +349,14 @@ func TestVaultDBExpireStatic(t *testing.T) {
 		secrets.Field{Key: "token", Env: "TOKEN", Scrub: true}))
 
 	c.Require().NoError(st.PutStatic(ctx, owner, oldDef.ID, 1,
-		values(map[string]string{"TOKEN": "old-static-value"})), "PutStatic old")
+		values(map[string]string{"TOKEN": "old-static-value"}), []string{"TOKEN"}), "PutStatic old")
 	c.Require().NoError(st.PutStatic(ctx, owner, newDef.ID, 1,
-		values(map[string]string{"TOKEN": "new-static-value"})), "PutStatic new")
+		values(map[string]string{"TOKEN": "new-static-value"}), []string{"TOKEN"}), "PutStatic new")
 	child := newChildID()
+	future := time.Now().Add(time.Hour)
+	c.Require().NoError(st.PutToken(ctx, owner, child, "accessor-1", "token-value", future), "PutToken")
 	dynamic, err := st.PutDynamic(ctx, owner, child, dynamicDef.ID, 1, "lease-1",
-		time.Now().Add(time.Hour), values(map[string]string{"TOKEN": "dynamic-value"}))
+		future, values(map[string]string{"TOKEN": "dynamic-value"}), []string{"TOKEN"})
 	c.Require().NoError(err, "PutDynamic")
 
 	// Age the old static row and the dynamic row, so the pass can only end
@@ -404,30 +415,32 @@ func TestVaultDBScrubValues(t *testing.T) {
 		secrets.Field{Key: "token", Env: "TOKEN", Scrub: true},
 		secrets.Field{Key: "user", Env: "PGUSER", Scrub: false}))
 	c.Require().NoError(st.PutStatic(ctx, owner, alpha.ID, 1,
-		values(map[string]string{"TOKEN": "alpha-static-value", "PGUSER": "bob"})), "PutStatic alpha")
+		values(map[string]string{"TOKEN": "alpha-static-value", "PGUSER": "bob"}), []string{"TOKEN"}), "PutStatic alpha")
 
 	beta := putDef(t, defs, owner, vaultDef("beta", "secret/data/beta", false,
 		secrets.Field{Key: "password", Env: "PASSWORD", Scrub: true}))
 	c.Require().NoError(defs.DeleteDefinition(ctx, owner, "beta"), "DeleteDefinition beta")
 	c.Require().NoError(st.PutStatic(ctx, owner, beta.ID, 1,
-		values(map[string]string{"PASSWORD": "tombstoned-static-value"})), "PutStatic beta")
+		values(map[string]string{"PASSWORD": "tombstoned-static-value"}), []string{"PASSWORD"}), "PutStatic beta")
 
 	gamma := putDef(t, defs, owner, vaultDef("gamma", "secret/data/gamma", false,
 		secrets.Field{Key: "api_key", Env: "API_KEY", Scrub: true}))
 	child := newChildID()
+	future := time.Now().Add(time.Hour)
+	c.Require().NoError(st.PutToken(ctx, owner, child, "accessor-1", "token-value", future), "PutToken")
 	dynamic, err := st.PutDynamic(ctx, owner, child, gamma.ID, 1, "lease-1",
-		time.Now().Add(time.Hour), values(map[string]string{"API_KEY": "gamma-dynamic-value"}))
+		future, values(map[string]string{"API_KEY": "gamma-dynamic-value"}), []string{"API_KEY"})
 	c.Require().NoError(err, "PutDynamic gamma")
 
 	delta := putDef(t, defs, owner, vaultDef("delta", "secret/data/delta", true))
 	c.Require().NoError(st.PutStatic(ctx, owner, delta.ID, 1,
-		values(map[string]string{"SECRET_DELTA_ANY_KEY": "all-fields-value"})), "PutStatic delta")
+		values(map[string]string{"SECRET_DELTA_ANY_KEY": "all-fields-value"}), []string{"SECRET_DELTA_ANY_KEY"}), "PutStatic delta")
 
 	foreignOwner := uniqueOwner(t, pool)
 	foreign := putDef(t, defs, foreignOwner, vaultDef("foreign", "secret/data/foreign", false,
 		secrets.Field{Key: "token", Env: "TOKEN", Scrub: true}))
 	c.Require().NoError(st.PutStatic(ctx, foreignOwner, foreign.ID, 1,
-		values(map[string]string{"TOKEN": "foreign-token-value"})), "PutStatic foreign")
+		values(map[string]string{"TOKEN": "foreign-token-value"}), []string{"TOKEN"}), "PutStatic foreign")
 
 	collect := func() map[string]string {
 		got, err := st.ScrubValues(ctx, owner)
@@ -455,6 +468,125 @@ func TestVaultDBScrubValues(t *testing.T) {
 	c.Eq(3, len(got), "only the ended resolution's value leaves the set")
 }
 
+// TestVaultDBScrubValuesSurviveDefinitionEdits pins that scrub membership is
+// fixed at resolution time, not read from the current definition. A value
+// sealed while its field was scrub:true stays in the scrub set after the field
+// is made scrub:false and after it is removed, because dropping it would be
+// fail-open. An env that was never in the set stays out.
+func TestVaultDBScrubValuesSurviveDefinitionEdits(t *testing.T) {
+	c := assert.NewCollecting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	box := newBox(t, 0x57)
+	st := vaultdb.New(pool, box)
+	owner := uniqueOwner(t, pool)
+	defs := secretsdb.New(pool, box)
+
+	original := putDef(t, defs, owner, vaultDef("rotating", "secret/data/rotating", false,
+		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true},
+		secrets.Field{Key: "user", Env: "PGUSER", Scrub: false}))
+	child := newChildID()
+	future := time.Now().Add(time.Hour)
+	c.Require().NoError(st.PutToken(ctx, owner, child, "accessor-1", "token-value", future), "PutToken")
+	_, err := st.PutDynamic(ctx, owner, child, original.ID, original.Version, "lease-1", future,
+		values(map[string]string{"PGPASSWORD": "dynamic-password-value", "PGUSER": "bob"}),
+		[]string{"PGPASSWORD"})
+	c.Require().NoError(err, "PutDynamic")
+
+	collect := func() map[string]string {
+		got, err := st.ScrubValues(ctx, owner)
+		c.Require().NoError(err, "ScrubValues")
+		out := make(map[string]string, len(got))
+		for _, v := range got {
+			out[v.Name+"/"+v.Field] = string(v.Value)
+		}
+		return out
+	}
+
+	got := collect()
+	c.Eq("dynamic-password-value", got["rotating/PGPASSWORD"], "the value is scrubbed")
+	_, present := got["rotating/PGUSER"]
+	c.False(present, "an env absent from the resolution's scrub set stays out")
+
+	// Flip the field to scrub:false. The live value must not leave the set.
+	putDef(t, defs, owner, vaultDef("rotating", "secret/data/rotating", false,
+		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: false},
+		secrets.Field{Key: "user", Env: "PGUSER", Scrub: false}))
+	got = collect()
+	c.Eq("dynamic-password-value", got["rotating/PGPASSWORD"],
+		"a scrub:false edit cannot drop a still-live sealed value")
+
+	// Remove the field altogether. The old value still reaches output, so it
+	// must still be scrubbed.
+	putDef(t, defs, owner, vaultDef("rotating", "secret/data/rotating", false,
+		secrets.Field{Key: "user", Env: "PGUSER", Scrub: false}))
+	got = collect()
+	c.Eq("dynamic-password-value", got["rotating/PGPASSWORD"],
+		"removing the field cannot drop a still-live sealed value")
+}
+
+// TestVaultDBPutDynamicRefusesAfterRevoke pins the resolve/revoke race: the
+// insert locks the child's token row FOR SHARE, so a child whose token is
+// revoked (or absent) cannot gain a live dynamic row, and a live resolve raced
+// by a revoke still ends with the row.
+func TestVaultDBPutDynamicRefusesAfterRevoke(t *testing.T) {
+	c := assert.NewCollecting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	box := newBox(t, 0x58)
+	st := vaultdb.New(pool, box)
+	owner := uniqueOwner(t, pool)
+	defs := secretsdb.New(pool, box)
+
+	def := putDef(t, defs, owner, vaultDef("dynamic", "secret/data/dynamic", false,
+		secrets.Field{Key: "token", Env: "TOKEN", Scrub: true}))
+	child := newChildID()
+	future := time.Now().Add(time.Hour)
+	want := values(map[string]string{"TOKEN": "dynamic-token-value"})
+
+	liveRows := func() int {
+		var n int
+		err := pool.QueryRow(ctx, `
+			SELECT count(*) FROM conversations.vault_resolution
+			WHERE child_id = $1 AND ended_at IS NULL`, child).Scan(&n)
+		c.Require().NoError(err, "count live rows for the child")
+		return n
+	}
+
+	// No token row at all is refused before anything is written.
+	_, err := st.PutDynamic(ctx, owner, child, def.ID, 1, "lease-0", future, want, []string{"TOKEN"})
+	c.ErrorContains(err, "no live Vault token", "a child without a token is refused")
+	c.Eq(0, liveRows(), "a refused insert writes no row")
+
+	// A revoked token is refused the same way, and the refusal never names the
+	// token value.
+	const tokenValue = "vault-token-secret-42"
+	c.Require().NoError(st.PutToken(ctx, owner, child, "accessor-1", tokenValue, future), "PutToken")
+	c.Require().NoError(st.MarkTokenRevoked(ctx, child), "MarkTokenRevoked")
+	_, err = st.PutDynamic(ctx, owner, child, def.ID, 1, "lease-1", future, want, []string{"TOKEN"})
+	c.ErrorContains(err, "no live Vault token", "a revoked child is refused")
+	c.False(strings.Contains(err.Error(), tokenValue), "the refusal carries no token")
+	c.Eq(0, liveRows(), "a refused insert after revoke writes no row")
+
+	// A live token allows the insert, and a later revoke still ends it.
+	c.Require().NoError(st.PutToken(ctx, owner, child, "accessor-2", "replacement-token", future), "PutToken again")
+	id, err := st.PutDynamic(ctx, owner, child, def.ID, 1, "lease-2", future, want, []string{"TOKEN"})
+	c.Require().NoError(err, "PutDynamic with a live token")
+	c.Eq(1, liveRows(), "the live resolve writes its row")
+
+	c.Require().NoError(st.MarkTokenRevoked(ctx, child), "second MarkTokenRevoked")
+	var (
+		ended  bool
+		sealed bool
+	)
+	err = pool.QueryRow(ctx, `
+		SELECT ended_at IS NOT NULL, sealed IS NULL
+		FROM conversations.vault_resolution WHERE id = $1::uuid`, id).Scan(&ended, &sealed)
+	c.Require().NoError(err, "read the resolution")
+	c.True(ended, "the revoke ends the live row")
+	c.True(sealed, "the revoke nulls the live row's sealed bytes")
+}
+
 // TestVaultDBNilBox pins that a daemon without RAFIKI_SECRETS_KEY can neither
 // seal nor open, and never falls back to plaintext.
 func TestVaultDBNilBox(t *testing.T) {
@@ -476,7 +608,7 @@ func TestVaultDBNilBox(t *testing.T) {
 	c.ErrorIs(err, vaultdb.ErrNoKey, "LiveTokens")
 
 	_, err = st.PutDynamic(ctx, owner, child, uuid.NewString(), 1, "lease", expires,
-		values(map[string]string{"TOKEN": "value"}))
+		values(map[string]string{"TOKEN": "value"}), []string{"TOKEN"})
 	c.ErrorIs(err, vaultdb.ErrNoKey, "PutDynamic")
 	_, _, _, ok, err = st.ActiveDynamic(ctx, child, uuid.NewString(), 1)
 	c.ErrorIs(err, vaultdb.ErrNoKey, "ActiveDynamic")
@@ -487,7 +619,7 @@ func TestVaultDBNilBox(t *testing.T) {
 	c.ErrorIs(err, vaultdb.ErrNoKey, "LiveLeases")
 
 	c.ErrorIs(st.PutStatic(ctx, owner, uuid.NewString(), 1,
-		values(map[string]string{"TOKEN": "value"})), vaultdb.ErrNoKey, "PutStatic")
+		values(map[string]string{"TOKEN": "value"}), []string{"TOKEN"}), vaultdb.ErrNoKey, "PutStatic")
 	_, err = st.ExpireStatic(ctx, time.Now())
 	c.ErrorIs(err, vaultdb.ErrNoKey, "ExpireStatic")
 	_, err = st.ScrubValues(ctx, owner)

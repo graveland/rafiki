@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS conversations.vault_resolution (
   lease_id         text NOT NULL DEFAULT '',
   lease_expires_at timestamptz,
   digest           text NOT NULL,   -- sha256 hex of the canonical env->value JSON
+  scrub_fields     text[] NOT NULL DEFAULT '{}', -- env names whose values must be scrubbed
   key_id           text NOT NULL DEFAULT '',
   sealed           bytea,           -- NULL once ended (crypto-shred)
   last_resolved_at timestamptz NOT NULL DEFAULT now(),
