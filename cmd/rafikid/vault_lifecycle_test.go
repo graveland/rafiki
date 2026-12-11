@@ -52,6 +52,7 @@ type lifecycleVault struct {
 	leaseStatus int
 	revokeStat  int
 	renewDelay  time.Duration
+	revokeDelay time.Duration
 	inFlight    int
 	maxInFlight int
 	// renewStarted receives one value each time a renewal is accepted, so a
@@ -124,8 +125,11 @@ func (f *lifecycleVault) handle(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/auth/token/revoke-self"):
 		f.mu.Lock()
 		f.revokes = append(f.revokes, token)
-		status := f.revokeStat
+		status, delay := f.revokeStat, f.revokeDelay
 		f.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
 		if status != 0 {
 			fail(status)
 			return
@@ -161,6 +165,14 @@ func (f *lifecycleVault) setRenewDelay(delay time.Duration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.renewDelay = delay
+}
+
+// setRevokeDelay makes every token revoke take delay, to make one end-of-use
+// evaluation slow.
+func (f *lifecycleVault) setRevokeDelay(delay time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.revokeDelay = delay
 }
 
 // peakConcurrency reports the most renewals the fake ever had in flight at once.
@@ -315,6 +327,19 @@ func (f *vaultLifecycleFixture) advance(d time.Duration) {
 	f.now = f.now.Add(d)
 }
 
+// followWallClock makes the lifecycle's clock start at the fixture's now and
+// advance with real time, so work that takes real seconds also costs simulated
+// seconds. Renewal timestamps written before this call stay absolute.
+func (f *vaultLifecycleFixture) followWallClock() time.Time {
+	base := f.now
+	start := time.Now()
+	f.life.now = func() time.Time { return base.Add(time.Since(start)) }
+	return base
+}
+
+// now reads the lifecycle's clock.
+func (f *vaultLifecycleFixture) clockNow() time.Time { return f.life.now() }
+
 // waitFor polls cond until it holds or the test's deadline passes.
 func waitForVaultLifecycle(t *testing.T, what string, cond func() bool) {
 	t.Helper()
@@ -425,6 +450,91 @@ func TestVaultLifecyclePrunesStaleLifetimes(t *testing.T) {
 	f.life.pass(t.Context())
 	ck.False(f.hasLifetime("token:"+gone), "a revoked row's baseline is pruned")
 	ck.True(f.hasLifetime("token:"+kept), "the live row's baseline stays")
+}
+
+// TestVaultLifecycleSlowPassDoesNotLapseTheNextRenewal pins the wake's origin:
+// it is measured from the pass's COMPLETION, so a sweep whose renewals take
+// longer than a third of the period does not push the next renewal past the
+// expiry. The clock follows real time, so the slow pass costs simulated time
+// exactly as it would in the daemon.
+func TestVaultLifecycleSlowPassDoesNotLapseTheNextRenewal(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	f.fv.setTTL(3)
+	id := f.child(t, protocol.StatusIdle, nil)
+	f.putToken(t, id, f.now.Add(3*time.Second))
+	start := f.followWallClock()
+	f.fv.setRenewDelay(2 * time.Second) // longer than lifetime/3, and long enough that a wake counted from the pass start overshoots the expiry
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		expires, revoked := f.tokenExpiry(t, id)
+		ck.False(revoked, "the token must never be revoked")
+		ck.True(expires.After(f.clockNow()), "the row lapsed %s into the run", f.clockNow().Sub(start))
+		wait := f.life.pass(t.Context())
+		if wait <= 0 || wait > f.life.tick {
+			wait = f.life.tick
+		}
+		if wait < vaultMinRenewWake {
+			wait = vaultMinRenewWake
+		}
+		time.Sleep(wait)
+	}
+	renews, _, _ := f.fv.counts()
+	ck.True(renews >= 2, "the token was renewed repeatedly, got %d", renews)
+}
+
+// TestVaultLifecyclePendingEndDoesNotStarveARenewal pins the sweep's ordering
+// and budgets: pending end-of-use work runs after the renewals and on its own
+// budget, so a slow revoke cannot stop a due renewal from starting.
+func TestVaultLifecyclePendingEndDoesNotStarveARenewal(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	f.life.passBudget = 50 * time.Millisecond
+	f.life.pendingBudget = 50 * time.Millisecond
+
+	renewable := f.child(t, protocol.StatusIdle, nil)
+	f.putToken(t, renewable, f.now.Add(60*time.Second))
+	f.life.pass(t.Context()) // fix the renewal baseline
+	f.advance(50 * time.Second)
+
+	// The pending end appears only now, so the measured pass is the one that
+	// runs both.
+	stuck := f.child(t, protocol.StatusExited, nil)
+	f.putToken(t, stuck, f.now.Add(time.Hour))
+	f.c.keepVaultEndPending(stuck, nil)
+	f.fv.setRevokeDelay(400 * time.Millisecond) // far past the pending budget
+
+	f.life.pass(t.Context())
+
+	renews, _, revokes := f.fv.counts()
+	ck.Eq(1, renews, "the due renewal ran even though a pending end was slow")
+	ck.Eq(1, revokes, "the pending end ran too")
+	ck.True(f.revoked(t, stuck), "the slow end finished within its own allowance")
+}
+
+// TestVaultLifecycleCloseFailureKeepsTheMemo pins the close half of the retry:
+// the row is deleted during Close, so a failed revoke must record the close memo
+// or the pending retry finds nothing it may touch.
+func TestVaultLifecycleCloseFailureKeepsTheMemo(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := f.child(t, protocol.StatusExited, nil)
+	f.putToken(t, id, f.now.Add(time.Hour))
+
+	good := f.rt.store
+	f.rt.store = vaultdb.New(f.pool, nil) // a store with no key: the revoke fails
+	ck.NoError(f.c.Close(id), "close survives a Vault failure")
+	ck.True(f.c.vaultClosedChild(id), "a failed close revoke records the close memo")
+	ck.Eq(1, len(f.life.pendingEndList()), "the work stays pending")
+	_, _, revokes := f.fv.counts()
+	ck.Eq(0, revokes, "nothing was revoked yet")
+
+	f.rt.store = good
+	f.life.retryPendingEnds(t.Context())
+	ck.True(f.revoked(t, id), "the retry revokes through the memo")
+	ck.False(f.c.vaultClosedChild(id), "the memo goes with the finished work")
+	ck.Eq(0, len(f.life.pendingEndList()), "the finished work leaves the pending set")
 }
 
 // TestVaultLifecycleCancelledRenewalDoesNotRevoke pins the shutdown rule for
@@ -551,14 +661,35 @@ func TestVaultLifecycleExitEndsTheToken(t *testing.T) {
 	_, _, revokes = f.fv.counts()
 	ck.Eq(1, revokes, "a second end of use revokes nothing")
 
-	// An EXPIRED row carries no live token but must still be tombstoned: a
-	// late resolve could otherwise replace it in place and mint a fresh token.
+	// An EXPIRED row carries no live credential, so end of use leaves it alone
+	// rather than taking the claim for it: the renewer never sees the row
+	// (LiveTokens filters it), every resolve needs a live child or a tracked
+	// job, and a later resume replaces it in place. The same ruling covers a row
+	// that expired while the daemon was down.
 	expired := f.child(t, protocol.StatusExited, nil)
 	f.putToken(t, expired, f.now.Add(-time.Minute))
 	f.c.maybeEndVault(expired)
 	_, _, revokes = f.fv.counts()
 	ck.Eq(1, revokes, "an expired token has no live credential to revoke")
-	ck.True(f.revoked(t, expired), "an expired token row is tombstoned")
+	ck.False(f.revoked(t, expired), "an expired token row is left to the resume that replaces it")
+}
+
+// TestVaultLifecycleTakesNoClaimWhenNothingIsOwed pins the cheap pre-checks: a
+// child with no live token is not a revoke candidate, so the evaluation never
+// contends for its lifecycle claim (a boot-time job-exit replay must not make an
+// auto-resume see the claim busy for a child it has nothing to end).
+func TestVaultLifecycleTakesNoClaimWhenNothingIsOwed(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := f.child(t, protocol.StatusExited, nil) // no token row at all
+	ck.True(f.c.spawnClaims.tryClaim(id), "a resume holds the claim")
+	t.Cleanup(func() { f.c.spawnClaims.release(id) })
+
+	f.c.maybeEndVault(id)
+	ck.Eq(0, len(f.life.pendingEndList()), "nothing is owed, so nothing is pended")
+	_, _, revokes := f.fv.counts()
+	ck.Eq(0, revokes, "nothing was revoked")
+	ck.False(f.c.spawnClaims.tryClaim(id), "the caller's claim was never taken or released")
 }
 
 // TestVaultLifecycleSkipsAResumeInFlight pins the resume/revoke exclusion: a
@@ -571,21 +702,33 @@ func TestVaultLifecycleSkipsAResumeInFlight(t *testing.T) {
 	f := newVaultLifecycleFixture(t)
 	id := f.child(t, protocol.StatusExited, nil)
 	f.putToken(t, id, f.now.Add(time.Hour))
-	ck.NoError(f.rt.store.MarkTokenRevoked(t.Context(), id), "revoke at exit")
-
-	f.c.clearVaultRevocationOnResume(t.Context(), id)
-	ck.True(f.c.spawnClaims.tryClaim(id), "hold the resume claim")
 	t.Cleanup(func() { f.c.spawnClaims.release(id) })
+
+	ck.True(f.c.spawnClaims.tryClaim(id), "hold the resume claim")
 	f.c.maybeEndVault(id)
 	_, _, revokes := f.fv.counts()
-	ck.Eq(0, revokes, "an end of use must not race a resume's clear")
-	ck.False(f.revoked(t, id), "the resumed child's token row stays open")
+	ck.Eq(0, revokes, "an end of use must not race a resume")
+	ck.False(f.revoked(t, id), "the token row a resume is about to reuse stays live")
 	ck.Eq(1, len(f.life.pendingEndList()), "the work stays owed for the next sweep")
 
 	f.c.spawnClaims.release(id)
 	f.life.retryPendingEnds(t.Context())
 	ck.True(f.revoked(t, id), "once the claim is gone the exited child's token is revoked")
 	ck.Eq(0, len(f.life.pendingEndList()), "the finished work leaves the pending set")
+
+	// The row a resume just reopened is EXPIRED, so nothing is owed for it
+	// anyway: with the claim held the evaluation neither revokes nor takes the
+	// claim.
+	cleared := f.child(t, protocol.StatusExited, nil)
+	f.putToken(t, cleared, f.now.Add(time.Hour))
+	ck.NoError(f.rt.store.MarkTokenRevoked(t.Context(), cleared), "revoke at exit")
+	f.c.clearVaultRevocationOnResume(t.Context(), cleared)
+	ck.True(f.c.spawnClaims.tryClaim(cleared), "hold the resume claim")
+	defer f.c.spawnClaims.release(cleared)
+	f.c.maybeEndVault(cleared)
+	_, _, revokes = f.fv.counts()
+	ck.Eq(1, revokes, "a just-cleared row is not revoked")
+	ck.False(f.revoked(t, cleared), "the resumed child's token row stays open")
 }
 
 // TestVaultLifecycleRetriesATransientTokenFailure pins the retry: a store read

@@ -31,10 +31,14 @@ const (
 	vaultMinRenewWake    = 250 * time.Millisecond
 	vaultStaticEvery     = time.Hour
 	vaultStaticRetention = 30 * 24 * time.Hour
-	// vaultPassBudget bounds one sweep's total work, so a fleet of slow rows
-	// cannot stretch a single pass without limit; whatever it did not reach is
-	// still due and is attempted by the next pass.
+	// vaultPassBudget bounds how long one sweep spends starting renewals, so a
+	// fleet of slow rows cannot stretch a single pass without limit; whatever it
+	// did not reach is still due and is attempted by the next pass.
 	vaultPassBudget = 30 * time.Second
+	// vaultPendingEndBudget bounds one sweep's retried end-of-use work
+	// separately, so a slow revoke spends its own allowance instead of the
+	// renewals'.
+	vaultPendingEndBudget = 30 * time.Second
 	// vaultRenewWorkers bounds how many rows one pass renews at a time. A
 	// renewal is one HTTP call with its own timeout, so a serial sweep would
 	// let one unreachable server delay every other row by a full call timeout.
@@ -137,6 +141,8 @@ type vaultLifecycle struct {
 
 	tick            time.Duration
 	callTimeout     time.Duration
+	passBudget      time.Duration
+	pendingBudget   time.Duration
 	recoveryGrace   time.Duration
 	staticRetention time.Duration
 	staticEvery     time.Duration
@@ -173,6 +179,8 @@ func newVaultLifecycle(ctrl *Controller, rt *vaultRuntime) *vaultLifecycle {
 		rt:              rt,
 		tick:            vaultLifecycleTick,
 		callTimeout:     vaultCallTimeout,
+		passBudget:      vaultPassBudget,
+		pendingBudget:   vaultPendingEndBudget,
 		recoveryGrace:   vaultRecoveryRevokeGrace,
 		staticRetention: vaultStaticRetention,
 		staticEvery:     vaultStaticEvery,
@@ -230,20 +238,26 @@ func (l *vaultLifecycle) run(ctx context.Context) {
 // pass performs one sweep and reports how long to wait before the next: the
 // tick, unless a row's next renewal is sooner.
 //
-// The budget bounds how long a pass spends STARTING work. A renewal already in
-// flight keeps its own call timeout, because a renewal that failed for the
-// sweep's budget rather than Vault's answer must not be mistaken for a refusal
-// (which revokes the token); rows the budget did not reach are still due and are
+// The budget bounds how long a pass spends STARTING renewals. A renewal already
+// in flight keeps its own call timeout, because one that failed for the sweep's
+// budget rather than Vault's answer must not be mistaken for a refusal (which
+// revokes the token); rows the budget did not reach are still due and are
 // attempted by the next pass.
+//
+// The wait is measured from the pass's COMPLETION: the caller sleeps after the
+// pass returns, so a wait counted from the start would add the pass's own
+// duration to it and let a slow sweep renew a short-period row late. Pending
+// end-of-use work runs LAST, under its own budget, so a slow revoke can never
+// keep a due renewal from starting.
 func (l *vaultLifecycle) pass(parent context.Context) time.Duration {
 	if parent.Err() != nil {
 		return l.tick
 	}
-	budget, cancel := context.WithTimeout(parent, vaultPassBudget)
+	started := time.Now()
+	budget, cancel := context.WithTimeout(parent, l.passBudget)
 	defer cancel()
 	now := l.now()
 	next := l.tick
-	l.retryPendingEnds(budget)
 	if wait := l.renewTokens(parent, budget, now); wait > 0 && wait < next {
 		next = wait
 	}
@@ -251,6 +265,20 @@ func (l *vaultLifecycle) pass(parent context.Context) time.Duration {
 		next = wait
 	}
 	l.expireStatic(budget, now)
+
+	pendingBudget, pendingCancel := context.WithTimeout(parent, l.pendingBudget)
+	l.retryPendingEnds(pendingBudget)
+	pendingCancel()
+
+	// Subtract the time the pass itself took, so the sleep that follows lands on
+	// the deadline the renewals computed rather than that deadline plus this
+	// sweep's duration.
+	if elapsed := time.Since(started); elapsed > 0 {
+		next -= elapsed
+	}
+	if next < vaultMinRenewWake {
+		next = vaultMinRenewWake
+	}
 	return next
 }
 
@@ -700,6 +728,20 @@ func (c *Controller) maybeEndVault(childID string) {
 	if c.secrets.vault == nil || childID == "" {
 		return
 	}
+	// The cheap checks run WITHOUT the claim first. Holding the claim across a
+	// revoke (up to the 10 s call timeout) makes every other lifecycle verb for
+	// this child skip, and a boot-time job-exit replay must not consume an
+	// auto-resume that way: an evaluation that finds nothing to end never takes
+	// the claim at all.
+	owed, err := c.vaultEndOwed(childID)
+	if err != nil {
+		c.keepVaultEndPending(childID, err)
+		return
+	}
+	if !owed {
+		c.clearVaultEndPending(childID)
+		return
+	}
 	if !c.spawnClaims.tryClaimStopped(childID) {
 		// A resume, a spawn or another lifecycle verb owns the child right
 		// now. Leave the work owed rather than racing it.
@@ -707,11 +749,57 @@ func (c *Controller) maybeEndVault(childID string) {
 		return
 	}
 	defer c.spawnClaims.release(childID)
+	// Everything is re-checked under the claim: the state above may have moved
+	// between it and the claim, and only the claim guarantees it has not.
 	if err := c.endVaultUse(childID); err != nil {
 		c.keepVaultEndPending(childID, err)
 		return
 	}
 	c.clearVaultEndPending(childID)
+}
+
+// vaultEndOwed reports whether childID's end of use is actually owed, without
+// taking the lifecycle claim: the child is exited, this daemon owns its row,
+// nothing is running it, and there is a token or a close memo to end.
+//
+// It reads the token, which is one row read with no Vault call: that is what
+// keeps the common case (a child that never used Vault) out of the claim.
+func (c *Controller) vaultEndOwed(childID string) (bool, error) {
+	rt := c.secrets.vault
+	if rt == nil || c.st == nil || c.stopping.Load() {
+		return false, nil
+	}
+	if snap, ok := c.st.Get(childID); ok {
+		if snap.Status != protocol.StatusExited || !c.ownsChildRow(snap) {
+			return false, nil
+		}
+	} else if !c.vaultClosedChild(childID) {
+		// No row and no close memo: another daemon's child, or one this daemon
+		// never loaded. Not ours to end.
+		return false, nil
+	}
+	if c.cm != nil {
+		if _, live := c.cm.Get(childID); live {
+			return false, nil
+		}
+	}
+	if c.runningJobsFor(childID) != 0 {
+		return false, nil
+	}
+	if c.vaultClosedChild(childID) {
+		return true, nil
+	}
+	// Only a LIVE token is worth the claim. An EXPIRED row is deliberately left
+	// alone: the renewer never sees it (LiveTokens filters it), every resolve
+	// path needs a live child or a tracked job, and a later resume replaces the
+	// row in place.
+	ctx, cancel := context.WithTimeout(context.Background(), vaultCallTimeout)
+	defer cancel()
+	_, _, _, ok, err := rt.store.Token(ctx, childID)
+	if err != nil {
+		return false, fmt.Errorf("reading the token: %w", err)
+	}
+	return ok, nil
 }
 
 // endVaultUse is one end-of-use evaluation for a caller that holds the child's

@@ -226,6 +226,12 @@ type Controller struct {
 	// executor connecting DURING the walk must not sweep a half-filled set.
 	recoveryWalk recoveryGate
 
+	// claimRetryDelay and claimRetryWindow bound how a recovery resume waits
+	// for a lifecycle claim another verb holds (see spawnRecoveryResume).
+	// Fields rather than constants so a test can shorten them.
+	claimRetryDelay  time.Duration
+	claimRetryWindow time.Duration
+
 	// heldLeases maps childID to the conversation lease this daemon holds for
 	// it. Guarded by heldLeasesMu.
 	heldLeasesMu sync.Mutex
@@ -986,6 +992,8 @@ func NewController(st *childstore.Store, stateDir, logsDir, socketPath string, d
 		skillStore:        skillStore,
 		providers:         prov,
 		heldLeases:        make(map[string]store.Lease),
+		claimRetryDelay:   claimRetryDelay,
+		claimRetryWindow:  claimRetryWindow,
 		native:            nativebus.New(),
 		evlog:             events,
 		eventSweeper:      sweeper,
@@ -4635,11 +4643,17 @@ func (c *Controller) Close(childID string) error {
 	// does), because maybeEndVault would otherwise see the claim taken and
 	// leave the work to a sweep. When another close owns the claim, that close
 	// runs the same check.
+	//
+	// A failed revoke records the close memo the same way a running job does:
+	// the row is deleted right below, so without it the pending retry would
+	// find no row and no memo, conclude nothing is owed, and leave the token
+	// neither renewed nor revoked.
 	if owns && c.secrets.vault != nil {
 		if c.runningJobsFor(childID) > 0 {
 			c.rememberVaultClosedChild(childID)
 		} else if claimed {
 			if err := c.endVaultUse(childID); err != nil {
+				c.rememberVaultClosedChild(childID)
 				c.keepVaultEndPending(childID, err)
 			}
 		}

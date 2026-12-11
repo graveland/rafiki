@@ -72,7 +72,22 @@ func claudeWasWorkingAtDeath(rec childstore.ChildRecord) bool {
 // request from the store, exactly as an immediate launch would.
 type pendingResume struct {
 	rec childstore.ChildRecord
+	// claimDeadline is when a resume deferred by a busy lifecycle claim gives
+	// up and leaves the child pending for the next connect sweep. Zero for an
+	// executor-blocked entry, which has no deadline by design.
+	claimDeadline time.Time
 }
+
+// A recovery resume that finds its child claimed by another lifecycle verb (an
+// end-of-use revoke, a close, a spawn) must not consume the resume: the claim
+// is short-lived work, and dropping the child here would leave it exited for
+// good. It is pended and retried at claimRetryDelay until claimRetryWindow has
+// passed, which is longer than one Vault call (vaultCallTimeout); only then
+// does the resume stop competing and leave the child to the connect sweep.
+const (
+	claimRetryDelay  = 250 * time.Millisecond
+	claimRetryWindow = 15 * time.Second
+)
 
 // pendingResumes is the Controller's set of executor-blocked recovery
 // resumes.
@@ -245,11 +260,67 @@ func (c *Controller) spawnRecoveryResume(pr pendingResume) bool {
 		return false
 	}
 	if !c.spawnClaims.tryClaim(id) {
-		slog.Warn("child lifecycle operation in progress; not auto-resuming", "childId", id)
+		// Another lifecycle verb owns the child right now. Do NOT consume the
+		// resume: keep it pending and retry shortly, so a claim that outlives
+		// this instant (an end-of-use revoke, a close) cannot leave the child
+		// exited for good. Only a claim still held at the end of the window
+		// leaves the child to the connect sweep.
+		c.deferPendingResume(pr)
 		return true
 	}
 	c.launchClaimedRecoveryResume(pr)
 	return true
+}
+
+// deferPendingResume keeps pr pending and arms the claim retry. The first
+// deferral fixes the window's deadline; later ones reuse it.
+func (c *Controller) deferPendingResume(pr pendingResume) {
+	id := pr.rec.ChildID
+	if pr.claimDeadline.IsZero() {
+		pr.claimDeadline = time.Now().Add(c.claimRetryWindow)
+	}
+	c.pendResume(pr)
+	go c.retryBusyPendingResume(id)
+}
+
+// retryBusyPendingResume re-attempts one pended resume whose claim was busy,
+// every claimRetryDelay until it takes the claim or the window ends. It reads
+// the pending entry each time, so a child dropped by a close is never resumed.
+func (c *Controller) retryBusyPendingResume(id string) {
+	for {
+		timer := time.NewTimer(c.claimRetryDelay)
+		select {
+		case <-timer.C:
+		case <-c.controlContext().Done():
+			timer.Stop()
+			return
+		}
+		if c.stopping.Load() {
+			return
+		}
+		pr, ok := c.pendingResumeFor(id)
+		if !ok {
+			return
+		}
+		if c.spawnClaims.tryClaim(id) {
+			c.dropPendingResume(id)
+			c.launchClaimedRecoveryResume(pr)
+			return
+		}
+		if !time.Now().Before(pr.claimDeadline) {
+			slog.Warn("child lifecycle operation still in progress; leaving the resume to the connect sweep",
+				"childId", id)
+			return
+		}
+	}
+}
+
+// pendingResumeFor returns the child's pending entry, if it is still waiting.
+func (c *Controller) pendingResumeFor(childID string) (pendingResume, bool) {
+	c.pendingResumes.mu.Lock()
+	defer c.pendingResumes.mu.Unlock()
+	pr, ok := c.pendingResumes.m[childID]
+	return pr, ok
 }
 
 func (c *Controller) launchClaimedRecoveryResume(pr pendingResume) {

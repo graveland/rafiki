@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -269,4 +270,54 @@ func TestLostDarajaRelaunchPendsUntilItsExecutorConnects(t *testing.T) {
 	fp.live = []execpool.LiveExecutor{exDescribe("e_home", []string{"claude"})}
 	c.sweepPendingResumes()
 	ck.Eq(0, c.pendingCount(), "the connect sweep must launch the relaunch")
+}
+
+// TestBusyClaimDoesNotConsumeARecoveryResume pins the boot-time hand-off: an
+// end-of-use evaluation (or any lifecycle verb) holding a child's claim must not
+// consume its auto-resume. The resume stays pending and a short retry takes it
+// once the claim is released; only the whole retry window passing leaves the
+// child to the connect sweep.
+func TestBusyClaimDoesNotConsumeARecoveryResume(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	c.claimRetryDelay = 10 * time.Millisecond
+	c.claimRetryWindow = 5 * time.Second
+	id := fmt.Sprintf("c_claim_wait_%d", time.Now().UnixNano())
+	seedExitedFundiChild(t, c, id, "", nil)
+	snap, ok := c.st.Get(id)
+	ck.True(ok, "the child is in the store")
+	rec := childstore.RecordFromSnapshot(snap)
+	t.Cleanup(func() { c.spawnClaims.release(id) })
+
+	ck.True(c.spawnClaims.tryClaim(id), "hold the child's claim")
+	ck.True(c.spawnRecoveryResume(pendingResume{rec: rec}),
+		"a busy claim keeps this boot's hold on the child")
+	ck.Eq(1, c.pendingCount(), "the resume is pended, not dropped")
+
+	time.Sleep(3 * c.claimRetryDelay)
+	ck.Eq(1, c.pendingCount(), "the retry keeps waiting while the claim is held")
+
+	c.spawnClaims.release(id)
+	waitForVaultLifecycle(t, "the deferred resume to launch", func() bool {
+		cur, ok := c.st.Get(id)
+		return ok && cur.Status != protocol.StatusExited
+	})
+	ck.Eq(0, c.pendingCount(), "the launched resume leaves the pending set")
+}
+
+// TestStoppingDaemonSkipsARecoveryResume pins the other half: a claim held by a
+// stopping daemon still skips, and nothing is pended (the next boot re-walks the
+// row).
+func TestStoppingDaemonSkipsARecoveryResume(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	c.stopping.Store(true)
+	rec := childstore.ChildRecord{
+		ChildID: "c_stopping",
+		Kind:    protocol.KindFundi,
+		Status:  string(protocol.StatusIdle),
+		Cwd:     t.TempDir(),
+	}
+	ck.False(c.spawnRecoveryResume(pendingResume{rec: rec}), "a stopping daemon keeps nothing")
+	ck.Eq(0, c.pendingCount(), "nothing is pended")
 }
