@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"strings"
@@ -30,6 +31,14 @@ const (
 	vaultMinRenewWake    = 250 * time.Millisecond
 	vaultStaticEvery     = time.Hour
 	vaultStaticRetention = 30 * 24 * time.Hour
+	// vaultPassBudget bounds one sweep's total work, so a fleet of slow rows
+	// cannot stretch a single pass without limit; whatever it did not reach is
+	// still due and is attempted by the next pass.
+	vaultPassBudget = 30 * time.Second
+	// vaultRenewWorkers bounds how many rows one pass renews at a time. A
+	// renewal is one HTTP call with its own timeout, so a serial sweep would
+	// let one unreachable server delay every other row by a full call timeout.
+	vaultRenewWorkers = 4
 	// vaultRecoveryRevokeGrace lets executors reconnect and replay their
 	// running jobs into c.jobRunning before a boot decides an exited child has
 	// no work left. The renewer keeps every token alive meanwhile.
@@ -133,15 +142,24 @@ type vaultLifecycle struct {
 	staticEvery     time.Duration
 	now             func() time.Time
 
-	// mu guards lifetimes and staticAt. lifetimes is the longest lifetime
-	// observed for a row, keyed "token:<child>" or "lease:<row id>", which is
-	// the denominator "one third remaining" needs: the store records only an
-	// expiry, and renewing at a fraction of the CURRENT remaining lifetime
-	// without a denominator that grows back would renew every tick.
+	// mu guards lifetimes, staticAt and the pending end-of-use work. lifetimes
+	// is the longest lifetime observed for a row, keyed "token:<child>" or
+	// "lease:<row id>", which is the denominator "one third remaining" needs:
+	// the store records only an expiry, and renewing at a fraction of the
+	// CURRENT remaining lifetime without a denominator that grows back would
+	// renew every tick. Entries are pruned as rows leave the live set.
 	lifetimes map[string]time.Duration
 	// staticAt is when the static sweep last ran, so it runs hourly rather than
 	// on every tick.
 	staticAt time.Time
+	// pendingEnds is the end-of-use work still owed: a child whose evaluation
+	// found a lifecycle operation in flight, or whose store call failed
+	// transiently. Each pass retries everything here; a successful evaluation
+	// removes the entry.
+	pendingEnds map[string]struct{}
+	// pendingLogged is the children already warned about, so a retrying sweep
+	// logs one WARN per pending spell rather than one per tick.
+	pendingLogged map[string]bool
 
 	mu sync.Mutex
 
@@ -211,30 +229,56 @@ func (l *vaultLifecycle) run(ctx context.Context) {
 
 // pass performs one sweep and reports how long to wait before the next: the
 // tick, unless a row's next renewal is sooner.
-func (l *vaultLifecycle) pass(ctx context.Context) time.Duration {
-	if ctx.Err() != nil {
+//
+// The budget bounds how long a pass spends STARTING work. A renewal already in
+// flight keeps its own call timeout, because a renewal that failed for the
+// sweep's budget rather than Vault's answer must not be mistaken for a refusal
+// (which revokes the token); rows the budget did not reach are still due and are
+// attempted by the next pass.
+func (l *vaultLifecycle) pass(parent context.Context) time.Duration {
+	if parent.Err() != nil {
 		return l.tick
 	}
+	budget, cancel := context.WithTimeout(parent, vaultPassBudget)
+	defer cancel()
 	now := l.now()
 	next := l.tick
-	if wait := l.renewTokens(ctx, now); wait > 0 && wait < next {
+	l.retryPendingEnds(budget)
+	if wait := l.renewTokens(parent, budget, now); wait > 0 && wait < next {
 		next = wait
 	}
-	if wait := l.renewLeases(ctx, now); wait > 0 && wait < next {
+	if wait := l.renewLeases(parent, budget, now); wait > 0 && wait < next {
 		next = wait
 	}
-	l.expireStatic(ctx, now)
+	l.expireStatic(budget, now)
 	return next
 }
 
+// retryPendingEnds re-runs every end-of-use evaluation an earlier pass or exit
+// could not finish. An evaluation that is still owed leaves its entry in place,
+// so a resume that is in flight and then fails is retried on the next pass.
+func (l *vaultLifecycle) retryPendingEnds(ctx context.Context) {
+	for _, childID := range l.pendingEndList() {
+		if ctx.Err() != nil {
+			return
+		}
+		l.ctrl.maybeEndVault(childID)
+	}
+}
+
 // renewTokens renews every live child token whose owner this daemon is and
-// which has less than a third of its lifetime left.
-func (l *vaultLifecycle) renewTokens(ctx context.Context, now time.Time) time.Duration {
-	rows, err := l.liveTokens(ctx)
+// which has less than a third of its lifetime left, and reports the shortest
+// wait before the next one is due.
+func (l *vaultLifecycle) renewTokens(parent, budget context.Context, now time.Time) time.Duration {
+	rows, err := l.liveTokens(budget)
 	if err != nil {
+		// The row set is unknown, so no lifetime baseline is pruned: a
+		// transient read must not cost every row its denominator.
 		slog.Warn("vault: listing live child tokens failed", "error", err)
 		return 0
 	}
+	seen := make(map[string]struct{}, len(rows))
+	var due []vaultdb.TokenRow
 	var soonest time.Duration
 	for _, row := range rows {
 		if !l.ctrl.vaultOwnsToken(row.ChildID) {
@@ -243,13 +287,37 @@ func (l *vaultLifecycle) renewTokens(ctx context.Context, now time.Time) time.Du
 			// renewer.
 			continue
 		}
-		due := l.dueAt("token:"+row.ChildID, now, row.ExpiresAt)
-		if !now.Before(due) {
-			l.renewToken(ctx, row)
+		key := "token:" + row.ChildID
+		seen[key] = struct{}{}
+		at := l.dueAt(key, now, row.ExpiresAt)
+		if !now.Before(at) {
+			due = append(due, row)
 			continue
 		}
-		if wait := due.Sub(now); soonest == 0 || wait < soonest {
-			soonest = wait
+		soonest = earlier(soonest, at.Sub(now))
+	}
+	l.pruneLifetimes("token:", seen)
+
+	// The rows are independent, so they are renewed concurrently: one
+	// unreachable row must not delay every other row by a full call timeout.
+	expiries := make([]time.Time, len(due))
+	l.forEachRenewal(len(due), func(i int) {
+		if budget.Err() != nil {
+			return
+		}
+		expiries[i] = l.renewToken(parent, due[i])
+	})
+	for i, expires := range expiries {
+		if expires.IsZero() {
+			continue
+		}
+		// The wake comes from the expiry the renewal just produced, never from
+		// the map entry read before it: a token_period shorter than the tick
+		// must be renewed inside its own lifetime.
+		key := "token:" + due[i].ChildID
+		at := expires.Add(-l.lifetime(key, expires.Sub(now)) / 3)
+		if now.Before(at) {
+			soonest = earlier(soonest, at.Sub(now))
 		}
 	}
 	return soonest
@@ -261,19 +329,26 @@ func (l *vaultLifecycle) liveTokens(parent context.Context) ([]vaultdb.TokenRow,
 	return l.rt.store.LiveTokens(ctx)
 }
 
-// renewToken renews one child's token. A failure revokes the row: a token whose
-// renewal was refused cannot be trusted to outlive its TTL, and every lease it
-// created dies with it in Vault.
-func (l *vaultLifecycle) renewToken(parent context.Context, row vaultdb.TokenRow) {
+// renewToken renews one child's token and returns the expiry it now holds, or
+// the zero time when there was nothing to renew or no new lifetime came back. A
+// renewal failure revokes the row: a token whose renewal was refused cannot be
+// trusted to outlive its TTL, and every lease it created dies with it in Vault.
+func (l *vaultLifecycle) renewToken(parent context.Context, row vaultdb.TokenRow) time.Time {
 	ctx, cancel := context.WithTimeout(parent, l.callTimeout)
 	defer cancel()
 	owner, token, _, ok, err := l.rt.store.Token(ctx, row.ChildID)
 	if err != nil || !ok {
 		// The row left the live set between the list and the open (a revoke, an
 		// expiry or an end of use): there is nothing to renew.
-		return
+		return time.Time{}
 	}
 	ttl, err := l.rt.client.RenewSelf(ctx, token)
+	if err != nil && parent.Err() != nil {
+		// The lifecycle context ended (daemon shutdown), so this is not a
+		// Vault refusal: revoking on it would end a child's use for a
+		// redeploy. The next daemon renews the token normally.
+		return time.Time{}
+	}
 	if err != nil || ttl <= 0 {
 		if err != nil {
 			slog.Warn("vault: renewing a child token failed; revoking it", "child", row.ChildID, "error", err)
@@ -281,24 +356,28 @@ func (l *vaultLifecycle) renewToken(parent context.Context, row vaultdb.TokenRow
 			slog.Warn("vault: renewing a child token returned no lifetime; revoking it", "child", row.ChildID)
 		}
 		l.endToken(ctx, row.ChildID, owner, "renewal failed")
-		return
+		return time.Time{}
 	}
-	if err := l.rt.store.TouchToken(ctx, row.ChildID, l.now().Add(ttl)); err != nil {
+	expires := l.now().Add(ttl)
+	if err := l.rt.store.TouchToken(ctx, row.ChildID, expires); err != nil {
 		slog.Warn("vault: recording a renewed token's expiry failed", "child", row.ChildID, "error", err)
 	}
 	l.lifetime("token:"+row.ChildID, ttl)
+	return expires
 }
 
 // renewLeases renews every live dynamic resolution with less than a third of
 // its lease left. A lease that cannot be renewed (or whose child token is gone)
 // is ended: the row's sealed values are shredded and its scrubbed envs leave the
 // owner's scrub set.
-func (l *vaultLifecycle) renewLeases(ctx context.Context, now time.Time) time.Duration {
-	rows, err := l.liveLeases(ctx)
+func (l *vaultLifecycle) renewLeases(parent, budget context.Context, now time.Time) time.Duration {
+	rows, err := l.liveLeases(budget)
 	if err != nil {
 		slog.Warn("vault: listing live Vault leases failed", "error", err)
 		return 0
 	}
+	seen := make(map[string]struct{}, len(rows))
+	var due []vaultdb.LeaseRow
 	var soonest time.Duration
 	for _, row := range rows {
 		if row.LeaseExpires == nil {
@@ -311,13 +390,32 @@ func (l *vaultLifecycle) renewLeases(ctx context.Context, now time.Time) time.Du
 		if !l.ctrl.vaultOwnsToken(row.ChildID) {
 			continue
 		}
-		due := l.dueAt("lease:"+row.ID, now, *row.LeaseExpires)
-		if !now.Before(due) {
-			l.renewLease(ctx, row)
+		key := "lease:" + row.ID
+		seen[key] = struct{}{}
+		at := l.dueAt(key, now, *row.LeaseExpires)
+		if !now.Before(at) {
+			due = append(due, row)
 			continue
 		}
-		if wait := due.Sub(now); soonest == 0 || wait < soonest {
-			soonest = wait
+		soonest = earlier(soonest, at.Sub(now))
+	}
+	l.pruneLifetimes("lease:", seen)
+
+	expiries := make([]time.Time, len(due))
+	l.forEachRenewal(len(due), func(i int) {
+		if budget.Err() != nil {
+			return
+		}
+		expiries[i] = l.renewLease(parent, due[i])
+	})
+	for i, expires := range expiries {
+		if expires.IsZero() {
+			continue
+		}
+		key := "lease:" + due[i].ID
+		at := expires.Add(-l.lifetime(key, expires.Sub(now)) / 3)
+		if now.Before(at) {
+			soonest = earlier(soonest, at.Sub(now))
 		}
 	}
 	return soonest
@@ -329,7 +427,8 @@ func (l *vaultLifecycle) liveLeases(parent context.Context) ([]vaultdb.LeaseRow,
 	return l.rt.store.LiveLeases(ctx)
 }
 
-func (l *vaultLifecycle) renewLease(parent context.Context, row vaultdb.LeaseRow) {
+// renewLease renews one dynamic lease and returns the expiry it now holds.
+func (l *vaultLifecycle) renewLease(parent context.Context, row vaultdb.LeaseRow) time.Time {
 	ctx, cancel := context.WithTimeout(parent, l.callTimeout)
 	defer cancel()
 	_, token, _, ok, err := l.rt.store.Token(ctx, row.ChildID)
@@ -340,9 +439,13 @@ func (l *vaultLifecycle) renewLease(parent context.Context, row vaultdb.LeaseRow
 		slog.Warn("vault: a live lease outlived its child token; ending it",
 			"child", row.ChildID, "lease", row.LeaseID)
 		l.endLease(ctx, row, "the child token is gone")
-		return
+		return time.Time{}
 	}
 	ttl, err := l.rt.client.RenewLease(ctx, token, row.LeaseID)
+	if err != nil && parent.Err() != nil {
+		// Same rule as a token: a cancelled lifecycle is not a dead lease.
+		return time.Time{}
+	}
 	if err != nil || ttl <= 0 {
 		if err != nil {
 			slog.Warn("vault: renewing a Vault lease failed; ending it",
@@ -352,13 +455,15 @@ func (l *vaultLifecycle) renewLease(parent context.Context, row vaultdb.LeaseRow
 				"child", row.ChildID, "lease", row.LeaseID)
 		}
 		l.endLease(ctx, row, "renewal failed")
-		return
+		return time.Time{}
 	}
-	if err := l.rt.store.TouchLease(ctx, row.ID, l.now().Add(ttl)); err != nil {
+	expires := l.now().Add(ttl)
+	if err := l.rt.store.TouchLease(ctx, row.ID, expires); err != nil {
 		slog.Warn("vault: recording a renewed lease's expiry failed",
 			"child", row.ChildID, "lease", row.LeaseID, "error", err)
 	}
 	l.lifetime("lease:"+row.ID, ttl)
+	return expires
 }
 
 // endToken tombstones a child's token after its renewal failed, so no later
@@ -413,6 +518,105 @@ func (l *vaultLifecycle) lifetime(key string, remaining time.Duration) time.Dura
 		total = remaining
 	}
 	return total
+}
+
+// pruneLifetimes drops the baselines of rows an earlier pass saw and this one
+// did not: a revoked, expired or deleted row must not leave a growing map
+// behind. A read failure skips pruning entirely, so a transient database error
+// does not cost every remaining row its denominator.
+func (l *vaultLifecycle) pruneLifetimes(prefix string, seen map[string]struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for key := range l.lifetimes {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if _, ok := seen[key]; !ok {
+			delete(l.lifetimes, key)
+		}
+	}
+}
+
+// forEachRenewal runs fn for n rows on at most vaultRenewWorkers goroutines.
+// Each index is visited once, so every row is attempted in one pass even when
+// one of them is slow; the pass's own context bounds the whole sweep.
+func (l *vaultLifecycle) forEachRenewal(n int, fn func(i int)) {
+	if n <= 0 {
+		return
+	}
+	workers := min(n, vaultRenewWorkers)
+	index := make(chan int)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range index {
+				fn(i)
+			}
+		}()
+	}
+	for i := range n {
+		index <- i
+	}
+	close(index)
+	wg.Wait()
+}
+
+// earlier keeps the shorter of two waits. Zero means "nothing known", so it
+// always yields to a real duration.
+func earlier(cur, next time.Duration) time.Duration {
+	if cur == 0 || next < cur {
+		return next
+	}
+	return cur
+}
+
+// markPendingEnd records that childID's end of use is still owed and reports
+// whether this is the first time it is pending.
+func (l *vaultLifecycle) markPendingEnd(childID string) (first bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.pendingEnds == nil {
+		l.pendingEnds = make(map[string]struct{})
+	}
+	if _, ok := l.pendingEnds[childID]; ok {
+		return false
+	}
+	l.pendingEnds[childID] = struct{}{}
+	return true
+}
+
+func (l *vaultLifecycle) clearPendingEnd(childID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.pendingEnds, childID)
+	delete(l.pendingLogged, childID)
+}
+
+func (l *vaultLifecycle) pendingEndList() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, 0, len(l.pendingEnds))
+	for id := range l.pendingEnds {
+		out = append(out, id)
+	}
+	return out
+}
+
+// markPendingLogged reports whether childID has already been warned about, and
+// records it when not.
+func (l *vaultLifecycle) markPendingLogged(childID string) (already bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.pendingLogged == nil {
+		l.pendingLogged = make(map[string]bool)
+	}
+	if l.pendingLogged[childID] {
+		return true
+	}
+	l.pendingLogged[childID] = true
+	return false
 }
 
 // expireStatic ends static (owner-scoped, KV) resolutions nobody has read for
@@ -477,43 +681,74 @@ func (c *Controller) vaultOwnsToken(childID string) bool {
 // has exited, no job it started is still known to be running, and this daemon
 // owns its row.
 //
+// The evaluation runs under the child's lifecycle claim, the SAME claim
+// resumeClaimed holds from before it reopens a revoked row until the relaunch
+// returns. A resume in flight therefore makes this skip instead of revoking a
+// token the resume just cleared, and the work stays pending so a resume that
+// then fails is retried by the next sweep.
+//
+// The claim is the STOPPED kind: this evaluation is ending a child's use, not
+// relaunching it, so a send that arrives meanwhile is refused as "child has
+// exited" rather than queued as if a resume were in flight.
+//
 // A budget halt does not end use: a halted child is still live, and its running
 // jobs keep their credentials. An executor disconnect does not either: the job
 // stays in c.jobRunning until its replay reports an exit or reports it gone.
 // Nor does the daemon's own shutdown: it leaves every child resumable, so their
 // tokens must survive it, and the next boot's recovery grace decides.
 func (c *Controller) maybeEndVault(childID string) {
-	rt := c.secrets.vault
-	if rt == nil || childID == "" || c.st == nil || c.stopping.Load() {
+	if c.secrets.vault == nil || childID == "" {
 		return
+	}
+	if !c.spawnClaims.tryClaimStopped(childID) {
+		// A resume, a spawn or another lifecycle verb owns the child right
+		// now. Leave the work owed rather than racing it.
+		c.keepVaultEndPending(childID, nil)
+		return
+	}
+	defer c.spawnClaims.release(childID)
+	if err := c.endVaultUse(childID); err != nil {
+		c.keepVaultEndPending(childID, err)
+		return
+	}
+	c.clearVaultEndPending(childID)
+}
+
+// endVaultUse is one end-of-use evaluation for a caller that holds the child's
+// lifecycle claim. A nil error means the work is finished: the token was
+// revoked, or there is nothing owed (a live child, a running job, or no token
+// row). A non-nil error is a transient failure whose work must be retried.
+func (c *Controller) endVaultUse(childID string) error {
+	rt := c.secrets.vault
+	if rt == nil || c.st == nil || c.stopping.Load() {
+		return nil
 	}
 	if snap, ok := c.st.Get(childID); ok {
 		if snap.Status != protocol.StatusExited {
-			return
+			return nil
 		}
 		if !c.ownsChildRow(snap) {
-			return
+			return nil
 		}
 	} else if !c.vaultClosedChild(childID) {
 		// No row and no close memo: another daemon's child, or one this daemon
 		// never loaded. Not ours to end.
-		return
+		return nil
 	}
 	if c.cm != nil {
 		if _, live := c.cm.Get(childID); live {
-			return
+			return nil
 		}
 	}
 	if c.runningJobsFor(childID) != 0 {
-		return
+		return nil
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), vaultCallTimeout)
 	defer cancel()
 	owner, token, _, ok, err := rt.store.Token(ctx, childID)
 	if err != nil {
-		slog.Warn("vault: reading a child's token to end its use failed", "child", childID, "error", err)
-		return
+		return fmt.Errorf("reading the token: %w", err)
 	}
 	if ok {
 		// 403 and 404 mean Vault no longer knows the token, which is the outcome
@@ -530,32 +765,46 @@ func (c *Controller) maybeEndVault(childID string) {
 	// a child whose use has ended. A child with no row at all gains nothing
 	// here, and the transaction is the same order as the exit's own writes.
 	if err := rt.store.MarkTokenRevoked(ctx, childID); err != nil {
-		slog.Warn("vault: marking a child's token revoked failed", "child", childID, "error", err)
-		return
+		return fmt.Errorf("marking the token revoked: %w", err)
 	}
 	if ok {
 		c.invalidateOwnerScrubber(owner)
 	}
 	c.forgetVaultClosedChild(childID)
+	return nil
 }
 
-// endVaultAsync runs maybeEndVault off the caller's goroutine, one evaluation
-// at a time per child. The exit path and a job exit can arrive together: each
-// call re-reads the store and the running-job set when it runs, so the later
-// one sees the earlier one's writes instead of being dropped, and neither
-// blocks the exit or job-event path on Vault.
+// keepVaultEndPending records that a child's end of use is still owed, so the
+// next sweep retries it. err is the transient failure, if any; the first one is
+// logged at WARN and the retries stay quiet, so a broken store costs one line
+// rather than one per tick.
+func (c *Controller) keepVaultEndPending(childID string, err error) {
+	life := c.vaultLife
+	if life == nil || !life.markPendingEnd(childID) {
+		return
+	}
+	if err != nil && !life.markPendingLogged(childID) {
+		slog.Warn("vault: ending a child's use failed; retrying on the next sweep",
+			"child", childID, "error", err)
+	}
+}
+
+func (c *Controller) clearVaultEndPending(childID string) {
+	if life := c.vaultLife; life != nil {
+		life.clearPendingEnd(childID)
+	}
+}
+
+// endVaultAsync runs maybeEndVault off the caller's goroutine. The exit path
+// and a job exit can arrive together: the lifecycle claim in maybeEndVault
+// serialises them, and a caller that finds the claim taken leaves the work
+// pending for the next sweep, so neither blocks the exit or job-event path on
+// Vault.
 func (c *Controller) endVaultAsync(childID string) {
 	if c.secrets.vault == nil || childID == "" {
 		return
 	}
-	go func() {
-		unlock, ok := c.vaultEnding.lock(context.Background(), childID)
-		if !ok {
-			return
-		}
-		defer unlock()
-		c.maybeEndVault(childID)
-	}()
+	go c.maybeEndVault(childID)
 }
 
 // rememberVaultClosedChild records a child this daemon closed while a job it

@@ -164,11 +164,6 @@ type Controller struct {
 	// walk and the job-exit path check it before scheduling anything.
 	vaultLife *vaultLifecycle
 
-	// vaultEnding serialises one child's end-of-use evaluation. An exit and a
-	// job exit can arrive together, and each call must observe what the other
-	// wrote rather than being skipped as a duplicate in flight.
-	vaultEnding keyedMutex
-
 	// vaultClosedPending remembers children this daemon closed while a job they
 	// started was still running. Close deletes the row, so the job's later exit
 	// can no longer read the child; the memo is what keeps the token renewing
@@ -4633,11 +4628,20 @@ func (c *Controller) Close(childID string) error {
 	// snapshot for ownership. A job the child started and that is still running
 	// keeps the credential, so the child is remembered until that job's exit
 	// arrives, which is the only later point at which the row no longer exists.
-	if c.secrets.vault != nil {
+	//
+	// Only a row this daemon owns is touched: another daemon's child is its
+	// token, and remembering it would put its id in this process's revoke set.
+	// The check runs directly when THIS call holds the lifecycle claim (it
+	// does), because maybeEndVault would otherwise see the claim taken and
+	// leave the work to a sweep. When another close owns the claim, that close
+	// runs the same check.
+	if owns && c.secrets.vault != nil {
 		if c.runningJobsFor(childID) > 0 {
 			c.rememberVaultClosedChild(childID)
-		} else {
-			c.maybeEndVault(childID)
+		} else if claimed {
+			if err := c.endVaultUse(childID); err != nil {
+				c.keepVaultEndPending(childID, err)
+			}
 		}
 	}
 
