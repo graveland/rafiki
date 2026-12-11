@@ -394,8 +394,10 @@ func (s *Store) LiveLeases(ctx context.Context) ([]LeaseRow, error) {
 // the envs whose values must be scrubbed; it is recorded on the row so a later
 // definition edit cannot drop a still-live value from the scrub set. A set with
 // the digest of an already-live static row is not stored twice: the live row's
-// last_resolved_at and scrub_fields are refreshed, which is what keeps it in
-// the scrub set while the owner keeps reading it.
+// last_resolved_at is bumped and its scrub_fields is UNIONED with the incoming
+// set. The values are identical by digest, so a value the definition no longer
+// marks scrub:true is still reachable and must stay scrubbed; replacing the set
+// would be fail-open.
 func (s *Store) PutStatic(ctx context.Context, owner, definitionID string, version int64, values map[string][]byte, scrubbed []string) error {
 	if s.box == nil {
 		return ErrNoKey
@@ -416,7 +418,10 @@ func (s *Store) PutStatic(ctx context.Context, owner, definitionID string, versi
 		VALUES ($1::uuid, $2, NULL, $3::uuid, $4, '', NULL, $5, $6, $7, $8, now())
 		ON CONFLICT (owner, definition_id, digest)
 			WHERE child_id IS NULL AND ended_at IS NULL
-		DO UPDATE SET last_resolved_at = now(), scrub_fields = EXCLUDED.scrub_fields`,
+		DO UPDATE SET last_resolved_at = now(),
+			scrub_fields = ARRAY(
+				SELECT DISTINCT unnest(conversations.vault_resolution.scrub_fields || EXCLUDED.scrub_fields)
+				ORDER BY 1)`,
 		id, owner, definitionID, version, digestOf(encoded), nonNilStrings(scrubbed),
 		s.box.KeyID(), sealed); err != nil {
 		return fmt.Errorf("vaultdb: store static resolution: %w", err)

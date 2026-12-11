@@ -307,7 +307,7 @@ func TestVaultDBStaticDedupeByDigest(t *testing.T) {
 		SELECT scrub_fields FROM conversations.vault_resolution
 		WHERE owner = $1 AND child_id IS NULL AND definition_id = $2::uuid`, owner, def.ID).Scan(&dedupedScrub)
 	c.Require().NoError(err, "read deduplicated scrub_fields")
-	c.EqDeep([]string{"TOKEN"}, dedupedScrub, "a deduplicated write refreshes scrub_fields")
+	c.EqDeep([]string{"OTHER", "TOKEN"}, dedupedScrub, "a deduplicated write unions scrub_fields")
 
 	// A second identical read bumps the row's last_resolved_at, so an expiry
 	// pass that runs afterwards no longer sees it as stale.
@@ -328,6 +328,50 @@ func TestVaultDBStaticDedupeByDigest(t *testing.T) {
 	c.Require().NoError(st.PutStatic(ctx, owner, def.ID, 2,
 		values(map[string]string{"TOKEN": "rotated-token-value"}), []string{"TOKEN"}), "rotated PutStatic")
 	c.Eq(2, liveStatic(), "a rotated set is a second live row")
+}
+
+// TestVaultDBStaticScrubSetUnionsOnConflict pins that a deduplicated static
+// write can only ADD to the scrub set. The values are identical by digest, so a
+// field the definition no longer marks scrub:true is still reachable through the
+// one live row and must stay scrubbed; replacing the set would be fail-open.
+func TestVaultDBStaticScrubSetUnionsOnConflict(t *testing.T) {
+	c := assert.NewCollecting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	box := newBox(t, 0x59)
+	st := vaultdb.New(pool, box)
+	owner := uniqueOwner(t, pool)
+	defs := secretsdb.New(pool, box)
+
+	def := putDef(t, defs, owner, vaultDef("union", "secret/data/union", false,
+		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true},
+		secrets.Field{Key: "user", Env: "PGUSER", Scrub: true}))
+	sealed := values(map[string]string{
+		"PGPASSWORD": "static-password-value",
+		"PGUSER":     "static-user-value",
+	})
+	c.Require().NoError(st.PutStatic(ctx, owner, def.ID, 1, sealed, []string{"PGPASSWORD"}), "first PutStatic")
+	c.Require().NoError(st.PutStatic(ctx, owner, def.ID, 1, sealed, []string{"PGUSER"}), "second PutStatic")
+
+	var n int
+	err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM conversations.vault_resolution
+		WHERE owner = $1 AND child_id IS NULL AND ended_at IS NULL
+		  AND definition_id = $2::uuid`, owner, def.ID).Scan(&n)
+	c.Require().NoError(err, "count live static rows")
+	c.Eq(1, n, "the identical values keep one row")
+
+	got, err := st.ScrubValues(ctx, owner)
+	c.Require().NoError(err, "ScrubValues")
+	byField := make(map[string]string, len(got))
+	for _, v := range got {
+		c.Eq("union", v.Name, "every value belongs to the one definition")
+		byField[v.Field] = string(v.Value)
+	}
+	c.EqDeep(map[string]string{
+		"PGPASSWORD": "static-password-value",
+		"PGUSER":     "static-user-value",
+	}, byField, "the union keeps both envs scrubbed on the one live row")
 }
 
 // TestVaultDBExpireStatic pins that expiry ends only stale static rows: a
