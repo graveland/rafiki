@@ -35,17 +35,29 @@ type vaultRuntime struct {
 	// the scrubber knows it is a value the next output can leak.
 	invalidate func(owner string)
 
+	// ownsChild reports whether this daemon owns a child's stored row. SetVault
+	// installs it. The version-move scan fails closed when it is nil, because a
+	// destructive Vault transition must never act on a row this daemon cannot
+	// prove it owns.
+	ownsChild func(childID string) bool
+
+	// putToken is *vaultdb.Store's PutToken in production; a test substitutes it
+	// to exercise a store write that fails after Vault has already issued a
+	// token.
+	putToken func(ctx context.Context, owner, childID, accessor, token string, expires time.Time) error
+
 	// wake tells the lifecycle loop that a token row was just stored, so it
 	// reads the row now instead of at its next tick. nil when no loop is
 	// running (a component test), which is why every call is nil-safe.
 	wake func()
 
-	// mu guards locks and warned. locks is one mutex per child, so concurrent
-	// first calls for the same child take one Vault login rather than one each;
-	// warned is the once-per-(child, definition) notice for a role that cannot
-	// revoke its leases.
+	// mu guards warned. logins is one context-aware keyed lock per child, so
+	// concurrent first calls for the same child take one Vault login rather than
+	// one each, and a waiter whose caller is canceled leaves the wait instead of
+	// blocking until the holder finishes. warned is the once-per-(child,
+	// definition) notice for a role that cannot revoke its leases.
 	mu     sync.Mutex
-	locks  map[string]*sync.Mutex
+	logins keyedMutex
 	warned map[string]bool
 
 	// resolves serialises one (child, definition) resolution. Without it two
@@ -73,23 +85,9 @@ func newVaultRuntime(client *vault.Client, signer *vault.Signer, store *vaultdb.
 		store:    store,
 		issuer:   issuer,
 		audience: audience,
-		locks:    make(map[string]*sync.Mutex),
+		putToken: store.PutToken,
 		warned:   make(map[string]bool),
 	}, nil
-}
-
-// childLock returns the mutex that serialises token acquisition for childID.
-// Entries are never removed: a child that logged in once may log in again after
-// a revoke, and the map is bounded by the children this daemon has served.
-func (v *vaultRuntime) childLock(childID string) *sync.Mutex {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	l, ok := v.locks[childID]
-	if !ok {
-		l = &sync.Mutex{}
-		v.locks[childID] = l
-	}
-	return l
 }
 
 // childToken returns the child's live Vault token, logging in and sealing a new
@@ -97,9 +95,11 @@ func (v *vaultRuntime) childLock(childID string) *sync.Mutex {
 // token is refused rather than stored, so a late resolve cannot turn an ended
 // child's tombstone into a live credential.
 //
-// The re-read under the per-child lock is what keeps eight concurrent first
-// calls to one login: the first caller seals the token before it releases the
-// lock, and the rest find it in the store instead of signing another JWT.
+// The re-read under the per-child login lock is what keeps eight concurrent
+// first calls to one login: the first caller seals the token before it releases
+// the lock, and the rest find it in the store instead of signing another JWT.
+// The lock observes the caller's context, so a canceled waiter leaves without
+// waiting for the login in flight.
 func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity) (string, error) {
 	if id.ChildID == "" || id.Owner == "" {
 		return "", errors.New("vault: a child token needs a child id and an owner")
@@ -110,9 +110,11 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 		return token, nil
 	}
 
-	lock := v.childLock(id.ChildID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, ok := v.logins.lock(ctx, id.ChildID)
+	if !ok {
+		return "", fmt.Errorf("vault: waiting for this child's Vault login ended: %w", ctx.Err())
+	}
+	defer unlock()
 	if _, token, _, ok, err := v.store.Token(ctx, id.ChildID); err != nil {
 		return "", err
 	} else if ok {
@@ -135,17 +137,19 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 		return "", err
 	}
 	if tok.TTL <= 0 {
-		// A row stamped with no remaining lifetime is dead on arrival, so every
-		// call would log in again rather than reuse it. Refuse instead of hiding
-		// the misconfiguration behind a login per call.
+		// A token stamped with no remaining lifetime is dead on arrival, so every
+		// call would log in again rather than reuse it. The token still exists in
+		// Vault, so it is revoked before the misconfiguration is reported.
+		v.revokeUnstoredLogin(tok.Value, id.ChildID)
 		return "", errors.New("vault: login returned a token with no TTL")
 	}
-	if err := v.store.PutToken(ctx, id.Owner, id.ChildID, tok.Accessor, tok.Value, time.Now().Add(tok.TTL)); err != nil {
+	if err := v.putToken(ctx, id.Owner, id.ChildID, tok.Accessor, tok.Value, time.Now().Add(tok.TTL)); err != nil {
+		// Whatever the store's reason, the freshly minted token has no row that
+		// can ever renew or revoke it. A database outage after issuance would
+		// otherwise mint one live token per retry, bounded only by Vault's TTL,
+		// so it is revoked now. A tombstone keeps its own refusal text.
+		v.revokeUnstoredLogin(tok.Value, id.ChildID)
 		if errors.Is(err, vaultdb.ErrTokenRevoked) {
-			// The row is a tombstone, so the login token just minted has no row
-			// that can ever use it. Revoke it rather than leaving a live
-			// credential behind for the rest of its TTL.
-			v.revokeOrphanedLogin(tok.Value, id.ChildID)
 			return "", errors.New("Vault token is revoked for this child")
 		}
 		return "", err
@@ -168,20 +172,45 @@ func (v *vaultRuntime) wakeRenewer() {
 	}
 }
 
-// vaultOrphanRevokeTimeout bounds the detached context a refused login's token
-// is revoked on. The resolve that minted it may already be canceled, so the
-// revocation cannot ride the caller's context.
+// vaultOrphanRevokeTimeout bounds the detached context a login token or lease
+// is revoked on when its row could not be written. The resolve that minted it
+// may already be canceled, so the revocation cannot ride the caller's context.
 const vaultOrphanRevokeTimeout = 10 * time.Second
 
-// revokeOrphanedLogin revokes a login token that could not be stored, best
+// revokeUnstoredLogin revokes a login token that has no stored row, best
 // effort: a failure is logged (never with the token) and does not change the
 // refusal the caller sees.
-func (v *vaultRuntime) revokeOrphanedLogin(token, childID string) {
+func (v *vaultRuntime) revokeUnstoredLogin(token, childID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), vaultOrphanRevokeTimeout)
 	defer cancel()
 	if err := v.client.RevokeSelf(ctx, token); err != nil {
-		slog.Warn("vault: a login token for a revoked child could not be revoked; it stays valid until it expires",
+		slog.Warn("vault: a login token that could not be stored could not be revoked; it stays valid until it expires",
 			"child", childID, "error", err)
+	}
+}
+
+// revokeUnstoredLease revokes a leased credential whose resolution row could
+// not be written, best effort and on a detached context: the child-token revoke
+// at end of use is the backstop, but leaving this alone would let the credential
+// live out its whole lease with no row and no scrub membership. Only local
+// identifiers are logged, never the lease id or a value.
+func (v *vaultRuntime) revokeUnstoredLease(token, childID, secret, leaseID string) {
+	if leaseID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), vaultOrphanRevokeTimeout)
+	defer cancel()
+	err := v.client.RevokeLease(ctx, token, leaseID)
+	switch {
+	case err == nil, vault.IsNotFound(err):
+		return
+	case vault.IsForbidden(err):
+		v.warnOnce(childID+"|"+secret+"|unstored-lease",
+			"vault: the login role cannot revoke leases; a credential whose resolution could not be stored stays valid until it expires. Grant sys/leases/revoke to the role",
+			"child", childID, "secret", secret)
+	default:
+		slog.Warn("vault: a leased credential that could not be stored could not be revoked; it stays valid until it expires",
+			"child", childID, "secret", secret, "error", err)
 	}
 }
 
@@ -240,6 +269,9 @@ func (v *vaultRuntime) resolve(ctx context.Context, id secrets.ChildIdentity, de
 	}
 	values, scrubbed, err := vaultFieldValues(def, sec.Data)
 	if err != nil {
+		// The lease was issued but no row will reference it, so it is revoked
+		// rather than left to expire unreferenced.
+		v.revokeUnstoredLease(token, id.ChildID, def.Name, sec.LeaseID)
 		return nil, err
 	}
 
@@ -250,6 +282,10 @@ func (v *vaultRuntime) resolve(ctx context.Context, id secrets.ChildIdentity, de
 			leaseExpires = time.Now().Add(sec.LeaseDuration)
 		}
 		if _, err := v.store.PutDynamic(ctx, id.Owner, id.ChildID, def.ID, def.Version, sec.LeaseID, leaseExpires, values, scrubbed); err != nil {
+			// A database outage here would otherwise mint one lease per retry,
+			// each tracked by no row and renewed by no loop, so the lease is
+			// revoked now. The child-token revoke at end of use is the backstop.
+			v.revokeUnstoredLease(token, id.ChildID, def.Name, sec.LeaseID)
 			return nil, fmt.Errorf("secret %q: %w", def.Name, err)
 		}
 		// A lease row the loop has not read is not renewed, so it would lapse
@@ -286,12 +322,35 @@ func (v *vaultRuntime) endOlderLeases(ctx context.Context, token string, id secr
 		if row.ChildID != id.ChildID || row.DefinitionID != def.ID || row.Version >= def.Version || row.LeaseID == "" {
 			continue
 		}
+		if v.ownsChild == nil || !v.ownsChild(row.ChildID) {
+			// Another daemon's child row: ending it here would clear a credential
+			// that daemon's resolve is about to use, so the row is left alone. A
+			// nil predicate fails closed for the same reason.
+			slog.Warn("vault: leaving a superseded resolution this daemon does not own",
+				"child", row.ChildID, "secret", def.Name, "resolution", row.ID)
+			continue
+		}
 		v.revokeLease(ctx, token, id, def, row.LeaseID)
 		if err := v.store.EndResolution(ctx, row.ID); err != nil {
 			slog.Warn("vault: ending a superseded resolution failed",
 				"child", id.ChildID, "secret", def.Name, "resolution", row.ID, "error", err)
 		}
 	}
+}
+
+// vaultOwnsChildRow reports whether this daemon owns childID's stored row.
+// Unlike ownsChildRow it fails closed for a child it cannot see: a destructive
+// Vault transition must never proceed on a row this daemon cannot prove it
+// owns. SetVault installs it as vaultRuntime.ownsChild.
+func (c *Controller) vaultOwnsChildRow(childID string) bool {
+	if c == nil || c.st == nil || childID == "" {
+		return false
+	}
+	snap, ok := c.st.Get(childID)
+	if !ok {
+		return false
+	}
+	return c.ownsChildRow(snap)
 }
 
 // revokeLease revokes one superseded lease. A 403 means the JWT role's policy
@@ -332,21 +391,27 @@ func (v *vaultRuntime) warnOnce(key, msg string, args ...any) {
 // mangle ordinary output. AllFields exposes every string key under
 // secrets.GeneratedEnv(name, key) with the same checks; keys are visited in
 // sorted order so the generated set is deterministic.
+//
+// An all-fields key is the Vault server's chosen text, so an error about one
+// names the generated env spelling (safe characters, derived through
+// GeneratedEnv) rather than echoing the raw key into an agent-visible error.
 func vaultFieldValues(def secrets.Definition, data map[string]any) (map[string][]byte, []string, error) {
 	values := make(map[string][]byte, len(def.Fields))
 	scrubbed := make([]string, 0, len(def.Fields))
-	add := func(key, env string, scrub bool) error {
+	// shown is what an error calls the field: the definition's own key for a
+	// declared field, the validated generated env name for an all-fields one.
+	add := func(key, env, shown string, scrub bool) error {
 		raw, ok := data[key]
 		if !ok {
-			return fmt.Errorf("secret %q: Vault response has no field %q", def.Name, key)
+			return fmt.Errorf("secret %q: Vault response has no field %q", def.Name, shown)
 		}
 		s, ok := raw.(string)
 		if !ok {
-			return fmt.Errorf("secret %q: Vault field %q is not a string", def.Name, key)
+			return fmt.Errorf("secret %q: Vault field %q is not a string", def.Name, shown)
 		}
 		if scrub && len(s) < secrets.MinValueLen {
 			return fmt.Errorf("secret %q: Vault field %q is shorter than %d bytes; mark it scrub:false if it is not secret",
-				def.Name, key, secrets.MinValueLen)
+				def.Name, shown, secrets.MinValueLen)
 		}
 		values[env] = []byte(s)
 		if scrub {
@@ -356,7 +421,7 @@ func vaultFieldValues(def secrets.Definition, data map[string]any) (map[string][
 	}
 
 	for _, f := range def.Fields {
-		if err := add(f.Key, f.Env, f.Scrub); err != nil {
+		if err := add(f.Key, f.Env, f.Key, f.Scrub); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -374,7 +439,7 @@ func vaultFieldValues(def secrets.Definition, data map[string]any) (map[string][
 				// sees.
 				continue
 			}
-			if err := add(k, env, true); err != nil {
+			if err := add(k, env, env, true); err != nil {
 				return nil, nil, err
 			}
 		}

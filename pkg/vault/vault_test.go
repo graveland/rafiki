@@ -82,7 +82,9 @@ func TestRedirectToAnotherHostIsRefused(t *testing.T) {
 
 	_, err := client.Login(context.Background(), "signed-jwt")
 	c.Error(err, "Login through a foreign redirect")
+	c.True(errors.Is(err, vault.ErrRedirectRefused), "the refusal is the typed sentinel")
 	c.StrContains(err.Error(), "refusing to follow a redirect")
+	c.NotStrContains(err.Error(), other.URL, "the destination is never named")
 	mu.Lock()
 	got := append([]string(nil), foreign...)
 	mu.Unlock()
@@ -205,9 +207,75 @@ func TestLoginError(t *testing.T) {
 	var ve *vault.Error
 	c.True(errors.As(err, &ve), "errors.As *vault.Error")
 	c.Eq(http.StatusForbidden, ve.Status, "status")
-	c.EqDeep([]string{"invalid jwt"}, ve.Errors, "errors array")
-	c.Eq("vault: HTTP 403: invalid jwt", err.Error(), "error text")
+	c.EqDeep([]string{"invalid jwt"}, ve.Errors, "the raw array is retained for tests")
+	c.Eq("vault: forbidden", err.Error(), "the text is a bounded status classification")
 	c.NotStrContains(err.Error(), "super-secret-jwt", "the JWT never appears in an error")
+	c.NotStrContains(err.Error(), "invalid jwt", "the peer's errors array is never rendered")
+}
+
+// TestErrorArrayAndIdentifiersAreNeverRendered pins the trust boundary: a
+// hostile Vault's errors array is peer-controlled and can echo the JWT, the
+// token, a resolved value, a lease id or a redirect destination. None of it
+// may reach an error's text.
+func TestErrorArrayAndIdentifiersAreNeverRendered(t *testing.T) {
+	c := assert.NewAborting(t)
+	const (
+		jwt    = "jwt-super-secret-value"
+		token  = "vault-token-super-secret"
+		value  = "resolved-value-super-secret"
+		lease  = "lease-super-secret"
+		access = "accessor-super-secret"
+	)
+	echo := []string{jwt, token, value, lease, access}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{"errors": echo})
+	}))
+	defer srv.Close()
+	client := newClient(t, srv)
+
+	_, err := client.Login(context.Background(), jwt)
+	c.Require().Error(err, "Login")
+	c.Eq("vault: request failed with status 500", err.Error(), "the text carries the status only")
+	for _, secret := range echo {
+		c.NotStrContains(err.Error(), secret, "a peer-controlled errors entry must not be rendered")
+	}
+
+	_, err = client.Read(context.Background(), token, "secret/data/app", 0)
+	c.Require().Error(err, "Read")
+	for _, secret := range echo {
+		c.NotStrContains(err.Error(), secret, "a peer-controlled errors entry must not be rendered")
+	}
+}
+
+// TestRedirectDestinationIsNeverNamed pins that neither a valid foreign
+// Location nor an unparseable one leaks its bytes into the error: Go's own
+// url.Error carries the Location, so the client reduces the failure instead of
+// forwarding it.
+func TestRedirectDestinationIsNeverNamed(t *testing.T) {
+	const destination = "attacker.invalid"
+	for _, tc := range []struct {
+		name     string
+		location string
+	}{
+		{name: "foreign origin", location: "https://" + destination + "/steal"},
+		{name: "unparseable", location: "https://" + destination + "/\x7fsteal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Location", tc.location)
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			}))
+			defer srv.Close()
+			client := newClient(t, srv)
+
+			_, err := client.Login(context.Background(), "signed-jwt")
+			c.Require().Error(err, "Login through %s", tc.name)
+			c.NotStrContains(err.Error(), destination, "the destination host is peer-controlled and never rendered")
+			c.NotStrContains(err.Error(), "steal", "the destination path is peer-controlled and never rendered")
+		})
+	}
 }
 
 // TestReadDynamic pins a non-KV read: top-level data, lease fields, and the
@@ -486,7 +554,7 @@ func TestIsKVv2Path(t *testing.T) {
 func TestErrorFromStatus(t *testing.T) {
 	c := assert.NewAborting(t)
 	err := &vault.Error{Status: http.StatusServiceUnavailable}
-	c.Eq("vault: HTTP 503", err.Error(), "error text")
+	c.Eq("vault: request failed with status 503", err.Error(), "error text")
 	c.False(vault.IsForbidden(err), "IsForbidden")
 	c.False(vault.IsNotFound(err), "IsNotFound")
 	c.False(vault.IsForbidden(errors.New("plain")), "a plain error is not a Vault error")

@@ -61,22 +61,38 @@ type Secret struct {
 
 // Error is Vault's own error response: the HTTP status and its errors array.
 // It never carries the request's token or body.
+//
+// Errors holds the server's raw errors array, which is PEER-CONTROLLED and
+// untrusted: a compromised or hostile Vault can echo the JWT it was shown, the
+// X-Vault-Token, a lease credential or a resolved value in it. It is retained
+// for tests and local diagnosis only and MUST NOT be rendered into an error
+// text, a log line, or anything an agent can see. Error() deliberately returns
+// a bounded classification of Status and nothing the server sent.
 type Error struct {
 	Status int
 	Errors []string
 }
 
-// Error renders the status and Vault's messages. Vault's errors array is
-// written for operators, and the package never adds request data to it.
+// Error renders the status classification only. Vault's errors array and every
+// other peer-controlled identifier (a redirect destination, lease_id, accessor
+// or token) is untrusted bytes and is never included.
 func (e *Error) Error() string {
 	if e == nil {
 		return "vault: request failed"
 	}
-	msg := fmt.Sprintf("vault: HTTP %d", e.Status)
-	if len(e.Errors) > 0 {
-		msg += ": " + strings.Join(e.Errors, "; ")
+	switch e.Status {
+	case http.StatusBadRequest:
+		return "vault: bad request"
+	case http.StatusUnauthorized:
+		return "vault: unauthorized"
+	case http.StatusForbidden:
+		return "vault: forbidden"
+	case http.StatusNotFound:
+		return "vault: not found"
+	case http.StatusTooManyRequests:
+		return "vault: rate limited"
 	}
-	return msg
+	return fmt.Sprintf("vault: request failed with status %d", e.Status)
 }
 
 // IsForbidden reports whether err is Vault answering 403.
@@ -144,10 +160,15 @@ func New(cfg Config) (*Client, error) {
 	}, nil
 }
 
+// ErrRedirectRefused is the refusal to follow a redirect off the configured
+// origin. It names no destination: the Location header is the peer's bytes.
+var ErrRedirectRefused = errors.New("vault: refusing to follow a redirect to another origin")
+
 // refuseForeignRedirect permits a redirect only to the same scheme, host and
 // port as the original request. Any other destination is an error, never a
 // followed request: the token header and a login body would otherwise leave
-// the daemon's trust boundary.
+// the daemon's trust boundary. The refusal never names the destination, which
+// a hostile server controls.
 func refuseForeignRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) == 0 {
 		return errors.New("vault: refusing a redirect with no originating request")
@@ -157,7 +178,7 @@ func refuseForeignRedirect(req *http.Request, via []*http.Request) error {
 	}
 	origin := via[0].URL
 	if req.URL.Scheme != origin.Scheme || req.URL.Host != origin.Host {
-		return fmt.Errorf("vault: refusing to follow a redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+		return ErrRedirectRefused
 	}
 	return nil
 }
@@ -215,14 +236,16 @@ func (c *Client) Read(ctx context.Context, token, path string, kvVersion int64) 
 				Data map[string]any `json:"data"`
 			}
 			if err := json.Unmarshal(resp.Data, &kv); err != nil {
-				return Secret{}, fmt.Errorf("vault: decode data of %q: %w", path, err)
+				// The body is the server's bytes: report the local path, never
+				// the decoder's text, which can quote a byte of the payload.
+				return Secret{}, fmt.Errorf("vault: response for %q held malformed data", path)
 			}
 			if kv.Data != nil {
 				data = kv.Data
 			}
 		} else {
 			if err := json.Unmarshal(resp.Data, &data); err != nil {
-				return Secret{}, fmt.Errorf("vault: decode data of %q: %w", path, err)
+				return Secret{}, fmt.Errorf("vault: response for %q held malformed data", path)
 			}
 			if data == nil {
 				data = map[string]any{}
@@ -367,7 +390,7 @@ func (c *Client) do(ctx context.Context, method, endpoint, token string, q url.V
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return fmt.Errorf("vault: %s %s: %w", method, req.URL.Path, err)
+		return fmt.Errorf("vault: %s %s: %w", method, req.URL.Path, transportError(err))
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -381,13 +404,38 @@ func (c *Client) do(ctx context.Context, method, endpoint, token string, q url.V
 		return nil
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("vault: decode %s response: %w", method, err)
+		return fmt.Errorf("vault: %s response was not valid JSON", method)
 	}
 	return nil
 }
 
-// decodeError keeps only Vault's errors array; an unparseable body is dropped
-// rather than echoed, so a proxy's page cannot smuggle a secret into an error.
+// transportError reduces a failed round trip to a local classification. A
+// *url.Error can carry a URL taken from a redirect's Location header (or the
+// raw header when it does not parse), and that is the peer's bytes, so its
+// text is never forwarded. Cancellation and timeout stay distinguishable,
+// because a caller acts on those.
+func transportError(err error) error {
+	switch {
+	case errors.Is(err, ErrRedirectRefused):
+		return ErrRedirectRefused
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("vault: request canceled: %w", context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("vault: request timed out: %w", context.DeadlineExceeded)
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		// The inner error can be a net error naming the configured origin, but
+		// it can equally be a redirect parse error quoting the Location header,
+		// so the text is dropped rather than guessed at.
+		return errors.New("vault: request to Vault failed")
+	}
+	return err
+}
+
+// decodeError keeps only Vault's errors array so a proxy's page cannot smuggle
+// a secret into an error; the array itself is untrusted and is never rendered
+// (see Error).
 func decodeError(status int, raw []byte) error {
 	var env struct {
 		Errors []string `json:"errors"`

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -48,6 +49,8 @@ type fakeVaultServer struct {
 	logins       int
 	tokenSeq     int
 	loginStatus  int
+	loginTTL     int64
+	loginTTLSet  bool
 	reads        map[string]vaultRead
 	readLog      []string
 	versions     map[string]string
@@ -60,8 +63,20 @@ type fakeVaultServer struct {
 	revokeSelfStatus int
 	// beforeRead runs outside mu before a GET is answered, so a test can hold a
 	// read open (to race a second resolve) or mutate the database mid-call (to
-	// make the following commit fail).
-	beforeRead func(path string)
+	// make the following commit fail). beforeLogin does the same for a login,
+	// which is how a test holds one child's token acquisition open.
+	beforeRead  func(path string)
+	beforeLogin func()
+	// loginErrorStrings and readErrorStrings replace a failure's generic errors
+	// array; each is given the credential the request presented so a test can
+	// echo it and prove the daemon never renders it.
+	loginErrorStrings func(jwt string) []string
+	readErrorStrings  func(token string) []string
+	// redirectLocation answers a GET with a 307 to that Location.
+	redirectLocation string
+	// revokeErrorStrings, when set, is the errors array of a failed lease
+	// revoke; it is given the lease id and token the client presented.
+	revokeErrorStrings func(leaseID, token string) []string
 }
 
 func newFakeVaultServer(t *testing.T) *fakeVaultServer {
@@ -87,16 +102,20 @@ func (f *fakeVaultServer) handle(w http.ResponseWriter, r *http.Request) {
 			hook(path)
 		}
 	}
+	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/login") {
+		f.mu.Lock()
+		hook := f.beforeLogin
+		f.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	switch {
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/login"):
 		f.logins++
-		if f.loginStatus != 0 {
-			writeFakeVaultServerError(w, f.loginStatus, "login denied")
-			return
-		}
 		var body struct {
 			Role string `json:"role"`
 			JWT  string `json:"jwt"`
@@ -105,14 +124,31 @@ func (f *fakeVaultServer) handle(w http.ResponseWriter, r *http.Request) {
 		if claims, err := jwtClaims(body.JWT); err == nil {
 			f.claims = claims
 		}
+		if f.loginErrorStrings != nil {
+			writeFakeVaultServerErrors(w, f.loginStatus, f.loginErrorStrings(body.JWT))
+			return
+		}
+		if f.loginStatus != 0 {
+			writeFakeVaultServerError(w, f.loginStatus, "login denied")
+			return
+		}
 		f.tokenSeq++
+		ttl := int64(3600)
+		if f.loginTTLSet {
+			ttl = f.loginTTL
+		}
 		writeFakeVaultServerJSON(w, map[string]any{"auth": map[string]any{
 			"client_token":   fmt.Sprintf("vault-token-%d", f.tokenSeq),
 			"accessor":       fmt.Sprintf("accessor-%d", f.tokenSeq),
-			"lease_duration": 3600,
+			"lease_duration": ttl,
 			"renewable":      true,
 		}})
 	case r.Method == http.MethodGet:
+		if f.redirectLocation != "" {
+			w.Header().Set("Location", f.redirectLocation)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
 		path := strings.TrimPrefix(r.URL.Path, "/v1/")
 		f.readLog = append(f.readLog, path)
 		f.versions[path] = r.URL.Query().Get("version")
@@ -122,6 +158,10 @@ func (f *fakeVaultServer) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if canned.status != 0 {
+			if f.readErrorStrings != nil {
+				writeFakeVaultServerErrors(w, canned.status, f.readErrorStrings(r.Header.Get("X-Vault-Token")))
+				return
+			}
 			writeFakeVaultServerError(w, canned.status, "read denied")
 			return
 		}
@@ -138,6 +178,10 @@ func (f *fakeVaultServer) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.revokes = append(f.revokes, body.LeaseID)
 		if f.revokeStatus != 0 {
+			if f.revokeErrorStrings != nil {
+				writeFakeVaultServerErrors(w, f.revokeStatus, f.revokeErrorStrings(body.LeaseID, r.Header.Get("X-Vault-Token")))
+				return
+			}
 			writeFakeVaultServerError(w, f.revokeStatus, "revoke denied")
 			return
 		}
@@ -158,6 +202,46 @@ func (f *fakeVaultServer) setBeforeRead(hook func(path string)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.beforeRead = hook
+}
+
+func (f *fakeVaultServer) setBeforeLogin(hook func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.beforeLogin = hook
+}
+
+func (f *fakeVaultServer) setLoginErrorStrings(fn func(jwt string) []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.loginErrorStrings = fn
+	if f.loginStatus == 0 {
+		f.loginStatus = http.StatusInternalServerError
+	}
+}
+
+func (f *fakeVaultServer) setReadErrorStrings(fn func(token string) []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readErrorStrings = fn
+}
+
+func (f *fakeVaultServer) setRedirectLocation(location string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.redirectLocation = location
+}
+
+func (f *fakeVaultServer) setLoginTTL(ttl int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.loginTTL = ttl
+	f.loginTTLSet = true
+}
+
+func (f *fakeVaultServer) setRevokeErrorStrings(fn func(leaseID, token string) []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.revokeErrorStrings = fn
 }
 
 func (f *fakeVaultServer) setKV(path string, fields map[string]any) {
@@ -227,9 +311,13 @@ func writeFakeVaultServerJSON(w http.ResponseWriter, body any) {
 }
 
 func writeFakeVaultServerError(w http.ResponseWriter, status int, msg string) {
+	writeFakeVaultServerErrors(w, status, []string{msg})
+}
+
+func writeFakeVaultServerErrors(w http.ResponseWriter, status int, msgs []string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"errors": []string{msg}})
+	_ = json.NewEncoder(w).Encode(map[string]any{"errors": msgs})
 }
 
 // jwtClaims decodes a compact JWS's payload. The fake records it only; the
@@ -1078,4 +1166,365 @@ path "sys/leases/revoke" { capabilities = ["update"] }
 	c.Require().NoError(err, "read the sealed token")
 	c.True(ok, "the child's Vault token is live")
 	c.NotEmpty(token, "the token is sealed in vault_token")
+}
+
+// captureSlog redirects the default logger into a buffer for one test and
+// restores it afterwards.
+func captureSlog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+// TestSecretVaultReflectedBytesNeverReachTheAgentOrTheLog pins the trust
+// boundary at the daemon: Vault's errors array and a redirect Location are the
+// peer's bytes, and a hostile server can echo the JWT, the token, a resolved
+// value and a lease id in them. None may reach the tool error or a log line.
+func TestSecretVaultReflectedBytesNeverReachTheAgentOrTheLog(t *testing.T) {
+	const (
+		valueMarker = "resolved-value-marker"
+		leaseMarker = "lease-id-marker"
+		attackHost  = "attacker.example"
+	)
+	cloneDef := func(f *vaultFixture) {
+		f.putVaultDef(t, "app", "secret/data/app", 0, false,
+			secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+	}
+
+	t.Run("a login error echoing the JWT", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newVaultFixture(t, []string{"all"})
+		cloneDef(f)
+		jwtCh := make(chan string, 1)
+		f.fv.setLoginErrorStrings(func(jwt string) []string {
+			jwtCh <- jwt
+			return []string{jwt, "vault-token-echo-marker", valueMarker, leaseMarker, "https://" + attackHost + "/steal"}
+		})
+		logged := captureSlog(t)
+
+		_, _, _, err := f.r.Resolve(context.Background(), "", []string{"app"})
+		c.Require().Error(err, "a refused login must fail the resolve")
+		jwt := <-jwtCh
+		text := err.Error()
+		c.StrContains(text, "vault: request failed with status 500", "the text is a bounded classification")
+		for _, secret := range []string{jwt, "vault-token-echo-marker", valueMarker, leaseMarker, attackHost} {
+			c.NotStrContains(text, secret, "a peer-controlled byte must not reach the agent error")
+			c.NotStrContains(logged.String(), secret, "a peer-controlled byte must not reach the log")
+		}
+	})
+
+	t.Run("a read error echoing the token, a value and a lease id", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newVaultFixture(t, []string{"all"})
+		cloneDef(f)
+		f.fv.setReadStatus("secret/data/app", http.StatusInternalServerError)
+		f.fv.setReadErrorStrings(func(token string) []string {
+			return []string{token, valueMarker, leaseMarker, "https://" + attackHost + "/steal"}
+		})
+		logged := captureSlog(t)
+
+		_, _, _, err := f.r.Resolve(context.Background(), "", []string{"app"})
+		c.Require().Error(err, "a refused read must fail the resolve")
+		for _, secret := range []string{"vault-token-1", valueMarker, leaseMarker, attackHost} {
+			c.NotStrContains(err.Error(), secret, "a peer-controlled byte must not reach the agent error")
+			c.NotStrContains(logged.String(), secret, "a peer-controlled byte must not reach the log")
+		}
+	})
+
+	t.Run("a redirect destination", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newVaultFixture(t, []string{"all"})
+		cloneDef(f)
+		f.fv.setRedirectLocation("https://" + attackHost + "/steal")
+		logged := captureSlog(t)
+
+		_, _, _, err := f.r.Resolve(context.Background(), "", []string{"app"})
+		c.Require().Error(err, "a foreign redirect must refuse the resolve")
+		c.StrContains(err.Error(), "refusing to follow a redirect", "the refusal is reported")
+		for _, secret := range []string{attackHost, "steal"} {
+			c.NotStrContains(err.Error(), secret, "the destination is peer-controlled and never rendered")
+			c.NotStrContains(logged.String(), secret, "the destination is peer-controlled and never logged")
+		}
+	})
+
+	// The superseded-lease revoke is the one path in this file that LOGS a Vault
+	// error, so it is where a reflected lease id or token would reach a log.
+	t.Run("a failed superseded-lease revoke", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newVaultFixture(t, []string{"all"})
+		f.putVaultDef(t, "db", "database/creds/readonly", 0, false,
+			secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+		f.fv.setDynamic("database/creds/readonly", leaseMarker, 3600,
+			map[string]any{"password": "vault-password-old"})
+		f.resolve(t, context.Background(), "db")
+
+		f.fv.setRevokeErrorStrings(func(leaseID, token string) []string {
+			return []string{leaseID, token, valueMarker}
+		})
+		f.fv.mu.Lock()
+		f.fv.revokeStatus = http.StatusInternalServerError
+		f.fv.mu.Unlock()
+		logged := captureSlog(t)
+
+		f.putVaultDef(t, "db", "database/creds/readonly", 0, false,
+			secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+		f.fv.setDynamic("database/creds/readonly", "lease-new", 3600,
+			map[string]any{"password": "vault-password-new"})
+		f.resolve(t, context.Background(), "db")
+
+		c.StrContains(logged.String(), "revoking a superseded lease failed", "the failure is logged")
+		for _, secret := range []string{leaseMarker, "vault-token-1", valueMarker} {
+			c.NotStrContains(logged.String(), secret, "a peer-controlled byte must not reach the log")
+		}
+	})
+}
+
+// TestSecretVaultUnstoredLoginIsAlwaysRevoked pins the cleanup rule: every way
+// a successful login can fail to reach a row revokes the token, not just a
+// revoked row, and the revoke is detached from the caller's context.
+func TestSecretVaultUnstoredLoginIsAlwaysRevoked(t *testing.T) {
+	newFixture := func(t *testing.T) *vaultFixture {
+		t.Helper()
+		f := newVaultFixture(t, []string{"all"})
+		f.putVaultDef(t, "app", "secret/data/app", 0, false,
+			secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+		f.fv.setKV("secret/data/app", map[string]any{"password": "pg-secret-value"})
+		return f
+	}
+	noLiveRow := func(c *assert.C, f *vaultFixture) {
+		t.Helper()
+		_, _, _, ok, err := f.vr.store.Token(context.Background(), "c_child")
+		c.Require().NoError(err, "read the token row")
+		c.False(ok, "an unstored login leaves no live token row")
+	}
+
+	t.Run("any store failure", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newFixture(t)
+		f.vr.putToken = func(context.Context, string, string, string, string, time.Time) error {
+			return errors.New("store unavailable")
+		}
+
+		_, _, _, err := f.r.Resolve(context.Background(), "", []string{"app"})
+		c.Require().Error(err, "the resolve fails when the token cannot be stored")
+		c.StrContains(err.Error(), "store unavailable", "the store's refusal is what failed the call")
+		c.Eq(1, f.fv.revokeSelfCount(), "the unstored login token is revoked")
+		noLiveRow(c, f)
+	})
+
+	t.Run("a canceled context", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newFixture(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f.vr.putToken = func(putCtx context.Context, _, _, _, _ string, _ time.Time) error {
+			cancel()
+			return putCtx.Err()
+		}
+
+		_, _, _, err := f.r.Resolve(ctx, "", []string{"app"})
+		c.Require().Error(err, "the resolve fails once its context is canceled")
+		c.Eq(1, f.fv.revokeSelfCount(),
+			"the revoke runs on a detached context even though the caller's is canceled")
+		noLiveRow(c, f)
+	})
+
+	t.Run("a zero-TTL token", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newFixture(t)
+		f.fv.setLoginTTL(0)
+
+		_, _, _, err := f.r.Resolve(context.Background(), "", []string{"app"})
+		c.Require().Error(err, "a token with no lifetime is refused")
+		c.StrContains(err.Error(), "no TTL", "the misconfiguration is reported")
+		c.Eq(1, f.fv.revokeSelfCount(), "the dead-on-arrival token is revoked")
+		noLiveRow(c, f)
+	})
+}
+
+// TestSecretVaultUnstoredLeaseIsRevoked pins the other half: a leased
+// credential Vault issued is revoked whenever its resolution row cannot be
+// written, whether the store refused it or the values did not map.
+func TestSecretVaultUnstoredLeaseIsRevoked(t *testing.T) {
+	newFixture := func(t *testing.T) (*vaultFixture, secrets.Definition) {
+		t.Helper()
+		f := newVaultFixture(t, []string{"all"})
+		def := f.putVaultDef(t, "db", "database/creds/readonly", 0, false,
+			secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+		return f, def
+	}
+	noLiveRow := func(c *assert.C, f *vaultFixture, def secrets.Definition) {
+		t.Helper()
+		c.Eq(0, f.countRows(t,
+			`SELECT count(*) FROM conversations.vault_resolution
+			 WHERE child_id = 'c_child' AND definition_id = $1::uuid AND ended_at IS NULL`,
+			def.ID), "an unstored lease leaves no live row")
+	}
+
+	t.Run("the store refuses the row", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f, def := newFixture(t)
+		f.fv.setDynamic("database/creds/readonly", "lease-unstored", 3600,
+			map[string]any{"password": "vault-password-123"})
+		f.fv.setBeforeRead(func(path string) {
+			if path != "database/creds/readonly" {
+				return
+			}
+			if _, err := f.pool.Exec(context.Background(),
+				`UPDATE conversations.vault_token SET revoked_at = now(), sealed = ''::bytea
+				 WHERE child_id = 'c_child'`); err != nil {
+				t.Errorf("revoke the child token mid-read: %v", err)
+			}
+		})
+
+		_, _, _, err := f.r.Resolve(context.Background(), "", []string{"db"})
+		c.Require().Error(err, "the resolve fails when the row cannot be written")
+		c.ElementsMatch([]string{"lease-unstored"}, f.fv.revoked(),
+			"the lease issued before the failed write is revoked")
+		noLiveRow(c, f, def)
+	})
+
+	t.Run("the values do not map", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f, def := newFixture(t)
+		f.fv.setDynamic("database/creds/readonly", "lease-unmapped", 3600,
+			map[string]any{"username": "vault-user"})
+
+		_, _, _, err := f.r.Resolve(context.Background(), "", []string{"db"})
+		c.Require().Error(err, "a malformed payload fails the resolve")
+		c.ElementsMatch([]string{"lease-unmapped"}, f.fv.revoked(),
+			"a lease whose values cannot be mapped is revoked")
+		noLiveRow(c, f, def)
+	})
+}
+
+// loginRefs reports how many callers hold or await childID's login lock, so a
+// test can know a waiter is really blocked before it cancels.
+func (v *vaultRuntime) loginRefs(childID string) int {
+	v.logins.mu.Lock()
+	defer v.logins.mu.Unlock()
+	if e := v.logins.entries[childID]; e != nil {
+		return e.refs
+	}
+	return 0
+}
+
+// TestSecretVaultCanceledLoginWaiterReturns pins the liveness rule: two
+// definitions of one child contend on the per-child login lock, and a canceled
+// waiter leaves that wait promptly instead of blocking until the login in
+// flight finishes.
+func TestSecretVaultCanceledLoginWaiterReturns(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newVaultFixture(t, []string{"all"})
+	left := f.putVaultDef(t, "left", "database/creds/reader", 0, false,
+		secrets.Field{Key: "password", Env: "LEFT_PASSWORD", Scrub: true})
+	right := f.putVaultDef(t, "right", "database/creds/writer", 0, false,
+		secrets.Field{Key: "password", Env: "RIGHT_PASSWORD", Scrub: true})
+	f.fv.setDynamic("database/creds/reader", "lease-left", 3600,
+		map[string]any{"password": "left-password-123"})
+	f.fv.setDynamic("database/creds/writer", "lease-right", 3600,
+		map[string]any{"password": "right-password-123"})
+
+	started := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+	defer release()
+	var once sync.Once
+	f.fv.setBeforeLogin(func() {
+		once.Do(func() { close(started) })
+		<-releaseCh
+	})
+
+	id := secrets.ChildIdentity{ChildID: "c_child", Owner: f.owner, RootID: "c_child"}
+	firstErr := make(chan error, 1)
+	go func() {
+		_, err := f.vr.resolve(context.Background(), id, left)
+		firstErr <- err
+	}()
+	<-started
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	secondErr := make(chan error, 1)
+	go func() {
+		_, err := f.vr.resolve(ctx, id, right)
+		secondErr <- err
+	}()
+	// Wait until the second caller is actually queued on the login lock.
+	deadline := time.Now().Add(5 * time.Second)
+	for f.vr.loginRefs("c_child") < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("the second resolve never reached the per-child login lock")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+
+	select {
+	case err := <-secondErr:
+		c.Require().Error(err, "the canceled waiter returns an error")
+		c.True(errors.Is(err, context.Canceled), "the error is the cancellation: %v", err)
+		c.StrContains(err.Error(), "waiting for this child's Vault login ended",
+			"the cancellation was observed at the login lock, not somewhere else")
+	case <-time.After(5 * time.Second):
+		t.Fatal("a canceled waiter stayed blocked on the per-child login lock")
+	}
+
+	release()
+	c.NoError(<-firstErr, "the first resolve finishes normally")
+	c.Eq(1, f.fv.loginCount(), "only the first caller logged in")
+}
+
+// TestSecretVaultVersionMoveLeavesAForeignChildRow pins the ownership gate: the
+// version-move scan must not end (or revoke) a superseded resolution for a
+// child whose stored row another daemon owns.
+func TestSecretVaultVersionMoveLeavesAForeignChildRow(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	f := newVaultFixture(t, []string{"all"})
+	f.c.daemonID = "daemon-a"
+	def := f.putVaultDef(t, "db", "database/creds/readonly", 0, false,
+		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+	f.fv.setDynamic("database/creds/readonly", "lease-old", 3600,
+		map[string]any{"password": "vault-password-old"})
+	f.resolve(t, ctx, "db")
+
+	// Ownership moves to a sibling daemon while this daemon still holds the
+	// child in memory, which is exactly the boot-inserted foreign-live row.
+	c.Require().NoError(f.c.st.Update("c_child", func(s *childstore.Session) {
+		s.Labels["rafiki/daemon"] = "daemon-b"
+	}), "stamp the child as another daemon's row")
+
+	moved := f.putVaultDef(t, "db", "database/creds/readonly", 0, false,
+		secrets.Field{Key: "password", Env: "PGPASSWORD", Scrub: true})
+	c.True(moved.Version > def.Version, "the edit moves the version")
+	f.fv.setDynamic("database/creds/readonly", "lease-new", 3600,
+		map[string]any{"password": "vault-password-new"})
+	f.resolve(t, ctx, "db")
+
+	c.ElementsMatch([]string(nil), f.fv.revoked(),
+		"a superseded credential of another daemon's child is not revoked")
+	c.Eq(1, f.countRows(t,
+		`SELECT count(*) FROM conversations.vault_resolution
+		 WHERE child_id = 'c_child' AND definition_id = $1::uuid AND version = $2 AND ended_at IS NULL`,
+		def.ID, def.Version), "the foreign daemon's row is left live")
+}
+
+// TestSecretVaultAllFieldsKeyIsNotEchoedRaw pins that an error about an
+// all-fields key names the generated env spelling, not the Vault server's raw
+// key text.
+func TestSecretVaultAllFieldsKeyIsNotEchoedRaw(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newVaultFixture(t, []string{"all"})
+	f.putVaultDef(t, "app", "secret/data/app", 0, true)
+	f.fv.setKV("secret/data/app", map[string]any{"bad\x00key": float64(7)})
+
+	_, _, _, err := f.r.Resolve(context.Background(), "", []string{"app"})
+	c.Require().Error(err, "a non-string all-fields value refuses the call")
+	c.StrContains(err.Error(), "SECRET_APP_BAD_KEY", "the error names the generated env spelling")
+	c.NotStrContains(err.Error(), "\x00", "the raw peer-controlled key is never rendered")
 }

@@ -82,14 +82,16 @@ func (c *Controller) SetSecretStore(st *secretsdb.Store) {
 // A nil runtime is refused rather than stored: every caller then reads the zero
 // value ("Vault is not configured") and refuses Vault definitions instead of
 // panicking on a nil dereference. The append is idempotent on the store pointer
-// because main wires this once, and it also installs the scrubber invalidation
-// the runtime uses: SetVault is the one place that makes the pair consistent.
+// because main wires this once, and it also installs both predicates the runtime
+// uses: scrubber invalidation and the child-row ownership check the version-move
+// scan falls back to. SetVault is the one place that makes the pair consistent.
 func (c *Controller) SetVault(v *vaultRuntime) {
 	if v == nil || v.store == nil {
 		return
 	}
 	c.secrets.vault = v
 	v.invalidate = c.invalidateOwnerScrubber
+	v.ownsChild = c.vaultOwnsChildRow
 	for _, src := range c.secrets.scrubSources {
 		if src == v.store {
 			return

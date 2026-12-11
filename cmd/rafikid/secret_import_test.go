@@ -462,3 +462,37 @@ func TestSecretImportVaultSkipsKeysWhenTheStoreCannotAnswer(t *testing.T) {
 	defer f.mu.Unlock()
 	c.Eq(1, f.revokes, "the login token is still revoked")
 }
+
+// TestSecretImportVaultCleansHostileMetadataText pins the bounds of the F2
+// ruling: a description is control-stripped (and capped) by CleanDescription,
+// and an invalid key or folder is echoed stripped of control characters and
+// capped, so arbitrary Vault metadata cannot put raw control bytes into the
+// response. Valid keys are still trusted as names.
+func TestSecretImportVaultCleansHostileMetadataText(t *testing.T) {
+	c := assert.NewAborting(t)
+	hostileKey := "bad\x00name\x1b" + strings.Repeat("x", 200)
+	f := &importFakeVault{
+		keys:  []string{"db", hostileKey, "folder\x00/"},
+		descs: map[string]string{"db": "db\x00 for\x1b staging"},
+	}
+	imp, _, owner := newImportFixture(t, f)
+
+	res, err := imp.Import(context.Background(), owner, "secret/data/team/creds")
+	c.NoError(err, "Import")
+	c.EqDeep([]string{"db"}, res.Created, "the valid key is created")
+	c.Require().Eq(2, len(res.Skipped), "skipped")
+	for i, skipped := range res.Skipped {
+		c.NotStrContains(skipped.Key, "\x00", "skipped[%d] key carries no control byte", i)
+		c.NotStrContains(skipped.Key, "\x1b", "skipped[%d] key carries no control byte", i)
+		c.NotStrContains(skipped.Reason, "\x00", "skipped[%d] reason carries no control byte", i)
+		c.NotStrContains(skipped.Reason, "\x1b", "skipped[%d] reason carries no control byte", i)
+		c.True(len([]rune(skipped.Key)) <= importedKeyEchoRunes, "skipped[%d] key is capped: %d runes",
+			i, len([]rune(skipped.Key)))
+	}
+	c.StrContains(res.Skipped[0].Reason, "invalid secret name", "the invalid key is reported as such")
+	c.Eq("folder/", res.Skipped[1].Key, "the folder key is echoed clean")
+
+	db, err := imp.defs.GetLive(context.Background(), owner, "db")
+	c.Require().NoError(err, "GetLive db")
+	c.Eq("db for staging", db.Description, "a description is control-stripped")
+}

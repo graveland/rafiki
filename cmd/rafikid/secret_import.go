@@ -119,12 +119,20 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (conn
 	for _, key := range keys {
 		if strings.HasSuffix(key, "/") {
 			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{
-				Key: key, Reason: "folder (import is one level deep)",
+				Key: importKeyEcho(key), Reason: "folder (import is one level deep)",
 			})
 			continue
 		}
 		if err := secrets.ValidName(key); err != nil {
-			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{Key: key, Reason: err.Error()})
+			echo := importKeyEcho(key)
+			reason := err.Error()
+			if echo != key {
+				// The validator quotes the key it refused. When the echo had to be
+				// bounded or stripped, the reason is re-derived from the safe form
+				// so the raw peer bytes never reach the response.
+				reason = fmt.Sprintf("invalid secret name %q: must match ^[a-z0-9][a-z0-9._-]{0,63}$", echo)
+			}
+			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{Key: echo, Reason: reason})
 			continue
 		}
 		_, liveErr := s.defs.GetLive(ctx, owner, key)
@@ -137,7 +145,7 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (conn
 			// already written and the ones after it may still succeed, so the
 			// import names this key and carries on rather than discarding a list
 			// the caller would otherwise have partial rows for anyway.
-			slog.Warn("vault import: read existing definition failed", "owner", owner, "key", key, "error", liveErr)
+			slog.Warn("vault import: read existing definition failed", "owner", owner, "key", importKeyEcho(key), "error", liveErr)
 			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{
 				Key: key, Reason: "could not check for an existing definition: the daemon's secret store is unavailable",
 			})
@@ -170,7 +178,7 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (conn
 			// earlier keys are already stored, and the response reports this one
 			// with a reason the caller can act on. The cause is logged; the
 			// reason never forwards a driver's text, which can name the database.
-			slog.Warn("vault import: create definition failed", "owner", owner, "key", key, "error", err)
+			slog.Warn("vault import: create definition failed", "owner", owner, "key", importKeyEcho(key), "error", err)
 			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{
 				Key: key, Reason: "could not create: the daemon's secret store refused the write",
 			})
@@ -209,6 +217,23 @@ func vaultPath(mount, dir, key string) string {
 		base += "/" + dir
 	}
 	return base + "/" + key
+}
+
+// importedKeyEchoRunes bounds the text echoed for a Vault list key that is not a
+// definition name. A key is chosen by the Vault server, so an invalid one is
+// reported stripped of control characters and capped, never verbatim.
+const importedKeyEchoRunes = 120
+
+// importKeyEcho returns key safe to place in a response or a log line: control
+// characters removed and the length capped. A valid definition name (at most 64
+// safe characters) is unchanged.
+func importKeyEcho(key string) string {
+	runes := []rune(key)
+	if len(runes) > importedKeyEchoRunes {
+		runes = runes[:importedKeyEchoRunes]
+	}
+	cleaned, _ := secrets.CleanDescription(string(runes))
+	return cleaned
 }
 
 // importedDescription cleans a Vault custom-metadata description for storage.
