@@ -439,7 +439,7 @@ func TestSecretVaultLogsInOnceAndReusesTheToken(t *testing.T) {
 	c.Eq(1, f.fv.loginCount(), "the second call reuses the sealed token")
 	c.Eq(2, f.fv.readCount(), "a static definition is read every call, so a rotation is seen")
 
-	_, token, _, ok, err := f.vr.store.Token(context.Background(), "c_child")
+	_, _, token, _, ok, err := f.vr.store.Token(context.Background(), "c_child")
 	c.Require().NoError(err, "read the sealed token")
 	c.True(ok, "the child's token is live")
 	c.NotEmpty(token, "the token is sealed, not dropped")
@@ -887,7 +887,7 @@ func TestSecretVaultRevokedTokenIsNotRevived(t *testing.T) {
 		"the refusal names the secret and says the token is revoked, never a token value")
 	c.NotStrContains(err.Error(), "vault-token", "no token rides the text")
 
-	_, _, _, ok, tokErr := f.vr.store.Token(ctx, "c_child")
+	_, _, _, _, ok, tokErr := f.vr.store.Token(ctx, "c_child")
 	c.Require().NoError(tokErr, "read the token row")
 	c.False(ok, "no new live token row is written")
 	c.Eq(2, f.fv.loginCount(), "the daemon did log in; the store's refusal is what stopped the write")
@@ -909,7 +909,7 @@ func TestSecretVaultExpiredTokenLogsInAgain(t *testing.T) {
 	c.Eq("pg-secret-value", env["PGPASSWORD"], "an expired row is replaced by a fresh login")
 	c.Eq(1, f.fv.loginCount(), "exactly one login")
 
-	_, token, _, ok, err := f.vr.store.Token(ctx, "c_child")
+	_, _, token, _, ok, err := f.vr.store.Token(ctx, "c_child")
 	c.Require().NoError(err, "read the replaced token")
 	c.True(ok, "the fresh token is live")
 	c.Eq("vault-token-1", token, "the login's token is what was stored")
@@ -929,11 +929,13 @@ func TestSecretVaultClearRevokedTokenResumes(t *testing.T) {
 	f.resolve(t, ctx, "app")
 
 	// A resume of a child whose token is still live must not expire it.
-	_, liveToken, _, liveOK, err := f.vr.store.Token(ctx, "c_child")
+	_, _, liveToken, _, liveOK, err := f.vr.store.Token(ctx, "c_child")
 	c.Require().NoError(err, "read the live token")
 	c.Require().True(liveOK, "the first resolve stored a live token")
-	c.Require().NoError(f.vr.ClearRevokedToken(ctx, "c_child"), "ClearRevokedToken on the live row")
-	_, sameToken, _, stillLive, err := f.vr.store.Token(ctx, "c_child")
+	reopened, err := f.vr.ClearRevokedToken(ctx, "c_child")
+	c.Require().NoError(err, "ClearRevokedToken on the live row")
+	c.False(reopened, "a live token row is not reopened, so nothing changed")
+	_, _, sameToken, _, stillLive, err := f.vr.store.Token(ctx, "c_child")
 	c.Require().NoError(err, "read the token after the live clear")
 	c.True(stillLive, "a live token stays live through a resume")
 	c.Eq(liveToken, sameToken, "a live token keeps its value")
@@ -946,11 +948,13 @@ func TestSecretVaultClearRevokedTokenResumes(t *testing.T) {
 	c.Require().Error(err, "without the clear the resolve stays refused")
 	c.Eq(`secret "app": Vault token is revoked for this child`, err.Error(), "the refusal text")
 
-	c.Require().NoError(f.vr.ClearRevokedToken(ctx, "c_child"), "ClearRevokedToken")
+	reopened, err = f.vr.ClearRevokedToken(ctx, "c_child")
+	c.Require().NoError(err, "ClearRevokedToken")
+	c.True(reopened, "reopening the revoked row reports the change")
 	env, _ := f.resolve(t, ctx, "app")
 	c.Eq("pg-secret-value", env["PGPASSWORD"], "the resumed child resolves again")
 
-	_, token, _, ok, err := f.vr.store.Token(ctx, "c_child")
+	_, _, token, _, ok, err := f.vr.store.Token(ctx, "c_child")
 	c.Require().NoError(err, "read the resumed token")
 	c.True(ok, "a new token is live after the resume")
 	c.NotEq("vault-token-1", token, "the resumed token is a fresh login, not the tombstone")
@@ -1162,7 +1166,7 @@ path "sys/leases/revoke" { capabilities = ["update"] }
 	c.Eq(env["VAULT_DB_USER"], again["VAULT_DB_USER"],
 		"a second call reuses the live lease, so Vault did not issue another user")
 
-	_, token, _, ok, err := vr.store.Token(context.Background(), "c_child")
+	_, _, token, _, ok, err := vr.store.Token(context.Background(), "c_child")
 	c.Require().NoError(err, "read the sealed token")
 	c.True(ok, "the child's Vault token is live")
 	c.NotEmpty(token, "the token is sealed in vault_token")
@@ -1296,7 +1300,7 @@ func TestSecretVaultUnstoredLoginIsAlwaysRevoked(t *testing.T) {
 	}
 	noLiveRow := func(c *assert.C, f *vaultFixture) {
 		t.Helper()
-		_, _, _, ok, err := f.vr.store.Token(context.Background(), "c_child")
+		_, _, _, _, ok, err := f.vr.store.Token(context.Background(), "c_child")
 		c.Require().NoError(err, "read the token row")
 		c.False(ok, "an unstored login leaves no live token row")
 	}

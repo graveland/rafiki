@@ -201,8 +201,16 @@ type vaultLifecycle struct {
 
 // vaultRevokeRetry is one pending renewal-cleanup write. Exactly one of
 // ChildID (a token tombstone) or ResolutionID (a resolution end) is set.
+//
+// Accessor is the token GENERATION a token tombstone was queued for. A retry
+// writes only while the row still holds that token, so a tombstone that could
+// not land before the child logged in again does not revoke the new token. An
+// empty Accessor means the generation could not be read when the item was
+// queued (a failed relaunch rollback on a broken store), and the retry then
+// re-reads it rather than guessing.
 type vaultRevokeRetry struct {
 	ChildID      string
+	Accessor     string
 	ResolutionID string
 	Owner        string
 }
@@ -435,7 +443,7 @@ func (l *vaultLifecycle) liveTokens(parent context.Context) ([]vaultdb.TokenRow,
 func (l *vaultLifecycle) renewToken(parent context.Context, row vaultdb.TokenRow) time.Time {
 	ctx, cancel := context.WithTimeout(parent, l.callTimeout)
 	defer cancel()
-	owner, token, _, ok, err := l.rt.store.Token(ctx, row.ChildID)
+	owner, accessor, token, _, ok, err := l.rt.store.Token(ctx, row.ChildID)
 	if err != nil || !ok {
 		// The row left the live set between the list and the open (a revoke, an
 		// expiry or an end of use): there is nothing to renew.
@@ -457,7 +465,7 @@ func (l *vaultLifecycle) renewToken(parent context.Context, row vaultdb.TokenRow
 		} else {
 			slog.Warn("vault: renewing a child token returned no lifetime; revoking it", "child", row.ChildID)
 		}
-		l.endToken(row.ChildID, owner, "renewal failed")
+		l.endToken(row.ChildID, owner, accessor, "renewal failed")
 		return time.Time{}
 	}
 	expires := l.now().Add(ttl)
@@ -533,7 +541,7 @@ func (l *vaultLifecycle) liveLeases(parent context.Context) ([]vaultdb.LeaseRow,
 func (l *vaultLifecycle) renewLease(parent context.Context, row vaultdb.LeaseRow) time.Time {
 	ctx, cancel := context.WithTimeout(parent, l.callTimeout)
 	defer cancel()
-	_, token, _, ok, err := l.rt.store.Token(ctx, row.ChildID)
+	_, _, token, _, ok, err := l.rt.store.Token(ctx, row.ChildID)
 	if err != nil || !ok {
 		// The lease belongs to the child's token, so a token that is gone took
 		// the lease with it. End the row rather than hand out a credential
@@ -579,18 +587,25 @@ func (l *vaultLifecycle) renewLease(parent context.Context, row vaultdb.LeaseRow
 // reusing that context would make the tombstone fail for the same reason and
 // leave a token the daemon has promised to drop. A write that still fails is
 // kept in the retry set for a later pass, never merely logged away.
-func (l *vaultLifecycle) endToken(childID, owner, why string) {
+//
+// accessor is the generation of the token whose renewal failed, taken from the
+// same read that opened it. The tombstone is bound to it, so a retry that runs
+// after the child logged in again cannot revoke that newer token.
+func (l *vaultLifecycle) endToken(childID, owner, accessor, why string) {
 	ctx, cancel := context.WithTimeout(context.Background(), vaultCallTimeout)
 	defer cancel()
-	if err := l.rt.store.MarkTokenRevoked(ctx, childID); err != nil {
-		if l.queueRevokeRetry(vaultRevokeRetry{ChildID: childID, Owner: owner}) {
+	changed, err := l.rt.store.MarkTokenRevokedIfAccessor(ctx, childID, accessor)
+	if err != nil {
+		if l.queueRevokeRetry(vaultRevokeRetry{ChildID: childID, Accessor: accessor, Owner: owner}) {
 			slog.Warn("vault: marking an unrenewable child token revoked failed; retrying on a later pass",
 				"child", childID, "reason", why, "error", err)
 		}
 		return
 	}
 	l.dropRevokeRetry("token:" + childID)
-	l.ctrl.invalidateOwnerScrubber(owner)
+	if changed {
+		l.ctrl.invalidateOwnerScrubber(owner)
+	}
 }
 
 // endLease ends one dynamic resolution whose lease is dead. Like endToken, the
@@ -738,7 +753,8 @@ func (l *vaultLifecycle) runRevokeCleanup(ctx context.Context, r vaultRevokeRetr
 			"child", r.ChildID, "row", r.ResolutionID, "status", "dropped")
 		return
 	}
-	if r.ResolutionID != "" {
+	switch {
+	case r.ResolutionID != "":
 		if err := l.rt.store.EndResolution(ctx, r.ResolutionID); err != nil {
 			if l.markRevokeRetryLogged(r.key()) {
 				slog.Warn("vault: a retried resolution end failed; keeping it for the next pass",
@@ -746,12 +762,33 @@ func (l *vaultLifecycle) runRevokeCleanup(ctx context.Context, r vaultRevokeRetr
 			}
 			return
 		}
-	} else {
-		if err := l.rt.store.MarkTokenRevoked(ctx, r.ChildID); err != nil {
+	case r.Accessor == "":
+		// A rollback queued while the store was unreachable could not name the
+		// row's generation. Re-evaluate here: read the row, revoke a live token
+		// minted since the reopen, and tombstone the generation seen.
+		if _, err := l.ctrl.restoreVaultRevocation(ctx, r.ChildID); err != nil {
 			if l.markRevokeRetryLogged(r.key()) {
 				slog.Warn("vault: a retried token tombstone failed; keeping it for the next pass",
 					"child", r.ChildID, "error", err)
 			}
+			return
+		}
+	default:
+		changed, err := l.rt.store.MarkTokenRevokedIfAccessor(ctx, r.ChildID, r.Accessor)
+		if err != nil {
+			if l.markRevokeRetryLogged(r.key()) {
+				slog.Warn("vault: a retried token tombstone failed; keeping it for the next pass",
+					"child", r.ChildID, "error", err)
+			}
+			return
+		}
+		if !changed {
+			// The row was replaced (a fresh login) or is gone, so the token this
+			// cleanup was meant for no longer exists. Writing anyway would revoke
+			// a credential that is still live.
+			l.dropRevokeRetry(r.key())
+			slog.Info("vault: dropping a retried Vault token cleanup whose token has been replaced",
+				"child", r.ChildID, "status", "dropped")
 			return
 		}
 	}
@@ -1004,7 +1041,7 @@ func (c *Controller) vaultEndOwed(childID string) (bool, error) {
 	// row in place.
 	ctx, cancel := context.WithTimeout(context.Background(), vaultCallTimeout)
 	defer cancel()
-	_, _, _, ok, err := rt.store.Token(ctx, childID)
+	_, _, _, _, ok, err := rt.store.Token(ctx, childID)
 	if err != nil {
 		return false, fmt.Errorf("reading the token: %w", err)
 	}
@@ -1043,7 +1080,7 @@ func (c *Controller) endVaultUse(childID string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), vaultCallTimeout)
 	defer cancel()
-	owner, token, _, ok, err := rt.store.Token(ctx, childID)
+	owner, _, token, _, ok, err := rt.store.Token(ctx, childID)
 	if err != nil {
 		return fmt.Errorf("reading the token: %w", err)
 	}
@@ -1144,23 +1181,27 @@ func (c *Controller) vaultClosedChild(childID string) bool {
 //   - the write itself: a row left revoked would make every later resolve of the
 //     relaunched child fail, so a store error must fail the relaunch rather than
 //     report a success the child cannot use.
-func (c *Controller) clearVaultRevocationOnResume(ctx context.Context, snap childstore.Snapshot) error {
+//
+// It reports whether it actually reopened a row. A LIVE row (a kill that kept a
+// running job's credential) is a no-op, and no rollback may be armed for it.
+func (c *Controller) clearVaultRevocationOnResume(ctx context.Context, snap childstore.Snapshot) (bool, error) {
 	rt := c.secrets.vault
 	if rt == nil || snap.ChildID == "" {
-		return nil
+		return false, nil
 	}
 	if !c.ownsChildRow(snap) {
-		return &connectapi.ControllerError{
+		return false, &connectapi.ControllerError{
 			Code:    protocol.ErrNotResumable,
 			Message: "child is owned by another daemon; refusing to reopen its Vault token: " + snap.ChildID,
 		}
 	}
 	vctx, cancel := context.WithTimeout(ctx, vaultCallTimeout)
 	defer cancel()
-	if err := rt.ClearRevokedToken(vctx, snap.ChildID); err != nil {
-		return fmt.Errorf("vault: reopening the child's revoked token: %w", err)
+	reopened, err := rt.ClearRevokedToken(vctx, snap.ChildID)
+	if err != nil {
+		return false, fmt.Errorf("vault: reopening the child's revoked token: %w", err)
 	}
-	return nil
+	return reopened, nil
 }
 
 // vaultRelaunchToken is the resume transition's reopened token row, held from
@@ -1178,12 +1219,23 @@ type vaultRelaunchToken struct {
 // for a relaunch. Every pure refusal must already have run in the caller; this
 // is called immediately before the launch, and the returned handle's rollback
 // must be deferred for the whole launch.
+//
+// The rollback is armed ONLY when a revoked row was actually reopened. A child
+// that is exited but still holds a LIVE token (a kill with a running background
+// job keeps renewing it) has nothing to put back, so a failed launch must not
+// tombstone that job's credential. A queued token cleanup from an earlier failed
+// relaunch is dropped either way: a relaunch supersedes it.
 func (c *Controller) reopenVaultForRelaunch(ctx context.Context, snap childstore.Snapshot) (*vaultRelaunchToken, error) {
 	if c.secrets.vault == nil {
 		return nil, nil
 	}
-	if err := c.clearVaultRevocationOnResume(ctx, snap); err != nil {
+	reopened, err := c.clearVaultRevocationOnResume(ctx, snap)
+	if err != nil {
 		return nil, err
+	}
+	c.dropVaultRevokeRetry("token:" + snap.ChildID)
+	if !reopened {
+		return nil, nil
 	}
 	return &vaultRelaunchToken{ctrl: c, childID: snap.ChildID, armed: true}, nil
 }
@@ -1217,12 +1269,8 @@ func (r *vaultRelaunchToken) rollbackOnFailure(launchErr *error) {
 // (expired but unrevoked), so a late resolve could replace it with a fresh
 // credential for a child whose relaunch never succeeded. The tombstone therefore
 // enters the lifecycle's renewal-cleanup retry set, which re-runs it and
-// re-checks ownership before writing.
-//
-// A token minted between the reopen and this rollback is bounded by its own
-// token period: ClearTokenRevocation stamped the row expired, so the child's
-// next resolve logs in and PutToken replaces the row, and this tombstone ends it
-// in the same transaction.
+// re-checks ownership before writing. When the row could not even be read, the
+// item carries no generation and the retry re-evaluates it (runRevokeCleanup).
 func (c *Controller) restoreVaultRevocationAfterFailedRelaunch(childID string) {
 	rt := c.secrets.vault
 	if rt == nil || childID == "" {
@@ -1231,9 +1279,10 @@ func (c *Controller) restoreVaultRevocationAfterFailedRelaunch(childID string) {
 	owner, _ := c.OwnerUserIDForChild(childID)
 	ctx, cancel := context.WithTimeout(context.Background(), vaultCallTimeout)
 	defer cancel()
-	if err := rt.store.MarkTokenRevoked(ctx, childID); err != nil {
+	accessor, err := c.restoreVaultRevocation(ctx, childID)
+	if err != nil {
 		message := "vault: restoring a revoked token after a failed relaunch failed"
-		if c.queueVaultRevokeRetry(vaultRevokeRetry{ChildID: childID, Owner: owner}) {
+		if c.queueVaultRevokeRetry(vaultRevokeRetry{ChildID: childID, Accessor: accessor, Owner: owner}) {
 			message += "; retrying on a later pass"
 		}
 		slog.Warn(message, "child", childID, "status", "failed", "error", err)
@@ -1244,6 +1293,40 @@ func (c *Controller) restoreVaultRevocationAfterFailedRelaunch(childID string) {
 	}
 }
 
+// restoreVaultRevocation is the write behind a failed relaunch's rollback. It
+// opens the token row BEFORE the tombstone for two reasons:
+//
+//   - a token MINTED between the reopen and the failure is live, and the
+//     tombstone crypto-shreds the row, so the credential is revoked in Vault
+//     first (best effort, detached, so a hung Vault cannot defeat the tombstone);
+//   - the tombstone is bound to the accessor it saw, so a row a later PutToken
+//     replaced belongs to a different, live credential and is left alone.
+//
+// It reports the accessor it saw. An empty accessor means the row could not be
+// read, and a queued retry then re-evaluates instead of guessing a generation.
+func (c *Controller) restoreVaultRevocation(ctx context.Context, childID string) (accessor string, err error) {
+	rt := c.secrets.vault
+	if rt == nil || childID == "" {
+		return "", nil
+	}
+	_, accessor, token, _, live, err := rt.store.Token(ctx, childID)
+	if err != nil {
+		return "", fmt.Errorf("reading the token: %w", err)
+	}
+	if live {
+		rctx, cancel := context.WithTimeout(context.Background(), vaultCallTimeout)
+		if rerr := rt.client.RevokeSelf(rctx, token); rerr != nil && !vault.IsForbidden(rerr) && !vault.IsNotFound(rerr) {
+			slog.Warn("vault: revoking a token minted during a failed relaunch failed; it lives out its TTL",
+				"child", childID, "status", vaultFailureWord(rerr))
+		}
+		cancel()
+	}
+	if _, werr := rt.store.MarkTokenRevokedIfAccessor(ctx, childID, accessor); werr != nil {
+		return accessor, fmt.Errorf("marking the token revoked: %w", werr)
+	}
+	return accessor, nil
+}
+
 // queueVaultRevokeRetry hands a controller-side rollback a slot in the
 // lifecycle's renewal-cleanup retry set. A daemon with no lifecycle (a
 // component fixture) cannot retry, so the caller keeps its WARN.
@@ -1252,6 +1335,15 @@ func (c *Controller) queueVaultRevokeRetry(r vaultRevokeRetry) bool {
 		return false
 	}
 	return c.vaultLife.queueRevokeRetry(r)
+}
+
+// dropVaultRevokeRetry discards a queued cleanup a relaunch has superseded. A
+// daemon with no lifecycle has no queue to drop from.
+func (c *Controller) dropVaultRevokeRetry(key string) {
+	if c.vaultLife == nil {
+		return
+	}
+	c.vaultLife.dropRevokeRetry(key)
 }
 
 // scheduleVaultRecoveryRevokes arms the boot walk's end of use: every live

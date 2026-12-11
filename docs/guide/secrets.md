@@ -405,8 +405,13 @@ be running.
   shared by Resume and RespawnChild: every refusal runs first, it is gated on
   `ownsChildRow` under the child's lifecycle claim, a failed reopen fails the
   relaunch, and a launch that fails before the child is live restores the
-  revoked tombstone. A failed restore is queued for a later lifecycle pass
-  rather than only logged, and that pass re-checks ownership before writing.
+  revoked tombstone. Only a row the transition actually reopened arms that
+  restore: a child that is exited but still holds a LIVE token (the kill above)
+  has no tombstone to put back, so a failed launch leaves its job's credential,
+  its resolutions and its scrub membership alone. A token minted in the reopen
+  window is live, so the rollback revokes it in Vault before the tombstone
+  shreds its row. A failed restore is queued for a later lifecycle pass rather
+  than only logged, and that pass re-checks ownership before writing.
 - **A job torn down with the workspace** publishes no exit (the executor acks
   its own teardown), so the daemon learns it is gone the next time the executor
   replays its jobs, which is what finally revokes the token.
@@ -430,7 +435,12 @@ too, the row enters the lifecycle's renewal-cleanup retry set and a later pass
 re-runs exactly that write (`endToken`/`endLease`, `retryRevokeCleanups`). The
 same retry set carries a failed relaunch rollback's tombstone. Every retried
 write re-checks `ownsChildRow` before it runs: an item whose child another daemon
-owns by then is dropped (INFO, local ids only), never written. A
+owns by then is dropped (INFO, local ids only), never written. A retried token
+tombstone also names the token accessor it was queued for and writes only while
+the row still holds that token, so a retry that runs after the child logged in
+again cannot revoke the new one; a relaunch drops a queued token cleanup it
+supersedes, and an item queued while the store could not name the generation
+re-reads the row instead of guessing. A
 failed Vault `revoke-self` is different again: a 403 or 404 means Vault no
 longer knows the token and is the outcome a revoke wants, any other failure is
 logged (child id and status class, never the token, a lease id or Vault's own

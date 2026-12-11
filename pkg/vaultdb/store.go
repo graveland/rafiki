@@ -150,30 +150,42 @@ func (s *Store) PutToken(ctx context.Context, owner, childID, accessor, token st
 // Token opens the child's live token. A revoked or expired row is ok=false; a
 // row that cannot be opened is an error, so a rotated key reads as a broken
 // token rather than a missing one.
-func (s *Store) Token(ctx context.Context, childID string) (owner, token string, expiresAt time.Time, ok bool, err error) {
+//
+// The row's accessor is returned for a live row AND for a dead one, because it
+// is the token's GENERATION: a deferred cleanup binds its tombstone to it so a
+// token minted since is not revoked by a retry meant for the old one
+// (MarkTokenRevokedIfAccessor).
+func (s *Store) Token(ctx context.Context, childID string) (owner, accessor, token string, expiresAt time.Time, ok bool, err error) {
 	if s.box == nil {
-		return "", "", time.Time{}, false, ErrNoKey
+		return "", "", "", time.Time{}, false, ErrNoKey
 	}
 	var (
 		keyID  string
 		sealed []byte
+		live   bool
 	)
 	err = s.pool.QueryRow(ctx, `
-		SELECT owner, key_id, sealed, expires_at
+		SELECT owner, accessor, key_id, sealed, expires_at,
+		       revoked_at IS NULL AND expires_at > now()
 		FROM conversations.vault_token
-		WHERE child_id = $1 AND revoked_at IS NULL AND expires_at > now()`, childID).
-		Scan(&owner, &keyID, &sealed, &expiresAt)
+		WHERE child_id = $1`, childID).
+		Scan(&owner, &accessor, &keyID, &sealed, &expiresAt, &live)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", "", time.Time{}, false, nil
+		return "", "", "", time.Time{}, false, nil
 	}
 	if err != nil {
-		return "", "", time.Time{}, false, fmt.Errorf("vaultdb: read token: %w", err)
+		return "", "", "", time.Time{}, false, fmt.Errorf("vaultdb: read token: %w", err)
+	}
+	if !live {
+		// A revoked or expired row is read for its generation only. Its
+		// ciphertext may be empty by construction, so it is never opened.
+		return owner, accessor, "", expiresAt, false, nil
 	}
 	plaintext, err := s.box.Open(keyID, sealed, tokenAAD(owner, childID))
 	if err != nil {
-		return "", "", time.Time{}, false, fmt.Errorf("vaultdb: open token for %q: %w", childID, err)
+		return owner, accessor, "", expiresAt, false, fmt.Errorf("vaultdb: open token for %q: %w", childID, err)
 	}
-	return owner, string(plaintext), expiresAt, true, nil
+	return owner, accessor, string(plaintext), expiresAt, true, nil
 }
 
 // TouchToken records a renewed token's new expiry. A revoked row is left
@@ -194,32 +206,74 @@ func (s *Store) TouchToken(ctx context.Context, childID string, expiresAt time.T
 // that child in one transaction. The sealed bytes are emptied or nulled so
 // nothing can be read back after the revoke. Static rows are owner-scoped and
 // belong to no child, so they stay.
+//
+// This is the DIRECT end-of-use path, which revokes whatever the row holds. A
+// DEFERRED cleanup uses MarkTokenRevokedIfAccessor instead.
 func (s *Store) MarkTokenRevoked(ctx context.Context, childID string) error {
+	_, err := s.markTokenRevoked(ctx, childID, nil)
+	return err
+}
+
+// MarkTokenRevokedIfAccessor is MarkTokenRevoked bound to one token
+// GENERATION: it writes only when the row still holds the token whose accessor
+// is accessor, and reports whether it changed a row. A row a later PutToken
+// replaced is a different, live credential, so neither that row nor its live
+// resolutions are touched.
+//
+// A deferred cleanup uses this: a renewal failure's tombstone can be retried
+// after the child logged in again, and the new token is not the one the
+// failure was about.
+func (s *Store) MarkTokenRevokedIfAccessor(ctx context.Context, childID, accessor string) (bool, error) {
+	return s.markTokenRevoked(ctx, childID, &accessor)
+}
+
+// markTokenRevoked tombstones the child's token and ends its live resolutions
+// in one transaction. A non-nil accessor restricts the tombstone to that token
+// generation, and then the resolutions are ended only when it matched: a
+// resolution of a newer token belongs to a credential that is still live.
+func (s *Store) markTokenRevoked(ctx context.Context, childID string, accessor *string) (bool, error) {
 	if s.box == nil {
-		return ErrNoKey
+		return false, ErrNoKey
+	}
+	if childID == "" {
+		return false, errors.New("vaultdb: child id is required")
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("vaultdb: begin: %w", err)
+		return false, fmt.Errorf("vaultdb: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `
+	if accessor != nil {
+		tag, err := tx.Exec(ctx, `
+			UPDATE conversations.vault_token
+			SET revoked_at = COALESCE(revoked_at, now()), sealed = ''::bytea
+			WHERE child_id = $1 AND accessor = $2`, childID, *accessor)
+		if err != nil {
+			return false, fmt.Errorf("vaultdb: revoke token: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			// The row is gone or holds another token now, so nothing here is the
+			// credential this tombstone was meant for. Leave the live resolutions
+			// of the newer token alone.
+			return false, nil
+		}
+	} else if _, err := tx.Exec(ctx, `
 		UPDATE conversations.vault_token
 		SET revoked_at = COALESCE(revoked_at, now()), sealed = ''::bytea
 		WHERE child_id = $1`, childID); err != nil {
-		return fmt.Errorf("vaultdb: revoke token: %w", err)
+		return false, fmt.Errorf("vaultdb: revoke token: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE conversations.vault_resolution
 		SET ended_at = now(), sealed = NULL
 		WHERE child_id = $1 AND ended_at IS NULL`, childID); err != nil {
-		return fmt.Errorf("vaultdb: end child resolutions: %w", err)
+		return false, fmt.Errorf("vaultdb: end child resolutions: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("vaultdb: commit revoke: %w", err)
+		return false, fmt.Errorf("vaultdb: commit revoke: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 // ClearTokenRevocation reopens a revoked child's token row for the RESUME
@@ -233,18 +287,24 @@ func (s *Store) MarkTokenRevoked(ctx context.Context, childID string) error {
 // PutToken (allowed once revoked_at is NULL) replaces it. The update is limited
 // to a REVOKED row, so a resume of a child whose token is still live cannot
 // expire that token. No ciphertext is read or written, which is why this needs
-// no sealing box. A row that does not exist, or is not revoked, is a no-op.
-func (s *Store) ClearTokenRevocation(ctx context.Context, childID string) error {
+// no sealing box.
+//
+// It reports whether it changed a row. A row that does not exist, or is not
+// revoked, is a no-op, and the caller must not treat that as a reopen: only a
+// row this call actually reopened may have a tombstone put back on a failed
+// relaunch.
+func (s *Store) ClearTokenRevocation(ctx context.Context, childID string) (bool, error) {
 	if childID == "" {
-		return errors.New("vaultdb: child id is required")
+		return false, errors.New("vaultdb: child id is required")
 	}
-	if _, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE conversations.vault_token
 		SET revoked_at = NULL, expires_at = now()
-		WHERE child_id = $1 AND revoked_at IS NOT NULL`, childID); err != nil {
-		return fmt.Errorf("vaultdb: clear token revocation: %w", err)
+		WHERE child_id = $1 AND revoked_at IS NOT NULL`, childID)
+	if err != nil {
+		return false, fmt.Errorf("vaultdb: clear token revocation: %w", err)
 	}
-	return nil
+	return tag.RowsAffected() > 0, nil
 }
 
 // LiveTokens returns every unrevoked, unexpired child token.

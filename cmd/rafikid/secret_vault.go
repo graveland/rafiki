@@ -104,7 +104,7 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 	if id.ChildID == "" || id.Owner == "" {
 		return "", errors.New("vault: a child token needs a child id and an owner")
 	}
-	if _, token, _, ok, err := v.store.Token(ctx, id.ChildID); err != nil {
+	if _, _, token, _, ok, err := v.store.Token(ctx, id.ChildID); err != nil {
 		return "", err
 	} else if ok {
 		return token, nil
@@ -115,7 +115,7 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 		return "", fmt.Errorf("vault: waiting for this child's Vault login ended: %w", ctx.Err())
 	}
 	defer unlock()
-	if _, token, _, ok, err := v.store.Token(ctx, id.ChildID); err != nil {
+	if _, _, token, _, ok, err := v.store.Token(ctx, id.ChildID); err != nil {
 		return "", err
 	} else if ok {
 		return token, nil
@@ -219,7 +219,10 @@ func (v *vaultRuntime) revokeUnstoredLease(token, childID, secret, leaseID strin
 // child is a new use of the owner's secrets, and Task 3.1 calls this on every
 // resume path, with a 10 s context, before the child runs. Nothing else may
 // call it.
-func (v *vaultRuntime) ClearRevokedToken(ctx context.Context, childID string) error {
+//
+// It reports whether it reopened a row. A live (or absent) row is a no-op, and
+// a caller must not put a tombstone back for a relaunch that never reopened one.
+func (v *vaultRuntime) ClearRevokedToken(ctx context.Context, childID string) (bool, error) {
 	return v.store.ClearTokenRevocation(ctx, childID)
 }
 

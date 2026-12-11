@@ -106,7 +106,7 @@ func TestVaultDBTokenRoundTripAndAAD(t *testing.T) {
 	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Microsecond)
 	c.Require().NoError(st.PutToken(ctx, owner, child, "accessor-1", "vault-token-value", expires), "PutToken")
 
-	gotOwner, token, gotExpires, ok, err := st.Token(ctx, child)
+	gotOwner, _, token, gotExpires, ok, err := st.Token(ctx, child)
 	c.Require().NoError(err, "Token")
 	c.True(ok, "a live token is returned")
 	c.Eq(owner, gotOwner, "the stored owner")
@@ -118,7 +118,7 @@ func TestVaultDBTokenRoundTripAndAAD(t *testing.T) {
 	// covers both rules in isolation).
 	expired := newChildID()
 	c.Require().NoError(st.PutToken(ctx, owner, expired, "accessor-3", "expired-token", time.Now().Add(-time.Minute)), "PutToken expired")
-	_, _, _, ok, err = st.Token(ctx, expired)
+	_, _, _, _, ok, err = st.Token(ctx, expired)
 	c.Require().NoError(err, "Token of an expired row")
 	c.False(ok, "an expired token is not live")
 
@@ -133,19 +133,19 @@ func TestVaultDBTokenRoundTripAndAAD(t *testing.T) {
 		WHERE dst.child_id = $1 AND src.child_id = $2`, other, child)
 	c.Require().NoError(err, "copy the sealed blob onto another child")
 
-	_, _, _, ok, err = st.Token(ctx, other)
+	_, _, _, _, ok, err = st.Token(ctx, other)
 	c.True(ok == false, "a blob bound to another child id is not returned")
 	c.ErrorIs(err, secretbox.ErrOpen, "the copied blob fails authentication")
 
 	// A revocation is final: the replacement is refused and the row stays dead.
 	c.Require().NoError(st.MarkTokenRevoked(ctx, child), "MarkTokenRevoked")
-	_, _, _, ok, err = st.Token(ctx, child)
+	_, _, _, _, ok, err = st.Token(ctx, child)
 	c.Require().NoError(err, "Token after revoke")
 	c.False(ok, "a revoked token is not live")
 	err = st.PutToken(ctx, owner, child, "accessor-2", "replacement-token", expires)
 	c.Require().Error(err, "PutToken must not revive a revoked row")
 	c.ErrorIs(err, vaultdb.ErrTokenRevoked, "the typed refusal")
-	_, _, _, ok, err = st.Token(ctx, child)
+	_, _, _, _, ok, err = st.Token(ctx, child)
 	c.Require().NoError(err, "Token after the refused replacement")
 	c.False(ok, "the revocation survives the refused replacement")
 }
@@ -168,7 +168,7 @@ func TestVaultDBPutTokenNeverRevivesARevokedRow(t *testing.T) {
 	err := st.PutToken(ctx, owner, revoked, "acc-2", "second-token", expires)
 	c.Require().Error(err, "a revoked row must refuse a new token")
 	c.ErrorIs(err, vaultdb.ErrTokenRevoked, "the typed refusal")
-	_, _, _, ok, err := st.Token(ctx, revoked)
+	_, _, _, _, ok, err := st.Token(ctx, revoked)
 	c.Require().NoError(err, "Token")
 	c.False(ok, "the token stays revoked")
 
@@ -181,11 +181,11 @@ func TestVaultDBPutTokenNeverRevivesARevokedRow(t *testing.T) {
 
 	lapsed := newChildID()
 	c.Require().NoError(st.PutToken(ctx, owner, lapsed, "acc-3", "lapsed-token", time.Now().Add(-time.Minute)), "PutToken lapsed")
-	_, _, _, ok, err = st.Token(ctx, lapsed)
+	_, _, _, _, ok, err = st.Token(ctx, lapsed)
 	c.Require().NoError(err, "Token of an expired row")
 	c.False(ok, "an expired token is not live")
 	c.Require().NoError(st.PutToken(ctx, owner, lapsed, "acc-4", "fresh-token", expires), "an expired row is replaceable")
-	_, token, _, ok, err := st.Token(ctx, lapsed)
+	_, _, token, _, ok, err := st.Token(ctx, lapsed)
 	c.Require().NoError(err, "Token after replacement")
 	c.True(ok, "the replacement is live")
 	c.Eq("fresh-token", token, "the replacement token")
@@ -207,30 +207,92 @@ func TestVaultDBClearTokenRevocationReopensTheRow(t *testing.T) {
 
 	c.Require().NoError(st.PutToken(ctx, owner, child, "acc-1", "first-token", expires), "PutToken")
 
-	// A resume call on a live row must not expire it.
-	c.Require().NoError(st.ClearTokenRevocation(ctx, child), "ClearTokenRevocation on a live row")
-	_, liveToken, liveExpires, ok, err := st.Token(ctx, child)
+	// A resume call on a live row must not expire it, and it reports that it
+	// changed nothing: a live row has no tombstone to reopen.
+	changed, err := st.ClearTokenRevocation(ctx, child)
+	c.Require().NoError(err, "ClearTokenRevocation on a live row")
+	c.False(changed, "a live row is a no-op")
+	_, _, liveToken, liveExpires, ok, err := st.Token(ctx, child)
 	c.Require().NoError(err, "Token after clearing a live row")
 	c.True(ok, "a live token stays live")
 	c.Eq("first-token", liveToken, "a live token keeps its value")
 	c.True(liveExpires.Equal(expires), "a live token keeps its expiry: got %s want %s", liveExpires, expires)
 
 	c.Require().NoError(st.MarkTokenRevoked(ctx, child), "MarkTokenRevoked")
-	c.Require().NoError(st.ClearTokenRevocation(ctx, child), "ClearTokenRevocation")
+	changed, err = st.ClearTokenRevocation(ctx, child)
+	c.Require().NoError(err, "ClearTokenRevocation")
+	c.True(changed, "reopening a revoked row reports the change")
 
 	// The row is open for a new token, not live with an emptied ciphertext.
-	_, _, _, ok, err = st.Token(ctx, child)
+	_, _, _, _, ok, err = st.Token(ctx, child)
 	c.Require().NoError(err, "Token must not try to open the emptied ciphertext")
 	c.False(ok, "a cleared row is not live")
 
 	c.Require().NoError(st.PutToken(ctx, owner, child, "acc-2", "second-token", expires), "PutToken after clearing")
-	_, token, _, ok, err := st.Token(ctx, child)
+	_, _, token, _, ok, err := st.Token(ctx, child)
 	c.Require().NoError(err, "Token after the new token")
 	c.True(ok, "the new token is live")
 	c.Eq("second-token", token, "the resumed token")
 
 	// A child with no row is a no-op.
-	c.NoError(st.ClearTokenRevocation(ctx, newChildID()), "clearing an absent row")
+	changed, err = st.ClearTokenRevocation(ctx, newChildID())
+	c.NoError(err, "clearing an absent row")
+	c.False(changed, "an absent row is a no-op")
+}
+
+// TestVaultDBMarkTokenRevokedIfAccessor pins the generation-bound tombstone: a
+// revoke queued for one token writes nothing once the row holds another, so a
+// retry cannot revoke a credential the child minted afterwards. The dead row's
+// accessor is still readable, which is what a rollback binds to.
+func TestVaultDBMarkTokenRevokedIfAccessor(t *testing.T) {
+	c := assert.NewCollecting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	box := newBox(t, 0x55)
+	st := vaultdb.New(pool, box)
+	owner := uniqueOwner(t, pool)
+	defs := secretsdb.New(pool, box)
+
+	def := putDef(t, defs, owner, vaultDef("alpha", "secret/data/alpha", false,
+		secrets.Field{Key: "token", Env: "TOKEN", Scrub: true}))
+	child := newChildID()
+	expires := time.Now().Add(time.Hour)
+	c.Require().NoError(st.PutToken(ctx, owner, child, "acc-old", "old-token", expires), "PutToken")
+	oldRow, err := st.PutDynamic(ctx, owner, child, def.ID, 1, "lease-old", expires,
+		values(map[string]string{"TOKEN": "old-value"}), []string{"TOKEN"})
+	c.Require().NoError(err, "PutDynamic")
+
+	changed, err := st.MarkTokenRevokedIfAccessor(ctx, child, "acc-other")
+	c.Require().NoError(err, "MarkTokenRevokedIfAccessor with another generation")
+	c.False(changed, "another generation is a no-op")
+	_, _, token, _, ok, err := st.Token(ctx, child)
+	c.Require().NoError(err, "Token after the mismatched revoke")
+	c.True(ok, "the row stays live")
+	c.Eq("old-token", token, "the live token is untouched")
+	var oldEnded bool
+	c.Require().NoError(pool.QueryRow(ctx,
+		`SELECT ended_at IS NOT NULL FROM conversations.vault_resolution WHERE id = $1::uuid`,
+		oldRow).Scan(&oldEnded), "read the old resolution")
+	c.False(oldEnded, "a mismatched revoke ends no resolution")
+
+	// A fresh login replaces the row in place, then the generation it names is
+	// tombstoned.
+	c.Require().NoError(st.PutToken(ctx, owner, child, "acc-new", "new-token", expires), "PutToken new")
+	newRow, err := st.PutDynamic(ctx, owner, child, def.ID, 2, "lease-new", expires,
+		values(map[string]string{"TOKEN": "new-value"}), []string{"TOKEN"})
+	c.Require().NoError(err, "PutDynamic new")
+	changed, err = st.MarkTokenRevokedIfAccessor(ctx, child, "acc-new")
+	c.Require().NoError(err, "MarkTokenRevokedIfAccessor")
+	c.True(changed, "the matching generation is tombstoned")
+	_, accessor, _, _, ok, err := st.Token(ctx, child)
+	c.Require().NoError(err, "Token after the revoke")
+	c.False(ok, "the revoked row is not live")
+	c.Eq("acc-new", accessor, "a dead row still reports its generation")
+	var newEnded bool
+	c.Require().NoError(pool.QueryRow(ctx,
+		`SELECT ended_at IS NOT NULL FROM conversations.vault_resolution WHERE id = $1::uuid`,
+		newRow).Scan(&newEnded), "read the new resolution")
+	c.True(newEnded, "the matching revoke ends the token's resolutions")
 }
 
 // TestVaultDBMarkTokenRevokedEndsChildResolutions pins the revoke: the child's
@@ -265,7 +327,7 @@ func TestVaultDBMarkTokenRevokedEndsChildResolutions(t *testing.T) {
 
 	c.Require().NoError(st.MarkTokenRevoked(ctx, child), "MarkTokenRevoked")
 
-	_, _, _, ok, err := st.Token(ctx, child)
+	_, _, _, _, ok, err := st.Token(ctx, child)
 	c.Require().NoError(err, "Token after revoke")
 	c.False(ok, "the token is revoked")
 
@@ -731,7 +793,7 @@ func TestVaultDBNilBox(t *testing.T) {
 	expires := time.Now().Add(time.Hour)
 
 	c.ErrorIs(st.PutToken(ctx, owner, child, "accessor", "token", expires), vaultdb.ErrNoKey, "PutToken")
-	_, _, _, ok, err := st.Token(ctx, child)
+	_, _, _, _, ok, err := st.Token(ctx, child)
 	c.ErrorIs(err, vaultdb.ErrNoKey, "Token")
 	c.False(ok, "no token without a key")
 	c.ErrorIs(st.TouchToken(ctx, child, expires), vaultdb.ErrNoKey, "TouchToken")
