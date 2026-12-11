@@ -169,12 +169,16 @@ type vaultLifecycle struct {
 
 	mu sync.Mutex
 
+	// wakeCh is signalled by a resolve that stored a token, so the loop learns
+	// about the row now rather than at its next tick.
+	wakeCh chan struct{}
+
 	cancel context.CancelFunc
 	done   chan struct{}
 }
 
 func newVaultLifecycle(ctrl *Controller, rt *vaultRuntime) *vaultLifecycle {
-	return &vaultLifecycle{
+	l := &vaultLifecycle{
 		ctrl:            ctrl,
 		rt:              rt,
 		tick:            vaultLifecycleTick,
@@ -185,6 +189,28 @@ func newVaultLifecycle(ctrl *Controller, rt *vaultRuntime) *vaultLifecycle {
 		staticRetention: vaultStaticRetention,
 		staticEvery:     vaultStaticEvery,
 		now:             time.Now,
+		wakeCh:          make(chan struct{}, 1),
+	}
+	// A resolve stores a token between passes, and the loop is usually asleep
+	// on its tick by then. Without this wake a row created just after a pass
+	// waits up to the whole tick before it is even KNOWN, which lapses any
+	// token_period shorter than that wait.
+	if rt != nil {
+		rt.wake = l.wake
+	}
+	return l
+}
+
+// wake asks the loop to run a pass now instead of waiting out its timer. The
+// channel is buffered and a send that finds it full is dropped, so many
+// resolves in one interval cost one extra pass.
+func (l *vaultLifecycle) wake() {
+	if l == nil || l.wakeCh == nil {
+		return
+	}
+	select {
+	case l.wakeCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -230,6 +256,11 @@ func (l *vaultLifecycle) run(ctx context.Context) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-l.wakeCh:
+			// A token was stored since the last pass. Run one now so the row is
+			// KNOWN and its renewal is scheduled inside its own lifetime; the
+			// pass that follows returns the wait that reaches that deadline.
+			timer.Stop()
 		case <-timer.C:
 		}
 	}

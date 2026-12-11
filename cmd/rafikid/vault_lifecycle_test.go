@@ -409,6 +409,47 @@ func TestVaultLifecycleRenewsBeforeAShortTokenPeriodExpires(t *testing.T) {
 	ck.True(renews >= 20, "two minutes of a six second period is renewed many times, got %d", renews)
 }
 
+// TestVaultLifecycleWakesForANewlyStoredToken pins the wake a resolve signals
+// after it stores a row. The loop is asleep on a tick far longer than the
+// token's lifetime; without the wake the row is not even KNOWN until that tick,
+// so the renewal it schedules at two thirds of the lifetime never happens in
+// time. Real timers here on purpose: the bug lives between the pass and the
+// sleep, which a hand-driven pass cannot model.
+func TestVaultLifecycleWakesForANewlyStoredToken(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	f.life.now = time.Now
+	f.life.tick = time.Minute
+	f.fv.setTTL(6)
+	id := f.child(t, protocol.StatusIdle, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.life.start(ctx)
+	defer f.life.stop()
+
+	// Let the first pass finish with no rows, so the loop is waiting out the
+	// minute-long tick.
+	time.Sleep(200 * time.Millisecond)
+
+	// A resolve stores the row and wakes the loop. The pass it triggers reads
+	// the row and returns the wait that reaches two thirds of its lifetime.
+	if _, err := f.rt.childToken(ctx, secrets.ChildIdentity{Owner: f.owner, ChildID: id}); err != nil {
+		t.Fatalf("childToken: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if renews, _, _ := f.fv.counts(); renews > 0 {
+			_, revoked := f.tokenExpiry(t, id)
+			ck.False(revoked, "a renewed token must not be revoked")
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("the renewer never woke for a token stored between passes")
+}
+
 // TestVaultLifecycleRenewsRowsConcurrently pins the bounded worker pool: a slow
 // renewal for one row must not delay the others.
 func TestVaultLifecycleRenewsRowsConcurrently(t *testing.T) {

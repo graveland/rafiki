@@ -35,6 +35,11 @@ type vaultRuntime struct {
 	// the scrubber knows it is a value the next output can leak.
 	invalidate func(owner string)
 
+	// wake tells the lifecycle loop that a token row was just stored, so it
+	// reads the row now instead of at its next tick. nil when no loop is
+	// running (a component test), which is why every call is nil-safe.
+	wake func()
+
 	// mu guards locks and warned. locks is one mutex per child, so concurrent
 	// first calls for the same child take one Vault login rather than one each;
 	// warned is the once-per-(child, definition) notice for a role that cannot
@@ -144,6 +149,14 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 			return "", errors.New("Vault token is revoked for this child")
 		}
 		return "", err
+	}
+	// A new row is only renewable if the loop knows about it, and the loop is
+	// usually asleep on its tick right now. The wake makes the next pass read
+	// the row, which is what schedules the renewal at two thirds of its
+	// lifetime; without it a token_period shorter than the tick lapses before
+	// the first renewal.
+	if v.wake != nil {
+		v.wake()
 	}
 	return tok.Value, nil
 }

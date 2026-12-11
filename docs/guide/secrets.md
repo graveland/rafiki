@@ -40,8 +40,10 @@ fields:
   `--no-scrub` on the CLI): it is then left out of the scrub set and exempt from
   the minimum-length rule, which is what a username or a host name needs.
 
-Vault is not yet available: a `vault` definition can be created and listed, and
-every call that names one is refused.
+A definition whose source is `vault` resolves from HashiCorp Vault instead of
+from Postgres; see [Vault](#vault) below. A daemon with no Vault configuration
+still creates and lists one, and refuses every call that names it with
+`secret "<name>" uses Vault, which is not configured on this daemon`.
 
 The daemon needs `RAFIKI_SECRETS_KEY` (base64 of exactly 32 bytes) to seal and
 open values. `rafiki setup` writes one into `service.env`, adopting a key you
@@ -252,6 +254,176 @@ this agent; the operator grants them with a preset or a spawn`. The tool is
 absent for a child with no secret resolver (no executor), because there is no
 call that could use a name.
 
+## Vault
+
+A `vault` definition names a path in HashiCorp Vault instead of sealed Postgres
+values. Every CHILD gets its own Vault token, obtained by logging in with a JWT
+the daemon signs under `RAFIKI_VAULT_JWT_KEY`; the token is sealed in
+`conversations.vault_token` under `RAFIKI_SECRETS_KEY`, and it is what gives the
+child exactly the policies the operator configured. Nothing in the daemon
+asserts an owner into that login: `owner` comes from the child's STORED row, so
+a model cannot name somebody else's Vault paths.
+
+Vault is contacted only by `rafikid`, and never at boot: a down or misconfigured
+Vault disables the source (one ERROR line names the reason), and the daemon
+serves everything else. Turning the source on is setting `vault.addr` (or
+`RAFIKI_VAULT_ADDR`).
+
+### Configuration keys
+
+| Key | Environment | Default | Meaning |
+|---|---|---|---|
+| `vault.addr` | `RAFIKI_VAULT_ADDR` | none: Vault disabled | Vault server URL |
+| `vault.auth_mount` | `RAFIKI_VAULT_AUTH_MOUNT` | `jwt` | mount path of the JWT auth method |
+| `vault.role` | `RAFIKI_VAULT_ROLE` | `rafiki` | JWT auth role rafikid logs in with |
+| `vault.audience` | `RAFIKI_VAULT_AUDIENCE` | `rafiki` | `aud` claim of the signed JWT |
+| `vault.issuer` | `RAFIKI_VAULT_ISSUER` | `rafiki` | `iss` claim of the signed JWT |
+| `vault.ca_cert` | `RAFIKI_VAULT_CACERT` | system roots | PEM CA bundle for the Vault server |
+
+These live in `rafikid.toml`'s `[vault]` section as well; the values above are
+also in `.env.example` and [Daemon configuration](../reference/rafikid-config.md).
+`RAFIKI_VAULT_JWT_KEY` is deliberately NOT a `[vault]` key: it is the signing
+seed (base64, standard, padded, of exactly 32 bytes), it belongs in
+`service.env`, and the daemon removes it from its own environment once the
+signer is built, so nothing it execs inherits it. `rafiki setup` generates one on
+a machine that has none and adopts one you already exported rather than
+generating a second; `rafikid vault pubkey` prints the matching Ed25519 public
+key in the PKIX PEM form Vault's `jwt_validation_pubkeys` accepts.
+
+### The Vault side
+
+```
+vault auth enable jwt
+rafikid vault pubkey > rafiki.pem     # from the daemon host, with service.env loaded
+vault write auth/jwt/config \
+    jwt_validation_pubkeys=@rafiki.pem \
+    bound_issuer=rafiki
+
+vault write auth/jwt/role/rafiki \
+    role_type=jwt \
+    user_claim=owner \
+    bound_audiences=rafiki \
+    claim_mappings=child_id=child_id \
+    claim_mappings=root_id=root_id \
+    claim_mappings=preset=preset \
+    token_period=1m \
+    token_policies=rafiki-owner
+
+vault policy write rafiki-owner - <<'HCL'
+path "secret/data/{{identity.entity.aliases.auth_jwt_XXXX.name}}/*" {
+  capabilities = ["read"]
+}
+path "secret/metadata/{{identity.entity.aliases.auth_jwt_XXXX.name}}" {
+  capabilities = ["list", "read"]
+}
+path "secret/metadata/{{identity.entity.aliases.auth_jwt_XXXX.name}}/*" {
+  capabilities = ["list", "read"]
+}
+path "database/creds/readonly" {
+  capabilities = ["read"]
+}
+path "sys/leases/renew" {
+  capabilities = ["update"]
+}
+path "sys/leases/revoke" {
+  capabilities = ["update"]
+}
+HCL
+```
+
+`auth_jwt_XXXX` is the jwt mount's ACCESSOR (from `vault read sys/auth`), not the
+mount path. The policy is keyed by the alias NAME, which is the value of the
+`owner` claim (a user id), so one policy serves every owner and each owner can
+reach only its own path prefix.
+
+The daemon needs both `sys/leases/renew` and `sys/leases/revoke`: it renews a
+dynamic lease at two thirds of its lifetime and revokes a superseded lease when
+a definition's version moves. A role that lacks them still resolves, but the
+daemon logs one warning per child and definition that it cannot revoke, and the
+credential lives out its lease.
+
+**Never put `child_id`, `root_id` or `preset` in `bound_claims`.** Those claims
+change with every child (and `preset` is empty for a child spawned without one),
+so binding them refuses the second child that logs in. They exist for
+`claim_mappings` and for an audit trail; ownership is enforced by `user_claim`
+and the templated policy.
+
+`token_period` makes the login token periodic and renewable. Keep it at a minute
+or more in production: the daemon renews at two thirds of the period and wakes
+as soon as a new token is stored, so a short period works, but a period shorter
+than one Vault round trip leaves no margin for a failed renewal, and a token
+whose renewal is REFUSED is revoked (its leases die with it).
+
+A login JWT's claims are `iss`, `aud`, `sub` and `owner` (the owner's user id),
+`child_id`, `root_id`, `preset`, `iat`, `nbf`, `exp` (one minute after `iat`)
+and `jti`; the header carries `alg: EdDSA`, `typ: JWT` and a `kid` that is the
+first 16 hex characters of the signing key's sha256.
+
+### Static and dynamic values
+
+- **KV v2 (static)**: a read path whose second segment is `data`, for example
+  `secret/data/<owner>/github`. It is read on EVERY call, so a rotation at the
+  path reaches the next call; the sealed copy exists only so the scrubber can
+  hide the value. A static resolution ends 30 days after its last read.
+- **A lease (dynamic)**, for example `database/creds/readonly`: one credential
+  per `(child, definition version)`, reused by every call of that child until
+  the lease ends, so a leased credential is minted once and not once per call.
+  It is renewed at two thirds of its lease, and moving the definition's version
+  ends and best-effort revokes the superseded lease.
+
+A declared field must be present, non-null and a JSON string. A `scrub: true`
+field shorter than 8 bytes is refused with the same minimum-length rule as a
+sealed value, and the message says to mark it `scrub: false` if it is not
+secret. With `all_fields`, every string key a read returns is exposed as
+`SECRET_<NAME>_<KEY>` and scrubbed. The values are scrubbed like every other
+secret, under `[secret:<name>.<ENV>]`, and the order is fixed: the sealed
+resolution row is committed and the owner's scrubber invalidated BEFORE the
+environment is handed to the call, so no output carrying a value can arrive
+before the scrubber knows it.
+
+### When a child's use ends
+
+A child's Vault token is renewed while the child may still use it and revoked
+once its use has ended: the child has EXITED and no job it started is known to
+be running.
+
+- **Kill** is resumable. If a background job the child started is still running,
+  the token keeps renewing until that job's exit; the credential is the job's,
+  not the child process's. A resume reopens a revoked token row and logs in
+  fresh.
+- **A job torn down with the workspace** publishes no exit (the executor acks
+  its own teardown), so the daemon learns it is gone the next time the executor
+  replays its jobs, which is what finally revokes the token.
+- **Close** requires an exited child, so it revokes like an exit.
+- **Budget halt** ends nothing: a halted child's running jobs keep their
+  credentials, and a breach you clear a minute later must not break a long job.
+- **An executor disconnect** ends nothing by itself; on reconnect its job replay
+  decides, and a running job from this child keeps the token.
+- **Daemon restart** keeps every token (children stay resumable) and gives a
+  10-minute grace before revoking the tokens of children it did not resume, so
+  an executor can reconnect and replay its running jobs first. The renewer keeps
+  every token alive during the grace.
+
+A revocation failure is logged (child id and token accessor, never the token)
+and retried by the sweep; a token that cannot be revoked expires at its period.
+
+### Importing KV entries
+
+```
+rafiki secret import vault secret/data/<owner>/
+```
+
+The import is ONE level deep and needs a KV v2 path (`<mount>/data/<path>`). Each
+key becomes a definition named after the entry, with `all_fields` on and the
+entry's `custom_metadata.description` as its description (best effort: a policy
+that allows list and read but not metadata leaves it blank rather than failing).
+An existing live definition is reported, never overwritten, because your edits
+(narrowed field mapping, pinned version) outrank whatever Vault's metadata says
+today. A key that names a folder is skipped (the import is one level, and a
+definition name has no `/`); a key that is not a valid definition name is
+skipped with the validation error; a per-key store failure is reported with a
+reason and the remaining keys still import.
+
 ## Scrubbing
 
 A credential that reaches a tool result reaches everything rafiki feeds: the LLM
@@ -371,9 +543,10 @@ enforcement for it. In particular:
   daemon host. A claude child launched locally, and a stdio MCP server without
   `via_executor`, do.
 
-`RAFIKI_VAULT_JWT_KEY` belongs to the future Vault source and is not read by
-this build: no rafiki code reads it today, so a copy of `service.env` holds
-`RAFIKI_SECRETS_KEY` and the DSN and nothing more.
+`RAFIKI_VAULT_JWT_KEY` is a second key in that file: a copy of `service.env`
+that can forge a login for any owner is every owner's Vault paths, so it is
+exactly as sensitive as `RAFIKI_SECRETS_KEY`, and the same placement rule
+applies to both.
 
 ## Threat model
 
@@ -383,6 +556,8 @@ this build: no rafiki code reads it today, so a copy of `service.env` holds
 | Value pasted into memory or a message to another agent | input refusal on side-effecting tools |
 | DB dump, backup, or database-only compromise | secretbox (sealed values) |
 | Owner A reading or editing owner B's definitions via rafiki | `namedUser` RPCs, owner from the caller, no value-returning RPC |
+| Owner A's child reading owner B's Vault paths | the JWT `owner` claim comes from the child's stored owner, and the Vault policy is templated on it |
+| A leased credential outliving the agent that held it | the child's Vault token is revoked when its use ends (child exited, no running job) |
 | Values sent to another owner's executor | `OwnerUserID` check at send time |
 | Prompt-injected agent exfiltrating a value it holds | not covered (egress injection, out of scope) |
 | Agent with access to the daemon's files, environment or cluster (reads keys) | not covered; deployment rule |

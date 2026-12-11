@@ -109,5 +109,18 @@ func listBuildInputs(root string, pkgs ...string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("walk %s: %w", sdk, err)
 	}
+
+	// The real-Vault tests exec a binary that lives outside this module, so the
+	// go command cannot see it. Opening it from openBuildInputs makes a
+	// rebuilt Vault invalidate a cached integration run exactly as a rebuilt
+	// daemon does. A missing binary is not an error here: vaulttest.StartDev
+	// fails the test loudly when RAFIKI_TEST_VAULT=1 and the binary is absent.
+	vaultBin := os.Getenv("RAFIKI_TEST_VAULT_BIN")
+	if vaultBin == "" {
+		vaultBin = "vault"
+	}
+	if resolved, err := exec.LookPath(vaultBin); err == nil {
+		inputs = append(inputs, resolved)
+	}
 	return inputs, nil
 }
