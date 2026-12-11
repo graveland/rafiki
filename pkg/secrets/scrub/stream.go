@@ -4,11 +4,11 @@ package scrub
 // can prove contains no partial form; Flush returns what is left once no more
 // text is coming.
 //
-// A form can straddle any chunk boundary, so Write holds back the last
-// MaxLen()-1 bytes and, when a form would cross the emission point, everything
-// from that form's start. Holding exactly MaxLen()-1 is not enough on its own:
-// a form that begins inside the emitted region and ends in the held one would
-// otherwise have its first bytes emitted raw.
+// A form can straddle any chunk boundary, so Write holds back the longest
+// suffix that could still begin a form (the automaton state's proper-prefix
+// depth) and, when a complete form would cross the emission point, everything
+// from that form's start. Text that cannot begin a form is released at once,
+// which is what keeps a running job's last line visible.
 type Stream struct {
 	s    *Scrubber
 	held []byte
@@ -24,21 +24,16 @@ func (st *Stream) Write(chunk string) string {
 	if st.s == nil {
 		return chunk
 	}
-	keep := st.s.MaxLen() - 1
-	if keep <= 0 {
-		st.held = nil
-		return st.s.Scrub(chunk)
-	}
 	buf := make([]byte, 0, len(st.held)+len(chunk))
 	buf = append(buf, st.held...)
 	buf = append(buf, chunk...)
 
-	safe := len(buf) - keep
+	info, state := st.s.scan(buf)
+	safe := len(buf) - st.s.holdDepth(state)
 	if safe < 0 {
 		safe = 0
 	}
 	if safe > 0 {
-		info := st.s.scan(buf)
 		// Lowering safe can expose another crossing form, so settle the
 		// boundary before emitting anything.
 		for changed := true; changed; {

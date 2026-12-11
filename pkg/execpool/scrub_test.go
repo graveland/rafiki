@@ -84,6 +84,29 @@ func TestWorkspaceExecuteResultIsScrubbed(t *testing.T) {
 	c.Eq("token=[secret:github.token]!", res.Text)
 }
 
+func TestExecuteResultScrubsAValueSplitAcrossTextBlocks(t *testing.T) {
+	c := assert.NewAborting(t)
+	p := New(nil)
+	p.SetScrubber(scrubber())
+	fake := &scrubFakeExecutor{exec: func(_ *executorpb.ExecuteRequest, stream *connect.ServerStream[executorpb.ExecuteResponse]) error {
+		return stream.Send(&executorpb.ExecuteResponse{
+			Event: &executorpb.ExecuteResponse_Result{
+				Result: &executorpb.Result{
+					Content: []*executorpb.ContentBlock{
+						{Block: &executorpb.ContentBlock_Text{Text: scrubSecret[:7]}},
+						{Block: &executorpb.ContentBlock_Text{Text: scrubSecret[7:]}},
+					},
+				},
+			},
+		})
+	}}
+	ec := newScrubClient(t, p, "u1", fake)
+
+	res, err := ec.Execute(context.Background(), "bash", nil)
+	c.NoError(err)
+	c.Eq("[secret:github.token]", res.Text, "the decoded concatenation must be scrubbed too")
+}
+
 func TestExecuteFailureMessageIsScrubbed(t *testing.T) {
 	c := assert.NewAborting(t)
 	p := New(nil)
@@ -107,22 +130,30 @@ func TestJobOutputRereadsAHiddenValueAtEverySplit(t *testing.T) {
 	c := assert.NewAborting(t)
 	p := New(nil)
 	p.SetScrubber(scrubber())
-	sc := scrub.New([]scrub.Value{{Name: "github", Field: "token", Value: []byte(scrubSecret)}})
-	keep := sc.MaxLen() - 1
+	before := strings.Repeat("b", 120)
+	after := strings.Repeat("a", 120)
+	full := before + scrubSecret + after
 
-	for total := keep; total <= keep+len(scrubSecret)+2; total++ {
-		full := scrubSecret + strings.Repeat("z", total-len(scrubSecret))
-		calls := 0
+	// The job has written `before` plus split bytes of the value when the
+	// first poll happens; the second poll sees the finished job.
+	for split := 0; split <= len(scrubSecret); split++ {
+		written := int64(len(before) + split)
 		fake := &scrubFakeExecutor{output: func(since int64) *executorpb.JobOutputResponse {
-			calls++
-			exited := calls > 1
+			if since == 0 {
+				return &executorpb.JobOutputResponse{
+					Data:   []byte(full[:written]),
+					Total:  written,
+					Exited: false,
+					Found:  true,
+				}
+			}
 			if since > int64(len(full)) {
 				since = int64(len(full))
 			}
 			return &executorpb.JobOutputResponse{
 				Data:   []byte(full[since:]),
 				Total:  int64(len(full)),
-				Exited: exited,
+				Exited: true,
 				Found:  true,
 			}
 		}}
@@ -130,14 +161,37 @@ func TestJobOutputRereadsAHiddenValueAtEverySplit(t *testing.T) {
 
 		first, err := ec.JobOutput(context.Background(), "job-1", 0)
 		c.NoError(err)
-		c.LessOrEqual(int64(len(full)), first.Total, "the reported Total never exceeds the job's output")
+		c.NotEmpty(first.Data, "split at %d must release the filler prefix", split)
+		c.Eq(int64(len(before)), first.Total, "split at %d: Total shortened by exactly the held bytes", split)
+
 		second, err := ec.JobOutput(context.Background(), "job-1", first.Total)
 		c.NoError(err)
-
-		combined := first.Data + second.Data
-		c.NotStrContains(combined, scrubSecret, "split at %d", total)
-		c.StrContains(combined, "[secret:github.token]", "split at %d", total)
+		c.Eq(before+"[secret:github.token]"+after, first.Data+second.Data, "split at %d", split)
 	}
+}
+
+func TestJobOutputReleasesTextThatCannotBeginAForm(t *testing.T) {
+	c := assert.NewAborting(t)
+	p := New(nil)
+	p.SetScrubber(scrubber())
+	full := strings.Repeat("server log line\n", 10)
+	fake := &scrubFakeExecutor{output: func(since int64) *executorpb.JobOutputResponse {
+		if since > int64(len(full)) {
+			since = int64(len(full))
+		}
+		return &executorpb.JobOutputResponse{
+			Data:   []byte(full[since:]),
+			Total:  int64(len(full)),
+			Exited: false,
+			Found:  true,
+		}
+	}}
+	ec := newScrubClient(t, p, "u1", fake)
+
+	snap, err := ec.JobOutput(context.Background(), "job-1", 0)
+	c.NoError(err)
+	c.Eq(int64(len(full)), snap.Total, "a running job's ordinary tail is not withheld")
+	c.Eq(full, snap.Data)
 }
 
 func TestJobOutputScrubsAnExitedJobWhole(t *testing.T) {

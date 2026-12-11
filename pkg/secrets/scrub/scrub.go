@@ -35,13 +35,16 @@ type Scrubber struct {
 
 // acNode is one state of the Aho-Corasick automaton. dict links a state to the
 // nearest terminal state on its fail chain (excluding itself), so a scan finds
-// every pattern ending at a position by walking only terminal states.
+// every pattern ending at a position by walking only terminal states. depth is
+// the length of the string this state spells, which is the length of a suffix
+// of the scanned text that is a prefix of some form.
 type acNode struct {
 	next    map[byte]int
 	fail    int
 	dict    int
 	term    int // index into Scrubber.repl, -1 when no pattern ends here
 	termLen int
+	depth   int
 }
 
 // matchInfo records the longest form starting at one position. The zero value
@@ -110,16 +113,68 @@ func formsOf(value []byte) []string {
 			end := 8 * (prefix + len(value)) / 6
 			if start < end && end <= len(encoded) {
 				forms = append(forms, encoded[start:end])
+				// GNU base64 wraps its output at 76 columns. The wrapped
+				// rendering is a different byte sequence once a line break
+				// falls inside the kept range, so it is a form of its own.
+				forms = append(forms, wrappedSlice(encoded, start, end))
 			}
 		}
 	}
+	query := url.QueryEscape(string(value))
+	path := url.PathEscape(string(value))
 	forms = append(forms,
-		url.QueryEscape(string(value)),
-		url.PathEscape(string(value)),
+		query, lowerPercentEscapes(query),
+		path, lowerPercentEscapes(path),
 	)
 	h := hex.EncodeToString(value)
 	forms = append(forms, h, strings.ToUpper(h))
 	return forms
+}
+
+// wrappedSlice returns the characters of encoded[start:end] as GNU base64
+// renders them: a newline after every 76th character of the whole encoding.
+// A line break between two kept characters is part of the form; one at either
+// edge is not.
+func wrappedSlice(encoded string, start, end int) string {
+	var out []byte
+	n := 0
+	for i := 0; i < len(encoded) && n < end; i++ {
+		if n >= start {
+			out = append(out, encoded[i])
+		}
+		n++
+		if n%76 == 0 && n > start && n < end {
+			out = append(out, '\n')
+		}
+	}
+	return string(out)
+}
+
+// lowerPercentEscapes lowercases the hex digits of percent escapes and leaves
+// every other byte alone. Some encoders render %2F as %2f; both occur in the
+// wild.
+func lowerPercentEscapes(s string) string {
+	out := []byte(s)
+	for i := 0; i+2 < len(out); i++ {
+		if out[i] != '%' || !isHexDigit(out[i+1]) || !isHexDigit(out[i+2]) {
+			continue
+		}
+		out[i+1] = lowerHexDigit(out[i+1])
+		out[i+2] = lowerHexDigit(out[i+2])
+		i += 2
+	}
+	return string(out)
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func lowerHexDigit(b byte) byte {
+	if b >= 'A' && b <= 'F' {
+		return b + ('a' - 'A')
+	}
+	return b
 }
 
 // insert adds one form to the trie. When two values produce the same form the
@@ -131,7 +186,11 @@ func (sc *Scrubber) insert(form, replacement string) {
 		next, ok := sc.nodes[cur].next[b]
 		if !ok {
 			next = len(sc.nodes)
-			sc.nodes = append(sc.nodes, acNode{next: map[byte]int{}, term: -1})
+			sc.nodes = append(sc.nodes, acNode{
+				next:  map[byte]int{},
+				term:  -1,
+				depth: sc.nodes[cur].depth + 1,
+			})
 			sc.nodes[cur].next[b] = next
 		}
 		cur = next
@@ -178,8 +237,10 @@ func (sc *Scrubber) buildFailLinks() {
 	}
 }
 
-// scan returns, for each byte position, the longest form that starts there.
-func (sc *Scrubber) scan(text []byte) []matchInfo {
+// scan returns, for each byte position, the longest form that starts there,
+// and the automaton state after the last byte. That state's string is the
+// longest suffix of the text that is a prefix of some form.
+func (sc *Scrubber) scan(text []byte) ([]matchInfo, int) {
 	info := make([]matchInfo, len(text))
 	node := 0
 	for j := 0; j < len(text); j++ {
@@ -207,27 +268,51 @@ func (sc *Scrubber) scan(text []byte) []matchInfo {
 			}
 		}
 	}
-	return info
+	return info, node
+}
+
+// holdDepth is how many trailing bytes a streaming caller must keep: the
+// longest suffix of the scanned text that is a PROPER prefix of some form, so
+// a form could still complete from the next chunk. A suffix that is a complete
+// form with no longer form extending it is scrubbed now instead of held, which
+// is what keeps a running job's last line visible.
+func (sc *Scrubber) holdDepth(state int) int {
+	for n := state; n != 0; n = sc.nodes[n].fail {
+		if len(sc.nodes[n].next) > 0 {
+			return sc.nodes[n].depth
+		}
+	}
+	return 0
 }
 
 // Scrub replaces every match with its [secret:<name>.<field>] marker. The
-// longest form wins at each position and overlapping matches are resolved left
-// to right. A nil or empty Scrubber returns text unchanged.
+// longest form wins at each position, and matches that overlap are merged into
+// one marker (the first match's label) so no byte of any matched form
+// survives. A nil or empty Scrubber returns text unchanged.
 func (sc *Scrubber) Scrub(text string) string {
 	if sc == nil || sc.maxLen == 0 || len(text) == 0 {
 		return text
 	}
-	info := sc.scan([]byte(text))
+	info, _ := sc.scan([]byte(text))
 	var out strings.Builder
 	out.Grow(len(text))
 	for i := 0; i < len(text); {
-		if m := info[i]; m.length > 0 {
-			out.WriteString(sc.repl[m.label])
-			i += int(m.length)
+		m := info[i]
+		if m.length == 0 {
+			out.WriteByte(text[i])
+			i++
 			continue
 		}
-		out.WriteByte(text[i])
-		i++
+		// Merge every match that overlaps the region starting here. info[j]
+		// is the longest match at j, so it bounds every match starting there.
+		end := i + int(m.length)
+		for j := i + 1; j < end; j++ {
+			if n := info[j]; n.length > 0 && j+int(n.length) > end {
+				end = j + int(n.length)
+			}
+		}
+		out.WriteString(sc.repl[m.label])
+		i = end
 	}
 	return out.String()
 }

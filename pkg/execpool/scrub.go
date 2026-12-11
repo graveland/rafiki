@@ -61,18 +61,24 @@ func (c *executorClient) scrubber() *scrub.Scrubber {
 	return c.scrubLookup()
 }
 
-// decodeResult scrubs each text block before handing the result to the tool
-// layer. Blocks are scrubbed one at a time so a form cannot appear to span two
-// of them.
+// decodeResult scrubs the result before handing it to the tool layer. Text
+// blocks are scrubbed one at a time, and then the decoded Result.Text is
+// scrubbed again: DecodeResult concatenates the blocks, so a form split across
+// two adjacent blocks only becomes contiguous in the concatenation.
 func (c *executorClient) decodeResult(res *executorpb.Result) toolmeta.Result {
-	if s := c.scrubber(); s != nil {
+	s := c.scrubber()
+	if s != nil {
 		for _, block := range res.GetContent() {
 			if text, ok := block.GetBlock().(*executorpb.ContentBlock_Text); ok {
 				text.Text = s.Scrub(text.Text)
 			}
 		}
 	}
-	return executorclient.DecodeResult(res.GetContent())
+	result := executorclient.DecodeResult(res.GetContent())
+	if s != nil {
+		result.Text = s.Scrub(result.Text)
+	}
+	return result
 }
 
 // failureError scrubs the executor's message before wrapping it, because a
