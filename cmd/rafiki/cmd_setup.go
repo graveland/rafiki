@@ -23,6 +23,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/rafikidconfig"
 	"go.graveland.dev/rafiki/pkg/secretbox"
+	"go.graveland.dev/rafiki/pkg/vault"
 	"go.graveland.dev/rafiki/pkg/version"
 )
 
@@ -218,6 +219,11 @@ func runSetup(ctx context.Context, cmd *cobra.Command, w *wizard, r runner, out 
 		return err
 	}
 	track(keyRes)
+	vaultKeyRes, err := ensureVaultJWTKey(out)
+	if err != nil {
+		return err
+	}
+	track(vaultKeyRes)
 	if err := saveStep(st, stepDatabase); err != nil {
 		return err
 	}
@@ -417,6 +423,48 @@ func ensureSecretsKey(out io.Writer) (paths.SetResult, error) {
 		fmt.Fprintf(out, "    adopted %s from the environment into %s; back it up: losing it logs every user out of ChatGPT providers\n", secretbox.EnvKey, path)
 	} else {
 		fmt.Fprintf(out, "    generated %s in %s; back it up: losing it logs every user out of ChatGPT providers\n", secretbox.EnvKey, path)
+	}
+	return res, nil
+}
+
+// vaultJWTKeyEnv is the environment variable holding the Ed25519 seed rafikid
+// signs Vault login JWTs with. It is a secret, never a rafikid.toml key.
+const vaultJWTKeyEnv = "RAFIKI_VAULT_JWT_KEY"
+
+// ensureVaultJWTKey carries RAFIKI_VAULT_JWT_KEY into service.env and reports
+// the write so an installed daemon gets restarted onto it.
+//
+// The rules are ensureSecretsKey's, for the same reason: the environment
+// outranks service.env, so a seed exported in the shell is ADOPTED into the
+// file rather than replaced, and a seed the file already holds is never
+// rotated. Rotating would invalidate the public key an operator installed in
+// Vault, so every Vault-sourced value would fail to resolve until they
+// installed the new key.
+func ensureVaultJWTKey(out io.Writer) (paths.SetResult, error) {
+	path := paths.ServiceEnvFile()
+	cur, err := paths.ReadEnvFile(path)
+	if err != nil {
+		return paths.SetResult{}, err
+	}
+	if cur[vaultJWTKeyEnv] != "" {
+		return paths.SetResult{}, nil
+	}
+
+	seed := os.Getenv(vaultJWTKeyEnv)
+	adopted := seed != ""
+	if !adopted {
+		if seed, err = vault.GenerateSeed(); err != nil {
+			return paths.SetResult{}, err
+		}
+	}
+	res, err := paths.SetEnvFile(path, map[string]string{vaultJWTKeyEnv: seed}, "rafiki setup")
+	if err != nil {
+		return paths.SetResult{}, err
+	}
+	if adopted {
+		fmt.Fprintf(out, "    adopted %s from the environment into %s; install its public key in Vault with `rafikid vault pubkey`\n", vaultJWTKeyEnv, path)
+	} else {
+		fmt.Fprintf(out, "    generated %s in %s; install its public key in Vault with `rafikid vault pubkey`\n", vaultJWTKeyEnv, path)
 	}
 	return res, nil
 }

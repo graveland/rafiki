@@ -343,12 +343,15 @@ var controlPolicyTable = map[string]controlPolicy{
 	// caller's own durable user id, so the unix socket's local trust has no
 	// owner to act as and is refused too, alongside every child credential.
 	// There is no value-returning RPC on this plane, and an admin gets no
-	// cross-owner read or write. ownerIsolationTable records the other half:
-	// all four are ownerExempt because no request field names an owner.
-	"PutSecretDefinition":    policyNamedUser,
-	"DeleteSecretDefinition": policyNamedUser,
-	"ListSecretDefinitions":  policyNamedUser,
-	"PutSecretValue":         policyNamedUser,
+	// cross-owner read or write. ImportSecretDefinitions writes definitions for
+	// the caller's own owner in the same way. ownerIsolationTable records the
+	// other half: all five are ownerExempt because no request field names an
+	// owner.
+	"PutSecretDefinition":     policyNamedUser,
+	"DeleteSecretDefinition":  policyNamedUser,
+	"ListSecretDefinitions":   policyNamedUser,
+	"PutSecretValue":          policyNamedUser,
+	"ImportSecretDefinitions": policyNamedUser,
 }
 
 // policyFor resolves a Connect procedure path to its policy. A path that is

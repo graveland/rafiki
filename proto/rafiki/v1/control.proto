@@ -1847,6 +1847,13 @@ service Control {
   rpc DeleteSecretDefinition(DeleteSecretDefinitionRequest) returns (DeleteSecretDefinitionResponse);
   rpc ListSecretDefinitions(ListSecretDefinitionsRequest) returns (ListSecretDefinitionsResponse);
   rpc PutSecretValue(PutSecretValueRequest) returns (PutSecretValueResponse);
+  // ImportSecretDefinitions creates a vault definition for every key one level
+  // under a Vault KV v2 path, which is how an owner brings a pre-existing Vault
+  // tree into rafiki. It is namedUser like the other definition verbs and
+  // ownerExempt in the owner-isolation table: the definitions land on the
+  // caller's own user id. A daemon with no Vault configured answers
+  // Unavailable.
+  rpc ImportSecretDefinitions(ImportSecretDefinitionsRequest) returns (ImportSecretDefinitionsResponse);
 }
 
 // SkillFileInfo describes one supporting file of a skill without carrying it:
@@ -3384,3 +3391,24 @@ message PutSecretValueRequest {
 // version is the definition's version after the write, the same counter a
 // definition edit bumps.
 message PutSecretValueResponse { int64 version = 1; }
+
+// ImportSecretDefinitionsRequest names the Vault KV v2 path to import. prefix
+// must be <mount>/data/<path>, the form a KV v2 read path takes; the import is
+// one level deep.
+message ImportSecretDefinitionsRequest { string prefix = 1; }
+
+// ImportSkipped is one key that did not become a definition, with the reason
+// in the wording the operator needs to fix it.
+message ImportSkipped {
+  string key = 1;
+  string reason = 2;
+}
+
+// ImportSecretDefinitionsResponse partitions every key the listing returned:
+// created became a definition, existing already had one (never overwritten),
+// and skipped carries its reason.
+message ImportSecretDefinitionsResponse {
+  repeated string created = 1;
+  repeated string existing = 2;
+  repeated ImportSkipped skipped = 3;
+}

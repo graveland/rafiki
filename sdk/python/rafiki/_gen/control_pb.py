@@ -10795,6 +10795,75 @@ class PutSecretValueResponse:
             obj.version = _int_in(_v)
         return obj
 
+@dataclasses.dataclass
+class ImportSecretDefinitionsRequest:
+    prefix: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.prefix != "":
+            out["prefix"] = self.prefix
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ImportSecretDefinitionsRequest":
+        obj = cls()
+        _v = _d.get("prefix")
+        if _v is not None:
+            obj.prefix = _v
+        return obj
+
+@dataclasses.dataclass
+class ImportSkipped:
+    key: str = ""
+    reason: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.key != "":
+            out["key"] = self.key
+        if self.reason != "":
+            out["reason"] = self.reason
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ImportSkipped":
+        obj = cls()
+        _v = _d.get("key")
+        if _v is not None:
+            obj.key = _v
+        _v = _d.get("reason")
+        if _v is not None:
+            obj.reason = _v
+        return obj
+
+@dataclasses.dataclass
+class ImportSecretDefinitionsResponse:
+    created: list[str] = dataclasses.field(default_factory=list)
+    existing: list[str] = dataclasses.field(default_factory=list)
+    skipped: list[ImportSkipped] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.created:
+            out["created"] = [x for x in self.created]
+        if self.existing:
+            out["existing"] = [x for x in self.existing]
+        if self.skipped:
+            out["skipped"] = [x.to_dict() for x in self.skipped]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ImportSecretDefinitionsResponse":
+        obj = cls()
+        _v = _d.get("created")
+        if _v is not None:
+            obj.created = [x for x in _v]
+        _v = _d.get("existing")
+        if _v is not None:
+            obj.existing = [x for x in _v]
+        _v = _d.get("skipped")
+        if _v is not None:
+            obj.skipped = [ImportSkipped.from_dict(x) for x in _v]
+        return obj
+
 
 
 def _b64_out(value: bytes) -> str:

@@ -80,7 +80,7 @@ reach the model (through secret_list and through error messages): they are not
 secret.`,
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	cmd.AddCommand(newSecretListCmd(), newSecretPutCmd(), newSecretSetCmd(), newSecretRmCmd())
+	cmd.AddCommand(newSecretListCmd(), newSecretPutCmd(), newSecretSetCmd(), newSecretRmCmd(), newSecretImportCmd())
 	return cmd
 }
 
@@ -165,6 +165,99 @@ func secretValuesCell(def *rafikiv1.SecretDefinition) string {
 	}
 	sort.Strings(keys)
 	return strings.Join(keys, ", ")
+}
+
+// secretImportClient is the slice of the Connect client the import verb uses.
+// Narrow on purpose, like secretDefsClient: the table and the JSON pass-through
+// stay testable against a fake, with no daemon and no dial.
+type secretImportClient interface {
+	ImportSecretDefinitions(context.Context, *connect.Request[rafikiv1.ImportSecretDefinitionsRequest]) (*connect.Response[rafikiv1.ImportSecretDefinitionsResponse], error)
+}
+
+func newSecretImportCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "import",
+		Short: "Create definitions from an external secret source",
+		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
+	}
+	cmd.AddCommand(newSecretImportVaultCmd())
+	return cmd
+}
+
+func newSecretImportVaultCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "vault <prefix>",
+		Short: "Create one vault definition per key under a Vault KV v2 path",
+		Long: `Create one vault definition for every key one level under a Vault KV v2
+path, so a Vault tree an operator already has becomes agent-visible secrets
+without typing each one.
+
+  rafiki secret import vault secret/data/team/creds
+
+prefix is the path a KV v2 READ takes: <mount>/data/<path>. The listing uses the
+mount's metadata endpoint, so the daemon needs list and read on the path.
+
+Every definition the import creates exposes all fields (every string key in the
+entry becomes SECRET_<NAME>_<KEY>), takes its description from the entry's
+custom_metadata.description, and is named after the key. A key that names a
+folder is skipped because the import is one level deep; a key that is not a
+valid definition name is skipped with the reason; a name you already have is
+reported as existing and left untouched. The answer separates created, existing
+and skipped, so a re-run is safe.
+
+This needs a user credential, like the other secret verbs, and the daemon must
+have Vault configured.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ep, err := newConnectEndpoint(cmd)
+			if err != nil {
+				return err
+			}
+			resp, err := importSecretDefinitions(cmdCtx(cmd), ep.control(), args[0])
+			if err != nil {
+				return err
+			}
+			mode, useColor, err := outputOpts(cmd)
+			if err != nil {
+				return err
+			}
+			return emitSecretImport(cmd.OutOrStdout(), resp, mode, useColor)
+		},
+	}
+}
+
+// importSecretDefinitions sends one import. Split from the cobra wiring so a
+// test drives the request without an endpoint, the same shape secretSet uses.
+func importSecretDefinitions(
+	ctx context.Context, c secretImportClient, prefix string,
+) (*rafikiv1.ImportSecretDefinitionsResponse, error) {
+	resp, err := c.ImportSecretDefinitions(ctx,
+		connect.NewRequest(&rafikiv1.ImportSecretDefinitionsRequest{Prefix: prefix}))
+	if err != nil {
+		return nil, err
+	}
+	return resp.Msg, nil
+}
+
+// emitSecretImport writes an import's outcome: the canonical protojson of the
+// response for -j/-J, a STATUS/NAME/REASON table otherwise. Every listed key
+// appears exactly once, so the table is a complete account of the run.
+func emitSecretImport(w io.Writer, res *rafikiv1.ImportSecretDefinitionsResponse, mode outputMode, useColor bool) error {
+	if mode == outputJSON || mode == outputJSONL {
+		return emitProto(w, res, mode)
+	}
+	tb := table.New(w, table.Options{Color: useColor})
+	tb.Header(dimHeader(useColor, "STATUS", "NAME", "REASON")...)
+	for _, name := range res.GetCreated() {
+		tb.Row("created", name, "-")
+	}
+	for _, name := range res.GetExisting() {
+		tb.Row("existing", name, "-")
+	}
+	for _, skipped := range res.GetSkipped() {
+		tb.Row("skipped", skipped.GetKey(), skipped.GetReason())
+	}
+	return tb.Render()
 }
 
 func newSecretPutCmd() *cobra.Command {

@@ -332,3 +332,79 @@ func TestParseSecretFields(t *testing.T) {
 	c.Require().Error(err, "a lowercase env name = nil error")
 	c.StrContains(err.Error(), "invalid env name", "error = %v", err)
 }
+
+// fakeSecretImport is the import RPC with no daemon behind it.
+type fakeSecretImport struct {
+	res *rafikiv1.ImportSecretDefinitionsResponse
+	err error
+	req *rafikiv1.ImportSecretDefinitionsRequest
+}
+
+func (f *fakeSecretImport) ImportSecretDefinitions(
+	_ context.Context, req *connect.Request[rafikiv1.ImportSecretDefinitionsRequest],
+) (*connect.Response[rafikiv1.ImportSecretDefinitionsResponse], error) {
+	f.req = req.Msg
+	if f.err != nil {
+		return nil, f.err
+	}
+	return connect.NewResponse(f.res), nil
+}
+
+// TestSecretImportVaultPrintsEveryPartOfTheOutcome: created, existing and
+// skipped each reach the table, in that order, with a skipped key's reason.
+func TestSecretImportVaultPrintsEveryPartOfTheOutcome(t *testing.T) {
+	c := assert.NewAborting(t)
+	fake := &fakeSecretImport{res: &rafikiv1.ImportSecretDefinitionsResponse{
+		Created:  []string{"db"},
+		Existing: []string{"old"},
+		Skipped:  []*rafikiv1.ImportSkipped{{Key: "github/", Reason: "folder (import is one level deep)"}},
+	}}
+
+	res, err := importSecretDefinitions(context.Background(), fake, "secret/data/team/creds")
+	c.NoError(err, "importSecretDefinitions")
+	c.Eq("secret/data/team/creds", fake.req.GetPrefix(), "the prefix reaches the request")
+
+	var out bytes.Buffer
+	c.NoError(emitSecretImport(&out, res, outputAuto, false), "emitSecretImport")
+
+	text := out.String()
+	created := strings.Index(text, "created")
+	existing := strings.Index(text, "existing")
+	skipped := strings.Index(text, "skipped")
+	c.Require().True(created >= 0 && existing >= 0 && skipped >= 0, "every status is in the table:\n%s", text)
+	c.True(created < existing && existing < skipped,
+		"created, then existing, then skipped:\n%s", text)
+	c.StrContains(text, "db", "the created name:\n")
+	c.StrContains(text, "old", "the existing name:\n")
+	c.StrContains(text, "github/", "the skipped key:\n")
+	c.StrContains(text, "folder (import is one level deep)", "the skipped reason:\n")
+}
+
+// TestSecretImportVaultJSONIsTheResponse: -j/-J is the canonical protojson of
+// the whole answer, not a flattened rows envelope.
+func TestSecretImportVaultJSONIsTheResponse(t *testing.T) {
+	c := assert.NewAborting(t)
+	res := &rafikiv1.ImportSecretDefinitionsResponse{
+		Created:  []string{"db"},
+		Existing: []string{"old"},
+		Skipped:  []*rafikiv1.ImportSkipped{{Key: "github/", Reason: "folder (import is one level deep)"}},
+	}
+
+	var out bytes.Buffer
+	c.NoError(emitSecretImport(&out, res, outputJSON, false), "emitSecretImport json")
+
+	var decoded struct {
+		Created  []string `json:"created"`
+		Existing []string `json:"existing"`
+		Skipped  []struct {
+			Key    string `json:"key"`
+			Reason string `json:"reason"`
+		} `json:"skipped"`
+	}
+	c.NoError(json.Unmarshal(out.Bytes(), &decoded), "the output is JSON")
+	c.EqDeep([]string{"db"}, decoded.Created, "created")
+	c.EqDeep([]string{"old"}, decoded.Existing, "existing")
+	c.Require().Eq(1, len(decoded.Skipped), "skipped")
+	c.Eq("github/", decoded.Skipped[0].Key, "skipped key")
+	c.Eq("folder (import is one level deep)", decoded.Skipped[0].Reason, "skipped reason")
+}

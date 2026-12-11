@@ -335,6 +335,9 @@ const (
 	ControlListSecretDefinitionsProcedure = "/rafiki.v1.Control/ListSecretDefinitions"
 	// ControlPutSecretValueProcedure is the fully-qualified name of the Control's PutSecretValue RPC.
 	ControlPutSecretValueProcedure = "/rafiki.v1.Control/PutSecretValue"
+	// ControlImportSecretDefinitionsProcedure is the fully-qualified name of the Control's
+	// ImportSecretDefinitions RPC.
+	ControlImportSecretDefinitionsProcedure = "/rafiki.v1.Control/ImportSecretDefinitions"
 	// LoginBeginLoginProcedure is the fully-qualified name of the Login's BeginLogin RPC.
 	LoginBeginLoginProcedure = "/rafiki.v1.Login/BeginLogin"
 	// LoginCompleteLoginProcedure is the fully-qualified name of the Login's CompleteLogin RPC.
@@ -531,6 +534,13 @@ type ControlClient interface {
 	DeleteSecretDefinition(context.Context, *connect.Request[v1.DeleteSecretDefinitionRequest]) (*connect.Response[v1.DeleteSecretDefinitionResponse], error)
 	ListSecretDefinitions(context.Context, *connect.Request[v1.ListSecretDefinitionsRequest]) (*connect.Response[v1.ListSecretDefinitionsResponse], error)
 	PutSecretValue(context.Context, *connect.Request[v1.PutSecretValueRequest]) (*connect.Response[v1.PutSecretValueResponse], error)
+	// ImportSecretDefinitions creates a vault definition for every key one level
+	// under a Vault KV v2 path, which is how an owner brings a pre-existing Vault
+	// tree into rafiki. It is namedUser like the other definition verbs and
+	// ownerExempt in the owner-isolation table: the definitions land on the
+	// caller's own user id. A daemon with no Vault configured answers
+	// Unavailable.
+	ImportSecretDefinitions(context.Context, *connect.Request[v1.ImportSecretDefinitionsRequest]) (*connect.Response[v1.ImportSecretDefinitionsResponse], error)
 }
 
 // NewControlClient constructs a client for the rafiki.v1.Control service. By default, it uses the
@@ -1354,6 +1364,12 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			connect.WithSchema(controlMethods.ByName("PutSecretValue")),
 			connect.WithClientOptions(opts...),
 		),
+		importSecretDefinitions: connect.NewClient[v1.ImportSecretDefinitionsRequest, v1.ImportSecretDefinitionsResponse](
+			httpClient,
+			baseURL+ControlImportSecretDefinitionsProcedure,
+			connect.WithSchema(controlMethods.ByName("ImportSecretDefinitions")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -1494,6 +1510,7 @@ type controlClient struct {
 	deleteSecretDefinition   *connect.Client[v1.DeleteSecretDefinitionRequest, v1.DeleteSecretDefinitionResponse]
 	listSecretDefinitions    *connect.Client[v1.ListSecretDefinitionsRequest, v1.ListSecretDefinitionsResponse]
 	putSecretValue           *connect.Client[v1.PutSecretValueRequest, v1.PutSecretValueResponse]
+	importSecretDefinitions  *connect.Client[v1.ImportSecretDefinitionsRequest, v1.ImportSecretDefinitionsResponse]
 }
 
 // GetHistory calls rafiki.v1.Control.GetHistory.
@@ -2171,6 +2188,11 @@ func (c *controlClient) PutSecretValue(ctx context.Context, req *connect.Request
 	return c.putSecretValue.CallUnary(ctx, req)
 }
 
+// ImportSecretDefinitions calls rafiki.v1.Control.ImportSecretDefinitions.
+func (c *controlClient) ImportSecretDefinitions(ctx context.Context, req *connect.Request[v1.ImportSecretDefinitionsRequest]) (*connect.Response[v1.ImportSecretDefinitionsResponse], error) {
+	return c.importSecretDefinitions.CallUnary(ctx, req)
+}
+
 // ControlHandler is an implementation of the rafiki.v1.Control service.
 type ControlHandler interface {
 	GetHistory(context.Context, *connect.Request[v1.GetHistoryRequest]) (*connect.Response[v1.GetHistoryResponse], error)
@@ -2361,6 +2383,13 @@ type ControlHandler interface {
 	DeleteSecretDefinition(context.Context, *connect.Request[v1.DeleteSecretDefinitionRequest]) (*connect.Response[v1.DeleteSecretDefinitionResponse], error)
 	ListSecretDefinitions(context.Context, *connect.Request[v1.ListSecretDefinitionsRequest]) (*connect.Response[v1.ListSecretDefinitionsResponse], error)
 	PutSecretValue(context.Context, *connect.Request[v1.PutSecretValueRequest]) (*connect.Response[v1.PutSecretValueResponse], error)
+	// ImportSecretDefinitions creates a vault definition for every key one level
+	// under a Vault KV v2 path, which is how an owner brings a pre-existing Vault
+	// tree into rafiki. It is namedUser like the other definition verbs and
+	// ownerExempt in the owner-isolation table: the definitions land on the
+	// caller's own user id. A daemon with no Vault configured answers
+	// Unavailable.
+	ImportSecretDefinitions(context.Context, *connect.Request[v1.ImportSecretDefinitionsRequest]) (*connect.Response[v1.ImportSecretDefinitionsResponse], error)
 }
 
 // NewControlHandler builds an HTTP handler from the service implementation. It returns the path on
@@ -3180,6 +3209,12 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		connect.WithSchema(controlMethods.ByName("PutSecretValue")),
 		connect.WithHandlerOptions(opts...),
 	)
+	controlImportSecretDefinitionsHandler := connect.NewUnaryHandler(
+		ControlImportSecretDefinitionsProcedure,
+		svc.ImportSecretDefinitions,
+		connect.WithSchema(controlMethods.ByName("ImportSecretDefinitions")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/rafiki.v1.Control/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case ControlGetHistoryProcedure:
@@ -3452,6 +3487,8 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlListSecretDefinitionsHandler.ServeHTTP(w, r)
 		case ControlPutSecretValueProcedure:
 			controlPutSecretValueHandler.ServeHTTP(w, r)
+		case ControlImportSecretDefinitionsProcedure:
+			controlImportSecretDefinitionsHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -3999,6 +4036,10 @@ func (UnimplementedControlHandler) ListSecretDefinitions(context.Context, *conne
 
 func (UnimplementedControlHandler) PutSecretValue(context.Context, *connect.Request[v1.PutSecretValueRequest]) (*connect.Response[v1.PutSecretValueResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.PutSecretValue is not implemented"))
+}
+
+func (UnimplementedControlHandler) ImportSecretDefinitions(context.Context, *connect.Request[v1.ImportSecretDefinitionsRequest]) (*connect.Response[v1.ImportSecretDefinitionsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ImportSecretDefinitions is not implemented"))
 }
 
 // LoginClient is a client for the rafiki.v1.Login service.

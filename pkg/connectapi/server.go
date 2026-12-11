@@ -97,6 +97,7 @@ type Server struct {
 	tags            atomic.Pointer[TagManager]
 	execInstaller   atomic.Pointer[ExecutorInstaller]
 	secretDefs      atomic.Pointer[SecretManager]
+	secretImports   atomic.Pointer[SecretImporter]
 
 	taskLedgers atomic.Pointer[TaskLedgerSource]
 

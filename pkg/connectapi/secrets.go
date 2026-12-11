@@ -94,6 +94,60 @@ func (s *Server) secretManager() (SecretManager, error) {
 	return *p, nil
 }
 
+// ErrSecretImportPath is what a SecretImporter returns for a prefix that is not
+// a Vault KV v2 path. The message is the operator's next instruction, so the
+// handler forwards it as InvalidArgument.
+var ErrSecretImportPath = errors.New("import needs a KV v2 path of the form <mount>/data/<path>")
+
+// SkippedSecret is one key an import did not turn into a definition, with the
+// reason in the wording the operator needs to fix it.
+type SkippedSecret struct {
+	Key    string
+	Reason string
+}
+
+// SecretImportResult is what one import produced: the names it created, the
+// names whose owner already had a definition, and the keys it skipped. Names are
+// never overwritten by an import, so an existing one is an answer, not a
+// failure.
+type SecretImportResult struct {
+	Created  []string
+	Existing []string
+	Skipped  []SkippedSecret
+}
+
+// SecretImporter creates one vault definition per key under a Vault path. It
+// takes owner explicitly for the same reason SecretManager does: the handler
+// already holds the caller's own user id and must not let a second resolution
+// disagree with it. A prefix that is not a KV v2 path must be refused with
+// ErrSecretImportPath.
+type SecretImporter interface {
+	Import(ctx context.Context, owner, prefix string) (SecretImportResult, error)
+}
+
+// SetSecretImporter attaches the Vault import backend. A nil importer is
+// refused rather than stored, the same rule as SetSecretManager: storing &m for
+// a nil interface would defeat secretImporter's Unavailable path and nil-panic
+// the first handler call instead.
+func (s *Server) SetSecretImporter(m SecretImporter) {
+	if m == nil {
+		return
+	}
+	s.secretImports.Store(&m)
+}
+
+// secretImporter is the wired importer. Unwired means this daemon has no
+// usable [vault] section, and the answer says so in the operator's terms
+// rather than as an internal failure.
+func (s *Server) secretImporter() (SecretImporter, error) {
+	p := s.secretImports.Load()
+	if p == nil {
+		return nil, connect.NewError(connect.CodeUnavailable,
+			errors.New("Vault is not configured on this daemon"))
+	}
+	return *p, nil
+}
+
 // secretOwner is the caller's own durable user id, the only owner a secret
 // definition is ever stored against or read from.
 //
@@ -133,6 +187,9 @@ func secretError(err error) error {
 			errors.New("RAFIKI_SECRETS_KEY is not set on the daemon, so sealed values cannot be written"))
 	}
 	if errors.Is(err, ErrSecretInvalid) {
+		return connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if errors.Is(err, ErrSecretImportPath) {
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	return unmappedErr(err, "mapper", "secretError")
@@ -291,4 +348,34 @@ func (s *Server) PutSecretValue(
 		return nil, secretError(err)
 	}
 	return connect.NewResponse(&rafikiv1.PutSecretValueResponse{Version: version}), nil
+}
+
+// ImportSecretDefinitions creates a vault definition for every key one level
+// under a Vault KV v2 path. The owner is the caller's own user id, exactly as
+// for the other definition verbs, and the import never overwrites a definition
+// that already exists: a name the owner already has is reported as existing so
+// an operator can import a tree without losing an edit.
+func (s *Server) ImportSecretDefinitions(
+	ctx context.Context, req *connect.Request[rafikiv1.ImportSecretDefinitionsRequest],
+) (*connect.Response[rafikiv1.ImportSecretDefinitionsResponse], error) {
+	imp, err := s.secretImporter()
+	if err != nil {
+		return nil, err
+	}
+	owner, err := secretOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := imp.Import(ctx, owner, req.Msg.GetPrefix())
+	if err != nil {
+		return nil, secretError(err)
+	}
+	out := &rafikiv1.ImportSecretDefinitionsResponse{
+		Created:  append([]string{}, res.Created...),
+		Existing: append([]string{}, res.Existing...),
+	}
+	for _, sk := range res.Skipped {
+		out.Skipped = append(out.Skipped, &rafikiv1.ImportSkipped{Key: sk.Key, Reason: sk.Reason})
+	}
+	return connect.NewResponse(out), nil
 }

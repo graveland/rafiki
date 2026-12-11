@@ -1018,6 +1018,37 @@ class Client:
             "PutSecretValue", req, _gen.control_pb.PutSecretValueResponse
         ).version
 
+    def import_secret_definitions(
+        self, prefix: str
+    ) -> _gen.control_pb.ImportSecretDefinitionsResponse:
+        """Create one ``vault`` definition for every key one level under a Vault
+        KV v2 path and return the whole outcome.
+
+        ``prefix`` is the path a KV v2 READ takes: ``<mount>/data/<path>``, e.g.
+        ``secret/data/team/creds``. Anything else raises ConnectError
+        invalid_argument with the form the daemon needs. The listing uses the
+        mount's metadata endpoint, so Vault must allow list and read on the
+        path.
+
+        Each created definition is named after the key, exposes every field
+        (every string key becomes ``SECRET_<NAME>_<KEY>``) and takes its
+        description from the entry's ``custom_metadata.description``. A key that
+        names a folder is skipped because the import is one level deep; a key
+        that is not a valid definition name is skipped with its reason; a name
+        the caller already has is reported in ``existing`` and never
+        overwritten. So a second run is safe. The answer's ``created``,
+        ``existing`` and ``skipped`` lists account for every listed key.
+
+        Needs a user credential with a durable user id, exactly like the other
+        definition verbs. A daemon with no Vault configured answers
+        unavailable."""
+        req = _gen.control_pb.ImportSecretDefinitionsRequest(prefix=prefix)
+        return self._call(
+            "ImportSecretDefinitions",
+            req,
+            _gen.control_pb.ImportSecretDefinitionsResponse,
+        )
+
     # ── recall and memories ──────────────────────────────────────────────────
 
     def recall(

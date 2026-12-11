@@ -96,8 +96,8 @@ idle)`, `follow_events(req, policy)` (see below), `send` (see below), `spawn`, `
 `list_model_aliases`, `put_model_alias`, `delete_model_alias`, `tag`, `untag`, `list_tags`, `list_executors`, `install_executor`, `uninstall_executor`, `begin_provider_login`, `complete_provider_login`,
 `delete_provider_credential`, `begin_mcp_login`, `complete_mcp_login`,
 `delete_mcp_credential`, `list_secret_definitions`, `put_secret_definition`,
-`delete_secret_definition`, `put_secret_value`. `unary` and `server_stream` are
-public, so an
+`delete_secret_definition`, `put_secret_value`, `import_secret_definitions`.
+`unary` and `server_stream` are public, so an
 RPC added to `control.proto` is callable immediately (regenerate first). `pb`
 holds the `rafiki.v1` messages and `daraja_pb` the `rafiki.daraja.v1` ones the
 `Daraja*` RPCs carry.
@@ -396,6 +396,16 @@ value, and `has_value` names only the field KEYS that have one. A value shorter
 than 8 bytes is `invalid_argument` unless the field is `no_scrub`, a `vault`
 definition refuses every value write, a daemon without RAFIKI_SECRETS_KEY
 answers `unavailable` naming the variable, and an unknown name is `not_found`.
+
+`import_secret_definitions` creates one `vault` definition per key one level
+under a Vault KV v2 READ path (`<mount>/data/<path>`, anything else is
+`invalid_argument`), so a Vault tree becomes agent-visible secrets without
+typing each one. Each created definition exposes every field of its entry and
+takes its description from the entry's `custom_metadata.description`; a key
+that names a folder is skipped (the import is one level deep), and a name the
+caller already has is reported in `existing` and left untouched, so a second
+run is safe. The answer's `created`, `existing` and `skipped` lists account for
+every listed key. A daemon with no Vault configured answers `unavailable`.
 
 ## Errors: nothing is retried
 

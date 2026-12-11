@@ -5065,6 +5065,35 @@ pub struct PutSecretValueResponse {
     #[prost(int64, tag = "1")]
     pub version: i64,
 }
+/// ImportSecretDefinitionsRequest names the Vault KV v2 path to import. prefix
+/// must be <mount>/data/<path>, the form a KV v2 read path takes; the import is
+/// one level deep.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ImportSecretDefinitionsRequest {
+    #[prost(string, tag = "1")]
+    pub prefix: ::prost::alloc::string::String,
+}
+/// ImportSkipped is one key that did not become a definition, with the reason
+/// in the wording the operator needs to fix it.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ImportSkipped {
+    #[prost(string, tag = "1")]
+    pub key: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub reason: ::prost::alloc::string::String,
+}
+/// ImportSecretDefinitionsResponse partitions every key the listing returned:
+/// created became a definition, existing already had one (never overwritten),
+/// and skipped carries its reason.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ImportSecretDefinitionsResponse {
+    #[prost(string, repeated, tag = "1")]
+    pub created: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "2")]
+    pub existing: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, repeated, tag = "3")]
+    pub skipped: ::prost::alloc::vec::Vec<ImportSkipped>,
+}
 /// EventTier is the guarantee a subscriber asks for, not a storage detail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

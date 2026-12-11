@@ -606,6 +606,22 @@ impl Client {
     ) -> Result<pb::PutSecretValueResponse, Error> {
         self.unary("PutSecretValue", req).await
     }
+
+    /// Create one `vault` definition for every key one level under a Vault KV
+    /// v2 path, and answer the whole outcome: `created`, `existing` (a name the
+    /// caller already had, never overwritten) and `skipped` (each with its
+    /// reason). `prefix` is the path a KV v2 READ takes,
+    /// `<mount>/data/<path>`; anything else is `invalid_argument`. A key that
+    /// names a folder is skipped because the import is one level deep, and a
+    /// created definition exposes every field of the entry. Needs a user
+    /// credential with a durable user id; a daemon with no Vault configured
+    /// answers `unavailable`.
+    pub async fn import_secret_definitions(
+        &self,
+        req: &pb::ImportSecretDefinitionsRequest,
+    ) -> Result<pb::ImportSecretDefinitionsResponse, Error> {
+        self.unary("ImportSecretDefinitions", req).await
+    }
 }
 
 /// The mode a Send was applied with: the daemon's reported `effective`

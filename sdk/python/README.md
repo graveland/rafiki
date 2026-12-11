@@ -177,6 +177,12 @@ c.put_secret_value("github", "token", b"ghp_...")   # bytes or str; returns the 
 rows = c.list_secret_definitions()                  # rows[0].has_value == ["token"]
 c.delete_secret_definition("github")                # tombstone; values are deleted
 
+# Import a Vault tree: one vault definition per key one level under a KV v2
+# read path (<mount>/data/<path>). Each exposes every entry field, and a name
+# you already have is reported in existing and never overwritten.
+out = c.import_secret_definitions("secret/data/team/creds")
+print(out.created, out.existing, [(s.key, s.reason) for s in out.skipped])
+
 # `secrets` on a spawn is the child's secret set as patterns ("all", a name, or
 # a glob). None leaves it unset so the child inherits its spawner's set (none
 # for a top-level spawn), [] means none, and a list is that set. A child can

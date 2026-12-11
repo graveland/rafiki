@@ -170,3 +170,27 @@ def test_put_preset_wraps_secrets_tri_state():
     client, seen = _client()
     client.put_preset({"name": "researcher", "kind": "fundi"})
     assert seen["request"].preset.secrets is None
+
+
+# -- import -------------------------------------------------------------------
+
+
+def test_import_secret_definitions_carries_the_prefix():
+    client, seen = _client()
+    client.import_secret_definitions("secret/data/team/creds")
+    assert seen["method"] == "ImportSecretDefinitions"
+    assert seen["request"].prefix == "secret/data/team/creds"
+
+
+def test_import_secret_definitions_answers_the_whole_outcome():
+    answer = control_pb.ImportSecretDefinitionsResponse(
+        created=["db"],
+        existing=["old"],
+        skipped=[control_pb.ImportSkipped(key="github/", reason="folder (import is one level deep)")],
+    )
+    client, _ = _client(ImportSecretDefinitions=answer)
+    out = client.import_secret_definitions("secret/data/team/creds")
+    assert list(out.created) == ["db"]
+    assert list(out.existing) == ["old"]
+    assert [s.key for s in out.skipped] == ["github/"]
+    assert out.skipped[0].reason == "folder (import is one level deep)"

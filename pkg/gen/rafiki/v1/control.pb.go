@@ -22905,6 +22905,170 @@ func (x *PutSecretValueResponse) GetVersion() int64 {
 	return 0
 }
 
+// ImportSecretDefinitionsRequest names the Vault KV v2 path to import. prefix
+// must be <mount>/data/<path>, the form a KV v2 read path takes; the import is
+// one level deep.
+type ImportSecretDefinitionsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Prefix        string                 `protobuf:"bytes,1,opt,name=prefix,proto3" json:"prefix,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ImportSecretDefinitionsRequest) Reset() {
+	*x = ImportSecretDefinitionsRequest{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[334]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ImportSecretDefinitionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ImportSecretDefinitionsRequest) ProtoMessage() {}
+
+func (x *ImportSecretDefinitionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[334]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ImportSecretDefinitionsRequest.ProtoReflect.Descriptor instead.
+func (*ImportSecretDefinitionsRequest) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{334}
+}
+
+func (x *ImportSecretDefinitionsRequest) GetPrefix() string {
+	if x != nil {
+		return x.Prefix
+	}
+	return ""
+}
+
+// ImportSkipped is one key that did not become a definition, with the reason
+// in the wording the operator needs to fix it.
+type ImportSkipped struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ImportSkipped) Reset() {
+	*x = ImportSkipped{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[335]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ImportSkipped) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ImportSkipped) ProtoMessage() {}
+
+func (x *ImportSkipped) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[335]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ImportSkipped.ProtoReflect.Descriptor instead.
+func (*ImportSkipped) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{335}
+}
+
+func (x *ImportSkipped) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *ImportSkipped) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+// ImportSecretDefinitionsResponse partitions every key the listing returned:
+// created became a definition, existing already had one (never overwritten),
+// and skipped carries its reason.
+type ImportSecretDefinitionsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Created       []string               `protobuf:"bytes,1,rep,name=created,proto3" json:"created,omitempty"`
+	Existing      []string               `protobuf:"bytes,2,rep,name=existing,proto3" json:"existing,omitempty"`
+	Skipped       []*ImportSkipped       `protobuf:"bytes,3,rep,name=skipped,proto3" json:"skipped,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ImportSecretDefinitionsResponse) Reset() {
+	*x = ImportSecretDefinitionsResponse{}
+	mi := &file_rafiki_v1_control_proto_msgTypes[336]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ImportSecretDefinitionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ImportSecretDefinitionsResponse) ProtoMessage() {}
+
+func (x *ImportSecretDefinitionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_v1_control_proto_msgTypes[336]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ImportSecretDefinitionsResponse.ProtoReflect.Descriptor instead.
+func (*ImportSecretDefinitionsResponse) Descriptor() ([]byte, []int) {
+	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{336}
+}
+
+func (x *ImportSecretDefinitionsResponse) GetCreated() []string {
+	if x != nil {
+		return x.Created
+	}
+	return nil
+}
+
+func (x *ImportSecretDefinitionsResponse) GetExisting() []string {
+	if x != nil {
+		return x.Existing
+	}
+	return nil
+}
+
+func (x *ImportSecretDefinitionsResponse) GetSkipped() []*ImportSkipped {
+	if x != nil {
+		return x.Skipped
+	}
+	return nil
+}
+
 // Text is work delivered to the child's inbox: an agent_send (prompt or
 // steer) aimed at this child. The modes mirror SendMode minus ABORT — an
 // abort arrives as the stop variant below, because to a script both mean
@@ -22927,7 +23091,7 @@ type ScriptMessage_Text struct {
 
 func (x *ScriptMessage_Text) Reset() {
 	*x = ScriptMessage_Text{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[335]
+	mi := &file_rafiki_v1_control_proto_msgTypes[338]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -22939,7 +23103,7 @@ func (x *ScriptMessage_Text) String() string {
 func (*ScriptMessage_Text) ProtoMessage() {}
 
 func (x *ScriptMessage_Text) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[335]
+	mi := &file_rafiki_v1_control_proto_msgTypes[338]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23000,7 +23164,7 @@ type ScriptMessage_Stop struct {
 
 func (x *ScriptMessage_Stop) Reset() {
 	*x = ScriptMessage_Stop{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[336]
+	mi := &file_rafiki_v1_control_proto_msgTypes[339]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23012,7 +23176,7 @@ func (x *ScriptMessage_Stop) String() string {
 func (*ScriptMessage_Stop) ProtoMessage() {}
 
 func (x *ScriptMessage_Stop) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[336]
+	mi := &file_rafiki_v1_control_proto_msgTypes[339]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23051,7 +23215,7 @@ type SpawnRequest_ScriptSpec struct {
 
 func (x *SpawnRequest_ScriptSpec) Reset() {
 	*x = SpawnRequest_ScriptSpec{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[340]
+	mi := &file_rafiki_v1_control_proto_msgTypes[343]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23063,7 +23227,7 @@ func (x *SpawnRequest_ScriptSpec) String() string {
 func (*SpawnRequest_ScriptSpec) ProtoMessage() {}
 
 func (x *SpawnRequest_ScriptSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[340]
+	mi := &file_rafiki_v1_control_proto_msgTypes[343]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23123,7 +23287,7 @@ type SpawnRequest_ForkFrom struct {
 
 func (x *SpawnRequest_ForkFrom) Reset() {
 	*x = SpawnRequest_ForkFrom{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[342]
+	mi := &file_rafiki_v1_control_proto_msgTypes[345]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23135,7 +23299,7 @@ func (x *SpawnRequest_ForkFrom) String() string {
 func (*SpawnRequest_ForkFrom) ProtoMessage() {}
 
 func (x *SpawnRequest_ForkFrom) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[342]
+	mi := &file_rafiki_v1_control_proto_msgTypes[345]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23177,7 +23341,7 @@ type StatusResponse_ChildCounts struct {
 
 func (x *StatusResponse_ChildCounts) Reset() {
 	*x = StatusResponse_ChildCounts{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[357]
+	mi := &file_rafiki_v1_control_proto_msgTypes[360]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23189,7 +23353,7 @@ func (x *StatusResponse_ChildCounts) String() string {
 func (*StatusResponse_ChildCounts) ProtoMessage() {}
 
 func (x *StatusResponse_ChildCounts) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[357]
+	mi := &file_rafiki_v1_control_proto_msgTypes[360]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23237,7 +23401,7 @@ type SearchRequest_SearchSessionFilter struct {
 
 func (x *SearchRequest_SearchSessionFilter) Reset() {
 	*x = SearchRequest_SearchSessionFilter{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[358]
+	mi := &file_rafiki_v1_control_proto_msgTypes[361]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23249,7 +23413,7 @@ func (x *SearchRequest_SearchSessionFilter) String() string {
 func (*SearchRequest_SearchSessionFilter) ProtoMessage() {}
 
 func (x *SearchRequest_SearchSessionFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[358]
+	mi := &file_rafiki_v1_control_proto_msgTypes[361]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -23320,7 +23484,7 @@ type SearchResponse_SearchHit struct {
 
 func (x *SearchResponse_SearchHit) Reset() {
 	*x = SearchResponse_SearchHit{}
-	mi := &file_rafiki_v1_control_proto_msgTypes[360]
+	mi := &file_rafiki_v1_control_proto_msgTypes[363]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -23332,7 +23496,7 @@ func (x *SearchResponse_SearchHit) String() string {
 func (*SearchResponse_SearchHit) ProtoMessage() {}
 
 func (x *SearchResponse_SearchHit) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_v1_control_proto_msgTypes[360]
+	mi := &file_rafiki_v1_control_proto_msgTypes[363]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -25254,7 +25418,16 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x05field\x18\x02 \x01(\tR\x05field\x12\x14\n" +
 	"\x05value\x18\x03 \x01(\fR\x05value\"2\n" +
 	"\x16PutSecretValueResponse\x12\x18\n" +
-	"\aversion\x18\x01 \x01(\x03R\aversion*S\n" +
+	"\aversion\x18\x01 \x01(\x03R\aversion\"8\n" +
+	"\x1eImportSecretDefinitionsRequest\x12\x16\n" +
+	"\x06prefix\x18\x01 \x01(\tR\x06prefix\"9\n" +
+	"\rImportSkipped\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x8b\x01\n" +
+	"\x1fImportSecretDefinitionsResponse\x12\x18\n" +
+	"\acreated\x18\x01 \x03(\tR\acreated\x12\x1a\n" +
+	"\bexisting\x18\x02 \x03(\tR\bexisting\x122\n" +
+	"\askipped\x18\x03 \x03(\v2\x18.rafiki.v1.ImportSkippedR\askipped*S\n" +
 	"\tEventTier\x12\x1a\n" +
 	"\x16EVENT_TIER_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12EVENT_TIER_DURABLE\x10\x01\x12\x12\n" +
@@ -25322,7 +25495,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x15TAG_SCOPE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11TAG_SCOPE_LINEAGE\x10\x01\x12\x12\n" +
 	"\x0eTAG_SCOPE_TREE\x10\x02\x12\x13\n" +
-	"\x0fTAG_SCOPE_OWNER\x10\x032\xdcT\n" +
+	"\x0fTAG_SCOPE_OWNER\x10\x032\xceU\n" +
 	"\aControl\x12I\n" +
 	"\n" +
 	"GetHistory\x12\x1c.rafiki.v1.GetHistoryRequest\x1a\x1d.rafiki.v1.GetHistoryResponse\x12B\n" +
@@ -25474,7 +25647,8 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x13PutSecretDefinition\x12%.rafiki.v1.PutSecretDefinitionRequest\x1a&.rafiki.v1.PutSecretDefinitionResponse\x12m\n" +
 	"\x16DeleteSecretDefinition\x12(.rafiki.v1.DeleteSecretDefinitionRequest\x1a).rafiki.v1.DeleteSecretDefinitionResponse\x12j\n" +
 	"\x15ListSecretDefinitions\x12'.rafiki.v1.ListSecretDefinitionsRequest\x1a(.rafiki.v1.ListSecretDefinitionsResponse\x12U\n" +
-	"\x0ePutSecretValue\x12 .rafiki.v1.PutSecretValueRequest\x1a!.rafiki.v1.PutSecretValueResponse2\xa6\x01\n" +
+	"\x0ePutSecretValue\x12 .rafiki.v1.PutSecretValueRequest\x1a!.rafiki.v1.PutSecretValueResponse\x12p\n" +
+	"\x17ImportSecretDefinitions\x12).rafiki.v1.ImportSecretDefinitionsRequest\x1a*.rafiki.v1.ImportSecretDefinitionsResponse2\xa6\x01\n" +
 	"\x05Login\x12I\n" +
 	"\n" +
 	"BeginLogin\x12\x1c.rafiki.v1.BeginLoginRequest\x1a\x1d.rafiki.v1.BeginLoginResponse\x12R\n" +
@@ -25493,7 +25667,7 @@ func file_rafiki_v1_control_proto_rawDescGZIP() []byte {
 }
 
 var file_rafiki_v1_control_proto_enumTypes = make([]protoimpl.EnumInfo, 14)
-var file_rafiki_v1_control_proto_msgTypes = make([]protoimpl.MessageInfo, 364)
+var file_rafiki_v1_control_proto_msgTypes = make([]protoimpl.MessageInfo, 367)
 var file_rafiki_v1_control_proto_goTypes = []any{
 	(EventTier)(0),                            // 0: rafiki.v1.EventTier
 	(SendMode)(0),                             // 1: rafiki.v1.SendMode
@@ -25843,89 +26017,92 @@ var file_rafiki_v1_control_proto_goTypes = []any{
 	(*ListSecretDefinitionsResponse)(nil),     // 345: rafiki.v1.ListSecretDefinitionsResponse
 	(*PutSecretValueRequest)(nil),             // 346: rafiki.v1.PutSecretValueRequest
 	(*PutSecretValueResponse)(nil),            // 347: rafiki.v1.PutSecretValueResponse
-	nil,                                       // 348: rafiki.v1.EventCursor.OrdinalsEntry
-	(*ScriptMessage_Text)(nil),                // 349: rafiki.v1.ScriptMessage.Text
-	(*ScriptMessage_Stop)(nil),                // 350: rafiki.v1.ScriptMessage.Stop
-	nil,                                       // 351: rafiki.v1.ChildSummary.LabelsEntry
-	nil,                                       // 352: rafiki.v1.ListChildrenRequest.LabelsEntry
-	nil,                                       // 353: rafiki.v1.SpawnRequest.LabelsEntry
-	(*SpawnRequest_ScriptSpec)(nil),           // 354: rafiki.v1.SpawnRequest.ScriptSpec
-	nil,                                       // 355: rafiki.v1.SpawnRequest.EnvEntry
-	(*SpawnRequest_ForkFrom)(nil),             // 356: rafiki.v1.SpawnRequest.ForkFrom
-	nil,                                       // 357: rafiki.v1.NotifyRequest.FieldsEntry
-	nil,                                       // 358: rafiki.v1.TaskRow.MetadataEntry
-	nil,                                       // 359: rafiki.v1.NewTaskItem.MetadataEntry
-	nil,                                       // 360: rafiki.v1.LedgerRow.CountsEntry
-	nil,                                       // 361: rafiki.v1.TaskFrontierRequest.MetadataEntry
-	nil,                                       // 362: rafiki.v1.ListConversationsRequest.LabelsEntry
-	nil,                                       // 363: rafiki.v1.ExecutorRow.LabelsEntry
-	nil,                                       // 364: rafiki.v1.InstallExecutorRequest.LabelsEntry
-	nil,                                       // 365: rafiki.v1.SandboxSpec.EnvEntry
-	nil,                                       // 366: rafiki.v1.SandboxSpec.LabelsEntry
-	nil,                                       // 367: rafiki.v1.SandboxInfo.LabelsEntry
-	nil,                                       // 368: rafiki.v1.PresetRow.LabelsEntry
-	nil,                                       // 369: rafiki.v1.SetLabelsRequest.SetEntry
-	nil,                                       // 370: rafiki.v1.SetLabelsResponse.LabelsEntry
-	(*StatusResponse_ChildCounts)(nil),        // 371: rafiki.v1.StatusResponse.ChildCounts
-	(*SearchRequest_SearchSessionFilter)(nil), // 372: rafiki.v1.SearchRequest.SearchSessionFilter
-	nil,                              // 373: rafiki.v1.SearchRequest.SearchSessionFilter.LabelsEntry
-	(*SearchResponse_SearchHit)(nil), // 374: rafiki.v1.SearchResponse.SearchHit
-	nil,                              // 375: rafiki.v1.EnrollExecutorRequest.LabelsEntry
-	nil,                              // 376: rafiki.v1.CreateExecutorRequest.LabelsEntry
-	nil,                              // 377: rafiki.v1.LabelExecutorRequest.SetEntry
-	(*timestamppb.Timestamp)(nil),    // 378: google.protobuf.Timestamp
-	(*Event)(nil),                    // 379: rafiki.v1.Event
-	(*durationpb.Duration)(nil),      // 380: google.protobuf.Duration
-	(*ContentBlock)(nil),             // 381: rafiki.v1.ContentBlock
-	(*darajapb.ChildSpec)(nil),       // 382: rafiki.daraja.v1.ChildSpec
-	(*ImageBlock)(nil),               // 383: rafiki.v1.ImageBlock
+	(*ImportSecretDefinitionsRequest)(nil),    // 348: rafiki.v1.ImportSecretDefinitionsRequest
+	(*ImportSkipped)(nil),                     // 349: rafiki.v1.ImportSkipped
+	(*ImportSecretDefinitionsResponse)(nil),   // 350: rafiki.v1.ImportSecretDefinitionsResponse
+	nil,                                       // 351: rafiki.v1.EventCursor.OrdinalsEntry
+	(*ScriptMessage_Text)(nil),                // 352: rafiki.v1.ScriptMessage.Text
+	(*ScriptMessage_Stop)(nil),                // 353: rafiki.v1.ScriptMessage.Stop
+	nil,                                       // 354: rafiki.v1.ChildSummary.LabelsEntry
+	nil,                                       // 355: rafiki.v1.ListChildrenRequest.LabelsEntry
+	nil,                                       // 356: rafiki.v1.SpawnRequest.LabelsEntry
+	(*SpawnRequest_ScriptSpec)(nil),           // 357: rafiki.v1.SpawnRequest.ScriptSpec
+	nil,                                       // 358: rafiki.v1.SpawnRequest.EnvEntry
+	(*SpawnRequest_ForkFrom)(nil),             // 359: rafiki.v1.SpawnRequest.ForkFrom
+	nil,                                       // 360: rafiki.v1.NotifyRequest.FieldsEntry
+	nil,                                       // 361: rafiki.v1.TaskRow.MetadataEntry
+	nil,                                       // 362: rafiki.v1.NewTaskItem.MetadataEntry
+	nil,                                       // 363: rafiki.v1.LedgerRow.CountsEntry
+	nil,                                       // 364: rafiki.v1.TaskFrontierRequest.MetadataEntry
+	nil,                                       // 365: rafiki.v1.ListConversationsRequest.LabelsEntry
+	nil,                                       // 366: rafiki.v1.ExecutorRow.LabelsEntry
+	nil,                                       // 367: rafiki.v1.InstallExecutorRequest.LabelsEntry
+	nil,                                       // 368: rafiki.v1.SandboxSpec.EnvEntry
+	nil,                                       // 369: rafiki.v1.SandboxSpec.LabelsEntry
+	nil,                                       // 370: rafiki.v1.SandboxInfo.LabelsEntry
+	nil,                                       // 371: rafiki.v1.PresetRow.LabelsEntry
+	nil,                                       // 372: rafiki.v1.SetLabelsRequest.SetEntry
+	nil,                                       // 373: rafiki.v1.SetLabelsResponse.LabelsEntry
+	(*StatusResponse_ChildCounts)(nil),        // 374: rafiki.v1.StatusResponse.ChildCounts
+	(*SearchRequest_SearchSessionFilter)(nil), // 375: rafiki.v1.SearchRequest.SearchSessionFilter
+	nil,                              // 376: rafiki.v1.SearchRequest.SearchSessionFilter.LabelsEntry
+	(*SearchResponse_SearchHit)(nil), // 377: rafiki.v1.SearchResponse.SearchHit
+	nil,                              // 378: rafiki.v1.EnrollExecutorRequest.LabelsEntry
+	nil,                              // 379: rafiki.v1.CreateExecutorRequest.LabelsEntry
+	nil,                              // 380: rafiki.v1.LabelExecutorRequest.SetEntry
+	(*timestamppb.Timestamp)(nil),    // 381: google.protobuf.Timestamp
+	(*Event)(nil),                    // 382: rafiki.v1.Event
+	(*durationpb.Duration)(nil),      // 383: google.protobuf.Duration
+	(*ContentBlock)(nil),             // 384: rafiki.v1.ContentBlock
+	(*darajapb.ChildSpec)(nil),       // 385: rafiki.daraja.v1.ChildSpec
+	(*ImageBlock)(nil),               // 386: rafiki.v1.ImageBlock
 }
 var file_rafiki_v1_control_proto_depIdxs = []int32{
-	378, // 0: rafiki.v1.GetHistoryRequest.before:type_name -> google.protobuf.Timestamp
-	379, // 1: rafiki.v1.GetHistoryResponse.events:type_name -> rafiki.v1.Event
-	348, // 2: rafiki.v1.EventCursor.ordinals:type_name -> rafiki.v1.EventCursor.OrdinalsEntry
-	378, // 3: rafiki.v1.EventCursor.floor:type_name -> google.protobuf.Timestamp
+	381, // 0: rafiki.v1.GetHistoryRequest.before:type_name -> google.protobuf.Timestamp
+	382, // 1: rafiki.v1.GetHistoryResponse.events:type_name -> rafiki.v1.Event
+	351, // 2: rafiki.v1.EventCursor.ordinals:type_name -> rafiki.v1.EventCursor.OrdinalsEntry
+	381, // 3: rafiki.v1.EventCursor.floor:type_name -> google.protobuf.Timestamp
 	16,  // 4: rafiki.v1.StreamEventsRequest.subject:type_name -> rafiki.v1.EventSubject
 	0,   // 5: rafiki.v1.StreamEventsRequest.tier:type_name -> rafiki.v1.EventTier
 	17,  // 6: rafiki.v1.StreamEventsRequest.cursor:type_name -> rafiki.v1.EventCursor
-	380, // 7: rafiki.v1.BashStep.timeout:type_name -> google.protobuf.Duration
+	383, // 7: rafiki.v1.BashStep.timeout:type_name -> google.protobuf.Duration
 	3,   // 8: rafiki.v1.SendStep.where:type_name -> rafiki.v1.StepSite
 	19,  // 9: rafiki.v1.SendStep.read:type_name -> rafiki.v1.ReadStep
 	20,  // 10: rafiki.v1.SendStep.bash:type_name -> rafiki.v1.BashStep
 	21,  // 11: rafiki.v1.SendStep.pymodule_run:type_name -> rafiki.v1.PymoduleRunStep
 	3,   // 12: rafiki.v1.StepSummary.where:type_name -> rafiki.v1.StepSite
 	1,   // 13: rafiki.v1.SendRequest.mode:type_name -> rafiki.v1.SendMode
-	381, // 14: rafiki.v1.SendRequest.blocks:type_name -> rafiki.v1.ContentBlock
+	384, // 14: rafiki.v1.SendRequest.blocks:type_name -> rafiki.v1.ContentBlock
 	22,  // 15: rafiki.v1.SendRequest.steps:type_name -> rafiki.v1.SendStep
 	23,  // 16: rafiki.v1.SendResponse.steps:type_name -> rafiki.v1.StepSummary
 	1,   // 17: rafiki.v1.SendResponse.effective_mode:type_name -> rafiki.v1.SendMode
-	349, // 18: rafiki.v1.ScriptMessage.text:type_name -> rafiki.v1.ScriptMessage.Text
-	350, // 19: rafiki.v1.ScriptMessage.stop:type_name -> rafiki.v1.ScriptMessage.Stop
-	378, // 20: rafiki.v1.ChildSummary.started_at:type_name -> google.protobuf.Timestamp
-	378, // 21: rafiki.v1.ChildSummary.last_activity:type_name -> google.protobuf.Timestamp
-	351, // 22: rafiki.v1.ChildSummary.labels:type_name -> rafiki.v1.ChildSummary.LabelsEntry
-	378, // 23: rafiki.v1.ListChildrenRequest.since:type_name -> google.protobuf.Timestamp
-	352, // 24: rafiki.v1.ListChildrenRequest.labels:type_name -> rafiki.v1.ListChildrenRequest.LabelsEntry
+	352, // 18: rafiki.v1.ScriptMessage.text:type_name -> rafiki.v1.ScriptMessage.Text
+	353, // 19: rafiki.v1.ScriptMessage.stop:type_name -> rafiki.v1.ScriptMessage.Stop
+	381, // 20: rafiki.v1.ChildSummary.started_at:type_name -> google.protobuf.Timestamp
+	381, // 21: rafiki.v1.ChildSummary.last_activity:type_name -> google.protobuf.Timestamp
+	354, // 22: rafiki.v1.ChildSummary.labels:type_name -> rafiki.v1.ChildSummary.LabelsEntry
+	381, // 23: rafiki.v1.ListChildrenRequest.since:type_name -> google.protobuf.Timestamp
+	355, // 24: rafiki.v1.ListChildrenRequest.labels:type_name -> rafiki.v1.ListChildrenRequest.LabelsEntry
 	4,   // 25: rafiki.v1.ListChildrenRequest.scope:type_name -> rafiki.v1.ListScope
 	32,  // 26: rafiki.v1.ListChildrenResponse.children:type_name -> rafiki.v1.ChildSummary
 	32,  // 27: rafiki.v1.GetChildResponse.child:type_name -> rafiki.v1.ChildSummary
-	353, // 28: rafiki.v1.SpawnRequest.labels:type_name -> rafiki.v1.SpawnRequest.LabelsEntry
+	356, // 28: rafiki.v1.SpawnRequest.labels:type_name -> rafiki.v1.SpawnRequest.LabelsEntry
 	37,  // 29: rafiki.v1.SpawnRequest.prefill:type_name -> rafiki.v1.PrefillRead
-	354, // 30: rafiki.v1.SpawnRequest.script:type_name -> rafiki.v1.SpawnRequest.ScriptSpec
-	355, // 31: rafiki.v1.SpawnRequest.env:type_name -> rafiki.v1.SpawnRequest.EnvEntry
+	357, // 30: rafiki.v1.SpawnRequest.script:type_name -> rafiki.v1.SpawnRequest.ScriptSpec
+	358, // 31: rafiki.v1.SpawnRequest.env:type_name -> rafiki.v1.SpawnRequest.EnvEntry
 	119, // 32: rafiki.v1.SpawnRequest.sandbox:type_name -> rafiki.v1.SandboxSpec
-	356, // 33: rafiki.v1.SpawnRequest.fork_from:type_name -> rafiki.v1.SpawnRequest.ForkFrom
+	359, // 33: rafiki.v1.SpawnRequest.fork_from:type_name -> rafiki.v1.SpawnRequest.ForkFrom
 	164, // 34: rafiki.v1.SpawnRequest.secrets:type_name -> rafiki.v1.StringList
-	380, // 35: rafiki.v1.KillRequest.shutdown_timeout:type_name -> google.protobuf.Duration
-	380, // 36: rafiki.v1.KillRequest.kill_timeout:type_name -> google.protobuf.Duration
+	383, // 35: rafiki.v1.KillRequest.shutdown_timeout:type_name -> google.protobuf.Duration
+	383, // 36: rafiki.v1.KillRequest.kill_timeout:type_name -> google.protobuf.Duration
 	2,   // 37: rafiki.v1.KillRequest.scope:type_name -> rafiki.v1.DescendantScope
-	380, // 38: rafiki.v1.KillResponse.duration:type_name -> google.protobuf.Duration
+	383, // 38: rafiki.v1.KillResponse.duration:type_name -> google.protobuf.Duration
 	2,   // 39: rafiki.v1.CloseRequest.scope:type_name -> rafiki.v1.DescendantScope
-	357, // 40: rafiki.v1.NotifyRequest.fields:type_name -> rafiki.v1.NotifyRequest.FieldsEntry
-	358, // 41: rafiki.v1.TaskRow.metadata:type_name -> rafiki.v1.TaskRow.MetadataEntry
+	360, // 40: rafiki.v1.NotifyRequest.fields:type_name -> rafiki.v1.NotifyRequest.FieldsEntry
+	361, // 41: rafiki.v1.TaskRow.metadata:type_name -> rafiki.v1.TaskRow.MetadataEntry
 	52,  // 42: rafiki.v1.ListTasksResponse.tasks:type_name -> rafiki.v1.TaskRow
-	359, // 43: rafiki.v1.NewTaskItem.metadata:type_name -> rafiki.v1.NewTaskItem.MetadataEntry
-	360, // 44: rafiki.v1.LedgerRow.counts:type_name -> rafiki.v1.LedgerRow.CountsEntry
+	362, // 43: rafiki.v1.NewTaskItem.metadata:type_name -> rafiki.v1.NewTaskItem.MetadataEntry
+	363, // 44: rafiki.v1.LedgerRow.counts:type_name -> rafiki.v1.LedgerRow.CountsEntry
 	55,  // 45: rafiki.v1.AddTasksRequest.items:type_name -> rafiki.v1.NewTaskItem
 	52,  // 46: rafiki.v1.AddTasksResponse.tasks:type_name -> rafiki.v1.TaskRow
 	56,  // 47: rafiki.v1.UpdateTasksRequest.changes:type_name -> rafiki.v1.TaskStatusChange
@@ -25935,61 +26112,61 @@ var file_rafiki_v1_control_proto_depIdxs = []int32{
 	52,  // 51: rafiki.v1.ReleaseTaskResponse.task:type_name -> rafiki.v1.TaskRow
 	52,  // 52: rafiki.v1.SetTaskBlockedByResponse.task:type_name -> rafiki.v1.TaskRow
 	52,  // 53: rafiki.v1.SetTaskNameResponse.task:type_name -> rafiki.v1.TaskRow
-	361, // 54: rafiki.v1.TaskFrontierRequest.metadata:type_name -> rafiki.v1.TaskFrontierRequest.MetadataEntry
+	364, // 54: rafiki.v1.TaskFrontierRequest.metadata:type_name -> rafiki.v1.TaskFrontierRequest.MetadataEntry
 	52,  // 55: rafiki.v1.TaskFrontierResponse.tasks:type_name -> rafiki.v1.TaskRow
 	57,  // 56: rafiki.v1.ListLedgersResponse.ledgers:type_name -> rafiki.v1.LedgerRow
-	378, // 57: rafiki.v1.ModelRow.created:type_name -> google.protobuf.Timestamp
-	378, // 58: rafiki.v1.ModelRow.expires_at:type_name -> google.protobuf.Timestamp
+	381, // 57: rafiki.v1.ModelRow.created:type_name -> google.protobuf.Timestamp
+	381, // 58: rafiki.v1.ModelRow.expires_at:type_name -> google.protobuf.Timestamp
 	76,  // 59: rafiki.v1.ListModelsResponse.models:type_name -> rafiki.v1.ModelRow
-	378, // 60: rafiki.v1.ConversationSearchRequest.since:type_name -> google.protobuf.Timestamp
-	378, // 61: rafiki.v1.ConversationSearchRequest.until:type_name -> google.protobuf.Timestamp
-	378, // 62: rafiki.v1.ConversationSummary.created_at:type_name -> google.protobuf.Timestamp
-	378, // 63: rafiki.v1.ConversationSummary.closed_at:type_name -> google.protobuf.Timestamp
+	381, // 60: rafiki.v1.ConversationSearchRequest.since:type_name -> google.protobuf.Timestamp
+	381, // 61: rafiki.v1.ConversationSearchRequest.until:type_name -> google.protobuf.Timestamp
+	381, // 62: rafiki.v1.ConversationSummary.created_at:type_name -> google.protobuf.Timestamp
+	381, // 63: rafiki.v1.ConversationSummary.closed_at:type_name -> google.protobuf.Timestamp
 	80,  // 64: rafiki.v1.ConversationSearchResponse.rows:type_name -> rafiki.v1.ConversationSummary
 	5,   // 65: rafiki.v1.ListConversationsRequest.sort:type_name -> rafiki.v1.ConversationSort
 	6,   // 66: rafiki.v1.ListConversationsRequest.states:type_name -> rafiki.v1.ConversationState
-	362, // 67: rafiki.v1.ListConversationsRequest.labels:type_name -> rafiki.v1.ListConversationsRequest.LabelsEntry
-	378, // 68: rafiki.v1.ListConversationsRequest.since:type_name -> google.protobuf.Timestamp
-	378, // 69: rafiki.v1.ListConversationsRequest.until:type_name -> google.protobuf.Timestamp
-	378, // 70: rafiki.v1.ConversationListing.created_at:type_name -> google.protobuf.Timestamp
-	378, // 71: rafiki.v1.ConversationListing.last_activity:type_name -> google.protobuf.Timestamp
-	378, // 72: rafiki.v1.ConversationListing.closed_at:type_name -> google.protobuf.Timestamp
+	365, // 67: rafiki.v1.ListConversationsRequest.labels:type_name -> rafiki.v1.ListConversationsRequest.LabelsEntry
+	381, // 68: rafiki.v1.ListConversationsRequest.since:type_name -> google.protobuf.Timestamp
+	381, // 69: rafiki.v1.ListConversationsRequest.until:type_name -> google.protobuf.Timestamp
+	381, // 70: rafiki.v1.ConversationListing.created_at:type_name -> google.protobuf.Timestamp
+	381, // 71: rafiki.v1.ConversationListing.last_activity:type_name -> google.protobuf.Timestamp
+	381, // 72: rafiki.v1.ConversationListing.closed_at:type_name -> google.protobuf.Timestamp
 	6,   // 73: rafiki.v1.ConversationListing.state:type_name -> rafiki.v1.ConversationState
 	83,  // 74: rafiki.v1.ListConversationsResponse.rows:type_name -> rafiki.v1.ConversationListing
-	380, // 75: rafiki.v1.TranscriptTurn.latency:type_name -> google.protobuf.Duration
+	383, // 75: rafiki.v1.TranscriptTurn.latency:type_name -> google.protobuf.Duration
 	86,  // 76: rafiki.v1.ConversationExportResponse.turns:type_name -> rafiki.v1.TranscriptTurn
-	378, // 77: rafiki.v1.ConversationQueryRequest.since:type_name -> google.protobuf.Timestamp
-	378, // 78: rafiki.v1.ConversationQueryRequest.until:type_name -> google.protobuf.Timestamp
+	381, // 77: rafiki.v1.ConversationQueryRequest.since:type_name -> google.protobuf.Timestamp
+	381, // 78: rafiki.v1.ConversationQueryRequest.until:type_name -> google.protobuf.Timestamp
 	90,  // 79: rafiki.v1.QueryRow.cells:type_name -> rafiki.v1.QueryValue
 	89,  // 80: rafiki.v1.ConversationQueryResponse.columns:type_name -> rafiki.v1.QueryColumn
 	91,  // 81: rafiki.v1.ConversationQueryResponse.rows:type_name -> rafiki.v1.QueryRow
 	7,   // 82: rafiki.v1.ConversationReviewRequest.stage:type_name -> rafiki.v1.ReviewStage
 	8,   // 83: rafiki.v1.ConversationReviewAccept.status:type_name -> rafiki.v1.ReviewAcceptStatus
 	94,  // 84: rafiki.v1.ConversationReviewResponse.accepted:type_name -> rafiki.v1.ConversationReviewAccept
-	378, // 85: rafiki.v1.ReviewAnalysis.created_at:type_name -> google.protobuf.Timestamp
+	381, // 85: rafiki.v1.ReviewAnalysis.created_at:type_name -> google.protobuf.Timestamp
 	97,  // 86: rafiki.v1.ConversationFindingsResponse.findings:type_name -> rafiki.v1.ReviewFinding
 	98,  // 87: rafiki.v1.ConversationFindingsResponse.analyses:type_name -> rafiki.v1.ReviewAnalysis
-	363, // 88: rafiki.v1.ExecutorRow.labels:type_name -> rafiki.v1.ExecutorRow.LabelsEntry
-	378, // 89: rafiki.v1.ExecutorRow.connected_at:type_name -> google.protobuf.Timestamp
-	378, // 90: rafiki.v1.ExecutorRow.last_seen:type_name -> google.protobuf.Timestamp
-	364, // 91: rafiki.v1.InstallExecutorRequest.labels:type_name -> rafiki.v1.InstallExecutorRequest.LabelsEntry
+	366, // 88: rafiki.v1.ExecutorRow.labels:type_name -> rafiki.v1.ExecutorRow.LabelsEntry
+	381, // 89: rafiki.v1.ExecutorRow.connected_at:type_name -> google.protobuf.Timestamp
+	381, // 90: rafiki.v1.ExecutorRow.last_seen:type_name -> google.protobuf.Timestamp
+	367, // 91: rafiki.v1.InstallExecutorRequest.labels:type_name -> rafiki.v1.InstallExecutorRequest.LabelsEntry
 	100, // 92: rafiki.v1.InstallExecutorResponse.executor:type_name -> rafiki.v1.ExecutorRow
 	100, // 93: rafiki.v1.ListExecutorsResponse.rows:type_name -> rafiki.v1.ExecutorRow
-	382, // 94: rafiki.v1.DarajaLaunchRequest.spec:type_name -> rafiki.daraja.v1.ChildSpec
-	378, // 95: rafiki.v1.DarajaLaunchResponse.connected_at:type_name -> google.protobuf.Timestamp
+	385, // 94: rafiki.v1.DarajaLaunchRequest.spec:type_name -> rafiki.daraja.v1.ChildSpec
+	381, // 95: rafiki.v1.DarajaLaunchResponse.connected_at:type_name -> google.protobuf.Timestamp
 	113, // 96: rafiki.v1.DarajaWatchResponse.restarted:type_name -> rafiki.v1.DarajaProcessRestarted
 	114, // 97: rafiki.v1.DarajaWatchResponse.exited:type_name -> rafiki.v1.DarajaProcessExited
-	378, // 98: rafiki.v1.RateLimitWindow.reset_at:type_name -> google.protobuf.Timestamp
+	381, // 98: rafiki.v1.RateLimitWindow.reset_at:type_name -> google.protobuf.Timestamp
 	115, // 99: rafiki.v1.GetRateLimitStatusResponse.five_h:type_name -> rafiki.v1.RateLimitWindow
 	115, // 100: rafiki.v1.GetRateLimitStatusResponse.seven_d:type_name -> rafiki.v1.RateLimitWindow
-	378, // 101: rafiki.v1.GetRateLimitStatusResponse.updated_at:type_name -> google.protobuf.Timestamp
+	381, // 101: rafiki.v1.GetRateLimitStatusResponse.updated_at:type_name -> google.protobuf.Timestamp
 	118, // 102: rafiki.v1.SandboxSpec.mounts:type_name -> rafiki.v1.SandboxMount
-	365, // 103: rafiki.v1.SandboxSpec.env:type_name -> rafiki.v1.SandboxSpec.EnvEntry
-	366, // 104: rafiki.v1.SandboxSpec.labels:type_name -> rafiki.v1.SandboxSpec.LabelsEntry
-	380, // 105: rafiki.v1.SandboxSpec.ttl:type_name -> google.protobuf.Duration
-	367, // 106: rafiki.v1.SandboxInfo.labels:type_name -> rafiki.v1.SandboxInfo.LabelsEntry
-	378, // 107: rafiki.v1.SandboxInfo.created_at:type_name -> google.protobuf.Timestamp
-	378, // 108: rafiki.v1.SandboxInfo.expires_at:type_name -> google.protobuf.Timestamp
+	368, // 103: rafiki.v1.SandboxSpec.env:type_name -> rafiki.v1.SandboxSpec.EnvEntry
+	369, // 104: rafiki.v1.SandboxSpec.labels:type_name -> rafiki.v1.SandboxSpec.LabelsEntry
+	383, // 105: rafiki.v1.SandboxSpec.ttl:type_name -> google.protobuf.Duration
+	370, // 106: rafiki.v1.SandboxInfo.labels:type_name -> rafiki.v1.SandboxInfo.LabelsEntry
+	381, // 107: rafiki.v1.SandboxInfo.created_at:type_name -> google.protobuf.Timestamp
+	381, // 108: rafiki.v1.SandboxInfo.expires_at:type_name -> google.protobuf.Timestamp
 	119, // 109: rafiki.v1.CreateSandboxRequest.spec:type_name -> rafiki.v1.SandboxSpec
 	120, // 110: rafiki.v1.CreateSandboxResponse.sandbox:type_name -> rafiki.v1.SandboxInfo
 	120, // 111: rafiki.v1.ListSandboxesResponse.sandboxes:type_name -> rafiki.v1.SandboxInfo
@@ -25997,47 +26174,47 @@ var file_rafiki_v1_control_proto_depIdxs = []int32{
 	127, // 113: rafiki.v1.SyncPathRequest.dst:type_name -> rafiki.v1.SyncEndpoint
 	127, // 114: rafiki.v1.SyncRepoRequest.src:type_name -> rafiki.v1.SyncEndpoint
 	127, // 115: rafiki.v1.SyncRepoRequest.dst:type_name -> rafiki.v1.SyncEndpoint
-	378, // 116: rafiki.v1.SkillRow.updated_at:type_name -> google.protobuf.Timestamp
+	381, // 116: rafiki.v1.SkillRow.updated_at:type_name -> google.protobuf.Timestamp
 	132, // 117: rafiki.v1.SkillRow.files:type_name -> rafiki.v1.SkillFileInfo
 	133, // 118: rafiki.v1.ListSkillsResponse.rows:type_name -> rafiki.v1.SkillRow
 	133, // 119: rafiki.v1.GetSkillResponse.row:type_name -> rafiki.v1.SkillRow
-	378, // 120: rafiki.v1.PymoduleRow.created_at:type_name -> google.protobuf.Timestamp
+	381, // 120: rafiki.v1.PymoduleRow.created_at:type_name -> google.protobuf.Timestamp
 	142, // 121: rafiki.v1.ListPymodulesResponse.rows:type_name -> rafiki.v1.PymoduleRow
 	142, // 122: rafiki.v1.GetPymoduleResponse.row:type_name -> rafiki.v1.PymoduleRow
 	142, // 123: rafiki.v1.PutPymoduleResponse.row:type_name -> rafiki.v1.PymoduleRow
-	380, // 124: rafiki.v1.RepoRow.refresh_interval:type_name -> google.protobuf.Duration
-	378, // 125: rafiki.v1.RepoRow.resolved_at:type_name -> google.protobuf.Timestamp
-	380, // 126: rafiki.v1.AddRepoRequest.refresh_interval:type_name -> google.protobuf.Duration
+	383, // 124: rafiki.v1.RepoRow.refresh_interval:type_name -> google.protobuf.Duration
+	381, // 125: rafiki.v1.RepoRow.resolved_at:type_name -> google.protobuf.Timestamp
+	383, // 126: rafiki.v1.AddRepoRequest.refresh_interval:type_name -> google.protobuf.Duration
 	151, // 127: rafiki.v1.AddRepoResponse.row:type_name -> rafiki.v1.RepoRow
 	151, // 128: rafiki.v1.ListReposResponse.rows:type_name -> rafiki.v1.RepoRow
-	380, // 129: rafiki.v1.SetRepoRequest.refresh_interval:type_name -> google.protobuf.Duration
+	383, // 129: rafiki.v1.SetRepoRequest.refresh_interval:type_name -> google.protobuf.Duration
 	151, // 130: rafiki.v1.SetRepoResponse.row:type_name -> rafiki.v1.RepoRow
 	159, // 131: rafiki.v1.RefreshRepoResponse.scripts:type_name -> rafiki.v1.RepoScript
 	160, // 132: rafiki.v1.RefreshRepoResponse.packages:type_name -> rafiki.v1.RepoPackage
-	368, // 133: rafiki.v1.PresetRow.labels:type_name -> rafiki.v1.PresetRow.LabelsEntry
+	371, // 133: rafiki.v1.PresetRow.labels:type_name -> rafiki.v1.PresetRow.LabelsEntry
 	164, // 134: rafiki.v1.PresetRow.tools:type_name -> rafiki.v1.StringList
 	164, // 135: rafiki.v1.PresetRow.skills:type_name -> rafiki.v1.StringList
 	164, // 136: rafiki.v1.PresetRow.mcp_servers:type_name -> rafiki.v1.StringList
-	378, // 137: rafiki.v1.PresetRow.created_at:type_name -> google.protobuf.Timestamp
-	378, // 138: rafiki.v1.PresetRow.deleted_at:type_name -> google.protobuf.Timestamp
+	381, // 137: rafiki.v1.PresetRow.created_at:type_name -> google.protobuf.Timestamp
+	381, // 138: rafiki.v1.PresetRow.deleted_at:type_name -> google.protobuf.Timestamp
 	164, // 139: rafiki.v1.PresetRow.secrets:type_name -> rafiki.v1.StringList
 	165, // 140: rafiki.v1.ListPresetsResponse.rows:type_name -> rafiki.v1.PresetRow
 	165, // 141: rafiki.v1.GetPresetResponse.rows:type_name -> rafiki.v1.PresetRow
 	165, // 142: rafiki.v1.PutPresetRequest.preset:type_name -> rafiki.v1.PresetRow
 	165, // 143: rafiki.v1.PutPresetResponse.preset:type_name -> rafiki.v1.PresetRow
-	378, // 144: rafiki.v1.RecallHit.when:type_name -> google.protobuf.Timestamp
-	378, // 145: rafiki.v1.RecallHit.updated_at:type_name -> google.protobuf.Timestamp
-	378, // 146: rafiki.v1.RecallHit.verified_at:type_name -> google.protobuf.Timestamp
-	378, // 147: rafiki.v1.RecallHit.valid_until:type_name -> google.protobuf.Timestamp
-	378, // 148: rafiki.v1.RecallRequest.since:type_name -> google.protobuf.Timestamp
-	378, // 149: rafiki.v1.RecallRequest.until:type_name -> google.protobuf.Timestamp
-	378, // 150: rafiki.v1.RecallRequest.verified_since:type_name -> google.protobuf.Timestamp
+	381, // 144: rafiki.v1.RecallHit.when:type_name -> google.protobuf.Timestamp
+	381, // 145: rafiki.v1.RecallHit.updated_at:type_name -> google.protobuf.Timestamp
+	381, // 146: rafiki.v1.RecallHit.verified_at:type_name -> google.protobuf.Timestamp
+	381, // 147: rafiki.v1.RecallHit.valid_until:type_name -> google.protobuf.Timestamp
+	381, // 148: rafiki.v1.RecallRequest.since:type_name -> google.protobuf.Timestamp
+	381, // 149: rafiki.v1.RecallRequest.until:type_name -> google.protobuf.Timestamp
+	381, // 150: rafiki.v1.RecallRequest.verified_since:type_name -> google.protobuf.Timestamp
 	174, // 151: rafiki.v1.RecallResponse.hits:type_name -> rafiki.v1.RecallHit
-	378, // 152: rafiki.v1.MemoryRow.created_at:type_name -> google.protobuf.Timestamp
-	378, // 153: rafiki.v1.MemoryRow.updated_at:type_name -> google.protobuf.Timestamp
-	378, // 154: rafiki.v1.MemoryRow.verified_at:type_name -> google.protobuf.Timestamp
-	378, // 155: rafiki.v1.MemoryRow.valid_until:type_name -> google.protobuf.Timestamp
-	378, // 156: rafiki.v1.MemoryRow.read_at:type_name -> google.protobuf.Timestamp
+	381, // 152: rafiki.v1.MemoryRow.created_at:type_name -> google.protobuf.Timestamp
+	381, // 153: rafiki.v1.MemoryRow.updated_at:type_name -> google.protobuf.Timestamp
+	381, // 154: rafiki.v1.MemoryRow.verified_at:type_name -> google.protobuf.Timestamp
+	381, // 155: rafiki.v1.MemoryRow.valid_until:type_name -> google.protobuf.Timestamp
+	381, // 156: rafiki.v1.MemoryRow.read_at:type_name -> google.protobuf.Timestamp
 	179, // 157: rafiki.v1.GetMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
 	182, // 158: rafiki.v1.MemoryProjectFacts.remotes:type_name -> rafiki.v1.MemoryProjectRemote
 	183, // 159: rafiki.v1.MemoryProjectFacts.markers:type_name -> rafiki.v1.MemoryProjectMarker
@@ -26049,11 +26226,11 @@ var file_rafiki_v1_control_proto_depIdxs = []int32{
 	190, // 165: rafiki.v1.RenderMemoryResponse.candidates:type_name -> rafiki.v1.MemoryProjectCandidate
 	191, // 166: rafiki.v1.RenderMemoryResponse.entries:type_name -> rafiki.v1.MemoryRenderEntry
 	216, // 167: rafiki.v1.RenderMemoryResponse.pending:type_name -> rafiki.v1.PendingMemory
-	378, // 168: rafiki.v1.MemoryTreeRequest.unverified_since:type_name -> google.protobuf.Timestamp
-	378, // 169: rafiki.v1.MemoryTreeRequest.unread_since:type_name -> google.protobuf.Timestamp
+	381, // 168: rafiki.v1.MemoryTreeRequest.unverified_since:type_name -> google.protobuf.Timestamp
+	381, // 169: rafiki.v1.MemoryTreeRequest.unread_since:type_name -> google.protobuf.Timestamp
 	179, // 170: rafiki.v1.MemoryTreeResponse.memories:type_name -> rafiki.v1.MemoryRow
-	378, // 171: rafiki.v1.TreeChange.at:type_name -> google.protobuf.Timestamp
-	378, // 172: rafiki.v1.PutMemoryRequest.valid_until:type_name -> google.protobuf.Timestamp
+	381, // 171: rafiki.v1.TreeChange.at:type_name -> google.protobuf.Timestamp
+	381, // 172: rafiki.v1.PutMemoryRequest.valid_until:type_name -> google.protobuf.Timestamp
 	179, // 173: rafiki.v1.PutMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
 	10,  // 174: rafiki.v1.PutMemoryResponse.review_disposition:type_name -> rafiki.v1.MemoryReviewDisposition
 	10,  // 175: rafiki.v1.DeleteMemoryResponse.review_disposition:type_name -> rafiki.v1.MemoryReviewDisposition
@@ -26070,361 +26247,364 @@ var file_rafiki_v1_control_proto_depIdxs = []int32{
 	232, // 186: rafiki.v1.DeleteMemoryTreeResponse.conflicts:type_name -> rafiki.v1.MemoryConflict
 	232, // 187: rafiki.v1.DeleteMemoriesResponse.conflicts:type_name -> rafiki.v1.MemoryConflict
 	11,  // 188: rafiki.v1.PendingMemory.pending_by_kind:type_name -> rafiki.v1.MemoryActorKind
-	378, // 189: rafiki.v1.PendingMemory.pending_at:type_name -> google.protobuf.Timestamp
+	381, // 189: rafiki.v1.PendingMemory.pending_at:type_name -> google.protobuf.Timestamp
 	216, // 190: rafiki.v1.ListPendingMemoriesResponse.pending:type_name -> rafiki.v1.PendingMemory
 	179, // 191: rafiki.v1.ApproveMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
 	179, // 192: rafiki.v1.RejectMemoryResponse.memory:type_name -> rafiki.v1.MemoryRow
 	179, // 193: rafiki.v1.PutProjectIdentityResponse.memory:type_name -> rafiki.v1.MemoryRow
-	378, // 194: rafiki.v1.MemoryTrashEntry.deleted_at:type_name -> google.protobuf.Timestamp
+	381, // 194: rafiki.v1.MemoryTrashEntry.deleted_at:type_name -> google.protobuf.Timestamp
 	11,  // 195: rafiki.v1.MemoryTrashEntry.deleted_by_kind:type_name -> rafiki.v1.MemoryActorKind
 	225, // 196: rafiki.v1.ListMemoryTrashResponse.entries:type_name -> rafiki.v1.MemoryTrashEntry
 	232, // 197: rafiki.v1.RestoreMemoryResponse.conflicts:type_name -> rafiki.v1.MemoryConflict
 	232, // 198: rafiki.v1.MoveMemoryTreeResponse.conflicts:type_name -> rafiki.v1.MemoryConflict
 	12,  // 199: rafiki.v1.MemoryConflict.kind:type_name -> rafiki.v1.MemoryConflictKind
-	378, // 200: rafiki.v1.MemoryPath.updated_at:type_name -> google.protobuf.Timestamp
-	378, // 201: rafiki.v1.RecallBackfillRequest.since:type_name -> google.protobuf.Timestamp
-	378, // 202: rafiki.v1.RecallStatusResponse.backfill_since:type_name -> google.protobuf.Timestamp
-	378, // 203: rafiki.v1.ProviderBan.created_at:type_name -> google.protobuf.Timestamp
-	378, // 204: rafiki.v1.ProviderBan.expires_at:type_name -> google.protobuf.Timestamp
+	381, // 200: rafiki.v1.MemoryPath.updated_at:type_name -> google.protobuf.Timestamp
+	381, // 201: rafiki.v1.RecallBackfillRequest.since:type_name -> google.protobuf.Timestamp
+	381, // 202: rafiki.v1.RecallStatusResponse.backfill_since:type_name -> google.protobuf.Timestamp
+	381, // 203: rafiki.v1.ProviderBan.created_at:type_name -> google.protobuf.Timestamp
+	381, // 204: rafiki.v1.ProviderBan.expires_at:type_name -> google.protobuf.Timestamp
 	238, // 205: rafiki.v1.ListProviderBansResponse.bans:type_name -> rafiki.v1.ProviderBan
-	380, // 206: rafiki.v1.BanProviderRequest.duration:type_name -> google.protobuf.Duration
+	383, // 206: rafiki.v1.BanProviderRequest.duration:type_name -> google.protobuf.Duration
 	238, // 207: rafiki.v1.BanProviderResponse.ban:type_name -> rafiki.v1.ProviderBan
-	378, // 208: rafiki.v1.RouteRow.created_at:type_name -> google.protobuf.Timestamp
+	381, // 208: rafiki.v1.RouteRow.created_at:type_name -> google.protobuf.Timestamp
 	245, // 209: rafiki.v1.ListRoutesResponse.rows:type_name -> rafiki.v1.RouteRow
 	245, // 210: rafiki.v1.SetRouteResponse.row:type_name -> rafiki.v1.RouteRow
-	378, // 211: rafiki.v1.ModelAliasRow.created_at:type_name -> google.protobuf.Timestamp
-	378, // 212: rafiki.v1.ModelAliasRow.updated_at:type_name -> google.protobuf.Timestamp
+	381, // 211: rafiki.v1.ModelAliasRow.created_at:type_name -> google.protobuf.Timestamp
+	381, // 212: rafiki.v1.ModelAliasRow.updated_at:type_name -> google.protobuf.Timestamp
 	252, // 213: rafiki.v1.ListModelAliasesResponse.rows:type_name -> rafiki.v1.ModelAliasRow
 	252, // 214: rafiki.v1.PutModelAliasResponse.row:type_name -> rafiki.v1.ModelAliasRow
-	380, // 215: rafiki.v1.CloseAllExitedRequest.older_than:type_name -> google.protobuf.Duration
-	369, // 216: rafiki.v1.SetLabelsRequest.set:type_name -> rafiki.v1.SetLabelsRequest.SetEntry
-	370, // 217: rafiki.v1.SetLabelsResponse.labels:type_name -> rafiki.v1.SetLabelsResponse.LabelsEntry
-	378, // 218: rafiki.v1.StatusResponse.started_at:type_name -> google.protobuf.Timestamp
-	371, // 219: rafiki.v1.StatusResponse.children:type_name -> rafiki.v1.StatusResponse.ChildCounts
-	372, // 220: rafiki.v1.SearchRequest.session_filter:type_name -> rafiki.v1.SearchRequest.SearchSessionFilter
-	374, // 221: rafiki.v1.SearchResponse.hits:type_name -> rafiki.v1.SearchResponse.SearchHit
-	380, // 222: rafiki.v1.SearchResponse.elapsed:type_name -> google.protobuf.Duration
-	380, // 223: rafiki.v1.RouteEndpoint.p50_latency:type_name -> google.protobuf.Duration
+	383, // 215: rafiki.v1.CloseAllExitedRequest.older_than:type_name -> google.protobuf.Duration
+	372, // 216: rafiki.v1.SetLabelsRequest.set:type_name -> rafiki.v1.SetLabelsRequest.SetEntry
+	373, // 217: rafiki.v1.SetLabelsResponse.labels:type_name -> rafiki.v1.SetLabelsResponse.LabelsEntry
+	381, // 218: rafiki.v1.StatusResponse.started_at:type_name -> google.protobuf.Timestamp
+	374, // 219: rafiki.v1.StatusResponse.children:type_name -> rafiki.v1.StatusResponse.ChildCounts
+	375, // 220: rafiki.v1.SearchRequest.session_filter:type_name -> rafiki.v1.SearchRequest.SearchSessionFilter
+	377, // 221: rafiki.v1.SearchResponse.hits:type_name -> rafiki.v1.SearchResponse.SearchHit
+	383, // 222: rafiki.v1.SearchResponse.elapsed:type_name -> google.protobuf.Duration
+	383, // 223: rafiki.v1.RouteEndpoint.p50_latency:type_name -> google.protobuf.Duration
 	274, // 224: rafiki.v1.ModelRoutesResponse.endpoints:type_name -> rafiki.v1.RouteEndpoint
-	378, // 225: rafiki.v1.ConversationStatsRequest.since:type_name -> google.protobuf.Timestamp
-	378, // 226: rafiki.v1.ConversationStatsRequest.until:type_name -> google.protobuf.Timestamp
-	375, // 227: rafiki.v1.EnrollExecutorRequest.labels:type_name -> rafiki.v1.EnrollExecutorRequest.LabelsEntry
-	380, // 228: rafiki.v1.EnrollExecutorRequest.ttl:type_name -> google.protobuf.Duration
-	376, // 229: rafiki.v1.CreateExecutorRequest.labels:type_name -> rafiki.v1.CreateExecutorRequest.LabelsEntry
-	377, // 230: rafiki.v1.LabelExecutorRequest.set:type_name -> rafiki.v1.LabelExecutorRequest.SetEntry
+	381, // 225: rafiki.v1.ConversationStatsRequest.since:type_name -> google.protobuf.Timestamp
+	381, // 226: rafiki.v1.ConversationStatsRequest.until:type_name -> google.protobuf.Timestamp
+	378, // 227: rafiki.v1.EnrollExecutorRequest.labels:type_name -> rafiki.v1.EnrollExecutorRequest.LabelsEntry
+	383, // 228: rafiki.v1.EnrollExecutorRequest.ttl:type_name -> google.protobuf.Duration
+	379, // 229: rafiki.v1.CreateExecutorRequest.labels:type_name -> rafiki.v1.CreateExecutorRequest.LabelsEntry
+	380, // 230: rafiki.v1.LabelExecutorRequest.set:type_name -> rafiki.v1.LabelExecutorRequest.SetEntry
 	100, // 231: rafiki.v1.LabelExecutorResponse.executor:type_name -> rafiki.v1.ExecutorRow
 	292, // 232: rafiki.v1.ExecutorSessionEvent.ready:type_name -> rafiki.v1.ExecutorSessionReady
-	378, // 233: rafiki.v1.CreateUserResponse.created_at:type_name -> google.protobuf.Timestamp
+	381, // 233: rafiki.v1.CreateUserResponse.created_at:type_name -> google.protobuf.Timestamp
 	297, // 234: rafiki.v1.ListUsersResponse.users:type_name -> rafiki.v1.UserRow
-	378, // 235: rafiki.v1.UserRow.created_at:type_name -> google.protobuf.Timestamp
-	378, // 236: rafiki.v1.UserRow.deleted_at:type_name -> google.protobuf.Timestamp
+	381, // 235: rafiki.v1.UserRow.created_at:type_name -> google.protobuf.Timestamp
+	381, // 236: rafiki.v1.UserRow.deleted_at:type_name -> google.protobuf.Timestamp
 	297, // 237: rafiki.v1.UpdateUserResponse.user:type_name -> rafiki.v1.UserRow
-	378, // 238: rafiki.v1.TokenRow.created_at:type_name -> google.protobuf.Timestamp
-	378, // 239: rafiki.v1.TokenRow.expires_at:type_name -> google.protobuf.Timestamp
-	378, // 240: rafiki.v1.TokenRow.revoked_at:type_name -> google.protobuf.Timestamp
-	380, // 241: rafiki.v1.MintTokenRequest.ttl:type_name -> google.protobuf.Duration
+	381, // 238: rafiki.v1.TokenRow.created_at:type_name -> google.protobuf.Timestamp
+	381, // 239: rafiki.v1.TokenRow.expires_at:type_name -> google.protobuf.Timestamp
+	381, // 240: rafiki.v1.TokenRow.revoked_at:type_name -> google.protobuf.Timestamp
+	383, // 241: rafiki.v1.MintTokenRequest.ttl:type_name -> google.protobuf.Duration
 	302, // 242: rafiki.v1.MintTokenResponse.info:type_name -> rafiki.v1.TokenRow
 	302, // 243: rafiki.v1.ListTokensResponse.tokens:type_name -> rafiki.v1.TokenRow
 	302, // 244: rafiki.v1.RevokeTokenResponse.info:type_name -> rafiki.v1.TokenRow
 	316, // 245: rafiki.v1.CompleteMcpLoginResponse.continuation:type_name -> rafiki.v1.BeginMcpLoginResponse
-	378, // 246: rafiki.v1.CompleteLoginResponse.expires_at:type_name -> google.protobuf.Timestamp
+	381, // 246: rafiki.v1.CompleteLoginResponse.expires_at:type_name -> google.protobuf.Timestamp
 	13,  // 247: rafiki.v1.TagRow.scope:type_name -> rafiki.v1.TagScope
-	378, // 248: rafiki.v1.TagRow.created_at:type_name -> google.protobuf.Timestamp
-	378, // 249: rafiki.v1.TagRow.superseded_at:type_name -> google.protobuf.Timestamp
-	378, // 250: rafiki.v1.TagRow.deleted_at:type_name -> google.protobuf.Timestamp
+	381, // 248: rafiki.v1.TagRow.created_at:type_name -> google.protobuf.Timestamp
+	381, // 249: rafiki.v1.TagRow.superseded_at:type_name -> google.protobuf.Timestamp
+	381, // 250: rafiki.v1.TagRow.deleted_at:type_name -> google.protobuf.Timestamp
 	13,  // 251: rafiki.v1.TagRequest.scope:type_name -> rafiki.v1.TagScope
 	329, // 252: rafiki.v1.TagResponse.tag:type_name -> rafiki.v1.TagRow
 	329, // 253: rafiki.v1.ListTagsResponse.rows:type_name -> rafiki.v1.TagRow
 	52,  // 254: rafiki.v1.SetTaskContentResponse.task:type_name -> rafiki.v1.TaskRow
 	338, // 255: rafiki.v1.SecretDefinition.fields:type_name -> rafiki.v1.SecretField
-	378, // 256: rafiki.v1.SecretDefinition.updated_at:type_name -> google.protobuf.Timestamp
+	381, // 256: rafiki.v1.SecretDefinition.updated_at:type_name -> google.protobuf.Timestamp
 	339, // 257: rafiki.v1.PutSecretDefinitionRequest.definition:type_name -> rafiki.v1.SecretDefinition
 	339, // 258: rafiki.v1.PutSecretDefinitionResponse.definition:type_name -> rafiki.v1.SecretDefinition
 	339, // 259: rafiki.v1.ListSecretDefinitionsResponse.rows:type_name -> rafiki.v1.SecretDefinition
-	1,   // 260: rafiki.v1.ScriptMessage.Text.mode:type_name -> rafiki.v1.SendMode
-	383, // 261: rafiki.v1.ScriptMessage.Text.attachments:type_name -> rafiki.v1.ImageBlock
-	378, // 262: rafiki.v1.SearchRequest.SearchSessionFilter.since:type_name -> google.protobuf.Timestamp
-	373, // 263: rafiki.v1.SearchRequest.SearchSessionFilter.labels:type_name -> rafiki.v1.SearchRequest.SearchSessionFilter.LabelsEntry
-	378, // 264: rafiki.v1.SearchResponse.SearchHit.timestamp:type_name -> google.protobuf.Timestamp
-	14,  // 265: rafiki.v1.Control.GetHistory:input_type -> rafiki.v1.GetHistoryRequest
-	18,  // 266: rafiki.v1.Control.StreamEvents:input_type -> rafiki.v1.StreamEventsRequest
-	24,  // 267: rafiki.v1.Control.Send:input_type -> rafiki.v1.SendRequest
-	33,  // 268: rafiki.v1.Control.ListChildren:input_type -> rafiki.v1.ListChildrenRequest
-	35,  // 269: rafiki.v1.Control.GetChild:input_type -> rafiki.v1.GetChildRequest
-	38,  // 270: rafiki.v1.Control.Spawn:input_type -> rafiki.v1.SpawnRequest
-	40,  // 271: rafiki.v1.Control.Kill:input_type -> rafiki.v1.KillRequest
-	42,  // 272: rafiki.v1.Control.Close:input_type -> rafiki.v1.CloseRequest
-	44,  // 273: rafiki.v1.Control.SetBudget:input_type -> rafiki.v1.SetBudgetRequest
-	46,  // 274: rafiki.v1.Control.Rename:input_type -> rafiki.v1.RenameRequest
-	48,  // 275: rafiki.v1.Control.Notify:input_type -> rafiki.v1.NotifyRequest
-	50,  // 276: rafiki.v1.Control.SetRouting:input_type -> rafiki.v1.SetRoutingRequest
-	53,  // 277: rafiki.v1.Control.ListTasks:input_type -> rafiki.v1.ListTasksRequest
-	58,  // 278: rafiki.v1.Control.AddTasks:input_type -> rafiki.v1.AddTasksRequest
-	60,  // 279: rafiki.v1.Control.UpdateTasks:input_type -> rafiki.v1.UpdateTasksRequest
-	62,  // 280: rafiki.v1.Control.DropTask:input_type -> rafiki.v1.DropTaskRequest
-	64,  // 281: rafiki.v1.Control.ClaimTask:input_type -> rafiki.v1.ClaimTaskRequest
-	66,  // 282: rafiki.v1.Control.ReleaseTask:input_type -> rafiki.v1.ReleaseTaskRequest
-	68,  // 283: rafiki.v1.Control.SetTaskBlockedBy:input_type -> rafiki.v1.SetTaskBlockedByRequest
-	70,  // 284: rafiki.v1.Control.SetTaskName:input_type -> rafiki.v1.SetTaskNameRequest
-	72,  // 285: rafiki.v1.Control.TaskFrontier:input_type -> rafiki.v1.TaskFrontierRequest
-	74,  // 286: rafiki.v1.Control.ListLedgers:input_type -> rafiki.v1.ListLedgersRequest
-	77,  // 287: rafiki.v1.Control.ListModels:input_type -> rafiki.v1.ListModelsRequest
-	105, // 288: rafiki.v1.Control.ListExecutors:input_type -> rafiki.v1.ListExecutorsRequest
-	116, // 289: rafiki.v1.Control.GetRateLimitStatus:input_type -> rafiki.v1.GetRateLimitStatusRequest
-	134, // 290: rafiki.v1.Control.ListSkills:input_type -> rafiki.v1.ListSkillsRequest
-	136, // 291: rafiki.v1.Control.GetSkill:input_type -> rafiki.v1.GetSkillRequest
-	138, // 292: rafiki.v1.Control.DeleteSkill:input_type -> rafiki.v1.DeleteSkillRequest
-	140, // 293: rafiki.v1.Control.SetSkillEnabled:input_type -> rafiki.v1.SetSkillEnabledRequest
-	143, // 294: rafiki.v1.Control.ListPymodules:input_type -> rafiki.v1.ListPymodulesRequest
-	145, // 295: rafiki.v1.Control.GetPymodule:input_type -> rafiki.v1.GetPymoduleRequest
-	147, // 296: rafiki.v1.Control.PutPymodule:input_type -> rafiki.v1.PutPymoduleRequest
-	149, // 297: rafiki.v1.Control.DeletePymodule:input_type -> rafiki.v1.DeletePymoduleRequest
-	152, // 298: rafiki.v1.Control.AddRepo:input_type -> rafiki.v1.AddRepoRequest
-	154, // 299: rafiki.v1.Control.ListRepos:input_type -> rafiki.v1.ListReposRequest
-	156, // 300: rafiki.v1.Control.RefreshRepo:input_type -> rafiki.v1.RefreshRepoRequest
-	157, // 301: rafiki.v1.Control.SetRepo:input_type -> rafiki.v1.SetRepoRequest
-	162, // 302: rafiki.v1.Control.RemoveRepo:input_type -> rafiki.v1.RemoveRepoRequest
-	166, // 303: rafiki.v1.Control.ListPresets:input_type -> rafiki.v1.ListPresetsRequest
-	168, // 304: rafiki.v1.Control.GetPreset:input_type -> rafiki.v1.GetPresetRequest
-	170, // 305: rafiki.v1.Control.PutPreset:input_type -> rafiki.v1.PutPresetRequest
-	172, // 306: rafiki.v1.Control.DeletePreset:input_type -> rafiki.v1.DeletePresetRequest
-	175, // 307: rafiki.v1.Control.Recall:input_type -> rafiki.v1.RecallRequest
-	177, // 308: rafiki.v1.Control.RecallContext:input_type -> rafiki.v1.RecallContextRequest
-	180, // 309: rafiki.v1.Control.GetMemory:input_type -> rafiki.v1.GetMemoryRequest
-	192, // 310: rafiki.v1.Control.MemoryTree:input_type -> rafiki.v1.MemoryTreeRequest
-	185, // 311: rafiki.v1.Control.RenderMemory:input_type -> rafiki.v1.RenderMemoryRequest
-	217, // 312: rafiki.v1.Control.ListPendingMemories:input_type -> rafiki.v1.ListPendingMemoriesRequest
-	219, // 313: rafiki.v1.Control.ApproveMemory:input_type -> rafiki.v1.ApproveMemoryRequest
-	220, // 314: rafiki.v1.Control.RejectMemory:input_type -> rafiki.v1.RejectMemoryRequest
-	223, // 315: rafiki.v1.Control.PutProjectIdentity:input_type -> rafiki.v1.PutProjectIdentityRequest
-	226, // 316: rafiki.v1.Control.ListMemoryTrash:input_type -> rafiki.v1.ListMemoryTrashRequest
-	228, // 317: rafiki.v1.Control.RestoreMemory:input_type -> rafiki.v1.RestoreMemoryRequest
-	230, // 318: rafiki.v1.Control.MoveMemoryTree:input_type -> rafiki.v1.MoveMemoryTreeRequest
-	194, // 319: rafiki.v1.Control.WatchTree:input_type -> rafiki.v1.WatchTreeRequest
-	196, // 320: rafiki.v1.Control.PutMemory:input_type -> rafiki.v1.PutMemoryRequest
-	198, // 321: rafiki.v1.Control.DeleteMemory:input_type -> rafiki.v1.DeleteMemoryRequest
-	200, // 322: rafiki.v1.Control.EditMemory:input_type -> rafiki.v1.EditMemoryRequest
-	202, // 323: rafiki.v1.Control.AppendMemory:input_type -> rafiki.v1.AppendMemoryRequest
-	204, // 324: rafiki.v1.Control.VerifyMemory:input_type -> rafiki.v1.VerifyMemoryRequest
-	206, // 325: rafiki.v1.Control.MemoryPaths:input_type -> rafiki.v1.MemoryPathsRequest
-	208, // 326: rafiki.v1.Control.MoveMemory:input_type -> rafiki.v1.MoveMemoryRequest
-	210, // 327: rafiki.v1.Control.CopyMemory:input_type -> rafiki.v1.CopyMemoryRequest
-	212, // 328: rafiki.v1.Control.DeleteMemoryTree:input_type -> rafiki.v1.DeleteMemoryTreeRequest
-	214, // 329: rafiki.v1.Control.DeleteMemories:input_type -> rafiki.v1.DeleteMemoriesRequest
-	234, // 330: rafiki.v1.Control.RecallBackfill:input_type -> rafiki.v1.RecallBackfillRequest
-	236, // 331: rafiki.v1.Control.RecallStatus:input_type -> rafiki.v1.RecallStatusRequest
-	79,  // 332: rafiki.v1.Control.ConversationSearch:input_type -> rafiki.v1.ConversationSearchRequest
-	82,  // 333: rafiki.v1.Control.ListConversations:input_type -> rafiki.v1.ListConversationsRequest
-	85,  // 334: rafiki.v1.Control.ConversationExport:input_type -> rafiki.v1.ConversationExportRequest
-	88,  // 335: rafiki.v1.Control.ConversationQuery:input_type -> rafiki.v1.ConversationQueryRequest
-	93,  // 336: rafiki.v1.Control.ConversationReview:input_type -> rafiki.v1.ConversationReviewRequest
-	96,  // 337: rafiki.v1.Control.ConversationFindings:input_type -> rafiki.v1.ConversationFindingsRequest
-	107, // 338: rafiki.v1.Control.DarajaLaunch:input_type -> rafiki.v1.DarajaLaunchRequest
-	109, // 339: rafiki.v1.Control.DarajaSend:input_type -> rafiki.v1.DarajaSendRequest
-	111, // 340: rafiki.v1.Control.DarajaWatch:input_type -> rafiki.v1.DarajaWatchRequest
-	239, // 341: rafiki.v1.Control.ListProviderBans:input_type -> rafiki.v1.ListProviderBansRequest
-	241, // 342: rafiki.v1.Control.BanProvider:input_type -> rafiki.v1.BanProviderRequest
-	243, // 343: rafiki.v1.Control.UnbanProvider:input_type -> rafiki.v1.UnbanProviderRequest
-	246, // 344: rafiki.v1.Control.ListRoutes:input_type -> rafiki.v1.ListRoutesRequest
-	248, // 345: rafiki.v1.Control.SetRoute:input_type -> rafiki.v1.SetRouteRequest
-	250, // 346: rafiki.v1.Control.DeleteRoute:input_type -> rafiki.v1.DeleteRouteRequest
-	253, // 347: rafiki.v1.Control.ListModelAliases:input_type -> rafiki.v1.ListModelAliasesRequest
-	255, // 348: rafiki.v1.Control.PutModelAlias:input_type -> rafiki.v1.PutModelAliasRequest
-	257, // 349: rafiki.v1.Control.DeleteModelAlias:input_type -> rafiki.v1.DeleteModelAliasRequest
-	26,  // 350: rafiki.v1.Control.Report:input_type -> rafiki.v1.ReportRequest
-	28,  // 351: rafiki.v1.Control.Receive:input_type -> rafiki.v1.ReceiveRequest
-	30,  // 352: rafiki.v1.Control.SetResult:input_type -> rafiki.v1.SetResultRequest
-	259, // 353: rafiki.v1.Control.Resume:input_type -> rafiki.v1.ResumeRequest
-	261, // 354: rafiki.v1.Control.CloseAllExited:input_type -> rafiki.v1.CloseAllExitedRequest
-	263, // 355: rafiki.v1.Control.SetLabels:input_type -> rafiki.v1.SetLabelsRequest
-	265, // 356: rafiki.v1.Control.Status:input_type -> rafiki.v1.StatusRequest
-	267, // 357: rafiki.v1.Control.Search:input_type -> rafiki.v1.SearchRequest
-	269, // 358: rafiki.v1.Control.ShutdownDaemon:input_type -> rafiki.v1.ShutdownDaemonRequest
-	271, // 359: rafiki.v1.Control.ModelInfo:input_type -> rafiki.v1.ModelInfoRequest
-	121, // 360: rafiki.v1.Control.CreateSandbox:input_type -> rafiki.v1.CreateSandboxRequest
-	128, // 361: rafiki.v1.Control.SyncPath:input_type -> rafiki.v1.SyncPathRequest
-	130, // 362: rafiki.v1.Control.SyncRepo:input_type -> rafiki.v1.SyncRepoRequest
-	123, // 363: rafiki.v1.Control.ListSandboxes:input_type -> rafiki.v1.ListSandboxesRequest
-	125, // 364: rafiki.v1.Control.RemoveSandbox:input_type -> rafiki.v1.RemoveSandboxRequest
-	273, // 365: rafiki.v1.Control.ModelRoutes:input_type -> rafiki.v1.ModelRoutesRequest
-	276, // 366: rafiki.v1.Control.ConversationStats:input_type -> rafiki.v1.ConversationStatsRequest
-	278, // 367: rafiki.v1.Control.EnrollExecutor:input_type -> rafiki.v1.EnrollExecutorRequest
-	280, // 368: rafiki.v1.Control.CreateExecutor:input_type -> rafiki.v1.CreateExecutorRequest
-	282, // 369: rafiki.v1.Control.LabelExecutor:input_type -> rafiki.v1.LabelExecutorRequest
-	284, // 370: rafiki.v1.Control.DisableExecutor:input_type -> rafiki.v1.DisableExecutorRequest
-	286, // 371: rafiki.v1.Control.EnableExecutor:input_type -> rafiki.v1.EnableExecutorRequest
-	288, // 372: rafiki.v1.Control.DeleteExecutor:input_type -> rafiki.v1.DeleteExecutorRequest
-	290, // 373: rafiki.v1.Control.ExecutorSession:input_type -> rafiki.v1.ExecutorSessionRequest
-	293, // 374: rafiki.v1.Control.CreateUser:input_type -> rafiki.v1.CreateUserRequest
-	295, // 375: rafiki.v1.Control.ListUsers:input_type -> rafiki.v1.ListUsersRequest
-	298, // 376: rafiki.v1.Control.RemoveUser:input_type -> rafiki.v1.RemoveUserRequest
-	300, // 377: rafiki.v1.Control.UpdateUser:input_type -> rafiki.v1.UpdateUserRequest
-	303, // 378: rafiki.v1.Control.MintToken:input_type -> rafiki.v1.MintTokenRequest
-	305, // 379: rafiki.v1.Control.ListTokens:input_type -> rafiki.v1.ListTokensRequest
-	307, // 380: rafiki.v1.Control.RevokeToken:input_type -> rafiki.v1.RevokeTokenRequest
-	309, // 381: rafiki.v1.Control.BeginProviderLogin:input_type -> rafiki.v1.BeginProviderLoginRequest
-	311, // 382: rafiki.v1.Control.CompleteProviderLogin:input_type -> rafiki.v1.CompleteProviderLoginRequest
-	313, // 383: rafiki.v1.Control.DeleteProviderCredential:input_type -> rafiki.v1.DeleteProviderCredentialRequest
-	315, // 384: rafiki.v1.Control.BeginMcpLogin:input_type -> rafiki.v1.BeginMcpLoginRequest
-	317, // 385: rafiki.v1.Control.CompleteMcpLogin:input_type -> rafiki.v1.CompleteMcpLoginRequest
-	319, // 386: rafiki.v1.Control.DeleteMcpCredential:input_type -> rafiki.v1.DeleteMcpCredentialRequest
-	325, // 387: rafiki.v1.Control.GetStreams:input_type -> rafiki.v1.GetStreamsRequest
-	327, // 388: rafiki.v1.Control.SendFrame:input_type -> rafiki.v1.SendFrameRequest
-	330, // 389: rafiki.v1.Control.Tag:input_type -> rafiki.v1.TagRequest
-	332, // 390: rafiki.v1.Control.Untag:input_type -> rafiki.v1.UntagRequest
-	334, // 391: rafiki.v1.Control.ListTags:input_type -> rafiki.v1.ListTagsRequest
-	101, // 392: rafiki.v1.Control.InstallExecutor:input_type -> rafiki.v1.InstallExecutorRequest
-	103, // 393: rafiki.v1.Control.UninstallExecutor:input_type -> rafiki.v1.UninstallExecutorRequest
-	336, // 394: rafiki.v1.Control.SetTaskContent:input_type -> rafiki.v1.SetTaskContentRequest
-	196, // 395: rafiki.v1.Control.PutMemoryGuarded:input_type -> rafiki.v1.PutMemoryRequest
-	340, // 396: rafiki.v1.Control.PutSecretDefinition:input_type -> rafiki.v1.PutSecretDefinitionRequest
-	342, // 397: rafiki.v1.Control.DeleteSecretDefinition:input_type -> rafiki.v1.DeleteSecretDefinitionRequest
-	344, // 398: rafiki.v1.Control.ListSecretDefinitions:input_type -> rafiki.v1.ListSecretDefinitionsRequest
-	346, // 399: rafiki.v1.Control.PutSecretValue:input_type -> rafiki.v1.PutSecretValueRequest
-	321, // 400: rafiki.v1.Login.BeginLogin:input_type -> rafiki.v1.BeginLoginRequest
-	323, // 401: rafiki.v1.Login.CompleteLogin:input_type -> rafiki.v1.CompleteLoginRequest
-	15,  // 402: rafiki.v1.Control.GetHistory:output_type -> rafiki.v1.GetHistoryResponse
-	379, // 403: rafiki.v1.Control.StreamEvents:output_type -> rafiki.v1.Event
-	25,  // 404: rafiki.v1.Control.Send:output_type -> rafiki.v1.SendResponse
-	34,  // 405: rafiki.v1.Control.ListChildren:output_type -> rafiki.v1.ListChildrenResponse
-	36,  // 406: rafiki.v1.Control.GetChild:output_type -> rafiki.v1.GetChildResponse
-	39,  // 407: rafiki.v1.Control.Spawn:output_type -> rafiki.v1.SpawnResponse
-	41,  // 408: rafiki.v1.Control.Kill:output_type -> rafiki.v1.KillResponse
-	43,  // 409: rafiki.v1.Control.Close:output_type -> rafiki.v1.CloseResponse
-	45,  // 410: rafiki.v1.Control.SetBudget:output_type -> rafiki.v1.SetBudgetResponse
-	47,  // 411: rafiki.v1.Control.Rename:output_type -> rafiki.v1.RenameResponse
-	49,  // 412: rafiki.v1.Control.Notify:output_type -> rafiki.v1.NotifyResponse
-	51,  // 413: rafiki.v1.Control.SetRouting:output_type -> rafiki.v1.SetRoutingResponse
-	54,  // 414: rafiki.v1.Control.ListTasks:output_type -> rafiki.v1.ListTasksResponse
-	59,  // 415: rafiki.v1.Control.AddTasks:output_type -> rafiki.v1.AddTasksResponse
-	61,  // 416: rafiki.v1.Control.UpdateTasks:output_type -> rafiki.v1.UpdateTasksResponse
-	63,  // 417: rafiki.v1.Control.DropTask:output_type -> rafiki.v1.DropTaskResponse
-	65,  // 418: rafiki.v1.Control.ClaimTask:output_type -> rafiki.v1.ClaimTaskResponse
-	67,  // 419: rafiki.v1.Control.ReleaseTask:output_type -> rafiki.v1.ReleaseTaskResponse
-	69,  // 420: rafiki.v1.Control.SetTaskBlockedBy:output_type -> rafiki.v1.SetTaskBlockedByResponse
-	71,  // 421: rafiki.v1.Control.SetTaskName:output_type -> rafiki.v1.SetTaskNameResponse
-	73,  // 422: rafiki.v1.Control.TaskFrontier:output_type -> rafiki.v1.TaskFrontierResponse
-	75,  // 423: rafiki.v1.Control.ListLedgers:output_type -> rafiki.v1.ListLedgersResponse
-	78,  // 424: rafiki.v1.Control.ListModels:output_type -> rafiki.v1.ListModelsResponse
-	106, // 425: rafiki.v1.Control.ListExecutors:output_type -> rafiki.v1.ListExecutorsResponse
-	117, // 426: rafiki.v1.Control.GetRateLimitStatus:output_type -> rafiki.v1.GetRateLimitStatusResponse
-	135, // 427: rafiki.v1.Control.ListSkills:output_type -> rafiki.v1.ListSkillsResponse
-	137, // 428: rafiki.v1.Control.GetSkill:output_type -> rafiki.v1.GetSkillResponse
-	139, // 429: rafiki.v1.Control.DeleteSkill:output_type -> rafiki.v1.DeleteSkillResponse
-	141, // 430: rafiki.v1.Control.SetSkillEnabled:output_type -> rafiki.v1.SetSkillEnabledResponse
-	144, // 431: rafiki.v1.Control.ListPymodules:output_type -> rafiki.v1.ListPymodulesResponse
-	146, // 432: rafiki.v1.Control.GetPymodule:output_type -> rafiki.v1.GetPymoduleResponse
-	148, // 433: rafiki.v1.Control.PutPymodule:output_type -> rafiki.v1.PutPymoduleResponse
-	150, // 434: rafiki.v1.Control.DeletePymodule:output_type -> rafiki.v1.DeletePymoduleResponse
-	153, // 435: rafiki.v1.Control.AddRepo:output_type -> rafiki.v1.AddRepoResponse
-	155, // 436: rafiki.v1.Control.ListRepos:output_type -> rafiki.v1.ListReposResponse
-	161, // 437: rafiki.v1.Control.RefreshRepo:output_type -> rafiki.v1.RefreshRepoResponse
-	158, // 438: rafiki.v1.Control.SetRepo:output_type -> rafiki.v1.SetRepoResponse
-	163, // 439: rafiki.v1.Control.RemoveRepo:output_type -> rafiki.v1.RemoveRepoResponse
-	167, // 440: rafiki.v1.Control.ListPresets:output_type -> rafiki.v1.ListPresetsResponse
-	169, // 441: rafiki.v1.Control.GetPreset:output_type -> rafiki.v1.GetPresetResponse
-	171, // 442: rafiki.v1.Control.PutPreset:output_type -> rafiki.v1.PutPresetResponse
-	173, // 443: rafiki.v1.Control.DeletePreset:output_type -> rafiki.v1.DeletePresetResponse
-	176, // 444: rafiki.v1.Control.Recall:output_type -> rafiki.v1.RecallResponse
-	178, // 445: rafiki.v1.Control.RecallContext:output_type -> rafiki.v1.RecallContextResponse
-	181, // 446: rafiki.v1.Control.GetMemory:output_type -> rafiki.v1.GetMemoryResponse
-	193, // 447: rafiki.v1.Control.MemoryTree:output_type -> rafiki.v1.MemoryTreeResponse
-	189, // 448: rafiki.v1.Control.RenderMemory:output_type -> rafiki.v1.RenderMemoryResponse
-	218, // 449: rafiki.v1.Control.ListPendingMemories:output_type -> rafiki.v1.ListPendingMemoriesResponse
-	221, // 450: rafiki.v1.Control.ApproveMemory:output_type -> rafiki.v1.ApproveMemoryResponse
-	222, // 451: rafiki.v1.Control.RejectMemory:output_type -> rafiki.v1.RejectMemoryResponse
-	224, // 452: rafiki.v1.Control.PutProjectIdentity:output_type -> rafiki.v1.PutProjectIdentityResponse
-	227, // 453: rafiki.v1.Control.ListMemoryTrash:output_type -> rafiki.v1.ListMemoryTrashResponse
-	229, // 454: rafiki.v1.Control.RestoreMemory:output_type -> rafiki.v1.RestoreMemoryResponse
-	231, // 455: rafiki.v1.Control.MoveMemoryTree:output_type -> rafiki.v1.MoveMemoryTreeResponse
-	195, // 456: rafiki.v1.Control.WatchTree:output_type -> rafiki.v1.TreeChange
-	197, // 457: rafiki.v1.Control.PutMemory:output_type -> rafiki.v1.PutMemoryResponse
-	199, // 458: rafiki.v1.Control.DeleteMemory:output_type -> rafiki.v1.DeleteMemoryResponse
-	201, // 459: rafiki.v1.Control.EditMemory:output_type -> rafiki.v1.EditMemoryResponse
-	203, // 460: rafiki.v1.Control.AppendMemory:output_type -> rafiki.v1.AppendMemoryResponse
-	205, // 461: rafiki.v1.Control.VerifyMemory:output_type -> rafiki.v1.VerifyMemoryResponse
-	207, // 462: rafiki.v1.Control.MemoryPaths:output_type -> rafiki.v1.MemoryPathsResponse
-	209, // 463: rafiki.v1.Control.MoveMemory:output_type -> rafiki.v1.MoveMemoryResponse
-	211, // 464: rafiki.v1.Control.CopyMemory:output_type -> rafiki.v1.CopyMemoryResponse
-	213, // 465: rafiki.v1.Control.DeleteMemoryTree:output_type -> rafiki.v1.DeleteMemoryTreeResponse
-	215, // 466: rafiki.v1.Control.DeleteMemories:output_type -> rafiki.v1.DeleteMemoriesResponse
-	235, // 467: rafiki.v1.Control.RecallBackfill:output_type -> rafiki.v1.RecallBackfillResponse
-	237, // 468: rafiki.v1.Control.RecallStatus:output_type -> rafiki.v1.RecallStatusResponse
-	81,  // 469: rafiki.v1.Control.ConversationSearch:output_type -> rafiki.v1.ConversationSearchResponse
-	84,  // 470: rafiki.v1.Control.ListConversations:output_type -> rafiki.v1.ListConversationsResponse
-	87,  // 471: rafiki.v1.Control.ConversationExport:output_type -> rafiki.v1.ConversationExportResponse
-	92,  // 472: rafiki.v1.Control.ConversationQuery:output_type -> rafiki.v1.ConversationQueryResponse
-	95,  // 473: rafiki.v1.Control.ConversationReview:output_type -> rafiki.v1.ConversationReviewResponse
-	99,  // 474: rafiki.v1.Control.ConversationFindings:output_type -> rafiki.v1.ConversationFindingsResponse
-	108, // 475: rafiki.v1.Control.DarajaLaunch:output_type -> rafiki.v1.DarajaLaunchResponse
-	110, // 476: rafiki.v1.Control.DarajaSend:output_type -> rafiki.v1.DarajaSendResponse
-	112, // 477: rafiki.v1.Control.DarajaWatch:output_type -> rafiki.v1.DarajaWatchResponse
-	240, // 478: rafiki.v1.Control.ListProviderBans:output_type -> rafiki.v1.ListProviderBansResponse
-	242, // 479: rafiki.v1.Control.BanProvider:output_type -> rafiki.v1.BanProviderResponse
-	244, // 480: rafiki.v1.Control.UnbanProvider:output_type -> rafiki.v1.UnbanProviderResponse
-	247, // 481: rafiki.v1.Control.ListRoutes:output_type -> rafiki.v1.ListRoutesResponse
-	249, // 482: rafiki.v1.Control.SetRoute:output_type -> rafiki.v1.SetRouteResponse
-	251, // 483: rafiki.v1.Control.DeleteRoute:output_type -> rafiki.v1.DeleteRouteResponse
-	254, // 484: rafiki.v1.Control.ListModelAliases:output_type -> rafiki.v1.ListModelAliasesResponse
-	256, // 485: rafiki.v1.Control.PutModelAlias:output_type -> rafiki.v1.PutModelAliasResponse
-	258, // 486: rafiki.v1.Control.DeleteModelAlias:output_type -> rafiki.v1.DeleteModelAliasResponse
-	27,  // 487: rafiki.v1.Control.Report:output_type -> rafiki.v1.ReportResponse
-	29,  // 488: rafiki.v1.Control.Receive:output_type -> rafiki.v1.ScriptMessage
-	31,  // 489: rafiki.v1.Control.SetResult:output_type -> rafiki.v1.SetResultResponse
-	260, // 490: rafiki.v1.Control.Resume:output_type -> rafiki.v1.ResumeResponse
-	262, // 491: rafiki.v1.Control.CloseAllExited:output_type -> rafiki.v1.CloseAllExitedResponse
-	264, // 492: rafiki.v1.Control.SetLabels:output_type -> rafiki.v1.SetLabelsResponse
-	266, // 493: rafiki.v1.Control.Status:output_type -> rafiki.v1.StatusResponse
-	268, // 494: rafiki.v1.Control.Search:output_type -> rafiki.v1.SearchResponse
-	270, // 495: rafiki.v1.Control.ShutdownDaemon:output_type -> rafiki.v1.ShutdownDaemonResponse
-	272, // 496: rafiki.v1.Control.ModelInfo:output_type -> rafiki.v1.ModelInfoResponse
-	122, // 497: rafiki.v1.Control.CreateSandbox:output_type -> rafiki.v1.CreateSandboxResponse
-	129, // 498: rafiki.v1.Control.SyncPath:output_type -> rafiki.v1.SyncPathResponse
-	131, // 499: rafiki.v1.Control.SyncRepo:output_type -> rafiki.v1.SyncRepoResponse
-	124, // 500: rafiki.v1.Control.ListSandboxes:output_type -> rafiki.v1.ListSandboxesResponse
-	126, // 501: rafiki.v1.Control.RemoveSandbox:output_type -> rafiki.v1.RemoveSandboxResponse
-	275, // 502: rafiki.v1.Control.ModelRoutes:output_type -> rafiki.v1.ModelRoutesResponse
-	277, // 503: rafiki.v1.Control.ConversationStats:output_type -> rafiki.v1.ConversationStatsResponse
-	279, // 504: rafiki.v1.Control.EnrollExecutor:output_type -> rafiki.v1.EnrollExecutorResponse
-	281, // 505: rafiki.v1.Control.CreateExecutor:output_type -> rafiki.v1.CreateExecutorResponse
-	283, // 506: rafiki.v1.Control.LabelExecutor:output_type -> rafiki.v1.LabelExecutorResponse
-	285, // 507: rafiki.v1.Control.DisableExecutor:output_type -> rafiki.v1.DisableExecutorResponse
-	287, // 508: rafiki.v1.Control.EnableExecutor:output_type -> rafiki.v1.EnableExecutorResponse
-	289, // 509: rafiki.v1.Control.DeleteExecutor:output_type -> rafiki.v1.DeleteExecutorResponse
-	291, // 510: rafiki.v1.Control.ExecutorSession:output_type -> rafiki.v1.ExecutorSessionEvent
-	294, // 511: rafiki.v1.Control.CreateUser:output_type -> rafiki.v1.CreateUserResponse
-	296, // 512: rafiki.v1.Control.ListUsers:output_type -> rafiki.v1.ListUsersResponse
-	299, // 513: rafiki.v1.Control.RemoveUser:output_type -> rafiki.v1.RemoveUserResponse
-	301, // 514: rafiki.v1.Control.UpdateUser:output_type -> rafiki.v1.UpdateUserResponse
-	304, // 515: rafiki.v1.Control.MintToken:output_type -> rafiki.v1.MintTokenResponse
-	306, // 516: rafiki.v1.Control.ListTokens:output_type -> rafiki.v1.ListTokensResponse
-	308, // 517: rafiki.v1.Control.RevokeToken:output_type -> rafiki.v1.RevokeTokenResponse
-	310, // 518: rafiki.v1.Control.BeginProviderLogin:output_type -> rafiki.v1.BeginProviderLoginResponse
-	312, // 519: rafiki.v1.Control.CompleteProviderLogin:output_type -> rafiki.v1.CompleteProviderLoginResponse
-	314, // 520: rafiki.v1.Control.DeleteProviderCredential:output_type -> rafiki.v1.DeleteProviderCredentialResponse
-	316, // 521: rafiki.v1.Control.BeginMcpLogin:output_type -> rafiki.v1.BeginMcpLoginResponse
-	318, // 522: rafiki.v1.Control.CompleteMcpLogin:output_type -> rafiki.v1.CompleteMcpLoginResponse
-	320, // 523: rafiki.v1.Control.DeleteMcpCredential:output_type -> rafiki.v1.DeleteMcpCredentialResponse
-	326, // 524: rafiki.v1.Control.GetStreams:output_type -> rafiki.v1.GetStreamsResponse
-	328, // 525: rafiki.v1.Control.SendFrame:output_type -> rafiki.v1.SendFrameResponse
-	331, // 526: rafiki.v1.Control.Tag:output_type -> rafiki.v1.TagResponse
-	333, // 527: rafiki.v1.Control.Untag:output_type -> rafiki.v1.UntagResponse
-	335, // 528: rafiki.v1.Control.ListTags:output_type -> rafiki.v1.ListTagsResponse
-	102, // 529: rafiki.v1.Control.InstallExecutor:output_type -> rafiki.v1.InstallExecutorResponse
-	104, // 530: rafiki.v1.Control.UninstallExecutor:output_type -> rafiki.v1.UninstallExecutorResponse
-	337, // 531: rafiki.v1.Control.SetTaskContent:output_type -> rafiki.v1.SetTaskContentResponse
-	197, // 532: rafiki.v1.Control.PutMemoryGuarded:output_type -> rafiki.v1.PutMemoryResponse
-	341, // 533: rafiki.v1.Control.PutSecretDefinition:output_type -> rafiki.v1.PutSecretDefinitionResponse
-	343, // 534: rafiki.v1.Control.DeleteSecretDefinition:output_type -> rafiki.v1.DeleteSecretDefinitionResponse
-	345, // 535: rafiki.v1.Control.ListSecretDefinitions:output_type -> rafiki.v1.ListSecretDefinitionsResponse
-	347, // 536: rafiki.v1.Control.PutSecretValue:output_type -> rafiki.v1.PutSecretValueResponse
-	322, // 537: rafiki.v1.Login.BeginLogin:output_type -> rafiki.v1.BeginLoginResponse
-	324, // 538: rafiki.v1.Login.CompleteLogin:output_type -> rafiki.v1.CompleteLoginResponse
-	402, // [402:539] is the sub-list for method output_type
-	265, // [265:402] is the sub-list for method input_type
-	265, // [265:265] is the sub-list for extension type_name
-	265, // [265:265] is the sub-list for extension extendee
-	0,   // [0:265] is the sub-list for field type_name
+	349, // 260: rafiki.v1.ImportSecretDefinitionsResponse.skipped:type_name -> rafiki.v1.ImportSkipped
+	1,   // 261: rafiki.v1.ScriptMessage.Text.mode:type_name -> rafiki.v1.SendMode
+	386, // 262: rafiki.v1.ScriptMessage.Text.attachments:type_name -> rafiki.v1.ImageBlock
+	381, // 263: rafiki.v1.SearchRequest.SearchSessionFilter.since:type_name -> google.protobuf.Timestamp
+	376, // 264: rafiki.v1.SearchRequest.SearchSessionFilter.labels:type_name -> rafiki.v1.SearchRequest.SearchSessionFilter.LabelsEntry
+	381, // 265: rafiki.v1.SearchResponse.SearchHit.timestamp:type_name -> google.protobuf.Timestamp
+	14,  // 266: rafiki.v1.Control.GetHistory:input_type -> rafiki.v1.GetHistoryRequest
+	18,  // 267: rafiki.v1.Control.StreamEvents:input_type -> rafiki.v1.StreamEventsRequest
+	24,  // 268: rafiki.v1.Control.Send:input_type -> rafiki.v1.SendRequest
+	33,  // 269: rafiki.v1.Control.ListChildren:input_type -> rafiki.v1.ListChildrenRequest
+	35,  // 270: rafiki.v1.Control.GetChild:input_type -> rafiki.v1.GetChildRequest
+	38,  // 271: rafiki.v1.Control.Spawn:input_type -> rafiki.v1.SpawnRequest
+	40,  // 272: rafiki.v1.Control.Kill:input_type -> rafiki.v1.KillRequest
+	42,  // 273: rafiki.v1.Control.Close:input_type -> rafiki.v1.CloseRequest
+	44,  // 274: rafiki.v1.Control.SetBudget:input_type -> rafiki.v1.SetBudgetRequest
+	46,  // 275: rafiki.v1.Control.Rename:input_type -> rafiki.v1.RenameRequest
+	48,  // 276: rafiki.v1.Control.Notify:input_type -> rafiki.v1.NotifyRequest
+	50,  // 277: rafiki.v1.Control.SetRouting:input_type -> rafiki.v1.SetRoutingRequest
+	53,  // 278: rafiki.v1.Control.ListTasks:input_type -> rafiki.v1.ListTasksRequest
+	58,  // 279: rafiki.v1.Control.AddTasks:input_type -> rafiki.v1.AddTasksRequest
+	60,  // 280: rafiki.v1.Control.UpdateTasks:input_type -> rafiki.v1.UpdateTasksRequest
+	62,  // 281: rafiki.v1.Control.DropTask:input_type -> rafiki.v1.DropTaskRequest
+	64,  // 282: rafiki.v1.Control.ClaimTask:input_type -> rafiki.v1.ClaimTaskRequest
+	66,  // 283: rafiki.v1.Control.ReleaseTask:input_type -> rafiki.v1.ReleaseTaskRequest
+	68,  // 284: rafiki.v1.Control.SetTaskBlockedBy:input_type -> rafiki.v1.SetTaskBlockedByRequest
+	70,  // 285: rafiki.v1.Control.SetTaskName:input_type -> rafiki.v1.SetTaskNameRequest
+	72,  // 286: rafiki.v1.Control.TaskFrontier:input_type -> rafiki.v1.TaskFrontierRequest
+	74,  // 287: rafiki.v1.Control.ListLedgers:input_type -> rafiki.v1.ListLedgersRequest
+	77,  // 288: rafiki.v1.Control.ListModels:input_type -> rafiki.v1.ListModelsRequest
+	105, // 289: rafiki.v1.Control.ListExecutors:input_type -> rafiki.v1.ListExecutorsRequest
+	116, // 290: rafiki.v1.Control.GetRateLimitStatus:input_type -> rafiki.v1.GetRateLimitStatusRequest
+	134, // 291: rafiki.v1.Control.ListSkills:input_type -> rafiki.v1.ListSkillsRequest
+	136, // 292: rafiki.v1.Control.GetSkill:input_type -> rafiki.v1.GetSkillRequest
+	138, // 293: rafiki.v1.Control.DeleteSkill:input_type -> rafiki.v1.DeleteSkillRequest
+	140, // 294: rafiki.v1.Control.SetSkillEnabled:input_type -> rafiki.v1.SetSkillEnabledRequest
+	143, // 295: rafiki.v1.Control.ListPymodules:input_type -> rafiki.v1.ListPymodulesRequest
+	145, // 296: rafiki.v1.Control.GetPymodule:input_type -> rafiki.v1.GetPymoduleRequest
+	147, // 297: rafiki.v1.Control.PutPymodule:input_type -> rafiki.v1.PutPymoduleRequest
+	149, // 298: rafiki.v1.Control.DeletePymodule:input_type -> rafiki.v1.DeletePymoduleRequest
+	152, // 299: rafiki.v1.Control.AddRepo:input_type -> rafiki.v1.AddRepoRequest
+	154, // 300: rafiki.v1.Control.ListRepos:input_type -> rafiki.v1.ListReposRequest
+	156, // 301: rafiki.v1.Control.RefreshRepo:input_type -> rafiki.v1.RefreshRepoRequest
+	157, // 302: rafiki.v1.Control.SetRepo:input_type -> rafiki.v1.SetRepoRequest
+	162, // 303: rafiki.v1.Control.RemoveRepo:input_type -> rafiki.v1.RemoveRepoRequest
+	166, // 304: rafiki.v1.Control.ListPresets:input_type -> rafiki.v1.ListPresetsRequest
+	168, // 305: rafiki.v1.Control.GetPreset:input_type -> rafiki.v1.GetPresetRequest
+	170, // 306: rafiki.v1.Control.PutPreset:input_type -> rafiki.v1.PutPresetRequest
+	172, // 307: rafiki.v1.Control.DeletePreset:input_type -> rafiki.v1.DeletePresetRequest
+	175, // 308: rafiki.v1.Control.Recall:input_type -> rafiki.v1.RecallRequest
+	177, // 309: rafiki.v1.Control.RecallContext:input_type -> rafiki.v1.RecallContextRequest
+	180, // 310: rafiki.v1.Control.GetMemory:input_type -> rafiki.v1.GetMemoryRequest
+	192, // 311: rafiki.v1.Control.MemoryTree:input_type -> rafiki.v1.MemoryTreeRequest
+	185, // 312: rafiki.v1.Control.RenderMemory:input_type -> rafiki.v1.RenderMemoryRequest
+	217, // 313: rafiki.v1.Control.ListPendingMemories:input_type -> rafiki.v1.ListPendingMemoriesRequest
+	219, // 314: rafiki.v1.Control.ApproveMemory:input_type -> rafiki.v1.ApproveMemoryRequest
+	220, // 315: rafiki.v1.Control.RejectMemory:input_type -> rafiki.v1.RejectMemoryRequest
+	223, // 316: rafiki.v1.Control.PutProjectIdentity:input_type -> rafiki.v1.PutProjectIdentityRequest
+	226, // 317: rafiki.v1.Control.ListMemoryTrash:input_type -> rafiki.v1.ListMemoryTrashRequest
+	228, // 318: rafiki.v1.Control.RestoreMemory:input_type -> rafiki.v1.RestoreMemoryRequest
+	230, // 319: rafiki.v1.Control.MoveMemoryTree:input_type -> rafiki.v1.MoveMemoryTreeRequest
+	194, // 320: rafiki.v1.Control.WatchTree:input_type -> rafiki.v1.WatchTreeRequest
+	196, // 321: rafiki.v1.Control.PutMemory:input_type -> rafiki.v1.PutMemoryRequest
+	198, // 322: rafiki.v1.Control.DeleteMemory:input_type -> rafiki.v1.DeleteMemoryRequest
+	200, // 323: rafiki.v1.Control.EditMemory:input_type -> rafiki.v1.EditMemoryRequest
+	202, // 324: rafiki.v1.Control.AppendMemory:input_type -> rafiki.v1.AppendMemoryRequest
+	204, // 325: rafiki.v1.Control.VerifyMemory:input_type -> rafiki.v1.VerifyMemoryRequest
+	206, // 326: rafiki.v1.Control.MemoryPaths:input_type -> rafiki.v1.MemoryPathsRequest
+	208, // 327: rafiki.v1.Control.MoveMemory:input_type -> rafiki.v1.MoveMemoryRequest
+	210, // 328: rafiki.v1.Control.CopyMemory:input_type -> rafiki.v1.CopyMemoryRequest
+	212, // 329: rafiki.v1.Control.DeleteMemoryTree:input_type -> rafiki.v1.DeleteMemoryTreeRequest
+	214, // 330: rafiki.v1.Control.DeleteMemories:input_type -> rafiki.v1.DeleteMemoriesRequest
+	234, // 331: rafiki.v1.Control.RecallBackfill:input_type -> rafiki.v1.RecallBackfillRequest
+	236, // 332: rafiki.v1.Control.RecallStatus:input_type -> rafiki.v1.RecallStatusRequest
+	79,  // 333: rafiki.v1.Control.ConversationSearch:input_type -> rafiki.v1.ConversationSearchRequest
+	82,  // 334: rafiki.v1.Control.ListConversations:input_type -> rafiki.v1.ListConversationsRequest
+	85,  // 335: rafiki.v1.Control.ConversationExport:input_type -> rafiki.v1.ConversationExportRequest
+	88,  // 336: rafiki.v1.Control.ConversationQuery:input_type -> rafiki.v1.ConversationQueryRequest
+	93,  // 337: rafiki.v1.Control.ConversationReview:input_type -> rafiki.v1.ConversationReviewRequest
+	96,  // 338: rafiki.v1.Control.ConversationFindings:input_type -> rafiki.v1.ConversationFindingsRequest
+	107, // 339: rafiki.v1.Control.DarajaLaunch:input_type -> rafiki.v1.DarajaLaunchRequest
+	109, // 340: rafiki.v1.Control.DarajaSend:input_type -> rafiki.v1.DarajaSendRequest
+	111, // 341: rafiki.v1.Control.DarajaWatch:input_type -> rafiki.v1.DarajaWatchRequest
+	239, // 342: rafiki.v1.Control.ListProviderBans:input_type -> rafiki.v1.ListProviderBansRequest
+	241, // 343: rafiki.v1.Control.BanProvider:input_type -> rafiki.v1.BanProviderRequest
+	243, // 344: rafiki.v1.Control.UnbanProvider:input_type -> rafiki.v1.UnbanProviderRequest
+	246, // 345: rafiki.v1.Control.ListRoutes:input_type -> rafiki.v1.ListRoutesRequest
+	248, // 346: rafiki.v1.Control.SetRoute:input_type -> rafiki.v1.SetRouteRequest
+	250, // 347: rafiki.v1.Control.DeleteRoute:input_type -> rafiki.v1.DeleteRouteRequest
+	253, // 348: rafiki.v1.Control.ListModelAliases:input_type -> rafiki.v1.ListModelAliasesRequest
+	255, // 349: rafiki.v1.Control.PutModelAlias:input_type -> rafiki.v1.PutModelAliasRequest
+	257, // 350: rafiki.v1.Control.DeleteModelAlias:input_type -> rafiki.v1.DeleteModelAliasRequest
+	26,  // 351: rafiki.v1.Control.Report:input_type -> rafiki.v1.ReportRequest
+	28,  // 352: rafiki.v1.Control.Receive:input_type -> rafiki.v1.ReceiveRequest
+	30,  // 353: rafiki.v1.Control.SetResult:input_type -> rafiki.v1.SetResultRequest
+	259, // 354: rafiki.v1.Control.Resume:input_type -> rafiki.v1.ResumeRequest
+	261, // 355: rafiki.v1.Control.CloseAllExited:input_type -> rafiki.v1.CloseAllExitedRequest
+	263, // 356: rafiki.v1.Control.SetLabels:input_type -> rafiki.v1.SetLabelsRequest
+	265, // 357: rafiki.v1.Control.Status:input_type -> rafiki.v1.StatusRequest
+	267, // 358: rafiki.v1.Control.Search:input_type -> rafiki.v1.SearchRequest
+	269, // 359: rafiki.v1.Control.ShutdownDaemon:input_type -> rafiki.v1.ShutdownDaemonRequest
+	271, // 360: rafiki.v1.Control.ModelInfo:input_type -> rafiki.v1.ModelInfoRequest
+	121, // 361: rafiki.v1.Control.CreateSandbox:input_type -> rafiki.v1.CreateSandboxRequest
+	128, // 362: rafiki.v1.Control.SyncPath:input_type -> rafiki.v1.SyncPathRequest
+	130, // 363: rafiki.v1.Control.SyncRepo:input_type -> rafiki.v1.SyncRepoRequest
+	123, // 364: rafiki.v1.Control.ListSandboxes:input_type -> rafiki.v1.ListSandboxesRequest
+	125, // 365: rafiki.v1.Control.RemoveSandbox:input_type -> rafiki.v1.RemoveSandboxRequest
+	273, // 366: rafiki.v1.Control.ModelRoutes:input_type -> rafiki.v1.ModelRoutesRequest
+	276, // 367: rafiki.v1.Control.ConversationStats:input_type -> rafiki.v1.ConversationStatsRequest
+	278, // 368: rafiki.v1.Control.EnrollExecutor:input_type -> rafiki.v1.EnrollExecutorRequest
+	280, // 369: rafiki.v1.Control.CreateExecutor:input_type -> rafiki.v1.CreateExecutorRequest
+	282, // 370: rafiki.v1.Control.LabelExecutor:input_type -> rafiki.v1.LabelExecutorRequest
+	284, // 371: rafiki.v1.Control.DisableExecutor:input_type -> rafiki.v1.DisableExecutorRequest
+	286, // 372: rafiki.v1.Control.EnableExecutor:input_type -> rafiki.v1.EnableExecutorRequest
+	288, // 373: rafiki.v1.Control.DeleteExecutor:input_type -> rafiki.v1.DeleteExecutorRequest
+	290, // 374: rafiki.v1.Control.ExecutorSession:input_type -> rafiki.v1.ExecutorSessionRequest
+	293, // 375: rafiki.v1.Control.CreateUser:input_type -> rafiki.v1.CreateUserRequest
+	295, // 376: rafiki.v1.Control.ListUsers:input_type -> rafiki.v1.ListUsersRequest
+	298, // 377: rafiki.v1.Control.RemoveUser:input_type -> rafiki.v1.RemoveUserRequest
+	300, // 378: rafiki.v1.Control.UpdateUser:input_type -> rafiki.v1.UpdateUserRequest
+	303, // 379: rafiki.v1.Control.MintToken:input_type -> rafiki.v1.MintTokenRequest
+	305, // 380: rafiki.v1.Control.ListTokens:input_type -> rafiki.v1.ListTokensRequest
+	307, // 381: rafiki.v1.Control.RevokeToken:input_type -> rafiki.v1.RevokeTokenRequest
+	309, // 382: rafiki.v1.Control.BeginProviderLogin:input_type -> rafiki.v1.BeginProviderLoginRequest
+	311, // 383: rafiki.v1.Control.CompleteProviderLogin:input_type -> rafiki.v1.CompleteProviderLoginRequest
+	313, // 384: rafiki.v1.Control.DeleteProviderCredential:input_type -> rafiki.v1.DeleteProviderCredentialRequest
+	315, // 385: rafiki.v1.Control.BeginMcpLogin:input_type -> rafiki.v1.BeginMcpLoginRequest
+	317, // 386: rafiki.v1.Control.CompleteMcpLogin:input_type -> rafiki.v1.CompleteMcpLoginRequest
+	319, // 387: rafiki.v1.Control.DeleteMcpCredential:input_type -> rafiki.v1.DeleteMcpCredentialRequest
+	325, // 388: rafiki.v1.Control.GetStreams:input_type -> rafiki.v1.GetStreamsRequest
+	327, // 389: rafiki.v1.Control.SendFrame:input_type -> rafiki.v1.SendFrameRequest
+	330, // 390: rafiki.v1.Control.Tag:input_type -> rafiki.v1.TagRequest
+	332, // 391: rafiki.v1.Control.Untag:input_type -> rafiki.v1.UntagRequest
+	334, // 392: rafiki.v1.Control.ListTags:input_type -> rafiki.v1.ListTagsRequest
+	101, // 393: rafiki.v1.Control.InstallExecutor:input_type -> rafiki.v1.InstallExecutorRequest
+	103, // 394: rafiki.v1.Control.UninstallExecutor:input_type -> rafiki.v1.UninstallExecutorRequest
+	336, // 395: rafiki.v1.Control.SetTaskContent:input_type -> rafiki.v1.SetTaskContentRequest
+	196, // 396: rafiki.v1.Control.PutMemoryGuarded:input_type -> rafiki.v1.PutMemoryRequest
+	340, // 397: rafiki.v1.Control.PutSecretDefinition:input_type -> rafiki.v1.PutSecretDefinitionRequest
+	342, // 398: rafiki.v1.Control.DeleteSecretDefinition:input_type -> rafiki.v1.DeleteSecretDefinitionRequest
+	344, // 399: rafiki.v1.Control.ListSecretDefinitions:input_type -> rafiki.v1.ListSecretDefinitionsRequest
+	346, // 400: rafiki.v1.Control.PutSecretValue:input_type -> rafiki.v1.PutSecretValueRequest
+	348, // 401: rafiki.v1.Control.ImportSecretDefinitions:input_type -> rafiki.v1.ImportSecretDefinitionsRequest
+	321, // 402: rafiki.v1.Login.BeginLogin:input_type -> rafiki.v1.BeginLoginRequest
+	323, // 403: rafiki.v1.Login.CompleteLogin:input_type -> rafiki.v1.CompleteLoginRequest
+	15,  // 404: rafiki.v1.Control.GetHistory:output_type -> rafiki.v1.GetHistoryResponse
+	382, // 405: rafiki.v1.Control.StreamEvents:output_type -> rafiki.v1.Event
+	25,  // 406: rafiki.v1.Control.Send:output_type -> rafiki.v1.SendResponse
+	34,  // 407: rafiki.v1.Control.ListChildren:output_type -> rafiki.v1.ListChildrenResponse
+	36,  // 408: rafiki.v1.Control.GetChild:output_type -> rafiki.v1.GetChildResponse
+	39,  // 409: rafiki.v1.Control.Spawn:output_type -> rafiki.v1.SpawnResponse
+	41,  // 410: rafiki.v1.Control.Kill:output_type -> rafiki.v1.KillResponse
+	43,  // 411: rafiki.v1.Control.Close:output_type -> rafiki.v1.CloseResponse
+	45,  // 412: rafiki.v1.Control.SetBudget:output_type -> rafiki.v1.SetBudgetResponse
+	47,  // 413: rafiki.v1.Control.Rename:output_type -> rafiki.v1.RenameResponse
+	49,  // 414: rafiki.v1.Control.Notify:output_type -> rafiki.v1.NotifyResponse
+	51,  // 415: rafiki.v1.Control.SetRouting:output_type -> rafiki.v1.SetRoutingResponse
+	54,  // 416: rafiki.v1.Control.ListTasks:output_type -> rafiki.v1.ListTasksResponse
+	59,  // 417: rafiki.v1.Control.AddTasks:output_type -> rafiki.v1.AddTasksResponse
+	61,  // 418: rafiki.v1.Control.UpdateTasks:output_type -> rafiki.v1.UpdateTasksResponse
+	63,  // 419: rafiki.v1.Control.DropTask:output_type -> rafiki.v1.DropTaskResponse
+	65,  // 420: rafiki.v1.Control.ClaimTask:output_type -> rafiki.v1.ClaimTaskResponse
+	67,  // 421: rafiki.v1.Control.ReleaseTask:output_type -> rafiki.v1.ReleaseTaskResponse
+	69,  // 422: rafiki.v1.Control.SetTaskBlockedBy:output_type -> rafiki.v1.SetTaskBlockedByResponse
+	71,  // 423: rafiki.v1.Control.SetTaskName:output_type -> rafiki.v1.SetTaskNameResponse
+	73,  // 424: rafiki.v1.Control.TaskFrontier:output_type -> rafiki.v1.TaskFrontierResponse
+	75,  // 425: rafiki.v1.Control.ListLedgers:output_type -> rafiki.v1.ListLedgersResponse
+	78,  // 426: rafiki.v1.Control.ListModels:output_type -> rafiki.v1.ListModelsResponse
+	106, // 427: rafiki.v1.Control.ListExecutors:output_type -> rafiki.v1.ListExecutorsResponse
+	117, // 428: rafiki.v1.Control.GetRateLimitStatus:output_type -> rafiki.v1.GetRateLimitStatusResponse
+	135, // 429: rafiki.v1.Control.ListSkills:output_type -> rafiki.v1.ListSkillsResponse
+	137, // 430: rafiki.v1.Control.GetSkill:output_type -> rafiki.v1.GetSkillResponse
+	139, // 431: rafiki.v1.Control.DeleteSkill:output_type -> rafiki.v1.DeleteSkillResponse
+	141, // 432: rafiki.v1.Control.SetSkillEnabled:output_type -> rafiki.v1.SetSkillEnabledResponse
+	144, // 433: rafiki.v1.Control.ListPymodules:output_type -> rafiki.v1.ListPymodulesResponse
+	146, // 434: rafiki.v1.Control.GetPymodule:output_type -> rafiki.v1.GetPymoduleResponse
+	148, // 435: rafiki.v1.Control.PutPymodule:output_type -> rafiki.v1.PutPymoduleResponse
+	150, // 436: rafiki.v1.Control.DeletePymodule:output_type -> rafiki.v1.DeletePymoduleResponse
+	153, // 437: rafiki.v1.Control.AddRepo:output_type -> rafiki.v1.AddRepoResponse
+	155, // 438: rafiki.v1.Control.ListRepos:output_type -> rafiki.v1.ListReposResponse
+	161, // 439: rafiki.v1.Control.RefreshRepo:output_type -> rafiki.v1.RefreshRepoResponse
+	158, // 440: rafiki.v1.Control.SetRepo:output_type -> rafiki.v1.SetRepoResponse
+	163, // 441: rafiki.v1.Control.RemoveRepo:output_type -> rafiki.v1.RemoveRepoResponse
+	167, // 442: rafiki.v1.Control.ListPresets:output_type -> rafiki.v1.ListPresetsResponse
+	169, // 443: rafiki.v1.Control.GetPreset:output_type -> rafiki.v1.GetPresetResponse
+	171, // 444: rafiki.v1.Control.PutPreset:output_type -> rafiki.v1.PutPresetResponse
+	173, // 445: rafiki.v1.Control.DeletePreset:output_type -> rafiki.v1.DeletePresetResponse
+	176, // 446: rafiki.v1.Control.Recall:output_type -> rafiki.v1.RecallResponse
+	178, // 447: rafiki.v1.Control.RecallContext:output_type -> rafiki.v1.RecallContextResponse
+	181, // 448: rafiki.v1.Control.GetMemory:output_type -> rafiki.v1.GetMemoryResponse
+	193, // 449: rafiki.v1.Control.MemoryTree:output_type -> rafiki.v1.MemoryTreeResponse
+	189, // 450: rafiki.v1.Control.RenderMemory:output_type -> rafiki.v1.RenderMemoryResponse
+	218, // 451: rafiki.v1.Control.ListPendingMemories:output_type -> rafiki.v1.ListPendingMemoriesResponse
+	221, // 452: rafiki.v1.Control.ApproveMemory:output_type -> rafiki.v1.ApproveMemoryResponse
+	222, // 453: rafiki.v1.Control.RejectMemory:output_type -> rafiki.v1.RejectMemoryResponse
+	224, // 454: rafiki.v1.Control.PutProjectIdentity:output_type -> rafiki.v1.PutProjectIdentityResponse
+	227, // 455: rafiki.v1.Control.ListMemoryTrash:output_type -> rafiki.v1.ListMemoryTrashResponse
+	229, // 456: rafiki.v1.Control.RestoreMemory:output_type -> rafiki.v1.RestoreMemoryResponse
+	231, // 457: rafiki.v1.Control.MoveMemoryTree:output_type -> rafiki.v1.MoveMemoryTreeResponse
+	195, // 458: rafiki.v1.Control.WatchTree:output_type -> rafiki.v1.TreeChange
+	197, // 459: rafiki.v1.Control.PutMemory:output_type -> rafiki.v1.PutMemoryResponse
+	199, // 460: rafiki.v1.Control.DeleteMemory:output_type -> rafiki.v1.DeleteMemoryResponse
+	201, // 461: rafiki.v1.Control.EditMemory:output_type -> rafiki.v1.EditMemoryResponse
+	203, // 462: rafiki.v1.Control.AppendMemory:output_type -> rafiki.v1.AppendMemoryResponse
+	205, // 463: rafiki.v1.Control.VerifyMemory:output_type -> rafiki.v1.VerifyMemoryResponse
+	207, // 464: rafiki.v1.Control.MemoryPaths:output_type -> rafiki.v1.MemoryPathsResponse
+	209, // 465: rafiki.v1.Control.MoveMemory:output_type -> rafiki.v1.MoveMemoryResponse
+	211, // 466: rafiki.v1.Control.CopyMemory:output_type -> rafiki.v1.CopyMemoryResponse
+	213, // 467: rafiki.v1.Control.DeleteMemoryTree:output_type -> rafiki.v1.DeleteMemoryTreeResponse
+	215, // 468: rafiki.v1.Control.DeleteMemories:output_type -> rafiki.v1.DeleteMemoriesResponse
+	235, // 469: rafiki.v1.Control.RecallBackfill:output_type -> rafiki.v1.RecallBackfillResponse
+	237, // 470: rafiki.v1.Control.RecallStatus:output_type -> rafiki.v1.RecallStatusResponse
+	81,  // 471: rafiki.v1.Control.ConversationSearch:output_type -> rafiki.v1.ConversationSearchResponse
+	84,  // 472: rafiki.v1.Control.ListConversations:output_type -> rafiki.v1.ListConversationsResponse
+	87,  // 473: rafiki.v1.Control.ConversationExport:output_type -> rafiki.v1.ConversationExportResponse
+	92,  // 474: rafiki.v1.Control.ConversationQuery:output_type -> rafiki.v1.ConversationQueryResponse
+	95,  // 475: rafiki.v1.Control.ConversationReview:output_type -> rafiki.v1.ConversationReviewResponse
+	99,  // 476: rafiki.v1.Control.ConversationFindings:output_type -> rafiki.v1.ConversationFindingsResponse
+	108, // 477: rafiki.v1.Control.DarajaLaunch:output_type -> rafiki.v1.DarajaLaunchResponse
+	110, // 478: rafiki.v1.Control.DarajaSend:output_type -> rafiki.v1.DarajaSendResponse
+	112, // 479: rafiki.v1.Control.DarajaWatch:output_type -> rafiki.v1.DarajaWatchResponse
+	240, // 480: rafiki.v1.Control.ListProviderBans:output_type -> rafiki.v1.ListProviderBansResponse
+	242, // 481: rafiki.v1.Control.BanProvider:output_type -> rafiki.v1.BanProviderResponse
+	244, // 482: rafiki.v1.Control.UnbanProvider:output_type -> rafiki.v1.UnbanProviderResponse
+	247, // 483: rafiki.v1.Control.ListRoutes:output_type -> rafiki.v1.ListRoutesResponse
+	249, // 484: rafiki.v1.Control.SetRoute:output_type -> rafiki.v1.SetRouteResponse
+	251, // 485: rafiki.v1.Control.DeleteRoute:output_type -> rafiki.v1.DeleteRouteResponse
+	254, // 486: rafiki.v1.Control.ListModelAliases:output_type -> rafiki.v1.ListModelAliasesResponse
+	256, // 487: rafiki.v1.Control.PutModelAlias:output_type -> rafiki.v1.PutModelAliasResponse
+	258, // 488: rafiki.v1.Control.DeleteModelAlias:output_type -> rafiki.v1.DeleteModelAliasResponse
+	27,  // 489: rafiki.v1.Control.Report:output_type -> rafiki.v1.ReportResponse
+	29,  // 490: rafiki.v1.Control.Receive:output_type -> rafiki.v1.ScriptMessage
+	31,  // 491: rafiki.v1.Control.SetResult:output_type -> rafiki.v1.SetResultResponse
+	260, // 492: rafiki.v1.Control.Resume:output_type -> rafiki.v1.ResumeResponse
+	262, // 493: rafiki.v1.Control.CloseAllExited:output_type -> rafiki.v1.CloseAllExitedResponse
+	264, // 494: rafiki.v1.Control.SetLabels:output_type -> rafiki.v1.SetLabelsResponse
+	266, // 495: rafiki.v1.Control.Status:output_type -> rafiki.v1.StatusResponse
+	268, // 496: rafiki.v1.Control.Search:output_type -> rafiki.v1.SearchResponse
+	270, // 497: rafiki.v1.Control.ShutdownDaemon:output_type -> rafiki.v1.ShutdownDaemonResponse
+	272, // 498: rafiki.v1.Control.ModelInfo:output_type -> rafiki.v1.ModelInfoResponse
+	122, // 499: rafiki.v1.Control.CreateSandbox:output_type -> rafiki.v1.CreateSandboxResponse
+	129, // 500: rafiki.v1.Control.SyncPath:output_type -> rafiki.v1.SyncPathResponse
+	131, // 501: rafiki.v1.Control.SyncRepo:output_type -> rafiki.v1.SyncRepoResponse
+	124, // 502: rafiki.v1.Control.ListSandboxes:output_type -> rafiki.v1.ListSandboxesResponse
+	126, // 503: rafiki.v1.Control.RemoveSandbox:output_type -> rafiki.v1.RemoveSandboxResponse
+	275, // 504: rafiki.v1.Control.ModelRoutes:output_type -> rafiki.v1.ModelRoutesResponse
+	277, // 505: rafiki.v1.Control.ConversationStats:output_type -> rafiki.v1.ConversationStatsResponse
+	279, // 506: rafiki.v1.Control.EnrollExecutor:output_type -> rafiki.v1.EnrollExecutorResponse
+	281, // 507: rafiki.v1.Control.CreateExecutor:output_type -> rafiki.v1.CreateExecutorResponse
+	283, // 508: rafiki.v1.Control.LabelExecutor:output_type -> rafiki.v1.LabelExecutorResponse
+	285, // 509: rafiki.v1.Control.DisableExecutor:output_type -> rafiki.v1.DisableExecutorResponse
+	287, // 510: rafiki.v1.Control.EnableExecutor:output_type -> rafiki.v1.EnableExecutorResponse
+	289, // 511: rafiki.v1.Control.DeleteExecutor:output_type -> rafiki.v1.DeleteExecutorResponse
+	291, // 512: rafiki.v1.Control.ExecutorSession:output_type -> rafiki.v1.ExecutorSessionEvent
+	294, // 513: rafiki.v1.Control.CreateUser:output_type -> rafiki.v1.CreateUserResponse
+	296, // 514: rafiki.v1.Control.ListUsers:output_type -> rafiki.v1.ListUsersResponse
+	299, // 515: rafiki.v1.Control.RemoveUser:output_type -> rafiki.v1.RemoveUserResponse
+	301, // 516: rafiki.v1.Control.UpdateUser:output_type -> rafiki.v1.UpdateUserResponse
+	304, // 517: rafiki.v1.Control.MintToken:output_type -> rafiki.v1.MintTokenResponse
+	306, // 518: rafiki.v1.Control.ListTokens:output_type -> rafiki.v1.ListTokensResponse
+	308, // 519: rafiki.v1.Control.RevokeToken:output_type -> rafiki.v1.RevokeTokenResponse
+	310, // 520: rafiki.v1.Control.BeginProviderLogin:output_type -> rafiki.v1.BeginProviderLoginResponse
+	312, // 521: rafiki.v1.Control.CompleteProviderLogin:output_type -> rafiki.v1.CompleteProviderLoginResponse
+	314, // 522: rafiki.v1.Control.DeleteProviderCredential:output_type -> rafiki.v1.DeleteProviderCredentialResponse
+	316, // 523: rafiki.v1.Control.BeginMcpLogin:output_type -> rafiki.v1.BeginMcpLoginResponse
+	318, // 524: rafiki.v1.Control.CompleteMcpLogin:output_type -> rafiki.v1.CompleteMcpLoginResponse
+	320, // 525: rafiki.v1.Control.DeleteMcpCredential:output_type -> rafiki.v1.DeleteMcpCredentialResponse
+	326, // 526: rafiki.v1.Control.GetStreams:output_type -> rafiki.v1.GetStreamsResponse
+	328, // 527: rafiki.v1.Control.SendFrame:output_type -> rafiki.v1.SendFrameResponse
+	331, // 528: rafiki.v1.Control.Tag:output_type -> rafiki.v1.TagResponse
+	333, // 529: rafiki.v1.Control.Untag:output_type -> rafiki.v1.UntagResponse
+	335, // 530: rafiki.v1.Control.ListTags:output_type -> rafiki.v1.ListTagsResponse
+	102, // 531: rafiki.v1.Control.InstallExecutor:output_type -> rafiki.v1.InstallExecutorResponse
+	104, // 532: rafiki.v1.Control.UninstallExecutor:output_type -> rafiki.v1.UninstallExecutorResponse
+	337, // 533: rafiki.v1.Control.SetTaskContent:output_type -> rafiki.v1.SetTaskContentResponse
+	197, // 534: rafiki.v1.Control.PutMemoryGuarded:output_type -> rafiki.v1.PutMemoryResponse
+	341, // 535: rafiki.v1.Control.PutSecretDefinition:output_type -> rafiki.v1.PutSecretDefinitionResponse
+	343, // 536: rafiki.v1.Control.DeleteSecretDefinition:output_type -> rafiki.v1.DeleteSecretDefinitionResponse
+	345, // 537: rafiki.v1.Control.ListSecretDefinitions:output_type -> rafiki.v1.ListSecretDefinitionsResponse
+	347, // 538: rafiki.v1.Control.PutSecretValue:output_type -> rafiki.v1.PutSecretValueResponse
+	350, // 539: rafiki.v1.Control.ImportSecretDefinitions:output_type -> rafiki.v1.ImportSecretDefinitionsResponse
+	322, // 540: rafiki.v1.Login.BeginLogin:output_type -> rafiki.v1.BeginLoginResponse
+	324, // 541: rafiki.v1.Login.CompleteLogin:output_type -> rafiki.v1.CompleteLoginResponse
+	404, // [404:542] is the sub-list for method output_type
+	266, // [266:404] is the sub-list for method input_type
+	266, // [266:266] is the sub-list for extension type_name
+	266, // [266:266] is the sub-list for extension extendee
+	0,   // [0:266] is the sub-list for field type_name
 }
 
 func init() { file_rafiki_v1_control_proto_init() }
@@ -26503,7 +26683,7 @@ func file_rafiki_v1_control_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_rafiki_v1_control_proto_rawDesc), len(file_rafiki_v1_control_proto_rawDesc)),
 			NumEnums:      14,
-			NumMessages:   364,
+			NumMessages:   367,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

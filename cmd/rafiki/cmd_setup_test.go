@@ -27,6 +27,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/profile"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/secretbox"
+	"go.graveland.dev/rafiki/pkg/vault"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -39,6 +40,11 @@ const constSetupDSN = "postgres://postgres:secretpw@127.0.0.1:5432/rafiki?sslmod
 // for RAFIKI_SECRETS_KEY: base64 of 32 bytes, the shape setup generates. No test
 // seals anything with it.
 const constSetupSecretsKey = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="
+
+// constSetupVaultSeed is what a fully configured machine's service.env holds for
+// RAFIKI_VAULT_JWT_KEY: base64 of a 32-byte Ed25519 seed. No test signs a JWT
+// with it.
+const constSetupVaultSeed = "Q0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0M="
 
 // ── the fake Control server ──────────────────────────────────────────────────
 
@@ -213,8 +219,10 @@ func newSetupFixture(t *testing.T) *setupFixture {
 	// A key exported in the developer's shell is ADOPTED into service.env (the
 	// daemon's real precedence puts the environment above the file), which would
 	// make every seeded fixture depend on that shell. Empty it: no value is not
-	// an exported value, and t.Setenv restores whatever was there.
+	// an exported value, and t.Setenv restores whatever was there. The Vault
+	// signing seed follows the same rule.
 	t.Setenv(secretbox.EnvKey, "")
+	t.Setenv(vaultJWTKeyEnv, "")
 	// Never let a probe reach a real local Ollama.
 	origOllama := ollamaBaseURL
 	ollamaBaseURL = "http://127.0.0.1:1"
@@ -272,7 +280,11 @@ func newSetupFixture(t *testing.T) *setupFixture {
 	}), "installstate.Save")
 	c.NoError(setDaemonDB(constSetupDSN))
 	c.NoError(setDaemonSetting(paths.ProxyListen, setupProxyListenLoopback))
-	f.seedServiceEnv(map[string]string{secretbox.EnvKey: constSetupSecretsKey, "PGPASSWORD": "secretpw"})
+	f.seedServiceEnv(map[string]string{
+		secretbox.EnvKey: constSetupSecretsKey,
+		vaultJWTKeyEnv:   constSetupVaultSeed,
+		"PGPASSWORD":     "secretpw",
+	})
 	f.seedProfile("default", "sk-live")
 
 	// The happy subprocess answers: no scripted docker run, a successful
@@ -940,6 +952,82 @@ func TestSetupAdoptsSecretsKeyFromEnv(t *testing.T) {
 	c.Eq(exported, vars[secretbox.EnvKey], "the exported key must be the one written")
 	c.StrContains(f.out.String(), "adopted RAFIKI_SECRETS_KEY from the environment", "the operator must be told the key was adopted:\n")
 	c.NotStrContains(f.out.String(), "generated RAFIKI_SECRETS_KEY", "an adopted key is not a generated one:\n")
+}
+
+// TestSetupGeneratesVaultJWTKey is the three-way rule the secrets key has: a
+// machine with neither a file value nor an exported seed gets one GENERATED, an
+// exported seed is ADOPTED into service.env (the environment outranks the file,
+// so that is the seed the daemon is already using), and a value the file already
+// holds is never replaced. Rotating the seed would invalidate the public key an
+// operator installed in Vault.
+func TestSetupGeneratesVaultJWTKey(t *testing.T) {
+	t.Run("generated", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newSetupFixture(t)
+		// Reseed without a signing seed: a fully configured machine's baseline
+		// file has one, and this case is the machine that has none.
+		f.seedServiceEnv(map[string]string{
+			"RAFIKI_DB":           constSetupDSN,
+			"RAFIKI_PROXY_LISTEN": setupProxyListenLoopback,
+		})
+
+		c.NoError(f.runSetup(), "setup with no Vault signing seed")
+
+		vars, err := paths.ReadEnvFile(paths.ServiceEnvFile())
+		c.NoError(err, "readEnvFile")
+		raw := vars[vaultJWTKeyEnv]
+		c.NotEq("", raw, "setup must generate a signing seed:\n%s", f.serviceEnvBytes())
+		signer, err := vault.SignerFromSeed(raw)
+		c.NoError(err, "the generated seed must be a 32-byte Ed25519 seed")
+		c.NotEq("", signer.PublicKeyPEM(), "the generated seed must have a public key")
+
+		c.StrContains(f.out.String(), "generated RAFIKI_VAULT_JWT_KEY in", "the operator must be told a seed was generated:\n")
+		c.StrContains(f.out.String(), "rafikid vault pubkey", "the operator must be told where the public key comes from:\n")
+		c.True(f.fb.restarted, "a generated seed must reach an installed daemon")
+	})
+
+	t.Run("adopted", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newSetupFixture(t)
+		f.seedServiceEnv(map[string]string{
+			"RAFIKI_DB":           constSetupDSN,
+			"RAFIKI_PROXY_LISTEN": setupProxyListenLoopback,
+		})
+		exported, err := vault.GenerateSeed()
+		c.NoError(err, "GenerateSeed")
+		t.Setenv(vaultJWTKeyEnv, exported)
+
+		c.NoError(f.runSetup(), "setup with the seed exported in the shell")
+
+		vars, err := paths.ReadEnvFile(paths.ServiceEnvFile())
+		c.NoError(err, "readEnvFile")
+		c.Eq(exported, vars[vaultJWTKeyEnv], "the exported seed must be the one written")
+		c.StrContains(f.out.String(), "adopted RAFIKI_VAULT_JWT_KEY from the environment", "the operator must be told the seed was adopted:\n")
+		c.NotStrContains(f.out.String(), "generated RAFIKI_VAULT_JWT_KEY", "an adopted seed is not a generated one:\n")
+	})
+
+	t.Run("existing kept", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newSetupFixture(t)
+		stored, err := vault.GenerateSeed()
+		c.NoError(err, "GenerateSeed")
+		f.seedServiceEnv(map[string]string{
+			"RAFIKI_DB":           constSetupDSN,
+			"RAFIKI_PROXY_LISTEN": setupProxyListenLoopback,
+			vaultJWTKeyEnv:        stored,
+		})
+		exported, err := vault.GenerateSeed()
+		c.NoError(err, "GenerateSeed")
+		t.Setenv(vaultJWTKeyEnv, exported)
+
+		c.NoError(f.runSetup(), "setup with a seed already in service.env")
+
+		vars, err := paths.ReadEnvFile(paths.ServiceEnvFile())
+		c.NoError(err, "readEnvFile")
+		c.Eq(stored, vars[vaultJWTKeyEnv], "a seed the file already holds must be left alone")
+		c.NotStrContains(f.out.String(), "generated RAFIKI_VAULT_JWT_KEY", "an existing seed must not be reported as generated:\n")
+		c.NotStrContains(f.out.String(), "adopted RAFIKI_VAULT_JWT_KEY", "an existing seed must not be reported as adopted:\n")
+	})
 }
 
 func TestSetupPGPasswordRule(t *testing.T) {

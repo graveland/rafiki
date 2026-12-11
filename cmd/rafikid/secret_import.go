@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/secrets"
+	"go.graveland.dev/rafiki/pkg/secretsdb"
+	"go.graveland.dev/rafiki/pkg/vault"
+)
+
+// vaultImportRevokeTimeout bounds the revoke of an import login's token. The
+// revoke runs on a context detached from the request, so a caller that goes
+// away leaves no token behind: a short-lived token that nobody revokes is a
+// credential living its whole TTL for no reason.
+const vaultImportRevokeTimeout = 10 * time.Second
+
+// importedDescriptionRunes mirrors pkg/secrets' description cap. The store
+// REFUSES an over-long description; an import truncates instead, because a
+// Vault custom_metadata note is written for humans and losing a definition
+// over its length would be surprising.
+const importedDescriptionRunes = 200
+
+// secretImporter creates one vault definition per key under a Vault KV v2 path.
+// It is the daemon-side half of ImportSecretDefinitions; the handler resolves
+// the owner and this type never trusts a request field for it.
+type secretImporter struct {
+	client   *vault.Client
+	signer   *vault.Signer
+	issuer   string
+	audience string
+	defs     *secretsdb.Store
+}
+
+// newSecretImporter builds the importer, or nil when the daemon has no usable
+// Vault configuration. A nil result is deliberate: a typed nil *secretImporter
+// stored in a connectapi.SecretImporter would be a non-nil interface and defeat
+// the handler's Unavailable path, so the caller checks this return value and
+// wires nothing when it is nil.
+func newSecretImporter(client *vault.Client, signer *vault.Signer, issuer, audience string, defs *secretsdb.Store) *secretImporter {
+	if client == nil || signer == nil || defs == nil {
+		return nil
+	}
+	return &secretImporter{
+		client:   client,
+		signer:   signer,
+		issuer:   issuer,
+		audience: audience,
+		defs:     defs,
+	}
+}
+
+// Import lists one level under prefix and stores a definition for each key that
+// can be one. A key that names a folder is skipped because the import is one
+// level deep: importing a tree would create a definition for every leaf, and a
+// name has no '/' in it, so nesting would have to be flattened anyway.
+//
+// An existing live definition is reported, never overwritten: the owner's
+// edits (a narrowed field mapping, a pinned version) outrank whatever Vault's
+// metadata happens to say today. The description comes from the entry's
+// custom_metadata.description and is best-effort: a policy that allows list and
+// read but not metadata leaves the definition without a description rather than
+// failing the whole import.
+func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (connectapi.SecretImportResult, error) {
+	var out connectapi.SecretImportResult
+	mount, dir, ok := splitKVv2Path(prefix)
+	if !ok {
+		return out, connectapi.ErrSecretImportPath
+	}
+	if owner == "" {
+		// The handler cannot produce this (it refuses a credential with no user
+		// id), but a signer with no owner is a JWT Vault cannot bind, so the
+		// import refuses rather than signing a claim set with an empty owner.
+		return out, errors.New("secret import: no owner")
+	}
+
+	jwt, err := s.signer.Sign(vault.Claims{Issuer: s.issuer, Audience: s.audience, Owner: owner}, time.Now())
+	if err != nil {
+		return out, fmt.Errorf("secret import: sign login JWT: %w", err)
+	}
+	tok, err := s.client.Login(ctx, jwt)
+	if err != nil {
+		return out, fmt.Errorf("secret import: log in to Vault: %w", err)
+	}
+	// The login token is revoked on every exit path, including a listing
+	// failure: it exists only for this import, and Vault's token TTL policy is
+	// the operator's, not ours. The revoke is detached so an abandoned request
+	// still cleans up.
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vaultImportRevokeTimeout)
+		defer cancel()
+		_ = s.client.RevokeSelf(rctx, tok.Value)
+	}()
+
+	keys, err := s.client.ListKV(ctx, tok.Value, mount, dir)
+	if err != nil {
+		return out, fmt.Errorf("secret import: list %s: %w", prefix, err)
+	}
+
+	for _, key := range keys {
+		if strings.HasSuffix(key, "/") {
+			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{
+				Key: key, Reason: "folder (import is one level deep)",
+			})
+			continue
+		}
+		if err := secrets.ValidName(key); err != nil {
+			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{Key: key, Reason: err.Error()})
+			continue
+		}
+		_, liveErr := s.defs.GetLive(ctx, owner, key)
+		if liveErr == nil {
+			out.Existing = append(out.Existing, key)
+			continue
+		}
+		if !errors.Is(liveErr, secretsdb.ErrNotFound) {
+			return out, fmt.Errorf("secret import: read definition %q: %w", key, liveErr)
+		}
+
+		d := secrets.Definition{
+			Name:      key,
+			Source:    secrets.SourceVault,
+			Path:      vaultPath(mount, dir, key),
+			AllFields: true,
+		}
+		entry := strings.Trim(dir+"/"+key, "/")
+		if meta, err := s.client.KVMetadata(ctx, tok.Value, mount, entry); err == nil {
+			d.Description, err = importedDescription(meta["description"])
+			if err != nil {
+				return out, fmt.Errorf("secret %q: %w", key, err)
+			}
+		}
+		if _, err := s.defs.PutDefinition(ctx, owner, d); err != nil {
+			return out, fmt.Errorf("secret import: create definition %q: %w", key, err)
+		}
+		out.Created = append(out.Created, key)
+	}
+	return out, nil
+}
+
+// splitKVv2Path splits a KV v2 read path into its mount and the directory under
+// it. The second segment must be "data", the form a KV v2 read path takes; the
+// directory may be empty, which imports the mount's root.
+func splitKVv2Path(prefix string) (mount, dir string, ok bool) {
+	trimmed := strings.Trim(prefix, "/")
+	if !vault.IsKVv2Path(trimmed) {
+		return "", "", false
+	}
+	parts := strings.SplitN(trimmed, "/", 3)
+	mount, dir = parts[0], ""
+	if len(parts) == 3 {
+		dir = parts[2]
+	}
+	return mount, dir, true
+}
+
+// vaultPath is the read path of one entry: <mount>/data/<dir>/<key>. The
+// mount's metadata path is not used: a definition reads the value.
+func vaultPath(mount, dir, key string) string {
+	base := mount + "/data"
+	if dir != "" {
+		base += "/" + dir
+	}
+	return base + "/" + key
+}
+
+// importedDescription cleans a Vault custom-metadata description for storage.
+// It truncates to the store's cap BEFORE cleaning, so CleanDescription sees a
+// string it can only accept: cleaning strips control characters, which only
+// shortens the result further.
+func importedDescription(raw string) (string, error) {
+	if runes := []rune(raw); len(runes) > importedDescriptionRunes {
+		raw = string(runes[:importedDescriptionRunes])
+	}
+	return secrets.CleanDescription(raw)
+}
