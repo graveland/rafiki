@@ -3041,13 +3041,16 @@ OWNER's set inside the daemon's executor client (`pkg/execpool/scrub.go`:
 `decodeResult` scrubs each text block and then the concatenation, `failureError`
 scrubs a failure's message, `scrubJobData` holds back a tail while a job runs so
 a form split across two chunks still matches). That covers an `Execute` result,
-a job's output read (`bash_output` included), a `ReadTree` stream and a
-`Failure` message, whoever asked for it. `Pool.ScrubFor(executorID)` hands a raw
-`ConnectClientFor` caller the same function, and `executorClientTable`
+a job's output read (`bash_output` included) and a `Failure` message, whoever
+asked for it. `Pool.ScrubFor(executorID)` hands a raw `ConnectClientFor` caller
+the same function, and `executorClientTable`
 (`cmd/rafikid/scrub_callers_test.go`) enumerates every caller of
 `ConnectClientFor`, the two generated Connect constructors and
 `executorclient.Dial`, failing when a new one is neither scrubbed nor exempted
-with a reason.
+with a reason. The exempt callers are the executor-to-executor byte transfers (a
+tree, repo, skill or pymodule sync), whose payloads go to another executor of
+the same owner and are never shown to a model or stored by the daemon: scrubbing
+them would corrupt a file copy.
 
 The daemon-side sources that are not executor responses are scrubbed where they
 are produced, through `Controller.scrubOwnerFunc`:

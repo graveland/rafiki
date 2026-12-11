@@ -263,9 +263,16 @@ the daemon.
 
 At the executor boundary, not the tool layer. Every result the daemon receives
 from an executor passes through the daemon's executor client, whoever asked:
-`Execute` results, a job's output (`bash_output` reads included), `ReadTree`
-streams and a `Failure` message. A stream holds back a tail long enough that a
-value split across two chunks still matches.
+`Execute` results, a job's output (`bash_output` reads included) and a `Failure`
+message. A stream holds back a tail long enough that a value split across two
+chunks still matches.
+
+Executor-to-executor file transfers are NOT scrubbed: a tree, repo, skill or
+pymodule sync moves bytes from one executor to another of the same owner, and
+scrubbing them would corrupt the copies (a file whose content matched a value
+would arrive with the marker in it). Their payloads are never shown to a model
+and never stored by the daemon, which is why they are exempt
+(`executorClientTable`, `cmd/rafikid/scrub_callers_test.go`).
 
 The daemon-side sources that do not come from an executor response are scrubbed
 where they are produced:
@@ -293,11 +300,13 @@ replacement is `[secret:<name>.<field>]`.
 ### Side-effecting tools refuse a value
 
 A value the model has seen cannot be scrubbed out of the assistant message that
-already stored it, so the tools that write durable text refuse it instead:
-memory writes, agent messages and notes, agent reports and results, and a task
+already stored it, so the tools that write durable text refuse it instead: a
+child's memory writes, agent messages, agent reports and results, and a task
 resolution. The refusal names the label and tells the model to refer to the
 environment variable. A silent rewrite would deliver `[secret:github.token]` to
-a recipient, and a memory row is source data that is never deleted.
+a recipient, and a memory row is source data that is never deleted. Only a
+child's write is checked; a user's own write is not, because the value is
+theirs and memory is where they are allowed to keep it.
 
 ### Known gaps
 
@@ -312,7 +321,10 @@ Scrubbing is accident prevention, and this list is what it does not do:
   within an owner, never an isolation boundary between its children;
 - a rotated or deleted value leaves the scrub set at once, while a running job's
   output ring may still hold the old one until that job is read or released;
-- `encodeURIComponent` and JSON-escaped renderings of a value are not scrubbed.
+- `encodeURIComponent` and JSON-escaped renderings of a value are not scrubbed;
+- a child's `agent_spawn` prompt, name and labels are not input-refused: only
+  memory writes, agent messages, reports and results, and task resolutions are
+  checked.
 
 ## Deployment rule
 
@@ -329,6 +341,10 @@ enforcement for it. In particular:
 - a claude child launched through daraja on an executor does not run on the
   daemon host. A claude child launched locally, and a stdio MCP server without
   `via_executor`, do.
+
+`RAFIKI_VAULT_JWT_KEY` belongs to the future Vault source and is not read by
+this build: no rafiki code reads it today, so a copy of `service.env` holds
+`RAFIKI_SECRETS_KEY` and the DSN and nothing more.
 
 ## Threat model
 
