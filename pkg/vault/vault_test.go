@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,6 +58,60 @@ func capture(t *testing.T, r *http.Request, body *map[string]any) (string, strin
 		*body = decoded
 	}
 	return r.Method, r.URL.Path, r.Header.Get("X-Vault-Token"), q
+}
+
+// TestRedirectToAnotherHostIsRefused pins the redirect policy: a foreign
+// destination receives no request at all, and the client reports an error
+// rather than following a token-bearing redirect.
+func TestRedirectToAnotherHostIsRefused(t *testing.T) {
+	c := assert.NewAborting(t)
+	var mu sync.Mutex
+	var foreign []string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		foreign = append(foreign, r.Header.Get("X-Vault-Token"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	client := newClient(t, srv)
+
+	_, err := client.Login(context.Background(), "signed-jwt")
+	c.Error(err, "Login through a foreign redirect")
+	c.StrContains(err.Error(), "refusing to follow a redirect")
+	mu.Lock()
+	got := append([]string(nil), foreign...)
+	mu.Unlock()
+	c.Len(got, 0, "the foreign server received no request")
+}
+
+// TestRedirectInsideTheSameHostIsFollowed pins that a same-origin redirect
+// still works and carries the token header.
+func TestRedirectInsideTheSameHostIsFollowed(t *testing.T) {
+	c := assert.NewAborting(t)
+	tokenCh := make(chan string, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/secret/data/old", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/v1/secret/data/new", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("/v1/secret/data/new", func(w http.ResponseWriter, r *http.Request) {
+		tokenCh <- r.Header.Get("X-Vault-Token")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"data": map[string]any{"value": "ok"}},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	client := newClient(t, srv)
+
+	sec, err := client.Read(context.Background(), "tok-1", "secret/data/old", 0)
+	c.NoError(err, "Read through a same-host redirect")
+	c.Eq("tok-1", <-tokenCh, "the redirected request carries the token")
+	c.EqDeep(map[string]any{"value": "ok"}, sec.Data, "data")
 }
 
 // TestNewValidatesConfig pins the address checks.

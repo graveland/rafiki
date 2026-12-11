@@ -129,12 +129,37 @@ func New(cfg Config) (*Client, error) {
 			hc.Transport = transport
 		}
 	}
+	// The caller's client is copied before the redirect policy is installed,
+	// so a supplied client is not mutated. Go strips Authorization on a
+	// cross-host redirect but not X-Vault-Token, and it replays a 307/308
+	// body, so a foreign destination must be refused rather than followed.
+	safe := *hc
+	safe.CheckRedirect = refuseForeignRedirect
+	hc = &safe
 	return &Client{
 		addr:  u.Scheme + "://" + u.Host + u.Path,
 		mount: strings.Trim(cfg.AuthMount, "/"),
 		role:  cfg.Role,
 		hc:    hc,
 	}, nil
+}
+
+// refuseForeignRedirect permits a redirect only to the same scheme, host and
+// port as the original request. Any other destination is an error, never a
+// followed request: the token header and a login body would otherwise leave
+// the daemon's trust boundary.
+func refuseForeignRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 {
+		return errors.New("vault: refusing a redirect with no originating request")
+	}
+	if len(via) >= 10 {
+		return errors.New("vault: stopped after 10 redirects")
+	}
+	origin := via[0].URL
+	if req.URL.Scheme != origin.Scheme || req.URL.Host != origin.Host {
+		return fmt.Errorf("vault: refusing to follow a redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+	}
+	return nil
 }
 
 // Login exchanges a signed JWT for a Vault token at the configured auth mount.

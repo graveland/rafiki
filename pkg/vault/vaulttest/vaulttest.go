@@ -22,6 +22,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -148,24 +150,15 @@ func StartDev(t *testing.T, opts ...Option) *Dev {
 		t.Fatalf("RAFIKI_TEST_VAULT=1 but %q (set RAFIKI_TEST_VAULT_BIN to the binary) was not found on PATH: %v", binary, err)
 	}
 
-	addr := freeAddr(t)
-	root := randomHex(t, 32)
-	var stderr bytes.Buffer
-	cmd := exec.Command(path, "server", "-dev", "-dev-root-token-id="+root, "-dev-listen-address="+addr)
-	cmd.Stdout = io.Discard
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start %s: %v", path, err)
+	d, cmd, _, err := launch(t, path, 20*time.Second)
+	if err != nil {
+		t.Fatalf("%v", err)
 	}
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-	})
-
-	d := &Dev{Addr: "http://" + addr, RootToken: root, Mount: cfg.Mount, Role: cfg.Role, KVPath: cfg.KVPath, Signer: signer}
-	d.waitHealthy(t, &stderr)
+	t.Cleanup(func() { terminate(cmd) })
+	d.Mount = cfg.Mount
+	d.Role = cfg.Role
+	d.KVPath = cfg.KVPath
+	d.Signer = signer
 	d.post(t, "/v1/sys/auth/"+cfg.Mount, map[string]any{
 		"type":        "jwt",
 		"description": "rafiki tests",
@@ -250,18 +243,80 @@ func (d *Dev) EnableDatabase(t *testing.T, dsn string) {
 	})
 }
 
+// syncBuffer is a mutex-guarded capture of a child process's stderr. The
+// process keeps writing while a failed start reads the tail, so an
+// unsynchronised bytes.Buffer would race with os/exec's copy goroutine.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// Write appends one chunk under the lock.
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// tail returns the last n bytes under the lock.
+func (b *syncBuffer) tail(n int) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	raw := b.buf.Bytes()
+	if len(raw) > n {
+		raw = raw[len(raw)-n:]
+	}
+	return string(raw)
+}
+
+// launch starts the binary and waits for sys/health. On a failed start it
+// kills and reaps the process before reading the captured stderr, so the error
+// can name what the server said without racing a live writer. The caller owns
+// the process on success.
+func launch(t *testing.T, binary string, timeout time.Duration) (*Dev, *exec.Cmd, *syncBuffer, error) {
+	t.Helper()
+	addr := freeAddr(t)
+	root := randomHex(t, 32)
+	stderr := &syncBuffer{}
+	cmd := exec.Command(binary, "server", "-dev", "-dev-root-token-id="+root, "-dev-listen-address="+addr)
+	// The server runs in its own process group so killing it also reaps any
+	// child holding the stderr pipe, which is what lets Wait return promptly.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = io.Discard
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return nil, nil, stderr, fmt.Errorf("start %s: %w", binary, err)
+	}
+	d := &Dev{Addr: "http://" + addr, RootToken: root}
+	if err := waitHealthy(d, timeout, stderr); err != nil {
+		terminate(cmd)
+		return d, nil, stderr, err
+	}
+	return d, cmd, stderr, nil
+}
+
+// terminate kills the server's process group and reaps it. A plain
+// Process.Kill would leave a child that inherited stderr alive, and Wait would
+// block on the open pipe until that child exits.
+func terminate(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	_ = cmd.Wait()
+}
+
 // waitHealthy polls sys/health until the dev server answers active or the
 // deadline passes.
-func (d *Dev) waitHealthy(t *testing.T, stderr *bytes.Buffer) {
-	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+func waitHealthy(d *Dev, timeout time.Duration, stderr *syncBuffer) error {
+	deadline := time.Now().Add(timeout)
 	var last error
 	for time.Now().Before(deadline) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.Addr+"/v1/sys/health", nil)
 		if err != nil {
 			cancel()
-			t.Fatalf("build the Vault health request: %v", err)
+			return fmt.Errorf("build the Vault health request: %w", err)
 		}
 		resp, err := http.DefaultClient.Do(req)
 		if err == nil {
@@ -269,7 +324,7 @@ func (d *Dev) waitHealthy(t *testing.T, stderr *bytes.Buffer) {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				cancel()
-				return
+				return nil
 			}
 			last = fmt.Errorf("sys/health: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		} else {
@@ -278,7 +333,7 @@ func (d *Dev) waitHealthy(t *testing.T, stderr *bytes.Buffer) {
 		cancel()
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("Vault did not become healthy at %s: %v\n%s", d.Addr, last, tail(stderr, 4096))
+	return fmt.Errorf("Vault did not become healthy at %s: %v\n%s", d.Addr, last, stderr.tail(4096))
 }
 
 // post performs one root-token request and fails the test on a non-2xx answer.
@@ -366,17 +421,4 @@ func randomHex(t *testing.T, n int) string {
 		t.Fatalf("generate a random token: %v", err)
 	}
 	return hex.EncodeToString(b)
-}
-
-// tail returns the last n bytes of b, which keeps a startup failure readable
-// without dumping the whole server log into a test report.
-func tail(b *bytes.Buffer, n int) string {
-	if b == nil {
-		return ""
-	}
-	raw := b.Bytes()
-	if len(raw) > n {
-		raw = raw[len(raw)-n:]
-	}
-	return string(raw)
 }
