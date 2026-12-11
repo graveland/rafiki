@@ -39,9 +39,10 @@ type SecretInfo struct {
 	Name        string
 	Description string
 	Env         []string
-	// Vault marks a definition whose values come from Vault. Plan A resolves
-	// only sealed definitions, so such a name is listed (the model is told it
-	// exists) and marked unusable rather than hidden.
+	// Vault marks a definition whose values come from Vault. Such a name is
+	// always listed (the model is told it exists) and is marked unusable only
+	// when the daemon has no Vault runtime, because there is then nothing that
+	// could resolve it.
 	Vault bool
 }
 
@@ -50,10 +51,10 @@ type SecretInfo struct {
 // owner and no executor pool, and must not grow one.
 //
 // Both methods refuse rather than degrade. A name this child may not use, an
-// executor that would silently drop the values, and a definition Plan A cannot
-// resolve are all errors before the command runs, because a command that runs
-// with an empty credential fails in a way the model reads as "the tool is
-// broken" rather than "you may not use that secret".
+// executor that would silently drop the values, and a Vault definition on a
+// daemon with no Vault runtime are all errors before the command runs, because
+// a command that runs with an empty credential fails in a way the model reads
+// as "the tool is broken" rather than "you may not use that secret".
 type SecretResolver interface {
 	// Resolve returns env for names, for the child in ctx, the header line
 	// naming what was set, and the owner those values belong to. It refuses
