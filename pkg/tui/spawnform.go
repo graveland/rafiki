@@ -434,6 +434,8 @@ func (f *spawnForm) prefill(d SpawnDefaults, cur *clientstate.Currency) {
 	}
 	if d.Secrets != nil {
 		f.inputs[fieldSecrets].SetValue(secretFieldValue(*d.Secrets))
+	} else if d.Preset != "" {
+		f.inputs[fieldSecrets].Placeholder = "(preset decides)"
 	}
 	// A declared workspace-tools mode (rafiki create -i --workspace-tools …)
 	// prefills the row it now has. An absent value matches the DEFAULT option
@@ -460,9 +462,9 @@ func costField(usd float64, cur *clientstate.Currency) string {
 	return strconv.FormatFloat(costfmt.ToDisplay(usd, cur), 'f', -1, 64)
 }
 
-// secretNone is the CLI's list-level word for the empty set. It is recognised
-// only when it is the WHOLE list: names match [a-z0-9][a-z0-9._-]{0,63}, so
-// "none" is a legal definition name and must still be selectable as one.
+// secretNone is the list-level word for the empty set. It is recognised only
+// when it is the WHOLE list, and pkg/secrets reserves it (and "all") as a
+// definition name, so no definition can ever be selected by this word.
 const secretNone = "none"
 
 // secretFieldValue renders a set as the text the row holds. An empty set is
@@ -1242,7 +1244,12 @@ func (c *Cockpit) seedRemembered() {
 	if c.form.inputs[fieldMaxCost].Value() == "" {
 		c.form.inputs[fieldMaxCost].SetValue(c.rememberedCostField(kind))
 	}
-	if c.form.inputs[fieldSecrets].Value() == "" {
+	// The secrets row is deliberately NOT seeded from the remembered set when a
+	// preset is in play: the preset is a declaration, and a remembered `all`
+	// seeded into a blank row would be SENT, overriding a preset's `[]`. A
+	// blank row stays absent, so the daemon applies the preset's set (or its
+	// default when the preset sets none).
+	if c.form.preset == "" && c.form.inputs[fieldSecrets].Value() == "" {
 		if set, ok := c.rememberedSecrets(); ok {
 			c.form.inputs[fieldSecrets].SetValue(secretFieldValue(set))
 		}

@@ -1225,3 +1225,36 @@ func TestApplySpawnedDoesNotRecordAbsentSecrets(t *testing.T) {
 	_, ok := clientstate.LastSecretsFor("records-absent-secrets")
 	ck.False(ok, "an absent field must not be remembered")
 }
+
+// Under a preset the remembered set is NOT seeded: the preset is a declaration,
+// and a remembered `all` seeded into a blank row would be sent and would
+// override a preset's `[]`. The blank row stays ABSENT, so the daemon applies
+// the preset's own set (or its default when the preset sets none).
+func TestSpawnFormDoesNotSeedRememberedSecretsUnderAPreset(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := NewCockpit(Options{
+		BaseURL: "http://127.0.0.1:1", OpenCreate: true,
+		LastSecrets:    func() ([]string, bool) { return []string{"all"}, true },
+		CreateDefaults: SpawnDefaults{Preset: "researcher"},
+	})
+	ck.Require().NotNil(c.form, "OpenCreate did not open the form")
+	ck.Eq("", c.form.inputs[fieldSecrets].Value(), "secrets row")
+	ck.Eq("(preset decides)", c.form.inputs[fieldSecrets].Placeholder, "the row says who decides")
+	p, problem := c.form.params(nil)
+	ck.Require().Eq("", problem, "params")
+	ck.Nil(c.buildSpawnRequest(p).GetSecrets(), "the field stays absent so the preset applies")
+}
+
+// A declared set still wins under a preset: it is the caller's decision, and the
+// form shows and sends it.
+func TestSpawnFormDeclaredSecretsStillRideUnderAPreset(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	declared := []string{"github"}
+	c := NewCockpit(Options{
+		BaseURL: "http://127.0.0.1:1", OpenCreate: true,
+		LastSecrets:    func() ([]string, bool) { return []string{"all"}, true },
+		CreateDefaults: SpawnDefaults{Preset: "researcher", Secrets: &declared},
+	})
+	ck.Require().NotNil(c.form, "OpenCreate did not open the form")
+	ck.Eq("github", c.form.inputs[fieldSecrets].Value(), "secrets row")
+}
