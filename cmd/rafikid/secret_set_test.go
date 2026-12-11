@@ -483,8 +483,8 @@ func TestSecretSetLineageNeedsALiveRoot(t *testing.T) {
 }
 
 // TestSecretSetPresetLiteralRunsTheTypoCheck pins that a PRESET-filled set is
-// treated as DECLARED. It runs the two steps Controller.spawn runs in order —
-// applyPreset, then the secret-set resolution — so a preset's literal goes
+// treated as DECLARED. It runs the two steps Controller.spawn runs in order:
+// applyPreset, then the secret-set resolution. So a preset's literal goes
 // through the typo check exactly as the caller's own would: refused when no
 // definition has that name, accepted when one does.
 //

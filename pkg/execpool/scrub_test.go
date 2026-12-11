@@ -25,6 +25,12 @@ type scrubFakeExecutor struct {
 	executorpbconnect.UnimplementedExecutorServiceHandler
 	exec   func(*executorpb.ExecuteRequest, *connect.ServerStream[executorpb.ExecuteResponse]) error
 	output func(since int64) *executorpb.JobOutputResponse
+	// project, projectSkills and skillBody answer the workspace-tier RPCs
+	// whose text becomes a prompt or a tool result.
+	project       string
+	projectSkills []*executorpb.ProjectSkill
+	skillBody     string
+	skillDir      string
 }
 
 func (f *scrubFakeExecutor) Execute(_ context.Context, req *connect.Request[executorpb.ExecuteRequest], stream *connect.ServerStream[executorpb.ExecuteResponse]) error {
@@ -33,6 +39,18 @@ func (f *scrubFakeExecutor) Execute(_ context.Context, req *connect.Request[exec
 
 func (f *scrubFakeExecutor) JobOutput(_ context.Context, req *connect.Request[executorpb.JobOutputRequest]) (*connect.Response[executorpb.JobOutputResponse], error) {
 	return connect.NewResponse(f.output(req.Msg.Since)), nil
+}
+
+func (f *scrubFakeExecutor) ProjectContext(_ context.Context, _ *connect.Request[executorpb.ProjectContextRequest]) (*connect.Response[executorpb.ProjectContextResponse], error) {
+	return connect.NewResponse(&executorpb.ProjectContextResponse{ContextFiles: f.project}), nil
+}
+
+func (f *scrubFakeExecutor) ProjectSkills(_ context.Context, _ *connect.Request[executorpb.ProjectSkillsRequest]) (*connect.Response[executorpb.ProjectSkillsResponse], error) {
+	return connect.NewResponse(&executorpb.ProjectSkillsResponse{Skills: f.projectSkills}), nil
+}
+
+func (f *scrubFakeExecutor) SkillBody(_ context.Context, _ *connect.Request[executorpb.SkillBodyRequest]) (*connect.Response[executorpb.SkillBodyResponse], error) {
+	return connect.NewResponse(&executorpb.SkillBodyResponse{Body: f.skillBody, Dir: f.skillDir}), nil
 }
 
 func scrubber() ScrubberFunc {
@@ -261,4 +279,60 @@ func TestScrubForResolvesTheExecutorsOwner(t *testing.T) {
 
 	p.SetScrubber(nil)
 	c.Eq(scrubSecret, p.ScrubFor("e1")(scrubSecret), "clearing the scrubber restores identity")
+}
+
+// The workspace-tier RPCs feed the fundi prompt and a tool result, so a value
+// an agent wrote into CLAUDE.md or AGENTS.md must be scrubbed exactly like an
+// Execute result: the text becomes the project prompt and the captured request
+// prefix.
+func TestProjectContextIsScrubbedBeforePromptUse(t *testing.T) {
+	c := assert.NewAborting(t)
+	p := New(nil)
+	p.SetScrubber(scrubber())
+	fake := &scrubFakeExecutor{project: "instructions token=" + scrubSecret}
+	ec := newScrubClient(t, p, "u1", fake)
+	wc := &workspaceClient{executorClient: ec}
+
+	text, err := wc.ProjectContext(context.Background())
+	c.NoError(err)
+	c.Eq("instructions token=[secret:github.token]", text)
+}
+
+// A project skill's name, description and directory go into the model's skill
+// inventory, so every one of them is scrubbed.
+func TestProjectSkillsAreScrubbed(t *testing.T) {
+	c := assert.NewAborting(t)
+	p := New(nil)
+	p.SetScrubber(scrubber())
+	fake := &scrubFakeExecutor{projectSkills: []*executorpb.ProjectSkill{{
+		Name:        "deploy-" + scrubSecret,
+		Description: "deploys with " + scrubSecret,
+		Dir:         "/skills/" + scrubSecret,
+	}}}
+	ec := newScrubClient(t, p, "u1", fake)
+	wc := &workspaceClient{executorClient: ec}
+
+	metas, err := wc.ProjectSkills(context.Background())
+	c.NoError(err)
+	c.Len(metas, 1)
+	c.Eq("deploy-[secret:github.token]", metas[0].Name)
+	c.Eq("deploys with [secret:github.token]", metas[0].Description)
+	c.Eq("/skills/[secret:github.token]", metas[0].Dir)
+	c.True(metas[0].Remote, "the meta still names a directory on the executor")
+}
+
+// A remote skill's body is returned to the model as a tool result and captured
+// with the conversation, so it and its directory are scrubbed.
+func TestRemoteSkillBodyIsScrubbed(t *testing.T) {
+	c := assert.NewAborting(t)
+	p := New(nil)
+	p.SetScrubber(scrubber())
+	fake := &scrubFakeExecutor{skillBody: "run with " + scrubSecret, skillDir: "/skills/" + scrubSecret}
+	ec := newScrubClient(t, p, "u1", fake)
+	wc := &workspaceClient{executorClient: ec}
+
+	body, dir, err := wc.SkillBody(context.Background(), "deploy")
+	c.NoError(err)
+	c.Eq("run with [secret:github.token]", body)
+	c.Eq("/skills/[secret:github.token]", dir)
 }

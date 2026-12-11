@@ -81,6 +81,20 @@ func (c *executorClient) decodeResult(res *executorpb.Result) toolmeta.Result {
 	return result
 }
 
+// scrubText applies the connection's scrubber to one string that is bound for
+// a model prompt, a tool result or the store, leaving it unchanged when no
+// scrubber is installed. It is for executor results that are not an Execute
+// Result: project instruction text, project skill metadata and skill bodies all
+// terminate in the fundi prompt or a tool result, so a value an agent wrote
+// into CLAUDE.md or a project SKILL.md would otherwise reach the LLM request
+// and the conversation capture in plaintext.
+func (c *executorClient) scrubText(s string) string {
+	if sc := c.scrubber(); sc != nil {
+		return sc.Scrub(s)
+	}
+	return s
+}
+
 // failureError scrubs the executor's message before wrapping it, because a
 // tool error is still output.
 func (c *executorClient) failureError(f *executorpb.Failure) error {

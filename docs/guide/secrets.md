@@ -263,9 +263,11 @@ the daemon.
 
 At the executor boundary, not the tool layer. Every result the daemon receives
 from an executor passes through the daemon's executor client, whoever asked:
-`Execute` results, a job's output (`bash_output` reads included) and a `Failure`
-message. A stream holds back a tail long enough that a value split across two
-chunks still matches.
+`Execute` results, a job's output (`bash_output` reads included), a `Failure`
+message, the workspace's project instructions (`ProjectContext`, which becomes
+the fundi project prompt and is re-read on `/clear`), and a project skill's
+metadata and body (`ProjectSkills`, `SkillBody`). A stream holds back a tail long
+enough that a value split across two chunks still matches.
 
 Executor-to-executor file transfers are NOT scrubbed: a tree, repo, skill or
 pymodule sync moves bytes from one executor to another of the same owner, and

@@ -144,6 +144,11 @@ func (c *Controller) scrubOwnerFunc(owner string) func(string) string {
 // A nil return means "nothing to hide": no source has a readable value for this
 // owner, or no source is registered at all. Both are cached, so a daemon without
 // secrets does not re-read anything on every tool result.
+//
+// The build is installed only when the owner's invalidation generation is
+// unchanged from when the build started. A write that commits while the build
+// runs moves the generation even when there is no entry to invalidate, so the
+// FIRST build cannot cache values that predate that write for the full TTL.
 func (c *Controller) scrubberForOwner(owner string) *scrub.Scrubber {
 	if owner == "" {
 		return nil
@@ -151,6 +156,7 @@ func (c *Controller) scrubberForOwner(owner string) *scrub.Scrubber {
 	now := time.Now()
 	c.secrets.scrubMu.Lock()
 	entry, had := c.secrets.scrubbers[owner]
+	gen := c.secrets.scrubGen[owner]
 	if had && now.Sub(entry.builtAt) < secretScrubTTL {
 		c.secrets.scrubMu.Unlock()
 		return entry.scrubber
@@ -172,14 +178,21 @@ func (c *Controller) scrubberForOwner(owner string) *scrub.Scrubber {
 
 	c.secrets.scrubMu.Lock()
 	defer c.secrets.scrubMu.Unlock()
-	if cur, ok := c.secrets.scrubbers[owner]; ok && !cur.builtAt.Equal(entry.builtAt) {
-		// A write invalidated the entry while this build ran, so the values it
-		// read may predate that write. Answer this call from what was built and
-		// install nothing: the entry stays stale, and the next call rebuilds.
+	cur, installed := c.secrets.scrubbers[owner]
+	if c.secrets.scrubGen[owner] != gen || (installed && !cur.builtAt.Equal(entry.builtAt)) {
+		// A write invalidated the owner's scrubber while this build ran (or
+		// another build installed a newer one), so the values this build read
+		// may predate that. Answer this call from what was built and install
+		// nothing: the next call rebuilds. The generation moves even when no
+		// entry exists, which is what catches a write that lands during the
+		// first build.
 		if built != nil {
 			return built
 		}
-		return cur.scrubber
+		if installed {
+			return cur.scrubber
+		}
+		return nil
 	}
 	if built == nil && err != nil && had {
 		// Not one value could be read. Keep the previous scrubber rather than
@@ -232,12 +245,20 @@ func (c *Controller) buildOwnerScrubber(owner string) (*scrub.Scrubber, error) {
 // rebuilds it from the sources. The scrubber itself is KEPT: a rebuild that
 // fails must still be able to answer with it, and the entry's zero builtAt is
 // what makes every path rebuild.
+//
+// The owner's generation moves on EVERY invalidation, including when no entry
+// exists yet, because a build can be in flight for an owner that has never been
+// cached. A build whose generation moved is discarded rather than installed.
 func (c *Controller) invalidateOwnerScrubber(owner string) {
 	if owner == "" {
 		return
 	}
 	c.secrets.scrubMu.Lock()
 	defer c.secrets.scrubMu.Unlock()
+	if c.secrets.scrubGen == nil {
+		c.secrets.scrubGen = make(map[string]uint64)
+	}
+	c.secrets.scrubGen[owner]++
 	entry, ok := c.secrets.scrubbers[owner]
 	if !ok {
 		return

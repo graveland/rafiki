@@ -982,6 +982,7 @@ func NewController(st *childstore.Store, stateDir, logsDir, socketPath string, d
 		secrets: secretsState{
 			resolved:  make(map[secretResolveKey]map[string][]byte),
 			scrubbers: make(map[string]secretScrubEntry),
+			scrubGen:  make(map[string]uint64),
 		},
 		rateWatch: rateLimitWatch{
 			m:          make(map[string]*rateLimitState),

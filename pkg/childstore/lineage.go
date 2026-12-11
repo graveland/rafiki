@@ -110,7 +110,7 @@ func reachesAncestor(labels map[string]map[string]string, cur, ancestor string) 
 }
 
 // RootLabel returns the top-level ancestor's child id stored in labels
-// (LabelRoot), or "" when it is absent — a top-level child is its own root,
+// (LabelRoot), or "" when it is absent; a top-level child is its own root,
 // which the caller resolves.
 func RootLabel(labels map[string]string) string {
 	return labels[LabelRoot]

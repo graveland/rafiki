@@ -127,6 +127,60 @@ func TestSecretScrubRebuildsAfterAWrite(t *testing.T) {
 		"another owner's scrubber is untouched")
 }
 
+// blockingScrubSource captures its values, announces that the read happened and
+// waits for the test to release it, so a write can be interleaved between a
+// build's read and its install deterministically.
+type blockingScrubSource struct {
+	mu      sync.Mutex
+	values  []secrets.ScrubValue
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingScrubSource) ScrubValues(context.Context, string) ([]secrets.ScrubValue, error) {
+	b.mu.Lock()
+	got := b.values
+	b.mu.Unlock()
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return got, nil
+}
+
+func (b *blockingScrubSource) set(values ...secrets.ScrubValue) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.values = values
+}
+
+// A write that commits while the owner's FIRST build is running must not be
+// lost. There is no entry for invalidateOwnerScrubber to mark stale, so the
+// invalidation moves the owner's generation; the build that started before the
+// write is discarded instead of cached for the full TTL, and the next call
+// rebuilds from the value the write stored.
+func TestSecretScrubFirstBuildDiscardsAConcurrentWrite(t *testing.T) {
+	c := newScrubTestController()
+	src := &blockingScrubSource{started: make(chan struct{}), release: make(chan struct{})}
+	c.secrets.scrubSources = []secrets.ScrubSource{src}
+	ck := assert.NewAborting(t)
+
+	done := make(chan struct{})
+	go func() {
+		c.scrubberForOwner("u1")
+		close(done)
+	}()
+	<-src.started // the build has read the (empty) set and is about to install
+
+	// The write commits and invalidates before any entry exists for this owner.
+	src.set(scrubValue())
+	c.invalidateOwnerScrubber("u1")
+	close(src.release) // the build now returns the snapshot it started with
+	<-done
+
+	ck.Eq("x [secret:github.token] y", c.scrubOwner("u1")("x "+scrubSecret+" y"),
+		"a write during the first build is not lost to a stale cached scrubber")
+}
+
 // A source that returns values WITH an error still contributes them: one
 // undecryptable row must not switch scrubbing off for the whole owner. The error
 // is logged, and the entry is stamped for the SHORT TTL so a later good build

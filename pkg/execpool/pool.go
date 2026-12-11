@@ -1118,6 +1118,10 @@ func (c *workspaceClient) StartJob(ctx context.Context, command string) (string,
 // already expanded. It belongs on the workspace client rather than the shared
 // executorClient because it needs a workspace id, and only a workspace-scoped
 // client carries one.
+//
+// The text is scrubbed with the owner's set: it becomes the fundi project
+// prompt, so a token an agent wrote into CLAUDE.md or AGENTS.md would otherwise
+// reach the model and the captured request prefix verbatim.
 func (c *workspaceClient) ProjectContext(ctx context.Context) (string, error) {
 	defer c.inflight.enter()()
 	resp, err := c.inner.ProjectContext(ctx, connect.NewRequest(&executorpb.ProjectContextRequest{
@@ -1126,7 +1130,7 @@ func (c *workspaceClient) ProjectContext(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("executor project context: %w", err)
 	}
-	return resp.Msg.ContextFiles, nil
+	return c.scrubText(resp.Msg.ContextFiles), nil
 }
 
 // ProjectFacts gathers memory project matching inputs on the executor that
@@ -1178,6 +1182,11 @@ func (c *executorClient) projectFacts(ctx context.Context, req *executorpb.Proje
 // ProjectSkills returns the project-tier skills discovered in the workspace.
 // It belongs here for the same reason ProjectContext does: it needs a
 // workspace id, and only a workspace-scoped client carries one.
+//
+// Every string is scrubbed with the owner's set. The name and description go
+// into the model's skill inventory, and the directory is handed to the model
+// as the skill's base directory, so a value in a project SKILL.md would
+// otherwise reach the prompt and the conversation capture.
 func (c *workspaceClient) ProjectSkills(ctx context.Context) ([]skills.SkillMeta, error) {
 	defer c.inflight.enter()()
 	resp, err := c.inner.ProjectSkills(ctx, connect.NewRequest(&executorpb.ProjectSkillsRequest{
@@ -1189,9 +1198,9 @@ func (c *workspaceClient) ProjectSkills(ctx context.Context) ([]skills.SkillMeta
 	out := make([]skills.SkillMeta, 0, len(resp.Msg.Skills))
 	for _, s := range resp.Msg.Skills {
 		out = append(out, skills.SkillMeta{
-			Name:        s.GetName(),
-			Description: s.GetDescription(),
-			Dir:         s.GetDir(),
+			Name:        c.scrubText(s.GetName()),
+			Description: c.scrubText(s.GetDescription()),
+			Dir:         c.scrubText(s.GetDir()),
 			// Path is deliberately EMPTY. It names a file on the executor, and
 			// nothing on the daemon may resolve it — leaving it empty makes a
 			// bug that falls through to the local skills.SkillBody(s.Path)
@@ -1204,7 +1213,8 @@ func (c *workspaceClient) ProjectSkills(ctx context.Context) ([]skills.SkillMeta
 }
 
 // SkillBody returns one project skill's body, resolved by NAME against the
-// executor's own discovery.
+// executor's own discovery. The body becomes a tool result, so it is scrubbed
+// with the owner's set; so is the directory, which the model is told to open.
 func (c *workspaceClient) SkillBody(ctx context.Context, name string) (body, dir string, err error) {
 	defer c.inflight.enter()()
 	resp, err := c.inner.SkillBody(ctx, connect.NewRequest(&executorpb.SkillBodyRequest{
@@ -1214,7 +1224,7 @@ func (c *workspaceClient) SkillBody(ctx context.Context, name string) (body, dir
 	if err != nil {
 		return "", "", fmt.Errorf("executor skill body: %w", err)
 	}
-	return resp.Msg.Body, resp.Msg.Dir, nil
+	return c.scrubText(resp.Msg.Body), c.scrubText(resp.Msg.Dir), nil
 }
 
 // MaterializeSkill writes one stored skill's supporting files onto the

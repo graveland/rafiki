@@ -24,8 +24,14 @@ type secretsState struct {
 	resolveMu sync.Mutex
 	resolved  map[secretResolveKey]map[string][]byte // env name -> value
 
-	scrubMu      sync.Mutex
-	scrubbers    map[string]secretScrubEntry // owner user id -> entry
+	scrubMu   sync.Mutex
+	scrubbers map[string]secretScrubEntry // owner user id -> entry
+	// scrubGen counts invalidations per owner. A build captures the counter
+	// before it reads the sources and installs only when the counter still
+	// matches, so a write that commits while the build runs (including the
+	// FIRST build, when no entry exists to be invalidated) discards the stale
+	// result instead of caching it for the full TTL.
+	scrubGen     map[string]uint64
 	scrubSources []secrets.ScrubSource
 }
 
